@@ -58,7 +58,7 @@ def _op_mode(request: Mapping[str, Any]) -> tuple[str, str | None]:
 
 
 def _compute(op: str, mode: str | None, raw: Mapping[str, Any], env: Any) -> AnalysisResult:
-    from app.analysis import cochange, comparable, decompose, differ, reconcile_op, series
+    from app.analysis import cochange, cohort, comparable, decompose, differ, forecast, funnel, rca, reconcile_op, series
 
     if op == "decompose":
         modes = {"additive": decompose.additive, "ratio": decompose.ratio, "factor": decompose.factor}
@@ -73,6 +73,14 @@ def _compute(op: str, mode: str | None, raw: Mapping[str, Any], env: Any) -> Ana
         return reconcile_op.reconcile(raw, env)
     if op == "cochange":
         return cochange.cochange(raw, env)
+    if op == "rca":
+        return rca.rca(raw, env)
+    if op == "cohort":
+        return cohort.cohort(raw, env)
+    if op == "funnel":
+        return funnel.funnel(raw, env)
+    if op == "forecast":
+        return forecast.forecast(raw, env)
     return comparable.comparable(raw, env)
 
 
@@ -87,7 +95,7 @@ def _env(op: str, mode: str | None, settings: Mapping[str, Any], inputs: Any, fa
 def _data_refusal(op: str, mode: str | None, raw: Mapping[str, Any], env: Any, error: CallError) -> AnalysisResult:
     """随数据变化的调用错误记成的算不了的结论。params 记调用原样（label 照样消毒；调用还没走完、规范化不完整，复算拿它重走一遍
     走到同一处），取过的快照都记进输入（Inputs.settle），阈值和判定标准同这个算子自己算不了时那一份。"""
-    from app.analysis import cochange, decompose, differ, reconcile_op, series
+    from app.analysis import cochange, cohort, decompose, differ, forecast, funnel, rca, reconcile_op, series
     from app.analysis import phrases as ph
     from app.analysis.common import build
 
@@ -105,6 +113,14 @@ def _data_refusal(op: str, mode: str | None, raw: Mapping[str, Any], env: Any, e
         used, criterion = reconcile_op.refusal_basis(env.settings)
     elif op == "cochange":
         used, criterion = cochange.refusal_basis(env.settings)
+    elif op == "rca":
+        used, criterion = rca.refusal_basis(env.settings)
+    elif op == "cohort":
+        used, criterion = cohort.refusal_basis(env.settings, has_revenue=raw.get("revenue") is not None)
+    elif op == "funnel":
+        used, criterion = funnel.refusal_basis(raw.get("segment") is not None, env.settings)
+    elif op == "forecast":
+        used, criterion = forecast.refusal_basis(mode, env.settings)
     else:
         used, criterion = [], ph.CRITERION_COMPARABLE
     code = "parent_refused" if error.code == "parent_refused" else "input_unavailable"

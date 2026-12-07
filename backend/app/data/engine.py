@@ -33,14 +33,18 @@ logger = logging.getLogger(__name__)
 _DRIVERS = {
     "mysql": "mysql+aiomysql",
     "mariadb": "mysql+aiomysql",
+    "starrocks": "mysql+aiomysql",
+    "doris": "mysql+aiomysql",
     "postgres": "postgresql+asyncpg",
     "postgresql": "postgresql+asyncpg",
     "oracle": "oracle+oracledb",
     "sqlite": "sqlite+aiosqlite",
+    "parquet": "sqlite+aiosqlite",
 }
 
 _DEFAULT_PORTS = {
     "mysql": 3306, "mariadb": 3306,
+    "starrocks": 9030, "doris": 9030,
     "postgres": 5432, "postgresql": 5432,
     "oracle": 1521,
 }
@@ -81,8 +85,20 @@ CATALOG_DRAFT_GUIDANCE_OPTION = "catalog_draft_guidance"
 # 设过之后驱动 connect() 收到不认识的关键字参数，这个数据源上每一条查询都失败。
 # 在别的模块声明的两项这里写字面量（那两个模块反过来要用数据层，导入会成环）；tests/test_datasource_option_keys.py 把
 # app/data 下所有 *_OPTION 常量扫出来核对，新加的配置项忘了进这份名单，那条测试先报
-_NON_DRIVER_OPTIONS = frozenset({"schema", QUERY_TIMEOUT_OPTION, MASK_COLUMNS_OPTION, CATALOG_PROFILE_OPTION,
-                                 CATALOG_DRAFT_GUIDANCE_OPTION, "introspect_scope", "catalog_maintenance"})
+_NON_DRIVER_OPTIONS = frozenset({
+    "schema",
+    "schemas",
+    QUERY_TIMEOUT_OPTION,
+    MASK_COLUMNS_OPTION,
+    "masked_columns",
+    CATALOG_PROFILE_OPTION,
+    CATALOG_DRAFT_GUIDANCE_OPTION,
+    "introspect_scope",
+    "catalog_maintenance",
+    "rls_policies",
+    "api_sync",
+    "parquet_table",
+})
 _FORBIDDEN_DRIVER_OPTIONS = frozenset({
     "local_infile",
     "allow_local_infile",
@@ -158,6 +174,11 @@ def build_url(source: Any, *, reveal: bool = False) -> str:
     if kind == "sqlite":
         # SQLite 没有主机和账号，database 就是文件路径
         return f"{driver}:///{source.database or ':memory:'}"
+
+    if kind == "parquet":
+        if not source.database or not str(source.database).strip():
+            raise ValueError("Parquet 数据源需要填写文件路径")
+        return f"parquet:///{source.database}"
 
     password = decrypt(source.password) or "" if reveal else "***"
     from urllib.parse import quote, quote_plus, urlencode
@@ -334,6 +355,652 @@ def open_memory_sqlite() -> sqlite3.Connection:
     return sqlite3.connect(":memory:", factory=_DqsOffConnection)
 
 
+def _parquet_ident(stem: str) -> str:
+    cleaned = re.sub(r"[^\w\u4e00-\u9fff]+", "_", stem.strip())
+    if not cleaned or cleaned[0].isdigit():
+        cleaned = f"t_{cleaned or 'parquet'}"
+    return cleaned[:64]
+
+
+def _zigzag_decode(n: int) -> int:
+    return (n >> 1) ^ -(n & 1)
+
+
+def _zigzag_encode(n: int) -> int:
+    return (n << 1) ^ (n >> 63)
+
+
+class _CompactReader:
+    """Apache Parquet Compact Thrift 协议最小解码器（用于无 pyarrow / duckdb 环境读取标准 PAR1 元数据与数据页头）。"""
+
+    def __init__(self, buf: bytes, pos: int = 0) -> None:
+        self.buf = buf
+        self.pos = pos
+
+    def read_byte(self) -> int:
+        b = self.buf[self.pos]
+        self.pos += 1
+        return b
+
+    def read_varint(self) -> int:
+        result = 0
+        shift = 0
+        while True:
+            b = self.read_byte()
+            result |= (b & 0x7F) << shift
+            if not (b & 0x80):
+                return result
+            shift += 7
+
+    def read_i32(self) -> int:
+        return _zigzag_decode(self.read_varint())
+
+    def read_i64(self) -> int:
+        return _zigzag_decode(self.read_varint())
+
+    def read_binary(self) -> bytes:
+        n = self.read_varint()
+        out = self.buf[self.pos:self.pos + n]
+        self.pos += n
+        return out
+
+    def read_string(self) -> str:
+        return self.read_binary().decode("utf-8", errors="replace")
+
+    def read_struct(self) -> dict[int, Any]:
+        fields: dict[int, Any] = {}
+        last_id = 0
+        while True:
+            hdr = self.read_byte()
+            if hdr == 0:
+                return fields
+            delta = (hdr & 0xF0) >> 4
+            ctype = hdr & 0x0F
+            fid = (last_id + delta) if delta else self.read_i32()
+            last_id = fid
+            fields[fid] = self._read_value(ctype)
+
+    def _read_value(self, ctype: int) -> Any:
+        import struct
+
+        if ctype == 1:
+            return True
+        if ctype == 2:
+            return False
+        if ctype == 3:
+            b = self.read_byte()
+            return b - 256 if b >= 128 else b
+        if ctype in (4, 5):
+            return self.read_i32()
+        if ctype == 6:
+            return self.read_i64()
+        if ctype == 7:
+            val = struct.unpack_from("<d", self.buf, self.pos)[0]
+            self.pos += 8
+            return val
+        if ctype == 8:
+            return self.read_binary()
+        if ctype in (9, 10):
+            lh = self.read_byte()
+            size = (lh >> 4) & 0x0F
+            etype = lh & 0x0F
+            if size == 15:
+                size = self.read_varint()
+            return [self._read_value(etype) for _ in range(size)]
+        if ctype == 11:
+            size = self.read_varint()
+            if size == 0:
+                return {}
+            kv = self.read_byte()
+            kt, vt = (kv >> 4) & 0x0F, kv & 0x0F
+            return {self._read_value(kt): self._read_value(vt) for _ in range(size)}
+        if ctype == 12:
+            return self.read_struct()
+        if ctype == 13:
+            raw = self.buf[self.pos:self.pos + 16]
+            self.pos += 16
+            return raw
+        raise ValueError(f"未知 Parquet Thrift 字段类型：{ctype}")
+
+
+class _CompactWriter:
+    """Apache Parquet Compact Thrift 协议最小编码器（生成标准 PAR1 文件）。"""
+
+    def __init__(self) -> None:
+        self.parts: list[bytes] = []
+
+    def write_byte(self, b: int) -> None:
+        self.parts.append(bytes([b & 0xFF]))
+
+    def write_varint(self, n: int) -> None:
+        out = bytearray()
+        while True:
+            if (n & ~0x7F) == 0:
+                out.append(n & 0x7F)
+                break
+            out.append((n & 0x7F) | 0x80)
+            n >>= 7
+        self.parts.append(bytes(out))
+
+    def write_i32(self, n: int) -> None:
+        self.write_varint(_zigzag_encode(n))
+
+    def write_i64(self, n: int) -> None:
+        self.write_varint(_zigzag_encode(n))
+
+    def write_binary(self, b: bytes) -> None:
+        self.write_varint(len(b))
+        self.parts.append(b)
+
+    def _field_header(self, fid: int, last_id: int, ctype: int) -> int:
+        delta = fid - last_id
+        if 1 <= delta <= 15:
+            self.write_byte((delta << 4) | ctype)
+        else:
+            self.write_byte(ctype)
+            self.write_i32(fid)
+        return fid
+
+    def write_struct(self, fields: list[tuple[int, int, Any]]) -> None:
+        last_id = 0
+        for fid, ctype, val in fields:
+            if ctype in (1, 2):
+                actual = 1 if val else 2
+                last_id = self._field_header(fid, last_id, actual)
+                continue
+            last_id = self._field_header(fid, last_id, ctype)
+            self._write_val(ctype, val)
+        self.write_byte(0)
+
+    def _write_val(self, ctype: int, val: Any) -> None:
+        if ctype in (4, 5):
+            self.write_i32(int(val))
+        elif ctype == 6:
+            self.write_i64(int(val))
+        elif ctype == 8:
+            raw = val.encode("utf-8") if isinstance(val, str) else bytes(val)
+            self.write_binary(raw)
+        elif ctype == 9:
+            etype, items = val
+            n = len(items)
+            if n < 15:
+                self.write_byte((n << 4) | etype)
+            else:
+                self.write_byte(0xF0 | etype)
+                self.write_varint(n)
+            for item in items:
+                self._write_val(etype, item)
+        elif ctype == 12:
+            self.write_struct(val)
+        else:
+            raise ValueError(f"不支持写入 Thrift 类型：{ctype}")
+
+    def getvalue(self) -> bytes:
+        return b"".join(self.parts)
+
+
+def _decompress_page(raw: bytes, codec: int, uncompressed_size: int) -> bytes:
+    if codec == 0:
+        return raw
+    if codec == 2:
+        import gzip
+
+        return gzip.decompress(raw)
+    if codec == 6:
+        import zstandard
+
+        return zstandard.ZstdDecompressor().decompress(raw, max_output_size=max(uncompressed_size, 1))
+    raise ValueError(f"当前环境未安装 duckdb 或 pyarrow，暂不支持该 Parquet 压缩编码（codec={codec}）")
+
+
+def _read_rle_bitpacked_hybrid(buf: bytes, pos: int, bit_width: int, count: int) -> tuple[list[int], int]:
+    """读取 Parquet RLE / Bit-Packed Hybrid 整数序列（用于 definition levels 与字典索引）。"""
+    import struct
+
+    if bit_width == 0:
+        return [0] * count, pos
+    out: list[int] = []
+    byte_width = (bit_width + 7) // 8
+    mask = (1 << bit_width) - 1
+    r = _CompactReader(buf, pos)
+    while len(out) < count:
+        header = r.read_varint()
+        if header & 1:
+            num_groups = header >> 1
+            total_vals = num_groups * 8
+            total_bytes = num_groups * bit_width
+            chunk = r.buf[r.pos:r.pos + total_bytes]
+            r.pos += total_bytes
+            acc = int.from_bytes(chunk, "little")
+            for _ in range(total_vals):
+                if len(out) < count:
+                    out.append(acc & mask)
+                acc >>= bit_width
+        else:
+            run_len = header >> 1
+            val_bytes = r.buf[r.pos:r.pos + byte_width]
+            r.pos += byte_width
+            val = int.from_bytes(val_bytes, "little")
+            take = min(run_len, count - len(out))
+            out.extend([val] * take)
+    return out, r.pos
+
+
+def _decode_plain_values(buf: bytes, pos: int, ptype: int, count: int) -> tuple[list[Any], int]:
+    import struct
+
+    vals: list[Any] = []
+    if ptype == 0:  # BOOLEAN
+        num_bytes = (count + 7) // 8
+        raw = buf[pos:pos + num_bytes]
+        pos += num_bytes
+        for i in range(count):
+            vals.append(bool((raw[i // 8] >> (i % 8)) & 1))
+        return vals, pos
+    if ptype == 1:  # INT32
+        fmt = f"<{count}i"
+        sz = 4 * count
+        vals = list(struct.unpack_from(fmt, buf, pos))
+        return vals, pos + sz
+    if ptype == 2:  # INT64
+        fmt = f"<{count}q"
+        sz = 8 * count
+        vals = list(struct.unpack_from(fmt, buf, pos))
+        return vals, pos + sz
+    if ptype == 4:  # FLOAT
+        fmt = f"<{count}f"
+        sz = 4 * count
+        vals = list(struct.unpack_from(fmt, buf, pos))
+        return vals, pos + sz
+    if ptype == 5:  # DOUBLE
+        fmt = f"<{count}d"
+        sz = 8 * count
+        vals = list(struct.unpack_from(fmt, buf, pos))
+        return vals, pos + sz
+    if ptype == 6:  # BYTE_ARRAY
+        for _ in range(count):
+            ln = struct.unpack_from("<I", buf, pos)[0]
+            pos += 4
+            raw = buf[pos:pos + ln]
+            pos += ln
+            try:
+                vals.append(raw.decode("utf-8"))
+            except UnicodeDecodeError:
+                vals.append(raw.hex())
+        return vals, pos
+    raise ValueError(f"不支持的 Parquet 物理列类型：{ptype}")
+
+
+def _read_parquet_pure_python(path: str, max_rows: int | None = None) -> tuple[list[str], list[list[Any]]]:
+    """零外部依赖读取标准 Apache Parquet v1 文件（PAR1 魔数 + Compact Thrift 元数据）。"""
+    import struct
+
+    raw = open(path, "rb").read()
+    if len(raw) < 12 or raw[:4] != b"PAR1" or raw[-4:] != b"PAR1":
+        raise ValueError("不是合法的 Apache Parquet（PAR1）文件")
+    footer_len = struct.unpack("<I", raw[-8:-4])[0]
+    footer_start = len(raw) - 8 - footer_len
+    if footer_start < 4:
+        raise ValueError("Parquet 页脚长度损坏")
+    meta = _CompactReader(raw, footer_start).read_struct()
+    schema_elems = meta.get(2) or []
+    if len(schema_elems) < 2:
+        return [], []
+
+    leaf_cols: list[tuple[str, int, bool]] = []
+    for elem in schema_elems[1:]:
+        if elem.get(5, 0):  # num_children > 0 表示嵌套组节点
+            continue
+        col_name = elem[4].decode("utf-8", errors="replace") if isinstance(elem.get(4), bytes) else str(elem.get(4, ""))
+        ptype = int(elem.get(1, 6))
+        is_optional = int(elem.get(3, 1)) == 1  # repetition_type: 0=REQUIRED, 1=OPTIONAL
+        leaf_cols.append((col_name, ptype, is_optional))
+
+    col_names = [c[0] for c in leaf_cols]
+    col_data: list[list[Any]] = [[] for _ in leaf_cols]
+    row_groups = meta.get(4) or []
+
+    for rg in row_groups:
+        chunks = rg.get(1) or []
+        for c_idx, (col_name, ptype, is_optional) in enumerate(leaf_cols):
+            if c_idx >= len(chunks):
+                break
+            cmeta = chunks[c_idx].get(3) or {}
+            codec = int(cmeta.get(4, 0))
+            num_values = int(cmeta.get(5, 0))
+            dict_offset = cmeta.get(10)
+            data_offset = int(cmeta.get(9, 0))
+            pos = int(dict_offset) if dict_offset is not None else data_offset
+            dictionary: list[Any] | None = None
+            read_vals = 0
+            while read_vals < num_values:
+                pr = _CompactReader(raw, pos)
+                phdr = pr.read_struct()
+                pos = pr.pos
+                page_type = int(phdr.get(1, 0))
+                uncomp_sz = int(phdr.get(2, 0))
+                comp_sz = int(phdr.get(3, 0))
+                page_raw = raw[pos:pos + comp_sz]
+                pos += comp_sz
+                page_buf = _decompress_page(page_raw, codec, uncomp_sz)
+                if page_type == 2:  # DICTIONARY_PAGE
+                    dhdr = phdr.get(7) or {}
+                    dcount = int(dhdr.get(1, 0))
+                    dictionary, _ = _decode_plain_values(page_buf, 0, ptype, dcount)
+                    continue
+                if page_type != 0:  # 仅处理 DATA_PAGE v1
+                    raise ValueError(f"暂不支持 Parquet 页类型：{page_type}")
+                dph = phdr.get(5) or {}
+                p_nvals = int(dph.get(1, 0))
+                encoding = int(dph.get(2, 0))
+                ppos = 0
+                if is_optional:
+                    rle_len = struct.unpack_from("<I", page_buf, ppos)[0]
+                    ppos += 4
+                    def_levels, _ = _read_rle_bitpacked_hybrid(page_buf, ppos, 1, p_nvals)
+                    ppos += rle_len
+                else:
+                    def_levels = [1] * p_nvals
+                non_null_count = sum(1 for dl in def_levels if dl > 0)
+                if encoding == 0:  # PLAIN
+                    decoded, _ = _decode_plain_values(page_buf, ppos, ptype, non_null_count)
+                elif encoding in (2, 8) and dictionary is not None:  # PLAIN_DICTIONARY / RLE_DICTIONARY
+                    bw = page_buf[ppos]
+                    ppos += 1
+                    idxs, _ = _read_rle_bitpacked_hybrid(page_buf, ppos, bw, non_null_count)
+                    decoded = [dictionary[idx] for idx in idxs]
+                else:
+                    raise ValueError(f"暂不支持 Parquet 页编码：{encoding}")
+                it = iter(decoded)
+                for dl in def_levels:
+                    col_data[c_idx].append(next(it) if dl > 0 else None)
+                read_vals += p_nvals
+        if max_rows is not None and col_data and len(col_data[0]) >= max_rows:
+            break
+
+    total = len(col_data[0]) if col_data else 0
+    if max_rows is not None:
+        total = min(total, max_rows)
+    rows = [[col_data[c][r] for c in range(len(leaf_cols))] for r in range(total)]
+    return col_names, rows
+
+
+def write_simple_parquet(path: str, columns: list[str], rows: list[list[Any]]) -> None:
+    """生成标准 Apache Parquet v1（PAR1）文件：优先使用 pyarrow / duckdb，无依赖时使用内置编码器。"""
+    import importlib
+    import struct
+
+    try:
+        duckdb = importlib.import_module("duckdb")
+        conn = duckdb.connect(":memory:")
+        try:
+            qcols = ", ".join('"' + c.replace('"', '""') + '" VARCHAR' for c in columns)
+            conn.execute(f"CREATE TABLE _tmp ({qcols})")
+            if rows:
+                ph = ", ".join(["?"] * len(columns))
+                conn.executemany(f"INSERT INTO _tmp VALUES ({ph})", rows)
+            esc = str(path).replace("'", "''")
+            conn.execute(f"COPY _tmp TO '{esc}' (FORMAT PARQUET)")
+            return
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001
+        pass
+
+    num_rows = len(rows)
+    schema_structs: list[list[tuple[int, int, Any]]] = [
+        [(4, 8, "schema"), (5, 5, len(columns))],
+    ]
+    col_types: list[int] = []
+    for c_idx, col_name in enumerate(columns):
+        ptype = 6  # default BYTE_ARRAY (UTF8)
+        saw_val = False
+        for r in rows:
+            v = r[c_idx] if c_idx < len(r) else None
+            if v is None:
+                continue
+            saw_val = True
+            if isinstance(v, bool):
+                ptype = 0
+            elif isinstance(v, int):
+                ptype = 2 if ptype in (6, 2) else 5
+            elif isinstance(v, float):
+                ptype = 5
+            else:
+                ptype = 6
+                break
+        if not saw_val:
+            ptype = 6
+        col_types.append(ptype)
+        elem_fields: list[tuple[int, int, Any]] = [
+            (1, 5, ptype),
+            (3, 5, 1),  # OPTIONAL
+            (4, 8, col_name),
+        ]
+        if ptype == 6:
+            elem_fields.append((6, 5, 0))  # ConvertedType.UTF8
+        schema_structs.append(elem_fields)
+
+    body = bytearray(b"PAR1")
+    col_chunks: list[list[tuple[int, int, Any]]] = []
+
+    for c_idx, (col_name, ptype) in enumerate(zip(columns, col_types)):
+        vals = [r[c_idx] if c_idx < len(r) else None for r in rows]
+        # RLE bit-packed definition levels (bit_width = 1)
+        def_bits = bytearray()
+        non_nulls = []
+        for i in range(0, num_rows, 8):
+            group = vals[i:i + 8]
+            b = 0
+            for bit_i, gv in enumerate(group):
+                if gv is not None:
+                    b |= 1 << bit_i
+                    non_nulls.append(gv)
+            def_bits.append(b)
+        num_groups = (num_rows + 7) // 8
+        rle_w = _CompactWriter()
+        if num_groups > 0:
+            rle_w.write_varint((num_groups << 1) | 1)
+            rle_w.parts.append(bytes(def_bits))
+        rle_payload = rle_w.getvalue()
+        def_block = struct.pack("<I", len(rle_payload)) + rle_payload
+
+        val_buf = bytearray()
+        if ptype == 0:
+            nb = (len(non_nulls) + 7) // 8
+            bits = bytearray(nb)
+            for i, bv in enumerate(non_nulls):
+                if bv:
+                    bits[i // 8] |= 1 << (i % 8)
+            val_buf.extend(bits)
+        elif ptype == 2:
+            for iv in non_nulls:
+                val_buf.extend(struct.pack("<q", int(iv)))
+        elif ptype == 5:
+            for fv in non_nulls:
+                val_buf.extend(struct.pack("<d", float(fv)))
+        else:
+            for sv in non_nulls:
+                sb = str(sv).encode("utf-8")
+                val_buf.extend(struct.pack("<I", len(sb)))
+                val_buf.extend(sb)
+
+        page_data = def_block + bytes(val_buf)
+        ph_w = _CompactWriter()
+        ph_w.write_struct([
+            (1, 5, 0),  # DATA_PAGE
+            (2, 5, len(page_data)),
+            (3, 5, len(page_data)),
+            (5, 12, [
+                (1, 5, num_rows),
+                (2, 5, 0),  # PLAIN
+                (3, 5, 3),  # RLE
+                (4, 5, 3),  # RLE
+            ]),
+        ])
+        page_hdr = ph_w.getvalue()
+        page_offset = len(body)
+        body.extend(page_hdr)
+        body.extend(page_data)
+        total_col_sz = len(page_hdr) + len(page_data)
+        col_chunks.append([
+            (2, 6, page_offset),
+            (3, 12, [
+                (1, 5, ptype),
+                (2, 9, (5, [0, 3])),
+                (3, 9, (8, [col_name])),
+                (4, 5, 0),  # UNCOMPRESSED
+                (5, 6, num_rows),
+                (6, 6, total_col_sz),
+                (7, 6, total_col_sz),
+                (9, 6, page_offset),
+            ]),
+        ])
+
+    total_byte_size = len(body) - 4
+    fm_w = _CompactWriter()
+    fm_w.write_struct([
+        (1, 5, 1),  # version 1
+        (2, 9, (12, schema_structs)),
+        (3, 6, num_rows),
+        (4, 9, (12, [[(1, 9, (12, col_chunks)), (2, 6, total_byte_size), (3, 6, num_rows)]])) if num_rows >= 0 else (4, 9, (12, [])),
+    ])
+    footer = fm_w.getvalue()
+    body.extend(footer)
+    body.extend(struct.pack("<I", len(footer)))
+    body.extend(b"PAR1")
+    with open(path, "wb") as fh:
+        fh.write(body)
+
+
+def read_parquet_table(path: str, *, max_rows: int | None = None) -> tuple[list[str], list[list[Any]]]:
+    """读取本地 Parquet 文件为 (columns, rows)：优先使用 duckdb 或 pyarrow，回退到内置纯 Python 解析器。"""
+    import importlib
+
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"Parquet 文件不存在：{path}")
+
+    try:
+        duckdb = importlib.import_module("duckdb")
+        conn = duckdb.connect(":memory:")
+        try:
+            esc = os.path.realpath(path).replace("'", "''")
+            lim = f" LIMIT {int(max_rows)}" if max_rows is not None else ""
+            cur = conn.execute(f"SELECT * FROM read_parquet('{esc}'){lim}")
+            cols = [str(d[0]) for d in (cur.description or [])]
+            rows = [[_jsonable(v) for v in r] for r in cur.fetchall()]
+            return cols, rows
+        finally:
+            conn.close()
+    except ImportError:
+        pass
+
+    try:
+        pq = importlib.import_module("pyarrow.parquet")
+        tbl = pq.read_table(path)
+        if max_rows is not None:
+            tbl = tbl.slice(0, max_rows)
+        cols = list(tbl.column_names)
+        pydict = tbl.to_pydict()
+        n = tbl.num_rows
+        rows = [[_jsonable(pydict[c][i]) for c in cols] for i in range(n)]
+        return cols, rows
+    except ImportError:
+        pass
+
+    return _read_parquet_pure_python(path, max_rows=max_rows)
+
+
+_PARQUET_CACHE: OrderedDict[tuple[str, Any], str] = OrderedDict()
+_PARQUET_CACHE_MAX = 16
+
+
+def _ensure_parquet_sqlite(source: Any) -> str:
+    """将 Parquet 文件或目录物化为带文件指纹校验的本地只读缓存 SQLite，使连接池、探查与 RLS 全链路无缝复用。"""
+    import tempfile
+    from pathlib import Path
+
+    raw_target = str(source.database or "").strip()
+    if not raw_target:
+        raise ValueError("Parquet 数据源需要填写文件路径")
+    target = Path(raw_target)
+    if not target.exists():
+        raise FileNotFoundError(f"Parquet 路径不存在：{raw_target}")
+
+    files: list[Path]
+    if target.is_dir():
+        files = sorted(p for p in target.glob("*.parquet") if p.is_file())
+        if not files:
+            raise ValueError(f"目录中没有找到 .parquet 文件：{raw_target}")
+    else:
+        files = [target]
+
+    opts = getattr(source, "options", None) or {}
+    explicit_tbl = str(opts.get("parquet_table") or "").strip() if isinstance(opts, dict) else ""
+    fp_key = (
+        os.path.realpath(raw_target),
+        explicit_tbl,
+        tuple((os.path.realpath(str(f)), _fingerprint(str(f))) for f in files),
+    )
+    cached_db = _PARQUET_CACHE.get(fp_key)
+    if cached_db and os.path.isfile(cached_db):
+        _PARQUET_CACHE.move_to_end(fp_key)
+        return cached_db
+
+    cache_dir = Path(tempfile.gettempdir()) / "agentlab_parquet_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(repr(fp_key).encode("utf-8")).hexdigest()[:20]
+    db_file = str(cache_dir / f"pq_{digest}.db")
+    tmp_db = f"{db_file}.tmp.{os.getpid()}"
+
+    conn = sqlite3.connect(tmp_db, factory=_DqsOffConnection)
+    try:
+        used_names: set[str] = set()
+        for fpath in files:
+            cols, rows = read_parquet_table(str(fpath))
+            base_name = _parquet_ident(explicit_tbl if (explicit_tbl and len(files) == 1) else fpath.stem)
+            tname = base_name
+            suffix = 2
+            while tname.lower() in used_names:
+                tname = f"{base_name}_{suffix}"
+                suffix += 1
+            used_names.add(tname.lower())
+            if not cols:
+                continue
+            q_tbl = '"' + tname.replace('"', '""') + '"'
+            col_defs = []
+            for idx, c in enumerate(cols):
+                aff = "TEXT"
+                for r in rows[:200]:
+                    v = r[idx] if idx < len(r) else None
+                    if v is None:
+                        continue
+                    if isinstance(v, bool):
+                        aff = "INTEGER"
+                    elif isinstance(v, int):
+                        aff = "INTEGER"
+                    elif isinstance(v, float):
+                        aff = "REAL"
+                    break
+                q_c = '"' + c.replace('"', '""') + '"'
+                col_defs.append(f"{q_c} {aff}")
+            conn.execute(f"CREATE TABLE {q_tbl} ({', '.join(col_defs)})")
+            if rows:
+                ph = ", ".join(["?"] * len(cols))
+                conn.executemany(f"INSERT INTO {q_tbl} VALUES ({ph})", rows)
+        conn.commit()
+    finally:
+        conn.close()
+
+    os.replace(tmp_db, db_file)
+    _PARQUET_CACHE[fp_key] = db_file
+    while len(_PARQUET_CACHE) > _PARQUET_CACHE_MAX:
+        _, evicted = _PARQUET_CACHE.popitem(last=False)
+        with suppress(OSError):
+            os.remove(evicted)
+    return db_file
+
+
 def _sqlite_extra() -> dict[str, Any]:
     """每个 SQLite engine 都带的连接参数：关 DQS。"""
     return {"connect_args": {"factory": _DqsOffConnection}}
@@ -347,9 +1014,9 @@ def engine_args(source: Any) -> tuple[str, dict[str, Any]]:
     INSERT/UPDATE/DELETE 开头的语句前隐式开事务，WITH 开头的直接自动提交）。
     所以只读不能只靠猜，连接本身就得写不进去：
 
-    - SQLite：以 mode=ro 打开文件，写操作由 SQLite 自己拒绝。
+    - SQLite / Parquet：以 mode=ro 打开文件，写操作由 SQLite 自己拒绝。
     - PostgreSQL：会话的默认事务只读。能关掉它的 SET / set_config() 守卫都拦。
-    - MySQL / MariaDB：会话事务只读。能关掉它的只有 SET，守卫拦。
+    - MySQL / MariaDB / StarRocks / Doris：会话事务只读。能关掉它的只有 SET，守卫拦。
     - Oracle：没有会话级只读开关，只剩守卫这一道——只读数据源请配只读账号。
 
     SQLite 不论只读与否都关 DQS（见 _DqsOffConnection）。source 带 immutable
@@ -357,15 +1024,20 @@ def engine_args(source: Any) -> tuple[str, dict[str, Any]]:
     打开，不看 readonly 字段：快照文件发布后就不再变，immutable 让 SQLite 不加锁、
     不找日志文件，同时也写不进去。
     """
+    from urllib.parse import quote
+
     url = build_url(source, reveal=True)
     kind = (source.kind or "").lower()
+    if kind == "parquet":
+        backing = _ensure_parquet_sqlite(source)
+        return f"{_DRIVERS['sqlite']}:///file:{quote(backing)}?mode=ro&uri=true", _sqlite_extra()
     if kind == "sqlite":
         return _sqlite_url(source, url), _sqlite_extra()
     if not source.readonly:
         return url, {}
     if kind in ("postgres", "postgresql"):
         return url, {"connect_args": {"server_settings": {"default_transaction_read_only": "on"}}}
-    if kind in ("mysql", "mariadb"):
+    if kind in ("mysql", "mariadb", "starrocks", "doris"):
         return url, {"connect_args": {"init_command": "SET SESSION TRANSACTION READ ONLY"}}
     return url, {}
 
@@ -408,20 +1080,29 @@ def query_timeout_problem(options: dict[str, Any] | None) -> str | None:
 
 
 def masked_columns(options: dict[str, Any] | None) -> list[str]:
-    """options.mask_columns → 列名列表（去空白、去重，保持顺序）。列表和「a, b」这样的文字都认。"""
-    raw = (options or {}).get(MASK_COLUMNS_OPTION)
-    items = _MASK_SPLIT.split(raw) if isinstance(raw, str) else raw if isinstance(raw, list) else []
+    """options.mask_columns / options.masked_columns → 列名列表（去空白、去重，保持顺序）。列表和「a, b」这样的文字都认。"""
+    opts = options or {}
+    items: list[Any] = []
+    for key in (MASK_COLUMNS_OPTION, "masked_columns"):
+        raw = opts.get(key)
+        if isinstance(raw, str):
+            items.extend(_MASK_SPLIT.split(raw))
+        elif isinstance(raw, list):
+            items.extend(raw)
     return list(dict.fromkeys(str(c).strip() for c in items if isinstance(c, (str, int)) and str(c).strip()))
 
 
 def mask_columns_problem(options: dict[str, Any] | None) -> str | None:
     """保存数据源时查一下遮罩列填得对不对；没填、或者填对了返回 None。"""
-    raw = (options or {}).get(MASK_COLUMNS_OPTION)
-    if raw is None or raw == "" or raw == []:
-        return None
-    if isinstance(raw, str) or (isinstance(raw, list) and all(isinstance(c, str) for c in raw)):
-        return None
-    return f"遮罩的列需要填写列名，用逗号分隔，例如「phone, email」；当前为「{raw}」"
+    opts = options or {}
+    for key in (MASK_COLUMNS_OPTION, "masked_columns"):
+        raw = opts.get(key)
+        if raw is None or raw == "" or raw == []:
+            continue
+        if isinstance(raw, str) or (isinstance(raw, list) and all(isinstance(c, str) for c in raw)):
+            continue
+        return f"遮罩的列需要填写列名，用逗号分隔，例如「phone, email」；当前为「{raw}」"
+    return None
 
 
 def query_timeout(source: Any) -> float:
@@ -759,6 +1440,7 @@ _TIMEOUT_MARKERS = (
     "statement timeout",                   # PostgreSQL（英文环境）
     "maximum statement execution time",    # MySQL 3024
     "max_statement_time",                  # MariaDB 1969
+    "query timeout",                       # StarRocks / Doris query_timeout
     "dpy-4024", "dpi-1067", "call timeout",  # python-oracledb：call timeout of N ms exceeded（驱动自己的话，不随服务器语言变）
 )
 
@@ -916,7 +1598,27 @@ async def _server_deadline(conn: AsyncConnection, kind: str, deadline: _Deadline
                 pass
         return
 
-    if kind == "sqlite":
+    if kind in ("starrocks", "doris"):
+        sec_int = max(1, int(deadline.remaining_seconds() + 0.999))
+        try:
+            await conn.execute(text(f"SET SESSION query_timeout = {sec_int}"))
+        except Exception as e:  # noqa: BLE001
+            logger.warning("OLAP 语句时限没下发成功（%s），只剩服务端兜底", e)
+            yield
+            return
+        cancelled = False
+        try:
+            yield
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        finally:
+            if not cancelled:
+                with suppress(Exception):
+                    await conn.execute(text("SET SESSION query_timeout = DEFAULT"))
+        return
+
+    if kind in ("sqlite", "parquet"):
         driver = await _driver(conn)
         raw_conn = getattr(driver, "_conn", None)
         if raw_conn is not None:
@@ -1012,9 +1714,16 @@ class RowCollector:
         self._full = len(self.rows) >= self.limits.max_rows or self.size >= self.limits.max_bytes
         return True
 
+    def push_many(self, rows: Any) -> bool:
+        """批量推入多行原始记录（自动转换为 JSON 兼容结构），一旦触发截断立即返回 False。"""
+        for row in rows:
+            if not self.take([_jsonable(v) for v in row]):
+                return False
+        return True
+
 
 async def run_query(
-    source: Any, sql: str, *, limits: QueryLimits | None = None
+    source: Any, sql: str, *, limits: QueryLimits | None = None, principal: Any | None = None
 ) -> QueryResult:
     """执行一条查询。守卫先过，再谈执行。
 
@@ -1038,6 +1747,10 @@ async def run_query(
         if hit := guard.schema_reference(statement, forbidden, dialect=kind):
             raise SqlRejected(f"「{source.name}」只能按表名查询（如 FROM records），不能在表名前加库名「{hit}.」："
                               "这张表只给看这次运行能看的那些行")
+    from app.data.rls import apply_rls, has_rls_policies
+
+    if has_rls_policies(source):
+        statement = apply_rls(statement, source, principal=principal)
     prelude: tuple[str, ...] = tuple(getattr(source, "prelude", None) or ())
     attach: tuple[tuple[str, str], ...] = tuple(getattr(source, "attach", None) or ())
     if attach and (kind != "sqlite" or not source.readonly):

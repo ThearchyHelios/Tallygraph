@@ -9,6 +9,9 @@ import { Notice, Spinner, confirmDialog, isComposing, toast } from '../../compon
 import { useLeaveGuard } from '../../lib/leave'
 import { CATALOG_ASSISTANT_TEXT as T, CATALOG_STATUS_LABEL } from '../../lib/terms'
 import { Markdown } from '../../run/Markdown'
+import {
+  SmartChart, SMART_CHART_MODES, analyzeSmartColumns, defaultSmartChartMode, type SmartChartMode,
+} from '../../run/SmartChart'
 import { beforeStatusShown, patchBeforeText, patchValueText } from '../../run/catalogPatch'
 import {
   ASSISTANT_MAX_CHARS, ASSISTANT_MAX_SAVE, QUERY_ROWS_SHOWN, applyEvent, applyPreview, assistantChangesOf, blankColumnsOf, blankLeadOf,
@@ -401,6 +404,29 @@ const AssistantTurnView = memo(function AssistantTurnView({ turn, pending, saved
 /** 助手跑过的一条只读查询：摘要写行数（失败写原因），展开看 SQL 和前几行 */
 function QueryBlock({ part }: { part: Extract<TurnPart, { kind: 'query' }> }) {
   const failed = !!part.error
+  const chartMeta = useMemo(
+    () => (!failed && part.columns.length > 0 && part.rows.length > 0 ? analyzeSmartColumns(part.columns, part.rows) : null),
+    [failed, part.columns, part.rows],
+  )
+  const defaultMode = defaultSmartChartMode(
+    chartMeta ?? { canChart: false, hasDateTrend: false },
+    part.rows.length,
+    !part.truncated,
+  )
+  const [viewMode, setViewMode] = useState<SmartChartMode>(defaultMode)
+  const userTouched = useRef(false)
+
+  useEffect(() => {
+    if (!userTouched.current) setViewMode(defaultMode)
+  }, [defaultMode])
+
+  const pickMode = (mode: SmartChartMode) => {
+    userTouched.current = true
+    setViewMode(mode)
+  }
+
+  const pillModes = SMART_CHART_MODES.filter((m) => m.key !== 'combo' || (chartMeta?.metricIndices.length ?? 0) >= 1)
+
   return (
     <details className="group rounded-lg border bg-bg text-2xs" data-assistant-part="query" data-assistant-query={failed ? 'error' : 'ok'}>
       <summary className="flex cursor-pointer select-none items-start gap-1.5 px-2.5 py-1.5 text-dim outline-none hover:text-fg focus-visible:ring-2 focus-visible:ring-[var(--accent)]">
@@ -411,24 +437,63 @@ function QueryBlock({ part }: { part: Extract<TurnPart, { kind: 'query' }> }) {
         <pre className="mono max-h-40 overflow-auto whitespace-pre-wrap break-words rounded bg-panel px-2 py-1.5 text-2xs" data-assistant-query-sql="">{part.sql}</pre>
         {!failed && (part.rows.length > 0 && part.columns.length > 0
           ? (
-            <div className="overflow-x-auto">
-              <table className="w-full border-collapse text-2xs" data-assistant-query-rows="">
-                <caption className="pb-1 text-left text-faint">
-                  {T.queryRows(Math.min(part.rows.length, QUERY_ROWS_SHOWN), part.rowCount, part.truncated)}
-                </caption>
-                <thead>
-                  <tr className="border-b text-left text-faint">
-                    {part.columns.map((c) => <th key={c} scope="col" className="mono px-1.5 py-1 font-medium">{c}</th>)}
-                  </tr>
-                </thead>
-                <tbody>
-                  {part.rows.slice(0, QUERY_ROWS_SHOWN).map((r, i) => (
-                    <tr key={i} className="border-b border-hairline last:border-b-0">
-                      {part.columns.map((c, j) => <td key={c} className="mono px-1.5 py-1 align-top break-all">{cellText(r[j])}</td>)}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+            <div className="space-y-1.5">
+              {chartMeta?.canChart && (
+                <div className="overflow-hidden rounded border bg-panel">
+                  <div className="flex flex-wrap items-center gap-1 border-b bg-elev px-1.5 py-1" data-result-toolbar="">
+                    <div className="inline-flex flex-wrap items-center gap-0.5 rounded border bg-panel p-0.5" role="group" aria-label="查询结果视图切换">
+                      {pillModes.map(({ key, short, label, Icon }) => (
+                        <button
+                          key={key}
+                          type="button"
+                          aria-pressed={viewMode === key}
+                          title={label}
+                          data-result-view={key}
+                          onClick={() => pickMode(key)}
+                          className={clsx(
+                            'inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors',
+                            viewMode === key ? 'bg-accent-soft font-medium text-[var(--accent)]' : 'text-dim hover:text-fg',
+                          )}
+                        >
+                          <Icon size={10} aria-hidden />
+                          <span>{short}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  {viewMode !== 'table' && (
+                    <SmartChart
+                      columns={part.columns}
+                      rows={part.rows}
+                      dense
+                      borderless
+                      mode={viewMode}
+                      onModeChange={pickMode}
+                    />
+                  )}
+                </div>
+              )}
+              {viewMode !== 'pivot' && (
+                <div className="overflow-x-auto">
+                  <table className="w-full border-collapse text-2xs" data-assistant-query-rows="">
+                    <caption className="pb-1 text-left text-faint">
+                      {T.queryRows(Math.min(part.rows.length, QUERY_ROWS_SHOWN), part.rowCount, part.truncated)}
+                    </caption>
+                    <thead>
+                      <tr className="border-b text-left text-faint">
+                        {part.columns.map((c) => <th key={c} scope="col" className="mono px-1.5 py-1 font-medium">{c}</th>)}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {part.rows.slice(0, QUERY_ROWS_SHOWN).map((r, i) => (
+                        <tr key={i} className="border-b border-hairline last:border-b-0">
+                          {part.columns.map((c, j) => <td key={c} className="mono px-1.5 py-1 align-top break-all">{cellText(r[j])}</td>)}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </div>
           )
           : <p className="text-faint">{part.rowCount > 0 ? T.queryRows(0, part.rowCount, part.truncated) : T.queryEmpty}</p>)}

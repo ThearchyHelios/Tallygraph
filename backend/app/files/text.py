@@ -34,22 +34,26 @@ TEXT_KIND = "file_text"
 _PENDING: set[asyncio.Task[Any]] = set()
 
 
-def _cache_path(sha: str) -> Path:
-    return files_root() / "_text" / sha[:2] / f"{sha}.json"
+def _cache_path(sha: str, *, multimodal: bool = False) -> Path:
+    suffix = ".mm.json" if multimodal else ".json"
+    return files_root() / "_text" / sha[:2] / f"{sha}{suffix}"
 
 
 def drop_cache(sha: str) -> None:
-    try:
-        _cache_path(sha).unlink(missing_ok=True)
-    except (OSError, ValueError):
-        pass
+    for mm in (False, True):
+        try:
+            _cache_path(sha, multimodal=mm).unlink(missing_ok=True)
+        except (OSError, ValueError):
+            pass
 
 
 def extract_text(sha: str, name: str, mime: str) -> tuple[str | None, str | None]:
     """(全文, 抽不出的原因)。按内容哈希缓存：同一份内容只抽一次。"""
+    from app.files.multimodal import extract_multimodal, is_multimodal_enabled
     from app.memory.parsing import UnsupportedDocument, extract
 
-    cache = _cache_path(sha)
+    mm_on = is_multimodal_enabled()
+    cache = _cache_path(sha, multimodal=mm_on)
     try:
         cached = json.loads(cache.read_text(encoding="utf-8"))
         if isinstance(cached, dict):
@@ -61,8 +65,19 @@ def extract_text(sha: str, name: str, mime: str) -> tuple[str | None, str | None
         return None, "文件不在了或者内容被改动过"
     text: str | None = None
     problem: str | None = None
-    if mime.startswith("image/"):
-        problem = "这是图片，抽不出文字"
+    is_svg = mime == "image/svg+xml" or str(name or "").lower().endswith(".svg")
+    if mime.startswith("image/") or is_svg:
+        if mm_on:
+            try:
+                mm_res = extract_multimodal(raw, mime, name)
+                text = str(mm_res.get("text") or "").strip() or None
+                if text is None:
+                    problem = "这是图片，抽不出文字"
+            except Exception as e:  # noqa: BLE001
+                logger.warning("附件 %s 多模态解析出错", name, exc_info=True)
+                problem = f"读取出错：{type(e).__name__}"
+        else:
+            problem = "这是图片，抽不出文字"
     else:
         try:
             text = extract(raw, name, mime, tables=True)
@@ -72,7 +87,15 @@ def extract_text(sha: str, name: str, mime: str) -> tuple[str | None, str | None
             logger.warning("附件 %s 抽取文字出错", name, exc_info=True)
             problem = f"读取出错：{type(e).__name__}"
         if text is not None and not text.strip():
-            text, problem = None, "没有抽出文字（可能是扫描件）"
+            if mm_on:
+                mm_res = extract_multimodal(raw, mime, name)
+                mm_txt = str(mm_res.get("text") or "").strip()
+                if mm_txt and mm_res.get("vision_used"):
+                    text, problem = mm_txt, None
+                else:
+                    text, problem = None, "没有抽出文字（可能是扫描件）"
+            else:
+                text, problem = None, "没有抽出文字（可能是扫描件）"
     try:
         # 临时文件名带随机后缀（core/atomic）：两个进程同时抽同一个附件，不会一个把另一个写到一半的改名过去
         atomic.write_text(cache, json.dumps({"text": text, "problem": problem}, ensure_ascii=False))

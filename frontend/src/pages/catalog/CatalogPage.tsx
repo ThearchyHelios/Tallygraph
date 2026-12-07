@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react'
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import {
-  ArrowLeft, BookMarked, Clock, Database, Download, ListFilter as ListFilterIcon, Network, ScanSearch, Sparkles, Upload,
+  ArrowLeft, BookMarked, Clock, Database, Download, GitFork, ListFilter as ListFilterIcon, Network, ScanSearch, Sparkles, Upload,
 } from 'lucide-react'
 import clsx from 'clsx'
 import { ApiError, api } from '../../api/client'
@@ -42,6 +42,8 @@ import { CanonicalEntitiesView } from './CanonicalEntitiesView'
 import type { SourceChangeCategory, SourceChangeCounts, SourceChangeResolveOut, SourceChangeStatusFilter } from '../../typesSource'
 import { dueCount, filterCounts, listParamsOf, progressOf, rowFromDetail, usageSummary, visibleRows, writeListParams } from './model'
 import type { ListFilter, ListParams, ListSort } from './model'
+
+const ErGraphView = lazy(() => import('./ErGraphView'))
 
 // ===========================================================================
 // 数据目录页（/data/catalog/:sourceId，选中一张表时 /data/catalog/:sourceId/:table）。
@@ -149,6 +151,7 @@ export function CatalogPage() {
   /** 变化视图：view=changes 时左栏是变化列表；cstatus、ccat 是筛选；change 是右栏打开的那一条 */
   const inChanges = isChangesView(params)
   const inEntities = params.get('view') === 'entities'
+  const inErGraph = params.get('view') === 'er'
   const changesParams = useMemo(() => changesParamsOf(params), [params])
   const pageView: PageView = inChanges ? 'changes' : review.view
   const inReview = pageView === 'review'
@@ -490,6 +493,26 @@ export function CatalogPage() {
       return next
     })
   }, [patchSearch])
+  const openErGraph = useCallback(() => {
+    patchSearch((prev) => {
+      const next = clearChanges(writeReviewParams(prev, { view: 'list', item: '' }))
+      next.set('view', 'er')
+      return next
+    })
+  }, [patchSearch])
+  const closeErGraph = useCallback(() => {
+    patchSearch((prev) => {
+      const next = new URLSearchParams(prev)
+      if (next.get('view') === 'er') next.delete('view')
+      return next
+    })
+  }, [patchSearch])
+  const openTableFromEr = useCallback((t: string) => {
+    const next = new URLSearchParams(carriedRef.current)
+    if (next.get('view') === 'er') next.delete('view')
+    const q = clearChanges(writeReviewParams(next, { view: 'list', item: '' })).toString()
+    navigate(`${base}/${encodeURIComponent(t)}${q ? `?${q}` : ''}`)
+  }, [navigate, base])
   /** 变化视图的筛选：替换当前这条历史 */
   const setChangesFilter = useCallback((p: { status?: SourceChangeStatusFilter; category?: SourceChangeCategory | null }) => {
     patchSearch((prev) => writeChangesParams(prev, p), { replace: true })
@@ -602,7 +625,20 @@ export function CatalogPage() {
   )
 
   let body: ReactNode
-  if (inEntities) {
+  if (inErGraph) {
+    body = (
+      <Suspense fallback={<div className="p-4"><Skeleton rows={8} height={36} gap={8} /></div>}>
+        <ErGraphView
+          sourceId={sourceId}
+          sourceName={source?.name ?? sourceId}
+          rows={rows}
+          selectedTable={table ?? null}
+          onOpenTable={openTableFromEr}
+          onBack={closeErGraph}
+        />
+      </Suspense>
+    )
+  } else if (inEntities) {
     body = (
       <CanonicalEntitiesView
         sourceId={sourceId}
@@ -725,6 +761,18 @@ export function CatalogPage() {
           <div className="flex shrink-0 items-center gap-1.5">
             {hasTables && headerProfile}
             {hasTables && headerDraft}
+            {hasTables && (
+              <button
+                type="button"
+                className={clsx('btn btn-sm', inErGraph && 'btn-primary')}
+                onClick={() => (inErGraph ? closeErGraph() : openErGraph())}
+                aria-label="关系图谱"
+                title="可视化查看表间外键与关联关系图谱，高亮核心事实表与孤岛表"
+                data-catalog-er-toggle=""
+              >
+                <GitFork size={11} aria-hidden /> <span className="hidden md:inline">关系图谱</span>
+              </button>
+            )}
             <button
               type="button"
               className={clsx('btn btn-sm', inEntities && 'btn-primary')}

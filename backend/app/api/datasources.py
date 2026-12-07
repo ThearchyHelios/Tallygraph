@@ -9,7 +9,7 @@ import logging
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Request, UploadFile
+from fastapi import APIRouter, Body, Depends, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
@@ -32,8 +32,10 @@ from app.data import introspect_jobs, source_objects
 from app.data import table_versions
 from app.data.engine import (
     CATALOG_DRAFT_GUIDANCE_OPTION, MASK_COLUMNS_OPTION, MAX_QUERY_TIMEOUT_S, QUERY_TIMEOUT_OPTION, SUPPORTED_KINDS,
-    SnapshotTampered, build_url, engine_args, engines, mask_columns_problem, masked_columns, query_timeout_problem,
+    SnapshotTampered, build_url, engine_args, engines, mask_columns_problem, masked_columns, query_timeout,
+    query_timeout_problem, run_query,
 )
+from app.data.guard import QueryLimits, SqlRejected
 from app.db.base import get_session, new_id
 from app.db.models import DataSource, ImportStaging, SourceSnapshot, TableImport, TableRecipe
 from app.tools.datasource import tool_names
@@ -315,11 +317,11 @@ _APP_FILES_REFUSED = ("数据库文件路径不能指向 AgentLab 自己的数�
 
 
 def _in_upload_dir(kind: str | None, database: str | None) -> bool:
-    return (kind or "").lower() == "sqlite" and table_versions.under_uploads(database)
+    return (kind or "").lower() in ("sqlite", "parquet") and table_versions.under_uploads(database)
 
 
 def _in_app_files(kind: str | None, database: str | None) -> bool:
-    return (kind or "").lower() == "sqlite" and table_versions.reaches_app_files(database)
+    return (kind or "").lower() in ("sqlite", "parquet") and table_versions.reaches_app_files(database)
 
 
 def _reserved_reason(kind: str | None, database: str | None) -> str | None:
@@ -434,6 +436,19 @@ async def list_kinds() -> dict[str, Any]:
              ]},
             {"value": "sqlite", "label": "SQLite（文件）", "default_port": None,
              "needs": ["database"], "hint": "「数据库文件路径」请填写 .db 文件的绝对路径",
+             "advanced": [_TIMEOUT_FIELD, _MASK_FIELD]},
+            {"value": "starrocks", "label": "StarRocks", "default_port": 9030,
+             "needs": ["host", "database", "username", "password"],
+             "hint": "使用 FE 查询端口（通常为 9030）；支持多 schema 探查",
+             "advanced": [{"key": "charset", "label": "字符集", "placeholder": "utf8mb4"},
+                          _TIMEOUT_FIELD, _MASK_FIELD]},
+            {"value": "doris", "label": "Apache Doris", "default_port": 9030,
+             "needs": ["host", "database", "username", "password"],
+             "hint": "使用 FE 查询端口（通常为 9030）；支持多 schema 探查",
+             "advanced": [{"key": "charset", "label": "字符集", "placeholder": "utf8mb4"},
+                          _TIMEOUT_FIELD, _MASK_FIELD]},
+            {"value": "parquet", "label": "Parquet（列存文件）", "default_port": None,
+             "needs": ["database"], "hint": "「数据库文件路径」请填写 .parquet 文件的绝对路径",
              "advanced": [_TIMEOUT_FIELD, _MASK_FIELD]},
         ],
         "supported": list(SUPPORTED_KINDS),
@@ -656,9 +671,18 @@ def _missing_sqlite_file(source: Any) -> tuple[str, str, str] | None:
     """
     from pathlib import Path
 
-    if (source.kind or "").lower() != "sqlite":
+    kind_low = (source.kind or "").lower()
+    if kind_low not in ("sqlite", "parquet"):
         return None
     path = source.database or ""
+    if kind_low == "parquet":
+        if not path.strip():
+            return "未填写数据文件路径", "请在「数据库文件路径」中填写 .parquet 文件的绝对路径", "database 为空"
+        if Path(path).is_file():
+            return None
+        return ("无法打开该数据文件",
+                "该路径下没有文件。请确认路径是绝对路径且文件存在（~ 不会被展开）",
+                f"文件不存在：{path}")
     if not path.strip():
         return "未填写数据库文件路径", "请在「数据库文件路径」中填写 .db 文件的绝对路径", "database 为空"
     if path == ":memory:" or Path(path).is_file():
@@ -1360,3 +1384,503 @@ async def _json_body(request: Request) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise CodedHTTPException(422, "请求体必须是一个 JSON 对象", "body_invalid")
     return data
+
+
+# --------------------------------------------------------------------------
+# 目录样例行预览、码值 AI 推断与分页接口增量落表同步
+# --------------------------------------------------------------------------
+
+import json as _json
+import re as _ident_re
+
+_SAFE_IDENT_PART = _ident_re.compile(r"^[A-Za-z_\u4e00-\u9fff][A-Za-z0-9_\u4e00-\u9fff]{0,63}$")
+_COMMENT_PAIR_RE = _ident_re.compile(
+    r"(?<![A-Za-z0-9_])([A-Za-z0-9_\-]{1,24})\s*[:：=\-—]\s*([^\s,，;；/、()（）\[\]【】]{1,24})"
+)
+
+_INFER_CODES_SYSTEM_PROMPT = (
+    "你是数据治理与数据字典专家。请根据表名、表注释、列名、列注释以及抽样得到的枚举原始值列表，"
+    "为每个枚举值推断简明准确的中文业务含义标签。\n"
+    "仅输出 JSON 数组，格式为：[{\"value\": \"原始值\", \"label\": \"中文含义\"}]，不要输出代码块或额外说明。"
+)
+
+
+def _quote_sql_part(part: str, kind: str) -> str:
+    if kind in ("mysql", "starrocks", "doris"):
+        return "`" + part.replace("`", "``") + "`"
+    if kind == "oracle":
+        from sqlalchemy.dialects import oracle
+
+        return oracle.dialect().identifier_preparer.quote(part)
+    return '"' + part.replace('"', '""') + '"'
+
+
+def _resolve_table_for_preview(source: Any, table_name: str) -> tuple[str, dict[str, Any] | None]:
+    kind_low = (getattr(source, "kind", None) or "").lower()
+    cleaned = (table_name or "").strip()
+    if not cleaned:
+        raise HTTPException(400, "表名不能为空")
+
+    cache = getattr(source, "schema_cache", None) or {}
+    cache_tables = cache.get("tables") if isinstance(cache, dict) else None
+    meta = introspect_mod.find_table(source, cleaned)
+
+    if isinstance(cache_tables, dict) and cache_tables:
+        if meta is None:
+            raise HTTPException(404, f"表「{cleaned}」不存在于当前数据源的表结构中")
+        qualified = str(meta.get("qualified") or cleaned)
+        if kind_low in ("sqlite", "parquet") and cleaned in cache_tables and qualified == cleaned:
+            parts = [qualified]
+        else:
+            parts = [p for p in qualified.split(".") if p]
+        if not parts:
+            raise HTTPException(400, f"表名「{cleaned}」格式不合法")
+        return ".".join(_quote_sql_part(p, kind_low) for p in parts), meta
+
+    parts = cleaned.split(".")
+    if len(parts) > 2 or any(
+        not _SAFE_IDENT_PART.match(p) or p.lower().startswith("sqlite_") for p in parts
+    ):
+        raise HTTPException(400, f"表名「{cleaned}」格式不合法")
+    return ".".join(_quote_sql_part(p, kind_low) for p in parts), None
+
+
+@router.get("/{source_id}/tables/{table_name}/sample")
+async def sample_table_rows(
+    source_id: str,
+    table_name: str,
+    limit: int = Query(default=10, ge=1, le=50),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """只读预览指定表的前 limit（1..50）行样例数据，自动执行脱敏列打码与行级安全策略过滤。"""
+    found = await _get_or_404(session, source_id)
+    try:
+        source = await table_versions.resolve_source(session, found)
+    except table_versions.SnapshotMissing as e:
+        raise HTTPException(409, str(e)) from e
+
+    kind_low = (source.kind or "").lower()
+    quoted_table, _ = _resolve_table_for_preview(source, table_name)
+    if kind_low == "oracle":
+        sql = f"SELECT * FROM {quoted_table} FETCH FIRST {int(limit)} ROWS ONLY"
+    else:
+        sql = f"SELECT * FROM {quoted_table} LIMIT {int(limit)}"
+
+    try:
+        res = await run_query(
+            source,
+            sql,
+            limits=QueryLimits(max_rows=int(limit), timeout_seconds=query_timeout(source)),
+        )
+    except SnapshotTampered as e:
+        raise HTTPException(409, str(e)) from e
+    except SqlRejected as e:
+        raise HTTPException(400, str(e)) from e
+    except Exception as e:  # noqa: BLE001
+        reason, hint = _explain_connect(e, kind_low)
+        raise HTTPException(400, f"查询样例数据失败：{reason}" + (f"。{hint}" if hint else "")) from e
+
+    mask_set = {c.lower() for c in masked_columns(found.options)}
+    hit_masked = [col for col in res.columns if col.lower() in mask_set]
+    mask_idx = {idx for idx, col in enumerate(res.columns) if col.lower() in mask_set}
+
+    if mask_idx:
+        out_rows = [
+            ["***" if idx in mask_idx else cell for idx, cell in enumerate(row)]
+            for row in res.rows
+        ]
+    else:
+        out_rows = [list(row) for row in res.rows]
+
+    return {
+        "columns": list(res.columns),
+        "rows": out_rows,
+        "masked_columns": hit_masked,
+    }
+
+
+def _heuristic_infer_codes(
+    *,
+    table_name: str,
+    col_name: str,
+    col_comment: str,
+    values: list[str],
+) -> list[dict[str, str]]:
+    comment_map: dict[str, str] = {}
+    if col_comment:
+        for m in _COMMENT_PAIR_RE.finditer(col_comment):
+            comment_map.setdefault(m.group(1).strip().lower(), m.group(2).strip())
+
+    ctx_col = f"{col_name} {col_comment}".lower()
+    ctx_all = f"{table_name} {col_name} {col_comment}".lower()
+    val_low_set = {v.lower() for v in values}
+
+    domain_map: dict[str, str] = {}
+    if any(k in ctx_col for k in ("gender", "sex", "性别")):
+        domain_map = {
+            "0": "未知", "1": "男", "2": "女", "9": "未说明",
+            "m": "男", "f": "女", "u": "未知",
+            "male": "男", "female": "女", "unknown": "未知",
+        }
+    elif any(k in ctx_col for k in ("is_del", "deleted", "del_flag", "删除")):
+        domain_map = {
+            "0": "未删除", "1": "已删除",
+            "false": "未删除", "true": "已删除",
+            "n": "未删除", "y": "已删除",
+        }
+    elif any(k in ctx_col for k in ("audit", "approve", "approval", "verify", "审核", "审批")):
+        domain_map = {
+            "0": "待审核", "1": "审核通过", "2": "已驳回", "-1": "已驳回",
+            "pending": "待审核", "approved": "审核通过", "rejected": "已驳回", "draft": "草稿",
+        }
+    elif any(k in ctx_col for k in ("pay", "payment", "支付", "付款")):
+        domain_map = {
+            "0": "未支付", "1": "已支付", "2": "退款中", "3": "已退款", "-1": "已关闭",
+            "unpaid": "未支付", "pending": "待支付", "paid": "已支付",
+            "refunding": "退款中", "refunded": "已退款", "failed": "支付失败",
+            "wechat": "微信支付", "wx": "微信支付", "alipay": "支付宝",
+            "card": "银行卡", "bank": "银行转账", "cash": "现金", "apple_pay": "Apple Pay",
+        }
+    elif any(k in ctx_all for k in ("order", "ship", "deliver", "trade", "订单", "发货", "履约", "交易")) and any(
+        k in ctx_col for k in ("status", "state", "stage", "状态", "阶段")
+    ):
+        domain_map = {
+            "0": "待支付", "1": "已支付", "2": "已发货", "3": "已完成", "4": "已取消", "-1": "已取消",
+            "created": "待支付", "pending": "待支付", "unpaid": "未支付",
+            "paid": "已支付", "processing": "待发货", "shipped": "已发货",
+            "delivered": "已签收", "completed": "已完成", "done": "已完成",
+            "cancelled": "已取消", "canceled": "已取消", "refunded": "已退款", "closed": "已关闭",
+        }
+    elif any(k in ctx_col for k in ("channel", "source", "platform", "client", "os", "渠道", "来源", "终端", "平台")):
+        domain_map = {
+            "ios": "苹果端", "android": "安卓端", "web": "网页端", "pc": "电脑端", "h5": "移动网页",
+            "mp": "小程序", "miniapp": "小程序", "miniprogram": "小程序", "app": "客户端",
+            "wechat": "微信", "wx": "微信", "alipay": "支付宝", "douyin": "抖音", "tiktok": "抖音",
+            "xhs": "小红书", "xiaohongshu": "小红书", "taobao": "淘宝", "tmall": "天猫", "jd": "京东",
+            "pdd": "拼多多", "organic": "自然流量", "ads": "广告投放", "sem": "搜索广告",
+            "direct": "直接访问", "referral": "引荐流量", "offline": "线下门店", "online": "线上渠道",
+        }
+    elif any(k in ctx_col for k in ("enable", "enabled", "active", "valid", "启用", "有效", "激活")):
+        domain_map = {
+            "0": "已停用", "1": "已启用",
+            "false": "已停用", "true": "已启用",
+            "n": "已停用", "y": "已启用",
+            "inactive": "已停用", "active": "已启用",
+            "disabled": "已停用", "enabled": "已启用",
+        }
+    elif ctx_col.startswith(("is_", "has_")) or any(k in ctx_col for k in ("flag", "bool", "是否")):
+        domain_map = {
+            "0": "否", "1": "是",
+            "false": "否", "true": "是",
+            "f": "否", "t": "是",
+            "n": "否", "y": "是",
+            "no": "否", "yes": "是",
+        }
+    elif any(k in ctx_col for k in ("priority", "level", "tier", "grade", "vip", "优先级", "等级", "级别")):
+        domain_map = {
+            "0": "普通", "1": "一级", "2": "二级", "3": "三级",
+            "p0": "最高优", "p1": "高优", "p2": "中优", "p3": "低优",
+            "low": "低", "medium": "中", "high": "高", "urgent": "紧急", "critical": "严重",
+            "normal": "普通", "vip": "贵宾会员", "svip": "超级会员",
+            "bronze": "铜卡", "silver": "银卡", "gold": "金卡", "platinum": "白金卡", "diamond": "钻石卡",
+        }
+
+    generic_map: dict[str, str] = {
+        "pending": "待处理", "processing": "处理中", "running": "进行中", "queued": "排队中",
+        "paid": "已支付", "unpaid": "未支付", "shipped": "已发货", "refunded": "已退款",
+        "success": "成功", "succeeded": "成功", "ok": "正常", "pass": "通过",
+        "failed": "失败", "error": "异常", "timeout": "超时",
+        "active": "生效中", "inactive": "未生效", "enabled": "已启用", "disabled": "已停用",
+        "open": "开启", "closed": "已关闭", "draft": "草稿", "published": "已发布", "archived": "已归档",
+        "cancelled": "已取消", "canceled": "已取消", "completed": "已完成", "done": "已完成",
+        "approved": "已通过", "rejected": "已驳回",
+        "true": "是", "false": "否", "yes": "是", "no": "否", "y": "是", "n": "否",
+    }
+    if val_low_set <= {"0", "1"}:
+        generic_map.setdefault("0", "否")
+        generic_map.setdefault("1", "是")
+    elif any(k in ctx_col for k in ("status", "state", "状态")):
+        generic_map.setdefault("0", "初始状态")
+        generic_map.setdefault("1", "已完成")
+        generic_map.setdefault("2", "处理中")
+        generic_map.setdefault("-1", "已取消")
+
+    out: list[dict[str, str]] = []
+    for raw_v in values:
+        low_v = raw_v.strip().lower()
+        label = (
+            comment_map.get(low_v)
+            or domain_map.get(low_v)
+            or generic_map.get(low_v)
+        )
+        if not label:
+            if any("\u4e00" <= ch <= "\u9fff" for ch in raw_v):
+                label = raw_v.strip()
+            else:
+                label = f"编码 {raw_v}"
+        out.append({"value": raw_v, "label": label})
+    return out
+
+
+async def _infer_codes_via_llm(
+    session: AsyncSession,
+    *,
+    table_name: str,
+    table_comment: str,
+    col_name: str,
+    col_comment: str,
+    values: list[str],
+) -> list[dict[str, str]] | None:
+    from langchain_core.messages import HumanMessage, SystemMessage
+
+    from app.data.draft_model import DraftModelUnavailable, resolve_draft_provider
+    from app.providers.factory import ModelSpec, build_chat_model
+    from app.providers.mock_model import MockChatModel
+
+    try:
+        provider, choice = await resolve_draft_provider(
+            session, none_reason="未配置模型", mock_reason="演示模型"
+        )
+        model = build_chat_model(
+            provider,
+            ModelSpec(
+                model=choice.model,
+                temperature=0.0,
+                max_tokens=1024,
+                thinking="off",
+                max_retries=0,
+                timeout=15,
+            ),
+        )
+    except (DraftModelUnavailable, Exception):  # noqa: BLE001
+        return None
+
+    if isinstance(model, MockChatModel):
+        return None
+
+    user_prompt = _json.dumps(
+        {
+            "table": table_name,
+            "table_comment": table_comment,
+            "column": col_name,
+            "column_comment": col_comment,
+            "distinct_values": values,
+        },
+        ensure_ascii=False,
+    )
+    try:
+        resp = await model.ainvoke(
+            [
+                SystemMessage(content=_INFER_CODES_SYSTEM_PROMPT),
+                HumanMessage(content=user_prompt),
+            ]
+        )
+        content = resp.content if isinstance(resp.content, str) else _json.dumps(resp.content, ensure_ascii=False)
+        text = content.strip()
+        if text.startswith("```"):
+            lines = [ln for ln in text.splitlines() if not ln.strip().startswith("```")]
+            text = "\n".join(lines).strip()
+        parsed = _json.loads(text)
+        if isinstance(parsed, dict) and isinstance(parsed.get("codes"), list):
+            parsed = parsed["codes"]
+        if not isinstance(parsed, list):
+            return None
+        by_val = {
+            str(item.get("value")): str(item.get("label") or "").strip()
+            for item in parsed
+            if isinstance(item, dict) and item.get("value") is not None and str(item.get("label") or "").strip()
+        }
+        if not by_val:
+            return None
+        fallback = {
+            item["value"]: item["label"]
+            for item in _heuristic_infer_codes(
+                table_name=table_name, col_name=col_name, col_comment=col_comment, values=values
+            )
+        }
+        return [{"value": v, "label": by_val.get(v) or fallback.get(v, v)} for v in values]
+    except Exception:  # noqa: BLE001
+        return None
+
+
+@router.post("/{source_id}/tables/{table_name}/columns/{col_name}/infer-codes")
+async def infer_column_codes(
+    source_id: str,
+    table_name: str,
+    col_name: str,
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """抽样指定列的高频枚举值（Top 30），结合表名、列名与注释调用模型或启发式词典推断中文码值含义。"""
+    found = await _get_or_404(session, source_id)
+    mask_set = {c.lower() for c in masked_columns(found.options)}
+    cleaned_col = (col_name or "").strip()
+    if not cleaned_col:
+        raise HTTPException(400, "列名不能为空")
+    if cleaned_col.lower() in mask_set:
+        raise HTTPException(403, f"列「{cleaned_col}」已配置遮罩保护，不支持抽样推断码值")
+
+    try:
+        source = await table_versions.resolve_source(session, found)
+    except table_versions.SnapshotMissing as e:
+        raise HTTPException(409, str(e)) from e
+
+    kind_low = (source.kind or "").lower()
+    quoted_table, meta = _resolve_table_for_preview(source, table_name)
+
+    actual_col = cleaned_col
+    col_comment = ""
+    table_comment = ""
+    if meta is not None:
+        table_comment = str(meta.get("comment") or "")
+        cols_meta = introspect_mod.table_columns(meta)
+        matched_col = next(
+            (c for c in cols_meta if str(c.get("name") or "").lower() == cleaned_col.lower()),
+            None,
+        )
+        if matched_col is None:
+            raise HTTPException(404, f"表「{table_name}」中不存在列「{cleaned_col}」")
+        actual_col = str(matched_col["name"])
+        col_comment = str(matched_col.get("comment") or "")
+        if actual_col.lower() in mask_set:
+            raise HTTPException(403, f"列「{actual_col}」已配置遮罩保护，不支持抽样推断码值")
+    else:
+        if not _SAFE_IDENT_PART.match(cleaned_col):
+            raise HTTPException(400, f"列名「{cleaned_col}」格式不合法")
+
+    q_col = _quote_sql_part(actual_col, kind_low)
+    if kind_low == "oracle":
+        sql = (
+            f"SELECT {q_col}, COUNT(*) AS cnt FROM {quoted_table} "
+            f"WHERE {q_col} IS NOT NULL GROUP BY {q_col} ORDER BY cnt DESC FETCH FIRST 30 ROWS ONLY"
+        )
+    else:
+        sql = (
+            f"SELECT {q_col}, COUNT(*) AS cnt FROM {quoted_table} "
+            f"WHERE {q_col} IS NOT NULL GROUP BY {q_col} ORDER BY cnt DESC LIMIT 30"
+        )
+
+    try:
+        res = await run_query(
+            source,
+            sql,
+            limits=QueryLimits(max_rows=30, timeout_seconds=query_timeout(source)),
+        )
+    except SnapshotTampered as e:
+        raise HTTPException(409, str(e)) from e
+    except SqlRejected as e:
+        raise HTTPException(400, str(e)) from e
+    except Exception as e:  # noqa: BLE001
+        reason, hint = _explain_connect(e, kind_low)
+        raise HTTPException(400, f"抽样列取值失败：{reason}" + (f"。{hint}" if hint else "")) from e
+
+    values: list[str] = []
+    seen_vals: set[str] = set()
+    for row in res.rows:
+        if not row or row[0] is None:
+            continue
+        sv = str(row[0]).strip()
+        if sv == "" or sv in seen_vals:
+            continue
+        seen_vals.add(sv)
+        values.append(sv)
+
+    if not values:
+        return {"codes": []}
+
+    codes = await _infer_codes_via_llm(
+        session,
+        table_name=table_name,
+        table_comment=table_comment,
+        col_name=actual_col,
+        col_comment=col_comment,
+        values=values,
+    )
+    if codes is None:
+        codes = _heuristic_infer_codes(
+            table_name=table_name,
+            col_name=actual_col,
+            col_comment=col_comment,
+            values=values,
+        )
+    return {"codes": codes}
+
+
+class ApiSyncIn(BaseModel):
+    url: str | None = None
+    table_name: str | None = None
+    method: str | None = None
+    headers: dict[str, str] | None = None
+    params: dict[str, Any] | None = None
+    json_body: Any = None
+    pagination: dict[str, Any] | None = None
+    pk_column: str | None = None
+    watermark_column: str | None = None
+    watermark_param: str | None = None
+    initial_watermark: Any = None
+    items_pointer: str | None = None
+    unwrap_feishu_fields: bool | None = None
+
+
+@router.post("/{source_id}/sync-api")
+async def sync_source_from_api(
+    source_id: str,
+    payload: ApiSyncIn | None = Body(default=None),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """拉取分页外部接口并按主键与水位线增量幂等落表到本地 SQLite 数据源文件。"""
+    import httpx
+
+    from app.capabilities.sync import API_SYNC_OPTION, ApiSyncError, UnsafeUrlError, sync_paginated_api_to_sqlite
+
+    row = await _get_or_404(session, source_id)
+    if _is_upload(row) or _is_records(row):
+        raise HTTPException(409, "上传表格或应用记录表由系统维护，不支持接口落表同步")
+    if (row.kind or "").lower() != "sqlite":
+        raise HTTPException(400, "分页接口落表同步仅支持 SQLite 文件类型的数据源")
+    _refuse_reserved(row.kind, row.database)
+    db_path = (row.database or "").strip()
+    if not db_path or db_path == ":memory:":
+        raise HTTPException(400, "数据源尚未配置有效的本地 SQLite 文件路径")
+
+    saved_cfg = (row.options or {}).get(API_SYNC_OPTION)
+    cfg: dict[str, Any] = dict(saved_cfg) if isinstance(saved_cfg, dict) else {}
+    if payload is not None:
+        for k, v in payload.model_dump(exclude_none=True).items():
+            cfg[k] = v
+
+    url = str(cfg.get("url") or "").strip()
+    if not url:
+        raise HTTPException(422, "请填写要同步的接口地址")
+
+    try:
+        sync_res = await sync_paginated_api_to_sqlite(
+            db_path,
+            url,
+            table_name=str(cfg.get("table_name") or "api_records"),
+            method=str(cfg.get("method") or "GET"),
+            headers=cfg.get("headers"),
+            params=cfg.get("params"),
+            json_body=cfg.get("json_body"),
+            pagination=cfg.get("pagination"),
+            pk_column=str(cfg.get("pk_column") or "id"),
+            watermark_column=cfg.get("watermark_column"),
+            watermark_param=cfg.get("watermark_param"),
+            initial_watermark=cfg.get("initial_watermark"),
+            items_pointer=cfg.get("items_pointer"),
+            unwrap_feishu_fields=bool(cfg.get("unwrap_feishu_fields", True)),
+        )
+    except UnsafeUrlError as e:
+        raise HTTPException(400, f"接口地址未通过安全校验：{e}") from e
+    except ApiSyncError as e:
+        raise HTTPException(400, str(e)) from e
+    except httpx.HTTPError as e:
+        raise HTTPException(502, f"请求上游接口失败：{raw(e)}") from e
+
+    await engines.invalidate(row.id)
+    try:
+        row.schema_cache = await introspect_mod.introspect(row)
+        row.schema_synced_at = datetime.now(timezone.utc)
+    except Exception:  # noqa: BLE001 - 同步已落盘，结构刷新失败不阻塞回执
+        logger.warning("接口同步完成后自动刷新表结构失败（数据源 %s）", row.id, exc_info=True)
+    await session.commit()
+    return sync_res

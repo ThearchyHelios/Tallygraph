@@ -23,6 +23,7 @@ from app.engine.evidence import (
     TABLE_MAX_COLS,
     _INLINE_SEE,
     _SYNTAX_BLANK,
+    _UNIT_VALUE,
     _structural_number,
     parse_markers,
     placeholder,
@@ -48,6 +49,17 @@ _ZERO_ROW_COUNT_RE = re.compile(r"^\s*(?:行|条记录|条数据)")
 _NUMERIC_CODE_TEXT_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?$")
 _LEADING_ZERO_INT_RE = re.compile(r"^[+-]?0\d+$")
 _ID_LIKE_COL_SUFFIXES = ("_id", "_code", "_no", "_key", "_type", "_group", "id", "code", "type", "group")
+_TEMPORAL_AXIS_COL_RE = re.compile(
+    r"^(?:(?:stat|biz|event|report|data|log|dim|the)_)?(?:"
+    r"date|dt|ymd|year|yr|quarter|qtr|month|mon|week|wk|iso_week|"
+    r"day|dom|dayofweek|day_of_week|dow|weekday|week_day|"
+    r"hour|hr|hourofday|hour_of_day|hod|minute|time_slot"
+    r")$|^(?:rn|row_num|row_no|rownum|seq|idx)$",
+    re.I,
+)
+_SINGLE_BACKTICK_IDENT_RE = re.compile(r"(?<![`\\])`([A-Za-z_][A-Za-z0-9_]*)`(?!`)")
+_HYPHEN_IDENT_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:-[A-Za-z0-9_]+)+")
+_SQL_STRING_LITERAL_RE = re.compile(r"'([^'\n]{2,64})'")
 _CN_MONTH_DAY_RE = re.compile(r"(?:\d{4}\s*年\s*)?\d{1,2}\s*月\s*\d{1,2}\s*[日号]?")
 _FORMULA_MUL_DIV_PREFIX_RE = re.compile(r"[×*÷/]\s*$")
 
@@ -63,6 +75,8 @@ class _CellCandidate:
     row_keys: tuple[str, ...]
     raw_text: str = ""
     is_text_code: bool = False
+    already_pct: bool = False
+    is_temporal_axis: bool = False
 
 
 @dataclass
@@ -74,7 +88,9 @@ class _QueryInfo:
     rows: list[list[Any]]
     kinds: list[str | None]
     masked_lower: set[str]
+    percent_cols: frozenset[str] = frozenset()
     truncated: bool = False
+    sql: str = ""
 
 
 def _to_decimal(val: Any) -> Decimal | None:
@@ -143,6 +159,8 @@ def _load_query_infos(
         for j, c in enumerate(cols):
             if any(j < len(r) and r[j] == MASKED_WORD for r in rows):
                 masked_set.add(c.lower())
+        from app.engine.cell_format import percent_columns
+
         infos[alias] = _QueryInfo(
             alias=alias,
             artifact=artifact,
@@ -151,7 +169,9 @@ def _load_query_infos(
             rows=rows,
             kinds=kinds,
             masked_lower=masked_set,
+            percent_cols=percent_columns(snap),
             truncated=bool(snap.get("truncated") or entry.get("truncated")),
+            sql=str(snap.get("sql") or entry.get("sql") or ""),
         )
     return infos
 
@@ -191,7 +211,8 @@ def _normalize_v_marker(
     catalog: dict[str, Any],
     qinfos: dict[str, _QueryInfo],
     loader: Any = None,
-) -> str:
+    after_text: str = "",
+) -> tuple[str, int]:
     ref = str(marker.get("ref") or "").strip()
     conv = marker.get("conv")
     conv_suffix = f"|{conv}" if conv else ""
@@ -220,14 +241,43 @@ def _normalize_v_marker(
         qinfo = qinfos[alias]
         exact_col = qinfo.col_by_lower.get(col_raw.lower(), col_raw)
         if exact_col.lower() in qinfo.masked_lower:
-            return MASKED_WORD
+            return MASKED_WORD, 0
+        # 防止 SQL 已乘过 100 的百分比列（如 dod_pct = 11.1）被误加 |pct 二次乘 100 变成 1,110.0%
+        if conv == "pct" and exact_col in qinfo.percent_cols and 0 <= row_idx < len(qinfo.rows):
+            from app.engine.cell_format import already_percent_conv
+
+            col_idx = qinfo.columns.index(exact_col) if exact_col in qinfo.columns else -1
+            row_vals = qinfo.rows[row_idx]
+            raw_cell = row_vals[col_idx] if 0 <= col_idx < len(row_vals) else None
+            if raw_cell is None:
+                plain_null = f"[[v:{alias}.r{row_idx}.{exact_col}]]"
+                if len(plain_null) <= MARKER_MAX:
+                    return plain_null, 0
+            else:
+                kind = qinfo.kinds[col_idx] if 0 <= col_idx < len(qinfo.kinds) else None
+                parsed_cell = cell_value(raw_cell, kind)
+                if _to_decimal(parsed_cell) is not None:
+                    safe_conv = already_percent_conv(parsed_cell)
+                    safe_part = f"|{safe_conv}" if safe_conv else ""
+                    pct_candidate = f"[[v:{alias}.r{row_idx}.{exact_col}{safe_part}]]"
+                    if len(pct_candidate) > MARKER_MAX:
+                        pct_candidate = f"[[v:{alias}.r{row_idx}.{exact_col}]]"
+                    if len(pct_candidate) <= MARKER_MAX:
+                        p_markers = parse_markers(pct_candidate)
+                        if p_markers and resolve_marker(
+                            p_markers[0], catalog, cells_allowed=True, loader=loader
+                        ).get("status") == "resolved":
+                            m_after = re.match(r"^([ \t\u3000]*)([%％])", after_text)
+                            if m_after:
+                                return pct_candidate, len(m_after.group(1))
+                            return f"{pct_candidate}%", 0
         candidate_raw = f"[[v:{alias}.r{row_idx}.{exact_col}{conv_suffix}]]"
         if len(candidate_raw) <= MARKER_MAX:
             parsed = parse_markers(candidate_raw)
             if parsed:
                 cite = resolve_marker(parsed[0], catalog, cells_allowed=True, loader=loader)
                 if cite.get("status") == "resolved":
-                    return candidate_raw
+                    return candidate_raw, 0
                 # 若只是换算不兼容（例如文本列写了 |int），退回无换算再试一次
                 if conv:
                     plain_raw = f"[[v:{alias}.r{row_idx}.{exact_col}]]"
@@ -235,16 +285,16 @@ def _normalize_v_marker(
                     if parsed_plain:
                         cite_plain = resolve_marker(parsed_plain[0], catalog, cells_allowed=True, loader=loader)
                         if cite_plain.get("status") == "resolved":
-                            return plain_raw
+                            return plain_raw, 0
 
     # 原样试试（例如引用的是分析结论 A1.r0.col）
     cite_orig = resolve_marker(marker, catalog, cells_allowed=True, loader=loader)
     if cite_orig.get("status") == "resolved":
-        return str(marker["raw"])
+        return str(marker["raw"]), 0
     rendered = str(cite_orig.get("rendered") or "")
     if rendered and rendered != placeholder(marker["kind"], marker["body"]):
-        return rendered
-    return "—"
+        return rendered, 0
+    return "—", 0
 
 
 def _normalize_table_marker(
@@ -327,12 +377,16 @@ def _sanitize_existing_markers(
     last = 0
     for m in markers:
         start, end = int(m["start"]), int(m["end"])
-        if _in_ranges(start, end, fences):
+        if start < last or _in_ranges(start, end, fences):
             continue
         out.append(text[last:start])
         kind = m["kind"]
+        skip_after = 0
         if kind == "v":
-            out.append(_normalize_v_marker(m, catalog, qinfos, loader=loader))
+            norm_v, skip_after = _normalize_v_marker(
+                m, catalog, qinfos, loader=loader, after_text=text[end:end + 6]
+            )
+            out.append(norm_v)
         elif kind == "table":
             out.append(_normalize_table_marker(m, catalog, qinfos, loader=loader))
         elif kind == "see":
@@ -361,7 +415,7 @@ def _sanitize_existing_markers(
                     out.append(f"`{m['ref']}`")
                 else:
                     out.append("")
-        last = end
+        last = end + skip_after
     out.append(text[last:])
     return "".join(out)
 
@@ -385,7 +439,8 @@ def _build_cell_candidates(qinfos: dict[str, _QueryInfo]) -> list[_CellCandidate
                     continue
                 s = str(val).strip()
                 col_low = col.lower()
-                is_id_col = j == 0 or col_low.endswith(_ID_LIKE_COL_SUFFIXES)
+                is_axis_col = bool(_TEMPORAL_AXIS_COL_RE.match(col_low))
+                is_id_col = j == 0 or col_low.endswith(_ID_LIKE_COL_SUFFIXES) or is_axis_col
                 if s and s != MASKED_WORD and (_to_decimal(val) is None or qinfo.kinds[j] == "text" or is_id_col):
                     row_keys.append(s)
                 if isinstance(val, str) and re.match(r"^\d{4}-\d{2}(?:-\d{2})?", s):
@@ -399,6 +454,7 @@ def _build_cell_candidates(qinfos: dict[str, _QueryInfo]) -> list[_CellCandidate
                     continue
                 if not col.strip() or col != col.strip() or _UNSAFE_COL_RE.search(col):
                     continue
+                is_axis = bool(_TEMPORAL_AXIS_COL_RE.match(col))
                 kind = qinfo.kinds[j]
                 raw_val = row[j]
                 if kind == "text":
@@ -419,6 +475,7 @@ def _build_cell_candidates(qinfos: dict[str, _QueryInfo]) -> list[_CellCandidate
                             row_keys=keys_tuple,
                             raw_text=s_val,
                             is_text_code=True,
+                            is_temporal_axis=is_axis,
                         )
                     )
                     continue
@@ -437,6 +494,8 @@ def _build_cell_candidates(qinfos: dict[str, _QueryInfo]) -> list[_CellCandidate
                         row_keys=keys_tuple,
                         raw_text=str(raw_val).strip() if raw_val is not None else "",
                         is_text_code=False,
+                        already_pct=col in qinfo.percent_cols,
+                        is_temporal_axis=is_axis,
                     )
                 )
     return candidates
@@ -478,6 +537,8 @@ def _auto_bind_bare_numbers(
     numeric_cells: list[_CellCandidate] = []
     numeric_by_exact: dict[Decimal, list[_CellCandidate]] = {}
     for c in cells:
+        if c.is_temporal_axis:
+            continue
         if c.is_text_code:
             text_code_by_raw.setdefault(c.raw_text, []).append(c)
         else:
@@ -495,6 +556,8 @@ def _auto_bind_bare_numbers(
         quant = Decimal(1).scaleb(-places)
         if scale_kind == "pct":
             for c in numeric_cells:
+                if c.already_pct:
+                    continue
                 q_val = (c.dec_value * Decimal(100)).quantize(quant, rounding=ROUND_HALF_UP)
                 buckets.setdefault(q_val, []).append(c)
         else:
@@ -522,8 +585,13 @@ def _auto_bind_bare_numbers(
         if _in_ranges(line_start, line_end, fences) or _TABLE_SEP_LINE_RE.match(line):
             out_lines.append(line)
             continue
-        # 表头行本身不自动替换列名里的数字
-        if (line_idx + 1) in table_headers and line.strip().startswith("|"):
+        # 表头行本身不自动替换列名或日期表头里的数字（下一行是 |---|---| 分隔行）
+        if (
+            line.strip().startswith("|")
+            and line.strip().endswith("|")
+            and line_idx + 1 < len(lines)
+            and _TABLE_SEP_LINE_RE.match(lines[line_idx + 1].strip())
+        ):
             out_lines.append(line)
             continue
 
@@ -533,6 +601,8 @@ def _auto_bind_bare_numbers(
         for m in _INLINE_CODE_RE.finditer(line):
             protected.append((m.start(), m.end()))
         for m in _MD_LINK_URL_RE.finditer(line):
+            protected.append((m.start(), m.end()))
+        for m in _HYPHEN_IDENT_RE.finditer(line):
             protected.append((m.start(), m.end()))
 
         masked_chars = list(line)
@@ -563,6 +633,11 @@ def _auto_bind_bare_numbers(
                 continue
             # 「0 行」「0 条记录」不绑定到业务数值 0
             if tok.value == 0 and _ZERO_ROW_COUNT_RE.match(line[tok.end:tok.end + 6]):
+                continue
+            # 紧贴连字符的数字对（如 11-10、13-17）属于日期、区间或编码片段，不拆开单边回绑以免制造「-10」伪负数
+            if (tok.start >= 2 and line[tok.start - 1] == "-" and line[tok.start - 2].isdigit()) or (
+                tok.end + 1 < len(line) and line[tok.end] == "-" and line[tok.end + 1].isdigit()
+            ):
                 continue
             raw_clean = tok.raw.strip()
             unit_conv: str | None = None
@@ -811,6 +886,26 @@ def collect_fast_allow_numbers(
         for k in range(max(0, m.start()), min(len(chars), m.end())):
             if chars[k] != "\n":
                 chars[k] = " "
+    # 与 compose_doc._name_masks 对齐：未遮罩文本格里真实存在的带数字名称（如「JCK-001-1362」「KX-205 线」）不计入裸数字
+    for qinfo in qinfos.values():
+        for j, col in enumerate(qinfo.columns):
+            if col.lower() in qinfo.masked_lower or qinfo.kinds[j] != "text":
+                continue
+            for r in qinfo.rows:
+                if j >= len(r) or not isinstance(r[j], str):
+                    continue
+                s = " ".join(r[j].split())
+                if s and s != MASKED_WORD and any(c.isdigit() for c in s) and not s.isdigit() and not _UNIT_VALUE.match(s):
+                    at = prepared_text.find(s)
+                    while at >= 0:
+                        end = at + len(s)
+                        before = prepared_text[at - 1:at]
+                        after = prepared_text[end:end + 1]
+                        if not (before.isdigit() or before == "." or after.isdigit()):
+                            for k in range(at, min(end, len(chars))):
+                                if chars[k] != "\n":
+                                    chars[k] = " "
+                        at = prepared_text.find(s, at + 1)
     for idx, ch in enumerate(chars):
         if ch in _SYNTAX_BLANK:
             chars[idx] = _SYNTAX_BLANK[ch]
@@ -924,6 +1019,64 @@ def collect_fast_allow_numbers(
     return allow_out
 
 
+def _demote_value_backticks(
+    text: str,
+    catalog: dict[str, Any],
+    qinfos: dict[str, _QueryInfo],
+) -> str:
+    """将模型误用单反引号包裹、实为查询枚举/过滤字面量（而非表名或字段名）的标识符改写为单引号，避免被实体层误判为编造字段名。"""
+    if "`" not in text or not qinfos:
+        return text
+    known_entities: set[str] = set()
+    has_schema_entities = False
+    for alias, entry in catalog.items():
+        if not isinstance(entry, dict):
+            continue
+        ekind = entry.get("kind")
+        if ekind in ("table", "column"):
+            has_schema_entities = True
+            for raw_name in (entry.get("name"), entry.get("qualified"), alias[2:] if ":" in alias else alias):
+                if isinstance(raw_name, str) and raw_name:
+                    known_entities.add(raw_name.lower())
+                    known_entities.add(raw_name.rsplit(".", 1)[-1].lower())
+        elif ekind == "query":
+            for col in entry.get("columns") or []:
+                if col:
+                    known_entities.add(str(col).lower())
+    if not has_schema_entities:
+        return text
+
+    verified_literals: set[str] = set()
+    for qinfo in qinfos.values():
+        for j, col in enumerate(qinfo.columns):
+            if col.lower() in qinfo.masked_lower:
+                continue
+            for r in qinfo.rows:
+                if j < len(r) and isinstance(r[j], str):
+                    s = r[j].strip()
+                    if s and s != MASKED_WORD:
+                        verified_literals.add(s)
+        if qinfo.sql:
+            for sm in _SQL_STRING_LITERAL_RE.finditer(qinfo.sql):
+                verified_literals.add(sm.group(1).strip())
+    if not verified_literals:
+        return text
+
+    fences = _fenced_line_ranges(text)
+
+    def _replace_code(m: re.Match[str]) -> str:
+        if _in_ranges(m.start(), m.end(), fences):
+            return m.group(0)
+        ident = m.group(1)
+        if ident.lower() in known_entities:
+            return m.group(0)
+        if ident in verified_literals:
+            return f"'{ident}'"
+        return m.group(0)
+
+    return _SINGLE_BACKTICK_IDENT_RE.sub(_replace_code, text)
+
+
 def normalize_and_bind_fast_citations(
     raw: str,
     catalog: dict[str, Any],
@@ -937,6 +1090,7 @@ def normalize_and_bind_fast_citations(
     qinfos = _load_query_infos(catalog, masked_columns=masked_columns, loader=loader)
     step1 = _sanitize_existing_markers(raw, catalog, qinfos, loader=loader)
     step2 = _dedupe_marker_echoes(step1, catalog, loader=loader)
+    step3 = _demote_value_backticks(step2, catalog, qinfos)
     if not qinfos:
-        return step2
-    return _auto_bind_bare_numbers(step2, catalog, qinfos, loader=loader)
+        return step3
+    return _auto_bind_bare_numbers(step3, catalog, qinfos, loader=loader)

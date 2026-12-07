@@ -47,7 +47,8 @@ def _shanghai_time_banner() -> str:
 
 _METRIC_RULE_LINE = (
     "   - 若下方「已命中的标准语义指标卡片」直接对应用户所问指标且口径完整，"
-    "第 1 轮直接调用 `metric_query`（支持 `date_from`、`date_to`、`group_by_date`、`group_by`、`filters`）拿到数据后立即作答。\n"
+    "第 1 轮直接调用 `metric_query`（支持 `date_from`、`date_to`、`group_by_date`、`time_grain`、`group_by`、`filters`、"
+    "`compare_mode` 环比/同比/占比计算）拿到数据后立即作答。\n"
 )
 
 DIRECT_SYSTEM_PROMPT = """你是 AgentLab 的「快速直查数据分析助手」。你的任务是基于已预命中的指标卡片、标准业务实体与数据目录，以最少的工具轮次、最快速度给出准确、清晰、结构化的 Markdown 数据回答。
@@ -66,9 +67,9 @@ DIRECT_SYSTEM_PROMPT = """你是 AgentLab 的「快速直查数据分析助手�
    - 下方「预命中物理表结构」已包含完整字段与目录的表，直接写 SQL，不要重复调 `db_schema__` 查看；只有需要查找未列出的其他表时才用 `db_schema__`（支持传 `keyword` 检索或一次传多个表名）。
 5. **诚实简洁作答与可点击数字证据**：
    - 每个数字都必须真实出自本轮工具返回结果，严禁编造或用数据剖析里的估算行数当查询答案。
-   - 工具返回头部标有 `【证据 Q1】`、`【证据 Q2】` 等编号：凡是取自查询结果的数值或维度编码，请直接用单元格引用标记 `[[v:Q1.r0.列名]]` **替代该值本身**（行号从 `r0` 起算；支持 `|万`、`|亿`、`|pct`、`|int`、`|.1` 等换算）。注意：`[[v:Q1.r0.列名]]` 会直接渲染成数值本身，正确写法为 `总客流 [[v:Q1.r0.net_visitors]] 人次`；**严禁**先写裸数字再在后面或句末重复附带引用标记！
-   - 多行明细优先直接写整表标记 `[[table:Q1]]`（或 `[[table:Q1 cols=列1,列2 rows=0-9]]`），整表内的数字与编码会自动生成可点击证据；真实物理表名与字段名用反引号包裹（如 `` `park_daily_traffic` ``）；日期统一写完整 `YYYY-MM-DD`（如 `2026-11-10`）。
-   - 需要算合计、差值、占比、零值条数或环比涨跌幅时，尽量在同一条 SQL 的 `SELECT` 中直接算出结果列并用 `[[v:Q1.r0.列名]]` 引用（不要心算裸写统计个数或百分比），让所有派生数字同样具备 SQL 级可点击证据。
+   - 工具返回头部标有 `【证据 Q1】`、`【证据 Q2】` 等编号：凡是取自查询结果的**业务指标数值**（或需核实的业务编码），请直接用单元格引用标记 `[[v:Q1.r0.列名]]` **替代该值本身**（行号从 `r0` 起算；支持 `|万`、`|亿`、`|pct`、`|int`、`|.1` 等换算）。注意：`[[v:Q1.r0.列名]]` 会直接渲染成数值本身，正确写法为 `总客流 [[v:Q1.r0.net_visitors]] 人次`；**严禁**先写裸数字再在后面或句末重复附带引用标记！日期、星期、整点时刻（如 `2026-11-08`、`14 时`、`13–17 时`）属于时间维度坐标，直接写纯文字即可，不要套 `[[v:...]]`。另外，`|pct` 会把 `0~1` 的小数比率乘以 `100` 并加 `%`（如 `0.111` → `11.1%`）；**若 SQL 或 `metric_query` 结果列本身已经是乘过 `100` 的百分比数值（如 `ROUND(... * 100.0 / ..., 1) AS dod_pct`，值为 `11.1`），严禁再写 `|pct`（否则会重复乘 `100`），应直接写 `[[v:Q1.r0.dod_pct]]%`！**
+   - 多行明细优先直接写整表标记 `[[table:Q1]]`（或 `[[table:Q1 cols=列1,列2 rows=0-9]]`），整表内的数字与编码会自动生成可点击证据；真实物理表名与字段名用反引号包裹（如 `` `park_daily_traffic` ``），字段的字符串枚举值用单引号包裹（如 `'enter_field'` 或 `` `event_type='enter_field'` ``，切勿把单个枚举值放进反引号）；日期与日期区间统一写完整 `YYYY-MM-DD`（如 `2026-11-01 至 2026-11-10`，不要简写成 `2026-11-01 至 11-10` 或 `2026-11-09/10`）。
+   - 需要算合计、差值、占比、零值条数或环比涨跌幅时，必须在同一条 SQL 的 `SELECT` 中直接算出精确结果列并用 `[[v:Q1.r0.列名]]` 引用；严禁心算裸写统计个数、百分比或四舍五入概数（如「少约 2,500」这类裸数字会被系统标为「无证据」）。
    - 若当日数据尚未入库（查询未返回记录），明确写「暂无入库记录」或「未返回记录」（不要手写「0 行」），并主动给出已查到的最新可用日期数据供参考。"""
 
 
@@ -78,6 +79,8 @@ def build_direct_graph(
     has_metrics: bool = True,
 ) -> dict[str, Any]:
     """构建快速直查专用的确定性四节点执行图（input -> agent -> fast_report -> output，报告步 0 次模型调用）。"""
+    from app.tools.registry import get_spec
+
     sources = bundle.narrowed_sources or bundle.candidate_sources
     tools: list[str] = []
     for ds in sources:
@@ -85,6 +88,17 @@ def build_direct_graph(
         tools.append(f"{SCHEMA_PREFIX}{ds.name}")
     if has_metrics:
         tools.append(METRIC_QUERY)
+    candidate_count = max(len(sources), len(bundle.candidate_sources or []))
+    has_fed_tool = False
+    if candidate_count >= 2:
+        try:
+            has_fed_tool = get_spec("db_federated_query") is not None
+        except Exception:  # noqa: BLE001
+            from app.tools.registry import _REGISTRY
+
+            has_fed_tool = "db_federated_query" in _REGISTRY
+    if has_fed_tool and "db_federated_query" not in tools:
+        tools.append("db_federated_query")
     tools.extend(["calculator", "kb_search"])
 
     base_sys = DIRECT_SYSTEM_PROMPT.format(
@@ -218,6 +232,7 @@ class DirectChatDriver(ChatDriver):
     ) -> Turn:
         from app.api.conversations import run_history
         from app.api.deps import restricted
+        from app.chat.router import extract_conversation_context
         from app.db.base import SessionLocal
 
         t = self.turn
@@ -239,15 +254,24 @@ class DirectChatDriver(ChatDriver):
                     t.path = "ran"
                 return t
 
-            # 1. 毫秒级语义预命中（0 次 LLM 调用）
+            # 1. 毫秒级语义预命中（0 次 LLM 调用），注入最近 3 轮前序问题、答案摘要与已命中语义锚点
             await self._phase("ground")
             ground_t0 = time.monotonic()
             async with SessionLocal() as session:
-                history = await run_history(
-                    session,
-                    self.execution.conversation_id,
-                    before_seq=self.execution.turn_seq,
-                )
+                override_history = getattr(self.execution, "history_text", None)
+                if override_history is not None:
+                    history = str(override_history)
+                else:
+                    context_text = await extract_conversation_context(
+                        session,
+                        self.execution.conversation_id,
+                        before_seq=self.execution.turn_seq,
+                    )
+                    history = context_text or await run_history(
+                        session,
+                        self.execution.conversation_id,
+                        before_seq=self.execution.turn_seq,
+                    )
                 bundle = await ground_question(
                     session,
                     self.question,

@@ -194,6 +194,23 @@ export interface TableSchema {
   columns?: SchemaColumn[]
 }
 
+export interface TableSampleOut {
+  columns: string[]
+  rows: unknown[][]
+  masked?: string[]
+  masked_columns?: string[]
+  total?: number
+  note?: string
+  items?: Record<string, unknown>[]
+}
+
+export interface InferCodesOut {
+  codes?: Record<string, string>
+  inferred?: Record<string, string>
+  mappings?: Record<string, string>
+  items?: { code: string; value?: string; meaning?: string; label?: string }[]
+}
+
 /** 知识库检索的一条命中 */
 export interface KbHit {
   chunk_id: string
@@ -364,6 +381,35 @@ export const api = {
     /** 一张表的结构，带结构化的列信息，不用再去解析 detail 文本 */
     tableSchema: (id: string, table: string) =>
       get<TableSchema>(`/datasources/${id}/schema?table=${encodeURIComponent(table)}`),
+    /** 表前 N 行脱敏样例数据预览 */
+    sample: async (id: string, tableName: string, limit = 10, opts?: RequestOptions): Promise<TableSampleOut> => {
+      const ds = encodeURIComponent(id)
+      const tb = encodeURIComponent(tableName)
+      const q = qs({ limit })
+      try {
+        return await get<TableSampleOut>(`/datasources/${ds}/tables/${tb}/sample${q}`, opts)
+      } catch (e) {
+        if (e instanceof ApiError && e.status === 404) {
+          return get<TableSampleOut>(`/datasources/${ds}/catalog/${tb}/sample${q}`, opts)
+        }
+        throw e
+      }
+    },
+    /** 枚举列码值中文含义推断 */
+    inferCodes: async (id: string, tableName: string, colName: string, existing?: Record<string, string>): Promise<InferCodesOut> => {
+      const ds = encodeURIComponent(id)
+      const tb = encodeURIComponent(tableName)
+      const col = encodeURIComponent(colName)
+      const body = existing ? { existing } : {}
+      try {
+        return await post<InferCodesOut>(`/datasources/${ds}/tables/${tb}/columns/${col}/infer-codes`, body)
+      } catch (e) {
+        if (e instanceof ApiError && e.status === 404) {
+          return post<InferCodesOut>(`/datasources/${ds}/catalog/${tb}/columns/${col}/infer-codes`, body)
+        }
+        throw e
+      }
+    },
   },
 
   /**
@@ -669,6 +715,21 @@ export const api = {
     /** 运行中的删不了（409）；封存过的正式运行要 force，否则也是 409，detail 写明后果 */
     remove: (id: string, opts?: { force?: boolean }) =>
       del(`/runs/${id}${opts?.force ? '?force=true' : ''}`),
+    /** 多格式导出运行产物（GET /runs/{id}/export?format=xlsx|docx|svg|html） */
+    exportFile: async (runId: string, format: 'xlsx' | 'docx' | 'svg' | 'html'): Promise<{ blob: Blob; name: string | null }> => {
+      const path = `/runs/${encodeURIComponent(runId)}/export${qs({ format })}`
+      let res: Response
+      try {
+        res = await fetch(BASE + path, { headers: actorHeader() })
+      } catch (e: any) {
+        const err = new ApiError(0, NETWORK_MESSAGE, { kind: 'network', raw: `${e?.name ?? 'Error'}: ${e?.message ?? e}` })
+        report(false, err)
+        throw err
+      }
+      if (!res.ok) throw failure(res.status, res.statusText, await res.text().catch(() => ''), path)
+      report(true)
+      return { blob: await res.blob(), name: dispositionName(res.headers.get('Content-Disposition')) }
+    },
   },
 
   approvals: {
@@ -1006,8 +1067,50 @@ export const api = {
   files,
   personal,
 
-  // 问数据的一轮（服务端跑整轮：发起、看、停）
-  chatTurns,
+  // 问数据的一轮（服务端执行整轮：发起、看、停、反馈纠错与经验提炼）
+  chatTurns: {
+    ...chatTurns,
+    feedback: async (
+      turnId: string,
+      body: { rating: 'up' | 'down'; verdict?: 'up' | 'down'; reason?: string; category?: string; note?: string; comment?: string },
+    ) => {
+      const id = encodeURIComponent(turnId)
+      try {
+        return await post<{ ok?: boolean; id?: string; [k: string]: any }>(`/chat-turns/${id}/feedback`, body)
+      } catch (e) {
+        if (e instanceof ApiError && e.status === 404) {
+          return post<{ ok?: boolean; id?: string; [k: string]: any }>(`/chat/turns/${id}/feedback`, body)
+        }
+        throw e
+      }
+    },
+    distill: async (turnId: string, body?: { reason?: string; note?: string; add_to_eval?: boolean }) => {
+      const id = encodeURIComponent(turnId)
+      try {
+        return await post<{ ok?: boolean; summary?: string; message?: string; patch?: any; eval_case_id?: string; [k: string]: any }>(
+          `/chat-turns/${id}/distill`, body ?? {},
+        )
+      } catch (e) {
+        if (e instanceof ApiError && e.status === 404) {
+          return post<{ ok?: boolean; summary?: string; message?: string; patch?: any; eval_case_id?: string; [k: string]: any }>(
+            `/chat/turns/${id}/distill`, body ?? {},
+          )
+        }
+        throw e
+      }
+    },
+    pinToApp: async (turnId: string, body: { app_id?: string; title?: string; chart_mode?: string; run_id?: string }) => {
+      const id = encodeURIComponent(turnId)
+      try {
+        return await post<{ ok?: boolean; app_id?: string; page_id?: string; [k: string]: any }>(`/chat-turns/${id}/pin`, body)
+      } catch (e) {
+        if (e instanceof ApiError && e.status === 404) {
+          return post<{ ok?: boolean; app_id?: string; page_id?: string; [k: string]: any }>(`/chat/turns/${id}/pin`, body)
+        }
+        throw e
+      }
+    },
+  },
   // 业务本体：标准业务实体与跨口径指标拓扑
   ontology,
   // 独立语义指标库（SemanticMetric）：即存即生效指标卡片、在线试算与智能提取

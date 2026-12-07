@@ -126,7 +126,7 @@ async def test_analysis_card_overrides_reach_the_criterion_and_settings():
 
 async def test_call_errors_for_unknown_ops_and_modes():
     with pytest.raises(CallError) as e:
-        await analysis.run({"op": "forecast", "params": {}}, {}.get, settings=effective_settings(None), context={})
+        await analysis.run({"op": "nonexistent_op", "params": {}}, {}.get, settings=effective_settings(None), context={})
     assert e.value.code == "unknown_op" and "变化拆解" in e.value.message
     with pytest.raises(CallError) as e:
         await analysis.run({"op": "decompose", "mode": "share", "params": {}}, {}.get,
@@ -194,7 +194,7 @@ async def _refused(op, mode=None, *, parents=None, **params):
 
 def test_the_data_errors_are_exported():
     assert analysis.DATA_ERRORS == {"parent_refused", "parent_key_missing", "period_not_found", "row_out_of_range",
-                                    "headline_empty", "unknown_group", "too_few_groups", "empty_cell"}
+                                    "headline_empty", "unknown_group", "too_few_groups", "empty_cell", "too_many_rows"}
     assert {"parent_refused", "input_unavailable"} <= set(c.REASONS)
 
 

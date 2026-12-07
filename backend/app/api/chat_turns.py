@@ -23,10 +23,10 @@ from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.coded import CodedHTTPException
-from app.api.deps import actor_of
+from app.api.deps import actor_of, ensure_role
 from app.db.base import get_session
 
-router = APIRouter(prefix="/api/chat/turns", tags=["chat"])
+router = APIRouter(tags=["chat"])
 
 
 class TurnStartIn(BaseModel):
@@ -40,8 +40,21 @@ class TurnStartIn(BaseModel):
     mode: str | None = None
     #: 放宽到几步（mode=max_steps）
     max_steps: int | None = Field(default=None, ge=1, le=10_000)
-    #: 问数模式：fast 快速直查（毫秒级语义预命中 + 确定性直查图） | deep 深度分析（助手规划建工作流 + 报告 + 复核）
-    depth: Literal["fast", "deep"] | None = None
+    #: 问数模式：fast 快速直查 | deep 深度分析 | auto 自适应意图路由
+    depth: Literal["fast", "deep", "auto"] | None = None
+    #: 是否启用确定性复杂意图自动升级路由（显式传 true 时可将复杂归因/拆解/预测/跨源对账自动从 fast 升级至 deep）
+    auto_route: bool = False
+
+
+class TurnFeedbackIn(BaseModel):
+    rating: Literal["up", "down"]
+    reason: Literal["wrong_table", "wrong_caliber", "missing_filter", "data_issue", "good"] | None = None
+    note: str = ""
+
+
+class TurnDistillIn(BaseModel):
+    note: str | None = None
+    save_to_suite_id: str | None = None
 
 
 def _refused(e: Any) -> HTTPException:
@@ -50,7 +63,21 @@ def _refused(e: Any) -> HTTPException:
     return HTTPException(e.status_code, e.message)
 
 
-@router.post("", status_code=202)
+@router.get("/api/chat-turns/feedback-queue")
+@router.get("/api/chat/turns/feedback-queue")
+async def get_feedback_queue(
+    reason: str | None = Query(default=None),
+    unhandled_only: bool = Query(default=True),
+    limit: int = Query(default=50, ge=1, le=200),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    from app.chat.feedback import list_feedback_queue
+
+    ensure_role("builder")
+    return await list_feedback_queue(session, reason=reason, unhandled_only=unhandled_only, limit=limit)
+
+
+@router.post("/api/chat/turns", status_code=202)
 async def start_turn(payload: TurnStartIn, session: AsyncSession = Depends(get_session),
                      x_actor: str | None = Header(default=None)) -> dict[str, Any]:
     from app.api.conversations import _get, turn_access, turn_out
@@ -64,9 +91,18 @@ async def start_turn(payload: TurnStartIn, session: AsyncSession = Depends(get_s
     else:
         conversation = await _get(session, payload.conversation_id)
     try:
-        turn_id = await chat_job.start(session, conversation=conversation, question=payload.question,
-                                       datasource_ids=payload.datasource_ids, actor=actor_of(x_actor), mode=payload.mode,
-                                       retry_of=retry_of, max_steps=payload.max_steps, depth=payload.depth)
+        turn_id = await chat_job.start(
+            session,
+            conversation=conversation,
+            question=payload.question,
+            datasource_ids=payload.datasource_ids,
+            actor=actor_of(x_actor),
+            mode=payload.mode,
+            retry_of=retry_of,
+            max_steps=payload.max_steps,
+            depth=payload.depth,
+            auto_route=payload.auto_route,
+        )
     except chat_job.TurnRefused as e:
         raise _refused(e) from e
     from app.db.base import SessionLocal
@@ -78,7 +114,7 @@ async def start_turn(payload: TurnStartIn, session: AsyncSession = Depends(get_s
     return {"turn_id": turn_id, "turn": turn}
 
 
-@router.get("/{turn_id}")
+@router.get("/api/chat/turns/{turn_id}")
 async def get_turn(turn_id: str, session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
     from app.api.conversations import turn_access, turn_out
     from app.chat import job as chat_job
@@ -88,7 +124,7 @@ async def get_turn(turn_id: str, session: AsyncSession = Depends(get_session)) -
             "turn": (await turn_out(session, row)).model_dump(mode="json")}
 
 
-@router.get("/{turn_id}/stream")
+@router.get("/api/chat/turns/{turn_id}/stream")
 async def stream_turn(turn_id: str, after: int = Query(default=0, ge=0),
                       session: AsyncSession = Depends(get_session)) -> StreamingResponse:
     from app.api.conversations import turn_access
@@ -105,7 +141,7 @@ async def stream_turn(turn_id: str, after: int = Query(default=0, ge=0),
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
-@router.post("/{turn_id}/cancel")
+@router.post("/api/chat/turns/{turn_id}/cancel")
 async def cancel_turn(turn_id: str, session: AsyncSession = Depends(get_session),
                       x_actor: str | None = Header(default=None)) -> dict[str, Any]:
     from app.api.conversations import turn_access
@@ -116,3 +152,49 @@ async def cancel_turn(turn_id: str, session: AsyncSession = Depends(get_session)
     if not await chat_job.cancel(turn_id, actor_of(x_actor)):
         raise CodedHTTPException(409, "这一轮已经结束，无需停止", chat_job.TURN_FINISHED)
     return {"ok": True}
+
+
+@router.post("/api/chat-turns/{turn_id}/feedback")
+@router.post("/api/chat/turns/{turn_id}/feedback")
+async def post_turn_feedback(
+    turn_id: str,
+    payload: TurnFeedbackIn,
+    session: AsyncSession = Depends(get_session),
+    x_actor: str | None = Header(default=None),
+) -> dict[str, Any]:
+    from app.api.conversations import turn_access
+    from app.chat.feedback import save_turn_feedback
+
+    await turn_access(session, turn_id)
+    return await save_turn_feedback(
+        session,
+        turn_id=turn_id,
+        rating=payload.rating,
+        reason=payload.reason,
+        note=payload.note,
+        actor=actor_of(x_actor),
+    )
+
+
+@router.post("/api/chat-turns/{turn_id}/distill")
+@router.post("/api/chat/turns/{turn_id}/distill")
+async def post_turn_distill(
+    turn_id: str,
+    payload: TurnDistillIn | None = None,
+    session: AsyncSession = Depends(get_session),
+    x_actor: str | None = Header(default=None),
+) -> dict[str, Any]:
+    from app.api.conversations import turn_access
+    from app.chat.feedback import distill_turn_feedback
+
+    body = payload or TurnDistillIn()
+    if body.save_to_suite_id:
+        ensure_role("builder")
+    _, row = await turn_access(session, turn_id)
+    return await distill_turn_feedback(
+        session,
+        turn=row,
+        note=body.note,
+        save_to_suite_id=body.save_to_suite_id,
+        actor=actor_of(x_actor),
+    )

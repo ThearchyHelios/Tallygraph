@@ -1499,6 +1499,8 @@ class _Snapshots:
         self.needed = 1
         #: 每份查询快照里的标识列（cell_format.plain_columns），按快照的工件 id 记
         self.plains: dict[str, frozenset[str]] = {}
+        #: 每份查询快照里已经是百分数刻度的结果列（cell_format.percent_columns），防止误加 |pct 二次乘 100
+        self.percents: dict[str, frozenset[str]] = {}
 
     def plain(self, artifact: Any, snapshot: Any) -> frozenset[str]:
         """这份查询快照里按标识列显示（数不分千位）的结果列。3 版以前的显示规则没有这一条，一律分千位。"""
@@ -1510,6 +1512,17 @@ class _Snapshots:
 
             self.plains[key] = plain_columns(snapshot, lambda a: self._fetch(a, "表结构快照")[0])
         return self.plains[key]
+
+    def percent(self, artifact: Any, snapshot: Any) -> frozenset[str]:
+        """这份查询快照里已是百分数刻度（0~100）的结果列。"""
+        if not isinstance(snapshot, dict):
+            return frozenset()
+        key = str(artifact or id(snapshot))
+        if key not in self.percents:
+            from app.engine.cell_format import percent_columns
+
+            self.percents[key] = percent_columns(snapshot)
+        return self.percents[key]
 
     def shown(self, raw: Any) -> Any:
         """按显示规则要显示的原值：2 版起 ISO 日期时间的 T 换成空格。没改就是原值本身。"""
@@ -1533,6 +1546,7 @@ class _Snapshots:
         twin = _Snapshots(self.loader, entities=self.entities_on, syntax=syntax, display=display)
         twin.memo = self.memo
         twin.plains = self.plains
+        twin.percents = self.percents
         return twin
 
     def get(self, alias: str, artifact: Any) -> tuple[Any, str | None]:
@@ -2594,10 +2608,68 @@ def _wordish(ch: str) -> bool:
     return ch.isdecimal() or (ch.isascii() and ch.isalnum())
 
 
+def _normalize_already_pct_markers(text: str, catalog: dict[str, Any], snaps: _Snapshots,
+                                   cells_allowed: bool) -> str:
+    """当查询列本身已是百分数刻度（如 SQL 已 `* 100`，值为 11.1 代表 11.1%），写作者却误写 `[[v:Qn.rR.col|pct]]` 时，
+    在拆片段前改写为 `[[v:Qn.rR.col|.1]]%`，杜绝二次乘以 100 变成 `1,110.0%`，同时让引用值、复核与离线验封保持精确一致。"""
+    if not cells_allowed or "pct" not in text:
+        return text
+    from app.engine.cell_format import already_percent_conv
+
+    out: list[str] = []
+    last = 0
+    changed = False
+    for marker in parse_markers(text):
+        if marker["kind"] != "v" or marker.get("conv") != "pct":
+            continue
+        parsed = parse_cell_ref(marker.get("ref") or "")
+        if parsed is None:
+            continue
+        alias = parsed["alias"]
+        entry = catalog.get(alias)
+        if not isinstance(entry, dict) or entry.get("kind") != "query":
+            continue
+        if _cells_refused(alias, catalog, cells_allowed):
+            continue
+        snapshot, why = snaps.table(alias, entry)
+        if why or not isinstance(snapshot, dict):
+            continue
+        try:
+            raw, column = locate_cell(snapshot, parsed["row"], parsed["column"])
+        except CellError:
+            continue
+        if column not in snaps.percent(entry.get("artifact"), snapshot):
+            continue
+        kind = column_kind(snapshot, column)
+        val = cell_value(snaps.shown(raw), kind)
+        if not is_number(val):
+            continue
+        safe_conv = already_percent_conv(val)
+        conv_part = f"|{safe_conv}" if safe_conv else ""
+        rewritten = f"[[v:{alias}.r{parsed['row']}.{column}{conv_part}]]"
+        if len(rewritten) > MARKER_MAX:
+            rewritten = f"[[v:{alias}.r{parsed['row']}.{column}]]"
+            if len(rewritten) > MARKER_MAX:
+                continue
+        after_ch = text[marker["end"]:marker["end"] + 1]
+        suffix = "" if after_ch in ("%", "％") else "%"
+        out.append(text[last:marker["start"]])
+        out.append(rewritten + suffix)
+        last = marker["end"]
+        changed = True
+    if not changed:
+        return text
+    out.append(text[last:])
+    return "".join(out)
+
+
 def _render(text: str, catalog: dict[str, Any], snaps: _Snapshots, cells_allowed: bool, prev: str = "",
             before: str = "") -> str:
     """before：这段文字前面已经渲染出来的正文（流式渲染分块时用），字段标记要看前面刚写过的表名（_short_column）。"""
-    text = _tidy(_expand_tables(text, catalog, snaps, cells_allowed, prev), catalog, snaps, cells_allowed, prev)
+    text = _normalize_already_pct_markers(
+        _tidy(_expand_tables(text, catalog, snaps, cells_allowed, prev), catalog, snaps, cells_allowed, prev),
+        catalog, snaps, cells_allowed,
+    )
     out: list[str] = []
     last = 0
     for marker in parse_markers(text):
@@ -3005,22 +3077,32 @@ _STRUCT_BEFORE = re.compile(r"(?:第|前|后|首|末|近|最近|Top|TOP|top|No\.
 _STRUCT_AFTER = re.compile(
     r"\s*(?:个(?:方面|原因|问题|建议|要点|维度|阶段|步骤|部分|层面|角度|环节|关键|特点|措施)"
     r"|点(?:建议|原因|看法)|条建议|步)")
+_STRUCT_CLOCK_BEFORE = re.compile(r"(?:上涨|下跌|增长|减少|提升|提高|降低|下降|回落|下滑|增加|扩|缩|相差|差|少|多)$")
+_STRUCT_CLOCK_AFTER = re.compile(r"(?:\*\*|__)?\s*(?:时(?![间长代期候])|点(?:钟|(?![0-9A-Za-z]|\s*(?:百分点|基点))))")
 
 
 def _structural_number(text: str, token: Any) -> bool:
-    """「前 3 名」「第 2 季度」「从 3 个方面看」「3 月」：序号和结构，不是结论数字。限 20 以内。"""
+    """「前 3 名」「第 2 季度」「从 3 个方面看」「3 月」「25 日」「14 时」：序号、结构与日历整点，不是结论数字。"""
     value = token.value
-    if token.decimals or token.is_percent or not float(value).is_integer() or not 0 < value <= 20:
+    if token.decimals or token.is_percent or not float(value).is_integer() or not 0 <= value <= 31:
         return False
     before, after = text[max(0, token.start - 6):token.start], text[token.end:token.end + 8]
-    if _STRUCT_BEFORE.search(before) or _STRUCT_AFTER.match(after):
+    if 0 < value <= 20:
+        if _STRUCT_BEFORE.search(before) or _STRUCT_AFTER.match(after):
+            return True
+        # 行文中间的列举：（1）…（2）…、1、…2、…（行首的「1. 」「2、」出具校验本来就放过）
+        if (re.search(r"[（(]\s*$", before) and re.match(r"\s*[)）]", after)) or after.startswith("、"):
+            return True
+    if 0 < value <= 12 and re.match(r"\s*月", after):
         return True
-    # 行文中间的列举：（1）…（2）…、1、…2、…（行首的「1. 」「2、」出具校验本来就放过）
-    if (re.search(r"[（(]\s*$", before) and re.match(r"\s*[)）]", after)) or after.startswith("、"):
+    if 0 < value <= 31 and re.match(r"\s*[日号]", after):
         return True
-    return bool((value <= 12 and re.match(r"\s*月", after))
-                or (value <= 31 and re.match(r"\s*[日号]", after))
-                or (value <= 4 and re.match(r"\s*季度", after)))
+    if 0 < value <= 4 and re.match(r"\s*季度", after):
+        return True
+    if 0 <= value <= 24 and not token.raw.startswith("-") and not _STRUCT_CLOCK_BEFORE.search(before.rstrip("*_ \t")):
+        if _STRUCT_CLOCK_AFTER.match(after):
+            return True
+    return False
 
 
 #: 结构片段涂白时只涂 Markdown 符号本身，数字和字母原样留着：「100. 」前端照样显示成
@@ -3265,8 +3347,11 @@ def compose_doc(
     """
     source = (raw or "").replace("\r\n", "\n").replace("\r", "\n").strip()
     snaps = _Snapshots(loader, entities=entities)
-    text, strong = _normalize_strong(_tidy(_expand_tables(source, catalog, snaps, cells_allowed),
-                                           catalog, snaps, cells_allowed))
+    tidied = _normalize_already_pct_markers(
+        _tidy(_expand_tables(source, catalog, snaps, cells_allowed), catalog, snaps, cells_allowed),
+        catalog, snaps, cells_allowed,
+    )
+    text, strong = _normalize_strong(tidied)
     markers = parse_markers(text)
     for marker in markers:
         marker["strong"] = any(a <= marker["start"] and marker["end"] <= b for a, b in strong)
@@ -4111,7 +4196,8 @@ def masked_metrics(doc: dict[str, Any], catalog: dict[str, Any]) -> list[dict[st
 #: 发起的运行跑到报告节点时提示一字不差；只有口径卡的目录也不该教写作者去引用不存在的 Q1
 CELL_RULES = (
     "查询结果（里面的数和指标一样只能用引用标记写，系统照快照换成真实数值、逐字核对）：\n"
-    "写法：一格写 [[v:Q1.r0.列名]]（行号从 0 数），换算同指标，比如 [[v:Q1.r0.列名|万]]；"
+    "写法：一格写 [[v:Q1.r0.列名]]（行号从 0 数），换算同指标，比如 [[v:Q1.r0.列名|万]]"
+    "（注意：|pct 会乘以 100 并加 %，只用于 0~1 的小数比率；SQL 已乘过 100 的百分比列不要写 |pct，直接写 [[v:Q1.r0.列名]]%）；"
     "要列出多行多列，单独一行写 [[table:Q1 cols=列a,列b rows=0-4]]，系统照快照生成表格"
     f"（不写 rows 就是前 {TABLE_DEFAULT_ROWS} 行，最多 {TABLE_MAX_ROWS} 行）；"
     "结论的依据可以写查询编号，比如 [[see:Q1]]。下面没有的查询、行、列不要编造。"
@@ -4219,6 +4305,11 @@ def _query_prompt(entry: dict[str, Any], snaps: _Snapshots, cells_allowed: bool,
         lines.append(f"  …共 {len(rows)} 行，这里只列出前 {shown_rows} 行；后面的行也能按行号引用")
     if rows and columns:
         lines.append(f"  例：[[v:{alias}.r0.{example or columns[0]}]]")
+        pct_cols = [c for c in columns if c in snaps.percent(entry.get("artifact"), snapshot)]
+        if pct_cols:
+            lines.append(
+                f"  （注：{'、'.join(pct_cols)} 已是百分数数值，引用时写 [[v:{alias}.r0.{pct_cols[0]}]]%，不要再加 |pct）"
+            )
     return lines
 
 

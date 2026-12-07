@@ -11,11 +11,12 @@
  * 一次新的提交，指向被更正的那一行（_supersedes），默认只列当前有效的行；更正过的行标「已更正」，展开能看更正历史
  * （带 history 再取一次，顺着指向往前找）。值照服务端交来的原样写，这里不格式化数、不合计（叙述层无算术）。
  */
-import { useCallback, useEffect, useMemo, useState } from 'react'
-import { ChevronDown, ChevronRight, History, Paperclip, RotateCw, Search } from 'lucide-react'
+import { Fragment, useCallback, useEffect, useMemo, useState } from 'react'
+import clsx from 'clsx'
+import { ChevronDown, ChevronRight, Download, History, LayoutList, Paperclip, RotateCw, Search, Table2 } from 'lucide-react'
 import { api } from '../../api/client'
 import { FileLink } from '../../components/FileInput'
-import { ErrorState, Spinner } from '../../components/ui'
+import { ErrorState, Spinner, toast } from '../../components/ui'
 import { formatDateTime } from '../../lib/format'
 import { isFileRef } from '../../lib/schemaForm'
 import { RECORDS_TEXT as T } from '../../lib/termsApp'
@@ -53,6 +54,20 @@ function haystack(row: RecordRow): string {
   return [...parts, row._submitted_by ?? ''].join(' ').toLowerCase()
 }
 
+function plainCellText(v: unknown): string {
+  if (v == null || v === '') return ''
+  if (isFileRef(v)) return v.name
+  if (Array.isArray(v)) return v.map((x) => (isFileRef(x) ? x.name : String(x))).join('、')
+  if (typeof v === 'boolean') return v ? T.yes : T.no
+  if (typeof v === 'object') return JSON.stringify(v)
+  return String(v)
+}
+
+function csvEscape(s: string): string {
+  if (/[",\r\n]/.test(s)) return `"${s.replace(/"/g, '""')}"`
+  return s
+}
+
 export function RecordsList({ node }: NodeProps) {
   const { appId } = useView()
   const table = str(node.props.table) || undefined
@@ -63,6 +78,7 @@ export function RecordsList({ node }: NodeProps) {
   const [more, setMore] = useState(false)
   const [query, setQuery] = useState('')
   const [order, setOrder] = useState<'newest' | 'oldest'>('newest')
+  const [viewMode, setViewMode] = useState<'card' | 'table'>('card')
   const [open, setOpen] = useState<Set<string>>(new Set())
   // 更正历史：带 history 取一次（含已被更正的行），按 _id 找
   const [history, setHistory] = useState<Map<string, RecordRow> | null>(null)
@@ -110,6 +126,40 @@ export function RecordsList({ node }: NodeProps) {
   const mine = !!page?.mine_only
   const title = mine ? T.mine : str(node.props.title) || T.all
 
+  const exportCsv = () => {
+    if (!rows.length) return
+    const headers = [
+      '序号',
+      ...columns.map((c) => c.label || c.name),
+      ...(!mine ? ['提交人'] : []),
+      '提交时间',
+      '状态',
+    ]
+    const csvRows = [
+      headers.map(csvEscape).join(','),
+      ...rows.map((r) => {
+        const statusText = r.superseded ? T.superseded : r._supersedes ? T.corrected : '有效'
+        const cells = [
+          String(r._seq),
+          ...columns.map((c) => plainCellText(r.values?.[c.name])),
+          ...(!mine ? [r._submitted_by ?? ''] : []),
+          formatDateTime(r._submitted_at),
+          statusText,
+        ]
+        return cells.map(csvEscape).join(',')
+      }),
+    ]
+    const blob = new Blob([`\uFEFF${csvRows.join('\r\n')}`], { type: 'text/csv;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    const safeTitle = (title || '登记记录').replace(/[\\/:*?"<>|]/g, '_')
+    a.href = url
+    a.download = `${safeTitle}-${new Date().toISOString().slice(0, 10)}.csv`
+    a.click()
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+    toast.ok(`已导出 ${rows.length} 条记录`)
+  }
+
   return (
     <div className="rounded-lg border bg-panel" data-component="records_list" data-records-scope={page ? (mine ? 'mine' : 'all') : ''}>
       <div className="flex flex-wrap items-center gap-2 border-b px-3 py-2">
@@ -125,6 +175,45 @@ export function RecordsList({ node }: NodeProps) {
         </div>
         {page && page.items.length > 0 && (
           <span className="tnum shrink-0 text-2xs text-faint" data-records-count="">{T.count(rows.length, page.items.length)}</span>
+        )}
+        {page && page.items.length > 0 && (
+          <div className="inline-flex shrink-0 items-center rounded border bg-bg p-0.5 text-2xs" role="group" aria-label="记录视图切换">
+            <button
+              type="button"
+              onClick={() => setViewMode('card')}
+              aria-pressed={viewMode === 'card'}
+              className={clsx(
+                'inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors',
+                viewMode === 'card' ? 'bg-panel font-medium text-fg shadow-xs' : 'text-faint hover:text-dim',
+              )}
+              data-records-view="card"
+            >
+              <LayoutList size={11} aria-hidden /> 卡片
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('table')}
+              aria-pressed={viewMode === 'table'}
+              className={clsx(
+                'inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors',
+                viewMode === 'table' ? 'bg-panel font-medium text-fg shadow-xs' : 'text-faint hover:text-dim',
+              )}
+              data-records-view="table"
+            >
+              <Table2 size={11} aria-hidden /> 表格
+            </button>
+          </div>
+        )}
+        {rows.length > 0 && page?.state !== 'preview' && (
+          <button
+            type="button"
+            className="btn btn-xs shrink-0"
+            onClick={exportCsv}
+            title="将当前列表记录导出为 CSV 电子表格文件"
+            data-records-export-csv=""
+          >
+            <Download size={11} aria-hidden /> 导出 CSV
+          </button>
         )}
         {page?.state !== 'preview' && (
           <button type="button" className="btn btn-xs btn-ghost shrink-0" onClick={() => { setHistory(null); setHistoryError(null); load() }}
@@ -156,7 +245,19 @@ export function RecordsList({ node }: NodeProps) {
             )}
             {!page.items.length ? <div className="px-3 py-3 text-2xs text-faint">{mine ? T.emptyMine : T.empty}</div>
               : !rows.length ? <div className="px-3 py-3 text-2xs text-faint">{T.emptyFiltered}</div>
-              : (
+              : viewMode === 'table' ? (
+                <RecordsTableView
+                  rows={rows}
+                  columns={columns}
+                  mine={mine}
+                  open={open}
+                  onToggle={(id) => setOpen((s) => { const n = new Set(s); if (n.has(id)) n.delete(id); else n.add(id); return n })}
+                  historyFor={historyFor}
+                  onHistory={showHistory}
+                  history={history}
+                  historyError={historyError}
+                />
+              ) : (
                 <ul>
                   {rows.map((r) => (
                     <RecordItem key={r._id} row={r} columns={columns} mine={mine} open={open.has(r._id)}
@@ -224,6 +325,114 @@ function RecordItem({ row, columns, mine, open, onToggle, historyOpen, onHistory
         </div>
       )}
     </li>
+  )
+}
+
+function RecordsTableView({
+  rows,
+  columns,
+  mine,
+  open,
+  onToggle,
+  historyFor,
+  onHistory,
+  history,
+  historyError,
+}: {
+  rows: RecordRow[]
+  columns: RecordsPage['columns']
+  mine: boolean
+  open: Set<string>
+  onToggle: (id: string) => void
+  historyFor: Set<string>
+  onHistory: (id: string) => void
+  history: Map<string, RecordRow> | null
+  historyError: unknown
+}) {
+  const colCount = columns.length + (mine ? 2 : 3)
+  return (
+    <div className="overflow-x-auto" data-records-table="">
+      <table className="w-full border-collapse text-xs">
+        <thead>
+          <tr className="border-b bg-elev text-left text-2xs text-faint">
+            <th scope="col" className="w-14 whitespace-nowrap px-2.5 py-1.5 font-medium">#</th>
+            {columns.map((c) => (
+              <th key={c.name} scope="col" className="whitespace-nowrap px-2.5 py-1.5 font-medium">
+                {c.label || c.name}
+              </th>
+            ))}
+            {!mine && <th scope="col" className="whitespace-nowrap px-2.5 py-1.5 font-medium">提交人</th>}
+            <th scope="col" className="whitespace-nowrap px-2.5 py-1.5 font-medium">提交时间</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((r) => {
+            const isOpen = open.has(r._id)
+            const corrected = !!r._supersedes
+            const historyOpen = historyFor.has(r._id)
+            return (
+              <Fragment key={r._id}>
+                <tr
+                  onClick={() => onToggle(r._id)}
+                  className="cursor-pointer border-b border-hairline hover:bg-hover"
+                  data-record={r._id}
+                >
+                  <td className="tnum whitespace-nowrap px-2.5 py-1.5 text-2xs text-faint">
+                    <span className="inline-flex items-center gap-1">
+                      {isOpen ? <ChevronDown size={11} aria-hidden /> : <ChevronRight size={11} aria-hidden />}
+                      <span>{r._seq}</span>
+                    </span>
+                  </td>
+                  {columns.map((c) => (
+                    <td key={c.name} className="max-w-[220px] truncate px-2.5 py-1.5 text-fg">
+                      <BriefValue v={r.values?.[c.name]} />
+                    </td>
+                  ))}
+                  {!mine && (
+                    <td className="whitespace-nowrap px-2.5 py-1.5 text-2xs text-dim">
+                      {r._submitted_by || '—'}
+                    </td>
+                  )}
+                  <td className="whitespace-nowrap px-2.5 py-1.5 text-2xs text-faint">
+                    <span>{formatDateTime(r._submitted_at)}</span>
+                    {corrected && (
+                      <span className="chip ml-1.5" style={{ color: 'var(--st-waiting)' }} title={T.correctedHint}>
+                        {T.corrected}
+                      </span>
+                    )}
+                    {r.superseded && <span className="chip ml-1.5">{T.superseded}</span>}
+                  </td>
+                </tr>
+                {isOpen && (
+                  <tr className="border-b bg-bg">
+                    <td colSpan={colCount} className="px-4 py-2.5" data-record-detail="">
+                      <Fields row={r} columns={columns} />
+                      {corrected && (
+                        <div className="mt-2">
+                          <button
+                            type="button"
+                            className="btn btn-xs"
+                            aria-expanded={historyOpen}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              onHistory(r._id)
+                            }}
+                            data-record-history-toggle=""
+                          >
+                            <History size={10} aria-hidden /> {historyOpen ? T.hideHistory : T.history}
+                          </button>
+                          {historyOpen && <HistoryChain row={r} columns={columns} history={history} error={historyError} />}
+                        </div>
+                      )}
+                    </td>
+                  </tr>
+                )}
+              </Fragment>
+            )
+          })}
+        </tbody>
+      </table>
+    </div>
   )
 }
 

@@ -149,7 +149,7 @@ def test_a_well_formed_card_validates():
     (["wow"], "items[0]", "analysis.item_invalid", "需要是一个对象"),
     ([{**WOW, "id": "1st"}], "items[0].id", "analysis.item_invalid", "字母、数字和下划线"),
     ([WOW, {**WHERE, "id": "wow"}], "items[1].id", "analysis.item_invalid", "唯一"),
-    ([{**WOW, "op": "forecast"}], "items[0].op", "analysis.op_invalid", "不认识"),
+    ([{**WOW, "op": "nonexistent_op"}], "items[0].op", "analysis.op_invalid", "不认识"),
     ([{**WHERE, "mode": None}], "items[0].mode", "analysis.mode_invalid", "要选一种模式"),
     ([{**WOW, "mode": "additive"}], "items[0].mode", "analysis.mode_invalid", "没有模式可选"),
     ([{**WOW, "from": None}], "items[0].from", "analysis.input_invalid", "还没有选择输入"),

@@ -1992,7 +1992,8 @@ function QueryPart({ id, step, seal, masked, pick }: {
             : (
               <ResultTable table={table} full title={EVIDENCE_TEXT.query(alias)}
                            highlight={win.marks.length || win.cells?.length ? { rows: win.marks, cols: win.cols, cells: win.cells } : undefined}
-                           masked={hidden} />
+                           masked={hidden}
+                           autoChart={!win.windowed} />
             )}
         </div>
       )}

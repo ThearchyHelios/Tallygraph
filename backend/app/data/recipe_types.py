@@ -83,17 +83,17 @@ class ContextSpec(_M):
 
 
 class AxisFind(_M):
-    parser: Literal["month_day_or_date"] = "month_day_or_date"
-    #: 轴行至少要有几格可解析的日期（还要占该行标签列右侧非空格的多数）
+    parser: Literal["month_day_or_date", "year_month", "quarter"] = "month_day_or_date"
+    #: 轴行至少要有几格可解析的日期或期间（还要占该行标签列右侧非空格的多数）
     min: int = Field(default=2, ge=2, le=400)
 
 
 class Axis(_M):
     find: AxisFind = Field(default_factory=AxisFind)
-    #: 日期列的列名
+    #: 轴列的列名
     name: str = "日期"
-    #: 存成 TEXT，写法 YYYY-MM-DD
-    type: Literal["DATE"] = "DATE"
+    #: 存成 TEXT（DATE 写法 YYYY-MM-DD；年月或季度轴可用 TEXT）
+    type: Literal["DATE", "TEXT"] = "DATE"
     #: 年份来源：上下文 id（只写月日的表头靠它补年份，自带年份的也要落在统计期内）；None = 表头格必须自带年份
     year_from: Literal["统计期"] | None = "统计期"
     #: 断言：contiguous 逐日连续；covers_context 恰好覆盖统计期（不多、不少）。不重复是固定断言。

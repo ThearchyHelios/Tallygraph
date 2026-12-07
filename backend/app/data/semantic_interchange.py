@@ -1,0 +1,883 @@
+"""语义指标开放互操作（Open Semantic Interchange / dbt MetricFlow）与受管口径晋升转换器。
+
+支持能力：
+1. `promote_metric_to_caliber`：将单条 `SemanticMetric` 转换为标准口径卡规范（`caliber_card_spec`）、
+   可直接挂载到画布的 `metrics` 节点配置以及完整四节点只读工作流草稿（`input -> fetch -> caliber -> output`）。
+2. `export_semantic_interchange`：将 `SemanticMetric` 列表导出为 **OSI（Open Semantic Interchange）JSON** 或
+   **dbt MetricFlow（`semantic_models` + `metrics`）JSON / YAML**。
+3. `import_semantic_interchange`：支持从 **OSI JSON** 或 **dbt MetricFlow JSON / YAML（含多文档 `---`）** 双向解析并落库为
+   `SemanticMetric`，自动还原 `ref('table')`、`simple / ratio / derived` 度量聚合表达式与 `Dimension(...)` 过滤条件。
+"""
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+import json
+import re
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+import yaml
+
+from app.data.entities import list_entities
+from app.data.semantic_metrics import (
+    TIME_GRAINS,
+    MetricConflict,
+    MetricInvalid,
+    compile_metric_sql,
+    create_metric,
+    infer_aggregation_type,
+    list_metrics,
+    metric_to_dict,
+    normalize_metric_key,
+    to_caliber_card_spec,
+    update_metric,
+)
+from app.db.models import DataSource
+from app.db.models_metrics import SemanticMetric
+from app.tools.datasource import QUERY_PREFIX
+
+INTERCHANGE_FORMATS = ("osi", "metricflow", "metricflow_yaml", "yaml")
+
+_DBT_REF_RE = re.compile(r"ref\(\s*['\"]([^'\"]+)['\"]\s*\)", re.IGNORECASE)
+_DBT_SOURCE_RE = re.compile(r"source\(\s*['\"][^'\"]+['\"]\s*,\s*['\"]([^'\"]+)['\"]\s*\)", re.IGNORECASE)
+_MF_DIM_JINJA_RE = re.compile(
+    r"\{\{\s*(?:Dimension|TimeDimension|Entity)\(\s*['\"]([^'\"]+)['\"](?:\s*,[^)]*)?\)\s*\}\}",
+    re.IGNORECASE,
+)
+_AGG_TO_METRICFLOW: dict[str, str] = {
+    "sum": "sum",
+    "count": "count",
+    "count_distinct": "count_distinct",
+    "avg": "average",
+    "max": "max",
+    "min": "min",
+}
+_INNER_AGG_COL_RE = re.compile(
+    r"^\s*(?:SUM|COUNT|AVG|MAX|MIN)\s*\(\s*(?:DISTINCT\s+)?([A-Za-z0-9_.`\"]+|\*)\s*\)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _slug_identifier(raw: str, *, fallback: str = "metric_item") -> str:
+    tokens = re.findall(r"[a-z0-9]+", str(raw or "").lower())
+    if not tokens:
+        return fallback
+    joined = "_".join(tokens)[:60].strip("_")
+    if not joined:
+        return fallback
+    if not joined[0].isalpha():
+        joined = f"m_{joined}"
+    return joined[:64]
+
+
+def _extract_measure_expr(sql_expression: str) -> str:
+    clean = str(sql_expression or "").strip()
+    m = _INNER_AGG_COL_RE.match(clean)
+    if m:
+        tok = m.group(1).strip().strip('`"')
+        return "1" if tok == "*" else tok
+    return clean or "1"
+
+
+def _clean_metricflow_filter(raw_filter: Any) -> str:
+    if raw_filter is None:
+        return ""
+    if isinstance(raw_filter, list):
+        parts = [_clean_metricflow_filter(item) for item in raw_filter]
+        return " AND ".join(p for p in parts if p)
+    if isinstance(raw_filter, Mapping):
+        where_filters = raw_filter.get("where_filters")
+        if isinstance(where_filters, list):
+            parts = [
+                _clean_metricflow_filter(w.get("where_sql_template") if isinstance(w, Mapping) else w)
+                for w in where_filters
+            ]
+            return " AND ".join(p for p in parts if p)
+        if "where_sql_template" in raw_filter:
+            return _clean_metricflow_filter(raw_filter.get("where_sql_template"))
+        return ""
+
+    text = str(raw_filter).strip()
+    if not text:
+        return ""
+
+    def _repl(match: re.Match[str]) -> str:
+        raw_ref = match.group(1).strip()
+        if "__" in raw_ref:
+            return raw_ref.split("__", 1)[1].strip()
+        return raw_ref
+
+    cleaned = _MF_DIM_JINJA_RE.sub(_repl, text)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _measure_to_sql(measure: Mapping[str, Any]) -> str:
+    agg = str(measure.get("agg") or "sum").strip().lower()
+    raw_expr = measure.get("expr")
+    name = str(measure.get("name") or "").strip()
+    expr = str(raw_expr if raw_expr not in (None, "") else (name or "1")).strip()
+
+    if agg == "count_distinct":
+        return f"COUNT(DISTINCT {expr})"
+    if agg == "count":
+        return "COUNT(1)" if expr in ("1", "*", "true", "True") else f"COUNT({expr})"
+    if agg in ("average", "avg"):
+        return f"AVG({expr})"
+    if agg == "max":
+        return f"MAX({expr})"
+    if agg == "min":
+        return f"MIN({expr})"
+    if agg == "sum_boolean":
+        return f"SUM(CASE WHEN {expr} THEN 1 ELSE 0 END)"
+    if agg == "median":
+        return f"AVG({expr})"
+    return f"SUM({expr})"
+
+
+async def promote_metric_to_caliber(
+    session: AsyncSession,
+    row: SemanticMetric,
+) -> dict[str, Any]:
+    """将 `SemanticMetric` 晋升转换为标准口径卡规范、工作流 `metrics` 节点载荷与可执行工作流图草稿。"""
+    ds = await session.get(DataSource, row.source_id) if row.source_id else None
+    source_name = ds.name if ds is not None else ""
+    spec = to_caliber_card_spec(row)
+
+    compiled_sql = ""
+    if ds is not None:
+        entities = await list_entities(session)
+        try:
+            compiled_sql, _ = compile_metric_sql(row, source=ds, entities=entities, limit=1)
+        except MetricInvalid:
+            compiled_sql = row.sql_template or f"SELECT ({row.sql_expression}) AS {row.key} FROM {row.table_name}"
+    else:
+        compiled_sql = row.sql_template or f"SELECT ({row.sql_expression}) AS {row.key} FROM {row.table_name}"
+
+    fetch_tool = f"{QUERY_PREFIX}{source_name}" if source_name else "db_query"
+    metrics_node = {
+        "id": "caliber",
+        "type": "metrics",
+        "position": {"x": 600, "y": 160},
+        "data": {
+            "label": row.name,
+            "config": dict(spec["card"]),
+        },
+    }
+    fetch_node = {
+        "id": "fetch",
+        "type": "tool",
+        "position": {"x": 340, "y": 160},
+        "data": {
+            "label": f"取数：{row.name}",
+            "config": {
+                "tool": fetch_tool,
+                "args": {"sql": compiled_sql},
+            },
+        },
+    }
+    input_node = {
+        "id": "in1",
+        "type": "input",
+        "position": {"x": 80, "y": 160},
+        "data": {
+            "label": "口径参数入口",
+            "config": {"fields": list(spec.get("entry_fields") or [])},
+        },
+    }
+    output_node = {
+        "id": "out1",
+        "type": "output",
+        "position": {"x": 860, "y": 160},
+        "data": {
+            "label": "标准口径输出",
+            "config": {
+                "fields": [
+                    {
+                        "name": row.key,
+                        "label": row.name,
+                        "value": f"{{{{ nodes.caliber.metrics.{row.key}.value }}}}",
+                    }
+                ],
+                "metrics_from": ["caliber"],
+            },
+        },
+    }
+    graph_draft = {
+        "nodes": [input_node, fetch_node, metrics_node, output_node],
+        "edges": [
+            {"id": "in1->fetch", "source": "in1", "target": "fetch"},
+            {"id": "fetch->caliber", "source": "fetch", "target": "caliber"},
+            {"id": "caliber->out1", "source": "caliber", "target": "out1"},
+        ],
+    }
+
+    return {
+        "metric": metric_to_dict(row, source_name=source_name),
+        "caliber_spec": spec,
+        "metrics_node": metrics_node,
+        "caliber_draft": {
+            "title": row.name,
+            "datasource_id": row.source_id,
+            "source_name": source_name,
+            "sql": compiled_sql,
+            "entry_fields": list(spec.get("entry_fields") or []),
+            "metrics": list(spec.get("metrics") or []),
+            "card": dict(spec["card"]),
+            "graph_draft": graph_draft,
+        },
+    }
+
+
+async def export_semantic_interchange(
+    session: AsyncSession,
+    *,
+    fmt: str = "osi",
+    source_id: str | None = None,
+    status: str | None = None,
+    metric_ids: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """将语义指标库导出为 OSI JSON 或 dbt MetricFlow（JSON / YAML）标准结构。"""
+    norm_fmt = str(fmt or "osi").strip().lower()
+    if norm_fmt not in INTERCHANGE_FORMATS:
+        allowed = "、".join(INTERCHANGE_FORMATS)
+        raise MetricInvalid(f"不支持的语义互操作导出格式「{fmt}」，支持：{allowed}", field="format")
+
+    rows = await list_metrics(session, source_id=source_id, status=status)
+    if metric_ids:
+        wanted = {str(x).strip() for x in metric_ids if str(x).strip()}
+        rows = [r for r in rows if r.id in wanted or r.key in wanted]
+
+    src_ids = {r.source_id for r in rows if r.source_id}
+    sources_by_id: dict[str, DataSource] = {}
+    if src_ids:
+        ds_rows = (await session.execute(select(DataSource).where(DataSource.id.in_(src_ids)))).scalars().all()
+        sources_by_id = {ds.id: ds for ds in ds_rows}
+
+    if norm_fmt == "osi":
+        models_map: dict[tuple[str, str], dict[str, Any]] = {}
+        osi_metrics: list[dict[str, Any]] = []
+        for r in rows:
+            ds = sources_by_id.get(r.source_id)
+            src_name = ds.name if ds is not None else ""
+            dialect = ds.kind if ds is not None else "sqlite"
+            tbl = r.table_name or "_template"
+            model_key = (r.source_id or "", tbl)
+            model_name = _slug_identifier(f"{src_name}_{tbl}" if src_name else tbl, fallback="semantic_model")
+
+            if model_key not in models_map:
+                models_map[model_key] = {
+                    "name": model_name,
+                    "datasource": {
+                        "id": r.source_id,
+                        "name": src_name,
+                        "dialect": dialect,
+                    },
+                    "table_name": tbl,
+                    "primary_time_dimension": r.date_column or None,
+                    "dimensions": [],
+                    "measures": [],
+                }
+            sm = models_map[model_key]
+            if r.date_column and not sm["primary_time_dimension"]:
+                sm["primary_time_dimension"] = r.date_column
+
+            existing_dim_keys = {d["key"] for d in sm["dimensions"]}
+            for d in r.dimensions or []:
+                if isinstance(d, Mapping) and d.get("key") and d["key"] not in existing_dim_keys:
+                    sm["dimensions"].append(
+                        {
+                            "key": str(d["key"]),
+                            "label": str(d.get("label") or d["key"]),
+                            "column": str(d.get("column") or d["key"]),
+                            "type": "categorical",
+                            "entity_key": str(d.get("entity_key") or ""),
+                        }
+                    )
+                    existing_dim_keys.add(str(d["key"]))
+
+            agg_type = infer_aggregation_type(r.sql_expression)
+            sm["measures"].append(
+                {
+                    "name": f"{r.key}_measure",
+                    "agg": _AGG_TO_METRICFLOW.get(agg_type, "sum"),
+                    "expr": _extract_measure_expr(r.sql_expression),
+                    "sql_expression": r.sql_expression,
+                }
+            )
+
+            osi_metrics.append(
+                {
+                    "key": r.key,
+                    "name": r.name,
+                    "label": r.name,
+                    "description": r.description or "",
+                    "unit": r.unit or "",
+                    "aliases": list(r.aliases or []),
+                    "semantic_model": model_name,
+                    "source_id": r.source_id,
+                    "source_name": src_name,
+                    "table_name": r.table_name,
+                    "calc_mode": r.calc_mode or "expression",
+                    "aggregation_type": agg_type,
+                    "expression": r.sql_expression,
+                    "sql_template": r.sql_template or "",
+                    "time_dimension": r.date_column or "",
+                    "default_time_grain": r.default_time_grain or "day",
+                    "filter": r.filter_sql or "",
+                    "dimensions": list(r.dimensions or []),
+                    "status": r.status or "enabled",
+                }
+            )
+
+        doc = {
+            "osi_version": "1.0",
+            "format": "osi",
+            "vendor": "agentlab",
+            "semantic_models": list(models_map.values()),
+            "metrics": osi_metrics,
+        }
+        return {"format": "osi", "count": len(osi_metrics), "document": doc}
+
+    # dbt MetricFlow 格式（semantic_models + metrics）
+    mf_models_map: dict[tuple[str, str], dict[str, Any]] = {}
+    mf_metrics: list[dict[str, Any]] = []
+
+    for r in rows:
+        ds = sources_by_id.get(r.source_id)
+        src_name = ds.name if ds is not None else ""
+        tbl = r.table_name or "custom_query"
+        model_key = (r.source_id or "", tbl)
+        model_name = _slug_identifier(tbl, fallback="semantic_model")
+
+        if model_key not in mf_models_map:
+            sm_obj: dict[str, Any] = {
+                "name": model_name,
+                "description": f"物理表 {tbl} 的语义模型",
+                "model": f"ref('{tbl}')",
+                "defaults": {"agg_time_dimension": r.date_column} if r.date_column else {},
+                "entities": [],
+                "dimensions": [],
+                "measures": [],
+                "meta": {
+                    "source_id": r.source_id,
+                    "source_name": src_name,
+                    "table_name": r.table_name,
+                },
+            }
+            if r.date_column:
+                grain = r.default_time_grain if r.default_time_grain in TIME_GRAINS and r.default_time_grain != "none" else "day"
+                sm_obj["dimensions"].append(
+                    {
+                        "name": r.date_column,
+                        "type": "time",
+                        "expr": r.date_column,
+                        "type_params": {"time_granularity": grain},
+                    }
+                )
+            mf_models_map[model_key] = sm_obj
+
+        sm_entry = mf_models_map[model_key]
+        existing_dims = {d["name"] for d in sm_entry["dimensions"]}
+        existing_ents = {e["name"] for e in sm_entry["entities"]}
+
+        for d in r.dimensions or []:
+            if not isinstance(d, Mapping) or not d.get("key"):
+                continue
+            d_key = str(d["key"])
+            d_col = str(d.get("column") or d_key)
+            ent_key = str(d.get("entity_key") or "").strip()
+            if ent_key and ent_key not in existing_ents:
+                sm_entry["entities"].append(
+                    {
+                        "name": ent_key,
+                        "type": "foreign",
+                        "expr": d_col,
+                    }
+                )
+                existing_ents.add(ent_key)
+            if d_key not in existing_dims:
+                sm_entry["dimensions"].append(
+                    {
+                        "name": d_key,
+                        "label": str(d.get("label") or d_key),
+                        "type": "categorical",
+                        "expr": d_col,
+                        **({"meta": {"entity_key": ent_key}} if ent_key else {}),
+                    }
+                )
+                existing_dims.add(d_key)
+
+        agg_type = infer_aggregation_type(r.sql_expression)
+        measure_name = f"{r.key}_measure"
+        is_simple = (r.calc_mode or "expression") == "expression" and agg_type in _AGG_TO_METRICFLOW
+        if is_simple:
+            sm_entry["measures"].append(
+                {
+                    "name": measure_name,
+                    "agg": _AGG_TO_METRICFLOW[agg_type],
+                    "expr": _extract_measure_expr(r.sql_expression),
+                    "description": r.description or r.name,
+                }
+            )
+            metric_type = "simple"
+            type_params: dict[str, Any] = {"measure": measure_name}
+        else:
+            sm_entry["measures"].append(
+                {
+                    "name": measure_name,
+                    "agg": "sum",
+                    "expr": "1",
+                    "description": r.description or r.name,
+                }
+            )
+            metric_type = "derived"
+            type_params = {
+                "expr": r.sql_expression,
+                "measures": [{"name": measure_name}],
+            }
+
+        mf_metric: dict[str, Any] = {
+            "name": r.key,
+            "label": r.name,
+            "description": r.description or "",
+            "type": metric_type,
+            "type_params": type_params,
+            "meta": {
+                "unit": r.unit or "",
+                "aliases": list(r.aliases or []),
+                "calc_mode": r.calc_mode or "expression",
+                "sql_expression": r.sql_expression,
+                "sql_template": r.sql_template or "",
+                "default_time_grain": r.default_time_grain or "day",
+                "source_id": r.source_id,
+                "source_name": src_name,
+                "table_name": r.table_name,
+                "date_column": r.date_column or "",
+            },
+        }
+        if r.filter_sql:
+            mf_metric["filter"] = r.filter_sql
+        mf_metrics.append(mf_metric)
+
+    mf_doc = {
+        "semantic_models": list(mf_models_map.values()),
+        "metrics": mf_metrics,
+    }
+    yaml_text = yaml.safe_dump(mf_doc, allow_unicode=True, sort_keys=False)
+    return {
+        "format": "metricflow_yaml" if norm_fmt in ("metricflow_yaml", "yaml") else "metricflow",
+        "count": len(mf_metrics),
+        "document": mf_doc,
+        "yaml": yaml_text,
+    }
+
+
+def _parse_raw_interchange_input(
+    document: Mapping[str, Any] | None,
+    content: str | None,
+) -> dict[str, Any]:
+    if isinstance(document, Mapping) and document:
+        return dict(document)
+
+    raw_text = str(content or "").strip()
+    if not raw_text:
+        raise MetricInvalid("请提供待导入的 JSON 或 YAML 内容（document 或 content）", field="content")
+
+    try:
+        parsed_json = json.loads(raw_text)
+        if isinstance(parsed_json, Mapping):
+            return dict(parsed_json)
+        if isinstance(parsed_json, list):
+            return {"metrics": parsed_json}
+    except ValueError:
+        pass
+
+    try:
+        docs = [d for d in yaml.safe_load_all(raw_text) if isinstance(d, Mapping)]
+    except yaml.YAMLError as exc:
+        raise MetricInvalid(f"无法解析导入的 JSON 或 YAML 文档：{exc}", field="content") from exc
+
+    if not docs:
+        raise MetricInvalid("导入文档内容为空或结构不合法，需包含 semantic_models 或 metrics", field="content")
+
+    merged: dict[str, Any] = {"semantic_models": [], "metrics": []}
+    for d in docs:
+        for k, v in d.items():
+            if k in ("semantic_models", "metrics") and isinstance(v, list):
+                merged[k].extend(v)
+            elif k not in merged:
+                merged[k] = v
+    return merged
+
+
+def _parse_table_from_model_ref(sm: Mapping[str, Any]) -> str:
+    meta = sm.get("meta") if isinstance(sm.get("meta"), Mapping) else {}
+    if meta.get("table_name"):
+        return str(meta["table_name"]).strip()
+    if sm.get("table_name"):
+        return str(sm["table_name"]).strip()
+    model_str = str(sm.get("model") or sm.get("node_relation", {}).get("alias") or "").strip()
+    if model_str:
+        m_ref = _DBT_REF_RE.search(model_str)
+        if m_ref:
+            return m_ref.group(1).strip()
+        m_src = _DBT_SOURCE_RE.search(model_str)
+        if m_src:
+            return m_src.group(1).strip()
+        return model_str.strip("'\"` ")
+    return str(sm.get("name") or "").strip()
+
+
+async def _resolve_target_datasource(
+    session: AsyncSession,
+    *,
+    explicit_source_id: str | None,
+    candidate_hints: Sequence[str],
+    all_sources: Sequence[DataSource],
+) -> DataSource:
+    by_id = {ds.id: ds for ds in all_sources}
+    by_name_lower = {ds.name.lower(): ds for ds in all_sources}
+
+    if explicit_source_id:
+        clean = explicit_source_id.strip()
+        ds = by_id.get(clean) or by_name_lower.get(clean.lower())
+        if ds is None:
+            raise MetricInvalid(f"找不到指定的数据源「{clean}」", field="source_id")
+        return ds
+
+    for hint in candidate_hints:
+        h = str(hint or "").strip()
+        if not h:
+            continue
+        ds = by_id.get(h) or by_name_lower.get(h.lower())
+        if ds is not None:
+            return ds
+
+    enabled_sources = [ds for ds in all_sources if ds.enabled]
+    if len(enabled_sources) == 1:
+        return enabled_sources[0]
+    if len(all_sources) == 1:
+        return all_sources[0]
+
+    raise MetricInvalid("导入文档未匹配到唯一数据源，请在请求中指定目标数据源（source_id）", field="source_id")
+
+
+def _extract_candidate_metric_defs(
+    parsed_doc: Mapping[str, Any],
+    *,
+    fmt: str,
+) -> tuple[str, list[dict[str, Any]]]:
+    norm_fmt = str(fmt or "auto").strip().lower()
+    raw_models = parsed_doc.get("semantic_models") if isinstance(parsed_doc.get("semantic_models"), list) else []
+    raw_metrics = parsed_doc.get("metrics") if isinstance(parsed_doc.get("metrics"), list) else []
+
+    is_osi = (
+        norm_fmt == "osi"
+        or bool(parsed_doc.get("osi_version"))
+        or str(parsed_doc.get("format") or "").lower() == "osi"
+        or any(isinstance(m, Mapping) and ("expression" in m or "sql_expression" in m) and "type_params" not in m for m in raw_metrics)
+    )
+    if norm_fmt in ("metricflow", "metricflow_yaml", "yaml"):
+        is_osi = False
+
+    if is_osi:
+        models_by_name = {
+            str(sm.get("name") or "").strip(): sm
+            for sm in raw_models
+            if isinstance(sm, Mapping) and sm.get("name")
+        }
+        items: list[dict[str, Any]] = []
+        for m in raw_metrics:
+            if not isinstance(m, Mapping):
+                continue
+            sm = models_by_name.get(str(m.get("semantic_model") or "").strip(), {})
+            ds_info = sm.get("datasource") if isinstance(sm.get("datasource"), Mapping) else {}
+            raw_key = str(m.get("key") or m.get("name") or "").strip()
+            key = _slug_identifier(raw_key, fallback="osi_metric")
+            name = str(m.get("label") or m.get("name") or key).strip()
+            table_name = str(m.get("table_name") or sm.get("table_name") or "").strip()
+            dims_in = m.get("dimensions") if isinstance(m.get("dimensions"), list) else sm.get("dimensions")
+            dims_out: list[dict[str, str]] = []
+            for d in dims_in or []:
+                if isinstance(d, Mapping) and (d.get("column") or d.get("key") or d.get("name")):
+                    d_col = str(d.get("column") or d.get("expr") or d.get("key") or d.get("name")).strip()
+                    d_key = _slug_identifier(str(d.get("key") or d.get("name") or d_col), fallback="dim")
+                    dims_out.append(
+                        {
+                            "key": d_key,
+                            "label": str(d.get("label") or d_key),
+                            "column": d_col,
+                            "entity_key": str(d.get("entity_key") or ""),
+                        }
+                    )
+            grain = str(m.get("default_time_grain") or "day").strip().lower()
+            if grain not in TIME_GRAINS:
+                grain = "day"
+            items.append(
+                {
+                    "key": key,
+                    "name": name,
+                    "aliases": [str(a).strip() for a in (m.get("aliases") or []) if str(a).strip()],
+                    "description": str(m.get("description") or "").strip(),
+                    "unit": str(m.get("unit") or "").strip(),
+                    "calc_mode": str(m.get("calc_mode") or ("sql_template" if m.get("sql_template") else "expression")).strip(),
+                    "table_name": table_name,
+                    "sql_expression": str(m.get("expression") or m.get("sql_expression") or "").strip(),
+                    "sql_template": str(m.get("sql_template") or "").strip(),
+                    "date_column": str(m.get("time_dimension") or m.get("date_column") or sm.get("primary_time_dimension") or "").strip(),
+                    "filter_sql": _clean_metricflow_filter(m.get("filter") or m.get("filter_sql")),
+                    "dimensions": dims_out,
+                    "default_time_grain": grain,
+                    "_source_hints": [
+                        m.get("source_id"),
+                        m.get("source_name"),
+                        m.get("datasource_name"),
+                        ds_info.get("id"),
+                        ds_info.get("name"),
+                    ],
+                }
+            )
+        return "osi", items
+
+    # 解析 dbt MetricFlow（semantic_models + metrics）
+    measure_index: dict[str, tuple[Mapping[str, Any], Mapping[str, Any]]] = {}
+    models_list: list[Mapping[str, Any]] = [sm for sm in raw_models if isinstance(sm, Mapping)]
+    for sm in models_list:
+        for ms in sm.get("measures") or []:
+            if isinstance(ms, Mapping) and ms.get("name"):
+                measure_index[str(ms["name"]).strip()] = (ms, sm)
+
+    def _model_metadata(sm: Mapping[str, Any]) -> tuple[str, str, str, list[dict[str, str]], list[Any]]:
+        tbl = _parse_table_from_model_ref(sm)
+        defaults = sm.get("defaults") if isinstance(sm.get("defaults"), Mapping) else {}
+        agg_time = str(defaults.get("agg_time_dimension") or "").strip()
+        date_col = ""
+        grain = "day"
+        cat_dims: list[dict[str, str]] = []
+
+        entity_by_expr: dict[str, str] = {}
+        for ent in sm.get("entities") or []:
+            if isinstance(ent, Mapping) and ent.get("name"):
+                ent_type = str(ent.get("type") or "").lower()
+                ent_expr = str(ent.get("expr") or ent["name"]).strip()
+                if ent_type in ("foreign", "primary", "unique", "natural"):
+                    entity_by_expr[ent_expr.lower()] = str(ent["name"]).strip()
+
+        for d in sm.get("dimensions") or []:
+            if not isinstance(d, Mapping) or not d.get("name"):
+                continue
+            d_type = str(d.get("type") or "categorical").strip().lower()
+            d_name = str(d["name"]).strip()
+            d_expr = str(d.get("expr") or d_name).strip()
+            if d_type == "time":
+                if not date_col or d_name == agg_time:
+                    date_col = d_expr
+                    tp = d.get("type_params") if isinstance(d.get("type_params"), Mapping) else {}
+                    raw_g = str(tp.get("time_granularity") or "day").strip().lower()
+                    if raw_g in TIME_GRAINS:
+                        grain = raw_g
+            else:
+                d_meta = d.get("meta") if isinstance(d.get("meta"), Mapping) else {}
+                ent_key = str(d_meta.get("entity_key") or entity_by_expr.get(d_expr.lower()) or "").strip()
+                cat_dims.append(
+                    {
+                        "key": _slug_identifier(d_name, fallback="dim"),
+                        "label": str(d.get("label") or d.get("description") or d_name).strip(),
+                        "column": d_expr,
+                        "entity_key": ent_key,
+                    }
+                )
+
+        if not date_col and agg_time:
+            date_col = agg_time
+        sm_meta = sm.get("meta") if isinstance(sm.get("meta"), Mapping) else {}
+        hints = [sm_meta.get("source_id"), sm_meta.get("source_name")]
+        return tbl, date_col, grain, cat_dims, hints
+
+    items = []
+    # 同时支持 semantic_models 里声明了 create_metric: true 的内联度量
+    for sm in models_list:
+        for ms in sm.get("measures") or []:
+            if isinstance(ms, Mapping) and ms.get("create_metric") is True and ms.get("name"):
+                raw_metrics = [
+                    *raw_metrics,
+                    {
+                        "name": ms["name"],
+                        "label": ms.get("label") or ms["name"],
+                        "description": ms.get("description") or "",
+                        "type": "simple",
+                        "type_params": {"measure": ms["name"]},
+                    },
+                ]
+
+    seen_keys: set[str] = set()
+    for m in raw_metrics:
+        if not isinstance(m, Mapping) or not (m.get("name") or m.get("key")):
+            continue
+        raw_name = str(m.get("name") or m.get("key")).strip()
+        key = _slug_identifier(raw_name, fallback="mf_metric")
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+
+        label = str(m.get("label") or raw_name).strip()
+        desc = str(m.get("description") or "").strip()
+        m_type = str(m.get("type") or "simple").strip().lower()
+        tp = m.get("type_params") if isinstance(m.get("type_params"), Mapping) else {}
+        m_meta = m.get("meta") if isinstance(m.get("meta"), Mapping) else {}
+
+        primary_sm: Mapping[str, Any] = models_list[0] if models_list else {}
+        sql_expr = str(m_meta.get("sql_expression") or "").strip()
+        extra_filter = ""
+
+        if m_type in ("simple", "cumulative"):
+            ms_ref = tp.get("measure")
+            ms_name = str(ms_ref.get("name") if isinstance(ms_ref, Mapping) else (ms_ref or "")).strip()
+            if isinstance(ms_ref, Mapping) and ms_ref.get("filter"):
+                extra_filter = _clean_metricflow_filter(ms_ref.get("filter"))
+            if ms_name in measure_index:
+                ms_obj, primary_sm = measure_index[ms_name]
+                if not sql_expr:
+                    sql_expr = _measure_to_sql(ms_obj)
+        elif m_type == "ratio":
+            num_ref = tp.get("numerator")
+            den_ref = tp.get("denominator")
+            num_name = str(num_ref.get("name") if isinstance(num_ref, Mapping) else (num_ref or "")).strip()
+            den_name = str(den_ref.get("name") if isinstance(den_ref, Mapping) else (den_ref or "")).strip()
+            num_sql = _measure_to_sql(measure_index[num_name][0]) if num_name in measure_index else f"SUM({num_name or '1'})"
+            den_sql = _measure_to_sql(measure_index[den_name][0]) if den_name in measure_index else f"SUM({den_name or '1'})"
+            if num_name in measure_index:
+                primary_sm = measure_index[num_name][1]
+            if not sql_expr:
+                sql_expr = f"ROUND(({num_sql}) * 1.0 / NULLIF(({den_sql}), 0), 4)"
+        elif m_type == "derived":
+            raw_expr = str(tp.get("expr") or "").strip()
+            measures_in = tp.get("measures") if isinstance(tp.get("measures"), list) else []
+            resolved_expr = raw_expr
+            for mr in measures_in:
+                mr_name = str(mr.get("name") if isinstance(mr, Mapping) else mr).strip()
+                mr_alias = str(mr.get("alias") if isinstance(mr, Mapping) and mr.get("alias") else mr_name).strip()
+                if mr_name in measure_index:
+                    ms_obj, sm_cand = measure_index[mr_name]
+                    if not primary_sm:
+                        primary_sm = sm_cand
+                    ms_sql = _measure_to_sql(ms_obj)
+                    if mr_alias:
+                        resolved_expr = re.sub(rf"\b{re.escape(mr_alias)}\b", f"({ms_sql})", resolved_expr)
+            if not sql_expr:
+                sql_expr = resolved_expr or "COUNT(1)"
+
+        if not sql_expr:
+            sql_expr = "COUNT(1)"
+
+        tbl, sm_date_col, sm_grain, sm_dims, sm_hints = _model_metadata(primary_sm)
+        table_name = str(m_meta.get("table_name") or tbl).strip()
+        date_column = str(m_meta.get("date_column") or sm_date_col).strip()
+        grain = str(m_meta.get("default_time_grain") or sm_grain or "day").strip().lower()
+        if grain not in TIME_GRAINS:
+            grain = "day"
+
+        top_filter = _clean_metricflow_filter(m.get("filter"))
+        merged_filter = " AND ".join(f for f in (top_filter, extra_filter) if f)
+
+        items.append(
+            {
+                "key": key,
+                "name": label,
+                "aliases": [str(a).strip() for a in (m_meta.get("aliases") or []) if str(a).strip()],
+                "description": desc,
+                "unit": str(m_meta.get("unit") or "").strip(),
+                "calc_mode": str(m_meta.get("calc_mode") or ("sql_template" if m_meta.get("sql_template") else "expression")).strip(),
+                "table_name": table_name,
+                "sql_expression": sql_expr,
+                "sql_template": str(m_meta.get("sql_template") or "").strip(),
+                "date_column": date_column,
+                "filter_sql": merged_filter,
+                "dimensions": sm_dims,
+                "default_time_grain": grain,
+                "_source_hints": [
+                    m_meta.get("source_id"),
+                    m_meta.get("source_name"),
+                    *sm_hints,
+                ],
+            }
+        )
+
+    return "metricflow", items
+
+
+async def import_semantic_interchange(
+    session: AsyncSession,
+    *,
+    document: Mapping[str, Any] | None = None,
+    content: str | None = None,
+    fmt: str = "auto",
+    source_id: str | None = None,
+    overwrite: bool = True,
+    status: str = "enabled",
+    dry_run: bool = False,
+    actor: str | None = None,
+) -> dict[str, Any]:
+    """导入 OSI JSON 或 dbt MetricFlow（JSON / YAML）语义模型与指标定义，自动对齐数据源并持久化。"""
+    parsed_doc = _parse_raw_interchange_input(document, content)
+    detected_format, candidates = _extract_candidate_metric_defs(parsed_doc, fmt=fmt)
+    if not candidates:
+        raise MetricInvalid("导入文档中未找到可识别的语义指标定义（metrics）", field="metrics")
+
+    all_sources = list((await session.execute(select(DataSource))).scalars().all())
+    existing_rows = await list_metrics(session)
+    existing_by_key = {r.key: r for r in existing_rows}
+
+    created: list[dict[str, Any]] = []
+    updated: list[dict[str, Any]] = []
+    skipped: list[dict[str, str]] = []
+
+    for item in candidates:
+        raw_key = str(item.get("key") or "metric").strip()
+        hints = list(item.pop("_source_hints", []) or [])
+        try:
+            key = normalize_metric_key(raw_key)
+            ds = await _resolve_target_datasource(
+                session,
+                explicit_source_id=source_id,
+                candidate_hints=hints,
+                all_sources=all_sources,
+            )
+            payload = {
+                **item,
+                "key": key,
+                "source_id": ds.id,
+                "status": status if status in ("enabled", "draft", "disabled") else "enabled",
+                "source": "human",
+            }
+            if dry_run:
+                created.append({**payload, "source_name": ds.name})
+                continue
+
+            existing = existing_by_key.get(key)
+            async with session.begin_nested():
+                if existing is not None:
+                    if not overwrite:
+                        skipped.append({"key": key, "reason": f"指标标识「{key}」已存在，未开启覆盖选项"})
+                        continue
+                    row, resolved_ds = await update_metric(session, existing.id, payload, actor=actor)
+                    updated.append(metric_to_dict(row, source_name=resolved_ds.name))
+                else:
+                    row, resolved_ds = await create_metric(session, payload, actor=actor)
+                    existing_by_key[row.key] = row
+                    created.append(metric_to_dict(row, source_name=resolved_ds.name))
+        except (MetricInvalid, MetricConflict) as exc:
+            skipped.append({"key": raw_key, "reason": str(exc)})
+
+    if not dry_run:
+        await session.commit()
+
+    return {
+        "detected_format": detected_format,
+        "dry_run": dry_run,
+        "created": created,
+        "updated": updated,
+        "skipped": skipped,
+        "total_processed": len(candidates),
+    }

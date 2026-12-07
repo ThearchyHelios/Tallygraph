@@ -1,10 +1,17 @@
 import {
-  createContext, Fragment, useContext, useMemo, useState, type CSSProperties, type HTMLAttributes, type ReactNode,
+  createContext, Fragment, useContext, useEffect, useMemo, useRef, useState,
+  type CSSProperties, type HTMLAttributes, type ReactNode,
 } from 'react'
 import { Check, Copy } from 'lucide-react'
 import clsx from 'clsx'
 import { toast } from '../components/ui'
 import { EVIDENCE_STATE, codePointIndex } from '../lib/evidence'
+import {
+  SmartChart, SMART_CHART_MODES, analyzeSmartColumns, defaultSmartChartMode, type SmartChartMode,
+} from './SmartChart'
+
+/** 外层流或问数据抽屉提供追问回调时，报告内嵌图表点击图形项可直接发起下钻追问 */
+export const MarkdownFollowUpContext = createContext<((text: string) => void) | undefined>(undefined)
 
 /**
  * 模型输出的 Markdown 渲染。
@@ -352,6 +359,8 @@ function MdBlock({ block, dense }: { block: Block; dense?: boolean }) {
     case 'table': {
       const head = block.head.map((h) => h.text)
       const rows = block.rows.map((r) => r.map((c) => c.text))
+      const rawColumns = head.map(cleanMdCell)
+      const rawRows = block.rows.map((r) => head.map((_, j) => cleanMdCell(r[j]?.text ?? '')))
       return (
         <BlockView dense={dense} shape={{
           kind: 'table',
@@ -361,12 +370,18 @@ function MdBlock({ block, dense }: { block: Block; dense?: boolean }) {
             row[j] ? <Inline text={row[j].text} at={row[j].at} /> : null))),
           numeric: numericColumns(head, rows),
           csv: () => toCsv(head, rows),
+          rawColumns,
+          rawRows,
         }} />
       )
     }
     default:
       return <BlockView dense={dense} shape={{ kind: 'p', body: <Inline text={block.text} at={block.at} /> }} />
   }
+}
+
+function cleanMdCell(s: string): string {
+  return s.replace(/\*\*|__|`/g, '').trim()
 }
 
 /**
@@ -382,7 +397,16 @@ export type BlockShape =
   | { kind: 'list'; ordered: boolean; start?: number; items: { body: ReactNode; depth: number; key?: string }[]
       /** 序号按位数留宽（「100.」比 1rem 宽）。普通答案不开，保持原样 */
       fitMarkers?: boolean }
-  | { kind: 'table'; head: ReactNode[]; rows: ReactNode[][]; numeric: boolean[]; csv: () => string }
+  | {
+      kind: 'table'
+      head: ReactNode[]
+      rows: ReactNode[][]
+      numeric: boolean[]
+      csv: () => string
+      rawColumns?: string[]
+      rawRows?: string[][]
+      autoChart?: boolean
+    }
 
 /** 块最外层那个元素上额外要挂的属性（EvidenceDoc 挂 data-block 和 content-visibility） */
 type RootProps = HTMLAttributes<HTMLElement> & Record<`data-${string}`, string | undefined>
@@ -432,40 +456,140 @@ export function BlockView({ shape, dense, root }: { shape: BlockShape; dense?: b
       )
     }
     case 'table':
-      // 数值列右对齐、等宽数字：一列金额左对齐时小数点对不上，没法一眼比大小
-      return (
-        <div {...rest} className={clsx('group/table relative overflow-x-auto rounded-lg border', rootClass)}>
-          <CopyChip label="复制为 CSV" text={shape.csv}
-                    className="absolute right-1 top-1 opacity-0 group-hover/table:opacity-100 focus-visible:opacity-100" />
-          <table className={clsx('w-full', dense ? 'text-[10.5px]' : 'text-xs')}>
-            <thead>
-              <tr className="border-b bg-elev">
-                {shape.head.map((h, i) => (
-                  <th key={i} className={clsx('px-2 py-1 font-medium text-dim',
-                    shape.numeric[i] ? 'text-right' : 'text-left')}>
-                    {h}
-                  </th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {shape.rows.map((row, i) => (
-                <tr key={i} className="border-b last:border-0">
-                  {row.map((cell, j) => (
-                    <td key={j} className={clsx('px-2 py-1 align-top text-dim',
-                      shape.numeric[j] && 'tnum text-right')}>
-                      {cell}
-                    </td>
-                  ))}
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )
+      return <TableBlockView shape={shape} dense={dense} root={root} />
     default:
       return <p {...rest} className={clsx('whitespace-pre-wrap', rootClass)}>{shape.body}</p>
   }
+}
+
+const EMPTY_COLS: string[] = []
+const EMPTY_ROWS: string[][] = []
+
+function TableBlockView({
+  shape,
+  dense,
+  root,
+}: {
+  shape: Extract<BlockShape, { kind: 'table' }>
+  dense?: boolean
+  root?: RootProps
+}) {
+  const { className: rootClass, ...rest } = root ?? {}
+  const onFollowUp = useContext(MarkdownFollowUpContext)
+  const rawColumns = shape.rawColumns ?? EMPTY_COLS
+  const rawRows = shape.rawRows ?? EMPTY_ROWS
+  const chartMeta = useMemo(() => analyzeSmartColumns(rawColumns, rawRows), [rawColumns, rawRows])
+  const defaultMode = defaultSmartChartMode(chartMeta, rawRows.length, shape.autoChart !== false)
+  const [viewMode, setViewMode] = useState<SmartChartMode>(defaultMode)
+  const userTouched = useRef(false)
+
+  useEffect(() => {
+    if (!userTouched.current) setViewMode(defaultMode)
+  }, [defaultMode])
+
+  const pickMode = (mode: SmartChartMode) => {
+    userTouched.current = true
+    setViewMode(mode)
+  }
+
+  const pillModes = SMART_CHART_MODES.filter((m) => m.key !== 'combo' || chartMeta.metricIndices.length >= 1)
+  const drill = onFollowUp ? (label: string) => onFollowUp(`只看「${label.slice(0, 24)}」的明细与变化原因`) : undefined
+
+  // 数值列右对齐、等宽数字：一列金额左对齐时小数点对不上，没法一眼比大小
+  const tableEl = (
+    <div className="overflow-x-auto">
+      <table className={clsx('w-full', dense ? 'text-[10.5px]' : 'text-xs')}>
+        <thead>
+          <tr className="border-b bg-elev">
+            {shape.head.map((h, i) => (
+              <th key={i} className={clsx('px-2 py-1 font-medium text-dim',
+                shape.numeric[i] ? 'text-right' : 'text-left')}>
+                {h}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {shape.rows.map((row, i) => (
+            <tr key={i} className="border-b last:border-0">
+              {row.map((cell, j) => (
+                <td key={j} className={clsx('px-2 py-1 align-top text-dim',
+                  shape.numeric[j] && 'tnum text-right')}>
+                  {cell}
+                </td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  )
+
+  if (!chartMeta.canChart) {
+    return (
+      <div {...rest} className={clsx('group/table relative min-w-0 overflow-hidden rounded-lg border', rootClass)}>
+        <CopyChip label="复制为 CSV" text={shape.csv}
+                  className="absolute right-1 top-1 z-[1] opacity-0 group-hover/table:opacity-100 focus-visible:opacity-100" />
+        {tableEl}
+      </div>
+    )
+  }
+
+  return (
+    <div {...rest} className={clsx('group/table relative min-w-0 overflow-hidden rounded-lg border', rootClass)}>
+      <div className="flex flex-wrap items-center gap-1.5 border-b bg-elev px-2 py-1 text-2xs" data-result-toolbar="">
+        <div className="inline-flex flex-wrap items-center gap-0.5 rounded border bg-panel p-0.5" role="group" aria-label="图表与表格视图切换">
+          {pillModes.map(({ key, short, label, Icon }) => (
+            <button
+              key={key}
+              type="button"
+              aria-pressed={viewMode === key}
+              title={label}
+              data-result-view={key}
+              onClick={() => pickMode(key)}
+              className={clsx(
+                'inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors',
+                viewMode === key ? 'bg-accent-soft font-medium text-[var(--accent)]' : 'text-dim hover:text-fg',
+              )}
+            >
+              <Icon size={10} aria-hidden />
+              <span>{short}</span>
+            </button>
+          ))}
+        </div>
+        <span className="flex-1" />
+        <CopyChip label="复制为 CSV" text={shape.csv} />
+      </div>
+      {viewMode === 'pivot' ? (
+        <SmartChart
+          columns={rawColumns}
+          rows={rawRows}
+          dense={dense}
+          borderless
+          mode="pivot"
+          onModeChange={pickMode}
+          onDrillDown={drill}
+        />
+      ) : (
+        <>
+          {viewMode !== 'table' && (
+            <div className="border-b">
+              <SmartChart
+                columns={rawColumns}
+                rows={rawRows}
+                dense={dense}
+                borderless
+                mode={viewMode}
+                onModeChange={pickMode}
+                onDrillDown={drill}
+              />
+            </div>
+          )}
+          {tableEl}
+        </>
+      )}
+    </div>
+  )
 }
 
 /** 哪几列是数值列：列名不像编号 / 分组，非空的格全是数 */

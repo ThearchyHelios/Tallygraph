@@ -39,13 +39,16 @@ from app.analysis.numbers import fixed, to_fraction
 PHRASE_VERSION = 1
 #: 附带说明进判定语的先后；不在这里的（measure_unlabeled、headline_basis、partial_periods）只在证据面板
 PHRASE_ORDER = ("comparability", "untested", "simpson", "offset", "outlier_sensitive", "small_sample", "record_high",
-                "record_low", "multiple_comparisons", "weekday_effect", "small_denominator", "null_values")
+                "record_low", "multiple_comparisons", "weekday_effect", "holiday_promo", "small_denominator",
+                "null_values")
 #: 判定语里最多接几条附带说明
 PHRASE_CAVEATS = 2
 #: 消毒后的叫法最多几个字
 LABEL_MAX = 20
 #: 维度键有两列时，一段的写法（华东·线上）
 KEY_JOIN = "·"
+#: 多维交叉切片的写法（安卓 × v4.2 × 微信支付）
+RCA_SLICE_JOIN = " × "
 #: 维度值为空时的写法
 EMPTY_KEY = "（空）"
 
@@ -264,7 +267,7 @@ def pick_label(*candidates: Any, fallback: str = "这一列") -> str:
     return fallback
 
 
-def key_text(key: Sequence[Any] | Any) -> str:
+def key_text(key: Sequence[Any] | Any, *, joiner: str = KEY_JOIN) -> str:
     """一段（维度键）的写法：一列就是那个值，两列用「·」连（华东·线上）；空值写「（空）」。数据里的值照原样（压成一行）。"""
     parts = key if isinstance(key, (list, tuple)) else [key]
     shown = []
@@ -275,7 +278,12 @@ def key_text(key: Sequence[Any] | Any) -> str:
             shown.append("是" if p else "否")
         else:
             shown.append(re.sub(r"\s+", " ", str(p)).strip() or EMPTY_KEY)
-    return KEY_JOIN.join(shown)
+    return joiner.join(shown)
+
+
+def slice_text(key: Sequence[Any] | Any) -> str:
+    """多维交叉切片的写法：安卓 × v4.2 × 微信支付。"""
+    return key_text(key, joiner=RCA_SLICE_JOIN)
 
 
 def names(items: Iterable[str], limit: int | None = None) -> str:
@@ -577,18 +585,207 @@ CRITERION_COMPARABLE = ("只差日期、窗口一样长、是整期、星期构�
                         "可比，有一项不通过算不可比；核对不了的项不判不可比")
 
 
+# --------------------------------------------------------------------------
+# 多维根因（rca）、队列留存（cohort）、转化漏斗（funnel）、预测与流速（forecast）
+# --------------------------------------------------------------------------
+
+
+def delta_brief(delta: Any) -> str:
+    """切片变化量简写：下降 152 / 上升 80 / 没有变化。"""
+    d = _q(delta)
+    if d == 0:
+        return "没有变化"
+    return f"{'上升' if d > 0 else '下降'} {amount(abs(d))}"
+
+
+def rca_localized(label: str, total: str, subject: str, delta: Any, ep: Any) -> str:
+    return say(label, total, "，多维扫描定位核心异动切片为「", subject,
+               f"」（{delta_brief(delta)}，解释总变化的 {pct(ep, signed=False)}）")
+
+
+def rca_concentrated(label: str, total: str, subjects: Sequence[str], ep_sum: Any) -> str:
+    joined = "、".join(f"「{s}」" for s in subjects)
+    return say(label, total, f"，多维扫描识别异动集中在 {joined}（合计解释总变化的 {pct(ep_sum, signed=False)}）")
+
+
+def rca_dispersed(label: str, total: str, dims: str, main_share: Any) -> str:
+    return say(label, total, "，遍历 ", dims, " 的 1 至 3 维交叉切片未见主导集中段（单切片最高解释力未达",
+               share_words(main_share), "）")
+
+
+def rca_flat(label: str, pct_total: Any | None, offset: tuple[str, str, str, str] | None) -> str:
+    head = say(label, "整体基本持平") + (f"（{pct(pct_total)}）" if pct_total is not None else "")
+    if offset is None:
+        return head
+    up_key, up_change, down_key, down_change = offset
+    return head + say("，内部切片存在反向抵消：「", up_key, f"」{up_change}、「", down_key, f"」{down_change}")
+
+
+def rca_unclosed(dims: str, gap: Any) -> str:
+    return say("按 ", dims, f" 汇总之和与给定的整体总数不一致（差 {amount(abs(_q(gap)))}），不定位异动根因切片")
+
+
+def rca_simpson_text(dim_label: str, slice_name: str, sub_dim_label: str) -> str:
+    return say("按「", dim_label, "」单维汇总时切片「", slice_name, "」被反向抵消掩盖，叠加「", sub_dim_label,
+               "」交叉拆开后显露反向异动（辛普森效应提醒）")
+
+
+def criterion_rca(s: Mapping[str, Any], *, max_order: int, summed: bool) -> str:
+    tail = "以明细之和为整体总数" if summed else "明细之和须与整体总数闭合"
+    return say(f"按 Adtributor（Jensen–Shannon 惊奇度 × 解释力 EP）遍历 1 至 {max_order} 维交叉立方体并剪除冗余子集：",
+               "单切片解释力占总变化的", share_words(s["main_share"]), "以上判为核心异动切片，前几项互不重叠切片合计达",
+               share_words(s["concentration"]), "以上判为集中，总变化不到基期的", threshold_pct(s["flat_pct"]),
+               f"判为基本持平，{tail}")
+
+
+def cohort_expansion(cohort_count: int, max_age: int, latest_ndr: Any, peak_cohort: str, peak_ndr: Any) -> str:
+    return say(f"共 {cohort_count} 个同期群（观察至第 {max_age} 期）加权净金额留存率（NDR）达 {pct(latest_ndr, signed=False)}，"
+               "呈现老客增购扩张，其中「", peak_cohort, f"」队列峰值 NDR 为 {pct(peak_ndr, signed=False)}")
+
+
+def cohort_cliff(cohort_count: int, r1: Any, drop1: Any, rk: Any, max_age: int) -> str:
+    tail = f"，第 {max_age} 期加权留存率为 {pct(rk, signed=False)}" if max_age > 1 and rk is not None else ""
+    return (f"共 {cohort_count} 个同期群首期加权留存率为 {pct(r1, signed=False)}（首期流失断崖达 "
+            f"{pct(drop1, signed=False)}）{tail}")
+
+
+def cohort_gradual(cohort_count: int, r1: Any, rk: Any, max_age: int) -> str:
+    if max_age <= 1 or rk is None:
+        return f"共 {cohort_count} 个同期群首期加权留存率为 {pct(r1, signed=False)}，呈渐进衰减"
+    return (f"共 {cohort_count} 个同期群从首期留存 {pct(r1, signed=False)} 渐进衰减至第 {max_age} 期的 "
+            f"{pct(rk, signed=False)}")
+
+
+def cohort_stable(cohort_count: int, r1: Any, rk: Any, max_age: int) -> str:
+    if max_age <= 1 or rk is None:
+        return f"共 {cohort_count} 个同期群首期加权留存率为 {pct(r1, signed=False)}，留存表现稳健"
+    return (f"共 {cohort_count} 个同期群留存曲线平稳（首期 {pct(r1, signed=False)}，第 {max_age} 期仍保持 "
+            f"{pct(rk, signed=False)}）")
+
+
+def criterion_cohort(s: Mapping[str, Any], *, has_revenue: bool) -> str:
+    ndr_part = "净金额留存率（NDR）超过 100% 判为增购扩张；" if has_revenue else ""
+    return say(ndr_part, "按队列初始规模加权计算各期留存率：首期流失率达", share_words(s["main_share"]),
+               "以上判为首期流失断崖，末期留存率保持在", share_words(s["concentration"]),
+               "以上判为留存稳健，其余判为渐进衰减")
+
+
+def funnel_bottleneck(step_count: int, overall: Any, from_step: str, to_step: str, step_conv: Any, drop_rate: Any) -> str:
+    return say(f"共 {step_count} 步漏斗整体转化率为 {pct(overall, signed=False)}，最大流失瓶颈在「",
+               from_step, " → ", to_step,
+               f"」（单步转化率 {pct(step_conv, signed=False)}，流失 {pct(drop_rate, signed=False)}）")
+
+
+def funnel_segment_bottleneck(
+    step_count: int,
+    overall: Any,
+    from_step: str,
+    to_step: str,
+    step_conv: Any,
+    high_seg: str,
+    high_rate: Any,
+    low_seg: str,
+    low_rate: Any,
+    stands: bool,
+) -> str:
+    head = say(f"共 {step_count} 步漏斗整体转化率为 {pct(overall, signed=False)}，最大瓶颈步「",
+               from_step, " → ", to_step, f"」（合并转化率 {pct(step_conv, signed=False)}）中，「",
+               high_seg, f"」（{pct(high_rate, signed=False)}）高于「", low_seg, f"」（{pct(low_rate, signed=False)}）")
+    if stands:
+        return head + "，组间转化差距经统计检验站得住"
+    return head + "，但组间差异尚未超过样本波动范围"
+
+
+def funnel_smooth(step_count: int, overall: Any, min_step_from: str, min_step_to: str, min_conv: Any) -> str:
+    return say(f"共 {step_count} 步漏斗整体转化率为 {pct(overall, signed=False)}，各环节衔接平稳（最低单步「",
+               min_step_from, " → ", min_step_to, f"」转化率为 {pct(min_conv, signed=False)}）")
+
+
+def criterion_funnel(s: Mapping[str, Any], *, segmented: bool) -> str:
+    base = say("计算相邻步骤转化率与整体转化率，单步流失率最高且超过 ",
+               threshold_pct(Fraction(1) - _q(s["concentration"])), " 的环节判为转化瓶颈")
+    if not segmented:
+        return base
+    alpha = number(s["differ_alpha"])
+    return (f"{base}；分组对比时对最大瓶颈步做双比例检验（期望频数不到 {number(s['min_expected'])} 用 Fisher 精确检验，"
+            f"多于两组按 Holm 校正）并附 Newcombe（Wilson）区间，双侧 p 值小于 {alpha} 判组间差距站得住")
+
+
+def holiday_promo_text(tags: Sequence[str], *, forecast_mode: bool = True) -> str:
+    joined = "、".join(tags)
+    if forecast_mode:
+        return f"预测窗口覆盖「{joined}」，节假日调休或大促脉冲可能放大实际波动"
+    return f"当期包含「{joined}」，已按日历属性折算工作日与休息日权重"
+
+
+def forecast_interval_phrase(
+    verdict: str,
+    label: str,
+    horizon: int,
+    unit: str,
+    next_period: str,
+    p50_next: Any,
+    p10_next: Any,
+    p90_next: Any,
+    total_p50: Any,
+) -> str:
+    trend_word = {"rising": "呈上行态势", "falling": "呈回落态势", "stable": "保持平稳"}[verdict]
+    return say(label, f"未来 {horizon} {unit}预计{trend_word}：下一期（{next_period}）点预测 P50 为 {amount(p50_next)}"
+               f"（90% 预测区间 {amount(p10_next)} 至 {amount(p90_next)}），未来 {horizon} {unit}合计预测 P50 为 "
+               f"{amount(total_p50)}")
+
+
+def forecast_pacing_phrase(
+    verdict: str,
+    label: str,
+    as_of: str,
+    actual: Any,
+    target: Any,
+    time_progress: Any,
+    projected: Any,
+    projected_pct: Any,
+    gap: Any,
+) -> str:
+    head = say("截至 ", as_of, "，", label, f"累计完成 {amount(actual)}（目标 {amount(target)}，日历加权进度 "
+               f"{pct(time_progress, signed=False)}），期末预计达成 {amount(projected)}（预计达成率 "
+               f"{pct(projected_pct, signed=False)}）")
+    g = _q(gap)
+    if verdict == "ahead":
+        return head + f"，按进度超前达成（预计超出目标 {amount(abs(g))}）"
+    if verdict == "on_track":
+        tail = f"（预计小幅差额 {amount(g, signed=True)}）" if g != 0 else ""
+        return head + f"，按进度有望达成目标{tail}"
+    return head + f"，进度滞后存在缺口 {amount(abs(g))}"
+
+
+def criterion_forecast(s: Mapping[str, Any], *, seasonal_period: int | None, decomposition: str) -> str:
+    season_part = f"周期长度 {seasonal_period} 的{'乘法' if decomposition == 'multiplicative' else '加法'}季节分解 + " if seasonal_period else ""
+    return (f"采用零样本确定性{season_part}阻尼趋势外推与残差稳健标准差（1.4826·MAD）校准输出 P50 及 90% 区间 "
+            f"[P10, P90]（历史至少 {number(s['trend_min_points'])} 期）；末期预测较最近基期变化超过 "
+            f"{threshold_pct(s['flat_pct'])} 判上行或回落")
+
+
+def criterion_pacing(s: Mapping[str, Any], *, weekend_weight: Any) -> str:
+    tol = threshold_pct(max(_q(s["flat_pct"]) * 4, Fraction(1, 50)))
+    return (f"结合中国法定节假日与调休补班日历折算加权时间进度（休息日权重 {number(weekend_weight)}）："
+            f"预计达成率达 100% + {tol} 以上判超前达成，在 100% - {tol} 以上判按进度有望达成，低于该线判进度滞后存在缺口")
+
+
 __all__ = [
     "CRITERION_COMPARABLE", "EMPTY_KEY", "HEADLINE_BASIS", "KEY_JOIN", "LABEL_MAX", "MEASURE_WORDS", "NO_DATES",
-    "PHRASE_CAVEATS", "PHRASE_ORDER", "PHRASE_VERSION", "UNKNOWN_WEEKS", "UNVERIFIED_COMPLETE", "WEEKDAY_EFFECT", "amount", "band_text",
-    "baseline_flat_phrase", "baseline_phrase", "caveat", "change", "clean_label", "comparable_phrase",
-    "criterion_additive", "criterion_baseline", "criterion_differ", "criterion_factor", "criterion_ratio",
-    "criterion_trend", "current_text", "decompose_concentrated", "decompose_dispersed", "decompose_driver",
-    "decompose_flat", "decompose_unclosed", "differ_pair", "differ_phrase", "dims_text", "factor_both",
-    "factor_driver", "key_text", "multiple_text", "names", "no_evidence_phrase", "null_periods_text",
-    "null_segments_text", "number", "offset_text", "outlier_text", "partial_periods_text", "pct", "pick_label",
-    "untested_pairs_text",
-    "points", "ratio_both",
-    "ratio_change", "ratio_mix", "ratio_rate", "ratio_value", "record_text", "refused", "say", "share_words",
-    "simpson_text", "small_denominator_text", "small_sample_mean_text", "small_sample_rate_text", "threshold_pct",
-    "trend_phrase", "unconfirmed_text", "unlabeled_text", "with_caveats",
+    "PHRASE_CAVEATS", "PHRASE_ORDER", "PHRASE_VERSION", "RCA_SLICE_JOIN", "UNKNOWN_WEEKS", "UNVERIFIED_COMPLETE",
+    "WEEKDAY_EFFECT", "amount", "band_text", "baseline_flat_phrase", "baseline_phrase", "caveat", "change",
+    "clean_label", "cohort_cliff", "cohort_expansion", "cohort_gradual", "cohort_stable", "comparable_phrase",
+    "criterion_additive", "criterion_baseline", "criterion_cohort", "criterion_differ", "criterion_factor",
+    "criterion_forecast", "criterion_funnel", "criterion_pacing", "criterion_ratio", "criterion_rca", "criterion_trend",
+    "current_text", "decompose_concentrated", "decompose_dispersed", "decompose_driver", "decompose_flat",
+    "decompose_unclosed", "delta_brief", "differ_pair", "differ_phrase", "dims_text", "factor_both", "factor_driver",
+    "forecast_interval_phrase", "forecast_pacing_phrase", "funnel_bottleneck", "funnel_segment_bottleneck",
+    "funnel_smooth", "holiday_promo_text", "key_text", "multiple_text", "names", "no_evidence_phrase",
+    "null_periods_text", "null_segments_text", "number", "offset_text", "outlier_text", "partial_periods_text",
+    "pct", "pick_label", "points", "ratio_both", "ratio_change", "ratio_mix", "ratio_rate", "ratio_value",
+    "rca_concentrated", "rca_dispersed", "rca_flat", "rca_localized", "rca_simpson_text", "rca_unclosed",
+    "record_text", "refused", "say", "share_words", "simpson_text", "slice_text", "small_denominator_text",
+    "small_sample_mean_text", "small_sample_rate_text", "threshold_pct", "trend_phrase", "unconfirmed_text",
+    "unlabeled_text", "untested_pairs_text", "with_caveats",
 ]

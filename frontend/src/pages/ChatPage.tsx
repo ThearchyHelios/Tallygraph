@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNod
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom'
 import {
   AlertCircle, ArrowRight, BookOpen, Check, ChevronDown, ChevronRight, CloudOff, Database, History, Layers, LayoutGrid, ListTree,
-  MessageSquare, PenLine, Play, RotateCw, Settings2, ShieldCheck, StepForward, Tag, Trash2, Wrench, Zap,
+  MessageSquare, PenLine, Pin, Play, Plus, RotateCw, Settings2, ShieldCheck, StepForward, Tag, Trash2, Wrench, Zap,
 } from 'lucide-react'
 import clsx from 'clsx'
 import type { ChatDepth, GroundingSummary } from '../api/chatTurns'
@@ -424,6 +424,7 @@ interface TurnStreamMemo {
   failure: ChatTurn['failure']
   errorText: ChatTurn['error']
   queries: number | undefined
+  serverId: ChatTurn['serverId']
   runId: string | undefined
   runClass: NonNullable<ChatTurn['run']>['run_class'] | undefined
   explanation: ChatTurn['explanation']
@@ -502,6 +503,7 @@ function toStreamTurn(turn: ChatTurn): StreamTurn {
     && prevMemo.failure === turn.failure
     && prevMemo.errorText === turn.error
     && prevMemo.queries === turn.meta?.queries
+    && prevMemo.serverId === turn.serverId
     && prevMemo.runId === turn.run?.id
     && prevMemo.runClass === turn.run?.run_class
     && prevMemo.explanation === turn.explanation
@@ -536,6 +538,7 @@ function toStreamTurn(turn: ChatTurn): StreamTurn {
   const f = turn.failure
   const out: StreamTurn = {
     id: turn.id,
+    serverTurnId: turn.serverId ?? turn.id,
     question: turn.question,
     // 取消、中断在流里按「结束了」画：它们不是故障，不该出红框；头部的徽标和
     // 状态词由 statusCode 说清，要做什么由下面的补救动作说清
@@ -594,6 +597,7 @@ function toStreamTurn(turn: ChatTurn): StreamTurn {
     failure: turn.failure,
     errorText: turn.error,
     queries: turn.meta?.queries,
+    serverId: turn.serverId,
     runId: turn.run?.id,
     runClass: turn.run?.run_class,
     explanation: turn.explanation,
@@ -712,6 +716,140 @@ function MakeAppButton({ runId, scope }: { runId: string; scope: BlueprintScope 
   )
 }
 
+function PinToAppButton({ turnId, runId, question, scope }: {
+  turnId: string
+  runId: string
+  question: string
+  scope: BlueprintScope
+}) {
+  const navigate = useNavigate()
+  const [open, setOpen] = useState(false)
+  const [loading, setLoading] = useState(false)
+  const [pinningId, setPinningId] = useState<string | null>(null)
+  const [apps, setApps] = useState<{ id: string; name: string }[]>([])
+  const wrapRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (!open) return
+    const onDoc = (e: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) setOpen(false)
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false)
+    }
+    document.addEventListener('mousedown', onDoc)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('mousedown', onDoc)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [open])
+
+  const toggle = async () => {
+    const next = !open
+    setOpen(next)
+    if (!next) return
+    setLoading(true)
+    try {
+      const res = await api.apps.list()
+      const editable = (res.items ?? [])
+        .filter((a) => a.my_role === 'manage' && a.status !== 'archived')
+        .map((a) => ({ id: a.id, name: a.name }))
+      setApps(editable)
+    } catch {
+      setApps([])
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const pinExisting = async (app: { id: string; name: string }) => {
+    if (pinningId) return
+    setPinningId(app.id)
+    try {
+      await api.chatTurns.pinToApp(turnId, {
+        app_id: app.id,
+        title: question.trim().slice(0, 60) || '问数卡片',
+        run_id: runId,
+      })
+      setOpen(false)
+      toast.ok(`已固定到「${app.name}」`, {
+        action: { label: '去查看', onClick: () => navigate(`/apps/${encodeURIComponent(app.id)}`) },
+      })
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 404) {
+        setOpen(false)
+        navigate(`/apps/${encodeURIComponent(app.id)}/edit`)
+        toast.info(`已打开「${app.name}」编辑器，可将该轮运行添加为视图卡片`)
+      } else {
+        toast.error(e)
+      }
+    } finally {
+      setPinningId(null)
+    }
+  }
+
+  const pinNew = async () => {
+    if (pinningId) return
+    setPinningId('__new__')
+    try {
+      const bp = await api.blueprints.create({ source: { kind: 'run', id: runId }, scope })
+      useBlueprint.getState().adopt(bp)
+      setOpen(false)
+      navigate(blueprintPath(bp.id))
+    } catch (e) {
+      toast.error(e)
+    } finally {
+      setPinningId(null)
+    }
+  }
+
+  return (
+    <div ref={wrapRef} className="relative inline-flex" data-pin-to-app="">
+      <button type="button" className="btn btn-xs btn-ghost" aria-expanded={open}
+              title="将本轮分析结果与图表固定到已有应用看板，或新建看板"
+              onClick={() => void toggle()} data-pin-to-app-trigger="">
+        <Pin size={11} aria-hidden /> 固定到应用
+      </button>
+      {open && (
+        <div className="absolute bottom-full left-0 z-30 mb-1.5 w-60 rounded-lg border bg-panel p-1.5 shadow-lg"
+             style={{ borderColor: 'var(--border)', boxShadow: 'var(--elev-2)' }}
+             role="menu" aria-label="选择要固定的应用看板" data-pin-to-app-menu="">
+          <div className="px-2 py-1 text-2xs font-medium text-faint">选择目标应用看板</div>
+          {loading ? (
+            <div className="flex items-center gap-1.5 px-2 py-2 text-xs text-dim">
+              <Spinner size={11} /> 正在加载应用列表…
+            </div>
+          ) : apps.length > 0 ? (
+            <div className="max-h-44 overflow-y-auto py-0.5">
+              {apps.map((app) => (
+                <button key={app.id} type="button" role="menuitem" disabled={!!pinningId}
+                        onClick={() => void pinExisting(app)}
+                        className="flex w-full items-center justify-between gap-2 rounded px-2 py-1.5 text-left text-xs hover:bg-hover disabled:opacity-50"
+                        data-pin-app-target={app.id}>
+                  <span className="min-w-0 truncate">{app.name}</span>
+                  {pinningId === app.id ? <Spinner size={11} /> : <ArrowRight size={11} className="shrink-0 text-faint" aria-hidden />}
+                </button>
+              ))}
+            </div>
+          ) : (
+            <div className="px-2 py-1.5 text-2xs text-faint">暂无可编辑的应用看板</div>
+          )}
+          <div className="mt-1 border-t border-hairline pt-1">
+            <button type="button" role="menuitem" disabled={!!pinningId}
+                    onClick={() => void pinNew()}
+                    className="flex w-full items-center gap-1.5 rounded px-2 py-1.5 text-left text-xs text-[var(--accent)] hover:bg-hover disabled:opacity-50"
+                    data-pin-app-new="">
+              {pinningId === '__new__' ? <Spinner size={11} /> : <Plus size={11} aria-hidden />}
+              <span>新建应用看板并固定</span>
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
 function TurnExtras({ turnId, readOnly }: {
   turnId: string
   /** 会话在回收站里：只能看，不发起运行，审批也等恢复之后再处理 */
@@ -784,6 +922,14 @@ function TurnExtras({ turnId, readOnly }: {
             </button>
           )}
           {canApp && <MakeAppButton runId={runId!} scope={makeScope!} />}
+          {canApp && (
+            <PinToAppButton
+              turnId={turn.serverId ?? turn.id}
+              runId={runId!}
+              question={turn.question}
+              scope={makeScope!}
+            />
+          )}
         </div>
       )}
       {/* 通过了运行就接着跑：回收站里的会话左栏找不到，跑起来没人看着 */}

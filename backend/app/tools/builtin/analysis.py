@@ -31,7 +31,7 @@ ANALYSIS_METHOD_PROMPT = """\
 2. 期次在 SQL 里由日期列算出来：按周汇总写每周第一天的日期（SQLite 写 date(日期列, '-6 days', 'weekday 1')），或 ISO 周「YYYY-Www」——SQLite 的 %W、MySQL 的 %u 算的不是 ISO 周，同一个「2026-W42」落在别的日子上。直接取表里现成的周号文本时，系统认不出它的算法，本期齐不齐核对不了。
 3. 先定现象：用 analysis_comparable 确认两期能直接比；历史够长（缺省至少 8 期）就用 analysis_baseline 放回历史看，要看是不是持续在变用 analysis_trend。是常规波动就照实说，不硬找原因。
 4. 再拆：指标是乘积（销售额 = 订单数 × 客单价）先用 analysis_decompose 的 factor 拆因子，是比率（退款率、客单价）先用 ratio 拆结构和各段自身的变化；可加的量按数据目录里的候选维度由粗到细用 additive 拆，每次用 headline 给出总数，核对拆开后是否闭合。找到主要来源再用 parent 下钻一层：下钻的 SQL 由你写（只查那一段），系统按上一层那一段的值核对闭合。
-5. 每次调用在 hypothesis 里写明这次在验证什么。拆了没发现集中（分散、持平）也是结论，照实写，不换着维度硬凑「主要来自」。两组、两期的差异要说站不站得住时用 analysis_differ。
+5. 每次调用在 hypothesis 里写明这次在验证什么。拆了没发现集中（分散、持平）也是结论，照实写，不换着维度硬凑「主要来自」。两组、两期的差异要说站不站得住时用 analysis_differ；多维交叉组合自动定位核心异动切片用 analysis_rca，队列留存与净金额留存用 analysis_cohort，多步转化与瓶颈显著性用 analysis_funnel，区间预测或目标达成流速用 analysis_forecast，两份数据源对账核差用 analysis_reconcile，两条序列联动检验用 analysis_cochange。
 6. 不作因果断言：数据只说明变化来自哪里，说明不了为什么。原因要有知识库原话或运行输入作依据，否则写成待核实的推测。
 7. 阈值和方法由平台定，工具参数里没有阈值。算不了（历史不够、本期不完整、截断、不可比）时照实说原因，不要换个说法硬下判断；调用写错时照交回的说明改了再调。
 8. 最后交给写作者的文字里列出做过的分析：「【分析 An】」的编号、分析的是什么、判定（判定语原话）或算不了的原因，没做的分析不要写成做过。
@@ -177,10 +177,70 @@ class CochangeArgs(BaseModel):
     hypothesis: str | None = Field(default=None, description=_HYPOTHESIS)
 
 
+class RcaArgs(BaseModel):
+    query: str | None = Field(default=None, description=_QUERY + "；单份查询时填写（含期次列，或含基期与本期两列数值）")
+    base_query: str | None = Field(default=None, description="基期与本期分在两份查询结果时：基期查询的编号（这时不写 query）")
+    target_query: str | None = Field(default=None, description="基期与本期分在两份查询结果时：本期查询的编号")
+    dimensions: list[str] = Field(description="候选维度列名列表，支持 2 到 10 列，自动扫描 1 至 3 阶交叉切片并剪除冗余子集")
+    period: str | None = Field(default=None, description="单份查询按期次对比时：期次列名")
+    base: str | None = Field(default=None, description="单份查询按期次对比时：基期值")
+    target: str | None = Field(default=None, description="单份查询按期次对比时：本期值")
+    measure: str | None = Field(default=None, description="可加度量列名（单份双列模式下可作为基期数值列）")
+    base_measure: str | None = Field(default=None, description="单份查询双列模式下：基期数值列名（与 measure 二选一）")
+    target_measure: str | None = Field(default=None, description="单份查询双列模式或两份查询列名不同时：本期数值列名")
+    headline: Headline | None = Field(default=None, description="可选。整体总数的两格引用，用于校验明细之和是否闭合")
+    label: str | None = Field(default=None, description=_LABEL)
+    hypothesis: str | None = Field(default=None, description=_HYPOTHESIS)
+
+
+class CohortArgs(BaseModel):
+    query: str = Field(description=_QUERY)
+    cohort: str = Field(description="同期群队列列名（如首单月份、注册周）")
+    age: str | None = Field(default=None, description="显式期差列名（0、1、2……非负整数；与 active_period 二选一）")
+    active_period: str | None = Field(default=None, description="活跃期次列名（自动与 cohort 计算期差 0..N；与 age 二选一）")
+    users: str | None = Field(default=None, description="活跃人数列名（计算人数留存率矩阵；与 revenue 至少填一项）")
+    revenue: str | None = Field(default=None, description="活跃金额列名（计算净金额留存率 NDR，识别老客增购扩张）")
+    measure: str | None = Field(default=None, description="users 的兼容别名")
+    grain: Literal["day", "week", "month", "quarter"] | None = Field(default=None, description=_GRAIN)
+    label: str | None = Field(default=None, description=_LABEL)
+    hypothesis: str | None = Field(default=None, description=_HYPOTHESIS)
+
+
+class FunnelArgs(BaseModel):
+    query: str = Field(description=_QUERY)
+    step: str = Field(description="漏斗步骤列名")
+    measure: str | None = Field(default=None, description="各步骤人数或次数列名（与 users 二选一）")
+    users: str | None = Field(default=None, description="measure 的兼容别名")
+    steps: list[str] | None = Field(default=None, description="可选。显式指定漏斗步骤先后顺序；留空按查询结果出现顺序")
+    segment: str | None = Field(default=None, description="可选。分组对比列名（如渠道、端），自动对最大瓶颈步做双比例统计检验")
+    label: str | None = Field(default=None, description=_LABEL)
+    hypothesis: str | None = Field(default=None, description=_HYPOTHESIS)
+
+
+class ForecastArgs(BaseModel):
+    mode: Literal["forecast", "pacing"] = Field(
+        description="forecast：零样本季节性区间预测（输出未来 1..12 期 P50 与 90% 预测区间 [P10, P90] 及节假日大促提醒）；"
+                    "pacing：月度或季度目标达成流速推算（结合法定节假日与调休补班权重推算期末预计达成值与缺口）")
+    query: str = Field(description=_QUERY)
+    period: str | None = Field(default=None, description="时间序列期次列名（forecast 必填；pacing 传日度序列时填写）")
+    measure: str = Field(description="数值度量列名")
+    horizon: int | None = Field(default=None, description="预测未来几期（1 到 12，forecast 模式用，缺省 3）")
+    grain: Literal["day", "week", "month", "quarter"] | None = Field(default=None, description=_GRAIN)
+    season_length: int | None = Field(default=None, description="可选。显式季节周期长度（2 到 52）；留空按粒度自动识别")
+    target_value: float | None = Field(default=None, description="当期目标值（pacing 模式必填）")
+    actual_value: float | None = Field(default=None, description="可选。显式当期累计完成值（pacing 模式留空时按日度序列自动汇总）")
+    as_of: str | None = Field(default=None, description="可选。评估截止日期 YYYY-MM-DD（pacing 模式用，留空取序列最后日期）")
+    window: Literal["month", "quarter"] | None = Field(default=None, description="考核窗口：month（缺省）或 quarter（pacing 模式用）")
+    weekend_weight: float | None = Field(default=None, description="可选。休息日相对工作日权重（pacing 模式留空时按日度历史自动估计）")
+    label: str | None = Field(default=None, description=_LABEL)
+    hypothesis: str | None = Field(default=None, description=_HYPOTHESIS)
+
+
 #: 算子 → 参数模型。分析卡的一项按同一份参数模型校验参数（engine/nodes/analysis.py）
 ARGS: dict[str, type[BaseModel]] = {
     "decompose": DecomposeArgs, "baseline": BaselineArgs, "trend": TrendArgs, "differ": DifferArgs,
     "comparable": ComparableArgs, "reconcile": ReconcileArgs, "cochange": CochangeArgs,
+    "rca": RcaArgs, "cohort": CohortArgs, "funnel": FunnelArgs, "forecast": ForecastArgs,
 }
 #: 不算「算什么」的参数：模式另放，这次在验证什么另放（contract.AnalysisRequest）
 NOT_PARAMS = frozenset({"mode", "hypothesis"})
@@ -314,6 +374,54 @@ async def analysis_reconcile(ctx: ToolContext, **kwargs: Any) -> dict[str, Any]:
 )
 async def analysis_cochange(ctx: ToolContext, **kwargs: Any) -> dict[str, Any]:
     return await run_tool("cochange", ctx, CochangeArgs(**kwargs))
+
+
+@register(
+    name=contract.TOOL_NAMES["rca"],
+    category=CATEGORY,
+    description="多维根因：基于 Adtributor（Jensen–Shannon 惊奇度 × 解释力）自动遍历 1 至 3 维交叉切片并剪除冗余子集，"
+                "定位解释整体异动的核心多维切片，附带内部反向抵消与辛普森掩盖提醒。",
+    args_schema=RcaArgs,
+    guide=METHOD_GUIDE,
+)
+async def analysis_rca(ctx: ToolContext, **kwargs: Any) -> dict[str, Any]:
+    return await run_tool("rca", ctx, RcaArgs(**kwargs))
+
+
+@register(
+    name=contract.TOOL_NAMES["cohort"],
+    category=CATEGORY,
+    description="队列留存：计算各同期群 Period 0..K 留存率矩阵、初始规模加权平均留存曲线、首期流失断崖以及净金额留存率"
+                "（NDR 超过 100% 自动识别增购扩张）。",
+    args_schema=CohortArgs,
+    guide=METHOD_GUIDE,
+)
+async def analysis_cohort(ctx: ToolContext, **kwargs: Any) -> dict[str, Any]:
+    return await run_tool("cohort", ctx, CohortArgs(**kwargs))
+
+
+@register(
+    name=contract.TOOL_NAMES["funnel"],
+    category=CATEGORY,
+    description="转化漏斗：计算多步漏斗逐步转化率、整体转化率与最大流失瓶颈环节；传入分组列时对最大瓶颈步自动执行双比例"
+                "统计检验与 Wilson 差值区间估计，判断组间差距是否站得住。",
+    args_schema=FunnelArgs,
+    guide=METHOD_GUIDE,
+)
+async def analysis_funnel(ctx: ToolContext, **kwargs: Any) -> dict[str, Any]:
+    return await run_tool("funnel", ctx, FunnelArgs(**kwargs))
+
+
+@register(
+    name=contract.TOOL_NAMES["forecast"],
+    category=CATEGORY,
+    description="预测与流速：提供零样本季节性阻尼趋势区间预测（forecast，输出未来 1..12 期 P50 与 [P10, P90] 及中国法定节假日"
+                "与大促重叠提醒）和月度或季度目标达成流速推算（pacing，结合节假日调休权重推算期末预计达成率与目标缺口）。",
+    args_schema=ForecastArgs,
+    guide=METHOD_GUIDE,
+)
+async def analysis_forecast(ctx: ToolContext, **kwargs: Any) -> dict[str, Any]:
+    return await run_tool("forecast", ctx, ForecastArgs(**kwargs))
 
 
 __all__ = ["ANALYSIS_METHOD_PROMPT", "ARGS", "METHOD_GUIDE", "param_names", "request_of", "run_tool"]

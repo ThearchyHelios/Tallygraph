@@ -4,9 +4,9 @@ import {
 } from 'react'
 import { Link } from 'react-router-dom'
 import {
-  AlertCircle, AlertTriangle, ArrowDown, Brain, ChartColumnStacked, ChevronRight, CircleCheck, CircleDot, CornerDownRight,
-  Database, Download, ExternalLink, FileCode, FileDown, GitBranch, Hand, Info, ListChecks, Play, Settings2,
-  Scale, ShieldCheck, Sparkles, Table2, Terminal, UserX, Users, Wrench, XCircle,
+  AlertCircle, AlertTriangle, ArrowDown, ArrowUpDown, Brain, ChartColumnStacked, ChevronDown, ChevronRight, CircleCheck, CircleDot, CornerDownRight,
+  Database, Download, ExternalLink, FileCode, FileDown, GitBranch, Hand, Info, ListChecks, MessageSquarePlus, Play, Search, Settings2,
+  Scale, ShieldCheck, Sparkles, Table2, Terminal, ThumbsDown, ThumbsUp, UserX, Users, Wrench, XCircle,
 } from 'lucide-react'
 import clsx from 'clsx'
 import { api } from '../api/client'
@@ -26,7 +26,7 @@ import {
   type Exec, type FixKind, type ResultTable as Table, type Step, type StepKind, type TeamMemberEx,
   type TeamRun,
 } from './decode'
-import { CODE_COLUMN, CopyChip, LEADING_ZERO, Markdown, type MarkSpec } from './Markdown'
+import { CODE_COLUMN, CopyChip, LEADING_ZERO, Markdown, MarkdownFollowUpContext, type MarkSpec } from './Markdown'
 import { ClaimTally, EvidenceField, type EvidenceDocHandle } from './EvidenceDoc'
 import { EVIDENCE_STATE, claimProblems, docTally, evidenceFields, issuanceMarks, type EvidenceTally } from '../lib/evidence'
 import type {
@@ -36,6 +36,9 @@ import { useRunClock } from './useRunClock'
 import { CatalogPatchCard } from './CatalogPatchCard'
 import type { CatalogPatch } from './catalogPatch'
 import type { ReviewResult } from '../types'
+import {
+  SmartChart, SMART_CHART_MODES, analyzeSmartColumns, defaultSmartChartMode, toSmartNumber, type SmartChartMode,
+} from './SmartChart'
 
 /**
  * 助手流：一轮轮「你问什么 → 它做了什么 → 结果」。
@@ -131,6 +134,8 @@ export interface StreamTurn {
   tone?: 'warn' | 'failed'
   /** 头部徽标用哪个状态码（lib/status）。不给就按 phase：已取消、已中断这些 phase 表达不了 */
   statusCode?: string
+  /** 服务端轮次 id（用于点赞、纠错与提炼评测接口） */
+  serverTurnId?: string
 }
 
 const ICONS: Record<StepKind, typeof Wrench> = {
@@ -152,6 +157,8 @@ interface StreamCtx {
   reduced: boolean
   /** 还没办完的点名请求：要看的那一行收在「展开前面的 N 条」里时，列表先展开 */
   reveal?: { nodeId: string; seq: number } | null
+  /** 点击图表下钻或划词追问时带入追问 */
+  onFollowUp?: (text: string) => void
 }
 const Ctx = createContext<StreamCtx>({
   dense: false, skewMs: 0, openArtifact: () => undefined, reduced: false,
@@ -359,8 +366,8 @@ export function AssistantStream({
 
   const ctx = useMemo<StreamCtx>(() => ({
     dense, onHover: onStepHover, onFocus: onStepFocus, onOpen: onStepOpen, activeNodeId, skewMs: clockSkewMs,
-    openArtifact: (id, title) => setArtifact({ id, title }), reduced, reveal,
-  }), [dense, onStepHover, onStepFocus, onStepOpen, activeNodeId, clockSkewMs, reduced, reveal])
+    openArtifact: (id, title) => setArtifact({ id, title }), reduced, reveal, onFollowUp,
+  }), [dense, onStepHover, onStepFocus, onStepOpen, activeNodeId, clockSkewMs, reduced, reveal, onFollowUp])
 
   const rootClass = clsx('flex h-full min-h-0 flex-1 flex-col', className)
   if (!turns.length && empty) {
@@ -369,6 +376,7 @@ export function AssistantStream({
 
   return (
     <Ctx.Provider value={ctx}>
+      <MarkdownFollowUpContext.Provider value={onFollowUp}>
       <div className={rootClass}>
         <div className="relative min-h-0 flex-1">
           <div ref={scrollRef} onScroll={onScroll} data-stream-scroll=""
@@ -404,6 +412,7 @@ export function AssistantStream({
         {footer}
       </div>
       <ArtifactViewer id={artifact?.id ?? null} title={artifact?.title} onClose={() => setArtifact(null)} />
+      </MarkdownFollowUpContext.Provider>
     </Ctx.Provider>
   )
 }
@@ -534,7 +543,8 @@ function TurnCard({ turn, last, approvals, onOpenGraph, onFollowUp }: {
 
           {turn.output && (
             <Output output={turn.output} runClass={turn.runClass} broken={broken}
-                    question={turn.question} onFollowUp={onFollowUp} runId={turn.outputRun ?? turn.runId} />
+                    question={turn.question} onFollowUp={onFollowUp} runId={turn.outputRun ?? turn.runId}
+                    turnId={turn.serverTurnId ?? turn.id} steps={turn.steps} />
           )}
 
           {turn.rawOutput && (
@@ -1861,74 +1871,296 @@ const fileSafe = (s: string) => s.replace(/[\\/:*?"<>|\s]+/g, '_').slice(0, 40) 
  * 加 data-highlight，颜色只用令牌；masked 列出被遮罩的列，那几列的值一律写「已遮罩」——
  * 后端已经换过，这里再拦一道，老接口、别的入口回来的原值也不画出来
  */
-export function ResultTable({ table, artifact, title, full = false, highlight, masked }: {
+export function ResultTable({ table, artifact, title, full = false, highlight, masked, autoChart }: {
   table: Table; artifact?: string; title?: string
   /** 完整证据里：不截列、行数放宽 */
   full?: boolean
   /** cells 精确到格（[行下标, 列名]）：有它就只标这几格，没有就标 rows × cols */
   highlight?: { rows: number[]; cols: string[]; cells?: [number, string][] | null }
   masked?: string[]
+  /** 是否在满足可画图条件（至少 3 行）时默认展开推荐图表；未传时对非高亮完整表默认开启 */
+  autoChart?: boolean
 }) {
-  const { dense, openArtifact } = useContext(Ctx)
+  const { dense, openArtifact, onFollowUp } = useContext(Ctx)
+  const hasHighlight = !!highlight
   const maxCols = full ? table.columns.length : dense ? 4 : 8
   const maxRows = full ? 500 : 12
   const cols = table.columns.slice(0, maxCols)
   const hiddenCols = table.columns.length - cols.length
-  const rows = table.rows.slice(0, maxRows)
-  const numeric = cols.map((c, j) => isMetricColumn(c, rows, j))
+  const hidden = useMemo(() => new Set(masked ?? []), [masked])
+  const chartMeta = useMemo(
+    () => analyzeSmartColumns(table.columns, table.rows, masked),
+    [table.columns, table.rows, masked],
+  )
+  const defaultMode = defaultSmartChartMode(chartMeta, table.rows.length, autoChart ?? !hasHighlight)
+  const [viewMode, setViewMode] = useState<SmartChartMode>(defaultMode)
+  const userTouched = useRef(false)
+  const [sortState, setSortState] = useState<{ col: number; dir: 'asc' | 'desc' } | null>(null)
+  const [filterText, setFilterText] = useState('')
+
+  useEffect(() => {
+    if (!userTouched.current) setViewMode(defaultMode)
+  }, [defaultMode])
+
+  const pickMode = (mode: SmartChartMode) => {
+    userTouched.current = true
+    setViewMode(mode)
+  }
+
+  const indexedRows = useMemo(() => {
+    const base = table.rows.map((row, origIdx) => ({ row, origIdx }))
+    if (hasHighlight) return base
+    const q = filterText.trim().toLowerCase()
+    const filtered = !q
+      ? base
+      : base.filter(({ row }) =>
+          row.some((cell, j) => {
+            if (hidden.has(table.columns[j])) return false
+            if (cell == null) return false
+            const s = typeof cell === 'object' ? JSON.stringify(cell) : String(cell)
+            return s.toLowerCase().includes(q)
+          }),
+        )
+    if (!sortState) return filtered
+    const { col, dir } = sortState
+    const mul = dir === 'asc' ? 1 : -1
+    return [...filtered].sort((a, b) => {
+      const va = a.row[col]
+      const vb = b.row[col]
+      if (va == null && vb == null) return a.origIdx - b.origIdx
+      if (va == null) return 1
+      if (vb == null) return -1
+      const na = toSmartNumber(va)
+      const nb = toSmartNumber(vb)
+      if (na != null && nb != null) return (na - nb) * mul || a.origIdx - b.origIdx
+      return String(va).localeCompare(String(vb), 'zh-CN') * mul || a.origIdx - b.origIdx
+    })
+  }, [table.rows, table.columns, hidden, filterText, sortState, hasHighlight])
+
+  const shownRows = indexedRows.slice(0, maxRows)
+  const baseRowsForType = shownRows.length ? shownRows.map((x) => x.row) : table.rows.slice(0, maxRows)
+  const numeric = cols.map((c, j) => !hidden.has(c) && isMetricColumn(c, baseRowsForType, j))
   const hlCells = highlight?.cells ? new Set(highlight.cells.map(([r, c]) => `${r}\u0000${c}`)) : null
   const hlRows = new Set([...(highlight?.rows ?? []), ...(highlight?.cells ?? []).map(([r]) => r)])
   const hlCols = new Set(highlight?.cols ?? [])
-  const hidden = new Set(masked ?? [])
+
+  // 底部数值合计行（过滤掉百分比列，避免无意义的百分比直接相加）
+  const summaryCells = useMemo(() => {
+    if (hasHighlight || indexedRows.length < 2 || !numeric.some(Boolean)) return null
+    let hasSummable = false
+    const sums = cols.map((_, j) => {
+      if (!numeric[j]) return null
+      const nonNull = indexedRows.map((x) => x.row[j]).filter((v) => v != null && v !== '')
+      if (!nonNull.length) return null
+      if (nonNull.some((v) => typeof v === 'string' && v.trim().endsWith('%'))) return null
+      let sum = 0
+      for (const v of nonNull) {
+        const n = toSmartNumber(v)
+        if (n == null) return null
+        sum += n
+      }
+      hasSummable = true
+      return Number.isInteger(sum) ? formatNumber(sum) : formatNumber(Number(sum.toFixed(2)))
+    })
+    return hasSummable ? sums : null
+  }, [hasHighlight, indexedRows, cols, numeric])
+
+  const toggleSort = (colIdx: number) => {
+    setSortState((cur) => {
+      if (!cur || cur.col !== colIdx) return { col: colIdx, dir: 'desc' }
+      if (cur.dir === 'desc') return { col: colIdx, dir: 'asc' }
+      return null
+    })
+  }
+
+  const showToolbar = chartMeta.canChart || (!hasHighlight && table.rows.length > 8)
+  const pillModes = SMART_CHART_MODES.filter((m) => m.key !== 'combo' || chartMeta.metricIndices.length >= 1)
+  const drill = onFollowUp ? (label: string) => onFollowUp(`只看「${label.slice(0, 24)}」的明细与变化原因`) : undefined
 
   return (
-    <div className="overflow-hidden rounded border">
-      <div className={clsx('overflow-x-auto', full && 'max-h-[60vh] overflow-y-auto')}>
-        <table className={clsx('w-full', dense && !full ? 'text-[10px]' : 'text-2xs')}>
-          <thead className={clsx(full && 'sticky top-0')}>
-            <tr className="border-b bg-elev">
-              {cols.map((c, j) => (
-                <th key={c} className={clsx('mono px-1.5 py-1 font-medium text-dim',
-                  numeric[j] ? 'text-right' : 'text-left')}>{c}</th>
+    <div className="min-w-0 overflow-hidden rounded border">
+      {showToolbar && (
+        <div className="flex flex-wrap items-center gap-1.5 border-b bg-elev px-1.5 py-1 text-2xs" data-result-toolbar="">
+          {chartMeta.canChart && (
+            <div className="inline-flex flex-wrap items-center gap-0.5 rounded border bg-panel p-0.5" role="group" aria-label="结果视图切换">
+              {pillModes.map(({ key, short, label, Icon }) => (
+                <button
+                  key={key}
+                  type="button"
+                  aria-pressed={viewMode === key}
+                  title={label}
+                  data-result-view={key}
+                  onClick={() => pickMode(key)}
+                  className={clsx(
+                    'inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors',
+                    viewMode === key ? 'bg-accent-soft font-medium text-[var(--accent)]' : 'text-dim hover:text-fg',
+                  )}
+                >
+                  <Icon size={10} aria-hidden />
+                  <span>{short}</span>
+                </button>
               ))}
-              {hiddenCols > 0 && <th className="px-1.5 py-1 text-dim">+{hiddenCols}</th>}
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map((row, i) => {
-              const hit = hlRows.has(i)
-              return (
-                <tr key={i} className="border-b last:border-0" data-highlight={hit ? 'row' : undefined}
-                    style={hit ? { background: 'var(--st-done-soft)' } : undefined}>
-                  {row.slice(0, maxCols).map((cell, j) => {
-                    const mark = hit && (hlCells ? hlCells.has(`${i}\u0000${cols[j]}`) : hlCols.has(cols[j]))
-                    const mask = hidden.has(cols[j])
+            </div>
+          )}
+          {chartMeta.hasDateTrend && viewMode === 'table' && (
+            <button
+              type="button"
+              className="inline-flex items-center gap-1 rounded border bg-panel px-1.5 py-0.5 text-dim transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
+              onClick={() => pickMode('line')}
+              data-expand-trend=""
+            >
+              展开趋势图
+            </button>
+          )}
+          <span className="flex-1" />
+          {!hasHighlight && table.rows.length > 8 && viewMode !== 'pivot' && (
+            <label className="relative inline-flex items-center">
+              <Search size={10} aria-hidden className="pointer-events-none absolute left-1.5 text-faint" />
+              <input
+                type="search"
+                value={filterText}
+                onChange={(e) => setFilterText(e.target.value)}
+                placeholder="筛选关键词…"
+                aria-label="筛选表格行"
+                data-result-filter=""
+                className="field !h-6 w-28 !py-0 !pl-5 !pr-1.5 text-2xs sm:w-36"
+              />
+            </label>
+          )}
+        </div>
+      )}
+
+      {viewMode === 'pivot' && chartMeta.canChart ? (
+        <div className="border-b">
+          <SmartChart
+            columns={table.columns}
+            rows={table.rows}
+            masked={masked}
+            title={title}
+            dense={dense}
+            borderless
+            mode="pivot"
+            onModeChange={pickMode}
+            onDrillDown={drill}
+          />
+        </div>
+      ) : (
+        <>
+          {viewMode !== 'table' && chartMeta.canChart && (
+            <div className="border-b">
+              <SmartChart
+                columns={table.columns}
+                rows={table.rows}
+                masked={masked}
+                title={title}
+                dense={dense}
+                borderless
+                mode={viewMode}
+                onModeChange={pickMode}
+                onDrillDown={drill}
+              />
+            </div>
+          )}
+          <div className={clsx('overflow-x-auto', full && 'max-h-[60vh] overflow-y-auto')}>
+            <table className={clsx('w-full', dense && !full ? 'text-[10px]' : 'text-2xs')}>
+              <thead className={clsx(full && 'sticky top-0 z-[1]')}>
+                <tr className="border-b bg-elev">
+                  {cols.map((c, j) => {
+                    const sorted = !hasHighlight && sortState?.col === j ? sortState.dir : null
                     return (
-                      <td key={j} className={clsx('mono max-w-[160px] truncate px-1.5 py-1',
-                        mark ? 'font-semibold' : 'text-dim', numeric[j] && 'tnum text-right')}
-                          data-highlight={mark ? 'cell' : undefined} data-masked={mask ? '' : undefined}
-                          style={mark ? { outline: '1px solid var(--st-done)', outlineOffset: -1, color: 'var(--text)' } : undefined}
-                          title={mask ? '已遮罩' : cell == null ? '' : String(cell)}>
-                        {mask ? <span className="font-sans italic text-faint">已遮罩</span>
-                          : cell == null ? <span className="opacity-40">null</span>
-                          : typeof cell === 'object' ? JSON.stringify(cell) : String(cell)}
-                      </td>
+                      <th
+                        key={c}
+                        aria-sort={!hasHighlight ? (sorted === 'asc' ? 'ascending' : sorted === 'desc' ? 'descending' : 'none') : undefined}
+                        className={clsx('mono px-1.5 py-1 font-medium text-dim', numeric[j] ? 'text-right' : 'text-left')}
+                      >
+                        {!hasHighlight && table.rows.length >= 2 && !hidden.has(c) ? (
+                          <button
+                            type="button"
+                            onClick={() => toggleSort(j)}
+                            title={`点击按「${c}」排序`}
+                            className={clsx(
+                              'inline-flex max-w-full items-center gap-0.5 rounded transition-colors hover:text-fg',
+                              numeric[j] && 'ml-auto flex-row-reverse',
+                              sorted && 'text-[var(--accent)]',
+                            )}
+                          >
+                            <span className="truncate">{c}</span>
+                            {sorted ? (
+                              <span aria-hidden className="shrink-0 text-[9px]">{sorted === 'asc' ? '↑' : '↓'}</span>
+                            ) : (
+                              <ArrowUpDown size={9} aria-hidden className="shrink-0 opacity-35" />
+                            )}
+                          </button>
+                        ) : c}
+                      </th>
                     )
                   })}
-                  {hiddenCols > 0 && <td className="px-1.5 py-1 text-dim">…</td>}
+                  {hiddenCols > 0 && <th className="px-1.5 py-1 text-dim">+{hiddenCols}</th>}
                 </tr>
-              )
-            })}
-          </tbody>
-        </table>
-      </div>
+              </thead>
+              <tbody>
+                {shownRows.length === 0 ? (
+                  <tr>
+                    <td colSpan={cols.length + (hiddenCols > 0 ? 1 : 0)} className="px-2 py-3 text-center text-faint">
+                      未找到匹配的表格行
+                    </td>
+                  </tr>
+                ) : shownRows.map(({ row, origIdx }) => {
+                  const hit = hlRows.has(origIdx)
+                  return (
+                    <tr key={origIdx} className="border-b last:border-0" data-highlight={hit ? 'row' : undefined}
+                        style={hit ? { background: 'var(--st-done-soft)' } : undefined}>
+                      {row.slice(0, maxCols).map((cell, j) => {
+                        const mark = hit && (hlCells ? hlCells.has(`${origIdx}\u0000${cols[j]}`) : hlCols.has(cols[j]))
+                        const mask = hidden.has(cols[j])
+                        return (
+                          <td key={j} className={clsx('mono max-w-[160px] truncate px-1.5 py-1',
+                            mark ? 'font-semibold' : 'text-dim', numeric[j] && 'tnum text-right')}
+                              data-highlight={mark ? 'cell' : undefined} data-masked={mask ? '' : undefined}
+                              style={mark ? { outline: '1px solid var(--st-done)', outlineOffset: -1, color: 'var(--text)' } : undefined}
+                              title={mask ? '已遮罩' : cell == null ? '' : String(cell)}>
+                            {mask ? <span className="font-sans italic text-faint">已遮罩</span>
+                              : cell == null ? <span className="opacity-40">null</span>
+                              : typeof cell === 'object' ? JSON.stringify(cell) : String(cell)}
+                          </td>
+                        )
+                      })}
+                      {hiddenCols > 0 && <td className="px-1.5 py-1 text-dim">…</td>}
+                    </tr>
+                  )
+                })}
+              </tbody>
+              {summaryCells && !hasHighlight && (
+                <tfoot>
+                  <tr className="border-t bg-elev font-medium" data-result-summary="">
+                    {cols.map((c, j) => (
+                      <td
+                        key={`sum-${c}`}
+                        className={clsx('mono px-1.5 py-1', numeric[j] ? 'tnum text-right text-fg' : 'text-left text-dim')}
+                      >
+                        {j === 0 && !numeric[0]
+                          ? '合计'
+                          : j === 0 && numeric[0]
+                            ? `合计 ${summaryCells[0] ?? '—'}`
+                            : summaryCells[j] ?? ''}
+                      </td>
+                    ))}
+                    {hiddenCols > 0 && <td className="px-1.5 py-1 text-dim" />}
+                  </tr>
+                </tfoot>
+              )}
+            </table>
+          </div>
+        </>
+      )}
       <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 border-t px-1.5 py-1 text-2xs leading-relaxed text-dim">
         <span className="tnum">
           {[
-            // total：结果一共几行（预览只存了前几行时比 rows 多，比如合并查询 6 行只预览 5 行）
-            rows.length < Math.max(table.total ?? 0, table.rows.length)
-              ? `显示前 ${formatNumber(rows.length)} / ${formatNumber(Math.max(table.total ?? 0, table.rows.length))} 行`
-              : `${formatNumber(table.rows.length)} 行`,
+            filterText.trim()
+              ? `筛选匹配 ${formatNumber(indexedRows.length)} / ${formatNumber(table.rows.length)} 行`
+              : shownRows.length < Math.max(table.total ?? 0, table.rows.length)
+                ? `显示前 ${formatNumber(shownRows.length)} / ${formatNumber(Math.max(table.total ?? 0, table.rows.length))} 行`
+                : `${formatNumber(table.rows.length)} 行`,
             hiddenCols > 0 ? `显示前 ${cols.length} / ${table.columns.length} 列` : null,
           ].filter(Boolean).join(' · ')}
         </span>
@@ -2066,11 +2298,22 @@ function unwrapArtifact(content: unknown): { table: Table | null; text: string; 
 // 成果
 // -------------------------------------------------------------------------
 
-function Output({ output, runClass, broken, question, onFollowUp, runId }: {
+const FEEDBACK_REASONS = [
+  { code: 'wrong_table', label: '选错表或列' },
+  { code: 'wrong_caliber', label: '业务口径不符' },
+  { code: 'missing_filter', label: '遗漏筛选条件' },
+  { code: 'data_issue', label: '数据异常' },
+] as const
+
+function Output({ output, runClass, broken, question, onFollowUp, runId, turnId, steps }: {
   output: Record<string, any>; runClass?: string; broken?: boolean
   question?: string; onFollowUp?: (text: string) => void
   /** 这份成果出自哪次运行：带证据的字段点开片段时按它取证据链 */
   runId?: string
+  /** 服务端轮次 id（用于点赞、纠错与经验提炼） */
+  turnId?: string
+  /** 当前轮次的步骤（用于从查询结果表格辅助派生追问胶囊） */
+  steps?: Step[]
 }) {
   const { dense } = useContext(Ctx)
   // _issuance 这类下划线开头的是内部字段，不是给人看的成果。
@@ -2091,10 +2334,33 @@ function Output({ output, runClass, broken, question, onFollowUp, runId }: {
   const [tallyDoc, setTallyDoc] = useState<EvidenceDocData | null>(null)
   const tally = useMemo(() => (tallyDoc ? docTally(tallyDoc) : null), [tallyDoc])
   const banner = !!issuance?.tier
-  const follow = useMemo(() => (onFollowUp ? followUpsOf(entries.map(([, v]) => v)) : []),
+  const follow = useMemo(() => (onFollowUp ? followUpsOf(entries.map(([, v]) => v), steps) : []),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [output, onFollowUp])
+    [output, steps, onFollowUp])
+
+  const [rating, setRating] = useState<'up' | 'down' | null>(null)
+  const [feedbackOpen, setFeedbackOpen] = useState(false)
+
   if (!entries.length && !issuance) return null
+
+  const handleThumbUp = async () => {
+    const next = rating === 'up' ? null : 'up'
+    setRating(next)
+    setFeedbackOpen(false)
+    if (next === 'up' && turnId) {
+      try {
+        await api.chatTurns.feedback(turnId, { rating: 'up', reason: 'good' })
+        toast.ok('已标记为准确')
+      } catch (e) {
+        toast.error(e)
+      }
+    }
+  }
+
+  const handleThumbDown = () => {
+    setFeedbackOpen((v) => !v)
+    if (rating !== 'down') setRating('down')
+  }
 
   return (
     <div className="group/answer relative mt-2 space-y-2 border-t pt-2">
@@ -2120,29 +2386,54 @@ function Output({ output, runClass, broken, question, onFollowUp, runId }: {
       <div className={clsx('relative', broken && 'border-l-2 pl-2.5')}
            style={broken ? { borderColor: 'var(--st-failed)' } : undefined}>
         {entries.length > 0 && (
-          <AnswerActions entries={entries} question={question} issuance={issuance}
-                         runId={firstEvidence ? runId : undefined} reportNode={reportNode} />
+          <AnswerActions
+            entries={entries}
+            question={question}
+            issuance={issuance}
+            runId={firstEvidence ? runId : undefined}
+            anyRunId={runId}
+            reportNode={reportNode}
+            turnId={turnId}
+            rating={rating}
+            feedbackOpen={feedbackOpen}
+            onThumbUp={() => void handleThumbUp()}
+            onThumbDown={handleThumbDown}
+          />
         )}
-        <div className="space-y-2">
-          {entries.map(([key, value]) => (
-            <div key={key}>
-              {entries.length > 1 && (
-                <div className="mb-0.5 text-2xs font-semibold text-dim">{key}</div>
-              )}
-              {evidence.has(key) && typeof value === 'string'
-                ? (
-                  <EvidenceField
-                    ref={key === firstEvidence ? docRef : undefined}
-                    artifact={evidence.get(key)!.artifact} text={value} runId={runId} dense={dense} label={key}
-                    tally={!banner} runClass={runClass}
-                    onDoc={key === firstEvidence ? setTallyDoc : undefined}
-                  />
-                )
-                : <OutputValue value={value} marks={marks} label={key} />}
-            </div>
-          ))}
-        </div>
+        <SelectionFollowUpBox
+          onPick={onFollowUp ? (picked) => onFollowUp(`针对「${picked.slice(0, 60)}」，请进一步展开说明数据依据与原因`) : undefined}
+        >
+          <div className="space-y-2">
+            {entries.map(([key, value]) => (
+              <div key={key}>
+                {entries.length > 1 && (
+                  <div className="mb-0.5 text-2xs font-semibold text-dim">{key}</div>
+                )}
+                {evidence.has(key) && typeof value === 'string'
+                  ? (
+                    <EvidenceField
+                      ref={key === firstEvidence ? docRef : undefined}
+                      artifact={evidence.get(key)!.artifact} text={value} runId={runId} dense={dense} label={key}
+                      tally={!banner} runClass={runClass}
+                      onDoc={key === firstEvidence ? setTallyDoc : undefined}
+                    />
+                  )
+                  : <OutputValue value={value} marks={marks} label={key} />}
+              </div>
+            ))}
+          </div>
+        </SelectionFollowUpBox>
       </div>
+      {feedbackOpen && (
+        <FeedbackPanel
+          turnId={turnId}
+          onClose={() => setFeedbackOpen(false)}
+          onSubmitted={() => {
+            setRating('down')
+            setFeedbackOpen(false)
+          }}
+        />
+      )}
       {follow.length > 0 && onFollowUp && (
         <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
           <span className="text-2xs text-dim">继续提问</span>
@@ -2154,6 +2445,203 @@ function Output({ output, runClass, broken, question, onFollowUp, runId }: {
           ))}
         </div>
       )}
+    </div>
+  )
+}
+
+/** 长报告与 Markdown 正文划词追问包装层：选中两字及以上文本时浮出追问按钮 */
+function SelectionFollowUpBox({ onPick, children }: { onPick?: (picked: string) => void; children: ReactNode }) {
+  const rootRef = useRef<HTMLDivElement>(null)
+  const [picked, setPicked] = useState<{ text: string; left: number; top: number } | null>(null)
+
+  useEffect(() => {
+    if (!onPick) {
+      setPicked(null)
+      return
+    }
+    let raf = 0
+    const sync = () => {
+      raf = 0
+      const el = rootRef.current
+      const sel = document.getSelection()
+      if (!el || !sel || sel.isCollapsed || !sel.rangeCount) {
+        setPicked(null)
+        return
+      }
+      const range = sel.getRangeAt(0)
+      const toElem = (n: Node) => (n instanceof Element ? n : n.parentElement)
+      const startEl = toElem(range.startContainer)
+      const endEl = toElem(range.endContainer)
+      const validSide = (node: Element | null) =>
+        !!node
+        && el.contains(node)
+        && !node.closest('[data-evidence-panel], [data-result-toolbar], button, input, select, textarea')
+      if (!validSide(startEl) || !validSide(endEl)) {
+        setPicked(null)
+        return
+      }
+      const frag = range.cloneContents()
+      frag.querySelectorAll('[data-inquiry-ask], .ev-tag, .ev-badge, .ev-caliber, .sr-only').forEach((n) => n.remove())
+      const text = (frag.textContent ?? '').replace(/\s+/g, ' ').trim()
+      if ([...text].length < 2) {
+        setPicked(null)
+        return
+      }
+      const rects = range.getClientRects()
+      const last = rects[rects.length - 1] ?? range.getBoundingClientRect()
+      const box = el.getBoundingClientRect()
+      if (!box.width || (!last.width && !last.height)) {
+        setPicked(null)
+        return
+      }
+      const btnW = 96
+      const left = Math.max(0, Math.min(box.width - btnW, last.right - box.left - btnW / 2))
+      const top = Math.max(0, last.bottom - box.top + 6)
+      setPicked({ text, left: Math.round(left), top: Math.round(top) })
+    }
+    const schedule = () => {
+      if (!raf) raf = requestAnimationFrame(sync)
+    }
+    document.addEventListener('selectionchange', schedule)
+    return () => {
+      if (raf) cancelAnimationFrame(raf)
+      document.removeEventListener('selectionchange', schedule)
+    }
+  }, [onPick])
+
+  return (
+    <div ref={rootRef} className="relative min-w-0">
+      {children}
+      {picked && onPick && (
+        <button
+          type="button"
+          data-selection-followup=""
+          style={{ left: picked.left, top: picked.top }}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={(e) => {
+            e.stopPropagation()
+            const text = picked.text
+            document.getSelection()?.removeAllRanges()
+            setPicked(null)
+            onPick(text)
+          }}
+          className="btn btn-xs absolute z-20 whitespace-nowrap bg-panel shadow-elev-2"
+        >
+          <MessageSquarePlus size={11} aria-hidden /> 追问选中内容
+        </button>
+      )}
+    </div>
+  )
+}
+
+function FeedbackPanel({ turnId, onClose, onSubmitted }: {
+  turnId?: string
+  onClose: () => void
+  onSubmitted: () => void
+}) {
+  const [reason, setReason] = useState<string>(FEEDBACK_REASONS[0].code)
+  const [note, setNote] = useState('')
+  const [busy, setBusy] = useState<'submit' | 'distill' | null>(null)
+
+  const submit = async () => {
+    if (!turnId) {
+      toast.ok('已记录纠错反馈')
+      onSubmitted()
+      return
+    }
+    setBusy('submit')
+    try {
+      await api.chatTurns.feedback(turnId, {
+        rating: 'down',
+        reason,
+        note: note.trim(),
+      })
+      toast.ok('已记录纠错反馈')
+      onSubmitted()
+    } catch (e) {
+      toast.error(e)
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const distill = async () => {
+    if (!turnId) return
+    setBusy('distill')
+    try {
+      const cleanNote = note.trim() || undefined
+      const res = await api.chatTurns.distill(turnId, { note: cleanNote })
+      toast.ok(res?.message || res?.summary || '已提炼补丁并加入评测集')
+      onSubmitted()
+    } catch (e) {
+      toast.error(e)
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  return (
+    <div className="fade-up rounded-lg border bg-bg p-2.5 text-2xs" data-feedback-panel="">
+      <div className="mb-1.5 font-medium text-fg">指出不准确之处（帮助修正目录口径与评测集）</div>
+      <div className="flex flex-wrap gap-1.5" role="radiogroup" aria-label="纠错原因">
+        {FEEDBACK_REASONS.map((r) => {
+          const active = reason === r.code
+          return (
+            <button
+              key={r.code}
+              type="button"
+              role="radio"
+              aria-checked={active}
+              onClick={() => setReason(r.code)}
+              className={clsx(
+                'rounded-full border px-2 py-0.5 transition-colors',
+                active
+                  ? 'border-[var(--accent)] bg-accent-soft font-medium text-[var(--accent)]'
+                  : 'border-[var(--border)] bg-panel text-dim hover:text-fg',
+              )}
+            >
+              {r.label}
+            </button>
+          )
+        })}
+      </div>
+      <div className="mt-2">
+        <input
+          type="text"
+          value={note}
+          onChange={(e) => setNote(e.target.value)}
+          placeholder="补充具体口径或期望结果（选填）…"
+          aria-label="纠错补充说明"
+          className="field !h-7 text-xs"
+        />
+      </div>
+      <div className="mt-2 flex flex-wrap items-center justify-end gap-1.5">
+        <button type="button" className="btn btn-xs btn-ghost" disabled={busy != null} onClick={onClose}>
+          取消
+        </button>
+        {turnId && (
+          <button
+            type="button"
+            className="btn btn-xs"
+            disabled={busy != null}
+            onClick={() => void distill()}
+            data-feedback-distill=""
+          >
+            {busy === 'distill' ? <Spinner size={10} /> : null}
+            提炼补丁并加入评测
+          </button>
+        )}
+        <button
+          type="button"
+          className="btn btn-xs btn-primary"
+          disabled={busy != null}
+          onClick={() => void submit()}
+          data-feedback-submit=""
+        >
+          {busy === 'submit' ? <Spinner size={10} /> : null}
+          提交纠错
+        </button>
+      </div>
     </div>
   )
 }
@@ -2185,20 +2673,37 @@ function answerMarkdown(entries: [string, any][], question?: string, issuance?: 
   return parts.join('\n\n')
 }
 
-/** 答案上的操作：复制、导出。悬停时浮出，键盘聚焦时也出来。
- *
- * 成果带逐段证据（报告文档）时，导出从服务端拿自包含的 HTML：正文里的数字点得开口径、来源和计算方式，
- * 和网页上一样；Markdown 照旧保留一个小的（贴进周报的还是纯文本）。没有证据的成果（旧运行、没有报告节点
- * 的图）照旧只导 Markdown。 */
-function AnswerActions({ entries, question, issuance, runId, reportNode }: {
+/** 答案上的操作：点赞、纠错、复制与多格式导出。悬停或聚焦时浮出。 */
+function AnswerActions({
+  entries, question, issuance, runId, anyRunId, reportNode, turnId, rating, feedbackOpen, onThumbUp, onThumbDown,
+}: {
   entries: [string, any][]; question?: string; issuance?: any
-  /** 这份成果出自哪次运行：带证据的报告从服务端导出成 HTML */
+  /** 带证据报告的运行 id：保留 HTML 证据导出契约 */
   runId?: string
+  /** 任意可导出产物的运行 id（支持 .xlsx / .docx / 摘要图等） */
+  anyRunId?: string
   /** 报告撰写节点的 id（成果 _evidence 标注的那份）；没有时服务端自己挑成果标注的那一份 */
   reportNode?: string
+  turnId?: string
+  rating?: 'up' | 'down' | null
+  feedbackOpen?: boolean
+  onThumbUp?: () => void
+  onThumbDown?: () => void
 }) {
   const md = () => answerMarkdown(entries, question, issuance)
   const [exporting, setExporting] = useState(false)
+  const [moreOpen, setMoreOpen] = useState(false)
+  const menuRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (!moreOpen) return
+    const away = (e: MouseEvent) => {
+      if (!menuRef.current?.contains(e.target as Node)) setMoreOpen(false)
+    }
+    document.addEventListener('mousedown', away)
+    return () => document.removeEventListener('mousedown', away)
+  }, [moreOpen])
+
   const exportHtml = runId ? async () => {
     setExporting(true)
     try {
@@ -2212,9 +2717,63 @@ function AnswerActions({ entries, question, issuance, runId, reportNode }: {
       setExporting(false)
     }
   } : null
+
+  const exportRunFormat = anyRunId ? async (format: 'xlsx' | 'docx' | 'svg' | 'html') => {
+    setMoreOpen(false)
+    setExporting(true)
+    try {
+      const { blob, name } = await api.runs.exportFile(anyRunId, format)
+      const ext = format === 'svg' ? '摘要图.svg' : `结果.${format}`
+      const file = name ?? `${fileSafe(question ?? '分析结果')}-${ext}`
+      saveBlob(file, blob)
+      toast.ok(`已导出「${file}」`)
+    } catch (e) {
+      toast.error(e, { key: `run-export:${anyRunId}:${format}` })
+    } finally {
+      setExporting(false)
+    }
+  } : null
+
   return (
-    <div className="absolute right-0 top-0 z-[1] flex items-center gap-0.5 rounded opacity-0 shadow-elev-1 transition-opacity focus-within:opacity-100 group-hover/answer:opacity-100"
-         style={{ background: 'var(--bg-panel)' }}>
+    <div
+      className={clsx(
+        'absolute right-0 top-0 z-[2] flex items-center gap-0.5 rounded shadow-elev-1 transition-opacity focus-within:opacity-100 group-hover/answer:opacity-100',
+        feedbackOpen || moreOpen || rating ? 'opacity-100' : 'opacity-0',
+      )}
+      style={{ background: 'var(--bg-panel)' }}
+    >
+      {turnId && onThumbUp && (
+        <button
+          type="button"
+          aria-label="准确"
+          aria-pressed={rating === 'up'}
+          title="回答准确"
+          onClick={onThumbUp}
+          data-answer-feedback="up"
+          className={clsx(
+            'inline-flex items-center rounded px-1 py-0.5 text-2xs transition-colors hover:bg-hover',
+            rating === 'up' ? 'text-[var(--st-done)]' : 'text-dim hover:text-fg',
+          )}
+        >
+          <ThumbsUp size={11} aria-hidden />
+        </button>
+      )}
+      {turnId && onThumbDown && (
+        <button
+          type="button"
+          aria-label="纠错"
+          aria-pressed={rating === 'down' || feedbackOpen}
+          title="回答有误，点击纠错"
+          onClick={onThumbDown}
+          data-answer-feedback="down"
+          className={clsx(
+            'inline-flex items-center rounded px-1 py-0.5 text-2xs transition-colors hover:bg-hover',
+            rating === 'down' || feedbackOpen ? 'text-[var(--st-waiting)]' : 'text-dim hover:text-fg',
+          )}
+        >
+          <ThumbsDown size={11} aria-hidden />
+        </button>
+      )}
       <CopyChip label="复制" text={md} />
       {exportHtml ? (
         <button type="button"
@@ -2232,6 +2791,72 @@ function AnswerActions({ entries, question, issuance, runId, reportNode }: {
               data-answer-export={exportHtml ? 'md' : undefined}>
         {exportHtml ? 'MD' : (<><FileDown size={11} aria-hidden /> 导出</>)}
       </button>
+      {exportRunFormat && (
+        <div ref={menuRef} className="relative">
+          <button
+            type="button"
+            aria-label="更多格式"
+            aria-expanded={moreOpen}
+            title="导出为 Excel、Word 或摘要图"
+            disabled={exporting}
+            onClick={() => setMoreOpen((v) => !v)}
+            data-answer-export="more"
+            className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-2xs text-dim transition-colors hover:bg-hover hover:text-fg"
+          >
+            <span>格式</span>
+            <ChevronDown size={10} aria-hidden />
+          </button>
+          {moreOpen && (
+            <div
+              role="menu"
+              className="fade-up absolute right-0 top-full z-20 mt-1 w-32 rounded-md border bg-panel p-1 text-2xs shadow-elev-2"
+            >
+              {!exportHtml && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-export-format="html"
+                  onClick={() => void exportRunFormat('html')}
+                  className="flex w-full items-center justify-between rounded px-2 py-1 text-left text-fg hover:bg-hover"
+                >
+                  <span>HTML</span>
+                  <span className="mono text-faint">.html</span>
+                </button>
+              )}
+              <button
+                type="button"
+                role="menuitem"
+                data-export-format="xlsx"
+                onClick={() => void exportRunFormat('xlsx')}
+                className="flex w-full items-center justify-between rounded px-2 py-1 text-left text-fg hover:bg-hover"
+              >
+                <span>表格</span>
+                <span className="mono text-faint">.xlsx</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                data-export-format="docx"
+                onClick={() => void exportRunFormat('docx')}
+                className="flex w-full items-center justify-between rounded px-2 py-1 text-left text-fg hover:bg-hover"
+              >
+                <span>文档</span>
+                <span className="mono text-faint">.docx</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                data-export-format="svg"
+                onClick={() => void exportRunFormat('svg')}
+                className="flex w-full items-center justify-between rounded px-2 py-1 text-left text-fg hover:bg-hover"
+              >
+                <span>摘要图</span>
+                <span className="mono text-faint">.svg</span>
+              </button>
+            </div>
+          )}
+        </div>
+      )}
     </div>
   )
 }
@@ -2246,31 +2871,122 @@ function saveBlob(name: string, blob: Blob) {
   setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
+/** 从 Markdown 文本中提取第一张管道表格 */
+function parseMarkdownTable(text: string): { columns: string[]; rows: unknown[][] } | null {
+  const lines = text.split('\n')
+  for (let i = 0; i < lines.length - 1; i++) {
+    const head = lines[i].trim()
+    const sep = lines[i + 1].trim()
+    if (!head.startsWith('|') || !sep.startsWith('|')) continue
+    if (!/^\|[\s:|-]+\|/.test(sep) || !sep.includes('-')) continue
+    const splitRow = (line: string) =>
+      line.trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim())
+    const columns = splitRow(head).filter(Boolean)
+    if (!columns.length) continue
+    const rows: string[][] = []
+    for (let k = i + 2; k < lines.length && rows.length < 30; k++) {
+      const l = lines[k].trim()
+      if (!l.startsWith('|')) break
+      const cells = splitRow(l)
+      if (cells.length >= columns.length) rows.push(cells.slice(0, columns.length))
+    }
+    if (rows.length > 0) return { columns, rows }
+  }
+  return null
+}
+
+/** 递归提取本轮执行步骤里的最后一张非空查询结果表格 */
+function lastStepTableOf(steps: Step[] | undefined): { columns: string[]; rows: unknown[][] } | null {
+  if (!steps?.length) return null
+  let found: { columns: string[]; rows: unknown[][] } | null = null
+  const walk = (list: Step[]) => {
+    for (const s of list) {
+      if (s.result) {
+        const t = parseQueryResult(s.result)
+        if (t && t.rows.length > 0) found = { columns: t.columns, rows: t.rows }
+      }
+      if (s.children?.length) walk(s.children)
+    }
+  }
+  walk(steps)
+  return found
+}
+
+function tableFollowUps(table: { columns: string[]; rows: unknown[][] }): string[] {
+  if (!table.rows.length) return []
+  const cat = table.columns.findIndex((_, j) => table.rows.every((r) => r[j] == null || !isNumeric(r[j])))
+  const metric = table.columns.findIndex((c, j) => isMetricColumn(c, table.rows, j))
+  const time = table.columns.findIndex((c) => /date|day|time|month|year|quarter|日期|时间|月|年|季度/i.test(c))
+  const several = table.rows.length >= 2
+  const out: string[] = []
+  if (several && cat >= 0 && table.rows[0][cat] != null) {
+    const val = String(table.rows[0][cat]).trim()
+    if (val) out.push(`只看「${val.slice(0, 16)}」的明细`)
+  }
+  if (time >= 0) out.push('按月拆分查看趋势')
+  if (several && metric >= 0 && cat >= 0) out.push(`按 ${table.columns[metric]} 从高到低排序`)
+  if (out.length < 3 && cat >= 0 && metric >= 0 && !several) {
+    out.push(`对比不同「${table.columns[cat]}」的「${table.columns[metric]}」表现`)
+  }
+  return out.slice(0, 3)
+}
+
 /**
- * 追问：从答案里的表格派生，不调模型。
- *
- * 问数据的下一步往往就是「只看某一个」「换个维度比」，用户以前得自己想好措辞
- * 再打一遍。拿不到表格就不给——凭空编的追问比没有更糟。
+ * 追问：从答案里的表格、Markdown 管道表、本轮查询步骤或报告小标题有依据地派生，最多 3 条。
  */
-function followUpsOf(values: unknown[]): string[] {
+function followUpsOf(values: unknown[], steps?: Step[]): string[] {
+  // 1. 直接为结构化结果集或 JSON 表格字符串
   for (const v of values) {
     const table = typeof v === 'string' ? parseQueryResult(v)
       : v && typeof v === 'object' && Array.isArray((v as any).columns) && Array.isArray((v as any).rows)
-        ? { columns: (v as any).columns as string[], rows: (v as any).rows as unknown[][], truncated: false }
+        ? { columns: (v as any).columns as string[], rows: (v as any).rows as unknown[][] }
         : null
-    if (!table || !table.rows.length) continue
-    const cat = table.columns.findIndex((_, j) => table.rows.every((r) => r[j] == null || !isNumeric(r[j])))
-    // 数值列里认得出是"量"的才拿来排序：编号、代码、分组也是数字，按它排没有意义
-    const metric = table.columns.findIndex((c, j) => isMetricColumn(c, table.rows, j))
-    const time = table.columns.findIndex((c) => /date|day|time|month|日期|时间|月/i.test(c))
-    // 只有一行时「只看某一个」「从高到低排」都是原样再问一遍
-    const several = table.rows.length >= 2
-    const out: string[] = []
-    if (several && cat >= 0 && table.rows[0][cat] != null) out.push(`只看「${String(table.rows[0][cat]).slice(0, 16)}」的明细`)
-    if (time >= 0) out.push('按月拆分查看趋势')
-    if (several && metric >= 0 && cat >= 0) out.push(`按 ${table.columns[metric]} 从高到低排序`)
-    return out.slice(0, 3)
+    if (table && table.rows.length) {
+      const chips = tableFollowUps(table)
+      if (chips.length) return chips
+    }
   }
+
+  // 2. Markdown 文本中内嵌的管道表格
+  for (const v of values) {
+    if (typeof v !== 'string') continue
+    const mdTable = parseMarkdownTable(v)
+    if (mdTable && mdTable.rows.length) {
+      const chips = tableFollowUps(mdTable)
+      if (chips.length) return chips
+    }
+  }
+
+  // 3. 本轮工具调用步骤中的查询结果表格
+  const stepTable = lastStepTableOf(steps)
+  if (stepTable) {
+    const chips = tableFollowUps(stepTable)
+    if (chips.length) return chips
+  }
+
+  // 4. Markdown 报告中的章节小标题或加粗实体词
+  for (const v of values) {
+    if (typeof v !== 'string' || v.trim().length < 24) continue
+    const topics: string[] = []
+    for (const m of v.matchAll(/^#{2,4}\s+([^\n#]{2,18})$/gm)) {
+      const t = m[1].replace(/[*`]/g, '').trim()
+      if (t && !/^(总结|结论|概述|说明|附件|参考)$/.test(t) && !topics.includes(t)) topics.push(t)
+      if (topics.length >= 2) break
+    }
+    if (!topics.length) {
+      for (const m of v.matchAll(/\*\*([^*:\n：]{2,14})\*\*/g)) {
+        const t = m[1].trim()
+        if (t && !/^\d/.test(t) && !topics.includes(t)) topics.push(t)
+        if (topics.length >= 2) break
+      }
+    }
+    if (topics.length) {
+      const out = topics.slice(0, 2).map((t) => `针对「${t}」进一步拆解原因`)
+      out.push('按时间维度查看近期变化趋势')
+      return out.slice(0, 3)
+    }
+  }
+
   return []
 }
 

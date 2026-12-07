@@ -49,7 +49,8 @@ logger = logging.getLogger(__name__)
 METRIC_STATUSES = ("enabled", "draft", "disabled")
 METRIC_SOURCES = ("human", "ai")
 CALC_MODES = ("expression", "sql_template")
-TIME_GRAINS = ("day", "month", "hour", "none")
+TIME_GRAINS = ("day", "week", "month", "quarter", "year", "hour", "none")
+COMPARE_MODES = ("none", "prev_period", "yoy", "pct_of_total")
 ALLOWED_TEMPLATE_SLOTS = frozenset(
     {
         "select_dims",
@@ -847,7 +848,7 @@ def _quote_single_part(part: str, kind: str | None, *, force_quote: bool = False
                 return '"' + val.replace('"', '""') + '"'
             return clean
         return '"' + clean.replace('"', '""') + '"'
-    q = "`" if k in ("mysql", "mariadb") else '"'
+    q = "`" if k in ("mysql", "mariadb", "starrocks", "doris") else '"'
     return f"{q}{clean.replace(q, q + q)}{q}"
 
 
@@ -930,7 +931,7 @@ def _sql_literal(val: Any, dialect: str | None = None) -> str:
     if "\x00" in text:
         raise MetricInvalid("指标过滤值不能包含空字节", field="filters")
     k = (dialect or "").strip().lower()
-    if k in ("mysql", "mariadb"):
+    if k in ("mysql", "mariadb", "starrocks", "doris"):
         escaped = text.replace("\\", "\\\\").replace("'", "''")
     else:
         escaped = text.replace("'", "''")
@@ -961,48 +962,87 @@ def _column_temporal_kind(source: DataSource, table_name: str, column_name: str)
                 return "date"
     if k == "oracle":
         return "datetime"
-    if k in ("postgres", "postgresql", "mysql", "mariadb"):
+    if k in ("postgres", "postgresql", "mysql", "mariadb", "starrocks", "doris"):
         return "date"
     return "text"
 
 
-def _date_expr_for_grain(quoted_col: str, grain: str, kind: str | None, *, temporal_kind: str = "") -> str:
+def _date_bucket_expr(quoted_col: str, grain: str, kind: str | None, *, temporal_kind: str = "") -> str:
+    """按数据库方言生成时间分桶表达式，支持 day / week（周一对齐）/ month / quarter（YYYY-Qn）/ year（YYYY）/ hour。"""
     k = (kind or "").strip().lower()
+    g = (grain or "day").strip().lower()
+
     if k == "oracle":
-        if temporal_kind == "text":
-            if grain == "month":
-                return f"SUBSTR({quoted_col}, 1, 7)"
-            if grain == "hour":
-                return f"SUBSTR({quoted_col}, 1, 13) || ':00'"
-            return f"SUBSTR({quoted_col}, 1, 10)"
-        if grain == "month":
-            return f"TO_CHAR({quoted_col}, 'YYYY-MM')"
-        if grain == "hour":
-            return f"TO_CHAR({quoted_col}, 'YYYY-MM-DD HH24') || ':00'"
-        return f"TO_CHAR({quoted_col}, 'YYYY-MM-DD')"
+        dt_expr = f"TO_DATE(SUBSTR({quoted_col}, 1, 10), 'YYYY-MM-DD')" if temporal_kind == "text" else quoted_col
+        if g == "week":
+            return f"TO_CHAR(TRUNC({dt_expr}, 'IW'), 'YYYY-MM-DD')"
+        if g == "quarter":
+            return f"TO_CHAR({dt_expr}, 'YYYY') || '-Q' || TO_CHAR({dt_expr}, 'Q')"
+        if g == "year":
+            return f"SUBSTR({quoted_col}, 1, 4)" if temporal_kind == "text" else f"TO_CHAR({quoted_col}, 'YYYY')"
+        if g == "month":
+            return f"SUBSTR({quoted_col}, 1, 7)" if temporal_kind == "text" else f"TO_CHAR({quoted_col}, 'YYYY-MM')"
+        if g == "hour":
+            return (
+                f"SUBSTR({quoted_col}, 1, 13) || ':00'"
+                if temporal_kind == "text"
+                else f"TO_CHAR({quoted_col}, 'YYYY-MM-DD HH24') || ':00'"
+            )
+        return f"SUBSTR({quoted_col}, 1, 10)" if temporal_kind == "text" else f"TO_CHAR({quoted_col}, 'YYYY-MM-DD')"
+
     if k in ("postgres", "postgresql"):
-        if temporal_kind == "text":
-            if grain == "month":
-                return f"SUBSTR({quoted_col}, 1, 7)"
-            if grain == "hour":
-                return f"SUBSTR({quoted_col}, 1, 13) || ':00'"
-            return f"SUBSTR({quoted_col}, 1, 10)"
-        if grain == "month":
-            return f"TO_CHAR({quoted_col}, 'YYYY-MM')"
-        if grain == "hour":
-            return f"TO_CHAR({quoted_col}, 'YYYY-MM-DD HH24') || ':00'"
-        return f"CAST({quoted_col} AS DATE)"
-    if k in ("mysql", "mariadb"):
-        if grain == "month":
+        ts_expr = f"CAST({quoted_col} AS TIMESTAMP)" if temporal_kind == "text" else quoted_col
+        if g == "week":
+            return f"TO_CHAR(DATE_TRUNC('week', {ts_expr}), 'YYYY-MM-DD')"
+        if g == "quarter":
+            return f"TO_CHAR({ts_expr}, 'YYYY') || '-Q' || TO_CHAR({ts_expr}, 'Q')"
+        if g == "year":
+            return f"SUBSTR({quoted_col}, 1, 4)" if temporal_kind == "text" else f"TO_CHAR({quoted_col}, 'YYYY')"
+        if g == "month":
+            return f"SUBSTR({quoted_col}, 1, 7)" if temporal_kind == "text" else f"TO_CHAR({quoted_col}, 'YYYY-MM')"
+        if g == "hour":
+            return (
+                f"SUBSTR({quoted_col}, 1, 13) || ':00'"
+                if temporal_kind == "text"
+                else f"TO_CHAR({quoted_col}, 'YYYY-MM-DD HH24') || ':00'"
+            )
+        return f"SUBSTR({quoted_col}, 1, 10)" if temporal_kind == "text" else f"CAST({quoted_col} AS DATE)"
+
+    if k in ("mysql", "mariadb", "starrocks", "doris"):
+        if g == "week":
+            if k in ("starrocks", "doris"):
+                return f"DATE_FORMAT(DATE_TRUNC('week', {quoted_col}), '%Y-%m-%d')"
+            return f"DATE_FORMAT(DATE_SUB(DATE({quoted_col}), INTERVAL WEEKDAY({quoted_col}) DAY), '%Y-%m-%d')"
+        if g == "quarter":
+            return f"CONCAT(YEAR({quoted_col}), '-Q', QUARTER({quoted_col}))"
+        if g == "year":
+            return f"DATE_FORMAT({quoted_col}, '%Y')"
+        if g == "month":
             return f"DATE_FORMAT({quoted_col}, '%Y-%m')"
-        if grain == "hour":
+        if g == "hour":
             return f"DATE_FORMAT({quoted_col}, '%Y-%m-%d %H:00')"
         return f"DATE({quoted_col})"
-    if grain == "month":
+
+    # SQLite 及其他轻量方言回退
+    day_str = f"SUBSTR(CAST({quoted_col} AS TEXT), 1, 10)"
+    if g == "week":
+        return f"DATE({day_str}, '-' || ((CAST(STRFTIME('%w', {day_str}) AS INTEGER) + 6) % 7) || ' days')"
+    if g == "quarter":
+        return (
+            f"SUBSTR(CAST({quoted_col} AS TEXT), 1, 4) || '-Q' || "
+            f"CAST(((CAST(SUBSTR(CAST({quoted_col} AS TEXT), 6, 2) AS INTEGER) - 1) / 3 + 1) AS TEXT)"
+        )
+    if g == "year":
+        return f"SUBSTR(CAST({quoted_col} AS TEXT), 1, 4)"
+    if g == "month":
         return f"SUBSTR(CAST({quoted_col} AS TEXT), 1, 7)"
-    if grain == "hour":
+    if g == "hour":
         return f"SUBSTR(CAST({quoted_col} AS TEXT), 1, 13) || ':00'"
-    return f"SUBSTR(CAST({quoted_col} AS TEXT), 1, 10)"
+    return day_str
+
+
+def _date_expr_for_grain(quoted_col: str, grain: str, kind: str | None, *, temporal_kind: str = "") -> str:
+    return _date_bucket_expr(quoted_col, grain, kind, temporal_kind=temporal_kind)
 
 
 def _format_date_bound_sql(bound: str, *, kind: str | None, temporal_kind: str) -> str:
@@ -1137,6 +1177,121 @@ def _apply_row_limit(sql: str, limit: int, kind: str | None, *, force_if_missing
     return f"{clean} LIMIT {safe_n}"
 
 
+def _strip_trailing_top_level_order_by(sql: str) -> str:
+    """剥离顶层末尾 ORDER BY 子句，便于外层 CTE 统一控制排序并兼容各数据库方言。"""
+    stripped = sql.strip()
+    n = len(stripped)
+    i = 0
+    depth = 0
+    last_order_pos: int | None = None
+    while i < n:
+        ch = stripped[i]
+        if ch == "'":
+            i += 1
+            while i < n:
+                if stripped[i] == "'":
+                    if i + 1 < n and stripped[i + 1] == "'":
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch in ('"', "`"):
+            q = ch
+            i += 1
+            while i < n:
+                if stripped[i] == q:
+                    if i + 1 < n and stripped[i + 1] == q:
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "(":
+            depth += 1
+            i += 1
+            continue
+        if ch == ")":
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        if depth == 0 and (i == 0 or not (stripped[i - 1].isalnum() or stripped[i - 1] == "_")):
+            m_ord = re.match(r"ORDER\s+BY\b", stripped[i:], re.IGNORECASE)
+            if m_ord:
+                last_order_pos = i
+                i += m_ord.end()
+                continue
+        i += 1
+    if last_order_pos is not None:
+        return stripped[:last_order_pos].rstrip()
+    return stripped
+
+
+_YOY_LAG_BY_GRAIN: dict[str, int] = {
+    "year": 1,
+    "quarter": 4,
+    "month": 12,
+    "week": 52,
+    "day": 365,
+    "hour": 8760,
+}
+
+
+def _wrap_compare_mode_sql(
+    base_sql: str,
+    *,
+    compare_mode: str,
+    metric_col_alias: str,
+    time_col_alias: str,
+    dim_col_aliases: Sequence[str],
+    grain: str,
+    kind: str | None,
+    desc_clause: str,
+    safe_limit: int,
+    has_groups: bool,
+) -> str:
+    with_prefix, main_select = _split_top_level_with_clause(base_sql)
+    clean_main = _TRAILING_LIMIT_RE.sub("", main_select).strip()
+    clean_main = _strip_trailing_top_level_order_by(clean_main)
+    cte_header = f"{with_prefix}, base AS ({clean_main})" if with_prefix else f"WITH base AS ({clean_main})"
+    metric_ref = f"base.{metric_col_alias}"
+
+    if compare_mode == "pct_of_total":
+        pct_alias = _quote_ident("pct_of_total", kind, is_alias=True)
+        outer = (
+            f"{cte_header} "
+            f"SELECT base.*, ROUND(100.0 * {metric_ref} / NULLIF(SUM({metric_ref}) OVER (), 0), 2) AS {pct_alias} "
+            f"FROM base"
+        )
+        if time_col_alias:
+            outer += f" ORDER BY base.{time_col_alias} ASC"
+        elif dim_col_aliases:
+            outer += f" ORDER BY {metric_ref} {desc_clause}"
+        return _apply_row_limit(outer, safe_limit, kind, force_if_missing=has_groups)
+
+    lag_offset = 1 if compare_mode == "prev_period" else _YOY_LAG_BY_GRAIN.get(grain, 12)
+    part_clause = (
+        f"PARTITION BY {', '.join(f'base.{a}' for a in dim_col_aliases)} "
+        if dim_col_aliases
+        else ""
+    )
+    win = f"OVER ({part_clause}ORDER BY base.{time_col_alias} ASC)"
+    prev_expr = f"LAG({metric_ref}, {lag_offset}) {win}"
+    prev_alias = _quote_ident("prev_value", kind, is_alias=True)
+    chg_alias = _quote_ident("change_pct", kind, is_alias=True)
+    outer = (
+        f"{cte_header} "
+        f"SELECT base.*, {prev_expr} AS {prev_alias}, "
+        f"ROUND(100.0 * ({metric_ref} - {prev_expr}) / NULLIF({prev_expr}, 0), 2) AS {chg_alias} "
+        f"FROM base"
+    )
+    order_cols = [f"base.{time_col_alias} ASC", *(f"base.{a} ASC" for a in dim_col_aliases)]
+    outer += f" ORDER BY {', '.join(order_cols)}"
+    return _apply_row_limit(outer, safe_limit, kind, force_if_missing=has_groups)
+
+
 def compile_metric_sql(
     metric: Mapping[str, Any] | SemanticMetric,
     *,
@@ -1148,6 +1303,7 @@ def compile_metric_sql(
     time_grain: str | None = None,
     group_by: Sequence[str] | None = None,
     filters: Mapping[str, Any] | None = None,
+    compare_mode: str = "none",
     limit: int = 200,
 ) -> tuple[str, list[dict[str, Any]]]:
     """把语义指标卡片（单表表达式或多表参数化 SQL 模板）与动态查询条件编译为单条确定性只读 SELECT 语句。
@@ -1210,7 +1366,15 @@ def compile_metric_sql(
     if grain not in TIME_GRAINS or grain == "none":
         grain = "day"
 
+    cmp_mode = str(compare_mode or "none").strip().lower()
+    if cmp_mode not in COMPARE_MODES:
+        allowed_modes = "、".join(COMPARE_MODES)
+        raise MetricInvalid(f"对比计算模式（compare_mode={compare_mode}）无效，仅支持：{allowed_modes}", field="compare_mode")
+    if cmp_mode in ("prev_period", "yoy") and not group_by_date:
+        raise MetricInvalid("环比或同比计算需要开启按时间分组（group_by_date=true）", field="compare_mode")
+
     date_temporal_kind = _column_temporal_kind(source, table_name, date_col) if date_col else "text"
+    time_col_alias = ""
 
     if group_by_date:
         if not date_col:
@@ -1219,14 +1383,19 @@ def compile_metric_sql(
         # 当粒度是 day 且列本身是不含时分秒的纯 DATE 类型（非 Oracle DATE / 非 TIMESTAMP）时直接按原列分组
         if grain == "day" and date_temporal_kind == "date":
             bare_date_lower = date_col.rsplit(".", 1)[-1].lower()
-            date_alias = _quote_ident("stat_date" if bare_date_lower != "stat_date" else date_col.rsplit(".", 1)[-1], kind, is_alias=True)
-            dim_selects.append(f"{q_date} AS {date_alias}" if bare_date_lower != "stat_date" else q_date)
+            time_col_alias = _quote_ident(
+                "stat_date" if bare_date_lower != "stat_date" else date_col.rsplit(".", 1)[-1],
+                kind,
+                is_alias=True,
+            )
+            dim_selects.append(f"{q_date} AS {time_col_alias}" if bare_date_lower != "stat_date" else q_date)
             group_exprs.append(q_date)
             order_parts.append("1 ASC")
             tpl_order_parts.append(f"{q_date} ASC")
         else:
             d_expr = _date_expr_for_grain(q_date, grain, kind, temporal_kind=date_temporal_kind)
-            dim_selects.append(f"{d_expr} AS {_quote_ident('period', kind, is_alias=True)}")
+            time_col_alias = _quote_ident("period", kind, is_alias=True)
+            dim_selects.append(f"{d_expr} AS {time_col_alias}")
             group_exprs.append(d_expr)
             order_parts.append("1 ASC")
             tpl_order_parts.append(f"{d_expr} ASC")
@@ -1243,14 +1412,22 @@ def compile_metric_sql(
         if matched_dim not in selected_dims:
             selected_dims.append(matched_dim)
 
+    dim_col_aliases: list[str] = []
     for d in selected_dims:
         raw_d_col = str(d["column"])
         q_col = _format_col_ref(source, table_name, raw_d_col)
         d_key = str(d["key"])
-        if raw_d_col.lower() == d_key.lower():
+        bare_d_col = raw_d_col.rsplit(".", 1)[-1]
+        if bare_d_col.lower() == d_key.lower() and "." not in raw_d_col:
             dim_selects.append(q_col)
+            dim_col_aliases.append(_quote_ident(bare_d_col, kind, is_alias=True))
+        elif raw_d_col.lower() == d_key.lower():
+            dim_selects.append(q_col)
+            dim_col_aliases.append(_quote_ident(bare_d_col, kind, is_alias=True))
         else:
-            dim_selects.append(f"{q_col} AS {_quote_ident(d_key, kind, is_alias=True)}")
+            d_alias = _quote_ident(d_key, kind, is_alias=True)
+            dim_selects.append(f"{q_col} AS {d_alias}")
+            dim_col_aliases.append(d_alias)
         group_exprs.append(q_col)
 
     where_parts: list[str] = []
@@ -1351,6 +1528,22 @@ def compile_metric_sql(
                     order_parts.append(f"{len(select_parts)} {desc_clause}")
             if order_parts:
                 sql += " ORDER BY " + ", ".join(order_parts)
+            if cmp_mode != "none":
+                return (
+                    _wrap_compare_mode_sql(
+                        sql,
+                        compare_mode=cmp_mode,
+                        metric_col_alias=metric_col_alias,
+                        time_col_alias=time_col_alias,
+                        dim_col_aliases=dim_col_aliases,
+                        grain=grain,
+                        kind=kind,
+                        desc_clause=desc_clause,
+                        safe_limit=safe_limit,
+                        has_groups=bool(group_exprs),
+                    ),
+                    alignments,
+                )
             sql = _apply_row_limit(sql, safe_limit, kind, force_if_missing=bool(group_exprs))
             return sql, alignments
 
@@ -1374,7 +1567,7 @@ def compile_metric_sql(
         order_by_repl = f"ORDER BY {', '.join(tpl_order_parts)}" if tpl_order_parts else ""
         date_from_repl = _sql_literal(d_from, dialect=kind) if d_from else "NULL"
         date_to_repl = _sql_literal(d_to, dialect=kind) if d_to else "NULL"
-        limit_repl = str(safe_limit)
+        limit_repl = str(100000 if cmp_mode != "none" else safe_limit)
 
         compiled = _SELECT_DIMS_SLOT_RE.sub(lambda _: select_dims_repl, sql_template)
         compiled = _WHERE_SLOT_RE.sub(lambda _: where_repl, compiled)
@@ -1386,6 +1579,22 @@ def compile_metric_sql(
         compiled = _PERIOD_DAYS_SLOT_RE.sub(lambda _: period_days_sql, compiled)
         compiled = _LIMIT_SLOT_RE.sub(lambda _: limit_repl, compiled)
         compiled = re.sub(r"[ \t]+\n", "\n", compiled).strip()
+        if cmp_mode != "none":
+            return (
+                _wrap_compare_mode_sql(
+                    compiled,
+                    compare_mode=cmp_mode,
+                    metric_col_alias=metric_col_alias,
+                    time_col_alias=time_col_alias,
+                    dim_col_aliases=dim_col_aliases,
+                    grain=grain,
+                    kind=kind,
+                    desc_clause=desc_clause,
+                    safe_limit=safe_limit,
+                    has_groups=bool(group_exprs),
+                ),
+                alignments,
+            )
         compiled = _apply_row_limit(
             compiled,
             safe_limit,
@@ -1404,6 +1613,22 @@ def compile_metric_sql(
             order_parts.append(f"{len(select_parts)} {desc_clause}")
     if order_parts:
         sql += " ORDER BY " + ", ".join(order_parts)
+    if cmp_mode != "none":
+        return (
+            _wrap_compare_mode_sql(
+                sql,
+                compare_mode=cmp_mode,
+                metric_col_alias=metric_col_alias,
+                time_col_alias=time_col_alias,
+                dim_col_aliases=dim_col_aliases,
+                grain=grain,
+                kind=kind,
+                desc_clause=desc_clause,
+                safe_limit=safe_limit,
+                has_groups=bool(group_exprs),
+            ),
+            alignments,
+        )
     sql = _apply_row_limit(sql, safe_limit, kind, force_if_missing=bool(group_exprs))
     return sql, alignments
 
@@ -1460,6 +1685,7 @@ async def preview_metric(
     time_grain: str | None = None,
     group_by: Sequence[str] | None = None,
     filters: Mapping[str, Any] | None = None,
+    compare_mode: str = "none",
     limit: int = 50,
 ) -> dict[str, Any]:
     """在线试算一条已保存或未保存草稿状态的指标定义（搭建者工作台预览用）。"""
@@ -1483,6 +1709,7 @@ async def preview_metric(
         time_grain=time_grain,
         group_by=group_by,
         filters=filters,
+        compare_mode=compare_mode,
         limit=limit,
     )
     started = time.perf_counter()

@@ -4,8 +4,8 @@
  * 数都是服务端渲染好的字（render_metric / render_cell），这里不格式化、不合计、不算差值（叙述层无算术）：表格只排序，
  * 图表只把已有的列画出来。点数字打开出处；没有出处的数照实标「无证据」。
  */
-import { useEffect, useMemo, useState } from 'react'
-import { ArrowDown, ArrowUp, RefreshCw, ShieldCheck } from 'lucide-react'
+import { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
+import { ArrowDown, ArrowUp, Filter, RefreshCw, ShieldCheck, X } from 'lucide-react'
 import clsx from 'clsx'
 import { api } from '../../api/client'
 import { FileLink } from '../../components/FileInput'
@@ -21,6 +21,113 @@ import { Stamp } from '../Stamp'
 import { Plot, type PlotSeries } from '../Plot'
 import { blockState, evidenceOf, sourceOf, str, useView, type NodeProps } from '../context'
 import { useViewParams } from './input'
+
+/** 页面级轻量跨图点击筛选状态（按 appId + pageId 隔离） */
+interface CrossFilter {
+  column: string
+  value: string
+  sourceTitle: string
+}
+
+const CHART_ROW_CAP = 366
+const crossFilters = new Map<string, CrossFilter | null>()
+const crossListeners = new Set<() => void>()
+
+function emitCrossFilter() {
+  for (const fn of crossListeners) fn()
+}
+
+function subscribeCrossFilter(cb: () => void) {
+  crossListeners.add(cb)
+  return () => { crossListeners.delete(cb) }
+}
+
+function usePageCrossFilter(pageKey: string): CrossFilter | null {
+  return useSyncExternalStore(
+    subscribeCrossFilter,
+    () => crossFilters.get(pageKey) ?? null,
+    () => null,
+  )
+}
+
+function togglePageCrossFilter(pageKey: string, next: CrossFilter | null) {
+  const cur = crossFilters.get(pageKey) ?? null
+  if (!next || (cur && cur.column === next.column && cur.value === next.value)) {
+    crossFilters.set(pageKey, null)
+  } else {
+    crossFilters.set(pageKey, next)
+  }
+  emitCrossFilter()
+}
+
+function parseDeltaBadge(raw: unknown, labelRaw?: unknown): {
+  text: string
+  tone: 'up' | 'down' | 'flat'
+  prefix: string
+} | null {
+  if (raw == null || raw === '') return null
+  const prefix = typeof labelRaw === 'string' && labelRaw.trim() ? labelRaw.trim() : ''
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const tone: 'up' | 'down' | 'flat' = raw > 0 ? 'up' : raw < 0 ? 'down' : 'flat'
+    const pct = Math.abs(raw) <= 1 && raw !== 0 ? `${(raw * 100).toFixed(1)}%` : `${raw > 0 ? '+' : ''}${Number(raw.toFixed(2))}%`
+    const signed = raw > 0 && !pct.startsWith('+') ? `+${pct}` : pct
+    return { text: signed, tone, prefix }
+  }
+  if (typeof raw === 'string') {
+    const s = raw.trim()
+    if (!s) return null
+    const tone: 'up' | 'down' | 'flat' = /^[+↑]|增长|上升/.test(s)
+      ? 'up'
+      : /^[-−↓]|下降|减少/.test(s)
+        ? 'down'
+        : (() => {
+            const num = Number(s.replace(/[%+,，\s]/g, ''))
+            if (!Number.isFinite(num) || num === 0) return 'flat'
+            return num > 0 ? 'up' : 'down'
+          })()
+    return { text: s, tone, prefix }
+  }
+  return null
+}
+
+function parseSparkline(raw: unknown): number[] {
+  if (!Array.isArray(raw)) return []
+  return raw
+    .map((x) => (typeof x === 'number' ? x : typeof x === 'string' ? Number(x.trim()) : NaN))
+    .filter((n) => Number.isFinite(n))
+}
+
+function SparklineMini({ values }: { values: number[] }) {
+  if (values.length < 2) return null
+  const w = 88
+  const h = 26
+  const pad = 2
+  const lo = Math.min(...values)
+  const hi = Math.max(...values)
+  const span = hi - lo || 1
+  const pts = values.map((v, i) => {
+    const x = pad + (i / (values.length - 1)) * (w - pad * 2)
+    const y = pad + (1 - (v - lo) / span) * (h - pad * 2)
+    return `${x.toFixed(1)},${y.toFixed(1)}`
+  })
+  const firstX = pad.toFixed(1)
+  const lastX = (w - pad).toFixed(1)
+  const baseY = (h - pad).toFixed(1)
+  const area = `M${firstX},${baseY} L${pts.join(' L')} L${lastX},${baseY} Z`
+  return (
+    <svg width={w} height={h} viewBox={`0 0 ${w} ${h}`} className="shrink-0 overflow-visible" aria-hidden>
+      <path d={area} fill="var(--accent-soft)" opacity={0.65} />
+      <polyline
+        points={pts.join(' ')}
+        fill="none"
+        stroke="var(--viz-1)"
+        strokeWidth={1.75}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  )
+}
 
 /** 这一块没有数据时说为什么：还没有可读的运行、正在生成、过期、出错。服务端给了原话就用原话 */
 export function BlockState({ state, message }: { state: string; message?: string }) {
@@ -106,15 +213,74 @@ export function MetricBlock({ node }: NodeProps) {
   // 单位，不再在下面另写一行；口径卡没写单位（data.unit 是空串）、绑定单元格（字不带单位，render_cell）的，写搭建者在
   // 属性里填的单位
   const unit = str(data.unit) ? '' : str(node.props.unit)
+
+  const deltaRaw = data.delta ?? data.change_pct ?? data.yoy ?? data.mom ?? node.props.delta ?? node.props.change_pct
+  const deltaLabel = data.delta_label ?? node.props.delta_label ?? (data.yoy != null ? '同比' : data.mom != null ? '环比' : '')
+  const delta = useMemo(() => parseDeltaBadge(deltaRaw, deltaLabel), [deltaRaw, deltaLabel])
+  const sparkline = useMemo(() => parseSparkline(data.sparkline ?? node.props.sparkline), [data.sparkline, node.props.sparkline])
+
+  const progressPct = useMemo(() => {
+    const explicit = asNumber(data.progress ?? node.props.progress)
+    if (explicit != null) {
+      const pct = explicit > 0 && explicit <= 1 ? explicit * 100 : explicit
+      return Math.max(0, Math.min(100, pct))
+    }
+    const targetVal = asNumber(data.target ?? node.props.target)
+    const curVal = asNumber(data.value ?? text.replace(/[^0-9.-]/g, ''))
+    if (targetVal != null && targetVal > 0 && curVal != null) {
+      return Math.max(0, Math.min(100, (curVal / targetVal) * 100))
+    }
+    return null
+  }, [data.progress, node.props.progress, data.target, node.props.target, data.value, text])
+
   return (
     <div className="rounded-lg border bg-panel p-3" data-component="metric" data-metric-state={str(data.state) || 'ok'}>
-      <div className="text-2xs text-faint">{label}</div>
-      <div className="mt-1 text-2xl font-semibold leading-tight text-fg">
-        {state ? <BlockState {...state} />
-          : data.state === 'masked' ? <span className="text-sm font-normal italic text-faint">{text || VIEW_TEXT.masked}</span>
-          : <Num text={text || '—'} evidence={evidenceOf(data.evidence)} label={label} />}
+      <div className="flex items-center justify-between gap-2">
+        <div className="min-w-0 truncate text-2xs text-faint">{label}</div>
+        {delta && !state && data.state !== 'masked' && (
+          <span
+            className="tnum inline-flex shrink-0 items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[10px] font-medium"
+            style={
+              delta.tone === 'up'
+                ? { background: 'var(--st-done-soft)', color: 'var(--st-done)' }
+                : delta.tone === 'down'
+                  ? { background: 'var(--st-failed-soft)', color: 'var(--st-failed)' }
+                  : { background: 'var(--bg-hover)', color: 'var(--text-dim)' }
+            }
+            data-metric-delta={delta.tone}
+          >
+            {delta.prefix && <span>{delta.prefix}</span>}
+            <span aria-hidden>{delta.tone === 'up' ? '↑' : delta.tone === 'down' ? '↓' : '→'}</span>
+            <span>{delta.text}</span>
+          </span>
+        )}
+      </div>
+      <div className="mt-1 flex items-end justify-between gap-2">
+        <div className="min-w-0 text-2xl font-semibold leading-tight text-fg">
+          {state ? <BlockState {...state} />
+            : data.state === 'masked' ? <span className="text-sm font-normal italic text-faint">{text || VIEW_TEXT.masked}</span>
+            : <Num text={text || '—'} evidence={evidenceOf(data.evidence)} label={label} />}
+        </div>
+        {sparkline.length >= 2 && !state && data.state !== 'masked' && <SparklineMini values={sparkline} />}
       </div>
       {unit && <div className="mt-1 text-2xs text-dim">{unit}</div>}
+      {progressPct != null && !state && data.state !== 'masked' && (
+        <div className="mt-2 space-y-1" data-metric-progress={Math.round(progressPct)}>
+          <div className="flex items-center justify-between text-[10px] text-faint">
+            <span>目标达成</span>
+            <span className="tnum font-medium text-dim">{Math.round(progressPct)}%</span>
+          </div>
+          <div className="h-1.5 overflow-hidden rounded-full bg-hover">
+            <div
+              className="h-full rounded-full transition-all"
+              style={{
+                width: `${progressPct}%`,
+                background: progressPct >= 100 ? 'var(--st-done)' : 'var(--accent)',
+              }}
+            />
+          </div>
+        </div>
+      )}
     </div>
   )
 }
@@ -196,7 +362,9 @@ const rowsOf = (data: Record<string, any>): unknown[][] =>
 
 /** 表格：只排序，不出合计行（叙述层无算术）。样式同运行成果里的查询结果表；「查看出处」打开整份查询快照 */
 export function TableBlock({ node }: NodeProps) {
-  const { openEvidence } = useView()
+  const { openEvidence, appId, model } = useView()
+  const pageKey = `${appId}:${model.page.id}`
+  const pageFilter = usePageCrossFilter(pageKey)
   const data = node.data ?? {}
   const state = blockState(node)
   const title = str(node.props.title)
@@ -205,9 +373,22 @@ export function TableBlock({ node }: NodeProps) {
   const masked = new Set<string>(Array.isArray(data.masked) ? data.masked.map(str) : [])
   // 服务端已按 props.sort 排过；这里只管人点表头换的排序
   const [sort, setSort] = useState<{ col: number; desc: boolean } | null>(null)
+
+  const filterColIdx = useMemo(() => {
+    if (!pageFilter || !columns.length) return -1
+    const exact = columns.indexOf(pageFilter.column)
+    if (exact >= 0) return exact
+    return columns.findIndex((_, j) => all.some((r) => cellText(r[j]) === pageFilter.value))
+  }, [pageFilter, columns, all])
+
+  const filteredAll = useMemo(() => {
+    if (!pageFilter || filterColIdx < 0) return all
+    return all.filter((r) => cellText(r[filterColIdx]) === pageFilter.value)
+  }, [all, pageFilter, filterColIdx])
+
   const rows = useMemo(() => {
-    if (!sort) return all
-    return [...all].sort((a, b) => {
+    if (!sort) return filteredAll
+    return [...filteredAll].sort((a, b) => {
       const x = a[sort.col]
       const y = b[sort.col]
       const nx = asNumber(x)
@@ -215,14 +396,38 @@ export function TableBlock({ node }: NodeProps) {
       const c = nx != null && ny != null ? nx - ny : cellText(x).localeCompare(cellText(y), 'zh-CN')
       return sort.desc ? -c : c
     })
-  }, [all, sort])
+  }, [filteredAll, sort])
   const total = typeof data.total_rows === 'number' ? data.total_rows : all.length
   const evidence = evidenceOf(data.evidence)
   const numeric = columns.map((_, j) => rows.some((r) => asNumber(r[j]) != null) && !masked.has(columns[j]))
 
   return (
     <div className="rounded-lg border bg-panel" data-component="table">
-      {title && <div className="border-b px-3 py-2 text-xs font-medium">{title}</div>}
+      {(title || (pageFilter && filterColIdx >= 0)) && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2">
+          {title ? <div className="text-xs font-medium">{title}</div> : <span />}
+          {pageFilter && filterColIdx >= 0 && (
+            <span
+              className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-2xs font-medium"
+              style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+              data-cross-filter-pill=""
+            >
+              <Filter size={10} aria-hidden />
+              <span>联动筛选：{columns[filterColIdx]} = {pageFilter.value}</span>
+              <button
+                type="button"
+                onClick={() => togglePageCrossFilter(pageKey, null)}
+                aria-label="清除联动筛选"
+                title="清除联动筛选"
+                className="ml-0.5 rounded-full p-0.5 hover:bg-hover"
+                data-cross-filter-clear=""
+              >
+                <X size={10} aria-hidden />
+              </button>
+            </span>
+          )}
+        </div>
+      )}
       {state || !columns.length ? <div className="px-3 py-2"><BlockState {...(state ?? { state: 'empty' })} /></div> : (
         <>
           <div className="max-h-[480px] overflow-auto">
@@ -279,6 +484,9 @@ export function TableBlock({ node }: NodeProps) {
 
 /** 图表：按表格的列画折线或柱状，不聚合。x 是一列，y 最多四列；遮罩的列不画 */
 export function ChartBlock({ node }: NodeProps) {
+  const { appId, model } = useView()
+  const pageKey = `${appId}:${model.page.id}`
+  const pageFilter = usePageCrossFilter(pageKey)
   const data = node.data ?? {}
   const state = blockState(node)
   const title = str(node.props.title) || node.id
@@ -289,20 +497,48 @@ export function ChartBlock({ node }: NodeProps) {
   const ys: string[] = (Array.isArray(node.props.y) ? node.props.y.map(str) : columns.slice(1, 2))
     .filter((c: string) => columns.includes(c) && c !== x && !masked.has(c)).slice(0, 4)
   const xi = columns.indexOf(x)
-  const shown = rows.slice(0, 60)
+  const shown = rows.slice(0, CHART_ROW_CAP)
+  const categories = useMemo(() => shown.map((r) => cellText(r[xi])), [shown, xi])
+  const activeCat = pageFilter && pageFilter.column === x ? pageFilter.value : null
+
   return (
     <div className="rounded-lg border bg-panel p-3" data-component="chart">
-      <div className="mb-1.5 text-xs font-medium">{title}</div>
+      <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+        <div className="text-xs font-medium">{title}</div>
+        {activeCat && (
+          <button
+            type="button"
+            onClick={() => togglePageCrossFilter(pageKey, null)}
+            className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-2xs font-medium"
+            style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+            title="点击清除跨组件联动筛选"
+            data-chart-filter-clear=""
+          >
+            <span>已选：{activeCat}</span>
+            <X size={10} aria-hidden />
+          </button>
+        )}
+      </div>
       {state ? <BlockState {...state} />
         : xi >= 0 && ys.length && shown.length
           ? (
             <>
-              <Plot kind={node.props.chart === 'line' ? 'line' : 'bar'} label={title}
-                    categories={shown.map((r) => cellText(r[xi]))}
-                    series={ys.map((c) => {
-                      const at = columns.indexOf(c)
-                      return { name: c, values: shown.map((r) => asNumber(r[at])), texts: shown.map((r) => cellText(r[at])) }
-                    })} />
+              <Plot
+                kind={node.props.chart === 'line' ? 'line' : 'bar'}
+                label={title}
+                categories={categories}
+                activeCategory={activeCat}
+                pickHint="点击按此分类联动筛选同页表格"
+                onPick={(_s, idx) => {
+                  const picked = categories[idx]
+                  if (!picked) return
+                  togglePageCrossFilter(pageKey, { column: x, value: picked, sourceTitle: title })
+                }}
+                series={ys.map((c) => {
+                  const at = columns.indexOf(c)
+                  return { name: c, values: shown.map((r) => asNumber(r[at])), texts: shown.map((r) => cellText(r[at])) }
+                })}
+              />
               {rows.length > shown.length && <div className="mt-1 text-2xs text-faint">{VIEW_TEXT.rowsOf(shown.length, rows.length)}</div>}
             </>
           )

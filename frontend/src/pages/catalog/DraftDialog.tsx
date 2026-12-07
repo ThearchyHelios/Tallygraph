@@ -115,9 +115,9 @@ export function DraftDialog({
   const current = scopes.find((s) => s.key === scope) ?? scopes[0]
   const tables = current.tables
   const tooMany = tables.length > DRAFT_MAX_TABLES
-  /** 打开时给的范围里有可起草的表：勾上用模型、焦点放进起草要求（打开它就是为了先补起草要求）；一张都没有就都不做 */
+  /** 打开时给的范围里有可起草的表：勾上用模型、焦点放进起草要求（打开它就是为了先补起草要求）；未指定预设范围时默认开启用模型起草 */
   const presetLive = !!initialPreset && initialPreset.tables.some((t) => liveSet.has(t))
-  const [useModel, setUseModel] = useState(presetLive)
+  const [useModel, setUseModel] = useState(() => (!initialPreset ? true : presetLive))
   /** 回到设置以后把焦点放进起草要求（预先选好范围的两种入口都是为了先补起草要求） */
   const [focusGuidance, setFocusGuidance] = useState(presetLive)
   const [guidanceText, setGuidanceText] = useState(guidance)

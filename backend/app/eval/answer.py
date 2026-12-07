@@ -33,7 +33,7 @@ from __future__ import annotations
 
 import copy
 import logging
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -49,8 +49,55 @@ REVIEW_PAGE_WAIT_S = 25.0
 #: 运行停在审批上：评测不代批
 APPROVAL_REASON = "运行停在审批上（危险工具、人工节点）：评测不代批，已取消这次运行"
 #: 每一步在做什么（EvalResult.current）
-PHASE_TEXT = {"gold": "正在算期望", "build": "正在建图", "run": "运行中", "review": "正在复核", "score": "正在评分",
-              "gold_after": "作答后复算期望", "judge": "正在请裁判判断"}
+PHASE_TEXT = {"gold": "正在算期望", "ground": "正在语义预命中", "build": "正在建图", "run": "运行中", "review": "正在复核",
+              "score": "正在评分", "gold_after": "作答后复算期望", "judge": "正在请裁判判断"}
+
+
+def format_eval_history(raw_history: Any) -> str:
+    """将评测题目中的可选多轮上下文（`history`）格式化为标准前序问答文本。"""
+    if not raw_history:
+        return ""
+    if isinstance(raw_history, str):
+        return raw_history.strip()
+    if not isinstance(raw_history, Sequence):
+        return ""
+
+    blocks: list[str] = []
+    pending_q: str | None = None
+    for item in raw_history:
+        if isinstance(item, str) and item.strip():
+            blocks.append(item.strip())
+            continue
+        if not isinstance(item, Mapping):
+            continue
+        if "question" in item or "answer" in item:
+            q = str(item.get("question") or "").strip()
+            a = str(item.get("answer") or "").strip()
+            parts = []
+            if q:
+                parts.append(f"问：{q}")
+            if a:
+                parts.append(f"答：{a}")
+            if parts:
+                blocks.append("\n".join(parts))
+            continue
+        role = str(item.get("role") or "").strip().lower()
+        content = str(item.get("content") or "").strip()
+        if not content:
+            continue
+        if role in ("user", "human"):
+            if pending_q is not None:
+                blocks.append(f"问：{pending_q}")
+            pending_q = content
+        elif role in ("assistant", "ai"):
+            if pending_q is not None:
+                blocks.append(f"问：{pending_q}\n答：{content}")
+                pending_q = None
+            else:
+                blocks.append(f"答：{content}")
+    if pending_q is not None:
+        blocks.append(f"问：{pending_q}")
+    return "\n\n".join(blocks)
 
 
 @dataclass
@@ -76,6 +123,12 @@ class TurnContext:
     analysis_tools: bool = True
     #: 变体：本体穿透开不开（variants.ontology_tools）。关的那一臂建图时助手看不到本体工具与邻居提示
     ontology_tools: bool = True
+    #: 可选问数模式覆盖：fast 走 DirectChatDriver 快速直查，缺省或 deep 走原有深度分析流程
+    depth: str | None = None
+    #: 可选多轮对话前序上文（来自题目的 history 字段）
+    history: Sequence[Any] | str | None = None
+    #: 可选完整题目字典（支持直接从 case fields 提取 history / depth）
+    case: Mapping[str, Any] | None = None
 
 
 async def writer_usage(run_ids: list[str]) -> dict[str, Any]:
@@ -156,17 +209,107 @@ async def stop_run(run_id: str | None, actor: str | None = None) -> None:
         logger.exception("评测：取消运行 %s 时出错", run_id)
 
 
+class _EvalDirectExecution:
+    """供评测无头驱动复用 `DirectChatDriver` 的轻量执行上下文适配器。"""
+
+    def __init__(
+        self,
+        *,
+        actor: str | None,
+        history_text: str,
+        on_phase: Callable[[str], Awaitable[None]] | None,
+    ) -> None:
+        self.conversation_id = ""
+        self.turn_id = ""
+        self.turn_seq = 0
+        self.actor = actor
+        self.history_text = history_text
+        self.on_phase = on_phase
+
+    async def save(self, **_kwargs: Any) -> dict[str, Any]:
+        return {}
+
+    async def emit(self, _event: str, _data: Any = None) -> None:
+        return None
+
+    async def launched(self, _run: Any) -> None:
+        return None
+
+
 class Driver(TurnDriver):
     """一轮作答（流程在 TurnDriver）。drive() 跑完一轮，结果在 turn 上；on_phase(阶段) 在每一步开始时调（runner 据此写
     「正在做什么」）。和问数据不一样的：助手模型、目录视图、分析工具开不开按变体；写作模型按变体写进图；来源 eval、只读和
-    遮罩；停在审批上直接取消（评测不代批）；复核一直等。"""
+    遮罩；停在审批上直接取消（评测不代批）；复核一直等。当变体或运行选项指定 depth='fast' 时委托 DirectChatDriver 执行快速直查。"""
 
     def __init__(self, question: str, *, datasource_ids: list[str], ctx: TurnContext,
-                 on_phase: Callable[[str], Awaitable[None]] | None = None) -> None:
+                 on_phase: Callable[[str], Awaitable[None]] | None = None,
+                 depth: str | None = None,
+                 history: Sequence[Any] | str | None = None,
+                 case: Mapping[str, Any] | None = None) -> None:
         super().__init__(question, datasource_ids=datasource_ids, on_phase=on_phase,
                          provider=ctx.assistant.get("provider"), model=ctx.assistant.get("model"),
                          analysis_tools=ctx.analysis_tools, ontology_tools=ctx.ontology_tools)
         self.ctx = ctx
+        case_map = case if isinstance(case, Mapping) else (ctx.case if isinstance(ctx.case, Mapping) else None)
+        self.depth = (
+            depth
+            if depth is not None
+            else (ctx.depth if ctx.depth is not None else ((case_map or {}).get("depth") if case_map else None))
+        )
+        self.history = (
+            history
+            if history is not None
+            else (ctx.history if ctx.history is not None else ((case_map or {}).get("history") if case_map else None))
+        )
+        self._effective_depth: str = "deep"
+        self._history_text: str = format_eval_history(self.history)
+        self._resolved_db_options = False
+
+    async def _resolve_eval_options(self) -> tuple[str, str]:
+        if not self._resolved_db_options and (self.depth is None or self.history is None):
+            self._resolved_db_options = True
+            if self.ctx.eval_run_id or self.ctx.suite_id or self.ctx.case_id:
+                try:
+                    from app.db.base import SessionLocal
+                    from app.db.models_eval import EvalCase, EvalRun, EvalSuite
+
+                    async with SessionLocal() as session:
+                        if self.depth is None and self.ctx.eval_run_id:
+                            variant = await session.scalar(
+                                select(EvalRun.variant).where(EvalRun.id == self.ctx.eval_run_id)
+                            )
+                            if isinstance(variant, Mapping) and variant.get("depth") in ("fast", "deep"):
+                                self.depth = str(variant["depth"])
+                        if self.depth is None and self.ctx.suite_id:
+                            suite_var = await session.scalar(
+                                select(EvalSuite.default_variant).where(EvalSuite.id == self.ctx.suite_id)
+                            )
+                            if isinstance(suite_var, Mapping) and suite_var.get("depth") in ("fast", "deep"):
+                                self.depth = str(suite_var["depth"])
+                        if self.history is None and self.ctx.case_id:
+                            case_hist = await session.scalar(
+                                select(EvalCase.history).where(EvalCase.id == self.ctx.case_id)
+                            )
+                            if case_hist:
+                                self.history = case_hist
+                except Exception:  # noqa: BLE001
+                    pass
+
+        norm_depth = str(self.depth or "").strip().lower()
+        self._effective_depth = "fast" if norm_depth == "fast" else "deep"
+        self._history_text = format_eval_history(self.history)
+        return self._effective_depth, self._history_text
+
+    def generate_in(self, instruction: str, base_graph: dict[str, Any] | None) -> Any:
+        eff_instruction = instruction
+        if self._history_text and instruction == self.question:
+            eff_instruction = f"【前序对话参考】\n{self._history_text}\n\n【当前问题】\n{instruction}"
+        return super().generate_in(eff_instruction, base_graph)
+
+    async def run_input(self, session: Any, graph: dict[str, Any]) -> dict[str, Any]:
+        from app.chat import turn as policy
+
+        return policy.fill_input(graph, self.question, self._history_text)
 
     def catalog_view(self) -> Any:
         return self.ctx.view
@@ -179,7 +322,8 @@ class Driver(TurnDriver):
     async def launch_args(self, session: Any, graph: dict[str, Any]) -> dict[str, Any]:
         origin = {k: v for k, v in {
             "suite_id": self.ctx.suite_id, "eval_run_id": self.ctx.eval_run_id, "case_id": self.ctx.case_id,
-            "role": "answer", "arm": self.ctx.arm, "repeat": self.ctx.repeat, "attempt": self.turn.attempts}.items()
+            "role": "answer", "arm": self.ctx.arm, "repeat": self.ctx.repeat, "attempt": self.turn.attempts,
+            **({"depth": "fast"} if self._effective_depth == "fast" else {})}.items()
             if v is not None}
         return {"actor": self.ctx.actor, "options": _options(self.ctx.view, self.ctx.analysis), "origin_kind": "eval",
                 "origin": origin, "workflow_name": run_name(self.ctx.suite_name, self.ctx.case_seq)}
@@ -191,6 +335,61 @@ class Driver(TurnDriver):
         t.path = "run_failed"
         t.reason = APPROVAL_REASON if waiting else "运行停在断点上（服务可能重启过）：评测不继续这次运行，已取消"
         return None
+
+    async def drive(
+        self,
+        *,
+        graph: dict[str, Any] | None = None,
+        run_id: str | None = None,
+        retry: bool = True,
+        instruction: str | None = None,
+        base_graph: dict[str, Any] | None = None,
+    ) -> Turn:
+        eff_depth, hist_text = await self._resolve_eval_options()
+        if eff_depth == "fast" and graph is None and run_id is None:
+            from app.chat.direct import DirectChatDriver
+
+            outer = self
+
+            class _EvalDirectDriver(DirectChatDriver):
+                def prepare_graph(self, g: dict[str, Any]) -> dict[str, Any]:
+                    return outer.prepare_graph(g)
+
+                async def launch_args(self, session: Any, g: dict[str, Any]) -> dict[str, Any]:
+                    return await outer.launch_args(session, g)
+
+                async def on_launched(self, _run: Any) -> None:
+                    return None
+
+                async def on_interrupted(self, r_id: str, r_row: Any) -> Any | None:
+                    return await outer.on_interrupted(r_id, r_row)
+
+            exec_shim = _EvalDirectExecution(
+                actor=self.ctx.actor,
+                history_text=hist_text,
+                on_phase=self.on_phase,
+            )
+            direct_driver = _EvalDirectDriver(exec_shim, question=self.question, datasource_ids=self.datasource_ids)  # type: ignore[arg-type]
+            direct_driver.turn = self.turn
+            res_turn = await direct_driver.drive(
+                graph=graph,
+                run_id=run_id,
+                retry=retry,
+                instruction=instruction,
+                base_graph=base_graph,
+            )
+            self.graph = direct_driver.graph
+            self.last_run = direct_driver.last_run
+            self.launch_refused = direct_driver.launch_refused
+            return res_turn
+
+        return await super().drive(
+            graph=graph,
+            run_id=run_id,
+            retry=retry,
+            instruction=instruction,
+            base_graph=base_graph,
+        )
 
     async def drive_workflow(self, graph: dict[str, Any], inputs: dict[str, Any]) -> Turn:
         """工作流题：钉住那一版的图按输入跑一次探索运行（来源 eval）。不建图、不复核：考的是这一版本身。不发正式运行——
@@ -209,4 +408,4 @@ class Driver(TurnDriver):
 
 
 __all__ = ["APPROVAL_REASON", "Driver", "PHASE_TEXT", "REVIEW_PAGE_WAIT_S", "Turn", "TurnContext", "add_usage",
-           "run_name", "stop_run", "with_writer", "writer_usage"]
+           "format_eval_history", "run_name", "stop_run", "with_writer", "writer_usage"]

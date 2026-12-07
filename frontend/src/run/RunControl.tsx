@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
-import { ChevronDown, Play } from 'lucide-react'
+import { ChevronDown, History, Play } from 'lucide-react'
 import clsx from 'clsx'
 import { api } from '../api/client'
 import { NODE_DEFS } from '../canvas/nodeDefs'
@@ -9,6 +9,7 @@ import { Kbd, Skeleton, Spinner, toast } from '../components/ui'
 import { SchemaForm } from '../components/SchemaForm'
 import { errorMessage } from '../lib/errors'
 import { explainStartError } from '../lib/explain'
+import { formatTime } from '../lib/format'
 import { SIGNER_TEXT, runClassLabel } from '../lib/terms'
 import { useSigner } from '../store/auth'
 import { useStudio, type FlowNode } from '../store/studio'
@@ -118,9 +119,11 @@ function useDismiss(open: boolean, close: () => void, wrap: React.RefObject<HTML
 function ExploreLauncher({ tight }: { tight: boolean }) {
   const nodes = useStudio((s) => s.nodes)
   const issues = useStudio((s) => s.issues)
+  const workflowId = useStudio((s) => s.workflow?.id)
   const startRun = useStudio((s) => s.startRun)
   const [open, setOpen] = useState(false)
   const [values, setValues] = useState<Record<string, unknown>>({})
+  const [recentInputs, setRecentInputs] = useState<{ id: string; at: string; summary: string; input: Record<string, unknown> }[]>([])
   const [busy, setBusy] = useState(false)
   const wrap = useRef<HTMLDivElement>(null)
   useDismiss(open, () => setOpen(false), wrap)
@@ -134,6 +137,47 @@ function ExploreLauncher({ tight }: { tight: boolean }) {
   const fields = entryFields
   const errors = issues.filter((i) => i.level === 'error')
   const blocked = !!errors.length || !nodes.length
+
+  useEffect(() => {
+    if (!open || !fields.length || !workflowId) return
+    let alive = true
+    const propNames = new Set(Object.keys(schema.properties))
+    api.runs.list({ workflow_id: workflowId, limit: 12 })
+      .then((runs) => {
+        if (!alive) return
+        const seen = new Set<string>()
+        const items: { id: string; at: string; summary: string; input: Record<string, unknown> }[] = []
+        for (const r of runs) {
+          if (!r.input || typeof r.input !== 'object') continue
+          const matched: Record<string, unknown> = {}
+          const parts: string[] = []
+          for (const [k, v] of Object.entries(r.input)) {
+            if (!propNames.has(k) || v === undefined || v === '') continue
+            matched[k] = v
+            if (parts.length < 2) {
+              const strVal = typeof v === 'object' ? JSON.stringify(v) : String(v)
+              parts.push(`${k}=${strVal.slice(0, 18)}`)
+            }
+          }
+          if (!Object.keys(matched).length) continue
+          const sig = JSON.stringify(matched)
+          if (seen.has(sig)) continue
+          seen.add(sig)
+          items.push({
+            id: r.id,
+            at: r.created_at ?? '',
+            summary: parts.join('，'),
+            input: matched,
+          })
+          if (items.length >= 5) break
+        }
+        setRecentInputs(items)
+      })
+      .catch(() => {
+        if (alive) setRecentInputs([])
+      })
+    return () => { alive = false }
+  }, [open, fields.length, workflowId, schema])
 
   const navigate = useNavigate()
   const launch = async () => {
@@ -180,6 +224,45 @@ function ExploreLauncher({ tight }: { tight: boolean }) {
             <span>{runClassLabel('exploratory')}</span>
             <span className="sf-dim">· 使用画布当前内容，结果不归档</span>
           </div>
+          {recentInputs.length > 0 && (
+            <div className="mb-2 rounded-md border bg-elev p-2 text-2xs" data-explore-history-inputs="">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1 font-medium text-dim">
+                  <History size={11} aria-hidden /> 历史运行入参
+                </span>
+                <button
+                  type="button"
+                  className="rounded px-1.5 py-0.5 font-medium text-[var(--accent)] hover:bg-hover"
+                  onClick={() => {
+                    setValues((prev) => ({ ...prev, ...recentInputs[0].input }))
+                    toast.ok('已回填最近一次历史入参')
+                  }}
+                  data-explore-fill-latest=""
+                >
+                  回填历史入参
+                </button>
+              </div>
+              {recentInputs.length > 1 && (
+                <div className="mt-1.5 flex flex-wrap gap-1">
+                  {recentInputs.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => {
+                        setValues((prev) => ({ ...prev, ...item.input }))
+                        toast.ok('已回填所选运行的历史入参')
+                      }}
+                      title={`${formatTime(item.at)} · ${item.summary}`}
+                      className="max-w-full truncate rounded border bg-panel px-1.5 py-0.5 text-[10px] text-dim hover:border-[var(--accent)] hover:text-fg"
+                      data-explore-fill-run={item.id}
+                    >
+                      {formatTime(item.at)} · {item.summary}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
           <LaunchForm schema={schema} values={values} onChange={setValues} onSubmit={() => void launch()} idPrefix="run-explore" />
           <button type="button" className="btn btn-primary w-full justify-center" disabled={busy}
                   onClick={() => void launch()}>

@@ -237,7 +237,8 @@ function CalcPart({ step }: { step: EvidenceAnalysisStep }) {
             columns: heads,
             rows: table.rows.map((r) => (Array.isArray(r) ? r.map((v, j) => (masked.has(table.columns[j]) ? EVIDENCE_TEXT.masked : v)) : [])),
             truncated: false,
-          }} highlight={{ rows: [], cols: [], cells }} masked={[...masked].map((c) => labels[c] || c)} />
+          }} highlight={{ rows: [], cols: [], cells }} masked={[...masked].map((c) => labels[c] || c)}
+             autoChart={!table.window_truncated} />
           {table.window_truncated && <p className="mt-0.5 text-2xs text-faint">{EVIDENCE_TEXT.windowCut(table.rows.length)}</p>}
         </div>
       )}

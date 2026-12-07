@@ -180,4 +180,323 @@ def _grouped(select: Any, item: Any) -> bool:
     return False
 
 
-__all__ = ["COUNTED_MEASURES", "PLAIN_MEASURES", "code_like", "plain_columns"]
+#: 数学意义上必定落在 [0, 1]（百分数则为 [0, 100]）的占比、合格率、转化率等列名（不含同比/环比/增长率这类可超 100% 的指标）
+_BOUNDED_PCT_NAME = re.compile(
+    r"(?i:(?:^|_)(?:share|pct_of_total|pass_rate|conversion_rate|retention_rate|occupancy_rate|click_rate|open_rate|hit_rate)(?:$|_))"
+    r"|占比|比重|构成比|合格率|良品率|出勤率|入住率|满载率|留存率|转化率|点击率|打开率|覆盖率|渗透率"
+)
+#: 泛百分比列名（含环比、同比、涨跌幅）：仅在 SQL 显式乘 100，或落库值出现 < -1.0（非负指标比率不可能低于 -100%）时认作百分数
+_ANY_PCT_NAME = re.compile(
+    r"(?i:(?:^|_)(?:pct|percent|percentage|dod_pct|mom_pct|yoy_pct|wow_pct|chg_pct|change_pct|growth_pct|rate_pct)(?:$|_))"
+    r"|百分比|百分数|涨跌幅|增幅|变化率|环比|同比|占比|比重"
+)
+
+
+def already_percent_conv(value: Any) -> str | None:
+    """已是百分数刻度（0~100）的数值被误写 `|pct` 时，改用的安全小数位换算（如 `.1` / `.2`），避免非零小值四舍五入成 0。"""
+    from decimal import Decimal, InvalidOperation
+
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        d = Decimal(str(value).strip())
+    except (InvalidOperation, ValueError):
+        return None
+    if not d.is_finite():
+        return None
+    if d.is_zero():
+        return ".1"
+    norm = d.normalize()
+    exp = norm.as_tuple().exponent
+    frac_digits = max(0, -int(exp)) if isinstance(exp, int) and exp < 0 else 0
+    if frac_digits <= 1:
+        return ".1"
+    if frac_digits == 2:
+        return ".2"
+    if abs(d) >= Decimal("0.05"):
+        return ".1"
+    for places in (2, 3, 4):
+        if abs(d) >= Decimal(5).scaleb(-(places + 1)):
+            return f".{places}"
+    return None
+
+
+def percent_columns(snapshot: Mapping[str, Any]) -> frozenset[str]:
+    """查询快照里已经是百分数刻度（如 SQL 已 `* 100`，值为 11.1 代表 11.1% 而非 0.111）的结果列名。
+
+    仅在写作者显式写了 `[[v:Qn.rR.col|pct]]` 时用于防止二次乘以 100（11.1 -> 1,110.0%）：
+    1. SQL 语法树里该列（含穿透 CTE / 子查询 / SELECT *）由 `* 100`（且未 `/ 100`）算出 -> True；
+    2. SQL 语法树里该列由未乘 100 的除法 `a / b` 算出 -> False（确系 0~1 小数比率，哪怕 >1 如 1.53 也代表 153%）；
+    3. 未在 SQL 里现算（直接查底表预存列或无 SQL）时，仅对满足严格数学界限的预存百分数列返回 True。
+    """
+    columns = [str(c) for c in snapshot.get("columns") or []]
+    if not columns:
+        return frozenset()
+    try:
+        sql = snapshot.get("sql")
+        root = _parse_any(sql)
+        ctes = _collect_ctes(root) if root is not None else {}
+        matched: set[str] = set()
+        for idx, col in enumerate(columns):
+            verdict = _sql_percent_scale(col, root, ctes) if root is not None else None
+            if verdict is True:
+                matched.add(col)
+                continue
+            if verdict is False:
+                continue
+            if root is None and isinstance(sql, str) and _regex_sql_times_100(sql, col):
+                matched.add(col)
+                continue
+            if _stored_percent_values(col, idx, snapshot):
+                matched.add(col)
+        return frozenset(matched)
+    except Exception:  # noqa: BLE001 - 识别异常时保守返回空集，绝不影响正常渲染
+        return frozenset()
+
+
+def _parse_any(sql: Any) -> Any:
+    if not isinstance(sql, str) or not sql.strip():
+        return None
+    from app.data.sql_semantics import _parse
+
+    for read in _READINGS:
+        root, _ = _parse(sql, read)
+        if root is not None:
+            return root
+    return None
+
+
+def _collect_ctes(root: Any) -> dict[str, Any]:
+    from sqlglot import exp
+
+    out: dict[str, Any] = {}
+    for cte in root.find_all(exp.CTE):
+        alias = name_key(cte.alias_or_name)
+        if alias and cte.this is not None:
+            out[alias] = cte.this
+    return out
+
+
+def _is_hundred_literal(node: Any) -> bool:
+    from decimal import Decimal, InvalidOperation
+    from sqlglot import exp
+
+    cur = _unwrap(node)
+    if isinstance(cur, exp.Literal) and not cur.is_string:
+        try:
+            return Decimal(str(cur.this)) == Decimal(100)
+        except (InvalidOperation, ValueError):
+            return False
+    return False
+
+
+def _source_subqueries(select: Any, ctes: Mapping[str, Any]) -> dict[str, Any]:
+    """当前 SELECT 的 FROM / JOIN 里可穿透的 CTE 或子查询：{别名 name_key: Select/Union 节点}。"""
+    from sqlglot import exp
+
+    local_ctes = dict(ctes)
+    with_ = select.args.get("with_") or select.args.get("with")
+    if with_ is not None:
+        for c in with_.expressions:
+            if c.alias_or_name and c.this is not None:
+                local_ctes[name_key(c.alias_or_name)] = c.this
+
+    sources = [select.args.get("from_") or select.args.get("from")]
+    sources += list(select.args.get("joins") or [])
+    out: dict[str, Any] = {}
+    for src in sources:
+        target = getattr(src, "this", None)
+        if isinstance(target, exp.Table):
+            t_key = name_key(target.name)
+            if t_key in local_ctes:
+                out[name_key(target.alias_or_name or target.name)] = local_ctes[t_key]
+        elif isinstance(target, exp.Subquery) and target.this is not None:
+            alias_key = name_key(target.alias_or_name) or f"__sub_{len(out)}"
+            out[alias_key] = target.this
+    return out
+
+
+def _sql_percent_scale(column: str, node: Any, ctes: Mapping[str, Any], depth: int = 0) -> bool | None:
+    from sqlglot import exp
+
+    if node is None or depth > 6:
+        return None
+    if isinstance(node, exp.Subquery):
+        return _sql_percent_scale(column, node.this, ctes, depth + 1)
+    if isinstance(node, exp.Union):
+        left = _sql_percent_scale(column, node.this, ctes, depth + 1)
+        right = _sql_percent_scale(column, node.expression, ctes, depth + 1)
+        if left is True or right is True:
+            return True
+        if left is False or right is False:
+            return False
+        return None
+    if not isinstance(node, exp.Select):
+        return None
+
+    sub_sources = _source_subqueries(node, ctes)
+    item = _projection(node, column)
+    if item is None:
+        # 处理 SELECT * 或 SELECT base.* 透传 CTE / 子查询列的情况
+        star_tables: list[str] = []
+        has_bare_star = False
+        for expr in node.expressions:
+            if isinstance(expr, exp.Star):
+                has_bare_star = True
+            elif isinstance(expr, exp.Column) and isinstance(expr.this, exp.Star) and expr.table:
+                star_tables.append(name_key(expr.table))
+        candidates = (
+            [sub_sources[t] for t in star_tables if t in sub_sources]
+            if star_tables and not has_bare_star
+            else list(sub_sources.values()) if (has_bare_star or star_tables) else []
+        )
+        verdicts = [_sql_percent_scale(column, sub, ctes, depth + 1) for sub in candidates]
+        if any(v is True for v in verdicts):
+            return True
+        if any(v is False for v in verdicts):
+            return False
+        return None
+
+    scaled_100, divided_100, has_div = _walk_scale_flags(item.unalias(), sub_sources, ctes, depth)
+    if divided_100 and not scaled_100:
+        return False
+    if scaled_100 and not divided_100:
+        return True
+    if has_div:
+        return False
+    return None
+
+
+def _walk_scale_flags(
+    expr: Any,
+    sub_sources: Mapping[str, Any],
+    ctes: Mapping[str, Any],
+    depth: int,
+) -> tuple[bool, bool, bool]:
+    """返回 (scaled_by_100, divided_by_100, has_unscaled_division)。"""
+    from sqlglot import exp
+
+    scaled_100 = False
+    divided_100 = False
+    has_div = False
+
+    def visit(cur: Any) -> None:
+        nonlocal scaled_100, divided_100, has_div
+        if cur is None:
+            return
+        cur = _unwrap(cur)
+        if isinstance(cur, (exp.Round, exp.Nullif, exp.Abs, exp.Neg)):
+            visit(cur.this)
+            return
+        if isinstance(cur, exp.Coalesce):
+            visit(cur.this)
+            for arg in cur.expressions or ():
+                visit(arg)
+            return
+        if isinstance(cur, exp.Case):
+            for branch in cur.args.get("ifs") or ():
+                visit(branch.args.get("true"))
+            visit(cur.args.get("default"))
+            return
+        if isinstance(cur, exp.If):
+            visit(cur.args.get("true"))
+            visit(cur.args.get("false"))
+            return
+        if isinstance(cur, (exp.Add, exp.Sub)):
+            visit(cur.this)
+            visit(cur.expression)
+            return
+        if isinstance(cur, exp.Mul):
+            left_100 = _is_hundred_literal(cur.this)
+            right_100 = _is_hundred_literal(cur.expression)
+            if left_100 or right_100:
+                scaled_100 = True
+            if not left_100:
+                visit(cur.this)
+            if not right_100:
+                visit(cur.expression)
+            return
+        if isinstance(cur, exp.Div) or cur.__class__.__name__ == "SafeDivide":
+            if _is_hundred_literal(cur.expression):
+                divided_100 = True
+            else:
+                has_div = True
+            visit(cur.this)
+            if not _is_hundred_literal(cur.expression):
+                visit(cur.expression)
+            return
+        if isinstance(cur, exp.Column) and depth <= 5:
+            target_sub = None
+            if cur.table:
+                target_sub = sub_sources.get(name_key(cur.table))
+            elif len(sub_sources) == 1:
+                target_sub = next(iter(sub_sources.values()))
+            if target_sub is not None:
+                upstream = _sql_percent_scale(cur.name, target_sub, ctes, depth + 1)
+                if upstream is True:
+                    scaled_100 = True
+                elif upstream is False:
+                    has_div = True
+
+    visit(expr)
+    return scaled_100, divided_100, has_div
+
+
+def _regex_sql_times_100(sql: str, column: str) -> bool:
+    """方言 SQL 无法被 sqlglot 解析时的兜底：匹配 `<含 * 100 的表达式> AS <column>`。"""
+    escaped = re.escape(column.strip())
+    pattern = re.compile(
+        rf"(?is)([^,;()]+?(?:\([^()]*\)[^,;()]*)*)\s+AS\s+[`\"'\[]?{escaped}[`\"'\]]?(?=\s*(?:,|\bFROM\b|$))"
+    )
+    for m in pattern.finditer(sql):
+        expr_txt = m.group(1)
+        if re.search(r"\*\s*100(?:\.0+)?\b|\b100(?:\.0+)?\s*\*", expr_txt) and not re.search(
+            r"/\s*100(?:\.0+)?\b", expr_txt
+        ):
+            return True
+    return False
+
+
+def _stored_percent_values(column: str, col_idx: int, snapshot: Mapping[str, Any]) -> bool:
+    """底表预存列（SQL 未做除法或乘 100）时的严格数值分布判定。"""
+    rows = snapshot.get("rows")
+    if not isinstance(rows, list) or not rows:
+        return False
+    vals: list[float] = []
+    for r in rows:
+        raw = None
+        if isinstance(r, (list, tuple)) and col_idx < len(r):
+            raw = r[col_idx]
+        elif isinstance(r, Mapping):
+            raw = r.get(column)
+        if raw is None or isinstance(raw, bool):
+            continue
+        try:
+            v = float(str(raw).strip())
+        except ValueError:
+            continue
+        if v == v and abs(v) != float("inf"):
+            vals.append(v)
+    if not vals:
+        return False
+
+    # 1. 多行非负且总和约等于 100（占比构成列）
+    if len(vals) >= 2 and all(0.0 <= v <= 100.01 for v in vals) and max(vals) > 1.05 and 99.0 <= sum(vals) <= 101.0:
+        return True
+    # 2. 数学上界严格为 1（100%）的占比/合格率/转化率等列名，且实测值落在 (1.5, 100]
+    if _BOUNDED_PCT_NAME.search(column) and all(0.0 <= v <= 100.01 for v in vals) and max(vals) > 1.5:
+        return True
+    # 3. 百分比/涨跌幅列名，出现低于 -1.0（-100%）的跌幅（如 -5.7 代表 -5.7%，在非负基数下比率不可能 < -1）
+    if _ANY_PCT_NAME.search(column) and -100.01 <= min(vals) < -1.0001:
+        return True
+    return False
+
+
+__all__ = [
+    "COUNTED_MEASURES",
+    "PLAIN_MEASURES",
+    "already_percent_conv",
+    "code_like",
+    "percent_columns",
+    "plain_columns",
+]

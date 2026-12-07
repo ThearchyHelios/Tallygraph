@@ -134,10 +134,13 @@ _ORACLE = _Reading("oracle", q_quote=True)
 # 守卫看不到服务器的设置，所以每种都要扫，读出来不一样就拒
 _READINGS: dict[str, tuple[_Reading, ...]] = {
     "sqlite": (_SQLITE,),
+    "parquet": (_SQLITE,),
     "postgresql": (_PG, _PG_OLD),
     "postgres": (_PG, _PG_OLD),
     "mysql": (_MYSQL, _MYSQL_NBE, _MYSQL_ANSI, _MYSQL_BOTH),
     "mariadb": (_MYSQL, _MYSQL_NBE, _MYSQL_ANSI, _MYSQL_BOTH),
+    "starrocks": (_MYSQL, _MYSQL_NBE, _MYSQL_ANSI, _MYSQL_BOTH),
+    "doris": (_MYSQL, _MYSQL_NBE, _MYSQL_ANSI, _MYSQL_BOTH),
     "oracle": (_ORACLE,),
 }
 # 不知道方言时每种读法都算上

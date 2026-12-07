@@ -200,35 +200,144 @@ _install_filter()
 
 @dataclass
 class Message:
-    """一条通知要说的事。lines 是 (项, 内容)，links 是 (文字, 地址)。ok：好消息（企业微信里状态用绿色）。"""
+    """一条通知要说的事。lines 是 (项, 内容)，links 是 (文字, 地址)。ok：好消息（企业微信里状态用绿色）。
+    digest：可选核心指标与一句话异动摘要，仅当渠道显式开启 `include_digest=True` 时渲染进消息体。"""
 
     title: str
     lines: list[tuple[str, str]] = field(default_factory=list)
     links: list[tuple[str, str]] = field(default_factory=list)
     ok: bool = False
+    digest: dict[str, Any] | str | None = None
 
 
-def text_of(msg: Message) -> str:
+def _digest_parts(digest: dict[str, Any] | str | None) -> tuple[str, list[str], dict[str, Any] | None]:
+    """解析可选 digest 字段，返回 `(一句话异动摘要, 核心指标列表, 审批按钮上下文)`。"""
+    if digest is None:
+        return "", [], None
+    if isinstance(digest, str):
+        return digest.strip(), [], None
+    if not isinstance(digest, dict):
+        return "", [], None
+    summary = str(digest.get("summary") or digest.get("headline") or "").strip()
+    metric_lines: list[str] = []
+    raw_metrics = digest.get("metrics")
+    if isinstance(raw_metrics, list):
+        for m in raw_metrics:
+            if isinstance(m, dict):
+                name = str(m.get("name") or m.get("key") or "").strip()
+                val = m.get("rendered") if m.get("rendered") is not None else m.get("value")
+                unit = str(m.get("unit") or "").strip()
+                delta = str(m.get("delta") or "").strip()
+                if name and val is not None:
+                    piece = f"{name}：{val}{unit}"
+                    if delta:
+                        piece += f"（{delta}）"
+                    metric_lines.append(piece)
+            elif isinstance(m, str) and m.strip():
+                metric_lines.append(m.strip())
+    elif isinstance(raw_metrics, dict):
+        for k, v in raw_metrics.items():
+            metric_lines.append(f"{k}：{v}")
+    approval_ctx = digest.get("approval") if isinstance(digest.get("approval"), dict) else None
+    return summary, metric_lines, approval_ctx
+
+
+def text_of(msg: Message, *, include_digest: bool = False) -> str:
     out = [f"【AgentLab】{msg.title}", *(f"{k}：{v}" for k, v in msg.lines)]
+    if include_digest and msg.digest is not None:
+        summary, m_lines, _ = _digest_parts(msg.digest)
+        if m_lines:
+            out.append("核心指标：" + "；".join(m_lines))
+        if summary:
+            out.append(f"异动摘要：{summary}")
     out += [f"{label}：{url}" for label, url in msg.links]
     return "\n".join(out)
 
 
-def wecom_markdown(msg: Message) -> str:
+def wecom_markdown(msg: Message, *, include_digest: bool = False) -> str:
     color = "info" if msg.ok else "warning"
     out = [f"**【AgentLab】{msg.title}**"]
     for key, value in msg.lines:
         shown = f'<font color="{color}">{value}</font>' if key == "状态" else value
         out.append(f"> {key}：{shown}")
+    if include_digest and msg.digest is not None:
+        summary, m_lines, _ = _digest_parts(msg.digest)
+        if m_lines:
+            out.append(f"> **核心指标**：{' ｜ '.join(m_lines)}")
+        if summary:
+            out.append(f"> **异动摘要**：{summary}")
     out += [f"[{label}]({url})" for label, url in msg.links]
     return "\n".join(out)
 
 
-def dingtalk_markdown(msg: Message) -> tuple[str, str]:
+def dingtalk_markdown(msg: Message, *, include_digest: bool = False) -> tuple[str, str]:
     out = [f"#### 【AgentLab】{msg.title}", "", *(f"- {k}：{v}" for k, v in msg.lines)]
+    if include_digest and msg.digest is not None:
+        summary, m_lines, _ = _digest_parts(msg.digest)
+        if m_lines:
+            out.append(f"- 核心指标：{'；'.join(m_lines)}")
+        if summary:
+            out.append(f"- 异动摘要：{summary}")
     for label, url in msg.links:
         out += ["", f"[{label}]({url})"]
     return msg.title, "\n".join(out)
+
+
+def _feishu_interactive_card(msg: Message) -> dict[str, Any]:
+    summary, m_lines, approval_ctx = _digest_parts(msg.digest)
+    elements: list[dict[str, Any]] = []
+    if msg.lines:
+        base_md = "\n".join(f"**{k}**：{v}" for k, v in msg.lines)
+        elements.append({"tag": "div", "text": {"tag": "lark_md", "content": base_md}})
+    if m_lines or summary:
+        elements.append({"tag": "hr"})
+        digest_lines: list[str] = []
+        if m_lines:
+            digest_lines.append("**核心指标**\n" + "\n".join(f"- {item}" for item in m_lines))
+        if summary:
+            digest_lines.append(f"**异动摘要**：{summary}")
+        elements.append({"tag": "div", "text": {"tag": "lark_md", "content": "\n".join(digest_lines)}})
+
+    actions: list[dict[str, Any]] = []
+    if approval_ctx:
+        task_id = approval_ctx.get("task_id") or ""
+        approval_id = approval_ctx.get("approval_id") or ""
+        actions.append(
+            {
+                "tag": "button",
+                "text": {"tag": "plain_text", "content": "批准"},
+                "type": "primary",
+                "value": {"action": "approve", "task_id": task_id, "approval_id": approval_id},
+            }
+        )
+        actions.append(
+            {
+                "tag": "button",
+                "text": {"tag": "plain_text", "content": "驳回"},
+                "type": "danger",
+                "value": {"action": "reject", "task_id": task_id, "approval_id": approval_id},
+            }
+        )
+    for label, link_url in msg.links:
+        actions.append(
+            {
+                "tag": "button",
+                "text": {"tag": "plain_text", "content": label},
+                "type": "default",
+                "url": link_url,
+            }
+        )
+    if actions:
+        elements.append({"tag": "action", "actions": actions})
+
+    return {
+        "config": {"wide_screen_mode": True},
+        "header": {
+            "template": "green" if msg.ok else "orange",
+            "title": {"tag": "plain_text", "content": f"【AgentLab】{msg.title}"},
+        },
+        "elements": elements,
+    }
 
 
 def sign(secret: str, ts: str, body: bytes) -> str:
@@ -237,13 +346,17 @@ def sign(secret: str, ts: str, body: bytes) -> str:
 
 
 def build_request(fmt: str, url: str, secret: str | None, msg: Message, *, generic: dict[str, Any],
-                  now: datetime | None = None) -> tuple[str, dict[str, str], bytes]:
+                  now: datetime | None = None, include_digest: bool = False) -> tuple[str, dict[str, str], bytes]:
     """(请求地址, 请求头, 请求体)。generic 是通用格式的请求体（各调用方自己的字段）。签名里的时间戳按 now 取，每次
-    重试重新算：飞书要求时间戳在一小时内。"""
+    重试重新算：飞书要求时间戳在一小时内。默认 `include_digest=False` 时行为与存量消息体完全一致。"""
     now = now or utcnow()
     headers = {"Content-Type": "application/json"}
+    use_digest = bool(include_digest and msg.digest is not None)
     if fmt == "feishu":
-        body: dict[str, Any] = {"msg_type": "text", "content": {"text": text_of(msg)}}
+        if use_digest:
+            body: dict[str, Any] = {"msg_type": "interactive", "card": _feishu_interactive_card(msg)}
+        else:
+            body = {"msg_type": "text", "content": {"text": text_of(msg)}}
         if secret:
             ts = str(int(now.timestamp()))
             # 飞书自定义机器人的签名：以「timestamp + 换行 + 密钥」为键，对空串做 HMAC-SHA256，再 base64
@@ -252,19 +365,20 @@ def build_request(fmt: str, url: str, secret: str | None, msg: Message, *, gener
                     **body}
         return url, headers, _json(body)
     if fmt == "wecom":
-        return url, headers, _json({"msgtype": "markdown", "markdown": {"content": wecom_markdown(msg)}})
+        return url, headers, _json({"msgtype": "markdown", "markdown": {"content": wecom_markdown(msg, include_digest=use_digest)}})
     if fmt == "dingtalk":
-        title, text = dingtalk_markdown(msg)
+        title, text = dingtalk_markdown(msg, include_digest=use_digest)
         target = url
         if secret:
-            # 钉钉自定义机器人的签名：毫秒时间戳，以密钥为键对「timestamp + 换行 + 密钥」做 HMAC-SHA256，base64 后
+            # 自定义机器人的签名：毫秒时间戳，以密钥为键对「timestamp + 换行 + 密钥」做 HMAC-SHA256，base64 后
             # 再做 URL 编码，和 timestamp 一起加在地址上
             ts = str(int(now.timestamp() * 1000))
             digest = hmac.new(secret.encode(), f"{ts}\n{secret}".encode(), hashlib.sha256).digest()
             sign_text = quote_plus(base64.b64encode(digest).decode())
             target = f"{url}{'&' if '?' in url else '?'}timestamp={ts}&sign={sign_text}"
         return target, headers, _json({"msgtype": "markdown", "markdown": {"title": title, "text": text}})
-    payload = _json(generic)
+    generic_payload = {**generic, "digest": msg.digest} if use_digest else generic
+    payload = _json(generic_payload)
     if secret:
         # 通用格式：接收端按 HMAC-SHA256(密钥, 「时间戳.请求体」) 验签，时间戳防重放
         ts = str(int(now.timestamp()))

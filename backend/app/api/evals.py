@@ -317,11 +317,81 @@ async def list_suites(archived: bool = False, session: AsyncSession = Depends(ge
     return {"suites": [{**_suite_out(r, counts=counts[r.id], site=site), **overview[r.id]} for r in rows]}
 
 
+def _extract_variant_depth(raw: Any, *, field_prefix: str = "variant") -> tuple[dict[str, Any] | Any, str | None]:
+    """从变体对象中提取并校验可选的问数模式（`depth`：fast | deep），剥离后交给 `normalize_variant`。"""
+    from app.eval import variants as variant_rules
+
+    if not isinstance(raw, dict):
+        return raw, None
+    if "depth" not in raw:
+        return raw, None
+    copied = dict(raw)
+    raw_depth = copied.pop("depth", None)
+    if raw_depth in (None, ""):
+        return copied, None
+    if not isinstance(raw_depth, str) or raw_depth.strip().lower() not in ("fast", "deep"):
+        raise CaseInvalid("问数模式（depth）只能是 fast 或 deep", f"{field_prefix}.depth", variant_rules.VARIANT_INVALID)
+    return copied, raw_depth.strip().lower()
+
+
+def _normalize_suite_with_depth(body: dict[str, Any], *, current: dict[str, Any] | None = None) -> dict[str, Any]:
+    cur_copy = dict(current) if current is not None else None
+    cur_depth: str | None = None
+    if cur_copy is not None and isinstance(cur_copy.get("default_variant"), dict):
+        cleaned_cur_var, cur_depth = _extract_variant_depth(cur_copy["default_variant"], field_prefix="default_variant")
+        cur_copy["default_variant"] = cleaned_cur_var
+
+    body_copy = dict(body)
+    has_body_var = "default_variant" in body_copy
+    body_depth: str | None = None
+    if has_body_var and isinstance(body_copy.get("default_variant"), dict):
+        cleaned_body_var, body_depth = _extract_variant_depth(body_copy["default_variant"], field_prefix="default_variant")
+        body_copy["default_variant"] = cleaned_body_var
+
+    values = normalize_suite(body_copy, current=cur_copy)
+    eff_depth = body_depth if has_body_var else cur_depth
+    if eff_depth:
+        values["default_variant"] = {**dict(values.get("default_variant") or {}), "depth": eff_depth}
+    return values
+
+
+def _normalize_case_history(raw_history: Any, *, kind: str) -> list[dict[str, str]] | None:
+    """校验并规范化评测题目中的可选多轮上文（`history`）。"""
+    if raw_history in (None, []):
+        return None
+    if kind != "ask":
+        raise CaseInvalid("只有问数据题（kind=ask）支持配置多轮对话上文（history）", "history")
+    if not isinstance(raw_history, list) or len(raw_history) > 20:
+        raise CaseInvalid("多轮对话上文（history）需要是不超过 20 轮的数组", "history")
+    normalized: list[dict[str, str]] = []
+    for idx, item in enumerate(raw_history):
+        if not isinstance(item, dict):
+            raise CaseInvalid(f"第 {idx + 1} 条对话上文需要是对象", "history")
+        if "question" in item or "answer" in item:
+            q = str(item.get("question") or "").strip()
+            a = str(item.get("answer") or "").strip()
+            if not q or not a:
+                raise CaseInvalid(f"第 {idx + 1} 条对话上文须同时提供非空的 question 与 answer", "history")
+            normalized.append({"question": q[:2000], "answer": a[:4000]})
+        elif "role" in item and "content" in item:
+            role = str(item.get("role") or "").strip().lower()
+            content = str(item.get("content") or "").strip()
+            if role not in ("user", "assistant", "human", "ai") or not content:
+                raise CaseInvalid(f"第 {idx + 1} 条对话上文的 role 或 content 不合法", "history")
+            normalized.append({"role": "user" if role in ("user", "human") else "assistant", "content": content[:4000]})
+        else:
+            raise CaseInvalid(
+                f"第 {idx + 1} 条对话上文需包含完整的 question/answer 或 role/content 字段",
+                "history",
+            )
+    return normalized or None
+
+
 @router.post("/suites", status_code=201)
 async def create_suite(request: Request, session: AsyncSession = Depends(get_session),
                        x_actor: str | None = Header(default=None)) -> dict[str, Any]:
     try:
-        values = normalize_suite(await _body(request))
+        values = _normalize_suite_with_depth(await _body(request))
     except CaseInvalid as e:
         raise _invalid(e) from e
     row = EvalSuite(**values, created_by=actor_of(x_actor))
@@ -353,7 +423,7 @@ async def update_suite(suite_id: str, request: Request, session: AsyncSession = 
     current = {k: getattr(suite, k) for k in ("name", "description", "timezone", "default_variant", "budget",
                                               "archived")}
     try:
-        values = normalize_suite(body, current=current)
+        values = _normalize_suite_with_depth(body, current=current)
     except CaseInvalid as e:
         raise _invalid(e) from e
     result = await session.execute(update(EvalSuite).where(EvalSuite.id == suite_id, EvalSuite.version == version)
@@ -388,7 +458,11 @@ async def delete_suite(suite_id: str, session: AsyncSession = Depends(get_sessio
 async def _validated(session: AsyncSession, suite: EvalSuite, body: dict[str, Any], *,
                      current: dict[str, Any] | None = None, trusted_gold: bool = False) -> dict[str, Any]:
     try:
-        fields = normalize_case(body, current=current, trusted_gold=trusted_gold)
+        raw_hist = body["history"] if "history" in body else (current or {}).get("history")
+        body_clean = {k: v for k, v in body.items() if k != "history"}
+        cur_clean = ({k: v for k, v in current.items() if k != "history"} if current is not None else None)
+        fields = normalize_case(body_clean, current=cur_clean, trusted_gold=trusted_gold)
+        fields["history"] = _normalize_case_history(raw_hist, kind=str(fields.get("kind") or "ask"))
         await resolve_case(session, fields, tz=suite.timezone)
     except CaseInvalid as e:
         raise _invalid(e) from e
@@ -873,11 +947,20 @@ async def _arms(session: AsyncSession, suite: EvalSuite, body: dict[str, Any]) -
     preset = body.get("preset")
     raw_arms = body.get("arms")
     try:
+        _, top_depth = _extract_variant_depth({"depth": body["depth"]} if "depth" in body else {}, field_prefix="body")
+        suite_var_clean, suite_depth = _extract_variant_depth(dict(suite.default_variant or {}), field_prefix="default_variant")
         if preset is not None:
             if preset not in PRESETS:
                 raise CaseInvalid(f"预设对照只能是 {'、'.join(PRESETS)}", "preset", variant_rules.VARIANT_INVALID)
-            base = variant_rules.normalize_variant({**dict(suite.default_variant or {}), **dict(body.get("variant") or {})},
+            req_var_clean, req_depth = _extract_variant_depth(
+                dict(body.get("variant") or {}) if isinstance(body.get("variant"), dict) else (body.get("variant") or {}),
+                field_prefix="variant",
+            )
+            eff_depth = req_depth or top_depth or suite_depth
+            base = variant_rules.normalize_variant({**suite_var_clean, **dict(req_var_clean or {})},
                                                    judge_default=judge, repeats_default=variant_rules.PAIR_REPEATS)
+            if eff_depth:
+                base = {**base, "depth": eff_depth}
             if preset == "analysis_tools":
                 return variant_rules.analysis_tools_preset(base)
             if preset == "ontology_tools":
@@ -886,14 +969,26 @@ async def _arms(session: AsyncSession, suite: EvalSuite, body: dict[str, Any]) -
         if raw_arms is not None:
             if not isinstance(raw_arms, list) or not 2 <= len(raw_arms) <= variant_rules.ARMS_MAX:
                 raise CaseInvalid(f"A/B 要 2 到 {variant_rules.ARMS_MAX} 臂", "arms", variant_rules.VARIANT_INVALID)
-            arms = [variant_rules.normalize_variant(a, judge_default=judge, repeats_default=variant_rules.PAIR_REPEATS)
-                    for a in raw_arms]
+            arms: list[dict[str, Any]] = []
+            for idx, a in enumerate(raw_arms):
+                arm_clean, arm_depth = _extract_variant_depth(a, field_prefix=f"arms.{idx}")
+                norm_arm = variant_rules.normalize_variant(arm_clean, judge_default=judge, repeats_default=variant_rules.PAIR_REPEATS)
+                eff_arm_depth = arm_depth or top_depth or suite_depth
+                if eff_arm_depth:
+                    norm_arm = {**norm_arm, "depth": eff_arm_depth}
+                arms.append(norm_arm)
             names = [variant_rules.arm_name(a, i) for i, a in enumerate(arms)]
             if len(set(names)) != len(names):
                 raise CaseInvalid("几臂的名字（label）不能重复", "arms", variant_rules.VARIANT_INVALID)
             return arms
-        return [variant_rules.normalize_variant({**dict(suite.default_variant or {}), **dict(body.get("variant") or {})},
-                                                judge_default=judge)]
+        if body.get("variant") is not None and not isinstance(body.get("variant"), dict):
+            variant_rules.normalize_variant(body.get("variant"), judge_default=judge)
+        req_var_clean, req_depth = _extract_variant_depth(dict(body.get("variant") or {}), field_prefix="variant")
+        eff_depth = req_depth or top_depth or suite_depth
+        single = variant_rules.normalize_variant({**suite_var_clean, **req_var_clean}, judge_default=judge)
+        if eff_depth:
+            single = {**single, "depth": eff_depth}
+        return [single]
     except CaseInvalid as e:
         raise _invalid(e) from e
 

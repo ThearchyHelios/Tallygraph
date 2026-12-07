@@ -50,6 +50,8 @@ _SYSTEM_SCHEMAS = frozenset({
 #
 # 不用"逐个 schema 调 get_table_names"的通用写法：这个库有 94 个 schema，
 # 那样是 94 次往返，几十秒起步。
+SCHEMAS_OPTION = "schemas"
+
 _SCHEMA_STATS_SQL = {
     "oracle": """
         SELECT owner AS s, COUNT(*) AS n FROM (
@@ -57,6 +59,17 @@ _SCHEMA_STATS_SQL = {
             UNION ALL SELECT owner FROM all_views
         ) GROUP BY owner ORDER BY COUNT(*) DESC
     """,
+    "starrocks": """
+        SELECT table_schema AS s, COUNT(*) AS n
+        FROM information_schema.tables
+        GROUP BY table_schema ORDER BY COUNT(*) DESC
+    """,
+    "doris": """
+        SELECT table_schema AS s, COUNT(*) AS n
+        FROM information_schema.tables
+        GROUP BY table_schema ORDER BY COUNT(*) DESC
+    """,
+    "parquet": "",
     "_standard": """
         SELECT table_schema AS s, COUNT(*) AS n
         FROM information_schema.tables
@@ -70,8 +83,8 @@ async def schema_stats(source: Any) -> list[tuple[str, int]]:
     from sqlalchemy import text as _text
 
     kind = (source.kind or "").lower()
-    if kind == "sqlite":
-        return []  # SQLite 只有 main，没有可选项
+    if kind in ("sqlite", "parquet"):
+        return []  # SQLite / Parquet 只有单文件对象集，没有多 schema 统计
     sql = _SCHEMA_STATS_SQL.get(kind, _SCHEMA_STATS_SQL["_standard"])
     engine = await engines.get(source)
     try:
@@ -111,12 +124,28 @@ async def list_schemas(source: Any) -> list[str]:
     return [n for n in names if n.lower() not in _SYSTEM_SCHEMAS]
 
 
+def _target_schemas(source: Any, explicit: str | None) -> list[str]:
+    """解析多 schema 列表：若显式传了 schema 则返回单元素列表；否则优先读取 options.schemas 列表。"""
+    if explicit:
+        return [explicit]
+    opts = source.options or {}
+    raw_list = opts.get(SCHEMAS_OPTION)
+    if isinstance(raw_list, str) and raw_list.strip():
+        parts = [s.strip() for s in raw_list.split(",") if s.strip()]
+        if parts:
+            return list(dict.fromkeys(parts))
+    if isinstance(raw_list, (list, tuple)):
+        cleaned = [str(s).strip() for s in raw_list if isinstance(s, (str, int)) and str(s).strip()]
+        if cleaned:
+            return list(dict.fromkeys(cleaned))
+    configured = opts.get("schema")
+    return [str(configured)] if configured else []
+
+
 def _target_schema(source: Any, explicit: str | None) -> str | None:
     """探查哪个 schema：显式参数 > 数据源配置 > 当前用户默认。"""
-    if explicit:
-        return explicit
-    configured = (source.options or {}).get("schema")
-    return str(configured) if configured else None
+    targets = _target_schemas(source, explicit)
+    return targets[0] if len(targets) == 1 else (explicit if explicit else None)
 
 
 def _foreign_keys(raw: list[dict[str, Any]], target_schema: str | None,
@@ -375,9 +404,11 @@ async def introspect(source: Any, *, schema: str | None = None) -> dict[str, Any
     （foreign_keys）和唯一约束 / 唯一索引（unique）——读不到的表不写这两个键，探查照常完成。
     """
     engine = await engines.get(source)
-    target = _target_schema(source, schema)
+    targets = _target_schemas(source, schema)
+    multi_mode = len(targets) > 1
+    target = targets[0] if len(targets) == 1 else None
 
-    def _collect(sync_conn: Any) -> dict[str, Any]:
+    def _collect_single(sync_conn: Any) -> dict[str, Any]:
         inspector = sa_inspect(sync_conn)
         names = inspector.get_table_names(schema=target)
         views = inspector.get_view_names(schema=target)
@@ -394,9 +425,74 @@ async def introspect(source: Any, *, schema: str | None = None) -> dict[str, Any
             payload["skipped"] = skipped
         return payload
 
+    def _collect_multi(sync_conn: Any) -> dict[str, Any]:
+        inspector = sa_inspect(sync_conn)
+        try:
+            default_schema = (inspector.default_schema_name or "").strip()
+        except Exception:  # noqa: BLE001
+            default_schema = ""
+        if not default_schema:
+            kind_low = (getattr(source, "kind", None) or "").lower()
+            if kind_low in ("postgres", "postgresql"):
+                default_schema = "public"
+            elif kind_low in ("sqlite", "parquet"):
+                default_schema = "main"
+            elif getattr(source, "database", None):
+                default_schema = str(source.database)
+
+        merged_tables: dict[str, Any] = {}
+        merged_skipped: dict[str, str] = {}
+        merged_failures: dict[str, str] = {}
+        total_count = 0
+        truncated = False
+
+        for s in targets:
+            names = inspector.get_table_names(schema=s)
+            views = inspector.get_view_names(schema=s)
+            total_count += len(names) + len(views)
+            remaining = _MAX_TABLES - len(merged_tables)
+            if remaining <= 0:
+                if names or views:
+                    truncated = True
+                continue
+            all_objs = names + views
+            if len(all_objs) > remaining:
+                truncated = True
+            picked = all_objs[:remaining]
+            got = reflect_names(sync_conn, s, picked, set(views))
+            is_default = bool(default_schema) and s.lower() == default_schema.lower()
+            for tname, meta in got["tables"].items():
+                meta = dict(meta)
+                meta["schema"] = s
+                if is_default and tname not in merged_tables:
+                    meta["qualified"] = tname if s == "main" else f"{s}.{tname}"
+                    merged_tables[tname] = meta
+                else:
+                    q_key = f"{s}.{tname}"
+                    meta["qualified"] = q_key
+                    merged_tables[q_key] = meta
+            for sname, reason in got["skipped"].items():
+                key = sname if is_default else f"{s}.{sname}"
+                merged_skipped[key] = reason
+            for fname, reason in got["failures"].items():
+                key = fname if is_default else f"{s}.{fname}"
+                merged_failures[key] = reason
+
+        payload: dict[str, Any] = {
+            "tables": merged_tables,
+            "truncated": truncated,
+            "total": total_count,
+            "schemas": list(targets),
+        }
+        if merged_failures and not merged_tables:
+            payload.update(failed=True, error=next(iter(merged_failures.values())))
+        elif merged_skipped:
+            payload["skipped"] = merged_skipped
+        return payload
+
     try:
         async with engine.connect() as conn:
-            payload = await conn.run_sync(_collect)
+            payload = await conn.run_sync(_collect_multi if multi_mode else _collect_single)
     except Exception as exc:  # noqa: BLE001
         # schema 名填错是高频事故（大小写、拼写、或者根本不知道该填什么），
         # 直接把驱动异常抛出去等于让人自己去猜。先看看连接本身好不好：
@@ -496,11 +592,14 @@ def find_table(source: Any, table: str) -> dict[str, Any] | None:
     """在缓存里找一张表。全名、只有表名、大小写不一致都认——模型和人都可能这么写。"""
     tables = (source.schema_cache or {}).get("tables") or {}
     meta = tables.get(table)
+    if meta is None:
+        full_low = table.lower()
+        meta = next((m for n, m in tables.items() if n.lower() == full_low or str(m.get("qualified", "")).lower() == full_low), None)
     if meta is None and "." in table:
         meta = tables.get(table.rsplit(".", 1)[-1])
     if meta is None:
         lowered = table.rsplit(".", 1)[-1].lower()
-        meta = next((m for n, m in tables.items() if n.lower() == lowered), None)
+        meta = next((m for n, m in tables.items() if n.rsplit(".", 1)[-1].lower() == lowered), None)
     return meta or None
 
 

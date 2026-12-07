@@ -35,6 +35,9 @@ from app.api import caliber_import as caliber_import_api
 from app.api import ontology as ontology_api
 # 独立语义指标库（即存即用指标卡片与在线试算）
 from app.api import semantic_metrics as semantic_metrics_api
+# 前沿生态与多格式交付（MCP Streamable HTTP、A2A 协作协议、OpenTelemetry 观测、Office/SVG 导出、IM 双向回调）
+from app.api import a2a as a2a_api, exports as exports_api, mcp_server as mcp_server_api, telemetry as telemetry_api
+from app.notify import im_bot as im_bot_api
 from app.api.coded import CodedHTTPException, coded_handler
 from app.api.deps import chat_scope, evidence_scope, private_run_scope, require_role, role_by_method, run_scope
 from app.auth.keys import key_gate
@@ -393,8 +396,9 @@ for router, guard in (
     (bundle.router, [*_BUILDER, private_run_scope]),
     (inquiry.router, [*_BUILDER, private_run_scope]),
     (whatif.router, [*_BUILDER, private_run_scope]),
-    # 口径账本按运行读的接口（/api/runs/{run_id}/ledger…）：和证据同一道门
+    # 口径账本按运行读的接口（/api/runs/{run_id}/ledger…）与多格式报告导出（/api/runs/{run_id}/export）：和证据同一道门
     (ledger_api.runs_router, [evidence_scope]),
+    (exports_api.router, [evidence_scope]),
     (runs.router, [run_scope]),
     (runs.approvals_router, _BUILDER),
     (evidence.router, [evidence_scope]),
@@ -460,6 +464,12 @@ for router, guard in (
     # 口径账本里按答案出具、对账的（第 3 波）：登录即可，接口里按运行和应用授权判
     (ledger_api.answers_router, _USER),
     (access_keys_api.router, _USER),
+    # 前沿生态互操作：MCP Streamable HTTP、A2A 跨平台 Agent 协议、OpenTelemetry 指标/追踪、企业 IM 双向签名回调
+    (mcp_server_api.router, _USER),
+    (a2a_api.well_known_router, []),
+    (a2a_api.router, _USER),
+    (telemetry_api.router, _ADMIN),
+    (im_bot_api.router, []),
 ):
     app.include_router(router, dependencies=guard)
 
