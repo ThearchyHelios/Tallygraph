@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import {
-  AlertTriangle, ArrowLeft, ChevronLeft, ChevronRight, GitBranch, Info, ListChecks, Lock, MessagesSquare, Pencil, Plus, RotateCw, ScanSearch, Search,
+  AlertTriangle, ArrowLeft, ChevronDown, ChevronLeft, ChevronRight, Eye, GitBranch, Info, ListChecks, Lock, MessagesSquare, Pencil, Plus, RotateCw, ScanSearch, Search,
   Sparkles, X,
 } from 'lucide-react'
 import clsx from 'clsx'
-import { ApiError, api } from '../../api/client'
+import { ApiError, api, type TableSampleOut } from '../../api/client'
 import type {
   CatalogBusinessDate, CatalogCardinality, CatalogDetail, CatalogItem, CatalogProfileJob, CatalogRelation, CatalogReviewAction, CatalogTableKind,
   CatalogTableRow,
@@ -145,6 +145,7 @@ export function TableDetail({
   const [redrafting, setRedrafting] = useState(false)
   /** 表助手开着没有：换表时照旧开着（对话按表重新开始） */
   const [assistantOpen, setAssistantOpen] = useState(false)
+  const [sampleOpen, setSampleOpen] = useState(false)
   const assistantEntry = useRef<HTMLButtonElement>(null)
   const focusAssistant = () => document.querySelector<HTMLElement>('[data-table-assistant] [data-assistant-input]')?.focus()
   const loadSeq = useRef(0)
@@ -501,6 +502,23 @@ export function TableDetail({
                 <MessagesSquare size={11} aria-hidden /> {AT.open}
               </button>
             )}
+            {detail.in_schema && (
+              <button type="button" className={clsx('btn btn-sm', sampleOpen && 'border-[var(--accent)] text-fg')}
+                      aria-expanded={sampleOpen}
+                      title="预览脱敏后的前 10 行真实数据，核对列含义与格式"
+                      onClick={() => {
+                        const next = !sampleOpen
+                        setSampleOpen(next)
+                        if (next) {
+                          requestAnimationFrame(() => {
+                            document.getElementById('catalog-sec-sample')?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+                          })
+                        }
+                      }}
+                      data-catalog-sample-toggle="">
+                <Eye size={11} aria-hidden /> 样例数据
+              </button>
+            )}
             <span className="text-2xs text-faint">{CT.editHint}</span>
           </div>
         )}
@@ -625,6 +643,16 @@ export function TableDetail({
               : <p className="rounded-lg border px-3 py-6 text-center text-xs text-faint">{CT.noColumns}</p>}
           </section>
 
+          {detail.in_schema && (
+            <SamplePreviewSection
+              key={`${sourceId}\u0000${detail.table_name}`}
+              sourceId={sourceId}
+              table={detail.table_name}
+              open={sampleOpen}
+              onToggle={() => setSampleOpen((v) => !v)}
+            />
+          )}
+
           <section aria-labelledby="catalog-sec-relations" data-catalog-section="relations">
             <div className="mb-2 flex items-center gap-2">
               <h3 id="catalog-sec-relations" className="text-xs font-semibold">{CT.sectionRelations}</h3>
@@ -664,7 +692,8 @@ export function TableDetail({
       </div>
 
       {codesFor && notes.columns?.[codesFor]?.codes && (
-        <CodesDialog column={codesFor} item={notes.columns[codesFor]!.codes!} saving={busy === `codes:${codesFor}`}
+        <CodesDialog sourceId={sourceId} table={detail.table_name} column={codesFor} item={notes.columns[codesFor]!.codes!}
+                     saving={busy === `codes:${codesFor}`}
                      onSave={(v, complete) => void saveCodes(codesFor, v, complete)} onClose={() => closeCodes(null)} />
       )}
 
@@ -716,6 +745,139 @@ function blankCodes(notes: CatalogDetail['notes'], pick: (path: string) => boole
     if (codes && codes.status === 'proposed' && pick(columnPath(col, 'codes'))) n += pendingCodes(codes.value)
   }
   return { n }
+}
+
+// ---------------------------------------------------------------------------
+// 脱敏样例数据预览
+// ---------------------------------------------------------------------------
+
+function SamplePreviewSection({ sourceId, table, open, onToggle }: {
+  sourceId: string
+  table: string
+  open: boolean
+  onToggle: () => void
+}) {
+  const [data, setData] = useState<TableSampleOut | null>(null)
+  const [loading, setLoading] = useState(false)
+  const [err, setErr] = useState<unknown>(null)
+  const fetched = useRef(false)
+
+  const fetchSample = useCallback(async () => {
+    setLoading(true)
+    setErr(null)
+    try {
+      const res = await api.datasources.sample(sourceId, table, 10)
+      setData(res)
+      fetched.current = true
+    } catch (e) {
+      setErr(e)
+    } finally {
+      setLoading(false)
+    }
+  }, [sourceId, table])
+
+  useEffect(() => {
+    if (open && !fetched.current && !loading) {
+      void fetchSample()
+    }
+  }, [open, loading, fetchSample])
+
+  const normalized = useMemo(() => {
+    if (!data) return null
+    const rawRows = Array.isArray(data.rows) ? data.rows : []
+    let cols = Array.isArray(data.columns) ? data.columns.map(String) : []
+    if (!cols.length && rawRows.length > 0 && rawRows[0] && !Array.isArray(rawRows[0]) && typeof rawRows[0] === 'object') {
+      cols = Object.keys(rawRows[0] as Record<string, unknown>)
+    }
+    const matrix: unknown[][] = rawRows.slice(0, 10).map((r) => {
+      if (Array.isArray(r)) return r
+      if (r && typeof r === 'object') return cols.map((c) => (r as Record<string, unknown>)[c])
+      return [r]
+    })
+    const masked = new Set((data.masked_columns ?? []).map(String))
+    return { cols, matrix, masked }
+  }, [data])
+
+  return (
+    <section aria-labelledby="catalog-sec-sample" data-catalog-section="sample">
+      <div className="mb-2 flex flex-wrap items-center gap-2">
+        <button type="button" onClick={onToggle} aria-expanded={open}
+                className="inline-flex items-center gap-1.5 rounded text-xs font-semibold outline-none hover:text-[var(--accent)] focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                data-catalog-sample-header="">
+          <ChevronDown size={13} className={clsx('transition-transform', !open && '-rotate-90')} aria-hidden />
+          <span id="catalog-sec-sample">样例数据</span>
+        </button>
+        <span className="text-2xs text-faint">脱敏预览前 10 行真实记录，辅助核对列格式与码值</span>
+        <span className="flex-1" />
+        {open && (
+          <button type="button" className="btn btn-xs btn-ghost" disabled={loading} onClick={() => void fetchSample()}
+                  data-catalog-sample-refresh="">
+            {loading ? <Spinner size={10} /> : <RotateCw size={10} aria-hidden />} 刷新
+          </button>
+        )}
+      </div>
+      {open && (
+        <div className="overflow-hidden rounded-lg border bg-panel" data-catalog-sample-body="">
+          {loading && !normalized ? (
+            <div className="p-3"><Skeleton rows={4} height={22} gap={6} /></div>
+          ) : err ? (
+            <div className="p-3">
+              <ErrorState error={err} onRetry={() => void fetchSample()} />
+            </div>
+          ) : !normalized || normalized.cols.length === 0 ? (
+            <p className="px-3 py-5 text-center text-xs text-faint">该表暂无可预览的样例行</p>
+          ) : normalized.matrix.length === 0 ? (
+            <p className="px-3 py-5 text-center text-xs text-faint">当前表为空（0 行）</p>
+          ) : (
+            <>
+              <div className="overflow-x-auto">
+                <table className="w-full border-collapse text-xs" data-catalog-sample-table="">
+                  <thead>
+                    <tr className="border-b bg-elev text-left text-2xs text-faint">
+                      <th scope="col" className="w-8 px-2.5 py-1.5 font-medium">#</th>
+                      {normalized.cols.map((col) => {
+                        const isMasked = normalized.masked.has(col)
+                        return (
+                          <th key={col} scope="col" className="whitespace-nowrap px-2.5 py-1.5 font-medium">
+                            <span className="mono">{col}</span>
+                            {isMasked && (
+                              <span className="ml-1 rounded bg-hover px-1 py-0.5 text-[10px] text-dim" title="敏感字段已自动遮罩脱敏">
+                                已脱敏
+                              </span>
+                            )}
+                          </th>
+                        )
+                      })}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {normalized.matrix.map((row, rIdx) => (
+                      <tr key={rIdx} className="border-b border-hairline last:border-b-0 hover:bg-hover">
+                        <td className="tnum px-2.5 py-1.5 text-2xs text-faint">{rIdx + 1}</td>
+                        {normalized.cols.map((col, cIdx) => {
+                          const cell = row[cIdx]
+                          const text = cell == null ? null : typeof cell === 'object' ? JSON.stringify(cell) : String(cell)
+                          return (
+                            <td key={col} className="max-w-[220px] truncate px-2.5 py-1.5 font-mono text-2xs" title={text ?? 'NULL'}>
+                              {text === null ? <span className="text-faint">NULL</span> : text}
+                            </td>
+                          )
+                        })}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-hairline px-3 py-1.5 text-2xs text-faint">
+                <span>展示前 {formatNumber(normalized.matrix.length)} 行脱敏样例</span>
+                {normalized.masked.size > 0 && <span>已自动脱敏 {formatNumber(normalized.masked.size)} 个敏感列</span>}
+              </div>
+            </>
+          )}
+        </div>
+      )}
+    </section>
+  )
 }
 
 // ---------------------------------------------------------------------------

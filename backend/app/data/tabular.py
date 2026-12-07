@@ -31,6 +31,7 @@ from __future__ import annotations
 import codecs
 import csv
 import datetime as _dt
+from decimal import Decimal, InvalidOperation
 import io
 import itertools
 import math
@@ -47,7 +48,8 @@ from app.data.xlsx_scan import SheetScan, TableScan, UnsupportedTable, WorkbookS
 
 __all__ = [
     "CONVERSION_KINDS", "SHAPE_KINDS", "UNSHAPED_NOTE", "LoadReport", "LoadedTable", "NeedsDecision",
-    "UnsupportedTable", "as_text", "infer_type", "load_into", "open_book", "worksheet_for",
+    "UnsupportedTable", "as_text", "infer_type", "load_into", "open_book", "parse_formatted_number",
+    "worksheet_for",
 ]
 
 #: 按原样导入（未规整）的表写进表结构的说明（data/table_versions.py 注入 schema_cache 的 comment）。
@@ -146,9 +148,14 @@ class LoadReport:
 #: 回执里 conversions 的 kind 和它的说法（给界面和日志对照用）
 CONVERSION_KINDS = {
     "thousands_separator": "千分位文本按数字存",
+    "formatted_number": "带货币、百分号或中文单位的文本按数字存",
     "nonnumeric_to_null": "非数字的值存为空值",
     "kept_as_text": "前导零或超长数字，整列按文本存",
 }
+
+#: 脏格式数值列自动提升为 REAL 的同格式最低占比与最小非空样本行数
+_FORMATTED_MIN_SHARE = 0.85
+_FORMATTED_AUTO_MIN_ROWS = 5
 
 
 def _ext(filename: str) -> str:
@@ -185,6 +192,108 @@ _UNIT_NUMBER = re.compile(
 _NOT_UNIT_HEAD = frozenset("年月日号时点")
 #: 带单位的数字能以哪些字符开头（先挡掉绝大多数普通文本，不必每格都跑一遍正则）
 _UNIT_LEAD = frozenset("0123456789-¥￥$€£₩₹")
+
+_FMT_NUMBER_RE = re.compile(
+    r"^(?P<neg1>-)?\s*(?P<cur>[¥￥$€£₩₹])?\s*(?P<neg2>-)?\s*"
+    r"(?P<num>(?:[1-9][0-9]{0,2}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?)"
+    r"\s*(?P<suf>[%％‰]|亿元|万元|千元|百元|亿|万|千|百|元|美元|欧元|英镑|日元|港币)?$"
+)
+_CN_MAGNITUDE_SCALES: dict[str, Decimal] = {
+    "亿": Decimal("100000000"),
+    "亿元": Decimal("100000000"),
+    "万": Decimal("10000"),
+    "万元": Decimal("10000"),
+    "千": Decimal("1000"),
+    "千元": Decimal("1000"),
+    "百": Decimal("100"),
+    "百元": Decimal("100"),
+}
+_CURRENCY_FAMILY: dict[str, str] = {
+    "¥": "cny", "￥": "cny", "元": "cny",
+    "$": "usd", "美元": "usd",
+    "€": "eur", "欧元": "eur",
+    "£": "gbp", "英镑": "gbp",
+    "₩": "krw",
+    "₹": "inr",
+    "日元": "jpy",
+    "港币": "hkd",
+}
+_MOBILE_OR_LONG_ID_RE = re.compile(r"^[0-9]{11,}$")
+
+
+def _parse_formatted_kind(text: Any) -> tuple[float, str] | None:
+    """解析格式化数值文本，返回 (浮点数值, 格式类别)；编号、手机号、超长订单号或无法识别时返回 None。"""
+    if not isinstance(text, str):
+        return None
+    s = text.strip()
+    if not s or len(s) > 64 or s in EXCEL_ERRORS:
+        return None
+    m = _FMT_NUMBER_RE.fullmatch(s)
+    if m is None:
+        return None
+    if m.group("neg1") and m.group("neg2"):
+        return None
+
+    raw_num = m.group("num")
+    plain = raw_num.replace(",", "")
+    int_part = plain.split(".", 1)[0]
+    if len(int_part) > 1 and int_part[0] == "0":
+        return None
+    digits_only = plain.replace(".", "")
+    if len(digits_only) > LONG_DIGITS:
+        return None
+
+    cur = m.group("cur")
+    suf = m.group("suf")
+    has_comma = "," in raw_num
+    has_dot = "." in raw_num
+
+    if not cur and not suf and not has_comma and not has_dot and _MOBILE_OR_LONG_ID_RE.fullmatch(digits_only):
+        return None
+
+    if suf in ("%", "％"):
+        if cur:
+            return None
+        scale = Decimal("0.01")
+        fkind = "percent"
+    elif suf == "‰":
+        if cur:
+            return None
+        scale = Decimal("0.001")
+        fkind = "permille"
+    elif suf in _CN_MAGNITUDE_SCALES:
+        scale = _CN_MAGNITUDE_SCALES[suf]
+        fkind = "cn_magnitude"
+    elif cur or suf in _CURRENCY_FAMILY:
+        if cur and suf and _CURRENCY_FAMILY.get(cur) != _CURRENCY_FAMILY.get(suf):
+            return None
+        fam = _CURRENCY_FAMILY.get(cur or suf or "", cur or suf or "other")
+        scale = Decimal("1")
+        fkind = f"currency:{fam}"
+    elif has_comma:
+        scale = Decimal("1")
+        fkind = "thousands"
+    else:
+        scale = Decimal("1")
+        fkind = "plain"
+
+    try:
+        dec = Decimal(plain) * scale
+    except InvalidOperation:
+        return None
+    if m.group("neg1") or m.group("neg2"):
+        dec = -dec
+    fval = float(dec)
+    if math.isnan(fval) or math.isinf(fval):
+        return None
+    return fval, fkind
+
+
+def parse_formatted_number(text: Any) -> float | None:
+    """识别带千分位货币（如「¥12,300.50」「$99」）、百分数（「15.6%」→ 0.156）、中文量级单位（「35万」→ 350000.0）
+    的数值文本并转为 float；前导零编码、手机号与超长订单号等返回 None。"""
+    parsed = _parse_formatted_kind(text)
+    return parsed[0] if parsed is not None else None
 
 
 def _fmt_float(value: float) -> str:
@@ -350,11 +459,11 @@ class _ColStats:
 
     __slots__ = ("nonempty", "ints", "floats", "dates", "keep", "texts", "thousands",
                  "thousands_ex", "keep_ex", "errors", "errors_ex", "commas", "commas_ex", "units", "units_ex",
-                 "other", "overflow")
+                 "fmt_counts", "fmt_ex", "long_id_ints", "other", "overflow")
 
     def __init__(self) -> None:
         self.nonempty = self.ints = self.floats = self.dates = self.keep = self.texts = 0
-        self.thousands = self.errors = self.commas = self.units = 0
+        self.thousands = self.errors = self.commas = self.units = self.long_id_ints = 0
         self.thousands_ex: list[str] = []
         self.keep_ex: list[str] = []
         self.errors_ex: list[str] = []
@@ -362,6 +471,9 @@ class _ColStats:
         self.commas_ex: list[str] = []
         #: 带百分号、单位、货币符号的数字（「15%」「1,234元」）：按文本存，回执里要说
         self.units_ex: list[str] = []
+        #: 可清洗的格式化数值类别 → 个数（如 currency:cny、percent、cn_magnitude）
+        self.fmt_counts: dict[str, int] = {}
+        self.fmt_ex: list[str] = []
         #: 非数字的取值 → 个数，最多记 MIXED_MAX_DISTINCT 种；再多就只记「超了」
         self.other: dict[str, int] = {}
         self.overflow = False
@@ -371,6 +483,8 @@ class _ColStats:
         self.nonempty += 1
         if cls == _INT:
             self.ints += 1
+            if note is None and abs(int(payload)) >= 10_000_000_000:
+                self.long_id_ints += 1
         elif cls == _FLOAT:
             self.floats += 1
         elif cls == _KEEP:
@@ -395,6 +509,11 @@ class _ColStats:
                     self.units += 1
                     if len(self.units_ex) < 3 and payload not in self.units_ex:
                         self.units_ex.append(payload)
+                    fk = _parse_formatted_kind(payload)
+                    if fk is not None and fk[1] not in ("plain", "thousands"):
+                        self.fmt_counts[fk[1]] = self.fmt_counts.get(fk[1], 0) + 1
+                        if len(self.fmt_ex) < 3 and payload not in self.fmt_ex:
+                            self.fmt_ex.append(payload)
             if payload in self.other:
                 self.other[payload] += 1
             elif len(self.other) < MIXED_MAX_DISTINCT:
@@ -412,7 +531,22 @@ class _ColStats:
         return self.ints + self.floats
 
 
-def _decide(st: _ColStats) -> tuple[str, bool]:
+def _decide_formatted(st: _ColStats, *, clean_formatted: bool = False) -> bool:
+    """判定该列是否满足格式化数值列清洗为 REAL 的条件。"""
+    n = st.nonempty
+    if n == 0 or st.keep or st.long_id_ints or not st.fmt_counts:
+        return False
+    if clean_formatted:
+        fmt_total = sum(st.fmt_counts.values())
+        return (fmt_total + st.numeric) >= _FORMATTED_MIN_SHARE * n
+    if n < _FORMATTED_AUTO_MIN_ROWS or len(st.fmt_counts) != 1:
+        return False
+    top_count = next(iter(st.fmt_counts.values()))
+    residue = n - top_count - st.numeric
+    return top_count >= _FORMATTED_MIN_SHARE * n and residue <= MIXED_MAX_DISTINCT
+
+
+def _decide(st: _ColStats, *, clean_formatted: bool = False) -> tuple[str, bool]:
     """一列的 (SQLite 类型, 是不是「数字列混入非数字」)。
 
     SQLite 是动态类型，但列**亲和性**决定比较和排序的行为：整数列存成 TEXT，
@@ -424,6 +558,8 @@ def _decide(st: _ColStats) -> tuple[str, bool]:
     n = st.nonempty
     if n == 0 or st.keep:
         return "TEXT", False
+    if _decide_formatted(st, clean_formatted=clean_formatted):
+        return "REAL", False
     num = st.numeric
     if num == 0:
         return "TEXT", False
@@ -435,7 +571,7 @@ def _decide(st: _ColStats) -> tuple[str, bool]:
     return "TEXT", False
 
 
-def infer_type(values: Sequence[Any]) -> str:
+def infer_type(values: Sequence[Any], *, clean_formatted_numbers: bool = False) -> str:
     """一列值的 SQLite 类型。
 
     「数字列混入非数字」（数字占八成以上、非数字不超过五种）返回数字类型：那种列导入时要么
@@ -446,7 +582,7 @@ def infer_type(values: Sequence[Any]) -> str:
         parsed = _classify(value)
         if parsed[0] != _EMPTY:
             st.add(parsed, value)
-    return _decide(st)[0]
+    return _decide(st, clean_formatted=clean_formatted_numbers)[0]
 
 
 # --------------------------------------------------------------------------
@@ -487,9 +623,10 @@ class _Plan:
     hi: int
     types: list[str]
     mixed: list[bool]
+    formatted: list[bool] = field(default_factory=list)
 
-    def key(self) -> tuple[int, int, tuple[str, ...]]:
-        return self.lo, self.hi, tuple(self.types)
+    def key(self) -> tuple[int, int, tuple[str, ...], tuple[bool, ...]]:
+        return self.lo, self.hi, tuple(self.types), tuple(self.formatted)
 
 
 class _Observer:
@@ -565,7 +702,7 @@ class _Observer:
         return len(self.stats)
 
 
-def _plan(header: Sequence[Any], obs: _Observer) -> _Plan | None:
+def _plan(header: Sequence[Any], obs: _Observer, *, clean_formatted: bool = False) -> _Plan | None:
     """按观察到的值定下保留哪些列、每列什么类型。左右两侧表头和值都空的列去掉。"""
     width = max(len(header), obs.width())
     used = [
@@ -576,12 +713,18 @@ def _plan(header: Sequence[Any], obs: _Observer) -> _Plan | None:
         return None
     lo = used.index(True)
     hi = width - used[::-1].index(True)
-    types, mixed = [], []
+    types, mixed, formatted = [], [], []
     for i in range(lo, hi):
-        sql_type, is_mixed = _decide(obs.stats[i]) if i < len(obs.stats) else ("TEXT", False)
+        if i < len(obs.stats):
+            st = obs.stats[i]
+            is_fmt = _decide_formatted(st, clean_formatted=clean_formatted)
+            sql_type, is_mixed = ("REAL", False) if is_fmt else _decide(st, clean_formatted=False)
+        else:
+            sql_type, is_mixed, is_fmt = "TEXT", False, False
         types.append(sql_type)
         mixed.append(is_mixed)
-    return _Plan(lo, hi, types, mixed)
+        formatted.append(is_fmt)
+    return _Plan(lo, hi, types, mixed, formatted)
 
 
 def _unique(base: str, taken: set[str]) -> str:
@@ -612,6 +755,15 @@ def _to_integer(value: Any, item: tuple[int, Any, str | None]) -> int | None:
 def _to_real(value: Any, item: tuple[int, Any, str | None]) -> float | None:
     cls = item[0]
     return float(item[1]) if cls == _INT or cls == _FLOAT else None
+
+
+def _to_formatted_real(value: Any, item: tuple[int, Any, str | None]) -> float | None:
+    cls = item[0]
+    if cls == _INT or cls == _FLOAT:
+        return float(item[1])
+    if cls == _TEXT:
+        return parse_formatted_number(item[1])
+    return None
 
 
 def _to_text(value: Any, item: tuple[int, Any, str | None]) -> str | None:
@@ -769,8 +921,9 @@ def _shape_reasons(src: _Source, header: Sequence[Any], plan: _Plan, obs: _Obser
 
 
 class _Job:
-    def __init__(self, src: _Source) -> None:
+    def __init__(self, src: _Source, *, clean_formatted: bool = False) -> None:
         self.src = src
+        self.clean_formatted = clean_formatted
         self.header: Sequence[Any] = ()
         self.plan: _Plan | None = None
         self.final: _Plan | None = None
@@ -800,7 +953,7 @@ class _Job:
             _close(it)
         self.sample_obs = obs
         self.rows_seen = obs.data_rows + obs.blank_rows
-        self.plan = _plan(self.header, obs)
+        self.plan = _plan(self.header, obs, clean_formatted=self.clean_formatted)
         if self.plan is not None:
             self.early_reasons = _shape_reasons(self.src, self.header, self.plan, obs)
 
@@ -817,7 +970,10 @@ class _Job:
         conn.execute(f'CREATE TABLE "{self.table}" ({cols}) STRICT')
         obs = _Observer(self.src.first_row, self.src.thousands)
         lo, hi = plan.lo, plan.hi
-        convert = [(_CONVERT[t], lo + k) for k, t in enumerate(plan.types)]
+        convert = [
+            ((_to_formatted_real if (k < len(plan.formatted) and plan.formatted[k]) else _CONVERT[t]), lo + k)
+            for k, t in enumerate(plan.types)
+        ]
         written = 0
 
         def rows() -> Iterator[list[Any]]:
@@ -842,7 +998,7 @@ class _Job:
         self.rows_written = written
         if observe:
             self.full = obs
-            self.final = _plan(self.header, obs)
+            self.final = _plan(self.header, obs, clean_formatted=self.clean_formatted)
 
     def finish(self, conn: sqlite3.Connection) -> None:
         """整列的结论和样本不一样（样本外的小数、前导零、占位符、更宽的行）：按整列的结论重写。"""
@@ -1143,6 +1299,10 @@ def _column_report(job: _Job, report: LoadReport) -> list[dict[str, str]]:
         if sql_type != "TEXT" and st.thousands:
             report.conversions.append({**entry, "kind": "thousands_separator", "count": st.thousands,
                                        "examples": st.thousands_ex})
+        if k < len(plan.formatted) and plan.formatted[k]:
+            fmt_total = sum(st.fmt_counts.values())
+            report.conversions.append({**entry, "kind": "formatted_number", "count": fmt_total,
+                                       "examples": st.fmt_ex})
         if plan.mixed[k]:
             report.conversions.append({**entry, "kind": "nonnumeric_to_null",
                                        "count": st.nonempty - st.numeric, "examples": list(st.other)})
@@ -1298,6 +1458,7 @@ def load_into(
     mixed: str = "reject",
     raw_mode: bool = False,
     scan: WorkbookScan | None = None,
+    clean_formatted_numbers: bool = False,
 ) -> LoadReport:
     """把文件里的每张可见工作表写进 db_path 指的 SQLite 库，返回导入回执。
 
@@ -1340,7 +1501,7 @@ def load_into(
         else:
             sources = _csv_sources(raw, filename, header_row)
 
-        jobs = [_Job(src) for src in sources]
+        jobs = [_Job(src, clean_formatted=clean_formatted_numbers) for src in sources]
         for job in jobs:
             job.sample()
         if header_row > 1 and all(not j.header and not j.rows_seen for j in jobs):

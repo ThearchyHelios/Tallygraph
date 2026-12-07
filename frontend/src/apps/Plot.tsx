@@ -33,6 +33,10 @@ export interface PlotProps {
   label: string
   /** 点了第 s 个系列的第 i 个点 */
   onPick?: (s: number, i: number) => void
+  /** 当前跨组件筛选选中的分类名 */
+  activeCategory?: string | null
+  /** 无单点证据时的点击提示文案 */
+  pickHint?: string
   height?: number
 }
 
@@ -66,7 +70,7 @@ function barPath(x: number, w: number, y0: number, y1: number): string {
   return `M${x},${y0}V${y1 - r}Q${x},${y1} ${x + r},${y1}H${x + w - r}Q${x + w},${y1} ${x + w},${y1 - r}V${y0}Z`
 }
 
-export function Plot({ kind, categories, series, breaks = [], label, onPick, height = 200 }: PlotProps) {
+export function Plot({ kind, categories, series, breaks = [], label, onPick, activeCategory = null, pickHint, height = 200 }: PlotProps) {
   const wrapRef = useRef<HTMLDivElement>(null)
   const [width, setWidth] = useState(480)
   const [hover, setHover] = useState<number | null>(null)
@@ -111,6 +115,8 @@ export function Plot({ kind, categories, series, breaks = [], label, onPick, hei
   const groupW = Math.min(band * 0.8, 24 * k + 2 * (k - 1))
   const barW = Math.max(1, Math.min(24, (groupW - 2 * (k - 1)) / Math.max(k, 1)))
 
+  const hasEvidence = lines.some((s) => s.evidence?.some(Boolean))
+
   const pick = (i: number, py?: number) => {
     if (!onPick) return
     // 几条线时点在哪条附近算哪条；柱子按系列各自的位置
@@ -118,7 +124,7 @@ export function Plot({ kind, categories, series, breaks = [], label, onPick, hei
     let dist = Infinity
     lines.forEach((s, si) => {
       const v = s.values[i]
-      if (typeof v !== 'number' || !s.evidence?.[i]) return
+      if (typeof v !== 'number' || (hasEvidence && !s.evidence?.[i])) return
       const d = py == null ? si : Math.abs(y(v) - py)
       if (d < dist) { dist = d; best = si }
     })
@@ -145,7 +151,7 @@ export function Plot({ kind, categories, series, breaks = [], label, onPick, hei
     const v = s.values[i]
     return t ? t : typeof v === 'number' ? String(v) : '—'
   }
-  const clickable = !!onPick && lines.some((s) => s.evidence?.some(Boolean))
+  const clickable = !!onPick && (hasEvidence || lines.some((s) => s.values.some((v) => typeof v === 'number')))
 
   return (
     <div className="min-w-0" data-plot={kind}>
@@ -229,9 +235,12 @@ export function Plot({ kind, categories, series, breaks = [], label, onPick, hei
           {kind === 'bar' && lines.map((s, si) => s.values.map((v, i) => {
             if (typeof v !== 'number') return null
             const x = cx(i) - groupW / 2 + si * (barW + 2)
+            const dimmed = activeCategory != null
+              ? categories[i] !== activeCategory
+              : hover != null && hover !== i
             return (
               <path key={`${si}-${i}`} d={barPath(x, barW, y(0), y(v))} fill={COLORS[si]}
-                    opacity={hover != null && hover !== i ? 0.55 : 1} />
+                    opacity={dimmed ? 0.42 : 1} />
             )
           }))}
         </svg>
@@ -247,6 +256,7 @@ export function Plot({ kind, categories, series, breaks = [], label, onPick, hei
               </div>
             ))}
             {clickable && lines.some((s) => s.evidence?.[hover]) && <div className="mt-0.5 text-faint">{VIEW_TEXT.evidence}</div>}
+            {clickable && !lines.some((s) => s.evidence?.[hover]) && pickHint && <div className="mt-0.5 text-faint">{pickHint}</div>}
           </div>
         )}
       </div>

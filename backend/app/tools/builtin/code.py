@@ -1,12 +1,45 @@
 from __future__ import annotations
 
 from typing import Any, Literal
+import uuid
 
 from pydantic import BaseModel, Field
 
-from app.sandbox.base import SandboxLimits
+from app.sandbox.artifacts import collect_new_artifacts, snapshot_workspace
+from app.sandbox.base import ExecResult, SandboxLimits
 from app.sandbox.manager import sandbox_manager
 from app.tools.registry import ToolContext, register
+
+
+async def _run_with_artifact_bridge(
+    ctx: ToolContext,
+    code: str,
+    *,
+    language: Literal["python", "bash", "node"],
+    limits: SandboxLimits,
+) -> tuple[ExecResult, list[dict[str, Any]]]:
+    ephemeral = not bool(ctx.sandbox_session)
+    session_id = ctx.sandbox_session or f"ephemeral_{uuid.uuid4().hex[:12]}"
+    try:
+        workspace = await sandbox_manager.workspace_for(session_id)
+        before = snapshot_workspace(workspace)
+        result = await sandbox_manager.run(
+            code,
+            language=language,
+            limits=limits,
+            session_id=session_id,
+        )
+        after_ws = await sandbox_manager.workspace_for(session_id)
+        saved_files = await collect_new_artifacts(
+            after_ws,
+            before,
+            run_id=ctx.run_id or None,
+            uploaded_by=ctx.started_by,
+        )
+        return result, saved_files
+    finally:
+        if ephemeral:
+            await sandbox_manager.cleanup(session_id)
 
 
 class PythonExecArgs(BaseModel):
@@ -26,13 +59,16 @@ class PythonExecArgs(BaseModel):
 )
 async def python_exec(ctx: ToolContext, **kwargs: Any) -> dict[str, Any]:
     args = PythonExecArgs(**kwargs)
-    result = await sandbox_manager.run(
+    result, saved_files = await _run_with_artifact_bridge(
+        ctx,
         args.code,
         language="python",
         limits=SandboxLimits(timeout=args.timeout),
-        session_id=ctx.sandbox_session,
     )
-    return result.model_dump(exclude={"files_written"} if not result.files_written else set())
+    out = result.model_dump(exclude={"files_written"} if not result.files_written else set())
+    if saved_files:
+        out["saved_files"] = saved_files
+    return out
 
 
 class ShellExecArgs(BaseModel):
@@ -49,13 +85,16 @@ class ShellExecArgs(BaseModel):
 )
 async def shell_exec(ctx: ToolContext, **kwargs: Any) -> dict[str, Any]:
     args = ShellExecArgs(**kwargs)
-    result = await sandbox_manager.run(
+    result, saved_files = await _run_with_artifact_bridge(
+        ctx,
         args.command,
         language="bash",
         limits=SandboxLimits(timeout=args.timeout),
-        session_id=ctx.sandbox_session,
     )
-    return result.model_dump()
+    out = result.model_dump()
+    if saved_files:
+        out["saved_files"] = saved_files
+    return out
 
 
 class RunCodeArgs(BaseModel):
@@ -74,10 +113,13 @@ class RunCodeArgs(BaseModel):
 )
 async def run_code(ctx: ToolContext, **kwargs: Any) -> dict[str, Any]:
     args = RunCodeArgs(**kwargs)
-    result = await sandbox_manager.run(
+    result, saved_files = await _run_with_artifact_bridge(
+        ctx,
         args.code,
         language=args.language,
         limits=SandboxLimits(timeout=args.timeout, network=args.network),
-        session_id=ctx.sandbox_session,
     )
-    return result.model_dump()
+    out = result.model_dump()
+    if saved_files:
+        out["saved_files"] = saved_files
+    return out

@@ -417,6 +417,24 @@ class ChatTurnExecution(runtime.JobRun):
         set_principal(principal)
         scope = [s.get("id") for s in self.request.get("scope") or [] if isinstance(s, Mapping) and s.get("id")]
         req_depth = str(self.request.get("depth") or "").strip().lower()
+        auto_route_req = bool(self.request.get("auto_route"))
+        route_reason = self.request.get("route_reason")
+        if (req_depth == "auto" or (auto_route_req and req_depth in ("", "fast"))) and self.mode != "escalate":
+            from app.chat.router import classify_question_depth
+
+            req_depth, inferred_reason = classify_question_depth(
+                row.question,
+                requested_depth=req_depth or "fast",
+                auto_route=True,
+            )
+            if inferred_reason and not route_reason:
+                route_reason = inferred_reason
+            await self.save(
+                meta={
+                    "depth": req_depth,
+                    **({"route_reason": route_reason, "auto_routed": True} if route_reason else {}),
+                }
+            )
         if req_depth == "fast" and self.mode != "escalate":
             from app.chat.direct import DirectChatDriver
 
@@ -708,7 +726,7 @@ async def _queries(run_id: str | None) -> int | None:
         if isinstance(d, dict)
         and (
             str(d.get("tool") or "").startswith("db_query")
-            or str(d.get("tool") or "") in ("metric_query", "caliber_query")
+            or str(d.get("tool") or "") in ("metric_query", "caliber_query", "db_federated_query")
         )
     )
 
@@ -908,7 +926,8 @@ async def hold_conversation(session: AsyncSession, conversation_id: str, *, touc
 
 async def start(session: AsyncSession, *, conversation: Any, question: str, datasource_ids: list[str] | None,
                 actor: str | None, mode: str | None = None, retry_of: Any = None,
-                max_steps: int | None = None, depth: str | None = None) -> str:
+                max_steps: int | None = None, depth: str | None = None,
+                auto_route: bool = False) -> str:
     """发起一轮（新问，或者对已有的一轮重试、重新运行、继续运行、接着收尾）。交回这一轮的 id（conversation_turns.id）。
 
     新问：建 conversation_turns 那一行（同 POST /api/conversations/{id}/turns）和任务。已有的一轮：上一次的结局归档进
@@ -947,7 +966,7 @@ async def start(session: AsyncSession, *, conversation: Any, question: str, data
     try:
         turn_id, stale_run = await _claim(session, conversation=conversation, question=question,
                                           datasource_ids=datasource_ids, actor=actor, mode=mode, retry_of=retry_of,
-                                          max_steps=max_steps, depth=depth)
+                                          max_steps=max_steps, depth=depth, auto_route=auto_route)
     except BaseException:
         await session.rollback()
         if continued:
@@ -981,10 +1000,11 @@ async def start(session: AsyncSession, *, conversation: Any, question: str, data
 
 async def _claim(session: AsyncSession, *, conversation: Any, question: str, datasource_ids: list[str] | None,
                  actor: str | None, mode: str, retry_of: Any, max_steps: int | None,
-                 depth: str | None = None) -> tuple[str, str | None]:
+                 depth: str | None = None, auto_route: bool = False) -> tuple[str, str | None]:
     """在一个事务里核对、写轮次、排队、写这一次尝试的第一条事件，提交。交回 (这一轮的 id, 提交之后要取消的挂起旧运行)。"""
     from app.api.conversations import new_turn, turn_run_id
     from app.chat import turn as policy
+    from app.chat.router import classify_question_depth
     from app.db.models import Approval, ConversationTurn, Run
     from app.db.models_chat import ChatTurnJob
 
@@ -997,21 +1017,35 @@ async def _claim(session: AsyncSession, *, conversation: Any, question: str, dat
         raise TurnRefused(409, BUSY, TURN_BUSY)
     now_ms = int(time.time() * 1000)
     request: dict[str, Any] = {"started_ms": now_ms}
+    if auto_route:
+        request["auto_route"] = True
     stale_run: str | None = None
+    route_reason: str | None = None
 
     if retry_of is None:
         scope = await _scope(session, datasource_ids)
         row = await new_turn(session, conversation, question)
-        clean_depth = depth if depth in ("fast", "deep") else None
+        norm_depth = str(depth or "").strip().lower()
+        if norm_depth == "auto" or (auto_route and norm_depth in ("", "fast")):
+            clean_depth, route_reason = classify_question_depth(
+                question,
+                requested_depth=norm_depth or "fast",
+                auto_route=True,
+            )
+        else:
+            clean_depth = norm_depth if norm_depth in ("fast", "deep") else None
         row.meta = {
             "v": 1,
             **({"scope": scope} if scope else {}),
             **({"depth": clean_depth} if clean_depth else {}),
+            **({"route_reason": route_reason, "auto_routed": True} if route_reason else {}),
             "at": now_ms,
         }
         request["scope"] = scope
         if clean_depth:
             request["depth"] = clean_depth
+        if route_reason:
+            request["route_reason"] = route_reason
         job = ChatTurnJob(id=row.id, conversation_id=conversation.id, status="queued", mode=mode, request=request,
                           principal=principal_snapshot(), actor=actor, started_at=None)
         session.add(job)
@@ -1027,9 +1061,21 @@ async def _claim(session: AsyncSession, *, conversation: Any, question: str, dat
             raise TurnRefused(409, BUSY, TURN_BUSY)
         meta = dict(row.meta or {}) if isinstance(row.meta, dict) else {}
         prev_depth = meta.get("depth") if meta.get("depth") in ("fast", "deep") else None
-        effective_depth = "deep" if mode == "escalate" else (depth if depth in ("fast", "deep") else prev_depth)
+        norm_depth = str(depth or "").strip().lower()
+        if mode == "escalate":
+            effective_depth = "deep"
+        elif norm_depth == "auto" or (auto_route and norm_depth in ("", "fast")):
+            effective_depth, route_reason = classify_question_depth(
+                row.question,
+                requested_depth=norm_depth or prev_depth or "fast",
+                auto_route=True,
+            )
+        else:
+            effective_depth = norm_depth if norm_depth in ("fast", "deep") else prev_depth
         if effective_depth:
             request["depth"] = effective_depth
+        if route_reason:
+            request["route_reason"] = route_reason
         scope = await _scope(session, datasource_ids) if datasource_ids is not None else list(meta.get("scope") or [])
         request["scope"] = scope
         run_id = turn_run_id(row)
@@ -1087,7 +1133,8 @@ async def _claim(session: AsyncSession, *, conversation: Any, question: str, dat
                     )
             usage = record.retire_run(meta.get("usage"))
             new_meta = {"v": 1, "attempts": attempts or None, "scope": scope or None, "usage": usage or None,
-                        "depth": effective_depth, "runId": None, "at": now_ms}
+                        "depth": effective_depth, "route_reason": route_reason,
+                        "auto_routed": True if route_reason else None, "runId": None, "at": now_ms}
             if mode == "run":
                 # 「跑一下」不是重来：这一轮还没有答过，别的照旧
                 new_meta = {**meta, "runId": None, "at": now_ms, "asked": meta.get("asked")}
@@ -1116,6 +1163,7 @@ async def _claim(session: AsyncSession, *, conversation: Any, question: str, dat
         "mode": mode, "attempts": attempts, "scope": request.get("scope") or [], "usage": usage_now or {},
         "started_ms": request.get("started_ms"),
         **({"depth": request["depth"]} if request.get("depth") else {}),
+        **({"route_reason": request["route_reason"]} if request.get("route_reason") else {}),
         **({"ended_ms": request["ended_ms"]} if request.get("ended_ms") else {}),
         **({"max_steps": request["max_steps"]} if request.get("max_steps") else {})})
     await session.execute(update(ChatTurnJob).where(ChatTurnJob.id == turn_id).values(attempt_seq=seq)

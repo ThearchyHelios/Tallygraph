@@ -607,3 +607,241 @@ def duration_text(seconds: int) -> str:
 
 def as_utc(value: datetime) -> datetime:
     return value.astimezone(timezone.utc) if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
+# --------------------------------------------------------------------------
+# 条件异动告警规则（Conditional Alerting：alert_rule）
+# --------------------------------------------------------------------------
+
+ALERT_MODES = ("always", "on_anomaly", "on_degraded", "expression")
+DEFAULT_ANOMALY_THRESHOLD_PCT = 15.0
+
+
+class AlertRuleError(ValueError):
+    """条件告警配置不合法。"""
+
+
+def check_alert_rule(rule: Any) -> dict[str, Any]:
+    """校验并规范化可选 `alert_rule` 配置；不传或传空时返回默认 `{"mode": "always"}`。"""
+    from app.engine.expressions import EXPRESSION_ROOTS, ExpressionError, parse_expression
+
+    if rule in (None, ""):
+        return {"mode": "always"}
+    if not isinstance(rule, dict):
+        raise AlertRuleError("告警规则配置需要是对象，例如包含 mode 与 expression 字段")
+    if not rule:
+        return {"mode": "always"}
+
+    mode = str(rule.get("mode") or "always").strip().lower()
+    if mode not in ALERT_MODES:
+        raise AlertRuleError(f"告警规则模式只能是 {' / '.join(ALERT_MODES)}{current_value(mode)}")
+
+    out: dict[str, Any] = {"mode": mode}
+    raw_pct = rule.get("threshold_pct") if rule.get("threshold_pct") is not None else rule.get("anomaly_threshold_pct")
+    if raw_pct is not None:
+        try:
+            pct = float(raw_pct)
+        except (TypeError, ValueError) as exc:
+            raise AlertRuleError("基线波动阈值需要是大于 0 的数字") from exc
+        if pct <= 0:
+            raise AlertRuleError("基线波动阈值需要大于 0")
+        out["threshold_pct"] = pct
+
+    expr = str(rule.get("expression") or "").strip()
+    if mode == "expression":
+        if not expr:
+            raise AlertRuleError("表达式告警模式下必须填写阈值判断表达式")
+        alert_roots = EXPRESSION_ROOTS | frozenset(
+            {"metrics", "run", "tier", "gaps", "status", "anomalies", "compare", "delta_pct"}
+        )
+        try:
+            parse_expression(expr, roots=alert_roots, arithmetic=True)
+        except ExpressionError as exc:
+            raise AlertRuleError(f"告警阈值表达式有误：{exc}") from exc
+        out["expression"] = expr
+    elif expr:
+        out["expression"] = expr
+
+    return out
+
+
+def resolve_schedule_alert_rule(schedule: Any) -> dict[str, Any] | None:
+    """从 `Schedule` 对象或其配置字典中提取可选 `alert_rule`（默认未配置时返回 `None`）。"""
+    if schedule is None:
+        return None
+    direct = getattr(schedule, "alert_rule", None)
+    if isinstance(direct, dict) and direct:
+        return direct
+    trigger_cfg = getattr(schedule, "trigger_config", None)
+    if isinstance(trigger_cfg, dict) and isinstance(trigger_cfg.get("alert_rule"), dict):
+        return trigger_cfg["alert_rule"]
+    if isinstance(schedule, dict) and isinstance(schedule.get("alert_rule"), dict):
+        return schedule["alert_rule"]
+    return None
+
+
+def evaluate_alert_rule(
+    alert_rule: Any,
+    *,
+    status: str = "succeeded",
+    tier: str | None = None,
+    gaps: int | None = 0,
+    metrics: dict[str, Any] | None = None,
+    baseline: dict[str, Any] | None = None,
+    anomalies: list[Any] | None = None,
+    output: dict[str, Any] | None = None,
+    compare: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """评估一次定时运行是否应触发群通知，抑或平稳正常静默归档。
+
+    默认不传 `alert_rule` 或 `mode == "always"` 时始终触发（`triggered=True`），与存量行为完全一致。
+    """
+    from app.engine.expressions import EXPRESSION_ROOTS, ExpressionError, eval_expression
+
+    if not isinstance(alert_rule, dict) and alert_rule not in (None, ""):
+        resolved = resolve_schedule_alert_rule(alert_rule)
+        if resolved is not None or hasattr(alert_rule, "cron"):
+            alert_rule = resolved
+
+    normalized = check_alert_rule(alert_rule)
+    mode = normalized["mode"]
+    eff_metrics = dict(metrics or {})
+    out_dict = output if isinstance(output, dict) else {}
+    for k, v in out_dict.items():
+        if isinstance(k, str) and not k.startswith("_") and isinstance(v, (int, float)) and not isinstance(v, bool):
+            eff_metrics.setdefault(k, v)
+
+    detected: list[str] = [str(a) for a in (anomalies or []) if a]
+    raw_out_anom = out_dict.get("_anomalies") or out_dict.get("anomalies")
+    if isinstance(raw_out_anom, list):
+        detected.extend(str(a) for a in raw_out_anom if a)
+    if isinstance(compare, dict) and isinstance(compare.get("summary"), dict):
+        csum = compare["summary"]
+        for ckey, clabel in (("caliber_and_data", "口径与数据都变"), ("sql_changed", "SQL 结构变"), ("removed", "指标移除")):
+            cnt = int(csum.get(ckey) or 0)
+            if cnt > 0:
+                detected.append(f"自动对比检出{clabel} {cnt} 个")
+
+    threshold_pct = float(normalized.get("threshold_pct") or DEFAULT_ANOMALY_THRESHOLD_PCT)
+    delta_pct_map: dict[str, float] = {}
+    if isinstance(baseline, dict):
+        for k, cur_val in eff_metrics.items():
+            prev_val = baseline.get(k)
+            if (
+                isinstance(cur_val, (int, float))
+                and not isinstance(cur_val, bool)
+                and isinstance(prev_val, (int, float))
+                and not isinstance(prev_val, bool)
+                and prev_val != 0
+            ):
+                pct = round((float(cur_val) - float(prev_val)) / abs(float(prev_val)) * 100.0, 2)
+                delta_pct_map[k] = pct
+                if abs(pct) >= threshold_pct:
+                    sign_str = f"+{pct:g}%" if pct > 0 else f"{pct:g}%"
+                    detected.append(f"指标「{k}」较基线波动 {sign_str}（超过 ±{threshold_pct:g}%）")
+
+    if mode == "always":
+        return {
+            "triggered": True,
+            "silent_archived": False,
+            "mode": "always",
+            "reason": "常规通知",
+            "anomalies": detected,
+            "delta_pct": delta_pct_map,
+        }
+
+    # 运行失败或停在审批不静默吞掉
+    if status in ("failed", "failed_to_start", "interrupted"):
+        return {
+            "triggered": True,
+            "silent_archived": False,
+            "mode": mode,
+            "reason": f"运行状态为 {status}，触发异常通知",
+            "anomalies": detected,
+            "delta_pct": delta_pct_map,
+        }
+
+    if mode == "on_degraded":
+        gap_cnt = int(gaps or 0)
+        is_degraded = (tier not in (None, "formal", "governed", "full")) or gap_cnt > 0
+        if is_degraded:
+            return {
+                "triggered": True,
+                "silent_archived": False,
+                "mode": mode,
+                "reason": f"口径降档或存在证据缺口（档位：{tier or '未知'}，缺口：{gap_cnt} 条）",
+                "anomalies": detected,
+                "delta_pct": delta_pct_map,
+            }
+        return {
+            "triggered": False,
+            "silent_archived": True,
+            "mode": mode,
+            "reason": "正式满档出具且无缺口，已静默归档",
+            "anomalies": detected,
+            "delta_pct": delta_pct_map,
+        }
+
+    if mode == "on_anomaly":
+        if detected:
+            return {
+                "triggered": True,
+                "silent_archived": False,
+                "mode": mode,
+                "reason": "；".join(detected[:3]),
+                "anomalies": detected,
+                "delta_pct": delta_pct_map,
+            }
+        return {
+            "triggered": False,
+            "silent_archived": True,
+            "mode": mode,
+            "reason": "指标平稳正常，未超出基线波动阈值，已静默归档",
+            "anomalies": [],
+            "delta_pct": delta_pct_map,
+        }
+
+    # mode == "expression"
+    expr = normalized["expression"]
+    alert_roots = EXPRESSION_ROOTS | frozenset(
+        {"metrics", "run", "tier", "gaps", "status", "anomalies", "compare", "delta_pct"}
+    )
+    eval_ctx: dict[str, Any] = {
+        "metrics": eff_metrics,
+        "vars": {**out_dict, **eff_metrics},
+        "output": out_dict,
+        "run": {"status": status, "tier": tier, "gaps": int(gaps or 0)},
+        "tier": tier,
+        "gaps": int(gaps or 0),
+        "status": status,
+        "anomalies": detected,
+        "compare": compare if compare is not None else (baseline or {}),
+        "delta_pct": delta_pct_map,
+    }
+    try:
+        matched = bool(eval_expression(expr, eval_ctx, roots=alert_roots, arithmetic=True))
+    except ExpressionError as exc:
+        raise AlertRuleError(f"评估告警表达式失败：{exc}") from exc
+
+    if matched:
+        return {
+            "triggered": True,
+            "silent_archived": False,
+            "mode": mode,
+            "reason": f"突破阈值条件：{expr}",
+            "anomalies": detected,
+            "delta_pct": delta_pct_map,
+        }
+    return {
+        "triggered": False,
+        "silent_archived": True,
+        "mode": mode,
+        "reason": "未触发阈值表达式条件，已静默归档",
+        "anomalies": detected,
+        "delta_pct": delta_pct_map,
+    }
+
+
+def should_send_alert(alert_rule: Any, **kwargs: Any) -> bool:
+    """判断本次触发是否需要发送外部通知（`False` 表示静默归档）。"""
+    return bool(evaluate_alert_rule(alert_rule, **kwargs)["triggered"])

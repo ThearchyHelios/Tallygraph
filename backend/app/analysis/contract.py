@@ -32,12 +32,19 @@ NODE_TYPE = "analysis"
 #: 设置分组的键：settings 里的 analysis 一组、run.options["analysis"]
 SETTINGS_KEY = "analysis"
 
-Op = Literal["decompose", "baseline", "trend", "differ", "comparable", "reconcile", "cochange"]
-OPS: tuple[str, ...] = ("decompose", "baseline", "trend", "differ", "comparable", "reconcile", "cochange")
+Op = Literal[
+    "decompose", "baseline", "trend", "differ", "comparable", "reconcile", "cochange",
+    "rca", "cohort", "funnel", "forecast",
+]
+OPS: tuple[str, ...] = (
+    "decompose", "baseline", "trend", "differ", "comparable", "reconcile", "cochange",
+    "rca", "cohort", "funnel", "forecast",
+)
 #: 有模式的算子和它们的模式；其余算子 mode 为 None
 MODES: dict[str, tuple[str, ...]] = {
     "decompose": ("additive", "ratio", "factor"),
     "differ": ("rate", "mean", "rows"),
+    "forecast": ("forecast", "pacing"),
 }
 #: 每个算子（和模式）的方法名与版本：改算法就升版本号，结论里记下实际用的那一版
 METHODS: dict[tuple[str, str | None], str] = {
@@ -52,6 +59,11 @@ METHODS: dict[tuple[str, str | None], str] = {
     ("comparable", None): "comparable@2",
     ("reconcile", None): "reconcile@1",
     ("cochange", None): "cochange.mad@1",
+    ("rca", None): "rca.adtributor@1",
+    ("cohort", None): "cohort.retention@1",
+    ("funnel", None): "funnel.conversion@1",
+    ("forecast", "forecast"): "forecast.damped_seasonal@1",
+    ("forecast", "pacing"): "forecast.pacing@1",
 }
 #: agent 分析工具的名字（tools/builtin 里注册），一个算子一个工具：参数各自聚焦，模型少写错
 TOOL_NAMES: dict[str, str] = {op: f"analysis_{op}" for op in OPS}
@@ -60,9 +72,11 @@ TOOL_NAMES: dict[str, str] = {op: f"analysis_{op}" for op in OPS}
 OP_LABELS: dict[str, str] = {
     "decompose": "变化拆解", "baseline": "波动基线", "trend": "趋势判断", "differ": "差异检验", "comparable": "可比性检查",
     "reconcile": "跨源对账", "cochange": "伴随异动",
+    "rca": "多维根因", "cohort": "队列留存", "funnel": "转化漏斗", "forecast": "预测与流速",
 }
 MODE_LABELS: dict[str, str] = {
     "additive": "可加", "ratio": "比率", "factor": "乘积", "rate": "比率", "mean": "均值", "rows": "逐行明细",
+    "forecast": "区间预测", "pacing": "目标流速",
 }
 
 
@@ -87,6 +101,10 @@ VERDICTS: dict[str, tuple[str, ...]] = {
     "comparable": ("comparable", "conditional", "incomparable"),
     "reconcile": ("aligned", "diverged", "missing_counterpart"),
     "cochange": ("co_anomalous", "target_normal", "primary_normal"),
+    "rca": ("localized", "concentrated", "dispersed", "flat", "unclosed"),
+    "cohort": ("expansion", "cliff_dropoff", "gradual_decay", "stable"),
+    "funnel": ("bottleneck", "segment_bottleneck", "smooth"),
+    "forecast": ("rising", "falling", "stable", "ahead", "on_track", "at_risk"),
 }
 #: 算不了的原因（细案 01 §8.2）。算不了也记成结论：写作者可以照实写「历史只有 5 周，判断不了是否异常」。最后两种是分析卡
 #: 里随数据变化的调用错误记成的（analysis.run 的 refuse_data_errors，见 app/analysis 的 DATA_ERRORS）：parent_refused 上一层
@@ -101,7 +119,7 @@ REASONS: tuple[str, ...] = (
 CAVEATS: tuple[str, ...] = (
     "offset", "simpson", "small_denominator", "record_high", "record_low", "weekday_effect",
     "multiple_comparisons", "outlier_sensitive", "small_sample", "measure_unlabeled", "null_values",
-    "headline_basis", "comparability", "partial_periods", "untested",
+    "headline_basis", "comparability", "partial_periods", "untested", "holiday_promo",
 )
 
 # --------------------------------------------------------------------------

@@ -825,11 +825,12 @@ function useSelectionPick(root: RefObject<HTMLElement | null>, anchor: RefObject
       if (!el || !origin || !sel || sel.isCollapsed || !sel.rangeCount) { setPick(null); return }
       const range = sel.getRangeAt(0)
       const at = (n: Node) => (n instanceof Element ? n : n.parentElement)
-      const inside = (x: Element | null) => !!x && el.contains(x) && !!x.closest('[data-block]') && !x.closest('[data-evidence-panel]')
+      const inside = (x: Element | null) => !!x && el.contains(x) && !!x.closest('[data-block]')
+        && !x.closest('[data-evidence-panel], [data-result-toolbar], [data-smart-chart]')
       const start = at(range.startContainer)
       if (!inside(start) || !inside(at(range.endContainer))) { setPick(null); return }
       const frag = range.cloneContents()
-      frag.querySelectorAll('[data-inquiry-ask], .ev-tag, .ev-badge, .ev-caliber, .sr-only').forEach((n) => n.remove())
+      frag.querySelectorAll('[data-inquiry-ask], [data-result-toolbar], [data-smart-chart], .ev-tag, .ev-badge, .ev-caliber, .sr-only').forEach((n) => n.remove())
       const quote = (frag.textContent ?? '').replace(/\s+/g, ' ').trim()
       if ([...quote].length < 2) { setPick(null); return }
       const rects = range.getClientRects()
@@ -1047,6 +1048,8 @@ const DocBlock = memo(function DocBlock({ block, dense, doc, visual, current, ac
         (cells.get(`${row}:${col}`) ?? []).map((u) => unit(u, { tag: false }))
       const head = Array.from({ length: cols }, (_, c) => text(-1, c))
       const rows = rowIds.map((r) => Array.from({ length: cols }, (_, c) => text(r, c)))
+      const rawColumns = head.map((h) => h.replace(/\*\*|__|`/g, '').trim())
+      const rawRows = rows.map((r) => r.map((c) => c.replace(/\*\*|__|`/g, '').trim()))
       return (
         <BlockView dense={dense} root={root} shape={{
           kind: 'table',
@@ -1054,6 +1057,8 @@ const DocBlock = memo(function DocBlock({ block, dense, doc, visual, current, ac
           rows: rowIds.map((r) => Array.from({ length: cols }, (_, c) => node(r, c))),
           numeric: numericColumns(head, rows),
           csv: () => [head, ...rows].map((r) => r.map((v) => (/[",\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v)).join(',')).join('\n'),
+          rawColumns,
+          rawRows,
         }} />
       )
     }

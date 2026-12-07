@@ -38,8 +38,9 @@ from app.core.config import settings
 #: 开登录时匿名也能访问的接口
 _PUBLIC = frozenset({"/api/health", "/api/auth/me", "/api/auth/login", "/api/auth/logout", "/api/auth/oidc/start",
                      "/api/auth/oidc/callback", "/api/auth/jwks", "/api/auth/bootstrap"})
-#: 只认签名、不走会话的入站钩子（也不查 CSRF：调用方是外部系统，没有浏览器的 Origin）
+#: 只认签名、不走会话的入站钩子与企业 IM 回调（也不查 CSRF：调用方是外部系统，没有浏览器的 Origin）
 _HOOKS = "/api/hooks/"
+_IM_BOTS = "/api/im/"
 #: 分享链接的读接口（04 细案 C2）：不用登录，接口里只认请求头 X-AgentLab-Share，会话有没有都不看。只有 GET：非 GET 照常查 CSRF
 _SHARES = "/api/shares/"
 #: FastAPI 自带的接口说明（main.py 里 FastAPI() 的缺省地址）：开登录时要搭建者
@@ -154,7 +155,7 @@ class AuthMiddleware:
 
         path = scope.get("path") or ""
         is_api = path.startswith("/api/")
-        if scope["type"] == "http" and is_api and not path.startswith(_HOOKS) \
+        if scope["type"] == "http" and is_api and not path.startswith(_HOOKS) and not path.startswith(_IM_BOTS) \
                 and scope.get("method", "GET").upper() not in _SAFE_METHODS:
             if CSRF_HEADER not in headers:
                 await _reply(send, 403, "请求缺少来源标记，已拒绝。请从 AgentLab 页面操作", "csrf_header")
@@ -178,7 +179,7 @@ class AuthMiddleware:
             await send({"type": "websocket.close", "code": 1008})
             return
         if (scope["type"] == "http" and is_api and not principal.username and path not in _PUBLIC
-                and not path.startswith(_HOOKS) and not path.startswith(_SHARES)):
+                and not path.startswith(_HOOKS) and not path.startswith(_IM_BOTS) and not path.startswith(_SHARES)):
             await _reply(send, 401, "请先登录", AUTH_REQUIRED)
             return
         if scope["type"] == "http" and _is_docs(path) and (refused := refusal(principal, "builder")) is not None:
