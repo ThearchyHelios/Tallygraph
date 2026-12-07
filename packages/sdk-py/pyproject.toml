@@ -1,0 +1,16 @@
+[project]
+name = "agentlab-sdk"
+version = "0.2.0"
+description = "AgentLab Harness Python SDK — 类型安全的远程/进程内 Harness 客户端"
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.28",
+    "pydantic>=2.9",
+]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]

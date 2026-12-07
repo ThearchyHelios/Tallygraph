@@ -1,3 +1,4 @@
+import { resolve } from 'node:path'
 import { defineConfig, searchForWorkspaceRoot } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
@@ -17,6 +18,11 @@ const CACHE_DIR = process.env.AGENTLAB_VITE_CACHE_DIR || (NO_WATCH ? 'node_modul
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],
+  resolve: {
+    alias: {
+      '@agentlab/sdk': resolve(__dirname, '../packages/sdk-ts/src/index.ts'),
+    },
+  },
   ...(CACHE_DIR ? { cacheDir: CACHE_DIR } : {}),
   build: {
     rollupOptions: {
@@ -33,7 +39,11 @@ export default defineConfig({
     port: 5273,
     ...(NO_WATCH ? { watch: null, hmr: false } : {}),
     // 缓存放到项目外面（/tmp 下）时要放行它：默认只放行项目目录
-    ...(CACHE_DIR ? { fs: { allow: [searchForWorkspaceRoot(process.cwd()), CACHE_DIR] } } : {}),
+    fs: {
+      allow: CACHE_DIR
+        ? [searchForWorkspaceRoot(process.cwd()), resolve(__dirname, '../packages'), CACHE_DIR]
+        : [searchForWorkspaceRoot(process.cwd()), resolve(__dirname, '../packages')],
+    },
     proxy: {
       // 前端开发服务器代理到后端，省掉跨域配置
       '/api': { target: `http://127.0.0.1:${API_PORT}`, changeOrigin: true, ws: true },

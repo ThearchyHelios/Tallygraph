@@ -37,6 +37,7 @@ from app.api import ontology as ontology_api
 from app.api import semantic_metrics as semantic_metrics_api
 # 前沿生态与多格式交付（MCP Streamable HTTP、A2A 协作协议、OpenTelemetry 观测、Office/SVG 导出、IM 双向回调）
 from app.api import a2a as a2a_api, exports as exports_api, mcp_server as mcp_server_api, telemetry as telemetry_api
+import app.harness as harness_api
 from app.notify import im_bot as im_bot_api
 from app.api.coded import CodedHTTPException, coded_handler
 from app.api.deps import chat_scope, evidence_scope, private_run_scope, require_role, role_by_method, run_scope
@@ -470,6 +471,8 @@ for router, guard in (
     (a2a_api.router, _USER),
     (telemetry_api.router, _ADMIN),
     (im_bot_api.router, []),
+    # Full Harness 无头会话、认知 LSP 诊断、子 Agent 核查、固化编排与离线封存
+    (harness_api.router, _BUILDER),
 ):
     app.include_router(router, dependencies=guard)
 

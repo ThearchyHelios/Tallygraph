@@ -13,7 +13,10 @@
     "isolatedModules": true,
     "verbatimModuleSyntax": true,
     "types": ["vite/client"],
-    "paths": { "@/*": ["./src/*"] }
+    "paths": {
+      "@/*": ["./src/*"],
+      "@agentlab/sdk": ["../packages/sdk-ts/src/index.ts"]
+    }
   },
-  "include": ["src"]
+  "include": ["src", "../packages/sdk-ts/src"]
 }

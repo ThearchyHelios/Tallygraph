@@ -1,0 +1,1237 @@
+"""5. `tool` — 五大一等领域工具集与会话证据台账桥接器（对标 OpenCode `tool/`）。
+
+将以下五大领域能力统一封装为 LangChain `StructuredTool` 与可直接编程调用的原语：
+1. **数据源（Datasource）**：`datasource_list`、`datasource_schema`（附数据目录防错事实与遮罩脱敏）、`datasource_query`（只读守卫 + 自动入账 `Q1..Qn` + 实时认知 LSP 诊断）；
+2. **数据目录（Data Catalog）**：`catalog_inspect`、`catalog_check_sql`、`catalog_propose_fact`、`catalog_entities`；
+3. **受管口径与语义层（Caliber & Semantic Layer）**：`caliber_list`、`caliber_query`、`caliber_prove_sql`、`caliber_interchange`（OSI / dbt MetricFlow 互转与口径卡晋升）；
+4. **确定性分析算子（Deterministic Analysis）**：复用 `AnalysisScope` 挂载平台全部 11 种确定性统计/业务分析算子（`analysis_decompose`、`analysis_baseline`、`analysis_trend`、`analysis_differ`、`analysis_comparable`、`analysis_rca`、`analysis_cohort`、`analysis_funnel`、`analysis_forecast`、`analysis_reconcile`、`analysis_cochange`），结论自动落盘为 `A1..An`；
+5. **工作流编排与固化（Workflow Orchestration — 3A 双核协同）**：`workflow_list`、`workflow_inspect`、`workflow_lint`（G1–G5 门禁检查）、`workflow_solidify`（将当前会话中已核实的取数、口径与出具契约一键编译固化为可发布 DAG 工作流）。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import json
+from typing import Any, Literal
+
+from langchain_core.tools import BaseTool, StructuredTool
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+
+from agentlab_harness.bus import HarnessBus, harness_bus
+from agentlab_harness.config import HarnessConfig
+from agentlab_harness.diagnostics import (
+    SqlDiagnosticsReport,
+    diagnose_sql,
+    prove_caliber_equivalence,
+)
+from agentlab_harness.permission import (
+    PermissionBroker,
+    classify_sql_effect,
+    permission_broker,
+)
+
+MASKED_PLACEHOLDER = "已遮罩"
+
+
+@dataclass
+class HarnessToolContext:
+    """单次会话/轮次共享的证据台账与权限诊断上下文。"""
+
+    session_id: str
+    turn_id: str
+    run_id: str
+    mode: str
+    config: HarnessConfig
+    evidence_catalog: dict[str, dict[str, Any]] = field(default_factory=dict)
+    sql_reports: dict[str, SqlDiagnosticsReport] = field(default_factory=dict)
+    masked_columns: dict[str, list[str]] = field(default_factory=dict)
+    always_allowed: set[str] = field(default_factory=set)
+    interactive_permissions: bool = False
+    analysis_scope: Any = None
+    bus: HarnessBus = field(default_factory=lambda: harness_bus)
+    permissions: PermissionBroker = field(default_factory=lambda: permission_broker)
+    solidified_workflows: list[dict[str, Any]] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if self.analysis_scope is None:
+            from app.analysis.contract import InputSnapshot
+            from app.core.artifact_store import load as load_artifact
+            from app.tools.analysis import AnalysisScope
+
+            scope = AnalysisScope(node_id="harness_agent")
+            # 将跨轮已有的 Q1..Qn 快照预热进 AnalysisScope，支持多轮追问下钻分析
+            for alias, entry in self.evidence_catalog.items():
+                if isinstance(entry, dict) and entry.get("kind") == "query":
+                    art_id = str(entry.get("artifact") or "")
+                    snap_data = load_artifact(art_id) if art_id else None
+                    if isinstance(snap_data, dict):
+                        try:
+                            scope.add_query(
+                                alias,
+                                InputSnapshot(
+                                    artifact=art_id,
+                                    source=str(entry.get("source") or ""),
+                                    sql=str(entry.get("sql") or ""),
+                                    columns=list(snap_data.get("columns") or []),
+                                    rows=list(snap_data.get("rows") or []),
+                                    truncated=bool(snap_data.get("truncated", False)),
+                                ),
+                            )
+                        except Exception:  # noqa: BLE001
+                            pass
+            self.analysis_scope = scope
+
+    def next_query_alias(self) -> str:
+        existing = [
+            int(k[1:])
+            for k in self.evidence_catalog
+            if k.startswith("Q") and k[1:].isdigit()
+        ]
+        nxt = (max(existing) + 1) if existing else 1
+        return f"Q{nxt}"
+
+    def next_metric_alias(self) -> str:
+        existing = [
+            int(k[1:])
+            for k in self.evidence_catalog
+            if k.startswith("M") and k[1:].isdigit()
+        ]
+        nxt = (max(existing) + 1) if existing else 1
+        return f"M{nxt}"
+
+
+# ---------------------------------------------------------------------------
+# Pydantic Tool Schemas
+# ---------------------------------------------------------------------------
+
+
+class EmptyArgs(BaseModel):
+    pass
+
+
+class SchemaArgs(BaseModel):
+    datasource: str = Field(description="数据源名称（见 datasource_list）")
+    tables: list[str] | None = Field(default=None, description="可选：只查看指定的表名列表；留空查看该源全部表概览与结构")
+
+
+class QueryArgs(BaseModel):
+    datasource: str = Field(description="数据源名称")
+    sql: str = Field(description="只读 SELECT / WITH 查询语句；所有聚合与比率须在 SQL 中直接算出以便单元格引用")
+
+
+class CatalogInspectArgs(BaseModel):
+    datasource: str = Field(description="数据源名称")
+    table: str | None = Field(default=None, description="可选：指定物理表名查看完整字段级目录、有效记录条件与码值")
+
+
+class CatalogCheckSqlArgs(BaseModel):
+    datasource: str = Field(description="数据源名称")
+    sql: str = Field(description="待静态检查的 SQL 语句")
+
+
+class CatalogProposeFactArgs(BaseModel):
+    datasource: str = Field(description="数据源名称")
+    table: str = Field(description="物理表名")
+    grain: str | None = Field(default=None, description="表粒度说明（一行代表什么）")
+    business_date: str | None = Field(default=None, description="约定业务日期列名")
+    valid_filter: str | None = Field(default=None, description="有效记录过滤 SQL 条件（如 status != 'cancelled'）")
+    column: str | None = Field(default=None, description="可选：要补充目录说明的列名")
+    column_meaning: str | None = Field(default=None, description="列业务含义")
+    measure_type: Literal["additive", "stock", "ratio", "non_additive"] | None = Field(
+        default=None,
+        description="度量可加性分类：additive(可加) / stock(存量不可跨期相加) / ratio(比率不可直接相加平均) / non_additive",
+    )
+    confirm: bool = Field(default=False, description="是否直接标记为人工已确认（需要 catalog_confirm 权限）；默认 false 记为推断提议")
+    reason: str = Field(default="", description="提出该目录事实的依据说明")
+
+
+class CaliberQueryArgs(BaseModel):
+    metric_key: str = Field(description="受管语义指标标识 key（见 caliber_list）")
+    date_from: str | None = Field(default=None, description="起始业务日期 YYYY-MM-DD")
+    date_to: str | None = Field(default=None, description="结束业务日期 YYYY-MM-DD")
+    group_by: list[str] | None = Field(default=None, description="按声明的维度 key 分组下钻")
+    group_by_date: bool = Field(default=False, description="是否按时间序列分组输出")
+    time_grain: Literal["day", "month", "hour"] | None = Field(default=None, description="时间分组粒度")
+    filters: dict[str, Any] | None = Field(default=None, description="按业务维度过滤键值")
+    limit: int = Field(default=200, ge=1, le=1000, description="最大返回行数")
+
+
+class CaliberProveArgs(BaseModel):
+    sql: str = Field(description="待核验等价性的 SQL 查询")
+    metric_key: str | None = Field(default=None, description="可选：指定对比的语义指标 key；留空则自动与同源全部启用态口径逐一比对")
+    datasource: str | None = Field(default=None, description="可选：数据源名称（提供方言与表结构辅助判定）")
+
+
+class CaliberInterchangeArgs(BaseModel):
+    action: Literal["export_osi", "export_metricflow_yaml", "promote_to_caliber"] = Field(
+        description="动作：导出 OSI JSON、导出 dbt MetricFlow YAML，或将指标晋升为受管口径卡四节点工作流草稿"
+    )
+    metric_key: str | None = Field(default=None, description="promote_to_caliber 时必填的目标语义指标 key")
+
+
+class WorkflowInspectArgs(BaseModel):
+    workflow_id: str = Field(description="工作流 ID")
+
+
+class WorkflowLintArgs(BaseModel):
+    workflow_id: str = Field(description="要执行发布门禁检查的工作流 ID")
+    level: Literal["published", "governed"] = Field(default="governed", description="目标发布等级：published 或 governed（G1–G5 严格门禁）")
+
+
+class WorkflowSolidifyArgs(BaseModel):
+    name: str = Field(description="固化生成的受管工作流名称")
+    description: str = Field(default="", description="工作流用途与口径说明")
+    report_template: str | None = Field(
+        default=None,
+        description="可选：报告撰写节点的引用模板文本（含 [[m:...]] 或 [[v:...]]）；留空则按当前会话证据自动生成受控指标出具图",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _format_markdown_preview(columns: list[str], rows: list[list[Any]], *, max_rows: int = 20) -> str:
+    if not columns:
+        return "（无返回列）"
+    if not rows:
+        return f"列：`{', '.join(columns)}`\n（查询返回 0 行记录）"
+    head = "| row | " + " | ".join(str(c) for c in columns) + " |"
+    sep = "| --- | " + " | ".join("---" for _ in columns) + " |"
+    body_lines = []
+    for idx, r in enumerate(rows[:max_rows]):
+        cells = [str(v) if v is not None else "NULL" for v in r]
+        body_lines.append(f"| r{idx} | " + " | ".join(cells) + " |")
+    out = "\n".join([head, sep, *body_lines])
+    if len(rows) > max_rows:
+        out += f"\n…（共 {len(rows)} 行，预览前 {max_rows} 行；可写 `[[table:Q编号]]` 渲染完整快照）"
+    return out
+
+
+async def _find_datasource(db_session: Any, name_or_id: str) -> Any:
+    from app.db.models import DataSource
+
+    ds = (
+        await db_session.execute(
+            select(DataSource).where((DataSource.name == name_or_id) | (DataSource.id == name_or_id))
+        )
+    ).scalar_one_or_none()
+    if ds is None:
+        available = [
+            r.name
+            for r in (await db_session.execute(select(DataSource).order_by(DataSource.name))).scalars()
+        ]
+        raise ValueError(
+            f"数据源 `{name_or_id}` 不存在。"
+            + (f"当前可用数据源：{', '.join(available)}" if available else "当前尚未接入任何数据源。")
+        )
+    return ds
+
+
+async def execute_and_record_query(
+    ctx: HarnessToolContext,
+    *,
+    datasource_name: str,
+    sql: str,
+    direct_metric_key: str | None = None,
+) -> tuple[str, dict[str, Any], SqlDiagnosticsReport]:
+    """执行只读守卫查询、脱敏遮罩列、落盘 SHA-256 快照、登记证据台账 `Qn` 并运行认知 LSP 诊断。"""
+    from app.analysis.contract import InputSnapshot
+    from app.core.artifact_store import put_json
+    from app.data.catalog import read_catalog
+    from app.data.engine import masked_columns as get_masked_columns, run_query
+    from app.data.guard import check as guard_check
+    from app.db.base import SessionLocal
+
+    effect = classify_sql_effect(sql)
+    perm_cat = "datasource_write" if effect == "write" else "datasource_read"
+    await ctx.permissions.check_or_ask(
+        session_id=ctx.session_id,
+        turn_id=ctx.turn_id,
+        category=perm_cat,
+        tool_name="datasource_query",
+        summary=f"对数据源 `{datasource_name}` 执行 {effect.upper()} SQL",
+        arguments={"datasource": datasource_name, "sql": sql},
+        mode=ctx.mode,
+        config=ctx.config,
+        always_allowed=ctx.always_allowed,
+        interactive_wait=ctx.interactive_permissions,
+    )
+
+    async with SessionLocal() as db:
+        ds = await _find_datasource(db, datasource_name)
+        is_ro = bool(ds.readonly or ctx.mode == "governed" or effect == "read")
+        guard_check(sql, readonly=is_ro, source_name=ds.name, dialect=ds.kind)
+
+        qres = await run_query(ds, sql)
+        mask_cols = get_masked_columns(ds.options)
+        if mask_cols:
+            from app.engine.masking import mask_query_result
+
+            ctx.masked_columns[ds.name] = list(mask_cols)
+            qmask = mask_query_result(
+                {
+                    "sql": qres.sql or sql,
+                    "columns": list(qres.columns),
+                    "rows": [list(r) for r in qres.rows],
+                    "column_types": dict(qres.column_types or {}),
+                },
+                mask_cols,
+                ds.kind,
+                schema=ds.schema_cache,
+            )
+            clean_rows = [list(r) for r in (qmask.payload.get("rows") or [])]
+        else:
+            clean_rows = [list(row) for row in qres.rows]
+
+        # 冻结当时的表结构与目录快照
+        cat_entries = await read_catalog(db, ds.id)
+        schema_snap_payload = {
+            "source": ds.name,
+            "kind": ds.kind,
+            "schema_cache": ds.schema_cache or {},
+            "catalog_versions": {t: e.version for t, e in cat_entries.items()},
+            "masked_columns": mask_cols,
+        }
+        schema_art_id = await put_json(
+            schema_snap_payload,
+            kind="schema_snapshot",
+            run_id=ctx.run_id,
+            node_id="agent1",
+            meta={"source": ds.name},
+        )
+
+        alias = ctx.next_query_alias()
+        snap_payload = {
+            "alias": alias,
+            "source": ds.name,
+            "kind": ds.kind,
+            "sql": qres.sql or sql,
+            "columns": list(qres.columns),
+            "column_types": qres.column_types or {},
+            "rows": clean_rows,
+            "row_count": qres.row_count,
+            "truncated": qres.truncated,
+            "elapsed_ms": qres.elapsed_ms,
+            "masked_columns": mask_cols,
+            "schema_artifact": schema_art_id,
+        }
+        art_id = await put_json(
+            snap_payload,
+            kind="query_snapshot",
+            run_id=ctx.run_id,
+            node_id="agent1",
+            meta={"alias": alias, "source": ds.name},
+        )
+
+        diag_report = await diagnose_sql(
+            db,
+            alias=alias,
+            source=ds,
+            sql=qres.sql or sql,
+            columns=list(qres.columns),
+            rows=clean_rows,
+            direct_metric_key=direct_metric_key,
+            cfg=ctx.config.diagnostics,
+        )
+
+    ledger_entry = {
+        "kind": "query",
+        "alias": alias,
+        "artifact": art_id,
+        "schema_artifact": schema_art_id,
+        "source": ds.name,
+        "sql": qres.sql or sql,
+        "columns": list(qres.columns),
+        "row_count": qres.row_count,
+        "truncated": qres.truncated,
+        "elapsed_ms": qres.elapsed_ms,
+        "caliber_proof": diag_report.caliber_proof.to_dict() if diag_report.caliber_proof else None,
+        "zero_columns": diag_report.zero_columns,
+    }
+    ctx.evidence_catalog[alias] = ledger_entry
+    ctx.sql_reports[alias] = diag_report
+
+    if ctx.analysis_scope is not None:
+        try:
+            ctx.analysis_scope.add_query(
+                alias,
+                InputSnapshot(
+                    artifact=art_id,
+                    source=ds.name,
+                    sql=qres.sql or sql,
+                    columns=list(qres.columns),
+                    rows=clean_rows,
+                    truncated=qres.truncated,
+                ),
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    ctx.bus.publish(
+        "evidence.recorded",
+        session_id=ctx.session_id,
+        turn_id=ctx.turn_id,
+        run_id=ctx.run_id,
+        data={"alias": alias, "entry": ledger_entry},
+    )
+    if diag_report.diagnostics or diag_report.caliber_proof:
+        ctx.bus.publish(
+            "diagnostics.published",
+            session_id=ctx.session_id,
+            turn_id=ctx.turn_id,
+            run_id=ctx.run_id,
+            data={"phase": "sql", "report": diag_report.to_dict()},
+        )
+    return alias, snap_payload, diag_report
+
+
+async def solidify_session_to_workflow(
+    *,
+    session_id: str,
+    evidence_catalog: dict[str, dict[str, Any]],
+    name: str,
+    description: str = "",
+    report_template: str | None = None,
+) -> dict[str, Any]:
+    """【3A 双核协同核心】将当前 Harness 会话已跑通的查询、口径与报告引用固化为受管 DAG 工作流。"""
+    from app.core.artifact_store import graph_hash
+    from app.data import sqlcheck
+    from app.db.base import SessionLocal
+    from app.db.models import Workflow
+    from app.engine import governance
+    from app.engine.schema import GraphSpec
+    from app.providers.factory import list_providers
+
+    queries = [
+        (alias, entry)
+        for alias, entry in evidence_catalog.items()
+        if isinstance(entry, dict) and entry.get("kind") == "query"
+    ]
+    if not queries:
+        raise ValueError("当前会话尚无已入账的查询快照（Q1..Qn），请先完成取数核实后再固化为工作流。")
+
+    nodes: list[dict[str, Any]] = [
+        {
+            "id": "input_main",
+            "type": "input",
+            "position": {"x": 80, "y": 180},
+            "data": {
+                "label": "运行参数",
+                "config": {
+                    "fields": [
+                        {"name": "note", "label": "运行备注", "type": "text", "required": False},
+                    ]
+                },
+            },
+        }
+    ]
+    edges: list[dict[str, Any]] = []
+    metric_defs: list[dict[str, Any]] = []
+    query_node_ids: list[str] = []
+
+    for idx, (alias, q_entry) in enumerate(queries):
+        q_node_id = f"pull_{alias.lower()}"
+        query_node_ids.append(q_node_id)
+        src_name = str(q_entry.get("source") or "")
+        sql_text = str(q_entry.get("sql") or "")
+        cols = list(q_entry.get("columns") or [])
+        nodes.append(
+            {
+                "id": q_node_id,
+                "type": "tool",
+                "position": {"x": 320, "y": 100 + idx * 140},
+                "data": {
+                    "label": f"取数 {alias} ({src_name})",
+                    "config": {
+                        "tool": f"db_query__{src_name}",
+                        "args": {"sql": sql_text},
+                    },
+                },
+            }
+        )
+        edges.append({"id": f"e_in_{q_node_id}", "source": "input_main", "target": q_node_id})
+
+        for c in cols[:6]:
+            c_clean = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in str(c).lower()).strip("_")
+            if not c_clean or not c_clean[0].isalpha():
+                c_clean = f"col_{c_clean or 'val'}"
+            m_id = f"{alias.lower()}_{c_clean}"[:48]
+            metric_defs.append(
+                {
+                    "id": m_id,
+                    "label": f"{alias}.{c}",
+                    "expression": f"cell(nodes.{q_node_id}, 0, '{c}')",
+                    "precision": 2,
+                }
+            )
+
+    caliber_node_id = "caliber_card"
+    nodes.append(
+        {
+            "id": caliber_node_id,
+            "type": "metrics",
+            "position": {"x": 600, "y": 180},
+            "data": {
+                "label": "受控口径卡",
+                "config": {
+                    "caliber_name": name,
+                    "caliber_version": 1,
+                    "metrics": metric_defs,
+                },
+            },
+        }
+    )
+    for q_nid in query_node_ids:
+        edges.append({"id": f"e_{q_nid}_cal", "source": q_nid, "target": caliber_node_id})
+
+    default_tpl_lines = [f"# {name} 出具报告", ""]
+    for m_def in metric_defs[:8]:
+        default_tpl_lines.append(f"- **{m_def['label']}**：[[m:{m_def['id']}]]")
+    prompt_body = report_template or (
+        "请严格使用下方受控口径指标标记撰写简明报告，严禁编写任何裸数字：\n\n" + "\n".join(default_tpl_lines)
+    )
+
+    nodes.extend(
+        [
+            {
+                "id": "report_writer",
+                "type": "report",
+                "position": {"x": 860, "y": 180},
+                "data": {
+                    "label": "引用填值报告",
+                    "config": {
+                        "prompt": prompt_body,
+                        "on_violation": "fail",
+                        "max_repairs": 1,
+                    },
+                },
+            },
+            {
+                "id": "formal_output",
+                "type": "output",
+                "position": {"x": 1120, "y": 180},
+                "data": {
+                    "label": "三档契约出具",
+                    "config": {
+                        "format": "markdown",
+                        "template": "{{ nodes.report_writer }}",
+                        "issuance_contract": {
+                            "enabled": True,
+                            "metrics_from": [caliber_node_id],
+                            "report_from": "report_writer",
+                            "required_metrics": [m["id"] for m in metric_defs[:3]],
+                        },
+                    },
+                },
+            },
+        ]
+    )
+    edges.extend(
+        [
+            {"id": "e_cal_rep", "source": caliber_node_id, "target": "report_writer"},
+            {"id": "e_rep_out", "source": "report_writer", "target": "formal_output"},
+        ]
+    )
+
+    graph: dict[str, Any] = {"nodes": nodes, "edges": edges}
+    g_hash = graph_hash(graph)
+
+    async with SessionLocal() as db:
+        wf = Workflow(
+            name=name,
+            description=description or f"由 Harness 会话 {session_id[:10]} 固化的受管可追溯工作流",
+            graph=graph,
+            tags=["harness", "solidified"],
+            origin={"kind": "harness_session", "session_id": session_id},
+        )
+        db.add(wf)
+        await db.commit()
+        await db.refresh(wf)
+
+        # 运行治理门禁预检（G1–G5 + 数据目录 SQL 检查）
+        lint_issues: list[dict[str, Any]] = []
+        lint_ok = True
+        try:
+            spec = GraphSpec.model_validate(graph)
+            src_names = {str(e.get("source") or "") for _, e in queries if e.get("source")}
+            checkers = await sqlcheck.load_checkers_by_name(db, src_names) if src_names else {}
+            providers = await list_providers(db)
+            vres = governance.lint_for_publish(spec, level="published", checkers=checkers, providers=providers)
+            lint_ok = bool(getattr(vres, "valid", True))
+            for issue in getattr(vres, "issues", []) or []:
+                lint_issues.append(
+                    {
+                        "level": getattr(issue, "level", "warning"),
+                        "message": getattr(issue, "message", str(issue)),
+                        "node_id": getattr(issue, "node_id", None),
+                    }
+                )
+        except Exception as exc:  # noqa: BLE001
+            lint_issues.append({"level": "info", "message": f"门禁静态预检提示：{exc}"})
+
+    return {
+        "workflow_id": wf.id,
+        "name": wf.name,
+        "graph_hash": g_hash,
+        "nodes_count": len(nodes),
+        "metrics_count": len(metric_defs),
+        "lint_valid": lint_ok,
+        "lint_issues": lint_issues,
+        "studio_path": f"/studio?workflow={wf.id}",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Build LangChain StructuredTools for the Agent Loop
+# ---------------------------------------------------------------------------
+
+
+async def build_harness_tools(ctx: HarnessToolContext) -> list[BaseTool]:
+    """按当前会话模式装配五大一等领域工具集。"""
+    from app.core.artifact_store import load as load_artifact
+    from app.data import catalog as data_catalog, sqlcheck
+    from app.data.engine import masked_columns as get_masked_columns
+    from app.data.entities import list_entities
+    from app.data.semantic_interchange import (
+        export_semantic_interchange,
+        promote_metric_to_caliber,
+    )
+    from app.data.semantic_metrics import compile_metric_sql, get_metric, list_metrics, metric_to_dict
+    from app.db.base import SessionLocal
+    from app.db.models import DataSource, Workflow
+    from app.tools.analysis import ANALYSIS_TOOLS, SCOPE_KEY
+    from app.tools.registry import ToolContext, Versions, build_tools
+
+    async def _datasource_list() -> str:
+        async with SessionLocal() as db:
+            sources = list((await db.execute(select(DataSource).order_by(DataSource.name))).scalars())
+            if not sources:
+                return "当前尚未配置任何数据源。"
+            lines = ["# 已接入数据源清单"]
+            for ds in sources:
+                tables = ((ds.schema_cache or {}).get("tables") or {}) if isinstance(ds.schema_cache, dict) else {}
+                cat_map = await data_catalog.read_catalog(db, ds.id)
+                masks = get_masked_columns(ds.options)
+                lines.append(
+                    f"- **`{ds.name}`** (`{ds.kind}`, {'只读' if ds.readonly else '可读写'})："
+                    f"共 {len(tables)} 张表，已建数据目录 {len(cat_map)} 张"
+                    + (f"，遮罩敏感列 {len(masks)} 个" if masks else "")
+                    + (f" — {ds.description}" if ds.description else "")
+                )
+            return "\n".join(lines)
+
+    async def _datasource_schema(datasource: str, tables: list[str] | None = None) -> str:
+        async with SessionLocal() as db:
+            ds = await _find_datasource(db, datasource)
+            schema_tables = ((ds.schema_cache or {}).get("tables") or {}) if isinstance(ds.schema_cache, dict) else {}
+            if not schema_tables:
+                from app.data.introspect import introspect as introspect_datasource
+
+                schema_data = await introspect_datasource(ds)
+                ds.schema_cache = schema_data
+                await db.commit()
+                schema_tables = (schema_data or {}).get("tables") or {}
+
+            cat_map = await data_catalog.read_catalog(db, ds.id)
+            masks = {m.lower() for m in get_masked_columns(ds.options)}
+            wanted = [t for t in (tables or list(schema_tables.keys())) if t in schema_tables]
+            if not wanted:
+                return f"数据源 `{ds.name}` 可用表：{', '.join(schema_tables.keys()) or '（无）'}"
+
+            out = [f"# 数据源 `{ds.name}` (`{ds.kind}`) 表结构与数据目录事实"]
+            for t_name in wanted[:25]:
+                t_info = schema_tables.get(t_name) or {}
+                cols = t_info.get("columns") or []
+                out.append(f"\n## 表 `{t_name}`")
+                entry = cat_map.get(t_name)
+                if entry is not None and entry.notes:
+                    clean_notes = data_catalog.scrub_masked_columns(entry.notes, masks) if masks else entry.notes
+                    rendered_notes = data_catalog.render_table_notes(clean_notes)
+                    if rendered_notes:
+                        out.append("【数据目录事实】\n" + rendered_notes)
+                col_lines = []
+                for col in cols[:80]:
+                    c_name = str(col.get("name") or "")
+                    c_type = str(col.get("type") or "")
+                    is_masked = c_name.lower() in masks
+                    if is_masked:
+                        col_lines.append(f"  - `{c_name}` ({c_type}) [已遮罩敏感列]")
+                    else:
+                        pk_tag = " PK" if col.get("primary_key") else ""
+                        comment = f" — {col['comment']}" if col.get("comment") else ""
+                        col_lines.append(f"  - `{c_name}` ({c_type}{pk_tag}){comment}")
+                out.extend(col_lines)
+            return "\n".join(out)
+
+    async def _datasource_query(datasource: str, sql: str) -> str:
+        alias, snap, diag = await execute_and_record_query(
+            ctx,
+            datasource_name=datasource,
+            sql=sql,
+        )
+        parts = [
+            f"【证据 {alias}】数据源 `{snap['source']}` · 返回 {snap['row_count']} 行（耗时 {snap['elapsed_ms']}ms）",
+            "引用规则：正文中引用单元格数值请写 `[[v:" + alias + ".r行号.列名]]`（如 `[[v:" + alias + ".r0." + (snap["columns"][0] if snap["columns"] else "col") + "]]`），整表写 `[[table:" + alias + "]]`。",
+            "",
+            _format_markdown_preview(snap["columns"], snap["rows"]),
+        ]
+        if diag.caliber_proof:
+            parts.append(f"\n【口径账本比对】{diag.caliber_proof.summary}")
+        if diag.diagnostics:
+            parts.append("\n【认知 LSP 诊断】")
+            for item in diag.diagnostics:
+                parts.append(f"- [{item.severity.upper()} · {item.code}] {item.for_model or item.message}")
+        return "\n".join(parts)
+
+    async def _catalog_inspect(datasource: str, table: str | None = None) -> str:
+        async with SessionLocal() as db:
+            ds = await _find_datasource(db, datasource)
+            cat_map = await data_catalog.read_catalog(db, ds.id)
+            if not cat_map:
+                return f"数据源 `{ds.name}` 尚未建立数据目录条目。可用 `catalog_propose_fact` 补充关键粒度、业务日期与有效记录条件。"
+            if table:
+                entry = cat_map.get(table)
+                if entry is None:
+                    return f"表 `{table}` 暂无数据目录记录。已有目录的表：{', '.join(cat_map.keys())}"
+                rendered = data_catalog.render_table_notes(entry.notes)
+                return f"# `{ds.name}.{table}` 数据目录（v{entry.version}）\n\n{rendered or json.dumps(entry.notes, ensure_ascii=False, indent=2)}"
+            lines = [f"# `{ds.name}` 数据目录总览（共 {len(cat_map)} 张表）"]
+            for t_name, entry in sorted(cat_map.items()):
+                counts = data_catalog.status_counts(entry.notes)
+                lines.append(f"- `{t_name}` (v{entry.version})：状态统计 {json.dumps(counts, ensure_ascii=False)}")
+            return "\n".join(lines)
+
+    async def _catalog_check_sql(datasource: str, sql: str) -> str:
+        async with SessionLocal() as db:
+            ds = await _find_datasource(db, datasource)
+            rep = await diagnose_sql(
+                db,
+                alias="DRAFT",
+                source=ds,
+                sql=sql,
+                cfg=ctx.config.diagnostics,
+            )
+        lines = [f"# SQL 静态语义与口径预检（`{datasource}`）"]
+        if not rep.diagnostics:
+            lines.append("- 数据目录 7 类防错检查：未发现违规。")
+        else:
+            for d in rep.diagnostics:
+                lines.append(f"- [{d.severity.upper()} · {d.code}] {d.message}")
+        if rep.caliber_proof:
+            lines.append(f"- 口径比对：{rep.caliber_proof.summary}")
+            for diff in rep.caliber_proof.diffs:
+                lines.append(f"  - 差异（{diff['aspect']}）：{diff['text']}")
+        return "\n".join(lines)
+
+    async def _catalog_propose_fact(
+        datasource: str,
+        table: str,
+        grain: str | None = None,
+        business_date: str | None = None,
+        valid_filter: str | None = None,
+        column: str | None = None,
+        column_meaning: str | None = None,
+        measure_type: str | None = None,
+        confirm: bool = False,
+        reason: str = "",
+    ) -> str:
+        perm_cat = "catalog_confirm" if confirm else "catalog_propose"
+        await ctx.permissions.check_or_ask(
+            session_id=ctx.session_id,
+            turn_id=ctx.turn_id,
+            category=perm_cat,
+            tool_name="catalog_propose_fact",
+            summary=f"{'确认' if confirm else '提议'} `{datasource}.{table}` 数据目录事实",
+            arguments={
+                "datasource": datasource,
+                "table": table,
+                "grain": grain,
+                "business_date": business_date,
+                "valid_filter": valid_filter,
+                "column": column,
+                "measure_type": measure_type,
+                "confirm": confirm,
+            },
+            mode=ctx.mode,
+            config=ctx.config,
+            always_allowed=ctx.always_allowed,
+            interactive_wait=ctx.interactive_permissions,
+        )
+
+        async with SessionLocal() as db:
+            ds = await _find_datasource(db, datasource)
+            schema_tables = ((ds.schema_cache or {}).get("tables") or {}) if isinstance(ds.schema_cache, dict) else {}
+            if valid_filter:
+                t_meta = schema_tables.get(table) if isinstance(schema_tables.get(table), dict) else None
+                prob = sqlcheck.valid_filter_problem(valid_filter, t_meta, kind=ds.kind, table=table)
+                if prob:
+                    return f"有效记录过滤条件校验未通过：{prob}"
+
+            entry = await data_catalog.read_entry(db, ds.id, table)
+            notes = dict(entry.notes) if (entry and isinstance(entry.notes, dict)) else {}
+            status_val = "confirmed" if confirm else "inferred"
+            src_val = "human" if confirm else "ai_draft"
+
+            def _item(val: Any) -> dict[str, Any]:
+                it: dict[str, Any] = {"value": val, "status": status_val, "source": src_val}
+                if reason:
+                    it["reason"] = reason[:200]
+                return it
+
+            if grain:
+                notes["grain"] = _item(grain)
+            if business_date:
+                notes["business_date"] = _item(business_date)
+            if valid_filter:
+                notes["valid_filter"] = _item(valid_filter)
+            if column and (column_meaning or measure_type):
+                cols_dict = dict(notes.get("columns") or {})
+                c_note = dict(cols_dict.get(column) or {})
+                if column_meaning:
+                    c_note["meaning"] = _item(column_meaning)
+                if measure_type:
+                    c_note["measure_type"] = _item(measure_type)
+                cols_dict[column] = c_note
+                notes["columns"] = cols_dict
+
+            from app.db.models import CatalogNote
+
+            row = (
+                await db.execute(
+                    select(CatalogNote).where(
+                        CatalogNote.source_id == ds.id,
+                        CatalogNote.table_name == table,
+                    )
+                )
+            ).scalar_one_or_none()
+            if row is None:
+                row = CatalogNote(
+                    source_id=ds.id,
+                    table_name=table,
+                    notes=notes,
+                    version=1,
+                    updated_by="harness",
+                )
+                db.add(row)
+            else:
+                row.notes = notes
+                row.version = int(row.version or 1) + 1
+                row.updated_by = "harness"
+            await db.commit()
+            return (
+                f"已写入 `{ds.name}.{table}` 数据目录（版本 v{row.version}，状态：`{status_val}`）。"
+                "后续 SQL 检查将即时应用该事实。"
+            )
+
+    async def _catalog_entities() -> str:
+        async with SessionLocal() as db:
+            entities = await list_entities(db)
+        if not entities:
+            return "当前尚未定义标准业务实体映射。"
+        return "# 标准业务实体桥\n" + json.dumps(entities[:30], ensure_ascii=False, indent=2)
+
+    async def _caliber_list() -> str:
+        async with SessionLocal() as db:
+            metrics = await list_metrics(db)
+            wfs = list(
+                (
+                    await db.execute(
+                        select(Workflow).where(Workflow.published_version.is_not(None)).order_by(Workflow.updated_at.desc())
+                    )
+                ).scalars()
+            )
+            lines = ["# 受管语义指标与已发布口径卡"]
+            if metrics:
+                lines.append("\n## 语义指标（可直接调 `caliber_query`）")
+                for m in metrics:
+                    d = metric_to_dict(m)
+                    dims = ", ".join(str(x.get("key")) for x in (d.get("dimensions") or []) if isinstance(x, dict))
+                    lines.append(
+                        f"- **`{m.key}`**（{m.name}，表 `{m.table_name}`，公式 `{m.sql_expression}`）"
+                        + (f" · 可分组维度：{dims}" if dims else "")
+                    )
+            else:
+                lines.append("- （暂无语义指标卡片）")
+
+            caliber_wfs = [
+                wf
+                for wf in wfs
+                if any(
+                    isinstance(n, dict) and n.get("type") == "metrics"
+                    for n in ((wf.graph or {}).get("nodes") or [])
+                )
+            ]
+            if caliber_wfs:
+                lines.append("\n## 已发布受管口径工作流")
+                for wf in caliber_wfs[:20]:
+                    lines.append(f"- `{wf.id}`：{wf.name}（已发布版本 v{wf.published_version}）")
+            return "\n".join(lines)
+
+    async def _caliber_query(
+        metric_key: str,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        group_by: list[str] | None = None,
+        group_by_date: bool = False,
+        time_grain: str | None = None,
+        filters: dict[str, Any] | None = None,
+        limit: int = 200,
+    ) -> str:
+        async with SessionLocal() as db:
+            m = await get_metric(db, metric_key)
+            ds = await db.get(DataSource, m.source_id)
+            if ds is None:
+                raise ValueError(f"语义指标 `{metric_key}` 关联的数据源 `{m.source_id}` 不存在")
+            sql_str, _ = compile_metric_sql(
+                m,
+                source=ds,
+                date_from=date_from,
+                date_to=date_to,
+                group_by=group_by,
+                group_by_date=group_by_date,
+                time_grain=time_grain,
+                filters=filters,
+                limit=limit,
+            )
+            sql = str(sql_str)
+            ds_name = ds.name
+            m_name = m.name
+
+        q_alias, snap, diag = await execute_and_record_query(
+            ctx,
+            datasource_name=ds_name,
+            sql=sql,
+            direct_metric_key=metric_key,
+        )
+        m_alias = ctx.next_metric_alias()
+        ctx.evidence_catalog[m_alias] = {
+            "kind": "metric",
+            "alias": m_alias,
+            "metric_key": metric_key,
+            "metric_name": m_name,
+            "query_alias": q_alias,
+            "artifact": snap.get("schema_artifact"),
+        }
+        return (
+            f"【证据 {q_alias} · 受管口径 `{metric_key}`（{m_name}）】\n"
+            f"编译 SQL：`{sql}`\n"
+            f"引用写法：单元格写 `[[v:{q_alias}.r0.{snap['columns'][-1] if snap['columns'] else 'value'}]]`，整表写 `[[table:{q_alias}]]`。\n\n"
+            + _format_markdown_preview(snap["columns"], snap["rows"])
+        )
+
+    async def _caliber_prove_sql(
+        sql: str,
+        metric_key: str | None = None,
+        datasource: str | None = None,
+    ) -> str:
+        from app.data.sql_semantics import explain_sql_diff
+
+        async with SessionLocal() as db:
+            ds = await _find_datasource(db, datasource) if datasource else None
+            if metric_key:
+                m = await get_metric(db, metric_key)
+                if ds is None and m.source_id:
+                    ds = await db.get(DataSource, m.source_id)
+                eff_ds = ds or DataSource(id="tmp", name="tmp", kind="sqlite")
+                target_sql_str, _ = compile_metric_sql(m, source=eff_ds)
+                target_sql = str(target_sql_str)
+                dialect = ds.kind if ds else "sqlite"
+                schema_cache = ds.schema_cache if (ds and isinstance(ds.schema_cache, dict)) else None
+                diff = explain_sql_diff(
+                    sql,
+                    target_sql,
+                    dialect=dialect,
+                    schema=schema_cache,
+                    labels=("候选 SQL", f"受管口径 {m.key}"),
+                )
+                if diff.equivalent:
+                    return f"【等价已证明】候选 SQL 与受管口径 `{m.key}`（{m.name}）在 `{dialect}` 方言下 AST 语义完全等价。\n标准口径 SQL：`{target_sql}`"
+                lines = [
+                    f"【不等价】候选 SQL 与受管口径 `{m.key}`（{m.name}）存在 {len(diff.items)} 处语义差异：",
+                    f"标准口径 SQL：`{target_sql}`",
+                ]
+                for it in diff.items:
+                    lines.append(f"- [{it.aspect}] {it.text}")
+                return "\n".join(lines)
+
+            proof = await prove_caliber_equivalence(
+                db,
+                source_id=ds.id if ds else None,
+                source_kind=ds.kind if ds else "sqlite",
+                schema_cache=ds.schema_cache if (ds and isinstance(ds.schema_cache, dict)) else None,
+                sql=sql,
+            )
+            return json.dumps(proof.to_dict(), ensure_ascii=False, indent=2)
+
+    async def _caliber_interchange(action: str, metric_key: str | None = None) -> str:
+        if action == "promote_to_caliber":
+            if not metric_key:
+                return "请提供 `metric_key`。"
+            await ctx.permissions.check_or_ask(
+                session_id=ctx.session_id,
+                turn_id=ctx.turn_id,
+                category="caliber_promote",
+                tool_name="caliber_interchange",
+                summary=f"将语义指标 `{metric_key}` 晋升为受管口径卡工作流",
+                arguments={"action": action, "metric_key": metric_key},
+                mode=ctx.mode,
+                config=ctx.config,
+                always_allowed=ctx.always_allowed,
+                interactive_wait=ctx.interactive_permissions,
+            )
+            async with SessionLocal() as db:
+                promoted = await promote_metric_to_caliber(db, metric_key)
+                wf = Workflow(
+                    name=f"受管口径 · {promoted.get('metric_name') or metric_key}",
+                    description=f"由语义指标 `{metric_key}` 晋升生成的标准四节点口径工作流",
+                    graph=promoted["workflow_draft"]["graph"],
+                    tags=["caliber", "harness"],
+                )
+                db.add(wf)
+                await db.commit()
+                await db.refresh(wf)
+            return f"已将 `{metric_key}` 晋升为受管口径工作流 `{wf.id}`（名称：{wf.name}）。"
+
+        fmt = "metricflow_yaml" if action == "export_metricflow_yaml" else "osi"
+        async with SessionLocal() as db:
+            exported = await export_semantic_interchange(db, fmt=fmt)
+        if isinstance(exported, dict) and "yaml" in exported:
+            return str(exported["yaml"])
+        return json.dumps(exported, ensure_ascii=False, indent=2)
+
+    async def _workflow_list() -> str:
+        from app.core.artifact_store import graph_hash
+
+        async with SessionLocal() as db:
+            wfs = list((await db.execute(select(Workflow).order_by(Workflow.updated_at.desc()))).scalars())
+        if not wfs:
+            return "当前暂无工作流。"
+        lines = ["# 编排工作流清单"]
+        for wf in wfs[:30]:
+            nodes = ((wf.graph or {}).get("nodes") or []) if isinstance(wf.graph, dict) else []
+            gh = graph_hash(wf.graph)[:10] if isinstance(wf.graph, dict) else "-"
+            pub = f"已发布 v{wf.published_version}" if wf.published_version else "草稿"
+            lines.append(f"- `{wf.id}`：**{wf.name}**（{pub}，{len(nodes)} 节点，图指纹 `{gh}`）")
+        return "\n".join(lines)
+
+    async def _workflow_inspect(workflow_id: str) -> str:
+        async with SessionLocal() as db:
+            wf = await db.get(Workflow, workflow_id)
+            if wf is None:
+                return f"工作流 `{workflow_id}` 不存在。"
+            g = wf.graph or {}
+            nodes_summary = [
+                f"  - `{n.get('id')}` [{n.get('type')}] {(n.get('data') or {}).get('label') or ''}"
+                for n in (g.get("nodes") or [])
+                if isinstance(n, dict)
+            ]
+            return (
+                f"# 工作流 `{wf.name}` (`{wf.id}`)\n"
+                f"状态：{'已发布 v' + str(wf.published_version) if wf.published_version else '草稿'}\n"
+                f"说明：{wf.description or '无'}\n"
+                "节点拓扑：\n" + "\n".join(nodes_summary)
+            )
+
+    async def _workflow_lint(workflow_id: str, level: str = "governed") -> str:
+        from app.engine import governance
+        from app.engine.schema import GraphSpec
+        from app.providers.factory import list_providers
+
+        async with SessionLocal() as db:
+            wf = await db.get(Workflow, workflow_id)
+            if wf is None:
+                return f"工作流 `{workflow_id}` 不存在。"
+            spec = GraphSpec.model_validate(wf.graph or {"nodes": [], "edges": []})
+            src_names = sqlcheck.graph_sources(spec)
+            checkers = await sqlcheck.load_checkers_by_name(db, src_names) if src_names else {}
+            providers = await list_providers(db)
+            res = governance.lint_for_publish(spec, level=level, checkers=checkers, providers=providers)
+
+        lines = [f"# 工作流 `{wf.name}` 发布与证据门禁检查（目标等级：`{level}`）"]
+        lines.append(f"结论：{'通过' if res.valid else '未通过'}")
+        for issue in getattr(res, "issues", []) or []:
+            lines.append(f"- [{getattr(issue, 'level', 'error')}] 节点 `{getattr(issue, 'node_id', '-')}`：{getattr(issue, 'message', issue)}")
+        return "\n".join(lines)
+
+    async def _workflow_solidify(name: str, description: str = "", report_template: str | None = None) -> str:
+        res = await solidify_session_to_workflow(
+            session_id=ctx.session_id,
+            evidence_catalog=ctx.evidence_catalog,
+            name=name,
+            description=description,
+            report_template=report_template,
+        )
+        ctx.solidified_workflows.append(res)
+        ctx.bus.publish(
+            "session.solidified",
+            session_id=ctx.session_id,
+            turn_id=ctx.turn_id,
+            run_id=ctx.run_id,
+            data=res,
+        )
+        return (
+            f"已将当前会话固化为受管 DAG 工作流 **`{res['name']}`**（ID：`{res['workflow_id']}`，图哈希：`{res['graph_hash'][:12]}`）。\n"
+            f"包含 {res['nodes_count']} 个编排节点、{res['metrics_count']} 项受控口径卡指标，门禁预检：{'通过' if res['lint_valid'] else '待完善'}。\n"
+            f"画布查看地址：`{res['studio_path']}`"
+        )
+
+    tools: list[BaseTool] = [
+        StructuredTool.from_function(
+            coroutine=_datasource_list,
+            name="datasource_list",
+            description="列出当前工作区已接入的全部数据库与导入表格数据源、表数量、数据目录覆盖率与只读/遮罩状态。",
+            args_schema=EmptyArgs,
+        ),
+        StructuredTool.from_function(
+            coroutine=_datasource_schema,
+            name="datasource_schema",
+            description="查看数据源的表结构、字段类型以及绑定的【数据目录防错事实】（粒度、业务日期、有效记录过滤条件、度量可加性、码值）。写 SQL 前必须查看。",
+            args_schema=SchemaArgs,
+        ),
+        StructuredTool.from_function(
+            coroutine=_datasource_query,
+            name="datasource_query",
+            description="在指定数据源上执行受只读守卫保护的 SQL 查询，自动生成内容寻址快照【证据 Qn】、运行数据目录 7 类 SQL 语义检查与口径等价证明。",
+            args_schema=QueryArgs,
+        ),
+        StructuredTool.from_function(
+            coroutine=_catalog_inspect,
+            name="catalog_inspect",
+            description="查看数据源或单张物理表的数据目录审阅状态（推断/已验证/已确认）、粒度、有效记录条件与字段语义。",
+            args_schema=CatalogInspectArgs,
+        ),
+        StructuredTool.from_function(
+            coroutine=_catalog_check_sql,
+            name="catalog_check_sql",
+            description="不执行查询，按数据目录对 SQL 做 7 类算错数静态语义检查及受管口径等价预检。",
+            args_schema=CatalogCheckSqlArgs,
+        ),
+        StructuredTool.from_function(
+            coroutine=_catalog_propose_fact,
+            name="catalog_propose_fact",
+            description="向数据目录提议或确认表级/列级事实（粒度 grain、业务日期 business_date、有效过滤 valid_filter、度量类型 stock/ratio/additive）。",
+            args_schema=CatalogProposeFactArgs,
+        ),
+        StructuredTool.from_function(
+            coroutine=_catalog_entities,
+            name="catalog_entities",
+            description="查询跨数据源标准业务实体与底层物理表编码的映射桥。",
+            args_schema=EmptyArgs,
+        ),
+        StructuredTool.from_function(
+            coroutine=_caliber_list,
+            name="caliber_list",
+            description="列出工作区所有启用态受管语义指标（SemanticMetric）与已发布口径卡工作流。",
+            args_schema=EmptyArgs,
+        ),
+        StructuredTool.from_function(
+            coroutine=_caliber_query,
+            name="caliber_query",
+            description="按已发布的标准语义指标口径查询数值、时间趋势或维度下钻，自动生成【证据 Qn】并标记口径直接命中。",
+            args_schema=CaliberQueryArgs,
+        ),
+        StructuredTool.from_function(
+            coroutine=_caliber_prove_sql,
+            name="caliber_prove_sql",
+            description="形式化证明一条 SQL 与受管语义指标口径是否在 AST 语义上等价，若不等价则精确列出过滤/时间/聚合差异。",
+            args_schema=CaliberProveArgs,
+        ),
+        StructuredTool.from_function(
+            coroutine=_caliber_interchange,
+            name="caliber_interchange",
+            description="导出 OSI (Open Semantic Interchange) JSON、dbt MetricFlow YAML，或将语义指标晋升为四节点受管口径卡工作流。",
+            args_schema=CaliberInterchangeArgs,
+        ),
+        StructuredTool.from_function(
+            coroutine=_workflow_list,
+            name="workflow_list",
+            description="列出所有可视化 DAG 工作流、发布版本与图指纹哈希。",
+            args_schema=EmptyArgs,
+        ),
+        StructuredTool.from_function(
+            coroutine=_workflow_inspect,
+            name="workflow_inspect",
+            description="查看指定工作流的节点拓扑、受控口径卡与出具契约配置。",
+            args_schema=WorkflowInspectArgs,
+        ),
+        StructuredTool.from_function(
+            coroutine=_workflow_lint,
+            name="workflow_lint",
+            description="对指定工作流运行 G1–G5 受管发布与证据门禁检查。",
+            args_schema=WorkflowLintArgs,
+        ),
+        StructuredTool.from_function(
+            coroutine=_workflow_solidify,
+            name="workflow_solidify",
+            description="将当前 Harness 会话中已查实入账的查询（Q1..Qn）编译固化为带受控口径卡与三档出具契约的 DAG 工作流。",
+            args_schema=WorkflowSolidifyArgs,
+        ),
+    ]
+
+    # 挂载平台内置的确定性分析算子工具集（analysis_decompose / baseline / trend / differ / comparable / rca / cohort / funnel / forecast ...）
+    try:
+        t_ctx = ToolContext(
+            run_id=ctx.run_id,
+            node_id="agent1",
+            data_versions=Versions.CURRENT,
+            force_readonly=(ctx.mode == "governed"),
+            run_class="formal" if ctx.mode == "governed" else "exploratory",
+            extra={SCOPE_KEY: ctx.analysis_scope},
+        )
+        builtin_analysis_tools = await build_tools(sorted(ANALYSIS_TOOLS), t_ctx)
+        for a_tool in builtin_analysis_tools:
+            tools.append(_wrap_analysis_tool(a_tool, ctx, load_artifact))
+    except Exception:  # noqa: BLE001
+        pass
+
+    return tools
+
+
+def _wrap_analysis_tool(tool: BaseTool, ctx: HarnessToolContext, loader: Any) -> BaseTool:
+    """包装内置分析工具：每次产出 `A1..An` 时自动同步到会话 `evidence_catalog` 并广播事件。"""
+    orig_coro = tool.coroutine
+
+    async def _wrapped(**kwargs: Any) -> Any:
+        before_keys = set(ctx.analysis_scope.results.keys()) if ctx.analysis_scope else set()
+        if orig_coro is not None:
+            out = await orig_coro(**kwargs)
+        else:
+            out = await tool.ainvoke(kwargs)
+        if ctx.analysis_scope is not None:
+            for a_alias, a_res in ctx.analysis_scope.results.items():
+                if a_alias in before_keys:
+                    continue
+                art_id = ctx.analysis_scope.artifacts.get(a_alias, "")
+                stored = loader(art_id) if art_id else None
+                verdict = ""
+                op_name = ""
+                if isinstance(stored, dict):
+                    verdict = str((stored.get("verdict") or {}).get("phrase") or stored.get("headline") or "")
+                    op_name = str(stored.get("op") or "")
+                else:
+                    op_name = str(getattr(a_res, "op", "") or "")
+                entry = {
+                    "kind": "analysis",
+                    "alias": a_alias,
+                    "artifact": art_id,
+                    "op": op_name,
+                    "verdict": verdict,
+                }
+                ctx.evidence_catalog[a_alias] = entry
+                ctx.bus.publish(
+                    "evidence.recorded",
+                    session_id=ctx.session_id,
+                    turn_id=ctx.turn_id,
+                    run_id=ctx.run_id,
+                    data={"alias": a_alias, "entry": entry},
+                )
+        return out
+
+    return StructuredTool(
+        name=tool.name,
+        description=tool.description,
+        args_schema=tool.args_schema,  # type: ignore[arg-type]
+        coroutine=_wrapped,
+    )

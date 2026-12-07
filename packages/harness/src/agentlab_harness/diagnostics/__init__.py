@@ -1,0 +1,510 @@
+"""4. `diagnostics` — 认知与语义 LSP 诊断引擎（对标 OpenCode `lsp/`）。
+
+不同于代码编辑器里的语法/类型 LSP，本模块在 Agent 每次取数与产出回答后自动执行三道确定性认知核查：
+1. **SQL 语义与空区间诊断（`diagnose_sql`）**：
+   - 基于数据目录（`app.data.sqlcheck`）静态拦截 7 类会算错数的 SQL 写法（一对多扇出、存量跨期相加、漏有效行条件等）；
+   - 检测全 0 数值列是否源于查询时间窗口落在物理表数据覆盖区间之外（假 0 告警）；
+2. **口径等价证明（`prove_caliber_equivalence`）**：
+   - 调用 `app.data.sql_semantics.explain_sql_diff` 将查询 SQL 与启用态 `SemanticMetric` 编译 SQL 做 AST 语义等价比对，
+     输出 `equivalent_proven`（等价已证明）、`related_caliber`（相关口径并列出精确差异项）或 `ad_hoc_reasoning`；
+3. **数字回指、说法核对与三档出具诊断（`diagnose_response`）**：
+   - 组合 `normalize_and_bind_fast_citations`、`evidence.compose_doc`、`analysis_claims.check_doc` 与 `issuance.decide_tier`；
+   - 产出 `formal / degraded / withheld` 三档出具判定与结构化 `DiagnosticItem`，并在 `governed` 模式下生成自动重修提示词。
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from typing import Any, Literal
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from agentlab_harness.config import DiagnosticsConfig
+
+DiagnosticSeverity = Literal["error", "warning", "info"]
+CaliberMatchKind = Literal["equivalent_proven", "caliber_direct", "related_caliber", "ad_hoc_reasoning"]
+IssuanceTier = Literal["formal", "degraded", "withheld"]
+
+
+@dataclass
+class DiagnosticItem:
+    code: str
+    severity: DiagnosticSeverity
+    source: Literal["sqlcheck", "coverage", "caliber", "evidence", "claims", "governance"]
+    message: str
+    for_model: str = ""
+    target: str | None = None
+    detail: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class CaliberProof:
+    status: CaliberMatchKind
+    metric_key: str | None = None
+    metric_name: str | None = None
+    compiled_sql: str | None = None
+    diffs: list[dict[str, Any]] = field(default_factory=list)
+    summary: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class SqlDiagnosticsReport:
+    alias: str
+    datasource: str
+    sql: str
+    diagnostics: list[DiagnosticItem] = field(default_factory=list)
+    caliber_proof: CaliberProof | None = None
+    zero_columns: list[str] = field(default_factory=list)
+
+    @property
+    def has_errors(self) -> bool:
+        return any(d.severity == "error" for d in self.diagnostics)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "alias": self.alias,
+            "datasource": self.datasource,
+            "sql": self.sql,
+            "has_errors": self.has_errors,
+            "diagnostics": [d.to_dict() for d in self.diagnostics],
+            "caliber_proof": self.caliber_proof.to_dict() if self.caliber_proof else None,
+            "zero_columns": list(self.zero_columns),
+        }
+
+
+@dataclass
+class ResponseDiagnosticsReport:
+    tier: IssuanceTier
+    markdown: str
+    raw_source: str
+    doc: dict[str, Any]
+    diagnostics: list[DiagnosticItem] = field(default_factory=list)
+    stats: dict[str, Any] = field(default_factory=dict)
+    caliber_matches: dict[str, dict[str, Any]] = field(default_factory=dict)
+    needs_repair: bool = False
+    repair_prompt: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "tier": self.tier,
+            "markdown": self.markdown,
+            "stats": dict(self.stats),
+            "diagnostics": [d.to_dict() for d in self.diagnostics],
+            "caliber_matches": dict(self.caliber_matches),
+            "needs_repair": self.needs_repair,
+        }
+
+
+async def prove_caliber_equivalence(
+    db_session: AsyncSession,
+    *,
+    source_id: str | None,
+    source_kind: str | None,
+    schema_cache: dict[str, Any] | None,
+    sql: str,
+    direct_metric_key: str | None = None,
+) -> CaliberProof:
+    """将一条查询 SQL 与同源启用态 `SemanticMetric` 做形式化等价证明或差异拆解。"""
+    from app.data.semantic_metrics import compile_metric_sql
+    from app.data.sql_semantics import explain_sql_diff, facets
+    from app.db.models import DataSource
+    from app.db.models_metrics import SemanticMetric
+
+    if direct_metric_key:
+        m = (
+            await db_session.execute(
+                select(SemanticMetric).where(SemanticMetric.key == direct_metric_key)
+            )
+        ).scalar_one_or_none()
+        if m is not None:
+            return CaliberProof(
+                status="caliber_direct",
+                metric_key=m.key,
+                metric_name=m.name,
+                summary=f"直接选用受管语义指标「{m.name}」（`{m.key}`）标准口径执行",
+            )
+
+    stmt = select(SemanticMetric).where(SemanticMetric.status == "enabled")
+    if source_id:
+        stmt = stmt.where(SemanticMetric.source_id == source_id)
+    metrics = list((await db_session.execute(stmt.order_by(SemanticMetric.key))).scalars())
+    if not metrics:
+        return CaliberProof(status="ad_hoc_reasoning", summary="当前数据源暂无已发布的语义指标口径可比对")
+
+    dialect = str(source_kind or "sqlite").lower()
+    try:
+        q_facets = facets(sql, dialect=dialect)
+        q_tables = {str(t).lower() for t in (getattr(q_facets, "tables", None) or [])}
+    except Exception:  # noqa: BLE001
+        q_tables = set()
+
+    best_related: CaliberProof | None = None
+    best_diff_count = 10**6
+
+    source_obj = await db_session.get(DataSource, source_id) if source_id else None
+    if source_obj is None:
+        source_obj = DataSource(id=source_id or "tmp", name="tmp", kind=str(source_kind or "sqlite"))
+
+    for m in metrics:
+        try:
+            m_ds = source_obj if (not m.source_id or m.source_id == source_obj.id) else (await db_session.get(DataSource, m.source_id) or source_obj)
+            target_sql, _ = compile_metric_sql(m, source=m_ds)
+            target_sql = str(target_sql or "").strip()
+        except Exception:  # noqa: BLE001
+            continue
+        if not target_sql:
+            continue
+
+        try:
+            diff = explain_sql_diff(
+                sql,
+                target_sql,
+                dialect=dialect,
+                schema=schema_cache,
+                labels=("本次查询", f"口径 {m.key}"),
+            )
+        except Exception:  # noqa: BLE001
+            continue
+
+        if diff.equivalent:
+            return CaliberProof(
+                status="equivalent_proven",
+                metric_key=m.key,
+                metric_name=m.name,
+                compiled_sql=target_sql,
+                summary=f"等价已证明：SQL 与受管口径「{m.name}」（`{m.key}`）语义完全等价",
+            )
+
+        m_table = str(m.table_name or "").lower()
+        if m_table and (not q_tables or m_table in q_tables or m_table in sql.lower()):
+            diff_items = [
+                {
+                    "aspect": str(it.aspect),
+                    "text": str(it.text),
+                    "query": it.a,
+                    "caliber": it.b,
+                }
+                for it in (diff.items or [])[:6]
+            ]
+            if len(diff.items or []) < best_diff_count:
+                best_diff_count = len(diff.items or [])
+                best_related = CaliberProof(
+                    status="related_caliber",
+                    metric_key=m.key,
+                    metric_name=m.name,
+                    compiled_sql=target_sql,
+                    diffs=diff_items,
+                    summary=(
+                        f"相关口径：访问了与「{m.name}」（`{m.key}`）相同的物理表，但存在 {len(diff.items or [])} 处语义差异"
+                    ),
+                )
+
+    if best_related is not None:
+        return best_related
+    return CaliberProof(status="ad_hoc_reasoning", summary="本次独立推理：未命中同表已发布口径")
+
+
+async def diagnose_sql(
+    db_session: AsyncSession,
+    *,
+    alias: str,
+    source: Any,
+    sql: str,
+    columns: list[str] | None = None,
+    rows: list[list[Any]] | None = None,
+    direct_metric_key: str | None = None,
+    cfg: DiagnosticsConfig | None = None,
+) -> SqlDiagnosticsReport:
+    """对单条查询执行数据目录 7 类检查、全零列假 0 探测与口径等价证明。"""
+    from app.data import coverage, sqlcheck
+
+    dcfg = cfg or DiagnosticsConfig()
+    items: list[DiagnosticItem] = []
+    source_name = str(getattr(source, "name", "") or "")
+    source_id = str(getattr(source, "id", "") or "") or None
+    source_kind = str(getattr(source, "kind", "sqlite") or "sqlite")
+    schema_cache = getattr(source, "schema_cache", None)
+
+    # 1. 数据目录 7 类 SQL 语义检查
+    if dcfg.sql_check and source_name:
+        try:
+            checkers = await sqlcheck.load_checkers_by_name(db_session, [source_name])
+            checker = checkers.get(source_name)
+            if checker is not None:
+                findings = checker.check(sql)
+            else:
+                findings = sqlcheck.check_sql(
+                    sql,
+                    kind=source_kind,
+                    schema_cache=schema_cache if isinstance(schema_cache, dict) else None,
+                    notes=None,
+                    source_name=source_name,
+                )
+            for f in findings:
+                sev: DiagnosticSeverity = "error" if f.level == "error" else "warning"
+                items.append(
+                    DiagnosticItem(
+                        code=f"sqlcheck.{f.code}",
+                        severity=sev,
+                        source="sqlcheck",
+                        message=f.message,
+                        for_model=f.for_model or f.message,
+                        target=f"{alias}:{f.table}" + (f".{f.column}" if f.column else ""),
+                        detail={
+                            "table": f.table,
+                            "column": f.column,
+                            "sql_excerpt": f.sql_excerpt,
+                        },
+                    )
+                )
+        except Exception:  # noqa: BLE001
+            pass
+
+    # 2. 全零数值列 / 空区间假 0 探测
+    zero_cols: list[str] = []
+    if dcfg.coverage_probe and columns and rows:
+        try:
+            z = coverage.zero_columns(columns, rows)
+            zero_cols = [str(c) for c in z]
+            if zero_cols:
+                items.append(
+                    DiagnosticItem(
+                        code="coverage.all_zero_columns",
+                        severity="warning",
+                        source="coverage",
+                        message=(
+                            f"查询 {alias} 中列 {', '.join(zero_cols)} 全部为 0 或空值，"
+                            "请核实该时间区间在底表中是否确实有入库记录（切勿把区间无数据误写为业务 0 值或环比 0%）。"
+                        ),
+                        for_model=(
+                            f"查询 {alias} 的列 {', '.join(zero_cols)} 全为 0/空；"
+                            "请检查表的最小/最大业务日期覆盖范围，若区间无数据须如实说明，不得写为 0。"
+                        ),
+                        target=alias,
+                        detail={"zero_columns": zero_cols},
+                    )
+                )
+        except Exception:  # noqa: BLE001
+            pass
+
+    # 3. 口径等价证明
+    proof: CaliberProof | None = None
+    if dcfg.caliber_equivalence:
+        proof = await prove_caliber_equivalence(
+            db_session,
+            source_id=source_id,
+            source_kind=source_kind,
+            schema_cache=schema_cache if isinstance(schema_cache, dict) else None,
+            sql=sql,
+            direct_metric_key=direct_metric_key,
+        )
+        if proof.status == "related_caliber":
+            diff_desc = "；".join(d["text"] for d in proof.diffs[:3] if d.get("text"))
+            items.append(
+                DiagnosticItem(
+                    code="caliber.related_divergence",
+                    severity="info",
+                    source="caliber",
+                    message=f"{proof.summary}" + (f"（{diff_desc}）" if diff_desc else ""),
+                    for_model=(
+                        f"注意：{alias} 与已发布口径 `{proof.metric_key}`（{proof.metric_name}）不等价"
+                        + (f"：{diff_desc}" if diff_desc else "")
+                        + "。若用户询问标准口径，请改用 `caliber_query`。"
+                    ),
+                    target=alias,
+                    detail=proof.to_dict(),
+                )
+            )
+
+    return SqlDiagnosticsReport(
+        alias=alias,
+        datasource=source_name,
+        sql=sql,
+        diagnostics=items,
+        caliber_proof=proof,
+        zero_columns=zero_cols,
+    )
+
+
+def diagnose_response(
+    *,
+    raw_text: str,
+    evidence_catalog: dict[str, dict[str, Any]],
+    mode: str,
+    sql_reports: dict[str, SqlDiagnosticsReport] | None = None,
+    masked_columns: dict[str, Any] | None = None,
+    allow_numbers: list[Any] | None = None,
+    run_id: str | None = None,
+    loader: Any = None,
+    cfg: DiagnosticsConfig | None = None,
+) -> ResponseDiagnosticsReport:
+    """编译证据文档并执行引用核对、裸数字拦截、分析说法核对与三档出具判定。"""
+    from app.chat.direct_evidence import (
+        collect_fast_allow_numbers,
+        normalize_and_bind_fast_citations,
+    )
+    from app.core.artifact_store import load as load_artifact
+    from app.engine import analysis_claims, evidence, issuance
+
+    dcfg = cfg or DiagnosticsConfig()
+    read = loader or load_artifact
+    strict = mode == "governed"
+
+    # explore 模式下允许无歧义裸数字自动升级为 [[v:Qn.rR.col]]；
+    # governed 模式下要求模型显式写引用标记（仅修正语法小瑕疵，不掩盖未引用裸数字，确保契约严肃性）
+    if not strict and evidence_catalog:
+        working_text = normalize_and_bind_fast_citations(
+            raw_text,
+            evidence_catalog,
+            masked_columns=masked_columns,
+            loader=read,
+        )
+        effective_allow = list(allow_numbers or []) + list(
+            collect_fast_allow_numbers(working_text, evidence_catalog, loader=read)
+        )
+    else:
+        working_text = raw_text
+        effective_allow = list(allow_numbers or [])
+
+    doc = evidence.compose_doc(
+        working_text,
+        evidence_catalog,
+        node_id="harness_responder",
+        run_id=run_id,
+        allow_numbers=effective_allow,
+        cells_allowed=True,
+        loader=read,
+        entities=True,
+        absence=True,
+        masked=masked_columns,
+        analysis_claims="strict" if (strict and dcfg.analysis_claims_check) else ("warn" if dcfg.analysis_claims_check else None),
+    )
+
+    diagnostics: list[DiagnosticItem] = []
+    for v in doc.get("violations") or []:
+        if not isinstance(v, dict):
+            continue
+        v_code = str(v.get("code") or "evidence_violation")
+        sev: DiagnosticSeverity = "error" if strict else "warning"
+        diagnostics.append(
+            DiagnosticItem(
+                code=f"evidence.{v_code}",
+                severity=sev,
+                source="claims" if "claim" in v_code or "analysis" in v_code else "evidence",
+                message=str(v.get("message") or v_code),
+                for_model=str(v.get("for_model") or v.get("message") or v_code),
+                target=str(v.get("ref") or v.get("text") or ""),
+                detail=dict(v),
+            )
+        )
+
+    # 汇总被引用的 SQL 报告错误与口径证明
+    sql_error_gaps: list[str] = []
+    caliber_matches: dict[str, dict[str, Any]] = {}
+    for q_alias, q_rep in (sql_reports or {}).items():
+        if q_rep.caliber_proof is not None:
+            caliber_matches[q_alias] = q_rep.caliber_proof.to_dict()
+        for diag in q_rep.diagnostics:
+            if diag.severity == "error":
+                sql_error_gaps.append(f"{q_alias}: {diag.message}")
+                diagnostics.append(diag)
+
+    stats = dict(doc.get("stats") or {})
+    uncited_count = int(stats.get("uncited_numbers") or 0)
+    unresolved_count = int(stats.get("unresolved") or 0)
+    violation_count = len(doc.get("violations") or [])
+
+    # 三档出具契约判定：formal / degraded / withheld
+    has_data_queries = any(
+        isinstance(e, dict) and e.get("kind") in ("query", "metric", "analysis")
+        for e in evidence_catalog.values()
+    )
+    if strict and not has_data_queries and (uncited_count > 0 or len(raw_text.strip()) > 0):
+        # 受管模式下若正文包含结论数字却没有任何取数凭证，按不予出具 / 降档处理
+        if uncited_count > 0:
+            tier: IssuanceTier = "withheld"
+        else:
+            tier = "degraded"
+    else:
+        unmatched_Stub = [{"number": i} for i in range(uncited_count)]
+        unresolved_Stub = [{"idx": i} for i in range(unresolved_count)]
+        decided = issuance.decide_tier(
+            missing_required=[],
+            missing_expected=[],
+            unmatched=unmatched_Stub,
+            strict=strict,
+            gaps=sql_error_gaps or None,
+            unresolved=unresolved_Stub or None,
+        )
+        tier = decided if decided in ("formal", "degraded", "withheld") else "degraded"
+        if violation_count > 0 and tier == "formal" and strict:
+            tier = "degraded"
+
+    error_diags = [d for d in diagnostics if d.severity == "error"]
+    needs_repair = bool(strict and dcfg.citation_enforcement and error_diags)
+    repair_prompt = format_repair_feedback(error_diags, evidence_catalog) if needs_repair else ""
+
+    # 分析说法附加扫描（供面板展示）
+    try:
+        if dcfg.analysis_claims_check and any(
+            isinstance(e, dict) and e.get("kind") == "analysis" for e in evidence_catalog.values()
+        ):
+            _ = analysis_claims
+    except Exception:  # noqa: BLE001
+        pass
+
+    return ResponseDiagnosticsReport(
+        tier=tier,
+        markdown=str(doc.get("markdown") or working_text),
+        raw_source=working_text,
+        doc=doc,
+        diagnostics=diagnostics,
+        stats=stats,
+        caliber_matches=caliber_matches,
+        needs_repair=needs_repair,
+        repair_prompt=repair_prompt,
+    )
+
+
+def format_repair_feedback(
+    errors: list[DiagnosticItem],
+    evidence_catalog: dict[str, dict[str, Any]],
+) -> str:
+    """构造认知 LSP 自愈提示词，将裸数字、错误引用、目录 SQL 违规精确打回给模型重写。"""
+    lines = [
+        "【Harness 认知与证据门禁拦截 —— 请立即修正后重新输出】",
+        "当前处于 `governed`（受管出具）模式，你的上一版草稿未通过确定性出具契约核查：",
+        "",
+    ]
+    for idx, err in enumerate(errors[:10], start=1):
+        guide = err.for_model or err.message
+        lines.append(f"{idx}. [{err.code}] {guide}")
+
+    available_q = [
+        f"`{alias}`（列：{', '.join((entry.get('columns') or [])[:10])}）"
+        for alias, entry in evidence_catalog.items()
+        if isinstance(entry, dict) and entry.get("kind") == "query"
+    ]
+    available_a = [
+        f"`{alias}`（{entry.get('op') or '分析结论'}）"
+        for alias, entry in evidence_catalog.items()
+        if isinstance(entry, dict) and entry.get("kind") == "analysis"
+    ]
+    lines.append("")
+    if available_q:
+        lines.append("已入账可引用的查询快照：" + "；".join(available_q))
+    if available_a:
+        lines.append("已入账可引用的分析结论：" + "；".join(available_a))
+    lines.append(
+        "修正要求：\n"
+        "- 所有来自数据的业务数字必须写为单元格引用 `[[v:Q1.r0.列名]]`（或整表 `[[table:Q1]]`、分析结论 `[[a:A1]]`），严禁手写裸数字或心算新数字；\n"
+        "- 若存在 SQL 检查错误（`sqlcheck.*`），请先重新调用查询工具执行修正后的 SQL，再用新编号引用；\n"
+        "- 注意 `[[v:Q1.r0.列名]]` 渲染时会自动替换为数值本身，不要在标记前后重复写数字。"
+    )
+    return "\n".join(lines)

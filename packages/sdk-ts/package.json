@@ -1,0 +1,17 @@
+{
+  "name": "@agentlab/sdk",
+  "version": "0.2.0",
+  "description": "Type-safe TypeScript SDK for AgentLab Full Harness (sessions, epistemic diagnostics, evidence, calibers, catalog, workflows, sealing)",
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "typescript": "^7.0.2"
+  }
+}

@@ -1,0 +1,16 @@
+[project]
+name = "agentlab-tui"
+version = "0.2.0"
+description = "AgentLab Harness Interactive Terminal UI — 终端流式对话、认知诊断、证据下钻与权限门禁"
+requires-python = ">=3.12"
+dependencies = [
+    "agentlab-sdk",
+    "httpx>=0.28",
+]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
