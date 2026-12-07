@@ -32,6 +32,7 @@ const SchedulesPage = lazy(() => import('./pages/schedules/SchedulesPage').then(
 const EvalsPage = lazy(() => import('./pages/evals/EvalsPage').then((module) => ({ default: module.EvalsPage })))
 const CaliberCatalog = lazy(() => import('./pages/ledger/CaliberCatalog').then((module) => ({ default: module.CaliberCatalog })))
 const CaliberDrafts = lazy(() => import('./pages/ledger/CaliberDrafts').then((module) => ({ default: module.CaliberDrafts })))
+const HarnessPage = lazy(() => import('./pages/harness/HarnessPage').then((module) => ({ default: module.HarnessPage })))
 const NotFound = lazy(() => import('./pages/NotFound').then((module) => ({ default: module.NotFound })))
 const AppsHome = lazy(() => import('./pages/apps/AppsHome').then((module) => ({ default: module.AppsHome })))
 const AppPage = lazy(() => import('./pages/apps/AppPage').then((module) => ({ default: module.AppPage })))
@@ -320,6 +321,8 @@ async function loadShellComponent(): Promise<{ default: ComponentType }> {
                 <Route path="/ledger/calibers" element={<CaliberCatalog />} />
                 {/* 从业务文档起草口径：草稿只到定义为止，取数路径接一次真实运行 */}
                 <Route path="/ledger/drafts" element={<CaliberDrafts />} />
+                <Route path="/harness" element={<HarnessPage />} />
+                <Route path="/harness/:sessionId" element={<HarnessPage />} />
                 {/* 应用：固定路径（inbox）写在 /apps/:appId 前面，读的人一眼看出它不是应用 id */}
                 <Route path="/apps" element={<AppsHome />} />
                 {/* 要在 /apps/:appId 之前：create 不是应用 id */}

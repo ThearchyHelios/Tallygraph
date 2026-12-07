@@ -307,6 +307,10 @@ async def _handle_tools_list() -> dict[str, Any]:
                     },
                 }
             )
+        if not is_restricted:
+            from app.harness import mcp_harness_tool_definitions
+
+            tools.extend(mcp_harness_tool_definitions())
         return {"tools": tools}
 
 
@@ -641,6 +645,17 @@ async def _handle_tools_call(params: dict[str, Any], session_id: str | None) -> 
             return await _call_metric_tool(name[len("metric__"):], arguments, can_elicit=can_elicit)
         if name.startswith("workflow__"):
             return await _call_workflow_tool(name[len("workflow__"):], arguments, can_elicit=can_elicit)
+        if name.startswith("harness_"):
+            async with SessionLocal() as session:
+                _, is_restricted, _ = await _auth_scope(session)
+            if is_restricted:
+                return {
+                    "isError": True,
+                    "content": [{"type": "text", "text": "受限角色无权调用完整的 Harness 编排与核验工具"}],
+                }
+            from app.harness import dispatch_mcp_harness_tool
+
+            return await dispatch_mcp_harness_tool(name, arguments)
         raise LookupError(f"未知的 MCP 工具：{name}")
 
 

@@ -1,0 +1,635 @@
+"""6. `agent` — 多模式主循环与专职核查子 Agent 执行器（对标 OpenCode `agent/`）。
+
+定义三类主模式（Primary Modes）与三类专职子 Agent（Subagents）：
+- 主模式：
+  - `explore`   : 快速直查探索，无歧义数字自动回指绑定，认知诊断非阻塞提示；
+  - `governed`  : 严格受管出具，禁止正文裸写业务数字，未过认知 LSP 自动打回重修，产出 `formal / degraded / withheld` 三档凭证；
+  - `architect` : 工作流 DAG 编排与门禁、数据目录治理、受管口径等价证明与 OSI/MetricFlow 互操作。
+- 专职子 Agent（支持 `@blind-recompute`、`@adversary`、`@cataloger` 显式调用或主 Agent 委派）：
+  - `blind-recompute` : 双盲独立复算（屏蔽主会话 SQL 与答案，独立取数并用 `sql_semantics.explain_sql_diff` 对账）；
+  - `adversary`       : 反方审稿核查（专门挑剔主会话遗漏的有效行过滤、空区间假 0、口径偏差与混杂维度）；
+  - `cataloger`       : 数据目录探查起草员（自动检视表结构、提议粒度、业务日期与度量可加性事实）。
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+from datetime import datetime
+import json
+import re
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.tools import BaseTool, StructuredTool
+from pydantic import BaseModel, Field
+
+from agentlab_harness.config import HarnessConfig
+from agentlab_harness.diagnostics import ResponseDiagnosticsReport, diagnose_response
+from agentlab_harness.permission import PermissionDeniedError
+from agentlab_harness.tool import HarnessToolContext, build_harness_tools, execute_and_record_query
+
+
+@dataclass(frozen=True)
+class AgentProfile:
+    name: str
+    kind: str = "primary"
+    label: str = ""
+    description: str = ""
+    max_steps: int = 8
+    system_prompt: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _time_banner() -> str:
+    now = datetime.now(ZoneInfo("Asia/Shanghai"))
+    return f"当前东八区时间：{now.strftime('%Y-%m-%d %H:%M:%S')}（今天：{now.date().isoformat()}）。"
+
+
+COMMON_EPISTEMIC_RULES = """\
+【AgentLab Harness 铁律：数据来源可依；语义、追溯可查】
+1. 禁止凭记忆编造任何业务数据、表名或字段名；写 SQL 前若不确定表结构与数据目录事实，先调 `datasource_schema` 或 `caliber_list`。
+2. 优先复用标准受管口径：若 `caliber_list` 中已有匹配指标，优先调用 `caliber_query`，保证口径一致。
+3. 严守数据目录防错事实：遵守表粒度（grain）、约定业务日期列（business_date）、有效记录过滤条件（valid_filter），严禁对存量列（stock）跨时间直接求和，严禁对比率列（ratio）直接求平均。
+4. 算术下沉与可点击引用：所有加总、差值、占比、涨跌幅一律在 SQL 或确定性分析算子（`analysis_*`）中算出：
+   - 引用查询快照单元格写 `[[v:Q1.r0.列名]]`（渲染时直接替换为格式化数值，切勿在标记前后重复写裸数字！）；
+   - 引用多行结果表写 `[[table:Q1]]`；
+   - 引用确定性分析结论写 `[[a:A1]]`。
+"""
+
+AGENT_PROFILES: dict[str, AgentProfile] = {
+    "explore": AgentProfile(
+        name="explore",
+        kind="primary",
+        label="探索直查 (Explore)",
+        description="敏捷数据探索与归因分析，自动回指绑定无歧义数字并实时展示认知 LSP 提示。",
+        max_steps=8,
+        system_prompt=(
+            "你是 AgentLab Harness 的「探索直查 Agent（explore 模式）」。\n"
+            + COMMON_EPISTEMIC_RULES
+            + "\n以最少轮次高效查清事实、给出简洁结构化结论。"
+        ),
+    ),
+    "governed": AgentProfile(
+        name="governed",
+        kind="primary",
+        label="受管出具 (Governed)",
+        description="严格零幻觉出具模式：强制显式单元格/口径/分析引用，认知 LSP 门禁自动打回裸数字与目录违规，输出三档出具契约。",
+        max_steps=10,
+        system_prompt=(
+            "你是 AgentLab Harness 的「受管出具 Agent（governed 模式）」。\n"
+            + COMMON_EPISTEMIC_RULES
+            + "\n【受管出具强制门禁】\n"
+            "- 正文出现的每一个业务结论数字，**必须**使用 `[[v:Qn.rR.列名]]`、`[[table:Qn]]` 或 `[[a:An]]` 引用标记，任何手写裸数字都会被 Harness 门禁拦截打回！\n"
+            "- 若查询触发了 `sqlcheck.*` 错误或空区间全零列告警，必须先修正查询或如实声明区间无数据，严禁硬出。"
+        ),
+    ),
+    "architect": AgentProfile(
+        name="architect",
+        kind="primary",
+        label="编排与语义架构师 (Architect)",
+        description="面向数据目录治理、受管口径等价证明、OSI/MetricFlow 开放互转及 DAG 工作流编排与固化。",
+        max_steps=12,
+        system_prompt=(
+            "你是 AgentLab Harness 的「编排与语义架构师（architect 模式）」。\n"
+            + COMMON_EPISTEMIC_RULES
+            + "\n你擅长审查数据目录（`catalog_*`）、证明 SQL 与受管口径等价性（`caliber_prove_sql`）、"
+            "互转 OSI / dbt MetricFlow 规范（`caliber_interchange`），以及检查/固化受管 DAG 工作流（`workflow_*`）。"
+        ),
+    ),
+}
+
+SUBAGENT_PROFILES: dict[str, AgentProfile] = {
+    "blind-recompute": AgentProfile(
+        name="blind-recompute",
+        kind="subagent",
+        label="双盲独立复算 (@blind-recompute)",
+        description="完全隔离主会话 SQL 与答案，仅凭原始问题与表结构独立写 SQL 取数，并用 AST 语义证明器与主会话对账。",
+        max_steps=5,
+        system_prompt=(
+            "你是双盲复算核查员（@blind-recompute）。你看不到主分析员写的 SQL 或数值。\n"
+            "请仅根据原始问题、数据目录与数据源表结构，独立编写最严谨的只读验证 SQL 取数，并用 `[[v:Q1.r0.列名]]` 汇报你的独立复算结果。"
+        ),
+    ),
+    "adversary": AgentProfile(
+        name="adversary",
+        kind="subagent",
+        label="反方审稿核查 (@adversary)",
+        description="审视主会话查询与结论中的潜在漏洞：漏掉的作废单过滤、空区间假 0、幸存者偏差或口径漂移。",
+        max_steps=6,
+        system_prompt=(
+            "你是反方审稿人（@adversary）。你的职责不是附和主结论，而是用只读查询与数据目录检查挑战主结论：\n"
+            "核查是否遗漏有效记录条件、是否存在日期区间无数据导致的假 0、是否与受管口径存在差异、是否有被掩盖的细分异常维度。"
+        ),
+    ),
+    "cataloger": AgentProfile(
+        name="cataloger",
+        kind="subagent",
+        label="目录探查起草员 (@cataloger)",
+        description="探查物理表结构与样本取值分布，向数据目录提议粒度、约定业务日期、有效记录条件与度量可加性。",
+        max_steps=8,
+        system_prompt=(
+            "你是数据目录治理专员（@cataloger）。请查看目标数据源表结构、执行必要的只读探查查询，"
+            "并调用 `catalog_propose_fact` 提议清晰的粒度（grain）、业务日期列（business_date）、有效过滤条件（valid_filter）与列度量类型。"
+        ),
+    ),
+}
+
+
+def parse_subagent_mention(prompt: str) -> tuple[str | None, str]:
+    """识别形如 `@blind-recompute ...` 的显式子 Agent 调用。"""
+    m = re.match(r"^\s*@(blind-recompute|adversary|cataloger)\b\s*(.*)$", prompt.strip(), flags=re.DOTALL | re.I)
+    if not m:
+        return None, prompt
+    sub_name = m.group(1).lower()
+    rest = m.group(2).strip()
+    return sub_name, rest
+
+
+def _extract_msg_text(msg: BaseMessage) -> str:
+    content = msg.content
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and item.get("type") in (None, "text"):
+                parts.append(str(item.get("text") or ""))
+        return "".join(parts)
+    return str(content or "")
+
+
+async def _resolve_live_or_mock_model(config: HarnessConfig) -> tuple[Any, str, bool]:
+    """获取当前配置的模型；若未配外部 API Key 或回退到 MockChatModel，标记 `is_mock=True`。"""
+    from app.db.base import SessionLocal
+    from app.providers.factory import ModelSpec, ProviderNotConfigured, get_chat_model
+    from app.providers.mock_model import MockChatModel
+
+    spec = ModelSpec(
+        provider=config.model.provider,
+        model=config.model.model,
+        temperature=config.model.temperature,
+        max_tokens=config.model.max_tokens,
+    )
+    async with SessionLocal() as db:
+        try:
+            chat_model, label = await get_chat_model(db, spec)
+            is_mock = isinstance(chat_model, MockChatModel) or "mock" in str(label).lower()
+            return chat_model, label, is_mock
+        except ProviderNotConfigured:
+            return MockChatModel(), "mock/deterministic-harness", True
+        except Exception:  # noqa: BLE001
+            return MockChatModel(), "mock/deterministic-harness", True
+
+
+async def _run_deterministic_offline_agent(
+    *,
+    question: str,
+    ctx: HarnessToolContext,
+) -> str:
+    """无外部模型 API Key 时的确定性零幻觉执行路径：真实查库 / 调口径 -> 生成单元格引用草稿。"""
+    from sqlalchemy import select
+
+    from app.data.introspect import introspect as introspect_datasource
+    from app.data.semantic_metrics import compile_metric_sql, list_metrics
+    from app.db.base import SessionLocal
+    from app.db.models import DataSource
+
+    q_lower = question.lower()
+    async with SessionLocal() as db:
+        metrics = await list_metrics(db)
+        matched_metric = None
+        for m in metrics:
+            names_to_check = [m.key.lower(), (m.name or "").lower(), *[str(a).lower() for a in (m.aliases or [])]]
+            if any(tok and tok in q_lower for tok in names_to_check):
+                matched_metric = m
+                break
+        if matched_metric is None and metrics and ("口径" in question or "指标" in question):
+            matched_metric = metrics[0]
+
+        if matched_metric is not None:
+            ds = await db.get(DataSource, matched_metric.source_id)
+            if ds is not None:
+                compiled_sql, _ = compile_metric_sql(matched_metric, source=ds)
+                sql = str(compiled_sql)
+                ds_name = ds.name
+                m_key = matched_metric.key
+                m_name = matched_metric.name
+            else:
+                ds_name = ""
+                sql = ""
+                m_key = ""
+                m_name = ""
+        else:
+            ds_name = ""
+            sql = ""
+            m_key = ""
+            m_name = ""
+
+        if not sql:
+            sources = list((await db.execute(select(DataSource).order_by(DataSource.created_at.desc()))).scalars())
+            if not sources:
+                return "当前工作区尚未接入任何数据源。请先通过 `agentlab init` 配置数据源或在数据页接入表格/数据库。"
+            chosen_ds = next((s for s in sources if s.name.lower() in q_lower), sources[0])
+            schema_data = chosen_ds.schema_cache if isinstance(chosen_ds.schema_cache, dict) else None
+            if not schema_data or not schema_data.get("tables"):
+                schema_data = await introspect_datasource(chosen_ds)
+                chosen_ds.schema_cache = schema_data
+                await db.commit()
+            tables_map = (schema_data or {}).get("tables") or {}
+            if not tables_map:
+                return f"数据源 `{chosen_ds.name}` 中暂无可查询的物理表。"
+
+            chosen_table = next((t for t in tables_map if t.lower() in q_lower), next(iter(tables_map.keys())))
+            cols = (tables_map.get(chosen_table) or {}).get("columns") or []
+            num_cols = [
+                str(c["name"])
+                for c in cols
+                if any(
+                    kw in str(c.get("type") or "").upper()
+                    for kw in ("INT", "REAL", "NUM", "DEC", "FLOAT", "DOUBLE", "MONEY")
+                )
+                and not str(c["name"]).lower().endswith("id")
+            ]
+            ds_name = chosen_ds.name
+            if num_cols:
+                agg_col = num_cols[0]
+                sql = (
+                    f'SELECT COUNT(*) AS record_count, SUM("{agg_col}") AS total_{agg_col} '
+                    f'FROM "{chosen_table}"'
+                )
+            else:
+                sql = f'SELECT COUNT(*) AS record_count FROM "{chosen_table}"'
+
+    alias, snap, diag = await execute_and_record_query(
+        ctx,
+        datasource_name=ds_name,
+        sql=sql,
+        direct_metric_key=m_key or None,
+    )
+    cols = snap["columns"]
+    rows = snap["rows"]
+    if not rows or not cols:
+        return f"已完成对数据源 `{ds_name}` 的受管查询（证据 `{alias}`），当前条件下未返回记录。"
+
+    bullet_refs = [f"- **`{col}`**：[[v:{alias}.r0.{col}]]" for col in cols[:6]]
+    header = (
+        f"基于受管语义指标「{m_name}」（`{m_key}`）在数据源 `{ds_name}` 上的核实结果："
+        if m_key
+        else f"基于数据源 `{ds_name}` 的受管只读查询核实结果："
+    )
+    out_lines = [header, "", *bullet_refs]
+    if len(rows) > 1:
+        out_lines.extend(["", f"[[table:{alias}]]"])
+    if diag.caliber_proof and diag.caliber_proof.status in ("equivalent_proven", "caliber_direct"):
+        out_lines.extend(["", f"> 口径核验：{diag.caliber_proof.summary}"])
+    return "\n".join(out_lines)
+
+
+async def run_subagent_verification(
+    *,
+    subagent_name: str,
+    question: str,
+    primary_ctx: HarnessToolContext,
+) -> dict[str, Any]:
+    """执行专职子 Agent（`@blind-recompute` / `@adversary` / `@cataloger`）并生成结构化核查报告。"""
+    from app.data.sql_semantics import explain_sql_diff
+
+    profile = SUBAGENT_PROFILES.get(subagent_name)
+    if profile is None:
+        raise ValueError(f"未知的子 Agent `{subagent_name}`，支持：{', '.join(SUBAGENT_PROFILES)}")
+
+    primary_ctx.bus.publish(
+        "subagent.started",
+        session_id=primary_ctx.session_id,
+        turn_id=primary_ctx.turn_id,
+        run_id=primary_ctx.run_id,
+        data={"subagent": subagent_name, "label": profile.label, "question": question},
+    )
+
+    if subagent_name == "blind-recompute":
+        # 双盲隔离上下文：不共享主会话已经跑过的 evidence_catalog！
+        blind_ctx = HarnessToolContext(
+            session_id=primary_ctx.session_id,
+            turn_id=f"{primary_ctx.turn_id}_blind",
+            run_id=primary_ctx.run_id,
+            mode="governed",
+            config=primary_ctx.config,
+            evidence_catalog={},
+            always_allowed=set(primary_ctx.always_allowed),
+            interactive_permissions=primary_ctx.interactive_permissions,
+            bus=primary_ctx.bus,
+            permissions=primary_ctx.permissions,
+        )
+        blind_res = await execute_agent_loop(
+            profile=profile,
+            user_prompt=question,
+            history_messages=[],
+            ctx=blind_ctx,
+            enable_subagent_delegation=False,
+        )
+
+        # 将盲算 SQL 与主会话第一条/最新一条查询做形式化 AST 语义对账！
+        primary_queries = [
+            (k, v)
+            for k, v in primary_ctx.evidence_catalog.items()
+            if isinstance(v, dict) and v.get("kind") == "query"
+        ]
+        blind_queries = [
+            (k, v)
+            for k, v in blind_ctx.evidence_catalog.items()
+            if isinstance(v, dict) and v.get("kind") == "query"
+        ]
+        reconciliation: dict[str, Any] = {"compared": False}
+        if primary_queries and blind_queries:
+            p_alias, p_q = primary_queries[-1]
+            b_alias, b_q = blind_queries[-1]
+            try:
+                diff = explain_sql_diff(
+                    str(p_q.get("sql") or ""),
+                    str(b_q.get("sql") or ""),
+                    dialect="sqlite",
+                    labels=(f"主会话 {p_alias}", f"双盲复算 {b_alias}"),
+                )
+                reconciliation = {
+                    "compared": True,
+                    "primary_alias": p_alias,
+                    "primary_sql": p_q.get("sql"),
+                    "blind_sql": b_q.get("sql"),
+                    "sql_equivalent": diff.equivalent,
+                    "differences": [{"aspect": it.aspect, "text": it.text} for it in (diff.items or [])[:8]],
+                }
+            except Exception as exc:  # noqa: BLE001
+                reconciliation = {"compared": False, "note": str(exc)}
+
+        summary = {
+            "subagent": subagent_name,
+            "label": profile.label,
+            "markdown": blind_res["report"].markdown,
+            "tier": blind_res["report"].tier,
+            "reconciliation": reconciliation,
+        }
+    else:
+        # @adversary 与 @cataloger 可审阅当前会话已沉淀的证据与诊断状态
+        audit_brief = json.dumps(
+            {
+                "question": question,
+                "queries": {
+                    k: {"source": v.get("source"), "sql": v.get("sql"), "zero_columns": v.get("zero_columns")}
+                    for k, v in primary_ctx.evidence_catalog.items()
+                    if isinstance(v, dict) and v.get("kind") == "query"
+                },
+                "sql_diagnostics": {k: r.to_dict() for k, r in primary_ctx.sql_reports.items()},
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        sub_res = await execute_agent_loop(
+            profile=profile,
+            user_prompt=f"请核查以下任务与现有取数上下文：\n{audit_brief}",
+            history_messages=[],
+            ctx=primary_ctx,
+            enable_subagent_delegation=False,
+        )
+        summary = {
+            "subagent": subagent_name,
+            "label": profile.label,
+            "markdown": sub_res["report"].markdown,
+            "tier": sub_res["report"].tier,
+        }
+
+    primary_ctx.bus.publish(
+        "subagent.completed",
+        session_id=primary_ctx.session_id,
+        turn_id=primary_ctx.turn_id,
+        run_id=primary_ctx.run_id,
+        data=summary,
+    )
+    return summary
+
+
+async def execute_agent_loop(
+    *,
+    profile: AgentProfile,
+    user_prompt: str,
+    history_messages: list[dict[str, str]],
+    ctx: HarnessToolContext,
+    enable_subagent_delegation: bool = True,
+) -> dict[str, Any]:
+    """驱动 OpenCode 式 ReAct 工具循环 + 认知 LSP 自动重修闭环。"""
+    from app.providers.factory import bind_tools_safely
+
+    chat_model, model_label, is_mock = await _resolve_live_or_mock_model(ctx.config)
+    tools: list[BaseTool] = await build_harness_tools(ctx)
+
+    if enable_subagent_delegation:
+        class DelegateArgs(BaseModel):
+            subagent: str = Field(description="专职子 Agent 名称：blind-recompute / adversary / cataloger")
+            task: str = Field(description="交由该子 Agent 独立核查或执行的任务说明")
+
+        async def _delegate_subagent(subagent: str, task: str) -> str:
+            res = await run_subagent_verification(
+                subagent_name=subagent.lstrip("@").strip(),
+                question=task,
+                primary_ctx=ctx,
+            )
+            return json.dumps(res, ensure_ascii=False, indent=2)
+
+        tools.append(
+            StructuredTool.from_function(
+                coroutine=_delegate_subagent,
+                name="delegate_subagent",
+                description="委派专职核查子 Agent：`blind-recompute`（双盲独立复算与 SQL 等价对账）、`adversary`（反方挑刺审稿）、`cataloger`（数据目录探查起草）。",
+                args_schema=DelegateArgs,
+            )
+        )
+
+    tool_map: dict[str, BaseTool] = {t.name: t for t in tools}
+    usage_totals = {"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0, "model": model_label}
+    tool_trace: list[dict[str, Any]] = []
+
+    if is_mock:
+        raw_draft = await _run_deterministic_offline_agent(question=user_prompt, ctx=ctx)
+        ctx.bus.publish(
+            "turn.delta",
+            session_id=ctx.session_id,
+            turn_id=ctx.turn_id,
+            run_id=ctx.run_id,
+            data={"delta": raw_draft},
+        )
+        diag_rep = diagnose_response(
+            raw_text=raw_draft,
+            evidence_catalog=ctx.evidence_catalog,
+            mode=ctx.mode,
+            sql_reports=ctx.sql_reports,
+            masked_columns=ctx.masked_columns,
+            run_id=ctx.run_id,
+            cfg=ctx.config.diagnostics,
+        )
+        ctx.bus.publish(
+            "diagnostics.published",
+            session_id=ctx.session_id,
+            turn_id=ctx.turn_id,
+            run_id=ctx.run_id,
+            data={"phase": "response", "report": diag_rep.to_dict()},
+        )
+        return {
+            "raw_answer": raw_draft,
+            "report": diag_rep,
+            "usage": usage_totals,
+            "tool_trace": tool_trace,
+            "repairs_attempted": 0,
+        }
+
+    # 真实大模型 ReAct + 工具执行 + 认知 LSP 自愈闭环
+    sys_text = f"{profile.system_prompt}\n\n{_time_banner()}"
+    if ctx.config.instructions:
+        sys_text += "\n\n【工作区附加准则】\n" + "\n".join(f"- {ins}" for ins in ctx.config.instructions)
+
+    lc_messages: list[BaseMessage] = [SystemMessage(content=sys_text)]
+    for h in history_messages[-12:]:
+        role = h.get("role")
+        txt = str(h.get("content") or "")
+        if role == "user":
+            lc_messages.append(HumanMessage(content=txt))
+        elif role == "assistant":
+            lc_messages.append(AIMessage(content=txt))
+    lc_messages.append(HumanMessage(content=user_prompt))
+
+    bound_model = bind_tools_safely(chat_model, tools, parallel=True)
+    max_repairs = ctx.config.diagnostics.max_auto_repairs if ctx.mode == "governed" else 0
+    repairs_attempted = 0
+    raw_draft = ""
+    final_report: ResponseDiagnosticsReport | None = None
+
+    while True:
+        # 单轮或自愈轮内部的 ReAct 工具循环
+        for _step in range(profile.max_steps):
+            ai_msg: AIMessage = await bound_model.ainvoke(lc_messages)
+            lc_messages.append(ai_msg)
+
+            umeta = getattr(ai_msg, "usage_metadata", None) or {}
+            if isinstance(umeta, dict):
+                usage_totals["input_tokens"] += int(umeta.get("input_tokens") or 0)
+                usage_totals["output_tokens"] += int(umeta.get("output_tokens") or 0)
+
+            tool_calls = getattr(ai_msg, "tool_calls", None) or []
+            if not tool_calls:
+                raw_draft = _extract_msg_text(ai_msg)
+                if raw_draft:
+                    ctx.bus.publish(
+                        "turn.delta",
+                        session_id=ctx.session_id,
+                        turn_id=ctx.turn_id,
+                        run_id=ctx.run_id,
+                        data={"delta": raw_draft},
+                    )
+                break
+
+            for tc in tool_calls:
+                t_name = str(tc.get("name") or "")
+                t_args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+                t_id = str(tc.get("id") or f"call_{len(tool_trace) + 1}")
+
+                ctx.bus.publish(
+                    "tool.called",
+                    session_id=ctx.session_id,
+                    turn_id=ctx.turn_id,
+                    run_id=ctx.run_id,
+                    data={"call_id": t_id, "tool": t_name, "args": t_args},
+                )
+                target_tool = tool_map.get(t_name)
+                if target_tool is None:
+                    err_txt = f"工具 `{t_name}` 不存在。可用工具：{', '.join(tool_map)}"
+                    lc_messages.append(ToolMessage(content=err_txt, tool_call_id=t_id))
+                    ctx.bus.publish(
+                        "tool.failed",
+                        session_id=ctx.session_id,
+                        turn_id=ctx.turn_id,
+                        run_id=ctx.run_id,
+                        data={"call_id": t_id, "tool": t_name, "error": err_txt},
+                    )
+                    continue
+
+                try:
+                    if target_tool.coroutine is not None:
+                        result_obj = await target_tool.coroutine(**t_args)
+                    else:
+                        result_obj = await target_tool.ainvoke(t_args)
+                    result_str = result_obj if isinstance(result_obj, str) else json.dumps(result_obj, ensure_ascii=False)
+                    tool_trace.append({"call_id": t_id, "tool": t_name, "args": t_args, "ok": True})
+                    ctx.bus.publish(
+                        "tool.completed",
+                        session_id=ctx.session_id,
+                        turn_id=ctx.turn_id,
+                        run_id=ctx.run_id,
+                        data={"call_id": t_id, "tool": t_name, "preview": result_str[:500]},
+                    )
+                except PermissionDeniedError as p_err:
+                    result_str = f"【权限门禁拦截】{p_err}"
+                    tool_trace.append({"call_id": t_id, "tool": t_name, "args": t_args, "ok": False, "error": result_str})
+                    ctx.bus.publish(
+                        "tool.failed",
+                        session_id=ctx.session_id,
+                        turn_id=ctx.turn_id,
+                        run_id=ctx.run_id,
+                        data={"call_id": t_id, "tool": t_name, "error": result_str},
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    result_str = f"工具 `{t_name}` 执行报错：{exc}"
+                    tool_trace.append({"call_id": t_id, "tool": t_name, "args": t_args, "ok": False, "error": result_str})
+                    ctx.bus.publish(
+                        "tool.failed",
+                        session_id=ctx.session_id,
+                        turn_id=ctx.turn_id,
+                        run_id=ctx.run_id,
+                        data={"call_id": t_id, "tool": t_name, "error": result_str},
+                    )
+
+                lc_messages.append(ToolMessage(content=result_str, tool_call_id=t_id))
+
+        final_report = diagnose_response(
+            raw_text=raw_draft,
+            evidence_catalog=ctx.evidence_catalog,
+            mode=ctx.mode,
+            sql_reports=ctx.sql_reports,
+            masked_columns=ctx.masked_columns,
+            run_id=ctx.run_id,
+            cfg=ctx.config.diagnostics,
+        )
+        ctx.bus.publish(
+            "diagnostics.published",
+            session_id=ctx.session_id,
+            turn_id=ctx.turn_id,
+            run_id=ctx.run_id,
+            data={"phase": "response", "report": final_report.to_dict(), "attempt": repairs_attempted},
+        )
+
+        if final_report.needs_repair and repairs_attempted < max_repairs:
+            repairs_attempted += 1
+            ctx.bus.publish(
+                "repair.triggered",
+                session_id=ctx.session_id,
+                turn_id=ctx.turn_id,
+                run_id=ctx.run_id,
+                data={
+                    "attempt": repairs_attempted,
+                    "max_repairs": max_repairs,
+                    "errors": [d.to_dict() for d in final_report.diagnostics if d.severity == "error"],
+                },
+            )
+            lc_messages.append(HumanMessage(content=final_report.repair_prompt))
+            continue
+        break
+
+    assert final_report is not None
+    return {
+        "raw_answer": raw_draft,
+        "report": final_report,
+        "usage": usage_totals,
+        "tool_trace": tool_trace,
+        "repairs_attempted": repairs_attempted,
+    }

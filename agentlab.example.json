@@ -1,0 +1,33 @@
+{
+  "$schema": "https://agentlab.local/schemas/harness.v1.json",
+  "name": "agentlab-workspace",
+  "default_mode": "governed",
+  "model": {
+    "provider": null,
+    "model": null,
+    "temperature": 0.1
+  },
+  "permissions": {
+    "datasource_read": "allow",
+    "datasource_write": "ask",
+    "catalog_propose": "allow",
+    "catalog_confirm": "ask",
+    "caliber_promote": "ask",
+    "workflow_run": "allow",
+    "workflow_publish": "ask",
+    "sandbox_exec": "ask",
+    "external_http": "ask"
+  },
+  "diagnostics": {
+    "sql_check": true,
+    "coverage_probe": true,
+    "caliber_equivalence": true,
+    "citation_enforcement": true,
+    "analysis_claims_check": true,
+    "max_auto_repairs": 2
+  },
+  "datasources": [],
+  "calibers_dir": ".agentlab/calibers",
+  "catalog_dir": ".agentlab/catalog",
+  "workflows_dir": ".agentlab/workflows"
+}

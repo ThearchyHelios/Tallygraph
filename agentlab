@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export PYTHONPATH="${ROOT}/packages/harness/src:${ROOT}/packages/sdk-py/src:${ROOT}/packages/tui/src:${ROOT}/backend:${PYTHONPATH:-}"
+if [ -x "/Users/yilunjiang/miniforge3/envs/agentlab/bin/python" ] && [ -z "${AGENTLAB_PYTHON:-}" ]; then
+  exec "/Users/yilunjiang/miniforge3/envs/agentlab/bin/python" -m agentlab_harness.cli "$@"
+elif command -v conda >/dev/null 2>&1 && [ -z "${AGENTLAB_PYTHON:-}" ]; then
+  CONDA_ENV="${AGENTLAB_CONDA_ENV:-agentlab}"
+  exec conda run --no-capture-output -n "${CONDA_ENV}" python -m agentlab_harness.cli "$@"
+else
+  exec "${AGENTLAB_PYTHON:-python3}" -m agentlab_harness.cli "$@"
+fi

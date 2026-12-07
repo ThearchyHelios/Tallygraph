@@ -1,0 +1,299 @@
+"""1. `config` — 工作区级声明式 Harness 配置引擎（对标 OpenCode `config/`）。
+
+支持从工作区目录及祖先目录发现 `agentlab.json` 或 `.agentlab/harness.json`，
+支持将 `.agentlab/{calibers,catalog,workflows}` 中的声明式资产与运行库双向同步，使数据语义、受管口径与编排图随 Git 版本化。
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+PermissionAction = Literal["allow", "ask", "deny"]
+HarnessMode = Literal["explore", "governed", "architect"]
+
+DEFAULT_PERMISSIONS: dict[str, PermissionAction] = {
+    "datasource_read": "allow",
+    "datasource_write": "ask",
+    "catalog_propose": "allow",
+    "catalog_confirm": "ask",
+    "caliber_promote": "ask",
+    "workflow_run": "allow",
+    "workflow_publish": "ask",
+    "sandbox_exec": "ask",
+    "external_http": "ask",
+}
+
+
+class HarnessModelConfig(BaseModel):
+    provider: str | None = None
+    model: str | None = None
+    temperature: float | None = 0.1
+    max_tokens: int | None = None
+
+
+class DiagnosticsConfig(BaseModel):
+    sql_check: bool = True
+    coverage_probe: bool = True
+    caliber_equivalence: bool = True
+    citation_enforcement: bool = True
+    analysis_claims_check: bool = True
+    max_auto_repairs: int = Field(default=2, ge=0, le=5)
+
+
+class DeclarativeDataSource(BaseModel):
+    name: str
+    kind: str = "sqlite"
+    database: str = ""
+    url: str = ""
+    host: str | None = None
+    port: int | None = None
+    username: str | None = None
+    description: str = ""
+    readonly: bool = True
+    mask_columns: list[str] = Field(default_factory=list)
+
+
+class HarnessConfig(BaseModel):
+    name: str = "agentlab-workspace"
+    default_mode: HarnessMode = "governed"
+    model: HarnessModelConfig = Field(default_factory=HarnessModelConfig)
+    permissions: dict[str, PermissionAction] = Field(default_factory=lambda: dict(DEFAULT_PERMISSIONS))
+    diagnostics: DiagnosticsConfig = Field(default_factory=DiagnosticsConfig)
+    datasources: list[DeclarativeDataSource] = Field(default_factory=list)
+    calibers_dir: str = ".agentlab/calibers"
+    catalog_dir: str = ".agentlab/catalog"
+    workflows_dir: str = ".agentlab/workflows"
+    instructions: list[str] = Field(default_factory=list)
+
+    def policy_for(self, category: str, *, default: PermissionAction = "ask") -> PermissionAction:
+        val = self.permissions.get(category)
+        if val in ("allow", "ask", "deny"):
+            return val
+        return DEFAULT_PERMISSIONS.get(category, default)
+
+
+def discover_config_path(start_dir: Path | str | None = None) -> Path | None:
+    """向上查找 `agentlab.json` 或 `.agentlab/harness.json`。"""
+    cur = Path(start_dir or Path.cwd()).resolve()
+    for directory in (cur, *cur.parents):
+        for rel in ("agentlab.json", ".agentlab/harness.json"):
+            candidate = directory / rel
+            if candidate.is_file():
+                return candidate
+        if (directory / ".git").exists():
+            break
+    return None
+
+
+def load_config(start_dir: Path | str | None = None) -> tuple[HarnessConfig, Path, Path | None]:
+    """加载工作区配置，返回 `(config, workspace_root, config_file_path)`。"""
+    base = Path(start_dir or Path.cwd()).resolve()
+    cfg_path = discover_config_path(base)
+    if cfg_path is None:
+        return HarnessConfig(), base, None
+
+    raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    if isinstance(raw, dict):
+        raw = {k: v for k, v in raw.items() if k != "$schema"}
+        merged_perms = dict(DEFAULT_PERMISSIONS)
+        if isinstance(raw.get("permissions"), dict):
+            for k, v in raw["permissions"].items():
+                if v in ("allow", "ask", "deny"):
+                    merged_perms[str(k)] = v
+        raw["permissions"] = merged_perms
+    cfg = HarnessConfig.model_validate(raw)
+    ws_root = cfg_path.parent.parent if cfg_path.parent.name == ".agentlab" else cfg_path.parent
+    return cfg, ws_root, cfg_path
+
+
+def init_workspace(
+    target_dir: Path | str | None = None,
+    *,
+    name: str | None = None,
+    overwrite: bool = False,
+) -> dict[str, Any]:
+    """在目标目录初始化 `agentlab.json` 与 `.agentlab/{calibers,catalog,workflows}` 结构。"""
+    root = Path(target_dir or Path.cwd()).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    cfg_path = root / "agentlab.json"
+    cfg = HarnessConfig(name=name or root.name or "agentlab-workspace")
+    created_file = False
+    if overwrite or not cfg_path.exists():
+        payload = {"$schema": "https://agentlab.local/schemas/harness.v1.json", **cfg.model_dump()}
+        cfg_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        created_file = True
+
+    dirs_created: list[str] = []
+    for rel in (cfg.calibers_dir, cfg.catalog_dir, cfg.workflows_dir):
+        d = root / rel
+        d.mkdir(parents=True, exist_ok=True)
+        dirs_created.append(str(d))
+
+    readme_path = root / ".agentlab" / "README.md"
+    if not readme_path.exists():
+        readme_path.write_text(
+            "# .agentlab 工作区资产目录\n\n"
+            "- `calibers/`  : 存放 OSI JSON 或 dbt MetricFlow YAML 语义指标与口径声明\n"
+            "- `catalog/`   : 存放按数据源导出的结构化数据目录事实 JSON\n"
+            "- `workflows/` : 存放已固化的受管工作流图定义 JSON\n",
+            encoding="utf-8",
+        )
+    return {
+        "workspace_root": str(root),
+        "config_path": str(cfg_path),
+        "created_config": created_file,
+        "directories": dirs_created,
+    }
+
+
+async def sync_workspace_to_db(
+    db_session: Any,
+    *,
+    start_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """将工作区中的声明式数据源、OSI/MetricFlow 语义指标与固化工作流同步到运行数据库。"""
+    from sqlalchemy import select
+
+    from app.core.artifact_store import graph_hash
+    from app.data.semantic_interchange import import_semantic_interchange
+    from app.db.models import DataSource, Workflow
+
+    cfg, root, cfg_path = load_config(start_dir)
+    synced_sources: list[str] = []
+    imported_metrics = 0
+    synced_workflows: list[str] = []
+
+    # 1. 声明式数据源
+    for ds_spec in cfg.datasources:
+        existing = (
+            await db_session.execute(select(DataSource).where(DataSource.name == ds_spec.name))
+        ).scalar_one_or_none()
+        if existing is None:
+            db_target = ds_spec.database or ds_spec.url.removeprefix("sqlite:///")
+            if ds_spec.kind == "sqlite" and db_target and not Path(db_target).is_absolute():
+                db_target = str((root / db_target).resolve())
+            row = DataSource(
+                name=ds_spec.name,
+                kind=ds_spec.kind,
+                host=ds_spec.host,
+                port=ds_spec.port,
+                database=db_target,
+                username=ds_spec.username,
+                description=ds_spec.description,
+                readonly=ds_spec.readonly,
+                options={"mask_columns": list(ds_spec.mask_columns)} if ds_spec.mask_columns else {},
+            )
+            db_session.add(row)
+            synced_sources.append(ds_spec.name)
+    if synced_sources:
+        await db_session.flush()
+
+    # 2. .agentlab/calibers/ 下的 OSI / MetricFlow 文件
+    cal_dir = root / cfg.calibers_dir
+    if cal_dir.is_dir():
+        for file_path in sorted(cal_dir.iterdir()):
+            if not file_path.is_file() or file_path.suffix.lower() not in (".json", ".yaml", ".yml"):
+                continue
+            content = file_path.read_text(encoding="utf-8")
+            fmt = "metricflow_yaml" if file_path.suffix.lower() in (".yaml", ".yml") else "osi"
+            try:
+                res = await import_semantic_interchange(
+                    db_session,
+                    content=content,
+                    fmt=fmt,
+                    overwrite=True,
+                )
+                imported_metrics += len(res.get("created") or []) + len(res.get("updated") or [])
+            except Exception:  # noqa: BLE001
+                continue
+
+    # 3. .agentlab/workflows/ 下的工作流 JSON
+    wf_dir = root / cfg.workflows_dir
+    if wf_dir.is_dir():
+        for file_path in sorted(wf_dir.glob("*.json")):
+            try:
+                raw_wf = json.loads(file_path.read_text(encoding="utf-8"))
+            except Exception:  # noqa: BLE001
+                continue
+            if not isinstance(raw_wf, dict) or not isinstance(raw_wf.get("graph"), dict):
+                continue
+            wf_name = str(raw_wf.get("name") or file_path.stem).strip()
+            existing_wf = (
+                await db_session.execute(select(Workflow).where(Workflow.name == wf_name))
+            ).scalar_one_or_none()
+            if existing_wf is None:
+                wf = Workflow(
+                    name=wf_name,
+                    description=str(raw_wf.get("description") or f"从工作区 {file_path.name} 同步"),
+                    graph=raw_wf["graph"],
+                )
+                db_session.add(wf)
+                synced_workflows.append(f"{wf_name} ({graph_hash(raw_wf['graph'])[:8]})")
+
+    await db_session.commit()
+    return {
+        "workspace_root": str(root),
+        "config_path": str(cfg_path) if cfg_path else None,
+        "synced_datasources": synced_sources,
+        "imported_metrics": imported_metrics,
+        "synced_workflows": synced_workflows,
+    }
+
+
+async def export_workspace_from_db(
+    db_session: Any,
+    *,
+    start_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """将数据库中的语义指标与工作流导出至 `.agentlab/`，便于随 Git 提交审阅。"""
+    from sqlalchemy import select
+
+    from app.data.semantic_interchange import export_semantic_interchange
+    from app.db.models import Workflow
+
+    cfg, root, _ = load_config(start_dir)
+    cal_dir = root / cfg.calibers_dir
+    wf_dir = root / cfg.workflows_dir
+    cal_dir.mkdir(parents=True, exist_ok=True)
+    wf_dir.mkdir(parents=True, exist_ok=True)
+
+    osi_payload = await export_semantic_interchange(db_session, fmt="osi")
+    mf_yaml = await export_semantic_interchange(db_session, fmt="metricflow_yaml")
+    osi_file = cal_dir / "semantic_metrics.osi.json"
+    mf_file = cal_dir / "semantic_metrics.metricflow.yaml"
+    osi_file.write_text(json.dumps(osi_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if isinstance(mf_yaml, dict) and "yaml" in mf_yaml:
+        mf_file.write_text(str(mf_yaml["yaml"]), encoding="utf-8")
+    elif isinstance(mf_yaml, str):
+        mf_file.write_text(mf_yaml, encoding="utf-8")
+
+    workflows = list((await db_session.execute(select(Workflow).order_by(Workflow.updated_at.desc()))).scalars())
+    exported_wfs: list[str] = []
+    for wf in workflows[:50]:
+        slug = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in wf.name).strip("_") or wf.id[:8]
+        out_file = wf_dir / f"{slug}__{wf.id[:8]}.json"
+        out_file.write_text(
+            json.dumps(
+                {
+                    "id": wf.id,
+                    "name": wf.name,
+                    "description": wf.description,
+                    "published_version": wf.published_version,
+                    "graph": wf.graph,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        exported_wfs.append(str(out_file.name))
+
+    return {
+        "workspace_root": str(root),
+        "caliber_files": [osi_file.name, mf_file.name],
+        "workflow_files": exported_wfs,
+    }

@@ -1,0 +1,21 @@
+[project]
+name = "agentlab-harness"
+version = "0.2.0"
+description = "AgentLab Full Harness Runtime — 数据来源可依、语义与追溯可查的无头 Agent 运行时与守护进程"
+requires-python = ">=3.12"
+dependencies = [
+    "agentlab-backend",
+    "click>=8.1",
+    "httpx>=0.28",
+    "pydantic>=2.9",
+]
+
+[project.scripts]
+agentlab = "agentlab_harness.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
