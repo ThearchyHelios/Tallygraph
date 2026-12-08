@@ -261,4 +261,21 @@ async def run_metric_query(
             if latest_date:
                 payload["latest_available_date"] = latest_date
 
+        if group_by_date and not group_by and not is_empty_or_null and len(rows_data) >= 7:
+            try:
+                import app.harness  # noqa: F401
+                from agentlab_harness.attribution import quick_l0_anomaly_check
+
+                raw_cols = payload.get("columns") if isinstance(payload.get("columns"), list) else []
+                if len(raw_cols) == 2:
+                    l0 = quick_l0_anomaly_check(raw_cols, rows_data)
+                    if l0.get("is_anomaly"):
+                        payload["l0_anomaly_hint"] = {
+                            **l0,
+                            "metric_key": row.key,
+                            "metric_name": row.name,
+                        }
+            except Exception:  # noqa: BLE001
+                pass
+
         return json.dumps(payload, ensure_ascii=False, default=str)

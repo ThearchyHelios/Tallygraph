@@ -2,7 +2,7 @@ English | [Simplified Chinese](../zh-CN/harness.md)
 
 # Full Harness Architecture and Guide
 
-On the `feat/full-harness` branch, AgentLab provides an OpenCode-style **client-server multi-surface Full Harness** centered on **grounded data sources, queryable semantics, and end-to-end verifiable provenance**. It unifies workflow orchestration, verifiable numbers, governed calibers, and the data catalog into a headless runtime accessible via CLI, interactive TUI, Python/TypeScript SDKs, MCP, and the Web Workbench.
+On the `feat/full-harness` branch, AgentLab provides an OpenCode-style **headless core and multi-surface Full Harness** centered on **grounded data sources, queryable semantics, and end-to-end verifiable provenance**. Internally, it powers the native Web business sections (Ask Data `/chat`, Data & Ontology `/data/ontology`, Calibers `/ledger/calibers`, Studio `/studio`, and Runs `/runs`) without adding a duplicate sidebar island; externally, it exposes the same deterministic runtime via CLI, interactive TUI, Python/TypeScript SDKs, and MCP.
 
 ---
 
@@ -30,7 +30,7 @@ On the `feat/full-harness` branch, AgentLab provides an OpenCode-style **client-
 │   ├── sdk-py/                   # Python SDK (`agentlab-sdk`) supporting remote daemon and zero-port embedded ASGI modes
 │   ├── sdk-ts/                   # TypeScript SDK (`@agentlab/sdk`) shared by Web and external TS agents
 │   ├── tui/                      # Interactive Terminal UI (`agentlab-tui`)
-│   └── web/                      # Web Workbench notes (implemented in `frontend/src/pages/harness/HarnessPage.tsx` at `/harness`)
+│   └── web/                      # Web section mapping notes (unified into `/chat`, `/data/ontology`, `/ledger/calibers`, `/studio`, `/runs`)
 └── backend/app/harness/          # Seamless FastAPI router bridge
 ```
 

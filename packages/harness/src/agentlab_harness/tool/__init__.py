@@ -833,7 +833,7 @@ async def solidify_session_to_workflow(
         "metrics_count": len(metric_defs),
         "lint_valid": lint_ok,
         "lint_issues": lint_issues,
-        "studio_path": f"/studio?workflow={wf.id}",
+        "studio_path": f"/studio/{wf.id}",
     }
 
 

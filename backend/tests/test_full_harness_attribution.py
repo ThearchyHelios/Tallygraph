@@ -829,7 +829,10 @@ async def test_autonomous_attribution_layer_end_to_end(tmp_path: Path) -> None:
             for _ in range(150):
                 async with SessionLocal() as db:
                     r_row = await db.get(Run, started.id)
-                    if r_row and r_row.status in ("succeeded", "failed", "cancelled"):
+                    if r_row and (
+                        (r_row.status == "succeeded" and bool(r_row.manifest_hash))
+                        or r_row.status in ("failed", "cancelled")
+                    ):
                         assert r_row.status == "succeeded" and bool(r_row.manifest_hash)
                         break
                 await asyncio.sleep(0.05)
@@ -1051,4 +1054,216 @@ async def test_llm_assisted_ontology_discovery_never_overwrites_confirmed(
         ent_after = await get_entity_by_key(db, store_key)
         rel_after = next(r for r in (ent_after.relations or []) if r["target_entity_key"] == wh_key)
         assert rel_after["status"] == "rejected"
+
+
+@pytest.mark.asyncio
+async def test_ask_data_chat_turn_attribution_audit_and_solidify_endpoints(tmp_path: Path) -> None:
+    """验证归位后的 Web 主链路：数据→业务本体拓扑发现、问数据轮次 L0 异动提示、临时候选试探、双盲/反方核查与固化至编排。"""
+    from httpx import ASGITransport, AsyncClient
+
+    import app.harness  # noqa: F401
+    from agentlab_harness.config import HarnessConfig
+    from agentlab_harness.snapshot import persist_and_seal_harness_run
+    from agentlab_harness.tool import HarnessToolContext, execute_and_record_query
+    from app.data import introspect
+    from app.data.entities import create_entity, get_entity_by_key, update_entity
+    from app.data.semantic_metrics import compile_metric_sql, create_metric
+    from app.db.base import SessionLocal, init_db
+    from app.db.models import Conversation, ConversationTurn, DataSource, Run
+    from app.main import app
+
+    await init_db()
+    dw_path, ops_path, _ = _build_dual_attribution_sqlite_dbs(tmp_path)
+    sfx = uuid.uuid4().hex[:6]
+    dw_name = f"chat_dw_{sfx}"
+    ops_name = f"chat_ops_{sfx}"
+    k_gmv = f"chat_gmv_{sfx}"
+    k_uv = f"chat_uv_{sfx}"
+    k_cvr = f"chat_cvr_{sfx}"
+    k_aov = f"chat_aov_{sfx}"
+
+    async with SessionLocal() as db:
+        ds_dw = DataSource(
+            name=dw_name,
+            kind="sqlite",
+            database=str(dw_path),
+            readonly=True,
+            options={"mask_columns": ["manager_phone"]},
+        )
+        ds_ops = DataSource(
+            name=ops_name,
+            kind="sqlite",
+            database=str(ops_path),
+            readonly=True,
+            options={"mask_columns": ["oncall_phone"]},
+        )
+        db.add_all([ds_dw, ds_ops])
+        await db.commit()
+        await db.refresh(ds_dw)
+        await db.refresh(ds_ops)
+        ds_dw.schema_cache = await introspect.introspect(ds_dw)
+        ds_ops.schema_cache = await introspect.introspect(ds_ops)
+        await db.commit()
+
+        dims = [
+            {"key": "store_id", "label": "门店", "column": "store_id", "entity_key": "store"},
+            {"key": "region", "label": "大区", "column": "region"},
+        ]
+        m_gmv, _ = await create_metric(
+            db,
+            {
+                "key": k_gmv,
+                "name": "问数实付销售额",
+                "source_id": ds_dw.id,
+                "table_name": "dws_store_daily",
+                "sql_expression": "SUM(paid_gmv)",
+                "date_column": "stat_date",
+                "dimensions": dims,
+                "status": "enabled",
+            },
+        )
+        await create_metric(
+            db,
+            {
+                "key": k_uv,
+                "name": "问数访客数",
+                "source_id": ds_dw.id,
+                "table_name": "dws_store_daily",
+                "sql_expression": "SUM(uv)",
+                "date_column": "stat_date",
+                "dimensions": dims,
+                "status": "enabled",
+            },
+        )
+        await create_metric(
+            db,
+            {
+                "key": k_cvr,
+                "name": "问数转化率",
+                "source_id": ds_dw.id,
+                "table_name": "dws_store_daily",
+                "sql_expression": "ROUND(SUM(paid_orders) * 1.0 / NULLIF(SUM(uv), 0), 6)",
+                "date_column": "stat_date",
+                "dimensions": dims,
+                "status": "enabled",
+            },
+        )
+        await create_metric(
+            db,
+            {
+                "key": k_aov,
+                "name": "问数客单价",
+                "source_id": ds_dw.id,
+                "table_name": "dws_store_daily",
+                "sql_expression": "ROUND(SUM(paid_gmv) * 1.0 / NULLIF(SUM(paid_orders), 0), 6)",
+                "date_column": "stat_date",
+                "dimensions": dims,
+                "status": "enabled",
+            },
+        )
+
+        wh_members = [
+            {"value": "WH_SZ_02", "label": "深圳二仓", "aliases": ["WH_SZ_02", "SZ-WH-02"], "source_codes": {dw_name: "WH_SZ_02", ops_name: "SZ-WH-02"}},
+        ]
+        ex_wh = await get_entity_by_key(db, "warehouse")
+        if ex_wh is None:
+            await create_entity(db, {"key": "warehouse", "label": "履约仓", "value_kind": "id", "members": wh_members})
+        else:
+            await update_entity(db, ex_wh.id, {"members": wh_members})
+
+        trend_sql, _ = compile_metric_sql(m_gmv, source=ds_dw, group_by_date=True, time_grain="day", limit=30)
+        await db.commit()
+        dw_id, ops_id = ds_dw.id, ds_ops.id
+
+    # 模拟一轮已完成的「问数据」趋势查询（落有真实 Run 与 query_snapshot）
+    init_run_id = uuid.uuid4().hex
+    t_ctx = HarnessToolContext(
+        session_id="chat_conv_init",
+        turn_id="turn_init",
+        run_id=init_run_id,
+        mode="explore",
+        config=HarnessConfig(),
+    )
+    await execute_and_record_query(t_ctx, datasource_name=dw_name, sql=trend_sql, direct_metric_key=k_gmv)
+    await persist_and_seal_harness_run(
+        run_id=init_run_id,
+        session_id="chat_conv_init",
+        turn_id="turn_init",
+        title="问数据趋势查询",
+        mode="explore",
+        question="查看近12日问数实付销售额趋势",
+        raw_answer="趋势已查出。",
+        compiled_markdown="趋势已查出。",
+        report_doc={"blocks": [], "stats": {}},
+        tier="formal",
+        evidence_catalog=t_ctx.evidence_catalog,
+        diagnostics=[],
+        caliber_matches={},
+    )
+
+    async with SessionLocal() as db:
+        conv = Conversation(title="问数据归因融合测试", kind="chat")
+        db.add(conv)
+        await db.flush()
+        turn = ConversationTurn(
+            conversation_id=conv.id,
+            seq=1,
+            question="查看近12日问数实付销售额趋势",
+            answer="趋势已查出。",
+            run_id=init_run_id,
+            status="done",
+            meta={"depth": "fast", "runId": init_run_id, "grounding": {"metrics": [{"key": k_gmv, "name": "问数实付销售额"}]}},
+        )
+        db.add(turn)
+        await db.commit()
+        turn_id = turn.id
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as http:
+        # 1. 「数据 → 业务本体」调用 /api/ontology/discover-topology 生成待确认候选拓扑
+        disc_r = await http.post(
+            "/api/ontology/discover-topology",
+            json={"source_ids": [dw_id, ops_id], "use_llm": False},
+        )
+        assert disc_r.status_code == 200, disc_r.text
+        assert disc_r.json()["relations_changed"] >= 1
+
+        # 2. 「问数据」轮次自动识别 L0 异动提示与全局待确认拓扑数
+        ctx_r = await http.get(f"/api/chat/turns/{turn_id}/attribution-context")
+        assert ctx_r.status_code == 200, ctx_r.text
+        ctx_data = ctx_r.json()
+        assert ctx_data["has_queries"] is True
+        assert ctx_data["anomaly_hint"] is not None and ctx_data["anomaly_hint"]["is_anomaly"] is True
+        assert ctx_data["pending_topology"]["total"] >= 3
+
+        # 3A. 默认归因严格遵守已确认边界（allow_proposed=False），不擅自穿透未确认候选
+        attr_gov_r = await http.post(f"/api/chat/turns/{turn_id}/attribute", json={"allow_proposed": False})
+        assert attr_gov_r.status_code == 200, attr_gov_r.text
+        attr_gov = attr_gov_r.json()
+        assert attr_gov["attribution_tree"]["used_unconfirmed_topology"] is False
+        assert attr_gov["attribution_run_id"]
+
+        # 3B. 点击「仅本轮带未确认标记临时试探」（allow_proposed=True）可预览候选拓扑线索，且不篡改全局本体状态
+        attr_exp_r = await http.post(f"/api/chat/turns/{turn_id}/attribute", json={"allow_proposed": True})
+        assert attr_exp_r.status_code == 200, attr_exp_r.text
+        attr_exp = attr_exp_r.json()
+        assert attr_exp["attribution_tree"]["used_unconfirmed_topology"] is True
+        assert attr_exp["pending_topology"]["total"] >= 3  # 全局仍保持 proposed 未被偷改
+
+        # 4. 轮次底部事后「双盲复算」与「反方审稿」均生成可落入「记录（/runs）」的标准封存 Run
+        for audit_kind in ("blind_recompute", "adversary"):
+            aud_r = await http.post(f"/api/chat/turns/{turn_id}/audit", json={"kind": audit_kind})
+            assert aud_r.status_code == 200, aud_r.text
+            aud_run_id = aud_r.json()["audit"]["run_id"]
+            async with SessionLocal() as db:
+                r_obj = await db.get(Run, aud_run_id)
+                assert r_obj is not None and bool(r_obj.manifest_hash)
+
+        # 5. 轮次底部「固化为受管工作流」生成通过 G1–G5 门禁的工作流并指向「编排（/studio/:id）」
+        sol_r = await http.post(f"/api/chat/turns/{turn_id}/solidify", json={"name": f"问数据固化流_{sfx}"})
+        assert sol_r.status_code == 200, sol_r.text
+        sol_wf = sol_r.json()["workflow"]
+        assert sol_wf["lint_valid"] is True
+        assert sol_wf["studio_path"] == f"/studio/{sol_wf['workflow_id']}"
+
 

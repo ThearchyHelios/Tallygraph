@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import { Link } from 'react-router-dom'
 import { ArrowLeft, Check, Network, Plus, Sparkles, Square, Trash2, X } from 'lucide-react'
 import clsx from 'clsx'
 import { api } from '../../api/client'
@@ -132,17 +133,17 @@ function blankDraft(sourceName: string, sourceId: string): DraftState {
 }
 
 export function CanonicalEntitiesView({
-  sourceId,
-  sourceName,
+  sourceId = '',
+  sourceName = '',
   sources,
-  tables,
+  tables = [],
   onBack,
 }: {
-  sourceId: string
-  sourceName: string
+  sourceId?: string
+  sourceName?: string
   sources: DataSourceName[]
-  tables: string[]
-  onBack: () => void
+  tables?: string[]
+  onBack?: () => void
 }) {
   const [items, setItems] = useState<CanonicalEntity[]>([])
   const [loading, setLoading] = useState(true)
@@ -156,6 +157,8 @@ export function CanonicalEntitiesView({
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [discoverOpen, setDiscoverOpen] = useState(false)
   const [assistantOpen, setAssistantOpen] = useState(false)
+  const [discoveringTopology, setDiscoveringTopology] = useState(false)
+  const [metricLinksDiscovered, setMetricLinksDiscovered] = useState(0)
   const [activeJob, setActiveJob] = useState<EntityDiscoveryJob | null>(null)
   const [finishedBanner, setFinishedBanner] = useState<EntityDiscoveryJob | null>(null)
   const [progressDetailOpen, setProgressDetailOpen] = useState(false)
@@ -424,14 +427,128 @@ export function CanonicalEntitiesView({
     }
   }
 
+  const pendingTopologyItems = useMemo(() => {
+    const out: {
+      entityId: string
+      entityKey: string
+      entityLabel: string
+      targetKind: 'relation' | 'event_binding'
+      itemId: string
+      title: string
+      sub: string
+      fanoutRisk: boolean
+    }[] = []
+    for (const ent of items) {
+      for (const rel of ent.relations ?? []) {
+        if (rel.status === 'proposed' && rel.id) {
+          const card = String(rel.probe_evidence?.empirical_cardinality || rel.cardinality || 'N:1')
+          const fanout = Boolean(rel.probe_evidence?.fanout_risk)
+          out.push({
+            entityId: ent.id,
+            entityKey: ent.key,
+            entityLabel: ent.label,
+            targetKind: 'relation',
+            itemId: rel.id,
+            title: `${ent.label} → ${rel.target_entity_key}（${rel.relation_type}）`,
+            sub: `${rel.join_source_name}.${rel.join_table} · 实测基数 ${card}`,
+            fanoutRisk: fanout,
+          })
+        }
+      }
+      for (const eb of ent.event_bindings ?? []) {
+        if (eb.status === 'proposed' && eb.id) {
+          const rowsCnt = eb.probe_evidence?.total_rows
+          out.push({
+            entityId: ent.id,
+            entityKey: ent.key,
+            entityLabel: ent.label,
+            targetKind: 'event_binding',
+            itemId: eb.id,
+            title: `${ent.label} 事件流 · ${eb.source_name}.${eb.table_name}`,
+            sub: `时间列 ${eb.timestamp_column} · 类型列 ${eb.event_type_column}${rowsCnt != null ? ` · 样本 ${rowsCnt} 行` : ''}`,
+            fanoutRisk: false,
+          })
+        }
+      }
+    }
+    return out
+  }, [items])
+
+  const handleDiscoverTopology = async () => {
+    if (discoveringTopology) return
+    setDiscoveringTopology(true)
+    setSaveError(null)
+    try {
+      const res = await api.ontology.discoverTopology(sourceId ? { source_ids: [sourceId] } : {})
+      const relCnt = Number(res.relations_changed ?? 0)
+      const evtCnt = Number(res.event_bindings_changed ?? 0)
+      const lnkCnt = Number(res.metric_links_changed ?? 0)
+      const bindCnt = Number(res.bindings_changed ?? 0)
+      setMetricLinksDiscovered(lnkCnt)
+      await load()
+      const total = relCnt + evtCnt + lnkCnt + bindCnt
+      toast.ok(
+        total > 0
+          ? `自动探查完成：新增或更新对象关系 ${relCnt} 条、事件流 ${evtCnt} 处、表列绑定 ${bindCnt} 处${lnkCnt > 0 ? `、指标因子关系 ${lnkCnt} 条` : ''}`
+          : '已完成拓扑与只读 SQL 探针扫描，当前无新增候选项',
+      )
+    } catch (e) {
+      toast.error(e)
+    } finally {
+      setDiscoveringTopology(false)
+    }
+  }
+
+  const handleQuickReviewTopology = async (
+    entityId: string,
+    targetKind: 'relation' | 'event_binding',
+    itemId: string,
+    status: 'confirmed' | 'rejected',
+  ) => {
+    setSaving(true)
+    try {
+      const updated = await api.ontology.reviewEntity(entityId, {
+        target_kind: targetKind,
+        item_id: itemId,
+        status,
+      })
+      setItems((prev) => prev.map((it) => (it.id === updated.id ? updated : it)))
+      if (activeId === updated.id) {
+        setDraft(toDraft(updated))
+      }
+      toast.ok(status === 'confirmed' ? '已确认生效，现可参与问数据多跳异动归因' : '已驳回该候选拓扑项')
+    } catch (e) {
+      toast.error(e)
+    } finally {
+      setSaving(false)
+    }
+  }
+
   return (
     <div className="flex min-h-0 flex-1" data-catalog-entities-view="">
       <aside className="flex min-h-0 w-full flex-col border-r lg:w-[360px] lg:shrink-0">
         <div className="flex flex-wrap items-center justify-between gap-1.5 border-b px-3 py-2">
-          <button type="button" className="btn btn-xs btn-ghost" onClick={onBack} data-entity-back="">
-            <ArrowLeft size={12} aria-hidden /> 返回表目录
-          </button>
+          {onBack ? (
+            <button type="button" className="btn btn-xs btn-ghost" onClick={onBack} data-entity-back="">
+              <ArrowLeft size={12} aria-hidden /> 返回表目录
+            </button>
+          ) : (
+            <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-fg">
+              <Network size={13} className="text-[var(--accent)]" aria-hidden />
+              业务本体图谱
+            </span>
+          )}
           <div className="flex flex-wrap items-center gap-1">
+            <button
+              type="button"
+              className="btn btn-xs"
+              disabled={discoveringTopology || Boolean(activeJob)}
+              onClick={() => void handleDiscoverTopology()}
+              title="扫描数据源表关联与时间事件表，执行只读 SQL 探针实测基数与膨胀风险并生成待确认拓扑"
+              data-entity-discover-topology=""
+            >
+              {discoveringTopology ? <Spinner size={11} /> : <Network size={11} aria-hidden />} 自动发现拓扑
+            </button>
             <button
               type="button"
               className="btn btn-xs"
@@ -439,7 +556,7 @@ export function CanonicalEntitiesView({
               onClick={() => setDiscoverOpen(true)}
               data-entity-discover-open=""
             >
-              <Sparkles size={11} aria-hidden /> 扫描发现候选实体
+              <Sparkles size={11} aria-hidden /> 扫描候选实体
             </button>
             <button
               type="button"
@@ -455,6 +572,65 @@ export function CanonicalEntitiesView({
             </button>
           </div>
         </div>
+
+        {(pendingTopologyItems.length > 0 || metricLinksDiscovered > 0) && (
+          <details className="border-b bg-elev px-3 py-2 text-2xs" open data-ontology-pending-queue="">
+            <summary className="cursor-pointer font-medium text-fg">
+              待审阅候选拓扑（{pendingTopologyItems.length} 项对象与事件流
+              {metricLinksDiscovered > 0 ? `，另有 ${metricLinksDiscovered} 条指标因子关系` : ''}）
+            </summary>
+            <div className="mt-2 max-h-56 space-y-1.5 overflow-y-auto">
+              {pendingTopologyItems.map((cand) => (
+                <div key={`${cand.entityId}:${cand.targetKind}:${cand.itemId}`} className="rounded border bg-panel p-2">
+                  <div className="flex items-start justify-between gap-1.5">
+                    <button
+                      type="button"
+                      className="text-left font-medium text-fg hover:underline"
+                      onClick={() => {
+                        const found = items.find((it) => it.id === cand.entityId)
+                        if (found) selectEntity(found)
+                      }}
+                    >
+                      {cand.title}
+                    </button>
+                    {cand.fanoutRisk && (
+                      <span className="shrink-0 rounded border border-[var(--warn)]/40 px-1 py-0.2 text-[var(--warn)]">
+                        膨胀风险
+                      </span>
+                    )}
+                  </div>
+                  <div className="mt-0.5 text-faint">{cand.sub}</div>
+                  <div className="mt-1.5 flex items-center justify-end gap-1">
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-primary"
+                      disabled={saving}
+                      onClick={() => void handleQuickReviewTopology(cand.entityId, cand.targetKind, cand.itemId, 'confirmed')}
+                    >
+                      <Check size={10} aria-hidden /> 确认
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-ghost"
+                      disabled={saving}
+                      onClick={() => void handleQuickReviewTopology(cand.entityId, cand.targetKind, cand.itemId, 'rejected')}
+                    >
+                      <X size={10} aria-hidden /> 驳回
+                    </button>
+                  </div>
+                </div>
+              ))}
+              {metricLinksDiscovered > 0 && (
+                <div className="flex items-center justify-between gap-2 rounded border bg-panel px-2 py-1.5 text-dim">
+                  <span>同时发现了 {metricLinksDiscovered} 条指标构成因子或驱动关系候选</span>
+                  <Link to="/ledger/calibers" className="shrink-0 font-medium text-[var(--accent)] hover:underline">
+                    去口径页审阅
+                  </Link>
+                </div>
+              )}
+            </div>
+          </details>
+        )}
 
         {activeJob && (() => {
           const sum = activeJob.summary ?? {}
@@ -630,8 +806,16 @@ export function CanonicalEntitiesView({
               {filtered.map((entity) => {
                 const pendingCount = (entity.bindings ?? []).filter((b) => b.status === 'proposed').length
                   + (entity.caliber_params ?? []).filter((p) => p.status === 'proposed').length
+                  + (entity.relations ?? []).filter((r) => r.status === 'proposed').length
+                  + (entity.event_bindings ?? []).filter((eb) => eb.status === 'proposed').length
                 const activeCount = (entity.bindings ?? []).filter(
                   (b) => b.status === 'confirmed' || b.status === 'verified',
+                ).length
+                const activeRelCount = (entity.relations ?? []).filter(
+                  (r) => r.status === 'confirmed' || r.status === 'verified',
+                ).length
+                const activeEvtCount = (entity.event_bindings ?? []).filter(
+                  (eb) => eb.status === 'confirmed' || eb.status === 'verified',
                 ).length
                 const selected = activeId === entity.id
                 return (
@@ -652,7 +836,9 @@ export function CanonicalEntitiesView({
                         <span className="font-mono text-2xs text-faint">{entity.key}</span>
                       </div>
                       <div className="mt-1 flex flex-wrap items-center gap-2 text-2xs text-faint">
-                        <span>生效绑定 {activeCount} 处</span>
+                        <span>绑定 {activeCount} 处</span>
+                        {activeRelCount > 0 && <span>关系 {activeRelCount} 条</span>}
+                        {activeEvtCount > 0 && <span>事件流 {activeEvtCount} 处</span>}
                         {(entity.members ?? []).length > 0 && <span>成员 {entity.members.length} 项</span>}
                         {pendingCount > 0 && (
                           <span className="text-[var(--warn)]" data-entity-pending={pendingCount}>
