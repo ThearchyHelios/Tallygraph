@@ -598,8 +598,15 @@ async def build_published_ontology_graph(
     restricted: bool = False,
 ) -> dict[str, Any]:
     """汇总当前已发布口径的指标本体节点、关系边、自动表血缘及标准业务实体跨源桥。"""
-    from app.data.entities import confirmed_bindings, entity_to_dict, list_entities
-    from app.db.models import Workflow, WorkflowVersion
+    from app.data.entities import (
+        confirmed_bindings,
+        confirmed_event_bindings,
+        confirmed_relations,
+        entity_to_dict,
+        list_entities,
+    )
+    from app.data.semantic_metrics import confirmed_metric_links, list_metrics, metric_to_dict
+    from app.db.models import DataSource, Workflow, WorkflowVersion
 
     rows = (
         await session.execute(
@@ -673,10 +680,55 @@ async def build_published_ontology_graph(
 
     entity_rows = await list_entities(session)
     entities_out: list[dict[str, Any]] = []
+    entity_relations_out: list[dict[str, Any]] = []
+    event_bindings_out: list[dict[str, Any]] = []
     for row in entity_rows:
-        if not include_proposed and not confirmed_bindings(row) and not row.members:
+        if (
+            not include_proposed
+            and not confirmed_bindings(row)
+            and not confirmed_relations(row)
+            and not confirmed_event_bindings(row)
+            and not row.members
+        ):
             continue
         entities_out.append(entity_to_dict(row, restricted=restricted))
+        if not restricted:
+            for rel in confirmed_relations(row, include_proposed=include_proposed):
+                entity_relations_out.append({
+                    **rel,
+                    "from_entity_key": row.key,
+                    "from_entity_id": row.id,
+                })
+            for ev in confirmed_event_bindings(row, include_proposed=include_proposed):
+                event_bindings_out.append({
+                    **ev,
+                    "entity_key": row.key,
+                    "entity_id": row.id,
+                })
+
+    semantic_metrics_out: list[dict[str, Any]] = []
+    semantic_metric_links_out: list[dict[str, Any]] = []
+    if allowed_calibers is None:
+        sm_rows = await list_metrics(session, status="enabled")
+        ds_rows = (await session.execute(select(DataSource.id, DataSource.name))).all()
+        ds_names = {str(did): str(dname) for did, dname in ds_rows}
+        for sm in sm_rows:
+            sm_dict = metric_to_dict(sm, source_name=ds_names.get(sm.source_id, ""))
+            if restricted:
+                sm_dict = {
+                    "id": sm_dict["id"],
+                    "key": sm_dict["key"],
+                    "name": sm_dict["name"],
+                    "unit": sm_dict["unit"],
+                    "description": sm_dict["description"],
+                }
+            semantic_metrics_out.append(sm_dict)
+            for lk in confirmed_metric_links(sm, include_proposed=include_proposed):
+                semantic_metric_links_out.append({
+                    **lk,
+                    "from_metric_key": sm.key,
+                    "from_metric_id": sm.id,
+                })
 
     warnings: list[dict[str, Any]] = []
     factor_pairs = [
@@ -703,5 +755,9 @@ async def build_published_ontology_graph(
         "nodes": nodes,
         "edges": edges,
         "entities": entities_out,
+        "entity_relations": entity_relations_out,
+        "event_bindings": event_bindings_out,
+        "semantic_metrics": semantic_metrics_out,
+        "semantic_metric_links": semantic_metric_links_out,
         "warnings": warnings,
     }

@@ -326,6 +326,7 @@ async def export_semantic_interchange(
                     "default_time_grain": r.default_time_grain or "day",
                     "filter": r.filter_sql or "",
                     "dimensions": list(r.dimensions or []),
+                    "links": list(getattr(r, "links", None) or []),
                     "status": r.status or "enabled",
                 }
             )
@@ -454,6 +455,7 @@ async def export_semantic_interchange(
                 "source_name": src_name,
                 "table_name": r.table_name,
                 "date_column": r.date_column or "",
+                "links": list(getattr(r, "links", None) or []),
             },
         }
         if r.filter_sql:
@@ -628,6 +630,7 @@ def _extract_candidate_metric_defs(
                     "date_column": str(m.get("time_dimension") or m.get("date_column") or sm.get("primary_time_dimension") or "").strip(),
                     "filter_sql": _clean_metricflow_filter(m.get("filter") or m.get("filter_sql")),
                     "dimensions": dims_out,
+                    "links": [dict(lk) for lk in (m.get("links") or []) if isinstance(lk, Mapping)],
                     "default_time_grain": grain,
                     "_source_hints": [
                         m.get("source_id"),
@@ -795,6 +798,7 @@ def _extract_candidate_metric_defs(
                 "date_column": date_column,
                 "filter_sql": merged_filter,
                 "dimensions": sm_dims,
+                "links": [dict(lk) for lk in (m_meta.get("links") or []) if isinstance(lk, Mapping)],
                 "default_time_grain": grain,
                 "_source_hints": [
                     m_meta.get("source_id"),

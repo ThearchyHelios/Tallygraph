@@ -191,6 +191,38 @@ class WorkflowSolidifyArgs(BaseModel):
     )
 
 
+class OntologyInspectArgs(BaseModel):
+    include_proposed: bool = Field(default=True, description="是否一并展示待人工确认（proposed）的候选关系与事件绑定")
+
+
+class OntologyDiscoverArgs(BaseModel):
+    datasource: str | None = Field(default=None, description="可选：限定扫描的数据源名称或 ID；留空扫描全部启用数据源")
+    note: str = Field(default="", description="可选：补充扫描重点提示")
+    dry_run: bool = Field(default=False, description="为 true 时仅预览候选与探针证据而不落库")
+
+
+class OntologyReviewArgs(BaseModel):
+    subject_kind: Literal["entity", "metric"] = Field(description="审阅主体：entity（标准业务实体）或 metric（语义指标）")
+    subject_key: str = Field(description="标准实体标识 key 或 ID，或语义指标 key 或 ID")
+    target_kind: Literal["binding", "caliber_param", "relation", "event_binding", "link"] = Field(
+        description="子项类型：实体支持 binding / caliber_param / relation / event_binding；指标填 link"
+    )
+    item_id: str = Field(description="待审阅子项 ID")
+    status: Literal["confirmed", "verified", "rejected"] = Field(description="审阅决定：confirmed（确认生效）或 rejected（驳回）")
+    reason: str = Field(default="", description="审阅备注或驳回依据")
+
+
+class AttributionInvestigateArgs(BaseModel):
+    metric_key: str = Field(description="要开展四步漏斗异动归因的语义指标标识 key（见 caliber_list）")
+    target_period: str | None = Field(default=None, description="可选：异动目标期次（如 2026-11-12）；留空取最新一期")
+    base_period: str | None = Field(default=None, description="可选：对比基期（如 2026-11-11）；留空取目标期前一期")
+    date_from: str | None = Field(default=None, description="可选：时间序列起始日期 YYYY-MM-DD")
+    date_to: str | None = Field(default=None, description="可选：时间序列结束日期 YYYY-MM-DD")
+    time_grain: Literal["day", "week", "month", "quarter"] | None = Field(default=None, description="可选：时间聚合粒度")
+    max_object_hops: int | None = Field(default=None, ge=0, le=3, description="对象关系最大穿透跳数（缺省 2 跳）")
+    force_drill: bool = Field(default=False, description="即使 L0 判定为常规波动也强制执行下钻拆解")
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -604,7 +636,16 @@ async def solidify_session_to_workflow(
     seen_metric_ids: set[str] = set()
 
     for idx, (alias, q_entry) in enumerate(queries):
+        cols = list(q_entry.get("columns") or [])
+        num_cols = q_entry.get("numeric_columns")
+        if isinstance(num_cols, list):
+            candidate_cols = [c for c in cols if c in num_cols]
+        else:
+            candidate_cols = cols
+        # 纯文本明细抽样查询（如归因事件样本表，无数值度量列）在未配置报告引用该节点时跳过进入数值口径卡，避免类型冲突与悬空节点
         q_node_id = f"pull_{alias.lower()}"
+        if not candidate_cols and not (report_template and (q_node_id in report_template or alias in report_template)):
+            continue
         query_node_ids.append(q_node_id)
         src_name = str(q_entry.get("source") or "")
         raw_sql_text = str(q_entry.get("sql") or "")
@@ -612,14 +653,11 @@ async def solidify_session_to_workflow(
             raw_sql_text,
             dialect=str(q_entry.get("dialect") or ""),
         )
-        cols = list(q_entry.get("columns") or [])
-        num_cols = q_entry.get("numeric_columns")
-        candidate_cols = [c for c in cols if c in num_cols] if isinstance(num_cols, list) and num_cols else cols
         nodes.append(
             {
                 "id": q_node_id,
                 "type": "tool",
-                "position": {"x": 320, "y": 100 + idx * 140},
+                "position": {"x": 320, "y": 100 + len(query_node_ids) * 140},
                 "data": {
                     "label": f"取数 {alias} ({src_name})",
                     "config": {
@@ -1155,11 +1193,33 @@ async def build_harness_tools(ctx: HarnessToolContext) -> list[BaseTool]:
             "query_alias": q_alias,
             "artifact": snap.get("schema_artifact"),
         }
+        anom_hint = ""
+        if group_by_date and not group_by and ctx.config.attribution.auto_l0_hint_on_trend:
+            from agentlab_harness.attribution import quick_l0_anomaly_check
+
+            l0_chk = quick_l0_anomaly_check(
+                snap["columns"],
+                snap["rows"],
+                z_threshold=float(ctx.config.attribution.mad_z_threshold),
+            )
+            if l0_chk.get("is_anomaly"):
+                ctx.bus.publish(
+                    "anomaly.detected",
+                    session_id=ctx.session_id,
+                    turn_id=ctx.turn_id,
+                    run_id=ctx.run_id,
+                    data={"metric_key": metric_key, "metric_name": m_name, "query_alias": q_alias, **l0_chk},
+                )
+                anom_hint = (
+                    f"\n\n【异动线索提示】检测到 `{l0_chk.get('period')}` 数值（`{l0_chk.get('value')}`）偏离历史稳健基线"
+                    f"（稳健 `z={l0_chk.get('z_mad')}`）。如需开展对象拓扑与异常事件下钻，请调用 `attribution_investigate(metric_key='{metric_key}')`。"
+                )
         return (
             f"【证据 {q_alias} · 受管口径 `{metric_key}`（{m_name}）】\n"
             f"编译 SQL：`{sql}`\n"
             f"引用写法：单元格写 `[[v:{q_alias}.r0.{snap['columns'][-1] if snap['columns'] else 'value'}]]`，整表写 `[[table:{q_alias}]]`。\n\n"
             + _format_markdown_preview(snap["columns"], snap["rows"])
+            + anom_hint
         )
 
     async def _caliber_prove_sql(
@@ -1320,6 +1380,182 @@ async def build_harness_tools(ctx: HarnessToolContext) -> list[BaseTool]:
             f"画布查看地址：`{res['studio_path']}`"
         )
 
+    async def _ontology_inspect(include_proposed: bool = True) -> str:
+        from app.ledger.ontology import build_published_ontology_graph
+
+        async with SessionLocal() as db:
+            graph_data = await build_published_ontology_graph(db, include_proposed=include_proposed)
+        ents = graph_data.get("entities") or []
+        rels = graph_data.get("entity_relations") or []
+        evts = graph_data.get("event_bindings") or []
+        mlinks = graph_data.get("semantic_metric_links") or []
+        lines = [
+            f"# 对象—关系—事件本体图谱总览（标准实体 {len(ents)} 个 · 拓扑关系 {len(rels)} 条 · 事件绑定 {len(evts)} 条 · 指标关系 {len(mlinks)} 条）"
+        ]
+        if ents:
+            lines.append("\n## 标准业务实体")
+            for e in ents[:30]:
+                b_cnt = len(e.get("bindings") or [])
+                lines.append(f"- **`{e['key']}`**（{e['label']}，ID：`{e['id']}`，表列绑定 {b_cnt} 处）")
+        if rels:
+            lines.append("\n## 对象间拓扑关系（`relations`）")
+            for r in rels[:40]:
+                pe = r.get("probe_evidence") or {}
+                p_badge = ""
+                if pe.get("probed"):
+                    p_badge = f" · 探针命中率 `{float(pe.get('join_hit_rate') or 0.0) * 100:.0f}%` / 实测 `{pe.get('empirical_cardinality')}`"
+                    if pe.get("fanout_risk"):
+                        p_badge += " [扇出风险]"
+                lines.append(
+                    f"- [{r.get('status')}] ID=`{r.get('id')}`：`{r.get('from_entity_key')}` --[`{r.get('relation_type')}` ({r.get('cardinality')})]--> `{r.get('target_entity_key')}`"
+                    f"（经 `{r.get('join_source_name')}.{r.get('join_table')}`：`{r.get('from_column')} -> {r.get('to_column')}`）{p_badge}"
+                )
+        if evts:
+            lines.append("\n## 离散异常事件流绑定（`event_bindings`）")
+            for ev in evts[:40]:
+                pe = ev.get("probe_evidence") or {}
+                p_badge = f" · 记录 `{pe.get('total_rows')}` 行 / 类型 `{pe.get('distinct_event_types')}` 种" if pe.get("probed") else ""
+                lines.append(
+                    f"- [{ev.get('status')}] ID=`{ev.get('id')}`：实体 `{ev.get('entity_key')}` -> `{ev.get('source_name')}.{ev.get('table_name')}`"
+                    f"（关联列 `{ev.get('entity_column')}`，时间列 `{ev.get('timestamp_column')}`，类型列 `{ev.get('event_type_column')}`）{p_badge}"
+                )
+        if mlinks:
+            lines.append("\n## 语义指标因子与上游驱动关系（`links`）")
+            for lk in mlinks[:40]:
+                extra = f"role={lk.get('role')}" if lk.get("kind") == "factor" else f"entity={lk.get('entity_key')}, lag={lk.get('lag_periods')}"
+                lines.append(
+                    f"- [{lk.get('status')}] ID=`{lk.get('id')}`：`{lk.get('from_metric_key')}` --[`{lk.get('kind')}` ({extra})]--> `{lk.get('target_metric_key')}`"
+                )
+        return "\n".join(lines)
+
+    async def _ontology_discover(datasource: str | None = None, note: str = "", dry_run: bool = False) -> str:
+        from app.data import entity_discovery
+
+        await ctx.permissions.check_or_ask(
+            session_id=ctx.session_id,
+            turn_id=ctx.turn_id,
+            category="ontology_propose",
+            tool_name="ontology_discover",
+            summary="自动扫描候选对象关系拓扑、离散事件流绑定与指标因子并执行只读数据探针",
+            arguments={"datasource": datasource, "note": note, "dry_run": dry_run},
+            mode=ctx.mode,
+            config=ctx.config,
+            always_allowed=ctx.always_allowed,
+            interactive_wait=ctx.interactive_permissions,
+        )
+        async with SessionLocal() as db:
+            src_ids: list[str] | None = None
+            if datasource:
+                ds = await _find_datasource(db, datasource)
+                src_ids = [ds.id]
+            res = await entity_discovery.discover_ontology_candidates(
+                db,
+                source_ids=src_ids,
+                note=note,
+                use_llm=True,
+                auto_apply_proposed=not dry_run,
+                actor="harness_discovery",
+            )
+        ctx.bus.publish(
+            "ontology.discovered",
+            session_id=ctx.session_id,
+            turn_id=ctx.turn_id,
+            run_id=ctx.run_id,
+            data=res,
+        )
+        return json.dumps(res, ensure_ascii=False, indent=2)
+
+    async def _ontology_review(
+        subject_kind: str,
+        subject_key: str,
+        target_kind: str,
+        item_id: str,
+        status: str,
+        reason: str = "",
+    ) -> str:
+        from app.data.entities import entity_to_dict, get_entity, get_entity_by_key, review_entity_item
+        from app.data.semantic_metrics import review_metric_link
+
+        await ctx.permissions.check_or_ask(
+            session_id=ctx.session_id,
+            turn_id=ctx.turn_id,
+            category="ontology_confirm",
+            tool_name="ontology_review",
+            summary=f"审阅本体关系项 `{subject_kind}:{subject_key}/{target_kind}/{item_id}` -> `{status}`",
+            arguments={
+                "subject_kind": subject_kind,
+                "subject_key": subject_key,
+                "target_kind": target_kind,
+                "item_id": item_id,
+                "status": status,
+                "reason": reason,
+            },
+            mode=ctx.mode,
+            config=ctx.config,
+            always_allowed=ctx.always_allowed,
+            interactive_wait=ctx.interactive_permissions,
+        )
+        async with SessionLocal() as db:
+            if subject_kind == "metric" or target_kind == "link":
+                mrow = await review_metric_link(
+                    db,
+                    subject_key,
+                    link_id=item_id,
+                    status=status,
+                    reason=reason,
+                    actor="harness_reviewer",
+                )
+                await db.commit()
+                out = {"subject_kind": "metric", "metric": metric_to_dict(mrow)}
+            else:
+                ent = await get_entity_by_key(db, subject_key) or await get_entity(db, subject_key)
+                if ent is None:
+                    raise ValueError(f"找不到标准业务实体 `{subject_key}`")
+                erow = await review_entity_item(
+                    db,
+                    ent.id,
+                    target_kind=target_kind,
+                    item_id=item_id,
+                    status=status,
+                    reason=reason,
+                    actor="harness_reviewer",
+                )
+                await db.commit()
+                out = {"subject_kind": "entity", "entity": entity_to_dict(erow)}
+        ctx.bus.publish(
+            "ontology.reviewed",
+            session_id=ctx.session_id,
+            turn_id=ctx.turn_id,
+            run_id=ctx.run_id,
+            data={"subject_kind": subject_kind, "subject_key": subject_key, "item_id": item_id, "status": status},
+        )
+        return json.dumps(out, ensure_ascii=False, indent=2)
+
+    async def _attribution_investigate(
+        metric_key: str,
+        target_period: str | None = None,
+        base_period: str | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        time_grain: str | None = None,
+        max_object_hops: int | None = None,
+        force_drill: bool = False,
+    ) -> str:
+        from agentlab_harness.attribution import format_attribution_markdown, run_autonomous_attribution
+
+        tree = await run_autonomous_attribution(
+            ctx,
+            metric_key=metric_key,
+            target_period=target_period,
+            base_period=base_period,
+            date_from=date_from,
+            date_to=date_to,
+            time_grain=time_grain,
+            max_object_hops=max_object_hops,
+            force_drill=force_drill,
+        )
+        return format_attribution_markdown(tree)
+
     tools: list[BaseTool] = [
         StructuredTool.from_function(
             coroutine=_datasource_list,
@@ -1410,6 +1646,30 @@ async def build_harness_tools(ctx: HarnessToolContext) -> list[BaseTool]:
             name="workflow_solidify",
             description="将当前 Harness 会话中已查实入账的查询（Q1..Qn）编译固化为带受控口径卡与三档出具契约的 DAG 工作流。",
             args_schema=WorkflowSolidifyArgs,
+        ),
+        StructuredTool.from_function(
+            coroutine=_ontology_inspect,
+            name="ontology_inspect",
+            description="查看对象—关系—事件本体图谱：标准业务实体、对象间拓扑边（含探针命中率与扇出风险）、离散事件表绑定及指标因子关系。",
+            args_schema=OntologyInspectArgs,
+        ),
+        StructuredTool.from_function(
+            coroutine=_ontology_discover,
+            name="ontology_discover",
+            description="自动扫描数据源与语义指标，发现候选对象拓扑关系、离散事件表绑定与指标因子，执行只读 SQL 实测探针并存为待确认（proposed）提案。",
+            args_schema=OntologyDiscoverArgs,
+        ),
+        StructuredTool.from_function(
+            coroutine=_ontology_review,
+            name="ontology_review",
+            description="人工审阅确认（confirmed）或驳回（rejected）单条对象拓扑关系、离散事件表绑定、表列绑定或指标因子关系。",
+            args_schema=OntologyReviewArgs,
+        ),
+        StructuredTool.from_function(
+            coroutine=_attribution_investigate,
+            name="attribution_investigate",
+            description="对指定语义指标执行四步漏斗自主异动归因（L0 MAD 门禁 -> L1 构成因子拆解 -> L2 异动对象队列定位 -> L3 跨源多跳拓扑穿透与对照组事件富集剪除），自动封存【归因树 ATn】。",
+            args_schema=AttributionInvestigateArgs,
         ),
     ]
 

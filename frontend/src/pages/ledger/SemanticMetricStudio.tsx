@@ -1598,6 +1598,25 @@ export function SemanticMetricCardsSection({
     }
   }
 
+  const handleReviewLink = async (
+    m: SemanticMetric,
+    linkId: string | undefined,
+    status: 'confirmed' | 'rejected',
+  ) => {
+    if (!linkId) return
+    try {
+      await api.semanticMetrics.reviewLink(m.id, {
+        link_id: linkId,
+        status,
+        expected_version: m.version,
+      })
+      toast.ok(status === 'confirmed' ? '已确认指标构成或驱动关系' : '已驳回候选指标关系')
+      onReload()
+    } catch (e) {
+      toast.error(e)
+    }
+  }
+
   const entityMap = new Map(entities.map((e) => [e.key, e.label]))
 
   return (
@@ -1693,6 +1712,67 @@ export function SemanticMetricCardsSection({
                     </span>
                   ))}
                 </div>
+
+                {(m.links ?? []).length > 0 && (
+                  <div className="space-y-1.5 rounded-md border bg-bg p-2.5 text-2xs" data-metric-ontology-links="">
+                    <div className="font-semibold text-dim">归因构成因子与上游驱动关系（{m.links?.length ?? 0} 项）</div>
+                    {(m.links ?? []).map((lk, lIdx) => {
+                      const pe = lk.probe_evidence
+                      const st = lk.status || 'confirmed'
+                      return (
+                        <div key={lk.id ?? lIdx} className="flex flex-wrap items-center justify-between gap-2 rounded border bg-panel px-2 py-1.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className={clsx(
+                              'rounded border px-1.5 py-0.5',
+                              st === 'confirmed' || st === 'verified'
+                                ? 'border-[var(--ok)]/30 text-[var(--ok)]'
+                                : st === 'proposed'
+                                  ? 'border-[var(--warn)]/40 text-[var(--warn)]'
+                                  : 'text-faint',
+                            )}>
+                              {st === 'confirmed' ? '已确认' : st === 'verified' ? '已验证' : st === 'proposed' ? '待确认' : '已驳回'}
+                            </span>
+                            <span className="font-medium text-fg">
+                              {lk.kind === 'upstream_driver' ? '上游驱动' : `构成因子（${lk.role || 'multiplier'}）`}
+                            </span>
+                            <span>→</span>
+                            <span className="mono font-medium text-fg">{lk.target_metric_key}</span>
+                            {lk.entity_key && <span className="text-dim">· 对齐实体 {entityMap.get(lk.entity_key) ?? lk.entity_key}</span>}
+                            {lk.lag_periods ? <span className="text-dim">· 领先 {lk.lag_periods} 期</span> : null}
+                            {pe?.probed && (
+                              <span className={clsx(
+                                'rounded border px-1.5 py-0.5',
+                                pe.closed ? 'border-[var(--ok)]/30 text-[var(--ok)]' : 'border-[var(--warn)]/40 text-[var(--warn)]',
+                              )}>
+                                实测闭合偏差：{((pe.closure_rel_error ?? 0) * 100).toFixed(2)}%
+                              </span>
+                            )}
+                          </div>
+                          {builder && lk.id && st === 'proposed' && (
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                className="btn btn-xs text-[var(--ok)]"
+                                aria-label={`确认指标关系 ${m.key} 到 ${lk.target_metric_key}`}
+                                onClick={() => void handleReviewLink(m, lk.id, 'confirmed')}
+                              >
+                                <Check size={11} aria-hidden /> 确认
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-xs text-faint"
+                                aria-label={`驳回指标关系 ${m.key} 到 ${lk.target_metric_key}`}
+                                onClick={() => void handleReviewLink(m, lk.id, 'rejected')}
+                              >
+                                <X size={11} aria-hidden /> 驳回
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
 
                 <div className="flex flex-wrap items-end gap-2 rounded-md border bg-elev p-2.5">
                   <div>

@@ -111,6 +111,35 @@ class DraftDiagnosticBody(BaseModel):
     mode: HarnessMode = "governed"
 
 
+class OntologyDiscoverBody(BaseModel):
+    datasource: str | None = None
+    source_ids: list[str] | None = None
+    note: str = ""
+    use_llm: bool = True
+    dry_run: bool = False
+
+
+class OntologyReviewBody(BaseModel):
+    subject_kind: str = "entity"
+    subject_key: str
+    target_kind: str
+    item_id: str
+    status: str
+    reason: str = ""
+
+
+class RunAttributionBody(BaseModel):
+    metric_key: str = Field(min_length=1)
+    target_period: str | None = None
+    base_period: str | None = None
+    date_from: str | None = None
+    date_to: str | None = None
+    time_grain: str | None = None
+    max_object_hops: int | None = Field(default=None, ge=0, le=3)
+    force_drill: bool = False
+    mode: HarnessMode | None = None
+
+
 @router.get("/status")
 async def get_harness_status() -> dict[str, Any]:
     cfg, ws_root, cfg_path = load_config()
@@ -343,6 +372,147 @@ async def api_trigger_subagent(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
+@router.post("/sessions/{session_id}/attribute")
+async def api_run_session_attribution(
+    session_id: str,
+    body: RunAttributionBody,
+) -> dict[str, Any]:
+    from app.api import deps
+
+    principal = deps.current_principal()
+    actor = principal.username or None
+    try:
+        return await session_manager.run_attribution(
+            session_id,
+            metric_key=body.metric_key,
+            target_period=body.target_period,
+            base_period=body.base_period,
+            date_from=body.date_from,
+            date_to=body.date_to,
+            time_grain=body.time_grain,
+            max_object_hops=body.max_object_hops,
+            force_drill=body.force_drill,
+            mode_override=body.mode,
+            started_by=actor,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.get("/ontology")
+async def api_harness_get_ontology(
+    include_proposed: bool = Query(default=True),
+) -> dict[str, Any]:
+    from app.db.base import SessionLocal
+    from app.ledger.ontology import build_published_ontology_graph
+
+    async with SessionLocal() as db:
+        graph = await build_published_ontology_graph(db, include_proposed=include_proposed)
+    rels = graph.get("entity_relations") or []
+    evts = graph.get("event_bindings") or []
+    mlinks = graph.get("semantic_metric_links") or []
+    return {
+        **graph,
+        "pending_summary": {
+            "relations": sum(1 for r in rels if r.get("status") == "proposed"),
+            "event_bindings": sum(1 for e in evts if e.get("status") == "proposed"),
+            "metric_links": sum(1 for l in mlinks if l.get("status") == "proposed"),
+        },
+    }
+
+
+@router.post("/ontology/discover")
+async def api_harness_discover_ontology(body: OntologyDiscoverBody) -> dict[str, Any]:
+    from app.api import deps
+    from app.data import entity_discovery
+    from app.db.base import SessionLocal
+    from app.db.models import DataSource
+
+    principal = deps.current_principal()
+    actor = principal.username or "harness_discovery"
+    async with SessionLocal() as db:
+        sids = list(body.source_ids or [])
+        if body.datasource:
+            ds = (
+                await db.execute(
+                    select(DataSource).where(
+                        (DataSource.name == body.datasource) | (DataSource.id == body.datasource)
+                    )
+                )
+            ).scalar_one_or_none()
+            if ds is None:
+                raise HTTPException(status_code=404, detail=f"数据源 `{body.datasource}` 不存在")
+            sids.append(ds.id)
+        return await entity_discovery.discover_ontology_candidates(
+            db,
+            source_ids=sids or None,
+            note=body.note,
+            use_llm=body.use_llm,
+            auto_apply_proposed=not body.dry_run,
+            actor=actor,
+        )
+
+
+@router.post("/ontology/review")
+async def api_harness_review_ontology(body: OntologyReviewBody) -> dict[str, Any]:
+    from app.api import deps
+    from app.data.entities import (
+        EntityConflict,
+        EntityInvalid,
+        EntityNotFound,
+        entity_to_dict,
+        get_entity,
+        get_entity_by_key,
+        review_entity_item,
+    )
+    from app.data.semantic_metrics import (
+        MetricConflict,
+        MetricInvalid,
+        MetricNotFound,
+        metric_to_dict,
+        review_metric_link,
+    )
+    from app.db.base import SessionLocal
+
+    principal = deps.current_principal()
+    actor = principal.username or "harness_reviewer"
+    async with SessionLocal() as db:
+        try:
+            if body.subject_kind == "metric" or body.target_kind == "link":
+                mrow = await review_metric_link(
+                    db,
+                    body.subject_key,
+                    link_id=body.item_id,
+                    status=body.status,
+                    reason=body.reason,
+                    actor=actor,
+                )
+                await db.commit()
+                return {"ok": True, "subject_kind": "metric", "metric": metric_to_dict(mrow)}
+            ent = await get_entity_by_key(db, body.subject_key) or await get_entity(db, body.subject_key)
+            if ent is None:
+                raise HTTPException(status_code=404, detail=f"标准业务实体 `{body.subject_key}` 不存在")
+            erow = await review_entity_item(
+                db,
+                ent.id,
+                target_kind=body.target_kind,
+                item_id=body.item_id,
+                status=body.status,
+                reason=body.reason,
+                actor=actor,
+            )
+            await db.commit()
+            return {"ok": True, "subject_kind": "entity", "entity": entity_to_dict(erow)}
+        except (EntityNotFound, MetricNotFound) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (EntityInvalid, MetricInvalid) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except (EntityConflict, MetricConflict) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
 @router.post("/sessions/{session_id}/solidify")
 async def api_solidify_session(session_id: str, body: SolidifyBody) -> dict[str, Any]:
     try:
@@ -539,6 +709,51 @@ def mcp_harness_tool_definitions() -> list[dict[str, Any]]:
             },
             "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
         },
+        {
+            "name": "harness_ontology_inspect",
+            "title": "查看对象—关系—事件本体图谱",
+            "description": "读取标准业务实体、跨源对象拓扑关系（含探针命中率与扇出风险）、离散事件表绑定与语义指标构成因子图。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "include_proposed": {"type": "boolean", "default": True},
+                },
+            },
+            "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+        },
+        {
+            "name": "harness_ontology_discover",
+            "title": "自动发现候选对象关系与事件流并运行实测探针",
+            "description": "扫描数据源结构与指标算术闭合，自动发现候选对象拓扑边、离散事件绑定与指标因子，挂载只读 SQL 探针证据并写入 proposed 待确认队列。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "datasource": {"type": "string", "description": "可选：限定数据源名称"},
+                    "note": {"type": "string", "description": "可选：扫描重点提示"},
+                    "dry_run": {"type": "boolean", "default": False},
+                },
+            },
+            "annotations": {"readOnlyHint": False, "destructiveHint": False},
+        },
+        {
+            "name": "harness_attribution_investigate",
+            "title": "执行四步漏斗自主异动归因",
+            "description": "对指定语义指标执行 L0 MAD 门禁、L1 因子拆解、L2 异动实体队列定位与 L3 跨源多跳拓扑穿透及对照组背景噪声事件剪除，返回封存的 ATn 归因证据树。",
+            "inputSchema": {
+                "type": "object",
+                "required": ["metric_key"],
+                "properties": {
+                    "metric_key": {"type": "string", "description": "语义指标标识 key"},
+                    "session_id": {"type": "string", "description": "可选：关联会话 ID；留空自动创建"},
+                    "target_period": {"type": "string", "description": "可选：目标期次"},
+                    "base_period": {"type": "string", "description": "可选：对比基期"},
+                    "max_object_hops": {"type": "integer", "default": 2},
+                    "force_drill": {"type": "boolean", "default": False},
+                    "mode": {"type": "string", "enum": ["governed", "explore"], "default": "governed"},
+                },
+            },
+            "annotations": {"readOnlyHint": False, "destructiveHint": False},
+        },
     ]
 
 
@@ -638,6 +853,50 @@ async def dispatch_mcp_harness_tool(name: str, arguments: dict[str, Any]) -> dic
             out = await session_manager.verify_session(tid)
         else:
             out = await verify_run_integrity(tid)
+    elif name == "harness_ontology_inspect":
+        from app.ledger.ontology import build_published_ontology_graph
+
+        inc_p = bool(arguments.get("include_proposed", True))
+        async with SessionLocal() as db:
+            out = await build_published_ontology_graph(db, include_proposed=inc_p)
+    elif name == "harness_ontology_discover":
+        from app.data import entity_discovery
+
+        ds_name = str(arguments.get("datasource") or "").strip()
+        async with SessionLocal() as db:
+            sids: list[str] | None = None
+            if ds_name:
+                ds = (await db.execute(select(DataSource).where(DataSource.name == ds_name))).scalar_one_or_none()
+                if ds is not None:
+                    sids = [ds.id]
+            out = await entity_discovery.discover_ontology_candidates(
+                db,
+                source_ids=sids,
+                note=str(arguments.get("note") or ""),
+                use_llm=True,
+                auto_apply_proposed=not bool(arguments.get("dry_run", False)),
+                actor="mcp_discovery",
+            )
+    elif name == "harness_attribution_investigate":
+        sid = str(arguments.get("session_id") or "").strip()
+        mode_arg = str(arguments.get("mode") or "governed")
+        if not sid:
+            rec = session_manager.create_session(
+                title=f"MCP Attribution · {arguments['metric_key']}",
+                mode=mode_arg,  # type: ignore[arg-type]
+            )
+            sid = rec["id"]
+        turn = await session_manager.run_attribution(
+            sid,
+            metric_key=str(arguments["metric_key"]),
+            target_period=arguments.get("target_period"),
+            base_period=arguments.get("base_period"),
+            max_object_hops=arguments.get("max_object_hops"),
+            force_drill=bool(arguments.get("force_drill", False)),
+            mode_override=mode_arg,  # type: ignore[arg-type]
+            started_by="mcp_client",
+        )
+        out = {"session_id": sid, "turn": turn}
     else:
         raise LookupError(f"未知的 Harness MCP 工具：{name}")
 

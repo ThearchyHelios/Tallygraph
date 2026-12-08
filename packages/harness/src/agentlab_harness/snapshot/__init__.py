@@ -133,6 +133,20 @@ async def persist_and_seal_harness_run(
                     "verdict": entry.get("verdict"),
                 },
             )
+        elif kind == "attribution_tree":
+            _add(
+                "tool.completed",
+                "agent1",
+                {
+                    "tool": "attribution_investigate",
+                    "alias": alias,
+                    "artifact": entry.get("artifact"),
+                    "metric_key": entry.get("metric_key"),
+                    "verdict": entry.get("verdict"),
+                    "enriched_events": entry.get("enriched_events", []),
+                    "pruned_background_events": entry.get("pruned_background_events", []),
+                },
+            )
 
     _add("node.completed", "agent1", {"raw_length": len(raw_answer)})
     _add(

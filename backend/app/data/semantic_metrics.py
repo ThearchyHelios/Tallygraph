@@ -48,6 +48,10 @@ logger = logging.getLogger(__name__)
 
 METRIC_STATUSES = ("enabled", "draft", "disabled")
 METRIC_SOURCES = ("human", "ai")
+METRIC_LINK_KINDS = ("factor", "upstream_driver")
+METRIC_FACTOR_ROLES = ("numerator", "denominator", "multiplier", "addend", "subtrahend", "component")
+METRIC_LINK_STATUSES = ("proposed", "verified", "confirmed", "rejected")
+ACTIVE_METRIC_LINK_STATUSES = ("verified", "confirmed")
 CALC_MODES = ("expression", "sql_template")
 TIME_GRAINS = ("day", "week", "month", "quarter", "year", "hour", "none")
 COMPARE_MODES = ("none", "prev_period", "yoy", "pct_of_total")
@@ -284,6 +288,130 @@ def validate_sql_fragment(
     return clean
 
 
+def normalize_metric_link(
+    raw: Any,
+    *,
+    index: int = 0,
+    self_key: str = "",
+    force_proposed: bool = False,
+    actor: str | None = None,
+) -> dict[str, Any]:
+    from app.db.base import new_id
+
+    at = f"links[{index}]"
+    if not isinstance(raw, Mapping):
+        raise MetricInvalid("指标关系（link）需要是对象", field=at)
+    kind = str(raw.get("kind") or "factor").strip().lower()
+    if kind not in METRIC_LINK_KINDS:
+        raise MetricInvalid(f"指标关系类型「{kind}」不支持，可选：{', '.join(METRIC_LINK_KINDS)}", field=f"{at}.kind")
+    target_key = normalize_metric_key(raw.get("target_metric_key"), field=f"{at}.target_metric_key")
+    if self_key and target_key == self_key:
+        raise MetricInvalid(f"指标「{self_key}」不能将自身设为构成因子或上游驱动", field=f"{at}.target_metric_key")
+
+    role = str(raw.get("role") or ("multiplier" if kind == "factor" else "")).strip().lower()
+    if kind == "factor":
+        if role not in METRIC_FACTOR_ROLES:
+            raise MetricInvalid(f"构成因子角色「{role}」无效，可选：{', '.join(METRIC_FACTOR_ROLES)}", field=f"{at}.role")
+    else:
+        role = ""
+
+    entity_key = str(raw.get("entity_key") or "").strip().lower()
+    if entity_key and not _KEY_RE.match(entity_key):
+        raise MetricInvalid(f"对齐实体标识「{entity_key}」格式不合法", field=f"{at}.entity_key")
+
+    lag_periods = 0
+    if kind == "upstream_driver" and raw.get("lag_periods") not in (None, ""):
+        try:
+            lag_periods = max(0, min(int(raw.get("lag_periods")), 12))
+        except (TypeError, ValueError) as exc:
+            raise MetricInvalid("滞后期数（lag_periods）须为 0~12 的整数", field=f"{at}.lag_periods") from exc
+
+    src = str(raw.get("source") or "human").strip().lower()
+    if src not in ("human", "rule", "docdraft", "ai"):
+        src = "human"
+    status = "proposed" if (force_proposed or (src in ("ai", "docdraft") and "status" not in raw)) else str(
+        raw.get("status") or "confirmed"
+    ).strip().lower()
+    if force_proposed:
+        status = "proposed"
+    if status not in METRIC_LINK_STATUSES:
+        raise MetricInvalid(f"指标关系状态「{status}」无效", field=f"{at}.status")
+    probe_ev = dict(raw["probe_evidence"]) if isinstance(raw.get("probe_evidence"), Mapping) else None
+    return {
+        "id": str(raw.get("id") or "").strip() or new_id()[:12],
+        "kind": kind,
+        "target_metric_key": target_key,
+        "role": role,
+        "entity_key": entity_key,
+        "lag_periods": lag_periods,
+        "status": status,
+        "source": src,
+        "reason": str(raw.get("reason") or "").strip()[:300],
+        "probe_evidence": probe_ev,
+        "updated_at": str(raw.get("updated_at") or datetime.now(timezone.utc).isoformat()),
+        "updated_by": str(raw.get("updated_by") or actor or "").strip() or None,
+    }
+
+
+def confirmed_metric_links(
+    row: SemanticMetric | Mapping[str, Any],
+    *,
+    kind: str | None = None,
+    include_proposed: bool = False,
+    allow_proposed: bool = False,
+) -> list[dict[str, Any]]:
+    raw_links = (row.get("links") if isinstance(row, Mapping) else getattr(row, "links", None)) or []
+    allowed = (*ACTIVE_METRIC_LINK_STATUSES, "proposed") if (include_proposed or allow_proposed) else ACTIVE_METRIC_LINK_STATUSES
+    out: list[dict[str, Any]] = []
+    for item in raw_links:
+        if not isinstance(item, Mapping) or item.get("status") not in allowed:
+            continue
+        if kind and item.get("kind") != kind:
+            continue
+        out.append(dict(item))
+    return out
+
+
+async def _validate_metric_factor_acyclic(
+    session: AsyncSession,
+    self_key: str,
+    candidate_links: Sequence[Mapping[str, Any]],
+) -> None:
+    """确保独立语义指标间的 factor 构成图严格无环（DAG）。"""
+    direct_factors = [
+        str(lk.get("target_metric_key") or "").strip()
+        for lk in candidate_links
+        if lk.get("kind") == "factor" and lk.get("status") != "rejected" and lk.get("target_metric_key")
+    ]
+    if not direct_factors:
+        return
+    all_rows = list((await session.execute(select(SemanticMetric.key, SemanticMetric.links))).all())
+    adj: dict[str, list[str]] = {
+        str(k): [
+            str(lk.get("target_metric_key"))
+            for lk in (lks or [])
+            if isinstance(lk, Mapping)
+            and lk.get("kind") == "factor"
+            and lk.get("status") != "rejected"
+            and lk.get("target_metric_key")
+        ]
+        for k, lks in all_rows
+    }
+    adj[self_key] = direct_factors
+
+    visited: set[str] = set()
+    stack: list[tuple[str, list[str]]] = [(t, [self_key, t]) for t in direct_factors]
+    while stack:
+        curr, path = stack.pop()
+        if curr == self_key:
+            raise MetricInvalid(f"指标构成因子（factor）不能形成循环依赖：{' -> '.join(path)}", field="links")
+        if curr in visited:
+            continue
+        visited.add(curr)
+        for nxt in adj.get(curr, ()):
+            stack.append((nxt, [*path, nxt]))
+
+
 def metric_to_dict(
     row: SemanticMetric,
     *,
@@ -311,6 +439,7 @@ def metric_to_dict(
         "calc_mode": calc_mode,
         "aggregation_type": "template" if calc_mode == "sql_template" else infer_aggregation_type(row.sql_expression),
         "dimensions": dims,
+        "links": list(getattr(row, "links", None) or []),
         "default_time_grain": row.default_time_grain or "day",
         "has_date_column": bool(str(row.date_column or "").strip()),
         "status": row.status or "enabled",
@@ -704,6 +833,22 @@ async def _normalize_metric_payload(
     if source_origin not in METRIC_SOURCES:
         source_origin = "human"
 
+    raw_links = payload.get("links") if "links" in payload else (getattr(existing, "links", None) if existing else [])
+    if raw_links is None:
+        raw_links = []
+    if not isinstance(raw_links, list):
+        raise MetricInvalid("指标关系列表（links）需要是数组", field="links")
+    seen_link_pairs: set[tuple[str, str, str]] = set()
+    links: list[dict[str, Any]] = []
+    for idx, lk in enumerate(raw_links):
+        norm_lk = normalize_metric_link(lk, index=idx, self_key=key)
+        dedup_k = (norm_lk["kind"], norm_lk["target_metric_key"], norm_lk["role"])
+        if dedup_k in seen_link_pairs:
+            continue
+        seen_link_pairs.add(dedup_k)
+        links.append(norm_lk)
+    await _validate_metric_factor_acyclic(session, key, links)
+
     return ds, {
         "key": key,
         "name": name,
@@ -718,6 +863,7 @@ async def _normalize_metric_payload(
         "date_column": date_column,
         "filter_sql": filter_sql,
         "dimensions": dims,
+        "links": links,
         "default_time_grain": grain,
         "status": status,
         "source": source_origin,
@@ -817,6 +963,44 @@ async def update_metric(
 async def delete_metric(session: AsyncSession, metric_id: str) -> SemanticMetric:
     row = await get_metric(session, metric_id)
     await session.delete(row)
+    await session.flush()
+    return row
+
+
+async def review_metric_link(
+    session: AsyncSession,
+    metric_id_or_key: str,
+    *,
+    link_id: str,
+    status: str,
+    reason: str = "",
+    actor: str | None = None,
+    expected_version: int | None = None,
+) -> SemanticMetric:
+    """审阅单条指标因子或上游驱动关系（confirmed / rejected / verified）。"""
+    if status not in METRIC_LINK_STATUSES:
+        raise MetricInvalid(f"指标关系状态「{status}」无效，可选：{', '.join(METRIC_LINK_STATUSES)}", field="status")
+    row = await get_metric(session, metric_id_or_key)
+    if expected_version is not None and int(expected_version) != int(row.version or 1):
+        raise MetricConflict("该指标已被其他人修改，请刷新后重试", field="version")
+    items = [dict(x) for x in (getattr(row, "links", None) or []) if isinstance(x, Mapping)]
+    found = False
+    now_iso = datetime.now(timezone.utc).isoformat()
+    for item in items:
+        if str(item.get("id") or "") == str(link_id or "").strip():
+            item["status"] = status
+            if reason.strip():
+                item["reason"] = reason.strip()[:300]
+            item["updated_at"] = now_iso
+            item["updated_by"] = actor
+            found = True
+            break
+    if not found:
+        raise MetricNotFound(f"指标「{row.name}」中不存在关系项「{link_id}」")
+    await _validate_metric_factor_acyclic(session, row.key, items)
+    row.links = items
+    row.version = int(row.version or 1) + 1
+    row.updated_by = actor
     await session.flush()
     return row
 

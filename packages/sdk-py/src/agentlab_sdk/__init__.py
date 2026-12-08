@@ -265,5 +265,90 @@ class AsyncHarnessClient:
         r.raise_for_status()
         return r.json()
 
+    async def inspect_ontology(self, *, include_proposed: bool = True) -> dict[str, Any]:
+        r = await self._client.get(
+            "/api/harness/ontology",
+            params={"include_proposed": include_proposed},
+        )
+        r.raise_for_status()
+        return r.json()
+
+    async def discover_ontology(
+        self,
+        *,
+        datasource: str | None = None,
+        source_ids: list[str] | None = None,
+        note: str = "",
+        use_llm: bool = True,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        r = await self._client.post(
+            "/api/harness/ontology/discover",
+            json={
+                "datasource": datasource,
+                "source_ids": source_ids,
+                "note": note,
+                "use_llm": use_llm,
+                "dry_run": dry_run,
+            },
+        )
+        r.raise_for_status()
+        return r.json()
+
+    async def review_ontology(
+        self,
+        *,
+        subject_kind: Literal["entity", "metric"],
+        subject_key: str,
+        target_kind: Literal["binding", "caliber_param", "relation", "event_binding", "link"],
+        item_id: str,
+        status: Literal["confirmed", "verified", "rejected"],
+        reason: str = "",
+    ) -> dict[str, Any]:
+        r = await self._client.post(
+            "/api/harness/ontology/review",
+            json={
+                "subject_kind": subject_kind,
+                "subject_key": subject_key,
+                "target_kind": target_kind,
+                "item_id": item_id,
+                "status": status,
+                "reason": reason,
+            },
+        )
+        r.raise_for_status()
+        return r.json()
+
+    async def attribute(
+        self,
+        session_id: str,
+        metric_key: str,
+        *,
+        target_period: str | None = None,
+        base_period: str | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        time_grain: str | None = None,
+        max_object_hops: int | None = None,
+        force_drill: bool = False,
+        mode: HarnessMode | None = None,
+    ) -> dict[str, Any]:
+        r = await self._client.post(
+            f"/api/harness/sessions/{session_id}/attribute",
+            json={
+                "metric_key": metric_key,
+                "target_period": target_period,
+                "base_period": base_period,
+                "date_from": date_from,
+                "date_to": date_to,
+                "time_grain": time_grain,
+                "max_object_hops": max_object_hops,
+                "force_drill": force_drill,
+                "mode": mode,
+            },
+        )
+        r.raise_for_status()
+        return r.json()
+
 
 __all__ = ["AsyncHarnessClient", "HarnessMode", "PermissionDecision"]

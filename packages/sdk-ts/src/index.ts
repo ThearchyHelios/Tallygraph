@@ -30,7 +30,7 @@ export interface CaliberProof {
 }
 
 export interface EvidenceEntry {
-  kind: 'query' | 'analysis' | 'metric' | 'knowledge'
+  kind: 'query' | 'analysis' | 'metric' | 'knowledge' | 'attribution_tree'
   alias: string
   artifact?: string
   schema_artifact?: string
@@ -46,6 +46,34 @@ export interface EvidenceEntry {
   verdict?: string
   metric_key?: string
   metric_name?: string
+  enriched_events?: string[]
+  pruned_background_events?: string[]
+}
+
+export interface AttributionTree {
+  alias: string
+  artifact?: string
+  kind: 'attribution_tree'
+  mode: HarnessMode
+  metric_key: string
+  metric_name: string
+  datasource: string
+  base_period: string
+  target_period: string
+  time_grain: string
+  verdict: 'normal_fluctuation' | 'partial_target_halted' | 'attributed' | 'localized_without_events'
+  epistemic_tier: string
+  epistemic_notice: string
+  used_unconfirmed_topology: boolean
+  unconfirmed_items: string[]
+  pending_proposed_count: number
+  stages: {
+    l0_gate: Record<string, unknown>
+    l1_factors: Record<string, unknown>
+    l2_entities: Record<string, unknown>
+    l3_topology_events: Record<string, unknown>
+  }
+  evidence_refs: string[]
 }
 
 export interface PermissionRequest {
@@ -76,7 +104,7 @@ export interface SolidifiedWorkflow {
 export interface HarnessTurn {
   id: string
   run_id: string
-  kind: 'primary' | 'subagent'
+  kind: 'primary' | 'subagent' | 'attribution'
   subagent?: string
   mode: HarnessMode
   prompt: string
@@ -86,6 +114,7 @@ export interface HarnessTurn {
   stats?: Record<string, number>
   diagnostics: DiagnosticItem[]
   caliber_matches?: Record<string, CaliberProof>
+  attribution_tree?: AttributionTree | null
   reconciliation?: {
     compared: boolean
     primary_alias?: string
@@ -319,6 +348,24 @@ export function createHarnessClient(options: HarnessClientOptions = {}) {
             body: JSON.stringify({ task }),
           },
         ),
+      attribute: (
+        sessionId: string,
+        body: {
+          metric_key: string
+          target_period?: string
+          base_period?: string
+          date_from?: string
+          date_to?: string
+          time_grain?: string
+          max_object_hops?: number
+          force_drill?: boolean
+          mode?: HarnessMode
+        },
+      ) =>
+        requestJson<HarnessTurn>(`/api/harness/sessions/${encodeURIComponent(sessionId)}/attribute`, {
+          method: 'POST',
+          body: JSON.stringify(body),
+        }),
       solidify: (sessionId: string, body: { name?: string; description?: string; report_template?: string } = {}) =>
         requestJson<SolidifiedWorkflow>(`/api/harness/sessions/${encodeURIComponent(sessionId)}/solidify`, {
           method: 'POST',
@@ -358,6 +405,28 @@ export function createHarnessClient(options: HarnessClientOptions = {}) {
         }>('/api/harness/diagnostics/draft', {
           method: 'POST',
           body: JSON.stringify({ draft, session_id: sessionId, mode }),
+        }),
+    },
+
+    ontology: {
+      inspect: (includeProposed = true) =>
+        requestJson<Record<string, unknown>>(`/api/harness/ontology?include_proposed=${includeProposed}`),
+      discover: (body: { datasource?: string; source_ids?: string[]; note?: string; use_llm?: boolean; dry_run?: boolean } = {}) =>
+        requestJson<Record<string, unknown>>('/api/harness/ontology/discover', {
+          method: 'POST',
+          body: JSON.stringify(body),
+        }),
+      review: (body: {
+        subject_kind: 'entity' | 'metric'
+        subject_key: string
+        target_kind: 'binding' | 'caliber_param' | 'relation' | 'event_binding' | 'link'
+        item_id: string
+        status: 'confirmed' | 'verified' | 'rejected'
+        reason?: string
+      }) =>
+        requestJson<Record<string, unknown>>('/api/harness/ontology/review', {
+          method: 'POST',
+          body: JSON.stringify(body),
         }),
     },
   }

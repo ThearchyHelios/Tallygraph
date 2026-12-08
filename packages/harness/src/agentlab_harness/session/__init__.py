@@ -254,6 +254,11 @@ class HarnessSessionManager:
             if t.get("answer"):
                 history_msgs.append({"role": "assistant", "content": str(t["answer"])})
 
+        before_at_keys = {
+            k for k, v in (rec.get("evidence_catalog") or {}).items()
+            if isinstance(v, dict) and v.get("kind") == "attribution_tree"
+        }
+
         try:
             sub_name, sub_task = parse_subagent_mention(prompt)
             if sub_name:
@@ -277,6 +282,7 @@ class HarnessSessionManager:
                     "answer": sub_res["markdown"],
                     "tier": sub_res.get("tier", "formal"),
                     "reconciliation": sub_res.get("reconciliation"),
+                    "attribution_tree": sub_res.get("tree"),
                     "diagnostics": [],
                     "created_at": _utc_iso(),
                 }
@@ -284,6 +290,7 @@ class HarnessSessionManager:
                 rec["status"] = "idle"
                 rec["always_allowed"] = sorted(ctx.always_allowed)
                 rec["evidence_catalog"] = ctx.evidence_catalog
+                rec["masked_columns"] = ctx.masked_columns
                 self._save(rec)
                 self.bus.publish(
                     "turn.completed",
@@ -330,6 +337,15 @@ class HarnessSessionManager:
                 data=seal_info,
             )
 
+            new_at_tree = None
+            for k, v in ctx.evidence_catalog.items():
+                if k not in before_at_keys and isinstance(v, dict) and v.get("kind") == "attribution_tree":
+                    from app.core.artifact_store import load as load_art
+
+                    loaded_tree = load_art(str(v.get("artifact") or ""))
+                    if isinstance(loaded_tree, dict):
+                        new_at_tree = {**loaded_tree, "artifact": v.get("artifact")}
+
             turn_record = {
                 "id": turn_id,
                 "run_id": run_id,
@@ -342,6 +358,7 @@ class HarnessSessionManager:
                 "stats": rep.stats,
                 "diagnostics": diags_list,
                 "caliber_matches": rep.caliber_matches,
+                "attribution_tree": new_at_tree,
                 "tool_trace": exec_out["tool_trace"],
                 "repairs_attempted": exec_out["repairs_attempted"],
                 "usage": exec_out["usage"],
@@ -355,6 +372,151 @@ class HarnessSessionManager:
             rec["always_allowed"] = sorted(ctx.always_allowed)
             if ctx.solidified_workflows:
                 rec.setdefault("solidified_workflows", []).extend(ctx.solidified_workflows)
+            rec["latest_run_id"] = run_id
+            rec["latest_tier"] = rep.tier
+            rec["latest_manifest_hash"] = seal_info["manifest_hash"]
+            rec["status"] = "idle"
+            self._save(rec)
+
+            self.bus.publish(
+                "turn.completed",
+                session_id=session_id,
+                turn_id=turn_id,
+                run_id=run_id,
+                data={"turn": turn_record},
+            )
+            return turn_record
+        except Exception as exc:
+            rec["status"] = "error"
+            self._save(rec)
+            self.bus.publish(
+                "turn.failed",
+                session_id=session_id,
+                turn_id=turn_id,
+                run_id=run_id,
+                data={"error": str(exc)},
+            )
+            raise
+
+    async def run_attribution(
+        self,
+        session_id: str,
+        *,
+        metric_key: str,
+        target_period: str | None = None,
+        base_period: str | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        time_grain: str | None = None,
+        max_object_hops: int | None = None,
+        force_drill: bool = False,
+        mode_override: HarnessMode | None = None,
+        started_by: str | None = None,
+    ) -> dict[str, Any]:
+        """在指定会话中直接运行确定性四步漏斗归因、生成受管引用报告并完成 SHA-256 封存。"""
+        from agentlab_harness.agent import _render_governed_attribution_draft
+        from agentlab_harness.attribution import run_autonomous_attribution
+        from agentlab_harness.diagnostics import diagnose_response
+
+        rec = self.get_session(session_id)
+        if mode_override in ("explore", "governed", "architect"):
+            rec["mode"] = mode_override
+        mode: str = rec.get("mode") or "governed"
+        cfg = HarnessConfig.model_validate(rec.get("config") or {})
+
+        turn_id = f"turn_{uuid.uuid4().hex[:12]}"
+        run_id = uuid.uuid4().hex
+        prompt = f"@investigator 对指标 `{metric_key}` 执行四步漏斗异动归因" + (
+            f"（目标期 {target_period}）" if target_period else ""
+        )
+        if len(rec.get("turns") or []) == 0 and rec.get("title") in (None, "", "新 Harness 会话"):
+            rec["title"] = f"异动归因 · {metric_key}"
+        rec["status"] = "running"
+        self._save(rec)
+
+        self.bus.publish(
+            "turn.started",
+            session_id=session_id,
+            turn_id=turn_id,
+            run_id=run_id,
+            data={"prompt": prompt, "mode": mode},
+        )
+
+        ctx = HarnessToolContext(
+            session_id=session_id,
+            turn_id=turn_id,
+            run_id=run_id,
+            mode=mode,
+            config=cfg,
+            evidence_catalog=copy.deepcopy(rec.get("evidence_catalog") or {}),
+            masked_columns=copy.deepcopy(rec.get("masked_columns") or {}),
+            always_allowed=set(rec.get("always_allowed") or []),
+            interactive_permissions=False,
+            bus=self.bus,
+            permissions=self.permissions,
+        )
+
+        try:
+            tree = await run_autonomous_attribution(
+                ctx,
+                metric_key=metric_key,
+                target_period=target_period,
+                base_period=base_period,
+                date_from=date_from,
+                date_to=date_to,
+                time_grain=time_grain,
+                max_object_hops=max_object_hops,
+                force_drill=force_drill,
+            )
+            raw_draft = _render_governed_attribution_draft(tree, ctx)
+            rep = diagnose_response(
+                raw_text=raw_draft,
+                evidence_catalog=ctx.evidence_catalog,
+                mode=mode,
+                sql_reports=ctx.sql_reports,
+                masked_columns=ctx.masked_columns,
+                run_id=run_id,
+                cfg=cfg.diagnostics,
+            )
+            diags_list = [d.to_dict() for d in rep.diagnostics]
+            seal_info = await persist_and_seal_harness_run(
+                run_id=run_id,
+                session_id=session_id,
+                turn_id=turn_id,
+                title=rec["title"],
+                mode=mode,
+                question=prompt,
+                raw_answer=raw_draft,
+                compiled_markdown=rep.markdown,
+                report_doc=rep.doc,
+                tier=rep.tier,
+                evidence_catalog=ctx.evidence_catalog,
+                diagnostics=diags_list,
+                caliber_matches=rep.caliber_matches,
+                usage={"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0, "model": "deterministic/attribution-funnel"},
+                started_by=started_by,
+            )
+            turn_record = {
+                "id": turn_id,
+                "run_id": run_id,
+                "kind": "attribution",
+                "subagent": "investigator",
+                "mode": mode,
+                "prompt": prompt,
+                "raw_source": rep.raw_source,
+                "answer": rep.markdown,
+                "tier": rep.tier,
+                "stats": rep.stats,
+                "diagnostics": diags_list,
+                "caliber_matches": rep.caliber_matches,
+                "attribution_tree": tree,
+                "seal": seal_info,
+                "created_at": _utc_iso(),
+            }
+            rec["turns"].append(turn_record)
+            rec["evidence_catalog"] = ctx.evidence_catalog
+            rec["masked_columns"] = ctx.masked_columns
+            rec["always_allowed"] = sorted(ctx.always_allowed)
             rec["latest_run_id"] = run_id
             rec["latest_tier"] = rep.tier
             rec["latest_manifest_hash"] = seal_info["manifest_hash"]
