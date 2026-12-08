@@ -79,8 +79,9 @@ echo "==> 后端解释器 $PY_BIN"
 dist_stale() {
   [ -f "$DIST/index.html" ] || return 0
   local newer
-  newer="$(find "$ROOT/frontend/src" "$ROOT/frontend/public" \
-    "$ROOT/frontend/index.html" "$ROOT/frontend/package.json" "$ROOT/frontend/pnpm-lock.yaml" \
+  newer="$(find "$ROOT/frontend/src" "$ROOT/frontend/public" "$ROOT/packages/sdk-ts/src" \
+    "$ROOT/frontend/index.html" "$ROOT/frontend/package.json" "$ROOT/packages/sdk-ts/package.json" \
+    "$ROOT/pnpm-workspace.yaml" "$ROOT/pnpm-lock.yaml" \
     "$ROOT/frontend/vite.config.ts" "$ROOT/frontend/tsconfig.json" \
     -newer "$DIST/index.html" -print 2>/dev/null | head -n 1)"
   [ -n "$newer" ]
@@ -105,9 +106,9 @@ esac
 
 if [ -n "$need_build" ]; then
   command -v pnpm >/dev/null || { echo "缺少 pnpm：npm i -g pnpm"; exit 1; }
-  [ -d "$ROOT/frontend/node_modules" ] || (cd "$ROOT/frontend" && pnpm install --frozen-lockfile)
-  echo "==> 构建前端（pnpm build）"
-  (cd "$ROOT/frontend" && pnpm build)
+  [ -d "$ROOT/node_modules" ] || [ -d "$ROOT/frontend/node_modules" ] || (cd "$ROOT" && pnpm install --frozen-lockfile)
+  echo "==> 构建前端（pnpm --dir frontend build）"
+  (cd "$ROOT" && pnpm --dir frontend build)
   [ -f "$DIST/index.html" ] || { echo "构建完了却没有 $DIST/index.html，看上面的构建输出"; exit 1; }
 fi
 
