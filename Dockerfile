@@ -14,12 +14,15 @@ ARG PNPM_VERSION=12.3.4
 ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0 \
     CI=true
 RUN corepack enable pnpm && corepack prepare "pnpm@${PNPM_VERSION}" --activate
-WORKDIR /src/frontend
-# 先只拷依赖清单：源码改了，依赖这一层还能用缓存
-COPY frontend/package.json frontend/pnpm-lock.yaml ./
+WORKDIR /src
+# 先只拷工作区依赖清单：源码改了，依赖这一层还能用缓存
+COPY pnpm-workspace.yaml pnpm-lock.yaml ./
+COPY frontend/package.json ./frontend/package.json
+COPY packages/sdk-ts/package.json ./packages/sdk-ts/package.json
 RUN pnpm install --frozen-lockfile
-COPY frontend/ ./
-RUN pnpm build
+COPY packages/sdk-ts ./packages/sdk-ts
+COPY frontend ./frontend
+RUN pnpm --dir frontend build
 
 # ---- 运行 ----
 FROM python:3.12-slim
@@ -83,6 +86,7 @@ pathlib.Path('/tmp/runtime.lock').write_text(''.join(core), encoding='utf-8')
 pathlib.Path('/tmp/microvm.lock').write_text(''.join(microvm), encoding='utf-8')
 PY
 pip install --no-cache-dir --no-deps -r /tmp/runtime.lock
+python -c "import pathlib, site; (pathlib.Path(site.getsitepackages()[0]) / 'agentlab_packages.pth').write_text('/app/packages/harness/src\n/app/packages/sdk-py/src\n/app/packages/tui/src\n', encoding='utf-8')"
 rm -f /tmp/requirements.lock /tmp/runtime.lock
 SH
 
@@ -127,6 +131,10 @@ SH
 WORKDIR /app
 COPY LICENSE COMMERCIAL-LICENSE.md /app/
 COPY backend/app /app/backend/app
+COPY packages/harness /app/packages/harness
+COPY packages/sdk-py /app/packages/sdk-py
+COPY packages/tui /app/packages/tui
+COPY agentlab /app/agentlab
 # 锁文件留一份：进程登记的代码版本把它算进源码指纹（app/cluster/version.py：升了依赖的进程也算版本不同）
 COPY backend/requirements.lock /app/backend/requirements.lock
 COPY --from=web /src/frontend/dist /app/web
