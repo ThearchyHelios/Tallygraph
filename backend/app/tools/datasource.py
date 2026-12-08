@@ -21,6 +21,7 @@ import inspect
 import json
 import logging
 import weakref
+from collections import OrderedDict
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -847,6 +848,10 @@ async def _sql_checks(checker: SqlChecker, sql: str) -> list[dict[str, Any]]:
     return []
 
 
+_RUN_SCHEMA_INFLIGHT: dict[tuple[Any, ...], asyncio.Future[str | None]] = {}
+_RUN_SCHEMA_DONE: OrderedDict[tuple[Any, ...], str] = OrderedDict()
+
+
 async def _store_schema(source: Any, ctx: ToolContext, *,
                         catalog: Mapping[str, data_catalog.CatalogEntry] | None = None) -> str | None:
     """把数据源此刻的 schema_cache 存成 schema_snapshot 工件，返回工件 id。
@@ -865,26 +870,63 @@ async def _store_schema(source: Any, ctx: ToolContext, *,
     tables = cache.get("tables")
     if not isinstance(tables, dict) or not tables:
         return None
-    from app.core.artifact_store import put_json
+    from app.core.artifact_store import _path_of, put_json
+    from app.data.catalog_view import CatalogView, describe
     from app.engine.evidence import SCHEMA_SNAPSHOT
 
-    content = {"source": source.name, "tables": tables,
-               **{k: cache[k] for k in _FROZEN_SCHEMA_KEYS if k in cache}}
-    meta: dict[str, Any] = {"source": source.name, "tables": len(tables)}
-    if frozen := data_catalog.frozen_catalog(catalog or {}, tables):
-        content[CATALOG_SNAPSHOT_KEY] = frozen
-        meta["catalog_tables"] = len(frozen)
-    # 这次运行读的不是缺省的当前目录（评测的对照：关、目录快照、只用已核实的项）：记在引用的 meta 里，证据面板写得出
-    # 「本次运行目录：关」。不进内容哈希，缺省视图不记，快照和以前一字不差
-    from app.data.catalog_view import CatalogView, describe
+    view = describe(CatalogView.parse(getattr(ctx, "catalog_view", None)))
+    run_id = ctx.run_id or ""
+    cat_fp = tuple(sorted((str(k), int(getattr(v, "version", 0) or 0)) for k, v in (catalog or {}).items()))
+    coalesce_key = (
+        run_id,
+        str(getattr(source, "id", "") or source.name),
+        str(getattr(source, "snapshot_id", "") or ""),
+        len(tables),
+        cache.get("inspected_at"),
+        cat_fp,
+        view,
+    )
+    if run_id and coalesce_key in _RUN_SCHEMA_DONE:
+        cached_id = _RUN_SCHEMA_DONE[coalesce_key]
+        if _path_of(cached_id).exists():
+            _RUN_SCHEMA_DONE.move_to_end(coalesce_key)
+            return cached_id
 
-    if (view := describe(CatalogView.parse(getattr(ctx, "catalog_view", None)))) is not None:
-        meta["catalog_view"] = view
+    loop = asyncio.get_running_loop()
+    pending = _RUN_SCHEMA_INFLIGHT.get(coalesce_key) if run_id else None
+    if pending is not None and pending.get_loop() is loop:
+        return await asyncio.shield(pending)
+
+    async def _compute_and_store() -> str | None:
+        content = {"source": source.name, "tables": tables,
+                   **{k: cache[k] for k in _FROZEN_SCHEMA_KEYS if k in cache}}
+        meta: dict[str, Any] = {"source": source.name, "tables": len(tables)}
+        if frozen := data_catalog.frozen_catalog(catalog or {}, tables):
+            content[CATALOG_SNAPSHOT_KEY] = frozen
+            meta["catalog_tables"] = len(frozen)
+        if view is not None:
+            meta["catalog_view"] = view
+        try:
+            art_id = await put_json(content, kind=SCHEMA_SNAPSHOT, run_id=run_id, node_id=ctx.node_id or "",
+                                    meta=meta)
+            if run_id and art_id:
+                _RUN_SCHEMA_DONE[coalesce_key] = art_id
+                while len(_RUN_SCHEMA_DONE) > 128:
+                    _RUN_SCHEMA_DONE.popitem(last=False)
+            return art_id
+        except Exception:  # noqa: BLE001 - 存不下不影响查询本身，只是这次报告不核对表名
+            return None
+
+    if not run_id:
+        return await _compute_and_store()
+
+    fut = loop.create_task(_compute_and_store())
+    _RUN_SCHEMA_INFLIGHT[coalesce_key] = fut
     try:
-        return await put_json(content, kind=SCHEMA_SNAPSHOT, run_id=ctx.run_id or "", node_id=ctx.node_id or "",
-                              meta=meta)
-    except Exception:  # noqa: BLE001 - 存不下不影响查询本身，只是这次报告不核对表名
-        return None
+        return await asyncio.shield(fut)
+    finally:
+        if _RUN_SCHEMA_INFLIGHT.get(coalesce_key) is fut:
+            del _RUN_SCHEMA_INFLIGHT[coalesce_key]
 
 
 def _schema_tables(table: str | list[str] | None) -> list[str]:

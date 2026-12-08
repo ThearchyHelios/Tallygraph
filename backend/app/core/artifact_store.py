@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 from pathlib import Path
@@ -82,14 +83,14 @@ async def put_json(
     from app.db.base import SessionLocal
     from app.db.models import Artifact
 
-    text = canonical_json(obj)
+    text = await asyncio.to_thread(canonical_json, obj)
     artifact_id = content_hash(text)
     path = _path_of(artifact_id)
     async with lock(f"artifact:{artifact_id[:2]}"):
         if not path.exists():
             # 原子落盘（core/atomic）：写一半崩了不会留下半个工件；临时文件名带随机后缀，两个进程同时写同一份内容
             # 各写各的，不会一个把另一个写到一半的截断；且与同分桶的 forget 互斥，不会刚写下就被并发回收删掉
-            atomic.write_text(path, text)
+            await asyncio.to_thread(atomic.write_text, path, text)
 
         async with SessionLocal() as session:
             existing = await session.get(Artifact, (artifact_id, run_id or ""))

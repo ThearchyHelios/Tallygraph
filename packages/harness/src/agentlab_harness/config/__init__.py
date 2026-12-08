@@ -199,10 +199,19 @@ async def sync_workspace_to_db(
                 continue
             content = file_path.read_text(encoding="utf-8")
             fmt = "metricflow_yaml" if file_path.suffix.lower() in (".yaml", ".yml") else "osi"
+            doc_arg: dict[str, Any] | None = None
+            if fmt == "osi":
+                try:
+                    raw_obj = json.loads(content)
+                    if isinstance(raw_obj, dict) and isinstance(raw_obj.get("document"), dict):
+                        doc_arg = raw_obj["document"]
+                except Exception:  # noqa: BLE001
+                    doc_arg = None
             try:
                 res = await import_semantic_interchange(
                     db_session,
-                    content=content,
+                    document=doc_arg,
+                    content=None if doc_arg is not None else content,
                     fmt=fmt,
                     overwrite=True,
                 )
@@ -264,7 +273,12 @@ async def export_workspace_from_db(
     mf_yaml = await export_semantic_interchange(db_session, fmt="metricflow_yaml")
     osi_file = cal_dir / "semantic_metrics.osi.json"
     mf_file = cal_dir / "semantic_metrics.metricflow.yaml"
-    osi_file.write_text(json.dumps(osi_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    osi_doc = (
+        osi_payload["document"]
+        if isinstance(osi_payload, dict) and isinstance(osi_payload.get("document"), dict)
+        else osi_payload
+    )
+    osi_file.write_text(json.dumps(osi_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     if isinstance(mf_yaml, dict) and "yaml" in mf_yaml:
         mf_file.write_text(str(mf_yaml["yaml"]), encoding="utf-8")
     elif isinstance(mf_yaml, str):

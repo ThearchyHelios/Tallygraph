@@ -1303,8 +1303,9 @@ class EngineCache:
                         (source.database or "") == ":memory:" or url.endswith("/:memory:")
                     )
                     pool_kwargs: dict[str, Any] = {} if is_memory_sqlite else {
-                        "pool_size": 3,
-                        "max_overflow": 2,
+                        "pool_size": 8,
+                        "max_overflow": 8,
+                        "pool_timeout": 60,
                         "pool_pre_ping": True,   # 长时间空闲后连接会被数据库掐掉，先探活再用
                         "pool_recycle": 1800,
                     }
@@ -1425,8 +1426,8 @@ async def test_connection(source: Any) -> dict[str, Any]:
 #: 引擎那边只在数据层也卡住时才出面
 BACKSTOP_S = 0.5
 
-#: SQLite 每执行多少条虚拟机指令问一次进度回调。回调只比一次时间，几毫秒一问足够准
-_SQLITE_STEPS = 10_000
+#: SQLite 每执行多少条虚拟机指令问一次进度回调。25 万条指令在现代核上约 5–10ms，既能按时限准时停下，又避免高并发大表扫描频繁争抢 Python GIL
+_SQLITE_STEPS = 250_000
 
 #: 各家数据库按时限停下语句时的报错。认出来就说「超时」，而不是把驱动原文当成
 #: SQL 写错了交给模型——它会去改一条本来没错的 SQL。

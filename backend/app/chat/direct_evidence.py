@@ -13,6 +13,7 @@ from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+import math
 import re
 from typing import Any
 
@@ -138,16 +139,20 @@ def _load_query_infos(
         cols = [str(c) for c in (snap.get("columns") or [])]
         raw_rows = snap.get("rows") or []
         rows: list[list[Any]] = []
-        for r in raw_rows:
-            if isinstance(r, list):
-                rows.append(r)
-            elif isinstance(r, tuple):
-                rows.append(list(r))
-            elif isinstance(r, dict):
-                rows.append([r.get(c) for c in cols])
-        kinds = [column_kind(snap, c) for c in cols]
+        if isinstance(raw_rows, list) and (not raw_rows or isinstance(raw_rows[0], list)):
+            rows = raw_rows
+        else:
+            for r in raw_rows:
+                if isinstance(r, list):
+                    rows.append(r)
+                elif isinstance(r, tuple):
+                    rows.append(list(r))
+                elif isinstance(r, dict):
+                    rows.append([r.get(c) for c in cols])
+        sample_snap = snap if len(rows) <= 500 else {**snap, "rows": rows[:250] + rows[-250:]}
+        kinds = [column_kind(sample_snap, c) for c in cols]
         masked_set: set[str] = set()
-        for mc in snap.get("mask_columns") or []:
+        for mc in (*(snap.get("mask_columns") or []), *(snap.get("masked_at_query") or [])):
             if mc:
                 masked_set.add(str(mc).lower())
         if masked_columns and artifact in masked_columns:
@@ -155,9 +160,10 @@ def _load_query_infos(
             for mc in (extra.keys() if isinstance(extra, dict) else extra):
                 if mc:
                     masked_set.add(str(mc).lower())
-        # 若单元格值在工具边界已被替换为「已遮罩」，整列按遮罩列保护
+        # 若单元格值在工具边界已被替换为「已遮罩」，整列按遮罩列保护（超长结果集抽样首尾行避免十万格重复遍历）
+        probe_rows = rows if len(rows) <= 500 else (rows[:128] + rows[-32:])
         for j, c in enumerate(cols):
-            if any(j < len(r) and r[j] == MASKED_WORD for r in rows):
+            if c.lower() not in masked_set and any(j < len(r) and r[j] == MASKED_WORD for r in probe_rows):
                 masked_set.add(c.lower())
         from app.engine.cell_format import percent_columns
 
@@ -169,7 +175,7 @@ def _load_query_infos(
             rows=rows,
             kinds=kinds,
             masked_lower=masked_set,
-            percent_cols=percent_columns(snap),
+            percent_cols=percent_columns(sample_snap),
             truncated=bool(snap.get("truncated") or entry.get("truncated")),
             sql=str(snap.get("sql") or entry.get("sql") or ""),
         )
@@ -425,41 +431,67 @@ def _alias_order(alias: str) -> int:
     return int(m.group(1)) if m else 0
 
 
-def _build_cell_candidates(qinfos: dict[str, _QueryInfo]) -> list[_CellCandidate]:
+def _build_cell_candidates(
+    qinfos: dict[str, _QueryInfo],
+    *,
+    target_ranges: list[tuple[float, float]] | None = None,
+    target_raws: set[str] | None = None,
+) -> list[_CellCandidate]:
     candidates: list[_CellCandidate] = []
     for q_pos, (alias, qinfo) in enumerate(qinfos.items()):
         q_order = _alias_order(alias) or (q_pos + 1)
-        for r_idx, row in enumerate(qinfo.rows):
-            row_keys: list[str] = []
-            for j, col in enumerate(qinfo.columns):
-                if j >= len(row) or col.lower() in qinfo.masked_lower:
-                    continue
-                val = row[j]
-                if val is None or isinstance(val, bool):
-                    continue
-                s = str(val).strip()
-                col_low = col.lower()
-                is_axis_col = bool(_TEMPORAL_AXIS_COL_RE.match(col_low))
-                is_id_col = j == 0 or col_low.endswith(_ID_LIKE_COL_SUFFIXES) or is_axis_col
-                if s and s != MASKED_WORD and (_to_decimal(val) is None or qinfo.kinds[j] == "text" or is_id_col):
-                    row_keys.append(s)
-                if isinstance(val, str) and re.match(r"^\d{4}-\d{2}(?:-\d{2})?", s):
-                    row_keys.append(s[:10])
-            keys_tuple = tuple(dict.fromkeys(k for k in row_keys if len(k) >= 2))
+        col_count = len(qinfo.columns)
+        col_masked = [c.lower() in qinfo.masked_lower for c in qinfo.columns]
+        col_safe = [bool(c.strip()) and c == c.strip() and not _UNSAFE_COL_RE.search(c) for c in qinfo.columns]
+        col_axis = [bool(_TEMPORAL_AXIS_COL_RE.match(c.lower())) for c in qinfo.columns]
+        col_id = [
+            j == 0 or c.lower().endswith(_ID_LIKE_COL_SUFFIXES) or col_axis[j]
+            for j, c in enumerate(qinfo.columns)
+        ]
+        col_pct = [c in qinfo.percent_cols for c in qinfo.columns]
 
-            for j, col in enumerate(qinfo.columns):
-                if j >= len(row):
+        for r_idx, row in enumerate(qinfo.rows):
+            row_len = len(row)
+            keys_tuple_cache: tuple[str, ...] | None = None
+
+            def _row_keys() -> tuple[str, ...]:
+                nonlocal keys_tuple_cache
+                if keys_tuple_cache is not None:
+                    return keys_tuple_cache
+                r_keys: list[str] = []
+                for k_j in range(min(col_count, row_len)):
+                    if col_masked[k_j]:
+                        continue
+                    val = row[k_j]
+                    if val is None or isinstance(val, bool):
+                        continue
+                    s = str(val).strip()
+                    if s and s != MASKED_WORD and (
+                        qinfo.kinds[k_j] == "text" or col_id[k_j] or not isinstance(val, (int, float, Decimal))
+                    ):
+                        if qinfo.kinds[k_j] == "text" or col_id[k_j] or _to_decimal(val) is None:
+                            r_keys.append(s)
+                    if isinstance(val, str) and len(s) >= 7 and s[4:5] == "-" and re.match(r"^\d{4}-\d{2}(?:-\d{2})?", s):
+                        r_keys.append(s[:10])
+                keys_tuple_cache = tuple(dict.fromkeys(k for k in r_keys if len(k) >= 2))
+                return keys_tuple_cache
+
+            for j in range(min(col_count, row_len)):
+                if col_masked[j] or not col_safe[j]:
                     continue
-                if col.lower() in qinfo.masked_lower:
-                    continue
-                if not col.strip() or col != col.strip() or _UNSAFE_COL_RE.search(col):
-                    continue
-                is_axis = bool(_TEMPORAL_AXIS_COL_RE.match(col))
+                col = qinfo.columns[j]
+                is_axis = col_axis[j]
                 kind = qinfo.kinds[j]
                 raw_val = row[j]
+                if raw_val is None or isinstance(raw_val, bool):
+                    continue
                 if kind == "text":
-                    s_val = str(raw_val).strip() if raw_val is not None else ""
-                    if not s_val or s_val == MASKED_WORD or not _NUMERIC_CODE_TEXT_RE.match(s_val):
+                    s_val = str(raw_val).strip()
+                    if not s_val or s_val == MASKED_WORD:
+                        continue
+                    if target_raws is not None and s_val not in target_raws:
+                        continue
+                    if not _NUMERIC_CODE_TEXT_RE.match(s_val):
                         continue
                     dec_code = _to_decimal(s_val)
                     if dec_code is None:
@@ -472,14 +504,24 @@ def _build_cell_candidates(qinfos: dict[str, _QueryInfo]) -> list[_CellCandidate
                             col=col,
                             col_idx=j,
                             dec_value=dec_code,
-                            row_keys=keys_tuple,
+                            row_keys=_row_keys(),
                             raw_text=s_val,
                             is_text_code=True,
                             is_temporal_axis=is_axis,
                         )
                     )
                     continue
-                parsed_val = cell_value(raw_val, kind)
+                if target_ranges is not None and isinstance(raw_val, (int, float)):
+                    f_raw = float(raw_val)
+                    if not math.isfinite(f_raw):
+                        continue
+                    if not any(lo <= f_raw <= hi for lo, hi in target_ranges):
+                        continue
+                parsed_val = raw_val if isinstance(raw_val, (int, float)) else cell_value(raw_val, kind)
+                if target_ranges is not None and isinstance(parsed_val, (int, float)) and not isinstance(raw_val, (int, float)):
+                    f_parsed = float(parsed_val)
+                    if not any(lo <= f_parsed <= hi for lo, hi in target_ranges):
+                        continue
                 dec = _to_decimal(parsed_val)
                 if dec is None:
                     continue
@@ -491,10 +533,10 @@ def _build_cell_candidates(qinfos: dict[str, _QueryInfo]) -> list[_CellCandidate
                         col=col,
                         col_idx=j,
                         dec_value=dec,
-                        row_keys=keys_tuple,
-                        raw_text=str(raw_val).strip() if raw_val is not None else "",
+                        row_keys=_row_keys(),
+                        raw_text=str(raw_val).strip(),
                         is_text_code=False,
-                        already_pct=col in qinfo.percent_cols,
+                        already_pct=col_pct[j],
                         is_temporal_axis=is_axis,
                     )
                 )
@@ -528,7 +570,41 @@ def _auto_bind_bare_numbers(
     loader: Any = None,
 ) -> str:
     """第二遍：对正文中未写标记、但能唯一无歧义匹配未遮罩查询结果单元格的裸数字，自动绑定 [[v:Qn.rR.col]]。"""
-    cells = _build_cell_candidates(qinfos)
+    rough_tokens = extract_numbers(text)
+    if not rough_tokens:
+        return text
+
+    total_cells = sum(len(q.rows) * len(q.columns) for q in qinfos.values())
+    t_ranges: list[tuple[float, float]] | None = None
+    t_raws: set[str] | None = None
+    if total_cells > 5000:
+        t_ranges = []
+        t_raws = set()
+        for rt in rough_tokens:
+            rc = rt.raw.strip()
+            t_raws.add(rc)
+            places = max(int(rt.decimals or 0), 0)
+            half_ulp = 0.55 * (10.0 ** (-places))
+            v = float(rt.value)
+            if rc.endswith("万") and not rc.endswith("万亿"):
+                num_s = rc[:-1].replace(",", "").strip()
+                try:
+                    fv = float(num_s)
+                    t_ranges.append(((fv - half_ulp) * 1e4 - 1.0, (fv + half_ulp) * 1e4 + 1.0))
+                except ValueError:
+                    pass
+            elif rc.endswith("亿") and not rc.endswith("万亿"):
+                num_s = rc[:-1].replace(",", "").strip()
+                try:
+                    fv = float(num_s)
+                    t_ranges.append(((fv - half_ulp) * 1e8 - 100.0, (fv + half_ulp) * 1e8 + 100.0))
+                except ValueError:
+                    pass
+            t_ranges.append((v - half_ulp - 1e-6, v + half_ulp + 1e-6))
+            if rt.is_percent:
+                t_ranges.append(((v - half_ulp) / 100.0 - 1e-6, (v + half_ulp) / 100.0 + 1e-6))
+
+    cells = _build_cell_candidates(qinfos, target_ranges=t_ranges, target_raws=t_raws)
     if not cells:
         return text
 
@@ -891,10 +967,15 @@ def collect_fast_allow_numbers(
         for j, col in enumerate(qinfo.columns):
             if col.lower() in qinfo.masked_lower or qinfo.kinds[j] != "text":
                 continue
+            seen_strs: set[str] = set()
             for r in qinfo.rows:
                 if j >= len(r) or not isinstance(r[j], str):
                     continue
-                s = " ".join(r[j].split())
+                raw_s = r[j]
+                if raw_s in seen_strs:
+                    continue
+                seen_strs.add(raw_s)
+                s = " ".join(raw_s.split())
                 if s and s != MASKED_WORD and any(c.isdigit() for c in s) and not s.isdigit() and not _UNIT_VALUE.match(s):
                     at = prepared_text.find(s)
                     while at >= 0:
@@ -929,46 +1010,80 @@ def collect_fast_allow_numbers(
             except ValueError:
                 pass
 
-    # 2) 未遮罩查询快照中真实存在的单元格值（多列同值未能唯一绑定单个单元格时，数值本身仍有快照依据）与未截断结果集的精确计数
-    for cand in _build_cell_candidates(qinfos):
-        fv = float(cand.dec_value)
-        verified_floats.add(fv)
-        if not cand.is_text_code and "." in cand.raw_text and Decimal(0) < cand.dec_value < Decimal(1):
-            verified_pct_floats.add(float(cand.dec_value * Decimal(100)))
-
+    # 2) 未遮罩查询快照中真实存在的单元格值与未截断结果集的精确计数（对原生 int/float 走快速浮点路径，避免十万级单元格重复构造 Decimal）
     for qinfo in qinfos.values():
-        if qinfo.truncated or not qinfo.rows:
+        if not qinfo.rows:
             continue
-        verified_floats.add(float(len(qinfo.rows)))
+        if not qinfo.truncated:
+            verified_floats.add(float(len(qinfo.rows)))
         for j, col in enumerate(qinfo.columns):
             if col.lower() in qinfo.masked_lower:
                 continue
-            non_null_strs: list[str] = []
+            if not col.strip() or col != col.strip() or _UNSAFE_COL_RE.search(col):
+                continue
+            kind = qinfo.kinds[j]
+            is_id_or_text = kind == "text" or j == 0 or col.lower().endswith(_ID_LIKE_COL_SUFFIXES)
+            track_counts = not qinfo.truncated
+            non_null_counts: Counter[str] = Counter()
+            distinct_nums: set[float] = set()
             zero_cnt = 0
             pos_cnt = 0
-            kind = qinfo.kinds[j]
             for r in qinfo.rows:
-                if j >= len(r) or r[j] is None or r[j] == MASKED_WORD:
+                if j >= len(r):
                     continue
-                s = str(r[j]).strip()
-                if s:
-                    non_null_strs.append(s)
-                if kind != "text":
-                    dv = _to_decimal(cell_value(r[j], kind))
+                rv = r[j]
+                if rv is None or isinstance(rv, bool) or rv == MASKED_WORD:
+                    continue
+                if kind != "text" and isinstance(rv, (int, float)):
+                    fv = float(rv)
+                    if math.isfinite(fv):
+                        verified_floats.add(fv)
+                        if isinstance(rv, float) and 0.0 < fv < 1.0:
+                            verified_pct_floats.add(fv * 100.0)
+                        if track_counts:
+                            if fv == 0.0:
+                                zero_cnt += 1
+                            elif fv > 0.0:
+                                pos_cnt += 1
+                            if is_id_or_text:
+                                non_null_counts[str(rv)] += 1
+                            else:
+                                distinct_nums.add(fv)
+                    continue
+                s = str(rv).strip()
+                if not s or s == MASKED_WORD:
+                    continue
+                if track_counts:
+                    non_null_counts[s] += 1
+                if kind == "text":
+                    if _NUMERIC_CODE_TEXT_RE.match(s):
+                        try:
+                            verified_floats.add(float(s))
+                        except ValueError:
+                            pass
+                else:
+                    dv = _to_decimal(cell_value(rv, kind))
                     if dv is not None:
-                        if dv == 0:
-                            zero_cnt += 1
-                        elif dv > 0:
-                            pos_cnt += 1
-            if non_null_strs:
-                verified_floats.add(float(len(set(non_null_strs))))
-                if kind == "text" or j == 0 or col.lower().endswith(_ID_LIKE_COL_SUFFIXES):
-                    for g_cnt in Counter(non_null_strs).values():
+                        fv_d = float(dv)
+                        verified_floats.add(fv_d)
+                        if "." in s and Decimal(0) < dv < Decimal(1):
+                            verified_pct_floats.add(float(dv * Decimal(100)))
+                        if track_counts:
+                            if dv == 0:
+                                zero_cnt += 1
+                            elif dv > 0:
+                                pos_cnt += 1
+            if track_counts:
+                if non_null_counts or distinct_nums:
+                    verified_floats.add(float(len(non_null_counts) + len(distinct_nums)))
+                if is_id_or_text and non_null_counts:
+                    for g_cnt in non_null_counts.values():
                         verified_floats.add(float(g_cnt))
-            if zero_cnt > 0:
-                verified_floats.add(float(zero_cnt))
-            if pos_cnt > 0:
-                verified_floats.add(float(pos_cnt))
+            if track_counts:
+                if zero_cnt > 0:
+                    verified_floats.add(float(zero_cnt))
+                if pos_cnt > 0:
+                    verified_floats.add(float(pos_cnt))
 
     allow_out: list[str] = []
     seen_allow: set[str] = set()
