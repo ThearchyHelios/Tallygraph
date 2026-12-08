@@ -505,6 +505,10 @@ _COLUMN_MIGRATIONS: list[tuple[str, str, str]] = [
     # 独立语义指标库升级：支持多表 JOIN / CTE 参数化 SQL 模板口径，存量卡片默认保持单表聚合（expression）
     ("semantic_metrics", "calc_mode", "VARCHAR(24) DEFAULT 'expression'"),
     ("semantic_metrics", "sql_template", "TEXT DEFAULT ''"),
+    # 对象—关系—事件自主归因层升级：指标构成/驱动边、对象拓扑关系与离散异常事件流挂载
+    ("semantic_metrics", "links", "JSON DEFAULT '[]'"),
+    ("canonical_entities", "relations", "JSON DEFAULT '[]'"),
+    ("canonical_entities", "event_bindings", "JSON DEFAULT '[]'"),
 ]
 
 #: 迁移补上的列要建的索引：(索引名, 表, 列或多列)。create_all 不碰已有的表，表上新列的索引也就不会建。

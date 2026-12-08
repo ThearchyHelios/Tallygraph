@@ -17,6 +17,26 @@ export interface SemanticMetricDimension {
   entity_key?: string
 }
 
+export interface SemanticMetricLink {
+  id?: string
+  kind: 'factor' | 'upstream_driver' | string
+  target_metric_key: string
+  role?: string
+  entity_key?: string
+  lag_periods?: number
+  status?: 'proposed' | 'verified' | 'confirmed' | 'rejected' | string
+  source?: string
+  rationale?: string
+  reason?: string
+  probe_evidence?: {
+    probed?: boolean
+    formula_kind?: string
+    closure_rel_error?: number
+    closed?: boolean
+    warnings?: string[]
+  }
+}
+
 export interface SemanticMetric {
   id: string
   key: string
@@ -34,6 +54,7 @@ export interface SemanticMetric {
   date_column: string
   filter_sql: string
   dimensions: SemanticMetricDimension[]
+  links?: SemanticMetricLink[]
   default_time_grain: string
   status: 'enabled' | 'disabled' | 'draft' | string
   source: 'human' | 'ai' | 'doc' | string
@@ -58,6 +79,7 @@ export interface SemanticMetricInput {
   date_column?: string
   filter_sql?: string
   dimensions?: SemanticMetricDimension[]
+  links?: SemanticMetricLink[]
   default_time_grain?: string
   status?: string
   source?: string
@@ -244,6 +266,15 @@ export const semanticMetrics = {
     put<{ metric: SemanticMetric }>(`/semantic-metrics/${encodeURIComponent(id)}`, body),
   remove: (id: string) =>
     del(`/semantic-metrics/${encodeURIComponent(id)}`),
+  reviewLink: (
+    id: string,
+    body: {
+      link_id: string
+      status: 'proposed' | 'verified' | 'confirmed' | 'rejected'
+      reason?: string
+      expected_version?: number
+    },
+  ) => post<{ metric: SemanticMetric }>(`/semantic-metrics/${encodeURIComponent(id)}/links/review`, body),
   preview: (body: SemanticMetricPreviewIn) =>
     post<SemanticMetricPreviewOut>('/semantic-metrics/preview', body),
   suggest: (body: { source_id: string; table_names?: string[]; document_ids?: string[]; note?: string }) =>

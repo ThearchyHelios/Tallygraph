@@ -577,6 +577,62 @@ export interface CanonicalEntityCaliberParam {
   note?: string
 }
 
+export interface OntologyProbeEvidence {
+  probed?: boolean
+  join_hit_rate?: number
+  target_hit_rate?: number | null
+  empirical_cardinality?: string
+  fanout_risk?: boolean
+  total_rows?: number
+  distinct_event_types?: number
+  min_timestamp?: string | null
+  max_timestamp?: string | null
+  sample_event_types?: string[]
+  formula_kind?: string
+  closure_rel_error?: number
+  closed?: boolean
+  warnings?: string[]
+}
+
+export interface CanonicalEntityRelation {
+  id?: string
+  relation_type: string
+  target_entity_key: string
+  cardinality: '1:1' | 'N:1' | '1:N' | 'M:N' | string
+  join_source_id?: string | null
+  join_source_name: string
+  join_table: string
+  from_column: string
+  to_column: string
+  date_column?: string
+  filter_sql?: string
+  status: OntologyStatus
+  source: 'human' | 'rule' | 'ai' | 'profile' | string
+  note?: string
+  reason?: string
+  probe_evidence?: OntologyProbeEvidence
+}
+
+export interface CanonicalEntityEventBinding {
+  id?: string
+  key?: string
+  name: string
+  source_id?: string | null
+  source_name: string
+  table_name: string
+  entity_column: string
+  timestamp_column: string
+  event_type_column: string
+  severity_column?: string
+  detail_columns?: string[]
+  filter_sql?: string
+  status: OntologyStatus
+  source: 'human' | 'rule' | 'ai' | 'profile' | string
+  note?: string
+  reason?: string
+  probe_evidence?: OntologyProbeEvidence
+}
+
 export interface CanonicalEntity {
   id: string
   key: string
@@ -586,6 +642,8 @@ export interface CanonicalEntity {
   members: CanonicalEntityMember[]
   bindings: CanonicalEntityBinding[]
   caliber_params?: CanonicalEntityCaliberParam[]
+  relations?: CanonicalEntityRelation[]
+  event_bindings?: CanonicalEntityEventBinding[]
   version: number
   created_by?: string | null
   updated_by?: string | null
@@ -742,6 +800,9 @@ export interface EntityDiscoveryJob {
     proposed_bindings?: number
     proposed_params?: number
     added_members?: number
+    proposed_relations?: number
+    proposed_events?: number
+    proposed_metric_links?: number
     skipped_count?: number
     skipped_reasons?: string[]
     touched_entities?: { id: string; key: string; label: string }[]

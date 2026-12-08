@@ -7,7 +7,9 @@ import type {
   CanonicalEntity,
   CanonicalEntityBinding,
   CanonicalEntityCaliberParam,
+  CanonicalEntityEventBinding,
   CanonicalEntityMember,
+  CanonicalEntityRelation,
   EntityApplyPatchOut,
   EntityDiscoveryJob,
   OntologyStatus,
@@ -79,6 +81,8 @@ interface DraftState {
   bindings: CanonicalEntityBinding[]
   members: (CanonicalEntityMember & { codesText: string; aliasesText: string })[]
   caliberParams: CanonicalEntityCaliberParam[]
+  relations: CanonicalEntityRelation[]
+  eventBindings: CanonicalEntityEventBinding[]
 }
 
 function toDraft(entity: CanonicalEntity): DraftState {
@@ -96,6 +100,8 @@ function toDraft(entity: CanonicalEntity): DraftState {
       codesText: formatCodes(m.source_codes),
     })),
     caliberParams: (entity.caliber_params ?? []).map((p) => ({ ...p })),
+    relations: (entity.relations ?? []).map((r) => ({ ...r })),
+    eventBindings: (entity.event_bindings ?? []).map((eb) => ({ ...eb })),
   }
 }
 
@@ -120,6 +126,8 @@ function blankDraft(sourceName: string, sourceId: string): DraftState {
       : [],
     members: [],
     caliberParams: [],
+    relations: [],
+    eventBindings: [],
   }
 }
 
@@ -323,6 +331,42 @@ export function CanonicalEntitiesView({
             source: p.source || 'human',
             note: (p.note ?? '').trim(),
           })),
+        relations: draft.relations
+          .filter((r) => r.target_entity_key.trim() && r.join_table.trim())
+          .map((r) => ({
+            ...(r.id ? { id: r.id } : {}),
+            relation_type: (r.relation_type || 'belongs_to').trim(),
+            target_entity_key: r.target_entity_key.trim(),
+            cardinality: r.cardinality || 'N:1',
+            join_source_id: sources.find((s) => s.name === r.join_source_name)?.id ?? r.join_source_id ?? null,
+            join_source_name: r.join_source_name.trim(),
+            join_table: r.join_table.trim(),
+            from_column: r.from_column.trim(),
+            to_column: r.to_column.trim(),
+            status: r.status || 'confirmed',
+            source: r.source || 'human',
+            note: (r.note ?? '').trim(),
+            ...(r.probe_evidence ? { probe_evidence: r.probe_evidence } : {}),
+          })),
+        event_bindings: draft.eventBindings
+          .filter((eb) => eb.table_name.trim() && eb.entity_column.trim() && eb.event_type_column.trim())
+          .map((eb) => ({
+            ...(eb.id ? { id: eb.id } : {}),
+            ...(eb.key ? { key: eb.key } : {}),
+            name: (eb.name || eb.table_name).trim(),
+            source_id: sources.find((s) => s.name === eb.source_name)?.id ?? eb.source_id ?? null,
+            source_name: eb.source_name.trim(),
+            table_name: eb.table_name.trim(),
+            entity_column: eb.entity_column.trim(),
+            timestamp_column: eb.timestamp_column.trim(),
+            event_type_column: eb.event_type_column.trim(),
+            severity_column: (eb.severity_column ?? '').trim(),
+            detail_columns: eb.detail_columns ?? [],
+            status: eb.status || 'confirmed',
+            source: eb.source || 'human',
+            note: (eb.note ?? '').trim(),
+            ...(eb.probe_evidence ? { probe_evidence: eb.probe_evidence } : {}),
+          })),
         ...(draft.id ? { version: draft.version } : {}),
       }
       const saved = draft.id
@@ -340,7 +384,7 @@ export function CanonicalEntitiesView({
   }
 
   const reviewItem = async (
-    targetKind: 'binding' | 'caliber_param',
+    targetKind: 'binding' | 'caliber_param' | 'relation' | 'event_binding',
     itemId: string | undefined,
     status: 'confirmed' | 'rejected',
   ) => {
@@ -962,6 +1006,353 @@ export function CanonicalEntitiesView({
                       </div>
                     </div>
                   ))}
+                </div>
+              )}
+            </section>
+
+            {/* 对象间拓扑关系（用于自主异动归因跨表/跨源多跳穿透） */}
+            <section className="space-y-2 rounded-lg border p-3" data-entity-relations="">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h3 className="font-semibold text-fg">对象间拓扑关系 · {draft.relations.length} 项</h3>
+                  <p className="text-2xs text-faint">
+                    声明当前业务对象到上游或关联对象（如门店到履约仓、设备到产线）的桥接表与基数；人工确认后方可参与受管模式异动归因穿透。
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  disabled={saving}
+                  onClick={() => setDraft({
+                    ...draft,
+                    relations: [
+                      ...draft.relations,
+                      {
+                        relation_type: 'supplied_by',
+                        target_entity_key: '',
+                        cardinality: 'N:1',
+                        join_source_name: sourceName || sources[0]?.name || '',
+                        join_table: '',
+                        from_column: '',
+                        to_column: '',
+                        status: 'confirmed',
+                        source: 'human',
+                      },
+                    ],
+                  })}
+                >
+                  <Plus size={11} aria-hidden /> 添加拓扑关系
+                </button>
+              </div>
+              {draft.relations.length > 0 && (
+                <div className="space-y-2">
+                  {draft.relations.map((rel, idx) => {
+                    const pe = rel.probe_evidence
+                    return (
+                      <div key={rel.id ?? idx} className="space-y-1.5 rounded border bg-elev p-2 text-xs">
+                        <div className="grid items-center gap-2 sm:grid-cols-12">
+                          <input
+                            className="field sm:col-span-2 font-mono"
+                            placeholder="关系类型（如 supplied_by）"
+                            aria-label={`拓扑关系 ${idx + 1} 类型`}
+                            value={rel.relation_type}
+                            onChange={(e) => setDraft({
+                              ...draft,
+                              relations: draft.relations.map((x, i) => (i === idx ? { ...x, relation_type: e.target.value } : x)),
+                            })}
+                          />
+                          <input
+                            className="field sm:col-span-2 font-mono"
+                            placeholder="目标实体标识（如 warehouse）"
+                            aria-label={`拓扑关系 ${idx + 1} 目标实体`}
+                            value={rel.target_entity_key}
+                            onChange={(e) => setDraft({
+                              ...draft,
+                              relations: draft.relations.map((x, i) => (i === idx ? { ...x, target_entity_key: e.target.value } : x)),
+                            })}
+                          />
+                          <select
+                            className="field sm:col-span-1"
+                            aria-label={`拓扑关系 ${idx + 1} 基数`}
+                            value={rel.cardinality}
+                            onChange={(e) => setDraft({
+                              ...draft,
+                              relations: draft.relations.map((x, i) => (i === idx ? { ...x, cardinality: e.target.value } : x)),
+                            })}
+                          >
+                            <option value="N:1">N:1</option>
+                            <option value="1:1">1:1</option>
+                            <option value="1:N">1:N</option>
+                            <option value="M:N">M:N</option>
+                          </select>
+                          <input
+                            className="field sm:col-span-2"
+                            list="catalog-entity-sources"
+                            placeholder="桥接数据源"
+                            aria-label={`拓扑关系 ${idx + 1} 桥接数据源`}
+                            value={rel.join_source_name}
+                            onChange={(e) => setDraft({
+                              ...draft,
+                              relations: draft.relations.map((x, i) => (i === idx ? { ...x, join_source_name: e.target.value } : x)),
+                            })}
+                          />
+                          <input
+                            className="field sm:col-span-2 font-mono"
+                            placeholder="桥接表名"
+                            aria-label={`拓扑关系 ${idx + 1} 桥接表名`}
+                            value={rel.join_table}
+                            onChange={(e) => setDraft({
+                              ...draft,
+                              relations: draft.relations.map((x, i) => (i === idx ? { ...x, join_table: e.target.value } : x)),
+                            })}
+                          />
+                          <input
+                            className="field sm:col-span-1 font-mono"
+                            placeholder="源列"
+                            aria-label={`拓扑关系 ${idx + 1} 源列`}
+                            value={rel.from_column}
+                            onChange={(e) => setDraft({
+                              ...draft,
+                              relations: draft.relations.map((x, i) => (i === idx ? { ...x, from_column: e.target.value } : x)),
+                            })}
+                          />
+                          <input
+                            className="field sm:col-span-1 font-mono"
+                            placeholder="目标列"
+                            aria-label={`拓扑关系 ${idx + 1} 目标列`}
+                            value={rel.to_column}
+                            onChange={(e) => setDraft({
+                              ...draft,
+                              relations: draft.relations.map((x, i) => (i === idx ? { ...x, to_column: e.target.value } : x)),
+                            })}
+                          />
+                          <div className="flex justify-end sm:col-span-1">
+                            <button
+                              type="button"
+                              className="btn btn-xs btn-ghost"
+                              aria-label={`移除拓扑关系 ${idx + 1}`}
+                              onClick={() => setDraft({
+                                ...draft,
+                                relations: draft.relations.filter((_, i) => i !== idx),
+                              })}
+                            >
+                              移除
+                            </button>
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-2xs">
+                          <div className="flex flex-wrap items-center gap-1.5 text-dim">
+                            <StatusPill status={rel.status} />
+                            {pe?.probed && (
+                              <>
+                                <span className="rounded border bg-panel px-1.5 py-0.5">
+                                  实测命中率：{Math.round((pe.join_hit_rate ?? 0) * 100)}%
+                                </span>
+                                {pe.empirical_cardinality && (
+                                  <span className="rounded border bg-panel px-1.5 py-0.5 font-mono">
+                                    实测基数：{pe.empirical_cardinality}
+                                  </span>
+                                )}
+                                {pe.fanout_risk && (
+                                  <span className="rounded border border-[var(--warn)]/40 px-1.5 py-0.5 text-[var(--warn)]">
+                                    扇出风险（下钻自动去重计数）
+                                  </span>
+                                )}
+                              </>
+                            )}
+                            {rel.reason && <span className="text-faint">{rel.reason}</span>}
+                          </div>
+                          {draft.id && rel.id && rel.status === 'proposed' && (
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                className="btn btn-xs text-[var(--ok)]"
+                                disabled={saving}
+                                aria-label={`确认拓扑关系 ${rel.relation_type} 到 ${rel.target_entity_key}`}
+                                onClick={() => void reviewItem('relation', rel.id, 'confirmed')}
+                              >
+                                <Check size={11} aria-hidden /> 确认
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-xs text-faint"
+                                disabled={saving}
+                                aria-label={`驳回拓扑关系 ${rel.relation_type} 到 ${rel.target_entity_key}`}
+                                onClick={() => void reviewItem('relation', rel.id, 'rejected')}
+                              >
+                                <X size={11} aria-hidden /> 驳回
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+            </section>
+
+            {/* 离散异常事件流绑定（用于 L3 对照组事件富集与背景噪声剪除） */}
+            <section className="space-y-2 rounded-lg border p-3" data-entity-event-bindings="">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h3 className="font-semibold text-fg">离散异常事件流绑定 · {draft.eventBindings.length} 项</h3>
+                  <p className="text-2xs text-faint">
+                    关联对象的故障告警、配置变更或运营动作表；归因时自动对异动组与正常对照组做去重覆盖率统计检验，过滤全量背景噪声。
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  disabled={saving}
+                  onClick={() => setDraft({
+                    ...draft,
+                    eventBindings: [
+                      ...draft.eventBindings,
+                      {
+                        name: '',
+                        source_name: sourceName || sources[0]?.name || '',
+                        table_name: '',
+                        entity_column: '',
+                        timestamp_column: '',
+                        event_type_column: '',
+                        status: 'confirmed',
+                        source: 'human',
+                      },
+                    ],
+                  })}
+                >
+                  <Plus size={11} aria-hidden /> 添加事件表绑定
+                </button>
+              </div>
+              {draft.eventBindings.length > 0 && (
+                <div className="space-y-2">
+                  {draft.eventBindings.map((eb, idx) => {
+                    const pe = eb.probe_evidence
+                    return (
+                      <div key={eb.id ?? idx} className="space-y-1.5 rounded border bg-elev p-2 text-xs">
+                        <div className="grid items-center gap-2 sm:grid-cols-12">
+                          <input
+                            className="field sm:col-span-2"
+                            placeholder="事件流名称"
+                            aria-label={`事件绑定 ${idx + 1} 名称`}
+                            value={eb.name}
+                            onChange={(e) => setDraft({
+                              ...draft,
+                              eventBindings: draft.eventBindings.map((x, i) => (i === idx ? { ...x, name: e.target.value } : x)),
+                            })}
+                          />
+                          <input
+                            className="field sm:col-span-2"
+                            list="catalog-entity-sources"
+                            placeholder="数据源名称"
+                            aria-label={`事件绑定 ${idx + 1} 数据源`}
+                            value={eb.source_name}
+                            onChange={(e) => setDraft({
+                              ...draft,
+                              eventBindings: draft.eventBindings.map((x, i) => (i === idx ? { ...x, source_name: e.target.value } : x)),
+                            })}
+                          />
+                          <input
+                            className="field sm:col-span-3 font-mono"
+                            placeholder="事件物理表名"
+                            aria-label={`事件绑定 ${idx + 1} 表名`}
+                            value={eb.table_name}
+                            onChange={(e) => setDraft({
+                              ...draft,
+                              eventBindings: draft.eventBindings.map((x, i) => (i === idx ? { ...x, table_name: e.target.value } : x)),
+                            })}
+                          />
+                          <input
+                            className="field sm:col-span-2 font-mono"
+                            placeholder="实体列"
+                            aria-label={`事件绑定 ${idx + 1} 实体列`}
+                            value={eb.entity_column}
+                            onChange={(e) => setDraft({
+                              ...draft,
+                              eventBindings: draft.eventBindings.map((x, i) => (i === idx ? { ...x, entity_column: e.target.value } : x)),
+                            })}
+                          />
+                          <input
+                            className="field sm:col-span-1 font-mono"
+                            placeholder="时间列"
+                            aria-label={`事件绑定 ${idx + 1} 时间列`}
+                            value={eb.timestamp_column}
+                            onChange={(e) => setDraft({
+                              ...draft,
+                              eventBindings: draft.eventBindings.map((x, i) => (i === idx ? { ...x, timestamp_column: e.target.value } : x)),
+                            })}
+                          />
+                          <input
+                            className="field sm:col-span-1 font-mono"
+                            placeholder="类型列"
+                            aria-label={`事件绑定 ${idx + 1} 事件类型列`}
+                            value={eb.event_type_column}
+                            onChange={(e) => setDraft({
+                              ...draft,
+                              eventBindings: draft.eventBindings.map((x, i) => (i === idx ? { ...x, event_type_column: e.target.value } : x)),
+                            })}
+                          />
+                          <div className="flex justify-end sm:col-span-1">
+                            <button
+                              type="button"
+                              className="btn btn-xs btn-ghost"
+                              aria-label={`移除事件绑定 ${idx + 1}`}
+                              onClick={() => setDraft({
+                                ...draft,
+                                eventBindings: draft.eventBindings.filter((_, i) => i !== idx),
+                              })}
+                            >
+                              移除
+                            </button>
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-2xs">
+                          <div className="flex flex-wrap items-center gap-1.5 text-dim">
+                            <StatusPill status={eb.status} />
+                            {pe?.probed && (
+                              <>
+                                <span className="rounded border bg-panel px-1.5 py-0.5">
+                                  实测行数：{pe.total_rows ?? 0}
+                                </span>
+                                <span className="rounded border bg-panel px-1.5 py-0.5">
+                                  事件类型：{pe.distinct_event_types ?? 0} 种
+                                </span>
+                                {pe.min_timestamp && pe.max_timestamp && (
+                                  <span className="rounded border bg-panel px-1.5 py-0.5 font-mono">
+                                    范围：{String(pe.min_timestamp).slice(0, 10)} 至 {String(pe.max_timestamp).slice(0, 10)}
+                                  </span>
+                                )}
+                              </>
+                            )}
+                            {eb.reason && <span className="text-faint">{eb.reason}</span>}
+                          </div>
+                          {draft.id && eb.id && eb.status === 'proposed' && (
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                className="btn btn-xs text-[var(--ok)]"
+                                disabled={saving}
+                                aria-label={`确认事件流绑定 ${eb.table_name}`}
+                                onClick={() => void reviewItem('event_binding', eb.id, 'confirmed')}
+                              >
+                                <Check size={11} aria-hidden /> 确认
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-xs text-faint"
+                                disabled={saving}
+                                aria-label={`驳回事件流绑定 ${eb.table_name}`}
+                                onClick={() => void reviewItem('event_binding', eb.id, 'rejected')}
+                              >
+                                <X size={11} aria-hidden /> 驳回
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    )
+                  })}
                 </div>
               )}
             </section>

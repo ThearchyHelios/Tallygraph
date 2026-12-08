@@ -43,7 +43,7 @@ router = APIRouter(prefix="/api/ontology", tags=["ontology"])
 
 
 class EntityReviewIn(BaseModel):
-    target_kind: Literal["binding", "caliber_param"]
+    target_kind: Literal["binding", "caliber_param", "relation", "event_binding"]
     item_id: str
     status: Literal["proposed", "verified", "confirmed", "rejected"]
     reason: str = ""

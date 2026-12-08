@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import {
-  AlertTriangle, CheckCircle2, Download, FileCheck2, GitFork, Layers,
-  Lock, Play, Plus, RefreshCw, ShieldCheck, Sparkles, Terminal, Workflow as WorkflowIcon,
+  AlertTriangle, Check, CheckCircle2, Download, FileCheck2, GitFork, Layers,
+  Lock, Network, Play, Plus, RefreshCw, Search, ShieldCheck, Sparkles, Terminal, Workflow as WorkflowIcon, X,
 } from 'lucide-react'
 import clsx from 'clsx'
 import { createHarnessClient } from '@agentlab/sdk'
 import type {
+  AttributionTree,
   EvidenceEntry,
   HarnessEvent,
   HarnessMode,
@@ -38,6 +39,135 @@ const TIER_LABEL: Record<IssuanceTier, { text: string; cls: string }> = {
   formal: { text: '完整出具', cls: 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border-emerald-500/30' },
   degraded: { text: '降档出具', cls: 'bg-amber-500/15 text-amber-600 dark:text-amber-400 border-amber-500/30' },
   withheld: { text: '不予出具', cls: 'bg-red-500/15 text-red-600 dark:text-red-400 border-red-500/30' },
+}
+
+interface PendingOntologyCandidate {
+  id: string
+  subject_kind: 'entity' | 'metric'
+  subject_key: string
+  target_kind: 'relation' | 'event_binding' | 'link'
+  title: string
+  badge: string
+  fanoutRisk?: boolean
+}
+
+function AttributionFunnelCard({
+  tree,
+  onSelectAlias,
+}: {
+  tree: AttributionTree
+  onSelectAlias: (alias: string) => void
+}) {
+  const l0 = (tree.stages?.l0_gate ?? {}) as Record<string, unknown>
+  const l1 = (tree.stages?.l1_factors ?? {}) as Record<string, unknown>
+  const l2 = (tree.stages?.l2_entities ?? {}) as Record<string, unknown>
+  const l3 = (tree.stages?.l3_topology_events ?? {}) as Record<string, unknown>
+  const factors = Array.isArray(l1.factors) ? (l1.factors as Record<string, unknown>[]) : []
+  const anomCohort = Array.isArray(l2.anomalous_cohort) ? (l2.anomalous_cohort as string[]) : []
+  const hops = Array.isArray(l3.hops_traversed) ? (l3.hops_traversed as Record<string, unknown>[]) : []
+  const enriched = Array.isArray(l3.enriched_events) ? (l3.enriched_events as Record<string, unknown>[]) : []
+  const pruned = Array.isArray(l3.pruned_background_events) ? (l3.pruned_background_events as Record<string, unknown>[]) : []
+
+  return (
+    <div className="space-y-2.5 rounded-md border bg-elev p-3 text-xs" data-attribution-funnel-card={tree.alias}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 font-semibold text-fg">
+          <Network size={14} className="text-accent" aria-hidden />
+          <span>四步漏斗归因证据树（{tree.alias} · {tree.metric_name || tree.metric_key}）</span>
+        </div>
+        <div className="flex items-center gap-1.5 text-2xs">
+          {tree.used_unconfirmed_topology && (
+            <span className="rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-amber-600">
+              含未确认候选拓扑
+            </span>
+          )}
+          <button
+            type="button"
+            className="mono rounded border bg-panel px-1.5 py-0.5 text-dim hover:bg-hover"
+            onClick={() => onSelectAlias(tree.alias)}
+          >
+            查看工件 {tree.alias}
+          </button>
+        </div>
+      </div>
+
+      <div className="grid gap-2 sm:grid-cols-2">
+        <div className="rounded border bg-panel p-2 text-2xs">
+          <div className="font-semibold text-fg">1. 异动门禁（{String(l0.query_ref ?? 'Q1')}）</div>
+          <div className="mt-1 text-dim">
+            基期 {String(l0.base_period ?? '')}（{String(l0.base_value ?? '')}） → 目标期 {String(l0.target_period ?? '')}（{String(l0.target_value ?? '')}）
+            · 判定：{String(l0.verdict_code ?? tree.verdict)}
+          </div>
+        </div>
+
+        <div className="rounded border bg-panel p-2 text-2xs">
+          <div className="font-semibold text-fg">2. 构成因子拆解</div>
+          <div className="mt-1 text-dim">
+            {Boolean(l1.performed) && factors.length > 0
+              ? factors
+                .map((f) => `${String(f.metric_name || f.metric_key)}（${Math.round(Number(f.share ?? 0) * 100)}%${f.pruned ? '，已剪除' : ''}）`)
+                .join(' · ')
+              : `锁定叶指标 ${String(l1.focal_metric_name || tree.metric_name)}`}
+          </div>
+        </div>
+
+        <div className="rounded border bg-panel p-2 text-2xs">
+          <div className="font-semibold text-fg">3. 异动对象队列定位</div>
+          <div className="mt-1 text-dim">
+            {Boolean(l2.performed)
+              ? `异动组 ${anomCohort.length} 个（${anomCohort.slice(0, 5).join('、')}） · 正常对照组 ${String(l2.control_count ?? 0)} 个`
+              : '已在门禁阶段早停'}
+          </div>
+        </div>
+
+        <div className="rounded border bg-panel p-2 text-2xs">
+          <div className="font-semibold text-fg">4. 多跳拓扑与事件富集</div>
+          <div className="mt-1 text-dim">
+            穿透 {hops.length} 跳 · 显著富集异常事件 {enriched.length} 类 · 已剪除背景噪声 {pruned.length} 类
+          </div>
+        </div>
+      </div>
+
+      {enriched.length > 0 && (
+        <div className="space-y-1 rounded border bg-panel p-2 text-2xs">
+          <div className="font-semibold text-emerald-600 dark:text-emerald-400">通过对照组检验的显著富集异常事件</div>
+          {enriched.map((ev, idx) => (
+            <div key={idx} className="flex flex-wrap items-center justify-between gap-2 text-dim">
+              <span>
+                · 【第 {String(ev.hop ?? 0)} 跳 · {String(ev.datasource)}.{String(ev.table_name)}】
+                <strong className="ml-1 text-fg">{String(ev.event_type)}</strong>
+                （异动组 {String(ev.anom_hit_entities)}/{String(ev.anom_cohort_size)}，对照组 {String(ev.ctrl_hit_entities)}/{String(ev.ctrl_cohort_size)}，富集 {String(ev.lift)} 倍）
+              </span>
+              {typeof ev.sample_query_ref === 'string' && (
+                <button
+                  type="button"
+                  className="mono rounded border px-1.5 py-0.5 hover:bg-hover"
+                  onClick={() => onSelectAlias(String(ev.sample_query_ref))}
+                >
+                  样本 {String(ev.sample_query_ref)}
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {pruned.length > 0 && (
+        <details className="rounded border bg-panel p-2 text-2xs">
+          <summary className="cursor-pointer font-medium text-dim">
+            查看已被正常对照组排除的全局背景噪声事件（{pruned.length} 类）
+          </summary>
+          <div className="mt-1.5 space-y-1 text-faint">
+            {pruned.map((pev, idx) => (
+              <div key={idx}>
+                · <span className="mono text-dim">{String(pev.event_type)}</span>：{String(pev.reason ?? '')}
+              </div>
+            ))}
+          </div>
+        </details>
+      )}
+    </div>
+  )
 }
 
 export function HarnessPage() {
@@ -73,6 +203,61 @@ export function HarnessPage() {
   } | null>(null)
   const [solidifyName, setSolidifyName] = useState('')
   const [busyAction, setBusyAction] = useState<string | null>(null)
+  const [pendingOntology, setPendingOntology] = useState<PendingOntologyCandidate[]>([])
+  const [anomalyHint, setAnomalyHint] = useState<{ metric_key: string; metric_name: string; period: string; z_mad: number } | null>(null)
+
+  const refreshPendingOntology = useCallback(async () => {
+    try {
+      const ont = await client.ontology.inspect(true)
+      const candidates: PendingOntologyCandidate[] = []
+      const rels = Array.isArray(ont.entity_relations) ? (ont.entity_relations as Record<string, unknown>[]) : []
+      for (const r of rels) {
+        if (r.status === 'proposed' && typeof r.id === 'string') {
+          const pe = (r.probe_evidence ?? {}) as Record<string, unknown>
+          const hitPct = pe.probed ? `命中率 ${Math.round(Number(pe.join_hit_rate ?? 0) * 100)}%` : '待探查'
+          candidates.push({
+            id: r.id,
+            subject_kind: 'entity',
+            subject_key: String(r.from_entity_key ?? ''),
+            target_kind: 'relation',
+            title: `拓扑关系：${String(r.from_entity_key)} --[${String(r.relation_type)}]--> ${String(r.target_entity_key)}（${String(r.join_source_name)}.${String(r.join_table)}）`,
+            badge: `${hitPct}${pe.empirical_cardinality ? ` · 实测 ${String(pe.empirical_cardinality)}` : ''}`,
+            fanoutRisk: Boolean(pe.fanout_risk),
+          })
+        }
+      }
+      const evts = Array.isArray(ont.event_bindings) ? (ont.event_bindings as Record<string, unknown>[]) : []
+      for (const ev of evts) {
+        if (ev.status === 'proposed' && typeof ev.id === 'string') {
+          const pe = (ev.probe_evidence ?? {}) as Record<string, unknown>
+          candidates.push({
+            id: ev.id,
+            subject_kind: 'entity',
+            subject_key: String(ev.entity_key ?? ''),
+            target_kind: 'event_binding',
+            title: `事件流绑定：${String(ev.entity_key)} → ${String(ev.source_name)}.${String(ev.table_name)}`,
+            badge: pe.probed ? `记录 ${String(pe.total_rows ?? 0)} 行 · 类型 ${String(pe.distinct_event_types ?? 0)} 种` : '待探查',
+          })
+        }
+      }
+      const mlinks = Array.isArray(ont.semantic_metric_links) ? (ont.semantic_metric_links as Record<string, unknown>[]) : []
+      for (const lk of mlinks) {
+        if (lk.status === 'proposed' && typeof lk.id === 'string') {
+          candidates.push({
+            id: lk.id,
+            subject_kind: 'metric',
+            subject_key: String(lk.from_metric_key ?? ''),
+            target_kind: 'link',
+            title: `指标关系：${String(lk.from_metric_key)} --[${String(lk.kind)}]--> ${String(lk.target_metric_key)}`,
+            badge: lk.kind === 'factor' ? `因子角色 ${String(lk.role ?? 'multiplier')}` : `领先 ${String(lk.lag_periods ?? 0)} 期`,
+          })
+        }
+      }
+      setPendingOntology(candidates)
+    } catch {
+      // ignore ontology fetch failure on initial mount
+    }
+  }, [client])
 
   const refreshList = useCallback(async () => {
     const res = await client.sessions.list(40)
@@ -103,6 +288,7 @@ export function HarnessPage() {
       setLoading(true)
       try {
         const list = await refreshList()
+        void refreshPendingOntology()
         if (cancelled) return
         if (sessionId) {
           await loadSession(sessionId)
@@ -191,10 +377,21 @@ export function HarnessPage() {
         } else if (ev.type === 'permission.replied') {
           const req = (ev.data?.request as PermissionRequest | undefined) ?? null
           if (req) setPendingPerms((prev) => prev.filter((p) => p.id !== req.id))
+        } else if (ev.type === 'anomaly.detected') {
+          const d = ev.data ?? {}
+          if (typeof d.metric_key === 'string') {
+            setAnomalyHint({
+              metric_key: d.metric_key,
+              metric_name: String(d.metric_name || d.metric_key),
+              period: String(d.period ?? ''),
+              z_mad: Number(d.z_mad ?? 0),
+            })
+          }
         }
       }
       await loadSession(current.id)
       await refreshList()
+      await refreshPendingOntology()
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '执行失败')
     } finally {
@@ -260,9 +457,43 @@ export function HarnessPage() {
     setBusyAction('sync')
     try {
       await client.workspace.sync()
+      await refreshPendingOntology()
       toast.ok('已将工作区声明文件同步至运行库')
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '同步工作区失败')
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const handleOntologyDiscover = async () => {
+    setBusyAction('discover')
+    try {
+      const res = await client.ontology.discover()
+      await refreshPendingOntology()
+      const cnt = Number(res.applied_count ?? 0)
+      toast.ok(cnt > 0 ? `已自动发现并实测探查 ${cnt} 项候选对象关系与事件流` : '已完成拓扑探查，当前无新增候选项')
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '自动发现对象关系失败')
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const handleOntologyQuickReview = async (item: PendingOntologyCandidate, status: 'confirmed' | 'rejected') => {
+    setBusyAction(`review:${item.id}`)
+    try {
+      await client.ontology.review({
+        subject_kind: item.subject_kind,
+        subject_key: item.subject_key,
+        target_kind: item.target_kind,
+        item_id: item.id,
+        status,
+      })
+      await refreshPendingOntology()
+      toast.ok(status === 'confirmed' ? '已确认生效，现可参与受管异动归因穿透' : '已驳回该候选拓扑项')
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '审阅失败')
     } finally {
       setBusyAction(null)
     }
@@ -372,6 +603,24 @@ export function HarnessPage() {
               type="button"
               className="btn btn-sm"
               disabled={running || !current}
+              title="执行四步确定性漏斗异动归因（MAD 门禁、因子拆解、异动实体定位、跨源多跳事件富集剪除）"
+              onClick={() => void executePrompt('@investigator')}
+            >
+              <Search size={13} aria-hidden /> 异动归因
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={busyAction === 'discover' || running}
+              title="自动扫描数据源与指标闭合，生成附带只读 SQL 探针证据的候选拓扑"
+              onClick={() => void handleOntologyDiscover()}
+            >
+              {busyAction === 'discover' ? <Spinner size={12} /> : <Network size={13} aria-hidden />} 自动发现拓扑
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={running || !current}
               title="隔离主会话 SQL，独立取数并执行 AST 语义等价对账"
               onClick={() => void executePrompt('@blind-recompute')}
             >
@@ -426,6 +675,73 @@ export function HarnessPage() {
           </div>
         )}
 
+        {anomalyHint && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-amber-500/10 px-4 py-2 text-xs">
+            <span>
+              异动线索：检测到指标「{anomalyHint.metric_name}」在 {anomalyHint.period} 偏离稳健历史基线（稳健 z={anomalyHint.z_mad}）。
+            </span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                disabled={running}
+                onClick={() => {
+                  const targetKey = anomalyHint.metric_key
+                  const targetP = anomalyHint.period
+                  setAnomalyHint(null)
+                  void executePrompt(`@investigator 归因排查指标 ${targetKey} 在 ${targetP} 的异动原因`)
+                }}
+              >
+                启动四步漏斗归因
+              </button>
+              <button type="button" className="btn btn-sm btn-ghost" aria-label="关闭异动提示" onClick={() => setAnomalyHint(null)}>
+                <X size={12} aria-hidden />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {pendingOntology.length > 0 && (
+          <details className="border-b bg-panel px-4 py-2 text-xs">
+            <summary className="cursor-pointer font-medium text-fg">
+              待人工确认的候选对象关系与事件流绑定（共 {pendingOntology.length} 项 · 确认后激活受管归因穿透）
+            </summary>
+            <div className="mt-2 max-h-40 space-y-1.5 overflow-y-auto pb-1">
+              {pendingOntology.slice(0, 12).map((cand) => (
+                <div key={cand.id} className="flex flex-wrap items-center justify-between gap-2 rounded border bg-elev px-2.5 py-1.5 text-2xs">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-medium text-fg">{cand.title}</span>
+                    <span className="rounded border bg-panel px-1.5 py-0.5 text-dim">{cand.badge}</span>
+                    {cand.fanoutRisk && (
+                      <span className="rounded border border-amber-500/40 px-1.5 py-0.5 text-amber-600">扇出风险</span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      className="btn btn-sm text-emerald-600"
+                      disabled={busyAction === `review:${cand.id}`}
+                      aria-label={`确认候选 ${cand.title}`}
+                      onClick={() => void handleOntologyQuickReview(cand, 'confirmed')}
+                    >
+                      <Check size={11} aria-hidden /> 确认
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost text-dim"
+                      disabled={busyAction === `review:${cand.id}`}
+                      aria-label={`驳回候选 ${cand.title}`}
+                      onClick={() => void handleOntologyQuickReview(cand, 'rejected')}
+                    >
+                      <X size={11} aria-hidden /> 驳回
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </details>
+        )}
+
         {/* 对话与实时认知诊断流 */}
         <div className="flex-1 space-y-4 overflow-y-auto p-4">
           {(current?.turns ?? []).length === 0 && !running && (
@@ -461,6 +777,13 @@ export function HarnessPage() {
                 <pre className="whitespace-pre-wrap font-sans text-xs leading-relaxed text-fg">
                   {t.answer}
                 </pre>
+
+                {t.attribution_tree && (
+                  <AttributionFunnelCard
+                    tree={t.attribution_tree}
+                    onSelectAlias={(alias) => setSelectedAlias(alias)}
+                  />
+                )}
 
                 {t.reconciliation?.compared && (
                   <div className="rounded-md border bg-elev p-2.5 text-xs">
@@ -675,9 +998,9 @@ export function HarnessPage() {
                     <table className="w-full text-left text-2xs">
                       <thead className="border-b bg-elev">
                         <tr>
-                          <th className="px-2 py-1 font-medium text-faint">行</th>
+                          <th scope="col" className="px-2 py-1 font-medium text-faint">行</th>
                           {evidenceDetail.snapshot.columns.map((c) => (
-                            <th key={c} className="mono px-2 py-1 font-medium text-fg">{c}</th>
+                            <th scope="col" key={c} className="mono px-2 py-1 font-medium text-fg">{c}</th>
                           ))}
                         </tr>
                       </thead>

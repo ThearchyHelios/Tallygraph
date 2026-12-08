@@ -90,6 +90,8 @@ def _print_help() -> None:
         ("/blind [关注问题]", "调用 @blind-recompute 双盲独立复算并与主查询做 AST 语义等价对账"),
         ("/adversary [审稿要求]", "调用 @adversary 反方审稿人核查漏筛条件与假 0 区间"),
         ("/cataloger [数据源/表]", "调用 @cataloger 自动探查并提议数据目录事实"),
+        ("/investigator <指标/异动问题>", "调用 @investigator 执行四步漏斗异动归因与跨源事件富集下钻"),
+        ("/ontology", "查看当前工作区对象—关系—事件本体图谱与待确认候选统计"),
         ("/solidify [工作流名称]", "将当前会话已查实的查询与口径编译固化为受管 DAG 工作流"),
         ("/verify", "一键重算 SHA-256 事件清单与工件哈希，校验防篡改封存"),
         ("/bundle [输出文件.html]", "导出离线零依赖浏览器自核验报告 bundle.html"),
@@ -133,6 +135,13 @@ async def _execute_streamed_turn(
                     f"  {GREEN}◈ 证据入账 [{alias}]{RESET} 源=`{entry.get('source')}` "
                     f"行数={entry.get('row_count')} SHA256=`{str(entry.get('artifact') or '')[:12]}`"
                     + (f"\n    {DIM}↳ {cal}{RESET}" if cal else "")
+                )
+            elif kind == "attribution_tree":
+                enr = ", ".join(entry.get("enriched_events") or []) or "无"
+                pru = ", ".join(entry.get("pruned_background_events") or []) or "无"
+                print(
+                    f"  {GREEN}◈ 归因证据树封存 [{alias}]{RESET} 指标=`{entry.get('metric_key')}` "
+                    f"判定=`{entry.get('verdict')}` 富集事件=[{enr}] 剪除背景噪声=[{pru}]"
                 )
             else:
                 print(f"  {GREEN}◈ 证据入账 [{alias}]{RESET} ({kind})")
@@ -267,6 +276,21 @@ async def run_tui_async(
             if text.startswith("/cataloger"):
                 extra = text[len("/cataloger") :].strip()
                 await _execute_streamed_turn(client, cur_sid, f"@cataloger {extra}".strip(), mode=cur_mode)
+                continue
+            if text.startswith("/investigator"):
+                extra = text[len("/investigator") :].strip()
+                await _execute_streamed_turn(client, cur_sid, f"@investigator {extra}".strip(), mode=cur_mode)
+                continue
+            if text == "/ontology":
+                ont = await client.inspect_ontology(include_proposed=True)
+                ps = ont.get("pending_summary") or {}
+                print(
+                    f"\n{BOLD}对象—关系—事件本体图谱：{RESET}\n"
+                    f"  标准实体: {len(ont.get('entities') or [])} 个  |  "
+                    f"拓扑关系: {len(ont.get('entity_relations') or [])} 条 (待确认 {ps.get('relations', 0)})  |  "
+                    f"事件绑定: {len(ont.get('event_bindings') or [])} 条 (待确认 {ps.get('event_bindings', 0)})  |  "
+                    f"指标关系: {len(ont.get('semantic_metric_links') or [])} 条 (待确认 {ps.get('metric_links', 0)})\n"
+                )
                 continue
             if text.startswith("/solidify"):
                 wf_name = text[len("/solidify") :].strip() or None

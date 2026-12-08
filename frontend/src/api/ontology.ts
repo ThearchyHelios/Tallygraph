@@ -29,7 +29,7 @@ import {
 } from './http'
 
 export interface EntityReviewPayload {
-  target_kind: 'binding' | 'caliber_param'
+  target_kind: 'binding' | 'caliber_param' | 'relation' | 'event_binding'
   item_id: string
   status: OntologyStatus
   reason?: string

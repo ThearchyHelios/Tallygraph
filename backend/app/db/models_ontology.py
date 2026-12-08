@@ -37,6 +37,10 @@ class CanonicalEntity(Base, TimestampMixin):
     bindings: Mapped[list[Any]] = mapped_column(default=list)
     #: 口径输入参数映射：[{id, workflow_id, card_id, param_name, status, source, note}]
     caliber_params: Mapped[list[Any]] = mapped_column(default=list)
+    #: 对象间关系拓扑：[{id, target_entity_key, relation, cardinality, source_name, bridge_table, from_column, to_column, target_source_name, target_table, status, source, reason, note, probe_evidence, updated_at, updated_by}]
+    relations: Mapped[list[Any]] = mapped_column(default=list)
+    #: 离散异常事件流绑定：[{id, name, source_name, table_name, entity_column, timestamp_column, event_type_column, severity_column, detail_columns, valid_filter, lookback_days, status, source, reason, probe_evidence, updated_at, updated_by}]
+    event_bindings: Mapped[list[Any]] = mapped_column(default=list)
     #: 乐观锁版本号（从 1 起，每次修改加 1）
     version: Mapped[int] = mapped_column(Integer, default=1)
     created_by: Mapped[str | None] = mapped_column(String(100), default=None)

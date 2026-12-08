@@ -19,6 +19,8 @@ DEFAULT_PERMISSIONS: dict[str, PermissionAction] = {
     "datasource_write": "ask",
     "catalog_propose": "allow",
     "catalog_confirm": "ask",
+    "ontology_propose": "allow",
+    "ontology_confirm": "ask",
     "caliber_promote": "ask",
     "workflow_run": "allow",
     "workflow_publish": "ask",
@@ -40,7 +42,17 @@ class DiagnosticsConfig(BaseModel):
     caliber_equivalence: bool = True
     citation_enforcement: bool = True
     analysis_claims_check: bool = True
+    attribution_claims_check: bool = True
     max_auto_repairs: int = Field(default=2, ge=0, le=5)
+
+
+class AttributionConfig(BaseModel):
+    max_object_hops: int = Field(default=2, ge=0, le=3)
+    mad_z_threshold: float = Field(default=3.0, gt=0.5, le=20.0)
+    min_factor_share: float = Field(default=0.15, ge=0.0, le=1.0)
+    cohort_max_entities: int = Field(default=200, ge=10, le=1000)
+    event_alpha: float = Field(default=0.05, gt=0.0, le=0.5)
+    auto_l0_hint_on_trend: bool = True
 
 
 class DeclarativeDataSource(BaseModel):
@@ -62,9 +74,11 @@ class HarnessConfig(BaseModel):
     model: HarnessModelConfig = Field(default_factory=HarnessModelConfig)
     permissions: dict[str, PermissionAction] = Field(default_factory=lambda: dict(DEFAULT_PERMISSIONS))
     diagnostics: DiagnosticsConfig = Field(default_factory=DiagnosticsConfig)
+    attribution: AttributionConfig = Field(default_factory=AttributionConfig)
     datasources: list[DeclarativeDataSource] = Field(default_factory=list)
     calibers_dir: str = ".agentlab/calibers"
     catalog_dir: str = ".agentlab/catalog"
+    ontology_dir: str = ".agentlab/ontology"
     workflows_dir: str = ".agentlab/workflows"
     instructions: list[str] = Field(default_factory=list)
 
@@ -127,7 +141,7 @@ def init_workspace(
         created_file = True
 
     dirs_created: list[str] = []
-    for rel in (cfg.calibers_dir, cfg.catalog_dir, cfg.workflows_dir):
+    for rel in (cfg.calibers_dir, cfg.catalog_dir, cfg.ontology_dir, cfg.workflows_dir):
         d = root / rel
         d.mkdir(parents=True, exist_ok=True)
         dirs_created.append(str(d))
@@ -138,6 +152,7 @@ def init_workspace(
             "# .agentlab 工作区资产目录\n\n"
             "- `calibers/`  : 存放 OSI JSON 或 dbt MetricFlow YAML 语义指标与口径声明\n"
             "- `catalog/`   : 存放按数据源导出的结构化数据目录事实 JSON\n"
+            "- `ontology/`  : 存放标准业务实体、对象拓扑关系与离散事件流绑定 JSON\n"
             "- `workflows/` : 存放已固化的受管工作流图定义 JSON\n",
             encoding="utf-8",
         )
@@ -242,12 +257,44 @@ async def sync_workspace_to_db(
                 db_session.add(wf)
                 synced_workflows.append(f"{wf_name} ({graph_hash(raw_wf['graph'])[:8]})")
 
+    # 4. .agentlab/ontology/ 下的标准业务实体与对象关系拓扑 JSON
+    synced_entities = 0
+    ont_dir = root / cfg.ontology_dir
+    if ont_dir.is_dir():
+        from app.data import entities as ent_mod
+
+        for file_path in sorted(ont_dir.glob("*.json")):
+            try:
+                raw_ont = json.loads(file_path.read_text(encoding="utf-8"))
+            except Exception:  # noqa: BLE001
+                continue
+            ent_items = (
+                raw_ont.get("entities")
+                if isinstance(raw_ont, dict) and isinstance(raw_ont.get("entities"), list)
+                else (raw_ont if isinstance(raw_ont, list) else [])
+            )
+            for item in ent_items:
+                if not isinstance(item, dict) or not item.get("key"):
+                    continue
+                ekey = str(item["key"]).strip().lower()
+                try:
+                    existing_ent = await ent_mod.get_entity_by_key(db_session, ekey)
+                    clean_item = {k: v for k, v in item.items() if k not in ("id", "version", "created_at", "updated_at")}
+                    if existing_ent is None:
+                        await ent_mod.create_entity(db_session, clean_item, actor="workspace_sync")
+                    else:
+                        await ent_mod.update_entity(db_session, existing_ent.id, clean_item, actor="workspace_sync")
+                    synced_entities += 1
+                except Exception:  # noqa: BLE001
+                    continue
+
     await db_session.commit()
     return {
         "workspace_root": str(root),
         "config_path": str(cfg_path) if cfg_path else None,
         "synced_datasources": synced_sources,
         "imported_metrics": imported_metrics,
+        "synced_entities": synced_entities,
         "synced_workflows": synced_workflows,
     }
 
@@ -260,13 +307,16 @@ async def export_workspace_from_db(
     """将数据库中的语义指标与工作流导出至 `.agentlab/`，便于随 Git 提交审阅。"""
     from sqlalchemy import select
 
+    from app.data import entities as ent_mod
     from app.data.semantic_interchange import export_semantic_interchange
     from app.db.models import Workflow
 
     cfg, root, _ = load_config(start_dir)
     cal_dir = root / cfg.calibers_dir
+    ont_dir = root / cfg.ontology_dir
     wf_dir = root / cfg.workflows_dir
     cal_dir.mkdir(parents=True, exist_ok=True)
+    ont_dir.mkdir(parents=True, exist_ok=True)
     wf_dir.mkdir(parents=True, exist_ok=True)
 
     osi_payload = await export_semantic_interchange(db_session, fmt="osi")
@@ -306,8 +356,21 @@ async def export_workspace_from_db(
         )
         exported_wfs.append(str(out_file.name))
 
+    ent_rows = await ent_mod.list_entities(db_session)
+    ent_file = ont_dir / "entities.json"
+    ent_file.write_text(
+        json.dumps(
+            {"entities": [ent_mod.entity_to_dict(r) for r in ent_rows]},
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
     return {
         "workspace_root": str(root),
         "caliber_files": [osi_file.name, mf_file.name],
+        "ontology_files": [ent_file.name],
         "workflow_files": exported_wfs,
     }

@@ -56,6 +56,7 @@ COMMON_EPISTEMIC_RULES = """\
    - 引用查询快照单元格写 `[[v:Q1.r0.列名]]`（渲染时直接替换为格式化数值，切勿在标记前后重复写裸数字！）；
    - 引用多行结果表写 `[[table:Q1]]`；
    - 引用确定性分析结论写 `[[a:A1]]`。
+5. 异动归因与因果认识论纪律：当用户追问指标异动原因（为什么下跌/突增、根因排查、事件下钻）时，优先调用 `attribution_investigate` 执行四步漏斗归因；汇报归因结论时须定位到第二档「统计共变与队列富集线索」（非反事实因果干预证明），且**严禁**将 `pruned_background_events`（已被正常对照组排除的全局背景噪声事件）表述为导致异动的原因。
 """
 
 AGENT_PROFILES: dict[str, AgentProfile] = {
@@ -134,12 +135,29 @@ SUBAGENT_PROFILES: dict[str, AgentProfile] = {
             "并调用 `catalog_propose_fact` 提议清晰的粒度（grain）、业务日期列（business_date）、有效过滤条件（valid_filter）与列度量类型。"
         ),
     ),
+    "investigator": AgentProfile(
+        name="investigator",
+        kind="subagent",
+        label="自主异动归因调查员 (@investigator)",
+        description="执行 L0→L3 四步确定性漏斗归因（MAD 门禁、因子拆解、异动实体队列定位、跨源对象多跳穿透与对照组事件富集剪除）。",
+        max_steps=8,
+        system_prompt=(
+            "你是自主异动归因调查员（@investigator）。\n"
+            + COMMON_EPISTEMIC_RULES
+            + "\n请调用 `attribution_investigate` 完成四步漏斗穿透，使用 `[[v:Qn.rR.列名]]` 与 `[[a:An]]` 引用全部数值，"
+            "如实区分富集异常事件与已被正常对照组剪除的背景噪声事件。"
+        ),
+    ),
 }
 
 
 def parse_subagent_mention(prompt: str) -> tuple[str | None, str]:
-    """识别形如 `@blind-recompute ...` 的显式子 Agent 调用。"""
-    m = re.match(r"^\s*@(blind-recompute|adversary|cataloger)\b\s*(.*)$", prompt.strip(), flags=re.DOTALL | re.I)
+    """识别形如 `@blind-recompute ...` 或 `@investigator ...` 的显式子 Agent 调用。"""
+    m = re.match(
+        r"^\s*@(blind-recompute|adversary|cataloger|investigator)\b\s*(.*)$",
+        prompt.strip(),
+        flags=re.DOTALL | re.I,
+    )
     if not m:
         return None, prompt
     sub_name = m.group(1).lower()
@@ -185,20 +203,166 @@ async def _resolve_live_or_mock_model(config: HarnessConfig) -> tuple[Any, str, 
             return MockChatModel(), "mock/deterministic-harness", True
 
 
+_ATTRIBUTION_INTENT_TOKENS = (
+    "为什么", "原因", "归因", "异动", "暴跌", "下跌", "下降", "突增", "飙升", "排查", "下钻", "根因",
+    "why", "attribute", "attribution", "root cause", "drop", "spike",
+)
+
+
+def _render_governed_attribution_draft(tree: dict[str, Any], ctx: HarnessToolContext) -> str:
+    """将 `ATn` 归因证据树渲染为零裸数字、100% 单元格/分析结论引用的受管合规报告。"""
+    stages = tree.get("stages") or {}
+    l0 = stages.get("l0_gate") or {}
+    l1 = stages.get("l1_factors") or {}
+    l2 = stages.get("l2_entities") or {}
+    l3 = stages.get("l3_topology_events") or {}
+
+    mname = str(tree.get("metric_name") or tree.get("metric_key") or "")
+    verdict = str(tree.get("verdict") or "")
+
+    lines: list[str] = [f"### 指标「{mname}」多级漏斗异动归因报告"]
+    if tree.get("used_unconfirmed_topology"):
+        lines.append("> 提示：本次探索包含尚未人工确认的候选拓扑路径，仅供探索参考。")
+
+    q0 = str(l0.get("query_ref") or "")
+    a0 = str(l0.get("analysis_ref") or "")
+    q0_entry = ctx.evidence_catalog.get(q0) or {}
+    q0_cols = list(q0_entry.get("columns") or [])
+    q0_rc = int(q0_entry.get("row_count") or 0)
+    last_r = int(l0["target_row_index"]) if isinstance(l0.get("target_row_index"), int) else max(0, q0_rc - 1)
+    prev_r = int(l0["base_row_index"]) if isinstance(l0.get("base_row_index"), int) else max(0, q0_rc - 2)
+
+    a0_cite = f"[[a:{a0}]]" if (a0 and a0 in ctx.evidence_catalog) else ""
+    if verdict == "normal_fluctuation":
+        if a0_cite:
+            lines.append(f"- **波动基线门禁**：{a0_cite}；当前目标期位于历史稳健基线带内，已按纪律早停不作过度下钻。")
+        else:
+            lines.append("- **波动基线门禁**：当前目标期位于历史稳健基线带内，已按纪律早停不作过度下钻。")
+        if q0 and len(q0_cols) >= 2 and q0_rc >= 2:
+            m_col = q0_cols[-1]
+            lines.append(
+                f"- **对比期与目标期实测值**：对比基期取值 [[v:{q0}.r{prev_r}.{m_col}]]，目标期取值 [[v:{q0}.r{last_r}.{m_col}]]。"
+            )
+        return "\n".join(lines)
+    if verdict == "partial_target_halted":
+        lines.append(
+            f"- **波动基线门禁**：{a0_cite + ' ' if a0_cite else ''}目标期次尚未完结，已拦截跨层下钻以避免半期数据误判。"
+        )
+        return "\n".join(lines)
+
+    if a0_cite:
+        lines.append(f"- **波动基线门禁**：{a0_cite}")
+    if q0 and len(q0_cols) >= 2 and q0_rc >= 2:
+        m_col = q0_cols[-1]
+        lines.append(
+            f"- **对比期与目标期实测值**：对比基期取值 [[v:{q0}.r{prev_r}.{m_col}]]，目标期取值 [[v:{q0}.r{last_r}.{m_col}]]。"
+        )
+
+    if l1.get("performed"):
+        a1 = str(l1.get("analysis_ref") or "")
+        dom = [f"「{f.get('metric_name') or f.get('metric_key')}」" for f in (l1.get("factors") or []) if not f.get("pruned")]
+        pruned_f = [f"「{f.get('metric_name') or f.get('metric_key')}」" for f in (l1.get("factors") or []) if f.get("pruned")]
+        a1_part = f"[[a:{a1}]] " if (a1 and a1 in ctx.evidence_catalog) else ""
+        focal_label = "、".join(dom) or f"「{l1.get('focal_metric_name') or l1.get('focal_metric_key')}」"
+        pruned_suffix = f"（已剪除平稳分支 {'、'.join(pruned_f)}）。" if pruned_f else "。"
+        lines.append(
+            f"- **构成因子拆解**：{a1_part}核心变动叶指标锁定为 {focal_label}{pruned_suffix}"
+        )
+
+    if l2.get("performed"):
+        a2 = str(l2.get("analysis_ref") or "")
+        q2 = str(l2.get("query_ref") or "")
+        a2_part = f"[[a:{a2}]] " if (a2 and a2 in ctx.evidence_catalog) else ""
+        anom_list = "、".join(f"「{x}」" for x in (l2.get("anomalous_cohort") or [])[:6])
+        lines.append(
+            f"- **对象队列定位**：{a2_part}在「{l2.get('entity_label')}」维度定位出偏离对象队列（{anom_list}），"
+            "并划分其余平稳对象组成正常对照组。"
+        )
+        if q2 and q2 in ctx.evidence_catalog:
+            lines.append(f"\n[[table:{q2}]]\n")
+
+    if l3.get("performed"):
+        for hop in l3.get("hops_traversed") or []:
+            m_ents = "、".join(f"「{x}」" for x in (hop.get("mapped_anomalous_entities") or [])[:5])
+            qh = str(hop.get("query_ref") or "")
+            lines.append(
+                f"- **对象拓扑穿透**：由「{hop['from_entity_key']}」沿「{hop['relation_type']}」关系穿透至「{hop['target_entity_key']}」，锁定关联上游对象 {m_ents}。"
+            )
+            if qh and qh in ctx.evidence_catalog:
+                lines.append(f"\n[[table:{qh}]]\n")
+
+        for cc in l3.get("cochange_drivers") or []:
+            acc = str(cc.get("analysis_ref") or "")
+            if acc and acc in ctx.evidence_catalog:
+                lines.append(f"- **上游指标伴随波动（「{cc['driver_metric_name']}」）**：[[a:{acc}]]")
+
+        for ev in l3.get("enriched_events") or []:
+            adev = str(ev.get("differ_analysis_ref") or "")
+            qev = str(ev.get("stat_query_ref") or "")
+            qsmp = str(ev.get("sample_query_ref") or "")
+            adev_part = f"[[a:{adev}]]；" if (adev and adev in ctx.evidence_catalog) else ""
+            lines.append(
+                f"- **富集事件「{ev['event_type']}」**（实体「{ev['entity_label']}」）："
+                f"{adev_part}在偏离对象队列中呈现统计富集（属统计共变与队列富集线索）。"
+            )
+            if qev and qev in ctx.evidence_catalog:
+                lines.append(f"\n[[table:{qev}]]\n")
+            if qsmp and qsmp in ctx.evidence_catalog:
+                lines.append(f"\n[[table:{qsmp}]]\n")
+
+        for pev in l3.get("pruned_background_events") or []:
+            lines.append(
+                f"- **已剪除背景噪声事件「{pev['event_type']}」**：在正常对照组与偏离组中同步高频出现，已按对照组检验作为全局背景噪声剪除。"
+            )
+
+    return "\n".join(lines)
+
+
+async def _match_metric_for_question(question: str) -> Any | None:
+    from app.data.semantic_metrics import list_metrics
+    from app.db.base import SessionLocal
+
+    q_lower = question.lower()
+    async with SessionLocal() as db:
+        metrics = await list_metrics(db, status="enabled")
+        for m in metrics:
+            names_to_check = [m.key.lower(), (m.name or "").lower(), *[str(a).lower() for a in (m.aliases or [])]]
+            if any(tok and tok in q_lower for tok in names_to_check):
+                db.expunge(m)
+                return m
+        if metrics:
+            db.expunge(metrics[0])
+            return metrics[0]
+    return None
+
+
 async def _run_deterministic_offline_agent(
     *,
     question: str,
     ctx: HarnessToolContext,
 ) -> str:
-    """无外部模型 API Key 时的确定性零幻觉执行路径：真实查库 / 调口径 -> 生成单元格引用草稿。"""
+    """无外部模型 API Key 时的确定性零幻觉执行路径：真实查库 / 调口径 / 四步漏斗归因 -> 生成单元格引用草稿。"""
     from sqlalchemy import select
 
+    from agentlab_harness.attribution import run_autonomous_attribution
     from app.data.introspect import introspect as introspect_datasource
     from app.data.semantic_metrics import compile_metric_sql, list_metrics
     from app.db.base import SessionLocal
     from app.db.models import DataSource
 
     q_lower = question.lower()
+    is_attr_intent = any(tok in q_lower for tok in _ATTRIBUTION_INTENT_TOKENS)
+    if is_attr_intent:
+        target_m = await _match_metric_for_question(question)
+        if target_m is not None:
+            m_date = re.search(r"\b(20\d{2}-\d{2}-\d{2})\b", question)
+            t_period = m_date.group(1) if m_date else None
+            tree = await run_autonomous_attribution(
+                ctx,
+                metric_key=target_m.key,
+                target_period=t_period,
+            )
+            return _render_governed_attribution_draft(tree, ctx)
     async with SessionLocal() as db:
         metrics = await list_metrics(db)
         matched_metric = None
@@ -372,6 +536,60 @@ async def run_subagent_verification(
             "tier": blind_res["report"].tier,
             "reconciliation": reconciliation,
         }
+    elif subagent_name == "investigator":
+        from agentlab_harness.attribution import run_autonomous_attribution
+
+        target_m = await _match_metric_for_question(question)
+        if target_m is None:
+            raise ValueError("当前工作区尚无已启用的语义指标，无法启动 `@investigator` 异动归因调查")
+        m_date = re.search(r"\b(20\d{2}-\d{2}-\d{2})\b", question)
+        t_period = m_date.group(1) if m_date else None
+        tree = await run_autonomous_attribution(
+            primary_ctx,
+            metric_key=target_m.key,
+            target_period=t_period,
+        )
+        _, _, is_mock = await _resolve_live_or_mock_model(primary_ctx.config)
+        if is_mock:
+            draft = _render_governed_attribution_draft(tree, primary_ctx)
+            diag_rep = diagnose_response(
+                raw_text=draft,
+                evidence_catalog=primary_ctx.evidence_catalog,
+                mode=primary_ctx.mode,
+                sql_reports=primary_ctx.sql_reports,
+                masked_columns=primary_ctx.masked_columns,
+                run_id=primary_ctx.run_id,
+                cfg=primary_ctx.config.diagnostics,
+            )
+            inv_md = diag_rep.markdown
+            inv_tier = diag_rep.tier
+        else:
+            from agentlab_harness.attribution import format_attribution_markdown
+
+            sub_res = await execute_agent_loop(
+                profile=profile,
+                user_prompt=(
+                    f"已完成指标 `{target_m.key}` 的确定性四步漏斗归因：\n\n"
+                    f"{format_attribution_markdown(tree)}\n\n"
+                    f"请据此回答用户问题：{question}"
+                ),
+                history_messages=[],
+                ctx=primary_ctx,
+                enable_subagent_delegation=False,
+            )
+            inv_md = sub_res["report"].markdown
+            inv_tier = sub_res["report"].tier
+
+        summary = {
+            "subagent": subagent_name,
+            "label": profile.label,
+            "markdown": inv_md,
+            "tier": inv_tier,
+            "attribution_alias": tree.get("alias"),
+            "attribution_artifact": tree.get("artifact"),
+            "verdict": tree.get("verdict"),
+            "tree": tree,
+        }
     else:
         # @adversary 与 @cataloger 可审阅当前会话已沉淀的证据与诊断状态
         audit_brief = json.dumps(
@@ -427,7 +645,7 @@ async def execute_agent_loop(
 
     if enable_subagent_delegation:
         class DelegateArgs(BaseModel):
-            subagent: str = Field(description="专职子 Agent 名称：blind-recompute / adversary / cataloger")
+            subagent: str = Field(description="专职子 Agent 名称：blind-recompute / adversary / cataloger / investigator")
             task: str = Field(description="交由该子 Agent 独立核查或执行的任务说明")
 
         async def _delegate_subagent(subagent: str, task: str) -> str:
@@ -442,7 +660,7 @@ async def execute_agent_loop(
             StructuredTool.from_function(
                 coroutine=_delegate_subagent,
                 name="delegate_subagent",
-                description="委派专职核查子 Agent：`blind-recompute`（双盲独立复算与 SQL 等价对账）、`adversary`（反方挑刺审稿）、`cataloger`（数据目录探查起草）。",
+                description="委派专职子 Agent：`blind-recompute`（双盲独立复算与 SQL 等价对账）、`adversary`（反方挑刺审稿）、`cataloger`（数据目录探查起草）、`investigator`（四步漏斗异动归因与跨源事件穿透）。",
                 args_schema=DelegateArgs,
             )
         )

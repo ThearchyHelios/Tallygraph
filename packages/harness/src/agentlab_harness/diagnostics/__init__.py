@@ -419,11 +419,14 @@ def diagnose_response(
 ) -> ResponseDiagnosticsReport:
     """编译证据文档并执行引用核对、裸数字拦截、分析说法核对与三档出具判定。"""
     from app.chat.direct_evidence import (
+        _demote_value_backticks,
+        _load_query_infos,
         collect_fast_allow_numbers,
         normalize_and_bind_fast_citations,
     )
     from app.core.artifact_store import load as load_artifact
     from app.engine import analysis_claims, evidence, issuance
+    from app.engine.issuance import extract_numbers
 
     dcfg = cfg or DiagnosticsConfig()
     base_read = loader or load_artifact
@@ -503,7 +506,57 @@ def diagnose_response(
         effective_allow = list(allow_numbers or []) + extra_allow
     else:
         working_text = raw_text
+        if "`" in working_text and merged_catalog:
+            qinfos_strict = _load_query_infos(merged_catalog, masked_columns=masked_columns, loader=read)
+            working_text = _demote_value_backticks(working_text, merged_catalog, qinfos_strict)
         effective_allow = list(allow_numbers or [])
+
+    # 豁免【归因树 ATn】中已查实分类枚举字面量（如事件名「双十一返场换海报」、实体编码「S_SZ_01」「WH_SZ_02」）内部嵌含的编号字面量，
+    # 仅当草稿中该数字的所有裸出现位置均严格落在此类已查实枚举名称内部时才放行原词，绝不连带放过正文独立裸数字。
+    at_verified_labels: set[str] = set()
+    for _ak, _ae in evidence_catalog.items():
+        if not isinstance(_ae, dict) or _ae.get("kind") != "attribution_tree":
+            continue
+        for _ev_name in (*(_ae.get("enriched_events") or []), *(_ae.get("pruned_background_events") or [])):
+            if isinstance(_ev_name, str) and len(_ev_name.strip()) >= 2:
+                at_verified_labels.add(_ev_name.strip())
+        _at_art_id = str(_ae.get("artifact") or "")
+        if _at_art_id:
+            try:
+                _at_doc = read(_at_art_id)
+            except Exception:  # noqa: BLE001
+                _at_doc = None
+            if isinstance(_at_doc, dict):
+                _st = _at_doc.get("stages") or {}
+                for _cid in (_st.get("l2_entities") or {}).get("anomalous_cohort") or []:
+                    if isinstance(_cid, str) and len(_cid.strip()) >= 2:
+                        at_verified_labels.add(_cid.strip())
+                for _hp in (_st.get("l3_topology_events") or {}).get("hops_traversed") or []:
+                    if isinstance(_hp, dict):
+                        for _mid in _hp.get("mapped_anomalous_entities") or []:
+                            if isinstance(_mid, str) and len(_mid.strip()) >= 2:
+                                at_verified_labels.add(_mid.strip())
+
+    if at_verified_labels:
+        stripped_for_at = re.sub(r"\[\[[^\]]+\]\]", lambda m: " " * len(m.group(0)), working_text)
+        label_spans: list[tuple[int, int]] = []
+        for lbl in at_verified_labels:
+            start_pos = 0
+            while True:
+                idx = stripped_for_at.find(lbl, start_pos)
+                if idx < 0:
+                    break
+                label_spans.append((idx, idx + len(lbl)))
+                start_pos = idx + len(lbl)
+        if label_spans:
+            toks_at = extract_numbers(stripped_for_at)
+            by_raw: dict[str, list[Any]] = {}
+            for tk in toks_at:
+                by_raw.setdefault(tk.raw, []).append(tk)
+            for raw_lit, tk_list in by_raw.items():
+                if all(any(sp_s <= tk.start and tk.end <= sp_e for sp_s, sp_e in label_spans) for tk in tk_list):
+                    if raw_lit not in effective_allow:
+                        effective_allow.append(raw_lit)
 
     doc = evidence.compose_doc(
         working_text,
@@ -570,6 +623,84 @@ def diagnose_response(
                 sql_error_gaps.append(f"{q_alias}: {diag.message}")
                 diagnostics.append(diag)
 
+    # 归因证据树（AT1..ATn）因果认识论门禁：拦截将已剪除全局背景噪声事件写为根因、以及未确认候选拓扑无警示出具
+    attribution_error_count = 0
+    if getattr(dcfg, "attribution_claims_check", True):
+        negation_cues = ("剪除", "排除", "并非", "不是", "无关", "背景噪声", "无显著差异", "对照组同样", "未见显著", "不能归因")
+        causal_cues = ("导致", "引起", "造成", "根因", "主因", "归因", "由于", "因为", "引发", "拖累", "冲击", "受制于", "原因")
+        clauses = [seg.strip() for seg in re.split(r"[。！？\n；;]+", working_text) if seg.strip()]
+
+        for at_alias, at_entry in evidence_catalog.items():
+            if not isinstance(at_entry, dict) or at_entry.get("kind") != "attribution_tree":
+                continue
+            pruned_evts = [str(x).strip() for x in (at_entry.get("pruned_background_events") or []) if str(x).strip()]
+            enriched_evts = [str(x).strip() for x in (at_entry.get("enriched_events") or []) if str(x).strip()]
+
+            for pev in pruned_evts:
+                blamed_clause = None
+                for cl in clauses:
+                    if pev not in cl:
+                        continue
+                    has_neg = any(nc in cl for nc in negation_cues)
+                    has_cause = any(cc in cl for cc in causal_cues)
+                    if has_cause and not has_neg:
+                        blamed_clause = cl
+                        break
+                if blamed_clause is not None:
+                    sev_sp: DiagnosticSeverity = "error" if strict else "warning"
+                    if sev_sp == "error":
+                        attribution_error_count += 1
+                    enr_hint = f"已通过对照组富集检验的事件为：{', '.join(enriched_evts)}" if enriched_evts else "当前无通过富集检验的事件"
+                    diagnostics.append(
+                        DiagnosticItem(
+                            code="attribution.spurious_event_claim",
+                            severity=sev_sp,
+                            source="claims",
+                            message=(
+                                f"伪归因拦截：事件「{pev}」在【归因树 {at_alias}】对照组检验中已被判定为全局背景噪声并剪除，不能将其表述为异动原因。"
+                            ),
+                            for_model=(
+                                f"严重错误：你在草稿「{blamed_clause[:80]}」中将事件「{pev}」写成了异动原因！"
+                                f"【归因树 {at_alias}】已证明「{pev}」在正常对照组中同样高频出现（无显著差异，已剪除为背景噪声）。"
+                                f"请立即删除将该事件作为原因的表述（或明确声明其已被对照组排除）；{enr_hint}。"
+                            ),
+                            target=f"{at_alias}:{pev}",
+                            detail={"attribution_alias": at_alias, "pruned_event": pev, "clause": blamed_clause},
+                        )
+                    )
+
+            if at_entry.get("used_unconfirmed_topology"):
+                unconf_list = [str(u) for u in (at_entry.get("unconfirmed_items") or [])]
+                unconf_txt = "、".join(unconf_list[:5]) or "候选拓扑关系"
+                if strict:
+                    attribution_error_count += 1
+                    diagnostics.append(
+                        DiagnosticItem(
+                            code="attribution.unconfirmed_topology_claim",
+                            severity="error",
+                            source="claims",
+                            message=f"受管模式禁止基于尚未人工确认的候选对象关系或事件绑定（{unconf_txt}）出具正式归因凭证。",
+                            for_model=(
+                                f"【归因树 {at_alias}】引用了未人工确认的候选拓扑（{unconf_txt}），受管模式下无法出具正式结论；"
+                                "请先提醒用户确认候选拓扑或仅汇报已确认层级的统计拆解事实。"
+                            ),
+                            target=at_alias,
+                            detail={"attribution_alias": at_alias, "unconfirmed_items": unconf_list},
+                        )
+                    )
+                elif not any(tok in working_text for tok in ("未确认", "待确认", "候选", "proposed")):
+                    diagnostics.append(
+                        DiagnosticItem(
+                            code="attribution.unconfirmed_topology_claim",
+                            severity="warning",
+                            source="claims",
+                            message=f"归因路径包含尚未人工确认的候选拓扑（{unconf_txt}），建议在正文中标明「未确认候选」。",
+                            for_model=f"请在正文中标明拓扑路径（{unconf_txt}）处于未确认候选状态。",
+                            target=at_alias,
+                            detail={"attribution_alias": at_alias, "unconfirmed_items": unconf_list},
+                        )
+                    )
+
     stats = dict(doc.get("stats") or {})
     uncited_count = int(stats.get("uncited_numbers") or 0)
     unresolved_count = int(stats.get("unresolved") or 0)
@@ -577,7 +708,7 @@ def diagnose_response(
 
     # 三档出具契约判定：formal / degraded / withheld
     has_data_queries = any(
-        isinstance(e, dict) and e.get("kind") in ("query", "metric", "analysis")
+        isinstance(e, dict) and e.get("kind") in ("query", "metric", "analysis", "attribution_tree")
         for e in evidence_catalog.values()
     )
     if strict and not has_data_queries and (uncited_count > 0 or len(raw_text.strip()) > 0):
@@ -598,7 +729,7 @@ def diagnose_response(
             unresolved=unresolved_Stub or None,
         )
         tier = decided if decided in ("formal", "degraded", "withheld") else "degraded"
-        if (violation_count > 0 or unknown_ent_count > 0) and tier == "formal" and strict:
+        if (violation_count > 0 or unknown_ent_count > 0 or attribution_error_count > 0) and tier == "formal" and strict:
             tier = "degraded"
 
     error_diags = [d for d in diagnostics if d.severity == "error"]
@@ -651,11 +782,18 @@ def format_repair_feedback(
         for alias, entry in evidence_catalog.items()
         if isinstance(entry, dict) and entry.get("kind") == "analysis"
     ]
+    available_at = [
+        f"`{alias}`（富集事件：{', '.join(entry.get('enriched_events') or []) or '无'}；已剪除背景噪声：{', '.join(entry.get('pruned_background_events') or []) or '无'}）"
+        for alias, entry in evidence_catalog.items()
+        if isinstance(entry, dict) and entry.get("kind") == "attribution_tree"
+    ]
     lines.append("")
     if available_q:
         lines.append("已入账可引用的查询快照：" + "；".join(available_q))
     if available_a:
         lines.append("已入账可引用的分析结论：" + "；".join(available_a))
+    if available_at:
+        lines.append("已入账的归因证据树：" + "；".join(available_at))
     lines.append(
         "修正要求：\n"
         "- 所有来自数据的业务数字必须写为单元格引用 `[[v:Q1.r0.列名]]`（或整表 `[[table:Q1]]`、分析结论 `[[a:A1]]`），严禁手写裸数字或心算新数字；\n"

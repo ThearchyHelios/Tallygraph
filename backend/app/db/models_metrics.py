@@ -51,6 +51,8 @@ class SemanticMetric(Base, TimestampMixin):
     filter_sql: Mapped[str] = mapped_column(Text, default="")
     #: 允许按维度下钻与过滤的列定义：[{key, label, column, entity_key?}]
     dimensions: Mapped[list[Any]] = mapped_column(default=list)
+    #: 指标本体关系（构成因子 factor / 跨源上游驱动 upstream_driver）：[{id, kind, target_metric_key, role, entity_key, lag_periods, status, source, reason, probe_evidence, updated_at, updated_by}]
+    links: Mapped[list[Any]] = mapped_column(default=list)
     #: 默认时间聚合粒度：day | month | hour | none
     default_time_grain: Mapped[str] = mapped_column(String(24), default="day")
     #: 状态：enabled（启用，直接参与问数预命中与查询） | draft（草稿） | disabled（停用）

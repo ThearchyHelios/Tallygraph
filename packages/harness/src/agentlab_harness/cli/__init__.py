@@ -509,6 +509,184 @@ def cmd_workflow_lint(workflow_id: str, level: str) -> None:
     asyncio.run(_go())
 
 
+@cli.group("ontology")
+def grp_ontology() -> None:
+    """查看、自动发现与人工审阅对象—关系—事件本体图谱。"""
+
+
+@grp_ontology.command("inspect")
+@click.option("--server", default=None)
+@click.option("--confirmed-only", is_flag=True, help="仅显示已确认生效的关系与事件绑定")
+def cmd_ontology_inspect(server: str | None, confirmed_only: bool) -> None:
+    """查看标准业务实体、对象间拓扑边、离散事件绑定及指标因子关系。"""
+
+    async def _go() -> None:
+        client = await _get_sdk_client(server)
+        try:
+            res = await client.inspect_ontology(include_proposed=not confirmed_only)
+            click.echo(json.dumps(res, ensure_ascii=False, indent=2))
+        finally:
+            await client.aclose()
+
+    asyncio.run(_go())
+
+
+@grp_ontology.command("discover")
+@click.option("--datasource", default=None, help="可选：限定扫描的数据源名称或 ID")
+@click.option("--note", default="", help="可选：补充扫描提示")
+@click.option("--no-llm", is_flag=True, help="仅使用确定性物理表结构与指标闭合探针")
+@click.option("--dry-run", is_flag=True, help="仅输出候选提案与探针证据，不写入运行库")
+@click.option("--server", default=None)
+def cmd_ontology_discover(
+    datasource: str | None,
+    note: str,
+    no_llm: bool,
+    dry_run: bool,
+    server: str | None,
+) -> None:
+    """自动发现候选对象拓扑关系、离散事件绑定与指标因子并执行只读 SQL 探针。"""
+
+    async def _go() -> None:
+        client = await _get_sdk_client(server)
+        try:
+            res = await client.discover_ontology(
+                datasource=datasource,
+                note=note,
+                use_llm=not no_llm,
+                dry_run=dry_run,
+            )
+            click.echo(json.dumps(res, ensure_ascii=False, indent=2))
+        finally:
+            await client.aclose()
+
+    asyncio.run(_go())
+
+
+@grp_ontology.command("review")
+@click.option("--subject", "subject_kind", type=click.Choice(["entity", "metric"]), default="entity")
+@click.option("--key", "subject_key", required=True, help="标准实体标识 key 或语义指标 key")
+@click.option(
+    "--kind",
+    "target_kind",
+    type=click.Choice(["binding", "caliber_param", "relation", "event_binding", "link"]),
+    required=True,
+)
+@click.option("--item-id", required=True, help="待审阅子项 ID")
+@click.option("--status", type=click.Choice(["confirmed", "verified", "rejected"]), required=True)
+@click.option("--reason", default="", help="审阅说明")
+@click.option("--server", default=None)
+def cmd_ontology_review(
+    subject_kind: str,
+    subject_key: str,
+    target_kind: str,
+    item_id: str,
+    status: str,
+    reason: str,
+    server: str | None,
+) -> None:
+    """确认（confirmed）或驳回（rejected）单条候选对象拓扑边、事件绑定或指标关系。"""
+
+    async def _go() -> None:
+        client = await _get_sdk_client(server)
+        try:
+            res = await client.review_ontology(
+                subject_kind=subject_kind,  # type: ignore[arg-type]
+                subject_key=subject_key,
+                target_kind=target_kind,  # type: ignore[arg-type]
+                item_id=item_id,
+                status=status,  # type: ignore[arg-type]
+                reason=reason,
+            )
+            click.echo(json.dumps(res, ensure_ascii=False, indent=2))
+        finally:
+            await client.aclose()
+
+    asyncio.run(_go())
+
+
+@cli.command("attribute")
+@click.argument("metric_key")
+@click.option("--target", "target_period", default=None, help="目标异动期次（如 2026-11-12）；留空取最新期")
+@click.option("--base", "base_period", default=None, help="对比基期（如 2026-11-11）；留空取前一期")
+@click.option("--hops", "max_object_hops", default=2, show_default=True, type=int, help="最大对象关系穿透跳数")
+@click.option("--force-drill", is_flag=True, help="即使 L0 判定为常规波动也强制执行下钻")
+@click.option("-m", "--mode", type=click.Choice(["explore", "governed", "architect"]), default="governed", show_default=True)
+@click.option("-s", "--session", "session_id", default=None, help="在指定会话上执行归因")
+@click.option("--solidify", "solidify_name", default=None, help="归因完成后固化为指定名称的受管 DAG 工作流")
+@click.option("--bundle", "bundle_path", default=None, help="导出自包含离线可验证 HTML 报告")
+@click.option("--proof", "proof_path", default=None, help="导出密码学 JSON 证据包")
+@click.option("--json", "as_json", is_flag=True, help="以结构化 JSON 输出完整归因证据树 ATn 与封存元数据")
+@click.option("--server", default=None)
+def cmd_attribute(
+    metric_key: str,
+    target_period: str | None,
+    base_period: str | None,
+    max_object_hops: int,
+    force_drill: bool,
+    mode: str,
+    session_id: str | None,
+    solidify_name: str | None,
+    bundle_path: str | None,
+    proof_path: str | None,
+    as_json: bool,
+    server: str | None,
+) -> None:
+    """对指定受管语义指标执行四步漏斗自主异动归因与跨源多跳事件富集穿透。"""
+
+    async def _go() -> None:
+        client = await _get_sdk_client(server)
+        try:
+            sid = session_id
+            if not sid:
+                created = await client.create_session(title=f"异动归因 · {metric_key}", mode=mode)  # type: ignore[arg-type]
+                sid = created["id"]
+            turn = await client.attribute(
+                sid,
+                metric_key,
+                target_period=target_period,
+                base_period=base_period,
+                max_object_hops=max_object_hops,
+                force_drill=force_drill,
+                mode=mode,  # type: ignore[arg-type]
+            )
+            solidified = None
+            if solidify_name:
+                solidified = await client.solidify(sid, name=solidify_name)
+            if bundle_path:
+                html_str = await client.export_bundle_html(sid)
+                Path(bundle_path).resolve().write_text(html_str, encoding="utf-8")
+            if proof_path:
+                proof_obj = await client.export_proof_json(sid)
+                Path(proof_path).resolve().write_text(
+                    json.dumps(proof_obj, ensure_ascii=False, indent=2) + "\n",
+                    encoding="utf-8",
+                )
+            if as_json:
+                click.echo(
+                    json.dumps(
+                        {
+                            "session_id": sid,
+                            "turn": turn,
+                            "solidified_workflow": solidified,
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+            else:
+                seal = turn.get("seal") or {}
+                tree = turn.get("attribution_tree") or {}
+                click.echo(
+                    f"[session={sid} | mode={turn.get('mode')} | tier={turn.get('tier')} | "
+                    f"verdict={tree.get('verdict')} | manifest={str(seal.get('manifest_hash') or '-')[:16]}]"
+                )
+                click.echo(turn.get("answer") or "")
+        finally:
+            await client.aclose()
+
+    asyncio.run(_go())
+
+
 @cli.command("verify")
 @click.argument("target_id")
 def cmd_verify(target_id: str) -> None:
