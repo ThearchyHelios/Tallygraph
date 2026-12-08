@@ -270,24 +270,36 @@ async def diagnose_sql(
     zero_cols: list[str] = []
     if dcfg.coverage_probe and columns and rows:
         try:
-            z = coverage.zero_columns(columns, rows)
+            payload_for_cov = {"columns": list(columns), "rows": list(rows)}
+            z = coverage.zero_columns(payload_for_cov)
             zero_cols = [str(c) for c in z]
             if zero_cols:
+                gaps_info: list[dict[str, Any]] = []
+                try:
+                    gaps_info = await coverage.result_gaps(source, sql, payload_for_cov, budget=3.0)
+                except Exception:  # noqa: BLE001
+                    gaps_info = []
+                gap_hint = ""
+                if gaps_info:
+                    first_gap = gaps_info[0]
+                    actual_range = first_gap.get("range") or first_gap.get("table_range")
+                    if actual_range:
+                        gap_hint = f"（底表实际日期范围：{actual_range}）"
                 items.append(
                     DiagnosticItem(
                         code="coverage.all_zero_columns",
                         severity="warning",
                         source="coverage",
                         message=(
-                            f"查询 {alias} 中列 {', '.join(zero_cols)} 全部为 0 或空值，"
+                            f"查询 {alias} 中列 {', '.join(zero_cols)} 全部为 0 或空值{gap_hint}，"
                             "请核实该时间区间在底表中是否确实有入库记录（切勿把区间无数据误写为业务 0 值或环比 0%）。"
                         ),
                         for_model=(
-                            f"查询 {alias} 的列 {', '.join(zero_cols)} 全为 0/空；"
+                            f"查询 {alias} 的列 {', '.join(zero_cols)} 全为 0/空{gap_hint}；"
                             "请检查表的最小/最大业务日期覆盖范围，若区间无数据须如实说明，不得写为 0。"
                         ),
                         target=alias,
-                        detail={"zero_columns": zero_cols},
+                        detail={"zero_columns": zero_cols, "gaps": gaps_info},
                     )
                 )
         except Exception:  # noqa: BLE001
@@ -356,17 +368,58 @@ def diagnose_response(
     read = loader or load_artifact
     strict = mode == "governed"
 
+    # 使用平台标准 `evidence.build_catalog` 补齐分析结论对象（A1.result）与表结构实体索引（t:* / c:*），
+    # 从而激活 `[[a:A1]]` 渲染与反引号编造表名/列名核验（unknown_entity）
+    ledger_items: list[dict[str, Any]] = []
+    seen_schemas: set[str] = set()
+    for alias_key, raw_entry in evidence_catalog.items():
+        if not isinstance(raw_entry, dict):
+            continue
+        ekind = raw_entry.get("kind")
+        if ekind == "query":
+            s_art = str(raw_entry.get("schema_artifact") or "")
+            if s_art and s_art not in seen_schemas:
+                seen_schemas.add(s_art)
+                s_entry = evidence.schema_ledger_entry(s_art, node_id="agent1", exec_no=len(seen_schemas), loader=read)
+                if s_entry is not None:
+                    ledger_items.append(s_entry)
+            q_tables = raw_entry.get("tables")
+            if not isinstance(q_tables, list):
+                q_tables = evidence.sql_tables(str(raw_entry.get("sql") or ""))
+            ledger_items.append(
+                {
+                    **raw_entry,
+                    "kind": "query",
+                    "node_id": raw_entry.get("node_id") or "agent1",
+                    "exec": raw_entry.get("exec") or 1,
+                    "rows": raw_entry.get("rows") if isinstance(raw_entry.get("rows"), int) else int(raw_entry.get("row_count") or 0),
+                    "tables": q_tables,
+                }
+            )
+        elif ekind == "analysis":
+            ledger_items.append(
+                {
+                    **raw_entry,
+                    "kind": "analysis",
+                    "node_id": raw_entry.get("node_id") or "agent1",
+                    "exec": raw_entry.get("exec") or 1,
+                }
+            )
+
+    built_catalog = evidence.build_catalog(nodes={}, ledger=ledger_items, loader=read) if ledger_items else {}
+    merged_catalog: dict[str, dict[str, Any]] = {**evidence_catalog, **built_catalog}
+
     # explore 模式下允许无歧义裸数字自动升级为 [[v:Qn.rR.col]]；
     # governed 模式下要求模型显式写引用标记（仅修正语法小瑕疵，不掩盖未引用裸数字，确保契约严肃性）
-    if not strict and evidence_catalog:
+    if not strict and merged_catalog:
         working_text = normalize_and_bind_fast_citations(
             raw_text,
-            evidence_catalog,
+            merged_catalog,
             masked_columns=masked_columns,
             loader=read,
         )
         effective_allow = list(allow_numbers or []) + list(
-            collect_fast_allow_numbers(working_text, evidence_catalog, loader=read)
+            collect_fast_allow_numbers(working_text, merged_catalog, loader=read)
         )
     else:
         working_text = raw_text
@@ -374,7 +427,7 @@ def diagnose_response(
 
     doc = evidence.compose_doc(
         working_text,
-        evidence_catalog,
+        merged_catalog,
         node_id="harness_responder",
         run_id=run_id,
         allow_numbers=effective_allow,
@@ -401,6 +454,28 @@ def diagnose_response(
                 for_model=str(v.get("for_model") or v.get("message") or v_code),
                 target=str(v.get("ref") or v.get("text") or ""),
                 detail=dict(v),
+            )
+        )
+
+    # 检测反引号中编造的可疑物理表名或字段名（unknown_entities）
+    unknown_ent_count = int((doc.get("stats") or {}).get("unknown_entities") or 0)
+    if unknown_ent_count > 0:
+        bad_names: list[str] = []
+        for blk in doc.get("blocks") or []:
+            for unit in (blk.get("units") or []) if isinstance(blk, dict) else []:
+                for seg in (unit.get("segments") or []) if isinstance(unit, dict) else []:
+                    if isinstance(seg, dict) and seg.get("status") == "unknown_entity":
+                        bad_names.append(str(seg.get("raw") or seg.get("text") or ""))
+        names_txt = "、".join(dict.fromkeys(n for n in bad_names if n)) or f"{unknown_ent_count} 处标识符"
+        diagnostics.append(
+            DiagnosticItem(
+                code="evidence.unknown_entity",
+                severity="error" if strict else "warning",
+                source="evidence",
+                message=f"正文中引用的反引号表名或字段名在冻结的表结构中不存在：{names_txt}",
+                for_model=f"反引号中的标识符 {names_txt} 在当前数据源表结构中不存在（可能是编造的名字），请核对 `datasource_schema` 后改用真实表名/列名。",
+                target=names_txt,
+                detail={"unknown_entities": bad_names, "count": unknown_ent_count},
             )
         )
 
@@ -443,7 +518,7 @@ def diagnose_response(
             unresolved=unresolved_Stub or None,
         )
         tier = decided if decided in ("formal", "degraded", "withheld") else "degraded"
-        if violation_count > 0 and tier == "formal" and strict:
+        if (violation_count > 0 or unknown_ent_count > 0) and tier == "formal" and strict:
             tier = "degraded"
 
     error_diags = [d for d in diagnostics if d.severity == "error"]
