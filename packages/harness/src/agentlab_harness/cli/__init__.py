@@ -491,7 +491,7 @@ def cmd_workflow_lint(workflow_id: str, level: str) -> None:
                     "workflow_id": wf.id,
                     "name": wf.name,
                     "level": level,
-                    "valid": res.valid,
+                    "valid": res.ok,
                     "issues": [
                         {
                             "level": getattr(i, "level", "error"),

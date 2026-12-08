@@ -54,11 +54,10 @@ class HarnessToolContext:
 
     def __post_init__(self) -> None:
         if self.analysis_scope is None:
-            from app.analysis.contract import InputSnapshot
             from app.core.artifact_store import load as load_artifact
-            from app.tools.analysis import AnalysisScope
+            from app.tools.analysis import AnalysisScope, input_snapshot
 
-            scope = AnalysisScope(node_id="harness_agent")
+            scope = AnalysisScope(node_id="agent1")
             # 将跨轮已有的 Q1..Qn 快照预热进 AnalysisScope，支持多轮追问下钻分析
             for alias, entry in self.evidence_catalog.items():
                 if isinstance(entry, dict) and entry.get("kind") == "query":
@@ -68,13 +67,12 @@ class HarnessToolContext:
                         try:
                             scope.add_query(
                                 alias,
-                                InputSnapshot(
+                                input_snapshot(
+                                    snap_data,
+                                    ref=alias,
                                     artifact=art_id,
-                                    source=str(entry.get("source") or ""),
-                                    sql=str(entry.get("sql") or ""),
-                                    columns=list(snap_data.get("columns") or []),
-                                    rows=list(snap_data.get("rows") or []),
-                                    truncated=bool(snap_data.get("truncated", False)),
+                                    node_id="agent1",
+                                    masked=snap_data.get("masked_columns") or (),
                                 ),
                             )
                         except Exception:  # noqa: BLE001
@@ -137,9 +135,9 @@ class CatalogProposeFactArgs(BaseModel):
     valid_filter: str | None = Field(default=None, description="有效记录过滤 SQL 条件（如 status != 'cancelled'）")
     column: str | None = Field(default=None, description="可选：要补充目录说明的列名")
     column_meaning: str | None = Field(default=None, description="列业务含义")
-    measure_type: Literal["additive", "stock", "ratio", "non_additive"] | None = Field(
+    measure_type: Literal["flow", "additive", "stock", "ratio", "identifier", "non_additive"] | None = Field(
         default=None,
-        description="度量可加性分类：additive(可加) / stock(存量不可跨期相加) / ratio(比率不可直接相加平均) / non_additive",
+        description="度量可加性分类：flow/additive(流量可加) / stock(存量不可跨期相加) / ratio(比率不可直接相加平均) / identifier",
     )
     confirm: bool = Field(default=False, description="是否直接标记为人工已确认（需要 catalog_confirm 权限）；默认 false 记为推断提议")
     reason: str = Field(default="", description="提出该目录事实的依据说明")
@@ -237,12 +235,13 @@ async def execute_and_record_query(
     direct_metric_key: str | None = None,
 ) -> tuple[str, dict[str, Any], SqlDiagnosticsReport]:
     """执行只读守卫查询、脱敏遮罩列、落盘 SHA-256 快照、登记证据台账 `Qn` 并运行认知 LSP 诊断。"""
-    from app.analysis.contract import InputSnapshot
     from app.core.artifact_store import put_json
     from app.data.catalog import read_catalog
     from app.data.engine import masked_columns as get_masked_columns, run_query
     from app.data.guard import check as guard_check
     from app.db.base import SessionLocal
+    from app.engine.evidence import sql_tables
+    from app.tools.analysis import input_snapshot
 
     effect = classify_sql_effect(sql)
     perm_cat = "datasource_write" if effect == "write" else "datasource_read"
@@ -285,12 +284,19 @@ async def execute_and_record_query(
         else:
             clean_rows = [list(row) for row in qres.rows]
 
-        # 冻结当时的表结构与目录快照
+        # 冻结当时的表结构与目录快照（顶层包含 `tables` 以激活 `evidence.schema_entry_fields` 实体防编造核验）
         cat_entries = await read_catalog(db, ds.id)
+        raw_schema = ds.schema_cache if isinstance(ds.schema_cache, dict) else {}
+        if not raw_schema.get("tables"):
+            from app.data.introspect import introspect as introspect_datasource
+
+            raw_schema = await introspect_datasource(ds)
+            ds.schema_cache = raw_schema
+            await db.commit()
         schema_snap_payload = {
+            **raw_schema,
             "source": ds.name,
             "kind": ds.kind,
-            "schema_cache": ds.schema_cache or {},
             "catalog_versions": {t: e.version for t, e in cat_entries.items()},
             "masked_columns": mask_cols,
         }
@@ -339,11 +345,15 @@ async def execute_and_record_query(
     ledger_entry = {
         "kind": "query",
         "alias": alias,
+        "node_id": "agent1",
+        "exec": len(ctx.evidence_catalog) + 1,
         "artifact": art_id,
         "schema_artifact": schema_art_id,
+        "tables": sql_tables(qres.sql or sql),
         "source": ds.name,
         "sql": qres.sql or sql,
         "columns": list(qres.columns),
+        "rows": len(clean_rows),
         "row_count": qres.row_count,
         "truncated": qres.truncated,
         "elapsed_ms": qres.elapsed_ms,
@@ -357,13 +367,12 @@ async def execute_and_record_query(
         try:
             ctx.analysis_scope.add_query(
                 alias,
-                InputSnapshot(
+                input_snapshot(
+                    snap_payload,
+                    ref=alias,
                     artifact=art_id,
-                    source=ds.name,
-                    sql=qres.sql or sql,
-                    columns=list(qres.columns),
-                    rows=clean_rows,
-                    truncated=qres.truncated,
+                    node_id="agent1",
+                    masked=mask_cols,
                 ),
             )
         except Exception:  # noqa: BLE001
@@ -461,9 +470,10 @@ async def solidify_session_to_workflow(
             metric_defs.append(
                 {
                     "id": m_id,
+                    "name": f"{alias}.{c}",
                     "label": f"{alias}.{c}",
                     "expression": f"cell(nodes.{q_node_id}, 0, '{c}')",
-                    "precision": 2,
+                    "decimals": 2,
                 }
             )
 
@@ -476,8 +486,8 @@ async def solidify_session_to_workflow(
             "data": {
                 "label": "受控口径卡",
                 "config": {
-                    "caliber_name": name,
-                    "caliber_version": 1,
+                    "caliber": name,
+                    "caliber_version": "1",
                     "metrics": metric_defs,
                 },
             },
@@ -486,54 +496,85 @@ async def solidify_session_to_workflow(
     for q_nid in query_node_ids:
         edges.append({"id": f"e_{q_nid}_cal", "source": q_nid, "target": caliber_node_id})
 
-    default_tpl_lines = [f"# {name} 出具报告", ""]
-    for m_def in metric_defs[:8]:
-        default_tpl_lines.append(f"- **{m_def['label']}**：[[m:{m_def['id']}]]")
-    prompt_body = report_template or (
-        "请严格使用下方受控口径指标标记撰写简明报告，严禁编写任何裸数字：\n\n" + "\n".join(default_tpl_lines)
-    )
-
-    nodes.extend(
-        [
-            {
-                "id": "report_writer",
-                "type": "report",
-                "position": {"x": 860, "y": 180},
-                "data": {
-                    "label": "引用填值报告",
-                    "config": {
-                        "prompt": prompt_body,
-                        "on_violation": "fail",
-                        "max_repairs": 1,
-                    },
-                },
-            },
-            {
-                "id": "formal_output",
-                "type": "output",
-                "position": {"x": 1120, "y": 180},
-                "data": {
-                    "label": "三档契约出具",
-                    "config": {
-                        "format": "markdown",
-                        "template": "{{ nodes.report_writer }}",
-                        "issuance_contract": {
-                            "enabled": True,
-                            "metrics_from": [caliber_node_id],
-                            "report_from": "report_writer",
-                            "required_metrics": [m["id"] for m in metric_defs[:3]],
+    req_metric_ids = [m["id"] for m in metric_defs[:3]]
+    if report_template:
+        nodes.extend(
+            [
+                {
+                    "id": "report_writer",
+                    "type": "report",
+                    "position": {"x": 860, "y": 180},
+                    "data": {
+                        "label": "引用填值报告",
+                        "config": {
+                            "prompt": report_template,
+                            "numbers": "strict",
+                            "on_violation": "fail",
+                            "claims": "require_citation",
+                            "analysis_claims": "strict",
+                            "max_repairs": 1,
                         },
                     },
                 },
-            },
+                {
+                    "id": "formal_output",
+                    "type": "output",
+                    "position": {"x": 1120, "y": 180},
+                    "data": {
+                        "label": "三档契约出具",
+                        "config": {
+                            "fields": [
+                                {
+                                    "name": "report",
+                                    "label": "正式报告",
+                                    "value": "{{ nodes.report_writer.markdown }}",
+                                }
+                            ],
+                            "contract": {
+                                "strict": True,
+                                "metrics_from": [caliber_node_id],
+                                "report_from": "report_writer",
+                                "required": req_metric_ids,
+                            },
+                        },
+                    },
+                },
+            ]
+        )
+        edges.extend(
+            [
+                {"id": "e_cal_rep", "source": caliber_node_id, "target": "report_writer"},
+                {"id": "e_rep_out", "source": "report_writer", "target": "formal_output"},
+            ]
+        )
+    else:
+        output_fields = [
+            {
+                "name": m["id"],
+                "label": m["name"],
+                "value": f"{{{{ nodes.{caliber_node_id}.metrics.{m['id']}.value }}}}",
+            }
+            for m in metric_defs[:6]
         ]
-    )
-    edges.extend(
-        [
-            {"id": "e_cal_rep", "source": caliber_node_id, "target": "report_writer"},
-            {"id": "e_rep_out", "source": "report_writer", "target": "formal_output"},
-        ]
-    )
+        nodes.append(
+            {
+                "id": "formal_output",
+                "type": "output",
+                "position": {"x": 900, "y": 180},
+                "data": {
+                    "label": "三档契约出具",
+                    "config": {
+                        "fields": output_fields,
+                        "contract": {
+                            "strict": True,
+                            "metrics_from": [caliber_node_id],
+                            "required": req_metric_ids,
+                        },
+                    },
+                },
+            }
+        )
+        edges.append({"id": "e_cal_out", "source": caliber_node_id, "target": "formal_output"})
 
     graph: dict[str, Any] = {"nodes": nodes, "edges": edges}
     g_hash = graph_hash(graph)
@@ -558,8 +599,8 @@ async def solidify_session_to_workflow(
             src_names = {str(e.get("source") or "") for _, e in queries if e.get("source")}
             checkers = await sqlcheck.load_checkers_by_name(db, src_names) if src_names else {}
             providers = await list_providers(db)
-            vres = governance.lint_for_publish(spec, level="published", checkers=checkers, providers=providers)
-            lint_ok = bool(getattr(vres, "valid", True))
+            vres = governance.lint_for_publish(spec, level="governed", checkers=checkers, providers=providers)
+            lint_ok = bool(vres.ok)
             for issue in getattr(vres, "issues", []) or []:
                 lint_issues.append(
                     {
@@ -783,16 +824,17 @@ async def build_harness_tools(ctx: HarnessToolContext) -> list[BaseTool]:
             if grain:
                 notes["grain"] = _item(grain)
             if business_date:
-                notes["business_date"] = _item(business_date)
+                notes["business_date"] = _item({"column": business_date})
             if valid_filter:
                 notes["valid_filter"] = _item(valid_filter)
             if column and (column_meaning or measure_type):
                 cols_dict = dict(notes.get("columns") or {})
                 c_note = dict(cols_dict.get(column) or {})
                 if column_meaning:
-                    c_note["meaning"] = _item(column_meaning)
+                    c_note["label"] = _item(column_meaning)
                 if measure_type:
-                    c_note["measure_type"] = _item(measure_type)
+                    canonical_measure = "flow" if measure_type == "additive" else measure_type
+                    c_note["measure"] = _item(canonical_measure)
                 cols_dict[column] = c_note
                 notes["columns"] = cols_dict
 
@@ -982,11 +1024,13 @@ async def build_harness_tools(ctx: HarnessToolContext) -> list[BaseTool]:
                 interactive_wait=ctx.interactive_permissions,
             )
             async with SessionLocal() as db:
-                promoted = await promote_metric_to_caliber(db, metric_key)
+                m_row = await get_metric(db, metric_key)
+                promoted = await promote_metric_to_caliber(db, m_row)
+                draft_info = promoted["caliber_draft"]
                 wf = Workflow(
-                    name=f"受管口径 · {promoted.get('metric_name') or metric_key}",
+                    name=f"受管口径 · {draft_info.get('title') or metric_key}",
                     description=f"由语义指标 `{metric_key}` 晋升生成的标准四节点口径工作流",
-                    graph=promoted["workflow_draft"]["graph"],
+                    graph=draft_info["graph_draft"],
                     tags=["caliber", "harness"],
                 )
                 db.add(wf)
@@ -1050,7 +1094,7 @@ async def build_harness_tools(ctx: HarnessToolContext) -> list[BaseTool]:
             res = governance.lint_for_publish(spec, level=level, checkers=checkers, providers=providers)
 
         lines = [f"# 工作流 `{wf.name}` 发布与证据门禁检查（目标等级：`{level}`）"]
-        lines.append(f"结论：{'通过' if res.valid else '未通过'}")
+        lines.append(f"结论：{'通过' if res.ok else '未通过'}")
         for issue in getattr(res, "issues", []) or []:
             lines.append(f"- [{getattr(issue, 'level', 'error')}] 节点 `{getattr(issue, 'node_id', '-')}`：{getattr(issue, 'message', issue)}")
         return "\n".join(lines)
@@ -1190,43 +1234,53 @@ async def build_harness_tools(ctx: HarnessToolContext) -> list[BaseTool]:
 
 
 def _wrap_analysis_tool(tool: BaseTool, ctx: HarnessToolContext, loader: Any) -> BaseTool:
-    """包装内置分析工具：每次产出 `A1..An` 时自动同步到会话 `evidence_catalog` 并广播事件。"""
+    """包装内置分析工具：解析返回的 `analysis_artifact + result`，登记 `A1..An` 至 `AnalysisScope` 与 `evidence_catalog` 并返回标准 `【分析 An】` 摘要。"""
+    from app.analysis import contract
+    from app.tools.analysis import reply_text
+
     orig_coro = tool.coroutine
+    _ = loader
 
     async def _wrapped(**kwargs: Any) -> Any:
-        before_keys = set(ctx.analysis_scope.results.keys()) if ctx.analysis_scope else set()
         if orig_coro is not None:
             out = await orig_coro(**kwargs)
         else:
             out = await tool.ainvoke(kwargs)
-        if ctx.analysis_scope is not None:
-            for a_alias, a_res in ctx.analysis_scope.results.items():
-                if a_alias in before_keys:
-                    continue
-                art_id = ctx.analysis_scope.artifacts.get(a_alias, "")
-                stored = loader(art_id) if art_id else None
-                verdict = ""
-                op_name = ""
-                if isinstance(stored, dict):
-                    verdict = str((stored.get("verdict") or {}).get("phrase") or stored.get("headline") or "")
-                    op_name = str(stored.get("op") or "")
-                else:
-                    op_name = str(getattr(a_res, "op", "") or "")
-                entry = {
-                    "kind": "analysis",
-                    "alias": a_alias,
-                    "artifact": art_id,
-                    "op": op_name,
-                    "verdict": verdict,
-                }
-                ctx.evidence_catalog[a_alias] = entry
-                ctx.bus.publish(
-                    "evidence.recorded",
-                    session_id=ctx.session_id,
-                    turn_id=ctx.turn_id,
-                    run_id=ctx.run_id,
-                    data={"alias": a_alias, "entry": entry},
-                )
+
+        parsed: Any = out
+        if isinstance(out, str) and out.lstrip().startswith("{"):
+            try:
+                parsed = json.loads(out)
+            except Exception:  # noqa: BLE001
+                parsed = out
+
+        if isinstance(parsed, dict) and parsed.get("analysis_artifact") and isinstance(parsed.get("result"), dict):
+            art_id = str(parsed["analysis_artifact"])
+            res_dict = parsed["result"]
+            if ctx.analysis_scope is not None:
+                a_alias = ctx.analysis_scope.add_result(res_dict, art_id)
+            else:
+                a_alias = "A1"
+            base_entry = contract.ledger_entry(
+                res_dict,
+                node_id="agent1",
+                exec_no=len(ctx.evidence_catalog) + 1,
+                artifact=art_id,
+            )
+            entry = {
+                **base_entry,
+                "alias": a_alias,
+                "phrase": res_dict.get("phrase") or "",
+            }
+            ctx.evidence_catalog[a_alias] = entry
+            ctx.bus.publish(
+                "evidence.recorded",
+                session_id=ctx.session_id,
+                turn_id=ctx.turn_id,
+                run_id=ctx.run_id,
+                data={"alias": a_alias, "entry": entry},
+            )
+            return reply_text(a_alias, res_dict)
         return out
 
     return StructuredTool(
