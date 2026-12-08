@@ -148,7 +148,7 @@ def _set_sqlite_pragma(dbapi_conn, _record):  # pragma: no cover - 驱动回调
     cur.execute("PRAGMA synchronous=NORMAL")
     cur.execute("PRAGMA journal_size_limit=67108864")
     cur.execute("PRAGMA foreign_keys=ON")
-    cur.execute("PRAGMA busy_timeout=5000")
+    cur.execute("PRAGMA busy_timeout=30000")
     cur.close()
 
 
@@ -236,7 +236,14 @@ def make_engine(url: str | None = None, *, application_name: str = APPLICATION_N
         # 清空的那一行），已经关掉的连接会留在池里，下一个取到它的人拿到的是
         # "no active connection"。探活失败会被当成断开，换一条新的——SQLite 本地一次
         # SELECT 1 的代价，换池子不被污染。
-        made = create_async_engine(url, echo=False, future=True, pool_pre_ping=True)
+        sqlite_pool_kw: dict[str, Any] = {}
+        if ":memory:" not in url:
+            sqlite_pool_kw = {
+                "pool_size": max(settings.db_pool_size, 32),
+                "max_overflow": max(settings.db_max_overflow, 128),
+                "pool_timeout": max(settings.db_pool_timeout, 60),
+            }
+        made = create_async_engine(url, echo=False, future=True, pool_pre_ping=True, **sqlite_pool_kw)
         event.listen(made.sync_engine, "connect", _set_sqlite_pragma)
         return made
     from app.db import postgres

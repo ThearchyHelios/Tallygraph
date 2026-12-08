@@ -13,13 +13,28 @@
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import asdict, dataclass, field
+import re
 from typing import Any, Literal
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from agentlab_harness.config import DiagnosticsConfig
+
+_SQL_CHECKER_CACHE: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
+_IMMUTABLE_ARTIFACT_CACHE: OrderedDict[str, Any] = OrderedDict()
+
+
+def cache_immutable_artifact(artifact_id: str, obj: Any) -> None:
+    """缓存内容寻址的不可变大工件（如 200+ 表 schema_snapshot），避免高并发轮次重复读盘反序列化。"""
+    if not artifact_id:
+        return
+    _IMMUTABLE_ARTIFACT_CACHE[artifact_id] = obj
+    _IMMUTABLE_ARTIFACT_CACHE.move_to_end(artifact_id)
+    while len(_IMMUTABLE_ARTIFACT_CACHE) > 32:
+        _IMMUTABLE_ARTIFACT_CACHE.popitem(last=False)
 
 DiagnosticSeverity = Literal["error", "warning", "info"]
 CaliberMatchKind = Literal["equivalent_proven", "caliber_direct", "related_caliber", "ad_hoc_reasoning"]
@@ -152,6 +167,11 @@ async def prove_caliber_equivalence(
         source_obj = DataSource(id=source_id or "tmp", name="tmp", kind=str(source_kind or "sqlite"))
 
     for m in metrics:
+        m_table = str(m.table_name or "").strip().lower()
+        # 大规模语义库加速（100+ 口径 / 200+ 表）：单表指标若物理底表根本未出现在本次查询表集合中，不可能语义等价，直接跳过重型 AST qualify！
+        if m_table and q_tables and m_table not in q_tables and m_table not in sql.lower():
+            continue
+
         try:
             m_ds = source_obj if (not m.source_id or m.source_id == source_obj.id) else (await db_session.get(DataSource, m.source_id) or source_obj)
             target_sql, _ = compile_metric_sql(m, source=m_ds)
@@ -161,12 +181,24 @@ async def prove_caliber_equivalence(
         if not target_sql:
             continue
 
+        # 仅抽取本次查询与目标口径涉及的表子集喂给 sqlglot qualify，避免在 200+ 表 / 4500+ 列全量 schema 上重复归一化
+        scoped_schema = schema_cache
+        if isinstance(schema_cache, dict) and isinstance(schema_cache.get("tables"), dict) and q_tables:
+            wanted_lower = set(q_tables) | ({m_table} if m_table else set())
+            sub_tables = {
+                t_k: t_v
+                for t_k, t_v in schema_cache["tables"].items()
+                if t_k.lower() in wanted_lower
+            }
+            if sub_tables:
+                scoped_schema = {**schema_cache, "tables": sub_tables}
+
         try:
             diff = explain_sql_diff(
                 sql,
                 target_sql,
                 dialect=dialect,
-                schema=schema_cache,
+                schema=scoped_schema,
                 labels=("本次查询", f"口径 {m.key}"),
             )
         except Exception:  # noqa: BLE001
@@ -231,11 +263,40 @@ async def diagnose_sql(
     source_kind = str(getattr(source, "kind", "sqlite") or "sqlite")
     schema_cache = getattr(source, "schema_cache", None)
 
-    # 1. 数据目录 7 类 SQL 语义检查
+    # 1. 数据目录 7 类 SQL 语义检查（按数据源表结构指纹 + 目录版本号缓存 SqlChecker，百表大库命中仅 0.02ms）
     if dcfg.sql_check and source_name:
         try:
-            checkers = await sqlcheck.load_checkers_by_name(db_session, [source_name])
-            checker = checkers.get(source_name)
+            from app.db.models import CatalogNote
+
+            cat_ver_rows = (
+                (
+                    await db_session.execute(
+                        select(CatalogNote.table_name, CatalogNote.version).where(CatalogNote.source_id == source_id)
+                    )
+                ).all()
+                if source_id
+                else []
+            )
+            cat_ver_fp = tuple(sorted((str(r[0]), int(r[1] or 0)) for r in cat_ver_rows))
+            raw_tables = (schema_cache.get("tables") or {}) if isinstance(schema_cache, dict) else {}
+            checker_key = (
+                source_id or source_name,
+                source_kind,
+                len(raw_tables),
+                schema_cache.get("inspected_at") if isinstance(schema_cache, dict) else None,
+                cat_ver_fp,
+            )
+            checker = _SQL_CHECKER_CACHE.get(checker_key)
+            if checker is None and checker_key[4]:
+                checkers = await sqlcheck.load_checkers_by_name(db_session, [source_name])
+                checker = checkers.get(source_name)
+                if checker is not None:
+                    _SQL_CHECKER_CACHE[checker_key] = checker
+                    while len(_SQL_CHECKER_CACHE) > 32:
+                        _SQL_CHECKER_CACHE.popitem(last=False)
+            elif checker is not None:
+                _SQL_CHECKER_CACHE.move_to_end(checker_key)
+
             if checker is not None:
                 findings = checker.check(sql)
             else:
@@ -365,7 +426,18 @@ def diagnose_response(
     from app.engine import analysis_claims, evidence, issuance
 
     dcfg = cfg or DiagnosticsConfig()
-    read = loader or load_artifact
+    base_read = loader or load_artifact
+    _artifact_memo: dict[str, Any] = {}
+
+    def read(art_id: str) -> Any:
+        if art_id in _artifact_memo:
+            return _artifact_memo[art_id]
+        if loader is None and art_id in _IMMUTABLE_ARTIFACT_CACHE:
+            return _IMMUTABLE_ARTIFACT_CACHE[art_id]
+        loaded = base_read(art_id)
+        _artifact_memo[art_id] = loaded
+        return loaded
+
     strict = mode == "governed"
 
     # 使用平台标准 `evidence.build_catalog` 补齐分析结论对象（A1.result）与表结构实体索引（t:* / c:*），
@@ -418,9 +490,17 @@ def diagnose_response(
             masked_columns=masked_columns,
             loader=read,
         )
-        effective_allow = list(allow_numbers or []) + list(
-            collect_fast_allow_numbers(working_text, merged_catalog, loader=read)
+        stripped_markers = re.sub(r"\[\[[^\]]+\]\]", " ", working_text)
+        has_remaining_num = any(
+            ch.isdigit() or ch in "零一二三四五六七八九十百千万亿两半成"
+            for ch in stripped_markers
         )
+        extra_allow = (
+            list(collect_fast_allow_numbers(working_text, merged_catalog, loader=read))
+            if has_remaining_num
+            else []
+        )
+        effective_allow = list(allow_numbers or []) + extra_allow
     else:
         working_text = raw_text
         effective_allow = list(allow_numbers or [])

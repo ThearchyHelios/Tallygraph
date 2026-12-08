@@ -9,6 +9,8 @@
 """
 from __future__ import annotations
 
+import asyncio
+from collections import OrderedDict
 from dataclasses import dataclass, field
 import json
 from typing import Any, Literal
@@ -21,6 +23,7 @@ from agentlab_harness.bus import HarnessBus, harness_bus
 from agentlab_harness.config import HarnessConfig
 from agentlab_harness.diagnostics import (
     SqlDiagnosticsReport,
+    cache_immutable_artifact,
     diagnose_sql,
     prove_caliber_equivalence,
 )
@@ -29,6 +32,9 @@ from agentlab_harness.permission import (
     classify_sql_effect,
     permission_broker,
 )
+
+_SCHEMA_SERIALIZED_CACHE: OrderedDict[tuple[Any, ...], tuple[str, str]] = OrderedDict()
+_RUN_SCHEMA_LINKED: OrderedDict[tuple[str, str], bool] = OrderedDict()
 
 MASKED_PLACEHOLDER = "已遮罩"
 
@@ -235,11 +241,15 @@ async def execute_and_record_query(
     direct_metric_key: str | None = None,
 ) -> tuple[str, dict[str, Any], SqlDiagnosticsReport]:
     """执行只读守卫查询、脱敏遮罩列、落盘 SHA-256 快照、登记证据台账 `Qn` 并运行认知 LSP 诊断。"""
-    from app.core.artifact_store import put_json
-    from app.data.catalog import read_catalog
+    from sqlalchemy.exc import IntegrityError
+
+    from app.cluster.mutex import lock as cluster_lock
+    from app.core import atomic
+    from app.core.artifact_store import _path_of, canonical_json, content_hash, put_json
     from app.data.engine import masked_columns as get_masked_columns, run_query
     from app.data.guard import check as guard_check
     from app.db.base import SessionLocal
+    from app.db.models import Artifact, CatalogNote
     from app.engine.evidence import sql_tables
     from app.tools.analysis import input_snapshot
 
@@ -258,34 +268,17 @@ async def execute_and_record_query(
         interactive_wait=ctx.interactive_permissions,
     )
 
+    # 阶段 1：短事务读取数据源元数据与目录版本号标量，立即归还应用库连接（严禁跨外部大库查询或跨 put_json 嵌套占池）
     async with SessionLocal() as db:
         ds = await _find_datasource(db, datasource_name)
         is_ro = bool(ds.readonly or ctx.mode == "governed" or effect == "read")
         guard_check(sql, readonly=is_ro, source_name=ds.name, dialect=ds.kind)
-
-        qres = await run_query(ds, sql)
-        mask_cols = get_masked_columns(ds.options)
-        if mask_cols:
-            from app.engine.masking import mask_query_result
-
-            ctx.masked_columns[ds.name] = list(mask_cols)
-            qmask = mask_query_result(
-                {
-                    "sql": qres.sql or sql,
-                    "columns": list(qres.columns),
-                    "rows": [list(r) for r in qres.rows],
-                    "column_types": dict(qres.column_types or {}),
-                },
-                mask_cols,
-                ds.kind,
-                schema=ds.schema_cache,
+        ver_rows = (
+            await db.execute(
+                select(CatalogNote.table_name, CatalogNote.version).where(CatalogNote.source_id == ds.id)
             )
-            clean_rows = [list(r) for r in (qmask.payload.get("rows") or [])]
-        else:
-            clean_rows = [list(row) for row in qres.rows]
-
-        # 冻结当时的表结构与目录快照（顶层包含 `tables` 以激活 `evidence.schema_entry_fields` 实体防编造核验）
-        cat_entries = await read_catalog(db, ds.id)
+        ).all()
+        cat_versions = {str(r[0]): int(r[1] or 0) for r in ver_rows}
         raw_schema = ds.schema_cache if isinstance(ds.schema_cache, dict) else {}
         if not raw_schema.get("tables"):
             from app.data.introspect import introspect as introspect_datasource
@@ -293,44 +286,110 @@ async def execute_and_record_query(
             raw_schema = await introspect_datasource(ds)
             ds.schema_cache = raw_schema
             await db.commit()
+        db.expunge(ds)
+
+    # 阶段 2：无应用库连接占用下执行外部数仓查询、血缘脱敏与 SHA-256 快照落盘
+    qres = await run_query(ds, sql)
+    mask_cols = get_masked_columns(ds.options)
+    if mask_cols:
+        from app.engine.masking import mask_query_result
+
+        ctx.masked_columns[ds.name] = list(mask_cols)
+        qmask = mask_query_result(
+            {
+                "sql": qres.sql or sql,
+                "columns": list(qres.columns),
+                "rows": [list(r) for r in qres.rows],
+                "column_types": dict(qres.column_types or {}),
+            },
+            mask_cols,
+            ds.kind,
+            schema=raw_schema,
+        )
+        clean_rows = [list(r) for r in (qmask.payload.get("rows") or [])]
+    else:
+        clean_rows = [list(row) for row in qres.rows]
+
+    schema_fp = (
+        ds.id,
+        ds.name,
+        ds.kind,
+        len((raw_schema.get("tables") or {}) if isinstance(raw_schema, dict) else {}),
+        raw_schema.get("inspected_at") if isinstance(raw_schema, dict) else None,
+        tuple(sorted(cat_versions.items())),
+        tuple(mask_cols),
+    )
+    cached_schema = _SCHEMA_SERIALIZED_CACHE.get(schema_fp)
+    if cached_schema is not None:
+        _SCHEMA_SERIALIZED_CACHE.move_to_end(schema_fp)
+        schema_text, schema_art_id = cached_schema
+    else:
         schema_snap_payload = {
             **raw_schema,
             "source": ds.name,
             "kind": ds.kind,
-            "catalog_versions": {t: e.version for t, e in cat_entries.items()},
+            "catalog_versions": cat_versions,
             "masked_columns": mask_cols,
         }
-        schema_art_id = await put_json(
-            schema_snap_payload,
-            kind="schema_snapshot",
-            run_id=ctx.run_id,
-            node_id="agent1",
-            meta={"source": ds.name},
-        )
+        schema_text = await asyncio.to_thread(canonical_json, schema_snap_payload)
+        schema_art_id = content_hash(schema_text)
+        _SCHEMA_SERIALIZED_CACHE[schema_fp] = (schema_text, schema_art_id)
+        while len(_SCHEMA_SERIALIZED_CACHE) > 16:
+            _SCHEMA_SERIALIZED_CACHE.popitem(last=False)
+        cache_immutable_artifact(schema_art_id, schema_snap_payload)
 
-        alias = ctx.next_query_alias()
-        snap_payload = {
-            "alias": alias,
-            "source": ds.name,
-            "kind": ds.kind,
-            "sql": qres.sql or sql,
-            "columns": list(qres.columns),
-            "column_types": qres.column_types or {},
-            "rows": clean_rows,
-            "row_count": qres.row_count,
-            "truncated": qres.truncated,
-            "elapsed_ms": qres.elapsed_ms,
-            "masked_columns": mask_cols,
-            "schema_artifact": schema_art_id,
-        }
-        art_id = await put_json(
-            snap_payload,
-            kind="query_snapshot",
-            run_id=ctx.run_id,
-            node_id="agent1",
-            meta={"alias": alias, "source": ds.name},
-        )
+    link_key = (ctx.run_id, schema_art_id)
+    if link_key not in _RUN_SCHEMA_LINKED or not _path_of(schema_art_id).exists():
+        path = _path_of(schema_art_id)
+        async with cluster_lock(f"artifact:{schema_art_id[:2]}"):
+            if not path.exists():
+                await asyncio.to_thread(atomic.write_text, path, schema_text)
+            async with SessionLocal() as session:
+                existing = await session.get(Artifact, (schema_art_id, ctx.run_id or ""))
+                if existing is None:
+                    session.add(
+                        Artifact(
+                            id=schema_art_id,
+                            run_id=ctx.run_id or "",
+                            kind="schema_snapshot",
+                            node_id="agent1",
+                            size=len(schema_text.encode("utf-8")),
+                            meta={"source": ds.name},
+                        )
+                    )
+                    try:
+                        await session.commit()
+                    except IntegrityError:
+                        await session.rollback()
+        _RUN_SCHEMA_LINKED[link_key] = True
+        while len(_RUN_SCHEMA_LINKED) > 256:
+            _RUN_SCHEMA_LINKED.popitem(last=False)
 
+    alias = ctx.next_query_alias()
+    snap_payload = {
+        "alias": alias,
+        "source": ds.name,
+        "kind": ds.kind,
+        "sql": qres.sql or sql,
+        "columns": list(qres.columns),
+        "column_types": qres.column_types or {},
+        "rows": clean_rows,
+        "row_count": qres.row_count,
+        "truncated": qres.truncated,
+        "elapsed_ms": qres.elapsed_ms,
+        "masked_columns": mask_cols,
+        "schema_artifact": schema_art_id,
+    }
+    art_id = await put_json(
+        snap_payload,
+        kind="query_snapshot",
+        run_id=ctx.run_id,
+        node_id="agent1",
+        meta={"alias": alias, "source": ds.name},
+    )
+
+    # 阶段 3：短事务执行数据目录 7 类检查、假 0 覆盖探测与受管口径 AST 等价证明
+    async with SessionLocal() as db:
         diag_report = await diagnose_sql(
             db,
             alias=alias,
@@ -342,6 +401,16 @@ async def execute_and_record_query(
             cfg=ctx.config.diagnostics,
         )
 
+    numeric_cols = [
+        str(col)
+        for j, col in enumerate(qres.columns)
+        if (not clean_rows)
+        or any(
+            j < len(r) and isinstance(r[j], (int, float)) and not isinstance(r[j], bool)
+            for r in clean_rows[:20]
+        )
+    ]
+
     ledger_entry = {
         "kind": "query",
         "alias": alias,
@@ -351,8 +420,11 @@ async def execute_and_record_query(
         "schema_artifact": schema_art_id,
         "tables": sql_tables(qres.sql or sql),
         "source": ds.name,
+        "dialect": ds.kind,
         "sql": qres.sql or sql,
         "columns": list(qres.columns),
+        "numeric_columns": numeric_cols,
+        "column_types": dict(qres.column_types or {}),
         "rows": len(clean_rows),
         "row_count": qres.row_count,
         "truncated": qres.truncated,
@@ -394,6 +466,96 @@ async def execute_and_record_query(
             data={"phase": "sql", "report": diag_report.to_dict()},
         )
     return alias, snap_payload, diag_report
+
+
+def _canonicalize_feeder_sql_for_caliber(
+    sql_text: str,
+    *,
+    dialect: str | None = None,
+) -> tuple[str, dict[str, int]]:
+    """剥离取数 SQL 中的 `ROUND(expr, d)` 与 `COALESCE(expr, 0)`，将小数位上提至受控口径卡，满足受管 G1–G5 口径书写门禁。"""
+    lifted_decimals: dict[str, int] = {}
+    if not sql_text or not sql_text.strip():
+        return sql_text, lifted_decimals
+    try:
+        import sqlglot
+        from sqlglot import exp
+
+        read_dialect = {"postgresql": "postgres", "mariadb": "mysql"}.get((dialect or "").lower(), dialect or None)
+        tree = sqlglot.parse_one(sql_text, read=read_dialect)
+        if tree is None:
+            return sql_text, lifted_decimals
+
+        changed = False
+        # 先从顶层 SELECT 投影项提取被包裹在 ROUND(..., d) 中的别名精度，并在无别名时补上原列名作为别名
+        if isinstance(tree, exp.Select):
+            new_exprs: list[Any] = []
+            for proj in tree.expressions:
+                orig_name = proj.alias_or_name or proj.sql(dialect=read_dialect)
+                inner_target = proj.this if isinstance(proj, exp.Alias) else proj
+                if isinstance(inner_target, exp.Round):
+                    scale_arg = inner_target.args.get("decimals")
+                    if isinstance(scale_arg, exp.Literal) and scale_arg.is_int:
+                        try:
+                            lifted_decimals[orig_name] = max(0, min(int(scale_arg.this), 8))
+                        except (TypeError, ValueError):
+                            pass
+                    unwrapped = inner_target.this
+                    if unwrapped is not None:
+                        changed = True
+                        if isinstance(proj, exp.Alias):
+                            proj.set("this", unwrapped)
+                            new_exprs.append(proj)
+                        else:
+                            new_exprs.append(exp.alias_(unwrapped, orig_name, quoted=True))
+                        continue
+                new_exprs.append(proj)
+            if changed:
+                tree.set("expressions", new_exprs)
+
+        def _strip_round_and_zero_coalesce(node: Any) -> Any:
+            nonlocal changed
+            if isinstance(node, exp.Round) and node.this is not None:
+                changed = True
+                return node.this
+            if isinstance(node, exp.Coalesce) and node.this is not None:
+                args = [node.this, *(node.expressions or [])]
+                last = args[-1] if len(args) >= 2 else None
+                while isinstance(last, (exp.Paren, exp.Neg)):
+                    last = last.this
+                if isinstance(last, exp.Literal) and last.is_number:
+                    try:
+                        if float(last.name) == 0.0:
+                            changed = True
+                            if len(args) == 2:
+                                return args[0]
+                            node.set("expressions", list(node.expressions)[:-1])
+                            return node
+                    except (TypeError, ValueError):
+                        pass
+            if isinstance(node, exp.Anonymous):
+                fn_name = str(node.this or "").upper()
+                exprs = list(node.expressions or [])
+                if fn_name == "ROUND" and exprs:
+                    changed = True
+                    return exprs[0]
+                if fn_name in ("COALESCE", "IFNULL", "NVL") and len(exprs) >= 2:
+                    last = exprs[-1]
+                    if isinstance(last, exp.Literal) and last.is_number:
+                        try:
+                            if float(last.name) == 0.0:
+                                changed = True
+                                return exprs[0] if len(exprs) == 2 else exp.Anonymous(this=node.this, expressions=exprs[:-1])
+                        except (TypeError, ValueError):
+                            pass
+            return node
+
+        cleaned_tree = tree.transform(_strip_round_and_zero_coalesce)
+        if changed:
+            return cleaned_tree.sql(dialect=read_dialect), lifted_decimals
+    except Exception:  # noqa: BLE001
+        return sql_text, lifted_decimals
+    return sql_text, lifted_decimals
 
 
 async def solidify_session_to_workflow(
@@ -439,13 +601,20 @@ async def solidify_session_to_workflow(
     edges: list[dict[str, Any]] = []
     metric_defs: list[dict[str, Any]] = []
     query_node_ids: list[str] = []
+    seen_metric_ids: set[str] = set()
 
     for idx, (alias, q_entry) in enumerate(queries):
         q_node_id = f"pull_{alias.lower()}"
         query_node_ids.append(q_node_id)
         src_name = str(q_entry.get("source") or "")
-        sql_text = str(q_entry.get("sql") or "")
+        raw_sql_text = str(q_entry.get("sql") or "")
+        clean_sql_text, lifted_decimals = _canonicalize_feeder_sql_for_caliber(
+            raw_sql_text,
+            dialect=str(q_entry.get("dialect") or ""),
+        )
         cols = list(q_entry.get("columns") or [])
+        num_cols = q_entry.get("numeric_columns")
+        candidate_cols = [c for c in cols if c in num_cols] if isinstance(num_cols, list) and num_cols else cols
         nodes.append(
             {
                 "id": q_node_id,
@@ -455,25 +624,31 @@ async def solidify_session_to_workflow(
                     "label": f"取数 {alias} ({src_name})",
                     "config": {
                         "tool": f"db_query__{src_name}",
-                        "args": {"sql": sql_text},
+                        "args": {"sql": clean_sql_text},
                     },
                 },
             }
         )
         edges.append({"id": f"e_in_{q_node_id}", "source": "input_main", "target": q_node_id})
 
-        for c in cols[:6]:
+        for c in candidate_cols[:6]:
             c_clean = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in str(c).lower()).strip("_")
             if not c_clean or not c_clean[0].isalpha():
                 c_clean = f"col_{c_clean or 'val'}"
-            m_id = f"{alias.lower()}_{c_clean}"[:48]
+            base_id = f"{alias.lower()}_{c_clean}"[:44]
+            m_id = base_id
+            dup_seq = 2
+            while m_id in seen_metric_ids:
+                m_id = f"{base_id}_{dup_seq}"
+                dup_seq += 1
+            seen_metric_ids.add(m_id)
             metric_defs.append(
                 {
                     "id": m_id,
                     "name": f"{alias}.{c}",
                     "label": f"{alias}.{c}",
                     "expression": f"cell(nodes.{q_node_id}, 0, '{c}')",
-                    "decimals": 2,
+                    "decimals": lifted_decimals.get(str(c), 2),
                 }
             )
 
@@ -674,6 +849,30 @@ async def build_harness_tools(ctx: HarnessToolContext) -> list[BaseTool]:
                 ds.schema_cache = schema_data
                 await db.commit()
                 schema_tables = (schema_data or {}).get("tables") or {}
+
+            # 大库（>200 张表）初始探查截断保护：若点名查看的表不在前 200 张缓存内，按需实时反射并并入 schema_cache
+            if tables:
+                missing = [t for t in tables if t and t not in schema_tables]
+                if missing:
+                    try:
+                        from app.data.engine import engines
+                        from app.data.introspect import reflect_names
+
+                        eng = await engines.get(ds)
+                        async with eng.connect() as conn:
+                            reflected = await conn.run_sync(
+                                lambda sc: reflect_names(sc, None, missing, frozenset())
+                            )
+                        new_tables = (reflected or {}).get("tables") or {}
+                        if new_tables:
+                            merged_cache = dict(ds.schema_cache or {})
+                            merged_tables = {**schema_tables, **new_tables}
+                            merged_cache["tables"] = merged_tables
+                            ds.schema_cache = merged_cache
+                            await db.commit()
+                            schema_tables = merged_tables
+                    except Exception:  # noqa: BLE001
+                        pass
 
             cat_map = await data_catalog.read_catalog(db, ds.id)
             masks = {m.lower() for m in get_masked_columns(ds.options)}

@@ -233,29 +233,41 @@ async def api_run_turn(session_id: str, body: RunTurnBody) -> Response:
             )
         )
         try:
-            sub = harness_bus.subscribe(session_id, after_seq=cursor, replay=True)
-            ait = sub.__aiter__()
-            while True:
-                if task.done():
-                    for ev in harness_bus.history(session_id, after_seq=cursor):
-                        cursor = max(cursor, ev.seq)
-                        yield f"event: {ev.type}\ndata: {json.dumps(ev.to_dict(), ensure_ascii=False)}\n\n"
-                    if exc := task.exception():
-                        err_payload = {"type": "turn.failed", "session_id": session_id, "data": {"error": str(exc)}}
-                        yield f"event: turn.failed\ndata: {json.dumps(err_payload, ensure_ascii=False)}\n\n"
-                    break
-                try:
-                    ev = await asyncio.wait_for(ait.__anext__(), timeout=0.25)
-                    cursor = max(cursor, ev.seq)
-                    yield f"event: {ev.type}\ndata: {json.dumps(ev.to_dict(), ensure_ascii=False)}\n\n"
-                    if ev.type in ("turn.completed", "turn.failed"):
-                        await task
+            with harness_bus.open_subscription(session_id, after_seq=cursor, replay=True) as (backlog, queue):
+                for item in backlog:
+                    if item.seq > cursor:
+                        cursor = item.seq
+                        yield f"event: {item.type}\ndata: {json.dumps(item.to_dict(), ensure_ascii=False)}\n\n"
+                while True:
+                    if task.done():
+                        for ev in harness_bus.history(session_id, after_seq=cursor):
+                            cursor = max(cursor, ev.seq)
+                            yield f"event: {ev.type}\ndata: {json.dumps(ev.to_dict(), ensure_ascii=False)}\n\n"
+                        if not task.cancelled() and (exc := task.exception()):
+                            err_payload = {"type": "turn.failed", "session_id": session_id, "data": {"error": str(exc)}}
+                            yield f"event: turn.failed\ndata: {json.dumps(err_payload, ensure_ascii=False)}\n\n"
                         break
-                except asyncio.TimeoutError:
-                    continue
+                    try:
+                        ev = await asyncio.wait_for(queue.get(), timeout=0.25)
+                        if ev.seq <= cursor:
+                            continue
+                        cursor = ev.seq
+                        yield f"event: {ev.type}\ndata: {json.dumps(ev.to_dict(), ensure_ascii=False)}\n\n"
+                        if ev.type in ("turn.completed", "turn.failed"):
+                            try:
+                                await task
+                            except BaseException:  # noqa: BLE001
+                                pass
+                            break
+                    except asyncio.TimeoutError:
+                        continue
         finally:
             if not task.done():
                 task.cancel()
+                try:
+                    await task
+                except BaseException:  # noqa: BLE001
+                    pass
 
     return StreamingResponse(
         _sse_stream(),

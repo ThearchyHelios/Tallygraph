@@ -7,10 +7,11 @@ from __future__ import annotations
 
 import asyncio
 from collections import defaultdict, deque
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import threading
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Iterator
 
 
 def _utc_iso() -> str:
@@ -94,15 +95,17 @@ class HarnessBus:
         with self._lock:
             return [e for e in self._history.get(session_id, ()) if e.seq > after_seq]
 
-    async def subscribe(
+    @contextmanager
+    def open_subscription(
         self,
         session_id: str | None = None,
         *,
         after_seq: int = 0,
         replay: bool = True,
-    ) -> AsyncIterator[HarnessEvent]:
+    ) -> Iterator[tuple[list[HarnessEvent], asyncio.Queue[HarnessEvent]]]:
+        """直接暴露订阅队列与历史积压（供 SSE 心跳轮询 `queue.get()`，避免 `wait_for` 超时取消异步生成器）。"""
         loop = asyncio.get_running_loop()
-        queue: asyncio.Queue[HarnessEvent] = asyncio.Queue(maxsize=512)
+        queue: asyncio.Queue[HarnessEvent] = asyncio.Queue(maxsize=1024)
         sub_entry = (loop, queue)
         with self._lock:
             backlog = (
@@ -111,8 +114,21 @@ class HarnessBus:
                 else []
             )
             self._subscribers[session_id].add(sub_entry)
-        last_seen = after_seq
         try:
+            yield backlog, queue
+        finally:
+            with self._lock:
+                self._subscribers[session_id].discard(sub_entry)
+
+    async def subscribe(
+        self,
+        session_id: str | None = None,
+        *,
+        after_seq: int = 0,
+        replay: bool = True,
+    ) -> AsyncIterator[HarnessEvent]:
+        with self.open_subscription(session_id, after_seq=after_seq, replay=replay) as (backlog, queue):
+            last_seen = after_seq
             for item in backlog:
                 last_seen = max(last_seen, item.seq)
                 yield item
@@ -122,9 +138,6 @@ class HarnessBus:
                     continue
                 last_seen = max(last_seen, ev.seq)
                 yield ev
-        finally:
-            with self._lock:
-                self._subscribers[session_id].discard(sub_entry)
 
 
 #: 进程内全局单例总线
