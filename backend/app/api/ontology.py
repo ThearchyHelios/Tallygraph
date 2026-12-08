@@ -314,6 +314,24 @@ async def api_get_ontology_graph(
     return await build_published_ontology_graph(session, include_proposed=include_proposed)
 
 
+@router.post("/discover-topology")
+async def api_discover_ontology_topology(
+    payload: dict[str, Any] = Body(default_factory=dict),
+    x_actor: str | None = Header(default=None, alias="X-Actor"),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    raw_sids = payload.get("source_ids")
+    source_ids = [str(s).strip() for s in raw_sids if str(s or "").strip()] if isinstance(raw_sids, list) else None
+    return await entity_discovery.discover_ontology_candidates(
+        session,
+        source_ids=source_ids,
+        note=str(payload.get("note") or ""),
+        use_llm=bool(payload.get("use_llm", True)),
+        auto_apply_proposed=not bool(payload.get("dry_run", False)),
+        actor=actor_of(x_actor) or "topology_discovery",
+    )
+
+
 @router.get("/workflows/{workflow_id}")
 async def api_get_workflow_ontology(
     workflow_id: str,

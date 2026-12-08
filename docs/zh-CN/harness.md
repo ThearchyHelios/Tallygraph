@@ -2,7 +2,7 @@
 
 # Full Harness 架构与使用指南
 
-AgentLab 在 `feat/full-harness` 分支上提供了类 OpenCode 的 **Client-Server 多端同构全功能 Harness**，围绕**「数据来源可依；语义、追溯可查」**将编排工作流、可验证数字、受管口径与数据目录统一封装为可嵌入、可终端交互、可跨协议调用的确定性运行时。
+AgentLab 在 `feat/full-harness` 分支上提供了类 OpenCode 的 **无头底座 + 多端同构 Full Harness**，围绕**「数据来源可依；语义、追溯可查」**将编排工作流、可验证数字、受管口径、数据目录与自主归因统一封装为确定性运行时：对内作为 Web 各业务板块（「问数据」「数据 → 业务本体」「口径」「编排」「记录」）共享的能力底座，对外提供 CLI、交互式 TUI、Python/TypeScript SDK 与 MCP 无头协议接入。
 
 ---
 
@@ -30,7 +30,7 @@ AgentLab 在 `feat/full-harness` 分支上提供了类 OpenCode 的 **Client-Ser
 │   ├── sdk-py/                   # 【Python SDK `agentlab-sdk`】支持远程守护进程与零端口进程内嵌入模式
 │   ├── sdk-ts/                   # 【TypeScript SDK `@agentlab/sdk`】供 Web 与外部 TS Agent 共用
 │   ├── tui/                      # 【终端交互界面 `agentlab-tui`】实时流、认知诊断、证据下钻与交互审批
-│   └── web/                      # 【Web 工作台说明】对应 `frontend/src/pages/harness/HarnessPage.tsx`（路由 `/harness`）
+│   └── web/                      # 【Web 业务板块同构归位说明】对应 `frontend/` 下问数据、数据（业务本体）、口径、编排与记录
 └── backend/app/harness/          # 与既有 FastAPI 主服务无缝挂载的桥接层
 ```
 

@@ -57,6 +57,24 @@ class TurnDistillIn(BaseModel):
     save_to_suite_id: str | None = None
 
 
+class TurnAttributeIn(BaseModel):
+    metric_key: str | None = None
+    target_period: str | None = None
+    base_period: str | None = None
+    max_object_hops: int = Field(default=2, ge=0, le=3)
+    allow_proposed: bool = False
+    force_drill: bool = False
+
+
+class TurnAuditIn(BaseModel):
+    kind: Literal["blind_recompute", "adversary"]
+
+
+class TurnSolidifyIn(BaseModel):
+    name: str | None = None
+    description: str = ""
+
+
 def _refused(e: Any) -> HTTPException:
     if e.code:
         return CodedHTTPException(e.status_code, e.message, e.code)
@@ -198,3 +216,91 @@ async def post_turn_distill(
         save_to_suite_id=body.save_to_suite_id,
         actor=actor_of(x_actor),
     )
+
+
+@router.get("/api/chat/turns/{turn_id}/attribution-context")
+async def get_turn_attribution_context(
+    turn_id: str,
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    from app.api.conversations import turn_access
+    from app.chat.turn_attribution import inspect_turn_attribution_context
+
+    _, row = await turn_access(session, turn_id)
+    return await inspect_turn_attribution_context(session, turn=row)
+
+
+@router.post("/api/chat/turns/{turn_id}/attribute")
+async def post_turn_attribute(
+    turn_id: str,
+    payload: TurnAttributeIn | None = None,
+    session: AsyncSession = Depends(get_session),
+    x_actor: str | None = Header(default=None),
+) -> dict[str, Any]:
+    from app.api.conversations import turn_access
+    from app.chat.turn_attribution import execute_turn_attribution
+
+    body = payload or TurnAttributeIn()
+    _, row = await turn_access(session, turn_id)
+    try:
+        return await execute_turn_attribution(
+            session,
+            turn=row,
+            metric_key=body.metric_key,
+            target_period=body.target_period,
+            base_period=body.base_period,
+            max_object_hops=body.max_object_hops,
+            allow_proposed=body.allow_proposed,
+            force_drill=body.force_drill,
+            actor=actor_of(x_actor),
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+
+
+@router.post("/api/chat/turns/{turn_id}/audit")
+async def post_turn_audit(
+    turn_id: str,
+    payload: TurnAuditIn,
+    session: AsyncSession = Depends(get_session),
+    x_actor: str | None = Header(default=None),
+) -> dict[str, Any]:
+    from app.api.conversations import turn_access
+    from app.chat.turn_attribution import execute_turn_audit
+
+    ensure_role("builder")
+    _, row = await turn_access(session, turn_id)
+    try:
+        return await execute_turn_audit(
+            session,
+            turn=row,
+            kind=payload.kind,
+            actor=actor_of(x_actor),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+
+
+@router.post("/api/chat/turns/{turn_id}/solidify")
+async def post_turn_solidify(
+    turn_id: str,
+    payload: TurnSolidifyIn | None = None,
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    from app.api.conversations import turn_access
+    from app.chat.turn_attribution import execute_turn_solidify
+
+    ensure_role("builder")
+    body = payload or TurnSolidifyIn()
+    _, row = await turn_access(session, turn_id)
+    try:
+        return await execute_turn_solidify(
+            session,
+            turn=row,
+            name=body.name,
+            description=body.description,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None

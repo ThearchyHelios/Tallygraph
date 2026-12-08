@@ -1,9 +1,9 @@
-# `@agentlab/web` — Web Studio & Harness Workbench
+# `@agentlab/web` — Web 业务板块与无头 Harness 底座映射
 
-Web 客户端位于仓库根目录 [`frontend/`](../../frontend)，与 `packages/sdk-ts`、`packages/tui`、`packages/sdk-py` 同构消费 `packages/harness` 暴露的 Headless Harness Server API（`/api/harness/*`、`/api/mcp`、`/api/a2a`）。
+Web 客户端位于仓库根目录 [`frontend/`](../../frontend)，不在左侧导航单设孤立的 `Harness` 菜单，而是将 `packages/harness` 的确定性能力各归其位融入原有中文业务分区：
 
-主要工作台入口：
-- `/harness`：全功能 Harness 会话工作台（`explore / governed / architect` 模式切换、实时认知 LSP 诊断、单元格证据下钻、专职子 Agent 核查、会话一键固化为受管 DAG 工作流、离线验真包封存导出）
-- `/studio`：19 节点受限动态编排画布
-- `/catalog`：数据目录事实审阅与剖析
-- `/ledger/calibers`：受管口径账本与指标本体拓扑
+- `/chat`（**问数据**）：快速直查与深度分析，自动或按需内嵌多级漏斗异动归因卡片、待确认拓扑跨页提醒，以及轮次底部「双盲复算」「反方审稿」「固化为受管工作流」；
+- `/data/ontology`（**数据 → 业务本体**）：跨源标准业务实体、对象关系拓扑、离散事件流绑定的一键探针发现与人工审阅确认；
+- `/ledger/calibers`（**口径**）：独立语义指标卡片、构成因子 DAG 与跨源上游驱动关系审阅，以及工作流受管口径目录；
+- `/studio`（**编排**）：可视化受限动态编排画布，直接承接从问数据固化生成的受管工作流；
+- `/runs`（**记录**）：统一展示 Web 与外部 CLI / TUI / SDK / MCP 发起的每次运行记录、SHA-256 证据核验与离线 `bundle.html` 报告导出。

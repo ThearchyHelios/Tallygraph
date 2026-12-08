@@ -4,7 +4,7 @@ import type { NavigateFunction } from 'react-router-dom'
 import { create } from 'zustand'
 import {
   BookOpen, CalendarClock, Database, FlaskConical, Gauge, History, Layers,
-  LayoutGrid, MessageSquare, Settings, Terminal, Wrench,
+  LayoutGrid, MessageSquare, Settings, Wrench,
 } from 'lucide-react'
 import { ApiError, api } from '../api/client'
 import { atLeast, loginOn, prefsLocalOnly, useAuth } from '../store/auth'
@@ -48,7 +48,6 @@ export const PAGES: PageDef[] = [
   { to: '/evals', label: EVAL_TEXT.nav, hint: EVAL_TEXT.hint, icon: Gauge, shortcut: 'Alt+0', keywords: 'evals eval evaluation 评测 回归 题集 准确率 A/B 口径命中 重复度' },
   // 口径目录：已发布口径的入口、依赖和试跑。后加的页，快捷键用没占用的 Alt+L
   { to: '/ledger/calibers', label: '口径', hint: '查看已发布口径的入口、依赖，并按参数试运行', icon: Layers, shortcut: 'Alt+L', keywords: 'caliber ledger 口径 指标 试运行 入口' },
-  { to: '/harness', label: 'Harness', hint: '受管会话工作台：语义诊断、单元格溯源、双盲复算与工作流固化', icon: Terminal, shortcut: 'Alt+H', keywords: 'harness session tui 受管 溯源 口径 双盲 固化' },
   { to: '/settings', label: '设置', hint: '模型接入、偏好、运行环境', icon: Settings, shortcut: 'Alt+7', keywords: 'settings provider 模型 署名 主题 偏好' },
 ]
 

@@ -159,6 +159,12 @@ export const ontology = {
       })}`,
       opts,
     ),
+  discoverTopology: (body?: {
+    source_ids?: string[]
+    note?: string
+    use_llm?: boolean
+    dry_run?: boolean
+  }) => post<Record<string, unknown>>('/ontology/discover-topology', body ?? {}),
   workflow: (workflowId: string, opts?: RequestOptions & { version?: number }) =>
     get<WorkflowOntology>(
       `/ontology/workflows/${encodeURIComponent(workflowId)}${qs({ version: opts?.version })}`,

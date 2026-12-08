@@ -12,6 +12,7 @@ import { AssistantStream, type StreamTurn, type TurnFailure } from '../run/Assis
 import { PromptBox } from '../run/Composer'
 import { createRunDecoder, decodeCopilot, exitLabels, type ExitLabelOf, type RunDecoder, type Step } from '../run/decode'
 import { catalogPatchesOf } from '../run/catalogPatch'
+import { ChatTurnAttributionBar } from '../run/AttributionFunnelCard'
 import { LedgerTurn } from '../run/LedgerTurn'
 import { sourceHandles } from '../canvas/nodeDefs'
 import { isComposing, PageHeader, Skeleton, Spinner, StatusBadge, TechDetails, toast } from '../components/ui'
@@ -312,12 +313,21 @@ export function ChatPage() {
         renderTurnActions={(t) => {
           const turn = turns?.find((x) => x.id === t.id)
           if (!currentId || !turn) return null
-          // 轮次底部：口径账本的摘要和动作（交付了的轮次才有：封存后在后台比对，见 run/LedgerTurn），再是补救动作
-          const ledger = turn.phase === 'done' && !!turn.run?.id && !turn.asked
-          if (!ledger && !hasRemedies(turn)) return null
+          // 轮次底部：口径账本的摘要和动作（交付了的轮次才有：封存后在后台比对，见 run/LedgerTurn），再是异动归因/事后核查与补救动作
+          const doneWithRun = turn.phase === 'done' && !!turn.run?.id && !turn.asked
+          const canAttr = doneWithRun && !!turn.serverId
+          if (!doneWithRun && !hasRemedies(turn)) return null
           return (
             <>
-              {ledger && <LedgerTurn runId={turn.run!.id} runClass={turn.run!.run_class} done readOnly={!!trashed} />}
+              {doneWithRun && <LedgerTurn runId={turn.run!.id} runClass={turn.run!.run_class} done readOnly={!!trashed} />}
+              {canAttr && (
+                <ChatTurnAttributionBar
+                  turnId={turn.serverId}
+                  question={turn.question}
+                  done
+                  readOnly={!!trashed}
+                />
+              )}
               {hasRemedies(turn) && (
                 <Remedies conversationId={currentId} turnId={t.id} last={t.id === lastId} onRephrase={rephrase}
                           readOnly={!!trashed} />
