@@ -203,6 +203,8 @@ class _DecisionsNamespace:
     methods = lambda self, *, domain=None: self._c.list_decision_methods(domain=domain)  # noqa: E731
     evaluate = lambda self, request: self._c.evaluate_decision(request)  # noqa: E731
     stream_evaluate = lambda self, request: self._c.stream_evaluate_decision(request)  # noqa: E731
+    draft = lambda self, **kw: self._c.draft_decision(**kw)  # noqa: E731
+    grounding_catalog = lambda self: self._c.get_decision_grounding_catalog()  # noqa: E731
     ground_facts = lambda self, *, context_refs=None, fact_bindings=None: self._c.ground_decision_facts(context_refs=context_refs, fact_bindings=fact_bindings)  # noqa: E731
     get = lambda self, decision_id: self._c.get_decision(decision_id)  # noqa: E731
     simulate = lambda self, decision_id, **kw: self._c.simulate_decision(decision_id, **kw)  # noqa: E731
@@ -962,6 +964,36 @@ class AsyncHarnessClient:
             },
         )
 
+    async def draft_decision(
+        self,
+        *,
+        mode: str = "problem",
+        problem: str = "",
+        datasource: str | None = None,
+        table: str | None = None,
+        metric_keys: list[str] | None = None,
+        entity_keys: list[str] | None = None,
+        turn_id: str | None = None,
+        mc_trials: int = 100_000,
+    ) -> dict[str, Any]:
+        return await self._json(
+            "POST",
+            "/api/harness/decisions/draft",
+            json={
+                "mode": mode,
+                "problem": problem,
+                "datasource": datasource,
+                "table": table,
+                "metric_keys": list(metric_keys or []),
+                "entity_keys": list(entity_keys or []),
+                "turn_id": turn_id,
+                "mc_trials": mc_trials,
+            },
+        )
+
+    async def get_decision_grounding_catalog(self) -> dict[str, Any]:
+        return await self._json("GET", "/api/harness/decisions/grounding-catalog")
+
     async def ground_decision_facts(
         self,
         *,
@@ -1411,6 +1443,12 @@ class HarnessClient:
 
     def cancel_job(self, job_id: str) -> dict[str, Any]:
         return self._run(self._async.cancel_job(job_id))
+
+    def draft_decision(self, **kwargs: Any) -> dict[str, Any]:
+        return self._run(self._async.draft_decision(**kwargs))
+
+    def get_decision_grounding_catalog(self) -> dict[str, Any]:
+        return self._run(self._async.get_decision_grounding_catalog())
 
     def ground_decision_facts(self, **kwargs: Any) -> dict[str, Any]:
         return self._run(self._async.ground_decision_facts(**kwargs))

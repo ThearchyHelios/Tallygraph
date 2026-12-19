@@ -415,11 +415,13 @@ def normalize_entity_payload(payload: Mapping[str, Any], *, partial: bool = Fals
                     "id": str(item.get("id") or f"act_{idx + 1}"),
                     "name": str(item.get("name") or cap),
                     "capability_name": cap,
-                    "arg_mapping": dict(item.get("arg_mapping") or {}),
+                    "arg_mapping": dict(item.get("arg_mapping") or item.get("args_template") or {}),
                     "min_autonomy_level": str(item.get("min_autonomy_level") or "L2"),
                     "rollback_capability": str(item.get("rollback_capability") or "") or None,
+                    "approval_role": str(item.get("approval_role") or "").strip() or None,
+                    "description": str(item.get("description") or item.get("note") or "").strip(),
                     "status": st,
-                    "note": str(item.get("note") or ""),
+                    "note": str(item.get("note") or item.get("description") or ""),
                     "updated_by": actor or item.get("updated_by"),
                 }
             )

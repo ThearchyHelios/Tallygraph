@@ -171,12 +171,17 @@ class SimulationSummary(BaseModel):
     engine: str = "deterministic"
     seed: int | None = None
     evaluations: int = 0
+    mc_trials: int = 0
+    vectorized: bool = False
     feasible_count: int = 0
     pareto_count: int = 0
     budget_exhausted: bool = False
     elapsed_ms: int = 0
     breach_probability_by_option: dict[str, float] = Field(default_factory=dict)
+    win_probability_by_option: dict[str, float] = Field(default_factory=dict)
     percentiles_by_option: dict[str, dict[str, dict[str, float]]] = Field(default_factory=dict)
+    tail_risk_by_option: dict[str, dict[str, dict[str, float]]] = Field(default_factory=dict)
+    histograms_by_option: dict[str, dict[str, Any]] = Field(default_factory=dict)
     safety_margins: list[SafetyMargin] = Field(default_factory=list)
     minimal_fixes: list[CounterfactualFix] = Field(default_factory=list)
     tornado_sensitivity: list[dict[str, Any]] = Field(default_factory=list)

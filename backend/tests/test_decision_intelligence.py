@@ -1747,3 +1747,177 @@ async def test_step10_review_security_and_correctness_regressions(tmp_path: Path
             )
     finally:
         deps.reset_principal(tok)
+
+
+@pytest.mark.asyncio
+async def test_cross_industry_100k_mc_catalog_guard_ontology_actions_and_chat_decision_tools(tmp_path: Path):
+    """回归覆盖：跨行业通用求解器、十万级向量化仿真与相关系数冲击、问题/数据起草、数据目录防错拦截、本体动作绑定与问数工具集成。"""
+    import sqlite3
+    from urllib.parse import quote
+    from sqlalchemy import delete
+
+    from agentlab_harness.decision import DecisionEngine, DecisionRequest
+    from agentlab_sdk import AsyncHarnessClient
+    from app.auth.chat_policy import CHAT_BUILTIN_TOOLS
+    from app.data.entities import create_entity, review_entity_item
+    from app.db.base import SessionLocal, init_db
+    from app.db.models import CatalogNote, DataSource
+    from app.db.models_ontology import CanonicalEntity
+    from app.main import app as fastapi_app
+    from app.tools.decision import DECISION_TOOLS
+    from app.tools.registry import ToolContext, all_specs, build_tools
+
+    await init_db()
+
+    # 1. 全部 6 套求解器（含 2 套跨行业通用求解器）黄金回归通过，且支持 100,000 次向量化 Cholesky 联动仿真
+    eng = DecisionEngine(storage_dir=tmp_path / "di_100k")
+    methods = eng.registry.list_methods()
+    assert len(methods) >= 6
+    for m in methods:
+        assert m.get("supports_vectorized_mc") is True
+        res = await eng.verify_golden_cases(m["method_id"])
+        assert res["ok"] is True, res
+
+    out_100k = await eng.evaluate(
+        DecisionRequest(
+            method_id="universal-resource-allocation@1.0.0",
+            facts={"total_budget_cny": 1_000_000, "bucket_a_roi": 3.2, "bucket_b_roi": 2.6, "bucket_c_roi": 2.1},
+            simulation_config={
+                "mode": "monte_carlo",
+                "mc_trials": 100_000,
+                "correlations": [{"var_a": "roi_env_shock_pct", "var_b": "execution_cost_overrun_pct", "rho": -0.4}],
+            },
+        ),
+        persist=False,
+        seal=False,
+    )
+    assert out_100k.status == "RECOMMENDED"
+    sim = out_100k.simulation_summary
+    assert sim is not None and sim.vectorized is True and sim.mc_trials == 100_000
+    assert sim.win_probability_by_option and sim.tail_risk_by_option and sim.histograms_by_option
+    rec_hist = sim.histograms_by_option[out_100k.recommended_option_id]
+    assert rec_hist["total"] == 100_000 and len(rec_hist["counts"]) == 20
+
+    # 2. 平台「问数」工具注册与普通用户白名单完整打通
+    specs = all_specs()
+    for tname in DECISION_TOOLS:
+        assert tname in specs
+        assert tname in CHAT_BUILTIN_TOOLS
+    t_objs = await build_tools(["decision_methods", "decision_evaluate"], ToolContext(run_id="", node_id="agent1"))
+    assert len(t_objs) == 2
+
+    # 3. 数据目录 7 类防错拦截 + 本体 action_bindings 注入 Stage 6 + 问题/数据起草接口
+    db_file = tmp_path / "cat_guard_di.db"
+    conn = sqlite3.connect(db_file)
+    conn.execute("CREATE TABLE inv_snap (snap_date TEXT, on_hand_qty REAL, status TEXT)")
+    conn.execute("INSERT INTO inv_snap VALUES ('2026-12-18', 120.0, 'active'), ('2026-12-19', 130.0, 'active')")
+    conn.commit()
+    conn.close()
+
+    ds_name = f"ds_di_cat_{tmp_path.name[:8]}"
+    ekey = f"ent_di_act_{tmp_path.name[:8]}"
+    async with SessionLocal() as db:
+        ds = DataSource(
+            name=ds_name,
+            kind="sqlite",
+            database=str(db_file),
+            readonly=True,
+            enabled=True,
+            schema_cache={
+                "tables": {
+                    "inv_snap": {
+                        "columns": [
+                            {"name": "snap_date", "type": "TEXT"},
+                            {"name": "on_hand_qty", "type": "REAL"},
+                            {"name": "status", "type": "TEXT"},
+                        ]
+                    }
+                }
+            },
+        )
+        db.add(ds)
+        await db.flush()
+        # 在数据目录标记 on_hand_qty 为存量列（stock）并配置有效过滤条件，触发目录防错检查
+        db.add(
+            CatalogNote(
+                source_id=ds.id,
+                table_name="inv_snap",
+                version=1,
+                notes={
+                    "grain": {"value": "每日库存快照", "status": "confirmed", "source": "human"},
+                    "valid_filter": {"value": "status = 'active'", "status": "confirmed", "source": "human"},
+                    "columns": {
+                        "on_hand_qty": {"measure": {"value": "stock", "status": "confirmed", "source": "human"}}
+                    },
+                },
+            )
+        )
+        ent = await create_entity(
+            db,
+            {
+                "key": ekey,
+                "label": "渠道定价策略",
+                "constraint_rules": [{"id": "cr_1", "expression": "margin_rate >= 0.10", "severity": "hard", "status": "proposed"}],
+                "action_bindings": [
+                    {
+                        "id": "ab_1",
+                        "capability": "crm.apply_pricing_tier",
+                        "rollback_capability": "crm.revert_pricing_tier",
+                        "approval_role": "商业定价委员会",
+                        "description": "发布定价策略至 CRM",
+                        "status": "proposed",
+                    }
+                ],
+            },
+            actor="architect",
+        )
+        await review_entity_item(db, ent.id, target_kind="constraint_rule", item_id="cr_1", status="confirmed", actor="ops")
+        await review_entity_item(db, ent.id, target_kind="action_binding", item_id="ab_1", status="confirmed", actor="ops")
+        await db.commit()
+
+    try:
+        async with AsyncHarnessClient.embedded(app=fastapi_app) as sdk:
+            # 3a. 可视化绑定目录接口返回实体与数据源表
+            cat = await sdk.decisions.grounding_catalog()
+            assert any(e["key"] == ekey and e["action_count"] == 1 for e in cat["entities"])
+            assert any(d["name"] == ds_name for d in cat["datasources"])
+
+            # 3b. 违反数据目录的 sql://（对存量列 SUM 且漏有效过滤）必须触发 catalog_diagnostics 告警/拦截
+            bad_sql = "SELECT SUM(on_hand_qty) AS base_revenue FROM inv_snap"
+            g_bad = await sdk.decisions.ground_facts(
+                context_refs=[f"entity://{ekey}"],
+                fact_bindings={"base_revenue": f"sql://{ds_name}?sql={quote(bad_sql)}"},
+            )
+            assert g_bad["catalog_diagnostics"], g_bad
+            assert any(a["capability"] == "crm.apply_pricing_tier" for a in g_bad["ontology_action_bindings"])
+
+            # 3c. 从问题自动起草 SaaS 定价决策并绑定本体实体 -> 推荐方案自动挂载本体动作与审批角色
+            draft = await sdk.decisions.draft(
+                mode="problem",
+                problem="SaaS 续费季我们要不要给年付客户打85折换现金流？",
+                entity_keys=[ekey],
+                mc_trials=100_000,
+            )
+            assert draft["archetype"] == "pricing_retention"
+            ev = await sdk.decisions.evaluate(draft["decision_request"])
+            assert ev["status"] == "RECOMMENDED"
+            assert ev["simulation_summary"]["mc_trials"] == 100_000
+            assert "商业定价委员会" in ev["required_approver_role"]
+            rec_opt = next(o for o in ev["options"] if o["option_id"] == ev["recommended_option_id"])
+            assert any(s["capability"] == "crm.apply_pricing_tier" and s["rollback_capability"] == "crm.revert_pricing_tier" for s in rec_opt["action_plan"])
+
+            # 3d. 从真实数据表起草决策（Data-First）
+            draft_data = await sdk.decisions.draft(
+                mode="data",
+                datasource=ds_name,
+                table="inv_snap",
+                problem="基于库存数据评估扩容方案",
+                mc_trials=10_000,
+            )
+            assert draft_data["data_profile"].get("table", {}).get("sampled_rows") == 2
+    finally:
+        async with SessionLocal() as db:
+            await db.execute(delete(CatalogNote).where(CatalogNote.table_name == "inv_snap"))
+            await db.execute(delete(CanonicalEntity).where(CanonicalEntity.key == ekey))
+            await db.execute(delete(DataSource).where(DataSource.name == ds_name))
+            await db.commit()

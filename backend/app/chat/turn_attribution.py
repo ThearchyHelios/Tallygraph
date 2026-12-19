@@ -257,6 +257,67 @@ async def inspect_turn_attribution_context(
         and (anomaly_hint is not None or has_attribution_intent(str(getattr(turn, "question", "") or "")))
     )
 
+    # 收集本轮问数直接调用 decision_evaluate 产出的决策快照（decision_snapshot）
+    decisions_out: list[dict[str, Any]] = []
+    if run_id:
+        dec_arts = list(
+            (
+                await session.execute(
+                    select(Artifact)
+                    .where(Artifact.run_id == run_id, Artifact.kind == "decision_snapshot")
+                    .order_by(Artifact.created_at.desc())
+                )
+            ).scalars()
+        )
+        seen_dids: set[str] = set()
+        for dart in dec_arts:
+            try:
+                loaded_d = load_artifact(dart.id)
+            except Exception:  # noqa: BLE001
+                continue
+            if not isinstance(loaded_d, dict):
+                continue
+            did = str(loaded_d.get("decision_id") or "")
+            if not did or did in seen_dids:
+                continue
+            seen_dids.add(did)
+            sim = loaded_d.get("simulation_summary") if isinstance(loaded_d.get("simulation_summary"), dict) else {}
+            decisions_out.append(
+                {
+                    "decision_id": did,
+                    "status": loaded_d.get("status"),
+                    "decision_domain": loaded_d.get("decision_domain"),
+                    "method_id": (loaded_d.get("method_used") or {}).get("method_id") if isinstance(loaded_d.get("method_used"), dict) else None,
+                    "recommended_option_id": loaded_d.get("recommended_option_id"),
+                    "baseline_option_id": loaded_d.get("baseline_option_id"),
+                    "options": (loaded_d.get("options") or [])[:4],
+                    "mc_trials": sim.get("mc_trials", 0),
+                    "breach_probability_by_option": sim.get("breach_probability_by_option") or {},
+                    "win_probability_by_option": sim.get("win_probability_by_option") or {},
+                    "hitl_required": bool(loaded_d.get("hitl_required", True)),
+                    "required_approver_role": loaded_d.get("required_approver_role") or "",
+                }
+            )
+
+    from app.api import deps
+    from app.chat.router import is_decision_intent
+    from app.data.semantic_metrics import authorized_metric_source_ids, list_metrics
+
+    avail_metrics: list[dict[str, str]] = []
+    try:
+        all_m = await list_metrics(session, status="enabled")
+        allowed_sids = await authorized_metric_source_ids(session, deps.current_principal()) if deps.restricted() else None
+        for m in all_m:
+            if allowed_sids is not None and m.source_id not in allowed_sids:
+                continue
+            avail_metrics.append({"key": m.key, "name": m.name})
+            if len(avail_metrics) >= 20:
+                break
+    except Exception:  # noqa: BLE001
+        pass
+
+    suggest_decision = bool(is_decision_intent(str(getattr(turn, "question", "") or "")))
+
     return {
         "turn_id": turn.id,
         "run_id": run_id,
@@ -267,8 +328,11 @@ async def inspect_turn_attribution_context(
             if matched_metric is not None
             else None
         ),
+        "available_metrics": avail_metrics,
         "anomaly_hint": anomaly_hint,
         "suggest_attribution": suggest_attribution,
+        "suggest_decision": suggest_decision,
+        "decisions": decisions_out,
         "attribution_trees": saved_trees,
         "pending_topology": pending_top,
         "audits": [dict(a) for a in (meta.get("audits") or []) if isinstance(a, Mapping)],

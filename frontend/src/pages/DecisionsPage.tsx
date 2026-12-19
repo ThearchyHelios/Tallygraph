@@ -14,8 +14,10 @@ import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import {
   CheckCircle2,
   Code2,
+  Database,
   ExternalLink,
   Layers,
+  MessageSquare,
   Play,
   Plus,
   RefreshCw,
@@ -24,6 +26,7 @@ import {
   Scale,
   Search,
   Send,
+  Sparkles,
   Square,
   Trash2,
   UserCheck,
@@ -64,6 +67,21 @@ import { DecisionSurface, type DecisionRoleProfile, type DecisionSurfaceMode } f
 
 type PageTab = 'workbench' | 'approval' | 'audit' | 'ops'
 type LogFilter = 'all' | 'pending' | 'recommended' | 'needs_input' | 'refused' | 'needs_outcome' | 'drifted'
+type EntryMode = 'problem' | 'data' | 'template'
+
+const MC_TRIAL_OPTIONS = [
+  { value: 1000, label: '1,000 次（快速）' },
+  { value: 10000, label: '10,000 次（标准）' },
+  { value: 100000, label: '100,000 次（十万级深度）' },
+  { value: 250000, label: '250,000 次（二十五万级极限）' },
+]
+
+const PROBLEM_EXAMPLES = [
+  { label: 'SaaS 续费定价折扣', text: 'SaaS 续费季我们要不要给年付客户打 85 折换现金流，还是采取分层优惠或微幅提价？' },
+  { label: '营销预算 100 万分配', text: 'Q4 营销预算 100 万，应该如何在核心搜索增长、老客复购运营与新渠道探索三个方向进行预算分配？' },
+  { label: '客服/算力扩容与 SLA', text: '大促旺季工单峰值翻倍，要不要一步到位扩招固定人力，还是采用核心扩容叠加弹性外包降低 SLA 违约风险？' },
+  { label: '制造业急单报价门禁', text: '大客户请求 7 天内紧急加单 500 套组件，目标单价 420 元，应该全量接单、分批提价还是拒单？' },
+]
 
 interface ScenarioPreset {
   id: string
@@ -79,6 +97,57 @@ interface ScenarioPreset {
 }
 
 const SCENARIO_PRESETS: ScenarioPreset[] = [
+  {
+    id: 'universal-alloc-100w',
+    label: '跨行业预算分配（100 万多方向）',
+    hint: '基于边际收益递减曲线求取多渠道/多团队最优配置、风险平价与等权基线',
+    method_id: 'universal-resource-allocation@1.0.0',
+    decision_domain: 'general.resource_allocation',
+    autonomy_level: 'L2',
+    trigger_event: 'Q4 增长与运营预算 100 万元在三大业务方向的最优分配权衡',
+    facts: {
+      total_budget_cny: 1000000,
+      bucket_a_name: '核心搜索与内容增长',
+      bucket_a_roi: 3.2,
+      bucket_b_name: '老客留存与复购运营',
+      bucket_b_roi: 2.6,
+      bucket_c_name: '新渠道探索与孵化',
+      bucket_c_roi: 2.1,
+    },
+  },
+  {
+    id: 'universal-general-roi',
+    label: '通用增长项目投入（跨行业情景）',
+    hint: '对比全面投入、分阶段灰度验证与维持现状基线，支持十万级需求与成本波动仿真',
+    method_id: 'universal-scenario-decision@1.0.0',
+    decision_domain: 'general.scenario_decision',
+    autonomy_level: 'L2',
+    trigger_event: '评估新业务增长专项 18 万投入在全面推进与分阶段灰度之间的净价值与风险权衡',
+    facts: {
+      base_revenue: 2000000,
+      base_cost: 1350000,
+      investment_cny: 180000,
+      expected_uplift_pct: 0.16,
+      churn_risk_pct: 0.03,
+      cost_delta_pct: 0.04,
+    },
+  },
+  {
+    id: 'sales-promo-tier',
+    label: '渠道促销梯度与动态定价',
+    hint: '受促销预算与净贡献毛利率红线约束，对比大促冲量与分层阶梯促销',
+    method_id: 'sales-promo-pricing@1.0.0',
+    decision_domain: 'commercial.channel_promotion',
+    autonomy_level: 'L2',
+    trigger_event: '双节渠道促销定价：对比全渠道 78 折冲量与核心渠道 92 折阶梯促销',
+    facts: {
+      base_price_cny: 500,
+      unit_cost_cny: 250,
+      baseline_volume: 1200,
+      available_stock_qty: 1800,
+      promo_budget_cny: 100000,
+    },
+  },
   {
     id: 'mfg-spec-ok',
     label: '制造业急单（标准推荐）',
@@ -98,34 +167,17 @@ const SCENARIO_PRESETS: ScenarioPreset[] = [
   },
   {
     id: 'mfg-missing',
-    label: '制造业急单（缺数拒猜）',
+    label: '缺数拒猜演示（NEEDS_INPUT）',
     hint: '缺少安全库存与产线可用工时，演示待补齐关键数据表单',
     method_id: 'mfg-order-quote-gate@1.0.0',
     decision_domain: 'manufacturing.order_acceptance',
     autonomy_level: 'L2',
-    trigger_event: '客户发起紧急询价但 MES 实时工时与安全库存尚未回传',
+    trigger_event: '客户发起紧急询价但实时工时与安全库存尚未回传',
     facts: {
       order_qty: 500,
       target_unit_price: 420,
       unit_bom_cost: 300,
       hours_per_unit: 0.12,
-    },
-  },
-  {
-    id: 'mfg-refused',
-    label: '超边界显式拒答（REFUSED）',
-    hint: '订单量 6000 套超过已验证方法上限 5000 套，演示阶段三诚实拒答',
-    method_id: 'mfg-order-quote-gate@1.0.0',
-    decision_domain: 'manufacturing.order_acceptance',
-    autonomy_level: 'L2',
-    trigger_event: '客户请求紧急加单 6000 套（超出本求解器已验证的最大单批产能边界）',
-    facts: {
-      order_qty: 6000,
-      target_unit_price: 420,
-      unit_bom_cost: 300,
-      line_available_hours: 42,
-      hours_per_unit: 0.12,
-      material_safety_stock: 300,
     },
   },
   {
@@ -159,22 +211,6 @@ const SCENARIO_PRESETS: ScenarioPreset[] = [
       partner_a_payment_days: 30,
       partner_b_payment_days: 60,
       cash_reserve_cny: 1000000,
-    },
-  },
-  {
-    id: 'sales-promo-tier',
-    label: '渠道促销梯度与动态定价',
-    hint: '受促销预算与净贡献毛利率红线约束，对比大促冲量与分层阶梯促销',
-    method_id: 'sales-promo-pricing@1.0.0',
-    decision_domain: 'commercial.channel_promotion',
-    autonomy_level: 'L2',
-    trigger_event: '双节渠道促销定价：对比全渠道 78 折冲量与核心渠道 92 折阶梯促销',
-    facts: {
-      base_price_cny: 500,
-      unit_cost_cny: 250,
-      baseline_volume: 1200,
-      available_stock_qty: 1800,
-      promo_budget_cny: 100000,
     },
   },
 ]
@@ -269,8 +305,44 @@ export function DecisionsPage() {
   const [methodsLoading, setMethodsLoading] = useState(true)
   const [methodsErr, setMethodsErr] = useState<unknown>(null)
 
+  // Workbench 入口模式（问题驱动 / 数据驱动 / 模板表单）与十万级仿真配置
+  const modeParam = searchParams.get('mode') as EntryMode | null
+  const turnIdParam = searchParams.get('turnId')?.trim() || ''
+  const [entryMode, setEntryMode] = useState<EntryMode>(() => {
+    if (modeParam === 'data' || turnIdParam) return 'data'
+    if (modeParam === 'template') return 'template'
+    return 'problem'
+  })
+  const [problemPrompt, setProblemPrompt] = useState(
+    () => searchParams.get('trigger')?.trim() || PROBLEM_EXAMPLES[0].text,
+  )
+  const [mcTrials, setMcTrials] = useState<number>(100000)
+  const [draftBusy, setDraftBusy] = useState(false)
+  const [draftSummary, setDraftSummary] = useState<{
+    archetypeLabel: string
+    notes: string[]
+    customRequest: Record<string, unknown> | null
+    discoveredMetrics: Array<{ key: string; name: string; unit?: string }>
+    discoveredEntities: Array<{ key: string; label: string; constraint_count: number; action_count: number }>
+  } | null>(null)
+  const [groundCatalog, setGroundCatalog] = useState<{
+    metrics: Array<{ key: string; name: string; unit?: string; description?: string; source_id: string; uri: string }>
+    entities: Array<{ key: string; label: string; description?: string; constraint_count: number; action_count: number; uri: string }>
+    datasources: Array<{ id: string; name: string; kind: string; description?: string; tables: Array<{ name: string; has_catalog: boolean; columns: string[] }> }>
+    caliber_workflows: Array<{ workflow_id: string; name: string; published_version: number; uri: string }>
+  }>({ metrics: [], entities: [], datasources: [], caliber_workflows: [] })
+  const [dataPickMetrics, setDataPickMetrics] = useState<string[]>([])
+  const [dataPickEntities, setDataPickEntities] = useState<string[]>([])
+  const [dataPickDs, setDataPickDs] = useState('')
+  const [dataPickTable, setDataPickTable] = useState('')
+  const [bindMetricKey, setBindMetricKey] = useState('')
+  const [bindFactTarget, setBindFactTarget] = useState('')
+  const [bindEntityKey, setBindEntityKey] = useState('')
+  const [bindCaliberId, setBindCaliberId] = useState('')
+  const [lastCatalogDiags, setLastCatalogDiags] = useState<Array<{ severity: string; code: string; message: string }>>([])
+
   // Workbench 结构化表单状态（默认隐藏裸 JSON，提供开发者模式切换）
-  const [selectedMethodId, setSelectedMethodId] = useState('mfg-order-quote-gate@1.0.0')
+  const [selectedMethodId, setSelectedMethodId] = useState('universal-resource-allocation@1.0.0')
   const [triggerEvent, setTriggerEvent] = useState(
     () => searchParams.get('trigger')?.trim() || SCENARIO_PRESETS[0].trigger_event,
   )
@@ -597,10 +669,16 @@ export function DecisionsPage() {
     }
   }, [isBuilder, tab])
 
-  // 同步外部导航带来的 ?trigger= 参数（如从异动归因卡跳转）
+  // 同步外部导航带来的 ?trigger= / ?mode= / ?turnId= 参数（如从问数或异动归因卡跳转）
   useEffect(() => {
-    if (triggerParam) setTriggerEvent(triggerParam)
-  }, [triggerParam])
+    if (triggerParam) {
+      setTriggerEvent(triggerParam)
+      setProblemPrompt(triggerParam)
+    }
+    if (modeParam === 'data' || turnIdParam) setEntryMode('data')
+    else if (modeParam === 'template') setEntryMode('template')
+    else if (modeParam === 'problem') setEntryMode('problem')
+  }, [triggerParam, modeParam, turnIdParam])
 
   // 同步外部导航带来的 ?replayJob= 参数（含已在 /decisions 页面内点击后台任务中心跳转）
   useEffect(() => {
@@ -630,6 +708,12 @@ export function DecisionsPage() {
     let alive = true
     void loadMethods()
     void loadLogsAndCalibration()
+    void api.harness
+      .getDecisionGroundingCatalog()
+      .then((cat) => {
+        if (alive && cat) setGroundCatalog(cat)
+      })
+      .catch(() => {})
     if (tab === 'ops') void loadOps(false)
     void api.harness
       .listDecisionJobs({ activeOnly: true, limit: 10 })
@@ -807,18 +891,110 @@ export function DecisionsPage() {
       .filter(Boolean)
     return {
       method_id: selectedMethodId || undefined,
-      decision_domain: m?.decision_domain || 'manufacturing.order_acceptance',
+      decision_domain: m?.decision_domain || 'general.scenario_decision',
       ...(autonomyOverride ? { autonomy_level: autonomyOverride } : {}),
       trigger_event: triggerEvent.trim() || `${m?.title || '企业决策'}推演评估`,
       facts: mergedFacts,
       ...(parsedRefs.length ? { context_refs: parsedRefs } : {}),
       policy_overrides: mergedPolicy,
       ...(hardConstraints.length ? { hard_constraints: hardConstraints } : {}),
-      simulation_config: exploreSpace
-        ? { explore_action_space: true, mc_trials: 120 }
-        : { explore_action_space: false, mc_trials: 60 },
+      simulation_config: {
+        mode: exploreSpace ? 'lhs' : 'monte_carlo',
+        explore_action_space: exploreSpace,
+        mc_trials: mcTrials,
+        run_monte_carlo: mcTrials > 0,
+      },
       shadow: shadowMode,
     }
+  }
+
+  const runDraftAndEvaluate = async (
+    kind: 'problem' | 'data',
+    executeImmediately: boolean,
+  ) => {
+    if (kind === 'problem' && !problemPrompt.trim()) {
+      toast.warn('请先描述要权衡的业务决策问题')
+      return
+    }
+    if (kind === 'data' && !turnIdParam && dataPickMetrics.length === 0 && !dataPickTable && dataPickEntities.length === 0) {
+      toast.warn('请至少勾选一项受管口径、数据表或业务实体作为决策数据起点')
+      return
+    }
+    setDraftBusy(true)
+    try {
+      const res = await api.harness.draftDecision({
+        mode: kind === 'data' && turnIdParam ? 'turn' : kind,
+        problem: problemPrompt.trim(),
+        datasource: dataPickDs || undefined,
+        table: dataPickTable || undefined,
+        metric_keys: dataPickMetrics,
+        entity_keys: dataPickEntities,
+        turn_id: turnIdParam || undefined,
+        mc_trials: mcTrials,
+      })
+      const req = res.decision_request
+      const mid = String(req.method_id || 'universal-scenario-decision@1.0.0')
+      setSelectedMethodId(mid)
+      setTriggerEvent(String(req.trigger_event || problemPrompt.trim()))
+      const reqFacts = (req.facts as Record<string, unknown>) ?? {}
+      const reqPolicy = (req.policy_overrides as Record<string, unknown>) ?? {}
+      setFactsJson(JSON.stringify(reqFacts, null, 2))
+      setPolicyJson(JSON.stringify(reqPolicy, null, 2))
+      setFactValues(
+        Object.fromEntries(
+          Object.entries(reqFacts)
+            .filter(([, v]) => typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean')
+            .map(([k, v]) => [k, String(v)]),
+        ),
+      )
+      const refs = Array.isArray(req.context_refs) ? (req.context_refs as string[]) : []
+      setContextRefsText(refs.join('\n'))
+      setDraftSummary({
+        archetypeLabel: res.archetype_label,
+        notes: res.notes ?? [],
+        customRequest: req,
+        discoveredMetrics: res.discovered_metrics ?? [],
+        discoveredEntities: res.discovered_entities ?? [],
+      })
+      if (executeImmediately) {
+        setExecResult(null)
+        const evalPayload = {
+          ...req,
+          ...(autonomyOverride ? { autonomy_level: autonomyOverride } : {}),
+          shadow: shadowMode,
+          simulation_config: {
+            ...((req.simulation_config as Record<string, unknown>) ?? {}),
+            explore_action_space: exploreSpace,
+            mc_trials: mcTrials,
+            run_monte_carlo: mcTrials > 0,
+          },
+        }
+        const job = await api.harness.createDecisionJob({ kind: 'evaluate', request: evalPayload })
+        attachEvalJobStream(job)
+        toast.ok(`已按「${res.archetype_label}」自动建模并启动 ${mcTrials.toLocaleString('zh-CN')} 次向量化仿真`)
+      } else {
+        setEntryMode('template')
+        if (Array.isArray(reqFacts.options_spec)) setDevJsonMode(true)
+        toast.ok(`已生成「${res.archetype_label}」决策模型草稿，可在左侧微调后推演`)
+      }
+    } catch (e) {
+      toast.error(e)
+    } finally {
+      setDraftBusy(false)
+    }
+  }
+
+  const appendContextRef = (uri: string) => {
+    const clean = uri.trim()
+    if (!clean) return
+    setContextRefsText((prev) => {
+      const existing = prev
+        .split(/[\n,]/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+      if (existing.includes(clean)) return prev
+      return [...existing, clean].join('\n')
+    })
   }
 
   // 主 CTA：提交服务端后台解耦评估作业（202），刷新页面不丢失进度
@@ -960,11 +1136,17 @@ export function DecisionsPage() {
         }
       }
       const cCnt = res.ontology_hard_constraints?.length ?? 0
+      const aCnt = res.ontology_action_bindings?.length ?? 0
       const fCnt = Object.keys(res.facts ?? {}).length
+      setLastCatalogDiags(res.catalog_diagnostics ?? [])
       if (res.unresolved_refs?.length && fCnt === 0 && cCnt === 0) {
         toast.warn(`未能拉取事实：${res.unresolved_refs[0].reason}`)
       } else {
-        toast.ok(`实时取数完成：回填 ${fCnt} 项业务事实${cCnt > 0 ? `，注入 ${cCnt} 条本体硬约束` : ''}`)
+        toast.ok(
+          `实时取数完成：回填 ${fCnt} 项业务事实`
+          + (cCnt > 0 ? `，注入 ${cCnt} 条本体硬约束` : '')
+          + (aCnt > 0 ? `，挂载 ${aCnt} 项本体执行动作` : ''),
+        )
       }
     } catch (e) {
       toast.error(e)
@@ -1512,11 +1694,276 @@ export function DecisionsPage() {
         {/* ==================== Tab 1：推演工作台 ==================== */}
         {tab === 'workbench' && isBuilder && (
           <div className="mx-auto flex w-full max-w-[1600px] flex-col gap-4 lg:flex-row lg:items-start">
-            {/* 左侧业务输入表单面板 */}
-            <aside className="min-w-0 w-full shrink-0 space-y-3 lg:w-[370px] xl:w-[400px]">
+            {/* 左侧三入口决策建模面板（从问题开始 / 从数据开始 / 从模板开始） */}
+            <aside className="min-w-0 w-full shrink-0 space-y-3 lg:w-[385px] xl:w-[415px]">
               <div className="space-y-3 rounded-lg border bg-panel p-3.5 text-xs">
+                {/* 入口模式切换条 */}
+                <div className="grid grid-cols-3 gap-1 rounded-md border bg-bg p-1 text-2xs" role="tablist" aria-label="决策构建起点">
+                  {(
+                    [
+                      { key: 'problem', label: '从问题开始', Icon: MessageSquare },
+                      { key: 'data', label: '从数据开始', Icon: Database },
+                      { key: 'template', label: '模板与表单', Icon: Layers },
+                    ] as const
+                  ).map(({ key, label, Icon }) => (
+                    <button
+                      key={key}
+                      type="button"
+                      role="tab"
+                      aria-selected={entryMode === key}
+                      onClick={() => setEntryMode(key)}
+                      data-decision-entry-mode={key}
+                      className={clsx(
+                        'inline-flex items-center justify-center gap-1 rounded px-2 py-1.5 font-medium transition-colors',
+                        entryMode === key ? 'bg-accent-soft text-[var(--accent)]' : 'text-dim hover:text-fg',
+                      )}
+                    >
+                      <Icon size={12} aria-hidden /> {label}
+                    </button>
+                  ))}
+                </div>
+
+                {/* 通用仿真规模选择器（所有入口共用，支持十万级向量化蒙特卡洛） */}
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded border bg-bg px-2.5 py-1.5 text-2xs">
+                  <span className="font-medium text-dim">向量化仿真次数</span>
+                  <select
+                    aria-label="选择蒙特卡洛仿真次数"
+                    className="field w-auto shrink-0 py-0.5 text-2xs"
+                    value={mcTrials}
+                    onChange={(e) => setMcTrials(Number(e.target.value))}
+                    data-decision-mc-trials=""
+                  >
+                    {MC_TRIAL_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>{opt.label}</option>
+                    ))}
+                  </select>
+                </div>
+
+                {/* ======== 入口 1：从任意业务问题出发（不限行业） ======== */}
+                {entryMode === 'problem' && (
+                  <div className="space-y-3" data-decision-problem-entry="">
+                    <label className="block space-y-1">
+                      <span className="font-medium text-fg">描述您的业务决策问题（任意行业）</span>
+                      <textarea
+                        rows={3}
+                        className="field text-xs"
+                        placeholder="例如：SaaS 续费季要不要给年付客户打 85 折？或：Q4 营销预算 100 万怎么在 3 个渠道分配？"
+                        value={problemPrompt}
+                        onChange={(e) => setProblemPrompt(e.target.value)}
+                        data-decision-problem-input=""
+                      />
+                    </label>
+
+                    <div className="space-y-1.5">
+                      <div className="text-2xs text-faint">跨行业灵感示例（点击填入）</div>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        {PROBLEM_EXAMPLES.map((ex) => (
+                          <button
+                            key={ex.label}
+                            type="button"
+                            className="rounded border bg-bg px-2 py-1.5 text-left text-2xs text-dim transition-colors hover:border-[var(--accent)] hover:text-fg"
+                            onClick={() => setProblemPrompt(ex.text)}
+                          >
+                            {ex.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-2xs text-dim">
+                      <label className="inline-flex items-center gap-1.5">
+                        <input
+                          type="checkbox"
+                          className="accent-[var(--accent)]"
+                          checked={shadowMode}
+                          onChange={(e) => setShadowMode(e.target.checked)}
+                        />
+                        <span>影子模式（仅演练留痕）</span>
+                      </label>
+                      <button
+                        type="button"
+                        className="text-[var(--accent)] hover:underline"
+                        disabled={draftBusy}
+                        onClick={() => void runDraftAndEvaluate('problem', false)}
+                      >
+                        仅生成草稿先核对参数 →
+                      </button>
+                    </div>
+
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary w-full justify-center"
+                      disabled={draftBusy || isEvalRunning}
+                      onClick={() => void runDraftAndEvaluate('problem', true)}
+                      data-decision-problem-run=""
+                    >
+                      {draftBusy || isEvalRunning ? <Spinner size={12} /> : <Sparkles size={12} aria-hidden />}
+                      {draftBusy ? '正在检索口径并生成模型…' : isEvalRunning ? '后台推演执行中…' : `智能建模并执行 ${mcTrials.toLocaleString('zh-CN')} 次仿真`}
+                    </button>
+
+                    {draftSummary && (
+                      <div className="space-y-1 rounded border bg-bg p-2.5 text-2xs text-dim">
+                        <div className="font-medium text-fg">已匹配模型：{draftSummary.archetypeLabel}</div>
+                        {draftSummary.notes.map((n, i) => (
+                          <div key={i}>· {n}</div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* ======== 入口 2：从真实数据 / 受管口径 / 本体 / 问数轮次出发 ======== */}
+                {entryMode === 'data' && (
+                  <div className="space-y-3" data-decision-data-entry="">
+                    {turnIdParam && (
+                      <div className="rounded border border-[var(--accent)]/40 bg-accent-soft/15 px-2.5 py-2 text-2xs text-fg">
+                        已关联问数轮次证据快照（<span className="mono">{turnIdParam.slice(0, 10)}</span>），系统将直接复用该轮实测数据拟合分布。
+                      </div>
+                    )}
+
+                    {/* 选择受管口径指标 */}
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-2xs">
+                        <span className="font-medium text-fg">1. 勾选受管口径指标（自动拉取历史波动）</span>
+                        <span className="text-faint">{groundCatalog.metrics.length} 项可用</span>
+                      </div>
+                      {groundCatalog.metrics.length === 0 ? (
+                        <div className="rounded border bg-bg px-2.5 py-2 text-2xs text-faint">
+                          暂无已启用受管口径，可前往「口径」页定义，或直接在下方选择数据表。
+                        </div>
+                      ) : (
+                        <div className="max-h-28 space-y-1 overflow-y-auto rounded border bg-bg p-2 text-2xs">
+                          {groundCatalog.metrics.map((m) => {
+                            const checked = dataPickMetrics.includes(m.key)
+                            return (
+                              <label key={m.key} className="flex cursor-pointer items-center justify-between gap-2 rounded px-1 py-0.5 hover:bg-hover">
+                                <span className="inline-flex min-w-0 items-center gap-1.5">
+                                  <input
+                                    type="checkbox"
+                                    className="accent-[var(--accent)]"
+                                    checked={checked}
+                                    onChange={() =>
+                                      setDataPickMetrics((prev) =>
+                                        prev.includes(m.key) ? prev.filter((x) => x !== m.key) : [...prev, m.key],
+                                      )
+                                    }
+                                  />
+                                  <span className="truncate text-fg">{m.name}</span>
+                                </span>
+                                <span className="mono shrink-0 text-faint">{m.key}</span>
+                              </label>
+                            )
+                          })}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* 选择数据源 + 数据目录表 */}
+                    <div className="space-y-1.5">
+                      <div className="text-2xs font-medium text-fg">2. 选择数据源与业务表（自动抽样拟合分布）</div>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <select
+                          aria-label="选择数据源"
+                          className="field text-2xs"
+                          value={dataPickDs}
+                          onChange={(e) => {
+                            setDataPickDs(e.target.value)
+                            setDataPickTable('')
+                          }}
+                        >
+                          <option value="">不选数据表</option>
+                          {groundCatalog.datasources.map((ds) => (
+                            <option key={ds.id} value={ds.name}>{ds.name}（{ds.tables.length} 表）</option>
+                          ))}
+                        </select>
+                        <select
+                          aria-label="选择物理表"
+                          className="field text-2xs"
+                          disabled={!dataPickDs}
+                          value={dataPickTable}
+                          onChange={(e) => setDataPickTable(e.target.value)}
+                        >
+                          <option value="">选择业务表</option>
+                          {(groundCatalog.datasources.find((d) => d.name === dataPickDs)?.tables ?? []).map((t) => (
+                            <option key={t.name} value={t.name}>
+                              {t.name}{t.has_catalog ? ' · 已建目录' : ''}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+
+                    {/* 选择业务实体（注入本体硬约束与 Stage 6 动作） */}
+                    {groundCatalog.entities.length > 0 && (
+                      <div className="space-y-1">
+                        <div className="text-2xs font-medium text-fg">3. 关联标准业务实体（注入硬约束与写回动作）</div>
+                        <div className="max-h-24 space-y-1 overflow-y-auto rounded border bg-bg p-2 text-2xs">
+                          {groundCatalog.entities.map((ent) => {
+                            const checked = dataPickEntities.includes(ent.key)
+                            return (
+                              <label key={ent.key} className="flex cursor-pointer items-center justify-between gap-2 rounded px-1 py-0.5 hover:bg-hover">
+                                <span className="inline-flex min-w-0 items-center gap-1.5">
+                                  <input
+                                    type="checkbox"
+                                    className="accent-[var(--accent)]"
+                                    checked={checked}
+                                    onChange={() =>
+                                      setDataPickEntities((prev) =>
+                                        prev.includes(ent.key) ? prev.filter((x) => x !== ent.key) : [...prev, ent.key],
+                                      )
+                                    }
+                                  />
+                                  <span className="truncate text-fg">{ent.label}</span>
+                                </span>
+                                <span className="shrink-0 text-faint">
+                                  {ent.constraint_count} 约束 · {ent.action_count} 动作
+                                </span>
+                              </label>
+                            )
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    <label className="block space-y-1">
+                      <span className="text-2xs text-dim">决策目标与背景说明（可选）</span>
+                      <input
+                        type="text"
+                        className="field text-xs"
+                        placeholder="例如：基于近 60 天数据评估调价或预算调整方案"
+                        value={problemPrompt}
+                        onChange={(e) => setProblemPrompt(e.target.value)}
+                      />
+                    </label>
+
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-primary flex-1 justify-center"
+                        disabled={draftBusy || isEvalRunning}
+                        onClick={() => void runDraftAndEvaluate('data', true)}
+                        data-decision-data-run=""
+                      >
+                        {draftBusy || isEvalRunning ? <Spinner size={12} /> : <Database size={12} aria-hidden />}
+                        {draftBusy ? '正在读取数据拟合分布…' : '从数据生成并执行仿真'}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        disabled={draftBusy}
+                        onClick={() => void runDraftAndEvaluate('data', false)}
+                      >
+                        仅草拟
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* ======== 入口 3：模板与结构化表单（兼容全部通用与行业模板 + 可视化事实绑定器） ======== */}
+                {entryMode === 'template' && (
+                  <>
                 <div className="flex items-center justify-between gap-2">
-                  <span className="font-semibold text-fg">决策情景与业务事实</span>
+                  <span className="font-semibold text-fg">求解模板与业务事实</span>
                   <div className="flex items-center gap-1">
                     <button
                       type="button"
@@ -1544,18 +1991,31 @@ export function DecisionsPage() {
                   <Skeleton rows={4} />
                 ) : (
                   <label className="block space-y-1">
-                    <span className="text-2xs text-dim">选择垂直行业求解方法</span>
+                    <span className="text-2xs text-dim">选择求解方法（含跨行业通用与垂直行业）</span>
                     <select
                       className="field text-xs"
                       aria-label="选择决策求解方法"
                       value={selectedMethodId}
                       onChange={(e) => switchMethod(e.target.value)}
                     >
-                      {methods.map((m) => (
-                        <option key={m.method_id} value={m.method_id}>
-                          {m.title}（默认 {m.default_autonomy}）
-                        </option>
-                      ))}
+                      <optgroup label="跨行业通用求解器">
+                        {methods
+                          .filter((m) => m.decision_domain.startsWith('general.'))
+                          .map((m) => (
+                            <option key={m.method_id} value={m.method_id}>
+                              {m.title}（默认 {m.default_autonomy}）
+                            </option>
+                          ))}
+                      </optgroup>
+                      <optgroup label="商业与供应链垂直求解器">
+                        {methods
+                          .filter((m) => !m.decision_domain.startsWith('general.'))
+                          .map((m) => (
+                            <option key={m.method_id} value={m.method_id}>
+                              {m.title}（默认 {m.default_autonomy}）
+                            </option>
+                          ))}
+                      </optgroup>
                     </select>
                   </label>
                 )}
@@ -1570,15 +2030,17 @@ export function DecisionsPage() {
                 )}
 
                 {/* 典型业务场景快捷载入 */}
-                <div className="space-y-1.5">
-                  <div className="text-2xs text-dim">快捷载入典型业务场景</div>
-                  <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-1">
+                <details className="rounded border bg-bg px-2.5 py-2 text-2xs">
+                  <summary className="cursor-pointer font-medium text-dim select-none">
+                    快捷载入跨行业示例场景（{SCENARIO_PRESETS.length} 个）
+                  </summary>
+                  <div className="mt-2 grid grid-cols-1 gap-1.5">
                     {SCENARIO_PRESETS.map((p) => (
                       <button
                         key={p.id}
                         type="button"
                         data-decision-preset={p.id}
-                        className="rounded-md border bg-bg px-2.5 py-2 text-left transition-colors hover:border-[var(--accent)] hover:bg-hover"
+                        className="rounded-md border bg-panel px-2.5 py-1.5 text-left transition-colors hover:border-[var(--accent)] hover:bg-hover"
                         onClick={() => applyPreset(p)}
                       >
                         <div className="text-xs font-medium text-fg">{p.label}</div>
@@ -1586,7 +2048,7 @@ export function DecisionsPage() {
                       </button>
                     ))}
                   </div>
-                </div>
+                </details>
 
                 <label className="block space-y-1">
                   <span className="text-2xs text-dim">业务触发事件说明</span>
@@ -1694,18 +2156,125 @@ export function DecisionsPage() {
                         </div>
                       </details>
                     )}
+
+                    {/* 可视化事实与本体绑定器（直接点选口径 / 实体 / 口径工作流，无需手敲 URI） */}
                     <details className="rounded border bg-bg px-2.5 py-2 text-2xs" data-decision-live-grounding="">
                       <summary className="cursor-pointer font-medium text-dim select-none">
-                        绑定实时指标 / 数据源 / 业务实体（可选）
+                        可视化事实与本体绑定（口径 · 实体 · 数据目录校验）
                       </summary>
                       <div className="mt-2 space-y-2">
+                        {groundCatalog.metrics.length > 0 && (
+                          <div className="flex items-center gap-1">
+                            <select
+                              aria-label="选择受管口径"
+                              className="field flex-1 text-2xs"
+                              value={bindMetricKey}
+                              onChange={(e) => setBindMetricKey(e.target.value)}
+                            >
+                              <option value="">选择受管口径…</option>
+                              {groundCatalog.metrics.map((m) => (
+                                <option key={m.key} value={m.key}>{m.name}（{m.key}）</option>
+                              ))}
+                            </select>
+                            <select
+                              aria-label="映射到事实字段"
+                              className="field w-28 text-2xs"
+                              value={bindFactTarget}
+                              onChange={(e) => setBindFactTarget(e.target.value)}
+                            >
+                              <option value="">自动同名</option>
+                              {(selectedMethod?.fact_schema ?? []).map((f) => (
+                                <option key={f.key} value={f.key}>{f.label}</option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              className="btn btn-xs shrink-0"
+                              disabled={!bindMetricKey}
+                              onClick={() => {
+                                appendContextRef(
+                                  bindFactTarget
+                                    ? `metric://${bindMetricKey}?fact=${bindFactTarget}`
+                                    : `metric://${bindMetricKey}`,
+                                )
+                                setBindMetricKey('')
+                              }}
+                            >
+                              <Plus size={11} aria-hidden />
+                            </button>
+                          </div>
+                        )}
+                        {groundCatalog.entities.length > 0 && (
+                          <div className="flex items-center gap-1">
+                            <select
+                              aria-label="选择标准业务实体"
+                              className="field flex-1 text-2xs"
+                              value={bindEntityKey}
+                              onChange={(e) => setBindEntityKey(e.target.value)}
+                            >
+                              <option value="">选择标准业务实体（注入约束与动作）…</option>
+                              {groundCatalog.entities.map((ent) => (
+                                <option key={ent.key} value={ent.key}>
+                                  {ent.label}（{ent.constraint_count} 约束 / {ent.action_count} 动作）
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              className="btn btn-xs shrink-0"
+                              disabled={!bindEntityKey}
+                              onClick={() => {
+                                appendContextRef(`entity://${bindEntityKey}`)
+                                setBindEntityKey('')
+                              }}
+                            >
+                              <Plus size={11} aria-hidden />
+                            </button>
+                          </div>
+                        )}
+                        {groundCatalog.caliber_workflows.length > 0 && (
+                          <div className="flex items-center gap-1">
+                            <select
+                              aria-label="选择已发布口径工作流"
+                              className="field flex-1 text-2xs"
+                              value={bindCaliberId}
+                              onChange={(e) => setBindCaliberId(e.target.value)}
+                            >
+                              <option value="">选择受管口径工作流…</option>
+                              {groundCatalog.caliber_workflows.map((cw) => (
+                                <option key={cw.workflow_id} value={cw.workflow_id}>
+                                  {cw.name}（v{cw.published_version}）
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              className="btn btn-xs shrink-0"
+                              disabled={!bindCaliberId}
+                              onClick={() => {
+                                appendContextRef(`caliber://${bindCaliberId}`)
+                                setBindCaliberId('')
+                              }}
+                            >
+                              <Plus size={11} aria-hidden />
+                            </button>
+                          </div>
+                        )}
                         <textarea
                           rows={2}
                           className="field mono text-2xs"
-                          placeholder={'每行一条，例如：\nmetric://gross_margin_rate?fact=target_unit_price\nentity://production_line'}
+                          placeholder={'已绑定引用列表（每行一条，支持 metric://、entity://、caliber://、sql://）'}
                           value={contextRefsText}
                           onChange={(e) => setContextRefsText(e.target.value)}
                         />
+                        {lastCatalogDiags.length > 0 && (
+                          <div className="space-y-0.5 rounded border border-[var(--warn)]/40 bg-panel p-2 text-2xs text-[var(--warn)]">
+                            <div className="font-medium">数据目录语义防错提醒：</div>
+                            {lastCatalogDiags.slice(0, 3).map((d, i) => (
+                              <div key={i}>· [{d.code}] {d.message}</div>
+                            ))}
+                          </div>
+                        )}
                         <button
                           type="button"
                           className="btn btn-xs w-full justify-center"
@@ -1713,7 +2282,7 @@ export function DecisionsPage() {
                           onClick={() => void handleGroundFacts()}
                           data-decision-ground-facts-btn=""
                         >
-                          {groundingBusy ? <Spinner size={11} /> : <RefreshCw size={11} aria-hidden />} 从数据源与本体拉取实时事实
+                          {groundingBusy ? <Spinner size={11} /> : <RefreshCw size={11} aria-hidden />} 从数据源、口径与本体拉取实时事实
                         </button>
                       </div>
                     </details>
@@ -1750,7 +2319,7 @@ export function DecisionsPage() {
                     data-decision-evaluate-stream=""
                   >
                     {isEvalRunning ? <Spinner size={12} /> : <Play size={12} aria-hidden />}
-                    {isEvalRunning ? '后台推演执行中…' : '开始推演评估'}
+                    {isEvalRunning ? '后台推演执行中…' : `开始推演（${mcTrials.toLocaleString('zh-CN')} 次）`}
                   </button>
                   {isEvalRunning && (
                     <button
@@ -1762,6 +2331,8 @@ export function DecisionsPage() {
                     </button>
                   )}
                 </div>
+                  </>
+                )}
               </div>
             </aside>
 

@@ -9,12 +9,15 @@ from __future__ import annotations
 from contextvars import ContextVar
 
 from agentlab_harness.bus import harness_bus
+from agentlab_harness.decision.composer import draft_decision_from_problem_or_data
 from agentlab_harness.decision.constraints import (
     ConstraintSyntaxError,
     assign_pareto_ranks,
     compute_constraint_slack,
     evaluate_expression,
     evaluate_hard_constraints,
+    evaluate_vectorized_constraints,
+    evaluate_vectorized_expression,
     score_and_rank_options,
     select_pareto_representatives,
 )
@@ -76,6 +79,10 @@ from agentlab_harness.decision.simulation import (
     run_bounded_simulation,
 )
 from agentlab_harness.decision.triggers import DecisionTriggerRegistry
+from agentlab_harness.decision.universal import (
+    build_universal_resource_allocation_method,
+    build_universal_scenario_method,
+)
 
 #: 全局单例企业决策治理引擎
 decision_engine = DecisionEngine(bus=harness_bus)
@@ -140,6 +147,8 @@ __all__ = [
     "assign_pareto_ranks",
     "build_inv_slow_moving_method",
     "build_mfg_order_quote_method",
+    "build_universal_resource_allocation_method",
+    "build_universal_scenario_method",
     "compute_constraint_slack",
     "compute_fact_fingerprint",
     "compute_minimal_fixes",
@@ -147,8 +156,11 @@ __all__ = [
     "compute_step_payload_hash",
     "decision_engine",
     "derive_seed",
+    "draft_decision_from_problem_or_data",
     "evaluate_expression",
     "evaluate_hard_constraints",
+    "evaluate_vectorized_constraints",
+    "evaluate_vectorized_expression",
     "get_active_decision_engine",
     "probe_safety_margins",
     "render_decision_markdown",

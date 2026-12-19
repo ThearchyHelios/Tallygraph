@@ -234,16 +234,32 @@ export interface HarnessSafetyMargin {
   summary?: string
 }
 
+export interface HarnessSimulationHistogram {
+  metric: string
+  edges: number[]
+  counts: number[]
+  total: number
+  p05: number
+  p50: number
+  p95: number
+  mean: number
+}
+
 export interface HarnessSimulationSummary {
   engine: string
   seed?: number | null
   evaluations: number
+  mc_trials?: number
+  vectorized?: boolean
   feasible_count: number
   pareto_count: number
   budget_exhausted: boolean
   elapsed_ms: number
   breach_probability_by_option?: Record<string, number>
+  win_probability_by_option?: Record<string, number>
   percentiles_by_option?: Record<string, Record<string, Record<string, number>>>
+  tail_risk_by_option?: Record<string, Record<string, { mean: number; std: number; p05: number; p95: number; var95: number; cvar95: number }>>
+  histograms_by_option?: Record<string, HarnessSimulationHistogram>
   safety_margins?: HarnessSafetyMargin[]
   minimal_fixes?: HarnessCounterfactualFix[]
   tornado_sensitivity?: Array<{
@@ -281,6 +297,7 @@ export interface HarnessDecisionUiMetric {
 }
 
 export interface HarnessDecisionUiSchema {
+  category?: string
   primary_metrics?: HarnessDecisionUiMetric[]
   default_modes_by_role?: Record<string, 'workbench' | 'approval' | 'audit'>
   visual_plugin?: string
@@ -344,6 +361,7 @@ export interface HarnessDecisionMethod {
   tunable_params?: Array<Record<string, unknown>>
   stress_distributions?: Array<Record<string, unknown>>
   supports_forward_simulation?: boolean
+  supports_vectorized_mc?: boolean
   ui_schema?: HarnessDecisionUiSchema
   golden_cases?: Array<{ case_id?: string; facts: Record<string, unknown> }>
 }
@@ -820,13 +838,58 @@ export const harness = {
     post<Record<string, unknown>>(`/harness/decision-logs/calibration/${encodeURIComponent(proposalId)}/review`, body),
   evaluateDecision: (body: Record<string, unknown>) =>
     post<HarnessDecisionOutput>('/harness/decisions', { ...body, stream: false }),
+  draftDecision: (body: {
+    mode?: 'problem' | 'data' | 'turn'
+    problem?: string
+    datasource?: string
+    table?: string
+    metric_keys?: string[]
+    entity_keys?: string[]
+    turn_id?: string
+    mc_trials?: number
+  }) =>
+    post<{
+      ok: boolean
+      mode: string
+      as_of_timestamp: string
+      archetype: string
+      archetype_label: string
+      recommended_mc_trials: number
+      decision_request: Record<string, unknown>
+      discovered_metrics: Array<{ key: string; name: string; unit?: string; stats?: Record<string, number> }>
+      discovered_entities: Array<{ key: string; label: string; constraint_count: number; action_count: number }>
+      data_profile: Record<string, unknown>
+      notes: string[]
+    }>('/harness/decisions/draft', body),
+  getDecisionGroundingCatalog: () =>
+    get<{
+      metrics: Array<{ key: string; name: string; unit?: string; description?: string; source_id: string; uri: string }>
+      entities: Array<{ key: string; label: string; description?: string; constraint_count: number; action_count: number; uri: string }>
+      datasources: Array<{
+        id: string
+        name: string
+        kind: string
+        description?: string
+        tables: Array<{ name: string; has_catalog: boolean; columns: string[] }>
+      }>
+      caliber_workflows: Array<{ workflow_id: string; name: string; published_version: number; uri: string }>
+    }>('/harness/decisions/grounding-catalog'),
   groundDecisionFacts: (body: { context_refs?: string[]; fact_bindings?: Record<string, string> }) =>
     post<{
       facts: Record<string, unknown>
       fact_timestamps: Record<string, string>
       evidence_refs: HarnessDecisionEvidenceRef[]
       ontology_hard_constraints: string[]
+      ontology_action_bindings?: Array<{
+        entity_key: string
+        entity_label?: string
+        capability: string
+        rollback_capability?: string | null
+        approval_role?: string | null
+        description?: string
+      }>
       ontology_freshness_ttl?: number | null
+      catalog_diagnostics?: Array<{ ref: string; datasource: string; severity: string; code: string; message: string }>
       unresolved_refs: Array<{ ref: string; reason: string }>
       grounded_count: number
     }>('/harness/decisions/ground-facts', body),

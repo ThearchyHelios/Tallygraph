@@ -112,6 +112,7 @@ class DecisionMethodSpec:
     eligibility_fn: Callable[[dict[str, Any], dict[str, Any]], EligibilityResult | dict[str, Any]] | None = None
     solve_fn: Callable[[dict[str, Any], dict[str, Any], dict[str, Any]], dict[str, Any]] | None = None
     forward_model_fn: Callable[[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]], dict[str, Any]] | None = None
+    vectorized_model_fn: Callable[[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]], dict[str, Any]] | None = None
 
     @property
     def base_name(self) -> str:
@@ -142,6 +143,7 @@ class DecisionMethodSpec:
             "fact_schema": list(self.fact_schema),
             "policy_schema": list(self.policy_schema),
             "supports_forward_simulation": self.forward_model_fn is not None,
+            "supports_vectorized_mc": self.vectorized_model_fn is not None,
             "ui_schema": dict(self.ui_schema),
             "golden_cases_count": len(self.golden_cases),
         }
@@ -286,6 +288,65 @@ def _mfg_eval_action(
                 description=f"锁定核心物料 M-104 现有安全库存 {int(min(first_batch_qty, safety_stock))} 套",
             ),
         ],
+    }
+
+
+def _mfg_eval_vec(
+    action: dict[str, Any],
+    facts: dict[str, Any],
+    policy: dict[str, Any],
+    assumptions: dict[str, Any],
+    shock_arrays: dict[str, Any],
+) -> dict[str, Any]:
+    import numpy as np
+
+    n = next((int(a.shape[0]) for a in shock_arrays.values() if hasattr(a, "shape")), 0)
+    if n <= 0:
+        return {}
+    qty = float(facts["order_qty"])
+    mat_pct = np.asarray(shock_arrays.get("material_cost_pct", np.full(n, float(assumptions.get("material_cost_pct", 0.0)))), dtype=np.float64)
+    lab_pct = np.asarray(shock_arrays.get("labor_hours_variance_pct", np.full(n, float(assumptions.get("labor_hours_variance_pct", 0.0)))), dtype=np.float64)
+    bom_unit = float(facts["unit_bom_cost"]) * (1.0 + mat_pct)
+    avail_h = float(facts["line_available_hours"])
+    hpu = float(facts["hours_per_unit"]) * np.maximum(0.2, 1.0 + lab_pct)
+    safety_stock = float(facts["material_safety_stock"])
+    labor_rate = float(facts.get("labor_cost_per_hour", 200))
+    ot_factor = float(assumptions.get("weekend_overtime_factor", 2.0))
+    max_ot_hours = float(policy.get("max_weekend_overtime_hours", 24))
+    air_freight_unit = float(facts.get("rush_air_freight_per_unit", 104.4))
+    split_procure_unit = float(facts.get("split_procurement_surcharge_per_unit", 77.4))
+
+    unit_price = float(action.get("unit_price", facts["target_unit_price"]))
+    first_batch_qty = min(qty, max(0.0, float(action.get("first_batch_qty", qty))))
+    second_batch_qty = qty - first_batch_qty
+
+    b1_hours = first_batch_qty * hpu
+    b1_reg_h = np.minimum(b1_hours, avail_h)
+    b1_ot_h = np.maximum(0.0, b1_hours - avail_h)
+    overflow_h = np.maximum(0.0, b1_ot_h - max_ot_hours)
+    vip_delay_days = np.where(overflow_h > 0.0, np.round(overflow_h / 8.0, 1), 0.0)
+
+    b2_hours = second_batch_qty * hpu
+    labor_cost = (b1_reg_h + b2_hours) * labor_rate + b1_ot_h * labor_rate * ot_factor
+    bom_cost = qty * bom_unit
+    rush_shortage = max(0.0, first_batch_qty - safety_stock)
+    logistics_cost = rush_shortage * air_freight_unit + second_batch_qty * split_procure_unit
+
+    revenue = qty * unit_price
+    total_cost = bom_cost + labor_cost + logistics_cost
+    net_profit = revenue - total_cost
+    margin_rate = net_profit / max(1.0, revenue)
+    base_ot = (first_batch_qty / qty) if (qty > 0 and second_batch_qty == 0) else 0.88
+    on_time_rate = np.maximum(0.0, base_ot - vip_delay_days * 0.15)
+    return {
+        "gross_margin_rate": margin_rate,
+        "net_profit_cny": net_profit,
+        "revenue_cny": np.full(n, revenue, dtype=np.float64),
+        "total_cost_cny": total_cost,
+        "on_time_delivery_rate": on_time_rate,
+        "existing_vip_orders_delay_days": vip_delay_days,
+        "vip_delay_days": vip_delay_days,
+        "overtime_hours": b1_ot_h,
     }
 
 
@@ -570,6 +631,7 @@ def build_mfg_order_quote_method() -> DecisionMethodSpec:
         eligibility_fn=_mfg_check_eligibility,
         solve_fn=_mfg_solve,
         forward_model_fn=_mfg_eval_action,
+        vectorized_model_fn=_mfg_eval_vec,
     )
 
 
@@ -624,6 +686,39 @@ def _inv_eval_action(
             "carrying_drag_cny": _q2(carrying_drag),
         },
         "resource_claims": [],
+    }
+
+
+def _inv_eval_vec(
+    action_params: dict[str, Any],
+    facts: dict[str, Any],
+    policy: dict[str, Any],
+    assumptions: dict[str, Any],
+    shock_arrays: dict[str, Any],
+) -> dict[str, Any]:
+    import numpy as np
+
+    n = next((int(a.shape[0]) for a in shock_arrays.values() if hasattr(a, "shape")), 0)
+    if n <= 0:
+        return {}
+    qty = float(facts["stock_qty"])
+    cost = float(facts["unit_book_cost"])
+    salvage_base = float(facts["salvage_unit_price"])
+    shock = np.asarray(shock_arrays.get("salvage_price_pct", np.full(n, float(assumptions.get("salvage_price_pct", 0.0)))), dtype=np.float64)
+    salvage = np.maximum(0.0, salvage_base * (1.0 + shock))
+    holding_rate = float(assumptions.get("annual_holding_cost_rate", 0.18))
+    sub_qty = min(qty, max(0.0, float(action_params.get("substitute_qty", 0))))
+    clr_qty = min(qty - sub_qty, max(0.0, float(action_params.get("clearance_qty", qty - sub_qty))))
+    book_value = max(1.0, qty * cost)
+    cash_recovered = sub_qty * cost * 0.92 + clr_qty * salvage
+    writeoff = np.maximum(0.0, book_value - cash_recovered) if (sub_qty + clr_qty) > 0 else np.zeros(n, dtype=np.float64)
+    recovery_rate = cash_recovered / book_value
+    carrying_drag = np.full(n, max(0.0, qty - sub_qty - clr_qty) * cost * holding_rate, dtype=np.float64)
+    return {
+        "cash_recovered_cny": cash_recovered,
+        "recovery_rate": recovery_rate,
+        "writeoff_value_cny": writeoff,
+        "carrying_drag_cny": carrying_drag,
     }
 
 
@@ -824,6 +919,7 @@ def build_inv_slow_moving_method() -> DecisionMethodSpec:
         eligibility_fn=_inv_check_eligibility,
         solve_fn=_inv_solve,
         forward_model_fn=_inv_eval_action,
+        vectorized_model_fn=_inv_eval_vec,
     )
 
 
@@ -838,7 +934,13 @@ class DecisionMethodRegistry:
                 build_proc_partner_allocation_method,
                 build_sales_promo_pricing_method,
             )
+            from agentlab_harness.decision.universal import (
+                build_universal_resource_allocation_method,
+                build_universal_scenario_method,
+            )
 
+            self.register_spec(build_universal_scenario_method())
+            self.register_spec(build_universal_resource_allocation_method())
             self.register_spec(build_mfg_order_quote_method())
             self.register_spec(build_inv_slow_moving_method())
             self.register_spec(build_proc_partner_allocation_method())
@@ -876,6 +978,7 @@ class DecisionMethodRegistry:
         ui_schema: dict[str, Any] | None = None,
         eligibility_fn: Callable[[dict[str, Any], dict[str, Any]], EligibilityResult | dict[str, Any]] | None = None,
         forward_model_fn: Callable[[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]], dict[str, Any]] | None = None,
+        vectorized_model_fn: Callable[[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]], dict[str, Any]] | None = None,
         policy_version: str = "pol_custom_v1",
     ) -> Any:
         """装饰器：将纯函数垂直求解器注册到当前 Harness 实例。"""
@@ -913,6 +1016,7 @@ class DecisionMethodRegistry:
                 eligibility_fn=eligibility_fn,
                 solve_fn=fn,
                 forward_model_fn=forward_model_fn,
+                vectorized_model_fn=vectorized_model_fn,
             )
             self.register_spec(spec)
             return fn

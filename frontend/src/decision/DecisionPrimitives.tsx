@@ -1889,6 +1889,181 @@ function UncertaintyIntervalChart({ output }: { output: HarnessDecisionOutput })
   )
 }
 
+export function SimulationDistributionChart({ output }: { output: HarnessDecisionOutput }) {
+  const sim = output.simulation_summary
+  const histograms = sim?.histograms_by_option ?? {}
+  const winProbs = sim?.win_probability_by_option ?? {}
+  const tailRisks = sim?.tail_risk_by_option ?? {}
+  const optIds = Object.keys(histograms)
+  const [selectedOptId, setSelectedOptId] = useState<string>(
+    () => (output.recommended_option_id && histograms[output.recommended_option_id] ? output.recommended_option_id : optIds[0] ?? ''),
+  )
+
+  useEffect(() => {
+    if (output.recommended_option_id && histograms[output.recommended_option_id]) {
+      setSelectedOptId(output.recommended_option_id)
+    } else if (optIds.length > 0 && !histograms[selectedOptId]) {
+      setSelectedOptId(optIds[0])
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [output.decision_id, output.recommended_option_id])
+
+  const metrics = useMemo(() => resolveMetricSpecs(output), [output])
+  const hasWinProbs = Object.keys(winProbs).length > 0
+  if (!sim || (optIds.length === 0 && !hasWinProbs)) return null
+
+  const activeOptId = histograms[selectedOptId] ? selectedOptId : optIds[0]
+  const hist = activeOptId ? histograms[activeOptId] : undefined
+  const metricSpec = metrics.find((m) => m.key === hist?.metric) ?? metrics[0]
+  const tail = activeOptId && hist ? tailRisks[activeOptId]?.[hist.metric] : undefined
+
+  const maxCount = hist ? Math.max(1, ...hist.counts) : 1
+  const edgeMin = hist && hist.edges.length > 0 ? hist.edges[0] : 0
+  const edgeMax = hist && hist.edges.length > 1 ? hist.edges[hist.edges.length - 1] : 1
+  const edgeSpan = Math.max(1e-9, edgeMax - edgeMin)
+  const xPct = (v: number) => Math.max(0, Math.min(100, ((v - edgeMin) / edgeSpan) * 100))
+
+  return (
+    <div className="space-y-3 rounded-lg border bg-panel p-3.5 text-xs" data-decision-distribution-chart="">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="font-semibold text-fg">大规模情景分布与尾部风险</span>
+          {sim.mc_trials && sim.mc_trials > 0 ? (
+            <span className="mono rounded bg-accent-soft px-1.5 py-0.5 text-2xs font-medium text-[var(--accent)]">
+              {sim.mc_trials.toLocaleString('zh-CN')} 次{sim.vectorized ? '向量化仿真' : '蒙特卡洛'} · {sim.elapsed_ms}ms
+            </span>
+          ) : null}
+        </div>
+        {optIds.length > 1 && (
+          <div className="inline-flex flex-wrap gap-1 text-2xs" role="group" aria-label="切换查看方案分布">
+            {optIds.map((oid) => (
+              <button
+                key={oid}
+                type="button"
+                className={clsx(
+                  'mono rounded border px-2 py-0.5 transition-colors',
+                  activeOptId === oid
+                    ? 'border-[var(--accent)] bg-accent-soft font-medium text-[var(--accent)]'
+                    : 'bg-bg text-dim hover:text-fg',
+                )}
+                onClick={() => setSelectedOptId(oid)}
+              >
+                {oid}{oid === output.recommended_option_id ? ' ★' : ''}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* 各方案最优胜出概率对比条 */}
+      {hasWinProbs && (
+        <div className="space-y-1.5 rounded border bg-bg p-2.5 text-2xs">
+          <div className="font-medium text-dim">全情景横向胜出概率（满足全部硬约束且主目标最优的占比）</div>
+          <div className="grid gap-1.5 sm:grid-cols-2">
+            {output.options
+              .filter((o) => typeof winProbs[o.option_id] === 'number')
+              .map((o) => {
+                const wp = winProbs[o.option_id] ?? 0
+                const isRec = o.option_id === output.recommended_option_id
+                return (
+                  <div key={o.option_id} className="space-y-0.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="mono truncate font-medium text-fg">
+                        {o.option_id}{isRec ? '（推荐）' : o.is_baseline ? '（基线）' : ''}
+                      </span>
+                      <span className="tnum font-semibold text-fg">{(wp * 100).toFixed(1)}%</span>
+                    </div>
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-elev">
+                      <div
+                        className="h-full rounded-full"
+                        style={{
+                          width: `${Math.max(1, Math.min(100, wp * 100))}%`,
+                          background: isRec ? 'var(--accent)' : o.is_baseline ? 'var(--text-faint)' : 'var(--viz-1)',
+                        }}
+                      />
+                    </div>
+                  </div>
+                )
+              })}
+          </div>
+        </div>
+      )}
+
+      {/* 20-bin 概率分布直方图 + P05 / P50 / P95 标线 */}
+      {hist && hist.counts.length > 0 && (
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-2xs text-dim">
+            <span>
+              方案 <span className="mono font-medium text-fg">{activeOptId}</span> · 指标「{metricSpec?.label || hist.metric}」概率密度分布
+            </span>
+            <span className="tnum">
+              P05 {formatDecisionMetric(hist.p05, metricSpec?.format)} · 中位 {formatDecisionMetric(hist.p50, metricSpec?.format)} · P95 {formatDecisionMetric(hist.p95, metricSpec?.format)}
+            </span>
+          </div>
+          <div className="relative rounded border bg-bg px-2.5 pb-2 pt-3">
+            <svg viewBox="0 0 400 112" className="h-28 w-full overflow-visible" role="img" aria-label="蒙特卡洛概率分布直方图">
+              {hist.counts.map((cnt, idx) => {
+                const bw = 400 / hist.counts.length
+                const bh = Math.max(1, (cnt / maxCount) * 90)
+                const binCenter = hist.edges[idx] != null && hist.edges[idx + 1] != null
+                  ? (hist.edges[idx] + hist.edges[idx + 1]) / 2
+                  : hist.p50
+                const inTail = binCenter <= hist.p05
+                return (
+                  <rect
+                    key={idx}
+                    x={idx * bw + 1}
+                    y={96 - bh}
+                    width={Math.max(2, bw - 2)}
+                    height={bh}
+                    rx={1.5}
+                    fill={inTail ? 'var(--err)' : activeOptId === output.recommended_option_id ? 'var(--accent)' : 'var(--viz-1)'}
+                    fillOpacity={inTail ? 0.55 : 0.72}
+                  >
+                    <title>
+                      {`${formatDecisionMetric(hist.edges[idx], metricSpec?.format)} ～ ${formatDecisionMetric(hist.edges[idx + 1], metricSpec?.format)}：${cnt.toLocaleString('zh-CN')} 次（${((cnt / Math.max(1, hist.total)) * 100).toFixed(1)}%）`}
+                    </title>
+                  </rect>
+                )
+              })}
+              {/* P05、P50、P95 竖向参考线 */}
+              <line x1={xPct(hist.p05) * 4} y1={4} x2={xPct(hist.p05) * 4} y2={98} stroke="var(--err)" strokeWidth={1.2} strokeDasharray="3 2" />
+              <line x1={xPct(hist.p50) * 4} y1={4} x2={xPct(hist.p50) * 4} y2={98} stroke="var(--text)" strokeWidth={1.5} />
+              <line x1={xPct(hist.p95) * 4} y1={4} x2={xPct(hist.p95) * 4} y2={98} stroke="var(--ok)" strokeWidth={1.2} strokeDasharray="3 2" />
+              <text x={4} y={109} fontSize="9" fill="var(--text-faint)">
+                {formatDecisionMetric(edgeMin, metricSpec?.format)}
+              </text>
+              <text x={396} y={109} fontSize="9" fill="var(--text-faint)" textAnchor="end">
+                {formatDecisionMetric(edgeMax, metricSpec?.format)}
+              </text>
+            </svg>
+          </div>
+          {tail && (
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+              <div className="rounded border bg-bg px-2 py-1.5 text-2xs">
+                <div className="text-faint">期望均值</div>
+                <div className="tnum font-semibold text-fg">{formatDecisionMetric(tail.mean, metricSpec?.format)}</div>
+              </div>
+              <div className="rounded border bg-bg px-2 py-1.5 text-2xs">
+                <div className="text-faint">波动标准差</div>
+                <div className="tnum font-semibold text-fg">{formatDecisionMetric(tail.std, metricSpec?.format)}</div>
+              </div>
+              <div className="rounded border bg-bg px-2 py-1.5 text-2xs">
+                <div className="text-faint">VaR 95%（临界分位）</div>
+                <div className="tnum font-semibold text-[var(--warn)]">{formatDecisionMetric(tail.var95, metricSpec?.format)}</div>
+              </div>
+              <div className="rounded border bg-bg px-2 py-1.5 text-2xs">
+                <div className="text-faint">CVaR 95%（最差 5% 均值）</div>
+                <div className="tnum font-semibold text-[var(--err)]">{formatDecisionMetric(tail.cvar95, metricSpec?.format)}</div>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
 const DOMAIN_VISUAL_PLUGINS: Record<string, ComponentType<{ output: HarnessDecisionOutput }>> = {
   'manufacturing.sensitivity_heatmap': ManufacturingSensitivityPlugin,
 }
@@ -1910,6 +2085,7 @@ export function DomainVisualSlot({ output }: { output: HarnessDecisionOutput }) 
 
   return (
     <div className="space-y-3" data-domain-visual-slot="">
+      <SimulationDistributionChart output={output} />
       <div className="grid gap-3 xl:grid-cols-2">
         <ParetoFrontierChart output={output} />
         <UncertaintyIntervalChart output={output} />

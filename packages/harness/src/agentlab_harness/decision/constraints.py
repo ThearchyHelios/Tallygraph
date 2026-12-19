@@ -14,11 +14,16 @@ from typing import Any, Mapping, Sequence
 
 from agentlab_harness.decision.schema import DecisionOption, ObjectiveSpec
 
+def _safe_clip(x: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, x))
+
+
 _SAFE_FUNCS: dict[str, Any] = {
     "min": min,
     "max": max,
     "abs": abs,
     "round": round,
+    "clip": _safe_clip,
 }
 
 
@@ -198,7 +203,7 @@ def validate_expression_ast(expr: str) -> None:
             raise ConstraintSyntaxError(f"禁止的语法节点：{type(node).__name__}")
         if isinstance(node, ast.Call):
             if not isinstance(node.func, ast.Name) or node.func.id not in _SAFE_FUNCS or node.keywords:
-                raise ConstraintSyntaxError("仅允许调用受限数学函数 min/max/abs/round")
+                raise ConstraintSyntaxError("仅允许调用受限数学函数 min/max/abs/round/clip")
 
 
 def evaluate_expression(expr: str, env: Mapping[str, Any]) -> Any:
@@ -509,3 +514,185 @@ def select_pareto_representatives(
         _add(cand, "pareto_alt")
 
     return picked
+
+
+def evaluate_vectorized_expression(expr: str, env: Mapping[str, Any], n: int) -> Any:
+    """使用 NumPy 对安全 AST 表达式执行十万级批量向量化求值（与标量求值共享同一安全边界）。"""
+    import numpy as np
+
+    clean = str(expr or "").strip()
+    if not clean:
+        return np.ones(n, dtype=np.bool_)
+    validate_expression_ast(clean)
+    try:
+        tree = ast.parse(clean, mode="eval")
+    except SyntaxError as exc:
+        raise ConstraintSyntaxError(f"表达式语法错误 `{clean}`：{exc.msg}") from exc
+
+    def _to_arr(val: Any) -> Any:
+        if isinstance(val, np.ndarray):
+            return val
+        if isinstance(val, bool):
+            return np.full(n, 1.0 if val else 0.0, dtype=np.float64)
+        if isinstance(val, (int, float)):
+            f = float(val)
+            if not math.isfinite(f):
+                raise ConstraintSyntaxError(f"表达式中出现非有限数值：{val}")
+            return np.full(n, f, dtype=np.float64)
+        try:
+            f = float(val)
+        except (TypeError, ValueError) as exc:
+            raise ConstraintSyntaxError(f"无法将 `{val}` 转为有限数值") from exc
+        if not math.isfinite(f):
+            raise ConstraintSyntaxError(f"表达式中出现非有限数值：{val}")
+        return np.full(n, f, dtype=np.float64)
+
+    def _eval_vec(node: ast.AST) -> Any:
+        if isinstance(node, ast.Expression):
+            return _eval_vec(node.body)
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, bool):
+                return np.full(n, node.value, dtype=np.bool_)
+            if isinstance(node.value, (int, float)):
+                return float(node.value)
+            if isinstance(node.value, str) or node.value is None:
+                return node.value
+            raise ConstraintSyntaxError(f"不支持的常量类型：{type(node.value).__name__}")
+        if isinstance(node, ast.Name):
+            if node.id in env:
+                v = env[node.id]
+                if isinstance(v, np.ndarray):
+                    return v
+                return v
+            if node.id == "True":
+                return np.ones(n, dtype=np.bool_)
+            if node.id == "False":
+                return np.zeros(n, dtype=np.bool_)
+            raise KeyError(node.id)
+        if isinstance(node, ast.UnaryOp):
+            operand = _eval_vec(node.operand)
+            if isinstance(node.op, ast.Not):
+                return np.logical_not(np.asarray(operand, dtype=np.bool_))
+            if isinstance(node.op, ast.UAdd):
+                return +_to_arr(operand)
+            if isinstance(node.op, ast.USub):
+                return -_to_arr(operand)
+            raise ConstraintSyntaxError(f"不支持的一元运算：{type(node.op).__name__}")
+        if isinstance(node, ast.BinOp):
+            left = _to_arr(_eval_vec(node.left))
+            right = _to_arr(_eval_vec(node.right))
+            with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+                if isinstance(node.op, ast.Add):
+                    return left + right
+                if isinstance(node.op, ast.Sub):
+                    return left - right
+                if isinstance(node.op, ast.Mult):
+                    return left * right
+                if isinstance(node.op, ast.Div):
+                    return np.where(np.abs(right) > 1e-15, left / right, np.nan)
+                if isinstance(node.op, ast.FloorDiv):
+                    return np.where(np.abs(right) > 1e-15, np.floor(left / right), np.nan)
+                if isinstance(node.op, ast.Mod):
+                    return np.where(np.abs(right) > 1e-15, np.mod(left, right), np.nan)
+                if isinstance(node.op, ast.Pow):
+                    if np.any(np.abs(right) > 20.0):
+                        raise ConstraintSyntaxError("幂指数超出安全范围")
+                    return np.power(left, right)
+            raise ConstraintSyntaxError(f"不支持的二元运算：{type(node.op).__name__}")
+        if isinstance(node, ast.BoolOp):
+            if isinstance(node.op, ast.And):
+                acc = np.ones(n, dtype=np.bool_)
+                for v in node.values:
+                    acc = np.logical_and(acc, np.asarray(_eval_vec(v), dtype=np.bool_))
+                return acc
+            if isinstance(node.op, ast.Or):
+                acc = np.zeros(n, dtype=np.bool_)
+                for v in node.values:
+                    acc = np.logical_or(acc, np.asarray(_eval_vec(v), dtype=np.bool_))
+                return acc
+            raise ConstraintSyntaxError(f"不支持的逻辑运算：{type(node.op).__name__}")
+        if isinstance(node, ast.Compare):
+            left = _eval_vec(node.left)
+            acc = np.ones(n, dtype=np.bool_)
+            for op, comp in zip(node.ops, node.comparators):
+                right = _eval_vec(comp)
+                if isinstance(left, str) or isinstance(right, str):
+                    if isinstance(op, ast.Eq):
+                        step = np.full(n, left == right, dtype=np.bool_)
+                    elif isinstance(op, ast.NotEq):
+                        step = np.full(n, left != right, dtype=np.bool_)
+                    else:
+                        raise ConstraintSyntaxError("字符串不支持大小比较")
+                else:
+                    la = _to_arr(left)
+                    ra = _to_arr(right)
+                    finite_mask = np.logical_and(np.isfinite(la), np.isfinite(ra))
+                    if isinstance(op, ast.Eq):
+                        step = np.logical_and(finite_mask, np.isclose(la, ra, rtol=1e-9, atol=1e-9))
+                    elif isinstance(op, ast.NotEq):
+                        step = np.logical_and(finite_mask, np.logical_not(np.isclose(la, ra, rtol=1e-9, atol=1e-9)))
+                    elif isinstance(op, ast.Lt):
+                        step = np.logical_and(finite_mask, la < ra)
+                    elif isinstance(op, ast.LtE):
+                        step = np.logical_and(finite_mask, la <= ra + 1e-12)
+                    elif isinstance(op, ast.Gt):
+                        step = np.logical_and(finite_mask, la > ra)
+                    elif isinstance(op, ast.GtE):
+                        step = np.logical_and(finite_mask, la >= ra - 1e-12)
+                    else:
+                        raise ConstraintSyntaxError(f"不支持的比较运算符：{type(op).__name__}")
+                acc = np.logical_and(acc, step)
+                left = right
+            return acc
+        if isinstance(node, ast.Call):
+            if not isinstance(node.func, ast.Name) or node.func.id not in _SAFE_FUNCS or node.keywords:
+                raise ConstraintSyntaxError("仅允许调用受限数学函数 min/max/abs/round/clip")
+            fn = node.func.id
+            args = [_to_arr(_eval_vec(a)) for a in node.args]
+            if fn == "min":
+                res = args[0]
+                for a in args[1:]:
+                    res = np.minimum(res, a)
+                return res
+            if fn == "max":
+                res = args[0]
+                for a in args[1:]:
+                    res = np.maximum(res, a)
+                return res
+            if fn == "abs":
+                return np.abs(args[0])
+            if fn == "round":
+                if len(args) == 2:
+                    dec = int(float(args[1][0]))
+                    return np.round(args[0], decimals=dec)
+                return np.round(args[0])
+            if fn == "clip" and len(args) == 3:
+                return np.clip(args[0], args[1], args[2])
+            raise ConstraintSyntaxError(f"函数 `{fn}` 参数个数不合法")
+        raise ConstraintSyntaxError(f"禁止的语法节点：{type(node).__name__}")
+
+    out = _eval_vec(tree)
+    if isinstance(out, np.ndarray):
+        return out
+    return _to_arr(out)
+
+
+def evaluate_vectorized_constraints(
+    constraints: Sequence[str],
+    context: Mapping[str, Any],
+    n: int,
+) -> Any:
+    """对长度 `n` 的情景批次批量校验全部硬约束，返回布尔数组 `feasible_mask`（True 表示满足全部硬约束）。"""
+    import numpy as np
+
+    mask = np.ones(n, dtype=np.bool_)
+    for raw in constraints:
+        expr = str(raw or "").strip()
+        if not expr:
+            continue
+        try:
+            res = evaluate_vectorized_expression(expr, context, n)
+            mask = np.logical_and(mask, np.asarray(res, dtype=np.bool_))
+        except (KeyError, ConstraintSyntaxError, TypeError, ValueError, OverflowError):
+            return np.zeros(n, dtype=np.bool_)
+    return mask
