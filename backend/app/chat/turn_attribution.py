@@ -409,17 +409,20 @@ async def execute_turn_audit(
     actor: str | None = None,
 ) -> dict[str, Any]:
     """对问数据轮次已执行的 SQL 证据台账执行确定性双盲复算对账或反方审稿挑刺，并封存独立审计 `Run`。"""
+    from agentlab_harness.agent import _resolve_live_or_mock_model, run_subagent_verification
     from agentlab_harness.config import load_config
-    from agentlab_harness.diagnostics import diagnose_response, diagnose_sql
+    from agentlab_harness.diagnostics import diagnose_response, prove_caliber_equivalence
     from agentlab_harness.snapshot import persist_and_seal_harness_run
     from agentlab_harness.tool import HarnessToolContext, execute_and_record_query
     from app.api.conversations import turn_meta
+    from app.core.artifact_store import load as load_artifact
     from app.data.sql_semantics import explain_sql_diff
     from app.db.models import DataSource
 
-    ev_cat, _snaps = await _collect_turn_query_evidence(session, turn=turn)
+    ev_cat, orig_snaps = await _collect_turn_query_evidence(session, turn=turn)
     if not ev_cat:
         raise ValueError("该轮回答尚未包含可核查的数据库查询快照")
+    orig_snap_map = dict(orig_snaps)
 
     cfg, _, _ = load_config()
     audit_run_id = uuid.uuid4().hex
@@ -433,29 +436,87 @@ async def execute_turn_audit(
     )
 
     lines: list[str] = []
+    _, _, is_mock = await _resolve_live_or_mock_model(cfg)
     if kind == "blind_recompute":
         lines.append("### 双盲独立复算与口径语义对账结论")
+        # 1. 若配置了实时模型，优先触发真正隔离原 SQL 的 @blind-recompute 子 Agent 独立编写验证 SQL
+        live_recon_note = ""
+        if not is_mock and turn.question:
+            try:
+                primary_for_blind = HarnessToolContext(
+                    session_id=f"chat_{turn.conversation_id}",
+                    turn_id=turn.id,
+                    run_id=audit_run_id,
+                    mode="governed",
+                    config=cfg,
+                    evidence_catalog=dict(ev_cat),
+                    interactive_permissions=False,
+                )
+                blind_sub = await run_subagent_verification(
+                    subagent_name="blind-recompute",
+                    question=str(turn.question),
+                    primary_ctx=primary_for_blind,
+                )
+                recon = blind_sub.get("reconciliation") or {}
+                if recon.get("compared"):
+                    eq_txt = "独立盲算 SQL 与主查询 AST 语义等价" if recon.get("sql_equivalent") else "独立盲算 SQL 与主查询存在口径差异"
+                    live_recon_note = f"- **双盲隔离复算（@blind-recompute）**：{eq_txt}。"
+                    for d_item in (recon.get("differences") or [])[:4]:
+                        live_recon_note += f"\n  - [{d_item.get('aspect')}] {d_item.get('text')}"
+            except Exception:  # noqa: BLE001
+                live_recon_note = ""
+        if live_recon_note:
+            lines.append(live_recon_note)
+
+        # 2. 对每条原始查询执行确定性重查、快照逐行数值一致核对，以及与受管语义口径编译 SQL 的 AST 等价证明
         for orig_alias, entry in list(ev_cat.items())[:6]:
             src_name = str(entry["source"])
             orig_sql = str(entry["sql"])
+            orig_snap = orig_snap_map.get(orig_alias) or (load_artifact(str(entry.get("artifact") or "")) or {})
             ds = (await session.execute(select(DataSource).where(DataSource.name == src_name))).scalar_one_or_none()
             re_alias, re_snap, re_diag = await execute_and_record_query(
                 ctx,
                 datasource_name=src_name,
                 sql=orig_sql,
             )
-            diff = explain_sql_diff(
-                orig_sql,
-                orig_sql,
-                dialect=ds.kind if ds else "sqlite",
-                schema=ds.schema_cache if (ds and isinstance(ds.schema_cache, dict)) else None,
-            )
-            caliber_note = (
-                f"；口径账本判定：{re_diag.caliber_proof.summary}"
-                if re_diag.caliber_proof is not None
-                else ""
-            )
-            eq_txt = "AST 语义完全等价" if diff.equivalent else "存在语法结构差异"
+
+            # 校验重查结果与原始封存快照的行列值是否完全一致（捕捉底表漂移或非确定性排序）
+            orig_rows = list(orig_snap.get("rows") or [])
+            re_rows = list(re_snap.get("rows") or [])
+            orig_cols = list(orig_snap.get("columns") or [])
+            re_cols = list(re_snap.get("columns") or [])
+            rows_identical = orig_cols == re_cols and orig_rows == re_rows
+            parity_txt = "重查结果与原封存快照完全一致" if rows_identical else "重查结果与原封存快照存在数据变动（底层数据可能已更新）"
+
+            # 与受管语义指标编译 SQL 做真实 AST 语义等价对账（绝不拿 orig_sql 和自己比）
+            caliber_proof = re_diag.caliber_proof
+            if caliber_proof is None and ds is not None:
+                caliber_proof = await prove_caliber_equivalence(
+                    session,
+                    source_id=ds.id,
+                    source_kind=ds.kind,
+                    schema_cache=ds.schema_cache if isinstance(ds.schema_cache, dict) else None,
+                    sql=orig_sql,
+                )
+            if caliber_proof is not None and caliber_proof.compiled_sql:
+                diff = explain_sql_diff(
+                    orig_sql,
+                    caliber_proof.compiled_sql,
+                    dialect=ds.kind if ds else "sqlite",
+                    schema=ds.schema_cache if (ds and isinstance(ds.schema_cache, dict)) else None,
+                )
+                caliber_note = (
+                    f"；与受管口径「{caliber_proof.metric_name or caliber_proof.metric_key}」AST 语义完全等价"
+                    if diff.equivalent
+                    else f"；与相关口径「{caliber_proof.metric_name or caliber_proof.metric_key}」存在语义差异（"
+                    + "；".join(it.text for it in (diff.items or [])[:3])
+                    + "）"
+                )
+            elif caliber_proof is not None:
+                caliber_note = f"；口径账本判定：{caliber_proof.summary}"
+            else:
+                caliber_note = ""
+
             cols = list(re_snap.get("columns") or [])
             rows = list(re_snap.get("rows") or [])
             sample_cite = ""
@@ -464,7 +525,7 @@ async def execute_turn_audit(
                     sample_cite = f"，首行核验值 [[v:{re_alias}.r0.{c}]]"
                     break
             lines.append(
-                f"- **复算快照（{re_alias} 对应原查询 {orig_alias}）**：独立重查结果一致（{eq_txt}{caliber_note}{sample_cite}）。"
+                f"- **复算快照（{re_alias} 对应原查询 {orig_alias}）**：{parity_txt}{caliber_note}{sample_cite}。"
             )
     else:
         lines.append("### 反方审稿与数据目录边界挑刺结论")
@@ -475,24 +536,23 @@ async def execute_turn_audit(
             ds = (await session.execute(select(DataSource).where(DataSource.name == src_name))).scalar_one_or_none()
             if ds is None:
                 continue
-            _, re_snap, sql_rep = await execute_and_record_query(
+            re_alias, re_snap, sql_rep = await execute_and_record_query(
                 ctx,
                 datasource_name=src_name,
                 sql=orig_sql,
             )
-            _ = await diagnose_sql(
-                session,
-                alias=orig_alias,
-                source=ds,
-                sql=orig_sql,
-                columns=list(re_snap.get("columns") or []),
-                rows=list(re_snap.get("rows") or []),
-            )
-            if sql_rep.diagnostics:
-                for d in sql_rep.diagnostics:
+            diags = list(sql_rep.diagnostics or [])
+            if re_snap.get("row_count") == 0:
+                finding_cnt += 1
+                lines.append(f"- **空结果风险（{orig_alias} / {re_alias}）**：查询返回 0 行记录，请核实筛选条件与业务日期覆盖范围。")
+            if re_snap.get("truncated"):
+                finding_cnt += 1
+                lines.append(f"- **结果截断提示（{orig_alias} / {re_alias}）**：原始查询命中行数上限被截断，聚合或排序结论可能不完整。")
+            if diags:
+                for d in diags:
                     finding_cnt += 1
                     lines.append(f"- **风险提示（{orig_alias} · {d.code}）**：{d.message}")
-            else:
+            elif re_snap.get("row_count", 0) > 0 and not re_snap.get("truncated"):
                 lines.append(
                     f"- **边界核查通过（{orig_alias}）**：未检出关联膨胀求和、存量跨期误加、空区间假零或缺失有效记录过滤问题。"
                 )

@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -35,21 +35,60 @@ class HarnessEvent:
 class HarnessBus:
     """协程与线程安全的会话级 Pub/Sub 事件总线，内置环形历史缓存支持断线重放。"""
 
-    def __init__(self, *, max_history_per_session: int = 1000) -> None:
+    def __init__(self, *, max_history_per_session: int = 1000, max_sessions: int = 500) -> None:
         self._max_history = max_history_per_session
+        self._max_sessions = max(16, int(max_sessions))
         self._lock = threading.Lock()
         self._seq_by_session: dict[str, int] = defaultdict(int)
-        self._history: dict[str, deque[HarnessEvent]] = defaultdict(
-            lambda: deque(maxlen=self._max_history)
-        )
+        self._history: OrderedDict[str, deque[HarnessEvent]] = OrderedDict()
         self._subscribers: dict[str | None, set[tuple[asyncio.AbstractEventLoop, asyncio.Queue[HarnessEvent]]]] = (
             defaultdict(set)
         )
+        # 本地事件监听器（支持精确事件名或 "*" 通配，供嵌入项目与 Outbound Webhook 消费）
+        self._listeners: dict[str, list[Any]] = defaultdict(list)
+
+    def _history_for_locked(self, session_id: str) -> deque[HarnessEvent]:
+        buf = self._history.get(session_id)
+        if buf is None:
+            buf = deque(maxlen=self._max_history)
+            self._history[session_id] = buf
+        else:
+            self._history.move_to_end(session_id)
+        return buf
+
+    def _evict_stale_sessions_locked(self) -> None:
+        while len(self._history) > self._max_sessions:
+            victim: str | None = None
+            for sid in self._history:
+                if not self._subscribers.get(sid):
+                    victim = sid
+                    break
+            if victim is None:
+                break
+            self._history.pop(victim, None)
+            self._seq_by_session.pop(victim, None)
+            self._subscribers.pop(victim, None)
+
+    def on(self, event_type: str, callback: Any) -> Any:
+        """注册本地事件监听器（同步或异步可调用对象），支持 `event_type="*"` 监听全部事件。"""
+        with self._lock:
+            if callback not in self._listeners[event_type]:
+                self._listeners[event_type].append(callback)
+        return callback
+
+    def off(self, event_type: str, callback: Any) -> None:
+        """注销本地事件监听器。"""
+        with self._lock:
+            items = self._listeners.get(event_type)
+            if items and callback in items:
+                items.remove(callback)
 
     def seed_sequence(self, session_id: str, last_seq: int) -> None:
         with self._lock:
             if last_seq > self._seq_by_session[session_id]:
                 self._seq_by_session[session_id] = last_seq
+            self._history_for_locked(session_id)
+            self._evict_stale_sessions_locked()
 
     def publish(
         self,
@@ -71,12 +110,26 @@ class HarnessBus:
                 run_id=run_id,
                 data=dict(data or {}),
             )
-            self._history[session_id].append(ev)
+            self._history_for_locked(session_id).append(ev)
+            self._evict_stale_sessions_locked()
             targets = list(self._subscribers.get(session_id, set())) + list(self._subscribers.get(None, set()))
+            listeners = list(self._listeners.get(event_type, ())) + list(self._listeners.get("*", ()))
 
         for loop, queue in targets:
             if not loop.is_closed():
                 loop.call_soon_threadsafe(self._safe_put, queue, ev)
+
+        for cb in listeners:
+            try:
+                res = cb(ev)
+                if asyncio.iscoroutine(res):
+                    try:
+                        running_loop = asyncio.get_running_loop()
+                        running_loop.create_task(res)
+                    except RuntimeError:
+                        res.close()
+            except Exception:  # noqa: BLE001
+                pass
         return ev
 
     @staticmethod
@@ -93,7 +146,11 @@ class HarnessBus:
 
     def history(self, session_id: str, *, after_seq: int = 0) -> list[HarnessEvent]:
         with self._lock:
-            return [e for e in self._history.get(session_id, ()) if e.seq > after_seq]
+            buf = self._history.get(session_id)
+            if buf is None:
+                return []
+            self._history.move_to_end(session_id)
+            return [e for e in buf if e.seq > after_seq]
 
     @contextmanager
     def open_subscription(
@@ -118,7 +175,11 @@ class HarnessBus:
             yield backlog, queue
         finally:
             with self._lock:
-                self._subscribers[session_id].discard(sub_entry)
+                subs = self._subscribers.get(session_id)
+                if subs is not None:
+                    subs.discard(sub_entry)
+                    if not subs and session_id is not None:
+                        self._subscribers.pop(session_id, None)
 
     async def subscribe(
         self,

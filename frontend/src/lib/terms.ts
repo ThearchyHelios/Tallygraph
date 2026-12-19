@@ -5501,6 +5501,8 @@ export const ORIGIN_LABEL: Record<OriginKind, string> = {
   reconcile: '口径对账',
   recall: '口径召回',
   caliber_trial: '口径试运行',
+  harness: 'Harness 运行',
+  mcp: 'MCP 协议',
 }
 
 export const ORIGIN_TEXT = {

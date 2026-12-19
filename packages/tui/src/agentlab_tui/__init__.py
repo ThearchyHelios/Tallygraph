@@ -50,23 +50,23 @@ TIER_BADGES: dict[str, str] = {
 }
 
 
-async def _connect_client(server_url: str | None) -> tuple[AsyncHarnessClient, str]:
+async def _connect_client(server_url: str | None, api_key: str | None = None) -> tuple[AsyncHarnessClient, str]:
     if server_url:
-        client = AsyncHarnessClient(server_url)
+        client = AsyncHarnessClient(server_url, api_key=api_key)
         await client.status()
         return client, server_url
     # 优先探测本地已启动的 8000 守护进程；若未启动则零配置无缝切入进程内嵌入式引擎（像 `opencode` 一敲即用）
-    probe = AsyncHarnessClient("http://127.0.0.1:8000", timeout=1.5)
+    probe = AsyncHarnessClient("http://127.0.0.1:8000", api_key=api_key, timeout=1.5, max_retries=0)
     try:
         await probe.status()
         await probe.aclose()
-        return AsyncHarnessClient("http://127.0.0.1:8000"), "http://127.0.0.1:8000"
+        return AsyncHarnessClient("http://127.0.0.1:8000", api_key=api_key), "http://127.0.0.1:8000"
     except Exception:  # noqa: BLE001
         await probe.aclose()
         from app.db.base import init_db
 
         await init_db()
-        return AsyncHarnessClient.embedded(), "embedded://in-process"
+        return AsyncHarnessClient.embedded(api_key=api_key), "embedded://in-process"
 
 
 def _print_banner(endpoint: str, session: dict[str, Any]) -> None:
@@ -92,11 +92,23 @@ def _print_help() -> None:
         ("/cataloger [数据源/表]", "调用 @cataloger 自动探查并提议数据目录事实"),
         ("/investigator <指标/异动问题>", "调用 @investigator 执行四步漏斗异动归因与跨源事件富集下钻"),
         ("/ontology", "查看当前工作区对象—关系—事件本体图谱与待确认候选统计"),
+        ("/decision [methods|logs|reservations|calibration|<id>]", "查看企业决策求解方法、决策台账、软占坑与校准提案"),
+        ("/status", "查看 Harness 运行时状态、工具数、Webhook 与开放协议入口"),
+        ("/tools", "列出全部内置、确定性分析与自定义插件工具"),
+        ("/datasources", "列出已接入数据源与数据目录覆盖情况"),
+        ("/calibers", "列出启用态受管语义指标与已发布口径工作流"),
+        ("/permissions", "查看待审批与历史权限请求"),
         ("/solidify [工作流名称]", "将当前会话已查实的查询与口径编译固化为受管 DAG 工作流"),
         ("/verify", "一键重算 SHA-256 事件清单与工件哈希，校验防篡改封存"),
         ("/bundle [输出文件.html]", "导出离线零依赖浏览器自核验报告 bundle.html"),
+        ("/proof [输出文件.json]", "导出密码学 JSON 证据包 proof.json"),
+        ("/export [归档.json]", "导出可跨项目迁移的会话与工件归档 JSON"),
+        ("/sync", "将本地工作区 agentlab.json / .agentlab/ 同步至运行库"),
+        ("/compact [保留轮次]", "压缩较早对话轮次（保留全部证据台账与封存记录）"),
         ("/fork [分叉标题]", "分叉当前会话（保留全部已核实证据快照）"),
         ("/sessions", "查看最近会话列表"),
+        ("/switch <session_id>", "切换到指定历史会话"),
+        ("/delete", "删除当前会话并开启新会话"),
         ("/quit", "退出 TUI"),
     ]
     for c, desc in cmds:
@@ -117,10 +129,17 @@ async def _execute_streamed_turn(
     mode: HarnessMode,
 ) -> dict[str, Any] | None:
     completed_turn: dict[str, Any] | None = None
+    streamed_any_delta = False
     async for ev in client.stream_turn(session_id, prompt, mode=mode, interactive_permissions=True):
         etype = ev.get("type")
         data = ev.get("data") or {}
-        if etype == "tool.called":
+        if etype == "turn.delta":
+            delta_txt = str(data.get("delta") or "")
+            if delta_txt:
+                if not streamed_any_delta:
+                    print(f"  {DIM}⋯ 流式生成中…{RESET}", flush=True)
+                    streamed_any_delta = True
+        elif etype == "tool.called":
             args_str = json.dumps(data.get("args") or {}, ensure_ascii=False)
             if len(args_str) > 120:
                 args_str = args_str[:117] + "..."
@@ -195,10 +214,11 @@ async def _execute_streamed_turn(
 async def run_tui_async(
     *,
     server_url: str | None = None,
+    api_key: str | None = None,
     mode: HarnessMode = "governed",
     session_id: str | None = None,
 ) -> None:
-    client, endpoint = await _connect_client(server_url)
+    client, endpoint = await _connect_client(server_url, api_key=api_key)
     try:
         if session_id:
             session = await client.get_session(session_id)
@@ -292,6 +312,55 @@ async def run_tui_async(
                     f"指标关系: {len(ont.get('semantic_metric_links') or [])} 条 (待确认 {ps.get('metric_links', 0)})\n"
                 )
                 continue
+            if text.startswith("/decision"):
+                sub = text[len("/decision") :].strip()
+                try:
+                    if not sub or sub == "methods":
+                        methods = await client.list_decision_methods()
+                        print(f"\n{BOLD}企业决策求解方法（共 {len(methods)} 个）：{RESET}")
+                        for m in methods:
+                            print(
+                                f"  • {CYAN}{m['method_id']}{RESET} [{m.get('default_autonomy')}] "
+                                f"{m.get('title')} — 领域 `{m.get('decision_domain')}`"
+                            )
+                        print()
+                    elif sub == "logs":
+                        logs = await client.list_decision_logs(limit=15)
+                        print(f"\n{BOLD}最近企业决策台账（共 {len(logs)} 笔）：{RESET}")
+                        for r in logs:
+                            print(
+                                f"  • `{r['decision_id']}` [{r.get('status')}] "
+                                f"方法={r.get('method_id')} 推荐={r.get('recommended_option_id') or '-'} "
+                                f"执行={r.get('execution_state') or '未执行'}"
+                            )
+                        print()
+                    elif sub == "reservations":
+                        resv = await client.list_decision_reservations(active_only=True)
+                        print(f"\n{BOLD}活跃资源软占坑（共 {len(resv)} 条）：{RESET}")
+                        for r in resv:
+                            print(
+                                f"  • {YELLOW}{r['resource_key']}{RESET} 占坑={r['quantity']} {r.get('unit') or ''} "
+                                f"决策=`{r['decision_id']}` 过期={r['expires_at']}"
+                            )
+                        print()
+                    elif sub == "calibration":
+                        cal = await client.get_decision_calibration()
+                        props = cal.get("proposals") or []
+                        print(f"\n{BOLD}闭环校准提案（共 {len(props)} 条）：{RESET}")
+                        for p in props:
+                            print(f"  • [{p.get('severity')}] {p.get('title')} — {p.get('summary')}")
+                        print()
+                    else:
+                        rec = await client.get_decision(sub)
+                        out = rec.get("output") or {}
+                        print(
+                            f"\n{BOLD}决策详情 `{sub}`：{RESET} 状态={out.get('status')} "
+                            f"等级={out.get('autonomy_level')} 推荐={out.get('recommended_option_id') or '-'}\n"
+                            f"  有效期={out.get('valid_until')} | 执行={rec.get('execution_state') or '未执行'}\n"
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    print(f"  {RED}{exc}{RESET}")
+                continue
             if text.startswith("/solidify"):
                 wf_name = text[len("/solidify") :].strip() or None
                 try:
@@ -342,6 +411,99 @@ async def run_tui_async(
                     )
                 print()
                 continue
+            if text == "/status":
+                st = await client.status()
+                print(
+                    f"\n{BOLD}Harness 运行时状态：{RESET}\n"
+                    f"  版本: {st.get('version')}  |  工具: {st.get('tools_count', 0)} 个  |  "
+                    f"会话: {st.get('sessions_count', 0)} 个  |  Webhook: {st.get('webhooks_count', 0)} 个\n"
+                    f"  工作区: {st.get('workspace_root')}\n"
+                )
+                continue
+            if text == "/tools":
+                tools = await client.list_tools()
+                print(f"\n{BOLD}可用工具清单（共 {len(tools)} 个）：{RESET}")
+                for t in tools[:40]:
+                    print(f"  • {CYAN}{t['name']:<26}{RESET} [{t.get('source')}] {str(t.get('description') or '')[:64]}")
+                print()
+                continue
+            if text == "/datasources":
+                ds_list = await client.list_datasources()
+                print(f"\n{BOLD}数据源清单（共 {len(ds_list)} 个）：{RESET}")
+                for ds in ds_list:
+                    print(
+                        f"  • {GREEN}{ds['name']}{RESET} (`{ds['kind']}`) 表={ds.get('tables_count', 0)} "
+                        f"目录={ds.get('catalog_tables_count', 0)}"
+                    )
+                print()
+                continue
+            if text == "/calibers":
+                cals = await client.list_calibers()
+                metrics = cals.get("metrics") or []
+                print(f"\n{BOLD}受管语义指标（共 {len(metrics)} 个）：{RESET}")
+                for m in metrics[:25]:
+                    print(f"  • {MAGENTA}{m.get('key')}{RESET} ({m.get('name')}) — `{m.get('sql_expression')}`")
+                print()
+                continue
+            if text == "/permissions":
+                perms = await client.list_permissions(status="all", limit=15)
+                print(f"\n{BOLD}权限审批记录（最近 {len(perms)} 条）：{RESET}")
+                for p in perms:
+                    print(f"  • `{p['id']}` [{p['status']}] `{p['tool_name']}` — {p.get('summary')}")
+                print()
+                continue
+            if text.startswith("/compact"):
+                arg = text[len("/compact") :].strip()
+                keep = max(1, min(50, int(arg))) if arg.isdigit() else 4
+                try:
+                    cres = await client.compact_session(cur_sid, keep_recent=keep)
+                    print(f"  {GREEN}✓ 会话压缩完成：压缩 {cres.get('compacted_turns')} 轮，保留 {cres.get('remaining_turns')} 轮（证据台账 {cres.get('evidence_count')} 项完整保留）{RESET}")
+                except Exception as exc:  # noqa: BLE001
+                    print(f"  {RED}压缩失败：{exc}{RESET}")
+                continue
+            if text.startswith("/proof"):
+                out_arg = text[len("/proof") :].strip() or f"harness-{cur_sid}.proof.json"
+                try:
+                    proof_obj = await client.export_proof_json(cur_sid)
+                    out_path = Path(out_arg).resolve()
+                    out_path.write_text(json.dumps(proof_obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                    print(f"  {GREEN}✓ 已导出密码学证据包：{out_path}{RESET}")
+                except Exception as exc:  # noqa: BLE001
+                    print(f"  {RED}导出失败：{exc}{RESET}")
+                continue
+            if text.startswith("/export"):
+                out_arg = text[len("/export") :].strip() or f"harness-{cur_sid}.archive.json"
+                archive = await client.export_session(cur_sid)
+                out_path = Path(out_arg).resolve()
+                out_path.write_text(json.dumps(archive, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                print(f"  {GREEN}✓ 已导出可迁移会话归档：{out_path}{RESET}")
+                continue
+            if text == "/sync":
+                try:
+                    sres = await client.sync_workspace()
+                    print(f"  {GREEN}✓ 工作区同步完成：{json.dumps(sres, ensure_ascii=False)}{RESET}")
+                except Exception as exc:  # noqa: BLE001
+                    print(f"  {RED}工作区同步失败：{exc}{RESET}")
+                continue
+            if text.startswith("/switch"):
+                target_sid = text[len("/switch") :].strip()
+                if not target_sid:
+                    print(f"  {YELLOW}用法: /switch <session_id>{RESET}")
+                    continue
+                try:
+                    switched = await client.get_session(target_sid)
+                    cur_sid = str(switched["id"])
+                    cur_mode = switched.get("mode") or cur_mode  # type: ignore[assignment]
+                    print(f"  {GREEN}✓ 已切换至会话 `{cur_sid}` [{cur_mode}]{RESET}")
+                except Exception as exc:  # noqa: BLE001
+                    print(f"  {RED}{exc}{RESET}")
+                continue
+            if text == "/delete":
+                await client.delete_session(cur_sid)
+                fresh = await client.create_session(mode=cur_mode)
+                cur_sid = str(fresh["id"])
+                print(f"  {GREEN}✓ 已删除旧会话并新建会话 `{cur_sid}`{RESET}")
+                continue
 
             await _execute_streamed_turn(client, cur_sid, text, mode=cur_mode)
     finally:
@@ -351,9 +513,10 @@ async def run_tui_async(
 def run_tui(
     *,
     server_url: str | None = None,
+    api_key: str | None = None,
     mode: HarnessMode = "governed",
     session_id: str | None = None,
 ) -> None:
     if not sys.stdin.isatty():
         raise RuntimeError("当前终端不是交互式 TTY，请改用 `agentlab run \"...\"` 执行无头任务。")
-    asyncio.run(run_tui_async(server_url=server_url, mode=mode, session_id=session_id))
+    asyncio.run(run_tui_async(server_url=server_url, api_key=api_key, mode=mode, session_id=session_id))

@@ -396,6 +396,64 @@ def normalize_entity_payload(payload: Mapping[str, Any], *, partial: bool = Fals
             seen_evts.add(ev_key)
             event_bindings.append(norm)
         out["event_bindings"] = event_bindings
+    if not partial or "action_bindings" in payload:
+        raw_actions = payload.get("action_bindings") or []
+        if not isinstance(raw_actions, list):
+            raise EntityInvalid("可执行动作绑定列表（action_bindings）需要是数组", field="action_bindings")
+        action_bindings: list[dict[str, Any]] = []
+        for idx, item in enumerate(raw_actions):
+            if not isinstance(item, Mapping):
+                raise EntityInvalid(f"action_bindings[{idx}] 需要是对象", field=f"action_bindings[{idx}]")
+            cap = str(item.get("capability_name") or item.get("capability") or "").strip()
+            if not cap:
+                raise EntityInvalid(f"action_bindings[{idx}] 缺少 capability_name", field=f"action_bindings[{idx}]")
+            st = str(item.get("status") or "proposed").strip()
+            if st not in ENTITY_STATUSES:
+                raise EntityInvalid(f"action_bindings[{idx}] 状态无效", field=f"action_bindings[{idx}]")
+            action_bindings.append(
+                {
+                    "id": str(item.get("id") or f"act_{idx + 1}"),
+                    "name": str(item.get("name") or cap),
+                    "capability_name": cap,
+                    "arg_mapping": dict(item.get("arg_mapping") or {}),
+                    "min_autonomy_level": str(item.get("min_autonomy_level") or "L2"),
+                    "rollback_capability": str(item.get("rollback_capability") or "") or None,
+                    "status": st,
+                    "note": str(item.get("note") or ""),
+                    "updated_by": actor or item.get("updated_by"),
+                }
+            )
+        out["action_bindings"] = action_bindings
+    if not partial or "constraint_rules" in payload:
+        raw_rules = payload.get("constraint_rules") or []
+        if not isinstance(raw_rules, list):
+            raise EntityInvalid("业务约束规则列表（constraint_rules）需要是数组", field="constraint_rules")
+        constraint_rules: list[dict[str, Any]] = []
+        for idx, item in enumerate(raw_rules):
+            if not isinstance(item, Mapping):
+                raise EntityInvalid(f"constraint_rules[{idx}] 需要是对象", field=f"constraint_rules[{idx}]")
+            expr = str(item.get("expression") or "").strip()
+            if not expr:
+                raise EntityInvalid(f"constraint_rules[{idx}] 缺少 expression", field=f"constraint_rules[{idx}]")
+            st = str(item.get("status") or "proposed").strip()
+            if st not in ENTITY_STATUSES:
+                raise EntityInvalid(f"constraint_rules[{idx}] 状态无效", field=f"constraint_rules[{idx}]")
+            sev = str(item.get("severity") or "hard").strip()
+            if sev not in ("hard", "soft"):
+                raise EntityInvalid(f"constraint_rules[{idx}] severity 须为 hard 或 soft", field=f"constraint_rules[{idx}]")
+            constraint_rules.append(
+                {
+                    "id": str(item.get("id") or f"rule_{idx + 1}"),
+                    "name": str(item.get("name") or expr[:40]),
+                    "expression": expr,
+                    "severity": sev,
+                    "freshness_ttl_seconds": int(item.get("freshness_ttl_seconds") or 900),
+                    "status": st,
+                    "note": str(item.get("note") or ""),
+                    "updated_by": actor or item.get("updated_by"),
+                }
+            )
+        out["constraint_rules"] = constraint_rules
     return out
 
 
@@ -418,6 +476,8 @@ def _as_dict(entity: CanonicalEntity | Mapping[str, Any]) -> dict[str, Any]:
         "caliber_params": list(entity.caliber_params or []),
         "relations": list(getattr(entity, "relations", None) or []),
         "event_bindings": list(getattr(entity, "event_bindings", None) or []),
+        "action_bindings": list(getattr(entity, "action_bindings", None) or []),
+        "constraint_rules": list(getattr(entity, "constraint_rules", None) or []),
         "version": int(entity.version or 1),
         "created_by": entity.created_by,
         "updated_by": entity.updated_by,
@@ -524,6 +584,28 @@ def confirmed_event_bindings(
             continue
         out.append(dict(item))
     return out
+
+
+def confirmed_action_bindings(
+    entity: CanonicalEntity | Mapping[str, Any],
+    *,
+    include_proposed: bool = False,
+) -> list[dict[str, Any]]:
+    """返回已生效（或显式允许时的 proposed）的对象可执行动作绑定。"""
+    data = _as_dict(entity)
+    allowed = (*ACTIVE_ENTITY_STATUSES, "proposed") if include_proposed else ACTIVE_ENTITY_STATUSES
+    return [dict(item) for item in (data.get("action_bindings") or []) if isinstance(item, Mapping) and item.get("status") in allowed]
+
+
+def confirmed_constraint_rules(
+    entity: CanonicalEntity | Mapping[str, Any],
+    *,
+    include_proposed: bool = False,
+) -> list[dict[str, Any]]:
+    """返回已生效（或显式允许时的 proposed）的对象硬/软约束规则。"""
+    data = _as_dict(entity)
+    allowed = (*ACTIVE_ENTITY_STATUSES, "proposed") if include_proposed else ACTIVE_ENTITY_STATUSES
+    return [dict(item) for item in (data.get("constraint_rules") or []) if isinstance(item, Mapping) and item.get("status") in allowed]
 
 
 def resolve_caliber_param(
@@ -693,6 +775,8 @@ async def create_entity(
         caliber_params=fields["caliber_params"],
         relations=fields.get("relations", []),
         event_bindings=fields.get("event_bindings", []),
+        action_bindings=fields.get("action_bindings", []),
+        constraint_rules=fields.get("constraint_rules", []),
         version=1,
         created_by=actor,
         updated_by=actor,
@@ -725,7 +809,7 @@ async def update_entity(
         if clash is not None and clash.id != row.id:
             raise EntityConflict(f"标准实体标识「{fields['key']}」已存在", field="key")
         row.key = fields["key"]
-    for attr in ("label", "description", "aliases", "members", "bindings", "caliber_params", "relations", "event_bindings"):
+    for attr in ("label", "description", "aliases", "members", "bindings", "caliber_params", "relations", "event_bindings", "action_bindings", "constraint_rules"):
         if attr in fields:
             setattr(row, attr, fields[attr])
     row.version = int(row.version or 1) + 1
@@ -751,10 +835,12 @@ async def review_entity_item(
         "caliber_param": "caliber_params",
         "relation": "relations",
         "event_binding": "event_bindings",
+        "action_binding": "action_bindings",
+        "constraint_rule": "constraint_rules",
     }
     if target_kind not in attr_map:
         raise EntityInvalid(
-            "审阅对象类型须为 binding、caliber_param、relation 或 event_binding",
+            "审阅对象类型须为 binding、caliber_param、relation、event_binding、action_binding 或 constraint_rule",
             field="target_kind",
         )
     if status not in ENTITY_STATUSES:

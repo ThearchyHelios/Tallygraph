@@ -2,11 +2,12 @@ import { useEffect, useRef, useState } from 'react'
 import type { KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react'
 import { Navigate, useParams } from 'react-router-dom'
 import {
-  AlertTriangle, Check, Cpu, Download, KeyRound, Monitor, Moon, Plug, Plus, Settings as SettingsIcon, Sun, X,
+  AlertTriangle, Check, Cpu, Download, KeyRound, Monitor, Moon, Plug, Plus, RefreshCw, Settings as SettingsIcon, Sun, Upload, X,
 } from 'lucide-react'
 import clsx from 'clsx'
 import { ApiError, api } from '../api/client'
 import type { ProviderDraft } from '../api/client'
+import type { HarnessPermissionPending, HarnessSessionItem, HarnessStatus } from '../api/harness'
 import { modelOptions, providerOfModel, useCatalog, useOnReconnect } from '../store/catalog'
 import {
   confirmDialog, DeleteButton, EmptyState, ErrorState, Field, HealthPill, isComposing, Modal, PageHeader,
@@ -1607,7 +1608,313 @@ function SystemTab() {
           <Row label="模型调用超时" value={info.limits?.model_timeout_seconds && `${info.limits.model_timeout_seconds} 秒`} />
         </div>
       </section>
+
+      <HarnessRuntimeCard />
     </div>
+  )
+}
+
+function HarnessRuntimeCard() {
+  const [status, setStatus] = useState<HarnessStatus | null>(null)
+  const [err, setErr] = useState<unknown>(null)
+  const [busy, setBusy] = useState<null | 'init' | 'sync' | 'export' | string>(null)
+  const [permNotes, setPermNotes] = useState<Record<string, string>>({})
+  const [showDrawer, setShowDrawer] = useState(false)
+  const [sessions, setSessions] = useState<HarnessSessionItem[]>([])
+  const [permHistory, setPermHistory] = useState<HarnessPermissionPending[]>([])
+  const [drawerLoading, setDrawerLoading] = useState(false)
+
+  const load = () => {
+    setErr(null)
+    api.harness.status().then(
+      (res) => {
+        setStatus(res)
+        setErr(null)
+      },
+      (e) => setErr(e),
+    )
+  }
+
+  useEffect(() => {
+    load()
+    const timer = window.setInterval(() => { if (!document.hidden) load() }, 15_000)
+    return () => window.clearInterval(timer)
+  }, [])
+  useOnReconnect(() => { if (!status) load() })
+
+  const loadDrawer = async () => {
+    setDrawerLoading(true)
+    try {
+      const [sRes, pRes] = await Promise.all([
+        api.harness.listSessions(30),
+        api.harness.listPermissions({ status: 'all' }),
+      ])
+      setSessions(sRes.sessions ?? [])
+      setPermHistory(pRes.permissions ?? [])
+    } catch (e) {
+      toast.error(e)
+    } finally {
+      setDrawerLoading(false)
+    }
+  }
+
+  if (err && !status) {
+    return (
+      <section className="rounded-lg border bg-panel p-3" data-harness-runtime-card="">
+        <div className="mb-2 flex items-center gap-1.5 text-sm font-semibold">
+          <Plug size={13} aria-hidden /> 工作区与开放协议
+        </div>
+        <ErrorState compact error={err} onRetry={load} />
+      </section>
+    )
+  }
+  if (!status) return null
+
+  const initWorkspace = async () => {
+    setBusy('init')
+    try {
+      await api.harness.initWorkspace()
+      toast.ok('已初始化工作区配置与 .agentlab 目录')
+      load()
+    } catch (e) {
+      toast.error(e)
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const syncWorkspace = async () => {
+    const ok = await confirmDialog({
+      title: '从工作区目录同步资产？',
+      body: '将读取当前工作区 .agentlab/ 下的声明式数据源、语义指标口径、目录标注与工作流并导入数据库。',
+      confirmLabel: '同步到数据库',
+    })
+    if (!ok) return
+    setBusy('sync')
+    try {
+      const res = await api.harness.syncWorkspace()
+      void useCatalog.getState().refresh()
+      toast.ok(`工作区已同步：口径 ${String(res.imported_metrics ?? 0)}、目录表 ${String(res.synced_catalog_tables ?? 0)}、工作流 ${Array.isArray(res.synced_workflows) ? res.synced_workflows.length : 0}`)
+      load()
+    } catch (e) {
+      toast.error(e)
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const exportWorkspace = async () => {
+    setBusy('export')
+    try {
+      const res = await api.harness.exportWorkspace()
+      toast.ok(`已导出至 .agentlab/（目录文件 ${Array.isArray(res.catalog_files) ? res.catalog_files.length : 0}，工作流 ${Array.isArray(res.workflow_files) ? res.workflow_files.length : 0}）`)
+      load()
+    } catch (e) {
+      toast.error(e)
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const replyPerm = async (sessionId: string, requestId: string, decision: 'once' | 'always' | 'reject') => {
+    setBusy(requestId)
+    try {
+      await api.harness.replyPermission(sessionId, requestId, decision, (permNotes[requestId] ?? '').trim())
+      toast.ok(decision === 'reject' ? '已驳回该权限请求' : '已授权该操作')
+      setPermNotes((prev) => {
+        const next = { ...prev }
+        delete next[requestId]
+        return next
+      })
+      load()
+      if (showDrawer) void loadDrawer()
+    } catch (e) {
+      toast.error(e)
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const removeSession = async (sessionId: string) => {
+    const ok = await confirmDialog({
+      title: '删除该 Harness 会话？',
+      body: `删除会话「${sessionId}」后，其临时上下文将被清理（已封存的运行记录保留）。`,
+      confirmLabel: '删除会话',
+      danger: true,
+    })
+    if (!ok) return
+    setBusy(sessionId)
+    try {
+      await api.harness.deleteSession(sessionId)
+      toast.ok('已删除 Harness 会话')
+      load()
+      void loadDrawer()
+    } catch (e) {
+      toast.error(e)
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  return (
+    <section className="rounded-lg border bg-panel p-3" data-harness-runtime-card="">
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+        <h2 className="flex items-center gap-1.5 text-sm font-semibold">
+          <Plug size={13} aria-hidden /> 工作区与开放协议
+        </h2>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {!status.config_path && (
+            <button type="button" className="btn btn-xs btn-primary" disabled={busy !== null} onClick={() => void initWorkspace()}
+                    title="生成 agentlab.json 与 .agentlab 目录骨架">
+              {busy === 'init' ? <Spinner size={10} /> : <Plus size={10} aria-hidden />} 初始化工作区
+            </button>
+          )}
+          <button type="button" className="btn btn-xs" disabled={busy !== null} onClick={() => void syncWorkspace()}
+                  title="将 .agentlab/ 下的声明式资产同步导入当前数据库">
+            {busy === 'sync' ? <Spinner size={10} /> : <RefreshCw size={10} aria-hidden />} 同步工作区
+          </button>
+          <button type="button" className="btn btn-xs" disabled={busy !== null} onClick={() => void exportWorkspace()}
+                  title="将当前受管指标口径、目录与固化工作流导出至 .agentlab/">
+            {busy === 'export' ? <Spinner size={10} /> : <Upload size={10} aria-hidden />} 导出资产
+          </button>
+          <button
+            type="button"
+            className="btn btn-xs btn-ghost"
+            onClick={() => {
+              const next = !showDrawer
+              setShowDrawer(next)
+              if (next) void loadDrawer()
+            }}
+            data-harness-sessions-toggle=""
+          >
+            {showDrawer ? '收起会话与权限记录' : '会话与权限记录'}
+          </button>
+        </div>
+      </div>
+      <div className="space-y-1.5 text-xs">
+        <Row label="运行时版本" value={<span className="mono">v{status.version}</span>} />
+        <Row label="工作区目录" value={<code className="mono text-2xs">{status.workspace_root}</code>} />
+        <Row label="配置文件" value={status.config_path ? <code className="mono text-2xs">{status.config_path}</code> : <span className="text-faint">未初始化（默认配置）</span>} />
+        <Row label="会话与工具" value={
+          <span className="tnum">
+            {status.sessions_count} 个会话 · {status.tools_count ?? 0} 个工具 · {status.webhooks_count ?? 0} 个 Webhook
+          </span>
+        } />
+        <Row label="企业决策智能" value={
+          <span className="tnum">
+            {status.decision_methods_count ?? 0} 个已注册求解方法 · {status.active_reservations_count ?? 0} 条活跃资源软占坑
+          </span>
+        } />
+        <Row label="运行模式" value={
+          <span className="flex flex-wrap gap-1">
+            {status.modes.map((m) => (
+              <span key={m.name} className="chip" title={`${m.name}：${m.description}`}>
+                {m.label || m.name}
+              </span>
+            ))}
+          </span>
+        } />
+        {status.protocols && (
+          <Row label="协议入口" value={
+            <span className="flex flex-wrap gap-1">
+              {Object.entries(status.protocols).map(([k, v]) => (
+                <span key={k} className="chip mono" title={`${k}：${v}`}>{v}</span>
+              ))}
+            </span>
+          } />
+        )}
+      </div>
+      {status.pending_permissions.length > 0 && (
+        <div className="mt-3 space-y-2 border-t pt-2.5" data-harness-pending-perms="">
+          <div className="text-2xs font-medium" style={{ color: 'var(--st-waiting)' }}>
+            待审批权限请求（{status.pending_permissions.length}，每 15 秒自动刷新）
+          </div>
+          {status.pending_permissions.map((p) => (
+            <div key={p.id} className="space-y-1.5 rounded border bg-bg px-2.5 py-2 text-2xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0 flex-1">
+                  <span className="mono font-medium">{p.tool_name}</span>
+                  <span className="mx-1 text-faint">·</span>
+                  <span>{p.summary}</span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button type="button" className="btn btn-xs btn-primary" disabled={busy !== null}
+                          onClick={() => void replyPerm(p.session_id, p.id, 'once')}>允许一次</button>
+                  <button type="button" className="btn btn-xs" disabled={busy !== null}
+                          onClick={() => void replyPerm(p.session_id, p.id, 'always')}>本会话始终</button>
+                  <button type="button" className="btn btn-xs btn-ghost" disabled={busy !== null}
+                          onClick={() => void replyPerm(p.session_id, p.id, 'reject')}>驳回</button>
+                </div>
+              </div>
+              <input
+                className="field text-2xs"
+                placeholder="审批备注（可选，写入权限审计记录）"
+                aria-label={`权限请求 ${p.tool_name} 备注`}
+                value={permNotes[p.id] ?? ''}
+                onChange={(e) => setPermNotes((prev) => ({ ...prev, [p.id]: e.target.value }))}
+              />
+            </div>
+          ))}
+        </div>
+      )}
+
+      {showDrawer && (
+        <div className="mt-3 space-y-3 border-t pt-3 text-2xs" data-harness-sessions-drawer="">
+          {drawerLoading ? (
+            <div className="flex items-center gap-1.5 text-faint">
+              <Spinner size={12} /> 正在加载会话与权限记录…
+            </div>
+          ) : (
+            <>
+              <div className="space-y-1.5">
+                <div className="font-medium text-dim">近期 Harness 会话（{sessions.length}）</div>
+                {sessions.length === 0 ? (
+                  <p className="text-faint">暂无会话记录。</p>
+                ) : (
+                  <div className="divide-y rounded border bg-bg">
+                    {sessions.slice(0, 10).map((s) => (
+                      <div key={s.id} className="flex items-center justify-between gap-2 px-2.5 py-1.5">
+                        <div className="min-w-0">
+                          <span className="mono font-medium text-fg">{s.id}</span>
+                          {s.mode && <span className="ml-1.5 chip">{s.mode}</span>}
+                          {s.title && <span className="ml-1.5 text-dim">{s.title}</span>}
+                        </div>
+                        <DeleteButton
+                          label={`删除会话 ${s.id}`}
+                          disabled={busy === s.id}
+                          onClick={() => void removeSession(s.id)}
+                        />
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="font-medium text-dim">权限审批记录（{permHistory.length}）</div>
+                {permHistory.length === 0 ? (
+                  <p className="text-faint">暂无权限审批记录。</p>
+                ) : (
+                  <div className="divide-y rounded border bg-bg">
+                    {permHistory.slice(0, 10).map((p) => (
+                      <div key={p.id} className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5">
+                        <div className="min-w-0">
+                          <span className="mono font-medium text-fg">{p.tool_name}</span>
+                          <span className="mx-1 text-faint">·</span>
+                          <span className="text-dim">{p.summary}</span>
+                          {p.note && <span className="ml-1.5 text-faint">（备注：{p.note}）</span>}
+                        </div>
+                        <span className="chip">{p.status}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+        </div>
+      )}
+    </section>
   )
 }
 

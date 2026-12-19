@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
-import { AlertTriangle, ExternalLink, FlaskConical, Network, Search, ShieldCheck } from 'lucide-react'
+import { AlertTriangle, ExternalLink, FlaskConical, Network, Scale, Search, ShieldCheck } from 'lucide-react'
 import type {
   TurnAttributionContextOut,
   TurnAttributionTreeItem,
@@ -8,12 +8,31 @@ import type {
   TurnPendingTopology,
 } from '../api/chatTurns'
 import { api } from '../api/client'
+import { followPlatformJob } from '../api/jobs'
+import { useAttachPlatformJob } from '../lib/useAttachPlatformJob'
 import { Spinner, toast } from '../components/ui'
 import { canLeave, leavePass } from '../lib/leave'
 import { useAtLeast } from '../store/auth'
-import { useCatalog } from '../store/catalog'
+import { useBackgroundTasks } from '../store/backgroundTasks'
+import { useCatalog, useOnReconnect } from '../store/catalog'
+import { Markdown } from './Markdown'
 
 const ATTRIBUTION_WORDS = ['为什么', '原因', '归因', '异动', '暴跌', '突增', '下跌', '下滑', '激增', '怎么回事', '根因', '下钻']
+
+const VERDICT_LABELS: Record<string, string> = {
+  normal_fluctuation: '波动处于历史稳健正常区间',
+  partial_target_halted: '目标期未完结（已早停避免误判）',
+  insufficient_history: '历史基线期次不足',
+  attributed: '已完成多跳归因与对照组富集核验',
+  anomalous_drill: '偏离历史稳健基线，进入下钻归因',
+  localized_without_events: '已定位偏离对象队列（未检出独占异常事件）',
+  no_anomalous_entities: '未检出显著偏离个体对象',
+}
+
+function formatVerdictLabel(raw: unknown): string {
+  const s = String(raw ?? '').trim()
+  return VERDICT_LABELS[s] ?? (s || '已核查')
+}
 
 function isExplicitAttributionQuestion(q?: string): boolean {
   const clean = (q ?? '').trim().toLowerCase()
@@ -69,6 +88,14 @@ export function AttributionFunnelCard({
               查看证据记录 <ExternalLink size={10} aria-hidden />
             </Link>
           )}
+          <Link
+            to={`/decisions?trigger=${encodeURIComponent(`针对指标「${tree.metric_name || tree.metric_key}」异动（${formatVerdictLabel(l0.verdict_code ?? tree.verdict)}）制定应对决策`)}`}
+            className="inline-flex items-center gap-1 rounded border border-[var(--accent)]/40 bg-accent-soft/20 px-1.5 py-0.5 font-medium text-[var(--accent)] hover:bg-accent-soft/40"
+            title="带着本轮异动归因背景进入企业决策工作台，对比可行行动方案"
+            data-attribution-to-decision=""
+          >
+            <Scale size={10} aria-hidden /> 进入企业决策推演
+          </Link>
         </div>
       </div>
 
@@ -77,7 +104,7 @@ export function AttributionFunnelCard({
           <div className="font-semibold text-fg">1. 稳健基线门禁</div>
           <div className="mt-1 text-dim">
             基期 {String(l0.base_period ?? '')}（{String(l0.base_value ?? '')}） → 目标期 {String(l0.target_period ?? '')}（{String(l0.target_value ?? '')}）
-            · 判定：{String(l0.verdict_code ?? tree.verdict)}
+            · 判定：{formatVerdictLabel(l0.verdict_code ?? tree.verdict)}
           </div>
         </div>
 
@@ -187,10 +214,94 @@ export function ChatTurnAttributionBar({
   const refreshCatalog = useCatalog((s) => s.refresh)
   const [ctx, setCtx] = useState<TurnAttributionContextOut | null>(null)
   const [busyAction, setBusyAction] = useState<string | null>(null)
+  const [attachChecked, setAttachChecked] = useState(false)
   const autoTriggeredRef = useRef<string | null>(null)
+  const followAbortRef = useRef<AbortController | null>(null)
 
   useEffect(() => {
-    if (!done || !turnId) return
+    setAttachChecked(false)
+    return () => {
+      followAbortRef.current?.abort()
+      followAbortRef.current = null
+    }
+  }, [turnId])
+
+  useAttachPlatformJob<{
+    attribution_tree?: TurnAttributionTreeItem
+    pending_topology?: TurnPendingTopology
+  }>({
+    enabled: Boolean(done && turnId && !readOnly),
+    dedupeKey: turnId ? `turn_attribute:${turnId}` : null,
+    onAttach: () => setBusyAction((prev) => prev ?? 'attribute'),
+    onChecked: () => setAttachChecked(true),
+    onSucceeded: (res) => {
+      if (res?.attribution_tree) {
+        let updated = false
+        setCtx((prev) => {
+          if (!prev) return prev
+          updated = true
+          const rest = prev.attribution_trees.filter(
+            (t) => !(t.metric_key === res.attribution_tree!.metric_key && t.used_unconfirmed_topology === res.attribution_tree!.used_unconfirmed_topology),
+          )
+          return {
+            ...prev,
+            attribution_trees: [...rest, res.attribution_tree!],
+            ...(res.pending_topology ? { pending_topology: res.pending_topology } : {}),
+          }
+        })
+        if (!updated) loadContext()
+      } else {
+        loadContext()
+      }
+    },
+    onError: (err) => toast.error(err),
+    onSettled: () => setBusyAction((prev) => (prev === 'attribute' || prev === 'preview' ? null : prev)),
+  })
+
+  useAttachPlatformJob<{ audit?: TurnAuditRecord }>({
+    enabled: Boolean(done && turnId && !readOnly && builder),
+    dedupeKey: turnId ? `turn_audit:${turnId}:blind_recompute` : null,
+    onAttach: () => setBusyAction((prev) => prev ?? 'blind_recompute'),
+    onSucceeded: (res) => {
+      if (res?.audit) {
+        let updated = false
+        setCtx((prev) => {
+          if (!prev) return prev
+          updated = true
+          return { ...prev, audits: [...prev.audits.filter((a) => a.kind !== 'blind_recompute'), res.audit!] }
+        })
+        if (!updated) loadContext()
+      } else {
+        loadContext()
+      }
+    },
+    onError: (err) => toast.error(err),
+    onSettled: () => setBusyAction((prev) => (prev === 'blind_recompute' ? null : prev)),
+  })
+
+  useAttachPlatformJob<{ audit?: TurnAuditRecord }>({
+    enabled: Boolean(done && turnId && !readOnly && builder),
+    dedupeKey: turnId ? `turn_audit:${turnId}:adversary` : null,
+    onAttach: () => setBusyAction((prev) => prev ?? 'adversary'),
+    onSucceeded: (res) => {
+      if (res?.audit) {
+        let updated = false
+        setCtx((prev) => {
+          if (!prev) return prev
+          updated = true
+          return { ...prev, audits: [...prev.audits.filter((a) => a.kind !== 'adversary'), res.audit!] }
+        })
+        if (!updated) loadContext()
+      } else {
+        loadContext()
+      }
+    },
+    onError: (err) => toast.error(err),
+    onSettled: () => setBusyAction((prev) => (prev === 'adversary' ? null : prev)),
+  })
+
+  const loadContext = useCallback(() => {
+    if (!done || !turnId) return () => {}
     let alive = true
     api.chatTurns.attributionContext(turnId).then(
       (res) => {
@@ -203,28 +314,50 @@ export function ChatTurnAttributionBar({
     }
   }, [done, turnId])
 
+  useEffect(() => loadContext(), [loadContext])
+  useOnReconnect(() => { if (done && turnId && !ctx) loadContext() })
+
   const runAttribution = async (allowProposed = false) => {
     if (!turnId || busyAction) return
     setBusyAction(allowProposed ? 'preview' : 'attribute')
     try {
-      const res = await api.chatTurns.attribute(turnId, {
+      const job = await api.chatTurns.attributeBackground(turnId, {
         metric_key: ctx?.candidate_metric?.key,
         allow_proposed: allowProposed,
       })
-      setCtx((prev) => {
-        if (!prev) return prev
-        const rest = prev.attribution_trees.filter(
-          (t) => !(t.metric_key === res.attribution_tree.metric_key && t.used_unconfirmed_topology === res.attribution_tree.used_unconfirmed_topology),
-        )
-        return {
-          ...prev,
-          attribution_trees: [...rest, res.attribution_tree],
-          pending_topology: res.pending_topology,
-        }
+      useBackgroundTasks.getState().upsertPlatformJob(job)
+      const ac = new AbortController()
+      followAbortRef.current?.abort()
+      followAbortRef.current = ac
+      const { result: res } = await followPlatformJob<{
+        ok: boolean
+        attribution_tree: TurnAttributionTreeItem
+        attribution_run_id: string
+        tier: string
+        summary_markdown: string
+        pending_topology: TurnPendingTopology
+      }>(job, {
+        signal: ac.signal,
+        onUpdate: (j) => useBackgroundTasks.getState().upsertPlatformJob(j),
       })
+      if (res?.attribution_tree) {
+        setCtx((prev) => {
+          if (!prev) return prev
+          const rest = prev.attribution_trees.filter(
+            (t) => !(t.metric_key === res.attribution_tree.metric_key && t.used_unconfirmed_topology === res.attribution_tree.used_unconfirmed_topology),
+          )
+          return {
+            ...prev,
+            attribution_trees: [...rest, res.attribution_tree],
+            pending_topology: res.pending_topology,
+          }
+        })
+      } else {
+        loadContext()
+      }
       if (allowProposed) toast.info('已生成含未确认候选拓扑的本轮临时试探归因')
     } catch (e) {
-      toast.error(e)
+      if (!(e instanceof DOMException && e.name === 'AbortError')) toast.error(e)
     } finally {
       setBusyAction(null)
     }
@@ -236,6 +369,8 @@ export function ChatTurnAttributionBar({
       !done
       || !turnId
       || readOnly
+      || !attachChecked
+      || busyAction
       || !ctx
       || ctx.attribution_trees.length > 0
       || !ctx.candidate_metric
@@ -247,21 +382,33 @@ export function ChatTurnAttributionBar({
     autoTriggeredRef.current = turnId
     void runAttribution(false)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [done, turnId, readOnly, ctx?.turn_id, ctx?.candidate_metric?.key])
+  }, [done, turnId, readOnly, attachChecked, busyAction, ctx?.turn_id, ctx?.candidate_metric?.key])
 
   const runAudit = async (kind: 'blind_recompute' | 'adversary') => {
     if (!turnId || busyAction) return
     setBusyAction(kind)
     try {
-      const res = await api.chatTurns.audit(turnId, { kind })
-      setCtx((prev) => {
-        if (!prev) return prev
-        const others = prev.audits.filter((a) => a.kind !== kind)
-        return { ...prev, audits: [...others, res.audit] }
+      const job = await api.chatTurns.auditBackground(turnId, { kind })
+      useBackgroundTasks.getState().upsertPlatformJob(job)
+      const ac = new AbortController()
+      followAbortRef.current?.abort()
+      followAbortRef.current = ac
+      const { result: res } = await followPlatformJob<{ ok: boolean; audit: TurnAuditRecord }>(job, {
+        signal: ac.signal,
+        onUpdate: (j) => useBackgroundTasks.getState().upsertPlatformJob(j),
       })
+      if (res?.audit) {
+        setCtx((prev) => {
+          if (!prev) return prev
+          const others = prev.audits.filter((a) => a.kind !== kind)
+          return { ...prev, audits: [...others, res.audit] }
+        })
+      } else {
+        loadContext()
+      }
       toast.ok(kind === 'blind_recompute' ? '双盲独立复算已完成' : '反方审稿核查已完成')
     } catch (e) {
-      toast.error(e)
+      if (!(e instanceof DOMException && e.name === 'AbortError')) toast.error(e)
     } finally {
       setBusyAction(null)
     }
@@ -337,8 +484,8 @@ export function ChatTurnAttributionBar({
               查看审计记录 <ExternalLink size={10} aria-hidden />
             </Link>
           </summary>
-          <div className="whitespace-pre-wrap border-t px-3 py-2 text-2xs leading-relaxed text-dim">
-            {audit.markdown}
+          <div className="border-t px-3 py-2 text-dim">
+            <Markdown text={audit.markdown} dense />
           </div>
         </details>
       ))}

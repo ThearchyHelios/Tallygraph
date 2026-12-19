@@ -394,6 +394,7 @@ function SourceCard({ row, meta, onChange, onRemoved, onEdit, onReupload, onReci
     if (!job || !jobActive) return
     let alive = true
     const timer = setInterval(async () => {
+      if (document.hidden) return
       try {
         const out = await api.datasources.introspectJob(row.id, job.id)
         if (!alive) return

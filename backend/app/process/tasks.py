@@ -578,6 +578,11 @@ async def respond(task_id: str, principal: Any, *, decision: Any, values: dict[s
             return await _respond_review(session, task, principal, decision, note)
         if task.kind == RECALL_KIND:
             return await _respond_recall(session, task, principal, decision, note)
+        if (
+            (isinstance(task.form, dict) and task.form.get("format") == "agentlab.decision_approval/1")
+            or task.node_id == "decision_gate6"
+        ):
+            return await _respond_decision_approval(session, task, principal, decision, values, note)
         if task.status != "pending":
             raise TaskRefused(_closed(task.status))
         if inquiry_busy(task.run_id):
@@ -650,6 +655,171 @@ async def respond(task_id: str, principal: Any, *, decision: Any, values: dict[s
     await record(run_id, EventType.TASK_RESOLVED, node_id=node_id, task_id=task_id, decision=decided,
                  actor=principal.username, signoffs=_signoffs(rows))
     return {"task": await detail(task_id, principal), "resolved": True, "run": run}
+
+
+async def _respond_decision_approval(
+    session: AsyncSession,
+    task: Task,
+    principal: Any,
+    decision: Any,
+    values: dict[str, Any] | None,
+    note: str | None,
+) -> dict[str, Any]:
+    """企业决策智能 Stage 6 审批待办（`agentlab.decision_approval/1`）闭环处理：
+    批准时续跑 `decision_engine.execute(..., approved=True)`（含 TOCTOU 差量与资源竞争校验），
+    驳回时调用 `decision_engine.reject()` 释放软预占并记入 DecisionLog。"""
+    from agentlab_harness.decision import get_active_decision_engine
+
+    if task.status != "pending":
+        raise TaskRefused(_closed(task.status))
+    verdict = str(decision or "").strip().lower()
+    if verdict not in ("approve", "reject"):
+        raise TaskRefused("决策审批只能选择批准（approve）或驳回（reject）", status_code=422, code="task_decision_invalid")
+    rows = (await _assignments(session, [task.id])).get(task.id, [])
+    mine = _pick(task, rows, principal)
+    form = dict(task.form or {}) if isinstance(task.form, dict) else {}
+    decision_id = str(form.get("decision_id") or "")
+    if not decision_id and task.correlation_key and task.correlation_key.startswith("decision:"):
+        parts = task.correlation_key.split(":")
+        if len(parts) >= 2:
+            decision_id = parts[1]
+    if not decision_id:
+        raise TaskRefused("该决策审批待办缺少 decision_id，无法继续执行", status_code=422)
+
+    vals = dict(values or {})
+    chosen_option_id = str(vals.get("option_id") or form.get("option_id") or "") or None
+    task_id, run_id, node_id, mine_id = task.id, task.run_id, task.node_id, mine.id
+    # 先检查本次表决是否满足多签策略（any / all / quorum），未凑齐前仅记录本席表决，不触发写回
+    actor = principal.username or "approver"
+    now = utcnow()
+    mine.status = "responded"
+    mine.responded_by = actor
+    mine.responded_at = now
+    mine.verified = bool(principal.verified)
+    mine.response = {"decision": verdict, "note": note or "", "option_id": chosen_option_id}
+    final_verdict = _tally(task, rows, mine, verdict)
+
+    if final_verdict is None:
+        await session.execute(
+            update(TaskAssignment)
+            .where(TaskAssignment.id == mine_id, TaskAssignment.status == "pending")
+            .values(
+                status="responded",
+                responded_by=actor,
+                responded_at=now,
+                verified=bool(principal.verified),
+                response=mine.response,
+            )
+        )
+        await session.commit()
+        await record(
+            run_id,
+            EventType.TASK_RESPONDED,
+            node_id=node_id,
+            task_id=task_id,
+            actor=actor,
+            verified=bool(principal.verified),
+            decision=verdict,
+        )
+        return {"task": await detail(task_id, principal), "resolved": False, "run": None}
+
+    # 锁定写回环境：优先沿用审批单冻结环境；访问密钥严禁升级为 prod/test
+    req_env = str(vals.get("environment") or form.get("environment") or "simulated")
+    if getattr(principal, "via", None) == "key" and req_env in ("prod", "test"):
+        raise TaskRefused("访问密钥不支持通过审批待办直接执行 prod/test 写回", status_code=403, code="key_env_forbidden")
+    await session.rollback()
+
+    engine = get_active_decision_engine()
+    if final_verdict == "approve":
+        try:
+            exec_res = await engine.execute(
+                decision_id,
+                {
+                    "option_id": chosen_option_id,
+                    "actor": actor,
+                    "approved": True,
+                    "override_reason_code": vals.get("override_reason_code"),
+                    "override_note": note or str(vals.get("override_note") or ""),
+                    "live_facts": vals.get("live_facts"),
+                    "acknowledge_stale_diff": bool(vals.get("acknowledge_stale_diff", False)),
+                    "acknowledge_contention": bool(vals.get("acknowledge_contention", False)),
+                    "environment": req_env,
+                },
+            )
+        except (KeyError, ValueError) as exc:
+            raise TaskRefused(str(exc), status_code=422, code="decision_execute_invalid") from exc
+        if exec_res.state in ("blocked_stale", "blocked_contention"):
+            raise TaskRefused(exec_res.message, status_code=409, code=exec_res.state)
+    else:
+        try:
+            exec_res = await engine.reject(decision_id, actor=actor, note=note or "")
+        except KeyError as exc:
+            raise TaskRefused(str(exc), status_code=404) from exc
+
+    now = utcnow()
+    async with SessionLocal() as s2:
+        await s2.execute(
+            update(TaskAssignment)
+            .where(TaskAssignment.id == mine_id)
+            .values(
+                status="responded",
+                responded_by=actor,
+                responded_at=now,
+                verified=bool(principal.verified),
+                response={"decision": verdict, "note": note or "", "option_id": chosen_option_id},
+            )
+        )
+        await s2.execute(
+            update(TaskAssignment)
+            .where(TaskAssignment.task_id == task_id, TaskAssignment.id != mine_id, TaskAssignment.status == "pending")
+            .values(status="withdrawn")
+        )
+        await s2.execute(
+            update(Task)
+            .where(Task.id == task_id, Task.status == "pending")
+            .values(
+                status="resolved",
+                resolved_by=actor,
+                resolved_at=now,
+                outcome={
+                    "decision": final_verdict,
+                    "option_id": exec_res.option_id,
+                    "execution_state": exec_res.state,
+                    "override_reason_code": exec_res.override_reason_code,
+                    "note": note or "",
+                    "execution": exec_res.model_dump(),
+                },
+            )
+        )
+        await s2.commit()
+
+    await record(
+        run_id,
+        EventType.TASK_RESPONDED,
+        node_id=node_id,
+        task_id=task_id,
+        actor=actor,
+        verified=bool(principal.verified),
+        decision=verdict,
+        index=1,
+        of=1,
+        **key_trace(principal),
+    )
+    await record(
+        run_id,
+        EventType.TASK_RESOLVED,
+        node_id=node_id,
+        task_id=task_id,
+        decision=verdict,
+        actor=actor,
+        execution_state=exec_res.state,
+    )
+    return {
+        "task": await detail(task_id, principal),
+        "resolved": True,
+        "run": await _run(run_id),
+        "execution": exec_res.model_dump(),
+    }
 
 
 async def _respond_reconcile(session: AsyncSession, task: Task, principal: Any, decision: Any,

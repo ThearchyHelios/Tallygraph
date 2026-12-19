@@ -63,7 +63,7 @@ SEALED_ORIGINS = ("launcher", "schedule", "app_entry", "app_view", "hook", "api"
 #:   绑出来的。取到它，看板、趋势、分享链接就悄悄换成了那个人问的那组数；
 #: - 其余是探索运行（问数据、画布试跑、试运行、个人应用的刷新，评测、口径对账、口径召回、口径试跑），本来就不是正式运行。
 NOT_SEALED_ORIGINS = (BACKFILL_ORIGIN, "ledger_issue", "chat", "canvas", "trial", "personal_app", "eval", "reconcile",
-                      "recall", "caliber_trial")
+                      "recall", "caliber_trial", "harness", "mcp")
 
 VIEW_REFUSED = "app_view_refused"
 DAILY_LIMIT = "app_view_daily_limit"

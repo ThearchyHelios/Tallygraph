@@ -338,10 +338,6 @@ async def event(session: AsyncSession, blueprint: Any, op: str, principal: Any, 
 # 刷新
 # --------------------------------------------------------------------------
 
-#: 每人一把锁：查上限和发起在同一把锁里，同一个人连点两下不会多跑一次
-_LOCKS: dict[str, asyncio.Lock] = {}
-
-
 def _lock(who: str | None) -> Any:
     """跨进程的锁（app/cluster/mutex）：查上限和发起在一起，多进程时同一个人连点两下也不会多跑一次。"""
     from app.cluster import mutex

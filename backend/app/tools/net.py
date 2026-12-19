@@ -61,7 +61,7 @@ def _unwrapped_ips(ip: str) -> list[ipaddress.IPv4Address | ipaddress.IPv6Addres
         if int(addr) < (1 << 32) and int(addr) not in (0, 1):
             embedded.append(ipaddress.IPv4Address(int(addr)))
         if embedded:
-            return list(embedded)
+            return [addr, *embedded]
     return [addr]
 
 
@@ -117,7 +117,19 @@ def _is_private(ip: str) -> bool:
 _COMMON_FAKE_IP = ipaddress.ip_network("198.18.0.0/15")
 # 核实过的真实地址：host -> (过期时刻, 地址)。TTL 取 DNS 给的，夹在 30s–300s 之间
 _real_ip_cache: dict[str, tuple[float, tuple[str, ...]]] = {}
+_MAX_REAL_IP_CACHE = 1024
 _DOH_TYPES = {"A": 1, "AAAA": 28}
+
+
+def _cache_real_ips(host: str, expires_at: float, ips: tuple[str, ...]) -> None:
+    now = time.monotonic()
+    if len(_real_ip_cache) >= _MAX_REAL_IP_CACHE and host not in _real_ip_cache:
+        expired = [k for k, (exp, _) in _real_ip_cache.items() if exp <= now]
+        for k in expired:
+            _real_ip_cache.pop(k, None)
+        while len(_real_ip_cache) >= _MAX_REAL_IP_CACHE:
+            _real_ip_cache.pop(next(iter(_real_ip_cache)), None)
+    _real_ip_cache[host] = (expires_at, ips)
 
 
 def _fake_networks() -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
@@ -165,7 +177,7 @@ async def _real_ips(host: str) -> tuple[str, ...]:
                         ttls.append(int(answer.get("TTL") or 0))
             if ips:
                 ttl = min(max(min(ttls), 30), 300)
-                _real_ip_cache[host] = (time.monotonic() + ttl, tuple(ips))
+                _cache_real_ips(host, time.monotonic() + ttl, tuple(ips))
                 return tuple(ips)
             nxdomain = nxdomain or all(b.get("Status") == 3 for b in bodies)
             if nxdomain:

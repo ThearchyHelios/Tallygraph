@@ -141,6 +141,122 @@ async def dispatch_events(now: datetime | None = None) -> None:
         logger.exception("派发数据事件这一拍出错，下一拍照常进行")
 
 
+async def _decision_outcome_tick(now: datetime | None = None) -> list[str]:
+    """企业决策智能 Stage 7 闭环结果到期回填与自动采数扫描：
+    若决策单绑定了 `outcome_metric_bindings`，自动从实时指标/数据源采数并回写 Decision Drift；
+    否则向事件总线与出站 Webhook 推送 `decision.outcome_due`。"""
+    try:
+        from agentlab_harness.decision import get_active_decision_engine
+        from agentlab_harness.decision.grounding import fact_grounding_resolver
+        from agentlab_harness.decision.schema import DecisionOutcomeRequest
+    except Exception:  # noqa: BLE001
+        return []
+    engine = get_active_decision_engine()
+    due_rows = engine.logs.list_due_for_outcome(now)
+    notified: list[str] = []
+    for rec in due_rows:
+        did = str(rec.get("decision_id") or "")
+        if not did:
+            continue
+        req_data = rec.get("request") or {}
+        exec_rec = rec.get("execution") or {}
+        bindings = req_data.get("outcome_metric_bindings") if isinstance(req_data, dict) else None
+        # 演练/影子执行禁止自动采数回填；自动采数严格以决策属主身份受限执行，禁止使用后台默认 admin 提权
+        is_sim_or_shadow = bool(
+            exec_rec.get("shadow_mode")
+            or any(
+                isinstance(r, dict) and r.get("environment") == "simulated"
+                for r in (exec_rec.get("action_receipts") or [])
+            )
+        )
+        harvested_ok = False
+        if isinstance(bindings, dict) and bindings and not is_sim_or_shadow:
+            try:
+                from app.api import deps
+                from app.auth.sessions import groups_of
+                from app.db.base import SessionLocal
+                from app.db.models_identity import User
+
+                rec_owner = str(rec.get("owner") or "").strip()
+                auth_m = deps.auth_mode()
+                if auth_m != "off":
+                    if not rec_owner:
+                        raise PermissionError("无属主决策禁止后台自动采数")
+                    async with SessionLocal() as udb:
+                        urow = (
+                            await udb.execute(select(User).where(User.username == rec_owner))
+                        ).scalar_one_or_none()
+                        if urow is None or getattr(urow, "disabled", False):
+                            raise PermissionError("决策属主不存在或已停用")
+                        grps = await groups_of(udb, urow.id)
+                    eff_role = "user" if getattr(urow, "kind", None) == "service" else str(urow.role or "user")
+                    owner_p = deps.Principal(
+                        username=urow.username,
+                        role=eff_role,  # type: ignore[arg-type]
+                        display_name=urow.display_name or urow.username,
+                        user_id=urow.id,
+                        groups=grps,
+                        verified=True,
+                        mode=auth_m,
+                    )
+                    # 受限/普通用户或服务账号仅允许自动采集受管 metric://，禁止后台直接跑裸 sql://
+                    if eff_role == "user":
+                        safe_bindings = {
+                            k: v for k, v in bindings.items() if str(v or "").strip().lower().startswith("metric://")
+                        }
+                    else:
+                        safe_bindings = dict(bindings)
+                else:
+                    owner_p = None
+                    safe_bindings = dict(bindings)
+
+                if safe_bindings:
+                    tok = deps.set_principal(owner_p) if owner_p is not None else None
+                    try:
+                        grounded = await fact_grounding_resolver.ground(fact_bindings=safe_bindings)
+                    finally:
+                        if tok is not None:
+                            deps.reset_principal(tok)
+                    numeric_actuals = {
+                        k: float(v)
+                        for k, v in grounded.facts.items()
+                        if isinstance(v, (int, float)) and not isinstance(v, bool)
+                    }
+                    if numeric_actuals:
+                        rep = await engine.record_outcome(
+                            did,
+                            DecisionOutcomeRequest(
+                                actual_metrics=numeric_actuals,
+                                actor="scheduler_auto_harvest",
+                                notes="调度器按 outcome_metric_bindings 自动采数回填",
+                            ),
+                        )
+                        engine.bus.publish(
+                            "decision.outcome_harvested",
+                            session_id=(rec.get("output") or {}).get("session_id"),
+                            data={"decision_id": did, "actual_metrics": numeric_actuals, "drifted": rep.drifted},
+                        )
+                        harvested_ok = True
+            except Exception:  # noqa: BLE001
+                harvested_ok = False
+
+        if not harvested_ok:
+            engine.bus.publish(
+                "decision.outcome_due",
+                session_id=(rec.get("output") or {}).get("session_id"),
+                data={
+                    "decision_id": did,
+                    "method_id": rec.get("method_id"),
+                    "decision_domain": rec.get("decision_domain"),
+                    "selected_option_id": rec.get("selected_option_id") or (rec.get("execution") or {}).get("option_id"),
+                    "outcome_due_at": rec.get("outcome_due_at"),
+                },
+            )
+        engine.logs.mark_outcome_harvest_notified(did)
+        notified.append(did)
+    return notified
+
+
 async def process_due(now: datetime | None = None) -> None:
     """流程的一拍（app/process）：待办的提醒、升级、超时驳回（永不自动批准）；结果未知的写入按退避去查；
     上传了却一直没提交的文件过了时限清掉（app/files，每小时一次）；访问密钥的请求记录批量写库、过了保留期的清掉
@@ -157,7 +273,8 @@ async def process_due(now: datetime | None = None) -> None:
     for name, step in (("待办的时限处理", tasks.tick), ("写入结果的查询", actions.tick),
                        ("没有提交的上传文件清理", files_store.cleanup_tick), ("访问密钥的请求记录", keys.tick),
                        ("每天的待办汇总", digest.digest_due), ("访问密钥快到期的提醒", digest.keys_due),
-                       ("已结束的问数据轮次的事件日志清理", chat_log.purge_tick)):
+                       ("已结束的问数据轮次的事件日志清理", chat_log.purge_tick),
+                       ("企业决策结果到期回填提醒", _decision_outcome_tick)):
         try:
             done = await step(now)
             if isinstance(done, list) and done:

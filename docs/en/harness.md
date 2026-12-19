@@ -1,133 +1,139 @@
 English | [Simplified Chinese](../zh-CN/harness.md)
 
-# Full Harness Architecture and Guide
+# Full Harness Architecture, External APIs & Embedding Guide
 
-On the `feat/full-harness` branch, AgentLab provides an OpenCode-style **headless core and multi-surface Full Harness** centered on **grounded data sources, queryable semantics, and end-to-end verifiable provenance**. Internally, it powers the native Web business sections (Ask Data `/chat`, Data & Ontology `/data/ontology`, Calibers `/ledger/calibers`, Studio `/studio`, and Runs `/runs`) without adding a duplicate sidebar island; externally, it exposes the same deterministic runtime via CLI, interactive TUI, Python/TypeScript SDKs, and MCP.
-
----
-
-## 1. Multi-Package Workspace Layout (`packages/`)
-
-```text
-/
-├── agentlab                      # Root CLI / TUI launcher
-├── agentlab.example.json         # Declarative workspace config template (Git-versionable)
-├── pnpm-workspace.yaml           # Frontend and TypeScript SDK workspace manifest
-├── packages/
-│   ├── harness/                  # Core runtime package (`agentlab-harness`) — 10 orthogonal subsystems:
-│   │   └── src/agentlab_harness/
-│   │       ├── config/           # 1. Workspace config discovery and `.agentlab/{calibers,catalog,ontology,workflows}` sync
-│   │       ├── bus/              # 2. Typed Pub/Sub event bus with session history replay
-│   │       ├── permission/       # 3. Unified `allow / ask / deny` policy engine and interactive approval broker
-│   │       ├── diagnostics/      # 4. Epistemic & Causal LSP (catalog SQL check, empty-range probe, caliber proof, spurious-event gate)
-│   │       ├── tool/             # 5. Six-domain first-class toolpack (datasource, catalog, caliber, ontology, analysis/attribution, workflow)
-│   │       ├── agent/            # 6. Multi-mode primary loops (`governed / explore / architect`) and subagents (including `@investigator`)
-│   │       ├── session/          # 7. Stateful sessions, live Evidence Ledger (`Q / A / M / AT`), forking, and DAG workflow solidification
-│   │       ├── snapshot/         # 8. SHA-256 content-addressed sealing, tamper verification, and offline `bundle.html` / `proof.json`
-│   │       ├── attribution/      # 9. Object-relation-event 4-stage autonomous attribution and cross-source control-group enrichment engine
-│   │       ├── server/           # 10a. Headless Daemon (`/api/harness/*` REST + SSE) and `/api/mcp` protocol bridge
-│   │       └── cli/              # 10b. `agentlab` command-line interface
-│   ├── sdk-py/                   # Python SDK (`agentlab-sdk`) supporting remote daemon and zero-port embedded ASGI modes
-│   ├── sdk-ts/                   # TypeScript SDK (`@agentlab/sdk`) shared by Web and external TS agents
-│   ├── tui/                      # Interactive Terminal UI (`agentlab-tui`)
-│   └── web/                      # Web section mapping notes (unified into `/chat`, `/data/ontology`, `/ledger/calibers`, `/studio`, `/runs`)
-└── backend/app/harness/          # Seamless FastAPI router bridge
-```
+AgentLab ships a complete, embeddable **Full Harness runtime** built around **"grounded data sources; inspectable semantics and provenance."** It packages governed SQL execution, Epistemic & Causal LSP diagnostics, L0–L3 autonomous attribution, DAG workflow solidification, and SHA-256 cryptographic sealing into a deterministic framework that:
+- Powers the built-in Web workbench seamlessly across existing workspaces (Ask Data, Data & Business Ontology, Calibers, Workflows, Runs, Settings → Access Keys / Runtime);
+- Exposes first-class external APIs (REST + SSE, OpenAI-compatible `/api/v1/*`, MCP Streamable HTTP & `mcp-stdio`, A2A, and HMAC-SHA256 outbound webhooks) behind scoped Access Keys;
+- Embeds cleanly into external Python, FastAPI, and TypeScript projects in minutes via `Harness`, `create_harness_app()`, `mount_harness()`, `@harness.tool`, `@harness.hook`, `agentlab-sdk`, and `@agentlab/sdk`. For extending this runtime as a headless Enterprise Decision Intelligence kernel (including vertical solver engineering and role-oriented Decision UI specs), see [Enterprise Decision Intelligence Extension Architecture](./decision-intelligence.md).
 
 ---
 
-## 2. Quick Start (CLI and Interactive TUI)
+## 1. Architecture & `packages/` Layout
 
-### Initialize a Declarative Workspace
-```bash
-./agentlab init --name my-data-workspace
-```
-Creates `agentlab.json` and `.agentlab/{calibers,catalog,ontology,workflows}` for Git-versioned OSI JSON / dbt MetricFlow YAML metrics, ontology relations, and solidified workflows.
-
-### Launch the Interactive Terminal UI
-```bash
-./agentlab tui -m governed
-```
-Built-in slash commands:
-- `/mode <governed|explore|architect>`: Switch between governed issuance, fast exploration, and architecture modes
-- `/evidence [Q1|AT1]`: List the session Evidence Ledger or drill down into SQL, SHA-256 hashes, cell snapshots, and sealed attribution trees
-- `/investigator [metric_key]`: Run `@investigator` for 4-stage autonomous anomaly attribution and multi-hop topology drill-down
-- `/ontology`: Inspect confirmed entity relations, event bindings, metric causal links, and pending candidates
-- `/blind`: Run `@blind-recompute` for double-blind independent SQL recomputation and AST equivalence reconciliation
-- `/adversary`: Run `@adversary` for adversarial peer review of filters and date coverage
-- `/solidify <name>`: Compile proven session queries (including attribution funnel steps) into a governed DAG workflow with caliber cards and issuance contracts
-- `/verify` and `/bundle report.bundle.html`: Verify SHA-256 manifest integrity and export a zero-dependency offline verifiable HTML report
-
-### Headless Execution and CI Sealing
-```bash
-./agentlab run "Summarize paid order revenue by region" \
-  --mode governed \
-  --solidify "Regional Revenue Report" \
-  --bundle ./daily-report.bundle.html \
-  --proof ./daily-report.proof.json \
-  --json
-```
-
-### Static Epistemic Diagnostics and Caliber Equivalence Proofs
-```bash
-./agentlab catalog check-sql <datasource> "SELECT SUM(amount) FROM orders"
-./agentlab caliber prove "SELECT SUM(amount) FROM orders WHERE status = 'paid'" --metric paid_gmv
-./agentlab caliber export --format metricflow_yaml
-```
-
-### Ontology Auto-Discovery and Autonomous Attribution CLI
-```bash
-./agentlab ontology inspect
-./agentlab ontology discover
-./agentlab ontology review --subject entity --key store --kind relation --item-id <item_id> --status confirmed
-./agentlab attribute paid_gmv --mode governed --hops 2 --json
-```
+- `packages/harness` (`agentlab_harness`): 12 orthogonal modules — `config`, `bus`, `permission`, `diagnostics`, `tool`, `agent`, `session`, `snapshot`, `attribution`, `webhooks`, `plugin`, `runtime`, plus `server` (REST/SSE/OpenAI-compat/MCP bridge) and `cli`.
+- `packages/sdk-py` (`agentlab_sdk`): Async (`AsyncHarnessClient`) and sync (`HarnessClient`) clients with Bearer `api_key` auth, retry backoff, namespaced resources, and zero-port `embedded()` transport.
+- `packages/sdk-ts` (`@agentlab/sdk`): Compiled ESM JS + `.d.ts` TypeScript client (`pnpm --dir packages/sdk-ts build`) with typed `HarnessApiError`, Bearer `apiKey`, retries, SSE streaming, webhooks, and OpenAI-compat helpers.
+- `packages/tui` (`agentlab_tui`): Interactive terminal UI with live streaming, interactive permission prompts, evidence drill-down, and 18+ slash commands.
+- `examples/`: Runnable starters for embedded Python, FastAPI plugin mounting, external TypeScript/Node.js, and MCP client config.
 
 ---
 
-## 3. Object-Relation-Event Autonomous Attribution Layer
+## 2. Embed AgentLab Harness in Your Own Project
 
-### Model-Assisted Discovery, Read-Only SQL Probes, and Human Confirmation
-The attribution layer extends `CanonicalEntity` and `SemanticMetric` with `ontology_discover`, scanning synced datasource catalogs and governed metrics to generate `proposed` candidates backed by empirical read-only SQL `probe_evidence`:
-- **Entity Relations (`relations`)**: Measures join hit rates, empirical bidirectional cardinality (`1:1 / N:1 / 1:N / M:N`), and `fanout_risk`.
-- **Discrete Event Stream Bindings (`event_bindings`)**: Detects timestamp, entity foreign-key, and event-type columns while automatically excluding masked PII fields and sampling top event frequencies.
-- **Metric Factor DAG and Upstream Drivers (`SemanticMetric.links`)**: Evaluates multiplicative or ratio factor arithmetic closure residuals (`closure_max_rel_err`) and links cross-source leading/lagged `upstream_driver` metrics.
-
-In `governed` mode, `proposed` topology candidates must be human-confirmed (`confirmed / verified`) before participating in multi-hop attribution or formal issuance; `explore` mode allows provisional traversal with explicit unconfirmed-topology warnings.
-
-### Four-Stage Deterministic Funnel and Causal Epistemic Gate
-`attribution_investigate` and `@investigator` converge deterministically across four stages and seal content-addressed `AT1..ATn` attribution tree artifacts:
-- **L0 Anomaly Gate (`analysis_baseline`)**: Applies a `1.4826 * MAD` robust baseline with incomplete-period protection to halt early on normal fluctuations; regular daily trend queries also emit a lightweight `anomaly.detected` suggestion when a shock is detected.
-- **L1 Factor DAG Decomposition (`analysis_decompose`)**: Runs logarithmic mean Divisia index (LMDI) or symmetric ratio decomposition along confirmed factor edges, pruning low-share healthy branches to isolate the primary leaf metric.
-- **L2 Multi-Dimensional Entity Localization (`analysis_rca`)**: Ranks explanatory power and surprise to isolate the anomalous entity cohort (`S_anom`) alongside a disjoint healthy control cohort (`S_ctrl`).
-- **L3 Cross-Source 1-2 Hop Traversal and Control-Group Event Enrichment (`analysis_differ` / `analysis_cochange`)**: Executes inline read-only `WITH` CTEs within a datasource and pushes bounded cohorts across datasources via `CanonicalEntity.translate_entity_value`; builds distinct-entity `2x2` contingency tables with Fisher exact tests and Holm step-down correction to prune global background noise events (`pruned_background_events`) and fetch PII-masked samples only for enriched events.
-- **L4 Attribution Tree Sealing and Spurious-Claim Interception**: Epistemic LSP rules `attribution.spurious_event_claim` and `attribution.unconfirmed_topology_claim` deterministically block narratives that blame pruned background events or present unconfirmed topology candidates as established facts, triggering bounded auto-repair in `governed` mode.
-
----
-
-## 4. Python SDK and External MCP Integration
-
-### Python SDK (Embedded or Remote)
+### Embedded Python Runtime (Zero Port)
 ```python
-from agentlab_sdk import AsyncHarnessClient
+import asyncio
+from agentlab_harness import Harness
 
-async with AsyncHarnessClient.embedded() as client:
-    discovered = await client.discover_ontology()
-    session = await client.create_session(mode="governed")
-    attr = await client.attribute(session["id"], "paid_gmv", max_object_hops=2)
-    turn = await client.run_turn(session["id"], "@investigator attribute paid_gmv anomaly")
-    blind = await client.run_subagent(session["id"], "blind-recompute")
-    wf = await client.solidify(session["id"], name="Governed Paid Revenue Attribution")
-    verified = await client.verify(session["id"])
+async def main() -> None:
+    async with Harness(
+        workspace="./my_project",
+        data_dir="./.harness_data",
+        model={
+            "kind": "openai_compatible",
+            "base_url": "https://api.deepseek.com/v1",
+            "model": "deepseek-chat",
+            "api_key_env": "DEEPSEEK_API_KEY",
+        },
+    ) as harness:
+        await harness.register_sqlite("sales", "./sales.sqlite")
+
+        @harness.tool(description="Look up SLA budget for a region", record_evidence=True)
+        def region_budget(region: str) -> dict:
+            return {"region": region, "budget_usd": 2500.0}
+
+        turn = await harness.ask("Summarize paid orders in sales", mode="governed")
+        verify = await harness.verify(turn["session_id"])
+        print(turn["tier"], verify["ok"], turn["answer"])
+
+asyncio.run(main())
+```
+See [`examples/python-embedded/main.py`](../../examples/python-embedded/main.py).
+
+### Mount into an Existing FastAPI App or Run Standalone
+```python
+from fastapi import FastAPI
+from agentlab_harness import Harness, create_harness_app, mount_harness
+
+# Option A: Standalone Headless ASGI Service
+standalone = create_harness_app(
+    workspace="./my_project",
+    data_dir="./.harness_data",
+    api_keys=["my-secret-key"],
+    include_openai_compat=True,
+    include_mcp=True,
+    include_a2a=True,
+)
+
+# Option B: Mount into your own FastAPI application
+app = FastAPI()
+harness = Harness(data_dir="./.harness_data", api_keys=["my-secret-key"])
+mount_harness(app, harness=harness, api_keys=["my-secret-key"], include_openai_compat=True)
+```
+See [`examples/fastapi-plugin/app.py`](../../examples/fastapi-plugin/app.py).
+
+### Scaffold a New External Project
+```bash
+./agentlab scaffold ./my-analytics-agent --lang python
+./agentlab scaffold ./my-ts-consumer --lang ts
 ```
 
-### External Agent MCP Primitives (`POST /api/mcp`)
-External MCP clients (such as Claude Code, Cursor, or Codex) can connect to `/api/mcp` and invoke:
-- `harness_open_session`
-- `harness_query_grounded` (returns `Q1` snapshot handle, `[[v:Q1.r0.col]]` citation hints, and Epistemic LSP diagnostics)
-- `harness_prove_caliber` (formal AST equivalence proof)
-- `harness_ontology_inspect` and `harness_ontology_discover` (inspect and auto-discover entity relations, event streams, and metric causal links)
-- `harness_attribution_investigate` (execute L0-L3 cross-source funnel attribution and return sealed `ATn` attribution trees with citation handles)
-- `harness_verify_draft` (intercepts bare numbers, unbound claims, and spurious event attributions, returning three-tier issuance verdicts and repair prompts)
-- `harness_solidify_workflow`
-- `harness_verify_seal`
+---
+
+## 3. External APIs & Open Protocols
+
+When authentication is enabled, issue an Access Key (`Authorization: Bearer agl_...`) under **Settings → Access Keys** with the needed opt-in scopes:
+- `harness.read`: Read-only access to status, capabilities, sessions, evidence, tools, datasources summary, calibers, ontology, webhooks, and SHA-256 verification/proofs.
+- `harness.run`: Create/manage sessions, run turns/queries/tools/subagents/attribution, solidify workflows, run SQL/draft diagnostics, and manage webhooks.
+- `protocols.use`: Access OpenAI-compatible `/api/v1/*`, MCP `/api/mcp`, and A2A `/api/a2a`.
+
+### OpenAI-Compatible Gateway (`/api/v1/*`)
+Point any OpenAI SDK, LangChain, LlamaIndex, or Dify client to `<host>/api/v1`:
+- Models (`GET /api/v1/models`): `agentlab-harness-governed`, `agentlab-harness-explore`, `agentlab-harness-architect`, `agentlab-harness-investigator`.
+- Chat Completions (`POST /api/v1/chat/completions`): Supports both JSON and `stream: true` SSE (`[DONE]`), attaching `x_agentlab` provenance metadata (`session_id`, `run_id`, `tier`, `manifest_hash`, `proof_url`, `bundle_url`) and `X-Harness-*` headers.
+
+### Full Harness REST, SSE & Outbound Webhooks (`/api/harness/*`)
+- Introspection & sessions: `GET /api/harness/status | /capabilities`, `POST/GET /sessions`, `GET/PATCH/DELETE /sessions/{id}`, `POST /fork | /cancel | /compact | /turns | /query | /tools/{name} | /subagents/{name} | /attribute | /solidify`, `GET /events | /evidence | /export | /verify | /bundle.html | /proof.json`, and `POST /sessions/import`.
+- Run verification & domain tools: `GET /api/harness/runs/{run_id}/verify | /proof.json | /bundle.html`, `GET /tools | /permissions`, `GET/POST /datasources`, `GET /calibers`, `POST /calibers/prove`, `GET /calibers/export`, `GET /workflows`, `POST /workflows/{id}/lint | /run`, `GET /ontology`, `POST /ontology/discover | /review`, `POST /diagnostics/sql | /draft`.
+- Outbound webhooks (`GET/POST /api/harness/webhooks`, `DELETE /webhooks/{id}`, `GET /webhooks/{id}/deliveries`): Subscribe to `turn.completed`, `session.sealed`, `anomaly.detected`, `permission.asked`, or `*` with `X-AgentLab-Signature: sha256=<hmac-sha256>` signing and exponential backoff retries.
+
+### MCP (Streamable HTTP & stdio) and A2A
+- **MCP HTTP** (`/api/mcp`): Exposes 15 `harness_*` tools, 4 workflow prompt templates (`prompts/list`, `prompts/get`), and `agentlab://harness/status` & `agentlab://harness/ontology` resources.
+- **MCP stdio**: Run `./agentlab mcp-stdio` for Claude Desktop / Cursor / Windsurf (see [`examples/mcp-client-config.json`](../../examples/mcp-client-config.json)).
+- **A2A** (`/.well-known/agent.json`, `POST /api/a2a`): Exposes `harness:governed`, `harness:explore`, `harness:attribute`, and `harness:verify` skills.
+
+---
+
+## 4. Python SDK, TypeScript SDK, CLI & TUI
+
+### Python SDK (`AsyncHarnessClient` & `HarnessClient`)
+```python
+from agentlab_sdk import HarnessClient
+
+with HarnessClient("http://127.0.0.1:8000", api_key="agl_...") as client:
+    turn = client.ask("Summarize paid revenue by region", mode="governed")
+    seal = client.verify(turn["session_id"])
+    print(turn["tier"], seal["ok"])
+```
+
+### TypeScript SDK (`@agentlab/sdk`)
+Run `pnpm --dir packages/sdk-ts build` to emit `dist/index.js` + `dist/index.d.ts` for Node.js 18+, Edge, and browsers:
+```ts
+import { createHarnessClient } from '@agentlab/sdk'
+
+const client = createHarnessClient({ baseUrl: 'http://127.0.0.1:8000', apiKey: process.env.AGENTLAB_API_KEY })
+const turn = await client.ask('Summarize core metrics', { mode: 'governed' })
+const seal = await client.sessions.verify(turn.session_id)
+```
+
+### CLI & TUI Quick Reference
+```bash
+./agentlab doctor                                        # Check workspace, DB, tools, datasources, calibers
+./agentlab init --name my-workspace                      # Create agentlab.json & .agentlab/
+./agentlab workspace sync && ./agentlab workspace export # Bidirectional sync with .agentlab/
+./agentlab run "Check total sales" --mode governed --bundle ./report.html --proof ./proof.json
+./agentlab tui -m governed                               # Launch interactive TUI
+./agentlab mcp-stdio                                     # Start stdio MCP server
+./agentlab serve --host 0.0.0.0 --port 8000              # Start headless daemon
+```

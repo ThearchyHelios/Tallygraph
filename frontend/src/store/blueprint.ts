@@ -1,8 +1,10 @@
 import { create } from 'zustand'
 import { api } from '../api/client'
 import { streamBlueprint, streamFillJoints } from '../api/blueprintCopilot'
+import { followPlatformJob } from '../api/jobs'
 import { COPILOT_PHASE_TEXT, copilotLook, type CopilotOp } from '../run/decode'
 import { BLUEPRINT_TEXT, LOOK_TEXT } from '../lib/terms'
+import { useBackgroundTasks } from './backgroundTasks'
 import type { ConversationTurn } from '../types'
 import type { AppSpec } from '../typesApp'
 import type { Blueprint, BpAsk, BpOp, JointState, PlainIssue } from '../typesBlueprint'
@@ -99,6 +101,8 @@ const EMPTY_ENTRY: BpEntry = { blueprint: null, loadState: 'loading', past: [], 
 
 /** 各蓝图手上的流：对话一条、填关节一条。放模块里：store 里存函数会跟着每次 set 复制 */
 const cancels = new Map<string, () => void>()
+/** 填关节对应的后台作业 ID（用于刷新重连及真实取消服务端后台填充） */
+const fillJobIds = new Map<string, string>()
 
 let seq = 0
 const newId = () => `bt${Date.now().toString(36)}${seq++}`
@@ -159,6 +163,85 @@ export const useBlueprint = create<BlueprintState>((set, get) => {
         patch(id, () => ({ blueprint: bp, loadState: 'ready', loadError: undefined }))
         // 之前的轮次只在第一次取：重取蓝图（发布完、断线恢复）时这一页里的轮次已经在手上，再取一遍就重复了
         if (!cur?.blueprint) await loadHistory(id, bp.conversation_id)
+        // 页面刷新后检查服务端是否仍有进行中的蓝图关节后台填充作业，若有则自动恢复进度条并订阅结果
+        if (get().byId[id]?.fill?.phase !== 'running') {
+          try {
+            const active = await api.jobs.list({ activeOnly: true, dedupeKey: `copilot_fill_joints:${id}`, limit: 1 })
+            const job = active.jobs?.[0]
+            if (job && get().byId[id]?.fill?.phase !== 'running') {
+              fillJobIds.set(id, job.job_id)
+              useBackgroundTasks.getState().upsertPlatformJob(job)
+              const metaGroups = Array.isArray(job.meta?.groups) ? (job.meta!.groups as string[]) : []
+              patch(id, () => ({
+                fill: {
+                  phase: 'running',
+                  groups: metaGroups.map((gid) => ({ id: String(gid), joints: [], status: 'running', line: job.phase })),
+                  joints: {},
+                },
+              }))
+              const key = `${id}:fill`
+              cancels.get(key)?.()
+              const ac = new AbortController()
+              const myCancel = () => ac.abort()
+              cancels.set(key, myCancel)
+              void followPlatformJob<{ blueprint?: Blueprint; problems?: PlainIssue[]; groups?: Record<string, { status?: string }> }>(job, {
+                signal: ac.signal,
+                onUpdate: (j) => {
+                  useBackgroundTasks.getState().upsertPlatformJob(j)
+                  patchFill(id, (f) => ({
+                    groups: f.groups.map((g) => (g.status === 'running' ? { ...g, line: j.phase } : g)),
+                  }))
+                },
+              })
+                .then(({ result }) => {
+                  if (cancels.get(key) === myCancel) cancels.delete(key)
+                  if (fillJobIds.get(id) === job.job_id) fillJobIds.delete(id)
+                  if (isBlueprint(result?.blueprint)) {
+                    patch(id, () => ({ blueprint: result.blueprint! }))
+                  } else {
+                    void refresh(id)
+                  }
+                  patchFill(id, (f) => {
+                    const resGroups = result?.groups ?? {}
+                    const existingIds = new Set(f.groups.map((g) => g.id))
+                    const merged = [
+                      ...f.groups.map((g) => ({
+                        ...g,
+                        status: (resGroups[g.id]?.status === 'failed' ? 'failed' : 'done') as 'done' | 'failed',
+                      })),
+                      ...Object.entries(resGroups)
+                        .filter(([gid]) => !existingIds.has(gid))
+                        .map(([gid, gv]) => ({
+                          id: gid,
+                          joints: [] as string[],
+                          status: (gv?.status === 'failed' ? 'failed' : 'done') as 'done' | 'failed',
+                          line: '',
+                        })),
+                    ]
+                    const anyFailed = merged.some((g) => g.status === 'failed')
+                    return {
+                      phase: anyFailed ? 'error' : 'done',
+                      problems: Array.isArray(result?.problems) ? result.problems : f.problems,
+                      groups: merged,
+                    }
+                  })
+                })
+                .catch((err) => {
+                  if (cancels.get(key) === myCancel) cancels.delete(key)
+                  if (err instanceof DOMException && err.name === 'AbortError') return
+                  if (fillJobIds.get(id) === job.job_id) fillJobIds.delete(id)
+                  patchFill(id, (f) => ({
+                    phase: 'error',
+                    error: err instanceof Error ? err.message : BLUEPRINT_TEXT.fillFailed,
+                    groups: f.groups.map((g) => (g.status === 'running' ? { ...g, status: 'failed' } : g)),
+                  }))
+                  void refresh(id)
+                })
+            }
+          } catch {
+            /* 查询后台作业失败时不阻塞蓝图加载 */
+          }
+        }
       } catch (e) {
         // 手上有就留着（重取失败不该把页面清空）
         patch(id, (en) => (en.blueprint ? {} : { loadState: 'error', loadError: e }))
@@ -363,6 +446,28 @@ export const useBlueprint = create<BlueprintState>((set, get) => {
       const key = `${id}:fill`
       cancels.get(key)?.()
       cancels.delete(key)
+      // 不仅断开前端 SSE 订阅，还要真实取消服务端后台关节填充作业
+      const knownId = fillJobIds.get(id)
+      fillJobIds.delete(id)
+      const cancelJob = (jid: string) => {
+        void api.jobs.cancel(jid).then(
+          (j) => useBackgroundTasks.getState().upsertPlatformJob(j),
+          () => undefined,
+        )
+      }
+      if (knownId) {
+        cancelJob(knownId)
+      } else {
+        void api.jobs.list({ activeOnly: true, dedupeKey: `copilot_fill_joints:${id}`, limit: 1 }).then(
+          (res) => { if (res.jobs?.[0]?.job_id) cancelJob(res.jobs[0].job_id) },
+          () => undefined,
+        )
+      }
+      patchFill(id, (f) => ({
+        phase: 'error',
+        error: BLUEPRINT_TEXT.turnStopped,
+        groups: f.groups.map((g) => (g.status === 'running' ? { ...g, status: 'failed', message: BLUEPRINT_TEXT.turnStopped } : g)),
+      }))
     },
   }
 })

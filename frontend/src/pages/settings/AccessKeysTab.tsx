@@ -1,13 +1,15 @@
 import { useCallback, useEffect, useState } from 'react'
-import { BookOpen, KeyRound, Plus, Users } from 'lucide-react'
+import { BookOpen, KeyRound, Plug, Plus, Users } from 'lucide-react'
 import clsx from 'clsx'
 import { api } from '../../api/client'
+import type { HarnessWebhookDelivery, HarnessWebhookItem } from '../../api/harness'
 import {
-  CopyButton, EmptyState, ErrorState, Field, Modal, Notice, SectionBar, Skeleton, Spinner, confirmDialog, toast,
+  CopyButton, DeleteButton, EmptyState, ErrorState, Field, Modal, Notice, SectionBar, Skeleton, Spinner, confirmDialog, toast,
 } from '../../components/ui'
 import { RecentRequests, type RecentRequestRow } from '../../components/RecentRequests'
 import { formatDateTime } from '../../lib/format'
 import { ACCESS_KEY_TEXT as T, RECENT_REQUESTS_TEXT } from '../../lib/termsApp'
+import { useAtLeast } from '../../store/auth'
 import type {
   AccessKeyIssued, AccessKeyReference, AccessKeyRequestRow, AccessKeyRow, AccessKeyScope, AccessKeySettings,
   AppSummary, ServiceAccountRow,
@@ -24,7 +26,7 @@ import type {
  * 状态显示（界面层不放逻辑）。
  */
 
-type View = 'keys' | 'reference'
+type View = 'keys' | 'reference' | 'integration'
 
 export function AccessKeysTab() {
   const [settings, setSettings] = useState<AccessKeySettings | null>(null)
@@ -41,16 +43,20 @@ export function AccessKeysTab() {
     <div className="space-y-6" data-access-keys={settings.admin ? 'admin' : 'self'}>
       <p className="text-xs leading-relaxed text-dim">{T.hint}</p>
       {!settings.login_on && <Notice tone="warn" attr={{ 'data-access-keys-login-off': '' }}>{T.loginOff}</Notice>}
-      {/* 页内切换（不是又一层页签）：密钥、接口说明 */}
-      <div className="flex gap-1" role="group" aria-label={T.tab}>
-        {([['keys', T.viewKeys, KeyRound], ['reference', T.viewReference, BookOpen]] as const).map(([key, label, Icon]) => (
+      {/* 页内切换（不是又一层页签）：密钥、接口说明、外部接入与协议 */}
+      <div className="flex flex-wrap gap-1" role="group" aria-label={T.tab}>
+        {([
+          ['keys', T.viewKeys, KeyRound],
+          ['reference', T.viewReference, BookOpen],
+          ['integration', T.viewIntegration, Plug],
+        ] as const).map(([key, label, Icon]) => (
           <button key={key} type="button" aria-pressed={view === key} data-access-keys-view={key}
                   className={clsx('btn btn-sm', view === key && 'btn-primary')} onClick={() => setView(key)}>
             <Icon size={11} aria-hidden /> {label}
           </button>
         ))}
       </div>
-      {view === 'reference' ? <Reference /> : (
+      {view === 'reference' ? <Reference /> : view === 'integration' ? <IntegrationGuide /> : (
         <>
           {settings.admin && settings.login_on && <PersonalSwitch settings={settings} onChange={setSettings} />}
           {settings.admin && settings.login_on && <ServiceAccounts />}
@@ -502,5 +508,331 @@ function Reference() {
         <code className="mono">{ref.common_errors.join(' ')}</code>
       </div>
     </section>
+  )
+}
+
+// ---------------------------------------------------------------- 外部接入协议与 Webhook
+
+const EX_PROMPT_GOV = '核实本月核心指标并封存证据'
+const EX_PROMPT_TS = '查询最新销售额并核对口径'
+const EX_TOOL_DESC = '查询库存告警'
+const EX_PROMPT_PY = '核查最近订单总额'
+
+const WEBHOOK_EVENT_PRESETS = [
+  'turn.completed',
+  'session.sealed',
+  'anomaly.detected',
+  'decision.evaluated',
+  'decision.executed',
+  'decision.drifted',
+  'decision.triggered',
+]
+
+function IntegrationGuide() {
+  const canManageWebhooks = useAtLeast('builder')
+  const isAdmin = useAtLeast('admin')
+  const origin = typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:8000'
+  const [hooks, setHooks] = useState<HarnessWebhookItem[] | null>(null)
+  const [hookErr, setHookErr] = useState<unknown>(null)
+  const [url, setUrl] = useState('')
+  const [secret, setSecret] = useState('')
+  const [description, setDescription] = useState('')
+  const [eventsText, setEventsText] = useState('turn.completed,session.sealed,decision.evaluated,decision.executed')
+  const [allowPrivate, setAllowPrivate] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [removingId, setRemovingId] = useState<string | null>(null)
+  const [openDeliveriesId, setOpenDeliveriesId] = useState<string | null>(null)
+  const [deliveries, setDeliveries] = useState<Record<string, HarnessWebhookDelivery[]>>({})
+  const [deliveriesLoading, setDeliveriesLoading] = useState<string | null>(null)
+
+  const loadHooks = useCallback(() => {
+    if (!canManageWebhooks) return
+    setHookErr(null)
+    api.harness.listWebhooks()
+      .then((res) => setHooks(res.webhooks))
+      .catch((e) => {
+        setHooks([])
+        setHookErr(e)
+      })
+  }, [canManageWebhooks])
+  useEffect(loadHooks, [loadHooks])
+
+  const addHook = async () => {
+    if (!url.trim()) return
+    setBusy(true)
+    try {
+      const events = eventsText.split(/[,\s]+/).map((s) => s.trim()).filter(Boolean)
+      await api.harness.registerWebhook({
+        url: url.trim(),
+        events: events.length ? events : ['turn.completed', 'session.sealed'],
+        secret: secret.trim() || undefined,
+        allow_private: isAdmin ? allowPrivate : false,
+        description: description.trim() || undefined,
+      })
+      setUrl('')
+      setSecret('')
+      setDescription('')
+      toast.ok('已注册出站 Webhook')
+      loadHooks()
+    } catch (e) {
+      toast.error(e)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const removeHook = async (hook: HarnessWebhookItem) => {
+    const ok = await confirmDialog({
+      title: '删除出站 Webhook？',
+      body: `删除后将不再向「${hook.url}」推送事件通知。`,
+      confirmLabel: '删除 Webhook',
+      danger: true,
+    })
+    if (!ok) return
+    setRemovingId(hook.id)
+    try {
+      await api.harness.deleteWebhook(hook.id)
+      toast.ok('已删除出站 Webhook')
+      loadHooks()
+    } catch (e) {
+      toast.error(e)
+    } finally {
+      setRemovingId(null)
+    }
+  }
+
+  const toggleDeliveries = async (hookId: string) => {
+    if (openDeliveriesId === hookId) {
+      setOpenDeliveriesId(null)
+      return
+    }
+    setOpenDeliveriesId(hookId)
+    setDeliveriesLoading(hookId)
+    try {
+      const res = await api.harness.listWebhookDeliveries(hookId, 30)
+      setDeliveries((prev) => ({ ...prev, [hookId]: res.deliveries ?? [] }))
+    } catch (e) {
+      toast.error(e)
+    } finally {
+      setDeliveriesLoading(null)
+    }
+  }
+
+  const toggleEventPreset = (ev: string) => {
+    const cur = eventsText.split(/[,\s]+/).map((s) => s.trim()).filter(Boolean)
+    const next = cur.includes(ev) ? cur.filter((x) => x !== ev) : [...cur, ev]
+    setEventsText(next.join(','))
+  }
+
+  const snippets: Array<{ title: string; subtitle: string; code: string }> = [
+    {
+      title: 'OpenAI 兼容协议（/api/v1，含企业决策模式）',
+      subtitle: '需开启 protocols.use 与 harness.run；支持 agentlab-harness-governed 与 agentlab-harness-decision 直连确定性决策推演',
+      code: `curl -X POST "${origin}/api/v1/chat/completions" \\
+  -H "Authorization: Bearer agl_YOUR_ACCESS_KEY" \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "model": "agentlab-harness-decision",
+    "messages": [{"role": "user", "content": "{\\"method_id\\": \\"mfg-order-quote-gate@1.0.0\\", \\"facts\\": {\\"order_qty\\": 500, \\"target_unit_price\\": 420, \\"unit_bom_cost\\": 300, \\"line_available_hours\\": 42, \\"hours_per_unit\\": 0.12, \\"material_safety_stock\\": 300}}"}]
+  }'`,
+    },
+    {
+      title: 'TypeScript SDK（@agentlab/sdk）',
+      subtitle: '需开启 harness.read / harness.run；支持浏览器、Node.js 18+ 与边缘运行时',
+      code: `import { createHarnessClient } from '@agentlab/sdk'
+
+const harness = createHarnessClient({
+  baseUrl: '${origin}',
+  apiKey: process.env.AGENTLAB_API_KEY,
+})
+const turn = await harness.ask('${EX_PROMPT_TS}', { mode: 'governed' })
+const seal = await harness.sessions.verify(turn.session_id)
+console.log(turn.tier, seal.ok, turn.answer)`,
+    },
+    {
+      title: 'Python SDK & 外部项目直接嵌入',
+      subtitle: '远程调用（agentlab_sdk）或零端口嵌入任意 Python / FastAPI 项目（agentlab_harness）',
+      code: `from agentlab_harness import Harness, create_harness_app
+
+async with Harness(workspace="./my_app", data_dir="./.harness_data") as h:
+    await h.register_sqlite("sales", "./sales.db")
+
+    @h.tool(description="${EX_TOOL_DESC}")
+    def stock_status(sku: str) -> dict:
+        return {"sku": sku, "in_stock": True}
+
+    turn = await h.ask("${EX_PROMPT_PY}")
+    print(turn["tier"], turn["seal"]["manifest_hash"])`,
+    },
+    {
+      title: 'MCP（Streamable HTTP & stdio）与 A2A',
+      subtitle: '供 Claude Desktop / Cursor / Windsurf 及跨平台 Agent 直接调用语义指标、提示模板与 Harness 闭环',
+      code: `{
+  "mcpServers": {
+    "agentlab-http": {
+      "url": "${origin}/api/mcp",
+      "headers": { "Authorization": "Bearer agl_YOUR_ACCESS_KEY" }
+    },
+    "agentlab-stdio": {
+      "command": "./agentlab",
+      "args": ["mcp-stdio"]
+    }
+  }
+}`,
+    },
+  ]
+
+  return (
+    <div className="space-y-5 text-xs" data-access-key-integration="">
+      <section className="space-y-3">
+        <SectionBar
+          title="外部系统与跨项目嵌入接入"
+          hint="所有外部协议共用同一套受管取数、认知 LSP 诊断、SHA-256 封存与访问密钥门禁。开登录后请在「密钥」视图勾选 harness.read / harness.run / protocols.use。"
+        />
+        <div className="grid gap-3">
+          {snippets.map((s) => (
+            <div key={s.title} className="min-w-0 rounded-lg border bg-panel p-3">
+              <div className="mb-1.5 flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="font-medium">{s.title}</div>
+                  <div className="text-2xs text-faint">{s.subtitle}</div>
+                </div>
+                <CopyButton text={s.code} />
+              </div>
+              <pre className="mono overflow-x-auto rounded border bg-bg p-2.5 text-2xs leading-relaxed text-dim">{s.code}</pre>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      {canManageWebhooks && (
+        <section className="space-y-3 rounded-lg border bg-panel p-3" data-harness-webhooks="">
+          <SectionBar
+            title="出站事件 Webhook 订阅"
+            hint="订阅 Harness 事件总线（HMAC-SHA256 签名头 X-AgentLab-Signature），向外部系统实时推送封存、异动与审批通知。"
+          />
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+            <Field label="回调地址">
+              <input className="field mono text-xs" placeholder="https://ops.example.com/hooks/agentlab"
+                     value={url} onChange={(e) => setUrl(e.target.value)} />
+            </Field>
+            <Field label="签名密钥（可选 HMAC Secret）">
+              <input className="field mono text-xs" placeholder="用于生成 X-AgentLab-Signature 签名头"
+                     type="password" autoComplete="off" value={secret} onChange={(e) => setSecret(e.target.value)} />
+            </Field>
+            <div className="sm:col-span-2">
+              <Field label="用途说明（可选）">
+                <input className="field text-xs" placeholder="例如：ERP 决策执行结果回写与异常告警通知"
+                       value={description} onChange={(e) => setDescription(e.target.value)} />
+              </Field>
+            </div>
+            <div className="sm:col-span-2">
+              <Field label="订阅事件（逗号分隔，支持 * 通配）">
+                <input className="field mono text-xs" placeholder="turn.completed,session.sealed,decision.evaluated,decision.executed"
+                       value={eventsText} onChange={(e) => setEventsText(e.target.value)} />
+              </Field>
+              <div className="mt-1.5 flex flex-wrap gap-1">
+                {WEBHOOK_EVENT_PRESETS.map((ev) => {
+                  const active = eventsText.split(/[,\s]+/).includes(ev)
+                  return (
+                    <button
+                      key={ev}
+                      type="button"
+                      className={clsx(
+                        'mono rounded border px-1.5 py-0.5 text-2xs transition-colors',
+                        active ? 'border-[var(--accent)] bg-accent-soft text-[var(--accent)]' : 'bg-bg text-faint hover:text-fg',
+                      )}
+                      onClick={() => toggleEventPreset(ev)}
+                    >
+                      {ev}
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            {isAdmin ? (
+              <label className="flex items-center gap-1.5 text-2xs text-dim">
+                <input type="checkbox" className="accent-[var(--accent)]" checked={allowPrivate}
+                       onChange={(e) => setAllowPrivate(e.target.checked)} />
+                允许内网/回环回调地址（仅限可信内网部署）
+              </label>
+            ) : <span />}
+            <button type="button" className="btn btn-sm btn-primary" disabled={busy || !url.trim()} onClick={() => void addHook()}>
+              {busy ? <Spinner size={11} /> : <Plus size={11} aria-hidden />} 注册 Webhook
+            </button>
+          </div>
+          {hookErr != null && <ErrorState compact error={hookErr} onRetry={loadHooks} />}
+          {hooks && hooks.length === 0 && hookErr == null && (
+            <p className="rounded border border-dashed bg-bg px-3 py-2 text-2xs text-faint">
+              当前尚未注册任何出站 Webhook 订阅。
+            </p>
+          )}
+          {hooks && hooks.length > 0 && (
+            <div className="divide-y rounded-lg border bg-bg">
+              {hooks.map((h) => (
+                <div key={h.id} className="space-y-2 px-2.5 py-2 text-2xs">
+                  <div className="flex items-center gap-2">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="mono font-medium break-all">{h.url}</span>
+                        {h.has_secret && <span className="chip">HMAC</span>}
+                        {h.allow_private && <span className="chip">内网</span>}
+                      </div>
+                      {h.description && <div className="mt-0.5 text-dim">{h.description}</div>}
+                      <div className="mt-0.5 text-faint">事件：{h.events.join('，')}</div>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-ghost"
+                      onClick={() => void toggleDeliveries(h.id)}
+                      data-webhook-deliveries-toggle={h.id}
+                    >
+                      {openDeliveriesId === h.id ? '收起投递日志' : '投递日志'}
+                    </button>
+                    <DeleteButton
+                      label={`删除 Webhook ${h.url}`}
+                      disabled={removingId === h.id}
+                      onClick={() => void removeHook(h)}
+                    />
+                  </div>
+                  {openDeliveriesId === h.id && (
+                    <div className="rounded border bg-panel p-2" data-webhook-deliveries={h.id}>
+                      {deliveriesLoading === h.id ? (
+                        <div className="flex items-center gap-1.5 text-faint">
+                          <Spinner size={11} /> 正在加载投递记录…
+                        </div>
+                      ) : (deliveries[h.id] ?? []).length === 0 ? (
+                        <div className="text-faint">暂无出站投递记录。</div>
+                      ) : (
+                        <div className="divide-y">
+                          {(deliveries[h.id] ?? []).map((d) => (
+                            <div key={d.id} className="flex flex-wrap items-center justify-between gap-2 py-1">
+                              <div className="min-w-0">
+                                <span className="mono font-medium text-fg">{d.event_type}</span>
+                                {d.error && <span className="ml-1.5 text-[var(--st-failed)]">{d.error}</span>}
+                              </div>
+                              <div className="mono flex items-center gap-2 text-faint">
+                                <span className={d.ok ? 'text-[var(--st-done)]' : 'text-[var(--st-failed)]'}>
+                                  {d.ok ? '投递成功' : '投递失败'}
+                                  {d.status_code ? `（HTTP ${d.status_code}）` : ''}
+                                </span>
+                                {d.latency_ms != null && <span>{d.latency_ms}ms</span>}
+                                {d.created_at && <span>{formatDateTime(d.created_at) || d.created_at}</span>}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
+    </div>
   )
 }

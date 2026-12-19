@@ -89,6 +89,7 @@ export function useDraftImports({
     const until = Date.now() + 5 * 60_000
     let alive = true
     const timer = setInterval(() => {
+      if (document.hidden) return
       api.caliberLedger.importRun(importPollId).then((run) => {
         if (!alive) return
         putImport(run)

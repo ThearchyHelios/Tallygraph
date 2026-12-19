@@ -5,16 +5,19 @@ import {
 import { create } from 'zustand'
 import { AlertTriangle, ChevronRight, MessageCircleQuestion } from 'lucide-react'
 import { ApiError, api } from '../api/client'
+import { followPlatformJob } from '../api/jobs'
+import { useAttachPlatformJob } from '../lib/useAttachPlatformJob'
 import { Spinner, isComposing, useTicker } from '../components/ui'
 import { EVIDENCE_STATE, segmentLabel, segmentState, sourceOf, unitText, type EvidenceStateCode } from '../lib/evidence'
 import { humanizeError } from '../lib/errors'
 import { formatCost, formatDateTime, formatTime, parseServerTime } from '../lib/format'
 import { COST_TEXT, EVIDENCE_STATE_LABEL, EVIDENCE_TEXT, INQUIRY_TEXT, runCostText } from '../lib/terms'
 import { useAtLeast } from '../store/auth'
+import { useBackgroundTasks } from '../store/backgroundTasks'
 import { useEvidence } from '../store/evidence'
 import { useStudio } from '../store/studio'
 import type {
-  EvidenceBlock, EvidenceDocData, EvidenceSegment, EvidenceUnit, Inquiry, InquiryQuery, InquiryRequest, InquirySnapshot, Run,
+  EvidenceBlock, EvidenceDocData, EvidenceSegment, EvidenceUnit, Inquiry, InquiryQuery, InquiryRequest, InquiryResponse, InquirySnapshot, Run,
 } from '../types'
 import { ResultTable } from './AssistantStream'
 import type { EvidenceDocHandle } from './EvidenceDoc'
@@ -400,7 +403,11 @@ export const useInquiry = create<InquiryState>((set, get) => ({
       pending: { ...s.pending, [runId]: { key, target: draft.target, question, startedAt: Date.now(), host: access.host } },
     }))
     try {
-      const res = await api.inquiry.ask(runId, body)
+      const job = await api.inquiry.askBackground(runId, body)
+      useBackgroundTasks.getState().upsertPlatformJob(job)
+      const { result: res } = await followPlatformJob<InquiryResponse>(job, {
+        onUpdate: (j) => useBackgroundTasks.getState().upsertPlatformJob(j),
+      })
       const got = asInquiry(res?.inquiry) ?? asInquiry({ ...body, answer: {} })!
       // 服务端没回 approval_id 的照请求补上：问答串按它分辨这一条问的是不是眼前这一稿报告
       const inquiry: Inquiry = { ...got, report: got.report || report, approval_id: got.approval_id ?? body.approval_id ?? null }
@@ -573,6 +580,52 @@ export function ReportInquiry({ runId, report, docArtifact, access, cardId = nul
   const reask = useInquiry((s) => s.reask)
   const dismissFailed = useInquiry((s) => s.dismissFailed)
   useEffect(() => { void load(runId, report) }, [runId, report, load])
+  const attachedInquiryRef = useRef(false)
+  useAttachPlatformJob<InquiryResponse>({
+    enabled: Boolean(runId && report),
+    dedupeKey: `run_inquiry:${runId}`,
+    onAttach: (job) => {
+      const meta = (job.meta ?? {}) as Record<string, unknown>
+      if (meta.report && meta.report !== report) {
+        attachedInquiryRef.current = false
+        return
+      }
+      if (useInquiry.getState().pending[runId]) {
+        attachedInquiryRef.current = false
+        return
+      }
+      attachedInquiryRef.current = true
+      const unit = typeof meta.unit === 'string' && meta.unit ? meta.unit : null
+      useInquiry.setState((s) => {
+        if (s.pending[runId]) return s
+        return {
+          pending: {
+            ...s.pending,
+            [runId]: {
+              key,
+              target: { unit, quote: null, text: '' },
+              question: String(meta.question || job.title || '审批质询处理中…'),
+              startedAt: Date.now(),
+              host: host ?? '',
+            },
+          },
+        }
+      })
+    },
+    onSucceeded: () => {
+      if (!attachedInquiryRef.current) return
+      attachedInquiryRef.current = false
+      useInquiry.setState((s) => ({ pending: { ...s.pending, [runId]: undefined } }))
+      void load(runId, report)
+      followRun(runId)
+    },
+    onError: () => {
+      if (!attachedInquiryRef.current) return
+      attachedInquiryRef.current = false
+      useInquiry.setState((s) => ({ pending: { ...s.pending, [runId]: undefined } }))
+      void load(runId, report)
+    },
+  })
   const entries = useMemo(() => entriesOf(thread), [thread])
   const mine = pending?.key === key ? pending : undefined
 

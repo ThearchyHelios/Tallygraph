@@ -22,7 +22,8 @@ import logging
 import time
 from typing import Any
 
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -312,6 +313,7 @@ async def blueprint_stream(payload: BlueprintStreamIn, session: AsyncSession = D
         from app.db.models_blueprints import Blueprint
 
         yield _sse({"op": "model", "model": model_id})
+        turn_closed = False
         try:
             async for op in copilot._with_heartbeat(gen.draft(human), started=started):
                 yield _sse(op)
@@ -319,6 +321,7 @@ async def blueprint_stream(payload: BlueprintStreamIn, session: AsyncSession = D
                 yield _sse(applier.replied)
                 await _close_turn(turn_id, status="done", answer=str(applier.replied.get("text") or ""),
                                   meta={"looks": looks.records})
+                turn_closed = True
                 return
             if gen.asked is None and gen.done is None and not applier.effective:
                 raise gen.empty(hint="蓝图未修改。可以重试，或把需求描述得更具体")
@@ -339,18 +342,28 @@ async def blueprint_stream(payload: BlueprintStreamIn, session: AsyncSession = D
             await _close_turn(turn_id, status="done", answer=answer, meta={
                 "looks": looks.records, "calls": gen.calls,
                 **({"asked": {"question": asked["question"], "options": asked["options"]}} if asked else {})})
+            turn_closed = True
             yield _sse({"op": "final", "blueprint": out, "explanation": applier.explanation,
                         "issues": [*applier.refusals(), *conflicts],
                         **({"asked": {"question": asked["question"], "options": asked["options"]}} if asked else {})})
         except copilot.CopilotIncomplete as e:
             await _close_turn(turn_id, status="error", error=str(e))
+            turn_closed = True
             yield _sse({"op": "error", "message": f"助手本轮未完成：{e}", "hint": e.hint, "detail": e.detail})
         except Exception as e:  # noqa: BLE001
             reason, hint = copilot.explain_error(e)
             logger.exception("蓝图助手这一轮没完成")
             await _close_turn(turn_id, status="error", error=reason)
+            turn_closed = True
             yield _sse({"op": "error", "message": f"助手本轮未完成：{reason}", "hint": hint,
                         "detail": copilot.raw_error(e)})
+        finally:
+            if not turn_closed:
+                # 客户端刷新或关闭页面触发 GeneratorExit 时，确保关闭 ConversationTurn 不留永久 running 孤儿
+                try:
+                    await asyncio.shield(_close_turn(turn_id, status="cancelled", error="客户端断开了连接"))
+                except Exception:  # noqa: BLE001
+                    pass
 
     return _streaming(event_stream())
 
@@ -387,23 +400,32 @@ def _group_tables(spec: dict[str, Any], joints: list[Any], graph: dict[str, Any]
     return out
 
 
-@router.post("/fill-joints-stream")
-async def fill_joints_stream(payload: FillJointsIn, session: AsyncSession = Depends(get_session),
-                             x_actor: str | None = Header(default=None)) -> Any:
-    """按模板填生成关节：SSE 推送。不同 group 的关节并行填，每组各自一个 Generation，事件都带 group。
+@router.post("/fill-joints-stream", response_model=None)
+async def fill_joints_stream(
+    payload: FillJointsIn,
+    background: bool = Query(default=False, description="直接返回 202 后台作业单而非保持 SSE 流"),
+    session: AsyncSession = Depends(get_session),
+    x_actor: str | None = Header(default=None),
+) -> Any:
+    """按模板填生成关节：后端已彻底解耦至 PlatformJob 后台执行，客户端刷新或断连绝不中止填充与落库。
 
-    事件：model；每组的 group {status: started}、系统代为查看的 look（by=system）、plan、fill_joint、look、check、
-    group {status: filled | failed, issues?, message?}；最后 final {blueprint, groups, problems}——blueprint 是存好的蓝图，
-    图和关节状态都更新了；失败的组照实报，留占位（标「待填」），不挡别的组。"""
-    from app.api import copilot
+    支持：
+    - 默认（`background=false`）：以 SSE 实时订阅推送 `model`/`group`/`fill_joint`/`look`/`check`/`final`，断连仅退订；
+    - `background=true`：立即返回 202 后台作业单，可从 `/api/jobs/{job_id}/events` 订阅或全局后台任务中心查看。"""
+    from app.api import copilot, deps
     from app.blueprints import store
     from app.blueprints.generation import JOINT_REFUSED, TemplateApplier, TemplateChecker
     from app.blueprints.instantiate import filled_from, generated_groups, instantiate
     from app.blueprints.templates import get_template
+    from app.core.artifact_store import graph_hash
+    from app.core.bg_jobs import TERMINAL_STATUSES, PlatformJobContext, platform_jobs
     from app.data.sqlcheck import load_checkers
+    from app.db.base import SessionLocal
+    from app.db.models_blueprints import Blueprint
     from app.look.pick import Picker
     from app.look.service import LookService
     from app.look.tables import TableKind
+    from app.plain import with_plain
 
     row = await store.load(session, payload.blueprint_id)
     if not ((row.spec or {}).get("template") or None):
@@ -435,73 +457,80 @@ async def fill_joints_stream(payload: FillJointsIn, session: AsyncSession = Depe
     system = FILL_SYSTEM_PROMPT.format(template=template.label if template else spec["template"]["id"]) \
         + await copilot.copilot_context.section(LookService([tables])) + "\n\n" + LookService([tables]).guide()
     blueprint_id = row.id
+    blueprint_title = (row.name or "").strip() or blueprint_id[:8]
     started = time.monotonic()
+    owner = deps.current_principal().username or actor
 
-    queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
-    results: dict[str, dict[str, Any]] = {}
+    async def _bg_fill_joints(job_ctx: PlatformJobContext) -> dict[str, Any]:
+        results: dict[str, dict[str, Any]] = {}
+        done_groups = 0
+        total_groups = len(wanted)
+        job_ctx.emit("op", {"op": "model", "model": model_id})
+        job_ctx.progress(
+            f"正在并发填充 {total_groups} 组蓝图生成关节…",
+            progress_pct=15,
+            done_items=0,
+            total_items=total_groups,
+        )
 
-    async def fill(group: str) -> None:
-        joints = groups[group]
-        applier = TemplateApplier(copy.deepcopy(inst.graph), inst.joint_defs, joints)
-        checker = TemplateChecker(applier, skeleton=inst.skeleton, sources=sources, checkers=checkers)
-        looks = LookService([tables])
-        gen = copilot.Generation(op_model, system=system, applier=applier, checker=checker, looks=looks,
-                                 started=started, look_limit=FILL_LOOK_LIMIT)
-        await queue.put({"op": "group", "group": group, "status": "started", "joints": [j.id for j in joints]})
-        try:
-            request = FILL_REQUEST_PROMPT.format(
-                joints="\n".join(FILL_JOINT_LINE_PROMPT.format(id=j.id, label=j.label, kind=FILL_KIND_PROMPT[j.kind])
-                                 for j in joints),
-                brief=inst.briefs.get(group, ""), graph=json.dumps(_slim(inst.skeleton), ensure_ascii=False))
-            targets = _group_tables(spec, joints, inst.graph)
-            if targets:
-                looked = await looks.look({"op": "look", "need": FILL_SYSTEM_LOOK_NEED, "targets": targets},
-                                          by="system")
-                if looked.record is not None:
-                    await queue.put({**looked.record, "group": group})
-                request = f"{request}\n\n{looked.text}"
-            async for op in gen.draft(request):
-                await queue.put({**op, "group": group})
-            async for op in gen.repair():
-                await queue.put({**op, "group": group})
-            # 越界被拒的不算这一组没填好：没采纳的那一处骨架原样留着，照实列给人看（refusals）
-            remaining = [i for i in await checker.issues() if i["code"] != JOINT_REFUSED]
-            results[group] = {"values": dict(applier.values), "issues": remaining, "error": None,
-                              "refusals": applier.refusals(), "calls": gen.calls}
-            await queue.put({"op": "group", "group": group, "status": "failed" if remaining else "filled",
-                             **({"issues": remaining} if remaining else {})})
-        except Exception as e:  # noqa: BLE001 - 一组失败不挡别的组，照实报
-            reason, _ = copilot.explain_error(e)
-            logger.exception("填关节的一组没完成：%s", group)
-            results[group] = {"values": {}, "issues": [], "error": reason, "refusals": [], "calls": gen.calls}
-            await queue.put({"op": "group", "group": group, "status": "failed", "message": reason})
+        async def fill(group: str) -> None:
+            nonlocal done_groups
+            job_ctx.check_cancelled()
+            joints = groups[group]
+            applier = TemplateApplier(copy.deepcopy(inst.graph), inst.joint_defs, joints)
+            checker = TemplateChecker(applier, skeleton=inst.skeleton, sources=sources, checkers=checkers)
+            looks = LookService([tables])
+            gen = copilot.Generation(op_model, system=system, applier=applier, checker=checker, looks=looks,
+                                     started=started, look_limit=FILL_LOOK_LIMIT)
+            job_ctx.emit("op", {"op": "group", "group": group, "status": "started", "joints": [j.id for j in joints]})
+            try:
+                request = FILL_REQUEST_PROMPT.format(
+                    joints="\n".join(FILL_JOINT_LINE_PROMPT.format(id=j.id, label=j.label, kind=FILL_KIND_PROMPT[j.kind])
+                                     for j in joints),
+                    brief=inst.briefs.get(group, ""), graph=json.dumps(_slim(inst.skeleton), ensure_ascii=False))
+                targets = _group_tables(spec, joints, inst.graph)
+                if targets:
+                    looked = await looks.look({"op": "look", "need": FILL_SYSTEM_LOOK_NEED, "targets": targets},
+                                              by="system")
+                    if looked.record is not None:
+                        job_ctx.emit("op", {**looked.record, "group": group})
+                    request = f"{request}\n\n{looked.text}"
+                async for op in gen.draft(request):
+                    job_ctx.check_cancelled()
+                    job_ctx.emit("op", {**op, "group": group})
+                async for op in gen.repair():
+                    job_ctx.check_cancelled()
+                    job_ctx.emit("op", {**op, "group": group})
+                remaining = [i for i in await checker.issues() if i["code"] != JOINT_REFUSED]
+                results[group] = {"values": dict(applier.values), "issues": remaining, "error": None,
+                                  "refusals": applier.refusals(), "calls": gen.calls}
+                job_ctx.emit("op", {"op": "group", "group": group, "status": "failed" if remaining else "filled",
+                                    **({"issues": remaining} if remaining else {})})
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001 - 一组失败不挡别的组，照实报
+                reason, _ = copilot.explain_error(e)
+                logger.exception("填关节的一组没完成：%s", group)
+                results[group] = {"values": {}, "issues": [], "error": reason, "refusals": [], "calls": gen.calls}
+                job_ctx.emit("op", {"op": "group", "group": group, "status": "failed", "message": reason})
+            finally:
+                done_groups = min(total_groups, done_groups + 1)
+                pct = 15 + int(70 * (done_groups / max(1, total_groups)))
+                job_ctx.progress(
+                    f"已完成 {done_groups}/{total_groups} 组关节填充",
+                    progress_pct=min(88, pct),
+                    done_items=done_groups,
+                    total_items=total_groups,
+                )
 
-    async def run_all() -> None:
         try:
             await asyncio.gather(*(fill(g) for g in wanted))
-            # 并行调用出错的组（多半是模型服务限流）退回串行：等别的组做完，再按顺序各试一次
             for g in [g for g in wanted if results.get(g, {}).get("error")]:
-                await queue.put({"op": "group", "group": g, "status": "retrying"})
+                job_ctx.check_cancelled()
+                job_ctx.emit("op", {"op": "group", "group": g, "status": "retrying"})
                 await fill(g)
-        finally:
-            await queue.put(None)
 
-    async def drained():
-        while (item := await queue.get()) is not None:
-            yield item
-
-    async def event_stream():
-        from app.core.artifact_store import graph_hash
-        from app.db.base import SessionLocal
-        from app.db.models_blueprints import Blueprint
-        from app.plain import with_plain
-
-        yield _sse({"op": "model", "model": model_id})
-        task = asyncio.create_task(run_all())
-        try:
-            async for item in copilot._with_heartbeat(drained(), phase="building", started=started):
-                yield _sse(item)
-            await task
+            job_ctx.progress("正在保存蓝图草稿与关节状态…", progress_pct=92, done_items=total_groups, total_items=total_groups)
             filled = dict(keep)
             notes: dict[str, str] = {}
             for g in wanted:
@@ -519,7 +548,6 @@ async def fill_joints_stream(payload: FillJointsIn, session: AsyncSession = Depe
                 done = instantiate(target.spec or {}, filled=filled, **ctx_now)
                 for g in wanted:
                     if done.basis.get(g) != inst.basis.get(g):
-                        # 填的时候卡片又改过：这一组按旧的说明填的，不算数
                         filled = {k: v for k, v in filled.items() if k not in {j.id for j in groups[g]}}
                         notes.update({j.id: FILL_STALE_NOTE for j in groups[g]})
                         done = instantiate(target.spec or {}, filled=filled, **ctx_now)
@@ -537,19 +565,74 @@ async def fill_joints_stream(payload: FillJointsIn, session: AsyncSession = Depe
                 target.updated_by = actor
                 await own.commit()
                 out = await store.blueprint_view(own, target)
-            yield _sse({"op": "final", "blueprint": out,
-                        "groups": {g: {"status": "filled" if not (results.get(g) or {}).get("error")
-                                       and not (results.get(g) or {}).get("issues") else "failed",
-                                       "calls": (results.get(g) or {}).get("calls", 0),
-                                       "refusals": (results.get(g) or {}).get("refusals", [])} for g in wanted},
-                        "problems": [with_plain(p) for p in done.problems]})
+
+            final_op = {
+                "op": "final",
+                "blueprint": out,
+                "groups": {g: {"status": "filled" if not (results.get(g) or {}).get("error")
+                               and not (results.get(g) or {}).get("issues") else "failed",
+                               "calls": (results.get(g) or {}).get("calls", 0),
+                               "refusals": (results.get(g) or {}).get("refusals", [])} for g in wanted},
+                "problems": [with_plain(p) for p in done.problems],
+            }
+            job_ctx.emit("op", final_op)
+            return {**final_op, "_phase": f"蓝图关节填充完成（共 {total_groups} 组）"}
+        except asyncio.CancelledError:
+            raise
         except Exception as e:  # noqa: BLE001
             reason, hint = copilot.explain_error(e)
             logger.exception("填关节没完成")
-            yield _sse({"op": "error", "message": f"助手本轮未完成：{reason}", "hint": hint,
-                        "detail": copilot.raw_error(e)})
-        finally:
-            if not task.done():
-                task.cancel()
+            job_ctx.emit("op", {"op": "error", "message": f"助手本轮未完成：{reason}", "hint": hint,
+                                "detail": copilot.raw_error(e)})
+            raise
+
+    job = platform_jobs.submit(
+        kind="copilot_fill_joints",
+        title=f"蓝图关节批量填充 · {blueprint_title}",
+        worker=_bg_fill_joints,
+        owner=owner,
+        dedupe_key=f"copilot_fill_joints:{blueprint_id}",
+        href=f"/blueprints/{blueprint_id}",
+        initial_phase=f"已提交 {len(wanted)} 组关节后台填充…",
+        meta={"blueprint_id": blueprint_id, "groups": wanted},
+    )
+    if background:
+        return JSONResponse(status_code=202, content=job)
+
+    job_id = str(job["job_id"])
+
+    async def event_stream():
+        cursor = 0
+        try:
+            with platform_jobs.open_subscription(job_id, after_seq=0, replay=True) as (backlog, sub_q):
+                for ev in backlog:
+                    cursor = max(cursor, ev.seq)
+                    if ev.type == "op":
+                        yield _sse(ev.data)
+                idle_ticks = 0
+                while True:
+                    cur = platform_jobs.get(job_id, include_result=False)
+                    if cur.get("status") in TERMINAL_STATUSES:
+                        for ev in platform_jobs.history(job_id, after_seq=cursor):
+                            cursor = max(cursor, ev.seq)
+                            if ev.type == "op":
+                                yield _sse(ev.data)
+                        break
+                    try:
+                        ev = await asyncio.wait_for(sub_q.get(), timeout=0.5)
+                        idle_ticks = 0
+                        if ev.seq <= cursor:
+                            continue
+                        cursor = ev.seq
+                        if ev.type == "op":
+                            yield _sse(ev.data)
+                    except asyncio.TimeoutError:
+                        idle_ticks += 1
+                        if idle_ticks >= 6:
+                            idle_ticks = 0
+                            yield _sse({"op": "heartbeat", "phase": "building", "elapsed_s": round(time.monotonic() - started, 1)})
+        except (asyncio.CancelledError, GeneratorExit):
+            # 客户端断开仅释放 SSE 订阅，后台填充与蓝图落库继续执行
+            return
 
     return _streaming(event_stream())

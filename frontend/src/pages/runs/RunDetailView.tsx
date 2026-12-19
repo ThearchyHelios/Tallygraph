@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
-import { Code2, Copy, GitFork, Link2, Rewind, Square, SquareArrowOutUpRight, Trash2 } from 'lucide-react'
+import { ArrowLeft, Code2, Copy, Download, GitFork, Link2, Rewind, ShieldCheck, Square, SquareArrowOutUpRight, Trash2 } from 'lucide-react'
 import clsx from 'clsx'
 import { ApiError, api } from '../../api/client'
 import {
@@ -29,7 +29,7 @@ import { ArtifactsPane, useRunArtifacts } from './ArtifactsPane'
 import { EvidencePane } from './EvidencePane'
 import { ACTION_LOG_TEXT, EVIDENCE_AUDIT_TEXT, MAKE_APP_TEXT, RUN_ARTIFACTS_TEXT } from '../../lib/terms'
 import { ClassChip, MoreMenu, RunTabs, TierChip, copyText, type MenuItem, type TabItem } from './parts'
-import { ProvenanceBar, Telemetry, runClocks } from './Telemetry'
+import { ProvenanceBar, Telemetry, runClocks, saveFile, writeVerify } from './Telemetry'
 import { TracePane } from './TracePane'
 import { useRunDetail } from './useRunDetail'
 import { useCompareEntry } from './compare/entry'
@@ -62,7 +62,7 @@ export function RunDetailView({ runId, onChange, onDeleted }: {
   const refreshCatalog = useCatalog((s) => s.refresh)
   const refreshApprovals = useCatalog((s) => s.refreshApprovals)
   const [raw, setRaw] = useState(false)
-  const [busy, setBusy] = useState<null | 'stop' | 'continue' | 'rerun' | 'extract' | 'delete' | 'abandon'>(null)
+  const [busy, setBusy] = useState<null | 'stop' | 'continue' | 'rerun' | 'extract' | 'delete' | 'abandon' | 'verify' | 'proof'>(null)
   const [feedback, setFeedback] = useState<Feedback | null>(null)
   const streamBox = useRef<HTMLDivElement>(null)
   const now = useTicker(60_000)
@@ -481,12 +481,67 @@ export function RunDetailView({ runId, onChange, onDeleted }: {
     }
   }
 
+  const finishedRun = phase === 'succeeded' || phase === 'failed' || phase === 'cancelled'
+
+  const verifySeal = async () => {
+    setBusy('verify')
+    try {
+      const res = await api.harness.verifyRun(run.id)
+      const m = (res.manifest ?? {}) as Record<string, unknown>
+      writeVerify(run.id, {
+        sealed: true,
+        ok: res.ok,
+        message: String(m.message ?? (res.ok ? '事件与工件校验一致' : '清单或工件存在异常')),
+        events: typeof m.events === 'number' ? m.events : d.events.length,
+        sealed_at: typeof m.sealed_at === 'number' ? m.sealed_at : undefined,
+        legacy: Boolean(m.legacy),
+        at: Date.now(),
+      })
+      if (res.ok) {
+        toast.ok(`封存完整性核验通过（已验 ${String(res.artifacts_total ?? 0)} 件工件）`)
+      } else {
+        toast.error(`封存核验未通过：${String(m.message ?? '清单或工件存在异常')}`)
+      }
+    } catch (e) {
+      toast.error(e)
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const downloadProof = async () => {
+    if (!finishedRun) return
+    setBusy('proof')
+    try {
+      const { blob, name } = await api.harness.downloadRunProof(run.id)
+      const file = name ?? `agentlab-proof-${run.id.slice(0, 12)}.json`
+      saveFile(file, blob)
+      toast.ok(`已导出密码学证据包（${file}）`)
+    } catch (e) {
+      toast.error(e)
+    } finally {
+      setBusy(null)
+    }
+  }
+
   const menu: MenuItem[] = [
     { key: 'copy-id', label: '复制运行 ID', icon: <Copy size={12} />, onSelect: () => void copyText(run.id, '运行 ID') },
     {
       key: 'copy-link', label: '复制链接', icon: <Link2 size={12} />,
       onSelect: () => void copyText(`${location.origin}/runs/${run.id}`, '链接'),
     },
+    ...(run.manifest_hash ? [
+      {
+        key: 'verify-seal', label: '核验封存完整性', icon: <ShieldCheck size={12} />,
+        disabled: busy === 'verify', onSelect: () => void verifySeal(),
+      },
+      {
+        key: 'export-proof', label: '导出密码学证据包（proof.json）', icon: <Download size={12} />,
+        disabled: !finishedRun || busy === 'proof',
+        hint: !finishedRun ? '运行结束后方可导出已封存证据包' : undefined,
+        onSelect: () => void downloadProof(),
+      },
+    ] : []),
     compareItem,
     {
       key: 'delete', label: '删除记录…', icon: <Trash2 size={12} />, danger: true, onSelect: () => void remove(),
@@ -582,6 +637,10 @@ export function RunDetailView({ runId, onChange, onDeleted }: {
         <div className="flex items-start gap-3 px-4 pb-2 pt-2.5">
           <div className="min-w-0 flex-1">
             <div className="flex min-w-0 items-center gap-2">
+              <Link to={{ pathname: '/runs', search: location.search }}
+                    className="btn btn-xs btn-ghost shrink-0 md:hidden" aria-label="返回运行列表">
+                <ArrowLeft size={12} aria-hidden /> 列表
+              </Link>
               <h2 className={clsx('min-w-0 truncate text-sm font-semibold', unsaved && 'text-dim')}
                   title={unsaved ? UNSAVED_HINT : run.workflow_name}>
                 {runName(run)}
@@ -607,6 +666,14 @@ export function RunDetailView({ runId, onChange, onDeleted }: {
               )}
               {/* 评测发起的：链回评测里对应的那道题（键盘可达；记录页的「评测」标记只能鼠标点） */}
               {run.origin_kind === 'eval' && <><span>·</span><RunEvalSource run={run} /></>}
+              {run.origin_kind === 'harness' && typeof run.origin?.session_id === 'string' && (
+                <>
+                  <span>·</span>
+                  <span className="mono" title={`Harness 会话 ${run.origin.session_id}`}>
+                    会话 {run.origin.session_id}
+                  </span>
+                </>
+              )}
               <span>·</span>
               <span className="tnum">{formatNumber(d.events.length)} 条事件</span>
               {workflowGone && <span>· 工作流已删除</span>}

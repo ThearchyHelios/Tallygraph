@@ -89,6 +89,33 @@ async def _auth_scope(session: Any) -> tuple[deps.Principal, bool, set[str] | No
     return principal, is_restricted, permitted_sources
 
 
+_HARNESS_READ_ONLY_MCP_TOOLS = frozenset(
+    {
+        "harness_verify_draft",
+        "harness_prove_caliber",
+        "harness_verify_seal",
+        "harness_ontology_inspect",
+        "harness_list_datasources",
+        "harness_list_calibers",
+        "harness_export_proof",
+        "harness_list_decision_methods",
+        "harness_simulate_decision",
+        "harness_replay_decision_policy",
+    }
+)
+
+
+def _can_use_harness_mcp(principal: deps.Principal, is_restricted: bool, *, mutating: bool = False) -> bool:
+    """判断当前 MCP 调用方是否允许访问 Full Harness 工具与资源（区分只读核验与执行/修改类工具权限）。"""
+    if not is_restricted:
+        return True
+    if principal.via == "key":
+        if mutating:
+            return "harness.run" in principal.scopes
+        return "harness.run" in principal.scopes or "harness.read" in principal.scopes
+    return False
+
+
 def _supports_elicitation(session_id: str | None, params: dict[str, Any], arguments: dict[str, Any]) -> bool:
     if session_id and session_id in _SESSIONS:
         if _SESSIONS[session_id].get("elicitation"):
@@ -206,6 +233,7 @@ async def _handle_initialize(params: dict[str, Any], existing_session_id: str | 
             "capabilities": {
                 "tools": {"listChanged": False},
                 "resources": {"subscribe": False, "listChanged": False},
+                "prompts": {"listChanged": False},
                 "elicitation": {"form": {}},
             },
             "serverInfo": {
@@ -307,10 +335,13 @@ async def _handle_tools_list() -> dict[str, Any]:
                     },
                 }
             )
-        if not is_restricted:
+        if _can_use_harness_mcp(principal, is_restricted):
             from app.harness import mcp_harness_tool_definitions
 
-            tools.extend(mcp_harness_tool_definitions())
+            can_mut = _can_use_harness_mcp(principal, is_restricted, mutating=True)
+            for td in mcp_harness_tool_definitions():
+                if can_mut or str(td.get("name") or "") in _HARNESS_READ_ONLY_MCP_TOOLS:
+                    tools.append(td)
         return {"tools": tools}
 
 
@@ -647,11 +678,24 @@ async def _handle_tools_call(params: dict[str, Any], session_id: str | None) -> 
             return await _call_workflow_tool(name[len("workflow__"):], arguments, can_elicit=can_elicit)
         if name.startswith("harness_"):
             async with SessionLocal() as session:
-                _, is_restricted, _ = await _auth_scope(session)
-            if is_restricted:
+                principal, is_restricted, _ = await _auth_scope(session)
+            is_mutating = name not in _HARNESS_READ_ONLY_MCP_TOOLS
+            if name == "harness_ontology_discover" and bool(arguments.get("dry_run", False)):
+                is_mutating = False
+            if not _can_use_harness_mcp(principal, is_restricted, mutating=is_mutating):
+                msg = (
+                    "当前访问密钥缺少 harness.run 权限，无法执行写入或触发类 Harness 工具"
+                    if is_mutating and principal.via == "key"
+                    else "受限角色无权调用完整的 Harness 编排与核验工具"
+                )
                 return {
                     "isError": True,
-                    "content": [{"type": "text", "text": "受限角色无权调用完整的 Harness 编排与核验工具"}],
+                    "content": [{"type": "text", "text": msg}],
+                }
+            if is_restricted and name in ("harness_ontology_review", "harness_solidify_workflow"):
+                return {
+                    "isError": True,
+                    "content": [{"type": "text", "text": "受限访问密钥不支持直接修改全局本体状态或发布工作流"}],
                 }
             from app.harness import dispatch_mcp_harness_tool
 
@@ -696,7 +740,7 @@ def _source_catalog_summary(ds: DataSource, *, restricted: bool) -> dict[str, An
 
 async def _handle_resources_list() -> dict[str, Any]:
     async with SessionLocal() as session:
-        _, is_restricted, permitted_sources = await _auth_scope(session)
+        principal, is_restricted, permitted_sources = await _auth_scope(session)
         ds_stmt = select(DataSource).where(DataSource.enabled.is_(True)).order_by(DataSource.name)
         m_stmt = select(SemanticMetric).where(SemanticMetric.status == "enabled").order_by(SemanticMetric.key)
         if permitted_sources is not None:
@@ -717,6 +761,23 @@ async def _handle_resources_list() -> dict[str, Any]:
                 "mimeType": "application/json",
             }
         ]
+        if _can_use_harness_mcp(principal, is_restricted):
+            resources.extend(
+                [
+                    {
+                        "uri": "agentlab://harness/status",
+                        "name": "Harness 运行时状态",
+                        "description": "AgentLab Full Harness 版本、模式、子 Agent、工具数与协议端点状态。",
+                        "mimeType": "application/json",
+                    },
+                    {
+                        "uri": "agentlab://harness/ontology",
+                        "name": "对象—关系—事件本体图谱",
+                        "description": "当前工作区的标准业务实体、跨源对象关系、离散事件绑定与语义指标因子拓扑。",
+                        "mimeType": "application/json",
+                    },
+                ]
+            )
         for ds in sources:
             resources.append(
                 {
@@ -743,7 +804,43 @@ async def _handle_resources_read(params: dict[str, Any]) -> dict[str, Any]:
     if not uri:
         raise ValueError("缺少资源 URI")
     async with SessionLocal() as session:
-        _, is_restricted, permitted_sources = await _auth_scope(session)
+        principal, is_restricted, permitted_sources = await _auth_scope(session)
+        if uri == "agentlab://harness/status":
+            if not _can_use_harness_mcp(principal, is_restricted):
+                raise PermissionError("当前账号无权读取 Harness 运行时状态")
+            from agentlab_harness.server import get_harness_status
+
+            payload = await get_harness_status()
+            return {
+                "contents": [
+                    {
+                        "uri": uri,
+                        "mimeType": "application/json",
+                        "text": json.dumps(payload, ensure_ascii=False),
+                    }
+                ]
+            }
+
+        if uri == "agentlab://harness/ontology":
+            if not _can_use_harness_mcp(principal, is_restricted):
+                raise PermissionError("当前账号无权读取对象本体图谱")
+            from app.ledger.ontology import build_published_ontology_graph
+
+            payload = await build_published_ontology_graph(
+                session,
+                include_proposed=not is_restricted,
+                restricted=is_restricted,
+            )
+            return {
+                "contents": [
+                    {
+                        "uri": uri,
+                        "mimeType": "application/json",
+                        "text": json.dumps(payload, ensure_ascii=False),
+                    }
+                ]
+            }
+
         if uri == "agentlab://catalog/summary":
             ds_stmt = select(DataSource).where(DataSource.enabled.is_(True)).order_by(DataSource.name)
             m_stmt = select(SemanticMetric).where(SemanticMetric.status == "enabled").order_by(SemanticMetric.key)
@@ -811,6 +908,110 @@ async def _handle_resources_read(params: dict[str, Any]) -> dict[str, Any]:
     raise LookupError(f"未知的资源 URI：{uri}")
 
 
+_MCP_PROMPTS: tuple[dict[str, Any], ...] = (
+    {
+        "name": "governed_analysis",
+        "title": "受管零幻觉数据分析",
+        "description": "按 AgentLab Full Harness 受管规程取数、通过认知 LSP 检查并用 [[v:Qn.rR.col]] 引用出具结论。",
+        "arguments": [
+            {"name": "question", "description": "待分析的业务问题", "required": True},
+            {"name": "datasource", "description": "可选：优先查询的数据源名称", "required": False},
+        ],
+    },
+    {
+        "name": "anomaly_attribution",
+        "title": "四步漏斗指标异动归因",
+        "description": "对指定语义指标执行 L0 MAD 门禁、L1 因子拆解、L2 异动队列与 L3 对照组事件富集剪除。",
+        "arguments": [
+            {"name": "metric_key", "description": "语义指标 key", "required": True},
+            {"name": "target_period", "description": "可选：异动目标期次（YYYY-MM-DD）", "required": False},
+        ],
+    },
+    {
+        "name": "caliber_audit",
+        "title": "SQL 口径等价审计",
+        "description": "静态检查 SQL 是否违反数据目录 7 类约束并形式化证明是否与受管语义指标等价。",
+        "arguments": [
+            {"name": "sql", "description": "待审查的 SQL 查询", "required": True},
+            {"name": "metric_key", "description": "可选：目标受管指标 key", "required": False},
+        ],
+    },
+    {
+        "name": "blind_recompute",
+        "title": "双盲独立复算对账",
+        "description": "隔离原查询独立复算并对账数值与 SQL AST 等价性。",
+        "arguments": [
+            {"name": "question", "description": "需要双盲独立复算的业务问题", "required": True},
+            {"name": "session_id", "description": "可选：待复核的 Harness 会话 ID", "required": False},
+        ],
+    },
+)
+
+
+async def _handle_prompts_list() -> dict[str, Any]:
+    return {"prompts": list(_MCP_PROMPTS)}
+
+
+async def _handle_prompts_get(params: dict[str, Any]) -> dict[str, Any]:
+    name = str(params.get("name") or "").strip()
+    args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+    if name == "governed_analysis":
+        q = str(args.get("question") or "").strip()
+        if not q:
+            raise ValueError("governed_analysis 缺少必填参数 question")
+        ds_hint = f"（优先核查数据源 `{args['datasource']}`）" if args.get("datasource") else ""
+        text = (
+            f"请严格遵循 AgentLab 受管出具规程回答问题：{q}{ds_hint}\n"
+            "步骤：1) 调用 `harness_open_session(mode='governed')`；"
+            "2) 调用 `harness_query_grounded` 获取只读证据快照 Qn；"
+            "3) 使用 `[[v:Qn.rR.col]]` 撰写报告并调用 `harness_verify_draft` 确认通过零裸数字门禁。"
+        )
+        return {
+            "description": "受管零幻觉数据分析工作流提示模板",
+            "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
+        }
+    if name == "anomaly_attribution":
+        mk = str(args.get("metric_key") or "").strip()
+        if not mk:
+            raise ValueError("anomaly_attribution 缺少必填参数 metric_key")
+        tp = f"，目标期次 `{args['target_period']}`" if args.get("target_period") else ""
+        text = (
+            f"请调用 `harness_attribution_investigate(metric_key='{mk}')` 对指标 `{mk}` 开展四步漏斗异动归因{tp}。\n"
+            "注意：严格区分富集异常事件与已被正常对照组剪除的背景噪声事件，严禁将背景噪声表述为异动成因。"
+        )
+        return {
+            "description": "四步漏斗异动归因提示模板",
+            "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
+        }
+    if name == "caliber_audit":
+        sql_text = str(args.get("sql") or "").strip()
+        if not sql_text:
+            raise ValueError("caliber_audit 缺少必填参数 sql")
+        mk = str(args.get("metric_key") or "").strip()
+        mk_note = f"并与受管口径 `{mk}` 进行等价性比对" if mk else "并与同源全部启用态受管口径逐一比对"
+        text = (
+            f"请调用 `harness_prove_caliber` 审查以下 SQL {mk_note}：\n```sql\n{sql_text}\n```"
+        )
+        return {
+            "description": "SQL 与受管口径形式化等价审计提示模板",
+            "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
+        }
+    if name == "blind_recompute":
+        q = str(args.get("question") or "").strip()
+        if not q:
+            raise ValueError("blind_recompute 缺少必填参数 question")
+        sid = str(args.get("session_id") or "").strip()
+        if sid:
+            text = f"请在会话 `{sid}` 上调用 `harness_run_subagent(session_id='{sid}', subagent='blind-recompute', task='{q}')` 执行双盲复算并汇报 SQL AST 与结果对账差异。"
+        else:
+            text = f"请调用 `harness_run(prompt='@blind-recompute {q}', mode='governed')` 独立双盲复算并输出可追溯证据。"
+        return {
+            "description": "双盲独立复算提示模板",
+            "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
+        }
+    raise LookupError(f"未知的 MCP 提示模板：{name}")
+
+
 async def _dispatch_one(
     item: Any,
     session_id: str | None,
@@ -845,6 +1046,10 @@ async def _dispatch_one(
             return _rpc_result(req_id, await _handle_resources_list()), session_id
         if method == "resources/read":
             return _rpc_result(req_id, await _handle_resources_read(params)), session_id
+        if method == "prompts/list":
+            return _rpc_result(req_id, await _handle_prompts_list()), session_id
+        if method == "prompts/get":
+            return _rpc_result(req_id, await _handle_prompts_get(params)), session_id
         return _rpc_error(req_id, METHOD_NOT_FOUND, f"不支持的 MCP 方法：{method}"), session_id
     except ValueError as exc:
         return _rpc_error(req_id, INVALID_PARAMS, str(exc)), session_id
@@ -852,6 +1057,13 @@ async def _dispatch_one(
         return _rpc_error(req_id, -32003, str(exc)), session_id
     except LookupError as exc:
         return _rpc_error(req_id, -32002, str(exc)), session_id
+    except RuntimeError as exc:
+        from agentlab_harness.permission import PermissionDeniedError
+
+        if isinstance(exc, PermissionDeniedError):
+            return _rpc_error(req_id, -32003, str(exc)), session_id
+        logger.exception("处理 MCP 请求 %s 失败", method)
+        return _rpc_error(req_id, INTERNAL_ERROR, f"内部处理错误：{type(exc).__name__}"), session_id
     except Exception as exc:  # noqa: BLE001
         logger.exception("处理 MCP 请求 %s 失败", method)
         return _rpc_error(req_id, INTERNAL_ERROR, f"内部处理错误：{type(exc).__name__}"), session_id
@@ -911,6 +1123,7 @@ async def mcp_get(request: Request) -> Response:
         "capabilities": {
             "tools": {"listChanged": False},
             "resources": {"subscribe": False, "listChanged": False},
+            "prompts": {"listChanged": False},
             "elicitation": {"form": {}},
         },
     }

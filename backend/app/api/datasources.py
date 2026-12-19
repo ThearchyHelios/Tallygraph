@@ -1821,16 +1821,20 @@ class ApiSyncIn(BaseModel):
     unwrap_feishu_fields: bool | None = None
 
 
-@router.post("/{source_id}/sync-api")
+@router.post("/{source_id}/sync-api", response_model=None)
 async def sync_source_from_api(
     source_id: str,
     payload: ApiSyncIn | None = Body(default=None),
+    background: bool = Query(default=False, description="进入同源后台队列执行分页拉取与落表，立即返回 202 任务单"),
     session: AsyncSession = Depends(get_session),
-) -> dict[str, Any]:
+) -> Any:
     """拉取分页外部接口并按主键与水位线增量幂等落表到本地 SQLite 数据源文件。"""
     import httpx
 
     from app.capabilities.sync import API_SYNC_OPTION, ApiSyncError, UnsafeUrlError, sync_paginated_api_to_sqlite
+    from app.core.job_runtime import register_lane_kind
+
+    register_lane_kind("api_sync", "接口落表同步")
 
     row = await _get_or_404(session, source_id)
     if _is_upload(row) or _is_records(row):
@@ -1851,6 +1855,63 @@ async def sync_source_from_api(
     url = str(cfg.get("url") or "").strip()
     if not url:
         raise HTTPException(422, "请填写要同步的接口地址")
+
+    if background:
+        from app.api import deps
+        from app.core.bg_jobs import PlatformJobContext, platform_jobs
+        from app.db.base import SessionLocal
+
+        owner = deps.current_principal().username or None
+        source_name = row.name or row.id
+
+        async def _run_sync(ctx: PlatformJobContext) -> dict[str, Any]:
+            ctx.progress("正在按分页与水位线拉取上游接口数据…", progress_pct=25)
+            sync_res = await sync_paginated_api_to_sqlite(
+                db_path,
+                url,
+                table_name=str(cfg.get("table_name") or "api_records"),
+                method=str(cfg.get("method") or "GET"),
+                headers=cfg.get("headers"),
+                params=cfg.get("params"),
+                json_body=cfg.get("json_body"),
+                pagination=cfg.get("pagination"),
+                pk_column=str(cfg.get("pk_column") or "id"),
+                watermark_column=cfg.get("watermark_column"),
+                watermark_param=cfg.get("watermark_param"),
+                initial_watermark=cfg.get("initial_watermark"),
+                items_pointer=cfg.get("items_pointer"),
+                unwrap_feishu_fields=bool(cfg.get("unwrap_feishu_fields", True)),
+            )
+            ctx.check_cancelled()
+            ctx.progress("数据已落表，正在刷新数据源连接与表结构缓存…", progress_pct=82)
+            await engines.invalidate(row.id)
+            async with SessionLocal() as bg_session:
+                bg_row = await bg_session.get(DataSource, row.id)
+                if bg_row is not None:
+                    try:
+                        bg_row.schema_cache = await introspect_mod.introspect(bg_row)
+                        bg_row.schema_synced_at = datetime.now(timezone.utc)
+                        await bg_session.commit()
+                    except Exception:  # noqa: BLE001
+                        logger.warning("后台接口同步完成后自动刷新表结构失败（数据源 %s）", row.id, exc_info=True)
+            rows_n = sync_res.get("rows_upserted") or sync_res.get("rows") or 0
+            return {
+                **sync_res,
+                "_phase": f"API 分页同步完成（落表 {rows_n} 行）",
+            }
+
+        job = platform_jobs.submit(
+            kind="datasource_sync_api",
+            title=f"API 接口分页同步 · {source_name}",
+            worker=_run_sync,
+            owner=owner,
+            dedupe_key=f"datasource_sync_api:{row.id}",
+            href=f"/data/catalog/{row.id}",
+            initial_phase="已进入同源队列，准备拉取接口数据…",
+            meta={"source_id": row.id, "source_name": source_name, "table_name": str(cfg.get("table_name") or "api_records")},
+            source_lane=(row.id, "api_sync"),
+        )
+        return JSONResponse(status_code=202, content=job)
 
     try:
         sync_res = await sync_paginated_api_to_sqlite(

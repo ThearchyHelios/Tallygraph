@@ -1,11 +1,14 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { AlertTriangle, Sparkles } from 'lucide-react'
 import { ApiError, api } from '../../api/client'
+import { followPlatformJob } from '../../api/jobs'
+import { useAttachPlatformJob } from '../../lib/useAttachPlatformJob'
 import type { AiPreview, Staging } from '../../types'
 import { Modal, Spinner } from '../../components/ui'
 import { errorMessage } from '../../lib/errors'
 import { formatCost, formatNumber } from '../../lib/format'
 import { RECIPE_TEXT } from '../../lib/terms'
+import { useBackgroundTasks } from '../../store/backgroundTasks'
 
 // ===========================================================================
 // AI 兜底起草：规则起草不完整时，经用户同意把表格结构（不含数字的值）发给模型起草配方。
@@ -27,8 +30,36 @@ export function AiDraftOffer({ staging, busy, setBusy, onStaging, onError }: {
   const [phase, setPhase] = useState<'idle' | 'previewing' | 'consent' | 'drafting'>('idle')
   const [preview, setPreview] = useState<AiPreview | null>(null)
   const [error, setError] = useState<{ message: string; next?: string } | null>(null)
+  const abortRef = useRef<AbortController | null>(null)
   const ai = staging.ai
   const result = staging.ai_draft
+
+  useEffect(() => () => {
+    abortRef.current?.abort()
+    abortRef.current = null
+  }, [])
+
+  useAttachPlatformJob<Staging>({
+    enabled: Boolean(staging.id && ai?.offered),
+    dedupeKey: `table_draft_ai:${staging.id}`,
+    onAttach: () => {
+      setPhase((cur) => (cur === 'idle' ? 'drafting' : cur))
+      setBusy(true)
+    },
+    onSucceeded: (nextStaging) => {
+      if (nextStaging && typeof nextStaging === 'object' && 'id' in nextStaging) {
+        onStaging(nextStaging)
+      }
+      setPreview(null)
+      setPhase('idle')
+    },
+    onError: (err) => {
+      setPhase('idle')
+      fail(err)
+    },
+    onSettled: () => setBusy(false),
+    onDetach: () => setBusy(false),
+  })
 
   const fail = (e: unknown) => {
     if (onError(e)) return
@@ -59,13 +90,22 @@ export function AiDraftOffer({ staging, busy, setBusy, onStaging, onError }: {
     setPhase('drafting')
     setBusy(true)
     try {
-      onStaging(await api.tableImports.draftAi(staging.id, preview.sha256))
+      const job = await api.tableImports.draftAiBackground(staging.id, preview.sha256)
+      useBackgroundTasks.getState().upsertPlatformJob(job)
+      const ac = new AbortController()
+      abortRef.current?.abort()
+      abortRef.current = ac
+      const { result } = await followPlatformJob<Staging>(job, {
+        signal: ac.signal,
+        onUpdate: (j) => useBackgroundTasks.getState().upsertPlatformJob(j),
+      })
+      onStaging(result)
       setPreview(null)
       setPhase('idle')
     } catch (e) {
       setPreview(null)
       setPhase('idle')
-      fail(e)
+      if (!(e instanceof DOMException && e.name === 'AbortError')) fail(e)
     } finally {
       setBusy(false)
     }

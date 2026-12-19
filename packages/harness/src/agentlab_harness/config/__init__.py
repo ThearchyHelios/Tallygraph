@@ -24,6 +24,8 @@ DEFAULT_PERMISSIONS: dict[str, PermissionAction] = {
     "caliber_promote": "ask",
     "workflow_run": "allow",
     "workflow_publish": "ask",
+    "decision_execute": "ask",
+    "custom_tool": "allow",
     "sandbox_exec": "ask",
     "external_http": "ask",
 }
@@ -31,9 +33,25 @@ DEFAULT_PERMISSIONS: dict[str, PermissionAction] = {
 
 class HarnessModelConfig(BaseModel):
     provider: str | None = None
+    kind: Literal["openai", "anthropic", "openai_compatible", "mock"] | None = None
     model: str | None = None
+    base_url: str | None = None
+    api_key: str | None = None
+    api_key_env: str | None = None
+    headers: dict[str, str] = Field(default_factory=dict)
     temperature: float | None = 0.1
     max_tokens: int | None = None
+
+
+class WebhookSpec(BaseModel):
+    id: str | None = None
+    url: str
+    events: list[str] = Field(default_factory=lambda: ["turn.completed", "session.sealed", "anomaly.detected"])
+    secret: str | None = None
+    secret_env: str | None = None
+    enabled: bool = True
+    allow_private: bool = False
+    description: str = ""
 
 
 class DiagnosticsConfig(BaseModel):
@@ -53,6 +71,14 @@ class AttributionConfig(BaseModel):
     cohort_max_entities: int = Field(default=200, ge=10, le=1000)
     event_alpha: float = Field(default=0.05, gt=0.0, le=0.5)
     auto_l0_hint_on_trend: bool = True
+
+
+class DecisionConfig(BaseModel):
+    default_autonomy: Literal["L1", "L2", "L3", "L4"] = "L2"
+    default_ttl_seconds: int = Field(default=14400, ge=60, le=604800)
+    default_budget_ms: int = Field(default=10000, ge=500, le=120000)
+    default_drift_threshold: float = Field(default=0.10, gt=0.0, le=1.0)
+    outcome_harvest_days: int = Field(default=7, ge=1, le=365)
 
 
 class DeclarativeDataSource(BaseModel):
@@ -75,7 +101,9 @@ class HarnessConfig(BaseModel):
     permissions: dict[str, PermissionAction] = Field(default_factory=lambda: dict(DEFAULT_PERMISSIONS))
     diagnostics: DiagnosticsConfig = Field(default_factory=DiagnosticsConfig)
     attribution: AttributionConfig = Field(default_factory=AttributionConfig)
+    decision: DecisionConfig = Field(default_factory=DecisionConfig)
     datasources: list[DeclarativeDataSource] = Field(default_factory=list)
+    webhooks: list[WebhookSpec] = Field(default_factory=list)
     calibers_dir: str = ".agentlab/calibers"
     catalog_dir: str = ".agentlab/catalog"
     ontology_dir: str = ".agentlab/ontology"
@@ -182,6 +210,8 @@ async def sync_workspace_to_db(
     synced_workflows: list[str] = []
 
     # 1. 声明式数据源
+    from app.api.datasources import _reserved_reason
+
     for ds_spec in cfg.datasources:
         existing = (
             await db_session.execute(select(DataSource).where(DataSource.name == ds_spec.name))
@@ -190,6 +220,8 @@ async def sync_workspace_to_db(
             db_target = ds_spec.database or ds_spec.url.removeprefix("sqlite:///")
             if ds_spec.kind == "sqlite" and db_target and not Path(db_target).is_absolute():
                 db_target = str((root / db_target).resolve())
+            if reason := _reserved_reason(ds_spec.kind, db_target):
+                raise ValueError(f"工作区数据源 `{ds_spec.name}` 被拒绝：{reason}")
             row = DataSource(
                 name=ds_spec.name,
                 kind=ds_spec.kind,
@@ -288,6 +320,61 @@ async def sync_workspace_to_db(
                 except Exception:  # noqa: BLE001
                     continue
 
+    # 5. .agentlab/catalog/ 下的按数据源导出的结构化数据目录事实 JSON
+    synced_catalog_tables = 0
+    cat_dir = root / cfg.catalog_dir
+    if cat_dir.is_dir():
+        from app.db.models import CatalogNote
+
+        for file_path in sorted(cat_dir.glob("*.json")):
+            try:
+                raw_cat = json.loads(file_path.read_text(encoding="utf-8"))
+            except Exception:  # noqa: BLE001
+                continue
+            if not isinstance(raw_cat, dict):
+                continue
+            src_name = str(raw_cat.get("datasource") or raw_cat.get("source") or file_path.stem).strip()
+            tables_map = raw_cat.get("tables")
+            if not src_name or not isinstance(tables_map, dict):
+                continue
+            ds_row = (
+                await db_session.execute(select(DataSource).where(DataSource.name == src_name))
+            ).scalar_one_or_none()
+            if ds_row is None:
+                continue
+            for tname, tnotes in tables_map.items():
+                if not isinstance(tname, str) or not isinstance(tnotes, dict):
+                    continue
+                notes_obj = tnotes.get("notes") if isinstance(tnotes.get("notes"), dict) else tnotes
+                existing_note = (
+                    await db_session.execute(
+                        select(CatalogNote).where(
+                            CatalogNote.source_id == ds_row.id,
+                            CatalogNote.table_name == tname,
+                        )
+                    )
+                ).scalar_one_or_none()
+                if existing_note is None:
+                    db_session.add(
+                        CatalogNote(
+                            source_id=ds_row.id,
+                            table_name=tname,
+                            notes=notes_obj,
+                            version=1,
+                            updated_by="workspace_sync",
+                        )
+                    )
+                else:
+                    existing_note.notes = notes_obj
+                    existing_note.version = int(existing_note.version or 1) + 1
+                    existing_note.updated_by = "workspace_sync"
+                synced_catalog_tables += 1
+
+    if cfg.webhooks:
+        from agentlab_harness.webhooks import webhook_manager
+
+        webhook_manager.sync_from_config(cfg.webhooks)
+
     await db_session.commit()
     return {
         "workspace_root": str(root),
@@ -295,6 +382,7 @@ async def sync_workspace_to_db(
         "synced_datasources": synced_sources,
         "imported_metrics": imported_metrics,
         "synced_entities": synced_entities,
+        "synced_catalog_tables": synced_catalog_tables,
         "synced_workflows": synced_workflows,
     }
 
@@ -307,15 +395,17 @@ async def export_workspace_from_db(
     """将数据库中的语义指标与工作流导出至 `.agentlab/`，便于随 Git 提交审阅。"""
     from sqlalchemy import select
 
-    from app.data import entities as ent_mod
+    from app.data import catalog as data_catalog, entities as ent_mod
     from app.data.semantic_interchange import export_semantic_interchange
-    from app.db.models import Workflow
+    from app.db.models import DataSource, Workflow
 
     cfg, root, _ = load_config(start_dir)
     cal_dir = root / cfg.calibers_dir
+    cat_dir = root / cfg.catalog_dir
     ont_dir = root / cfg.ontology_dir
     wf_dir = root / cfg.workflows_dir
     cal_dir.mkdir(parents=True, exist_ok=True)
+    cat_dir.mkdir(parents=True, exist_ok=True)
     ont_dir.mkdir(parents=True, exist_ok=True)
     wf_dir.mkdir(parents=True, exist_ok=True)
 
@@ -368,9 +458,29 @@ async def export_workspace_from_db(
         encoding="utf-8",
     )
 
+    exported_catalogs: list[str] = []
+    sources = list((await db_session.execute(select(DataSource).order_by(DataSource.name))).scalars())
+    for ds in sources:
+        cat_map = await data_catalog.read_catalog(db_session, ds.id)
+        if not cat_map:
+            continue
+        slug = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in ds.name).strip("_") or ds.id[:8]
+        cat_file = cat_dir / f"{slug}.json"
+        cat_payload = {
+            "datasource": ds.name,
+            "kind": ds.kind,
+            "tables": {
+                tname: {"version": entry.version, "notes": entry.notes}
+                for tname, entry in sorted(cat_map.items())
+            },
+        }
+        cat_file.write_text(json.dumps(cat_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        exported_catalogs.append(cat_file.name)
+
     return {
         "workspace_root": str(root),
         "caliber_files": [osi_file.name, mf_file.name],
+        "catalog_files": exported_catalogs,
         "ontology_files": [ent_file.name],
         "workflow_files": exported_wfs,
     }

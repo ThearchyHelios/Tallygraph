@@ -1,7 +1,9 @@
 import { useEffect, useMemo } from 'react'
 import { create } from 'zustand'
 import { ApiError, api } from '../api/client'
+import { followPlatformJob } from '../api/jobs'
 import { graphVerdicts, judgedVerdicts, sqlOf } from '../lib/evidence'
+import { useBackgroundTasks } from './backgroundTasks'
 import type {
   EvidenceDocData, EvidenceGraph, EvidenceJudgeResult, EvidenceProvenance, EvidenceSegmentDetail, EvidenceStats,
   EvidenceVerdict,
@@ -124,6 +126,7 @@ export class NotADocError extends Error {
  * 每次运行开着几个证据面板。放在模块里不放进 store：它只决定什么时候清缓存，界面不读它，变了也不该重渲染
  */
 const provenanceHolds = new Map<string, number>()
+const checkedJudgeRecovery = new Set<string>()
 
 export const useEvidence = create<EvidenceState>((set, get) => {
   /**
@@ -219,7 +222,11 @@ export const useEvidence = create<EvidenceState>((set, get) => {
         set((s) => ({ asks: { ...s.asks, ...Object.fromEntries(keys.map((k) => [k, slot])) } }))
       mark({ status: 'loading' })
       try {
-        const res = await api.evidence.judge(runId, { units, ...(report ? { report } : {}) })
+        const job = await api.evidence.judgeBackground(runId, { units, ...(report ? { report } : {}) })
+        useBackgroundTasks.getState().upsertPlatformJob(job)
+        const { result: res } = await followPlatformJob<EvidenceJudgeResult>(job, {
+          onUpdate: (j) => useBackgroundTasks.getState().upsertPlatformJob(j),
+        })
         get().noteVerdicts(runId, report, judgedVerdicts(res))
         mark({ status: 'ok', data: res })
       } catch (error) {
@@ -273,6 +280,48 @@ export function useVerdicts(runId: string | undefined, report: string | undefine
   Record<string, EvidenceVerdict> | undefined {
   const own = useEvidence((s) => (runId ? s.judged[docKey(runId, report)] : undefined))
   const graph = useEvidence((s) => (runId ? s.graphs[runId]?.data : undefined))
+  useEffect(() => {
+    if (!runId) return
+    const key = docKey(runId, report)
+    if (checkedJudgeRecovery.has(key)) return
+    checkedJudgeRecovery.add(key)
+    const ac = new AbortController()
+    let completed = false
+    const query = report
+      ? api.jobs.list({ activeOnly: true, dedupeKey: `evidence_judge:${runId}:${report}`, limit: 1 })
+      : api.jobs.list({ activeOnly: true, kind: 'evidence_judge', limit: 10 })
+    void query.then(
+      async (res) => {
+        if (ac.signal.aborted) return
+        const job = report
+          ? res.jobs?.[0]
+          : (res.jobs ?? []).find((j) => (j.meta as Record<string, unknown> | undefined)?.run_id === runId)
+        if (!job) {
+          completed = true
+          return
+        }
+        useBackgroundTasks.getState().upsertPlatformJob(job)
+        try {
+          const { result } = await followPlatformJob<EvidenceJudgeResult>(job, {
+            signal: ac.signal,
+            onUpdate: (j) => useBackgroundTasks.getState().upsertPlatformJob(j),
+          })
+          completed = true
+          useEvidence.getState().noteVerdicts(runId, report, judgedVerdicts(result))
+          void useEvidence.getState().reloadGraph(runId)
+        } catch {
+          if (!ac.signal.aborted) completed = true
+        }
+      },
+      () => {
+        if (!ac.signal.aborted) checkedJudgeRecovery.delete(key)
+      },
+    )
+    return () => {
+      ac.abort()
+      if (!completed) checkedJudgeRecovery.delete(key)
+    }
+  }, [runId, report])
   return useMemo(() => {
     const fromGraph = graphVerdicts(graph, report)
     if (!own && !Object.keys(fromGraph).length) return undefined

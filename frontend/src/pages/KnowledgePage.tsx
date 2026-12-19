@@ -9,6 +9,7 @@ import clsx from 'clsx'
 import { api, ApiError } from '../api/client'
 import type { KbHit, KbSearchResult, ReindexJob, UploadProgress } from '../api/client'
 import { useCatalog, useOnReconnect } from '../store/catalog'
+import { useBackgroundTasks } from '../store/backgroundTasks'
 import {
   confirmDialog, deferDelete, DeleteButton, EmptyState, ErrorState, Field, IconButton, isComposing, Modal,
   PageHeader, promptDialog, SectionBar, Skeleton, Spinner, StatusBadge, TabPanel, Tabs, toast, useRadioGroup,
@@ -247,6 +248,7 @@ function EmbedderBar({ info, collection, refresh, onChanged }: {
     setBusy('rebuild')
     try {
       setJob(await api.kb.startReindex(collection))
+      void useBackgroundTasks.getState().refresh()
     } catch (e) {
       if (e instanceof ApiError && e.status === 409) {
         // 已经有一次在跑（别的标签页，或者别人点的）：不再起第二次，接着看它的进度
@@ -628,7 +630,7 @@ function KbList() {
   // 不轮询的话界面会一直停在"处理中"，人以为卡死了
   useEffect(() => {
     if (!docs?.some((d) => d.status === 'processing')) return
-    const timer = setInterval(() => { void load() }, 2000)
+    const timer = setInterval(() => { if (!document.hidden) void load() }, 2000)
     return () => clearInterval(timer)
   }, [docs, collection])
 
@@ -1099,10 +1101,11 @@ function AddDocModal({ open, collection, onClose, onSaved }: {
   const submit = async () => {
     setBusy(true)
     try {
-      await api.kb.ingest({ collection, title, content })
+      await api.kb.ingestBackground({ collection, title, content })
+      void useBackgroundTasks.getState().refresh()
       setTitle(''); setContent('')
       onSaved()
-      toast.ok('已导入并建立索引')
+      toast.ok('已提交后台切块与建立索引，可在左侧后台任务中心查看进度')
     } catch (e) {
       toast.error(e)
     } finally {

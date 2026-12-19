@@ -18,7 +18,7 @@ from __future__ import annotations
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -230,18 +230,67 @@ async def get_turn_attribution_context(
     return await inspect_turn_attribution_context(session, turn=row)
 
 
-@router.post("/api/chat/turns/{turn_id}/attribute")
+@router.post("/api/chat/turns/{turn_id}/attribute", response_model=None)
 async def post_turn_attribute(
     turn_id: str,
     payload: TurnAttributeIn | None = None,
+    background: bool = Query(default=False, description="后台解耦执行并立即返回 202 任务单"),
     session: AsyncSession = Depends(get_session),
     x_actor: str | None = Header(default=None),
-) -> dict[str, Any]:
+) -> Any:
+    from app.api import deps
     from app.api.conversations import turn_access
     from app.chat.turn_attribution import execute_turn_attribution
+    from app.db.models import ConversationTurn
 
     body = payload or TurnAttributeIn()
-    _, row = await turn_access(session, turn_id)
+    conv, row = await turn_access(session, turn_id)
+    actor = actor_of(x_actor)
+
+    if background:
+        from app.core.bg_jobs import PlatformJobContext, platform_jobs
+        from app.db.base import SessionLocal
+
+        owner = deps.current_principal().username or actor
+
+        async def _run_attr(ctx: PlatformJobContext) -> dict[str, Any]:
+            ctx.progress("阶段 L0–L1：异动门禁校验与指标因子拆解…", progress_pct=25)
+            async with SessionLocal() as bg_session:
+                bg_row = await bg_session.get(ConversationTurn, turn_id)
+                if bg_row is None:
+                    raise ValueError("对话轮次不存在或已被删除")
+                ctx.check_cancelled()
+                ctx.progress("阶段 L2–L3：定位异动实体队列并执行跨源拓扑穿透…", progress_pct=60)
+                res = await execute_turn_attribution(
+                    bg_session,
+                    turn=bg_row,
+                    metric_key=body.metric_key,
+                    target_period=body.target_period,
+                    base_period=body.base_period,
+                    max_object_hops=body.max_object_hops,
+                    allow_proposed=body.allow_proposed,
+                    force_drill=body.force_drill,
+                    actor=actor,
+                )
+                ctx.check_cancelled()
+                await bg_session.commit()
+            return {
+                **(res if isinstance(res, dict) else {"result": res}),
+                "_phase": "四步漏斗异动归因与防篡改封存已完成",
+            }
+
+        job = platform_jobs.submit(
+            kind="turn_attribute",
+            title=f"问数据四步异动归因 · {body.metric_key or '自动识别'}",
+            worker=_run_attr,
+            owner=owner,
+            dedupe_key=f"turn_attribute:{turn_id}",
+            href=f"/chat/{conv.id}",
+            initial_phase="已提交后台归因分析队列…",
+            meta={"turn_id": turn_id, "conversation_id": conv.id, "metric_key": body.metric_key},
+        )
+        return JSONResponse(status_code=202, content=job)
+
     try:
         return await execute_turn_attribution(
             session,
@@ -252,7 +301,7 @@ async def post_turn_attribute(
             max_object_hops=body.max_object_hops,
             allow_proposed=body.allow_proposed,
             force_drill=body.force_drill,
-            actor=actor_of(x_actor),
+            actor=actor,
         )
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from None
@@ -260,24 +309,68 @@ async def post_turn_attribute(
         raise HTTPException(status_code=422, detail=str(exc)) from None
 
 
-@router.post("/api/chat/turns/{turn_id}/audit")
+@router.post("/api/chat/turns/{turn_id}/audit", response_model=None)
 async def post_turn_audit(
     turn_id: str,
     payload: TurnAuditIn,
+    background: bool = Query(default=False, description="后台解耦执行并立即返回 202 任务单"),
     session: AsyncSession = Depends(get_session),
     x_actor: str | None = Header(default=None),
-) -> dict[str, Any]:
+) -> Any:
+    from app.api import deps
     from app.api.conversations import turn_access
     from app.chat.turn_attribution import execute_turn_audit
+    from app.db.models import ConversationTurn
 
     ensure_role("builder")
-    _, row = await turn_access(session, turn_id)
+    conv, row = await turn_access(session, turn_id)
+    actor = actor_of(x_actor)
+
+    if background:
+        from app.core.bg_jobs import PlatformJobContext, platform_jobs
+        from app.db.base import SessionLocal
+
+        owner = deps.current_principal().username or actor
+        kind_label = "双盲独立复算" if payload.kind == "blind_recompute" else "反方对抗审稿"
+
+        async def _run_audit(ctx: PlatformJobContext) -> dict[str, Any]:
+            ctx.progress(f"正在启动「{kind_label}」子核查并重新取数…", progress_pct=30)
+            async with SessionLocal() as bg_session:
+                bg_row = await bg_session.get(ConversationTurn, turn_id)
+                if bg_row is None:
+                    raise ValueError("对话轮次不存在或已被删除")
+                ctx.check_cancelled()
+                res = await execute_turn_audit(
+                    bg_session,
+                    turn=bg_row,
+                    kind=payload.kind,
+                    actor=actor,
+                )
+                ctx.check_cancelled()
+                await bg_session.commit()
+            return {
+                **(res if isinstance(res, dict) else {"result": res}),
+                "_phase": f"「{kind_label}」核查已完成并写回证据留痕",
+            }
+
+        job = platform_jobs.submit(
+            kind="turn_audit",
+            title=f"问数据独立核查 · {kind_label}",
+            worker=_run_audit,
+            owner=owner,
+            dedupe_key=f"turn_audit:{turn_id}:{payload.kind}",
+            href=f"/chat/{conv.id}",
+            initial_phase=f"已提交后台「{kind_label}」任务…",
+            meta={"turn_id": turn_id, "conversation_id": conv.id, "audit_kind": payload.kind},
+        )
+        return JSONResponse(status_code=202, content=job)
+
     try:
         return await execute_turn_audit(
             session,
             turn=row,
             kind=payload.kind,
-            actor=actor_of(x_actor),
+            actor=actor,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None

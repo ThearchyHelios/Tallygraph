@@ -4,12 +4,14 @@ import { useLocation, useNavigate } from 'react-router-dom'
 import type { NavigateFunction } from 'react-router-dom'
 import clsx from 'clsx'
 import {
-  Bell, BellOff, Hourglass, Inbox, Keyboard,
-  MessageSquare, MessageSquarePlus, Monitor, Plus, Search, SunMoon, Workflow as WorkflowIcon,
+  Activity, Bell, BellOff, Hourglass, Inbox, Keyboard,
+  MessageSquare, MessageSquarePlus, Monitor, Plus, Scale, Search, SunMoon, Workflow as WorkflowIcon,
 } from 'lucide-react'
 import { api } from '../api/client'
+import type { HarnessDecisionLogRecord } from '../api/harness'
 import { hasPendingApproval, useCatalog } from '../store/catalog'
 import { atLeast, useAuth } from '../store/auth'
+import { useBackgroundTasks } from '../store/backgroundTasks'
 import { useConversations } from '../store/conversations'
 import { createWorkflow } from '../canvas/WorkflowPicker'
 import { Kbd, Modal, StatusBadge, isComposing } from './ui'
@@ -42,9 +44,9 @@ async function newWorkflow(navigate: NavigateFunction): Promise<void> {
 type GroupKey = 'approvals' | 'pages' | 'actions' | 'conversations' | 'runs' | 'workflows'
 
 const GROUPS: { key: GroupKey; label: string; idle: number }[] = [
-  { key: 'approvals', label: '待审批', idle: 3 },
-  { key: 'pages', label: '页面', idle: 11 },
-  { key: 'actions', label: '动作', idle: 6 },
+  { key: 'approvals', label: '待审批', idle: 5 },
+  { key: 'pages', label: '页面', idle: 12 },
+  { key: 'actions', label: '动作', idle: 7 },
   { key: 'conversations', label: '最近对话', idle: 4 },
   { key: 'runs', label: '最近运行', idle: 4 },
   { key: 'workflows', label: '工作流', idle: 6 },
@@ -108,6 +110,8 @@ function PaletteView() {
   const backend = useCatalog((s) => s.backend)
   const conversations = useConversations((s) => s.list)
   const [runs, setRuns] = useState<Run[] | null>(null)
+  const [pendingDecisions, setPendingDecisions] = useState<HarnessDecisionLogRecord[]>([])
+  const bgActiveCount = useBackgroundTasks((s) => s.activeCount)
   const theme = useTheme()
   const notify = useSignals((s) => s.notify)
   const pages = usePages()
@@ -156,6 +160,16 @@ function PaletteView() {
     if (backend === 'down' || !builder) return
     let alive = true
     api.runs.list({ limit: 6 }).then((r) => { if (alive) setRuns(r) }, () => {})
+    api.harness.listDecisionLogs(12).then((res) => {
+      if (!alive) return
+      const pend = (res.logs ?? []).filter(
+        (rec) => rec.status === 'RECOMMENDED'
+          && rec.autonomy_level !== 'L1'
+          && !rec.shadow_mode
+          && (!rec.execution_state || rec.execution_state === 'awaiting_approval' || rec.execution_state === 'escalated_to_l2'),
+      )
+      setPendingDecisions(pend.slice(0, 4))
+    }, () => {})
     const conv = useConversations.getState()
     if (!conv.list.length && !conv.loading) void conv.load()
     return () => { alive = false }
@@ -180,6 +194,20 @@ function PaletteView() {
         icon: <Hourglass size={14} />,
         meta: waited && <span title={formatDateTime(a.created_at)}>已等待 {waited}</span>,
         run: go(`/runs/${a.run_id}`),
+      })
+    }
+
+    for (const d of pendingDecisions) {
+      const waited = waitedFor(d.created_at, now)
+      list.push({
+        id: `decision-approval:${d.decision_id}`,
+        group: 'approvals',
+        label: d.trigger_event || d.decision_domain || '企业决策待签批',
+        hint: `企业决策待签批 · ${d.autonomy_level} · ${shortId(d.decision_id)}`,
+        keywords: `决策 审批 decision approval ${d.decision_id} ${d.decision_domain}`,
+        icon: <Scale size={14} />,
+        meta: waited && <span title={formatDateTime(d.created_at)}>已等待 {waited}</span>,
+        run: go(`/decisions/${encodeURIComponent(d.decision_id)}?tab=approval`),
       })
     }
 
@@ -234,6 +262,20 @@ function PaletteView() {
       })
     }
     list.push({
+      id: 'act:bg-tasks',
+      group: 'actions',
+      label: bgActiveCount > 0 ? `后台任务中心（${bgActiveCount} 项进行中）` : '打开后台任务中心',
+      hint: '查看跨页运行中的后台作业进度或取消任务',
+      keywords: 'background tasks jobs 后台 任务 进度 取消',
+      icon: <Activity size={14} />,
+      shortcut: 'Alt+J',
+      run: () => {
+        const st = useBackgroundTasks.getState()
+        st.setPopoverOpen(true)
+        void st.refresh()
+      },
+    })
+    list.push({
       id: 'act:shortcuts', group: 'actions', label: '查看快捷键', hint: '全局和编排页的键盘操作',
       keywords: 'shortcuts keyboard help 键盘 帮助 热键', icon: <Keyboard size={14} />, shortcut: '?',
       run: openShortcutHelp,
@@ -285,7 +327,7 @@ function PaletteView() {
       })
     }
     return list
-  }, [approvals, appTasks, builder, canChat, conversations, navigate, notify, pages, runs, theme.pref, theme.resolved, workflows])
+  }, [approvals, appTasks, bgActiveCount, builder, canChat, conversations, navigate, notify, pages, pendingDecisions, runs, theme.pref, theme.resolved, workflows])
 
   const sections = useMemo(() => {
     const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean)
@@ -505,6 +547,7 @@ function studioShortcuts(): { rows: ShortcutRow[]; fromStudio: boolean } {
 /** 全局快捷键：切页只列这个人看得到的那几页 */
 const globalRows = (pages: PageDef[]): ShortcutRow[] => [
   { keys: ['Mod+K'], label: '命令面板：切换页面，打开工作流、运行或对话' },
+  { keys: ['Alt+J'], label: '打开 / 关闭后台任务中心' },
   { keys: ['?'], label: '快捷键说明' },
   ...pages.map((p) => ({ keys: [p.shortcut], label: `前往「${p.label}」` })),
   { keys: ['Esc'], label: '关闭弹窗和浮层' },

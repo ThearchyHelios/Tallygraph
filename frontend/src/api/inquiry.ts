@@ -17,6 +17,8 @@ export const inquiry = {
    */
   ask: (runId: string, body: InquiryRequest) =>
     request<InquiryResponse>(`${run(runId)}/inquiries`, { method: 'POST', body: JSON.stringify(body) }),
+  askBackground: (runId: string, body: InquiryRequest) =>
+    request<import('./jobs').PlatformJob>(`${run(runId)}/inquiries?background=true`, { method: 'POST', body: JSON.stringify(body) }),
   /** 这次运行的问答（封存前后的都算，按时间排）。report、unit 可选，只要某份报告、某一句的 */
   list: (runId: string, filter?: { report?: string; unit?: string }, opts?: RequestOptions) =>
     get<InquiryList>(`${run(runId)}/inquiries${qs(filter)}`, opts),

@@ -30,6 +30,8 @@ ORIGIN_KINDS = (
     "reconcile",     # 口径对账：这次的取数和口径在同一份数据上各算一次（探索运行）
     "recall",        # 口径召回：新旧两版口径在同一份数据上各算一次（探索运行）
     "caliber_trial", # 口径目录里的试跑（探索运行，不是问数回答，也不进统计/召回）
+    "harness",       # Full Harness 会话、CLI/TUI/SDK、自主归因与核查运行
+    "mcp",           # 外部 MCP 客户端经 /api/mcp 触发的受管运行
 )
 
 #: 进程内 QueryCore 固定执行（K09，app/ledger/querycore.py）用的来源：**沿用口径试跑这一档**——同样是「按一份固定口径跑

@@ -633,6 +633,29 @@ export interface CanonicalEntityEventBinding {
   probe_evidence?: OntologyProbeEvidence
 }
 
+export interface CanonicalEntityActionBinding {
+  id?: string
+  name: string
+  capability_name: string
+  arg_mapping?: Record<string, unknown>
+  min_autonomy_level: 'L1' | 'L2' | 'L3' | 'L4' | string
+  rollback_capability?: string | null
+  status: OntologyStatus
+  note?: string
+  updated_by?: string | null
+}
+
+export interface CanonicalEntityConstraintRule {
+  id?: string
+  name: string
+  expression: string
+  severity: 'hard' | 'soft' | string
+  freshness_ttl_seconds?: number
+  status: OntologyStatus
+  note?: string
+  updated_by?: string | null
+}
+
 export interface CanonicalEntity {
   id: string
   key: string
@@ -644,6 +667,8 @@ export interface CanonicalEntity {
   caliber_params?: CanonicalEntityCaliberParam[]
   relations?: CanonicalEntityRelation[]
   event_bindings?: CanonicalEntityEventBinding[]
+  action_bindings?: CanonicalEntityActionBinding[]
+  constraint_rules?: CanonicalEntityConstraintRule[]
   version: number
   created_by?: string | null
   updated_by?: string | null

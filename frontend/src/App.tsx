@@ -7,6 +7,8 @@ import { resolveBootSession } from './store/authSession'
 import { CATALOG_TIMEOUT_MS, catalogListState, useCatalog, useOnReconnect } from './store/catalog'
 import type { CatalogCheck } from './store/catalog'
 import { ErrorBoundary, Kbd, OfflineBanner, Spinner, StatusBadge, isComposing, toast, useTicker } from './components/ui'
+import { BackgroundTasksPopover } from './components/BackgroundTasksPopover'
+import { useBackgroundTasks } from './store/backgroundTasks'
 import { ariaShortcut, isTypingTarget, matchShortcut } from './lib/keys'
 import { formatDateTime, formatDuration, formatRelative, shortId } from './lib/format'
 import { humanizeError } from './lib/errors'
@@ -32,6 +34,7 @@ const SchedulesPage = lazy(() => import('./pages/schedules/SchedulesPage').then(
 const EvalsPage = lazy(() => import('./pages/evals/EvalsPage').then((module) => ({ default: module.EvalsPage })))
 const CaliberCatalog = lazy(() => import('./pages/ledger/CaliberCatalog').then((module) => ({ default: module.CaliberCatalog })))
 const CaliberDrafts = lazy(() => import('./pages/ledger/CaliberDrafts').then((module) => ({ default: module.CaliberDrafts })))
+const DecisionsPage = lazy(() => import('./pages/DecisionsPage').then((module) => ({ default: module.DecisionsPage })))
 const NotFound = lazy(() => import('./pages/NotFound').then((module) => ({ default: module.NotFound })))
 const AppsHome = lazy(() => import('./pages/apps/AppsHome').then((module) => ({ default: module.AppsHome })))
 const AppPage = lazy(() => import('./pages/apps/AppPage').then((module) => ({ default: module.AppPage })))
@@ -320,6 +323,9 @@ async function loadShellComponent(): Promise<{ default: ComponentType }> {
                 <Route path="/ledger/calibers" element={<CaliberCatalog />} />
                 {/* 从业务文档起草口径：草稿只到定义为止，取数路径接一次真实运行 */}
                 <Route path="/ledger/drafts" element={<CaliberDrafts />} />
+                {/* 企业决策智能工作台：推演、审批签字、台账与策略回放、软占坑与事件触发 */}
+                <Route path="/decisions" element={<DecisionsPage />} />
+                <Route path="/decisions/:decisionId" element={<DecisionsPage />} />
                 {/* 旧 Harness 孤岛地址平滑重定向回「问数据」 */}
                 <Route path="/harness" element={<Navigate to="/chat" replace />} />
                 <Route path="/harness/:sessionId" element={<Navigate to="/chat" replace />} />
@@ -383,6 +389,8 @@ async function loadShellComponent(): Promise<{ default: ComponentType }> {
     if (!loginOn(me) || atLeast(me, 'builder') || pathname === '/') return null
     // 个人蓝图（docs/design/normal-user-apps.md N7）：管理员开了个人应用时，使用者能进自己的蓝图页。它不是导航页，不在页面目录里
     if (personalAppsOn(me) && pathname.startsWith('/blueprints/')) return null
+    // 企业决策审批深链：普通审批人可从待办卡直达单笔决策的审批与证据视图
+    if (pathname.startsWith('/decisions/')) return null
     const ok = visiblePages(me).some((p) => pathname === p.to || pathname.startsWith(`${p.to}/`))
     return ok ? null : '/apps'
   }
@@ -425,6 +433,12 @@ async function loadShellComponent(): Promise<{ default: ComponentType }> {
           e.preventDefault()
           e.stopPropagation()
           openShortcutHelp()
+          return
+        }
+        if (matchShortcut(e, 'Alt+J')) {
+          e.preventDefault()
+          e.stopPropagation()
+          useBackgroundTasks.getState().togglePopover()
           return
         }
         const page = visiblePages(useAuth.getState().me).find((p) => matchShortcut(e, p.shortcut))
@@ -494,7 +508,7 @@ async function loadShellComponent(): Promise<{ default: ComponentType }> {
       <Link
         to="/"
         aria-label={live ? 'AgentLab 首页（有运行正在进行）' : 'AgentLab 首页'}
-        className="group relative mx-auto mb-2 mt-3 flex h-10 w-10 shrink-0 items-center justify-center rounded-lg outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-[var(--accent)] [@media(max-height:760px)]:mb-1 [@media(max-height:760px)]:mt-2 [@media(min-height:521px)_and_(max-height:760px)]:h-9 [@media(max-height:520px)]:h-7"
+        className="group relative mx-auto mb-2 mt-3 flex h-10 w-10 shrink-0 items-center justify-center rounded-lg outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-[var(--accent)] [@media(max-height:860px)]:mb-1 [@media(max-height:860px)]:mt-2 [@media(min-height:601px)_and_(max-height:860px)]:h-8 [@media(min-height:541px)_and_(max-height:600px)]:h-7 [@media(max-height:540px)]:my-1 [@media(max-height:540px)]:h-6"
       >
         <Logo size={22} live={live} className="text-accent" title="" />
         <Tip>
@@ -515,7 +529,7 @@ async function loadShellComponent(): Promise<{ default: ComponentType }> {
         <Suspense fallback={<BrandLink live={false} />}>
           <LazyBrandLink />
         </Suspense>
-        <div aria-hidden className="mx-4 mb-2 h-px shrink-0 bg-hairline [@media(max-height:760px)]:mb-1" />
+        <div aria-hidden className="mx-4 mb-2 h-px shrink-0 bg-hairline [@media(max-height:860px)]:mb-1" />
 
         <ul className="flex flex-col gap-0.5">
           {pages.map((p) => (
@@ -524,9 +538,9 @@ async function loadShellComponent(): Promise<{ default: ComponentType }> {
                 to={p.to}
                 aria-keyshortcuts={ariaShortcut(p.shortcut)}
                 className={({ isActive }) => clsx(
-                  'group relative flex h-12 w-full flex-col items-center justify-center gap-1 rounded-md text-2xs leading-none outline-none',
-                  // 两档媒体条件互斥，避免 Tailwind 排序让中等高度规则覆盖最矮档。
-                  '[@media(min-height:521px)_and_(max-height:760px)]:h-9 [@media(max-height:520px)]:h-7 [@media(max-height:520px)]:gap-0',
+                  'group relative flex h-11 w-full flex-col items-center justify-center gap-1 rounded-md text-2xs leading-none outline-none',
+                  // 四档互斥高度媒体查询，确保 12 项导航 + 底部后台任务与遥测托盘在 860 / 680 / 600 / 540 / 480px 视口均不溢出
+                  '[@media(min-height:681px)_and_(max-height:860px)]:h-9 [@media(min-height:601px)_and_(max-height:680px)]:h-8 [@media(min-height:541px)_and_(max-height:600px)]:h-7 [@media(min-height:541px)_and_(max-height:600px)]:gap-0 [@media(max-height:540px)]:h-6 [@media(max-height:540px)]:gap-0',
                   'transition-colors focus-visible:ring-2 focus-visible:ring-[var(--accent)]',
                   isActive ? 'bg-hover font-medium text-fg' : 'text-dim hover:bg-hover hover:text-fg',
                 )}
@@ -536,7 +550,7 @@ async function loadShellComponent(): Promise<{ default: ComponentType }> {
                     {/* 选中态三条通道：左缘竖条、图标变强调色、底色——只靠淡灰底根本认不出在哪一页 */}
                     {isActive && <span aria-hidden className="absolute -left-1 bottom-2 top-2 w-0.5 rounded-r bg-accent" />}
                     <p.icon size={17} strokeWidth={isActive ? 2 : 1.75} className={isActive ? 'text-accent' : undefined} />
-                    <span>{p.label}</span>
+                    <span className="[@media(max-height:540px)]:hidden">{p.label}</span>
                     <Tip>
                       <span className="font-medium">{p.label}</span>
                       <span className="text-faint">{p.hint}</span>
@@ -547,19 +561,23 @@ async function loadShellComponent(): Promise<{ default: ComponentType }> {
               </NavLink>
               {p.to === '/runs' && <ApprovalBadge />}
               {p.to === '/apps' && <AppsBadge />}
+              {p.to === '/decisions' && <DecisionBadge />}
             </li>
           ))}
         </ul>
 
-        <div className="mt-auto flex flex-col items-center gap-1.5 pb-2 pt-3 [@media(max-height:760px)]:gap-1 [@media(max-height:760px)]:pb-1 [@media(max-height:760px)]:pt-2">
+        <div className="mt-auto flex flex-col items-center gap-1.5 pb-2 pt-2 [@media(max-height:860px)]:gap-1 [@media(max-height:860px)]:pb-1 [@media(max-height:860px)]:pt-1.5 [@media(max-height:540px)]:gap-0.5 [@media(max-height:540px)]:py-1">
           <div className="flex items-center gap-0.5">
             <NotifyToggle />
             <ThemeToggle />
           </div>
           {/* 开了登录：账户（显示名、角色、退出），没有署名框——签批记的是登录身份 */}
           <AccountOrActor />
-          <div aria-hidden className="h-px w-8 bg-hairline" />
-          <Telemetry stalled={stalled} />
+          <div aria-hidden className="h-px w-8 bg-hairline [@media(max-height:540px)]:hidden" />
+          <div className="flex flex-col items-center gap-1 [@media(max-height:540px)]:flex-row [@media(max-height:540px)]:gap-0.5">
+            <BackgroundTasksPopover />
+            <Telemetry stalled={stalled} />
+          </div>
         </div>
       </nav>
     )
@@ -615,6 +633,33 @@ async function loadShellComponent(): Promise<{ default: ComponentType }> {
         <Tip badge>
           <span className="font-medium">{text}</span>
           <span className="text-faint">{APP_TEXT.navBadgeOpen}</span>
+        </Tip>
+      </Link>
+    )
+  }
+
+  /** 企业决策待签批与后台推演提醒（「决策」上） */
+  function DecisionBadge() {
+    const activeDecisionJobs = useBackgroundTasks(
+      (s) => s.tasks.filter((t) => t.category === 'decision' && (t.status === 'queued' || t.status === 'running')).length,
+    )
+    const pendingDecisions = useCatalog(
+      (s) => s.approvals.filter((a) => a.status === 'pending' && a.node_id === 'decision_gate6').length,
+    )
+    const count = pendingDecisions || activeDecisionJobs
+    if (!count) return null
+    const text = pendingDecisions > 0 ? `${pendingDecisions} 项企业决策待签批` : `${activeDecisionJobs} 项决策推演进行中`
+    return (
+      <Link
+        to={pendingDecisions > 0 ? '/decisions?tab=approval' : '/decisions'}
+        aria-label={`${text}。点击查看`}
+        data-decision-badge=""
+        className={BADGE_CLASS}
+      >
+        {count > 99 ? '99+' : count}
+        <Tip badge>
+          <span className="font-medium">{text}</span>
+          <span className="text-faint">点击处理</span>
         </Tip>
       </Link>
     )
@@ -1215,7 +1260,9 @@ async function loadShellComponent(): Promise<{ default: ComponentType }> {
   // 后台信号：标题、favicon、系统通知
   // -------------------------------------------------------------------------
 
-  const PAGE_LABEL: Record<string, string> = Object.fromEntries(PAGES.map((p) => [p.to.slice(1), p.label]))
+  const PAGE_LABEL: Record<string, string> = Object.fromEntries(
+    PAGES.map((p) => [p.to.split('/').filter(Boolean)[0], p.label]),
+  )
 
   function describePath(
     pathname: string, search: string, ctx: { workflowName: string | null; conversationTitle: string | null },
@@ -1224,12 +1271,19 @@ async function loadShellComponent(): Promise<{ default: ComponentType }> {
     if (!seg) return ['问数据', null]
     const page = PAGE_LABEL[seg]
     if (!page) return ['页面不存在', null]
+    if (seg === 'ledger' && id === 'drafts') return [page, '口径草稿']
     if (seg === 'studio' && id) return [page, ctx.workflowName]
     if (seg === 'chat' && id) return [page, ctx.conversationTitle || null]
     if (seg === 'runs') {
       if (id === 'compare') return [page, RUN_COMPARE_TEXT.title]
       if (id) return [page, `运行 ${shortId(id)}`]
       return [page, new URLSearchParams(search).get('tab') === 'approvals' ? '待审批' : null]
+    }
+    if (seg === 'decisions') {
+      if (id) return [page, `决策 ${shortId(id)}`]
+      const dt = new URLSearchParams(search).get('tab')
+      const tabLabel = dt === 'approval' ? '审批签字' : dt === 'audit' ? '台账与回放' : dt === 'ops' ? '资源预占与触发' : null
+      return [page, tabLabel]
     }
     return [page, null]
   }
@@ -1392,6 +1446,63 @@ async function loadShellComponent(): Promise<{ default: ComponentType }> {
     })
   }
 
+  /** 跨页后台任务完成/失败提醒：切到别的页面时弹出可直达结果页的 toast，标签页隐藏时触发系统通知 */
+  function watchBackgroundTasks(go: Go): () => void {
+    const activeSet = new Map<string, { title: string; href: string; category: string }>()
+    const seed = useBackgroundTasks.getState().tasks
+    for (const t of seed) {
+      if (t.status === 'queued' || t.status === 'running') {
+        activeSet.set(t.id, { title: t.title, href: t.href, category: t.category })
+      }
+    }
+    return useBackgroundTasks.subscribe((s, p) => {
+      if (s.tasks === p.tasks) return
+      const byId = new Map(s.tasks.map((t) => [t.id, t]))
+      for (const [id, meta] of [...activeSet.entries()]) {
+        const cur = byId.get(id)
+        if (!cur || cur.status === 'queued' || cur.status === 'running') continue
+        activeSet.delete(id)
+        // 工作流运行与问数据已有专属观察器，避免重复提示
+        if (meta.category === 'workflow' || meta.category === 'chat') continue
+        const targetPath = (cur.href || meta.href || '/').split('?')[0]
+        const onSamePage = targetPath !== '/' && window.location.pathname.startsWith(targetPath)
+        if (cur.status === 'succeeded') {
+          if (!onSamePage) {
+            toast.ok(`后台任务已完成：${cur.title}`, {
+              action: { label: '前往查看', onClick: () => go(cur.href) },
+            })
+          }
+          report(go, {
+            attention: { tone: 'ok', text: '✓ 任务完成' },
+            title: `后台任务完成：${cur.title}`,
+            body: cur.phase || undefined,
+            to: onSamePage ? null : cur.href,
+            tag: `bgjob:${id}`,
+          })
+        } else if (cur.status === 'failed') {
+          if (!onSamePage) {
+            toast.error(`后台任务失败：${cur.title}`, {
+              detail: cur.phase || undefined,
+              action: { label: '查看详情', onClick: () => go(cur.href) },
+            })
+          }
+          report(go, {
+            attention: { tone: 'err', text: '✕ 任务失败' },
+            title: `后台任务失败：${cur.title}`,
+            body: cur.phase || undefined,
+            to: onSamePage ? null : cur.href,
+            tag: `bgjob:${id}`,
+          })
+        }
+      }
+      for (const t of s.tasks) {
+        if (t.status === 'queued' || t.status === 'running') {
+          activeSet.set(t.id, { title: t.title, href: t.href, category: t.category })
+        }
+      }
+    })
+  }
+
   function ShellSignals({ useStudio, useChat, useConversations, isActivePhase }: WorkspaceDeps) {
     const { pathname, search } = useLocation()
     const navigate = useNavigate()
@@ -1400,6 +1511,7 @@ async function loadShellComponent(): Promise<{ default: ComponentType }> {
     const pending = useCatalog((s) => (builder ? s.approvals.filter((a) => a.status === 'pending').length : s.taskCounts?.mine ?? 0))
     const studio = useStudioActivity(useStudio)
     const chat = useChatActivity(useChat)
+    const bgActive = useBackgroundTasks((s) => s.activeCount)
     const attention = useSignals((s) => s.attention)
     const pageTitle = useSignals((s) => s.pageTitle)
     const workflowName = useStudio((s) => s.workflow?.name ?? null)
@@ -1409,7 +1521,9 @@ async function loadShellComponent(): Promise<{ default: ComponentType }> {
     const progress = studio.startsWith('run:') ? ` ${studio.slice(4)}` : ''
     const activity = studio.startsWith('run') || chat === 'run'
       ? `● 运行中${progress}`
-      : studio === 'gen' || chat === 'gen' ? '● 生成中' : null
+      : bgActive > 0
+        ? `● 后台任务中（${bgActive}）`
+        : studio === 'gen' || chat === 'gen' ? '● 生成中' : null
 
     useEffect(() => {
       document.title = composeTitle({
@@ -1434,6 +1548,7 @@ async function loadShellComponent(): Promise<{ default: ComponentType }> {
         watchChat(go, useChat),
         watchApprovals(go),
         watchTasks(go),
+        watchBackgroundTasks(go),
       ]
       return () => stops.forEach((stop) => stop())
     }, [useStudio, useChat, isActivePhase])

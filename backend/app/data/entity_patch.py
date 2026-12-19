@@ -257,6 +257,8 @@ def _working_from_row(row: CanonicalEntity) -> dict[str, Any]:
         "caliber_params": [copy.deepcopy(dict(p)) for p in (row.caliber_params or []) if isinstance(p, Mapping)],
         "relations": [copy.deepcopy(dict(r)) for r in (getattr(row, "relations", None) or []) if isinstance(r, Mapping)],
         "event_bindings": [copy.deepcopy(dict(e)) for e in (getattr(row, "event_bindings", None) or []) if isinstance(e, Mapping)],
+        "action_bindings": [copy.deepcopy(dict(a)) for a in (getattr(row, "action_bindings", None) or []) if isinstance(a, Mapping)],
+        "constraint_rules": [copy.deepcopy(dict(c)) for c in (getattr(row, "constraint_rules", None) or []) if isinstance(c, Mapping)],
         "version": int(row.version or 1),
         "is_new": False,
     }
@@ -1462,6 +1464,8 @@ async def apply_entity_patch(
             "caliber_params": state["caliber_params"],
             "relations": state.get("relations", []),
             "event_bindings": state.get("event_bindings", []),
+            "action_bindings": state.get("action_bindings", []),
+            "constraint_rules": state.get("constraint_rules", []),
         }
         cur_row = env.entities_by_key.get(ekey)
         if cur_row is None:

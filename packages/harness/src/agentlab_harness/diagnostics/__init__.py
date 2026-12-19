@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 from collections import OrderedDict
 from dataclasses import asdict, dataclass, field
 import re
@@ -194,7 +195,8 @@ async def prove_caliber_equivalence(
                 scoped_schema = {**schema_cache, "tables": sub_tables}
 
         try:
-            diff = explain_sql_diff(
+            diff = await asyncio.to_thread(
+                explain_sql_diff,
                 sql,
                 target_sql,
                 dialect=dialect,
@@ -511,11 +513,17 @@ def diagnose_response(
             working_text = _demote_value_backticks(working_text, merged_catalog, qinfos_strict)
         effective_allow = list(allow_numbers or [])
 
-    # 豁免【归因树 ATn】中已查实分类枚举字面量（如事件名「双十一返场换海报」、实体编码「S_SZ_01」「WH_SZ_02」）内部嵌含的编号字面量，
-    # 仅当草稿中该数字的所有裸出现位置均严格落在此类已查实枚举名称内部时才放行原词，绝不连带放过正文独立裸数字。
+    # 豁免【归因树 ATn】中已查实分类枚举字面量及当前证据台账中真实数据源/指标名内部嵌含的数字编号，
+    # 仅当草稿中该数字的所有裸出现位置均严格落在此类已查实标识内部时才放行原词，绝不连带放过正文独立裸数字。
     at_verified_labels: set[str] = set()
     for _ak, _ae in evidence_catalog.items():
-        if not isinstance(_ae, dict) or _ae.get("kind") != "attribution_tree":
+        if not isinstance(_ae, dict):
+            continue
+        for _id_field in ("source", "metric_key", "metric_name", "alias"):
+            _id_val = _ae.get(_id_field)
+            if isinstance(_id_val, str) and len(_id_val.strip()) >= 2:
+                at_verified_labels.add(_id_val.strip())
+        if _ae.get("kind") != "attribution_tree":
             continue
         for _ev_name in (*(_ae.get("enriched_events") or []), *(_ae.get("pruned_background_events") or [])):
             if isinstance(_ev_name, str) and len(_ev_name.strip()) >= 2:
@@ -590,9 +598,10 @@ def diagnose_response(
             )
         )
 
-    # 检测反引号中编造的可疑物理表名或字段名（unknown_entities）
+    # 检测反引号中编造的可疑物理表名或字段名（unknown_entities；若 violations 已上报则不重复追加）
     unknown_ent_count = int((doc.get("stats") or {}).get("unknown_entities") or 0)
-    if unknown_ent_count > 0:
+    already_has_unknown = any(d.code == "evidence.unknown_entity" for d in diagnostics)
+    if unknown_ent_count > 0 and not already_has_unknown:
         bad_names: list[str] = []
         for blk in doc.get("blocks") or []:
             for unit in (blk.get("units") or []) if isinstance(blk, dict) else []:

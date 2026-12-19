@@ -309,6 +309,34 @@ async def dispose_session_engine() -> None:
         _session_engine = None
 
 
+async def rebind_sqlite_data_dir(data_dir: Any) -> None:
+    """嵌入式 Harness 指定独立 data_dir 时，将本地 SQLite 引擎与 SessionLocal 原地重绑至新目录，防止污染主库。"""
+    from pathlib import Path
+
+    global engine
+    resolved = Path(data_dir).resolve()
+    resolved.mkdir(parents=True, exist_ok=True)
+    if settings.database_url:
+        settings.data_dir = resolved
+        settings.ensure_dirs()
+        return
+    old_db_path = settings.db_path
+    settings.data_dir = resolved
+    settings.ensure_dirs()
+    if settings.db_path == old_db_path:
+        return
+    old_engine = engine
+    prev_compiler = getattr(old_engine.sync_engine.dialect, "statement_compiler", None)
+    engine = make_engine()
+    if prev_compiler is not None and type(engine.sync_engine.dialect) is type(old_engine.sync_engine.dialect):
+        engine.sync_engine.dialect.statement_compiler = prev_compiler
+    SessionLocal.configure(bind=engine)
+    try:
+        await old_engine.dispose()
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def check_pgbouncer() -> None:
     """AGENTLAB_DB_PGBOUNCER=1 时直连地址要真的是直连：没给、或者给的和应用库地址指着同一个主机端口（还是那个 PgBouncer），都拒绝
     启动（事务模式下 LISTEN、会话级咨询锁不成立，跨进程的锁会锁不住、放不掉；复核 R-b12）。"""
@@ -505,10 +533,12 @@ _COLUMN_MIGRATIONS: list[tuple[str, str, str]] = [
     # 独立语义指标库升级：支持多表 JOIN / CTE 参数化 SQL 模板口径，存量卡片默认保持单表聚合（expression）
     ("semantic_metrics", "calc_mode", "VARCHAR(24) DEFAULT 'expression'"),
     ("semantic_metrics", "sql_template", "TEXT DEFAULT ''"),
-    # 对象—关系—事件自主归因层升级：指标构成/驱动边、对象拓扑关系与离散异常事件流挂载
+    # 对象—关系—事件自主归因层与企业决策本体动作/约束层升级
     ("semantic_metrics", "links", "JSON DEFAULT '[]'"),
     ("canonical_entities", "relations", "JSON DEFAULT '[]'"),
     ("canonical_entities", "event_bindings", "JSON DEFAULT '[]'"),
+    ("canonical_entities", "action_bindings", "JSON DEFAULT '[]'"),
+    ("canonical_entities", "constraint_rules", "JSON DEFAULT '[]'"),
 ]
 
 #: 迁移补上的列要建的索引：(索引名, 表, 列或多列)。create_all 不碰已有的表，表上新列的索引也就不会建。

@@ -4,7 +4,7 @@ import type { NavigateFunction } from 'react-router-dom'
 import { create } from 'zustand'
 import {
   BookOpen, CalendarClock, Database, FlaskConical, Gauge, History, Layers,
-  LayoutGrid, MessageSquare, Settings, Wrench,
+  LayoutGrid, MessageSquare, Scale, Settings, Wrench,
 } from 'lucide-react'
 import { ApiError, api } from '../api/client'
 import { atLeast, loginOn, prefsLocalOnly, useAuth } from '../store/auth'
@@ -39,7 +39,7 @@ export const PAGES: PageDef[] = [
   // 应用是后加的，紧跟在「编排」后面（用的是编排发布出来的东西）；快捷键取下一个空着的 ⌥9，别的页一个都不动
   { to: '/apps', label: APP_TEXT.nav, hint: APP_TEXT.hint, icon: LayoutGrid, shortcut: 'Alt+9', keywords: 'apps app 应用 待办 inbox 流程 看板 发起' },
   { to: '/runs', label: '记录', hint: '每次运行的过程、成果和待审批', icon: History, shortcut: 'Alt+3', keywords: 'runs history 运行 运行记录 历史 审批' },
-  { to: '/data', label: '数据', hint: '接入数据库和表格，供问数据和工作流查询', icon: Database, shortcut: 'Alt+4', keywords: 'data datasource 数据源 数据库 表格 excel csv' },
+  { to: '/data', label: '数据', hint: '接入数据库、业务本体与表格，供问数据和工作流查询', icon: Database, shortcut: 'Alt+4', keywords: 'data datasource ontology 本体 实体 动作 约束 数据源 数据库 表格 excel csv' },
   { to: '/tools', label: '工具', hint: '工具库、沙箱试验台、自定义工具、MCP', icon: Wrench, shortcut: 'Alt+5', keywords: 'tools mcp sandbox 沙箱 函数' },
   { to: '/knowledge', label: '知识', hint: '知识库、长期记忆、方法论 Skill', icon: BookOpen, shortcut: 'Alt+6', keywords: 'knowledge kb memory skill 知识库 记忆 文档' },
   // 后加的页排在设置前面，设置留在最底下、快捷键也不动：⌥7 按了好几个版本，改了等于让人重新记
@@ -48,7 +48,9 @@ export const PAGES: PageDef[] = [
   { to: '/evals', label: EVAL_TEXT.nav, hint: EVAL_TEXT.hint, icon: Gauge, shortcut: 'Alt+0', keywords: 'evals eval evaluation 评测 回归 题集 准确率 A/B 口径命中 重复度' },
   // 口径目录：已发布口径的入口、依赖和试跑。后加的页，快捷键用没占用的 Alt+L
   { to: '/ledger/calibers', label: '口径', hint: '查看已发布口径的入口、依赖，并按参数试运行', icon: Layers, shortcut: 'Alt+L', keywords: 'caliber ledger 口径 指标 试运行 入口' },
-  { to: '/settings', label: '设置', hint: '模型接入、偏好、运行环境', icon: Settings, shortcut: 'Alt+7', keywords: 'settings provider 模型 署名 主题 偏好' },
+  // 企业决策智能：七阶段门禁推演、审批签字、策略回放与事件触发
+  { to: '/decisions', label: '决策', hint: '企业决策推演、权衡审批、策略回放与事件触发', icon: Scale, shortcut: 'Alt+D', keywords: 'decision decisions harness 决策 企业决策 推演 仿真 审批 策略回放 触发器 占坑' },
+  { to: '/settings', label: '设置', hint: '模型接入、访问密钥、Harness 运行时与偏好', icon: Settings, shortcut: 'Alt+7', keywords: 'settings provider harness webhook permissions 权限 外部接入 开放协议 访问密钥 模型 署名 主题 偏好' },
 ]
 
 /**
