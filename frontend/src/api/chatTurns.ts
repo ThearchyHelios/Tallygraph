@@ -201,8 +201,21 @@ export const chatTurns = {
       summary_markdown: string
       pending_topology: TurnPendingTopology
     }>(`${turn(id)}/attribute`, body ?? {}),
+  attributeBackground: (
+    id: string,
+    body?: {
+      metric_key?: string
+      target_period?: string
+      base_period?: string
+      max_object_hops?: number
+      allow_proposed?: boolean
+      force_drill?: boolean
+    },
+  ) => post<import('./jobs').PlatformJob>(`${turn(id)}/attribute?background=true`, body ?? {}),
   audit: (id: string, body: { kind: 'blind_recompute' | 'adversary' }) =>
     post<{ ok: boolean; audit: TurnAuditRecord }>(`${turn(id)}/audit`, body),
+  auditBackground: (id: string, body: { kind: 'blind_recompute' | 'adversary' }) =>
+    post<import('./jobs').PlatformJob>(`${turn(id)}/audit?background=true`, body),
   solidify: (id: string, body?: { name?: string; description?: string }) =>
     post<{ ok: boolean; workflow: TurnSolidifiedWorkflow }>(`${turn(id)}/solidify`, body ?? {}),
 }

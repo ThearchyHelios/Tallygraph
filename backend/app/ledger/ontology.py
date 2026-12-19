@@ -599,7 +599,9 @@ async def build_published_ontology_graph(
 ) -> dict[str, Any]:
     """汇总当前已发布口径的指标本体节点、关系边、自动表血缘及标准业务实体跨源桥。"""
     from app.data.entities import (
+        confirmed_action_bindings,
         confirmed_bindings,
+        confirmed_constraint_rules,
         confirmed_event_bindings,
         confirmed_relations,
         entity_to_dict,
@@ -682,12 +684,16 @@ async def build_published_ontology_graph(
     entities_out: list[dict[str, Any]] = []
     entity_relations_out: list[dict[str, Any]] = []
     event_bindings_out: list[dict[str, Any]] = []
+    action_bindings_out: list[dict[str, Any]] = []
+    constraint_rules_out: list[dict[str, Any]] = []
     for row in entity_rows:
         if (
             not include_proposed
             and not confirmed_bindings(row)
             and not confirmed_relations(row)
             and not confirmed_event_bindings(row)
+            and not confirmed_action_bindings(row)
+            and not confirmed_constraint_rules(row)
             and not row.members
         ):
             continue
@@ -702,6 +708,18 @@ async def build_published_ontology_graph(
             for ev in confirmed_event_bindings(row, include_proposed=include_proposed):
                 event_bindings_out.append({
                     **ev,
+                    "entity_key": row.key,
+                    "entity_id": row.id,
+                })
+            for act in confirmed_action_bindings(row, include_proposed=include_proposed):
+                action_bindings_out.append({
+                    **act,
+                    "entity_key": row.key,
+                    "entity_id": row.id,
+                })
+            for rule in confirmed_constraint_rules(row, include_proposed=include_proposed):
+                constraint_rules_out.append({
+                    **rule,
                     "entity_key": row.key,
                     "entity_id": row.id,
                 })
@@ -757,6 +775,8 @@ async def build_published_ontology_graph(
         "entities": entities_out,
         "entity_relations": entity_relations_out,
         "event_bindings": event_bindings_out,
+        "action_bindings": action_bindings_out,
+        "constraint_rules": constraint_rules_out,
         "semantic_metrics": semantic_metrics_out,
         "semantic_metric_links": semantic_metric_links_out,
         "warnings": warnings,

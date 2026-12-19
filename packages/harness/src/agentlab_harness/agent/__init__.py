@@ -14,7 +14,9 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from datetime import datetime
+import asyncio
 import json
+import os
 import re
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -26,6 +28,7 @@ from pydantic import BaseModel, Field
 from agentlab_harness.config import HarnessConfig
 from agentlab_harness.diagnostics import ResponseDiagnosticsReport, diagnose_response
 from agentlab_harness.permission import PermissionDeniedError
+from agentlab_harness.plugin import emit_hooks
 from agentlab_harness.tool import HarnessToolContext, build_harness_tools, execute_and_record_query
 
 
@@ -57,6 +60,7 @@ COMMON_EPISTEMIC_RULES = """\
    - 引用多行结果表写 `[[table:Q1]]`；
    - 引用确定性分析结论写 `[[a:A1]]`。
 5. 异动归因与因果认识论纪律：当用户追问指标异动原因（为什么下跌/突增、根因排查、事件下钻）时，优先调用 `attribution_investigate` 执行四步漏斗归因；汇报归因结论时须定位到第二档「统计共变与队列富集线索」（非反事实因果干预证明），且**严禁**将 `pruned_background_events`（已被正常对照组排除的全局背景噪声事件）表述为导致异动的原因。
+6. 企业决策智能铁律（规范性决策）：当用户询问「在当前约束下应采取什么行动、选哪个方案、怎么报价/分配/处置」等规范性决策问题时，必须先调用 `decision_list_methods` 与 `decision_evaluate` 走确定性求解与 7 阶段门禁；严禁由大模型心算数字或输出单向拍脑袋建议，数据缺失或超方法边界时必须如实呈现 `NEEDS_INPUT` / `REFUSED` 与完整替代方案权衡。
 """
 
 AGENT_PROFILES: dict[str, AgentProfile] = {
@@ -97,6 +101,21 @@ AGENT_PROFILES: dict[str, AgentProfile] = {
             + COMMON_EPISTEMIC_RULES
             + "\n你擅长审查数据目录（`catalog_*`）、证明 SQL 与受管口径等价性（`caliber_prove_sql`）、"
             "互转 OSI / dbt MetricFlow 规范（`caliber_interchange`），以及检查/固化受管 DAG 工作流（`workflow_*`）。"
+        ),
+    ),
+    "decision": AgentProfile(
+        name="decision",
+        kind="primary",
+        label="企业决策协同助手 (Decision)",
+        description="面向规范性企业决策（急单报价、呆滞料处置、采购分配、促销定价）：负责意图界定、调用确定性求解器与解释多方案权衡。",
+        max_steps=10,
+        system_prompt=(
+            "你是 AgentLab Harness 的「企业决策协同助手（decision 模式）」，严格遵循「计算归确定性引擎，理解与解释归语言模型」。\n"
+            + COMMON_EPISTEMIC_RULES
+            + "\n【7 阶段决策执行协议】\n"
+            "- 先调用 `decision_list_methods` 确认适用的垂直求解方法与必填业务事实；\n"
+            "- 若缺关键事实，优先通过只读数据源或 `caliber_query` 取实数，切勿编造默认值；仍缺失时明确列出缺失项；\n"
+            "- 调用 `decision_evaluate` 获取确定性方案对比、硬约束校验与证据链，用业务高管能看懂的语言总结推荐方案、基线对比、风险前提与所需审批角色。"
         ),
     ),
 }
@@ -181,17 +200,88 @@ def _extract_msg_text(msg: BaseMessage) -> str:
 
 
 async def _resolve_live_or_mock_model(config: HarnessConfig) -> tuple[Any, str, bool]:
-    """获取当前配置的模型；若未配外部 API Key 或回退到 MockChatModel，标记 `is_mock=True`。"""
+    """解析模型实例，支持：
+    1. 显式 `kind="mock"` 离线确定性模式；
+    2. 工作区 `agentlab.json` / 嵌入式 `HarnessModelConfig` 直接声明外部 LLM（`kind`/`base_url`/`api_key`/`api_key_env`），无需 Web UI 数据库预配置；
+    3. `AGENTLAB_LLM_*` 环境变量快捷接入（`AGENTLAB_LLM_KIND` / `AGENTLAB_LLM_BASE_URL` / `AGENTLAB_LLM_API_KEY` / `AGENTLAB_LLM_MODEL`）；
+    4. 主库 `Provider` 配置表，未配置时安全降级为 `MockChatModel`。
+    """
     from app.db.base import SessionLocal
-    from app.providers.factory import ModelSpec, ProviderNotConfigured, get_chat_model
+    from app.db.models import Provider
+    from app.providers.factory import ModelSpec, ProviderNotConfigured, build_chat_model, get_chat_model
     from app.providers.mock_model import MockChatModel
 
+    mcfg = config.model
+    if mcfg.kind == "mock":
+        mname = mcfg.model or "mock-fast"
+        return MockChatModel(model_name=mname), f"mock/{mname}", True
+
     spec = ModelSpec(
-        provider=config.model.provider,
-        model=config.model.model,
-        temperature=config.model.temperature,
-        max_tokens=config.model.max_tokens,
+        provider=mcfg.provider,
+        model=mcfg.model,
+        temperature=mcfg.temperature,
+        max_tokens=mcfg.max_tokens,
     )
+
+    # 声明式外部模型或 AGENTLAB_LLM_* 环境变量直连（支持外部项目零数据库配置开箱即用）
+    env_base = os.environ.get("AGENTLAB_LLM_BASE_URL") or None
+    env_key = os.environ.get("AGENTLAB_LLM_API_KEY") or None
+    env_kind = os.environ.get("AGENTLAB_LLM_KIND") or None
+    env_model = os.environ.get("AGENTLAB_LLM_MODEL") or None
+
+    has_inline = bool(mcfg.kind or mcfg.base_url or mcfg.api_key or mcfg.api_key_env)
+    has_env_llm = bool(env_base or env_key or env_kind)
+
+    if has_inline or has_env_llm:
+        eff_base = mcfg.base_url or env_base
+        eff_kind = mcfg.kind or env_kind or ("openai_compatible" if eff_base else "openai")
+        eff_model = mcfg.model or env_model
+        if not eff_model:
+            eff_model = {
+                "anthropic": "claude-sonnet-5",
+                "openai": "gpt-5.2",
+                "openai_compatible": "gpt-4o-mini",
+            }.get(eff_kind, "gpt-5.2")
+
+        eff_key = mcfg.api_key
+        if not eff_key and mcfg.api_key_env:
+            eff_key = os.environ.get(mcfg.api_key_env)
+        if not eff_key:
+            eff_key = env_key
+        if not eff_key and eff_kind == "anthropic":
+            eff_key = os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN")
+        elif not eff_key and eff_kind == "openai":
+            eff_key = os.environ.get("OPENAI_API_KEY")
+
+        # 若外部声明缺少必需密钥（除允许无密钥的本地 openai_compatible 服务外），回退 DB/mock
+        if eff_kind == "openai_compatible" and not eff_base:
+            pass
+        elif eff_kind in ("openai", "anthropic") and not eff_key:
+            pass
+        else:
+            transient = Provider(
+                id="harness-inline",
+                name=mcfg.provider or f"inline-{eff_kind}",
+                kind=eff_kind,
+                base_url=eff_base,
+                api_key=eff_key,
+                default_model=eff_model,
+                enabled=True,
+                extra={"headers": dict(mcfg.headers)} if mcfg.headers else {},
+            )
+            inline_spec = ModelSpec(
+                provider=transient.name,
+                model=eff_model,
+                temperature=mcfg.temperature,
+                max_tokens=mcfg.max_tokens,
+            )
+            try:
+                chat_model = build_chat_model(transient, inline_spec)
+                is_mock = isinstance(chat_model, MockChatModel)
+                return chat_model, f"{eff_kind}/{eff_model}", is_mock
+            except Exception:  # noqa: BLE001
+                pass
+
     async with SessionLocal() as db:
         try:
             chat_model, label = await get_chat_model(db, spec)
@@ -437,13 +527,13 @@ async def _run_deterministic_offline_agent(
     cols = snap["columns"]
     rows = snap["rows"]
     if not rows or not cols:
-        return f"已完成对数据源 `{ds_name}` 的受管查询（证据 `{alias}`），当前条件下未返回记录。"
+        return f"已完成对数据源「{ds_name}」的受管查询（证据 {alias}），当前条件下未返回记录。"
 
     bullet_refs = [f"- **`{col}`**：[[v:{alias}.r0.{col}]]" for col in cols[:6]]
     header = (
-        f"基于受管语义指标「{m_name}」（`{m_key}`）在数据源 `{ds_name}` 上的核实结果："
+        f"基于受管语义指标「{m_name}」在数据源「{ds_name}」上的核实结果："
         if m_key
-        else f"基于数据源 `{ds_name}` 的受管只读查询核实结果："
+        else f"基于数据源「{ds_name}」的受管只读查询核实结果："
     )
     out_lines = [header, "", *bullet_refs]
     if len(rows) > 1:
@@ -483,10 +573,14 @@ async def run_subagent_verification(
             mode="governed",
             config=primary_ctx.config,
             evidence_catalog={},
+            masked_columns=dict(primary_ctx.masked_columns),
             always_allowed=set(primary_ctx.always_allowed),
             interactive_permissions=primary_ctx.interactive_permissions,
             bus=primary_ctx.bus,
             permissions=primary_ctx.permissions,
+            extra_tools=primary_ctx.extra_tools,
+            hooks=primary_ctx.hooks,
+            cancel_event=primary_ctx.cancel_event,
         )
         blind_res = await execute_agent_loop(
             profile=profile,
@@ -509,21 +603,33 @@ async def run_subagent_verification(
         ]
         reconciliation: dict[str, Any] = {"compared": False}
         if primary_queries and blind_queries:
+            from app.core.artifact_store import load as load_art
+
             p_alias, p_q = primary_queries[-1]
             b_alias, b_q = blind_queries[-1]
+            eff_dialect = str(p_q.get("dialect") or b_q.get("dialect") or "sqlite")
             try:
-                diff = explain_sql_diff(
+                diff = await asyncio.to_thread(
+                    explain_sql_diff,
                     str(p_q.get("sql") or ""),
                     str(b_q.get("sql") or ""),
-                    dialect="sqlite",
+                    dialect=eff_dialect,
                     labels=(f"主会话 {p_alias}", f"双盲复算 {b_alias}"),
                 )
+                p_snap = load_art(str(p_q.get("artifact") or "")) if p_q.get("artifact") else None
+                b_snap = load_art(str(b_q.get("artifact") or "")) if b_q.get("artifact") else None
+                p_rows = (p_snap or {}).get("rows") if isinstance(p_snap, dict) else None
+                b_rows = (b_snap or {}).get("rows") if isinstance(b_snap, dict) else None
+                values_equal = bool(p_rows is not None and b_rows is not None and p_rows == b_rows)
                 reconciliation = {
                     "compared": True,
+                    "dialect": eff_dialect,
                     "primary_alias": p_alias,
+                    "blind_alias": b_alias,
                     "primary_sql": p_q.get("sql"),
                     "blind_sql": b_q.get("sql"),
                     "sql_equivalent": diff.equivalent,
+                    "values_equal": values_equal,
                     "differences": [{"aspect": it.aspect, "text": it.text} for it in (diff.items or [])[:8]],
                 }
             except Exception as exc:  # noqa: BLE001
@@ -591,33 +697,39 @@ async def run_subagent_verification(
             "tree": tree,
         }
     else:
-        # @adversary 与 @cataloger 可审阅当前会话已沉淀的证据与诊断状态
-        audit_brief = json.dumps(
-            {
-                "question": question,
-                "queries": {
-                    k: {"source": v.get("source"), "sql": v.get("sql"), "zero_columns": v.get("zero_columns")}
-                    for k, v in primary_ctx.evidence_catalog.items()
-                    if isinstance(v, dict) and v.get("kind") == "query"
+        # @adversary 与 @cataloger：若处于离线/Mock 模式，运行确定性真实审计/目录探查逻辑，避免退化成普通单查
+        _, _, is_mock = await _resolve_live_or_mock_model(primary_ctx.config)
+        if is_mock and subagent_name == "adversary":
+            summary = await _run_deterministic_adversary(question=question, primary_ctx=primary_ctx, profile=profile)
+        elif is_mock and subagent_name == "cataloger":
+            summary = await _run_deterministic_cataloger(question=question, primary_ctx=primary_ctx, profile=profile)
+        else:
+            audit_brief = json.dumps(
+                {
+                    "question": question,
+                    "queries": {
+                        k: {"source": v.get("source"), "sql": v.get("sql"), "zero_columns": v.get("zero_columns")}
+                        for k, v in primary_ctx.evidence_catalog.items()
+                        if isinstance(v, dict) and v.get("kind") == "query"
+                    },
+                    "sql_diagnostics": {k: r.to_dict() for k, r in primary_ctx.sql_reports.items()},
                 },
-                "sql_diagnostics": {k: r.to_dict() for k, r in primary_ctx.sql_reports.items()},
-            },
-            ensure_ascii=False,
-            indent=2,
-        )
-        sub_res = await execute_agent_loop(
-            profile=profile,
-            user_prompt=f"请核查以下任务与现有取数上下文：\n{audit_brief}",
-            history_messages=[],
-            ctx=primary_ctx,
-            enable_subagent_delegation=False,
-        )
-        summary = {
-            "subagent": subagent_name,
-            "label": profile.label,
-            "markdown": sub_res["report"].markdown,
-            "tier": sub_res["report"].tier,
-        }
+                ensure_ascii=False,
+                indent=2,
+            )
+            sub_res = await execute_agent_loop(
+                profile=profile,
+                user_prompt=f"请核查以下任务与现有取数上下文：\n{audit_brief}",
+                history_messages=[],
+                ctx=primary_ctx,
+                enable_subagent_delegation=False,
+            )
+            summary = {
+                "subagent": subagent_name,
+                "label": profile.label,
+                "markdown": sub_res["report"].markdown,
+                "tier": sub_res["report"].tier,
+            }
 
     primary_ctx.bus.publish(
         "subagent.completed",
@@ -627,6 +739,228 @@ async def run_subagent_verification(
         data=summary,
     )
     return summary
+
+
+async def _run_deterministic_adversary(
+    *,
+    question: str,
+    primary_ctx: HarnessToolContext,
+    profile: AgentProfile,
+) -> dict[str, Any]:
+    """离线/确定性反方审稿：对当前会话全部 Qn/ATn 证据执行目录检查、空结果/截断/口径偏移与未确认拓扑核查。"""
+    from sqlalchemy import select
+    from agentlab_harness.diagnostics import diagnose_sql
+    from app.core.artifact_store import load as load_art
+    from app.db.base import SessionLocal
+    from app.db.models import DataSource
+
+    findings: list[dict[str, Any]] = []
+    queries = [
+        (k, v)
+        for k, v in primary_ctx.evidence_catalog.items()
+        if isinstance(v, dict) and v.get("kind") == "query"
+    ]
+
+    async with SessionLocal() as db:
+        for alias, entry in queries:
+            sql_text = str(entry.get("sql") or "")
+            src_name = str(entry.get("source") or "")
+            row_count = int(entry.get("row_count") or entry.get("rows") or 0)
+            if row_count == 0:
+                findings.append(
+                    {
+                        "alias": alias,
+                        "severity": "warning",
+                        "code": "adversary.empty_result",
+                        "message": f"证据 `{alias}` 返回 0 行记录，请警惕时间区间无数据或过滤条件过严。",
+                    }
+                )
+            if entry.get("truncated"):
+                findings.append(
+                    {
+                        "alias": alias,
+                        "severity": "warning",
+                        "code": "adversary.truncated",
+                        "message": f"证据 `{alias}` 触发了行数截断，全量聚合应在 SQL 层完成。",
+                    }
+                )
+            if entry.get("zero_columns"):
+                findings.append(
+                    {
+                        "alias": alias,
+                        "severity": "warning",
+                        "code": "adversary.zero_columns",
+                        "message": f"证据 `{alias}` 存在全零列 `{', '.join(entry['zero_columns'])}`，须核实是否为空区间假 0。",
+                    }
+                )
+            ds = (
+                await db.execute(select(DataSource).where(DataSource.name == src_name))
+            ).scalar_one_or_none()
+            if ds is not None and sql_text:
+                snap = load_art(str(entry.get("artifact") or "")) if entry.get("artifact") else None
+                cols = list((snap or {}).get("columns") or entry.get("columns") or [])
+                rows = list((snap or {}).get("rows") or [])
+                rep = await diagnose_sql(
+                    db,
+                    alias=alias,
+                    source=ds,
+                    sql=sql_text,
+                    columns=cols,
+                    rows=rows,
+                    cfg=primary_ctx.config.diagnostics,
+                )
+                for diag in rep.diagnostics:
+                    findings.append(
+                        {
+                            "alias": alias,
+                            "severity": diag.severity,
+                            "code": diag.code,
+                            "message": diag.message,
+                        }
+                    )
+                if rep.caliber_proof and rep.caliber_proof.status == "divergent":
+                    findings.append(
+                        {
+                            "alias": alias,
+                            "severity": "warning",
+                            "code": "adversary.caliber_divergent",
+                            "message": f"证据 `{alias}` 与受管口径存在差异：{rep.caliber_proof.summary}",
+                        }
+                    )
+
+    for alias, entry in primary_ctx.evidence_catalog.items():
+        if isinstance(entry, dict) and entry.get("kind") == "attribution_tree":
+            if entry.get("used_unconfirmed_topology"):
+                findings.append(
+                    {
+                        "alias": alias,
+                        "severity": "warning",
+                        "code": "adversary.unconfirmed_topology",
+                        "message": f"归因证据 `{alias}` 使用了尚未人工确认的对象拓扑边，正式出具前须在业务本体页确认。",
+                    }
+                )
+
+    has_error = any(f["severity"] == "error" for f in findings)
+    lines = [f"### 反方审稿报告（@adversary）", f"- 核查范围：{len(queries)} 条取数证据"]
+    if not findings:
+        lines.append("- **结论**：未发现目录口径违规、空区间假 0 或截断风险，当前证据链通过反方审稿。")
+    else:
+        lines.append(f"- **发现风险项**：共 {len(findings)} 项")
+        for f in findings:
+            lines.append(f"  - [{f['severity'].upper()} · `{f['code']}`] {f['message']}")
+    return {
+        "subagent": "adversary",
+        "label": profile.label,
+        "markdown": "\n".join(lines),
+        "tier": "degraded" if has_error else "formal",
+        "findings": findings,
+        "question": question,
+    }
+
+
+async def _run_deterministic_cataloger(
+    *,
+    question: str,
+    primary_ctx: HarnessToolContext,
+    profile: AgentProfile,
+) -> dict[str, Any]:
+    """离线/确定性目录探查起草：扫描工作区数据源结构与目录覆盖情况，给出粒度、业务日期与度量类型建议。"""
+    from sqlalchemy import select
+    from app.data import catalog as data_catalog
+    from app.data.introspect import introspect as introspect_datasource
+    from app.db.base import SessionLocal
+    from app.db.models import DataSource
+
+    proposals: list[dict[str, Any]] = []
+    is_restr = False
+    async with SessionLocal() as db:
+        stmt = select(DataSource).where(DataSource.enabled.is_(True)).order_by(DataSource.name)
+        try:
+            from app.api import deps
+            from app.data.semantic_metrics import authorized_metric_source_ids
+
+            if deps.restricted():
+                is_restr = True
+                allowed_sids = await authorized_metric_source_ids(db, deps.current_principal())
+                if not allowed_sids:
+                    sources = []
+                else:
+                    sources = list(
+                        (await db.execute(stmt.where(DataSource.id.in_(sorted(allowed_sids))))).scalars()
+                    )
+            else:
+                sources = list((await db.execute(stmt)).scalars())
+        except ImportError:
+            sources = list((await db.execute(stmt)).scalars())
+        for ds in sources[:8]:
+            schema_data = ds.schema_cache if isinstance(ds.schema_cache, dict) else {}
+            if not schema_data.get("tables"):
+                try:
+                    schema_data = await introspect_datasource(ds)
+                    if not is_restr:
+                        ds.schema_cache = schema_data
+                        await db.commit()
+                except Exception:  # noqa: BLE001
+                    schema_data = {}
+            cat_map = await data_catalog.read_catalog(db, ds.id)
+            for tname, tinfo in list((schema_data.get("tables") or {}).items())[:12]:
+                cols = tinfo.get("columns") or []
+                col_names = [str(c.get("name") or "") for c in cols]
+                date_col = next(
+                    (c for c in col_names if any(kw in c.lower() for kw in ("date", "day", "dt", "created_at", "time"))),
+                    None,
+                )
+                status_col = next(
+                    (c for c in col_names if any(kw in c.lower() for kw in ("status", "state", "is_deleted", "valid"))),
+                    None,
+                )
+                stock_cols = [
+                    c for c in col_names if any(kw in c.lower() for kw in ("inventory", "balance", "stock", "headcount", "on_hand"))
+                ]
+                ratio_cols = [
+                    c for c in col_names if any(kw in c.lower() for kw in ("rate", "ratio", "pct", "percent", "margin"))
+                ]
+                has_note = tname in cat_map
+                proposals.append(
+                    {
+                        "datasource": ds.name,
+                        "table": tname,
+                        "has_catalog": has_note,
+                        "suggested_business_date": date_col,
+                        "suggested_status_column": status_col,
+                        "suspected_stock_columns": stock_cols,
+                        "suspected_ratio_columns": ratio_cols,
+                        "columns_count": len(col_names),
+                    }
+                )
+
+    lines = ["### 数据目录探查与起草建议（@cataloger）"]
+    if not proposals:
+        lines.append("- 当前工作区尚未发现可探查的物理数据表。")
+    else:
+        for p in proposals:
+            status_lbl = "已有目录" if p["has_catalog"] else "待补全"
+            hints = []
+            if p["suggested_business_date"]:
+                hints.append(f"建议业务日期列 `{p['suggested_business_date']}`")
+            if p["suggested_status_column"]:
+                hints.append(f"核实有效记录条件列 `{p['suggested_status_column']}`")
+            if p["suspected_stock_columns"]:
+                hints.append(f"疑似存量列(stock): `{', '.join(p['suspected_stock_columns'])}`")
+            if p["suspected_ratio_columns"]:
+                hints.append(f"疑似比率列(ratio): `{', '.join(p['suspected_ratio_columns'])}`")
+            lines.append(
+                f"- **`{p['datasource']}.{p['table']}`**（{status_lbl}，{p['columns_count']} 列）："
+                + ("；".join(hints) if hints else "建议补充表粒度（grain）与核心度量类型。")
+            )
+    return {
+        "subagent": "cataloger",
+        "label": profile.label,
+        "markdown": "\n".join(lines),
+        "tier": "formal",
+        "proposals": proposals,
+        "question": question,
+    }
 
 
 async def execute_agent_loop(
@@ -687,6 +1021,18 @@ async def execute_agent_loop(
             run_id=ctx.run_id,
             cfg=ctx.config.diagnostics,
         )
+        await emit_hooks(
+            "on_diagnostic",
+            {
+                "session_id": ctx.session_id,
+                "turn_id": ctx.turn_id,
+                "run_id": ctx.run_id,
+                "phase": "response",
+                "tier": diag_rep.tier,
+                "diagnostics": [d.to_dict() for d in diag_rep.diagnostics],
+            },
+            local_hooks=ctx.hooks,
+        )
         ctx.bus.publish(
             "diagnostics.published",
             session_id=ctx.session_id,
@@ -702,16 +1048,24 @@ async def execute_agent_loop(
             "repairs_attempted": 0,
         }
 
-    # 真实大模型 ReAct + 工具执行 + 认知 LSP 自愈闭环
+    # 真实大模型 ReAct + 流式增量 Token + 工具执行 + 认知 LSP 自愈闭环
+    from app.providers.catalog import estimate_cost
+
     sys_text = f"{profile.system_prompt}\n\n{_time_banner()}"
     if ctx.config.instructions:
         sys_text += "\n\n【工作区附加准则】\n" + "\n".join(f"- {ins}" for ins in ctx.config.instructions)
 
     lc_messages: list[BaseMessage] = [SystemMessage(content=sys_text)]
-    for h in history_messages[-12:]:
+    sys_summaries = [h for h in history_messages if h.get("role") == "system"]
+    dialog_turns = [h for h in history_messages if h.get("role") in ("user", "assistant")][-12:]
+    while dialog_turns and dialog_turns[0].get("role") == "assistant":
+        dialog_turns.pop(0)
+    for h in (*sys_summaries, *dialog_turns):
         role = h.get("role")
         txt = str(h.get("content") or "")
-        if role == "user":
+        if role == "system":
+            lc_messages.append(SystemMessage(content=txt))
+        elif role == "user":
             lc_messages.append(HumanMessage(content=txt))
         elif role == "assistant":
             lc_messages.append(AIMessage(content=txt))
@@ -723,21 +1077,64 @@ async def execute_agent_loop(
     raw_draft = ""
     final_report: ResponseDiagnosticsReport | None = None
 
+    async def _invoke_or_stream_step() -> tuple[AIMessage, bool]:
+        """优先走 `astream` 增量推送 `turn.delta`；网关不支持流式时平滑回退 `ainvoke`。"""
+        streamed_text = False
+        try:
+            full_chunk: Any = None
+            async for chunk in bound_model.astream(lc_messages):
+                if ctx.cancel_event is not None and ctx.cancel_event.is_set():
+                    raise asyncio.CancelledError("Harness 轮次已取消")
+                full_chunk = chunk if full_chunk is None else (full_chunk + chunk)
+                delta_txt = _extract_msg_text(chunk)
+                if delta_txt:
+                    streamed_text = True
+                    ctx.bus.publish(
+                        "turn.delta",
+                        session_id=ctx.session_id,
+                        turn_id=ctx.turn_id,
+                        run_id=ctx.run_id,
+                        data={"delta": delta_txt},
+                    )
+            if full_chunk is not None:
+                msg = AIMessage(
+                    content=full_chunk.content,
+                    tool_calls=list(getattr(full_chunk, "tool_calls", None) or []),
+                    additional_kwargs=dict(getattr(full_chunk, "additional_kwargs", None) or {}),
+                    response_metadata=dict(getattr(full_chunk, "response_metadata", None) or {}),
+                    usage_metadata=getattr(full_chunk, "usage_metadata", None),
+                )
+                return msg, streamed_text
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            if streamed_text:
+                raise
+        return await bound_model.ainvoke(lc_messages), False
+
     while True:
         # 单轮或自愈轮内部的 ReAct 工具循环
         for _step in range(profile.max_steps):
-            ai_msg: AIMessage = await bound_model.ainvoke(lc_messages)
+            if ctx.cancel_event is not None and ctx.cancel_event.is_set():
+                raise asyncio.CancelledError("Harness 轮次已取消")
+            ai_msg, already_streamed = await _invoke_or_stream_step()
             lc_messages.append(ai_msg)
 
             umeta = getattr(ai_msg, "usage_metadata", None) or {}
             if isinstance(umeta, dict):
-                usage_totals["input_tokens"] += int(umeta.get("input_tokens") or 0)
-                usage_totals["output_tokens"] += int(umeta.get("output_tokens") or 0)
+                inp = int(umeta.get("input_tokens") or 0)
+                outp = int(umeta.get("output_tokens") or 0)
+                usage_totals["input_tokens"] += inp
+                usage_totals["output_tokens"] += outp
+                usage_totals["cost_usd"] = round(
+                    float(usage_totals["cost_usd"]) + estimate_cost(model_label, inp, outp),
+                    6,
+                )
 
             tool_calls = getattr(ai_msg, "tool_calls", None) or []
             if not tool_calls:
                 raw_draft = _extract_msg_text(ai_msg)
-                if raw_draft:
+                if raw_draft and not already_streamed:
                     ctx.bus.publish(
                         "turn.delta",
                         session_id=ctx.session_id,
@@ -748,9 +1145,39 @@ async def execute_agent_loop(
                 break
 
             for tc in tool_calls:
+                if ctx.cancel_event is not None and ctx.cancel_event.is_set():
+                    raise asyncio.CancelledError("Harness 轮次已取消")
                 t_name = str(tc.get("name") or "")
                 t_args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
                 t_id = str(tc.get("id") or f"call_{len(tool_trace) + 1}")
+
+                try:
+                    hook_in = await emit_hooks(
+                        "before_tool",
+                        {
+                            "session_id": ctx.session_id,
+                            "turn_id": ctx.turn_id,
+                            "run_id": ctx.run_id,
+                            "call_id": t_id,
+                            "tool": t_name,
+                            "args": dict(t_args),
+                        },
+                        local_hooks=ctx.hooks,
+                    )
+                    if isinstance(hook_in.get("args"), dict):
+                        t_args = hook_in["args"]
+                except PermissionDeniedError as p_err:
+                    result_str = f"【权限门禁拦截】{p_err}"
+                    tool_trace.append({"call_id": t_id, "tool": t_name, "args": t_args, "ok": False, "error": result_str})
+                    ctx.bus.publish(
+                        "tool.failed",
+                        session_id=ctx.session_id,
+                        turn_id=ctx.turn_id,
+                        run_id=ctx.run_id,
+                        data={"call_id": t_id, "tool": t_name, "error": result_str},
+                    )
+                    lc_messages.append(ToolMessage(content=result_str, tool_call_id=t_id))
+                    continue
 
                 ctx.bus.publish(
                     "tool.called",
@@ -778,6 +1205,22 @@ async def execute_agent_loop(
                     else:
                         result_obj = await target_tool.ainvoke(t_args)
                     result_str = result_obj if isinstance(result_obj, str) else json.dumps(result_obj, ensure_ascii=False)
+                    hook_out = await emit_hooks(
+                        "after_tool",
+                        {
+                            "session_id": ctx.session_id,
+                            "turn_id": ctx.turn_id,
+                            "run_id": ctx.run_id,
+                            "call_id": t_id,
+                            "tool": t_name,
+                            "args": t_args,
+                            "result": result_str,
+                            "ok": True,
+                        },
+                        local_hooks=ctx.hooks,
+                    )
+                    if "result" in hook_out:
+                        result_str = str(hook_out["result"])
                     tool_trace.append({"call_id": t_id, "tool": t_name, "args": t_args, "ok": True})
                     ctx.bus.publish(
                         "tool.completed",
@@ -817,6 +1260,19 @@ async def execute_agent_loop(
             masked_columns=ctx.masked_columns,
             run_id=ctx.run_id,
             cfg=ctx.config.diagnostics,
+        )
+        await emit_hooks(
+            "on_diagnostic",
+            {
+                "session_id": ctx.session_id,
+                "turn_id": ctx.turn_id,
+                "run_id": ctx.run_id,
+                "phase": "response",
+                "tier": final_report.tier,
+                "diagnostics": [d.to_dict() for d in final_report.diagnostics],
+                "attempt": repairs_attempted,
+            },
+            local_hooks=ctx.hooks,
         )
         ctx.bus.publish(
             "diagnostics.published",

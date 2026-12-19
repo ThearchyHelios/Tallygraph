@@ -160,6 +160,52 @@ async def can_read_artifact(principal: Principal, artifact_id: str) -> bool:
     return await artifact_readable(principal, artifact_id)
 
 
+async def can_read_workflow(principal: Principal, workflow: Any) -> bool:
+    """能不能读这份已发布工作流（MCP / A2A 暴露判断）。关登录或 builder 以上：能；受限 user / key：仅限被已授权共享应用当前发布版本固定的工作流。"""
+    if principal.mode == "off" or principal.at_least("builder"):
+        return True
+    wf_id = workflow if isinstance(workflow, str) else getattr(workflow, "id", None)
+    if not wf_id or not principal.username:
+        return False
+    from sqlalchemy import and_, select
+    from app.auth import keys
+    from app.auth.access import app_roles
+    from app.db.base import SessionLocal
+    from app.db.models import App, AppVersion
+
+    async with SessionLocal() as session:
+        granted = await app_roles(session, principal)
+        if not granted:
+            return False
+        app_rows = list(
+            (
+                await session.execute(
+                    select(App).where(
+                        App.id.in_(list(granted)),
+                        App.status == "active",
+                        App.scope == "shared",
+                        App.published_version.is_not(None),
+                    )
+                )
+            ).scalars()
+        )
+        allowed_ids = [a.id for a in app_rows if keys.app_allowed(principal, a)]
+        if not allowed_ids:
+            return False
+        pin_lists = (
+            await session.execute(
+                select(AppVersion.pins)
+                .join(App, and_(App.id == AppVersion.app_id, App.published_version == AppVersion.version))
+                .where(App.id.in_(allowed_ids))
+            )
+        ).scalars()
+        for pins in pin_lists:
+            for pin in pins or []:
+                if isinstance(pin, dict) and pin.get("workflow_id") == wf_id:
+                    return True
+    return False
+
+
 def ensure_role(role: str) -> None:
     """接口内部用：至少是 role，否则 401（没登录，auth_required）/ 403（角色不够，role_required）。关登录时放行。
     用在要看请求内容才知道要什么角色的地方（比如 MCP 的 stdio 只有管理员能建）。"""
@@ -366,6 +412,42 @@ run_scope = Depends(_run_scope)
 evidence_scope = Depends(_evidence_scope)
 chat_scope = Depends(_chat_scope)
 private_run_scope = Depends(_private_run_scope)
+
+
+async def _harness_scope(conn: HTTPConnection) -> None:
+    """/api/harness 路由级门禁：关登录或 builder+ 放行；访问密钥携带 `harness.read`/`harness.run` 放行；
+    普通审批人（user 角色）允许读取其已获派发待办的单笔决策详情（GET /api/harness/decisions/{id}，由接口核验任务归属）。"""
+    principal = current_principal()
+    if principal.mode == "off" or principal.at_least("builder"):
+        return
+    if principal.via == "key" and (
+        "harness.read" in principal.scopes or "harness.run" in principal.scopes
+    ):
+        return
+    path = conn.url.path.rstrip("/")
+    method = str(conn.scope.get("method") or "GET").upper()
+    if (
+        principal.via != "key"
+        and method == "GET"
+        and path.startswith("/api/harness/decisions/")
+        and path.count("/") == 4
+    ):
+        return
+    ensure_role("builder")
+
+
+async def _protocol_scope(_conn: HTTPConnection) -> None:
+    """/api/v1 OpenAI 兼容网关门禁：关登录或 builder+ 放行；访问密钥携带 `protocols.use` 时放行。"""
+    principal = current_principal()
+    if principal.mode == "off" or principal.at_least("builder"):
+        return
+    if principal.via == "key" and "protocols.use" in principal.scopes:
+        return
+    ensure_role("builder")
+
+
+harness_scope = Depends(_harness_scope)
+protocol_scope = Depends(_protocol_scope)
 
 
 def role_by_method(*, read: str, write: str) -> Any:

@@ -7,8 +7,10 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+from fnmatch import fnmatch
 import re
 import uuid
 from typing import Any, Literal
@@ -63,12 +65,25 @@ class PermissionRequest:
 
 
 class PermissionBroker:
-    """跨端权限评估与交互式门禁协调器。"""
+    """跨端权限评估与交互式门禁协调器（支持精确键、通配符模式、跨会话隔离与有界历史缓存）。"""
+
+    _MAX_HISTORY = 500
 
     def __init__(self, bus: HarnessBus | None = None) -> None:
         self._bus = bus or harness_bus
-        self._pending: dict[str, PermissionRequest] = {}
+        self._pending: OrderedDict[str, PermissionRequest] = OrderedDict()
         self._waiters: dict[str, asyncio.Future[tuple[PermissionDecision, str]]] = {}
+
+    def _prune_resolved(self) -> None:
+        """避免长驻守护进程下已决议的权限请求无限累积。"""
+        if len(self._pending) <= self._MAX_HISTORY:
+            return
+        for rid in list(self._pending.keys()):
+            if len(self._pending) <= self._MAX_HISTORY:
+                break
+            req = self._pending[rid]
+            if req.status != "pending" and rid not in self._waiters:
+                self._pending.pop(rid, None)
 
     def evaluate(
         self,
@@ -85,8 +100,33 @@ class PermissionBroker:
             return "deny" if configured == "deny" else "ask"
 
         key = f"{category}:{tool_name}"
-        if always_allowed and (key in always_allowed or category in always_allowed):
+        # 显式 deny 策略具有最高优先级，禁止被 always_allowed（含通配符）绕过
+        perms = config.permissions or {}
+        resolved_cfg: PermissionAction | None = None
+        for exact in (f"tool:{tool_name}", key, category):
+            val = perms.get(exact)
+            if val in ("allow", "ask", "deny"):
+                resolved_cfg = val  # type: ignore[assignment]
+                break
+        if resolved_cfg is None:
+            for pat, val in perms.items():
+                if val in ("allow", "ask", "deny") and "*" in pat:
+                    if fnmatch(key, pat) or fnmatch(f"tool:{tool_name}", pat) or fnmatch(category, pat):
+                        resolved_cfg = val  # type: ignore[assignment]
+                        break
+        if resolved_cfg == "deny":
+            return "deny"
+
+        if always_allowed and (
+            key in always_allowed
+            or category in always_allowed
+            or f"tool:{tool_name}" in always_allowed
+            or any(fnmatch(key, pat) or fnmatch(tool_name, pat) for pat in always_allowed if "*" in pat)
+        ):
             return "allow"
+
+        if resolved_cfg is not None:
+            return resolved_cfg
         return config.policy_for(category, default="ask")
 
     def list_pending(self, session_id: str | None = None) -> list[dict[str, Any]]:
@@ -96,6 +136,15 @@ class PermissionBroker:
             if req.status == "pending" and (session_id is None or req.session_id == session_id)
         ]
         return sorted(items, key=lambda r: r["created_at"])
+
+    def list_all(self, session_id: str | None = None, *, limit: int = 100) -> list[dict[str, Any]]:
+        items = [
+            req.to_dict()
+            for req in self._pending.values()
+            if session_id is None or req.session_id == session_id
+        ]
+        items.sort(key=lambda r: r["created_at"], reverse=True)
+        return items[:limit]
 
     async def check_or_ask(
         self,
@@ -139,12 +188,14 @@ class PermissionBroker:
             arguments=arguments,
         )
         self._pending[req.id] = req
+        self._prune_resolved()
         self._bus.publish(
             "permission.asked",
             session_id=session_id,
             turn_id=turn_id,
             data={"request": req.to_dict()},
         )
+        await self._emit_permission_hook("asked", req)
 
         if not interactive_wait:
             req.status = "rejected"
@@ -156,6 +207,7 @@ class PermissionBroker:
                 turn_id=turn_id,
                 data={"request": req.to_dict(), "decision": "reject"},
             )
+            await self._emit_permission_hook("replied", req, decision="reject")
             raise PermissionDeniedError(
                 category,
                 tool_name,
@@ -184,18 +236,53 @@ class PermissionBroker:
 
         if decision == "always":
             always_allowed.add(f"{category}:{tool_name}")
+            await self._emit_permission_hook("replied", req, decision=decision, note=note)
             return
         if decision == "once":
+            await self._emit_permission_hook("replied", req, decision=decision, note=note)
             return
+        await self._emit_permission_hook("replied", req, decision=decision, note=note)
         raise PermissionDeniedError(
             category,
             tool_name,
             f"用户拒绝了操作 `{tool_name}`" + (f"（理由：{note}）" if note else "。"),
         )
 
-    def reply(self, request_id: str, decision: PermissionDecision, *, note: str = "") -> dict[str, Any]:
+    async def _emit_permission_hook(
+        self,
+        phase: str,
+        req: PermissionRequest,
+        *,
+        decision: str | None = None,
+        note: str = "",
+    ) -> None:
+        try:
+            from agentlab_harness.plugin import emit_hooks
+
+            await emit_hooks(
+                "on_permission",
+                {
+                    "phase": phase,
+                    "session_id": req.session_id,
+                    "turn_id": req.turn_id,
+                    "request": req.to_dict(),
+                    "decision": decision,
+                    "note": note,
+                },
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    def reply(
+        self,
+        request_id: str,
+        decision: PermissionDecision,
+        *,
+        note: str = "",
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
         req = self._pending.get(request_id)
-        if req is None:
+        if req is None or (session_id is not None and req.session_id != session_id):
             raise KeyError(f"权限请求 `{request_id}` 不存在")
         if decision == "once":
             req.status = "approved_once"
@@ -216,6 +303,7 @@ class PermissionBroker:
             turn_id=req.turn_id,
             data={"request": req.to_dict(), "decision": decision, "note": note},
         )
+        self._prune_resolved()
         return req.to_dict()
 
 

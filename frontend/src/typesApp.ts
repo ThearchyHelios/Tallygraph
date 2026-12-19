@@ -822,7 +822,7 @@ export interface NotifyEventRow {
 export type OriginKind =
   | 'chat' | 'canvas' | 'launcher' | 'schedule' | 'app_entry' | 'app_view' | 'app_backfill' | 'hook' | 'api'
   | 'trial' | 'personal_app'
-  | 'eval' | 'ledger_issue' | 'reconcile' | 'recall' | 'caliber_trial'
+  | 'eval' | 'ledger_issue' | 'reconcile' | 'recall' | 'caliber_trial' | 'harness' | 'mcp'
 
 /**
  * GET /api/runs/unlisted：同样的筛选下，记录页因为「系统派生的运行默认不列」而没列出的次数。系统派生的是评测、口径对账、
@@ -965,7 +965,9 @@ export interface LookObject {
 // ---------------------------------------------------------------------------
 
 /** 能申请的权限（auth/keys.SCOPES）；另有不用申请的 me */
-export type AccessKeyScope = 'apps.read' | 'apps.run' | 'tasks.read' | 'tasks.respond' | 'reports.read'
+export type AccessKeyScope =
+  | 'apps.read' | 'apps.run' | 'tasks.read' | 'tasks.respond' | 'reports.read'
+  | 'harness.read' | 'harness.run' | 'protocols.use'
 
 /** 一把密钥现在能不能用：能用 / 已撤销 / 已过期 / 拥有者停用了 */
 export type AccessKeyState = 'active' | 'revoked' | 'expired' | 'owner_disabled'

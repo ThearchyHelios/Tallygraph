@@ -474,7 +474,7 @@ export function MetricEditorModal({
                   <button key={c.name} type="button"
                           className="rounded border bg-panel px-1.5 py-0.5 text-[11px] text-dim hover:border-[var(--accent)] hover:text-fg"
                           title={`${c.name}（${c.type}）— 点击填入 SUM(${c.name})`}
-                          onClick={() => setSqlExpression((prev) => (prev ? `${prev}` : `SUM(${c.name})`))}>
+                          onClick={() => setSqlExpression(`SUM(${c.name})`)}>
                     <span className="mono">{c.name}</span>
                     {c.label && <span className="ml-1 text-faint">{c.label}</span>}
                   </button>
@@ -703,6 +703,7 @@ export function MetricSuggestModal({
     if (!open || !job || (job.status !== 'queued' && job.status !== 'running')) return
     let alive = true
     const timer = window.setInterval(() => {
+      if (document.hidden) return
       api.semanticMetrics.decomposeJobs.get(job.id).then(
         ({ job: fresh }) => {
           if (!alive) return
@@ -1058,15 +1059,15 @@ export function MetricSuggestModal({
                               <div className="flex flex-wrap items-center gap-1.5">
                                 <span className="font-medium text-fg">{c.name}</span>
                                 <span className="mono text-2xs text-faint">{c.key}</span>
-                                {c.unit && <span className="rounded border px-1 py-0.5 text-[10px] text-dim">{c.unit}</span>}
+                                {c.unit && <span className="rounded border px-1 py-0.5 text-2xs text-dim">{c.unit}</span>}
                                 <span className={clsx(
-                                  'rounded border px-1.5 py-0.5 text-[10px]',
+                                  'rounded border px-1.5 py-0.5 text-2xs',
                                   isTpl ? 'border-[var(--accent)]/50 text-[var(--accent)]' : 'text-dim',
                                 )}>
                                   {isTpl ? '多表 SQL 模板' : '单表聚合'}
                                 </span>
                                 {c.exists_in_db && (
-                                  <span className="rounded border px-1.5 py-0.5 text-[10px] text-[var(--warn)]">覆盖已有同名指标</span>
+                                  <span className="rounded border px-1.5 py-0.5 text-2xs text-[var(--st-waiting)]">覆盖已有同名指标</span>
                                 )}
                               </div>
                               {!isTpl ? (
@@ -1640,14 +1641,14 @@ export function SemanticMetricCardsSection({
                 <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
                   <span className="text-sm font-medium text-fg">{m.name}</span>
                   <span className="mono text-2xs text-faint">{m.key}</span>
-                  {m.unit && <span className="rounded border px-1.5 py-0.5 text-[10px] text-dim">{m.unit}</span>}
+                  {m.unit && <span className="rounded border px-1.5 py-0.5 text-2xs text-dim">{m.unit}</span>}
                   {isTemplate && (
-                    <span className="inline-flex items-center gap-0.5 rounded border border-[var(--accent)]/40 px-1.5 py-0.5 text-[10px] text-[var(--accent)]">
+                    <span className="inline-flex items-center gap-0.5 rounded border border-[var(--accent)]/40 px-1.5 py-0.5 text-2xs text-[var(--accent)]">
                       <Code2 size={10} aria-hidden /> 多表模板
                     </span>
                   )}
                   <span className={clsx(
-                    'rounded border px-1.5 py-0.5 text-[10px]',
+                    'rounded border px-1.5 py-0.5 text-2xs',
                     enabled ? 'border-[var(--accent)]/40 bg-accent-soft text-[var(--accent)]' : 'text-faint',
                   )}>
                     {enabled ? '即存即用' : '已停用'}

@@ -2693,6 +2693,7 @@ async def authorized_metric_source_ids(session: AsyncSession, actor: Any) -> set
     """解析受限普通用户（role == 'user'）通过 AppGrant 已获授权（>= use）的数据源 ID 集合。"""
     from app.api.deps import Principal
     from app.apps.access import app_role, at_least, usable_calibers
+    from app.auth import keys
     from app.auth.chat_policy import effective_actor
     from app.db.models import WorkflowVersion
     from app.db.models_apps import App, AppGrant, AppVersion
@@ -2712,8 +2713,11 @@ async def authorized_metric_source_ids(session: AsyncSession, actor: Any) -> set
     authorized_ids: set[str] = set()
     authorized_names: set[str] = set()
 
-    permitted_versions = await usable_calibers(session, who)
-    wf_pairs: set[tuple[str, int]] = set(permitted_versions.keys())
+    # 访问密钥按 app_ids 严格收窄且不碰个人应用：仅非密钥或未限定 app_ids 的主体继承全局可用口径
+    wf_pairs: set[tuple[str, int]] = set()
+    if getattr(principal, "via", None) != "key" or principal.app_ids is None:
+        permitted_versions = await usable_calibers(session, who)
+        wf_pairs.update(permitted_versions.keys())
 
     granted_app_ids = set((await session.execute(select(AppGrant.app_id))).scalars().all())
     if granted_app_ids:
@@ -2721,6 +2725,8 @@ async def authorized_metric_source_ids(session: AsyncSession, actor: Any) -> set
         permitted_app_ids: set[str] = set()
         for app_row in apps:
             if getattr(app_row, "status", "active") == "archived":
+                continue
+            if not keys.app_allowed(principal, app_row):
                 continue
             role = await app_role(session, principal, app_row)
             if at_least(role, "use"):

@@ -4451,16 +4451,74 @@ def _judge_request(payload: Any, report: str | None) -> tuple[list[str], str | N
     return list(dict.fromkeys(u.strip() for u in units)), wanted or None
 
 
-@router.post("/{run_id}/evidence/judge")
-async def judge_units(run_id: str, payload: Any = Body(None), report: str | None = None) -> dict[str, Any]:
+@router.post("/{run_id}/evidence/judge", response_model=None)
+async def judge_units(
+    run_id: str,
+    payload: Any = Body(None),
+    report: str | None = None,
+    background: bool = Query(default=False, description="后台解耦执行按需证据评审并立即返回 202 任务单"),
+) -> Any:
     """探索运行里按需裁判几句结论：请求体 {units: ["u4"], report?: 报告节点 id}。
 
     判过的句子直接给已有的判定，不再调用；没判过的按设置里每次点击的金额上限、每份报告的句数和时长上限、
-    全局每日上限去判，触顶照实说「已到上限」，不是报错。问过模型的这一次记一条 evidence.judged 事件，
-    落在封存之后（post_seal: true）——封存核对只覆盖 manifest_seq 之前的事件，追加它 verify 照旧一致；
-    封存的报告文档一个字都不改。交给裁判的证据只取封存范围内的工件，数据源遮罩的列不给。
+    全局每日上限去判，触顶照实说「已到上限」，不是报错。传 background=true 时进入后台作业，断连不丢失评审。
     """
     units, wanted = _judge_request(payload, report)
+    if background:
+        from app.api import deps
+        from app.core.bg_jobs import PlatformJobContext, platform_jobs
+
+        sealed_pre = await _sealed(run_id)
+        if sealed_pre.run_class == "formal":
+            raise CodedHTTPException(409, _formal_refusal(sealed_pre, wanted, units), JUDGE_FORMAL)
+        if not sealed_pre.ledger_on:
+            raise CodedHTTPException(409, LEGACY_JUDGE, JUDGE_LEGACY)
+        if not sealed_pre.sealed or sealed_pre.status not in _TERMINAL:
+            raise CodedHTTPException(409, UNSEALED_JUDGE, JUDGE_UNSEALED)
+        if not sealed_pre.trusted:
+            raise CodedHTTPException(409, BROKEN_JUDGE, SEAL_BROKEN_CODE)
+        reports_pre = _named_reports(sealed_pre, wanted)
+        if not reports_pre:
+            raise CodedHTTPException(404, "这次运行没有封存的报告文档，没有可以判断的句子", REPORT_NOT_FOUND)
+        chosen_pre = _choose(reports_pre, wanted, sealed_pre)
+        if chosen_pre.hash_ok is False:
+            raise CodedHTTPException(409, "报告文档与哈希不一致，疑似被修改，不能作为证据展示", DOC_TAMPERED)
+        if chosen_pre.doc is None:
+            raise CodedHTTPException(404, "无法读取报告文档", DOC_MISSING)
+
+        owner = deps.current_principal().username or None
+
+        async def _run_judge(ctx: PlatformJobContext) -> dict[str, Any]:
+            ctx.progress(
+                f"正在逐句核对报告证据（共 {len(units)} 句）…",
+                progress_pct=25,
+                done_items=0,
+                total_items=len(units),
+            )
+            async with _JUDGING.hold(run_id):
+                ctx.check_cancelled()
+                sealed = await _sealed(run_id)
+                reports = _named_reports(sealed, wanted)
+                chosen = _choose(reports, wanted, sealed)
+                res = await _judge_now(sealed, chosen, units)
+            judged_n = len(res.get("judged") or []) + len(res.get("reused") or [])
+            return {
+                **res,
+                "_phase": f"按需证据评审完成（已出判定 {judged_n}/{len(units)} 句）",
+            }
+
+        job = platform_jobs.submit(
+            kind="evidence_judge",
+            title=f"报告结论按需评审 · {len(units)} 句",
+            worker=_run_judge,
+            owner=owner,
+            dedupe_key=f"evidence_judge:{run_id}:{chosen_pre.node_id}",
+            href=f"/runs/{run_id}",
+            initial_phase=f"已提交 {len(units)} 句结论的后台证据评审…",
+            meta={"run_id": run_id, "report": chosen_pre.node_id, "units": units},
+        )
+        return JSONResponse(status_code=202, content=job)
+
     async with _JUDGING.hold(run_id):
         sealed = await _sealed(run_id)
         if sealed.run_class == "formal":

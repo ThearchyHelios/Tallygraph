@@ -1,4 +1,4 @@
-import { useId, useState, type ReactNode } from 'react'
+import { useEffect, useId, useState, type ReactNode } from 'react'
 import { ChevronDown, Download, Shield, ShieldAlert, ShieldCheck } from 'lucide-react'
 import clsx from 'clsx'
 import { api } from '../../api/client'
@@ -247,8 +247,11 @@ function readVerify(id: string): VerifyResult | null {
   }
 }
 
-function writeVerify(id: string, v: VerifyResult) {
+export function writeVerify(id: string, v: VerifyResult) {
   try { sessionStorage.setItem(VERIFY_KEY(id), JSON.stringify(v)) } catch { /* 存不下就只在这一屏有效 */ }
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('agentlab:verify-updated', { detail: { runId: id, verify: v } }))
+  }
 }
 
 /**
@@ -265,6 +268,18 @@ export function ProvenanceBar({ run, eventCount, phase }: { run: Run; eventCount
   const [exporting, setExporting] = useState(false)
   const blockedId = useId()
   const sealed = !!run.manifest_hash
+
+  useEffect(() => {
+    const onSync = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ runId?: string; verify?: VerifyResult }>).detail
+      if (detail?.runId === run.id && detail.verify) {
+        setVerify(detail.verify)
+        setFresh(true)
+      }
+    }
+    window.addEventListener('agentlab:verify-updated', onSync)
+    return () => window.removeEventListener('agentlab:verify-updated', onSync)
+  }, [run.id])
 
   const doVerify = async () => {
     setVerifying(true)
@@ -387,7 +402,7 @@ export function ProvenanceBar({ run, eventCount, phase }: { run: Run; eventCount
 }
 
 /** 存成文件：同 EvidencePane 的下载写法（对象 URL 交给一个临时的链接点一下，稍后回收） */
-function saveFile(name: string, blob: Blob) {
+export function saveFile(name: string, blob: Blob) {
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url

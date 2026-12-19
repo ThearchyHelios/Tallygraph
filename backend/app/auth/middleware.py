@@ -208,8 +208,8 @@ class AuthMiddleware:
             return
         path = scope.get("path") or ""
         method = str(scope.get("method", "GET")).upper()
-        if not path.startswith("/api/"):
-            # 页面、FastAPI 自带的接口说明都不对密钥开放
+        if not path.startswith("/api/") and not (method == "GET" and path == "/.well-known/agent.json"):
+            # 页面、FastAPI 自带的接口说明都不对密钥开放（A2A 标准发现端点 /.well-known/agent.json 例外）
             await _reply(send, 403, keys.ROUTE_FORBIDDEN_TEXT, keys.KEY_ROUTE_FORBIDDEN)
             return
         client = scope.get("client")

@@ -41,6 +41,8 @@ import { capabilities, endpoints, notify } from './capabilities'
 import { blueprints, files, personal, templates } from './blueprints'
 // 问数据的一轮在服务端跑（编排完善第 1 波）：发起、看、停，实时流在 chatTurns.ts 的 streamChatTurn
 import { chatTurns } from './chatTurns'
+import { harness } from './harness'
+import { jobs } from './jobs'
 import { ontology } from './ontology'
 import { semanticMetrics } from './semanticMetrics'
 
@@ -441,6 +443,11 @@ export const api = {
     /** 用户同意后才调：preview_sha256 与服务端重算的不一致时回 409 ai_preview_stale */
     draftAi: (id: string, previewSha256: string) =>
       post<Staging>(`/datasources/imports/${encodeURIComponent(id)}/draft-ai`, { consent: true, preview_sha256: previewSha256 }),
+    draftAiBackground: (id: string, previewSha256: string) =>
+      post<import('./jobs').PlatformJob>(
+        `/datasources/imports/${encodeURIComponent(id)}/draft-ai?background=true`,
+        { consent: true, preview_sha256: previewSha256 },
+      ),
     trial: (id: string, body: { context_inputs?: Record<string, { start: string; end: string }>; signed_by?: string | null } = {}) =>
       post<Staging>(`/datasources/imports/${encodeURIComponent(id)}/trial`, body),
     commit: (id: string, body: {
@@ -836,6 +843,8 @@ export const api = {
       get<KbDocument[]>(`/kb/documents${collection ? `?collection=${collection}` : ''}`),
     ingest: (body: { collection?: string; title?: string; content: string; source?: string }) =>
       post<KbDocument>('/kb/documents', body),
+    ingestBackground: (body: { collection?: string; title?: string; content: string; source?: string }) =>
+      post<KbDocument>('/kb/documents?background=true', body),
     /**
      * 上传一份文档。给了 onProgress 就报真实的字节进度（XHR）；字节发完以后是后端
      * 在解析、切块，那段没有进度，调用方写「处理中」，不要把条拉满冒充完成
@@ -947,6 +956,8 @@ export const api = {
      */
     judge: (runId: string, body: { units: string[]; report?: string }) =>
       post<EvidenceJudgeResult>(`/runs/${encodeURIComponent(runId)}/evidence/judge`, body),
+    judgeBackground: (runId: string, body: { units: string[]; report?: string }) =>
+      post<import('./jobs').PlatformJob>(`/runs/${encodeURIComponent(runId)}/evidence/judge?background=true`, body),
     /**
      * 推断的来源（期 4）：上传表格的一个单元格来自原表的哪一格、这次查询查的是哪一版数据、相关核对。按需算，
      * 推断不出来不是错误（200，结论在 status、reason、alert 里）。只在片段接口的查询步骤带 provenance: true 时请求；
@@ -1055,6 +1066,8 @@ export const api = {
   identity,
   // 访问密钥与服务账号（下一轮第 2 波）
   accessKeys,
+  harness,
+  jobs,
   // 口径账本：答案里每个数的口径标签、按口径正式出具、口径对账、可沉淀的问题（typesLedger.ts 是接口约定）
   caliberLedger,
   capabilities,

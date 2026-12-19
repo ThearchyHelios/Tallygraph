@@ -12,7 +12,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -1949,22 +1950,57 @@ def _repair_request(
     )
 
 
-@router.post("/generate-stream")
-async def generate_stream(payload: GenerateIn):
-    """流式版生成：SSE 逐操作推送，前端边收边把节点摆上画布。
-
-    生成过程整个在 answer_ops 里（评测直接迭代它，和问数据页走同一条路），这里只包一层 SSE。开流前的拒绝（模型没配好、
-    对话读不了、限定的数据源都不在）发生在 answer_ops 交出第一条操作之前：先取第一条，拒绝照旧是 HTTP 错误，不进流。
-    """
+@router.post("/generate-stream", response_model=None)
+async def generate_stream(
+    payload: GenerateIn,
+    background: bool = Query(default=False, description="后台解耦执行生成并立即返回 202 任务单"),
+):
+    """流式版生成：SSE 逐操作推送，前端边收边把节点摆上画布；传 background=true 时后台解耦运行并可通过 /api/jobs 恢复。"""
     from fastapi.responses import StreamingResponse
+
+    if background:
+        from app.api import deps
+        from app.core.bg_jobs import PlatformJobContext, platform_jobs
+
+        owner = deps.current_principal().username or None
+
+        async def _run_gen(ctx: PlatformJobContext) -> dict[str, Any]:
+            ctx.progress("正在后台生成画布工作流结构与节点配置…", progress_pct=20)
+            final_op: dict[str, Any] | None = None
+            ops_count = 0
+            async for op in answer_ops(payload):
+                ctx.check_cancelled()
+                ops_count += 1
+                ctx.emit("op", op)
+                if op.get("op") in ("final", "reply", "ask", "error"):
+                    final_op = op
+                elif ops_count % 4 == 0:
+                    ctx.progress(f"已生成 {ops_count} 步画布操作…", progress_pct=min(90, 20 + ops_count * 3))
+            if final_op and final_op.get("op") == "error":
+                raise RuntimeError(str(final_op.get("message") or "画布助手生成失败"))
+            return {**(final_op or {}), "ops_count": ops_count, "_phase": "画布助手生成已完成"}
+
+        job = platform_jobs.submit(
+            kind="copilot_generate",
+            title=f"画布助手生成 · {(payload.instruction or '')[:26]}",
+            worker=_run_gen,
+            owner=owner,
+            href="/studio",
+            initial_phase="已提交画布助手后台生成队列…",
+            meta={"conversation_id": payload.conversation_id},
+        )
+        return JSONResponse(status_code=202, content=job)
 
     ops = answer_ops(payload)
     first = await ops.__anext__()
 
     async def event_stream():
-        yield _sse(first)
-        async for op in ops:
-            yield _sse(op)
+        try:
+            yield _sse(first)
+            async for op in ops:
+                yield _sse(op)
+        except (asyncio.CancelledError, GeneratorExit):
+            return
 
     return StreamingResponse(
         event_stream(),
@@ -2918,18 +2954,43 @@ def _node_changes(changes: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
-@router.post("/upgrade-evidence")
-async def upgrade_evidence(payload: UpgradeIn, session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
+@router.post("/upgrade-evidence", response_model=None)
+async def upgrade_evidence(
+    payload: UpgradeIn,
+    background: bool = Query(default=False, description="后台解耦执行可追溯结构升级并返回 202 任务单"),
+    session: AsyncSession = Depends(get_session),
+) -> Any:
     """一键升级为可追溯结构（证据五期）：返回升级后的整张图和逐项变更——只是预览，不改库、不保存。
 
-    返回 {graph, changes, ops, notes, issues, applied, rejected, assist, ok}：changes / notes / rejected 的形状见
-    engine/upgrade.upgrade_for_evidence；issues 是升级后的图按 level 重跑 validate 和门禁的结果（和发布同一套口径）；
-    assist 只在请求带 assist: true 时有：{ok, summary, questions, warnings, looks}，warnings 是保留没改的沙箱代码，
-    looks 是这一次的查看记录（系统按取数节点的 SQL 代为查看的那一条在前）。
+    传 background=true（推荐配合 assist=true）时在后台执行升级与助手辅助改写，断连不丢失预览草稿。
     """
     from app.engine.autofix import diff_changes
     from app.engine.governance import publish_issues
     from app.engine.upgrade import upgrade_for_evidence
+
+    if background:
+        from app.api import deps
+        from app.core.bg_jobs import PlatformJobContext, platform_jobs
+        from app.db.base import SessionLocal
+
+        owner = deps.current_principal().username or None
+
+        async def _run_upgrade(ctx: PlatformJobContext) -> dict[str, Any]:
+            ctx.progress("正在升级工作流为可追溯结构并运行口径检查…", progress_pct=30)
+            async with SessionLocal() as bg_session:
+                res = await upgrade_evidence(payload, background=False, session=bg_session)
+            return {**(res if isinstance(res, dict) else {"result": res}), "_phase": "可追溯结构升级预览已完成"}
+
+        job = platform_jobs.submit(
+            kind="copilot_upgrade_evidence",
+            title="工作流可追溯证据升级",
+            worker=_run_upgrade,
+            owner=owner,
+            href="/studio",
+            initial_phase="已提交后台证据结构升级任务…",
+            meta={"assist": bool(payload.assist), "level": payload.level},
+        )
+        return JSONResponse(status_code=202, content=job)
 
     try:
         GraphSpec.model_validate(payload.graph)
@@ -3078,8 +3139,12 @@ async def _require_app_manage(session: AsyncSession, app: Any) -> None:
         raise HTTPException(403, "需要这个应用的「管理」权限")
 
 
-@router.post("/app-stream")
-async def app_stream(payload: AppStreamIn, session: AsyncSession = Depends(get_session)):
+@router.post("/app-stream", response_model=None)
+async def app_stream(
+    payload: AppStreamIn,
+    background: bool = Query(default=False, description="后台解耦执行应用润色并立即返回 202 任务单"),
+    session: AsyncSession = Depends(get_session),
+):
     """应用润色：SSE 推送，形状同 /generate-stream。
 
     事件：model；系统代为查看钉住版本的 look（by=system）；模型的 plan、应用操作（app_add / app_update / app_remove /
@@ -3129,6 +3194,62 @@ async def app_stream(payload: AppStreamIn, session: AsyncSession = Depends(get_s
     checker = AppChecker(applier, bindings=bindings, scope=(row.scope if row is not None else None) or "shared")
     started = time.monotonic()
     gen = Generation(model, system=system, applier=applier, checker=checker, looks=looks, started=started)
+
+    if background:
+        from app.api import deps
+        from app.core.bg_jobs import PlatformJobContext, platform_jobs
+
+        owner = deps.current_principal().username or None
+        app_id_val = row.id if row is not None else payload.app_id
+
+        async def _run_app_polish(ctx: PlatformJobContext) -> dict[str, Any]:
+            ctx.emit("op", {"op": "model", "model": model_id})
+            ctx.progress("正在查看绑定工作流版本并起草应用布局润色…", progress_pct=25)
+            first = human
+            targets = [{"kind": "workflow_version", "source": str(p.get("workflow_id")), "name": f"v{p.get('version')}"}
+                       for p in pins]
+            if targets:
+                looked = await looks.look({"op": "look", "need": APP_SYSTEM_LOOK_NEED, "targets": targets}, by="system")
+                if looked.record is not None:
+                    ctx.emit("op", looked.record)
+                first = f"{human}\n\n{looked.text}"
+            async for op in gen.draft(first):
+                ctx.check_cancelled()
+                ctx.emit("op", op)
+            if applier.replied is not None:
+                ctx.emit("op", applier.replied)
+                return {**applier.replied, "_phase": "应用助手已回复"}
+            if gen.asked is not None and not applier.effective:
+                return {"op": "ask", "_phase": "应用助手等待进一步确认"}
+            if gen.asked is None and gen.done is None and not applier.effective:
+                raise gen.empty(hint="应用草稿未修改。可以重试，或把要求描述得更具体")
+            ctx.progress("正在自动复查与修复应用草稿布局问题…", progress_pct=78)
+            async for op in gen.repair():
+                ctx.check_cancelled()
+                ctx.emit("op", op)
+            remaining = await checker.issues()
+            ctx.emit("op", {"op": "check", "status": "failed" if remaining else "passed", "repaired": gen.repaired,
+                            **({"issues": remaining} if remaining else {})})
+            final_op = {
+                "op": "final",
+                "spec": applier.spec,
+                "issues": [*applier.refusals(), *await checker.lint()],
+                "explanation": applier.explanation,
+            }
+            ctx.emit("op", final_op)
+            return {**final_op, "_phase": "应用界面润色已完成"}
+
+        job = platform_jobs.submit(
+            kind="copilot_app_polish",
+            title=f"应用助手润色 · {(row.name if row else (payload.instruction or '草稿'))[:24]}",
+            worker=_run_app_polish,
+            owner=owner,
+            dedupe_key=f"copilot_app_polish:{app_id_val}" if app_id_val else None,
+            href=f"/apps/{app_id_val}/edit" if app_id_val else "/apps",
+            initial_phase="已提交应用助手后台润色队列…",
+            meta={"app_id": app_id_val},
+        )
+        return JSONResponse(status_code=202, content=job)
 
     async def event_stream():
         yield _sse({"op": "model", "model": model_id})

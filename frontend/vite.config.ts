@@ -20,7 +20,7 @@ export default defineConfig({
   plugins: [react(), tailwindcss()],
   resolve: {
     alias: {
-      '@agentlab/sdk': resolve(__dirname, '../packages/sdk-ts/src/index.ts'),
+      '@agentlab/sdk': resolve(import.meta.dirname, '../packages/sdk-ts/src/index.ts'),
     },
   },
   ...(CACHE_DIR ? { cacheDir: CACHE_DIR } : {}),
@@ -28,6 +28,15 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks(id) {
+          if (
+            id.includes('node_modules/react/')
+            || id.includes('node_modules/react-dom/')
+            || id.includes('node_modules/react-router')
+            || id.includes('node_modules/scheduler/')
+            || id.includes('node_modules/zustand/')
+          ) {
+            return 'vendor-react'
+          }
           if (id.includes('node_modules/@xyflow/') || id.includes('node_modules/d3-')) return 'xyflow'
           if (id.includes('node_modules/lucide-react/')) return 'icons'
         },
@@ -41,8 +50,8 @@ export default defineConfig({
     // 缓存放到项目外面（/tmp 下）时要放行它：默认只放行项目目录
     fs: {
       allow: CACHE_DIR
-        ? [searchForWorkspaceRoot(process.cwd()), resolve(__dirname, '../packages'), CACHE_DIR]
-        : [searchForWorkspaceRoot(process.cwd()), resolve(__dirname, '../packages')],
+        ? [searchForWorkspaceRoot(process.cwd()), resolve(import.meta.dirname, '../packages'), CACHE_DIR]
+        : [searchForWorkspaceRoot(process.cwd()), resolve(import.meta.dirname, '../packages')],
     },
     proxy: {
       // 前端开发服务器代理到后端，省掉跨域配置

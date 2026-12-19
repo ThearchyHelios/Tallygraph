@@ -22,7 +22,7 @@ import logging
 import re
 from typing import Any
 
-from fastapi import APIRouter, Depends, File, Form, Header, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Header, Query, Request, UploadFile
 from fastapi.responses import JSONResponse, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -334,16 +334,64 @@ async def draft_ai_preview(staging_id: str, session: AsyncSession = Depends(get_
         raise _refused(e) from e
 
 
-@router.post("/imports/{staging_id}/draft-ai")
-async def draft_ai(staging_id: str, request: Request, x_actor: str | None = Header(default=None),
-                   session: AsyncSession = Depends(get_session)) -> Any:
+@router.post("/imports/{staging_id}/draft-ai", response_model=None)
+async def draft_ai(
+    staging_id: str,
+    request: Request,
+    background: bool = Query(default=False, description="后台解耦执行 AI 配方起草并立即返回 202 任务单"),
+    x_actor: str | None = Header(default=None),
+    session: AsyncSession = Depends(get_session),
+) -> Any:
     body = await _body(request)
     sha = body.get("preview_sha256")
+    consent = body.get("consent") is True
+    signed_by = _signed(body, x_actor)
     staging = await _open_staging(session, staging_id)
+    if background:
+        from app.core.bg_jobs import PlatformJobContext, platform_jobs
+        from app.db.base import SessionLocal
+
+        owner = current_principal().username or signed_by
+        title_hint = (getattr(staging, "source_name", None) or getattr(staging, "filename", None) or staging_id[:8])
+
+        async def _run_ai_draft(ctx: PlatformJobContext) -> dict[str, Any]:
+            ctx.progress("正在调用模型起草多轮表格清洗与字段映射配方…", progress_pct=25)
+            async with SessionLocal() as bg_session:
+                bg_staging = await _open_staging(bg_session, staging_id)
+                ctx.check_cancelled()
+                try:
+                    updated = await recipe_imports.run_ai_draft(
+                        bg_session,
+                        bg_staging,
+                        consent=consent,
+                        preview_sha256=sha if isinstance(sha, str) else None,
+                        signed_by=signed_by,
+                    )
+                except _REFUSALS as exc:
+                    raise RuntimeError(getattr(exc, "message", str(exc))) from exc
+                ctx.check_cancelled()
+                out = await _out_of(bg_session, updated)
+            return {
+                **(out if isinstance(out, dict) else {"staging": out}),
+                "_phase": "表格导入配方 AI 起草已完成",
+            }
+
+        job = platform_jobs.submit(
+            kind="table_draft_ai",
+            title=f"表格配方 AI 起草 · {title_hint}",
+            worker=_run_ai_draft,
+            owner=owner,
+            dedupe_key=f"table_draft_ai:{staging_id}",
+            href="/data/tables",
+            initial_phase="已提交后台 AI 配方起草任务…",
+            meta={"staging_id": staging_id},
+        )
+        return JSONResponse(status_code=202, content=job)
+
     try:
         staging = await recipe_imports.run_ai_draft(
-            session, staging, consent=body.get("consent") is True,
-            preview_sha256=sha if isinstance(sha, str) else None, signed_by=_signed(body, x_actor))
+            session, staging, consent=consent,
+            preview_sha256=sha if isinstance(sha, str) else None, signed_by=signed_by)
     except _REFUSALS as e:
         raise _refused(e) from e
     return await _out_of(session, staging)

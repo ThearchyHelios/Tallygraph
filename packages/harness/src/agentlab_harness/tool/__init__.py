@@ -29,6 +29,7 @@ from agentlab_harness.diagnostics import (
 )
 from agentlab_harness.permission import (
     PermissionBroker,
+    PermissionDeniedError,
     classify_sql_effect,
     permission_broker,
 )
@@ -56,6 +57,9 @@ class HarnessToolContext:
     analysis_scope: Any = None
     bus: HarnessBus = field(default_factory=lambda: harness_bus)
     permissions: PermissionBroker = field(default_factory=lambda: permission_broker)
+    extra_tools: Any = None
+    hooks: Any = None
+    cancel_event: asyncio.Event | None = None
     solidified_workflows: list[dict[str, Any]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
@@ -102,6 +106,15 @@ class HarnessToolContext:
         ]
         nxt = (max(existing) + 1) if existing else 1
         return f"M{nxt}"
+
+    def next_tool_alias(self) -> str:
+        existing = [
+            int(k[1:])
+            for k in self.evidence_catalog
+            if k.startswith("T") and k[1:].isdigit()
+        ]
+        nxt = (max(existing) + 1) if existing else 1
+        return f"T{nxt}"
 
 
 # ---------------------------------------------------------------------------
@@ -204,12 +217,54 @@ class OntologyDiscoverArgs(BaseModel):
 class OntologyReviewArgs(BaseModel):
     subject_kind: Literal["entity", "metric"] = Field(description="审阅主体：entity（标准业务实体）或 metric（语义指标）")
     subject_key: str = Field(description="标准实体标识 key 或 ID，或语义指标 key 或 ID")
-    target_kind: Literal["binding", "caliber_param", "relation", "event_binding", "link"] = Field(
-        description="子项类型：实体支持 binding / caliber_param / relation / event_binding；指标填 link"
+    target_kind: Literal["binding", "caliber_param", "relation", "event_binding", "action_binding", "constraint_rule", "link"] = Field(
+        description="子项类型：实体支持 binding / caliber_param / relation / event_binding / action_binding / constraint_rule；指标填 link"
     )
     item_id: str = Field(description="待审阅子项 ID")
     status: Literal["confirmed", "verified", "rejected"] = Field(description="审阅决定：confirmed（确认生效）或 rejected（驳回）")
     reason: str = Field(default="", description="审阅备注或驳回依据")
+
+
+class DecisionMethodsArgs(BaseModel):
+    domain: str | None = Field(default=None, description="可选：按决策域（decision_domain）过滤")
+
+
+class DecisionEvaluateArgs(BaseModel):
+    decision_domain: str = Field(default="", description="决策域，如 manufacturing.order_acceptance 或 inventory.slow_moving_disposal")
+    method_id: str | None = Field(default=None, description="可选：指定求解方法 ID（含或不含 @版本号）")
+    autonomy_level: Literal["L1", "L2", "L3", "L4"] | None = Field(default=None, description="可选：指定自动化等级")
+    trigger_event: str = Field(default="", description="触发本次决策的业务事件说明")
+    facts: dict[str, Any] = Field(default_factory=dict, description="客观业务事实快照键值对（严禁编造）")
+    policy_overrides: dict[str, Any] = Field(default_factory=dict, description="可选：策略红线覆盖参数")
+    assumptions_override: dict[str, Any] = Field(default_factory=dict, description="可选：业务假设参数覆盖")
+    hard_constraints: list[str] = Field(default_factory=list, description="可选：硬约束表达式列表")
+    simulation_config: dict[str, Any] = Field(default_factory=dict, description="可选：有界模拟配置")
+    shadow: bool = Field(default=False, description="是否启用影子演练模式")
+
+
+class DecisionSimulateArgs(BaseModel):
+    decision_id: str = Field(description="已评估的决策 ID（dec_...）")
+    assumptions_override: dict[str, Any] = Field(default_factory=dict, description="假设滑块覆盖参数")
+    policy_overrides: dict[str, Any] = Field(default_factory=dict, description="策略阈值覆盖参数")
+    hard_constraints: list[str] | None = Field(default=None, description="可选：硬约束列表覆盖")
+    facts_override: dict[str, Any] = Field(default_factory=dict, description="可选：反事实事实覆盖")
+
+
+class DecisionExecuteArgs(BaseModel):
+    decision_id: str = Field(description="已评估的决策 ID（dec_...）")
+    option_id: str | None = Field(default=None, description="选定执行的方案 ID；留空取推荐方案")
+    shadow: bool = Field(default=True, description="是否以影子模式演练（默认 true；正式执行需权限审批）")
+    environment: Literal["simulated", "test", "prod"] = Field(default="simulated", description="执行环境")
+    override_reason_code: str | None = Field(default=None, description="改选非推荐方案时的结构化原因枚举")
+    override_note: str = Field(default="", description="改选或执行备注")
+
+
+class DecisionReplayArgs(BaseModel):
+    method_id: str | None = Field(default=None, description="历史源求解方法 ID")
+    decision_domain: str | None = Field(default=None, description="按决策域过滤")
+    policy_overrides: dict[str, Any] = Field(default_factory=dict, description="候选新策略阈值覆盖")
+    hard_constraints_override: list[str] | None = Field(default=None, description="候选新硬约束表达式")
+    limit: int = Field(default=100, ge=1, le=500, description="最大复算样本数")
 
 
 class AttributionInvestigateArgs(BaseModel):
@@ -245,7 +300,33 @@ def _format_markdown_preview(columns: list[str], rows: list[list[Any]], *, max_r
     return out
 
 
-async def _find_datasource(db_session: Any, name_or_id: str) -> Any:
+def _tool_access() -> tuple[str | None, bool, Any]:
+    """返回 `(owner, is_restricted, principal)`；独立无主平台依赖时回退为非受限本地模式。"""
+    try:
+        from app.api import deps
+    except ImportError:
+        return None, False, None
+    p = deps.current_principal()
+    owner = p.username or getattr(p, "user_id", None) or None
+    return owner, bool(deps.restricted()), p
+
+
+async def _allowed_tool_source_ids(db: Any) -> set[str] | None:
+    """受限账号或访问密钥返回已授权数据源 ID 集合；未受限返回 None。"""
+    _, is_restr, principal = _tool_access()
+    if not is_restr or principal is None:
+        return None
+    from app.data.semantic_metrics import authorized_metric_source_ids
+
+    return await authorized_metric_source_ids(db, principal)
+
+
+async def _find_datasource(
+    db_session: Any,
+    name_or_id: str,
+    *,
+    allowed_source_ids: set[str] | None = None,
+) -> Any:
     from app.db.models import DataSource
 
     ds = (
@@ -253,14 +334,32 @@ async def _find_datasource(db_session: Any, name_or_id: str) -> Any:
             select(DataSource).where((DataSource.name == name_or_id) | (DataSource.id == name_or_id))
         )
     ).scalar_one_or_none()
+    if ds is not None and allowed_source_ids is not None:
+        if not ds.enabled or ds.id not in allowed_source_ids:
+            raise PermissionDeniedError(
+                "datasource_read",
+                "datasource_access",
+                f"当前访问密钥或账号没有访问数据源 `{ds.name}` 的权限",
+            )
     if ds is None:
-        available = [
-            r.name
-            for r in (await db_session.execute(select(DataSource).order_by(DataSource.name))).scalars()
-        ]
+        q = select(DataSource).order_by(DataSource.name)
+        if allowed_source_ids is not None:
+            if not allowed_source_ids:
+                available: list[str] = []
+            else:
+                available = [
+                    r.name
+                    for r in (
+                        await db_session.execute(
+                            q.where(DataSource.enabled.is_(True), DataSource.id.in_(sorted(allowed_source_ids)))
+                        )
+                    ).scalars()
+                ]
+        else:
+            available = [r.name for r in (await db_session.execute(q)).scalars()]
         raise ValueError(
             f"数据源 `{name_or_id}` 不存在。"
-            + (f"当前可用数据源：{', '.join(available)}" if available else "当前尚未接入任何数据源。")
+            + (f"当前可用数据源：{', '.join(available)}" if available else "当前尚未接入任何可用数据源。")
         )
     return ds
 
@@ -301,8 +400,10 @@ async def execute_and_record_query(
     )
 
     # 阶段 1：短事务读取数据源元数据与目录版本号标量，立即归还应用库连接（严禁跨外部大库查询或跨 put_json 嵌套占池）
+    _, is_restr, _ = _tool_access()
     async with SessionLocal() as db:
-        ds = await _find_datasource(db, datasource_name)
+        allowed_sids = await _allowed_tool_source_ids(db)
+        ds = await _find_datasource(db, datasource_name, allowed_source_ids=allowed_sids)
         is_ro = bool(ds.readonly or ctx.mode == "governed" or effect == "read")
         guard_check(sql, readonly=is_ro, source_name=ds.name, dialect=ds.kind)
         ver_rows = (
@@ -316,8 +417,9 @@ async def execute_and_record_query(
             from app.data.introspect import introspect as introspect_datasource
 
             raw_schema = await introspect_datasource(ds)
-            ds.schema_cache = raw_schema
-            await db.commit()
+            if not is_restr:
+                ds.schema_cache = raw_schema
+                await db.commit()
         db.expunge(ds)
 
     # 阶段 2：无应用库连接占用下执行外部数仓查询、血缘脱敏与 SHA-256 快照落盘
@@ -690,6 +792,9 @@ async def solidify_session_to_workflow(
                 }
             )
 
+    if not query_node_ids:
+        raise ValueError("当前会话仅包含无数值度量列的明细查询且未指定引用该节点的报告模板，无法固化为受控口径卡工作流")
+
     caliber_node_id = "caliber_card"
     nodes.append(
         {
@@ -860,9 +965,15 @@ async def build_harness_tools(ctx: HarnessToolContext) -> list[BaseTool]:
 
     async def _datasource_list() -> str:
         async with SessionLocal() as db:
-            sources = list((await db.execute(select(DataSource).order_by(DataSource.name))).scalars())
+            allowed_sids = await _allowed_tool_source_ids(db)
+            stmt = select(DataSource).order_by(DataSource.name)
+            if allowed_sids is not None:
+                if not allowed_sids:
+                    return "当前账号或访问密钥暂无可用数据源。"
+                stmt = stmt.where(DataSource.enabled.is_(True), DataSource.id.in_(sorted(allowed_sids)))
+            sources = list((await db.execute(stmt)).scalars())
             if not sources:
-                return "当前尚未配置任何数据源。"
+                return "当前尚未配置任何可用数据源。"
             lines = ["# 已接入数据源清单"]
             for ds in sources:
                 tables = ((ds.schema_cache or {}).get("tables") or {}) if isinstance(ds.schema_cache, dict) else {}
@@ -877,15 +988,18 @@ async def build_harness_tools(ctx: HarnessToolContext) -> list[BaseTool]:
             return "\n".join(lines)
 
     async def _datasource_schema(datasource: str, tables: list[str] | None = None) -> str:
+        _, is_restr, _ = _tool_access()
         async with SessionLocal() as db:
-            ds = await _find_datasource(db, datasource)
+            allowed_sids = await _allowed_tool_source_ids(db)
+            ds = await _find_datasource(db, datasource, allowed_source_ids=allowed_sids)
             schema_tables = ((ds.schema_cache or {}).get("tables") or {}) if isinstance(ds.schema_cache, dict) else {}
             if not schema_tables:
                 from app.data.introspect import introspect as introspect_datasource
 
                 schema_data = await introspect_datasource(ds)
-                ds.schema_cache = schema_data
-                await db.commit()
+                if not is_restr:
+                    ds.schema_cache = schema_data
+                    await db.commit()
                 schema_tables = (schema_data or {}).get("tables") or {}
 
             # 大库（>200 张表）初始探查截断保护：若点名查看的表不在前 200 张缓存内，按需实时反射并并入 schema_cache
@@ -903,11 +1017,12 @@ async def build_harness_tools(ctx: HarnessToolContext) -> list[BaseTool]:
                             )
                         new_tables = (reflected or {}).get("tables") or {}
                         if new_tables:
-                            merged_cache = dict(ds.schema_cache or {})
                             merged_tables = {**schema_tables, **new_tables}
-                            merged_cache["tables"] = merged_tables
-                            ds.schema_cache = merged_cache
-                            await db.commit()
+                            if not is_restr:
+                                merged_cache = dict(ds.schema_cache or {})
+                                merged_cache["tables"] = merged_tables
+                                ds.schema_cache = merged_cache
+                                await db.commit()
                             schema_tables = merged_tables
                     except Exception:  # noqa: BLE001
                         pass
@@ -965,16 +1080,19 @@ async def build_harness_tools(ctx: HarnessToolContext) -> list[BaseTool]:
 
     async def _catalog_inspect(datasource: str, table: str | None = None) -> str:
         async with SessionLocal() as db:
-            ds = await _find_datasource(db, datasource)
+            allowed_sids = await _allowed_tool_source_ids(db)
+            ds = await _find_datasource(db, datasource, allowed_source_ids=allowed_sids)
             cat_map = await data_catalog.read_catalog(db, ds.id)
+            masks = {m.lower() for m in get_masked_columns(ds.options)}
             if not cat_map:
                 return f"数据源 `{ds.name}` 尚未建立数据目录条目。可用 `catalog_propose_fact` 补充关键粒度、业务日期与有效记录条件。"
             if table:
                 entry = cat_map.get(table)
                 if entry is None:
                     return f"表 `{table}` 暂无数据目录记录。已有目录的表：{', '.join(cat_map.keys())}"
-                rendered = data_catalog.render_table_notes(entry.notes)
-                return f"# `{ds.name}.{table}` 数据目录（v{entry.version}）\n\n{rendered or json.dumps(entry.notes, ensure_ascii=False, indent=2)}"
+                clean_notes = data_catalog.scrub_masked_columns(entry.notes, masks) if masks else entry.notes
+                rendered = data_catalog.render_table_notes(clean_notes)
+                return f"# `{ds.name}.{table}` 数据目录（v{entry.version}）\n\n{rendered or json.dumps(clean_notes, ensure_ascii=False, indent=2)}"
             lines = [f"# `{ds.name}` 数据目录总览（共 {len(cat_map)} 张表）"]
             for t_name, entry in sorted(cat_map.items()):
                 counts = data_catalog.status_counts(entry.notes)
@@ -983,7 +1101,8 @@ async def build_harness_tools(ctx: HarnessToolContext) -> list[BaseTool]:
 
     async def _catalog_check_sql(datasource: str, sql: str) -> str:
         async with SessionLocal() as db:
-            ds = await _find_datasource(db, datasource)
+            allowed_sids = await _allowed_tool_source_ids(db)
+            ds = await _find_datasource(db, datasource, allowed_source_ids=allowed_sids)
             rep = await diagnose_sql(
                 db,
                 alias="DRAFT",
@@ -1015,6 +1134,9 @@ async def build_harness_tools(ctx: HarnessToolContext) -> list[BaseTool]:
         confirm: bool = False,
         reason: str = "",
     ) -> str:
+        _, is_restr, _ = _tool_access()
+        if is_restr:
+            raise PermissionDeniedError("catalog_propose", "catalog_propose_fact", "受限账号或访问密钥无权写入数据目录")
         perm_cat = "catalog_confirm" if confirm else "catalog_propose"
         await ctx.permissions.check_or_ask(
             session_id=ctx.session_id,
@@ -1105,15 +1227,52 @@ async def build_harness_tools(ctx: HarnessToolContext) -> list[BaseTool]:
             )
 
     async def _catalog_entities() -> str:
+        from app.data.entities import entity_to_dict
+
+        _, is_restr, _ = _tool_access()
         async with SessionLocal() as db:
-            entities = await list_entities(db)
+            allowed_sids = await _allowed_tool_source_ids(db)
+            raw_entities = await list_entities(db)
+            entities = [entity_to_dict(e) if not isinstance(e, dict) else dict(e) for e in raw_entities]
+            if is_restr and allowed_sids is not None:
+                filtered: list[dict[str, Any]] = []
+                for e in entities:
+                    bindings = [
+                        b
+                        for b in (e.get("bindings") or [])
+                        if isinstance(b, dict) and b.get("source_id") in allowed_sids
+                    ]
+                    if not bindings:
+                        continue
+                    e_copy = dict(e)
+                    e_copy["bindings"] = bindings
+                    e_copy["relations"] = [
+                        r
+                        for r in (e.get("relations") or [])
+                        if isinstance(r, dict)
+                        and r.get("status") == "confirmed"
+                        and (not r.get("join_source_id") or r.get("join_source_id") in allowed_sids)
+                    ]
+                    e_copy["event_bindings"] = [
+                        ev
+                        for ev in (e.get("event_bindings") or [])
+                        if isinstance(ev, dict)
+                        and ev.get("status") == "confirmed"
+                        and ev.get("source_id") in allowed_sids
+                    ]
+                    filtered.append(e_copy)
+                entities = filtered
         if not entities:
-            return "当前尚未定义标准业务实体映射。"
+            return "当前尚未定义可用的标准业务实体映射。"
         return "# 标准业务实体桥\n" + json.dumps(entities[:30], ensure_ascii=False, indent=2)
 
     async def _caliber_list() -> str:
+        _, is_restr, principal = _tool_access()
         async with SessionLocal() as db:
+            allowed_sids = await _allowed_tool_source_ids(db)
             metrics = await list_metrics(db)
+            if allowed_sids is not None:
+                metrics = [m for m in metrics if m.source_id in allowed_sids]
             wfs = list(
                 (
                     await db.execute(
@@ -1121,16 +1280,30 @@ async def build_harness_tools(ctx: HarnessToolContext) -> list[BaseTool]:
                     )
                 ).scalars()
             )
+            if is_restr and principal is not None:
+                from app.api import deps
+
+                visible_wfs = []
+                for wf in wfs:
+                    if await deps.can_read_workflow(principal, wf.id):
+                        visible_wfs.append(wf)
+                wfs = visible_wfs
             lines = ["# 受管语义指标与已发布口径卡"]
             if metrics:
                 lines.append("\n## 语义指标（可直接调 `caliber_query`）")
                 for m in metrics:
                     d = metric_to_dict(m)
                     dims = ", ".join(str(x.get("key")) for x in (d.get("dimensions") or []) if isinstance(x, dict))
-                    lines.append(
-                        f"- **`{m.key}`**（{m.name}，表 `{m.table_name}`，公式 `{m.sql_expression}`）"
-                        + (f" · 可分组维度：{dims}" if dims else "")
-                    )
+                    if is_restr:
+                        lines.append(
+                            f"- **`{m.key}`**（{m.name}）"
+                            + (f" · 可分组维度：{dims}" if dims else "")
+                        )
+                    else:
+                        lines.append(
+                            f"- **`{m.key}`**（{m.name}，表 `{m.table_name}`，公式 `{m.sql_expression}`）"
+                            + (f" · 可分组维度：{dims}" if dims else "")
+                        )
             else:
                 lines.append("- （暂无语义指标卡片）")
 
@@ -1158,11 +1331,15 @@ async def build_harness_tools(ctx: HarnessToolContext) -> list[BaseTool]:
         filters: dict[str, Any] | None = None,
         limit: int = 200,
     ) -> str:
+        _, is_restr, _ = _tool_access()
         async with SessionLocal() as db:
+            allowed_sids = await _allowed_tool_source_ids(db)
             m = await get_metric(db, metric_key)
+            if allowed_sids is not None and m.source_id not in allowed_sids:
+                raise PermissionDeniedError("datasource_read", "caliber_query", f"当前访问密钥或账号没有查询口径 `{metric_key}` 的权限")
             ds = await db.get(DataSource, m.source_id)
-            if ds is None:
-                raise ValueError(f"语义指标 `{metric_key}` 关联的数据源 `{m.source_id}` 不存在")
+            if ds is None or (allowed_sids is not None and not ds.enabled):
+                raise ValueError(f"语义指标 `{metric_key}` 关联的数据源不可用")
             sql_str, _ = compile_metric_sql(
                 m,
                 source=ds,
@@ -1214,9 +1391,10 @@ async def build_harness_tools(ctx: HarnessToolContext) -> list[BaseTool]:
                     f"\n\n【异动线索提示】检测到 `{l0_chk.get('period')}` 数值（`{l0_chk.get('value')}`）偏离历史稳健基线"
                     f"（稳健 `z={l0_chk.get('z_mad')}`）。如需开展对象拓扑与异常事件下钻，请调用 `attribution_investigate(metric_key='{metric_key}')`。"
                 )
+        sql_line = "" if is_restr else f"编译 SQL：`{sql}`\n"
         return (
             f"【证据 {q_alias} · 受管口径 `{metric_key}`（{m_name}）】\n"
-            f"编译 SQL：`{sql}`\n"
+            f"{sql_line}"
             f"引用写法：单元格写 `[[v:{q_alias}.r0.{snap['columns'][-1] if snap['columns'] else 'value'}]]`，整表写 `[[table:{q_alias}]]`。\n\n"
             + _format_markdown_preview(snap["columns"], snap["rows"])
             + anom_hint
@@ -1229,10 +1407,18 @@ async def build_harness_tools(ctx: HarnessToolContext) -> list[BaseTool]:
     ) -> str:
         from app.data.sql_semantics import explain_sql_diff
 
+        _, is_restr, _ = _tool_access()
         async with SessionLocal() as db:
-            ds = await _find_datasource(db, datasource) if datasource else None
+            allowed_sids = await _allowed_tool_source_ids(db)
+            ds = (
+                await _find_datasource(db, datasource, allowed_source_ids=allowed_sids)
+                if datasource
+                else None
+            )
             if metric_key:
                 m = await get_metric(db, metric_key)
+                if allowed_sids is not None and m.source_id not in allowed_sids:
+                    raise PermissionDeniedError("datasource_read", "caliber_prove_sql", f"当前访问密钥或账号没有核验口径 `{metric_key}` 的权限")
                 if ds is None and m.source_id:
                     ds = await db.get(DataSource, m.source_id)
                 eff_ds = ds or DataSource(id="tmp", name="tmp", kind="sqlite")
@@ -1240,7 +1426,8 @@ async def build_harness_tools(ctx: HarnessToolContext) -> list[BaseTool]:
                 target_sql = str(target_sql_str)
                 dialect = ds.kind if ds else "sqlite"
                 schema_cache = ds.schema_cache if (ds and isinstance(ds.schema_cache, dict)) else None
-                diff = explain_sql_diff(
+                diff = await asyncio.to_thread(
+                    explain_sql_diff,
                     sql,
                     target_sql,
                     dialect=dialect,
@@ -1248,15 +1435,19 @@ async def build_harness_tools(ctx: HarnessToolContext) -> list[BaseTool]:
                     labels=("候选 SQL", f"受管口径 {m.key}"),
                 )
                 if diff.equivalent:
-                    return f"【等价已证明】候选 SQL 与受管口径 `{m.key}`（{m.name}）在 `{dialect}` 方言下 AST 语义完全等价。\n标准口径 SQL：`{target_sql}`"
+                    sql_note = "" if is_restr else f"\n标准口径 SQL：`{target_sql}`"
+                    return f"【等价已证明】候选 SQL 与受管口径 `{m.key}`（{m.name}）在 `{dialect}` 方言下 AST 语义完全等价。{sql_note}"
                 lines = [
                     f"【不等价】候选 SQL 与受管口径 `{m.key}`（{m.name}）存在 {len(diff.items)} 处语义差异：",
-                    f"标准口径 SQL：`{target_sql}`",
                 ]
+                if not is_restr:
+                    lines.append(f"标准口径 SQL：`{target_sql}`")
                 for it in diff.items:
                     lines.append(f"- [{it.aspect}] {it.text}")
                 return "\n".join(lines)
 
+            if is_restr and ds is None:
+                raise PermissionDeniedError("datasource_read", "caliber_prove_sql", "受限账号或访问密钥核验口径等价性时必须指定已授权的数据源或指标")
             proof = await prove_caliber_equivalence(
                 db,
                 source_id=ds.id if ds else None,
@@ -1264,9 +1455,16 @@ async def build_harness_tools(ctx: HarnessToolContext) -> list[BaseTool]:
                 schema_cache=ds.schema_cache if (ds and isinstance(ds.schema_cache, dict)) else None,
                 sql=sql,
             )
-            return json.dumps(proof.to_dict(), ensure_ascii=False, indent=2)
+            payload = proof.to_dict()
+            if is_restr:
+                payload.pop("target_sql", None)
+                payload.pop("compiled_sql", None)
+            return json.dumps(payload, ensure_ascii=False, indent=2)
 
     async def _caliber_interchange(action: str, metric_key: str | None = None) -> str:
+        _, is_restr, _ = _tool_access()
+        if is_restr:
+            raise PermissionDeniedError("caliber_promote", "caliber_interchange", "受限账号或访问密钥无权导出或晋升语义口径")
         if action == "promote_to_caliber":
             if not metric_key:
                 return "请提供 `metric_key`。"
@@ -1307,10 +1505,19 @@ async def build_harness_tools(ctx: HarnessToolContext) -> list[BaseTool]:
     async def _workflow_list() -> str:
         from app.core.artifact_store import graph_hash
 
+        _, is_restr, principal = _tool_access()
         async with SessionLocal() as db:
             wfs = list((await db.execute(select(Workflow).order_by(Workflow.updated_at.desc()))).scalars())
+        if is_restr and principal is not None:
+            from app.api import deps
+
+            visible = []
+            for wf in wfs:
+                if await deps.can_read_workflow(principal, wf.id):
+                    visible.append(wf)
+            wfs = visible
         if not wfs:
-            return "当前暂无工作流。"
+            return "当前暂无可用工作流。"
         lines = ["# 编排工作流清单"]
         for wf in wfs[:30]:
             nodes = ((wf.graph or {}).get("nodes") or []) if isinstance(wf.graph, dict) else []
@@ -1320,6 +1527,12 @@ async def build_harness_tools(ctx: HarnessToolContext) -> list[BaseTool]:
         return "\n".join(lines)
 
     async def _workflow_inspect(workflow_id: str) -> str:
+        _, is_restr, principal = _tool_access()
+        if is_restr and principal is not None:
+            from app.api import deps
+
+            if not await deps.can_read_workflow(principal, workflow_id):
+                raise PermissionDeniedError("workflow_run", "workflow_inspect", f"当前访问密钥或账号无权查看工作流 `{workflow_id}`")
         async with SessionLocal() as db:
             wf = await db.get(Workflow, workflow_id)
             if wf is None:
@@ -1342,6 +1555,12 @@ async def build_harness_tools(ctx: HarnessToolContext) -> list[BaseTool]:
         from app.engine.schema import GraphSpec
         from app.providers.factory import list_providers
 
+        _, is_restr, principal = _tool_access()
+        if is_restr and principal is not None:
+            from app.api import deps
+
+            if not await deps.can_read_workflow(principal, workflow_id):
+                raise PermissionDeniedError("workflow_run", "workflow_lint", f"当前访问密钥或账号无权检查工作流 `{workflow_id}`")
         async with SessionLocal() as db:
             wf = await db.get(Workflow, workflow_id)
             if wf is None:
@@ -1359,6 +1578,9 @@ async def build_harness_tools(ctx: HarnessToolContext) -> list[BaseTool]:
         return "\n".join(lines)
 
     async def _workflow_solidify(name: str, description: str = "", report_template: str | None = None) -> str:
+        _, is_restr, _ = _tool_access()
+        if is_restr:
+            raise PermissionDeniedError("workflow_run", "workflow_solidify", "受限账号或访问密钥无权固化生成工作流")
         res = await solidify_session_to_workflow(
             session_id=ctx.session_id,
             evidence_catalog=ctx.evidence_catalog,
@@ -1383,12 +1605,55 @@ async def build_harness_tools(ctx: HarnessToolContext) -> list[BaseTool]:
     async def _ontology_inspect(include_proposed: bool = True) -> str:
         from app.ledger.ontology import build_published_ontology_graph
 
+        _, is_restr, _ = _tool_access()
         async with SessionLocal() as db:
-            graph_data = await build_published_ontology_graph(db, include_proposed=include_proposed)
+            allowed_sids = await _allowed_tool_source_ids(db)
+            graph_data = await build_published_ontology_graph(
+                db,
+                include_proposed=False if is_restr else include_proposed,
+            )
+            allowed_metric_keys: set[str] | None = None
+            if is_restr and allowed_sids is not None:
+                allowed_metric_keys = {m.key for m in await list_metrics(db) if m.source_id in allowed_sids}
         ents = graph_data.get("entities") or []
         rels = graph_data.get("entity_relations") or []
         evts = graph_data.get("event_bindings") or []
         mlinks = graph_data.get("semantic_metric_links") or []
+        if is_restr and allowed_sids is not None:
+            ents = [
+                {
+                    **e,
+                    "bindings": [
+                        b for b in (e.get("bindings") or [])
+                        if isinstance(b, dict) and b.get("source_id") in allowed_sids
+                    ],
+                }
+                for e in ents
+                if any(
+                    isinstance(b, dict) and b.get("source_id") in allowed_sids
+                    for b in (e.get("bindings") or [])
+                )
+            ]
+            allowed_ent_keys = {e.get("key") for e in ents}
+            rels = [
+                r
+                for r in rels
+                if r.get("from_entity_key") in allowed_ent_keys
+                and r.get("target_entity_key") in allowed_ent_keys
+                and (not r.get("join_source_id") or r.get("join_source_id") in allowed_sids)
+            ]
+            evts = [
+                ev
+                for ev in evts
+                if ev.get("entity_key") in allowed_ent_keys and ev.get("source_id") in allowed_sids
+            ]
+            mlinks = [
+                lk
+                for lk in mlinks
+                if allowed_metric_keys is not None
+                and lk.get("from_metric_key") in allowed_metric_keys
+                and lk.get("target_metric_key") in allowed_metric_keys
+            ]
         lines = [
             f"# 对象—关系—事件本体图谱总览（标准实体 {len(ents)} 个 · 拓扑关系 {len(rels)} 条 · 事件绑定 {len(evts)} 条 · 指标关系 {len(mlinks)} 条）"
         ]
@@ -1431,6 +1696,9 @@ async def build_harness_tools(ctx: HarnessToolContext) -> list[BaseTool]:
     async def _ontology_discover(datasource: str | None = None, note: str = "", dry_run: bool = False) -> str:
         from app.data import entity_discovery
 
+        _, is_restr, _ = _tool_access()
+        if is_restr:
+            raise PermissionDeniedError("ontology_propose", "ontology_discover", "受限账号或访问密钥无权执行本体自动发现")
         await ctx.permissions.check_or_ask(
             session_id=ctx.session_id,
             turn_id=ctx.turn_id,
@@ -1476,6 +1744,9 @@ async def build_harness_tools(ctx: HarnessToolContext) -> list[BaseTool]:
         from app.data.entities import entity_to_dict, get_entity, get_entity_by_key, review_entity_item
         from app.data.semantic_metrics import review_metric_link
 
+        _, is_restr, _ = _tool_access()
+        if is_restr:
+            raise PermissionDeniedError("ontology_confirm", "ontology_review", "受限账号或访问密钥无权审阅修改本体图谱")
         await ctx.permissions.check_or_ask(
             session_id=ctx.session_id,
             turn_id=ctx.turn_id,
@@ -1555,6 +1826,148 @@ async def build_harness_tools(ctx: HarnessToolContext) -> list[BaseTool]:
             force_drill=force_drill,
         )
         return format_attribution_markdown(tree)
+
+    async def _decision_list_methods(domain: str | None = None) -> str:
+        from agentlab_harness.decision import get_active_decision_engine
+
+        methods = get_active_decision_engine().registry.list_methods(domain=domain)
+        return json.dumps({"count": len(methods), "methods": methods}, ensure_ascii=False, indent=2)
+
+    async def _decision_evaluate(
+        decision_domain: str = "",
+        method_id: str | None = None,
+        autonomy_level: str | None = None,
+        trigger_event: str = "",
+        facts: dict[str, Any] | None = None,
+        policy_overrides: dict[str, Any] | None = None,
+        assumptions_override: dict[str, Any] | None = None,
+        hard_constraints: list[str] | None = None,
+        simulation_config: dict[str, Any] | None = None,
+        shadow: bool = False,
+    ) -> str:
+        from agentlab_harness.decision import DecisionRequest, get_active_decision_engine
+
+        owner, _, _ = _tool_access()
+        req = DecisionRequest.model_validate(
+            {
+                "decision_domain": decision_domain,
+                "method_id": method_id,
+                "autonomy_level": autonomy_level,
+                "trigger_event": trigger_event,
+                "facts": dict(facts or {}),
+                "policy_overrides": dict(policy_overrides or {}),
+                "assumptions_override": dict(assumptions_override or {}),
+                "hard_constraints": list(hard_constraints or []),
+                "simulation_config": dict(simulation_config or {}),
+                "shadow": shadow,
+                "session_id": ctx.session_id,
+                "owner": owner,
+            }
+        )
+        out = await get_active_decision_engine().evaluate(req, persist=True, seal=True)
+        return json.dumps(out.model_dump(), ensure_ascii=False, indent=2)
+
+    async def _decision_simulate(
+        decision_id: str,
+        assumptions_override: dict[str, Any] | None = None,
+        policy_overrides: dict[str, Any] | None = None,
+        hard_constraints: list[str] | None = None,
+        facts_override: dict[str, Any] | None = None,
+    ) -> str:
+        from agentlab_harness.decision import get_active_decision_engine
+
+        owner, is_restr, _ = _tool_access()
+        eng = get_active_decision_engine()
+        if is_restr:
+            try:
+                rec = eng.logs.get(decision_id)
+            except KeyError as exc:
+                raise PermissionDeniedError("datasource_read", "decision_simulate", f"决策 `{decision_id}` 不存在或无权访问") from exc
+            if not owner or rec.get("owner") != owner:
+                raise PermissionDeniedError("datasource_read", "decision_simulate", "没有权限推演其他账号或密钥的决策记录")
+        out = await eng.simulate(
+            decision_id,
+            assumptions_override=dict(assumptions_override or {}),
+            policy_overrides=dict(policy_overrides or {}),
+            hard_constraints=hard_constraints,
+            facts_override=dict(facts_override or {}),
+        )
+        return json.dumps(out.model_dump(), ensure_ascii=False, indent=2)
+
+    async def _decision_execute(
+        decision_id: str,
+        option_id: str | None = None,
+        shadow: bool = True,
+        environment: str = "simulated",
+        override_reason_code: str | None = None,
+        override_note: str = "",
+    ) -> str:
+        from agentlab_harness.decision import get_active_decision_engine
+
+        owner, is_restr, _ = _tool_access()
+        eng = get_active_decision_engine()
+        if is_restr:
+            try:
+                rec = eng.logs.get(decision_id)
+            except KeyError as exc:
+                raise PermissionDeniedError("decision_execute", "decision_execute", f"决策 `{decision_id}` 不存在或无权访问") from exc
+            if not owner or rec.get("owner") != owner:
+                raise PermissionDeniedError("decision_execute", "decision_execute", "没有权限执行其他账号或密钥的决策记录")
+            if environment in ("prod", "test"):
+                raise PermissionDeniedError("decision_execute", "decision_execute", "受限账号或访问密钥仅允许在 simulated 环境中调用决策执行工具")
+        if not shadow:
+            await ctx.permissions.check_or_ask(
+                session_id=ctx.session_id,
+                turn_id=ctx.turn_id,
+                category="decision_execute",
+                tool_name="decision_execute",
+                summary=f"执行企业决策 `{decision_id}` 方案 `{option_id or '推荐方案'}`（环境：{environment}）",
+                arguments={
+                    "decision_id": decision_id,
+                    "option_id": option_id,
+                    "environment": environment,
+                    "shadow": shadow,
+                },
+                mode=ctx.mode,
+                config=ctx.config,
+                always_allowed=ctx.always_allowed,
+                interactive_wait=ctx.interactive_permissions,
+            )
+        # Agent 工具调用不跳过 L2 人工审批签字（仅发起审批待办、演练影子模式或走 L3 护栏）
+        res = await eng.execute(
+            decision_id,
+            {
+                "option_id": option_id,
+                "approved": False,
+                "shadow": shadow,
+                "environment": environment,
+                "override_reason_code": override_reason_code,
+                "override_note": override_note,
+            },
+        )
+        return json.dumps(res.model_dump(), ensure_ascii=False, indent=2)
+
+    async def _decision_replay_policy(
+        method_id: str | None = None,
+        decision_domain: str | None = None,
+        policy_overrides: dict[str, Any] | None = None,
+        hard_constraints_override: list[str] | None = None,
+        limit: int = 100,
+    ) -> str:
+        from agentlab_harness.decision import PolicyReplayRequest, get_active_decision_engine
+
+        owner, is_restr, _ = _tool_access()
+        rep = await get_active_decision_engine().replay_policy(
+            PolicyReplayRequest(
+                method_id=method_id,
+                decision_domain=decision_domain,
+                policy_overrides=dict(policy_overrides or {}),
+                hard_constraints_override=hard_constraints_override,
+                limit=limit,
+            ),
+            owner=owner if is_restr else None,
+        )
+        return json.dumps(rep.model_dump(), ensure_ascii=False, indent=2)
 
     tools: list[BaseTool] = [
         StructuredTool.from_function(
@@ -1671,6 +2084,36 @@ async def build_harness_tools(ctx: HarnessToolContext) -> list[BaseTool]:
             description="对指定语义指标执行四步漏斗自主异动归因（L0 MAD 门禁 -> L1 构成因子拆解 -> L2 异动对象队列定位 -> L3 跨源多跳拓扑穿透与对照组事件富集剪除），自动封存【归因树 ATn】。",
             args_schema=AttributionInvestigateArgs,
         ),
+        StructuredTool.from_function(
+            coroutine=_decision_list_methods,
+            name="decision_list_methods",
+            description="列出所有已注册的企业决策智能确定性求解方法（DecisionMethodSpec）、适用领域、硬约束与自动化等级。",
+            args_schema=DecisionMethodsArgs,
+        ),
+        StructuredTool.from_function(
+            coroutine=_decision_evaluate,
+            name="decision_evaluate",
+            description="调用确定性求解器执行 7 阶段企业决策评估（Stage 1–5）、有界反事实仿真与 SHA-256 封存，输出带权衡对比与证据链的 DecisionOutput（禁止模型心算）。",
+            args_schema=DecisionEvaluateArgs,
+        ),
+        StructuredTool.from_function(
+            coroutine=_decision_simulate,
+            name="decision_simulate",
+            description="对已有决策单调整业务假设或策略红线并执行确定性 What-If 反事实重算。",
+            args_schema=DecisionSimulateArgs,
+        ),
+        StructuredTool.from_function(
+            coroutine=_decision_execute,
+            name="decision_execute",
+            description="进入企业决策 Stage 6 分级授权执行（默认影子演练；L2 发起审批待办，L3 按护栏自动执行或升级人工）。",
+            args_schema=DecisionExecuteArgs,
+        ),
+        StructuredTool.from_function(
+            coroutine=_decision_replay_policy,
+            name="decision_replay_policy",
+            description="基于历史封存决策日志执行确定性策略回放（Policy Replay），量化候选新规的翻转率与拦截亏损单收益。",
+            args_schema=DecisionReplayArgs,
+        ),
     ]
 
     # 挂载平台内置的确定性分析算子工具集（analysis_decompose / baseline / trend / differ / comparable / rca / cohort / funnel / forecast ...）
@@ -1689,7 +2132,198 @@ async def build_harness_tools(ctx: HarnessToolContext) -> list[BaseTool]:
     except Exception:  # noqa: BLE001
         pass
 
+    # 挂载全局与实例级自定义插件工具（实例级同名覆盖全局）
+    from agentlab_harness.plugin import tool_registry
+
+    custom_by_name: dict[str, BaseTool] = {}
+    for ct in tool_registry.to_langchain_tools(ctx):
+        custom_by_name[ct.name] = ct
+    if ctx.extra_tools is not None and ctx.extra_tools is not tool_registry:
+        for ct in ctx.extra_tools.to_langchain_tools(ctx):
+            custom_by_name[ct.name] = ct
+
+    existing_names = {t.name for t in tools}
+    for cname, ctool in custom_by_name.items():
+        if cname in existing_names:
+            tools = [ctool if t.name == cname else t for t in tools]
+        else:
+            tools.append(ctool)
+
     return tools
+
+
+_BUILTIN_TOOL_CATEGORIES: dict[str, str] = {
+    "datasource_list": "datasource_read",
+    "datasource_schema": "datasource_read",
+    "datasource_query": "datasource_read",
+    "catalog_inspect": "datasource_read",
+    "catalog_check_sql": "datasource_read",
+    "catalog_propose_fact": "catalog_propose",
+    "catalog_entities": "datasource_read",
+    "caliber_list": "datasource_read",
+    "caliber_query": "datasource_read",
+    "caliber_prove_sql": "datasource_read",
+    "caliber_interchange": "caliber_promote",
+    "workflow_list": "workflow_run",
+    "workflow_inspect": "workflow_run",
+    "workflow_lint": "workflow_run",
+    "workflow_solidify": "workflow_run",
+    "ontology_inspect": "datasource_read",
+    "ontology_discover": "ontology_propose",
+    "ontology_review": "ontology_confirm",
+    "attribution_investigate": "datasource_read",
+    "decision_list_methods": "datasource_read",
+    "decision_evaluate": "datasource_read",
+    "decision_simulate": "datasource_read",
+    "decision_execute": "decision_execute",
+    "decision_replay_policy": "datasource_read",
+}
+
+
+def _tool_parameters_schema(tool: BaseTool) -> dict[str, Any]:
+    schema = getattr(tool, "args_schema", None)
+    if schema is not None and hasattr(schema, "model_json_schema"):
+        try:
+            return schema.model_json_schema()
+        except Exception:  # noqa: BLE001
+            pass
+    return {"type": "object", "properties": {}}
+
+
+async def list_tool_descriptors(
+    ctx: HarnessToolContext | None = None,
+    *,
+    extra_tools: Any = None,
+) -> list[dict[str, Any]]:
+    """列出当前 Harness 运行时可用工具的统一元数据（内置工具 + 分析算子 + 自定义/HTTP 插件工具）。"""
+    from agentlab_harness.plugin import tool_registry
+
+    if ctx is None:
+        eff_ctx = HarnessToolContext(
+            session_id="inspect",
+            turn_id="inspect",
+            run_id="inspect",
+            mode="governed",
+            config=HarnessConfig(),
+            extra_tools=extra_tools,
+        )
+    else:
+        eff_ctx = ctx
+
+    tools = await build_harness_tools(eff_ctx)
+    custom_meta: dict[str, dict[str, Any]] = {
+        rt.name: rt.to_descriptor() for rt in tool_registry.list_tools()
+    }
+    if eff_ctx.extra_tools is not None and eff_ctx.extra_tools is not tool_registry:
+        for rt in eff_ctx.extra_tools.list_tools():
+            custom_meta[rt.name] = rt.to_descriptor()
+
+    descriptors: list[dict[str, Any]] = []
+    for t in tools:
+        if t.name in custom_meta:
+            descriptors.append(custom_meta[t.name])
+            continue
+        is_analysis = t.name.startswith("analysis_")
+        descriptors.append(
+            {
+                "name": t.name,
+                "description": t.description,
+                "category": "datasource_read" if is_analysis else _BUILTIN_TOOL_CATEGORIES.get(t.name, "custom_tool"),
+                "source": "analysis" if is_analysis else "builtin",
+                "parameters": _tool_parameters_schema(t),
+            }
+        )
+    return descriptors
+
+
+async def invoke_harness_tool(
+    ctx: HarnessToolContext,
+    tool_name: str,
+    arguments: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """在指定会话上下文中直接执行任意 Harness 工具（完整走权限、Hook、事件总线与证据入账）。"""
+    import uuid as _uuid
+    from agentlab_harness.plugin import emit_hooks
+
+    tools = await build_harness_tools(ctx)
+    tool_map = {t.name: t for t in tools}
+    target = tool_map.get(tool_name)
+    if target is None:
+        raise KeyError(f"工具 `{tool_name}` 不存在。可用工具：{', '.join(sorted(tool_map))}")
+
+    call_id = f"direct_{_uuid.uuid4().hex[:10]}"
+    args_dict = dict(arguments or {})
+    before_keys = set(ctx.evidence_catalog.keys())
+
+    hook_in = await emit_hooks(
+        "before_tool",
+        {
+            "session_id": ctx.session_id,
+            "turn_id": ctx.turn_id,
+            "run_id": ctx.run_id,
+            "tool": tool_name,
+            "args": args_dict,
+        },
+        local_hooks=ctx.hooks,
+    )
+    eff_args = hook_in.get("args") if isinstance(hook_in.get("args"), dict) else args_dict
+
+    ctx.bus.publish(
+        "tool.called",
+        session_id=ctx.session_id,
+        turn_id=ctx.turn_id,
+        run_id=ctx.run_id,
+        data={"call_id": call_id, "tool": tool_name, "args": eff_args},
+    )
+    try:
+        call_kwargs = dict(eff_args)
+        schema = getattr(target, "args_schema", None)
+        if schema is not None and hasattr(schema, "model_validate"):
+            validated = schema.model_validate(eff_args)
+            call_kwargs = {k: getattr(validated, k) for k in type(validated).model_fields}
+        if target.coroutine is not None:
+            raw_out = await target.coroutine(**call_kwargs)
+        else:
+            raw_out = await target.ainvoke(call_kwargs)
+        out_str = raw_out if isinstance(raw_out, str) else json.dumps(raw_out, ensure_ascii=False, default=str)
+        hook_out = await emit_hooks(
+            "after_tool",
+            {
+                "session_id": ctx.session_id,
+                "turn_id": ctx.turn_id,
+                "run_id": ctx.run_id,
+                "tool": tool_name,
+                "args": eff_args,
+                "result": out_str,
+                "ok": True,
+            },
+            local_hooks=ctx.hooks,
+        )
+        final_out = str(hook_out.get("result") if "result" in hook_out else out_str)
+        ctx.bus.publish(
+            "tool.completed",
+            session_id=ctx.session_id,
+            turn_id=ctx.turn_id,
+            run_id=ctx.run_id,
+            data={"call_id": call_id, "tool": tool_name, "preview": final_out[:500]},
+        )
+        added = [k for k in ctx.evidence_catalog if k not in before_keys]
+        return {
+            "ok": True,
+            "call_id": call_id,
+            "tool": tool_name,
+            "output": final_out,
+            "evidence_added": added,
+        }
+    except Exception as exc:
+        ctx.bus.publish(
+            "tool.failed",
+            session_id=ctx.session_id,
+            turn_id=ctx.turn_id,
+            run_id=ctx.run_id,
+            data={"call_id": call_id, "tool": tool_name, "error": str(exc)},
+        )
+        raise
 
 
 def _wrap_analysis_tool(tool: BaseTool, ctx: HarnessToolContext, loader: Any) -> BaseTool:

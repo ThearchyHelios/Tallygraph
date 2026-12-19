@@ -253,12 +253,14 @@ async def export_run_deliverable(
         "lineage": lineage,
     }
 
+    import asyncio
+
     if fmt == "xlsx":
-        content: bytes | str = render_xlsx(bundle)
+        content: bytes | str = await asyncio.to_thread(render_xlsx, bundle)
     elif fmt == "docx":
-        content = render_docx(bundle)
+        content = await asyncio.to_thread(render_docx, bundle)
     else:
-        content = render_svg(bundle)
+        content = await asyncio.to_thread(render_svg, bundle)
 
     await record_export(run_id, fmt, report_node=report_node, doc_artifact=doc_artifact)
     mime_type, ext = SUPPORTED_EXPORT_FORMATS[fmt]

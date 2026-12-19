@@ -19,5 +19,6 @@ from agentlab_harness.server import (  # noqa: E402
     mcp_harness_tool_definitions,
     router,
 )
+from agentlab_harness.server.openai_compat import openai_router  # noqa: E402
 
-__all__ = ["dispatch_mcp_harness_tool", "mcp_harness_tool_definitions", "router"]
+__all__ = ["dispatch_mcp_harness_tool", "mcp_harness_tool_definitions", "openai_router", "router"]

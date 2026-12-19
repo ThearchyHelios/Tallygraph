@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "agentlab-harness-http": {
+      "url": "http://127.0.0.1:8000/api/mcp",
+      "headers": {
+        "Authorization": "Bearer agl_REPLACE_WITH_YOUR_ACCESS_KEY"
+      }
+    },
+    "agentlab-harness-stdio": {
+      "command": "./agentlab",
+      "args": ["mcp-stdio"],
+      "env": {
+        "AGENTLAB_DATA_DIR": "./data"
+      }
+    }
+  }
+}

@@ -23,7 +23,7 @@ import { useMemo, useState } from 'react'
 import type { ReactNode } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import {
-  Ban, Check, CheckCheck, Clock, Code, Copy, ExternalLink, Hand, History, Keyboard, PenLine, Send, SearchCheck,
+  Ban, Check, CheckCheck, Clock, Code, Copy, ExternalLink, Hand, History, Keyboard, PenLine, Scale, Send, SearchCheck,
   TriangleAlert, UserCheck, Webhook, Wrench,
 } from 'lucide-react'
 import clsx from 'clsx'
@@ -31,7 +31,7 @@ import { ApiError, api } from '../api/client'
 import { useCatalog } from '../store/catalog'
 import { principalName, useAtLeast, useLoginOn, usePrincipal } from '../store/auth'
 import { SchemaForm } from '../components/SchemaForm'
-import { Spinner, useTicker, useToast } from '../components/ui'
+import { Spinner, confirmDialog, useTicker, useToast } from '../components/ui'
 import { useLocalActor } from '../lib/actor'
 import { formatDateTime, formatSpan, formatTime, parseServerTime } from '../lib/format'
 import { cleanValues, formErrorsOf, validateForm, withDefaults } from '../lib/schemaForm'
@@ -52,6 +52,13 @@ import { ChallengeSummary } from './ChallengeSummary'
 import { DualCheckApproval } from './DualCheckApproval'
 import { useInquiryBusy } from './Inquiry'
 import { RecallTask } from './RecallTask'
+import {
+  METRIC_LABEL_FALLBACKS,
+  OVERRIDE_REASONS,
+  formatDecisionMetric,
+  formatTtlCountdown,
+} from '../decision/DecisionPrimitives'
+import type { HarnessDecisionUiMetric, OverrideReasonCode } from '../api/harness'
 
 export interface TaskCardProps {
   task: Task
@@ -90,10 +97,15 @@ export function TaskCard({ task, onResolved, compact = false, send, showOwner = 
   const pending = task.status === 'pending'
   const canAct = pending && task.can_respond
   const inquiring = useInquiryBusy(task.run_id)
+  const isDecisionApproval =
+    ((task.form as Record<string, unknown> | null | undefined)?.format === 'agentlab.decision_approval/1')
+    || task.node_id === 'decision_gate6'
   const [busy, setBusy] = useState(false)
   const [note, setNote] = useState('')
   const [errors, setErrors] = useState<FormError[]>([])
-  const [values, setValues] = useState<Record<string, unknown>>(() => (task.form ? withDefaults(task.form, {}) : {}))
+  const [values, setValues] = useState<Record<string, unknown>>(() =>
+    task.form && !isDecisionApproval ? withDefaults(task.form, {}) : {},
+  )
   const [text, setText] = useState(() => (payload.draft != null ? String(payload.draft) : ''))
   const post = (body: TaskRespond) => (send ? send(body) : api.tasks.respond(task.id, body))
 
@@ -153,8 +165,8 @@ export function TaskCard({ task, onResolved, compact = false, send, showOwner = 
     void useCatalog.getState().reload('tools')
   }
 
-  const Icon = KIND_ICON[kind] ?? Hand
-  const showForm = !!task.form && (kind === 'approve' || kind === 'input' || kind === 'edit')
+  const Icon = isDecisionApproval ? Scale : (KIND_ICON[kind] ?? Hand)
+  const showForm = !!task.form && !isDecisionApproval && (kind === 'approve' || kind === 'input' || kind === 'edit')
 
   return (
     <div className={clsx('fade-up border-b last:border-b-0', compact ? 'p-2.5' : 'p-3')}
@@ -231,6 +243,20 @@ export function TaskCard({ task, onResolved, compact = false, send, showOwner = 
                       decision === 'reissue' ? RECALL_TEXT.task.doneReissue : RECALL_TEXT.task.doneAck)} />
       )}
 
+      {isDecisionApproval && (
+        <DecisionApprovalBody
+          task={task}
+          canAct={canAct}
+          busy={busy || inquiring}
+          note={note}
+          setNote={setNote}
+          onApprove={(vals) =>
+            void respond({ decision: 'approve', values: vals }, '已批准该决策方案并完成续行处理')
+          }
+          onReject={() => void respond({ decision: 'reject' }, '已驳回该决策方案并释放资源预占')}
+        />
+      )}
+
       {showForm && (
         <div className="mb-2 rounded border bg-bg p-2.5">
           <SchemaForm schema={task.form!} value={values} errors={errors} readOnly={!canAct}
@@ -245,7 +271,7 @@ export function TaskCard({ task, onResolved, compact = false, send, showOwner = 
                   onChange={(e) => setText(e.target.value)} />
       )}
 
-      {canAct && (binary || kind === 'input' || kind === 'edit') && (
+      {!isDecisionApproval && canAct && (binary || kind === 'input' || kind === 'edit') && (
         <>
           <input className="field mb-2" aria-label={TASK_TEXT.note} placeholder={TASK_TEXT.notePlaceholder}
                  value={note} onChange={(e) => setNote(e.target.value)} />
@@ -366,6 +392,294 @@ function Review({ task, canAct, busy, note, setNote, onReject }: {
                  value={note} onChange={(e) => setNote(e.target.value)} />
           <div className="text-2xs leading-relaxed text-dim">{REVIEW_TASK_TEXT.rejectHint}</div>
         </>
+      )}
+    </div>
+  )
+}
+
+/** DualCheckApproval 认的是审批记录：按待办拼一份它要的几项 */
+function DecisionApprovalBody({
+  task,
+  canAct,
+  busy,
+  note,
+  setNote,
+  onApprove,
+  onReject,
+}: {
+  task: Task
+  canAct: boolean
+  busy: boolean
+  note: string
+  setNote: (v: string) => void
+  onApprove: (values: Record<string, unknown>) => void
+  onReject: () => void
+}) {
+  const form = (task.form ?? {}) as Record<string, any>
+  const decisionId = String(form.decision_id ?? '')
+  const recommendedId = typeof form.recommended_option_id === 'string' ? form.recommended_option_id : null
+  const defaultOptionId = String(form.option_id ?? recommendedId ?? '')
+  const options: Array<Record<string, any>> = Array.isArray(form.options) ? form.options : []
+  const actionPlan: Array<Record<string, any>> = Array.isArray(form.action_plan) ? form.action_plan : []
+  const evidenceRefs: Array<Record<string, any>> = Array.isArray(form.evidence_refs) ? form.evidence_refs : []
+  const contentionWarnings: Array<Record<string, any>> = Array.isArray(form.contention_warnings) ? form.contention_warnings : []
+  const uiMetrics: HarnessDecisionUiMetric[] = Array.isArray(form.ui_schema?.primary_metrics)
+    ? form.ui_schema.primary_metrics
+    : []
+  const metricByKey = new Map(uiMetrics.map((m) => [m.key, m]))
+  const ttl = formatTtlCountdown(typeof form.valid_until === 'string' ? form.valid_until : undefined)
+
+  const [selectedOption, setSelectedOption] = useState(defaultOptionId)
+  const [overrideReason, setOverrideReason] = useState<OverrideReasonCode | ''>('')
+  const [ackStale, setAckStale] = useState(false)
+  const [ackContention, setAckContention] = useState(false)
+  const [showAdvancedAck, setShowAdvancedAck] = useState(false)
+  const [env, setEnv] = useState<'simulated' | 'test' | 'prod'>('simulated')
+
+  const isOverride = Boolean(selectedOption && recommendedId && selectedOption !== recommendedId)
+  const canSubmit = Boolean(selectedOption) && (!isOverride || Boolean(overrideReason))
+  const showStaleToggle = ttl.expired || showAdvancedAck
+  const showContentionToggle = contentionWarnings.length > 0 || showAdvancedAck
+
+  const handleApproveClick = async () => {
+    if (env === 'prod') {
+      const ok = await confirmDialog({
+        title: '确认批准并执行生产环境写回？',
+        body: `将按所选方案「${selectedOption}」执行生产系统动作并记录签批留痕。`,
+        confirmLabel: '确认批准执行',
+        danger: true,
+      })
+      if (!ok) return
+    }
+    setShowAdvancedAck(true)
+    onApprove({
+      option_id: selectedOption,
+      ...(isOverride && overrideReason ? { override_reason_code: overrideReason } : {}),
+      override_note: note.trim(),
+      acknowledge_stale_diff: ackStale,
+      acknowledge_contention: ackContention,
+      environment: env,
+    })
+  }
+
+  return (
+    <div className="mb-2 space-y-2.5 rounded-md border bg-bg p-2.5 text-xs" data-task-decision-approval={decisionId}>
+      <div className="flex flex-wrap items-center justify-between gap-2 text-2xs">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="mono rounded bg-accent-soft px-1.5 py-0.5 font-semibold text-[var(--accent)]">
+            {String(form.autonomy_level || 'L2')} 决策审批
+          </span>
+          {form.required_approver_role && (
+            <span className="text-dim">审批角色：{String(form.required_approver_role)}</span>
+          )}
+          <span style={{ color: ttl.expired ? 'var(--st-failed)' : 'var(--text-faint)' }}>
+            · {ttl.text}
+          </span>
+        </div>
+        {decisionId && (
+          <Link to={`/decisions/${encodeURIComponent(decisionId)}`} className="font-medium text-[var(--accent)] hover:underline">
+            在决策工作台查看完整证据 →
+          </Link>
+        )}
+      </div>
+
+      {form.summary && <div className="font-medium leading-relaxed text-fg">{String(form.summary)}</div>}
+
+      {options.length > 0 && (
+        <div className="space-y-1.5">
+          <div className="text-2xs font-medium text-dim">候选方案对比（改选非推荐方案需选择原因分类）</div>
+          {options.map((opt) => {
+            const oid = String(opt.option_id ?? '')
+            const feasible = opt.feasible !== false
+            const isRec = recommendedId === oid
+            const metrics = (opt.projected_metrics ?? {}) as Record<string, unknown>
+            return (
+              <label
+                key={oid}
+                className={clsx(
+                  'flex items-start gap-2 rounded border p-2 text-2xs',
+                  selectedOption === oid ? 'border-[var(--accent)] bg-accent-soft/25' : 'bg-panel',
+                  !feasible && 'opacity-70',
+                )}
+              >
+                {canAct && (
+                  <input
+                    type="radio"
+                    name={`task-dec-opt-${task.id}`}
+                    className="mt-0.5 accent-[var(--accent)]"
+                    disabled={!feasible}
+                    checked={selectedOption === oid}
+                    onChange={() => setSelectedOption(oid)}
+                  />
+                )}
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="mono font-semibold text-fg">{oid}</span>
+                    {isRec && (
+                      <span className="rounded px-1 py-0.5 font-medium" style={{ color: 'var(--st-done)', background: 'var(--st-done-soft)' }}>
+                        推荐
+                      </span>
+                    )}
+                    {opt.is_baseline && <span className="chip">基线</span>}
+                    {!feasible && (
+                      <span className="rounded px-1 py-0.5 font-medium" style={{ color: 'var(--st-failed)', background: 'var(--st-failed-soft)' }}>
+                        突破硬约束
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-fg">{String(opt.summary ?? '')}</div>
+                  {Object.keys(metrics).length > 0 && (
+                    <div className="tnum flex flex-wrap gap-x-3 gap-y-0.5 text-dim">
+                      {(uiMetrics.length > 0
+                        ? uiMetrics.filter((m) => metrics[m.key] !== undefined).slice(0, 4).map((m) => ({
+                          key: m.key,
+                          label: m.label,
+                          format: m.format,
+                          val: metrics[m.key],
+                        }))
+                        : Object.entries(metrics).slice(0, 4).map(([mk, mv]) => {
+                          const spec = metricByKey.get(mk)
+                          const fb = METRIC_LABEL_FALLBACKS[mk]
+                          return {
+                            key: mk,
+                            label: spec?.label ?? fb?.label ?? mk,
+                            format: spec?.format ?? fb?.format ?? (mk.includes('rate') ? 'percent' : mk.includes('cny') || mk.includes('profit') || mk.includes('cash') ? 'currency_cny' : mk.includes('days') ? 'days' : 'number'),
+                            val: mv,
+                          }
+                        })
+                      ).map((item) => (
+                        <span key={item.key}>
+                          {item.label}：{formatDecisionMetric(Number(item.val), item.format)}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </label>
+            )
+          })}
+        </div>
+      )}
+
+      {actionPlan.length > 0 && (
+        <div className="rounded border bg-panel p-2 text-2xs">
+          <div className="mb-1 font-medium text-dim">批准后待执行业务动作</div>
+          <ul className="space-y-0.5 text-fg">
+            {actionPlan.map((step, i) => (
+              <li key={i}>
+                <span className="mono">{String(step.capability ?? '')}</span>
+                {step.description ? ` · ${String(step.description)}` : ''}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {evidenceRefs.length > 0 && (
+        <details className="rounded border bg-panel px-2 py-1.5 text-2xs">
+          <summary className="cursor-pointer font-medium text-dim">
+            核验支撑证据（{evidenceRefs.length} 条）
+          </summary>
+          <ul className="mt-1.5 space-y-1 text-faint">
+            {evidenceRefs.map((ev, i) => (
+              <li key={i}>
+                <span className="text-fg">{String(ev.claim ?? '')}</span>（来源：{String(ev.source ?? '')}）
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+
+      {form.rollback_or_followup && (
+        <div className="text-2xs text-dim">回滚与追踪预案：{String(form.rollback_or_followup)}</div>
+      )}
+
+      {canAct && (
+        <div className="space-y-2 border-t pt-2">
+          {isOverride && (
+            <div className="space-y-1.5 rounded border p-2 text-2xs" style={{ background: 'var(--st-waiting-soft)' }}>
+              <div className="font-medium" style={{ color: 'var(--st-waiting)' }}>
+                改选非系统推荐方案（{recommendedId} → {selectedOption}）需登记原因：
+              </div>
+              <select
+                className="field text-xs"
+                aria-label="决策改选原因"
+                value={overrideReason}
+                onChange={(e) => setOverrideReason(e.target.value as OverrideReasonCode)}
+              >
+                <option value="">请选择改选原因…</option>
+                {OVERRIDE_REASONS.map((r) => (
+                  <option key={r.code} value={r.code}>{r.label}</option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-3 text-2xs text-dim">
+            <label className="inline-flex items-center gap-1 whitespace-nowrap">
+              <span className="shrink-0 whitespace-nowrap">执行环境：</span>
+              <select
+                className="field w-auto shrink-0 py-0.5 text-2xs"
+                value={env}
+                onChange={(e) => setEnv(e.target.value as 'simulated' | 'test' | 'prod')}
+              >
+                <option value="simulated">演练环境</option>
+                <option value="test">测试环境</option>
+                <option value="prod">生产环境</option>
+              </select>
+            </label>
+            {showStaleToggle && (
+              <label className="inline-flex items-center gap-1">
+                <input
+                  type="checkbox"
+                  className="accent-[var(--accent)]"
+                  checked={ackStale}
+                  onChange={(e) => setAckStale(e.target.checked)}
+                />
+                <span>确认超期或差量续行</span>
+              </label>
+            )}
+            {showContentionToggle && (
+              <label className="inline-flex items-center gap-1">
+                <input
+                  type="checkbox"
+                  className="accent-[var(--accent)]"
+                  checked={ackContention}
+                  onChange={(e) => setAckContention(e.target.checked)}
+                />
+                <span>确认资源竞争续行</span>
+              </label>
+            )}
+          </div>
+
+          <input
+            className="field"
+            aria-label={TASK_TEXT.note}
+            placeholder="审批备注（将写入决策日志留痕）"
+            value={note}
+            onChange={(e) => setNote(e.target.value)}
+          />
+          <div className="flex gap-2">
+            <button
+              type="button"
+              className="btn btn-primary flex-1 justify-center"
+              disabled={busy || !canSubmit}
+              data-task-decision-approve=""
+              onClick={() => void handleApproveClick()}
+            >
+              {busy ? <Spinner size={12} /> : <Check size={12} aria-hidden />} 批准并执行
+            </button>
+            <button
+              type="button"
+              className="btn btn-danger flex-1 justify-center"
+              disabled={busy}
+              data-task-decision-reject=""
+              onClick={onReject}
+            >
+              <Ban size={12} aria-hidden /> 驳回
+            </button>
+          </div>
+        </div>
       )}
     </div>
   )

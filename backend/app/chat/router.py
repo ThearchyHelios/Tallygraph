@@ -70,7 +70,23 @@ _COMPLEX_INTENT_RULES: tuple[tuple[str, str, re.Pattern[str]], ...] = (
             re.IGNORECASE,
         ),
     ),
+    (
+        "decision",
+        "检测到企业规范性决策与多方案权衡意图，已自动路由至深度决策分析链路",
+        re.compile(
+            r"(?:是否应该|应不应该|应该.{0,12}(?:还是|采取|选|接|拒|报|调|停|买|补)|接不接单|要不要(?:接|做|买|降价|促销|清仓|提价|分批)|怎么(?:报价|排产|分配|定价|处置)|如何(?:处置|排产|报价|分配|权衡|决策)|选哪个方案|哪个方案更优|份额分配|促销定价|权衡方案|决策建议|多方案对比|最优方案)",
+            re.IGNORECASE,
+        ),
+    ),
 )
+
+_DECISION_INTENT_RE = _COMPLEX_INTENT_RULES[-1][2]
+
+
+def is_decision_intent(question: str) -> bool:
+    """判定自然语言请求是否属于规范性企业决策问题（Stage 1 意图识别）。"""
+    clean_q = str(question or "").strip()
+    return bool(clean_q and _DECISION_INTENT_RE.search(clean_q))
 
 _WHITESPACE_RE = re.compile(r"\s+")
 _CELL_REF_RE = re.compile(r"\[\[(?:v|table):([^\]]+)\]\]")
