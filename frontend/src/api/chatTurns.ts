@@ -161,14 +161,39 @@ export interface TurnSolidifiedWorkflow {
   studio_path: string
 }
 
+export interface TurnEmbeddedDecision {
+  decision_id: string
+  status: 'RECOMMENDED' | 'NEEDS_INPUT' | 'REFUSED' | string
+  decision_domain?: string
+  method_id?: string | null
+  recommended_option_id?: string | null
+  baseline_option_id?: string | null
+  options: Array<{
+    option_id: string
+    summary: string
+    is_baseline?: boolean
+    feasible?: boolean
+    projected_metrics?: Record<string, number>
+    trade_offs?: string[]
+  }>
+  mc_trials?: number
+  breach_probability_by_option?: Record<string, number>
+  win_probability_by_option?: Record<string, number>
+  hitl_required?: boolean
+  required_approver_role?: string
+}
+
 export interface TurnAttributionContextOut {
   turn_id: string
   run_id: string | null
   has_queries: boolean
   query_count: number
   candidate_metric: { key: string; name: string } | null
+  available_metrics?: Array<{ key: string; name: string }>
   anomaly_hint: TurnAnomalyHint | null
   suggest_attribution: boolean
+  suggest_decision?: boolean
+  decisions?: TurnEmbeddedDecision[]
   attribution_trees: TurnAttributionTreeItem[]
   pending_topology: TurnPendingTopology
   audits: TurnAuditRecord[]

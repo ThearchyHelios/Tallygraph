@@ -221,6 +221,48 @@ def _proc_eval_share(
     }
 
 
+def _proc_eval_vec(
+    action_params: dict[str, Any],
+    facts: dict[str, Any],
+    policy: dict[str, Any],
+    assumptions: dict[str, Any],
+    shock_arrays: dict[str, Any],
+) -> dict[str, Any]:
+    import numpy as np
+
+    n = next((int(a.shape[0]) for a in shock_arrays.values() if hasattr(a, "shape")), 0)
+    if n <= 0:
+        return {}
+    demand = float(facts["demand_qty"])
+    drift_a = np.asarray(shock_arrays.get("partner_a_price_drift_pct", np.full(n, float(assumptions.get("partner_a_price_drift_pct", 0.0)))), dtype=np.float64)
+    drift_b = np.asarray(shock_arrays.get("partner_b_price_drift_pct", np.full(n, float(assumptions.get("partner_b_price_drift_pct", 0.0)))), dtype=np.float64)
+    cost_a = float(facts["partner_a_unit_cost"]) * (1.0 + drift_a)
+    cost_b = float(facts["partner_b_unit_cost"]) * (1.0 + drift_b)
+    pay_a = float(facts["partner_a_payment_days"])
+    pay_b = float(facts["partner_b_payment_days"])
+    defect_a = float(facts.get("partner_a_defect_rate", 0.02))
+    defect_b = float(facts.get("partner_b_defect_rate", 0.01))
+    rework_cost = float(assumptions.get("unit_rework_cost_cny", 25.0))
+    daily_cash = max(1.0, float(facts.get("daily_cash_outflow_cny", 20000.0)))
+    cash_on_hand = float(facts.get("cash_reserve_cny", 1_000_000.0))
+
+    share_a = max(0.0, min(1.0, float(action_params.get("partner_a_share", 0.6))))
+    share_b = round(1.0 - share_a, 6)
+    qty_a = round(demand * share_a)
+    qty_b = max(0, round(demand - qty_a))
+
+    total_cost = qty_a * (cost_a + defect_a * rework_cost) + qty_b * (cost_b + defect_b * rework_cost)
+    weighted_pay = share_a * pay_a + share_b * pay_b
+    cash_buffer = (cash_on_hand + (total_cost * weighted_pay / 365.0)) / daily_cash
+    return {
+        "total_procurement_cost_cny": total_cost,
+        "avg_unit_cost_cny": total_cost / max(1.0, demand),
+        "weighted_payment_days": np.full(n, weighted_pay, dtype=np.float64),
+        "cash_buffer_days": cash_buffer,
+        "max_single_partner_share": np.full(n, max(share_a, share_b), dtype=np.float64),
+    }
+
+
 def _proc_solve(facts: dict[str, Any], policy: dict[str, Any], assumptions: dict[str, Any]) -> dict[str, Any]:
     as_of = str(facts.get("_as_of_timestamp") or utc_iso())
     demand = float(facts["demand_qty"])
@@ -383,6 +425,7 @@ def build_proc_partner_allocation_method() -> DecisionMethodSpec:
         eligibility_fn=_proc_check_eligibility,
         solve_fn=_proc_solve,
         forward_model_fn=_proc_eval_share,
+        vectorized_model_fn=_proc_eval_vec,
     )
 
 
@@ -433,6 +476,42 @@ def _promo_eval_discount(
             "projected_volume": float(sold_qty),
             "promo_budget_used_cny": round(promo_subsidy, 2),
         }
+    }
+
+
+def _promo_eval_vec(
+    action_params: dict[str, Any],
+    facts: dict[str, Any],
+    policy: dict[str, Any],
+    assumptions: dict[str, Any],
+    shock_arrays: dict[str, Any],
+) -> dict[str, Any]:
+    import numpy as np
+
+    n = next((int(a.shape[0]) for a in shock_arrays.values() if hasattr(a, "shape")), 0)
+    if n <= 0:
+        return {}
+    base_p = float(facts["base_price_cny"])
+    unit_c = float(facts["unit_cost_cny"])
+    base_vol = float(facts["baseline_volume"])
+    stock = float(facts["available_stock_qty"])
+    elasticity = np.asarray(shock_arrays.get("price_elasticity", np.full(n, float(assumptions.get("price_elasticity", 3.0)))), dtype=np.float64)
+    promo_fixed = float(facts.get("promo_fixed_fee_cny", 8000.0))
+
+    discount_rate = max(0.0, min(0.45, float(action_params.get("discount_rate", 0.08))))
+    eff_price = base_p * (1.0 - discount_rate)
+    demand = np.round(base_vol * np.maximum(0.1, 1.0 + elasticity * discount_rate))
+    sold_qty = np.minimum(stock, demand)
+    revenue = sold_qty * eff_price
+    fixed_eff = promo_fixed if discount_rate > 0 else 0.0
+    promo_subsidy = sold_qty * (base_p - eff_price) + fixed_eff
+    net_contrib = sold_qty * (eff_price - unit_c) - fixed_eff
+    net_margin = net_contrib / np.maximum(1.0, revenue)
+    return {
+        "net_contribution_cny": net_contrib,
+        "net_margin_rate": net_margin,
+        "projected_volume": sold_qty,
+        "promo_budget_used_cny": promo_subsidy,
     }
 
 
@@ -579,4 +658,5 @@ def build_sales_promo_pricing_method() -> DecisionMethodSpec:
         eligibility_fn=_promo_check_eligibility,
         solve_fn=_promo_solve,
         forward_model_fn=_promo_eval_discount,
+        vectorized_model_fn=_promo_eval_vec,
     )

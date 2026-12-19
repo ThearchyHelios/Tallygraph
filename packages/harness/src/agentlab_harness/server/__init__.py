@@ -1851,9 +1851,167 @@ class GroundFactsBody(BaseModel):
     fact_bindings: dict[str, str] = Field(default_factory=dict)
 
 
+class DecisionDraftBody(BaseModel):
+    mode: str = "problem"  # problem | data | turn
+    problem: str = ""
+    datasource: str | None = None
+    table: str | None = None
+    metric_keys: list[str] = Field(default_factory=list)
+    entity_keys: list[str] = Field(default_factory=list)
+    turn_id: str | None = None
+    mc_trials: int = Field(default=100_000, ge=100, le=500_000)
+
+
+@router.post("/decisions/draft")
+async def api_draft_decision(body: DecisionDraftBody) -> dict[str, Any]:
+    """从自然语言业务问题、数据源表、受管口径或问数轮次自动起草结构化可执行决策模型（支持十万级向量化仿真）。"""
+    from agentlab_harness.decision.composer import draft_decision_from_problem_or_data
+
+    return await draft_decision_from_problem_or_data(
+        mode=body.mode,
+        problem=body.problem,
+        datasource=body.datasource,
+        table=body.table,
+        metric_keys=body.metric_keys,
+        entity_keys=body.entity_keys,
+        turn_id=body.turn_id,
+        mc_trials=body.mc_trials,
+    )
+
+
+@router.get("/decisions/grounding-catalog")
+async def api_decision_grounding_catalog() -> dict[str, Any]:
+    """返回当前用户已授权的可视化决策事实绑定目录（受管口径指标、标准业务实体、数据源表及受管口径工作流）。"""
+    _, is_restr, _ = _current_owner()
+    metrics_out: list[dict[str, Any]] = []
+    entities_out: list[dict[str, Any]] = []
+    datasources_out: list[dict[str, Any]] = []
+    calibers_out: list[dict[str, Any]] = []
+    try:
+        from app.api import deps
+        from app.data import catalog as data_catalog
+        from app.data.entities import list_entities
+        from app.data.semantic_metrics import list_metrics
+        from app.db.base import SessionLocal
+        from app.db.models import DataSource, Workflow
+
+        principal = deps.current_principal()
+        async with SessionLocal() as db:
+            allowed_sids = await _allowed_source_ids(db)
+            m_rows = await list_metrics(db, status="enabled")
+            for m in m_rows:
+                if allowed_sids is not None and m.source_id not in allowed_sids:
+                    continue
+                metrics_out.append(
+                    {
+                        "key": m.key,
+                        "name": m.name,
+                        "unit": m.unit or "",
+                        "description": m.description or "",
+                        "source_id": m.source_id,
+                        "uri": f"metric://{m.key}",
+                    }
+                )
+
+            e_rows = await list_entities(db)
+            for ent in e_rows:
+                if allowed_sids is not None:
+                    ent_sids = {
+                        b.get("source_id")
+                        for b in (ent.bindings or [])
+                        if isinstance(b, dict) and b.get("source_id")
+                    }
+                    if ent_sids and not (ent_sids & allowed_sids):
+                        continue
+                hard_cnt = len(
+                    [c for c in (ent.constraint_rules or []) if isinstance(c, dict) and c.get("status") in ("confirmed", "verified")]
+                )
+                act_cnt = len(
+                    [a for a in (ent.action_bindings or []) if isinstance(a, dict) and a.get("status") in ("confirmed", "verified")]
+                )
+                entities_out.append(
+                    {
+                        "key": ent.key,
+                        "label": ent.label,
+                        "description": ent.description or "",
+                        "constraint_count": hard_cnt,
+                        "action_count": act_cnt,
+                        "uri": f"entity://{ent.key}",
+                    }
+                )
+
+            ds_stmt = select(DataSource).where(DataSource.enabled.is_(True)).order_by(DataSource.name)
+            if allowed_sids is not None:
+                ds_rows = list(
+                    (await db.execute(ds_stmt.where(DataSource.id.in_(sorted(allowed_sids))))).scalars()
+                ) if allowed_sids else []
+            else:
+                ds_rows = list((await db.execute(ds_stmt)).scalars())
+            for ds in ds_rows[:30]:
+                schema_tables = ((ds.schema_cache or {}).get("tables") or {}) if isinstance(ds.schema_cache, dict) else {}
+                cat_map = await data_catalog.read_catalog(db, ds.id)
+                tables_list = []
+                for tname, tinfo in list(schema_tables.items())[:40]:
+                    cols = [
+                        str(c.get("name") or "")
+                        for c in (tinfo.get("columns") or [])[:30]
+                        if isinstance(c, dict) and c.get("name")
+                    ]
+                    tables_list.append(
+                        {
+                            "name": tname,
+                            "has_catalog": tname in cat_map,
+                            "columns": [] if is_restr else cols,
+                        }
+                    )
+                datasources_out.append(
+                    {
+                        "id": ds.id,
+                        "name": ds.name,
+                        "kind": ds.kind,
+                        "description": ds.description or "",
+                        "tables": tables_list,
+                    }
+                )
+
+            wf_rows = list(
+                (
+                    await db.execute(
+                        select(Workflow)
+                        .where(Workflow.published_version.is_not(None))
+                        .order_by(Workflow.updated_at.desc())
+                        .limit(30)
+                    )
+                ).scalars()
+            )
+            for wf in wf_rows:
+                nodes = ((wf.graph or {}).get("nodes") or []) if isinstance(wf.graph, dict) else []
+                if not any(isinstance(n, dict) and n.get("type") == "metrics" for n in nodes):
+                    continue
+                if is_restr and not await deps.can_read_workflow(principal, wf.id):
+                    continue
+                calibers_out.append(
+                    {
+                        "workflow_id": wf.id,
+                        "name": wf.name,
+                        "published_version": wf.published_version,
+                        "uri": f"caliber://{wf.id}",
+                    }
+                )
+    except ImportError:
+        pass
+
+    return {
+        "metrics": metrics_out,
+        "entities": entities_out,
+        "datasources": datasources_out,
+        "caliber_workflows": calibers_out,
+    }
+
+
 @router.post("/decisions/ground-facts")
 async def api_ground_decision_facts(body: GroundFactsBody) -> dict[str, Any]:
-    """实时解析 `metric://`、`sql://` 与 `entity://` 引用，返回带 SHA-256 证据链的事实与本体约束预览。"""
+    """实时解析 `metric://`、`sql://`、`caliber://` 与 `entity://` 引用，返回带 SHA-256 证据链的事实、数据目录防错诊断与本体约束/动作预览。"""
     from agentlab_harness.decision.grounding import fact_grounding_resolver
 
     res = await fact_grounding_resolver.ground(

@@ -968,6 +968,21 @@ export function createHarnessClient(options: HarnessClientOptions = {}) {
         requestJson<{ count: number; methods: DecisionMethodDescriptor[] }>(
           domain ? `/api/harness/decision-methods?domain=${encodeURIComponent(domain)}` : '/api/harness/decision-methods',
         ),
+      draft: (body: {
+        mode?: 'problem' | 'data' | 'turn'
+        problem?: string
+        datasource?: string
+        table?: string
+        metric_keys?: string[]
+        entity_keys?: string[]
+        turn_id?: string
+        mc_trials?: number
+      }) =>
+        requestJson<Record<string, unknown>>('/api/harness/decisions/draft', {
+          method: 'POST',
+          body: JSON.stringify(body),
+        }),
+      groundingCatalog: () => requestJson<Record<string, unknown>>('/api/harness/decisions/grounding-catalog'),
       groundFacts: (body: { context_refs?: string[]; fact_bindings?: Record<string, string> }) =>
         requestJson<FactGroundingResult>('/api/harness/decisions/ground-facts', {
           method: 'POST',

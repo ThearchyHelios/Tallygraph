@@ -2433,6 +2433,16 @@ async def answer_ops(payload: GenerateIn, *, catalog_view: Any = None, analysis_
                 extra_blocks.append("\n".join(e_lines))
             if extra_blocks:
                 deep_grounding_note = "\n\n" + "\n\n".join(extra_blocks)
+        if payload.intent == "answer":
+            from app.chat.router import is_decision_intent
+
+            if is_decision_intent(_question_of(payload)):
+                deep_grounding_note += (
+                    "\n\n【检测到企业规范性决策意图】\n"
+                    "当前问题涉及多方案权衡、定价/预算分配、容量规划或行动建议。请在 agent 节点的 tools 中额外绑定 "
+                    "`decision_methods` 与 `decision_evaluate`（配合 `metric_query` / `db_query__` 先查真实业务事实），"
+                    "让确定性求解器与向量化仿真内核完成方案核算与硬约束校验，严禁由模型心算数字。"
+                )
     # 这一份 system 一直用到最后：接着写、自查修正都沿用，不换
     system = _graph_system(sources, scope, await copilot_context.section(looks), looks, chat_user=chat_user,
                            analysis_tools=analysis_tools, ontology_tools=ontology_tools) + deep_grounding_note

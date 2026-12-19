@@ -408,7 +408,10 @@ class DecisionEngine:
         self._emit("decision.stage.entered", decision_id=decision_id, session_id=req.session_id, data={"stage": 2, "name": "context_grounding"})
         grounded_evidence_refs: list[EvidenceRef] = []
         ontology_hard_constraints: list[str] = []
+        ontology_action_bindings: list[dict[str, Any]] = []
+        ontology_approver_roles: list[str] = []
         ontology_freshness_ttl: int | None = None
+        catalog_blocking_errors: list[MissingInputItem] = []
         if req.fact_bindings or any(is_groundable_ref(r) for r in (req.context_refs or [])):
             grounded = await fact_grounding_resolver.ground(
                 context_refs=list(req.context_refs or []),
@@ -424,7 +427,17 @@ class DecisionEngine:
                 fact_fp = compute_fact_fingerprint(req.facts)
             grounded_evidence_refs = list(grounded.evidence_refs)
             ontology_hard_constraints = list(grounded.ontology_hard_constraints)
+            ontology_action_bindings = list(grounded.ontology_action_bindings)
             ontology_freshness_ttl = grounded.ontology_freshness_ttl
+            for ur in grounded.unresolved_refs:
+                if "数据目录防错拦截" in str(ur.get("reason") or ""):
+                    catalog_blocking_errors.append(
+                        MissingInputItem(
+                            field=str(ur.get("ref") or "sql_fact"),
+                            reason=str(ur.get("reason")),
+                            acquisition_hint="请根据数据目录（有效过滤条件、存量可加性或业务日期列）修正 SQL 或改用受管语义指标",
+                        )
+                    )
 
         freshness_ttl = spec.freshness_ttl_seconds if spec else 900
         if ontology_freshness_ttl is not None:
@@ -449,6 +462,9 @@ class DecisionEngine:
                         acquisition_hint=f"请重新刷新 `{src_key}` 最新事实快照后重试",
                     )
                 )
+
+        if catalog_blocking_errors:
+            stale_inputs.extend(catalog_blocking_errors)
 
         if stale_inputs:
             stage_trace.append(StageTraceItem(stage=2, name="Context & Grounding", gate="Gate 2", status="blocked", detail=f"{len(stale_inputs)} 项快照超新鲜度 TTL", elapsed_ms=int((time.monotonic() - t2) * 1000)))
@@ -542,7 +558,11 @@ class DecisionEngine:
                 missing_inputs=elig.missing_inputs,
                 refusal_reason=elig.refusal_reason,
                 hitl_required=eff_autonomy in ("L1", "L2"),
-                required_approver_role=spec.required_approver_role,
+                required_approver_role=(
+                " / ".join(dict.fromkeys([spec.required_approver_role, *ontology_approver_roles]))
+                if ontology_approver_roles
+                else spec.required_approver_role
+            ),
                 rollback_or_followup="补齐缺失数据后重算，或转人工特批流程",
                 as_of_timestamp=as_of_iso,
                 valid_until=valid_until_iso,
@@ -638,6 +658,35 @@ class DecisionEngine:
             facts=req.facts,
             policy=merged_policy,
         )
+
+        # 若业务本体绑定了已确认的 action_bindings，将其自动挂载到尚未声明动作计划的可行非基线方案，实现本体→Stage 6 执行与回滚闭环
+        if ontology_action_bindings:
+            from agentlab_harness.decision.schema import ActionStep
+
+            for ab in ontology_action_bindings:
+                if ab.get("approval_role") and ab["approval_role"] not in ontology_approver_roles:
+                    ontology_approver_roles.append(str(ab["approval_role"]))
+            for opt in final_options:
+                if opt.is_baseline or not opt.feasible or opt.action_plan:
+                    continue
+                bound_steps: list[ActionStep] = []
+                for ab in ontology_action_bindings:
+                    step_args = {
+                        **dict(ab.get("args_template") or {}),
+                        "option_id": opt.option_id,
+                        "entity_key": ab.get("entity_key"),
+                        **{k: v for k, v in (opt.action_params or {}).items() if not str(k).startswith("_")},
+                    }
+                    bound_steps.append(
+                        ActionStep(
+                            capability=str(ab["capability"]),
+                            args=step_args,
+                            rollback_capability=ab.get("rollback_capability"),
+                            description=str(ab.get("description") or f"本体动作 {ab['capability']}"),
+                        )
+                    )
+                if bound_steps:
+                    opt.action_plan = bound_steps
 
         # 合并假设清单与证据链
         assumptions_items: list[AssumptionItem] = [
@@ -738,7 +787,11 @@ class DecisionEngine:
             refusal_reason=refusal_reason,
             contention_warnings=contention_warnings,
             hitl_required=eff_autonomy in ("L1", "L2"),
-            required_approver_role=spec.required_approver_role,
+            required_approver_role=(
+                " / ".join(dict.fromkeys([spec.required_approver_role, *ontology_approver_roles]))
+                if ontology_approver_roles
+                else spec.required_approver_role
+            ),
             rollback_or_followup=str(raw_solved.get("rollback_or_followup") or "执行后按观察窗追踪实际业务偏差并回写 DecisionLog。"),
             as_of_timestamp=as_of_iso,
             valid_until=valid_until_iso,

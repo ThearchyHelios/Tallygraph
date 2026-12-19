@@ -25,7 +25,9 @@ class FactGroundingResult(BaseModel):
     fact_timestamps: dict[str, str] = Field(default_factory=dict)
     evidence_refs: list[EvidenceRef] = Field(default_factory=list)
     ontology_hard_constraints: list[str] = Field(default_factory=list)
+    ontology_action_bindings: list[dict[str, Any]] = Field(default_factory=list)
     ontology_freshness_ttl: int | None = None
+    catalog_diagnostics: list[dict[str, Any]] = Field(default_factory=list)
     unresolved_refs: list[dict[str, str]] = Field(default_factory=list)
     grounded_count: int = 0
 
@@ -54,7 +56,7 @@ def _coerce_scalar(val: Any) -> Any:
 
 def is_groundable_ref(ref: str) -> bool:
     s = str(ref or "").strip().lower()
-    return s.startswith("metric://") or s.startswith("sql://") or s.startswith("entity://")
+    return s.startswith(("metric://", "sql://", "entity://", "caliber://"))
 
 
 class FactGroundingResolver:
@@ -142,17 +144,132 @@ class FactGroundingResolver:
                             if out.ontology_freshness_ttl is None
                             else min(out.ontology_freshness_ttl, min_ttl)
                         )
+                    confirmed_actions: list[dict[str, Any]] = []
+                    for ab in (getattr(ent, "action_bindings", None) or []):
+                        if not isinstance(ab, dict):
+                            continue
+                        if str(ab.get("status") or "") not in ("confirmed", "verified"):
+                            continue
+                        cap = str(
+                            ab.get("capability_name")
+                            or ab.get("capability")
+                            or ab.get("action_capability")
+                            or ab.get("name")
+                            or ""
+                        ).strip()
+                        if not cap:
+                            continue
+                        act_rec = {
+                            "entity_key": ent.key,
+                            "entity_label": ent.label,
+                            "capability": cap,
+                            "rollback_capability": str(ab.get("rollback_capability") or "").strip() or None,
+                            "args_template": dict(ab.get("arg_mapping") or ab.get("args_template") or ab.get("args") or {}),
+                            "min_autonomy_level": str(ab.get("min_autonomy_level") or "").strip() or None,
+                            "approval_role": str(ab.get("approval_role") or "").strip() or None,
+                            "description": str(
+                                ab.get("description") or ab.get("note") or ab.get("label") or f"本体实体「{ent.label}」执行动作 {cap}"
+                            ).strip(),
+                        }
+                        confirmed_actions.append(act_rec)
+                        if not any(
+                            x.get("capability") == cap and x.get("entity_key") == ent.key
+                            for x in out.ontology_action_bindings
+                        ):
+                            out.ontology_action_bindings.append(act_rec)
                     out.evidence_refs.append(
                         EvidenceRef(
-                            claim=f"注入业务实体「{ent.label}」（{ent.key} v{ent.version}）已确认硬约束 {len(confirmed_hard)} 条",
+                            claim=(
+                                f"注入业务实体「{ent.label}」（{ent.key} v{ent.version}）已确认硬约束 {len(confirmed_hard)} 条"
+                                + (f"、可执行动作 {len(confirmed_actions)} 项" if confirmed_actions else "")
+                            ),
                             source=uri,
                             snapshot_time=now_iso,
                             formula_or_query=f"entity={ent.key} version={ent.version}",
-                            artifact_sha256=_hash_payload({"entity": ent.key, "version": ent.version, "constraints": confirmed_hard}),
+                            artifact_sha256=_hash_payload(
+                                {
+                                    "entity": ent.key,
+                                    "version": ent.version,
+                                    "constraints": confirmed_hard,
+                                    "actions": [a["capability"] for a in confirmed_actions],
+                                }
+                            ),
                             causal_grade="deterministic_formula",
                         )
                     )
                     out.grounded_count += 1
+                    continue
+
+                if scheme == "caliber":
+                    wf_id = (parsed.netloc or parsed.path.lstrip("/")).strip()
+                    metric_id = (qs.get("metric", [None])[0] or "").strip() or None
+                    fact_key = explicit_fact_key or (qs.get("fact", [None])[0]) or metric_id or wf_id
+                    if not wf_id:
+                        continue
+                    try:
+                        from app.core.artifact_store import load as load_artifact
+                        from app.db.models import Artifact, Run, Workflow
+
+                        wf = await db.get(Workflow, wf_id)
+                        if wf is None or wf.published_version is None:
+                            out.unresolved_refs.append({"ref": uri, "reason": f"受管口径工作流 `{wf_id}` 不存在或尚未发布"})
+                            continue
+                        if restricted and not await deps.can_read_workflow(principal, wf.id):
+                            out.unresolved_refs.append({"ref": uri, "reason": f"当前账号无权读取受管口径工作流 `{wf.name}`"})
+                            continue
+                        run_row = (
+                            await db.execute(
+                                select(Run)
+                                .where(Run.workflow_id == wf.id, Run.status == "succeeded")
+                                .order_by(Run.finished_at.desc(), Run.created_at.desc())
+                                .limit(1)
+                            )
+                        ).scalar_one_or_none()
+                        if run_row is None:
+                            out.unresolved_refs.append({"ref": uri, "reason": f"受管口径工作流「{wf.name}」尚无成功运行快照"})
+                            continue
+                        arts = list(
+                            (
+                                await db.execute(
+                                    select(Artifact).where(Artifact.run_id == run_row.id).order_by(Artifact.created_at.desc())
+                                )
+                            ).scalars()
+                        )
+                        found_val: Any = None
+                        found_art_id: str | None = None
+                        found_label = metric_id or wf.name
+                        for art in arts:
+                            payload = load_artifact(art.id)
+                            if not isinstance(payload, dict):
+                                continue
+                            metrics_map = payload.get("metrics")
+                            if isinstance(metrics_map, dict) and metrics_map:
+                                pick_key = metric_id if (metric_id and metric_id in metrics_map) else next(iter(metrics_map.keys()))
+                                entry = metrics_map.get(pick_key)
+                                raw_v = entry.get("value") if isinstance(entry, dict) else entry
+                                if raw_v is not None:
+                                    found_val = _coerce_scalar(raw_v)
+                                    found_art_id = art.id
+                                    found_label = str((entry.get("label") or entry.get("name") or pick_key) if isinstance(entry, dict) else pick_key)
+                                    break
+                        if found_val is None:
+                            out.unresolved_refs.append({"ref": uri, "reason": f"受管口径工作流「{wf.name}」最新运行未产出可提取指标值"})
+                            continue
+                        out.facts[fact_key] = found_val
+                        out.fact_timestamps[fact_key] = now_iso
+                        out.evidence_refs.append(
+                            EvidenceRef(
+                                claim=f"受管口径工作流「{wf.name}」指标「{found_label}」正式值 = {found_val}（映射至事实 `{fact_key}`）",
+                                source=uri,
+                                snapshot_time=now_iso,
+                                formula_or_query=f"workflow={wf.id} v{wf.published_version} run={run_row.id}",
+                                artifact_sha256=found_art_id,
+                                causal_grade="deterministic_formula",
+                            )
+                        )
+                        out.grounded_count += 1
+                    except Exception as exc:  # noqa: BLE001
+                        out.unresolved_refs.append({"ref": uri, "reason": f"读取受管口径工作流失败：{exc}"})
                     continue
 
                 if scheme == "metric":
@@ -257,6 +374,46 @@ class FactGroundingResolver:
                         if not rows:
                             out.unresolved_refs.append({"ref": uri, "reason": f"只读查询在 `{ds_name}` 返回 0 行"})
                             continue
+
+                        # 接入数据目录 7 类防错检查（存量列误加、漏有效记录过滤条件、连接膨胀求和等）
+                        catalog_warns: list[str] = []
+                        catalog_errors: list[str] = []
+                        try:
+                            from agentlab_harness.diagnostics import diagnose_sql
+
+                            diag_rep = await diagnose_sql(
+                                db,
+                                alias=fact_key or "FACT",
+                                source=ds,
+                                sql=safe_sql,
+                                columns=[str(c) for c in cols],
+                                rows=[list(r) if isinstance(r, (list, tuple)) else list(r.values()) for r in rows[:20]],
+                            )
+                            for d_item in (diag_rep.diagnostics or []):
+                                d_rec = {
+                                    "ref": uri,
+                                    "datasource": ds.name,
+                                    "severity": str(d_item.severity),
+                                    "code": str(d_item.code),
+                                    "message": str(d_item.message),
+                                }
+                                out.catalog_diagnostics.append(d_rec)
+                                if str(d_item.severity).lower() == "error":
+                                    catalog_errors.append(f"[{d_item.code}] {d_item.message}")
+                                else:
+                                    catalog_warns.append(f"[{d_item.code}] {d_item.message}")
+                        except Exception:  # noqa: BLE001
+                            pass
+
+                        if catalog_errors:
+                            out.unresolved_refs.append(
+                                {
+                                    "ref": uri,
+                                    "reason": f"数据目录防错拦截（禁止违规口径进入决策）：{'；'.join(catalog_errors)}",
+                                }
+                            )
+                            continue
+
                         first = rows[0]
                         row_dict = (
                             dict(first)
@@ -277,6 +434,8 @@ class FactGroundingResolver:
                                     out.facts[ck] = _coerce_scalar(cv)
                                     out.fact_timestamps[ck] = now_iso
                             claim = f"数据源「{ds.name}」实测抽取 {len(row_dict)} 项业务事实（{', '.join(list(row_dict.keys())[:4])}）"
+                        if catalog_warns:
+                            claim += f"（数据目录提醒：{catalog_warns[0]}）"
                         out.evidence_refs.append(
                             EvidenceRef(
                                 claim=claim,

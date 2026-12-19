@@ -18,6 +18,7 @@ from typing import Any, Mapping, Sequence
 from agentlab_harness.decision.constraints import (
     compute_constraint_slack,
     evaluate_hard_constraints,
+    evaluate_vectorized_constraints,
     select_pareto_representatives,
 )
 from agentlab_harness.decision.methods import (
@@ -124,6 +125,13 @@ def _sample_stress_value(dist: StressDistributionSpec, base_val: float, rng: ran
         hi = dist.high if dist.high is not None else (dist.mean + dist.std)
         md = dist.mode if dist.mode is not None else dist.mean
         draw = rng.triangular(lo, hi, md)
+    elif kind == "lognormal":
+        sigma = max(1e-6, float(dist.std))
+        draw = math.exp(rng.gauss(float(dist.mean), sigma)) - 1.0
+        if dist.low is not None:
+            draw = max(dist.low, draw)
+        if dist.high is not None:
+            draw = min(dist.high, draw)
     else:
         draw = rng.gauss(dist.mean, max(0.0, dist.std))
         if dist.low is not None:
@@ -134,6 +142,302 @@ def _sample_stress_value(dist: StressDistributionSpec, base_val: float, rng: ran
     if dist.apply_mode == "relative":
         return base_val * (1.0 + draw)
     return base_val + draw
+
+
+def _norm_cdf_vec(z: Any) -> Any:
+    """快速确定性标准正态 CDF（Abramowitz & Stegun 7.1.26 误差 < 1.5e-7），用于高斯 Copula 相关抽样。"""
+    import numpy as np
+
+    x = z / math.sqrt(2.0)
+    sign = np.where(x >= 0.0, 1.0, -1.0)
+    ax = np.abs(x)
+    t = 1.0 / (1.0 + 0.3275911 * ax)
+    y = 1.0 - (((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t) * np.exp(-ax * ax)
+    erf_x = sign * y
+    return np.clip(0.5 * (1.0 + erf_x), 1e-12, 1.0 - 1e-12)
+
+
+def _sample_stress_arrays_numpy(
+    dists: Sequence[StressDistributionSpec],
+    assumptions: Mapping[str, Any],
+    *,
+    n: int,
+    np_rng: Any,
+    correlations: Any = None,
+) -> dict[str, Any]:
+    """生成长度 `n` 的批量随机外生情景数组（支持 normal / lognormal / uniform / triangular 与 Cholesky 相关性矩阵）。"""
+    import numpy as np
+
+    k = len(dists)
+    if k == 0:
+        return {}
+
+    # 构造相关标准正态矩阵 Z (n, k)
+    z_raw = np_rng.standard_normal(size=(n, k))
+    corr_mat = np.eye(k, dtype=np.float64)
+    if correlations:
+        idx_map = {d.variable: i for i, d in enumerate(dists)}
+        pairs: list[tuple[str, str, float]] = []
+        if isinstance(correlations, list):
+            for item in correlations:
+                if isinstance(item, Mapping):
+                    va = str(item.get("var_a") or item.get("a") or "").strip()
+                    vb = str(item.get("var_b") or item.get("b") or "").strip()
+                    try:
+                        rho = float(item.get("rho", item.get("correlation", 0.0)))
+                    except (TypeError, ValueError):
+                        rho = 0.0
+                    if va and vb:
+                        pairs.append((va, vb, rho))
+        elif isinstance(correlations, Mapping):
+            for key, rho_v in correlations.items():
+                if ":" in str(key):
+                    va, vb = str(key).split(":", 1)
+                    try:
+                        pairs.append((va.strip(), vb.strip(), float(rho_v)))
+                    except (TypeError, ValueError):
+                        pass
+        for va, vb, rho in pairs:
+            ia = idx_map.get(va)
+            ib = idx_map.get(vb)
+            if ia is not None and ib is not None and ia != ib:
+                clamped = max(-0.95, min(0.95, rho))
+                corr_mat[ia, ib] = clamped
+                corr_mat[ib, ia] = clamped
+        if not np.allclose(corr_mat, np.eye(k)):
+            try:
+                chol = np.linalg.cholesky(corr_mat)
+                z_raw = z_raw @ chol.T
+            except np.linalg.LinAlgError:
+                # 轻微对角正则确保半正定
+                eigvals, eigvecs = np.linalg.eigh(corr_mat)
+                eigvals = np.maximum(eigvals, 1e-6)
+                psd = (eigvecs * eigvals) @ eigvecs.T
+                d_inv = 1.0 / np.sqrt(np.diag(psd))
+                psd = psd * np.outer(d_inv, d_inv)
+                chol = np.linalg.cholesky(psd)
+                z_raw = z_raw @ chol.T
+
+    out: dict[str, Any] = {}
+    for i, sd in enumerate(dists):
+        zi = z_raw[:, i]
+        base_v = float(assumptions.get(sd.variable, 0.0))
+        kind = (sd.kind or "normal").lower()
+        if kind == "uniform":
+            lo = sd.low if sd.low is not None else (sd.mean - sd.std)
+            hi = sd.high if sd.high is not None else (sd.mean + sd.std)
+            u = _norm_cdf_vec(zi)
+            draw = lo + u * (hi - lo)
+        elif kind == "triangular":
+            lo = sd.low if sd.low is not None else (sd.mean - sd.std)
+            hi = sd.high if sd.high is not None else (sd.mean + sd.std)
+            md = sd.mode if sd.mode is not None else sd.mean
+            md = max(lo, min(hi, md))
+            u = _norm_cdf_vec(zi)
+            span = max(1e-12, hi - lo)
+            fc = (md - lo) / span
+            draw = np.where(
+                u < fc,
+                lo + np.sqrt(np.maximum(0.0, u * span * max(1e-12, md - lo))),
+                hi - np.sqrt(np.maximum(0.0, (1.0 - u) * span * max(1e-12, hi - md))),
+            )
+        elif kind == "lognormal":
+            sigma = max(1e-6, float(sd.std))
+            draw = np.exp(float(sd.mean) + sigma * zi) - 1.0
+            if sd.low is not None:
+                draw = np.maximum(sd.low, draw)
+            if sd.high is not None:
+                draw = np.minimum(sd.high, draw)
+        else:
+            draw = float(sd.mean) + max(0.0, float(sd.std)) * zi
+            if sd.low is not None:
+                draw = np.maximum(sd.low, draw)
+            if sd.high is not None:
+                draw = np.minimum(sd.high, draw)
+
+        if sd.apply_mode == "relative":
+            out[sd.variable] = base_v * (1.0 + draw)
+        else:
+            out[sd.variable] = base_v + draw
+    return out
+
+
+def _run_vectorized_monte_carlo(
+    spec: DecisionMethodSpec,
+    options: Sequence[DecisionOption],
+    *,
+    facts: dict[str, Any],
+    policy: dict[str, Any],
+    assumptions: dict[str, Any],
+    objectives: Sequence[ObjectiveSpec],
+    hard_constraints: Sequence[str],
+    extra_ctx: Mapping[str, Any],
+    stress_dists: Sequence[StressDistributionSpec],
+    mc_trials: int,
+    seed: int,
+    correlations: Any = None,
+    on_progress: Any = None,
+) -> tuple[
+    dict[str, float],
+    dict[str, float],
+    dict[str, dict[str, dict[str, float]]],
+    dict[str, dict[str, dict[str, float]]],
+    dict[str, dict[str, Any]],
+    int,
+]:
+    """高速 NumPy 向量化十万级蒙特卡洛压力测试（支持分块降内存、VaR95/CVaR95、胜出概率与直方图）。"""
+    import numpy as np
+
+    np_rng = np.random.default_rng(seed)
+    primary_obj = max(objectives, key=lambda o: o.weight) if objectives else None
+    primary_metric = primary_obj.name if primary_obj else None
+    primary_dir = primary_obj.direction if primary_obj else "maximize"
+
+    active_opts = [o for o in options if not o.is_baseline and o.action_params]
+    breach_probs: dict[str, float] = {}
+    win_probs: dict[str, float] = {}
+    percentiles: dict[str, dict[str, dict[str, float]]] = {}
+    tail_risks: dict[str, dict[str, dict[str, float]]] = {}
+    histograms: dict[str, dict[str, Any]] = {}
+
+    for o in options:
+        if o.is_baseline:
+            breach_probs[o.option_id] = 0.0
+
+    if not active_opts or spec.vectorized_model_fn is None or mc_trials <= 0:
+        return breach_probs, win_probs, percentiles, tail_risks, histograms, 0
+
+    chunk_size = 100_000
+    total_done = 0
+    # 累计统计结构：分块收集（<= 500k float64 对单个主指标仅 4MB，可精确算分位数、CVaR 与直方图）
+    all_metrics_by_opt: dict[str, dict[str, list[Any]]] = {o.option_id: {} for o in active_opts}
+    breach_counts: dict[str, int] = {o.option_id: 0 for o in active_opts}
+    win_counts: dict[str, int] = {o.option_id: 0 for o in active_opts}
+    baseline_opt = next((o for o in options if o.is_baseline), None)
+    if baseline_opt is not None:
+        win_counts[baseline_opt.option_id] = 0
+    baseline_primary = (
+        float(baseline_opt.projected_metrics.get(primary_metric, 0.0))
+        if (baseline_opt is not None and primary_metric)
+        else 0.0
+    )
+
+    n_chunks = max(1, (mc_trials + chunk_size - 1) // chunk_size)
+    for c_idx in range(n_chunks):
+        cur_n = min(chunk_size, mc_trials - total_done)
+        if cur_n <= 0:
+            break
+        shock_arrays = _sample_stress_arrays_numpy(
+            stress_dists,
+            assumptions,
+            n=cur_n,
+            np_rng=np_rng,
+            correlations=correlations,
+        )
+
+        # Common Random Numbers：同一情景批次上横向比较所有候选方案的胜出概率
+        best_score = np.full(
+            cur_n,
+            baseline_primary if primary_dir == "maximize" else -baseline_primary,
+            dtype=np.float64,
+        )
+        winner_idx = np.full(cur_n, -1, dtype=np.int32)  # -1 表示基线方案胜出（所有行动方案均不如基线或违约）
+
+        for opt_idx, opt in enumerate(active_opts):
+            vec_metrics = spec.vectorized_model_fn(opt.action_params, facts, policy, assumptions, shock_arrays)
+            ctx_vec: dict[str, Any] = {**extra_ctx, **vec_metrics}
+            feas_mask = evaluate_vectorized_constraints(hard_constraints, ctx_vec, cur_n)
+            breach_counts[opt.option_id] += int(cur_n - int(np.count_nonzero(feas_mask)))
+
+            for mk, arr in vec_metrics.items():
+                arr_f = np.asarray(arr, dtype=np.float64)
+                all_metrics_by_opt[opt.option_id].setdefault(mk, []).append(arr_f)
+
+            if primary_metric and primary_metric in vec_metrics:
+                pm_arr = np.asarray(vec_metrics[primary_metric], dtype=np.float64)
+                score_arr = pm_arr if primary_dir == "maximize" else -pm_arr
+                better = np.logical_and(feas_mask, np.logical_and(np.isfinite(score_arr), score_arr > best_score))
+                best_score = np.where(better, score_arr, best_score)
+                winner_idx = np.where(better, opt_idx, winner_idx)
+
+        for opt_idx, opt in enumerate(active_opts):
+            win_counts[opt.option_id] += int(np.count_nonzero(winner_idx == opt_idx))
+        if baseline_opt is not None:
+            win_counts[baseline_opt.option_id] += int(np.count_nonzero(winner_idx == -1))
+
+        total_done += cur_n
+        if callable(on_progress):
+            try:
+                on_progress(total_done, mc_trials, f"已完成 {total_done:,} / {mc_trials:,} 次向量化情景仿真")
+            except Exception:  # noqa: BLE001
+                pass
+
+    if total_done <= 0:
+        return breach_probs, win_probs, percentiles, tail_risks, histograms, 0
+
+    for opt in active_opts:
+        oid = opt.option_id
+        breach_probs[oid] = round(breach_counts[oid] / total_done, 4)
+        win_probs[oid] = round(win_counts[oid] / total_done, 4)
+        opt_pcts: dict[str, dict[str, float]] = {}
+        opt_tail: dict[str, dict[str, float]] = {}
+        for mk, chunks in all_metrics_by_opt[oid].items():
+            full = np.concatenate(chunks) if len(chunks) > 1 else chunks[0]
+            finite = full[np.isfinite(full)]
+            if finite.size == 0:
+                continue
+            qs = np.quantile(finite, [0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95])
+            p05, p10, p25, p50, p75, p90, p95 = [round(float(v), 6) for v in qs]
+            opt_pcts[mk] = {
+                "p05": p05,
+                "p10": p10,
+                "p25": p25,
+                "p50": p50,
+                "p75": p75,
+                "p90": p90,
+                "p95": p95,
+            }
+            # 尾部风险（按优化方向确定最差 5% 尾区：maximize 看下尾 <= p05；minimize 看上尾 >= p95）
+            is_min_metric = any(o.name == mk and o.direction == "minimize" for o in objectives)
+            if is_min_metric:
+                tail_slice = finite[finite >= p95]
+                var95 = p95
+            else:
+                tail_slice = finite[finite <= p05]
+                var95 = p05
+            cvar95 = round(float(np.mean(tail_slice)), 6) if tail_slice.size > 0 else var95
+            opt_tail[mk] = {
+                "mean": round(float(np.mean(finite)), 6),
+                "std": round(float(np.std(finite)), 6),
+                "p05": p05,
+                "p95": p95,
+                "var95": var95,
+                "cvar95": cvar95,
+            }
+            if primary_metric and mk == primary_metric:
+                # 裁剪极端 0.2% 离群点生成平滑 20-bin 直方图，确保可视化清晰
+                lo_edge, hi_edge = float(np.quantile(finite, 0.002)), float(np.quantile(finite, 0.998))
+                if math.isclose(lo_edge, hi_edge, abs_tol=1e-9):
+                    lo_edge -= 0.5
+                    hi_edge += 0.5
+                counts, edges = np.histogram(finite, bins=20, range=(lo_edge, hi_edge))
+                histograms[oid] = {
+                    "metric": mk,
+                    "edges": [round(float(e), 4) for e in edges],
+                    "counts": [int(c) for c in counts],
+                    "total": int(finite.size),
+                    "p05": p05,
+                    "p50": p50,
+                    "p95": p95,
+                    "mean": opt_tail[mk]["mean"],
+                }
+        percentiles[oid] = opt_pcts
+        tail_risks[oid] = opt_tail
+
+    if baseline_opt is not None:
+        win_probs[baseline_opt.option_id] = round(win_counts[baseline_opt.option_id] / total_done, 4)
+
+    return breach_probs, win_probs, percentiles, tail_risks, histograms, total_done * len(active_opts)
 
 
 def _percentile(sorted_vals: Sequence[float], q: float) -> float:
@@ -498,65 +802,128 @@ def run_bounded_simulation(
         stress_dists = list(spec.stress_distributions)
 
     breach_probs: dict[str, float] = {}
+    win_probs: dict[str, float] = {}
     percentiles: dict[str, dict[str, dict[str, float]]] = {}
-    mc_trials = int(cfg.get("mc_trials") or (120 if mode in ("auto", "monte_carlo", "lhs", "grid", "optimize") else 0))
+    tail_risks: dict[str, dict[str, dict[str, float]]] = {}
+    histograms: dict[str, dict[str, Any]] = {}
+    raw_mc_trials = cfg.get("mc_trials") if cfg.get("mc_trials") is not None else cfg.get("monte_carlo_trials")
+    mc_trials = int(raw_mc_trials if raw_mc_trials is not None else (120 if mode in ("auto", "monte_carlo", "lhs", "grid", "optimize") else 0))
+    mc_trials = max(0, min(500_000, mc_trials))
+    used_vectorized = False
+    mc_eval_count = 0
 
-    if spec.forward_model_fn is not None and stress_dists and mc_trials > 0:
-        engine_parts.append("monte_carlo")
-        # 将引入的扰动分布显式记入 assumptions（causal_grade = explicit_assumption）
-        for sd in stress_dists:
-            added_assumptions.append(
-                AssumptionItem(
-                    key=f"stress_dist.{sd.variable}",
-                    label=f"压力测试分布：{sd.label}",
-                    value={"kind": sd.kind, "mean": sd.mean, "std": sd.std, "low": sd.low, "high": sd.high},
-                    editable=False,
-                    causal_grade="explicit_assumption",
-                    note=f"固定随机种子 {seed} 下跑 {mc_trials} 次确定性重算（不可控环境扰动）",
+    if not budget.exhausted and stress_dists and mc_trials > 0 and (spec.vectorized_model_fn is not None or spec.forward_model_fn is not None):
+        has_numpy = False
+        if spec.vectorized_model_fn is not None:
+            try:
+                import numpy as _np  # noqa: F401
+
+                has_numpy = True
+            except ImportError:
+                has_numpy = False
+
+        if has_numpy and spec.vectorized_model_fn is not None:
+            active_opt_n = max(1, sum(1 for o in options if not o.is_baseline and o.action_params))
+            if cfg.get("max_evaluations") is not None:
+                rem_budget = max(0, budget.max_evaluations - budget.evaluations)
+                max_allowed_trials = rem_budget // active_opt_n
+                if max_allowed_trials < mc_trials:
+                    mc_trials = max_allowed_trials
+                    budget.exhausted = True
+            if mc_trials > 0:
+                used_vectorized = True
+                engine_parts.append("vectorized_monte_carlo")
+                for sd in stress_dists:
+                    added_assumptions.append(
+                        AssumptionItem(
+                            key=f"stress_dist.{sd.variable}",
+                            label=f"压力测试分布：{sd.label}",
+                            value={"kind": sd.kind, "mean": sd.mean, "std": sd.std, "low": sd.low, "high": sd.high},
+                            editable=False,
+                            causal_grade="explicit_assumption",
+                            note=f"固定随机种子 {seed} 下执行 {mc_trials:,} 次向量化确定性重算（不可控环境扰动）",
+                        )
+                    )
+                (
+                    breach_probs,
+                    win_probs,
+                    percentiles,
+                    tail_risks,
+                    histograms,
+                    mc_eval_count,
+                ) = _run_vectorized_monte_carlo(
+                    spec,
+                    options,
+                    facts=facts,
+                    policy=policy,
+                    assumptions=assumptions,
+                    objectives=objectives,
+                    hard_constraints=hard_constraints,
+                    extra_ctx=extra_ctx,
+                    stress_dists=stress_dists,
+                    mc_trials=mc_trials,
+                    seed=seed,
+                    correlations=cfg.get("correlations"),
+                    on_progress=cfg.get("_on_progress"),
                 )
-            )
-
-        # 为保持所有候选方案在完全相同的外生情景集（Common Random Numbers）上公平对比，先抽样环境情景矩阵
-        scenarios: list[dict[str, float]] = []
-        for _ in range(mc_trials):
-            sc: dict[str, float] = {}
+        elif spec.forward_model_fn is not None:
+            engine_parts.append("monte_carlo")
+            scalar_trials = min(mc_trials, 5000)
             for sd in stress_dists:
-                base_v = float(assumptions.get(sd.variable, 0.0))
-                sc[sd.variable] = _sample_stress_value(sd, base_v, rng)
-            scenarios.append(sc)
+                added_assumptions.append(
+                    AssumptionItem(
+                        key=f"stress_dist.{sd.variable}",
+                        label=f"压力测试分布：{sd.label}",
+                        value={"kind": sd.kind, "mean": sd.mean, "std": sd.std, "low": sd.low, "high": sd.high},
+                        editable=False,
+                        causal_grade="explicit_assumption",
+                        note=f"固定随机种子 {seed} 下执行 {scalar_trials:,} 次确定性重算（不可控环境扰动）",
+                    )
+                )
 
-        for opt in options:
-            if opt.is_baseline:
-                breach_probs[opt.option_id] = 0.0
-                continue
-            if not opt.action_params:
-                continue
-            breaches = 0
-            completed = 0
-            metric_samples: dict[str, list[float]] = {}
-            for sc in scenarios:
-                if not budget.consume():
-                    break
-                res = spec.forward_model_fn(opt.action_params, facts, policy, {**assumptions, **sc})
-                metrics = res.get("projected_metrics") or {}
-                ok, _, _ = evaluate_hard_constraints(hard_constraints, {**extra_ctx, **metrics})
-                if not ok:
-                    breaches += 1
-                completed += 1
-                for mk, mv in metrics.items():
-                    if isinstance(mv, (int, float)) and math.isfinite(float(mv)):
-                        metric_samples.setdefault(mk, []).append(float(mv))
-            if completed > 0:
-                breach_probs[opt.option_id] = round(breaches / completed, 4)
-                opt_pcts: dict[str, dict[str, float]] = {}
-                for mk, vals in metric_samples.items():
-                    sv = sorted(vals)
-                    opt_pcts[mk] = {
-                        "p10": _percentile(sv, 0.10),
-                        "p50": _percentile(sv, 0.50),
-                        "p90": _percentile(sv, 0.90),
-                    }
-                percentiles[opt.option_id] = opt_pcts
+            scenarios: list[dict[str, float]] = []
+            for _ in range(scalar_trials):
+                sc: dict[str, float] = {}
+                for sd in stress_dists:
+                    base_v = float(assumptions.get(sd.variable, 0.0))
+                    sc[sd.variable] = _sample_stress_value(sd, base_v, rng)
+                scenarios.append(sc)
+
+            for opt in options:
+                if opt.is_baseline:
+                    breach_probs[opt.option_id] = 0.0
+                    continue
+                if not opt.action_params:
+                    continue
+                breaches = 0
+                completed = 0
+                metric_samples: dict[str, list[float]] = {}
+                for sc in scenarios:
+                    if not budget.consume():
+                        break
+                    res = spec.forward_model_fn(opt.action_params, facts, policy, {**assumptions, **sc})
+                    metrics = res.get("projected_metrics") or {}
+                    ok, _, _ = evaluate_hard_constraints(hard_constraints, {**extra_ctx, **metrics})
+                    if not ok:
+                        breaches += 1
+                    completed += 1
+                    for mk, mv in metrics.items():
+                        if isinstance(mv, (int, float)) and math.isfinite(float(mv)):
+                            metric_samples.setdefault(mk, []).append(float(mv))
+                if completed > 0:
+                    breach_probs[opt.option_id] = round(breaches / completed, 4)
+                    opt_pcts: dict[str, dict[str, float]] = {}
+                    for mk, vals in metric_samples.items():
+                        sv = sorted(vals)
+                        opt_pcts[mk] = {
+                            "p05": _percentile(sv, 0.05),
+                            "p10": _percentile(sv, 0.10),
+                            "p50": _percentile(sv, 0.50),
+                            "p90": _percentile(sv, 0.90),
+                            "p95": _percentile(sv, 0.95),
+                        }
+                    percentiles[opt.option_id] = opt_pcts
+            mc_trials = scalar_trials
 
     # 3. Goal-Seek 临界安全边际 + Tornado 敏感性
     primary_metric = objectives[0].name if objectives else None
@@ -595,13 +962,18 @@ def run_bounded_simulation(
     summary = SimulationSummary(
         engine="+".join(dict.fromkeys(engine_parts)) if engine_parts else "deterministic",
         seed=seed,
-        evaluations=budget.evaluations,
+        evaluations=budget.evaluations + mc_eval_count,
+        mc_trials=mc_trials if (used_vectorized or breach_probs) else 0,
+        vectorized=used_vectorized,
         feasible_count=feasible_total,
         pareto_count=pareto_selected or sum(1 for o in options if o.feasible and not o.is_baseline),
         budget_exhausted=budget.exhausted,
         elapsed_ms=budget.elapsed_ms(),
         breach_probability_by_option=breach_probs,
+        win_probability_by_option=win_probs,
         percentiles_by_option=percentiles,
+        tail_risk_by_option=tail_risks,
+        histograms_by_option=histograms,
         safety_margins=safety_margins,
         minimal_fixes=minimal_fixes,
         tornado_sensitivity=tornado[:10],

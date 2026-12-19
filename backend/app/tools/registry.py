@@ -158,6 +158,7 @@ def all_specs() -> dict[str, ToolSpec]:
     import app.ledger.querycore  # noqa: F401  触发 caliber_query（K10 的父 Run 工具入口）注册
     import app.tools.ontology  # noqa: F401  触发 ontology_neighbors / source_health 注册
     import app.tools.metrics  # noqa: F401  触发 metric_query（独立语义指标查询）注册
+    import app.tools.decision  # noqa: F401  触发企业决策确定性求解与仿真工具注册
 
     return dict(_REGISTRY)
 
