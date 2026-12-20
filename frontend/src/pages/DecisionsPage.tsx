@@ -753,12 +753,16 @@ export function DecisionsPage() {
         if (Array.isArray(cat.blueprints)) setBlueprints(cat.blueprints)
         const tc = cat.turn_context ?? null
         setTurnContext(tc)
-        const availKeys = new Set((cat.metrics ?? []).map((m) => m.key))
+        const metricByKey = new Map((cat.metrics ?? []).map((m) => [m.key, m]))
         const preMetrics: string[] = []
-        if (metricParam && availKeys.has(metricParam)) preMetrics.push(metricParam)
+        if (metricParam && metricByKey.get(metricParam)?.actionable !== false && metricByKey.has(metricParam)) {
+          preMetrics.push(metricParam)
+        }
         if (tc?.suggestions?.metric_keys?.length) {
           for (const mk of tc.suggestions.metric_keys) {
-            if (availKeys.has(mk) && !preMetrics.includes(mk)) preMetrics.push(mk)
+            if (metricByKey.has(mk) && metricByKey.get(mk)?.actionable !== false && !preMetrics.includes(mk)) {
+              preMetrics.push(mk)
+            }
           }
         }
         if (preMetrics.length > 0) setDataPickMetrics(preMetrics)
@@ -832,12 +836,16 @@ export function DecisionsPage() {
         if (Array.isArray(cat.blueprints)) setBlueprints(cat.blueprints)
         const tc = cat.turn_context ?? null
         setTurnContext(tc)
-        const availKeys = new Set((cat.metrics ?? []).map((m) => m.key))
+        const metricByKey = new Map((cat.metrics ?? []).map((m) => [m.key, m]))
         const preMetrics: string[] = []
-        if (metricParam && availKeys.has(metricParam)) preMetrics.push(metricParam)
+        if (metricParam && metricByKey.get(metricParam)?.actionable !== false && metricByKey.has(metricParam)) {
+          preMetrics.push(metricParam)
+        }
         if (tc?.suggestions?.metric_keys?.length) {
           for (const mk of tc.suggestions.metric_keys) {
-            if (availKeys.has(mk) && !preMetrics.includes(mk)) preMetrics.push(mk)
+            if (metricByKey.has(mk) && metricByKey.get(mk)?.actionable !== false && !preMetrics.includes(mk)) {
+              preMetrics.push(mk)
+            }
           }
         }
         if (preMetrics.length > 0) setDataPickMetrics(preMetrics)
