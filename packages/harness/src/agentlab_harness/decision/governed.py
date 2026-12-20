@@ -18,8 +18,10 @@ import uuid
 
 from agentlab_harness.bus import HarnessBus, harness_bus
 from agentlab_harness.decision.approval import (
+    DEFAULT_REVIEW_DAYS,
     complete_approval,
     compute_fact_fingerprint,
+    harvest_due_outcomes,
     record_outcome,
     submit_for_approval,
 )
@@ -401,8 +403,15 @@ class GovernedDecisionEngine:
         policy_snapshot: dict[str, Any],
         assumptions_snapshot: dict[str, Any],
         owner: str | None,
+        spec: DecisionMethodSpec | None = None,
     ) -> None:
         method_id = output.method_used.method_id if output.method_used else (request.method_id or "")
+        review_days = int(getattr(spec, "default_review_days", DEFAULT_REVIEW_DAYS) or DEFAULT_REVIEW_DAYS)
+        merged_outcome_bindings: dict[str, str] = {}
+        if spec is not None and getattr(spec, "outcome_metric_bindings", None):
+            merged_outcome_bindings.update(dict(spec.outcome_metric_bindings))
+        if request.outcome_metric_bindings:
+            merged_outcome_bindings.update(dict(request.outcome_metric_bindings))
         record = {
             "decision_id": output.decision_id,
             "request_id": output.request_id,
@@ -417,6 +426,8 @@ class GovernedDecisionEngine:
             "chosen_option_id": None,
             "approval_task_id": None,
             "approval_status": "not_submitted",
+            "default_review_days": review_days,
+            "outcome_metric_bindings": merged_outcome_bindings,
             "owner_key": owner,
             "owner": owner,
             "run_id": output.run_id,
@@ -1164,6 +1175,7 @@ class GovernedDecisionEngine:
                 policy_snapshot=merged_policy,
                 assumptions_snapshot=merged_assumptions,
                 owner=owner,
+                spec=spec,
             )
             if self.experimental_enabled and req.reserve_resources and not req.shadow and out.status == "RECOMMENDED":
                 rec_opt = next((o for o in final_options if o.option_id == recommended_id), None)
@@ -1223,6 +1235,7 @@ class GovernedDecisionEngine:
         override_reason_code: str | None = None,
         override_reason_note: str = "",
         comment: str = "",
+        outcome_harvest_days: int | None = None,
         enforce_sod: bool = False,
     ) -> dict[str, Any]:
         return await complete_approval(
@@ -1233,8 +1246,25 @@ class GovernedDecisionEngine:
             override_reason_code=override_reason_code,
             override_reason_note=override_reason_note,
             comment=comment,
+            outcome_harvest_days=outcome_harvest_days,
             enforce_sod=enforce_sod,
             ports=self._ports(),
+        )
+
+    async def harvest_due_outcomes(
+        self,
+        *,
+        now: datetime | None = None,
+        limit: int = 100,
+        owner_key: str | None = None,
+        safe_metric_only: bool = False,
+    ) -> dict[str, Any]:
+        return await harvest_due_outcomes(
+            ports=self._ports(),
+            now=now,
+            limit=limit,
+            owner_key=owner_key,
+            safe_metric_only=safe_metric_only,
         )
 
     async def record_outcome(
@@ -1323,7 +1353,7 @@ class GovernedDecisionEngine:
         decision_id: str,
         raw_exec: Any,
         *,
-        outcome_harvest_days: int = 7,
+        outcome_harvest_days: int | None = None,
     ) -> Any:
         """Stage 6 正式执行写回：支持双开关执行环境、TOCTOU 重验、防重复执行与幂等落账。"""
         from agentlab_harness.decision.execution import execute_decision_stage6
@@ -1357,7 +1387,28 @@ class GovernedDecisionEngine:
             if res.option_id:
                 rec["chosen_option_id"] = res.option_id
             if res.state in ("approved_and_executed", "approved_and_recorded", "auto_executed_l3"):
-                rec.setdefault("outcome_due_at", utc_iso(now_dt + timedelta(days=max(1, int(outcome_harvest_days)))))
+                review_days = max(
+                    1,
+                    min(
+                        365,
+                        int(
+                            outcome_harvest_days
+                            if outcome_harvest_days is not None
+                            else (
+                                getattr(spec, "default_review_days", None)
+                                or rec.get("default_review_days")
+                                or DEFAULT_REVIEW_DAYS
+                            )
+                        ),
+                    ),
+                )
+                review_iso = utc_iso(now_dt + timedelta(days=review_days))
+                rec.setdefault("default_review_days", review_days)
+                rec.setdefault("review_at", review_iso)
+                rec.setdefault("outcome_due_at", review_iso)
+                if spec is not None and getattr(spec, "outcome_metric_bindings", None):
+                    existing_b = dict(rec.get("outcome_metric_bindings") or {})
+                    rec["outcome_metric_bindings"] = {**dict(spec.outcome_metric_bindings), **existing_b}
                 if res.state == "auto_executed_l3" and rec.get("approval_status") in (None, "", "not_submitted"):
                     rec["approval_status"] = "approved"
                     rec["approval_resolved_by"] = req.actor or "l3_guardrail"

@@ -381,6 +381,7 @@ class DecisionOutcomeRequest(BaseModel):
     observed_at: str | None = None
     notes: str = ""
     actor: str = "system"
+    evidence_refs: list[EvidenceRef] = Field(default_factory=list)
 
 
 class DriftReport(BaseModel):

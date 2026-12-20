@@ -155,6 +155,8 @@ class DecisionModel(BaseModel):
     execution_environment: ExecutionEnvironmentKind = "ledger_only"
     freshness_ttl_seconds: int = 1800
     ttl_seconds: int = 14400
+    default_review_days: int = Field(default=30, ge=1, le=365)
+    outcome_metric_bindings: dict[str, str] = Field(default_factory=dict)
     golden_cases: list[dict[str, Any]] = Field(default_factory=list)
     source: Literal["builtin", "custom", "promoted"] = "custom"
     bound_metrics: list[str] = Field(default_factory=list)
@@ -196,6 +198,8 @@ class DecisionModel(BaseModel):
             "default_autonomy": self.default_autonomy,
             "max_autonomy": self.max_autonomy or self.default_autonomy,
             "execution_environment": self.execution_environment,
+            "default_review_days": self.default_review_days,
+            "outcome_metric_bindings": dict(self.outcome_metric_bindings),
             "l3_guardrails": list(self.l3_guardrails),
             "has_simulation": self.simulation is not None and bool(self.simulation.distributions),
             "simulation_trials": self.simulation.trials if self.simulation else 0,

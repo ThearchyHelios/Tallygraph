@@ -99,6 +99,7 @@ export function ModelLibrary() {
   const [approvalPolicy, setApprovalPolicy] = useState<'any' | 'all'>('any')
   const [maxAutonomy, setMaxAutonomy] = useState<'L1' | 'L2' | 'L3'>('L2')
   const [executionEnv, setExecutionEnv] = useState<'ledger_only' | 'simulated' | 'live'>('ledger_only')
+  const [defaultReviewDays, setDefaultReviewDays] = useState('30')
   const [l3GuardrailsText, setL3GuardrailsText] = useState('')
   const [description, setDescription] = useState('')
   const [constraintsText, setConstraintsText] = useState('')
@@ -138,6 +139,7 @@ export function ModelLibrary() {
     setMaxAutonomy(rawMax === 'L1' || rawMax === 'L3' ? rawMax : 'L2')
     const rawEnv = m.execution_environment ?? 'ledger_only'
     setExecutionEnv(rawEnv === 'simulated' || rawEnv === 'live' ? rawEnv : 'ledger_only')
+    setDefaultReviewDays(String(m.default_review_days ?? 30))
     setL3GuardrailsText((m.l3_guardrails ?? []).join('\n'))
     setDescription(m.description || '')
     setConstraintsText((m.hard_constraints ?? []).join('\n'))
@@ -201,6 +203,7 @@ export function ModelLibrary() {
           approval_policy: approvalPolicy,
           max_autonomy: maxAutonomy,
           execution_environment: executionEnv,
+          default_review_days: Math.max(1, Math.min(365, Math.round(Number(defaultReviewDays) || 30))),
           l3_guardrails: parsedGuardrails,
           description: description.trim(),
           facts: editingFacts,
@@ -405,6 +408,7 @@ export function ModelLibrary() {
                               approval_policy: approvalPolicy,
                               max_autonomy: maxAutonomy,
                               execution_environment: executionEnv,
+                              default_review_days: Math.max(1, Math.min(365, Math.round(Number(defaultReviewDays) || 30))),
                               l3_guardrails: l3GuardrailsText
                                 .split('\n')
                                 .map((s) => s.trim())
@@ -515,7 +519,7 @@ export function ModelLibrary() {
                           </select>
                         </label>
                       </div>
-                      <label className="space-y-1 text-2xs sm:col-span-2">
+                      <label className="space-y-1 text-2xs">
                         <span className="font-medium text-dim">执行写回环境（外部调用须同时开启服务端开关）</span>
                         <select
                           className="field w-full text-xs"
@@ -527,6 +531,19 @@ export function ModelLibrary() {
                           <option value="simulated">模拟演练（生成演练回执）</option>
                           <option value="live">真实外部调用（须服务端开启写回总开关）</option>
                         </select>
+                      </label>
+                      <label className="space-y-1 text-2xs">
+                        <span className="font-medium text-dim">默认自动复盘周期（天，1–365）</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={365}
+                          step={1}
+                          className="field tnum w-full text-xs"
+                          value={defaultReviewDays}
+                          onChange={(e) => setDefaultReviewDays(e.target.value)}
+                          data-model-review-days=""
+                        />
                       </label>
                     </div>
                     <label className="block space-y-1 text-2xs">

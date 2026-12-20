@@ -22,9 +22,56 @@ from agentlab_harness.decision.schema import (
     DecisionOutcomeRequest,
     DecisionOutput,
     DriftReport,
+    EvidenceRef,
     OVERRIDE_REASON_LABELS,
+    parse_utc_iso,
     utc_iso,
 )
+
+DEFAULT_REVIEW_DAYS = 30
+
+
+async def _resolve_review_config(
+    rec: dict[str, Any],
+    ports: DecisionPorts,
+    explicit_days: int | None = None,
+) -> tuple[int, dict[str, str]]:
+    """解析受管决策的复盘周期（天）与事后自动取数口径绑定。"""
+    model_days: int | None = None
+    model_bindings: dict[str, str] = {}
+    mid = str(rec.get("model_id") or "").split("@", 1)[0] or str(rec.get("method_id") or "").split("@", 1)[0]
+    if mid:
+        try:
+            raw_m = await ports.repository.get_model(mid)
+            if raw_m is None:
+                from agentlab_harness.decision.models.builtin import get_builtin_model
+
+                bm = get_builtin_model(mid)
+                if bm is not None:
+                    raw_m = bm.model_dump(mode="python")
+            if isinstance(raw_m, dict):
+                if raw_m.get("default_review_days") is not None:
+                    model_days = int(raw_m["default_review_days"])
+                if isinstance(raw_m.get("outcome_metric_bindings"), dict):
+                    model_bindings.update({str(k): str(v) for k, v in raw_m["outcome_metric_bindings"].items() if str(v or "").strip()})
+        except Exception:  # noqa: BLE001
+            pass
+
+    if isinstance(rec.get("outcome_metric_bindings"), dict):
+        model_bindings.update({str(k): str(v) for k, v in rec["outcome_metric_bindings"].items() if str(v or "").strip()})
+    req_data = rec.get("request")
+    if isinstance(req_data, dict) and isinstance(req_data.get("outcome_metric_bindings"), dict):
+        model_bindings.update({str(k): str(v) for k, v in req_data["outcome_metric_bindings"].items() if str(v or "").strip()})
+
+    if explicit_days is not None:
+        days = max(1, min(365, int(explicit_days)))
+    elif rec.get("default_review_days") is not None:
+        days = max(1, min(365, int(rec["default_review_days"])))
+    elif model_days is not None:
+        days = max(1, min(365, model_days))
+    else:
+        days = DEFAULT_REVIEW_DAYS
+    return days, model_bindings
 
 
 class ExampleFactsApprovalError(ValueError):
@@ -143,7 +190,7 @@ async def complete_approval(
     override_reason_code: str | None = None,
     override_reason_note: str = "",
     comment: str = "",
-    outcome_harvest_days: int = 7,
+    outcome_harvest_days: int | None = None,
     enforce_sod: bool = False,
     ports: DecisionPorts | None = None,
 ) -> dict[str, Any]:
@@ -177,8 +224,14 @@ async def complete_approval(
         rec["override_reason_note"] = str(override_reason_note or "").strip()
 
     if approved:
+        review_days, merged_outcome_bindings = await _resolve_review_config(rec, eff_ports, outcome_harvest_days)
+        review_at_iso = utc_iso(now_dt + timedelta(days=review_days))
         rec["execution_state"] = "approved_and_recorded"
-        rec["outcome_due_at"] = utc_iso(now_dt + timedelta(days=max(1, int(outcome_harvest_days))))
+        rec["default_review_days"] = review_days
+        rec["review_at"] = review_at_iso
+        rec["outcome_due_at"] = review_at_iso
+        if merged_outcome_bindings:
+            rec["outcome_metric_bindings"] = merged_outcome_bindings
         rec["execution"] = {
             "decision_id": decision_id,
             "option_id": opt_id,
@@ -281,6 +334,7 @@ async def record_outcome(
         "observed_at": obs_ts,
         "notes": req.notes,
         "actor": req.actor,
+        "evidence_refs": [e.model_dump(mode="json") for e in (req.evidence_refs or [])],
         "drift_report": report.model_dump(),
     }
     rec["outcome"] = outcome_payload
@@ -290,9 +344,126 @@ async def record_outcome(
     return rec, report
 
 
+async def harvest_due_outcomes(
+    *,
+    ports: DecisionPorts | None = None,
+    now: datetime | None = None,
+    limit: int = 100,
+    owner_key: str | None = None,
+    safe_metric_only: bool = False,
+) -> dict[str, Any]:
+    """扫描已到期且未回填结果的受管决策单，按模型/请求绑定的实测口径自动取数并计算偏差。"""
+    eff_ports = ports or get_decision_ports()
+    ref_now = now or datetime.now(timezone.utc)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=timezone.utc)
+    ref_iso = utc_iso(ref_now)
+    principal = eff_ports.current_principal()
+
+    rows = await eff_ports.repository.list_records(owner_key=owner_key, limit=limit)
+    checked = 0
+    due_count = 0
+    harvested: list[dict[str, Any]] = []
+    due_without_bindings: list[str] = []
+    errors: list[dict[str, str]] = []
+
+    for rec in rows:
+        checked += 1
+        did = str(rec.get("decision_id") or "")
+        if not did or rec.get("outcome") is not None:
+            continue
+        exec_state = str(rec.get("execution_state") or "")
+        is_ready = rec.get("approval_status") == "approved" or exec_state in (
+            "approved_and_executed",
+            "approved_and_recorded",
+            "auto_executed_l3",
+        )
+        if not is_ready:
+            continue
+        exec_rec = rec.get("execution") if isinstance(rec.get("execution"), dict) else {}
+        is_sim_or_shadow = bool(
+            rec.get("shadow_mode")
+            or exec_rec.get("shadow_mode")
+            or any(
+                isinstance(r, dict) and r.get("environment") == "simulated"
+                for r in (exec_rec.get("action_receipts") or [])
+            )
+        )
+        if is_sim_or_shadow:
+            continue
+        due_dt = parse_utc_iso(rec.get("review_at") or rec.get("outcome_due_at"))
+        if due_dt is None or due_dt > ref_now:
+            continue
+        due_count += 1
+
+        _, bindings = await _resolve_review_config(rec, eff_ports)
+        if safe_metric_only:
+            bindings = {k: v for k, v in bindings.items() if str(v or "").strip().lower().startswith("metric://")}
+        if not bindings:
+            due_without_bindings.append(did)
+            continue
+
+        try:
+            payload = await eff_ports.fact_source.resolve(
+                [],
+                fact_bindings=bindings,
+                as_of_iso=ref_iso,
+                principal=principal,
+            )
+            numeric_actuals: dict[str, float] = {}
+            for k, gf in (payload.facts or {}).items():
+                val = gf.get("value") if isinstance(gf, dict) else getattr(gf, "value", gf)
+                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                    numeric_actuals[str(k)] = float(val)
+            if not numeric_actuals:
+                due_without_bindings.append(did)
+                continue
+            ev_objs = [
+                e if isinstance(e, EvidenceRef) else EvidenceRef.model_validate(e)
+                for e in (payload.evidence_refs or [])
+                if isinstance(e, (EvidenceRef, dict))
+            ]
+            _, report = await record_outcome(
+                did,
+                DecisionOutcomeRequest(
+                    actual_metrics=numeric_actuals,
+                    observed_at=ref_iso,
+                    notes="到达复盘窗口，系统按绑定指标自动回填实测值",
+                    actor="auto_harvest",
+                    evidence_refs=ev_objs,
+                ),
+                ports=eff_ports,
+            )
+            harvested.append(
+                {
+                    "decision_id": did,
+                    "actual_metrics": numeric_actuals,
+                    "drifted": report.drifted,
+                    "max_abs_relative_drift": report.max_abs_relative_drift,
+                    "evidence_count": len(payload.evidence_refs or []),
+                }
+            )
+        except Exception as exc:  # noqa: BLE001
+            errors.append({"decision_id": did, "error": str(exc)})
+
+    return {
+        "checked": checked,
+        "due_count": due_count,
+        "harvested_count": len(harvested),
+        "skipped_count": len(due_without_bindings),
+        "harvested": harvested,
+        "due_without_bindings": due_without_bindings,
+        "errors": errors,
+        "run_at": ref_iso,
+    }
+
+
 __all__ = [
+    "DEFAULT_REVIEW_DAYS",
+    "ExampleFactsApprovalError",
     "complete_approval",
     "compute_fact_fingerprint",
+    "harvest_due_outcomes",
     "record_outcome",
     "submit_for_approval",
 ]

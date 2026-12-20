@@ -444,6 +444,7 @@ KEY_ROUTES: dict[tuple[str, str], KeyRoute] = {
     ("POST", "/api/decision-models/{model_id}/replay"): KeyRoute("harness.run", "在历史决策快照上回放候选策略并对比影响"),
     ("POST", "/api/decision-models/{model_id}/calibration/accept"): KeyRoute("harness.run", "采纳校准建议并生成受管模型新草稿版本"),
     ("POST", "/api/decisions"): KeyRoute("harness.run", "执行路径 B 受管决策评估（支持后台作业）"),
+    ("POST", "/api/decisions/harvest-outcomes"): KeyRoute("harness.run", "扫描到期受管决策并按绑定口径自动回填实测结果"),
     ("POST", "/api/decisions/{decision_id}/submit-approval"): KeyRoute("harness.run", "为受管决策单提交待办审批任务"),
     ("POST", "/api/decisions/{decision_id}/execute"): KeyRoute("harness.run", "执行受管决策 Stage 6 落账或外部写回"),
     ("POST", "/api/decisions/{decision_id}/rollback"): KeyRoute("harness.run", "对已执行的受管决策发起逆序补偿回滚"),

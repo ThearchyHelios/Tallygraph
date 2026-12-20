@@ -1305,7 +1305,8 @@ class PlatformApprovalPort:
         import os as _os
 
         live_flag = _os.environ.get("AGENTLAB_DECISION_LIVE_WRITEBACK", "").strip().lower() in ("1", "true", "yes", "on")
-        if environment in ("test", "prod") and live_flag:
+        if environment in ("test", "prod", "live") and live_flag:
+            ep_env = "test" if environment == "test" else "prod"
             async with SessionLocal() as cap_db:
                 cap_row = await cap_db.get(Capability, step.capability)
                 if cap_row is not None:
@@ -1315,7 +1316,7 @@ class PlatformApprovalPort:
                             cap_db,
                             cap_row,
                             dict(step.args),
-                            environment=environment,
+                            environment=ep_env,
                             idem_key=idempotency_key,
                             on_behalf=actor,
                             run_id=decision.run_id,

@@ -152,6 +152,18 @@ export const decisions = {
   tableSample: (body: { datasource: string; table: string; limit?: number }) =>
     post<DecisionTableSample>('/decisions/table-sample', body),
 
+  harvestOutcomes: (body: { now?: string; limit?: number } = {}) =>
+    post<{
+      checked: number
+      due_count: number
+      harvested_count: number
+      skipped_count: number
+      harvested: Array<Record<string, unknown>>
+      due_without_bindings: string[]
+      errors: Array<{ decision_id: string; error: string }>
+      run_at: string
+    }>('/decisions/harvest-outcomes', body),
+
   createWorksheet: (body: {
     problem?: string
     turn_id?: string | null
