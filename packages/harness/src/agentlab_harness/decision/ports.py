@@ -46,6 +46,21 @@ class MetricInfo(BaseModel):
     stats: dict[str, Any] = Field(default_factory=dict)
 
 
+class ForecastInterval(BaseModel):
+    """语义指标的区间预测结果（P10 / P50 / P90，供工作表模拟分布使用）。"""
+
+    metric_key: str
+    horizon: int = 1
+    p10: float
+    p50: float
+    p90: float
+    mean: float
+    std: float
+    unit: str = ""
+    method: str = "damped_holt"
+    note: str = ""
+
+
 class EntityInfo(BaseModel):
     """标准业务实体元数据。"""
 
@@ -152,6 +167,14 @@ class CatalogPort(Protocol):
         limit: int = 60,
         principal: Any = None,
     ) -> MetricInfo | None: ...
+
+    async def forecast_metric(
+        self,
+        metric_key: str,
+        *,
+        horizon: int = 1,
+        principal: Any = None,
+    ) -> ForecastInterval | None: ...
 
 
 @runtime_checkable

@@ -564,6 +564,49 @@ async def _collect_measured_parameters(
             continue
         dim = infer_dimension(unit=hist.unit, key=hist.key, label=hist.name)
         norm_hist_unit = _normalize_unit(hist.unit)
+
+        # C2：优先使用预测区间（未来导向问题）或历史 P10–P90 分位数，取代固定 0.5–1.5 倍区间
+        param_range = _default_range(val, dim)
+        param_dist: dict[str, Any] | None = None
+        dist_source: Any = "ai_assumption"
+        dist_note = ""
+        hist_count = int(st.get("count") or 1)
+        is_future_q = any(tok in q_low for tok in ("下月", "下周", "下季", "未来", "预计", "预测", "明年", "next"))
+        fc_obj = None
+        fc_fn = getattr(ports.catalog, "forecast_metric", None)
+        if callable(fc_fn) and is_future_q:
+            try:
+                fc_obj = await fc_fn(mk, horizon=1, principal=principal)
+            except Exception:  # noqa: BLE001
+                fc_obj = None
+        if fc_obj is not None and float(getattr(fc_obj, "p90", 0.0)) > float(getattr(fc_obj, "p10", 0.0)):
+            fc_p10 = round(float(fc_obj.p10), 4)
+            fc_p50 = round(float(fc_obj.p50), 4)
+            fc_p90 = round(float(fc_obj.p90), 4)
+            fc_std = round(max(1e-6, float(getattr(fc_obj, "std", (fc_p90 - fc_p10) / 3.29))), 4)
+            val = fc_p50 if fc_p50 > 0 else val
+            param_range = (fc_p10, fc_p90)
+            param_dist = {"kind": "normal", "mean": fc_p50, "std": fc_std, "low": fc_p10, "high": fc_p90, "enabled": True}
+            dist_source = "forecast"
+            dist_note = getattr(fc_obj, "note", "") or "区间预测（P10–P90）"
+        else:
+            p10_v = _safe_float(st.get("p10"))
+            p90_v = _safe_float(st.get("p90"))
+            std_v = _safe_float(st.get("std"))
+            if hist_count >= 3 and p10_v is not None and p90_v is not None and p90_v > p10_v:
+                param_range = (round(p10_v, 4), round(p90_v, 4))
+                eff_std = round(std_v if (std_v is not None and std_v > 0) else (p90_v - p10_v) / 3.29, 4)
+                param_dist = {
+                    "kind": "normal",
+                    "mean": round(val, 4),
+                    "std": eff_std,
+                    "low": round(p10_v, 4),
+                    "high": round(p90_v, 4),
+                    "enabled": True,
+                }
+                dist_source = "history"
+                dist_note = f"历史 {hist_count} 期（P10–P90）"
+
         target_key = "baseline_metric"
         if target_key in seen_keys:
             # 受管口径优先覆盖同位置问数快照基线（带真实单位和名称）
@@ -575,11 +618,14 @@ async def _collect_measured_parameters(
                     value=round(val, 4),
                     provenance="measured",
                     source=f"受管口径「{hist.name}」（metric://{hist.key}）",
-                    range=_default_range(val, dim),
+                    range=param_range,
                     dimension=dim,
-                    note=f"近 {int(st.get('count') or 1)} 期实测均值",
+                    note=dist_note or f"近 {hist_count} 期实测均值",
                     evidence_grade="deterministic_formula",
                     evidence_source=f"metric://{hist.key}",
+                    distribution=param_dist,
+                    distribution_source=dist_source,
+                    distribution_note=dist_note,
                 )
                 notes.append(f"已绑定受管口径「{hist.name}」（metric://{hist.key}）作为实测基线。")
                 continue
@@ -593,11 +639,14 @@ async def _collect_measured_parameters(
                 value=round(val, 4),
                 provenance="measured",
                 source=f"受管口径「{hist.name}」（metric://{hist.key}）",
-                range=_default_range(val, dim),
+                range=param_range,
                 dimension=dim,
-                note=f"近 {int(st.get('count') or 1)} 期实测均值",
+                note=dist_note or f"近 {hist_count} 期实测均值",
                 evidence_grade="deterministic_formula",
                 evidence_source=f"metric://{hist.key}",
+                distribution=param_dist,
+                distribution_source=dist_source,
+                distribution_note=dist_note,
             )
         )
         notes.append(f"已绑定受管口径「{hist.name}」（metric://{hist.key}）作为实测基线。")
@@ -2289,7 +2338,7 @@ def simulate_worksheet(
             cfg_src = dict(p.distribution)
         if distributions and isinstance(distributions.get(p.key), Mapping):
             cfg_src = {**cfg_src, **dict(distributions[p.key])}
-        default_enabled = p.provenance == "assumption"
+        default_enabled = p.provenance == "assumption" or p.distribution_source in ("history", "forecast")
         enabled = bool(cfg_src.get("enabled", default_enabled))
         cur_val = base_values[p.key]
         lo = _safe_float(cfg_src.get("low"))
@@ -2300,7 +2349,7 @@ def simulate_worksheet(
             hi = float(p.range[1])
         if hi < lo:
             lo, hi = hi, lo
-        kind = str(cfg_src.get("kind") or "triangular").strip().lower()
+        kind = str(cfg_src.get("kind") or ("normal" if p.distribution_source in ("history", "forecast") else "triangular")).strip().lower()
         if kind not in ("triangular", "normal", "uniform"):
             kind = "triangular"
         if not enabled or (kind in ("triangular", "uniform") and math.isclose(hi, lo, abs_tol=1e-12)):
@@ -2319,6 +2368,8 @@ def simulate_worksheet(
             "key": p.key,
             "label": p.label,
             "provenance": p.provenance,
+            "distribution_source": p.distribution_source,
+            "distribution_note": p.distribution_note,
             "kind": kind,
             "low": lo,
             "high": hi,
@@ -2332,6 +2383,8 @@ def simulate_worksheet(
                 "key": p.key,
                 "label": p.label,
                 "provenance": p.provenance,
+                "distribution_source": p.distribution_source,
+                "distribution_note": p.distribution_note,
                 "kind": kind,
                 "low": round(lo, 6),
                 "high": round(hi, 6),
@@ -2476,6 +2529,17 @@ def simulate_worksheet(
         except Exception:  # noqa: BLE001
             pass
 
+    ai_cnt = sum(1 for m in perturbed_meta if m.get("distribution_source") == "ai_assumption")
+    hist_cnt = sum(1 for m in perturbed_meta if m.get("distribution_source") == "history")
+    fc_cnt = sum(1 for m in perturbed_meta if m.get("distribution_source") == "forecast")
+    note_parts = ["参数之间按相互独立处理"]
+    if hist_cnt > 0 or fc_cnt > 0:
+        note_parts.append(f"含历史统计分布 {hist_cnt} 项、区间预测分布 {fc_cnt} 项")
+    if ai_cnt > 0:
+        note_parts.append(f"其中有 {ai_cnt} 个关键参数的波动区间仍是 AI 假设，并非实测分布")
+    else:
+        note_parts.append("全部扰动区间均来自历史统计或区间预测")
+
     return WorksheetSimulationResult(
         worksheet_id=ws.worksheet_id,
         trials=eff_trials,
@@ -2490,7 +2554,10 @@ def simulate_worksheet(
         breach_probability_by_option=breach_probs,
         percentiles_by_option=percentiles,
         perturbed_parameters=perturbed_meta,
-        assumptions_note="参数之间按相互独立处理；分布来自假设区间，不是实测分布。",
+        ai_assumption_param_count=ai_cnt,
+        history_param_count=hist_cnt,
+        forecast_param_count=fc_cnt,
+        assumptions_note="；".join(note_parts) + "。",
     )
 
 

@@ -260,6 +260,8 @@ export interface WorksheetParameter {
   evidence_grade?: CausalGrade
   evidence_source?: string | null
   distribution?: Record<string, unknown> | null
+  distribution_source?: 'history' | 'forecast' | 'ai_assumption' | 'user_defined'
+  distribution_note?: string
 }
 
 export interface WorksheetObjective {
@@ -416,7 +418,12 @@ export interface WorksheetSimulationResult {
     mode?: number | null
     mean?: number | null
     std?: number | null
+    distribution_source?: 'history' | 'forecast' | 'ai_assumption' | 'user_defined'
+    distribution_note?: string
   }>
+  ai_assumption_param_count?: number
+  history_param_count?: number
+  forecast_param_count?: number
   assumptions_note: string
 }
 

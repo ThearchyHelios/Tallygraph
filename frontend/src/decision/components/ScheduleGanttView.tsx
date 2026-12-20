@@ -132,13 +132,8 @@ export function ScheduleGanttView({
             data-gantt-solver-status={current.solver_status || 'UNKNOWN'}
           >
             {isOptimal ? <CheckCircle2 size={11} aria-hidden /> : <AlertTriangle size={11} aria-hidden />}
-            {current.optimality_note || current.solver_status}
+            {current.optimality_note || (isOptimal ? '已证明是最优排程' : current.solver_status)}
           </span>
-          {current.optimality_gap_pct != null && (
-            <span className="tnum text-dim">
-              最优性差距：{current.optimality_gap_pct.toFixed(2)}%
-            </span>
-          )}
         </div>
         <div className="flex flex-wrap items-center gap-3 tnum text-dim">
           <span>工单数：{tasks.length}</span>

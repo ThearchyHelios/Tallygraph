@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import time
 from typing import Any
 
 from agentlab_harness.decision.schema import DecisionOption, EvidenceRef
@@ -192,6 +193,46 @@ def _summarize_schedule(
     }
 
 
+def _build_greedy_hint(
+    jobs: list[dict[str, Any]],
+    lines: list[str],
+    changeover_hours: float,
+    *,
+    weighted: bool,
+) -> dict[int, tuple[int, int]]:
+    """确定性 WSPT/EDD 启发式热启动，为 CP-SAT 立即提供可行解上界（返回 job_idx -> (line_idx, start_scaled)）。"""
+    line_idx_map = {ln: idx for idx, ln in enumerate(lines)}
+    setup_scaled = int(round(max(0.0, changeover_hours) * _SCALE))
+    order = sorted(
+        range(len(jobs)),
+        key=lambda j: (
+            jobs[j]["due_hour"] / max(0.5, jobs[j]["weight"]) if weighted else jobs[j]["due_hour"],
+            -jobs[j]["weight"],
+            jobs[j]["duration_hours"],
+            jobs[j]["job_id"],
+        ),
+    )
+    line_clock = [0 for _ in lines]
+    line_last_fam: list[str | None] = [None for _ in lines]
+    hint: dict[int, tuple[int, int]] = {}
+    for j in order:
+        job = jobs[j]
+        elig_m = [line_idx_map[ln] for ln in job["eligible_lines"] if ln in line_idx_map] or list(range(len(lines)))
+        best_m = elig_m[0]
+        best_start = 10**9
+        for m in elig_m:
+            su = 0 if (line_last_fam[m] is None or line_last_fam[m] == job["family"]) else setup_scaled
+            st = line_clock[m] + su
+            if st < best_start:
+                best_start = st
+                best_m = m
+        dur_s = max(1, int(round(job["duration_hours"] * _SCALE)))
+        hint[j] = (best_m, best_start)
+        line_clock[best_m] = best_start + dur_s
+        line_last_fam[best_m] = job["family"]
+    return hint
+
+
 def _solve_cp_sat(
     jobs: list[dict[str, Any]],
     lines: list[str],
@@ -204,9 +245,13 @@ def _solve_cp_sat(
     seed: int = 42,
     time_limit_s: float = 3.0,
 ) -> dict[str, Any]:
-    """用 OR-Tools CP-SAT 建立精确多产线带换型排序模型，返回排程明细与最优性差距。"""
+    """用 OR-Tools CP-SAT 分层求解：
+    - 第一层：只最小化（加权）延误，最优性差距严格只针对延误计算；
+    - 第二层：锁定第一层延误上界，最小化换型耗时与总完工时间。
+    """
     from ortools.sat.python import cp_model
 
+    t_start = time.monotonic()
     model = cp_model.CpModel()
     n_jobs = len(jobs)
     n_lines = len(lines)
@@ -258,7 +303,6 @@ def _solve_cp_sat(
         model.AddExactlyOne(p_vars)
 
     changeover_terms: list[Any] = []
-    # 针对大规模算例（如 30+ 工单），记录每条产线内部顺序弧变量以精确建模换型时间
     for m in range(n_lines):
         m_jobs = line_jobs[m]
         if not m_jobs:
@@ -270,19 +314,14 @@ def _solve_cp_sat(
         model.AddNoOverlap(intervals)
 
         if setup_scaled > 0 and len(m_jobs) <= 35:
-            # 节点 0 表示产线虚拟起止点，节点 1..k 表示 m_jobs[0..k-1]
-            k = len(m_jobs)
             arcs: list[tuple[int, int, Any]] = []
-            # 产线空闲自环 0 -> 0：当且仅当该产线没有任何工单时允许
             line_empty = model.NewBoolVar(f"empty_{m}")
             model.Add(sum(pres[(j, m)] for j in m_jobs) == 0).OnlyEnforceIf(line_empty)
             model.Add(sum(pres[(j, m)] for j in m_jobs) >= 1).OnlyEnforceIf(line_empty.Not())
             arcs.append((0, 0, line_empty))
 
             for idx_i, ji in enumerate(m_jobs, start=1):
-                # 若工单未分到本产线，自环 idx_i -> idx_i
                 arcs.append((idx_i, idx_i, pres[(ji, m)].Not()))
-                # 从虚拟起点出发 / 回到虚拟终点
                 first_b = model.NewBoolVar(f"arc_{m}_0_{idx_i}")
                 last_b = model.NewBoolVar(f"arc_{m}_{idx_i}_0")
                 model.AddImplication(first_b, pres[(ji, m)])
@@ -303,13 +342,20 @@ def _solve_cp_sat(
                     arcs.append((idx_i, idx_j, arc_b))
             model.AddCircuit(arcs)
 
-    # 复合目标：主目标为加权/总延误，次目标为换型时间与完工时间
-    tard_obj = sum(weights_int[j] * tardiness[j] for j in range(n_jobs))
-    setup_obj = sum(changeover_terms) if changeover_terms else 0
-    model.Minimize(tard_obj * 100 + setup_obj * 5 + makespan)
+    # 启发式热启动提示，加速大规模（30+ 单）在 ARM 机器上的首次可行解定位
+    greedy = _build_greedy_hint(jobs, lines, changeover_hours, weighted=weighted)
+    for j, (hm, hstart) in greedy.items():
+        if (j, hm) in pres:
+            model.AddHint(pres[(j, hm)], 1)
+            model.AddHint(job_starts[j], hstart)
 
+    # 第一层目标：仅最小化（加权）延误，使最优性差距严格反映延误指标
+    tard_obj = sum(weights_int[j] * tardiness[j] for j in range(n_jobs))
+    model.Minimize(tard_obj)
+
+    layer1_budget = max(0.25, float(time_limit_s) * 0.78)
     solver = cp_model.CpSolver()
-    solver.parameters.max_time_in_seconds = max(0.2, float(time_limit_s))
+    solver.parameters.max_time_in_seconds = layer1_budget
     solver.parameters.random_seed = int(seed)
     solver.parameters.num_search_workers = 1  # 单线程确定性求解，确保同种子结果 100% 稳定
 
@@ -322,29 +368,60 @@ def _solve_cp_sat(
             "optimality_gap_pct": None,
             "objective_value": None,
             "best_bound": None,
+            "elapsed_seconds": round(time.monotonic() - t_start, 2),
             "metrics": {},
             "tasks": [],
         }
 
     obj_val = float(solver.ObjectiveValue())
     bound_val = float(solver.BestObjectiveBound())
-    if status == cp_model.OPTIMAL:
+    if status == cp_model.OPTIMAL or obj_val <= 1e-9:
+        status_name = "OPTIMAL"
         gap_pct = 0.0
-    elif abs(obj_val) <= 1e-9:
-        gap_pct = 0.0 if abs(bound_val) <= 1e-9 else 100.0
     else:
-        gap_pct = round(max(0.0, abs(obj_val - bound_val) / max(1.0, abs(obj_val)) * 100.0), 2)
+        gap_pct = round(max(0.0, (obj_val - max(0.0, bound_val)) / max(1e-9, obj_val) * 100.0), 2)
+
+    # 记录第一层解作为兜底与热启动
+    best_starts = [solver.Value(job_starts[j]) for j in range(n_jobs)]
+    best_ends = [solver.Value(job_ends[j]) for j in range(n_jobs)]
+    best_line_idx = [
+        next((m for m in range(n_lines) if (j, m) in pres and solver.Value(pres[(j, m)]) == 1), 0)
+        for j in range(n_jobs)
+    ]
+
+    # 第二层目标：锁定第一层最优延误，优化换型耗时与总完工时间（共享剩余时间预算）
+    rem_budget = min(0.6, float(time_limit_s) - (time.monotonic() - t_start))
+    if rem_budget >= 0.12:
+        model.ClearHints()
+        for j in range(n_jobs):
+            model.AddHint(job_starts[j], best_starts[j])
+            for m in range(n_lines):
+                if (j, m) in pres:
+                    model.AddHint(pres[(j, m)], 1 if m == best_line_idx[j] else 0)
+        model.Add(tard_obj <= int(round(obj_val)))
+        setup_obj = sum(changeover_terms) if changeover_terms else 0
+        model.Minimize(setup_obj * 5 + makespan)
+        solver2 = cp_model.CpSolver()
+        solver2.parameters.max_time_in_seconds = rem_budget
+        solver2.parameters.random_seed = int(seed)
+        solver2.parameters.num_search_workers = 1
+        st2 = solver2.Solve(model)
+        if st2 in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+            best_starts = [solver2.Value(job_starts[j]) for j in range(n_jobs)]
+            best_ends = [solver2.Value(job_ends[j]) for j in range(n_jobs)]
+            best_line_idx = [
+                next((m for m in range(n_lines) if (j, m) in pres and solver2.Value(pres[(j, m)]) == 1), 0)
+                for j in range(n_jobs)
+            ]
+
+    elapsed_s = round(time.monotonic() - t_start, 2)
 
     # 提取按产线排序的排程明细并精确核算换型时间
     raw_by_line: dict[str, list[tuple[float, dict[str, Any]]]] = {ln: [] for ln in lines}
     for j, job in enumerate(jobs):
-        assigned_line = lines[0]
-        for m, ln in enumerate(lines):
-            if (j, m) in pres and solver.Value(pres[(j, m)]) == 1:
-                assigned_line = ln
-                break
-        st_h = round(solver.Value(job_starts[j]) / _SCALE, 2)
-        en_h = round(solver.Value(job_ends[j]) / _SCALE, 2)
+        assigned_line = lines[best_line_idx[j]]
+        st_h = round(best_starts[j] / _SCALE, 2)
+        en_h = round(best_ends[j] / _SCALE, 2)
         raw_by_line[assigned_line].append((st_h, {**job, "start_hour": st_h, "end_hour": en_h, "line": assigned_line}))
 
     tasks: list[dict[str, Any]] = []
@@ -378,11 +455,12 @@ def _solve_cp_sat(
         tasks=tasks,
         solver_status=status_name,
         optimality_gap_pct=gap_pct,
-        objective_value=obj_val,
-        best_bound=bound_val,
+        objective_value=round(obj_val / (_SCALE * 10.0), 4),
+        best_bound=round(max(0.0, bound_val) / (_SCALE * 10.0), 4),
         total_changeover=total_changeover,
     )
     summary["feasible_cp"] = True
+    summary["elapsed_seconds"] = elapsed_s
     return summary
 
 
@@ -420,105 +498,86 @@ def seq_check_eligibility(facts: dict[str, Any], policy: dict[str, Any]) -> dict
 
 
 def seq_solve(facts: dict[str, Any], policy: dict[str, Any], assumptions: dict[str, Any]) -> dict[str, Any]:
-    """多工单多产线排序求解入口：输出 CP-SAT 加权最优、等权最优与当前排程基线三套对比方案。"""
+    """多工单多产线分层排序求解入口：所有方案共享同一总时间预算，最优性差距严格针对延误指标计算。"""
+    t0_all = time.monotonic()
     jobs, lines = _normalize_jobs_and_lines(facts)
     changeover_hours = float(facts.get("changeover_hours", assumptions.get("changeover_hours", 1.0)))
     seed = int(facts.get("seed", assumptions.get("seed", 42)))
-    time_limit_s = float(facts.get("time_limit_seconds", assumptions.get("time_limit_seconds", 2.5)))
+    total_budget_s = max(0.8, float(facts.get("time_limit_seconds", assumptions.get("time_limit_seconds", 4.0))))
+    deadline = t0_all + total_budget_s
     max_tard_policy = policy.get("max_tardiness_hours")
     vip_tard_policy = policy.get("max_vip_tardiness_hours")
 
     # 1. 基线方案：维持当前排程顺序
     baseline = _evaluate_baseline_schedule(jobs, lines, changeover_hours)
+    base_wtard = float(baseline["metrics"].get("weighted_tardiness_hours") or 0.0)
+    base_ttard = float(baseline["metrics"].get("total_tardiness_hours") or 0.0)
 
-    # 2. CP-SAT 加权延误最小化（优先满足策略与硬截止红线；若过严无解则逐级放宽，交由硬约束门禁诚实标不可行）
-    weighted_res = _solve_cp_sat(
-        jobs,
-        lines,
-        changeover_hours=changeover_hours,
-        weighted=True,
-        max_tardiness_limit=float(max_tard_policy) if max_tard_policy is not None else None,
-        vip_tardiness_limit=float(vip_tard_policy) if vip_tard_policy is not None else None,
-        enforce_hard_deadlines=True,
-        seed=seed,
-        time_limit_s=time_limit_s,
-    )
-    if not weighted_res.get("feasible_cp"):
-        weighted_res = _solve_cp_sat(
+    def _solve_with_fallback(*, weighted: bool, slot_budget: float) -> dict[str, Any]:
+        slot_deadline = min(deadline, time.monotonic() + max(0.3, slot_budget))
+        res = _solve_cp_sat(
             jobs,
             lines,
             changeover_hours=changeover_hours,
-            weighted=True,
-            max_tardiness_limit=None,
-            vip_tardiness_limit=None,
+            weighted=weighted,
+            max_tardiness_limit=float(max_tard_policy) if max_tard_policy is not None else None,
+            vip_tardiness_limit=float(vip_tard_policy) if vip_tard_policy is not None else None,
             enforce_hard_deadlines=True,
             seed=seed,
-            time_limit_s=time_limit_s,
+            time_limit_s=max(0.25, slot_deadline - time.monotonic()),
         )
-    if not weighted_res.get("feasible_cp"):
-        weighted_res = _solve_cp_sat(
-            jobs,
-            lines,
-            changeover_hours=changeover_hours,
-            weighted=True,
-            max_tardiness_limit=None,
-            vip_tardiness_limit=None,
-            enforce_hard_deadlines=False,
-            seed=seed,
-            time_limit_s=time_limit_s,
-        )
+        if not res.get("feasible_cp") and res.get("solver_status") == "INFEASIBLE":
+            res = _solve_cp_sat(
+                jobs,
+                lines,
+                changeover_hours=changeover_hours,
+                weighted=weighted,
+                max_tardiness_limit=None,
+                vip_tardiness_limit=None,
+                enforce_hard_deadlines=True,
+                seed=seed,
+                time_limit_s=max(0.25, min(0.8, deadline - time.monotonic())),
+            )
+        if not res.get("feasible_cp") and res.get("solver_status") == "INFEASIBLE":
+            res = _solve_cp_sat(
+                jobs,
+                lines,
+                changeover_hours=changeover_hours,
+                weighted=weighted,
+                max_tardiness_limit=None,
+                vip_tardiness_limit=None,
+                enforce_hard_deadlines=False,
+                seed=seed,
+                time_limit_s=max(0.25, min(0.6, deadline - time.monotonic())),
+            )
+        return res
 
-    # 3. CP-SAT 总延误最小化（等权，兼顾所有普通工单准时率）
-    equal_res = _solve_cp_sat(
-        jobs,
-        lines,
-        changeover_hours=changeover_hours,
-        weighted=False,
-        max_tardiness_limit=float(max_tard_policy) if max_tard_policy is not None else None,
-        vip_tardiness_limit=float(vip_tard_policy) if vip_tard_policy is not None else None,
-        enforce_hard_deadlines=True,
-        seed=seed,
-        time_limit_s=time_limit_s,
-    )
-    if not equal_res.get("feasible_cp"):
-        equal_res = _solve_cp_sat(
-            jobs,
-            lines,
-            changeover_hours=changeover_hours,
-            weighted=False,
-            max_tardiness_limit=None,
-            vip_tardiness_limit=None,
-            enforce_hard_deadlines=True,
-            seed=seed,
-            time_limit_s=time_limit_s,
-        )
-    if not equal_res.get("feasible_cp"):
-        equal_res = _solve_cp_sat(
-            jobs,
-            lines,
-            changeover_hours=changeover_hours,
-            weighted=False,
-            max_tardiness_limit=None,
-            vip_tardiness_limit=None,
-            enforce_hard_deadlines=False,
-            seed=seed,
-            time_limit_s=time_limit_s,
-        )
+    # 2 & 3. 共享总预算：加权延误最优（55% 预算）+ 总延误最优（剩余预算）
+    weighted_res = _solve_with_fallback(weighted=True, slot_budget=total_budget_s * 0.55)
+    rem_for_opt2 = max(0.3, deadline - time.monotonic())
+    equal_res = _solve_with_fallback(weighted=False, slot_budget=rem_for_opt2)
 
-    def _opt_status_note(res: dict[str, Any]) -> str:
+    def _opt_status_note(res: dict[str, Any], *, metric_key: str, base_val: float) -> str:
         st = res.get("solver_status") or "UNKNOWN"
         gap = res.get("optimality_gap_pct")
+        sec = float(res.get("elapsed_seconds") or 0.0)
+        cur_val = float((res.get("metrics") or {}).get(metric_key) or 0.0)
         if st == "OPTIMAL":
-            return "OR-Tools CP-SAT 已证明全局最优（最优性差距 0.0%）"
-        if st == "FEASIBLE" and gap is not None:
-            return f"OR-Tools CP-SAT 可行解（相对理论下界差距 {gap:.2f}%）"
-        return f"OR-Tools CP-SAT 状态：{st}"
+            return "已证明是最优排程"
+        if st == "FEASIBLE":
+            red_part = ""
+            if base_val > 1e-6 and cur_val < base_val:
+                red_pct = (base_val - cur_val) / base_val * 100.0
+                red_part = f"，延误比现状少 {red_pct:.1f}%"
+            gap_part = f"（与延误理论下界相差 {gap:.1f}%）" if gap is not None else ""
+            return f"在 {max(0.1, sec):.1f} 秒内找到的最好方案{red_part}；尚未证明最优{gap_part}"
+        return f"求解状态：{st}"
 
     options: list[DecisionOption] = []
     schedule_by_option: dict[str, Any] = {}
 
     if weighted_res.get("feasible_cp"):
-        w_note = _opt_status_note(weighted_res)
+        w_note = _opt_status_note(weighted_res, metric_key="weighted_tardiness_hours", base_val=base_wtard)
         w_m = weighted_res["metrics"]
         w_feas = w_m.get("hard_deadline_breaches", 0.0) == 0.0
         options.append(
@@ -539,7 +598,7 @@ def seq_solve(facts: dict[str, Any], policy: dict[str, Any], assumptions: dict[s
         schedule_by_option["OPT-1"] = {**weighted_res, "optimality_note": w_note}
 
     if equal_res.get("feasible_cp"):
-        e_note = _opt_status_note(equal_res)
+        e_note = _opt_status_note(equal_res, metric_key="total_tardiness_hours", base_val=base_ttard)
         e_m = equal_res["metrics"]
         e_feas = e_m.get("hard_deadline_breaches", 0.0) == 0.0
         options.append(
