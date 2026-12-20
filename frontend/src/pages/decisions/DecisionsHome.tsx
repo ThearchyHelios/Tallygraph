@@ -155,6 +155,7 @@ export function DecisionsHome() {
   const openWorksheetNow = useCallback(
     async (problem: string, turnId?: string | null, replace = false) => {
       setIntakeBusy(true)
+      if (turnId) setActiveTurnId(turnId)
       try {
         const res = await api.decisions.createWorksheet({
           problem: problem.trim(),
@@ -228,7 +229,8 @@ export function DecisionsHome() {
     [models, navigate, openModelRunner],
   )
 
-  // 从「问数据」经 /decisions/new?turn=... 自动分流，2 步内直达工作表
+  // 从「问数据」经 /decisions/new?turn=... 进入：用户已明确点击「带入本轮数据去决策推演」，
+  // 一步直达路径 A 假设推演工作表（后端自动把查数问句转化为行动目标，不再回弹提示卡）
   useEffect(() => {
     const isNewEntry = location.pathname === '/decisions/new'
     const turnId = searchParams.get('turn') || searchParams.get('turnId')
@@ -236,9 +238,13 @@ export function DecisionsHome() {
     if (!autoIntakeRanRef.current && (isNewEntry || turnId)) {
       autoIntakeRanRef.current = true
       if (q) setProblemInput(q)
-      void runIntakeAndRoute(q, turnId, isNewEntry)
+      if (turnId) {
+        void openWorksheetNow(q, turnId, isNewEntry)
+      } else {
+        void runIntakeAndRoute(q, null, isNewEntry)
+      }
     }
-  }, [location.pathname, runIntakeAndRoute, searchParams])
+  }, [location.pathname, openWorksheetNow, runIntakeAndRoute, searchParams])
 
   const handleRunGovernedEval = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -355,6 +361,17 @@ export function DecisionsHome() {
               </button>
             </form>
 
+            {/* 从问数直达工作表时的即时进度条 */}
+            {intakeBusy && activeTurnId && (
+              <div
+                className="flex items-center gap-2 rounded-md border bg-elev px-3 py-2 text-xs text-fg"
+                data-turn-worksheet-loading=""
+              >
+                <Spinner size={13} />
+                <span>正在提取本轮问数实测数据，并为您直接生成假设推演工作表…</span>
+              </div>
+            )}
+
             {/* 非决策类提示卡（平和说明 + 可点击改写建议，不死拦） */}
             {intakeResult?.intent === 'not_decision' && (
               <div
@@ -382,7 +399,7 @@ export function DecisionsHome() {
 
                 {intakeResult.rephrase_suggestions.length > 0 && (
                   <div className="space-y-1.5">
-                    <div className="text-2xs font-medium text-dim">点击任一行动议题直接开始假设推演：</div>
+                    <div className="text-2xs font-medium text-dim">点击任一行动议题直接开始分析：</div>
                     <div className="flex flex-wrap gap-1.5">
                       {intakeResult.rephrase_suggestions.map((sug, idx) => (
                         <button

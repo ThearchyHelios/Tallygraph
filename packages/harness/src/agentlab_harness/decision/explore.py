@@ -49,8 +49,73 @@ _WORKSHEET_SYSTEM_PROMPT = (
     "4. `formulas` 只用扁平变量名（`measured_parameters`、`assumption_parameters`、`option.levers` 的键，或前序公式已定义的指标名），"
     "仅使用 `+ - * /` 和 `min max abs round clip` 函数，严禁点号属性访问。\n"
     "5. `outcome_key` 必须是 `formulas` 中最核心的单一结果指标键（越大越好，如 `net_value_cny` 或 `estimated_net_value_cny`）。\n"
-    "6. 只输出单个合法 JSON 对象，不附带额外解释。"
+    "6. `action_title` 必须是简洁明确的中文经营行动目标（10～36 字）：若原 `problem` 是纯查数问句（如「昨天客流量是多少」「上月与本月差异」），"
+    "务必结合上下文实测指标改写为可推演的行动目标（例如「如何提升门店日均客流量」）；若原问题已是行动目标则精炼保留。\n"
+    "7. 只输出单个合法 JSON 对象，不附带额外解释。"
 )
+
+_ACTION_GOAL_TOKENS = (
+    "如何",
+    "怎么",
+    "怎样",
+    "提升",
+    "提高",
+    "降低",
+    "减少",
+    "优化",
+    "改进",
+    "改善",
+    "增长",
+    "拉新",
+    "复购",
+    "留存",
+    "降本",
+    "增效",
+    "应对",
+    "决策",
+    "方案",
+    "策略",
+    "权衡",
+    "分配",
+    "定价",
+    "报价",
+    "促销",
+    "排产",
+    "处置",
+    "是否",
+    "要不要",
+    "值得",
+)
+
+
+def _extract_metric_subject(param: Parameter) -> str:
+    label = str(param.label or "").strip()
+    if label.startswith("实测基线（") and label.endswith("）"):
+        label = label[5:-1].strip()
+    elif label.startswith("基准") and len(label) > 2:
+        label = label[2:].strip()
+    return label or param.key
+
+
+def _rewrite_lookup_problem_to_action_title(
+    raw_problem: str,
+    *,
+    measured_params: list[Parameter],
+    turn: TurnContext | None,
+) -> str:
+    """当问题来自问数查数轮次且本身不是行动目标时，改写为清晰的经营行动推演标题。"""
+    clean = str(raw_problem or "").strip()
+    if not clean:
+        if measured_params:
+            return f"围绕「{_extract_metric_subject(measured_params[0])}」的经营提升行动推演"
+        return "经营行动方案假设推演"
+    if turn is None or any(tok in clean for tok in _ACTION_GOAL_TOKENS):
+        return clean
+    if measured_params:
+        subj = _extract_metric_subject(measured_params[0])
+        return f"围绕「{subj}」的经营提升与优化行动推演"
+    trimmed = clean.rstrip("？?。！! ")[:28]
+    return f"围绕「{trimmed}」的经营改进方案推演"
 
 
 def _safe_float(val: Any) -> float | None:
@@ -586,6 +651,7 @@ async def create_worksheet(
 
     generated_by: str = "deterministic"
     draft_tuple: tuple[list[Parameter], list[OptionDef], dict[str, str], str, list[UiMetricSpec]] | None = None
+    llm_action_title: str = ""
 
     if use_llm:
         ctx_payload: dict[str, Any] = {
@@ -602,7 +668,7 @@ async def create_worksheet(
                 "tables": eff_turn.tables[:5],
             }
         user_prompt = (
-            "请为以下业务问题生成假设推演工作表 JSON（字段：assumption_parameters: "
+            "请为以下业务问题生成假设推演工作表 JSON（字段：action_title: str, assumption_parameters: "
             "[{key, label, unit, value, range: [low, high], note}], "
             "options: [{option_id, summary, is_baseline, levers: {k: num}, trade_offs: [str]}], "
             "formulas: {metric_key: ast_expr}, outcome_key, "
@@ -617,6 +683,9 @@ async def create_worksheet(
                 timeout_s=45.0,
             )
             if parsed is not None:
+                raw_title = str(parsed.get("action_title") or "").strip()[:120]
+                if len(raw_title) >= 4:
+                    llm_action_title = raw_title
                 draft_tuple = _validate_worksheet_draft(parsed, measured_params=measured_params)
                 if draft_tuple is not None:
                     generated_by = "llm"
@@ -628,6 +697,14 @@ async def create_worksheet(
 
     if draft_tuple is None:
         draft_tuple = _build_honest_deterministic_worksheet(clean_problem, measured_params=measured_params)
+
+    final_problem = llm_action_title or _rewrite_lookup_problem_to_action_title(
+        clean_problem,
+        measured_params=measured_params,
+        turn=eff_turn,
+    )
+    if eff_turn is not None and final_problem != clean_problem:
+        notes.append(f"已将原问数问题「{clean_problem[:40]}」自动转化为经营行动推演议题。")
 
     params, options, formulas, outcome_key, ui_metrics = draft_tuple
     turn_summary = (
@@ -644,7 +721,7 @@ async def create_worksheet(
     now = utc_iso()
     ws = Worksheet(
         worksheet_id=f"ws_{uuid.uuid4().hex[:12]}",
-        problem=clean_problem,
+        problem=final_problem,
         turn_id=eff_turn.turn_id if eff_turn is not None else turn_id,
         turn_summary=turn_summary,
         parameters=params,
