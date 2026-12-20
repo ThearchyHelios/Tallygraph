@@ -1370,7 +1370,7 @@ async def create_worksheet(
                             _WORKSHEET_SYSTEM_PROMPT,
                             repair_prompt,
                             temperature=0.0,
-                            timeout_s=min(timeout_s, 60.0),
+                            timeout_s=timeout_s,
                         )
                     except Exception as exc:  # noqa: BLE001
                         parsed_retry = None

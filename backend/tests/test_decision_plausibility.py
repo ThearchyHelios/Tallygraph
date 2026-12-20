@@ -40,6 +40,64 @@ def test_throughput_dimension_inference_and_formula_checks() -> None:
     assert check["inferred_dimensions"]["required_hours"] == "duration"
 
 
+def test_dimension_inference_handles_slopes_qps_energy_and_keeps_true_errors_blocked() -> None:
+    """回归覆盖 10 行业采样暴露的真实量纲边界：不误杀斜率/QPS/千瓦时/单周期产能公式，同时继续严厉拦截跨量纲错误。"""
+    # 1. 单位斜率、QPS、能量单位不误判
+    assert infer_dimension(unit="比例/小时", key="fcr_fatigue_per_overtime_hour") == "rate_per_duration"
+    assert infer_dimension(unit="比例", label="临时工每培训 1 小时差错率降幅") == "rate_per_duration"
+    assert infer_dimension(unit="比例", label="每名预检分诊护士带来的有效产能提升比例") == "rate_per_count"
+    assert infer_dimension(unit="千瓦时", key="annual_peak_kwh") == "count"
+    assert infer_dimension(unit="请求/秒", key="peak_arrival_qps") == "throughput"
+    assert infer_dimension(unit="小时/天", key="overtime_hours_per_day") == "duration"
+
+    # 2. 6 类真实行业合法公式均应通过校验
+    ok_check = validate_formula_dimensions(
+        {
+            "temp_error_rate": "clip(temp_error_rate_base - temp_training_error_reduction * training_hours_per_staff, 0.0005, 0.01)",
+            "triage_boost": "min(triage_boost_cap, triage_nurses * triage_nurse_boost_rate)",
+            "peak_capacity_per_hour": "(open_rooms + extra_rooms) * (60 / consult_service_minutes) * (1 + triage_boost)",
+            "backlog_growth_per_hour": "peak_arrivals_per_hour - peak_capacity_per_hour",
+            "admitted_qps": "min(peak_arrival_qps * (1 - throttle_shed_ratio), capacity_qps)",
+            "hourly_cost_cny": "base_gpu_nodes * node_cost_cny_per_hour + int8_quant_ratio * quant_amortized_cost_cny_per_hour",
+            "unserved_tickets": "max(0, human_request_volume - total_daily_capacity)",
+        },
+        {
+            "temp_error_rate_base": "rate",
+            "temp_training_error_reduction": "rate_per_duration",
+            "training_hours_per_staff": "duration",
+            "triage_boost_cap": "rate",
+            "triage_nurses": "count",
+            "triage_nurse_boost_rate": "rate_per_count",
+            "open_rooms": "count",
+            "extra_rooms": "count",
+            "consult_service_minutes": "duration",
+            "peak_arrivals_per_hour": "throughput",
+            "peak_arrival_qps": "throughput",
+            "throttle_shed_ratio": "rate",
+            "capacity_qps": "throughput",
+            "base_gpu_nodes": "count",
+            "node_cost_cny_per_hour": "unit_value",
+            "int8_quant_ratio": "rate",
+            "quant_amortized_cost_cny_per_hour": "unit_value",
+            "human_request_volume": "count",
+            "total_daily_capacity": "throughput",
+        },
+    )
+    assert ok_check["ok"] is True, ok_check["issues"]
+
+    # 3. 真正的跨量纲错误（人+元、天+比例、元<=比例）仍必须严格拦截
+    bad_check = validate_formula_dimensions(
+        {
+            "bad_add_money_count": "order_qty + budget_cny",
+            "bad_add_day_rate": "delay_days + margin_rate",
+        },
+        {"order_qty": "count", "budget_cny": "currency", "delay_days": "duration", "margin_rate": "rate"},
+        hard_constraints=["budget_cny <= margin_rate"],
+    )
+    assert bad_check["ok"] is False
+    assert len(bad_check["issues"]) == 3
+
+
 def test_plausibility_capacity_and_general_rules_without_currency() -> None:
     ctx = PlausibilityContext(
         parameters=[

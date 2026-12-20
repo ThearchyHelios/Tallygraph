@@ -12,16 +12,99 @@ from __future__ import annotations
 
 import ast
 import math
+import re
 from collections.abc import Mapping
 from typing import Any, Literal
 
-DimensionKind = Literal["currency", "count", "rate", "duration", "unit_value", "throughput", "scalar", "unknown"]
+DimensionKind = Literal[
+    "currency",
+    "count",
+    "rate",
+    "rate_per_duration",
+    "rate_per_count",
+    "duration",
+    "unit_value",
+    "throughput",
+    "scalar",
+    "unknown",
+]
 DecisionRole = Literal["outcome_kpi", "control_lever", "observability"]
 
 _CURRENCY_UNITS = ("元", "万元", "千元", "亿元", "cny", "rmb", "usd", "美元", "$", "¥")
-_COUNT_UNITS = ("人", "人次", "次", "单", "套", "件", "个", "台", "笔", "户", "家", "份", "条", "辆", "席", "吨", "kg", "pcs")
-_DURATION_UNITS = ("天", "小时", "分钟", "秒", "周", "月", "年", "日", "班", "h", "hr", "day", "days", "min", "shift")
+_COUNT_UNITS = (
+    "人",
+    "人次",
+    "次",
+    "单",
+    "套",
+    "件",
+    "个",
+    "台",
+    "间",
+    "节点",
+    "笔",
+    "户",
+    "家",
+    "份",
+    "条",
+    "辆",
+    "席",
+    "张",
+    "箱",
+    "托",
+    "批",
+    "请求",
+    "工单",
+    "千瓦时",
+    "兆瓦时",
+    "度",
+    "kwh",
+    "mwh",
+    "kw",
+    "mw",
+    "吨",
+    "kg",
+    "pcs",
+)
+_DURATION_UNITS = (
+    "天",
+    "小时",
+    "分钟",
+    "毫秒",
+    "秒",
+    "周",
+    "月",
+    "年",
+    "日",
+    "班",
+    "h",
+    "hr",
+    "hrs",
+    "day",
+    "days",
+    "min",
+    "mins",
+    "ms",
+    "shift",
+)
 _RATE_UNITS = ("%", "％", "比例", "率", "份额", "占比")
+_THROUGHPUT_UNITS = ("qps", "tps", "rps")
+_SLOPE_DURATION_LABEL_RE = re.compile(r"每.{0,8}(小时|天|分钟|周|月|班)")
+_SLOPE_COUNT_LABEL_RE = re.compile(r"每.{0,8}(人|名|台|间|个|次|节点)")
+_SLOPE_RATE_HINT_TOKENS = ("率", "比例", "系数", "提升", "降幅", "衰减", "折减", "效率")
+
+
+def _has_unit_token(text_low: str, tokens: tuple[str, ...]) -> bool:
+    """对纯英文单位做词边界匹配，防止单字母 `h`/`s` 误命中 `kwh`/`qps`/`pcs`。"""
+    if not text_low:
+        return False
+    for tok in tokens:
+        if tok.isascii() and tok.isalpha():
+            if re.search(rf"(?<![a-z]){re.escape(tok)}(?![a-z])", text_low):
+                return True
+        elif tok in text_low:
+            return True
+    return False
 
 # 仅保留通用技术观测词，不含任何特定业务或演示数据集专有词；业务语义由 SemanticMetric.decision_role 显式标注
 _OBSERVABILITY_TOKENS = (
@@ -64,6 +147,9 @@ def infer_dimension(unit: str | None = None, key: str | None = None, label: str 
     k_low = str(key or "").strip().lower()
     l_txt = str(label or "").strip()
 
+    if _has_unit_token(u_low, _THROUGHPUT_UNITS):
+        return "throughput"
+
     if "/" in u or "每" in u:
         if "/" in u:
             left, right = u.split("/", 1)
@@ -72,32 +158,55 @@ def infer_dimension(unit: str | None = None, key: str | None = None, label: str 
         else:
             left_low = u_low
             right_low = u_low
-        if any(tok in left_low for tok in _CURRENCY_UNITS):
+        if _has_unit_token(left_low, _CURRENCY_UNITS):
             return "unit_value"
-        if any(tok in left_low for tok in _COUNT_UNITS) and any(tok in right_low for tok in _DURATION_UNITS):
+        if _has_unit_token(left_low, _RATE_UNITS):
+            if _has_unit_token(right_low, _DURATION_UNITS):
+                return "rate_per_duration"
+            if _has_unit_token(right_low, _COUNT_UNITS):
+                return "rate_per_count"
+            return "rate"
+        if _has_unit_token(left_low, _COUNT_UNITS) and _has_unit_token(right_low, _DURATION_UNITS):
             return "throughput"
-    if any(tok in u_low for tok in _RATE_UNITS):
+        if _has_unit_token(left_low, _DURATION_UNITS) and (
+            _has_unit_token(right_low, _DURATION_UNITS) or _has_unit_token(right_low, _COUNT_UNITS)
+        ):
+            return "duration"
+        if _has_unit_token(left_low, _COUNT_UNITS) and _has_unit_token(right_low, _COUNT_UNITS):
+            return "count"
+
+    if _has_unit_token(u_low, _RATE_UNITS) or (not u and any(t in l_txt for t in _SLOPE_RATE_HINT_TOKENS)):
+        if any(t in l_txt for t in _SLOPE_RATE_HINT_TOKENS):
+            if _SLOPE_DURATION_LABEL_RE.search(l_txt):
+                return "rate_per_duration"
+            if _SLOPE_COUNT_LABEL_RE.search(l_txt):
+                return "rate_per_count"
+    if _has_unit_token(u_low, _RATE_UNITS):
         return "rate"
-    if any(tok in u_low for tok in _CURRENCY_UNITS):
+    if _has_unit_token(u_low, _CURRENCY_UNITS):
         return "currency"
-    if any(tok in u_low for tok in _DURATION_UNITS):
+    if _has_unit_token(u_low, _DURATION_UNITS):
         return "duration"
-    if any(tok in u_low for tok in _COUNT_UNITS):
+    if _has_unit_token(u_low, _COUNT_UNITS):
         return "count"
 
     if k_low in ("demand_shock", "cost_shock", "risk_shock", "uplift_factor", "budget_ratio", "execution_risk"):
         return "scalar"
     if any(k_low.endswith(suf) for suf in ("_factor", "_ratio", "_mult", "_weight", "_roi")):
         return "scalar"
+    if any(tok in k_low for tok in ("_per_hour", "_per_hr", "_per_shift", "throughput", "takt_rate", "hourly_flow", "flow_per_h", "_qps", "_tps", "_rps")):
+        if any(tok in k_low for tok in ("cost_", "price_", "wage_", "fee_", "spend_")):
+            return "unit_value"
+        if any(tok in k_low for tok in ("rate", "fatigue", "gain", "reduction", "decay", "boost")):
+            return "rate_per_duration"
+        return "throughput"
     if any(k_low.endswith(suf) for suf in ("_pct", "_rate", "_prob", "_share")):
         return "rate"
     if any(tok in k_low for tok in ("unit_economic_value", "unit_price", "unit_cost", "unit_bom", "cost_per_", "spend_per_", "price_per_")):
         return "unit_value"
-    if any(tok in k_low for tok in ("throughput", "takt_rate", "_per_hour", "_per_hr", "_per_shift", "hourly_flow", "flow_per_h")):
-        return "throughput"
-    if any(tok in k_low for tok in ("_cny", "budget", "revenue", "profit", "spend", "investment", "cash", "cost", "gmv", "sales")):
+    if any(tok in k_low for tok in ("_cny", "budget", "revenue", "profit", "spend", "investment", "cash", "cost", "gmv", "sales", "benefit", "saving", "fee", "wage")):
         return "currency"
-    if any(tok in k_low for tok in ("_days", "_hours", "duration", "ttl", "days", "hours")):
+    if any(tok in k_low for tok in ("_days", "_hours", "_minutes", "_ms", "duration", "ttl", "days", "hours", "minutes", "latency")):
         return "duration"
     if any(
         tok in k_low
@@ -105,6 +214,8 @@ def infer_dimension(unit: str | None = None, key: str | None = None, label: str 
             "_qty",
             "_cnt",
             "_count",
+            "_kwh",
+            "_mwh",
             "baseline_metric",
             "projected_metric",
             "incremental_metric",
@@ -122,6 +233,13 @@ def infer_dimension(unit: str | None = None, key: str | None = None, label: str 
             "seats",
             "leads",
             "sessions",
+            "nodes",
+            "rooms",
+            "nurses",
+            "agents",
+            "staff",
+            "workers",
+            "headcount",
             "pv",
             "uv",
         )
@@ -176,42 +294,69 @@ def classify_metric_decisionability(
     }
 
 
+def _dims_compatible_for_add_or_compare(a: DimensionKind, b: DimensionKind) -> DimensionKind | None:
+    """判定两个量纲是否允许直接加减或比较；兼容时返回合并后的量纲，冲突时返回 None。"""
+    if a == b:
+        return a
+    if a in ("scalar", "unknown"):
+        return b
+    if b in ("scalar", "unknown"):
+        return a
+    pair = {a, b}
+    if pair == {"rate", "scalar"}:
+        return "rate"
+    # 单周期模型中，单位周期货币流量（元/小时、元/年）与货币额（元）可相加比较
+    if pair == {"currency", "unit_value"}:
+        return "currency"
+    # 单周期模型中，周期总量（单、件）与周期产能（单/天、件/班）可相加比较
+    if pair == {"count", "throughput"}:
+        return "count"
+    return None
+
+
 def _combine_binop_dim(left: DimensionKind, right: DimensionKind, op: ast.operator) -> tuple[DimensionKind, str | None]:
     if isinstance(op, (ast.Add, ast.Sub)):
-        if left == right:
-            return left, None
-        if left in ("scalar", "unknown") or right in ("scalar", "unknown"):
-            other = right if left in ("scalar", "unknown") else left
-            return other, None
-        if {left, right} == {"rate", "scalar"}:
-            return "rate", None
+        merged = _dims_compatible_for_add_or_compare(left, right)
+        if merged is not None:
+            return merged, None
         return "unknown", f"量纲冲突：不能对「{left}」与「{right}」直接做加减运算"
 
     if isinstance(op, ast.Mult):
-        if left == "unknown" and right == "unit_value":
+        if left == "unknown" or right == "unknown":
             return "unknown", None
-        if right == "unknown" and left == "unit_value":
-            return "unknown", None
-        if left in ("scalar", "rate", "unknown"):
-            return right if right != "unknown" else left, None
-        if right in ("scalar", "rate", "unknown"):
+        if left == "scalar":
+            return right, None
+        if right == "scalar":
             return left, None
-        if {left, right} == {"count", "unit_value"}:
+        pair = {left, right}
+        if pair == {"rate_per_duration", "duration"}:
+            return "rate", None
+        if pair == {"rate_per_count", "count"}:
+            return "rate", None
+        if left == "rate":
+            return right, None
+        if right == "rate":
+            return left, None
+        if pair == {"count", "unit_value"}:
             return "currency", None
-        if {left, right} == {"duration", "unit_value"}:
+        if pair == {"duration", "unit_value"}:
             return "currency", None
-        if {left, right} == {"throughput", "duration"}:
+        if pair == {"throughput", "duration"}:
             return "count", None
+        if pair == {"count", "throughput"}:
+            return "throughput", None
         return "unknown", None
 
     if isinstance(op, ast.Div):
-        if right in ("scalar", "rate", "unknown"):
+        if left == "unknown" or right == "unknown":
+            return "unknown", None
+        if right in ("scalar", "rate"):
             return left, None
-        if left == right and left != "unknown":
+        if left == "scalar" and right == "duration":
+            return "throughput", None
+        if left == right:
             return "rate", None
-        if left == "currency" and right == "count":
-            return "unit_value", None
-        if left == "currency" and right == "duration":
+        if left == "currency" and right in ("count", "duration"):
             return "unit_value", None
         if left == "currency" and right == "unit_value":
             return "count", None
@@ -219,6 +364,10 @@ def _combine_binop_dim(left: DimensionKind, right: DimensionKind, op: ast.operat
             return "throughput", None
         if left == "count" and right == "throughput":
             return "duration", None
+        if left == "rate" and right == "duration":
+            return "rate_per_duration", None
+        if left == "rate" and right == "count":
+            return "rate_per_count", None
         return "unknown", None
 
     return "scalar", None
@@ -255,7 +404,18 @@ def validate_formula_dimensions(
                 return arg_dims[0] if arg_dims else "scalar"
             if fn in ("min", "max", "clip"):
                 non_scalar = [d for d in arg_dims if d not in ("scalar", "unknown")]
-                if len(set(non_scalar)) > 1:
+                merged_dim: DimensionKind | None = None
+                conflict = False
+                for d in non_scalar:
+                    if merged_dim is None:
+                        merged_dim = d
+                    else:
+                        nxt = _dims_compatible_for_add_or_compare(merged_dim, d)
+                        if nxt is None:
+                            conflict = True
+                            break
+                        merged_dim = nxt
+                if conflict:
                     issues.append(
                         {
                             "expr": expr_label,
@@ -263,17 +423,12 @@ def validate_formula_dimensions(
                             "message": f"函数 {fn}() 的参数量纲不一致（{', '.join(sorted(set(non_scalar)))}）",
                         }
                     )
-                return non_scalar[0] if non_scalar else (arg_dims[0] if arg_dims else "scalar")
+                return merged_dim if merged_dim is not None else (arg_dims[0] if arg_dims else "scalar")
         if isinstance(node, ast.Compare):
             ld = _infer_node(node.left, expr_label)
             for comp in node.comparators:
                 rd = _infer_node(comp, expr_label)
-                if (
-                    ld not in ("scalar", "unknown")
-                    and rd not in ("scalar", "unknown")
-                    and ld != rd
-                    and not ({ld, rd} == {"rate", "scalar"})
-                ):
+                if _dims_compatible_for_add_or_compare(ld, rd) is None:
                     issues.append(
                         {
                             "expr": expr_label,
@@ -288,7 +443,13 @@ def validate_formula_dimensions(
         try:
             tree = ast.parse(str(expr), mode="eval")
             out_dim = _infer_node(tree.body, f"{mk} = {expr}")
-            dims[mk] = out_dim if out_dim != "unknown" else infer_dimension(key=mk)
+            key_dim = infer_dimension(key=mk)
+            if out_dim == "unknown":
+                dims[mk] = key_dim
+            elif out_dim == "unit_value" and key_dim == "currency":
+                dims[mk] = "currency"
+            else:
+                dims[mk] = out_dim
             inferred_outputs[mk] = dims[mk]
         except SyntaxError as exc:
             issues.append({"expr": f"{mk} = {expr}", "severity": "error", "message": f"公式语法错误：{exc}"})
