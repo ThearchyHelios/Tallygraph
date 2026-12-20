@@ -8,7 +8,7 @@ import {
   MessageSquare, MessageSquarePlus, Monitor, Plus, Scale, Search, SunMoon, Workflow as WorkflowIcon,
 } from 'lucide-react'
 import { api } from '../api/client'
-import type { HarnessDecisionLogRecord } from '../api/harness'
+import type { DecisionRecord } from '../api/decisions'
 import { hasPendingApproval, useCatalog } from '../store/catalog'
 import { atLeast, useAuth } from '../store/auth'
 import { useBackgroundTasks } from '../store/backgroundTasks'
@@ -110,7 +110,7 @@ function PaletteView() {
   const backend = useCatalog((s) => s.backend)
   const conversations = useConversations((s) => s.list)
   const [runs, setRuns] = useState<Run[] | null>(null)
-  const [pendingDecisions, setPendingDecisions] = useState<HarnessDecisionLogRecord[]>([])
+  const [pendingDecisions, setPendingDecisions] = useState<DecisionRecord[]>([])
   const bgActiveCount = useBackgroundTasks((s) => s.activeCount)
   const theme = useTheme()
   const notify = useSignals((s) => s.notify)
@@ -160,13 +160,12 @@ function PaletteView() {
     if (backend === 'down' || !builder) return
     let alive = true
     api.runs.list({ limit: 6 }).then((r) => { if (alive) setRuns(r) }, () => {})
-    api.harness.listDecisionLogs(12).then((res) => {
+    api.decisions.list({ limit: 12 }).then((res) => {
       if (!alive) return
-      const pend = (res.logs ?? []).filter(
+      const pend = (res.decisions ?? []).filter(
         (rec) => rec.status === 'RECOMMENDED'
           && rec.autonomy_level !== 'L1'
-          && !rec.shadow_mode
-          && (!rec.execution_state || rec.execution_state === 'awaiting_approval' || rec.execution_state === 'escalated_to_l2'),
+          && rec.approval_status === 'pending',
       )
       setPendingDecisions(pend.slice(0, 4))
     }, () => {})
@@ -207,7 +206,11 @@ function PaletteView() {
         keywords: `决策 审批 decision approval ${d.decision_id} ${d.decision_domain}`,
         icon: <Scale size={14} />,
         meta: waited && <span title={formatDateTime(d.created_at)}>已等待 {waited}</span>,
-        run: go(`/decisions/${encodeURIComponent(d.decision_id)}?tab=approval`),
+        run: go(
+          d.approval_task_id
+            ? `/apps/inbox/${encodeURIComponent(d.approval_task_id)}`
+            : `/decisions/${encodeURIComponent(d.decision_id)}`,
+        ),
       })
     }
 

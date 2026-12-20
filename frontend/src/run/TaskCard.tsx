@@ -57,8 +57,8 @@ import {
   OVERRIDE_REASONS,
   formatDecisionMetric,
   formatTtlCountdown,
-} from '../decision/DecisionPrimitives'
-import type { HarnessDecisionUiMetric, OverrideReasonCode } from '../api/harness'
+} from '../decision/components/format'
+import type { OverrideReasonCode, UiMetricSpec as HarnessDecisionUiMetric } from '../api/decisions'
 
 export interface TaskCardProps {
   task: Task

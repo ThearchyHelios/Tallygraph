@@ -174,7 +174,7 @@ export function AttributionFunnelCard({
   const pendingTotal = pendingTopology?.total ?? 0
   const pendingEnts = pendingTopology?.entity_candidates ?? 0
   const pendingLinks = pendingTopology?.metric_links ?? 0
-  const decisionUrl = `/decisions?mode=data${turnId ? `&turnId=${encodeURIComponent(turnId)}` : ''}${tree.metric_key ? `&metric=${encodeURIComponent(tree.metric_key)}` : ''}&trigger=${encodeURIComponent(`针对指标「${tree.metric_name || tree.metric_key}」异动（${formatVerdictLabel(l0.verdict_code ?? tree.verdict)}）制定应对决策`)}`
+  const decisionUrl = `/decisions/new?${turnId ? `turn=${encodeURIComponent(turnId)}&` : ''}q=${encodeURIComponent(`针对指标「${tree.metric_name || tree.metric_key}」异动（${formatVerdictLabel(l0.verdict_code ?? tree.verdict)}）制定应对决策`)}`
 
   return (
     <div className="w-full basis-full space-y-2.5 rounded-md border bg-elev p-3 text-xs" data-attribution-funnel-card={tree.alias}>
@@ -633,7 +633,7 @@ export function ChatTurnAttributionBar({
   const showHintBanner = Boolean(!readOnly && trees.length === 0 && hint?.is_anomaly)
   const showDecisionCTA = Boolean(!readOnly && builder && decisions.length === 0 && (ctx.suggest_decision || ctx.has_queries))
   const showToolkitBar = Boolean(!readOnly && (ctx.has_queries || availableMetrics.length > 0 || audits.length > 0))
-  const decisionHref = `/decisions?mode=data&turnId=${encodeURIComponent(turnId)}${selectedMetricKey ? `&metric=${encodeURIComponent(selectedMetricKey)}` : ''}${question ? `&trigger=${encodeURIComponent(question.slice(0, 120))}` : ''}`
+  const decisionHref = `/decisions/new?turn=${encodeURIComponent(turnId)}${question ? `&q=${encodeURIComponent(question.slice(0, 160))}` : ''}`
   const blindAudit = audits.find((a) => a.kind === 'blind_recompute')
   const adversaryAudit = audits.find((a) => a.kind === 'adversary')
   const activeAudit = expandedAudit ? audits.find((a) => a.kind === expandedAudit) ?? null : null

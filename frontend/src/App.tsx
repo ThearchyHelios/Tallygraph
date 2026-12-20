@@ -34,7 +34,10 @@ const SchedulesPage = lazy(() => import('./pages/schedules/SchedulesPage').then(
 const EvalsPage = lazy(() => import('./pages/evals/EvalsPage').then((module) => ({ default: module.EvalsPage })))
 const CaliberCatalog = lazy(() => import('./pages/ledger/CaliberCatalog').then((module) => ({ default: module.CaliberCatalog })))
 const CaliberDrafts = lazy(() => import('./pages/ledger/CaliberDrafts').then((module) => ({ default: module.CaliberDrafts })))
-const DecisionsPage = lazy(() => import('./pages/DecisionsPage').then((module) => ({ default: module.DecisionsPage })))
+const DecisionsHome = lazy(() => import('./pages/decisions/DecisionsHome').then((module) => ({ default: module.DecisionsHome })))
+const WorksheetView = lazy(() => import('./pages/decisions/WorksheetView').then((module) => ({ default: module.WorksheetView })))
+const DecisionDetail = lazy(() => import('./pages/decisions/DecisionDetail').then((module) => ({ default: module.DecisionDetail })))
+const ModelLibrary = lazy(() => import('./pages/decisions/ModelLibrary').then((module) => ({ default: module.ModelLibrary })))
 const NotFound = lazy(() => import('./pages/NotFound').then((module) => ({ default: module.NotFound })))
 const AppsHome = lazy(() => import('./pages/apps/AppsHome').then((module) => ({ default: module.AppsHome })))
 const AppPage = lazy(() => import('./pages/apps/AppPage').then((module) => ({ default: module.AppPage })))
@@ -323,9 +326,12 @@ async function loadShellComponent(): Promise<{ default: ComponentType }> {
                 <Route path="/ledger/calibers" element={<CaliberCatalog />} />
                 {/* 从业务文档起草口径：草稿只到定义为止，取数路径接一次真实运行 */}
                 <Route path="/ledger/drafts" element={<CaliberDrafts />} />
-                {/* 企业决策智能工作台：推演、审批签字、台账与策略回放、软占坑与事件触发 */}
-                <Route path="/decisions" element={<DecisionsPage />} />
-                <Route path="/decisions/:decisionId" element={<DecisionsPage />} />
+                {/* 企业决策智能：统一入口、路径 A 假设推演工作表、受管模型库与路径 B 决策详情 */}
+                <Route path="/decisions" element={<DecisionsHome />} />
+                <Route path="/decisions/new" element={<DecisionsHome />} />
+                <Route path="/decisions/models" element={<ModelLibrary />} />
+                <Route path="/decisions/worksheets/:worksheetId" element={<WorksheetView />} />
+                <Route path="/decisions/:decisionId" element={<DecisionDetail />} />
                 {/* 旧 Harness 孤岛地址平滑重定向回「问数据」 */}
                 <Route path="/harness" element={<Navigate to="/chat" replace />} />
                 <Route path="/harness/:sessionId" element={<Navigate to="/chat" replace />} />
@@ -651,7 +657,7 @@ async function loadShellComponent(): Promise<{ default: ComponentType }> {
     const text = pendingDecisions > 0 ? `${pendingDecisions} 项企业决策待签批` : `${activeDecisionJobs} 项决策推演进行中`
     return (
       <Link
-        to={pendingDecisions > 0 ? '/decisions?tab=approval' : '/decisions'}
+        to={pendingDecisions > 0 ? '/apps?tab=inbox' : '/decisions'}
         aria-label={`${text}。点击查看`}
         data-decision-badge=""
         className={BADGE_CLASS}
@@ -1280,10 +1286,11 @@ async function loadShellComponent(): Promise<{ default: ComponentType }> {
       return [page, new URLSearchParams(search).get('tab') === 'approvals' ? '待审批' : null]
     }
     if (seg === 'decisions') {
+      if (id === 'models') return [page, '受管模型库']
+      if (id === 'worksheets') return [page, '假设推演工作表']
+      if (id === 'new') return [page, '新建决策分析']
       if (id) return [page, `决策 ${shortId(id)}`]
-      const dt = new URLSearchParams(search).get('tab')
-      const tabLabel = dt === 'approval' ? '审批签字' : dt === 'audit' ? '台账与回放' : dt === 'ops' ? '资源预占与触发' : null
-      return [page, tabLabel]
+      return [page, null]
     }
     return [page, null]
   }
