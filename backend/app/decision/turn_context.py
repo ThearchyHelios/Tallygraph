@@ -163,17 +163,17 @@ async def describe_turn_context(
                             }
                         )
         sample_rows: list[dict[str, Any]] = []
-        for r in rows[:12]:
+        for r in rows[:60]:
             if isinstance(r, (list, tuple)):
-                sample_rows.append({cols[i] if i < len(cols) else f"c{i}": r[i] for i in range(min(len(cols), 8))})
+                sample_rows.append({cols[i] if i < len(cols) else f"c{i}": r[i] for i in range(min(len(cols), 16))})
             elif isinstance(r, Mapping):
-                sample_rows.append(dict(list(r.items())[:8]))
+                sample_rows.append(dict(list(r.items())[:16]))
         queries_summary.append(
             {
                 "alias": alias,
                 "source": src,
                 "sql": sql[:500],
-                "columns": cols[:12],
+                "columns": cols[:16],
                 "row_count": int(snap.get("row_count") if snap.get("row_count") is not None else len(rows)),
                 "sample_rows": sample_rows,
                 "numeric_stats": col_stats,

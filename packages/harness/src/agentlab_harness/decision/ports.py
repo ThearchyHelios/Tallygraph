@@ -77,13 +77,14 @@ class TurnContext(BaseModel):
 
 
 class TableSample(BaseModel):
-    """数据源物理表抽样统计结果。"""
+    """数据源物理表抽样统计与行样本结果。"""
 
     datasource: str
     table: str
     sampled_rows: int = 0
     has_catalog: bool = False
     columns: list[str] = Field(default_factory=list)
+    rows: list[dict[str, Any]] = Field(default_factory=list)
     numeric_columns: dict[str, dict[str, Any]] = Field(default_factory=dict)
     catalog_columns: dict[str, Any] = Field(default_factory=dict)
     primary_column: str | None = None

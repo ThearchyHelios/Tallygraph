@@ -22,6 +22,17 @@ ExecutionEnvironmentKind = Literal["ledger_only", "simulated", "live"]
 _AUTONOMY_ORDER: dict[str, int] = {"L1": 1, "L2": 2, "L3": 3, "L4": 4}
 
 
+class TableColumnDef(BaseModel):
+    """表格型输入项的单列元数据定义（供工单清单、排班表等批量输入使用）。"""
+
+    key: str
+    label: str
+    value_type: Literal["string", "number", "integer", "boolean", "string_list"] = "string"
+    unit: str = ""
+    required: bool = False
+    default: Any = None
+
+
 class FactDef(BaseModel):
     """受管决策模型的业务事实输入项定义。"""
 
@@ -30,10 +41,11 @@ class FactDef(BaseModel):
     unit: str = ""
     dimension: DimensionKind = "unknown"
     binding: str | None = None  # metric://... | sql://... | caliber://... ; None 表示待人工填写
-    default: float | str | None = None
+    default: float | str | list[dict[str, Any]] | None = None
     required: bool = True
     is_percent: bool = False
-    value_type: Literal["number", "integer", "percent", "string"] = "number"
+    value_type: Literal["number", "integer", "percent", "string", "table"] = "number"
+    columns: list[TableColumnDef] = Field(default_factory=list)
     min: float | None = None
     max: float | None = None
     step: float | None = None

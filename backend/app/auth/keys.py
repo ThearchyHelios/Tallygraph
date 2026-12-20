@@ -393,6 +393,8 @@ KEY_ROUTES: dict[tuple[str, str], KeyRoute] = {
     ("GET", "/api/decisions"): KeyRoute("harness.read", "列出当前拥有者的受管决策记录"),
     ("GET", "/api/decisions/context"): KeyRoute("harness.read", "获取当前账号授权的决策指标与实体上下文"),
     ("GET", "/api/decisions/summary"): KeyRoute("harness.read", "汇总当前拥有者可见的决策管理概览指标（待批、本月执行、漂移、高风险假设与改选率）"),
+    ("POST", "/api/decisions/prefill-turn"): KeyRoute("harness.read", "将问数轮次实测快照映射到受管决策模型输入项"),
+    ("POST", "/api/decisions/table-sample"): KeyRoute("harness.read", "读取授权数据源物理表的抽样列与行供表格型输入导入"),
     ("GET", "/api/decisions/worksheets"): KeyRoute("harness.read", "列出当前拥有者的假设推演工作表"),
     ("GET", "/api/decisions/worksheets/{worksheet_id}"): KeyRoute("harness.read", "查看单份假设推演工作表与敏感性结果"),
     ("GET", "/api/decisions/{decision_id}"): KeyRoute("harness.read", "查看单笔受管决策记录详情"),

@@ -51,16 +51,26 @@ export interface OptionDef {
   cons?: string[]
 }
 
+export interface TableColumnDef {
+  key: string
+  label: string
+  value_type?: 'string' | 'number' | 'integer' | 'boolean' | 'string_list'
+  unit?: string
+  required?: boolean
+  default?: unknown
+}
+
 export interface FactDef {
   key: string
   label: string
   unit?: string
   dimension?: string
   binding?: string | null
-  default?: number | string | null
+  default?: number | string | Array<Record<string, unknown>> | null
   required?: boolean
   is_percent?: boolean
-  value_type?: 'number' | 'integer' | 'percent' | 'string'
+  value_type?: 'number' | 'integer' | 'percent' | 'string' | 'table'
+  columns?: TableColumnDef[]
   min?: number | null
   max?: number | null
   step?: number | null
@@ -205,9 +215,34 @@ export interface ContextEntityItem {
   action_count: number
 }
 
+export interface ContextTableItem {
+  datasource: string
+  table: string
+  label: string
+}
+
+export interface TurnPrefillResult {
+  model_id: string
+  turn_id: string
+  facts: Record<string, unknown>
+  fact_sources: Record<string, FactSourceKind>
+  missing_keys: string[]
+  mapped_details: Array<{ fact_key: string; label: string; value: unknown; source_label: string }>
+  turn_summary: { turn_id: string; question: string; query_count: number; tables: string[] }
+}
+
+export interface DecisionTableSample {
+  datasource: string
+  table: string
+  sampled_rows: number
+  columns: string[]
+  rows: Array<Record<string, unknown>>
+}
+
 export interface DecisionContextResponse {
   metrics: ContextMetricItem[]
   entities: ContextEntityItem[]
+  tables?: ContextTableItem[]
   turn_context: DecisionTurnContext | null
   experimental_enabled: boolean
 }
@@ -1664,6 +1699,16 @@ export function createHarnessClient(options: HarnessClientOptions = {}) {
           turnId ? `/api/decisions/context?turn_id=${encodeURIComponent(turnId)}` : '/api/decisions/context',
         ),
       summary: () => requestJson<DecisionSummaryReport>('/api/decisions/summary'),
+      prefillTurn: (body: { model_id: string; turn_id: string; use_llm?: boolean }) =>
+        requestJson<TurnPrefillResult>('/api/decisions/prefill-turn', {
+          method: 'POST',
+          body: JSON.stringify(body),
+        }),
+      tableSample: (body: { datasource: string; table: string; limit?: number }) =>
+        requestJson<DecisionTableSample>('/api/decisions/table-sample', {
+          method: 'POST',
+          body: JSON.stringify(body),
+        }),
       worksheets: {
         create: (
           body: {

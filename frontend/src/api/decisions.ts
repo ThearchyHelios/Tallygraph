@@ -11,6 +11,7 @@ import type {
   CausalGrade,
   ContextEntityItem,
   ContextMetricItem,
+  ContextTableItem,
   DataBasisKind,
   DecisionAssumption,
   DecisionContextResponse,
@@ -34,6 +35,7 @@ import type {
   DecisionSummaryPendingItem,
   DecisionSummaryReport,
   DecisionSummaryRiskAssumption,
+  DecisionTableSample,
   DecisionTurnContext,
   DecisiveAssumption,
   DriftReport,
@@ -54,7 +56,9 @@ import type {
   RankingMode,
   SimulationDistribution,
   SimulationSpec,
+  TableColumnDef,
   TornadoBar,
+  TurnPrefillResult,
   UiMetricSpec,
   Worksheet,
   WorksheetBuildFailure,
@@ -74,6 +78,7 @@ export type {
   CausalGrade,
   ContextEntityItem,
   ContextMetricItem,
+  ContextTableItem,
   DataBasisKind,
   DecisionAssumption,
   DecisionContextResponse,
@@ -97,6 +102,7 @@ export type {
   DecisionSummaryPendingItem,
   DecisionSummaryReport,
   DecisionSummaryRiskAssumption,
+  DecisionTableSample,
   DecisionTurnContext,
   DecisiveAssumption,
   DriftReport,
@@ -117,7 +123,9 @@ export type {
   RankingMode,
   SimulationDistribution,
   SimulationSpec,
+  TableColumnDef,
   TornadoBar,
+  TurnPrefillResult,
   UiMetricSpec,
   Worksheet,
   WorksheetBuildFailure,
@@ -137,6 +145,12 @@ export const decisions = {
     ),
 
   summary: () => get<DecisionSummaryReport>('/decisions/summary'),
+
+  prefillTurn: (body: { model_id: string; turn_id: string; use_llm?: boolean }) =>
+    post<TurnPrefillResult>('/decisions/prefill-turn', body),
+
+  tableSample: (body: { datasource: string; table: string; limit?: number }) =>
+    post<DecisionTableSample>('/decisions/table-sample', body),
 
   createWorksheet: (body: {
     problem?: string
