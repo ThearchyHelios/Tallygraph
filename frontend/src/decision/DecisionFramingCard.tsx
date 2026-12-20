@@ -80,6 +80,15 @@ export function DecisionFramingCard({
               <Compass size={11} aria-hidden />
               阶段 1 决策定界闸门
             </span>
+            {framing.judged_by === 'llm' && (
+              <span
+                className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-2xs font-medium text-dim"
+                title={framing.judge_model ? `由模型 ${framing.judge_model} 语义判定` : '由语言模型语义判定'}
+              >
+                <Sparkles size={10} aria-hidden />
+                模型语义判定
+              </span>
+            )}
             <h2 className="text-sm font-semibold text-fg">
               请先明确本次要权衡的具体业务行动，再生成决策模型
             </h2>

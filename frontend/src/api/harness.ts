@@ -300,6 +300,10 @@ export interface HarnessDecisionUiMetric {
 export interface HarnessDecisionFraming {
   status: 'ready' | 'needs_framing'
   gate?: string
+  intent_category?: 'explicit_tradeoff' | 'open_action_goal' | 'pure_bi_lookup' | 'observability_only' | 'ambiguous' | string
+  judged_by?: 'llm' | 'rule_fallback' | 'blueprint' | string
+  judge_model?: string
+  refined_problem?: string
   reason: string
   observability_warnings: string[]
   suggested_framings: Array<{
