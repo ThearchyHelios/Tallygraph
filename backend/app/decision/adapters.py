@@ -1165,7 +1165,10 @@ class PlatformApprovalPort:
                     existing_rec_id = existing.id
                     existing_state = existing.state
 
-        if environment in ("test", "prod"):
+        import os as _os
+
+        live_flag = _os.environ.get("AGENTLAB_DECISION_LIVE_WRITEBACK", "").strip().lower() in ("1", "true", "yes", "on")
+        if environment in ("test", "prod") and live_flag:
             async with SessionLocal() as cap_db:
                 cap_row = await cap_db.get(Capability, step.capability)
                 if cap_row is not None:

@@ -24,6 +24,7 @@ import {
 import { api } from '../../api/client'
 import type { DecisionModel } from '../../api/decisions'
 import { EmptyState, PageHeader, Spinner, confirmDialog, toast } from '../../components/ui'
+import { ModelPerformanceTab } from '../../decision/components/ModelPerformanceTab'
 
 function makeBlankModel(): Partial<DecisionModel> {
   return {
@@ -63,6 +64,7 @@ function makeBlankModel(): Partial<DecisionModel> {
     approval_policy: 'any',
     default_autonomy: 'L2',
     max_autonomy: 'L2',
+    execution_environment: 'ledger_only',
     l3_guardrails: [],
     golden_cases: [
       {
@@ -82,6 +84,7 @@ export function ModelLibrary() {
   const [models, setModels] = useState<DecisionModel[]>([])
   const [loading, setLoading] = useState(true)
   const [statusFilter, setStatusFilter] = useState<'all' | 'published' | 'draft'>('all')
+  const [activeTab, setActiveTab] = useState<'models' | 'performance'>('models')
   const [query, setQuery] = useState('')
 
   // 编辑器状态
@@ -93,6 +96,7 @@ export function ModelLibrary() {
   const [approverGroupsText, setApproverGroupsText] = useState('')
   const [approvalPolicy, setApprovalPolicy] = useState<'any' | 'all'>('any')
   const [maxAutonomy, setMaxAutonomy] = useState<'L1' | 'L2' | 'L3'>('L2')
+  const [executionEnv, setExecutionEnv] = useState<'ledger_only' | 'simulated' | 'live'>('ledger_only')
   const [l3GuardrailsText, setL3GuardrailsText] = useState('')
   const [description, setDescription] = useState('')
   const [constraintsText, setConstraintsText] = useState('')
@@ -128,6 +132,8 @@ export function ModelLibrary() {
     setApprovalPolicy(m.approval_policy === 'all' ? 'all' : 'any')
     const rawMax = m.max_autonomy ?? m.default_autonomy ?? 'L2'
     setMaxAutonomy(rawMax === 'L1' || rawMax === 'L3' ? rawMax : 'L2')
+    const rawEnv = m.execution_environment ?? 'ledger_only'
+    setExecutionEnv(rawEnv === 'simulated' || rawEnv === 'live' ? rawEnv : 'ledger_only')
     setL3GuardrailsText((m.l3_guardrails ?? []).join('\n'))
     setDescription(m.description || '')
     setConstraintsText((m.hard_constraints ?? []).join('\n'))
@@ -189,6 +195,7 @@ export function ModelLibrary() {
           approver_groups: parsedGroups,
           approval_policy: approvalPolicy,
           max_autonomy: maxAutonomy,
+          execution_environment: executionEnv,
           l3_guardrails: parsedGuardrails,
           description: description.trim(),
           hard_constraints: constraintsText
@@ -275,6 +282,37 @@ export function ModelLibrary() {
 
       <div className="min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto max-w-5xl space-y-4 p-4">
+          {/* 顶层标签切换：模型清单 / 运行表现与校准 */}
+          <div className="flex flex-wrap items-center gap-1.5 border-b pb-2.5">
+            <button
+              type="button"
+              className={`btn btn-xs ${activeTab === 'models' ? 'btn-primary' : 'btn-ghost'}`}
+              onClick={() => setActiveTab('models')}
+              data-model-tab="models"
+            >
+              模型清单（{models.length}）
+            </button>
+            <button
+              type="button"
+              className={`btn btn-xs ${activeTab === 'performance' ? 'btn-primary' : 'btn-ghost'}`}
+              onClick={() => setActiveTab('performance')}
+              data-model-tab="performance"
+            >
+              运行表现与校准
+            </button>
+          </div>
+
+          {activeTab === 'performance' ? (
+            <ModelPerformanceTab
+              models={models}
+              onDraftCreated={async (draft) => {
+                await loadModels()
+                setActiveTab('models')
+                openEditor(draft, 'edit')
+              }}
+            />
+          ) : (
+            <>
           {/* 筛选栏 */}
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-1.5">
@@ -360,6 +398,7 @@ export function ModelLibrary() {
                                 .filter(Boolean),
                               approval_policy: approvalPolicy,
                               max_autonomy: maxAutonomy,
+                              execution_environment: executionEnv,
                               l3_guardrails: l3GuardrailsText
                                 .split('\n')
                                 .map((s) => s.trim())
@@ -469,6 +508,19 @@ export function ModelLibrary() {
                           </select>
                         </label>
                       </div>
+                      <label className="space-y-1 text-2xs sm:col-span-2">
+                        <span className="font-medium text-dim">执行写回环境（外部调用须同时开启服务端开关）</span>
+                        <select
+                          className="field w-full text-xs"
+                          value={executionEnv}
+                          onChange={(e) => setExecutionEnv(e.target.value as 'ledger_only' | 'simulated' | 'live')}
+                          data-model-execution-env=""
+                        >
+                          <option value="ledger_only">仅落账（默认，只记录回执不调用外部系统）</option>
+                          <option value="simulated">模拟演练（生成演练回执）</option>
+                          <option value="live">真实外部调用（须服务端开启写回总开关）</option>
+                        </select>
+                      </label>
                     </div>
                     <label className="block space-y-1 text-2xs">
                       <span className="font-medium text-dim">模型说明</span>
@@ -638,6 +690,8 @@ export function ModelLibrary() {
                 )
               })}
             </div>
+          )}
+            </>
           )}
         </div>
       </div>

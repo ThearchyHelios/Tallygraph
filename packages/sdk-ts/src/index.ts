@@ -528,6 +528,7 @@ export interface DecisionOutput {
   required_approver_role?: string | null
   approver_groups?: string[]
   approval_policy?: 'any' | 'all'
+  execution_environment?: 'ledger_only' | 'simulated' | 'live'
   rollback_or_followup?: string | null
   as_of_timestamp?: string
   valid_until?: string
@@ -602,6 +603,95 @@ export interface DecisionRecord {
   drift_report?: DriftReport | null
   created_at: string
   updated_at?: string
+}
+
+export interface DecisionExecutionReceipt {
+  action_record_id?: string | null
+  capability: string
+  args?: Record<string, unknown>
+  rollback_capability?: string | null
+  state: string
+  connector_mode?: string
+  environment?: string
+  idempotency_key?: string
+  payload_hash?: string
+  simulated?: boolean
+  is_compensation?: boolean
+  compensated_idempotency_key?: string
+  error?: string | null
+  summary?: string
+}
+
+export interface DecisionExecutionResult {
+  decision_id: string
+  option_id?: string | null
+  state: string
+  autonomy_level: AutonomyLevel
+  shadow_mode?: boolean
+  override_applied?: boolean
+  override_reason_code?: OverrideReasonCode | null
+  override_note?: string
+  task_id?: string | null
+  action_receipts?: DecisionExecutionReceipt[]
+  idempotency_key?: string | null
+  message?: string
+  summary?: string
+  executed_at?: string
+}
+
+export interface CalibrationProposal {
+  proposal_id: string
+  method_id: string
+  category: 'override_pattern' | 'metric_drift' | 'assumption_bias'
+  severity: 'info' | 'warning' | 'high'
+  title: string
+  evidence_count: number
+  summary: string
+  suggested_change: Record<string, unknown>
+  requires_human_approval?: boolean
+}
+
+export interface ModelPerformanceReport {
+  model_id: string
+  version: string
+  title: string
+  total_decisions: number
+  total_executed: number
+  total_overridden: number
+  override_rate: number
+  outcome_count: number
+  total_drifted: number
+  sufficient_samples: boolean
+  min_outcome_samples: number
+  status_message: string
+  median_drift_by_metric: Record<string, { count: number; median_relative_drift: number; mean_relative_drift: number }>
+  override_breakdown: Record<string, number>
+  proposals: CalibrationProposal[]
+}
+
+export interface PolicyReplayReport {
+  replay_id: string
+  source_method_id?: string | null
+  target_method_id?: string | null
+  policy_overrides: Record<string, unknown>
+  cases_evaluated: number
+  cases_changed: number
+  flip_rate: number
+  status_transitions: Record<string, number>
+  aggregate_metric_deltas: Record<string, number>
+  newly_blocked_loss_cases: number
+  cases: Array<{
+    decision_id: string
+    request_id: string
+    original_status: DecisionStatus
+    replayed_status: DecisionStatus
+    original_recommended?: string | null
+    replayed_recommended?: string | null
+    changed: boolean
+    metric_deltas: Record<string, number>
+    had_negative_actual_outcome?: boolean | null
+  }>
+  created_at: string
 }
 
 export interface DecisionSubmitApprovalResult {
@@ -1651,6 +1741,43 @@ export function createHarnessClient(options: HarnessClientOptions = {}) {
           requestJson<{ deleted: boolean; model_id: string }>(`/api/decision-models/${encodeURIComponent(modelId)}`, {
             method: 'DELETE',
           }),
+        performance: (modelId: string, limit = 200) =>
+          requestJson<ModelPerformanceReport>(
+            `/api/decision-models/${encodeURIComponent(modelId)}/performance?limit=${limit}`,
+          ),
+        replay: (
+          modelId: string,
+          body: {
+            policy_overrides?: Record<string, unknown>
+            assumptions_override?: Record<string, unknown>
+            hard_constraints_override?: string[]
+            limit?: number
+          } = {},
+          opts: { background?: boolean } = {},
+        ) =>
+          requestJson<PolicyReplayReport | PlatformJobItem>(
+            `/api/decision-models/${encodeURIComponent(modelId)}/replay${opts.background ? '?background=true' : ''}`,
+            {
+              method: 'POST',
+              body: JSON.stringify(body),
+            },
+          ),
+        acceptCalibration: (
+          modelId: string,
+          body: {
+            proposal_id?: string
+            policy_overrides?: Record<string, unknown>
+            assumptions_override?: Record<string, unknown>
+            note?: string
+          },
+        ) =>
+          requestJson<{ model: DecisionModel; summary: string }>(
+            `/api/decision-models/${encodeURIComponent(modelId)}/calibration/accept`,
+            {
+              method: 'POST',
+              body: JSON.stringify(body),
+            },
+          ),
       },
       evaluate: (body: Record<string, unknown>, opts: { background?: boolean } = {}) =>
         requestJson<DecisionOutput | PlatformJobItem>(
@@ -1683,6 +1810,33 @@ export function createHarnessClient(options: HarnessClientOptions = {}) {
         } = {},
       ) =>
         requestJson<DecisionSubmitApprovalResult>(`/api/decisions/${encodeURIComponent(decisionId)}/submit-approval`, {
+          method: 'POST',
+          body: JSON.stringify(body),
+        }),
+      execute: (
+        decisionId: string,
+        body: {
+          option_id?: string
+          approved?: boolean
+          environment?: 'ledger_only' | 'simulated' | 'live' | 'test' | 'prod'
+          override_reason_code?: OverrideReasonCode
+          override_note?: string
+          idempotency_key?: string
+        } = {},
+        opts: { background?: boolean } = {},
+      ) =>
+        requestJson<DecisionExecutionResult | PlatformJobItem>(
+          `/api/decisions/${encodeURIComponent(decisionId)}/execute${opts.background ? '?background=true' : ''}`,
+          {
+            method: 'POST',
+            body: JSON.stringify(body),
+          },
+        ),
+      rollback: (
+        decisionId: string,
+        body: { reason?: string; environment?: 'ledger_only' | 'simulated' | 'live' | 'test' | 'prod' } = {},
+      ) =>
+        requestJson<Record<string, unknown>>(`/api/decisions/${encodeURIComponent(decisionId)}/rollback`, {
           method: 'POST',
           body: JSON.stringify(body),
         }),

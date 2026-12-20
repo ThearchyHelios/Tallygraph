@@ -7,6 +7,7 @@ import type {
   ApprovalStatus,
   AutonomyLevel,
   BreakEven,
+  CalibrationProposal,
   CausalGrade,
   ContextEntityItem,
   ContextMetricItem,
@@ -14,6 +15,8 @@ import type {
   DecisionContextResponse,
   DecisionEconomicAudit,
   DecisionEvidenceRef,
+  DecisionExecutionReceipt,
+  DecisionExecutionResult,
   DecisionMissingInput,
   DecisionModel,
   DecisionModelSummary,
@@ -33,11 +36,13 @@ import type {
   IntakeIntent,
   IntakeResult,
   L3GuardrailResult,
+  ModelPerformanceReport,
   OptionDef,
   OptionFeasibility,
   OverrideReasonCode,
   PlausibilityFinding,
   PolicyDef,
+  PolicyReplayReport,
   ProblemShape,
   RankingMode,
   SimulationDistribution,
@@ -58,6 +63,7 @@ export type {
   ApprovalStatus,
   AutonomyLevel,
   BreakEven,
+  CalibrationProposal,
   CausalGrade,
   ContextEntityItem,
   ContextMetricItem,
@@ -65,6 +71,8 @@ export type {
   DecisionContextResponse,
   DecisionEconomicAudit,
   DecisionEvidenceRef,
+  DecisionExecutionReceipt,
+  DecisionExecutionResult,
   DecisionMissingInput,
   DecisionModel,
   DecisionModelSummary,
@@ -84,11 +92,13 @@ export type {
   IntakeIntent,
   IntakeResult,
   L3GuardrailResult,
+  ModelPerformanceReport,
   OptionDef,
   OptionFeasibility,
   OverrideReasonCode,
   PlausibilityFinding,
   PolicyDef,
+  PolicyReplayReport,
   ProblemShape,
   RankingMode,
   SimulationDistribution,
@@ -237,6 +247,43 @@ export const decisions = {
 
   deleteModel: (modelId: string) => del(`/decision-models/${encodeURIComponent(modelId)}`),
 
+  getModelPerformance: (modelId: string, limit = 200) =>
+    get<ModelPerformanceReport>(`/decision-models/${encodeURIComponent(modelId)}/performance?limit=${limit}`),
+
+  replayModel: (
+    modelId: string,
+    body: {
+      policy_overrides?: Record<string, unknown>
+      assumptions_override?: Record<string, unknown>
+      hard_constraints_override?: string[]
+      limit?: number
+    } = {},
+  ) => post<PolicyReplayReport>(`/decision-models/${encodeURIComponent(modelId)}/replay`, body),
+
+  replayModelBackground: (
+    modelId: string,
+    body: {
+      policy_overrides?: Record<string, unknown>
+      assumptions_override?: Record<string, unknown>
+      hard_constraints_override?: string[]
+      limit?: number
+    } = {},
+  ) => post<PlatformJob>(`/decision-models/${encodeURIComponent(modelId)}/replay?background=true`, body),
+
+  acceptCalibration: (
+    modelId: string,
+    body: {
+      proposal_id?: string
+      policy_overrides?: Record<string, unknown>
+      assumptions_override?: Record<string, unknown>
+      note?: string
+    },
+  ) =>
+    post<{ model: DecisionModel; summary: string }>(
+      `/decision-models/${encodeURIComponent(modelId)}/calibration/accept`,
+      body,
+    ),
+
   evaluate: (body: Record<string, unknown>) => post<DecisionOutput>('/decisions', body),
 
   evaluateBackground: (body: Record<string, unknown>) => post<PlatformJob>('/decisions?background=true', body),
@@ -261,6 +308,32 @@ export const decisions = {
       override_reason_note?: string
     },
   ) => post<DecisionSubmitApprovalResult>(`/decisions/${encodeURIComponent(decisionId)}/submit-approval`, body),
+
+  execute: (
+    decisionId: string,
+    body: {
+      option_id?: string
+      approved?: boolean
+      environment?: 'ledger_only' | 'simulated' | 'live' | 'test' | 'prod'
+      override_reason_code?: OverrideReasonCode
+      override_note?: string
+      idempotency_key?: string
+    } = {},
+  ) => post<DecisionExecutionResult>(`/decisions/${encodeURIComponent(decisionId)}/execute`, body),
+
+  executeBackground: (
+    decisionId: string,
+    body: {
+      option_id?: string
+      approved?: boolean
+      environment?: 'ledger_only' | 'simulated' | 'live' | 'test' | 'prod'
+    } = {},
+  ) => post<PlatformJob>(`/decisions/${encodeURIComponent(decisionId)}/execute?background=true`, body),
+
+  rollback: (
+    decisionId: string,
+    body: { reason?: string; environment?: 'ledger_only' | 'simulated' | 'live' | 'test' | 'prod' } = {},
+  ) => post<Record<string, unknown>>(`/decisions/${encodeURIComponent(decisionId)}/rollback`, body),
 
   recordOutcome: (
     decisionId: string,

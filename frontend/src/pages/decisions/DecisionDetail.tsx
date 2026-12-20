@@ -31,6 +31,7 @@ import type {
   OverrideReasonCode,
 } from '../../api/decisions'
 import { PageHeader, Spinner, toast } from '../../components/ui'
+import { DecisionExecutionCard } from '../../decision/components/DecisionExecutionCard'
 import { OptionCompareTable } from '../../decision/components/OptionCompareTable'
 import {
   APPROVAL_STATUS_META,
@@ -520,8 +521,11 @@ export function DecisionDetail() {
             )}
           </section>
 
+          {/* Stage 6 执行记录与逆序补偿回滚 */}
+          <DecisionExecutionCard record={record} onReload={loadRecord} />
+
           {/* Stage 7 事后结果回填与偏差校准 */}
-          {approvalStatus === 'approved' && (
+          {(approvalStatus === 'approved' || record.execution_state === 'auto_executed_l3') && (
             <section className="rounded-lg border bg-panel p-4 space-y-3" data-decision-outcome-section="">
               <div className="flex items-center justify-between">
                 <h2 className="text-xs font-semibold text-fg">实际业务结果回填与偏差校准（Stage 7）</h2>

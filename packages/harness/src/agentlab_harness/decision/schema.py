@@ -35,6 +35,7 @@ OverrideReasonCode = Literal[
 ExecutionState = Literal[
     "read_only_l1",
     "awaiting_approval",
+    "approved_and_recorded",
     "approved_and_executed",
     "auto_executed_l3",
     "escalated_to_l2",
@@ -281,6 +282,7 @@ class DecisionOutput(BaseModel):
     required_approver_role: str = ""
     approver_groups: list[str] = Field(default_factory=list)
     approval_policy: Literal["any", "all"] = "any"
+    execution_environment: Literal["ledger_only", "simulated", "live"] = "ledger_only"
     rollback_or_followup: str = ""
     as_of_timestamp: str = Field(default_factory=utc_iso)
     valid_until: str = Field(default_factory=utc_iso)
@@ -324,7 +326,7 @@ class DecisionExecutionRequest(BaseModel):
     acknowledge_stale_diff: bool = False
     acknowledge_contention: bool = False
     shadow: bool = False
-    environment: Literal["simulated", "test", "prod"] = "simulated"
+    environment: Literal["ledger_only", "simulated", "test", "prod", "live"] = "ledger_only"
     idempotency_key: str | None = None
     as_of_timestamp: str | None = None
     approval_policy: dict[str, Any] | None = None
@@ -334,7 +336,7 @@ class DecisionExecutionRequest(BaseModel):
 class DecisionRollbackRequest(BaseModel):
     actor: str = "operator"
     reason: str = ""
-    environment: Literal["simulated", "test", "prod"] = "simulated"
+    environment: Literal["ledger_only", "simulated", "test", "prod", "live"] = "ledger_only"
 
 
 class DecisionRollbackResult(BaseModel):
