@@ -47,10 +47,12 @@ INTAKE_SYSTEM_PROMPT = (
     "三、硬约束：\n"
     "- `matched_model_id` 只能填写 `published_models` 中已有的 `model_id`，严禁凭空编造；没有高度匹配的模型一律填 null。\n"
     "- 严禁把跨行业、产线产能缺口（加班/外协/延期）、设备运维或商业客流问题错配到不相关的受管模型；若无专门模型覆盖，必须返回 `intent=\"open_goal\"`、`matched_model_id=null`，交由路径 A 假设推演工作表按真实目标与硬约束建模。\n"
+    "- 当 `problem_shape` 为 `combinatorial` 且无匹配求解器时，`reason` 只需说明该问题属于组合优化、需要专用求解器，**禁止**写「已交由路径 A 工作表建模」（系统会停留在诚实告知卡片由用户决定是否降级）。\n"
+    "- 当 `matched_model_id` 不为 null 时，请对照该模型的 `option_summaries`，如果用户原话明确提到了该模型未涵盖的候选行动方案（例如模型只评估扩容和外包，但用户还提了「引导自助渠道」），务必把未涵盖的行动短语写入 `uncovered_actions` 数组（否则填 `[]`）。\n"
     "- 当 `problem_shape` 为 `diagnostic` 或 `realtime_control` 时，`intent` 必须为 `not_decision`，`matched_model_id` 必须为 null。\n"
     "- 当 `intent` 为 `not_decision`（且非 `realtime_control`）时，结合上下文给出 2~3 条具体的 `rephrase_suggestions`（一句话行动决策改写建议）。\n"
     "- `reason` 用一两句自然、直白、不带内部术语的中文说明判定理由。\n"
-    "- 只输出单个合法 JSON 对象（字段：intent, problem_shape, matched_model_id, refined_problem, reason, rephrase_suggestions）。"
+    "- 只输出单个合法 JSON 对象（字段：intent, problem_shape, matched_model_id, uncovered_actions, refined_problem, reason, rephrase_suggestions）。"
 )
 
 _CACHE_MAX = 128
@@ -90,6 +92,7 @@ class IntakeResult(BaseModel):
     problem_shape: ProblemShape = "compare_options"
     solver_available: bool = True
     matched_model_id: str | None = None
+    uncovered_actions: list[str] = Field(default_factory=list)
     refined_problem: str = ""
     reason: str
     rephrase_suggestions: list[str] = Field(default_factory=list)
@@ -99,12 +102,19 @@ class IntakeResult(BaseModel):
     available_models: list[dict[str, Any]] = Field(default_factory=list)
 
 
+_COMBINATORIAL_NO_SOLVER_REASON = (
+    "该问题属于多约束组合优化问题（方案空间随对象和约束组合急剧膨胀），当前系统尚未注册对应的专用求解器，无法保证全局最优。"
+    "如需先对比少量人工列举的候选方案，可点击下方按钮降级进入假设推演工作表。"
+)
+
+
 async def _load_published_models(ports: DecisionPorts) -> list[dict[str, Any]]:
     by_id: dict[str, dict[str, Any]] = {}
     for m in list_builtin_models():
         if m.status == "published":
             d = m.to_summary_dict()
             d["key_inputs"] = [f.label for f in (m.facts or [])[:5] if f.label]
+            d["option_summaries"] = [o.summary[:60] for o in (m.options or [])[:4] if o.summary]
             by_id[m.model_id] = d
     try:
         stored = await ports.repository.list_models(status="published")
@@ -112,10 +122,16 @@ async def _load_published_models(ports: DecisionPorts) -> list[dict[str, Any]]:
             if isinstance(raw, Mapping) and raw.get("model_id"):
                 mid = str(raw["model_id"])
                 raw_facts = raw.get("facts") or []
+                raw_opts = raw.get("options") or []
                 key_inputs = [
                     str(f.get("label") or f.get("key") or "")
                     for f in raw_facts[:5]
                     if isinstance(f, Mapping) and (f.get("label") or f.get("key"))
+                ]
+                option_summaries = [
+                    str(o.get("summary") or "")[:60]
+                    for o in raw_opts[:4]
+                    if isinstance(o, Mapping) and o.get("summary")
                 ]
                 by_id[mid] = {
                     "model_id": mid,
@@ -128,6 +144,7 @@ async def _load_published_models(ports: DecisionPorts) -> list[dict[str, Any]]:
                     "solver_key": raw.get("solver_key"),
                     "source": str(raw.get("source") or "custom"),
                     "key_inputs": key_inputs,
+                    "option_summaries": option_summaries,
                 }
     except Exception:  # noqa: BLE001
         pass
@@ -177,19 +194,27 @@ def _normalize_intake_payload(
 
     refined = str(parsed.get("refined_problem") or "").strip()[:240] or clean_problem
     reason = str(parsed.get("reason") or "").strip()[:320]
-    if not reason:
+    # 组合优化且无求解器时统一使用固定诚实文案，杜绝模型输出「已交由路径 A 工作表建模」与界面停留状态自相矛盾
+    if problem_shape == "combinatorial" and not matched:
+        reason = _COMBINATORIAL_NO_SOLVER_REASON
+    elif not reason:
         if problem_shape == "realtime_control":
             reason = "这属于毫秒至分钟级的 L4 实时闭环控制问题，应由现场 MES、APC 或 PLC 控制系统承担，不适合在经营决策工作台直接求解。"
         elif problem_shape == "diagnostic":
             reason = "这属于指标异常的原因诊断与归因排查，建议先在「问数据」中运行异动归因定位根因，再针对根因评估改进方案。"
-        elif problem_shape == "combinatorial" and not matched:
-            reason = "这属于多约束组合优化问题（方案空间庞大），当前系统尚未注册对应的组合优化求解器，无法保证全局最优。"
         elif intent == "not_decision":
             reason = "这更像是一次信息查询或报表总结，尚未明确要权衡的业务行动方案。"
         elif matched:
             reason = f"已识别为结构化权衡决策，匹配到受管模型「{matched}」。"
         else:
             reason = "已识别为可推演的行动改进目标，将为您建立假设推演工作表。"
+
+    uncovered_actions: list[str] = []
+    if matched and isinstance(parsed.get("uncovered_actions"), list):
+        for item in parsed["uncovered_actions"][:5]:
+            txt = str(item or "").strip()
+            if txt and txt not in uncovered_actions:
+                uncovered_actions.append(txt[:60])
 
     rephrases: list[str] = []
     if intent == "not_decision" and problem_shape != "realtime_control" and isinstance(parsed.get("rephrase_suggestions"), list):
@@ -203,6 +228,7 @@ def _normalize_intake_payload(
         problem_shape=problem_shape,
         solver_available=solver_available,
         matched_model_id=matched or None,
+        uncovered_actions=uncovered_actions,
         refined_problem=refined,
         reason=reason,
         rephrase_suggestions=rephrases,
@@ -259,7 +285,7 @@ async def run_intake(
 
     turn_sig = (eff_turn.turn_id if eff_turn else "") + "|" + ",".join(sorted(eff_turn.tables[:5])) if eff_turn else ""
     models_sig = ",".join(sorted(valid_model_ids))
-    cache_key = ("v3", type(eff_ports.llm).__name__, clean_q, turn_sig, models_sig)
+    cache_key = ("v4", type(eff_ports.llm).__name__, clean_q, turn_sig, models_sig)
     cached = _cache_get(cache_key)
     if cached is not None:
         cached["turn_context"] = turn_dict
@@ -277,6 +303,7 @@ async def run_intake(
                 "compute": m.get("compute", "formula"),
                 "solver_key": m.get("solver_key"),
                 "key_inputs": m.get("key_inputs") or [],
+                "option_summaries": m.get("option_summaries") or [],
                 "description": str(m.get("description") or "")[:160],
             }
             for m in matchable_models[:16]
@@ -298,7 +325,7 @@ async def run_intake(
 
     user_prompt = (
         "请判断以下请求并输出单个 JSON 对象"
-        "（字段：intent, problem_shape, matched_model_id, refined_problem, reason, rephrase_suggestions）：\n"
+        "（字段：intent, problem_shape, matched_model_id, uncovered_actions, refined_problem, reason, rephrase_suggestions）：\n"
         + json.dumps(user_payload, ensure_ascii=False)
     )
     try:

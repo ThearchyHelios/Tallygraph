@@ -14,11 +14,10 @@ import {
   ArrowLeft,
   ArrowUpRight,
   FlaskConical,
-  Info,
-  RotateCcw,
-  Save,
+  RefreshCw,
   ShieldAlert,
   Sparkles,
+  Square,
 } from 'lucide-react'
 import { api } from '../../api/client'
 import type {
@@ -32,10 +31,12 @@ import type {
 } from '../../api/decisions'
 import { PageHeader, Spinner, toast } from '../../components/ui'
 import { TornadoChart } from '../../decision/components/TornadoChart'
+import { WorksheetBuildFailedCard } from '../../decision/components/WorksheetBuildFailedCard'
 import { WorksheetObjectivesPanel } from '../../decision/components/WorksheetObjectivesPanel'
 import { WorksheetOptionCards } from '../../decision/components/WorksheetOptionCards'
+import { WorksheetParamsSection } from '../../decision/components/WorksheetParamsSection'
 import { WorksheetPromoteDrawer } from '../../decision/components/WorksheetPromoteDrawer'
-import { formatParamDisplay } from '../../decision/components/format'
+import { useWorksheetJob } from '../../decision/useWorksheetJob'
 import { useAtLeast } from '../../store/auth'
 
 const RULE_PACK_LABELS: Record<string, string> = {
@@ -44,15 +45,6 @@ const RULE_PACK_LABELS: Record<string, string> = {
   conservation: '守恒校核',
   economics: '经济学检查',
   custom: '自定义规则',
-}
-
-function smartStep(lo: number, hi: number, dim?: string): number {
-  const span = Math.abs(hi - lo)
-  if (dim === 'rate' || span <= 1) return 0.005
-  if (span <= 20) return 0.1
-  if (span <= 500) return 1
-  if (span <= 10_000) return 10
-  return Math.max(100, Math.round(span / 100))
 }
 
 export function WorksheetView() {
@@ -121,6 +113,36 @@ export function WorksheetView() {
       if (debounceRef.current !== null) window.clearTimeout(debounceRef.current)
     }
   }, [loadWorksheet])
+
+  const {
+    activeJob: rebuildJob,
+    running: rebuilding,
+    submitRebuild,
+    cancelActiveJob: cancelRebuildJob,
+  } = useWorksheetJob({
+    dedupeKey: worksheetId ? `decision_ws_rebuild:${worksheetId}` : null,
+    attachEnabled: Boolean(worksheetId),
+    onSucceeded: (payload) => {
+      if (payload?.worksheet && payload?.evaluation) {
+        setWorksheet(payload.worksheet)
+        setEvaluation(payload.evaluation)
+        syncLocalStateFromWorksheet(payload.worksheet, payload.evaluation)
+        if (payload.worksheet.build_status === 'failed') {
+          toast.info('重新建模仍未成功，请查看下方原因')
+        } else {
+          toast.ok('工作表重新建模已完成')
+        }
+      } else {
+        void loadWorksheet()
+      }
+    },
+    onError: (err) => toast.error(err),
+  })
+
+  const handleRebuild = useCallback(() => {
+    if (!worksheetId) return
+    void submitRebuild(worksheetId, { use_llm: true })
+  }, [submitRebuild, worksheetId])
 
   const scheduleEval = useCallback(
     (
@@ -344,6 +366,9 @@ export function WorksheetView() {
     )
   }
 
+  const isFailed = worksheet.build_status === 'failed'
+  const isTemplateMode = Boolean(worksheet.template_mode || evaluation.template_mode)
+  const canPromote = isBuilder && !isFailed && !isTemplateMode
   const evalObjectives = evaluation.objectives?.length ? evaluation.objectives : baseObjectives
   const isMultiObjective = evalObjectives.length >= 2
   const rootQuestion = worksheet.turn_summary?.root_question || worksheet.turn_summary?.question || ''
@@ -361,7 +386,7 @@ export function WorksheetView() {
             <Link to="/decisions" className="btn btn-xs btn-ghost">
               <ArrowLeft size={12} aria-hidden /> 返回主页
             </Link>
-            {isBuilder && (
+            {canPromote && (
               <button
                 type="button"
                 className="btn btn-xs btn-primary"
@@ -377,6 +402,72 @@ export function WorksheetView() {
 
       <div className="min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto max-w-5xl space-y-4 p-4">
+          {isFailed ? (
+            <WorksheetBuildFailedCard
+              worksheet={worksheet}
+              isBuilder={isBuilder}
+              rebuilding={rebuilding}
+              activeJob={rebuildJob}
+              onRebuild={handleRebuild}
+              onCancelRebuild={() => void cancelRebuildJob()}
+            />
+          ) : (
+            <>
+          {isTemplateMode && (
+            <div
+              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2.5 text-xs"
+              style={{
+                borderColor: 'color-mix(in srgb, var(--st-waiting) 55%, var(--border))',
+                background: 'var(--st-waiting-soft)',
+              }}
+              data-template-mode-banner=""
+            >
+              <div className="flex items-start gap-2 min-w-0">
+                <AlertTriangle size={14} className="mt-0.5 shrink-0" style={{ color: 'var(--st-waiting)' }} aria-hidden />
+                <div className="space-y-0.5">
+                  <div className="font-semibold text-fg">通用示例框架（仅作离线演示参考）</div>
+                  <div className="text-2xs text-dim">
+                    这是通用示例框架，方案和数值都不是从你的问题推导出来的，请替换参数或配置模型后重新建模。示例框架不输出「当前领先」，也不可直接升级为受管模型。
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn btn-xs btn-primary shrink-0"
+                disabled={rebuilding}
+                onClick={handleRebuild}
+                data-worksheet-rebuild=""
+              >
+                {rebuilding ? <Spinner size={11} /> : <RefreshCw size={11} aria-hidden />}
+                {rebuilding ? '重新建模中…' : '重新建模'}
+              </button>
+            </div>
+          )}
+
+          {rebuilding && (
+            <div
+              className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-elev px-3 py-2 text-xs"
+              data-worksheet-job-banner=""
+            >
+              <div className="flex items-center gap-2">
+                <Spinner size={13} />
+                <span className="font-medium text-fg">{rebuildJob?.phase || '正在后台重新建模…'}</span>
+                {rebuildJob && (
+                  <span className="tnum rounded bg-[var(--st-running-soft)] px-1.5 py-0.5 text-2xs font-medium text-[var(--st-running)]">
+                    {rebuildJob.progress_pct}%
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-2 text-2xs text-faint">
+                <span>后台独立执行，切页不中断</span>
+                {rebuildJob && (
+                  <button type="button" className="btn btn-xs btn-ghost" onClick={() => void cancelRebuildJob()}>
+                    <Square size={10} aria-hidden /> 取消
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
           {worksheet.degraded_from_combinatorial && (
             <div
               className="flex items-start gap-2 rounded-lg border px-3 py-2.5 text-xs"
@@ -421,7 +512,13 @@ export function WorksheetView() {
                   <Spinner size={10} /> 实时重算中…
                 </span>
               )}
-              <span>{worksheet.generated_by === 'llm' ? '模型辅助建模（经 AST 与量纲校验）' : '确定性通用模板'}</span>
+              <span>
+                {isTemplateMode
+                  ? '通用示例框架（离线模板）'
+                  : worksheet.generated_by === 'llm'
+                    ? '模型辅助建模（经 AST 与量纲校验）'
+                    : '确定性结构化模型'}
+              </span>
             </div>
           </div>
 
@@ -503,121 +600,16 @@ export function WorksheetView() {
             isMultiObjective={isMultiObjective}
           />
 
-          {/* 参数与假设实时调节（强制标明 实测 vs 假设） */}
-          <section className="rounded-lg border bg-panel p-4 space-y-3" data-worksheet-params="">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h2 className="text-xs font-semibold text-fg">参数与假设调节（拖动滑块即时重算）</h2>
-                <p className="text-2xs text-faint">
-                  绿色标签来自问数查询或受管口径实测；琥珀色标签为参考假设，修改后点击保存即可固化到工作表
-                </p>
-              </div>
-              <div className="flex items-center gap-1.5">
-                {isDirty && (
-                  <button type="button" className="btn btn-xs btn-ghost" onClick={handleReset}>
-                    <RotateCcw size={11} aria-hidden /> 重置
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="btn btn-xs btn-primary"
-                  disabled={!isDirty || saving}
-                  onClick={() => void handleSave()}
-                  data-worksheet-save=""
-                >
-                  {saving ? <Spinner size={11} /> : <Save size={11} aria-hidden />} 保存改动
-                </button>
-              </div>
-            </div>
-
-            <div className="divide-y">
-              {activeParams.map((p) => {
-                const cur = values[p.key] ?? p.value
-                const changed = Math.abs(cur - p.value) > 1e-9
-                const effectiveMeasured = p.provenance === 'measured' && !changed
-                const [lo, hi] = p.range
-                const step = smartStep(lo, hi, p.dimension)
-                return (
-                  <div
-                    key={p.key}
-                    className="grid gap-2 py-3 first:pt-1 last:pb-1 sm:grid-cols-12 sm:items-center"
-                    data-worksheet-param={p.key}
-                    data-provenance={effectiveMeasured ? 'measured' : 'assumption'}
-                  >
-                    <div className="sm:col-span-5 space-y-1">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="text-xs font-medium text-fg">{p.label}</span>
-                        <span
-                          className="rounded px-1.5 py-0.5 text-2xs font-medium"
-                          style={{
-                            color: effectiveMeasured ? 'var(--st-done)' : 'var(--st-waiting)',
-                            background: effectiveMeasured ? 'var(--st-done-soft)' : 'var(--st-waiting-soft)',
-                          }}
-                        >
-                          {effectiveMeasured ? '实测' : changed ? '假设 · 已调整' : '假设'}
-                        </span>
-                      </div>
-                      <div className="text-2xs text-faint">
-                        来源：{changed ? '当前页面临时调整' : p.source}
-                        {p.note ? ` · ${p.note}` : ''}
-                      </div>
-                    </div>
-
-                    <div className="sm:col-span-4 flex items-center gap-2">
-                      <span className="tnum text-2xs text-faint">{formatParamDisplay(lo, p.unit, p.dimension)}</span>
-                      <input
-                        type="range"
-                        aria-label={`调节 ${p.label}`}
-                        min={lo}
-                        max={hi}
-                        step={step}
-                        value={Math.min(hi, Math.max(lo, cur))}
-                        onChange={(e) => handleParamChange(p.key, Number(e.target.value))}
-                        className="flex-1 accent-[var(--accent)]"
-                        data-param-slider={p.key}
-                      />
-                      <span className="tnum text-2xs text-faint">{formatParamDisplay(hi, p.unit, p.dimension)}</span>
-                    </div>
-
-                    <div className="sm:col-span-3 flex items-center justify-end gap-1.5">
-                      <input
-                        type="number"
-                        step={step}
-                        aria-label={`${p.label} 数值`}
-                        className="field tnum w-28 py-1 text-right text-xs"
-                        value={cur}
-                        onChange={(e) => handleParamChange(p.key, Number(e.target.value))}
-                        data-param-number={p.key}
-                      />
-                      <span className="w-12 text-2xs text-faint">{p.unit || ''}</span>
-                    </div>
-                  </div>
-                )
-              })}
-            </div>
-
-            {unusedMeasured.length > 0 && (
-              <div className="rounded-md border border-dashed bg-bg p-3 space-y-1.5 text-2xs" data-unused-measured="">
-                <div className="flex items-center gap-1.5 font-medium text-dim">
-                  <Info size={12} aria-hidden />
-                  <span>已带入但未参与当前公式计算的实测数据（模型未引用该实测值，仅作背景参考）</span>
-                </div>
-                <div className="grid gap-1.5 sm:grid-cols-2">
-                  {unusedMeasured.map((p) => (
-                    <div key={p.key} className="flex items-center justify-between gap-2 rounded border bg-panel px-2.5 py-1.5">
-                      <div className="min-w-0">
-                        <div className="truncate font-medium text-fg">{p.label}</div>
-                        <div className="truncate text-faint">{p.source}</div>
-                      </div>
-                      <span className="tnum shrink-0 font-semibold text-fg">
-                        {formatParamDisplay(p.value, p.unit, p.dimension)}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-          </section>
+          <WorksheetParamsSection
+            activeParams={activeParams}
+            unusedMeasured={unusedMeasured}
+            values={values}
+            isDirty={isDirty}
+            saving={saving}
+            onParamChange={handleParamChange}
+            onReset={handleReset}
+            onSave={() => void handleSave()}
+          />
 
           {/* 龙卷风敏感性 + 胜负翻转与盈亏平衡临界点 */}
           <div className="grid gap-4 lg:grid-cols-2">
@@ -692,7 +684,7 @@ export function WorksheetView() {
             </div>
           </details>
 
-          {promoteOpen && isBuilder && (
+          {promoteOpen && canPromote && (
             <WorksheetPromoteDrawer
               parameters={worksheet.parameters}
               catalogMetrics={catalogMetrics}
@@ -710,6 +702,8 @@ export function WorksheetView() {
               onSubmit={(e) => void handlePromoteSubmit(e)}
               onCancel={() => setPromoteOpen(false)}
             />
+          )}
+            </>
           )}
         </div>
       </div>

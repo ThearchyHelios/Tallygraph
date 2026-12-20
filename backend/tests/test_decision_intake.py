@@ -170,6 +170,9 @@ async def test_intake_classifies_four_problem_shapes_and_unregistered_combinator
     assert r_comb.solver_available is False
     assert r_comb.matched_model_id is None
     assert r_comb.intent == "open_goal"
+    # 服务端用固定诚实文案覆盖模型自写理由，不会误称「已交由工作表建模」
+    assert "未注册" in r_comb.reason
+    assert "已交由路径 A" not in r_comb.reason
 
     r_diag = await run_intake("良率为什么下降？", ports=ports, use_llm=True)
     assert r_diag.problem_shape == "diagnostic"
@@ -210,5 +213,48 @@ async def test_intake_never_automatches_generic_catchall_model(tmp_path: Path) -
     assert res.matched_model_id is None
     assert res.intent == "open_goal"
     assert res.problem_shape == "compare_options"
+
+
+@pytest.mark.asyncio
+async def test_intake_passes_option_summaries_and_returns_uncovered_actions(tmp_path: Path) -> None:
+    clear_intake_cache()
+
+    async def partial_match_llm(system: str, user: str) -> dict[str, Any]:
+        # 确认每个候选模型已携带方案摘要 option_summaries 供模型核对覆盖范围
+        assert "option_summaries" in user
+        return {
+            "intent": "tradeoff",
+            "problem_shape": "compare_options",
+            "matched_model_id": "service-capacity-sla",
+            "uncovered_actions": ["引导自助渠道", "智能客服分流"],
+            "refined_problem": "客服排队超 15 分钟：加派坐席、外包还是引导自助渠道",
+            "reason": "命中服务产能与 SLA 模型，但未覆盖用户提到的自助渠道分流。",
+            "rephrase_suggestions": [],
+        }
+
+    ports = build_local_ports(storage_dir=tmp_path, llm=CallableLLMPort(partial_match_llm, model_id="test-llm"))
+    res = await run_intake("客服排队超 15 分钟，加派坐席、外包还是引导自助渠道？", ports=ports, use_llm=True)
+    assert res.matched_model_id == "service-capacity-sla"
+    assert res.uncovered_actions == ["引导自助渠道", "智能客服分流"]
+
+    # 组合优化无求解器时即使模型写出「已交由路径 A 工作表建模」，服务端也必须覆盖为诚实固定文案
+    clear_intake_cache()
+
+    async def misleading_comb_llm(system: str, user: str) -> dict[str, Any]:
+        return {
+            "intent": "open_goal",
+            "problem_shape": "combinatorial",
+            "matched_model_id": None,
+            "refined_problem": "12 张工单跨产线排序",
+            "reason": "已交由路径 A 工作表建模，生成最优排程。",
+            "rephrase_suggestions": [],
+        }
+
+    ports_comb = build_local_ports(storage_dir=tmp_path / "comb", llm=CallableLLMPort(misleading_comb_llm, model_id="test-llm"))
+    res_comb = await run_intake("12 张工单在 3 条产线怎么排产最优？", ports=ports_comb, use_llm=True)
+    assert res_comb.problem_shape == "combinatorial"
+    assert res_comb.solver_available is False
+    assert "已交由路径 A" not in res_comb.reason
+    assert "无法保证全局最优" in res_comb.reason
 
 

@@ -117,12 +117,18 @@ async def main():
     intake = await run_intake("如何提升下季度复购率？", ports=ports, use_llm=False)
     assert intake.intent == "open_goal", intake.intent
 
-    # 2. Path A Explore worksheet + promote
+    # 2. Path A Explore worksheet (offline template blocks promote; non-template promotes cleanly)
     ws = await create_worksheet("如何提升下季度复购率？", ports=ports, use_llm=False)
+    assert ws.template_mode is True
     ev = evaluate_worksheet(ws)
     assert ev.best_option_id is not None
     assert len(ev.tornado) >= 1
-    draft_model = promote_worksheet_to_model(ws, title="复购提升模型")
+    try:
+        promote_worksheet_to_model(ws, title="复购提升模型")
+        raise AssertionError("template_mode worksheet should not promote directly")
+    except ValueError:
+        pass
+    draft_model = promote_worksheet_to_model(ws.model_copy(update={{"template_mode": False}}), title="复购提升模型")
     assert draft_model.status == "draft"
 
     # 3. Path B Governed evaluate -> submit approval -> complete approval -> outcome

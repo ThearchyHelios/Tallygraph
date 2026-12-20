@@ -242,11 +242,27 @@ class PlausibilityFinding(BaseModel):
     message: str
 
 
+class WorksheetBuildFailure(BaseModel):
+    """模型构建工作表失败时的结构化诊断记录（供页面提示、重试与服务端排查）。"""
+
+    stage: Literal["initial_generate", "repair_retry", "validation", "unexpected"] = "initial_generate"
+    reason: str
+    retryable: bool = True
+    model_id: str | None = None
+    failed_at: str = Field(default_factory=utc_iso)
+    elapsed_ms: int | None = None
+    draft_excerpt: str | None = None
+
+
 class Worksheet(BaseModel):
     """路径 A：开放式目标或无受管模型问题对应的通用假设推演工作表（先定目标与约束，不限商业场景）。"""
 
     worksheet_id: str
     problem: str
+    source_problem: str = ""
+    build_status: Literal["ready", "failed"] = "ready"
+    build_failure: WorksheetBuildFailure | None = None
+    template_mode: bool = False
     turn_id: str | None = None
     turn_summary: dict[str, Any] | None = None
     parameters: list[Parameter] = Field(default_factory=list)
@@ -270,7 +286,11 @@ class Worksheet(BaseModel):
 
     @model_validator(mode="after")
     def _ensure_objectives_compat(self) -> "Worksheet":
-        """零迁移兼容旧工作表：若未存 `objectives`，自动由 `outcome_key` 与 `ui_metrics` 补齐。"""
+        """零迁移兼容旧工作表：若为 ready 且未存 `objectives`，自动由 `outcome_key` 与 `ui_metrics` 补齐。"""
+        if not self.source_problem:
+            self.source_problem = self.problem
+        if self.build_status == "failed":
+            return self
         if not self.objectives:
             eff_key = self.outcome_key
             if self.formulas and eff_key not in self.formulas:
@@ -329,6 +349,8 @@ class ExploreResult(BaseModel):
     """路径 A 同步确定性推演结果（毫秒级返回，无蒙特卡洛、无审批写回）。"""
 
     worksheet_id: str
+    build_status: Literal["ready", "failed"] = "ready"
+    template_mode: bool = False
     outcome_key: str
     outcome_label: str = ""
     outcome_unit: str = ""
@@ -369,5 +391,6 @@ __all__ = [
     "TornadoBar",
     "UiMetricSpec",
     "Worksheet",
+    "WorksheetBuildFailure",
     "WorksheetObjective",
 ]

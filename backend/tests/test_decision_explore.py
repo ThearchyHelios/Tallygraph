@@ -23,6 +23,7 @@ from agentlab_harness.decision.explore import (
     create_worksheet,
     evaluate_worksheet,
     promote_worksheet_to_model,
+    rebuild_worksheet,
 )
 from agentlab_harness.decision.governed import GovernedDecisionEngine
 from agentlab_harness.decision.ports import MetricInfo, TurnContext
@@ -72,7 +73,7 @@ async def test_worksheet_preserves_measured_provenance_from_turn_and_metric(tmp_
 
 
 @pytest.mark.asyncio
-async def test_worksheet_rejects_dimensional_violation_from_llm_and_falls_back(tmp_path: Path) -> None:
+async def test_worksheet_rejects_dimensional_violation_from_llm_and_records_failure(tmp_path: Path) -> None:
     metric = MetricInfo(
         key="store_visitors",
         name="客流量",
@@ -80,8 +81,10 @@ async def test_worksheet_rejects_dimensional_violation_from_llm_and_falls_back(t
         actionable=True,
         stats={"count": 30, "mean": 5000.0, "latest": 5100.0},
     )
+    prompts_seen: list[str] = []
 
     async def bad_unit_llm(system: str, user: str) -> dict[str, Any]:
+        prompts_seen.append(user)
         return {
             "assumption_parameters": [
                 {"key": "budget_cny", "label": "推广预算", "unit": "元", "value": 20000, "range": [5000, 50000]},
@@ -101,21 +104,71 @@ async def test_worksheet_rejects_dimensional_violation_from_llm_and_falls_back(t
         llm=CallableLLMPort(bad_unit_llm, model_id="bad-llm"),
     )
     ws = await create_worksheet("如何提升客流量", ports=ports, use_llm=True)
-    assert ws.generated_by == "deterministic"
-    assert "broken_score" not in ws.formulas
-    assert any("未通过 AST 或量纲校验" in n for n in ws.notes)
+    # 1. 自修重试提示中必须包含出错公式原文与变量量纲推断
+    assert len(prompts_seen) == 2
+    assert "baseline_metric + budget_cny * mult" in prompts_seen[1]
+    assert "variable_dimensions" in prompts_seen[1]
+    # 2. 两次均失败时绝不静默换成占位模板，而是记录 build_status="failed" 且无方案、无领先排名
+    assert ws.build_status == "failed"
+    assert ws.template_mode is False
+    assert ws.build_failure is not None
+    assert ws.build_failure.stage == "repair_retry"
+    assert "baseline_metric + budget_cny * mult" in ws.build_failure.reason
+    assert ws.build_failure.draft_excerpt and "broken_score" in ws.build_failure.draft_excerpt
+    assert ws.options == []
+    assert ws.formulas == {}
+    ev = evaluate_worksheet(ws)
+    assert ev.build_status == "failed"
+    assert ev.best_option_id is None
+    with pytest.raises(ValueError, match="建模未成功"):
+        promote_worksheet_to_model(ws)
 
 
 @pytest.mark.asyncio
 async def test_worksheet_overrides_and_promote_passes_golden_check(tmp_path: Path) -> None:
     ports = build_local_ports(storage_dir=tmp_path)
-    ws = await create_worksheet("预算 8 万元如何提升门店月营收", ports=ports, use_llm=False)
+    # 1. 离线模板标记 template_mode=True，支持滑块试算，但禁止直接升级为受管模型
+    ws_tpl = await create_worksheet("预算 8 万元如何提升门店月营收", ports=ports, use_llm=False)
+    assert ws_tpl.template_mode is True
+    assert ws_tpl.build_status == "ready"
 
-    ev_default = evaluate_worksheet(ws)
-    ev_low_uplift = evaluate_worksheet(ws, overrides={"target_uplift_pct": 0.01})
-    # 当提升率降到极低（1%）时，维持现状基线应胜过全量投入
+    ev_default = evaluate_worksheet(ws_tpl)
+    assert ev_default.template_mode is True
+    ev_low_uplift = evaluate_worksheet(ws_tpl, overrides={"target_uplift_pct": 0.01})
     assert ev_low_uplift.best_option_id == ev_low_uplift.baseline_option_id
     assert ev_default.per_option["OPT-1"][ev_default.outcome_key] != ev_low_uplift.per_option["OPT-1"][ev_low_uplift.outcome_key]
+
+    with pytest.raises(ValueError, match="通用示例框架不可直接升级"):
+        promote_worksheet_to_model(ws_tpl)
+
+    # 2. 业务建模成功的非示例工作表可升级为受管模型并通过黄金样例校验，且描述不含「草稿」
+    async def good_rev_llm(_system: str, _user: str) -> dict[str, Any]:
+        return {
+            "action_title": "门店月营收提升推演",
+            "objectives": [{"key": "net_value_cny", "label": "预计净增量收益", "unit": "元", "direction": "maximize", "weight": 1.0}],
+            "assumption_parameters": [
+                {"key": "base_revenue", "label": "月基准营收", "unit": "元", "value": 1000000, "range": [500000, 1800000]},
+                {"key": "gross_margin", "label": "毛利率", "unit": "%", "value": 0.35, "range": [0.15, 0.60]},
+                {"key": "budget_cny", "label": "活动预算", "unit": "元", "value": 80000, "range": [20000, 160000]},
+            ],
+            "options": [
+                {"option_id": "OPT-1", "summary": "全量营销", "is_baseline": False, "levers": {"uplift": 0.16, "spend_ratio": 1.0}},
+                {"option_id": "OPT-2", "summary": "维持现状", "is_baseline": True, "levers": {"uplift": 0.0, "spend_ratio": 0.0}},
+            ],
+            "formulas": {
+                "inc_rev_cny": "base_revenue * uplift",
+                "spend_cny": "budget_cny * spend_ratio",
+                "net_value_cny": "inc_rev_cny * gross_margin - spend_cny",
+            },
+            "ui_metrics": [
+                {"key": "net_value_cny", "label": "预计净增量收益", "unit": "元", "format": "currency_cny", "direction": "maximize"},
+            ],
+        }
+
+    llm_ports = build_local_ports(storage_dir=tmp_path, llm=CallableLLMPort(good_rev_llm, model_id="rev-llm"))
+    ws = await create_worksheet("预算 8 万元如何提升门店月营收", ports=llm_ports, use_llm=True)
+    assert ws.template_mode is False
+    assert ws.build_status == "ready"
 
     promoted = promote_worksheet_to_model(
         ws,
@@ -126,9 +179,10 @@ async def test_worksheet_overrides_and_promote_passes_golden_check(tmp_path: Pat
     )
     assert promoted.model_id == "retail-rev-growth-draft"
     assert promoted.status == "draft"
+    assert "草稿" not in promoted.description
     assert promoted.simulation is None  # 升级草稿默认不跑无依据的蒙特卡洛
 
-    engine = GovernedDecisionEngine(ports=ports)
+    engine = GovernedDecisionEngine(ports=llm_ports)
     golden = await engine.verify_golden_cases(promoted)
     assert len(golden) == 1
     assert golden[0]["passed"] is True
@@ -593,6 +647,150 @@ async def test_promote_multi_objective_minimize_worksheet_publish_and_evaluate_p
     opt_ot_b = next(o for o in out_b.options if o.option_id == "OPT-OT")
     assert opt_ot_b.feasible is False
     assert any("line_utilization <= 1.0" in v for v in opt_ot_b.constraint_violations)
+
+
+@pytest.mark.asyncio
+async def test_worksheet_llm_empty_timeout_and_exception_persist_failed_and_rebuild(tmp_path: Path) -> None:
+    """模型返回空、超时、抛异常三种情况均记录 build_status='failed'、无方案无领先；
+    调用 rebuild_worksheet 成功后沿用同一编号变为 ready。"""
+    import asyncio
+
+    long_problem = (
+        "下月仓库拣货人手不足 3 人：雇佣临时工、从包装线内部调岗还是延长现有班次？"
+        "要求拣货差错率不超过 0.5%，且当月额外人力成本尽量低"
+    )
+
+    class _EmptyLLM:
+        async def complete_json(self, system: str, user: str, *, temperature: float = 0.0, timeout_s: float = 30.0):
+            return None, "prod-llm", "模型「prod-llm」输出非标准 JSON"
+
+    class _TimeoutLLM:
+        async def complete_json(self, system: str, user: str, *, temperature: float = 0.0, timeout_s: float = 30.0):
+            return None, "prod-llm", "模型「prod-llm」调用超时（90 秒）"
+
+    class _RaisingLLM:
+        async def complete_json(self, system: str, user: str, *, temperature: float = 0.0, timeout_s: float = 30.0):
+            raise RuntimeError("upstream 502 bad gateway")
+
+    # 1. 返回空 / 非法 JSON
+    p1 = build_local_ports(storage_dir=tmp_path / "c1", llm=_EmptyLLM())
+    ws1 = await create_worksheet(long_problem, ports=p1, use_llm=True)
+    assert ws1.build_status == "failed"
+    assert ws1.build_failure is not None
+    assert ws1.build_failure.stage == "initial_generate"
+    assert "非标准 JSON" in ws1.build_failure.reason
+    assert ws1.options == []
+    assert evaluate_worksheet(ws1).best_option_id is None
+    assert len(ws1.problem) <= 36
+    assert ws1.source_problem == long_problem
+
+    # 2. 超时
+    p2 = build_local_ports(storage_dir=tmp_path / "c2", llm=_TimeoutLLM())
+    ws2 = await create_worksheet(long_problem, ports=p2, use_llm=True)
+    assert ws2.build_status == "failed"
+    assert ws2.build_failure is not None
+    assert "超时" in ws2.build_failure.reason
+    assert evaluate_worksheet(ws2).best_option_id is None
+
+    # 3. 抛异常，随后用正常 LLM 执行 rebuild_worksheet，验证沿用同一编号且恢复为 ready
+    p3_fail = build_local_ports(storage_dir=tmp_path / "c3", llm=_RaisingLLM())
+    ws3 = await create_worksheet(long_problem, ports=p3_fail, use_llm=True)
+    assert ws3.build_status == "failed"
+    assert ws3.build_failure is not None
+    assert "RuntimeError" in ws3.build_failure.reason
+    assert ws3.source_problem == long_problem
+    orig_id = ws3.worksheet_id
+    orig_created_at = ws3.created_at
+
+    async def recovered_llm(_sys: str, user: str) -> dict[str, Any]:
+        # rebuild 必须传回完整的 source_problem，而非截断标题
+        assert "差错率不超过 0.5%" in user
+        await asyncio.sleep(0)
+        return {
+            "action_title": "仓库拣货人手缺口 3 人补足方案推演",
+            "objectives": [
+                {"key": "extra_cost_cny", "label": "月额外人力成本", "unit": "元", "direction": "minimize", "weight": 0.6},
+                {"key": "error_rate", "label": "拣货差错率", "unit": "%", "direction": "minimize", "weight": 0.4},
+            ],
+            "hard_constraints": ["error_rate <= 0.005"],
+            "assumption_parameters": [
+                {"key": "shortfall_staff", "label": "人手缺口", "unit": "人", "value": 3.0, "range": [1.0, 6.0]},
+                {"key": "temp_monthly_cost", "label": "临时工人均月成本", "unit": "元/人", "value": 6500.0, "range": [4500.0, 9000.0]},
+            ],
+            "options": [
+                {"option_id": "OPT-1", "summary": "雇佣 3 名临时工", "is_baseline": False, "levers": {"temp_ratio": 1.0, "err": 0.007}},
+                {"option_id": "OPT-2", "summary": "从包装线内部调岗", "is_baseline": False, "levers": {"temp_ratio": 0.6, "err": 0.003}},
+                {"option_id": "OPT-3", "summary": "维持现状不补充（基线）", "is_baseline": True, "levers": {"temp_ratio": 0.0, "err": 0.002}},
+            ],
+            "formulas": {
+                "extra_cost_cny": "shortfall_staff * temp_monthly_cost * temp_ratio",
+                "error_rate": "err",
+            },
+            "ui_metrics": [
+                {"key": "extra_cost_cny", "label": "月额外人力成本", "unit": "元", "format": "currency_cny", "direction": "minimize"},
+                {"key": "error_rate", "label": "拣货差错率", "unit": "%", "format": "percent", "direction": "minimize"},
+            ],
+        }
+
+    p3_ok = build_local_ports(storage_dir=tmp_path / "c3", llm=CallableLLMPort(recovered_llm, model_id="ok-llm"))
+    rebuilt = await rebuild_worksheet(orig_id, ports=p3_ok, use_llm=True)
+    assert rebuilt.worksheet_id == orig_id
+    assert rebuilt.created_at == orig_created_at
+    assert rebuilt.build_status == "ready"
+    assert rebuilt.build_failure is None
+    assert rebuilt.template_mode is False
+    ev_rebuilt = evaluate_worksheet(rebuilt)
+    assert ev_rebuilt.feasibility["OPT-1"].feasible is False
+    assert ev_rebuilt.best_option_id in ("OPT-2", "OPT-3")
+
+
+@pytest.mark.asyncio
+async def test_unit_normalization_and_boundary_rank_flip_copy(tmp_path: Path) -> None:
+    """验证英文单位自动转中文，以及当前值就在临界点附近时给出边界敏感文案。"""
+    async def english_units_llm(_sys: str, _user: str) -> dict[str, Any]:
+        return {
+            "action_title": "产线检修窗口时长权衡",
+            "objectives": [
+                {"key": "total_cost", "label": "总停机与维护成本", "unit": "cny", "direction": "minimize", "weight": 1.0},
+            ],
+            "assumption_parameters": [
+                # 当前值正好落在翻转临界点 10 天（区间 0~20 天，1% 容差内）
+                {"key": "lead_days", "label": "备件交付周期", "unit": "days", "value": 10.0, "range": [0.0, 20.0]},
+                {"key": "daily_loss", "label": "日停机损失", "unit": "cny/day", "value": 5000.0, "range": [2000.0, 10000.0]},
+            ],
+            "lever_meta": {
+                "expedite_fee": {"label": "加急空运费", "unit": "rmb"},
+                "delay_ratio": {"label": "延误系数", "unit": "ratio"},
+            },
+            "options": [
+                {"option_id": "OPT-1", "summary": "加急空运备件", "is_baseline": False, "levers": {"expedite_fee": 50000.0, "delay_ratio": 0.0}},
+                {"option_id": "OPT-2", "summary": "维持常规采购（基线）", "is_baseline": True, "levers": {"expedite_fee": 0.0, "delay_ratio": 1.0}},
+            ],
+            "formulas": {
+                "total_cost": "expedite_fee + lead_days * daily_loss * delay_ratio",
+            },
+            "ui_metrics": [
+                {"key": "total_cost", "label": "总停机与维护成本", "unit": "cny", "format": "currency_cny", "direction": "minimize"},
+            ],
+        }
+
+    ports = build_local_ports(storage_dir=tmp_path, llm=CallableLLMPort(english_units_llm, model_id="unit-llm"))
+    ws = await create_worksheet("检修备件是否加急空运", ports=ports, use_llm=True)
+    by_key = {p.key: p for p in ws.parameters}
+    assert by_key["lead_days"].unit == "天"
+    assert by_key["daily_loss"].unit == "元/天"
+    assert ws.objectives[0].unit == "元"
+    assert ws.ui_metrics[0].unit == "元"
+    assert ws.options[0].lever_meta["expedite_fee"]["unit"] == "元"
+    assert ws.options[0].lever_meta["delay_ratio"]["unit"] == "比例"
+
+    ev = evaluate_worksheet(ws)
+    rf = next(b for b in ev.break_even if b.kind == "rank_flip" and b.param_key == "lead_days")
+    assert "days" not in rf.summary
+    assert "低于 10天 时最优为" in rf.summary
+    assert "高于 10天 时最优为" in rf.summary
+    assert "当前值 10天" in rf.summary
+    assert "正处在临界点附近" in rf.summary
 
 
 

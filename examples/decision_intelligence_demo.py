@@ -25,6 +25,7 @@ from agentlab_harness.decision import (
     promote_worksheet_to_model,
     run_intake,
 )
+from agentlab_harness.decision.adapters.local import CallableLLMPort
 
 
 async def main() -> None:
@@ -38,15 +39,55 @@ async def main() -> None:
         intake = await run_intake("如何才能够提升线下门店的周末客流量与复购？", ports=ports, use_llm=False)
         print(f"2. 统一入口分流：intent={intake.intent} judged_by={intake.judged_by}")
 
-        # 3. 路径 A：建立假设推演工作表并做龙卷风敏感性与盈亏平衡分析
-        ws = await create_worksheet("如何才能够提升线下门店的周末客流量与复购？", ports=ports, use_llm=False)
+        # 3. 路径 A：建立离线示例框架（不可直接升级）与业务专属假设推演工作表（可升级为受管模型）
+        ws_tpl = await create_worksheet("如何才能够提升线下门店的周末客流量与复购？", ports=ports, use_llm=False)
+        assert ws_tpl.template_mode is True
+        try:
+            promote_worksheet_to_model(ws_tpl)
+        except ValueError as guard_err:
+            print(f"3a. 离线示例框架保护生效：{guard_err}")
+
+        async def _demo_llm(_system: str, _user: str) -> dict:
+            return {
+                "action_title": "线下门店周末客流与毛利提升推演",
+                "objectives": [
+                    {"key": "net_value_cny", "label": "预计净增量收益", "unit": "元", "direction": "maximize", "weight": 1.0}
+                ],
+                "hard_constraints": ["action_spend_cny <= max_budget_cny"],
+                "assumption_parameters": [
+                    {"key": "base_revenue", "label": "周末基准营收", "unit": "元", "value": 400000, "range": [200000, 700000]},
+                    {"key": "gross_margin", "label": "边际毛利率", "unit": "%", "value": 0.36, "range": [0.20, 0.55]},
+                    {"key": "max_budget_cny", "label": "单月预算上限", "unit": "元", "value": 50000, "range": [20000, 80000]},
+                ],
+                "lever_meta": {
+                    "uplift_pct": {"label": "预期客流拉动率", "unit": "%"},
+                    "spend_cny": {"label": "活动预算投入", "unit": "元"},
+                },
+                "options": [
+                    {"option_id": "OPT-1", "summary": "全域联合满减引流", "is_baseline": False, "levers": {"uplift_pct": 0.22, "spend_cny": 45000}, "pros": ["增量空间最大"], "cons": ["预算占用较高"]},
+                    {"option_id": "OPT-2", "summary": "老客精准复购券", "is_baseline": False, "levers": {"uplift_pct": 0.14, "spend_cny": 18000}, "pros": ["投入低回本快"], "cons": ["新客拉动有限"]},
+                    {"option_id": "OPT-3", "summary": "维持现状不投入", "is_baseline": True, "levers": {"uplift_pct": 0.0, "spend_cny": 0}, "pros": ["零预算敞口"], "cons": ["错失周末增量"]},
+                ],
+                "formulas": {
+                    "inc_rev_cny": "base_revenue * uplift_pct",
+                    "action_spend_cny": "spend_cny",
+                    "net_value_cny": "inc_rev_cny * gross_margin - action_spend_cny",
+                },
+                "ui_metrics": [
+                    {"key": "net_value_cny", "label": "预计净增量收益", "unit": "元", "format": "currency_cny", "direction": "maximize"},
+                    {"key": "action_spend_cny", "label": "活动投入", "unit": "元", "format": "currency_cny", "direction": "minimize"},
+                ],
+            }
+
+        llm_ports = build_local_ports(storage_dir=Path(tmp), llm=CallableLLMPort(_demo_llm, model_id="demo-llm"))
+        ws = await create_worksheet("如何才能够提升线下门店的周末客流量与复购？", ports=llm_ports, use_llm=True)
         ev = evaluate_worksheet(ws)
-        print(f"3. 路径 A 工作表 {ws.worksheet_id}：当前领先={ev.best_option_id}，敏感性项={len(ev.tornado)}，盈亏平衡={len(ev.break_even)}")
+        print(f"3b. 路径 A 工作表 {ws.worksheet_id}：当前领先={ev.best_option_id}，敏感性项={len(ev.tornado)}，盈亏平衡={len(ev.break_even)}")
         for dec in ev.decisive_assumptions:
             print(f"   - 优先补数：{dec['param_label']}（flips_winner={dec['flips_winner']}）")
 
         promoted = promote_worksheet_to_model(ws, title="线下门店拉新与复购受管模型", industry="商业零售")
-        print(f"   - 一键升级受管模型草稿：{promoted.model_id}@{promoted.version}（status={promoted.status}）")
+        print(f"   - 一键升级受管模型：{promoted.model_id}@{promoted.version}（status={promoted.status}）")
 
         # 4. 路径 B：使用内置受管模型执行七阶段评估
         out = await engine.evaluate(

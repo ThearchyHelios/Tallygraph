@@ -14,10 +14,12 @@ from __future__ import annotations
 
 import ast
 import json
+import logging
 import math
 import re
+import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -39,6 +41,7 @@ from agentlab_harness.decision.model import (
     TornadoBar,
     UiMetricSpec,
     Worksheet,
+    WorksheetBuildFailure,
     WorksheetObjective,
 )
 from agentlab_harness.decision.plausibility import PlausibilityContext, run_plausibility_checks
@@ -50,6 +53,8 @@ from agentlab_harness.decision.semantics import (
     infer_dimension,
     validate_formula_dimensions,
 )
+
+logger = logging.getLogger(__name__)
 
 _WORKSHEET_SYSTEM_PROMPT = (
     "你是企业决策智能假设推演架构师，服务于制造产线、供应链、服务运维、商业运营等全行业决策。\n"
@@ -65,13 +70,17 @@ _WORKSHEET_SYSTEM_PROMPT = (
     "2. **严禁伪造或重复实测参数**：若上下文给出 `measured_parameters`，务必在公式中直接复用其 `key`，严禁另建同值的假设参数替代；"
     "严禁把不同时间粒度（如单日 vs 60 期均值）或不同空间范围（如单区域峰值 vs 整体合计）的两个实测值直接加减。\n"
     "3. **尊重历史数据，勿妄断瓶颈**：若上下文样本行或极值显示历史上已有更高的实际产出/客流记录，不得把未满载的当前基线假定为供给瓶颈。\n"
-    "4. **量纲与百分比铁律**：严禁跨量纲加减（如把人与元相加）；所有 `format='percent'` 的指标公式**一律输出小数比率**（例如 0.15 表示 15%，严禁在公式末尾乘 100）。\n"
-    "5. **方案与杠杆透明**：`options` 给出 2~4 个具体可行方案，最后一个必须 `is_baseline=true`（维持现状，且须能算出所有公式指标）；"
-    "在 `lever_meta` 中标明每个杠杆的中文名称和单位，在每个方案中分别给出 `pros`（优势）和 `cons`（代价/风险）。\n"
-    "6. **AST 语法安全**：`formulas` 只用扁平变量名（实测参数、假设参数、方案 levers 或前序公式键），仅用 `+ - * /` 和 `min max abs round clip`，严禁点号属性访问。\n"
-    "7. **行动目标标题**：`action_title` 为简洁明确的中文行动推演标题（10~36 字）；若原 `problem` 是纯查数问句，结合实测指标改写为可推演的行动目标。\n"
-    "8. 若公式把某个总量拆分为多个部分，可在 `part_of` 中声明守恒关系（如 `{\"total_qty\": [\"inhouse_qty\", \"outsource_qty\"]}`）。\n"
-    "9. 只输出单个合法 JSON 对象，不附带额外解释。"
+    "4. **量纲与百分比铁律**：严禁跨量纲加减或比较（例如严禁把天数/小时与比例、把件数与元直接相加减）；"
+    "所有 `format='percent'` 的指标公式**一律输出小数比率**（例如 0.15 表示 15%，严禁在公式末尾乘 100）。\n"
+    "5. **统一使用中文单位**：所有 `assumption_parameters`、`lever_meta`、`objectives` 与 `ui_metrics` 的 `unit` 字段"
+    "必须使用规范中文单位（如 `元`、`天`、`小时`、`分钟`、`件`、`套`、`单`、`人`、`人次`、`比例`、`%`、`元/小时`、`元/件`、`件/小时`），"
+    "严禁输出 `days`、`hours`、`minutes`、`pcs`、`units`、`ratio`、`cny`、`rmb` 等英文单位。\n"
+    "6. **方案与杠杆透明**：`options` 给出 2~4 个具体可行方案，最后一个必须 `is_baseline=true`（维持现状，且须能算出所有公式指标）；"
+    "在 `lever_meta` 中标明每个杠杆的中文名称和中文单位，在每个方案中分别给出 `pros`（优势）和 `cons`（代价/风险）。\n"
+    "7. **AST 语法安全**：`formulas` 只用扁平变量名（实测参数、假设参数、方案 levers 或前序公式键），仅用 `+ - * /` 和 `min max abs round clip`，严禁点号属性访问。\n"
+    "8. **行动目标标题**：`action_title` 为简洁明确的中文行动推演标题（10~36 字）；若原 `problem` 是纯查数问句，结合实测指标改写为可推演的行动目标。\n"
+    "9. 若公式把某个总量拆分为多个部分，可在 `part_of` 中声明守恒关系（如 `{\"total_qty\": [\"inhouse_qty\", \"outsource_qty\"]}`）。\n"
+    "10. 只输出单个合法 JSON 对象，不附带额外解释。"
 )
 
 _ACTION_GOAL_TOKENS = (
@@ -159,6 +168,147 @@ _CURRENCY_PROBLEM_TOKENS = (
     "元",
     "万元",
 )
+
+
+_UNCONFIGURED_LLM_NOTE_TOKENS = (
+    "未配置语言模型",
+    "未启用外部语言模型",
+    "仅启用演示模型",
+)
+
+_UNIT_NORMALIZATION_MAP: dict[str, str] = {
+    "day": "天",
+    "days": "天",
+    "d": "天",
+    "hour": "小时",
+    "hours": "小时",
+    "hr": "小时",
+    "hrs": "小时",
+    "h": "小时",
+    "minute": "分钟",
+    "minutes": "分钟",
+    "min": "分钟",
+    "mins": "分钟",
+    "second": "秒",
+    "seconds": "秒",
+    "sec": "秒",
+    "secs": "秒",
+    "s": "秒",
+    "week": "周",
+    "weeks": "周",
+    "wk": "周",
+    "month": "月",
+    "months": "月",
+    "mo": "月",
+    "year": "年",
+    "years": "年",
+    "yr": "年",
+    "shift": "班",
+    "shifts": "班",
+    "man-day": "人天",
+    "man-days": "人天",
+    "person-day": "人天",
+    "person-days": "人天",
+    "man-hour": "人时",
+    "man-hours": "人时",
+    "pc": "件",
+    "pcs": "件",
+    "piece": "件",
+    "pieces": "件",
+    "unit": "件",
+    "units": "件",
+    "set": "套",
+    "sets": "套",
+    "order": "单",
+    "orders": "单",
+    "ticket": "单",
+    "tickets": "单",
+    "case": "单",
+    "cases": "单",
+    "person": "人",
+    "persons": "人",
+    "people": "人",
+    "headcount": "人",
+    "staff": "人",
+    "worker": "人",
+    "workers": "人",
+    "agent": "人",
+    "agents": "人",
+    "visitor": "人次",
+    "visitors": "人次",
+    "visit": "人次",
+    "visits": "人次",
+    "pax": "人次",
+    "time": "次",
+    "times": "次",
+    "batch": "批",
+    "batches": "批",
+    "sku": "个",
+    "skus": "个",
+    "item": "件",
+    "items": "件",
+    "ton": "吨",
+    "tons": "吨",
+    "t": "吨",
+    "ratio": "比例",
+    "rate": "比例",
+    "proportion": "比例",
+    "pct": "%",
+    "percent": "%",
+    "percentage": "%",
+    "％": "%",
+    "cny": "元",
+    "rmb": "元",
+    "yuan": "元",
+    "¥": "元",
+    "usd": "美元",
+    "$": "美元",
+    "factor": "倍",
+    "multiplier": "倍",
+    "x": "倍",
+    "point": "分",
+    "points": "分",
+    "score": "分",
+}
+
+
+def _normalize_unit(unit: str | None) -> str:
+    """将英文或混杂单位规范化为简洁中文单位（支持 `a/b` 复合单位，如 `cny/h -> 元/小时`）。"""
+    raw = str(unit or "").strip()
+    if not raw:
+        return ""
+    low = raw.lower()
+    if low in _UNIT_NORMALIZATION_MAP:
+        return _UNIT_NORMALIZATION_MAP[low]
+    if "/" in raw:
+        parts = [p.strip() for p in raw.split("/", 1)]
+        left = _UNIT_NORMALIZATION_MAP.get(parts[0].lower(), parts[0])
+        right = _UNIT_NORMALIZATION_MAP.get(parts[1].lower(), parts[1])
+        return f"{left}/{right}"
+    return raw
+
+
+def _shorten_title(raw: str, max_len: int = 36) -> str:
+    """把过长的问题描述裁剪为简洁标题（默认不超过 36 字），完整原话另存在 `source_problem`。"""
+    clean = re.sub(r"\s+", " ", str(raw or "").strip())
+    if len(clean) <= max_len:
+        return clean
+    head = clean[:max_len]
+    for sep in ("？", "?", "。", "；", ";", "：", ":", "，", ","):
+        idx = head.rfind(sep)
+        if idx >= 12:
+            return head[:idx].rstrip(" ，,：:；;")
+    return head[: max_len - 1].rstrip() + "…"
+
+
+def _is_unconfigured_llm(ports: DecisionPorts, model_id: str | None, note: str | None) -> bool:
+    """区分「工作区未配置模型」与「已配置模型但调用/校验失败」。"""
+    if model_id is not None:
+        return False
+    if type(ports.llm).__name__ == "NullLLMPort":
+        return True
+    note_txt = str(note or "")
+    return any(tok in note_txt for tok in _UNCONFIGURED_LLM_NOTE_TOKENS)
 
 
 def _extract_metric_subject(param: Parameter) -> str:
@@ -408,6 +558,7 @@ async def _collect_measured_parameters(
         if val is None or val <= 0:
             continue
         dim = infer_dimension(unit=hist.unit, key=hist.key, label=hist.name)
+        norm_hist_unit = _normalize_unit(hist.unit)
         target_key = "baseline_metric"
         if target_key in seen_keys:
             # 受管口径优先覆盖同位置问数快照基线（带真实单位和名称）
@@ -415,7 +566,7 @@ async def _collect_measured_parameters(
                 measured[0] = Parameter(
                     key="baseline_metric",
                     label=f"基准{hist.name}",
-                    unit=hist.unit,
+                    unit=norm_hist_unit,
                     value=round(val, 4),
                     provenance="measured",
                     source=f"受管口径「{hist.name}」（metric://{hist.key}）",
@@ -431,7 +582,7 @@ async def _collect_measured_parameters(
             Parameter(
                 key=target_key,
                 label=f"基准{hist.name}",
-                unit=hist.unit,
+                unit=norm_hist_unit,
                 value=round(val, 4),
                 provenance="measured",
                 source=f"受管口径「{hist.name}」（metric://{hist.key}）",
@@ -463,20 +614,20 @@ def _validate_worksheet_draft(
     parsed: Any,
     *,
     measured_params: list[Parameter],
-) -> tuple[_ValidatedDraft | None, str]:
-    """校验 LLM 生成的工作表草稿：强制保留实测来源、校验 AST、量纲、目标/约束、百分比比率与干跑可算性。"""
+) -> tuple[_ValidatedDraft | None, str, dict[str, DimensionKind]]:
+    """校验 LLM 生成的工作表草稿：强制保留实测来源、规范中文单位、校验 AST、量纲、目标/约束、百分比比率与干跑可算性。"""
     if not isinstance(parsed, Mapping):
-        return None, "返回体不是合法 JSON 对象"
+        return None, "返回体不是合法 JSON 对象", {}
     raw_opts = parsed.get("options")
     raw_formulas = parsed.get("formulas")
     if not isinstance(raw_opts, list) or len(raw_opts) < 2:
-        return None, "options 至少需要 2 个候选方案（含维持现状基线）"
+        return None, "options 至少需要 2 个候选方案（含维持现状基线）", {}
     if not isinstance(raw_formulas, Mapping) or not raw_formulas:
-        return None, "formulas 不能为空"
+        return None, "formulas 不能为空", {}
 
     extra_notes: list[str] = []
 
-    # 1. 组装参数：measured 不可被篡改来源；LLM 提出的新参数一律标为 assumption("AI 建议值")
+    # 1. 组装参数：measured 不可被篡改来源；LLM 提出的新参数一律标为 assumption("AI 建议值")，单位统一转中文
     params_by_key: dict[str, Parameter] = {p.key: p for p in measured_params}
     raw_assumps = parsed.get("assumption_parameters") or parsed.get("parameters") or []
     if isinstance(raw_assumps, list):
@@ -489,7 +640,7 @@ def _validate_worksheet_draft(
             val = _safe_float(item.get("value"))
             if val is None:
                 continue
-            unit = str(item.get("unit") or "").strip()[:24]
+            unit = _normalize_unit(str(item.get("unit") or "").strip())[:24]
             label = str(item.get("label") or key).strip()[:40]
             dim = infer_dimension(unit=unit, key=key, label=label)
             raw_rng = item.get("range")
@@ -511,7 +662,7 @@ def _validate_worksheet_draft(
             )
     all_params = list(params_by_key.values())
     if not all_params:
-        return None, "至少需要 1 个有效参数"
+        return None, "至少需要 1 个有效参数", {}
 
     # 全局 lever_meta（可选）
     global_lever_meta: dict[str, dict[str, str]] = {}
@@ -520,7 +671,7 @@ def _validate_worksheet_draft(
             if isinstance(linfo, Mapping):
                 global_lever_meta[str(lk).strip()] = {
                     "label": str(linfo.get("label") or lk).strip()[:32],
-                    "unit": str(linfo.get("unit") or "").strip()[:16],
+                    "unit": _normalize_unit(str(linfo.get("unit") or "").strip())[:16],
                 }
 
     # 2. 解析方案并强制包含基线方案
@@ -543,7 +694,7 @@ def _validate_worksheet_draft(
             if isinstance(raw_opt_lm, Mapping) and isinstance(raw_opt_lm.get(lk), Mapping):
                 opt_lmeta[lk] = {
                     "label": str(raw_opt_lm[lk].get("label") or lk).strip()[:32],
-                    "unit": str(raw_opt_lm[lk].get("unit") or "").strip()[:16],
+                    "unit": _normalize_unit(str(raw_opt_lm[lk].get("unit") or "").strip())[:16],
                 }
             elif lk in global_lever_meta:
                 opt_lmeta[lk] = dict(global_lever_meta[lk])
@@ -565,9 +716,16 @@ def _validate_worksheet_draft(
             )
         )
     if len(options) < 2:
-        return None, "有效方案数量不足 2 个"
+        return None, "有效方案数量不足 2 个", {}
     if not any(o.is_baseline for o in options):
         options[-1].is_baseline = True
+
+    # 预先推导全部变量量纲，便于校验失败时一并回传模型做精准自修
+    var_dims: dict[str, DimensionKind] = {p.key: p.resolved_dimension() for p in all_params}
+    for o in options:
+        for lk in o.levers:
+            lm = o.lever_meta.get(lk) or global_lever_meta.get(lk) or {}
+            var_dims.setdefault(lk, infer_dimension(unit=lm.get("unit"), key=lk, label=lm.get("label")))
 
     # 3. 校验公式 AST 安全性
     formulas: dict[str, str] = {}
@@ -579,10 +737,10 @@ def _validate_worksheet_draft(
         try:
             validate_expression_ast(e)
         except ConstraintSyntaxError as exc:
-            return None, f"公式 `{k}` AST 校验失败：{exc}"
+            return None, f"公式 `{k} = {e}` AST 校验失败：{exc}", var_dims
         formulas[k] = e
     if not formulas:
-        return None, "没有通过 AST 校验的公式"
+        return None, "没有通过 AST 校验的公式", var_dims
 
     # 4. 解析 ui_metrics，并对百分比公式自动去除末尾 `* 100` 避免前端重复乘 100
     ui_metrics: list[UiMetricSpec] = []
@@ -598,7 +756,7 @@ def _validate_worksheet_draft(
                 UiMetricSpec(
                     key=str(item["key"]),
                     label=str(item.get("label") or item["key"])[:32],
-                    unit=str(item.get("unit") or "")[:16],
+                    unit=_normalize_unit(str(item.get("unit") or ""))[:16],
                     format=fmt,  # type: ignore[arg-type]
                     direction=direction,
                 )
@@ -634,19 +792,18 @@ def _validate_worksheet_draft(
             try:
                 validate_expression_ast(c_str)
             except ConstraintSyntaxError as exc:
-                return None, f"硬约束 `{c_str}` 语法校验失败：{exc}"
+                return None, f"硬约束 `{c_str}` 语法校验失败：{exc}", var_dims
             hard_constraints.append(c_str)
 
-    # 6. 编译期量纲一致性校验（含硬约束）
-    var_dims: dict[str, DimensionKind] = {p.key: p.resolved_dimension() for p in all_params}
-    for o in options:
-        for lk in o.levers:
-            lm = o.lever_meta.get(lk) or global_lever_meta.get(lk) or {}
-            var_dims.setdefault(lk, infer_dimension(unit=lm.get("unit"), key=lk, label=lm.get("label")))
+    # 6. 编译期量纲一致性校验（含硬约束，报错精确指出出错公式原文）
     dim_check = validate_formula_dimensions(formulas, var_dims, hard_constraints)
     if not dim_check["ok"]:
-        err_msg = "；".join(i["message"] for i in dim_check["issues"] if i.get("severity") == "error")
-        return None, f"公式或约束量纲不一致：{err_msg}"
+        err_parts = [
+            f"「{i.get('expr', '')}」{i['message']}" if i.get("expr") else str(i["message"])
+            for i in dim_check["issues"]
+            if i.get("severity") == "error"
+        ]
+        return None, f"公式或约束量纲不一致：{'；'.join(err_parts)}", var_dims
 
     # 7. 解析显式优化目标（objectives），兼容仅提供 outcome_key 的旧草稿
     ui_by_key = {m.key: m for m in ui_metrics}
@@ -667,7 +824,7 @@ def _validate_worksheet_draft(
                 WorksheetObjective(
                     key=ok_key,
                     label=str(item.get("label") or (meta.label if meta else ok_key))[:36],
-                    unit=str(item.get("unit") or (meta.unit if meta else ""))[:16],
+                    unit=_normalize_unit(str(item.get("unit") or (meta.unit if meta else "")))[:16],
                     direction=direction_val,
                     weight=round(max(0.05, w if w is not None else 1.0), 4),
                 )
@@ -681,7 +838,7 @@ def _validate_worksheet_draft(
             WorksheetObjective(
                 key=out_k,
                 label=meta.label if meta else out_k,
-                unit=meta.unit if meta else "",
+                unit=_normalize_unit(meta.unit if meta else ""),
                 direction=meta.direction if meta else "maximize",
                 weight=1.0,
             )
@@ -703,19 +860,19 @@ def _validate_worksheet_draft(
             try:
                 val = float(evaluate_expression(fexpr, env))
                 if not math.isfinite(val):
-                    return None, f"方案 `{opt.option_id}` 计算 `{fk}` 结果非有限数值"
+                    return None, f"方案 `{opt.option_id}` 计算 `{fk} = {fexpr}` 结果非有限数值", var_dims
                 env[fk] = val
             except KeyError as miss:
-                return None, f"方案 `{opt.option_id}` 计算 `{fk}` 缺少变量 `{miss.args[0]}`"
+                return None, f"方案 `{opt.option_id}` 计算 `{fk} = {fexpr}` 缺少变量 `{miss.args[0]}`", var_dims
             except Exception as exc:  # noqa: BLE001
-                return None, f"方案 `{opt.option_id}` 计算 `{fk}` 失败：{exc}"
+                return None, f"方案 `{opt.option_id}` 计算 `{fk} = {fexpr}` 失败：{exc}", var_dims
         for c_expr in hard_constraints:
             try:
                 evaluate_expression(c_expr, env)
             except KeyError as miss:
-                return None, f"硬约束 `{c_expr}` 引用了未定义变量 `{miss.args[0]}`"
+                return None, f"硬约束 `{c_expr}` 引用了未定义变量 `{miss.args[0]}`", var_dims
             except Exception as exc:  # noqa: BLE001
-                return None, f"硬约束 `{c_expr}` 干跑失败：{exc}"
+                return None, f"硬约束 `{c_expr}` 干跑失败：{exc}", var_dims
 
     # 9. 解析可选守恒声明 part_of
     part_of: dict[str, list[str]] = {}
@@ -753,6 +910,7 @@ def _validate_worksheet_draft(
             extra_notes=extra_notes,
         ),
         "",
+        var_dims,
     )
 
 
@@ -1059,10 +1217,28 @@ async def create_worksheet(
     use_llm: bool = True,
     persist: bool = True,
     degraded_from_combinatorial: bool = False,
+    existing_worksheet_id: str | None = None,
+    created_at: str | None = None,
+    timeout_s: float = 90.0,
+    progress_cb: Callable[[int, str], None] | None = None,
 ) -> Worksheet:
-    """由问题或问数轮次构建一份通用假设推演工作表，并持久化至仓库。"""
+    """由问题或问数轮次构建一份通用假设推演工作表，并持久化至仓库。
+
+    硬约束：
+    - 当工作区已配置外部语言模型但调用超时、返回空/异常或两次校验均未通过时，**绝不静默替换为通用占位模板**，
+      而是如实保存为 `build_status="failed"` 并记录 `build_failure`（阶段、可读原因、模型名、耗时与草稿节选）以便重试与排障；
+    - 仅当 `use_llm=False` 或工作区未配置外部模型时，才返回标记为 `template_mode=True` 的通用示例框架。
+    """
+    def _emit(pct: int, phase: str) -> None:
+        if progress_cb is not None:
+            try:
+                progress_cb(pct, phase)
+            except Exception:  # noqa: BLE001
+                pass
+
     eff_ports = ports or get_decision_ports()
     principal = eff_ports.current_principal()
+    _emit(15, "正在拉取实测口径与业务上下文…")
 
     eff_turn = turn
     if eff_turn is None and turn_id:
@@ -1080,11 +1256,30 @@ async def create_worksheet(
 
     measured_params, notes = await _collect_measured_parameters(clean_problem, turn=eff_turn, ports=eff_ports)
 
+    turn_summary = (
+        {
+            "turn_id": eff_turn.turn_id,
+            "question": eff_turn.question,
+            "root_question": eff_root_question or eff_turn.question,
+            "query_count": eff_turn.query_count,
+            "tables": eff_turn.tables[:6],
+        }
+        if eff_turn is not None
+        else None
+    )
+
+    ws_id = existing_worksheet_id or f"ws_{uuid.uuid4().hex[:12]}"
+    now = utc_iso()
     generated_by: Literal["llm", "deterministic"] = "deterministic"
     draft: _ValidatedDraft | None = None
     llm_action_title: str = ""
+    template_mode = False
 
-    if use_llm:
+    if not use_llm:
+        template_mode = True
+        draft = _build_honest_deterministic_worksheet(clean_problem, measured_params=measured_params)
+        notes.append("已按离线示例模式生成通用示例框架（方案与默认参数并非从当前问题推导）。")
+    else:
         ctx_payload: dict[str, Any] = {
             "problem": clean_problem,
             "measured_parameters": [
@@ -1114,82 +1309,182 @@ async def create_worksheet(
             "ui_metrics: [{key, label, unit, format: 'number'|'currency_cny'|'percent'|'days', direction: 'maximize'|'minimize'}]）：\n"
             + json.dumps(ctx_payload, ensure_ascii=False)
         )
+        _emit(35, "正在调用模型构建目标、约束与候选方案…")
+        t0 = time.monotonic()
+        parsed: dict[str, Any] | None = None
+        model_id: str | None = None
+        llm_note = ""
         try:
-            parsed, model_id, _note = await eff_ports.llm.complete_json(
+            parsed, model_id, llm_note = await eff_ports.llm.complete_json(
                 _WORKSHEET_SYSTEM_PROMPT,
                 user_prompt,
                 temperature=0.1,
-                timeout_s=45.0,
+                timeout_s=timeout_s,
             )
-            if parsed is not None:
+        except Exception as exc:  # noqa: BLE001
+            parsed = None
+            model_id = None
+            llm_note = f"模型调用异常（{type(exc).__name__}：{str(exc)[:120]}）"
+
+        if parsed is None and _is_unconfigured_llm(eff_ports, model_id, llm_note):
+            template_mode = True
+            draft = _build_honest_deterministic_worksheet(clean_problem, measured_params=measured_params)
+            notes.append("当前工作区未配置外部语言模型，已展示通用示例框架；如需按问题自动建模，请先配置模型后重新建模。")
+        else:
+            failure_stage: Literal["initial_generate", "repair_retry", "validation", "unexpected"] = "initial_generate"
+            failure_reason = ""
+            failed_model_id = model_id
+            draft_excerpt: str | None = None
+
+            if parsed is None:
+                failure_reason = str(llm_note or "模型未返回有效工作表结构").strip()
+            else:
+                _emit(65, "正在校验公式语法、量纲与约束干跑…")
                 raw_title = str(parsed.get("action_title") or "").strip()[:120]
                 if len(raw_title) >= 4:
                     llm_action_title = raw_title
-                draft, err_reason = _validate_worksheet_draft(parsed, measured_params=measured_params)
-                # 校验失败时把具体错误回传模型自修 1 次
-                if draft is None and err_reason:
+                draft, err_reason, var_dims = _validate_worksheet_draft(parsed, measured_params=measured_params)
+                # 校验失败时，把具体出错公式原文 + 变量量纲推断一并回传模型定向自修 1 次
+                if draft is None:
+                    failure_stage = "repair_retry"
+                    draft_excerpt = json.dumps(parsed, ensure_ascii=False)[:4000]
+                    _emit(75, "初稿未通过公式或量纲校验，正在自动定向修复…")
+                    repair_payload = {
+                        "context": ctx_payload,
+                        "variable_dimensions": var_dims,
+                        "previous_draft": parsed,
+                    }
                     repair_prompt = (
-                        f"你刚才生成的工作表 JSON 未通过确定性校验，失败原因：{err_reason}\n"
-                        "请仅修正上述问题并重新输出完整合法的单个 JSON 对象（不要改变业务意图）：\n"
-                        + json.dumps(
-                            {"context": ctx_payload, "previous_draft": parsed},
-                            ensure_ascii=False,
-                        )[:6000]
+                        "你刚才生成的工作表 JSON 未通过确定性校验。\n"
+                        f"具体失败公式与原因：{err_reason}\n"
+                        "请对照 `variable_dimensions` 中的各变量物理量纲，仅修正出错的公式、约束或单位"
+                        "（确保中文单位、禁止跨量纲加减或比较、禁止百分比公式末尾乘 100），"
+                        "重新输出完整合法的单个 JSON 对象（不要改变用户的业务意图、候选方案和硬约束）：\n"
+                        + json.dumps(repair_payload, ensure_ascii=False)[:7500]
                     )
-                    parsed_retry, model_id_retry, _ = await eff_ports.llm.complete_json(
-                        _WORKSHEET_SYSTEM_PROMPT,
-                        repair_prompt,
-                        temperature=0.0,
-                        timeout_s=40.0,
-                    )
+                    parsed_retry: dict[str, Any] | None = None
+                    model_id_retry: str | None = None
+                    retry_note = ""
+                    try:
+                        parsed_retry, model_id_retry, retry_note = await eff_ports.llm.complete_json(
+                            _WORKSHEET_SYSTEM_PROMPT,
+                            repair_prompt,
+                            temperature=0.0,
+                            timeout_s=min(timeout_s, 60.0),
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        parsed_retry = None
+                        model_id_retry = None
+                        retry_note = f"自修重试异常（{type(exc).__name__}：{str(exc)[:120]}）"
+
                     if parsed_retry is not None:
+                        failed_model_id = model_id_retry or model_id
+                        draft_excerpt = json.dumps(parsed_retry, ensure_ascii=False)[:4000]
                         retry_title = str(parsed_retry.get("action_title") or "").strip()[:120]
                         if len(retry_title) >= 4:
                             llm_action_title = retry_title
-                        draft, err_reason = _validate_worksheet_draft(parsed_retry, measured_params=measured_params)
+                        draft, err_reason_retry, _ = _validate_worksheet_draft(parsed_retry, measured_params=measured_params)
                         if draft is not None:
                             model_id = model_id_retry or model_id
-                if draft is not None:
-                    generated_by = "llm"
-                    notes.append(f"已由模型「{model_id or 'LLM'}」生成目标、硬约束与方案结构，并通过 AST 与量纲校验。")
-                else:
-                    notes.append(f"模型生成的工作表草稿未通过 AST 或量纲校验（{err_reason}），已改用确定性通用假设工作表。")
-        except Exception:  # noqa: BLE001
-            pass
+                        else:
+                            failure_reason = err_reason_retry or err_reason or "自修重试后仍未通过确定性校验"
+                    else:
+                        failure_reason = (
+                            f"初稿未通过校验（{err_reason}），自动修复阶段失败：{retry_note or '模型未返回有效结果'}"
+                        )
 
-    if draft is None:
-        draft = _build_honest_deterministic_worksheet(clean_problem, measured_params=measured_params)
+            if draft is not None:
+                generated_by = "llm"
+                notes.append(f"已由模型「{model_id or 'LLM'}」生成目标、硬约束与方案结构，并通过 AST 与量纲校验。")
+            else:
+                elapsed_ms = int((time.monotonic() - t0) * 1000)
+                logger.warning(
+                    "worksheet_build_failed worksheet_id=%s stage=%s model=%s elapsed_ms=%d reason=%s",
+                    ws_id,
+                    failure_stage,
+                    failed_model_id or "unknown",
+                    elapsed_ms,
+                    failure_reason,
+                )
+                short_title = _shorten_title(
+                    _rewrite_lookup_problem_to_action_title(
+                        clean_problem,
+                        measured_params=measured_params,
+                        turn=eff_turn,
+                    ),
+                    max_len=36,
+                )
+                failure_obj = WorksheetBuildFailure(
+                    stage=failure_stage,
+                    reason=failure_reason,
+                    retryable=True,
+                    model_id=failed_model_id,
+                    failed_at=now,
+                    elapsed_ms=elapsed_ms,
+                    draft_excerpt=draft_excerpt,
+                )
+                failed_ws = Worksheet(
+                    worksheet_id=ws_id,
+                    problem=short_title,
+                    source_problem=clean_problem,
+                    turn_id=eff_turn.turn_id if eff_turn is not None else turn_id,
+                    turn_summary=turn_summary,
+                    build_status="failed",
+                    build_failure=failure_obj,
+                    template_mode=False,
+                    parameters=measured_params,
+                    unused_measured_parameters=[],
+                    options=[],
+                    formulas={},
+                    objectives=[],
+                    hard_constraints=[],
+                    part_of={},
+                    ranking_mode="weighted",
+                    problem_shape="combinatorial" if degraded_from_combinatorial else "compare_options",
+                    degraded_from_combinatorial=degraded_from_combinatorial,
+                    outcome_key="",
+                    ui_metrics=[],
+                    notes=[*notes, f"建模未成功：{failure_reason}"],
+                    generated_by="llm",
+                    owner_key=owner_key,
+                    created_at=created_at or now,
+                    updated_at=now,
+                )
+                if persist:
+                    await eff_ports.repository.save_worksheet(failed_ws.model_dump(mode="json"))
+                _emit(100, "建模未成功，已保存记录以便重试")
+                return failed_ws
 
+    assert draft is not None
     notes.extend(draft.extra_notes)
     if degraded_from_combinatorial:
         notes.append("本工作表由组合优化问题降级而来：仅对比已列出的有限候选方案，不代表全局最优解。")
 
-    final_problem = llm_action_title or _rewrite_lookup_problem_to_action_title(
-        clean_problem,
-        measured_params=measured_params,
-        turn=eff_turn,
+    final_problem = (
+        llm_action_title
+        if llm_action_title
+        else _shorten_title(
+            _rewrite_lookup_problem_to_action_title(
+                clean_problem,
+                measured_params=measured_params,
+                turn=eff_turn,
+            ),
+            max_len=36,
+        )
     )
     if eff_turn is not None and final_problem != clean_problem:
         notes.append(f"已将原问数问题「{clean_problem[:40]}」自动转化为行动推演议题。")
 
-    turn_summary = (
-        {
-            "turn_id": eff_turn.turn_id,
-            "question": eff_turn.question,
-            "root_question": eff_root_question or eff_turn.question,
-            "query_count": eff_turn.query_count,
-            "tables": eff_turn.tables[:6],
-        }
-        if eff_turn is not None
-        else None
-    )
-
-    now = utc_iso()
+    _emit(90, "正在保存工作表并计算初始推演结果…")
     ws = Worksheet(
-        worksheet_id=f"ws_{uuid.uuid4().hex[:12]}",
+        worksheet_id=ws_id,
         problem=final_problem,
+        source_problem=clean_problem,
         turn_id=eff_turn.turn_id if eff_turn is not None else turn_id,
         turn_summary=turn_summary,
+        build_status="ready",
+        build_failure=None,
+        template_mode=template_mode,
         parameters=draft.parameters,
         unused_measured_parameters=draft.unused_measured,
         options=draft.options,
@@ -1205,12 +1500,42 @@ async def create_worksheet(
         notes=notes,
         generated_by=generated_by,
         owner_key=owner_key,
-        created_at=now,
+        created_at=created_at or now,
         updated_at=now,
     )
     if persist:
         await eff_ports.repository.save_worksheet(ws.model_dump(mode="json"))
+    _emit(100, "假设推演工作表已生成")
     return ws
+
+
+async def rebuild_worksheet(
+    worksheet_id: str,
+    *,
+    ports: DecisionPorts | None = None,
+    use_llm: bool = True,
+    timeout_s: float = 90.0,
+    progress_cb: Callable[[int, str], None] | None = None,
+) -> Worksheet:
+    """基于同一工作表编号重新建模（保留原问题全文、问数轮次与归属），用于失败重试或配置模型后替换示例框架。"""
+    eff_ports = ports or get_decision_ports()
+    raw = await eff_ports.repository.get_worksheet(worksheet_id)
+    if raw is None:
+        raise LookupError(f"未找到假设推演工作表 `{worksheet_id}`")
+    existing = Worksheet.model_validate(raw)
+    return await create_worksheet(
+        problem=existing.source_problem or existing.problem,
+        turn_id=existing.turn_id,
+        ports=eff_ports,
+        owner_key=existing.owner_key,
+        use_llm=use_llm,
+        persist=True,
+        degraded_from_combinatorial=existing.degraded_from_combinatorial,
+        existing_worksheet_id=existing.worksheet_id,
+        created_at=existing.created_at,
+        timeout_s=timeout_s,
+        progress_cb=progress_cb,
+    )
 
 
 def _eval_options_for_params(
@@ -1447,6 +1772,33 @@ def evaluate_worksheet(
     objective_directions: Mapping[str, Literal["maximize", "minimize"]] | None = None,
 ) -> ExploreResult:
     """同步确定性计算单点结果、硬约束可行性、帕累托前沿、龙卷风敏感性、胜负翻转临界点与合理性审查（毫秒级）。"""
+    if ws.build_status == "failed" or not ws.options or not ws.formulas:
+        return ExploreResult(
+            worksheet_id=ws.worksheet_id,
+            build_status="failed" if ws.build_status == "failed" else ws.build_status,
+            template_mode=ws.template_mode,
+            outcome_key=ws.outcome_key or "",
+            outcome_label="",
+            outcome_unit="",
+            outcome_direction="maximize",
+            objectives=[],
+            ranking_mode=ranking_mode or ws.ranking_mode or "weighted",
+            per_option={},
+            feasibility={},
+            scores={},
+            pareto_option_ids=[],
+            best_option_id=None,
+            baseline_option_id=None,
+            no_feasible_option=False,
+            no_feasible_improvement=False,
+            tornado=[],
+            break_even=[],
+            decisive_assumptions=[],
+            plausibility_findings=[],
+            unused_measured_keys=[],
+            economic_warnings=[],
+        )
+
     for expr in ws.formulas.values():
         validate_expression_ast(expr)
     for c_expr in ws.hard_constraints:
@@ -1535,11 +1887,12 @@ def evaluate_worksheet(
         out_hi = float(pt_hi.per_option.get(target_oid, {}).get(primary_obj.key, 0.0))
         spread = round(abs(out_hi - out_lo), 4)
 
+        norm_unit = _normalize_unit(param.unit)
         tornado.append(
             TornadoBar(
                 param_key=param.key,
                 param_label=param.label,
-                unit=param.unit,
+                unit=norm_unit,
                 provenance=param.provenance,
                 low_value=round(lo, 4),
                 high_value=round(hi, 4),
@@ -1564,20 +1917,26 @@ def evaluate_worksheet(
                 else:
                     b = mid
             thresh = round((a + b) / 2.0, 4)
-            val_str = _format_param_value(thresh, param.unit, param.resolved_dimension())
+            dim_p = param.resolved_dimension()
+            val_str = _format_param_value(thresh, norm_unit, dim_p)
+            cur_val = base_values[param.key]
+            cur_str = _format_param_value(cur_val, norm_unit, dim_p)
+            span = max(abs(hi - lo), 1e-9)
+            near_boundary = abs(cur_val - thresh) <= span * 0.01
+            near_note = "，当前值正处在临界点附近，结论对该参数非常敏感" if near_boundary else ""
             lo_name = win_lo or "无可行解"
             hi_name = win_hi or "无可行解"
             if not win_hi:
-                summary = f"当「{param.label}」高于 {val_str} 时，{lo_name} 不再满足硬约束（进入无可行解区间）"
+                summary = f"「{param.label}」低于 {val_str} 时最优为 {lo_name}，高于 {val_str} 时无可行方案（当前值 {cur_str}{near_note}）"
             elif not win_lo:
-                summary = f"当「{param.label}」高于 {val_str} 时，{hi_name} 开始满足全部硬约束并成为最优方案"
+                summary = f"「{param.label}」低于 {val_str} 时无可行方案，高于 {val_str} 时最优为 {hi_name}（当前值 {cur_str}{near_note}）"
             else:
-                summary = f"当「{param.label}」高于 {val_str} 时，最优方案从 {lo_name} 变为 {hi_name}"
+                summary = f"「{param.label}」低于 {val_str} 时最优为 {lo_name}，高于 {val_str} 时最优为 {hi_name}（当前值 {cur_str}{near_note}）"
             break_evens.append(
                 BreakEven(
                     param_key=param.key,
                     param_label=param.label,
-                    unit=param.unit,
+                    unit=norm_unit,
                     option_id=hi_name,
                     vs_option_id=lo_name,
                     threshold=thresh,
@@ -1616,12 +1975,12 @@ def evaluate_worksheet(
                         continue
                     direction_cmp: Literal["above", "below"] = "above" if diff_hi > 0 else "below"
                     dir_cn = "高于" if direction_cmp == "above" else "低于"
-                    val_str = _format_param_value(thresh, param.unit, param.resolved_dimension())
+                    val_str = _format_param_value(thresh, norm_unit, param.resolved_dimension())
                     break_evens.append(
                         BreakEven(
                             param_key=param.key,
                             param_label=param.label,
-                            unit=param.unit,
+                            unit=norm_unit,
                             option_id=opt.option_id,
                             vs_option_id=baseline_id,
                             threshold=thresh,
@@ -1684,9 +2043,11 @@ def evaluate_worksheet(
     out_meta = next((m for m in ws.ui_metrics if m.key == primary_obj.key), None)
     return ExploreResult(
         worksheet_id=ws.worksheet_id,
+        build_status=ws.build_status,
+        template_mode=ws.template_mode,
         outcome_key=primary_obj.key,
         outcome_label=primary_obj.label or (out_meta.label if out_meta else primary_obj.key),
-        outcome_unit=primary_obj.unit or (out_meta.unit if out_meta else ""),
+        outcome_unit=_normalize_unit(primary_obj.unit or (out_meta.unit if out_meta else "")),
         outcome_direction=primary_obj.direction,
         objectives=eff_objectives,
         ranking_mode=eff_ranking,
@@ -1718,7 +2079,11 @@ def promote_worksheet_to_model(
     hard_constraints: list[str] | None = None,
     actor: str | None = None,
 ) -> DecisionModel:
-    """将验证过的路径 A 假设推演工作表（含目标与硬约束）升级为路径 B 受管 `DecisionModel` 草稿。"""
+    """将验证过的路径 A 假设推演工作表（含目标与硬约束）升级为路径 B 受管 `DecisionModel`。"""
+    if ws.build_status == "failed" or not ws.options or not ws.formulas:
+        raise ValueError("当前工作表建模未成功，无法升级为受管决策模型；请先重新建模。")
+    if ws.template_mode:
+        raise ValueError("通用示例框架不可直接升级为受管决策模型，请先替换为业务专属方案与公式，或配置模型后重新建模。")
     clean_mid = re.sub(r"[^a-z0-9_-]", "-", str(model_id or f"model-{ws.worksheet_id.replace('ws_', '')}").lower()).strip("-")
     if not clean_mid:
         clean_mid = f"model-{uuid.uuid4().hex[:8]}"
@@ -1769,7 +2134,7 @@ def promote_worksheet_to_model(
         model_id=clean_mid,
         version="1.0.0",
         title=(title or "").strip() or ws.problem[:60],
-        description=f"由假设推演工作表 `{ws.worksheet_id}` 升级生成的受管决策模型草稿",
+        description=f"由假设推演工作表 `{ws.worksheet_id}` 升级生成的受管决策模型",
         industry=industry.strip()[:40] or "企业自定义",
         decision_domain=f"custom.{clean_mid.replace('-', '_')}",
         status="draft",
@@ -1798,4 +2163,5 @@ __all__ = [
     "create_worksheet",
     "evaluate_worksheet",
     "promote_worksheet_to_model",
+    "rebuild_worksheet",
 ]

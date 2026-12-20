@@ -80,16 +80,34 @@ function mapSummaryItem(item: BackgroundJobSummaryItem): BackgroundTaskItem {
 }
 
 function mapPlatformJob(j: PlatformJob): BackgroundTaskItem {
-  const isDecision = String(j.kind || '').startsWith('decision')
-  const decisionId =
-    j.result && typeof j.result === 'object' && typeof (j.result as Record<string, unknown>).decision_id === 'string'
-      ? String((j.result as Record<string, unknown>).decision_id)
+  const kindStr = String(j.kind || '')
+  const isDecision = kindStr.startsWith('decision')
+  const resObj = j.result && typeof j.result === 'object' ? (j.result as Record<string, unknown>) : null
+  const decisionId = resObj && typeof resObj.decision_id === 'string' ? String(resObj.decision_id) : null
+  const wsObj = resObj && resObj.worksheet && typeof resObj.worksheet === 'object'
+    ? (resObj.worksheet as Record<string, unknown>)
+    : null
+  const metaWsId =
+    j.meta && typeof j.meta === 'object' && typeof (j.meta as Record<string, unknown>).worksheet_id === 'string'
+      ? String((j.meta as Record<string, unknown>).worksheet_id)
       : null
+  const worksheetId = (wsObj && typeof wsObj.worksheet_id === 'string' ? String(wsObj.worksheet_id) : null) || metaWsId
+  const defaultTitle =
+    kindStr === 'decision_worksheet_build'
+      ? '假设推演工作表建模'
+      : isDecision
+        ? '受管决策评估'
+        : '后台任务'
+  const resolvedHref = decisionId
+    ? `/decisions/${encodeURIComponent(decisionId)}`
+    : worksheetId
+      ? `/decisions/worksheets/${encodeURIComponent(worksheetId)}`
+      : j.href || (isDecision ? '/decisions' : '/')
   return {
     id: j.job_id,
     category: isDecision ? 'decision' : 'platform',
     kind: j.kind,
-    title: j.title || (isDecision ? '受管决策评估' : '后台任务'),
+    title: j.title || defaultTitle,
     status: j.status,
     phase: j.phase || (isActive(j.status) ? '后台执行中…' : ''),
     progressPct: Math.max(0, Math.min(100, Number(j.progress_pct ?? 0))),
@@ -98,7 +116,7 @@ function mapPlatformJob(j: PlatformJob): BackgroundTaskItem {
     createdAt: j.created_at,
     startedAt: j.started_at,
     finishedAt: j.finished_at,
-    href: decisionId ? `/decisions/${encodeURIComponent(decisionId)}` : j.href || (isDecision ? '/decisions' : '/'),
+    href: resolvedHref,
     cancellable: isActive(j.status),
     cancelEndpoint: isActive(j.status) ? `/jobs/${encodeURIComponent(j.job_id)}/cancel` : null,
     rawPlatformJob: j,

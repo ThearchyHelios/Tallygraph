@@ -430,6 +430,7 @@ KEY_ROUTES: dict[tuple[str, str], KeyRoute] = {
     ("POST", "/api/decisions/worksheets"): KeyRoute("harness.run", "创建路径 A 假设推演工作表"),
     ("PUT", "/api/decisions/worksheets/{worksheet_id}"): KeyRoute("harness.run", "保存假设推演工作表修改"),
     ("POST", "/api/decisions/worksheets/{worksheet_id}/evaluate"): KeyRoute("harness.read", "同步计算假设推演工作表结果与敏感性"),
+    ("POST", "/api/decisions/worksheets/{worksheet_id}/rebuild"): KeyRoute("harness.run", "重新建模并覆盖指定的假设推演工作表"),
     ("POST", "/api/decisions/worksheets/{worksheet_id}/promote"): KeyRoute("harness.run", "将工作表升级为受管决策模型草稿"),
     ("POST", "/api/decision-models"): KeyRoute("harness.run", "创建受管决策模型"),
     ("PUT", "/api/decision-models/{model_id}"): KeyRoute("harness.run", "更新受管决策模型"),
