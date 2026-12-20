@@ -1,4 +1,11 @@
-"""端到端演示：使用 AgentLab Decision Harness 执行企业决策 7 阶段治理、有界模拟与六项企业级护栏。
+"""端到端独立演示：无需 AgentLab 主平台数据库或 `app.*`，直接以纯内核运行企业决策全链路。
+
+演示内容：
+1. 统一入口分流（`run_intake`）：无外部 LLM 时平滑回退为 `open_goal`，零正则误拦；
+2. 路径 A 假设推演工作表（`create_worksheet` / `evaluate_worksheet` / `promote_worksheet_to_model`）：
+   单因素龙卷风敏感性、二分盈亏平衡临界点、决定性假设与一键升级受管模型草稿；
+3. 路径 B 受管决策评估（`GovernedDecisionEngine`）：7 阶段门禁、模型声明压测、提交审批、
+   完成审批回调与 Stage 7 事后结果偏差校准（Decision Drift）。
 
 运行方式：
     python examples/decision_intelligence_demo.py
@@ -9,102 +16,81 @@ import asyncio
 from pathlib import Path
 import tempfile
 
-from agentlab_harness import Harness
+from agentlab_harness.decision import (
+    GovernedDecisionEngine,
+    build_local_ports,
+    create_worksheet,
+    evaluate_worksheet,
+    list_builtin_models,
+    promote_worksheet_to_model,
+    run_intake,
+)
 
 
 async def main() -> None:
-    with tempfile.TemporaryDirectory(prefix="agentlab_di_demo_") as tmp:
-        data_dir = Path(tmp) / "data"
-        async with Harness(data_dir=data_dir, model={"kind": "mock"}, isolated=True) as h:
-            print("1. 已注册决策方法：", [m["method_id"] for m in h.decisions.registry.list_methods()])
+    with tempfile.TemporaryDirectory(prefix="agentlab_di_standalone_") as tmp:
+        ports = build_local_ports(storage_dir=Path(tmp))
+        engine = GovernedDecisionEngine(ports=ports)
 
-            # 2. 运行规范 §6.2 制造业急单评估（含固定种子压力测试、临界安全边际与 OPT-1 最小修复反推）
-            d1 = await h.decide(
-                {
-                    "request_id": "dec-req-demo-001",
-                    "decision_domain": "manufacturing.order_acceptance",
-                    "autonomy_level": "L2",
-                    "trigger_event": "客户请求在 7 天内紧急加单 500 套 A 型组件，目标单价 420 元",
-                    "facts": {
-                        "order_qty": 500,
-                        "target_unit_price": 420,
-                        "unit_bom_cost": 300,
-                        "line_available_hours": 42,
-                        "hours_per_unit": 0.12,
-                        "material_safety_stock": 300,
-                    },
-                    "simulation_config": {"explore_action_space": True, "n_samples": 40, "mc_trials": 80},
-                }
-            )
-            print(f"2. 决策状态={d1['status']} 推荐={d1['recommended_option_id']} 封存={str(d1['manifest_hash'])[:18]}…")
-            sim = d1["simulation_summary"]
-            print(f"   有界模拟评估 {sim['evaluations']} 次，固定种子={sim['seed']}，最小修复建议：")
-            for fix in sim["minimal_fixes"]:
-                print("   -", fix["summary"])
+        print("1. 内置已发布受管模型：", [m.model_id for m in list_builtin_models()])
 
-            # 3. 并发第二单触发跨决策稀缺资源软预占冲突告警（Guardrail #2）
-            d2 = await h.decide(
-                {
-                    "request_id": "dec-req-demo-002",
-                    "decision_domain": "manufacturing.order_acceptance",
-                    "facts": {
-                        "order_qty": 400,
-                        "target_unit_price": 435,
-                        "unit_bom_cost": 300,
-                        "line_available_hours": 42,
-                        "hours_per_unit": 0.12,
-                        "material_safety_stock": 300,
-                    },
-                }
-            )
-            print(f"3. 并行第二单检测到 {len(d2['contention_warnings'])} 条资源竞争告警：", [w["severity"] for w in d2["contention_warnings"]])
+        # 2. 统一入口分流（离线模式：零正则阻断，自动进入路径 A）
+        intake = await run_intake("如何才能够提升线下门店的周末客流量与复购？", ports=ports, use_llm=False)
+        print(f"2. 统一入口分流：intent={intake.intent} judged_by={intake.judged_by}")
 
-            # 4. TOCTOU 实时事实漂移拦截（Guardrail #3）
-            rec_id = d1["recommended_option_id"]
-            stale = await h.execute_decision(
-                d1["decision_id"],
-                option_id=rec_id,
-                approved=True,
-                live_facts={"unit_bom_cost": 365},
-            )
-            print(f"4. 执行前 TOCTOU 漂移重验状态={stale['state']}（{stale['message']}）")
+        # 3. 路径 A：建立假设推演工作表并做龙卷风敏感性与盈亏平衡分析
+        ws = await create_worksheet("如何才能够提升线下门店的周末客流量与复购？", ports=ports, use_llm=False)
+        ev = evaluate_worksheet(ws)
+        print(f"3. 路径 A 工作表 {ws.worksheet_id}：当前领先={ev.best_option_id}，敏感性项={len(ev.tornado)}，盈亏平衡={len(ev.break_even)}")
+        for dec in ev.decisive_assumptions:
+            print(f"   - 优先补数：{dec['param_label']}（flips_winner={dec['flips_winner']}）")
 
-            # 5. 人类审批改选 OPT-2 + 结构化改选归因采集 + 协调确认并发预占后落账（Guardrails #2 & #5）
-            executed = await h.execute_decision(
-                d1["decision_id"],
-                option_id="OPT-2",
-                approved=True,
-                actor="sales_vp",
-                override_reason_code="external_negotiation" if rec_id != "OPT-2" else None,
-                override_note="客户已口头接受 435 元分批方案" if rec_id != "OPT-2" else "",
-                acknowledge_contention=True,
-                environment="simulated",
-            )
-            print(f"5. 审批落账状态={executed['state']}，改选={executed['override_applied']}，ActionRecord 步骤数={len(executed['action_receipts'])}")
+        promoted = promote_worksheet_to_model(ws, title="线下门店拉新与复购受管模型", industry="商业零售")
+        print(f"   - 一键升级受管模型草稿：{promoted.model_id}@{promoted.version}（status={promoted.status}）")
 
-            drift = await h.record_decision_outcome(d1["decision_id"], {"gross_margin_rate": 0.145, "net_profit_cny": 31500})
-            print(f"6. 事后偏差检测 drifted={drift['drifted']} 最大相对偏差={drift['max_abs_relative_drift']*100:.1f}%")
+        # 4. 路径 B：使用内置受管模型执行七阶段评估
+        out = await engine.evaluate(
+            {
+                "request_id": "dec-standalone-001",
+                "method_id": "mfg-order-quote-gate",
+                "decision_domain": "manufacturing.order_acceptance",
+                "autonomy_level": "L2",
+                "trigger_event": "客户请求 7 天内紧急加单 500 套组件，目标单价 420 元",
+                "facts": {
+                    "order_qty": 500,
+                    "target_unit_price": 420,
+                    "unit_bom_cost": 300,
+                    "line_available_hours": 42,
+                    "hours_per_unit": 0.12,
+                    "material_safety_stock": 300,
+                },
+            }
+        )
+        mc_trials = out.simulation_summary.mc_trials if out.simulation_summary else 0
+        print(
+            f"4. 路径 B 受管决策 {out.decision_id}：status={out.status} 推荐={out.recommended_option_id} "
+            f"模型声明压测={mc_trials} 次 自检={sum(1 for c in out.preflight_checks if c.passed)}/{len(out.preflight_checks)}"
+        )
 
-            cal = h.decisions.logs.generate_calibration_proposals()
-            print(f"7. 自动生成校准提案 {len(cal['proposals'])} 条：", [p["title"] for p in cal["proposals"]])
+        # 5. Stage 6：提交审批待办并完成审批回调
+        sub = await engine.submit_approval(out.decision_id, option_id=out.recommended_option_id, actor="ops_lead")
+        print(f"5. 提交审批：approval_status={sub['approval_status']} task_id={sub['approval_task_id']}")
 
-            replay = await h.replay_decision_policy("mfg-order-quote-gate@1.0.0", policy_overrides={"min_margin": 0.20})
-            print(f"8. 历史 Policy Replay（毛利红线提至 20%）：回放 {replay['cases_evaluated']} 单，翻转率 {replay['flip_rate']*100:.1f}%")
+        approved_rec = await engine.complete_approval(
+            out.decision_id,
+            approved=True,
+            actor="sales_vp",
+            chosen_option_id=out.recommended_option_id,
+            comment="核对毛利与工时证据后批准",
+        )
+        print(f"   审批落账：approval_status={approved_rec['approval_status']} execution_state={approved_rec['execution_state']}")
 
-            # 9. 事件驱动主动触发器（Guardrail #6）
-            h.register_decision_trigger(
-                {
-                    "name": "呆滞料超阈值自动处置",
-                    "event_type": "inventory.slow_moving_alert",
-                    "condition": "stock_qty >= 500",
-                    "decision_domain": "inventory.slow_moving_disposal",
-                }
-            )
-            fired = await h.fire_decision_event(
-                "inventory.slow_moving_alert",
-                {"stock_qty": 800, "unit_book_cost": 100, "salvage_unit_price": 55, "internal_substitute_qty": 200},
-            )
-            print(f"9. 主动事件触发命中 {fired['matched_count']} 条规则 -> {fired['triggered'][0]['decision_id']}")
+        # 6. Stage 7：回填实际业务指标并计算预期 vs 实际偏差
+        _, drift = await engine.record_outcome(
+            out.decision_id,
+            {"actual_metrics": {"gross_margin_rate": 0.155, "net_profit_cny": 34000}},
+        )
+        print(f"6. 事后偏差追踪：drifted={drift.drifted} 最大相对偏差={drift.max_abs_relative_drift * 100:.1f}%")
 
 
 if __name__ == "__main__":

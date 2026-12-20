@@ -200,39 +200,25 @@ class _DecisionsNamespace:
     def __init__(self, client: "AsyncHarnessClient") -> None:
         self._c = client
 
-    methods = lambda self, *, domain=None: self._c.list_decision_methods(domain=domain)  # noqa: E731
-    list_blueprints = lambda self, *, status=None, industry=None: self._c.list_decision_blueprints(status=status, industry=industry)  # noqa: E731
-    create_blueprint = lambda self, spec: self._c.create_decision_blueprint(spec)  # noqa: E731
-    delete_blueprint = lambda self, blueprint_id: self._c.delete_decision_blueprint(blueprint_id)  # noqa: E731
-    solidify_blueprint = lambda self, decision_id, **kw: self._c.solidify_decision_blueprint(decision_id, **kw)  # noqa: E731
-    evaluate = lambda self, request: self._c.evaluate_decision(request)  # noqa: E731
-    stream_evaluate = lambda self, request: self._c.stream_evaluate_decision(request)  # noqa: E731
-    draft = lambda self, **kw: self._c.draft_decision(**kw)  # noqa: E731
-    grounding_catalog = lambda self, *, turn_id=None: self._c.get_decision_grounding_catalog(turn_id=turn_id)  # noqa: E731
-    ground_facts = lambda self, *, context_refs=None, fact_bindings=None: self._c.ground_decision_facts(context_refs=context_refs, fact_bindings=fact_bindings)  # noqa: E731
+    intake = lambda self, problem="", *, turn_id=None, use_llm=True: self._c.decision_intake(problem, turn_id=turn_id, use_llm=use_llm)  # noqa: E731
+    context = lambda self, *, turn_id=None: self._c.decision_context(turn_id=turn_id)  # noqa: E731
+    create_worksheet = lambda self, problem="", *, turn_id=None, use_llm=True: self._c.create_worksheet(problem, turn_id=turn_id, use_llm=use_llm)  # noqa: E731
+    list_worksheets = lambda self, *, limit=30: self._c.list_worksheets(limit=limit)  # noqa: E731
+    get_worksheet = lambda self, worksheet_id: self._c.get_worksheet(worksheet_id)  # noqa: E731
+    update_worksheet = lambda self, worksheet_id, body: self._c.update_worksheet(worksheet_id, body)  # noqa: E731
+    evaluate_worksheet = lambda self, worksheet_id, overrides=None: self._c.evaluate_worksheet(worksheet_id, overrides=overrides)  # noqa: E731
+    promote_worksheet = lambda self, worksheet_id, **kw: self._c.promote_worksheet(worksheet_id, **kw)  # noqa: E731
+    list_models = lambda self, *, status=None, industry=None: self._c.list_decision_models(status=status, industry=industry)  # noqa: E731
+    get_model = lambda self, model_id, *, version=None: self._c.get_decision_model(model_id, version=version)  # noqa: E731
+    create_model = lambda self, model: self._c.create_decision_model(model)  # noqa: E731
+    update_model = lambda self, model_id, model: self._c.update_decision_model(model_id, model)  # noqa: E731
+    publish_model = lambda self, model_id: self._c.publish_decision_model(model_id)  # noqa: E731
+    delete_model = lambda self, model_id: self._c.delete_decision_model(model_id)  # noqa: E731
+    evaluate = lambda self, request, *, background=False: self._c.evaluate_decision(request, background=background)  # noqa: E731
+    list = lambda self, **kw: self._c.list_decisions(**kw)  # noqa: E731
     get = lambda self, decision_id: self._c.get_decision(decision_id)  # noqa: E731
-    simulate = lambda self, decision_id, **kw: self._c.simulate_decision(decision_id, **kw)  # noqa: E731
-    execute = lambda self, decision_id, **kw: self._c.execute_decision(decision_id, **kw)  # noqa: E731
-    rollback = lambda self, decision_id, **kw: self._c.rollback_decision(decision_id, **kw)  # noqa: E731
-    replay = lambda self, **kw: self._c.replay_decision_policy(**kw)  # noqa: E731
-    logs = lambda self, **kw: self._c.list_decision_logs(**kw)  # noqa: E731
+    submit_approval = lambda self, decision_id, **kw: self._c.submit_decision_approval(decision_id, **kw)  # noqa: E731
     record_outcome = lambda self, decision_id, actual_metrics, **kw: self._c.record_decision_outcome(decision_id, actual_metrics, **kw)  # noqa: E731
-    calibration = lambda self, *, method_id=None: self._c.get_decision_calibration(method_id=method_id)  # noqa: E731
-    review_calibration = lambda self, proposal_id, status, *, note="": self._c.review_decision_calibration(proposal_id, status, note=note)  # noqa: E731
-    list_policies = lambda self, *, method_id=None: self._c.list_decision_policies(method_id=method_id)  # noqa: E731
-    publish_policy = lambda self, method_id, **kw: self._c.publish_decision_policy(method_id, **kw)  # noqa: E731
-    rollback_policy = lambda self, method_id, policy_version: self._c.rollback_decision_policy(method_id, policy_version)  # noqa: E731
-    verify_golden = lambda self, method_id: self._c.verify_decision_golden(method_id)  # noqa: E731
-    reservations = lambda self, **kw: self._c.list_decision_reservations(**kw)  # noqa: E731
-    list_triggers = lambda self, *, event_type=None: self._c.list_decision_triggers(event_type=event_type)  # noqa: E731
-    register_trigger = lambda self, spec: self._c.register_decision_trigger(spec)  # noqa: E731
-    delete_trigger = lambda self, trigger_id: self._c.delete_decision_trigger(trigger_id)  # noqa: E731
-    fire_event = lambda self, event_type, payload: self._c.fire_decision_event(event_type, payload)  # noqa: E731
-    create_job = lambda self, kind, **kw: self._c.create_decision_job(kind, **kw)  # noqa: E731
-    list_jobs = lambda self, **kw: self._c.list_decision_jobs(**kw)  # noqa: E731
-    get_job = lambda self, job_id: self._c.get_decision_job(job_id)  # noqa: E731
-    cancel_job = lambda self, job_id: self._c.cancel_decision_job(job_id)  # noqa: E731
-    stream_job_events = lambda self, job_id, *, after_seq=0: self._c.stream_decision_job_events(job_id, after_seq=after_seq)  # noqa: E731
 
 
 class AsyncHarnessClient:
@@ -921,54 +907,85 @@ class AsyncHarnessClient:
             async for item in self._parse_sse(resp):
                 yield item
 
-    # -- 企业决策智能（Decision Intelligence）---------------------------------
+    # -- 企业决策智能（Decision Intelligence v1.0 精简契约）-------------------
 
-    async def list_decision_methods(self, *, domain: str | None = None) -> list[dict[str, Any]]:
-        params = {"domain": domain} if domain else None
-        data = await self._json("GET", "/api/harness/decision-methods", params=params)
-        return list(data.get("methods") or [])
-
-    async def evaluate_decision(self, request: dict[str, Any]) -> dict[str, Any]:
-        return await self._json("POST", "/api/harness/decisions", json={**request, "stream": False})
-
-    async def stream_evaluate_decision(self, request: dict[str, Any]) -> AsyncIterator[dict[str, Any]]:
-        async with self._client.stream(
-            "POST",
-            "/api/harness/decisions",
-            json={**request, "stream": True},
-        ) as resp:
-            async for item in self._parse_sse(resp):
-                yield item
-
-    async def get_decision(self, decision_id: str) -> dict[str, Any]:
-        return await self._json("GET", f"/api/harness/decisions/{decision_id}")
-
-    async def simulate_decision(
+    async def decision_intake(
         self,
-        decision_id: str,
+        problem: str = "",
         *,
-        assumptions_override: dict[str, Any] | None = None,
-        policy_overrides: dict[str, Any] | None = None,
-        hard_constraints: list[str] | None = None,
-        simulation_config: dict[str, Any] | None = None,
-        facts_override: dict[str, Any] | None = None,
-        background: bool = False,
+        turn_id: str | None = None,
+        use_llm: bool = True,
     ) -> dict[str, Any]:
-        params = {"background": True} if background else None
         return await self._json(
             "POST",
-            f"/api/harness/decisions/{decision_id}/simulate",
-            params=params,
+            "/api/decisions/intake",
+            json={"problem": problem, "turn_id": turn_id, "use_llm": use_llm},
+        )
+
+    async def decision_context(self, *, turn_id: str | None = None) -> dict[str, Any]:
+        params = {"turn_id": turn_id} if turn_id else None
+        return await self._json("GET", "/api/decisions/context", params=params)
+
+    async def create_worksheet(
+        self,
+        problem: str = "",
+        *,
+        turn_id: str | None = None,
+        use_llm: bool = True,
+    ) -> dict[str, Any]:
+        return await self._json(
+            "POST",
+            "/api/decisions/worksheets",
+            json={"problem": problem, "turn_id": turn_id, "use_llm": use_llm},
+        )
+
+    async def list_worksheets(self, *, limit: int = 30) -> list[dict[str, Any]]:
+        data = await self._json("GET", "/api/decisions/worksheets", params={"limit": limit})
+        return list(data.get("worksheets") or [])
+
+    async def get_worksheet(self, worksheet_id: str) -> dict[str, Any]:
+        return await self._json("GET", f"/api/decisions/worksheets/{worksheet_id}")
+
+    async def update_worksheet(self, worksheet_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        return await self._json("PUT", f"/api/decisions/worksheets/{worksheet_id}", json=body)
+
+    async def evaluate_worksheet(
+        self,
+        worksheet_id: str,
+        *,
+        overrides: dict[str, float] | None = None,
+    ) -> dict[str, Any]:
+        return await self._json(
+            "POST",
+            f"/api/decisions/worksheets/{worksheet_id}/evaluate",
+            json={"overrides": dict(overrides or {})},
+        )
+
+    async def promote_worksheet(
+        self,
+        worksheet_id: str,
+        *,
+        model_id: str | None = None,
+        title: str | None = None,
+        industry: str = "企业自定义",
+        approver_role: str = "业务负责人审批",
+        fact_bindings: dict[str, str] | None = None,
+        hard_constraints: list[str] | None = None,
+    ) -> dict[str, Any]:
+        return await self._json(
+            "POST",
+            f"/api/decisions/worksheets/{worksheet_id}/promote",
             json={
-                "assumptions_override": dict(assumptions_override or {}),
-                "policy_overrides": dict(policy_overrides or {}),
-                "hard_constraints": hard_constraints,
-                "simulation_config": dict(simulation_config or {}),
-                "facts_override": dict(facts_override or {}),
+                "model_id": model_id,
+                "title": title,
+                "industry": industry,
+                "approver_role": approver_role,
+                "fact_bindings": dict(fact_bindings or {}),
+                "hard_constraints": list(hard_constraints or []),
             },
         )
 
-    async def list_decision_blueprints(
+    async def list_decision_models(
         self,
         *,
         status: str | None = None,
@@ -979,130 +996,73 @@ class AsyncHarnessClient:
             params["status"] = status
         if industry:
             params["industry"] = industry
-        data = await self._json("GET", "/api/harness/decision-blueprints", params=params or None)
-        return list(data.get("blueprints") or [])
+        data = await self._json("GET", "/api/decision-models", params=params or None)
+        return list(data.get("models") or [])
 
-    async def create_decision_blueprint(self, spec: dict[str, Any]) -> dict[str, Any]:
-        return await self._json("POST", "/api/harness/decision-blueprints", json=spec)
+    async def get_decision_model(self, model_id: str, *, version: str | None = None) -> dict[str, Any]:
+        params = {"version": version} if version else None
+        return await self._json("GET", f"/api/decision-models/{model_id}", params=params)
 
-    async def delete_decision_blueprint(self, blueprint_id: str) -> dict[str, Any]:
-        return await self._json("DELETE", f"/api/harness/decision-blueprints/{blueprint_id}")
+    async def create_decision_model(self, model: dict[str, Any]) -> dict[str, Any]:
+        return await self._json("POST", "/api/decision-models", json=model)
 
-    async def solidify_decision_blueprint(
+    async def update_decision_model(self, model_id: str, model: dict[str, Any]) -> dict[str, Any]:
+        return await self._json("PUT", f"/api/decision-models/{model_id}", json=model)
+
+    async def publish_decision_model(self, model_id: str) -> dict[str, Any]:
+        return await self._json("PUT", f"/api/decision-models/{model_id}/publish")
+
+    async def delete_decision_model(self, model_id: str) -> dict[str, Any]:
+        return await self._json("DELETE", f"/api/decision-models/{model_id}")
+
+    async def evaluate_decision(self, request: dict[str, Any], *, background: bool = False) -> dict[str, Any]:
+        params = {"background": True} if background else None
+        return await self._json("POST", "/api/decisions", params=params, json=request)
+
+    async def list_decisions(
+        self,
+        *,
+        status: str | None = None,
+        model_id: str | None = None,
+        decision_domain: str | None = None,
+        limit: int = 40,
+    ) -> list[dict[str, Any]]:
+        params: dict[str, Any] = {"limit": limit}
+        if status:
+            params["status"] = status
+        if model_id:
+            params["model_id"] = model_id
+        if decision_domain:
+            params["decision_domain"] = decision_domain
+        data = await self._json("GET", "/api/decisions", params=params)
+        return list(data.get("decisions") or [])
+
+    async def get_decision(self, decision_id: str) -> dict[str, Any]:
+        return await self._json("GET", f"/api/decisions/{decision_id}")
+
+    async def submit_decision_approval(
         self,
         decision_id: str,
         *,
-        name: str | None = None,
-        industry: str = "企业固化蓝图",
-        description: str = "",
+        option_id: str | None = None,
+        actor: str = "operator",
+        override_reason_code: str | None = None,
+        override_reason_note: str = "",
+        approvers: list[dict[str, Any]] | None = None,
+        approval_policy: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         return await self._json(
             "POST",
-            f"/api/harness/decisions/{decision_id}/solidify-blueprint",
-            json={"name": name, "industry": industry, "description": description},
-        )
-
-    async def draft_decision(
-        self,
-        *,
-        mode: str = "problem",
-        problem: str = "",
-        datasource: str | None = None,
-        table: str | None = None,
-        metric_keys: list[str] | None = None,
-        entity_keys: list[str] | None = None,
-        turn_id: str | None = None,
-        mc_trials: int = 100_000,
-        use_llm: bool = True,
-        blueprint_id: str | None = None,
-        force_draft: bool = False,
-    ) -> dict[str, Any]:
-        return await self._json(
-            "POST",
-            "/api/harness/decisions/draft",
+            f"/api/decisions/{decision_id}/submit-approval",
             json={
-                "mode": mode,
-                "problem": problem,
-                "datasource": datasource,
-                "table": table,
-                "metric_keys": list(metric_keys or []),
-                "entity_keys": list(entity_keys or []),
-                "turn_id": turn_id,
-                "mc_trials": mc_trials,
-                "use_llm": use_llm,
-                "blueprint_id": blueprint_id,
-                "force_draft": force_draft,
+                "option_id": option_id,
+                "actor": actor,
+                "override_reason_code": override_reason_code,
+                "override_reason_note": override_reason_note,
+                "approvers": list(approvers or []),
+                "approval_policy": approval_policy,
             },
         )
-
-    async def get_decision_grounding_catalog(self, *, turn_id: str | None = None) -> dict[str, Any]:
-        params = {"turn_id": turn_id} if turn_id else None
-        return await self._json("GET", "/api/harness/decisions/grounding-catalog", params=params)
-
-    async def ground_decision_facts(
-        self,
-        *,
-        context_refs: list[str] | None = None,
-        fact_bindings: dict[str, str] | None = None,
-    ) -> dict[str, Any]:
-        return await self._json(
-            "POST",
-            "/api/harness/decisions/ground-facts",
-            json={
-                "context_refs": list(context_refs or []),
-                "fact_bindings": dict(fact_bindings or {}),
-            },
-        )
-
-    async def execute_decision(self, decision_id: str, **kwargs: Any) -> dict[str, Any]:
-        return await self._json("POST", f"/api/harness/decisions/{decision_id}/execute", json=kwargs)
-
-    async def rollback_decision(self, decision_id: str, **kwargs: Any) -> dict[str, Any]:
-        return await self._json("POST", f"/api/harness/decisions/{decision_id}/rollback", json=kwargs)
-
-    async def replay_decision_policy(
-        self,
-        *,
-        method_id: str | None = None,
-        decision_domain: str | None = None,
-        target_method_id: str | None = None,
-        policy_overrides: dict[str, Any] | None = None,
-        assumptions_override: dict[str, Any] | None = None,
-        hard_constraints_override: list[str] | None = None,
-        limit: int = 100,
-    ) -> dict[str, Any]:
-        return await self._json(
-            "POST",
-            "/api/harness/decisions/replay",
-            json={
-                "method_id": method_id,
-                "decision_domain": decision_domain,
-                "target_method_id": target_method_id,
-                "policy_overrides": dict(policy_overrides or {}),
-                "assumptions_override": dict(assumptions_override or {}),
-                "hard_constraints_override": hard_constraints_override,
-                "limit": limit,
-            },
-        )
-
-    async def list_decision_logs(
-        self,
-        *,
-        method_id: str | None = None,
-        decision_domain: str | None = None,
-        status: str | None = None,
-        include_shadow: bool = True,
-        limit: int = 50,
-    ) -> list[dict[str, Any]]:
-        params: dict[str, Any] = {"include_shadow": include_shadow, "limit": limit}
-        if method_id:
-            params["method_id"] = method_id
-        if decision_domain:
-            params["decision_domain"] = decision_domain
-        if status:
-            params["status"] = status
-        data = await self._json("GET", "/api/harness/decision-logs", params=params)
-        return list(data.get("logs") or [])
 
     async def record_decision_outcome(
         self,
@@ -1111,153 +1071,19 @@ class AsyncHarnessClient:
         *,
         observed_at: str | None = None,
         notes: str = "",
-        actor: str = "system",
+        actor: str = "operator",
         drift_threshold: float = 0.10,
     ) -> dict[str, Any]:
         return await self._json(
             "POST",
-            f"/api/harness/decision-logs/{decision_id}/outcome",
-            params={"drift_threshold": drift_threshold},
+            f"/api/decisions/{decision_id}/outcome",
             json={
                 "actual_metrics": actual_metrics,
                 "observed_at": observed_at,
                 "notes": notes,
                 "actor": actor,
+                "drift_threshold": drift_threshold,
             },
-        )
-
-    async def get_decision_calibration(self, *, method_id: str | None = None) -> dict[str, Any]:
-        params = {"method_id": method_id} if method_id else None
-        return await self._json("GET", "/api/harness/decision-logs/calibration", params=params)
-
-    async def review_decision_calibration(
-        self,
-        proposal_id: str,
-        status: Literal["accepted", "dismissed"],
-        *,
-        note: str = "",
-    ) -> dict[str, Any]:
-        return await self._json(
-            "POST",
-            f"/api/harness/decision-logs/calibration/{proposal_id}/review",
-            json={"status": status, "note": note},
-        )
-
-    async def list_decision_policies(self, *, method_id: str | None = None) -> list[dict[str, Any]]:
-        params = {"method_id": method_id} if method_id else None
-        data = await self._json("GET", "/api/harness/decision-policies", params=params)
-        return list(data.get("policies") or [])
-
-    async def publish_decision_policy(
-        self,
-        method_id: str,
-        *,
-        policy_overrides: dict[str, Any] | None = None,
-        assumptions_override: dict[str, Any] | None = None,
-        note: str = "",
-        source_replay_id: str | None = None,
-    ) -> dict[str, Any]:
-        return await self._json(
-            "POST",
-            "/api/harness/decision-policies",
-            json={
-                "method_id": method_id,
-                "policy_overrides": dict(policy_overrides or {}),
-                "assumptions_override": dict(assumptions_override or {}),
-                "note": note,
-                "source_replay_id": source_replay_id,
-            },
-        )
-
-    async def rollback_decision_policy(self, method_id: str, policy_version: str) -> dict[str, Any]:
-        return await self._json(
-            "POST",
-            f"/api/harness/decision-policies/{method_id}/rollback",
-            json={"policy_version": policy_version},
-        )
-
-    async def verify_decision_golden(self, method_id: str) -> dict[str, Any]:
-        return await self._json("POST", f"/api/harness/decision-methods/{method_id}/verify-golden")
-
-    async def create_decision_job(
-        self,
-        kind: Literal["evaluate", "replay", "trigger_fire"],
-        *,
-        request: dict[str, Any] | None = None,
-        replay: dict[str, Any] | None = None,
-        event_type: str = "",
-        payload: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        return await self._json(
-            "POST",
-            "/api/harness/decision-jobs",
-            json={
-                "kind": kind,
-                "request": request,
-                "replay": replay,
-                "event_type": event_type,
-                "payload": dict(payload or {}),
-            },
-        )
-
-    async def list_decision_jobs(
-        self,
-        *,
-        active_only: bool = False,
-        kind: Literal["evaluate", "replay", "trigger_fire"] | None = None,
-        limit: int = 30,
-    ) -> dict[str, Any]:
-        params: dict[str, Any] = {"active_only": active_only, "limit": limit}
-        if kind:
-            params["kind"] = kind
-        return await self._json("GET", "/api/harness/decision-jobs", params=params)
-
-    async def get_decision_job(self, job_id: str) -> dict[str, Any]:
-        return await self._json("GET", f"/api/harness/decision-jobs/{job_id}")
-
-    async def cancel_decision_job(self, job_id: str) -> dict[str, Any]:
-        return await self._json("POST", f"/api/harness/decision-jobs/{job_id}/cancel")
-
-    async def stream_decision_job_events(self, job_id: str, *, after_seq: int = 0) -> AsyncIterator[dict[str, Any]]:
-        async with self._client.stream(
-            "GET",
-            f"/api/harness/decision-jobs/{job_id}/events",
-            params={"after_seq": after_seq},
-        ) as resp:
-            async for item in self._parse_sse(resp):
-                yield item
-
-    async def list_decision_reservations(
-        self,
-        *,
-        active_only: bool = True,
-        resource_key: str | None = None,
-        decision_id: str | None = None,
-    ) -> list[dict[str, Any]]:
-        params: dict[str, Any] = {"active_only": active_only}
-        if resource_key:
-            params["resource_key"] = resource_key
-        if decision_id:
-            params["decision_id"] = decision_id
-        data = await self._json("GET", "/api/harness/decision-reservations", params=params)
-        return list(data.get("reservations") or [])
-
-    async def list_decision_triggers(self, *, event_type: str | None = None) -> list[dict[str, Any]]:
-        params = {"event_type": event_type} if event_type else None
-        data = await self._json("GET", "/api/harness/decision-triggers", params=params)
-        return list(data.get("triggers") or [])
-
-    async def register_decision_trigger(self, spec: dict[str, Any]) -> dict[str, Any]:
-        return await self._json("POST", "/api/harness/decision-triggers", json=spec)
-
-    async def delete_decision_trigger(self, trigger_id: str) -> dict[str, Any]:
-        return await self._json("DELETE", f"/api/harness/decision-triggers/{trigger_id}")
-
-    async def fire_decision_event(self, event_type: str, payload: dict[str, Any]) -> dict[str, Any]:
-        return await self._json(
-            "POST",
-            "/api/harness/decision-triggers/fire",
-            json={"event_type": event_type, "payload": payload},
         )
 
 
@@ -1405,47 +1231,53 @@ class HarnessClient:
     def openai_chat(self, messages: list[dict[str, Any]], **kwargs: Any) -> dict[str, Any]:
         return self._run(self._async.openai_chat(messages, **kwargs))
 
-    def list_decision_methods(self, *, domain: str | None = None) -> list[dict[str, Any]]:
-        return self._run(self._async.list_decision_methods(domain=domain))
+    def decision_intake(self, problem: str = "", *, turn_id: str | None = None, use_llm: bool = True) -> dict[str, Any]:
+        return self._run(self._async.decision_intake(problem, turn_id=turn_id, use_llm=use_llm))
 
-    def evaluate_decision(self, request: dict[str, Any]) -> dict[str, Any]:
-        return self._run(self._async.evaluate_decision(request))
+    def decision_context(self, *, turn_id: str | None = None) -> dict[str, Any]:
+        return self._run(self._async.decision_context(turn_id=turn_id))
+
+    def create_worksheet(self, problem: str = "", *, turn_id: str | None = None, use_llm: bool = True) -> dict[str, Any]:
+        return self._run(self._async.create_worksheet(problem, turn_id=turn_id, use_llm=use_llm))
+
+    def list_worksheets(self, *, limit: int = 30) -> list[dict[str, Any]]:
+        return self._run(self._async.list_worksheets(limit=limit))
+
+    def get_worksheet(self, worksheet_id: str) -> dict[str, Any]:
+        return self._run(self._async.get_worksheet(worksheet_id))
+
+    def evaluate_worksheet(self, worksheet_id: str, *, overrides: dict[str, float] | None = None) -> dict[str, Any]:
+        return self._run(self._async.evaluate_worksheet(worksheet_id, overrides=overrides))
+
+    def promote_worksheet(self, worksheet_id: str, **kwargs: Any) -> dict[str, Any]:
+        return self._run(self._async.promote_worksheet(worksheet_id, **kwargs))
+
+    def list_decision_models(self, *, status: str | None = None, industry: str | None = None) -> list[dict[str, Any]]:
+        return self._run(self._async.list_decision_models(status=status, industry=industry))
+
+    def get_decision_model(self, model_id: str, *, version: str | None = None) -> dict[str, Any]:
+        return self._run(self._async.get_decision_model(model_id, version=version))
+
+    def create_decision_model(self, model: dict[str, Any]) -> dict[str, Any]:
+        return self._run(self._async.create_decision_model(model))
+
+    def publish_decision_model(self, model_id: str) -> dict[str, Any]:
+        return self._run(self._async.publish_decision_model(model_id))
+
+    def evaluate_decision(self, request: dict[str, Any], *, background: bool = False) -> dict[str, Any]:
+        return self._run(self._async.evaluate_decision(request, background=background))
+
+    def list_decisions(self, **kwargs: Any) -> list[dict[str, Any]]:
+        return self._run(self._async.list_decisions(**kwargs))
 
     def get_decision(self, decision_id: str) -> dict[str, Any]:
         return self._run(self._async.get_decision(decision_id))
 
-    def simulate_decision(self, decision_id: str, **kwargs: Any) -> dict[str, Any]:
-        return self._run(self._async.simulate_decision(decision_id, **kwargs))
-
-    def execute_decision(self, decision_id: str, **kwargs: Any) -> dict[str, Any]:
-        return self._run(self._async.execute_decision(decision_id, **kwargs))
-
-    def replay_decision_policy(self, **kwargs: Any) -> dict[str, Any]:
-        return self._run(self._async.replay_decision_policy(**kwargs))
-
-    def list_decision_logs(self, **kwargs: Any) -> list[dict[str, Any]]:
-        return self._run(self._async.list_decision_logs(**kwargs))
+    def submit_decision_approval(self, decision_id: str, **kwargs: Any) -> dict[str, Any]:
+        return self._run(self._async.submit_decision_approval(decision_id, **kwargs))
 
     def record_decision_outcome(self, decision_id: str, actual_metrics: dict[str, float], **kwargs: Any) -> dict[str, Any]:
         return self._run(self._async.record_decision_outcome(decision_id, actual_metrics, **kwargs))
-
-    def get_decision_calibration(self, *, method_id: str | None = None) -> dict[str, Any]:
-        return self._run(self._async.get_decision_calibration(method_id=method_id))
-
-    def list_decision_reservations(self, **kwargs: Any) -> list[dict[str, Any]]:
-        return self._run(self._async.list_decision_reservations(**kwargs))
-
-    def list_decision_triggers(self, *, event_type: str | None = None) -> list[dict[str, Any]]:
-        return self._run(self._async.list_decision_triggers(event_type=event_type))
-
-    def register_decision_trigger(self, spec: dict[str, Any]) -> dict[str, Any]:
-        return self._run(self._async.register_decision_trigger(spec))
-
-    def delete_decision_trigger(self, trigger_id: str) -> dict[str, Any]:
-        return self._run(self._async.delete_decision_trigger(trigger_id))
-
-    def fire_decision_event(self, event_type: str, payload: dict[str, Any]) -> dict[str, Any]:
-        return self._run(self._async.fire_decision_event(event_type, payload))
 
     def inspect_ontology(self, *, include_proposed: bool = True) -> dict[str, Any]:
         return self._run(self._async.inspect_ontology(include_proposed=include_proposed))
@@ -1488,57 +1320,6 @@ class HarnessClient:
 
     def cancel_job(self, job_id: str) -> dict[str, Any]:
         return self._run(self._async.cancel_job(job_id))
-
-    def draft_decision(self, **kwargs: Any) -> dict[str, Any]:
-        return self._run(self._async.draft_decision(**kwargs))
-
-    def list_decision_blueprints(self, *, status: str | None = None, industry: str | None = None) -> list[dict[str, Any]]:
-        return self._run(self._async.list_decision_blueprints(status=status, industry=industry))
-
-    def create_decision_blueprint(self, spec: dict[str, Any]) -> dict[str, Any]:
-        return self._run(self._async.create_decision_blueprint(spec))
-
-    def delete_decision_blueprint(self, blueprint_id: str) -> dict[str, Any]:
-        return self._run(self._async.delete_decision_blueprint(blueprint_id))
-
-    def solidify_decision_blueprint(self, decision_id: str, **kwargs: Any) -> dict[str, Any]:
-        return self._run(self._async.solidify_decision_blueprint(decision_id, **kwargs))
-
-    def get_decision_grounding_catalog(self, *, turn_id: str | None = None) -> dict[str, Any]:
-        return self._run(self._async.get_decision_grounding_catalog(turn_id=turn_id))
-
-    def ground_decision_facts(self, **kwargs: Any) -> dict[str, Any]:
-        return self._run(self._async.ground_decision_facts(**kwargs))
-
-    def rollback_decision(self, decision_id: str, **kwargs: Any) -> dict[str, Any]:
-        return self._run(self._async.rollback_decision(decision_id, **kwargs))
-
-    def list_decision_policies(self, *, method_id: str | None = None) -> list[dict[str, Any]]:
-        return self._run(self._async.list_decision_policies(method_id=method_id))
-
-    def publish_decision_policy(self, method_id: str, **kwargs: Any) -> dict[str, Any]:
-        return self._run(self._async.publish_decision_policy(method_id, **kwargs))
-
-    def rollback_decision_policy(self, method_id: str, policy_version: str) -> dict[str, Any]:
-        return self._run(self._async.rollback_decision_policy(method_id, policy_version))
-
-    def verify_decision_golden(self, method_id: str) -> dict[str, Any]:
-        return self._run(self._async.verify_decision_golden(method_id))
-
-    def review_decision_calibration(self, proposal_id: str, status: Literal["accepted", "dismissed"], *, note: str = "") -> dict[str, Any]:
-        return self._run(self._async.review_decision_calibration(proposal_id, status, note=note))
-
-    def create_decision_job(self, kind: Literal["evaluate", "replay", "trigger_fire"], **kwargs: Any) -> dict[str, Any]:
-        return self._run(self._async.create_decision_job(kind, **kwargs))
-
-    def list_decision_jobs(self, **kwargs: Any) -> dict[str, Any]:
-        return self._run(self._async.list_decision_jobs(**kwargs))
-
-    def get_decision_job(self, job_id: str) -> dict[str, Any]:
-        return self._run(self._async.get_decision_job(job_id))
-
-    def cancel_decision_job(self, job_id: str) -> dict[str, Any]:
-        return self._run(self._async.cancel_decision_job(job_id))
 
 
 __all__ = [

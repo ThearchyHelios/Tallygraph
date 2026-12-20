@@ -1797,13 +1797,13 @@ async def api_compat_get_decision(decision_id: str) -> dict[str, Any]:
     rec = await dec.get_record(decision_id)
     if rec is None:
         raise HTTPException(status_code=404, detail=f"未找到决策记录 `{decision_id}`")
-    owner, is_restr, is_user_only = _current_owner()
-    if is_user_only:
-        assigned_tid = await _find_assigned_decision_task_id(decision_id)
-        if not assigned_tid:
-            raise HTTPException(status_code=403, detail="当前账号未被派发该决策的审批待办，无权查看")
-    elif is_restr and rec.get("owner_key") not in (None, "", owner) and rec.get("owner") not in (None, "", owner):
-        raise HTTPException(status_code=403, detail="没有权限查看其他账号的决策记录")
+    owner, is_restr, is_admin = _current_owner()
+    if is_restr and not is_admin:
+        owns_record = rec.get("owner_key") in (None, "", owner) and rec.get("owner") in (None, "", owner)
+        if not owns_record:
+            assigned_tid = await _find_assigned_decision_task_id(decision_id)
+            if not assigned_tid:
+                raise HTTPException(status_code=403, detail="没有权限查看该决策记录")
     return rec
 
 

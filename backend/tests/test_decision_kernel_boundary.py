@@ -1,22 +1,30 @@
-"""决策内核边界守卫测试（Phase 1 铁律）：
+"""决策内核边界守卫测试（Phase 1 + Phase 5 铁律）：
 
 1. 静态 AST 扫描 `packages/harness/src/agentlab_harness/decision/` 下的全部 `.py` 文件，
    强制断言零 `import app` / `from app...` 依赖；
-2. 独立子进程屏蔽 `app` 包（通过 `sys.meta_path` 阻止导入任何 `app.*`），
-   验证决策内核可在零主平台依赖下独立完成「初始化本地端口 → 评估决策 → 证据哈希封存 → 本地审批」。
+2. 零演示数据集硬编码扫描：内核、平台适配器与重构前端禁止出现演示专有关键词；
+3. 独立子进程屏蔽 `app` 包（通过 `sys.meta_path` 阻止导入任何 `app.*`），
+   验证决策内核可在零主平台依赖下完整跑通 `intake → explore → governed → approval → outcome`。
 """
 from __future__ import annotations
 
 import ast
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 
-import pytest
-
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DECISION_PKG_DIR = REPO_ROOT / "packages" / "harness" / "src" / "agentlab_harness" / "decision"
+PLATFORM_DECISION_DIR = REPO_ROOT / "backend" / "app" / "decision"
+FRONTEND_DECISION_DIRS = [
+    REPO_ROOT / "frontend" / "src" / "pages" / "decisions",
+    REPO_ROOT / "frontend" / "src" / "decision",
+    REPO_ROOT / "frontend" / "src" / "api" / "decisions.ts",
+]
+
+_DEMO_KEYWORD_RE = re.compile(r"张园|zy_total|月报ai总结|narrative_audit|publish_count", re.IGNORECASE)
 
 
 def _find_app_imports(py_file: Path) -> list[tuple[int, str]]:
@@ -49,8 +57,31 @@ def test_decision_kernel_has_zero_app_imports() -> None:
     assert not violations, "检测到决策内核存在平台耦合导入（违反零 app 依赖约束）：\n" + "\n".join(violations)
 
 
+def test_decision_subsystems_have_zero_demo_hardcoding() -> None:
+    """内核、平台适配器与前端决策目录内不得硬编码演示数据集专有词。"""
+    targets: list[Path] = []
+    targets.extend(sorted(DECISION_PKG_DIR.rglob("*.py")))
+    if PLATFORM_DECISION_DIR.is_dir():
+        targets.extend(sorted(PLATFORM_DECISION_DIR.rglob("*.py")))
+    for p in FRONTEND_DECISION_DIRS:
+        if p.is_file():
+            targets.append(p)
+        elif p.is_dir():
+            targets.extend(sorted(p.rglob("*.ts")))
+            targets.extend(sorted(p.rglob("*.tsx")))
+
+    hits: list[str] = []
+    for path in targets:
+        text = path.read_text(encoding="utf-8")
+        m = _DEMO_KEYWORD_RE.search(text)
+        if m:
+            hits.append(f"{path.relative_to(REPO_ROOT)}: matched {m.group(0)!r}")
+
+    assert not hits, "检测到演示数据集专有硬编码：\n" + "\n".join(hits)
+
+
 def test_decision_kernel_runs_standalone_without_app_package(tmp_path: Path) -> None:
-    """在完全屏蔽 `app` 包的独立 Python 进程中完整跑通决策内核评估与审批闭环。"""
+    """在完全屏蔽 `app` 包的独立 Python 进程中完整跑通 intake -> explore -> governed -> approval -> outcome。"""
     harness_src = str(REPO_ROOT / "packages" / "harness" / "src")
     script = f"""
 import asyncio
@@ -67,15 +98,35 @@ class _BlockAppFinder(importlib.abc.MetaPathFinder):
 sys.meta_path.insert(0, _BlockAppFinder())
 sys.path.insert(0, {harness_src!r})
 
-from agentlab_harness.decision import DecisionEngine
-from agentlab_harness.decision.adapters.local import build_local_ports
+from agentlab_harness.decision import (
+    GovernedDecisionEngine,
+    build_local_ports,
+    create_worksheet,
+    evaluate_worksheet,
+    promote_worksheet_to_model,
+    run_intake,
+)
 from agentlab_harness.decision.ports import set_default_decision_ports
 
 async def main():
     data_dir = Path({str(tmp_path / "standalone_decisions")!r})
     ports = build_local_ports(storage_dir=data_dir)
     set_default_decision_ports(ports)
-    engine = DecisionEngine(storage_dir=data_dir)
+
+    # 1. Intake fallback (zero regex blocking)
+    intake = await run_intake("如何提升下季度复购率？", ports=ports, use_llm=False)
+    assert intake.intent == "open_goal", intake.intent
+
+    # 2. Path A Explore worksheet + promote
+    ws = await create_worksheet("如何提升下季度复购率？", ports=ports, use_llm=False)
+    ev = evaluate_worksheet(ws)
+    assert ev.best_option_id is not None
+    assert len(ev.tornado) >= 1
+    draft_model = promote_worksheet_to_model(ws, title="复购提升模型")
+    assert draft_model.status == "draft"
+
+    # 3. Path B Governed evaluate -> submit approval -> complete approval -> outcome
+    engine = GovernedDecisionEngine(ports=ports)
     out = await engine.evaluate(
         {{
             "request_id": "standalone-kernel-check",
@@ -96,6 +147,14 @@ async def main():
     assert out.status == "RECOMMENDED", out.status
     assert out.recommended_option_id == "OPT-2", out.recommended_option_id
     assert out.manifest_hash, "独立模式下应生成确定性证据摘要哈希"
+
+    sub = await engine.submit_approval(out.decision_id, option_id="OPT-2", actor="tester")
+    assert sub["approval_status"] == "pending"
+    approved = await engine.complete_approval(out.decision_id, approved=True, actor="vp", chosen_option_id="OPT-2")
+    assert approved["approval_status"] == "approved"
+    _, drift = await engine.record_outcome(out.decision_id, {{"actual_metrics": {{"gross_margin_rate": 0.16}}}})
+    assert drift.decision_id == out.decision_id
+
     assert "app" not in sys.modules, "独立运行不得加载任何 app 模块"
     print("STANDALONE_KERNEL_OK", out.decision_id, out.recommended_option_id)
 

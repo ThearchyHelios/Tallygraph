@@ -870,11 +870,11 @@ class GovernedDecisionEngine:
             if self.experimental_enabled and req.reserve_resources and not req.shadow and out.status == "RECOMMENDED":
                 rec_opt = next((o for o in final_options if o.option_id == recommended_id), None)
                 if rec_opt and rec_opt.resource_claims:
-                    self.contention.reserve_soft(
-                        decision_id=decision_id,
-                        option_id=rec_opt.option_id,
-                        claims=rec_opt.resource_claims,
-                        expires_at=valid_until_iso,
+                    self.contention.reserve(
+                        decision_id,
+                        rec_opt.resource_claims,
+                        ttl_seconds=int(req.ttl_seconds or getattr(spec, "ttl_seconds", None) or 14400),
+                        actor=req.actor,
                         owner=owner,
                     )
 
