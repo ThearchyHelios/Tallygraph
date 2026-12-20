@@ -59,7 +59,11 @@ function makeBlankModel(): Partial<DecisionModel> {
     policy: {},
     policy_defs: [],
     approver_role: '业务负责人审批',
+    approver_groups: [],
+    approval_policy: 'any',
     default_autonomy: 'L2',
+    max_autonomy: 'L2',
+    l3_guardrails: [],
     golden_cases: [
       {
         case_id: 'golden-001',
@@ -86,6 +90,10 @@ export function ModelLibrary() {
   const [modelIdInput, setModelIdInput] = useState('')
   const [industry, setIndustry] = useState('')
   const [approverRole, setApproverRole] = useState('')
+  const [approverGroupsText, setApproverGroupsText] = useState('')
+  const [approvalPolicy, setApprovalPolicy] = useState<'any' | 'all'>('any')
+  const [maxAutonomy, setMaxAutonomy] = useState<'L1' | 'L2' | 'L3'>('L2')
+  const [l3GuardrailsText, setL3GuardrailsText] = useState('')
   const [description, setDescription] = useState('')
   const [constraintsText, setConstraintsText] = useState('')
   const [jsonText, setJsonText] = useState('')
@@ -116,6 +124,11 @@ export function ModelLibrary() {
     setTitle(m.title || '')
     setIndustry(m.industry || '企业自定义')
     setApproverRole(m.approver_role || '业务负责人审批')
+    setApproverGroupsText((m.approver_groups ?? []).join(', '))
+    setApprovalPolicy(m.approval_policy === 'all' ? 'all' : 'any')
+    const rawMax = m.max_autonomy ?? m.default_autonomy ?? 'L2'
+    setMaxAutonomy(rawMax === 'L1' || rawMax === 'L3' ? rawMax : 'L2')
+    setL3GuardrailsText((m.l3_guardrails ?? []).join('\n'))
     setDescription(m.description || '')
     setConstraintsText((m.hard_constraints ?? []).join('\n'))
     setJsonText(JSON.stringify(m, null, 2))
@@ -159,12 +172,24 @@ export function ModelLibrary() {
         return
       }
       if (!jsonMode) {
+        const parsedGroups = approverGroupsText
+          .split(/[,，、\n]/)
+          .map((s) => s.trim())
+          .filter(Boolean)
+        const parsedGuardrails = l3GuardrailsText
+          .split('\n')
+          .map((s) => s.trim())
+          .filter(Boolean)
         payload = {
           ...payload,
           model_id: modelIdInput.trim(),
           title: title.trim(),
           industry: industry.trim() || '企业自定义',
           approver_role: approverRole.trim() || '业务负责人审批',
+          approver_groups: parsedGroups,
+          approval_policy: approvalPolicy,
+          max_autonomy: maxAutonomy,
+          l3_guardrails: parsedGuardrails,
           description: description.trim(),
           hard_constraints: constraintsText
             .split('\n')
@@ -329,6 +354,16 @@ export function ModelLibrary() {
                               title: title.trim(),
                               industry: industry.trim(),
                               approver_role: approverRole.trim(),
+                              approver_groups: approverGroupsText
+                                .split(/[,，、\n]/)
+                                .map((s) => s.trim())
+                                .filter(Boolean),
+                              approval_policy: approvalPolicy,
+                              max_autonomy: maxAutonomy,
+                              l3_guardrails: l3GuardrailsText
+                                .split('\n')
+                                .map((s) => s.trim())
+                                .filter(Boolean),
                               description: description.trim(),
                               hard_constraints: constraintsText
                                 .split('\n')
@@ -396,6 +431,44 @@ export function ModelLibrary() {
                           onChange={(e) => setApproverRole(e.target.value)}
                         />
                       </label>
+                      <label className="space-y-1 text-2xs">
+                        <span className="font-medium text-dim">审批用户组（多个以逗号分隔，留空默认管理员组）</span>
+                        <input
+                          type="text"
+                          className="field w-full text-xs"
+                          placeholder="如：finance-approvers, ops-leads"
+                          value={approverGroupsText}
+                          onChange={(e) => setApproverGroupsText(e.target.value)}
+                          data-model-approver-groups=""
+                        />
+                      </label>
+                      <div className="grid grid-cols-2 gap-2">
+                        <label className="space-y-1 text-2xs">
+                          <span className="font-medium text-dim">最高自动化等级</span>
+                          <select
+                            className="field w-full text-xs"
+                            value={maxAutonomy}
+                            onChange={(e) => setMaxAutonomy(e.target.value as 'L1' | 'L2' | 'L3')}
+                            data-model-max-autonomy=""
+                          >
+                            <option value="L1">L1 · 只读支持</option>
+                            <option value="L2">L2 · 人工审批</option>
+                            <option value="L3">L3 · 护栏内免批</option>
+                          </select>
+                        </label>
+                        <label className="space-y-1 text-2xs">
+                          <span className="font-medium text-dim">审批策略</span>
+                          <select
+                            className="field w-full text-xs"
+                            value={approvalPolicy}
+                            onChange={(e) => setApprovalPolicy(e.target.value as 'any' | 'all')}
+                            data-model-approval-policy=""
+                          >
+                            <option value="any">任一人审批</option>
+                            <option value="all">全部会签</option>
+                          </select>
+                        </label>
+                      </div>
                     </div>
                     <label className="block space-y-1 text-2xs">
                       <span className="font-medium text-dim">模型说明</span>
@@ -413,6 +486,17 @@ export function ModelLibrary() {
                         className="field mono w-full text-xs"
                         value={constraintsText}
                         onChange={(e) => setConstraintsText(e.target.value)}
+                      />
+                    </label>
+                    <label className="block space-y-1 text-2xs">
+                      <span className="font-medium text-dim">L3 护栏表达式（每行一条；最高等级为 L3 时必须非空且全过才免批）</span>
+                      <textarea
+                        rows={2}
+                        className="field mono w-full text-xs"
+                        placeholder="如：net_value_cny >= 0"
+                        value={l3GuardrailsText}
+                        onChange={(e) => setL3GuardrailsText(e.target.value)}
+                        data-model-l3-guardrails=""
                       />
                     </label>
                     <div className="text-2xs text-faint">
@@ -483,6 +567,16 @@ export function ModelLibrary() {
                         <span>{m.golden_cases?.length ?? 0} 条黄金样例</span>
                         <span>·</span>
                         <span>审批：{m.approver_role}</span>
+                        <span>·</span>
+                        <span>上限 {m.max_autonomy ?? m.default_autonomy ?? 'L2'}</span>
+                        <span>·</span>
+                        {m.approver_groups && m.approver_groups.length > 0 ? (
+                          <span>
+                            审批组：{m.approver_groups.join('、')}（{m.approval_policy === 'all' ? '会签' : '任一人'}）
+                          </span>
+                        ) : (
+                          <span style={{ color: 'var(--st-waiting)' }}>未配置审批组（默认管理员组）</span>
+                        )}
                       </div>
                     </div>
 

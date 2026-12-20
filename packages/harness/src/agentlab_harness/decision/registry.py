@@ -95,9 +95,12 @@ class DecisionMethodSpec:
     execution_engine: str = "deterministic_python_solver"
     policy_version: str = "pol_default_v1"
     default_autonomy: AutonomyLevel = "L2"
+    max_autonomy: AutonomyLevel | None = None
     freshness_ttl_seconds: int = 900
     ttl_seconds: int = 14400
     required_approver_role: str = "业务负责人审批"
+    approver_groups: list[str] = field(default_factory=list)
+    approval_policy: str = "any"
     required_facts: tuple[str, ...] = ()
     default_objectives: list[ObjectiveSpec] = field(default_factory=list)
     ranking_mode: str = "weighted"
@@ -119,6 +122,10 @@ class DecisionMethodSpec:
     forward_model_fn: Callable[[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]], dict[str, Any]] | None = None
     vectorized_model_fn: Callable[[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]], dict[str, Any]] | None = None
 
+    def __post_init__(self) -> None:
+        if self.max_autonomy is None:
+            self.max_autonomy = self.default_autonomy
+
     @property
     def base_name(self) -> str:
         return self.method_id.split("@", 1)[0]
@@ -136,9 +143,12 @@ class DecisionMethodSpec:
             "execution_engine": self.execution_engine,
             "policy_version": self.policy_version,
             "default_autonomy": self.default_autonomy,
+            "max_autonomy": self.max_autonomy or self.default_autonomy,
             "freshness_ttl_seconds": self.freshness_ttl_seconds,
             "ttl_seconds": self.ttl_seconds,
             "required_approver_role": self.required_approver_role,
+            "approver_groups": list(self.approver_groups),
+            "approval_policy": self.approval_policy,
             "required_facts": list(self.required_facts),
             "default_objectives": [o.model_dump() for o in self.default_objectives],
             "default_hard_constraints": list(self.default_hard_constraints),
@@ -334,9 +344,12 @@ def model_to_method_spec(model: DecisionModel) -> DecisionMethodSpec:
         execution_engine=exec_engine,
         policy_version=f"pol_{model.model_id.replace('-', '_')}_v{model.version}",
         default_autonomy=model.default_autonomy,
+        max_autonomy=model.max_autonomy or model.default_autonomy,
         freshness_ttl_seconds=model.freshness_ttl_seconds,
         ttl_seconds=model.ttl_seconds,
         required_approver_role=model.approver_role,
+        approver_groups=list(model.approver_groups),
+        approval_policy=model.approval_policy,
         required_facts=req_facts if model.compute == "solver" or bool(model.options) else (),
         default_objectives=list(model.objectives),
         ranking_mode=model.ranking_mode,
@@ -392,9 +405,12 @@ class DecisionMethodRegistry:
         title: str | None = None,
         description: str = "",
         default_autonomy: AutonomyLevel = "L2",
+        max_autonomy: AutonomyLevel | None = None,
         freshness_ttl_seconds: int = 900,
         ttl_seconds: int = 14400,
         required_approver_role: str = "业务负责人审批",
+        approver_groups: list[str] | None = None,
+        approval_policy: str = "any",
         required_facts: tuple[str, ...] = (),
         default_objectives: list[ObjectiveSpec | dict[str, Any]] | None = None,
         default_hard_constraints: list[str] | None = None,
@@ -430,9 +446,12 @@ class DecisionMethodRegistry:
                 execution_engine=execution_engine,
                 policy_version=policy_version,
                 default_autonomy=default_autonomy,
+                max_autonomy=max_autonomy or default_autonomy,
                 freshness_ttl_seconds=freshness_ttl_seconds,
                 ttl_seconds=ttl_seconds,
                 required_approver_role=required_approver_role,
+                approver_groups=list(approver_groups or []),
+                approval_policy=approval_policy,
                 required_facts=tuple(required_facts),
                 default_objectives=norm_objs,
                 default_hard_constraints=list(default_hard_constraints or []),

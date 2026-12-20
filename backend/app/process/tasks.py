@@ -675,9 +675,18 @@ async def _respond_decision_approval(
     verdict = str(decision or "").strip().lower()
     if verdict not in ("approve", "reject"):
         raise TaskRefused("决策审批只能选择批准（approve）或驳回（reject）", status_code=422, code="task_decision_invalid")
+    form = dict(task.form or {}) if isinstance(task.form, dict) else {}
+    principal_mode = str(getattr(principal, "mode", "off") or "off")
+    actor_name = str(getattr(principal, "username", None) or "").strip()
+    initiated_by = str(form.get("initiated_by") or "").strip()
+    if principal_mode != "off" and actor_name and initiated_by and actor_name == initiated_by:
+        raise TaskRefused(
+            "不能审批自己发起的决策（职责分离约束）",
+            status_code=403,
+            code="decision_self_approval_forbidden",
+        )
     rows = (await _assignments(session, [task.id])).get(task.id, [])
     mine = _pick(task, rows, principal)
-    form = dict(task.form or {}) if isinstance(task.form, dict) else {}
     decision_id = str(form.get("decision_id") or "")
     if not decision_id and task.correlation_key and task.correlation_key.startswith("decision:"):
         parts = task.correlation_key.split(":")
@@ -739,7 +748,10 @@ async def _respond_decision_approval(
             override_reason_code=vals.get("override_reason_code"),
             override_reason_note=note or str(vals.get("override_note") or ""),
             comment=note or "",
+            enforce_sod=(principal_mode != "off"),
         )
+    except PermissionError as exc:
+        raise TaskRefused(str(exc), status_code=403, code="decision_self_approval_forbidden") from exc
     except KeyError as exc:
         raise TaskRefused(str(exc), status_code=404) from exc
     except ValueError as exc:

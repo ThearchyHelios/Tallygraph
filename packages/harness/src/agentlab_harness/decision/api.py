@@ -83,6 +83,11 @@ def _validate_model_formulas(model: DecisionModel) -> None:
             validate_expression_ast(str(c))
         except ConstraintSyntaxError as exc:
             raise HTTPException(status_code=422, detail=f"模型硬约束 `{c}` 校验未通过：{exc}") from exc
+    for g in (model.l3_guardrails or []):
+        try:
+            validate_expression_ast(str(g))
+        except ConstraintSyntaxError as exc:
+            raise HTTPException(status_code=422, detail=f"模型 L3 护栏 `{g}` 校验未通过：{exc}") from exc
     if model.formulas:
         var_dims = {f.key: f.resolved_dimension() for f in model.facts}
         for opt_def in model.options:

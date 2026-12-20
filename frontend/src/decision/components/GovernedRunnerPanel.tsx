@@ -15,6 +15,14 @@ export function formatPercentInputStep(step?: number | null): number | 'any' {
   return Math.round(step * 10000) / 100
 }
 
+const AUTONOMY_RANK: Record<AutonomyLevel, number> = { L1: 1, L2: 2, L3: 3, L4: 4 }
+
+export function allowedAutonomyLevels(model: DecisionModel): AutonomyLevel[] {
+  const maxLv = model.max_autonomy ?? model.default_autonomy ?? 'L2'
+  const cap = AUTONOMY_RANK[maxLv] ?? 2
+  return (['L1', 'L2', 'L3'] as AutonomyLevel[]).filter((lv) => AUTONOMY_RANK[lv] <= cap)
+}
+
 export function GovernedRunnerPanel({
   model,
   triggerText,
@@ -46,6 +54,14 @@ export function GovernedRunnerPanel({
   onSubmit: (e: React.FormEvent) => void
   onClose: () => void
 }) {
+  const maxAutonomy = model.max_autonomy ?? model.default_autonomy ?? 'L2'
+  const selectableAutonomies = allowedAutonomyLevels(model)
+  const effectiveAutonomy = selectableAutonomies.includes(autonomy) ? autonomy : maxAutonomy
+  const approverTarget =
+    model.approver_groups && model.approver_groups.length > 0
+      ? `${model.approver_groups.join('、')} 用户组`
+      : '管理员组'
+
   return (
     <section
       className="rounded-lg border border-[var(--accent)]/40 bg-panel p-4 space-y-3"
@@ -123,14 +139,14 @@ export function GovernedRunnerPanel({
             />
           </label>
           <label className="space-y-1 text-xs">
-            <span className="font-medium text-dim">自动化与审批级别</span>
+            <span className="font-medium text-dim">自动化与审批级别（上限 {maxAutonomy}）</span>
             <select
               className="field w-full text-xs"
-              value={autonomy}
+              value={effectiveAutonomy}
               onChange={(e) => onAutonomyChange(e.target.value as AutonomyLevel)}
               data-runner-autonomy=""
             >
-              {(['L1', 'L2', 'L3'] as AutonomyLevel[]).map((lv) => (
+              {selectableAutonomies.map((lv) => (
                 <option key={lv} value={lv}>
                   {lv} · {AUTONOMY_META[lv].label}
                 </option>
@@ -145,7 +161,15 @@ export function GovernedRunnerPanel({
             <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
               {model.facts.map((f) => {
                 const isPct = isPercentInputField(f)
-                return (
+                const maxAutonomy = model.max_autonomy ?? model.default_autonomy ?? 'L2'
+  const selectableAutonomies = allowedAutonomyLevels(model)
+  const effectiveAutonomy = selectableAutonomies.includes(autonomy) ? autonomy : maxAutonomy
+  const approverTarget =
+    model.approver_groups && model.approver_groups.length > 0
+      ? `${model.approver_groups.join('、')} 用户组`
+      : '管理员组'
+
+  return (
                   <label key={f.key} className="space-y-1 rounded border bg-bg p-2 text-2xs">
                     <div className="flex items-center justify-between gap-1">
                       <span className="font-medium text-fg">
@@ -187,7 +211,15 @@ export function GovernedRunnerPanel({
             <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
               {model.policy_defs.map((p) => {
                 const isPct = isPercentInputField(p)
-                return (
+                const maxAutonomy = model.max_autonomy ?? model.default_autonomy ?? 'L2'
+  const selectableAutonomies = allowedAutonomyLevels(model)
+  const effectiveAutonomy = selectableAutonomies.includes(autonomy) ? autonomy : maxAutonomy
+  const approverTarget =
+    model.approver_groups && model.approver_groups.length > 0
+      ? `${model.approver_groups.join('、')} 用户组`
+      : '管理员组'
+
+  return (
                   <label key={p.key} className="space-y-1 rounded border bg-bg p-2 text-2xs">
                     <div className="flex items-center justify-between gap-1">
                       <span className="font-medium text-fg">{p.label}</span>
@@ -215,7 +247,8 @@ export function GovernedRunnerPanel({
 
         <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
           <span className="text-2xs text-faint">
-            审批角色：{model.approver_role} · 审批统一在「应用 → 待办收件箱」签批
+            审批角色：{model.approver_role} · 将发送给：{approverTarget}（
+            {model.approval_policy === 'all' ? '全部会签' : '任一人签批'}）
           </span>
           <button
             type="submit"

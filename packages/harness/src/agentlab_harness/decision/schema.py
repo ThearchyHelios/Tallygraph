@@ -262,6 +262,10 @@ class DecisionOutput(BaseModel):
     manifest_hash: str | None = None
     status: DecisionStatus
     autonomy_level: AutonomyLevel = "L2"
+    requested_autonomy: AutonomyLevel | None = None
+    max_autonomy: AutonomyLevel | None = None
+    autonomy_downgrade_reason: str | None = None
+    l3_guardrail_results: list[dict[str, Any]] = Field(default_factory=list)
     method_used: MethodUsed | None = None
     recommended_option_id: str | None = None
     baseline_option_id: str | None = None
@@ -275,6 +279,8 @@ class DecisionOutput(BaseModel):
     contention_warnings: list[ContentionWarning] = Field(default_factory=list)
     hitl_required: bool = True
     required_approver_role: str = ""
+    approver_groups: list[str] = Field(default_factory=list)
+    approval_policy: Literal["any", "all"] = "any"
     rollback_or_followup: str = ""
     as_of_timestamp: str = Field(default_factory=utc_iso)
     valid_until: str = Field(default_factory=utc_iso)

@@ -142,7 +142,8 @@ def builtin_manufacturing_models() -> list[DecisionModel]:
                 ],
             ),
             approver_role="供应链总监与财务经理审批",
-            default_autonomy="L3",
+            default_autonomy="L2",
+            max_autonomy="L2",
             freshness_ttl_seconds=3600,
             ttl_seconds=28800,
             golden_cases=[

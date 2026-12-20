@@ -246,3 +246,169 @@ async def test_platform_background_job_and_compat_shim_and_sdk() -> None:
             await asyncio.sleep(0.05)
         assert rb_cur["status"] == "succeeded"
         assert rb_cur["result"]["worksheet"]["worksheet_id"] == created_ws_id
+
+
+@pytest.mark.asyncio
+async def test_platform_wave1_autonomy_cap_group_approval_and_sod() -> None:
+    """Wave 1A & 1B 平台接口验收：L3 上限封顶、用户组定向派发（禁止 anyone）、发起人自批返回 403、单人模式兼容。"""
+    from sqlalchemy import select
+    from app.db.base import SessionLocal
+    from app.db.models import Task, TaskAssignment
+    from app.db.models_identity import Group, GroupMember
+    from tests.fakes import auth_env
+
+    # 1. 单人模式（mode=off）下：不派给 anyone，且 task.form 标注「单人模式，未做职责分离」，发起人仍可审批
+    await auth_env.reset()
+    try:
+        async with auth_env.client() as c_off:
+            eval_cap = await c_off.post(
+                "/api/decisions",
+                json={
+                    "method_id": "mfg-order-quote-gate",
+                    "decision_domain": "manufacturing.order_acceptance",
+                    "autonomy_level": "L3",
+                    "trigger_event": "单人模式 L3 封顶测试",
+                    "facts": {
+                        "order_qty": 500,
+                        "target_unit_price": 420,
+                        "unit_bom_cost": 300,
+                        "line_available_hours": 42,
+                        "hours_per_unit": 0.12,
+                        "material_safety_stock": 300,
+                    },
+                },
+            )
+            assert eval_cap.status_code == 200
+            cap_data = eval_cap.json()
+            assert cap_data["autonomy_level"] == "L2"
+            assert cap_data["hitl_required"] is True
+            assert cap_data["autonomy_downgrade_reason"]
+
+            sub_off = await c_off.post(
+                f"/api/decisions/{cap_data['decision_id']}/submit-approval",
+                json={"option_id": "OPT-2", "actor": "solo_user"},
+            )
+            assert sub_off.status_code == 200
+            tid_off = sub_off.json()["approval_task_id"]
+            async with SessionLocal() as db:
+                t_off = await db.get(Task, tid_off)
+                assigns_off = list(
+                    (await db.execute(select(TaskAssignment).where(TaskAssignment.task_id == tid_off))).scalars()
+                )
+            assert t_off is not None
+            assert t_off.form.get("sod_enforced") is False
+            assert "单人模式" in str(t_off.form.get("sod_note") or "")
+            assert assigns_off and all(a.principal_kind != "anyone" for a in assigns_off)
+
+            ok_off = await c_off.post(
+                f"/api/tasks/{tid_off}/respond",
+                json={"decision": "approve", "values": {"option_id": "OPT-2"}, "note": "单人模式放行"},
+            )
+            assert ok_off.status_code == 200
+
+        # 2. 登录模式（mode=local）：配置 approver_groups，仅组成员收件箱可见，发起人自批返回 403，组内他人签批成功
+        admin_c = await auth_env.turn_on_local(admin="root_admin")
+        try:
+            alice = await auth_env.make_user("alice_init", "builder")
+            bob = await auth_env.make_user("bob_approver", "user")
+            charlie = await auth_env.make_user("charlie_outside", "user")
+            async with SessionLocal() as db:
+                grp = Group(name="finance-reviewers", label="财务审批组")
+                db.add(grp)
+                await db.flush()
+                db.add(GroupMember(group_id=grp.id, user_id=alice.id))
+                db.add(GroupMember(group_id=grp.id, user_id=bob.id))
+                await db.commit()
+
+            # 创建带 approver_groups 的受管模型
+            m_payload = {
+                "model_id": "sod-group-test-model",
+                "version": "1.0.0",
+                "title": "分组审批测试模型",
+                "status": "published",
+                "compute": "formula",
+                "facts": [{"key": "rev", "label": "营收", "unit": "元", "default": 100000}],
+                "options": [
+                    {"option_id": "OPT-1", "summary": "执行扩展", "levers": {"lift": 0.2}},
+                    {"option_id": "OPT-2", "summary": "维持现状", "is_baseline": True, "levers": {"lift": 0.0}},
+                ],
+                "formulas": {"net_value_cny": "rev * lift"},
+                "ui_metrics": [{"key": "net_value_cny", "label": "净收益", "unit": "元", "format": "currency_cny"}],
+                "objectives": [{"name": "net_value_cny", "direction": "maximize", "weight": 1.0}],
+                "hard_constraints": ["net_value_cny >= 0"],
+                "approver_role": "财务审批组",
+                "approver_groups": ["finance-reviewers"],
+                "approval_policy": "any",
+                "default_autonomy": "L2",
+                "max_autonomy": "L2",
+                "golden_cases": [
+                    {"case_id": "g1", "facts": {"rev": 100000}, "expected_status": "RECOMMENDED", "expected_recommended": "OPT-1"}
+                ],
+            }
+            cr = await admin_c.post("/api/decision-models", json=m_payload)
+            assert cr.status_code in (200, 201), cr.text
+
+            alice_c = await auth_env.login("alice_init")
+            bob_c = await auth_env.login("bob_approver")
+            charlie_c = await auth_env.login("charlie_outside")
+            try:
+                ev = await alice_c.post(
+                    "/api/decisions",
+                    json={"method_id": "sod-group-test-model", "facts": {"rev": 200000}},
+                )
+                assert ev.status_code == 200, ev.text
+                dec_id = ev.json()["decision_id"]
+
+                sub = await alice_c.post(
+                    f"/api/decisions/{dec_id}/submit-approval",
+                    json={"option_id": "OPT-1"},
+                )
+                assert sub.status_code == 200, sub.text
+                tid = sub.json()["approval_task_id"]
+                assert tid
+
+                # 校验分配落库到组成员（绝无 anyone）
+                async with SessionLocal() as db:
+                    assigns = list(
+                        (await db.execute(select(TaskAssignment).where(TaskAssignment.task_id == tid))).scalars()
+                    )
+                assert assigns and all(a.principal_kind != "anyone" for a in assigns)
+                assigned_users = {a.principal for a in assigns if a.principal_kind == "user"}
+                assert assigned_users == {"alice_init", "bob_approver"}
+
+                # 非组成员 charlie 收件箱看不到该待办，强行审批也返回 403
+                ch_list = await charlie_c.get("/api/tasks?status=pending")
+                assert ch_list.status_code == 200
+                assert all(t["id"] != tid for t in ch_list.json().get("items", []))
+                ch_resp = await charlie_c.post(f"/api/tasks/{tid}/respond", json={"decision": "approve"})
+                assert ch_resp.status_code == 403
+
+                # 组成员 bob 收件箱可见
+                bob_list = await bob_c.get("/api/tasks?status=pending")
+                assert bob_list.status_code == 200
+                assert any(t["id"] == tid for t in bob_list.json().get("items", []))
+
+                # 发起人 alice 自己签批 -> 必须返回 403（职责分离）
+                self_resp = await alice_c.post(
+                    f"/api/tasks/{tid}/respond",
+                    json={"decision": "approve", "values": {"option_id": "OPT-1"}},
+                )
+                assert self_resp.status_code == 403
+                assert "不能审批自己发起的决策" in self_resp.text
+
+                # 组内另一成员 bob 签批 -> 成功
+                bob_resp = await bob_c.post(
+                    f"/api/tasks/{tid}/respond",
+                    json={"decision": "approve", "values": {"option_id": "OPT-1"}, "note": "财务复核同意"},
+                )
+                assert bob_resp.status_code == 200, bob_resp.text
+                assert bob_resp.json()["resolved"] is True
+            finally:
+                await alice_c.aclose()
+                await bob_c.aclose()
+                await charlie_c.aclose()
+                await admin_c.delete("/api/decision-models/sod-group-test-model")
+        finally:
+            await admin_c.aclose()
+    finally:
+        await auth_env.reset()

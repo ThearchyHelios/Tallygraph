@@ -44,12 +44,63 @@ from agentlab_harness.decision.schema import (
     parse_utc_iso,
     utc_iso,
 )
-from agentlab_harness.decision.constraints import score_and_rank_options
+from agentlab_harness.decision.constraints import evaluate_hard_constraints, score_and_rank_options
 from agentlab_harness.decision.semantics import infer_dimension, run_economic_sanity_audit, validate_formula_dimensions
 from agentlab_harness.decision.simulation import run_bounded_simulation
 
 DEFAULT_GOVERNED_MC_TRIALS = 2000
 MAX_GOVERNED_MC_TRIALS = 20000
+_AUTONOMY_RANK: dict[str, int] = {"L1": 1, "L2": 2, "L3": 3, "L4": 4}
+
+
+def _evaluate_l3_guardrails(
+    guardrails: list[str],
+    *,
+    facts: dict[str, Any],
+    policy: dict[str, Any],
+    assumptions: dict[str, Any],
+    rec_opt: DecisionOption | None,
+) -> tuple[bool, list[dict[str, Any]]]:
+    """校验 L3 护栏：护栏非空且全部满足才允许护栏内自动执行，否则必须降级为 L2 人工审批。"""
+    clean_guardrails = [str(g).strip() for g in (guardrails or []) if str(g).strip()]
+    if not clean_guardrails:
+        return False, [{"expression": "", "passed": False, "detail": "模型未配置 L3 自动执行护栏，禁止免批执行"}]
+
+    ctx: dict[str, Any] = {}
+    for k, v in (facts or {}).items():
+        if not str(k).startswith("_") and isinstance(v, (int, float, bool, str)):
+            ctx[str(k)] = v
+    for k, v in (policy or {}).items():
+        if isinstance(v, (int, float, bool, str)):
+            ctx[f"policy_{k}"] = v
+            ctx.setdefault(str(k), v)
+    for k, v in (assumptions or {}).items():
+        if isinstance(v, (int, float, bool, str)):
+            ctx.setdefault(str(k), v)
+    if rec_opt is not None:
+        for k, v in (rec_opt.action_params or {}).items():
+            if not str(k).startswith("_") and isinstance(v, (int, float, bool, str)):
+                ctx[str(k)] = v
+        for k, v in (rec_opt.projected_metrics or {}).items():
+            if isinstance(v, (int, float, bool, str)):
+                ctx[str(k)] = v
+
+    results: list[dict[str, Any]] = []
+    all_ok = True
+    for expr in clean_guardrails:
+        passed, violations, slacks = evaluate_hard_constraints([expr], ctx)
+        if not passed:
+            all_ok = False
+        slack_val = slacks.get(expr)
+        results.append(
+            {
+                "expression": expr,
+                "passed": bool(passed),
+                "slack": round(float(slack_val), 6) if slack_val is not None else None,
+                "detail": "满足护栏" if passed else (violations[0] if violations else f"未满足护栏 `{expr}`"),
+            }
+        )
+    return all_ok, results
 
 
 def run_preflight_checks(output: DecisionOutput) -> list[PreFlightCheckItem]:
@@ -98,8 +149,18 @@ def run_preflight_checks(output: DecisionOutput) -> list[PreFlightCheckItem]:
         m5 = "数据齐全且在已验证模型边界内"
     checks.append(PreFlightCheckItem(item=5, code="honest_refusal_or_needs_input", passed=p5, message=m5))
 
-    p6 = output.autonomy_level in ("L1", "L2", "L3", "L4") and (not output.hitl_required or bool(output.required_approver_role))
-    m6 = f"自动化等级 {output.autonomy_level}，人工审批={'必须' if output.hitl_required else '护栏内免批'}（{output.required_approver_role or '未指定'}）"
+    if output.autonomy_level in ("L3", "L4") and output.status == "RECOMMENDED":
+        has_guardrails = bool(output.l3_guardrail_results) and all(
+            bool(g.get("passed")) for g in output.l3_guardrail_results
+        )
+        p6 = has_guardrails and (not output.hitl_required or bool(output.required_approver_role))
+        if has_guardrails:
+            m6 = f"自动化等级 {output.autonomy_level}，{len(output.l3_guardrail_results)} 条护栏全部满足，可护栏内免批执行"
+        else:
+            m6 = f"自动化等级 {output.autonomy_level} 缺少已通过的 L3 护栏判定结果，禁止免批执行"
+    else:
+        p6 = output.autonomy_level in ("L1", "L2", "L3", "L4") and (not output.hitl_required or bool(output.required_approver_role))
+        m6 = f"自动化等级 {output.autonomy_level}，人工审批={'必须' if output.hitl_required else '护栏内免批'}（{output.required_approver_role or '未指定'}）"
     checks.append(PreFlightCheckItem(item=6, code="autonomy_and_approver_bound", passed=p6, message=m6))
 
     return checks
@@ -380,7 +441,15 @@ class GovernedDecisionEngine:
         # -- 预检索受管模型以便获取事实绑定、TTL 与默认口径 -----------------
         spec = await self._resolve_spec(method_id=req.method_id, decision_domain=req.decision_domain, ports=ports)
         eff_domain = req.decision_domain or (spec.decision_domain if spec else "")
-        eff_autonomy = req.autonomy_level or (spec.default_autonomy if spec else "L2")
+        requested_autonomy = req.autonomy_level
+        model_max_autonomy: Any = (spec.max_autonomy or spec.default_autonomy) if spec else "L2"
+        eff_autonomy = requested_autonomy or (spec.default_autonomy if spec else "L2")
+        autonomy_downgrade_reasons: list[str] = []
+        if _AUTONOMY_RANK.get(str(eff_autonomy), 2) > _AUTONOMY_RANK.get(str(model_max_autonomy), 2):
+            autonomy_downgrade_reasons.append(
+                f"请求 {eff_autonomy}，模型上限 {model_max_autonomy}，已按 {model_max_autonomy} 处理"
+            )
+            eff_autonomy = model_max_autonomy
         eff_ttl = int(req.ttl_seconds or (spec.ttl_seconds if spec else 14400))
         valid_until_iso = utc_iso(as_of_dt + timedelta(seconds=eff_ttl))
 
@@ -577,7 +646,10 @@ class GovernedDecisionEngine:
             self._emit("decision.evaluated", decision_id=decision_id, session_id=req.session_id, run_id=out.run_id, data={"status": out.status, "method_id": spec.method_id})
             return out
 
-        stage_trace.append(StageTraceItem(stage=3, name="Method & Eligibility", gate="Gate 3", status="passed", detail=f"命中 {spec.method_id}", elapsed_ms=int((time.monotonic() - t3) * 1000)))
+        stage3_detail = f"命中 {spec.method_id}"
+        if autonomy_downgrade_reasons:
+            stage3_detail += f"；{'；'.join(autonomy_downgrade_reasons)}"
+        stage_trace.append(StageTraceItem(stage=3, name="Method & Eligibility", gate="Gate 3", status="passed", detail=stage3_detail, elapsed_ms=int((time.monotonic() - t3) * 1000)))
 
         # -- Stage 4: Deterministic Solve, Model-Declared Simulation & Trade-Offs
         t4 = time.monotonic()
@@ -793,6 +865,28 @@ class GovernedDecisionEngine:
             if final_status == "RECOMMENDED"
             else "当前约束条件下不存在任何满足全部硬约束的可行解（可查看最小修复建议作为谈判参考）。"
         )
+        l3_guardrail_results: list[dict[str, Any]] = []
+        if eff_autonomy in ("L3", "L4") and final_status == "RECOMMENDED":
+            rec_opt_for_guardrail = next((o for o in final_options if o.option_id == recommended_id), None)
+            guardrails_ok, l3_guardrail_results = _evaluate_l3_guardrails(
+                spec.l3_guardrails,
+                facts=req.facts,
+                policy=merged_policy,
+                assumptions=merged_assumptions,
+                rec_opt=rec_opt_for_guardrail,
+            )
+            if not guardrails_ok:
+                failed_notes = [
+                    str(g.get("detail") or g.get("expression") or "未通过护栏")
+                    for g in l3_guardrail_results
+                    if not g.get("passed")
+                ]
+                autonomy_downgrade_reasons.append(
+                    f"L3 护栏未满足（{'；'.join(failed_notes)}），已降级为 L2 人工审批"
+                )
+                eff_autonomy = "L2"
+
+        downgrade_reason_str = "；".join(autonomy_downgrade_reasons) if autonomy_downgrade_reasons else None
         base_approver_role = str(raw_solved.get("required_approver_role") or spec.required_approver_role)
         merged_ui_schema = dict(spec.ui_schema)
         if isinstance(raw_solved.get("ui_schema"), dict):
@@ -805,6 +899,10 @@ class GovernedDecisionEngine:
             session_id=req.session_id,
             status=final_status,  # type: ignore[arg-type]
             autonomy_level=eff_autonomy,
+            requested_autonomy=requested_autonomy,
+            max_autonomy=model_max_autonomy,
+            autonomy_downgrade_reason=downgrade_reason_str,
+            l3_guardrail_results=l3_guardrail_results,
             method_used=MethodUsed(
                 method_id=spec.method_id,
                 version=spec.version,
@@ -827,6 +925,8 @@ class GovernedDecisionEngine:
                 if ontology_approver_roles
                 else base_approver_role
             ),
+            approver_groups=list(spec.approver_groups),
+            approval_policy="all" if spec.approval_policy == "all" else "any",
             rollback_or_followup=str(raw_solved.get("rollback_or_followup") or "执行后按期回填真实业务指标并追踪偏差。"),
             as_of_timestamp=as_of_iso,
             valid_until=valid_until_iso,
@@ -840,13 +940,16 @@ class GovernedDecisionEngine:
         )
         out.preflight_checks = run_preflight_checks(out)
         all_passed = all(c.passed for c in out.preflight_checks)
+        stage5_detail = "6/6 自检项全部通过" if all_passed else "部分自检项未通过"
+        if downgrade_reason_str:
+            stage5_detail += f"；{downgrade_reason_str}"
         stage_trace.append(
             StageTraceItem(
                 stage=5,
                 name="Risk & Pre-Flight Gate",
                 gate="Gate 5",
                 status="passed" if all_passed else "blocked",
-                detail="6/6 自检项全部通过" if all_passed else "部分自检项未通过",
+                detail=stage5_detail,
                 elapsed_ms=int((time.monotonic() - t5) * 1000),
             )
         )
@@ -931,6 +1034,7 @@ class GovernedDecisionEngine:
         override_reason_code: str | None = None,
         override_reason_note: str = "",
         comment: str = "",
+        enforce_sod: bool = False,
     ) -> dict[str, Any]:
         return await complete_approval(
             decision_id,
@@ -940,6 +1044,7 @@ class GovernedDecisionEngine:
             override_reason_code=override_reason_code,
             override_reason_note=override_reason_note,
             comment=comment,
+            enforce_sod=enforce_sod,
             ports=self._ports(),
         )
 
