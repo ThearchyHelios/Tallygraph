@@ -1,0 +1,620 @@
+"""决策内核 FastAPI 路由工厂（`build_router`，纯内核零 `app.*` 依赖）。
+
+无论挂载在 AgentLab 主平台（`/api`）还是外部独立服务（`create_harness_app`），
+均只需传入 `ports_factory: Callable[[], DecisionPorts]` 即可获得完整的 12 组决策接口：
+- 统一入口：`POST /decisions/intake`、`GET /decisions/context`
+- 路径 A 工作表：`/decisions/worksheets` CRUD + `/evaluate` + `/promote`
+- 受管模型库：`/decision-models` CRUD + `/publish`
+- 路径 B 受管决策：`/decisions` 评估/列表/详情 + `/submit-approval` + `/outcome`
+- 实验性扩展：仅在 `experimental=True`（或 `AGENTLAB_DECISION_EXPERIMENTAL=1`）时挂载。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from collections.abc import Callable
+from typing import Any
+
+from fastapi import APIRouter, HTTPException, Query
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
+
+from agentlab_harness.decision.constraints import ConstraintSyntaxError, validate_expression_ast
+from agentlab_harness.decision.engine import get_active_decision_engine
+from agentlab_harness.decision.experimental import is_experimental_enabled
+from agentlab_harness.decision.explore import create_worksheet, evaluate_worksheet, promote_worksheet_to_model
+from agentlab_harness.decision.governed import GovernedDecisionEngine
+from agentlab_harness.decision.intake import run_intake
+from agentlab_harness.decision.model import DecisionModel, OptionDef, Parameter, UiMetricSpec, Worksheet
+from agentlab_harness.decision.models.builtin import get_builtin_model, list_builtin_models
+from agentlab_harness.decision.ports import DecisionPorts
+from agentlab_harness.decision.schema import DecisionOutcomeRequest, DecisionRequest, utc_iso
+from agentlab_harness.decision.semantics import validate_formula_dimensions
+
+
+def _owner_from_principal(principal: Any) -> tuple[str | None, bool, bool]:
+    """从宿主注入的 principal 对象解析 `(owner_key, is_restricted, is_builder)`。"""
+    if principal is None:
+        return None, False, True
+    if isinstance(principal, str):
+        return principal, False, True
+    kind = str(getattr(principal, "kind", "") or "")
+    role = str(getattr(principal, "role", "") or "")
+    name = str(getattr(principal, "name", "") or getattr(principal, "username", "") or getattr(principal, "id", "") or "").strip()
+    is_restricted = kind == "key" or (role not in ("", "admin", "builder") and bool(name))
+    is_builder = role in ("", "admin", "builder") or kind == "key"
+    return (name or None), is_restricted, is_builder
+
+
+def _bump_patch_version(ver: str) -> str:
+    parts = [p for p in str(ver or "1.0.0").split(".")]
+    nums: list[int] = []
+    for p in parts[:3]:
+        digits = "".join(ch for ch in p if ch.isdigit())
+        nums.append(int(digits) if digits else 0)
+    while len(nums) < 3:
+        nums.append(0)
+    nums[2] += 1
+    return ".".join(str(x) for x in nums)
+
+
+def _validate_model_formulas(model: DecisionModel) -> None:
+    for mk, expr in (model.formulas or {}).items():
+        try:
+            validate_expression_ast(str(expr))
+        except ConstraintSyntaxError as exc:
+            raise HTTPException(status_code=422, detail=f"模型公式 `{mk}` 语法或安全性校验未通过：{exc}") from exc
+    for c in (model.hard_constraints or []):
+        try:
+            validate_expression_ast(str(c))
+        except ConstraintSyntaxError as exc:
+            raise HTTPException(status_code=422, detail=f"模型硬约束 `{c}` 校验未通过：{exc}") from exc
+    if model.formulas:
+        var_dims = {f.key: f.resolved_dimension() for f in model.facts}
+        dim_res = validate_formula_dimensions(model.formulas, var_dims, list(model.hard_constraints))
+        if not dim_res["ok"]:
+            msg = "；".join(i["message"] for i in dim_res["issues"] if i.get("severity") == "error")
+            raise HTTPException(status_code=422, detail=f"模型量纲校验未通过：{msg}")
+
+
+# ---------------------------------------------------------------------------
+# 请求体契约
+# ---------------------------------------------------------------------------
+
+
+class IntakeBody(BaseModel):
+    problem: str = ""
+    turn_id: str | None = None
+    use_llm: bool = True
+
+
+class CreateWorksheetBody(BaseModel):
+    problem: str = ""
+    turn_id: str | None = None
+    use_llm: bool = True
+
+
+class UpdateWorksheetBody(BaseModel):
+    problem: str | None = None
+    parameters: list[Parameter] | None = None
+    options: list[OptionDef] | None = None
+    formulas: dict[str, str] | None = None
+    outcome_key: str | None = None
+    ui_metrics: list[UiMetricSpec] | None = None
+
+
+class EvaluateWorksheetBody(BaseModel):
+    overrides: dict[str, float] = Field(default_factory=dict)
+
+
+class PromoteWorksheetBody(BaseModel):
+    model_id: str | None = None
+    title: str | None = None
+    industry: str = "企业自定义"
+    approver_role: str = "业务负责人审批"
+    fact_bindings: dict[str, str] = Field(default_factory=dict)
+    hard_constraints: list[str] = Field(default_factory=list)
+
+
+class SubmitApprovalBody(BaseModel):
+    option_id: str | None = None
+    actor: str = "operator"
+    override_reason_code: str | None = None
+    override_reason_note: str = ""
+    approvers: list[dict[str, Any]] = Field(default_factory=list)
+    approval_policy: dict[str, Any] | None = None
+
+
+class OutcomeBody(BaseModel):
+    actual_metrics: dict[str, float]
+    observed_at: str | None = None
+    notes: str = ""
+    actor: str = "operator"
+    drift_threshold: float = 0.10
+
+
+# ---------------------------------------------------------------------------
+# 路由工厂
+# ---------------------------------------------------------------------------
+
+
+def build_router(
+    ports_factory: Callable[[], DecisionPorts],
+    *,
+    experimental: bool | None = None,
+    engine_factory: Callable[[DecisionPorts], GovernedDecisionEngine] | None = None,
+) -> APIRouter:
+    """构建决策子系统核心路由（挂在 `/api` 或独立根路径下）。"""
+    router = APIRouter(tags=["decisions"])
+
+    def _is_exp() -> bool:
+        return bool(experimental) if experimental is not None else is_experimental_enabled()
+
+    def _get_engine(ports: DecisionPorts) -> GovernedDecisionEngine:
+        if engine_factory is not None:
+            return engine_factory(ports)
+        active = get_active_decision_engine()
+        return GovernedDecisionEngine(registry=active.registry, ports=ports, experimental=_is_exp())
+
+    # 1. 统一入口判断
+    @router.post("/decisions/intake")
+    async def api_decision_intake(body: IntakeBody) -> dict[str, Any]:
+        ports = ports_factory()
+        res = await run_intake(
+            problem=body.problem,
+            turn_id=body.turn_id,
+            ports=ports,
+            use_llm=body.use_llm,
+        )
+        return res.model_dump(mode="json")
+
+    @router.get("/decisions/context")
+    async def api_decision_context(turn_id: str | None = Query(default=None)) -> dict[str, Any]:
+        ports = ports_factory()
+        principal = ports.current_principal()
+        metrics = [m.model_dump(mode="json") for m in await ports.catalog.list_metrics(principal=principal)]
+        entities = [e.model_dump(mode="json") for e in await ports.catalog.list_entities(principal=principal)]
+        turn_ctx = None
+        if turn_id:
+            try:
+                t = await ports.fact_source.describe_turn(turn_id, principal=principal)
+                turn_ctx = t.model_dump(mode="json") if t is not None else None
+            except Exception:  # noqa: BLE001
+                turn_ctx = None
+        return {
+            "metrics": metrics,
+            "entities": entities,
+            "turn_context": turn_ctx,
+            "experimental_enabled": _is_exp(),
+        }
+
+    # 2. 路径 A：假设推演工作表
+    @router.post("/decisions/worksheets")
+    async def api_create_worksheet(body: CreateWorksheetBody) -> dict[str, Any]:
+        ports = ports_factory()
+        owner, _, _ = _owner_from_principal(ports.current_principal())
+        ws = await create_worksheet(
+            problem=body.problem,
+            turn_id=body.turn_id,
+            ports=ports,
+            owner_key=owner,
+            use_llm=body.use_llm,
+            persist=True,
+        )
+        evaluation = evaluate_worksheet(ws)
+        return {
+            "worksheet": ws.model_dump(mode="json"),
+            "evaluation": evaluation.model_dump(mode="json"),
+        }
+
+    @router.get("/decisions/worksheets")
+    async def api_list_worksheets(limit: int = Query(default=30, ge=1, le=200)) -> dict[str, Any]:
+        ports = ports_factory()
+        owner, is_restr, _ = _owner_from_principal(ports.current_principal())
+        rows = await ports.repository.list_worksheets(owner_key=owner if is_restr else None, limit=limit)
+        return {"worksheets": rows, "count": len(rows)}
+
+    @router.get("/decisions/worksheets/{worksheet_id}")
+    async def api_get_worksheet(worksheet_id: str) -> dict[str, Any]:
+        ports = ports_factory()
+        owner, is_restr, _ = _owner_from_principal(ports.current_principal())
+        raw = await ports.repository.get_worksheet(worksheet_id)
+        if raw is None:
+            raise HTTPException(status_code=404, detail=f"未找到假设推演工作表 `{worksheet_id}`")
+        if is_restr and raw.get("owner_key") not in (None, "", owner):
+            raise HTTPException(status_code=403, detail="无权查看该假设推演工作表")
+        ws = Worksheet.model_validate(raw)
+        evaluation = evaluate_worksheet(ws)
+        return {
+            "worksheet": ws.model_dump(mode="json"),
+            "evaluation": evaluation.model_dump(mode="json"),
+        }
+
+    @router.put("/decisions/worksheets/{worksheet_id}")
+    async def api_update_worksheet(worksheet_id: str, body: UpdateWorksheetBody) -> dict[str, Any]:
+        ports = ports_factory()
+        owner, is_restr, _ = _owner_from_principal(ports.current_principal())
+        raw = await ports.repository.get_worksheet(worksheet_id)
+        if raw is None:
+            raise HTTPException(status_code=404, detail=f"未找到假设推演工作表 `{worksheet_id}`")
+        if is_restr and raw.get("owner_key") not in (None, "", owner):
+            raise HTTPException(status_code=403, detail="无权修改该假设推演工作表")
+        ws = Worksheet.model_validate(raw)
+        updates: dict[str, Any] = {"updated_at": utc_iso()}
+        if body.problem is not None:
+            updates["problem"] = body.problem.strip()
+        if body.parameters is not None:
+            # 防止前端篡改实测来源，用户手工编辑过的原实测值若数值改变则自动标记为用户填写假设
+            orig_by_k = {p.key: p for p in ws.parameters}
+            cleaned_params: list[Parameter] = []
+            for p in body.parameters:
+                orig = orig_by_k.get(p.key)
+                if orig and orig.provenance == "measured" and abs(orig.value - p.value) > 1e-9:
+                    cleaned_params.append(p.model_copy(update={"provenance": "assumption", "source": "用户填写"}))
+                elif not orig and p.provenance == "measured":
+                    cleaned_params.append(p.model_copy(update={"provenance": "assumption", "source": "用户填写"}))
+                else:
+                    cleaned_params.append(p)
+            updates["parameters"] = cleaned_params
+        if body.options is not None:
+            updates["options"] = body.options
+        if body.formulas is not None:
+            for mk, expr in body.formulas.items():
+                try:
+                    validate_expression_ast(expr)
+                except ConstraintSyntaxError as exc:
+                    raise HTTPException(status_code=422, detail=f"公式 `{mk}` 校验失败：{exc}") from exc
+            updates["formulas"] = body.formulas
+        if body.outcome_key is not None:
+            updates["outcome_key"] = body.outcome_key
+        if body.ui_metrics is not None:
+            updates["ui_metrics"] = body.ui_metrics
+        ws = ws.model_copy(update=updates)
+        await ports.repository.save_worksheet(ws.model_dump(mode="json"))
+        evaluation = evaluate_worksheet(ws)
+        return {
+            "worksheet": ws.model_dump(mode="json"),
+            "evaluation": evaluation.model_dump(mode="json"),
+        }
+
+    @router.post("/decisions/worksheets/{worksheet_id}/evaluate")
+    async def api_evaluate_worksheet(worksheet_id: str, body: EvaluateWorksheetBody) -> dict[str, Any]:
+        ports = ports_factory()
+        owner, is_restr, _ = _owner_from_principal(ports.current_principal())
+        raw = await ports.repository.get_worksheet(worksheet_id)
+        if raw is None:
+            raise HTTPException(status_code=404, detail=f"未找到假设推演工作表 `{worksheet_id}`")
+        if is_restr and raw.get("owner_key") not in (None, "", owner):
+            raise HTTPException(status_code=403, detail="无权访问该工作表")
+        ws = Worksheet.model_validate(raw)
+        try:
+            evaluation = evaluate_worksheet(ws, overrides=body.overrides)
+        except ConstraintSyntaxError as exc:
+            raise HTTPException(status_code=422, detail=f"公式校验失败：{exc}") from exc
+        return evaluation.model_dump(mode="json")
+
+    @router.post("/decisions/worksheets/{worksheet_id}/promote")
+    async def api_promote_worksheet(worksheet_id: str, body: PromoteWorksheetBody) -> dict[str, Any]:
+        ports = ports_factory()
+        owner, is_restr, is_builder = _owner_from_principal(ports.current_principal())
+        if not is_builder:
+            raise HTTPException(status_code=403, detail="仅构建者或管理员可将推演工作表升级为受管决策模型")
+        raw = await ports.repository.get_worksheet(worksheet_id)
+        if raw is None:
+            raise HTTPException(status_code=404, detail=f"未找到假设推演工作表 `{worksheet_id}`")
+        if is_restr and raw.get("owner_key") not in (None, "", owner):
+            raise HTTPException(status_code=403, detail="无权升级该工作表")
+        ws = Worksheet.model_validate(raw)
+        model = promote_worksheet_to_model(
+            ws,
+            model_id=body.model_id,
+            title=body.title,
+            industry=body.industry,
+            approver_role=body.approver_role,
+            fact_bindings=body.fact_bindings,
+            hard_constraints=body.hard_constraints,
+            actor=owner,
+        )
+        _validate_model_formulas(model)
+        saved_model = await ports.repository.save_model(model.model_dump(mode="json"))
+        ws = ws.model_copy(update={"promoted_model_id": model.model_id, "updated_at": utc_iso()})
+        await ports.repository.save_worksheet(ws.model_dump(mode="json"))
+        return {"model": saved_model, "worksheet": ws.model_dump(mode="json")}
+
+    # 3. 受管决策模型库（统一 DecisionModel）
+    @router.get("/decision-models")
+    async def api_list_decision_models(
+        status: str | None = Query(default=None),
+        industry: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        ports = ports_factory()
+        by_key: dict[str, dict[str, Any]] = {}
+        for bm in list_builtin_models():
+            by_key[bm.versioned_id] = bm.model_dump(mode="json")
+        stored = await ports.repository.list_models(status=status)
+        for sm in stored:
+            if isinstance(sm, dict) and sm.get("model_id"):
+                k = f"{sm['model_id']}@{sm.get('version', '1.0.0')}"
+                by_key[k] = sm
+        items = list(by_key.values())
+        if status:
+            items = [m for m in items if m.get("status") == status]
+        if industry:
+            needle = industry.strip().lower()
+            items = [m for m in items if needle in str(m.get("industry") or "").lower()]
+        items.sort(key=lambda m: (0 if m.get("source") != "builtin" else 1, str(m.get("industry") or ""), str(m.get("model_id") or "")))
+        return {"models": items, "count": len(items)}
+
+    @router.post("/decision-models", status_code=201)
+    async def api_create_decision_model(model: DecisionModel) -> dict[str, Any]:
+        ports = ports_factory()
+        owner, _, is_builder = _owner_from_principal(ports.current_principal())
+        if not is_builder:
+            raise HTTPException(status_code=403, detail="仅构建者或管理员可创建受管决策模型")
+        clean_id = re.sub(r"[^a-z0-9_-]", "-", model.model_id.lower()).strip("-")
+        if not clean_id:
+            raise HTTPException(status_code=422, detail="model_id 须由小写字母、数字、下划线或连字符组成")
+        if get_builtin_model(clean_id) is not None:
+            raise HTTPException(status_code=409, detail=f"model_id `{clean_id}` 与内置模型重名，请更换标识")
+        model = model.model_copy(
+            update={
+                "model_id": clean_id,
+                "source": "promoted" if model.source == "promoted" else "custom",
+                "created_by": owner or model.created_by,
+                "updated_at": utc_iso(),
+            }
+        )
+        _validate_model_formulas(model)
+        saved = await ports.repository.save_model(model.model_dump(mode="json"))
+        return {"model": saved}
+
+    @router.get("/decision-models/{model_id}")
+    async def api_get_decision_model(model_id: str, version: str | None = Query(default=None)) -> dict[str, Any]:
+        ports = ports_factory()
+        raw = await ports.repository.get_model(model_id, version=version)
+        if raw is not None:
+            return {"model": raw}
+        bm = get_builtin_model(model_id)
+        if bm is not None:
+            return {"model": bm.model_dump(mode="json")}
+        raise HTTPException(status_code=404, detail=f"未找到受管决策模型 `{model_id}`")
+
+    @router.put("/decision-models/{model_id}")
+    async def api_update_decision_model(model_id: str, model: DecisionModel) -> dict[str, Any]:
+        ports = ports_factory()
+        _, _, is_builder = _owner_from_principal(ports.current_principal())
+        if not is_builder:
+            raise HTTPException(status_code=403, detail="仅构建者或管理员可修改受管决策模型")
+        if get_builtin_model(model_id) is not None and (await ports.repository.get_model(model_id)) is None:
+            raise HTTPException(status_code=400, detail="内置标准模型为只读模板，请另存为自定义模型后编辑")
+        updated = model.model_copy(update={"model_id": model_id, "source": "custom" if model.source == "builtin" else model.source, "updated_at": utc_iso()})
+        _validate_model_formulas(updated)
+        saved = await ports.repository.save_model(updated.model_dump(mode="json"))
+        return {"model": saved}
+
+    @router.put("/decision-models/{model_id}/publish")
+    async def api_publish_decision_model(model_id: str) -> dict[str, Any]:
+        ports = ports_factory()
+        _, _, is_builder = _owner_from_principal(ports.current_principal())
+        if not is_builder:
+            raise HTTPException(status_code=403, detail="仅构建者或管理员可发布受管决策模型")
+        raw = await ports.repository.get_model(model_id)
+        if raw is None:
+            bm = get_builtin_model(model_id)
+            if bm is not None:
+                return {"model": bm.model_dump(mode="json"), "golden_verification": await _get_engine(ports).verify_golden_cases(bm)}
+            raise HTTPException(status_code=404, detail=f"未找到受管决策模型 `{model_id}`")
+        model = DecisionModel.model_validate(raw)
+        _validate_model_formulas(model)
+        engine = _get_engine(ports)
+        golden_results = await engine.verify_golden_cases(model)
+        failed = [g for g in golden_results if not g.get("passed")]
+        if failed:
+            raise HTTPException(
+                status_code=422,
+                detail={"message": "模型黄金样例校验未通过，禁止发布", "golden_verification": golden_results},
+            )
+        new_ver = _bump_patch_version(model.version) if model.status == "published" else model.version
+        published = model.model_copy(update={"status": "published", "version": new_ver, "updated_at": utc_iso()})
+        saved = await ports.repository.save_model(published.model_dump(mode="json"))
+        return {"model": saved, "golden_verification": golden_results}
+
+    @router.delete("/decision-models/{model_id}")
+    async def api_delete_decision_model(model_id: str) -> dict[str, Any]:
+        ports = ports_factory()
+        _, _, is_builder = _owner_from_principal(ports.current_principal())
+        if not is_builder:
+            raise HTTPException(status_code=403, detail="仅构建者或管理员可删除受管决策模型")
+        if get_builtin_model(model_id) is not None and (await ports.repository.get_model(model_id)) is None:
+            raise HTTPException(status_code=400, detail="内置标准模型不可删除")
+        ok = await ports.repository.delete_model(model_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail=f"未找到受管决策模型 `{model_id}`")
+        return {"deleted": True, "model_id": model_id}
+
+    # 4. 路径 B：受管决策评估、记录、审批提交与结果回填
+    @router.post("/decisions")
+    async def api_evaluate_decision(
+        body: DecisionRequest,
+        background: bool = Query(default=False),
+    ) -> Any:
+        ports = ports_factory()
+        owner, _, _ = _owner_from_principal(ports.current_principal())
+        engine = _get_engine(ports)
+        if not background:
+            out = await engine.evaluate(body, owner=owner)
+            return out.model_dump(mode="json")
+
+        dedupe_raw = json.dumps(body.model_dump(mode="json"), sort_keys=True, ensure_ascii=False, default=str)
+        dedupe_key = f"decision_eval:{hashlib.sha256(dedupe_raw.encode('utf-8')).hexdigest()[:16]}"
+
+        async def _worker(ctx: Any) -> dict[str, Any]:
+            if hasattr(ctx, "progress"):
+                try:
+                    ctx.progress("正在执行受管决策确定性评估…", progress_pct=25)
+                except TypeError:
+                    ctx.progress(25, "正在执行受管决策确定性评估…")
+            out = await engine.evaluate(body, owner=owner)
+            dumped = out.model_dump(mode="json")
+            if hasattr(ctx, "progress"):
+                try:
+                    ctx.progress("受管决策评估已完成", progress_pct=100)
+                except TypeError:
+                    ctx.progress(100, "受管决策评估已完成")
+            return dumped
+
+        job = await ports.jobs.submit(
+            "decision_evaluate",
+            _worker,
+            dedupe_key=dedupe_key,
+            owner=owner or "local",
+            title=f"受管决策评估 · {body.method_id or body.decision_domain or '决策'}",
+            meta={"model_id": body.method_id, "decision_domain": body.decision_domain},
+        )
+        return JSONResponse(status_code=202, content=job)
+
+    @router.get("/decisions")
+    async def api_list_decisions(
+        status: str | None = Query(default=None),
+        model_id: str | None = Query(default=None),
+        decision_domain: str | None = Query(default=None),
+        limit: int = Query(default=40, ge=1, le=200),
+    ) -> dict[str, Any]:
+        ports = ports_factory()
+        owner, is_restr, _ = _owner_from_principal(ports.current_principal())
+        rows = await ports.repository.list_records(
+            owner_key=owner if is_restr else None,
+            status=status,
+            model_id=model_id,
+            decision_domain=decision_domain,
+            limit=limit,
+        )
+        return {"decisions": rows, "count": len(rows)}
+
+    @router.get("/decisions/{decision_id}")
+    async def api_get_decision(decision_id: str) -> dict[str, Any]:
+        ports = ports_factory()
+        owner, is_restr, _ = _owner_from_principal(ports.current_principal())
+        rec = await ports.repository.get_record(decision_id)
+        if rec is None:
+            raise HTTPException(status_code=404, detail=f"未找到决策记录 `{decision_id}`")
+        if is_restr and rec.get("owner_key") not in (None, "", owner) and rec.get("owner") not in (None, "", owner):
+            raise HTTPException(status_code=403, detail="无权查看该决策记录")
+        return rec
+
+    @router.post("/decisions/{decision_id}/submit-approval")
+    async def api_submit_decision_approval(decision_id: str, body: SubmitApprovalBody) -> dict[str, Any]:
+        ports = ports_factory()
+        owner, is_restr, _ = _owner_from_principal(ports.current_principal())
+        rec = await ports.repository.get_record(decision_id)
+        if rec is None:
+            raise HTTPException(status_code=404, detail=f"未找到决策记录 `{decision_id}`")
+        if is_restr and rec.get("owner_key") not in (None, "", owner) and rec.get("owner") not in (None, "", owner):
+            raise HTTPException(status_code=403, detail="无权提交该决策审批")
+        engine = _get_engine(ports)
+        try:
+            return await engine.submit_approval(
+                decision_id,
+                option_id=body.option_id,
+                actor=owner or body.actor,
+                override_reason_code=body.override_reason_code,
+                override_reason_note=body.override_reason_note,
+                approvers=body.approvers,
+                approval_policy=body.approval_policy,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/decisions/{decision_id}/outcome")
+    async def api_record_decision_outcome(decision_id: str, body: OutcomeBody) -> dict[str, Any]:
+        ports = ports_factory()
+        owner, is_restr, _ = _owner_from_principal(ports.current_principal())
+        rec = await ports.repository.get_record(decision_id)
+        if rec is None:
+            raise HTTPException(status_code=404, detail=f"未找到决策记录 `{decision_id}`")
+        if is_restr and rec.get("owner_key") not in (None, "", owner) and rec.get("owner") not in (None, "", owner):
+            raise HTTPException(status_code=403, detail="无权回填该决策结果")
+        engine = _get_engine(ports)
+        updated, drift = await engine.record_outcome(
+            decision_id,
+            DecisionOutcomeRequest(
+                actual_metrics=body.actual_metrics,
+                observed_at=body.observed_at,
+                notes=body.notes,
+                actor=owner or body.actor,
+            ),
+            drift_threshold=body.drift_threshold,
+        )
+        return {"decision": updated, "drift_report": drift.model_dump(mode="json")}
+
+    # 5. Experimental 扩展路由（仅在 experimental=True 或环境变量开启时挂载）
+    if _is_exp():
+        from agentlab_harness.decision.experimental.replay import generate_calibration_proposals, run_policy_replay
+        from agentlab_harness.decision.schema import (
+            DecisionExecutionRequest,
+            DecisionRollbackRequest,
+            PolicyReplayRequest,
+        )
+
+        @router.get("/decisions/experimental/reservations")
+        async def api_exp_reservations() -> dict[str, Any]:
+            ports = ports_factory()
+            eng = _get_engine(ports)
+            items = eng.contention.list_reservations()
+            return {"reservations": items, "count": len(items)}
+
+        @router.get("/decisions/experimental/triggers")
+        async def api_exp_triggers() -> dict[str, Any]:
+            ports = ports_factory()
+            eng = _get_engine(ports)
+            items = eng.triggers.list_triggers()
+            return {"triggers": items, "count": len(items)}
+
+        @router.post("/decisions/experimental/replay")
+        async def api_exp_replay(body: PolicyReplayRequest) -> dict[str, Any]:
+            ports = ports_factory()
+            owner, is_restr, _ = _owner_from_principal(ports.current_principal())
+            eng = _get_engine(ports)
+            rows = await ports.repository.list_records(
+                owner_key=owner if is_restr else None,
+                method_id=body.method_id,
+                decision_domain=body.decision_domain,
+                limit=body.limit,
+            )
+            rep = await run_policy_replay(
+                rows,
+                body,
+                lambda req: eng.evaluate(req, persist=False, seal=False, ignore_active_policy=True),
+            )
+            return rep.model_dump(mode="json")
+
+        @router.get("/decisions/experimental/calibration")
+        async def api_exp_calibration(method_id: str | None = Query(default=None)) -> dict[str, Any]:
+            ports = ports_factory()
+            owner, is_restr, _ = _owner_from_principal(ports.current_principal())
+            rows = await ports.repository.list_records(
+                owner_key=owner if is_restr else None,
+                method_id=method_id,
+                limit=200,
+            )
+            return generate_calibration_proposals(rows)
+
+        @router.post("/decisions/experimental/{decision_id}/execute")
+        async def api_exp_execute(decision_id: str, body: DecisionExecutionRequest) -> dict[str, Any]:
+            ports = ports_factory()
+            eng = _get_engine(ports)
+            res = await eng.execute_experimental_writeback(decision_id, body)
+            return res.model_dump(mode="json")
+
+        @router.post("/decisions/experimental/{decision_id}/rollback")
+        async def api_exp_rollback(decision_id: str, body: DecisionRollbackRequest) -> dict[str, Any]:
+            ports = ports_factory()
+            eng = _get_engine(ports)
+            res = await eng.rollback_experimental_writeback(decision_id, body)
+            return res.model_dump(mode="json")
+
+    return router
+
+
+__all__ = ["build_router"]

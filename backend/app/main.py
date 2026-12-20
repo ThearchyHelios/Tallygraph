@@ -42,6 +42,7 @@ from app.notify import im_bot as im_bot_api
 from app.api.coded import CodedHTTPException, coded_handler
 from app.api.deps import (
     chat_scope,
+    decision_scope,
     evidence_scope,
     harness_scope,
     private_run_scope,
@@ -189,12 +190,6 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         await eval_snapshots.manager.shutdown()
         await run_manager.shutdown()
         try:
-            from agentlab_harness.decision import decision_engine as _hdec_stop
-
-            await _hdec_stop.jobs.shutdown(timeout_s=3.0)
-        except Exception:  # noqa: BLE001
-            pass
-        try:
             from app.core.bg_jobs import platform_jobs as _pjobs_stop
 
             await _pjobs_stop.shutdown(timeout_s=3.0)
@@ -315,14 +310,6 @@ def _register_reapers() -> None:
     async def documents(live: Any) -> int:
         return await _reap_documents(live)
 
-    async def decision_jobs(live: Any) -> int:
-        try:
-            from agentlab_harness.decision import decision_engine as _hdec_reap
-
-            return _hdec_reap.jobs.reap_interrupted(live=live)
-        except Exception:  # noqa: BLE001
-            return 0
-
     async def platform_bg_jobs(live: Any) -> int:
         try:
             from app.core.bg_jobs import platform_jobs as _pjobs_reap
@@ -334,7 +321,6 @@ def _register_reapers() -> None:
     for name, fn in (
         ("运行", run_manager.reap),
         ("处理中的文档", documents),
-        ("企业决策后台作业", decision_jobs),
         ("全平台后台作业", platform_bg_jobs),
         ("口径起草任务", lambda live: draft_jobs.startup(live=live)),
         ("口径增量导入", lambda live: import_jobs.startup(live=live)),
@@ -533,6 +519,15 @@ for router, guard in (
     (harness_api.openai_router, [protocol_scope]),
 ):
     app.include_router(router, dependencies=guard)
+
+from agentlab_harness.decision.api import build_router as _build_decision_router  # noqa: E402
+from app.decision import build_platform_ports as _build_platform_decision_ports  # noqa: E402
+
+app.include_router(
+    _build_decision_router(_build_platform_decision_ports),
+    prefix="/api",
+    dependencies=[decision_scope],
+)
 
 
 app.add_exception_handler(CodedHTTPException, coded_handler)

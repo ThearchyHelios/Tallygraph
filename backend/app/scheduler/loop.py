@@ -148,11 +148,21 @@ async def _decision_outcome_tick(now: datetime | None = None) -> list[str]:
     try:
         from agentlab_harness.decision import get_active_decision_engine
         from agentlab_harness.decision.grounding import fact_grounding_resolver
-        from agentlab_harness.decision.schema import DecisionOutcomeRequest
+        from agentlab_harness.decision.schema import DecisionOutcomeRequest, parse_utc_iso, utc_iso
     except Exception:  # noqa: BLE001
         return []
     engine = get_active_decision_engine()
-    due_rows = engine.logs.list_due_for_outcome(now)
+    ref_now = now or datetime.now(timezone.utc)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=timezone.utc)
+    all_rows = await engine.list_records(limit=200)
+    due_rows: list[dict[str, Any]] = []
+    for r in all_rows:
+        if r.get("outcome") is not None or r.get("outcome_harvest_notified_at"):
+            continue
+        due_dt = parse_utc_iso(r.get("outcome_due_at"))
+        if due_dt is not None and due_dt <= ref_now:
+            due_rows.append(r)
     notified: list[str] = []
     for rec in due_rows:
         did = str(rec.get("decision_id") or "")
@@ -223,7 +233,7 @@ async def _decision_outcome_tick(now: datetime | None = None) -> list[str]:
                         if isinstance(v, (int, float)) and not isinstance(v, bool)
                     }
                     if numeric_actuals:
-                        rep = await engine.record_outcome(
+                        _, rep = await engine.record_outcome(
                             did,
                             DecisionOutcomeRequest(
                                 actual_metrics=numeric_actuals,
@@ -246,13 +256,14 @@ async def _decision_outcome_tick(now: datetime | None = None) -> list[str]:
                 session_id=(rec.get("output") or {}).get("session_id"),
                 data={
                     "decision_id": did,
-                    "method_id": rec.get("method_id"),
+                    "method_id": rec.get("method_id") or rec.get("model_id"),
                     "decision_domain": rec.get("decision_domain"),
-                    "selected_option_id": rec.get("selected_option_id") or (rec.get("execution") or {}).get("option_id"),
+                    "selected_option_id": rec.get("chosen_option_id") or (rec.get("execution") or {}).get("option_id"),
                     "outcome_due_at": rec.get("outcome_due_at"),
                 },
             )
-        engine.logs.mark_outcome_harvest_notified(did)
+        rec["outcome_harvest_notified_at"] = utc_iso()
+        await engine._ports().repository.save_record(rec)
         notified.append(did)
     return notified
 

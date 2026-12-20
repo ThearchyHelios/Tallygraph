@@ -42,12 +42,9 @@ from agentlab_harness.config import (
     sync_workspace_to_db,
 )
 from agentlab_harness.decision import (
-    DecisionExecutionRequest,
-    DecisionOutcomeRequest,
     DecisionRequest,
-    DecisionTriggerSpec,
-    PolicyReplayRequest,
     get_active_decision_engine,
+    run_intake,
 )
 from agentlab_harness.diagnostics import (
     diagnose_response,
@@ -425,8 +422,9 @@ async def get_harness_status() -> dict[str, Any]:
     pending_perms = _perms().list_pending()
     if allowed_sids is not None:
         pending_perms = [p for p in pending_perms if str(p.get("session_id") or "") in allowed_sids]
-    reservations = _decisions().contention.list_reservations(active_only=True, owner=owner if is_restr else None)
-    active_djobs = _decisions().jobs.active_count(owner=owner if is_restr else None)
+    dec = _decisions()
+    reservations = dec.contention.list_reservations(active_only=True, owner=owner if is_restr else None) if dec.experimental_enabled else []
+    active_djobs = 0
     return {
         "version": __version__,
         "workspace_root": str(ws_root),
@@ -1767,22 +1765,17 @@ async def api_diagnose_draft(body: DraftDiagnosticBody) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Enterprise Decision Intelligence Endpoints (`/api/harness/decision*`)
+# Enterprise Decision Intelligence Compat Shims (1-version compatibility only)
+# 新接口统一由 `agentlab_harness.decision.api.build_router` 挂载于 `/api/decisions*` 与 `/api/decision-models*`
 # ---------------------------------------------------------------------------
 
 
-@router.get("/decision-methods")
-async def api_list_decision_methods(domain: str | None = Query(default=None)) -> dict[str, Any]:
-    methods = _decisions().registry.list_methods(domain=domain)
-    return {"count": len(methods), "methods": methods}
-
-
 @router.post("/decisions")
-async def api_evaluate_decision(body: EvaluateDecisionBody) -> Response:
+async def api_compat_evaluate_decision(body: EvaluateDecisionBody) -> Response:
+    """兼容转发（保留一个版本）：供外部 A2A / MCP / 旧客户端调用受管决策评估。"""
     owner, is_restr, _ = _current_owner()
     dec = _decisions()
     req_data = body.model_dump(exclude={"stream"})
-    # 强制采用服务端墙钟作为决策评估截点，禁止客户端伪造远期 as_of_timestamp 绕过 TTL
     req_data["as_of_timestamp"] = None
     if owner and (is_restr or not req_data.get("actor")):
         req_data["actor"] = owner
@@ -1792,823 +1785,26 @@ async def api_evaluate_decision(body: EvaluateDecisionBody) -> Response:
         except KeyError:
             req_data["session_id"] = None
     req = DecisionRequest.model_validate(req_data)
-
-    if not body.stream:
-        out = await dec.evaluate(req, persist=True, seal=True, owner=owner)
-        _note_key_run(out.run_id)
-        return JSONResponse(out.model_dump())
-
-    # SSE 流式推送决策 7 阶段 Gate 进度与最终结果
-    stream_sid = req.session_id or f"decision_stream_{uuid.uuid4().hex[:10]}"
-    req.session_id = stream_sid
-    bus = dec.bus
-    last_hist = bus.history(stream_sid)
-    start_seq = last_hist[-1].seq if last_hist else 0
-
-    async def _decision_sse() -> AsyncIterator[str]:
-        cursor = start_seq
-        task = asyncio.create_task(dec.evaluate(req, persist=True, seal=True, owner=owner))
-        # 后台解耦执行：页面刷新或 SSE 断连不再 cancel 正在进行的评估与封存任务
-        _track_detached_task(task)
-        try:
-            with bus.open_subscription(stream_sid, after_seq=cursor, replay=True) as (backlog, queue):
-                for item in backlog:
-                    if item.seq > cursor:
-                        cursor = item.seq
-                        yield f"event: {item.type}\ndata: {json.dumps(item.to_dict(), ensure_ascii=False)}\n\n"
-                while True:
-                    if task.done():
-                        for ev in bus.history(stream_sid, after_seq=cursor):
-                            cursor = max(cursor, ev.seq)
-                            yield f"event: {ev.type}\ndata: {json.dumps(ev.to_dict(), ensure_ascii=False)}\n\n"
-                        if not task.cancelled():
-                            if exc := task.exception():
-                                yield f"event: decision.failed\ndata: {json.dumps({'error': str(exc)}, ensure_ascii=False)}\n\n"
-                            else:
-                                result = task.result()
-                                yield f"event: decision.result\ndata: {json.dumps(result.model_dump(), ensure_ascii=False)}\n\n"
-                        break
-                    try:
-                        ev = await asyncio.wait_for(queue.get(), timeout=0.15)
-                        if ev.seq <= cursor:
-                            continue
-                        cursor = ev.seq
-                        yield f"event: {ev.type}\ndata: {json.dumps(ev.to_dict(), ensure_ascii=False)}\n\n"
-                    except asyncio.TimeoutError:
-                        continue
-        except (asyncio.CancelledError, GeneratorExit):
-            return
-
-    return StreamingResponse(
-        _decision_sse(),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-    )
-
-
-class GroundFactsBody(BaseModel):
-    context_refs: list[str] = Field(default_factory=list)
-    fact_bindings: dict[str, str] = Field(default_factory=dict)
-
-
-class DecisionDraftBody(BaseModel):
-    mode: str = "problem"  # problem | data | turn
-    problem: str = ""
-    datasource: str | None = None
-    table: str | None = None
-    metric_keys: list[str] = Field(default_factory=list)
-    entity_keys: list[str] = Field(default_factory=list)
-    turn_id: str | None = None
-    mc_trials: int = Field(default=100_000, ge=100, le=500_000)
-    use_llm: bool = True
-    blueprint_id: str | None = None
-    force_draft: bool = False
-
-
-class CreateDecisionBlueprintBody(BaseModel):
-    name: str
-    key: str = ""
-    industry: str = "企业自定义"
-    description: str = ""
-    decision_domain: str = "general.scenario_decision"
-    method_id: str = "universal-scenario-decision@1.0.0"
-    approver_role: str = "业务负责人与财务分析联合审批"
-    default_autonomy: str = "L2"
-    bound_metrics: list[str] = Field(default_factory=list)
-    bound_entities: list[str] = Field(default_factory=list)
-    fact_definitions: list[dict[str, Any]] = Field(default_factory=list)
-    policy_definitions: list[dict[str, Any]] = Field(default_factory=list)
-    options_spec: list[dict[str, Any]] = Field(default_factory=list)
-    metric_formulas: dict[str, str] = Field(default_factory=dict)
-    ui_metrics_spec: list[dict[str, Any]] = Field(default_factory=list)
-    objectives: list[dict[str, Any]] = Field(default_factory=list)
-    hard_constraints: list[str] = Field(default_factory=list)
-    stress_distributions: list[dict[str, Any]] = Field(default_factory=list)
-
-
-class SolidifyBlueprintBody(BaseModel):
-    name: str | None = None
-    industry: str = "企业固化蓝图"
-    description: str = ""
-
-
-@router.get("/decision-blueprints")
-async def api_list_decision_blueprints(
-    status: str | None = Query(default=None),
-    industry: str | None = Query(default=None),
-) -> dict[str, Any]:
-    rows = _decisions().blueprints.list(status=status, industry=industry)
-    return {"count": len(rows), "blueprints": rows}
-
-
-@router.post("/decision-blueprints")
-async def api_create_decision_blueprint(body: CreateDecisionBlueprintBody) -> dict[str, Any]:
-    owner, is_restr, _ = _current_owner()
-    if is_restr:
-        raise HTTPException(status_code=403, detail="受限访问密钥无权创建全局受管决策蓝图")
-    try:
-        return _decisions().blueprints.create(body.model_dump(), actor=owner or "operator")
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-
-
-@router.delete("/decision-blueprints/{blueprint_id}")
-async def api_delete_decision_blueprint(blueprint_id: str) -> dict[str, Any]:
-    _, is_restr, _ = _current_owner()
-    if is_restr:
-        raise HTTPException(status_code=403, detail="受限访问密钥无权删除受管决策蓝图")
-    try:
-        deleted = _decisions().blueprints.delete(blueprint_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if not deleted:
-        raise HTTPException(status_code=404, detail=f"未找到决策蓝图 `{blueprint_id}`")
-    return {"ok": True, "blueprint_id": blueprint_id}
-
-
-@router.post("/decisions/{decision_id}/solidify-blueprint")
-async def api_solidify_decision_blueprint(decision_id: str, body: SolidifyBlueprintBody) -> dict[str, Any]:
-    owner, is_restr, _ = _current_owner()
-    if is_restr:
-        raise HTTPException(status_code=403, detail="受限访问密钥无权将决策固化为受管企业蓝图")
-    try:
-        rec = _decisions().logs.get(decision_id)
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    _assert_decision_owner(rec)
-    try:
-        bp = _decisions().blueprints.solidify_from_log(
-            rec,
-            name=body.name,
-            industry=body.industry,
-            description=body.description,
-            actor=owner or "operator",
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    return {"ok": True, "blueprint": bp}
-
-
-@router.post("/decisions/draft")
-async def api_draft_decision(body: DecisionDraftBody) -> dict[str, Any]:
-    """从自然语言业务问题、数据源表、受管口径、受管蓝图或问数轮次起草结构化可执行决策模型（支持 Gate 1 定界与十万级向量化仿真）。"""
-    from agentlab_harness.decision.composer import draft_decision_from_problem_or_data
-
-    return await draft_decision_from_problem_or_data(
-        mode=body.mode,
-        problem=body.problem,
-        datasource=body.datasource,
-        table=body.table,
-        metric_keys=body.metric_keys,
-        entity_keys=body.entity_keys,
-        turn_id=body.turn_id,
-        mc_trials=body.mc_trials,
-        use_llm=body.use_llm,
-        blueprint_id=body.blueprint_id,
-        force_draft=body.force_draft,
-        blueprint_store=_decisions().blueprints,
-    )
-
-
-@router.get("/decisions/grounding-catalog")
-async def api_decision_grounding_catalog(
-    turn_id: str | None = Query(default=None, description="可选：问数轮次 ID，用于回显该轮真实查询摘要并给出推荐预选"),
-) -> dict[str, Any]:
-    """返回当前用户已授权的可视化决策事实绑定目录（受管口径指标、标准业务实体、数据源表、受管口径工作流及可选问数上下文）。"""
-    _, is_restr, _ = _current_owner()
-    metrics_out: list[dict[str, Any]] = []
-    entities_out: list[dict[str, Any]] = []
-    datasources_out: list[dict[str, Any]] = []
-    calibers_out: list[dict[str, Any]] = []
-    turn_context_out: dict[str, Any] | None = None
-    try:
-        from app.api import deps
-        from app.data import catalog as data_catalog
-        from app.data.entities import list_entities
-        from app.data.semantic_metrics import list_metrics
-        from app.db.base import SessionLocal
-        from app.db.models import DataSource, Workflow
-
-        principal = deps.current_principal()
-        async with SessionLocal() as db:
-            allowed_sids = await _allowed_source_ids(db)
-            from agentlab_harness.decision.semantics import classify_metric_decisionability
-
-            m_rows = await list_metrics(db, status="enabled")
-            for m in m_rows:
-                if allowed_sids is not None and m.source_id not in allowed_sids:
-                    continue
-                cls = classify_metric_decisionability(
-                    key=m.key,
-                    name=m.name,
-                    description=m.description or "",
-                    table_name=getattr(m, "table_name", "") or "",
-                    unit=m.unit or "",
-                )
-                metrics_out.append(
-                    {
-                        "key": m.key,
-                        "name": m.name,
-                        "unit": m.unit or "",
-                        "description": m.description or "",
-                        "source_id": m.source_id,
-                        "uri": f"metric://{m.key}",
-                        "decision_role": cls["decision_role"],
-                        "decision_role_label": cls["decision_role_label"],
-                        "actionable": cls["actionable"],
-                        "dimension": cls["dimension"],
-                    }
-                )
-            metrics_out.sort(key=lambda x: (0 if x.get("actionable", True) else 1, x["name"]))
-
-            e_rows = await list_entities(db)
-            for ent in e_rows:
-                if allowed_sids is not None:
-                    ent_sids = {
-                        b.get("source_id")
-                        for b in (ent.bindings or [])
-                        if isinstance(b, dict) and b.get("source_id")
-                    }
-                    if ent_sids and not (ent_sids & allowed_sids):
-                        continue
-                hard_cnt = len(
-                    [c for c in (ent.constraint_rules or []) if isinstance(c, dict) and c.get("status") in ("confirmed", "verified")]
-                )
-                act_cnt = len(
-                    [a for a in (ent.action_bindings or []) if isinstance(a, dict) and a.get("status") in ("confirmed", "verified")]
-                )
-                entities_out.append(
-                    {
-                        "key": ent.key,
-                        "label": ent.label,
-                        "description": ent.description or "",
-                        "constraint_count": hard_cnt,
-                        "action_count": act_cnt,
-                        "uri": f"entity://{ent.key}",
-                    }
-                )
-
-            ds_stmt = select(DataSource).where(DataSource.enabled.is_(True)).order_by(DataSource.name)
-            if allowed_sids is not None:
-                ds_rows = list(
-                    (await db.execute(ds_stmt.where(DataSource.id.in_(sorted(allowed_sids))))).scalars()
-                ) if allowed_sids else []
-            else:
-                ds_rows = list((await db.execute(ds_stmt)).scalars())
-            for ds in ds_rows[:30]:
-                schema_tables = ((ds.schema_cache or {}).get("tables") or {}) if isinstance(ds.schema_cache, dict) else {}
-                cat_map = await data_catalog.read_catalog(db, ds.id)
-                tables_list = []
-                for tname, tinfo in list(schema_tables.items())[:40]:
-                    cols = [
-                        str(c.get("name") or "")
-                        for c in (tinfo.get("columns") or [])[:30]
-                        if isinstance(c, dict) and c.get("name")
-                    ]
-                    tables_list.append(
-                        {
-                            "name": tname,
-                            "has_catalog": tname in cat_map,
-                            "columns": [] if is_restr else cols,
-                        }
-                    )
-                datasources_out.append(
-                    {
-                        "id": ds.id,
-                        "name": ds.name,
-                        "kind": ds.kind,
-                        "description": ds.description or "",
-                        "tables": tables_list,
-                    }
-                )
-
-            wf_rows = list(
-                (
-                    await db.execute(
-                        select(Workflow)
-                        .where(Workflow.published_version.is_not(None))
-                        .order_by(Workflow.updated_at.desc())
-                        .limit(30)
-                    )
-                ).scalars()
-            )
-            for wf in wf_rows:
-                nodes = ((wf.graph or {}).get("nodes") or []) if isinstance(wf.graph, dict) else []
-                if not any(isinstance(n, dict) and n.get("type") == "metrics" for n in nodes):
-                    continue
-                if is_restr and not await deps.can_read_workflow(principal, wf.id):
-                    continue
-                calibers_out.append(
-                    {
-                        "workflow_id": wf.id,
-                        "name": wf.name,
-                        "published_version": wf.published_version,
-                        "uri": f"caliber://{wf.id}",
-                    }
-                )
-
-            if turn_id:
-                try:
-                    from agentlab_harness.decision.composer import inspect_turn_decision_context
-
-                    turn_context_out = await inspect_turn_decision_context(
-                        db,
-                        turn_id,
-                        allowed_sids=allowed_sids,
-                    )
-                except Exception:  # noqa: BLE001
-                    turn_context_out = None
-    except ImportError:
-        pass
-
-    return {
-        "metrics": metrics_out,
-        "entities": entities_out,
-        "datasources": datasources_out,
-        "caliber_workflows": calibers_out,
-        "blueprints": _decisions().blueprints.list(status="published"),
-        "turn_context": turn_context_out,
-    }
-
-
-@router.post("/decisions/ground-facts")
-async def api_ground_decision_facts(body: GroundFactsBody) -> dict[str, Any]:
-    """实时解析 `metric://`、`sql://`、`caliber://` 与 `entity://` 引用，返回带 SHA-256 证据链的事实、数据目录防错诊断与本体约束/动作预览。"""
-    from agentlab_harness.decision.grounding import fact_grounding_resolver
-
-    res = await fact_grounding_resolver.ground(
-        context_refs=body.context_refs,
-        fact_bindings=body.fact_bindings,
-    )
-    return res.model_dump()
-
-
-@router.post("/decisions/replay")
-async def api_replay_decision_policy(body: PolicyReplayRequest) -> dict[str, Any]:
-    owner, is_restr, _ = _current_owner()
-    report = await _decisions().replay_policy(body, owner=owner if is_restr else None)
-    return report.model_dump()
+    out = await dec.evaluate(req, persist=True, seal=True, owner=owner)
+    _note_key_run(out.run_id)
+    return JSONResponse(out.model_dump(mode="json"))
 
 
 @router.get("/decisions/{decision_id}")
-async def api_get_decision(decision_id: str) -> dict[str, Any]:
-    from app.api import deps
-
-    try:
-        rec = _decisions().logs.get(decision_id)
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    principal = deps.current_principal()
-    owner, is_restr, _ = _current_owner()
-    if is_restr and (not owner or rec.get("owner") != owner):
-        if principal.via != "key":
-            assigned_task_id = await _find_assigned_decision_task_id(decision_id)
-            if assigned_task_id:
-                return {**rec, "assigned_task_id": assigned_task_id}
-        raise HTTPException(status_code=403, detail="没有权限访问其他账号或密钥的决策记录")
+async def api_compat_get_decision(decision_id: str) -> dict[str, Any]:
+    """兼容转发（保留一个版本）：查询单笔受管决策记录（含审批人只读核验）。"""
+    dec = _decisions()
+    rec = await dec.get_record(decision_id)
+    if rec is None:
+        raise HTTPException(status_code=404, detail=f"未找到决策记录 `{decision_id}`")
+    owner, is_restr, is_user_only = _current_owner()
+    if is_user_only:
+        assigned_tid = await _find_assigned_decision_task_id(decision_id)
+        if not assigned_tid:
+            raise HTTPException(status_code=403, detail="当前账号未被派发该决策的审批待办，无权查看")
+    elif is_restr and rec.get("owner_key") not in (None, "", owner) and rec.get("owner") not in (None, "", owner):
+        raise HTTPException(status_code=403, detail="没有权限查看其他账号的决策记录")
     return rec
-
-
-@router.post("/decisions/{decision_id}/simulate", response_model=None)
-async def api_simulate_decision(
-    decision_id: str,
-    body: SimulateDecisionBody,
-    background: bool = Query(default=False, description="后台解耦执行有界仿真并立即返回 202 任务单"),
-) -> Any:
-    try:
-        rec = _decisions().logs.get(decision_id)
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    _assert_decision_owner(rec)
-    if background:
-        from app.core.bg_jobs import PlatformJobContext, platform_jobs
-
-        owner, _, _ = _current_owner()
-        dec = _decisions()
-
-        async def _run_sim(ctx: PlatformJobContext) -> dict[str, Any]:
-            ctx.progress("正在后台执行反事实参数推演与有界 Monte Carlo 压测…", progress_pct=35)
-            out = await dec.simulate(
-                decision_id,
-                assumptions_override=body.assumptions_override,
-                policy_overrides=body.policy_overrides,
-                hard_constraints=body.hard_constraints,
-                simulation_config=body.simulation_config,
-                facts_override=body.facts_override,
-            )
-            return {**out.model_dump(), "_phase": "反事实参数仿真推演已完成"}
-
-        job = platform_jobs.submit(
-            kind="harness_decision_simulate",
-            title=f"企业决策反事实仿真 · {decision_id}",
-            worker=_run_sim,
-            owner=owner,
-            dedupe_key=f"decision_simulate:{decision_id}",
-            href=f"/decisions/{decision_id}",
-            initial_phase="已提交后台反事实仿真队列…",
-            meta={"decision_id": decision_id},
-        )
-        return JSONResponse(status_code=202, content=job)
-    out = await _decisions().simulate(
-        decision_id,
-        assumptions_override=body.assumptions_override,
-        policy_overrides=body.policy_overrides,
-        hard_constraints=body.hard_constraints,
-        simulation_config=body.simulation_config,
-        facts_override=body.facts_override,
-    )
-    return out.model_dump()
-
-
-@router.post("/decisions/{decision_id}/execute")
-async def api_execute_decision(decision_id: str, body: DecisionExecutionRequest) -> dict[str, Any]:
-    owner, is_restr, _ = _current_owner()
-    try:
-        rec = _decisions().logs.get(decision_id)
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    _assert_decision_owner(rec)
-
-    payload = body.model_dump()
-    # HTTP 接口强制采用服务端当前墙钟做 TTL 核验，禁止外部伪造 as_of_timestamp 绕过保质期门禁
-    payload["as_of_timestamp"] = None
-    if owner and (not payload.get("actor") or payload["actor"] == "operator"):
-        payload["actor"] = owner
-    # 受限访问密钥禁止直接写回 prod/test 环境，且不得在 L2 上跳过人工签字（shadow 演练除外）
-    if is_restr and not payload.get("shadow"):
-        if payload.get("environment") in ("prod", "test"):
-            raise HTTPException(status_code=403, detail="受限访问密钥不支持直接执行 prod/test 写回，请使用 simulated 演练或走审批待办")
-        if payload.get("approved") and (rec.get("autonomy_level") == "L2"):
-            raise HTTPException(status_code=403, detail="受限访问密钥不支持直接批准 L2 决策写回，请仅发起审批待办或启用 shadow 演练")
-    try:
-        res = await _decisions().execute(decision_id, payload)
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    return res.model_dump()
-
-
-@router.post("/decisions/{decision_id}/rollback")
-async def api_rollback_decision(decision_id: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
-    """按逆序执行已生效决策的补偿动作（rollback_capability）并释放资源预占。"""
-    from agentlab_harness.decision.schema import DecisionRollbackRequest
-
-    owner, is_restr, _ = _current_owner()
-    try:
-        rec = _decisions().logs.get(decision_id)
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    _assert_decision_owner(rec)
-    payload = dict(body or {})
-    if owner and not payload.get("actor"):
-        payload["actor"] = owner
-    if is_restr and payload.get("environment") in ("prod", "test"):
-        raise HTTPException(status_code=403, detail="受限访问密钥不支持直接执行 prod/test 补偿回滚")
-    try:
-        res = await _decisions().rollback(decision_id, DecisionRollbackRequest.model_validate(payload))
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    return res.model_dump()
-
-
-@router.get("/decision-logs")
-async def api_list_decision_logs(
-    method_id: str | None = Query(default=None),
-    decision_domain: str | None = Query(default=None),
-    status: str | None = Query(default=None),
-    include_shadow: bool = Query(default=True),
-    limit: int = Query(default=50, ge=1, le=200),
-) -> dict[str, Any]:
-    owner, is_restr, _ = _current_owner()
-    if is_restr and not owner:
-        return {"count": 0, "logs": []}
-    rows = _decisions().logs.list_logs(
-        owner=owner if is_restr else None,
-        method_id=method_id,
-        decision_domain=decision_domain,
-        status=status,
-        include_shadow=include_shadow,
-        limit=limit,
-    )
-    return {"count": len(rows), "logs": rows}
-
-
-@router.get("/decision-logs/calibration")
-async def api_decision_calibration(method_id: str | None = Query(default=None)) -> dict[str, Any]:
-    owner, is_restr, _ = _current_owner()
-    if is_restr and not owner:
-        return {"total_decisions": 0, "total_executed": 0, "total_overridden": 0, "override_rate": 0.0, "total_drifted": 0, "override_breakdown": {}, "proposals": []}
-    res = _decisions().logs.generate_calibration_proposals(
-        method_id=method_id,
-        owner=owner if is_restr else None,
-    )
-    reviews = _decisions().policies.proposal_reviews()
-    for p in res.get("proposals") or []:
-        if isinstance(p, dict) and p.get("proposal_id") in reviews:
-            p["review"] = reviews[p["proposal_id"]]
-    return res
-
-
-class ReviewCalibrationBody(BaseModel):
-    status: Literal["accepted", "dismissed"]
-    note: str = ""
-
-
-@router.post("/decision-logs/calibration/{proposal_id}/review")
-async def api_review_calibration_proposal(proposal_id: str, body: ReviewCalibrationBody) -> dict[str, Any]:
-    owner, is_restr, _ = _current_owner()
-    if is_restr:
-        raise HTTPException(status_code=403, detail="受限访问密钥无权审阅或修改全局校准提案状态")
-    return _decisions().policies.review_proposal(
-        proposal_id,
-        status=body.status,
-        actor=owner or "operator",
-        note=body.note,
-    )
-
-
-class PublishDecisionPolicyBody(BaseModel):
-    method_id: str
-    policy_overrides: dict[str, Any] = Field(default_factory=dict)
-    assumptions_override: dict[str, Any] = Field(default_factory=dict)
-    note: str = ""
-    source_replay_id: str | None = None
-
-
-class RollbackDecisionPolicyBody(BaseModel):
-    policy_version: str
-
-
-@router.get("/decision-policies")
-async def api_list_decision_policies(method_id: str | None = Query(default=None)) -> dict[str, Any]:
-    rows = _decisions().policies.list_versions(method_id=method_id)
-    return {"count": len(rows), "policies": rows}
-
-
-@router.post("/decision-policies")
-async def api_publish_decision_policy(body: PublishDecisionPolicyBody) -> dict[str, Any]:
-    owner, is_restr, _ = _current_owner()
-    if is_restr:
-        raise HTTPException(status_code=403, detail="受限访问密钥无权发布全局决策策略版本")
-    if _decisions().registry.get(body.method_id) is None:
-        raise HTTPException(status_code=404, detail=f"未找到决策方法 `{body.method_id}`")
-    try:
-        ver = _decisions().policies.publish(
-            method_id=body.method_id,
-            policy_overrides=body.policy_overrides,
-            assumptions_override=body.assumptions_override,
-            published_by=owner or "operator",
-            note=body.note,
-            source_replay_id=body.source_replay_id,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    return ver.model_dump()
-
-
-@router.post("/decision-policies/{method_id}/rollback")
-async def api_rollback_decision_policy(method_id: str, body: RollbackDecisionPolicyBody) -> dict[str, Any]:
-    owner, is_restr, _ = _current_owner()
-    if is_restr:
-        raise HTTPException(status_code=403, detail="受限访问密钥无权回滚全局决策策略版本")
-    try:
-        ver = _decisions().policies.rollback(
-            method_id=method_id,
-            target_version=body.policy_version,
-            actor=owner or "operator",
-        )
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    return ver.model_dump()
-
-
-@router.post("/decision-methods/{method_id}/verify-golden")
-async def api_verify_decision_method_golden(method_id: str) -> dict[str, Any]:
-    try:
-        return await _decisions().verify_golden_cases(method_id)
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-
-
-@router.post("/decision-logs/{decision_id}/outcome")
-async def api_record_decision_outcome(
-    decision_id: str,
-    body: DecisionOutcomeRequest,
-    drift_threshold: float = Query(default=0.10, gt=0.0, le=1.0),
-) -> dict[str, Any]:
-    owner, _, _ = _current_owner()
-    try:
-        rec = _decisions().logs.get(decision_id)
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    _assert_decision_owner(rec)
-    payload = body.model_dump()
-    if owner and payload.get("actor") == "system":
-        payload["actor"] = owner
-    rep = await _decisions().record_outcome(decision_id, payload, drift_threshold=drift_threshold)
-    return rep.model_dump()
-
-
-@router.get("/decision-reservations")
-async def api_list_decision_reservations(
-    active_only: bool = Query(default=True),
-    resource_key: str | None = Query(default=None),
-    decision_id: str | None = Query(default=None),
-) -> dict[str, Any]:
-    owner, is_restr, _ = _current_owner()
-    if is_restr and not owner:
-        return {"count": 0, "reservations": []}
-    rows = _decisions().contention.list_reservations(
-        active_only=active_only,
-        resource_key=resource_key,
-        decision_id=decision_id,
-        owner=owner if is_restr else None,
-    )
-    return {"count": len(rows), "reservations": rows}
-
-
-@router.get("/decision-triggers")
-async def api_list_decision_triggers(event_type: str | None = Query(default=None)) -> dict[str, Any]:
-    owner, is_restr, _ = _current_owner()
-    if is_restr and not owner:
-        return {"count": 0, "triggers": []}
-    rows = _decisions().triggers.list_triggers(event_type=event_type, owner=owner if is_restr else None)
-    return {"count": len(rows), "triggers": rows}
-
-
-@router.post("/decision-triggers")
-async def api_register_decision_trigger(body: DecisionTriggerSpec) -> dict[str, Any]:
-    owner, is_restr, _ = _current_owner()
-    spec_data = body.model_dump()
-    if owner:
-        spec_data["owner"] = owner
-    elif is_restr:
-        raise HTTPException(status_code=403, detail="无法识别当前调用身份，拒绝注册决策触发器")
-    try:
-        saved = _decisions().triggers.register(spec_data, owner=owner, restrict_owner=is_restr)
-    except PermissionError as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    return saved.model_dump()
-
-
-@router.post("/decision-triggers/fire")
-async def api_fire_decision_event(body: FireDecisionEventBody) -> dict[str, Any]:
-    owner, is_restr, _ = _current_owner()
-    return await _decisions().fire_event(
-        body.event_type,
-        body.payload,
-        owner=owner,
-        restrict_owner=is_restr,
-    )
-
-
-@router.delete("/decision-triggers/{trigger_id}")
-async def api_delete_decision_trigger(trigger_id: str) -> dict[str, Any]:
-    owner, is_restr, _ = _current_owner()
-    try:
-        existing = _decisions().triggers.get(trigger_id)
-        if is_restr and existing.owner != owner:
-            raise HTTPException(status_code=403, detail="没有权限删除其他账号或密钥的决策触发器")
-        return _decisions().triggers.delete(trigger_id)
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-
-
-# -- 企业决策后台解耦作业（202 提交 + 断连可续传 SSE + 显式取消）-------------
-
-
-@router.post("/decision-jobs", status_code=202)
-async def api_create_decision_job(body: CreateDecisionJobBody) -> dict[str, Any]:
-    """提交后台解耦决策作业（evaluate / replay / trigger_fire），立即返回 202 与 job_id，断连或刷新不丢失进度。"""
-    owner, is_restr, _ = _current_owner()
-    dec = _decisions()
-    try:
-        if body.kind == "evaluate":
-            req_data = dict(body.request or {})
-            if not req_data.get("actor") and owner:
-                req_data["actor"] = owner
-            return dec.jobs.submit_evaluate(dec, req_data, owner=owner, persist=True, seal=True)
-        if body.kind == "replay":
-            return dec.jobs.submit_replay(dec, dict(body.replay or {}), owner=owner, restrict_owner=is_restr)
-        if body.kind == "trigger_fire":
-            if not body.event_type.strip():
-                raise HTTPException(status_code=422, detail="trigger_fire 作业必须指定 event_type")
-            return dec.jobs.submit_trigger_fire(
-                dec,
-                body.event_type.strip(),
-                dict(body.payload or {}),
-                owner=owner,
-                restrict_owner=is_restr,
-            )
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    raise HTTPException(status_code=422, detail=f"不支持的决策后台作业类型：{body.kind}")
-
-
-@router.get("/decision-jobs")
-async def api_list_decision_jobs(
-    active_only: bool = Query(default=False),
-    kind: Literal["evaluate", "replay", "trigger_fire"] | None = Query(default=None),
-    limit: int = Query(default=30, ge=1, le=150),
-) -> dict[str, Any]:
-    owner, is_restr, _ = _current_owner()
-    if is_restr and not owner:
-        return {"count": 0, "active_count": 0, "jobs": []}
-    rows = _decisions().jobs.list_jobs(
-        owner=owner if is_restr else None,
-        active_only=active_only,
-        kind=kind,
-        limit=limit,
-        include_result=False,
-    )
-    active_n = _decisions().jobs.active_count(owner=owner if is_restr else None)
-    return {"count": len(rows), "active_count": active_n, "jobs": rows}
-
-
-@router.get("/decision-jobs/{job_id}")
-async def api_get_decision_job(job_id: str) -> dict[str, Any]:
-    owner, is_restr, _ = _current_owner()
-    try:
-        job = _decisions().jobs.get(job_id, include_result=True)
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    if is_restr and (not owner or job.get("owner") != owner):
-        raise HTTPException(status_code=403, detail="没有权限查看其他账号或密钥的决策后台作业")
-    return job
-
-
-@router.post("/decision-jobs/{job_id}/cancel")
-async def api_cancel_decision_job(job_id: str) -> dict[str, Any]:
-    owner, is_restr, _ = _current_owner()
-    try:
-        existing = _decisions().jobs.get(job_id, include_result=False)
-        if is_restr and (not owner or existing.get("owner") != owner):
-            raise HTTPException(status_code=403, detail="没有权限取消其他账号或密钥的决策后台作业")
-        return _decisions().jobs.cancel(job_id)
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-
-
-@router.get("/decision-jobs/{job_id}/events")
-async def api_stream_decision_job_events(
-    job_id: str,
-    after_seq: int = Query(default=0, ge=0),
-) -> StreamingResponse:
-    """可断连重连的企业决策后台作业进度 SSE 流（仅订阅，断开连接绝不取消后台作业）。"""
-    owner, is_restr, _ = _current_owner()
-    dec = _decisions()
-    try:
-        initial = dec.jobs.get(job_id, include_result=True)
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    if is_restr and (not owner or initial.get("owner") != owner):
-        raise HTTPException(status_code=403, detail="没有权限订阅其他账号或密钥的决策后台作业")
-
-    stream_sid = str(initial.get("stream_session_id") or "")
-    bus = dec.bus
-    terminal_states = {"succeeded", "failed", "cancelled", "interrupted"}
-
-    async def _job_sse() -> AsyncIterator[str]:
-        cursor = int(after_seq)
-        yield f"event: decision.job.snapshot\ndata: {json.dumps({'job': initial}, ensure_ascii=False)}\n\n"
-        if initial.get("status") in terminal_states:
-            return
-        try:
-            with bus.open_subscription(stream_sid, after_seq=cursor, replay=True) as (backlog, queue):
-                for item in backlog:
-                    if item.seq > cursor:
-                        cursor = item.seq
-                        yield f"event: {item.type}\ndata: {json.dumps(item.to_dict(), ensure_ascii=False)}\n\n"
-                idle_ticks = 0
-                while True:
-                    cur_job = dec.jobs.get(job_id, include_result=True)
-                    if cur_job.get("status") in terminal_states:
-                        for ev in bus.history(stream_sid, after_seq=cursor):
-                            cursor = max(cursor, ev.seq)
-                            yield f"event: {ev.type}\ndata: {json.dumps(ev.to_dict(), ensure_ascii=False)}\n\n"
-                        yield f"event: decision.job.snapshot\ndata: {json.dumps({'job': cur_job}, ensure_ascii=False)}\n\n"
-                        break
-                    try:
-                        ev = await asyncio.wait_for(queue.get(), timeout=0.5)
-                        idle_ticks = 0
-                        if ev.seq <= cursor:
-                            continue
-                        cursor = ev.seq
-                        yield f"event: {ev.type}\ndata: {json.dumps(ev.to_dict(), ensure_ascii=False)}\n\n"
-                    except asyncio.TimeoutError:
-                        idle_ticks += 1
-                        if idle_ticks >= 20:
-                            idle_ticks = 0
-                            yield ": ping\n\n"
-        except (asyncio.CancelledError, GeneratorExit):
-            return
-
-    return StreamingResponse(
-        _job_sse(),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -2832,88 +2028,49 @@ def mcp_harness_tool_definitions() -> list[dict[str, Any]]:
             "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
         },
         {
-            "name": "harness_list_decision_methods",
-            "title": "列出已注册的企业决策求解方法（Method-as-Code）",
-            "description": "返回所有已注册垂直行业确定性求解器、版本、适用决策域、默认约束与声明式 ui_schema。",
+            "name": "harness_decision_intake",
+            "title": "企业决策统一入口判断（intake）",
+            "description": "判断业务问题属于信息查询、开放式经营目标（假设推演）还是匹配到已发布受管模型。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "domain": {"type": "string", "description": "可选：按 decision_domain 过滤"},
+                    "problem": {"type": "string", "description": "用户提出的业务问题或目标"},
+                    "turn_id": {"type": "string", "description": "可选：关联的问数轮次 ID"},
                 },
             },
             "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
         },
         {
             "name": "harness_evaluate_decision",
-            "title": "执行企业决策 7 阶段评估与有界模拟",
-            "description": "运行 Stage 1-5 决策状态机、确定性求解、有界模拟与不可行最小修复反推、6 项 Pre-Flight 门禁与 SHA-256 封存，返回标准 DecisionOutput。",
+            "title": "执行受管企业决策评估（evaluate）",
+            "description": "使用已发布受管决策模型执行 7 阶段确定性评估、硬约束验证与 SHA-256 封存，返回标准 DecisionOutput。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "decision_domain": {"type": "string", "description": "决策域（如 manufacturing.order_acceptance）"},
-                    "method_id": {"type": "string", "description": "可选：指定版本化方法 ID"},
+                    "decision_domain": {"type": "string", "description": "决策域"},
+                    "method_id": {"type": "string", "description": "受管模型 ID"},
                     "trigger_event": {"type": "string", "description": "触发事件描述"},
                     "autonomy_level": {"type": "string", "enum": ["L1", "L2", "L3", "L4"]},
                     "facts": {"type": "object", "description": "客观业务事实字典"},
                     "hard_constraints": {"type": "array", "items": {"type": "string"}},
                     "policy_overrides": {"type": "object"},
                     "assumptions_override": {"type": "object"},
-                    "simulation_config": {"type": "object"},
-                    "shadow": {"type": "boolean", "default": False},
                 },
             },
             "annotations": {"readOnlyHint": False, "destructiveHint": False},
         },
         {
-            "name": "harness_simulate_decision",
-            "title": "基于已封存决策快照执行无副作用假设推演与压力测试",
-            "description": "在不改原记录、不占资源锁的前提下调整假设或策略参数重算方案与违约率。",
+            "name": "harness_get_decision",
+            "title": "查看受管企业决策记录（get_decision）",
+            "description": "按 decision_id 查询已落库的受管决策评估结果、审批状态与事后结果回填。",
             "inputSchema": {
                 "type": "object",
                 "required": ["decision_id"],
                 "properties": {
-                    "decision_id": {"type": "string"},
-                    "assumptions_override": {"type": "object"},
-                    "policy_overrides": {"type": "object"},
-                    "simulation_config": {"type": "object"},
+                    "decision_id": {"type": "string", "description": "决策记录 ID（dec_...）"},
                 },
             },
-            "annotations": {"readOnlyHint": True, "destructiveHint": False},
-        },
-        {
-            "name": "harness_execute_decision",
-            "title": "执行 Stage 6 分级授权、TTL/TOCTOU 重验与安全写回",
-            "description": "按 L1-L4 自动化等级发起审批或护栏内执行，自动核验保质期、实时事实漂移、资源竞争与人工改选原因。",
-            "inputSchema": {
-                "type": "object",
-                "required": ["decision_id"],
-                "properties": {
-                    "decision_id": {"type": "string"},
-                    "option_id": {"type": "string"},
-                    "approved": {"type": "boolean", "default": False},
-                    "override_reason_code": {"type": "string"},
-                    "override_note": {"type": "string"},
-                    "live_facts": {"type": "object"},
-                    "shadow": {"type": "boolean", "default": False},
-                },
-            },
-            "annotations": {"readOnlyHint": False, "destructiveHint": False},
-        },
-        {
-            "name": "harness_replay_decision_policy",
-            "title": "历史封存决策策略回放（Policy Replay）",
-            "description": "在历史封存 DecisionLog 快照上确定性重放候选策略阈值或新版求解器，量化翻转率与净收益差值。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "method_id": {"type": "string"},
-                    "decision_domain": {"type": "string"},
-                    "policy_overrides": {"type": "object"},
-                    "assumptions_override": {"type": "object"},
-                    "limit": {"type": "integer", "default": 100},
-                },
-            },
-            "annotations": {"readOnlyHint": True, "destructiveHint": False},
+            "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
         },
     ]
 
@@ -3110,39 +2267,23 @@ async def dispatch_mcp_harness_tool(name: str, arguments: dict[str, Any]) -> dic
             else:
                 await _ensure_run_readable(tid, forbid_raw_proof_for_restricted=True)
                 out = await build_cryptographic_proof(tid)
-        elif name == "harness_list_decision_methods":
-            out = await api_list_decision_methods(domain=arguments.get("domain"))
+        elif name == "harness_decision_intake":
+            intake_res = await run_intake(
+                problem=str(arguments.get("problem") or ""),
+                turn_id=str(arguments["turn_id"]) if arguments.get("turn_id") else None,
+            )
+            out = intake_res.model_dump(mode="json")
         elif name == "harness_evaluate_decision":
             dec_req = DecisionRequest.model_validate({**arguments, "actor": arguments.get("actor") or owner or "mcp_client"})
             res_out = await _decisions().evaluate(dec_req, persist=True, seal=True, owner=owner)
-            out = res_out.model_dump()
-        elif name == "harness_simulate_decision":
+            out = res_out.model_dump(mode="json")
+        elif name == "harness_get_decision":
             did = _req_arg("decision_id")
-            _assert_decision_owner(_decisions().logs.get(did))
-            sim_out = await _decisions().simulate(
-                did,
-                assumptions_override=arguments.get("assumptions_override"),
-                policy_overrides=arguments.get("policy_overrides"),
-                simulation_config=arguments.get("simulation_config"),
-            )
-            out = sim_out.model_dump()
-        elif name == "harness_execute_decision":
-            did = _req_arg("decision_id")
-            rec = _decisions().logs.get(did)
+            rec = await _decisions().get_record(did)
+            if rec is None:
+                raise LookupError(f"未找到决策记录：{did}")
             _assert_decision_owner(rec)
-            exec_args = {k: v for k, v in arguments.items() if k != "decision_id"}
-            exec_args["as_of_timestamp"] = None
-            exec_args.setdefault("actor", owner or "mcp_client")
-            if is_restr and not exec_args.get("shadow"):
-                if exec_args.get("environment") in ("prod", "test"):
-                    raise PermissionError("受限访问密钥不允许经 MCP 直接执行 prod/test 写回")
-                if exec_args.get("approved") and rec.get("autonomy_level") == "L2":
-                    raise PermissionError("受限访问密钥不允许经 MCP 直接批准 L2 决策写回")
-            exec_out = await _decisions().execute(did, exec_args)
-            out = exec_out.model_dump()
-        elif name == "harness_replay_decision_policy":
-            rep_out = await _decisions().replay_policy(arguments, owner=owner if is_restr else None)
-            out = rep_out.model_dump()
+            out = rec
         else:
             raise LookupError(f"未知的 Harness MCP 工具：{name}")
     except HTTPException as exc:

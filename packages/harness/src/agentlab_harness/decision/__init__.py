@@ -1,64 +1,99 @@
-"""13. `decision` — 企业决策智能（Decision Intelligence）无头治理内核模块。
+"""企业决策智能纯内核包（`agentlab_harness.decision`，零 `app.*` 依赖）。
 
-封装 `enterprise-decision-intelligence-spec v1.0.0` 完整 7 阶段状态机、有界模拟层（LHS / 固定种子蒙特卡洛 /
-Goal-Seek 临界边际 / 不可行最小修复建议）、跨决策稀缺资源软预占、决策保质期与 TOCTOU 差量重验、
-Shadow 影子模式与历史 Policy Replay、人工改选归因校准及事件驱动主动触发。
+架构分层：
+- `ports` / `adapters.local`：6 个依赖倒置协议及零平台依赖本地实现；
+- `model` / `models.builtin` / `registry`：统一 `DecisionModel` 与求解器注册表；
+- `intake`：统一入口判断（单次 LLM 调用，无 LLM 时直接进假设推演不拦截）；
+- `explore`：路径 A 假设推演工作表（单点 + 龙卷风敏感性 + 盈亏平衡 + 决定性假设）；
+- `governed` / `approval`：路径 B 瘦身 7 阶段受管评估、待办审批与事后偏差追踪；
+- `api`：FastAPI 路由工厂 `build_router(ports_factory, experimental=False)`；
+- `experimental`：默认关闭的资源预占、触发器、策略回放与多步外部写回。
 """
 from __future__ import annotations
 
-from contextvars import ContextVar
-
-from agentlab_harness.bus import harness_bus
-from agentlab_harness.decision.blueprints import DecisionBlueprintStore
-from agentlab_harness.decision.composer import draft_decision_from_problem_or_data
-from agentlab_harness.decision.semantics import (
-    FRAMING_INTENT_CATEGORIES,
-    FRAMING_SYSTEM_PROMPT,
-    assess_decision_framing,
-    build_framing_user_payload,
-    classify_metric_decisionability,
-    infer_dimension,
-    normalize_llm_framing_result,
-    run_economic_sanity_audit,
-    validate_formula_dimensions,
+from agentlab_harness.decision.approval import (
+    complete_approval,
+    compute_fact_fingerprint,
+    record_outcome,
+    submit_for_approval,
 )
 from agentlab_harness.decision.constraints import (
     ConstraintSyntaxError,
-    assign_pareto_ranks,
-    compute_constraint_slack,
     evaluate_expression,
     evaluate_hard_constraints,
-    evaluate_vectorized_constraints,
     evaluate_vectorized_expression,
     score_and_rank_options,
-    select_pareto_representatives,
+    validate_expression_ast,
 )
-from agentlab_harness.decision.contention import ResourceContentionLedger, ResourceReservation
-from agentlab_harness.decision.engine import DecisionEngine, render_decision_markdown, run_preflight_checks
-from agentlab_harness.decision.jobs import DecisionJob, DecisionJobManager
-from agentlab_harness.decision.execution import (
-    compute_fact_fingerprint,
-    compute_step_idempotency_key,
-    compute_step_payload_hash,
+from agentlab_harness.decision.engine import (
+    DecisionEngine,
+    GovernedDecisionEngine,
+    _ACTIVE_DECISION_ENGINE,
+    decision_engine,
+    get_active_decision_engine,
+    render_decision_markdown,
+    run_preflight_checks,
+    set_active_decision_engine,
 )
-from agentlab_harness.decision.log import DecisionLogStore, run_policy_replay
-from agentlab_harness.decision.methods import (
+from agentlab_harness.decision.experimental import is_experimental_enabled
+from agentlab_harness.decision.explore import (
+    create_worksheet,
+    evaluate_worksheet,
+    promote_worksheet_to_model,
+)
+from agentlab_harness.decision.grounding import (
+    FactGroundingResolver,
+    FactGroundingResult,
+    fact_grounding_resolver,
+    is_groundable_ref,
+)
+from agentlab_harness.decision.intake import IntakeIntent, IntakeResult, clear_intake_cache, run_intake
+from agentlab_harness.decision.model import (
+    BreakEven,
+    DecisionModel,
+    DecisionRecord,
+    ExploreResult,
+    FactDef,
+    OptionDef,
+    Parameter,
+    PolicyDef,
+    SimulationDistribution,
+    SimulationSpec,
+    TornadoBar,
+    UiMetricSpec,
+    Worksheet,
+)
+from agentlab_harness.decision.models.builtin import get_builtin_model, list_builtin_models
+from agentlab_harness.decision.ports import (
+    ApprovalPort,
+    CatalogPort,
+    DecisionPorts,
+    DecisionRepository,
+    EntityInfo,
+    FactSource,
+    GroundedFact,
+    GroundingPayload,
+    JobRunner,
+    LLMPort,
+    MetricInfo,
+    TableSample,
+    TurnContext,
+    get_decision_ports,
+    set_default_decision_ports,
+)
+from agentlab_harness.decision.registry import (
     DecisionMethodRegistry,
     DecisionMethodSpec,
     EligibilityResult,
     StressDistributionSpec,
     TunableParamSpec,
-    build_inv_slow_moving_method,
-    build_mfg_order_quote_method,
+    model_to_method_spec,
 )
+from agentlab_harness.decision.repository_file import FileDecisionRepository
 from agentlab_harness.decision.schema import (
-    OVERRIDE_REASON_LABELS,
     ActionStep,
     AssumptionItem,
     AutonomyLevel,
-    CalibrationProposal,
-    CausalGrade,
-    ContentionWarning,
     CounterfactualFix,
     DecisionExecutionRequest,
     DecisionExecutionResult,
@@ -66,119 +101,150 @@ from agentlab_harness.decision.schema import (
     DecisionOutcomeRequest,
     DecisionOutput,
     DecisionRequest,
+    DecisionRollbackRequest,
+    DecisionRollbackResult,
     DecisionStatus,
-    DecisionTriggerSpec,
     DriftReport,
     EvidenceRef,
-    ExecutionState,
     MethodUsed,
     MissingInputItem,
+    OVERRIDE_REASON_LABELS,
     ObjectiveSpec,
-    OverrideReasonCode,
-    PolicyReplayReport,
-    PolicyReplayRequest,
     PreFlightCheckItem,
     ResourceClaim,
     SafetyMargin,
     SimulationSummary,
     StageTraceItem,
     StaleDiffReport,
+    parse_utc_iso,
+    utc_iso,
+)
+from agentlab_harness.decision.semantics import (
+    DecisionRole,
+    DimensionKind,
+    classify_metric_decisionability,
+    infer_dimension,
+    run_economic_sanity_audit,
+    validate_formula_dimensions,
 )
 from agentlab_harness.decision.simulation import (
-    compute_minimal_fixes,
-    derive_seed,
-    probe_safety_margins,
     run_bounded_simulation,
 )
-from agentlab_harness.decision.triggers import DecisionTriggerRegistry
-from agentlab_harness.decision.universal import (
-    build_universal_resource_allocation_method,
-    build_universal_scenario_method,
+from agentlab_harness.decision.solvers import (
+    SOLVER_REGISTRY,
+    SolverBundle,
+    get_solver,
+    list_solvers,
+    register_solver,
+    solve_linear_program,
 )
-
-#: 全局单例企业决策治理引擎
-decision_engine = DecisionEngine(bus=harness_bus)
-
-#: 当前请求上下文绑定的 DecisionEngine（支持嵌入式多实例 `Harness(isolated=True, data_dir=...)` 完全隔离）
-_ACTIVE_DECISION_ENGINE: ContextVar[DecisionEngine | None] = ContextVar(
-    "agentlab_active_harness_decision_engine",
-    default=None,
-)
-
-
-def get_active_decision_engine() -> DecisionEngine:
-    return _ACTIVE_DECISION_ENGINE.get() or decision_engine
-
 
 __all__ = [
     "ActionStep",
+    "ApprovalPort",
     "AssumptionItem",
     "AutonomyLevel",
-    "CalibrationProposal",
-    "CausalGrade",
+    "BreakEven",
+    "CatalogPort",
     "ConstraintSyntaxError",
-    "ContentionWarning",
     "CounterfactualFix",
     "DecisionEngine",
     "DecisionExecutionRequest",
     "DecisionExecutionResult",
-    "DecisionJob",
-    "DecisionJobManager",
-    "DecisionLogStore",
     "DecisionMethodRegistry",
     "DecisionMethodSpec",
+    "DecisionModel",
     "DecisionOption",
     "DecisionOutcomeRequest",
     "DecisionOutput",
+    "DecisionPorts",
+    "DecisionRecord",
+    "DecisionRepository",
     "DecisionRequest",
+    "DecisionRole",
+    "DecisionRollbackRequest",
+    "DecisionRollbackResult",
     "DecisionStatus",
-    "DecisionTriggerRegistry",
-    "DecisionTriggerSpec",
+    "DimensionKind",
     "DriftReport",
     "EligibilityResult",
+    "EntityInfo",
     "EvidenceRef",
-    "ExecutionState",
+    "ExploreResult",
+    "FactDef",
+    "FactGroundingResolver",
+    "FactGroundingResult",
+    "FactSource",
+    "FileDecisionRepository",
+    "GovernedDecisionEngine",
+    "GroundedFact",
+    "GroundingPayload",
+    "IntakeIntent",
+    "IntakeResult",
+    "JobRunner",
+    "LLMPort",
     "MethodUsed",
+    "MetricInfo",
     "MissingInputItem",
     "OVERRIDE_REASON_LABELS",
     "ObjectiveSpec",
-    "OverrideReasonCode",
-    "PolicyReplayReport",
-    "PolicyReplayRequest",
+    "OptionDef",
+    "Parameter",
+    "PolicyDef",
     "PreFlightCheckItem",
     "ResourceClaim",
-    "ResourceContentionLedger",
-    "ResourceReservation",
+    "SOLVER_REGISTRY",
     "SafetyMargin",
+    "SimulationDistribution",
+    "SimulationSpec",
     "SimulationSummary",
+    "SolverBundle",
     "StageTraceItem",
     "StaleDiffReport",
     "StressDistributionSpec",
+    "TableSample",
+    "TornadoBar",
     "TunableParamSpec",
+    "TurnContext",
+    "UiMetricSpec",
+    "Worksheet",
     "_ACTIVE_DECISION_ENGINE",
-    "assign_pareto_ranks",
-    "build_inv_slow_moving_method",
-    "build_mfg_order_quote_method",
-    "build_universal_resource_allocation_method",
-    "build_universal_scenario_method",
-    "compute_constraint_slack",
+    "classify_metric_decisionability",
+    "clear_intake_cache",
+    "complete_approval",
     "compute_fact_fingerprint",
-    "compute_minimal_fixes",
-    "compute_step_idempotency_key",
-    "compute_step_payload_hash",
+    "create_worksheet",
     "decision_engine",
-    "derive_seed",
-    "draft_decision_from_problem_or_data",
     "evaluate_expression",
     "evaluate_hard_constraints",
-    "evaluate_vectorized_constraints",
     "evaluate_vectorized_expression",
+    "evaluate_worksheet",
+    "fact_grounding_resolver",
     "get_active_decision_engine",
-    "probe_safety_margins",
+    "get_builtin_model",
+    "get_decision_ports",
+    "get_solver",
+    "infer_dimension",
+    "is_experimental_enabled",
+    "is_groundable_ref",
+    "list_builtin_models",
+    "list_solvers",
+    "model_to_method_spec",
+    "parse_utc_iso",
+    "promote_worksheet_to_model",
+    "record_outcome",
+    "register_solver",
     "render_decision_markdown",
     "run_bounded_simulation",
-    "run_policy_replay",
+    "run_economic_sanity_audit",
+    "run_intake",
     "run_preflight_checks",
     "score_and_rank_options",
-    "select_pareto_representatives",
+    "set_active_decision_engine",
+    "set_default_decision_ports",
+    "solve_linear_program",
+    "submit_for_approval",
+    "utc_iso",
+    "validate_expression_ast",
+    "validate_formula_dimensions",
 ]
