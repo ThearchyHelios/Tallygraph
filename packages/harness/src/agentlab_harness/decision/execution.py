@@ -140,103 +140,18 @@ async def _bridge_approval_task(
     approval_policy: dict[str, Any] | None = None,
     approvers: list[dict[str, Any]] | None = None,
 ) -> str | None:
-    """若该决策已关联标准封存 `run_id`，同步在核心平台 `tasks` 表落盘真实多签/会签 `Task` 待办记录。"""
-    if not decision.run_id:
-        return None
+    """委托给 `ApprovalPort.request_approval` 落盘审批待办（零 `app.*` 依赖）。"""
+    from agentlab_harness.decision.ports import get_decision_ports
+
     try:
-        from app.db.base import SessionLocal
-        from app.db.models import Run, Task, TaskAssignment
-
-        eff_approvers = [a for a in (approvers or []) if isinstance(a, dict) and (a.get("principal") or a.get("kind"))]
-        if approval_policy and isinstance(approval_policy, dict) and approval_policy.get("kind"):
-            eff_policy = dict(approval_policy)
-        elif len(eff_approvers) > 1 and ("联合" in (decision.required_approver_role or "") or "会签" in (decision.required_approver_role or "")):
-            eff_policy = {"kind": "all"}
-        else:
-            eff_policy = {"kind": "any"}
-
-        async with SessionLocal() as db:
-            run_row = await db.get(Run, decision.run_id)
-            if run_row is None:
-                return None
-            short_summary = str(option.summary or decision.decision_domain or decision.decision_id).strip()[:52]
-            task = Task(
-                run_id=decision.run_id,
-                node_id="decision_gate6",
-                kind="approve",
-                title=f"{title_prefix}：{short_summary}（{option.option_id}）",
-                policy=eff_policy,
-                status="pending",
-                correlation_key=f"decision:{decision.decision_id}:{option.option_id}",
-                form={
-                    "format": "agentlab.decision_approval/1",
-                    "decision_id": decision.decision_id,
-                    "decision_domain": decision.decision_domain,
-                    "option_id": option.option_id,
-                    "recommended_option_id": decision.recommended_option_id,
-                    "baseline_option_id": decision.baseline_option_id,
-                    "autonomy_level": decision.autonomy_level,
-                    "summary": option.summary,
-                    "required_approver_role": decision.required_approver_role,
-                    "projected_metrics": option.projected_metrics,
-                    "metric_deltas_vs_baseline": option.metric_deltas_vs_baseline,
-                    "trade_offs": option.trade_offs,
-                    "action_plan": [s.model_dump() for s in option.action_plan],
-                    "evidence_refs": [e.model_dump() for e in decision.evidence_refs[:8]],
-                    "options": [
-                        {
-                            "option_id": o.option_id,
-                            "summary": o.summary,
-                            "is_baseline": o.is_baseline,
-                            "feasible": o.feasible,
-                            "projected_metrics": o.projected_metrics,
-                            "constraint_violations": o.constraint_violations,
-                            "trade_offs": o.trade_offs,
-                        }
-                        for o in decision.options
-                    ],
-                    "valid_until": decision.valid_until,
-                    "rollback_or_followup": decision.rollback_or_followup,
-                    "ui_schema": dict(decision.ui_schema),
-                    "contention_warnings": [w.model_dump() for w in decision.contention_warnings],
-                    "method_id": decision.method_used.method_id if decision.method_used else None,
-                    "initiated_by": actor,
-                },
-            )
-            db.add(task)
-            await db.flush()
-            if eff_approvers:
-                for ap in eff_approvers:
-                    p_kind = str(ap.get("kind") or "user")
-                    if p_kind not in ("user", "group", "anyone"):
-                        p_kind = "user"
-                    db.add(
-                        TaskAssignment(
-                            task_id=task.id,
-                            principal_kind=p_kind,
-                            principal=str(ap.get("principal") or ap.get("name") or ""),
-                            source=str(ap.get("source") or f"slot:{decision.required_approver_role or 'approver'}"),
-                            status="pending",
-                        )
-                    )
-            else:
-                db.add(
-                    TaskAssignment(
-                        task_id=task.id,
-                        principal_kind="anyone",
-                        principal="",
-                        source=f"slot:{decision.required_approver_role or 'approver'}",
-                        status="pending",
-                    )
-                )
-            await db.commit()
-            try:
-                from app.process import tasks as proc_tasks
-
-                await proc_tasks.announce(task.id)
-            except Exception:  # noqa: BLE001
-                pass
-            return task.id
+        return await get_decision_ports().approval.request_approval(
+            decision=decision,
+            option=option,
+            actor=actor,
+            title_prefix=title_prefix,
+            approval_policy=approval_policy,
+            approvers=approvers,
+        )
     except Exception:  # noqa: BLE001
         return None
 
@@ -251,187 +166,25 @@ async def _dispatch_single_step(
     explicit_idem_key: str | None,
     actor: str,
 ) -> dict[str, Any]:
-    """执行单步动作：若为 test/prod 且平台已登记同名写入能力，则走真实 `endpoint_request` 执行；绝不吞没失败为 confirmed。"""
+    """委托给 `ApprovalPort.dispatch_action_step` 执行幂等动作写回或模拟记录（零 `app.*` 依赖）。"""
+    from agentlab_harness.decision.ports import get_decision_ports
+
     akey = compute_step_idempotency_key(decision.decision_id, option_id, step_index, explicit_idem_key)
     idem_key = f"{akey}:1"
     hash_args = {k: v for k, v in step.args.items() if k != "_reason"}
     phash = compute_step_payload_hash(step.capability, hash_args)
-    eff_state = "simulated" if environment == "simulated" else "confirmed"
-    action_id: str | None = None
-    connector_mode = "simulated" if environment == "simulated" else "ledger_only"
-    error_text: str | None = None
-    response_status: int | None = 200
-    response_body: Any = None
-
-    # 0. 先校验 ActionRecord 幂等台账：严禁在校验 idem_key 与 payload_hash 之前执行外部写接口
-    existing_rec_id: str | None = None
-    existing_state: str | None = None
-    if decision.run_id:
-        try:
-            from sqlalchemy import select
-            from app.db.base import SessionLocal as _CheckSessionLocal
-            from app.db.models import ActionRecord as _CheckActionRecord
-        except ImportError:
-            _CheckSessionLocal = None  # type: ignore[assignment]
-            _CheckActionRecord = None  # type: ignore[assignment]
-
-        if _CheckSessionLocal is not None and _CheckActionRecord is not None:
-            async with _CheckSessionLocal() as chk_db:
-                existing = await chk_db.scalar(
-                    select(_CheckActionRecord).where(_CheckActionRecord.idem_key == idem_key)
-                )
-                if existing is not None:
-                    if existing.payload_hash != phash:
-                        raise ValueError(
-                            f"幂等键 `{idem_key}` 已绑定其他动作参数（payload_hash 不一致），拒绝重复复用"
-                        )
-                    if existing.state in ("confirmed", "simulated", "unknown"):
-                        return {
-                            "action_record_id": existing.id,
-                            "capability": step.capability,
-                            "args": step.args,
-                            "rollback_capability": step.rollback_capability,
-                            "state": existing.state,
-                            "connector_mode": (existing.receipt or {}).get("connector_mode", connector_mode)
-                            if isinstance(existing.receipt, dict)
-                            else connector_mode,
-                            "environment": existing.environment or environment,
-                            "idempotency_key": idem_key,
-                            "payload_hash": phash,
-                            "simulated": existing.state == "simulated",
-                            "error": existing.error,
-                            "response_status": existing.response_status,
-                            "summary": existing.error or step.description or f"动作 `{step.capability}` 幂等重放（{existing.state}）",
-                        }
-                    existing_rec_id = existing.id
-                    existing_state = existing.state
-
-    # 1. 在非 simulated 环境下优先检查平台能力登记表，如有真实能力则经标准 endpoint_request 执行
-    if environment in ("test", "prod"):
-        try:
-            from app.capabilities.registry import endpoint_request
-            from app.db.base import SessionLocal
-            from app.db.models import Capability
-        except ImportError:
-            Capability = None  # type: ignore[assignment]
-            endpoint_request = None  # type: ignore[assignment]
-            SessionLocal = None  # type: ignore[assignment]
-
-        if Capability is not None and SessionLocal is not None and endpoint_request is not None:
-            async with SessionLocal() as cap_db:
-                cap_row = await cap_db.get(Capability, step.capability)
-                if cap_row is not None:
-                    connector_mode = "live_capability"
-                    try:
-                        ep_res = await endpoint_request(
-                            cap_db,
-                            cap_row,
-                            dict(step.args),
-                            environment=environment,
-                            idem_key=idem_key,
-                            on_behalf=actor,
-                            run_id=decision.run_id,
-                            node_id="decision_gate6",
-                        )
-                        response_status = ep_res.status
-                        response_body = ep_res.body
-                        if ep_res.unknown:
-                            eff_state = "unknown"
-                            error_text = ep_res.error or "外部系统响应超时或网络中断，结果未知"
-                        elif ep_res.error or (ep_res.status is not None and ep_res.status >= 400):
-                            eff_state = "failed"
-                            error_text = ep_res.error or f"外部能力返回 HTTP {ep_res.status}"
-                        else:
-                            eff_state = "simulated" if ep_res.environment == "simulated" else "confirmed"
-                    except Exception as exc:  # noqa: BLE001 - 真实执行报错严禁伪装成 confirmed
-                        eff_state = "failed"
-                        response_status = None
-                        error_text = f"外部能力执行异常：{exc}"
-
-    # 2. 落账或更新 ActionRecord（幂等键与 payload_hash 强一致）
-    if decision.run_id:
-        try:
-            from sqlalchemy import select
-            from app.db.base import SessionLocal, utcnow
-            from app.db.models import ActionRecord, Run
-        except ImportError:
-            SessionLocal = None  # type: ignore[assignment]
-
-        if SessionLocal is not None:
-            async with SessionLocal() as db:
-                run_row = await db.get(Run, decision.run_id)
-                if run_row is not None:
-                    existing = (
-                        await db.get(ActionRecord, existing_rec_id)
-                        if existing_rec_id
-                        else await db.scalar(select(ActionRecord).where(ActionRecord.idem_key == idem_key))
-                    )
-                    if existing is not None:
-                        if existing.payload_hash != phash:
-                            raise ValueError(
-                                f"幂等键 `{idem_key}` 已绑定其他动作参数（payload_hash 不一致），拒绝重复复用"
-                            )
-                        if existing_state == "failed":
-                            existing.attempt = int(existing.attempt or 1) + 1
-                            existing.state = eff_state
-                            existing.error = error_text
-                            existing.response_status = response_status
-                            existing.receipt = {
-                                "simulated": eff_state == "simulated",
-                                "connector_mode": connector_mode,
-                                "decision_id": decision.decision_id,
-                                "option_id": option_id,
-                                "response": response_body,
-                                "summary": error_text or step.description or f"已按 {environment} 环境更新动作 `{step.capability}`",
-                            }
-                            await db.commit()
-                        else:
-                            eff_state = existing.state
-                        action_id = existing.id
-                    else:
-                        rec = ActionRecord(
-                            action_key=akey,
-                            attempt=1,
-                            idem_key=idem_key,
-                            run_id=decision.run_id,
-                            node_id="decision_gate6",
-                            exec_no=step_index,
-                            capability=step.capability,
-                            environment=environment,
-                            payload_hash=phash,
-                            preview=step.args,
-                            state=eff_state,
-                            error=error_text,
-                            request_at=utcnow(),
-                            response_status=response_status,
-                            receipt={
-                                "simulated": eff_state == "simulated",
-                                "connector_mode": connector_mode,
-                                "decision_id": decision.decision_id,
-                                "option_id": option_id,
-                                "response": response_body,
-                                "summary": error_text or step.description or f"已按 {environment} 环境记录动作 `{step.capability}`",
-                            },
-                        )
-                        db.add(rec)
-                        await db.commit()
-                        action_id = rec.id
-
-    return {
-        "action_record_id": action_id,
-        "capability": step.capability,
-        "args": step.args,
-        "rollback_capability": step.rollback_capability,
-        "state": eff_state,
-        "connector_mode": connector_mode,
-        "environment": environment,
-        "idempotency_key": idem_key,
-        "payload_hash": phash,
-        "simulated": eff_state == "simulated",
-        "error": error_text,
-        "response_status": response_status,
-        "summary": error_text or step.description or f"动作 `{step.capability}` 已完成幂等落账（{eff_state}）",
-    }
+    return await get_decision_ports().approval.dispatch_action_step(
+        decision=decision,
+        option_id=option_id,
+        step=step,
+        step_index=step_index,
+        environment=environment,
+        explicit_idem_key=explicit_idem_key,
+        actor=actor,
+        idempotency_key=idem_key,
+        action_key=akey,
+        payload_hash=phash,
+    )
 
 
 async def _record_action_steps(

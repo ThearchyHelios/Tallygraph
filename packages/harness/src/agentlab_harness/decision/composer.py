@@ -23,6 +23,7 @@ from typing import Any
 from urllib.parse import quote
 
 from agentlab_harness.decision.constraints import ConstraintSyntaxError, validate_expression_ast
+from agentlab_harness.decision.ports import get_decision_ports
 from agentlab_harness.decision.schema import utc_iso
 from agentlab_harness.decision.semantics import (
     FRAMING_SYSTEM_PROMPT,
@@ -103,44 +104,14 @@ async def _try_llm_assess_framing(
     if not clean_q and turn_context is None:
         return fallback
 
-    try:
-        from langchain_core.messages import HumanMessage, SystemMessage
-        from app.providers.budget import DEFAULT_FALLBACK_MAX_TOKENS, MAX_OUTPUT_TOKENS, wrap_budget_fallback
-        from app.providers.factory import ModelSpec, build_chat_model, resolve_provider
-        from app.providers.mock_model import MockChatModel
-    except ImportError:
-        return fallback
-
-    try:
-        provider = await resolve_provider(db, None, None)
-    except Exception:  # noqa: BLE001
-        return fallback
-    if provider is None or getattr(provider, "kind", "") == "mock":
-        return fallback
-
-    model_id = str(provider.default_model or provider.name or "configured_llm")
     metrics_sig = ",".join(sorted(str(m.get("key") or "") for m in (discovered_metrics or [])[:8]))
     turn_q = str((turn_context or {}).get("question") or "")[:120]
     turn_tables = ",".join(sorted(str(t) for t in ((turn_context or {}).get("tables") or [])[:6]))
-    cache_key = (str(provider.id or provider.name or ""), model_id, mode, clean_q, turn_q, turn_tables, metrics_sig)
+    ports = get_decision_ports()
+    cache_key = (type(ports.llm).__name__, mode, clean_q, turn_q, turn_tables, metrics_sig)
     cached = _framing_cache_get(cache_key)
     if cached is not None:
         return cached
-
-    try:
-        spec = ModelSpec(provider=provider.name, temperature=0.0, max_tokens=MAX_OUTPUT_TOKENS)
-        model = build_chat_model(provider, spec)
-        if isinstance(model, MockChatModel):
-            return fallback
-        model = wrap_budget_fallback(
-            model,
-            spec,
-            model_id,
-            fallback=DEFAULT_FALLBACK_MAX_TOKENS,
-            provider=provider,
-        )
-    except Exception:  # noqa: BLE001
-        return fallback
 
     payload = build_framing_user_payload(
         problem=clean_q,
@@ -157,14 +128,14 @@ async def _try_llm_assess_framing(
     )
 
     try:
-        resp = await asyncio.wait_for(
-            model.ainvoke([SystemMessage(content=FRAMING_SYSTEM_PROMPT), HumanMessage(content=user_prompt)]),
-            timeout=30.0,
+        parsed, model_id, _note = await ports.llm.complete_json(
+            FRAMING_SYSTEM_PROMPT,
+            user_prompt,
+            temperature=0.0,
+            timeout_s=30.0,
         )
-        text = _extract_message_text(resp)
-        if not text:
+        if not parsed:
             return fallback
-        parsed = _extract_json_block(text)
         bp_keys = {
             str(b.get("key") or b.get("blueprint_id") or "")
             for b in (available_blueprints or [])
@@ -173,7 +144,7 @@ async def _try_llm_assess_framing(
         normalized = normalize_llm_framing_result(
             parsed,
             fallback_result=fallback,
-            model_id=model_id,
+            model_id=model_id or "configured_llm",
             available_blueprint_keys=bp_keys,
         )
         if normalized is None:
@@ -373,187 +344,15 @@ async def inspect_turn_decision_context(
     allowed_sids: set[str] | None = None,
     use_llm: bool = True,
 ) -> dict[str, Any] | None:
-    """读取问数轮次（`ConversationTurn`）的真实问题、回答摘要、查询快照统计与推荐预选资产。"""
-    from sqlalchemy import select
-    from app.api.conversations import ensure_conversation_access, turn_meta
-    from app.chat.turn_attribution import _collect_turn_query_evidence, _resolve_candidate_metric_for_turn
-    from app.data.entities import list_entities
-    from app.data.semantic_metrics import list_metrics
-    from app.db.models import ConversationTurn, DataSource
-
+    """通过 `FactSource.describe_turn` 读取问数轮次背景与定界预览（零 `app.*` 依赖）。"""
     clean_tid = str(turn_id or "").strip()
     if not clean_tid:
         return None
-
-    turn_row = await db.get(ConversationTurn, clean_tid)
-    if turn_row is None:
+    ports = get_decision_ports()
+    ctx = await ports.fact_source.describe_turn(clean_tid, principal=ports.current_principal())
+    if ctx is None:
         return None
-    await ensure_conversation_access(db, turn_row.conversation_id)
 
-    ev_cat, snaps = await _collect_turn_query_evidence(db, turn=turn_row)
-    meta = dict(turn_meta(turn_row) or {})
-
-    datasources_used: list[str] = []
-    tables_used: list[str] = []
-    queries_summary: list[dict[str, Any]] = []
-    numeric_highlights: list[dict[str, Any]] = []
-
-    for alias, snap in snaps[:4]:
-        src = str(snap.get("source") or "").strip()
-        sql = str(snap.get("sql") or "").strip()
-        cols = [str(c) for c in (snap.get("columns") or [])]
-        rows = list(snap.get("rows") or [])
-        if src and src not in datasources_used:
-            datasources_used.append(src)
-        for tbl in _extract_tables_from_sql(sql):
-            if tbl not in tables_used:
-                tables_used.append(tbl)
-        col_stats: dict[str, dict[str, Any]] = {}
-        for ci, cname in enumerate(cols):
-            vals = [v for r in rows if isinstance(r, (list, tuple)) and ci < len(r) and (v := _safe_float(r[ci])) is not None]
-            if vals:
-                st = _numeric_stats(vals)
-                if st:
-                    col_stats[cname] = st
-                    if not cname.lower().endswith(("id", "_id", "year", "month", "day")) and len(numeric_highlights) < 6:
-                        numeric_highlights.append(
-                            {
-                                "query": alias,
-                                "source": src,
-                                "column": cname,
-                                "latest": st["latest"],
-                                "mean": st["mean"],
-                                "sum": st["sum"],
-                                "count": st["count"],
-                                "cv": st["cv"],
-                            }
-                        )
-        sample_rows: list[dict[str, Any]] = []
-        for r in rows[:3]:
-            if isinstance(r, (list, tuple)):
-                sample_rows.append({cols[i] if i < len(cols) else f"c{i}": r[i] for i in range(min(len(r), 8))})
-            elif isinstance(r, Mapping):
-                sample_rows.append(dict(list(r.items())[:8]))
-        queries_summary.append(
-            {
-                "alias": alias,
-                "source": src,
-                "sql": sql[:500],
-                "columns": cols[:12],
-                "row_count": int(snap.get("row_count") if snap.get("row_count") is not None else len(rows)),
-                "sample_rows": sample_rows,
-                "numeric_stats": col_stats,
-            }
-        )
-
-    # 匹配口径：优先归因树显式指标 -> grounding 命中指标 -> 表名/列名重叠 -> 问题文本匹配
-    matched_metrics: list[dict[str, Any]] = []
-    seen_mk: set[str] = set()
-    try:
-        all_metrics = await list_metrics(db, status="enabled")
-    except Exception:  # noqa: BLE001
-        all_metrics = []
-    if allowed_sids is not None:
-        all_metrics = [m for m in all_metrics if m.source_id in allowed_sids]
-    metric_by_key = {m.key: m for m in all_metrics}
-
-    def _add_metric(m_obj: Any) -> None:
-        if m_obj is None or m_obj.key in seen_mk:
-            return
-        seen_mk.add(m_obj.key)
-        cls = classify_metric_decisionability(
-            key=m_obj.key,
-            name=m_obj.name,
-            description=getattr(m_obj, "description", "") or "",
-            table_name=getattr(m_obj, "table_name", "") or "",
-            unit=m_obj.unit or "",
-        )
-        matched_metrics.append(
-            {
-                "key": m_obj.key,
-                "name": m_obj.name,
-                "unit": m_obj.unit or "",
-                "source_id": m_obj.source_id,
-                "table_name": getattr(m_obj, "table_name", "") or "",
-                "decision_role": cls["decision_role"],
-                "decision_role_label": cls["decision_role_label"],
-                "actionable": cls["actionable"],
-                "dimension": cls["dimension"],
-            }
-        )
-
-    attribution_summaries: list[dict[str, Any]] = []
-    for tree in meta.get("attribution_trees") or []:
-        if not isinstance(tree, Mapping):
-            continue
-        mk = str(tree.get("metric_key") or "").strip()
-        if mk in metric_by_key:
-            _add_metric(metric_by_key[mk])
-        l0 = tree.get("stages", {}).get("l0_gate", {}) if isinstance(tree.get("stages"), Mapping) else {}
-        attribution_summaries.append(
-            {
-                "metric_key": mk,
-                "metric_name": str(tree.get("metric_name") or mk),
-                "verdict": str(l0.get("verdict_code") or tree.get("verdict") or ""),
-                "base_period": l0.get("base_period"),
-                "base_value": l0.get("base_value"),
-                "target_period": l0.get("target_period"),
-                "target_value": l0.get("target_value"),
-            }
-        )
-
-    grounding_meta = meta.get("grounding") if isinstance(meta.get("grounding"), Mapping) else {}
-    for gm in (grounding_meta.get("metrics") or []) if isinstance(grounding_meta, Mapping) else []:
-        if isinstance(gm, Mapping) and str(gm.get("key") or "") in metric_by_key:
-            _add_metric(metric_by_key[str(gm["key"])])
-
-    # 若查询命中了具体物理表，按表名与问题关键词优先匹配最相关的受管口径（避免把月报审计次数错配给客流查询）
-    tables_low = {t.lower() for t in tables_used}
-    q_low = str(getattr(turn_row, "question", "") or "").lower()
-    if tables_low:
-        scored_tbl_metrics: list[tuple[int, Any]] = []
-        for m in all_metrics:
-            mtbl = str(getattr(m, "table_name", "") or "").lower()
-            if mtbl and mtbl in tables_low:
-                sc = 10
-                if "total" in m.key.lower() or "合计" in (m.name or "") or "总" in (m.name or ""):
-                    sc += 15
-                tokens = [m.key.lower(), (m.name or "").lower(), *[str(a).lower() for a in (m.aliases or [])]]
-                if any(t and len(t) >= 2 and t in q_low for t in tokens):
-                    sc += 25
-                scored_tbl_metrics.append((sc, m))
-        scored_tbl_metrics.sort(key=lambda x: x[0], reverse=True)
-        for _, m in scored_tbl_metrics[:3]:
-            _add_metric(m)
-
-    if not matched_metrics:
-        cand = await _resolve_candidate_metric_for_turn(db, turn=turn_row)
-        if cand is not None and cand.key in metric_by_key:
-            _add_metric(cand)
-
-    # 匹配同一数据源下关联的业务实体
-    ds_ids_used: set[str] = set()
-    if datasources_used:
-        ds_rows = list((await db.execute(select(DataSource).where(DataSource.name.in_(datasources_used)))).scalars())
-        ds_ids_used = {d.id for d in ds_rows}
-    suggested_entities: list[str] = []
-    try:
-        all_ents = await list_entities(db)
-        for ent in all_ents:
-            ent_sids = {b.get("source_id") for b in (ent.bindings or []) if isinstance(b, Mapping) and b.get("source_id")}
-            if (ent_sids & ds_ids_used) or (ent.label and ent.label.lower() in q_low):
-                if ent.key not in suggested_entities:
-                    suggested_entities.append(ent.key)
-                    if len(suggested_entities) >= 3:
-                        break
-    except Exception:  # noqa: BLE001
-        pass
-
-    matched_metrics.sort(key=lambda m: (0 if m.get("actionable", True) else 1))
-    actionable_matched = [m for m in matched_metrics if m.get("actionable", True)]
-    raw_answer = str(getattr(turn_row, "answer", "") or "").strip()
-    answer_excerpt = re.sub(r"\s+", " ", raw_answer)[:420]
-    question_text = str(getattr(turn_row, "question", "") or "").strip()
     avail_bps: list[dict[str, Any]] = []
     try:
         from agentlab_harness.decision import get_active_decision_engine
@@ -564,34 +363,30 @@ async def inspect_turn_decision_context(
 
     framing_preview = await _try_llm_assess_framing(
         db,
-        problem=question_text,
+        problem=ctx.question,
         mode="turn",
-        turn_context={"question": question_text, "answer_excerpt": answer_excerpt, "tables": tables_used},
-        discovered_metrics=matched_metrics,
+        turn_context={"question": ctx.question, "answer_excerpt": ctx.answer_excerpt, "tables": ctx.tables},
+        discovered_metrics=ctx.matched_metrics,
         available_blueprints=avail_bps,
         use_llm=use_llm,
     )
+    suggestions = dict(ctx.suggestions or {})
+    suggestions["problem_hint"] = ctx.question if framing_preview.get("status") == "ready" else ""
 
     return {
-        "turn_id": turn_row.id,
-        "conversation_id": turn_row.conversation_id,
-        "question": question_text,
-        "answer_excerpt": answer_excerpt,
-        "query_count": len(ev_cat),
-        "datasources": datasources_used,
-        "tables": tables_used,
-        "queries": queries_summary,
-        "numeric_highlights": numeric_highlights,
-        "matched_metrics": matched_metrics,
-        "attribution_summaries": attribution_summaries,
+        "turn_id": ctx.turn_id,
+        "conversation_id": ctx.conversation_id,
+        "question": ctx.question,
+        "answer_excerpt": ctx.answer_excerpt,
+        "query_count": ctx.query_count,
+        "datasources": list(ctx.datasources),
+        "tables": list(ctx.tables),
+        "queries": list(ctx.queries),
+        "numeric_highlights": list(ctx.numeric_highlights),
+        "matched_metrics": list(ctx.matched_metrics),
+        "attribution_summaries": list(ctx.attribution_summaries),
         "framing_preview": framing_preview,
-        "suggestions": {
-            "datasource": datasources_used[0] if datasources_used else "",
-            "table": tables_used[0] if tables_used else "",
-            "metric_keys": [m["key"] for m in actionable_matched[:2]],
-            "entity_keys": suggested_entities[:2],
-            "problem_hint": question_text if framing_preview.get("status") == "ready" else "",
-        },
+        "suggestions": suggestions,
     }
 
 
@@ -1327,36 +1122,8 @@ async def _try_llm_compose_decision(
     discovered_entities: list[dict[str, Any]],
     empirical_cv: float,
 ) -> tuple[dict[str, Any] | None, str | None, str]:
-    """当工作区已配置真实模型接入时，调用语言模型进行业务语义建模，再交由 AST + 量纲确定性门禁校验。"""
-    try:
-        from langchain_core.messages import HumanMessage, SystemMessage
-        from app.providers.budget import DEFAULT_FALLBACK_MAX_TOKENS, MAX_OUTPUT_TOKENS, wrap_budget_fallback
-        from app.providers.factory import ModelSpec, build_chat_model, resolve_provider
-    except ImportError:
-        return None, None, "独立运行模式未挂载模型接入"
-
-    try:
-        provider = await resolve_provider(db, None, None)
-    except Exception as exc:  # noqa: BLE001
-        return None, None, f"解析模型接入失败：{exc}"
-    if provider is None or getattr(provider, "kind", "") == "mock":
-        return None, None, "当前工作区未启用外部语言模型接入"
-
-    try:
-        # 放开 max_tokens 至 128K 兼顾思考型模型（reasoning_content）与完整建模 JSON 正文；
-        # 若上游模型接入不接受 128K，经 BudgetFallback 自动退回 8192，不传不兼容的 thinking 参数
-        model_id = str(provider.default_model or provider.name or "configured_llm")
-        spec = ModelSpec(provider=provider.name, temperature=0.1, max_tokens=MAX_OUTPUT_TOKENS)
-        model = build_chat_model(provider, spec)
-        model = wrap_budget_fallback(
-            model,
-            spec,
-            model_id,
-            fallback=DEFAULT_FALLBACK_MAX_TOKENS,
-            provider=provider,
-        )
-    except Exception as exc:  # noqa: BLE001
-        return None, None, f"初始化模型失败：{exc}"
+    """通过 `LLMPort.complete_json` 调用模型做业务语义建模，再交由 AST + 量纲确定性门禁校验（零 `app.*` 依赖）。"""
+    ports = get_decision_ports()
 
     context_summary: dict[str, Any] = {
         "user_problem": clean_problem,
@@ -1410,29 +1177,22 @@ async def _try_llm_compose_decision(
         + json.dumps(context_summary, ensure_ascii=False)
     )
 
-    try:
-        resp = await asyncio.wait_for(
-            model.ainvoke([SystemMessage(content=sys_prompt), HumanMessage(content=user_prompt)]),
-            timeout=55.0,
-        )
-        content = _extract_message_text(resp)
-        if not content:
-            return None, model_id, f"模型「{model_id}」未返回有效正文，已改用确定性结构化模型"
-        parsed = _extract_json_block(content)
-        if not parsed:
-            return None, model_id, f"模型「{model_id}」输出非标准 JSON，已改用确定性结构化模型"
-        validated = _validate_and_normalize_llm_draft(
-            parsed,
-            clean_problem=clean_problem,
-            empirical_cv=empirical_cv,
-        )
-        if validated is None:
-            return None, model_id, f"模型「{model_id}」生成的公式未通过 AST/量纲校验门禁，已安全回退为确定性结构化模型"
-        return validated, model_id, f"已由模型「{model_id}」完成语义建模，并通过 AST 语法、量纲一致性与确定性干跑三重校验"
-    except asyncio.TimeoutError:
-        return None, model_id, f"模型「{model_id}」语义建模超时（55 秒），已切换为确定性结构化模型"
-    except Exception as exc:  # noqa: BLE001
-        return None, model_id, f"模型「{model_id}」调用异常（{type(exc).__name__}），已切换为确定性结构化模型"
+    parsed, model_id, diag_note = await ports.llm.complete_json(
+        sys_prompt,
+        user_prompt,
+        temperature=0.1,
+        timeout_s=55.0,
+    )
+    if not parsed:
+        return None, model_id, diag_note
+    validated = _validate_and_normalize_llm_draft(
+        parsed,
+        clean_problem=clean_problem,
+        empirical_cv=empirical_cv,
+    )
+    if validated is None:
+        return None, model_id, f"模型「{model_id or 'LLM'}」生成的公式未通过 AST/量纲校验门禁，已安全回退为确定性结构化模型"
+    return validated, model_id, f"已由模型「{model_id or 'LLM'}」完成语义建模，并通过 AST 语法、量纲一致性与确定性干跑三重校验"
 
 
 def _instantiate_blueprint_core(
@@ -1595,331 +1355,245 @@ async def draft_decision_from_problem_or_data(
 
     framing_eval: dict[str, Any] | None = None
 
-    # 1. 连接主平台资产库（严格遵循权限隔离；独立包模式下自动跳过）
+    # 1. 通过 DecisionPorts 端口连接资产库、问数轮次与语言模型（零 app.* 依赖）
+    ports = get_decision_ports()
+    principal = ports.current_principal()
+
+    # 1a. 若从问数轮次进入（turn_id），通过 FactSource.describe_turn 读取真实快照
+    if turn_id:
+        try:
+            turn_context = await inspect_turn_decision_context(None, turn_id, use_llm=use_llm)
+            if turn_context is not None:
+                if not clean_problem and turn_context.get("question"):
+                    clean_problem = str(turn_context["question"])
+                data_profile["from_turn"] = turn_context
+                highlights = turn_context.get("numeric_highlights") or []
+                if highlights:
+                    h0 = highlights[0]
+                    h0_col = str(h0.get("column") or "")
+                    h0_cls = classify_metric_decisionability(key=h0_col, name=h0_col)
+                    if h0_cls["actionable"]:
+                        empirical_scale = float(h0["mean"] if h0.get("count", 0) > 1 else h0["latest"])
+                        if h0.get("count", 0) >= 3 and h0.get("cv", 0) > 0:
+                            empirical_cv = float(h0["cv"])
+                        primary_metric_label = h0_col
+                        primary_baseline_source = f"问数轮次快照（{turn_id[:8]} · {h0.get('source')}.{h0_col}）"
+                        is_baseline_grounded = True
+                        notes.append(f"已从问数轮次读取 {turn_context['query_count']} 份真实查询快照，提取实测基线与波动分布。")
+                    else:
+                        notes.append(f"问数轮次快照中的列「{h0_col}」属于系统观测计数，已保留为背景参考但未自动绑作优化基线。")
+                sugg = turn_context.get("suggestions") or {}
+                if not metric_keys and sugg.get("metric_keys"):
+                    metric_keys = list(sugg["metric_keys"])
+                if not datasource and not table and sugg.get("datasource") and sugg.get("table"):
+                    datasource = str(sugg["datasource"])
+                    table = str(sugg["table"])
+                if not entity_keys and sugg.get("entity_keys"):
+                    entity_keys = list(sugg["entity_keys"])
+        except Exception as exc:  # noqa: BLE001
+            notes.append(f"读取问数轮次快照时跳过受限项：{exc}")
+
+    # 1b. 通过 CatalogPort 拉取并剖析指定或自动匹配的受管语义指标
     try:
-        from sqlalchemy import select
-        from app.api import deps
-        from app.data.engine import QueryLimits, masked_columns, run_query
-        from app.data.entities import list_entities
-        from app.data.guard import check as check_sql_guard
-        from app.data.semantic_metrics import authorized_metric_source_ids, compile_metric_sql, get_metric, list_metrics
-        from app.db.base import SessionLocal
-        from app.db.models import DataSource
+        all_metrics = await ports.catalog.list_metrics(principal=principal)
+    except Exception:  # noqa: BLE001
+        all_metrics = []
 
-        principal = deps.current_principal()
-        is_restr = deps.restricted()
+    target_m_keys = list(metric_keys or [])
+    if clean_problem and len(target_m_keys) < 2:
+        q_low = clean_problem.lower()
+        for m in all_metrics:
+            if m.key in target_m_keys or not m.actionable:
+                continue
+            tokens = [m.key.lower(), (m.name or "").lower(), *[str(a).lower() for a in (m.aliases or [])]]
+            if any(t and len(t) >= 2 and t in q_low for t in tokens):
+                target_m_keys.append(m.key)
+                if len(target_m_keys) >= 3:
+                    break
 
-        async with SessionLocal() as db:
-            allowed_sids = await authorized_metric_source_ids(db, principal) if is_restr else None
-
-            # 1a. 若从问数轮次进入（turn_id），读取真实 ConversationTurn 与该轮查询快照
-            if turn_id:
-                try:
-                    turn_context = await inspect_turn_decision_context(
-                        db, turn_id, allowed_sids=allowed_sids, use_llm=use_llm
-                    )
-                    if turn_context is not None:
-                        if not clean_problem and turn_context.get("question"):
-                            clean_problem = str(turn_context["question"])
-                        data_profile["from_turn"] = turn_context
-                        highlights = turn_context.get("numeric_highlights") or []
-                        if highlights:
-                            h0 = highlights[0]
-                            h0_col = str(h0.get("column") or "")
-                            h0_cls = classify_metric_decisionability(key=h0_col, name=h0_col)
-                            if h0_cls["actionable"]:
-                                empirical_scale = float(h0["mean"] if h0.get("count", 0) > 1 else h0["latest"])
-                                if h0.get("count", 0) >= 3 and h0.get("cv", 0) > 0:
-                                    empirical_cv = float(h0["cv"])
-                                primary_metric_label = h0_col
-                                primary_baseline_source = f"问数轮次快照（{turn_id[:8]} · {h0.get('source')}.{h0_col}）"
-                                is_baseline_grounded = True
-                                notes.append(f"已从问数轮次读取 {turn_context['query_count']} 份真实查询快照，提取实测基线与波动分布。")
-                            else:
-                                notes.append(f"问数轮次快照中的列「{h0_col}」属于系统观测计数，已保留为背景参考但未自动绑作优化基线。")
-                        sugg = turn_context.get("suggestions") or {}
-                        if not metric_keys and sugg.get("metric_keys"):
-                            metric_keys = list(sugg["metric_keys"])
-                        if not datasource and not table and sugg.get("datasource") and sugg.get("table"):
-                            datasource = str(sugg["datasource"])
-                            table = str(sugg["table"])
-                        if not entity_keys and sugg.get("entity_keys"):
-                            entity_keys = list(sugg["entity_keys"])
-                except Exception as exc:  # noqa: BLE001
-                    notes.append(f"读取问数轮次快照时跳过受限项：{exc}")
-
-            # 1b. 拉取并剖析指定或自动匹配的受管语义指标（保留真实单位与历史波动）
-            try:
-                all_metrics = await list_metrics(db, status="enabled")
-            except Exception:  # noqa: BLE001
-                all_metrics = []
-            if allowed_sids is not None:
-                all_metrics = [m for m in all_metrics if m.source_id in allowed_sids]
-
-            target_m_keys = list(metric_keys or [])
-            if clean_problem and len(target_m_keys) < 2:
-                q_low = clean_problem.lower()
-                for m in all_metrics:
-                    if m.key in target_m_keys:
-                        continue
-                    m_pre_cls = classify_metric_decisionability(
-                        key=m.key,
-                        name=m.name,
-                        description=getattr(m, "description", "") or "",
-                        table_name=getattr(m, "table_name", "") or "",
-                        unit=m.unit or "",
-                    )
-                    if not m_pre_cls["actionable"]:
-                        continue
-                    tokens = [m.key.lower(), (m.name or "").lower(), *[str(a).lower() for a in (m.aliases or [])]]
-                    if any(t and len(t) >= 2 and t in q_low for t in tokens):
-                        target_m_keys.append(m.key)
-                        if len(target_m_keys) >= 3:
-                            break
-
-            metric_stats: list[dict[str, Any]] = []
-            for mk in target_m_keys[:4]:
-                try:
-                    m = await get_metric(db, mk)
-                    if m is None or m.status != "enabled":
-                        continue
-                    if allowed_sids is not None and m.source_id not in allowed_sids:
-                        continue
-                    ds = await db.get(DataSource, m.source_id)
-                    if ds is None or not ds.enabled:
-                        continue
-                    has_date = bool(getattr(m, "date_column", None))
-                    compiled_sql, _ = compile_metric_sql(
-                        m,
-                        source=ds,
-                        group_by_date=has_date,
-                        limit=60 if has_date else 5,
-                    )
-                    safe_sql = check_sql_guard(str(compiled_sql), readonly=True, source_name=ds.name, dialect=ds.kind or "sqlite")
-                    qres = await run_query(ds, safe_sql, limits=QueryLimits(max_rows=60), principal=principal)
-                    rows = list(qres.rows or [])
-                    cols = list(qres.columns or [])
-                    num_vals: list[float] = []
-                    if rows:
-                        val_idx = len(cols) - 1 if len(cols) >= 1 else 0
-                        for r in rows:
-                            raw_v = r[val_idx] if isinstance(r, (list, tuple)) and val_idx < len(r) else (list(r.values())[-1] if isinstance(r, dict) and r else None)
-                            fv = _safe_float(raw_v)
-                            if fv is not None:
-                                num_vals.append(fv)
-                    st = _numeric_stats(num_vals)
-                    m_unit = str(m.unit or "").strip()
-                    m_cls = classify_metric_decisionability(
-                        key=m.key,
-                        name=m.name,
-                        description=getattr(m, "description", "") or "",
-                        table_name=getattr(m, "table_name", "") or "",
-                        unit=m_unit,
-                    )
-                    discovered_metrics.append(
-                        {
-                            "key": m.key,
-                            "name": m.name,
-                            "unit": m_unit,
-                            "table_name": getattr(m, "table_name", "") or "",
-                            "decision_role": m_cls["decision_role"],
-                            "decision_role_label": m_cls["decision_role_label"],
-                            "actionable": m_cls["actionable"],
-                            "dimension": m_cls["dimension"],
-                            "stats": st,
-                        }
-                    )
-                    metric_stats.append({"key": m.key, "name": m.name, "unit": m_unit, "decision_role": m_cls["decision_role"], "stats": st})
-                    uri = f"metric://{m.key}"
-                    if uri not in context_refs:
-                        context_refs.append(uri)
-                    if st:
-                        # 优先以经营结果指标（outcome_kpi）定标；受管蓝图模式绝不用内部观测计数抢占业务基线
-                        allow_ground_this = m_cls["actionable"] or (selected_bp is None and not is_baseline_grounded)
-                        should_take = allow_ground_this and (
-                            (not is_baseline_grounded)
-                            or (not primary_metric_unit)
-                            or (m_cls["actionable"] and not discovered_metrics[0].get("actionable", True))
-                        )
-                        if should_take:
-                            if _is_currency_unit(m_unit):
-                                empirical_scale = float(st["sum"] if has_date and st["count"] <= 12 else st["mean"] * max(1, min(30, st["count"])))
-                            else:
-                                empirical_scale = float(st["mean"] if st["count"] >= 2 else st["latest"])
-                            primary_metric_label = m.name
-                            primary_metric_unit = m_unit
-                            primary_baseline_source = f"受管口径「{m.name}」（metric://{m.key}，近 {st['count']} 期均值）"
-                            is_baseline_grounded = True
-                        if st.get("count", 0) >= 3 and st.get("cv", 0) > 0:
-                            empirical_cv = float(st["cv"])
-                except Exception:  # noqa: BLE001
-                    continue
-            if metric_stats:
-                data_profile["metrics"] = metric_stats
-                notes.append(f"已实时拉取 {len(metric_stats)} 项受管口径指标的历史数据（保留真实业务单位）用于基线与波动拟合。")
-
-            # 1c. 若指定了数据源 + 物理表（Data-First），抽样统计数值列并尊重数据目录语义
-            if datasource and table:
-                ds = (
-                    await db.execute(select(DataSource).where((DataSource.name == datasource) | (DataSource.id == datasource)))
-                ).scalar_one_or_none()
-                if ds is not None and ds.enabled and (allowed_sids is None or ds.id in allowed_sids):
-                    from app.data import catalog as data_catalog
-
-                    schema_tables = ((ds.schema_cache or {}).get("tables") or {}) if isinstance(ds.schema_cache, dict) else {}
-                    if table in schema_tables or re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", table):
-                        safe_tbl = table if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", table) else None
-                        if safe_tbl:
-                            sample_sql = f"SELECT * FROM {safe_tbl} LIMIT 300"
-                            safe_sql = check_sql_guard(sample_sql, readonly=True, source_name=ds.name, dialect=ds.kind or "sqlite")
-                            qres = await run_query(ds, safe_sql, limits=QueryLimits(max_rows=300), principal=principal)
-                            cols = list(qres.columns or [])
-                            rows = list(qres.rows or [])
-                            masks = {c.lower() for c in masked_columns(ds.options)}
-                            col_stats: dict[str, dict[str, Any]] = {}
-                            for ci, cname in enumerate(cols):
-                                if str(cname).lower() in masks:
-                                    continue
-                                vals = [
-                                    v
-                                    for r in rows
-                                    if isinstance(r, (list, tuple)) and ci < len(r) and (v := _safe_float(r[ci])) is not None
-                                ]
-                                if len(vals) >= 2:
-                                    st = _numeric_stats(vals)
-                                    if st:
-                                        col_stats[str(cname)] = st
-                            cat_entry = await data_catalog.read_entry(db, ds.id, safe_tbl)
-                            best_col, best_label, best_unit, best_is_additive = _pick_best_table_column(
-                                col_stats,
-                                cat_entry=cat_entry,
-                                problem=clean_problem,
-                            )
-                            data_profile["table"] = {
-                                "datasource": ds.name,
-                                "table": safe_tbl,
-                                "sampled_rows": len(rows),
-                                "has_catalog": cat_entry is not None,
-                                "primary_column": best_col,
-                                "primary_label": best_label,
-                                "primary_unit": best_unit,
-                                "numeric_columns": col_stats,
-                            }
-                            if best_col:
-                                bst = col_stats[best_col]
-                                best_col_cls = classify_metric_decisionability(key=best_col, name=best_label or best_col, unit=best_unit)
-                                # 仅在尚未通过受管口径定标且该列非系统观测计数时，才由物理表抽样列绑定基线，杜绝 publish_count 误绑定！
-                                if not is_baseline_grounded and (best_col_cls["actionable"] or selected_bp is None):
-                                    empirical_scale = float(bst["sum"] if (_is_currency_unit(best_unit) and best_is_additive) else bst["mean"])
-                                    primary_metric_label = best_label or best_col
-                                    primary_metric_unit = best_unit
-                                    primary_baseline_source = f"数据表 `{ds.name}.{safe_tbl}.{best_col}`（抽样 {len(rows)} 行）"
-                                    is_baseline_grounded = True
-                                    agg_fn = "SUM" if (_is_currency_unit(best_unit) and best_is_additive) else "AVG"
-                                    target_fact_key = "base_revenue" if _is_currency_unit(best_unit) else "baseline_metric"
-                                    agg_sql = f"SELECT {agg_fn}({best_col}) AS {target_fact_key} FROM {safe_tbl}"
-                                    fact_bindings[target_fact_key] = f"sql://{ds.name}?sql={quote(agg_sql)}"
-                                if empirical_cv is None and bst.get("cv", 0) > 0:
-                                    empirical_cv = float(bst["cv"])
-                            notes.append(f"已从数据表 `{ds.name}.{safe_tbl}` 抽样 {len(rows)} 行并拟合真实波动参数。")
-
-            # 1d. 匹配已确认标准业务实体（注入本体硬约束与动作模板）
-            try:
-                all_ents = await list_entities(db)
-            except Exception:  # noqa: BLE001
-                all_ents = []
-            target_e_keys = set(entity_keys or [])
-            if not target_e_keys and clean_problem:
-                q_low = clean_problem.lower()
-                for ent in all_ents:
-                    if ent.key.lower() in q_low or (ent.label and ent.label.lower() in q_low):
-                        target_e_keys.add(ent.key)
-            for ent in all_ents:
-                if ent.key in target_e_keys:
-                    if allowed_sids is not None:
-                        ent_sids = {
-                            b.get("source_id")
-                            for b in (ent.bindings or [])
-                            if isinstance(b, dict) and b.get("source_id")
-                        }
-                        if ent_sids and not (ent_sids & allowed_sids):
-                            continue
-                    discovered_entities.append(
-                        {
-                            "key": ent.key,
-                            "label": ent.label,
-                            "constraint_count": len([c for c in (ent.constraint_rules or []) if isinstance(c, dict) and c.get("status") in ("confirmed", "verified")]),
-                            "action_count": len([a for a in (ent.action_bindings or []) if isinstance(a, dict) and a.get("status") in ("confirmed", "verified")]),
-                        }
-                    )
-                    uri = f"entity://{ent.key}"
-                    if uri not in context_refs:
-                        context_refs.append(uri)
-
-            # 1d.5 Stage 1 可决策性定界闸门（Gate 1 Framing）：优先由 LLM 做意图语义判定，拦截纯查数/看总结与纯观测日志指标
-            framing_metrics = discovered_metrics or list((turn_context or {}).get("matched_metrics") or [])
-            framing_eval = await _try_llm_assess_framing(
-                db,
-                problem=clean_problem,
-                mode=mode,
-                turn_context=turn_context,
-                discovered_metrics=framing_metrics,
-                available_blueprints=all_blueprints,
-                has_explicit_blueprint=selected_bp is not None,
-                use_llm=use_llm,
+    metric_stats: list[dict[str, Any]] = []
+    for mk in target_m_keys[:4]:
+        try:
+            m = await ports.catalog.get_metric_history(mk, limit=60, principal=principal)
+            if m is None:
+                continue
+            st = dict(m.stats or {})
+            m_unit = str(m.unit or "").strip()
+            m_cls = classify_metric_decisionability(
+                key=m.key,
+                name=m.name,
+                description=m.description,
+                table_name=m.table_name,
+                unit=m_unit,
+                explicit_role=m.decision_role,
             )
-            if framing_eval["status"] == "needs_framing" and not force_draft:
-                return {
-                    "status": "needs_framing",
-                    "mode": mode,
-                    "framing": framing_eval,
-                    "turn_context": turn_context,
-                    "discovered_metrics": discovered_metrics,
-                    "discovered_entities": discovered_entities,
-                    "data_profile": data_profile,
-                    "suggested_blueprints": [
-                        {
-                            "blueprint_id": b["blueprint_id"],
-                            "key": b.get("key"),
-                            "name": b["name"],
-                            "industry": b.get("industry", ""),
-                            "description": b.get("description", ""),
-                        }
-                        for b in all_blueprints[:4]
-                    ],
-                    "notes": notes,
+            discovered_metrics.append(
+                {
+                    "key": m.key,
+                    "name": m.name,
+                    "unit": m_unit,
+                    "table_name": m.table_name,
+                    "decision_role": m_cls["decision_role"],
+                    "decision_role_label": m_cls["decision_role_label"],
+                    "actionable": m_cls["actionable"],
+                    "dimension": m_cls["dimension"],
+                    "stats": st,
                 }
-            if framing_eval.get("judged_by") == "llm" and framing_eval.get("status") == "ready":
-                notes.append(
-                    f"阶段 1 语义闸门已由模型「{framing_eval.get('judge_model') or 'LLM'}」判定放行：{framing_eval.get('reason') or '已明确行动目标'}"
-                )
-
-            # 1e. 若未指定受管蓝图、配置了真实 LLM 接入且未命中强约束垂直求解器，优先使用语言模型按真实业务语义动态建模
-            cv_preview = float(empirical_cv) if (empirical_cv and 0.02 <= empirical_cv <= 0.60) else 0.12
-            pre_arch = _classify_problem_archetype(
-                clean_problem,
-                primary_unit=primary_metric_unit,
-                has_non_currency_metric=bool(is_baseline_grounded and not _is_currency_unit(primary_metric_unit)),
             )
-            if selected_bp is None and use_llm and pre_arch not in ("mfg_rush_order", "inv_slow_moving", "proc_supplier_alloc", "universal_allocation"):
-                llm_draft, llm_model_name, llm_diag_note = await _try_llm_compose_decision(
-                    db,
-                    clean_problem=clean_problem,
-                    turn_context=turn_context,
-                    discovered_metrics=discovered_metrics,
-                    table_profile=data_profile.get("table"),
-                    discovered_entities=discovered_entities,
-                    empirical_cv=cv_preview,
+            metric_stats.append({"key": m.key, "name": m.name, "unit": m_unit, "decision_role": m_cls["decision_role"], "stats": st})
+            uri = f"metric://{m.key}"
+            if uri not in context_refs:
+                context_refs.append(uri)
+            if st:
+                allow_ground_this = m_cls["actionable"] or (selected_bp is None and not is_baseline_grounded)
+                should_take = allow_ground_this and (
+                    (not is_baseline_grounded)
+                    or (not primary_metric_unit)
+                    or (m_cls["actionable"] and not discovered_metrics[0].get("actionable", True))
                 )
-                if llm_draft is not None:
-                    llm_status = "used"
-                    notes.append(llm_diag_note)
-                elif llm_diag_note:
-                    llm_status = "failed_fallback" if llm_model_name else "skipped_unconfigured"
-                    if llm_model_name:
-                        notes.append(llm_diag_note)
-    except ImportError:
-        pass
+                if should_take:
+                    if _is_currency_unit(m_unit):
+                        empirical_scale = float(st["sum"] if st.get("count", 0) <= 12 else st["mean"] * max(1, min(30, st.get("count", 1))))
+                    else:
+                        empirical_scale = float(st["mean"] if st.get("count", 0) >= 2 else st["latest"])
+                    primary_metric_label = m.name
+                    primary_metric_unit = m_unit
+                    primary_baseline_source = f"受管口径「{m.name}」（metric://{m.key}，近 {st['count']} 期均值）"
+                    is_baseline_grounded = True
+                if st.get("count", 0) >= 3 and st.get("cv", 0) > 0:
+                    empirical_cv = float(st["cv"])
+        except Exception:  # noqa: BLE001
+            continue
+    if metric_stats:
+        data_profile["metrics"] = metric_stats
+        notes.append(f"已实时拉取 {len(metric_stats)} 项受管口径指标的历史数据（保留真实业务单位）用于基线与波动拟合。")
+
+    # 1c. 若指定了数据源 + 物理表，通过 FactSource.sample_table 抽样统计数值列
+    if datasource and table:
+        try:
+            tbl_sample = await ports.fact_source.sample_table(datasource, table, limit=300, principal=principal)
+        except Exception:  # noqa: BLE001
+            tbl_sample = None
+        if tbl_sample is not None:
+            col_stats = dict(tbl_sample.numeric_columns or {})
+            best_col = tbl_sample.primary_column
+            best_label = tbl_sample.primary_label
+            best_unit = tbl_sample.primary_unit
+            best_is_additive = tbl_sample.primary_is_additive
+            data_profile["table"] = {
+                "datasource": tbl_sample.datasource,
+                "table": tbl_sample.table,
+                "sampled_rows": tbl_sample.sampled_rows,
+                "has_catalog": tbl_sample.has_catalog,
+                "primary_column": best_col,
+                "primary_label": best_label,
+                "primary_unit": best_unit,
+                "numeric_columns": col_stats,
+            }
+            if best_col and best_col in col_stats:
+                bst = col_stats[best_col]
+                best_col_cls = classify_metric_decisionability(key=best_col, name=best_label or best_col, unit=best_unit)
+                if not is_baseline_grounded and (best_col_cls["actionable"] or selected_bp is None):
+                    empirical_scale = float(bst["sum"] if (_is_currency_unit(best_unit) and best_is_additive) else bst["mean"])
+                    primary_metric_label = best_label or best_col
+                    primary_metric_unit = best_unit
+                    primary_baseline_source = f"数据表 `{tbl_sample.datasource}.{tbl_sample.table}.{best_col}`（抽样 {tbl_sample.sampled_rows} 行）"
+                    is_baseline_grounded = True
+                    agg_fn = "SUM" if (_is_currency_unit(best_unit) and best_is_additive) else "AVG"
+                    target_fact_key = "base_revenue" if _is_currency_unit(best_unit) else "baseline_metric"
+                    agg_sql = f"SELECT {agg_fn}({best_col}) AS {target_fact_key} FROM {tbl_sample.table}"
+                    fact_bindings[target_fact_key] = f"sql://{tbl_sample.datasource}?sql={quote(agg_sql)}"
+                if empirical_cv is None and bst.get("cv", 0) > 0:
+                    empirical_cv = float(bst["cv"])
+            notes.append(f"已从数据表 `{tbl_sample.datasource}.{tbl_sample.table}` 抽样 {tbl_sample.sampled_rows} 行并拟合真实波动参数。")
+
+    # 1d. 匹配已确认标准业务实体
+    try:
+        all_ents = await ports.catalog.list_entities(principal=principal)
+    except Exception:  # noqa: BLE001
+        all_ents = []
+    target_e_keys = set(entity_keys or [])
+    if not target_e_keys and clean_problem:
+        q_low = clean_problem.lower()
+        for ent in all_ents:
+            if ent.key.lower() in q_low or (ent.label and ent.label.lower() in q_low):
+                target_e_keys.add(ent.key)
+    for ent in all_ents:
+        if ent.key in target_e_keys:
+            discovered_entities.append(
+                {
+                    "key": ent.key,
+                    "label": ent.label,
+                    "constraint_count": ent.constraint_count,
+                    "action_count": ent.action_count,
+                }
+            )
+            uri = f"entity://{ent.key}"
+            if uri not in context_refs:
+                context_refs.append(uri)
+
+    # 1d.5 Stage 1 可决策性定界闸门（Gate 1 Framing）
+    framing_metrics = discovered_metrics or list((turn_context or {}).get("matched_metrics") or [])
+    framing_eval = await _try_llm_assess_framing(
+        None,
+        problem=clean_problem,
+        mode=mode,
+        turn_context=turn_context,
+        discovered_metrics=framing_metrics,
+        available_blueprints=all_blueprints,
+        has_explicit_blueprint=selected_bp is not None,
+        use_llm=use_llm,
+    )
+    if framing_eval["status"] == "needs_framing" and not force_draft:
+        return {
+            "status": "needs_framing",
+            "mode": mode,
+            "framing": framing_eval,
+            "turn_context": turn_context,
+            "discovered_metrics": discovered_metrics,
+            "discovered_entities": discovered_entities,
+            "data_profile": data_profile,
+            "suggested_blueprints": [
+                {
+                    "blueprint_id": b["blueprint_id"],
+                    "key": b.get("key"),
+                    "name": b["name"],
+                    "industry": b.get("industry", ""),
+                    "description": b.get("description", ""),
+                }
+                for b in all_blueprints[:4]
+            ],
+            "notes": notes,
+        }
+    if framing_eval.get("judged_by") == "llm" and framing_eval.get("status") == "ready":
+        notes.append(
+            f"阶段 1 语义闸门已由模型「{framing_eval.get('judge_model') or 'LLM'}」判定放行：{framing_eval.get('reason') or '已明确行动目标'}"
+        )
+
+    # 1e. 若未指定受管蓝图、配置了真实 LLM 接入且未命中强约束垂直求解器，优先使用语言模型按真实业务语义动态建模
+    cv_preview = float(empirical_cv) if (empirical_cv and 0.02 <= empirical_cv <= 0.60) else 0.12
+    pre_arch = _classify_problem_archetype(
+        clean_problem,
+        primary_unit=primary_metric_unit,
+        has_non_currency_metric=bool(is_baseline_grounded and not _is_currency_unit(primary_metric_unit)),
+    )
+    if selected_bp is None and use_llm and pre_arch not in ("mfg_rush_order", "inv_slow_moving", "proc_supplier_alloc", "universal_allocation"):
+        llm_draft, llm_model_name, llm_diag_note = await _try_llm_compose_decision(
+            None,
+            clean_problem=clean_problem,
+            turn_context=turn_context,
+            discovered_metrics=discovered_metrics,
+            table_profile=data_profile.get("table"),
+            discovered_entities=discovered_entities,
+            empirical_cv=cv_preview,
+        )
+        if llm_draft is not None:
+            llm_status = "used"
+            notes.append(llm_diag_note)
+        elif llm_diag_note:
+            llm_status = "failed_fallback" if llm_model_name else "skipped_unconfigured"
+            if llm_model_name:
+                notes.append(llm_diag_note)
 
     # 独立模式（无 app DB）下的 Gate 1 兜底检查：若上面已由 LLM 或规则完成定界则直接复用，避免回退规则推翻模型判定
     framing_final = (

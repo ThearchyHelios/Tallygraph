@@ -1,0 +1,281 @@
+"""平台问数轮次背景提取器（实现 `FactSource.describe_turn`）。
+
+复用 `app.chat.turn_attribution` 的公开接口提取轮次查询快照、数值高亮、关联指标与实体，
+不含任何演示数据集硬编码关键词。
+"""
+from __future__ import annotations
+
+import math
+import re
+from collections.abc import Mapping
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from agentlab_harness.decision.ports import TurnContext
+from agentlab_harness.decision.semantics import classify_metric_decisionability
+
+
+def _safe_float(v: Any) -> float | None:
+    if isinstance(v, bool) or v is None:
+        return None
+    if isinstance(v, (int, float)):
+        f = float(v)
+        return f if math.isfinite(f) else None
+    try:
+        f = float(str(v).strip().replace(",", ""))
+        return f if math.isfinite(f) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _numeric_stats(values: list[float]) -> dict[str, Any]:
+    clean = [float(v) for v in values if isinstance(v, (int, float)) and math.isfinite(float(v))]
+    if not clean:
+        return {}
+    n = len(clean)
+    mean = sum(clean) / n
+    var = sum((x - mean) ** 2 for x in clean) / max(1, n - 1) if n >= 2 else 0.0
+    std = math.sqrt(max(0.0, var))
+    cv = abs(std / mean) if abs(mean) > 1e-9 else 0.0
+    return {
+        "count": n,
+        "latest": round(clean[-1], 4),
+        "mean": round(mean, 4),
+        "sum": round(sum(clean), 4),
+        "min": round(min(clean), 4),
+        "max": round(max(clean), 4),
+        "std": round(std, 4),
+        "cv": round(min(1.0, cv), 4),
+    }
+
+
+def _extract_tables_from_sql(sql: str) -> list[str]:
+    found = re.findall(r"(?:FROM|JOIN)\s+[`\"']?([A-Za-z_][A-Za-z0-9_.]*)[`\"']?", str(sql or ""), flags=re.I)
+    out: list[str] = []
+    for t in found:
+        name = t.split(".")[-1].strip()
+        if name and name not in out:
+            out.append(name)
+    return out
+
+
+async def describe_turn_context(
+    db: AsyncSession,
+    turn_id: str,
+    *,
+    allowed_sids: set[str] | None = None,
+) -> TurnContext | None:
+    """读取 `ConversationTurn` 问数轮次的实测快照、指标和实体建议。"""
+    from app.api.conversations import ensure_conversation_access, turn_meta
+    from app.chat.turn_attribution import collect_turn_query_evidence, resolve_candidate_metric_for_turn
+    from app.data.entities import list_entities
+    from app.data.semantic_metrics import list_metrics
+    from app.db.models import ConversationTurn, DataSource
+
+    clean_tid = str(turn_id or "").strip()
+    if not clean_tid:
+        return None
+
+    turn_row = await db.get(ConversationTurn, clean_tid)
+    if turn_row is None:
+        return None
+    await ensure_conversation_access(db, turn_row.conversation_id)
+
+    ev_cat, loaded_snaps = await collect_turn_query_evidence(db, turn=turn_row)
+    snap_by_alias = {alias: snap for alias, snap in loaded_snaps}
+
+    all_ds = list((await db.execute(select(DataSource).where(DataSource.enabled.is_(True)))).scalars())
+    ds_by_name = {d.name: d for d in all_ds}
+
+    queries_summary: list[dict[str, Any]] = []
+    tables_used: list[str] = []
+    datasources_used: list[str] = []
+    numeric_highlights: list[dict[str, Any]] = []
+
+    for alias, entry in ev_cat.items():
+        src = str(entry.get("source") or "").strip()
+        ds_row = ds_by_name.get(src)
+        if allowed_sids is not None and (ds_row is None or ds_row.id not in allowed_sids):
+            continue
+        if src and src not in datasources_used:
+            datasources_used.append(src)
+        sql = str(entry.get("sql") or "")
+        for tbl in _extract_tables_from_sql(sql):
+            if tbl not in tables_used:
+                tables_used.append(tbl)
+        snap = snap_by_alias.get(alias) or {}
+        cols = [str(c) for c in (snap.get("columns") or entry.get("columns") or [])]
+        rows = list(snap.get("rows") or [])
+        col_stats: dict[str, dict[str, Any]] = {}
+        for ci, cname in enumerate(cols):
+            vals = [
+                v
+                for r in rows
+                if isinstance(r, (list, tuple)) and ci < len(r) and (v := _safe_float(r[ci])) is not None
+            ]
+            if vals:
+                st = _numeric_stats(vals)
+                if st:
+                    col_stats[cname] = st
+                    if not cname.lower().endswith(("id", "_id", "year", "month", "day")) and len(numeric_highlights) < 6:
+                        numeric_highlights.append(
+                            {
+                                "query": alias,
+                                "source": src,
+                                "column": cname,
+                                "latest": st["latest"],
+                                "mean": st["mean"],
+                                "sum": st["sum"],
+                                "count": st["count"],
+                                "cv": st["cv"],
+                            }
+                        )
+        sample_rows: list[dict[str, Any]] = []
+        for r in rows[:3]:
+            if isinstance(r, (list, tuple)):
+                sample_rows.append({cols[i] if i < len(cols) else f"c{i}": r[i] for i in range(min(len(cols), 8))})
+            elif isinstance(r, Mapping):
+                sample_rows.append(dict(list(r.items())[:8]))
+        queries_summary.append(
+            {
+                "alias": alias,
+                "source": src,
+                "sql": sql[:500],
+                "columns": cols[:12],
+                "row_count": int(snap.get("row_count") if snap.get("row_count") is not None else len(rows)),
+                "sample_rows": sample_rows,
+                "numeric_stats": col_stats,
+            }
+        )
+
+    meta = dict(turn_meta(turn_row) or {})
+    attribution_summaries: list[dict[str, Any]] = []
+    for tree in (meta.get("attribution_trees") or []):
+        if isinstance(tree, Mapping):
+            attribution_summaries.append(
+                {
+                    "metric_key": tree.get("metric_key"),
+                    "metric_name": tree.get("metric_name"),
+                    "headline": tree.get("headline") or tree.get("summary") or "",
+                    "l1_factors": ((tree.get("stages") or {}).get("l1_factors") or {}).get("top_contributors") or [],
+                }
+            )
+
+    matched_metrics: list[dict[str, Any]] = []
+    seen_mk: set[str] = set()
+    try:
+        cand = await resolve_candidate_metric_for_turn(db, turn=turn_row)
+        if cand is not None and (allowed_sids is None or cand.source_id in allowed_sids):
+            cls = classify_metric_decisionability(
+                key=cand.key,
+                name=cand.name,
+                description=getattr(cand, "description", "") or "",
+                table_name=getattr(cand, "table_name", "") or "",
+                unit=cand.unit or "",
+                explicit_role=getattr(cand, "decision_role", None),
+            )
+            seen_mk.add(cand.key)
+            matched_metrics.append(
+                {
+                    "key": cand.key,
+                    "name": cand.name,
+                    "unit": cand.unit or "",
+                    "description": getattr(cand, "description", "") or "",
+                    "table_name": getattr(cand, "table_name", "") or "",
+                    "decision_role": cls["decision_role"],
+                    "decision_role_label": cls["decision_role_label"],
+                    "actionable": cls["actionable"],
+                    "dimension": cls["dimension"],
+                }
+            )
+    except Exception:  # noqa: BLE001
+        pass
+
+    try:
+        all_metrics = await list_metrics(db, status="enabled")
+        q_low = str(getattr(turn_row, "question", "") or "").lower()
+        t_set = {t.lower() for t in tables_used}
+        for m in all_metrics:
+            if m.key in seen_mk:
+                continue
+            if allowed_sids is not None and m.source_id not in allowed_sids:
+                continue
+            cls = classify_metric_decisionability(
+                key=m.key,
+                name=m.name,
+                description=getattr(m, "description", "") or "",
+                table_name=getattr(m, "table_name", "") or "",
+                unit=m.unit or "",
+                explicit_role=getattr(m, "decision_role", None),
+            )
+            if not cls["actionable"]:
+                continue
+            m_tbl = str(getattr(m, "table_name", "") or "").lower()
+            m_tokens = [m.key.lower(), (m.name or "").lower(), *[str(a).lower() for a in (m.aliases or [])]]
+            if (m_tbl and m_tbl in t_set) or any(tok and len(tok) >= 2 and tok in q_low for tok in m_tokens):
+                seen_mk.add(m.key)
+                matched_metrics.append(
+                    {
+                        "key": m.key,
+                        "name": m.name,
+                        "unit": m.unit or "",
+                        "description": getattr(m, "description", "") or "",
+                        "table_name": getattr(m, "table_name", "") or "",
+                        "decision_role": cls["decision_role"],
+                        "decision_role_label": cls["decision_role_label"],
+                        "actionable": cls["actionable"],
+                        "dimension": cls["dimension"],
+                    }
+                )
+                if len(matched_metrics) >= 4:
+                    break
+    except Exception:  # noqa: BLE001
+        pass
+
+    suggested_entities: list[str] = []
+    try:
+        all_ents = await list_entities(db)
+        ds_ids_used = {ds_by_name[n].id for n in datasources_used if n in ds_by_name}
+        q_low = str(getattr(turn_row, "question", "") or "").lower()
+        for ent in all_ents:
+            ent_sids = {
+                b.get("source_id")
+                for b in (ent.bindings or [])
+                if isinstance(b, Mapping) and b.get("source_id")
+            }
+            if (ent_sids & ds_ids_used) or (ent.label and ent.label.lower() in q_low):
+                if ent.key not in suggested_entities:
+                    suggested_entities.append(ent.key)
+                    if len(suggested_entities) >= 3:
+                        break
+    except Exception:  # noqa: BLE001
+        pass
+
+    matched_metrics.sort(key=lambda m: (0 if m.get("actionable", True) else 1))
+    actionable_matched = [m for m in matched_metrics if m.get("actionable", True)]
+    raw_answer = str(getattr(turn_row, "answer", "") or "").strip()
+    answer_excerpt = re.sub(r"\s+", " ", raw_answer)[:420]
+    question_text = str(getattr(turn_row, "question", "") or "").strip()
+
+    return TurnContext(
+        turn_id=turn_row.id,
+        conversation_id=turn_row.conversation_id,
+        question=question_text,
+        answer_excerpt=answer_excerpt,
+        query_count=len(ev_cat),
+        datasources=datasources_used,
+        tables=tables_used,
+        queries=queries_summary,
+        numeric_highlights=numeric_highlights,
+        matched_metrics=matched_metrics,
+        attribution_summaries=attribution_summaries,
+        suggestions={
+            "datasource": datasources_used[0] if datasources_used else "",
+            "table": tables_used[0] if tables_used else "",
+            "metric_keys": [m["key"] for m in actionable_matched[:2]],
+            "entity_keys": suggested_entities[:2],
+            "problem_hint": question_text,
+        },
+    )

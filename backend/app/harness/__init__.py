@@ -14,6 +14,10 @@ for _pkg_src in (
     if _pkg_src.is_dir() and _p not in sys.path:
         sys.path.insert(0, _p)
 
+from app.decision import install_platform_decision_ports  # noqa: E402
+
+install_platform_decision_ports()
+
 from agentlab_harness.server import (  # noqa: E402
     dispatch_mcp_harness_tool,
     mcp_harness_tool_definitions,
