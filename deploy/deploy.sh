@@ -964,14 +964,13 @@ backup_sqlite() {
 
 backup_legacy_decisions() {
   # 迁移到数据库表前，若数据目录存在旧版 JSON 决策目录（harness/decisions），整体归档留底
-  if [ -d "$DATA_ABS/harness/decisions" ]; then
-    local stamp out
-    stamp="$(date -u +%Y%m%dT%H%M%SZ)"
-    mkdir -p "$DATA_ABS/backups"
-    out="$DATA_ABS/backups/decisions-$stamp.tar.gz"
-    say "归档旧版 JSON 决策数据到 $out"
-    tar -czf "$out" -C "$DATA_ABS/harness" decisions \
-      || warn "归档旧版决策 JSON 失败，不影响升级"
+  local stamp out
+  stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+  out="/data/backups/decisions-$stamp.tar.gz"
+  if docker run --rm --user 10001:10001 -v "$DATA_ABS:/data" "$IMAGE" sh -lc \
+    "if [ -d /data/harness/decisions ]; then mkdir -p /data/backups && tar -czf '$out' -C /data/harness decisions && echo ARCHIVED; fi" \
+    | grep -q ARCHIVED; then
+    say "已归档旧版 JSON 决策数据到 $DATA_ABS/backups/decisions-$stamp.tar.gz"
   fi
 }
 
