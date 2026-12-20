@@ -142,11 +142,12 @@ class OutcomeBody(BaseModel):
 def build_router(
     ports_factory: Callable[[], DecisionPorts],
     *,
+    prefix: str = "",
     experimental: bool | None = None,
     engine_factory: Callable[[DecisionPorts], GovernedDecisionEngine] | None = None,
 ) -> APIRouter:
-    """构建决策子系统核心路由（挂在 `/api` 或独立根路径下）。"""
-    router = APIRouter(tags=["decisions"])
+    """构建决策子系统核心路由（传入 `prefix="/api"` 时路由模板与全站访问密钥门禁保持一致）。"""
+    router = APIRouter(prefix=prefix, tags=["decisions"])
 
     def _is_exp() -> bool:
         return bool(experimental) if experimental is not None else is_experimental_enabled()

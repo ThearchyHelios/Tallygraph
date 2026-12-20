@@ -896,8 +896,8 @@ def mount_harness(
     app.include_router(
         build_decision_router(
             lambda: harness.decisions._ports() if harness is not None else get_decision_ports(),
+            prefix=clean_prefix + "/api",
         ),
-        prefix=clean_prefix + "/api",
         dependencies=deps,
     )
     if include_openai_compat:
