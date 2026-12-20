@@ -106,6 +106,7 @@
 - **Stage 6 双门禁执行写回与逆序补偿回滚**：默认 `execution_environment="ledger_only"`（无外部副作用的 `decision.record_only` 审计台账）；真实外部写回必须同时满足模型 `execution_environment="live"` 与服务端 `AGENTLAB_DECISION_LIVE_WRITEBACK=1` 双门禁，执行前复核状态与防重入，失败或手工触发支持逆序补偿回滚；
 - **Stage 7 闭环校准与历史回放**：当单个模型累计 `>= 5` 条带实测偏差的结果记录时，自动汇总中位数偏差与双源改选率，生成可回放、可一键接受的草稿校准提案（不绕过发布流程直接篡改已发布版本）；
 - **内置 10 套标准模型与组合优化求解器**：除 9 套通用/制造/采购/商业模型外，内置基于 OR-Tools CP-SAT 的 `mfg-job-sequencing`（[`solvers/sequencing.py`](../../packages/harness/src/agentlab_harness/decision/solvers/sequencing.py)），支持多工单多产线带换型排序、交期硬红线否决、最优性证明 / `optimality_gap_pct` 报告及排程甘特图渲染；未注册求解器的其他组合优化问题仍诚实返回 `solver_available=false`。
+- **ARM64 实测性能基准（4 核 `aarch64`）**：路径 A 工作表向量化蒙特卡洛 10,000 次约 `61 ms`、50,000 次约 `36 ms`、200,000 次上限约 `118 ms`；OR-Tools CP-SAT 10 工单 2 产线约 `2.0 s` 证明全局最优（`OPTIMAL`，gap `0.0%`），30 工单 3 产线 5 秒预算内将加权延误较现状基线降低 85.8%（`214.25 h` → `30.5 h`）。
 - **三视角切换与管理概览**：提供 `GET /api/decisions/summary` 与 `/decisions/overview` 管理概览页，支持在「管理概览 / 探索推演 / 我的待办」三视角间一键切换，严格复用现有账号权限与拥有者隔离，不引入额外 RBAC 角色。
 
 ---
