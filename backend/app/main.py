@@ -524,8 +524,7 @@ from agentlab_harness.decision.api import build_router as _build_decision_router
 from app.decision import build_platform_ports as _build_platform_decision_ports  # noqa: E402
 
 app.include_router(
-    _build_decision_router(_build_platform_decision_ports),
-    prefix="/api",
+    _build_decision_router(_build_platform_decision_ports, prefix="/api"),
     dependencies=[decision_scope],
 )
 
