@@ -631,8 +631,11 @@ export function ChatTurnAttributionBar({
   const availableMetrics = ctx.available_metrics ?? (ctx.candidate_metric ? [ctx.candidate_metric] : [])
   const hint = ctx.anomaly_hint
   const showHintBanner = Boolean(!readOnly && trees.length === 0 && hint?.is_anomaly)
-  const showDecisionCTA = Boolean(!readOnly && builder && decisions.length === 0 && (ctx.suggest_decision || ctx.has_queries))
-  const showToolkitBar = Boolean(!readOnly && (ctx.has_queries || availableMetrics.length > 0 || audits.length > 0))
+  const showDecisionCTA = Boolean(!readOnly && builder && decisions.length === 0 && (ctx.suggest_decision || ctx.has_queries || ctx.has_forecast))
+  const showToolkitBar = Boolean(!readOnly && (ctx.has_queries || ctx.has_forecast || availableMetrics.length > 0 || audits.length > 0))
+  const forecastDecisionHref = `/decisions/new?turn=${encodeURIComponent(turnId)}&q=${encodeURIComponent(
+    question ? `基于预测「${question.slice(0, 80)}」制定备货与资源应对决策` : '基于本轮区间预测制定应对决策',
+  )}`
   const decisionHref = `/decisions/new?turn=${encodeURIComponent(turnId)}${question ? `&q=${encodeURIComponent(question.slice(0, 160))}` : ''}`
   const blindAudit = audits.find((a) => a.kind === 'blind_recompute')
   const adversaryAudit = audits.find((a) => a.kind === 'adversary')
@@ -750,8 +753,17 @@ export function ChatTurnAttributionBar({
             )
           })}
 
-          {/* 显式业务决策入口：有实测数据时直接展示轻量胶囊，命中决策意图时高亮为主按钮 */}
-          {showDecisionCTA && (
+          {/* 显式业务决策入口：区间预测轮次提供「基于这个预测做决策」，常规查数提供「带入本轮数据去决策推演」 */}
+          {showDecisionCTA && ctx.has_forecast ? (
+            <Link
+              to={forecastDecisionHref}
+              className="btn btn-xs btn-primary"
+              title="将本轮区间预测 P10–P90 结果带入企业决策工作台制定应对方案"
+              data-chat-forecast-decision-cta=""
+            >
+              <Scale size={11} aria-hidden /> 基于这个预测做决策
+            </Link>
+          ) : showDecisionCTA ? (
             <Link
               to={decisionHref}
               className={ctx.suggest_decision ? 'btn btn-xs btn-primary' : 'btn btn-xs btn-ghost'}
@@ -760,7 +772,7 @@ export function ChatTurnAttributionBar({
             >
               <Scale size={11} aria-hidden /> {ctx.suggest_decision ? '基于本轮数据发起决策推演' : '带入本轮数据去决策推演'}
             </Link>
-          )}
+          ) : null}
 
           {/* 收纳式「核验与延伸」下拉面板：将术语操作组织为清晰的场景菜单 */}
           <div className="relative" ref={menuRef}>

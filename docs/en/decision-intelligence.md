@@ -168,4 +168,17 @@ app = FastAPI()
 app.include_router(build_router(lambda: ports), prefix="/api")
 ```
 
-To connect external databases, LLMs, or enterprise approval systems, override only the relevant protocols (`FactSource`, `LLMPort`, `DecisionRepository`, or `ApprovalPort`) in `DecisionPorts`. See [`examples/decision_intelligence_demo.py`](../../examples/decision_intelligence_demo.py) for a complete runnable script.
+To connect external databases, LLMs, or enterprise approval systems, override only the relevant protocols (`FactSource`, `LLMPort`, `DecisionRepository`, or `ApprovalPort`) in `DecisionPorts`. See [`examples/decision_intelligence_demo.py`](../../examples/decision_intelligence_demo.py) and the generic HTTP writeback example [`examples/decision_http_writeback_demo.py`](../../examples/decision_http_writeback_demo.py) for complete runnable scripts.
+
+---
+
+## 5. Truthfulness Guardrails, Generic LP/MILP Optimization & Closed-Loop Review
+
+- **Fact Provenance & Example-Data Approval Gate**: Every fact records its source (`bound`, `turn`, `user_entered`, or `model_example`). Evaluations relying on unconfirmed example values on required inputs are forced to `L1` reference-only with a watermark banner, fail pre-flight check #5, and are rejected with `HTTP 409` (`decision_example_facts`) on `POST /api/decisions/{id}/submit-approval`.
+- **Ask-Data Turn Prefill, Metric Bindings & Table-Typed Inputs**: `POST /api/decisions/prefill-turn` maps measured Ask-Data snapshots into governed model facts (leaving unmapped required fields empty rather than filling examples); the Model Library provides a `metric://` binding editor; `value_type="table"` supports spreadsheet editing, CSV paste, and authorized DB table imports (`POST /api/decisions/table-sample`).
+- **Lexicographic CP-SAT & Data-Driven Distributions**: The multi-line job sequencing solver runs two-stage lexicographic CP-SAT (Stage 1 minimizes pure tardiness for an exact tardiness gap; Stage 2 preserves optimal tardiness while minimizing changeover and makespan) with WSPT/EDD warm-start hints under a shared time budget. Worksheet Monte Carlo prefers historical P10–P90 or forecast P10/P50/P90 intervals and badges each parameter's distribution source.
+- **Automated Outcome Harvesting & Generic HTTP Writeback**: Models declare `default_review_days` (default 30) and `outcome_metric_bindings`; approved/executed decisions stamp `review_at` and automatically ingest actual metrics with evidence references via the scheduler tick or `POST /api/decisions/harvest-outcomes`. Live external HTTP writeback requires both `execution_environment="live"` on the model and `AGENTLAB_DECISION_LIVE_WRITEBACK=1` on the server, enforcing idempotency and reverse-order compensation rollback.
+- **Generic LP/MILP Optimization, Forecast Routing & Pilot Experiment Designer**:
+  - Uncovered combinatorial problems (shift rostering, blending, allocation) can be drafted and solved deterministically via `POST /api/decisions/optimize` (OR-Tools GLOP / SCIP with 2,000-variable/constraint hard caps, dimensional checks, and dual shadow prices; `L1` reference by default, promotable after confirmation);
+  - Intake classifies pure trend questions as `problem_shape="forecast"`, directing users to Ask-Data interval forecasts with a one-click CTA back into decision modeling;
+  - Unverified or correlation-only assumptions can be sized deterministically via `POST /api/decisions/worksheets/{id}/pilot-design` and upgraded to `controlled_enrichment` upon `pilot-complete`.

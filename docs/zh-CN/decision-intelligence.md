@@ -168,4 +168,17 @@ app = FastAPI()
 app.include_router(build_router(lambda: ports), prefix="/api")
 ```
 
-如需对接外部业务系统的数据库、大语言模型或企业审批流，只需按需替换 `DecisionPorts` 中对应的 `FactSource`、`LLMPort`、`DecisionRepository` 或 `ApprovalPort` 实现即可。完整可运行独立脚本见 [`examples/decision_intelligence_demo.py`](../../examples/decision_intelligence_demo.py)。
+如需对接外部业务系统的数据库、大语言模型或企业审批流，只需按需替换 `DecisionPorts` 中对应的 `FactSource`、`LLMPort`、`DecisionRepository` 或 `ApprovalPort` 实现即可。完整可运行独立脚本见 [`examples/decision_intelligence_demo.py`](../../examples/decision_intelligence_demo.py) 与通用 HTTP 能力双开关写回示例 [`examples/decision_http_writeback_demo.py`](../../examples/decision_http_writeback_demo.py)。
+
+---
+
+## 五、 真实性护栏、通用运筹优化与全闭环能力（Wave A–F）
+
+- **诚实数据边界与示例值门禁**：每项输入均显式标记来源（`bound` 已绑定指标 / `turn` 问数实测带入 / `user_entered` 人工填报 / `model_example` 模型示例值）。若必填输入仍含模型示例值，评估结果强制降级为仅供参考（`L1`）并展示水印横幅，发布前自检第 5 项标红，`POST /api/decisions/{id}/submit-approval` 返回 `HTTP 409`（`decision_example_facts`）严禁进入审批。
+- **问数预填、口径绑定与表格型输入**：支持 `POST /api/decisions/prefill-turn` 将问数轮次实测结果直接映射至受管模型（映射不上的必填项留空待补充）；模型库提供 `metric://` 下拉绑定；支持 `value_type="table"` 表格型输入（如工单排程），支持数据表导入（`POST /api/decisions/table-sample`）、CSV 粘贴与表格逐行编辑。
+- **两层字典序 CP-SAT 与数据驱动不确定性分布**：多工单多产线排程求解器采用两层字典序 CP-SAT（第 1 层最小化纯延误并给出延误理论下界差距，第 2 层保持延误最优并最小化换型与总完工时间），支持 WSPT/EDD 启发式热启动与共享总时间预算；工作表蒙特卡洛优先使用历史 P10–P90 或区间预测 P10/P50/P90 分布，并显式标示各参数分布来源。
+- **自动复盘取数与通用 HTTP 写回**：每个受管模型可配置 `default_review_days`（默认 30 天）与 `outcome_metric_bindings`，审批/执行后自动记录 `review_at`，到期后由定时调度器或 `POST /api/decisions/harvest-outcomes` 自动采数计算偏差并附带证据链；外部 HTTP 能力写回严格受模型 `execution_environment="live"` 与服务端 `AGENTLAB_DECISION_LIVE_WRITEBACK=1` 双开关保护，具备幂等重放与逆序补偿回滚。
+- **通用约束优化（LP/MILP）、预测型分流与试点实验设计器**：
+  - 未注册专用求解器的排班、配比与分配问题可通过 `POST /api/decisions/optimize`（OR-Tools GLOP / SCIP，规模硬上限 2000 变量 / 2000 约束 + 跨量纲校验）求得最优解与对偶影子价格（默认 `L1` 仅供参考，确认后可升级为受管模型草稿）；
+  - 入口路由识别 `forecast` 未来预测类问题引导至「问数据」区间预测，预测轮次支持一键「基于这个预测做决策」；
+  - 针对停留在「统计相关」或「主观假设」的关键参数，工作表内置确定性试点实验设计器（`POST /api/decisions/worksheets/{id}/pilot-design` 与 `/pilot-complete`），计算两样本 Z 检验所需样本量与周期，并在试点完成后将参数证据等级升级为 `controlled_enrichment`。

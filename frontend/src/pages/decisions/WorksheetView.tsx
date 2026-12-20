@@ -31,6 +31,7 @@ import type {
   WorksheetParameter,
 } from '../../api/decisions'
 import { PageHeader, Spinner, toast } from '../../components/ui'
+import { PilotExperimentCard } from '../../decision/components/PilotExperimentCard'
 import { TornadoChart } from '../../decision/components/TornadoChart'
 import { WorksheetBuildFailedCard } from '../../decision/components/WorksheetBuildFailedCard'
 import { WorksheetObjectivesPanel } from '../../decision/components/WorksheetObjectivesPanel'
@@ -648,6 +649,15 @@ export function WorksheetView() {
             objWeights={objWeights}
             objDirections={objDirections}
             outcomeSpec={outcomeSpec}
+          />
+
+          <PilotExperimentCard
+            worksheet={worksheet}
+            onPilotCompleted={(res) => {
+              setWorksheet(res.worksheet)
+              setEvaluation(res.evaluation)
+              syncLocalStateFromWorksheet(res.worksheet, res.evaluation)
+            }}
           />
 
           {/* 龙卷风敏感性 + 胜负翻转与盈亏平衡临界点 */}

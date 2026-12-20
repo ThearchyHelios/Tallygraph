@@ -46,14 +46,23 @@ import type {
   IntakeResult,
   L3GuardrailResult,
   ModelPerformanceReport,
+  OptConstraint,
+  OptObjective,
+  OptTerm,
+  OptVariable,
+  OptimizationDraft,
+  OptimizationPayload,
+  OptimizationSolution,
   OptionDef,
   OptionFeasibility,
   OverrideReasonCode,
+  PilotDesignResult,
   PlausibilityFinding,
   PolicyDef,
   PolicyReplayReport,
   ProblemShape,
   RankingMode,
+  ShadowPriceItem,
   SimulationDistribution,
   SimulationSpec,
   TableColumnDef,
@@ -113,14 +122,23 @@ export type {
   IntakeResult,
   L3GuardrailResult,
   ModelPerformanceReport,
+  OptConstraint,
+  OptObjective,
+  OptTerm,
+  OptVariable,
+  OptimizationDraft,
+  OptimizationPayload,
+  OptimizationSolution,
   OptionDef,
   OptionFeasibility,
   OverrideReasonCode,
+  PilotDesignResult,
   PlausibilityFinding,
   PolicyDef,
   PolicyReplayReport,
   ProblemShape,
   RankingMode,
+  ShadowPriceItem,
   SimulationDistribution,
   SimulationSpec,
   TableColumnDef,
@@ -163,6 +181,14 @@ export const decisions = {
       errors: Array<{ decision_id: string; error: string }>
       run_at: string
     }>('/decisions/harvest-outcomes', body),
+
+  optimize: (body: { problem?: string; turn_id?: string | null; use_llm?: boolean; draft?: OptimizationDraft }) =>
+    post<OptimizationPayload>('/decisions/optimize', body),
+
+  solveOptimization: (draft: OptimizationDraft) => post<OptimizationPayload>('/decisions/optimize/solve', draft),
+
+  promoteOptimization: (body: { draft: OptimizationDraft; model_id?: string }) =>
+    post<{ model: DecisionModel; solution: OptimizationSolution }>('/decisions/optimize/promote', body),
 
   createWorksheet: (body: {
     problem?: string
@@ -258,6 +284,38 @@ export const decisions = {
   ) =>
     post<{ model: DecisionModel; worksheet: Worksheet }>(
       `/decisions/worksheets/${encodeURIComponent(worksheetId)}/promote`,
+      body,
+    ),
+
+  pilotDesign: (
+    worksheetId: string,
+    body: {
+      param_key: string
+      param_label?: string
+      metric_kind: 'proportion' | 'mean'
+      baseline_value: number
+      mde: number
+      std_dev?: number
+      daily_traffic?: number
+      alpha?: number
+      power?: number
+      treatment_share?: number
+    },
+  ) => post<PilotDesignResult>(`/decisions/worksheets/${encodeURIComponent(worksheetId)}/pilot-design`, body),
+
+  pilotComplete: (
+    worksheetId: string,
+    body: {
+      param_key: string
+      observed_value: number
+      sample_size: number
+      p_value?: number
+      passed?: boolean
+      notes?: string
+    },
+  ) =>
+    post<WorksheetPayload & { upgraded_param: WorksheetParameter }>(
+      `/decisions/worksheets/${encodeURIComponent(worksheetId)}/pilot-complete`,
       body,
     ),
 
