@@ -37,7 +37,11 @@ import { EmptyState, PageHeader, Spinner, toast } from '../../components/ui'
 import {
   GovernedRunnerPanel,
   allowedAutonomyLevels,
+  buildInitialFactSources,
+  buildInitialFactValues,
+  buildInitialPolicyValues,
   isPercentInputField,
+  toPercentDisplay,
 } from '../../decision/components/GovernedRunnerPanel'
 import { IntakeNotices } from '../../decision/components/IntakeNotices'
 import { APPROVAL_STATUS_META, DECISION_STATUS_META } from '../../decision/components/format'
@@ -45,53 +49,6 @@ import { useDecisionJob } from '../../decision/useDecisionJob'
 import { useWorksheetJob } from '../../decision/useWorksheetJob'
 import { formatDateTime } from '../../lib/format'
 import { useAtLeast } from '../../store/auth'
-
-function toPercentDisplay(val: number): string {
-  return String(Math.round(val * 10000) / 100)
-}
-
-function buildInitialFactValues(model: DecisionModel): Record<string, string> {
-  const out: Record<string, string> = {}
-  for (const f of model.facts ?? []) {
-    if (f.default != null) {
-      if (isPercentInputField(f) && typeof f.default === 'number') {
-        out[f.key] = toPercentDisplay(f.default)
-      } else {
-        out[f.key] = String(f.default)
-      }
-    } else {
-      out[f.key] = ''
-    }
-  }
-  return out
-}
-
-function buildInitialFactSources(model: DecisionModel): Record<string, FactSourceKind> {
-  const out: Record<string, FactSourceKind> = {}
-  for (const f of model.facts ?? []) {
-    if (f.binding) {
-      out[f.key] = 'bound'
-    } else if (f.default != null && String(f.default).trim() !== '') {
-      out[f.key] = 'model_example'
-    } else {
-      out[f.key] = 'user_entered'
-    }
-  }
-  return out
-}
-
-function buildInitialPolicyValues(model: DecisionModel): Record<string, string> {
-  const out: Record<string, string> = {}
-  for (const p of model.policy_defs ?? []) {
-    const val = model.policy?.[p.key] ?? p.default
-    if (val != null) {
-      out[p.key] = isPercentInputField(p) && typeof val === 'number' ? toPercentDisplay(val) : String(val)
-    } else {
-      out[p.key] = ''
-    }
-  }
-  return out
-}
 
 export function DecisionsHome() {
   const location = useLocation()
@@ -117,6 +74,8 @@ export function DecisionsHome() {
   const [autonomy, setAutonomy] = useState<AutonomyLevel>('L2')
   const [factInputs, setFactInputs] = useState<Record<string, string>>({})
   const [factSources, setFactSources] = useState<Record<string, FactSourceKind>>({})
+  const [turnPrefillBusy, setTurnPrefillBusy] = useState(false)
+  const [turnMissingKeys, setTurnMissingKeys] = useState<string[]>([])
   const [policyInputs, setPolicyInputs] = useState<Record<string, string>>({})
 
   // 实验性面板（仅在 experimental_enabled 为真时按需拉取）
@@ -155,23 +114,73 @@ export function DecisionsHome() {
     [models, selectedModelId],
   )
 
-  const openModelRunner = useCallback((model: DecisionModel, prefillTrigger?: string) => {
-    setSelectedModelId(model.model_id)
-    setFactInputs(buildInitialFactValues(model))
-    setFactSources(buildInitialFactSources(model))
-    setPolicyInputs(buildInitialPolicyValues(model))
-    const allowed = allowedAutonomyLevels(model)
-    const pref = model.default_autonomy || 'L2'
-    setAutonomy(allowed.includes(pref) ? pref : (allowed[allowed.length - 1] ?? 'L2'))
-    setTriggerText(prefillTrigger || model.title)
+  const prefillRunnerFromTurn = useCallback(async (model: DecisionModel, turnId: string) => {
+    setTurnPrefillBusy(true)
+    try {
+      const res = await api.decisions.prefillTurn({ model_id: model.model_id, turn_id: turnId, use_llm: true })
+      const nextInputs: Record<string, string> = {}
+      const nextSources: Record<string, FactSourceKind> = {}
+      for (const f of model.facts ?? []) {
+        if (f.key in (res.facts ?? {})) {
+          const val = res.facts[f.key]
+          nextInputs[f.key] = f.value_type === 'table'
+            ? JSON.stringify(val)
+            : isPercentInputField(f) && typeof val === 'number'
+              ? toPercentDisplay(val)
+              : String(val)
+          nextSources[f.key] = 'turn'
+        } else if (f.binding) {
+          nextInputs[f.key] = ''
+          nextSources[f.key] = 'bound'
+        } else {
+          // 问数带入模式：映射不上的必填项留空待补充，绝不静默填示例值
+          nextInputs[f.key] = f.value_type === 'table' ? '[]' : ''
+          nextSources[f.key] = 'user_entered'
+        }
+      }
+      setFactInputs(nextInputs)
+      setFactSources(nextSources)
+      setTurnMissingKeys(res.missing_keys ?? [])
+    } catch (err) {
+      toast.error(err)
+    } finally {
+      setTurnPrefillBusy(false)
+    }
   }, [])
 
-  // 支持从模型库通过 ?model=xxx 直接打开评估表单
+  const openModelRunner = useCallback(
+    (model: DecisionModel, prefillTrigger?: string, turnIdOverride?: string | null) => {
+      setSelectedModelId(model.model_id)
+      setPolicyInputs(buildInitialPolicyValues(model))
+      const allowed = allowedAutonomyLevels(model)
+      const pref = model.default_autonomy || 'L2'
+      setAutonomy(allowed.includes(pref) ? pref : (allowed[allowed.length - 1] ?? 'L2'))
+      setTriggerText(prefillTrigger || model.title)
+      const effTurn = turnIdOverride ?? activeTurnId
+      if (effTurn) {
+        setFactInputs({})
+        setFactSources({})
+        setTurnMissingKeys([])
+        void prefillRunnerFromTurn(model, effTurn)
+      } else {
+        setFactInputs(buildInitialFactValues(model))
+        setFactSources(buildInitialFactSources(model))
+        setTurnMissingKeys([])
+      }
+    },
+    [activeTurnId, prefillRunnerFromTurn],
+  )
+
+  // 支持从模型库或问数通过 ?model=xxx(&turn=yyy) 直接打开评估表单
   useEffect(() => {
     const reqModel = searchParams.get('model')
+    const reqTurn = searchParams.get('turn') || searchParams.get('turnId')
     if (reqModel && models.length > 0 && selectedModelId !== reqModel) {
       const found = models.find((m) => m.model_id === reqModel)
-      if (found) openModelRunner(found, searchParams.get('q') || undefined)
+      if (found) {
+        if (reqTurn) setActiveTurnId(reqTurn)
+        openModelRunner(found, searchParams.get('q') || undefined, reqTurn)
+      }
     }
   }, [models, openModelRunner, searchParams, selectedModelId])
 
@@ -255,7 +264,7 @@ export function DecisionsHome() {
         if (res.intent === 'tradeoff' && res.matched_model_id) {
           const localMatch = models.find((m) => m.model_id === res.matched_model_id)
           if (localMatch) {
-            openModelRunner(localMatch, res.refined_problem || clean)
+            openModelRunner(localMatch, res.refined_problem || clean, turnId)
             return
           }
           try {
@@ -264,7 +273,7 @@ export function DecisionsHome() {
               setModels((prev) =>
                 prev.some((x) => x.model_id === fetched.model.model_id) ? prev : [fetched.model, ...prev],
               )
-              openModelRunner(fetched.model, res.refined_problem || clean)
+              openModelRunner(fetched.model, res.refined_problem || clean, turnId)
               return
             }
           } catch {
@@ -285,18 +294,20 @@ export function DecisionsHome() {
     [models, openModelRunner, openWorksheetNow],
   )
 
-  // 从「问数据」经 /decisions/new?turn=... 进入：一步直达路径 A 假设推演工作表
+  // 从「问数据」经 /decisions/new?turn=... 进入：命中受管模型直接带入本轮实测，否则进假设推演工作表
   useEffect(() => {
     const isNewEntry = location.pathname === '/decisions/new'
     const turnId = searchParams.get('turn') || searchParams.get('turnId')
+    const reqModel = searchParams.get('model')
     const q = searchParams.get('q') || searchParams.get('trigger') || ''
-    if (!autoIntakeRanRef.current && (isNewEntry || turnId)) {
+    if (!autoIntakeRanRef.current && !reqModel && (isNewEntry || turnId)) {
       autoIntakeRanRef.current = true
       if (q) setProblemInput(q)
-      if (turnId) {
+      if (turnId) setActiveTurnId(turnId)
+      if (turnId && !q) {
         void openWorksheetNow(q, turnId, isNewEntry)
       } else {
-        void runIntakeAndRoute(q, null, isNewEntry)
+        void runIntakeAndRoute(q, turnId, isNewEntry)
       }
     }
   }, [location.pathname, openWorksheetNow, runIntakeAndRoute, searchParams])
@@ -309,7 +320,14 @@ export function DecisionsHome() {
     for (const f of selectedModel.facts ?? []) {
       const raw = (factInputs[f.key] ?? '').trim()
       if (!raw) continue
-      if (f.value_type === 'string') {
+      if (f.value_type === 'table') {
+        try {
+          facts[f.key] = JSON.parse(raw)
+        } catch {
+          facts[f.key] = raw
+        }
+        submittedSources[f.key] = factSources[f.key] ?? 'user_entered'
+      } else if (f.value_type === 'string') {
         facts[f.key] = raw
         submittedSources[f.key] = factSources[f.key] ?? 'user_entered'
       } else {
@@ -334,6 +352,7 @@ export function DecisionsHome() {
       decision_domain: selectedModel.decision_domain,
       autonomy_level: autonomy,
       trigger_event: triggerText.trim() || selectedModel.title,
+      turn_id: activeTurnId || undefined,
       facts,
       fact_sources: submittedSources,
       policy,
@@ -517,9 +536,16 @@ export function DecisionsHome() {
               onAutonomyChange={setAutonomy}
               factInputs={factInputs}
               factSources={factSources}
-              onFactChange={(k, v) => {
+              availableTables={ctxInfo?.tables ?? []}
+              activeTurnId={activeTurnId}
+              turnPrefillBusy={turnPrefillBusy}
+              turnMissingKeys={turnMissingKeys}
+              onPrefillFromTurn={
+                activeTurnId ? () => prefillRunnerFromTurn(selectedModel, activeTurnId) : undefined
+              }
+              onFactChange={(k, v, src) => {
                 setFactInputs((prev) => ({ ...prev, [k]: v }))
-                setFactSources((prev) => ({ ...prev, [k]: 'user_entered' }))
+                setFactSources((prev) => ({ ...prev, [k]: src ?? 'user_entered' }))
               }}
               policyInputs={policyInputs}
               onPolicyChange={(k, v) => setPolicyInputs((prev) => ({ ...prev, [k]: v }))}

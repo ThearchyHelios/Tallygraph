@@ -203,6 +203,8 @@ class _DecisionsNamespace:
     intake = lambda self, problem="", *, turn_id=None, use_llm=True: self._c.decision_intake(problem, turn_id=turn_id, use_llm=use_llm)  # noqa: E731
     context = lambda self, *, turn_id=None: self._c.decision_context(turn_id=turn_id)  # noqa: E731
     summary = lambda self: self._c.decision_summary()  # noqa: E731
+    prefill_turn = lambda self, model_id, turn_id, *, use_llm=True: self._c.prefill_decision_turn(model_id, turn_id, use_llm=use_llm)  # noqa: E731
+    table_sample = lambda self, datasource, table, *, limit=200: self._c.decision_table_sample(datasource, table, limit=limit)  # noqa: E731
     create_worksheet = lambda self, problem="", *, turn_id=None, use_llm=True, degraded_from_combinatorial=False, background=False: self._c.create_worksheet(problem, turn_id=turn_id, use_llm=use_llm, degraded_from_combinatorial=degraded_from_combinatorial, background=background)  # noqa: E731
     rebuild_worksheet = lambda self, worksheet_id, *, use_llm=True, background=False: self._c.rebuild_worksheet(worksheet_id, use_llm=use_llm, background=background)  # noqa: E731
     list_worksheets = lambda self, *, limit=30: self._c.list_worksheets(limit=limit)  # noqa: E731
@@ -936,6 +938,20 @@ class AsyncHarnessClient:
 
     async def decision_summary(self) -> dict[str, Any]:
         return await self._json("GET", "/api/decisions/summary")
+
+    async def prefill_decision_turn(self, model_id: str, turn_id: str, *, use_llm: bool = True) -> dict[str, Any]:
+        return await self._json(
+            "POST",
+            "/api/decisions/prefill-turn",
+            json={"model_id": model_id, "turn_id": turn_id, "use_llm": use_llm},
+        )
+
+    async def decision_table_sample(self, datasource: str, table: str, *, limit: int = 200) -> dict[str, Any]:
+        return await self._json(
+            "POST",
+            "/api/decisions/table-sample",
+            json={"datasource": datasource, "table": table, "limit": limit},
+        )
 
     async def create_worksheet(
         self,

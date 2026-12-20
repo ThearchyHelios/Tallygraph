@@ -9,6 +9,7 @@ from agentlab_harness.decision.model import (
     PolicyDef,
     SimulationDistribution,
     SimulationSpec,
+    TableColumnDef,
     UiMetricSpec,
 )
 from agentlab_harness.decision.schema import ObjectiveSpec
@@ -261,13 +262,21 @@ def builtin_manufacturing_models() -> list[DecisionModel]:
             facts=[
                 FactDef(
                     key="jobs_json",
-                    label="待排工单队列（JSON）",
+                    label="待排工单清单",
                     unit="",
                     dimension="scalar",
-                    value_type="string",
-                    default=_DEFAULT_SEQUENCING_JOBS_JSON,
+                    value_type="table",
+                    default=_DEFAULT_SEQUENCING_JOBS,
                     required=True,
-                    hint="含 job_id、duration_hours、due_hour、weight、family、eligible_lines 的 JSON 数组",
+                    columns=[
+                        TableColumnDef(key="job_id", label="工单号", value_type="string", required=True),
+                        TableColumnDef(key="duration_hours", label="加工工时", value_type="number", unit="小时", required=True),
+                        TableColumnDef(key="due_hour", label="交期时刻", value_type="number", unit="小时", required=True),
+                        TableColumnDef(key="weight", label="优先级权重", value_type="number", default=1.0),
+                        TableColumnDef(key="family", label="产品族", value_type="string", default="A"),
+                        TableColumnDef(key="eligible_lines", label="可用产线", value_type="string_list"),
+                    ],
+                    hint="支持从问数结果带入、数据表导入、手工表格编辑或粘贴 CSV（兼容 JSON 格式）",
                 ),
                 FactDef(
                     key="lines_json",

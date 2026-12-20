@@ -22,8 +22,9 @@ import {
   X,
 } from 'lucide-react'
 import { api } from '../../api/client'
-import type { DecisionModel } from '../../api/decisions'
+import type { ContextMetricItem, DecisionModel, FactDef } from '../../api/decisions'
 import { EmptyState, PageHeader, Spinner, confirmDialog, toast } from '../../components/ui'
+import { ModelFactsBindingEditor } from '../../decision/components/ModelFactsBindingEditor'
 import { ModelPerformanceTab } from '../../decision/components/ModelPerformanceTab'
 
 function makeBlankModel(): Partial<DecisionModel> {
@@ -82,6 +83,7 @@ export function ModelLibrary() {
   const navigate = useNavigate()
   const [searchParams, setSearchParams] = useSearchParams()
   const [models, setModels] = useState<DecisionModel[]>([])
+  const [catalogMetrics, setCatalogMetrics] = useState<ContextMetricItem[]>([])
   const [loading, setLoading] = useState(true)
   const [statusFilter, setStatusFilter] = useState<'all' | 'published' | 'draft'>('all')
   const [activeTab, setActiveTab] = useState<'models' | 'performance'>('models')
@@ -100,6 +102,7 @@ export function ModelLibrary() {
   const [l3GuardrailsText, setL3GuardrailsText] = useState('')
   const [description, setDescription] = useState('')
   const [constraintsText, setConstraintsText] = useState('')
+  const [editingFacts, setEditingFacts] = useState<FactDef[]>([])
   const [jsonText, setJsonText] = useState('')
   const [jsonMode, setJsonMode] = useState(false)
   const [saving, setSaving] = useState(false)
@@ -109,8 +112,9 @@ export function ModelLibrary() {
   const loadModels = useCallback(async () => {
     setLoading(true)
     try {
-      const res = await api.decisions.listModels()
+      const [res, ctx] = await Promise.all([api.decisions.listModels(), api.decisions.context().catch(() => null)])
       setModels(res.models ?? [])
+      if (ctx?.metrics) setCatalogMetrics(ctx.metrics)
     } catch (err) {
       toast.error(err)
     } finally {
@@ -137,6 +141,7 @@ export function ModelLibrary() {
     setL3GuardrailsText((m.l3_guardrails ?? []).join('\n'))
     setDescription(m.description || '')
     setConstraintsText((m.hard_constraints ?? []).join('\n'))
+    setEditingFacts(Array.isArray(m.facts) ? m.facts.map((f) => ({ ...f })) : [])
     setJsonText(JSON.stringify(m, null, 2))
     setJsonMode(false)
   }, [])
@@ -198,6 +203,7 @@ export function ModelLibrary() {
           execution_environment: executionEnv,
           l3_guardrails: parsedGuardrails,
           description: description.trim(),
+          facts: editingFacts,
           hard_constraints: constraintsText
             .split('\n')
             .map((s) => s.trim())
@@ -404,6 +410,7 @@ export function ModelLibrary() {
                                 .map((s) => s.trim())
                                 .filter(Boolean),
                               description: description.trim(),
+                              facts: editingFacts,
                               hard_constraints: constraintsText
                                 .split('\n')
                                 .map((s) => s.trim())
@@ -531,6 +538,11 @@ export function ModelLibrary() {
                         onChange={(e) => setDescription(e.target.value)}
                       />
                     </label>
+                    <ModelFactsBindingEditor
+                      facts={editingFacts}
+                      metrics={catalogMetrics}
+                      onChange={setEditingFacts}
+                    />
                     <label className="block space-y-1 text-2xs">
                       <span className="font-medium text-dim">硬约束表达式（每行一条）</span>
                       <textarea
@@ -659,7 +671,7 @@ export function ModelLibrary() {
                             )
                           }
                         >
-                          <Copy size={11} aria-hidden /> 克隆定制
+                          <Copy size={11} aria-hidden /> 另存为本企业模型并绑定口径
                         </button>
                       ) : (
                         <>

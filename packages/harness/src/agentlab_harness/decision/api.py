@@ -45,6 +45,7 @@ from agentlab_harness.decision.governed import (
     MAX_GOVERNED_BG_MC_TRIALS,
     MAX_GOVERNED_MC_TRIALS,
 )
+from agentlab_harness.decision.grounding_turn import prefill_model_facts_from_turn
 from agentlab_harness.decision.intake import run_intake
 from agentlab_harness.decision.model import (
     DecisionModel,
@@ -146,6 +147,18 @@ def _report_job_progress(ctx: Any, pct: int, phase: str, *, meta: dict[str, Any]
             ctx.progress(phase, progress_pct=pct)
         except TypeError:
             ctx.progress(pct, phase)
+
+
+class PrefillTurnBody(BaseModel):
+    model_id: str
+    turn_id: str
+    use_llm: bool = True
+
+
+class TableSampleBody(BaseModel):
+    datasource: str
+    table: str
+    limit: int = Field(default=200, ge=1, le=500)
 
 
 class CreateWorksheetBody(BaseModel):
@@ -263,6 +276,13 @@ def build_router(
         principal = ports.current_principal()
         metrics = [m.model_dump(mode="json") for m in await ports.catalog.list_metrics(principal=principal)]
         entities = [e.model_dump(mode="json") for e in await ports.catalog.list_entities(principal=principal)]
+        tables: list[dict[str, str]] = []
+        list_tables_fn = getattr(ports.catalog, "list_tables", None)
+        if callable(list_tables_fn):
+            try:
+                tables = list(await list_tables_fn(principal=principal))
+            except Exception:  # noqa: BLE001
+                tables = []
         turn_ctx = None
         if turn_id:
             try:
@@ -273,9 +293,38 @@ def build_router(
         return {
             "metrics": metrics,
             "entities": entities,
+            "tables": tables,
             "turn_context": turn_ctx,
             "experimental_enabled": _is_exp(),
         }
+
+    @router.post("/decisions/prefill-turn")
+    async def api_decision_prefill_turn(body: PrefillTurnBody) -> dict[str, Any]:
+        """从问数轮次实测快照抽取并映射到指定受管模型的输入项（Wave B1）。"""
+        ports = ports_factory()
+        raw = await ports.repository.get_model(body.model_id)
+        model = DecisionModel.model_validate(raw) if raw is not None else get_builtin_model(body.model_id)
+        if model is None:
+            raise HTTPException(status_code=404, detail=f"未找到受管决策模型 `{body.model_id}`")
+        try:
+            return await prefill_model_facts_from_turn(model, body.turn_id, ports=ports, use_llm=body.use_llm)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.post("/decisions/table-sample")
+    async def api_decision_table_sample(body: TableSampleBody) -> dict[str, Any]:
+        """读取授权数据源物理表的抽样列与行数据（供表格型输入导入，Wave B3）。"""
+        ports = ports_factory()
+        principal = ports.current_principal()
+        sample = await ports.fact_source.sample_table(
+            body.datasource,
+            body.table,
+            limit=body.limit,
+            principal=principal,
+        )
+        if sample is None:
+            raise HTTPException(status_code=404, detail=f"数据源 `{body.datasource}` 或数据表 `{body.table}` 不可用或无权读取")
+        return sample.model_dump(mode="json")
 
     @router.get("/decisions/summary")
     async def api_decision_summary() -> dict[str, Any]:

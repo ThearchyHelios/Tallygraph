@@ -1,9 +1,10 @@
 /**
  * 路径 B：已选受管决策模型的评估参数表单（供 DecisionsHome 使用）。
  */
-import { AlertTriangle, FlaskConical, Play, X } from 'lucide-react'
-import type { AutonomyLevel, DecisionModel, FactSourceKind } from '../../api/decisions'
+import { AlertTriangle, FlaskConical, Play, Sparkles, X } from 'lucide-react'
+import type { AutonomyLevel, ContextTableItem, DecisionModel, FactSourceKind } from '../../api/decisions'
 import { Spinner } from '../../components/ui'
+import { TableFactInput } from './TableFactInput'
 import { AUTONOMY_META } from './format'
 
 export function isPercentInputField(field: { is_percent?: boolean; unit?: string }): boolean {
@@ -13,6 +14,46 @@ export function isPercentInputField(field: { is_percent?: boolean; unit?: string
 export function formatPercentInputStep(step?: number | null): number | 'any' {
   if (step == null || !Number.isFinite(step) || step <= 0) return 'any'
   return Math.round(step * 10000) / 100
+}
+
+export function toPercentDisplay(val: number): string {
+  return String(Math.round(val * 10000) / 100)
+}
+
+export function buildInitialFactValues(model: DecisionModel): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const f of model.facts ?? []) {
+    if (f.value_type === 'table') {
+      out[f.key] = Array.isArray(f.default) ? JSON.stringify(f.default) : typeof f.default === 'string' ? f.default : '[]'
+    } else if (f.default != null) {
+      out[f.key] = isPercentInputField(f) && typeof f.default === 'number' ? toPercentDisplay(f.default) : String(f.default)
+    } else {
+      out[f.key] = ''
+    }
+  }
+  return out
+}
+
+export function buildInitialFactSources(model: DecisionModel): Record<string, FactSourceKind> {
+  const out: Record<string, FactSourceKind> = {}
+  for (const f of model.facts ?? []) {
+    if (f.binding) out[f.key] = 'bound'
+    else if (f.default != null && (Array.isArray(f.default) ? f.default.length > 0 : String(f.default).trim() !== '')) {
+      out[f.key] = 'model_example'
+    } else out[f.key] = 'user_entered'
+  }
+  return out
+}
+
+export function buildInitialPolicyValues(model: DecisionModel): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const p of model.policy_defs ?? []) {
+    const val = model.policy?.[p.key] ?? p.default
+    if (val != null) {
+      out[p.key] = isPercentInputField(p) && typeof val === 'number' ? toPercentDisplay(val) : String(val)
+    } else out[p.key] = ''
+  }
+  return out
 }
 
 const AUTONOMY_RANK: Record<AutonomyLevel, number> = { L1: 1, L2: 2, L3: 3, L4: 4 }
@@ -39,6 +80,11 @@ export function GovernedRunnerPanel({
   factInputs,
   factSources = {},
   onFactChange,
+  availableTables = [],
+  activeTurnId = null,
+  turnPrefillBusy = false,
+  turnMissingKeys = [],
+  onPrefillFromTurn,
   policyInputs,
   onPolicyChange,
   evalRunning,
@@ -54,7 +100,12 @@ export function GovernedRunnerPanel({
   onAutonomyChange: (v: AutonomyLevel) => void
   factInputs: Record<string, string>
   factSources?: Record<string, FactSourceKind>
-  onFactChange: (key: string, val: string) => void
+  onFactChange: (key: string, val: string, nextSource?: FactSourceKind) => void
+  availableTables?: ContextTableItem[]
+  activeTurnId?: string | null
+  turnPrefillBusy?: boolean
+  turnMissingKeys?: string[]
+  onPrefillFromTurn?: () => Promise<void>
   policyInputs: Record<string, string>
   onPolicyChange: (key: string, val: string) => void
   evalRunning: boolean
@@ -138,6 +189,34 @@ export function GovernedRunnerPanel({
         </div>
       )}
 
+      {activeTurnId && (
+        <div
+          className="flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2 text-2xs"
+          style={{
+            borderColor: 'color-mix(in srgb, var(--accent) 45%, var(--border))',
+            background: 'var(--st-running-soft)',
+          }}
+          data-turn-prefill-banner=""
+        >
+          <div className="text-fg">
+            已关联问数实测轮次（<span className="mono">{activeTurnId.slice(0, 12)}</span>）
+            {turnMissingKeys.length > 0
+              ? `；有 ${turnMissingKeys.length} 项必填数据未在问数中出现，已留空待您补充。`
+              : '，实测指标已自动带入对应输入项。'}
+          </div>
+          {onPrefillFromTurn && (
+            <button
+              type="button"
+              className="btn btn-xs"
+              disabled={turnPrefillBusy}
+              onClick={() => void onPrefillFromTurn()}
+            >
+              {turnPrefillBusy ? <Spinner size={11} /> : <Sparkles size={11} aria-hidden />} 重新带入问数数据
+            </button>
+          )}
+        </div>
+      )}
+
       {exampleRequiredCount > 0 && (
         <div
           className="flex items-start gap-2 rounded-md border px-3 py-2 text-xs"
@@ -189,13 +268,47 @@ export function GovernedRunnerPanel({
             <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
               {model.facts.map((f) => {
                 const isPct = isPercentInputField(f)
+                const isTable = f.value_type === 'table'
                 const isJsonText = f.value_type === 'string' && f.key.endsWith('_json')
                 const srcKind: FactSourceKind = factSources[f.key] ?? (f.binding ? 'bound' : 'user_entered')
                 const srcMeta = FACT_SOURCE_META[srcKind]
+                const isMissingFromTurn = turnMissingKeys.includes(f.key) && !(factInputs[f.key] ?? '').trim()
+                if (isTable) {
+                  return (
+                    <div
+                      key={f.key}
+                      className="space-y-1.5 rounded border bg-bg p-2.5 text-2xs sm:col-span-2 lg:col-span-3"
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="font-medium text-fg">
+                          {f.label}
+                          {f.required && <span className="ml-0.5 text-[var(--st-failed)]">*</span>}
+                        </span>
+                        <span
+                          className="rounded px-1.5 py-0.5 text-[10px] font-medium"
+                          style={{ color: srcMeta.color, background: srcMeta.bg }}
+                          data-fact-source={srcKind}
+                        >
+                          {srcMeta.label}
+                        </span>
+                      </div>
+                      <TableFactInput
+                        fact={f}
+                        valueJson={factInputs[f.key] ?? '[]'}
+                        sourceKind={srcKind}
+                        availableTables={availableTables}
+                        hasTurn={Boolean(activeTurnId)}
+                        onImportFromTurn={onPrefillFromTurn}
+                        onChange={(nextJson, nextSrc) => onFactChange(f.key, nextJson, nextSrc)}
+                      />
+                    </div>
+                  )
+                }
                 return (
                   <label
                     key={f.key}
                     className={`space-y-1 rounded border bg-bg p-2 text-2xs ${isJsonText ? 'sm:col-span-2 lg:col-span-3' : ''}`}
+                    style={isMissingFromTurn ? { borderColor: 'var(--st-waiting)' } : undefined}
                   >
                     <div className="flex items-center justify-between gap-1">
                       <span className="font-medium text-fg">
@@ -208,7 +321,7 @@ export function GovernedRunnerPanel({
                           style={{ color: srcMeta.color, background: srcMeta.bg }}
                           data-fact-source={srcKind}
                         >
-                          {srcMeta.label}
+                          {isMissingFromTurn ? '待补充' : srcMeta.label}
                         </span>
                         {(f.unit || isPct) && <span className="text-faint">{isPct ? '%' : f.unit}</span>}
                       </div>
@@ -219,7 +332,7 @@ export function GovernedRunnerPanel({
                           rows={f.key === 'jobs_json' ? 4 : 2}
                           className="field mono w-full py-1 text-2xs"
                           value={factInputs[f.key] ?? ''}
-                          onChange={(e) => onFactChange(f.key, e.target.value)}
+                          onChange={(e) => onFactChange(f.key, e.target.value, 'user_entered')}
                           placeholder={f.hint || '请输入合法 JSON 数组'}
                           data-runner-fact={f.key}
                         />
@@ -229,8 +342,8 @@ export function GovernedRunnerPanel({
                           step={isPct ? formatPercentInputStep(f.step) : (f.step ?? 'any')}
                           className="field w-full py-1 text-xs"
                           value={factInputs[f.key] ?? ''}
-                          onChange={(e) => onFactChange(f.key, e.target.value)}
-                          placeholder={f.binding ? `自动取数：${f.binding}` : isPct ? '输入百分数，如 15' : '请输入数值'}
+                          onChange={(e) => onFactChange(f.key, e.target.value, 'user_entered')}
+                          placeholder={f.binding ? `自动取数：${f.binding}` : isMissingFromTurn ? '需补充真实业务数据' : isPct ? '输入百分数，如 15' : '请输入数值'}
                           data-runner-fact={f.key}
                           data-percent-input={isPct ? 'true' : undefined}
                         />

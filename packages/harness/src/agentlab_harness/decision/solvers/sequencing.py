@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from typing import Any
 
 from agentlab_harness.decision.schema import DecisionOption, EvidenceRef
@@ -52,7 +53,12 @@ def _normalize_jobs_and_lines(facts: dict[str, Any]) -> tuple[list[dict[str, Any
         weight = max(0.1, float(item.get("weight", 1.0)))
         family = str(item.get("product_family") or item.get("family") or "A").strip()
         elig = item.get("eligible_lines")
-        elig_list = [str(x).strip() for x in elig if str(x).strip()] if isinstance(elig, list) else []
+        if isinstance(elig, list):
+            elig_list = [str(x).strip() for x in elig if str(x).strip()]
+        elif isinstance(elig, str):
+            elig_list = [x.strip() for x in re.split(r"[,，;/|]+", elig) if x.strip()]
+        else:
+            elig_list = []
         for ln in elig_list:
             if ln not in inferred_lines:
                 inferred_lines.append(ln)

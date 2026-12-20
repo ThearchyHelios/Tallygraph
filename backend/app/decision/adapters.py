@@ -599,6 +599,19 @@ class PlatformFactSource:
                     st = _numeric_stats(vals)
                     if st:
                         col_stats[cname] = st
+            visible_cols = [c for c in cols if c.lower() not in masks]
+            row_dicts: list[dict[str, Any]] = []
+            for r in rows[:200]:
+                if isinstance(r, (list, tuple)):
+                    row_dicts.append(
+                        {
+                            cols[i]: r[i]
+                            for i in range(min(len(cols), len(r)))
+                            if cols[i].lower() not in masks
+                        }
+                    )
+                elif isinstance(r, Mapping):
+                    row_dicts.append({k: v for k, v in r.items() if str(k).lower() not in masks})
             cat_entry = await data_catalog.read_entry(db, ds.id, table)
             p_col, p_label, p_unit, p_add = _pick_primary_column(col_stats, cat_entry=cat_entry)
             return TableSample(
@@ -606,7 +619,8 @@ class PlatformFactSource:
                 table=table,
                 sampled_rows=len(rows),
                 has_catalog=cat_entry is not None,
-                columns=cols,
+                columns=visible_cols,
+                rows=row_dicts,
                 numeric_columns=col_stats,
                 catalog_columns=dict((cat_entry or {}).get("columns") or {}) if isinstance(cat_entry, Mapping) else {},
                 primary_column=p_col,
@@ -659,6 +673,50 @@ class PlatformCatalogPort:
                     )
                 )
             return out
+
+    async def list_tables(self, *, principal: Any = None) -> list[dict[str, str]]:
+        """列出当前主体有权读取的数据源及其目录物理表（供表格型输入导入使用）。"""
+        from app.api import deps
+        from app.data import catalog as data_catalog
+        from app.data.engine import introspect_schema
+        from app.data.semantic_metrics import authorized_metric_source_ids
+        from app.db.base import SessionLocal
+        from app.db.models import DataSource
+
+        eff_principal = principal if principal is not None else deps.current_principal()
+        restricted = deps.restricted()
+        async with SessionLocal() as db:
+            allowed_sids = await authorized_metric_source_ids(db, eff_principal) if restricted else None
+            ds_rows = list((await db.execute(select(DataSource).where(DataSource.enabled.is_(True)))).scalars())
+            tables: list[dict[str, str]] = []
+            seen: set[tuple[str, str]] = set()
+            for ds in ds_rows:
+                if allowed_sids is not None and ds.id not in allowed_sids:
+                    continue
+                try:
+                    cat_map = await data_catalog.read_catalog(db, ds.id)
+                except Exception:  # noqa: BLE001
+                    cat_map = {}
+                for tname, entry in (cat_map or {}).items():
+                    clean_t = str(tname or "").strip()
+                    if not clean_t or (ds.name, clean_t) in seen:
+                        continue
+                    seen.add((ds.name, clean_t))
+                    notes = getattr(entry, "notes", None) or {}
+                    title_item = notes.get("summary") if isinstance(notes, Mapping) else None
+                    label = str((title_item.get("value") if isinstance(title_item, Mapping) else "") or clean_t).strip()[:40]
+                    tables.append({"datasource": ds.name, "table": clean_t, "label": label or clean_t})
+                if not cat_map:
+                    try:
+                        schema = await introspect_schema(ds)
+                        for tbl in (schema.tables or [])[:40]:
+                            tname = str(getattr(tbl, "name", "") or "").strip()
+                            if tname and (ds.name, tname) not in seen:
+                                seen.add((ds.name, tname))
+                                tables.append({"datasource": ds.name, "table": tname, "label": tname})
+                    except Exception:  # noqa: BLE001
+                        pass
+            return tables
 
     async def list_entities(self, *, principal: Any = None) -> list[EntityInfo]:
         from app.api import deps
