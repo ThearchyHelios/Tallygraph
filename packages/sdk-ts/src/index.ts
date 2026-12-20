@@ -967,280 +967,131 @@ export function createHarnessClient(options: HarnessClientOptions = {}) {
     },
 
     decisions: {
-      methods: (domain?: string) =>
-        requestJson<{ count: number; methods: DecisionMethodDescriptor[] }>(
-          domain ? `/api/harness/decision-methods?domain=${encodeURIComponent(domain)}` : '/api/harness/decision-methods',
+      intake: (body: { problem?: string; turn_id?: string | null; use_llm?: boolean }) =>
+        requestJson<Record<string, unknown>>('/api/decisions/intake', {
+          method: 'POST',
+          body: JSON.stringify(body),
+        }),
+      context: (turnId?: string) =>
+        requestJson<Record<string, unknown>>(
+          turnId ? `/api/decisions/context?turn_id=${encodeURIComponent(turnId)}` : '/api/decisions/context',
         ),
-      blueprints: {
+      worksheets: {
+        create: (body: { problem?: string; turn_id?: string | null; use_llm?: boolean }) =>
+          requestJson<Record<string, unknown>>('/api/decisions/worksheets', {
+            method: 'POST',
+            body: JSON.stringify(body),
+          }),
+        list: (limit = 30) =>
+          requestJson<{ count: number; worksheets: Array<Record<string, unknown>> }>(
+            `/api/decisions/worksheets?limit=${limit}`,
+          ),
+        get: (worksheetId: string) =>
+          requestJson<Record<string, unknown>>(`/api/decisions/worksheets/${encodeURIComponent(worksheetId)}`),
+        update: (worksheetId: string, body: Record<string, unknown>) =>
+          requestJson<Record<string, unknown>>(`/api/decisions/worksheets/${encodeURIComponent(worksheetId)}`, {
+            method: 'PUT',
+            body: JSON.stringify(body),
+          }),
+        evaluate: (worksheetId: string, overrides: Record<string, number> = {}) =>
+          requestJson<Record<string, unknown>>(
+            `/api/decisions/worksheets/${encodeURIComponent(worksheetId)}/evaluate`,
+            {
+              method: 'POST',
+              body: JSON.stringify({ overrides }),
+            },
+          ),
+        promote: (worksheetId: string, body: Record<string, unknown> = {}) =>
+          requestJson<Record<string, unknown>>(
+            `/api/decisions/worksheets/${encodeURIComponent(worksheetId)}/promote`,
+            {
+              method: 'POST',
+              body: JSON.stringify(body),
+            },
+          ),
+      },
+      models: {
         list: (opts: { status?: string; industry?: string } = {}) => {
           const qs = new URLSearchParams()
           if (opts.status) qs.set('status', opts.status)
           if (opts.industry) qs.set('industry', opts.industry)
           const suffix = qs.toString() ? `?${qs.toString()}` : ''
-          return requestJson<{ count: number; blueprints: Array<Record<string, unknown>> }>(
-            `/api/harness/decision-blueprints${suffix}`,
+          return requestJson<{ count: number; models: Array<Record<string, unknown>> }>(
+            `/api/decision-models${suffix}`,
           )
         },
-        create: (spec: Record<string, unknown>) =>
-          requestJson<Record<string, unknown>>('/api/harness/decision-blueprints', {
-            method: 'POST',
-            body: JSON.stringify(spec),
-          }),
-        delete: (blueprintId: string) =>
-          requestJson<{ ok: boolean; blueprint_id: string }>(
-            `/api/harness/decision-blueprints/${encodeURIComponent(blueprintId)}`,
-            { method: 'DELETE' },
+        get: (modelId: string, version?: string) =>
+          requestJson<Record<string, unknown>>(
+            version
+              ? `/api/decision-models/${encodeURIComponent(modelId)}?version=${encodeURIComponent(version)}`
+              : `/api/decision-models/${encodeURIComponent(modelId)}`,
           ),
+        create: (model: Record<string, unknown>) =>
+          requestJson<Record<string, unknown>>('/api/decision-models', {
+            method: 'POST',
+            body: JSON.stringify(model),
+          }),
+        update: (modelId: string, model: Record<string, unknown>) =>
+          requestJson<Record<string, unknown>>(`/api/decision-models/${encodeURIComponent(modelId)}`, {
+            method: 'PUT',
+            body: JSON.stringify(model),
+          }),
+        publish: (modelId: string) =>
+          requestJson<Record<string, unknown>>(`/api/decision-models/${encodeURIComponent(modelId)}/publish`, {
+            method: 'PUT',
+          }),
+        delete: (modelId: string) =>
+          requestJson<{ deleted: boolean; model_id: string }>(`/api/decision-models/${encodeURIComponent(modelId)}`, {
+            method: 'DELETE',
+          }),
       },
-      solidifyBlueprint: (
-        decisionId: string,
-        body: { name?: string; industry?: string; description?: string } = {},
-      ) =>
-        requestJson<{ ok: boolean; blueprint: Record<string, unknown> }>(
-          `/api/harness/decisions/${encodeURIComponent(decisionId)}/solidify-blueprint`,
+      evaluate: (body: Record<string, unknown>, opts: { background?: boolean } = {}) =>
+        requestJson<DecisionOutput | PlatformJobItem>(
+          `/api/decisions${opts.background ? '?background=true' : ''}`,
           {
             method: 'POST',
             body: JSON.stringify(body),
           },
         ),
-      draft: (body: {
-        mode?: 'problem' | 'data' | 'turn'
-        problem?: string
-        datasource?: string
-        table?: string
-        metric_keys?: string[]
-        entity_keys?: string[]
-        turn_id?: string
-        mc_trials?: number
-        use_llm?: boolean
-        blueprint_id?: string
-        force_draft?: boolean
-      }) =>
-        requestJson<Record<string, unknown>>('/api/harness/decisions/draft', {
-          method: 'POST',
-          body: JSON.stringify(body),
-        }),
-      groundingCatalog: (turnId?: string) =>
-        requestJson<Record<string, unknown>>(
-          turnId
-            ? `/api/harness/decisions/grounding-catalog?turn_id=${encodeURIComponent(turnId)}`
-            : '/api/harness/decisions/grounding-catalog',
-        ),
-      groundFacts: (body: { context_refs?: string[]; fact_bindings?: Record<string, string> }) =>
-        requestJson<FactGroundingResult>('/api/harness/decisions/ground-facts', {
-          method: 'POST',
-          body: JSON.stringify(body),
-        }),
-      evaluate: (body: Record<string, unknown>) =>
-        requestJson<DecisionOutput>('/api/harness/decisions', {
-          method: 'POST',
-          body: JSON.stringify({ ...body, stream: false }),
-        }),
-      async *streamEvaluate(
-        body: Record<string, unknown>,
-        opts: { signal?: AbortSignal } = {},
-      ): AsyncGenerator<HarnessEvent, void, undefined> {
-        const res = await rawRequest('/api/harness/decisions', {
-          method: 'POST',
-          signal: opts.signal,
-          body: JSON.stringify({ ...body, stream: true }),
-        })
-        yield* parseSseStream(res)
+      list: (opts: { status?: DecisionStatus; modelId?: string; decisionDomain?: string; limit?: number } = {}) => {
+        const qs = new URLSearchParams()
+        if (opts.status) qs.set('status', opts.status)
+        if (opts.modelId) qs.set('model_id', opts.modelId)
+        if (opts.decisionDomain) qs.set('decision_domain', opts.decisionDomain)
+        if (opts.limit) qs.set('limit', String(opts.limit))
+        const suffix = qs.toString() ? `?${qs.toString()}` : ''
+        return requestJson<{ count: number; decisions: Array<Record<string, unknown>> }>(`/api/decisions${suffix}`)
       },
       get: (decisionId: string) =>
-        requestJson<Record<string, unknown>>(`/api/harness/decisions/${encodeURIComponent(decisionId)}`),
-      simulate: (
-        decisionId: string,
-        body: {
-          assumptions_override?: Record<string, unknown>
-          policy_overrides?: Record<string, unknown>
-          hard_constraints?: string[]
-          simulation_config?: Record<string, unknown>
-          facts_override?: Record<string, unknown>
-        } = {},
-        opts: { background?: boolean } = {},
-      ) =>
-        requestJson<DecisionOutput | PlatformJobItem>(
-          `/api/harness/decisions/${encodeURIComponent(decisionId)}/simulate${opts.background ? '?background=true' : ''}`,
-          {
-            method: 'POST',
-            body: JSON.stringify(body),
-          },
-        ),
-      execute: (
+        requestJson<Record<string, unknown>>(`/api/decisions/${encodeURIComponent(decisionId)}`),
+      submitApproval: (
         decisionId: string,
         body: {
           option_id?: string
           actor?: string
-          approved?: boolean
           override_reason_code?: OverrideReasonCode
-          override_note?: string
-          live_facts?: Record<string, unknown>
-          auto_refresh_facts?: boolean
-          acknowledge_stale_diff?: boolean
-          acknowledge_contention?: boolean
-          approval_policy?: 'any' | 'all' | 'quorum'
-          approvers?: string[]
-          shadow?: boolean
-          environment?: 'simulated' | 'test' | 'prod'
-          idempotency_key?: string
+          override_reason_note?: string
+          approvers?: Array<Record<string, unknown>>
+          approval_policy?: Record<string, unknown>
         } = {},
       ) =>
-        requestJson<Record<string, unknown>>(`/api/harness/decisions/${encodeURIComponent(decisionId)}/execute`, {
+        requestJson<Record<string, unknown>>(`/api/decisions/${encodeURIComponent(decisionId)}/submit-approval`, {
           method: 'POST',
           body: JSON.stringify(body),
         }),
-      rollback: (
-        decisionId: string,
-        body: { actor?: string; reason?: string; environment?: 'simulated' | 'test' | 'prod' } = {},
-      ) =>
-        requestJson<Record<string, unknown>>(`/api/harness/decisions/${encodeURIComponent(decisionId)}/rollback`, {
-          method: 'POST',
-          body: JSON.stringify(body),
-        }),
-      replay: (body: {
-        method_id?: string
-        decision_domain?: string
-        target_method_id?: string
-        policy_overrides?: Record<string, unknown>
-        assumptions_override?: Record<string, unknown>
-        hard_constraints_override?: string[]
-        limit?: number
-      } = {}) =>
-        requestJson<Record<string, unknown>>('/api/harness/decisions/replay', {
-          method: 'POST',
-          body: JSON.stringify(body),
-        }),
-      logs: (opts: { methodId?: string; decisionDomain?: string; status?: DecisionStatus; limit?: number } = {}) => {
-        const qs = new URLSearchParams()
-        if (opts.methodId) qs.set('method_id', opts.methodId)
-        if (opts.decisionDomain) qs.set('decision_domain', opts.decisionDomain)
-        if (opts.status) qs.set('status', opts.status)
-        if (opts.limit) qs.set('limit', String(opts.limit))
-        const suffix = qs.toString() ? `?${qs.toString()}` : ''
-        return requestJson<{ count: number; logs: Array<Record<string, unknown>> }>(`/api/harness/decision-logs${suffix}`)
-      },
       recordOutcome: (
         decisionId: string,
-        body: { actual_metrics: Record<string, number>; observed_at?: string; notes?: string; actor?: string },
-        driftThreshold = 0.1,
+        body: {
+          actual_metrics: Record<string, number>
+          observed_at?: string
+          notes?: string
+          actor?: string
+          drift_threshold?: number
+        },
       ) =>
-        requestJson<Record<string, unknown>>(
-          `/api/harness/decision-logs/${encodeURIComponent(decisionId)}/outcome?drift_threshold=${driftThreshold}`,
-          {
-            method: 'POST',
-            body: JSON.stringify(body),
-          },
-        ),
-      calibration: (methodId?: string) =>
-        requestJson<Record<string, unknown>>(
-          methodId
-            ? `/api/harness/decision-logs/calibration?method_id=${encodeURIComponent(methodId)}`
-            : '/api/harness/decision-logs/calibration',
-        ),
-      reviewCalibration: (proposalId: string, body: { status: 'accepted' | 'dismissed'; note?: string }) =>
-        requestJson<Record<string, unknown>>(
-          `/api/harness/decision-logs/calibration/${encodeURIComponent(proposalId)}/review`,
-          {
-            method: 'POST',
-            body: JSON.stringify(body),
-          },
-        ),
-      listPolicies: (methodId?: string) =>
-        requestJson<{ count: number; policies: DecisionPolicyVersion[] }>(
-          methodId
-            ? `/api/harness/decision-policies?method_id=${encodeURIComponent(methodId)}`
-            : '/api/harness/decision-policies',
-        ),
-      publishPolicy: (body: {
-        method_id: string
-        policy_overrides?: Record<string, unknown>
-        assumptions_override?: Record<string, unknown>
-        note?: string
-        source_replay_id?: string | null
-      }) =>
-        requestJson<DecisionPolicyVersion>('/api/harness/decision-policies', {
+        requestJson<Record<string, unknown>>(`/api/decisions/${encodeURIComponent(decisionId)}/outcome`, {
           method: 'POST',
           body: JSON.stringify(body),
-        }),
-      rollbackPolicy: (methodId: string, policyVersion: string) =>
-        requestJson<DecisionPolicyVersion>(
-          `/api/harness/decision-policies/${encodeURIComponent(methodId)}/rollback`,
-          {
-            method: 'POST',
-            body: JSON.stringify({ policy_version: policyVersion }),
-          },
-        ),
-      verifyGolden: (methodId: string) =>
-        requestJson<Record<string, unknown>>(
-          `/api/harness/decision-methods/${encodeURIComponent(methodId)}/verify-golden`,
-          { method: 'POST' },
-        ),
-      createJob: (body: {
-        kind: 'evaluate' | 'replay' | 'trigger_fire'
-        request?: Record<string, unknown>
-        replay?: Record<string, unknown>
-        event_type?: string
-        payload?: Record<string, unknown>
-      }) =>
-        requestJson<DecisionJobItem>('/api/harness/decision-jobs', {
-          method: 'POST',
-          body: JSON.stringify(body),
-        }),
-      listJobs: (opts: { activeOnly?: boolean; kind?: 'evaluate' | 'replay' | 'trigger_fire'; limit?: number } = {}) => {
-        const qs = new URLSearchParams()
-        if (opts.activeOnly !== undefined) qs.set('active_only', String(opts.activeOnly))
-        if (opts.kind) qs.set('kind', opts.kind)
-        if (opts.limit) qs.set('limit', String(opts.limit))
-        const suffix = qs.toString() ? `?${qs.toString()}` : ''
-        return requestJson<{ count: number; active_count: number; jobs: DecisionJobItem[] }>(`/api/harness/decision-jobs${suffix}`)
-      },
-      getJob: (jobId: string) =>
-        requestJson<DecisionJobItem>(`/api/harness/decision-jobs/${encodeURIComponent(jobId)}`),
-      cancelJob: (jobId: string) =>
-        requestJson<DecisionJobItem>(`/api/harness/decision-jobs/${encodeURIComponent(jobId)}/cancel`, {
-          method: 'POST',
-        }),
-      async *streamJobEvents(
-        jobId: string,
-        opts: { afterSeq?: number; signal?: AbortSignal } = {},
-      ): AsyncGenerator<HarnessEvent, void, undefined> {
-        const res = await rawRequest(
-          `/api/harness/decision-jobs/${encodeURIComponent(jobId)}/events?after_seq=${opts.afterSeq ?? 0}`,
-          { signal: opts.signal },
-        )
-        yield* parseSseStream(res)
-      },
-      reservations: (opts: { activeOnly?: boolean; resourceKey?: string; decisionId?: string } = {}) => {
-        const qs = new URLSearchParams()
-        if (opts.activeOnly !== undefined) qs.set('active_only', String(opts.activeOnly))
-        if (opts.resourceKey) qs.set('resource_key', opts.resourceKey)
-        if (opts.decisionId) qs.set('decision_id', opts.decisionId)
-        const suffix = qs.toString() ? `?${qs.toString()}` : ''
-        return requestJson<{ count: number; reservations: Array<Record<string, unknown>> }>(
-          `/api/harness/decision-reservations${suffix}`,
-        )
-      },
-      listTriggers: (eventType?: string) =>
-        requestJson<{ count: number; triggers: Array<Record<string, unknown>> }>(
-          eventType
-            ? `/api/harness/decision-triggers?event_type=${encodeURIComponent(eventType)}`
-            : '/api/harness/decision-triggers',
-        ),
-      registerTrigger: (spec: Record<string, unknown>) =>
-        requestJson<Record<string, unknown>>('/api/harness/decision-triggers', {
-          method: 'POST',
-          body: JSON.stringify(spec),
-        }),
-      deleteTrigger: (triggerId: string) =>
-        requestJson<{ deleted: boolean; id: string }>(
-          `/api/harness/decision-triggers/${encodeURIComponent(triggerId)}`,
-          { method: 'DELETE' },
-        ),
-      fireEvent: (eventType: string, payload: Record<string, unknown>) =>
-        requestJson<Record<string, unknown>>('/api/harness/decision-triggers/fire', {
-          method: 'POST',
-          body: JSON.stringify({ event_type: eventType, payload }),
         }),
     },
   }

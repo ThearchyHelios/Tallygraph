@@ -11,6 +11,8 @@
 """
 from __future__ import annotations
 
+from agentlab_harness.decision.adapters.local import build_local_ports
+from agentlab_harness.decision.api import build_router
 from agentlab_harness.decision.approval import (
     complete_approval,
     compute_fact_fingerprint,
@@ -209,6 +211,8 @@ __all__ = [
     "UiMetricSpec",
     "Worksheet",
     "_ACTIVE_DECISION_ENGINE",
+    "build_local_ports",
+    "build_router",
     "classify_metric_decisionability",
     "clear_intake_cache",
     "complete_approval",

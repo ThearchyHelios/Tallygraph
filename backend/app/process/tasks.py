@@ -811,7 +811,7 @@ async def _respond_decision_approval(
         "task": await detail(task_id, principal),
         "resolved": True,
         "run": await _run(run_id),
-        "execution": exec_res.model_dump(),
+        "execution": exec_dict,
     }
 
 

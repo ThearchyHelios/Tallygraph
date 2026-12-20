@@ -1179,21 +1179,97 @@ def cmd_verify(target_id: str, server: str | None, api_key: str | None) -> None:
 
 @cli.group("decision")
 def grp_decision() -> None:
-    """企业决策智能（DI）：查看求解方法、执行 7 阶段决策、有界模拟、策略回放与校准提案。"""
+    """企业决策智能（DI）：统一入口分流、路径 A 假设推演工作表、受管模型库与路径 B 评估审批。"""
 
 
-@grp_decision.command("methods")
+@grp_decision.command("intake")
+@click.argument("problem")
+@click.option("--turn-id", default=None, help="可选问数轮次 ID")
+@click.option("--no-llm", is_flag=True, help="离线回退（不调用 LLM，直接返回 open_goal）")
 @click.option("--server", default=None)
 @click.option("--api-key", default=None)
-@click.option("--domain", default=None, help="按 decision_domain 过滤")
-def cmd_decision_methods(server: str | None, api_key: str | None, domain: str | None) -> None:
-    """列出已注册的垂直行业确定性求解方法。"""
+def cmd_decision_intake(
+    problem: str,
+    turn_id: str | None,
+    no_llm: bool,
+    server: str | None,
+    api_key: str | None,
+) -> None:
+    """执行统一入口判断（not_decision / open_goal / tradeoff）。"""
 
     async def _go() -> None:
         client = await _get_sdk_client(server, api_key)
         try:
-            items = await client.decisions.methods(domain=domain)
-            click.echo(json.dumps({"count": len(items), "methods": items}, ensure_ascii=False, indent=2))
+            res = await client.decisions.intake(problem, turn_id=turn_id, use_llm=not no_llm)
+            click.echo(json.dumps(res, ensure_ascii=False, indent=2))
+        finally:
+            await client.aclose()
+
+    asyncio.run(_go())
+
+
+@grp_decision.command("worksheet")
+@click.argument("problem")
+@click.option("--turn-id", default=None)
+@click.option("--no-llm", is_flag=True)
+@click.option("--server", default=None)
+@click.option("--api-key", default=None)
+def cmd_decision_worksheet(
+    problem: str,
+    turn_id: str | None,
+    no_llm: bool,
+    server: str | None,
+    api_key: str | None,
+) -> None:
+    """路径 A：为开放式经营问题建立假设推演工作表并计算敏感性与盈亏平衡。"""
+
+    async def _go() -> None:
+        client = await _get_sdk_client(server, api_key)
+        try:
+            res = await client.decisions.create_worksheet(problem, turn_id=turn_id, use_llm=not no_llm)
+            click.echo(json.dumps(res, ensure_ascii=False, indent=2))
+        finally:
+            await client.aclose()
+
+    asyncio.run(_go())
+
+
+@grp_decision.command("models")
+@click.option("--status", default=None, help="按状态筛选（draft / published）")
+@click.option("--industry", default=None, help="按行业筛选")
+@click.option("--server", default=None)
+@click.option("--api-key", default=None)
+def cmd_decision_models(
+    status: str | None,
+    industry: str | None,
+    server: str | None,
+    api_key: str | None,
+) -> None:
+    """列出已注册与自定义的受管决策模型。"""
+
+    async def _go() -> None:
+        client = await _get_sdk_client(server, api_key)
+        try:
+            items = await client.decisions.list_models(status=status, industry=industry)
+            click.echo(json.dumps({"count": len(items), "models": items}, ensure_ascii=False, indent=2))
+        finally:
+            await client.aclose()
+
+    asyncio.run(_go())
+
+
+@grp_decision.command("publish-model")
+@click.argument("model_id")
+@click.option("--server", default=None)
+@click.option("--api-key", default=None)
+def cmd_decision_publish_model(model_id: str, server: str | None, api_key: str | None) -> None:
+    """对受管决策模型运行黄金样例校验并发布。"""
+
+    async def _go() -> None:
+        client = await _get_sdk_client(server, api_key)
+        try:
+            res = await client.decisions.publish_model(model_id)
+            click.echo(json.dumps(res, ensure_ascii=False, indent=2))
         finally:
             await client.aclose()
 
@@ -1205,10 +1281,9 @@ def cmd_decision_methods(server: str | None, api_key: str | None, domain: str | 
 @click.option("--api-key", default=None)
 @click.option("--file", "req_file", type=click.Path(exists=True), default=None, help="DecisionRequest JSON 文件路径")
 @click.option("--domain", default="", help="决策域（如 manufacturing.order_acceptance）")
-@click.option("--method", "method_id", default=None, help="指定求解方法 ID")
+@click.option("--model", "method_id", default=None, help="指定受管决策模型 ID")
 @click.option("--facts", "facts_json", default="{}", help="业务事实 JSON 字符串")
-@click.option("--shadow", is_flag=True, help="启用 Shadow 影子模式（不预占资源、不写外部系统）")
-@click.option("--background", is_flag=True, help="以 202 后台解耦作业模式提交并立即返回 job_id")
+@click.option("--background", is_flag=True, help="以 202 后台作业模式提交并立即返回 job_id")
 def cmd_decision_evaluate(
     server: str | None,
     api_key: str | None,
@@ -1216,30 +1291,22 @@ def cmd_decision_evaluate(
     domain: str,
     method_id: str | None,
     facts_json: str,
-    shadow: bool,
     background: bool,
 ) -> None:
-    """执行 Stage 1–5 企业决策评估、有界模拟与 SHA-256 封存。"""
+    """路径 B：执行受管决策七阶段评估与 SHA-256 封存。"""
     if req_file:
         payload = json.loads(Path(req_file).read_text(encoding="utf-8"))
-        if shadow:
-            payload["shadow"] = True
     else:
         payload = {
             "decision_domain": domain,
             "method_id": method_id,
             "facts": json.loads(facts_json),
-            "shadow": shadow,
         }
 
     async def _go() -> None:
         client = await _get_sdk_client(server, api_key)
         try:
-            res = (
-                await client.decisions.create_job("evaluate", request=payload)
-                if background
-                else await client.decisions.evaluate(payload)
-            )
+            res = await client.decisions.evaluate(payload, background=background)
             click.echo(json.dumps(res, ensure_ascii=False, indent=2))
         finally:
             await client.aclose()
@@ -1247,51 +1314,33 @@ def cmd_decision_evaluate(
     asyncio.run(_go())
 
 
-@grp_decision.command("replay")
+@grp_decision.command("list")
+@click.option("--model", "model_id", default=None)
+@click.option("--domain", default=None)
+@click.option("--status", default=None)
+@click.option("--limit", default=30, type=int)
 @click.option("--server", default=None)
 @click.option("--api-key", default=None)
-@click.option("--method", "method_id", default=None, help="历史源方法 ID")
-@click.option("--domain", default=None, help="按决策域过滤")
-@click.option("--policy", "policy_json", default="{}", help="候选策略阈值覆盖 JSON")
-@click.option("--limit", default=100, type=int)
-def cmd_decision_replay(
+def cmd_decision_list(
+    model_id: str | None,
+    domain: str | None,
+    status: str | None,
+    limit: int,
     server: str | None,
     api_key: str | None,
-    method_id: str | None,
-    domain: str | None,
-    policy_json: str,
-    limit: int,
 ) -> None:
-    """基于历史封存决策快照执行确定性 Policy Replay。"""
+    """列出受管决策评估记录。"""
 
     async def _go() -> None:
         client = await _get_sdk_client(server, api_key)
         try:
-            res = await client.decisions.replay(
-                method_id=method_id,
+            rows = await client.decisions.list(
+                model_id=model_id,
                 decision_domain=domain,
-                policy_overrides=json.loads(policy_json),
+                status=status,
                 limit=limit,
             )
-            click.echo(json.dumps(res, ensure_ascii=False, indent=2))
-        finally:
-            await client.aclose()
-
-    asyncio.run(_go())
-
-
-@grp_decision.command("calibration")
-@click.option("--server", default=None)
-@click.option("--api-key", default=None)
-@click.option("--method", "method_id", default=None)
-def cmd_decision_calibration(server: str | None, api_key: str | None, method_id: str | None) -> None:
-    """查看人工改选归因聚类与 Decision Drift 校准提案。"""
-
-    async def _go() -> None:
-        client = await _get_sdk_client(server, api_key)
-        try:
-            res = await client.decisions.calibration(method_id=method_id)
-            click.echo(json.dumps(res, ensure_ascii=False, indent=2))
+            click.echo(json.dumps({"count": len(rows), "decisions": rows}, ensure_ascii=False, indent=2))
         finally:
             await client.aclose()
 
@@ -1303,7 +1352,7 @@ def cmd_decision_calibration(server: str | None, api_key: str | None, method_id:
 @click.option("--server", default=None)
 @click.option("--api-key", default=None)
 def cmd_decision_get(decision_id: str, server: str | None, api_key: str | None) -> None:
-    """查询单笔已持久化决策的完整快照、执行历史与阶段七偏差报告。"""
+    """查询单笔受管决策记录的完整快照、审批状态与阶段七偏差报告。"""
 
     async def _go() -> None:
         client = await _get_sdk_client(server, api_key)
@@ -1316,108 +1365,33 @@ def cmd_decision_get(decision_id: str, server: str | None, api_key: str | None) 
     asyncio.run(_go())
 
 
-@grp_decision.command("simulate")
+@grp_decision.command("submit-approval")
 @click.argument("decision_id")
-@click.option("--assumptions", "assumptions_json", default="{}", help="假设滑块覆盖 JSON")
-@click.option("--policy", "policy_json", default="{}", help="策略参数覆盖 JSON")
-@click.option("--facts", "facts_json", default="{}", help="反事实事实覆盖 JSON")
+@click.option("--option", "option_id", default=None, help="选定提交审批的方案 ID")
+@click.option("--override-reason", "override_reason_code", default=None, help="改选非推荐方案时的原因代码")
+@click.option("--note", default="", help="审批或改选备注")
 @click.option("--server", default=None)
 @click.option("--api-key", default=None)
-def cmd_decision_simulate(
-    decision_id: str,
-    assumptions_json: str,
-    policy_json: str,
-    facts_json: str,
-    server: str | None,
-    api_key: str | None,
-) -> None:
-    """对既有决策执行确定性 What-If 反事实重算。"""
-
-    async def _go() -> None:
-        client = await _get_sdk_client(server, api_key)
-        try:
-            res = await client.decisions.simulate(
-                decision_id,
-                assumptions_override=json.loads(assumptions_json),
-                policy_overrides=json.loads(policy_json),
-                facts_override=json.loads(facts_json),
-            )
-            click.echo(json.dumps(res, ensure_ascii=False, indent=2))
-        finally:
-            await client.aclose()
-
-    asyncio.run(_go())
-
-
-@grp_decision.command("execute")
-@click.argument("decision_id")
-@click.option("--option", "option_id", default=None, help="选定执行的方案 ID（默认取推荐方案）")
-@click.option("--approved", is_flag=True, help="标记人工已批准（L2 直接执行）")
-@click.option("--shadow", is_flag=True, help="启用影子演练模式")
-@click.option("--env", "environment", type=click.Choice(["simulated", "test", "prod"]), default="simulated", show_default=True)
-@click.option("--override-reason", "override_reason_code", default=None, help="改选原因枚举代码")
-@click.option("--note", "override_note", default="", help="审批或改选备注")
-@click.option("--server", default=None)
-@click.option("--api-key", default=None)
-def cmd_decision_execute(
+def cmd_decision_submit_approval(
     decision_id: str,
     option_id: str | None,
-    approved: bool,
-    shadow: bool,
-    environment: str,
     override_reason_code: str | None,
-    override_note: str,
+    note: str,
     server: str | None,
     api_key: str | None,
 ) -> None:
-    """执行 Stage 6 分级授权与业务写回（含保质期与资源竞争护栏）。"""
+    """Stage 6：提交受管决策单进入待办收件箱审批流。"""
 
     async def _go() -> None:
         client = await _get_sdk_client(server, api_key)
         try:
-            res = await client.decisions.execute(
+            res = await client.decisions.submit_approval(
                 decision_id,
                 option_id=option_id,
-                approved=approved,
-                shadow=shadow,
-                environment=environment,
                 override_reason_code=override_reason_code,
-                override_note=override_note,
+                override_reason_note=note,
             )
             click.echo(json.dumps(res, ensure_ascii=False, indent=2))
-        finally:
-            await client.aclose()
-
-    asyncio.run(_go())
-
-
-@grp_decision.command("logs")
-@click.option("--method", "method_id", default=None)
-@click.option("--domain", default=None)
-@click.option("--status", default=None)
-@click.option("--limit", default=30, type=int)
-@click.option("--server", default=None)
-@click.option("--api-key", default=None)
-def cmd_decision_logs(
-    method_id: str | None,
-    domain: str | None,
-    status: str | None,
-    limit: int,
-    server: str | None,
-    api_key: str | None,
-) -> None:
-    """列出决策日志台账。"""
-
-    async def _go() -> None:
-        client = await _get_sdk_client(server, api_key)
-        try:
-            rows = await client.list_decision_logs(
-                method_id=method_id,
-                decision_domain=domain,
-                status=status,
-                limit=limit,
-            )
-            click.echo(json.dumps({"count": len(rows), "logs": rows}, ensure_ascii=False, indent=2))
         finally:
             await client.aclose()
 
@@ -1444,292 +1418,12 @@ def cmd_decision_outcome(
     async def _go() -> None:
         client = await _get_sdk_client(server, api_key)
         try:
-            res = await client.record_decision_outcome(
+            res = await client.decisions.record_outcome(
                 decision_id,
                 json.loads(actual_json),
                 notes=note,
                 drift_threshold=drift_threshold,
             )
-            click.echo(json.dumps(res, ensure_ascii=False, indent=2))
-        finally:
-            await client.aclose()
-
-    asyncio.run(_go())
-
-
-@grp_decision.command("reservations")
-@click.option("--all", "include_all", is_flag=True, help="包含已释放或过期的历史占坑记录")
-@click.option("--resource", "resource_key", default=None)
-@click.option("--server", default=None)
-@click.option("--api-key", default=None)
-def cmd_decision_reservations(
-    include_all: bool,
-    resource_key: str | None,
-    server: str | None,
-    api_key: str | None,
-) -> None:
-    """查看跨决策共享资源软占坑台账。"""
-
-    async def _go() -> None:
-        client = await _get_sdk_client(server, api_key)
-        try:
-            rows = await client.list_decision_reservations(
-                active_only=not include_all,
-                resource_key=resource_key,
-            )
-            click.echo(json.dumps({"count": len(rows), "reservations": rows}, ensure_ascii=False, indent=2))
-        finally:
-            await client.aclose()
-
-    asyncio.run(_go())
-
-
-@grp_decision.command("triggers")
-@click.option("--event-type", default=None)
-@click.option("--server", default=None)
-@click.option("--api-key", default=None)
-def cmd_decision_triggers(event_type: str | None, server: str | None, api_key: str | None) -> None:
-    """列出已注册的事件驱动决策触发器。"""
-
-    async def _go() -> None:
-        client = await _get_sdk_client(server, api_key)
-        try:
-            rows = await client.list_decision_triggers(event_type=event_type)
-            click.echo(json.dumps({"count": len(rows), "triggers": rows}, ensure_ascii=False, indent=2))
-        finally:
-            await client.aclose()
-
-    asyncio.run(_go())
-
-
-@grp_decision.command("fire-event")
-@click.argument("event_type")
-@click.option("--payload", "payload_json", default="{}", help="业务事件载荷 JSON")
-@click.option("--server", default=None)
-@click.option("--api-key", default=None)
-def cmd_decision_fire_event(event_type: str, payload_json: str, server: str | None, api_key: str | None) -> None:
-    """向决策触发器投递业务事件并自动执行匹配的决策求解器。"""
-
-    async def _go() -> None:
-        client = await _get_sdk_client(server, api_key)
-        try:
-            res = await client.fire_decision_event(event_type, json.loads(payload_json))
-            click.echo(json.dumps(res, ensure_ascii=False, indent=2))
-        finally:
-            await client.aclose()
-
-    asyncio.run(_go())
-
-
-@grp_decision.command("ground-facts")
-@click.option("--ref", "context_refs", multiple=True, help="实时引用 URI（metric://、sql://、entity://），可重复传入")
-@click.option("--bind", "bindings", multiple=True, help="字段绑定 fact_key=uri，可重复传入")
-@click.option("--server", default=None)
-@click.option("--api-key", default=None)
-def cmd_decision_ground_facts(
-    context_refs: tuple[str, ...],
-    bindings: tuple[str, ...],
-    server: str | None,
-    api_key: str | None,
-) -> None:
-    """按 metric://、sql://、entity:// 实时解析带 SHA-256 证据指纹的决策事实与本体约束。"""
-    fact_bindings: dict[str, str] = {}
-    for item in bindings:
-        if "=" not in item:
-            raise click.ClickException(f"--bind 参数格式须为 key=uri，当前为：{item}")
-        k, v = item.split("=", 1)
-        fact_bindings[k.strip()] = v.strip()
-
-    async def _go() -> None:
-        client = await _get_sdk_client(server, api_key)
-        try:
-            res = await client.decisions.ground_facts(
-                context_refs=list(context_refs),
-                fact_bindings=fact_bindings,
-            )
-            click.echo(json.dumps(res, ensure_ascii=False, indent=2))
-        finally:
-            await client.aclose()
-
-    asyncio.run(_go())
-
-
-@grp_decision.command("rollback")
-@click.argument("decision_id")
-@click.option("--reason", default="", help="补偿回滚原因说明")
-@click.option("--env", "environment", type=click.Choice(["simulated", "test", "prod"]), default="simulated", show_default=True)
-@click.option("--server", default=None)
-@click.option("--api-key", default=None)
-def cmd_decision_rollback(
-    decision_id: str,
-    reason: str,
-    environment: str,
-    server: str | None,
-    api_key: str | None,
-) -> None:
-    """按逆序执行已生效决策的补偿动作（rollback_capability）并释放资源预占。"""
-
-    async def _go() -> None:
-        client = await _get_sdk_client(server, api_key)
-        try:
-            res = await client.decisions.rollback(decision_id, reason=reason, environment=environment)
-            click.echo(json.dumps(res, ensure_ascii=False, indent=2))
-        finally:
-            await client.aclose()
-
-    asyncio.run(_go())
-
-
-@grp_decision.command("policies")
-@click.option("--method", "method_id", default=None, help="按决策方法 ID 过滤策略版本")
-@click.option("--server", default=None)
-@click.option("--api-key", default=None)
-def cmd_decision_policies(method_id: str | None, server: str | None, api_key: str | None) -> None:
-    """查看企业决策方法的版本化策略配置与发布历史。"""
-
-    async def _go() -> None:
-        client = await _get_sdk_client(server, api_key)
-        try:
-            rows = await client.decisions.list_policies(method_id=method_id)
-            click.echo(json.dumps({"count": len(rows), "policies": rows}, ensure_ascii=False, indent=2))
-        finally:
-            await client.aclose()
-
-    asyncio.run(_go())
-
-
-@grp_decision.command("publish-policy")
-@click.argument("method_id")
-@click.option("--policy", "policy_json", default="{}", help="策略阈值覆盖 JSON")
-@click.option("--assumptions", "assumptions_json", default="{}", help="假设参数覆盖 JSON")
-@click.option("--note", default="", help="版本发布说明")
-@click.option("--server", default=None)
-@click.option("--api-key", default=None)
-def cmd_decision_publish_policy(
-    method_id: str,
-    policy_json: str,
-    assumptions_json: str,
-    note: str,
-    server: str | None,
-    api_key: str | None,
-) -> None:
-    """发布一个新的版本化决策策略配置并即时生效。"""
-
-    async def _go() -> None:
-        client = await _get_sdk_client(server, api_key)
-        try:
-            res = await client.decisions.publish_policy(
-                method_id,
-                policy_overrides=json.loads(policy_json),
-                assumptions_override=json.loads(assumptions_json),
-                note=note,
-            )
-            click.echo(json.dumps(res, ensure_ascii=False, indent=2))
-        finally:
-            await client.aclose()
-
-    asyncio.run(_go())
-
-
-@grp_decision.command("rollback-policy")
-@click.argument("method_id")
-@click.argument("policy_version")
-@click.option("--server", default=None)
-@click.option("--api-key", default=None)
-def cmd_decision_rollback_policy(
-    method_id: str,
-    policy_version: str,
-    server: str | None,
-    api_key: str | None,
-) -> None:
-    """将指定决策方法的生效策略回滚到历史版本。"""
-
-    async def _go() -> None:
-        client = await _get_sdk_client(server, api_key)
-        try:
-            res = await client.decisions.rollback_policy(method_id, policy_version)
-            click.echo(json.dumps(res, ensure_ascii=False, indent=2))
-        finally:
-            await client.aclose()
-
-    asyncio.run(_go())
-
-
-@grp_decision.command("verify-golden")
-@click.argument("method_id")
-@click.option("--server", default=None)
-@click.option("--api-key", default=None)
-def cmd_decision_verify_golden(method_id: str, server: str | None, api_key: str | None) -> None:
-    """对指定决策方法的黄金基准用例执行确定性回归校验。"""
-
-    async def _go() -> None:
-        client = await _get_sdk_client(server, api_key)
-        try:
-            res = await client.decisions.verify_golden(method_id)
-            click.echo(json.dumps(res, ensure_ascii=False, indent=2))
-            if not res.get("all_passed", res.get("ok")):
-                sys.exit(1)
-        finally:
-            await client.aclose()
-
-    asyncio.run(_go())
-
-
-@grp_decision.command("jobs")
-@click.option("--active-only", is_flag=True, help="仅显示排队中或运行中的决策后台作业")
-@click.option("--kind", type=click.Choice(["evaluate", "replay", "trigger_fire"]), default=None)
-@click.option("--limit", default=30, type=int)
-@click.option("--server", default=None)
-@click.option("--api-key", default=None)
-def cmd_decision_jobs(
-    active_only: bool,
-    kind: str | None,
-    limit: int,
-    server: str | None,
-    api_key: str | None,
-) -> None:
-    """列出企业决策后台作业与执行进度。"""
-
-    async def _go() -> None:
-        client = await _get_sdk_client(server, api_key)
-        try:
-            res = await client.decisions.list_jobs(active_only=active_only, kind=kind, limit=limit)
-            click.echo(json.dumps(res, ensure_ascii=False, indent=2))
-        finally:
-            await client.aclose()
-
-    asyncio.run(_go())
-
-
-@grp_decision.command("job-get")
-@click.argument("job_id")
-@click.option("--server", default=None)
-@click.option("--api-key", default=None)
-def cmd_decision_job_get(job_id: str, server: str | None, api_key: str | None) -> None:
-    """查看单笔企业决策后台作业状态与执行结果。"""
-
-    async def _go() -> None:
-        client = await _get_sdk_client(server, api_key)
-        try:
-            res = await client.decisions.get_job(job_id)
-            click.echo(json.dumps(res, ensure_ascii=False, indent=2))
-        finally:
-            await client.aclose()
-
-    asyncio.run(_go())
-
-
-@grp_decision.command("job-cancel")
-@click.argument("job_id")
-@click.option("--server", default=None)
-@click.option("--api-key", default=None)
-def cmd_decision_job_cancel(job_id: str, server: str | None, api_key: str | None) -> None:
-    """显式取消正在执行的企业决策后台作业。"""
-
-    async def _go() -> None:
-        client = await _get_sdk_client(server, api_key)
-        try:
-            res = await client.decisions.cancel_job(job_id)
             click.echo(json.dumps(res, ensure_ascii=False, indent=2))
         finally:
             await client.aclose()
