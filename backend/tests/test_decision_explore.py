@@ -132,3 +132,77 @@ async def test_worksheet_overrides_and_promote_passes_golden_check(tmp_path: Pat
     golden = await engine.verify_golden_cases(promoted)
     assert len(golden) == 1
     assert golden[0]["passed"] is True
+
+
+@pytest.mark.asyncio
+async def test_worksheet_from_ask_data_lookup_rewrites_action_title(tmp_path: Path) -> None:
+    turn = TurnContext(
+        turn_id="turn_lookup_002",
+        question="昨天门店客流量是多少？",
+        query_count=1,
+        tables=["store_daily_traffic"],
+        numeric_highlights=[
+            {"column": "visitor_count", "source": "retail_db", "count": 30, "mean": 8200.0, "latest": 7900.0}
+        ],
+        matched_metrics=[{"key": "daily_visitors", "name": "门店日客流量", "unit": "人", "actionable": True}],
+    )
+    metric = MetricInfo(
+        key="daily_visitors",
+        name="门店日客流量",
+        unit="人",
+        actionable=True,
+        stats={"count": 30, "mean": 8200.0, "latest": 7900.0},
+    )
+
+    # 1. 无 LLM 时，纯查数问句应自动改写为围绕实测指标的行动推演标题，同时保留原问题在 turn_summary
+    ports_offline = build_local_ports(
+        storage_dir=tmp_path / "offline",
+        fact_source=LocalFactSource(turns={"turn_lookup_002": turn}),
+        catalog=LocalCatalogPort(metrics=[metric]),
+    )
+    ws_offline = await create_worksheet(
+        "昨天门店客流量是多少？",
+        turn_id="turn_lookup_002",
+        ports=ports_offline,
+        use_llm=False,
+    )
+    assert ws_offline.problem != "昨天门店客流量是多少？"
+    assert "门店日客流量" in ws_offline.problem
+    assert ws_offline.turn_summary is not None
+    assert ws_offline.turn_summary["question"] == "昨天门店客流量是多少？"
+
+    # 2. 有 LLM 且返回 action_title 时，优先采用 LLM 改写的行动目标标题
+    async def good_llm(system: str, user: str) -> dict[str, Any]:
+        return {
+            "action_title": "如何提升周末门店日均客流量",
+            "assumption_parameters": [
+                {"key": "promo_budget_cny", "label": "促销预算", "unit": "元", "value": 30000, "range": [10000, 80000]},
+                {"key": "unit_val_cny", "label": "客均贡献", "unit": "元/人", "value": 25, "range": [10, 60]},
+            ],
+            "options": [
+                {"option_id": "OPT-1", "summary": "周末全渠道引流", "is_baseline": False, "levers": {"uplift": 0.18, "spend_ratio": 1.0}},
+                {"option_id": "OPT-2", "summary": "维持现状", "is_baseline": True, "levers": {"uplift": 0.0, "spend_ratio": 0.0}},
+            ],
+            "formulas": {
+                "incremental_visitors": "baseline_metric * uplift",
+                "action_spend_cny": "promo_budget_cny * spend_ratio",
+                "net_value_cny": "incremental_visitors * unit_val_cny - action_spend_cny",
+            },
+            "outcome_key": "net_value_cny",
+        }
+
+    ports_llm = build_local_ports(
+        storage_dir=tmp_path / "llm",
+        fact_source=LocalFactSource(turns={"turn_lookup_002": turn}),
+        catalog=LocalCatalogPort(metrics=[metric]),
+        llm=CallableLLMPort(good_llm, model_id="test-llm"),
+    )
+    ws_llm = await create_worksheet(
+        "昨天门店客流量是多少？",
+        turn_id="turn_lookup_002",
+        ports=ports_llm,
+        use_llm=True,
+    )
+    assert ws_llm.problem == "如何提升周末门店日均客流量"
+    assert ws_llm.generated_by == "llm"
+
