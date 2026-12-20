@@ -134,9 +134,11 @@
 
 ### 3.2 MCP 工具与 CLI / SDK 支持
 
-- **MCP 精简工具集（3 个）**：`harness_decision_intake`、`harness_evaluate_decision`、`harness_get_decision`。
-- **Python SDK（`agentlab-sdk >= 1.0.0`）与 TypeScript SDK（`@agentlab/sdk >= 1.0.0`）**：通过 `client.decisions.*` 提供完整类型化封装。
-- **CLI（`agentlab decision ...`）**：支持 `intake`、`worksheet`、`models`、`publish-model`、`evaluate`、`list`、`get`、`submit-approval` 与 `outcome`。
+- **MCP 工具集（7 个）**：
+  - 只读工具（位于 `_HARNESS_READ_ONLY_MCP_TOOLS` 白名单）：`harness_decision_intake`、`harness_get_decision`、`harness_get_worksheet`、`harness_evaluate_worksheet`；
+  - 执行与建模工具：`harness_evaluate_decision`、`harness_create_worksheet`（默认后台返回 `job_id`）、`harness_rebuild_worksheet`（支持归属人隔离与后台重试）。
+- **Python SDK（`agentlab-sdk >= 1.0.0`）与 TypeScript SDK（`@agentlab/sdk >= 1.0.0`）**：`@agentlab/sdk` 作为工作表与受管决策类型契约的唯一来源，被前端直接复用，并通过 `client.decisions.*` 提供完整类型化封装。
+- **CLI（`agentlab decision ...`）**：支持 `intake`、`worksheet [--background] [--wait]`、`rebuild <worksheet_id> [--background] [--wait]`、`worksheet-get <worksheet_id>`、`models`、`publish-model`、`evaluate`、`list`、`get`、`submit-approval` 与 `outcome`。
 
 ---
 

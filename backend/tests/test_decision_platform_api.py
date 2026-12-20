@@ -412,3 +412,67 @@ async def test_platform_wave1_autonomy_cap_group_approval_and_sod() -> None:
             await admin_c.aclose()
     finally:
         await auth_env.reset()
+
+
+@pytest.mark.asyncio
+async def test_wave2_mcp_whitelist_worksheet_tools_and_cli() -> None:
+    """Wave 2 验收：MCP 只读白名单无失效旧名、4 个工作表 MCP 工具端到端可用、CLI 选项完整。"""
+    from click.testing import CliRunner
+    from app.api.mcp_server import _HARNESS_READ_ONLY_MCP_TOOLS
+    from agentlab_harness.cli import cli
+    from agentlab_harness.server import dispatch_mcp_harness_tool, mcp_harness_tool_definitions
+
+    defs = {t["name"]: t for t in mcp_harness_tool_definitions()}
+    # 1. 白名单里的每个名字都必须是实际注册的只读工具
+    for tool_name in _HARNESS_READ_ONLY_MCP_TOOLS:
+        assert tool_name in defs, f"白名单包含未注册的工具：{tool_name}"
+        assert defs[tool_name].get("annotations", {}).get("readOnlyHint") is True, (
+            f"白名单工具 `{tool_name}` 缺少 readOnlyHint=True"
+        )
+    # 历史失效名称不得残留
+    for stale in ("harness_list_decision_methods", "harness_simulate_decision", "harness_replay_decision_policy"):
+        assert stale not in _HARNESS_READ_ONLY_MCP_TOOLS
+    # 新增只读决策与工作表工具均在白名单中
+    for expected_ro in ("harness_decision_intake", "harness_get_decision", "harness_get_worksheet", "harness_evaluate_worksheet"):
+        assert expected_ro in _HARNESS_READ_ONLY_MCP_TOOLS
+
+    # 2. 4 个工作表 MCP 工具端到端调用
+    created = await dispatch_mcp_harness_tool(
+        "harness_create_worksheet",
+        {"problem": "MCP 测试工作表建模", "use_llm": False, "background": False},
+    )
+    assert created["isError"] is False
+    ws_id = created["structuredContent"]["worksheet"]["worksheet_id"]
+    assert ws_id.startswith("ws_")
+
+    # 默认后台模式返回 job_id
+    bg_created = await dispatch_mcp_harness_tool(
+        "harness_create_worksheet",
+        {"problem": "MCP 后台工作表建模", "use_llm": False},
+    )
+    assert bg_created["isError"] is False
+    assert bg_created["structuredContent"].get("job_id")
+
+    fetched = await dispatch_mcp_harness_tool("harness_get_worksheet", {"worksheet_id": ws_id})
+    assert fetched["structuredContent"]["worksheet"]["worksheet_id"] == ws_id
+
+    recomputed = await dispatch_mcp_harness_tool(
+        "harness_evaluate_worksheet",
+        {"worksheet_id": ws_id, "overrides": {"target_change_rate": 0.2}},
+    )
+    assert recomputed["structuredContent"]["worksheet_id"] == ws_id
+
+    rebuilt = await dispatch_mcp_harness_tool(
+        "harness_rebuild_worksheet",
+        {"worksheet_id": ws_id, "use_llm": False, "background": False},
+    )
+    assert rebuilt["structuredContent"]["worksheet"]["worksheet_id"] == ws_id
+
+    # 3. CLI 新增命令与参数
+    runner = CliRunner()
+    r_ws = runner.invoke(cli, ["decision", "worksheet", "--help"])
+    assert r_ws.exit_code == 0 and "--background" in r_ws.output and "--wait" in r_ws.output
+    r_rb = runner.invoke(cli, ["decision", "rebuild", "--help"])
+    assert r_rb.exit_code == 0 and "--background" in r_rb.output and "--wait" in r_rb.output
+    r_get = runner.invoke(cli, ["decision", "worksheet-get", "--help"])
+    assert r_get.exit_code == 0 and "WORKSHEET_ID" in r_get.output

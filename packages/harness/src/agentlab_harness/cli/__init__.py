@@ -1208,25 +1208,118 @@ def cmd_decision_intake(
     asyncio.run(_go())
 
 
+async def _wait_platform_job(client: Any, job_id: str, *, poll_interval: float = 0.6) -> dict[str, Any]:
+    """轮询 `/api/jobs/{id}` 并在 stderr 输出阶段与进度变化，直到终态返回完整作业记录。"""
+    last_state: tuple[str, str, int] | None = None
+    cur: dict[str, Any] = {}
+    while True:
+        cur = await client.jobs.get(job_id)
+        status = str(cur.get("status") or "")
+        phase = str(cur.get("phase") or "")
+        pct = int(cur.get("progress_pct") or 0)
+        state = (status, phase, pct)
+        if state != last_state:
+            click.echo(f"[{job_id}] {status} {pct}% {phase}".strip(), err=True)
+            last_state = state
+        if status in ("succeeded", "failed", "cancelled", "interrupted"):
+            return cur
+        await asyncio.sleep(poll_interval)
+
+
 @grp_decision.command("worksheet")
 @click.argument("problem")
 @click.option("--turn-id", default=None)
 @click.option("--no-llm", is_flag=True)
+@click.option("--background", is_flag=True, help="提交到 /api/jobs 后台建模并立即返回 job_id")
+@click.option("--wait", is_flag=True, help="后台建模并轮询 /api/jobs/{id} 直到完成（隐含 --background）")
 @click.option("--server", default=None)
 @click.option("--api-key", default=None)
 def cmd_decision_worksheet(
     problem: str,
     turn_id: str | None,
     no_llm: bool,
+    background: bool,
+    wait: bool,
     server: str | None,
     api_key: str | None,
 ) -> None:
     """路径 A：为开放式经营问题建立假设推演工作表并计算敏感性与盈亏平衡。"""
+    eff_bg = bool(background or wait)
 
     async def _go() -> None:
         client = await _get_sdk_client(server, api_key)
         try:
-            res = await client.decisions.create_worksheet(problem, turn_id=turn_id, use_llm=not no_llm)
+            res = await client.decisions.create_worksheet(
+                problem,
+                turn_id=turn_id,
+                use_llm=not no_llm,
+                background=eff_bg,
+            )
+            if eff_bg and wait and isinstance(res, dict) and res.get("job_id"):
+                final_job = await _wait_platform_job(client, str(res["job_id"]))
+                output = final_job.get("result") if final_job.get("status") == "succeeded" else final_job
+                click.echo(json.dumps(output, ensure_ascii=False, indent=2))
+            else:
+                click.echo(json.dumps(res, ensure_ascii=False, indent=2))
+        finally:
+            await client.aclose()
+
+    asyncio.run(_go())
+
+
+@grp_decision.command("rebuild")
+@click.argument("worksheet_id")
+@click.option("--no-llm", is_flag=True, help="离线重算（不调用外部模型）")
+@click.option("--background", is_flag=True, help="提交到 /api/jobs 后台重新建模")
+@click.option("--wait", is_flag=True, help="后台重新建模并轮询进度直到完成（隐含 --background）")
+@click.option("--server", default=None)
+@click.option("--api-key", default=None)
+def cmd_decision_rebuild(
+    worksheet_id: str,
+    no_llm: bool,
+    background: bool,
+    wait: bool,
+    server: str | None,
+    api_key: str | None,
+) -> None:
+    """沿用原工作表编号重新建模（支持失败重试与后台模式）。"""
+    eff_bg = bool(background or wait)
+
+    async def _go() -> None:
+        client = await _get_sdk_client(server, api_key)
+        try:
+            res = await client.decisions.rebuild_worksheet(
+                worksheet_id,
+                use_llm=not no_llm,
+                background=eff_bg,
+            )
+            if eff_bg and wait and isinstance(res, dict) and res.get("job_id"):
+                final_job = await _wait_platform_job(client, str(res["job_id"]))
+                output = final_job.get("result") if final_job.get("status") == "succeeded" else final_job
+                click.echo(json.dumps(output, ensure_ascii=False, indent=2))
+            else:
+                click.echo(json.dumps(res, ensure_ascii=False, indent=2))
+        finally:
+            await client.aclose()
+
+    asyncio.run(_go())
+
+
+@grp_decision.command("worksheet-get")
+@click.argument("worksheet_id")
+@click.option("--server", default=None)
+@click.option("--api-key", default=None)
+def cmd_decision_worksheet_get(
+    worksheet_id: str,
+    server: str | None,
+    api_key: str | None,
+) -> None:
+    """查询指定编号的假设推演工作表与当前确定性推演结果。"""
+
+    async def _go() -> None:
+        client = await _get_sdk_client(server, api_key)
+        try:
+            res = await client.decisions.get_worksheet(worksheet_id)
             click.echo(json.dumps(res, ensure_ascii=False, indent=2))
         finally:
             await client.aclose()
