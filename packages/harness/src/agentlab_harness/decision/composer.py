@@ -446,11 +446,29 @@ def _build_metric_operations_draft(
     base_val = max(1.0, float(baseline_value))
     vol_std = max(0.06, min(0.35, float(empirical_std_pct)))
 
-    # 预算参考值按真实基线规模等比缩放，避免对小量级指标硬塞 ¥10,000 造成荒诞亏损
+    # 预算参考值：若问题文本显式给出预算上限（如「预算不超过 8 万元」），优先按用户声明解析；否则按真实基线规模等比缩放
+    explicit_budget: float | None = None
+    if problem:
+        bm = re.search(
+            r"(?:预算|投入|费用|花费|成本|上限|不超过|控制在)[^0-9]{0,8}(\d+(?:\.\d+)?)\s*(万|千|元)",
+            problem,
+        )
+        if bm:
+            raw_num = float(bm.group(1))
+            mult = 10000.0 if bm.group(2) == "万" else (1000.0 if bm.group(2) == "千" else 1.0)
+            cand_b = raw_num * mult
+            if 100.0 <= cand_b <= 1e9:
+                explicit_budget = round(cand_b, 2)
+
     default_unit_val = 25.0 if unit in ("人", "人次") else 50.0
-    expected_inc_val = base_val * 0.18 * default_unit_val
-    raw_budget = max(100.0, min(500000.0, expected_inc_val * 0.55))
-    default_budget = round(raw_budget, -3) if raw_budget >= 2000 else round(raw_budget, -1)
+    if explicit_budget is not None:
+        default_budget = explicit_budget
+        max_budget_cap = explicit_budget
+    else:
+        expected_inc_val = base_val * 0.18 * default_unit_val
+        raw_budget = max(100.0, min(500000.0, expected_inc_val * 0.55))
+        default_budget = round(raw_budget, -3) if raw_budget >= 2000 else round(raw_budget, -1)
+        max_budget_cap = round(max(default_budget * 1.5, 1000.0), 2)
     is_venue_ctx = any(k in f"{problem} {label}".lower() for k in ("张园", "园区", "客流", "门店", "市集", "快闪", "夜间"))
     shock_note = "衡量天气、节假日或自然波动导致实际拉动偏离预期的程度" if is_venue_ctx else "衡量外部业务环境波动导致实际拉动偏离预期的程度"
     risk_note = "衡量现场分流、体验下滑或转化损耗抵消增长效果的风险" if is_venue_ctx else "衡量执行摩擦或转化损耗抵消增长效果的风险"
@@ -551,7 +569,7 @@ def _build_metric_operations_draft(
             "projected_metric >= baseline_metric * 0.85",
         ],
         "policy_overrides": {
-            "max_investment_cny": round(max(default_budget * 1.5, 1000.0), 2),
+            "max_investment_cny": max_budget_cap,
         },
         "stress_distributions": [
             {"variable": "demand_shock", "label": f"「{label}」历史波动分布", "kind": "normal", "mean": 0.0, "std": round(vol_std, 4), "low": -0.45, "high": 0.45, "apply_mode": "absolute"},
@@ -1151,8 +1169,8 @@ async def _try_llm_compose_decision(
         return None, None, "当前工作区未启用外部语言模型接入"
 
     try:
-        # 预留足够 max_tokens 兼顾思考型模型（reasoning_content）与结构化 JSON 正文，且不传不兼容的 thinking 参数
-        model = build_chat_model(provider, ModelSpec(temperature=0.1, max_tokens=6000))
+        # 预留充足 max_tokens（12000）兼顾思考型模型（reasoning_content）与紧凑 JSON 正文，不传不兼容的 thinking 参数
+        model = build_chat_model(provider, ModelSpec(temperature=0.1, max_tokens=12000))
         model_id = str(provider.default_model or provider.name or "configured_llm")
     except Exception as exc:  # noqa: BLE001
         return None, None, f"初始化模型失败：{exc}"
@@ -1163,46 +1181,43 @@ async def _try_llm_compose_decision(
     }
     if turn_context:
         context_summary["ask_data_turn"] = {
-            "question": turn_context.get("question"),
-            "answer_excerpt": turn_context.get("answer_excerpt"),
-            "tables": turn_context.get("tables"),
-            "numeric_highlights": (turn_context.get("numeric_highlights") or [])[:5],
-            "attribution_summaries": (turn_context.get("attribution_summaries") or [])[:2],
+            "question": str(turn_context.get("question") or "")[:120],
+            "answer_excerpt": str(turn_context.get("answer_excerpt") or "")[:200],
+            "tables": (turn_context.get("tables") or [])[:4],
+            "numeric_highlights": (turn_context.get("numeric_highlights") or [])[:3],
         }
     if discovered_metrics:
+        act_m = [m for m in discovered_metrics if m.get("actionable", True)] or discovered_metrics
         context_summary["grounded_metrics"] = [
             {
                 "key": m["key"],
                 "name": m["name"],
                 "unit": m.get("unit", ""),
-                "decision_role": m.get("decision_role", "outcome_kpi"),
                 "stats": m.get("stats", {}),
             }
-            for m in discovered_metrics[:4]
+            for m in act_m[:3]
         ]
     if table_profile:
         context_summary["sampled_table"] = {
             "datasource": table_profile.get("datasource"),
             "table": table_profile.get("table"),
-            "sampled_rows": table_profile.get("sampled_rows"),
             "primary_column": table_profile.get("primary_column"),
             "primary_unit": table_profile.get("primary_unit"),
-            "numeric_columns": dict(list((table_profile.get("numeric_columns") or {}).items())[:6]),
         }
     if discovered_entities:
-        context_summary["entities"] = discovered_entities[:4]
+        context_summary["entities"] = discovered_entities[:3]
 
     sys_prompt = (
-        "你是企业决策智能建模架构师。任务是把用户的业务问题和已查证数据，建模为可由确定性 AST 数学引擎直接求解和做十万次蒙特卡洛仿真的 JSON 草案。\n"
-        "严格遵守以下铁律：\n"
-        "1. 紧扣用户的真实业务领域与真实计量单位（如客流用「人/人次」、预算用「元」、比例用「%」），严禁跨量纲直接加减（如把「人」和「元」直接相加），严禁乱套制造业报价模板。\n"
-        "2. 严格区分实测数据（is_assumption=false）与业务参考假设（is_assumption=true），优先直接采用 context 中给出的实测数值。\n"
-        "3. options_spec 必须给出 3 至 4 个贴合该场景的具体可行行动方案，且最后一个方案必须是 is_baseline=true（维持现状对照方案）；付费方案的预期收益与投入预算量级必须符合商业常识。\n"
-        "4. metric_formulas 的每个公式只能使用基础算术（+ - * /）、min/max/abs/clip 与 baseline_facts、option.params 以及扰动变量 demand_shock、cost_shock、risk_shock，且必须让各方案算出的核心指标明显可区分。\n"
-        "5. 只输出单个合法 JSON 对象，不要输出任何额外解释文本。"
+        "你是企业决策智能建模架构师。请精简思考过程，快速把用户的业务问题和已查证数据建模为可由确定性 AST 数学引擎求解的单个紧凑 JSON 对象。\n"
+        "铁律：\n"
+        "1. 紧扣用户的真实业务领域、真实预算上限与计量单位（客流用「人/人次」、预算用「元」、比例用「%」），严禁跨量纲直接加减（如把「人」和「元」相加），严禁乱套制造业模板。\n"
+        "2. 严格区分实测数据（is_assumption=false）与业务参考假设（is_assumption=true），优先采用 context 中给出的实测值。\n"
+        "3. options_spec 给出 3 个具体可行行动方案（最后一个必须 is_baseline=true 维持现状），所有参数均为有限数字。\n"
+        "4. metric_formulas 仅用 + - * / 与 min/max/abs/clip、baseline_facts、option.params 及扰动变量 demand_shock/cost_shock/risk_shock；hard_constraints 引用 policy_overrides 键时加 policy_ 前缀。\n"
+        "5. 只输出单个合法 JSON 对象，不附带额外文字。"
     )
     user_prompt = (
-        "请基于以下上下文生成决策建模 JSON（字段：archetype_label, problem_summary, approver_role, "
+        "请基于以下上下文生成紧凑决策建模 JSON（字段：archetype_label, problem_summary, approver_role, "
         "baseline_facts: {key: {label, value, unit, source, is_assumption, hint}}, "
         "options_spec: [{option_id, summary, is_baseline, params: {k: num}, trade_offs: [str]}], "
         "metric_formulas: {metric_key: ast_expr}, "
@@ -1215,7 +1230,7 @@ async def _try_llm_compose_decision(
     try:
         resp = await asyncio.wait_for(
             model.ainvoke([SystemMessage(content=sys_prompt), HumanMessage(content=user_prompt)]),
-            timeout=35.0,
+            timeout=55.0,
         )
         content = resp.content if isinstance(resp.content, str) else str(resp.content)
         if not content.strip():
