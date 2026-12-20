@@ -21,6 +21,12 @@ from urllib.parse import quote
 
 from agentlab_harness.decision.constraints import ConstraintSyntaxError, validate_expression_ast
 from agentlab_harness.decision.schema import utc_iso
+from agentlab_harness.decision.semantics import (
+    assess_decision_framing,
+    classify_metric_decisionability,
+    infer_dimension,
+    validate_formula_dimensions,
+)
 
 
 def _safe_float(v: Any) -> float | None:
@@ -298,6 +304,13 @@ async def inspect_turn_decision_context(
         if m_obj is None or m_obj.key in seen_mk:
             return
         seen_mk.add(m_obj.key)
+        cls = classify_metric_decisionability(
+            key=m_obj.key,
+            name=m_obj.name,
+            description=getattr(m_obj, "description", "") or "",
+            table_name=getattr(m_obj, "table_name", "") or "",
+            unit=m_obj.unit or "",
+        )
         matched_metrics.append(
             {
                 "key": m_obj.key,
@@ -305,6 +318,10 @@ async def inspect_turn_decision_context(
                 "unit": m_obj.unit or "",
                 "source_id": m_obj.source_id,
                 "table_name": getattr(m_obj, "table_name", "") or "",
+                "decision_role": cls["decision_role"],
+                "decision_role_label": cls["decision_role_label"],
+                "actionable": cls["actionable"],
+                "dimension": cls["dimension"],
             }
         )
 
@@ -375,9 +392,17 @@ async def inspect_turn_decision_context(
     except Exception:  # noqa: BLE001
         pass
 
+    matched_metrics.sort(key=lambda m: (0 if m.get("actionable", True) else 1))
+    actionable_matched = [m for m in matched_metrics if m.get("actionable", True)]
     raw_answer = str(getattr(turn_row, "answer", "") or "").strip()
     answer_excerpt = re.sub(r"\s+", " ", raw_answer)[:420]
     question_text = str(getattr(turn_row, "question", "") or "").strip()
+    framing_preview = assess_decision_framing(
+        problem=question_text,
+        mode="turn",
+        turn_context={"question": question_text, "answer_excerpt": answer_excerpt, "tables": tables_used},
+        discovered_metrics=matched_metrics,
+    )
 
     return {
         "turn_id": turn_row.id,
@@ -391,12 +416,13 @@ async def inspect_turn_decision_context(
         "numeric_highlights": numeric_highlights,
         "matched_metrics": matched_metrics,
         "attribution_summaries": attribution_summaries,
+        "framing_preview": framing_preview,
         "suggestions": {
             "datasource": datasources_used[0] if datasources_used else "",
             "table": tables_used[0] if tables_used else "",
-            "metric_keys": [m["key"] for m in matched_metrics[:2]],
+            "metric_keys": [m["key"] for m in actionable_matched[:2]],
             "entity_keys": suggested_entities[:2],
-            "problem_hint": question_text,
+            "problem_hint": question_text if framing_preview.get("status") == "ready" else "",
         },
     }
 
@@ -420,9 +446,14 @@ def _build_metric_operations_draft(
     base_val = max(1.0, float(baseline_value))
     vol_std = max(0.06, min(0.35, float(empirical_std_pct)))
 
-    # 给出合理量级的活动/干预预算参考值，并显式标为待业务确认假设
-    default_budget = round(max(10000.0, min(500000.0, base_val * 2.0)), -3)
+    # 预算参考值按真实基线规模等比缩放，避免对小量级指标硬塞 ¥10,000 造成荒诞亏损
     default_unit_val = 25.0 if unit in ("人", "人次") else 50.0
+    expected_inc_val = base_val * 0.18 * default_unit_val
+    raw_budget = max(100.0, min(500000.0, expected_inc_val * 0.55))
+    default_budget = round(raw_budget, -3) if raw_budget >= 2000 else round(raw_budget, -1)
+    is_venue_ctx = any(k in f"{problem} {label}".lower() for k in ("张园", "园区", "客流", "门店", "市集", "快闪", "夜间"))
+    shock_note = "衡量天气、节假日或自然波动导致实际拉动偏离预期的程度" if is_venue_ctx else "衡量外部业务环境波动导致实际拉动偏离预期的程度"
+    risk_note = "衡量现场分流、体验下滑或转化损耗抵消增长效果的风险" if is_venue_ctx else "衡量执行摩擦或转化损耗抵消增长效果的风险"
 
     return {
         "method_id": "universal-scenario-decision@1.0.0",
@@ -446,11 +477,11 @@ def _build_metric_operations_draft(
                         "budget_ratio": 1.0,
                         "execution_risk": 0.14,
                     },
-                    "trade_offs": [f"对「{label}」拉动上限最高，但单次预算敞口最大、受外部天气或转化波动影响更明显"],
+                    "trade_offs": [f"对「{label}」拉动上限最高，但单次预算敞口与外部波动风险最大"],
                 },
                 {
                     "option_id": "OPT-2",
-                    "summary": f"分阶段精准试点（按 55% 计划预算投入，先做高峰时段/重点客群定向激活）",
+                    "summary": f"分阶段精准试点（按 55% 计划预算投入，先在核心场景小范围验证再放量）",
                     "is_baseline": False,
                     "params": {
                         "uplift_factor": 0.72,
@@ -479,7 +510,7 @@ def _build_metric_operations_draft(
             },
             "ui_metrics_spec": [
                 {"key": "projected_metric", "label": f"预计{label}", "unit": unit, "format": "number", "direction": "maximize"},
-                {"key": "incremental_metric", "label": f"较基线增量", "unit": unit, "format": "number", "direction": "maximize"},
+                {"key": "incremental_metric", "label": "较基线增量", "unit": unit, "format": "number", "direction": "maximize"},
                 {"key": "action_spend_cny", "label": "预计干预预算", "unit": "元", "format": "currency_cny", "direction": "minimize"},
                 {"key": "estimated_net_value_cny", "label": "综合净贡献估算", "unit": "元", "format": "currency_cny", "direction": "maximize"},
             ],
@@ -490,7 +521,7 @@ def _build_metric_operations_draft(
                     "value": 0.0,
                     "unit": "比例",
                     "range": [-0.4, 0.4],
-                    "note": "衡量天气、节假日或自然波动导致实际拉动偏离预期的程度",
+                    "note": shock_note,
                 },
                 {
                     "key": "cost_shock",
@@ -506,21 +537,21 @@ def _build_metric_operations_draft(
                     "value": 0.0,
                     "unit": "比例",
                     "range": [-0.3, 0.8],
-                    "note": "衡量分流、拥堵或体验下滑抵消增长效果的风险",
+                    "note": risk_note,
                 },
             ],
             "rollback_or_followup": f"执行后请按日/周追踪「{label}」真实观测值与预算消耗，及时回填实际结果完成偏差校准。",
         },
         "objectives": [
-            {"name": "projected_metric", "direction": "maximize", "weight": 0.55},
-            {"name": "estimated_net_value_cny", "direction": "maximize", "weight": 0.45},
+            {"name": "estimated_net_value_cny", "direction": "maximize", "weight": 0.60},
+            {"name": "projected_metric", "direction": "maximize", "weight": 0.40},
         ],
         "hard_constraints": [
             "action_spend_cny <= policy_max_investment_cny",
             "projected_metric >= baseline_metric * 0.85",
         ],
         "policy_overrides": {
-            "max_investment_cny": round(max(100000.0, default_budget * 1.5), 2),
+            "max_investment_cny": round(max(default_budget * 1.5, 1000.0), 2),
         },
         "stress_distributions": [
             {"variable": "demand_shock", "label": f"「{label}」历史波动分布", "kind": "normal", "mean": 0.0, "std": round(vol_std, 4), "low": -0.45, "high": 0.45, "apply_mode": "absolute"},
@@ -948,9 +979,18 @@ def _validate_and_normalize_llm_draft(
         except ConstraintSyntaxError:
             continue
 
+    # 编译期量纲一致性校验：防止 LLM 混算不同物理量纲（如 人次 + 元）
+    var_dims: dict[str, Any] = {}
+    for ef in editable_facts:
+        var_dims[str(ef["key"])] = infer_dimension(unit=str(ef.get("unit") or ""), key=str(ef["key"]), label=str(ef.get("label") or ""))
+    dim_check = validate_formula_dimensions(clean_formulas, var_dims, hard_constraints)
+    if not dim_check["ok"]:
+        return None
+
     # 干跑每个方案的确定性 AST 求值，确保零 KeyError / NaN / 全零死公式
     facts_payload: dict[str, Any] = {
         **numeric_facts,
+        "_fact_dimensions": var_dims,
         "options_spec": clean_opts,
         "metric_formulas": clean_formulas,
     }
@@ -1095,26 +1135,27 @@ async def _try_llm_compose_decision(
     table_profile: dict[str, Any] | None,
     discovered_entities: list[dict[str, Any]],
     empirical_cv: float,
-) -> tuple[dict[str, Any] | None, str | None]:
-    """当工作区已配置真实模型接入时，调用语言模型进行业务语义建模，再交由确定性 AST 引擎验证。"""
+) -> tuple[dict[str, Any] | None, str | None, str]:
+    """当工作区已配置真实模型接入时，调用语言模型进行业务语义建模，再交由 AST + 量纲确定性门禁校验。"""
     try:
         from langchain_core.messages import HumanMessage, SystemMessage
         from app.providers.factory import ModelSpec, build_chat_model, resolve_provider
     except ImportError:
-        return None, None
+        return None, None, "独立运行模式未挂载模型接入"
 
     try:
         provider = await resolve_provider(db, None, None)
-    except Exception:  # noqa: BLE001
-        return None, None
+    except Exception as exc:  # noqa: BLE001
+        return None, None, f"解析模型接入失败：{exc}"
     if provider is None:
-        return None, None
+        return None, None, "当前工作区未启用外部语言模型接入"
 
     try:
-        model = build_chat_model(provider, ModelSpec(temperature=0.1, max_tokens=2200))
+        # 预留足够 max_tokens 兼顾思考型模型（reasoning_content）与结构化 JSON 正文，且不传不兼容的 thinking 参数
+        model = build_chat_model(provider, ModelSpec(temperature=0.1, max_tokens=6000))
         model_id = str(provider.default_model or provider.name or "configured_llm")
-    except Exception:  # noqa: BLE001
-        return None, None
+    except Exception as exc:  # noqa: BLE001
+        return None, None, f"初始化模型失败：{exc}"
 
     context_summary: dict[str, Any] = {
         "user_problem": clean_problem,
@@ -1130,7 +1171,13 @@ async def _try_llm_compose_decision(
         }
     if discovered_metrics:
         context_summary["grounded_metrics"] = [
-            {"key": m["key"], "name": m["name"], "unit": m.get("unit", ""), "stats": m.get("stats", {})}
+            {
+                "key": m["key"],
+                "name": m["name"],
+                "unit": m.get("unit", ""),
+                "decision_role": m.get("decision_role", "outcome_kpi"),
+                "stats": m.get("stats", {}),
+            }
             for m in discovered_metrics[:4]
         ]
     if table_profile:
@@ -1148,9 +1195,9 @@ async def _try_llm_compose_decision(
     sys_prompt = (
         "你是企业决策智能建模架构师。任务是把用户的业务问题和已查证数据，建模为可由确定性 AST 数学引擎直接求解和做十万次蒙特卡洛仿真的 JSON 草案。\n"
         "严格遵守以下铁律：\n"
-        "1. 紧扣用户的真实业务领域与真实计量单位（例如客流用「人/人次」、点击用「次」、预算用「元」、转化率用「%」），严禁把商业运营/文旅/客流/SaaS 问题乱套成制造业报价或工厂套数。\n"
+        "1. 紧扣用户的真实业务领域与真实计量单位（如客流用「人/人次」、预算用「元」、比例用「%」），严禁跨量纲直接加减（如把「人」和「元」直接相加），严禁乱套制造业报价模板。\n"
         "2. 严格区分实测数据（is_assumption=false）与业务参考假设（is_assumption=true），优先直接采用 context 中给出的实测数值。\n"
-        "3. options_spec 必须给出 3 至 4 个贴合该场景的具体可行行动方案，且最后一个方案必须是 is_baseline=true（维持现状对照方案）。\n"
+        "3. options_spec 必须给出 3 至 4 个贴合该场景的具体可行行动方案，且最后一个方案必须是 is_baseline=true（维持现状对照方案）；付费方案的预期收益与投入预算量级必须符合商业常识。\n"
         "4. metric_formulas 的每个公式只能使用基础算术（+ - * /）、min/max/abs/clip 与 baseline_facts、option.params 以及扰动变量 demand_shock、cost_shock、risk_shock，且必须让各方案算出的核心指标明显可区分。\n"
         "5. 只输出单个合法 JSON 对象，不要输出任何额外解释文本。"
     )
@@ -1168,22 +1215,123 @@ async def _try_llm_compose_decision(
     try:
         resp = await asyncio.wait_for(
             model.ainvoke([SystemMessage(content=sys_prompt), HumanMessage(content=user_prompt)]),
-            timeout=18.0,
+            timeout=35.0,
         )
         content = resp.content if isinstance(resp.content, str) else str(resp.content)
+        if not content.strip():
+            return None, model_id, f"模型「{model_id}」未返回有效正文，已改用确定性结构化模型"
         parsed = _extract_json_block(content)
         if not parsed:
-            return None, None
+            return None, model_id, f"模型「{model_id}」输出非标准 JSON，已改用确定性结构化模型"
         validated = _validate_and_normalize_llm_draft(
             parsed,
             clean_problem=clean_problem,
             empirical_cv=empirical_cv,
         )
         if validated is None:
-            return None, None
-        return validated, model_id
-    except Exception:  # noqa: BLE001
-        return None, None
+            return None, model_id, f"模型「{model_id}」生成的公式未通过 AST/量纲校验门禁，已安全回退为确定性结构化模型"
+        return validated, model_id, f"已由模型「{model_id}」完成语义建模，并通过 AST 语法、量纲一致性与确定性干跑三重校验"
+    except asyncio.TimeoutError:
+        return None, model_id, f"模型「{model_id}」语义建模超时（35 秒），已切换为确定性结构化模型"
+    except Exception as exc:  # noqa: BLE001
+        return None, model_id, f"模型「{model_id}」调用异常（{type(exc).__name__}），已切换为确定性结构化模型"
+
+
+def _instantiate_blueprint_core(
+    bp: Mapping[str, Any],
+    *,
+    clean_problem: str,
+    empirical_scale: float | None,
+    empirical_cv: float,
+    primary_metric_label: str,
+    primary_metric_unit: str,
+    primary_baseline_source: str,
+    is_baseline_grounded: bool,
+) -> dict[str, Any]:
+    """将受管决策蓝图实例化为带真实数据量纲校验的决策模型草案。"""
+    facts: dict[str, Any] = {}
+    editable_facts: list[dict[str, Any]] = []
+    fact_dims: dict[str, str] = {}
+    grounded_dim = infer_dimension(unit=primary_metric_unit, label=primary_metric_label) if is_baseline_grounded else "unknown"
+
+    for fdef in (bp.get("fact_definitions") or []):
+        if not isinstance(fdef, Mapping) or not fdef.get("key"):
+            continue
+        fk = str(fdef["key"])
+        funit = str(fdef.get("unit") or "")
+        fdim = str(fdef.get("dimension") or infer_dimension(unit=funit, key=fk, label=str(fdef.get("label") or "")))
+        fact_dims[fk] = fdim
+        val = float(fdef.get("default_value", 0.0))
+        is_assump = bool(fdef.get("is_assumption", True))
+        src = "蓝图默认值（待业务确认）"
+        # 严格量纲匹配才注入实测基线（绝不把 count 填进 currency）
+        if is_baseline_grounded and empirical_scale is not None and fk in ("baseline_metric", "base_revenue", "total_budget_cny"):
+            if (fdim == grounded_dim) or (fk == "baseline_metric" and fdim == "count" and grounded_dim in ("count", "scalar")):
+                val = round(float(empirical_scale), 2)
+                if primary_metric_unit:
+                    funit = primary_metric_unit
+                is_assump = False
+                src = primary_baseline_source
+        facts[fk] = val
+        editable_facts.append(
+            {
+                "key": fk,
+                "label": str(fdef.get("label") or fk),
+                "value": val,
+                "unit": funit,
+                "is_percent": bool(fdef.get("is_percent", fdim == "rate")),
+                "source": src,
+                "is_assumption": is_assump,
+                "hint": str(fdef.get("hint") or ""),
+            }
+        )
+
+    if bp.get("options_spec"):
+        facts["options_spec"] = list(bp["options_spec"])
+    if bp.get("metric_formulas"):
+        facts["metric_formulas"] = dict(bp["metric_formulas"])
+    if bp.get("ui_metrics_spec"):
+        ui_specs = []
+        for item in bp["ui_metrics_spec"]:
+            if isinstance(item, Mapping):
+                row = dict(item)
+                if is_baseline_grounded and primary_metric_unit and row.get("key") in ("projected_metric", "incremental_metric"):
+                    row["unit"] = primary_metric_unit
+                    if primary_metric_label and row.get("key") == "projected_metric":
+                        row["label"] = f"预计{primary_metric_label}"
+                ui_specs.append(row)
+        facts["ui_metrics_spec"] = ui_specs
+    if bp.get("approver_role"):
+        facts["approver_role"] = str(bp["approver_role"])
+    facts["_fact_dimensions"] = fact_dims
+
+    policy_overrides: dict[str, Any] = {}
+    for pdef in (bp.get("policy_definitions") or []):
+        if isinstance(pdef, Mapping) and pdef.get("key") and pdef.get("default_value") is not None:
+            policy_overrides[str(pdef["key"])] = float(pdef["default_value"])
+
+    stresses = []
+    for sd in (bp.get("stress_distributions") or []):
+        if isinstance(sd, Mapping):
+            item = dict(sd)
+            if item.get("variable") in ("demand_shock", "roi_env_shock_pct") and empirical_cv > 0:
+                item["std"] = round(max(0.06, min(0.35, empirical_cv)), 4)
+            stresses.append(item)
+
+    return {
+        "method_id": str(bp.get("method_id") or "universal-scenario-decision@1.0.0"),
+        "decision_domain": str(bp.get("decision_domain") or "general.scenario_decision"),
+        "archetype": f"blueprint:{bp.get('key') or bp.get('blueprint_id')}",
+        "archetype_label": f"受管蓝图 · {bp.get('name')}",
+        "trigger_event": clean_problem or str(bp.get("description") or bp.get("name")),
+        "facts": facts,
+        "objectives": list(bp.get("objectives") or []),
+        "hard_constraints": list(bp.get("hard_constraints") or []),
+        "policy_overrides": policy_overrides,
+        "stress_distributions": stresses,
+        "editable_facts": editable_facts,
+        "blueprint_policy_defs": list(bp.get("policy_definitions") or []),
+    }
 
 
 async def draft_decision_from_problem_or_data(
@@ -1197,8 +1345,11 @@ async def draft_decision_from_problem_or_data(
     turn_id: str | None = None,
     mc_trials: int = 100_000,
     use_llm: bool = True,
+    blueprint_id: str | None = None,
+    force_draft: bool = False,
+    blueprint_store: Any = None,
 ) -> dict[str, Any]:
-    """从自然语言业务问题、数据源表、受管语义口径或问数轮次自动起草结构化可执行决策请求。"""
+    """从自然语言业务问题、数据源表、受管口径、受管蓝图或问数轮次起草结构化可执行决策请求。"""
     as_of = utc_iso()
     clean_problem = str(problem or "").strip()
     eff_trials = max(100, min(500_000, int(mc_trials or 100_000)))
@@ -1219,6 +1370,30 @@ async def draft_decision_from_problem_or_data(
     is_baseline_grounded = False
     llm_draft: dict[str, Any] | None = None
     llm_model_name: str | None = None
+    llm_status = "skipped"
+    llm_diag_note = ""
+
+    # 解析可选受管决策蓝图
+    selected_bp: dict[str, Any] | None = None
+    all_blueprints: list[dict[str, Any]] = []
+    try:
+        from agentlab_harness.decision import get_active_decision_engine
+
+        bp_store = blueprint_store or get_active_decision_engine().blueprints
+        all_blueprints = bp_store.list(status="published")
+        if blueprint_id:
+            selected_bp = bp_store.get(blueprint_id)
+            if selected_bp is not None:
+                for b_ref in (selected_bp.get("bound_metrics") or []):
+                    mk_clean = str(b_ref).replace("metric://", "").strip()
+                    if mk_clean and mk_clean not in (metric_keys or []):
+                        metric_keys = [*(metric_keys or []), mk_clean]
+                for e_ref in (selected_bp.get("bound_entities") or []):
+                    ek_clean = str(e_ref).replace("entity://", "").strip()
+                    if ek_clean and ek_clean not in (entity_keys or []):
+                        entity_keys = [*(entity_keys or []), ek_clean]
+    except Exception:  # noqa: BLE001
+        pass
 
     # 1. 连接主平台资产库（严格遵循权限隔离；独立包模式下自动跳过）
     try:
@@ -1248,13 +1423,18 @@ async def draft_decision_from_problem_or_data(
                         highlights = turn_context.get("numeric_highlights") or []
                         if highlights:
                             h0 = highlights[0]
-                            empirical_scale = float(h0["mean"] if h0.get("count", 0) > 1 else h0["latest"])
-                            if h0.get("count", 0) >= 3 and h0.get("cv", 0) > 0:
-                                empirical_cv = float(h0["cv"])
-                            primary_metric_label = str(h0.get("column") or "")
-                            primary_baseline_source = f"问数轮次快照（{turn_id[:8]} · {h0.get('source')}.{h0.get('column')}）"
-                            is_baseline_grounded = True
-                            notes.append(f"已从问数轮次读取 {turn_context['query_count']} 份真实查询快照，提取实测基线与波动分布。")
+                            h0_col = str(h0.get("column") or "")
+                            h0_cls = classify_metric_decisionability(key=h0_col, name=h0_col)
+                            if h0_cls["actionable"]:
+                                empirical_scale = float(h0["mean"] if h0.get("count", 0) > 1 else h0["latest"])
+                                if h0.get("count", 0) >= 3 and h0.get("cv", 0) > 0:
+                                    empirical_cv = float(h0["cv"])
+                                primary_metric_label = h0_col
+                                primary_baseline_source = f"问数轮次快照（{turn_id[:8]} · {h0.get('source')}.{h0_col}）"
+                                is_baseline_grounded = True
+                                notes.append(f"已从问数轮次读取 {turn_context['query_count']} 份真实查询快照，提取实测基线与波动分布。")
+                            else:
+                                notes.append(f"问数轮次快照中的列「{h0_col}」属于系统观测计数，已保留为背景参考但未自动绑作优化基线。")
                         sugg = turn_context.get("suggestions") or {}
                         if not metric_keys and sugg.get("metric_keys"):
                             metric_keys = list(sugg["metric_keys"])
@@ -1275,9 +1455,20 @@ async def draft_decision_from_problem_or_data(
                 all_metrics = [m for m in all_metrics if m.source_id in allowed_sids]
 
             target_m_keys = list(metric_keys or [])
-            if not target_m_keys and clean_problem:
+            if clean_problem and len(target_m_keys) < 2:
                 q_low = clean_problem.lower()
                 for m in all_metrics:
+                    if m.key in target_m_keys:
+                        continue
+                    m_pre_cls = classify_metric_decisionability(
+                        key=m.key,
+                        name=m.name,
+                        description=getattr(m, "description", "") or "",
+                        table_name=getattr(m, "table_name", "") or "",
+                        unit=m.unit or "",
+                    )
+                    if not m_pre_cls["actionable"]:
+                        continue
                     tokens = [m.key.lower(), (m.name or "").lower(), *[str(a).lower() for a in (m.aliases or [])]]
                     if any(t and len(t) >= 2 and t in q_low for t in tokens):
                         target_m_keys.append(m.key)
@@ -1316,14 +1507,39 @@ async def draft_decision_from_problem_or_data(
                                 num_vals.append(fv)
                     st = _numeric_stats(num_vals)
                     m_unit = str(m.unit or "").strip()
-                    discovered_metrics.append({"key": m.key, "name": m.name, "unit": m_unit, "stats": st})
-                    metric_stats.append({"key": m.key, "name": m.name, "unit": m_unit, "stats": st})
+                    m_cls = classify_metric_decisionability(
+                        key=m.key,
+                        name=m.name,
+                        description=getattr(m, "description", "") or "",
+                        table_name=getattr(m, "table_name", "") or "",
+                        unit=m_unit,
+                    )
+                    discovered_metrics.append(
+                        {
+                            "key": m.key,
+                            "name": m.name,
+                            "unit": m_unit,
+                            "table_name": getattr(m, "table_name", "") or "",
+                            "decision_role": m_cls["decision_role"],
+                            "decision_role_label": m_cls["decision_role_label"],
+                            "actionable": m_cls["actionable"],
+                            "dimension": m_cls["dimension"],
+                            "stats": st,
+                        }
+                    )
+                    metric_stats.append({"key": m.key, "name": m.name, "unit": m_unit, "decision_role": m_cls["decision_role"], "stats": st})
                     uri = f"metric://{m.key}"
                     if uri not in context_refs:
                         context_refs.append(uri)
                     if st:
-                        # 货币指标可取周期汇总或均值；非货币单期指标（如日客流「人」）严禁错把 60 天加总当单日均值！
-                        if not is_baseline_grounded or not primary_metric_unit:
+                        # 优先以经营结果指标（outcome_kpi）定标；受管蓝图模式绝不用内部观测计数抢占业务基线
+                        allow_ground_this = m_cls["actionable"] or (selected_bp is None and not is_baseline_grounded)
+                        should_take = allow_ground_this and (
+                            (not is_baseline_grounded)
+                            or (not primary_metric_unit)
+                            or (m_cls["actionable"] and not discovered_metrics[0].get("actionable", True))
+                        )
+                        if should_take:
                             if _is_currency_unit(m_unit):
                                 empirical_scale = float(st["sum"] if has_date and st["count"] <= 12 else st["mean"] * max(1, min(30, st["count"])))
                             else:
@@ -1389,19 +1605,20 @@ async def draft_decision_from_problem_or_data(
                             }
                             if best_col:
                                 bst = col_stats[best_col]
-                                if not is_baseline_grounded:
+                                best_col_cls = classify_metric_decisionability(key=best_col, name=best_label or best_col, unit=best_unit)
+                                # 仅在尚未通过受管口径定标且该列非系统观测计数时，才由物理表抽样列绑定基线，杜绝 publish_count 误绑定！
+                                if not is_baseline_grounded and (best_col_cls["actionable"] or selected_bp is None):
                                     empirical_scale = float(bst["sum"] if (_is_currency_unit(best_unit) and best_is_additive) else bst["mean"])
                                     primary_metric_label = best_label or best_col
                                     primary_metric_unit = best_unit
                                     primary_baseline_source = f"数据表 `{ds.name}.{safe_tbl}.{best_col}`（抽样 {len(rows)} 行）"
                                     is_baseline_grounded = True
+                                    agg_fn = "SUM" if (_is_currency_unit(best_unit) and best_is_additive) else "AVG"
+                                    target_fact_key = "base_revenue" if _is_currency_unit(best_unit) else "baseline_metric"
+                                    agg_sql = f"SELECT {agg_fn}({best_col}) AS {target_fact_key} FROM {safe_tbl}"
+                                    fact_bindings[target_fact_key] = f"sql://{ds.name}?sql={quote(agg_sql)}"
                                 if empirical_cv is None and bst.get("cv", 0) > 0:
                                     empirical_cv = float(bst["cv"])
-                                # 仅在明确货币列且可累加时绑定 base_revenue，否则按真实字段绑定 baseline_metric 且使用安全聚合
-                                agg_fn = "SUM" if (_is_currency_unit(best_unit) and best_is_additive) else "AVG"
-                                target_fact_key = "base_revenue" if _is_currency_unit(best_unit) else "baseline_metric"
-                                agg_sql = f"SELECT {agg_fn}({best_col}) AS {target_fact_key} FROM {safe_tbl}"
-                                fact_bindings[target_fact_key] = f"sql://{ds.name}?sql={quote(agg_sql)}"
                             notes.append(f"已从数据表 `{ds.name}.{safe_tbl}` 抽样 {len(rows)} 行并拟合真实波动参数。")
 
             # 1d. 匹配已确认标准业务实体（注入本体硬约束与动作模板）
@@ -1437,15 +1654,46 @@ async def draft_decision_from_problem_or_data(
                     if uri not in context_refs:
                         context_refs.append(uri)
 
-            # 1e. 若配置了真实 LLM 接入且未命中强约束垂直求解器，优先使用语言模型按真实业务语义动态建模
+            # 1d.5 Stage 1 可决策性定界闸门（Gate 1 Framing）：拦截纯查数/看总结与纯观测日志指标，杜绝硬猜方案
+            framing_metrics = discovered_metrics or list((turn_context or {}).get("matched_metrics") or [])
+            framing_eval = assess_decision_framing(
+                problem=clean_problem,
+                mode=mode,
+                turn_context=turn_context,
+                discovered_metrics=framing_metrics,
+                has_explicit_blueprint=selected_bp is not None,
+            )
+            if framing_eval["status"] == "needs_framing" and not force_draft:
+                return {
+                    "status": "needs_framing",
+                    "mode": mode,
+                    "framing": framing_eval,
+                    "turn_context": turn_context,
+                    "discovered_metrics": discovered_metrics,
+                    "discovered_entities": discovered_entities,
+                    "data_profile": data_profile,
+                    "suggested_blueprints": [
+                        {
+                            "blueprint_id": b["blueprint_id"],
+                            "key": b.get("key"),
+                            "name": b["name"],
+                            "industry": b.get("industry", ""),
+                            "description": b.get("description", ""),
+                        }
+                        for b in all_blueprints[:4]
+                    ],
+                    "notes": notes,
+                }
+
+            # 1e. 若未指定受管蓝图、配置了真实 LLM 接入且未命中强约束垂直求解器，优先使用语言模型按真实业务语义动态建模
             cv_preview = float(empirical_cv) if (empirical_cv and 0.02 <= empirical_cv <= 0.60) else 0.12
             pre_arch = _classify_problem_archetype(
                 clean_problem,
                 primary_unit=primary_metric_unit,
                 has_non_currency_metric=bool(is_baseline_grounded and not _is_currency_unit(primary_metric_unit)),
             )
-            if use_llm and pre_arch not in ("mfg_rush_order", "inv_slow_moving", "proc_supplier_alloc", "universal_allocation"):
-                llm_draft, llm_model_name = await _try_llm_compose_decision(
+            if selected_bp is None and use_llm and pre_arch not in ("mfg_rush_order", "inv_slow_moving", "proc_supplier_alloc", "universal_allocation"):
+                llm_draft, llm_model_name, llm_diag_note = await _try_llm_compose_decision(
                     db,
                     clean_problem=clean_problem,
                     turn_context=turn_context,
@@ -1455,18 +1703,66 @@ async def draft_decision_from_problem_or_data(
                     empirical_cv=cv_preview,
                 )
                 if llm_draft is not None:
-                    notes.append(f"已由模型「{llm_model_name}」结合实测数据完成语义建模，并通过确定性 AST 语法与试算门禁校验。")
+                    llm_status = "used"
+                    notes.append(llm_diag_note)
+                elif llm_diag_note:
+                    llm_status = "failed_fallback" if llm_model_name else "skipped_unconfigured"
+                    if llm_model_name:
+                        notes.append(llm_diag_note)
     except ImportError:
         pass
 
-    # 2. 装配结构化决策草案（LLM 动态建模优先，否则走诚实、保单位的确定性模型）
+    # 独立模式（无 app DB）下的 Gate 1 兜底检查
+    framing_final = assess_decision_framing(
+        problem=clean_problem,
+        mode=mode,
+        turn_context=turn_context,
+        discovered_metrics=discovered_metrics,
+        has_explicit_blueprint=selected_bp is not None,
+    )
+    if framing_final["status"] == "needs_framing" and not force_draft:
+        return {
+            "status": "needs_framing",
+            "mode": mode,
+            "framing": framing_final,
+            "turn_context": turn_context,
+            "discovered_metrics": discovered_metrics,
+            "discovered_entities": discovered_entities,
+            "data_profile": data_profile,
+            "suggested_blueprints": [
+                {
+                    "blueprint_id": b["blueprint_id"],
+                    "key": b.get("key"),
+                    "name": b["name"],
+                    "industry": b.get("industry", ""),
+                    "description": b.get("description", ""),
+                }
+                for b in all_blueprints[:4]
+            ],
+            "notes": notes,
+        }
+
+    # 2. 装配结构化决策草案（受管蓝图优先 -> LLM 语义建模 -> 诚实保单位确定性模型）
     cv_std = float(empirical_cv) if (empirical_cv and 0.02 <= empirical_cv <= 0.60) else 0.12
     modeling_source = "template_fallback"
 
-    if llm_draft is not None:
+    if selected_bp is not None:
+        draft_core = _instantiate_blueprint_core(
+            selected_bp,
+            clean_problem=clean_problem,
+            empirical_scale=empirical_scale,
+            empirical_cv=cv_std,
+            primary_metric_label=primary_metric_label,
+            primary_metric_unit=primary_metric_unit,
+            primary_baseline_source=primary_baseline_source,
+            is_baseline_grounded=is_baseline_grounded,
+        )
+        modeling_source = "governed_blueprint"
+        fact_bindings = {k: v for k, v in fact_bindings.items() if k in draft_core.get("facts", {})}
+        notes.append(f"已实例化受管企业决策蓝图「{selected_bp['name']}（v{selected_bp.get('version', '1.0.0')}）」。")
+    elif llm_draft is not None:
         draft_core = llm_draft
         modeling_source = "llm_semantic_plus_deterministic_ast"
-        # LLM 动态建模自定义了 baseline_facts 键名，避免旧的 base_revenue/baseline_metric sql 绑定覆盖错键
         fact_bindings = {k: v for k, v in fact_bindings.items() if k in draft_core.get("facts", {})}
     else:
         has_non_currency = bool(is_baseline_grounded and not _is_currency_unit(primary_metric_unit))
@@ -1635,10 +1931,16 @@ async def draft_decision_from_problem_or_data(
         if (has_grounded_fact and not has_assumption_fact)
         else ("mixed_assumptions" if has_grounded_fact else "hypothetical_only")
     )
+    fact_dims_map = dict(draft_core["facts"].get("_fact_dimensions") or {})
+    for ef in editable_facts:
+        fk_e = str(ef.get("key") or "")
+        if fk_e and fk_e not in fact_dims_map:
+            fact_dims_map[fk_e] = infer_dimension(unit=str(ef.get("unit") or ""), key=fk_e, label=str(ef.get("label") or ""))
     facts_with_trust = {
         **dict(draft_core["facts"]),
         "_grounding_status": grounding_status,
         "_unverified_fact_keys": [str(ef["key"]) for ef in editable_facts if ef.get("is_assumption")],
+        "_fact_dimensions": fact_dims_map,
     }
 
     # 自动挂载 Stage 7 闭环事后复盘指标绑定（当已关联受管口径时）
@@ -1663,6 +1965,7 @@ async def draft_decision_from_problem_or_data(
         "context_refs": context_refs,
         "fact_bindings": fact_bindings,
         **({"outcome_metric_bindings": outcome_bindings} if outcome_bindings else {}),
+        **({"blueprint_id": selected_bp["blueprint_id"]} if selected_bp is not None else {}),
         "policy_overrides": draft_core.get("policy_overrides") or {},
         "simulation_config": {
             "mode": "monte_carlo",
@@ -1675,7 +1978,23 @@ async def draft_decision_from_problem_or_data(
 
     editable_policy: list[dict[str, Any]] = []
     pol_ov = draft_core.get("policy_overrides") or {}
-    if "max_investment_cny" in pol_ov:
+    bp_pol_defs = draft_core.get("blueprint_policy_defs") or []
+    seen_pol: set[str] = set()
+    for pdef in bp_pol_defs:
+        if isinstance(pdef, Mapping) and pdef.get("key"):
+            pk = str(pdef["key"])
+            seen_pol.add(pk)
+            editable_policy.append(
+                {
+                    "key": pk,
+                    "label": str(pdef.get("label") or pk),
+                    "value": float(pol_ov.get(pk, pdef.get("default_value", 0.0))),
+                    "unit": str(pdef.get("unit") or ""),
+                    "is_percent": bool(pdef.get("is_percent", False)),
+                    "hint": str(pdef.get("hint") or ""),
+                }
+            )
+    if "max_investment_cny" in pol_ov and "max_investment_cny" not in seen_pol:
         editable_policy.append(
             {
                 "key": "max_investment_cny",
@@ -1686,7 +2005,7 @@ async def draft_decision_from_problem_or_data(
                 "hint": "超过此上限的候选方案将被硬约束标记为不可行",
             }
         )
-    if "min_margin_rate" in pol_ov:
+    if "min_margin_rate" in pol_ov and "min_margin_rate" not in seen_pol:
         editable_policy.append(
             {
                 "key": "min_margin_rate",
@@ -1717,11 +2036,15 @@ async def draft_decision_from_problem_or_data(
                 )
 
     return {
+        "status": "drafted",
         "mode": mode,
+        "framing": framing_final,
         "archetype": draft_core["archetype"],
         "archetype_label": draft_core["archetype_label"],
         "modeling_source": modeling_source,
         "model_name": llm_model_name,
+        "llm_status": llm_status,
+        "blueprint_id": selected_bp["blueprint_id"] if selected_bp is not None else None,
         "grounding_status": grounding_status,
         "needs_fact_confirmation": needs_fact_confirmation,
         "approver_role": str(draft_core["facts"].get("approver_role") or ""),

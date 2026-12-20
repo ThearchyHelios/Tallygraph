@@ -246,6 +246,8 @@ class DecisionRequest(BaseModel):
     as_of_timestamp: str | None = None
     ttl_seconds: int | None = Field(default=None, ge=1, le=604800)
     shadow: bool = False
+    assumptions_attested: bool = False
+    blueprint_id: str | None = None
     reserve_resources: bool = True
     session_id: str | None = None
     actor: str | None = None
@@ -278,6 +280,9 @@ class DecisionOutput(BaseModel):
     valid_until: str = Field(default_factory=utc_iso)
     fact_fingerprint: str = ""
     shadow_mode: bool = False
+    governance_tier: Literal["sandbox", "governed"] = "governed"
+    economic_audit: dict[str, Any] | None = None
+    dimensional_checks: list[dict[str, Any]] = Field(default_factory=list)
     preflight_checks: list[PreFlightCheckItem] = Field(default_factory=list)
     stage_trace: list[StageTraceItem] = Field(default_factory=list)
     ui_schema: dict[str, Any] = Field(default_factory=dict)

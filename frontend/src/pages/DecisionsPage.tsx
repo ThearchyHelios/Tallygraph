@@ -38,6 +38,7 @@ import type {
   DecisionStatus,
   HarnessCalibrationProposal,
   HarnessCounterfactualFix,
+  HarnessDecisionBlueprint,
   HarnessDecisionDraftResult,
   HarnessDecisionEditableFact,
   HarnessDecisionEditableOption,
@@ -69,6 +70,7 @@ import {
   resolveMetricSpecs,
 } from '../decision/DecisionPrimitives'
 import { DecisionDraftCard } from '../decision/DecisionDraftCard'
+import { DecisionFramingCard } from '../decision/DecisionFramingCard'
 import { DecisionSurface, type DecisionRoleProfile, type DecisionSurfaceMode } from '../decision/DecisionSurface'
 
 type PageTab = 'workbench' | 'approval' | 'audit' | 'ops'
@@ -325,7 +327,12 @@ export function DecisionsPage() {
   )
   const [mcTrials, setMcTrials] = useState<number>(100000)
   const [draftBusy, setDraftBusy] = useState(false)
+  const [pendingFraming, setPendingFraming] = useState<HarnessDecisionDraftResult | null>(null)
   const [pendingDraft, setPendingDraft] = useState<HarnessDecisionDraftResult | null>(null)
+  const [draftAssumptionsAttested, setDraftAssumptionsAttested] = useState(false)
+  const [draftAllowNegativeRoi, setDraftAllowNegativeRoi] = useState(false)
+  const [busySolidify, setBusySolidify] = useState(false)
+  const [blueprints, setBlueprints] = useState<HarnessDecisionBlueprint[]>([])
   const [draftEditableFacts, setDraftEditableFacts] = useState<HarnessDecisionEditableFact[]>([])
   const [draftEditablePolicy, setDraftEditablePolicy] = useState<HarnessDecisionEditablePolicy[]>([])
   const [draftEditableOptions, setDraftEditableOptions] = useState<HarnessDecisionEditableOption[]>([])
@@ -340,7 +347,18 @@ export function DecisionsPage() {
     discoveredEntities: Array<{ key: string; label: string; constraint_count: number; action_count: number }>
   } | null>(null)
   const [groundCatalog, setGroundCatalog] = useState<{
-    metrics: Array<{ key: string; name: string; unit?: string; description?: string; source_id: string; uri: string }>
+    metrics: Array<{
+      key: string
+      name: string
+      unit?: string
+      description?: string
+      source_id: string
+      uri: string
+      decision_role?: 'outcome_kpi' | 'control_lever' | 'observability'
+      decision_role_label?: string
+      actionable?: boolean
+      dimension?: string
+    }>
     entities: Array<{ key: string; label: string; description?: string; constraint_count: number; action_count: number; uri: string }>
     datasources: Array<{ id: string; name: string; kind: string; description?: string; tables: Array<{ name: string; has_catalog: boolean; columns: string[] }> }>
     caliber_workflows: Array<{ workflow_id: string; name: string; published_version: number; uri: string }>
@@ -732,6 +750,7 @@ export function DecisionsPage() {
           datasources: cat.datasources ?? [],
           caliber_workflows: cat.caliber_workflows ?? [],
         })
+        if (Array.isArray(cat.blueprints)) setBlueprints(cat.blueprints)
         const tc = cat.turn_context ?? null
         setTurnContext(tc)
         const availKeys = new Set((cat.metrics ?? []).map((m) => m.key))
@@ -810,6 +829,7 @@ export function DecisionsPage() {
           datasources: cat.datasources ?? [],
           caliber_workflows: cat.caliber_workflows ?? [],
         })
+        if (Array.isArray(cat.blueprints)) setBlueprints(cat.blueprints)
         const tc = cat.turn_context ?? null
         setTurnContext(tc)
         const availKeys = new Set((cat.metrics ?? []).map((m) => m.key))
@@ -992,31 +1012,50 @@ export function DecisionsPage() {
   const runDraftAndEvaluate = async (
     kind: 'problem' | 'data',
     executeImmediately: boolean,
+    opts?: { problemOverride?: string; blueprintId?: string; forceDraft?: boolean },
   ) => {
-    if (kind === 'problem' && !problemPrompt.trim()) {
-      toast.warn('请先描述要权衡的业务决策问题')
-      return
-    }
-    if (kind === 'data' && !turnIdParam && dataPickMetrics.length === 0 && !dataPickTable && dataPickEntities.length === 0) {
-      toast.warn('请至少勾选一项受管口径、数据表或业务实体作为决策数据起点')
-      return
+    const effProblem = (opts?.problemOverride ?? problemPrompt).trim()
+    if (!opts?.blueprintId) {
+      if (kind === 'problem' && !effProblem) {
+        toast.warn('请先描述要权衡的业务决策问题')
+        return
+      }
+      if (kind === 'data' && !turnIdParam && dataPickMetrics.length === 0 && !dataPickTable && dataPickEntities.length === 0) {
+        toast.warn('请至少勾选一项受管口径、数据表或业务实体作为决策数据起点')
+        return
+      }
     }
     setDraftBusy(true)
     try {
       const res = await api.harness.draftDecision({
         mode: kind === 'data' && turnIdParam ? 'turn' : kind,
-        problem: problemPrompt.trim(),
+        problem: effProblem,
         datasource: dataPickDs || undefined,
         table: dataPickTable || undefined,
         metric_keys: dataPickMetrics,
         entity_keys: dataPickEntities,
         turn_id: turnIdParam || undefined,
         mc_trials: mcTrials,
+        blueprint_id: opts?.blueprintId,
+        force_draft: opts?.forceDraft,
       })
+      if (res.status === 'needs_framing' || !res.decision_request) {
+        setPendingFraming(res)
+        setPendingDraft(null)
+        setOutput(null)
+        if (res.turn_context) setTurnContext(res.turn_context)
+        toast.info('阶段 1 决策定界闸门已暂停：请先明确要权衡的业务行动或直接选用企业蓝图')
+        return
+      }
+      if (opts?.problemOverride) setProblemPrompt(opts.problemOverride)
+      setPendingFraming(null)
+      setDraftAssumptionsAttested(false)
+      setDraftAllowNegativeRoi(false)
       const req = res.decision_request
       const mid = String(req.method_id || 'universal-scenario-decision@1.0.0')
+      const archLabel = res.archetype_label || '企业决策模型'
       setSelectedMethodId(mid)
-      setTriggerEvent(String(req.trigger_event || problemPrompt.trim()))
+      setTriggerEvent(String(req.trigger_event || effProblem))
       const reqFacts = (req.facts as Record<string, unknown>) ?? {}
       const reqPolicy = (req.policy_overrides as Record<string, unknown>) ?? {}
       setFactsJson(JSON.stringify(reqFacts, null, 2))
@@ -1037,7 +1076,7 @@ export function DecisionsPage() {
       setDraftModifiedFactKeys([])
       if (res.turn_context) setTurnContext(res.turn_context)
       setDraftSummary({
-        archetypeLabel: res.archetype_label,
+        archetypeLabel: archLabel,
         notes: res.notes ?? [],
         customRequest: req,
         discoveredMetrics: res.discovered_metrics ?? [],
@@ -1049,6 +1088,7 @@ export function DecisionsPage() {
           ...req,
           ...(autonomyOverride ? { autonomy_level: autonomyOverride } : {}),
           shadow: shadowMode,
+          assumptions_attested: false,
           simulation_config: {
             ...((req.simulation_config as Record<string, unknown>) ?? {}),
             explore_action_space: exploreSpace,
@@ -1058,10 +1098,10 @@ export function DecisionsPage() {
         }
         const job = await api.harness.createDecisionJob({ kind: 'evaluate', request: evalPayload })
         attachEvalJobStream(job)
-        toast.ok(`已按「${res.archetype_label}」完成建模并启动 ${mcTrials.toLocaleString('zh-CN')} 次向量化仿真`)
+        toast.ok(`已按「${archLabel}」完成建模并启动 ${mcTrials.toLocaleString('zh-CN')} 次向量化仿真`)
       } else {
         setOutput(null)
-        toast.ok(`已生成「${res.archetype_label}」决策模型草案，请在右侧核对参数后执行推演`)
+        toast.ok(`已生成「${archLabel}」决策模型草案，请在右侧核对参数后执行推演`)
       }
     } catch (e) {
       toast.error(e)
@@ -1100,9 +1140,14 @@ export function DecisionsPage() {
     for (const ef of draftEditableFacts) {
       baseFacts[ef.key] = ef.value
     }
-    const basePolicy = { ...((baseReq.policy_overrides as Record<string, unknown>) ?? {}) }
+    const basePolicy: Record<string, unknown> = { ...((baseReq.policy_overrides as Record<string, unknown>) ?? {}) }
     for (const ep of draftEditablePolicy) {
       basePolicy[ep.key] = ep.value
+    }
+    if (draftAllowNegativeRoi) {
+      basePolicy.allow_negative_roi_subsidy = true
+    } else {
+      delete basePolicy.allow_negative_roi_subsidy
     }
     if (Array.isArray(baseFacts.options_spec) && draftEditableOptions.length > 0) {
       const byId = new Map(draftEditableOptions.map((o) => [o.option_id, o]))
@@ -1123,6 +1168,7 @@ export function DecisionsPage() {
       facts: baseFacts,
       policy_overrides: basePolicy,
       fact_bindings: rawBindings,
+      assumptions_attested: draftAssumptionsAttested,
       shadow: shadowMode,
       simulation_config: {
         ...((baseReq.simulation_config as Record<string, unknown>) ?? {}),
@@ -1138,6 +1184,42 @@ export function DecisionsPage() {
       attachEvalJobStream(job)
       setPendingDraft(null)
       toast.ok(`已按确认后的模型启动 ${mcTrials.toLocaleString('zh-CN')} 次确定性推演`)
+    } catch (e) {
+      toast.error(e)
+    }
+  }
+
+  const handleSolidifyBlueprint = async () => {
+    if (!output?.decision_id) return
+    setBusySolidify(true)
+    try {
+      const res = await api.harness.solidifyDecisionBlueprint(output.decision_id, {
+        name: (currentTriggerTitle || output.decision_domain || '企业自定义蓝图').slice(0, 36),
+        industry: '企业固化蓝图',
+      })
+      const refreshed = await api.harness.listDecisionBlueprints({ status: 'published' })
+      setBlueprints(refreshed.blueprints ?? [])
+      toast.ok(`已固化为企业受管决策蓝图「${res.blueprint.name}」，可在左侧蓝图库一键复用`)
+    } catch (e) {
+      toast.error(e)
+    } finally {
+      setBusySolidify(false)
+    }
+  }
+
+  const handleDeleteBlueprint = async (bp: HarnessDecisionBlueprint) => {
+    const ok = await confirmDialog({
+      title: `删除决策蓝图「${bp.name}」？`,
+      body: '删除后该自定义蓝图将不再出现在团队蓝图库中（不影响历史决策记录）。',
+      confirmLabel: '确认删除',
+      danger: true,
+    })
+    if (!ok) return
+    try {
+      await api.harness.deleteDecisionBlueprint(bp.blueprint_id)
+      const refreshed = await api.harness.listDecisionBlueprints({ status: 'published' })
+      setBlueprints(refreshed.blueprints ?? [])
+      toast.ok('已删除自定义决策蓝图')
     } catch (e) {
       toast.error(e)
     }
@@ -1965,6 +2047,32 @@ export function DecisionsPage() {
                       </div>
                     </div>
 
+                    {blueprints.length > 0 && (
+                      <div className="space-y-1.5" data-decision-blueprints-quick="">
+                        <div className="flex items-center justify-between text-2xs text-faint">
+                          <span>企业受管决策蓝图（一键套用已审公式）</span>
+                          <span>{blueprints.length} 个</span>
+                        </div>
+                        <div className="grid grid-cols-1 gap-1.5">
+                          {blueprints.slice(0, 4).map((bp) => (
+                            <button
+                              key={bp.blueprint_id}
+                              type="button"
+                              disabled={draftBusy || isEvalRunning}
+                              data-decision-blueprint-btn={bp.blueprint_id}
+                              className="flex items-center justify-between gap-2 rounded border bg-bg px-2.5 py-1.5 text-left text-2xs transition-colors hover:border-[var(--accent)] hover:bg-hover disabled:opacity-60"
+                              onClick={() => void runDraftAndEvaluate('problem', false, { blueprintId: bp.blueprint_id })}
+                            >
+                              <span className="truncate font-medium text-fg">{bp.name}</span>
+                              <span className="shrink-0 rounded border bg-panel px-1.5 py-0.5 text-faint">
+                                {bp.industry}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
                     <div className="flex flex-wrap items-center justify-between gap-2 text-2xs text-dim">
                       <label className="inline-flex items-center gap-1.5">
                         <input
@@ -2062,6 +2170,15 @@ export function DecisionsPage() {
                                       }
                                     />
                                     <span className="truncate text-fg">{m.name}</span>
+                                    {m.actionable === false && (
+                                      <span
+                                        className="shrink-0 rounded px-1 py-0.5 text-2xs"
+                                        style={{ color: 'var(--st-waiting)', background: 'var(--st-waiting-soft)' }}
+                                        title="系统审计或过程观测计数，默认不建议作为商业拉动目标"
+                                      >
+                                        系统观测
+                                      </span>
+                                    )}
                                   </span>
                                   <span className="shrink-0 text-faint">
                                     {m.unit ? `${m.unit} · ` : ''}
@@ -2243,6 +2360,51 @@ export function DecisionsPage() {
                       审批角色：{selectedMethod.required_approver_role} · 策略版本：{selectedMethod.policy_version}
                     </div>
                   </div>
+                )}
+
+                {/* 企业受管决策蓝图库（支持团队固化沉淀与一键实例化） */}
+                {blueprints.length > 0 && (
+                  <details className="rounded border bg-bg px-2.5 py-2 text-2xs" open data-decision-blueprints-library="">
+                    <summary className="cursor-pointer font-medium text-fg select-none">
+                      企业受管决策蓝图库（{blueprints.length} 个）
+                    </summary>
+                    <div className="mt-2 space-y-1.5">
+                      {blueprints.map((bp) => (
+                        <div
+                          key={bp.blueprint_id}
+                          className="flex items-start justify-between gap-2 rounded-md border bg-panel px-2.5 py-2"
+                        >
+                          <div className="min-w-0 flex-1 space-y-0.5">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-medium text-fg">{bp.name}</span>
+                              <span className="rounded border bg-bg px-1 py-0.5 text-faint">{bp.industry}</span>
+                            </div>
+                            {bp.description && <div className="line-clamp-2 text-faint">{bp.description}</div>}
+                          </div>
+                          <div className="flex shrink-0 items-center gap-1">
+                            <button
+                              type="button"
+                              className="btn btn-xs btn-primary"
+                              disabled={draftBusy}
+                              onClick={() => void runDraftAndEvaluate('problem', false, { blueprintId: bp.blueprint_id })}
+                            >
+                              套用
+                            </button>
+                            {!bp.builtin && (
+                              <button
+                                type="button"
+                                className="btn btn-xs btn-ghost text-[var(--st-failed)]"
+                                aria-label={`删除蓝图 ${bp.name}`}
+                                onClick={() => void handleDeleteBlueprint(bp)}
+                              >
+                                <Trash2 size={11} aria-hidden />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </details>
                 )}
 
                 {/* 典型业务场景快捷载入 */}
@@ -2586,6 +2748,35 @@ export function DecisionsPage() {
                 </div>
               )}
 
+              {/* 阶段 1 可决策性定界闸门卡（拦截纯查数/看总结或纯观测计数指标，引导明确行动议题或套用蓝图） */}
+              {pendingFraming?.framing && !isEvalRunning && (
+                <DecisionFramingCard
+                  framing={pendingFraming.framing}
+                  turnContext={pendingFraming.turn_context ?? turnContext}
+                  blueprints={blueprints}
+                  suggestedBlueprints={pendingFraming.suggested_blueprints ?? []}
+                  busy={draftBusy}
+                  onSubmitFramedProblem={(p, bpId) =>
+                    void runDraftAndEvaluate(entryMode === 'data' ? 'data' : 'problem', false, {
+                      problemOverride: p,
+                      blueprintId: bpId,
+                    })
+                  }
+                  onSelectBlueprint={(bpId) =>
+                    void runDraftAndEvaluate(entryMode === 'data' ? 'data' : 'problem', false, {
+                      problemOverride: '',
+                      blueprintId: bpId,
+                    })
+                  }
+                  onForceDraft={() =>
+                    void runDraftAndEvaluate(entryMode === 'data' ? 'data' : 'problem', false, {
+                      forceDraft: true,
+                    })
+                  }
+                  onClose={() => setPendingFraming(null)}
+                />
+              )}
+
               {/* 可视化模型草案核对卡（先核对真实事实与参考假设，再交由确定性引擎执行十万级仿真） */}
               {pendingDraft && !isEvalRunning && (
                 <DecisionDraftCard
@@ -2596,6 +2787,10 @@ export function DecisionsPage() {
                   editableOptions={draftEditableOptions}
                   mcTrials={mcTrials}
                   running={isEvalRunning}
+                  assumptionsAttested={draftAssumptionsAttested}
+                  allowNegativeRoiSubsidy={draftAllowNegativeRoi}
+                  onChangeAssumptionsAttested={setDraftAssumptionsAttested}
+                  onChangeAllowNegativeRoiSubsidy={setDraftAllowNegativeRoi}
                   onChangeFactValue={updateDraftFactValue}
                   onChangePolicyValue={updateDraftPolicyValue}
                   onChangeOptionSummary={updateDraftOptionSummary}
@@ -2626,9 +2821,27 @@ export function DecisionsPage() {
                   onSupplyMissingFacts={handleSupplyMissingFacts}
                   onApplyMinimalFix={handleApplyMinimalFix}
                   onRollback={(p) => void handleRollback(p)}
+                  onSolidifyBlueprint={isBuilder ? () => void handleSolidifyBlueprint() : undefined}
+                  busySolidify={busySolidify}
                 />
-              ) : !isEvalRunning && !pendingDraft ? (
-                turnContext ? (
+              ) : !isEvalRunning && !pendingDraft && !pendingFraming ? (
+                turnContext && turnContext.framing_preview?.status === 'needs_framing' ? (
+                  <DecisionFramingCard
+                    framing={turnContext.framing_preview}
+                    turnContext={turnContext}
+                    blueprints={blueprints}
+                    busy={draftBusy}
+                    onSubmitFramedProblem={(p, bpId) =>
+                      void runDraftAndEvaluate('data', false, { problemOverride: p, blueprintId: bpId })
+                    }
+                    onSelectBlueprint={(bpId) =>
+                      void runDraftAndEvaluate('data', false, { problemOverride: '', blueprintId: bpId })
+                    }
+                    onForceDraft={() =>
+                      void runDraftAndEvaluate('data', false, { forceDraft: true })
+                    }
+                  />
+                ) : turnContext ? (
                   <div className="space-y-4 rounded-lg border border-[var(--accent)]/35 bg-panel p-6 text-xs" data-decision-turn-onboarding="">
                     <div className="flex flex-wrap items-start justify-between gap-2 border-b pb-3">
                       <div className="space-y-1">

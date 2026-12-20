@@ -8,7 +8,7 @@
  */
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { CheckCircle2, Download, ExternalLink, Eye, FileSearch, Link2, MessageSquare, SlidersHorizontal, UserCheck, X } from 'lucide-react'
+import { AlertTriangle, BookmarkPlus, CheckCircle2, Download, ExternalLink, Eye, FileSearch, Link2, MessageSquare, ShieldAlert, SlidersHorizontal, UserCheck, X } from 'lucide-react'
 import clsx from 'clsx'
 import { api } from '../api/client'
 import type {
@@ -83,6 +83,8 @@ export interface DecisionSurfaceProps {
   onSupplyMissingFacts?: (supplied: Record<string, unknown>) => void
   onApplyMinimalFix?: (fix: HarnessCounterfactualFix) => void
   onRollback?: (payload: { reason: string; environment: 'simulated' | 'test' | 'prod' }) => void
+  onSolidifyBlueprint?: () => void
+  busySolidify?: boolean
   canAccessProof?: boolean
 }
 
@@ -107,6 +109,8 @@ export function DecisionSurface({
   onSupplyMissingFacts,
   onApplyMinimalFix,
   onRollback,
+  onSolidifyBlueprint,
+  busySolidify = false,
   canAccessProof = true,
 }: DecisionSurfaceProps) {
   const defaultSelected = useMemo(() => {
@@ -320,6 +324,31 @@ ${rec ? `<div class="hero"><strong>建议采纳 ${esc(rec.option_id)}：</strong
               <span className="mono rounded border bg-elev px-1.5 py-0.5 text-2xs text-dim">
                 {autoMeta.badge} · {autoMeta.label}
               </span>
+              {output.governance_tier === 'sandbox' ? (
+                <span
+                  className="rounded border px-1.5 py-0.5 text-2xs font-medium"
+                  style={{
+                    color: 'var(--st-waiting)',
+                    background: 'var(--st-waiting-soft)',
+                    borderColor: 'color-mix(in srgb, var(--st-waiting) 40%, var(--border))',
+                  }}
+                  data-decision-governance-tier="sandbox"
+                >
+                  沙盘演练态（L1 仅参考）
+                </span>
+              ) : (
+                <span
+                  className="rounded border px-1.5 py-0.5 text-2xs font-medium"
+                  style={{
+                    color: 'var(--st-done)',
+                    background: 'var(--st-done-soft)',
+                    borderColor: 'color-mix(in srgb, var(--st-done) 35%, var(--border))',
+                  }}
+                  data-decision-governance-tier="governed"
+                >
+                  正式受管态
+                </span>
+              )}
               {method?.title && (
                 <span className="rounded border bg-bg px-1.5 py-0.5 text-2xs text-dim">
                   {method.title}
@@ -349,6 +378,18 @@ ${rec ? `<div class="hero"><strong>建议采纳 ${esc(rec.option_id)}：</strong
                 data-decision-explain-toggle=""
               >
                 <MessageSquare size={11} aria-hidden /> 决策解读助手
+              </button>
+            )}
+            {onSolidifyBlueprint && output.status === 'RECOMMENDED' && mode !== 'audit' && (
+              <button
+                type="button"
+                className="btn btn-xs btn-ghost"
+                disabled={busySolidify}
+                onClick={onSolidifyBlueprint}
+                title="将当前决策模型的公式、方案结构与红线固化为企业受管决策蓝图，便于团队复用"
+                data-decision-solidify-blueprint=""
+              >
+                {busySolidify ? <Spinner size={11} /> : <BookmarkPlus size={11} aria-hidden />} 固化为企业蓝图
               </button>
             )}
             <button type="button" className="btn btn-xs btn-ghost" onClick={exportExecutiveBrief} title="导出 1 页中文高管决策简报（可打印为 PDF 或转发）" data-decision-export-brief="">
@@ -493,6 +534,60 @@ ${rec ? `<div class="hero"><strong>建议采纳 ${esc(rec.option_id)}：</strong
         onSupplyMissingFacts={mode === 'workbench' ? onSupplyMissingFacts : undefined}
         onApplyMinimalFix={mode === 'workbench' ? onApplyMinimalFix : undefined}
       />
+
+      {/* 经济学理智与隐含影子价格审计横幅 */}
+      {output.economic_audit && output.economic_audit.findings && output.economic_audit.findings.length > 0 && (
+        <div
+          role="alert"
+          className="space-y-1.5 rounded-lg border p-3 text-2xs"
+          style={{
+            borderColor: output.economic_audit.passed
+              ? 'color-mix(in srgb, var(--st-waiting) 45%, var(--border))'
+              : 'color-mix(in srgb, var(--st-failed) 45%, var(--border))',
+            background: output.economic_audit.passed ? 'var(--st-waiting-soft)' : 'var(--st-failed-soft)',
+          }}
+          data-decision-economic-audit=""
+        >
+          <div
+            className="flex items-center gap-1.5 font-semibold"
+            style={{ color: output.economic_audit.passed ? 'var(--st-waiting)' : 'var(--st-failed)' }}
+          >
+            {output.economic_audit.passed ? (
+              <AlertTriangle size={13} aria-hidden />
+            ) : (
+              <ShieldAlert size={13} aria-hidden />
+            )}
+            经济学理智与隐含单位成本审计
+          </div>
+          <div className="leading-relaxed text-fg">{output.economic_audit.summary}</div>
+          <ul className="space-y-0.5 text-dim">
+            {output.economic_audit.findings.map((f, i) => (
+              <li key={i}>· {f.message}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {/* 编译期量纲一致性校验明细（如有冲突时透明呈现） */}
+      {output.dimensional_checks && output.dimensional_checks.length > 0 && (
+        <div
+          className="space-y-1 rounded-lg border p-3 text-2xs"
+          style={{
+            borderColor: 'color-mix(in srgb, var(--st-failed) 45%, var(--border))',
+            background: 'var(--st-failed-soft)',
+          }}
+          data-decision-dimensional-checks=""
+        >
+          <div className="font-semibold text-[var(--st-failed)]">量纲类型校验未通过</div>
+          <ul className="space-y-0.5 text-fg">
+            {output.dimensional_checks.map((c, i) => (
+              <li key={i}>
+                · <span className="mono">{c.expr}</span>：{c.message}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
 
       {/* 30 秒高管结论摘要卡（推演与签批模式统一置顶展示推荐行动、对比基线增量、胜率与最坏 5% 底线） */}
       {mode !== 'audit' && recommendedOption && (
