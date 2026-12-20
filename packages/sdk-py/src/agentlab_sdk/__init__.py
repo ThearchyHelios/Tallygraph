@@ -202,11 +202,11 @@ class _DecisionsNamespace:
 
     intake = lambda self, problem="", *, turn_id=None, use_llm=True: self._c.decision_intake(problem, turn_id=turn_id, use_llm=use_llm)  # noqa: E731
     context = lambda self, *, turn_id=None: self._c.decision_context(turn_id=turn_id)  # noqa: E731
-    create_worksheet = lambda self, problem="", *, turn_id=None, use_llm=True: self._c.create_worksheet(problem, turn_id=turn_id, use_llm=use_llm)  # noqa: E731
+    create_worksheet = lambda self, problem="", *, turn_id=None, use_llm=True, degraded_from_combinatorial=False: self._c.create_worksheet(problem, turn_id=turn_id, use_llm=use_llm, degraded_from_combinatorial=degraded_from_combinatorial)  # noqa: E731
     list_worksheets = lambda self, *, limit=30: self._c.list_worksheets(limit=limit)  # noqa: E731
     get_worksheet = lambda self, worksheet_id: self._c.get_worksheet(worksheet_id)  # noqa: E731
     update_worksheet = lambda self, worksheet_id, body: self._c.update_worksheet(worksheet_id, body)  # noqa: E731
-    evaluate_worksheet = lambda self, worksheet_id, overrides=None: self._c.evaluate_worksheet(worksheet_id, overrides=overrides)  # noqa: E731
+    evaluate_worksheet = lambda self, worksheet_id, overrides=None, **kw: self._c.evaluate_worksheet(worksheet_id, overrides=overrides, **kw)  # noqa: E731
     promote_worksheet = lambda self, worksheet_id, **kw: self._c.promote_worksheet(worksheet_id, **kw)  # noqa: E731
     list_models = lambda self, *, status=None, industry=None: self._c.list_decision_models(status=status, industry=industry)  # noqa: E731
     get_model = lambda self, model_id, *, version=None: self._c.get_decision_model(model_id, version=version)  # noqa: E731
@@ -932,11 +932,17 @@ class AsyncHarnessClient:
         *,
         turn_id: str | None = None,
         use_llm: bool = True,
+        degraded_from_combinatorial: bool = False,
     ) -> dict[str, Any]:
         return await self._json(
             "POST",
             "/api/decisions/worksheets",
-            json={"problem": problem, "turn_id": turn_id, "use_llm": use_llm},
+            json={
+                "problem": problem,
+                "turn_id": turn_id,
+                "use_llm": use_llm,
+                "degraded_from_combinatorial": degraded_from_combinatorial,
+            },
         )
 
     async def list_worksheets(self, *, limit: int = 30) -> list[dict[str, Any]]:
@@ -954,11 +960,21 @@ class AsyncHarnessClient:
         worksheet_id: str,
         *,
         overrides: dict[str, float] | None = None,
+        ranking_mode: str | None = None,
+        objective_weights: dict[str, float] | None = None,
+        objective_directions: dict[str, str] | None = None,
     ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"overrides": dict(overrides or {})}
+        if ranking_mode is not None:
+            payload["ranking_mode"] = ranking_mode
+        if objective_weights is not None:
+            payload["objective_weights"] = dict(objective_weights)
+        if objective_directions is not None:
+            payload["objective_directions"] = dict(objective_directions)
         return await self._json(
             "POST",
             f"/api/decisions/worksheets/{worksheet_id}/evaluate",
-            json={"overrides": dict(overrides or {})},
+            json=payload,
         )
 
     async def promote_worksheet(
@@ -1237,8 +1253,22 @@ class HarnessClient:
     def decision_context(self, *, turn_id: str | None = None) -> dict[str, Any]:
         return self._run(self._async.decision_context(turn_id=turn_id))
 
-    def create_worksheet(self, problem: str = "", *, turn_id: str | None = None, use_llm: bool = True) -> dict[str, Any]:
-        return self._run(self._async.create_worksheet(problem, turn_id=turn_id, use_llm=use_llm))
+    def create_worksheet(
+        self,
+        problem: str = "",
+        *,
+        turn_id: str | None = None,
+        use_llm: bool = True,
+        degraded_from_combinatorial: bool = False,
+    ) -> dict[str, Any]:
+        return self._run(
+            self._async.create_worksheet(
+                problem,
+                turn_id=turn_id,
+                use_llm=use_llm,
+                degraded_from_combinatorial=degraded_from_combinatorial,
+            )
+        )
 
     def list_worksheets(self, *, limit: int = 30) -> list[dict[str, Any]]:
         return self._run(self._async.list_worksheets(limit=limit))
@@ -1246,8 +1276,24 @@ class HarnessClient:
     def get_worksheet(self, worksheet_id: str) -> dict[str, Any]:
         return self._run(self._async.get_worksheet(worksheet_id))
 
-    def evaluate_worksheet(self, worksheet_id: str, *, overrides: dict[str, float] | None = None) -> dict[str, Any]:
-        return self._run(self._async.evaluate_worksheet(worksheet_id, overrides=overrides))
+    def evaluate_worksheet(
+        self,
+        worksheet_id: str,
+        *,
+        overrides: dict[str, float] | None = None,
+        ranking_mode: str | None = None,
+        objective_weights: dict[str, float] | None = None,
+        objective_directions: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        return self._run(
+            self._async.evaluate_worksheet(
+                worksheet_id,
+                overrides=overrides,
+                ranking_mode=ranking_mode,
+                objective_weights=objective_weights,
+                objective_directions=objective_directions,
+            )
+        )
 
     def promote_worksheet(self, worksheet_id: str, **kwargs: Any) -> dict[str, Any]:
         return self._run(self._async.promote_worksheet(worksheet_id, **kwargs))

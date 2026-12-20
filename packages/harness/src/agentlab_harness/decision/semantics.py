@@ -15,12 +15,12 @@ import math
 from collections.abc import Mapping
 from typing import Any, Literal
 
-DimensionKind = Literal["currency", "count", "rate", "duration", "unit_value", "scalar", "unknown"]
+DimensionKind = Literal["currency", "count", "rate", "duration", "unit_value", "throughput", "scalar", "unknown"]
 DecisionRole = Literal["outcome_kpi", "control_lever", "observability"]
 
 _CURRENCY_UNITS = ("元", "万元", "千元", "亿元", "cny", "rmb", "usd", "美元", "$", "¥")
-_COUNT_UNITS = ("人", "人次", "次", "单", "套", "件", "个", "台", "笔", "户", "家", "份", "条", "辆", "席")
-_DURATION_UNITS = ("天", "小时", "分钟", "秒", "周", "月", "年", "日", "h", "hr", "day", "days")
+_COUNT_UNITS = ("人", "人次", "次", "单", "套", "件", "个", "台", "笔", "户", "家", "份", "条", "辆", "席", "吨", "kg", "pcs")
+_DURATION_UNITS = ("天", "小时", "分钟", "秒", "周", "月", "年", "日", "班", "h", "hr", "day", "days", "min", "shift")
 _RATE_UNITS = ("%", "％", "比例", "率", "份额", "占比")
 
 # 仅保留通用技术观测词，不含任何特定业务或演示数据集专有词；业务语义由 SemanticMetric.decision_role 显式标注
@@ -65,9 +65,17 @@ def infer_dimension(unit: str | None = None, key: str | None = None, label: str 
     l_txt = str(label or "").strip()
 
     if "/" in u or "每" in u:
-        left = u.split("/")[0].strip().lower()
-        if any(tok in left for tok in _CURRENCY_UNITS):
+        if "/" in u:
+            left, right = u.split("/", 1)
+            left_low = left.strip().lower()
+            right_low = right.strip().lower()
+        else:
+            left_low = u_low
+            right_low = u_low
+        if any(tok in left_low for tok in _CURRENCY_UNITS):
             return "unit_value"
+        if any(tok in left_low for tok in _COUNT_UNITS) and any(tok in right_low for tok in _DURATION_UNITS):
+            return "throughput"
     if any(tok in u_low for tok in _RATE_UNITS):
         return "rate"
     if any(tok in u_low for tok in _CURRENCY_UNITS):
@@ -83,8 +91,10 @@ def infer_dimension(unit: str | None = None, key: str | None = None, label: str 
         return "scalar"
     if any(k_low.endswith(suf) for suf in ("_pct", "_rate", "_prob", "_share")):
         return "rate"
-    if any(tok in k_low for tok in ("unit_economic_value", "unit_price", "unit_cost", "unit_bom", "cost_per_")):
+    if any(tok in k_low for tok in ("unit_economic_value", "unit_price", "unit_cost", "unit_bom", "cost_per_", "spend_per_", "price_per_")):
         return "unit_value"
+    if any(tok in k_low for tok in ("throughput", "takt_rate", "_per_hour", "_per_hr", "_per_shift", "hourly_flow", "flow_per_h")):
+        return "throughput"
     if any(tok in k_low for tok in ("_cny", "budget", "revenue", "profit", "spend", "investment", "cash", "cost", "gmv", "sales")):
         return "currency"
     if any(tok in k_low for tok in ("_days", "_hours", "duration", "ttl", "days", "hours")):
@@ -178,6 +188,10 @@ def _combine_binop_dim(left: DimensionKind, right: DimensionKind, op: ast.operat
         return "unknown", f"量纲冲突：不能对「{left}」与「{right}」直接做加减运算"
 
     if isinstance(op, ast.Mult):
+        if left == "unknown" and right == "unit_value":
+            return "unknown", None
+        if right == "unknown" and left == "unit_value":
+            return "unknown", None
         if left in ("scalar", "rate", "unknown"):
             return right if right != "unknown" else left, None
         if right in ("scalar", "rate", "unknown"):
@@ -186,6 +200,8 @@ def _combine_binop_dim(left: DimensionKind, right: DimensionKind, op: ast.operat
             return "currency", None
         if {left, right} == {"duration", "unit_value"}:
             return "currency", None
+        if {left, right} == {"throughput", "duration"}:
+            return "count", None
         return "unknown", None
 
     if isinstance(op, ast.Div):
@@ -199,6 +215,10 @@ def _combine_binop_dim(left: DimensionKind, right: DimensionKind, op: ast.operat
             return "unit_value", None
         if left == "currency" and right == "unit_value":
             return "count", None
+        if left == "count" and right == "duration":
+            return "throughput", None
+        if left == "count" and right == "throughput":
+            return "duration", None
         return "unknown", None
 
     return "scalar", None

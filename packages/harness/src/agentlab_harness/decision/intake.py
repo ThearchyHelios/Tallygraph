@@ -1,9 +1,16 @@
-"""统一决策入口判断（`decision.intake`，纯内核零 `app.*` 依赖）。
+"""统一入口判断（`decision.intake`，纯内核零 `app.*` 依赖）。
 
-彻底取代旧架构中彼此割裂的 LLM Gate 1、正则 Gate 1 与关键词原型路由：
-1. **单次 LLM 调用**：同时完成「意图分类（`not_decision` / `open_goal` / `tradeoff`）」与「已发布受管模型匹配」；
-2. **严格模型校验**：LLM 返回的 `matched_model_id` 必须存在于已发布模型集合中，否则自动置空并进入路径 A；
-3. **无 LLM 或异常时零正则拦截**：一律回退为 `open_goal`，直接进入路径 A 假设推演工作表，永不误拦用户。
+设计铁律：
+1. **单次 LLM 调用完成意图分类、问题形态识别与受管模型匹配**；
+2. **禁止任何正则表达式或关键词词典充当 Gate 1 拦截器**：无 LLM 或调用超时时，直接平滑进入
+   路径 A 假设推演工作表（`intent="open_goal"`, `problem_shape="compare_options"`），绝不死拦；
+3. **区分四种问题形态（`problem_shape`）**：
+   - `compare_options`：少量可列举行动方案对比 → 工作表或受管模型；
+   - `combinatorial`：组合优化（排产排序、排班、下料、多产线多订单分配）→ 命中求解器走路径 B，
+     未命中则如实告知（`solver_available=False`）并提供降级为少量方案对比的入口；
+   - `diagnostic`：归因诊断（良率为什么下降、客流为何下滑）→ 引导回问数「异动归因」；
+   - `realtime_control`：毫秒/分钟级实时闭环控制（L4）→ 如实拒答，建议交由 MES/APC/SCADA；
+4. **严格验证 `matched_model_id`**：必须是当前已发布受管模型目录中真实存在的 `model_id`。
 """
 from __future__ import annotations
 
@@ -15,29 +22,35 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from agentlab_harness.decision.model import ProblemShape
 from agentlab_harness.decision.models.builtin import list_builtin_models
 from agentlab_harness.decision.ports import DecisionPorts, TurnContext, get_decision_ports
 
 IntakeIntent = Literal["not_decision", "open_goal", "tradeoff"]
 
 INTAKE_SYSTEM_PROMPT = (
-    "你是企业决策智能系统的统一入口路由器。请精简思考过程，判断用户当前输入属于哪类诉求，"
-    "并检查是否精准匹配已发布的企业受管决策模型，只输出单个紧凑 JSON 对象。\n"
-    "分类标准（intent 必须严格三选一）：\n"
-    "1. not_decision：纯信息查询、历史报表汇总、数据核对或摘要总结"
-    "（例如「给出最新一个月 AI 总结」「上月销售额是多少」「列出前 10 大客户」），"
-    "没有任何业务行动或经营改进诉求。\n"
-    "2. open_goal：明确的经营改进、增长、降本、提效、风控等行动目标"
-    "（例如「如何才能够提升客流量」「怎么降低客户流失」「怎样减少库存积压」），"
-    "或者用户要权衡的行动问题没有匹配的已发布受管模型。系统会带入假设推演工作表。\n"
-    "3. tradeoff：用户提出明确的方案权衡、定价、报价、排产、预算分配、促销或处置决策，"
-    "且精准匹配下方 `published_models` 中的某一个模型。\n"
-    "硬约束：\n"
-    "- `matched_model_id` 只能填写 `published_models` 中已有的 `model_id`，严禁凭空编造；若没有高度匹配的模型，一律填 null。\n"
-    "- 严禁把跨行业或商业运营问题错配到制造业急单报价模型。\n"
-    "- 当 `intent` 为 `not_decision` 时，结合上下文真实数据给出 2~3 条具体的 `rephrase_suggestions`（一句话行动决策改写建议）。\n"
+    "你是企业决策智能系统的统一入口路由器。请精简思考过程，判断用户当前输入属于哪类诉求（`intent`）"
+    "以及属于哪种问题形态（`problem_shape`），并检查是否精准匹配已发布的企业受管决策模型，只输出单个紧凑 JSON 对象。\n\n"
+    "一、问题形态（`problem_shape`，必须严格四选一）：\n"
+    "1. `compare_options`：少量可列举行动方案的权衡或目标改进（例如「产能缺口：加班、外协还是延期」「设备大修还是带病运行」"
+    "「如何提升客流量」「500 套急单按 420 元是否接单」「预算分配/促销定价」）；纯查数/汇总也归此默认值。\n"
+    "2. `combinatorial`：方案空间组合爆炸的离散排程/优化问题（例如「下周 12 张工单在 3 条产线怎么排序」「多班次员工排班」"
+    "「卷材下料切割排版」「多车多点路径规划」）。严禁让 LLM 手列 3 个方案冒充全局最优。\n"
+    "3. `diagnostic`：纯归因诊断或原因排查（例如「良率为什么下降」「昨天客流为什么下滑」「毛利率为何下跌」），"
+    "尚未提出要权衡哪几个行动方案。\n"
+    "4. `realtime_control`：毫秒至分钟级实时闭环设备/工艺参数控制（L4 级别，例如「实时自动调节窑炉温度与转速」「PLC 闭环控制」），"
+    "超出企业经营与运营决策工作台边界。\n\n"
+    "二、诉求分类（`intent`，必须严格三选一）：\n"
+    "1. `not_decision`：纯信息查询/历史报表汇总/摘要，或者属于 `diagnostic`（归因诊断）与 `realtime_control`（实时闭环控制）。\n"
+    "2. `open_goal`：明确的业务/运营/产线改进目标或行动权衡，但没有精准匹配的已发布受管模型（含未匹配求解器的 `combinatorial` 问题）。\n"
+    "3. `tradeoff`：明确的方案权衡、报价、排产、预算分配、促销或处置决策，且精准匹配下方 `published_models` 中的某一个模型。\n\n"
+    "三、硬约束：\n"
+    "- `matched_model_id` 只能填写 `published_models` 中已有的 `model_id`，严禁凭空编造；没有高度匹配的模型一律填 null。\n"
+    "- 严禁把跨行业、产线排程或商业客流问题错配到不相关的制造业急单报价模型。\n"
+    "- 当 `problem_shape` 为 `diagnostic` 或 `realtime_control` 时，`intent` 必须为 `not_decision`，`matched_model_id` 必须为 null。\n"
+    "- 当 `intent` 为 `not_decision`（且非 `realtime_control`）时，结合上下文给出 2~3 条具体的 `rephrase_suggestions`（一句话行动决策改写建议）。\n"
     "- `reason` 用一两句自然、直白、不带内部术语的中文说明判定理由。\n"
-    "- 只输出单个合法 JSON 对象（字段：intent, matched_model_id, refined_problem, reason, rephrase_suggestions）。"
+    "- 只输出单个合法 JSON 对象（字段：intent, problem_shape, matched_model_id, refined_problem, reason, rephrase_suggestions）。"
 )
 
 _CACHE_MAX = 128
@@ -50,10 +63,10 @@ def clear_intake_cache() -> None:
 
 
 def _cache_get(key: tuple[str, ...]) -> dict[str, Any] | None:
-    item = _INTAKE_CACHE.get(key)
-    if item is None:
+    entry = _INTAKE_CACHE.get(key)
+    if entry is None:
         return None
-    ts, val = item
+    ts, val = entry
     if time.monotonic() - ts > _CACHE_TTL_S:
         _INTAKE_CACHE.pop(key, None)
         return None
@@ -69,9 +82,11 @@ def _cache_put(key: tuple[str, ...], val: dict[str, Any]) -> None:
 
 
 class IntakeResult(BaseModel):
-    """统一入口判断结果（决定走提示改写、路径 A 工作表还是路径 B 受管决策）。"""
+    """统一入口判断结果（决定走提示/分流卡片、路径 A 工作表还是路径 B 受管决策）。"""
 
     intent: IntakeIntent
+    problem_shape: ProblemShape = "compare_options"
+    solver_available: bool = True
     matched_model_id: str | None = None
     refined_problem: str = ""
     reason: str
@@ -99,6 +114,8 @@ async def _load_published_models(ports: DecisionPorts) -> list[dict[str, Any]]:
                     "description": str(raw.get("description") or ""),
                     "industry": str(raw.get("industry") or ""),
                     "decision_domain": str(raw.get("decision_domain") or ""),
+                    "compute": str(raw.get("compute") or "formula"),
+                    "solver_key": raw.get("solver_key"),
                     "source": str(raw.get("source") or "custom"),
                 }
     except Exception:  # noqa: BLE001
@@ -122,27 +139,47 @@ def _normalize_intake_payload(
         return None
     intent: IntakeIntent = raw_intent  # type: ignore[assignment]
 
+    raw_shape = str(parsed.get("problem_shape") or "compare_options").strip().lower()
+    if raw_shape not in ("compare_options", "combinatorial", "diagnostic", "realtime_control"):
+        raw_shape = "compare_options"
+    problem_shape: ProblemShape = raw_shape  # type: ignore[assignment]
+
     matched_raw = parsed.get("matched_model_id")
     matched = str(matched_raw).strip() if matched_raw is not None else ""
     if matched and "@" in matched:
         matched = matched.split("@", 1)[0]
     if matched not in valid_model_ids:
         matched = ""
-    if intent == "not_decision":
+
+    # 强制一致性：诊断与实时控制不进入决策模型；组合优化未命中求解器时标明 solver_available=False
+    if problem_shape in ("diagnostic", "realtime_control"):
+        intent = "not_decision"
         matched = ""
+    elif intent == "not_decision":
+        matched = ""
+    elif problem_shape == "combinatorial" and not matched:
+        intent = "open_goal"
+
+    solver_available = not (problem_shape == "combinatorial" and not matched)
 
     refined = str(parsed.get("refined_problem") or "").strip()[:240] or clean_problem
     reason = str(parsed.get("reason") or "").strip()[:320]
     if not reason:
-        if intent == "not_decision":
+        if problem_shape == "realtime_control":
+            reason = "这属于毫秒至分钟级的 L4 实时闭环控制问题，应由现场 MES、APC 或 PLC 控制系统承担，不适合在经营决策工作台直接求解。"
+        elif problem_shape == "diagnostic":
+            reason = "这属于指标异常的原因诊断与归因排查，建议先在「问数据」中运行异动归因定位根因，再针对根因评估改进方案。"
+        elif problem_shape == "combinatorial" and not matched:
+            reason = "这属于多约束组合优化问题（方案空间庞大），当前系统尚未注册对应的组合优化求解器，无法保证全局最优。"
+        elif intent == "not_decision":
             reason = "这更像是一次信息查询或报表总结，尚未明确要权衡的业务行动方案。"
         elif matched:
             reason = f"已识别为结构化权衡决策，匹配到受管模型「{matched}」。"
         else:
-            reason = "已识别为开放式经营改进目标，将为您建立假设推演工作表。"
+            reason = "已识别为可推演的行动改进目标，将为您建立假设推演工作表。"
 
     rephrases: list[str] = []
-    if intent == "not_decision" and isinstance(parsed.get("rephrase_suggestions"), list):
+    if intent == "not_decision" and problem_shape != "realtime_control" and isinstance(parsed.get("rephrase_suggestions"), list):
         for s in parsed["rephrase_suggestions"][:4]:
             txt = str(s or "").strip()
             if txt:
@@ -150,6 +187,8 @@ def _normalize_intake_payload(
 
     return IntakeResult(
         intent=intent,
+        problem_shape=problem_shape,
+        solver_available=solver_available,
         matched_model_id=matched or None,
         refined_problem=refined,
         reason=reason,
@@ -169,7 +208,7 @@ async def run_intake(
     ports: DecisionPorts | None = None,
     use_llm: bool = True,
 ) -> IntakeResult:
-    """统一入口判断：一次 LLM 调用完成意图分类与受管模型匹配；无 LLM 时直接进假设推演不拦截。"""
+    """统一入口判断：一次 LLM 调用完成意图分类、问题形态识别与受管模型匹配；无 LLM 时直接进假设推演不拦截。"""
     eff_ports = ports or get_decision_ports()
     principal = eff_ports.current_principal()
 
@@ -182,7 +221,7 @@ async def run_intake(
 
     clean_q = str(problem or "").strip()
     if not clean_q and eff_turn is not None:
-        clean_q = str(eff_turn.question or "").strip()
+        clean_q = str(eff_turn.root_question or eff_turn.question or "").strip()
 
     turn_dict = eff_turn.model_dump(mode="json") if eff_turn is not None else None
     available_models = await _load_published_models(eff_ports)
@@ -190,9 +229,11 @@ async def run_intake(
 
     fallback_result = IntakeResult(
         intent="open_goal",
+        problem_shape="compare_options",
+        solver_available=True,
         matched_model_id=None,
         refined_problem=clean_q,
-        reason="已进入假设推演工作表，可直接在工作表中调整假设并查看敏感性与盈亏平衡。",
+        reason="已进入假设推演工作表，可直接在工作表中设定目标、硬约束与假设并查看敏感性。",
         rephrase_suggestions=[],
         judged_by="fallback",
         judge_model=None,
@@ -205,7 +246,7 @@ async def run_intake(
 
     turn_sig = (eff_turn.turn_id if eff_turn else "") + "|" + ",".join(sorted(eff_turn.tables[:5])) if eff_turn else ""
     models_sig = ",".join(sorted(valid_model_ids))
-    cache_key = (type(eff_ports.llm).__name__, clean_q, turn_sig, models_sig)
+    cache_key = ("v2", type(eff_ports.llm).__name__, clean_q, turn_sig, models_sig)
     cached = _cache_get(cache_key)
     if cached is not None:
         cached["turn_context"] = turn_dict
@@ -219,6 +260,8 @@ async def run_intake(
                 "model_id": m["model_id"],
                 "title": m["title"],
                 "industry": m.get("industry", ""),
+                "compute": m.get("compute", "formula"),
+                "solver_key": m.get("solver_key"),
                 "description": str(m.get("description") or "")[:160],
             }
             for m in available_models[:16]
@@ -226,8 +269,9 @@ async def run_intake(
     }
     if eff_turn is not None:
         user_payload["ask_data_turn"] = {
+            "root_question": (eff_turn.root_question or eff_turn.question)[:180],
             "question": eff_turn.question[:180],
-            "answer_excerpt": eff_turn.answer_excerpt[:260],
+            "answer_excerpt": eff_turn.answer_excerpt[:320],
             "tables": eff_turn.tables[:6],
             "numeric_highlights": eff_turn.numeric_highlights[:4],
             "matched_metrics": [
@@ -238,7 +282,8 @@ async def run_intake(
         }
 
     user_prompt = (
-        "请判断以下请求并输出单个 JSON 对象（字段：intent, matched_model_id, refined_problem, reason, rephrase_suggestions）：\n"
+        "请判断以下请求并输出单个 JSON 对象"
+        "（字段：intent, problem_shape, matched_model_id, refined_problem, reason, rephrase_suggestions）：\n"
         + json.dumps(user_payload, ensure_ascii=False)
     )
     try:
@@ -271,6 +316,7 @@ __all__ = [
     "INTAKE_SYSTEM_PROMPT",
     "IntakeIntent",
     "IntakeResult",
+    "ProblemShape",
     "clear_intake_cache",
     "run_intake",
 ]

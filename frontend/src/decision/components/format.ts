@@ -86,10 +86,24 @@ export const METRIC_LABEL_FALLBACKS: Record<string, { label: string; format?: st
   recovery_rate: { label: '残值回收率', format: 'percent' },
 }
 
-export function formatDecisionMetric(value: number | undefined | null, fmt?: string, unit?: string): string {
+function isAlreadyPercentScaled(n: number, metricKey?: string): boolean {
+  if (!metricKey) return false
+  const kl = metricKey.toLowerCase()
+  return (kl.endsWith('_percent') || kl.endsWith('_pct')) && Math.abs(n) > 1.5
+}
+
+export function formatDecisionMetric(
+  value: number | undefined | null,
+  fmt?: string,
+  unit?: string,
+  metricKey?: string,
+): string {
   if (value == null || Number.isNaN(Number(value))) return '—'
   const n = Number(value)
-  if (fmt === 'percent') return `${(n * 100).toFixed(1)}%`
+  if (fmt === 'percent') {
+    const pct = isAlreadyPercentScaled(n, metricKey) ? n : n * 100
+    return `${pct.toFixed(1)}%`
+  }
   if (fmt === 'currency_cny') return `¥${n.toLocaleString('zh-CN', { maximumFractionDigits: 0 })}`
   if (fmt === 'days') return `${n.toFixed(1).replace(/\.0$/, '')} 天`
   const formatted = Math.abs(n) >= 100
@@ -99,20 +113,51 @@ export function formatDecisionMetric(value: number | undefined | null, fmt?: str
       : n.toFixed(3).replace(/\.?0+$/, '')
   const cleanUnit = (unit ?? '').trim()
   if (cleanUnit && cleanUnit !== '比例' && cleanUnit !== '%') return `${formatted} ${cleanUnit}`
-  if (cleanUnit === '%') return `${(n * 100).toFixed(1)}%`
+  if (cleanUnit === '%') {
+    const pct = isAlreadyPercentScaled(n, metricKey) ? n : n * 100
+    return `${pct.toFixed(1)}%`
+  }
   return formatted
 }
 
-export function formatMetricDelta(value: number | undefined | null, fmt?: string, unit?: string): string {
+export function formatMetricDelta(
+  value: number | undefined | null,
+  fmt?: string,
+  unit?: string,
+  metricKey?: string,
+): string {
   if (value == null || Number.isNaN(Number(value)) || Math.abs(Number(value)) < 1e-9) return '0'
   const n = Number(value)
-  return `${n > 0 ? '+' : ''}${formatDecisionMetric(n, fmt, unit)}`
+  return `${n > 0 ? '+' : ''}${formatDecisionMetric(n, fmt, unit, metricKey)}`
 }
 
 export function formatParamDisplay(value: number, unit?: string, dimension?: string): string {
   if (dimension === 'rate' || unit === '%') return `${(value * 100).toFixed(1)}%`
   if (dimension === 'currency' || unit === '元') return `¥${value.toLocaleString('zh-CN', { maximumFractionDigits: 0 })}`
+  if (dimension === 'throughput') {
+    return `${value.toLocaleString('zh-CN', { maximumFractionDigits: 2 })} ${unit || '单位/小时'}`
+  }
   return `${value.toLocaleString('zh-CN', { maximumFractionDigits: 2 })}${unit ? ` ${unit}` : ''}`
+}
+
+export function formatLeverValue(
+  key: string,
+  value: number,
+  meta?: { label?: string; unit?: string },
+): string {
+  const unit = (meta?.unit ?? '').trim()
+  const kl = key.toLowerCase()
+  if (unit === '%' || unit === '比例' || kl.endsWith('_rate') || kl.endsWith('_pct')) {
+    const pct = isAlreadyPercentScaled(value, key) ? value : value * 100
+    return `${pct.toFixed(1)}%`
+  }
+  if (unit === '元' || kl.endsWith('_cny') || kl.includes('budget') || kl.includes('investment') || kl.includes('cost')) {
+    return `¥${value.toLocaleString('zh-CN', { maximumFractionDigits: 0 })}`
+  }
+  const numStr = Number.isInteger(value)
+    ? value.toLocaleString('zh-CN')
+    : value.toLocaleString('zh-CN', { maximumFractionDigits: 2 })
+  return unit ? `${numStr} ${unit}` : numStr
 }
 
 export function formatTtlCountdown(validUntil?: string): { text: string; expired: boolean } {

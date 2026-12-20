@@ -63,6 +63,7 @@ class TurnContext(BaseModel):
     turn_id: str
     conversation_id: str = ""
     question: str = ""
+    root_question: str = ""
     answer_excerpt: str = ""
     query_count: int = 0
     datasources: list[str] = Field(default_factory=list)

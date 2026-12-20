@@ -61,6 +61,34 @@ def _extract_tables_from_sql(sql: str) -> list[str]:
     return out
 
 
+def _is_followup_or_correction(question: str) -> bool:
+    """判断问数提问是否属于短促追问或纠偏指令（不含完整业务主语）。"""
+    clean = str(question or "").strip()
+    if not clean:
+        return True
+    meta_phrases = (
+        "在这里查询",
+        "你应该在",
+        "查这个",
+        "用这个表",
+        "重查",
+        "再查",
+        "重新查",
+        "不对",
+        "错了",
+        "看错了",
+        "继续",
+        "展开",
+        "详细",
+        "看看这个",
+    )
+    if any(p in clean for p in meta_phrases):
+        return True
+    if len(clean) <= 8 and any(tok in clean for tok in ("这", "那", "上面", "刚才", "它", "重来")):
+        return True
+    return False
+
+
 async def describe_turn_context(
     db: AsyncSession,
     turn_id: str,
@@ -72,7 +100,7 @@ async def describe_turn_context(
     from app.chat.turn_attribution import collect_turn_query_evidence, resolve_candidate_metric_for_turn
     from app.data.entities import list_entities
     from app.data.semantic_metrics import list_metrics
-    from app.db.models import ConversationTurn, DataSource
+    from app.db.models import Conversation, ConversationTurn, DataSource
 
     clean_tid = str(turn_id or "").strip()
     if not clean_tid:
@@ -127,13 +155,15 @@ async def describe_turn_context(
                                 "column": cname,
                                 "latest": st["latest"],
                                 "mean": st["mean"],
+                                "min": st["min"],
+                                "max": st["max"],
                                 "sum": st["sum"],
                                 "count": st["count"],
                                 "cv": st["cv"],
                             }
                         )
         sample_rows: list[dict[str, Any]] = []
-        for r in rows[:3]:
+        for r in rows[:12]:
             if isinstance(r, (list, tuple)):
                 sample_rows.append({cols[i] if i < len(cols) else f"c{i}": r[i] for i in range(min(len(cols), 8))})
             elif isinstance(r, Mapping):
@@ -256,13 +286,46 @@ async def describe_turn_context(
     matched_metrics.sort(key=lambda m: (0 if m.get("actionable", True) else 1))
     actionable_matched = [m for m in matched_metrics if m.get("actionable", True)]
     raw_answer = str(getattr(turn_row, "answer", "") or "").strip()
-    answer_excerpt = re.sub(r"\s+", " ", raw_answer)[:420]
+    answer_excerpt = re.sub(r"\s+", " ", raw_answer)[:600]
     question_text = str(getattr(turn_row, "question", "") or "").strip()
+
+    # 若当前轮是短追问或纠偏指令，回溯同会话中最近一个含完整业务意图的提问或会话标题作为 root_question
+    root_question = question_text
+    if _is_followup_or_correction(question_text):
+        try:
+            prev_turns = list(
+                (
+                    await db.execute(
+                        select(ConversationTurn.question)
+                        .where(ConversationTurn.conversation_id == turn_row.conversation_id)
+                        .order_by(ConversationTurn.created_at.desc())
+                        .limit(10)
+                    )
+                ).scalars()
+            )
+            found_prev = next(
+                (
+                    str(pq).strip()
+                    for pq in prev_turns
+                    if str(pq or "").strip() and not _is_followup_or_correction(str(pq))
+                ),
+                "",
+            )
+            if found_prev:
+                root_question = found_prev
+            else:
+                conv_row = await db.get(Conversation, turn_row.conversation_id)
+                conv_title = str(getattr(conv_row, "title", "") or "").strip()
+                if conv_title and conv_title not in ("新对话", "Untitled", "New Chat"):
+                    root_question = conv_title
+        except Exception:  # noqa: BLE001
+            pass
 
     return TurnContext(
         turn_id=turn_row.id,
         conversation_id=turn_row.conversation_id,
         question=question_text,
+        root_question=root_question,
         answer_excerpt=answer_excerpt,
         query_count=len(ev_cat),
         datasources=datasources_used,
@@ -276,6 +339,6 @@ async def describe_turn_context(
             "table": tables_used[0] if tables_used else "",
             "metric_keys": [m["key"] for m in actionable_matched[:2]],
             "entity_keys": suggested_entities[:2],
-            "problem_hint": question_text,
+            "problem_hint": root_question or question_text,
         },
     )

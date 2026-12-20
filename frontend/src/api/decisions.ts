@@ -11,6 +11,8 @@ import { del, get, post, put } from './http'
 import type { PlatformJob } from './jobs'
 
 export type IntakeIntent = 'not_decision' | 'open_goal' | 'tradeoff'
+export type ProblemShape = 'compare_options' | 'combinatorial' | 'diagnostic' | 'realtime_control'
+export type RankingMode = 'weighted' | 'lexicographic'
 export type DecisionStatus = 'RECOMMENDED' | 'NEEDS_INPUT' | 'REFUSED'
 export type AutonomyLevel = 'L1' | 'L2' | 'L3' | 'L4'
 export type ApprovalStatus = 'not_submitted' | 'pending' | 'approved' | 'rejected'
@@ -42,8 +44,11 @@ export interface OptionDef {
   summary: string
   is_baseline?: boolean
   levers: Record<string, number>
+  lever_meta?: Record<string, { label?: string; unit?: string }>
   formulas?: Record<string, string>
   trade_offs?: string[]
+  pros?: string[]
+  cons?: string[]
 }
 
 export interface FactDef {
@@ -146,6 +151,7 @@ export interface DecisionModelSummary {
 export interface DecisionTurnContext {
   turn_id: string
   question: string
+  root_question?: string
   answer_excerpt?: string
   query_count?: number
   tables?: string[]
@@ -155,6 +161,8 @@ export interface DecisionTurnContext {
 
 export interface IntakeResult {
   intent: IntakeIntent
+  problem_shape?: ProblemShape
+  solver_available?: boolean
   matched_model_id: string | null
   refined_problem: string
   reason: string
@@ -204,6 +212,28 @@ export interface WorksheetParameter {
   note?: string
 }
 
+export interface WorksheetObjective {
+  key: string
+  label: string
+  unit?: string
+  direction: 'maximize' | 'minimize'
+  weight: number
+}
+
+export interface OptionFeasibility {
+  feasible: boolean
+  violations: string[]
+}
+
+export interface PlausibilityFinding {
+  rule_pack: string
+  code: string
+  severity: 'info' | 'warning' | 'error'
+  option_id?: string | null
+  metric_key?: string | null
+  message: string
+}
+
 export interface Worksheet {
   worksheet_id: string
   problem: string
@@ -211,12 +241,20 @@ export interface Worksheet {
   turn_summary?: {
     turn_id?: string
     question?: string
+    root_question?: string
     query_count?: number
     tables?: string[]
   } | null
   parameters: WorksheetParameter[]
+  unused_measured_parameters?: WorksheetParameter[]
   options: OptionDef[]
   formulas: Record<string, string>
+  objectives?: WorksheetObjective[]
+  hard_constraints?: string[]
+  part_of?: Record<string, string[]>
+  ranking_mode?: RankingMode
+  problem_shape?: 'compare_options' | 'combinatorial'
+  degraded_from_combinatorial?: boolean
   outcome_key: string
   ui_metrics: UiMetricSpec[]
   notes: string[]
@@ -250,6 +288,7 @@ export interface BreakEven {
   vs_option_id: string
   threshold: number
   direction: 'above' | 'below'
+  kind?: 'vs_baseline' | 'rank_flip'
   summary: string
 }
 
@@ -267,12 +306,22 @@ export interface ExploreResult {
   outcome_key: string
   outcome_label: string
   outcome_unit: string
+  outcome_direction?: 'maximize' | 'minimize'
+  objectives?: WorksheetObjective[]
+  ranking_mode?: RankingMode
   per_option: Record<string, Record<string, number>>
+  feasibility?: Record<string, OptionFeasibility>
+  scores?: Record<string, number | null>
+  pareto_option_ids?: string[]
   best_option_id: string | null
   baseline_option_id: string | null
+  no_feasible_option?: boolean
+  no_feasible_improvement?: boolean
   tornado: TornadoBar[]
   break_even: BreakEven[]
   decisive_assumptions: DecisiveAssumption[]
+  plausibility_findings?: PlausibilityFinding[]
+  unused_measured_keys?: string[]
   economic_warnings: string[]
 }
 
@@ -484,8 +533,12 @@ export const decisions = {
       turnId ? `/decisions/context?turn_id=${encodeURIComponent(turnId)}` : '/decisions/context',
     ),
 
-  createWorksheet: (body: { problem?: string; turn_id?: string | null; use_llm?: boolean }) =>
-    post<WorksheetPayload>('/decisions/worksheets', body),
+  createWorksheet: (body: {
+    problem?: string
+    turn_id?: string | null
+    use_llm?: boolean
+    degraded_from_combinatorial?: boolean
+  }) => post<WorksheetPayload>('/decisions/worksheets', body),
 
   listWorksheets: (limit = 30) =>
     get<{ worksheets: Worksheet[]; count: number }>(`/decisions/worksheets?limit=${limit}`),
@@ -500,13 +553,27 @@ export const decisions = {
       parameters?: WorksheetParameter[]
       options?: OptionDef[]
       formulas?: Record<string, string>
+      objectives?: WorksheetObjective[]
+      hard_constraints?: string[]
+      ranking_mode?: RankingMode
       outcome_key?: string
       ui_metrics?: UiMetricSpec[]
     },
   ) => put<WorksheetPayload>(`/decisions/worksheets/${encodeURIComponent(worksheetId)}`, body),
 
-  evaluateWorksheet: (worksheetId: string, overrides: Record<string, number>) =>
-    post<ExploreResult>(`/decisions/worksheets/${encodeURIComponent(worksheetId)}/evaluate`, { overrides }),
+  evaluateWorksheet: (
+    worksheetId: string,
+    overrides: Record<string, number>,
+    opts?: {
+      ranking_mode?: RankingMode
+      objective_weights?: Record<string, number>
+      objective_directions?: Record<string, 'maximize' | 'minimize'>
+    },
+  ) =>
+    post<ExploreResult>(`/decisions/worksheets/${encodeURIComponent(worksheetId)}/evaluate`, {
+      overrides,
+      ...(opts ?? {}),
+    }),
 
   promoteWorksheet: (
     worksheetId: string,

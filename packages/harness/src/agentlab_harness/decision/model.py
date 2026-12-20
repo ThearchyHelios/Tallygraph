@@ -9,10 +9,13 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from agentlab_harness.decision.schema import AutonomyLevel, DecisionStatus, ObjectiveSpec, utc_iso
 from agentlab_harness.decision.semantics import DimensionKind, infer_dimension
+
+RankingMode = Literal["weighted", "lexicographic"]
+ProblemShape = Literal["compare_options", "combinatorial", "diagnostic", "realtime_control"]
 
 
 class FactDef(BaseModel):
@@ -53,14 +56,17 @@ class PolicyDef(BaseModel):
 
 
 class OptionDef(BaseModel):
-    """候选行动方案定义（含杠杆参数与显式权衡说明）。"""
+    """候选行动方案定义（含杠杆参数、杠杆元信息与优势/代价权衡说明）。"""
 
     option_id: str
     summary: str
     is_baseline: bool = False
     levers: dict[str, float] = Field(default_factory=dict)
+    lever_meta: dict[str, dict[str, str]] = Field(default_factory=dict)
     formulas: dict[str, str] = Field(default_factory=dict)
     trade_offs: list[str] = Field(default_factory=list)
+    pros: list[str] = Field(default_factory=list)
+    cons: list[str] = Field(default_factory=list)
 
 
 class SimulationDistribution(BaseModel):
@@ -207,16 +213,51 @@ class Parameter(BaseModel):
         return infer_dimension(unit=self.unit, key=self.key, label=self.label)
 
 
+class WorksheetObjective(BaseModel):
+    """假设推演工作表中的显式优化目标（支持越大越好 / 越小越好及多目标权重）。"""
+
+    key: str
+    label: str
+    unit: str = ""
+    direction: Literal["maximize", "minimize"] = "maximize"
+    weight: float = Field(default=1.0, ge=0.0)
+
+
+class OptionFeasibility(BaseModel):
+    """单个候选方案在硬约束下的可行性校验结果。"""
+
+    feasible: bool = True
+    violations: list[str] = Field(default_factory=list)
+
+
+class PlausibilityFinding(BaseModel):
+    """按量纲与领域挂载的合理性审查告警条目。"""
+
+    rule_pack: str
+    code: str
+    severity: Literal["info", "warning", "error"] = "warning"
+    option_id: str | None = None
+    metric_key: str | None = None
+    message: str
+
+
 class Worksheet(BaseModel):
-    """路径 A：开放式目标或无受管模型问题对应的轻量假设推演工作表。"""
+    """路径 A：开放式目标或无受管模型问题对应的通用假设推演工作表（先定目标与约束，不限商业场景）。"""
 
     worksheet_id: str
     problem: str
     turn_id: str | None = None
     turn_summary: dict[str, Any] | None = None
     parameters: list[Parameter] = Field(default_factory=list)
-    options: list[OptionDef] = Field(default_factory=list)  # 2~3 个方案，必须含「维持现状」基线
+    unused_measured_parameters: list[Parameter] = Field(default_factory=list)
+    options: list[OptionDef] = Field(default_factory=list)  # 2~4 个方案，必须含「维持现状」基线
     formulas: dict[str, str] = Field(default_factory=dict)  # 经 AST 与量纲校验
+    objectives: list[WorksheetObjective] = Field(default_factory=list)
+    hard_constraints: list[str] = Field(default_factory=list)
+    part_of: dict[str, list[str]] = Field(default_factory=dict)
+    ranking_mode: RankingMode = "weighted"
+    problem_shape: Literal["compare_options", "combinatorial"] = "compare_options"
+    degraded_from_combinatorial: bool = False
     outcome_key: str = "net_value_cny"
     ui_metrics: list[UiMetricSpec] = Field(default_factory=list)
     notes: list[str] = Field(default_factory=list)
@@ -226,9 +267,34 @@ class Worksheet(BaseModel):
     created_at: str = Field(default_factory=utc_iso)
     updated_at: str = Field(default_factory=utc_iso)
 
+    @model_validator(mode="after")
+    def _ensure_objectives_compat(self) -> "Worksheet":
+        """零迁移兼容旧工作表：若未存 `objectives`，自动由 `outcome_key` 与 `ui_metrics` 补齐。"""
+        if not self.objectives:
+            eff_key = self.outcome_key
+            if self.formulas and eff_key not in self.formulas:
+                eff_key = next(iter(self.formulas.keys()))
+            meta = next((m for m in self.ui_metrics if m.key == eff_key), None)
+            if eff_key:
+                self.objectives = [
+                    WorksheetObjective(
+                        key=eff_key,
+                        label=meta.label if meta else eff_key,
+                        unit=meta.unit if meta else "",
+                        direction=meta.direction if meta else "maximize",
+                        weight=1.0,
+                    )
+                ]
+        if self.objectives:
+            # 保留 outcome_key 一版本兼容：始终与主目标一致
+            primary = max(self.objectives, key=lambda o: o.weight)
+            if not self.outcome_key or self.outcome_key not in {o.key for o in self.objectives}:
+                self.outcome_key = primary.key
+        return self
+
 
 class TornadoBar(BaseModel):
-    """单因素敏感性（龙卷风图）条目：某个参数在其区间上下界变动时对最优结果的影响幅度。"""
+    """单因素敏感性（龙卷风图）条目：某个参数在其区间上下界变动时对主目标的影响幅度。"""
 
     param_key: str
     param_label: str
@@ -245,7 +311,7 @@ class TornadoBar(BaseModel):
 
 
 class BreakEven(BaseModel):
-    """盈亏平衡/排序翻转临界点说明。"""
+    """盈亏平衡或方案间排序翻转临界点说明。"""
 
     param_key: str
     param_label: str
@@ -254,6 +320,7 @@ class BreakEven(BaseModel):
     vs_option_id: str
     threshold: float
     direction: Literal["above", "below"] = "above"
+    kind: Literal["vs_baseline", "rank_flip"] = "vs_baseline"
     summary: str = ""
 
 
@@ -264,12 +331,22 @@ class ExploreResult(BaseModel):
     outcome_key: str
     outcome_label: str = ""
     outcome_unit: str = ""
+    outcome_direction: Literal["maximize", "minimize"] = "maximize"
+    objectives: list[WorksheetObjective] = Field(default_factory=list)
+    ranking_mode: RankingMode = "weighted"
     per_option: dict[str, dict[str, float]] = Field(default_factory=dict)
+    feasibility: dict[str, OptionFeasibility] = Field(default_factory=dict)
+    scores: dict[str, float | None] = Field(default_factory=dict)
+    pareto_option_ids: list[str] = Field(default_factory=list)
     best_option_id: str | None = None
     baseline_option_id: str | None = None
+    no_feasible_option: bool = False
+    no_feasible_improvement: bool = False
     tornado: list[TornadoBar] = Field(default_factory=list)
     break_even: list[BreakEven] = Field(default_factory=list)
     decisive_assumptions: list[dict[str, Any]] = Field(default_factory=list)
+    plausibility_findings: list[PlausibilityFinding] = Field(default_factory=list)
+    unused_measured_keys: list[str] = Field(default_factory=list)
     economic_warnings: list[str] = Field(default_factory=list)
 
 
@@ -280,11 +357,16 @@ __all__ = [
     "ExploreResult",
     "FactDef",
     "OptionDef",
+    "OptionFeasibility",
     "Parameter",
+    "PlausibilityFinding",
     "PolicyDef",
+    "ProblemShape",
+    "RankingMode",
     "SimulationDistribution",
     "SimulationSpec",
     "TornadoBar",
     "UiMetricSpec",
     "Worksheet",
+    "WorksheetObjective",
 ]
