@@ -170,3 +170,46 @@ async def test_b2_and_b3_platform_context_tables_and_custom_binding_roundtrip() 
         saved_m = created.get("model") or created
         assert saved_m["facts"][0]["binding"] == "metric://sample_rev"
         await sdk.decisions.delete_model("wave-b2-bound-model")
+
+
+@pytest.mark.asyncio
+async def test_b3_platform_list_tables_and_sample_table_with_real_sqlite(tmp_path) -> None:
+    """B3 回归保护：DataSource 无 enabled 列时，list_tables 与 sample_table 必须正常返回物理表和行样本。"""
+    import sqlite3
+    from app.db.base import SessionLocal, init_db
+    from app.db.models import DataSource
+    from app.decision.adapters import PlatformCatalogPort, PlatformFactSource
+
+    await init_db()
+    db_file = tmp_path / "jobs_fixture.db"
+    conn = sqlite3.connect(db_file)
+    conn.execute("CREATE TABLE work_orders (job_id TEXT, duration_hours REAL, due_hours REAL, family TEXT)")
+    conn.execute("INSERT INTO work_orders VALUES ('WO-1', 6.0, 12.0, 'A'), ('WO-2', 4.5, 10.0, 'B')")
+    conn.commit()
+    conn.close()
+
+    ds_name = "wave_b3_sqlite_jobs"
+    async with SessionLocal() as db:
+        from sqlalchemy import delete
+
+        await db.execute(delete(DataSource).where(DataSource.name == ds_name))
+        db.add(
+            DataSource(
+                name=ds_name,
+                kind="sqlite",
+                database=str(db_file),
+                readonly=True,
+                schema_cache={"tables": [{"name": "work_orders", "columns": ["job_id", "duration_hours", "due_hours", "family"]}]},
+            )
+        )
+        await db.commit()
+
+    tables = await PlatformCatalogPort().list_tables()
+    assert any(t["datasource"] == ds_name and t["table"] == "work_orders" for t in tables)
+
+    sample = await PlatformFactSource().sample_table(ds_name, "work_orders", limit=10)
+    assert sample is not None
+    assert sample.sampled_rows == 2
+    assert len(sample.rows) == 2
+    assert sample.rows[0]["job_id"] == "WO-1"
+

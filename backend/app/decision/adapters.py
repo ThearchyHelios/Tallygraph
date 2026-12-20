@@ -576,7 +576,7 @@ class PlatformFactSource:
             ds = (
                 await db.execute(select(DataSource).where((DataSource.name == datasource) | (DataSource.id == datasource)))
             ).scalar_one_or_none()
-            if ds is None or not ds.enabled or (allowed_sids is not None and ds.id not in allowed_sids):
+            if ds is None or (allowed_sids is not None and ds.id not in allowed_sids):
                 return None
             if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", table):
                 return None
@@ -678,7 +678,7 @@ class PlatformCatalogPort:
         """列出当前主体有权读取的数据源及其目录物理表（供表格型输入导入使用）。"""
         from app.api import deps
         from app.data import catalog as data_catalog
-        from app.data.engine import introspect_schema
+        from app.data.introspect import introspect
         from app.data.semantic_metrics import authorized_metric_source_ids
         from app.db.base import SessionLocal
         from app.db.models import DataSource
@@ -687,7 +687,7 @@ class PlatformCatalogPort:
         restricted = deps.restricted()
         async with SessionLocal() as db:
             allowed_sids = await authorized_metric_source_ids(db, eff_principal) if restricted else None
-            ds_rows = list((await db.execute(select(DataSource).where(DataSource.enabled.is_(True)))).scalars())
+            ds_rows = list((await db.execute(select(DataSource))).scalars())
             tables: list[dict[str, str]] = []
             seen: set[tuple[str, str]] = set()
             for ds in ds_rows:
@@ -702,20 +702,29 @@ class PlatformCatalogPort:
                     if not clean_t or (ds.name, clean_t) in seen:
                         continue
                     seen.add((ds.name, clean_t))
-                    notes = getattr(entry, "notes", None) or {}
+                    notes = (entry.get("notes") if isinstance(entry, Mapping) else getattr(entry, "notes", None)) or {}
                     title_item = notes.get("summary") if isinstance(notes, Mapping) else None
                     label = str((title_item.get("value") if isinstance(title_item, Mapping) else "") or clean_t).strip()[:40]
                     tables.append({"datasource": ds.name, "table": clean_t, "label": label or clean_t})
                 if not cat_map:
-                    try:
-                        schema = await introspect_schema(ds)
-                        for tbl in (schema.tables or [])[:40]:
-                            tname = str(getattr(tbl, "name", "") or "").strip()
+                    cached_tables = (ds.schema_cache or {}).get("tables") if isinstance(ds.schema_cache, Mapping) else None
+                    if isinstance(cached_tables, list) and cached_tables:
+                        for tbl in cached_tables[:40]:
+                            tname = str((tbl.get("name") if isinstance(tbl, Mapping) else getattr(tbl, "name", "")) or "").strip()
                             if tname and (ds.name, tname) not in seen:
                                 seen.add((ds.name, tname))
                                 tables.append({"datasource": ds.name, "table": tname, "label": tname})
-                    except Exception:  # noqa: BLE001
-                        pass
+                    else:
+                        try:
+                            schema = await introspect(ds)
+                            raw_tbls = schema.get("tables") if isinstance(schema, Mapping) else getattr(schema, "tables", None)
+                            for tbl in (raw_tbls or [])[:40]:
+                                tname = str((tbl.get("name") if isinstance(tbl, Mapping) else getattr(tbl, "name", "")) or "").strip()
+                                if tname and (ds.name, tname) not in seen:
+                                    seen.add((ds.name, tname))
+                                    tables.append({"datasource": ds.name, "table": tname, "label": tname})
+                        except Exception:  # noqa: BLE001
+                            pass
             return tables
 
     async def list_entities(self, *, principal: Any = None) -> list[EntityInfo]:
