@@ -13,9 +13,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import {
   ArrowRight,
+  BarChart3,
   BookOpen,
   Compass,
   FlaskConical,
+  Inbox,
   Layers,
   Scale,
   Sparkles,
@@ -361,6 +363,26 @@ export function DecisionsHome() {
 
       <div className="min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto max-w-5xl space-y-5 p-4">
+          {/* 顶部三视角快捷切换（管理概览 / 探索推演 / 我的待办） */}
+          <nav
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-panel px-3 py-2"
+            aria-label="决策视角切换"
+            data-decision-role-switcher=""
+          >
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Link to="/decisions/overview" className="btn btn-xs btn-ghost" data-role-pill="overview">
+                <BarChart3 size={12} aria-hidden /> 管理概览
+              </Link>
+              <Link to="/decisions" className="btn btn-xs btn-primary" data-role-pill="explore">
+                <Compass size={12} aria-hidden /> 探索推演
+              </Link>
+              <Link to="/apps?tab=inbox" className="btn btn-xs btn-ghost" data-role-pill="inbox">
+                <Inbox size={12} aria-hidden /> 我的待办
+              </Link>
+            </div>
+            <span className="text-2xs text-faint">视图切换 · 共用同一套账号权限与数据隔离</span>
+          </nav>
+
           {/* 1. 统一入口输入栏 */}
           <section className="rounded-lg border bg-panel p-4 space-y-3" data-decision-intake-card="">
             <div className="flex flex-wrap items-center justify-between gap-2">

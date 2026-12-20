@@ -14,6 +14,7 @@ import hashlib
 import json
 import re
 from collections.abc import Callable
+from datetime import datetime, timezone
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query
@@ -271,6 +272,163 @@ def build_router(
             "entities": entities,
             "turn_context": turn_ctx,
             "experimental_enabled": _is_exp(),
+        }
+
+    @router.get("/decisions/summary")
+    async def api_decision_summary() -> dict[str, Any]:
+        """管理概览聚合视图（严格遵循当前主体拥有者隔离，仅做视图聚合不新增 RBAC 角色）。"""
+        ports = ports_factory()
+        owner, is_restr, _ = _owner_from_principal(ports.current_principal())
+        eff_owner = owner if is_restr else None
+
+        records = await ports.repository.list_records(owner_key=eff_owner, limit=500)
+        worksheets = await ports.repository.list_worksheets(owner_key=eff_owner, limit=80)
+
+        # 建立模型标题索引（内置 + 自定义）
+        model_titles: dict[str, str] = {m.model_id: m.title for m in list_builtin_models()}
+        try:
+            for raw_m in await ports.repository.list_models():
+                mid = str(raw_m.get("model_id") or "")
+                if mid and raw_m.get("title"):
+                    model_titles[mid] = str(raw_m["title"])
+        except Exception:  # noqa: BLE001
+            pass
+
+        now_month = datetime.now(timezone.utc).strftime("%Y-%m")
+        pending_approvals: list[dict[str, Any]] = []
+        drifted_decisions: list[dict[str, Any]] = []
+        executed_this_month_count = 0
+        per_model: dict[str, dict[str, Any]] = {}
+
+        for rec in records:
+            did = str(rec.get("decision_id") or "")
+            base_mid = (
+                str(rec.get("model_id") or "").split("@", 1)[0]
+                or str(rec.get("method_id") or "").split("@", 1)[0]
+                or "unknown"
+            )
+            bucket = per_model.setdefault(
+                base_mid,
+                {
+                    "model_id": base_mid,
+                    "title": model_titles.get(base_mid, base_mid),
+                    "total_decisions": 0,
+                    "executed_count": 0,
+                    "override_count": 0,
+                    "outcome_count": 0,
+                    "drifted_count": 0,
+                },
+            )
+            bucket["total_decisions"] += 1
+
+            approval_status = str(rec.get("approval_status") or "not_submitted")
+            exec_state = str(rec.get("execution_state") or "")
+            updated_at = str(rec.get("updated_at") or rec.get("created_at") or "")
+            created_at = str(rec.get("created_at") or updated_at)
+
+            if approval_status == "pending":
+                pending_approvals.append(
+                    {
+                        "decision_id": did,
+                        "trigger_event": str(rec.get("trigger_event") or base_mid),
+                        "model_id": base_mid,
+                        "model_title": bucket["title"],
+                        "chosen_option_id": rec.get("chosen_option_id") or rec.get("recommended_option_id"),
+                        "recommended_option_id": rec.get("recommended_option_id"),
+                        "autonomy_level": str(rec.get("autonomy_level") or "L2"),
+                        "approval_task_id": rec.get("approval_task_id"),
+                        "created_at": created_at,
+                        "updated_at": updated_at,
+                    }
+                )
+
+            is_executed = exec_state in ("approved_and_executed", "approved_and_recorded", "auto_executed_l3") or approval_status == "approved"
+            if is_executed:
+                bucket["executed_count"] += 1
+                exec_ts = str(
+                    (rec.get("execution") or {}).get("executed_at")
+                    or rec.get("approval_resolved_at")
+                    or updated_at
+                )
+                if exec_ts.startswith(now_month):
+                    executed_this_month_count += 1
+
+            # 改选率双源统计（与 calibration.py 一致）
+            exec_obj = rec.get("execution") or {}
+            rec_opt = rec.get("recommended_option_id") or (rec.get("output") or {}).get("recommended_option_id")
+            chosen_opt = exec_obj.get("chosen_option_id") or rec.get("chosen_option_id")
+            was_override = bool(
+                exec_obj.get("override_reason_code")
+                or rec.get("override_reason_code")
+                or (chosen_opt and rec_opt and str(chosen_opt) != str(rec_opt))
+            )
+            if was_override and (is_executed or approval_status in ("pending", "approved")):
+                bucket["override_count"] += 1
+
+            drift = rec.get("drift_report") or (rec.get("outcome") or {}).get("drift_report")
+            if isinstance(drift, dict):
+                bucket["outcome_count"] += 1
+                if drift.get("drifted"):
+                    bucket["drifted_count"] += 1
+                    drifted_decisions.append(
+                        {
+                            "decision_id": did,
+                            "trigger_event": str(rec.get("trigger_event") or base_mid),
+                            "model_id": base_mid,
+                            "model_title": bucket["title"],
+                            "max_abs_relative_drift": float(drift.get("max_abs_relative_drift") or 0.0),
+                            "updated_at": updated_at,
+                        }
+                    )
+
+        high_risk_assumptions: list[dict[str, Any]] = []
+        for raw_ws in worksheets[:15]:
+            if raw_ws.get("build_status") == "failed" or raw_ws.get("template_mode"):
+                continue
+            try:
+                ws_obj = Worksheet.model_validate(raw_ws)
+                ev = evaluate_worksheet(ws_obj)
+                for item in ev.decisive_assumptions:
+                    if item.flips_winner or item.evidence_grade == "statistical_correlation":
+                        high_risk_assumptions.append(
+                            {
+                                "worksheet_id": ws_obj.worksheet_id,
+                                "problem": ws_obj.problem[:120],
+                                "param_key": item.param_key,
+                                "param_label": item.param_label,
+                                "evidence_grade": item.evidence_grade,
+                                "flips_winner": bool(item.flips_winner),
+                                "correlation_warning": item.correlation_warning,
+                                "note": item.note,
+                            }
+                        )
+            except Exception:  # noqa: BLE001
+                continue
+
+        model_override_rates: list[dict[str, Any]] = []
+        for b in per_model.values():
+            denom = max(1, b["executed_count"] or b["total_decisions"])
+            b["override_rate"] = round(b["override_count"] / denom, 4) if b["total_decisions"] > 0 else 0.0
+            model_override_rates.append(b)
+        model_override_rates.sort(
+            key=lambda x: (x["override_count"], x["drifted_count"], x["total_decisions"]),
+            reverse=True,
+        )
+        drifted_decisions.sort(key=lambda x: x["max_abs_relative_drift"], reverse=True)
+
+        return {
+            "generated_at": utc_iso(),
+            "month": now_month,
+            "total_decisions": len(records),
+            "total_worksheets": len(worksheets),
+            "pending_approvals_count": len(pending_approvals),
+            "pending_approvals": pending_approvals[:8],
+            "executed_this_month_count": executed_this_month_count,
+            "drifted_count": len(drifted_decisions),
+            "drifted_decisions": drifted_decisions[:8],
+            "high_risk_assumptions_count": len(high_risk_assumptions),
+            "high_risk_assumptions": high_risk_assumptions[:8],
+            "model_override_rates": model_override_rates[:12],
         }
 
     # 2. 路径 A：假设推演工作表

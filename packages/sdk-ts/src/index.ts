@@ -720,6 +720,65 @@ export interface DecisionMethodDescriptor {
   ui_schema: Record<string, unknown>
 }
 
+export interface DecisionSummaryPendingItem {
+  decision_id: string
+  trigger_event: string
+  model_id: string
+  model_title: string
+  chosen_option_id?: string | null
+  recommended_option_id?: string | null
+  autonomy_level: AutonomyLevel
+  approval_task_id?: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface DecisionSummaryDriftedItem {
+  decision_id: string
+  trigger_event: string
+  model_id: string
+  model_title: string
+  max_abs_relative_drift: number
+  updated_at: string
+}
+
+export interface DecisionSummaryRiskAssumption {
+  worksheet_id: string
+  problem: string
+  param_key: string
+  param_label: string
+  evidence_grade?: CausalGrade
+  flips_winner: boolean
+  correlation_warning?: string | null
+  note?: string
+}
+
+export interface DecisionSummaryModelOverride {
+  model_id: string
+  title: string
+  total_decisions: number
+  executed_count: number
+  override_count: number
+  override_rate: number
+  outcome_count: number
+  drifted_count: number
+}
+
+export interface DecisionSummaryReport {
+  generated_at: string
+  month: string
+  total_decisions: number
+  total_worksheets: number
+  pending_approvals_count: number
+  pending_approvals: DecisionSummaryPendingItem[]
+  executed_this_month_count: number
+  drifted_count: number
+  drifted_decisions: DecisionSummaryDriftedItem[]
+  high_risk_assumptions_count: number
+  high_risk_assumptions: DecisionSummaryRiskAssumption[]
+  model_override_rates: DecisionSummaryModelOverride[]
+}
+
 export interface DecisionPolicyVersion {
   policy_version: string
   method_id: string
@@ -1596,6 +1655,7 @@ export function createHarnessClient(options: HarnessClientOptions = {}) {
         requestJson<DecisionContextResponse>(
           turnId ? `/api/decisions/context?turn_id=${encodeURIComponent(turnId)}` : '/api/decisions/context',
         ),
+      summary: () => requestJson<DecisionSummaryReport>('/api/decisions/summary'),
       worksheets: {
         create: (
           body: {

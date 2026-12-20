@@ -83,7 +83,7 @@ Built for manufacturing, supply chain, service operations, and commercial decisi
 - **Consistent Sensitivity & Rank-Flip Thresholds**: Direction-aware tornado sensitivity (`TornadoBar`), winner-vs-runner-up rank-flip thresholds (`kind="rank_flip"`), and baseline break-evens (`kind="vs_baseline"`) share the exact same feasibility and ranking engine.
 - **Honest Build Failure & Template Mode Isolation**: When a configured LLM times out, errors, or fails AST/dimensional validation after targeted repair retry, the kernel **never silently substitutes a placeholder template**; it persists `build_status="failed"` with `build_failure` (stage, readable reason, elapsed time, draft excerpt) and preserves `source_problem` for same-ID retry via `POST /api/decisions/worksheets/{id}/rebuild`. Offline templates (`template_mode=true`) are returned only when `use_llm=False` or no external LLM is configured, never display a winner badge, and cannot be promoted directly.
 - **Background Modeling & Normalized Units**: Both worksheet creation and rebuild support `?background=true` via `/api/jobs` (`kind="decision_worksheet_build"`) with live progress surviving page navigation; English units (`days`, `hours`, `cny`, `ratio`, `pcs`, etc.) are normalized consistently, and rank-flip thresholds state both sides of the boundary plus a near-boundary sensitivity warning.
-- **No Monte Carlo selector, no approval workflow, no external write-back**; builders can promote a ready non-template worksheet (carrying over objectives and hard constraints) via `POST /api/decisions/worksheets/{id}/promote` into a Path B `DecisionModel`.
+- **Opt-In Uncertainty Simulation & Causal Evidence Grades**: Path A worksheets default to fast deterministic exploration while allowing opt-in **uncertainty simulation** (`POST /api/decisions/worksheets/{id}/simulate`, chunked NumPy vectorized sampling, sync cap 20,000 trials, background job cap 200,000 trials, fixed-seed reproducible, explicit parameter independence disclaimer, reporting win/breach probabilities and P10/P50/P90 quantiles). Every parameter and lever carries an explicit `evidence_grade` (`deterministic_formula` / `validated_causal` / `statistical_correlation` / `unverified_assumption`) surfacing non-blocking pilot advisories whenever decisive assumptions rely solely on statistical correlation. Builders can promote a ready non-template worksheet (carrying over objectives, hard constraints, and causal grades) via `POST /api/decisions/worksheets/{id}/promote` into a Path B `DecisionModel`.
 
 ### 2.3 Extensible Plausibility Rule Packs (`decision.plausibility`)
 
@@ -96,13 +96,17 @@ Built for manufacturing, supply chain, service operations, and commercial decisi
 
 Domain packs can register custom checks via `register_plausibility_rule(name, fn, pack="...")` without modifying the kernel. The dimensional checker also supports `throughput` (`count / duration`) natively for production line rates.
 
-### 2.4 Path B: Governed Decision Engine and Closed-Loop Approval
+### 2.4 Path B: Governed Decision Engine, Guardrails, and Closed-Loop Execution
 
-Built on the unified [`DecisionModel`](../../packages/harness/src/agentlab_harness/decision/model.py) ([`governed.py`](../../packages/harness/src/agentlab_harness/decision/governed.py) and [`approval.py`](../../packages/harness/src/agentlab_harness/decision/approval.py)):
+Built on the unified [`DecisionModel`](../../packages/harness/src/agentlab_harness/decision/model.py) ([`governed.py`](../../packages/harness/src/agentlab_harness/decision/governed.py), [`approval.py`](../../packages/harness/src/agentlab_harness/decision/approval.py), [`execution.py`](../../packages/harness/src/agentlab_harness/decision/execution.py), and [`calibration.py`](../../packages/harness/src/agentlab_harness/decision/calibration.py)):
 
-- **7-Stage Decision Lifecycle**: Framing -> Fact grounding & freshness TTL -> Model eligibility -> Deterministic solving & declared simulation -> Economic audit, 6-item Pre-Flight check & SHA-256 sealing -> Inbox approval (Stage 6) -> Actual outcome recording & Decision Drift calculation (Stage 7);
-- **Model-Declared Monte Carlo**: Runs seeded stress simulation only when `DecisionModel.simulation.distributions` is declared (default 2,000 trials, max 20,000); executes 0 trials when undeclared;
-- **9 Built-In Models**: General scenario trade-off, multi-channel LP resource allocation, service capacity SLA, rush-order quote gate, slow-moving inventory disposal, supplier share allocation, promo pricing, venue event operations, and SaaS pricing retention.
+- **7-Stage Decision Lifecycle with Hard Governance Guardrails**: Framing -> Fact grounding & freshness TTL -> Model eligibility -> Deterministic solving & declared simulation -> Economic audit, L3 guardrail check, causal advisories, 6-item Pre-Flight check & SHA-256 sealing -> Inbox approval & Stage 6 write-back execution -> Stage 7 outcome recording, drift calibration & historical replay;
+- **Autonomy Ceiling & Separation of Duties (SoD)**: Models declare `max_autonomy` (all 10 built-in models default to `L2`), runtime caps over-privileged requests and enforces `l3_guardrails` (downgrading to `L2` on any unmet guardrail); approvals target `approver_groups` + `approval_policy` (`any` / `all`, falling back to admin group and never `"anyone"`), and self-approval is blocked with HTTP 403 (`decision_self_approval_forbidden`) whenever login is enabled;
+- **Model-Declared Monte Carlo**: Runs seeded stress simulation only when `DecisionModel.simulation.distributions` is declared (default 2,000 trials, sync cap 20,000, background job cap 200,000); executes 0 trials when undeclared;
+- **Stage 6 Double-Gate Write-Back & Reverse-Order Rollback**: Defaults to `execution_environment="ledger_only"` (audit-only `decision.record_only` receipt with no external side effects). Live external capability execution requires both `model.execution_environment == "live"` and server `AGENTLAB_DECISION_LIVE_WRITEBACK=1`, with TOCTOU checks, duplicate-execution blocking, and reverse-order compensation rollback;
+- **Stage 7 Calibration & Policy Replay**: Once a model accumulates `>= 5` outcome-recorded decisions, `GET /api/decision-models/{id}/performance` aggregates median metric drift and dual-source override rates, generating replayable calibration proposals that save as a draft version rather than mutating published models in place;
+- **10 Built-In Models & Combinatorial Solver**: In addition to 9 general/manufacturing/procurement/commercial models, includes `mfg-job-sequencing` backed by OR-Tools CP-SAT ([`solvers/sequencing.py`](../../packages/harness/src/agentlab_harness/decision/solvers/sequencing.py)) for multi-job multi-line sequence-dependent scheduling with optimality proof / `optimality_gap_pct` and Gantt visualization. Unregistered combinatorial shapes continue to return `solver_available=false` honestly;
+- **Executive Overview & Role View Switcher**: `GET /api/decisions/summary` and `/decisions/overview` provide role-focused view switching (`Executive Overview` / `Explore & Model` / `My Inbox`) strictly reusing existing owner isolation with no additional RBAC roles.
 
 ---
 
@@ -116,19 +120,26 @@ All routes are mounted via `build_router(ports_factory)` from [`api.py`](../../p
 | :--- | :--- | :--- |
 | Unified Intake | `POST /api/decisions/intake` | Classify intent and match published models |
 | Unified Intake | `GET /api/decisions/context` | List semantic metrics, entities, turn context, and experimental flag |
+| Executive Overview | `GET /api/decisions/summary` | Aggregate owner-scoped pending approvals, monthly executions, drift alerts, high-risk assumptions, and model override rates |
 | Path A Worksheet | `POST /api/decisions/worksheets` | Create hypothesis worksheet (supports `?background=true` via `/api/jobs`) |
 | Path A Worksheet | `POST /api/decisions/worksheets/{id}/rebuild` | Rebuild an existing worksheet under the same ID (supports `?background=true`) |
 | Path A Worksheet | `GET /api/decisions/worksheets` | List recent hypothesis worksheets (with `build_status` and `template_mode`) |
 | Path A Worksheet | `GET / PUT /api/decisions/worksheets/{id}` | Fetch or save worksheet parameters and formulas |
 | Path A Worksheet | `POST /api/decisions/worksheets/{id}/evaluate` | Live deterministic recompute (tornado + break-even) |
+| Path A Worksheet | `POST /api/decisions/worksheets/{id}/simulate` | Opt-in Monte Carlo simulation (sync cap 20k, background cap 200k; P10/P50/P90, win/breach probs) |
 | Path A Worksheet | `POST /api/decisions/worksheets/{id}/promote` | Promote a ready non-template worksheet into a governed model (422 for failed/template) |
 | Model Library | `GET / POST /api/decision-models` | List or create governed decision models |
 | Model Library | `GET / PUT / DELETE /api/decision-models/{id}` | Read, update, or delete custom governed models |
 | Model Library | `PUT /api/decision-models/{id}/publish` | Run golden regression checks and publish a version |
-| Path B Governed | `POST /api/decisions` | Run governed evaluation (supports `?background=true` via `/api/jobs`) |
+| Calibration & Replay | `GET /api/decision-models/{id}/performance` | Inspect model override rates, median drift, and calibration proposals (`>= 5` outcomes) |
+| Calibration & Replay | `POST /api/decision-models/{id}/replay` | Replay candidate policy/assumptions on historical snapshots |
+| Calibration & Replay | `POST /api/decision-models/{id}/calibration/accept` | Generate a draft model version from an accepted calibration proposal |
+| Path B Governed | `POST /api/decisions` | Run governed evaluation (supports `?background=true` via `/api/jobs`, background MC cap 200k) |
 | Path B Governed | `GET /api/decisions`, `GET /api/decisions/{id}` | List or inspect decision records and evidence trail |
-| Path B Approval | `POST /api/decisions/{id}/submit-approval` | Create inbox approval task (override reason required when deviating) |
-| Path B Approval | `POST /api/decisions/{id}/outcome` | Stage 7 actual metrics recording and Decision Drift report |
+| Path B Execution | `POST /api/decisions/{id}/submit-approval` | Create inbox approval task (`approver_groups` + SoD; override reason required when deviating) |
+| Path B Execution | `POST /api/decisions/{id}/execute` | Stage 6 write-back execution (double-gated; auto-triggered after L2 approval or L3 pass) |
+| Path B Execution | `POST /api/decisions/{id}/rollback` | Stage 6 reverse-order compensation rollback |
+| Path B Execution | `POST /api/decisions/{id}/outcome` | Stage 7 actual metrics recording and Decision Drift report |
 
 For one-version compatibility, `POST /api/harness/decisions` and `GET /api/harness/decisions/{decision_id}` remain as forwarding shims.
 

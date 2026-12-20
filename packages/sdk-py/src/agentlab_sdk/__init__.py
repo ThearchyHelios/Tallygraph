@@ -202,6 +202,7 @@ class _DecisionsNamespace:
 
     intake = lambda self, problem="", *, turn_id=None, use_llm=True: self._c.decision_intake(problem, turn_id=turn_id, use_llm=use_llm)  # noqa: E731
     context = lambda self, *, turn_id=None: self._c.decision_context(turn_id=turn_id)  # noqa: E731
+    summary = lambda self: self._c.decision_summary()  # noqa: E731
     create_worksheet = lambda self, problem="", *, turn_id=None, use_llm=True, degraded_from_combinatorial=False, background=False: self._c.create_worksheet(problem, turn_id=turn_id, use_llm=use_llm, degraded_from_combinatorial=degraded_from_combinatorial, background=background)  # noqa: E731
     rebuild_worksheet = lambda self, worksheet_id, *, use_llm=True, background=False: self._c.rebuild_worksheet(worksheet_id, use_llm=use_llm, background=background)  # noqa: E731
     list_worksheets = lambda self, *, limit=30: self._c.list_worksheets(limit=limit)  # noqa: E731
@@ -933,6 +934,9 @@ class AsyncHarnessClient:
         params = {"turn_id": turn_id} if turn_id else None
         return await self._json("GET", "/api/decisions/context", params=params)
 
+    async def decision_summary(self) -> dict[str, Any]:
+        return await self._json("GET", "/api/decisions/summary")
+
     async def create_worksheet(
         self,
         problem: str = "",
@@ -1422,6 +1426,9 @@ class HarnessClient:
 
     def list_decisions(self, **kwargs: Any) -> list[dict[str, Any]]:
         return self._run(self._async.list_decisions(**kwargs))
+
+    def decision_summary(self) -> dict[str, Any]:
+        return self._run(self._async.decision_summary())
 
     def get_decision(self, decision_id: str) -> dict[str, Any]:
         return self._run(self._async.get_decision(decision_id))
