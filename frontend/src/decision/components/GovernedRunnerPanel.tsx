@@ -161,16 +161,12 @@ export function GovernedRunnerPanel({
             <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
               {model.facts.map((f) => {
                 const isPct = isPercentInputField(f)
-                const maxAutonomy = model.max_autonomy ?? model.default_autonomy ?? 'L2'
-  const selectableAutonomies = allowedAutonomyLevels(model)
-  const effectiveAutonomy = selectableAutonomies.includes(autonomy) ? autonomy : maxAutonomy
-  const approverTarget =
-    model.approver_groups && model.approver_groups.length > 0
-      ? `${model.approver_groups.join('、')} 用户组`
-      : '管理员组'
-
-  return (
-                  <label key={f.key} className="space-y-1 rounded border bg-bg p-2 text-2xs">
+                const isJsonText = f.value_type === 'string' && f.key.endsWith('_json')
+                return (
+                  <label
+                    key={f.key}
+                    className={`space-y-1 rounded border bg-bg p-2 text-2xs ${isJsonText ? 'sm:col-span-2 lg:col-span-3' : ''}`}
+                  >
                     <div className="flex items-center justify-between gap-1">
                       <span className="font-medium text-fg">
                         {f.label}
@@ -179,16 +175,27 @@ export function GovernedRunnerPanel({
                       {(f.unit || isPct) && <span className="text-faint">{isPct ? '%' : f.unit}</span>}
                     </div>
                     <div className="flex items-center gap-1.5">
-                      <input
-                        type={f.value_type === 'string' ? 'text' : 'number'}
-                        step={isPct ? formatPercentInputStep(f.step) : (f.step ?? 'any')}
-                        className="field w-full py-1 text-xs"
-                        value={factInputs[f.key] ?? ''}
-                        onChange={(e) => onFactChange(f.key, e.target.value)}
-                        placeholder={f.binding ? `自动取数：${f.binding}` : isPct ? '输入百分数，如 15' : '请输入数值'}
-                        data-runner-fact={f.key}
-                        data-percent-input={isPct ? 'true' : undefined}
-                      />
+                      {isJsonText ? (
+                        <textarea
+                          rows={f.key === 'jobs_json' ? 4 : 2}
+                          className="field mono w-full py-1 text-2xs"
+                          value={factInputs[f.key] ?? ''}
+                          onChange={(e) => onFactChange(f.key, e.target.value)}
+                          placeholder={f.hint || '请输入合法 JSON 数组'}
+                          data-runner-fact={f.key}
+                        />
+                      ) : (
+                        <input
+                          type={f.value_type === 'string' ? 'text' : 'number'}
+                          step={isPct ? formatPercentInputStep(f.step) : (f.step ?? 'any')}
+                          className="field w-full py-1 text-xs"
+                          value={factInputs[f.key] ?? ''}
+                          onChange={(e) => onFactChange(f.key, e.target.value)}
+                          placeholder={f.binding ? `自动取数：${f.binding}` : isPct ? '输入百分数，如 15' : '请输入数值'}
+                          data-runner-fact={f.key}
+                          data-percent-input={isPct ? 'true' : undefined}
+                        />
+                      )}
                       {isPct && <span className="shrink-0 text-xs font-medium text-dim">%</span>}
                     </div>
                     {f.binding ? (
@@ -211,15 +218,7 @@ export function GovernedRunnerPanel({
             <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
               {model.policy_defs.map((p) => {
                 const isPct = isPercentInputField(p)
-                const maxAutonomy = model.max_autonomy ?? model.default_autonomy ?? 'L2'
-  const selectableAutonomies = allowedAutonomyLevels(model)
-  const effectiveAutonomy = selectableAutonomies.includes(autonomy) ? autonomy : maxAutonomy
-  const approverTarget =
-    model.approver_groups && model.approver_groups.length > 0
-      ? `${model.approver_groups.join('、')} 用户组`
-      : '管理员组'
-
-  return (
+                return (
                   <label key={p.key} className="space-y-1 rounded border bg-bg p-2 text-2xs">
                     <div className="flex items-center justify-between gap-1">
                       <span className="font-medium text-fg">{p.label}</span>

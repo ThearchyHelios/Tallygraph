@@ -33,6 +33,7 @@ import type {
 import { PageHeader, Spinner, toast } from '../../components/ui'
 import { DecisionExecutionCard } from '../../decision/components/DecisionExecutionCard'
 import { OptionCompareTable } from '../../decision/components/OptionCompareTable'
+import { ScheduleGanttView } from '../../decision/components/ScheduleGanttView'
 import {
   APPROVAL_STATUS_META,
   AUTONOMY_META,
@@ -378,6 +379,9 @@ export function DecisionDetail() {
               selectable={canSubmitApproval}
             />
           </section>
+
+          {/* 组合排程甘特图（仅当模型返回 schedule_gantt 视图数据时挂载） */}
+          <ScheduleGanttView output={output} activeOptionId={selectedOption} />
 
           {/* 蒙特卡洛风险压测摘要（仅当模型显式声明并运行了压测时展示） */}
           {hasSim && output.simulation_summary && (

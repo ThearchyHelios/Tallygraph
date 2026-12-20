@@ -1,0 +1,206 @@
+"""Wave 5 测试：OR-Tools CP-SAT 多产线工单组合排程求解器与路由验证。"""
+from __future__ import annotations
+
+import json
+import time
+
+import pytest
+
+from agentlab_harness.decision import DecisionEngine
+from agentlab_harness.decision.intake import clear_intake_cache, run_intake
+from agentlab_harness.decision.models.builtin.manufacturing import (
+    _DEFAULT_SEQUENCING_JOBS_JSON,
+    _DEFAULT_SEQUENCING_LINES_JSON,
+)
+from dataclasses import replace
+
+from agentlab_harness.decision.ports import get_decision_ports
+
+
+def _build_30_jobs_fixture() -> tuple[str, str]:
+    families = ["A", "B", "C", "D"]
+    lines = ["LINE-1", "LINE-2", "LINE-3"]
+    jobs = []
+    for i in range(1, 31):
+        fam = families[(i - 1) % len(families)]
+        is_vip = (i % 5 == 0)
+        elig = lines if i % 4 != 0 else [lines[i % 3], lines[(i + 1) % 3]]
+        dur = 1.5 + (i % 4) * 0.5
+        due = 8.0 + (i % 6) * 3.0 if is_vip else 16.0 + (i % 8) * 2.5
+        jobs.append(
+            {
+                "job_id": f"WO-{i:02d}",
+                "duration_hours": dur,
+                "due_hour": due,
+                "weight": 3.5 if is_vip else 1.0,
+                "is_vip": is_vip,
+                "family": fam,
+                "eligible_lines": elig,
+                "current_line": lines[(i - 1) % 3],
+                "current_order": i,
+            }
+        )
+    return json.dumps(jobs, ensure_ascii=False), json.dumps(lines, ensure_ascii=False)
+
+
+@pytest.mark.asyncio
+async def test_sequencing_10_jobs_optimal_deterministic_and_beats_baseline(tmp_path):
+    """10 工单 2 产线：证明全局最优（gap=0%）、同种子 100% 可复现、严格优于现状基线且输出甘特图数据。"""
+    eng = DecisionEngine(storage_dir=tmp_path)
+    req = {
+        "method_id": "mfg-job-sequencing",
+        "decision_domain": "manufacturing.job_sequencing",
+        "trigger_event": "下周 10 张工单在 LINE-A/LINE-B 两条产线重排",
+        "facts": {
+            "jobs_json": _DEFAULT_SEQUENCING_JOBS_JSON,
+            "lines_json": _DEFAULT_SEQUENCING_LINES_JSON,
+            "changeover_hours": 1.0,
+        },
+        "assumptions_override": {"seed": 42, "time_limit_seconds": 3.0},
+    }
+
+    out1 = await eng.evaluate(req, persist=False, seal=False)
+    out2 = await eng.evaluate(req, persist=False, seal=False)
+
+    assert out1.status == "RECOMMENDED"
+    assert out1.method_used is not None
+    assert out1.method_used.execution_engine == "ortools_cp_sat"
+    assert out1.recommended_option_id in ("OPT-1", "OPT-2")
+    assert out1.recommended_option_id == out2.recommended_option_id
+
+    by_id1 = {o.option_id: o for o in out1.options}
+    by_id2 = {o.option_id: o for o in out2.options}
+    assert by_id1["OPT-1"].projected_metrics == by_id2["OPT-1"].projected_metrics
+    assert by_id1["OPT-2"].projected_metrics == by_id2["OPT-2"].projected_metrics
+
+    # CP-SAT 加权最优严格优于维持现状基线 OPT-3
+    assert by_id1["OPT-1"].projected_metrics["weighted_tardiness_hours"] < by_id1["OPT-3"].projected_metrics["weighted_tardiness_hours"]
+
+    # 校验甘特图 ui_schema 与 OPTIMAL 证明
+    ui = out1.ui_schema
+    assert ui.get("visual_plugin") == "schedule_gantt"
+    assert ui.get("lines") == ["LINE-A", "LINE-B"]
+    sched1 = ui["schedule_by_option"]["OPT-1"]
+    assert sched1["solver_status"] == "OPTIMAL"
+    assert sched1["optimality_gap_pct"] == 0.0
+    assert len(sched1["tasks"]) == 10
+    assert sched1["tasks"] == out2.ui_schema["schedule_by_option"]["OPT-1"]["tasks"]
+
+
+@pytest.mark.asyncio
+async def test_sequencing_30_jobs_3_lines_reports_gap_and_is_reproducible(tmp_path):
+    """30 工单 3 产线：在时间预算内产出可行/最优解，报告 optimality_gap_pct 且同种子完全可复现。"""
+    jobs_json, lines_json = _build_30_jobs_fixture()
+    eng = DecisionEngine(storage_dir=tmp_path)
+    req = {
+        "method_id": "mfg-job-sequencing",
+        "decision_domain": "manufacturing.job_sequencing",
+        "trigger_event": "30 张工单 3 条产线周排程",
+        "facts": {
+            "jobs_json": jobs_json,
+            "lines_json": lines_json,
+            "changeover_hours": 1.0,
+        },
+        "policy_overrides": {"max_tardiness_hours": 40.0, "max_vip_tardiness_hours": 15.0},
+        "assumptions_override": {"seed": 7, "time_limit_seconds": 1.5},
+    }
+
+    t0 = time.monotonic()
+    out1 = await eng.evaluate(req, persist=False, seal=False)
+    elapsed = time.monotonic() - t0
+    out2 = await eng.evaluate(req, persist=False, seal=False)
+
+    assert elapsed < 10.0
+    assert out1.status == "RECOMMENDED"
+    sched1 = out1.ui_schema["schedule_by_option"]["OPT-1"]
+    assert sched1["solver_status"] in ("OPTIMAL", "FEASIBLE")
+    assert sched1["optimality_gap_pct"] is not None and sched1["optimality_gap_pct"] >= 0.0
+    assert len(sched1["tasks"]) == 30
+    assert sched1["tasks"] == out2.ui_schema["schedule_by_option"]["OPT-1"]["tasks"]
+
+    by_id = {o.option_id: o for o in out1.options}
+    assert by_id["OPT-1"].projected_metrics["weighted_tardiness_hours"] <= by_id["OPT-3"].projected_metrics["weighted_tardiness_hours"]
+
+
+@pytest.mark.asyncio
+async def test_sequencing_hard_deadline_and_policy_veto_never_recommends_infeasible(tmp_path):
+    """违反单工单硬截止期或交期红线的排程绝不被推荐，全不可行时如实 REFUSED。"""
+    impossible_jobs = [
+        {"job_id": "WO-A", "duration_hours": 6.0, "due_hour": 5.0, "hard_deadline_hour": 4.0, "weight": 3.0, "is_vip": True, "family": "A", "eligible_lines": ["LINE-A"]},
+        {"job_id": "WO-B", "duration_hours": 5.0, "due_hour": 4.0, "hard_deadline_hour": 4.0, "weight": 2.0, "is_vip": True, "family": "B", "eligible_lines": ["LINE-A"]},
+    ]
+    eng = DecisionEngine(storage_dir=tmp_path)
+    out = await eng.evaluate(
+        {
+            "method_id": "mfg-job-sequencing",
+            "decision_domain": "manufacturing.job_sequencing",
+            "trigger_event": "不可满足的硬截止期排程校验",
+            "facts": {
+                "jobs_json": json.dumps(impossible_jobs, ensure_ascii=False),
+                "lines_json": json.dumps(["LINE-A"]),
+                "changeover_hours": 1.0,
+            },
+            "policy_overrides": {"max_tardiness_hours": 0.0, "max_vip_tardiness_hours": 0.0},
+        },
+        persist=False,
+        seal=False,
+    )
+
+    assert out.status == "REFUSED"
+    assert out.recommended_option_id is None
+    assert all(not o.feasible for o in out.options)
+    assert any(o.constraint_violations for o in out.options)
+
+
+class _RoutingFakeLLM:
+    def __init__(self, payload: dict):
+        self._payload = payload
+
+    async def complete_json(self, system_prompt: str, user_prompt: str, *, temperature: float = 0.0, timeout_s: float = 30.0):
+        return self._payload, "fake-router", None
+
+
+@pytest.mark.asyncio
+async def test_intake_matches_mfg_job_sequencing_and_refuses_unregistered_combinatorial():
+    """多工单排程命中 mfg-job-sequencing（solver_available=True），未注册组合问题（如员工排班）保持 solver_available=False。"""
+    clear_intake_cache()
+    ports_seq = replace(
+        get_decision_ports(),
+        llm=_RoutingFakeLLM(
+            {
+                "intent": "tradeoff",
+                "problem_shape": "combinatorial",
+                "matched_model_id": "mfg-job-sequencing",
+                "uncovered_actions": [],
+                "refined_problem": "下周 10 张工单在两条产线上的最优排序",
+                "reason": "已匹配多产线工单组合排程优化求解器。",
+                "rephrase_suggestions": [],
+            }
+        ),
+    )
+    res_seq = await run_intake("下周 10 张工单在 LINE-A 和 LINE-B 两条产线怎么排产排序？", ports=ports_seq)
+    assert res_seq.problem_shape == "combinatorial"
+    assert res_seq.matched_model_id == "mfg-job-sequencing"
+    assert res_seq.solver_available is True
+    assert res_seq.intent == "tradeoff"
+
+    clear_intake_cache()
+    ports_roster = replace(
+        get_decision_ports(),
+        llm=_RoutingFakeLLM(
+            {
+                "intent": "open_goal",
+                "problem_shape": "combinatorial",
+                "matched_model_id": None,
+                "uncovered_actions": [],
+                "refined_problem": "30 名员工三班倒月度排班优化",
+                "reason": "属于多班次人员排班组合优化问题，暂未注册对应求解器。",
+                "rephrase_suggestions": [],
+            }
+        ),
+    )
+    res_roster = await run_intake("下个月 30 名员工三班倒怎么排班最公平？", ports=ports_roster)
+    assert res_roster.problem_shape == "combinatorial"
+    assert res_roster.matched_model_id is None
+    assert res_roster.solver_available is False
+    assert res_roster.intent == "open_goal"
