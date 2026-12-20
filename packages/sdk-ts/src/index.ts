@@ -356,6 +356,33 @@ export interface ExploreResult {
   economic_warnings: string[]
 }
 
+export interface WorksheetSimulationResult {
+  worksheet_id: string
+  trials: number
+  seed: number
+  elapsed_ms: number
+  outcome_key: string
+  outcome_label: string
+  outcome_unit: string
+  outcome_direction: 'maximize' | 'minimize'
+  ranking_mode: RankingMode
+  win_probability_by_option: Record<string, number>
+  breach_probability_by_option: Record<string, number>
+  percentiles_by_option: Record<string, { p10: number; p50: number; p90: number; mean?: number }>
+  perturbed_parameters: Array<{
+    key: string
+    label: string
+    provenance: 'measured' | 'assumption'
+    kind: 'triangular' | 'normal' | 'uniform'
+    low: number
+    high: number
+    mode?: number | null
+    mean?: number | null
+    std?: number | null
+  }>
+  assumptions_note: string
+}
+
 export interface WorksheetPayload {
   worksheet: Worksheet
   evaluation: ExploreResult
@@ -480,6 +507,7 @@ export interface DecisionOutput {
   governance_tier?: 'sandbox' | 'governed'
   economic_audit?: DecisionEconomicAudit | null
   dimensional_checks?: Array<{ expr: string; severity: string; message: string }>
+  causal_advisories?: string[]
   method_used?: {
     method_id: string
     version?: string
@@ -1545,6 +1573,26 @@ export function createHarnessClient(options: HarnessClientOptions = {}) {
             {
               method: 'POST',
               body: JSON.stringify({ overrides, ...(opts ?? {}) }),
+            },
+          ),
+        simulate: (
+          worksheetId: string,
+          body: {
+            trials?: number
+            seed?: number
+            distributions?: Record<string, Record<string, unknown>>
+            overrides?: Record<string, number>
+            ranking_mode?: RankingMode
+            objective_weights?: Record<string, number>
+            objective_directions?: Record<string, 'maximize' | 'minimize'>
+          } = {},
+          opts: { background?: boolean } = {},
+        ) =>
+          requestJson<WorksheetSimulationResult | PlatformJobItem>(
+            `/api/decisions/worksheets/${encodeURIComponent(worksheetId)}/simulate${opts.background ? '?background=true' : ''}`,
+            {
+              method: 'POST',
+              body: JSON.stringify(body),
             },
           ),
         promote: (

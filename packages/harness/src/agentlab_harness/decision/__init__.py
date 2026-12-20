@@ -43,6 +43,7 @@ from agentlab_harness.decision.explore import (
     evaluate_worksheet,
     promote_worksheet_to_model,
     rebuild_worksheet,
+    simulate_worksheet,
 )
 from agentlab_harness.decision.grounding import (
     FactGroundingResolver,
@@ -76,6 +77,7 @@ from agentlab_harness.decision.model import (
     Worksheet,
     WorksheetBuildFailure,
     WorksheetObjective,
+    WorksheetSimulationResult,
 )
 from agentlab_harness.decision.plausibility import (
     PlausibilityContext,
@@ -238,6 +240,7 @@ __all__ = [
     "Worksheet",
     "WorksheetBuildFailure",
     "WorksheetObjective",
+    "WorksheetSimulationResult",
     "_ACTIVE_DECISION_ENGINE",
     "build_local_ports",
     "build_router",
@@ -278,6 +281,7 @@ __all__ = [
     "score_and_rank_options",
     "set_active_decision_engine",
     "set_default_decision_ports",
+    "simulate_worksheet",
     "solve_linear_program",
     "submit_for_approval",
     "unregister_plausibility_rule",

@@ -54,9 +54,9 @@ export const AUTONOMY_META: Record<AutonomyLevel, { badge: string; label: string
 
 export const CAUSAL_GRADE_LABEL: Record<CausalGrade, { label: string; color: string }> = {
   deterministic_formula: { label: '确定性公式', color: 'var(--st-done)' },
-  controlled_enrichment: { label: '受控规则校验', color: 'var(--accent)' },
+  controlled_enrichment: { label: '受控实验或规则校验', color: 'var(--accent)' },
   statistical_correlation: { label: '统计相关性', color: 'var(--st-waiting)' },
-  explicit_assumption: { label: '显式前置假设', color: 'var(--text-dim)' },
+  explicit_assumption: { label: '显式假设', color: 'var(--text-dim)' },
 }
 
 export const OVERRIDE_REASONS: Array<{ code: OverrideReasonCode; label: string }> = [

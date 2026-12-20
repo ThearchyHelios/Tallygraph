@@ -822,4 +822,123 @@ async def test_worksheet_accepts_more_than_12_assumption_parameters(tmp_path: Pa
     assert ev.best_option_id == "OPT-1"
 
 
+@pytest.mark.asyncio
+async def test_wave3_worksheet_monte_carlo_and_causal_evidence_grades(tmp_path: Path) -> None:
+    """Wave 3 验收：工作表向量化概率模拟（同种子可复现、违约拦截、独立声明）与因果证据等级流转。"""
+    from agentlab_harness.decision.explore import simulate_worksheet
+    from agentlab_harness.decision.governed import GovernedDecisionEngine
+    from agentlab_harness.decision.model import OptionDef, Parameter, UiMetricSpec, Worksheet, WorksheetObjective
+    from agentlab_harness.decision.schema import DecisionRequest
+
+    ws = Worksheet(
+        worksheet_id="ws_wave3_sim",
+        problem="促销折扣与预算投产对比",
+        parameters=[
+            Parameter(
+                key="base_rev",
+                label="基准营收",
+                unit="元",
+                value=100000.0,
+                provenance="measured",
+                source="受管口径 metric://rev",
+                range=(80000.0, 120000.0),
+                dimension="currency",
+                evidence_grade="deterministic_formula",
+                evidence_source="metric://rev",
+            ),
+            Parameter(
+                key="uplift_rate",
+                label="活动拉动提升率",
+                unit="%",
+                value=0.22,
+                provenance="assumption",
+                source="历史相关性分析",
+                range=(0.05, 0.40),
+                dimension="rate",
+                evidence_grade="statistical_correlation",
+                evidence_source="turn://attr-001",
+            ),
+            Parameter(
+                key="campaign_cost",
+                label="全量活动预算",
+                unit="元",
+                value=18000.0,
+                provenance="assumption",
+                source="AI 建议值",
+                range=(14000.0, 26000.0),
+                dimension="currency",
+                evidence_grade="explicit_assumption",
+            ),
+        ],
+        options=[
+            OptionDef(
+                option_id="OPT-1",
+                summary="全量推广活动",
+                levers={"scale": 1.0},
+                lever_meta={"scale": {"label": "投放规模", "unit": "倍", "evidence_grade": "statistical_correlation"}},
+            ),
+            OptionDef(
+                option_id="OPT-2",
+                summary="维持现状",
+                is_baseline=True,
+                levers={"scale": 0.0},
+                lever_meta={"scale": {"label": "投放规模", "unit": "倍", "evidence_grade": "deterministic_formula"}},
+            ),
+        ],
+        formulas={
+            "net_value_cny": "(base_rev * uplift_rate - campaign_cost) * scale",
+        },
+        objectives=[
+            WorksheetObjective(key="net_value_cny", label="预计净收益", unit="元", direction="maximize", weight=1.0)
+        ],
+        hard_constraints=["net_value_cny >= 0"],
+        ui_metrics=[UiMetricSpec(key="net_value_cny", label="预计净收益", unit="元", format="currency_cny")],
+    )
+
+    # 1. 决定性假设中出现统计相关参数 -> 明确给出试点提示
+    ev = evaluate_worksheet(ws)
+    decisive_uplift = next(d for d in ev.decisive_assumptions if d["param_key"] == "uplift_rate")
+    assert decisive_uplift["evidence_grade"] == "statistical_correlation"
+    assert "仅统计相关" in str(decisive_uplift.get("correlation_warning") or "")
+
+    # 2. 同种子蒙特卡洛完全可复现；实测参数默认不扰动；存在违约概率与独立声明
+    sim_a = simulate_worksheet(ws, trials=5000, seed=1234)
+    sim_b = simulate_worksheet(ws, trials=5000, seed=1234)
+    assert sim_a.trials == 5000
+    assert sim_a.win_probability_by_option == sim_b.win_probability_by_option
+    assert sim_a.breach_probability_by_option == sim_b.breach_probability_by_option
+    assert sim_a.percentiles_by_option == sim_b.percentiles_by_option
+    assert "相互独立" in sim_a.assumptions_note
+    perturbed_keys = {p["key"] for p in sim_a.perturbed_parameters}
+    assert perturbed_keys == {"uplift_rate", "campaign_cost"}
+    assert "base_rev" not in perturbed_keys
+    assert sim_a.breach_probability_by_option["OPT-1"] > 0.0
+    assert abs(sum(sim_a.win_probability_by_option.values()) - 1.0) < 1e-2
+
+    # 3. 升级为受管模型后，证据等级与来源完整带过去，且受管评估发前自检给出非阻塞提醒
+    promoted = promote_worksheet_to_model(ws, model_id="wave3-causal-promoted")
+    f_uplift = next(f for f in promoted.facts if f.key == "uplift_rate")
+    assert f_uplift.evidence_grade == "statistical_correlation"
+    assert f_uplift.evidence_source == "turn://attr-001"
+
+    ports = build_local_ports(storage_dir=tmp_path)
+    published = promoted.model_copy(update={"status": "published"})
+    await ports.repository.save_model(published.model_dump(mode="json"))
+    engine = GovernedDecisionEngine(ports=ports)
+    out = await engine.evaluate(
+        DecisionRequest(
+            method_id="wave3-causal-promoted",
+            facts={"base_rev": 100000.0, "uplift_rate": 0.25, "campaign_cost": 18000.0},
+        ),
+        persist=False,
+        seal=False,
+    )
+    assert out.status == "RECOMMENDED"
+    assert out.recommended_option_id == "OPT-1"
+    assert out.causal_advisories and "统计相关性" in out.causal_advisories[0]
+    ck4 = next(c for c in out.preflight_checks if c.item == 4)
+    assert ck4.passed is True and "提醒" in ck4.message
+
+
+
 

@@ -303,6 +303,25 @@ export function DecisionDetail() {
             </section>
           )}
 
+          {/* 相关性证据提醒（非阻塞） */}
+          {(output.causal_advisories?.length ?? 0) > 0 && (
+            <section
+              className="rounded-lg border p-3 text-xs space-y-1"
+              style={{
+                borderColor: 'color-mix(in srgb, var(--st-waiting) 50%, var(--border))',
+                background: 'var(--st-waiting-soft)',
+              }}
+              data-decision-causal-advisory=""
+            >
+              <div className="flex items-center gap-1.5 font-semibold" style={{ color: 'var(--st-waiting)' }}>
+                <AlertTriangle size={13} aria-hidden /> 因果证据等级提示
+              </div>
+              {output.causal_advisories!.map((msg, idx) => (
+                <div key={idx} className="text-2xs text-fg">{msg}</div>
+              ))}
+            </section>
+          )}
+
           {/* 缺数清单或显式拒答卡 */}
           {output.status === 'NEEDS_INPUT' && (
             <section

@@ -28,8 +28,13 @@ from agentlab_harness.decision.explore import (
     evaluate_worksheet,
     promote_worksheet_to_model,
     rebuild_worksheet,
+    simulate_worksheet,
 )
-from agentlab_harness.decision.governed import GovernedDecisionEngine
+from agentlab_harness.decision.governed import (
+    GovernedDecisionEngine,
+    MAX_GOVERNED_BG_MC_TRIALS,
+    MAX_GOVERNED_MC_TRIALS,
+)
 from agentlab_harness.decision.intake import run_intake
 from agentlab_harness.decision.model import (
     DecisionModel,
@@ -150,6 +155,16 @@ class UpdateWorksheetBody(BaseModel):
 
 
 class EvaluateWorksheetBody(BaseModel):
+    overrides: dict[str, float] = Field(default_factory=dict)
+    ranking_mode: RankingMode | None = None
+    objective_weights: dict[str, float] | None = None
+    objective_directions: dict[str, Literal["maximize", "minimize"]] | None = None
+
+
+class SimulateWorksheetBody(BaseModel):
+    trials: int = Field(default=10000, ge=100, le=200000)
+    seed: int = 42
+    distributions: dict[str, dict[str, Any]] | None = None
     overrides: dict[str, float] = Field(default_factory=dict)
     ranking_mode: RankingMode | None = None
     objective_weights: dict[str, float] | None = None
@@ -479,6 +494,86 @@ def build_router(
             raise HTTPException(status_code=422, detail=f"公式校验失败：{exc}") from exc
         return evaluation.model_dump(mode="json")
 
+    @router.post("/decisions/worksheets/{worksheet_id}/simulate")
+    async def api_simulate_worksheet(
+        worksheet_id: str,
+        body: SimulateWorksheetBody,
+        background: bool = Query(default=False),
+    ) -> Any:
+        import asyncio
+
+        ports = ports_factory()
+        owner, is_restr, _ = _owner_from_principal(ports.current_principal())
+        raw = await ports.repository.get_worksheet(worksheet_id)
+        if raw is None:
+            raise HTTPException(status_code=404, detail=f"未找到假设推演工作表 `{worksheet_id}`")
+        if is_restr and raw.get("owner_key") not in (None, "", owner):
+            raise HTTPException(status_code=403, detail="无权访问该工作表")
+        ws = Worksheet.model_validate(raw)
+        if ws.build_status == "failed" or not ws.options or not ws.formulas:
+            raise HTTPException(status_code=422, detail="当前工作表建模未成功，无法执行不确定性模拟")
+
+        if not background:
+            try:
+                res = await asyncio.to_thread(
+                    simulate_worksheet,
+                    ws,
+                    trials=body.trials,
+                    seed=body.seed,
+                    distributions=body.distributions,
+                    overrides=body.overrides,
+                    ranking_mode=body.ranking_mode,
+                    objective_weights=body.objective_weights,
+                    objective_directions=body.objective_directions,
+                    max_trials=MAX_GOVERNED_MC_TRIALS,
+                )
+            except (ConstraintSyntaxError, ValueError) as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            return res.model_dump(mode="json")
+
+        dedupe_raw = json.dumps(
+            {
+                "worksheet_id": worksheet_id,
+                "trials": body.trials,
+                "seed": body.seed,
+                "distributions": body.distributions,
+                "overrides": body.overrides,
+                "ranking_mode": body.ranking_mode,
+                "owner": owner or "local",
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+        )
+        dedupe_key = f"decision_ws_sim:{hashlib.sha256(dedupe_raw.encode('utf-8')).hexdigest()[:16]}"
+
+        async def _sim_worker(ctx: Any) -> dict[str, Any]:
+            _report_job_progress(ctx, 5, f"正在准备 {min(body.trials, MAX_GOVERNED_BG_MC_TRIALS):,} 次工作表蒙特卡洛模拟…")
+            sim_res = await asyncio.to_thread(
+                simulate_worksheet,
+                ws,
+                trials=body.trials,
+                seed=body.seed,
+                distributions=body.distributions,
+                overrides=body.overrides,
+                ranking_mode=body.ranking_mode,
+                objective_weights=body.objective_weights,
+                objective_directions=body.objective_directions,
+                max_trials=MAX_GOVERNED_BG_MC_TRIALS,
+                progress_cb=lambda pct, msg: _report_job_progress(ctx, pct, msg),
+            )
+            _report_job_progress(ctx, 100, "工作表概率模拟已完成", meta={"worksheet_id": worksheet_id})
+            return sim_res.model_dump(mode="json")
+
+        job = await ports.jobs.submit(
+            "decision_worksheet_simulate",
+            _sim_worker,
+            dedupe_key=dedupe_key,
+            owner=owner or "local",
+            title=f"工作表概率模拟 · {ws.problem[:22]}",
+            meta={"worksheet_id": worksheet_id, "trials": min(body.trials, MAX_GOVERNED_BG_MC_TRIALS)},
+        )
+        return JSONResponse(status_code=202, content=job)
+
     @router.post("/decisions/worksheets/{worksheet_id}/promote")
     async def api_promote_worksheet(worksheet_id: str, body: PromoteWorksheetBody) -> dict[str, Any]:
         ports = ports_factory()
@@ -648,18 +743,20 @@ def build_router(
         dedupe_key = f"decision_eval:{hashlib.sha256(dedupe_raw.encode('utf-8')).hexdigest()[:16]}"
 
         async def _worker(ctx: Any) -> dict[str, Any]:
-            if hasattr(ctx, "progress"):
-                try:
-                    ctx.progress("正在执行受管决策确定性评估…", progress_pct=25)
-                except TypeError:
-                    ctx.progress(25, "正在执行受管决策确定性评估…")
-            out = await engine.evaluate(body, owner=owner)
+            _report_job_progress(ctx, 15, "正在执行受管决策确定性评估与蒙特卡洛模拟…")
+
+            def _sim_progress(done: int, total: int, phase_msg: str = "") -> None:
+                pct = 20 + int(75 * min(1.0, done / max(1, total)))
+                _report_job_progress(ctx, pct, phase_msg or f"蒙特卡洛模拟进度 {done:,}/{total:,}…")
+
+            out = await engine.evaluate(
+                body,
+                owner=owner,
+                max_mc_trials=MAX_GOVERNED_BG_MC_TRIALS,
+                on_sim_progress=_sim_progress,
+            )
             dumped = out.model_dump(mode="json")
-            if hasattr(ctx, "progress"):
-                try:
-                    ctx.progress("受管决策评估已完成", progress_pct=100)
-                except TypeError:
-                    ctx.progress(100, "受管决策评估已完成")
+            _report_job_progress(ctx, 100, "受管决策评估已完成")
             return dumped
 
         job = await ports.jobs.submit(

@@ -2,9 +2,9 @@
  * 工作表参数与假设实时调节面板（强制区隔 实测 vs 假设，并独立列示未参与公式的实测数据）。
  */
 import { Info, RotateCcw, Save } from 'lucide-react'
-import type { WorksheetParameter } from '../../api/decisions'
+import type { CausalGrade, WorksheetParameter } from '../../api/decisions'
 import { Spinner } from '../../components/ui'
-import { formatParamDisplay } from './format'
+import { CAUSAL_GRADE_LABEL, formatParamDisplay } from './format'
 
 function smartStep(lo: number, hi: number, dim?: string): number {
   const span = Math.abs(hi - lo)
@@ -19,18 +19,26 @@ export function WorksheetParamsSection({
   activeParams,
   unusedMeasured,
   values,
+  paramGrades,
+  paramEvidenceSources,
   isDirty,
   saving,
   onParamChange,
+  onParamGradeChange,
+  onParamEvidenceSourceChange,
   onReset,
   onSave,
 }: {
   activeParams: WorksheetParameter[]
   unusedMeasured: WorksheetParameter[]
   values: Record<string, number>
+  paramGrades?: Record<string, CausalGrade>
+  paramEvidenceSources?: Record<string, string>
   isDirty: boolean
   saving: boolean
   onParamChange: (key: string, nextVal: number) => void
+  onParamGradeChange?: (key: string, grade: CausalGrade) => void
+  onParamEvidenceSourceChange?: (key: string, source: string) => void
   onReset: () => void
   onSave: () => void
 }) {
@@ -68,12 +76,17 @@ export function WorksheetParamsSection({
           const effectiveMeasured = p.provenance === 'measured' && !changed
           const [lo, hi] = p.range
           const step = smartStep(lo, hi, p.dimension)
+          const effGrade: CausalGrade =
+            paramGrades?.[p.key] ?? p.evidence_grade ?? (effectiveMeasured ? 'deterministic_formula' : 'explicit_assumption')
+          const effEvidenceSrc = paramEvidenceSources?.[p.key] ?? p.evidence_source ?? ''
+          const gradeMeta = CAUSAL_GRADE_LABEL[effGrade]
           return (
             <div
               key={p.key}
               className="grid gap-2 py-3 first:pt-1 last:pb-1 sm:grid-cols-12 sm:items-center"
               data-worksheet-param={p.key}
               data-provenance={effectiveMeasured ? 'measured' : 'assumption'}
+              data-evidence-grade={effGrade}
             >
               <div className="sm:col-span-5 space-y-1">
                 <div className="flex flex-wrap items-center gap-1.5">
@@ -87,11 +100,45 @@ export function WorksheetParamsSection({
                   >
                     {effectiveMeasured ? '实测' : changed ? '假设 · 已调整' : '假设'}
                   </span>
+                  <span className="rounded border px-1.5 py-0.5 text-2xs" style={{ color: gradeMeta.color }}>
+                    {gradeMeta.label}
+                  </span>
                 </div>
                 <div className="text-2xs text-faint">
                   来源：{changed ? '当前页面临时调整' : p.source}
                   {p.note ? ` · ${p.note}` : ''}
                 </div>
+                {!effectiveMeasured && onParamGradeChange && (
+                  <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                    <select
+                      className="field py-0.5 text-2xs"
+                      value={effGrade}
+                      onChange={(e) => onParamGradeChange(p.key, e.target.value as CausalGrade)}
+                      aria-label={`${p.label} 证据等级`}
+                      data-param-grade-select={p.key}
+                    >
+                      <option value="explicit_assumption">显式假设</option>
+                      <option value="statistical_correlation">统计相关性</option>
+                      <option value="controlled_enrichment">受控实验或规则校验</option>
+                      <option value="deterministic_formula">确定性公式</option>
+                    </select>
+                    {onParamEvidenceSourceChange && (
+                      <input
+                        type="text"
+                        className="field flex-1 min-w-[140px] py-0.5 text-2xs"
+                        placeholder="绑定归因轮次或 A/B 实验链接（选填）"
+                        value={effEvidenceSrc}
+                        onChange={(e) => onParamEvidenceSourceChange(p.key, e.target.value)}
+                        aria-label={`${p.label} 证据来源`}
+                      />
+                    )}
+                  </div>
+                )}
+                {effGrade === 'statistical_correlation' && (
+                  <div className="text-2xs" style={{ color: 'var(--st-waiting)' }}>
+                    仅统计相关，未验证因果，建议先做小范围试点
+                  </div>
+                )}
               </div>
 
               <div className="sm:col-span-4 flex items-center gap-2">

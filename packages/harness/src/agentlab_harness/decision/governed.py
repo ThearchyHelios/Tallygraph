@@ -50,6 +50,7 @@ from agentlab_harness.decision.simulation import run_bounded_simulation
 
 DEFAULT_GOVERNED_MC_TRIALS = 2000
 MAX_GOVERNED_MC_TRIALS = 20000
+MAX_GOVERNED_BG_MC_TRIALS = 200000
 _AUTONOMY_RANK: dict[str, int] = {"L1": 1, "L2": 2, "L3": 3, "L4": 4}
 
 
@@ -136,6 +137,8 @@ def run_preflight_checks(output: DecisionOutput) -> list[PreFlightCheckItem]:
 
     p4 = bool(output.as_of_timestamp) and (output.status != "RECOMMENDED" or len(output.assumptions) >= 0)
     m4 = f"已显式声明数据截点 {output.as_of_timestamp} 与 {len(output.assumptions)} 项前置假设"
+    if output.causal_advisories:
+        m4 += f"（提醒：{'；'.join(output.causal_advisories)}）"
     checks.append(PreFlightCheckItem(item=4, code="assumptions_and_cutoff_explicit", passed=p4, message=m4))
 
     if output.status == "NEEDS_INPUT":
@@ -204,8 +207,13 @@ def render_decision_markdown(output: DecisionOutput) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _effective_sim_config(spec: DecisionMethodSpec, req_sim_config: dict[str, Any] | None) -> dict[str, Any]:
-    """严格落实开放问题 3：模拟次数和分布由受管模型声明（默认 2,000 次，上限 20,000 次）；无分布不做蒙特卡洛。"""
+def _effective_sim_config(
+    spec: DecisionMethodSpec,
+    req_sim_config: dict[str, Any] | None,
+    *,
+    max_trials: int = MAX_GOVERNED_MC_TRIALS,
+) -> dict[str, Any]:
+    """模拟次数和分布由受管模型声明（默认 2,000 次；同步上限 20,000 次，后台作业上限 200,000 次）；无分布不做蒙特卡洛。"""
     cfg = dict(req_sim_config or {})
     has_dists = bool(spec.has_simulation or spec.stress_distributions or cfg.get("stress_distributions"))
     enabled = cfg.get("enable_monte_carlo", cfg.get("run_monte_carlo", True))
@@ -221,7 +229,7 @@ def _effective_sim_config(spec: DecisionMethodSpec, req_sim_config: dict[str, An
         trials = spec.simulation_trials if spec.simulation_trials > 0 else DEFAULT_GOVERNED_MC_TRIALS
     else:
         trials = int(raw_trials)
-    clamped = max(100, min(MAX_GOVERNED_MC_TRIALS, trials))
+    clamped = max(100, min(max_trials, trials))
     cfg["enable_monte_carlo"] = True
     cfg["run_monte_carlo"] = True
     cfg["mc_trials"] = clamped
@@ -395,6 +403,8 @@ class GovernedDecisionEngine:
         seal: bool = True,
         owner: str | None = None,
         ignore_active_policy: bool = False,
+        max_mc_trials: int = MAX_GOVERNED_MC_TRIALS,
+        on_sim_progress: Any = None,
     ) -> DecisionOutput:
         """执行受管决策 Stage 1–5 评估、6 项 Pre-Flight 检查、SHA-256 封存与持久化。"""
         ports = self._ports()
@@ -741,7 +751,7 @@ class GovernedDecisionEngine:
             ranking_mode=spec.ranking_mode,
         )
 
-        eff_sim_cfg = _effective_sim_config(spec, req.simulation_config)
+        eff_sim_cfg = _effective_sim_config(spec, req.simulation_config, max_trials=max_mc_trials)
         sim_options, sim_summary, sim_assumptions = await asyncio.to_thread(
             run_bounded_simulation,
             spec,
@@ -753,6 +763,7 @@ class GovernedDecisionEngine:
             objectives=eff_objectives,
             hard_constraints=eff_constraints,
             sim_config=eff_sim_cfg,
+            on_progress=on_sim_progress,
         )
 
         final_options, recommended_id, baseline_id = score_and_rank_options(
@@ -887,6 +898,30 @@ class GovernedDecisionEngine:
                 eff_autonomy = "L2"
 
         downgrade_reason_str = "；".join(autonomy_downgrade_reasons) if autonomy_downgrade_reasons else None
+        causal_advisories: list[str] = []
+        if final_status == "RECOMMENDED":
+            corr_labels: list[str] = []
+            if spec.source_model is not None:
+                for fdef in spec.source_model.facts:
+                    if fdef.evidence_grade == "statistical_correlation":
+                        corr_labels.append(fdef.label or fdef.key)
+                rec_def = next(
+                    (o for o in spec.source_model.options if o.option_id == recommended_id),
+                    None,
+                )
+                if rec_def is not None:
+                    for lk, lm in (rec_def.lever_meta or {}).items():
+                        if isinstance(lm, dict) and lm.get("evidence_grade") == "statistical_correlation":
+                            corr_labels.append(str(lm.get("label") or lk))
+            for a_item in assumptions_items:
+                if a_item.causal_grade == "statistical_correlation":
+                    corr_labels.append(a_item.label or a_item.key)
+            dedup_corr = list(dict.fromkeys(c for c in corr_labels if c))
+            if dedup_corr:
+                causal_advisories.append(
+                    f"推荐方案关键参数/杠杆（{'、'.join(dedup_corr[:4])}）当前仅具统计相关性证据，未验证因果关系，建议先做小范围试点。"
+                )
+
         base_approver_role = str(raw_solved.get("required_approver_role") or spec.required_approver_role)
         merged_ui_schema = dict(spec.ui_schema)
         if isinstance(raw_solved.get("ui_schema"), dict):
@@ -935,6 +970,7 @@ class GovernedDecisionEngine:
             governance_tier="governed",
             economic_audit=econ_audit,
             dimensional_checks=dim_issues,
+            causal_advisories=causal_advisories,
             stage_trace=stage_trace,
             ui_schema=merged_ui_schema,
         )
