@@ -13,8 +13,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import re
+import time
+from collections import OrderedDict
 from collections.abc import Mapping
 from typing import Any
 from urllib.parse import quote
@@ -22,11 +25,164 @@ from urllib.parse import quote
 from agentlab_harness.decision.constraints import ConstraintSyntaxError, validate_expression_ast
 from agentlab_harness.decision.schema import utc_iso
 from agentlab_harness.decision.semantics import (
+    FRAMING_SYSTEM_PROMPT,
     assess_decision_framing,
+    build_framing_user_payload,
     classify_metric_decisionability,
     infer_dimension,
+    normalize_llm_framing_result,
     validate_formula_dimensions,
 )
+
+logger = logging.getLogger(__name__)
+
+_THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.S | re.I)
+_FRAMING_CACHE_MAX = 128
+_FRAMING_CACHE_TTL_S = 600.0
+_FRAMING_CACHE: OrderedDict[tuple[str, ...], tuple[float, dict[str, Any]]] = OrderedDict()
+
+
+def _extract_message_text(resp: Any) -> str:
+    """从 LangChain AIMessage / 任意响应对象提取纯文本正文，兼容 Anthropic 块列表并剥离 <think> 标签。"""
+    raw = getattr(resp, "content", resp)
+    if isinstance(raw, list):
+        parts: list[str] = []
+        for blk in raw:
+            if isinstance(blk, str):
+                parts.append(blk)
+            elif isinstance(blk, Mapping) and blk.get("type") in (None, "text") and blk.get("text"):
+                parts.append(str(blk["text"]))
+        text = "\n".join(parts)
+    else:
+        text = raw if isinstance(raw, str) else str(raw or "")
+    return _THINK_TAG_RE.sub("", text).strip()
+
+
+def _framing_cache_get(key: tuple[str, ...]) -> dict[str, Any] | None:
+    item = _FRAMING_CACHE.get(key)
+    if item is None:
+        return None
+    ts, val = item
+    if (time.monotonic() - ts) >= _FRAMING_CACHE_TTL_S:
+        _FRAMING_CACHE.pop(key, None)
+        return None
+    _FRAMING_CACHE.move_to_end(key)
+    return dict(val)
+
+
+def _framing_cache_put(key: tuple[str, ...], val: dict[str, Any]) -> None:
+    _FRAMING_CACHE[key] = (time.monotonic(), dict(val))
+    _FRAMING_CACHE.move_to_end(key)
+    while len(_FRAMING_CACHE) > _FRAMING_CACHE_MAX:
+        _FRAMING_CACHE.popitem(last=False)
+
+
+async def _try_llm_assess_framing(
+    db: Any,
+    *,
+    problem: str,
+    mode: str = "problem",
+    turn_context: Mapping[str, Any] | None = None,
+    discovered_metrics: list[Mapping[str, Any]] | None = None,
+    available_blueprints: list[Mapping[str, Any]] | None = None,
+    has_explicit_blueprint: bool = False,
+    use_llm: bool = True,
+) -> dict[str, Any]:
+    """Gate 1 可决策性语义定界：优先由已配置的真实语言模型判断意图与生成建议议题，无模型或异常时安全回退确定性规则。"""
+    fallback = assess_decision_framing(
+        problem=problem,
+        mode=mode,
+        turn_context=turn_context,
+        discovered_metrics=discovered_metrics,
+        has_explicit_blueprint=has_explicit_blueprint,
+    )
+    if has_explicit_blueprint or not use_llm:
+        return fallback
+
+    clean_q = str(problem or "").strip()
+    if not clean_q and turn_context is None:
+        return fallback
+
+    try:
+        from langchain_core.messages import HumanMessage, SystemMessage
+        from app.providers.budget import DEFAULT_FALLBACK_MAX_TOKENS, MAX_OUTPUT_TOKENS, wrap_budget_fallback
+        from app.providers.factory import ModelSpec, build_chat_model, resolve_provider
+        from app.providers.mock_model import MockChatModel
+    except ImportError:
+        return fallback
+
+    try:
+        provider = await resolve_provider(db, None, None)
+    except Exception:  # noqa: BLE001
+        return fallback
+    if provider is None or getattr(provider, "kind", "") == "mock":
+        return fallback
+
+    model_id = str(provider.default_model or provider.name or "configured_llm")
+    metrics_sig = ",".join(sorted(str(m.get("key") or "") for m in (discovered_metrics or [])[:8]))
+    turn_q = str((turn_context or {}).get("question") or "")[:120]
+    turn_tables = ",".join(sorted(str(t) for t in ((turn_context or {}).get("tables") or [])[:6]))
+    cache_key = (str(provider.id or provider.name or ""), model_id, mode, clean_q, turn_q, turn_tables, metrics_sig)
+    cached = _framing_cache_get(cache_key)
+    if cached is not None:
+        return cached
+
+    try:
+        spec = ModelSpec(provider=provider.name, temperature=0.0, max_tokens=MAX_OUTPUT_TOKENS)
+        model = build_chat_model(provider, spec)
+        if isinstance(model, MockChatModel):
+            return fallback
+        model = wrap_budget_fallback(
+            model,
+            spec,
+            model_id,
+            fallback=DEFAULT_FALLBACK_MAX_TOKENS,
+            provider=provider,
+        )
+    except Exception:  # noqa: BLE001
+        return fallback
+
+    payload = build_framing_user_payload(
+        problem=clean_q,
+        mode=mode,
+        turn_context=turn_context,
+        discovered_metrics=discovered_metrics,
+        available_blueprints=available_blueprints,
+    )
+    user_prompt = (
+        "请判断以下请求是否已具备明确的可决策行动或经营改进目标，输出单个紧凑 JSON 对象"
+        "（字段：intent_category, status, reason, refined_problem, "
+        "suggested_framings: [{label, problem, blueprint_key}]）：\n"
+        + json.dumps(payload, ensure_ascii=False)
+    )
+
+    try:
+        resp = await asyncio.wait_for(
+            model.ainvoke([SystemMessage(content=FRAMING_SYSTEM_PROMPT), HumanMessage(content=user_prompt)]),
+            timeout=30.0,
+        )
+        text = _extract_message_text(resp)
+        if not text:
+            return fallback
+        parsed = _extract_json_block(text)
+        bp_keys = {
+            str(b.get("key") or b.get("blueprint_id") or "")
+            for b in (available_blueprints or [])
+            if isinstance(b, Mapping)
+        } - {""}
+        normalized = normalize_llm_framing_result(
+            parsed,
+            fallback_result=fallback,
+            model_id=model_id,
+            available_blueprint_keys=bp_keys,
+        )
+        if normalized is None:
+            return fallback
+        _framing_cache_put(cache_key, normalized)
+        return normalized
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Gate 1 LLM 定界判定回退确定性规则：%s", exc)
+        return fallback
 
 
 def _safe_float(v: Any) -> float | None:
@@ -215,6 +371,7 @@ async def inspect_turn_decision_context(
     turn_id: str,
     *,
     allowed_sids: set[str] | None = None,
+    use_llm: bool = True,
 ) -> dict[str, Any] | None:
     """读取问数轮次（`ConversationTurn`）的真实问题、回答摘要、查询快照统计与推荐预选资产。"""
     from sqlalchemy import select
@@ -397,11 +554,22 @@ async def inspect_turn_decision_context(
     raw_answer = str(getattr(turn_row, "answer", "") or "").strip()
     answer_excerpt = re.sub(r"\s+", " ", raw_answer)[:420]
     question_text = str(getattr(turn_row, "question", "") or "").strip()
-    framing_preview = assess_decision_framing(
+    avail_bps: list[dict[str, Any]] = []
+    try:
+        from agentlab_harness.decision import get_active_decision_engine
+
+        avail_bps = get_active_decision_engine().blueprints.list(status="published")
+    except Exception:  # noqa: BLE001
+        pass
+
+    framing_preview = await _try_llm_assess_framing(
+        db,
         problem=question_text,
         mode="turn",
         turn_context={"question": question_text, "answer_excerpt": answer_excerpt, "tables": tables_used},
         discovered_metrics=matched_metrics,
+        available_blueprints=avail_bps,
+        use_llm=use_llm,
     )
 
     return {
@@ -1171,7 +1339,7 @@ async def _try_llm_compose_decision(
         provider = await resolve_provider(db, None, None)
     except Exception as exc:  # noqa: BLE001
         return None, None, f"解析模型接入失败：{exc}"
-    if provider is None:
+    if provider is None or getattr(provider, "kind", "") == "mock":
         return None, None, "当前工作区未启用外部语言模型接入"
 
     try:
@@ -1247,8 +1415,8 @@ async def _try_llm_compose_decision(
             model.ainvoke([SystemMessage(content=sys_prompt), HumanMessage(content=user_prompt)]),
             timeout=55.0,
         )
-        content = resp.content if isinstance(resp.content, str) else str(resp.content)
-        if not content.strip():
+        content = _extract_message_text(resp)
+        if not content:
             return None, model_id, f"模型「{model_id}」未返回有效正文，已改用确定性结构化模型"
         parsed = _extract_json_block(content)
         if not parsed:
@@ -1262,7 +1430,7 @@ async def _try_llm_compose_decision(
             return None, model_id, f"模型「{model_id}」生成的公式未通过 AST/量纲校验门禁，已安全回退为确定性结构化模型"
         return validated, model_id, f"已由模型「{model_id}」完成语义建模，并通过 AST 语法、量纲一致性与确定性干跑三重校验"
     except asyncio.TimeoutError:
-        return None, model_id, f"模型「{model_id}」语义建模超时（35 秒），已切换为确定性结构化模型"
+        return None, model_id, f"模型「{model_id}」语义建模超时（55 秒），已切换为确定性结构化模型"
     except Exception as exc:  # noqa: BLE001
         return None, model_id, f"模型「{model_id}」调用异常（{type(exc).__name__}），已切换为确定性结构化模型"
 
@@ -1425,6 +1593,8 @@ async def draft_decision_from_problem_or_data(
     except Exception:  # noqa: BLE001
         pass
 
+    framing_eval: dict[str, Any] | None = None
+
     # 1. 连接主平台资产库（严格遵循权限隔离；独立包模式下自动跳过）
     try:
         from sqlalchemy import select
@@ -1445,7 +1615,9 @@ async def draft_decision_from_problem_or_data(
             # 1a. 若从问数轮次进入（turn_id），读取真实 ConversationTurn 与该轮查询快照
             if turn_id:
                 try:
-                    turn_context = await inspect_turn_decision_context(db, turn_id, allowed_sids=allowed_sids)
+                    turn_context = await inspect_turn_decision_context(
+                        db, turn_id, allowed_sids=allowed_sids, use_llm=use_llm
+                    )
                     if turn_context is not None:
                         if not clean_problem and turn_context.get("question"):
                             clean_problem = str(turn_context["question"])
@@ -1684,14 +1856,17 @@ async def draft_decision_from_problem_or_data(
                     if uri not in context_refs:
                         context_refs.append(uri)
 
-            # 1d.5 Stage 1 可决策性定界闸门（Gate 1 Framing）：拦截纯查数/看总结与纯观测日志指标，杜绝硬猜方案
+            # 1d.5 Stage 1 可决策性定界闸门（Gate 1 Framing）：优先由 LLM 做意图语义判定，拦截纯查数/看总结与纯观测日志指标
             framing_metrics = discovered_metrics or list((turn_context or {}).get("matched_metrics") or [])
-            framing_eval = assess_decision_framing(
+            framing_eval = await _try_llm_assess_framing(
+                db,
                 problem=clean_problem,
                 mode=mode,
                 turn_context=turn_context,
                 discovered_metrics=framing_metrics,
+                available_blueprints=all_blueprints,
                 has_explicit_blueprint=selected_bp is not None,
+                use_llm=use_llm,
             )
             if framing_eval["status"] == "needs_framing" and not force_draft:
                 return {
@@ -1714,6 +1889,10 @@ async def draft_decision_from_problem_or_data(
                     ],
                     "notes": notes,
                 }
+            if framing_eval.get("judged_by") == "llm" and framing_eval.get("status") == "ready":
+                notes.append(
+                    f"阶段 1 语义闸门已由模型「{framing_eval.get('judge_model') or 'LLM'}」判定放行：{framing_eval.get('reason') or '已明确行动目标'}"
+                )
 
             # 1e. 若未指定受管蓝图、配置了真实 LLM 接入且未命中强约束垂直求解器，优先使用语言模型按真实业务语义动态建模
             cv_preview = float(empirical_cv) if (empirical_cv and 0.02 <= empirical_cv <= 0.60) else 0.12
@@ -1742,13 +1921,17 @@ async def draft_decision_from_problem_or_data(
     except ImportError:
         pass
 
-    # 独立模式（无 app DB）下的 Gate 1 兜底检查
-    framing_final = assess_decision_framing(
-        problem=clean_problem,
-        mode=mode,
-        turn_context=turn_context,
-        discovered_metrics=discovered_metrics,
-        has_explicit_blueprint=selected_bp is not None,
+    # 独立模式（无 app DB）下的 Gate 1 兜底检查：若上面已由 LLM 或规则完成定界则直接复用，避免回退规则推翻模型判定
+    framing_final = (
+        framing_eval
+        if framing_eval is not None
+        else assess_decision_framing(
+            problem=clean_problem,
+            mode=mode,
+            turn_context=turn_context,
+            discovered_metrics=discovered_metrics,
+            has_explicit_blueprint=selected_bp is not None,
+        )
     )
     if framing_final["status"] == "needs_framing" and not force_draft:
         return {

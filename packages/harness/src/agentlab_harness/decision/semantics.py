@@ -37,23 +37,56 @@ _CONTROL_LEVER_TOKENS = (
     "预算", "单价", "折扣", "配额", "班次", "人力", "产能", "库存", "工时", "投入",
 )
 
+_ACTION_VERBS = (
+    r"选|定|调|分|配|报|排|做|提升|提高|增长|拉动|扩大|优化|改善|降低|减少|压降|"
+    r"控制|处置|应对|评估|规划|平衡|权衡|决策|破局|突破|促进|吸引|留存|转化|变现|降本|增效"
+)
 _ACTION_DECISION_PATTERNS = (
     r"要不要", r"是否应该", r"应不应该", r"该不该", r"值不值得",
-    r"怎么(?:选|定|调|分|配|报|排|做|提升|拉动|优化|控制|处置|应对|评估|规划|平衡|权衡)",
-    r"如何(?:选|定|调|分|配|报|排|做|提升|拉动|优化|控制|处置|应对|评估|规划|平衡|权衡|决策)",
+    rf"(?:怎么|如何|怎样)[^，。？！?!]{{0,8}}(?:{_ACTION_VERBS})",
+    r"(?:提升|提高|拉动|扩大|优化|改善|降低|减少|压降|促进|吸引)[^，。？！?!]{0,8}(?:客流|流量|销量|营收|收入|毛利|利润|转化|复购|留存|效率|产能|周转|成本|流失|风险|库存)",
     r"对比", r"权衡", r"方案", r"策略", r"决策", r"评估", r"预案", r"分配", r"投放",
     r"定价", r"提价", r"降价", r"打折", r"折扣", r"促销", r"扩容", r"扩招", r"排班",
     r"快闪", r"延时", r"活动", r"投入", r"预算", r"接单", r"拒单", r"清仓", r"采购",
-    r"should we", r"compare", r"allocate", r"pricing", r"trade[- ]?off", r"decision",
+    r"should we", r"how (?:to|can we) (?:increase|improve|boost|grow|reduce|optimize|lower)",
+    r"compare", r"allocate", r"pricing", r"trade[- ]?off", r"decision",
 )
 _ACTION_DECISION_RE = re.compile("|".join(_ACTION_DECISION_PATTERNS), re.IGNORECASE)
 
 _PURE_LOOKUP_PATTERNS = (
     r"^给出.{0,24}(?:总结|摘要|概览|汇报|月报|周报|日报)",
     r"^(?:帮我|请)?(?:查一下|查询|看看|列出|统计|展示|导出|总结|汇总).{0,30}$",
-    r"(?:是多少|有多少|怎么样|如何|几个人|多少人|哪些|什么情况)[？?]?$",
+    r"(?:是多少|有多少|怎么样|几个人|多少人|哪些|什么情况)[？?]?$",
+    r"(?:表现|情况|趋势|数据)如何[？?]?$",
 )
 _PURE_LOOKUP_RE = re.compile("|".join(_PURE_LOOKUP_PATTERNS), re.IGNORECASE)
+
+FRAMING_INTENT_CATEGORIES = (
+    "explicit_tradeoff",
+    "open_action_goal",
+    "pure_bi_lookup",
+    "observability_only",
+    "ambiguous",
+)
+
+FRAMING_SYSTEM_PROMPT = (
+    "你是企业决策智能（Decision Intelligence）的 Stage 1 可决策性定界裁判（Gate 1）。"
+    "请精简思考过程，判断用户当前输入是否已具备可进入决策建模的行动或经营改进意图，并只输出单个紧凑 JSON 对象。\n"
+    "分类标准（intent_category 必须严格五选一）：\n"
+    "1. explicit_tradeoff（status=ready）：用户明确提出对比多个业务行动、预算分配、定价、排产、扩容、促销、接单/拒单等权衡问题。\n"
+    "2. open_action_goal（status=ready）：用户明确提出了经营改进、增长、降本、提效、风控等行动目标"
+    "（例如「如何才能够提升客流量」「怎么降低客户流失」「怎样加快呆滞库存周转」「如何提高毛利率」）。"
+    "这类问题虽然尚未写明具体候选方案或预算上限，但属于明确的决策诉求而非 BI 查数，必须判定为 ready，交由后续建模自动生成多套候选抓手方案与「维持现状」基线供用户权衡。\n"
+    "3. pure_bi_lookup（status=needs_framing）：用户纯粹在做历史信息查询、指标核数、报表汇总或摘要总结"
+    "（例如「给出最新一个月 AI 总结」「上月客流是多少」「各门店销售额排名」），没有任何行动或改进诉求，属于 BI/问数范畴。\n"
+    "4. observability_only（status=needs_framing）：当前只关联了系统内部审计/日志/发布次数等观测计数指标，且用户问题本身也未提出任何真实商业经营行动目标。\n"
+    "5. ambiguous（status=needs_framing）：输入为空或极度宽泛（如「帮我看看」「随便分析一下」），既看不出优化目标也看不出行动对象。\n"
+    "输出要求：\n"
+    "- 当 status=needs_framing 时，务必结合上下文中的真实业务领域、表名与指标，给出 3 条具体且贴合业务的 suggested_framings"
+    "（每条含 label 8~14字、problem 一句话行动权衡议题、blueprint_key 从给定蓝图 key 中选最匹配的或留空字符串）。\n"
+    "- reason 用一两句清晰、专业的大白话中文说明判定依据，严禁把开放式增长诉求错说成信息查询。\n"
+    "- 只输出单个合法 JSON 对象，不附带额外说明或代码块以外的文字。"
+)
 
 
 def infer_dimension(unit: str | None = None, key: str | None = None, label: str | None = None) -> DimensionKind:
@@ -304,7 +337,15 @@ def assess_decision_framing(
     metrics = list(discovered_metrics or [])
 
     if has_explicit_blueprint:
-        return {"status": "ready", "reason": "已显式选用受管决策蓝图", "observability_warnings": [], "suggested_framings": []}
+        return {
+            "status": "ready",
+            "gate": "Gate 1",
+            "intent_category": "explicit_tradeoff",
+            "judged_by": "blueprint",
+            "reason": "已显式选用受管决策蓝图",
+            "observability_warnings": [],
+            "suggested_framings": [],
+        }
 
     obs_metrics: list[str] = []
     actionable_metrics: list[dict[str, Any]] = []
@@ -378,25 +419,39 @@ def assess_decision_framing(
         return {
             "status": "needs_framing",
             "gate": "Gate 1",
+            "intent_category": "observability_only",
+            "judged_by": "rule_fallback",
             "reason": (
                 f"当前关联到的「{'、'.join(obs_metrics[:2])}」属于系统内部观测/审计计数，而非适合投入预算拉动的经营目标；"
-                + (f"且原问题「{clean_q[:40]}」属于信息查数或摘要，尚未界定要对比的具体业务行动。" if clean_q else "请先明确本次要权衡的具体业务行动。")
+                + (f"且原问题「{clean_q[:40]}」尚未界定要对比的具体业务行动。" if clean_q else "请先明确本次要权衡的具体业务行动。")
             ),
             "observability_warnings": obs_metrics,
             "suggested_framings": suggested_framings,
         }
 
-    # 情形 2：纯查数/看总结问题（既没有提出要权衡的行动，又从问数轮次或纯问题进入）
+    # 情形 2：纯查数/看总结问题，或从问数轮次带入但未说明行动目标
     if (is_pure_lookup or (turn_context is not None and not has_action_intent)) and mode in ("turn", "data", "problem"):
+        if is_pure_lookup:
+            reason_txt = (
+                f"「{clean_q[:48]}」属于信息查询或数据汇总请求（BI/问数范畴），尚未明确要对比哪几个业务行动方案。"
+                "系统已保留本轮查到的实测数据作为背景，请先在下方选定或写明本次准备权衡的行动议题。"
+            )
+            intent_cat = "pure_bi_lookup"
+        elif clean_q:
+            reason_txt = (
+                f"当前问题「{clean_q[:48]}」尚未明确要优化的经营目标或准备对比的具体行动方案。"
+                "系统已保留本轮实测数据作为背景，请先在下方选定或写明本次准备权衡的行动议题。"
+            )
+            intent_cat = "ambiguous"
+        else:
+            reason_txt = "已载入数据资产，但尚未说明本次决策要权衡什么具体行动方案，请先用一句话界定决策议题。"
+            intent_cat = "ambiguous"
         return {
             "status": "needs_framing",
             "gate": "Gate 1",
-            "reason": (
-                f"「{clean_q[:48]}」属于信息查询或数据汇总请求（BI/问数范畴），尚未明确要对比哪几个业务行动方案。"
-                "系统已保留本轮查到的实测数据作为背景，请先在下方选定或写明本次准备权衡的行动议题。"
-                if clean_q
-                else "已载入数据资产，但尚未说明本次决策要权衡什么具体行动方案，请先用一句话界定决策议题。"
-            ),
+            "intent_category": intent_cat,
+            "judged_by": "rule_fallback",
+            "reason": reason_txt,
             "observability_warnings": obs_metrics,
             "suggested_framings": suggested_framings,
         }
@@ -404,10 +459,136 @@ def assess_decision_framing(
     return {
         "status": "ready",
         "gate": "Gate 1",
-        "reason": "已明确业务行动权衡意图",
+        "intent_category": "explicit_tradeoff" if any(k in clean_q for k in ("对比", "权衡", "方案", "还是", "vs", "VS")) else "open_action_goal",
+        "judged_by": "rule_fallback",
+        "reason": "已明确业务行动或经营改进目标",
         "observability_warnings": obs_metrics,
         "suggested_framings": suggested_framings,
     }
+
+
+def build_framing_user_payload(
+    *,
+    problem: str,
+    mode: str = "problem",
+    turn_context: Mapping[str, Any] | None = None,
+    discovered_metrics: list[Mapping[str, Any]] | None = None,
+    available_blueprints: list[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """构建发给 LLM Gate 1 裁判的结构化输入上下文。"""
+    act_metrics: list[dict[str, Any]] = []
+    obs_metrics: list[dict[str, Any]] = []
+    for m in (discovered_metrics or []):
+        cls = classify_metric_decisionability(
+            key=str(m.get("key") or ""),
+            name=str(m.get("name") or ""),
+            unit=str(m.get("unit") or ""),
+            description=str(m.get("description") or ""),
+            table_name=str(m.get("table_name") or ""),
+        )
+        entry = {
+            "key": str(m.get("key") or ""),
+            "name": str(m.get("name") or m.get("key") or ""),
+            "unit": str(m.get("unit") or ""),
+            "decision_role": cls["decision_role"],
+        }
+        if cls["actionable"]:
+            act_metrics.append(entry)
+        else:
+            obs_metrics.append(entry)
+
+    payload: dict[str, Any] = {
+        "mode": mode,
+        "user_problem": str(problem or "").strip()[:300],
+        "actionable_metrics": act_metrics[:6],
+        "observability_metrics": obs_metrics[:6],
+    }
+    if turn_context:
+        payload["ask_data_turn"] = {
+            "question": str(turn_context.get("question") or "")[:160],
+            "answer_excerpt": str(turn_context.get("answer_excerpt") or "")[:260],
+            "tables": [str(t) for t in (turn_context.get("tables") or [])[:6]],
+        }
+    if available_blueprints:
+        payload["available_blueprints"] = [
+            {
+                "key": str(b.get("key") or b.get("blueprint_id") or ""),
+                "name": str(b.get("name") or ""),
+                "industry": str(b.get("industry") or ""),
+            }
+            for b in available_blueprints[:8]
+            if isinstance(b, Mapping)
+        ]
+    return payload
+
+
+def normalize_llm_framing_result(
+    parsed: Any,
+    *,
+    fallback_result: Mapping[str, Any],
+    model_id: str,
+    available_blueprint_keys: set[str] | None = None,
+) -> dict[str, Any] | None:
+    """校验并规范化 LLM 返回的 Gate 1 判定 JSON；格式非法时返回 None 交由规则兜底。"""
+    if not isinstance(parsed, Mapping):
+        return None
+    raw_cat = str(parsed.get("intent_category") or "").strip().lower()
+    raw_status = str(parsed.get("status") or "").strip().lower()
+
+    if raw_cat in ("explicit_tradeoff", "open_action_goal"):
+        status = "ready"
+        intent_category = raw_cat
+    elif raw_cat in ("pure_bi_lookup", "observability_only", "ambiguous"):
+        status = "needs_framing"
+        intent_category = raw_cat
+    elif raw_status in ("ready", "needs_framing"):
+        status = raw_status
+        intent_category = "open_action_goal" if status == "ready" else "ambiguous"
+    else:
+        return None
+
+    reason = str(parsed.get("reason") or "").strip()
+    if not reason:
+        reason = str(fallback_result.get("reason") or ("已明确业务行动或经营改进目标" if status == "ready" else "请先明确本次要权衡的业务行动方案"))
+
+    refined_problem = str(parsed.get("refined_problem") or "").strip()
+    obs_warnings = list(fallback_result.get("observability_warnings") or [])
+
+    valid_bp_keys = set(available_blueprint_keys or ())
+    suggested: list[dict[str, Any]] = []
+    raw_sugg = parsed.get("suggested_framings")
+    if isinstance(raw_sugg, list):
+        for item in raw_sugg[:4]:
+            if not isinstance(item, Mapping):
+                continue
+            lbl = str(item.get("label") or "").strip()
+            prob = str(item.get("problem") or "").strip()
+            if not lbl or not prob:
+                continue
+            bp_key = str(item.get("blueprint_key") or "").strip()
+            if valid_bp_keys and bp_key and bp_key not in valid_bp_keys:
+                bp_key = ""
+            entry: dict[str, Any] = {"label": lbl[:40], "problem": prob[:240]}
+            if bp_key:
+                entry["blueprint_key"] = bp_key
+            suggested.append(entry)
+
+    if not suggested:
+        suggested = list(fallback_result.get("suggested_framings") or [])
+
+    out: dict[str, Any] = {
+        "status": status,
+        "gate": "Gate 1",
+        "intent_category": intent_category,
+        "judged_by": "llm",
+        "judge_model": model_id,
+        "reason": reason[:320],
+        "observability_warnings": obs_warnings,
+        "suggested_framings": suggested,
+    }
+    if refined_problem:
+        out["refined_problem"] = refined_problem[:240]
+    return out
 
 
 def _find_metric_by_candidates(metrics: Mapping[str, float], candidates: tuple[str, ...]) -> tuple[str | None, float | None]:

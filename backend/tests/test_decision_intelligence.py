@@ -2390,3 +2390,151 @@ async def test_systemic_gate1_dimensions_economic_sanity_sandbox_and_blueprints(
             await db.execute(delete(Conversation).where(Conversation.id == conv_id))
             await db.execute(delete(DataSource).where(DataSource.name == ds_name))
             await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_gate1_llm_framing_classifier_and_fallback(monkeypatch):
+    """Gate 1 语义闸门优先调用 LLM 判断开放式增长诉求 vs 纯 BI 查数，支持缓存与安全回退。"""
+    import json as _json
+    from types import SimpleNamespace
+    from langchain_core.messages import AIMessage
+    from app.providers import factory as prov_factory
+    from agentlab_harness.decision import composer as comp
+    from agentlab_harness.decision.semantics import assess_decision_framing, normalize_llm_framing_result
+
+    comp._FRAMING_CACHE.clear()
+
+    # 1. 离线规则兜底也绝不误拦「如何才能够提升客流量」（含中间副词 + 从问数轮次带入）
+    rule_open = assess_decision_framing(
+        problem="如何才能够提升客流量",
+        mode="turn",
+        turn_context={"question": "给出张园 3 月总结", "answer_excerpt": "3 月客流汇总", "tables": ["zy_footfall"]},
+        discovered_metrics=[],
+    )
+    assert rule_open["status"] == "ready"
+    assert rule_open["judged_by"] == "rule_fallback"
+    assert rule_open["intent_category"] == "open_action_goal"
+
+    # 2. normalize_llm_framing_result 严格过滤无效蓝图 key 并保留观测指标告警
+    fb = assess_decision_framing(
+        problem="给出最新一个月 AI 总结",
+        mode="turn",
+        discovered_metrics=[{"key": "narrative_publish_count", "name": "月报发布次数", "unit": "次"}],
+    )
+    norm = normalize_llm_framing_result(
+        {
+            "intent_category": "pure_bi_lookup",
+            "status": "needs_framing",
+            "reason": "这是月报摘要查询请求，尚未界定要对比的业务行动。",
+            "suggested_framings": [
+                {"label": "周末主题活动权衡", "problem": "对比快闪活动与常规运营的客流与净利", "blueprint_key": "venue_event_ops"},
+                {"label": "无效蓝图测试", "problem": "对比延长营业时间方案", "blueprint_key": "not_a_real_bp"},
+            ],
+        },
+        fallback_result=fb,
+        model_id="deepseek-v4.1-flash-1214",
+        available_blueprint_keys={"venue_event_ops"},
+    )
+    assert norm is not None
+    assert norm["status"] == "needs_framing" and norm["judged_by"] == "llm"
+    assert norm["observability_warnings"] == ["月报发布次数"]
+    assert norm["suggested_framings"][0]["blueprint_key"] == "venue_event_ops"
+    assert "blueprint_key" not in norm["suggested_framings"][1]
+
+    # 3. 挂载模拟真实外部模型：验证 LLM 放行「如何才能够提升客流量」、拦截纯查数，以及命中缓存与异常回退
+    fake_provider = SimpleNamespace(
+        id="prov-llm-gate1",
+        name="litellm-test",
+        kind="openai_compatible",
+        default_model="deepseek-v4.1-flash-1214",
+        enabled=True,
+    )
+    calls: list[str] = []
+    next_reply: dict[str, Any] = {"mode": "ok", "payload": {}}
+
+    class _FakeFramingLLM:
+        async def ainvoke(self, messages, *args, **kwargs):
+            calls.append(str(messages[-1].content))
+            if next_reply["mode"] == "error":
+                raise RuntimeError("upstream unavailable")
+            if next_reply["mode"] == "garbage":
+                return AIMessage(content="这不是 JSON")
+            return AIMessage(content=_json.dumps(next_reply["payload"], ensure_ascii=False))
+
+    async def _fake_resolve(_db, _p, _m):
+        return fake_provider
+
+    monkeypatch.setattr(prov_factory, "resolve_provider", _fake_resolve)
+    monkeypatch.setattr(prov_factory, "build_chat_model", lambda _p, _s: _FakeFramingLLM())
+
+    # 3a. 开放式增长诉求 -> LLM 判定 open_action_goal -> ready，且同请求二次调用命中缓存
+    next_reply["mode"] = "ok"
+    next_reply["payload"] = {
+        "intent_category": "open_action_goal",
+        "status": "ready",
+        "reason": "已明确提升客流量的经营增长目标，可直接生成候选运营抓手方案与维持现状基线对比。",
+        "refined_problem": "对比不同商业运营抓手在提升张园客流量与净收益间的权衡",
+        "suggested_framings": [],
+    }
+    res1 = await comp._try_llm_assess_framing(
+        None,
+        problem="如何才能够提升客流量",
+        mode="turn",
+        turn_context={"question": "给出张园 3 月总结", "tables": ["zy_footfall"]},
+        discovered_metrics=[{"key": "narrative_publish_count", "name": "月报发布次数", "unit": "次"}],
+        available_blueprints=[{"key": "venue_event_ops", "name": "商业园区活动", "industry": "商业园区"}],
+    )
+    assert res1["status"] == "ready"
+    assert res1["judged_by"] == "llm"
+    assert res1["intent_category"] == "open_action_goal"
+    assert res1["judge_model"] == "deepseek-v4.1-flash-1214"
+    assert len(calls) == 1
+
+    res1_cached = await comp._try_llm_assess_framing(
+        None,
+        problem="如何才能够提升客流量",
+        mode="turn",
+        turn_context={"question": "给出张园 3 月总结", "tables": ["zy_footfall"]},
+        discovered_metrics=[{"key": "narrative_publish_count", "name": "月报发布次数", "unit": "次"}],
+        available_blueprints=[{"key": "venue_event_ops", "name": "商业园区活动", "industry": "商业园区"}],
+    )
+    assert res1_cached["status"] == "ready" and len(calls) == 1, "同问题命中 Gate 1 缓存，不重复调模型"
+
+    # 3b. 纯 BI 查数总结 -> LLM 判定 pure_bi_lookup -> needs_framing 并返回定制建议议题
+    next_reply["payload"] = {
+        "intent_category": "pure_bi_lookup",
+        "status": "needs_framing",
+        "reason": "该请求旨在获取 3 月历史客流汇总，尚未提出准备采取的行动方案。",
+        "suggested_framings": [
+            {"label": "周末主题快闪 vs 延时营业", "problem": "对比周末主题快闪与延长夜间营业对客流与净利的权衡", "blueprint_key": "venue_event_ops"},
+        ],
+    }
+    res2 = await comp._try_llm_assess_framing(
+        None,
+        problem="帮我汇总张园 3 月客流情况",
+        mode="turn",
+        turn_context={"question": "帮我汇总张园 3 月客流情况", "tables": ["zy_footfall"]},
+        available_blueprints=[{"key": "venue_event_ops", "name": "商业园区活动", "industry": "商业园区"}],
+    )
+    assert res2["status"] == "needs_framing"
+    assert res2["judged_by"] == "llm"
+    assert res2["intent_category"] == "pure_bi_lookup"
+    assert res2["suggested_framings"][0]["label"] == "周末主题快闪 vs 延时营业"
+
+    # 3c. 模型输出乱码或调用失败 -> 安全回退确定性规则，不中断流程
+    next_reply["mode"] = "garbage"
+    res3 = await comp._try_llm_assess_framing(
+        None,
+        problem="怎样才能提高门店复购率",
+        mode="problem",
+    )
+    assert res3["status"] == "ready" and res3["judged_by"] == "rule_fallback"
+
+    next_reply["mode"] = "error"
+    res4 = await comp._try_llm_assess_framing(
+        None,
+        problem="给出上月销售额总结",
+        mode="problem",
+    )
+    assert res4["status"] == "needs_framing" and res4["judged_by"] == "rule_fallback"
+    comp._FRAMING_CACHE.clear()
