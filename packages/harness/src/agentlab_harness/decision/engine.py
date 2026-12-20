@@ -76,7 +76,7 @@ def run_preflight_checks(output: DecisionOutput) -> list[PreFlightCheckItem]:
             and bool(output.method_used.execution_engine)
             and (len(output.evidence_refs) > 0 or bool(output.fact_fingerprint))
         )
-        msg2 = f"全部量化指标由确定性引擎 `{output.method_used.execution_engine}` 产出并绑定事实指纹" if ok2 else "缺少确定性执行引擎或证据引用声明"
+        msg2 = "全部量化指标均由确定性计算引擎产出并绑定数据核验指纹" if ok2 else "缺少确定性执行引擎或证据引用声明"
     else:
         ok2 = True
         msg2 = "未输出未经确定性引擎验证的裸数值"
@@ -99,7 +99,7 @@ def run_preflight_checks(output: DecisionOutput) -> list[PreFlightCheckItem]:
         e.causal_grade in valid_grades for e in output.evidence_refs
     )
     ok4 = bool(output.as_of_timestamp) and bool(output.valid_until) and bool(output.fact_fingerprint) and grades_ok
-    msg4 = "已显式标注 as_of_timestamp、valid_until、fact_fingerprint 与因果分级" if ok4 else "缺少时间截点、保质期、事实指纹或非法因果分级"
+    msg4 = "已锁定数据截止时间、方案有效期、防漂移指纹与因果依据分级" if ok4 else "缺少时间截点、保质期、事实指纹或非法因果分级"
     checks.append(PreFlightCheckItem(item=4, code="assumptions_and_timestamps", passed=ok4, message=msg4))
 
     # 5. 数据缺失或方法越界时已如实返回 NEEDS_INPUT 或 REFUSED
@@ -118,7 +118,11 @@ def run_preflight_checks(output: DecisionOutput) -> list[PreFlightCheckItem]:
     expected_hitl = output.autonomy_level in ("L1", "L2")
     has_followup = bool(output.rollback_or_followup) if output.status == "RECOMMENDED" else True
     ok6 = (output.hitl_required if expected_hitl else True) and bool(output.required_approver_role or output.autonomy_level == "L4") and has_followup
-    msg6 = f"已按 {output.autonomy_level} 标定审批要求（hitl_required={output.hitl_required}）与回滚跟进" if ok6 else "缺少分级授权、审批角色或回滚预案声明"
+    msg6 = (
+        f"已按 {output.autonomy_level} 等级标定{'人工签批' if output.hitl_required else '护栏执行'}要求与回滚跟进预案"
+        if ok6
+        else "缺少分级授权、审批角色或回滚预案声明"
+    )
     checks.append(PreFlightCheckItem(item=6, code="autonomy_governance_bound", passed=ok6, message=msg6))
 
     return checks
@@ -763,6 +767,14 @@ class DecisionEngine:
             if final_status == "RECOMMENDED"
             else "当前约束条件下不存在任何满足全部硬约束的可行解（已附带 minimal_fixes 最小修复建议供谈判参考）。"
         )
+        base_approver_role = str(raw_solved.get("required_approver_role") or spec.required_approver_role)
+        merged_ui_schema = dict(spec.ui_schema)
+        if isinstance(raw_solved.get("ui_schema"), dict):
+            merged_ui_schema.update(dict(raw_solved["ui_schema"]))
+        if req.facts.get("_grounding_status") and "grounding_status" not in merged_ui_schema:
+            merged_ui_schema["grounding_status"] = str(req.facts["_grounding_status"])
+        elif grounded_evidence_refs and "grounding_status" not in merged_ui_schema:
+            merged_ui_schema["grounding_status"] = "verified_data"
         out = DecisionOutput(
             decision_id=decision_id,
             request_id=req.request_id,
@@ -788,9 +800,9 @@ class DecisionEngine:
             contention_warnings=contention_warnings,
             hitl_required=eff_autonomy in ("L1", "L2"),
             required_approver_role=(
-                " / ".join(dict.fromkeys([spec.required_approver_role, *ontology_approver_roles]))
+                " / ".join(dict.fromkeys([base_approver_role, *ontology_approver_roles]))
                 if ontology_approver_roles
-                else spec.required_approver_role
+                else base_approver_role
             ),
             rollback_or_followup=str(raw_solved.get("rollback_or_followup") or "执行后按观察窗追踪实际业务偏差并回写 DecisionLog。"),
             as_of_timestamp=as_of_iso,
@@ -798,7 +810,7 @@ class DecisionEngine:
             fact_fingerprint=fact_fp,
             shadow_mode=req.shadow,
             stage_trace=stage_trace,
-            ui_schema=dict(spec.ui_schema),
+            ui_schema=merged_ui_schema,
         )
         out.preflight_checks = run_preflight_checks(out)
         all_preflight_ok = all(c.passed for c in out.preflight_checks)

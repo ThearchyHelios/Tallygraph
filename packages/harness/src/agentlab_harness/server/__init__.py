@@ -1860,6 +1860,7 @@ class DecisionDraftBody(BaseModel):
     entity_keys: list[str] = Field(default_factory=list)
     turn_id: str | None = None
     mc_trials: int = Field(default=100_000, ge=100, le=500_000)
+    use_llm: bool = True
 
 
 @router.post("/decisions/draft")
@@ -1876,17 +1877,21 @@ async def api_draft_decision(body: DecisionDraftBody) -> dict[str, Any]:
         entity_keys=body.entity_keys,
         turn_id=body.turn_id,
         mc_trials=body.mc_trials,
+        use_llm=body.use_llm,
     )
 
 
 @router.get("/decisions/grounding-catalog")
-async def api_decision_grounding_catalog() -> dict[str, Any]:
-    """返回当前用户已授权的可视化决策事实绑定目录（受管口径指标、标准业务实体、数据源表及受管口径工作流）。"""
+async def api_decision_grounding_catalog(
+    turn_id: str | None = Query(default=None, description="可选：问数轮次 ID，用于回显该轮真实查询摘要并给出推荐预选"),
+) -> dict[str, Any]:
+    """返回当前用户已授权的可视化决策事实绑定目录（受管口径指标、标准业务实体、数据源表、受管口径工作流及可选问数上下文）。"""
     _, is_restr, _ = _current_owner()
     metrics_out: list[dict[str, Any]] = []
     entities_out: list[dict[str, Any]] = []
     datasources_out: list[dict[str, Any]] = []
     calibers_out: list[dict[str, Any]] = []
+    turn_context_out: dict[str, Any] | None = None
     try:
         from app.api import deps
         from app.data import catalog as data_catalog
@@ -1998,6 +2003,18 @@ async def api_decision_grounding_catalog() -> dict[str, Any]:
                         "uri": f"caliber://{wf.id}",
                     }
                 )
+
+            if turn_id:
+                try:
+                    from agentlab_harness.decision.composer import inspect_turn_decision_context
+
+                    turn_context_out = await inspect_turn_decision_context(
+                        db,
+                        turn_id,
+                        allowed_sids=allowed_sids,
+                    )
+                except Exception:  # noqa: BLE001
+                    turn_context_out = None
     except ImportError:
         pass
 
@@ -2006,6 +2023,7 @@ async def api_decision_grounding_catalog() -> dict[str, Any]:
         "entities": entities_out,
         "datasources": datasources_out,
         "caliber_workflows": calibers_out,
+        "turn_context": turn_context_out,
     }
 
 

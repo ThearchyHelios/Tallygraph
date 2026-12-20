@@ -149,6 +149,7 @@ export function AttributionFunnelCard({
   tree,
   pendingTopology,
   readOnly = false,
+  canOpenDecision = true,
   previewBusy = false,
   turnId,
   onPreviewProposed,
@@ -156,6 +157,7 @@ export function AttributionFunnelCard({
   tree: TurnAttributionTreeItem
   pendingTopology?: TurnPendingTopology | null
   readOnly?: boolean
+  canOpenDecision?: boolean
   previewBusy?: boolean
   turnId?: string | null
   onPreviewProposed?: () => void
@@ -172,7 +174,7 @@ export function AttributionFunnelCard({
   const pendingTotal = pendingTopology?.total ?? 0
   const pendingEnts = pendingTopology?.entity_candidates ?? 0
   const pendingLinks = pendingTopology?.metric_links ?? 0
-  const decisionUrl = `/decisions?mode=data${turnId ? `&turnId=${encodeURIComponent(turnId)}` : ''}&trigger=${encodeURIComponent(`针对指标「${tree.metric_name || tree.metric_key}」异动（${formatVerdictLabel(l0.verdict_code ?? tree.verdict)}）制定应对决策`)}`
+  const decisionUrl = `/decisions?mode=data${turnId ? `&turnId=${encodeURIComponent(turnId)}` : ''}${tree.metric_key ? `&metric=${encodeURIComponent(tree.metric_key)}` : ''}&trigger=${encodeURIComponent(`针对指标「${tree.metric_name || tree.metric_key}」异动（${formatVerdictLabel(l0.verdict_code ?? tree.verdict)}）制定应对决策`)}`
 
   return (
     <div className="w-full basis-full space-y-2.5 rounded-md border bg-elev p-3 text-xs" data-attribution-funnel-card={tree.alias}>
@@ -196,14 +198,16 @@ export function AttributionFunnelCard({
               查看证据记录 <ExternalLink size={10} aria-hidden />
             </Link>
           )}
-          <Link
-            to={decisionUrl}
-            className="inline-flex items-center gap-1 rounded border border-[var(--accent)]/40 bg-accent-soft/20 px-1.5 py-0.5 font-medium text-[var(--accent)] hover:bg-accent-soft/40"
-            title="带着本轮异动归因数据与背景进入企业决策工作台，对比可行行动方案"
-            data-attribution-to-decision=""
-          >
-            <Scale size={10} aria-hidden /> 进入企业决策推演
-          </Link>
+          {canOpenDecision && (
+            <Link
+              to={decisionUrl}
+              className="inline-flex items-center gap-1 rounded border border-[var(--accent)]/40 bg-accent-soft/20 px-1.5 py-0.5 font-medium text-[var(--accent)] hover:bg-accent-soft/40"
+              title="带着本轮异动归因数据与背景进入企业决策工作台，对比可行行动方案"
+              data-attribution-to-decision=""
+            >
+              <Scale size={10} aria-hidden /> 进入企业决策推演
+            </Link>
+          )}
         </div>
       </div>
 
@@ -627,9 +631,9 @@ export function ChatTurnAttributionBar({
   const availableMetrics = ctx.available_metrics ?? (ctx.candidate_metric ? [ctx.candidate_metric] : [])
   const hint = ctx.anomaly_hint
   const showHintBanner = Boolean(!readOnly && trees.length === 0 && hint?.is_anomaly)
-  const showDecisionCTA = Boolean(!readOnly && decisions.length === 0 && (ctx.suggest_decision || ctx.has_queries))
+  const showDecisionCTA = Boolean(!readOnly && builder && decisions.length === 0 && (ctx.suggest_decision || ctx.has_queries))
   const showToolkitBar = Boolean(!readOnly && (ctx.has_queries || availableMetrics.length > 0 || audits.length > 0))
-  const decisionHref = `/decisions?mode=data&turnId=${encodeURIComponent(turnId)}${question ? `&trigger=${encodeURIComponent(question.slice(0, 120))}` : ''}`
+  const decisionHref = `/decisions?mode=data&turnId=${encodeURIComponent(turnId)}${selectedMetricKey ? `&metric=${encodeURIComponent(selectedMetricKey)}` : ''}${question ? `&trigger=${encodeURIComponent(question.slice(0, 120))}` : ''}`
   const blindAudit = audits.find((a) => a.kind === 'blind_recompute')
   const adversaryAudit = audits.find((a) => a.kind === 'adversary')
   const activeAudit = expandedAudit ? audits.find((a) => a.kind === expandedAudit) ?? null : null
@@ -651,8 +655,7 @@ export function ChatTurnAttributionBar({
           data-chat-anomaly-banner=""
         >
           <div className="text-dim">
-            检测到指标「<strong className="text-fg">{hint.metric_name}</strong>」在 {hint.period} 显著偏离历史稳健基线
-            {hint.z_mad != null ? `（稳健 z = ${hint.z_mad}）` : ''}
+            检测到指标「<strong className="text-fg">{hint.metric_name}</strong>」在 {hint.period} 显著偏离历史常态波动区间
           </div>
           <button
             type="button"
@@ -661,7 +664,7 @@ export function ChatTurnAttributionBar({
             onClick={() => void runAttribution(false, hint.metric_key)}
             data-chat-anomaly-drill=""
           >
-            {runningMap.attribute ? <Spinner size={11} /> : <Search size={11} aria-hidden />} 一键多跳归因下钻
+            {runningMap.attribute ? <Spinner size={11} /> : <Search size={11} aria-hidden />} 一键排查异动原因
           </button>
         </div>
       )}
@@ -673,6 +676,7 @@ export function ChatTurnAttributionBar({
           tree={tree}
           pendingTopology={ctx.pending_topology}
           readOnly={readOnly}
+          canOpenDecision={builder}
           previewBusy={Boolean(runningMap.preview)}
           turnId={turnId}
           onPreviewProposed={() => void runAttribution(true)}
@@ -746,14 +750,15 @@ export function ChatTurnAttributionBar({
             )
           })}
 
-          {/* 命中规范性决策意图时浮出显式业务 CTA；普通查询收入下方菜单保持界面清爽 */}
-          {showDecisionCTA && ctx.suggest_decision && (
+          {/* 显式业务决策入口：有实测数据时直接展示轻量胶囊，命中决策意图时高亮为主按钮 */}
+          {showDecisionCTA && (
             <Link
               to={decisionHref}
-              className="btn btn-xs btn-primary"
+              className={ctx.suggest_decision ? 'btn btn-xs btn-primary' : 'btn btn-xs btn-ghost'}
+              title="携带本轮真实查询数据与命中口径前往企业决策工作台建模推演"
               data-chat-decision-cta=""
             >
-              <Scale size={11} aria-hidden /> 基于本轮数据发起决策推演
+              <Scale size={11} aria-hidden /> {ctx.suggest_decision ? '基于本轮数据发起决策推演' : '带入本轮数据去决策推演'}
             </Link>
           )}
 
@@ -809,7 +814,7 @@ export function ChatTurnAttributionBar({
                           <span className="font-medium text-fg">双盲独立复算</span>
                           {blindAudit && <span className="text-2xs text-[var(--ok)]">已复算 · 重验</span>}
                         </div>
-                        <div className="text-2xs text-dim">独立路径重算本轮 SQL 并核对口径 AST 等价性</div>
+                        <div className="text-2xs text-dim">独立路径重算本轮 SQL 并核对口径一致性</div>
                       </div>
                     </button>
                     <button
@@ -826,7 +831,7 @@ export function ChatTurnAttributionBar({
                           <span className="font-medium text-fg">反方审稿核查</span>
                           {adversaryAudit && <span className="text-2xs text-[var(--ok)]">已审稿 · 重验</span>}
                         </div>
-                        <div className="text-2xs text-dim">专项排查关联膨胀求和、存量误加、假零与漏过滤</div>
+                        <div className="text-2xs text-dim">专项排查多表重复计数、存量误加与漏筛条件等常见算错风险</div>
                       </div>
                     </button>
                   </div>
@@ -865,22 +870,6 @@ export function ChatTurnAttributionBar({
                     </div>
                   )}
 
-                  {showDecisionCTA && (
-                    <Link
-                      to={decisionHref}
-                      role="menuitem"
-                      onClick={() => setMenuOpen(false)}
-                      className="flex w-full items-start gap-2 rounded px-2 py-1.5 text-left hover:bg-hover"
-                      data-chat-menu-to-decision=""
-                    >
-                      <Scale size={13} className="mt-0.5 shrink-0 text-[var(--accent)]" aria-hidden />
-                      <div className="min-w-0 flex-1">
-                        <div className="font-medium text-fg">带入本轮数据去决策推演</div>
-                        <div className="text-2xs text-dim">携本轮真实快照与口径前往决策工作台做十万级仿真</div>
-                      </div>
-                    </Link>
-                  )}
-
                   {builder && ctx.has_queries && (
                     <button
                       type="button"
@@ -892,8 +881,8 @@ export function ChatTurnAttributionBar({
                     >
                       <FlaskConical size={13} className="mt-0.5 shrink-0 text-dim" aria-hidden />
                       <div className="min-w-0 flex-1">
-                        <div className="font-medium text-fg">固化为受管工作流</div>
-                        <div className="text-2xs text-dim">编译本轮取数为带受控口径卡与出具契约的可复用编排</div>
+                        <div className="font-medium text-fg">保存为受管复算流程</div>
+                        <div className="text-2xs text-dim">把本轮查数步骤固定为可一键复用、带口径保护的常规定期流程</div>
                       </div>
                     </button>
                   )}

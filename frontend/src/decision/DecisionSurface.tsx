@@ -34,6 +34,7 @@ import {
   OptionComparisonMatrix,
   WhatIfControls,
   formatDecisionMetric,
+  formatMetricDelta,
   resolveMetricSpecs,
 } from './DecisionPrimitives'
 
@@ -116,7 +117,6 @@ export function DecisionSurface({
   const [selectedOptionId, setSelectedOptionId] = useState<string | null>(defaultSelected)
   const [downloadingProof, setDownloadingProof] = useState(false)
   const [explainOpen, setExplainOpen] = useState(false)
-  const [explainQuery, setExplainQuery] = useState('')
   const [explainLog, setExplainLog] = useState<Array<{ q: string; a: string }>>([])
   const explainLogRef = useRef<HTMLDivElement | null>(null)
 
@@ -126,7 +126,6 @@ export function DecisionSurface({
 
   useEffect(() => {
     setExplainLog([])
-    setExplainQuery('')
   }, [output.decision_id])
 
   useEffect(() => {
@@ -178,6 +177,50 @@ export function DecisionSurface({
     }
   }
 
+  const exportExecutiveBrief = () => {
+    const rec = output.options.find((o) => o.option_id === output.recommended_option_id)
+    const sim = output.simulation_summary
+    const esc = (s: unknown) =>
+      String(s ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+    const optRows = output.options
+      .map((o) => {
+        const cells = metrics
+          .slice(0, 4)
+          .map((m) => `<td>${esc(formatDecisionMetric(o.projected_metrics?.[m.key], m.format, m.unit))}</td>`)
+          .join('')
+        const tag = o.option_id === output.recommended_option_id ? '【推荐】' : o.is_baseline ? '【基线】' : o.feasible ? '可行' : '破红线'
+        return `<tr><td><strong>${esc(o.option_id)}</strong> ${tag}</td><td>${esc(o.summary)}</td>${cells}<td>${esc((o.trade_offs || []).join('；') || (o.constraint_violations || []).join('；'))}</td></tr>`
+      })
+      .join('')
+    const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>${esc(headline)} · 决策简报</title>
+<style>body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;max-width:960px;margin:28px auto;padding:0 20px;color:#111827;line-height:1.6}
+h1{font-size:20px;margin:0 0 8px}h2{font-size:15px;margin:20px 0 8px;border-bottom:1px solid #e5e7eb;padding-bottom:4px}
+.meta{color:#4b5563;font-size:12px;margin-bottom:16px}.hero{background:#f3f4f6;border-left:4px solid #2563eb;padding:12px 16px;border-radius:6px}
+table{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px}th,td{border:1px solid #e5e7eb;padding:8px;text-align:left}th{background:#f9fafb}
+ul{margin:6px 0;padding-left:20px;font-size:13px}@media print{body{margin:0}}</style></head><body>
+<h1>${esc(headline)}</h1>
+<div class="meta">状态：${esc(statusMeta.label)} ｜ 审批角色：${esc(output.required_approver_role || '业务负责人')} ｜ 仿真规模：${esc((sim?.mc_trials || sim?.evaluations || 0).toLocaleString('zh-CN'))} 次 ｜ 编号：${esc(output.decision_id)}</div>
+${rec ? `<div class="hero"><strong>建议采纳 ${esc(rec.option_id)}：</strong>${esc(rec.summary)}<div style="margin-top:6px;font-size:13px;color:#374151">核心权衡：${esc((rec.trade_offs || []).join('；') || '无额外显著副作用')}</div></div>` : ''}
+<h2>一、候选方案对比</h2>
+<table><thead><tr><th>方案</th><th>行动摘要</th>${metrics.slice(0, 4).map((m) => `<th>${esc(m.label)}</th>`).join('')}<th>利弊与风险</th></tr></thead><tbody>${optRows}</tbody></table>
+<h2>二、关键前置假设与证据来源</h2>
+<ul>${output.assumptions.slice(0, 6).map((a) => `<li>${esc(a.label || a.key)}：${esc(a.value)}${a.note ? `（${esc(a.note)}）` : ''}</li>`).join('')}</ul>
+<ul>${output.evidence_refs.slice(0, 6).map((e) => `<li>${esc(e.claim)}（来源：${esc(e.source)}）</li>`).join('')}</ul>
+<h2>三、跟进与回滚预案</h2><p style="font-size:13px">${esc(output.rollback_or_followup)}</p>
+</body></html>`
+    const blob = new Blob([html], { type: 'text/html;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `decision-brief-${output.decision_id}.html`
+    a.click()
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+    toast.ok('已导出 1 页高管决策简报（可直接浏览器打印为 PDF 或转发审阅）')
+  }
+
   const answerDecisionQuestion = (q: string) => {
     const clean = q.trim()
     if (!clean) return
@@ -186,9 +229,12 @@ export function DecisionSurface({
     const infeasible = output.options.filter((o) => !o.feasible)
     const margins = output.simulation_summary?.safety_margins ?? []
     const fixes = output.simulation_summary?.minimal_fixes ?? []
+    const primaryMetric = metrics[0]
+    const recTail = rec && primaryMetric ? output.simulation_summary?.tail_risk_by_option?.[rec.option_id]?.[primaryMetric.key] : undefined
+    const recWin = rec ? output.simulation_summary?.win_probability_by_option?.[rec.option_id] : undefined
 
     let answer: string
-    if (clean.includes('为什么不') || clean.includes('破线') || clean.includes('不可行') || clean.includes('OPT-1')) {
+    if (clean.includes('为什么不') || clean.includes('破线') || clean.includes('不可行')) {
       if (infeasible.length === 0) {
         answer = '本次评估的全部候选方案均满足硬约束红线，推荐方案是基于多目标权重综合排序得分最高的可行解。'
       } else {
@@ -200,22 +246,31 @@ export function DecisionSurface({
         }
         answer = lines.join('\n')
       }
-    } else if (clean.includes('风险') || clean.includes('波动') || clean.includes('前提') || clean.includes('边际')) {
+    } else if (clean.includes('最坏') || clean.includes('风险') || clean.includes('波动') || clean.includes('边际')) {
       const parts: string[] = []
+      if (typeof recWin === 'number') {
+        parts.push(`推荐方案在十万级情景仿真中的胜出概率为 ${(recWin * 100).toFixed(1)}%`)
+      }
+      if (recTail && primaryMetric) {
+        parts.push(
+          `指标「${primaryMetric.label}」较差底线（95% 置信）为 ${formatDecisionMetric(recTail.var95, primaryMetric.format, primaryMetric.unit)}，极端最差 5% 均值为 ${formatDecisionMetric(recTail.cvar95, primaryMetric.format, primaryMetric.unit)}`,
+        )
+      }
       if (margins.length > 0) {
         parts.push(`临界安全边际：${margins.slice(0, 2).map((m) => m.summary || `${m.option_id} 的 ${m.label || m.variable}`).join('；')}`)
       }
-      if (output.assumptions.length > 0) {
-        parts.push(`核心前置假设：${output.assumptions.slice(0, 3).map((a) => `${a.label || a.key}=${String(a.value)}`).join('、')}`)
-      }
-      answer = parts.join('\n') || '当前未检出高风险敏感波动项，可结合上方敏感性矩阵复核边界。'
-    } else if (clean.includes('基线') || clean.includes('维持现状') || clean.includes('多赚') || clean.includes('收益')) {
+      answer = parts.join('\n') || '当前未检出高风险敏感波动项，可结合上方分布图与假设试算条复核边界。'
+    } else if (clean.includes('前置假设')) {
+      answer = output.assumptions.length > 0
+        ? output.assumptions.slice(0, 5).map((a) => `• ${a.label || a.key} = ${String(a.value)}${a.note ? `（${a.note}）` : ''}`).join('\n')
+        : '本次评估未引入额外显式前置假设，全部按已查证事实计算。'
+    } else if (clean.includes('基线') || clean.includes('维持现状') || clean.includes('收益')) {
       if (rec && base) {
         const diffs = metrics
           .slice(0, 3)
           .map((m) => {
-            const rv = formatDecisionMetric(rec.projected_metrics?.[m.key], m.format)
-            const bv = formatDecisionMetric(base.projected_metrics?.[m.key], m.format)
+            const rv = formatDecisionMetric(rec.projected_metrics?.[m.key], m.format, m.unit)
+            const bv = formatDecisionMetric(base.projected_metrics?.[m.key], m.format, m.unit)
             return `${m.label}：推荐方案 ${rv}（维持现状 ${bv}）`
           })
           .join('；')
@@ -225,12 +280,28 @@ export function DecisionSurface({
       }
     } else {
       answer = rec
-        ? `当前系统推荐 ${rec.option_id}（${rec.summary}），自动化等级 ${output.autonomy_level}，需「${output.required_approver_role || '业务负责人'}」确认。证据来源共 ${output.evidence_refs.length} 条，数据截止 ${formatDateTime(output.as_of_timestamp) || output.as_of_timestamp}。`
+        ? `当前系统推荐 ${rec.option_id}（${rec.summary}），需「${output.required_approver_role || '业务负责人'}」确认。证据来源共 ${output.evidence_refs.length} 条。`
         : `当前决策状态为「${statusMeta.label}」：${output.refusal_reason || statusMeta.summary}`
     }
     setExplainLog((prev) => [...prev, { q: clean, a: answer }])
-    setExplainQuery('')
   }
+
+  const groundingStatus = output.ui_schema?.grounding_status
+  const trustBadge =
+    groundingStatus === 'verified_data'
+      ? { label: '已查证数据驱动', cls: 'border-[var(--st-done)]/40 bg-[var(--st-done-soft)] text-[var(--st-done)]' }
+      : groundingStatus === 'mixed_assumptions'
+        ? { label: '实测数据 + 参考假设', cls: 'border-[var(--st-waiting)]/40 bg-[var(--st-waiting-soft)] text-[var(--st-waiting)]' }
+        : groundingStatus === 'hypothetical_only'
+          ? { label: '纯参考假设推演（未绑外部库）', cls: 'border-[var(--err)]/40 bg-[var(--st-failed-soft)] text-[var(--st-failed)]' }
+          : null
+  const primaryMetricSpec = metrics[0]
+  const recWinProb = recommendedOption ? output.simulation_summary?.win_probability_by_option?.[recommendedOption.option_id] : undefined
+  const recTailRisk = recommendedOption && primaryMetricSpec
+    ? output.simulation_summary?.tail_risk_by_option?.[recommendedOption.option_id]?.[primaryMetricSpec.key]
+    : undefined
+  const topMargins = output.simulation_summary?.safety_margins ?? []
+  const isJobRunning = Boolean(activeJob && (activeJob.status === 'queued' || activeJob.status === 'running'))
 
   return (
     <div className="space-y-3" data-decision-surface={mode} data-decision-id={output.decision_id}>
@@ -254,6 +325,11 @@ export function DecisionSurface({
                   {method.title}
                 </span>
               )}
+              {trustBadge && (
+                <span className={`rounded border px-1.5 py-0.5 text-2xs font-medium ${trustBadge.cls}`} data-decision-trust-badge="">
+                  {trustBadge.label}
+                </span>
+              )}
             </div>
             <h2 className="text-sm font-semibold leading-snug text-fg">{headline}</h2>
             <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-2xs text-faint">
@@ -275,6 +351,9 @@ export function DecisionSurface({
                 <MessageSquare size={11} aria-hidden /> 决策解读助手
               </button>
             )}
+            <button type="button" className="btn btn-xs btn-ghost" onClick={exportExecutiveBrief} title="导出 1 页中文高管决策简报（可打印为 PDF 或转发）" data-decision-export-brief="">
+              <Download size={11} aria-hidden /> 导出简报
+            </button>
             <button type="button" className="btn btn-xs btn-ghost" onClick={() => void copyDecisionLink()} title="复制决策直达链接">
               <Link2 size={11} aria-hidden /> 复制链接
             </button>
@@ -353,10 +432,10 @@ export function DecisionSurface({
         {explainOpen && mode !== 'audit' && (
           <div className="mt-3 space-y-2 rounded-lg border bg-elev p-3 text-2xs" data-decision-explain-drawer="">
             <div className="flex items-center justify-between gap-2">
-              <span className="font-semibold text-fg">决策解读助手（基于确定性求解结果作答，不编造数字）</span>
+              <span className="font-semibold text-fg">确定性结论快问（严格基于本次求解结果，绝不编造数字）</span>
               <div className="flex items-center gap-1.5">
                 <Link to="/chat" className="text-[var(--accent)] hover:underline">
-                  前往问数据深聊 →
+                  前往问数据继续深聊 →
                 </Link>
                 <button type="button" className="btn btn-xs btn-ghost" onClick={() => setExplainOpen(false)} aria-label="收起解读助手">
                   <X size={11} aria-hidden />
@@ -364,7 +443,12 @@ export function DecisionSurface({
               </div>
             </div>
             <div className="flex flex-wrap gap-1.5">
-              {['为什么不选不可行方案？', '推荐方案比维持现状有什么收益与代价？', '哪些前提波动最容易突破红线？'].map((q) => (
+              {[
+                '为什么不选不可行方案？',
+                '推荐方案比维持现状有什么收益与代价？',
+                '最坏 5% 风险与临界点是什么？',
+                '本次推演有哪些前置假设？',
+              ].map((q) => (
                 <button
                   key={q}
                   type="button"
@@ -376,7 +460,7 @@ export function DecisionSurface({
               ))}
             </div>
             {explainLog.length > 0 && (
-              <div ref={explainLogRef} className="max-h-40 space-y-1.5 overflow-y-auto rounded border bg-bg p-2">
+              <div ref={explainLogRef} className="max-h-44 space-y-1.5 overflow-y-auto rounded border bg-bg p-2">
                 {explainLog.map((item, i) => (
                   <div key={i} className="space-y-0.5">
                     <div className="font-medium text-fg">问：{item.q}</div>
@@ -385,36 +469,20 @@ export function DecisionSurface({
                 ))}
               </div>
             )}
-            <form
-              className="flex gap-1.5"
-              onSubmit={(e) => {
-                e.preventDefault()
-                answerDecisionQuestion(explainQuery)
-              }}
-            >
-              <input
-                aria-label="输入决策解读问题"
-                className="field flex-1 text-xs"
-                placeholder="输入关于方案权衡、红线原因或风险前提的问题…"
-                value={explainQuery}
-                onChange={(e) => setExplainQuery(e.target.value)}
-              />
-              <button type="submit" className="btn btn-xs btn-primary">
-                解读
-              </button>
-            </form>
           </div>
         )}
       </div>
 
-      {/* 七阶段生命周期可视化步进条 */}
-      <DecisionStageStepper
-        output={output}
-        activeJob={activeJob}
-        hasExecuted={executedFlag}
-        hasOutcome={hasOutcome}
-        onCancelJob={onCancelJob}
-      />
+      {/* 七阶段生命周期进度条：仅在后台推演运行中或审计模式下展示，避免常态干扰高管阅读结论 */}
+      {(isJobRunning || mode === 'audit') && (
+        <DecisionStageStepper
+          output={output}
+          activeJob={activeJob}
+          hasExecuted={executedFlag}
+          hasOutcome={hasOutcome}
+          onCancelJob={onCancelJob}
+        />
+      )}
 
       {/* 缺数 / 拒答与不可行方案最小修复建议 */}
       <ExceptionStateCard
@@ -426,38 +494,62 @@ export function DecisionSurface({
         onApplyMinimalFix={mode === 'workbench' ? onApplyMinimalFix : undefined}
       />
 
-      {/* 审批签批模式专属：一屏结论摘要卡 */}
-      {mode === 'approval' && recommendedOption && (
+      {/* 30 秒高管结论摘要卡（推演与签批模式统一置顶展示推荐行动、对比基线增量、胜率与最坏 5% 底线） */}
+      {mode !== 'audit' && recommendedOption && (
         <div className="space-y-2.5 rounded-lg border bg-elev p-3.5" data-decision-approval-summary="">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5 text-xs font-semibold text-fg">
+            <div className="flex flex-wrap items-center gap-1.5 text-xs font-semibold text-fg">
               <CheckCircle2 size={14} className="text-[var(--st-done)]" aria-hidden />
-              系统推荐方案：{recommendedOption.option_id}
+              <span>系统建议采纳 {recommendedOption.option_id}</span>
+              {typeof recWinProb === 'number' && (
+                <span className="rounded bg-[var(--st-done-soft)] px-1.5 py-0.5 text-2xs font-medium text-[var(--st-done)]">
+                  仿真胜率 {(recWinProb * 100).toFixed(1)}%
+                </span>
+              )}
+              {recTailRisk && primaryMetricSpec && (
+                <span className="rounded bg-[var(--st-waiting-soft)] px-1.5 py-0.5 text-2xs font-medium text-[var(--st-waiting)]">
+                  最差 5% 均值：{formatDecisionMetric(recTailRisk.cvar95, primaryMetricSpec.format, primaryMetricSpec.unit)}
+                </span>
+              )}
             </div>
             <span className="text-2xs text-dim">审批角色：{output.required_approver_role || '业务负责人'}</span>
           </div>
           <div className="text-sm font-medium leading-relaxed text-fg">{recommendedOption.summary}</div>
           <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
-            {metrics.slice(0, 4).map((m) => (
-              <div key={m.key} className="rounded border bg-panel px-2.5 py-2">
-                <div className="text-2xs text-faint">{m.label}</div>
-                <div className="tnum mt-0.5 text-sm font-semibold text-fg">
-                  {formatDecisionMetric(recommendedOption.projected_metrics?.[m.key], m.format)}
+            {metrics.slice(0, 4).map((m) => {
+              const delta = recommendedOption.metric_deltas_vs_baseline?.[m.key]
+              return (
+                <div key={m.key} className="rounded border bg-panel px-2.5 py-2">
+                  <div className="text-2xs text-faint">{m.label}</div>
+                  <div className="tnum mt-0.5 text-sm font-semibold text-fg">
+                    {formatDecisionMetric(recommendedOption.projected_metrics?.[m.key], m.format, m.unit)}
+                  </div>
+                  {!recommendedOption.is_baseline && delta != null && Math.abs(delta) > 1e-9 && (
+                    <div className="tnum text-2xs text-dim">
+                      较维持现状 {formatMetricDelta(delta, m.format, m.unit)}
+                    </div>
+                  )}
                 </div>
-              </div>
-            ))}
+              )
+            })}
           </div>
+          {topMargins.length > 0 && (
+            <div className="rounded border bg-panel px-2.5 py-1.5 text-2xs text-dim">
+              <strong className="text-fg">头号临界风险提示：</strong>
+              {topMargins[0].summary || `${topMargins[0].option_id} 的 ${topMargins[0].label || topMargins[0].variable} 临界值 ${String(topMargins[0].breach_threshold ?? '—')}`}
+            </div>
+          )}
         </div>
       )}
 
-      {/* 方案权衡对比矩阵（支持 What-If 与基准差异对比） */}
+      {/* 方案权衡对比矩阵（签批模式下亦完整保留利弊权衡与区间，杜绝盲签） */}
       <OptionComparisonMatrix
         output={output}
         baselineOutput={baselineOutput}
         selectedOptionId={selectedOptionId}
         onSelectOption={mode !== 'audit' ? setSelectedOptionId : undefined}
         selectable={mode !== 'audit' && output.status === 'RECOMMENDED'}
-        compact={mode === 'approval'}
+        compact={false}
       />
 
       {/* 推演模式：行业可视化插槽 + What-If 假设滑块 */}

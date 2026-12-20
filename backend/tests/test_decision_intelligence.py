@@ -1913,11 +1913,188 @@ async def test_cross_industry_100k_mc_catalog_guard_ontology_actions_and_chat_de
                 table="inv_snap",
                 problem="基于库存数据评估扩容方案",
                 mc_trials=10_000,
+                use_llm=False,
             )
             assert draft_data["data_profile"].get("table", {}).get("sampled_rows") == 2
     finally:
         async with SessionLocal() as db:
             await db.execute(delete(CatalogNote).where(CatalogNote.table_name == "inv_snap"))
             await db.execute(delete(CanonicalEntity).where(CanonicalEntity.key == ekey))
+            await db.execute(delete(DataSource).where(DataSource.name == ds_name))
+            await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_turn_context_real_unit_footfall_modeling_and_llm_ast_gate(tmp_path: Path):
+    """回归覆盖：问数 ConversationTurn 真实取证、张园客流保单位不误判制造业报价、表列语义挑选与 LLM AST 门禁。"""
+    import sqlite3
+    import uuid
+    from sqlalchemy import delete
+
+    from agentlab_harness.decision.composer import _validate_and_normalize_llm_draft
+    from agentlab_sdk import AsyncHarnessClient
+    from app.core.artifact_store import put_json
+    from app.data.catalog import QUERY_SNAPSHOT_KIND
+    from app.db.base import SessionLocal, init_db
+    from app.db.models import Artifact, Conversation, ConversationTurn, DataSource, Run
+    from app.main import app as fastapi_app
+
+    await init_db()
+
+    db_file = tmp_path / "zhangyuan_test.db"
+    conn = sqlite3.connect(str(db_file))
+    conn.execute("CREATE TABLE footfall_daily_stat (stat_date TEXT, mmbl_sys REAL, zy_total_sys REAL)")
+    conn.execute(
+        "INSERT INTO footfall_daily_stat VALUES "
+        "('2026-12-01', 11000, 22000), ('2026-12-02', 11500, 23000), ('2026-12-03', 10500, 21000)"
+    )
+    conn.commit()
+    conn.close()
+
+    ds_name = f"zy_test_{uuid.uuid4().hex[:6]}"
+    conv_id = f"conv_{uuid.uuid4().hex[:10]}"
+    run_id = f"run_{uuid.uuid4().hex[:10]}"
+    turn_id = f"turn_{uuid.uuid4().hex[:10]}"
+    art_id = await put_json(
+        {
+            "source": ds_name,
+            "sql": "SELECT stat_date, zy_total_sys FROM footfall_daily_stat ORDER BY stat_date DESC LIMIT 3",
+            "columns": ["stat_date", "zy_total_sys"],
+            "rows": [["2026-12-03", 21000], ["2026-12-02", 23000], ["2026-12-01", 22000]],
+            "row_count": 3,
+            "truncated": False,
+        },
+        kind=QUERY_SNAPSHOT_KIND,
+        run_id=run_id,
+        node_id="agent1",
+    )
+
+    async with SessionLocal() as db:
+        db.add(
+            DataSource(
+                name=ds_name,
+                kind="sqlite",
+                database=str(db_file),
+                enabled=True,
+                schema_cache={
+                    "tables": {
+                        "footfall_daily_stat": {
+                            "columns": [{"name": "stat_date"}, {"name": "mmbl_sys"}, {"name": "zy_total_sys"}]
+                        }
+                    }
+                },
+            )
+        )
+        db.add(Conversation(id=conv_id, kind="chat", title="张园客流分析"))
+        db.add(Run(id=run_id, workflow_id=None, status="done"))
+        db.add(
+            ConversationTurn(
+                id=turn_id,
+                conversation_id=conv_id,
+                seq=1,
+                question="张园昨天的客流量如何？周末要不要做快闪活动？",
+                answer="张园近三日日均客流约 22,000 人，昨日为 21,000 人。",
+                run_id=run_id,
+                status="done",
+            )
+        )
+        await db.commit()
+
+    try:
+        async with AsyncHarnessClient.embedded(app=fastapi_app) as sdk:
+            # 1. grounding-catalog?turn_id=... 必须真实读取 ConversationTurn 并返回建议预选，不再报 Turn ImportError
+            cat = await sdk.decisions.grounding_catalog(turn_id=turn_id)
+            tc = cat.get("turn_context")
+            assert tc is not None and tc["turn_id"] == turn_id
+            assert tc["query_count"] == 1
+            assert "footfall_daily_stat" in tc["tables"]
+            assert tc["suggestions"]["datasource"] == ds_name
+            assert tc["suggestions"]["table"] == "footfall_daily_stat"
+
+            # 2. 张园包含「急单」二字的问题绝不能误判为制造业急单报价模板！
+            zy_draft = await sdk.decisions.draft(
+                mode="problem",
+                problem="张园有企业包场活动急单，怎么评估客流承接与活动投入？",
+                mc_trials=10_000,
+                use_llm=False,
+            )
+            assert zy_draft["decision_request"]["method_id"] == "universal-scenario-decision@1.0.0"
+            assert zy_draft["archetype"] == "metric_operations"
+            assert "制造业" not in zy_draft["archetype_label"]
+
+            # 3. 从问数轮次 + 张园客流表起草决策：优先选中 zy_total_sys（非 mmbl_sys），保留单位「人」且不伪造 base_revenue
+            turn_draft = await sdk.decisions.draft(
+                mode="turn",
+                turn_id=turn_id,
+                datasource=ds_name,
+                table="footfall_daily_stat",
+                mc_trials=10_000,
+                use_llm=False,
+            )
+            assert not any("cannot import name 'Turn'" in n for n in turn_draft.get("notes") or [])
+            assert turn_draft["data_profile"]["table"]["primary_column"] == "zy_total_sys"
+            assert "base_revenue" not in turn_draft["decision_request"].get("fact_bindings", {})
+            assert turn_draft["editable_facts"][0]["unit"] == "人"
+            assert turn_draft["editable_facts"][0]["is_assumption"] is False
+
+            ev = await sdk.decisions.evaluate(turn_draft["decision_request"])
+            assert ev["status"] == "RECOMMENDED"
+            ui_metrics = ev["ui_schema"]["primary_metrics"]
+            assert any(m.get("key") == "projected_metric" and m.get("unit") == "人" for m in ui_metrics)
+
+        # 4. LLM 语义建模 AST 校验门禁：通过合法自定义模型，拒收不安全代码或无差异死公式
+        good_llm = _validate_and_normalize_llm_draft(
+            {
+                "archetype_label": "张园周末快闪与夜间延时运营权衡",
+                "problem_summary": "评估张园周末快闪市集与夜间延时运营的客流与投入产出",
+                "approver_role": "园区运营总监与财务经理",
+                "baseline_facts": {
+                    "daily_footfall": {"label": "日均客流基线", "value": 22000, "unit": "人", "source": "footfall_daily_stat", "is_assumption": False},
+                    "avg_spend": {"label": "人均消费贡献", "value": 35, "unit": "元/人", "source": "参考假设", "is_assumption": True},
+                },
+                "options_spec": [
+                    {"option_id": "OPT-1", "summary": "主题快闪 + 夜间延时至 22 点", "is_baseline": False, "params": {"uplift": 0.22, "budget": 80000}, "trade_offs": ["客流增量高但人力成本上升"]},
+                    {"option_id": "OPT-2", "summary": "维持常规运营", "is_baseline": True, "params": {"uplift": 0.0, "budget": 0}, "trade_offs": ["零额外投入"]},
+                ],
+                "metric_formulas": {
+                    "projected_footfall": "daily_footfall * (1 + uplift * (1 + demand_shock))",
+                    "net_contribution_cny": "(projected_footfall - daily_footfall) * avg_spend - budget * (1 + cost_shock)",
+                },
+                "ui_metrics_spec": [
+                    {"key": "projected_footfall", "label": "预计日均客流", "unit": "人", "format": "number", "direction": "maximize"},
+                    {"key": "net_contribution_cny", "label": "预计净贡献", "unit": "元", "format": "currency_cny", "direction": "maximize"},
+                ],
+                "objectives": [
+                    {"name": "projected_footfall", "direction": "maximize", "weight": 0.5},
+                    {"name": "net_contribution_cny", "direction": "maximize", "weight": 0.5},
+                ],
+                "hard_constraints": ["projected_footfall >= 18000"],
+            },
+            clean_problem="张园周末快闪评估",
+            empirical_cv=0.10,
+        )
+        assert good_llm is not None
+        assert good_llm["facts"]["approver_role"] == "园区运营总监与财务经理"
+        assert good_llm["facts"]["ui_metrics_spec"][0]["unit"] == "人"
+
+        bad_llm = _validate_and_normalize_llm_draft(
+            {
+                "baseline_facts": {"x": 100},
+                "options_spec": [
+                    {"summary": "A", "params": {"k": 1}},
+                    {"summary": "B", "is_baseline": True, "params": {"k": 0}},
+                ],
+                "metric_formulas": {"bad": "__import__('os').system('echo hacked')"},
+            },
+            clean_problem="hack",
+            empirical_cv=0.1,
+        )
+        assert bad_llm is None
+    finally:
+        async with SessionLocal() as db:
+            await db.execute(delete(Artifact).where(Artifact.id == art_id))
+            await db.execute(delete(ConversationTurn).where(ConversationTurn.id == turn_id))
+            await db.execute(delete(Run).where(Run.id == run_id))
+            await db.execute(delete(Conversation).where(Conversation.id == conv_id))
             await db.execute(delete(DataSource).where(DataSource.name == ds_name))
             await db.commit()

@@ -38,6 +38,10 @@ import type {
   DecisionStatus,
   HarnessCalibrationProposal,
   HarnessCounterfactualFix,
+  HarnessDecisionDraftResult,
+  HarnessDecisionEditableFact,
+  HarnessDecisionEditableOption,
+  HarnessDecisionEditablePolicy,
   HarnessDecisionExecutionResult,
   HarnessDecisionFactField,
   HarnessDecisionJob,
@@ -46,6 +50,7 @@ import type {
   HarnessDecisionOutput,
   HarnessDecisionReservation,
   HarnessDecisionTrigger,
+  HarnessDecisionTurnContext,
   HarnessPolicyReplayReport,
   OverrideReasonCode,
 } from '../api/harness'
@@ -63,6 +68,7 @@ import {
   formatTtlCountdown,
   resolveMetricSpecs,
 } from '../decision/DecisionPrimitives'
+import { DecisionDraftCard } from '../decision/DecisionDraftCard'
 import { DecisionSurface, type DecisionRoleProfile, type DecisionSurfaceMode } from '../decision/DecisionSurface'
 
 type PageTab = 'workbench' | 'approval' | 'audit' | 'ops'
@@ -77,10 +83,10 @@ const MC_TRIAL_OPTIONS = [
 ]
 
 const PROBLEM_EXAMPLES = [
+  { label: '园区/门店客流提升', text: '近期周末日均客流较上周有所回落，应该投入预算做主题快闪活动、小范围夜间延时试点，还是维持常规运营？' },
   { label: 'SaaS 续费定价折扣', text: 'SaaS 续费季我们要不要给年付客户打 85 折换现金流，还是采取分层优惠或微幅提价？' },
   { label: '营销预算 100 万分配', text: 'Q4 营销预算 100 万，应该如何在核心搜索增长、老客复购运营与新渠道探索三个方向进行预算分配？' },
   { label: '客服/算力扩容与 SLA', text: '大促旺季工单峰值翻倍，要不要一步到位扩招固定人力，还是采用核心扩容叠加弹性外包降低 SLA 违约风险？' },
-  { label: '制造业急单报价门禁', text: '大客户请求 7 天内紧急加单 500 套组件，目标单价 420 元，应该全量接单、分批提价还是拒单？' },
 ]
 
 interface ScenarioPreset {
@@ -308,16 +314,24 @@ export function DecisionsPage() {
   // Workbench 入口模式（问题驱动 / 数据驱动 / 模板表单）与十万级仿真配置
   const modeParam = searchParams.get('mode') as EntryMode | null
   const turnIdParam = searchParams.get('turnId')?.trim() || ''
+  const metricParam = searchParams.get('metric')?.trim() || ''
   const [entryMode, setEntryMode] = useState<EntryMode>(() => {
     if (modeParam === 'data' || turnIdParam) return 'data'
     if (modeParam === 'template') return 'template'
     return 'problem'
   })
   const [problemPrompt, setProblemPrompt] = useState(
-    () => searchParams.get('trigger')?.trim() || PROBLEM_EXAMPLES[0].text,
+    () => searchParams.get('trigger')?.trim() || '',
   )
   const [mcTrials, setMcTrials] = useState<number>(100000)
   const [draftBusy, setDraftBusy] = useState(false)
+  const [pendingDraft, setPendingDraft] = useState<HarnessDecisionDraftResult | null>(null)
+  const [draftEditableFacts, setDraftEditableFacts] = useState<HarnessDecisionEditableFact[]>([])
+  const [draftEditablePolicy, setDraftEditablePolicy] = useState<HarnessDecisionEditablePolicy[]>([])
+  const [draftEditableOptions, setDraftEditableOptions] = useState<HarnessDecisionEditableOption[]>([])
+  const [draftModifiedFactKeys, setDraftModifiedFactKeys] = useState<string[]>([])
+  const [turnContext, setTurnContext] = useState<HarnessDecisionTurnContext | null>(null)
+  const [metricSearch, setMetricSearch] = useState('')
   const [draftSummary, setDraftSummary] = useState<{
     archetypeLabel: string
     notes: string[]
@@ -422,14 +436,14 @@ export function DecisionsPage() {
   const [showAllReservations, setShowAllReservations] = useState(false)
   const [triggers, setTriggers] = useState<HarnessDecisionTrigger[]>([])
   const [opsLoading, setOpsLoading] = useState(false)
-  const [trgName, setTrgName] = useState('急单自动门禁')
-  const [trgEventType, setTrgEventType] = useState('order.urgent_created')
-  const [trgCondField, setTrgCondField] = useState('order_qty')
+  const [trgName, setTrgName] = useState('业务指标异动自动推演')
+  const [trgEventType, setTrgEventType] = useState('metric.anomaly_detected')
+  const [trgCondField, setTrgCondField] = useState('baseline_metric')
   const [trgCondOp, setTrgCondOp] = useState('>=')
-  const [trgCondVal, setTrgCondVal] = useState('200')
+  const [trgCondVal, setTrgCondVal] = useState('1000')
   const [trgRawCondMode, setTrgRawCondMode] = useState(false)
-  const [trgRawCond, setTrgRawCond] = useState('order_qty >= 200')
-  const [trgMethodId, setTrgMethodId] = useState('mfg-order-quote-gate@1.0.0')
+  const [trgRawCond, setTrgRawCond] = useState('baseline_metric >= 1000')
+  const [trgMethodId, setTrgMethodId] = useState('universal-scenario-decision@1.0.0')
   const [trgCooldown, setTrgCooldown] = useState('60')
   const [trgShadow, setTrgShadow] = useState(true)
   const [trgBusy, setTrgBusy] = useState(false)
@@ -709,9 +723,36 @@ export function DecisionsPage() {
     void loadMethods()
     void loadLogsAndCalibration()
     void api.harness
-      .getDecisionGroundingCatalog()
+      .getDecisionGroundingCatalog(turnIdParam || undefined)
       .then((cat) => {
-        if (alive && cat) setGroundCatalog(cat)
+        if (!alive || !cat) return
+        setGroundCatalog({
+          metrics: cat.metrics ?? [],
+          entities: cat.entities ?? [],
+          datasources: cat.datasources ?? [],
+          caliber_workflows: cat.caliber_workflows ?? [],
+        })
+        const tc = cat.turn_context ?? null
+        setTurnContext(tc)
+        const availKeys = new Set((cat.metrics ?? []).map((m) => m.key))
+        const preMetrics: string[] = []
+        if (metricParam && availKeys.has(metricParam)) preMetrics.push(metricParam)
+        if (tc?.suggestions?.metric_keys?.length) {
+          for (const mk of tc.suggestions.metric_keys) {
+            if (availKeys.has(mk) && !preMetrics.includes(mk)) preMetrics.push(mk)
+          }
+        }
+        if (preMetrics.length > 0) setDataPickMetrics(preMetrics)
+        if (tc?.suggestions?.datasource) {
+          setDataPickDs(tc.suggestions.datasource)
+          if (tc.suggestions.table) setDataPickTable(tc.suggestions.table)
+        }
+        if (tc?.suggestions?.entity_keys?.length) {
+          setDataPickEntities(tc.suggestions.entity_keys)
+        }
+        if (!triggerParam && tc?.suggestions?.problem_hint) {
+          setProblemPrompt(tc.suggestions.problem_hint)
+        }
       })
       .catch(() => {})
     if (tab === 'ops') void loadOps(false)
@@ -754,6 +795,46 @@ export function DecisionsPage() {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isBuilder])
+
+  // 当 URL 携带新的 turnId 或 metric 参数跳转时，实时同步问数上下文并自动预选对应表与口径
+  useEffect(() => {
+    if (!isBuilder || (!turnIdParam && !metricParam)) return
+    let alive = true
+    void api.harness
+      .getDecisionGroundingCatalog(turnIdParam || undefined)
+      .then((cat) => {
+        if (!alive || !cat) return
+        setGroundCatalog({
+          metrics: cat.metrics ?? [],
+          entities: cat.entities ?? [],
+          datasources: cat.datasources ?? [],
+          caliber_workflows: cat.caliber_workflows ?? [],
+        })
+        const tc = cat.turn_context ?? null
+        setTurnContext(tc)
+        const availKeys = new Set((cat.metrics ?? []).map((m) => m.key))
+        const preMetrics: string[] = []
+        if (metricParam && availKeys.has(metricParam)) preMetrics.push(metricParam)
+        if (tc?.suggestions?.metric_keys?.length) {
+          for (const mk of tc.suggestions.metric_keys) {
+            if (availKeys.has(mk) && !preMetrics.includes(mk)) preMetrics.push(mk)
+          }
+        }
+        if (preMetrics.length > 0) setDataPickMetrics(preMetrics)
+        if (tc?.suggestions?.datasource) {
+          setDataPickDs(tc.suggestions.datasource)
+          if (tc.suggestions.table) setDataPickTable(tc.suggestions.table)
+        }
+        if (tc?.suggestions?.entity_keys?.length) setDataPickEntities(tc.suggestions.entity_keys)
+        if (!triggerParam && tc?.suggestions?.problem_hint) {
+          setProblemPrompt(tc.suggestions.problem_hint)
+        }
+      })
+      .catch(() => {})
+    return () => {
+      alive = false
+    }
+  }, [isBuilder, turnIdParam, metricParam, triggerParam])
 
   useOnReconnect(() => {
     if (isBuilder) {
@@ -949,6 +1030,12 @@ export function DecisionsPage() {
       )
       const refs = Array.isArray(req.context_refs) ? (req.context_refs as string[]) : []
       setContextRefsText(refs.join('\n'))
+      setPendingDraft(res)
+      setDraftEditableFacts(res.editable_facts ?? [])
+      setDraftEditablePolicy(res.editable_policy ?? [])
+      setDraftEditableOptions(res.editable_options ?? [])
+      setDraftModifiedFactKeys([])
+      if (res.turn_context) setTurnContext(res.turn_context)
       setDraftSummary({
         archetypeLabel: res.archetype_label,
         notes: res.notes ?? [],
@@ -971,16 +1058,88 @@ export function DecisionsPage() {
         }
         const job = await api.harness.createDecisionJob({ kind: 'evaluate', request: evalPayload })
         attachEvalJobStream(job)
-        toast.ok(`已按「${res.archetype_label}」自动建模并启动 ${mcTrials.toLocaleString('zh-CN')} 次向量化仿真`)
+        toast.ok(`已按「${res.archetype_label}」完成建模并启动 ${mcTrials.toLocaleString('zh-CN')} 次向量化仿真`)
       } else {
-        setEntryMode('template')
-        if (Array.isArray(reqFacts.options_spec)) setDevJsonMode(true)
-        toast.ok(`已生成「${res.archetype_label}」决策模型草稿，可在左侧微调后推演`)
+        setOutput(null)
+        toast.ok(`已生成「${res.archetype_label}」决策模型草案，请在右侧核对参数后执行推演`)
       }
     } catch (e) {
       toast.error(e)
     } finally {
       setDraftBusy(false)
+    }
+  }
+
+  const updateDraftFactValue = (key: string, value: number) => {
+    setDraftEditableFacts((prev) => prev.map((f) => (f.key === key ? { ...f, value } : f)))
+    setDraftModifiedFactKeys((prev) => (prev.includes(key) ? prev : [...prev, key]))
+    // 若用户调高了计划预算且超过默认预算红线上限，同步抬升红线上限，避免隐藏上限误判不可行
+    if ((key === 'action_budget_cny' || key === 'investment_cny') && value > 0) {
+      setDraftEditablePolicy((prev) =>
+        prev.map((ep) =>
+          ep.key === 'max_investment_cny' && value > ep.value
+            ? { ...ep, value: Math.ceil(value * 1.25) }
+            : ep,
+        ),
+      )
+    }
+  }
+
+  const updateDraftPolicyValue = (key: string, value: number) => {
+    setDraftEditablePolicy((prev) => prev.map((p) => (p.key === key ? { ...p, value } : p)))
+  }
+
+  const updateDraftOptionSummary = (optionId: string, summary: string) => {
+    setDraftEditableOptions((prev) => prev.map((o) => (o.option_id === optionId ? { ...o, summary } : o)))
+  }
+
+  const confirmAndRunDraft = async () => {
+    if (!pendingDraft) return
+    const baseReq = pendingDraft.decision_request ?? {}
+    const baseFacts = { ...((baseReq.facts as Record<string, unknown>) ?? {}) }
+    for (const ef of draftEditableFacts) {
+      baseFacts[ef.key] = ef.value
+    }
+    const basePolicy = { ...((baseReq.policy_overrides as Record<string, unknown>) ?? {}) }
+    for (const ep of draftEditablePolicy) {
+      basePolicy[ep.key] = ep.value
+    }
+    if (Array.isArray(baseFacts.options_spec) && draftEditableOptions.length > 0) {
+      const byId = new Map(draftEditableOptions.map((o) => [o.option_id, o]))
+      baseFacts.options_spec = (baseFacts.options_spec as Array<Record<string, unknown>>).map((raw) => {
+        const oid = String(raw.option_id ?? '')
+        const edited = byId.get(oid)
+        return edited ? { ...raw, summary: edited.summary } : raw
+      })
+    }
+    // 用户在核对卡手动改过的字段，不再被旧的自动 sql:// 绑定覆盖回去
+    const rawBindings = { ...((baseReq.fact_bindings as Record<string, string>) ?? {}) }
+    for (const mk of draftModifiedFactKeys) {
+      delete rawBindings[mk]
+    }
+    const evalPayload = {
+      ...baseReq,
+      ...(autonomyOverride ? { autonomy_level: autonomyOverride } : {}),
+      facts: baseFacts,
+      policy_overrides: basePolicy,
+      fact_bindings: rawBindings,
+      shadow: shadowMode,
+      simulation_config: {
+        ...((baseReq.simulation_config as Record<string, unknown>) ?? {}),
+        explore_action_space: exploreSpace,
+        mc_trials: mcTrials,
+        run_monte_carlo: mcTrials > 0,
+      },
+    }
+    setDraftSummary((prev) => (prev ? { ...prev, customRequest: evalPayload } : prev))
+    setExecResult(null)
+    try {
+      const job = await api.harness.createDecisionJob({ kind: 'evaluate', request: evalPayload })
+      attachEvalJobStream(job)
+      setPendingDraft(null)
+      toast.ok(`已按确认后的模型启动 ${mcTrials.toLocaleString('zh-CN')} 次确定性推演`)
+    } catch (e) {
+      toast.error(e)
     }
   }
 
@@ -1215,6 +1374,41 @@ export function DecisionsPage() {
     }
   }
 
+  // 在已有问题驱动/数据驱动自定义模型上做局部补数或最小修复重算，保留 options_spec 与 metric_formulas 不被清空
+  const submitPatchedOrFallbackEvaluate = async (
+    extraFacts?: Record<string, unknown>,
+    extraPolicy?: Record<string, unknown>,
+  ) => {
+    const persistedReq = (activeLog?.request ?? draftSummary?.customRequest) as Record<string, unknown> | null
+    const persistedFacts = (persistedReq?.facts as Record<string, unknown> | undefined) ?? undefined
+    if (persistedReq && (Array.isArray(persistedFacts?.options_spec) || persistedFacts?.metric_formulas)) {
+      const mergedFacts = { ...(persistedFacts ?? {}), ...(extraFacts ?? {}) }
+      const mergedPolicy = {
+        ...((persistedReq.policy_overrides as Record<string, unknown>) ?? {}),
+        ...(extraPolicy ?? {}),
+      }
+      const cleanedBindings = { ...((persistedReq.fact_bindings as Record<string, string>) ?? {}) }
+      for (const k of Object.keys(extraFacts ?? {})) delete cleanedBindings[k]
+      setExecResult(null)
+      try {
+        const job = await api.harness.createDecisionJob({
+          kind: 'evaluate',
+          request: {
+            ...persistedReq,
+            facts: mergedFacts,
+            policy_overrides: mergedPolicy,
+            fact_bindings: cleanedBindings,
+          },
+        })
+        attachEvalJobStream(job)
+      } catch (e) {
+        toast.error(e)
+      }
+      return
+    }
+    await submitBackgroundEvaluate(extraFacts, extraPolicy)
+  }
+
   const handleSupplyMissingFacts = (supplied: Record<string, unknown>) => {
     setFactValues((prev) => ({
       ...prev,
@@ -1226,7 +1420,7 @@ export function DecisionsPage() {
     } catch {
       /* 忽略 */
     }
-    void submitBackgroundEvaluate(supplied)
+    void submitPatchedOrFallbackEvaluate(supplied)
   }
 
   const handleApplyMinimalFix = (fix: HarnessCounterfactualFix) => {
@@ -1236,13 +1430,14 @@ export function DecisionsPage() {
       min_margin: 'min_margin',
     }
     const targetKey = keyMap[fix.variable] ?? fix.variable
-    if (targetKey === 'min_margin') {
-      setPolicyValues((prev) => ({ ...prev, min_margin: (fix.required_value * 100).toFixed(1) }))
-      void submitBackgroundEvaluate(undefined, { min_margin: fix.required_value })
+    if (targetKey === 'min_margin' || targetKey === 'min_margin_rate' || targetKey === 'max_investment_cny') {
+      const displayVal = targetKey.includes('margin') ? (fix.required_value * 100).toFixed(1) : String(fix.required_value)
+      setPolicyValues((prev) => ({ ...prev, [targetKey]: displayVal }))
+      void submitPatchedOrFallbackEvaluate(undefined, { [targetKey]: fix.required_value })
       return
     }
     setFactValues((prev) => ({ ...prev, [targetKey]: String(fix.required_value) }))
-    void submitBackgroundEvaluate({ [targetKey]: fix.required_value })
+    void submitPatchedOrFallbackEvaluate({ [targetKey]: fix.required_value })
   }
 
   const openLogDetail = async (rec: HarnessDecisionLogRecord, targetMode: DecisionSurfaceMode) => {
@@ -1780,25 +1975,18 @@ export function DecisionsPage() {
                         />
                         <span>影子模式（仅演练留痕）</span>
                       </label>
-                      <button
-                        type="button"
-                        className="text-[var(--accent)] hover:underline"
-                        disabled={draftBusy}
-                        onClick={() => void runDraftAndEvaluate('problem', false)}
-                      >
-                        仅生成草稿先核对参数 →
-                      </button>
+                      <span className="text-faint">先核对业务事实与假设，再执行仿真</span>
                     </div>
 
                     <button
                       type="button"
                       className="btn btn-sm btn-primary w-full justify-center"
                       disabled={draftBusy || isEvalRunning}
-                      onClick={() => void runDraftAndEvaluate('problem', true)}
+                      onClick={() => void runDraftAndEvaluate('problem', false)}
                       data-decision-problem-run=""
                     >
                       {draftBusy || isEvalRunning ? <Spinner size={12} /> : <Sparkles size={12} aria-hidden />}
-                      {draftBusy ? '正在检索口径并生成模型…' : isEvalRunning ? '后台推演执行中…' : `智能建模并执行 ${mcTrials.toLocaleString('zh-CN')} 次仿真`}
+                      {draftBusy ? '正在结合口径与语义生成决策模型…' : isEvalRunning ? '后台推演执行中…' : '智能建模并核对方案参数'}
                     </button>
 
                     {draftSummary && (
@@ -1816,44 +2004,72 @@ export function DecisionsPage() {
                 {entryMode === 'data' && (
                   <div className="space-y-3" data-decision-data-entry="">
                     {turnIdParam && (
-                      <div className="rounded border border-[var(--accent)]/40 bg-accent-soft/15 px-2.5 py-2 text-2xs text-fg">
-                        已关联问数轮次证据快照（<span className="mono">{turnIdParam.slice(0, 10)}</span>），系统将直接复用该轮实测数据拟合分布。
+                      <div className="space-y-1 rounded border border-[var(--accent)]/40 bg-accent-soft/15 px-2.5 py-2 text-2xs text-fg">
+                        <div className="font-medium">
+                          已关联问数轮次（<span className="mono">{turnIdParam.slice(0, 10)}</span>）
+                        </div>
+                        {turnContext ? (
+                          <div className="text-dim">
+                            问题：「{turnContext.question}」· 已自动匹配 {turnContext.matched_metrics.length} 项口径、{turnContext.tables.length} 张表
+                          </div>
+                        ) : (
+                          <div className="text-dim">将直接复用该轮实测数据与查询快照拟合分布。</div>
+                        )}
                       </div>
                     )}
 
                     {/* 选择受管口径指标 */}
                     <div className="space-y-1">
                       <div className="flex items-center justify-between text-2xs">
-                        <span className="font-medium text-fg">1. 勾选受管口径指标（自动拉取历史波动）</span>
-                        <span className="text-faint">{groundCatalog.metrics.length} 项可用</span>
+                        <span className="font-medium text-fg">1. 勾选受管口径指标（自动保留真实单位与波动）</span>
+                        <span className="text-faint">已选 {dataPickMetrics.length} / {groundCatalog.metrics.length}</span>
                       </div>
+                      {groundCatalog.metrics.length > 6 && (
+                        <input
+                          type="text"
+                          aria-label="筛选受管口径指标"
+                          className="field py-1 text-2xs"
+                          placeholder="输入关键词快速筛选口径（如：客流、营收）…"
+                          value={metricSearch}
+                          onChange={(e) => setMetricSearch(e.target.value)}
+                        />
+                      )}
                       {groundCatalog.metrics.length === 0 ? (
                         <div className="rounded border bg-bg px-2.5 py-2 text-2xs text-faint">
                           暂无已启用受管口径，可前往「口径」页定义，或直接在下方选择数据表。
                         </div>
                       ) : (
                         <div className="max-h-28 space-y-1 overflow-y-auto rounded border bg-bg p-2 text-2xs">
-                          {groundCatalog.metrics.map((m) => {
-                            const checked = dataPickMetrics.includes(m.key)
-                            return (
-                              <label key={m.key} className="flex cursor-pointer items-center justify-between gap-2 rounded px-1 py-0.5 hover:bg-hover">
-                                <span className="inline-flex min-w-0 items-center gap-1.5">
-                                  <input
-                                    type="checkbox"
-                                    className="accent-[var(--accent)]"
-                                    checked={checked}
-                                    onChange={() =>
-                                      setDataPickMetrics((prev) =>
-                                        prev.includes(m.key) ? prev.filter((x) => x !== m.key) : [...prev, m.key],
-                                      )
-                                    }
-                                  />
-                                  <span className="truncate text-fg">{m.name}</span>
-                                </span>
-                                <span className="mono shrink-0 text-faint">{m.key}</span>
-                              </label>
-                            )
-                          })}
+                          {groundCatalog.metrics
+                            .filter((m) => {
+                              const kw = metricSearch.trim().toLowerCase()
+                              if (!kw) return true
+                              return m.name.toLowerCase().includes(kw) || m.key.toLowerCase().includes(kw)
+                            })
+                            .map((m) => {
+                              const checked = dataPickMetrics.includes(m.key)
+                              return (
+                                <label key={m.key} className="flex cursor-pointer items-center justify-between gap-2 rounded px-1 py-0.5 hover:bg-hover">
+                                  <span className="inline-flex min-w-0 items-center gap-1.5">
+                                    <input
+                                      type="checkbox"
+                                      className="accent-[var(--accent)]"
+                                      checked={checked}
+                                      onChange={() =>
+                                        setDataPickMetrics((prev) =>
+                                          prev.includes(m.key) ? prev.filter((x) => x !== m.key) : [...prev, m.key],
+                                        )
+                                      }
+                                    />
+                                    <span className="truncate text-fg">{m.name}</span>
+                                  </span>
+                                  <span className="shrink-0 text-faint">
+                                    {m.unit ? `${m.unit} · ` : ''}
+                                    <span className="mono">{m.key}</span>
+                                  </span>
+                                </label>
+                              )
+                            })}
                         </div>
                       )}
                     </div>
@@ -1941,19 +2157,19 @@ export function DecisionsPage() {
                         type="button"
                         className="btn btn-sm btn-primary flex-1 justify-center"
                         disabled={draftBusy || isEvalRunning}
-                        onClick={() => void runDraftAndEvaluate('data', true)}
+                        onClick={() => void runDraftAndEvaluate('data', false)}
                         data-decision-data-run=""
                       >
                         {draftBusy || isEvalRunning ? <Spinner size={12} /> : <Database size={12} aria-hidden />}
-                        {draftBusy ? '正在读取数据拟合分布…' : '从数据生成并执行仿真'}
+                        {draftBusy ? '正在读取实测数据构建模型…' : '生成决策模型并核对参数'}
                       </button>
                       <button
                         type="button"
                         className="btn btn-sm btn-ghost"
-                        disabled={draftBusy}
-                        onClick={() => void runDraftAndEvaluate('data', false)}
+                        disabled={draftBusy || isEvalRunning}
+                        onClick={() => void runDraftAndEvaluate('data', true)}
                       >
-                        仅草拟
+                        直接推演
                       </button>
                     </div>
                   </div>
@@ -2370,6 +2586,24 @@ export function DecisionsPage() {
                 </div>
               )}
 
+              {/* 可视化模型草案核对卡（先核对真实事实与参考假设，再交由确定性引擎执行十万级仿真） */}
+              {pendingDraft && !isEvalRunning && (
+                <DecisionDraftCard
+                  draft={pendingDraft}
+                  turnContext={turnContext}
+                  editableFacts={draftEditableFacts}
+                  editablePolicy={draftEditablePolicy}
+                  editableOptions={draftEditableOptions}
+                  mcTrials={mcTrials}
+                  running={isEvalRunning}
+                  onChangeFactValue={updateDraftFactValue}
+                  onChangePolicyValue={updateDraftPolicyValue}
+                  onChangeOptionSummary={updateDraftOptionSummary}
+                  onRunConfirmed={() => void confirmAndRunDraft()}
+                  onClose={() => setPendingDraft(null)}
+                />
+              )}
+
               {output ? (
                 <DecisionSurface
                   output={output}
@@ -2393,23 +2627,128 @@ export function DecisionsPage() {
                   onApplyMinimalFix={handleApplyMinimalFix}
                   onRollback={(p) => void handleRollback(p)}
                 />
-              ) : !isEvalRunning ? (
-                <div className="rounded-lg border bg-panel p-8">
-                  <EmptyState
-                    icon={<Scale size={22} />}
-                    title="尚未生成决策推演结果"
-                    body="在左侧选择求解方法并核对业务事实，点击「开始推演评估」即可在后台运行七阶段门禁、多情景压力测试与防篡改封存；刷新或切换页面不会中断运算。"
-                    action={
+              ) : !isEvalRunning && !pendingDraft ? (
+                turnContext ? (
+                  <div className="space-y-4 rounded-lg border border-[var(--accent)]/35 bg-panel p-6 text-xs" data-decision-turn-onboarding="">
+                    <div className="flex flex-wrap items-start justify-between gap-2 border-b pb-3">
+                      <div className="space-y-1">
+                        <div className="inline-flex items-center gap-1.5 text-sm font-semibold text-fg">
+                          <Database size={16} className="text-[var(--accent)]" aria-hidden />
+                          已载入问数实测数据，准备生成决策模型
+                        </div>
+                        <div className="text-2xs text-dim">
+                          问数原问题：「{turnContext.question}」
+                        </div>
+                      </div>
+                      <span className="rounded-full bg-[var(--st-done-soft)] px-2 py-0.5 text-2xs font-medium text-[var(--st-done)]">
+                        已提取 {turnContext.query_count} 条实测查询
+                      </span>
+                    </div>
+                    {turnContext.answer_excerpt && (
+                      <div className="rounded-md border bg-bg px-3 py-2.5 leading-relaxed text-dim">
+                        {turnContext.answer_excerpt}
+                      </div>
+                    )}
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      <div className="rounded-md border bg-bg p-2.5 text-2xs">
+                        <div className="font-medium text-fg">已自动预选数据资产</div>
+                        <div className="mt-1 text-dim">
+                          口径：{turnContext.matched_metrics.length > 0 ? turnContext.matched_metrics.map((m) => `${m.name}${m.unit ? `（${m.unit}）` : ''}`).join('、') : '按本轮实测列自动建模'}
+                        </div>
+                        <div className="mt-0.5 text-dim">
+                          数据表：{turnContext.tables.length > 0 ? turnContext.tables.join('、') : '使用本轮查询快照'}
+                        </div>
+                      </div>
+                      <div className="rounded-md border bg-bg p-2.5 text-2xs">
+                        <div className="font-medium text-fg">本轮实测关键数值</div>
+                        <div className="mt-1 space-y-0.5 text-dim">
+                          {turnContext.numeric_highlights.length > 0 ? (
+                            turnContext.numeric_highlights.slice(0, 3).map((h, i) => (
+                              <div key={i}>
+                                · {h.column}：最新 <span className="tnum font-medium text-fg">{h.latest.toLocaleString('zh-CN')}</span>（均值 {h.mean.toLocaleString('zh-CN')}）
+                              </div>
+                            ))
+                          ) : (
+                            <div>将结合文字结论与已选口径构建方案对比</div>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                      <span className="text-2xs text-dim">
+                        系统将保留真实业务单位，先展示可编辑的「模型草案核对卡」供你确认假设，绝不静默乱套无关行业模板。
+                      </span>
                       <button
                         type="button"
                         className="btn btn-sm btn-primary"
-                        onClick={() => void submitBackgroundEvaluate()}
+                        disabled={draftBusy}
+                        onClick={() => void runDraftAndEvaluate('data', false)}
+                        data-decision-turn-start-draft=""
                       >
-                        <Play size={12} aria-hidden /> 立即发起默认急单推演
+                        {draftBusy ? <Spinner size={12} /> : <Sparkles size={12} aria-hidden />}
+                        {draftBusy ? '正在生成决策模型…' : '基于本轮问数生成决策模型（先核对再推演）'}
                       </button>
-                    }
-                  />
-                </div>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="rounded-lg border bg-panel p-8">
+                    <EmptyState
+                      icon={<Scale size={22} />}
+                      title={
+                        entryMode === 'problem'
+                          ? '从任意业务问题出发，三步完成确定性决策推演'
+                          : entryMode === 'data'
+                            ? '从受管口径或业务数据表出发，用真实波动拟合风险分布'
+                            : `已选求解方法：${selectedMethod?.title || '跨行业通用求解器'}`
+                      }
+                      body={
+                        entryMode === 'problem'
+                          ? '① 在左侧输入你的业务问题（或点选跨行业示例） → ② 系统结合工作区真实口径生成可编辑的「模型草案核对卡」 → ③ 确认参数后由确定性引擎完成十万级情景推演与审批留痕。'
+                          : entryMode === 'data'
+                            ? '① 在左侧勾选受管口径或选择数据表 → ② 系统自动读取真实历史均值与波动率（保留原单位） → ③ 核对业务假设后执行十万级情景推演。'
+                            : '核对左侧结构化业务事实与红线策略后，即可按当前所选求解方法启动后台七阶段评估与多情景压测。'
+                      }
+                      action={
+                        entryMode === 'template' ? (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-primary"
+                            onClick={() => void submitBackgroundEvaluate()}
+                          >
+                            <Play size={12} aria-hidden /> 按当前所选模板开始推演
+                          </button>
+                        ) : entryMode === 'problem' ? (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-primary"
+                            disabled={draftBusy}
+                            onClick={() => {
+                              if (!problemPrompt.trim()) {
+                                setProblemPrompt(PROBLEM_EXAMPLES[0].text)
+                                toast.info('已为你填入示例问题，可修改后点击生成决策模型')
+                                return
+                              }
+                              void runDraftAndEvaluate('problem', false)
+                            }}
+                          >
+                            {draftBusy ? <Spinner size={12} /> : <Sparkles size={12} aria-hidden />}
+                            {problemPrompt.trim() ? '为当前问题生成决策模型' : '填入示例问题开始体验'}
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-primary"
+                            disabled={draftBusy}
+                            onClick={() => void runDraftAndEvaluate('data', false)}
+                          >
+                            {draftBusy ? <Spinner size={12} /> : <Database size={12} aria-hidden />}
+                            基于已选数据生成决策模型
+                          </button>
+                        )
+                      }
+                    />
+                  </div>
+                )
               ) : null}
             </section>
           </div>

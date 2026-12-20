@@ -1,20 +1,25 @@
-"""13m. `decision.composer` — 问题驱动（Problem-First）与数据驱动（Data-First）决策自动建模起草器。
+"""13m. `decision.composer` — 问题驱动（Problem-First）与数据/问数驱动（Data-First）决策建模起草器。
 
-打破「必须先选固定制造业模板再手填表单」的交互局限：
-1. **从业务问题入手（Problem-First）**：输入任意行业自然语言问题，自动检索工作区匹配的受管语义指标（`SemanticMetric`）
-   与标准业务实体（`CanonicalEntity`），识别并匹配最合适的垂直或跨行业通用求解器，生成可编辑的候选方案、确定性公式、
-   硬约束、概率分布与 `fact_bindings`；
-2. **从数据/口径/问数入手（Data-First）**：指定数据源物理表、受管语义指标或问数轮次 `turn_id`，通过只读守卫、
-   遮罩脱敏与数据目录防错检查拉取真实历史样本，确定性计算均值/中位数/标准差/变异系数（CV）与 P10–P90 分布，
-   自动拟合不确定性分布参数并直接长出可执行、支持十万级仿真的决策草案。
+严格遵循企业决策智能规范「理解与建模归语言模型，计算与仿真归确定性引擎」与「严禁伪造或隐式补全参数」铁律：
+1. **真实问数与数据取证**：完整读取 `ConversationTurn` 问数轮次快照、受管语义口径（保留真实名称、单位与时间序列波动）、
+   数据源物理表（参考数据目录 `CatalogNote` 列语义，避免对存量列误做 `SUM` 或把人次强行换算为人民币营收）与标准业务实体；
+2. **LLM 语义动态建模 + AST 确定性门禁**：若工作区已配置真实模型接入，则结合用户具体问题与实测数据上下文动态生成
+   贴合该业务领域的候选方案、确定性 AST 公式、真实单位指标卡与不确定性分布，并通过 `validate_expression_ast` 与
+   确定性干跑试算双门禁校验后才放行；
+3. **跨行业诚实回退建模**：未配置模型或校验不通过时，按真实指标单位自动选择「非货币运营指标推演」或跨行业通用模型，
+   明确区分「已查证真实事实」与「待业务确认的参考假设」，绝不把非制造业问题误判为工厂急单报价。
 """
 from __future__ import annotations
 
+import asyncio
+import json
 import math
 import re
+from collections.abc import Mapping
 from typing import Any
 from urllib.parse import quote
 
+from agentlab_harness.decision.constraints import ConstraintSyntaxError, validate_expression_ast
 from agentlab_harness.decision.schema import utc_iso
 
 
@@ -25,19 +30,21 @@ def _safe_float(v: Any) -> float | None:
         f = float(v)
         return f if math.isfinite(f) else None
     try:
-        f = float(str(v).strip())
+        f = float(str(v).strip().replace(",", ""))
         return f if math.isfinite(f) else None
     except (TypeError, ValueError):
         return None
 
 
 def _numeric_stats(values: list[float]) -> dict[str, Any]:
-    clean = sorted(v for v in values if math.isfinite(v))
+    clean = [v for v in values if math.isfinite(v)]
     if not clean:
         return {}
-    n = len(clean)
-    mean = sum(clean) / n
-    var = sum((x - mean) ** 2 for x in clean) / max(1, n - 1) if n > 1 else 0.0
+    latest = clean[-1]
+    ordered = sorted(clean)
+    n = len(ordered)
+    mean = sum(ordered) / n
+    var = sum((x - mean) ** 2 for x in ordered) / max(1, n - 1) if n > 1 else 0.0
     std = math.sqrt(max(0.0, var))
     cv = (std / abs(mean)) if abs(mean) > 1e-9 else 0.0
 
@@ -46,38 +53,520 @@ def _numeric_stats(values: list[float]) -> dict[str, Any]:
         lo = int(math.floor(pos))
         hi = min(n - 1, lo + 1)
         frac = pos - lo
-        return clean[lo] * (1.0 - frac) + clean[hi] * frac
+        return ordered[lo] * (1.0 - frac) + ordered[hi] * frac
 
     return {
         "count": n,
-        "sum": round(sum(clean), 4),
+        "latest": round(latest, 4),
+        "sum": round(sum(ordered), 4),
         "mean": round(mean, 4),
         "median": round(_q(0.5), 4),
         "std": round(std, 4),
         "cv": round(min(1.5, cv), 4),
-        "min": round(clean[0], 4),
+        "min": round(ordered[0], 4),
         "p10": round(_q(0.1), 4),
         "p90": round(_q(0.9), 4),
-        "max": round(clean[-1], 4),
+        "max": round(ordered[-1], 4),
     }
 
 
-def _classify_problem_archetype(problem: str) -> str:
-    """将任意自然语言决策问题路由至最匹配的跨行业或垂直决策原型。"""
+_SQL_TABLE_RE = re.compile(r"\b(?:from|join)\s+([`\"']?[A-Za-z_][A-Za-z0-9_.]*[`\"']?)", re.IGNORECASE)
+
+
+def _extract_tables_from_sql(sql_text: str) -> list[str]:
+    found: list[str] = []
+    for m in _SQL_TABLE_RE.finditer(sql_text or ""):
+        raw = m.group(1).strip("`\"'")
+        tbl = raw.split(".")[-1].strip()
+        if tbl and tbl.lower() not in ("select", "where", "lateral", "unnest") and tbl not in found:
+            found.append(tbl)
+    return found
+
+
+_CURRENCY_UNITS = ("元", "万元", "千元", "亿元", "cny", "rmb", "usd", "美元", "$", "¥")
+_NON_MFG_VENUE_TOKENS = (
+    "张园", "园区", "景区", "商场", "商圈", "门店", "客流", "人次", "快闪", "市集",
+    "包场", "展览", "演出", "文旅", "酒店", "餐饮", "活动", "夜经济", "月报", "运营",
+    "saas", "订阅", "会员", "app", "小程序", "流量", "曝光", "转化",
+)
+_EXPLICIT_MFG_TOKENS = ("产线", "加班工时", "bom", "插单", "排产", "车间", "工厂", "机台", "良率", "物料齐套")
+
+
+def _is_currency_unit(unit: str | None) -> bool:
+    u = str(unit or "").strip().lower()
+    if not u:
+        return False
+    return any(tok in u for tok in _CURRENCY_UNITS)
+
+
+def _classify_problem_archetype(
+    problem: str,
+    *,
+    primary_unit: str = "",
+    has_non_currency_metric: bool = False,
+) -> str:
+    """将自然语言问题与实测指标语义路由至最匹配的决策原型，杜绝非制造业问题误路由至工厂急单报价。"""
     q = str(problem or "").strip().lower()
-    if any(k in q for k in ("急单", "产线", "加班工时", "bom", "插单", "排产")):
+    is_non_mfg_context = any(k in q for k in _NON_MFG_VENUE_TOKENS)
+
+    if any(k in q for k in _EXPLICIT_MFG_TOKENS):
+        return "mfg_rush_order"
+    if "急单" in q and not is_non_mfg_context and not has_non_currency_metric:
         return "mfg_rush_order"
     if any(k in q for k in ("呆滞", "库龄", "清仓", "报废", "积压库存")):
         return "inv_slow_moving"
-    if any(k in q for k in ("供货商", "供应商", "采购份额", "账期", "双源")):
+    if any(k in q for k in ("供货商", "采购份额", "账期", "双源")):
         return "proc_supplier_alloc"
     if any(k in q for k in ("预算分配", "渠道分配", "投放分配", "广告预算", "资源分配", "配额分配", "人力分配", "营销预算")):
         return "universal_allocation"
+    if has_non_currency_metric or (
+        any(k in q for k in ("客流", "人次", "到访", "快闪", "市集", "园区", "张园", "门店", "夜间", "包场", "活跃", "月报"))
+        and not any(k in q for k in ("saas", "年付", "订阅"))
+    ):
+        return "metric_operations"
     if any(k in q for k in ("saas", "订阅", "续费", "年付", "会员", "套餐", "提价", "涨价", "打折", "折扣", "促销", "定价")):
         return "pricing_retention"
     if any(k in q for k in ("扩招", "招聘", "客服", "班次", "坐席", "sla", "容量", "服务器", "算力", "扩容")):
         return "capacity_sla"
     return "universal_general"
+
+
+def _pick_best_table_column(
+    col_stats: dict[str, dict[str, Any]],
+    *,
+    cat_entry: dict[str, Any] | None,
+    problem: str,
+) -> tuple[str | None, str, str, bool]:
+    """结合数据目录说明与问题文本选出最贴切的业务数值列。
+
+    返回 `(列名, 中文标签, 单位, 是否可累加 flow 列)`；绝不盲目挑选子项列或对存量列硬做 SUM。
+    """
+    if not col_stats:
+        return None, "", "", False
+
+    q_low = (problem or "").lower()
+    cols_meta = (cat_entry or {}).get("columns") if isinstance(cat_entry, Mapping) else {}
+    if not isinstance(cols_meta, Mapping):
+        cols_meta = {}
+
+    best_col: str | None = None
+    best_score = -10_000.0
+    best_label = ""
+    best_unit = ""
+    best_is_additive = True
+
+    for cname, st in col_stats.items():
+        clow = cname.lower()
+        if clow.endswith(("id", "_id", "code", "year", "month", "day", "week", "flag", "status")):
+            continue
+        if st.get("max", 0) <= 0:
+            continue
+        cinfo = cols_meta.get(cname) if isinstance(cols_meta.get(cname), Mapping) else {}
+        desc_obj = cinfo.get("description") if isinstance(cinfo, Mapping) else None
+        desc_txt = str(desc_obj.get("value") if isinstance(desc_obj, Mapping) else (desc_obj or "")).strip()
+        measure_obj = cinfo.get("measure") if isinstance(cinfo, Mapping) else None
+        measure_val = str(measure_obj.get("value") if isinstance(measure_obj, Mapping) else (measure_obj or "")).strip().lower()
+        unit_obj = cinfo.get("unit") if isinstance(cinfo, Mapping) else None
+        unit_txt = str(unit_obj.get("value") if isinstance(unit_obj, Mapping) else (unit_obj or "")).strip()
+
+        score = 10.0
+        if any(k in clow for k in ("total", "sum", "all", "revenue", "sales", "amount", "gmv", "footfall", "visitor", "cnt", "count")):
+            score += 30.0
+        if "total" in clow or "合计" in desc_txt or "总" in desc_txt:
+            score += 25.0
+        if clow in q_low or (desc_txt and any(w in q_low for w in re.findall(r"[\u4e00-\u9fff]{2,}", desc_txt))):
+            score += 40.0
+        if any(k in clow for k in ("rate", "ratio", "pct", "share", "override", "diff")):
+            score -= 18.0
+        score += math.log10(max(1.0, abs(float(st.get("mean") or 0.0)) + 1.0))
+
+        is_stock = measure_val in ("stock", "snapshot", "balance", "rate", "ratio") or any(
+            k in clow for k in ("rate", "ratio", "pct", "avg", "mean", "on_hand", "stock", "price")
+        )
+        # 推断常见业务单位
+        if not unit_txt:
+            if any(k in clow for k in ("footfall", "visitor", "people", "guest", "zy_total")) or "客流" in desc_txt or "人" in desc_txt:
+                unit_txt = "人"
+            elif any(k in clow for k in ("cnt", "count", "action", "times")) or "次数" in desc_txt:
+                unit_txt = "次"
+            elif any(k in clow for k in ("rate", "ratio", "pct", "share")):
+                unit_txt = "%"
+            elif any(k in clow for k in ("rev", "sales", "amount", "cost", "profit", "price", "gmv", "cny")):
+                unit_txt = "元"
+
+        if score > best_score:
+            best_score = score
+            best_col = cname
+            best_label = desc_txt[:24] if desc_txt else cname
+            best_unit = unit_txt
+            best_is_additive = not is_stock
+
+    return best_col, best_label, best_unit, best_is_additive
+
+
+async def inspect_turn_decision_context(
+    db: Any,
+    turn_id: str,
+    *,
+    allowed_sids: set[str] | None = None,
+) -> dict[str, Any] | None:
+    """读取问数轮次（`ConversationTurn`）的真实问题、回答摘要、查询快照统计与推荐预选资产。"""
+    from sqlalchemy import select
+    from app.api.conversations import ensure_conversation_access, turn_meta
+    from app.chat.turn_attribution import _collect_turn_query_evidence, _resolve_candidate_metric_for_turn
+    from app.data.entities import list_entities
+    from app.data.semantic_metrics import list_metrics
+    from app.db.models import ConversationTurn, DataSource
+
+    clean_tid = str(turn_id or "").strip()
+    if not clean_tid:
+        return None
+
+    turn_row = await db.get(ConversationTurn, clean_tid)
+    if turn_row is None:
+        return None
+    await ensure_conversation_access(db, turn_row.conversation_id)
+
+    ev_cat, snaps = await _collect_turn_query_evidence(db, turn=turn_row)
+    meta = dict(turn_meta(turn_row) or {})
+
+    datasources_used: list[str] = []
+    tables_used: list[str] = []
+    queries_summary: list[dict[str, Any]] = []
+    numeric_highlights: list[dict[str, Any]] = []
+
+    for alias, snap in snaps[:4]:
+        src = str(snap.get("source") or "").strip()
+        sql = str(snap.get("sql") or "").strip()
+        cols = [str(c) for c in (snap.get("columns") or [])]
+        rows = list(snap.get("rows") or [])
+        if src and src not in datasources_used:
+            datasources_used.append(src)
+        for tbl in _extract_tables_from_sql(sql):
+            if tbl not in tables_used:
+                tables_used.append(tbl)
+        col_stats: dict[str, dict[str, Any]] = {}
+        for ci, cname in enumerate(cols):
+            vals = [v for r in rows if isinstance(r, (list, tuple)) and ci < len(r) and (v := _safe_float(r[ci])) is not None]
+            if vals:
+                st = _numeric_stats(vals)
+                if st:
+                    col_stats[cname] = st
+                    if not cname.lower().endswith(("id", "_id", "year", "month", "day")) and len(numeric_highlights) < 6:
+                        numeric_highlights.append(
+                            {
+                                "query": alias,
+                                "source": src,
+                                "column": cname,
+                                "latest": st["latest"],
+                                "mean": st["mean"],
+                                "sum": st["sum"],
+                                "count": st["count"],
+                                "cv": st["cv"],
+                            }
+                        )
+        sample_rows: list[dict[str, Any]] = []
+        for r in rows[:3]:
+            if isinstance(r, (list, tuple)):
+                sample_rows.append({cols[i] if i < len(cols) else f"c{i}": r[i] for i in range(min(len(r), 8))})
+            elif isinstance(r, Mapping):
+                sample_rows.append(dict(list(r.items())[:8]))
+        queries_summary.append(
+            {
+                "alias": alias,
+                "source": src,
+                "sql": sql[:500],
+                "columns": cols[:12],
+                "row_count": int(snap.get("row_count") if snap.get("row_count") is not None else len(rows)),
+                "sample_rows": sample_rows,
+                "numeric_stats": col_stats,
+            }
+        )
+
+    # 匹配口径：优先归因树显式指标 -> grounding 命中指标 -> 表名/列名重叠 -> 问题文本匹配
+    matched_metrics: list[dict[str, Any]] = []
+    seen_mk: set[str] = set()
+    try:
+        all_metrics = await list_metrics(db, status="enabled")
+    except Exception:  # noqa: BLE001
+        all_metrics = []
+    if allowed_sids is not None:
+        all_metrics = [m for m in all_metrics if m.source_id in allowed_sids]
+    metric_by_key = {m.key: m for m in all_metrics}
+
+    def _add_metric(m_obj: Any) -> None:
+        if m_obj is None or m_obj.key in seen_mk:
+            return
+        seen_mk.add(m_obj.key)
+        matched_metrics.append(
+            {
+                "key": m_obj.key,
+                "name": m_obj.name,
+                "unit": m_obj.unit or "",
+                "source_id": m_obj.source_id,
+                "table_name": getattr(m_obj, "table_name", "") or "",
+            }
+        )
+
+    attribution_summaries: list[dict[str, Any]] = []
+    for tree in meta.get("attribution_trees") or []:
+        if not isinstance(tree, Mapping):
+            continue
+        mk = str(tree.get("metric_key") or "").strip()
+        if mk in metric_by_key:
+            _add_metric(metric_by_key[mk])
+        l0 = tree.get("stages", {}).get("l0_gate", {}) if isinstance(tree.get("stages"), Mapping) else {}
+        attribution_summaries.append(
+            {
+                "metric_key": mk,
+                "metric_name": str(tree.get("metric_name") or mk),
+                "verdict": str(l0.get("verdict_code") or tree.get("verdict") or ""),
+                "base_period": l0.get("base_period"),
+                "base_value": l0.get("base_value"),
+                "target_period": l0.get("target_period"),
+                "target_value": l0.get("target_value"),
+            }
+        )
+
+    grounding_meta = meta.get("grounding") if isinstance(meta.get("grounding"), Mapping) else {}
+    for gm in (grounding_meta.get("metrics") or []) if isinstance(grounding_meta, Mapping) else []:
+        if isinstance(gm, Mapping) and str(gm.get("key") or "") in metric_by_key:
+            _add_metric(metric_by_key[str(gm["key"])])
+
+    # 若查询命中了具体物理表，按表名与问题关键词优先匹配最相关的受管口径（避免把月报审计次数错配给客流查询）
+    tables_low = {t.lower() for t in tables_used}
+    q_low = str(getattr(turn_row, "question", "") or "").lower()
+    if tables_low:
+        scored_tbl_metrics: list[tuple[int, Any]] = []
+        for m in all_metrics:
+            mtbl = str(getattr(m, "table_name", "") or "").lower()
+            if mtbl and mtbl in tables_low:
+                sc = 10
+                if "total" in m.key.lower() or "合计" in (m.name or "") or "总" in (m.name or ""):
+                    sc += 15
+                tokens = [m.key.lower(), (m.name or "").lower(), *[str(a).lower() for a in (m.aliases or [])]]
+                if any(t and len(t) >= 2 and t in q_low for t in tokens):
+                    sc += 25
+                scored_tbl_metrics.append((sc, m))
+        scored_tbl_metrics.sort(key=lambda x: x[0], reverse=True)
+        for _, m in scored_tbl_metrics[:3]:
+            _add_metric(m)
+
+    if not matched_metrics:
+        cand = await _resolve_candidate_metric_for_turn(db, turn=turn_row)
+        if cand is not None and cand.key in metric_by_key:
+            _add_metric(cand)
+
+    # 匹配同一数据源下关联的业务实体
+    ds_ids_used: set[str] = set()
+    if datasources_used:
+        ds_rows = list((await db.execute(select(DataSource).where(DataSource.name.in_(datasources_used)))).scalars())
+        ds_ids_used = {d.id for d in ds_rows}
+    suggested_entities: list[str] = []
+    try:
+        all_ents = await list_entities(db)
+        for ent in all_ents:
+            ent_sids = {b.get("source_id") for b in (ent.bindings or []) if isinstance(b, Mapping) and b.get("source_id")}
+            if (ent_sids & ds_ids_used) or (ent.label and ent.label.lower() in q_low):
+                if ent.key not in suggested_entities:
+                    suggested_entities.append(ent.key)
+                    if len(suggested_entities) >= 3:
+                        break
+    except Exception:  # noqa: BLE001
+        pass
+
+    raw_answer = str(getattr(turn_row, "answer", "") or "").strip()
+    answer_excerpt = re.sub(r"\s+", " ", raw_answer)[:420]
+    question_text = str(getattr(turn_row, "question", "") or "").strip()
+
+    return {
+        "turn_id": turn_row.id,
+        "conversation_id": turn_row.conversation_id,
+        "question": question_text,
+        "answer_excerpt": answer_excerpt,
+        "query_count": len(ev_cat),
+        "datasources": datasources_used,
+        "tables": tables_used,
+        "queries": queries_summary,
+        "numeric_highlights": numeric_highlights,
+        "matched_metrics": matched_metrics,
+        "attribution_summaries": attribution_summaries,
+        "suggestions": {
+            "datasource": datasources_used[0] if datasources_used else "",
+            "table": tables_used[0] if tables_used else "",
+            "metric_keys": [m["key"] for m in matched_metrics[:2]],
+            "entity_keys": suggested_entities[:2],
+            "problem_hint": question_text,
+        },
+    }
+
+
+def _build_metric_operations_draft(
+    problem: str,
+    *,
+    metric_label: str,
+    metric_unit: str,
+    baseline_value: float,
+    empirical_std_pct: float,
+    baseline_source: str,
+    is_baseline_grounded: bool,
+) -> dict[str, Any]:
+    """跨行业非货币/商业运营指标情景草案（客流、活跃、门店、园区、文旅、工单、点击、转化等）。
+
+    全程保留指标真实业务名称与真实计量单位（如「人」「人次」「次」「单」），绝不强行换算为人民币营收或工厂套数。
+    """
+    unit = metric_unit.strip() or "单位"
+    label = metric_label.strip() or "核心业务指标"
+    base_val = max(1.0, float(baseline_value))
+    vol_std = max(0.06, min(0.35, float(empirical_std_pct)))
+
+    # 给出合理量级的活动/干预预算参考值，并显式标为待业务确认假设
+    default_budget = round(max(10000.0, min(500000.0, base_val * 2.0)), -3)
+    default_unit_val = 25.0 if unit in ("人", "人次") else 50.0
+
+    return {
+        "method_id": "universal-scenario-decision@1.0.0",
+        "decision_domain": "general.scenario_decision",
+        "archetype": "metric_operations",
+        "archetype_label": f"商业运营与「{label}」增长干预权衡",
+        "trigger_event": problem or f"围绕「{label}」当前实测基线评估多种运营干预方案的投入产出与波动风险",
+        "facts": {
+            "baseline_metric": round(base_val, 2),
+            "target_uplift_pct": 0.18,
+            "action_budget_cny": default_budget,
+            "unit_economic_value_cny": default_unit_val,
+            "approver_role": "业务运营负责人与财务分析联合审批",
+            "options_spec": [
+                {
+                    "option_id": "OPT-1",
+                    "summary": f"重点专题运营干预（按 100% 计划预算全量推进，全力拉动「{label}」）",
+                    "is_baseline": False,
+                    "params": {
+                        "uplift_factor": 1.0,
+                        "budget_ratio": 1.0,
+                        "execution_risk": 0.14,
+                    },
+                    "trade_offs": [f"对「{label}」拉动上限最高，但单次预算敞口最大、受外部天气或转化波动影响更明显"],
+                },
+                {
+                    "option_id": "OPT-2",
+                    "summary": f"分阶段精准试点（按 55% 计划预算投入，先做高峰时段/重点客群定向激活）",
+                    "is_baseline": False,
+                    "params": {
+                        "uplift_factor": 0.72,
+                        "budget_ratio": 0.55,
+                        "execution_risk": 0.06,
+                    },
+                    "trade_offs": ["投入产出比与抗波动稳健性最佳，但峰值拉升幅度略低于全量投入方案"],
+                },
+                {
+                    "option_id": "OPT-3",
+                    "summary": f"维持常规运营，不新增专项预算（基线方案，参考「{label}」自然均值）",
+                    "is_baseline": True,
+                    "params": {
+                        "uplift_factor": 0.0,
+                        "budget_ratio": 0.0,
+                        "execution_risk": 0.0,
+                    },
+                    "trade_offs": ["零新增预算消耗与执行风险，但难以扭转下滑趋势或释放旺季增量"],
+                },
+            ],
+            "metric_formulas": {
+                "projected_metric": "baseline_metric * max(0.3, 1 + target_uplift_pct * uplift_factor * (1 + demand_shock) - execution_risk * max(0, risk_shock))",
+                "incremental_metric": "projected_metric - baseline_metric",
+                "action_spend_cny": "action_budget_cny * budget_ratio * (1 + cost_shock)",
+                "estimated_net_value_cny": "incremental_metric * unit_economic_value_cny - action_spend_cny",
+            },
+            "ui_metrics_spec": [
+                {"key": "projected_metric", "label": f"预计{label}", "unit": unit, "format": "number", "direction": "maximize"},
+                {"key": "incremental_metric", "label": f"较基线增量", "unit": unit, "format": "number", "direction": "maximize"},
+                {"key": "action_spend_cny", "label": "预计干预预算", "unit": "元", "format": "currency_cny", "direction": "minimize"},
+                {"key": "estimated_net_value_cny", "label": "综合净贡献估算", "unit": "元", "format": "currency_cny", "direction": "maximize"},
+            ],
+            "assumptions_spec": [
+                {
+                    "key": "demand_shock",
+                    "label": f"「{label}」外部环境与需求波动",
+                    "value": 0.0,
+                    "unit": "比例",
+                    "range": [-0.4, 0.4],
+                    "note": "衡量天气、节假日或自然波动导致实际拉动偏离预期的程度",
+                },
+                {
+                    "key": "cost_shock",
+                    "label": "活动/运营执行超支系数",
+                    "value": 0.0,
+                    "unit": "比例",
+                    "range": [-0.15, 0.45],
+                    "note": "衡量物料、场地、推广或加派人力实际花费高于预算的比例",
+                },
+                {
+                    "key": "risk_shock",
+                    "label": "执行转化不及预期风险系数",
+                    "value": 0.0,
+                    "unit": "比例",
+                    "range": [-0.3, 0.8],
+                    "note": "衡量分流、拥堵或体验下滑抵消增长效果的风险",
+                },
+            ],
+            "rollback_or_followup": f"执行后请按日/周追踪「{label}」真实观测值与预算消耗，及时回填实际结果完成偏差校准。",
+        },
+        "objectives": [
+            {"name": "projected_metric", "direction": "maximize", "weight": 0.55},
+            {"name": "estimated_net_value_cny", "direction": "maximize", "weight": 0.45},
+        ],
+        "hard_constraints": [
+            "action_spend_cny <= policy_max_investment_cny",
+            "projected_metric >= baseline_metric * 0.85",
+        ],
+        "policy_overrides": {
+            "max_investment_cny": round(max(100000.0, default_budget * 1.5), 2),
+        },
+        "stress_distributions": [
+            {"variable": "demand_shock", "label": f"「{label}」历史波动分布", "kind": "normal", "mean": 0.0, "std": round(vol_std, 4), "low": -0.45, "high": 0.45, "apply_mode": "absolute"},
+            {"variable": "cost_shock", "label": "执行预算超支波动", "kind": "triangular", "mean": 0.03, "std": 0.06, "low": -0.08, "mode": 0.02, "high": 0.22, "apply_mode": "absolute"},
+            {"variable": "risk_shock", "label": "执行损耗风险波动", "kind": "normal", "mean": 0.0, "std": 0.20, "low": -0.4, "high": 0.8, "apply_mode": "absolute"},
+        ],
+        "editable_facts": [
+            {
+                "key": "baseline_metric",
+                "label": f"基准「{label}」水平",
+                "value": round(base_val, 2),
+                "unit": unit,
+                "source": baseline_source,
+                "is_assumption": not is_baseline_grounded,
+                "hint": "已从实测数据/问数快照自动带入，可直接核对" if is_baseline_grounded else "当前未绑定历史表，请替换为真实基准值",
+            },
+            {
+                "key": "action_budget_cny",
+                "label": "计划专项干预预算（全量方案）",
+                "value": default_budget,
+                "unit": "元",
+                "source": "待业务确认参考假设",
+                "is_assumption": True,
+                "hint": "请填入本次活动、推广或运营改造的实际预算上限",
+            },
+            {
+                "key": "target_uplift_pct",
+                "label": "全量方案预期提升幅度",
+                "value": 0.18,
+                "unit": "%",
+                "is_percent": True,
+                "source": "待业务确认参考假设",
+                "is_assumption": True,
+                "hint": "直接填写百分数（如 18 表示 +18%），参考过往同类活动效果",
+            },
+            {
+                "key": "unit_economic_value_cny",
+                "label": f"每新增 1 {unit} 的综合商业贡献",
+                "value": default_unit_val,
+                "unit": f"元/{unit}",
+                "source": "待业务确认参考假设",
+                "is_assumption": True,
+                "hint": "例如客单消费贡献、商户分成折算或品牌价值折算",
+            },
+        ],
+    }
 
 
 def _build_pricing_retention_draft(
@@ -86,6 +575,8 @@ def _build_pricing_retention_draft(
     base_revenue: float,
     base_cost: float,
     empirical_std_pct: float,
+    is_baseline_grounded: bool,
+    baseline_source: str,
 ) -> dict[str, Any]:
     """跨行业通用定价 / 续费折扣 / 套餐提价情景草案（SaaS、电商、零售、B2B 服务通用）。"""
     rev = max(10000.0, base_revenue)
@@ -110,14 +601,14 @@ def _build_pricing_retention_draft(
                 },
                 {
                     "option_id": "OPT-2",
-                    "summary": "分层精细化定价（核心高价值客群稳价/微调 + 续费阶梯优惠 6%）",
+                    "summary": "分层精细化定价（核心高价值客群稳价/微调 + 阶梯优惠 6%）",
                     "is_baseline": False,
                     "params": {"price_change_pct": -0.06, "volume_uplift_pct": 0.12, "churn_delta_pct": -0.02, "campaign_cost_cny": round(rev * 0.015, 2)},
                     "trade_offs": ["兼顾净利水平与留存改善，抗需求波动能力最强"],
                 },
                 {
                     "option_id": "OPT-3",
-                    "summary": "定向提价升级（套餐提价 8%，同步增加高阶权益）",
+                    "summary": "定向提价升级（提价 8%，同步增加高阶权益）",
                     "is_baseline": False,
                     "params": {"price_change_pct": 0.08, "volume_uplift_pct": -0.02, "churn_delta_pct": 0.04, "campaign_cost_cny": round(rev * 0.02, 2)},
                     "trade_offs": ["单客毛利最高，但若弹性超预期可能引发老客流失"],
@@ -136,6 +627,12 @@ def _build_pricing_retention_draft(
                 "margin_rate": "net_value_cny / max(1, projected_revenue_cny)",
                 "cash_outflow_cny": "campaign_cost_cny",
             },
+            "ui_metrics_spec": [
+                {"key": "net_value_cny", "label": "预计净利", "unit": "元", "format": "currency_cny", "direction": "maximize"},
+                {"key": "projected_revenue_cny", "label": "预计营收", "unit": "元", "format": "currency_cny", "direction": "maximize"},
+                {"key": "margin_rate", "label": "净利率", "unit": "%", "format": "percent", "direction": "maximize"},
+                {"key": "cash_outflow_cny", "label": "促销与权益投入", "unit": "元", "format": "currency_cny", "direction": "minimize"},
+            ],
         },
         "objectives": [
             {"name": "net_value_cny", "direction": "maximize", "weight": 0.65},
@@ -154,6 +651,24 @@ def _build_pricing_retention_draft(
             {"variable": "cost_shock", "label": "交付与履约成本波动", "kind": "triangular", "mean": 0.02, "std": 0.05, "low": -0.08, "mode": 0.01, "high": 0.18, "apply_mode": "absolute"},
             {"variable": "risk_shock", "label": "客户流失敏感度波动", "kind": "normal", "mean": 0.0, "std": 0.25, "low": -0.5, "high": 1.0, "apply_mode": "absolute"},
         ],
+        "editable_facts": [
+            {
+                "key": "base_revenue",
+                "label": "基准周期营收",
+                "value": round(rev, 2),
+                "unit": "元",
+                "source": baseline_source,
+                "is_assumption": not is_baseline_grounded,
+            },
+            {
+                "key": "base_cost",
+                "label": "基准周期成本",
+                "value": round(cost, 2),
+                "unit": "元",
+                "source": "待业务确认参考假设",
+                "is_assumption": True,
+            },
+        ],
     }
 
 
@@ -163,6 +678,8 @@ def _build_capacity_sla_draft(
     base_revenue: float,
     base_cost: float,
     empirical_std_pct: float,
+    is_baseline_grounded: bool,
+    baseline_source: str,
 ) -> dict[str, Any]:
     """跨行业服务容量 / 人力扩编 / 算力扩容与 SLA 违约风险权衡草案。"""
     rev = max(10000.0, base_revenue)
@@ -207,6 +724,12 @@ def _build_capacity_sla_draft(
                 "margin_rate": "net_value_cny / max(1, base_revenue * (1 + revenue_capture * (1 + demand_shock)))",
                 "cash_outflow_cny": "fixed_expand_cost",
             },
+            "ui_metrics_spec": [
+                {"key": "net_value_cny", "label": "预计净收益", "unit": "元", "format": "currency_cny", "direction": "maximize"},
+                {"key": "sla_loss_cny", "label": "预计 SLA 违约损失", "unit": "元", "format": "currency_cny", "direction": "minimize"},
+                {"key": "margin_rate", "label": "净利率", "unit": "%", "format": "percent", "direction": "maximize"},
+                {"key": "cash_outflow_cny", "label": "新增固定投入", "unit": "元", "format": "currency_cny", "direction": "minimize"},
+            ],
         },
         "objectives": [
             {"name": "net_value_cny", "direction": "maximize", "weight": 0.6},
@@ -225,6 +748,11 @@ def _build_capacity_sla_draft(
             {"variable": "cost_shock", "label": "单位人力/资源费率波动", "kind": "normal", "mean": 0.02, "std": 0.05, "low": -0.10, "high": 0.25, "apply_mode": "absolute"},
             {"variable": "risk_shock", "label": "SLA 违约触发放大系数", "kind": "triangular", "mean": 0.05, "std": 0.15, "low": -0.20, "mode": 0.0, "high": 0.60, "apply_mode": "absolute"},
         ],
+        "editable_facts": [
+            {"key": "base_revenue", "label": "基准周期业务收入", "value": round(rev, 2), "unit": "元", "source": baseline_source, "is_assumption": not is_baseline_grounded},
+            {"key": "base_cost", "label": "基准周期运营成本", "value": round(cost, 2), "unit": "元", "source": "待业务确认参考假设", "is_assumption": True},
+            {"key": "sla_penalty_base", "label": "高峰 SLA 违约基准风险敞口", "value": round(rev * 0.08, 2), "unit": "元", "source": "待业务确认参考假设", "is_assumption": True},
+        ],
     }
 
 
@@ -234,6 +762,8 @@ def _build_general_universal_draft(
     base_revenue: float,
     base_cost: float,
     empirical_std_pct: float,
+    is_baseline_grounded: bool,
+    baseline_source: str,
 ) -> dict[str, Any]:
     rev = max(10000.0, base_revenue)
     cost = max(0.0, min(rev * 0.85, base_cost))
@@ -270,7 +800,390 @@ def _build_general_universal_draft(
             {"variable": "cost_shock", "label": "执行与运营成本波动", "kind": "triangular", "mean": 0.03, "std": 0.07, "low": -0.10, "mode": 0.02, "high": 0.25, "apply_mode": "absolute"},
             {"variable": "risk_shock", "label": "执行偏差/客户流失波动", "kind": "normal", "mean": 0.0, "std": 0.18, "low": -0.40, "high": 0.80, "apply_mode": "absolute"},
         ],
+        "editable_facts": [
+            {"key": "base_revenue", "label": "基准周期收入/产出", "value": round(rev, 2), "unit": "元", "source": baseline_source, "is_assumption": not is_baseline_grounded},
+            {"key": "base_cost", "label": "基准周期成本", "value": round(cost, 2), "unit": "元", "source": "待业务确认参考假设", "is_assumption": True},
+            {"key": "investment_cny", "label": "计划新增投入", "value": inv, "unit": "元", "source": "待业务确认参考假设", "is_assumption": True},
+            {"key": "expected_uplift_pct", "label": "预期产出提升幅度", "value": 0.16, "unit": "%", "is_percent": True, "source": "待业务确认参考假设", "is_assumption": True},
+        ],
     }
+
+
+def _extract_json_block(text: str) -> dict[str, Any] | None:
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", raw, re.DOTALL)
+    candidate = fenced.group(1) if fenced else raw
+    start = candidate.find("{")
+    end = candidate.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        parsed = json.loads(candidate[start : end + 1])
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _validate_and_normalize_llm_draft(
+    parsed: dict[str, Any],
+    *,
+    clean_problem: str,
+    empirical_cv: float,
+) -> dict[str, Any] | None:
+    """严格校验 LLM 动态生成的决策模型：AST 语法安全校验 + 确定性干跑试算，全部通过方可采用。"""
+    from agentlab_harness.decision.universal import _universal_eval_action
+
+    raw_opts = parsed.get("options_spec")
+    raw_formulas = parsed.get("metric_formulas")
+    raw_facts = parsed.get("baseline_facts")
+    if not isinstance(raw_opts, list) or len(raw_opts) < 2:
+        return None
+    if not isinstance(raw_formulas, Mapping) or not raw_formulas:
+        return None
+    if not isinstance(raw_facts, Mapping):
+        return None
+
+    numeric_facts: dict[str, float] = {}
+    editable_facts: list[dict[str, Any]] = []
+    for k, v in raw_facts.items():
+        key = re.sub(r"[^A-Za-z0-9_]", "_", str(k).strip())
+        if not key or key.startswith("_") or key in ("options_spec", "metric_formulas", "ui_metrics_spec", "assumptions_spec"):
+            continue
+        if isinstance(v, Mapping):
+            fv = _safe_float(v.get("value"))
+            if fv is None:
+                continue
+            numeric_facts[key] = round(fv, 4)
+            editable_facts.append(
+                {
+                    "key": key,
+                    "label": str(v.get("label") or key).strip()[:40],
+                    "value": round(fv, 4),
+                    "unit": str(v.get("unit") or "").strip()[:16],
+                    "source": str(v.get("source") or ("待业务确认参考假设" if v.get("is_assumption", True) else "实测业务数据")).strip()[:48],
+                    "is_assumption": bool(v.get("is_assumption", True)),
+                    "hint": str(v.get("hint") or "").strip()[:100],
+                }
+            )
+        else:
+            fv = _safe_float(v)
+            if fv is None:
+                continue
+            numeric_facts[key] = round(fv, 4)
+            editable_facts.append(
+                {
+                    "key": key,
+                    "label": key,
+                    "value": round(fv, 4),
+                    "unit": "",
+                    "source": "待业务确认参考假设",
+                    "is_assumption": True,
+                }
+            )
+    if not numeric_facts:
+        return None
+
+    clean_formulas: dict[str, str] = {}
+    for mk, expr in list(raw_formulas.items())[:6]:
+        mkey = re.sub(r"[^A-Za-z0-9_]", "_", str(mk).strip())
+        sexpr = str(expr or "").strip()
+        if not mkey or not sexpr:
+            continue
+        try:
+            validate_expression_ast(sexpr)
+        except ConstraintSyntaxError:
+            return None
+        clean_formulas[mkey] = sexpr
+    if not clean_formulas:
+        return None
+
+    clean_opts: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_opts[:5], start=1):
+        if not isinstance(item, Mapping):
+            continue
+        summary = str(item.get("summary") or "").strip()
+        if not summary:
+            continue
+        params_raw = item.get("params") if isinstance(item.get("params"), Mapping) else {}
+        params: dict[str, float] = {}
+        for pk, pv in params_raw.items():
+            pkey = re.sub(r"[^A-Za-z0-9_]", "_", str(pk).strip())
+            fv = _safe_float(pv)
+            if pkey and fv is not None:
+                params[pkey] = round(fv, 4)
+        clean_opts.append(
+            {
+                "option_id": f"OPT-{idx}",
+                "summary": summary[:120],
+                "is_baseline": bool(item.get("is_baseline", False)),
+                "params": params,
+                "trade_offs": [str(t).strip()[:120] for t in (item.get("trade_offs") or []) if str(t).strip()][:3]
+                or ["请结合十万级风险分布与核心指标权衡"],
+            }
+        )
+    if len(clean_opts) < 2:
+        return None
+    if not any(o["is_baseline"] for o in clean_opts):
+        clean_opts[-1]["is_baseline"] = True
+
+    # 解析 policy_overrides 与 hard_constraints
+    policy_overrides: dict[str, float] = {}
+    if isinstance(parsed.get("policy_overrides"), Mapping):
+        for pk, pv in parsed["policy_overrides"].items():
+            pkey = re.sub(r"[^A-Za-z0-9_]", "_", str(pk).strip())
+            fv = _safe_float(pv)
+            if pkey and fv is not None:
+                policy_overrides[pkey] = round(fv, 4)
+
+    hard_constraints: list[str] = []
+    for expr in (parsed.get("hard_constraints") or [])[:4]:
+        sexpr = str(expr or "").strip()
+        if not sexpr:
+            continue
+        try:
+            validate_expression_ast(sexpr)
+            hard_constraints.append(sexpr)
+        except ConstraintSyntaxError:
+            continue
+
+    # 干跑每个方案的确定性 AST 求值，确保零 KeyError / NaN / 全零死公式
+    facts_payload: dict[str, Any] = {
+        **numeric_facts,
+        "options_spec": clean_opts,
+        "metric_formulas": clean_formulas,
+    }
+    eval_outputs: list[dict[str, float]] = []
+    for opt in clean_opts:
+        res = _universal_eval_action(
+            {**opt["params"], "_formulas": clean_formulas},
+            facts_payload,
+            policy_overrides,
+            {"demand_shock": 0.0, "cost_shock": 0.0, "risk_shock": 0.0},
+        )
+        pm = res.get("projected_metrics") or {}
+        if not pm or any(not math.isfinite(float(v)) for v in pm.values()):
+            return None
+        eval_outputs.append(pm)
+
+    # 至少有 1 项指标在各方案间存在可区分差异
+    has_diff = any(
+        len({round(pm.get(mk, 0.0), 4) for pm in eval_outputs}) >= 2
+        for mk in clean_formulas
+    )
+    if not has_diff:
+        return None
+
+    # 规范化 objectives（确保全在 clean_formulas 内，权重归一化为 1）
+    raw_objs = parsed.get("objectives") if isinstance(parsed.get("objectives"), list) else []
+    objectives: list[dict[str, Any]] = []
+    for o in raw_objs[:3]:
+        if not isinstance(o, Mapping):
+            continue
+        oname = re.sub(r"[^A-Za-z0-9_]", "_", str(o.get("name") or "").strip())
+        if oname not in clean_formulas:
+            continue
+        direction = "minimize" if str(o.get("direction") or "").lower() == "minimize" else "maximize"
+        w = max(0.05, _safe_float(o.get("weight")) or 0.5)
+        objectives.append({"name": oname, "direction": direction, "weight": w})
+    if not objectives:
+        first_mk = next(iter(clean_formulas.keys()))
+        objectives = [{"name": first_mk, "direction": "maximize", "weight": 1.0}]
+    else:
+        total_w = sum(o["weight"] for o in objectives)
+        for o in objectives:
+            o["weight"] = round(o["weight"] / total_w, 4)
+
+    # 规范化 ui_metrics_spec（保留业务中文名和真实单位）
+    ui_metrics_spec: list[dict[str, Any]] = []
+    seen_ui: set[str] = set()
+    for item in (parsed.get("ui_metrics_spec") or []) if isinstance(parsed.get("ui_metrics_spec"), list) else []:
+        if not isinstance(item, Mapping):
+            continue
+        mkey = re.sub(r"[^A-Za-z0-9_]", "_", str(item.get("key") or "").strip())
+        if mkey not in clean_formulas or mkey in seen_ui:
+            continue
+        seen_ui.add(mkey)
+        fmt = str(item.get("format") or "number").strip()
+        if fmt not in ("currency_cny", "percent", "days", "number"):
+            fmt = "number"
+        ui_metrics_spec.append(
+            {
+                "key": mkey,
+                "label": str(item.get("label") or mkey).strip()[:28],
+                "unit": str(item.get("unit") or "").strip()[:12],
+                "format": fmt,
+                "direction": "minimize" if str(item.get("direction") or "").lower() == "minimize" else "maximize",
+            }
+        )
+    for mkey in clean_formulas:
+        if mkey not in seen_ui and len(ui_metrics_spec) < 5:
+            ui_metrics_spec.append({"key": mkey, "label": mkey, "unit": "", "format": "number", "direction": "maximize"})
+    facts_payload["ui_metrics_spec"] = ui_metrics_spec
+
+    approver_role = str(parsed.get("approver_role") or "").strip()[:48]
+    if approver_role:
+        facts_payload["approver_role"] = approver_role
+
+    std_v = max(0.06, min(0.35, float(empirical_cv)))
+    stress_distributions: list[dict[str, Any]] = []
+    raw_stresses = parsed.get("stress_distributions") if isinstance(parsed.get("stress_distributions"), list) else []
+    for st in raw_stresses[:3]:
+        if not isinstance(st, Mapping):
+            continue
+        var = str(st.get("variable") or "").strip()
+        if var not in ("demand_shock", "cost_shock", "risk_shock"):
+            continue
+        kind = str(st.get("kind") or "normal").strip().lower()
+        if kind not in ("normal", "triangular", "uniform", "lognormal"):
+            kind = "normal"
+        std_val = max(0.02, min(0.50, _safe_float(st.get("std")) or std_v))
+        stress_distributions.append(
+            {
+                "variable": var,
+                "label": str(st.get("label") or var).strip()[:32],
+                "kind": kind,
+                "mean": round(_safe_float(st.get("mean")) or 0.0, 4),
+                "std": round(std_val, 4),
+                "low": round(_safe_float(st.get("low")) or -0.4, 4),
+                "high": round(_safe_float(st.get("high")) or 0.45, 4),
+                **({"mode": round(_safe_float(st.get("mode")) or 0.0, 4)} if kind == "triangular" else {}),
+                "apply_mode": "absolute",
+            }
+        )
+    if not stress_distributions:
+        stress_distributions = [
+            {"variable": "demand_shock", "label": "核心业务需求波动", "kind": "normal", "mean": 0.0, "std": round(std_v, 4), "low": -0.45, "high": 0.45, "apply_mode": "absolute"},
+            {"variable": "cost_shock", "label": "执行投入超支波动", "kind": "triangular", "mean": 0.03, "std": 0.06, "low": -0.08, "mode": 0.02, "high": 0.22, "apply_mode": "absolute"},
+            {"variable": "risk_shock", "label": "执行风险放大系数", "kind": "normal", "mean": 0.0, "std": 0.18, "low": -0.4, "high": 0.8, "apply_mode": "absolute"},
+        ]
+
+    facts_payload["assumptions_spec"] = [
+        {
+            "key": sd["variable"],
+            "label": sd["label"],
+            "value": 0.0,
+            "unit": "比例",
+            "range": [sd["low"], sd["high"]],
+            "note": "用于压力测试与参数假设试算",
+        }
+        for sd in stress_distributions
+    ]
+
+    return {
+        "method_id": "universal-scenario-decision@1.0.0",
+        "decision_domain": "general.scenario_decision",
+        "archetype": "llm_custom_scenario",
+        "archetype_label": str(parsed.get("archetype_label") or "定制业务情景决策模型").strip()[:48],
+        "trigger_event": str(parsed.get("problem_summary") or clean_problem or "业务情景对比与十万级风险推演").strip()[:160],
+        "facts": facts_payload,
+        "objectives": objectives,
+        "hard_constraints": hard_constraints,
+        "policy_overrides": policy_overrides,
+        "stress_distributions": stress_distributions,
+        "editable_facts": editable_facts,
+    }
+
+
+async def _try_llm_compose_decision(
+    db: Any,
+    *,
+    clean_problem: str,
+    turn_context: dict[str, Any] | None,
+    discovered_metrics: list[dict[str, Any]],
+    table_profile: dict[str, Any] | None,
+    discovered_entities: list[dict[str, Any]],
+    empirical_cv: float,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """当工作区已配置真实模型接入时，调用语言模型进行业务语义建模，再交由确定性 AST 引擎验证。"""
+    try:
+        from langchain_core.messages import HumanMessage, SystemMessage
+        from app.providers.factory import ModelSpec, build_chat_model, resolve_provider
+    except ImportError:
+        return None, None
+
+    try:
+        provider = await resolve_provider(db, None, None)
+    except Exception:  # noqa: BLE001
+        return None, None
+    if provider is None:
+        return None, None
+
+    try:
+        model = build_chat_model(provider, ModelSpec(temperature=0.1, max_tokens=2200))
+        model_id = str(provider.default_model or provider.name or "configured_llm")
+    except Exception:  # noqa: BLE001
+        return None, None
+
+    context_summary: dict[str, Any] = {
+        "user_problem": clean_problem,
+        "empirical_cv": round(empirical_cv, 4),
+    }
+    if turn_context:
+        context_summary["ask_data_turn"] = {
+            "question": turn_context.get("question"),
+            "answer_excerpt": turn_context.get("answer_excerpt"),
+            "tables": turn_context.get("tables"),
+            "numeric_highlights": (turn_context.get("numeric_highlights") or [])[:5],
+            "attribution_summaries": (turn_context.get("attribution_summaries") or [])[:2],
+        }
+    if discovered_metrics:
+        context_summary["grounded_metrics"] = [
+            {"key": m["key"], "name": m["name"], "unit": m.get("unit", ""), "stats": m.get("stats", {})}
+            for m in discovered_metrics[:4]
+        ]
+    if table_profile:
+        context_summary["sampled_table"] = {
+            "datasource": table_profile.get("datasource"),
+            "table": table_profile.get("table"),
+            "sampled_rows": table_profile.get("sampled_rows"),
+            "primary_column": table_profile.get("primary_column"),
+            "primary_unit": table_profile.get("primary_unit"),
+            "numeric_columns": dict(list((table_profile.get("numeric_columns") or {}).items())[:6]),
+        }
+    if discovered_entities:
+        context_summary["entities"] = discovered_entities[:4]
+
+    sys_prompt = (
+        "你是企业决策智能建模架构师。任务是把用户的业务问题和已查证数据，建模为可由确定性 AST 数学引擎直接求解和做十万次蒙特卡洛仿真的 JSON 草案。\n"
+        "严格遵守以下铁律：\n"
+        "1. 紧扣用户的真实业务领域与真实计量单位（例如客流用「人/人次」、点击用「次」、预算用「元」、转化率用「%」），严禁把商业运营/文旅/客流/SaaS 问题乱套成制造业报价或工厂套数。\n"
+        "2. 严格区分实测数据（is_assumption=false）与业务参考假设（is_assumption=true），优先直接采用 context 中给出的实测数值。\n"
+        "3. options_spec 必须给出 3 至 4 个贴合该场景的具体可行行动方案，且最后一个方案必须是 is_baseline=true（维持现状对照方案）。\n"
+        "4. metric_formulas 的每个公式只能使用基础算术（+ - * /）、min/max/abs/clip 与 baseline_facts、option.params 以及扰动变量 demand_shock、cost_shock、risk_shock，且必须让各方案算出的核心指标明显可区分。\n"
+        "5. 只输出单个合法 JSON 对象，不要输出任何额外解释文本。"
+    )
+    user_prompt = (
+        "请基于以下上下文生成决策建模 JSON（字段：archetype_label, problem_summary, approver_role, "
+        "baseline_facts: {key: {label, value, unit, source, is_assumption, hint}}, "
+        "options_spec: [{option_id, summary, is_baseline, params: {k: num}, trade_offs: [str]}], "
+        "metric_formulas: {metric_key: ast_expr}, "
+        "ui_metrics_spec: [{key, label, unit, format: 'number'|'currency_cny'|'percent'|'days', direction: 'maximize'|'minimize'}], "
+        "objectives: [{name, direction, weight}], hard_constraints: [ast_expr], policy_overrides: {k: num}, "
+        "stress_distributions: [{variable: 'demand_shock'|'cost_shock'|'risk_shock', label, kind, mean, std, low, high}]）：\n"
+        + json.dumps(context_summary, ensure_ascii=False)
+    )
+
+    try:
+        resp = await asyncio.wait_for(
+            model.ainvoke([SystemMessage(content=sys_prompt), HumanMessage(content=user_prompt)]),
+            timeout=18.0,
+        )
+        content = resp.content if isinstance(resp.content, str) else str(resp.content)
+        parsed = _extract_json_block(content)
+        if not parsed:
+            return None, None
+        validated = _validate_and_normalize_llm_draft(
+            parsed,
+            clean_problem=clean_problem,
+            empirical_cv=empirical_cv,
+        )
+        if validated is None:
+            return None, None
+        return validated, model_id
+    except Exception:  # noqa: BLE001
+        return None, None
 
 
 async def draft_decision_from_problem_or_data(
@@ -283,6 +1196,7 @@ async def draft_decision_from_problem_or_data(
     entity_keys: list[str] | None = None,
     turn_id: str | None = None,
     mc_trials: int = 100_000,
+    use_llm: bool = True,
 ) -> dict[str, Any]:
     """从自然语言业务问题、数据源表、受管语义口径或问数轮次自动起草结构化可执行决策请求。"""
     as_of = utc_iso()
@@ -292,11 +1206,19 @@ async def draft_decision_from_problem_or_data(
     discovered_metrics: list[dict[str, Any]] = []
     discovered_entities: list[dict[str, Any]] = []
     data_profile: dict[str, Any] = {}
+    turn_context: dict[str, Any] | None = None
     context_refs: list[str] = []
     fact_bindings: dict[str, str] = {}
     notes: list[str] = []
+
     empirical_scale: float | None = None
     empirical_cv: float | None = None
+    primary_metric_label = ""
+    primary_metric_unit = ""
+    primary_baseline_source = "未绑定外部数据源（默认参考值）"
+    is_baseline_grounded = False
+    llm_draft: dict[str, Any] | None = None
+    llm_model_name: str | None = None
 
     # 1. 连接主平台资产库（严格遵循权限隔离；独立包模式下自动跳过）
     try:
@@ -315,48 +1237,36 @@ async def draft_decision_from_problem_or_data(
         async with SessionLocal() as db:
             allowed_sids = await authorized_metric_source_ids(db, principal) if is_restr else None
 
-            # 1a. 若从问数轮次进入（turn_id），直接提取该轮真实查询快照和命中口径
+            # 1a. 若从问数轮次进入（turn_id），读取真实 ConversationTurn 与该轮查询快照
             if turn_id:
                 try:
-                    from app.api.conversations import ensure_conversation_access
-                    from app.chat.turn_attribution import _collect_turn_query_evidence, _resolve_candidate_metric_for_turn
-                    from app.db.models import Turn
-
-                    turn_row = await db.get(Turn, turn_id)
-                    if turn_row is not None:
-                        await ensure_conversation_access(db, turn_row.conversation_id)
-                        if not clean_problem and getattr(turn_row, "question", None):
-                            clean_problem = str(turn_row.question)
-                        ev_cat, snaps = await _collect_turn_query_evidence(db, turn=turn_row)
-                        turn_col_stats: dict[str, dict[str, Any]] = {}
-                        for alias, snap in snaps[:4]:
-                            cols = list(snap.get("columns") or [])
-                            rows = list(snap.get("rows") or [])
-                            for ci, cname in enumerate(cols):
-                                vals = [v for r in rows if ci < len(r) and (v := _safe_float(r[ci])) is not None]
-                                if vals:
-                                    st = _numeric_stats(vals)
-                                    if st:
-                                        turn_col_stats[f"{alias}.{cname}"] = st
-                                        if empirical_scale is None and st["sum"] > 0:
-                                            empirical_scale = float(st["sum"])
-                                        if empirical_cv is None and st["count"] >= 3 and st["cv"] > 0:
-                                            empirical_cv = float(st["cv"])
-                        data_profile["from_turn"] = {
-                            "turn_id": turn_id,
-                            "question": getattr(turn_row, "question", ""),
-                            "query_count": len(ev_cat),
-                            "numeric_columns": turn_col_stats,
-                        }
-                        if snaps:
-                            notes.append(f"已从问数轮次提取 {len(snaps)} 份真实查询快照的统计分布作为决策输入基线。")
-                        matched_m = await _resolve_candidate_metric_for_turn(db, turn=turn_row)
-                        if matched_m is not None and (allowed_sids is None or matched_m.source_id in allowed_sids):
-                            metric_keys = list(dict.fromkeys([*(metric_keys or []), matched_m.key]))
+                    turn_context = await inspect_turn_decision_context(db, turn_id, allowed_sids=allowed_sids)
+                    if turn_context is not None:
+                        if not clean_problem and turn_context.get("question"):
+                            clean_problem = str(turn_context["question"])
+                        data_profile["from_turn"] = turn_context
+                        highlights = turn_context.get("numeric_highlights") or []
+                        if highlights:
+                            h0 = highlights[0]
+                            empirical_scale = float(h0["mean"] if h0.get("count", 0) > 1 else h0["latest"])
+                            if h0.get("count", 0) >= 3 and h0.get("cv", 0) > 0:
+                                empirical_cv = float(h0["cv"])
+                            primary_metric_label = str(h0.get("column") or "")
+                            primary_baseline_source = f"问数轮次快照（{turn_id[:8]} · {h0.get('source')}.{h0.get('column')}）"
+                            is_baseline_grounded = True
+                            notes.append(f"已从问数轮次读取 {turn_context['query_count']} 份真实查询快照，提取实测基线与波动分布。")
+                        sugg = turn_context.get("suggestions") or {}
+                        if not metric_keys and sugg.get("metric_keys"):
+                            metric_keys = list(sugg["metric_keys"])
+                        if not datasource and not table and sugg.get("datasource") and sugg.get("table"):
+                            datasource = str(sugg["datasource"])
+                            table = str(sugg["table"])
+                        if not entity_keys and sugg.get("entity_keys"):
+                            entity_keys = list(sugg["entity_keys"])
                 except Exception as exc:  # noqa: BLE001
                     notes.append(f"读取问数轮次快照时跳过受限项：{exc}")
 
-            # 1b. 拉取并剖析指定或自动匹配的受管语义指标（口径）
+            # 1b. 拉取并剖析指定或自动匹配的受管语义指标（保留真实单位与历史波动）
             try:
                 all_metrics = await list_metrics(db, status="enabled")
             except Exception:  # noqa: BLE001
@@ -385,7 +1295,6 @@ async def draft_decision_from_problem_or_data(
                     ds = await db.get(DataSource, m.source_id)
                     if ds is None or not ds.enabled:
                         continue
-                    # 尝试按时间序列拉取最近 60 期，用真实历史波动拟合概率分布！
                     has_date = bool(getattr(m, "date_column", None))
                     compiled_sql, _ = compile_metric_sql(
                         m,
@@ -406,23 +1315,32 @@ async def draft_decision_from_problem_or_data(
                             if fv is not None:
                                 num_vals.append(fv)
                     st = _numeric_stats(num_vals)
-                    discovered_metrics.append({"key": m.key, "name": m.name, "unit": m.unit or "", "stats": st})
-                    metric_stats.append({"key": m.key, "name": m.name, "stats": st})
+                    m_unit = str(m.unit or "").strip()
+                    discovered_metrics.append({"key": m.key, "name": m.name, "unit": m_unit, "stats": st})
+                    metric_stats.append({"key": m.key, "name": m.name, "unit": m_unit, "stats": st})
                     uri = f"metric://{m.key}"
                     if uri not in context_refs:
                         context_refs.append(uri)
                     if st:
-                        if empirical_scale is None and st.get("sum", 0) > 0:
-                            empirical_scale = float(st["sum"] if has_date and st["count"] <= 12 else st["mean"] * max(1, min(30, st["count"])))
+                        # 货币指标可取周期汇总或均值；非货币单期指标（如日客流「人」）严禁错把 60 天加总当单日均值！
+                        if not is_baseline_grounded or not primary_metric_unit:
+                            if _is_currency_unit(m_unit):
+                                empirical_scale = float(st["sum"] if has_date and st["count"] <= 12 else st["mean"] * max(1, min(30, st["count"])))
+                            else:
+                                empirical_scale = float(st["mean"] if st["count"] >= 2 else st["latest"])
+                            primary_metric_label = m.name
+                            primary_metric_unit = m_unit
+                            primary_baseline_source = f"受管口径「{m.name}」（metric://{m.key}，近 {st['count']} 期均值）"
+                            is_baseline_grounded = True
                         if st.get("count", 0) >= 3 and st.get("cv", 0) > 0:
                             empirical_cv = float(st["cv"])
                 except Exception:  # noqa: BLE001
                     continue
             if metric_stats:
                 data_profile["metrics"] = metric_stats
-                notes.append(f"已实时拉取 {len(metric_stats)} 项受管口径指标的历史数据用于基线与波动率拟合。")
+                notes.append(f"已实时拉取 {len(metric_stats)} 项受管口径指标的历史数据（保留真实业务单位）用于基线与波动拟合。")
 
-            # 1c. 若指定了数据源 + 物理表（Data-First），抽样统计数值列与数据目录说明
+            # 1c. 若指定了数据源 + 物理表（Data-First），抽样统计数值列并尊重数据目录语义
             if datasource and table:
                 ds = (
                     await db.execute(select(DataSource).where((DataSource.name == datasource) | (DataSource.id == datasource)))
@@ -453,26 +1371,37 @@ async def draft_decision_from_problem_or_data(
                                     st = _numeric_stats(vals)
                                     if st:
                                         col_stats[str(cname)] = st
-                                        if empirical_scale is None and st["sum"] > 0 and not str(cname).lower().endswith(("id", "_id", "code", "year")):
-                                            empirical_scale = float(st["sum"])
-                                        if empirical_cv is None and st["cv"] > 0 and not str(cname).lower().endswith(("id", "_id", "code", "year")):
-                                            empirical_cv = float(st["cv"])
                             cat_entry = await data_catalog.read_entry(db, ds.id, safe_tbl)
+                            best_col, best_label, best_unit, best_is_additive = _pick_best_table_column(
+                                col_stats,
+                                cat_entry=cat_entry,
+                                problem=clean_problem,
+                            )
                             data_profile["table"] = {
                                 "datasource": ds.name,
                                 "table": safe_tbl,
                                 "sampled_rows": len(rows),
                                 "has_catalog": cat_entry is not None,
+                                "primary_column": best_col,
+                                "primary_label": best_label,
+                                "primary_unit": best_unit,
                                 "numeric_columns": col_stats,
                             }
-                            # 为最显著的业务数值列生成可实时复验的 sql:// 绑定
-                            best_col = next(
-                                (c for c in col_stats if not c.lower().endswith(("id", "_id", "code", "year")) and col_stats[c]["sum"] > 0),
-                                None,
-                            )
                             if best_col:
-                                agg_sql = f"SELECT SUM({best_col}) AS base_revenue FROM {safe_tbl}"
-                                fact_bindings["base_revenue"] = f"sql://{ds.name}?sql={quote(agg_sql)}"
+                                bst = col_stats[best_col]
+                                if not is_baseline_grounded:
+                                    empirical_scale = float(bst["sum"] if (_is_currency_unit(best_unit) and best_is_additive) else bst["mean"])
+                                    primary_metric_label = best_label or best_col
+                                    primary_metric_unit = best_unit
+                                    primary_baseline_source = f"数据表 `{ds.name}.{safe_tbl}.{best_col}`（抽样 {len(rows)} 行）"
+                                    is_baseline_grounded = True
+                                if empirical_cv is None and bst.get("cv", 0) > 0:
+                                    empirical_cv = float(bst["cv"])
+                                # 仅在明确货币列且可累加时绑定 base_revenue，否则按真实字段绑定 baseline_metric 且使用安全聚合
+                                agg_fn = "SUM" if (_is_currency_unit(best_unit) and best_is_additive) else "AVG"
+                                target_fact_key = "base_revenue" if _is_currency_unit(best_unit) else "baseline_metric"
+                                agg_sql = f"SELECT {agg_fn}({best_col}) AS {target_fact_key} FROM {safe_tbl}"
+                                fact_bindings[target_fact_key] = f"sql://{ds.name}?sql={quote(agg_sql)}"
                             notes.append(f"已从数据表 `{ds.name}.{safe_tbl}` 抽样 {len(rows)} 行并拟合真实波动参数。")
 
             # 1d. 匹配已确认标准业务实体（注入本体硬约束与动作模板）
@@ -507,159 +1436,302 @@ async def draft_decision_from_problem_or_data(
                     uri = f"entity://{ent.key}"
                     if uri not in context_refs:
                         context_refs.append(uri)
+
+            # 1e. 若配置了真实 LLM 接入且未命中强约束垂直求解器，优先使用语言模型按真实业务语义动态建模
+            cv_preview = float(empirical_cv) if (empirical_cv and 0.02 <= empirical_cv <= 0.60) else 0.12
+            pre_arch = _classify_problem_archetype(
+                clean_problem,
+                primary_unit=primary_metric_unit,
+                has_non_currency_metric=bool(is_baseline_grounded and not _is_currency_unit(primary_metric_unit)),
+            )
+            if use_llm and pre_arch not in ("mfg_rush_order", "inv_slow_moving", "proc_supplier_alloc", "universal_allocation"):
+                llm_draft, llm_model_name = await _try_llm_compose_decision(
+                    db,
+                    clean_problem=clean_problem,
+                    turn_context=turn_context,
+                    discovered_metrics=discovered_metrics,
+                    table_profile=data_profile.get("table"),
+                    discovered_entities=discovered_entities,
+                    empirical_cv=cv_preview,
+                )
+                if llm_draft is not None:
+                    notes.append(f"已由模型「{llm_model_name}」结合实测数据完成语义建模，并通过确定性 AST 语法与试算门禁校验。")
     except ImportError:
         pass
 
-    # 2. 按问题原型与实测数据尺度装配结构化决策草案
-    archetype = _classify_problem_archetype(clean_problem)
-    scale = float(empirical_scale) if (empirical_scale and empirical_scale > 100.0) else 2_000_000.0
+    # 2. 装配结构化决策草案（LLM 动态建模优先，否则走诚实、保单位的确定性模型）
     cv_std = float(empirical_cv) if (empirical_cv and 0.02 <= empirical_cv <= 0.60) else 0.12
+    modeling_source = "template_fallback"
 
-    if archetype == "mfg_rush_order":
-        draft_core: dict[str, Any] = {
-            "method_id": "mfg-order-quote-gate@1.0.0",
-            "decision_domain": "manufacturing.order_acceptance",
-            "archetype": archetype,
-            "archetype_label": "急单接单与报价门禁",
-            "trigger_event": clean_problem or "评估紧急加单接单、分批提价或拒单方案",
-            "facts": {
-                "order_qty": 500,
-                "target_unit_price": 420,
-                "unit_bom_cost": 300,
-                "line_available_hours": 42,
-                "hours_per_unit": 0.12,
-                "material_safety_stock": 300,
-            },
-            "objectives": [
-                {"name": "gross_margin_rate", "direction": "maximize", "weight": 0.6},
-                {"name": "on_time_delivery_rate", "direction": "maximize", "weight": 0.4},
-            ],
-            "hard_constraints": ["gross_margin_rate >= 0.15", "existing_vip_orders_delay_days == 0"],
-            "policy_overrides": {},
-            "stress_distributions": [],
-        }
-    elif archetype == "inv_slow_moving":
-        draft_core = {
-            "method_id": "inv-slow-moving-disposal@1.0.0",
-            "decision_domain": "inventory.slow_moving_disposal",
-            "archetype": archetype,
-            "archetype_label": "呆滞库存处置与现金流释放",
-            "trigger_event": clean_problem or "制定呆滞库存内部替代与清仓组合方案",
-            "facts": {"sku": "SKU-SLOW", "stock_qty": 400, "unit_book_cost": 120, "salvage_unit_price": 68, "internal_substitute_qty": 160},
-            "objectives": [
-                {"name": "cash_recovered_cny", "direction": "maximize", "weight": 0.65},
-                {"name": "writeoff_value_cny", "direction": "minimize", "weight": 0.35},
-            ],
-            "hard_constraints": ["recovery_rate >= policy_min_recovery_rate"],
-            "policy_overrides": {},
-            "stress_distributions": [],
-        }
-    elif archetype == "proc_supplier_alloc":
-        draft_core = {
-            "method_id": "proc-supplier-allocation@1.0.0",
-            "decision_domain": "procurement.supplier_allocation",
-            "archetype": archetype,
-            "archetype_label": "采购双源份额分配与账期现金流优化",
-            "trigger_event": clean_problem or "制定满足单源份额上限的采购分配方案",
-            "facts": {
-                "demand_qty": 2000,
-                "partner_a_unit_cost": 115,
-                "partner_b_unit_cost": 124,
-                "partner_a_payment_days": 30,
-                "partner_b_payment_days": 60,
-                "cash_reserve_cny": 1000000,
-            },
-            "objectives": [
-                {"name": "total_procurement_cost_cny", "direction": "minimize", "weight": 0.65},
-                {"name": "weighted_payment_days", "direction": "maximize", "weight": 0.35},
-            ],
-            "hard_constraints": ["max_single_partner_share <= policy_max_single_share", "cash_buffer_days >= policy_min_cash_buffer_days"],
-            "policy_overrides": {},
-            "stress_distributions": [],
-        }
-    elif archetype == "universal_allocation":
-        draft_core = {
-            "method_id": "universal-resource-allocation@1.0.0",
-            "decision_domain": "general.resource_allocation",
-            "archetype": archetype,
-            "archetype_label": "跨行业预算与资源分配优化",
-            "trigger_event": clean_problem or "跨方向预算分配优化与风险权衡",
-            "facts": {
-                "total_budget_cny": round(scale * 0.5, 2),
-                "bucket_a_name": "核心高回报方向",
-                "bucket_a_roi": 3.2,
-                "bucket_b_name": "留存复购稳健方向",
-                "bucket_b_roi": 2.6,
-                "bucket_c_name": "新增长探索方向",
-                "bucket_c_roi": 2.1,
-            },
-            "objectives": [
-                {"name": "net_value_cny", "direction": "maximize", "weight": 0.7},
-                {"name": "portfolio_volatility", "direction": "minimize", "weight": 0.3},
-            ],
-            "hard_constraints": ["max_bucket_share <= policy_max_single_bucket_share", "blended_roi >= policy_min_blended_roi"],
-            "policy_overrides": {"max_single_bucket_share": 0.55, "min_blended_roi": 1.5},
-            "stress_distributions": [
-                {"variable": "roi_env_shock_pct", "label": "大盘 ROI 波动", "kind": "normal", "mean": 0.0, "std": round(cv_std, 4), "low": -0.45, "high": 0.45, "apply_mode": "absolute"},
-                {"variable": "execution_cost_overrun_pct", "label": "执行超支波动", "kind": "triangular", "mean": 0.03, "std": 0.06, "low": -0.05, "mode": 0.01, "high": 0.20, "apply_mode": "absolute"},
-            ],
-        }
-    elif archetype == "pricing_retention":
-        draft_core = _build_pricing_retention_draft(
-            clean_problem,
-            base_revenue=scale,
-            base_cost=scale * 0.62,
-            empirical_std_pct=cv_std,
-        )
-    elif archetype == "capacity_sla":
-        draft_core = _build_capacity_sla_draft(
-            clean_problem,
-            base_revenue=scale,
-            base_cost=scale * 0.65,
-            empirical_std_pct=cv_std,
-        )
+    if llm_draft is not None:
+        draft_core = llm_draft
+        modeling_source = "llm_semantic_plus_deterministic_ast"
+        # LLM 动态建模自定义了 baseline_facts 键名，避免旧的 base_revenue/baseline_metric sql 绑定覆盖错键
+        fact_bindings = {k: v for k, v in fact_bindings.items() if k in draft_core.get("facts", {})}
     else:
-        draft_core = _build_general_universal_draft(
+        has_non_currency = bool(is_baseline_grounded and not _is_currency_unit(primary_metric_unit))
+        archetype = _classify_problem_archetype(
             clean_problem,
-            base_revenue=scale,
-            base_cost=scale * 0.66,
-            empirical_std_pct=cv_std,
+            primary_unit=primary_metric_unit,
+            has_non_currency_metric=has_non_currency,
         )
+        scale = float(empirical_scale) if (empirical_scale is not None and empirical_scale > 0) else 2_000_000.0
+        modeling_source = "data_statistical_model" if is_baseline_grounded else "template_fallback"
 
-    sim_cfg: dict[str, Any] = {
-        "mode": "monte_carlo",
-        "mc_trials": eff_trials,
-        "run_monte_carlo": True,
-        "probe_margins": True,
-        "compute_minimal_fixes": True,
+        if archetype == "mfg_rush_order":
+            draft_core = {
+                "method_id": "mfg-order-quote-gate@1.0.0",
+                "decision_domain": "manufacturing.order_acceptance",
+                "archetype": archetype,
+                "archetype_label": "制造业急单接单与报价门禁",
+                "trigger_event": clean_problem or "评估紧急加单接单、分批提价或拒单方案",
+                "facts": {
+                    "order_qty": 500,
+                    "target_unit_price": 420,
+                    "unit_bom_cost": 300,
+                    "line_available_hours": 42,
+                    "hours_per_unit": 0.12,
+                    "material_safety_stock": 300,
+                },
+                "objectives": [
+                    {"name": "gross_margin_rate", "direction": "maximize", "weight": 0.6},
+                    {"name": "on_time_delivery_rate", "direction": "maximize", "weight": 0.4},
+                ],
+                "hard_constraints": ["gross_margin_rate >= 0.15", "existing_vip_orders_delay_days == 0"],
+                "policy_overrides": {},
+                "stress_distributions": [],
+                "editable_facts": [
+                    {"key": "order_qty", "label": "急单数量", "value": 500, "unit": "套", "source": "待业务确认参考假设", "is_assumption": True},
+                    {"key": "target_unit_price", "label": "客户目标单价", "value": 420, "unit": "元", "source": "待业务确认参考假设", "is_assumption": True},
+                    {"key": "unit_bom_cost", "label": "单位物料成本", "value": 300, "unit": "元", "source": "待业务确认参考假设", "is_assumption": True},
+                    {"key": "line_available_hours", "label": "产线剩余可用工时", "value": 42, "unit": "小时", "source": "待业务确认参考假设", "is_assumption": True},
+                ],
+            }
+        elif archetype == "inv_slow_moving":
+            draft_core = {
+                "method_id": "inv-slow-moving-disposal@1.0.0",
+                "decision_domain": "inventory.slow_moving_disposal",
+                "archetype": archetype,
+                "archetype_label": "呆滞库存处置与现金流释放",
+                "trigger_event": clean_problem or "制定呆滞库存内部替代与清仓组合方案",
+                "facts": {"sku": "SKU-SLOW", "stock_qty": 400, "unit_book_cost": 120, "salvage_unit_price": 68, "internal_substitute_qty": 160},
+                "objectives": [
+                    {"name": "cash_recovered_cny", "direction": "maximize", "weight": 0.65},
+                    {"name": "writeoff_value_cny", "direction": "minimize", "weight": 0.35},
+                ],
+                "hard_constraints": ["recovery_rate >= policy_min_recovery_rate"],
+                "policy_overrides": {},
+                "stress_distributions": [],
+                "editable_facts": [
+                    {"key": "stock_qty", "label": "呆滞库存数量", "value": 400, "unit": "件", "source": "待业务确认参考假设", "is_assumption": True},
+                    {"key": "unit_book_cost", "label": "单位账面成本", "value": 120, "unit": "元", "source": "待业务确认参考假设", "is_assumption": True},
+                    {"key": "salvage_unit_price", "label": "残值清仓单价", "value": 68, "unit": "元", "source": "待业务确认参考假设", "is_assumption": True},
+                ],
+            }
+        elif archetype == "proc_supplier_alloc":
+            draft_core = {
+                "method_id": "proc-supplier-allocation@1.0.0",
+                "decision_domain": "procurement.supplier_allocation",
+                "archetype": archetype,
+                "archetype_label": "采购双源份额分配与账期现金流优化",
+                "trigger_event": clean_problem or "制定满足单源份额上限的采购分配方案",
+                "facts": {
+                    "demand_qty": 2000,
+                    "partner_a_unit_cost": 115,
+                    "partner_b_unit_cost": 124,
+                    "partner_a_payment_days": 30,
+                    "partner_b_payment_days": 60,
+                    "cash_reserve_cny": 1000000,
+                },
+                "objectives": [
+                    {"name": "total_procurement_cost_cny", "direction": "minimize", "weight": 0.65},
+                    {"name": "weighted_payment_days", "direction": "maximize", "weight": 0.35},
+                ],
+                "hard_constraints": ["max_single_partner_share <= policy_max_single_share", "cash_buffer_days >= policy_min_cash_buffer_days"],
+                "policy_overrides": {},
+                "stress_distributions": [],
+                "editable_facts": [
+                    {"key": "demand_qty", "label": "采购总需求量", "value": 2000, "unit": "件", "source": "待业务确认参考假设", "is_assumption": True},
+                    {"key": "cash_reserve_cny", "label": "可用现金储备", "value": 1000000, "unit": "元", "source": "待业务确认参考假设", "is_assumption": True},
+                ],
+            }
+        elif archetype == "universal_allocation":
+            draft_core = {
+                "method_id": "universal-resource-allocation@1.0.0",
+                "decision_domain": "general.resource_allocation",
+                "archetype": archetype,
+                "archetype_label": "跨行业预算与资源分配优化",
+                "trigger_event": clean_problem or "跨方向预算分配优化与风险权衡",
+                "facts": {
+                    "total_budget_cny": round(scale * 0.5, 2) if scale > 1000 else 1_000_000.0,
+                    "bucket_a_name": "核心高回报方向",
+                    "bucket_a_roi": 3.2,
+                    "bucket_b_name": "留存复购稳健方向",
+                    "bucket_b_roi": 2.6,
+                    "bucket_c_name": "新增长探索方向",
+                    "bucket_c_roi": 2.1,
+                },
+                "objectives": [
+                    {"name": "net_value_cny", "direction": "maximize", "weight": 0.7},
+                    {"name": "portfolio_volatility", "direction": "minimize", "weight": 0.3},
+                ],
+                "hard_constraints": ["max_bucket_share <= policy_max_single_bucket_share", "blended_roi >= policy_min_blended_roi"],
+                "policy_overrides": {"max_single_bucket_share": 0.55, "min_blended_roi": 1.5},
+                "stress_distributions": [
+                    {"variable": "roi_env_shock_pct", "label": "大盘 ROI 波动", "kind": "normal", "mean": 0.0, "std": round(cv_std, 4), "low": -0.45, "high": 0.45, "apply_mode": "absolute"},
+                    {"variable": "execution_cost_overrun_pct", "label": "执行超支波动", "kind": "triangular", "mean": 0.03, "std": 0.06, "low": -0.05, "mode": 0.01, "high": 0.20, "apply_mode": "absolute"},
+                ],
+                "editable_facts": [
+                    {"key": "total_budget_cny", "label": "可分配总预算", "value": round(scale * 0.5, 2) if scale > 1000 else 1_000_000.0, "unit": "元", "source": primary_baseline_source, "is_assumption": not is_baseline_grounded},
+                    {"key": "bucket_a_roi", "label": "方向 A 预期边际 ROI", "value": 3.2, "unit": "倍", "source": "待业务确认参考假设", "is_assumption": True},
+                    {"key": "bucket_b_roi", "label": "方向 B 预期边际 ROI", "value": 2.6, "unit": "倍", "source": "待业务确认参考假设", "is_assumption": True},
+                    {"key": "bucket_c_roi", "label": "方向 C 预期边际 ROI", "value": 2.1, "unit": "倍", "source": "待业务确认参考假设", "is_assumption": True},
+                ],
+            }
+        elif archetype == "metric_operations":
+            draft_core = _build_metric_operations_draft(
+                clean_problem,
+                metric_label=primary_metric_label or ("客流量" if "客流" in clean_problem else "核心业务指标"),
+                metric_unit=primary_metric_unit or ("人" if "客流" in clean_problem else "次"),
+                baseline_value=scale if is_baseline_grounded else 20000.0,
+                empirical_std_pct=cv_std,
+                baseline_source=primary_baseline_source,
+                is_baseline_grounded=is_baseline_grounded,
+            )
+            fact_bindings = {k: v for k, v in fact_bindings.items() if k in draft_core["facts"]}
+        elif archetype == "pricing_retention":
+            draft_core = _build_pricing_retention_draft(
+                clean_problem,
+                base_revenue=scale if scale > 1000 else 2_000_000.0,
+                base_cost=(scale if scale > 1000 else 2_000_000.0) * 0.62,
+                empirical_std_pct=cv_std,
+                is_baseline_grounded=is_baseline_grounded,
+                baseline_source=primary_baseline_source,
+            )
+        elif archetype == "capacity_sla":
+            draft_core = _build_capacity_sla_draft(
+                clean_problem,
+                base_revenue=scale if scale > 1000 else 2_000_000.0,
+                base_cost=(scale if scale > 1000 else 2_000_000.0) * 0.65,
+                empirical_std_pct=cv_std,
+                is_baseline_grounded=is_baseline_grounded,
+                baseline_source=primary_baseline_source,
+            )
+        else:
+            draft_core = _build_general_universal_draft(
+                clean_problem,
+                base_revenue=scale if scale > 1000 else 2_000_000.0,
+                base_cost=(scale if scale > 1000 else 2_000_000.0) * 0.66,
+                empirical_std_pct=cv_std,
+                is_baseline_grounded=is_baseline_grounded,
+                baseline_source=primary_baseline_source,
+            )
+
+    editable_facts = list(draft_core.get("editable_facts") or [])
+    has_grounded_fact = is_baseline_grounded or any(not bool(ef.get("is_assumption")) for ef in editable_facts)
+    has_assumption_fact = any(bool(ef.get("is_assumption")) for ef in editable_facts)
+    grounding_status = (
+        "verified_data"
+        if (has_grounded_fact and not has_assumption_fact)
+        else ("mixed_assumptions" if has_grounded_fact else "hypothetical_only")
+    )
+    facts_with_trust = {
+        **dict(draft_core["facts"]),
+        "_grounding_status": grounding_status,
+        "_unverified_fact_keys": [str(ef["key"]) for ef in editable_facts if ef.get("is_assumption")],
     }
-    if draft_core.get("stress_distributions"):
-        sim_cfg["stress_distributions"] = draft_core["stress_distributions"]
+
+    # 自动挂载 Stage 7 闭环事后复盘指标绑定（当已关联受管口径时）
+    outcome_bindings: dict[str, str] = {}
+    if discovered_metrics:
+        first_m = discovered_metrics[0]
+        target_out_k = (
+            "projected_metric"
+            if isinstance(facts_with_trust.get("metric_formulas"), Mapping) and "projected_metric" in facts_with_trust["metric_formulas"]
+            else (draft_core["objectives"][0]["name"] if draft_core.get("objectives") else "projected_metric")
+        )
+        outcome_bindings[target_out_k] = f"metric://{first_m['key']}"
 
     decision_request: dict[str, Any] = {
         "method_id": draft_core["method_id"],
         "decision_domain": draft_core["decision_domain"],
         "autonomy_level": "L2",
         "trigger_event": draft_core["trigger_event"],
-        "facts": draft_core["facts"],
+        "facts": facts_with_trust,
         "objectives": draft_core["objectives"],
         "hard_constraints": draft_core["hard_constraints"],
-        "policy_overrides": draft_core["policy_overrides"],
         "context_refs": context_refs,
         "fact_bindings": fact_bindings,
-        "simulation_config": sim_cfg,
+        **({"outcome_metric_bindings": outcome_bindings} if outcome_bindings else {}),
+        "policy_overrides": draft_core.get("policy_overrides") or {},
+        "simulation_config": {
+            "mode": "monte_carlo",
+            "mc_trials": eff_trials,
+            "run_monte_carlo": True,
+            **({"stress_distributions": draft_core["stress_distributions"]} if draft_core.get("stress_distributions") else {}),
+        },
+        "as_of_timestamp": as_of,
     }
 
+    editable_policy: list[dict[str, Any]] = []
+    pol_ov = draft_core.get("policy_overrides") or {}
+    if "max_investment_cny" in pol_ov:
+        editable_policy.append(
+            {
+                "key": "max_investment_cny",
+                "label": "单次行动预算红线上限",
+                "value": float(pol_ov["max_investment_cny"]),
+                "unit": "元",
+                "is_percent": False,
+                "hint": "超过此上限的候选方案将被硬约束标记为不可行",
+            }
+        )
+    if "min_margin_rate" in pol_ov:
+        editable_policy.append(
+            {
+                "key": "min_margin_rate",
+                "label": "最低净利率红线",
+                "value": float(pol_ov["min_margin_rate"]),
+                "unit": "%",
+                "is_percent": True,
+                "hint": "低于此净利率的方案不可推荐",
+            }
+        )
+
+    needs_fact_confirmation = has_assumption_fact or not is_baseline_grounded
+    if not is_baseline_grounded:
+        notes.append("当前未关联实测数据源，基线数值均为参考示例假设，请在执行前核对并替换为真实业务数。")
+
+    editable_options: list[dict[str, Any]] = []
+    if isinstance(draft_core["facts"].get("options_spec"), list):
+        for o in draft_core["facts"]["options_spec"]:
+            if isinstance(o, Mapping):
+                editable_options.append(
+                    {
+                        "option_id": str(o.get("option_id") or ""),
+                        "summary": str(o.get("summary") or ""),
+                        "is_baseline": bool(o.get("is_baseline", False)),
+                        "params": dict(o.get("params") or {}),
+                        "trade_offs": list(o.get("trade_offs") or []),
+                    }
+                )
+
     return {
-        "ok": True,
         "mode": mode,
-        "as_of_timestamp": as_of,
         "archetype": draft_core["archetype"],
         "archetype_label": draft_core["archetype_label"],
-        "recommended_mc_trials": eff_trials,
+        "modeling_source": modeling_source,
+        "model_name": llm_model_name,
+        "grounding_status": grounding_status,
+        "needs_fact_confirmation": needs_fact_confirmation,
+        "approver_role": str(draft_core["facts"].get("approver_role") or ""),
         "decision_request": decision_request,
+        "editable_facts": editable_facts,
+        "editable_policy": editable_policy,
+        "editable_options": editable_options,
         "discovered_metrics": discovered_metrics,
         "discovered_entities": discovered_entities,
         "data_profile": data_profile,
-        "notes": notes or [f"已按「{draft_core['archetype_label']}」自动起草跨行业确定性决策模型（默认支持 {eff_trials:,} 次向量化情景仿真）。"],
+        "turn_context": turn_context,
+        "notes": notes,
     }
