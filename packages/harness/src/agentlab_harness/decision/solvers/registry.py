@@ -40,6 +40,10 @@ from agentlab_harness.decision.solvers.manufacturing import (
     proc_eval_vec,
     proc_solve,
 )
+from agentlab_harness.decision.solvers.sequencing import (
+    seq_check_eligibility,
+    seq_solve,
+)
 
 
 @dataclass(frozen=True)
@@ -115,6 +119,12 @@ def _register_builtins() -> None:
             solve_fn=promo_solve,
             forward_model_fn=promo_eval_discount,
             vectorized_model_fn=promo_eval_vec,
+        ),
+        SolverBundle(
+            key="job_sequencing",
+            execution_engine="ortools_cp_sat",
+            eligibility_fn=seq_check_eligibility,
+            solve_fn=seq_solve,
         ),
     ):
         register_solver(bundle)
