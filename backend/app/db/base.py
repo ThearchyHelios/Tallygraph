@@ -539,6 +539,8 @@ _COLUMN_MIGRATIONS: list[tuple[str, str, str]] = [
     ("canonical_entities", "event_bindings", "JSON DEFAULT '[]'"),
     ("canonical_entities", "action_bindings", "JSON DEFAULT '[]'"),
     ("canonical_entities", "constraint_rules", "JSON DEFAULT '[]'"),
+    # 企业决策重构：允许口径负责人显式标注语义指标的决策角色（outcome_kpi / control_lever / observability）
+    ("semantic_metrics", "decision_role", "VARCHAR(24)"),
 ]
 
 #: 迁移补上的列要建的索引：(索引名, 表, 列或多列)。create_all 不碰已有的表，表上新列的索引也就不会建。
