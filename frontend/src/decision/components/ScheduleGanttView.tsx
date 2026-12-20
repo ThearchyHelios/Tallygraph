@@ -6,6 +6,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { AlertTriangle, CalendarClock, CheckCircle2 } from 'lucide-react'
 import type { DecisionOutput } from '../../api/decisions'
+import { formatOptionName } from './format'
 
 interface ScheduleTask {
   job_id: string
@@ -105,18 +106,23 @@ export function ScheduleGanttView({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
-          {optionIds.map((oid) => (
-            <button
-              key={oid}
-              type="button"
-              className={`btn btn-xs ${viewingOpt === oid ? 'btn-primary' : 'btn-ghost'}`}
-              onClick={() => setViewingOpt(oid)}
-              data-gantt-option={oid}
-            >
-              {oid}
-              {oid === output.recommended_option_id ? ' · 推荐' : ''}
-            </button>
-          ))}
+          {optionIds.map((oid) => {
+            const optObj = output.options?.find((o) => o.option_id === oid)
+            const optLabel = formatOptionName(optObj, oid)
+            return (
+              <button
+                key={oid}
+                type="button"
+                className={`btn btn-xs ${viewingOpt === oid ? 'btn-primary' : 'btn-ghost'}`}
+                onClick={() => setViewingOpt(oid)}
+                title={`方案编号：${oid}`}
+                data-gantt-option={oid}
+              >
+                {optLabel}
+                {oid === output.recommended_option_id ? ' · 推荐' : ''}
+              </button>
+            )
+          })}
         </div>
       </div>
 

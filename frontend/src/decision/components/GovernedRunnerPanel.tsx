@@ -246,7 +246,9 @@ export function GovernedRunnerPanel({
             />
           </label>
           <label className="space-y-1 text-xs">
-            <span className="font-medium text-dim">自动化与审批级别（上限 {maxAutonomy}）</span>
+            <span className="font-medium text-dim">
+              审批与执行方式（上限：{AUTONOMY_META[maxAutonomy]?.label ?? maxAutonomy}）
+            </span>
             <select
               className="field w-full text-xs"
               value={effectiveAutonomy}
@@ -255,7 +257,7 @@ export function GovernedRunnerPanel({
             >
               {selectableAutonomies.map((lv) => (
                 <option key={lv} value={lv}>
-                  {lv} · {AUTONOMY_META[lv].label}
+                  {AUTONOMY_META[lv].label}
                 </option>
               ))}
             </select>

@@ -3,7 +3,7 @@
  */
 import { AlertTriangle, Ban, CheckCircle2 } from 'lucide-react'
 import type { ExploreResult, RankingMode, UiMetricSpec, Worksheet } from '../../api/decisions'
-import { CAUSAL_GRADE_LABEL, formatDecisionMetric, formatLeverValue } from './format'
+import { CAUSAL_GRADE_LABEL, formatDecisionMetric, formatLeverValue, formatOptionName } from './format'
 
 export function WorksheetOptionCards({
   worksheet,
@@ -91,7 +91,9 @@ export function WorksheetOptionCards({
             >
               <div className="space-y-1">
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="mono text-xs font-semibold text-fg">{opt.option_id}</span>
+                  <span className="text-xs font-semibold text-fg" title={`方案编号：${opt.option_id}`}>
+                    {formatOptionName(opt)}
+                  </span>
                   {!feas.feasible && (
                     <span
                       className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-2xs font-medium"

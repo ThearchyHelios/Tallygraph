@@ -11,7 +11,7 @@ import { useAtLeast } from '../../store/auth'
 const EXEC_STATE_LABEL: Record<string, { label: string; color: string; bg: string }> = {
   approved_and_executed: { label: '已签批并执行', color: 'var(--st-done)', bg: 'var(--st-done-soft)' },
   approved_and_recorded: { label: '已采纳并落账', color: 'var(--st-done)', bg: 'var(--st-done-soft)' },
-  auto_executed_l3: { label: 'L3 护栏内已自动执行', color: 'var(--st-done)', bg: 'var(--st-done-soft)' },
+  auto_executed_l3: { label: '护栏内已自动执行', color: 'var(--st-done)', bg: 'var(--st-done-soft)' },
   rolled_back: { label: '已完成补偿回滚', color: 'var(--text-dim)', bg: 'var(--st-idle-soft)' },
   blocked_stale: { label: '状态漂移已拦截', color: 'var(--st-failed)', bg: 'var(--st-failed-soft)' },
   execution_failed: { label: '执行失败（已补偿）', color: 'var(--st-failed)', bg: 'var(--st-failed-soft)' },
@@ -103,7 +103,7 @@ export function DecisionExecutionCard({
     <section className="rounded-lg border bg-panel p-4 space-y-3" data-decision-execution-card="">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
-          <h2 className="text-xs font-semibold text-fg">执行记录与幂等回执（Stage 6）</h2>
+          <h2 className="text-xs font-semibold text-fg">审批与执行记录</h2>
           <span
             className="rounded px-2 py-0.5 text-2xs font-medium"
             style={{ color: meta.color, background: meta.bg }}

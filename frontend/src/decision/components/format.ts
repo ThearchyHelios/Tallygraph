@@ -46,10 +46,22 @@ export const APPROVAL_STATUS_META: Record<
 }
 
 export const AUTONOMY_META: Record<AutonomyLevel, { badge: string; label: string; hint: string }> = {
-  L1: { badge: 'L1', label: '决策支持', hint: '只读分析与方案对比，由业务方自行拍板，不发起审批写回' },
-  L2: { badge: 'L2', label: '决策增强', hint: '系统生成排序候选方案与利弊对比，须在待办收件箱签批后落地' },
-  L3: { badge: 'L3', label: '护栏内自动执行', hint: '满足护栏阈值可自动记录，超界自动升级人工审批' },
-  L4: { badge: 'L4', label: '自主闭环', hint: '高频实时控制回路，不走人工慢通道' },
+  L1: { badge: '仅供参考', label: '仅供参考', hint: '只读分析与方案对比，由业务方自行拍板，不发起审批写回' },
+  L2: { badge: '需要审批', label: '需要审批', hint: '系统生成排序候选方案与利弊对比，须在待办收件箱签批后落地' },
+  L3: { badge: '护栏内自动执行', label: '护栏内自动执行', hint: '满足护栏阈值可自动记录，超界自动升级人工审批' },
+  L4: { badge: '实时自动控制', label: '实时自动控制', hint: '高频实时控制回路，不走人工慢通道' },
+}
+
+export function formatOptionName(
+  opt?: { option_id: string; summary?: string | null } | null,
+  fallbackId?: string | null,
+): string {
+  const raw = String(opt?.summary ?? '').trim()
+  if (raw) {
+    const head = raw.split(/[（(:：；;]/)[0]?.trim() || raw
+    return head.length > 26 ? `${head.slice(0, 25)}…` : head
+  }
+  return opt?.option_id || fallbackId || '未命名方案'
 }
 
 export const CAUSAL_GRADE_LABEL: Record<CausalGrade, { label: string; color: string }> = {
