@@ -134,9 +134,11 @@ For one-version compatibility, `POST /api/harness/decisions` and `GET /api/harne
 
 ### 3.2 MCP Tools, CLI, and SDK Support
 
-- **Minimal MCP Tool Set (3 tools)**: `harness_decision_intake`, `harness_evaluate_decision`, and `harness_get_decision`.
-- **Python SDK (`agentlab-sdk >= 1.0.0`) & TypeScript SDK (`@agentlab/sdk >= 1.0.0`)**: Full typed wrappers under `client.decisions.*`.
-- **CLI (`agentlab decision ...`)**: Supports `intake`, `worksheet`, `models`, `publish-model`, `evaluate`, `list`, `get`, `submit-approval`, and `outcome`.
+- **MCP Tool Set (7 tools)**:
+  - Read-only tools (registered in `_HARNESS_READ_ONLY_MCP_TOOLS`): `harness_decision_intake`, `harness_get_decision`, `harness_get_worksheet`, `harness_evaluate_worksheet`;
+  - Modeling and evaluation tools: `harness_evaluate_decision`, `harness_create_worksheet` (background by default returning `job_id`), and `harness_rebuild_worksheet` (enforcing owner isolation and background rebuilds).
+- **Python SDK (`agentlab-sdk >= 1.0.0`) & TypeScript SDK (`@agentlab/sdk >= 1.0.0`)**: `@agentlab/sdk` is the single source of truth for worksheet and governed decision TypeScript types shared directly by the frontend, with full typed wrappers under `client.decisions.*`.
+- **CLI (`agentlab decision ...`)**: Supports `intake`, `worksheet [--background] [--wait]`, `rebuild <worksheet_id> [--background] [--wait]`, `worksheet-get <worksheet_id>`, `models`, `publish-model`, `evaluate`, `list`, `get`, `submit-approval`, and `outcome`.
 
 ---
 

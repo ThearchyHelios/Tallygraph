@@ -98,9 +98,10 @@ _HARNESS_READ_ONLY_MCP_TOOLS = frozenset(
         "harness_list_datasources",
         "harness_list_calibers",
         "harness_export_proof",
-        "harness_list_decision_methods",
-        "harness_simulate_decision",
-        "harness_replay_decision_policy",
+        "harness_decision_intake",
+        "harness_get_decision",
+        "harness_get_worksheet",
+        "harness_evaluate_worksheet",
     }
 )
 

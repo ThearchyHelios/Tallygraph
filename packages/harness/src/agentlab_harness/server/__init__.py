@@ -43,7 +43,12 @@ from agentlab_harness.config import (
 )
 from agentlab_harness.decision import (
     DecisionRequest,
+    Worksheet,
+    create_worksheet,
+    evaluate_worksheet,
     get_active_decision_engine,
+    get_decision_ports,
+    rebuild_worksheet,
     run_intake,
 )
 from agentlab_harness.diagnostics import (
@@ -90,7 +95,8 @@ def _decisions() -> Any:
 
 def _assert_decision_owner(rec: dict[str, Any]) -> None:
     owner, is_restr, _ = _current_owner()
-    if is_restr and (not owner or rec.get("owner") != owner):
+    rec_owner = rec.get("owner_key") or rec.get("owner")
+    if is_restr and rec_owner not in (None, "", owner):
         raise HTTPException(status_code=403, detail="没有权限访问其他账号或密钥的决策记录")
 
 
@@ -2072,6 +2078,67 @@ def mcp_harness_tool_definitions() -> list[dict[str, Any]]:
             },
             "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
         },
+        {
+            "name": "harness_create_worksheet",
+            "title": "创建假设推演工作表（create_worksheet）",
+            "description": "路径 A：为开放式业务问题生成假设推演工作表（默认后台异步执行，返回 job_id，可设 background=false 同步返回）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "problem": {"type": "string", "description": "待权衡的业务问题或改进目标"},
+                    "turn_id": {"type": "string", "description": "可选：关联的问数轮次 ID"},
+                    "use_llm": {"type": "boolean", "default": True, "description": "是否调用外部模型建模"},
+                    "background": {"type": "boolean", "default": True, "description": "默认后台执行并返回作业编号"},
+                    "degraded_from_combinatorial": {"type": "boolean", "default": False},
+                },
+            },
+            "annotations": {"readOnlyHint": False, "destructiveHint": False},
+        },
+        {
+            "name": "harness_get_worksheet",
+            "title": "查看假设推演工作表（get_worksheet）",
+            "description": "按 worksheet_id 查询已保存的假设推演工作表定义及当前确定性推演结果。",
+            "inputSchema": {
+                "type": "object",
+                "required": ["worksheet_id"],
+                "properties": {
+                    "worksheet_id": {"type": "string", "description": "工作表 ID（ws_...）"},
+                },
+            },
+            "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+        },
+        {
+            "name": "harness_evaluate_worksheet",
+            "title": "只读试算假设推演工作表（evaluate_worksheet）",
+            "description": "在给定参数覆盖值、目标权重或排序模式下确定性重算工作表（只算不保存）。",
+            "inputSchema": {
+                "type": "object",
+                "required": ["worksheet_id"],
+                "properties": {
+                    "worksheet_id": {"type": "string", "description": "工作表 ID（ws_...）"},
+                    "overrides": {"type": "object", "description": "参数覆盖字典（键为参数 key，值为数值）"},
+                    "ranking_mode": {"type": "string", "enum": ["weighted", "lexicographic"]},
+                    "objective_weights": {"type": "object"},
+                    "objective_directions": {"type": "object"},
+                },
+            },
+            "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+        },
+        {
+            "name": "harness_rebuild_worksheet",
+            "title": "重新建模假设推演工作表（rebuild_worksheet）",
+            "description": "沿用原 worksheet_id 重新建模（用于建模失败后重试或配置模型后替换离线示例，默认后台返回 job_id）。",
+            "inputSchema": {
+                "type": "object",
+                "required": ["worksheet_id"],
+                "properties": {
+                    "worksheet_id": {"type": "string", "description": "工作表 ID（ws_...）"},
+                    "use_llm": {"type": "boolean", "default": True},
+                    "background": {"type": "boolean", "default": True},
+                },
+            },
+            "annotations": {"readOnlyHint": False, "destructiveHint": False},
+        },
     ]
 
 
@@ -2284,6 +2351,160 @@ async def dispatch_mcp_harness_tool(name: str, arguments: dict[str, Any]) -> dic
                 raise LookupError(f"未找到决策记录：{did}")
             _assert_decision_owner(rec)
             out = rec
+        elif name == "harness_create_worksheet":
+            ports = get_decision_ports()
+            problem = str(arguments.get("problem") or "")
+            turn_id = str(arguments["turn_id"]) if arguments.get("turn_id") else None
+            use_llm = bool(arguments.get("use_llm", True))
+            degraded = bool(arguments.get("degraded_from_combinatorial", False))
+            background = bool(arguments.get("background", True))
+            if not background:
+                ws = await create_worksheet(
+                    problem=problem,
+                    turn_id=turn_id,
+                    ports=ports,
+                    owner_key=owner,
+                    use_llm=use_llm,
+                    persist=True,
+                    degraded_from_combinatorial=degraded,
+                )
+                out = {
+                    "worksheet": ws.model_dump(mode="json"),
+                    "evaluation": evaluate_worksheet(ws).model_dump(mode="json"),
+                }
+            else:
+                import hashlib as _hl
+
+                dedupe_raw = json.dumps(
+                    {
+                        "problem": problem.strip(),
+                        "turn_id": turn_id,
+                        "use_llm": use_llm,
+                        "degraded_from_combinatorial": degraded,
+                        "owner": owner or "local",
+                    },
+                    sort_keys=True,
+                    ensure_ascii=False,
+                )
+                dedupe_key = f"decision_ws_build:{_hl.sha256(dedupe_raw.encode('utf-8')).hexdigest()[:16]}"
+
+                async def _mcp_ws_worker(ctx: Any) -> dict[str, Any]:
+                    def _prog(pct: int, msg: str) -> None:
+                        if hasattr(ctx, "progress"):
+                            try:
+                                ctx.progress(msg, progress_pct=pct)
+                            except TypeError:
+                                ctx.progress(pct, msg)
+
+                    _prog(10, "正在初始化假设推演工作表建模…")
+                    ws_built = await create_worksheet(
+                        problem=problem,
+                        turn_id=turn_id,
+                        ports=ports,
+                        owner_key=owner,
+                        use_llm=use_llm,
+                        persist=True,
+                        degraded_from_combinatorial=degraded,
+                        timeout_s=90.0,
+                        progress_cb=_prog,
+                    )
+                    ev_built = evaluate_worksheet(ws_built)
+                    _prog(99, "工作表建模任务已完成")
+                    return {
+                        "worksheet": ws_built.model_dump(mode="json"),
+                        "evaluation": ev_built.model_dump(mode="json"),
+                    }
+
+                title_hint = (problem.strip() or "假设推演工作表")[:28]
+                out = await ports.jobs.submit(
+                    "decision_worksheet_build",
+                    _mcp_ws_worker,
+                    dedupe_key=dedupe_key,
+                    owner=owner or "local",
+                    title=f"假设推演建模 · {title_hint}",
+                    meta={"turn_id": turn_id, "use_llm": use_llm},
+                )
+        elif name == "harness_get_worksheet":
+            ws_id = _req_arg("worksheet_id")
+            ports = get_decision_ports()
+            raw_ws = await ports.repository.get_worksheet(ws_id)
+            if raw_ws is None:
+                raise LookupError(f"未找到假设推演工作表：{ws_id}")
+            _assert_decision_owner(raw_ws)
+            ws_obj = Worksheet.model_validate(raw_ws)
+            out = {
+                "worksheet": ws_obj.model_dump(mode="json"),
+                "evaluation": evaluate_worksheet(ws_obj).model_dump(mode="json"),
+            }
+        elif name == "harness_evaluate_worksheet":
+            ws_id = _req_arg("worksheet_id")
+            ports = get_decision_ports()
+            raw_ws = await ports.repository.get_worksheet(ws_id)
+            if raw_ws is None:
+                raise LookupError(f"未找到假设推演工作表：{ws_id}")
+            _assert_decision_owner(raw_ws)
+            ws_obj = Worksheet.model_validate(raw_ws)
+            raw_ov = arguments.get("overrides") if isinstance(arguments.get("overrides"), dict) else {}
+            overrides = {str(k): float(v) for k, v in raw_ov.items() if isinstance(v, (int, float))}
+            ev = evaluate_worksheet(
+                ws_obj,
+                overrides=overrides,
+                ranking_mode=arguments.get("ranking_mode"),
+                objective_weights=arguments.get("objective_weights") if isinstance(arguments.get("objective_weights"), dict) else None,
+                objective_directions=arguments.get("objective_directions") if isinstance(arguments.get("objective_directions"), dict) else None,
+            )
+            out = ev.model_dump(mode="json")
+        elif name == "harness_rebuild_worksheet":
+            ws_id = _req_arg("worksheet_id")
+            ports = get_decision_ports()
+            raw_ws = await ports.repository.get_worksheet(ws_id)
+            if raw_ws is None:
+                raise LookupError(f"未找到假设推演工作表：{ws_id}")
+            _assert_decision_owner(raw_ws)
+            use_llm = bool(arguments.get("use_llm", True))
+            background = bool(arguments.get("background", True))
+            if not background:
+                ws_obj = await rebuild_worksheet(
+                    ws_id,
+                    ports=ports,
+                    use_llm=use_llm,
+                )
+                out = {
+                    "worksheet": ws_obj.model_dump(mode="json"),
+                    "evaluation": evaluate_worksheet(ws_obj).model_dump(mode="json"),
+                }
+            else:
+                async def _mcp_rb_worker(ctx: Any) -> dict[str, Any]:
+                    def _prog(pct: int, msg: str) -> None:
+                        if hasattr(ctx, "progress"):
+                            try:
+                                ctx.progress(msg, progress_pct=pct)
+                            except TypeError:
+                                ctx.progress(pct, msg)
+
+                    _prog(10, "正在重新构建假设推演工作表…")
+                    ws_built = await rebuild_worksheet(
+                        ws_id,
+                        ports=ports,
+                        use_llm=use_llm,
+                        timeout_s=90.0,
+                        progress_cb=_prog,
+                    )
+                    ev_built = evaluate_worksheet(ws_built)
+                    _prog(99, "工作表重新建模已完成")
+                    return {
+                        "worksheet": ws_built.model_dump(mode="json"),
+                        "evaluation": ev_built.model_dump(mode="json"),
+                    }
+
+                out = await ports.jobs.submit(
+                    "decision_worksheet_build",
+                    _mcp_rb_worker,
+                    dedupe_key=f"decision_ws_rebuild:{ws_id}:{use_llm}",
+                    owner=owner or "local",
+                    title=f"重新建模工作表 · {ws_id}",
+                    meta={"worksheet_id": ws_id, "use_llm": use_llm},
+                )
         else:
             raise LookupError(f"未知的 Harness MCP 工具：{name}")
     except HTTPException as exc:
