@@ -14,6 +14,8 @@ export type ProblemShape = 'compare_options' | 'combinatorial' | 'diagnostic' | 
 export type RankingMode = 'weighted' | 'lexicographic'
 export type DecisionStatus = 'RECOMMENDED' | 'NEEDS_INPUT' | 'REFUSED'
 export type AutonomyLevel = 'L1' | 'L2' | 'L3' | 'L4'
+export type FactSourceKind = 'bound' | 'turn' | 'user_entered' | 'model_example'
+export type DataBasisKind = 'measured' | 'mixed' | 'user_entered' | 'example'
 export type ApprovalStatus = 'not_submitted' | 'pending' | 'approved' | 'rejected'
 export type CausalGrade =
   | 'deterministic_formula'
@@ -533,6 +535,11 @@ export interface DecisionOutput {
   as_of_timestamp?: string
   valid_until?: string
   fact_fingerprint?: string | null
+  fact_sources?: Record<string, FactSourceKind>
+  data_basis?: DataBasisKind
+  example_fact_keys?: string[]
+  measured_fact_count?: number
+  assumption_fact_count?: number
   shadow_mode?: boolean
   preflight_checks: DecisionPreflightCheck[]
   stage_trace: DecisionStageTrace[]
@@ -771,6 +778,7 @@ export interface DecisionSummaryReport {
   total_worksheets: number
   pending_approvals_count: number
   pending_approvals: DecisionSummaryPendingItem[]
+  approved_this_month_count: number
   executed_this_month_count: number
   drifted_count: number
   drifted_decisions: DecisionSummaryDriftedItem[]

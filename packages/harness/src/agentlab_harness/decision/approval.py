@@ -27,6 +27,16 @@ from agentlab_harness.decision.schema import (
 )
 
 
+class ExampleFactsApprovalError(ValueError):
+    """决策依赖未经确认的模型示例值时拒绝提交审批（对应 HTTP 409 decision_example_facts）。"""
+
+    code = "decision_example_facts"
+
+    def __init__(self, message: str, example_fact_keys: list[str] | None = None) -> None:
+        super().__init__(message)
+        self.example_fact_keys = list(example_fact_keys or [])
+
+
 def compute_fact_fingerprint(facts: dict[str, Any]) -> str:
     clean = {k: v for k, v in (facts or {}).items() if not str(k).startswith("_")}
     raw = json.dumps(clean, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
@@ -53,6 +63,12 @@ async def submit_for_approval(
     output = DecisionOutput.model_validate(rec["output"])
     if output.status != "RECOMMENDED":
         raise ValueError(f"仅 `RECOMMENDED` 状态的决策单可提交审批（当前为 {output.status}）")
+    if output.data_basis == "example" or output.example_fact_keys:
+        keys_preview = "、".join(output.example_fact_keys[:6]) or "未确认示例输入"
+        raise ExampleFactsApprovalError(
+            f"当前决策依赖未确认的模型示例值（{keys_preview}），仅作试算参考，禁止提交审批；请改用实测数据或手工核对后重新评估。",
+            example_fact_keys=list(output.example_fact_keys),
+        )
     if output.autonomy_level == "L1":
         raise ValueError("L1 仅支持参考分析，不可提交执行审批")
 

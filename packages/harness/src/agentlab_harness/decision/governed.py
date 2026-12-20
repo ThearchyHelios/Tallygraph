@@ -135,8 +135,32 @@ def run_preflight_checks(output: DecisionOutput) -> list[PreFlightCheckItem]:
         m3 = f"{output.status} 门禁拦截态无需强造对比方案"
     checks.append(PreFlightCheckItem(item=3, code="baseline_and_tradeoffs", passed=p3, message=m3))
 
-    p4 = bool(output.as_of_timestamp) and (output.status != "RECOMMENDED" or len(output.assumptions) >= 0)
-    m4 = f"已显式声明数据截点 {output.as_of_timestamp} 与 {len(output.assumptions)} 项前置假设"
+    missing_example_declared = [
+        ek
+        for ek in (output.example_fact_keys or [])
+        if not any(a.key in (ek, f"fact:{ek}") for a in output.assumptions)
+    ]
+    user_entered_count = sum(
+        1 for src in (output.fact_sources or {}).values() if src == "user_entered"
+    )
+    example_count = len(output.example_fact_keys or [])
+    if output.status == "RECOMMENDED":
+        has_any_provenance = (
+            output.measured_fact_count > 0
+            or user_entered_count > 0
+            or example_count > 0
+            or len(output.assumptions) > 0
+            or len(output.evidence_refs) > 0
+        )
+        p4 = bool(output.as_of_timestamp) and has_any_provenance and len(missing_example_declared) == 0
+    else:
+        p4 = bool(output.as_of_timestamp)
+    m4 = (
+        f"数据截点 {output.as_of_timestamp}；实测 {output.measured_fact_count} 项、"
+        f"假设与人工填报 {output.assumption_fact_count} 项（已登记前置假设 {len(output.assumptions)} 条）"
+    )
+    if missing_example_declared:
+        m4 += f"；存在未登记至假设清单的示例输入：{', '.join(missing_example_declared[:5])}"
     if output.causal_advisories:
         m4 += f"（提醒：{'；'.join(output.causal_advisories)}）"
     checks.append(PreFlightCheckItem(item=4, code="assumptions_and_cutoff_explicit", passed=p4, message=m4))
@@ -148,8 +172,18 @@ def run_preflight_checks(output: DecisionOutput) -> list[PreFlightCheckItem]:
         p5 = bool(output.refusal_reason)
         m5 = f"如实触发 REFUSED：{output.refusal_reason}"
     else:
-        p5 = True
-        m5 = "数据齐全且在已验证模型边界内"
+        if output.data_basis == "example" or example_count > 0:
+            p5 = False
+            m5 = (
+                f"推荐结论依赖未确认的模型示例值（{'、'.join((output.example_fact_keys or [])[:6])}），"
+                "不能作为正式审批依据，请绑定实测数据或手工核对后重算"
+            )
+        elif len(output.evidence_refs) == 0:
+            p5 = False
+            m5 = "缺少输入事实来源证据，无法核验数据齐备性"
+        else:
+            p5 = True
+            m5 = f"必填输入来源已全部核验（实测 {output.measured_fact_count} 项、人工/模型假设 {output.assumption_fact_count} 项），在已验证模型边界内"
     checks.append(PreFlightCheckItem(item=5, code="honest_refusal_or_needs_input", passed=p5, message=m5))
 
     if output.autonomy_level in ("L3", "L4") and output.status == "RECOMMENDED":
@@ -489,6 +523,7 @@ class GovernedDecisionEngine:
         ontology_freshness_ttl: int | None = None
         catalog_blocking_errors: list[MissingInputItem] = []
 
+        grounded_fact_keys: set[str] = set()
         if merged_bindings or any(is_groundable_ref(r) for r in merged_refs):
             grounded = await fact_grounding_resolver.ground(
                 context_refs=merged_refs,
@@ -496,6 +531,8 @@ class GovernedDecisionEngine:
                 as_of_iso=as_of_iso,
             )
             if grounded.facts:
+                explicit_user_keys = set((req.facts or {}).keys())
+                grounded_fact_keys = {k for k in grounded.facts.keys() if k not in explicit_user_keys}
                 merged_facts = dict(grounded.facts)
                 merged_facts.update(req.facts or {})
                 merged_ts = dict(grounded.fact_timestamps)
@@ -900,6 +937,109 @@ class GovernedDecisionEngine:
                 )
                 eff_autonomy = "L2"
 
+        # -- 输入事实来源追踪与示例数据降级护栏（Wave A3） -----------------
+        fact_label_map: dict[str, str] = {}
+        if spec is not None and spec.source_model is not None:
+            for fdef in spec.source_model.facts:
+                fact_label_map[fdef.key] = fdef.label or fdef.key
+
+        eff_fact_sources: dict[str, Any] = {}
+        raw_req_sources = dict(req.fact_sources or {})
+        for fk in (req.facts or {}).keys():
+            if str(fk).startswith("_"):
+                continue
+            if fk in grounded_fact_keys:
+                eff_fact_sources[fk] = "bound"
+            elif fk in raw_req_sources and raw_req_sources[fk] in ("bound", "turn", "user_entered", "model_example"):
+                eff_fact_sources[fk] = raw_req_sources[fk]
+            else:
+                eff_fact_sources[fk] = "user_entered"
+
+        req_fact_set = set(spec.required_facts) if spec and spec.required_facts else set()
+        example_required_keys = [
+            k
+            for k, src in eff_fact_sources.items()
+            if src == "model_example" and (not req_fact_set or k in req_fact_set)
+        ]
+        example_all_keys = [k for k, src in eff_fact_sources.items() if src == "model_example"]
+        measured_fact_count = sum(1 for src in eff_fact_sources.values() if src in ("bound", "turn"))
+        assumption_fact_count = sum(1 for src in eff_fact_sources.values() if src in ("user_entered", "model_example"))
+
+        if example_required_keys:
+            data_basis: Any = "example"
+        elif measured_fact_count > 0 and assumption_fact_count == 0:
+            data_basis = "measured"
+        elif measured_fact_count > 0 and assumption_fact_count > 0:
+            data_basis = "mixed"
+        else:
+            data_basis = "user_entered"
+
+        if data_basis == "example" and eff_autonomy != "L1":
+            ex_labels = [fact_label_map.get(k, k) for k in example_required_keys[:5]]
+            autonomy_downgrade_reasons.append(
+                f"必填输入（{'、'.join(ex_labels)}）仍为模型示例值，已强制降为仅供参考（L1），禁止提交审批"
+            )
+            eff_autonomy = "L1"
+
+        # 将未确认示例值自动登记入前置假设，并为每项输入补充可追溯的来源证据
+        for fk, fval in (req.facts or {}).items():
+            if str(fk).startswith("_"):
+                continue
+            fsrc = eff_fact_sources.get(fk, "user_entered")
+            flabel = fact_label_map.get(fk, fk)
+            val_preview = str(fval)
+            if len(val_preview) > 60:
+                val_preview = val_preview[:57] + "..."
+            if fsrc == "model_example" and f"fact:{fk}" not in existing_a_keys and fk not in existing_a_keys:
+                assumptions_items.append(
+                    AssumptionItem(
+                        key=f"fact:{fk}",
+                        label=f"{flabel}（模型示例值）",
+                        value=val_preview,
+                        editable=True,
+                        causal_grade="explicit_assumption",
+                        note="未绑定实测口径且未经人工确认的模型示例默认值",
+                    )
+                )
+                existing_a_keys.add(f"fact:{fk}")
+            if fsrc == "bound":
+                if not any(fk in ev.claim or (merged_bindings.get(fk) and ev.source == merged_bindings.get(fk)) for ev in evidence_refs):
+                    evidence_refs.append(
+                        EvidenceRef(
+                            claim=f"输入「{flabel}」={val_preview}（已绑定实测口径）",
+                            source=str(merged_bindings.get(fk) or f"binding://{fk}"),
+                            snapshot_time=str((req.fact_timestamps or {}).get(fk) or as_of_iso),
+                            causal_grade="deterministic_formula",
+                        )
+                    )
+            elif fsrc == "turn":
+                evidence_refs.append(
+                    EvidenceRef(
+                        claim=f"输入「{flabel}」={val_preview}（带入自问数实测结果）",
+                        source=f"turn://{req.turn_id or 'ask_data'}#{fk}",
+                        snapshot_time=str((req.fact_timestamps or {}).get(fk) or as_of_iso),
+                        causal_grade="deterministic_formula",
+                    )
+                )
+            elif fsrc == "model_example":
+                evidence_refs.append(
+                    EvidenceRef(
+                        claim=f"输入「{flabel}」={val_preview}（模型内置示例值，未经实测或确认）",
+                        source=f"model://example/{spec.base_name}/{fk}",
+                        snapshot_time=as_of_iso,
+                        causal_grade="explicit_assumption",
+                    )
+                )
+            else:
+                evidence_refs.append(
+                    EvidenceRef(
+                        claim=f"输入「{flabel}」={val_preview}（业务人员手工填报）",
+                        source=f"user://manual/{fk}",
+                        snapshot_time=str((req.fact_timestamps or {}).get(fk) or as_of_iso),
+                        causal_grade="explicit_assumption",
+                    )
+                )
+
         downgrade_reason_str = "；".join(autonomy_downgrade_reasons) if autonomy_downgrade_reasons else None
         causal_advisories: list[str] = []
         if final_status == "RECOMMENDED":
@@ -974,6 +1114,11 @@ class GovernedDecisionEngine:
             as_of_timestamp=as_of_iso,
             valid_until=valid_until_iso,
             fact_fingerprint=fact_fp,
+            fact_sources=eff_fact_sources,
+            data_basis=data_basis,
+            example_fact_keys=example_all_keys,
+            measured_fact_count=measured_fact_count,
+            assumption_fact_count=assumption_fact_count,
             shadow_mode=req.shadow,
             governance_tier="governed",
             economic_audit=econ_audit,

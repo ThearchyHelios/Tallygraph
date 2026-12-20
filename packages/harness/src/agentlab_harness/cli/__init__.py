@@ -1376,6 +1376,7 @@ def cmd_decision_publish_model(model_id: str, server: str | None, api_key: str |
 @click.option("--domain", default="", help="决策域（如 manufacturing.order_acceptance）")
 @click.option("--model", "method_id", default=None, help="指定受管决策模型 ID")
 @click.option("--facts", "facts_json", default="{}", help="业务事实 JSON 字符串")
+@click.option("--fact-sources", "fact_sources_json", default=None, help="可选：事实来源 JSON（bound/turn/user_entered/model_example）")
 @click.option("--background", is_flag=True, help="以 202 后台作业模式提交并立即返回 job_id")
 def cmd_decision_evaluate(
     server: str | None,
@@ -1384,6 +1385,7 @@ def cmd_decision_evaluate(
     domain: str,
     method_id: str | None,
     facts_json: str,
+    fact_sources_json: str | None,
     background: bool,
 ) -> None:
     """路径 B：执行受管决策七阶段评估与 SHA-256 封存。"""
@@ -1395,6 +1397,8 @@ def cmd_decision_evaluate(
             "method_id": method_id,
             "facts": json.loads(facts_json),
         }
+        if fact_sources_json:
+            payload["fact_sources"] = json.loads(fact_sources_json)
 
     async def _go() -> None:
         client = await _get_sdk_client(server, api_key)

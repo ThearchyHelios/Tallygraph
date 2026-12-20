@@ -123,9 +123,11 @@ export function DecisionDetail() {
   const approvalStatus = (record.approval_status || 'not_submitted') as keyof typeof APPROVAL_STATUS_META
   const approvalMeta = APPROVAL_STATUS_META[approvalStatus] ?? APPROVAL_STATUS_META.not_submitted
   const ttl = formatTtlCountdown(output.valid_until)
+  const isExampleData = output.data_basis === 'example' || (output.example_fact_keys?.length ?? 0) > 0
   const canSubmitApproval =
     output.status === 'RECOMMENDED' &&
     output.autonomy_level !== 'L1' &&
+    !isExampleData &&
     approvalStatus === 'not_submitted'
   const isOverride = Boolean(
     selectedOption && output.recommended_option_id && selectedOption !== output.recommended_option_id,
@@ -274,6 +276,29 @@ export function DecisionDetail() {
             )}
           </div>
 
+          {/* 示例数据水印横幅：使用未确认示例值时强制只读禁批 */}
+          {isExampleData && (
+            <section
+              className="rounded-lg border-2 border-dashed p-3.5 text-xs space-y-1"
+              style={{
+                borderColor: 'var(--st-waiting)',
+                background: 'var(--st-waiting-soft)',
+              }}
+              data-decision-example-watermark=""
+            >
+              <div className="flex items-center gap-1.5 font-semibold" style={{ color: 'var(--st-waiting)' }}>
+                <AlertTriangle size={14} aria-hidden /> 示例数据推演，不能提交审批
+              </div>
+              <div className="text-2xs text-fg leading-relaxed">
+                本次评估包含未经实测或人工确认的模型示例值
+                {(output.example_fact_keys?.length ?? 0) > 0
+                  ? `（${output.example_fact_keys!.slice(0, 6).join('、')}）`
+                  : ''}
+                ，仅供试算参考，已自动降为只读分析；请替换为真实数据后重新评估。
+              </div>
+            </section>
+          )}
+
           {/* 自动化等级下调或 L3 护栏核验说明 */}
           {(output.autonomy_downgrade_reason || (output.l3_guardrail_results?.length ?? 0) > 0) && (
             <section
@@ -414,7 +439,11 @@ export function DecisionDetail() {
               <span className="text-2xs text-faint">{autoMeta.hint}</span>
             </div>
 
-            {output.autonomy_level === 'L1' ? (
+            {isExampleData ? (
+              <div className="rounded-md border bg-bg p-2.5 text-2xs text-dim" data-approval-blocked-example="">
+                当前决策基于模型示例数据推演，禁止提交审批；请返回评估表单替换为实测数据或手工核对后重新计算。
+              </div>
+            ) : output.autonomy_level === 'L1' ? (
               <div className="rounded-md border bg-bg p-2.5 text-2xs text-dim">
                 当前决策级别为 L1（只读决策支持），供管理层研判参考，不触发审批流。
               </div>

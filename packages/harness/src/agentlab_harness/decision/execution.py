@@ -421,6 +421,10 @@ async def execute_decision_stage6(
     decision = DecisionOutput.model_validate(log_record["output"])
     if decision.status != "RECOMMENDED":
         raise ValueError(f"决策 `{decision.decision_id}` 当前状态为 `{decision.status}`，禁止进入 Stage 6 执行写回")
+    if getattr(decision, "data_basis", None) == "example" or getattr(decision, "example_fact_keys", None):
+        raise ValueError(
+            f"决策 `{decision.decision_id}` 依赖未经确认的模型示例值，仅支持试算参考，禁止执行写回"
+        )
 
     autonomy = decision.autonomy_level
     chosen_id = exec_req.option_id or log_record.get("chosen_option_id") or decision.recommended_option_id
