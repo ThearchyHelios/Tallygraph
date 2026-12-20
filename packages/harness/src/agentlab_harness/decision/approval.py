@@ -79,12 +79,16 @@ async def submit_for_approval(
             "summary": "该决策单已有待办审批任务正在流转中，请前往待办收件箱处理。",
         }
 
+    eff_policy = approval_policy
+    if eff_policy is None and getattr(output, "approval_policy", None) in ("any", "all"):
+        eff_policy = {"kind": output.approval_policy}
+
     task_id = await eff_ports.approval.request_approval(
         decision=output,
         option=opt,
         actor=actor,
         title_prefix="决策审批",
-        approval_policy=approval_policy,
+        approval_policy=eff_policy,
         approvers=approvers,
     )
     now = utc_iso()
@@ -124,6 +128,7 @@ async def complete_approval(
     override_reason_note: str = "",
     comment: str = "",
     outcome_harvest_days: int = 7,
+    enforce_sod: bool = False,
     ports: DecisionPorts | None = None,
 ) -> dict[str, Any]:
     """由待办收件箱审批回调触发：落地审批结论，记录采纳动作并设定结果回填窗口。"""
@@ -131,6 +136,10 @@ async def complete_approval(
     rec = await eff_ports.repository.get_record(decision_id)
     if rec is None:
         raise KeyError(f"决策记录 `{decision_id}` 不存在")
+
+    submitted_by = str(rec.get("approval_submitted_by") or "").strip()
+    if enforce_sod and actor and submitted_by and str(actor).strip() == submitted_by:
+        raise PermissionError("不能审批自己发起的决策（职责分离约束）")
 
     output = DecisionOutput.model_validate(rec["output"])
     opt_id = chosen_option_id or rec.get("chosen_option_id") or output.recommended_option_id or output.baseline_option_id

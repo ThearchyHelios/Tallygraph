@@ -880,16 +880,38 @@ class PlatformApprovalPort:
     ) -> str | None:
         if not getattr(decision, "run_id", None):
             return None
+        from sqlalchemy import func, select
+        from app.api import deps
         from app.db.base import SessionLocal
         from app.db.models import Run, Task, TaskAssignment
+        from app.db.models_identity import User
+        from app.process import tasks as proc_tasks
+
+        try:
+            principal_mode = str(getattr(deps.current_principal(), "mode", "off") or "off")
+        except Exception:  # noqa: BLE001
+            principal_mode = "off"
+        sod_enforced = principal_mode != "off"
+        sod_note = "" if sod_enforced else "单人模式，未做职责分离"
 
         eff_approvers = [a for a in (approvers or []) if isinstance(a, dict) and (a.get("principal") or a.get("kind"))]
+        decision_groups = [str(g).strip() for g in (getattr(decision, "approver_groups", None) or []) if str(g).strip()]
+        decision_policy_kind = str(getattr(decision, "approval_policy", "any") or "any")
+
         if approval_policy and isinstance(approval_policy, dict) and approval_policy.get("kind"):
             eff_policy = dict(approval_policy)
+        elif decision_policy_kind == "all":
+            eff_policy = {"kind": "all"}
         elif len(eff_approvers) > 1 and ("联合" in (decision.required_approver_role or "") or "会签" in (decision.required_approver_role or "")):
             eff_policy = {"kind": "all"}
         else:
             eff_policy = {"kind": "any"}
+
+        assigned_summary = (
+            "、".join(decision_groups) + " 用户组"
+            if (not eff_approvers and decision_groups)
+            else ("指定审批人" if eff_approvers else "管理员组")
+        )
 
         async with SessionLocal() as db:
             run_row = await db.get(Run, decision.run_id)
@@ -914,6 +936,10 @@ class PlatformApprovalPort:
                     "autonomy_level": decision.autonomy_level,
                     "summary": option.summary,
                     "required_approver_role": decision.required_approver_role,
+                    "approver_groups": decision_groups,
+                    "assigned_summary": assigned_summary,
+                    "sod_enforced": sod_enforced,
+                    "sod_note": sod_note,
                     "projected_metrics": option.projected_metrics,
                     "metric_deltas_vs_baseline": option.metric_deltas_vs_baseline,
                     "trade_offs": option.trade_offs,
@@ -941,34 +967,57 @@ class PlatformApprovalPort:
             )
             db.add(task)
             await db.flush()
+            targets: list[tuple[str, str, str]] = []
             if eff_approvers:
                 for ap in eff_approvers:
                     p_kind = str(ap.get("kind") or "user")
-                    if p_kind not in ("user", "group", "anyone"):
-                        p_kind = "user"
-                    db.add(
-                        TaskAssignment(
-                            task_id=task.id,
-                            principal_kind=p_kind,
-                            principal=str(ap.get("principal") or ap.get("name") or ""),
-                            source=str(ap.get("source") or f"slot:{decision.required_approver_role or 'approver'}"),
-                            status="pending",
+                    p_name = str(ap.get("principal") or ap.get("name") or "").strip()
+                    p_src = str(ap.get("source") or f"slot:{decision.required_approver_role or 'approver'}")
+                    if p_kind == "group" and p_name:
+                        targets += await proc_tasks._expand(db, task, "group", p_name, p_src)
+                    elif p_name:
+                        targets.append(("user", p_name, p_src))
+            elif decision_groups:
+                for gname in decision_groups:
+                    targets += await proc_tasks._expand(db, task, "group", gname, f"group:{gname}")
+            if not targets:
+                admin_users = list(
+                    (
+                        await db.execute(
+                            select(User.username)
+                            .where(
+                                User.role == "admin",
+                                User.disabled.is_(False),
+                                func.coalesce(User.kind, "person") != "service",
+                            )
+                            .order_by(User.username)
                         )
-                    )
-            else:
+                    ).scalars()
+                )
+                if admin_users:
+                    targets = [("user", uname, "default:admin") for uname in admin_users]
+                else:
+                    targets = [("group", "admin", "default:admin_group")]
+
+            deduped_targets = list(dict.fromkeys(targets))
+            # 会签（all）模式下若发起人也在已展开名单中且存在其他审批人，则自动剔除发起人避免职责分离死锁
+            if sod_enforced and eff_policy.get("kind") == "all" and actor:
+                non_self = [t for t in deduped_targets if not (t[0] == "user" and t[1] == actor)]
+                if non_self:
+                    deduped_targets = non_self
+
+            for p_kind, p_name, p_src in deduped_targets:
                 db.add(
                     TaskAssignment(
                         task_id=task.id,
-                        principal_kind="anyone",
-                        principal="",
-                        source=f"slot:{decision.required_approver_role or 'approver'}",
+                        principal_kind=p_kind,
+                        principal=p_name,
+                        source=p_src,
                         status="pending",
                     )
                 )
             await db.commit()
             try:
-                from app.process import tasks as proc_tasks
-
                 await proc_tasks.announce(task.id)
             except Exception:  # noqa: BLE001
                 pass

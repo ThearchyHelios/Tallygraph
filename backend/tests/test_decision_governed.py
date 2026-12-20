@@ -170,3 +170,100 @@ async def test_governed_approval_override_and_outcome_drift(tmp_path: Path) -> N
     assert updated["outcome"] is not None
     assert drift.drifted is True
     assert drift.max_abs_relative_drift > 0.10
+
+
+@pytest.mark.asyncio
+async def test_wave1_autonomy_cap_l3_guardrails_and_sod(tmp_path: Path) -> None:
+    """Wave 1A & 1B 内核守卫：max_autonomy 上限封顶、L3 护栏强校验降级、职责分离拦自批。"""
+    ports = build_local_ports(storage_dir=tmp_path)
+    engine = GovernedDecisionEngine(ports=ports)
+
+    # 1. 内置模型上限统一为 L2：调用方请求 L3 时必须被下调到 L2 且 hitl_required=True
+    capped = await engine.evaluate(
+        {
+            "method_id": "mfg-order-quote-gate",
+            "decision_domain": "manufacturing.order_acceptance",
+            "autonomy_level": "L3",
+            "facts": {
+                "order_qty": 500,
+                "target_unit_price": 420,
+                "unit_bom_cost": 300,
+                "line_available_hours": 42,
+                "hours_per_unit": 0.12,
+                "material_safety_stock": 300,
+            },
+        }
+    )
+    assert capped.status == "RECOMMENDED"
+    assert capped.autonomy_level == "L2"
+    assert capped.max_autonomy == "L2"
+    assert capped.hitl_required is True
+    assert capped.autonomy_downgrade_reason and "模型上限 L2" in capped.autonomy_downgrade_reason
+    assert any("模型上限 L2" in s.detail for s in capped.stage_trace)
+
+    # 2. 自定义模型开放 max_autonomy="L3"，但未配置 l3_guardrails -> 必须降级 L2
+    no_guardrail_model = DecisionModel(
+        model_id="l3-no-guardrails",
+        version="1.0.0",
+        title="未配置护栏的 L3 模型",
+        status="published",
+        compute="formula",
+        facts=[FactDef(key="base_rev", label="基准营收", unit="元", default=100000)],
+        options=[
+            OptionDef(option_id="OPT-1", summary="执行方案", levers={"lift": 0.2, "cost": 5000}),
+            OptionDef(option_id="OPT-2", summary="维持现状", is_baseline=True, levers={"lift": 0.0, "cost": 0}),
+        ],
+        formulas={"net_profit_cny": "base_rev * lift - cost"},
+        ui_metrics=[UiMetricSpec(key="net_profit_cny", label="净收益", unit="元", format="currency_cny")],
+        objectives=[ObjectiveSpec(name="net_profit_cny", direction="maximize", weight=1.0)],
+        hard_constraints=["net_profit_cny >= 0"],
+        default_autonomy="L2",
+        max_autonomy="L3",
+        l3_guardrails=[],
+    )
+    await ports.repository.save_model(no_guardrail_model.model_dump(mode="json"))
+    out_empty_gr = await engine.evaluate(
+        {"method_id": "l3-no-guardrails", "autonomy_level": "L3", "facts": {"base_rev": 100000}}
+    )
+    assert out_empty_gr.status == "RECOMMENDED"
+    assert out_empty_gr.autonomy_level == "L2"
+    assert out_empty_gr.hitl_required is True
+    assert out_empty_gr.l3_guardrail_results and out_empty_gr.l3_guardrail_results[0]["passed"] is False
+
+    # 3. 自定义模型配置了 L3 护栏：超界时降级 L2，全部满足时保持 L3 且发前第 6 项通过
+    guarded_model = no_guardrail_model.model_copy(
+        update={
+            "model_id": "l3-with-guardrails",
+            "title": "带护栏的 L3 模型",
+            "l3_guardrails": ["net_profit_cny >= 10000", "cost <= 10000"],
+        }
+    )
+    await ports.repository.save_model(guarded_model.model_dump(mode="json"))
+
+    # 护栏失败（base_rev=50000 -> net_profit_cny=5000 < 10000）-> 降为 L2
+    out_breached = await engine.evaluate(
+        {"method_id": "l3-with-guardrails", "autonomy_level": "L3", "facts": {"base_rev": 50000}}
+    )
+    assert out_breached.status == "RECOMMENDED"
+    assert out_breached.autonomy_level == "L2"
+    assert out_breached.hitl_required is True
+    assert any(not g["passed"] for g in out_breached.l3_guardrail_results)
+
+    # 护栏全过（base_rev=100000 -> net_profit_cny=15000 >= 10000 & cost=5000 <= 10000）-> 保持 L3 免批
+    out_passed = await engine.evaluate(
+        {"method_id": "l3-with-guardrails", "autonomy_level": "L3", "facts": {"base_rev": 100000}}
+    )
+    assert out_passed.status == "RECOMMENDED"
+    assert out_passed.autonomy_level == "L3"
+    assert out_passed.hitl_required is False
+    assert len(out_passed.l3_guardrail_results) == 2
+    assert all(g["passed"] for g in out_passed.l3_guardrail_results)
+    ck6 = next(c for c in out_passed.preflight_checks if c.item == 6)
+    assert ck6.passed is True
+
+    # 4. 职责分离（enforce_sod=True）：发起人不能审批自己的决策
+    await engine.submit_approval(out_breached.decision_id, option_id="OPT-1", actor="alice")
+    with pytest.raises(PermissionError, match="不能审批自己发起的决策"):
+        await engine.complete_approval(out_breached.decision_id, approved=True, actor="alice", enforce_sod=True)
+    ok_rec = await engine.complete_approval(out_breached.decision_id, approved=True, actor="bob", enforce_sod=True)
+    assert ok_rec["approval_status"] == "approved"

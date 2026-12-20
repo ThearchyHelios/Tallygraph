@@ -272,6 +272,37 @@ export function DecisionDetail() {
             )}
           </div>
 
+          {/* 自动化等级下调或 L3 护栏核验说明 */}
+          {(output.autonomy_downgrade_reason || (output.l3_guardrail_results?.length ?? 0) > 0) && (
+            <section
+              className="rounded-lg border p-3 text-xs space-y-1.5"
+              style={{
+                borderColor: output.autonomy_downgrade_reason
+                  ? 'color-mix(in srgb, var(--st-waiting) 50%, var(--border))'
+                  : 'color-mix(in srgb, var(--st-done) 45%, var(--border))',
+                background: output.autonomy_downgrade_reason ? 'var(--st-waiting-soft)' : 'var(--st-done-soft)',
+              }}
+              data-decision-guardrail-banner=""
+            >
+              <div className="font-semibold text-fg">
+                {output.autonomy_downgrade_reason
+                  ? `自动化等级已按治理规则下调：${output.autonomy_downgrade_reason}`
+                  : `L3 自动执行护栏全部满足（${output.l3_guardrail_results?.length ?? 0} 条）`}
+              </div>
+              {(output.l3_guardrail_results?.length ?? 0) > 0 && (
+                <ul className="space-y-1 text-2xs">
+                  {output.l3_guardrail_results!.map((g, idx) => (
+                    <li key={idx} className="flex items-center gap-1.5 text-fg">
+                      <span>{g.passed ? '通过' : '未通过'}</span>
+                      {g.expression && <code className="mono">{g.expression}</code>}
+                      {g.detail && <span className="text-dim">（{g.detail}）</span>}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+          )}
+
           {/* 缺数清单或显式拒答卡 */}
           {output.status === 'NEEDS_INPUT' && (
             <section
@@ -402,8 +433,12 @@ export function DecisionDetail() {
                 )}
 
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-2xs text-faint">
-                    提交后将自动派发审批待办，审批人须在「待办收件箱」核对证据并签批。
+                  <span className="text-2xs text-faint" data-approval-target="">
+                    将发送给：
+                    {output.approver_groups && output.approver_groups.length > 0
+                      ? `${output.approver_groups.join('、')} 用户组`
+                      : '管理员组'}
+                    （{output.approval_policy === 'all' ? '需全部会签' : '任一人签批即可'}），审批人须在「待办收件箱」核对证据并签批。
                   </span>
                   <button
                     type="button"

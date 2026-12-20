@@ -16,6 +16,9 @@ from agentlab_harness.decision.semantics import DimensionKind, infer_dimension
 
 RankingMode = Literal["weighted", "lexicographic"]
 ProblemShape = Literal["compare_options", "combinatorial", "diagnostic", "realtime_control"]
+ApprovalPolicyKind = Literal["any", "all"]
+
+_AUTONOMY_ORDER: dict[str, int] = {"L1": 1, "L2": 2, "L3": 3, "L4": 4}
 
 
 class FactDef(BaseModel):
@@ -127,7 +130,10 @@ class DecisionModel(BaseModel):
     l3_guardrails: list[str] = Field(default_factory=list)
     simulation: SimulationSpec | None = None
     approver_role: str = "业务负责人审批"
+    approver_groups: list[str] = Field(default_factory=list)
+    approval_policy: ApprovalPolicyKind = "any"
     default_autonomy: AutonomyLevel = "L2"
+    max_autonomy: AutonomyLevel | None = None
     freshness_ttl_seconds: int = 1800
     ttl_seconds: int = 14400
     golden_cases: list[dict[str, Any]] = Field(default_factory=list)
@@ -138,6 +144,16 @@ class DecisionModel(BaseModel):
     created_by: str | None = None
     created_at: str = Field(default_factory=utc_iso)
     updated_at: str = Field(default_factory=utc_iso)
+
+    @model_validator(mode="after")
+    def _ensure_governance_defaults(self) -> "DecisionModel":
+        if self.max_autonomy is None:
+            self.max_autonomy = self.default_autonomy
+        elif _AUTONOMY_ORDER.get(self.max_autonomy, 2) < _AUTONOMY_ORDER.get(self.default_autonomy, 2):
+            self.max_autonomy = self.default_autonomy
+        self.approver_groups = list(dict.fromkeys(str(g).strip() for g in self.approver_groups if str(g).strip()))
+        self.l3_guardrails = [str(g).strip() for g in self.l3_guardrails if str(g).strip()]
+        return self
 
     @property
     def versioned_id(self) -> str:
@@ -156,7 +172,11 @@ class DecisionModel(BaseModel):
             "compute": self.compute,
             "solver_key": self.solver_key,
             "approver_role": self.approver_role,
+            "approver_groups": list(self.approver_groups),
+            "approval_policy": self.approval_policy,
             "default_autonomy": self.default_autonomy,
+            "max_autonomy": self.max_autonomy or self.default_autonomy,
+            "l3_guardrails": list(self.l3_guardrails),
             "has_simulation": self.simulation is not None and bool(self.simulation.distributions),
             "simulation_trials": self.simulation.trials if self.simulation else 0,
             "golden_cases_count": len(self.golden_cases),

@@ -31,7 +31,11 @@ import type {
   Worksheet,
 } from '../../api/decisions'
 import { EmptyState, PageHeader, Spinner, toast } from '../../components/ui'
-import { GovernedRunnerPanel, isPercentInputField } from '../../decision/components/GovernedRunnerPanel'
+import {
+  GovernedRunnerPanel,
+  allowedAutonomyLevels,
+  isPercentInputField,
+} from '../../decision/components/GovernedRunnerPanel'
 import { IntakeNotices } from '../../decision/components/IntakeNotices'
 import { APPROVAL_STATUS_META, DECISION_STATUS_META } from '../../decision/components/format'
 import { useDecisionJob } from '../../decision/useDecisionJob'
@@ -137,7 +141,9 @@ export function DecisionsHome() {
     setSelectedModelId(model.model_id)
     setFactInputs(buildInitialFactValues(model))
     setPolicyInputs(buildInitialPolicyValues(model))
-    setAutonomy(model.default_autonomy || 'L2')
+    const allowed = allowedAutonomyLevels(model)
+    const pref = model.default_autonomy || 'L2'
+    setAutonomy(allowed.includes(pref) ? pref : (allowed[allowed.length - 1] ?? 'L2'))
     setTriggerText(prefillTrigger || model.title)
   }, [])
 

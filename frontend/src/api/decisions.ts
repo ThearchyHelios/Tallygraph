@@ -120,7 +120,10 @@ export interface DecisionModel {
   l3_guardrails?: string[]
   simulation?: SimulationSpec | null
   approver_role: string
+  approver_groups?: string[]
+  approval_policy?: 'any' | 'all'
   default_autonomy: AutonomyLevel
+  max_autonomy?: AutonomyLevel
   freshness_ttl_seconds?: number
   ttl_seconds?: number
   golden_cases: Array<Record<string, unknown>>
@@ -146,6 +149,10 @@ export interface DecisionModelSummary {
   source?: string
   has_simulation?: boolean
   simulation_trials?: number
+  default_autonomy?: AutonomyLevel
+  max_autonomy?: AutonomyLevel
+  approver_groups?: string[]
+  approval_policy?: 'any' | 'all'
 }
 
 export interface DecisionTurnContext {
@@ -444,6 +451,15 @@ export interface DecisionOutput {
   request_id: string
   decision_domain: string
   autonomy_level: AutonomyLevel
+  requested_autonomy?: AutonomyLevel | null
+  max_autonomy?: AutonomyLevel | null
+  autonomy_downgrade_reason?: string | null
+  l3_guardrail_results?: Array<{
+    expression: string
+    passed: boolean
+    slack?: number | null
+    detail?: string
+  }>
   status: DecisionStatus
   method_used?: { method_id: string; execution_engine: string } | null
   recommended_option_id?: string | null
@@ -464,6 +480,8 @@ export interface DecisionOutput {
   }
   hitl_required: boolean
   required_approver_role?: string | null
+  approver_groups?: string[]
+  approval_policy?: 'any' | 'all'
   rollback_or_followup?: string | null
   valid_until?: string
   fact_fingerprint?: string | null
