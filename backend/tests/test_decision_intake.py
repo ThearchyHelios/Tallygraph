@@ -187,3 +187,28 @@ async def test_intake_classifies_four_problem_shapes_and_unregistered_combinator
     assert r_cmp.solver_available is True
     assert r_cmp.intent == "open_goal"
 
+
+@pytest.mark.asyncio
+async def test_intake_never_automatches_generic_catchall_model(tmp_path: Path) -> None:
+    clear_intake_cache()
+
+    async def catchall_llm(system: str, user: str) -> dict[str, Any]:
+        # 确认兜底通用财务模板不会作为自动匹配候选送给模型
+        assert "universal-scenario-decision" not in user
+        # 即使模型强行返回 universal-scenario-decision，也必须被剥离并转入 open_goal
+        return {
+            "intent": "tradeoff",
+            "problem_shape": "compare_options",
+            "matched_model_id": "universal-scenario-decision@1.0.0",
+            "refined_problem": "B 线下周产能缺口 600 件：加班、外协还是延期",
+            "reason": "尝试匹配通用财务模板",
+            "rephrase_suggestions": [],
+        }
+
+    ports = build_local_ports(storage_dir=tmp_path, llm=CallableLLMPort(catchall_llm, model_id="test-llm"))
+    res = await run_intake("B 线下周产能缺口 600 件：加班、外协还是延期？", ports=ports, use_llm=True)
+    assert res.matched_model_id is None
+    assert res.intent == "open_goal"
+    assert res.problem_shape == "compare_options"
+
+
