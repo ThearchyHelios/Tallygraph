@@ -210,6 +210,11 @@ async def _resolve_candidate_metric_for_turn(
     return all_metrics[0] if len(all_metrics) == 1 else None
 
 
+# 公开给决策适配层等外部模块使用的正式接口（保持旧下划线名称向后兼容）
+collect_turn_query_evidence = _collect_turn_query_evidence
+resolve_candidate_metric_for_turn = _resolve_candidate_metric_for_turn
+
+
 async def inspect_turn_attribution_context(
     session: AsyncSession,
     *,

@@ -126,18 +126,14 @@ class RemoteSolverAdapter:
         from urllib.parse import urlparse
         import httpx
 
-        pins: dict[str, str] = {}
-        try:
-            from app.tools.net import _pinned_transport, resolve_safe_url
+        from agentlab_harness._io import pinned_transport_standalone, resolve_safe_url_standalone
+        from agentlab_harness.decision.ports import get_decision_ports
 
-            safe_url, pinned_ip = await resolve_safe_url(self.endpoint_url, allow_intranet=self.allow_intranet)
-            host = (urlparse(safe_url).hostname or "").split("%", 1)[0].strip().lower()
-            if host and pinned_ip:
-                pins[host] = pinned_ip
-            transport = _pinned_transport(pins)
-        except ImportError:
-            from agentlab_harness._io import pinned_transport_standalone, resolve_safe_url_standalone
-
+        ports = get_decision_ports()
+        if ports.net_resolver is not None:
+            safe_url, transport = await ports.net_resolver(self.endpoint_url, self.allow_intranet)
+        else:
+            pins: dict[str, str] = {}
             safe_url, pinned_ip = await asyncio.to_thread(
                 resolve_safe_url_standalone, self.endpoint_url, allow_private=self.allow_intranet
             )

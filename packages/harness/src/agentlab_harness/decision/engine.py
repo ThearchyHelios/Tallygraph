@@ -270,85 +270,20 @@ class DecisionEngine:
         policy_snapshot: dict[str, Any],
         assumptions_snapshot: dict[str, Any],
     ) -> tuple[str | None, str | None, str | None]:
-        """落盘确定性求解工件 `D1` 并复用 `persist_and_seal_harness_run()` 完成 SHA-256 清单封存。"""
+        """委托给 `ApprovalPort.seal_decision` 完成工件落盘与 SHA-256 清单封存（零 `app.*` 依赖）。"""
+        from agentlab_harness.decision.ports import get_decision_ports
+
         try:
-            from app.core.artifact_store import put_json
-            from app.db.base import init_db
-            from agentlab_harness.snapshot import persist_and_seal_harness_run
-
-            await init_db()
-            run_id = f"dec_{uuid.uuid4().hex[:16]}"
-            session_id = request.session_id or f"decision:{output.decision_id}"
+            ports = get_decision_ports()
             markdown = render_decision_markdown(output)
-
-            d1_payload = {
-                "kind": "decision_evaluation",
-                "decision_id": output.decision_id,
-                "request_id": output.request_id,
-                "method_used": output.method_used.model_dump() if output.method_used else None,
-                "status": output.status,
-                "facts": facts_snapshot,
-                "policy": policy_snapshot,
-                "assumptions": assumptions_snapshot,
-                "options": [o.model_dump() for o in output.options],
-                "simulation_summary": output.simulation_summary.model_dump() if output.simulation_summary else None,
-                "preflight_checks": [c.model_dump() for c in output.preflight_checks],
-            }
-            d1_art = await put_json(
-                d1_payload,
-                kind="decision_artifact",
-                run_id=run_id,
-                node_id="agent1",
-                meta={"decision_id": output.decision_id, "status": output.status},
+            return await ports.approval.seal_decision(
+                request=request,
+                output=output,
+                facts_snapshot=facts_snapshot,
+                policy_snapshot=policy_snapshot,
+                assumptions_snapshot=assumptions_snapshot,
+                markdown=markdown,
             )
-            for ev in output.evidence_refs:
-                if not ev.artifact_alias:
-                    ev.artifact_alias = "D1"
-                if not ev.artifact_sha256:
-                    ev.artifact_sha256 = d1_art
-
-            evidence_catalog = {
-                "D1": {
-                    "kind": "decision",
-                    "alias": "D1",
-                    "artifact": d1_art,
-                    "method_id": output.method_used.method_id if output.method_used else "unmatched",
-                    "status": output.status,
-                    "recommended_option_id": output.recommended_option_id,
-                }
-            }
-            report_doc = {
-                "kind": "decision_report",
-                "markdown": markdown,
-                "decision_id": output.decision_id,
-                "status": output.status,
-                "stats": {
-                    "options_count": len(output.options),
-                    "preflight_passed": sum(1 for c in output.preflight_checks if c.passed),
-                    "numbers_cited": len(output.evidence_refs),
-                    "uncited_numbers": 0,
-                    "unresolved": 0,
-                },
-                "violations": [c.message for c in output.preflight_checks if not c.passed],
-            }
-            tier = "formal" if all(c.passed for c in output.preflight_checks) else "withheld"
-            seal = await persist_and_seal_harness_run(
-                run_id=run_id,
-                session_id=session_id,
-                turn_id=output.decision_id,
-                title=f"Decision · {output.decision_domain or output.decision_id}",
-                mode="governed",
-                question=request.trigger_event or f"Decision evaluation for {output.decision_domain}",
-                raw_answer=markdown,
-                compiled_markdown=markdown,
-                report_doc=report_doc,
-                tier=tier,
-                evidence_catalog=evidence_catalog,
-                diagnostics=[],
-                caliber_matches={},
-                started_by=request.actor,
-            )
-            return run_id, str(seal.get("manifest_hash") or ""), d1_art
         except Exception:  # noqa: BLE001
             return None, None, None
 

@@ -1,0 +1,115 @@
+"""决策内核边界守卫测试（Phase 1 铁律）：
+
+1. 静态 AST 扫描 `packages/harness/src/agentlab_harness/decision/` 下的全部 `.py` 文件，
+   强制断言零 `import app` / `from app...` 依赖；
+2. 独立子进程屏蔽 `app` 包（通过 `sys.meta_path` 阻止导入任何 `app.*`），
+   验证决策内核可在零主平台依赖下独立完成「初始化本地端口 → 评估决策 → 证据哈希封存 → 本地审批」。
+"""
+from __future__ import annotations
+
+import ast
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DECISION_PKG_DIR = REPO_ROOT / "packages" / "harness" / "src" / "agentlab_harness" / "decision"
+
+
+def _find_app_imports(py_file: Path) -> list[tuple[int, str]]:
+    tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+    hits: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "app" or alias.name.startswith("app."):
+                    hits.append((node.lineno, f"import {alias.name}"))
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if mod == "app" or mod.startswith("app."):
+                hits.append((node.lineno, f"from {mod} import ..."))
+    return hits
+
+
+def test_decision_kernel_has_zero_app_imports() -> None:
+    """AST 强约束：纯决策内核目录内禁止任何 `app` 或 `app.*` 导入。"""
+    assert DECISION_PKG_DIR.is_dir(), f"未找到决策内核目录：{DECISION_PKG_DIR}"
+    py_files = sorted(DECISION_PKG_DIR.rglob("*.py"))
+    assert py_files, "决策内核目录不应为空"
+
+    violations: list[str] = []
+    for path in py_files:
+        for lineno, stmt in _find_app_imports(path):
+            rel = path.relative_to(REPO_ROOT)
+            violations.append(f"{rel}:{lineno}: {stmt}")
+
+    assert not violations, "检测到决策内核存在平台耦合导入（违反零 app 依赖约束）：\n" + "\n".join(violations)
+
+
+def test_decision_kernel_runs_standalone_without_app_package(tmp_path: Path) -> None:
+    """在完全屏蔽 `app` 包的独立 Python 进程中完整跑通决策内核评估与审批闭环。"""
+    harness_src = str(REPO_ROOT / "packages" / "harness" / "src")
+    script = f"""
+import asyncio
+import importlib.abc
+import sys
+from pathlib import Path
+
+class _BlockAppFinder(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path, target=None):
+        if fullname == "app" or fullname.startswith("app."):
+            raise ImportError(f"Blocked host package in standalone kernel test: {{fullname}}")
+        return None
+
+sys.meta_path.insert(0, _BlockAppFinder())
+sys.path.insert(0, {harness_src!r})
+
+from agentlab_harness.decision import DecisionEngine
+from agentlab_harness.decision.adapters.local import build_local_ports
+from agentlab_harness.decision.ports import set_default_decision_ports
+
+async def main():
+    data_dir = Path({str(tmp_path / "standalone_decisions")!r})
+    ports = build_local_ports(storage_dir=data_dir)
+    set_default_decision_ports(ports)
+    engine = DecisionEngine(storage_dir=data_dir)
+    out = await engine.evaluate(
+        {{
+            "request_id": "standalone-kernel-check",
+            "decision_domain": "manufacturing.order_acceptance",
+            "autonomy_level": "L2",
+            "trigger_event": "独立包零平台依赖验收测试",
+            "facts": {{
+                "order_qty": 500,
+                "target_unit_price": 420,
+                "unit_bom_cost": 300,
+                "line_available_hours": 42,
+                "hours_per_unit": 0.12,
+                "material_safety_stock": 300,
+            }},
+            "as_of_timestamp": "2026-12-18T08:00:00Z",
+        }}
+    )
+    assert out.status == "RECOMMENDED", out.status
+    assert out.recommended_option_id == "OPT-2", out.recommended_option_id
+    assert out.manifest_hash, "独立模式下应生成确定性证据摘要哈希"
+    assert "app" not in sys.modules, "独立运行不得加载任何 app 模块"
+    print("STANDALONE_KERNEL_OK", out.decision_id, out.recommended_option_id)
+
+asyncio.run(main())
+"""
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    env["AGENTLAB_DATA_DIR"] = str(tmp_path / "env_data")
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"独立内核运行失败：\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "STANDALONE_KERNEL_OK" in proc.stdout
