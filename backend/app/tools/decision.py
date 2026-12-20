@@ -56,8 +56,8 @@ class DecisionEvaluateArgs(BaseModel):
     hard_constraints: list[str] = Field(default_factory=list, description="可选：硬约束表达式列表")
     policy_overrides: dict[str, Any] = Field(default_factory=dict, description="可选：策略红线覆盖参数")
     assumptions_override: dict[str, Any] = Field(default_factory=dict, description="可选：业务假设参数覆盖")
-    mc_trials: int = Field(default=10000, ge=0, le=200000, description="蒙特卡洛向量化仿真次数（默认 10,000，最高支持 200,000）")
-    shadow: bool = Field(default=False, description="是否以影子演练模式评估")
+    mc_trials: int = Field(default=2000, ge=0, le=20000, description="蒙特卡洛模拟次数（默认 2,000，上限 20,000；模型未声明分布时忽略）")
+    shadow: bool = Field(default=False, description="是否以演练模式评估")
 
 
 class DecisionSimulateArgs(BaseModel):
@@ -65,7 +65,7 @@ class DecisionSimulateArgs(BaseModel):
     assumptions_override: dict[str, Any] = Field(default_factory=dict, description="可选：反事实假设覆盖")
     policy_overrides: dict[str, Any] = Field(default_factory=dict, description="可选：策略红线覆盖")
     facts_override: dict[str, Any] = Field(default_factory=dict, description="可选：反事实业务事实覆盖")
-    mc_trials: int = Field(default=50000, ge=100, le=200000, description="压力测试向量化仿真次数")
+    mc_trials: int = Field(default=2000, ge=0, le=20000, description="压力测试模拟次数（默认 2,000，上限 20,000）")
 
 
 def _resolve_owner(ctx: ToolContext) -> tuple[str | None, bool]:
@@ -219,11 +219,10 @@ async def run_decision_simulate(
     owner, is_restr = _resolve_owner(ctx)
     eng = get_active_decision_engine()
     if is_restr:
-        try:
-            rec = eng.logs.get(decision_id)
-        except KeyError as exc:
-            raise ValueError(f"决策 `{decision_id}` 不存在或无权访问") from exc
-        if not owner or rec.get("owner") != owner:
+        rec = await eng.get_record(decision_id)
+        if rec is None:
+            raise ValueError(f"决策 `{decision_id}` 不存在或无权访问")
+        if not owner or (rec.get("owner") != owner and rec.get("owner_key") != owner):
             raise PermissionError("没有权限推演其他账号的决策记录")
 
     out = await eng.simulate(
@@ -233,8 +232,8 @@ async def run_decision_simulate(
         facts_override=dict(facts_override or {}),
         simulation_config={
             "mode": "monte_carlo",
-            "mc_trials": max(100, min(200_000, int(mc_trials))),
-            "run_monte_carlo": True,
+            "mc_trials": max(0, min(20_000, int(mc_trials))),
+            "run_monte_carlo": mc_trials > 0,
         },
     )
     return {

@@ -21,7 +21,7 @@ import json
 from typing import Any
 
 from agentlab_harness.decision.constraints import evaluate_hard_constraints
-from agentlab_harness.decision.contention import ResourceContentionLedger
+from agentlab_harness.decision.experimental.contention import ResourceContentionLedger
 from agentlab_harness.decision.grounding import fact_grounding_resolver, is_groundable_ref
 from agentlab_harness.decision.methods import DecisionMethodRegistry, DecisionMethodSpec
 from agentlab_harness.decision.schema import (

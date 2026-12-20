@@ -446,8 +446,24 @@ async def _protocol_scope(_conn: HTTPConnection) -> None:
     ensure_role("builder")
 
 
+async def _decision_scope(conn: HTTPConnection) -> None:
+    """`/api/decisions*` 与 `/api/decision-models*` 路由级门禁：
+    - 关登录、admin/builder 放行；
+    - 访问密钥携带 `harness.read`（读/推演）或 `harness.run`（评估/写）放行；
+    - 普通登录用户（user）可使用入口判断、推演工作表与查看自身决策，模型写操作由内核路由核验 builder 角色。"""
+    principal = current_principal()
+    if principal.mode == "off" or principal.at_least("user"):
+        return
+    if principal.via == "key" and (
+        "harness.read" in principal.scopes or "harness.run" in principal.scopes
+    ):
+        return
+    ensure_role("user")
+
+
 harness_scope = Depends(_harness_scope)
 protocol_scope = Depends(_protocol_scope)
+decision_scope = Depends(_decision_scope)
 
 
 def role_by_method(*, read: str, write: str) -> Any:

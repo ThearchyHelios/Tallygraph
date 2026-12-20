@@ -230,9 +230,9 @@ async def test_migrated_p0_p1_endpoints_background_202_and_a2a_async_cancel() ->
         honto_done = await platform_jobs.wait(r_honto.json()["job_id"], timeout=10.0)
         assert honto_done["status"] == "succeeded", honto_done
 
-        # 5. Harness 企业决策仿真 background=true -> 202
-        r_dec = await client.post(
-            "/api/harness/decisions",
+        # 5. 企业决策受管评估 background=true -> 202（已统一接入 platform_jobs）
+        r_dec_bg = await client.post(
+            "/api/decisions?background=true",
             json={
                 "decision_domain": "manufacturing.order_acceptance",
                 "facts": {
@@ -246,15 +246,8 @@ async def test_migrated_p0_p1_endpoints_background_202_and_a2a_async_cancel() ->
                 "reserve_resources": False,
             },
         )
-        assert r_dec.status_code == 200, r_dec.text
-        did = r_dec.json()["decision_id"]
-
-        r_sim = await client.post(
-            f"/api/harness/decisions/{did}/simulate?background=true",
-            json={"assumptions_override": {"material_cost_pct": 0.02}},
-        )
-        assert r_sim.status_code == 202, r_sim.text
-        sim_done = await platform_jobs.wait(r_sim.json()["job_id"], timeout=10.0)
+        assert r_dec_bg.status_code == 202, r_dec_bg.text
+        sim_done = await platform_jobs.wait(r_dec_bg.json()["job_id"], timeout=10.0)
         assert sim_done["status"] == "succeeded", sim_done
         assert sim_done["result"]["status"] == "RECOMMENDED"
 
@@ -289,7 +282,6 @@ async def test_migrated_p0_p1_endpoints_background_202_and_a2a_async_cancel() ->
 async def test_wave2_wave4_summary_liveness_reap_quota_bus_bounds_and_sdk(tmp_path: Path) -> None:
     """验证 Wave 2A/4A/4B：/api/jobs/summary 聚合与 RBAC、多进程存活感知回收、单用户配额、Bus 会话上限与 SDK jobs 命名空间。"""
     from agentlab_harness.bus import HarnessBus
-    from agentlab_harness.decision.jobs import DecisionJob, DecisionJobManager
     from agentlab_sdk import AsyncHarnessClient
     from app.core.bg_jobs import JobQuotaExceededError, PlatformJob, PlatformJobContext, PlatformJobManager, platform_jobs
     from app.db.base import init_db
@@ -320,21 +312,6 @@ async def test_wave2_wave4_summary_liveness_reap_quota_bus_bounds_and_sdk(tmp_pa
     assert pm2.reap_interrupted(live=live) == 1
     assert pm2.get("pjob_alive")["status"] == "running"
     assert pm2.get("pjob_dead")["status"] == "interrupted"
-
-    d_dir = tmp_path / "liveness_djobs"
-    dm1 = DecisionJobManager(storage_dir=d_dir)
-    with dm1._lock:
-        dm1._jobs["djob_alive"] = DecisionJob(
-            job_id="djob_alive", kind="evaluate", title="存活决策节点", status="running", owner="alice", worker_owner="peer-alive:100"
-        )
-        dm1._jobs["djob_dead"] = DecisionJob(
-            job_id="djob_dead", kind="evaluate", title="宕机决策节点", status="running", owner="alice", worker_owner="peer-dead:200"
-        )
-    dm1._persist(force=True)
-    dm2 = DecisionJobManager(storage_dir=d_dir)
-    assert dm2.reap_interrupted(live=live) == 1
-    assert dm2.get("djob_alive")["status"] == "running"
-    assert dm2.get("djob_dead")["status"] == "interrupted"
 
     # 2. 单拥有者活跃后台任务数上限（防 DoS）
     q_mgr = PlatformJobManager(storage_dir=tmp_path / "quota_jobs")

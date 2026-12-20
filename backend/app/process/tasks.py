@@ -730,31 +730,24 @@ async def _respond_decision_approval(
     await session.rollback()
 
     engine = get_active_decision_engine()
-    if final_verdict == "approve":
-        try:
-            exec_res = await engine.execute(
-                decision_id,
-                {
-                    "option_id": chosen_option_id,
-                    "actor": actor,
-                    "approved": True,
-                    "override_reason_code": vals.get("override_reason_code"),
-                    "override_note": note or str(vals.get("override_note") or ""),
-                    "live_facts": vals.get("live_facts"),
-                    "acknowledge_stale_diff": bool(vals.get("acknowledge_stale_diff", False)),
-                    "acknowledge_contention": bool(vals.get("acknowledge_contention", False)),
-                    "environment": req_env,
-                },
-            )
-        except (KeyError, ValueError) as exc:
-            raise TaskRefused(str(exc), status_code=422, code="decision_execute_invalid") from exc
-        if exec_res.state in ("blocked_stale", "blocked_contention"):
-            raise TaskRefused(exec_res.message, status_code=409, code=exec_res.state)
-    else:
-        try:
-            exec_res = await engine.reject(decision_id, actor=actor, note=note or "")
-        except KeyError as exc:
-            raise TaskRefused(str(exc), status_code=404) from exc
+    try:
+        updated_rec = await engine.complete_approval(
+            decision_id,
+            approved=(final_verdict == "approve"),
+            actor=actor,
+            chosen_option_id=chosen_option_id,
+            override_reason_code=vals.get("override_reason_code"),
+            override_reason_note=note or str(vals.get("override_note") or ""),
+            comment=note or "",
+        )
+    except KeyError as exc:
+        raise TaskRefused(str(exc), status_code=404) from exc
+    except ValueError as exc:
+        raise TaskRefused(str(exc), status_code=422, code="decision_execute_invalid") from exc
+    exec_dict = dict(updated_rec.get("execution") or {})
+    exec_opt_id = updated_rec.get("chosen_option_id") or chosen_option_id
+    exec_state = str(exec_dict.get("state") or ("approved_and_recorded" if final_verdict == "approve" else "rejected"))
+    exec_override_code = exec_dict.get("override_reason_code") or vals.get("override_reason_code")
 
     now = utcnow()
     async with SessionLocal() as s2:
@@ -783,11 +776,11 @@ async def _respond_decision_approval(
                 resolved_at=now,
                 outcome={
                     "decision": final_verdict,
-                    "option_id": exec_res.option_id,
-                    "execution_state": exec_res.state,
-                    "override_reason_code": exec_res.override_reason_code,
+                    "option_id": exec_opt_id,
+                    "execution_state": exec_state,
+                    "override_reason_code": exec_override_code,
                     "note": note or "",
-                    "execution": exec_res.model_dump(),
+                    "execution": exec_dict,
                 },
             )
         )
@@ -812,7 +805,7 @@ async def _respond_decision_approval(
         task_id=task_id,
         decision=verdict,
         actor=actor,
-        execution_state=exec_res.state,
+        execution_state=exec_state,
     )
     return {
         "task": await detail(task_id, principal),

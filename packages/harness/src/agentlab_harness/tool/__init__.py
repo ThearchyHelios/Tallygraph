@@ -1879,11 +1879,10 @@ async def build_harness_tools(ctx: HarnessToolContext) -> list[BaseTool]:
         owner, is_restr, _ = _tool_access()
         eng = get_active_decision_engine()
         if is_restr:
-            try:
-                rec = eng.logs.get(decision_id)
-            except KeyError as exc:
-                raise PermissionDeniedError("datasource_read", "decision_simulate", f"决策 `{decision_id}` 不存在或无权访问") from exc
-            if not owner or rec.get("owner") != owner:
+            rec = await eng.get_record(decision_id)
+            if rec is None:
+                raise PermissionDeniedError("datasource_read", "decision_simulate", f"决策 `{decision_id}` 不存在或无权访问")
+            if not owner or rec.get("owner") not in (owner, None, "") and rec.get("owner_key") != owner:
                 raise PermissionDeniedError("datasource_read", "decision_simulate", "没有权限推演其他账号或密钥的决策记录")
         out = await eng.simulate(
             decision_id,
@@ -1907,11 +1906,10 @@ async def build_harness_tools(ctx: HarnessToolContext) -> list[BaseTool]:
         owner, is_restr, _ = _tool_access()
         eng = get_active_decision_engine()
         if is_restr:
-            try:
-                rec = eng.logs.get(decision_id)
-            except KeyError as exc:
-                raise PermissionDeniedError("decision_execute", "decision_execute", f"决策 `{decision_id}` 不存在或无权访问") from exc
-            if not owner or rec.get("owner") != owner:
+            rec = await eng.get_record(decision_id)
+            if rec is None:
+                raise PermissionDeniedError("decision_execute", "decision_execute", f"决策 `{decision_id}` 不存在或无权访问")
+            if not owner or (rec.get("owner") != owner and rec.get("owner_key") != owner):
                 raise PermissionDeniedError("decision_execute", "decision_execute", "没有权限执行其他账号或密钥的决策记录")
             if environment in ("prod", "test"):
                 raise PermissionDeniedError("decision_execute", "decision_execute", "受限账号或访问密钥仅允许在 simulated 环境中调用决策执行工具")
@@ -1921,7 +1919,7 @@ async def build_harness_tools(ctx: HarnessToolContext) -> list[BaseTool]:
                 turn_id=ctx.turn_id,
                 category="decision_execute",
                 tool_name="decision_execute",
-                summary=f"执行企业决策 `{decision_id}` 方案 `{option_id or '推荐方案'}`（环境：{environment}）",
+                summary=f"为企业决策 `{decision_id}` 方案 `{option_id or '推荐方案'}` 提交审批",
                 arguments={
                     "decision_id": decision_id,
                     "option_id": option_id,
@@ -1933,19 +1931,15 @@ async def build_harness_tools(ctx: HarnessToolContext) -> list[BaseTool]:
                 always_allowed=ctx.always_allowed,
                 interactive_wait=ctx.interactive_permissions,
             )
-        # Agent 工具调用不跳过 L2 人工审批签字（仅发起审批待办、演练影子模式或走 L3 护栏）
-        res = await eng.execute(
+        # Agent 工具调用始终提交待办收件箱审批，严禁跳过人工签批
+        res = await eng.submit_approval(
             decision_id,
-            {
-                "option_id": option_id,
-                "approved": False,
-                "shadow": shadow,
-                "environment": environment,
-                "override_reason_code": override_reason_code,
-                "override_note": override_note,
-            },
+            option_id=option_id,
+            actor=owner or "agent",
+            override_reason_code=override_reason_code,
+            override_reason_note=override_note,
         )
-        return json.dumps(res.model_dump(), ensure_ascii=False, indent=2)
+        return json.dumps(res, ensure_ascii=False, indent=2)
 
     async def _decision_replay_policy(
         method_id: str | None = None,
@@ -1954,10 +1948,17 @@ async def build_harness_tools(ctx: HarnessToolContext) -> list[BaseTool]:
         hard_constraints_override: list[str] | None = None,
         limit: int = 100,
     ) -> str:
-        from agentlab_harness.decision import PolicyReplayRequest, get_active_decision_engine
+        from agentlab_harness.decision import get_active_decision_engine
+        from agentlab_harness.decision.experimental.replay import run_policy_replay
+        from agentlab_harness.decision.schema import PolicyReplayRequest
 
         owner, is_restr, _ = _tool_access()
-        rep = await get_active_decision_engine().replay_policy(
+        eng = get_active_decision_engine()
+        if not eng.experimental_enabled:
+            raise PermissionDeniedError("datasource_read", "decision_replay_policy", "策略回放属于 experimental 功能，请设置 AGENTLAB_DECISION_EXPERIMENTAL=1 后启用")
+        rows = await eng.list_records(owner_key=owner if is_restr else None, method_id=method_id, decision_domain=decision_domain, limit=limit)
+        rep = await run_policy_replay(
+            rows,
             PolicyReplayRequest(
                 method_id=method_id,
                 decision_domain=decision_domain,
@@ -1965,7 +1966,7 @@ async def build_harness_tools(ctx: HarnessToolContext) -> list[BaseTool]:
                 hard_constraints_override=hard_constraints_override,
                 limit=limit,
             ),
-            owner=owner if is_restr else None,
+            lambda r: eng.evaluate(r, persist=False, seal=False),
         )
         return json.dumps(rep.model_dump(), ensure_ascii=False, indent=2)
 

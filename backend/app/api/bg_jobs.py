@@ -93,16 +93,18 @@ async def get_jobs_summary(
     owner, is_admin, is_builder, is_key = _access_context()
     items: list[dict[str, Any]] = []
 
-    # 1. PlatformJobManager (/api/jobs)
+    # 1. PlatformJobManager (/api/jobs，已统一承接企业决策评估与全平台后台作业)
     for r in platform_jobs.list_jobs(owner=None, active_only=active_only, limit=200, include_result=False):
         if not _can_access_job(r, owner=owner, is_admin=is_admin, is_builder=is_builder, is_key=is_key):
             continue
         st = _norm_status(r.get("status"))
+        kind_s = str(r.get("kind") or "platform")
+        cat = "decision" if kind_s.startswith("decision") else "platform"
         items.append({
             "id": str(r["job_id"]),
             "source": "platform",
-            "category": "platform",
-            "kind": str(r.get("kind") or "platform"),
+            "category": cat,
+            "kind": kind_s,
             "title": str(r.get("title") or "后台任务"),
             "status": st,
             "phase": str(r.get("phase") or ("后台执行中…" if _is_active_status(st) else "")),
@@ -112,51 +114,11 @@ async def get_jobs_summary(
             "created_at": str(r.get("created_at") or ""),
             "started_at": r.get("started_at"),
             "finished_at": r.get("finished_at"),
-            "href": str(r.get("href") or "/"),
+            "href": str(r.get("href") or ("/decisions" if cat == "decision" else "/")),
             "cancellable": _is_active_status(st),
             "cancel_endpoint": f"/jobs/{r['job_id']}/cancel" if _is_active_status(st) else None,
             "raw_platform_job": r,
         })
-
-    # 2. DecisionJobManager (/api/harness/decision-jobs)
-    if is_builder or is_key:
-        try:
-            from agentlab_harness.decision import get_active_decision_engine
-
-            decision_jobs = get_active_decision_engine().jobs
-            d_owner = None if is_admin else owner
-            if not (is_key and not d_owner):
-                for dj in decision_jobs.list_jobs(owner=d_owner, active_only=active_only, limit=30):
-                    st = _norm_status(dj.get("status"))
-                    kind = str(dj.get("kind") or "evaluate")
-                    did = dj.get("decision_id")
-                    if kind == "replay":
-                        href = f"/decisions?tab=audit&replayJob={dj['job_id']}"
-                    elif did:
-                        href = f"/decisions/{did}"
-                    else:
-                        href = "/decisions"
-                    items.append({
-                        "id": str(dj["job_id"]),
-                        "source": "decision",
-                        "category": "decision",
-                        "kind": kind,
-                        "title": str(dj.get("title") or "企业决策后台任务"),
-                        "status": st,
-                        "phase": str(dj.get("phase") or ("后台推演中…" if _is_active_status(st) else "")),
-                        "progress_pct": max(0, min(100, int(dj.get("progress_pct") or 0))),
-                        "done_items": int(dj.get("done_items") or 0),
-                        "total_items": int(dj.get("total_items") or 0),
-                        "created_at": str(dj.get("created_at") or ""),
-                        "started_at": dj.get("started_at"),
-                        "finished_at": dj.get("finished_at"),
-                        "href": href,
-                        "cancellable": _is_active_status(st),
-                        "cancel_endpoint": f"/harness/decision-jobs/{dj['job_id']}/cancel" if _is_active_status(st) else None,
-                        "raw_decision_job": dj,
-                    })
-        except Exception:
-            pass
 
     if is_key:
         items.sort(key=lambda x: (0 if _is_active_status(x["status"]) else 1, ""), reverse=False)

@@ -352,10 +352,15 @@ class Harness:
         )
         return out.model_dump()
 
-    async def execute_decision(self, decision_id: str, **kwargs: Any) -> dict[str, Any]:
-        """执行 Stage 6 分级授权、TTL/TOCTOU 差量重验、资源竞争校验与 ActionRecord 安全写回。"""
+    async def submit_decision_approval(self, decision_id: str, **kwargs: Any) -> dict[str, Any]:
+        """为受管决策单提交待办审批任务。"""
         await self.start()
-        res = await self.decisions.execute(decision_id, kwargs)
+        return await self.decisions.submit_approval(decision_id, **kwargs)
+
+    async def execute_decision(self, decision_id: str, **kwargs: Any) -> dict[str, Any]:
+        """Experimental：外部多步写回（需启用 AGENTLAB_DECISION_EXPERIMENTAL=1）。"""
+        await self.start()
+        res = await self.decisions.execute_experimental_writeback(decision_id, kwargs)
         return res.model_dump()
 
     async def record_decision_outcome(
@@ -370,7 +375,7 @@ class Harness:
     ) -> dict[str, Any]:
         """Stage 7：回写事后实测业务结果并计算 Decision Drift。"""
         await self.start()
-        rep = await self.decisions.record_outcome(
+        _, rep = await self.decisions.record_outcome(
             decision_id,
             {"actual_metrics": actual_metrics, "observed_at": observed_at, "notes": notes, "actor": actor},
             drift_threshold=drift_threshold,
@@ -388,27 +393,26 @@ class Harness:
         hard_constraints_override: list[str] | None = None,
         limit: int = 100,
     ) -> dict[str, Any]:
-        """基于历史封存决策快照执行确定性 Policy Replay 并返回 Shadow Diff 报告。"""
+        """Experimental：基于历史封存决策快照执行策略回放。"""
+        from agentlab_harness.decision.experimental.replay import run_policy_replay
+        from agentlab_harness.decision.schema import PolicyReplayRequest
+
         await self.start()
-        rep = await self.decisions.replay_policy(
-            {
-                "method_id": method_id,
-                "decision_domain": decision_domain,
-                "target_method_id": target_method_id,
-                "policy_overrides": dict(policy_overrides or {}),
-                "assumptions_override": dict(assumptions_override or {}),
-                "hard_constraints_override": hard_constraints_override,
-                "limit": limit,
-            }
+        rows = await self.decisions.list_records(method_id=method_id, decision_domain=decision_domain, limit=limit)
+        req = PolicyReplayRequest(
+            method_id=method_id,
+            decision_domain=decision_domain,
+            target_method_id=target_method_id,
+            policy_overrides=dict(policy_overrides or {}),
+            assumptions_override=dict(assumptions_override or {}),
+            hard_constraints_override=hard_constraints_override,
+            limit=limit,
         )
+        rep = await run_policy_replay(rows, req, lambda r: self.decisions.evaluate(r, persist=False, seal=False))
         return rep.model_dump()
 
     def register_decision_trigger(self, spec: dict[str, Any] | Any) -> dict[str, Any]:
         return self.decisions.triggers.register(spec).model_dump()
-
-    async def fire_decision_event(self, event_type: str, payload: dict[str, Any]) -> dict[str, Any]:
-        await self.start()
-        return await self.decisions.fire_event(event_type, payload)
 
     def register_webhook(
         self,
@@ -886,6 +890,16 @@ def mount_harness(
 
     deps = [Depends(_guard_and_bind)]
     app.include_router(harness_router, prefix=clean_prefix, dependencies=deps)
+    from agentlab_harness.decision.api import build_router as build_decision_router
+    from agentlab_harness.decision.ports import get_decision_ports
+
+    app.include_router(
+        build_decision_router(
+            lambda: harness.decisions._ports() if harness is not None else get_decision_ports(),
+        ),
+        prefix=clean_prefix + "/api",
+        dependencies=deps,
+    )
     if include_openai_compat:
         app.include_router(openai_router, prefix=clean_prefix, dependencies=deps)
     if include_mcp:
