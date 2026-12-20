@@ -1,11 +1,11 @@
 /**
  * 企业决策智能主页与统一入口（/decisions 与 /decisions/new）。
  *
- * 严格遵循两条诚实路径：
+ * 严格遵循两条诚实路径与四种问题形态分流：
  * 1. 统一入口框调用 `POST /api/decisions/intake`：
- *    - `open_goal` 或未命中受管模型 → 自动建立路径 A 假设推演工作表并跳转 `/decisions/worksheets/:id`；
- *    - `tradeoff` 且命中已发布模型 → 打开路径 B 受管评估表单并预填；
- *    - `not_decision` → 给出平和说明与可点击改写建议（不死拦，仍可选择进入工作表）。
+ *    - `realtime_control` / `diagnostic` / `not_decision` / 无求解器的 `combinatorial` → 由 `IntakeNotices` 呈现诚实分流卡片；
+ *    - `tradeoff` 且命中已发布模型 → 打开 `GovernedRunnerPanel` 受管评估表单并预填；
+ *    - `open_goal` 或未命中受管模型 → 自动建立路径 A 假设推演工作表并跳转 `/decisions/worksheets/:id`。
  * 2. 路径 B 评估通过 `useDecisionJob` 复用主平台后台作业队列，切页或刷新不中断。
  * 3. 实验性能力（占坑、触发器、校准）仅在服务端显式开启 `experimental_enabled` 时才显示。
  */
@@ -17,11 +17,9 @@ import {
   Compass,
   FlaskConical,
   Layers,
-  Play,
   Scale,
   Sparkles,
   Square,
-  X,
 } from 'lucide-react'
 import { api } from '../../api/client'
 import type {
@@ -33,11 +31,9 @@ import type {
   Worksheet,
 } from '../../api/decisions'
 import { EmptyState, PageHeader, Spinner, toast } from '../../components/ui'
-import {
-  APPROVAL_STATUS_META,
-  AUTONOMY_META,
-  DECISION_STATUS_META,
-} from '../../decision/components/format'
+import { GovernedRunnerPanel } from '../../decision/components/GovernedRunnerPanel'
+import { IntakeNotices } from '../../decision/components/IntakeNotices'
+import { APPROVAL_STATUS_META, DECISION_STATUS_META } from '../../decision/components/format'
 import { useDecisionJob } from '../../decision/useDecisionJob'
 import { formatDateTime } from '../../lib/format'
 import { useAtLeast } from '../../store/auth'
@@ -120,16 +116,13 @@ export function DecisionsHome() {
     [models, selectedModelId],
   )
 
-  const openModelRunner = useCallback(
-    (model: DecisionModel, prefillTrigger?: string) => {
-      setSelectedModelId(model.model_id)
-      setFactInputs(buildInitialFactValues(model))
-      setPolicyInputs(buildInitialPolicyValues(model))
-      setAutonomy(model.default_autonomy || 'L2')
-      setTriggerText(prefillTrigger || model.title)
-    },
-    [],
-  )
+  const openModelRunner = useCallback((model: DecisionModel, prefillTrigger?: string) => {
+    setSelectedModelId(model.model_id)
+    setFactInputs(buildInitialFactValues(model))
+    setPolicyInputs(buildInitialPolicyValues(model))
+    setAutonomy(model.default_autonomy || 'L2')
+    setTriggerText(prefillTrigger || model.title)
+  }, [])
 
   // 支持从模型库通过 ?model=xxx 直接打开评估表单
   useEffect(() => {
@@ -195,7 +188,6 @@ export function DecisionsHome() {
           use_llm: true,
         })
         setIntakeResult(res)
-        // 1. 实时控制 / 诊断归因 / 非决策类 → 展示对应分流卡片
         if (
           res.intent === 'not_decision' ||
           res.problem_shape === 'diagnostic' ||
@@ -203,11 +195,9 @@ export function DecisionsHome() {
         ) {
           return
         }
-        // 2. 组合优化且无已注册求解器 → 如实告知，不让 LLM 手列 3 个方案冒充全局最优
         if (res.problem_shape === 'combinatorial' && res.solver_available === false) {
           return
         }
-        // 3. 命中已发布受管模型 → 路径 B 受管评估表单
         if (res.intent === 'tradeoff' && res.matched_model_id) {
           const localMatch = models.find((m) => m.model_id === res.matched_model_id)
           if (localMatch) {
@@ -227,7 +217,6 @@ export function DecisionsHome() {
             /* 若模型加载失败则平滑退回假设推演工作表 */
           }
         }
-        // 4. compare_options / open_goal 或未命中受管模型：直接创建路径 A 假设推演工作表
         const wsRes = await api.decisions.createWorksheet({
           problem: res.refined_problem || clean,
           turn_id: turnId || undefined,
@@ -245,8 +234,7 @@ export function DecisionsHome() {
     [models, navigate, openModelRunner],
   )
 
-  // 从「问数据」经 /decisions/new?turn=... 进入：用户已明确点击「带入本轮数据去决策推演」，
-  // 一步直达路径 A 假设推演工作表（后端自动把查数问句转化为行动目标，不再回弹提示卡）
+  // 从「问数据」经 /decisions/new?turn=... 进入：一步直达路径 A 假设推演工作表
   useEffect(() => {
     const isNewEntry = location.pathname === '/decisions/new'
     const turnId = searchParams.get('turn') || searchParams.get('turnId')
@@ -283,15 +271,14 @@ export function DecisionsHome() {
       const num = Number(raw)
       if (!Number.isNaN(num)) policy[p.key] = num
     }
-    const payload: Record<string, unknown> = {
+    await submitEvaluation({
       method_id: selectedModel.model_id,
       decision_domain: selectedModel.decision_domain,
       autonomy_level: autonomy,
       trigger_event: triggerText.trim() || selectedModel.title,
       facts,
       policy,
-    }
-    await submitEvaluation(payload)
+    })
   }
 
   const industries = useMemo(() => {
@@ -343,7 +330,7 @@ export function DecisionsHome() {
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 text-sm font-semibold text-fg">
                 <Compass size={15} className="text-[var(--accent)]" aria-hidden />
-                <span>描述你想解决的经营问题或待权衡方案</span>
+                <span>描述你想解决的业务问题或待权衡方案</span>
               </div>
               <span className="text-2xs text-faint">
                 探索目标自动生成假设推演工作表 · 命中受管模型直接发起确定性评估
@@ -377,7 +364,6 @@ export function DecisionsHome() {
               </button>
             </form>
 
-            {/* 从问数直达工作表时的即时进度条 */}
             {intakeBusy && activeTurnId && (
               <div
                 className="flex items-center gap-2 rounded-md border bg-elev px-3 py-2 text-xs text-fg"
@@ -388,248 +374,20 @@ export function DecisionsHome() {
               </div>
             )}
 
-            {/* 组合优化无已注册求解器：如实告知 + 降级入口 */}
-            {intakeResult?.problem_shape === 'combinatorial' && intakeResult.solver_available === false && (
-              <div
-                className="space-y-2.5 rounded-md border p-3 text-xs"
-                style={{
-                  borderColor: 'color-mix(in srgb, var(--st-waiting) 45%, var(--border))',
-                  background: 'var(--st-waiting-soft)',
-                }}
-                data-combinatorial-notice=""
-              >
-                <div className="flex items-start justify-between gap-2">
-                  <div className="space-y-1">
-                    <div className="font-semibold text-fg">这类问题需要组合优化求解器，当前系统尚未注册</div>
-                    <div className="leading-relaxed text-dim">{intakeResult.reason}</div>
-                    <div className="text-2xs text-dim">
-                      排产排序、排班、下料等问题的方案空间巨大，系统不会用模型手列 3 个方案冒充全局最优解。
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    className="btn btn-xs btn-ghost"
-                    aria-label="关闭提示"
-                    onClick={() => setIntakeResult(null)}
-                  >
-                    <X size={12} />
-                  </button>
-                </div>
-                <div className="flex flex-wrap items-center gap-2 pt-1 text-2xs">
-                  <button
-                    type="button"
-                    className="btn btn-xs btn-primary"
-                    disabled={intakeBusy}
-                    onClick={() =>
-                      void openWorksheetNow(
-                        problemInput || intakeResult.refined_problem,
-                        activeTurnId,
-                        false,
-                        true,
-                      )
-                    }
-                    data-downgrade-combinatorial=""
-                  >
-                    降级为少量方案对比工作表 <ArrowRight size={11} aria-hidden />
-                  </button>
-                  {isBuilder ? (
-                    <Link to="/decisions/models" className="btn btn-xs bg-panel">
-                      前往模型库查看或补充求解器
-                    </Link>
-                  ) : (
-                    <button
-                      type="button"
-                      className="btn btn-xs bg-panel"
-                      onClick={() =>
-                        toast.info('已记录求解器需求：请联系构建者在受管模型库中注册排产/排班求解器。')
-                      }
-                    >
-                      通知构建者补充求解器
-                    </button>
-                  )}
-                </div>
-              </div>
-            )}
+            <IntakeNotices
+              intakeResult={intakeResult}
+              problemInput={problemInput}
+              activeTurnId={activeTurnId}
+              intakeBusy={intakeBusy}
+              isBuilder={isBuilder}
+              onClose={() => setIntakeResult(null)}
+              onPickSuggestion={(sug) => {
+                setProblemInput(sug)
+                void runIntakeAndRoute(sug, activeTurnId)
+              }}
+              onOpenWorksheet={(p, tid, rep, deg) => void openWorksheetNow(p, tid, rep, deg)}
+            />
 
-            {/* L4 实时闭环控制拒答卡片 */}
-            {intakeResult?.problem_shape === 'realtime_control' && (
-              <div
-                className="space-y-2.5 rounded-md border p-3 text-xs"
-                style={{
-                  borderColor: 'color-mix(in srgb, var(--st-failed) 45%, var(--border))',
-                  background: 'var(--st-failed-soft)',
-                }}
-                data-realtime-control-notice=""
-              >
-                <div className="flex items-start justify-between gap-2">
-                  <div className="space-y-1">
-                    <div className="font-semibold text-fg">属于 L4 实时闭环控制，超出本工作台决策范围</div>
-                    <div className="leading-relaxed text-dim">{intakeResult.reason}</div>
-                    <div className="text-2xs text-dim">
-                      毫秒至分钟级的设备/工艺闭环调节应由现场 MES、APC 或 SCADA 控制系统承担。
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    className="btn btn-xs btn-ghost"
-                    aria-label="关闭提示"
-                    onClick={() => setIntakeResult(null)}
-                  >
-                    <X size={12} />
-                  </button>
-                </div>
-                <div className="flex flex-wrap items-center gap-2 pt-1 text-2xs">
-                  <button
-                    type="button"
-                    className="text-dim underline underline-offset-2 hover:text-fg"
-                    disabled={intakeBusy}
-                    onClick={() => void openWorksheetNow(problemInput || intakeResult.refined_problem, activeTurnId)}
-                    data-force-worksheet=""
-                  >
-                    如果是离线工艺方案评估，仍按方案对比建立工作表
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {/* 归因诊断分流卡片 */}
-            {intakeResult?.problem_shape === 'diagnostic' && (
-              <div
-                className="space-y-2.5 rounded-md border p-3 text-xs"
-                style={{
-                  borderColor: 'color-mix(in srgb, var(--accent) 45%, var(--border))',
-                  background: 'var(--st-running-soft)',
-                }}
-                data-diagnostic-notice=""
-              >
-                <div className="flex items-start justify-between gap-2">
-                  <div className="space-y-1">
-                    <div className="font-semibold text-fg">这更像一次原因诊断问题，建议先做异动归因</div>
-                    <div className="leading-relaxed text-dim">{intakeResult.reason}</div>
-                  </div>
-                  <button
-                    type="button"
-                    className="btn btn-xs btn-ghost"
-                    aria-label="关闭提示"
-                    onClick={() => setIntakeResult(null)}
-                  >
-                    <X size={12} />
-                  </button>
-                </div>
-
-                {intakeResult.rephrase_suggestions.length > 0 && (
-                  <div className="space-y-1.5">
-                    <div className="text-2xs font-medium text-dim">若您已定位原因，可点击以下改进方案议题直接开始推演：</div>
-                    <div className="flex flex-wrap gap-1.5">
-                      {intakeResult.rephrase_suggestions.map((sug, idx) => (
-                        <button
-                          key={idx}
-                          type="button"
-                          className="btn btn-xs bg-panel text-left"
-                          disabled={intakeBusy}
-                          onClick={() => {
-                            setProblemInput(sug)
-                            void runIntakeAndRoute(sug, activeTurnId)
-                          }}
-                          data-rephrase-suggestion={idx}
-                        >
-                          {sug} <ArrowRight size={11} aria-hidden />
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                <div className="flex flex-wrap items-center gap-2 pt-1 text-2xs">
-                  <Link
-                    to={`/chat?q=${encodeURIComponent(problemInput || intakeResult.refined_problem)}`}
-                    className="btn btn-xs btn-primary"
-                    data-goto-diagnostic-chat=""
-                  >
-                    前往「问数据」做异动归因 <ArrowRight size={11} aria-hidden />
-                  </Link>
-                  <button
-                    type="button"
-                    className="text-dim underline underline-offset-2 hover:text-fg"
-                    disabled={intakeBusy}
-                    onClick={() => void openWorksheetNow(problemInput || intakeResult.refined_problem, activeTurnId)}
-                    data-force-worksheet=""
-                  >
-                    仍按方案对比建立工作表
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {/* 纯查数/汇总类非决策提示卡（平和说明 + 可点击改写建议，不死拦） */}
-            {intakeResult?.intent === 'not_decision' &&
-              intakeResult.problem_shape !== 'diagnostic' &&
-              intakeResult.problem_shape !== 'realtime_control' && (
-              <div
-                className="space-y-2.5 rounded-md border p-3 text-xs"
-                style={{
-                  borderColor: 'color-mix(in srgb, var(--st-waiting) 45%, var(--border))',
-                  background: 'var(--st-waiting-soft)',
-                }}
-                data-not-decision-notice=""
-              >
-                <div className="flex items-start justify-between gap-2">
-                  <div className="space-y-1">
-                    <div className="font-semibold text-fg">这更像一次信息查询或汇总需求</div>
-                    <div className="leading-relaxed text-dim">{intakeResult.reason}</div>
-                  </div>
-                  <button
-                    type="button"
-                    className="btn btn-xs btn-ghost"
-                    aria-label="关闭提示"
-                    onClick={() => setIntakeResult(null)}
-                  >
-                    <X size={12} />
-                  </button>
-                </div>
-
-                {intakeResult.rephrase_suggestions.length > 0 && (
-                  <div className="space-y-1.5">
-                    <div className="text-2xs font-medium text-dim">点击任一行动议题直接开始分析：</div>
-                    <div className="flex flex-wrap gap-1.5">
-                      {intakeResult.rephrase_suggestions.map((sug, idx) => (
-                        <button
-                          key={idx}
-                          type="button"
-                          className="btn btn-xs bg-panel text-left"
-                          disabled={intakeBusy}
-                          onClick={() => {
-                            setProblemInput(sug)
-                            void runIntakeAndRoute(sug, activeTurnId)
-                          }}
-                          data-rephrase-suggestion={idx}
-                        >
-                          {sug} <ArrowRight size={11} aria-hidden />
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                <div className="flex flex-wrap items-center gap-2 pt-1 text-2xs">
-                  <Link to="/chat" className="font-medium text-[var(--accent)] hover:underline">
-                    前往「问数据」查数或做汇总 →
-                  </Link>
-                  <span className="text-faint">·</span>
-                  <button
-                    type="button"
-                    className="text-dim underline underline-offset-2 hover:text-fg"
-                    disabled={intakeBusy}
-                    onClick={() => void openWorksheetNow(problemInput || intakeResult.refined_problem, activeTurnId)}
-                    data-force-worksheet=""
-                  >
-                    仍要以此议题建立假设推演工作表
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {/* 后台受管评估进度条 */}
             {evalRunning && activeJob && (
               <div
                 className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-elev px-3 py-2 text-xs"
@@ -654,148 +412,27 @@ export function DecisionsHome() {
 
           {/* 2. 路径 B：已选受管模型评估表单 */}
           {selectedModel && (
-            <section
-              className="rounded-lg border border-[var(--accent)]/40 bg-panel p-4 space-y-3"
-              data-governed-runner={selectedModel.model_id}
-            >
-              <div className="flex flex-wrap items-start justify-between gap-2 border-b pb-2.5">
-                <div className="space-y-1">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="text-sm font-semibold text-fg">{selectedModel.title}</span>
-                    <span className="mono chip">{selectedModel.model_id}@{selectedModel.version}</span>
-                    <span className="chip">{selectedModel.industry}</span>
-                    {selectedModel.simulation && selectedModel.simulation.distributions.length > 0 ? (
-                      <span
-                        className="rounded px-1.5 py-0.5 text-2xs font-medium"
-                        style={{ color: 'var(--accent)', background: 'var(--st-running-soft)' }}
-                      >
-                        含 {selectedModel.simulation.trials.toLocaleString('zh-CN')} 次声明压测
-                      </span>
-                    ) : (
-                      <span className="chip">纯确定性求解</span>
-                    )}
-                  </div>
-                  {selectedModel.description && (
-                    <p className="text-xs text-dim">{selectedModel.description}</p>
-                  )}
-                </div>
-                <button
-                  type="button"
-                  className="btn btn-xs btn-ghost"
-                  onClick={() => {
-                    setSelectedModelId(null)
-                    if (searchParams.has('model')) {
-                      const next = new URLSearchParams(searchParams)
-                      next.delete('model')
-                      setSearchParams(next, { replace: true })
-                    }
-                  }}
-                >
-                  <X size={12} aria-hidden /> 收起
-                </button>
-              </div>
-
-              <form className="space-y-3" onSubmit={(e) => void handleRunGovernedEval(e)}>
-                <div className="grid gap-3 sm:grid-cols-3">
-                  <label className="space-y-1 text-xs sm:col-span-2">
-                    <span className="font-medium text-dim">决策触发背景</span>
-                    <input
-                      type="text"
-                      className="field w-full text-xs"
-                      value={triggerText}
-                      onChange={(e) => setTriggerText(e.target.value)}
-                      data-runner-trigger=""
-                    />
-                  </label>
-                  <label className="space-y-1 text-xs">
-                    <span className="font-medium text-dim">自动化与审批级别</span>
-                    <select
-                      className="field w-full text-xs"
-                      value={autonomy}
-                      onChange={(e) => setAutonomy(e.target.value as AutonomyLevel)}
-                      data-runner-autonomy=""
-                    >
-                      {(['L1', 'L2', 'L3'] as AutonomyLevel[]).map((lv) => (
-                        <option key={lv} value={lv}>
-                          {lv} · {AUTONOMY_META[lv].label}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                </div>
-
-                {(selectedModel.facts?.length ?? 0) > 0 && (
-                  <div className="space-y-1.5">
-                    <div className="text-2xs font-medium text-dim">业务事实输入</div>
-                    <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
-                      {selectedModel.facts.map((f) => (
-                        <label key={f.key} className="space-y-1 rounded border bg-bg p-2 text-2xs">
-                          <div className="flex items-center justify-between gap-1">
-                            <span className="font-medium text-fg">
-                              {f.label}
-                              {f.required && <span className="ml-0.5 text-[var(--st-failed)]">*</span>}
-                            </span>
-                            {f.unit && <span className="text-faint">{f.unit}</span>}
-                          </div>
-                          <input
-                            type={f.value_type === 'string' ? 'text' : 'number'}
-                            step={f.step ?? 'any'}
-                            className="field w-full py-1 text-xs"
-                            value={factInputs[f.key] ?? ''}
-                            onChange={(e) => setFactInputs((prev) => ({ ...prev, [f.key]: e.target.value }))}
-                            placeholder={f.binding ? `自动取数：${f.binding}` : '请输入数值'}
-                            data-runner-fact={f.key}
-                          />
-                          {f.binding ? (
-                            <div className="mono truncate text-2xs text-[var(--st-done)]">已绑定 {f.binding}</div>
-                          ) : f.hint ? (
-                            <div className="truncate text-faint" title={f.hint}>{f.hint}</div>
-                          ) : null}
-                        </label>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                {(selectedModel.policy_defs?.length ?? 0) > 0 && (
-                  <div className="space-y-1.5">
-                    <div className="text-2xs font-medium text-dim">红线与护栏阈值</div>
-                    <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
-                      {selectedModel.policy_defs.map((p) => (
-                        <label key={p.key} className="space-y-1 rounded border bg-bg p-2 text-2xs">
-                          <div className="flex items-center justify-between gap-1">
-                            <span className="font-medium text-fg">{p.label}</span>
-                            {p.unit && <span className="text-faint">{p.unit}</span>}
-                          </div>
-                          <input
-                            type="number"
-                            step={p.step ?? 'any'}
-                            className="field w-full py-1 text-xs"
-                            value={policyInputs[p.key] ?? ''}
-                            onChange={(e) => setPolicyInputs((prev) => ({ ...prev, [p.key]: e.target.value }))}
-                          />
-                        </label>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                  <span className="text-2xs text-faint">
-                    审批角色：{selectedModel.approver_role} · 审批统一在「应用 → 待办收件箱」签批
-                  </span>
-                  <button
-                    type="submit"
-                    className="btn btn-primary btn-sm"
-                    disabled={evalRunning}
-                    data-runner-submit=""
-                  >
-                    {evalRunning ? <Spinner size={12} /> : <Play size={12} aria-hidden />}
-                    {evalRunning ? '后台评估中…' : '运行受管评估'}
-                  </button>
-                </div>
-              </form>
-            </section>
+            <GovernedRunnerPanel
+              model={selectedModel}
+              triggerText={triggerText}
+              onTriggerChange={setTriggerText}
+              autonomy={autonomy}
+              onAutonomyChange={setAutonomy}
+              factInputs={factInputs}
+              onFactChange={(k, v) => setFactInputs((prev) => ({ ...prev, [k]: v }))}
+              policyInputs={policyInputs}
+              onPolicyChange={(k, v) => setPolicyInputs((prev) => ({ ...prev, [k]: v }))}
+              evalRunning={evalRunning}
+              onSubmit={(e) => void handleRunGovernedEval(e)}
+              onClose={() => {
+                setSelectedModelId(null)
+                if (searchParams.has('model')) {
+                  const next = new URLSearchParams(searchParams)
+                  next.delete('model')
+                  setSearchParams(next, { replace: true })
+                }
+              }}
+            />
           )}
 
           {/* 3. 最近假设推演工作表 与 最近受管决策记录 */}
@@ -817,7 +454,7 @@ export function DecisionsHome() {
                 <EmptyState
                   icon={<FlaskConical size={22} />}
                   title="尚无假设推演工作表"
-                  body="在上方输入开放式经营目标（如「如何提升客流量」），即可立刻生成假设推演工作表。"
+                  body="在上方输入开放式目标（如产线产能权衡或提升客流量），即可立刻生成假设推演工作表。"
                 />
               ) : (
                 <ul className="divide-y">
@@ -991,9 +628,9 @@ export function DecisionsHome() {
                 </button>
               </div>
               {expOpen && expSummary && (
-                <div className="mt-2 flex flex-wrap gap-4 text-2xs text-dim">
-                  <span>活跃资源占坑：{expSummary.reservations} 条</span>
-                  <span>已注册事件触发器：{expSummary.triggers} 条</span>
+                <div className="mt-2 flex flex-wrap gap-3 text-2xs text-dim">
+                  <span>活跃软占坑：{expSummary.reservations}</span>
+                  <span>事件触发器：{expSummary.triggers}</span>
                 </div>
               )}
             </section>

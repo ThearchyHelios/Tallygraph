@@ -38,7 +38,7 @@ from agentlab_harness.decision.model import (
 from agentlab_harness.decision.models.builtin import get_builtin_model, list_builtin_models
 from agentlab_harness.decision.ports import DecisionPorts
 from agentlab_harness.decision.schema import DecisionOutcomeRequest, DecisionRequest, utc_iso
-from agentlab_harness.decision.semantics import validate_formula_dimensions
+from agentlab_harness.decision.semantics import infer_dimension, validate_formula_dimensions
 
 
 def _owner_from_principal(principal: Any) -> tuple[str | None, bool, bool]:
@@ -80,6 +80,10 @@ def _validate_model_formulas(model: DecisionModel) -> None:
             raise HTTPException(status_code=422, detail=f"模型硬约束 `{c}` 校验未通过：{exc}") from exc
     if model.formulas:
         var_dims = {f.key: f.resolved_dimension() for f in model.facts}
+        for opt_def in model.options:
+            for lk in opt_def.levers:
+                lm = opt_def.lever_meta.get(lk) or {}
+                var_dims.setdefault(lk, infer_dimension(unit=lm.get("unit"), key=lk, label=lm.get("label")))
         dim_res = validate_formula_dimensions(model.formulas, var_dims, list(model.hard_constraints))
         if not dim_res["ok"]:
             msg = "；".join(i["message"] for i in dim_res["issues"] if i.get("severity") == "error")

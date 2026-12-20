@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from 'react'
-import { Link, useLocation, useNavigate, useParams } from 'react-router-dom'
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import {
   AlertCircle, ArrowRight, BookOpen, Check, ChevronDown, ChevronRight, CloudOff, Database, History, Layers, LayoutGrid, ListTree,
   MessageSquare, PenLine, Pin, Play, Plus, RotateCw, Settings2, ShieldCheck, StepForward, Tag, Trash2, Wrench, Zap,
@@ -58,7 +58,10 @@ export function ChatPage() {
   const setDepth = useChat((s) => s.setDepth)
   const depth = useChat((s) => s.depth)
   const { conversationId } = useParams()
+  const [searchParams, setSearchParams] = useSearchParams()
   const navigate = useNavigate()
+  const initialQuery = (searchParams.get('q') || '').trim()
+  const prefilledQueryRef = useRef<string | null>(null)
   const currentId = useConversations((s) => s.currentId)
   const create = useConversations((s) => s.create)
   const select = useConversations((s) => s.select)
@@ -88,16 +91,37 @@ export function ChatPage() {
   const pickScope = (next: ScopeSource[]) => setScope(scopeKey, next)
 
   // URL → store。这是 currentId 唯一的写入口，别处一律靠导航
-  useEffect(() => { select(conversationId ?? null) }, [conversationId, select])
+  useEffect(() => {
+    select(conversationId ?? null)
+    if (conversationId) prefilledQueryRef.current = null
+  }, [conversationId, select])
+
+  // 外部页面（如企业决策的诊断分流卡片）通过 /chat?q=... 跳过来时，预填问题到干净的新对话输入框，
+  // 不弹回历史对话，也不丢失用户原问题
+  useEffect(() => {
+    if (!initialQuery || prefilledQueryRef.current === initialQuery) return
+    prefilledQueryRef.current = initialQuery
+    setDraft(initialQuery)
+    setTip('已带入来自企业决策的诊断问题，直接发送即可启动查数与异动归因')
+    const next = new URLSearchParams(searchParams)
+    next.delete('q')
+    setSearchParams(next, { replace: true })
+    requestAnimationFrame(() => {
+      const el = inputRef.current
+      if (!el) return
+      el.focus()
+      el.setSelectionRange(el.value.length, el.value.length)
+    })
+  }, [initialQuery, searchParams, setSearchParams])
 
   // /chat 不带 id：落到上次那个，没有就列表第一条。用 replace 而不是 push，
   // 否则按后退会回到这个空壳地址、又被弹回来，人就卡在这儿出不去了
   useEffect(() => {
-    if (conversationId || listLoading || !list.length) return
+    if (conversationId || listLoading || !list.length || initialQuery || prefilledQueryRef.current) return
     const last = lastVisited()
     const target = list.find((c) => c.id === last)?.id ?? list[0].id
     navigate(`/chat/${target}`, { replace: true })
-  }, [conversationId, listLoading, list, navigate])
+  }, [conversationId, listLoading, list, navigate, initialQuery])
 
   // 地址指着一个不存在的对话（被删了、链接过期了）。不能白屏，也不能一声不响
   // 地跳走——点开一个链接却到了别的地方，得让人知道为什么。
@@ -191,6 +215,7 @@ export function ChatPage() {
     // 地址要跟上，否则内容已经在新对话里、地址栏还停在 /chat
     if (id !== currentId) navigate(`/chat/${id}`, { replace: true })
     if (!ask(id, q, { scope })) return
+    prefilledQueryRef.current = null
     setDraft('')
     setTip(null)
   }
@@ -221,12 +246,14 @@ export function ChatPage() {
 
   // 三种「没有轮次」要分开画：还在取、取失败、真的是空的。以前三者都是「问点什么」，
   // 加载失败时用户一提问，历史在这次页面里就再也回不来了
+  const hasPrefilledNewChat = !currentId && Boolean(initialQuery || prefilledQueryRef.current)
   const view: 'pending' | 'loading' | 'error' | 'hero' | 'stream' =
-    !currentId ? (listLoading || list.length ? 'pending' : 'hero')
-      : loadState === 'error' && !turns?.length ? 'error'
-      : (loadState === 'loading' || !loadState) && !turns?.length ? 'loading'
-      : !turns?.length ? 'hero'
-      : 'stream'
+    hasPrefilledNewChat ? 'hero'
+      : !currentId ? (listLoading || list.length ? 'pending' : 'hero')
+        : loadState === 'error' && !turns?.length ? 'error'
+          : (loadState === 'loading' || !loadState) && !turns?.length ? 'loading'
+            : !turns?.length ? 'hero'
+              : 'stream'
 
   // 库列表还在取、或者没取回来时也挂着：从上一问接过来的范围照样会发出去，得看得见。
   // 没东西可摆时它自己不画
@@ -286,6 +313,7 @@ export function ChatPage() {
         inputRef={inputRef}
         draft={draft}
         setDraft={setDraft}
+        tip={tip}
         onSend={() => void send()}
         onPick={pick}
         blocked={blocked}
@@ -1334,7 +1362,7 @@ function TurnSkeleton() {
  * 大输入框的 hero 态，默认落地页反而更简陋。第一印象该是「它懂我的业务」：
  * 能接到哪些库、有没有知识库和工具摆在输入框下面，例句用的是这些库自己的词。
  */
-function ChatHero({ sources, usable, scope, onScope, picker, inputRef, draft, setDraft, onSend, onPick, blocked }: {
+function ChatHero({ sources, usable, scope, onScope, picker, inputRef, draft, setDraft, tip, onSend, onPick, blocked }: {
   sources: SourcesState
   /** 能限定的库（启用着的） */
   usable: Source[]
@@ -1344,6 +1372,7 @@ function ChatHero({ sources, usable, scope, onScope, picker, inputRef, draft, se
   inputRef: RefObject<HTMLTextAreaElement | null>
   draft: string
   setDraft: (v: string) => void
+  tip?: string | null
   onSend: () => void
   onPick: (q: string) => void
   blocked: string | null
@@ -1376,6 +1405,15 @@ function ChatHero({ sources, usable, scope, onScope, picker, inputRef, draft, se
           </p>
         </div>
 
+        {tip && (
+          <div
+            className="mb-2 rounded-md border px-3 py-1.5 text-center text-2xs text-dim"
+            style={{ background: 'var(--st-running-soft)', borderColor: 'color-mix(in srgb, var(--accent) 35%, var(--border))' }}
+            data-chat-prefill-tip=""
+          >
+            {tip}
+          </div>
+        )}
         <PromptBox
           inputRef={inputRef}
           size="hero"

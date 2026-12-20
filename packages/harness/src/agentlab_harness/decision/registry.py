@@ -100,6 +100,7 @@ class DecisionMethodSpec:
     required_approver_role: str = "业务负责人审批"
     required_facts: tuple[str, ...] = ()
     default_objectives: list[ObjectiveSpec] = field(default_factory=list)
+    ranking_mode: str = "weighted"
     default_hard_constraints: list[str] = field(default_factory=list)
     default_policy: dict[str, Any] = field(default_factory=dict)
     default_assumptions: dict[str, Any] = field(default_factory=dict)
@@ -338,6 +339,7 @@ def model_to_method_spec(model: DecisionModel) -> DecisionMethodSpec:
         required_approver_role=model.approver_role,
         required_facts=req_facts if model.compute == "solver" or bool(model.options) else (),
         default_objectives=list(model.objectives),
+        ranking_mode=model.ranking_mode,
         default_hard_constraints=list(model.hard_constraints),
         default_policy=dict(model.policy),
         default_assumptions=dict(model.default_assumptions),

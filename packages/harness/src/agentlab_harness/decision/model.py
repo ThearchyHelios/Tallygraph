@@ -119,6 +119,7 @@ class DecisionModel(BaseModel):
     formulas: dict[str, str] = Field(default_factory=dict)
     ui_metrics: list[UiMetricSpec] = Field(default_factory=list)
     objectives: list[ObjectiveSpec] = Field(default_factory=list)
+    ranking_mode: RankingMode = "weighted"
     hard_constraints: list[str] = Field(default_factory=list)
     policy: dict[str, float] = Field(default_factory=dict)
     policy_defs: list[PolicyDef] = Field(default_factory=list)
