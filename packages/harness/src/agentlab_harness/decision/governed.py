@@ -335,19 +335,22 @@ class GovernedDecisionEngine:
         decision_domain: str,
         ports: DecisionPorts,
     ) -> DecisionMethodSpec | None:
-        spec = self.registry.resolve(method_id=method_id, decision_domain=decision_domain)
-        if spec is not None:
-            return spec
-        # 回查持久化仓库中的自定义或升级受管模型
         lookup_id = str(method_id or "").strip()
         if lookup_id:
+            # 优先精确匹配持久化仓库中的自定义/升级模型（含具体版本），避免被同 decision_domain 的内置模型劫持
             mid = lookup_id.split("@", 1)[0]
             ver = lookup_id.split("@", 1)[1] if "@" in lookup_id else None
             raw_m = await ports.repository.get_model(mid, version=ver)
             if raw_m is not None:
                 model = DecisionModel.model_validate(raw_m)
                 return model_to_method_spec(model)
-        if decision_domain:
+            reg_spec = self.registry.get(lookup_id)
+            if reg_spec is not None:
+                return reg_spec
+        spec = self.registry.resolve(method_id=None, decision_domain=decision_domain)
+        if spec is not None and not lookup_id:
+            return spec
+        if decision_domain and not lookup_id:
             stored = await ports.repository.list_models(status="published")
             for raw_m in stored:
                 if raw_m.get("decision_domain") == decision_domain:
@@ -962,6 +965,11 @@ class GovernedDecisionEngine:
             ),
             approver_groups=list(spec.approver_groups),
             approval_policy="all" if spec.approval_policy == "all" else "any",
+            execution_environment=(
+                spec.execution_environment
+                if spec.execution_environment in ("ledger_only", "simulated", "live")
+                else "ledger_only"
+            ),
             rollback_or_followup=str(raw_solved.get("rollback_or_followup") or "执行后按期回填真实业务指标并追踪偏差。"),
             as_of_timestamp=as_of_iso,
             valid_until=valid_until_iso,
@@ -1165,50 +1173,112 @@ class GovernedDecisionEngine:
             )
         return results
 
-    # -- Experimental 隔离入口（仅在 experimental=True 时开放） -------------
-
-    async def execute_experimental_writeback(self, decision_id: str, raw_exec: Any) -> Any:
-        if not self.experimental_enabled:
-            raise PermissionError("外部写回属于 experimental 功能，请设置 AGENTLAB_DECISION_EXPERIMENTAL=1 后启用")
-        from agentlab_harness.decision.experimental.writeback import execute_decision_stage6
+    async def execute(
+        self,
+        decision_id: str,
+        raw_exec: Any,
+        *,
+        outcome_harvest_days: int = 7,
+    ) -> Any:
+        """Stage 6 正式执行写回：支持双开关执行环境、TOCTOU 重验、防重复执行与幂等落账。"""
+        from agentlab_harness.decision.execution import execute_decision_stage6
         from agentlab_harness.decision.schema import DecisionExecutionRequest
 
-        ports = self._ports()
-        rec = await ports.repository.get_record(decision_id)
-        if rec is None:
-            raise KeyError(f"决策记录 `{decision_id}` 不存在")
-        req = raw_exec if isinstance(raw_exec, DecisionExecutionRequest) else DecisionExecutionRequest.model_validate(raw_exec)
-        res = await execute_decision_stage6(
-            log_record=rec,
-            exec_req=req,
-            registry=self.registry,
-            contention=self.contention,
-        )
-        rec["execution"] = res.model_dump()
-        rec["execution_state"] = res.state
-        rec["chosen_option_id"] = res.option_id
-        rec["updated_at"] = utc_iso()
-        await ports.repository.save_record(rec)
-        return res
+        lock = self._exec_locks.setdefault(decision_id, asyncio.Lock())
+        async with lock:
+            ports = self._ports()
+            rec = await ports.repository.get_record(decision_id)
+            if rec is None:
+                raise KeyError(f"决策记录 `{decision_id}` 不存在")
+            req = raw_exec if isinstance(raw_exec, DecisionExecutionRequest) else DecisionExecutionRequest.model_validate(raw_exec)
+            out_raw = rec.get("output") or {}
+            mid = ((out_raw.get("method_used") or {}).get("method_id") if isinstance(out_raw, dict) else None) or rec.get("model_id")
+            spec = await self._resolve_spec(method_id=mid, decision_domain=str(rec.get("decision_domain") or ""), ports=ports)
+            eff_reg = self.registry
+            if spec is not None and self.registry.get(spec.method_id) is None:
+                eff_reg = DecisionMethodRegistry(register_builtins=False)
+                eff_reg.register_spec(spec)
+            res = await execute_decision_stage6(
+                log_record=rec,
+                exec_req=req,
+                registry=eff_reg,
+                contention=self.contention if self.experimental_enabled else None,
+                ports=ports,
+            )
+            now_dt = datetime.now(timezone.utc)
+            now_iso = utc_iso(now_dt)
+            rec["execution"] = res.model_dump(mode="json")
+            rec["execution_state"] = res.state
+            if res.option_id:
+                rec["chosen_option_id"] = res.option_id
+            if res.state in ("approved_and_executed", "approved_and_recorded", "auto_executed_l3"):
+                rec.setdefault("outcome_due_at", utc_iso(now_dt + timedelta(days=max(1, int(outcome_harvest_days)))))
+                if res.state == "auto_executed_l3" and rec.get("approval_status") in (None, "", "not_submitted"):
+                    rec["approval_status"] = "approved"
+                    rec["approval_resolved_by"] = req.actor or "l3_guardrail"
+                    rec["approval_resolved_at"] = now_iso
+            elif res.state in ("awaiting_approval", "escalated_to_l2") and res.task_id:
+                rec["approval_task_id"] = res.task_id
+                rec["approval_status"] = "pending"
+            if res.override_applied:
+                rec["override_applied"] = True
+                if res.override_reason_code:
+                    rec["override_reason_code"] = res.override_reason_code
+                if res.override_note:
+                    rec["override_reason_note"] = res.override_note
+            rec["updated_at"] = now_iso
+            await ports.repository.save_record(rec)
+            self._emit(
+                "decision.executed",
+                decision_id=decision_id,
+                data={"state": res.state, "option_id": res.option_id, "autonomy_level": res.autonomy_level},
+            )
+            return res
 
-    async def rollback_experimental_writeback(self, decision_id: str, raw_rb: Any) -> Any:
-        if not self.experimental_enabled:
-            raise PermissionError("外部写回补偿回滚属于 experimental 功能，请设置 AGENTLAB_DECISION_EXPERIMENTAL=1 后启用")
-        from agentlab_harness.decision.experimental.writeback import rollback_decision_stage6
+    async def rollback(self, decision_id: str, raw_rb: Any) -> Any:
+        """Stage 6 逆序补偿回滚：调用已成功步骤的 `rollback_capability` 并记录回滚回执。"""
+        from agentlab_harness.decision.execution import rollback_decision_stage6
         from agentlab_harness.decision.schema import DecisionRollbackRequest
 
-        ports = self._ports()
-        rec = await ports.repository.get_record(decision_id)
-        if rec is None:
-            raise KeyError(f"决策记录 `{decision_id}` 不存在")
-        req = raw_rb if isinstance(raw_rb, DecisionRollbackRequest) else DecisionRollbackRequest.model_validate(raw_rb)
-        res = await rollback_decision_stage6(log_record=rec, rollback_req=req, contention=self.contention)
-        rec["rollback"] = res.model_dump()
-        if res.state == "rolled_back":
-            rec["execution_state"] = "rolled_back"
-        rec["updated_at"] = utc_iso()
-        await ports.repository.save_record(rec)
-        return res
+        lock = self._exec_locks.setdefault(decision_id, asyncio.Lock())
+        async with lock:
+            ports = self._ports()
+            rec = await ports.repository.get_record(decision_id)
+            if rec is None:
+                raise KeyError(f"决策记录 `{decision_id}` 不存在")
+            req = raw_rb if isinstance(raw_rb, DecisionRollbackRequest) else DecisionRollbackRequest.model_validate(raw_rb)
+            out_raw = rec.get("output") or {}
+            mid = ((out_raw.get("method_used") or {}).get("method_id") if isinstance(out_raw, dict) else None) or rec.get("model_id")
+            spec = await self._resolve_spec(method_id=mid, decision_domain=str(rec.get("decision_domain") or ""), ports=ports)
+            res = await rollback_decision_stage6(
+                log_record=rec,
+                rollback_req=req,
+                contention=self.contention if self.experimental_enabled else None,
+                spec=spec,
+                ports=ports,
+            )
+            now_iso = utc_iso()
+            rec["rollback"] = res.model_dump(mode="json")
+            if isinstance(rec.get("execution"), dict):
+                prev_receipts = list(rec["execution"].get("action_receipts") or [])
+                rec["execution"] = {
+                    **rec["execution"],
+                    "state": res.state,
+                    "action_receipts": [*prev_receipts, *res.rollback_receipts],
+                    "rollback": res.model_dump(mode="json"),
+                }
+            rec["execution_state"] = res.state
+            rec["updated_at"] = now_iso
+            await ports.repository.save_record(rec)
+            return res
+
+    # -- Experimental 隔离入口（兼容旧路径） -------------
+
+    async def execute_experimental_writeback(self, decision_id: str, raw_exec: Any) -> Any:
+        return await self.execute(decision_id, raw_exec)
+
+    async def rollback_experimental_writeback(self, decision_id: str, raw_rb: Any) -> Any:
+        return await self.rollback(decision_id, raw_rb)
 
 
 __all__ = [

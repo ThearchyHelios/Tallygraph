@@ -819,11 +819,53 @@ async def _respond_decision_approval(
         actor=actor,
         execution_state=exec_state,
     )
+
+    # Wave 4：L2 待办签批通过后，自动触发后台作业 `decision_execute` 完成 Stage 6 落账/写回
+    exec_job_id: str | None = None
+    if final_verdict == "approve":
+        try:
+            from agentlab_harness.decision.schema import DecisionExecutionRequest
+            from app.core.bg_jobs import platform_jobs
+
+            dec_out = updated_rec.get("output") if isinstance(updated_rec.get("output"), dict) else {}
+            model_exec_env = str(dec_out.get("execution_environment") or "ledger_only")
+            eff_exec_env = model_exec_env if model_exec_env in ("ledger_only", "simulated", "live") else "ledger_only"
+
+            async def _l2_exec_worker(ctx: Any) -> dict[str, Any]:
+                ctx.progress("签批已通过，正在执行决策写回与回执落账…", progress_pct=25)
+                res = await engine.execute(
+                    decision_id,
+                    DecisionExecutionRequest(
+                        option_id=exec_opt_id,
+                        actor=actor,
+                        approved=True,
+                        override_reason_code=exec_override_code,
+                        override_note=note or str(vals.get("override_note") or ""),
+                        environment=eff_exec_env,  # type: ignore[arg-type]
+                    ),
+                )
+                ctx.progress("决策执行与回执落账已完成", progress_pct=100)
+                return res.model_dump(mode="json")
+
+            job_info = platform_jobs.submit(
+                kind="decision_execute",
+                title=f"决策执行落账 · {decision_id}",
+                worker=_l2_exec_worker,
+                owner=str(updated_rec.get("owner_key") or actor or "local"),
+                dedupe_key=f"decision_exec:{decision_id}",
+                href=f"/decisions/{decision_id}",
+                meta={"decision_id": decision_id, "option_id": exec_opt_id, "trigger": "l2_approval"},
+            )
+            exec_job_id = str(job_info.get("job_id") or "") or None
+        except Exception:  # noqa: BLE001
+            logger.exception("L2 审批通过后触发决策执行作业失败：%s", decision_id)
+
     return {
         "task": await detail(task_id, principal),
         "resolved": True,
         "run": await _run(run_id),
         "execution": exec_dict,
+        "execution_job_id": exec_job_id,
     }
 
 

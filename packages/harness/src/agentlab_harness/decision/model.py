@@ -17,6 +17,7 @@ from agentlab_harness.decision.semantics import DimensionKind, infer_dimension
 RankingMode = Literal["weighted", "lexicographic"]
 ProblemShape = Literal["compare_options", "combinatorial", "diagnostic", "realtime_control"]
 ApprovalPolicyKind = Literal["any", "all"]
+ExecutionEnvironmentKind = Literal["ledger_only", "simulated", "live"]
 
 _AUTONOMY_ORDER: dict[str, int] = {"L1": 1, "L2": 2, "L3": 3, "L4": 4}
 
@@ -138,6 +139,7 @@ class DecisionModel(BaseModel):
     approval_policy: ApprovalPolicyKind = "any"
     default_autonomy: AutonomyLevel = "L2"
     max_autonomy: AutonomyLevel | None = None
+    execution_environment: ExecutionEnvironmentKind = "ledger_only"
     freshness_ttl_seconds: int = 1800
     ttl_seconds: int = 14400
     golden_cases: list[dict[str, Any]] = Field(default_factory=list)
@@ -180,6 +182,7 @@ class DecisionModel(BaseModel):
             "approval_policy": self.approval_policy,
             "default_autonomy": self.default_autonomy,
             "max_autonomy": self.max_autonomy or self.default_autonomy,
+            "execution_environment": self.execution_environment,
             "l3_guardrails": list(self.l3_guardrails),
             "has_simulation": self.simulation is not None and bool(self.simulation.distributions),
             "simulation_trials": self.simulation.trials if self.simulation else 0,

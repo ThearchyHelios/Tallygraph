@@ -216,10 +216,15 @@ class _DecisionsNamespace:
     update_model = lambda self, model_id, model: self._c.update_decision_model(model_id, model)  # noqa: E731
     publish_model = lambda self, model_id: self._c.publish_decision_model(model_id)  # noqa: E731
     delete_model = lambda self, model_id: self._c.delete_decision_model(model_id)  # noqa: E731
+    model_performance = lambda self, model_id, *, limit=200: self._c.get_decision_model_performance(model_id, limit=limit)  # noqa: E731
+    replay_model = lambda self, model_id, body=None, *, background=False: self._c.replay_decision_model(model_id, body or {}, background=background)  # noqa: E731
+    accept_calibration = lambda self, model_id, body=None: self._c.accept_decision_calibration(model_id, body or {})  # noqa: E731
     evaluate = lambda self, request, *, background=False: self._c.evaluate_decision(request, background=background)  # noqa: E731
     list = lambda self, **kw: self._c.list_decisions(**kw)  # noqa: E731
     get = lambda self, decision_id: self._c.get_decision(decision_id)  # noqa: E731
     submit_approval = lambda self, decision_id, **kw: self._c.submit_decision_approval(decision_id, **kw)  # noqa: E731
+    execute = lambda self, decision_id, body=None, *, background=False: self._c.execute_decision(decision_id, body or {}, background=background)  # noqa: E731
+    rollback = lambda self, decision_id, body=None: self._c.rollback_decision(decision_id, body or {})  # noqa: E731
     record_outcome = lambda self, decision_id, actual_metrics, **kw: self._c.record_decision_outcome(decision_id, actual_metrics, **kw)  # noqa: E731
 
 
@@ -1083,6 +1088,35 @@ class AsyncHarnessClient:
 
     async def delete_decision_model(self, model_id: str) -> dict[str, Any]:
         return await self._json("DELETE", f"/api/decision-models/{model_id}")
+
+    async def get_decision_model_performance(self, model_id: str, *, limit: int = 200) -> dict[str, Any]:
+        return await self._json("GET", f"/api/decision-models/{model_id}/performance", params={"limit": limit})
+
+    async def replay_decision_model(
+        self,
+        model_id: str,
+        body: dict[str, Any] | None = None,
+        *,
+        background: bool = False,
+    ) -> dict[str, Any]:
+        params = {"background": True} if background else None
+        return await self._json("POST", f"/api/decision-models/{model_id}/replay", params=params, json=dict(body or {}))
+
+    async def accept_decision_calibration(self, model_id: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        return await self._json("POST", f"/api/decision-models/{model_id}/calibration/accept", json=dict(body or {}))
+
+    async def execute_decision(
+        self,
+        decision_id: str,
+        body: dict[str, Any] | None = None,
+        *,
+        background: bool = False,
+    ) -> dict[str, Any]:
+        params = {"background": True} if background else None
+        return await self._json("POST", f"/api/decisions/{decision_id}/execute", params=params, json=dict(body or {}))
+
+    async def rollback_decision(self, decision_id: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        return await self._json("POST", f"/api/decisions/{decision_id}/rollback", json=dict(body or {}))
 
     async def evaluate_decision(self, request: dict[str, Any], *, background: bool = False) -> dict[str, Any]:
         params = {"background": True} if background else None

@@ -96,6 +96,7 @@ class DecisionMethodSpec:
     policy_version: str = "pol_default_v1"
     default_autonomy: AutonomyLevel = "L2"
     max_autonomy: AutonomyLevel | None = None
+    execution_environment: str = "ledger_only"
     freshness_ttl_seconds: int = 900
     ttl_seconds: int = 14400
     required_approver_role: str = "业务负责人审批"
@@ -144,6 +145,7 @@ class DecisionMethodSpec:
             "policy_version": self.policy_version,
             "default_autonomy": self.default_autonomy,
             "max_autonomy": self.max_autonomy or self.default_autonomy,
+            "execution_environment": self.execution_environment,
             "freshness_ttl_seconds": self.freshness_ttl_seconds,
             "ttl_seconds": self.ttl_seconds,
             "required_approver_role": self.required_approver_role,
@@ -345,6 +347,7 @@ def model_to_method_spec(model: DecisionModel) -> DecisionMethodSpec:
         policy_version=f"pol_{model.model_id.replace('-', '_')}_v{model.version}",
         default_autonomy=model.default_autonomy,
         max_autonomy=model.max_autonomy or model.default_autonomy,
+        execution_environment=model.execution_environment,
         freshness_ttl_seconds=model.freshness_ttl_seconds,
         ttl_seconds=model.ttl_seconds,
         required_approver_role=model.approver_role,
@@ -406,6 +409,7 @@ class DecisionMethodRegistry:
         description: str = "",
         default_autonomy: AutonomyLevel = "L2",
         max_autonomy: AutonomyLevel | None = None,
+        execution_environment: str = "ledger_only",
         freshness_ttl_seconds: int = 900,
         ttl_seconds: int = 14400,
         required_approver_role: str = "业务负责人审批",
@@ -447,6 +451,7 @@ class DecisionMethodRegistry:
                 policy_version=policy_version,
                 default_autonomy=default_autonomy,
                 max_autonomy=max_autonomy or default_autonomy,
+                execution_environment=execution_environment,
                 freshness_ttl_seconds=freshness_ttl_seconds,
                 ttl_seconds=ttl_seconds,
                 required_approver_role=required_approver_role,

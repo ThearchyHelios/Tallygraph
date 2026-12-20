@@ -19,6 +19,18 @@ from agentlab_harness.decision.approval import (
     record_outcome,
     submit_for_approval,
 )
+from agentlab_harness.decision.calibration import (
+    DEFAULT_MIN_OUTCOME_SAMPLES,
+    build_calibrated_draft_model,
+    generate_calibration_proposals,
+    run_policy_replay,
+)
+from agentlab_harness.decision.execution import (
+    execute_decision_stage6,
+    is_live_writeback_enabled,
+    resolve_execution_environment,
+    rollback_decision_stage6,
+)
 from agentlab_harness.decision.constraints import (
     ConstraintSyntaxError,
     evaluate_expression,
@@ -242,6 +254,7 @@ __all__ = [
     "WorksheetObjective",
     "WorksheetSimulationResult",
     "_ACTIVE_DECISION_ENGINE",
+    "build_calibrated_draft_model",
     "build_local_ports",
     "build_router",
     "classify_metric_decisionability",
@@ -254,7 +267,9 @@ __all__ = [
     "evaluate_hard_constraints",
     "evaluate_vectorized_expression",
     "evaluate_worksheet",
+    "execute_decision_stage6",
     "fact_grounding_resolver",
+    "generate_calibration_proposals",
     "get_active_decision_engine",
     "get_builtin_model",
     "get_decision_ports",
@@ -262,6 +277,7 @@ __all__ = [
     "infer_dimension",
     "is_experimental_enabled",
     "is_groundable_ref",
+    "is_live_writeback_enabled",
     "list_builtin_models",
     "list_plausibility_rules",
     "list_solvers",
@@ -273,10 +289,13 @@ __all__ = [
     "register_plausibility_rule",
     "register_solver",
     "render_decision_markdown",
+    "resolve_execution_environment",
+    "rollback_decision_stage6",
     "run_bounded_simulation",
     "run_economic_sanity_audit",
     "run_intake",
     "run_plausibility_checks",
+    "run_policy_replay",
     "run_preflight_checks",
     "score_and_rank_options",
     "set_active_decision_engine",

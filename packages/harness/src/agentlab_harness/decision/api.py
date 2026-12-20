@@ -20,6 +20,12 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from agentlab_harness.decision.calibration import (
+    DEFAULT_MIN_OUTCOME_SAMPLES,
+    build_calibrated_draft_model,
+    generate_calibration_proposals,
+    run_policy_replay,
+)
 from agentlab_harness.decision.constraints import ConstraintSyntaxError, validate_expression_ast
 from agentlab_harness.decision.engine import get_active_decision_engine
 from agentlab_harness.decision.experimental import is_experimental_enabled
@@ -47,7 +53,14 @@ from agentlab_harness.decision.model import (
 )
 from agentlab_harness.decision.models.builtin import get_builtin_model, list_builtin_models
 from agentlab_harness.decision.ports import DecisionPorts
-from agentlab_harness.decision.schema import DecisionOutcomeRequest, DecisionRequest, utc_iso
+from agentlab_harness.decision.schema import (
+    DecisionExecutionRequest,
+    DecisionOutcomeRequest,
+    DecisionRequest,
+    DecisionRollbackRequest,
+    PolicyReplayRequest,
+    utc_iso,
+)
 from agentlab_harness.decision.semantics import infer_dimension, validate_formula_dimensions
 
 
@@ -195,6 +208,13 @@ class OutcomeBody(BaseModel):
     notes: str = ""
     actor: str = "operator"
     drift_threshold: float = 0.10
+
+
+class AcceptCalibrationBody(BaseModel):
+    proposal_id: str | None = None
+    policy_overrides: dict[str, Any] = Field(default_factory=dict)
+    assumptions_override: dict[str, Any] = Field(default_factory=dict)
+    note: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -726,7 +746,165 @@ def build_router(
             raise HTTPException(status_code=404, detail=f"未找到受管决策模型 `{model_id}`")
         return {"deleted": True, "model_id": model_id}
 
-    # 4. 路径 B：受管决策评估、记录、审批提交与结果回填
+    async def _load_model_for_calibration(ports: DecisionPorts, model_id: str) -> DecisionModel:
+        raw = await ports.repository.get_model(model_id)
+        if raw is not None:
+            return DecisionModel.model_validate(raw)
+        builtin = get_builtin_model(model_id)
+        if builtin is not None:
+            return builtin
+        raise HTTPException(status_code=404, detail=f"未找到受管决策模型 `{model_id}`")
+
+    async def _list_records_for_model(ports: DecisionPorts, model_id: str, owner: str | None, is_restr: bool, limit: int = 200) -> list[dict[str, Any]]:
+        rows = await ports.repository.list_records(owner_key=owner if is_restr else None, limit=limit)
+        base_mid = model_id.split("@", 1)[0]
+        matched: list[dict[str, Any]] = []
+        for r in rows:
+            rm = str(r.get("model_id") or "").split("@", 1)[0]
+            rm2 = str(r.get("method_id") or "").split("@", 1)[0]
+            out_mid = str(((r.get("output") or {}).get("method_used") or {}).get("method_id") or "").split("@", 1)[0]
+            if base_mid in (rm, rm2, out_mid):
+                matched.append(r)
+        return matched
+
+    @router.get("/decision-models/{model_id}/performance")
+    async def api_decision_model_performance(
+        model_id: str,
+        limit: int = Query(default=200, ge=1, le=500),
+    ) -> dict[str, Any]:
+        ports = ports_factory()
+        owner, is_restr, _ = _owner_from_principal(ports.current_principal())
+        model = await _load_model_for_calibration(ports, model_id)
+        rows = await _list_records_for_model(ports, model.model_id, owner, is_restr, limit=limit)
+        stats = generate_calibration_proposals(rows, min_outcome_samples=DEFAULT_MIN_OUTCOME_SAMPLES)
+        return {
+            "model_id": model.model_id,
+            "version": model.version,
+            "title": model.title,
+            **stats,
+        }
+
+    @router.post("/decision-models/{model_id}/replay")
+    async def api_replay_decision_model(
+        model_id: str,
+        body: PolicyReplayRequest,
+        background: bool = Query(default=False),
+    ) -> Any:
+        ports = ports_factory()
+        owner, is_restr, _ = _owner_from_principal(ports.current_principal())
+        model = await _load_model_for_calibration(ports, model_id)
+        rows = await _list_records_for_model(ports, model.model_id, owner, is_restr, limit=body.limit)
+        eff_req = body.model_copy(update={"method_id": body.method_id or model.model_id})
+        eng = _get_engine(ports)
+
+        if not background:
+            rep = await run_policy_replay(
+                rows,
+                eff_req,
+                lambda req: eng.evaluate(req, persist=False, seal=False, ignore_active_policy=True),
+            )
+            return rep.model_dump(mode="json")
+
+        async def _replay_worker(ctx: Any) -> dict[str, Any]:
+            _report_job_progress(ctx, 10, f"正在历史快照上回放模型「{model.title}」（{len(rows)} 条）…")
+
+            def _on_prog(done: int, total: int, did: str) -> None:
+                pct = 10 + int(85 * done / max(1, total))
+                _report_job_progress(ctx, pct, f"已回放 {done}/{total} 条历史决策…")
+
+            rep = await run_policy_replay(
+                rows,
+                eff_req,
+                lambda req: eng.evaluate(req, persist=False, seal=False, ignore_active_policy=True),
+                on_progress=_on_prog,
+            )
+            _report_job_progress(ctx, 100, "历史策略回放已完成")
+            return rep.model_dump(mode="json")
+
+        job = await ports.jobs.submit(
+            "decision_policy_replay",
+            _replay_worker,
+            dedupe_key=f"decision_replay:{model.model_id}:{hashlib.sha256(json.dumps(eff_req.model_dump(mode='json'), sort_keys=True).encode()).hexdigest()[:12]}",
+            owner=owner or "local",
+            title=f"策略回放 · {model.title}",
+            meta={"model_id": model.model_id, "cases": len(rows)},
+        )
+        return JSONResponse(status_code=202, content=job)
+
+    @router.post("/decision-models/{model_id}/calibration/accept")
+    async def api_accept_calibration_proposal(
+        model_id: str,
+        body: AcceptCalibrationBody,
+    ) -> dict[str, Any]:
+        ports = ports_factory()
+        owner, is_restr, is_builder = _owner_from_principal(ports.current_principal())
+        if not is_builder:
+            raise HTTPException(status_code=403, detail="仅构建者或管理员可采纳校准建议并生成草稿版本")
+        model = await _load_model_for_calibration(ports, model_id)
+        policy_patch = dict(body.policy_overrides or {})
+        assump_patch = dict(body.assumptions_override or {})
+        note = body.note
+        if body.proposal_id and not policy_patch and not assump_patch:
+            rows = await _list_records_for_model(ports, model.model_id, owner, is_restr, limit=200)
+            cal = generate_calibration_proposals(rows, min_outcome_samples=DEFAULT_MIN_OUTCOME_SAMPLES)
+            matched = next((p for p in cal.get("proposals") or [] if p.get("proposal_id") == body.proposal_id), None)
+            if matched is None:
+                raise HTTPException(status_code=404, detail=f"未找到校准建议 `{body.proposal_id}`（或当前样本不足）")
+            sc = matched.get("suggested_change") or {}
+            policy_patch = dict(sc.get("policy_overrides") or {})
+            assump_patch = dict(sc.get("assumptions_override") or {})
+            note = note or str(matched.get("title") or "")
+        draft = build_calibrated_draft_model(
+            model,
+            policy_overrides=policy_patch,
+            assumptions_override=assump_patch,
+            note=note,
+            actor=owner,
+        )
+        _validate_model_formulas(draft)
+        saved = await ports.repository.save_model(draft.model_dump(mode="json"))
+        return {
+            "model": saved,
+            "summary": f"已生成校准草稿版本 v{draft.version}，发布前需通过黄金样例校验与策略回放。",
+        }
+
+    async def _maybe_schedule_l3_auto_execute(ports: DecisionPorts, engine: GovernedDecisionEngine, out: Any, *, owner: str | None, shadow: bool) -> str | None:
+        if (
+            shadow
+            or out.status != "RECOMMENDED"
+            or out.autonomy_level != "L3"
+            or out.hitl_required
+            or not out.l3_guardrail_results
+            or not all(bool(g.get("passed")) for g in out.l3_guardrail_results)
+        ):
+            return None
+        exec_env = getattr(out, "execution_environment", "ledger_only") or "ledger_only"
+
+        async def _l3_exec_worker(ctx: Any) -> dict[str, Any]:
+            _report_job_progress(ctx, 25, f"L3 护栏已全部满足，正在执行方案 {out.recommended_option_id}…")
+            exec_res = await engine.execute(
+                out.decision_id,
+                DecisionExecutionRequest(
+                    option_id=out.recommended_option_id,
+                    actor=owner or "l3_guardrail",
+                    approved=False,
+                    environment=exec_env,  # type: ignore[arg-type]
+                ),
+            )
+            _report_job_progress(ctx, 100, "L3 护栏内自动执行已完成")
+            return exec_res.model_dump(mode="json")
+
+        job = await ports.jobs.submit(
+            "decision_execute",
+            _l3_exec_worker,
+            dedupe_key=f"decision_exec:{out.decision_id}",
+            owner=owner or "local",
+            title=f"L3 自动执行 · {out.decision_id}",
+            meta={"decision_id": out.decision_id, "autonomy_level": "L3"},
+        )
+        return str(job.get("job_id") or "") or None
+
+    # 4. 路径 B：受管决策评估、记录、审批提交、执行写回与结果回填
     @router.post("/decisions")
     async def api_evaluate_decision(
         body: DecisionRequest,
@@ -737,6 +915,7 @@ def build_router(
         engine = _get_engine(ports)
         if not background:
             out = await engine.evaluate(body, owner=owner)
+            await _maybe_schedule_l3_auto_execute(ports, engine, out, owner=owner, shadow=body.shadow)
             return out.model_dump(mode="json")
 
         dedupe_raw = json.dumps(body.model_dump(mode="json"), sort_keys=True, ensure_ascii=False, default=str)
@@ -755,6 +934,7 @@ def build_router(
                 max_mc_trials=MAX_GOVERNED_BG_MC_TRIALS,
                 on_sim_progress=_sim_progress,
             )
+            await _maybe_schedule_l3_auto_execute(ports, engine, out, owner=owner, shadow=body.shadow)
             dumped = out.model_dump(mode="json")
             _report_job_progress(ctx, 100, "受管决策评估已完成")
             return dumped
@@ -843,15 +1023,67 @@ def build_router(
         )
         return {"decision": updated, "drift_report": drift.model_dump(mode="json")}
 
+    @router.post("/decisions/{decision_id}/execute")
+    async def api_execute_decision(
+        decision_id: str,
+        body: DecisionExecutionRequest,
+        background: bool = Query(default=False),
+    ) -> Any:
+        ports = ports_factory()
+        owner, is_restr, _ = _owner_from_principal(ports.current_principal())
+        rec = await ports.repository.get_record(decision_id)
+        if rec is None:
+            raise HTTPException(status_code=404, detail=f"未找到决策记录 `{decision_id}`")
+        if is_restr and rec.get("owner_key") not in (None, "", owner) and rec.get("owner") not in (None, "", owner):
+            raise HTTPException(status_code=403, detail="无权执行该决策记录")
+        eff_body = body.model_copy(update={"actor": owner or body.actor})
+        engine = _get_engine(ports)
+        if not background:
+            try:
+                res = await engine.execute(decision_id, eff_body)
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            return res.model_dump(mode="json")
+
+        async def _exec_worker(ctx: Any) -> dict[str, Any]:
+            _report_job_progress(ctx, 20, f"正在执行决策 {decision_id} 的 Stage 6 写回门禁与落账…")
+            res = await engine.execute(decision_id, eff_body)
+            _report_job_progress(ctx, 100, "决策执行写回已完成")
+            return res.model_dump(mode="json")
+
+        job = await ports.jobs.submit(
+            "decision_execute",
+            _exec_worker,
+            dedupe_key=f"decision_exec:{decision_id}",
+            owner=owner or "local",
+            title=f"决策执行写回 · {decision_id}",
+            meta={"decision_id": decision_id},
+        )
+        return JSONResponse(status_code=202, content=job)
+
+    @router.post("/decisions/{decision_id}/rollback")
+    async def api_rollback_decision(decision_id: str, body: DecisionRollbackRequest) -> dict[str, Any]:
+        ports = ports_factory()
+        owner, _, is_builder = _owner_from_principal(ports.current_principal())
+        if not is_builder:
+            raise HTTPException(status_code=403, detail="仅构建者或管理员可触发决策补偿回滚")
+        rec = await ports.repository.get_record(decision_id)
+        if rec is None:
+            raise HTTPException(status_code=404, detail=f"未找到决策记录 `{decision_id}`")
+        eff_body = body.model_copy(update={"actor": owner or body.actor})
+        engine = _get_engine(ports)
+        try:
+            res = await engine.rollback(decision_id, eff_body)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return res.model_dump(mode="json")
+
     # 5. Experimental 扩展路由（仅在 experimental=True 或环境变量开启时挂载）
     if _is_exp():
-        from agentlab_harness.decision.experimental.replay import generate_calibration_proposals, run_policy_replay
-        from agentlab_harness.decision.schema import (
-            DecisionExecutionRequest,
-            DecisionRollbackRequest,
-            PolicyReplayRequest,
-        )
-
         @router.get("/decisions/experimental/reservations")
         async def api_exp_reservations() -> dict[str, Any]:
             ports = ports_factory()
