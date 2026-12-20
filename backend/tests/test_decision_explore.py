@@ -793,4 +793,33 @@ async def test_unit_normalization_and_boundary_rank_flip_copy(tmp_path: Path) ->
     assert "正处在临界点附近" in rf.summary
 
 
+@pytest.mark.asyncio
+async def test_worksheet_accepts_more_than_12_assumption_parameters(tmp_path: Path) -> None:
+    """回归覆盖：模型生成超过 12 个假设参数时，不得在 [:12] 截断导致公式引用第 13+ 个参数报缺变量。"""
+    params_15 = [
+        {"key": f"p_{i}", "label": f"参数{i}", "unit": "元", "value": float(100 + i), "range": [50.0, 300.0]}
+        for i in range(1, 16)
+    ]
+
+    async def rich_llm(_sys: str, _user: str) -> dict[str, Any]:
+        return {
+            "action_title": "多参数成本对比推演",
+            "objectives": [{"key": "total_cost_cny", "label": "总成本", "unit": "元", "direction": "minimize", "weight": 1.0}],
+            "assumption_parameters": params_15,
+            "options": [
+                {"option_id": "OPT-1", "summary": "方案一", "is_baseline": False, "levers": {"mult": 0.9}},
+                {"option_id": "OPT-2", "summary": "维持现状", "is_baseline": True, "levers": {"mult": 1.0}},
+            ],
+            "formulas": {"total_cost_cny": "(p_1 + p_13 + p_14 + p_15) * mult"},
+            "ui_metrics": [{"key": "total_cost_cny", "label": "总成本", "unit": "元", "format": "currency_cny", "direction": "minimize"}],
+        }
+
+    ports = build_local_ports(storage_dir=tmp_path, llm=CallableLLMPort(rich_llm, model_id="rich-llm"))
+    ws = await create_worksheet("多参数成本方案对比", ports=ports, use_llm=True)
+    assert ws.build_status == "ready"
+    assert len(ws.parameters) == 15
+    ev = evaluate_worksheet(ws)
+    assert ev.best_option_id == "OPT-1"
+
+
 

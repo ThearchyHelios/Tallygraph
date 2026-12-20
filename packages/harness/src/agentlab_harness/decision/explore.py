@@ -72,9 +72,9 @@ _WORKSHEET_SYSTEM_PROMPT = (
     "3. **尊重历史数据，勿妄断瓶颈**：若上下文样本行或极值显示历史上已有更高的实际产出/客流记录，不得把未满载的当前基线假定为供给瓶颈。\n"
     "4. **量纲与百分比铁律**：严禁跨量纲加减或比较（例如严禁把天数/小时与比例、把件数与元直接相加减）；"
     "所有 `format='percent'` 的指标公式**一律输出小数比率**（例如 0.15 表示 15%，严禁在公式末尾乘 100）。\n"
-    "5. **统一使用中文单位**：所有 `assumption_parameters`、`lever_meta`、`objectives` 与 `ui_metrics` 的 `unit` 字段"
+    "5. **统一使用中文单位与精炼参数**：所有 `assumption_parameters`、`lever_meta`、`objectives` 与 `ui_metrics` 的 `unit` 字段"
     "必须使用规范中文单位（如 `元`、`天`、`小时`、`分钟`、`件`、`套`、`单`、`人`、`人次`、`比例`、`%`、`元/小时`、`元/件`、`件/小时`），"
-    "严禁输出 `days`、`hours`、`minutes`、`pcs`、`units`、`ratio`、`cny`、`rmb` 等英文单位。\n"
+    "严禁输出 `days`、`hours`、`minutes`、`pcs`、`units`、`ratio`、`cny`、`rmb` 等英文单位；`assumption_parameters` 建议聚焦在 6~14 个最关键假设参数。\n"
     "6. **方案与杠杆透明**：`options` 给出 2~4 个具体可行方案，最后一个必须 `is_baseline=true`（维持现状，且须能算出所有公式指标）；"
     "在 `lever_meta` 中标明每个杠杆的中文名称和中文单位，在每个方案中分别给出 `pros`（优势）和 `cons`（代价/风险）。\n"
     "7. **AST 语法安全**：`formulas` 只用扁平变量名（实测参数、假设参数、方案 levers 或前序公式键），仅用 `+ - * /` 和 `min max abs round clip`，严禁点号属性访问。\n"
@@ -631,7 +631,7 @@ def _validate_worksheet_draft(
     params_by_key: dict[str, Parameter] = {p.key: p for p in measured_params}
     raw_assumps = parsed.get("assumption_parameters") or parsed.get("parameters") or []
     if isinstance(raw_assumps, list):
-        for item in raw_assumps[:12]:
+        for item in raw_assumps[:30]:
             if not isinstance(item, Mapping):
                 continue
             key = re.sub(r"[^a-zA-Z0-9_]", "_", str(item.get("key") or "").strip()).strip("_")
@@ -676,7 +676,7 @@ def _validate_worksheet_draft(
 
     # 2. 解析方案并强制包含基线方案
     options: list[OptionDef] = []
-    for idx, item in enumerate(raw_opts[:4], start=1):
+    for idx, item in enumerate(raw_opts[:6], start=1):
         if not isinstance(item, Mapping):
             continue
         oid = str(item.get("option_id") or f"OPT-{idx}").strip()
@@ -745,7 +745,7 @@ def _validate_worksheet_draft(
     # 4. 解析 ui_metrics，并对百分比公式自动去除末尾 `* 100` 避免前端重复乘 100
     ui_metrics: list[UiMetricSpec] = []
     if isinstance(parsed.get("ui_metrics"), list):
-        for item in parsed["ui_metrics"][:6]:
+        for item in parsed["ui_metrics"][:10]:
             if not isinstance(item, Mapping) or str(item.get("key") or "") not in formulas:
                 continue
             fmt = str(item.get("format") or "number")
@@ -785,7 +785,7 @@ def _validate_worksheet_draft(
     # 5. 解析硬约束并做 AST 校验
     hard_constraints: list[str] = []
     if isinstance(parsed.get("hard_constraints"), list):
-        for raw_c in parsed["hard_constraints"][:8]:
+        for raw_c in parsed["hard_constraints"][:12]:
             c_str = str(raw_c or "").strip()
             if not c_str:
                 continue
@@ -810,7 +810,7 @@ def _validate_worksheet_draft(
     objectives: list[WorksheetObjective] = []
     raw_objs = parsed.get("objectives")
     if isinstance(raw_objs, list):
-        for item in raw_objs[:4]:
+        for item in raw_objs[:6]:
             if not isinstance(item, Mapping):
                 continue
             ok_key = str(item.get("key") or item.get("name") or "").strip()
@@ -1360,7 +1360,7 @@ async def create_worksheet(
                         "请对照 `variable_dimensions` 中的各变量物理量纲，仅修正出错的公式、约束或单位"
                         "（确保中文单位、禁止跨量纲加减或比较、禁止百分比公式末尾乘 100），"
                         "重新输出完整合法的单个 JSON 对象（不要改变用户的业务意图、候选方案和硬约束）：\n"
-                        + json.dumps(repair_payload, ensure_ascii=False)[:7500]
+                        + json.dumps(repair_payload, ensure_ascii=False)[:16000]
                     )
                     parsed_retry: dict[str, Any] | None = None
                     model_id_retry: str | None = None
