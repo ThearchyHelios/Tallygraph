@@ -15,7 +15,7 @@ from agentlab_harness.decision.schema import AutonomyLevel, CausalGrade, Decisio
 from agentlab_harness.decision.semantics import DimensionKind, infer_dimension
 
 RankingMode = Literal["weighted", "lexicographic"]
-ProblemShape = Literal["compare_options", "combinatorial", "diagnostic", "realtime_control"]
+ProblemShape = Literal["compare_options", "combinatorial", "diagnostic", "forecast", "realtime_control"]
 ApprovalPolicyKind = Literal["any", "all"]
 ExecutionEnvironmentKind = Literal["ledger_only", "simulated", "live"]
 DistributionSourceKind = Literal["history", "forecast", "ai_assumption", "user_defined"]

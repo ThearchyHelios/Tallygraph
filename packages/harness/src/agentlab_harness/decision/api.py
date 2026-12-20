@@ -57,6 +57,18 @@ from agentlab_harness.decision.model import (
     WorksheetObjective,
 )
 from agentlab_harness.decision.models.builtin import get_builtin_model, list_builtin_models
+from agentlab_harness.decision.optimize import (
+    OptimizationDraft,
+    draft_and_solve_optimization,
+    optimization_draft_to_model,
+    solve_optimization_draft,
+)
+from agentlab_harness.decision.pilot import (
+    PilotCompleteRequest,
+    PilotDesignRequest,
+    apply_pilot_completion,
+    design_pilot_experiment,
+)
 from agentlab_harness.decision.ports import DecisionPorts
 from agentlab_harness.decision.schema import (
     DecisionExecutionRequest,
@@ -165,6 +177,18 @@ class TableSampleBody(BaseModel):
 class HarvestOutcomesBody(BaseModel):
     now: str | None = None
     limit: int = Field(default=100, ge=1, le=500)
+
+
+class OptimizeProblemBody(BaseModel):
+    problem: str = ""
+    turn_id: str | None = None
+    use_llm: bool = True
+    draft: OptimizationDraft | None = None
+
+
+class PromoteOptimizationBody(BaseModel):
+    draft: OptimizationDraft
+    model_id: str | None = None
 
 
 class CreateWorksheetBody(BaseModel):
@@ -346,6 +370,62 @@ def build_router(
             owner_key=owner if is_restr else None,
             safe_metric_only=is_restr,
         )
+
+    @router.post("/decisions/optimize")
+    async def api_decision_optimize(body: OptimizeProblemBody) -> dict[str, Any]:
+        """通用 LP/MILP 约束优化起草与确定性求解（Wave F1，默认 L1 仅供参考）。"""
+        ports = ports_factory()
+        if body.draft is not None:
+            try:
+                sol = solve_optimization_draft(body.draft)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            return {
+                "draft": body.draft.model_dump(mode="json"),
+                "solution": sol.model_dump(mode="json"),
+                "generated_at": utc_iso(),
+            }
+        try:
+            return await draft_and_solve_optimization(
+                body.problem,
+                turn_id=body.turn_id,
+                ports=ports,
+                use_llm=body.use_llm,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.post("/decisions/optimize/solve")
+    async def api_decision_optimize_solve(draft: OptimizationDraft) -> dict[str, Any]:
+        """对用户核对修改后的 LP/MILP 模型执行确定性重算与影子价格求解（Wave F1）。"""
+        try:
+            sol = solve_optimization_draft(draft)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {
+            "draft": draft.model_dump(mode="json"),
+            "solution": sol.model_dump(mode="json"),
+            "generated_at": utc_iso(),
+        }
+
+    @router.post("/decisions/optimize/promote")
+    async def api_decision_optimize_promote(body: PromoteOptimizationBody) -> dict[str, Any]:
+        """将业务确认后的通用优化草稿保存为受管模型草稿（Wave F1）。"""
+        ports = ports_factory()
+        owner, _, is_builder = _owner_from_principal(ports.current_principal())
+        if not is_builder:
+            raise HTTPException(status_code=403, detail="仅构建者或管理员可将优化草稿保存为受管模型")
+        confirmed_draft = body.draft.model_copy(update={"confirmed": True})
+        try:
+            sol = solve_optimization_draft(confirmed_draft)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if sol.status != "OPTIMAL":
+            raise HTTPException(status_code=422, detail="当前优化模型未求得可行最优解，无法保存为受管模型")
+        model = optimization_draft_to_model(confirmed_draft, sol, model_id=body.model_id, actor=owner)
+        _validate_model_formulas(model)
+        saved = await ports.repository.save_model(model.model_dump(mode="json"))
+        return {"model": saved, "solution": sol.model_dump(mode="json")}
 
     @router.get("/decisions/summary")
     async def api_decision_summary() -> dict[str, Any]:
@@ -884,6 +964,52 @@ def build_router(
         ws = ws.model_copy(update={"promoted_model_id": model.model_id, "updated_at": utc_iso()})
         await ports.repository.save_worksheet(ws.model_dump(mode="json"))
         return {"model": saved_model, "worksheet": ws.model_dump(mode="json")}
+
+    @router.post("/decisions/worksheets/{worksheet_id}/pilot-design")
+    async def api_worksheet_pilot_design(worksheet_id: str, body: PilotDesignRequest) -> dict[str, Any]:
+        """针对未验证因果或相关性假设，用标准统计检验公式确定性计算试点样本量与周期（Wave F3）。"""
+        ports = ports_factory()
+        owner, is_restr, _ = _owner_from_principal(ports.current_principal())
+        raw = await ports.repository.get_worksheet(worksheet_id)
+        if raw is None:
+            raise HTTPException(status_code=404, detail=f"未找到假设推演工作表 `{worksheet_id}`")
+        if is_restr and raw.get("owner_key") not in (None, "", owner):
+            raise HTTPException(status_code=403, detail="无权访问该工作表")
+        ws = Worksheet.model_validate(raw)
+        matched_param = next((p for p in ws.parameters if p.key == body.param_key), None)
+        eff_req = body.model_copy(
+            update={"param_label": body.param_label or (matched_param.label if matched_param else body.param_key)}
+        )
+        try:
+            plan = design_pilot_experiment(eff_req)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return plan.model_dump(mode="json")
+
+    @router.post("/decisions/worksheets/{worksheet_id}/pilot-complete")
+    async def api_worksheet_pilot_complete(worksheet_id: str, body: PilotCompleteRequest) -> dict[str, Any]:
+        """回填小范围试点实测结果并将对应参数证据等级升级为受控实验证据（Wave F3）。"""
+        ports = ports_factory()
+        owner, is_restr, _ = _owner_from_principal(ports.current_principal())
+        raw = await ports.repository.get_worksheet(worksheet_id)
+        if raw is None:
+            raise HTTPException(status_code=404, detail=f"未找到假设推演工作表 `{worksheet_id}`")
+        if is_restr and raw.get("owner_key") not in (None, "", owner):
+            raise HTTPException(status_code=403, detail="无权修改该工作表")
+        ws = Worksheet.model_validate(raw)
+        try:
+            updated_ws, upgraded_param = apply_pilot_completion(ws, body)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        await ports.repository.save_worksheet(updated_ws.model_dump(mode="json"))
+        evaluation = evaluate_worksheet(updated_ws)
+        return {
+            "worksheet": updated_ws.model_dump(mode="json"),
+            "evaluation": evaluation.model_dump(mode="json"),
+            "upgraded_param": upgraded_param,
+        }
 
     # 3. 受管决策模型库（统一 DecisionModel）
     @router.get("/decision-models")

@@ -189,6 +189,7 @@ export interface TurnAttributionContextOut {
   run_id: string | null
   has_queries: boolean
   query_count: number
+  has_forecast?: boolean
   candidate_metric: { key: string; name: string } | null
   available_metrics?: Array<{ key: string; name: string }>
   anomaly_hint: TurnAnomalyHint | null

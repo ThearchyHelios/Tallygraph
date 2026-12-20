@@ -1,9 +1,9 @@
 /**
  * 统一入口分流提示卡片集合（供 DecisionsHome 使用）：
- * 覆盖组合优化无求解器、L4 实时闭环控制、原因诊断归因与纯查数/汇总四类分流。
+ * 覆盖组合优化（通用 LP/MILP 建模 + 降级）、L4 实时闭环控制、原因诊断归因、未来预测与纯查数/汇总五类分流。
  */
 import { Link } from 'react-router-dom'
-import { ArrowRight, X } from 'lucide-react'
+import { ArrowRight, Sliders, X } from 'lucide-react'
 import type { IntakeResult } from '../../api/decisions'
 
 export function IntakeNotices({
@@ -15,6 +15,7 @@ export function IntakeNotices({
   onClose,
   onPickSuggestion,
   onOpenWorksheet,
+  onOpenOptimize,
 }: {
   intakeResult: IntakeResult | null
   problemInput: string
@@ -24,6 +25,7 @@ export function IntakeNotices({
   onClose: () => void
   onPickSuggestion: (suggestion: string) => void
   onOpenWorksheet: (problem: string, turnId?: string | null, replace?: boolean, degraded?: boolean) => void
+  onOpenOptimize?: (problem: string, turnId?: string | null) => void
 }) {
   if (!intakeResult) return null
 
@@ -57,9 +59,20 @@ export function IntakeNotices({
           </button>
         </div>
         <div className="flex flex-wrap items-center gap-2 pt-1 text-2xs">
+          {onOpenOptimize && (
+            <button
+              type="button"
+              className="btn btn-xs btn-primary"
+              disabled={intakeBusy}
+              onClick={() => onOpenOptimize(effectiveProblem, activeTurnId)}
+              data-open-generic-optimize=""
+            >
+              <Sliders size={11} aria-hidden /> 使用通用优化建模求解（排班 / 配比 / 分配）
+            </button>
+          )}
           <button
             type="button"
-            className="btn btn-xs btn-primary"
+            className="btn btn-xs bg-panel"
             disabled={intakeBusy}
             onClick={() => onOpenWorksheet(effectiveProblem, activeTurnId, false, true)}
             data-downgrade-combinatorial=""
@@ -67,14 +80,10 @@ export function IntakeNotices({
             降级为少量方案对比工作表 <ArrowRight size={11} aria-hidden />
           </button>
           {isBuilder ? (
-            <Link to="/decisions/models" className="btn btn-xs bg-panel">
-              前往模型库查看或补充求解器
+            <Link to="/decisions/models" className="btn btn-xs btn-ghost">
+              前往模型库管理专用求解器
             </Link>
-          ) : (
-            <span className="text-dim">
-              如需全局最优求解，请联系构建者在「受管模型库」中注册对应求解器。
-            </span>
-          )}
+          ) : null}
         </div>
       </div>
     )
@@ -183,6 +192,73 @@ export function IntakeNotices({
             data-force-worksheet=""
           >
             仍按方案对比建立工作表
+          </button>
+        </div>
+      </div>
+    )
+  }
+
+  if (intakeResult.problem_shape === 'forecast') {
+    return (
+      <div
+        className="space-y-2.5 rounded-md border p-3 text-xs"
+        style={{
+          borderColor: 'color-mix(in srgb, var(--accent) 45%, var(--border))',
+          background: 'var(--st-running-soft)',
+        }}
+        data-forecast-notice=""
+      >
+        <div className="flex items-start justify-between gap-2">
+          <div className="space-y-1">
+            <div className="font-semibold text-fg">这属于未来数值预测，建议先在「问数据」生成区间预测</div>
+            <div className="leading-relaxed text-dim">{intakeResult.reason}</div>
+          </div>
+          <button
+            type="button"
+            className="btn btn-xs btn-ghost"
+            aria-label="关闭提示"
+            onClick={onClose}
+          >
+            <X size={12} />
+          </button>
+        </div>
+
+        {intakeResult.rephrase_suggestions.length > 0 && (
+          <div className="space-y-1.5">
+            <div className="text-2xs font-medium text-dim">或直接点击下方行动决策议题进入方案权衡：</div>
+            <div className="flex flex-wrap gap-1.5">
+              {intakeResult.rephrase_suggestions.map((sug, idx) => (
+                <button
+                  key={idx}
+                  type="button"
+                  className="btn btn-xs bg-panel text-left"
+                  disabled={intakeBusy}
+                  onClick={() => onPickSuggestion(sug)}
+                  data-rephrase-suggestion={idx}
+                >
+                  {sug} <ArrowRight size={11} aria-hidden />
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center gap-2 pt-1 text-2xs">
+          <Link
+            to={`/chat?q=${encodeURIComponent(effectiveProblem)}`}
+            className="btn btn-xs btn-primary"
+            data-goto-forecast-chat=""
+          >
+            前往「问数据」运行区间预测 <ArrowRight size={11} aria-hidden />
+          </Link>
+          <button
+            type="button"
+            className="text-dim underline underline-offset-2 hover:text-fg"
+            disabled={intakeBusy}
+            onClick={() => onOpenWorksheet(effectiveProblem, activeTurnId)}
+            data-force-worksheet=""
+          >
+            仍按当前问题建立假设推演工作表
           </button>
         </div>
       </div>

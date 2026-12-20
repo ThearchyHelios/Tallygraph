@@ -338,13 +338,23 @@ async def inspect_turn_attribution_context(
     except Exception:  # noqa: BLE001
         pass
 
-    suggest_decision = bool(is_decision_intent(str(getattr(turn, "question", "") or "")))
+    q_text = str(getattr(turn, "question", "") or "")
+    a_text = str(getattr(turn, "answer", "") or "")
+    suggest_decision = bool(is_decision_intent(q_text))
+    has_forecast = bool(
+        any(kw in q_text for kw in ("预测", "预计", "趋势", "展望", "下个月", "下季度", "未来"))
+        and (
+            len(ev_cat) > 0
+            or any(kw in a_text for kw in ("预测", "P10", "P50", "P90", "置信区间", "预测区间", "预测值"))
+        )
+    )
 
     return {
         "turn_id": turn.id,
         "run_id": run_id,
         "has_queries": len(ev_cat) > 0,
         "query_count": len(ev_cat),
+        "has_forecast": has_forecast,
         "candidate_metric": (
             {"key": matched_metric.key, "name": matched_metric.name}
             if matched_metric is not None

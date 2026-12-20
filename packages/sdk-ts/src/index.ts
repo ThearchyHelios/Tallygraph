@@ -10,7 +10,7 @@ export type HarnessMode = 'explore' | 'governed' | 'architect'
 export type IssuanceTier = 'formal' | 'degraded' | 'withheld'
 export type PermissionDecision = 'once' | 'always' | 'reject'
 export type IntakeIntent = 'not_decision' | 'open_goal' | 'tradeoff'
-export type ProblemShape = 'compare_options' | 'combinatorial' | 'diagnostic' | 'realtime_control'
+export type ProblemShape = 'compare_options' | 'combinatorial' | 'diagnostic' | 'forecast' | 'realtime_control'
 export type RankingMode = 'weighted' | 'lexicographic'
 export type DecisionStatus = 'RECOMMENDED' | 'NEEDS_INPUT' | 'REFUSED'
 export type AutonomyLevel = 'L1' | 'L2' | 'L3' | 'L4'
@@ -239,6 +239,120 @@ export interface DecisionTableSample {
   sampled_rows: number
   columns: string[]
   rows: Array<Record<string, unknown>>
+}
+
+export interface OptVariable {
+  key: string
+  label: string
+  unit?: string
+  dimension?: string
+  low: number
+  high?: number | null
+  is_integer?: boolean
+  description?: string
+}
+
+export interface OptTerm {
+  var: string
+  coeff: number
+}
+
+export interface OptObjective {
+  label: string
+  unit?: string
+  direction: 'maximize' | 'minimize'
+  terms: OptTerm[]
+  constant?: number
+}
+
+export interface OptConstraint {
+  key: string
+  label: string
+  unit?: string
+  sense: '<=' | '>=' | '=='
+  rhs: number
+  terms: OptTerm[]
+}
+
+export interface OptimizationDraft {
+  problem: string
+  title: string
+  variables: OptVariable[]
+  objective: OptObjective
+  constraints: OptConstraint[]
+  assumptions?: string[]
+  generated_by?: 'llm' | 'user' | 'deterministic'
+  confirmed?: boolean
+}
+
+export interface ShadowPriceItem {
+  constraint_key: string
+  constraint_label: string
+  unit?: string
+  sense: '<=' | '>=' | '=='
+  rhs: number
+  lhs_value: number
+  slack: number
+  binding: boolean
+  shadow_price: number
+  marginal_improvement: number
+  is_lp_relaxation?: boolean
+  interpretation: string
+}
+
+export interface OptimizationSolution {
+  status: 'OPTIMAL' | 'INFEASIBLE' | 'UNBOUNDED' | 'ERROR'
+  engine: string
+  objective_value?: number | null
+  objective_label: string
+  objective_unit?: string
+  direction: 'maximize' | 'minimize'
+  values: Record<string, number>
+  variable_results: Array<{
+    key: string
+    label: string
+    unit?: string
+    value: number
+    low: number
+    high?: number | null
+    is_integer?: boolean
+  }>
+  shadow_prices: ShadowPriceItem[]
+  has_integers?: boolean
+  optimality_gap_pct?: number | null
+  elapsed_ms?: number
+  autonomy_level?: 'L1'
+  disclaimer: string
+  summary: string
+}
+
+export interface OptimizationPayload {
+  draft: OptimizationDraft
+  solution: OptimizationSolution
+  generated_at?: string
+}
+
+export interface PilotDesignResult {
+  param_key: string
+  param_label: string
+  metric_kind: 'proportion' | 'mean'
+  baseline_value: number
+  target_value: number
+  mde: number
+  alpha: number
+  power: number
+  z_alpha: number
+  z_power: number
+  sample_size_per_arm: number
+  treatment_sample_size: number
+  control_sample_size: number
+  total_sample_size: number
+  daily_traffic: number
+  estimated_days: number
+  recommended_split: string
+  success_criterion: string
+  stop_rules: string[]
+  formula_note: string
 }
 
 export interface DecisionContextResponse {
@@ -1738,6 +1852,21 @@ export function createHarnessClient(options: HarnessClientOptions = {}) {
           method: 'POST',
           body: JSON.stringify(body),
         }),
+      optimize: (body: { problem?: string; turn_id?: string | null; use_llm?: boolean; draft?: OptimizationDraft }) =>
+        requestJson<OptimizationPayload>('/api/decisions/optimize', {
+          method: 'POST',
+          body: JSON.stringify(body),
+        }),
+      solveOptimization: (draft: OptimizationDraft) =>
+        requestJson<OptimizationPayload>('/api/decisions/optimize/solve', {
+          method: 'POST',
+          body: JSON.stringify(draft),
+        }),
+      promoteOptimization: (body: { draft: OptimizationDraft; model_id?: string }) =>
+        requestJson<{ model: DecisionModel; solution: OptimizationSolution }>('/api/decisions/optimize/promote', {
+          method: 'POST',
+          body: JSON.stringify(body),
+        }),
       worksheets: {
         create: (
           body: {
@@ -1840,6 +1969,46 @@ export function createHarnessClient(options: HarnessClientOptions = {}) {
         ) =>
           requestJson<{ model: DecisionModel; worksheet: Worksheet }>(
             `/api/decisions/worksheets/${encodeURIComponent(worksheetId)}/promote`,
+            {
+              method: 'POST',
+              body: JSON.stringify(body),
+            },
+          ),
+        pilotDesign: (
+          worksheetId: string,
+          body: {
+            param_key: string
+            param_label?: string
+            metric_kind: 'proportion' | 'mean'
+            baseline_value: number
+            mde: number
+            std_dev?: number
+            daily_traffic?: number
+            alpha?: number
+            power?: number
+            treatment_share?: number
+          },
+        ) =>
+          requestJson<PilotDesignResult>(
+            `/api/decisions/worksheets/${encodeURIComponent(worksheetId)}/pilot-design`,
+            {
+              method: 'POST',
+              body: JSON.stringify(body),
+            },
+          ),
+        pilotComplete: (
+          worksheetId: string,
+          body: {
+            param_key: string
+            observed_value: number
+            sample_size: number
+            p_value?: number
+            passed?: boolean
+            notes?: string
+          },
+        ) =>
+          requestJson<WorksheetPayload & { upgraded_param: WorksheetParameter }>(
+            `/api/decisions/worksheets/${encodeURIComponent(worksheetId)}/pilot-complete`,
             {
               method: 'POST',
               body: JSON.stringify(body),
