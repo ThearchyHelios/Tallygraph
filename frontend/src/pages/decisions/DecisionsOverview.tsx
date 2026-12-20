@@ -163,7 +163,7 @@ export function DecisionsOverview() {
                   >
                     {summary.drifted_count}
                   </div>
-                  <div className="mt-1 text-2xs text-faint">Stage 7 偏差超阈值记录</div>
+                  <div className="mt-1 text-2xs text-faint">事后复盘偏差超阈值记录</div>
                 </div>
 
                 <div className="rounded-lg border bg-panel p-3.5" data-kpi-card="assumptions">

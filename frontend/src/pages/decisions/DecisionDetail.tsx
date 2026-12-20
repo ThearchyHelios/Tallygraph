@@ -31,6 +31,7 @@ import type {
   OverrideReasonCode,
 } from '../../api/decisions'
 import { PageHeader, Spinner, toast } from '../../components/ui'
+import { DecisionConclusionCard } from '../../decision/components/DecisionConclusionCard'
 import { DecisionExecutionCard } from '../../decision/components/DecisionExecutionCard'
 import { OptionCompareTable } from '../../decision/components/OptionCompareTable'
 import { ScheduleGanttView } from '../../decision/components/ScheduleGanttView'
@@ -41,6 +42,7 @@ import {
   DECISION_STATUS_META,
   OVERRIDE_REASONS,
   formatDecisionMetric,
+  formatOptionName,
   formatTtlCountdown,
   resolveMetricSpecs,
 } from '../../decision/components/format'
@@ -230,8 +232,8 @@ export function DecisionDetail() {
     <div className="flex h-full flex-col" data-decision-detail={record.decision_id}>
       <PageHeader
         icon={<Scale size={14} />}
-        title={record.trigger_event || record.model_id || record.decision_id}
-        subtitle={`受管决策 ${record.decision_id} · ${output.method_used?.method_id || record.model_id || record.decision_domain}`}
+        title={record.trigger_event || record.model_id || '决策分析报告'}
+        subtitle={output.method_used?.method_id ? `依据模型：${output.method_used.method_id.split('@')[0]}` : '受管决策分析'}
         actions={
           <Link to="/decisions" className="btn btn-xs btn-ghost">
             <ArrowLeft size={12} aria-hidden /> 返回主页
@@ -241,7 +243,7 @@ export function DecisionDetail() {
 
       <div className="min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto max-w-5xl space-y-4 p-4">
-          {/* 顶部状态与治理摘要 */}
+          {/* 顶部状态摘要（哈希摘要收进下方审计详情） */}
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-panel px-3.5 py-2.5 text-2xs">
             <div className="flex flex-wrap items-center gap-1.5">
               <span
@@ -258,7 +260,7 @@ export function DecisionDetail() {
               >
                 {approvalMeta.label}
               </span>
-              <span className="chip">{autoMeta.badge} · {autoMeta.label}</span>
+              <span className="chip" title={`治理级别：${output.autonomy_level}`}>{autoMeta.label}</span>
               <span
                 className="inline-flex items-center gap-1 rounded px-2 py-0.5"
                 style={{
@@ -269,12 +271,10 @@ export function DecisionDetail() {
                 <Clock size={11} aria-hidden /> {ttl.text}
               </span>
             </div>
-            {output.manifest_hash && (
-              <span className="mono text-faint" title="SHA-256 防篡改摘要">
-                摘要 {output.manifest_hash.slice(0, 14)}…
-              </span>
-            )}
           </div>
+
+          {/* 顶部确定性结论卡 */}
+          <DecisionConclusionCard output={output} />
 
           {/* 示例数据水印横幅：使用未确认示例值时强制只读禁批 */}
           {isExampleData && (
@@ -421,21 +421,24 @@ export function DecisionDetail() {
               </div>
               {output.simulation_summary.win_probability_by_option && (
                 <div className="flex flex-wrap gap-2 text-2xs">
-                  {Object.entries(output.simulation_summary.win_probability_by_option).map(([oid, prob]) => (
-                    <span key={oid} className="rounded border bg-bg px-2 py-1 text-fg">
-                      <span className="mono font-semibold">{oid}</span> 胜出概率{' '}
-                      <strong className="tnum">{(Number(prob) * 100).toFixed(1)}%</strong>
-                    </span>
-                  ))}
+                  {Object.entries(output.simulation_summary.win_probability_by_option).map(([oid, prob]) => {
+                    const optObj = output.options.find((o) => o.option_id === oid)
+                    return (
+                      <span key={oid} className="rounded border bg-bg px-2 py-1 text-fg" title={`方案编号：${oid}`}>
+                        <span className="font-semibold">{formatOptionName(optObj, oid)}</span> 胜出概率{' '}
+                        <strong className="tnum">{(Number(prob) * 100).toFixed(1)}%</strong>
+                      </span>
+                    )
+                  })}
                 </div>
               )}
             </section>
           )}
 
-          {/* Stage 6 审批提交与待办收件箱联动（审批操作统一在待办收件箱完成） */}
+          {/* 审批与执行联动（审批操作统一在待办收件箱完成） */}
           <section className="rounded-lg border bg-panel p-4 space-y-3" data-decision-approval-section="">
             <div className="flex items-center justify-between gap-2">
-              <h2 className="text-xs font-semibold text-fg">分级授权与待办审批（Stage 6）</h2>
+              <h2 className="text-xs font-semibold text-fg">审批与执行</h2>
               <span className="text-2xs text-faint">{autoMeta.hint}</span>
             </div>
 
@@ -445,12 +448,15 @@ export function DecisionDetail() {
               </div>
             ) : output.autonomy_level === 'L1' ? (
               <div className="rounded-md border bg-bg p-2.5 text-2xs text-dim">
-                当前决策级别为 L1（只读决策支持），供管理层研判参考，不触发审批流。
+                当前决策级别为仅供参考，供管理层研判，不发起审批流。
               </div>
             ) : approvalStatus === 'not_submitted' && output.status === 'RECOMMENDED' ? (
               <div className="space-y-3">
                 <div className="text-xs text-dim">
-                  已选定拟提交方案：<span className="mono font-semibold text-fg">{selectedOption || '—'}</span>
+                  已选定拟提交方案：
+                  <span className="font-semibold text-fg" title={`方案编号：${selectedOption}`}>
+                    {formatOptionName(output.options.find((o) => o.option_id === selectedOption), selectedOption || '—')}
+                  </span>
                   （如需改选其他可行方案，请在上方对比表勾选）
                 </div>
 
@@ -460,7 +466,11 @@ export function DecisionDetail() {
                     style={{ background: 'var(--st-waiting-soft)' }}
                   >
                     <div className="font-medium" style={{ color: 'var(--st-waiting)' }}>
-                      您正在改选非系统推荐方案（{output.recommended_option_id} → {selectedOption}），必须登记改选原因：
+                      您正在改选非系统推荐方案（
+                      {formatOptionName(output.options.find((o) => o.option_id === output.recommended_option_id), output.recommended_option_id)}
+                      {' → '}
+                      {formatOptionName(output.options.find((o) => o.option_id === selectedOption), selectedOption)}
+                      ），必须登记改选原因：
                     </div>
                     <div className="grid gap-2 sm:grid-cols-2">
                       <select
@@ -516,7 +526,12 @@ export function DecisionDetail() {
               >
                 <div className="space-y-0.5">
                   <div className="font-semibold text-fg">
-                    已提交待办审批（拟采纳方案 {record.chosen_option_id || selectedOption}）
+                    已提交待办审批（拟采纳方案：
+                    {formatOptionName(
+                      output.options.find((o) => o.option_id === (record.chosen_option_id || selectedOption)),
+                      record.chosen_option_id || selectedOption,
+                    )}
+                    ）
                   </div>
                   <div className="text-2xs text-dim">
                     审批操作统一在主平台「待办收件箱」完成，签批通过后将自动回到本页开启结果回填。
@@ -537,7 +552,12 @@ export function DecisionDetail() {
               >
                 <div className="flex items-center gap-1.5 font-semibold" style={{ color: 'var(--st-done)' }}>
                   <CheckCircle2 size={14} aria-hidden />
-                  已由 {record.approval_resolved_by || '审批人'} 签批采纳方案 {record.chosen_option_id}
+                  已由 {record.approval_resolved_by || '审批人'} 签批采纳「
+                  {formatOptionName(
+                    output.options.find((o) => o.option_id === record.chosen_option_id),
+                    record.chosen_option_id,
+                  )}
+                  」
                 </div>
                 <div className="text-2xs text-dim">
                   签批时间：{formatDateTime(record.approval_resolved_at || record.updated_at)}
@@ -557,11 +577,11 @@ export function DecisionDetail() {
           {/* Stage 6 执行记录与逆序补偿回滚 */}
           <DecisionExecutionCard record={record} onReload={loadRecord} />
 
-          {/* Stage 7 事后结果回填与偏差校准 */}
+          {/* 事后复盘与偏差校准 */}
           {(approvalStatus === 'approved' || record.execution_state === 'auto_executed_l3') && (
             <section className="rounded-lg border bg-panel p-4 space-y-3" data-decision-outcome-section="">
               <div className="flex items-center justify-between">
-                <h2 className="text-xs font-semibold text-fg">实际业务结果回填与偏差校准（Stage 7）</h2>
+                <h2 className="text-xs font-semibold text-fg">事后复盘与偏差校准</h2>
                 {driftReport && (
                   <span
                     className="rounded px-2 py-0.5 text-2xs font-medium"
@@ -653,17 +673,22 @@ export function DecisionDetail() {
             </section>
           )}
 
-          {/* 证据溯源、发前六项自检与防篡改封存 */}
-          <details className="rounded-lg border bg-panel p-3.5 text-xs" open data-decision-evidence-drawer="">
+          {/* 审计详情（默认折叠：证据溯源、发布前检查、哈希摘要与执行轨迹） */}
+          <details className="rounded-lg border bg-panel p-3.5 text-xs" data-decision-evidence-drawer="">
             <summary className="flex cursor-pointer list-none items-center justify-between select-none">
               <span className="inline-flex items-center gap-1.5 font-semibold text-fg">
                 <FileCheck2 size={14} className="text-[var(--accent)]" aria-hidden />
-                证据溯源链、前置假设与发前六项自检（{output.evidence_refs.length} 条证据）
+                审计详情（{output.evidence_refs.length} 条依据 · 发布前检查与防篡改凭证）
               </span>
-              <span className="text-2xs text-faint">点击展开或收起</span>
+              <span className="text-2xs text-faint">点击展开</span>
             </summary>
 
             <div className="mt-3 space-y-3 border-t pt-3">
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-2xs text-faint mono">
+                <span>记录编号：{record.decision_id}</span>
+                {output.manifest_hash && <span>防篡改摘要：{output.manifest_hash.slice(0, 18)}…</span>}
+                <span>治理级别：{output.autonomy_level}</span>
+              </div>
               {output.run_id && (
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-elev px-3 py-2 text-2xs">
                   <div className="space-y-0.5">
@@ -723,7 +748,7 @@ export function DecisionDetail() {
 
               <div className="grid gap-3 md:grid-cols-2">
                 <div className="space-y-1.5">
-                  <div className="text-2xs font-medium text-dim">发前六项硬约束自检</div>
+                  <div className="text-2xs font-medium text-dim">发布前检查（6 项）</div>
                   <ol className="space-y-1">
                     {output.preflight_checks.map((ck) => (
                       <li key={ck.item} className="flex items-start gap-1.5 rounded border bg-bg px-2 py-1.5 text-2xs">

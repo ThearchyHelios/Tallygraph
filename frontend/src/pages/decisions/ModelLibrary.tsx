@@ -497,9 +497,9 @@ export function ModelLibrary() {
                             onChange={(e) => setMaxAutonomy(e.target.value as 'L1' | 'L2' | 'L3')}
                             data-model-max-autonomy=""
                           >
-                            <option value="L1">L1 · 只读支持</option>
-                            <option value="L2">L2 · 人工审批</option>
-                            <option value="L3">L3 · 护栏内免批</option>
+                            <option value="L1">仅供参考</option>
+                            <option value="L2">需要审批</option>
+                            <option value="L3">护栏内自动执行</option>
                           </select>
                         </label>
                         <label className="space-y-1 text-2xs">

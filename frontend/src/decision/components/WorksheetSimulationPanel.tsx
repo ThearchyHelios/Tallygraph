@@ -18,7 +18,7 @@ import { followPlatformJob, type PlatformJob } from '../../api/jobs'
 import { Spinner, toast } from '../../components/ui'
 import { useAttachPlatformJob } from '../../lib/useAttachPlatformJob'
 import { useBackgroundTasks } from '../../store/backgroundTasks'
-import { formatDecisionMetric } from './format'
+import { formatDecisionMetric, formatOptionName } from './format'
 
 type DistKind = 'triangular' | 'normal' | 'uniform'
 
@@ -354,9 +354,8 @@ export function WorksheetSimulationPanel({
                   const unit = outcomeSpec?.unit || result.outcome_unit
                   return (
                     <tr key={opt.option_id} data-sim-option-row={opt.option_id}>
-                      <td className="px-2.5 py-1.5 font-medium text-fg">
-                        <span className="mono">{opt.option_id}</span>
-                        <span className="ml-1.5 text-faint">{opt.summary.slice(0, 22)}</span>
+                      <td className="px-2.5 py-1.5 font-medium text-fg" title={`方案编号：${opt.option_id}`}>
+                        {formatOptionName(opt)}
                       </td>
                       <td className="tnum px-2.5 py-1.5 text-right font-semibold text-fg">
                         {(winP * 100).toFixed(1)}%

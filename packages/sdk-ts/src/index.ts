@@ -519,6 +519,7 @@ export interface DecisionSimulationSummary {
   breach_probability_by_option?: Record<string, number>
   win_probability_by_option?: Record<string, number>
   percentiles_by_option?: Record<string, Record<string, Record<string, number>>>
+  tornado_sensitivity?: Array<Record<string, unknown>>
   safety_margins?: Array<{
     option_id: string
     variable: string

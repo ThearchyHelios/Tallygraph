@@ -9,6 +9,7 @@ import {
   DECISION_STATUS_META,
   formatDecisionMetric,
   formatMetricDelta,
+  formatOptionName,
   resolveMetricSpecs,
 } from './format'
 
@@ -81,7 +82,7 @@ export function OptionCompareTable({
                     <input
                       type="radio"
                       name={`decision-opt-${output.decision_id}`}
-                      aria-label={`选择方案 ${opt.option_id}`}
+                      aria-label={`选择方案 ${formatOptionName(opt)}`}
                       className="mt-0.5 accent-[var(--accent)]"
                       checked={isSelected}
                       disabled={!opt.feasible}
@@ -91,7 +92,9 @@ export function OptionCompareTable({
                 )}
                 <th scope="row" className="px-3 py-2.5 align-top font-normal">
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="mono font-semibold text-fg">{opt.option_id}</span>
+                    <span className="font-semibold text-fg" title={`方案编号：${opt.option_id}`}>
+                      {formatOptionName(opt)}
+                    </span>
                     {isRecommended && (
                       <span
                         className="rounded px-1.5 py-0.5 text-2xs font-medium"
