@@ -531,3 +531,97 @@ async def test_wave3_platform_worksheet_simulate_and_200k_background_cap() -> No
             await asyncio.sleep(0.05)
         assert gcur["status"] == "succeeded", gcur
         assert gcur["result"]["simulation_summary"]["mc_trials"] == 40_000
+
+
+@pytest.mark.asyncio
+async def test_wave6_decision_summary_aggregation_and_owner_isolation() -> None:
+    """Wave 6 验收：GET /api/decisions/summary 准确聚合待批/本月执行/漂移/改选率，并严格遵守普通用户拥有者隔离。"""
+    from tests.fakes import auth_env
+
+    await auth_env.reset()
+    try:
+        admin_c = await auth_env.turn_on_local(admin="summary_admin")
+        try:
+            u1 = await auth_env.make_user("summary_u1", "user")
+            u2 = await auth_env.make_user("summary_u2", "user")
+            assert u1 and u2
+            u1_c = await auth_env.login("summary_u1")
+            u2_c = await auth_env.login("summary_u2")
+            try:
+                # u1 发起一笔决策并提交待审批（且故意改选非推荐方案 OPT-3 产生 1 次改选）
+                ev1 = await u1_c.post(
+                    "/api/decisions",
+                    json={
+                        "method_id": "mfg-order-quote-gate",
+                        "trigger_event": "U1 私有急单待批",
+                        "facts": {
+                            "order_qty": 500,
+                            "target_unit_price": 420,
+                            "unit_bom_cost": 300,
+                            "line_available_hours": 42,
+                            "hours_per_unit": 0.12,
+                            "material_safety_stock": 300,
+                        },
+                    },
+                )
+                assert ev1.status_code == 200, ev1.text
+                d1_id = ev1.json()["decision_id"]
+                sub1 = await u1_c.post(
+                    f"/api/decisions/{d1_id}/submit-approval",
+                    json={"option_id": "OPT-3", "override_reason_code": "risk_aversion", "override_reason_note": "保守稳态"},
+                )
+                assert sub1.status_code == 200, sub1.text
+
+                # admin 发起一笔决策、u1 无法在 summary 里看到 admin 的记录
+                ev_admin = await admin_c.post(
+                    "/api/decisions",
+                    json={
+                        "method_id": "mfg-order-quote-gate",
+                        "trigger_event": "管理员急单已执行并漂移",
+                        "facts": {
+                            "order_qty": 500,
+                            "target_unit_price": 420,
+                            "unit_bom_cost": 300,
+                            "line_available_hours": 42,
+                            "hours_per_unit": 0.12,
+                            "material_safety_stock": 300,
+                        },
+                    },
+                )
+                assert ev_admin.status_code == 200, ev_admin.text
+                d_admin_id = ev_admin.json()["decision_id"]
+                sub_a = await admin_c.post(
+                    f"/api/decisions/{d_admin_id}/submit-approval",
+                    json={"option_id": "OPT-2"},
+                )
+                assert sub_a.status_code == 200, sub_a.text
+
+                # 校验 u1 的 summary：只含 d1_id，不含 d_admin_id
+                s_u1 = await u1_c.get("/api/decisions/summary")
+                assert s_u1.status_code == 200, s_u1.text
+                b_u1 = s_u1.json()
+                u1_pending_ids = {p["decision_id"] for p in b_u1["pending_approvals"]}
+                assert d1_id in u1_pending_ids
+                assert d_admin_id not in u1_pending_ids
+                assert any(m["model_id"] == "mfg-order-quote-gate" and m["override_count"] >= 1 for m in b_u1["model_override_rates"])
+
+                # 校验 u2 的 summary：完全看不到 u1 和 admin 的私有决策
+                s_u2 = await u2_c.get("/api/decisions/summary")
+                assert s_u2.status_code == 200, s_u2.text
+                b_u2 = s_u2.json()
+                u2_pending_ids = {p["decision_id"] for p in b_u2["pending_approvals"]}
+                assert d1_id not in u2_pending_ids
+                assert d_admin_id not in u2_pending_ids
+
+                # 校验 admin 的 summary：全局可见，两者都在
+                s_adm = await admin_c.get("/api/decisions/summary")
+                assert s_adm.status_code == 200, s_adm.text
+                adm_pending_ids = {p["decision_id"] for p in s_adm.json()["pending_approvals"]}
+                assert d1_id in adm_pending_ids and d_admin_id in adm_pending_ids
+            finally:
+                await u1_c.aclose()
+                await u2_c.aclose()
+        finally:
+            await admin_c.aclose()
+    finally:
+        await auth_env.reset()

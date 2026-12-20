@@ -28,6 +28,11 @@ import type {
   DecisionStageTrace,
   DecisionStatus,
   DecisionSubmitApprovalResult,
+  DecisionSummaryDriftedItem,
+  DecisionSummaryModelOverride,
+  DecisionSummaryPendingItem,
+  DecisionSummaryReport,
+  DecisionSummaryRiskAssumption,
   DecisionTurnContext,
   DecisiveAssumption,
   DriftReport,
@@ -84,6 +89,11 @@ export type {
   DecisionStageTrace,
   DecisionStatus,
   DecisionSubmitApprovalResult,
+  DecisionSummaryDriftedItem,
+  DecisionSummaryModelOverride,
+  DecisionSummaryPendingItem,
+  DecisionSummaryReport,
+  DecisionSummaryRiskAssumption,
   DecisionTurnContext,
   DecisiveAssumption,
   DriftReport,
@@ -121,6 +131,8 @@ export const decisions = {
     get<DecisionContextResponse>(
       turnId ? `/decisions/context?turn_id=${encodeURIComponent(turnId)}` : '/decisions/context',
     ),
+
+  summary: () => get<DecisionSummaryReport>('/decisions/summary'),
 
   createWorksheet: (body: {
     problem?: string

@@ -35,6 +35,7 @@ const EvalsPage = lazy(() => import('./pages/evals/EvalsPage').then((module) => 
 const CaliberCatalog = lazy(() => import('./pages/ledger/CaliberCatalog').then((module) => ({ default: module.CaliberCatalog })))
 const CaliberDrafts = lazy(() => import('./pages/ledger/CaliberDrafts').then((module) => ({ default: module.CaliberDrafts })))
 const DecisionsHome = lazy(() => import('./pages/decisions/DecisionsHome').then((module) => ({ default: module.DecisionsHome })))
+const DecisionsOverview = lazy(() => import('./pages/decisions/DecisionsOverview').then((module) => ({ default: module.DecisionsOverview })))
 const WorksheetView = lazy(() => import('./pages/decisions/WorksheetView').then((module) => ({ default: module.WorksheetView })))
 const DecisionDetail = lazy(() => import('./pages/decisions/DecisionDetail').then((module) => ({ default: module.DecisionDetail })))
 const ModelLibrary = lazy(() => import('./pages/decisions/ModelLibrary').then((module) => ({ default: module.ModelLibrary })))
@@ -326,8 +327,9 @@ async function loadShellComponent(): Promise<{ default: ComponentType }> {
                 <Route path="/ledger/calibers" element={<CaliberCatalog />} />
                 {/* 从业务文档起草口径：草稿只到定义为止，取数路径接一次真实运行 */}
                 <Route path="/ledger/drafts" element={<CaliberDrafts />} />
-                {/* 企业决策智能：统一入口、路径 A 假设推演工作表、受管模型库与路径 B 决策详情 */}
+                {/* 企业决策智能：统一入口、管理概览、路径 A 假设推演工作表、受管模型库与路径 B 决策详情 */}
                 <Route path="/decisions" element={<DecisionsHome />} />
+                <Route path="/decisions/overview" element={<DecisionsOverview />} />
                 <Route path="/decisions/new" element={<DecisionsHome />} />
                 <Route path="/decisions/models" element={<ModelLibrary />} />
                 <Route path="/decisions/worksheets/:worksheetId" element={<WorksheetView />} />

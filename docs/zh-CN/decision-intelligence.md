@@ -83,7 +83,7 @@
 - **一致的敏感性与翻转临界点**：单因素龙卷风敏感性（支持 `minimize` 方向着色）、方案间胜负翻转临界点（第 1 名 vs 第 2 名）与基线盈亏平衡共用同一套目标与硬约束胜者规则；
 - **诚实失败态与示例模式隔离**：工作区已配置外部模型但超时、返回异常或两次 AST/量纲校验未通过时，**绝不静默替换为通用占位模板**，而是保存为 `build_status="failed"`（记录失败阶段、可读原因、耗时、草稿节选并保留原问题全文），支持同工作表编号调用 `POST /api/decisions/worksheets/{id}/rebuild` 后台重试；仅当 `use_llm=False` 或工作区未配置外部模型时才返回标记 `template_mode=true` 的离线示例框架，不输出「当前领先」且禁止直接升级为受管模型；
 - **后台建模与中文单位规范化**：工作表新建与重新建模均支持 `?background=true` 复用全平台后台作业队列（`/api/jobs`，`kind="decision_worksheet_build"`），切页不中断；入库时自动把 `days`、`hours`、`cny`、`ratio`、`pcs` 等英文单位规范化为规范中文单位，临界点文案显式给出区间两侧最优方案与当前值边界敏感提醒；
-- **不做蒙特卡洛仿真，不触发审批与外部写回**；构建者可将非示例且建模成功的工作表（连同目标与硬约束）一键升级（`POST /api/decisions/worksheets/{id}/promote`）为路径 B 受管 `DecisionModel`。
+- **按需不确定性模拟与因果证据分级**：路径 A 工作表默认聚焦确定性推演，同时支持用户按需触发**不确定性模拟**（`POST /api/decisions/worksheets/{id}/simulate`，Chunked NumPy 向量化采样，同步上限 20,000 次、后台作业上限 200,000 次，固定种子可复现，显式声明参数独立假设，计算各方案胜出概率、违约概率与 P10/P50/P90 区间）；工作表参数与杠杆均标记 `evidence_grade`（`deterministic_formula` / `validated_causal` / `statistical_correlation` / `unverified_assumption`），当关键杠杆仅为统计相关性时给出显著非阻塞试点提醒；构建者可将非示例且建模成功的工作表（连同目标、硬约束与因果证据分级）一键升级（`POST /api/decisions/worksheets/{id}/promote`）为路径 B 受管 `DecisionModel`。
 
 ### 2.3 合理性检查规则包扩展（`decision.plausibility`）
 
@@ -96,13 +96,17 @@
 
 外部行业包可通过 `register_plausibility_rule(name, fn, pack="...")` 注册自定义规则，无需修改内核代码。量纲校验亦内置 `throughput`（`count / duration`）以原生支持节拍与吞吐率公式。
 
-### 2.4 路径 B：受管决策引擎与审批闭环（Governed Decision）
+### 2.4 路径 B：受管决策引擎、分级治理与闭环执行（Governed Decision）
 
-面向已发布的统一 [`DecisionModel`](../../packages/harness/src/agentlab_harness/decision/model.py)（[`governed.py`](../../packages/harness/src/agentlab_harness/decision/governed.py) 与 [`approval.py`](../../packages/harness/src/agentlab_harness/decision/approval.py)）：
+面向已发布的统一 [`DecisionModel`](../../packages/harness/src/agentlab_harness/decision/model.py)（[`governed.py`](../../packages/harness/src/agentlab_harness/decision/governed.py)、[`approval.py`](../../packages/harness/src/agentlab_harness/decision/approval.py)、[`execution.py`](../../packages/harness/src/agentlab_harness/decision/execution.py) 与 [`calibration.py`](../../packages/harness/src/agentlab_harness/decision/calibration.py)）：
 
-- **七阶段执行状态机**：意图界定 → 事实取证与新鲜度校验 → 模型准入与黄金基线 → 确定性求解与声明式压测 → 经济学审计、6 项发前自检与 SHA-256 封存 → 待办收件箱审批（Stage 6）→ 事后实际结果回填与偏差校准（Stage 7）；
-- **声明式蒙特卡洛**：仅当 `DecisionModel.simulation.distributions` 显式声明了扰动分布时才执行固定种子压测（默认 2,000 次，上限 20,000 次）；未声明时执行 0 次蒙特卡洛，拒绝虚高无依据的模拟次数；
-- **内置 9 套标准模型**：覆盖通用情景权衡、多渠道资源分配（LP 求解）、服务产能与 SLA、急单报价门禁、呆滞料处置、合作方份额分配、促销定价、场馆活动运营与订阅定价留存。
+- **七阶段执行状态机与分级治理硬护栏**：意图界定 → 事实取证与新鲜度校验 → 模型准入与黄金基线 → 确定性求解与声明式压测 → 经济学审计、L3 护栏核验、因果相关性提醒、6 项发前自检与 SHA-256 封存 → 待办收件箱审批与 Stage 6 写回执行 → Stage 7 事后结果回填、偏差校准与历史回放；
+- **自动化上限与职责分离（SoD）**：所有受管模型显式声明 `max_autonomy`（全部 10 个内置模型默认收口至 `L2`），运行时强制截断越权请求并核验 `l3_guardrails`（未满足自动降级 `L2`）；审批人按模型 `approver_groups` + `approval_policy`（`any` / `all`）派发（缺省回退管理员组，严禁 `"anyone"`），登录模式下强制拦截发起人自批（HTTP 403 `decision_self_approval_forbidden`）；
+- **声明式蒙特卡洛**：仅当 `DecisionModel.simulation.distributions` 显式声明了扰动分布时才执行固定种子压测（默认 2,000 次，同步上限 20,000 次，后台作业上限 200,000 次）；未声明时执行 0 次蒙特卡洛；
+- **Stage 6 双门禁执行写回与逆序补偿回滚**：默认 `execution_environment="ledger_only"`（无外部副作用的 `decision.record_only` 审计台账）；真实外部写回必须同时满足模型 `execution_environment="live"` 与服务端 `AGENTLAB_DECISION_LIVE_WRITEBACK=1` 双门禁，执行前复核状态与防重入，失败或手工触发支持逆序补偿回滚；
+- **Stage 7 闭环校准与历史回放**：当单个模型累计 `>= 5` 条带实测偏差的结果记录时，自动汇总中位数偏差与双源改选率，生成可回放、可一键接受的草稿校准提案（不绕过发布流程直接篡改已发布版本）；
+- **内置 10 套标准模型与组合优化求解器**：除 9 套通用/制造/采购/商业模型外，内置基于 OR-Tools CP-SAT 的 `mfg-job-sequencing`（[`solvers/sequencing.py`](../../packages/harness/src/agentlab_harness/decision/solvers/sequencing.py)），支持多工单多产线带换型排序、交期硬红线否决、最优性证明 / `optimality_gap_pct` 报告及排程甘特图渲染；未注册求解器的其他组合优化问题仍诚实返回 `solver_available=false`。
+- **三视角切换与管理概览**：提供 `GET /api/decisions/summary` 与 `/decisions/overview` 管理概览页，支持在「管理概览 / 探索推演 / 我的待办」三视角间一键切换，严格复用现有账号权限与拥有者隔离，不引入额外 RBAC 角色。
 
 ---
 
@@ -116,19 +120,26 @@
 | :--- | :--- | :--- |
 | 统一入口 | `POST /api/decisions/intake` | 意图分类与已发布受管模型匹配 |
 | 统一入口 | `GET /api/decisions/context` | 获取可用语义指标、实体、问数轮次与实验标志 |
+| 管理概览 | `GET /api/decisions/summary` | 按当前拥有者聚合待批决策、本月执行量、漂移预警、高风险假设与各模型改选率 |
 | 路径 A 工作表 | `POST /api/decisions/worksheets` | 新建假设推演工作表（支持 `?background=true` 进 `/api/jobs` 后台建模） |
 | 路径 A 工作表 | `POST /api/decisions/worksheets/{id}/rebuild` | 沿用原编号重新建模（失败重试或配置模型后替换示例框架，支持 `?background=true`） |
 | 路径 A 工作表 | `GET /api/decisions/worksheets` | 列出假设推演工作表（含 `build_status` 与 `template_mode` 标记） |
 | 路径 A 工作表 | `GET / PUT /api/decisions/worksheets/{id}` | 读取或保存工作表参数与公式 |
 | 路径 A 工作表 | `POST /api/decisions/worksheets/{id}/evaluate` | 拖动滑块时的同步重算（龙卷风 + 盈亏平衡） |
+| 路径 A 工作表 | `POST /api/decisions/worksheets/{id}/simulate` | 按需蒙特卡洛不确定性模拟（同步上限 2 万次，后台上限 20 万次，含 P10/P50/P90 与胜率/违约率） |
 | 路径 A 工作表 | `POST /api/decisions/worksheets/{id}/promote` | 将非示例且就绪的工作表升级为受管模型（构建者权限，示例/失败态返回 422） |
 | 受管模型库 | `GET / POST /api/decision-models` | 列出或创建受管决策模型 |
 | 受管模型库 | `GET / PUT / DELETE /api/decision-models/{id}` | 读取、更新或删除自定义受管模型 |
 | 受管模型库 | `PUT /api/decision-models/{id}/publish` | 执行黄金样例回归校验并发布模型新版本 |
-| 路径 B 决策 | `POST /api/decisions` | 执行受管评估（支持 `?background=true` 进 `/api/jobs`） |
+| 闭环校准与回放 | `GET /api/decision-models/{id}/performance` | 查看模型运行表现、改选率、偏差中位数与校准提案（`>= 5` 样本解锁） |
+| 闭环校准与回放 | `POST /api/decision-models/{id}/replay` | 在历史决策快照上回放候选参数或新策略并对比翻盘率 |
+| 闭环校准与回放 | `POST /api/decision-models/{id}/calibration/accept` | 将校准建议生成新版本草稿模型（需走发布流程校验） |
+| 路径 B 决策 | `POST /api/decisions` | 执行受管评估（支持 `?background=true` 进 `/api/jobs`，后台压测上限 20 万次） |
 | 路径 B 决策 | `GET /api/decisions`、`GET /api/decisions/{id}` | 列出或查看受管决策记录详情与证据链 |
-| 路径 B 审批闭环 | `POST /api/decisions/{id}/submit-approval` | 创建待办收件箱审批任务（改选须填原因代码） |
-| 路径 B 审批闭环 | `POST /api/decisions/{id}/outcome` | Stage 7 回填实际指标并计算 Decision Drift 偏差 |
+| 路径 B 审批与执行 | `POST /api/decisions/{id}/submit-approval` | 创建待办收件箱审批任务（按 `approver_groups` 派发并强制 SoD；改选须填原因代码） |
+| 路径 B 审批与执行 | `POST /api/decisions/{id}/execute` | Stage 6 写回执行（双门禁保护，默认台账留痕，L2 签批后与 L3 护栏内亦自动触发后台执行） |
+| 路径 B 审批与执行 | `POST /api/decisions/{id}/rollback` | Stage 6 逆序补偿回滚已执行的动作步骤 |
+| 路径 B 审批与执行 | `POST /api/decisions/{id}/outcome` | Stage 7 回填实际指标并计算 Decision Drift 偏差 |
 
 为平滑过渡，旧路径 `POST /api/harness/decisions` 与 `GET /api/harness/decisions/{decision_id}` 保留一个版本的兼容转发。
 
