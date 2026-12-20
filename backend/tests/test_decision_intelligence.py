@@ -2098,3 +2098,295 @@ async def test_turn_context_real_unit_footfall_modeling_and_llm_ast_gate(tmp_pat
             await db.execute(delete(Conversation).where(Conversation.id == conv_id))
             await db.execute(delete(DataSource).where(DataSource.name == ds_name))
             await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_systemic_gate1_dimensions_economic_sanity_sandbox_and_blueprints(tmp_path: Path):
+    """全链路验证三阶段系统性治理方案：Gate 1 立项定界、指标可决策性分级、编译期量纲校验、经济学理智门禁、沙盘/受管双态隔离与受管蓝图库/一键固化。"""
+    import sqlite3
+    import uuid
+    from sqlalchemy import delete
+
+    from agentlab_harness.decision import DecisionEngine, DecisionRequest
+    from agentlab_harness.decision.composer import _validate_and_normalize_llm_draft
+    from agentlab_harness.decision.semantics import classify_metric_decisionability
+    from agentlab_sdk import AsyncHarnessClient
+    from app.core.artifact_store import put_json
+    from app.data.catalog import QUERY_SNAPSHOT_KIND
+    from app.db.base import SessionLocal, init_db
+    from app.db.models import Artifact, Conversation, ConversationTurn, DataSource, Run
+    from app.db.models_metrics import SemanticMetric
+    from app.main import app as fastapi_app
+
+    await init_db()
+
+    # 1. 指标可决策性分级：准确区分系统观测计数与经营结果 KPI
+    obs_cls = classify_metric_decisionability(
+        key="narrative_audit_action_cnt",
+        name="月报AI总结操作次数",
+        unit="次",
+        table_name="narrative_audit_logs",
+    )
+    assert obs_cls["decision_role"] == "observability" and obs_cls["actionable"] is False
+    kpi_cls = classify_metric_decisionability(
+        key="zy_total_footfall",
+        name="张园总客流",
+        unit="人次",
+        table_name="footfall_daily_stat",
+    )
+    assert kpi_cls["decision_role"] == "outcome_kpi" and kpi_cls["actionable"] is True
+
+    # 2. 编译期量纲类型校验：禁止把「人/次（count）」和「元（currency）」直接相加
+    eng = DecisionEngine(storage_dir=tmp_path / "sys_dec")
+    bad_dim_out = await eng.evaluate(
+        DecisionRequest(
+            method_id="universal-scenario-decision@1.0.0",
+            facts={
+                "baseline_metric": 1000,
+                "action_budget_cny": 50000,
+                "_fact_dimensions": {"baseline_metric": "count", "action_budget_cny": "currency"},
+                "options_spec": [
+                    {"option_id": "OPT-1", "summary": "错乱量纲方案", "is_baseline": False, "params": {"budget_ratio": 1.0}},
+                    {"option_id": "OPT-2", "summary": "维持现状", "is_baseline": True, "params": {"budget_ratio": 0.0}},
+                ],
+                "metric_formulas": {
+                    "nonsense_mix": "baseline_metric + action_budget_cny * budget_ratio",
+                },
+            },
+        ),
+        persist=False,
+        seal=False,
+    )
+    assert bad_dim_out.status == "REFUSED"
+    assert bad_dim_out.dimensional_checks
+    assert "量纲冲突" in (bad_dim_out.refusal_reason or "")
+
+    # LLM IR 校验门禁同样拦截跨量纲加减
+    bad_llm_dim = _validate_and_normalize_llm_draft(
+        {
+            "baseline_facts": {
+                "daily_footfall": {"label": "日均客流", "value": 20000, "unit": "人"},
+                "promo_cost": {"label": "活动费用", "value": 50000, "unit": "元"},
+            },
+            "options_spec": [
+                {"option_id": "OPT-1", "summary": "活动", "is_baseline": False, "params": {"k": 1}},
+                {"option_id": "OPT-2", "summary": "基线", "is_baseline": True, "params": {"k": 0}},
+            ],
+            "metric_formulas": {
+                "mixed_bad": "daily_footfall + promo_cost * k",
+            },
+        },
+        clean_problem="测试量纲拦截",
+        empirical_cv=0.1,
+    )
+    assert bad_llm_dim is None
+
+    # 3. 经济学理智与隐含影子价格门禁：复现 dec_6345d42e065543（花 ¥5,500 换 +0.38 次，净亏 -¥5,481）
+    absurd_facts = {
+        "baseline_metric": 2.92,
+        "action_budget_cny": 10000.0,
+        "target_uplift_pct": 0.18,
+        "unit_economic_value_cny": 50.0,
+        "_grounding_status": "mixed_assumptions",
+        "_unverified_fact_keys": ["action_budget_cny", "target_uplift_pct", "unit_economic_value_cny"],
+        "options_spec": [
+            {"option_id": "OPT-1", "summary": "全量投入 1 万", "is_baseline": False, "params": {"uplift_factor": 1.0, "budget_ratio": 1.0, "execution_risk": 0.08}},
+            {"option_id": "OPT-2", "summary": "稳健投入 5500 元", "is_baseline": False, "params": {"uplift_factor": 0.72, "budget_ratio": 0.55, "execution_risk": 0.04}},
+            {"option_id": "OPT-3", "summary": "维持现状基线", "is_baseline": True, "params": {"uplift_factor": 0.0, "budget_ratio": 0.0, "execution_risk": 0.0}},
+        ],
+        "metric_formulas": {
+            "projected_metric": "baseline_metric * (1 + target_uplift_pct * uplift_factor * (1 + demand_shock) - execution_risk * risk_shock)",
+            "incremental_metric": "projected_metric - baseline_metric",
+            "action_spend_cny": "action_budget_cny * budget_ratio * (1 + cost_shock)",
+            "estimated_net_value_cny": "incremental_metric * unit_economic_value_cny - action_spend_cny",
+        },
+    }
+    guarded_out = await eng.evaluate(
+        DecisionRequest(
+            method_id="universal-scenario-decision@1.0.0",
+            autonomy_level="L2",
+            facts=dict(absurd_facts),
+            objectives=[
+                {"name": "projected_metric", "direction": "maximize", "weight": 0.6},
+                {"name": "estimated_net_value_cny", "direction": "maximize", "weight": 0.4},
+            ],
+            hard_constraints=["action_spend_cny <= policy_max_investment_cny"],
+            policy_overrides={"max_investment_cny": 15000.0},
+            assumptions_attested=False,
+        ),
+        persist=True,
+        seal=False,
+    )
+    assert guarded_out.status == "RECOMMENDED"
+    # 经济学门禁阻止亏本方案 OPT-1/OPT-2，自动推荐「维持现状」OPT-3！
+    assert guarded_out.recommended_option_id == "OPT-3"
+    assert guarded_out.economic_audit is not None
+    assert guarded_out.economic_audit["passed"] is False
+    assert "OPT-2" in guarded_out.economic_audit["dominated_option_ids"]
+    codes = {f["code"] for f in guarded_out.economic_audit["findings"]}
+    assert "negative_roi_dominated" in codes and "excessive_shadow_price" in codes
+
+    # 4. 沙盘 vs 受管双态隔离：未签认假设强锁 L1 / sandbox，Stage 6 拒绝正式审批写回
+    assert guarded_out.governance_tier == "sandbox"
+    assert guarded_out.autonomy_level == "L1"
+    sandbox_exec = await eng.execute(
+        guarded_out.decision_id,
+        {"option_id": "OPT-3", "approved": True, "environment": "simulated"},
+    )
+    assert sandbox_exec.state == "read_only_l1"
+
+    # 显式开启战略补贴 + 业务签认假设 -> 解锁受管 L2，且负 ROI 方案转为警告放行
+    attested_out = await eng.evaluate(
+        DecisionRequest(
+            method_id="universal-scenario-decision@1.0.0",
+            autonomy_level="L2",
+            facts=dict(absurd_facts),
+            objectives=[
+                {"name": "projected_metric", "direction": "maximize", "weight": 0.6},
+                {"name": "estimated_net_value_cny", "direction": "maximize", "weight": 0.4},
+            ],
+            hard_constraints=["action_spend_cny <= policy_max_investment_cny"],
+            policy_overrides={"max_investment_cny": 15000.0, "allow_negative_roi_subsidy": True},
+            assumptions_attested=True,
+        ),
+        persist=True,
+        seal=False,
+    )
+    assert attested_out.governance_tier == "governed"
+    assert attested_out.autonomy_level == "L2"
+    assert attested_out.economic_audit is not None and attested_out.economic_audit["passed"] is True
+    gov_exec = await eng.execute(
+        attested_out.decision_id,
+        {"option_id": attested_out.recommended_option_id, "approved": True, "environment": "simulated"},
+    )
+    assert gov_exec.state == "approved_and_executed"
+
+    # 5. 端到端 Gate 1 定界（复现「给出最新一个月AI总结」+ 观测指标）+ 受管蓝图库 CRUD + 一键固化
+    db_file = tmp_path / "sys_monthly.db"
+    conn = sqlite3.connect(str(db_file))
+    conn.execute("CREATE TABLE monthly_reports (month TEXT, publish_count INTEGER)")
+    conn.execute("INSERT INTO monthly_reports VALUES ('2026-10', 3), ('2026-11', 2), ('2026-12', 4)")
+    conn.commit()
+    conn.close()
+
+    ds_name = f"sys_ds_{uuid.uuid4().hex[:6]}"
+    mk_obs = f"narrative_audit_action_cnt_{uuid.uuid4().hex[:4]}"
+    conv_id = f"conv_{uuid.uuid4().hex[:10]}"
+    run_id = f"run_{uuid.uuid4().hex[:10]}"
+    turn_id = f"turn_{uuid.uuid4().hex[:10]}"
+    art_id = await put_json(
+        {
+            "source": ds_name,
+            "sql": "SELECT month, publish_count FROM monthly_reports ORDER BY month DESC LIMIT 3",
+            "columns": ["month", "publish_count"],
+            "rows": [["2026-12", 4], ["2026-11", 2], ["2026-10", 3]],
+            "row_count": 3,
+            "truncated": False,
+        },
+        kind=QUERY_SNAPSHOT_KIND,
+        run_id=run_id,
+        node_id="agent1",
+    )
+
+    async with SessionLocal() as db:
+        ds = DataSource(
+            name=ds_name,
+            kind="sqlite",
+            database=str(db_file),
+            enabled=True,
+            schema_cache={
+                "tables": {"monthly_reports": {"columns": [{"name": "month"}, {"name": "publish_count"}]}}
+            },
+        )
+        db.add(ds)
+        await db.flush()
+        db.add(
+            SemanticMetric(
+                key=mk_obs,
+                name="月报AI总结操作次数",
+                unit="次",
+                source_id=ds.id,
+                table_name="monthly_reports",
+                sql_expression="SUM(publish_count)",
+                status="enabled",
+            )
+        )
+        db.add(Conversation(id=conv_id, kind="chat", title="月报总结"))
+        db.add(Run(id=run_id, workflow_id=None, status="done"))
+        db.add(
+            ConversationTurn(
+                id=turn_id,
+                conversation_id=conv_id,
+                seq=1,
+                question="给出最新一个月（有记录的）AI 总结",
+                answer="2026 年 12 月张园客流月报共发布 4 次，AI 总结已归档。",
+                run_id=run_id,
+                status="done",
+            )
+        )
+        await db.commit()
+
+    created_bp_id: str | None = None
+    try:
+        async with AsyncHarnessClient.embedded(app=fastapi_app) as sdk:
+            # 5a. grounding-catalog 返回蓝图列表、指标可决策性标签与 Gate 1 framing_preview
+            cat = await sdk.decisions.grounding_catalog(turn_id=turn_id)
+            assert len(cat.get("blueprints") or []) >= 4
+            obs_m = next((m for m in cat["metrics"] if m["key"] == mk_obs), None)
+            assert obs_m is not None and obs_m["decision_role"] == "observability" and obs_m["actionable"] is False
+            tc = cat["turn_context"]
+            assert tc["framing_preview"]["status"] == "needs_framing"
+            assert mk_obs not in tc["suggestions"]["metric_keys"]
+
+            # 5b. 直接对纯总结轮次起草决策 -> Gate 1 准确拦截并给出建议议题与蓝图
+            framed = await sdk.decisions.draft(mode="turn", turn_id=turn_id, use_llm=False)
+            assert framed["status"] == "needs_framing"
+            assert framed["framing"]["observability_warnings"]
+            assert framed["framing"]["suggested_framings"]
+            assert framed["suggested_blueprints"]
+
+            # 5c. 选用受管企业蓝图 bp_venue_event_ops -> 实例化成功且不被 publish_count 污染基线
+            bp_draft = await sdk.decisions.draft(
+                mode="turn",
+                turn_id=turn_id,
+                blueprint_id="bp_venue_event_ops",
+                problem="对比周末快闪与夜间延时对张园客流和净收益的权衡",
+                mc_trials=10_000,
+                use_llm=False,
+            )
+            assert bp_draft["status"] == "drafted"
+            assert bp_draft["modeling_source"] == "governed_blueprint"
+            assert bp_draft["decision_request"]["facts"]["baseline_metric"] == 20000.0
+
+            # 5d. 评估并一键固化为企业受管蓝图 -> 列表可见 -> 删除清理
+            ev_bp = await sdk.decisions.evaluate({**bp_draft["decision_request"], "assumptions_attested": True})
+            assert ev_bp["status"] == "RECOMMENDED"
+            assert ev_bp["governance_tier"] == "governed"
+            sol = await sdk.decisions.solidify_blueprint(
+                ev_bp["decision_id"],
+                name="张园周末快闪标准蓝图",
+                industry="商业园区运营",
+            )
+            assert sol["ok"] is True
+            created_bp_id = sol["blueprint"]["blueprint_id"]
+            bps = await sdk.decisions.list_blueprints()
+            assert any(b["blueprint_id"] == created_bp_id for b in bps)
+            del_res = await sdk.decisions.delete_blueprint(created_bp_id)
+            assert del_res["ok"] is True
+            created_bp_id = None
+    finally:
+        if created_bp_id:
+            try:
+                from agentlab_harness.decision import get_active_decision_engine
+
+                get_active_decision_engine().blueprints.delete(created_bp_id)
+            except Exception:
+                pass
+        async with SessionLocal() as db:
+            await db.execute(delete(SemanticMetric).where(SemanticMetric.key == mk_obs))
+            await db.execute(delete(Artifact).where(Artifact.id == art_id))
+            await db.execute(delete(ConversationTurn).where(ConversationTurn.id == turn_id))
+            await db.execute(delete(Run).where(Run.id == run_id))
+            await db.execute(delete(Conversation).where(Conversation.id == conv_id))
+            await db.execute(delete(DataSource).where(DataSource.name == ds_name))
+            await db.commit()

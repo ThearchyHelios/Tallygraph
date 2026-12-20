@@ -17,6 +17,7 @@ from typing import Any
 import uuid
 
 from agentlab_harness.bus import HarnessBus, harness_bus
+from agentlab_harness.decision.blueprints import DecisionBlueprintStore
 from agentlab_harness.decision.constraints import score_and_rank_options
 from agentlab_harness.decision.contention import ResourceContentionLedger
 from agentlab_harness.decision.execution import (
@@ -29,6 +30,7 @@ from agentlab_harness.decision.jobs import DecisionJobManager
 from agentlab_harness.decision.log import DecisionLogStore, run_policy_replay
 from agentlab_harness.decision.methods import DecisionMethodRegistry, DecisionMethodSpec
 from agentlab_harness.decision.policies import PolicyRegistry
+from agentlab_harness.decision.semantics import infer_dimension, run_economic_sanity_audit, validate_formula_dimensions
 from agentlab_harness.decision.schema import (
     AssumptionItem,
     DecisionExecutionRequest,
@@ -226,6 +228,7 @@ class DecisionEngine:
         self.logs = DecisionLogStore(storage_dir=storage_dir)
         self.triggers = DecisionTriggerRegistry(storage_dir=storage_dir)
         self.policies = PolicyRegistry(storage_dir=storage_dir)
+        self.blueprints = DecisionBlueprintStore(storage_dir=storage_dir)
         self.jobs = DecisionJobManager(storage_dir=storage_dir, bus=self.bus)
         self._exec_locks: dict[str, Any] = {}
 
@@ -654,6 +657,59 @@ class DecisionEngine:
             sim_config=req.simulation_config,
         )
 
+        # 编译期量纲一致性校验（针对携带自定义 metric_formulas 的通用情景/蓝图模型）
+        dim_issues: list[dict[str, Any]] = []
+        raw_formulas = req.facts.get("metric_formulas")
+        if isinstance(raw_formulas, dict) and raw_formulas:
+            var_dims: dict[str, Any] = {}
+            for fk, fv in req.facts.items():
+                if not str(fk).startswith("_") and isinstance(fv, (int, float)) and not isinstance(fv, bool):
+                    var_dims[str(fk)] = infer_dimension(key=str(fk))
+            if isinstance(req.facts.get("ui_metrics_spec"), list):
+                for uim in req.facts["ui_metrics_spec"]:
+                    if isinstance(uim, dict) and uim.get("key") and uim.get("unit"):
+                        var_dims[str(uim["key"])] = infer_dimension(unit=str(uim["unit"]), key=str(uim["key"]), label=str(uim.get("label") or ""))
+            if isinstance(req.facts.get("_fact_dimensions"), dict):
+                for dk, dv in req.facts["_fact_dimensions"].items():
+                    var_dims[str(dk)] = dv
+            dim_res = validate_formula_dimensions(raw_formulas, var_dims, eff_constraints)
+            dim_issues = list(dim_res.get("issues") or [])
+            if not dim_res.get("ok"):
+                err_txt = "；".join(i["message"] for i in dim_issues if i.get("severity") == "error")
+                stage_trace.append(
+                    StageTraceItem(
+                        stage=3,
+                        name="Method Selection & Eligibility",
+                        gate="Gate 3",
+                        status="blocked",
+                        detail=f"编译期量纲校验拦截：{err_txt}",
+                        elapsed_ms=int((time.monotonic() - t3) * 1000),
+                    )
+                )
+                out = DecisionOutput(
+                    decision_id=decision_id,
+                    request_id=req.request_id,
+                    decision_domain=eff_domain,
+                    session_id=req.session_id,
+                    status="REFUSED",
+                    autonomy_level=eff_autonomy,
+                    method_used=MethodUsed(method_id=spec.method_id, version=spec.version, execution_engine=spec.execution_engine, policy_version=eff_policy_version),
+                    refusal_reason=f"量纲类型校验未通过（禁止跨量纲混算）：{err_txt}",
+                    dimensional_checks=dim_issues,
+                    hitl_required=True,
+                    required_approver_role=spec.required_approver_role,
+                    as_of_timestamp=as_of_iso,
+                    valid_until=valid_until_iso,
+                    fact_fingerprint=fact_fp,
+                    shadow_mode=req.shadow,
+                    stage_trace=stage_trace,
+                    ui_schema=dict(spec.ui_schema),
+                )
+                out.preflight_checks = run_preflight_checks(out)
+                if persist:
+                    self.logs.save_evaluation(request=req, output=out, facts_snapshot=req.facts, policy_snapshot=merged_policy, assumptions_snapshot=merged_assumptions, owner=owner)
+                return out
+
         # 对包含模拟拓展方案的完整候选集执行最终硬约束校验、帕累托分级与多目标排序
         final_options, recommended_id, baseline_id = score_and_rank_options(
             sim_options,
@@ -662,6 +718,33 @@ class DecisionEngine:
             facts=req.facts,
             policy=merged_policy,
         )
+
+        # 经济学支配性与隐含影子价格理智门禁：默认阻止“花钱倒贴亏损”的方案靠归一化打分击败「维持现状」
+        econ_audit = run_economic_sanity_audit(
+            final_options,
+            facts=req.facts,
+            policy=merged_policy,
+        )
+        dom_ids = set(econ_audit.get("dominated_option_ids") or [])
+        if dom_ids:
+            findings_by_opt: dict[str, list[str]] = {}
+            for f_item in (econ_audit.get("findings") or []):
+                oid_f = str(f_item.get("option_id") or "")
+                if oid_f in dom_ids and f_item.get("message"):
+                    findings_by_opt.setdefault(oid_f, []).append(f"经济理智门禁：{f_item['message']}")
+            for opt in final_options:
+                if opt.option_id in dom_ids:
+                    opt.feasible = False
+                    for vmsg in findings_by_opt.get(opt.option_id, []):
+                        if vmsg not in opt.constraint_violations:
+                            opt.constraint_violations.append(vmsg)
+            # 在剩余通过经济理智门禁的可行方案中重新选定推荐方案（若全部付费方案均亏钱，则诚实推荐维持现状基线）
+            rem_feasible = [o for o in final_options if o.feasible]
+            if rem_feasible:
+                rem_feasible.sort(key=lambda o: (o.weighted_score if o.weighted_score is not None else -1e9), reverse=True)
+                recommended_id = rem_feasible[0].option_id
+            else:
+                recommended_id = None
 
         # 若业务本体绑定了已确认的 action_bindings，将其自动挂载到尚未声明动作计划的可行非基线方案，实现本体→Stage 6 执行与回滚闭环
         if ontology_action_bindings:
@@ -775,13 +858,23 @@ class DecisionEngine:
             merged_ui_schema["grounding_status"] = str(req.facts["_grounding_status"])
         elif grounded_evidence_refs and "grounding_status" not in merged_ui_schema:
             merged_ui_schema["grounding_status"] = "verified_data"
+
+        # 沙盘演练态 vs 正式签批态双态隔离：含未签认参考假设时锁定为 sandbox（L1 仅参考），签认后解锁正式 L2/L3
+        g_status_final = str(merged_ui_schema.get("grounding_status") or "")
+        if g_status_final in ("hypothetical_only", "mixed_assumptions") and not req.assumptions_attested:
+            eff_governance_tier = "sandbox"
+            eff_out_autonomy = "L1"
+        else:
+            eff_governance_tier = "governed"
+            eff_out_autonomy = eff_autonomy
+
         out = DecisionOutput(
             decision_id=decision_id,
             request_id=req.request_id,
             decision_domain=eff_domain,
             session_id=req.session_id,
             status=final_status,  # type: ignore[arg-type]
-            autonomy_level=eff_autonomy,
+            autonomy_level=eff_out_autonomy,  # type: ignore[arg-type]
             method_used=MethodUsed(
                 method_id=spec.method_id,
                 version=spec.version,
@@ -798,7 +891,7 @@ class DecisionEngine:
             missing_inputs=[],
             refusal_reason=refusal_reason,
             contention_warnings=contention_warnings,
-            hitl_required=eff_autonomy in ("L1", "L2"),
+            hitl_required=eff_out_autonomy in ("L1", "L2"),
             required_approver_role=(
                 " / ".join(dict.fromkeys([base_approver_role, *ontology_approver_roles]))
                 if ontology_approver_roles
@@ -809,6 +902,9 @@ class DecisionEngine:
             valid_until=valid_until_iso,
             fact_fingerprint=fact_fp,
             shadow_mode=req.shadow,
+            governance_tier=eff_governance_tier,  # type: ignore[arg-type]
+            economic_audit=econ_audit,
+            dimensional_checks=dim_issues,
             stage_trace=stage_trace,
             ui_schema=merged_ui_schema,
         )

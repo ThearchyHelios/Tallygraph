@@ -1296,6 +1296,22 @@ export function GovernanceActionBar({
         </div>
       )}
 
+      {output.governance_tier === 'sandbox' && (
+        <div
+          className="flex items-start gap-2 rounded-md border px-3 py-2 text-2xs"
+          style={{
+            borderColor: 'color-mix(in srgb, var(--st-waiting) 50%, var(--border))',
+            background: 'var(--st-waiting-soft)',
+          }}
+          data-decision-sandbox-lock-banner=""
+        >
+          <AlertTriangle size={13} className="mt-0.5 shrink-0 text-[var(--st-waiting)]" aria-hidden />
+          <div className="leading-relaxed text-fg">
+            <strong>沙盘演练态（已锁定只读参考）</strong>：本决策包含未签认的业务参考假设，系统已自动降级为 L1，禁止发起正式审批或触发外部系统写回。如需正式签批，请返回「推演工作台」核对并勾选签认业务假设后重新推演。
+          </div>
+        </div>
+      )}
+
       <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
         {onRollback
           && execResult
@@ -1319,8 +1335,12 @@ export function GovernanceActionBar({
               撤销并补偿回滚
             </button>
         )}
-        {output.autonomy_level === 'L1' ? (
-          <span className="text-2xs text-faint">L1 级决策仅做只读推演，不开放自动执行按钮。</span>
+        {output.governance_tier === 'sandbox' || output.autonomy_level === 'L1' ? (
+          <span className="text-2xs text-faint">
+            {output.governance_tier === 'sandbox'
+              ? '沙盘演练态（L1 仅参考）已禁止正式签批与外部写回。'
+              : 'L1 级决策仅做只读推演，不开放自动执行按钮。'}
+          </span>
         ) : output.autonomy_level === 'L4' ? (
           <span className="text-2xs text-faint">L4 实时控制回路请由专用低延迟控制器接管。</span>
         ) : (

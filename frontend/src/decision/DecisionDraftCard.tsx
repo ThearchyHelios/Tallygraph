@@ -27,6 +27,10 @@ export interface DecisionDraftCardProps {
   editableOptions: HarnessDecisionEditableOption[]
   mcTrials: number
   running: boolean
+  assumptionsAttested?: boolean
+  allowNegativeRoiSubsidy?: boolean
+  onChangeAssumptionsAttested?: (attested: boolean) => void
+  onChangeAllowNegativeRoiSubsidy?: (allow: boolean) => void
   onChangeFactValue: (key: string, value: number) => void
   onChangePolicyValue: (key: string, value: number) => void
   onChangeOptionSummary: (optionId: string, summary: string) => void
@@ -35,6 +39,10 @@ export interface DecisionDraftCardProps {
 }
 
 const SOURCE_BADGE: Record<string, { label: string; cls: string }> = {
+  governed_blueprint: {
+    label: '企业受管决策蓝图（已审公式与量纲）',
+    cls: 'border-[var(--st-done)]/40 bg-[var(--st-done-soft)] text-[var(--st-done)]',
+  },
   llm_semantic_plus_deterministic_ast: {
     label: 'AI 语义建模 + 确定性引擎验证',
     cls: 'border-[var(--accent)]/40 bg-accent-soft/20 text-[var(--accent)]',
@@ -70,13 +78,17 @@ export function DecisionDraftCard({
   editableOptions,
   mcTrials,
   running,
+  assumptionsAttested = false,
+  allowNegativeRoiSubsidy = false,
+  onChangeAssumptionsAttested,
+  onChangeAllowNegativeRoiSubsidy,
   onChangeFactValue,
   onChangePolicyValue,
   onChangeOptionSummary,
   onRunConfirmed,
   onClose,
 }: DecisionDraftCardProps) {
-  const badge = SOURCE_BADGE[draft.modeling_source] ?? SOURCE_BADGE.template_fallback
+  const badge = SOURCE_BADGE[draft.modeling_source ?? 'template_fallback'] ?? SOURCE_BADGE.template_fallback
   const req = draft.decision_request ?? {}
   const reqFacts = (req.facts as Record<string, unknown>) ?? {}
   const formulas = (reqFacts.metric_formulas as Record<string, string>) ?? {}
@@ -401,10 +413,55 @@ export function DecisionDraftCard({
         </details>
       )}
 
+      {/* 治理分级签认与经济学理智护栏开关 */}
+      <div className="space-y-2 rounded-md border bg-bg p-3 text-2xs" data-decision-draft-governance="">
+        {draft.needs_fact_confirmation && onChangeAssumptionsAttested && (
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <label className="flex min-w-0 flex-1 cursor-pointer items-start gap-2 text-fg">
+              <input
+                type="checkbox"
+                className="mt-0.5 accent-[var(--accent)]"
+                checked={assumptionsAttested}
+                onChange={(e) => onChangeAssumptionsAttested(e.target.checked)}
+                data-decision-attest-assumptions=""
+              />
+              <span className="leading-relaxed">
+                <strong className="font-semibold">我已核对并签认以上业务参考假设</strong>
+                ，允许进入正式待签批流程（未勾选时系统自动锁定为「沙盘演练态 · L1 仅参考」，禁止提交审批与写回业务系统）
+              </span>
+            </label>
+            <span
+              className="shrink-0 rounded px-2 py-0.5 font-medium"
+              style={{
+                color: assumptionsAttested ? 'var(--st-done)' : 'var(--st-waiting)',
+                background: assumptionsAttested ? 'var(--st-done-soft)' : 'var(--st-waiting-soft)',
+              }}
+              data-decision-draft-tier-badge={assumptionsAttested ? 'governed' : 'sandbox'}
+            >
+              {assumptionsAttested ? '正式受管态（L2 可签批）' : '沙盘演练态（L1 仅参考）'}
+            </span>
+          </div>
+        )}
+        {onChangeAllowNegativeRoiSubsidy && (
+          <label className="flex cursor-pointer items-start gap-2 text-dim">
+            <input
+              type="checkbox"
+              className="mt-0.5 accent-[var(--accent)]"
+              checked={allowNegativeRoiSubsidy}
+              onChange={(e) => onChangeAllowNegativeRoiSubsidy(e.target.checked)}
+              data-decision-allow-subsidy=""
+            />
+            <span className="leading-relaxed">
+              允许战略补贴试算（默认开启经济学理智门禁：自动拦截净回报为负或隐含单位成本畸高的投入方案，防止亏本方案击败维持现状）
+            </span>
+          </label>
+        )}
+      </div>
+
       {/* 主操作栏 */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-3">
         <span className="text-2xs text-dim">
-          确认后由确定性引擎执行 {mcTrials.toLocaleString('zh-CN')} 次情景仿真，输出胜率、最差情景底线与签批建议。
+          确认后由确定性引擎执行 {mcTrials.toLocaleString('zh-CN')} 次情景仿真，输出胜率、最差情景底线、经济性审计与签批建议。
         </span>
         <button
           type="button"
@@ -414,7 +471,11 @@ export function DecisionDraftCard({
           data-decision-confirm-draft-run=""
         >
           {running ? <Spinner size={12} /> : <Play size={12} aria-hidden />}
-          {running ? '后台推演执行中…' : `确认参数，执行 ${mcTrials.toLocaleString('zh-CN')} 次确定性推演`}
+          {running
+            ? '后台推演执行中…'
+            : draft.needs_fact_confirmation && !assumptionsAttested
+              ? `沙盘演练执行 ${mcTrials.toLocaleString('zh-CN')} 次推演（L1 参考）`
+              : `签认参数，执行 ${mcTrials.toLocaleString('zh-CN')} 次正式推演`}
         </button>
       </div>
     </div>

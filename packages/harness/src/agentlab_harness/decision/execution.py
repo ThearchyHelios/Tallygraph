@@ -639,6 +639,17 @@ async def execute_decision_stage6(
             f"决策 `{decision.decision_id}` 已按方案 `{prev_opt}` 完成执行，禁止使用新幂等键重复执行"
         )
 
+    # 0.5 沙盘演练态硬隔离（含未经业务签认假设的模型严禁直接进入正式审批或生产写回）
+    if getattr(decision, "governance_tier", "governed") == "sandbox" and not bool(exec_req.shadow or decision.shadow_mode):
+        return DecisionExecutionResult(
+            decision_id=decision.decision_id,
+            option_id=option.option_id,
+            state="read_only_l1",
+            autonomy_level="L1",
+            shadow_mode=True,
+            message="沙盘演练态隔离拦截：当前决策包含尚未经业务负责人签认的参考假设，仅支持沙盘对比参考，不可发起正式审批或触发外部写回；请先在模型核对卡签认业务假设后重新生成正式决策。",
+        )
+
     # 1. L1 只读支持 & L4 高频热路径硬拒绝
     if autonomy == "L1":
         return DecisionExecutionResult(

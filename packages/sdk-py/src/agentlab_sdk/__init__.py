@@ -201,6 +201,10 @@ class _DecisionsNamespace:
         self._c = client
 
     methods = lambda self, *, domain=None: self._c.list_decision_methods(domain=domain)  # noqa: E731
+    list_blueprints = lambda self, *, status=None, industry=None: self._c.list_decision_blueprints(status=status, industry=industry)  # noqa: E731
+    create_blueprint = lambda self, spec: self._c.create_decision_blueprint(spec)  # noqa: E731
+    delete_blueprint = lambda self, blueprint_id: self._c.delete_decision_blueprint(blueprint_id)  # noqa: E731
+    solidify_blueprint = lambda self, decision_id, **kw: self._c.solidify_decision_blueprint(decision_id, **kw)  # noqa: E731
     evaluate = lambda self, request: self._c.evaluate_decision(request)  # noqa: E731
     stream_evaluate = lambda self, request: self._c.stream_evaluate_decision(request)  # noqa: E731
     draft = lambda self, **kw: self._c.draft_decision(**kw)  # noqa: E731
@@ -964,6 +968,40 @@ class AsyncHarnessClient:
             },
         )
 
+    async def list_decision_blueprints(
+        self,
+        *,
+        status: str | None = None,
+        industry: str | None = None,
+    ) -> list[dict[str, Any]]:
+        params: dict[str, Any] = {}
+        if status:
+            params["status"] = status
+        if industry:
+            params["industry"] = industry
+        data = await self._json("GET", "/api/harness/decision-blueprints", params=params or None)
+        return list(data.get("blueprints") or [])
+
+    async def create_decision_blueprint(self, spec: dict[str, Any]) -> dict[str, Any]:
+        return await self._json("POST", "/api/harness/decision-blueprints", json=spec)
+
+    async def delete_decision_blueprint(self, blueprint_id: str) -> dict[str, Any]:
+        return await self._json("DELETE", f"/api/harness/decision-blueprints/{blueprint_id}")
+
+    async def solidify_decision_blueprint(
+        self,
+        decision_id: str,
+        *,
+        name: str | None = None,
+        industry: str = "企业固化蓝图",
+        description: str = "",
+    ) -> dict[str, Any]:
+        return await self._json(
+            "POST",
+            f"/api/harness/decisions/{decision_id}/solidify-blueprint",
+            json={"name": name, "industry": industry, "description": description},
+        )
+
     async def draft_decision(
         self,
         *,
@@ -976,6 +1014,8 @@ class AsyncHarnessClient:
         turn_id: str | None = None,
         mc_trials: int = 100_000,
         use_llm: bool = True,
+        blueprint_id: str | None = None,
+        force_draft: bool = False,
     ) -> dict[str, Any]:
         return await self._json(
             "POST",
@@ -990,6 +1030,8 @@ class AsyncHarnessClient:
                 "turn_id": turn_id,
                 "mc_trials": mc_trials,
                 "use_llm": use_llm,
+                "blueprint_id": blueprint_id,
+                "force_draft": force_draft,
             },
         )
 
@@ -1449,6 +1491,18 @@ class HarnessClient:
 
     def draft_decision(self, **kwargs: Any) -> dict[str, Any]:
         return self._run(self._async.draft_decision(**kwargs))
+
+    def list_decision_blueprints(self, *, status: str | None = None, industry: str | None = None) -> list[dict[str, Any]]:
+        return self._run(self._async.list_decision_blueprints(status=status, industry=industry))
+
+    def create_decision_blueprint(self, spec: dict[str, Any]) -> dict[str, Any]:
+        return self._run(self._async.create_decision_blueprint(spec))
+
+    def delete_decision_blueprint(self, blueprint_id: str) -> dict[str, Any]:
+        return self._run(self._async.delete_decision_blueprint(blueprint_id))
+
+    def solidify_decision_blueprint(self, decision_id: str, **kwargs: Any) -> dict[str, Any]:
+        return self._run(self._async.solidify_decision_blueprint(decision_id, **kwargs))
 
     def get_decision_grounding_catalog(self, *, turn_id: str | None = None) -> dict[str, Any]:
         return self._run(self._async.get_decision_grounding_catalog(turn_id=turn_id))

@@ -1861,11 +1861,97 @@ class DecisionDraftBody(BaseModel):
     turn_id: str | None = None
     mc_trials: int = Field(default=100_000, ge=100, le=500_000)
     use_llm: bool = True
+    blueprint_id: str | None = None
+    force_draft: bool = False
+
+
+class CreateDecisionBlueprintBody(BaseModel):
+    name: str
+    key: str = ""
+    industry: str = "企业自定义"
+    description: str = ""
+    decision_domain: str = "general.scenario_decision"
+    method_id: str = "universal-scenario-decision@1.0.0"
+    approver_role: str = "业务负责人与财务分析联合审批"
+    default_autonomy: str = "L2"
+    bound_metrics: list[str] = Field(default_factory=list)
+    bound_entities: list[str] = Field(default_factory=list)
+    fact_definitions: list[dict[str, Any]] = Field(default_factory=list)
+    policy_definitions: list[dict[str, Any]] = Field(default_factory=list)
+    options_spec: list[dict[str, Any]] = Field(default_factory=list)
+    metric_formulas: dict[str, str] = Field(default_factory=dict)
+    ui_metrics_spec: list[dict[str, Any]] = Field(default_factory=list)
+    objectives: list[dict[str, Any]] = Field(default_factory=list)
+    hard_constraints: list[str] = Field(default_factory=list)
+    stress_distributions: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class SolidifyBlueprintBody(BaseModel):
+    name: str | None = None
+    industry: str = "企业固化蓝图"
+    description: str = ""
+
+
+@router.get("/decision-blueprints")
+async def api_list_decision_blueprints(
+    status: str | None = Query(default=None),
+    industry: str | None = Query(default=None),
+) -> dict[str, Any]:
+    rows = _decisions().blueprints.list(status=status, industry=industry)
+    return {"count": len(rows), "blueprints": rows}
+
+
+@router.post("/decision-blueprints")
+async def api_create_decision_blueprint(body: CreateDecisionBlueprintBody) -> dict[str, Any]:
+    owner, is_restr, _ = _current_owner()
+    if is_restr:
+        raise HTTPException(status_code=403, detail="受限访问密钥无权创建全局受管决策蓝图")
+    try:
+        return _decisions().blueprints.create(body.model_dump(), actor=owner or "operator")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.delete("/decision-blueprints/{blueprint_id}")
+async def api_delete_decision_blueprint(blueprint_id: str) -> dict[str, Any]:
+    _, is_restr, _ = _current_owner()
+    if is_restr:
+        raise HTTPException(status_code=403, detail="受限访问密钥无权删除受管决策蓝图")
+    try:
+        deleted = _decisions().blueprints.delete(blueprint_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"未找到决策蓝图 `{blueprint_id}`")
+    return {"ok": True, "blueprint_id": blueprint_id}
+
+
+@router.post("/decisions/{decision_id}/solidify-blueprint")
+async def api_solidify_decision_blueprint(decision_id: str, body: SolidifyBlueprintBody) -> dict[str, Any]:
+    owner, is_restr, _ = _current_owner()
+    if is_restr:
+        raise HTTPException(status_code=403, detail="受限访问密钥无权将决策固化为受管企业蓝图")
+    try:
+        rec = _decisions().logs.get(decision_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    _assert_decision_owner(rec)
+    try:
+        bp = _decisions().blueprints.solidify_from_log(
+            rec,
+            name=body.name,
+            industry=body.industry,
+            description=body.description,
+            actor=owner or "operator",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {"ok": True, "blueprint": bp}
 
 
 @router.post("/decisions/draft")
 async def api_draft_decision(body: DecisionDraftBody) -> dict[str, Any]:
-    """从自然语言业务问题、数据源表、受管口径或问数轮次自动起草结构化可执行决策模型（支持十万级向量化仿真）。"""
+    """从自然语言业务问题、数据源表、受管口径、受管蓝图或问数轮次起草结构化可执行决策模型（支持 Gate 1 定界与十万级向量化仿真）。"""
     from agentlab_harness.decision.composer import draft_decision_from_problem_or_data
 
     return await draft_decision_from_problem_or_data(
@@ -1878,6 +1964,9 @@ async def api_draft_decision(body: DecisionDraftBody) -> dict[str, Any]:
         turn_id=body.turn_id,
         mc_trials=body.mc_trials,
         use_llm=body.use_llm,
+        blueprint_id=body.blueprint_id,
+        force_draft=body.force_draft,
+        blueprint_store=_decisions().blueprints,
     )
 
 
@@ -1903,10 +1992,19 @@ async def api_decision_grounding_catalog(
         principal = deps.current_principal()
         async with SessionLocal() as db:
             allowed_sids = await _allowed_source_ids(db)
+            from agentlab_harness.decision.semantics import classify_metric_decisionability
+
             m_rows = await list_metrics(db, status="enabled")
             for m in m_rows:
                 if allowed_sids is not None and m.source_id not in allowed_sids:
                     continue
+                cls = classify_metric_decisionability(
+                    key=m.key,
+                    name=m.name,
+                    description=m.description or "",
+                    table_name=getattr(m, "table_name", "") or "",
+                    unit=m.unit or "",
+                )
                 metrics_out.append(
                     {
                         "key": m.key,
@@ -1915,8 +2013,13 @@ async def api_decision_grounding_catalog(
                         "description": m.description or "",
                         "source_id": m.source_id,
                         "uri": f"metric://{m.key}",
+                        "decision_role": cls["decision_role"],
+                        "decision_role_label": cls["decision_role_label"],
+                        "actionable": cls["actionable"],
+                        "dimension": cls["dimension"],
                     }
                 )
+            metrics_out.sort(key=lambda x: (0 if x.get("actionable", True) else 1, x["name"]))
 
             e_rows = await list_entities(db)
             for ent in e_rows:
@@ -2023,6 +2126,7 @@ async def api_decision_grounding_catalog(
         "entities": entities_out,
         "datasources": datasources_out,
         "caliber_workflows": calibers_out,
+        "blueprints": _decisions().blueprints.list(status="published"),
         "turn_context": turn_context_out,
     }
 

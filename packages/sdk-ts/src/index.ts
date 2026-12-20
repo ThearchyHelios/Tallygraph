@@ -51,6 +51,9 @@ export interface DecisionOutput {
   manifest_hash?: string | null
   status: DecisionStatus
   autonomy_level: AutonomyLevel
+  governance_tier?: 'sandbox' | 'governed'
+  economic_audit?: Record<string, unknown> | null
+  dimensional_checks?: Array<{ expr: string; severity: string; message: string }>
   method_used?: {
     method_id: string
     version: string
@@ -968,6 +971,38 @@ export function createHarnessClient(options: HarnessClientOptions = {}) {
         requestJson<{ count: number; methods: DecisionMethodDescriptor[] }>(
           domain ? `/api/harness/decision-methods?domain=${encodeURIComponent(domain)}` : '/api/harness/decision-methods',
         ),
+      blueprints: {
+        list: (opts: { status?: string; industry?: string } = {}) => {
+          const qs = new URLSearchParams()
+          if (opts.status) qs.set('status', opts.status)
+          if (opts.industry) qs.set('industry', opts.industry)
+          const suffix = qs.toString() ? `?${qs.toString()}` : ''
+          return requestJson<{ count: number; blueprints: Array<Record<string, unknown>> }>(
+            `/api/harness/decision-blueprints${suffix}`,
+          )
+        },
+        create: (spec: Record<string, unknown>) =>
+          requestJson<Record<string, unknown>>('/api/harness/decision-blueprints', {
+            method: 'POST',
+            body: JSON.stringify(spec),
+          }),
+        delete: (blueprintId: string) =>
+          requestJson<{ ok: boolean; blueprint_id: string }>(
+            `/api/harness/decision-blueprints/${encodeURIComponent(blueprintId)}`,
+            { method: 'DELETE' },
+          ),
+      },
+      solidifyBlueprint: (
+        decisionId: string,
+        body: { name?: string; industry?: string; description?: string } = {},
+      ) =>
+        requestJson<{ ok: boolean; blueprint: Record<string, unknown> }>(
+          `/api/harness/decisions/${encodeURIComponent(decisionId)}/solidify-blueprint`,
+          {
+            method: 'POST',
+            body: JSON.stringify(body),
+          },
+        ),
       draft: (body: {
         mode?: 'problem' | 'data' | 'turn'
         problem?: string
@@ -978,6 +1013,8 @@ export function createHarnessClient(options: HarnessClientOptions = {}) {
         turn_id?: string
         mc_trials?: number
         use_llm?: boolean
+        blueprint_id?: string
+        force_draft?: boolean
       }) =>
         requestJson<Record<string, unknown>>('/api/harness/decisions/draft', {
           method: 'POST',
