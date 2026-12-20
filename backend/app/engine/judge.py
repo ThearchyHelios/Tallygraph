@@ -74,7 +74,15 @@ from app.engine import spend
 from app.engine.nodes.llm import _split_structured, _usage_of
 from app.engine.state import message_text
 from app.providers import catalog as pricing
-from app.providers.budget import BudgetFallback, budget_refused, cut_off, cut_words, error_usage, truncated_error
+from app.providers.budget import (
+    BudgetFallback,
+    MAX_OUTPUT_TOKENS,
+    budget_refused,
+    cut_off,
+    cut_words,
+    error_usage,
+    truncated_error,
+)
 from app.providers.factory import ModelSpec, ProviderNotConfigured, get_chat_model
 
 logger = logging.getLogger(__name__)
@@ -110,11 +118,10 @@ BATCH_SIZE = 8
 #: 一波最多几批同时问：几批共用剩下的时长，句数上限内的句子一两波就判完。第一批单独问：接入调不通（鉴权、
 #: 网关挂了）时只撞这一次，不让一整波一起失败
 PARALLEL_BATCHES = 4
-#: 裁判（和核查：api/settings.py 的 verify_model_spec、engine/verify_agent.py 沿用这一档）的输出额度。thinking 关掉只对
-#: Anthropic 有用：经 OpenAI 兼容接入的推理模型（DeepSeek、GLM、Kimi 这一类）收不到 thinking=off，思考算在额度里，原来的
-#: 4096 常常想完就没额度写判定了（cite_fields 的抽取在 2026-10 撞过同一堵墙，那边也改成了 16384）。16384 是常见网关、
-#: 模型接受的输出上限里偏大的一档（GPT-4o 的上限就是它）；更小的服务方会拒收，那时退回 FALLBACK_MAX_TOKENS
-MAX_TOKENS = 16384
+#: 裁判（和核查：api/settings.py 的 verify_model_spec、engine/verify_agent.py 沿用这一档）的输出额度（128K）。
+#: thinking 关掉只对 Anthropic 有用：经 OpenAI 兼容接入的推理模型思考算在额度里，放开至 128K；
+#: 更小的服务方会拒收，那时退回 FALLBACK_MAX_TOKENS
+MAX_TOKENS = MAX_OUTPUT_TOKENS
 #: 服务方嫌 MAX_TOKENS 太大（400 / 422，报错里有 max_tokens 一类字样）时退回这个：原来的额度，各家都收。之后的调用都用它
 FALLBACK_MAX_TOKENS = 4096
 #: 证据摘录：SQL 前几个字、每次查询最多几行几列、每段知识库片段最多几个字、整份引用的检索给几段。

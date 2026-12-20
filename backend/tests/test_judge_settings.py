@@ -167,7 +167,7 @@ async def test_the_judge_model_priority():
     async with SessionLocal() as session:
         spec = await judge_model_spec(session, None)
         assert (spec.provider, spec.model) == (None, None), "什么都没配：默认 provider"
-        assert spec.thinking == "off" and spec.max_tokens == MAX_TOKENS == 16384
+        assert spec.thinking == "off" and spec.max_tokens == MAX_TOKENS == 131072
 
         session.add(Setting(key="copilot", value={"provider": "", "model": "copilot-model"}))
         await session.commit()

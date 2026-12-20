@@ -342,3 +342,45 @@ async def test_a_streaming_rejection_is_remembered_too():
     assert [c.content async for c in BudgetFallback(again, Model("small", stream=[AIMessageChunk(content="c")]),
                                                     key=key).astream(["问"])] == ["c"]
     assert again.calls == []
+
+
+async def test_default_128k_ceiling_and_wrap_budget_fallback():
+    """全项目统一 128K 上限与 wrap_budget_fallback 包装器行为。"""
+    from app.providers.budget import DEFAULT_FALLBACK_MAX_TOKENS, MAX_OUTPUT_TOKENS, wrap_budget_fallback
+    from app.providers.factory import ModelSpec
+    from app.providers.mock_model import MockChatModel
+
+    assert MAX_OUTPUT_TOKENS == 131072
+    assert DEFAULT_FALLBACK_MAX_TOKENS == 8192
+
+    # 演示模型、已包过或额度本身 <= fallback 的模型原样返回
+    mock = MockChatModel(model_name="mock-fast")
+    big_spec = ModelSpec(provider="gw", model="reasoner-128k", max_tokens=MAX_OUTPUT_TOKENS)
+    assert wrap_budget_fallback(mock, big_spec, "mock-fast") is mock
+    small_spec = ModelSpec(provider="gw", model="small-m", max_tokens=4096)
+    plain_small = Model("plain-small", max_tokens=4096)
+    assert wrap_budget_fallback(plain_small, small_spec, "small-m", fallback=8192) is plain_small
+
+    # 128K 被拒时延迟通过 get_model 构建 8192 兜底模型并记住该接入+模型+额度
+    seen_specs: list[ModelSpec] = []
+    fallback_model = Model("fallback-8k", max_tokens=8192)
+
+    async def fake_loader(_session, spec):
+        seen_specs.append(spec)
+        return fallback_model, "reasoner-128k"
+
+    big = Model("big-128k", fail=Rejected("max_tokens: 131072 > 8192"), max_tokens=MAX_OUTPUT_TOKENS)
+    wrapped = wrap_budget_fallback(big, big_spec, "reasoner-128k", get_model=fake_loader)
+    assert isinstance(wrapped, BudgetFallback)
+    assert wrapped.max_tokens == 131072
+    assert (await wrapped.ainvoke(["问"])).content == "fallback-8k"
+    assert wrapped.max_tokens == 8192
+    assert [s.max_tokens for s in seen_specs] == [8192]
+    assert wrap_budget_fallback(wrapped, big_spec, "reasoner-128k", get_model=fake_loader) is wrapped
+
+    # 同 key 新建的包装器直接走小额度，不再先撞一次 128K
+    second_big = Model("second-big", fail=Rejected("max_tokens: 131072 > 8192"), max_tokens=MAX_OUTPUT_TOKENS)
+    second = wrap_budget_fallback(second_big, big_spec, "reasoner-128k", get_model=fake_loader)
+    assert second.max_tokens == 8192
+    assert (await second.ainvoke(["再问"])).content == "fallback-8k"
+    assert second_big.calls == []

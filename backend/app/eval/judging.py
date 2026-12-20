@@ -21,12 +21,14 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
+from app.providers.budget import MAX_OUTPUT_TOKENS, wrap_budget_fallback
+
 #: 结论裁判按句数分（judge.COUNT_KEYS 里评测关心的几种，unsupported 是旧数据，并进 contradicted）
 CLAIM_KEYS = ("supported", "partial", "contradicted", "insufficient", "unjudged")
 #: 文字要点一次最多交给裁判多少字的答案
 ANSWER_CHARS = 6000
-#: 文字要点的输出额度、时限
-POINTS_MAX_TOKENS = 2048
+#: 文字要点的输出额度（128K）、时限
+POINTS_MAX_TOKENS = MAX_OUTPUT_TOKENS
 POINTS_TIMEOUT_S = 90
 
 POINTS_SYSTEM_PROMPT = """\
@@ -129,8 +131,9 @@ async def judge_points(question: str, answer: str, expectations: Sequence[Mappin
     try:
         async with SessionLocal() as session:
             spec = await judge_model_spec(session, None)
-            model, model_id = await get_chat_model(session, spec.model_copy(update={
-                "max_tokens": POINTS_MAX_TOKENS, "timeout": POINTS_TIMEOUT_S}))
+            call_spec = spec.model_copy(update={"max_tokens": POINTS_MAX_TOKENS, "timeout": POINTS_TIMEOUT_S})
+            model, model_id = await get_chat_model(session, call_spec)
+        model = wrap_budget_fallback(model, call_spec, model_id, fallback=4096, get_model=get_chat_model)
     except Exception as e:  # noqa: BLE001 - 裁判模型没配好：照实写没有判
         return {"expectations": {}, "reason": f"裁判模型用不了：{describe_exception(e)}"}
     priced = find_pricing(model_id) is not None

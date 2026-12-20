@@ -271,7 +271,7 @@ async def test_model_follows_the_draft_setting_keeps_thinking_and_a_big_budget(m
 
     monkeypatch.setattr(factory, "build_chat_model", spy)
     model, model_id = await catalog_assistant.resolve_model(mem)
-    assert model_id == "模型甲" and model.max_tokens == catalog.MODEL_MAX_TOKENS == 32768
+    assert model_id == "模型甲" and model.max_tokens == catalog.MODEL_MAX_TOKENS == 131072
     mine = specs[-2:]                      # 前两份是 catalog.resolve_draft_model 查能不能用时建的
     assert [s.max_tokens for s in mine] == [catalog.MODEL_MAX_TOKENS, catalog.MODEL_FALLBACK_MAX_TOKENS]
     assert all(s.thinking is None and s.temperature == 0 and s.max_retries == 0 for s in mine)

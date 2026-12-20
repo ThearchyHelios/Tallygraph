@@ -38,7 +38,12 @@ from app.engine.state import message_text
 # 额度用完的认法、退回小额度的做法挪到了 providers/budget.py（核查、证据裁判也用），这里留着老名字；
 # _BUDGET_WORDS 另有 data/recipe_ai.py 的测试拿来比对
 from app.providers.budget import BUDGET_WORDS as _BUDGET_WORDS  # noqa: F401
-from app.providers.budget import BudgetFallback as _BudgetFallback, cut_off as _cut_off
+from app.providers.budget import (
+    BudgetFallback as _BudgetFallback,
+    MAX_OUTPUT_TOKENS,
+    cut_off as _cut_off,
+    wrap_budget_fallback,
+)
 from app.providers.factory import ModelSpec, ProviderNotConfigured, get_chat_model
 from app.tools.registry import all_specs
 
@@ -745,7 +750,7 @@ def _with_history(user: str, history: str) -> str:
 
 
 async def copilot_model_spec(
-    session: AsyncSession, payload: GenerateIn, *, max_tokens: int = 8192
+    session: AsyncSession, payload: GenerateIn, *, max_tokens: int = MAX_OUTPUT_TOKENS
 ) -> ModelSpec:
     """决定 Copilot 用哪个模型。
 
@@ -1350,9 +1355,9 @@ async def catalog_patch_op(op: dict[str, Any], sources: list[Any]) -> dict[str, 
     }
 
 
-#: 流式改图的输出额度。会思考的模型（DeepSeek、Claude 的 adaptive thinking）思考也算在里面：
-#: 8192 时复杂的改图常常想完就没额度了，正文一个字没写（2026-09 部署实例上同类请求 5 轮坏了 4 轮）
-COPILOT_MAX_TOKENS = 32768
+#: 流式改图的输出额度（128K）。会思考的模型（DeepSeek、Claude 的 adaptive thinking）思考也算在里面：
+#: 额度放开到 128K，避免复杂改图在推理阶段就耗尽额度；服务方不收大额度时自动退回 _FALLBACK_MAX_TOKENS
+COPILOT_MAX_TOKENS = MAX_OUTPUT_TOKENS
 #: 服务方不收大额度时退回这个（原来的默认值）。退回的做法（_BudgetFallback：只在还没吐出任何东西时重来，
 #: 之后的调用即自查修正轮都用小的）和截断的认法（_cut_off）在 providers/budget.py，核查、证据裁判也用它
 _FALLBACK_MAX_TOKENS = 8192
@@ -3478,14 +3483,13 @@ async def explain(
 ) -> dict[str, str]:
     """用大白话讲清楚一张图在干什么。接手别人的编排时很有用。"""
     try:
-        model, _ = await get_chat_model(
+        spec = await copilot_model_spec(
             session,
-            await copilot_model_spec(
-                session,
-                GenerateIn(instruction="_", provider=payload.provider, model=payload.model),
-                max_tokens=2048,
-            ),
+            GenerateIn(instruction="_", provider=payload.provider, model=payload.model),
+            max_tokens=MAX_OUTPUT_TOKENS,
         )
+        model, model_id = await get_chat_model(session, spec)
+        model = wrap_budget_fallback(model, spec, model_id, fallback=4096, get_model=get_chat_model)
     except ProviderNotConfigured as e:
         raise HTTPException(400, _unconfigured(e)) from e
 
@@ -3653,8 +3657,9 @@ async def review_of_run(session: AsyncSession, run: Any, *, question: str, provi
     try:
         spec = await copilot_model_spec(session, GenerateIn(
             instruction="review", provider=provider, model=model,
-        ), max_tokens=4096)
-        chat_model, _ = await get_chat_model(session, spec)
+        ), max_tokens=MAX_OUTPUT_TOKENS)
+        chat_model, model_id = await get_chat_model(session, spec)
+        chat_model = wrap_budget_fallback(chat_model, spec, model_id, fallback=4096, get_model=get_chat_model)
     except (ProviderNotConfigured, HTTPException) as e:
         # 没配模型不该让这一轮挂掉：规则层已经知道出了什么事，照样说得出话
         return done(rv.ReviewResult(

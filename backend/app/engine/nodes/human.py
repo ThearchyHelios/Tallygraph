@@ -13,6 +13,7 @@ from app.engine.replay import ask, once
 from app.engine.schema import reject_targets
 from app.engine.state import GraphState, merge_usage, message_text, template_context
 from app.providers import catalog
+from app.providers.budget import MAX_OUTPUT_TOKENS, wrap_budget_fallback
 from app.providers.factory import ModelSpec, get_chat_model
 
 
@@ -359,11 +360,14 @@ def _coerce_json(raw: Any) -> tuple[Any, str | None]:
 async def _repair(raw: Any, schema: dict[str, Any], errors: list[str],
                   ctx: NodeContext) -> tuple[str, dict[str, Any]]:
     """让模型只改格式地重写一遍。返回 (重写的文本, 这次调用的用量)。"""
+    repair_spec = ModelSpec(
+        provider=ctx.cfg("provider"),
+        model=ctx.cfg("model"),
+        max_tokens=int(ctx.cfg("max_tokens") or MAX_OUTPUT_TOKENS),
+    )
     async with SessionLocal() as session:
-        model, model_id = await get_chat_model(
-            session,
-            ModelSpec(provider=ctx.cfg("provider"), model=ctx.cfg("model"), max_tokens=4096),
-        )
+        model, model_id = await get_chat_model(session, repair_spec)
+    model = wrap_budget_fallback(model, repair_spec, model_id, fallback=4096, get_model=get_chat_model)
     prompt = (
         "下面这段输出没有通过 JSON Schema 校验，请只调整格式后重新输出。\n\n"
         "规矩：你只能搬运原始输出里已经有的值，不许补数据。原始输出里没有的值一律填 null，"

@@ -207,7 +207,7 @@ async def test_the_judge_model_runs_without_thinking(monkeypatch, stored):
                                                                        max_tokens=64000),
                     budget=Budget(max_claims=None, max_cost_usd=None, timeout_s=30, daily_max_usd=None))
     [spec] = judge.specs
-    assert spec.thinking == "off" and spec.max_tokens == MAX_TOKENS == 16384
+    assert spec.thinking == "off" and spec.max_tokens == MAX_TOKENS == 131072
     assert spec.model == PRICED and spec.timeout and spec.timeout <= 30
 
 

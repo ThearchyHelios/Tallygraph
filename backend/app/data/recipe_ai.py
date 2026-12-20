@@ -67,8 +67,10 @@ COPILOT_SETTING_KEY = _DRAFT_COPILOT_KEY
 AI_MAX_ATTEMPTS = 3
 #: 单次调用的超时（秒）；测试 monkeypatch 调小
 AI_TIMEOUT_S = 90
-#: 输出额度（与 copilot.COPILOT_MAX_TOKENS 同值）：会思考的模型的思考也算在里面，8192 时常常想完就没额度写正文
-AI_MAX_TOKENS = 32768
+from app.providers.budget import MAX_OUTPUT_TOKENS as _MAX_OUTPUT_TOKENS
+
+#: 输出额度（128K，与 copilot.COPILOT_MAX_TOKENS 同值）：会思考的模型的思考也算在里面，避免推理阶段耗尽额度
+AI_MAX_TOKENS = _MAX_OUTPUT_TOKENS
 #: 服务方嫌额度太大时退回这个（同 copilot._FALLBACK_MAX_TOKENS）
 AI_FALLBACK_MAX_TOKENS = 8192
 COMPRESS_MAX_CHARS_PER_SHEET = 12_000

@@ -1162,6 +1162,7 @@ async def _try_llm_compose_decision(
     """当工作区已配置真实模型接入时，调用语言模型进行业务语义建模，再交由 AST + 量纲确定性门禁校验。"""
     try:
         from langchain_core.messages import HumanMessage, SystemMessage
+        from app.providers.budget import DEFAULT_FALLBACK_MAX_TOKENS, MAX_OUTPUT_TOKENS, wrap_budget_fallback
         from app.providers.factory import ModelSpec, build_chat_model, resolve_provider
     except ImportError:
         return None, None, "独立运行模式未挂载模型接入"
@@ -1174,9 +1175,18 @@ async def _try_llm_compose_decision(
         return None, None, "当前工作区未启用外部语言模型接入"
 
     try:
-        # 预留充足 max_tokens（12000）兼顾思考型模型（reasoning_content）与紧凑 JSON 正文，不传不兼容的 thinking 参数
-        model = build_chat_model(provider, ModelSpec(temperature=0.1, max_tokens=12000))
+        # 放开 max_tokens 至 128K 兼顾思考型模型（reasoning_content）与完整建模 JSON 正文；
+        # 若上游模型接入不接受 128K，经 BudgetFallback 自动退回 8192，不传不兼容的 thinking 参数
         model_id = str(provider.default_model or provider.name or "configured_llm")
+        spec = ModelSpec(provider=provider.name, temperature=0.1, max_tokens=MAX_OUTPUT_TOKENS)
+        model = build_chat_model(provider, spec)
+        model = wrap_budget_fallback(
+            model,
+            spec,
+            model_id,
+            fallback=DEFAULT_FALLBACK_MAX_TOKENS,
+            provider=provider,
+        )
     except Exception as exc:  # noqa: BLE001
         return None, None, f"初始化模型失败：{exc}"
 

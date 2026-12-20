@@ -171,7 +171,7 @@ def _hollow(call: Call) -> Reply:
     return Reply(obj={"tables": [{"table": t} for t in call.asked]})
 
 
-def _exhausted(seg: str = "这一段", budget: int = 32768) -> str:
+def _exhausted(seg: str = "这一段", budget: int = catalog.MODEL_MAX_TOKENS) -> str:
     return D.REASON_EXHAUSTED.format(budget=budget, seg=seg)
 
 
@@ -262,12 +262,12 @@ async def test_splitting_stops_at_three_levels_and_five_columns(monkeypatch):
     assert len(model.calls) == 1 + 2 + 4 + 8, "40 → 20 → 10 → 5 列，最多拆三层"
     assert min(len(c.asked["wide40"][1] or []) for c in model.calls[1:]) == 5
     assert o.status == "failed" and o.items == 0
-    assert o.error == "模型的思考和输出用完了额度（32768 个 token），这一段没写出来；已拆小重试仍没写出"
+    assert o.error == f"模型的思考和输出用完了额度（{catalog.MODEL_MAX_TOKENS} 个 token），这一段没写出来；已拆小重试仍没写出"
 
     small = Scripted(lambda call: Reply(text="", finish="length"))
     got = await D.run_model_draft(small, _source({"t9": _table(9)}), ["t9"])
     assert len(small.calls) == 1, "不到 10 列拆不出两段 5 列"
-    assert got["t9"].error == "模型的思考和输出用完了额度（32768 个 token），这一段没写出来"
+    assert got["t9"].error == f"模型的思考和输出用完了额度（{catalog.MODEL_MAX_TOKENS} 个 token），这一段没写出来"
 
 
 async def test_one_part_makes_at_most_eight_calls(monkeypatch):
@@ -845,7 +845,7 @@ def test_reasons_are_joined_by_their_base():
     """(原因, 第几段)：同样的原因只说一次；同一个原因落在几段上写「这几段」，同一段拆出来的几块仍是「这一段」。
     「已拆小重试仍没写出」只跟在真拆过的那几段后面说：说到的段都拆过时不点名，只有一部分拆过时写「其中第几段」。"""
     W = D._Why
-    ex = D.REASON_EXHAUSTED.format(budget=32768, seg=D.SEG)
+    ex = D.REASON_EXHAUSTED.format(budget=catalog.MODEL_MAX_TOKENS, seg=D.SEG)
     assert D._join([(W(D.REASON_HOLLOW), 1), (W(D.REASON_HOLLOW, split=True), 2)]) == \
         D.REASON_HOLLOW + "；其中第 2 段已拆小重试仍没写出"
     assert D._join([(W(ex, split=True), 2), (W(D.REASON_HOLLOW), 1)]) == \

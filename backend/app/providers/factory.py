@@ -264,7 +264,13 @@ def build_chat_model(provider: Provider, spec: ModelSpec) -> BaseChatModel:
 
         # thinking 这类模型会先花 token 思考再输出正文；给太小的 max_tokens
         # 会出现"思考完就没额度写答案"，返回一条空正文。
-        kwargs.setdefault("max_tokens", 8192)
+        # Claude 4.6+（adaptive thinking）放开至 128K；旧一代 Claude 4 / 4.5 保留 8192 默认以兼容其手动思考预算上限。
+        from app.providers.budget import MAX_OUTPUT_TOKENS
+
+        kwargs.setdefault(
+            "max_tokens",
+            MAX_OUTPUT_TOKENS if catalog.supports_adaptive_thinking(model) else 8192,
+        )
 
         # 交错思考 —— 工具结果回来之后模型还能再想一段，而不是一轮开头想完
         # 就只剩埋头执行。串行跑工具时这一条最要紧：每一步之间本来就该重新
@@ -302,7 +308,7 @@ def build_chat_model(provider: Provider, spec: ModelSpec) -> BaseChatModel:
             # 没有思考可交错，header 就是一条什么都不做的空设置
             kwargs["thinking"] = {
                 "type": "enabled",
-                "budget_tokens": max(1024, int(kwargs["max_tokens"]) // 2),
+                "budget_tokens": min(65536, max(1024, int(kwargs["max_tokens"]) // 2)),
             }
             thinking_on = True
             # betas 会把调用改道 client.beta.messages。自建网关可能不认它，

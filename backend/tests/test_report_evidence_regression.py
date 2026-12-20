@@ -235,9 +235,9 @@ async def test_the_reported_run_shape_end_to_end(monkeypatch, store_db):
     evts = await events(row.id)
 
     # 1. 抽取：会员专项截断后重试成功；卡券核销两次都截断，字段为空值
-    assert world.extract_calls["member"] == [16384, 32768]
-    assert world.extract_calls["coupon"] == [16384, 32768]
-    assert world.extract_calls["store"] == world.extract_calls["campaign"] == [16384]
+    assert world.extract_calls["member"] == [65536, 131072]
+    assert world.extract_calls["coupon"] == [65536, 131072]
+    assert world.extract_calls["store"] == world.extract_calls["campaign"] == [65536]
     member = await output_of(row.id, "agent_member")
     assert member["data"]["first_store"] == world.first_rows["member"][0]
     assert member["data_evidence"]["first_store"]["status"] == "verified"

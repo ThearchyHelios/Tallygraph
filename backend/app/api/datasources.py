@@ -1634,6 +1634,7 @@ async def _infer_codes_via_llm(
     from langchain_core.messages import HumanMessage, SystemMessage
 
     from app.data.draft_model import DraftModelUnavailable, resolve_draft_provider
+    from app.providers.budget import MAX_OUTPUT_TOKENS, wrap_budget_fallback
     from app.providers.factory import ModelSpec, build_chat_model
     from app.providers.mock_model import MockChatModel
 
@@ -1641,17 +1642,18 @@ async def _infer_codes_via_llm(
         provider, choice = await resolve_draft_provider(
             session, none_reason="未配置模型", mock_reason="演示模型"
         )
-        model = build_chat_model(
-            provider,
-            ModelSpec(
-                model=choice.model,
-                temperature=0.0,
-                max_tokens=1024,
-                thinking="off",
-                max_retries=0,
-                timeout=15,
-            ),
+        spec = ModelSpec(
+            provider=choice.provider,
+            model=choice.model,
+            temperature=0.0,
+            max_tokens=MAX_OUTPUT_TOKENS,
+            thinking="off",
+            max_retries=0,
+            timeout=15,
         )
+        model = build_chat_model(provider, spec)
+        model_id = str(choice.model or provider.default_model or "")
+        model = wrap_budget_fallback(model, spec, model_id, fallback=4096, provider=provider)
     except (DraftModelUnavailable, Exception):  # noqa: BLE001
         return None
 
