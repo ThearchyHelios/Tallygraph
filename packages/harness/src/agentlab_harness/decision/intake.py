@@ -46,7 +46,7 @@ INTAKE_SYSTEM_PROMPT = (
     "3. `tradeoff`：明确的方案权衡、报价、排产、预算分配、促销或处置决策，且精准匹配下方 `published_models` 中的某一个模型。\n\n"
     "三、硬约束：\n"
     "- `matched_model_id` 只能填写 `published_models` 中已有的 `model_id`，严禁凭空编造；没有高度匹配的模型一律填 null。\n"
-    "- 严禁把跨行业、产线排程或商业客流问题错配到不相关的制造业急单报价模型。\n"
+    "- 严禁把跨行业、产线产能缺口（加班/外协/延期）、设备运维或商业客流问题错配到不相关的受管模型；若无专门模型覆盖，必须返回 `intent=\"open_goal\"`、`matched_model_id=null`，交由路径 A 假设推演工作表按真实目标与硬约束建模。\n"
     "- 当 `problem_shape` 为 `diagnostic` 或 `realtime_control` 时，`intent` 必须为 `not_decision`，`matched_model_id` 必须为 null。\n"
     "- 当 `intent` 为 `not_decision`（且非 `realtime_control`）时，结合上下文给出 2~3 条具体的 `rephrase_suggestions`（一句话行动决策改写建议）。\n"
     "- `reason` 用一两句自然、直白、不带内部术语的中文说明判定理由。\n"
@@ -56,6 +56,8 @@ INTAKE_SYSTEM_PROMPT = (
 _CACHE_MAX = 128
 _CACHE_TTL_S = 600.0
 _INTAKE_CACHE: OrderedDict[tuple[str, ...], tuple[float, dict[str, Any]]] = OrderedDict()
+# 兜底通用财务模板仅保留在模型库供手工选用，不参与入口自动匹配，避免抢走产线/运营等专属场景去路径 A 量身建模
+_NON_AUTOMATCH_MODEL_IDS = frozenset({"universal-scenario-decision"})
 
 
 def clear_intake_cache() -> None:
@@ -101,12 +103,20 @@ async def _load_published_models(ports: DecisionPorts) -> list[dict[str, Any]]:
     by_id: dict[str, dict[str, Any]] = {}
     for m in list_builtin_models():
         if m.status == "published":
-            by_id[m.model_id] = m.to_summary_dict()
+            d = m.to_summary_dict()
+            d["key_inputs"] = [f.label for f in (m.facts or [])[:5] if f.label]
+            by_id[m.model_id] = d
     try:
         stored = await ports.repository.list_models(status="published")
         for raw in stored:
             if isinstance(raw, Mapping) and raw.get("model_id"):
                 mid = str(raw["model_id"])
+                raw_facts = raw.get("facts") or []
+                key_inputs = [
+                    str(f.get("label") or f.get("key") or "")
+                    for f in raw_facts[:5]
+                    if isinstance(f, Mapping) and (f.get("label") or f.get("key"))
+                ]
                 by_id[mid] = {
                     "model_id": mid,
                     "version": str(raw.get("version") or "1.0.0"),
@@ -117,6 +127,7 @@ async def _load_published_models(ports: DecisionPorts) -> list[dict[str, Any]]:
                     "compute": str(raw.get("compute") or "formula"),
                     "solver_key": raw.get("solver_key"),
                     "source": str(raw.get("source") or "custom"),
+                    "key_inputs": key_inputs,
                 }
     except Exception:  # noqa: BLE001
         pass
@@ -148,8 +159,10 @@ def _normalize_intake_payload(
     matched = str(matched_raw).strip() if matched_raw is not None else ""
     if matched and "@" in matched:
         matched = matched.split("@", 1)[0]
-    if matched not in valid_model_ids:
+    if matched not in valid_model_ids or matched in _NON_AUTOMATCH_MODEL_IDS:
         matched = ""
+        if intent == "tradeoff" and raw_shape == "compare_options" and str(matched_raw or "").split("@", 1)[0].strip() in _NON_AUTOMATCH_MODEL_IDS:
+            intent = "open_goal"
 
     # 强制一致性：诊断与实时控制不进入决策模型；组合优化未命中求解器时标明 solver_available=False
     if problem_shape in ("diagnostic", "realtime_control"):
@@ -246,13 +259,14 @@ async def run_intake(
 
     turn_sig = (eff_turn.turn_id if eff_turn else "") + "|" + ",".join(sorted(eff_turn.tables[:5])) if eff_turn else ""
     models_sig = ",".join(sorted(valid_model_ids))
-    cache_key = ("v2", type(eff_ports.llm).__name__, clean_q, turn_sig, models_sig)
+    cache_key = ("v3", type(eff_ports.llm).__name__, clean_q, turn_sig, models_sig)
     cached = _cache_get(cache_key)
     if cached is not None:
         cached["turn_context"] = turn_dict
         cached["available_models"] = available_models
         return IntakeResult.model_validate(cached)
 
+    matchable_models = [m for m in available_models if str(m.get("model_id") or "") not in _NON_AUTOMATCH_MODEL_IDS]
     user_payload: dict[str, Any] = {
         "user_problem": clean_q[:320],
         "published_models": [
@@ -262,9 +276,10 @@ async def run_intake(
                 "industry": m.get("industry", ""),
                 "compute": m.get("compute", "formula"),
                 "solver_key": m.get("solver_key"),
+                "key_inputs": m.get("key_inputs") or [],
                 "description": str(m.get("description") or "")[:160],
             }
-            for m in available_models[:16]
+            for m in matchable_models[:16]
         ],
     }
     if eff_turn is not None:
