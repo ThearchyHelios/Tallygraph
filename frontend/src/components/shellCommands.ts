@@ -48,8 +48,8 @@ export const PAGES: PageDef[] = [
   { to: '/evals', label: EVAL_TEXT.nav, hint: EVAL_TEXT.hint, icon: Gauge, shortcut: 'Alt+0', keywords: 'evals eval evaluation 评测 回归 题集 准确率 A/B 口径命中 重复度' },
   // 口径目录：已发布口径的入口、依赖和试跑。后加的页，快捷键用没占用的 Alt+L
   { to: '/ledger/calibers', label: '口径', hint: '查看已发布口径的入口、依赖，并按参数试运行', icon: Layers, shortcut: 'Alt+L', keywords: 'caliber ledger 口径 指标 试运行 入口' },
-  // 企业决策智能：七阶段门禁推演、审批签字、策略回放与事件触发
-  { to: '/decisions', label: '决策', hint: '企业决策推演、权衡审批、策略回放与事件触发', icon: Scale, shortcut: 'Alt+D', keywords: 'decision decisions harness 决策 企业决策 推演 仿真 审批 策略回放 触发器 占坑' },
+  // 企业决策智能：统一入口分流、假设推演工作表与受管决策模型评估
+  { to: '/decisions', label: '决策', hint: '假设推演工作表、受管决策评估与待办审批闭环', icon: Scale, shortcut: 'Alt+D', keywords: 'decision decisions harness 决策 企业决策 假设推演 工作表 受管模型 审批 敏感性' },
   { to: '/settings', label: '设置', hint: '模型接入、访问密钥、Harness 运行时与偏好', icon: Settings, shortcut: 'Alt+7', keywords: 'settings provider harness webhook permissions 权限 外部接入 开放协议 访问密钥 模型 署名 主题 偏好' },
 ]
 

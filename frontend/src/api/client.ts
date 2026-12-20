@@ -41,6 +41,7 @@ import { capabilities, endpoints, notify } from './capabilities'
 import { blueprints, files, personal, templates } from './blueprints'
 // 问数据的一轮在服务端跑（编排完善第 1 波）：发起、看、停，实时流在 chatTurns.ts 的 streamChatTurn
 import { chatTurns } from './chatTurns'
+import { decisions } from './decisions'
 import { harness } from './harness'
 import { jobs } from './jobs'
 import { ontology } from './ontology'
@@ -1066,6 +1067,7 @@ export const api = {
   identity,
   // 访问密钥与服务账号（下一轮第 2 波）
   accessKeys,
+  decisions,
   harness,
   jobs,
   // 口径账本：答案里每个数的口径标签、按口径正式出具、口径对账、可沉淀的问题（typesLedger.ts 是接口约定）

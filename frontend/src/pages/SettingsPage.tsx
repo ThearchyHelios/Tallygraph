@@ -1802,7 +1802,7 @@ function HarnessRuntimeCard() {
         } />
         <Row label="企业决策智能" value={
           <span className="tnum">
-            {status.decision_methods_count ?? 0} 个已注册求解方法 · {status.active_reservations_count ?? 0} 条活跃资源软占坑
+            {status.decision_methods_count ?? 0} 个已发布受管决策模型
           </span>
         } />
         <Row label="运行模式" value={
