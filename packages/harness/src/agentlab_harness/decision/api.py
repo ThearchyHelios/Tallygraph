@@ -22,7 +22,7 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from agentlab_harness.decision.approval import ExampleFactsApprovalError
+from agentlab_harness.decision.approval import ExampleFactsApprovalError, harvest_due_outcomes
 
 from agentlab_harness.decision.calibration import (
     DEFAULT_MIN_OUTCOME_SAMPLES,
@@ -64,6 +64,7 @@ from agentlab_harness.decision.schema import (
     DecisionRequest,
     DecisionRollbackRequest,
     PolicyReplayRequest,
+    parse_utc_iso,
     utc_iso,
 )
 from agentlab_harness.decision.semantics import infer_dimension, validate_formula_dimensions
@@ -159,6 +160,11 @@ class TableSampleBody(BaseModel):
     datasource: str
     table: str
     limit: int = Field(default=200, ge=1, le=500)
+
+
+class HarvestOutcomesBody(BaseModel):
+    now: str | None = None
+    limit: int = Field(default=100, ge=1, le=500)
 
 
 class CreateWorksheetBody(BaseModel):
@@ -325,6 +331,21 @@ def build_router(
         if sample is None:
             raise HTTPException(status_code=404, detail=f"数据源 `{body.datasource}` 或数据表 `{body.table}` 不可用或无权读取")
         return sample.model_dump(mode="json")
+
+    @router.post("/decisions/harvest-outcomes")
+    async def api_decision_harvest_outcomes(body: HarvestOutcomesBody | None = None) -> dict[str, Any]:
+        """扫描已到复盘期的受管决策并按绑定指标自动回填实测结果（Wave E1）。"""
+        ports = ports_factory()
+        owner, is_restr, _ = _owner_from_principal(ports.current_principal())
+        eff_body = body or HarvestOutcomesBody()
+        ref_now = parse_utc_iso(eff_body.now) if eff_body.now else None
+        return await harvest_due_outcomes(
+            ports=ports,
+            now=ref_now,
+            limit=eff_body.limit,
+            owner_key=owner if is_restr else None,
+            safe_metric_only=is_restr,
+        )
 
     @router.get("/decisions/summary")
     async def api_decision_summary() -> dict[str, Any]:

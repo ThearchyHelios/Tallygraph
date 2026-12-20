@@ -140,6 +140,8 @@ export interface DecisionModel {
   execution_environment?: 'ledger_only' | 'simulated' | 'live'
   freshness_ttl_seconds?: number
   ttl_seconds?: number
+  default_review_days?: number
+  outcome_metric_bindings?: Record<string, string>
   golden_cases: Array<Record<string, unknown>>
   source: 'builtin' | 'custom' | 'promoted'
   bound_metrics?: string[]
@@ -638,6 +640,10 @@ export interface DecisionRecord {
   override_reason_note?: string | null
   execution_state?: string | null
   execution?: Record<string, unknown> | null
+  default_review_days?: number
+  review_at?: string | null
+  outcome_due_at?: string | null
+  outcome_metric_bindings?: Record<string, string>
   owner_key?: string | null
   run_id?: string | null
   manifest_hash?: string | null
@@ -648,6 +654,7 @@ export interface DecisionRecord {
     observed_at: string
     notes?: string
     actor?: string
+    evidence_refs?: DecisionEvidenceRef[]
     drift_report?: DriftReport
   } | null
   drift_report?: DriftReport | null
@@ -1714,6 +1721,20 @@ export function createHarnessClient(options: HarnessClientOptions = {}) {
         }),
       tableSample: (body: { datasource: string; table: string; limit?: number }) =>
         requestJson<DecisionTableSample>('/api/decisions/table-sample', {
+          method: 'POST',
+          body: JSON.stringify(body),
+        }),
+      harvestOutcomes: (body: { now?: string; limit?: number } = {}) =>
+        requestJson<{
+          checked: number
+          due_count: number
+          harvested_count: number
+          skipped_count: number
+          harvested: Array<Record<string, unknown>>
+          due_without_bindings: string[]
+          errors: Array<{ decision_id: string; error: string }>
+          run_at: string
+        }>('/api/decisions/harvest-outcomes', {
           method: 'POST',
           body: JSON.stringify(body),
         }),

@@ -99,6 +99,8 @@ class DecisionMethodSpec:
     execution_environment: str = "ledger_only"
     freshness_ttl_seconds: int = 900
     ttl_seconds: int = 14400
+    default_review_days: int = 30
+    outcome_metric_bindings: dict[str, str] = field(default_factory=dict)
     required_approver_role: str = "业务负责人审批"
     approver_groups: list[str] = field(default_factory=list)
     approval_policy: str = "any"
@@ -148,6 +150,8 @@ class DecisionMethodSpec:
             "execution_environment": self.execution_environment,
             "freshness_ttl_seconds": self.freshness_ttl_seconds,
             "ttl_seconds": self.ttl_seconds,
+            "default_review_days": self.default_review_days,
+            "outcome_metric_bindings": dict(self.outcome_metric_bindings),
             "required_approver_role": self.required_approver_role,
             "approver_groups": list(self.approver_groups),
             "approval_policy": self.approval_policy,
@@ -350,6 +354,8 @@ def model_to_method_spec(model: DecisionModel) -> DecisionMethodSpec:
         execution_environment=model.execution_environment,
         freshness_ttl_seconds=model.freshness_ttl_seconds,
         ttl_seconds=model.ttl_seconds,
+        default_review_days=model.default_review_days,
+        outcome_metric_bindings=dict(model.outcome_metric_bindings),
         required_approver_role=model.approver_role,
         approver_groups=list(model.approver_groups),
         approval_policy=model.approval_policy,
@@ -412,6 +418,8 @@ class DecisionMethodRegistry:
         execution_environment: str = "ledger_only",
         freshness_ttl_seconds: int = 900,
         ttl_seconds: int = 14400,
+        default_review_days: int = 30,
+        outcome_metric_bindings: dict[str, str] | None = None,
         required_approver_role: str = "业务负责人审批",
         approver_groups: list[str] | None = None,
         approval_policy: str = "any",
@@ -454,6 +462,8 @@ class DecisionMethodRegistry:
                 execution_environment=execution_environment,
                 freshness_ttl_seconds=freshness_ttl_seconds,
                 ttl_seconds=ttl_seconds,
+                default_review_days=default_review_days,
+                outcome_metric_bindings=dict(outcome_metric_bindings or {}),
                 required_approver_role=required_approver_role,
                 approver_groups=list(approver_groups or []),
                 approval_policy=approval_policy,

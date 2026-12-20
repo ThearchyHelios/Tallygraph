@@ -14,8 +14,11 @@ from __future__ import annotations
 from agentlab_harness.decision.adapters.local import build_local_ports
 from agentlab_harness.decision.api import build_router
 from agentlab_harness.decision.approval import (
+    DEFAULT_REVIEW_DAYS,
+    ExampleFactsApprovalError,
     complete_approval,
     compute_fact_fingerprint,
+    harvest_due_outcomes,
     record_outcome,
     submit_for_approval,
 )
@@ -274,6 +277,7 @@ __all__ = [
     "get_builtin_model",
     "get_decision_ports",
     "get_solver",
+    "harvest_due_outcomes",
     "infer_dimension",
     "is_experimental_enabled",
     "is_groundable_ref",

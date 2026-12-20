@@ -160,7 +160,7 @@ async def _decision_outcome_tick(now: datetime | None = None) -> list[str]:
     for r in all_rows:
         if r.get("outcome") is not None or r.get("outcome_harvest_notified_at"):
             continue
-        due_dt = parse_utc_iso(r.get("outcome_due_at"))
+        due_dt = parse_utc_iso(r.get("review_at") or r.get("outcome_due_at"))
         if due_dt is not None and due_dt <= ref_now:
             due_rows.append(r)
     notified: list[str] = []
@@ -170,7 +170,19 @@ async def _decision_outcome_tick(now: datetime | None = None) -> list[str]:
             continue
         req_data = rec.get("request") or {}
         exec_rec = rec.get("execution") or {}
-        bindings = req_data.get("outcome_metric_bindings") if isinstance(req_data, dict) else None
+        bindings: dict[str, Any] = {}
+        mid = str(rec.get("model_id") or "").split("@", 1)[0] or str(rec.get("method_id") or "").split("@", 1)[0]
+        if mid:
+            try:
+                raw_m = await engine._ports().repository.get_model(mid)
+                if isinstance(raw_m, dict) and isinstance(raw_m.get("outcome_metric_bindings"), dict):
+                    bindings.update(raw_m["outcome_metric_bindings"])
+            except Exception:  # noqa: BLE001
+                pass
+        if isinstance(rec.get("outcome_metric_bindings"), dict):
+            bindings.update(rec["outcome_metric_bindings"])
+        if isinstance(req_data, dict) and isinstance(req_data.get("outcome_metric_bindings"), dict):
+            bindings.update(req_data["outcome_metric_bindings"])
         # 演练/影子执行禁止自动采数回填；自动采数严格以决策属主身份受限执行，禁止使用后台默认 admin 提权
         is_sim_or_shadow = bool(
             exec_rec.get("shadow_mode")
@@ -237,8 +249,10 @@ async def _decision_outcome_tick(now: datetime | None = None) -> list[str]:
                             did,
                             DecisionOutcomeRequest(
                                 actual_metrics=numeric_actuals,
+                                observed_at=utc_iso(ref_now),
                                 actor="scheduler_auto_harvest",
                                 notes="调度器按 outcome_metric_bindings 自动采数回填",
+                                evidence_refs=list(grounded.evidence_refs or []),
                             ),
                         )
                         engine.bus.publish(
