@@ -29,8 +29,8 @@ _RATE_UNITS = ("%", "％", "比例", "率", "份额", "占比")
 
 _OBSERVABILITY_TOKENS = (
     "audit", "log", "logs", "prompt_change", "publish_count", "action_cnt", "action_count",
-    "narrative_audit", "trace", "debug", "heartbeat", "sync_cnt", "override_share",
-    "操作次数", "审计", "日志", "提示词变更", "发布次数", "调用次数", "修订次数", "覆写占比",
+    "narrative_audit", "narrative_work", "work_count", "trace", "debug", "heartbeat", "sync_cnt", "override_share",
+    "操作次数", "审计", "日志", "提示词变更", "发布次数", "调用次数", "修订次数", "覆写占比", "工作稿", "月报ai总结", "ai总结",
 )
 _CONTROL_LEVER_TOKENS = (
     "budget", "price", "discount", "quota", "shift", "headcount", "capacity", "stock",

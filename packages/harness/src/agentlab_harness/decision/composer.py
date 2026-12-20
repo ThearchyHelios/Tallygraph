@@ -934,10 +934,15 @@ def _validate_and_normalize_llm_draft(
     if not numeric_facts:
         return None
 
+    def _flatten_llm_expr(raw_expr: str) -> str:
+        s = re.sub(r"\b(?:baseline_facts|facts|option\.params|options_spec|params)\.([A-Za-z][A-Za-z0-9_]*)\b", r"\1", raw_expr)
+        s = re.sub(r"\bpolicy_overrides\.([A-Za-z][A-Za-z0-9_]*)\b", r"policy_\1", s)
+        return s
+
     clean_formulas: dict[str, str] = {}
-    for mk, expr in list(raw_formulas.items())[:6]:
+    for mk, expr in list(raw_formulas.items())[:8]:
         mkey = re.sub(r"[^A-Za-z0-9_]", "_", str(mk).strip())
-        sexpr = str(expr or "").strip()
+        sexpr = _flatten_llm_expr(str(expr or "").strip())
         if not mkey or not sexpr:
             continue
         try:
@@ -988,7 +993,7 @@ def _validate_and_normalize_llm_draft(
 
     hard_constraints: list[str] = []
     for expr in (parsed.get("hard_constraints") or [])[:4]:
-        sexpr = str(expr or "").strip()
+        sexpr = _flatten_llm_expr(str(expr or "").strip())
         if not sexpr:
             continue
         try:
@@ -1213,7 +1218,7 @@ async def _try_llm_compose_decision(
         "1. 紧扣用户的真实业务领域、真实预算上限与计量单位（客流用「人/人次」、预算用「元」、比例用「%」），严禁跨量纲直接加减（如把「人」和「元」相加），严禁乱套制造业模板。\n"
         "2. 严格区分实测数据（is_assumption=false）与业务参考假设（is_assumption=true），优先采用 context 中给出的实测值。\n"
         "3. options_spec 给出 3 个具体可行行动方案（最后一个必须 is_baseline=true 维持现状），所有参数均为有限数字。\n"
-        "4. metric_formulas 仅用 + - * / 与 min/max/abs/clip、baseline_facts、option.params 及扰动变量 demand_shock/cost_shock/risk_shock；hard_constraints 引用 policy_overrides 键时加 policy_ 前缀。\n"
+        "4. metric_formulas 与 hard_constraints 只能写扁平变量名（直接写键名，如 base_visitors、cost、uplift_rate 及 demand_shock/cost_shock/risk_shock），禁止写 baseline_facts.xxx 或 option.params.xxx 点号前缀；引用 policy_overrides 键时加 policy_ 前缀。\n"
         "5. 只输出单个合法 JSON 对象，不附带额外文字。"
     )
     user_prompt = (
@@ -2021,6 +2026,7 @@ async def draft_decision_from_problem_or_data(
             }
         )
     if "min_margin_rate" in pol_ov and "min_margin_rate" not in seen_pol:
+        seen_pol.add("min_margin_rate")
         editable_policy.append(
             {
                 "key": "min_margin_rate",
@@ -2031,6 +2037,21 @@ async def draft_decision_from_problem_or_data(
                 "hint": "低于此净利率的方案不可推荐",
             }
         )
+    for pk, pv in pol_ov.items():
+        if pk in seen_pol or pk in ("max_investment_cny", "allow_negative_roi_subsidy"):
+            continue
+        if isinstance(pv, (int, float)) and not isinstance(pv, bool):
+            pdim = infer_dimension(key=pk)
+            editable_policy.append(
+                {
+                    "key": pk,
+                    "label": "单次行动预算红线上限" if "budget" in pk.lower() else pk,
+                    "value": float(pv),
+                    "unit": "%" if pdim == "rate" else ("元" if pdim == "currency" else ""),
+                    "is_percent": pdim == "rate",
+                    "hint": "模型声明的策略约束阈值，可直接调整",
+                }
+            )
 
     needs_fact_confirmation = has_assumption_fact or not is_baseline_grounded
     if not is_baseline_grounded:
