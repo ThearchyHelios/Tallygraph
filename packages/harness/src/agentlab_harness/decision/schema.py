@@ -289,6 +289,7 @@ class DecisionOutput(BaseModel):
     governance_tier: Literal["sandbox", "governed"] = "governed"
     economic_audit: dict[str, Any] | None = None
     dimensional_checks: list[dict[str, Any]] = Field(default_factory=list)
+    causal_advisories: list[str] = Field(default_factory=list)
     preflight_checks: list[PreFlightCheckItem] = Field(default_factory=list)
     stage_trace: list[StageTraceItem] = Field(default_factory=list)
     ui_schema: dict[str, Any] = Field(default_factory=dict)

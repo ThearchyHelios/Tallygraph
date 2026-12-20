@@ -27,6 +27,8 @@ from agentlab_harness.decision.constraints import (
     ConstraintSyntaxError,
     evaluate_expression,
     evaluate_hard_constraints,
+    evaluate_vectorized_constraints,
+    evaluate_vectorized_expression,
     validate_expression_ast,
 )
 from agentlab_harness.decision.model import (
@@ -43,10 +45,11 @@ from agentlab_harness.decision.model import (
     Worksheet,
     WorksheetBuildFailure,
     WorksheetObjective,
+    WorksheetSimulationResult,
 )
 from agentlab_harness.decision.plausibility import PlausibilityContext, run_plausibility_checks
 from agentlab_harness.decision.ports import DecisionPorts, TurnContext, get_decision_ports
-from agentlab_harness.decision.schema import ObjectiveSpec, utc_iso
+from agentlab_harness.decision.schema import CausalGrade, ObjectiveSpec, utc_iso
 from agentlab_harness.decision.semantics import (
     DimensionKind,
     classify_metric_decisionability,
@@ -75,8 +78,8 @@ _WORKSHEET_SYSTEM_PROMPT = (
     "5. **统一使用中文单位与精炼参数**：所有 `assumption_parameters`、`lever_meta`、`objectives` 与 `ui_metrics` 的 `unit` 字段"
     "必须使用规范中文单位（如 `元`、`天`、`小时`、`分钟`、`件`、`套`、`单`、`人`、`人次`、`比例`、`%`、`元/小时`、`元/件`、`件/小时`），"
     "严禁输出 `days`、`hours`、`minutes`、`pcs`、`units`、`ratio`、`cny`、`rmb` 等英文单位；`assumption_parameters` 建议聚焦在 6~14 个最关键假设参数。\n"
-    "6. **方案与杠杆透明**：`options` 给出 2~4 个具体可行方案，最后一个必须 `is_baseline=true`（维持现状，且须能算出所有公式指标）；"
-    "在 `lever_meta` 中标明每个杠杆的中文名称和中文单位，在每个方案中分别给出 `pros`（优势）和 `cons`（代价/风险）。\n"
+    "6. **方案与杠杆透明与证据等级标注**：`options` 给出 2~4 个具体可行方案，最后一个必须 `is_baseline=true`（维持现状，且须能算出所有公式指标）；"
+    "在 `lever_meta` 中标明每个杠杆的中文名称、中文单位与 `evidence_grade`，对每个效果类假设参数或杠杆（如提升率、降幅、转化率）均须标注 `evidence_grade`（四选一：`deterministic_formula` 确定性公式、`controlled_enrichment` 受控实验/规则校验、`statistical_correlation` 统计相关、`explicit_assumption` 显式假设；无可靠因果依据时诚实标为 `explicit_assumption` 或 `statistical_correlation`），并在每个方案中分别给出 `pros`（优势）和 `cons`（代价/风险）。\n"
     "7. **AST 语法安全**：`formulas` 只用扁平变量名（实测参数、假设参数、方案 levers 或前序公式键），仅用 `+ - * /` 和 `min max abs round clip`，严禁点号属性访问。\n"
     "8. **行动目标标题**：`action_title` 为简洁明确的中文行动推演标题（10~36 字）；若原 `problem` 是纯查数问句，结合实测指标改写为可推演的行动目标。\n"
     "9. 若公式把某个总量拆分为多个部分，可在 `part_of` 中声明守恒关系（如 `{\"total_qty\": [\"inhouse_qty\", \"outsource_qty\"]}`）。\n"
@@ -516,6 +519,8 @@ async def _collect_measured_parameters(
                     range=_default_range(val, dim),
                     dimension=dim,
                     note=f"来自问数快照近 {cnt} 期实测{'均值' if cnt > 1 else '值'}{range_note}",
+                    evidence_grade="deterministic_formula",
+                    evidence_source=f"turn://{turn.turn_id}",
                 )
             )
             if len(measured) >= 2:
@@ -573,6 +578,8 @@ async def _collect_measured_parameters(
                     range=_default_range(val, dim),
                     dimension=dim,
                     note=f"近 {int(st.get('count') or 1)} 期实测均值",
+                    evidence_grade="deterministic_formula",
+                    evidence_source=f"metric://{hist.key}",
                 )
                 notes.append(f"已绑定受管口径「{hist.name}」（metric://{hist.key}）作为实测基线。")
                 continue
@@ -589,6 +596,8 @@ async def _collect_measured_parameters(
                 range=_default_range(val, dim),
                 dimension=dim,
                 note=f"近 {int(st.get('count') or 1)} 期实测均值",
+                evidence_grade="deterministic_formula",
+                evidence_source=f"metric://{hist.key}",
             )
         )
         notes.append(f"已绑定受管口径「{hist.name}」（metric://{hist.key}）作为实测基线。")
@@ -608,6 +617,21 @@ class _ValidatedDraft:
     outcome_key: str
     ui_metrics: list[UiMetricSpec]
     extra_notes: list[str]
+
+
+_VALID_EVIDENCE_GRADES = (
+    "deterministic_formula",
+    "controlled_enrichment",
+    "statistical_correlation",
+    "explicit_assumption",
+)
+
+
+def _normalize_evidence_grade(raw: Any, default: CausalGrade = "explicit_assumption") -> CausalGrade:
+    s = str(raw or "").strip()
+    if s in _VALID_EVIDENCE_GRADES:
+        return s  # type: ignore[return-value]
+    return default
 
 
 def _validate_worksheet_draft(
@@ -659,6 +683,8 @@ def _validate_worksheet_draft(
                 range=rng,
                 dimension=dim,
                 note=str(item.get("note") or "由模型建议的初始参考假设，请结合业务实际调整")[:140],
+                evidence_grade=_normalize_evidence_grade(item.get("evidence_grade"), "explicit_assumption"),
+                evidence_source=str(item.get("evidence_source") or "").strip()[:160] or None,
             )
     all_params = list(params_by_key.values())
     if not all_params:
@@ -669,10 +695,14 @@ def _validate_worksheet_draft(
     if isinstance(parsed.get("lever_meta"), Mapping):
         for lk, linfo in parsed["lever_meta"].items():
             if isinstance(linfo, Mapping):
-                global_lever_meta[str(lk).strip()] = {
+                entry: dict[str, str] = {
                     "label": str(linfo.get("label") or lk).strip()[:32],
                     "unit": _normalize_unit(str(linfo.get("unit") or "").strip())[:16],
+                    "evidence_grade": _normalize_evidence_grade(linfo.get("evidence_grade"), "explicit_assumption"),
                 }
+                if linfo.get("evidence_source"):
+                    entry["evidence_source"] = str(linfo.get("evidence_source")).strip()[:160]
+                global_lever_meta[str(lk).strip()] = entry
 
     # 2. 解析方案并强制包含基线方案
     options: list[OptionDef] = []
@@ -692,12 +722,18 @@ def _validate_worksheet_draft(
         raw_opt_lm = item.get("lever_meta")
         for lk in levers:
             if isinstance(raw_opt_lm, Mapping) and isinstance(raw_opt_lm.get(lk), Mapping):
-                opt_lmeta[lk] = {
+                om: dict[str, str] = {
                     "label": str(raw_opt_lm[lk].get("label") or lk).strip()[:32],
                     "unit": _normalize_unit(str(raw_opt_lm[lk].get("unit") or "").strip())[:16],
+                    "evidence_grade": _normalize_evidence_grade(raw_opt_lm[lk].get("evidence_grade"), "explicit_assumption"),
                 }
+                if raw_opt_lm[lk].get("evidence_source"):
+                    om["evidence_source"] = str(raw_opt_lm[lk].get("evidence_source")).strip()[:160]
+                opt_lmeta[lk] = om
             elif lk in global_lever_meta:
                 opt_lmeta[lk] = dict(global_lever_meta[lk])
+            else:
+                opt_lmeta[lk] = {"label": lk, "unit": "", "evidence_grade": "explicit_assumption"}
         pros = [str(x).strip()[:160] for x in (item.get("pros") or []) if str(x).strip()]
         cons = [str(x).strip()[:160] for x in (item.get("cons") or []) if str(x).strip()]
         trade_offs = [str(t).strip()[:160] for t in (item.get("trade_offs") or []) if str(t).strip()]
@@ -1991,6 +2027,12 @@ def evaluate_worksheet(
                     )
 
         if param.provenance == "assumption" and flips:
+            corr_warn = (
+                "仅统计相关，未验证因果，建议先做小范围试点"
+                if param.evidence_grade == "statistical_correlation"
+                else None
+            )
+            base_hint = f"该假设在合理区间内变动会让最优方案在 {win_lo or '无可行解'} 与 {win_hi or '无可行解'} 之间翻转，建议正式决策前优先补充真实数据。"
             decisive_assumptions.append(
                 {
                     "param_key": param.key,
@@ -1998,7 +2040,10 @@ def evaluate_worksheet(
                     "source": param.source,
                     "flips_winner": True,
                     "spread": spread,
-                    "hint": f"该假设在合理区间内变动会让最优方案在 {win_lo or '无可行解'} 与 {win_hi or '无可行解'} 之间翻转，建议正式决策前优先补充真实数据。",
+                    "evidence_grade": param.evidence_grade,
+                    "evidence_source": param.evidence_source,
+                    "correlation_warning": corr_warn,
+                    "hint": f"{base_hint}（{corr_warn}）" if corr_warn else base_hint,
                 }
             )
 
@@ -2010,6 +2055,13 @@ def evaluate_worksheet(
         for bar in tornado:
             if bar.provenance == "assumption" and bar.spread > 0:
                 p_obj = next((p for p in ws.parameters if p.key == bar.param_key), None)
+                p_grade = p_obj.evidence_grade if p_obj else "explicit_assumption"
+                corr_warn = (
+                    "仅统计相关，未验证因果，建议先做小范围试点"
+                    if p_grade == "statistical_correlation"
+                    else None
+                )
+                base_hint = "该假设对主目标波动幅度最大，建议在固化为受管模型前绑定实测口径或由负责人确认。"
                 decisive_assumptions.append(
                     {
                         "param_key": bar.param_key,
@@ -2017,7 +2069,10 @@ def evaluate_worksheet(
                         "source": p_obj.source if p_obj else "假设",
                         "flips_winner": False,
                         "spread": bar.spread,
-                        "hint": "该假设对主目标波动幅度最大，建议在固化为受管模型前绑定实测口径或由负责人确认。",
+                        "evidence_grade": p_grade,
+                        "evidence_source": p_obj.evidence_source if p_obj else None,
+                        "correlation_warning": corr_warn,
+                        "hint": f"{base_hint}（{corr_warn}）" if corr_warn else base_hint,
                     }
                 )
                 if len(decisive_assumptions) >= 2:
@@ -2107,6 +2162,8 @@ def promote_worksheet_to_model(
                 required=True,
                 is_percent=(p.resolved_dimension() == "rate" or p.unit == "%"),
                 hint=p.note or p.source,
+                evidence_grade=p.evidence_grade,
+                evidence_source=p.evidence_source or (p.source if p.provenance == "measured" else None),
             )
         )
 
@@ -2159,9 +2216,288 @@ def promote_worksheet_to_model(
     )
 
 
+def simulate_worksheet(
+    ws: Worksheet,
+    *,
+    trials: int = 10000,
+    seed: int = 42,
+    distributions: Mapping[str, Mapping[str, Any]] | None = None,
+    overrides: Mapping[str, float] | None = None,
+    ranking_mode: RankingMode | None = None,
+    objective_weights: Mapping[str, float] | None = None,
+    objective_directions: Mapping[str, Literal["maximize", "minimize"]] | None = None,
+    max_trials: int = 20000,
+    progress_cb: Callable[[int, str], None] | None = None,
+) -> WorksheetSimulationResult:
+    """路径 A 工作表向量化蒙特卡洛模拟（独立假设分布抽样，支持分块运行至 200,000 次且同种子可复现）。"""
+    import numpy as np
+
+    if ws.build_status == "failed" or not ws.options or not ws.formulas:
+        raise ValueError("当前工作表建模未成功，无法执行不确定性模拟；请先重新建模。")
+    for expr in ws.formulas.values():
+        validate_expression_ast(expr)
+    for c_expr in ws.hard_constraints:
+        validate_expression_ast(c_expr)
+
+    t0 = time.monotonic()
+    eff_trials = max(100, min(int(max_trials), int(trials)))
+    eff_seed = int(seed)
+    eff_ranking: RankingMode = ranking_mode or ws.ranking_mode or "weighted"
+
+    eff_objectives: list[WorksheetObjective] = []
+    for obj in ws.objectives:
+        new_w = _safe_float((objective_weights or {}).get(obj.key))
+        raw_d = (objective_directions or {}).get(obj.key)
+        new_d = raw_d if raw_d in ("maximize", "minimize") else obj.direction
+        eff_objectives.append(
+            obj.model_copy(
+                update={
+                    "weight": round(max(0.0, new_w), 4) if new_w is not None else obj.weight,
+                    "direction": new_d,
+                }
+            )
+        )
+    if not eff_objectives and ws.outcome_key:
+        meta = next((m for m in ws.ui_metrics if m.key == ws.outcome_key), None)
+        eff_objectives = [
+            WorksheetObjective(
+                key=ws.outcome_key,
+                label=meta.label if meta else ws.outcome_key,
+                unit=meta.unit if meta else "",
+                direction=meta.direction if meta else "maximize",
+                weight=1.0,
+            )
+        ]
+
+    primary_obj = max(eff_objectives, key=lambda o: o.weight) if eff_objectives else WorksheetObjective(
+        key=ws.outcome_key, label=ws.outcome_key, unit="", direction="maximize", weight=1.0
+    )
+    ordered_objs = sorted(eff_objectives, key=lambda o: -float(o.weight))
+
+    # 解析每个参数的抽样配置：假设类默认三角分布 (lo, val, hi)；实测类默认不扰动（可显式开启）
+    base_values: dict[str, float] = {p.key: float(p.value) for p in ws.parameters}
+    for k, v in (overrides or {}).items():
+        fv = _safe_float(v)
+        if fv is not None and k in base_values:
+            base_values[k] = fv
+
+    dist_specs: list[dict[str, Any]] = []
+    perturbed_meta: list[dict[str, Any]] = []
+    for p in ws.parameters:
+        cfg_src: Mapping[str, Any] = {}
+        if isinstance(p.distribution, Mapping):
+            cfg_src = dict(p.distribution)
+        if distributions and isinstance(distributions.get(p.key), Mapping):
+            cfg_src = {**cfg_src, **dict(distributions[p.key])}
+        default_enabled = p.provenance == "assumption"
+        enabled = bool(cfg_src.get("enabled", default_enabled))
+        cur_val = base_values[p.key]
+        lo = _safe_float(cfg_src.get("low"))
+        hi = _safe_float(cfg_src.get("high"))
+        if lo is None:
+            lo = float(p.range[0])
+        if hi is None:
+            hi = float(p.range[1])
+        if hi < lo:
+            lo, hi = hi, lo
+        kind = str(cfg_src.get("kind") or "triangular").strip().lower()
+        if kind not in ("triangular", "normal", "uniform"):
+            kind = "triangular"
+        if not enabled or (kind in ("triangular", "uniform") and math.isclose(hi, lo, abs_tol=1e-12)):
+            continue
+        mode_val = _safe_float(cfg_src.get("mode"))
+        if mode_val is None:
+            mode_val = cur_val
+        mode_val = max(lo, min(hi, mode_val))
+        mean_val = _safe_float(cfg_src.get("mean"))
+        if mean_val is None:
+            mean_val = cur_val
+        std_val = _safe_float(cfg_src.get("std"))
+        if std_val is None or std_val <= 0:
+            std_val = max((hi - lo) / 6.0, abs(cur_val) * 0.05, 1e-6)
+        spec_item = {
+            "key": p.key,
+            "label": p.label,
+            "provenance": p.provenance,
+            "kind": kind,
+            "low": lo,
+            "high": hi,
+            "mode": mode_val,
+            "mean": mean_val,
+            "std": std_val,
+        }
+        dist_specs.append(spec_item)
+        perturbed_meta.append(
+            {
+                "key": p.key,
+                "label": p.label,
+                "provenance": p.provenance,
+                "kind": kind,
+                "low": round(lo, 6),
+                "high": round(hi, 6),
+                "mode": round(mode_val, 6) if kind == "triangular" else None,
+                "mean": round(mean_val, 6) if kind == "normal" else None,
+                "std": round(std_val, 6) if kind == "normal" else None,
+            }
+        )
+
+    rng = np.random.default_rng(eff_seed)
+    chunk_size = 50_000
+    n_chunks = max(1, (eff_trials + chunk_size - 1) // chunk_size)
+    opts = list(ws.options)
+    n_opts = len(opts)
+    opt_ids = [o.option_id for o in opts]
+    is_base_flags = np.array([1 if o.is_baseline else 0 for o in opts], dtype=np.int32)
+
+    win_counts = np.zeros(n_opts, dtype=np.int64)
+    breach_counts = np.zeros(n_opts, dtype=np.int64)
+    primary_chunks: list[list[Any]] = [[] for _ in range(n_opts)]
+
+    total_done = 0
+    for c_idx in range(n_chunks):
+        cur_n = min(chunk_size, eff_trials - total_done)
+        if cur_n <= 0:
+            break
+        if progress_cb is not None:
+            pct = 10 + int(80 * c_idx / n_chunks)
+            try:
+                progress_cb(pct, f"正在执行蒙特卡洛抽样与求解（{total_done:,}/{eff_trials:,} 次）…")
+            except Exception:  # noqa: BLE001
+                pass
+
+        sampled_env: dict[str, Any] = {k: v for k, v in base_values.items()}
+        for ds in dist_specs:
+            k = ds["key"]
+            kind = ds["kind"]
+            if kind == "uniform":
+                sampled_env[k] = rng.uniform(ds["low"], ds["high"], size=cur_n)
+            elif kind == "normal":
+                arr = rng.normal(ds["mean"], ds["std"], size=cur_n)
+                sampled_env[k] = np.clip(arr, ds["low"], ds["high"])
+            else:
+                sampled_env[k] = rng.triangular(ds["low"], ds["mode"], ds["high"], size=cur_n)
+
+        feas_mat = np.ones((n_opts, cur_n), dtype=np.bool_)
+        obj_mats: dict[str, Any] = {
+            o.key: np.zeros((n_opts, cur_n), dtype=np.float64) for o in eff_objectives
+        }
+
+        for oi, opt in enumerate(opts):
+            env: dict[str, Any] = {**sampled_env, **opt.levers}
+            for mk, expr in ws.formulas.items():
+                try:
+                    arr_v = evaluate_vectorized_expression(expr, env, cur_n)
+                    arr_f = np.asarray(arr_v, dtype=np.float64)
+                    if arr_f.ndim == 0:
+                        arr_f = np.full(cur_n, float(arr_f), dtype=np.float64)
+                    arr_f = np.where(np.isfinite(arr_f), arr_f, np.nan)
+                except Exception:  # noqa: BLE001
+                    arr_f = np.full(cur_n, np.nan, dtype=np.float64)
+                env[mk] = arr_f
+            if ws.hard_constraints:
+                feas_mask = evaluate_vectorized_constraints(ws.hard_constraints, env, cur_n)
+                feas_mat[oi] = np.asarray(feas_mask, dtype=np.bool_)
+            for obj in eff_objectives:
+                v_arr = env.get(obj.key)
+                if isinstance(v_arr, np.ndarray):
+                    obj_mats[obj.key][oi] = v_arr
+                else:
+                    obj_mats[obj.key][oi] = float(v_arr or 0.0)
+            pm_arr = obj_mats[primary_obj.key][oi]
+            primary_chunks[oi].append(pm_arr.copy())
+            breach_counts[oi] += int(cur_n - int(np.count_nonzero(feas_mat[oi])))
+
+        # 计算每轮样本的胜出方案（与标量 ranking_mode 一致，不可行方案一票否决）
+        if len(eff_objectives) <= 1 or eff_ranking == "lexicographic":
+            # 词典序 / 单目标：按主目标方向比较，打平再比次目标，优先非基线
+            primary_signed = obj_mats[ordered_objs[0].key].copy()
+            if ordered_objs[0].direction == "minimize":
+                primary_signed = -primary_signed
+            primary_signed = np.where(np.logical_and(feas_mat, np.isfinite(primary_signed)), primary_signed, -np.inf)
+            if len(ordered_objs) >= 2:
+                sec = ordered_objs[1]
+                sec_signed = obj_mats[sec.key].copy()
+                if sec.direction == "minimize":
+                    sec_signed = -sec_signed
+                sec_finite = np.where(np.isfinite(sec_signed), sec_signed, 0.0)
+                span = np.maximum(np.nanmax(np.abs(sec_finite), axis=0), 1.0)
+                score_mat = primary_signed + (sec_finite / span) * 1e-6 - is_base_flags[:, None] * 1e-9
+            else:
+                score_mat = primary_signed - is_base_flags[:, None] * 1e-9
+        else:
+            total_w = sum(max(0.0, float(o.weight)) for o in eff_objectives) or 1.0
+            score_mat = np.zeros((n_opts, cur_n), dtype=np.float64)
+            for obj in eff_objectives:
+                w = max(0.0, float(obj.weight)) / total_w
+                raw_m = np.where(feas_mat, obj_mats[obj.key], np.nan)
+                with np.errstate(all="ignore"):
+                    lo_v = np.nanmin(raw_m, axis=0)
+                    hi_v = np.nanmax(raw_m, axis=0)
+                span = hi_v - lo_v
+                safe_span = np.where(span > 1e-12, span, 1.0)
+                norm = np.where(span > 1e-12, (raw_m - lo_v) / safe_span, 1.0)
+                if obj.direction == "minimize":
+                    norm = 1.0 - norm
+                score_mat += w * np.where(np.isfinite(norm), norm, 0.0)
+            score_mat = np.where(feas_mat, score_mat - is_base_flags[:, None] * 1e-9, -np.inf)
+
+        any_feas = np.any(feas_mat, axis=0)
+        if np.any(any_feas):
+            winners = np.argmax(score_mat[:, any_feas], axis=0)
+            counts = np.bincount(winners, minlength=n_opts)
+            win_counts += counts
+
+        total_done += cur_n
+
+    win_probs: dict[str, float] = {}
+    breach_probs: dict[str, float] = {}
+    percentiles: dict[str, dict[str, float]] = {}
+    for oi, oid in enumerate(opt_ids):
+        win_probs[oid] = round(float(win_counts[oi]) / float(eff_trials), 4)
+        breach_probs[oid] = round(float(breach_counts[oi]) / float(eff_trials), 4)
+        all_p = np.concatenate(primary_chunks[oi]) if primary_chunks[oi] else np.array([], dtype=np.float64)
+        finite_p = all_p[np.isfinite(all_p)]
+        if finite_p.size > 0:
+            p10, p50, p90 = np.percentile(finite_p, [10, 50, 90])
+            percentiles[oid] = {
+                "p10": round(float(p10), 4),
+                "p50": round(float(p50), 4),
+                "p90": round(float(p90), 4),
+                "mean": round(float(np.mean(finite_p)), 4),
+            }
+        else:
+            percentiles[oid] = {"p10": 0.0, "p50": 0.0, "p90": 0.0, "mean": 0.0}
+
+    out_meta = next((m for m in ws.ui_metrics if m.key == primary_obj.key), None)
+    elapsed_ms = int((time.monotonic() - t0) * 1000)
+    if progress_cb is not None:
+        try:
+            progress_cb(98, f"蒙特卡洛模拟完成（{eff_trials:,} 次，耗时 {elapsed_ms} ms）")
+        except Exception:  # noqa: BLE001
+            pass
+
+    return WorksheetSimulationResult(
+        worksheet_id=ws.worksheet_id,
+        trials=eff_trials,
+        seed=eff_seed,
+        elapsed_ms=elapsed_ms,
+        outcome_key=primary_obj.key,
+        outcome_label=primary_obj.label or (out_meta.label if out_meta else primary_obj.key),
+        outcome_unit=_normalize_unit(primary_obj.unit or (out_meta.unit if out_meta else "")),
+        outcome_direction=primary_obj.direction,
+        ranking_mode=eff_ranking,
+        win_probability_by_option=win_probs,
+        breach_probability_by_option=breach_probs,
+        percentiles_by_option=percentiles,
+        perturbed_parameters=perturbed_meta,
+        assumptions_note="参数之间按相互独立处理；分布来自假设区间，不是实测分布。",
+    )
+
+
 __all__ = [
     "create_worksheet",
     "evaluate_worksheet",
     "promote_worksheet_to_model",
     "rebuild_worksheet",
+    "simulate_worksheet",
 ]

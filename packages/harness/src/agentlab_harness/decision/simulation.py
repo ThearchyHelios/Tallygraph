@@ -703,6 +703,7 @@ def run_bounded_simulation(
     objectives: Sequence[ObjectiveSpec],
     hard_constraints: Sequence[str],
     sim_config: Mapping[str, Any] | None = None,
+    on_progress: Any = None,
 ) -> tuple[list[DecisionOption], SimulationSummary, list[AssumptionItem]]:
     """统一有界模拟编排入口：
     - 可选执行决策空间 LHS/Grid 探索（将新增帕累托前沿代表方案合并进候选集）；
@@ -864,7 +865,7 @@ def run_bounded_simulation(
                     mc_trials=mc_trials,
                     seed=seed,
                     correlations=cfg.get("correlations"),
-                    on_progress=cfg.get("_on_progress"),
+                    on_progress=on_progress or cfg.get("_on_progress"),
                 )
         elif spec.forward_model_fn is not None:
             engine_parts.append("monte_carlo")

@@ -3,7 +3,7 @@
  */
 import { AlertTriangle, Ban, CheckCircle2 } from 'lucide-react'
 import type { ExploreResult, RankingMode, UiMetricSpec, Worksheet } from '../../api/decisions'
-import { formatDecisionMetric, formatLeverValue } from './format'
+import { CAUSAL_GRADE_LABEL, formatDecisionMetric, formatLeverValue } from './format'
 
 export function WorksheetOptionCards({
   worksheet,
@@ -197,10 +197,23 @@ export function WorksheetOptionCards({
                   <div className="font-medium text-dim">方案关键假设</div>
                   {leverEntries.map(([lk, lv]) => {
                     const meta = opt.lever_meta?.[lk]
+                    const gradeKey = meta?.evidence_grade
+                    const gradeMeta = gradeKey ? CAUSAL_GRADE_LABEL[gradeKey] : null
                     return (
                       <div key={lk} className="flex items-center justify-between gap-2">
-                        <span className="truncate text-faint">{meta?.label || lk}</span>
-                        <span className="tnum font-medium text-fg">{formatLeverValue(lk, lv, meta)}</span>
+                        <span className="flex min-w-0 items-center gap-1 text-faint">
+                          <span className="truncate">{meta?.label || lk}</span>
+                          {gradeMeta && (
+                            <span
+                              className="shrink-0 rounded border px-1 py-0 text-[10px]"
+                              style={{ color: gradeMeta.color }}
+                              title={meta?.evidence_source || gradeMeta.label}
+                            >
+                              {gradeMeta.label}
+                            </span>
+                          )}
+                        </span>
+                        <span className="tnum shrink-0 font-medium text-fg">{formatLeverValue(lk, lv, meta)}</span>
                       </div>
                     )
                   })}

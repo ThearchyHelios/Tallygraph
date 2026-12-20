@@ -49,6 +49,7 @@ import type {
   WorksheetObjective,
   WorksheetParameter,
   WorksheetPayload,
+  WorksheetSimulationResult,
 } from '@agentlab/sdk'
 import { del, get, post, put } from './http'
 import type { PlatformJob } from './jobs'
@@ -99,6 +100,7 @@ export type {
   WorksheetObjective,
   WorksheetParameter,
   WorksheetPayload,
+  WorksheetSimulationResult,
 }
 
 export const decisions = {
@@ -164,6 +166,32 @@ export const decisions = {
       overrides,
       ...(opts ?? {}),
     }),
+
+  simulateWorksheet: (
+    worksheetId: string,
+    body: {
+      trials?: number
+      seed?: number
+      distributions?: Record<string, Record<string, unknown>>
+      overrides?: Record<string, number>
+      ranking_mode?: RankingMode
+      objective_weights?: Record<string, number>
+      objective_directions?: Record<string, 'maximize' | 'minimize'>
+    } = {},
+  ) => post<WorksheetSimulationResult>(`/decisions/worksheets/${encodeURIComponent(worksheetId)}/simulate`, body),
+
+  simulateWorksheetBackground: (
+    worksheetId: string,
+    body: {
+      trials?: number
+      seed?: number
+      distributions?: Record<string, Record<string, unknown>>
+      overrides?: Record<string, number>
+      ranking_mode?: RankingMode
+      objective_weights?: Record<string, number>
+      objective_directions?: Record<string, 'maximize' | 'minimize'>
+    } = {},
+  ) => post<PlatformJob>(`/decisions/worksheets/${encodeURIComponent(worksheetId)}/simulate?background=true`, body),
 
   promoteWorksheet: (
     worksheetId: string,

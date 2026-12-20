@@ -11,7 +11,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
-from agentlab_harness.decision.schema import AutonomyLevel, DecisionStatus, ObjectiveSpec, utc_iso
+from agentlab_harness.decision.schema import AutonomyLevel, CausalGrade, DecisionStatus, ObjectiveSpec, utc_iso
 from agentlab_harness.decision.semantics import DimensionKind, infer_dimension
 
 RankingMode = Literal["weighted", "lexicographic"]
@@ -37,6 +37,8 @@ class FactDef(BaseModel):
     max: float | None = None
     step: float | None = None
     hint: str = ""
+    evidence_grade: CausalGrade = "explicit_assumption"
+    evidence_source: str | None = None
 
     def resolved_dimension(self) -> DimensionKind:
         if self.dimension != "unknown":
@@ -56,6 +58,8 @@ class PolicyDef(BaseModel):
     max: float | None = None
     step: float | None = None
     hint: str = ""
+    evidence_grade: CausalGrade = "explicit_assumption"
+    evidence_source: str | None = None
 
 
 class OptionDef(BaseModel):
@@ -87,9 +91,9 @@ class SimulationDistribution(BaseModel):
 
 
 class SimulationSpec(BaseModel):
-    """受管模型声明的蒙特卡洛模拟配置（默认 2,000 次；模型未声明则不执行蒙特卡洛）。"""
+    """受管模型声明的蒙特卡洛模拟配置（默认 2,000 次；同步上限 20,000 次，后台作业上限 200,000 次）。"""
 
-    trials: int = Field(default=2000, ge=100, le=20000)
+    trials: int = Field(default=2000, ge=100, le=200000)
     seed: int = 42
     distributions: list[SimulationDistribution] = Field(default_factory=list)
 
@@ -227,6 +231,9 @@ class Parameter(BaseModel):
     range: tuple[float, float]
     dimension: DimensionKind = "unknown"
     note: str = ""
+    evidence_grade: CausalGrade = "explicit_assumption"
+    evidence_source: str | None = None
+    distribution: dict[str, Any] | None = None
 
     def resolved_dimension(self) -> DimensionKind:
         if self.dimension != "unknown":
@@ -393,6 +400,25 @@ class ExploreResult(BaseModel):
     economic_warnings: list[str] = Field(default_factory=list)
 
 
+class WorksheetSimulationResult(BaseModel):
+    """路径 A 工作表概率蒙特卡洛模拟结果（固定种子可复现，参数按独立假设抽样）。"""
+
+    worksheet_id: str
+    trials: int
+    seed: int = 42
+    elapsed_ms: int = 0
+    outcome_key: str
+    outcome_label: str = ""
+    outcome_unit: str = ""
+    outcome_direction: Literal["maximize", "minimize"] = "maximize"
+    ranking_mode: RankingMode = "weighted"
+    win_probability_by_option: dict[str, float] = Field(default_factory=dict)
+    breach_probability_by_option: dict[str, float] = Field(default_factory=dict)
+    percentiles_by_option: dict[str, dict[str, float]] = Field(default_factory=dict)
+    perturbed_parameters: list[dict[str, Any]] = Field(default_factory=list)
+    assumptions_note: str = "参数之间按相互独立处理；分布来自假设区间，不是实测分布。"
+
+
 __all__ = [
     "BreakEven",
     "DecisionModel",
@@ -413,4 +439,5 @@ __all__ = [
     "Worksheet",
     "WorksheetBuildFailure",
     "WorksheetObjective",
+    "WorksheetSimulationResult",
 ]

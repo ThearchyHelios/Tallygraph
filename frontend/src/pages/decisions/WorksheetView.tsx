@@ -21,6 +21,7 @@ import {
 } from 'lucide-react'
 import { api } from '../../api/client'
 import type {
+  CausalGrade,
   ContextMetricItem,
   ExploreResult,
   PlausibilityFinding,
@@ -36,6 +37,7 @@ import { WorksheetObjectivesPanel } from '../../decision/components/WorksheetObj
 import { WorksheetOptionCards } from '../../decision/components/WorksheetOptionCards'
 import { WorksheetParamsSection } from '../../decision/components/WorksheetParamsSection'
 import { WorksheetPromoteDrawer } from '../../decision/components/WorksheetPromoteDrawer'
+import { WorksheetSimulationPanel } from '../../decision/components/WorksheetSimulationPanel'
 import { useWorksheetJob } from '../../decision/useWorksheetJob'
 import { useAtLeast } from '../../store/auth'
 
@@ -55,6 +57,8 @@ export function WorksheetView() {
   const [worksheet, setWorksheet] = useState<Worksheet | null>(null)
   const [evaluation, setEvaluation] = useState<ExploreResult | null>(null)
   const [values, setValues] = useState<Record<string, number>>({})
+  const [paramGrades, setParamGrades] = useState<Record<string, CausalGrade>>({})
+  const [paramEvidenceSources, setParamEvidenceSources] = useState<Record<string, string>>({})
   const [objWeights, setObjWeights] = useState<Record<string, number>>({})
   const [objDirections, setObjDirections] = useState<Record<string, 'maximize' | 'minimize'>>({})
   const [rankingMode, setRankingMode] = useState<RankingMode>('weighted')
@@ -76,8 +80,16 @@ export function WorksheetView() {
 
   const syncLocalStateFromWorksheet = useCallback((ws: Worksheet, ev: ExploreResult) => {
     const initVals: Record<string, number> = {}
-    for (const p of ws.parameters) initVals[p.key] = p.value
+    const initGrades: Record<string, CausalGrade> = {}
+    const initSources: Record<string, string> = {}
+    for (const p of ws.parameters) {
+      initVals[p.key] = p.value
+      initGrades[p.key] = p.evidence_grade ?? (p.provenance === 'measured' ? 'deterministic_formula' : 'explicit_assumption')
+      initSources[p.key] = p.evidence_source ?? ''
+    }
     setValues(initVals)
+    setParamGrades(initGrades)
+    setParamEvidenceSources(initSources)
     const objs = ws.objectives?.length ? ws.objectives : (ev.objectives ?? [])
     const wMap: Record<string, number> = {}
     const dMap: Record<string, 'maximize' | 'minimize'> = {}
@@ -214,7 +226,12 @@ export function WorksheetView() {
 
   const isDirty = useMemo(() => {
     if (!worksheet) return false
-    const paramsDirty = worksheet.parameters.some((p) => Math.abs((values[p.key] ?? p.value) - p.value) > 1e-9)
+    const paramsDirty = worksheet.parameters.some(
+      (p) =>
+        Math.abs((values[p.key] ?? p.value) - p.value) > 1e-9 ||
+        (paramGrades[p.key] ?? p.evidence_grade ?? 'explicit_assumption') !== (p.evidence_grade ?? 'explicit_assumption') ||
+        (paramEvidenceSources[p.key] ?? p.evidence_source ?? '') !== (p.evidence_source ?? ''),
+    )
     const modeDirty = (worksheet.ranking_mode || 'weighted') !== rankingMode
     const objsDirty = baseObjectives.some(
       (o) =>
@@ -222,7 +239,7 @@ export function WorksheetView() {
         (objDirections[o.key] ?? o.direction) !== o.direction,
     )
     return paramsDirty || modeDirty || objsDirty
-  }, [baseObjectives, objDirections, objWeights, rankingMode, values, worksheet])
+  }, [baseObjectives, objDirections, objWeights, paramEvidenceSources, paramGrades, rankingMode, values, worksheet])
 
   const handleReset = () => {
     if (!worksheet || !evaluation) return
@@ -245,11 +262,15 @@ export function WorksheetView() {
       const updatedParams: WorksheetParameter[] = worksheet.parameters.map((p) => {
         const cur = values[p.key] ?? p.value
         const changed = Math.abs(cur - p.value) > 1e-9
+        const nextSrc = (paramEvidenceSources[p.key] ?? p.evidence_source ?? '').trim()
+        const nextGrade = paramGrades[p.key] ?? p.evidence_grade ?? (p.provenance === 'measured' ? 'deterministic_formula' : 'explicit_assumption')
         return {
           ...p,
           value: cur,
           provenance: changed && p.provenance === 'measured' ? 'assumption' : p.provenance,
           source: changed ? '用户填写' : p.source,
+          evidence_grade: nextGrade,
+          evidence_source: nextSrc || null,
         }
       })
       const updatedObjectives: WorksheetObjective[] = baseObjectives.map((o) => ({
@@ -586,6 +607,11 @@ export function WorksheetView() {
                       )}
                     </div>
                     <div className="leading-relaxed text-dim">{item.hint}</div>
+                    {item.correlation_warning && (
+                      <div className="font-medium" style={{ color: 'var(--st-waiting)' }} data-correlation-warning="">
+                        {item.correlation_warning}
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>
@@ -604,11 +630,24 @@ export function WorksheetView() {
             activeParams={activeParams}
             unusedMeasured={unusedMeasured}
             values={values}
+            paramGrades={paramGrades}
+            paramEvidenceSources={paramEvidenceSources}
             isDirty={isDirty}
             saving={saving}
             onParamChange={handleParamChange}
+            onParamGradeChange={(k, g) => setParamGrades((prev) => ({ ...prev, [k]: g }))}
+            onParamEvidenceSourceChange={(k, s) => setParamEvidenceSources((prev) => ({ ...prev, [k]: s }))}
             onReset={handleReset}
             onSave={() => void handleSave()}
+          />
+
+          <WorksheetSimulationPanel
+            worksheet={worksheet}
+            values={values}
+            rankingMode={rankingMode}
+            objWeights={objWeights}
+            objDirections={objDirections}
+            outcomeSpec={outcomeSpec}
           />
 
           {/* 龙卷风敏感性 + 胜负翻转与盈亏平衡临界点 */}

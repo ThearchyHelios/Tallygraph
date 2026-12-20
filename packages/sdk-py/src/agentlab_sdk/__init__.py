@@ -208,6 +208,7 @@ class _DecisionsNamespace:
     get_worksheet = lambda self, worksheet_id: self._c.get_worksheet(worksheet_id)  # noqa: E731
     update_worksheet = lambda self, worksheet_id, body: self._c.update_worksheet(worksheet_id, body)  # noqa: E731
     evaluate_worksheet = lambda self, worksheet_id, overrides=None, **kw: self._c.evaluate_worksheet(worksheet_id, overrides=overrides, **kw)  # noqa: E731
+    simulate_worksheet = lambda self, worksheet_id, **kw: self._c.simulate_worksheet(worksheet_id, **kw)  # noqa: E731
     promote_worksheet = lambda self, worksheet_id, **kw: self._c.promote_worksheet(worksheet_id, **kw)  # noqa: E731
     list_models = lambda self, *, status=None, industry=None: self._c.list_decision_models(status=status, industry=industry)  # noqa: E731
     get_model = lambda self, model_id, *, version=None: self._c.get_decision_model(model_id, version=version)  # noqa: E731
@@ -996,6 +997,39 @@ class AsyncHarnessClient:
             json=payload,
         )
 
+    async def simulate_worksheet(
+        self,
+        worksheet_id: str,
+        *,
+        trials: int = 10000,
+        seed: int = 42,
+        distributions: dict[str, dict[str, Any]] | None = None,
+        overrides: dict[str, float] | None = None,
+        ranking_mode: str | None = None,
+        objective_weights: dict[str, float] | None = None,
+        objective_directions: dict[str, str] | None = None,
+        background: bool = False,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "trials": trials,
+            "seed": seed,
+            "overrides": dict(overrides or {}),
+        }
+        if distributions is not None:
+            payload["distributions"] = distributions
+        if ranking_mode is not None:
+            payload["ranking_mode"] = ranking_mode
+        if objective_weights is not None:
+            payload["objective_weights"] = dict(objective_weights)
+        if objective_directions is not None:
+            payload["objective_directions"] = dict(objective_directions)
+        return await self._json(
+            "POST",
+            f"/api/decisions/worksheets/{worksheet_id}/simulate",
+            params={"background": "true"} if background else None,
+            json=payload,
+        )
+
     async def promote_worksheet(
         self,
         worksheet_id: str,
@@ -1330,6 +1364,9 @@ class HarnessClient:
                 objective_directions=objective_directions,
             )
         )
+
+    def simulate_worksheet(self, worksheet_id: str, **kwargs: Any) -> dict[str, Any]:
+        return self._run(self._async.simulate_worksheet(worksheet_id, **kwargs))
 
     def promote_worksheet(self, worksheet_id: str, **kwargs: Any) -> dict[str, Any]:
         return self._run(self._async.promote_worksheet(worksheet_id, **kwargs))

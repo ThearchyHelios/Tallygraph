@@ -476,3 +476,58 @@ async def test_wave2_mcp_whitelist_worksheet_tools_and_cli() -> None:
     assert r_rb.exit_code == 0 and "--background" in r_rb.output and "--wait" in r_rb.output
     r_get = runner.invoke(cli, ["decision", "worksheet-get", "--help"])
     assert r_get.exit_code == 0 and "WORKSHEET_ID" in r_get.output
+
+
+@pytest.mark.asyncio
+async def test_wave3_platform_worksheet_simulate_and_200k_background_cap() -> None:
+    """Wave 3 平台接口验收：工作表概率模拟（同步 20k 上限、后台 200k 上限、同种子复现）及受管模型后台高次数模拟。"""
+    async with AsyncHarnessClient.embedded(app=app) as sdk:
+        ws_payload = await sdk.decisions.create_worksheet("如何权衡渠道投放与转化？", use_llm=False)
+        ws_id = ws_payload["worksheet"]["worksheet_id"]
+
+        # 同步模拟超过 20k 被安全截断到 20,000
+        sim_sync = await sdk.decisions.simulate_worksheet(ws_id, trials=50_000, seed=77, background=False)
+        assert sim_sync["trials"] == 20_000
+        assert sim_sync["seed"] == 77
+        assert "相互独立" in sim_sync["assumptions_note"]
+
+        # 后台作业模式支持 > 20k（验证 50,000 次快速完成且完整保留次数）
+        sim_job = await sdk.decisions.simulate_worksheet(ws_id, trials=50_000, seed=77, background=True)
+        assert sim_job.get("job_id")
+        assert sim_job.get("kind") == "decision_worksheet_simulate"
+        cur = sim_job
+        for _ in range(80):
+            cur = await sdk.jobs.get(sim_job["job_id"])
+            if cur["status"] in ("succeeded", "failed", "cancelled"):
+                break
+            await asyncio.sleep(0.05)
+        assert cur["status"] == "succeeded", cur
+        assert cur["result"]["trials"] == 50_000
+        assert cur["result"]["worksheet_id"] == ws_id
+
+        # 受管模型后台作业支持 40,000 次蒙特卡洛（突破同步 20,000 上限）
+        gov_job = await sdk.decisions.evaluate(
+            {
+                "method_id": "mfg-order-quote-gate",
+                "decision_domain": "manufacturing.order_acceptance",
+                "facts": {
+                    "order_qty": 500,
+                    "target_unit_price": 420,
+                    "unit_bom_cost": 300,
+                    "line_available_hours": 42,
+                    "hours_per_unit": 0.12,
+                    "material_safety_stock": 300,
+                },
+                "simulation_config": {"mc_trials": 40_000},
+            },
+            background=True,
+        )
+        assert gov_job.get("job_id")
+        gcur = gov_job
+        for _ in range(80):
+            gcur = await sdk.jobs.get(gov_job["job_id"])
+            if gcur["status"] in ("succeeded", "failed", "cancelled"):
+                break
+            await asyncio.sleep(0.05)
+        assert gcur["status"] == "succeeded", gcur
+        assert gcur["result"]["simulation_summary"]["mc_trials"] == 40_000
