@@ -443,6 +443,7 @@ def metric_to_dict(
         "default_time_grain": row.default_time_grain or "day",
         "has_date_column": bool(str(row.date_column or "").strip()),
         "status": row.status or "enabled",
+        "decision_role": getattr(row, "decision_role", None),
         "source": row.source or "human",
         "version": int(row.version or 1),
         "created_by": row.created_by,
@@ -849,6 +850,11 @@ async def _normalize_metric_payload(
         links.append(norm_lk)
     await _validate_metric_factor_acyclic(session, key, links)
 
+    raw_role = payload.get("decision_role") if "decision_role" in payload else getattr(existing, "decision_role", None)
+    decision_role = str(raw_role).strip().lower() if raw_role is not None and str(raw_role).strip() else None
+    if decision_role is not None and decision_role not in ("outcome_kpi", "control_lever", "observability"):
+        raise MetricInvalid("决策角色仅支持 outcome_kpi、control_lever 或 observability", field="decision_role")
+
     return ds, {
         "key": key,
         "name": name,
@@ -866,6 +872,7 @@ async def _normalize_metric_payload(
         "links": links,
         "default_time_grain": grain,
         "status": status,
+        "decision_role": decision_role,
         "source": source_origin,
     }
 

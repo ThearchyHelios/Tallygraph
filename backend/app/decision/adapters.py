@@ -21,7 +21,6 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from sqlalchemy import select
 
-from agentlab_harness.decision.adapters.local import FileDecisionRepository
 from agentlab_harness.decision.ports import (
     DecisionPorts,
     EntityInfo,
@@ -32,6 +31,7 @@ from agentlab_harness.decision.ports import (
 )
 from agentlab_harness.decision.schema import utc_iso
 from agentlab_harness.decision.semantics import classify_metric_decisionability
+from app.decision.repository import DatabaseDecisionRepository
 from app.decision.turn_context import _numeric_stats, _safe_float, describe_turn_context
 
 _THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.S | re.I)
@@ -1243,7 +1243,7 @@ def build_platform_ports(*, repository: Any = None) -> DecisionPorts:
         fact_source=PlatformFactSource(),
         catalog=PlatformCatalogPort(),
         llm=PlatformLLMPort(),
-        repository=repository or FileDecisionRepository(),
+        repository=repository or DatabaseDecisionRepository(),
         jobs=PlatformJobRunner(),
         approval=PlatformApprovalPort(),
         net_resolver=platform_net_resolver,

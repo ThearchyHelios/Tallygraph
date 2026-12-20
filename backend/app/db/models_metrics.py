@@ -57,6 +57,8 @@ class SemanticMetric(Base, TimestampMixin):
     default_time_grain: Mapped[str] = mapped_column(String(24), default="day")
     #: 状态：enabled（启用，直接参与问数预命中与查询） | draft（草稿） | disabled（停用）
     status: Mapped[str] = mapped_column(String(24), default="enabled", index=True)
+    #: 决策语义角色（可选，显式标注）：outcome_kpi | control_lever | observability
+    decision_role: Mapped[str | None] = mapped_column(String(24), default=None)
     #: 来源：human（人工创建） | ai（目录/文档智能提取）
     source: Mapped[str] = mapped_column(String(24), default="human")
     #: 乐观锁版本号（从 1 起，每次修改加 1）

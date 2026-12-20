@@ -85,6 +85,7 @@ class MetricCreateIn(BaseModel):
     links: list[dict[str, Any]] = Field(default_factory=list)
     default_time_grain: str = "day"
     status: str = "enabled"
+    decision_role: Literal["outcome_kpi", "control_lever", "observability"] | None = None
     source: str = "human"
 
 
@@ -105,6 +106,7 @@ class MetricUpdateIn(BaseModel):
     links: list[dict[str, Any]] | None = None
     default_time_grain: str | None = None
     status: str | None = None
+    decision_role: Literal["outcome_kpi", "control_lever", "observability"] | None = None
     expected_version: int | None = None
 
 
