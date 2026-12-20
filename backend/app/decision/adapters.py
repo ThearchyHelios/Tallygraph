@@ -843,13 +843,14 @@ class PlatformJobRunner:
     ) -> dict[str, Any]:
         from app.core.bg_jobs import platform_jobs
 
+        href = str((meta or {}).get("href") or "/decisions")
         return platform_jobs.submit(
             kind=kind,
             title=title or f"企业决策任务 · {kind}",
             worker=fn,
             owner=owner or None,
             dedupe_key=dedupe_key,
-            href="/decisions",
+            href=href,
             meta=meta,
         )
 

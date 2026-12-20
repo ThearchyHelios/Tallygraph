@@ -36,7 +36,7 @@ def _can_access_job(job: dict[str, Any], *, owner: str | None, is_admin: bool, i
         # 访问密钥通过 harness.read/run 接入，仅允许操作本人发起的 harness_* 后台作业（fail-closed）
         if not owner or job.get("owner") != owner:
             return False
-        return str(job.get("kind") or "").startswith("harness_")
+        return str(job.get("kind") or "").startswith(("harness_", "decision_"))
     # 普通 user 或 builder 始终可访问自己发起的作业；仅 builder 可查看组织级 shared 作业（如本体拓扑/知识库/同步）
     if owner and job.get("owner") == owner:
         return True
@@ -100,6 +100,13 @@ async def get_jobs_summary(
         st = _norm_status(r.get("status"))
         kind_s = str(r.get("kind") or "platform")
         cat = "decision" if kind_s.startswith("decision") else "platform"
+        ws_meta_id = str((r.get("meta") or {}).get("worksheet_id") or "").strip()
+        raw_href = str(r.get("href") or "").strip()
+        eff_href = (
+            f"/decisions/worksheets/{ws_meta_id}"
+            if ws_meta_id and raw_href in ("", "/", "/decisions")
+            else (raw_href or ("/decisions" if cat == "decision" else "/"))
+        )
         items.append({
             "id": str(r["job_id"]),
             "source": "platform",
@@ -114,7 +121,7 @@ async def get_jobs_summary(
             "created_at": str(r.get("created_at") or ""),
             "started_at": r.get("started_at"),
             "finished_at": r.get("finished_at"),
-            "href": str(r.get("href") or ("/decisions" if cat == "decision" else "/")),
+            "href": eff_href,
             "cancellable": _is_active_status(st),
             "cancel_endpoint": f"/jobs/{r['job_id']}/cancel" if _is_active_status(st) else None,
             "raw_platform_job": r,

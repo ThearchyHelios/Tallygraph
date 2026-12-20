@@ -1,10 +1,19 @@
 /**
  * 路径 B：已选受管决策模型的评估参数表单（供 DecisionsHome 使用）。
  */
-import { Play, X } from 'lucide-react'
+import { AlertTriangle, FlaskConical, Play, X } from 'lucide-react'
 import type { AutonomyLevel, DecisionModel } from '../../api/decisions'
 import { Spinner } from '../../components/ui'
 import { AUTONOMY_META } from './format'
+
+export function isPercentInputField(field: { is_percent?: boolean; unit?: string }): boolean {
+  return Boolean(field.is_percent || (field.unit ?? '').trim() === '%')
+}
+
+export function formatPercentInputStep(step?: number | null): number | 'any' {
+  if (step == null || !Number.isFinite(step) || step <= 0) return 'any'
+  return Math.round(step * 10000) / 100
+}
 
 export function GovernedRunnerPanel({
   model,
@@ -17,6 +26,8 @@ export function GovernedRunnerPanel({
   policyInputs,
   onPolicyChange,
   evalRunning,
+  uncoveredActions = [],
+  onSwitchToWorksheet,
   onSubmit,
   onClose,
 }: {
@@ -30,6 +41,8 @@ export function GovernedRunnerPanel({
   policyInputs: Record<string, string>
   onPolicyChange: (key: string, val: string) => void
   evalRunning: boolean
+  uncoveredActions?: string[]
+  onSwitchToWorksheet?: () => void
   onSubmit: (e: React.FormEvent) => void
   onClose: () => void
 }) {
@@ -64,6 +77,39 @@ export function GovernedRunnerPanel({
         </button>
       </div>
 
+      {uncoveredActions.length > 0 && (
+        <div
+          className="flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2 text-xs"
+          style={{
+            borderColor: 'color-mix(in srgb, var(--st-waiting) 50%, var(--border))',
+            background: 'var(--st-waiting-soft)',
+          }}
+          data-uncovered-actions-banner=""
+        >
+          <div className="flex items-start gap-2 min-w-0">
+            <AlertTriangle size={14} className="mt-0.5 shrink-0" style={{ color: 'var(--st-waiting)' }} aria-hidden />
+            <div className="space-y-0.5">
+              <div className="font-medium text-fg">
+                该模型未覆盖：{uncoveredActions.join('、')}
+              </div>
+              <div className="text-2xs text-dim">
+                当前受管模型仅包含其预设候选方案；如需把上述行动一并纳入权衡，可改用假设推演工作表覆盖全部方案。
+              </div>
+            </div>
+          </div>
+          {onSwitchToWorksheet && (
+            <button
+              type="button"
+              className="btn btn-xs shrink-0"
+              onClick={onSwitchToWorksheet}
+              data-switch-to-worksheet=""
+            >
+              <FlaskConical size={11} aria-hidden /> 改用工作表推演（覆盖全部方案）
+            </button>
+          )}
+        </div>
+      )}
+
       <form className="space-y-3" onSubmit={onSubmit}>
         <div className="grid gap-3 sm:grid-cols-3">
           <label className="space-y-1 text-xs sm:col-span-2">
@@ -97,33 +143,40 @@ export function GovernedRunnerPanel({
           <div className="space-y-1.5">
             <div className="text-2xs font-medium text-dim">业务事实输入</div>
             <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
-              {model.facts.map((f) => (
-                <label key={f.key} className="space-y-1 rounded border bg-bg p-2 text-2xs">
-                  <div className="flex items-center justify-between gap-1">
-                    <span className="font-medium text-fg">
-                      {f.label}
-                      {f.required && <span className="ml-0.5 text-[var(--st-failed)]">*</span>}
-                    </span>
-                    {f.unit && <span className="text-faint">{f.unit}</span>}
-                  </div>
-                  <input
-                    type={f.value_type === 'string' ? 'text' : 'number'}
-                    step={f.step ?? 'any'}
-                    className="field w-full py-1 text-xs"
-                    value={factInputs[f.key] ?? ''}
-                    onChange={(e) => onFactChange(f.key, e.target.value)}
-                    placeholder={f.binding ? `自动取数：${f.binding}` : '请输入数值'}
-                    data-runner-fact={f.key}
-                  />
-                  {f.binding ? (
-                    <div className="mono truncate text-2xs text-[var(--st-done)]">已绑定 {f.binding}</div>
-                  ) : f.hint ? (
-                    <div className="truncate text-faint" title={f.hint}>
-                      {f.hint}
+              {model.facts.map((f) => {
+                const isPct = isPercentInputField(f)
+                return (
+                  <label key={f.key} className="space-y-1 rounded border bg-bg p-2 text-2xs">
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="font-medium text-fg">
+                        {f.label}
+                        {f.required && <span className="ml-0.5 text-[var(--st-failed)]">*</span>}
+                      </span>
+                      {(f.unit || isPct) && <span className="text-faint">{isPct ? '%' : f.unit}</span>}
                     </div>
-                  ) : null}
-                </label>
-              ))}
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type={f.value_type === 'string' ? 'text' : 'number'}
+                        step={isPct ? formatPercentInputStep(f.step) : (f.step ?? 'any')}
+                        className="field w-full py-1 text-xs"
+                        value={factInputs[f.key] ?? ''}
+                        onChange={(e) => onFactChange(f.key, e.target.value)}
+                        placeholder={f.binding ? `自动取数：${f.binding}` : isPct ? '输入百分数，如 15' : '请输入数值'}
+                        data-runner-fact={f.key}
+                        data-percent-input={isPct ? 'true' : undefined}
+                      />
+                      {isPct && <span className="shrink-0 text-xs font-medium text-dim">%</span>}
+                    </div>
+                    {f.binding ? (
+                      <div className="mono truncate text-2xs text-[var(--st-done)]">已绑定 {f.binding}</div>
+                    ) : f.hint ? (
+                      <div className="truncate text-faint" title={f.hint}>
+                        {f.hint}
+                      </div>
+                    ) : null}
+                  </label>
+                )
+              })}
             </div>
           </div>
         )}
@@ -132,21 +185,30 @@ export function GovernedRunnerPanel({
           <div className="space-y-1.5">
             <div className="text-2xs font-medium text-dim">红线与护栏阈值</div>
             <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
-              {model.policy_defs.map((p) => (
-                <label key={p.key} className="space-y-1 rounded border bg-bg p-2 text-2xs">
-                  <div className="flex items-center justify-between gap-1">
-                    <span className="font-medium text-fg">{p.label}</span>
-                    {p.unit && <span className="text-faint">{p.unit}</span>}
-                  </div>
-                  <input
-                    type="number"
-                    step={p.step ?? 'any'}
-                    className="field w-full py-1 text-xs"
-                    value={policyInputs[p.key] ?? ''}
-                    onChange={(e) => onPolicyChange(p.key, e.target.value)}
-                  />
-                </label>
-              ))}
+              {model.policy_defs.map((p) => {
+                const isPct = isPercentInputField(p)
+                return (
+                  <label key={p.key} className="space-y-1 rounded border bg-bg p-2 text-2xs">
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="font-medium text-fg">{p.label}</span>
+                      {(p.unit || isPct) && <span className="text-faint">{isPct ? '%' : p.unit}</span>}
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="number"
+                        step={isPct ? formatPercentInputStep(p.step) : (p.step ?? 'any')}
+                        className="field w-full py-1 text-xs"
+                        value={policyInputs[p.key] ?? ''}
+                        onChange={(e) => onPolicyChange(p.key, e.target.value)}
+                        placeholder={isPct ? '输入百分数，如 12' : '请输入数值'}
+                        data-runner-policy={p.key}
+                        data-percent-input={isPct ? 'true' : undefined}
+                      />
+                      {isPct && <span className="shrink-0 text-xs font-medium text-dim">%</span>}
+                    </div>
+                  </label>
+                )
+              })}
             </div>
           </div>
         )}

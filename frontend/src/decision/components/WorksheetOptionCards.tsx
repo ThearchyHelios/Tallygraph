@@ -22,6 +22,7 @@ export function WorksheetOptionCards({
     ? evaluation.per_option[evaluation.baseline_option_id] ?? {}
     : {}
   const paretoSet = new Set(evaluation.pareto_option_ids ?? [])
+  const isTemplateMode = Boolean(worksheet.template_mode || evaluation.template_mode)
 
   return (
     <section className="space-y-2" data-worksheet-options="">
@@ -81,7 +82,7 @@ export function WorksheetOptionCards({
               className={`rounded-lg border p-3.5 space-y-2.5 ${
                 !feas.feasible
                   ? 'border-[var(--st-failed)]/50 bg-panel opacity-85'
-                  : isBest
+                  : isBest && !isTemplateMode
                     ? 'border-[var(--st-done)] bg-panel'
                     : 'bg-panel'
               }`}
@@ -100,7 +101,7 @@ export function WorksheetOptionCards({
                       <Ban size={10} aria-hidden /> 不可行
                     </span>
                   )}
-                  {isBest && (
+                  {isBest && !isTemplateMode && (
                     <span
                       className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-2xs font-medium"
                       style={{ color: 'var(--st-done)', background: 'var(--st-done-soft)' }}
@@ -112,6 +113,15 @@ export function WorksheetOptionCards({
                           ? '当前领先（主目标优先）'
                           : '当前领先（加权结果）'
                         : '当前领先'}
+                    </span>
+                  )}
+                  {isBest && isTemplateMode && (
+                    <span
+                      className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-2xs font-medium"
+                      style={{ color: 'var(--st-waiting)', background: 'var(--st-waiting-soft)' }}
+                      data-template-rank=""
+                    >
+                      示例排序
                     </span>
                   )}
                   {isPareto && (

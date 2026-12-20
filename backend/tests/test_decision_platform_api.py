@@ -43,16 +43,18 @@ async def test_platform_decision_api_full_lifecycle() -> None:
         assert in_r.status_code == 200
         assert in_r.json()["intent"] == "open_goal"
 
-        # 3. 路径 A 工作表创建 -> 实时滑块重算 -> 保存 -> 升级为受管模型草稿
+        # 3. 路径 A 工作表创建（离线模式 -> template_mode=True）-> 实时滑块重算 -> 示例框架不可直接升级（422）
         ws_r = await client.post("/api/decisions/worksheets", json={"problem": "如何提升周末客流", "use_llm": False})
         assert ws_r.status_code == 200
         ws = ws_r.json()["worksheet"]
         ws_id = ws["worksheet_id"]
+        assert ws["template_mode"] is True
+        assert ws["build_status"] == "ready"
         assert len(ws_r.json()["evaluation"]["tornado"]) >= 1
 
         ev_r = await client.post(
             f"/api/decisions/worksheets/{ws_id}/evaluate",
-            json={"overrides": {"target_uplift_pct": 0.25}},
+            json={"overrides": {"target_change_rate": 0.25}},
         )
         assert ev_r.status_code == 200
         assert ev_r.json()["worksheet_id"] == ws_id
@@ -61,7 +63,25 @@ async def test_platform_decision_api_full_lifecycle() -> None:
         assert (await client.get("/api/decisions/worksheets")).status_code == 200
         assert (await client.get(f"/api/decisions/worksheets/{ws_id}")).status_code == 200
 
-        # 升级为受管模型草稿并校验发布
+        # 未自定义的离线示例框架不可直接升级为受管模型（422）
+        blocked_promo = await client.post(
+            f"/api/decisions/worksheets/{ws_id}/promote",
+            json={"model_id": "blocked-template-model"},
+        )
+        assert blocked_promo.status_code == 422
+
+        # 通过 PUT 写入业务专属方案与公式后脱离示例模式，可正常升级并发布
+        upd_r = await client.put(
+            f"/api/decisions/worksheets/{ws_id}",
+            json={
+                "options": ws["options"],
+                "formulas": ws["formulas"],
+            },
+        )
+        assert upd_r.status_code == 200
+        assert upd_r.json()["worksheet"]["template_mode"] is False
+
+        # 升级为受管模型并校验发布（描述中不应残留「草稿」）
         promo_r = await client.post(
             f"/api/decisions/worksheets/{ws_id}/promote",
             json={
@@ -73,10 +93,17 @@ async def test_platform_decision_api_full_lifecycle() -> None:
         )
         assert promo_r.status_code == 200
         assert promo_r.json()["model"]["status"] == "draft"
+        assert "草稿" not in promo_r.json()["model"]["description"]
+
+        # 模拟旧草稿模型描述以「草稿」结尾，发布接口必须自动剥离
+        draft_model = dict(promo_r.json()["model"])
+        draft_model["description"] = "由工作表升级生成的模型草稿"
+        assert (await client.put("/api/decision-models/test-promoted-growth", json=draft_model)).status_code == 200
 
         pub_r = await client.put("/api/decision-models/test-promoted-growth/publish")
         assert pub_r.status_code == 200
         assert pub_r.json()["model"]["status"] == "published"
+        assert not pub_r.json()["model"]["description"].endswith("草稿")
         assert all(g["passed"] for g in pub_r.json()["golden_verification"])
 
         # 清理测试创建的自定义模型
@@ -194,3 +221,28 @@ async def test_platform_background_job_and_compat_shim_and_sdk() -> None:
             },
         )
         assert compat["status"] == "RECOMMENDED"
+
+        # 4. 路径 A 工作表后台建模与同编号后台重新建模（?background=true，走 /api/jobs）
+        ws_job = await sdk.decisions.create_worksheet("如何优化仓储拣货班次？", use_llm=False, background=True)
+        assert ws_job.get("job_id")
+        assert ws_job.get("kind") == "decision_worksheet_build"
+        ws_cur = ws_job
+        for _ in range(40):
+            ws_cur = await sdk.jobs.get(ws_job["job_id"])
+            if ws_cur["status"] in ("succeeded", "failed", "cancelled"):
+                break
+            await asyncio.sleep(0.05)
+        assert ws_cur["status"] == "succeeded"
+        created_ws_id = ws_cur["result"]["worksheet"]["worksheet_id"]
+        assert ws_cur["result"]["worksheet"]["template_mode"] is True
+
+        rebuild_job = await sdk.decisions.rebuild_worksheet(created_ws_id, use_llm=False, background=True)
+        assert rebuild_job.get("job_id")
+        rb_cur = rebuild_job
+        for _ in range(40):
+            rb_cur = await sdk.jobs.get(rebuild_job["job_id"])
+            if rb_cur["status"] in ("succeeded", "failed", "cancelled"):
+                break
+            await asyncio.sleep(0.05)
+        assert rb_cur["status"] == "succeeded"
+        assert rb_cur["result"]["worksheet"]["worksheet_id"] == created_ws_id

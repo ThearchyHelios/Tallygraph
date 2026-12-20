@@ -31,18 +31,30 @@ import type {
   Worksheet,
 } from '../../api/decisions'
 import { EmptyState, PageHeader, Spinner, toast } from '../../components/ui'
-import { GovernedRunnerPanel } from '../../decision/components/GovernedRunnerPanel'
+import { GovernedRunnerPanel, isPercentInputField } from '../../decision/components/GovernedRunnerPanel'
 import { IntakeNotices } from '../../decision/components/IntakeNotices'
 import { APPROVAL_STATUS_META, DECISION_STATUS_META } from '../../decision/components/format'
 import { useDecisionJob } from '../../decision/useDecisionJob'
+import { useWorksheetJob } from '../../decision/useWorksheetJob'
 import { formatDateTime } from '../../lib/format'
 import { useAtLeast } from '../../store/auth'
+
+function toPercentDisplay(val: number): string {
+  return String(Math.round(val * 10000) / 100)
+}
 
 function buildInitialFactValues(model: DecisionModel): Record<string, string> {
   const out: Record<string, string> = {}
   for (const f of model.facts ?? []) {
-    if (f.default != null) out[f.key] = String(f.default)
-    else out[f.key] = ''
+    if (f.default != null) {
+      if (isPercentInputField(f) && typeof f.default === 'number') {
+        out[f.key] = toPercentDisplay(f.default)
+      } else {
+        out[f.key] = String(f.default)
+      }
+    } else {
+      out[f.key] = ''
+    }
   }
   return out
 }
@@ -51,7 +63,11 @@ function buildInitialPolicyValues(model: DecisionModel): Record<string, string> 
   const out: Record<string, string> = {}
   for (const p of model.policy_defs ?? []) {
     const val = model.policy?.[p.key] ?? p.default
-    out[p.key] = val != null ? String(val) : ''
+    if (val != null) {
+      out[p.key] = isPercentInputField(p) && typeof val === 'number' ? toPercentDisplay(val) : String(val)
+    } else {
+      out[p.key] = ''
+    }
   }
   return out
 }
@@ -86,6 +102,7 @@ export function DecisionsHome() {
   const [expSummary, setExpSummary] = useState<{ reservations: number; triggers: number } | null>(null)
 
   const autoIntakeRanRef = useRef(false)
+  const wsNavReplaceRef = useRef(false)
 
   const loadWorkspaceData = useCallback(async () => {
     setLoading(true)
@@ -145,6 +162,23 @@ export function DecisionsHome() {
     onError: (err) => toast.error(err),
   })
 
+  const {
+    activeJob: wsActiveJob,
+    running: wsJobRunning,
+    submitCreate: submitWorksheetBuild,
+    cancelActiveJob: cancelWorksheetJob,
+  } = useWorksheetJob({
+    onSucceeded: (payload) => {
+      const wsId = payload?.worksheet?.worksheet_id
+      if (wsId) {
+        navigate(`/decisions/worksheets/${encodeURIComponent(wsId)}`, { replace: wsNavReplaceRef.current })
+      } else {
+        void loadWorkspaceData()
+      }
+    },
+    onError: (err) => toast.error(err),
+  })
+
   const openWorksheetNow = useCallback(
     async (
       problem: string,
@@ -152,23 +186,16 @@ export function DecisionsHome() {
       replace = false,
       degradedFromCombinatorial = false,
     ) => {
-      setIntakeBusy(true)
+      wsNavReplaceRef.current = replace
       if (turnId) setActiveTurnId(turnId)
-      try {
-        const res = await api.decisions.createWorksheet({
-          problem: problem.trim(),
-          turn_id: turnId || undefined,
-          use_llm: true,
-          degraded_from_combinatorial: degradedFromCombinatorial,
-        })
-        navigate(`/decisions/worksheets/${encodeURIComponent(res.worksheet.worksheet_id)}`, { replace })
-      } catch (err) {
-        toast.error(err)
-      } finally {
-        setIntakeBusy(false)
-      }
+      await submitWorksheetBuild({
+        problem: problem.trim(),
+        turn_id: turnId || undefined,
+        use_llm: true,
+        degraded_from_combinatorial: degradedFromCombinatorial,
+      })
     },
-    [navigate],
+    [submitWorksheetBuild],
   )
 
   const runIntakeAndRoute = useCallback(
@@ -181,6 +208,8 @@ export function DecisionsHome() {
       setIntakeBusy(true)
       setIntakeResult(null)
       setActiveTurnId(turnId ?? null)
+      let shouldBuildWorksheet = false
+      let worksheetProblem = clean
       try {
         const res = await api.decisions.intake({
           problem: clean,
@@ -217,21 +246,18 @@ export function DecisionsHome() {
             /* 若模型加载失败则平滑退回假设推演工作表 */
           }
         }
-        const wsRes = await api.decisions.createWorksheet({
-          problem: res.refined_problem || clean,
-          turn_id: turnId || undefined,
-          use_llm: true,
-        })
-        navigate(`/decisions/worksheets/${encodeURIComponent(wsRes.worksheet.worksheet_id)}`, {
-          replace: replaceOnNav,
-        })
+        shouldBuildWorksheet = true
+        worksheetProblem = clean || res.refined_problem
       } catch (err) {
         toast.error(err)
       } finally {
         setIntakeBusy(false)
       }
+      if (shouldBuildWorksheet) {
+        await openWorksheetNow(worksheetProblem, turnId, replaceOnNav, false)
+      }
     },
-    [models, navigate, openModelRunner],
+    [models, openModelRunner, openWorksheetNow],
   )
 
   // 从「问数据」经 /decisions/new?turn=... 进入：一步直达路径 A 假设推演工作表
@@ -261,7 +287,9 @@ export function DecisionsHome() {
         facts[f.key] = raw
       } else {
         const num = Number(raw)
-        if (!Number.isNaN(num)) facts[f.key] = num
+        if (!Number.isNaN(num)) {
+          facts[f.key] = isPercentInputField(f) ? num / 100 : num
+        }
       }
     }
     const policy: Record<string, number> = {}
@@ -269,7 +297,9 @@ export function DecisionsHome() {
       const raw = (policyInputs[p.key] ?? '').trim()
       if (!raw) continue
       const num = Number(raw)
-      if (!Number.isNaN(num)) policy[p.key] = num
+      if (!Number.isNaN(num)) {
+        policy[p.key] = isPercentInputField(p) ? num / 100 : num
+      }
     }
     await submitEvaluation({
       method_id: selectedModel.model_id,
@@ -350,27 +380,45 @@ export function DecisionsHome() {
                 placeholder="例如：B 线下周产能缺口 600 件：加班、外协还是延期？或：如何提升客流量？"
                 value={problemInput}
                 onChange={(e) => setProblemInput(e.target.value)}
-                disabled={intakeBusy}
+                disabled={intakeBusy || wsJobRunning}
                 data-intake-input=""
               />
               <button
                 type="submit"
                 className="btn btn-primary btn-sm shrink-0"
-                disabled={intakeBusy}
+                disabled={intakeBusy || wsJobRunning}
                 data-intake-submit=""
               >
-                {intakeBusy ? <Spinner size={12} /> : <Sparkles size={13} aria-hidden />}
-                {intakeBusy ? '正在分流分析…' : '开始分析'}
+                {intakeBusy || wsJobRunning ? <Spinner size={12} /> : <Sparkles size={13} aria-hidden />}
+                {intakeBusy ? '正在分流分析…' : wsJobRunning ? '正在后台建模…' : '开始分析'}
               </button>
             </form>
 
-            {intakeBusy && activeTurnId && (
+            {wsJobRunning && (
               <div
-                className="flex items-center gap-2 rounded-md border bg-elev px-3 py-2 text-xs text-fg"
-                data-turn-worksheet-loading=""
+                className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-elev px-3 py-2 text-xs"
+                data-worksheet-job-banner=""
               >
-                <Spinner size={13} />
-                <span>正在提取本轮问数实测数据，并为您直接生成假设推演工作表…</span>
+                <div className="flex items-center gap-2">
+                  <Spinner size={13} />
+                  <span className="font-medium text-fg">
+                    {wsActiveJob?.phase ||
+                      (activeTurnId ? '正在提取本轮问数实测数据并生成假设推演工作表…' : '正在后台构建假设推演工作表…')}
+                  </span>
+                  {wsActiveJob && (
+                    <span className="tnum rounded bg-[var(--st-running-soft)] px-1.5 py-0.5 text-2xs font-medium text-[var(--st-running)]">
+                      {wsActiveJob.progress_pct}%
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-2 text-2xs text-faint">
+                  <span>后台独立执行，切页不中断</span>
+                  {wsActiveJob && (
+                    <button type="button" className="btn btn-xs btn-ghost" onClick={() => void cancelWorksheetJob()}>
+                      <Square size={10} aria-hidden /> 取消
+                    </button>
+                  )}
+                </div>
               </div>
             )}
 
@@ -378,7 +426,7 @@ export function DecisionsHome() {
               intakeResult={intakeResult}
               problemInput={problemInput}
               activeTurnId={activeTurnId}
-              intakeBusy={intakeBusy}
+              intakeBusy={intakeBusy || wsJobRunning}
               isBuilder={isBuilder}
               onClose={() => setIntakeResult(null)}
               onPickSuggestion={(sug) => {
@@ -423,6 +471,14 @@ export function DecisionsHome() {
               policyInputs={policyInputs}
               onPolicyChange={(k, v) => setPolicyInputs((prev) => ({ ...prev, [k]: v }))}
               evalRunning={evalRunning}
+              uncoveredActions={
+                intakeResult?.matched_model_id === selectedModel.model_id ? (intakeResult.uncovered_actions ?? []) : []
+              }
+              onSwitchToWorksheet={() => {
+                const targetProblem = problemInput.trim() || triggerText.trim() || selectedModel.title
+                setSelectedModelId(null)
+                void openWorksheetNow(targetProblem, activeTurnId, false, false)
+              }}
               onSubmit={(e) => void handleRunGovernedEval(e)}
               onClose={() => {
                 setSelectedModelId(null)
@@ -469,9 +525,30 @@ export function DecisionsHome() {
                             {ws.problem}
                           </div>
                           <div className="flex flex-wrap items-center gap-1.5 text-2xs text-faint">
-                            <span>{ws.parameters?.length ?? 0} 个参数</span>
-                            <span>·</span>
-                            <span>{ws.options?.length ?? 0} 个方案</span>
+                            {ws.build_status === 'failed' ? (
+                              <span
+                                className="rounded px-1.5 py-0.5 font-medium"
+                                style={{ color: 'var(--st-failed)', background: 'var(--st-failed-soft)' }}
+                                data-worksheet-status="failed"
+                              >
+                                建模未成功
+                              </span>
+                            ) : (
+                              <>
+                                <span>{ws.parameters?.length ?? 0} 个参数</span>
+                                <span>·</span>
+                                <span>{ws.options?.length ?? 0} 个方案</span>
+                                {ws.template_mode && (
+                                  <span
+                                    className="rounded px-1.5 py-0.5 font-medium"
+                                    style={{ color: 'var(--st-waiting)', background: 'var(--st-waiting-soft)' }}
+                                    data-worksheet-status="template"
+                                  >
+                                    示例框架
+                                  </span>
+                                )}
+                              </>
+                            )}
                             {ws.promoted_model_id && (
                               <span className="rounded bg-[var(--st-done-soft)] px-1 text-[var(--st-done)]">
                                 已升级模型

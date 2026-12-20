@@ -164,6 +164,7 @@ export interface IntakeResult {
   problem_shape?: ProblemShape
   solver_available?: boolean
   matched_model_id: string | null
+  uncovered_actions?: string[]
   refined_problem: string
   reason: string
   rephrase_suggestions: string[]
@@ -234,9 +235,20 @@ export interface PlausibilityFinding {
   message: string
 }
 
+export interface WorksheetBuildFailure {
+  stage: 'initial_generate' | 'repair_retry' | 'validation' | 'unexpected'
+  reason: string
+  retryable: boolean
+  model_id?: string | null
+  failed_at: string
+  elapsed_ms?: number | null
+  draft_excerpt?: string | null
+}
+
 export interface Worksheet {
   worksheet_id: string
   problem: string
+  source_problem?: string
   turn_id?: string | null
   turn_summary?: {
     turn_id?: string
@@ -245,6 +257,9 @@ export interface Worksheet {
     query_count?: number
     tables?: string[]
   } | null
+  build_status?: 'ready' | 'failed'
+  build_failure?: WorksheetBuildFailure | null
+  template_mode?: boolean
   parameters: WorksheetParameter[]
   unused_measured_parameters?: WorksheetParameter[]
   options: OptionDef[]
@@ -303,6 +318,8 @@ export interface DecisiveAssumption {
 
 export interface ExploreResult {
   worksheet_id: string
+  build_status?: 'ready' | 'failed'
+  template_mode?: boolean
   outcome_key: string
   outcome_label: string
   outcome_unit: string
@@ -539,6 +556,19 @@ export const decisions = {
     use_llm?: boolean
     degraded_from_combinatorial?: boolean
   }) => post<WorksheetPayload>('/decisions/worksheets', body),
+
+  createWorksheetBackground: (body: {
+    problem?: string
+    turn_id?: string | null
+    use_llm?: boolean
+    degraded_from_combinatorial?: boolean
+  }) => post<PlatformJob>('/decisions/worksheets?background=true', body),
+
+  rebuildWorksheet: (worksheetId: string, body: { use_llm?: boolean } = { use_llm: true }) =>
+    post<WorksheetPayload>(`/decisions/worksheets/${encodeURIComponent(worksheetId)}/rebuild`, body),
+
+  rebuildWorksheetBackground: (worksheetId: string, body: { use_llm?: boolean } = { use_llm: true }) =>
+    post<PlatformJob>(`/decisions/worksheets/${encodeURIComponent(worksheetId)}/rebuild?background=true`, body),
 
   listWorksheets: (limit = 30) =>
     get<{ worksheets: Worksheet[]; count: number }>(`/decisions/worksheets?limit=${limit}`),

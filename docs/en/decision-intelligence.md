@@ -67,8 +67,8 @@ Instead of forcing open-ended goals into rigid manufacturing templates or heavyw
 
 | `problem_shape` | Example Requests | Routing & Honest Behavior |
 | :--- | :--- | :--- |
-| `compare_options` | Production capacity gap (overtime vs. outsource vs. delay), maintenance trade-off, footfall/pricing growth | Routes matched models to **Path B**; open goals to **Path A Worksheet**; pure lookups to `not_decision` suggestions |
-| `combinatorial` | Multi-order multi-line scheduling, shift rostering, cutting-stock optimization | Routes matched solver models to **Path B**; **when no solver is registered, returns `solver_available=false` honestly** instead of faking a global optimum with 3 options, offering an opt-in downgrade with a permanent non-optimal banner |
+| `compare_options` | Production capacity gap (overtime vs. outsource vs. delay), maintenance trade-off, footfall/pricing growth | Routes matched models to **Path B** (returns `uncovered_actions` when user-proposed actions are missing from the matched model, with one-click switch to worksheet); open goals to **Path A Worksheet**; pure lookups to `not_decision` suggestions |
+| `combinatorial` | Multi-order multi-line scheduling, shift rostering, cutting-stock optimization | Routes matched solver models to **Path B**; **when no solver is registered, returns `solver_available=false` with a fixed truthful server-side notice** instead of faking a global optimum with 3 options, offering an opt-in downgrade with a permanent non-optimal banner |
 | `diagnostic` | Why did yield drop? Why did footfall decline? | Routes to `not_decision` diagnostic card with a direct link to Ask-Data root-cause attribution |
 | `realtime_control` | Millisecond/minute closed-loop process control, PLC setpoints | Refuses honestly as L4 real-time control better handled by MES/APC/SCADA |
 
@@ -81,7 +81,9 @@ Built for manufacturing, supply chain, service operations, and commercial decisi
 - **Explicit Objectives & Hard Constraints**: Every worksheet declares `objectives[]` (metric key, unit, `maximize` / `minimize` direction, weight) and `hard_constraints[]` (AST boolean expressions such as `line_utilization <= 1.0`). Currency is only one possible unit. Infeasible options are vetoed and never marked winner. Multi-objective worksheets support live toggling between **weighted normalized sum** and **lexicographic (primary-first)** ranking alongside the Pareto frontier (`pareto_option_ids`).
 - **Strict Provenance, Visible Levers & Pros/Cons**: Query and semantic-metric parameters carry `provenance="measured"` (non-ASCII column names map deterministically to valid identifiers like `measured_1`, and unreferenced measured parameters are listed separately instead of dead zero-spread sliders). Each option displays its key levers (`levers` + `lever_meta`) and explicit `pros` / `cons`.
 - **Consistent Sensitivity & Rank-Flip Thresholds**: Direction-aware tornado sensitivity (`TornadoBar`), winner-vs-runner-up rank-flip thresholds (`kind="rank_flip"`), and baseline break-evens (`kind="vs_baseline"`) share the exact same feasibility and ranking engine.
-- **No Monte Carlo selector, no approval workflow, no external write-back**; builders can promote a worksheet (carrying over objectives and hard constraints) via `POST /api/decisions/worksheets/{id}/promote` into a draft Path B `DecisionModel`.
+- **Honest Build Failure & Template Mode Isolation**: When a configured LLM times out, errors, or fails AST/dimensional validation after targeted repair retry, the kernel **never silently substitutes a placeholder template**; it persists `build_status="failed"` with `build_failure` (stage, readable reason, elapsed time, draft excerpt) and preserves `source_problem` for same-ID retry via `POST /api/decisions/worksheets/{id}/rebuild`. Offline templates (`template_mode=true`) are returned only when `use_llm=False` or no external LLM is configured, never display a winner badge, and cannot be promoted directly.
+- **Background Modeling & Normalized Units**: Both worksheet creation and rebuild support `?background=true` via `/api/jobs` (`kind="decision_worksheet_build"`) with live progress surviving page navigation; English units (`days`, `hours`, `cny`, `ratio`, `pcs`, etc.) are normalized consistently, and rank-flip thresholds state both sides of the boundary plus a near-boundary sensitivity warning.
+- **No Monte Carlo selector, no approval workflow, no external write-back**; builders can promote a ready non-template worksheet (carrying over objectives and hard constraints) via `POST /api/decisions/worksheets/{id}/promote` into a Path B `DecisionModel`.
 
 ### 2.3 Extensible Plausibility Rule Packs (`decision.plausibility`)
 
@@ -114,11 +116,12 @@ All routes are mounted via `build_router(ports_factory)` from [`api.py`](../../p
 | :--- | :--- | :--- |
 | Unified Intake | `POST /api/decisions/intake` | Classify intent and match published models |
 | Unified Intake | `GET /api/decisions/context` | List semantic metrics, entities, turn context, and experimental flag |
-| Path A Worksheet | `POST /api/decisions/worksheets` | Create hypothesis worksheet with initial evaluation |
-| Path A Worksheet | `GET /api/decisions/worksheets` | List recent hypothesis worksheets |
+| Path A Worksheet | `POST /api/decisions/worksheets` | Create hypothesis worksheet (supports `?background=true` via `/api/jobs`) |
+| Path A Worksheet | `POST /api/decisions/worksheets/{id}/rebuild` | Rebuild an existing worksheet under the same ID (supports `?background=true`) |
+| Path A Worksheet | `GET /api/decisions/worksheets` | List recent hypothesis worksheets (with `build_status` and `template_mode`) |
 | Path A Worksheet | `GET / PUT /api/decisions/worksheets/{id}` | Fetch or save worksheet parameters and formulas |
 | Path A Worksheet | `POST /api/decisions/worksheets/{id}/evaluate` | Live deterministic recompute (tornado + break-even) |
-| Path A Worksheet | `POST /api/decisions/worksheets/{id}/promote` | Promote worksheet into a draft governed model (builder role) |
+| Path A Worksheet | `POST /api/decisions/worksheets/{id}/promote` | Promote a ready non-template worksheet into a governed model (422 for failed/template) |
 | Model Library | `GET / POST /api/decision-models` | List or create governed decision models |
 | Model Library | `GET / PUT / DELETE /api/decision-models/{id}` | Read, update, or delete custom governed models |
 | Model Library | `PUT /api/decision-models/{id}/publish` | Run golden regression checks and publish a version |

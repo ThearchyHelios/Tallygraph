@@ -977,16 +977,34 @@ export function createHarnessClient(options: HarnessClientOptions = {}) {
           turnId ? `/api/decisions/context?turn_id=${encodeURIComponent(turnId)}` : '/api/decisions/context',
         ),
       worksheets: {
-        create: (body: {
-          problem?: string
-          turn_id?: string | null
-          use_llm?: boolean
-          degraded_from_combinatorial?: boolean
-        }) =>
-          requestJson<Record<string, unknown>>('/api/decisions/worksheets', {
-            method: 'POST',
-            body: JSON.stringify(body),
-          }),
+        create: (
+          body: {
+            problem?: string
+            turn_id?: string | null
+            use_llm?: boolean
+            degraded_from_combinatorial?: boolean
+          },
+          opts: { background?: boolean } = {},
+        ) =>
+          requestJson<Record<string, unknown>>(
+            `/api/decisions/worksheets${opts.background ? '?background=true' : ''}`,
+            {
+              method: 'POST',
+              body: JSON.stringify(body),
+            },
+          ),
+        rebuild: (
+          worksheetId: string,
+          body: { use_llm?: boolean } = { use_llm: true },
+          opts: { background?: boolean } = {},
+        ) =>
+          requestJson<Record<string, unknown>>(
+            `/api/decisions/worksheets/${encodeURIComponent(worksheetId)}/rebuild${opts.background ? '?background=true' : ''}`,
+            {
+              method: 'POST',
+              body: JSON.stringify(body),
+            },
+          ),
         list: (limit = 30) =>
           requestJson<{ count: number; worksheets: Array<Record<string, unknown>> }>(
             `/api/decisions/worksheets?limit=${limit}`,

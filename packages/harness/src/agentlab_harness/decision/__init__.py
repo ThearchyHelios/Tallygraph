@@ -42,6 +42,7 @@ from agentlab_harness.decision.explore import (
     create_worksheet,
     evaluate_worksheet,
     promote_worksheet_to_model,
+    rebuild_worksheet,
 )
 from agentlab_harness.decision.grounding import (
     FactGroundingResolver,
@@ -73,6 +74,7 @@ from agentlab_harness.decision.model import (
     TornadoBar,
     UiMetricSpec,
     Worksheet,
+    WorksheetBuildFailure,
     WorksheetObjective,
 )
 from agentlab_harness.decision.plausibility import (
@@ -234,6 +236,7 @@ __all__ = [
     "TurnContext",
     "UiMetricSpec",
     "Worksheet",
+    "WorksheetBuildFailure",
     "WorksheetObjective",
     "_ACTIVE_DECISION_ENGINE",
     "build_local_ports",
@@ -262,6 +265,7 @@ __all__ = [
     "model_to_method_spec",
     "parse_utc_iso",
     "promote_worksheet_to_model",
+    "rebuild_worksheet",
     "record_outcome",
     "register_plausibility_rule",
     "register_solver",

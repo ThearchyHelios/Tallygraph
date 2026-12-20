@@ -67,8 +67,8 @@
 
 | `problem_shape` | 典型问题示例 | 系统路由与诚实处理 |
 | :--- | :--- | :--- |
-| `compare_options` | 产能缺口加班/外协/延期对比、设备大修权衡、商业客流或定价改进 | 命中已发布受管模型走**路径 B**；未命中或开放目标走**路径 A 工作表**；纯查数走 `not_decision` 改写提示 |
-| `combinatorial` | 多工单跨产线排产排序、多班次排班、下料切割 | 命中已注册求解器走**路径 B**；**未注册对应求解器时如实返回 `solver_available=false`**，禁止模型手列 3 个方案冒充全局最优，仅提供带常驻「非全局最优」横幅的降级对比入口 |
+| `compare_options` | 产能缺口加班/外协/延期对比、设备大修权衡、商业客流或定价改进 | 命中已发布受管模型走**路径 B**（若用户提到的行动未被该模型方案覆盖，返回 `uncovered_actions` 提示并支持一键转入工作表）；未命中或开放目标走**路径 A 工作表**；纯查数走 `not_decision` 改写提示 |
+| `combinatorial` | 多工单跨产线排产排序、多班次排班、下料切割 | 命中已注册求解器走**路径 B**；**未注册对应求解器时如实返回 `solver_available=false` 及服务端固定诚实说明**，禁止模型手列 3 个方案冒充全局最优，仅提供带常驻「非全局最优」横幅的降级对比入口 |
 | `diagnostic` | 良率为什么下降、昨天客流为何下滑 | 强制路由至 `not_decision` 归因引导卡，一键跳转「问数据」异动归因 |
 | `realtime_control` | 毫秒/分钟级工艺闭环调节、PLC 实时控制 | 属于 L4 实时控制，直接拒答并建议交由 MES/APC/SCADA |
 
@@ -81,7 +81,9 @@
 - **显式目标与硬约束**：每张工作表声明 `objectives[]`（指标、单位、`maximize` / `minimize` 方向与权重）及 `hard_constraints[]`（AST 布尔表达式，如 `line_utilization <= 1.0`），货币只是目标量纲之一；违反硬约束的方案标记为不可行且严禁成为领先方案；多目标支持**加权综合**与**主目标优先（词典序）**实时切换，并标出帕累托前沿（`pareto_option_ids`）；
 - **严隔实测与假设、透明杠杆与权衡**：来自问数快照或受管口径的数值标为 `provenance="measured"`（非 ASCII 列名自动稳定映射为 `measured_1` 等合法标识，未参与公式计算的实测数据单独列示）；每套方案透明展示关键假设杠杆（`levers` + `lever_meta`）与完整优势/代价（`pros` / `cons`）；
 - **一致的敏感性与翻转临界点**：单因素龙卷风敏感性（支持 `minimize` 方向着色）、方案间胜负翻转临界点（第 1 名 vs 第 2 名）与基线盈亏平衡共用同一套目标与硬约束胜者规则；
-- **不做蒙特卡洛仿真，不触发审批与外部写回**；构建者可将工作表（连同目标与硬约束）一键升级（`POST /api/decisions/worksheets/{id}/promote`）为路径 B 受管 `DecisionModel` 草稿。
+- **诚实失败态与示例模式隔离**：工作区已配置外部模型但超时、返回异常或两次 AST/量纲校验未通过时，**绝不静默替换为通用占位模板**，而是保存为 `build_status="failed"`（记录失败阶段、可读原因、耗时、草稿节选并保留原问题全文），支持同工作表编号调用 `POST /api/decisions/worksheets/{id}/rebuild` 后台重试；仅当 `use_llm=False` 或工作区未配置外部模型时才返回标记 `template_mode=true` 的离线示例框架，不输出「当前领先」且禁止直接升级为受管模型；
+- **后台建模与中文单位规范化**：工作表新建与重新建模均支持 `?background=true` 复用全平台后台作业队列（`/api/jobs`，`kind="decision_worksheet_build"`），切页不中断；入库时自动把 `days`、`hours`、`cny`、`ratio`、`pcs` 等英文单位规范化为规范中文单位，临界点文案显式给出区间两侧最优方案与当前值边界敏感提醒；
+- **不做蒙特卡洛仿真，不触发审批与外部写回**；构建者可将非示例且建模成功的工作表（连同目标与硬约束）一键升级（`POST /api/decisions/worksheets/{id}/promote`）为路径 B 受管 `DecisionModel`。
 
 ### 2.3 合理性检查规则包扩展（`decision.plausibility`）
 
@@ -114,11 +116,12 @@
 | :--- | :--- | :--- |
 | 统一入口 | `POST /api/decisions/intake` | 意图分类与已发布受管模型匹配 |
 | 统一入口 | `GET /api/decisions/context` | 获取可用语义指标、实体、问数轮次与实验标志 |
-| 路径 A 工作表 | `POST /api/decisions/worksheets` | 新建假设推演工作表并返回初始推演结果 |
-| 路径 A 工作表 | `GET /api/decisions/worksheets` | 列出假设推演工作表 |
+| 路径 A 工作表 | `POST /api/decisions/worksheets` | 新建假设推演工作表（支持 `?background=true` 进 `/api/jobs` 后台建模） |
+| 路径 A 工作表 | `POST /api/decisions/worksheets/{id}/rebuild` | 沿用原编号重新建模（失败重试或配置模型后替换示例框架，支持 `?background=true`） |
+| 路径 A 工作表 | `GET /api/decisions/worksheets` | 列出假设推演工作表（含 `build_status` 与 `template_mode` 标记） |
 | 路径 A 工作表 | `GET / PUT /api/decisions/worksheets/{id}` | 读取或保存工作表参数与公式 |
 | 路径 A 工作表 | `POST /api/decisions/worksheets/{id}/evaluate` | 拖动滑块时的同步重算（龙卷风 + 盈亏平衡） |
-| 路径 A 工作表 | `POST /api/decisions/worksheets/{id}/promote` | 将工作表升级为受管模型草稿（构建者权限） |
+| 路径 A 工作表 | `POST /api/decisions/worksheets/{id}/promote` | 将非示例且就绪的工作表升级为受管模型（构建者权限，示例/失败态返回 422） |
 | 受管模型库 | `GET / POST /api/decision-models` | 列出或创建受管决策模型 |
 | 受管模型库 | `GET / PUT / DELETE /api/decision-models/{id}` | 读取、更新或删除自定义受管模型 |
 | 受管模型库 | `PUT /api/decision-models/{id}/publish` | 执行黄金样例回归校验并发布模型新版本 |

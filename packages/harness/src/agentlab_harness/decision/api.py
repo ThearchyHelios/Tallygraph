@@ -23,7 +23,12 @@ from pydantic import BaseModel, Field
 from agentlab_harness.decision.constraints import ConstraintSyntaxError, validate_expression_ast
 from agentlab_harness.decision.engine import get_active_decision_engine
 from agentlab_harness.decision.experimental import is_experimental_enabled
-from agentlab_harness.decision.explore import create_worksheet, evaluate_worksheet, promote_worksheet_to_model
+from agentlab_harness.decision.explore import (
+    create_worksheet,
+    evaluate_worksheet,
+    promote_worksheet_to_model,
+    rebuild_worksheet,
+)
 from agentlab_harness.decision.governed import GovernedDecisionEngine
 from agentlab_harness.decision.intake import run_intake
 from agentlab_harness.decision.model import (
@@ -101,11 +106,30 @@ class IntakeBody(BaseModel):
     use_llm: bool = True
 
 
+def _report_job_progress(ctx: Any, pct: int, phase: str, *, meta: dict[str, Any] | None = None) -> None:
+    if not hasattr(ctx, "progress"):
+        return
+    try:
+        if meta is not None:
+            ctx.progress(phase, progress_pct=pct, meta=meta)
+        else:
+            ctx.progress(phase, progress_pct=pct)
+    except TypeError:
+        try:
+            ctx.progress(phase, progress_pct=pct)
+        except TypeError:
+            ctx.progress(pct, phase)
+
+
 class CreateWorksheetBody(BaseModel):
     problem: str = ""
     turn_id: str | None = None
     use_llm: bool = True
     degraded_from_combinatorial: bool = False
+
+
+class RebuildWorksheetBody(BaseModel):
+    use_llm: bool = True
 
 
 class UpdateWorksheetBody(BaseModel):
@@ -211,23 +235,129 @@ def build_router(
 
     # 2. 路径 A：假设推演工作表
     @router.post("/decisions/worksheets")
-    async def api_create_worksheet(body: CreateWorksheetBody) -> dict[str, Any]:
+    async def api_create_worksheet(
+        body: CreateWorksheetBody,
+        background: bool = Query(default=False),
+    ) -> Any:
         ports = ports_factory()
         owner, _, _ = _owner_from_principal(ports.current_principal())
-        ws = await create_worksheet(
-            problem=body.problem,
-            turn_id=body.turn_id,
-            ports=ports,
-            owner_key=owner,
-            use_llm=body.use_llm,
-            persist=True,
-            degraded_from_combinatorial=body.degraded_from_combinatorial,
+        if not background:
+            ws = await create_worksheet(
+                problem=body.problem,
+                turn_id=body.turn_id,
+                ports=ports,
+                owner_key=owner,
+                use_llm=body.use_llm,
+                persist=True,
+                degraded_from_combinatorial=body.degraded_from_combinatorial,
+            )
+            evaluation = evaluate_worksheet(ws)
+            return {
+                "worksheet": ws.model_dump(mode="json"),
+                "evaluation": evaluation.model_dump(mode="json"),
+            }
+
+        dedupe_raw = json.dumps(
+            {
+                "problem": body.problem.strip(),
+                "turn_id": body.turn_id,
+                "use_llm": body.use_llm,
+                "degraded_from_combinatorial": body.degraded_from_combinatorial,
+                "owner": owner or "local",
+            },
+            sort_keys=True,
+            ensure_ascii=False,
         )
-        evaluation = evaluate_worksheet(ws)
-        return {
-            "worksheet": ws.model_dump(mode="json"),
-            "evaluation": evaluation.model_dump(mode="json"),
-        }
+        dedupe_key = f"decision_ws_build:{hashlib.sha256(dedupe_raw.encode('utf-8')).hexdigest()[:16]}"
+
+        async def _ws_worker(ctx: Any) -> dict[str, Any]:
+            _report_job_progress(ctx, 10, "正在初始化假设推演工作表建模…")
+            ws = await create_worksheet(
+                problem=body.problem,
+                turn_id=body.turn_id,
+                ports=ports,
+                owner_key=owner,
+                use_llm=body.use_llm,
+                persist=True,
+                degraded_from_combinatorial=body.degraded_from_combinatorial,
+                timeout_s=90.0,
+                progress_cb=lambda pct, msg: _report_job_progress(ctx, pct, msg),
+            )
+            evaluation = evaluate_worksheet(ws)
+            _report_job_progress(
+                ctx,
+                99,
+                "工作表建模未成功，已保存记录" if ws.build_status == "failed" else "工作表建模任务已完成",
+                meta={"worksheet_id": ws.worksheet_id},
+            )
+            return {
+                "worksheet": ws.model_dump(mode="json"),
+                "evaluation": evaluation.model_dump(mode="json"),
+            }
+
+        title_hint = (body.problem.strip() or "假设推演工作表")[:28]
+        job = await ports.jobs.submit(
+            "decision_worksheet_build",
+            _ws_worker,
+            dedupe_key=dedupe_key,
+            owner=owner or "local",
+            title=f"假设推演建模 · {title_hint}",
+            meta={"href": "/decisions", "problem": body.problem[:120], "turn_id": body.turn_id},
+        )
+        return JSONResponse(status_code=202, content=job)
+
+    @router.post("/decisions/worksheets/{worksheet_id}/rebuild")
+    async def api_rebuild_worksheet(
+        worksheet_id: str,
+        body: RebuildWorksheetBody | None = None,
+        background: bool = Query(default=False),
+    ) -> Any:
+        ports = ports_factory()
+        owner, is_restr, _ = _owner_from_principal(ports.current_principal())
+        raw = await ports.repository.get_worksheet(worksheet_id)
+        if raw is None:
+            raise HTTPException(status_code=404, detail=f"未找到假设推演工作表 `{worksheet_id}`")
+        if is_restr and raw.get("owner_key") not in (None, "", owner):
+            raise HTTPException(status_code=403, detail="无权重新建模该工作表")
+        use_llm = body.use_llm if body is not None else True
+
+        if not background:
+            try:
+                ws = await rebuild_worksheet(worksheet_id, ports=ports, use_llm=use_llm, timeout_s=90.0)
+            except LookupError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            evaluation = evaluate_worksheet(ws)
+            return {
+                "worksheet": ws.model_dump(mode="json"),
+                "evaluation": evaluation.model_dump(mode="json"),
+            }
+
+        async def _rebuild_worker(ctx: Any) -> dict[str, Any]:
+            _report_job_progress(ctx, 10, "正在重新构建工作表模型…")
+            ws = await rebuild_worksheet(
+                worksheet_id,
+                ports=ports,
+                use_llm=use_llm,
+                timeout_s=90.0,
+                progress_cb=lambda pct, msg: _report_job_progress(ctx, pct, msg),
+            )
+            evaluation = evaluate_worksheet(ws)
+            _report_job_progress(ctx, 99, "重新建模已完成")
+            return {
+                "worksheet": ws.model_dump(mode="json"),
+                "evaluation": evaluation.model_dump(mode="json"),
+            }
+
+        title_hint = str(raw.get("problem") or worksheet_id)[:28]
+        job = await ports.jobs.submit(
+            "decision_worksheet_build",
+            _rebuild_worker,
+            dedupe_key=f"decision_ws_rebuild:{worksheet_id}",
+            owner=owner or "local",
+            title=f"重新建模 · {title_hint}",
+            meta={"href": f"/decisions/worksheets/{worksheet_id}", "worksheet_id": worksheet_id},
+        )
+        return JSONResponse(status_code=202, content=job)
 
     @router.get("/decisions/worksheets")
     async def api_list_worksheets(limit: int = Query(default=30, ge=1, le=200)) -> dict[str, Any]:
@@ -309,6 +439,11 @@ def build_router(
             updates["outcome_key"] = body.outcome_key
         if body.ui_metrics is not None:
             updates["ui_metrics"] = body.ui_metrics
+        # 若用户显式自定义了候选方案与公式，说明已脱离通用示例框架，解除 template_mode
+        if body.options is not None and body.formulas is not None and len(body.options) >= 2 and len(body.formulas) >= 1:
+            updates["template_mode"] = False
+            updates["build_status"] = "ready"
+            updates["build_failure"] = None
         ws = Worksheet.model_validate({**ws.model_dump(mode="python"), **updates})
         await ports.repository.save_worksheet(ws.model_dump(mode="json"))
         evaluation = evaluate_worksheet(ws)
@@ -351,16 +486,19 @@ def build_router(
         if is_restr and raw.get("owner_key") not in (None, "", owner):
             raise HTTPException(status_code=403, detail="无权升级该工作表")
         ws = Worksheet.model_validate(raw)
-        model = promote_worksheet_to_model(
-            ws,
-            model_id=body.model_id,
-            title=body.title,
-            industry=body.industry,
-            approver_role=body.approver_role,
-            fact_bindings=body.fact_bindings,
-            hard_constraints=body.hard_constraints,
-            actor=owner,
-        )
+        try:
+            model = promote_worksheet_to_model(
+                ws,
+                model_id=body.model_id,
+                title=body.title,
+                industry=body.industry,
+                approver_role=body.approver_role,
+                fact_bindings=body.fact_bindings,
+                hard_constraints=body.hard_constraints,
+                actor=owner,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         _validate_model_formulas(model)
         saved_model = await ports.repository.save_model(model.model_dump(mode="json"))
         ws = ws.model_copy(update={"promoted_model_id": model.model_id, "updated_at": utc_iso()})
@@ -461,7 +599,17 @@ def build_router(
                 detail={"message": "模型黄金样例校验未通过，禁止发布", "golden_verification": golden_results},
             )
         new_ver = _bump_patch_version(model.version) if model.status == "published" else model.version
-        published = model.model_copy(update={"status": "published", "version": new_ver, "updated_at": utc_iso()})
+        clean_desc = str(model.description or "").strip()
+        if clean_desc.endswith("草稿"):
+            clean_desc = clean_desc[:-2].rstrip(" ，,、-—")
+        published = model.model_copy(
+            update={
+                "status": "published",
+                "version": new_ver,
+                "description": clean_desc,
+                "updated_at": utc_iso(),
+            }
+        )
         saved = await ports.repository.save_model(published.model_dump(mode="json"))
         return {"model": saved, "golden_verification": golden_results}
 
