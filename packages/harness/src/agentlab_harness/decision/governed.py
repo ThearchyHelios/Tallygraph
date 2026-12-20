@@ -610,6 +610,10 @@ class GovernedDecisionEngine:
             if spec.source_model is not None:
                 for fdef in spec.source_model.facts:
                     var_dims[fdef.key] = fdef.resolved_dimension()
+                for opt_def in spec.source_model.options:
+                    for lk in opt_def.levers:
+                        lm = opt_def.lever_meta.get(lk) or {}
+                        var_dims.setdefault(lk, infer_dimension(unit=lm.get("unit"), key=lk, label=lm.get("label")))
             dim_res = validate_formula_dimensions(raw_formulas, var_dims, eff_constraints)
             dim_issues = list(dim_res.get("issues") or [])
             if not dim_res.get("ok"):
@@ -662,6 +666,7 @@ class GovernedDecisionEngine:
             eff_constraints,
             facts=req.facts,
             policy=merged_policy,
+            ranking_mode=spec.ranking_mode,
         )
 
         eff_sim_cfg = _effective_sim_config(spec, req.simulation_config)
@@ -684,6 +689,7 @@ class GovernedDecisionEngine:
             eff_constraints,
             facts=req.facts,
             policy=merged_policy,
+            ranking_mode=spec.ranking_mode,
         )
 
         # 经济学支配性与隐含影子价格理智门禁

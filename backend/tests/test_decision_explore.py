@@ -464,3 +464,135 @@ async def test_llm_validation_failure_triggers_single_repair_retry(tmp_path: Pat
     assert ev.outcome_direction == "minimize"
 
 
+@pytest.mark.asyncio
+async def test_promote_multi_objective_minimize_worksheet_publish_and_evaluate_parity(tmp_path: Path) -> None:
+    """验证带多目标（含 minimize）、硬约束（含杠杆引用）和排名模式的工作表升级为受管模型后，
+    黄金校验、发布与受管评估的推荐结论及可行性与路径 A 完全一致，且修改目标权重/方向保存后持久化。"""
+    from agentlab_harness.decision.model import OptionDef, Parameter, UiMetricSpec, Worksheet, WorksheetObjective
+    from agentlab_harness.decision.schema import DecisionRequest
+
+    ports = build_local_ports(storage_dir=tmp_path)
+    ws = Worksheet(
+        worksheet_id="ws_mfg_promote_001",
+        problem="B 线产能缺口 600 件：加班、外协还是延期？",
+        parameters=[
+            Parameter(key="base_gap_qty", label="产能缺口", unit="件", value=600.0, provenance="measured", source="MES", range=(200.0, 1000.0), dimension="count"),
+            Parameter(key="base_hours", label="正常已排工时", unit="小时", value=80.0, provenance="measured", source="MES", range=(60.0, 100.0), dimension="duration"),
+            Parameter(key="ot_cap_qty", label="最大加班补产量", unit="件", value=600.0, provenance="assumption", source="AI 建议值", range=(200.0, 800.0), dimension="count"),
+            Parameter(key="ot_unit_cost", label="加班单件成本", unit="元/件", value=80.0, provenance="assumption", source="AI 建议值", range=(50.0, 140.0), dimension="unit_value"),
+            Parameter(key="os_unit_cost", label="外协单件成本", unit="元/件", value=120.0, provenance="assumption", source="AI 建议值", range=(80.0, 180.0), dimension="unit_value"),
+            Parameter(key="delay_penalty", label="延期单件违约成本", unit="元/件", value=150.0, provenance="assumption", source="AI 建议值", range=(50.0, 250.0), dimension="unit_value"),
+        ],
+        options=[
+            OptionDef(
+                option_id="OPT-OT",
+                summary="全量加班补产 600 件",
+                is_baseline=False,
+                levers={"overtime_qty": 600.0, "outsource_qty": 0.0, "delay_qty": 0.0, "ot_hours": 24.0, "delay_days": 0.0},
+                lever_meta={
+                    "overtime_qty": {"label": "加班补产量", "unit": "件"},
+                    "outsource_qty": {"label": "外协补产量", "unit": "件"},
+                    "delay_qty": {"label": "延期量", "unit": "件"},
+                    "ot_hours": {"label": "加班工时", "unit": "小时"},
+                    "delay_days": {"label": "交期延误", "unit": "天"},
+                },
+                pros=["零延误", "单件成本低"],
+                cons=["负荷偏高"],
+            ),
+            OptionDef(
+                option_id="OPT-OS",
+                summary="全量外协补产 600 件",
+                is_baseline=False,
+                levers={"overtime_qty": 0.0, "outsource_qty": 600.0, "delay_qty": 0.0, "ot_hours": 0.0, "delay_days": 0.0},
+                lever_meta={
+                    "overtime_qty": {"label": "加班补产量", "unit": "件"},
+                    "outsource_qty": {"label": "外协补产量", "unit": "件"},
+                    "delay_qty": {"label": "延期量", "unit": "件"},
+                    "ot_hours": {"label": "加班工时", "unit": "小时"},
+                    "delay_days": {"label": "交期延误", "unit": "天"},
+                },
+                pros=["零超载、零延误"],
+                cons=["外协费用较高"],
+            ),
+            OptionDef(
+                option_id="OPT-BASE",
+                summary="维持现状全部延期（基线）",
+                is_baseline=True,
+                levers={"overtime_qty": 0.0, "outsource_qty": 0.0, "delay_qty": 600.0, "ot_hours": 0.0, "delay_days": 5.0},
+                lever_meta={
+                    "overtime_qty": {"label": "加班补产量", "unit": "件"},
+                    "outsource_qty": {"label": "外协补产量", "unit": "件"},
+                    "delay_qty": {"label": "延期量", "unit": "件"},
+                    "ot_hours": {"label": "加班工时", "unit": "小时"},
+                    "delay_days": {"label": "交期延误", "unit": "天"},
+                },
+                pros=["无需现场调整"],
+                cons=["延误 5 天且违约成本高"],
+            ),
+        ],
+        formulas={
+            "line_utilization": "(base_hours + ot_hours) / 100",
+            "extra_cost_cny": "overtime_qty * ot_unit_cost + outsource_qty * os_unit_cost + delay_qty * delay_penalty",
+            "delivery_delay_days": "delay_days",
+        },
+        objectives=[
+            WorksheetObjective(key="delivery_delay_days", label="交期延误", unit="天", direction="minimize", weight=0.6),
+            WorksheetObjective(key="extra_cost_cny", label="额外成本", unit="元", direction="minimize", weight=0.4),
+        ],
+        ranking_mode="lexicographic",
+        hard_constraints=["line_utilization <= 1.0", "overtime_qty <= ot_cap_qty"],
+        ui_metrics=[
+            UiMetricSpec(key="delivery_delay_days", label="交期延误", unit="天", format="days", direction="minimize"),
+            UiMetricSpec(key="extra_cost_cny", label="额外成本", unit="元", format="currency_cny", direction="minimize"),
+            UiMetricSpec(key="line_utilization", label="产线利用率", unit="%", format="percent", direction="minimize"),
+        ],
+    )
+
+    # 保存后再读取，验证目标权重、方向与 ranking_mode 完整持久化
+    await ports.repository.save_worksheet(ws.model_dump(mode="json"))
+    reloaded = Worksheet.model_validate(await ports.repository.get_worksheet(ws.worksheet_id))
+    assert reloaded.ranking_mode == "lexicographic"
+    assert [o.direction for o in reloaded.objectives] == ["minimize", "minimize"]
+    assert [o.weight for o in reloaded.objectives] == [0.6, 0.4]
+
+    # 1. 路径 A 推演：OPT-OT 利用率 1.04 > 1.0 不可行 → OPT-OS 胜出
+    ev_a = evaluate_worksheet(reloaded)
+    assert ev_a.feasibility["OPT-OT"].feasible is False
+    assert ev_a.best_option_id == "OPT-OS"
+
+    # 2. 升级为受管模型 → 校验黄金样例 → 发布 → 执行路径 B 受管评估，结论必须与路径 A 完全一致
+    promoted = promote_worksheet_to_model(
+        reloaded,
+        model_id="mfg-line-b-gap-promoted",
+        title="B 线产能缺口受管决策模型",
+        industry="制造与生产排程",
+        approver_role="生产计划经理审批",
+    )
+    assert promoted.ranking_mode == "lexicographic"
+    assert len(promoted.objectives) == 2
+    assert all(o.direction == "minimize" for o in promoted.objectives)
+    assert "overtime_qty <= ot_cap_qty" in promoted.hard_constraints
+
+    engine = GovernedDecisionEngine(ports=ports)
+    golden = await engine.verify_golden_cases(promoted)
+    assert len(golden) == 1
+    assert golden[0]["passed"] is True, f"golden failed: {golden}"
+
+    published = promoted.model_copy(update={"status": "published"})
+    await ports.repository.save_model(published.model_dump(mode="json"))
+
+    req = DecisionRequest(
+        method_id=published.model_id,
+        decision_domain=published.decision_domain,
+        trigger_event="B 线产能缺口受管复测",
+        facts={p.key: p.value for p in reloaded.parameters},
+    )
+    out_b = await engine.evaluate(req, persist=False, seal=False)
+    assert out_b.status == "RECOMMENDED"
+    assert out_b.recommended_option_id == ev_a.best_option_id == "OPT-OS"
+    opt_ot_b = next(o for o in out_b.options if o.option_id == "OPT-OT")
+    assert opt_ot_b.feasible is False
+    assert any("line_utilization <= 1.0" in v for v in opt_ot_b.constraint_violations)
+
+
+

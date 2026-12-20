@@ -341,6 +341,7 @@ def score_and_rank_options(
     *,
     facts: Mapping[str, Any] | None = None,
     policy: Mapping[str, Any] | None = None,
+    ranking_mode: str = "weighted",
 ) -> tuple[list[DecisionOption], str | None, str | None]:
     """执行 Stage 4 确定性硬约束复验、相对基线差值计算、帕累托分级与多目标加权排序。
 
@@ -367,7 +368,12 @@ def score_and_rank_options(
     for opt in options:
         # 基线方案（维持现状 / 不作为）由求解器声明其自身可行性，避免“不接单毛利=0 < 15%”误判基线非法
         if not opt.is_baseline and hard_constraints:
-            ctx = {**extra_ctx, **opt.projected_metrics}
+            lever_ctx = {
+                str(k): v
+                for k, v in (opt.action_params or {}).items()
+                if not str(k).startswith("_") and isinstance(v, (int, float, bool, str))
+            }
+            ctx = {**extra_ctx, **lever_ctx, **opt.projected_metrics}
             ok, eval_violations, _ = evaluate_hard_constraints(hard_constraints, ctx)
             if not ok:
                 opt.feasible = False
@@ -429,6 +435,23 @@ def score_and_rank_options(
                     norm = 1.0 - norm
             score += w * norm
         opt.weighted_score = round(score, 6)
+
+    if ranking_mode == "lexicographic" and len(objectives) >= 2:
+        ordered_objs = sorted(enumerate(objectives), key=lambda pair: (-float(pair[1].weight), pair[0]))
+
+        def _lex_key(o: DecisionOption) -> tuple[Any, ...]:
+            parts: list[Any] = []
+            for _, obj in ordered_objs:
+                raw = float(o.projected_metrics.get(obj.name, 0.0))
+                signed = raw if obj.direction == "maximize" else -raw
+                parts.append(-round(signed, 6))
+            parts.append(o.pareto_rank if o.pareto_rank is not None else 999)
+            parts.append(1 if o.is_baseline else 0)
+            parts.append(o.option_id)
+            return tuple(parts)
+
+        ranked = sorted(feasible_opts, key=_lex_key)
+        return options, ranked[0].option_id, baseline_id
 
     # 优先从可行且帕累托第 1 层的方案里选得分最高者；同分时优先非基线行动方案
     ranked = sorted(

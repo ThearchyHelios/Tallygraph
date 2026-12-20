@@ -4,7 +4,6 @@
  * 先定目标（越大越好 / 越小越好 + 多目标权重）与硬约束，再比较行动方案：
  * - 强制区隔「实测」与「假设」参数，未参与公式计算的实测数据单独列示；
  * - 实时滑块联动同步重算（支持切换排名方式、调节目标权重与方向）；
- * - 展示硬约束可行性（不可行方案不标领先）、帕累托前沿、方案关键杠杆与优势/代价；
  * - 展示按量纲自动挂载的合理性提示、方向敏感龙卷风图、方案间胜负翻转临界点与决定性假设；
  * - 构建者可将验证后的工作表（含目标与硬约束）一键升级为受管 `DecisionModel` 草稿。
  */
@@ -12,19 +11,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import {
   AlertTriangle,
-  ArrowDown,
   ArrowLeft,
-  ArrowUp,
   ArrowUpRight,
-  Ban,
-  CheckCircle2,
   FlaskConical,
   Info,
   RotateCcw,
   Save,
   ShieldAlert,
   Sparkles,
-  Target,
 } from 'lucide-react'
 import { api } from '../../api/client'
 import type {
@@ -38,11 +32,10 @@ import type {
 } from '../../api/decisions'
 import { PageHeader, Spinner, toast } from '../../components/ui'
 import { TornadoChart } from '../../decision/components/TornadoChart'
-import {
-  formatDecisionMetric,
-  formatLeverValue,
-  formatParamDisplay,
-} from '../../decision/components/format'
+import { WorksheetObjectivesPanel } from '../../decision/components/WorksheetObjectivesPanel'
+import { WorksheetOptionCards } from '../../decision/components/WorksheetOptionCards'
+import { WorksheetPromoteDrawer } from '../../decision/components/WorksheetPromoteDrawer'
+import { formatParamDisplay } from '../../decision/components/format'
 import { useAtLeast } from '../../store/auth'
 
 const RULE_PACK_LABELS: Record<string, string> = {
@@ -351,13 +344,8 @@ export function WorksheetView() {
     )
   }
 
-  const baselineMetrics = evaluation.baseline_option_id
-    ? evaluation.per_option[evaluation.baseline_option_id] ?? {}
-    : {}
   const evalObjectives = evaluation.objectives?.length ? evaluation.objectives : baseObjectives
-  const totalWeight = evalObjectives.reduce((acc, o) => acc + Math.max(0, objWeights[o.key] ?? o.weight), 0) || 1
   const isMultiObjective = evalObjectives.length >= 2
-  const paretoSet = new Set(evaluation.pareto_option_ids ?? [])
   const rootQuestion = worksheet.turn_summary?.root_question || worksheet.turn_summary?.question || ''
   const turnQuestion = worksheet.turn_summary?.question || ''
   const showFollowupNote = Boolean(rootQuestion && turnQuestion && rootQuestion !== turnQuestion)
@@ -389,7 +377,6 @@ export function WorksheetView() {
 
       <div className="min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto max-w-5xl space-y-4 p-4">
-          {/* 组合优化降级常驻横幅 */}
           {worksheet.degraded_from_combinatorial && (
             <div
               className="flex items-start gap-2 rounded-lg border px-3 py-2.5 text-xs"
@@ -438,107 +425,17 @@ export function WorksheetView() {
             </div>
           </div>
 
-          {/* 0. 目标与硬约束面板 */}
-          <section className="rounded-lg border bg-panel p-3.5 space-y-3" data-worksheet-objectives="">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 text-xs font-semibold text-fg">
-                <Target size={14} className="text-[var(--accent)]" aria-hidden />
-                <span>优化目标与硬约束</span>
-              </div>
-              {isMultiObjective && (
-                <div className="flex items-center gap-1 text-2xs" data-ranking-mode-toggle="">
-                  <span className="text-faint">多目标排序：</span>
-                  <button
-                    type="button"
-                    className={`btn btn-xs ${rankingMode === 'weighted' ? 'btn-primary' : 'btn-ghost'}`}
-                    onClick={() => handleRankingModeChange('weighted')}
-                    data-ranking-mode="weighted"
-                  >
-                    加权综合
-                  </button>
-                  <button
-                    type="button"
-                    className={`btn btn-xs ${rankingMode === 'lexicographic' ? 'btn-primary' : 'btn-ghost'}`}
-                    onClick={() => handleRankingModeChange('lexicographic')}
-                    data-ranking-mode="lexicographic"
-                  >
-                    主目标优先（打平比次目标）
-                  </button>
-                </div>
-              )}
-            </div>
+          <WorksheetObjectivesPanel
+            objectives={evalObjectives}
+            hardConstraints={worksheet.hard_constraints ?? []}
+            objWeights={objWeights}
+            objDirections={objDirections}
+            rankingMode={rankingMode}
+            onRankingModeChange={handleRankingModeChange}
+            onWeightChange={handleObjectiveWeightChange}
+            onDirectionToggle={handleObjectiveDirectionToggle}
+          />
 
-            <div className="grid gap-2 sm:grid-cols-2">
-              {evalObjectives.map((obj) => {
-                const curDir = objDirections[obj.key] ?? obj.direction
-                const curWeight = objWeights[obj.key] ?? obj.weight
-                const sharePct = Math.round((Math.max(0, curWeight) / totalWeight) * 100)
-                return (
-                  <div
-                    key={obj.key}
-                    className="rounded-md border bg-bg p-2.5 text-2xs space-y-1.5"
-                    data-objective-item={obj.key}
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-1.5">
-                      <div className="flex items-center gap-1.5">
-                        <span className="font-semibold text-fg">{obj.label}</span>
-                        {obj.unit && <span className="text-faint">（{obj.unit}）</span>}
-                      </div>
-                      <button
-                        type="button"
-                        className="inline-flex items-center gap-1 rounded border bg-panel px-1.5 py-0.5 font-medium text-fg hover:border-[var(--accent)]"
-                        onClick={() => handleObjectiveDirectionToggle(obj.key)}
-                        title="点击切换该目标的优化方向"
-                        data-obj-direction={obj.key}
-                      >
-                        {curDir === 'maximize' ? (
-                          <>
-                            <ArrowUp size={10} className="text-[var(--st-done)]" aria-hidden /> 越大越好
-                          </>
-                        ) : (
-                          <>
-                            <ArrowDown size={10} className="text-[var(--accent)]" aria-hidden /> 越小越好
-                          </>
-                        )}
-                      </button>
-                    </div>
-                    {isMultiObjective && (
-                      <div className="flex items-center gap-2">
-                        <span className="text-faint shrink-0">权重</span>
-                        <input
-                          type="range"
-                          min={0.05}
-                          max={1}
-                          step={0.05}
-                          value={Math.min(1, Math.max(0.05, curWeight))}
-                          onChange={(e) => handleObjectiveWeightChange(obj.key, Number(e.target.value))}
-                          className="flex-1 accent-[var(--accent)]"
-                          aria-label={`${obj.label} 权重`}
-                          data-obj-weight={obj.key}
-                        />
-                        <span className="tnum w-10 text-right font-medium text-fg">{sharePct}%</span>
-                      </div>
-                    )}
-                  </div>
-                )
-              })}
-            </div>
-
-            <div className="flex flex-wrap items-center gap-1.5 border-t pt-2 text-2xs" data-worksheet-constraints="">
-              <span className="font-medium text-dim">硬约束（违反则不可行，严禁标为领先）：</span>
-              {(worksheet.hard_constraints?.length ?? 0) === 0 ? (
-                <span className="text-faint">当前未设置硬约束</span>
-              ) : (
-                worksheet.hard_constraints!.map((c, idx) => (
-                  <span key={idx} className="mono rounded border bg-bg px-2 py-0.5 text-fg">
-                    {c}
-                  </span>
-                ))
-              )}
-            </div>
-          </section>
-
-          {/* 合理性检查提示（按量纲自动挂载规则包） */}
           {plausibilityItems.length > 0 && (
             <div
               className="space-y-1.5 rounded-lg border p-3 text-xs"
@@ -562,7 +459,6 @@ export function WorksheetView() {
             </div>
           )}
 
-          {/* 1. 先补这些数据（决定结论的假设） */}
           {evaluation.decisive_assumptions.length > 0 && (
             <section
               className="rounded-lg border border-[var(--accent)]/40 bg-panel p-3.5 space-y-2"
@@ -599,216 +495,15 @@ export function WorksheetView() {
             </section>
           )}
 
-          {/* 2. 候选方案实时对比 */}
-          <section className="space-y-2" data-worksheet-options="">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="text-xs font-semibold text-fg">方案实时推演对比</div>
-              {isMultiObjective && (
-                <span className="text-2xs text-faint">
-                  当前排名规则：{rankingMode === 'lexicographic' ? '主目标优先（打平比次目标）' : '多目标加权综合'}
-                </span>
-              )}
-            </div>
+          <WorksheetOptionCards
+            worksheet={worksheet}
+            evaluation={evaluation}
+            outcomeSpec={outcomeSpec}
+            rankingMode={rankingMode}
+            isMultiObjective={isMultiObjective}
+          />
 
-            {evaluation.no_feasible_option && (
-              <div
-                className="flex items-center gap-2 rounded-lg border px-3 py-2 text-xs font-medium"
-                style={{
-                  color: 'var(--st-failed)',
-                  borderColor: 'color-mix(in srgb, var(--st-failed) 45%, var(--border))',
-                  background: 'var(--st-failed-soft)',
-                }}
-                data-no-feasible-banner=""
-              >
-                <Ban size={14} aria-hidden />
-                <span>当前约束下无可行解：全部候选方案（含维持现状）均违反硬约束，请调整参数或放宽约束条件。</span>
-              </div>
-            )}
-
-            {!evaluation.no_feasible_option && evaluation.no_feasible_improvement && (
-              <div
-                className="flex items-center gap-2 rounded-lg border px-3 py-2 text-xs font-medium"
-                style={{
-                  color: 'var(--st-waiting)',
-                  borderColor: 'color-mix(in srgb, var(--st-waiting) 45%, var(--border))',
-                  background: 'var(--st-waiting-soft)',
-                }}
-                data-no-feasible-improvement=""
-              >
-                <AlertTriangle size={14} aria-hidden />
-                <span>当前约束下无可行改进方案：非基线行动方案均违反硬约束，目前仅维持现状可行。</span>
-              </div>
-            )}
-
-            <div className="grid gap-3 md:grid-cols-3">
-              {worksheet.options.map((opt) => {
-                const metrics = evaluation.per_option[opt.option_id] ?? {}
-                const feas = evaluation.feasibility?.[opt.option_id] ?? { feasible: true, violations: [] }
-                const isBest = feas.feasible && evaluation.best_option_id === opt.option_id
-                const isPareto = isMultiObjective && feas.feasible && paretoSet.has(opt.option_id)
-                const outVal = metrics[evaluation.outcome_key]
-                const baseOutVal = baselineMetrics[evaluation.outcome_key]
-                const delta = outVal != null && baseOutVal != null ? outVal - baseOutVal : null
-                const leverEntries = Object.entries(opt.levers ?? {})
-                const hasProsCons = (opt.pros?.length ?? 0) > 0 || (opt.cons?.length ?? 0) > 0
-                return (
-                  <div
-                    key={opt.option_id}
-                    className={`rounded-lg border p-3.5 space-y-2.5 ${
-                      !feas.feasible
-                        ? 'border-[var(--st-failed)]/50 bg-panel opacity-85'
-                        : isBest
-                          ? 'border-[var(--st-done)] bg-panel'
-                          : 'bg-panel'
-                    }`}
-                    data-worksheet-option={opt.option_id}
-                    data-option-feasible={feas.feasible ? 'true' : 'false'}
-                  >
-                    <div className="space-y-1">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="mono text-xs font-semibold text-fg">{opt.option_id}</span>
-                        {!feas.feasible && (
-                          <span
-                            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-2xs font-medium"
-                            style={{ color: 'var(--st-failed)', background: 'var(--st-failed-soft)' }}
-                            data-option-infeasible=""
-                          >
-                            <Ban size={10} aria-hidden /> 不可行
-                          </span>
-                        )}
-                        {isBest && (
-                          <span
-                            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-2xs font-medium"
-                            style={{ color: 'var(--st-done)', background: 'var(--st-done-soft)' }}
-                            data-option-winner=""
-                          >
-                            <CheckCircle2 size={10} aria-hidden />
-                            {isMultiObjective
-                              ? rankingMode === 'lexicographic'
-                                ? '当前领先（主目标优先）'
-                                : '当前领先（加权结果）'
-                              : '当前领先'}
-                          </span>
-                        )}
-                        {isPareto && (
-                          <span
-                            className="rounded px-1.5 py-0.5 text-2xs font-medium"
-                            style={{ color: 'var(--accent)', background: 'var(--st-running-soft)' }}
-                            data-option-pareto=""
-                          >
-                            帕累托前沿
-                          </span>
-                        )}
-                        {opt.is_baseline && <span className="chip">维持现状基线</span>}
-                      </div>
-                      <div className="text-xs leading-relaxed text-fg">{opt.summary}</div>
-                    </div>
-
-                    {!feas.feasible && feas.violations.length > 0 && (
-                      <div
-                        className="rounded-md border p-2 text-2xs space-y-0.5"
-                        style={{
-                          color: 'var(--st-failed)',
-                          borderColor: 'color-mix(in srgb, var(--st-failed) 40%, var(--border))',
-                          background: 'var(--st-failed-soft)',
-                        }}
-                      >
-                        {feas.violations.map((v, i) => (
-                          <div key={i}>· {v}</div>
-                        ))}
-                      </div>
-                    )}
-
-                    <div className="rounded-md border bg-bg p-2.5">
-                      <div className="flex items-center justify-between text-2xs text-dim">
-                        <span>{evaluation.outcome_label}</span>
-                        <span>{evaluation.outcome_direction === 'minimize' ? '↓ 越小越好' : '↑ 越大越好'}</span>
-                      </div>
-                      <div className="tnum mt-0.5 text-lg font-semibold text-fg">
-                        {formatDecisionMetric(
-                          outVal,
-                          outcomeSpec?.format,
-                          outcomeSpec?.unit || evaluation.outcome_unit,
-                          evaluation.outcome_key,
-                        )}
-                      </div>
-                      {!opt.is_baseline && delta != null && Math.abs(delta) > 1e-6 && (
-                        <div className="tnum text-2xs text-faint">
-                          较基线 {delta > 0 ? '+' : ''}
-                          {formatDecisionMetric(
-                            delta,
-                            outcomeSpec?.format,
-                            outcomeSpec?.unit || evaluation.outcome_unit,
-                            evaluation.outcome_key,
-                          )}
-                        </div>
-                      )}
-                    </div>
-
-                    <dl className="space-y-1 text-2xs">
-                      {worksheet.ui_metrics
-                        .filter((m) => m.key !== evaluation.outcome_key)
-                        .map((m) => (
-                          <div key={m.key} className="flex items-center justify-between gap-2">
-                            <dt className="text-dim">{m.label}</dt>
-                            <dd className="tnum font-medium text-fg">
-                              {formatDecisionMetric(metrics[m.key], m.format, m.unit, m.key)}
-                            </dd>
-                          </div>
-                        ))}
-                    </dl>
-
-                    {/* 方案关键假设杠杆小表 */}
-                    {leverEntries.length > 0 && (
-                      <div className="rounded border bg-bg/60 p-2 space-y-1 text-2xs" data-option-levers="">
-                        <div className="font-medium text-dim">方案关键假设</div>
-                        {leverEntries.map(([lk, lv]) => {
-                          const meta = opt.lever_meta?.[lk]
-                          return (
-                            <div key={lk} className="flex items-center justify-between gap-2">
-                              <span className="truncate text-faint">{meta?.label || lk}</span>
-                              <span className="tnum font-medium text-fg">{formatLeverValue(lk, lv, meta)}</span>
-                            </div>
-                          )
-                        })}
-                      </div>
-                    )}
-
-                    {/* 完整优势 / 代价拆解（旧数据回退完整展示 trade_offs） */}
-                    {hasProsCons ? (
-                      <div className="border-t pt-2 space-y-1.5 text-2xs leading-relaxed" data-option-tradeoffs="">
-                        {(opt.pros?.length ?? 0) > 0 && (
-                          <div className="space-y-0.5">
-                            <div className="font-medium" style={{ color: 'var(--st-done)' }}>优势</div>
-                            {opt.pros!.map((p, idx) => (
-                              <div key={idx} className="text-dim">+ {p}</div>
-                            ))}
-                          </div>
-                        )}
-                        {(opt.cons?.length ?? 0) > 0 && (
-                          <div className="space-y-0.5">
-                            <div className="font-medium" style={{ color: 'var(--st-waiting)' }}>代价与风险</div>
-                            {opt.cons!.map((c, idx) => (
-                              <div key={idx} className="text-dim">− {c}</div>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    ) : opt.trade_offs && opt.trade_offs.length > 0 ? (
-                      <div className="border-t pt-2 space-y-0.5 text-2xs leading-relaxed text-faint" data-option-tradeoffs="">
-                        <div className="font-medium text-dim">权衡与代价</div>
-                        {opt.trade_offs.map((t, idx) => (
-                          <div key={idx}>· {t}</div>
-                        ))}
-                      </div>
-                    ) : null}
-                  </div>
-                )
-              })}
-            </div>
-          </section>
-
-          {/* 3. 参数与假设实时调节（强制标明 实测 vs 假设） */}
+          {/* 参数与假设实时调节（强制标明 实测 vs 假设） */}
           <section className="rounded-lg border bg-panel p-4 space-y-3" data-worksheet-params="">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
@@ -901,7 +596,6 @@ export function WorksheetView() {
               })}
             </div>
 
-            {/* 未参与计算的实测数据单独列示，不展示无效滑块 */}
             {unusedMeasured.length > 0 && (
               <div className="rounded-md border border-dashed bg-bg p-3 space-y-1.5 text-2xs" data-unused-measured="">
                 <div className="flex items-center gap-1.5 font-medium text-dim">
@@ -925,7 +619,7 @@ export function WorksheetView() {
             )}
           </section>
 
-          {/* 4. 龙卷风敏感性 + 胜负翻转与盈亏平衡临界点 */}
+          {/* 龙卷风敏感性 + 胜负翻转与盈亏平衡临界点 */}
           <div className="grid gap-4 lg:grid-cols-2">
             <section className="rounded-lg border bg-panel p-4 space-y-2.5">
               <h2 className="text-xs font-semibold text-fg">单因素敏感性（龙卷风分析）</h2>
@@ -976,7 +670,6 @@ export function WorksheetView() {
             </section>
           </div>
 
-          {/* 5. 透明计算公式折叠区 */}
           <details className="rounded-lg border bg-panel p-3 text-xs">
             <summary className="cursor-pointer font-medium text-dim select-none">
               查看确定性计算公式与建模备注（{Object.keys(worksheet.formulas).length} 条 AST 公式）
@@ -999,102 +692,24 @@ export function WorksheetView() {
             </div>
           </details>
 
-          {/* 6. 构建者升级为受管模型抽屉 */}
           {promoteOpen && isBuilder && (
-            <section
-              className="rounded-lg border border-[var(--accent)] bg-panel p-4 space-y-3"
-              data-promote-drawer=""
-            >
-              <div className="flex items-center justify-between">
-                <div className="text-xs font-semibold text-fg">将当前推演工作表升级为受管决策模型草稿</div>
-                <button type="button" className="btn btn-xs btn-ghost" onClick={() => setPromoteOpen(false)}>
-                  取消
-                </button>
-              </div>
-              <form className="space-y-3" onSubmit={(e) => void handlePromoteSubmit(e)}>
-                <div className="grid gap-3 sm:grid-cols-3">
-                  <label className="space-y-1 text-2xs">
-                    <span className="font-medium text-dim">模型名称</span>
-                    <input
-                      type="text"
-                      className="field w-full text-xs"
-                      value={promoteTitle}
-                      onChange={(e) => setPromoteTitle(e.target.value)}
-                      required
-                    />
-                  </label>
-                  <label className="space-y-1 text-2xs">
-                    <span className="font-medium text-dim">所属业务领域</span>
-                    <input
-                      type="text"
-                      className="field w-full text-xs"
-                      value={promoteIndustry}
-                      onChange={(e) => setPromoteIndustry(e.target.value)}
-                    />
-                  </label>
-                  <label className="space-y-1 text-2xs">
-                    <span className="font-medium text-dim">默认审批角色</span>
-                    <input
-                      type="text"
-                      className="field w-full text-xs"
-                      value={promoteApprover}
-                      onChange={(e) => setPromoteApprover(e.target.value)}
-                    />
-                  </label>
-                </div>
-
-                {catalogMetrics.length > 0 && (
-                  <div className="space-y-1.5">
-                    <div className="text-2xs font-medium text-dim">可选：将参数绑定到受管语义指标（metric://）</div>
-                    <div className="grid gap-2 sm:grid-cols-2">
-                      {worksheet.parameters.map((p) => (
-                        <label key={p.key} className="flex items-center justify-between gap-2 rounded border bg-bg px-2 py-1.5 text-2xs">
-                          <span className="truncate font-medium text-fg">{p.label}</span>
-                          <select
-                            className="field w-48 py-0.5 text-2xs"
-                            value={promoteBindings[p.key] ?? ''}
-                            onChange={(e) =>
-                              setPromoteBindings((prev) => ({
-                                ...prev,
-                                [p.key]: e.target.value,
-                              }))
-                            }
-                          >
-                            <option value="">暂不绑定（评估时手工填）</option>
-                            {catalogMetrics.map((m) => (
-                              <option key={m.key} value={`metric://${m.key}`}>
-                                {m.name}（{m.key}）
-                              </option>
-                            ))}
-                          </select>
-                        </label>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                <label className="block space-y-1 text-2xs">
-                  <span className="font-medium text-dim">硬约束表达式（每行一条，例如 line_utilization &lt;= 1.0）</span>
-                  <textarea
-                    rows={2}
-                    className="field mono w-full text-xs"
-                    value={promoteConstraints}
-                    onChange={(e) => setPromoteConstraints(e.target.value)}
-                    placeholder="line_utilization <= 1.0"
-                  />
-                </label>
-
-                <div className="flex justify-end gap-2">
-                  <button type="button" className="btn btn-xs btn-ghost" onClick={() => setPromoteOpen(false)}>
-                    取消
-                  </button>
-                  <button type="submit" className="btn btn-xs btn-primary" disabled={promoting}>
-                    {promoting ? <Spinner size={11} /> : <ArrowUpRight size={11} aria-hidden />}
-                    创建受管模型草稿并前往模型库
-                  </button>
-                </div>
-              </form>
-            </section>
+            <WorksheetPromoteDrawer
+              parameters={worksheet.parameters}
+              catalogMetrics={catalogMetrics}
+              title={promoteTitle}
+              onTitleChange={setPromoteTitle}
+              industry={promoteIndustry}
+              onIndustryChange={setPromoteIndustry}
+              approver={promoteApprover}
+              onApproverChange={setPromoteApprover}
+              constraints={promoteConstraints}
+              onConstraintsChange={setPromoteConstraints}
+              bindings={promoteBindings}
+              onBindingChange={(k, v) => setPromoteBindings((prev) => ({ ...prev, [k]: v }))}
+              promoting={promoting}
+              onSubmit={(e) => void handlePromoteSubmit(e)}
+              onCancel={() => setPromoteOpen(false)}
+            />
           )}
         </div>
       </div>

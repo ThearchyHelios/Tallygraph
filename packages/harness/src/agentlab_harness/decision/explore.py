@@ -1780,6 +1780,7 @@ def promote_worksheet_to_model(
         formulas=dict(ws.formulas),
         ui_metrics=list(ws.ui_metrics),
         objectives=model_objectives,
+        ranking_mode=ws.ranking_mode,
         hard_constraints=merged_constraints,
         policy={},
         simulation=None,  # 升级草稿默认不跑蒙特卡洛，需构建者显式声明分布后再启用
