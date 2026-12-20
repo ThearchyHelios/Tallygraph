@@ -61,26 +61,40 @@ Every host platform capability is injected through six `typing.Protocol` interfa
 
 Instead of forcing open-ended goals into rigid manufacturing templates or heavyweight approval flows, the system exposes **one unified intake** routing into **two honest execution paths**:
 
-### 2.1 Unified Intake (`POST /api/decisions/intake`)
+### 2.1 Unified Intake and Problem-Shape Routing (`POST /api/decisions/intake`)
 
-[`intake.py`](../../packages/harness/src/agentlab_harness/decision/intake.py) makes a **single LLM call** to classify intent and match published models into one of three states:
+[`intake.py`](../../packages/harness/src/agentlab_harness/decision/intake.py) makes a **single LLM call** to classify `intent`, `problem_shape`, and published model matching:
 
-- `not_decision`: Pure BI lookup, report summary, or informational query. The UI shows a clear explanation, 2-3 clickable action rephrase suggestions, a link back to Ask-Data, and a manual escape hatch to open a worksheet anyway.
-- `open_goal`: Open-ended operational goal (e.g., increasing store footfall) or action problem with no published model match. Automatically opens **Path A (Hypothesis Worksheet)**.
-- `tradeoff`: Explicit option trade-off matching a verified `model_id` in the published model set (hallucinated IDs are stripped). Opens the **Path B Governed Evaluator** pre-filled for that model.
+| `problem_shape` | Example Requests | Routing & Honest Behavior |
+| :--- | :--- | :--- |
+| `compare_options` | Production capacity gap (overtime vs. outsource vs. delay), maintenance trade-off, footfall/pricing growth | Routes matched models to **Path B**; open goals to **Path A Worksheet**; pure lookups to `not_decision` suggestions |
+| `combinatorial` | Multi-order multi-line scheduling, shift rostering, cutting-stock optimization | Routes matched solver models to **Path B**; **when no solver is registered, returns `solver_available=false` honestly** instead of faking a global optimum with 3 options, offering an opt-in downgrade with a permanent non-optimal banner |
+| `diagnostic` | Why did yield drop? Why did footfall decline? | Routes to `not_decision` diagnostic card with a direct link to Ask-Data root-cause attribution |
+| `realtime_control` | Millisecond/minute closed-loop process control, PLC setpoints | Refuses honestly as L4 real-time control better handled by MES/APC/SCADA |
 
-When no LLM is configured or a call fails, the intake uses **zero regex blocking** and defaults cleanly to `open_goal`.
+When no LLM is configured or a call fails, the intake uses **zero regex blocking** and defaults cleanly to `intent="open_goal"`, `problem_shape="compare_options"`.
 
-### 2.2 Path A: Hypothesis Worksheet
+### 2.2 Path A: Domain-Agnostic Hypothesis Worksheet (Objectives & Constraints First)
 
-Built for exploratory operational goals ([`explore.py`](../../packages/harness/src/agentlab_harness/decision/explore.py)):
+Built for manufacturing, supply chain, service operations, and commercial decisions ([`explore.py`](../../packages/harness/src/agentlab_harness/decision/explore.py)):
 
-- Badges every parameter clearly as `measured` (from Ask-Data snapshots or governed metrics) vs. `assumption` (AI suggestion or user override);
-- Computes deterministically in milliseconds: 2-3 candidate options (always including a status-quo baseline), single-factor tornado sensitivity (`TornadoBar`), exact bisection break-even thresholds (`BreakEven`), and decisive assumptions (`decisive_assumptions`) showing which data gaps can flip the winner;
-- **No Monte Carlo selector, no approval workflow, no external write-back**;
-- Builders can promote a validated worksheet (`POST /api/decisions/worksheets/{id}/promote`) into a draft Path B `DecisionModel`, bind `metric://` facts, verify golden cases, and publish.
+- **Explicit Objectives & Hard Constraints**: Every worksheet declares `objectives[]` (metric key, unit, `maximize` / `minimize` direction, weight) and `hard_constraints[]` (AST boolean expressions such as `line_utilization <= 1.0`). Currency is only one possible unit. Infeasible options are vetoed and never marked winner. Multi-objective worksheets support live toggling between **weighted normalized sum** and **lexicographic (primary-first)** ranking alongside the Pareto frontier (`pareto_option_ids`).
+- **Strict Provenance, Visible Levers & Pros/Cons**: Query and semantic-metric parameters carry `provenance="measured"` (non-ASCII column names map deterministically to valid identifiers like `measured_1`, and unreferenced measured parameters are listed separately instead of dead zero-spread sliders). Each option displays its key levers (`levers` + `lever_meta`) and explicit `pros` / `cons`.
+- **Consistent Sensitivity & Rank-Flip Thresholds**: Direction-aware tornado sensitivity (`TornadoBar`), winner-vs-runner-up rank-flip thresholds (`kind="rank_flip"`), and baseline break-evens (`kind="vs_baseline"`) share the exact same feasibility and ranking engine.
+- **No Monte Carlo selector, no approval workflow, no external write-back**; builders can promote a worksheet (carrying over objectives and hard constraints) via `POST /api/decisions/worksheets/{id}/promote` into a draft Path B `DecisionModel`.
 
-### 2.3 Path B: Governed Decision Engine and Closed-Loop Approval
+### 2.3 Extensible Plausibility Rule Packs (`decision.plausibility`)
+
+[`plausibility.py`](../../packages/harness/src/agentlab_harness/decision/plausibility.py) automatically mounts four rule packs by physical dimension and objective type instead of a money-only check:
+
+- `general` (always active): non-negative counts, bounded rates in `[0, 1]`, and `max(expr, 0)` floor-clamp distortion warnings;
+- `capacity` (utilization/capacity metrics): utilization > 100% and planned output exceeding available capacity;
+- `conservation` (declared `part_of` totals): part sums diverging from declared totals by > 1%;
+- `economics` (currency objectives/metrics): negative-ROI dominated options, excessive single-period net return (> 3x spend, prompting ownership/take-rate & conversion review), and excessive implied unit cost.
+
+Domain packs can register custom checks via `register_plausibility_rule(name, fn, pack="...")` without modifying the kernel. The dimensional checker also supports `throughput` (`count / duration`) natively for production line rates.
+
+### 2.4 Path B: Governed Decision Engine and Closed-Loop Approval
 
 Built on the unified [`DecisionModel`](../../packages/harness/src/agentlab_harness/decision/model.py) ([`governed.py`](../../packages/harness/src/agentlab_harness/decision/governed.py) and [`approval.py`](../../packages/harness/src/agentlab_harness/decision/approval.py)):
 

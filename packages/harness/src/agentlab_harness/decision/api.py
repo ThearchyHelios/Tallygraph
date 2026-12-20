@@ -14,7 +14,7 @@ import hashlib
 import json
 import re
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import JSONResponse
@@ -26,7 +26,15 @@ from agentlab_harness.decision.experimental import is_experimental_enabled
 from agentlab_harness.decision.explore import create_worksheet, evaluate_worksheet, promote_worksheet_to_model
 from agentlab_harness.decision.governed import GovernedDecisionEngine
 from agentlab_harness.decision.intake import run_intake
-from agentlab_harness.decision.model import DecisionModel, OptionDef, Parameter, UiMetricSpec, Worksheet
+from agentlab_harness.decision.model import (
+    DecisionModel,
+    OptionDef,
+    Parameter,
+    RankingMode,
+    UiMetricSpec,
+    Worksheet,
+    WorksheetObjective,
+)
 from agentlab_harness.decision.models.builtin import get_builtin_model, list_builtin_models
 from agentlab_harness.decision.ports import DecisionPorts
 from agentlab_harness.decision.schema import DecisionOutcomeRequest, DecisionRequest, utc_iso
@@ -93,6 +101,7 @@ class CreateWorksheetBody(BaseModel):
     problem: str = ""
     turn_id: str | None = None
     use_llm: bool = True
+    degraded_from_combinatorial: bool = False
 
 
 class UpdateWorksheetBody(BaseModel):
@@ -100,12 +109,18 @@ class UpdateWorksheetBody(BaseModel):
     parameters: list[Parameter] | None = None
     options: list[OptionDef] | None = None
     formulas: dict[str, str] | None = None
+    objectives: list[WorksheetObjective] | None = None
+    hard_constraints: list[str] | None = None
+    ranking_mode: RankingMode | None = None
     outcome_key: str | None = None
     ui_metrics: list[UiMetricSpec] | None = None
 
 
 class EvaluateWorksheetBody(BaseModel):
     overrides: dict[str, float] = Field(default_factory=dict)
+    ranking_mode: RankingMode | None = None
+    objective_weights: dict[str, float] | None = None
+    objective_directions: dict[str, Literal["maximize", "minimize"]] | None = None
 
 
 class PromoteWorksheetBody(BaseModel):
@@ -202,6 +217,7 @@ def build_router(
             owner_key=owner,
             use_llm=body.use_llm,
             persist=True,
+            degraded_from_combinatorial=body.degraded_from_combinatorial,
         )
         evaluation = evaluate_worksheet(ws)
         return {
@@ -267,11 +283,29 @@ def build_router(
                 except ConstraintSyntaxError as exc:
                     raise HTTPException(status_code=422, detail=f"公式 `{mk}` 校验失败：{exc}") from exc
             updates["formulas"] = body.formulas
-        if body.outcome_key is not None:
+        if body.hard_constraints is not None:
+            cleaned_constraints: list[str] = []
+            for c_expr in body.hard_constraints:
+                cs = str(c_expr or "").strip()
+                if not cs:
+                    continue
+                try:
+                    validate_expression_ast(cs)
+                except ConstraintSyntaxError as exc:
+                    raise HTTPException(status_code=422, detail=f"硬约束 `{cs}` 校验失败：{exc}") from exc
+                cleaned_constraints.append(cs)
+            updates["hard_constraints"] = cleaned_constraints
+        if body.objectives is not None:
+            updates["objectives"] = body.objectives
+            if body.objectives:
+                updates["outcome_key"] = max(body.objectives, key=lambda o: o.weight).key
+        if body.ranking_mode is not None:
+            updates["ranking_mode"] = body.ranking_mode
+        if body.outcome_key is not None and "outcome_key" not in updates:
             updates["outcome_key"] = body.outcome_key
         if body.ui_metrics is not None:
             updates["ui_metrics"] = body.ui_metrics
-        ws = ws.model_copy(update=updates)
+        ws = Worksheet.model_validate({**ws.model_dump(mode="python"), **updates})
         await ports.repository.save_worksheet(ws.model_dump(mode="json"))
         evaluation = evaluate_worksheet(ws)
         return {
@@ -290,7 +324,13 @@ def build_router(
             raise HTTPException(status_code=403, detail="无权访问该工作表")
         ws = Worksheet.model_validate(raw)
         try:
-            evaluation = evaluate_worksheet(ws, overrides=body.overrides)
+            evaluation = evaluate_worksheet(
+                ws,
+                overrides=body.overrides,
+                ranking_mode=body.ranking_mode,
+                objective_weights=body.objective_weights,
+                objective_directions=body.objective_directions,
+            )
         except ConstraintSyntaxError as exc:
             raise HTTPException(status_code=422, detail=f"公式校验失败：{exc}") from exc
         return evaluation.model_dump(mode="json")

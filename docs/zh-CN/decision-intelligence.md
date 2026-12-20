@@ -61,26 +61,40 @@
 
 传统系统常把「开放式经营探索」强行塞入制造业固定模板或重型审批流，导致用户困惑。重构后的决策系统只暴露**一个统一入口**与**两条职责清晰的执行路径**：
 
-### 2.1 统一入口分流（`POST /api/decisions/intake`）
+### 2.1 统一入口与问题形态分流（`POST /api/decisions/intake`）
 
-[`intake.py`](../../packages/harness/src/agentlab_harness/decision/intake.py) 仅执行**单次 LLM 调用**同时判断用户意图与已发布受管模型匹配，输出严格三选一的 `intent`：
+[`intake.py`](../../packages/harness/src/agentlab_harness/decision/intake.py) 仅执行**单次 LLM 调用**同时判断诉求意图（`intent`）、问题形态（`problem_shape`）与已发布受管模型匹配：
 
-- `not_decision`：纯信息查询、历史报表汇总或摘要请求。界面给出平和说明、2～3 条可点击改写建议与返回「问数据」链接，同时保留手动进入工作表的逃生通道。
-- `open_goal`：开放式经营改进目标（例如「如何才能够提升客流量」）或尚无对应受管模型的行动问题。前端自动创建并跳转至**路径 A 假设推演工作表**。
-- `tradeoff`：明确的方案权衡问题，且 `matched_model_id` 精确命中已发布模型集合中的某个 `model_id`（严禁模型幻觉编造 ID）。前端直接打开对应模型的**路径 B 受管评估表单**。
+| `problem_shape` | 典型问题示例 | 系统路由与诚实处理 |
+| :--- | :--- | :--- |
+| `compare_options` | 产能缺口加班/外协/延期对比、设备大修权衡、商业客流或定价改进 | 命中已发布受管模型走**路径 B**；未命中或开放目标走**路径 A 工作表**；纯查数走 `not_decision` 改写提示 |
+| `combinatorial` | 多工单跨产线排产排序、多班次排班、下料切割 | 命中已注册求解器走**路径 B**；**未注册对应求解器时如实返回 `solver_available=false`**，禁止模型手列 3 个方案冒充全局最优，仅提供带常驻「非全局最优」横幅的降级对比入口 |
+| `diagnostic` | 良率为什么下降、昨天客流为何下滑 | 强制路由至 `not_decision` 归因引导卡，一键跳转「问数据」异动归因 |
+| `realtime_control` | 毫秒/分钟级工艺闭环调节、PLC 实时控制 | 属于 L4 实时控制，直接拒答并建议交由 MES/APC/SCADA |
 
-无可用 LLM 或网络异常时，**零正则拦截**，统一平滑回退为 `open_goal` 直接进入路径 A 假设推演工作表。
+无可用 LLM 或网络异常时，**零正则拦截**，统一平滑回退为 `intent="open_goal"`、`problem_shape="compare_options"` 直接进入路径 A 假设推演工作表。
 
-### 2.2 路径 A：假设推演工作表（Hypothesis Worksheet）
+### 2.2 路径 A：通用假设推演工作表（目标与约束优先）
 
-面向探索性经营问题（[`explore.py`](../../packages/harness/src/agentlab_harness/decision/explore.py)）：
+面向制造产线、供应链、服务运维与商业运营等全行业探索性决策（[`explore.py`](../../packages/harness/src/agentlab_harness/decision/explore.py)）：
 
-- 强制将每个参数标记为 `实测`（来自问数快照或受管语义口径）或 `假设`（AI 建议值 / 用户填写）；
-- 同步毫秒级计算：2～3 个候选行动方案（强制含「维持现状」基线）、单因素龙卷风敏感性（`TornadoBar`）、二分精确盈亏平衡临界点（`BreakEven`）以及「先补这些数据」决定性假设提醒（`decisive_assumptions`）；
-- **不做蒙特卡洛仿真，不触发审批与外部写回**；
-- 构建者可将经过讨论确认的工作表一键升级（`POST /api/decisions/worksheets/{id}/promote`）为路径 B 受管 `DecisionModel` 草稿，绑定真实 `metric://` 口径并通过黄金样例校验后发布。
+- **显式目标与硬约束**：每张工作表声明 `objectives[]`（指标、单位、`maximize` / `minimize` 方向与权重）及 `hard_constraints[]`（AST 布尔表达式，如 `line_utilization <= 1.0`），货币只是目标量纲之一；违反硬约束的方案标记为不可行且严禁成为领先方案；多目标支持**加权综合**与**主目标优先（词典序）**实时切换，并标出帕累托前沿（`pareto_option_ids`）；
+- **严隔实测与假设、透明杠杆与权衡**：来自问数快照或受管口径的数值标为 `provenance="measured"`（非 ASCII 列名自动稳定映射为 `measured_1` 等合法标识，未参与公式计算的实测数据单独列示）；每套方案透明展示关键假设杠杆（`levers` + `lever_meta`）与完整优势/代价（`pros` / `cons`）；
+- **一致的敏感性与翻转临界点**：单因素龙卷风敏感性（支持 `minimize` 方向着色）、方案间胜负翻转临界点（第 1 名 vs 第 2 名）与基线盈亏平衡共用同一套目标与硬约束胜者规则；
+- **不做蒙特卡洛仿真，不触发审批与外部写回**；构建者可将工作表（连同目标与硬约束）一键升级（`POST /api/decisions/worksheets/{id}/promote`）为路径 B 受管 `DecisionModel` 草稿。
 
-### 2.3 路径 B：受管决策引擎与审批闭环（Governed Decision）
+### 2.3 合理性检查规则包扩展（`decision.plausibility`）
+
+[`plausibility.py`](../../packages/harness/src/agentlab_harness/decision/plausibility.py) 按量纲与目标自动挂载 4 套内置规则包，取代单一的商业算账检查：
+
+- `general`（总是触发）：计数非负、有界比率在 `[0, 1]` 之间、`max(expr, 0)` 截断失真预警；
+- `capacity`（出现利用率/产能指标时触发）：利用率超过 100%、计划产出超可用产能上限预警；
+- `conservation`（声明 `part_of` 时触发）：分项之和与总量偏差超 1% 预警；
+- `economics`（存在货币目标/指标时触发）：负回报被支配预警、单期净回报超投入 3 倍虚高预警（提示核查收益归属与转化率）、隐含单位成本畸高预警。
+
+外部行业包可通过 `register_plausibility_rule(name, fn, pack="...")` 注册自定义规则，无需修改内核代码。量纲校验亦内置 `throughput`（`count / duration`）以原生支持节拍与吞吐率公式。
+
+### 2.4 路径 B：受管决策引擎与审批闭环（Governed Decision）
 
 面向已发布的统一 [`DecisionModel`](../../packages/harness/src/agentlab_harness/decision/model.py)（[`governed.py`](../../packages/harness/src/agentlab_harness/decision/governed.py) 与 [`approval.py`](../../packages/harness/src/agentlab_harness/decision/approval.py)）：
 

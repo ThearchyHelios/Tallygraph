@@ -977,7 +977,12 @@ export function createHarnessClient(options: HarnessClientOptions = {}) {
           turnId ? `/api/decisions/context?turn_id=${encodeURIComponent(turnId)}` : '/api/decisions/context',
         ),
       worksheets: {
-        create: (body: { problem?: string; turn_id?: string | null; use_llm?: boolean }) =>
+        create: (body: {
+          problem?: string
+          turn_id?: string | null
+          use_llm?: boolean
+          degraded_from_combinatorial?: boolean
+        }) =>
           requestJson<Record<string, unknown>>('/api/decisions/worksheets', {
             method: 'POST',
             body: JSON.stringify(body),
@@ -993,12 +998,20 @@ export function createHarnessClient(options: HarnessClientOptions = {}) {
             method: 'PUT',
             body: JSON.stringify(body),
           }),
-        evaluate: (worksheetId: string, overrides: Record<string, number> = {}) =>
+        evaluate: (
+          worksheetId: string,
+          overrides: Record<string, number> = {},
+          opts?: {
+            ranking_mode?: 'weighted' | 'lexicographic'
+            objective_weights?: Record<string, number>
+            objective_directions?: Record<string, 'maximize' | 'minimize'>
+          },
+        ) =>
           requestJson<Record<string, unknown>>(
             `/api/decisions/worksheets/${encodeURIComponent(worksheetId)}/evaluate`,
             {
               method: 'POST',
-              body: JSON.stringify({ overrides }),
+              body: JSON.stringify({ overrides, ...(opts ?? {}) }),
             },
           ),
         promote: (worksheetId: string, body: Record<string, unknown> = {}) =>

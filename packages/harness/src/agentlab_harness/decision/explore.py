@@ -1,57 +1,77 @@
-"""路径 A：假设推演工作表（`decision.explore`，纯内核零 `app.*` 依赖）。
+"""路径 A：通用假设推演工作表（`decision.explore`，纯内核零 `app.*` 依赖）。
 
-针对开放式经营目标（如「如何才能够提升客流量」）或尚无企业受管模型的探索性问题：
+先定目标（方向与权重）和硬约束，再比较行动方案——货币只是目标量纲之一，全面支持产线、服务、运营与商业决策：
 1. **严格区分来源**：来自问数快照或受管口径的数值标为 `provenance="measured"`，LLM 建议或默认值一律标为
-   `provenance="assumption"`（禁止 LLM 伪造 `measured`）；
-2. **确定性单点 + 单因素敏感性（龙卷风）+ 盈亏平衡临界点**：毫秒级同步计算，不跑蒙特卡洛、不进审批写回；
-3. **指出“决定结论的假设”**：明确列出哪些假设变动会让最优方案翻转，提示决策者先补充哪几项真实数据；
-4. **构建者一键升级**：支持把验证好的工作表升级为受管 `DecisionModel` 草稿，绑定真实数据源与审批流后进入路径 B。
+   `provenance="assumption"`（禁止 LLM 伪造 `measured`）；非 ASCII 列名稳定生成 `measured_1` 等合法标识符；
+   未进入公式的实测值单独列示，不产生无效滑块；
+2. **显式目标与硬约束**：支持单目标与多目标（`maximize` / `minimize`）、加权归一化或主目标优先（词典序）排名、
+   帕累托前沿，以及硬约束一票否决（违反硬约束的方案严禁标为领先）；
+3. **一致的敏感性与临界点**：龙卷风敏感性、方案间胜负翻转临界点（第 1 名 vs 第 2 名）与基线盈亏平衡共用同一套胜者规则；
+4. **可挂载合理性规则包**：自动按量纲挂载通用边界、产能利用率、守恒校核与经济学规则包；
+5. **一键升级受管模型**：把验证后的工作表（含目标与硬约束）升级为受管 `DecisionModel` 草稿。
 """
 from __future__ import annotations
 
+import ast
 import json
 import math
 import re
 import uuid
-from collections.abc import Mapping
-from types import SimpleNamespace
-from typing import Any
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, Literal
 
-from agentlab_harness.decision.constraints import ConstraintSyntaxError, evaluate_expression, validate_expression_ast
+from agentlab_harness.decision.constraints import (
+    ConstraintSyntaxError,
+    evaluate_expression,
+    evaluate_hard_constraints,
+    validate_expression_ast,
+)
 from agentlab_harness.decision.model import (
     BreakEven,
     DecisionModel,
     ExploreResult,
     FactDef,
     OptionDef,
+    OptionFeasibility,
     Parameter,
+    RankingMode,
     TornadoBar,
     UiMetricSpec,
     Worksheet,
+    WorksheetObjective,
 )
+from agentlab_harness.decision.plausibility import PlausibilityContext, run_plausibility_checks
 from agentlab_harness.decision.ports import DecisionPorts, TurnContext, get_decision_ports
 from agentlab_harness.decision.schema import ObjectiveSpec, utc_iso
 from agentlab_harness.decision.semantics import (
     DimensionKind,
     classify_metric_decisionability,
     infer_dimension,
-    run_economic_sanity_audit,
     validate_formula_dimensions,
 )
 
 _WORKSHEET_SYSTEM_PROMPT = (
-    "你是企业决策智能假设推演架构师。请把用户的开放式经营问题和已查证的实测数据，"
-    "转化为一份结构清晰、可由确定性 AST 引擎求值的假设推演工作表 JSON。\n"
+    "你是企业决策智能假设推演架构师，服务于制造产线、供应链、服务运维、商业运营等全行业决策。\n"
+    "请先识别该问题的优化目标（优化什么量、越大越好还是越小越好、单位是什么）与硬约束，再把问题和已查证的实测数据"
+    "转化为一份可由确定性 AST 引擎求值的假设推演工作表 JSON。\n\n"
+    "三类典型建模范式参考（钱只是目标量纲之一，切勿强行把非货币问题折算成元）：\n"
+    "- 产线/制造示例：优化 `delivery_delay_days`（minimize，天）与 `extra_cost_cny`（minimize，元），硬约束 `line_utilization <= 1.0`；\n"
+    "- 服务/体验示例：优化 `sla_pass_rate`（maximize，比例）与 `avg_wait_minutes`（minimize，分钟），硬约束 `staff_headcount <= max_headcount`；\n"
+    "- 商业/运营示例：若采用货币目标，必须显式写明收益归属方（如平台/街区运营方分成比例 vs 商户全额营收）及真实转化率，避免把商户毛利错算为运营方净利。\n\n"
     "硬性铁律：\n"
-    "1. 紧扣用户的真实业务领域、计量单位与已查证数据，严禁跨量纲加减（例如禁止把「人」和「元」直接相加）。\n"
-    "2. 若上下文已给出 `measured_parameters`，务必在公式中直接复用它们的 `key`；你在 `assumption_parameters` 中提出的任何估算数字一律视为参考假设。\n"
-    "3. `options` 给出 3 个具体可行行动方案，最后一个必须 `is_baseline=true`（维持现状），所有 `levers` 为有限数字。\n"
-    "4. `formulas` 只用扁平变量名（`measured_parameters`、`assumption_parameters`、`option.levers` 的键，或前序公式已定义的指标名），"
-    "仅使用 `+ - * /` 和 `min max abs round clip` 函数，严禁点号属性访问。\n"
-    "5. `outcome_key` 必须是 `formulas` 中最核心的单一结果指标键（越大越好，如 `net_value_cny` 或 `estimated_net_value_cny`）。\n"
-    "6. `action_title` 必须是简洁明确的中文经营行动目标（10～36 字）：若原 `problem` 是纯查数问句（如「昨天客流量是多少」「上月与本月差异」），"
-    "务必结合上下文实测指标改写为可推演的行动目标（例如「如何提升门店日均客流量」）；若原问题已是行动目标则精炼保留。\n"
-    "7. 只输出单个合法 JSON 对象，不附带额外解释。"
+    "1. **目标与约束必填**：`objectives` 至少 1 项，明确 `key / label / unit / direction ('maximize'|'minimize') / weight`；"
+    "若用户问题中提到产能上限、交期红线、预算封顶、不得延误等限制，必须写入 `hard_constraints`（合法 AST 比较式，如 `line_utilization <= 1.0`）。\n"
+    "2. **严禁伪造或重复实测参数**：若上下文给出 `measured_parameters`，务必在公式中直接复用其 `key`，严禁另建同值的假设参数替代；"
+    "严禁把不同时间粒度（如单日 vs 60 期均值）或不同空间范围（如单区域峰值 vs 整体合计）的两个实测值直接加减。\n"
+    "3. **尊重历史数据，勿妄断瓶颈**：若上下文样本行或极值显示历史上已有更高的实际产出/客流记录，不得把未满载的当前基线假定为供给瓶颈。\n"
+    "4. **量纲与百分比铁律**：严禁跨量纲加减（如把人与元相加）；所有 `format='percent'` 的指标公式**一律输出小数比率**（例如 0.15 表示 15%，严禁在公式末尾乘 100）。\n"
+    "5. **方案与杠杆透明**：`options` 给出 2~4 个具体可行方案，最后一个必须 `is_baseline=true`（维持现状，且须能算出所有公式指标）；"
+    "在 `lever_meta` 中标明每个杠杆的中文名称和单位，在每个方案中分别给出 `pros`（优势）和 `cons`（代价/风险）。\n"
+    "6. **AST 语法安全**：`formulas` 只用扁平变量名（实测参数、假设参数、方案 levers 或前序公式键），仅用 `+ - * /` 和 `min max abs round clip`，严禁点号属性访问。\n"
+    "7. **行动目标标题**：`action_title` 为简洁明确的中文行动推演标题（10~36 字）；若原 `problem` 是纯查数问句，结合实测指标改写为可推演的行动目标。\n"
+    "8. 若公式把某个总量拆分为多个部分，可在 `part_of` 中声明守恒关系（如 `{\"total_qty\": [\"inhouse_qty\", \"outsource_qty\"]}`）。\n"
+    "9. 只输出单个合法 JSON 对象，不附带额外解释。"
 )
 
 _ACTION_GOAL_TOKENS = (
@@ -85,6 +105,59 @@ _ACTION_GOAL_TOKENS = (
     "是否",
     "要不要",
     "值得",
+    "加班",
+    "外协",
+    "延期",
+    "大修",
+    "改造",
+)
+
+_MINIMIZE_HINT_TOKENS = (
+    "defect",
+    "scrap",
+    "delay",
+    "downtime",
+    "wait",
+    "churn",
+    "loss",
+    "cost",
+    "spend",
+    "error",
+    "complaint",
+    "backlog",
+    "shortfall",
+    "不良",
+    "报废",
+    "延误",
+    "延期",
+    "停机",
+    "等待",
+    "流失",
+    "损耗",
+    "成本",
+    "费用",
+    "故障",
+    "投诉",
+    "缺口",
+    "返工",
+)
+
+_CURRENCY_PROBLEM_TOKENS = (
+    "预算",
+    "营收",
+    "收入",
+    "利润",
+    "毛利",
+    "净利",
+    "净收益",
+    "客单",
+    "定价",
+    "促销",
+    "折扣",
+    "销售额",
+    "现金流",
+    "元",
+    "万元",
 )
 
 
@@ -103,19 +176,19 @@ def _rewrite_lookup_problem_to_action_title(
     measured_params: list[Parameter],
     turn: TurnContext | None,
 ) -> str:
-    """当问题来自问数查数轮次且本身不是行动目标时，改写为清晰的经营行动推演标题。"""
+    """当问题来自问数查数轮次且本身不是行动目标时，改写为清晰的行动推演标题。"""
     clean = str(raw_problem or "").strip()
     if not clean:
         if measured_params:
-            return f"围绕「{_extract_metric_subject(measured_params[0])}」的经营提升行动推演"
-        return "经营行动方案假设推演"
+            return f"围绕「{_extract_metric_subject(measured_params[0])}」的改进方案推演"
+        return "行动方案假设推演"
     if turn is None or any(tok in clean for tok in _ACTION_GOAL_TOKENS):
         return clean
     if measured_params:
         subj = _extract_metric_subject(measured_params[0])
-        return f"围绕「{subj}」的经营提升与优化行动推演"
+        return f"围绕「{subj}」的优化与改进行动推演"
     trimmed = clean.rstrip("？?。！! ")[:28]
-    return f"围绕「{trimmed}」的经营改进方案推演"
+    return f"围绕「{trimmed}」的改进方案推演"
 
 
 def _safe_float(val: Any) -> float | None:
@@ -131,10 +204,23 @@ def _safe_float(val: Any) -> float | None:
         return None
 
 
+def _slugify_param_key(col: str, seen_keys: set[str], *, prefix: str = "measured") -> str:
+    """将任意列名（含纯中文）转为合法且稳定的 Python AST 标识符，杜绝 `____` 无效键。"""
+    ascii_part = re.sub(r"[^a-z0-9]+", "_", str(col or "").strip().lower()).strip("_")[:28]
+    if ascii_part and not ascii_part[0].isdigit() and ascii_part not in seen_keys:
+        return ascii_part
+    idx = 1
+    while True:
+        cand = f"{prefix}_{idx}"
+        if cand not in seen_keys:
+            return cand
+        idx += 1
+
+
 def _default_range(value: float, dim: DimensionKind) -> tuple[float, float]:
     if dim == "rate":
-        lo = max(-0.5, round(value - max(0.05, abs(value) * 0.6), 4))
-        hi = min(1.5, round(value + max(0.08, abs(value) * 0.8), 4))
+        lo = max(0.0, round(value - max(0.05, abs(value) * 0.6), 4)) if value >= 0 else max(-0.5, round(value - 0.1, 4))
+        hi = min(1.0, round(value + max(0.08, abs(value) * 0.8), 4)) if 0.0 <= value <= 1.0 else min(1.5, round(value + 0.2, 4))
         if hi <= lo:
             hi = round(lo + 0.1, 4)
         return (lo, hi)
@@ -170,13 +256,62 @@ def _is_currency_dim(dim: DimensionKind, unit: str) -> bool:
     return any(tok in u for tok in ("元", "万元", "cny", "rmb", "usd", "$", "¥")) and "/" not in u and "每" not in u
 
 
+def _infer_direction_from_text(key: str, label: str, problem: str = "") -> Literal["maximize", "minimize"]:
+    hay = f"{key} {label}".lower()
+    if any(tok in hay for tok in _MINIMIZE_HINT_TOKENS):
+        return "minimize"
+    if any(tok in problem for tok in ("降低", "减少", "缩短", "压缩", "降本")) and any(
+        tok in problem for tok in ("不良", "停机", "延误", "等待", "流失", "成本", "损耗", "缺口")
+    ):
+        return "minimize"
+    return "maximize"
+
+
+def _collect_referenced_names(
+    formulas: Mapping[str, str],
+    hard_constraints: Sequence[str] = (),
+) -> set[str]:
+    """收集公式与硬约束 AST 中引用到的全部变量名。"""
+    refs: set[str] = set()
+    for expr in list(formulas.values()) + list(hard_constraints):
+        clean = str(expr or "").strip()
+        if not clean:
+            continue
+        try:
+            tree = ast.parse(clean, mode="eval")
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name):
+                refs.add(node.id)
+    return refs
+
+
+def _strip_trailing_mul_100(expr: str) -> tuple[str, bool]:
+    """若百分比公式顶层乘以 100（如 `a / b * 100`），规范化为小数比率避免前端重复乘 100。"""
+    clean = str(expr or "").strip()
+    try:
+        tree = ast.parse(clean, mode="eval")
+    except SyntaxError:
+        return clean, False
+    body = tree.body
+    if isinstance(body, ast.BinOp) and isinstance(body.op, ast.Mult):
+        r = body.right
+        l = body.left
+        if isinstance(r, ast.Constant) and isinstance(r.value, (int, float)) and not isinstance(r.value, bool) and math.isclose(float(r.value), 100.0):
+            return ast.unparse(l), True
+        if isinstance(l, ast.Constant) and isinstance(l.value, (int, float)) and not isinstance(l.value, bool) and math.isclose(float(l.value), 100.0):
+            return ast.unparse(r), True
+    return clean, False
+
+
 async def _collect_measured_parameters(
     problem: str,
     *,
     turn: TurnContext | None,
     ports: DecisionPorts,
 ) -> tuple[list[Parameter], list[str]]:
-    """只从 FactSource / CatalogPort 采集有据可查的实测参数（绝不编造）。"""
+    """只从 FactSource / CatalogPort 采集有据可查的实测参数（绝不编造，杜绝 `____` 键名）。"""
     principal = ports.current_principal()
     measured: list[Parameter] = []
     seen_keys: set[str] = set()
@@ -195,13 +330,31 @@ async def _collect_measured_parameters(
             val = _safe_float(h.get("mean") if int(h.get("count") or 0) > 1 else h.get("latest"))
             if val is None or val <= 0:
                 continue
-            key = "baseline_metric" if "baseline_metric" not in seen_keys else re.sub(r"[^a-z0-9_]", "_", col.lower())[:32]
-            if not key or key in seen_keys:
-                continue
+            if "baseline_metric" not in seen_keys:
+                key = "baseline_metric"
+            else:
+                key = _slugify_param_key(col, seen_keys, prefix="measured")
             seen_keys.add(key)
             dim = infer_dimension(key=col, label=col)
-            unit = "元" if dim == "currency" else ("%" if dim == "rate" else ("人" if any(k in col.lower() for k in ("footfall", "visitor", "people", "guest", "user")) else ""))
+            turn_hint_text = f"{' '.join(turn.tables)} {turn.root_question} {turn.question}".lower()
+            if dim == "scalar":
+                if any(tok in turn_hint_text for tok in ("footfall", "visitor", "客流", "人次", "产量", "产能", "单量", "件数", "订单")):
+                    dim = "count"
+                elif any(tok in turn_hint_text for tok in ("revenue", "gmv", "sales", "营收", "销售额", "毛利", "成本")):
+                    dim = "currency"
+            if dim == "currency":
+                unit = "元"
+            elif dim == "rate":
+                unit = "%"
+            elif any(k in f"{col.lower()} {turn_hint_text}" for k in ("footfall", "visitor", "people", "guest", "客流", "人次")):
+                unit = "人次"
+            else:
+                unit = ""
             src_name = str(h.get("source") or "问数查询").strip()
+            cnt = int(h.get("count") or 1)
+            min_v = _safe_float(h.get("min"))
+            max_v = _safe_float(h.get("max"))
+            range_note = f"（区间 {min_v:g}～{max_v:g}）" if (min_v is not None and max_v is not None and max_v > min_v) else ""
             measured.append(
                 Parameter(
                     key=key,
@@ -212,7 +365,7 @@ async def _collect_measured_parameters(
                     source=f"问数轮次 {turn.turn_id[:8]} · {src_name}.{col}",
                     range=_default_range(val, dim),
                     dimension=dim,
-                    note=f"来自问数快照近 {int(h.get('count') or 1)} 期实测均值",
+                    note=f"来自问数快照近 {cnt} 期实测{'均值' if cnt > 1 else '值'}{range_note}",
                 )
             )
             if len(measured) >= 2:
@@ -272,9 +425,7 @@ async def _collect_measured_parameters(
                 )
                 notes.append(f"已绑定受管口径「{hist.name}」（metric://{hist.key}）作为实测基线。")
                 continue
-            target_key = re.sub(r"[^a-z0-9_]", "_", hist.key.lower())[:32]
-            if not target_key or target_key in seen_keys:
-                continue
+            target_key = _slugify_param_key(hist.key, seen_keys, prefix="metric")
         seen_keys.add(target_key)
         measured.append(
             Parameter(
@@ -294,27 +445,45 @@ async def _collect_measured_parameters(
     return measured, notes
 
 
+@dataclass
+class _ValidatedDraft:
+    parameters: list[Parameter]
+    unused_measured: list[Parameter]
+    options: list[OptionDef]
+    formulas: dict[str, str]
+    objectives: list[WorksheetObjective]
+    hard_constraints: list[str]
+    part_of: dict[str, list[str]]
+    outcome_key: str
+    ui_metrics: list[UiMetricSpec]
+    extra_notes: list[str]
+
+
 def _validate_worksheet_draft(
     parsed: Any,
     *,
     measured_params: list[Parameter],
-) -> tuple[list[Parameter], list[OptionDef], dict[str, str], str, list[UiMetricSpec]] | None:
-    """校验 LLM 生成的工作表草稿：强制保留实测来源、校验 AST 安全、量纲一致性与干跑可算性。"""
+) -> tuple[_ValidatedDraft | None, str]:
+    """校验 LLM 生成的工作表草稿：强制保留实测来源、校验 AST、量纲、目标/约束、百分比比率与干跑可算性。"""
     if not isinstance(parsed, Mapping):
-        return None
+        return None, "返回体不是合法 JSON 对象"
     raw_opts = parsed.get("options")
     raw_formulas = parsed.get("formulas")
-    if not isinstance(raw_opts, list) or len(raw_opts) < 2 or not isinstance(raw_formulas, Mapping) or not raw_formulas:
-        return None
+    if not isinstance(raw_opts, list) or len(raw_opts) < 2:
+        return None, "options 至少需要 2 个候选方案（含维持现状基线）"
+    if not isinstance(raw_formulas, Mapping) or not raw_formulas:
+        return None, "formulas 不能为空"
 
-    # 1. 组装参数：measured 参数不可被 LLM 篡改来源；LLM 提出的新参数一律标为 assumption("AI 建议值")
+    extra_notes: list[str] = []
+
+    # 1. 组装参数：measured 不可被篡改来源；LLM 提出的新参数一律标为 assumption("AI 建议值")
     params_by_key: dict[str, Parameter] = {p.key: p for p in measured_params}
     raw_assumps = parsed.get("assumption_parameters") or parsed.get("parameters") or []
     if isinstance(raw_assumps, list):
-        for item in raw_assumps[:10]:
+        for item in raw_assumps[:12]:
             if not isinstance(item, Mapping):
                 continue
-            key = re.sub(r"[^a-zA-Z0-9_]", "_", str(item.get("key") or "").strip())
+            key = re.sub(r"[^a-zA-Z0-9_]", "_", str(item.get("key") or "").strip()).strip("_")
             if not key or key[0].isdigit() or key in params_by_key:
                 continue
             val = _safe_float(item.get("value"))
@@ -340,9 +509,19 @@ def _validate_worksheet_draft(
                 dimension=dim,
                 note=str(item.get("note") or "由模型建议的初始参考假设，请结合业务实际调整")[:140],
             )
-    params = list(params_by_key.values())
-    if not params:
-        return None
+    all_params = list(params_by_key.values())
+    if not all_params:
+        return None, "至少需要 1 个有效参数"
+
+    # 全局 lever_meta（可选）
+    global_lever_meta: dict[str, dict[str, str]] = {}
+    if isinstance(parsed.get("lever_meta"), Mapping):
+        for lk, linfo in parsed["lever_meta"].items():
+            if isinstance(linfo, Mapping):
+                global_lever_meta[str(lk).strip()] = {
+                    "label": str(linfo.get("label") or lk).strip()[:32],
+                    "unit": str(linfo.get("unit") or "").strip()[:16],
+                }
 
     # 2. 解析方案并强制包含基线方案
     options: list[OptionDef] = []
@@ -350,7 +529,7 @@ def _validate_worksheet_draft(
         if not isinstance(item, Mapping):
             continue
         oid = str(item.get("option_id") or f"OPT-{idx}").strip()
-        summary = str(item.get("summary") or f"方案 {oid}").strip()[:120]
+        summary = str(item.get("summary") or f"方案 {oid}").strip()[:140]
         raw_levers = item.get("levers") or item.get("params") or {}
         levers: dict[str, float] = {}
         if isinstance(raw_levers, Mapping):
@@ -358,61 +537,54 @@ def _validate_worksheet_draft(
                 fv = _safe_float(lv)
                 if fv is not None:
                     levers[str(lk).strip()] = round(fv, 6)
+        opt_lmeta: dict[str, dict[str, str]] = {}
+        raw_opt_lm = item.get("lever_meta")
+        for lk in levers:
+            if isinstance(raw_opt_lm, Mapping) and isinstance(raw_opt_lm.get(lk), Mapping):
+                opt_lmeta[lk] = {
+                    "label": str(raw_opt_lm[lk].get("label") or lk).strip()[:32],
+                    "unit": str(raw_opt_lm[lk].get("unit") or "").strip()[:16],
+                }
+            elif lk in global_lever_meta:
+                opt_lmeta[lk] = dict(global_lever_meta[lk])
+        pros = [str(x).strip()[:160] for x in (item.get("pros") or []) if str(x).strip()]
+        cons = [str(x).strip()[:160] for x in (item.get("cons") or []) if str(x).strip()]
         trade_offs = [str(t).strip()[:160] for t in (item.get("trade_offs") or []) if str(t).strip()]
+        if not trade_offs and (pros or cons):
+            trade_offs = [*cons, *pros]
         options.append(
             OptionDef(
                 option_id=oid,
                 summary=summary,
                 is_baseline=bool(item.get("is_baseline", False)),
                 levers=levers,
+                lever_meta=opt_lmeta,
                 trade_offs=trade_offs,
+                pros=pros,
+                cons=cons,
             )
         )
     if len(options) < 2:
-        return None
+        return None, "有效方案数量不足 2 个"
     if not any(o.is_baseline for o in options):
         options[-1].is_baseline = True
 
-    # 3. 校验所有公式 AST 安全性与量纲一致性
+    # 3. 校验公式 AST 安全性
     formulas: dict[str, str] = {}
     for mk, expr in raw_formulas.items():
-        k = re.sub(r"[^a-zA-Z0-9_]", "_", str(mk).strip())
+        k = re.sub(r"[^a-zA-Z0-9_]", "_", str(mk).strip()).strip("_")
         e = str(expr or "").strip()
-        if not k or not e:
+        if not k or k[0].isdigit() or not e:
             continue
         try:
             validate_expression_ast(e)
-        except ConstraintSyntaxError:
-            return None
+        except ConstraintSyntaxError as exc:
+            return None, f"公式 `{k}` AST 校验失败：{exc}"
         formulas[k] = e
     if not formulas:
-        return None
+        return None, "没有通过 AST 校验的公式"
 
-    var_dims: dict[str, DimensionKind] = {p.key: p.resolved_dimension() for p in params}
-    for o in options:
-        for lk in o.levers:
-            var_dims.setdefault(lk, infer_dimension(key=lk))
-    dim_check = validate_formula_dimensions(formulas, var_dims)
-    if not dim_check["ok"]:
-        return None
-
-    outcome_key = str(parsed.get("outcome_key") or "").strip()
-    if outcome_key not in formulas:
-        outcome_key = next(iter(formulas.keys()))
-
-    # 4. 干跑试算：确保全部方案都能算出有限数字（不缺未定义变量）
-    base_env = {p.key: p.value for p in params}
-    for opt in options:
-        env = {**base_env, **opt.levers}
-        for fk, fexpr in formulas.items():
-            try:
-                val = float(evaluate_expression(fexpr, env))
-                if not math.isfinite(val):
-                    return None
-                env[fk] = val
-            except Exception:  # noqa: BLE001
-                return None
-
+    # 4. 解析 ui_metrics，并对百分比公式自动去除末尾 `* 100` 避免前端重复乘 100
     ui_metrics: list[UiMetricSpec] = []
     if isinstance(parsed.get("ui_metrics"), list):
         for item in parsed["ui_metrics"][:6]:
@@ -421,18 +593,18 @@ def _validate_worksheet_draft(
             fmt = str(item.get("format") or "number")
             if fmt not in ("number", "currency_cny", "percent", "days"):
                 fmt = "number"
-            direction = "minimize" if item.get("direction") == "minimize" else "maximize"
+            direction: Literal["maximize", "minimize"] = "minimize" if item.get("direction") == "minimize" else "maximize"
             ui_metrics.append(
                 UiMetricSpec(
                     key=str(item["key"]),
                     label=str(item.get("label") or item["key"])[:32],
                     unit=str(item.get("unit") or "")[:16],
                     format=fmt,  # type: ignore[arg-type]
-                    direction=direction,  # type: ignore[arg-type]
+                    direction=direction,
                 )
             )
     if not ui_metrics:
-        for fk in list(formulas.keys())[:4]:
+        for fk in list(formulas.keys())[:5]:
             d = infer_dimension(key=fk)
             ui_metrics.append(
                 UiMetricSpec(
@@ -440,99 +612,308 @@ def _validate_worksheet_draft(
                     label=fk,
                     unit="元" if d == "currency" else ("%" if d == "rate" else ""),
                     format="currency_cny" if d == "currency" else ("percent" if d == "rate" else "number"),
-                    direction="minimize" if any(t in fk for t in ("cost", "spend", "loss")) else "maximize",
+                    direction="minimize" if any(t in fk.lower() for t in _MINIMIZE_HINT_TOKENS) else "maximize",
                 )
             )
 
-    return params, options, formulas, outcome_key, ui_metrics
+    pct_keys = {m.key for m in ui_metrics if m.format == "percent" or m.unit.strip() == "%"}
+    for pk in pct_keys:
+        if pk in formulas:
+            norm_expr, stripped = _strip_trailing_mul_100(formulas[pk])
+            if stripped:
+                formulas[pk] = norm_expr
+                extra_notes.append(f"已自动将百分比公式 `{pk}` 规范为小数比率口径，避免展示重复乘 100。")
+
+    # 5. 解析硬约束并做 AST 校验
+    hard_constraints: list[str] = []
+    if isinstance(parsed.get("hard_constraints"), list):
+        for raw_c in parsed["hard_constraints"][:8]:
+            c_str = str(raw_c or "").strip()
+            if not c_str:
+                continue
+            try:
+                validate_expression_ast(c_str)
+            except ConstraintSyntaxError as exc:
+                return None, f"硬约束 `{c_str}` 语法校验失败：{exc}"
+            hard_constraints.append(c_str)
+
+    # 6. 编译期量纲一致性校验（含硬约束）
+    var_dims: dict[str, DimensionKind] = {p.key: p.resolved_dimension() for p in all_params}
+    for o in options:
+        for lk in o.levers:
+            lm = o.lever_meta.get(lk) or global_lever_meta.get(lk) or {}
+            var_dims.setdefault(lk, infer_dimension(unit=lm.get("unit"), key=lk, label=lm.get("label")))
+    dim_check = validate_formula_dimensions(formulas, var_dims, hard_constraints)
+    if not dim_check["ok"]:
+        err_msg = "；".join(i["message"] for i in dim_check["issues"] if i.get("severity") == "error")
+        return None, f"公式或约束量纲不一致：{err_msg}"
+
+    # 7. 解析显式优化目标（objectives），兼容仅提供 outcome_key 的旧草稿
+    ui_by_key = {m.key: m for m in ui_metrics}
+    objectives: list[WorksheetObjective] = []
+    raw_objs = parsed.get("objectives")
+    if isinstance(raw_objs, list):
+        for item in raw_objs[:4]:
+            if not isinstance(item, Mapping):
+                continue
+            ok_key = str(item.get("key") or item.get("name") or "").strip()
+            if ok_key not in formulas:
+                continue
+            meta = ui_by_key.get(ok_key)
+            raw_dir = str(item.get("direction") or (meta.direction if meta else "maximize")).strip().lower()
+            direction_val: Literal["maximize", "minimize"] = "minimize" if raw_dir == "minimize" else "maximize"
+            w = _safe_float(item.get("weight"))
+            objectives.append(
+                WorksheetObjective(
+                    key=ok_key,
+                    label=str(item.get("label") or (meta.label if meta else ok_key))[:36],
+                    unit=str(item.get("unit") or (meta.unit if meta else ""))[:16],
+                    direction=direction_val,
+                    weight=round(max(0.05, w if w is not None else 1.0), 4),
+                )
+            )
+    if not objectives:
+        out_k = str(parsed.get("outcome_key") or "").strip()
+        if out_k not in formulas:
+            out_k = next(iter(formulas.keys()))
+        meta = ui_by_key.get(out_k)
+        objectives = [
+            WorksheetObjective(
+                key=out_k,
+                label=meta.label if meta else out_k,
+                unit=meta.unit if meta else "",
+                direction=meta.direction if meta else "maximize",
+                weight=1.0,
+            )
+        ]
+
+    # 确保所有目标的 direction 与对应 ui_metric 同步
+    obj_by_key = {o.key: o for o in objectives}
+    for idx, m in enumerate(ui_metrics):
+        if m.key in obj_by_key and m.direction != obj_by_key[m.key].direction:
+            ui_metrics[idx] = m.model_copy(update={"direction": obj_by_key[m.key].direction})
+
+    outcome_key = max(objectives, key=lambda o: o.weight).key
+
+    # 8. 干跑试算：确保全部方案能算出有限数字，且硬约束引用变量均存在
+    base_env = {p.key: p.value for p in all_params}
+    for opt in options:
+        env = {**base_env, **opt.levers}
+        for fk, fexpr in formulas.items():
+            try:
+                val = float(evaluate_expression(fexpr, env))
+                if not math.isfinite(val):
+                    return None, f"方案 `{opt.option_id}` 计算 `{fk}` 结果非有限数值"
+                env[fk] = val
+            except KeyError as miss:
+                return None, f"方案 `{opt.option_id}` 计算 `{fk}` 缺少变量 `{miss.args[0]}`"
+            except Exception as exc:  # noqa: BLE001
+                return None, f"方案 `{opt.option_id}` 计算 `{fk}` 失败：{exc}"
+        for c_expr in hard_constraints:
+            try:
+                evaluate_expression(c_expr, env)
+            except KeyError as miss:
+                return None, f"硬约束 `{c_expr}` 引用了未定义变量 `{miss.args[0]}`"
+            except Exception as exc:  # noqa: BLE001
+                return None, f"硬约束 `{c_expr}` 干跑失败：{exc}"
+
+    # 9. 解析可选守恒声明 part_of
+    part_of: dict[str, list[str]] = {}
+    if isinstance(parsed.get("part_of"), Mapping):
+        for tk, pks in parsed["part_of"].items():
+            if isinstance(pks, list) and pks:
+                clean_pks = [str(x).strip() for x in pks if str(x).strip()]
+                if clean_pks:
+                    part_of[str(tk).strip()] = clean_pks
+
+    # 10. 剥离未被公式或约束引用的实测参数（避免页面出现 ¥0 死滑块）
+    refs = _collect_referenced_names(formulas, hard_constraints)
+    used_params: list[Parameter] = []
+    unused_measured: list[Parameter] = []
+    for p in all_params:
+        if p.provenance == "measured" and p.key not in refs:
+            unused_measured.append(p)
+        else:
+            used_params.append(p)
+    if unused_measured:
+        labels = "、".join(p.label for p in unused_measured)
+        extra_notes.append(f"以下已带入实测数据未参与当前公式计算，已单独展示供参考：{labels}。")
+
+    return (
+        _ValidatedDraft(
+            parameters=used_params,
+            unused_measured=unused_measured,
+            options=options,
+            formulas=formulas,
+            objectives=objectives,
+            hard_constraints=hard_constraints,
+            part_of=part_of,
+            outcome_key=outcome_key,
+            ui_metrics=ui_metrics,
+            extra_notes=extra_notes,
+        ),
+        "",
+    )
 
 
 def _build_honest_deterministic_worksheet(
     problem: str,
     *,
     measured_params: list[Parameter],
-) -> tuple[list[Parameter], list[OptionDef], dict[str, str], str, list[UiMetricSpec]]:
-    """无 LLM 或 LLM 校验失败时的诚实通用假设工作表（零演示关键词，严格尊重实测单位与量纲）。"""
+) -> _ValidatedDraft:
+    """无 LLM 或校验失败时的去商业偏向通用假设工作表：
+    - 非货币实测指标直接优化该指标本身（支持越大越好 / 越小越好）+ 资源消耗与上限约束，不强行折算成元；
+    - 仅当实测基线为货币或问题本身涉及预算/营收/利润时，使用货币收益模板。
+    """
     budget = _parse_explicit_budget(problem)
     primary = measured_params[0] if measured_params else None
+    extra_unused = list(measured_params[1:])
+    wants_currency = (primary is not None and _is_currency_dim(primary.resolved_dimension(), primary.unit)) or (
+        primary is None and (budget is not None or any(tok in problem for tok in _CURRENCY_PROBLEM_TOKENS))
+    )
 
-    if primary is not None and not _is_currency_dim(primary.resolved_dimension(), primary.unit):
-        base_val = max(1.0, primary.value)
-        unit_label = primary.unit or "单位"
-        ref_unit_val = 30.0
-        ref_budget = budget if (budget is not None and budget > 0) else round(max(10000.0, min(500000.0, base_val * ref_unit_val * 0.08)), -2)
+    # 分支 1：非货币指标或非商业运营/产线问题 —— 直接按目标指标 + 资源上限推演，绝不硬塞“元/单位”
+    if not wants_currency:
+        if primary is not None:
+            subj = _extract_metric_subject(primary)
+            unit_label = primary.unit or "单位"
+            direction = _infer_direction_from_text(primary.key, primary.label, problem)
+            base_param = primary
+            base_key = primary.key
+        else:
+            direction = _infer_direction_from_text("target_kpi", problem, problem)
+            subj = "核心运营指标"
+            unit_label = "单位"
+            base_key = "baseline_metric"
+            base_param = Parameter(
+                key=base_key,
+                label="当前基线水平",
+                unit=unit_label,
+                value=100.0,
+                provenance="assumption",
+                source="默认参考假设",
+                range=(50.0, 200.0),
+                dimension="count",
+                note="未绑定实测数据，请替换为产线/业务真实基线",
+            )
+
+        sign_op = "-" if direction == "minimize" else "+"
+        action_word = "降幅" if direction == "minimize" else "提升幅度"
         params = [
-            primary,
+            base_param,
             Parameter(
-                key="action_budget_cny",
-                label="全量行动预算",
-                unit="元",
-                value=ref_budget,
-                provenance="assumption",
-                source="默认参考假设",
-                range=(round(ref_budget * 0.3, 2), round(ref_budget * 2.0, 2)),
-                dimension="currency",
-                note="待业务补充实际计划投入预算",
-            ),
-            Parameter(
-                key="target_uplift_pct",
-                label="全量方案预期提升幅度",
+                key="target_change_rate",
+                label=f"全面方案预期{action_word}",
                 unit="%",
-                value=0.15,
+                value=0.18,
                 provenance="assumption",
                 source="默认参考假设",
-                range=(0.02, 0.35),
+                range=(0.02, 0.40),
                 dimension="rate",
-                note="待结合历史活动或实验数据校准",
+                note="待结合历史试验或产线测算数据校准",
             ),
             Parameter(
-                key="unit_economic_value_cny",
-                label=f"每单位增量商业价值",
-                unit=f"元/{unit_label}",
-                value=ref_unit_val,
+                key="full_effort_units",
+                label="全面方案所需资源投入",
+                unit="人天",
+                value=80.0,
                 provenance="assumption",
                 source="默认参考假设",
-                range=(5.0, 120.0),
-                dimension="unit_value",
-                note="用于把非货币增量与投入预算折算到同一净收益口径",
+                range=(30.0, 150.0),
+                dimension="duration",
+                note="衡量加班工时、人力或专项资源消耗（不强制折算为货币）",
+            ),
+            Parameter(
+                key="max_effort_cap",
+                label="可用资源上限（硬约束）",
+                unit="人天",
+                value=100.0,
+                provenance="assumption",
+                source="默认参考假设",
+                range=(30.0, 160.0),
+                dimension="duration",
+                note="超过此上限的方案将标记为不可行，不参与推荐排名",
             ),
         ]
+        lever_meta = {
+            "effect_factor": {"label": f"预期{action_word}达成系数", "unit": "倍"},
+            "effort_ratio": {"label": "资源投入比例", "unit": "倍"},
+        }
         options = [
             OptionDef(
                 option_id="OPT-1",
-                summary="全面投入推进方案（100% 计划预算）",
-                levers={"uplift_factor": 1.0, "budget_ratio": 1.0},
-                trade_offs=["拉动上限最高，但对提升幅度与单客价值的假设最敏感"],
+                summary="全面改进行动方案（100% 计划资源投入）",
+                levers={"effect_factor": 1.0, "effort_ratio": 1.0},
+                lever_meta=lever_meta,
+                pros=[f"{subj}改善幅度最大"],
+                cons=["资源消耗最高，资源上限收紧时可能触发硬约束"],
+                trade_offs=[f"{subj}改善幅度最大，但资源消耗最高，受可用资源上限约束"],
             ),
             OptionDef(
                 option_id="OPT-2",
-                summary="小步定向试点方案（55% 计划预算）",
-                levers={"uplift_factor": 0.72, "budget_ratio": 0.55},
-                trade_offs=["现金投入减半、试错成本更低，但绝对增量低于全量方案"],
+                summary="定向试点方案（55% 资源投入，优先低阻力环节）",
+                levers={"effect_factor": 0.72, "effort_ratio": 0.55},
+                lever_meta=lever_meta,
+                pros=["资源占用减半，更容易满足班次与人力硬约束"],
+                cons=[f"单期{subj}绝对改善幅度低于全面方案"],
+                trade_offs=["资源占用减半且更稳健，但绝对改善幅度低于全面方案"],
             ),
             OptionDef(
                 option_id="OPT-3",
                 summary="维持现状不新增投入（基线方案）",
                 is_baseline=True,
-                levers={"uplift_factor": 0.0, "budget_ratio": 0.0},
-                trade_offs=["零新增预算风险，但无法改善当前业务表现"],
+                levers={"effect_factor": 0.0, "effort_ratio": 0.0},
+                lever_meta=lever_meta,
+                pros=["零额外资源消耗与现场扰动"],
+                cons=[f"{subj}维持现状无改善"],
+                trade_offs=["零新增资源消耗，但无法改善当前业务表现"],
             ),
         ]
         formulas = {
-            "projected_metric": f"{primary.key} * (1 + target_uplift_pct * uplift_factor)",
-            "incremental_metric": f"projected_metric - {primary.key}",
-            "action_spend_cny": "action_budget_cny * budget_ratio",
-            "estimated_net_value_cny": "incremental_metric * unit_economic_value_cny - action_spend_cny",
+            "projected_metric": f"{base_key} * (1 {sign_op} target_change_rate * effect_factor)",
+            "metric_improvement": (
+                f"{base_key} - projected_metric" if direction == "minimize" else f"projected_metric - {base_key}"
+            ),
+            "effort_used": "full_effort_units * effort_ratio",
+            "resource_utilization": "effort_used / max(max_effort_cap, 1)",
         }
-        ui_metrics = [
-            UiMetricSpec(key="estimated_net_value_cny", label="预计综合净贡献", unit="元", format="currency_cny", direction="maximize"),
-            UiMetricSpec(key="projected_metric", label="预计目标指标", unit=unit_label, format="number", direction="maximize"),
-            UiMetricSpec(key="incremental_metric", label="预计增量", unit=unit_label, format="number", direction="maximize"),
-            UiMetricSpec(key="action_spend_cny", label="行动投入预算", unit="元", format="currency_cny", direction="minimize"),
+        objectives = [
+            WorksheetObjective(
+                key="projected_metric",
+                label=f"预计{subj}",
+                unit=unit_label,
+                direction=direction,
+                weight=0.7,
+            ),
+            WorksheetObjective(
+                key="effort_used",
+                label="所需资源投入",
+                unit="人天",
+                direction="minimize",
+                weight=0.3,
+            ),
         ]
-        return params, options, formulas, "estimated_net_value_cny", ui_metrics
+        hard_constraints = ["effort_used <= max_effort_cap"]
+        ui_metrics = [
+            UiMetricSpec(key="projected_metric", label=f"预计{subj}", unit=unit_label, format="number", direction=direction),
+            UiMetricSpec(key="metric_improvement", label="预计改善幅度", unit=unit_label, format="number", direction="maximize"),
+            UiMetricSpec(key="effort_used", label="所需资源投入", unit="人天", format="number", direction="minimize"),
+            UiMetricSpec(key="resource_utilization", label="资源占用率", unit="%", format="percent", direction="minimize"),
+        ]
+        return _ValidatedDraft(
+            parameters=params,
+            unused_measured=extra_unused,
+            options=options,
+            formulas=formulas,
+            objectives=objectives,
+            hard_constraints=hard_constraints,
+            part_of={},
+            outcome_key="projected_metric",
+            ui_metrics=ui_metrics,
+            extra_notes=[],
+        )
 
-    # 货币基线或无实测数据时的通用商业收益推演工作表
+    # 分支 2：货币基线或明确财务/预算问题
     if primary is not None:
         base_rev_param = primary.model_copy(update={"key": "base_revenue"})
         base_rev = max(1000.0, primary.value)
@@ -547,21 +928,21 @@ def _build_honest_deterministic_worksheet(
             source="默认参考假设",
             range=(base_rev * 0.5, base_rev * 1.8),
             dimension="currency",
-            note="未绑定实测数据，请先替换为您的真实业务基线",
+            note="未绑定实测数据，请先替换为真实业务基线",
         )
     ref_inv = budget if (budget is not None and budget > 0) else round(base_rev * 0.08, -2)
     params = [
         base_rev_param,
         Parameter(
             key="gross_margin_rate",
-            label="增量边际毛利率",
+            label="本方归属边际毛利率",
             unit="%",
             value=0.35,
             provenance="assumption",
             source="默认参考假设",
             range=(0.10, 0.65),
             dimension="rate",
-            note="请按业务真实毛利率调整",
+            note="按本方实际分成或自营边际毛利口径填写",
         ),
         Parameter(
             key="investment_cny",
@@ -586,17 +967,27 @@ def _build_honest_deterministic_worksheet(
             note="请结合过往项目效果校准",
         ),
     ]
+    lever_meta = {
+        "uplift_factor": {"label": "预期增长达成系数", "unit": "倍"},
+        "budget_ratio": {"label": "预算投入比例", "unit": "倍"},
+    }
     options = [
         OptionDef(
             option_id="OPT-1",
             summary="全量投入方案（100% 计划预算）",
             levers={"uplift_factor": 1.0, "budget_ratio": 1.0},
+            lever_meta=lever_meta,
+            pros=["增长上限最高"],
+            cons=["一次性现金投入敞口最大"],
             trade_offs=["增长上限更高，但一次性投入敞口最大"],
         ),
         OptionDef(
             option_id="OPT-2",
             summary="分阶段试点方案（55% 计划预算）",
             levers={"uplift_factor": 0.70, "budget_ratio": 0.55},
+            lever_meta=lever_meta,
+            pros=["预算占用减半，回撤风险更低"],
+            cons=["绝对增量低于全量方案"],
             trade_offs=["回撤风险可控，但绝对增量低于全量方案"],
         ),
         OptionDef(
@@ -604,6 +995,9 @@ def _build_honest_deterministic_worksheet(
             summary="维持现状不新增投入（基线方案）",
             is_baseline=True,
             levers={"uplift_factor": 0.0, "budget_ratio": 0.0},
+            lever_meta=lever_meta,
+            pros=["零新增预算消耗"],
+            cons=["错失潜在业务增量"],
             trade_offs=["零新增预算消耗，但维持原状"],
         ),
     ]
@@ -612,12 +1006,47 @@ def _build_honest_deterministic_worksheet(
         "action_spend_cny": "investment_cny * budget_ratio",
         "net_value_cny": "incremental_revenue_cny * gross_margin_rate - action_spend_cny",
     }
+    objectives = [
+        WorksheetObjective(key="net_value_cny", label="预计净增量收益", unit="元", direction="maximize", weight=1.0),
+    ]
     ui_metrics = [
         UiMetricSpec(key="net_value_cny", label="预计净增量收益", unit="元", format="currency_cny", direction="maximize"),
         UiMetricSpec(key="incremental_revenue_cny", label="预计增量营收", unit="元", format="currency_cny", direction="maximize"),
         UiMetricSpec(key="action_spend_cny", label="投入预算", unit="元", format="currency_cny", direction="minimize"),
     ]
-    return params, options, formulas, "net_value_cny", ui_metrics
+    return _ValidatedDraft(
+        parameters=params,
+        unused_measured=extra_unused,
+        options=options,
+        formulas=formulas,
+        objectives=objectives,
+        hard_constraints=[],
+        part_of={},
+        outcome_key="net_value_cny",
+        ui_metrics=ui_metrics,
+        extra_notes=[],
+    )
+
+
+def _compact_turn_samples(turn: TurnContext) -> list[dict[str, Any]]:
+    """提取问数查询的紧凑样本行（每条查询最多 12 行、8 列），帮助模型看清历史极值与分布。"""
+    out: list[dict[str, Any]] = []
+    for q in (turn.queries or [])[:3]:
+        if not isinstance(q, Mapping):
+            continue
+        rows = q.get("sample_rows") or []
+        compact_rows = [dict(list(r.items())[:8]) for r in rows[:12] if isinstance(r, Mapping)]
+        if not compact_rows:
+            continue
+        out.append(
+            {
+                "source": q.get("source"),
+                "columns": list(q.get("columns") or [])[:8],
+                "row_count": q.get("row_count"),
+                "sample_rows": compact_rows,
+            }
+        )
+    return out
 
 
 async def create_worksheet(
@@ -629,8 +1058,9 @@ async def create_worksheet(
     owner_key: str | None = None,
     use_llm: bool = True,
     persist: bool = True,
+    degraded_from_combinatorial: bool = False,
 ) -> Worksheet:
-    """由问题或问数轮次构建一份假设推演工作表，并持久化至仓库。"""
+    """由问题或问数轮次构建一份通用假设推演工作表，并持久化至仓库。"""
     eff_ports = ports or get_decision_ports()
     principal = eff_ports.current_principal()
 
@@ -641,37 +1071,46 @@ async def create_worksheet(
         except Exception:  # noqa: BLE001
             eff_turn = None
 
-    clean_problem = str(problem or "").strip()
-    if not clean_problem and eff_turn is not None:
-        clean_problem = str(eff_turn.question or "").strip()
-    if not clean_problem:
-        clean_problem = "经营行动方案假设推演"
+    eff_root_question = str((eff_turn.root_question or eff_turn.question) if eff_turn is not None else "").strip()
+    raw_input = str(problem or "").strip()
+    if eff_turn is not None and eff_root_question and (not raw_input or raw_input == eff_turn.question.strip()):
+        clean_problem = eff_root_question
+    else:
+        clean_problem = raw_input or eff_root_question or "行动方案假设推演"
 
     measured_params, notes = await _collect_measured_parameters(clean_problem, turn=eff_turn, ports=eff_ports)
 
-    generated_by: str = "deterministic"
-    draft_tuple: tuple[list[Parameter], list[OptionDef], dict[str, str], str, list[UiMetricSpec]] | None = None
+    generated_by: Literal["llm", "deterministic"] = "deterministic"
+    draft: _ValidatedDraft | None = None
     llm_action_title: str = ""
 
     if use_llm:
         ctx_payload: dict[str, Any] = {
             "problem": clean_problem,
             "measured_parameters": [
-                {"key": p.key, "label": p.label, "value": p.value, "unit": p.unit, "source": p.source}
+                {"key": p.key, "label": p.label, "value": p.value, "unit": p.unit, "source": p.source, "note": p.note}
                 for p in measured_params
             ],
         }
         if eff_turn is not None:
             ctx_payload["ask_data_turn"] = {
+                "root_question": eff_root_question[:180],
                 "question": eff_turn.question[:180],
-                "answer_excerpt": eff_turn.answer_excerpt[:260],
-                "tables": eff_turn.tables[:5],
+                "answer_excerpt": eff_turn.answer_excerpt[:600],
+                "tables": eff_turn.tables[:6],
+                "numeric_highlights": eff_turn.numeric_highlights[:6],
+                "query_samples": _compact_turn_samples(eff_turn),
             }
         user_prompt = (
-            "请为以下业务问题生成假设推演工作表 JSON（字段：action_title: str, assumption_parameters: "
-            "[{key, label, unit, value, range: [low, high], note}], "
-            "options: [{option_id, summary, is_baseline, levers: {k: num}, trade_offs: [str]}], "
-            "formulas: {metric_key: ast_expr}, outcome_key, "
+            "请为以下业务问题生成假设推演工作表 JSON（字段："
+            "action_title: str, "
+            "objectives: [{key, label, unit, direction: 'maximize'|'minimize', weight}], "
+            "hard_constraints: [ast_bool_expr], "
+            "part_of?: {total_key: [part_key, ...]}, "
+            "assumption_parameters: [{key, label, unit, value, range: [low, high], note}], "
+            "lever_meta: {lever_key: {label, unit}}, "
+            "options: [{option_id, summary, is_baseline, levers: {k: num}, pros: [str], cons: [str]}], "
+            "formulas: {metric_key: ast_expr}, "
             "ui_metrics: [{key, label, unit, format: 'number'|'currency_cny'|'percent'|'days', direction: 'maximize'|'minimize'}]）：\n"
             + json.dumps(ctx_payload, ensure_ascii=False)
         )
@@ -686,17 +1125,44 @@ async def create_worksheet(
                 raw_title = str(parsed.get("action_title") or "").strip()[:120]
                 if len(raw_title) >= 4:
                     llm_action_title = raw_title
-                draft_tuple = _validate_worksheet_draft(parsed, measured_params=measured_params)
-                if draft_tuple is not None:
+                draft, err_reason = _validate_worksheet_draft(parsed, measured_params=measured_params)
+                # 校验失败时把具体错误回传模型自修 1 次
+                if draft is None and err_reason:
+                    repair_prompt = (
+                        f"你刚才生成的工作表 JSON 未通过确定性校验，失败原因：{err_reason}\n"
+                        "请仅修正上述问题并重新输出完整合法的单个 JSON 对象（不要改变业务意图）：\n"
+                        + json.dumps(
+                            {"context": ctx_payload, "previous_draft": parsed},
+                            ensure_ascii=False,
+                        )[:6000]
+                    )
+                    parsed_retry, model_id_retry, _ = await eff_ports.llm.complete_json(
+                        _WORKSHEET_SYSTEM_PROMPT,
+                        repair_prompt,
+                        temperature=0.0,
+                        timeout_s=40.0,
+                    )
+                    if parsed_retry is not None:
+                        retry_title = str(parsed_retry.get("action_title") or "").strip()[:120]
+                        if len(retry_title) >= 4:
+                            llm_action_title = retry_title
+                        draft, err_reason = _validate_worksheet_draft(parsed_retry, measured_params=measured_params)
+                        if draft is not None:
+                            model_id = model_id_retry or model_id
+                if draft is not None:
                     generated_by = "llm"
-                    notes.append(f"已由模型「{model_id or 'LLM'}」生成方案与假设结构，并通过 AST 与量纲校验。")
+                    notes.append(f"已由模型「{model_id or 'LLM'}」生成目标、硬约束与方案结构，并通过 AST 与量纲校验。")
                 else:
-                    notes.append("模型生成的工作表草稿未通过 AST 或量纲校验，已改用确定性通用假设工作表。")
+                    notes.append(f"模型生成的工作表草稿未通过 AST 或量纲校验（{err_reason}），已改用确定性通用假设工作表。")
         except Exception:  # noqa: BLE001
             pass
 
-    if draft_tuple is None:
-        draft_tuple = _build_honest_deterministic_worksheet(clean_problem, measured_params=measured_params)
+    if draft is None:
+        draft = _build_honest_deterministic_worksheet(clean_problem, measured_params=measured_params)
+
+    notes.extend(draft.extra_notes)
+    if degraded_from_combinatorial:
+        notes.append("本工作表由组合优化问题降级而来：仅对比已列出的有限候选方案，不代表全局最优解。")
 
     final_problem = llm_action_title or _rewrite_lookup_problem_to_action_title(
         clean_problem,
@@ -704,13 +1170,13 @@ async def create_worksheet(
         turn=eff_turn,
     )
     if eff_turn is not None and final_problem != clean_problem:
-        notes.append(f"已将原问数问题「{clean_problem[:40]}」自动转化为经营行动推演议题。")
+        notes.append(f"已将原问数问题「{clean_problem[:40]}」自动转化为行动推演议题。")
 
-    params, options, formulas, outcome_key, ui_metrics = draft_tuple
     turn_summary = (
         {
             "turn_id": eff_turn.turn_id,
             "question": eff_turn.question,
+            "root_question": eff_root_question or eff_turn.question,
             "query_count": eff_turn.query_count,
             "tables": eff_turn.tables[:6],
         }
@@ -724,13 +1190,20 @@ async def create_worksheet(
         problem=final_problem,
         turn_id=eff_turn.turn_id if eff_turn is not None else turn_id,
         turn_summary=turn_summary,
-        parameters=params,
-        options=options,
-        formulas=formulas,
-        outcome_key=outcome_key,
-        ui_metrics=ui_metrics,
+        parameters=draft.parameters,
+        unused_measured_parameters=draft.unused_measured,
+        options=draft.options,
+        formulas=draft.formulas,
+        objectives=draft.objectives,
+        hard_constraints=draft.hard_constraints,
+        part_of=draft.part_of,
+        ranking_mode="weighted",
+        problem_shape="combinatorial" if degraded_from_combinatorial else "compare_options",
+        degraded_from_combinatorial=degraded_from_combinatorial,
+        outcome_key=draft.outcome_key,
+        ui_metrics=draft.ui_metrics,
         notes=notes,
-        generated_by="llm" if generated_by == "llm" else "deterministic",
+        generated_by=generated_by,
         owner_key=owner_key,
         created_at=now,
         updated_at=now,
@@ -762,10 +1235,199 @@ def _eval_options_for_params(
     return per_option
 
 
-def _winner_option_id(per_option: Mapping[str, Mapping[str, float]], outcome_key: str) -> str | None:
-    if not per_option:
-        return None
-    return max(per_option.keys(), key=lambda oid: float(per_option[oid].get(outcome_key, float("-inf"))))
+def _eval_feasibility(
+    ws: Worksheet,
+    param_values: Mapping[str, float],
+    per_option: Mapping[str, Mapping[str, float]],
+) -> dict[str, OptionFeasibility]:
+    result: dict[str, OptionFeasibility] = {}
+    for opt in ws.options:
+        if not ws.hard_constraints:
+            result[opt.option_id] = OptionFeasibility(feasible=True, violations=[])
+            continue
+        env = {**param_values, **opt.levers, **per_option.get(opt.option_id, {})}
+        ok, violations, _ = evaluate_hard_constraints(ws.hard_constraints, env)
+        result[opt.option_id] = OptionFeasibility(feasible=ok, violations=violations)
+    return result
+
+
+def _dominates_metrics(
+    ma: Mapping[str, float],
+    mb: Mapping[str, float],
+    objectives: Sequence[WorksheetObjective],
+) -> bool:
+    if not objectives:
+        return False
+    strictly_better = False
+    for obj in objectives:
+        va = ma.get(obj.key)
+        vb = mb.get(obj.key)
+        if va is None or vb is None:
+            return False
+        if obj.direction == "maximize":
+            if va < vb - 1e-9:
+                return False
+            if va > vb + 1e-9:
+                strictly_better = True
+        else:
+            if va > vb + 1e-9:
+                return False
+            if va < vb - 1e-9:
+                strictly_better = True
+    return strictly_better
+
+
+def _compute_pareto_frontier(
+    feasible_ids: list[str],
+    per_option: Mapping[str, Mapping[str, float]],
+    objectives: Sequence[WorksheetObjective],
+) -> list[str]:
+    if not feasible_ids:
+        return []
+    if not objectives:
+        return list(feasible_ids)
+    return [
+        oid
+        for oid in feasible_ids
+        if not any(
+            _dominates_metrics(per_option[other], per_option[oid], objectives)
+            for other in feasible_ids
+            if other != oid
+        )
+    ]
+
+
+@dataclass
+class _PointEvaluation:
+    per_option: dict[str, dict[str, float]]
+    feasibility: dict[str, OptionFeasibility]
+    scores: dict[str, float | None]
+    pareto_option_ids: list[str]
+    best_option_id: str | None
+    baseline_option_id: str | None
+    no_feasible_option: bool
+    no_feasible_improvement: bool
+
+
+def _evaluate_point(
+    ws: Worksheet,
+    param_values: Mapping[str, float],
+    objectives: Sequence[WorksheetObjective],
+    ranking_mode: RankingMode,
+) -> _PointEvaluation:
+    per_option = _eval_options_for_params(ws, param_values)
+    feasibility = _eval_feasibility(ws, param_values, per_option)
+    baseline_opt = next((o for o in ws.options if o.is_baseline), ws.options[-1] if ws.options else None)
+    baseline_id = baseline_opt.option_id if baseline_opt else None
+    is_baseline_map = {o.option_id: o.is_baseline for o in ws.options}
+
+    feasible_ids = [o.option_id for o in ws.options if feasibility[o.option_id].feasible]
+    pareto_ids = _compute_pareto_frontier(feasible_ids, per_option, objectives)
+
+    scores: dict[str, float | None] = {o.option_id: None for o in ws.options}
+    if not feasible_ids:
+        return _PointEvaluation(
+            per_option=per_option,
+            feasibility=feasibility,
+            scores=scores,
+            pareto_option_ids=[],
+            best_option_id=None,
+            baseline_option_id=baseline_id,
+            no_feasible_option=True,
+            no_feasible_improvement=True,
+        )
+
+    eff_objs = list(objectives)
+    if not eff_objs:
+        best_id = next((oid for oid in feasible_ids if not is_baseline_map.get(oid)), feasible_ids[0])
+        for oid in feasible_ids:
+            scores[oid] = 1.0
+        non_base_feasible = any(not is_baseline_map.get(oid) for oid in feasible_ids)
+        return _PointEvaluation(
+            per_option=per_option,
+            feasibility=feasibility,
+            scores=scores,
+            pareto_option_ids=pareto_ids,
+            best_option_id=best_id,
+            baseline_option_id=baseline_id,
+            no_feasible_option=False,
+            no_feasible_improvement=not non_base_feasible and baseline_id in feasible_ids,
+        )
+
+    # 计算归一化加权得分（即使在 lexicographic 模式下也保留作展示参考）
+    total_w = sum(max(0.0, float(o.weight)) for o in eff_objs) or 1.0
+    ranges: dict[str, tuple[float, float]] = {}
+    for obj in eff_objs:
+        vals = [float(per_option[oid].get(obj.key, 0.0)) for oid in feasible_ids]
+        ranges[obj.key] = (min(vals), max(vals)) if vals else (0.0, 0.0)
+
+    for oid in feasible_ids:
+        s = 0.0
+        for obj in eff_objs:
+            w = max(0.0, float(obj.weight)) / total_w
+            lo, hi = ranges[obj.key]
+            raw = float(per_option[oid].get(obj.key, 0.0))
+            if math.isclose(hi, lo, abs_tol=1e-12):
+                norm = 1.0
+            else:
+                norm = (raw - lo) / (hi - lo)
+                if obj.direction == "minimize":
+                    norm = 1.0 - norm
+            s += w * norm
+        scores[oid] = round(s, 6)
+
+    pareto_set = set(pareto_ids)
+
+    if len(eff_objs) == 1:
+        obj = eff_objs[0]
+
+        def _single_key(oid: str) -> tuple[float, int, str]:
+            val = float(per_option[oid].get(obj.key, 0.0))
+            signed = val if obj.direction == "maximize" else -val
+            return (-signed, 1 if is_baseline_map.get(oid) else 0, oid)
+
+        best_id = min(feasible_ids, key=_single_key)
+    elif ranking_mode == "lexicographic":
+        ordered_objs = sorted(enumerate(eff_objs), key=lambda pair: (-float(pair[1].weight), pair[0]))
+
+        def _lex_key(oid: str) -> tuple[Any, ...]:
+            parts: list[Any] = []
+            for _, obj in ordered_objs:
+                raw = float(per_option[oid].get(obj.key, 0.0))
+                # 以 1e-6 量化避免浮点尾差破坏打平次目标比较
+                signed = raw if obj.direction == "maximize" else -raw
+                parts.append(-round(signed, 6))
+            parts.append(0 if oid in pareto_set else 1)
+            parts.append(1 if is_baseline_map.get(oid) else 0)
+            parts.append(oid)
+            return tuple(parts)
+
+        best_id = min(feasible_ids, key=_lex_key)
+    else:
+        def _weighted_key(oid: str) -> tuple[float, int, int, str]:
+            return (
+                -(scores[oid] if scores[oid] is not None else -1.0),
+                0 if oid in pareto_set else 1,
+                1 if is_baseline_map.get(oid) else 0,
+                oid,
+            )
+
+        best_id = min(feasible_ids, key=_weighted_key)
+
+    non_base_exists = any(not o.is_baseline for o in ws.options)
+    non_base_feasible = any(not is_baseline_map.get(oid) for oid in feasible_ids)
+    no_feasible_improvement = non_base_exists and not non_base_feasible and (best_id == baseline_id)
+
+    return _PointEvaluation(
+        per_option=per_option,
+        feasibility=feasibility,
+        scores=scores,
+        pareto_option_ids=pareto_ids,
+        best_option_id=best_id,
+        baseline_option_id=baseline_id,
+        no_feasible_option=False,
+        no_feasible_improvement=no_feasible_improvement,
+    )
 
 
 def _format_param_value(val: float, unit: str, dim: DimensionKind) -> str:
@@ -780,11 +1442,45 @@ def evaluate_worksheet(
     ws: Worksheet,
     *,
     overrides: Mapping[str, float] | None = None,
+    ranking_mode: RankingMode | None = None,
+    objective_weights: Mapping[str, float] | None = None,
+    objective_directions: Mapping[str, Literal["maximize", "minimize"]] | None = None,
 ) -> ExploreResult:
-    """同步确定性计算单点结果、单因素龙卷风敏感性、盈亏平衡临界点与决定性假设（毫秒级）。"""
-    # 校验全部公式安全（防止手工编辑注入）
+    """同步确定性计算单点结果、硬约束可行性、帕累托前沿、龙卷风敏感性、胜负翻转临界点与合理性审查（毫秒级）。"""
     for expr in ws.formulas.values():
         validate_expression_ast(expr)
+    for c_expr in ws.hard_constraints:
+        validate_expression_ast(c_expr)
+
+    eff_ranking: RankingMode = ranking_mode or ws.ranking_mode or "weighted"
+    eff_objectives: list[WorksheetObjective] = []
+    for obj in ws.objectives:
+        new_w = _safe_float((objective_weights or {}).get(obj.key))
+        raw_d = (objective_directions or {}).get(obj.key)
+        new_d = raw_d if raw_d in ("maximize", "minimize") else obj.direction
+        eff_objectives.append(
+            obj.model_copy(
+                update={
+                    "weight": round(max(0.0, new_w), 4) if new_w is not None else obj.weight,
+                    "direction": new_d,
+                }
+            )
+        )
+    if not eff_objectives and ws.outcome_key:
+        meta = next((m for m in ws.ui_metrics if m.key == ws.outcome_key), None)
+        eff_objectives = [
+            WorksheetObjective(
+                key=ws.outcome_key,
+                label=meta.label if meta else ws.outcome_key,
+                unit=meta.unit if meta else "",
+                direction=meta.direction if meta else "maximize",
+                weight=1.0,
+            )
+        ]
+
+    primary_obj = max(eff_objectives, key=lambda o: o.weight) if eff_objectives else WorksheetObjective(
+        key=ws.outcome_key, label=ws.outcome_key, unit="", direction="maximize", weight=1.0
+    )
 
     base_values: dict[str, float] = {p.key: float(p.value) for p in ws.parameters}
     for k, v in (overrides or {}).items():
@@ -792,38 +1488,51 @@ def evaluate_worksheet(
         if fv is not None and k in base_values:
             base_values[k] = fv
 
-    per_option = _eval_options_for_params(ws, base_values)
-    best_id = _winner_option_id(per_option, ws.outcome_key)
-    baseline_opt = next((o for o in ws.options if o.is_baseline), ws.options[-1] if ws.options else None)
-    baseline_id = baseline_opt.option_id if baseline_opt else None
+    pt = _evaluate_point(ws, base_values, eff_objectives, eff_ranking)
+    per_option = pt.per_option
+    best_id = pt.best_option_id
+    baseline_id = pt.baseline_option_id
 
-    # 选出主要评估对象：最优非基线方案（若全部不如基线，则取非基线中结果最高的方案）
+    # 检测仍残留在 parameters 中但未被任何公式/约束引用的实测参数（兼容旧工作表如 ws_6581264997a2）
+    referenced = _collect_referenced_names(ws.formulas, ws.hard_constraints)
+    unused_measured_keys = [
+        p.key for p in ws.parameters if p.provenance == "measured" and p.key not in referenced
+    ]
+
     non_base = [o for o in ws.options if not o.is_baseline]
+
+    def _primary_signed(oid: str, pm: Mapping[str, Mapping[str, float]]) -> float:
+        raw = float(pm.get(oid, {}).get(primary_obj.key, 0.0))
+        return raw if primary_obj.direction == "maximize" else -raw
+
     focus_id = (
         best_id
         if (best_id and best_id != baseline_id)
-        else (max((o.option_id for o in non_base), key=lambda oid: per_option.get(oid, {}).get(ws.outcome_key, float("-inf"))) if non_base else best_id)
+        else (max((o.option_id for o in non_base), key=lambda oid: _primary_signed(oid, per_option)) if non_base else best_id)
     )
 
     tornado: list[TornadoBar] = []
     break_evens: list[BreakEven] = []
     decisive_assumptions: list[dict[str, Any]] = []
+    unused_set = set(unused_measured_keys)
 
     for param in ws.parameters:
+        if param.key in unused_set:
+            continue
         lo, hi = float(param.range[0]), float(param.range[1])
         if hi <= lo:
             lo, hi = _default_range(base_values[param.key], param.resolved_dimension())
 
-        eval_lo = _eval_options_for_params(ws, {**base_values, param.key: lo})
-        eval_hi = _eval_options_for_params(ws, {**base_values, param.key: hi})
+        pt_lo = _evaluate_point(ws, {**base_values, param.key: lo}, eff_objectives, eff_ranking)
+        pt_hi = _evaluate_point(ws, {**base_values, param.key: hi}, eff_objectives, eff_ranking)
 
-        win_lo = _winner_option_id(eval_lo, ws.outcome_key) or ""
-        win_hi = _winner_option_id(eval_hi, ws.outcome_key) or ""
+        win_lo = pt_lo.best_option_id or ""
+        win_hi = pt_hi.best_option_id or ""
         flips = win_lo != win_hi
 
-        target_oid = focus_id or best_id or ""
-        out_lo = float(eval_lo.get(target_oid, {}).get(ws.outcome_key, 0.0))
-        out_hi = float(eval_hi.get(target_oid, {}).get(ws.outcome_key, 0.0))
+        target_oid = focus_id or best_id or (ws.options[0].option_id if ws.options else "")
+        out_lo = float(pt_lo.per_option.get(target_oid, {}).get(primary_obj.key, 0.0))
+        out_hi = float(pt_hi.per_option.get(target_oid, {}).get(primary_obj.key, 0.0))
         spread = round(abs(out_hi - out_lo), 4)
 
         tornado.append(
@@ -838,31 +1547,75 @@ def evaluate_worksheet(
                 high_outcome=round(out_hi, 4),
                 spread=spread,
                 flips_winner=flips,
-                winner_at_low=win_lo,
-                winner_at_high=win_hi,
+                winner_at_low=win_lo or "无可行解",
+                winner_at_high=win_hi or "无可行解",
             )
         )
 
-        # 对每个非基线方案相对于基线求精确二分盈亏平衡临界值
+        # 1. 方案间胜负翻转临界点（与龙卷风使用同一套完整胜者规则，彻底消除左右卡片矛盾）
+        param_rank_flip_keys: list[tuple[str, str, float]] = []
+        if flips:
+            a, b = lo, hi
+            for _ in range(30):
+                mid = (a + b) / 2.0
+                pt_m = _evaluate_point(ws, {**base_values, param.key: mid}, eff_objectives, eff_ranking)
+                if (pt_m.best_option_id or "") == win_lo:
+                    a = mid
+                else:
+                    b = mid
+            thresh = round((a + b) / 2.0, 4)
+            val_str = _format_param_value(thresh, param.unit, param.resolved_dimension())
+            lo_name = win_lo or "无可行解"
+            hi_name = win_hi or "无可行解"
+            if not win_hi:
+                summary = f"当「{param.label}」高于 {val_str} 时，{lo_name} 不再满足硬约束（进入无可行解区间）"
+            elif not win_lo:
+                summary = f"当「{param.label}」高于 {val_str} 时，{hi_name} 开始满足全部硬约束并成为最优方案"
+            else:
+                summary = f"当「{param.label}」高于 {val_str} 时，最优方案从 {lo_name} 变为 {hi_name}"
+            break_evens.append(
+                BreakEven(
+                    param_key=param.key,
+                    param_label=param.label,
+                    unit=param.unit,
+                    option_id=hi_name,
+                    vs_option_id=lo_name,
+                    threshold=thresh,
+                    direction="above",
+                    kind="rank_flip",
+                    summary=summary,
+                )
+            )
+            param_rank_flip_keys.append((hi_name, lo_name, thresh))
+
+        # 2. 各非基线方案相对于基线的主目标盈亏平衡点（尊重 maximize / minimize 方向）
         if baseline_id:
             for opt in non_base:
-                diff_lo = float(eval_lo[opt.option_id].get(ws.outcome_key, 0.0)) - float(eval_lo[baseline_id].get(ws.outcome_key, 0.0))
-                diff_hi = float(eval_hi[opt.option_id].get(ws.outcome_key, 0.0)) - float(eval_hi[baseline_id].get(ws.outcome_key, 0.0))
+                diff_lo = _primary_signed(opt.option_id, pt_lo.per_option) - _primary_signed(baseline_id, pt_lo.per_option)
+                diff_hi = _primary_signed(opt.option_id, pt_hi.per_option) - _primary_signed(baseline_id, pt_hi.per_option)
                 if diff_lo * diff_hi < 0:
                     a, b = lo, hi
                     fa = diff_lo
                     for _ in range(30):
                         mid = (a + b) / 2.0
                         em = _eval_options_for_params(ws, {**base_values, param.key: mid})
-                        fm = float(em[opt.option_id].get(ws.outcome_key, 0.0)) - float(em[baseline_id].get(ws.outcome_key, 0.0))
+                        fm = _primary_signed(opt.option_id, em) - _primary_signed(baseline_id, em)
                         if fa * fm <= 0:
                             b = mid
                         else:
                             a = mid
                             fa = fm
                     thresh = round((a + b) / 2.0, 4)
-                    direction = "above" if diff_hi > 0 else "below"
-                    dir_cn = "高于" if direction == "above" else "低于"
+                    # 若已存在同一参数且同一方案对基线的几乎相同门槛，不重复展示
+                    dup = any(
+                        {opt.option_id, baseline_id} == {h_n, l_n}
+                        and abs(thresh - t_ref) <= max(1e-6, abs(hi - lo) * 0.02)
+                        for h_n, l_n, t_ref in param_rank_flip_keys
+                    )
+                    if dup:
+                        continue
+                    direction_cmp: Literal["above", "below"] = "above" if diff_hi > 0 else "below"
+                    dir_cn = "高于" if direction_cmp == "above" else "低于"
                     val_str = _format_param_value(thresh, param.unit, param.resolved_dimension())
                     break_evens.append(
                         BreakEven(
@@ -872,8 +1625,9 @@ def evaluate_worksheet(
                             option_id=opt.option_id,
                             vs_option_id=baseline_id,
                             threshold=thresh,
-                            direction=direction,  # type: ignore[arg-type]
-                            summary=f"当「{param.label}」{dir_cn} {val_str} 时，{opt.option_id} 才优于维持现状（{baseline_id}）",
+                            direction=direction_cmp,
+                            kind="vs_baseline",
+                            summary=f"当「{param.label}」{dir_cn} {val_str} 时，{opt.option_id} 在「{primary_obj.label}」上优于维持现状（{baseline_id}）",
                         )
                     )
 
@@ -885,11 +1639,12 @@ def evaluate_worksheet(
                     "source": param.source,
                     "flips_winner": True,
                     "spread": spread,
-                    "hint": f"该假设在合理区间内变动会让最优方案在 {win_lo} 与 {win_hi} 之间翻转，建议正式决策前优先补充真实数据。",
+                    "hint": f"该假设在合理区间内变动会让最优方案在 {win_lo or '无可行解'} 与 {win_hi or '无可行解'} 之间翻转，建议正式决策前优先补充真实数据。",
                 }
             )
 
     tornado.sort(key=lambda t: (1 if t.flips_winner else 0, t.spread), reverse=True)
+    break_evens.sort(key=lambda b: (0 if b.kind == "rank_flip" else 1, b.param_label))
 
     # 若没有任何假设在区间内翻转排序，也把影响幅度最大的前 2 个假设标出，提醒用户验证
     if not decisive_assumptions:
@@ -903,36 +1658,51 @@ def evaluate_worksheet(
                         "source": p_obj.source if p_obj else "假设",
                         "flips_winner": False,
                         "spread": bar.spread,
-                        "hint": "该假设对最终结果波动幅度最大，建议在固化为受管模型前绑定实测口径或由负责人确认。",
+                        "hint": "该假设对主目标波动幅度最大，建议在固化为受管模型前绑定实测口径或由负责人确认。",
                     }
                 )
                 if len(decisive_assumptions) >= 2:
                     break
 
-    # 经济学理智提醒（不封锁工作表，只以大白话提示负回报/影子价格风险）
-    pseudo_opts = [
-        SimpleNamespace(
-            option_id=o.option_id,
-            is_baseline=o.is_baseline,
-            projected_metrics=per_option.get(o.option_id, {}),
+    # 按量纲与目标自动挂载的合理性规则包
+    plausibility_findings = run_plausibility_checks(
+        PlausibilityContext(
+            parameters=ws.parameters,
+            param_values=base_values,
+            options=ws.options,
+            formulas=ws.formulas,
+            per_option=per_option,
+            objectives=eff_objectives,
+            ui_metrics=ws.ui_metrics,
+            hard_constraints=ws.hard_constraints,
+            part_of=ws.part_of,
+            baseline_option_id=baseline_id,
         )
-        for o in ws.options
-    ]
-    econ = run_economic_sanity_audit(pseudo_opts, facts=base_values, policy={})
-    econ_warnings = [str(f["message"]) for f in econ.get("findings") or [] if f.get("message")]
+    )
+    econ_warnings = [f.message for f in plausibility_findings]
 
-    out_meta = next((m for m in ws.ui_metrics if m.key == ws.outcome_key), None)
+    out_meta = next((m for m in ws.ui_metrics if m.key == primary_obj.key), None)
     return ExploreResult(
         worksheet_id=ws.worksheet_id,
-        outcome_key=ws.outcome_key,
-        outcome_label=out_meta.label if out_meta else ws.outcome_key,
-        outcome_unit=out_meta.unit if out_meta else "",
+        outcome_key=primary_obj.key,
+        outcome_label=primary_obj.label or (out_meta.label if out_meta else primary_obj.key),
+        outcome_unit=primary_obj.unit or (out_meta.unit if out_meta else ""),
+        outcome_direction=primary_obj.direction,
+        objectives=eff_objectives,
+        ranking_mode=eff_ranking,
         per_option=per_option,
+        feasibility=pt.feasibility,
+        scores=pt.scores,
+        pareto_option_ids=pt.pareto_option_ids,
         best_option_id=best_id,
         baseline_option_id=baseline_id,
+        no_feasible_option=pt.no_feasible_option,
+        no_feasible_improvement=pt.no_feasible_improvement,
         tornado=tornado,
-        break_even=break_evens[:6],
+        break_even=break_evens[:8],
         decisive_assumptions=decisive_assumptions,
+        plausibility_findings=plausibility_findings,
+        unused_measured_keys=unused_measured_keys,
         economic_warnings=econ_warnings,
     )
 
@@ -948,7 +1718,7 @@ def promote_worksheet_to_model(
     hard_constraints: list[str] | None = None,
     actor: str | None = None,
 ) -> DecisionModel:
-    """将验证过的路径 A 假设推演工作表升级为路径 B 受管 `DecisionModel` 草稿。"""
+    """将验证过的路径 A 假设推演工作表（含目标与硬约束）升级为路径 B 受管 `DecisionModel` 草稿。"""
     clean_mid = re.sub(r"[^a-z0-9_-]", "-", str(model_id or f"model-{ws.worksheet_id.replace('ws_', '')}").lower()).strip("-")
     if not clean_mid:
         clean_mid = f"model-{uuid.uuid4().hex[:8]}"
@@ -975,12 +1745,23 @@ def promote_worksheet_to_model(
             )
         )
 
+    merged_constraints: list[str] = []
+    for c in list(ws.hard_constraints) + list(hard_constraints or []):
+        cs = str(c or "").strip()
+        if cs and cs not in merged_constraints:
+            merged_constraints.append(cs)
+
+    model_objectives = [
+        ObjectiveSpec(name=o.key, direction=o.direction, weight=o.weight)
+        for o in (ws.objectives or [])
+    ] or [ObjectiveSpec(name=ws.outcome_key, direction="maximize", weight=1.0)]
+
     out_eval = evaluate_worksheet(ws)
     golden_facts = {p.key: p.value for p in ws.parameters}
     golden_case = {
         "case_id": f"golden-{clean_mid}-001",
         "facts": golden_facts,
-        "expected_status": "RECOMMENDED",
+        "expected_status": "RECOMMENDED" if out_eval.best_option_id else "REFUSED",
         "expected_recommended": out_eval.best_option_id,
     }
 
@@ -998,8 +1779,8 @@ def promote_worksheet_to_model(
         options=list(ws.options),
         formulas=dict(ws.formulas),
         ui_metrics=list(ws.ui_metrics),
-        objectives=[ObjectiveSpec(name=ws.outcome_key, direction="maximize", weight=1.0)],
-        hard_constraints=[str(c).strip() for c in (hard_constraints or []) if str(c).strip()],
+        objectives=model_objectives,
+        hard_constraints=merged_constraints,
         policy={},
         simulation=None,  # 升级草稿默认不跑蒙特卡洛，需构建者显式声明分布后再启用
         approver_role=approver_role.strip() or "业务负责人审批",

@@ -117,4 +117,73 @@ async def test_intake_exception_falls_back_cleanly(tmp_path: Path) -> None:
     ports = build_local_ports(storage_dir=tmp_path, llm=CallableLLMPort(broken_llm))
     res = await run_intake("如何提升复购", ports=ports, use_llm=True)
     assert res.intent == "open_goal"
+    assert res.problem_shape == "compare_options"
+    assert res.solver_available is True
     assert res.judged_by == "fallback"
+
+
+@pytest.mark.asyncio
+async def test_intake_classifies_four_problem_shapes_and_unregistered_combinatorial(tmp_path: Path) -> None:
+    clear_intake_cache()
+
+    async def shape_llm(system: str, user: str) -> dict[str, Any]:
+        if "12 张工单" in user:
+            return {
+                "intent": "open_goal",
+                "problem_shape": "combinatorial",
+                "matched_model_id": None,
+                "refined_problem": "下周 12 张工单在 3 条产线的最优排产排序",
+                "reason": "多工单多产线排程属于组合优化问题，当前尚未注册排产求解器。",
+                "rephrase_suggestions": [],
+            }
+        if "良率为什么下降" in user:
+            return {
+                "intent": "not_decision",
+                "problem_shape": "diagnostic",
+                "matched_model_id": "mfg-order-quote-gate",  # 故意返回模型，校验器必须清空
+                "refined_problem": "排查产线良率下降根因",
+                "reason": "该请求属于异常原因诊断，建议先在问数据中运行异动归因。",
+                "rephrase_suggestions": ["对比更换原料批次与调整工艺参数的良率改善方案"],
+            }
+        if "毫秒级" in user:
+            return {
+                "intent": "open_goal",  # 故意返回 open_goal，校验器必须强制归为 not_decision
+                "problem_shape": "realtime_control",
+                "matched_model_id": None,
+                "refined_problem": "毫秒级实时闭环调节炉温",
+                "reason": "属于 L4 实时工艺闭环控制，应由 MES/APC 承担。",
+                "rephrase_suggestions": [],
+            }
+        return {
+            "intent": "open_goal",
+            "problem_shape": "compare_options",
+            "matched_model_id": None,
+            "refined_problem": "B 线产能缺口 600 件：加班、外协还是延期",
+            "reason": "属于少量可列举行动方案对比，适合进入假设推演工作表。",
+            "rephrase_suggestions": [],
+        }
+
+    ports = build_local_ports(storage_dir=tmp_path, llm=CallableLLMPort(shape_llm, model_id="shape-llm"))
+
+    r_comb = await run_intake("下周 12 张工单在 3 条产线怎么排序？", ports=ports, use_llm=True)
+    assert r_comb.problem_shape == "combinatorial"
+    assert r_comb.solver_available is False
+    assert r_comb.matched_model_id is None
+    assert r_comb.intent == "open_goal"
+
+    r_diag = await run_intake("良率为什么下降？", ports=ports, use_llm=True)
+    assert r_diag.problem_shape == "diagnostic"
+    assert r_diag.intent == "not_decision"
+    assert r_diag.matched_model_id is None
+    assert len(r_diag.rephrase_suggestions) == 1
+
+    r_rt = await run_intake("请对 3 号炉做毫秒级实时闭环温控", ports=ports, use_llm=True)
+    assert r_rt.problem_shape == "realtime_control"
+    assert r_rt.intent == "not_decision"
+    assert r_rt.matched_model_id is None
+
+    r_cmp = await run_intake("B 线下周产能缺口 600 件：加班、外协还是延期？", ports=ports, use_llm=True)
+    assert r_cmp.problem_shape == "compare_options"
+    assert r_cmp.solver_available is True
+    assert r_cmp.intent == "open_goal"
+
