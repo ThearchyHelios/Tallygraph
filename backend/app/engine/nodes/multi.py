@@ -32,6 +32,7 @@ from app.engine.toolcalls import (
     run_bounded,
 )
 from app.providers import catalog
+from app.providers.budget import MAX_OUTPUT_TOKENS, wrap_budget_fallback
 from app.providers.factory import ModelSpec, bind_tools_safely, get_chat_model
 from app.engine.sql_problems import event_checks
 from app.data import catalog_view
@@ -95,15 +96,16 @@ async def run_supervisor(state: GraphState, ctx: NodeContext) -> dict[str, Any]:
     if not goal.strip():
         goal = json.dumps(template_context(state).get("input"), ensure_ascii=False)
 
+    sup_spec = ModelSpec(
+        provider=ctx.cfg("provider"),
+        model=ctx.cfg("model"),
+        max_tokens=int(ctx.cfg("max_tokens") or MAX_OUTPUT_TOKENS),
+    )
     async with SessionLocal() as session:
-        supervisor_model, sup_model_id = await get_chat_model(
-            session,
-            ModelSpec(
-                provider=ctx.cfg("provider"),
-                model=ctx.cfg("model"),
-                max_tokens=int(ctx.cfg("max_tokens", 2048) or 2048),
-            ),
-        )
+        supervisor_model, sup_model_id = await get_chat_model(session, sup_spec)
+    supervisor_model = wrap_budget_fallback(
+        supervisor_model, sup_spec, sup_model_id, fallback=4096, get_model=get_chat_model
+    )
 
     roster = "\n".join(
         f"- {n}：{agent_map[n].get('description') or agent_map[n].get('system', '')[:100]}"
@@ -323,15 +325,14 @@ async def run_supervisor(state: GraphState, ctx: NodeContext) -> dict[str, Any]:
         # 下钻用——每个编号对应的逻辑查询与执行身份记在这次调用的调用记录里，随团队产出一起封存
         scope = (AnalysisScope(node_id=ctx.node.id, snapshot=run_snapshot(ctx.run))
                  if any(is_analysis_tool(t) for t in cfg.get("tools", []) or []) else None)
+        member_spec = ModelSpec(
+            provider=cfg.get("provider") or ctx.cfg("provider"),
+            model=cfg.get("model") or ctx.cfg("model"),
+            max_tokens=int(cfg.get("max_tokens") or MAX_OUTPUT_TOKENS),
+        )
         async with SessionLocal() as session:
-            model, model_id = await get_chat_model(
-                session,
-                ModelSpec(
-                    provider=cfg.get("provider") or ctx.cfg("provider"),
-                    model=cfg.get("model") or ctx.cfg("model"),
-                    max_tokens=int(cfg.get("max_tokens") or 4096),
-                ),
-            )
+            model, model_id = await get_chat_model(session, member_spec)
+            model = wrap_budget_fallback(model, member_spec, model_id, fallback=4096, get_model=get_chat_model)
             # K10：这次运行的类别、发起人与来源照运行记录来——成员绑的 caliber_query 和调用工具节点、Agent、别条路
             # 上拿到同一个答案（formal 父 Run 走 formal judge、用发起人当主体、把固定的数据版本与选项带进派生的子运行）
             from app.engine.runner import RUN_OPTIONS_KEY

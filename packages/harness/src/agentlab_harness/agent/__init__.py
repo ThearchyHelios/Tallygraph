@@ -208,6 +208,7 @@ async def _resolve_live_or_mock_model(config: HarnessConfig) -> tuple[Any, str, 
     """
     from app.db.base import SessionLocal
     from app.db.models import Provider
+    from app.providers.budget import DEFAULT_FALLBACK_MAX_TOKENS, MAX_OUTPUT_TOKENS, wrap_budget_fallback
     from app.providers.factory import ModelSpec, ProviderNotConfigured, build_chat_model, get_chat_model
     from app.providers.mock_model import MockChatModel
 
@@ -216,11 +217,12 @@ async def _resolve_live_or_mock_model(config: HarnessConfig) -> tuple[Any, str, 
         mname = mcfg.model or "mock-fast"
         return MockChatModel(model_name=mname), f"mock/{mname}", True
 
+    effective_max_tokens = mcfg.max_tokens or MAX_OUTPUT_TOKENS
     spec = ModelSpec(
         provider=mcfg.provider,
         model=mcfg.model,
         temperature=mcfg.temperature,
-        max_tokens=mcfg.max_tokens,
+        max_tokens=effective_max_tokens,
     )
 
     # 声明式外部模型或 AGENTLAB_LLM_* 环境变量直连（支持外部项目零数据库配置开箱即用）
@@ -273,11 +275,19 @@ async def _resolve_live_or_mock_model(config: HarnessConfig) -> tuple[Any, str, 
                 provider=transient.name,
                 model=eff_model,
                 temperature=mcfg.temperature,
-                max_tokens=mcfg.max_tokens,
+                max_tokens=effective_max_tokens,
             )
             try:
                 chat_model = build_chat_model(transient, inline_spec)
                 is_mock = isinstance(chat_model, MockChatModel)
+                if not is_mock:
+                    chat_model = wrap_budget_fallback(
+                        chat_model,
+                        inline_spec,
+                        eff_model,
+                        fallback=DEFAULT_FALLBACK_MAX_TOKENS,
+                        provider=transient,
+                    )
                 return chat_model, f"{eff_kind}/{eff_model}", is_mock
             except Exception:  # noqa: BLE001
                 pass
@@ -286,6 +296,14 @@ async def _resolve_live_or_mock_model(config: HarnessConfig) -> tuple[Any, str, 
         try:
             chat_model, label = await get_chat_model(db, spec)
             is_mock = isinstance(chat_model, MockChatModel) or "mock" in str(label).lower()
+            if not is_mock:
+                chat_model = wrap_budget_fallback(
+                    chat_model,
+                    spec,
+                    label,
+                    fallback=DEFAULT_FALLBACK_MAX_TOKENS,
+                    get_model=get_chat_model,
+                )
             return chat_model, label, is_mock
         except ProviderNotConfigured:
             return MockChatModel(), "mock/deterministic-harness", True

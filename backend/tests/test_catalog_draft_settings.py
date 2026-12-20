@@ -196,11 +196,11 @@ async def test_catalog_draft_uses_the_draft_setting_keeps_thinking_and_a_big_bud
     assert model_id == "模型甲"
     assert [p for p, _ in specs] == ["甲接入", "甲接入"]
     assert [s.max_tokens for _, s in specs] == [catalog.MODEL_MAX_TOKENS, catalog.MODEL_FALLBACK_MAX_TOKENS]
-    assert catalog.MODEL_MAX_TOKENS == 32768 and catalog.MODEL_FALLBACK_MAX_TOKENS == 8192
+    assert catalog.MODEL_MAX_TOKENS == 131072 and catalog.MODEL_FALLBACK_MAX_TOKENS == 8192
     assert all(s.thinking is None and s.temperature == 0 for _, s in specs), "不关思考，按接入默认"
     assert all(s.timeout == catalog.MODEL_TIMEOUT_S == 420 for _, s in specs)
     assert all(s.max_retries == 0 for _, s in specs), "重试只由起草引擎按失败原因来做，SDK 自己不再重试"
-    assert model.budget == 32768 and model.model_name == "模型甲"
+    assert model.budget == 131072 and model.model_name == "模型甲"
 
 
 @pytest.mark.parametrize("kind,extra", [

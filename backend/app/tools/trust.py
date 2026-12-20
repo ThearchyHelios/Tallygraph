@@ -218,6 +218,7 @@ async def ask_gate(*, tool: BaseTool, args: dict[str, Any], node_title: str, tas
     from app.api.settings import run_defaults
     from app.core.errors import describe_exception
     from app.db.base import SessionLocal
+    from app.providers.budget import MAX_OUTPUT_TOKENS, wrap_budget_fallback
     from app.providers.factory import ModelSpec, get_chat_model
 
     started = time.perf_counter()
@@ -230,11 +231,14 @@ async def ask_gate(*, tool: BaseTool, args: dict[str, Any], node_title: str, tas
     try:
         async with SessionLocal() as session:
             defaults = await run_defaults(session)
-            model, model_id = await get_chat_model(session, ModelSpec(
+            gate_spec = ModelSpec(
                 provider=defaults.get("tool_gate_provider") or None,
                 model=defaults.get("tool_gate_model") or None,
-                temperature=0, max_tokens=400,
-            ))
+                temperature=0,
+                max_tokens=MAX_OUTPUT_TOKENS,
+            )
+            model, model_id = await get_chat_model(session, gate_spec)
+        model = wrap_budget_fallback(model, gate_spec, model_id, fallback=4096, get_model=get_chat_model)
         reply = await asyncio.wait_for(model.ainvoke([
             SystemMessage(content=GATE_SYSTEM),
             HumanMessage(content=gate_prompt(tool=tool, args=args, node_title=node_title, task=task)),

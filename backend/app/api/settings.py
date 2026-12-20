@@ -306,14 +306,21 @@ async def _try_model(provider: Provider, model: str | None, prompt: str) -> dict
     import time
 
     from app.engine.state import message_text
+    from app.providers.budget import MAX_OUTPUT_TOKENS, wrap_budget_fallback
 
     model = model or provider.default_model
     if not model:
         return {"ok": False, "error": "没有可测试的模型",
                 "hint": "请先在「可选模型」中添加一个，或填写默认模型", "detail": ""}
     try:
-        chat = build_chat_model(provider, ModelSpec(model=model, max_tokens=256,
-                                                    timeout=_TEST_TIMEOUT))
+        test_spec = ModelSpec(
+            provider=provider.name,
+            model=model,
+            max_tokens=MAX_OUTPUT_TOKENS,
+            timeout=_TEST_TIMEOUT,
+        )
+        chat = build_chat_model(provider, test_spec)
+        chat = wrap_budget_fallback(chat, test_spec, model, fallback=4096, provider=provider)
     except ProviderNotConfigured as e:
         if e.code == "missing_key":
             return {"ok": False, "error": "尚未填写 API Key",

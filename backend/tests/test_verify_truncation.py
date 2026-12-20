@@ -48,7 +48,7 @@ try:  # openai SDK 3 起换成了 httpx2（和 httpx 同一套接口）：假服
 except ImportError:  # pragma: no cover - 老版本的 langchain_openai
     import httpx
 
-CUT_16K = "核查模型的输出达到上限（16384 token）被截断"
+CUT_16K = f"核查模型的输出达到上限（{judging.MAX_TOKENS} token）被截断"
 #: 节点里（双盲复算、反方审稿）：节点上指定的模型优先于设置，两处都说
 ADVICE = "通常是推理占满了输出额度。请在节点上指定不带推理的模型，或在「设置 → 偏好设置 → 核查」中更换核查模型"
 #: 不在节点里（审批质询）：只看设置
@@ -218,10 +218,10 @@ async def test_thinking_that_eats_the_budget_in_the_loop_is_reported_as_truncati
     assert out.answered is False, "被截断不是模型自己停下来的"
     assert out.usage["output_tokens"] == 16384, "截断那次的额度是真花出去了"
     [log] = truncated_logs(events)
-    assert log["level"] == "warn" and log["max_tokens"] == 16384 and "delivered" not in log
+    assert log["level"] == "warn" and log["max_tokens"] == judging.MAX_TOKENS and "delivered" not in log
     assert log["purpose"] == "verify" and log["message"] == out.error
     [end] = [d for k, d in events if k == EventType.LLM_END]
-    assert end["truncated"] is True and end["max_tokens"] == 16384 and CUT_16K in end["error"]
+    assert end["truncated"] is True and end["max_tokens"] == judging.MAX_TOKENS and CUT_16K in end["error"]
 
 
 @pytest.mark.parametrize("args", [{}, {"sql": "SELECT SUM(amount) AS total FROM orders WHERE is_del"}],
@@ -238,7 +238,7 @@ async def test_a_tool_call_cut_off_halfway_is_not_run(monkeypatch, shop, args):
     assert out.result is None and out.queries == [] and out.error == FAILED
     assert not [k for k, _ in events if k in (EventType.TOOL_START, EventType.TOOL_END, EventType.TOOL_ERROR)]
     [log] = truncated_logs(events)
-    assert log["purpose"] == "verify" and log["max_tokens"] == 16384
+    assert log["purpose"] == "verify" and log["max_tokens"] == judging.MAX_TOKENS
 
 
 async def test_a_cut_after_a_query_is_reported_without_settling(monkeypatch, shop):
@@ -253,7 +253,7 @@ async def test_a_cut_after_a_query_is_reported_without_settling(monkeypatch, sho
     assert out.result is None and out.error == FAILED and out.answered is False
     assert [q["alias"] for q in out.queries] == ["Q1"], "查过的照记"
     [log] = truncated_logs(events)
-    assert log["purpose"] == "verify" and log["max_tokens"] == 16384
+    assert log["purpose"] == "verify" and log["max_tokens"] == judging.MAX_TOKENS
     assert not [n for n in out.notes if "截断" in n], "没有「按截断前查到的结果收尾」这一说"
 
 
@@ -272,7 +272,7 @@ async def test_a_cut_off_settle_is_reported_and_not_retried_as_plain(monkeypatch
     assert model.calls == ["step", "step", "final"], "没有再退回普通调用"
     assert out.result is None and out.error == FAILED
     [log] = truncated_logs(events)
-    assert log["purpose"] == "verify_result" and log["max_tokens"] == 16384
+    assert log["purpose"] == "verify_result" and log["max_tokens"] == judging.MAX_TOKENS
     end = [d for k, d in events if k == EventType.LLM_END][-1]
     assert end["purpose"] == "verify_result" and end["truncated"] is True and CUT_16K in end["error"]
 
@@ -377,7 +377,7 @@ async def test_the_default_budget_leaves_room_for_reasoning(monkeypatch, shop):
     models = Models(monkeypatch, Reasoner([query_step(name)], structured=FOUND))
     out = await run(name)
     assert out.error is None and out.result["value"] == 230
-    assert [s.max_tokens for s in models.specs] == [16384, 16384], "工具循环、收尾都按 16384，不多建模型"
+    assert [s.max_tokens for s in models.specs] == [judging.MAX_TOKENS, judging.MAX_TOKENS], "工具循环、收尾都按 128K，不多建模型"
     assert models.specs[1].thinking == "off"
 
 
@@ -387,7 +387,7 @@ async def test_a_rejected_budget_falls_back_to_4096_for_the_loop_and_the_settle(
     models = Models(monkeypatch, model, rejects_above=4096)
     out = await run(name)
     assert out.error is None and out.result["value"] == 230
-    assert [s.max_tokens for s in models.specs] == [16384, 4096, 16384, 4096]
+    assert [s.max_tokens for s in models.specs] == [judging.MAX_TOKENS, 4096, judging.MAX_TOKENS, 4096]
     assert [s.thinking for s in models.specs][2:] == ["off", "off"], "收尾的小额度模型同样关掉思考"
     assert models.rejecting.calls == 1, "退回过一次之后收尾直接用小的，不再先撞一次"
     assert model.calls == ["step", "step", "final"]
@@ -402,7 +402,7 @@ async def test_a_rejected_budget_is_remembered_for_the_next_runs(monkeypatch, sh
     models = Models(monkeypatch, model, rejects_above=4096)
     first, second = await run(name), await run(name)
     assert first.error is None and second.error is None and second.result["value"] == 230
-    assert models.rejecting.calls == 1, "第二次核查没有再按 16384 撞一次"
+    assert models.rejecting.calls == 1, "第二次核查没有再按大额度撞一次"
 
 
 async def test_a_cut_after_the_fallback_names_the_small_budget(monkeypatch, shop):
@@ -418,24 +418,24 @@ async def test_other_rejections_are_not_retried_with_the_small_budget(monkeypatc
                     rejecting=Rejecting("model 'reasoner-x' does not exist"))
     out = await run(name)
     assert out.result is None and "reasoner-x" in out.error
-    assert [s.max_tokens for s in models.specs] == [16384], "不是额度的问题：不拿小额度再撞一次"
+    assert [s.max_tokens for s in models.specs] == [judging.MAX_TOKENS], "不是额度的问题：不拿小额度再撞一次"
 
 
 async def test_a_self_hosted_max_new_tokens_rejection_falls_back(monkeypatch, shop):
     """text-generation-inference 一类自建服务：输入加额度超过 max_total_tokens 时回 422，说的是 max_new_tokens。"""
     name, _ = shop
     tgi = Rejecting("Input validation error: `inputs` tokens + `max_new_tokens` must be <= 8192. "
-                    "Given: 1200 `inputs` tokens and 16384 `max_new_tokens`", status_code=422)
+                    "Given: 1200 `inputs` tokens and 131072 `max_new_tokens`", status_code=422)
     model = Reasoner([query_step(name)], structured=FOUND)
     models = Models(monkeypatch, model, rejects_above=4096, rejecting=tgi)
     out = await run(name)
     assert out.error is None and out.result["value"] == 230
-    assert [s.max_tokens for s in models.specs] == [16384, 4096, 16384, 4096] and tgi.calls == 1
+    assert [s.max_tokens for s in models.specs] == [judging.MAX_TOKENS, 4096, judging.MAX_TOKENS, 4096] and tgi.calls == 1
 
 
 async def test_the_verify_spec_asks_for_the_larger_budget():
-    """核查模型的配置（api/settings.py 的 verify_model_spec 沿用证据裁判的额度）：16384，思考照旧关掉。"""
-    assert judging.MAX_TOKENS == 16384 and judging.FALLBACK_MAX_TOKENS == 4096
+    """核查模型的配置（api/settings.py 的 verify_model_spec 沿用证据裁判的额度）：128K，思考照旧关掉。"""
+    assert judging.MAX_TOKENS == 131072 and judging.FALLBACK_MAX_TOKENS == 4096
 
 
 # --------------------------------------------------------------------------
@@ -539,7 +539,7 @@ async def test_a_real_client_cut_off_in_the_loop(monkeypatch, shop):
     fake = gateway(monkeypatch, [THINKING_ONLY])
     out = await run(name)
     assert out.error == FAILED_SETTINGS
-    assert len(fake.bodies) == 1 and fake.bodies[0]["max_completion_tokens"] == 16384
+    assert len(fake.bodies) == 1 and fake.bodies[0]["max_completion_tokens"] == judging.MAX_TOKENS
     assert "tools" in fake.bodies[0], "工具循环那次带着只读的查询工具"
 
 
@@ -574,7 +574,7 @@ async def test_a_real_client_rejecting_the_budget_falls_back_to_4096(monkeypatch
     out = await run(name)
     assert out.error is None and out.result["value"] == 230
     budgets = [b.get("max_completion_tokens") for b in fake.bodies]
-    assert budgets == [16384, 4096, 4096, 4096], "第一次被拒后退回 4096，之后工具循环和收尾都用小的，不再先撞一次"
+    assert budgets == [judging.MAX_TOKENS, 4096, 4096, 4096], "第一次被拒后退回 4096，之后工具循环和收尾都用小的，不再先撞一次"
 
 
 # --------------------------------------------------------------------------
@@ -603,8 +603,8 @@ class Messages:
 
 
 def messages_api(monkeypatch, replies: list, *, model: str = CLAUDE, bearer: bool = False,
-                 module=verify_agent) -> Messages:
-    """接上一个 Anthropic 接入（bearer 为真时按 Authorization: Bearer 鉴权，factory 会换上没设超时的 SDK 客户端）。"""
+                 unset_client_timeout: bool = False, module=verify_agent) -> Messages:
+    """接上一个 Anthropic 接入（bearer 为真时按 Authorization: Bearer 鉴权）。"""
     fake = Messages(replies)
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", fake.handle)
     provider = Provider(name=f"an-{uuid.uuid4().hex[:8]}", kind="anthropic", base_url="http://an.example.test",
@@ -613,7 +613,17 @@ def messages_api(monkeypatch, replies: list, *, model: str = CLAUDE, bearer: boo
 
     async def build(session, spec):
         # 按这个接入的模型建：调用方的 spec 写的是别的模型名（mock-fast），SDK 在本地拦不拦要看真正发出去的 id
-        return build_chat_model(provider, spec.model_copy(update={"model": model})), model
+        chat = build_chat_model(provider, spec.model_copy(update={"model": model}))
+        if unset_client_timeout:
+            import anthropic
+
+            chat._async_client = anthropic.AsyncAnthropic(
+                base_url=provider.base_url,
+                api_key=None,
+                auth_token="test-only-key",
+                max_retries=chat.max_retries,
+            )
+        return chat, model
 
     monkeypatch.setattr(module, "get_chat_model", build)
     return fake
@@ -641,7 +651,7 @@ async def test_a_real_anthropic_cut_in_the_middle_of_a_tool_call(monkeypatch, sh
     events, emit = collector()
     out = await run(name, emit=emit, node_id="dc", max_queries=2)
     assert out.error == FAILED and out.queries == [] and out.limit is None
-    assert len(fake.bodies) == 1 and fake.bodies[0]["max_tokens"] == 16384
+    assert len(fake.bodies) == 1 and fake.bodies[0]["max_tokens"] == judging.MAX_TOKENS
     assert not [k for k, _ in events if k in (EventType.TOOL_START, EventType.TOOL_ERROR)]
     [log] = truncated_logs(events)
     assert log["purpose"] == "verify"
@@ -659,7 +669,7 @@ async def test_a_real_anthropic_settle_cut_inside_the_forced_tool_call(monkeypat
     assert out.error == FAILED and out.result is None and len(out.queries) == 1
     assert len(fake.bodies) == 3 and fake.bodies[2]["tool_choice"]["type"] == "tool", "没有再退回普通调用"
     [log] = truncated_logs(events)
-    assert log["purpose"] == "verify_result" and log["max_tokens"] == 16384
+    assert log["purpose"] == "verify_result" and log["max_tokens"] == judging.MAX_TOKENS
     if schema is CHALLENGE_SCHEMA:
         cand = judging.Candidate(unit="u1", priority=1, order=0, text="华南每周的销售额都高于华东", section="",
                                  aliases=("Q1",))
@@ -674,7 +684,8 @@ async def test_an_anthropic_client_refusing_the_budget_locally_falls_back(monkey
     到时改期望。"""
     name, _ = shop
     fake = messages_api(monkeypatch, [(query_use(name), "tool_use", 50), DONE,
-                                      (forced(FOUND), "tool_use", 60)], model="claude-opus-4-1@20250805", bearer=True)
+                                      (forced(FOUND), "tool_use", 60)], model="claude-opus-4-1@20250805",
+                        bearer=True, unset_client_timeout=True)
     out = await run(name)
     assert out.error is None and out.result["value"] == 230
-    assert [b["max_tokens"] for b in fake.bodies] == [4096, 4096, 4096], "16384 的请求一个都没发出去"
+    assert [b["max_tokens"] for b in fake.bodies] == [4096, 4096, 4096], "大额度的请求一个都没发出去"

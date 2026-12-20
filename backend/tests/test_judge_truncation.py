@@ -44,7 +44,7 @@ try:  # openai SDK 3 起换成了 httpx2（和 httpx 同一套接口）：假服
 except ImportError:  # pragma: no cover - 老版本的 langchain_openai
     import httpx
 
-CUT_16K = "裁判模型的输出达到上限（16384 token）被截断"
+CUT_16K = f"裁判模型的输出达到上限（{MAX_TOKENS} token）被截断"
 ADVICE = "通常是推理占满了输出额度，可换用不带推理的裁判模型"
 
 
@@ -188,9 +188,9 @@ async def test_a_cut_off_structured_reply_is_unjudged_as_truncation_without_a_pl
     assert outcome["gaps"] == [f"有 4 句结论未裁判：{CUT_16K}，{ADVICE}"]
     [end] = [d for k, d in events if k == EventType.LLM_END]
     assert end["purpose"] == "judge" and end["error"] == CUT_16K and end["truncated"] is True
-    assert end["max_tokens"] == 16384 and end["output_tokens"] == 16384
+    assert end["max_tokens"] == MAX_TOKENS and end["output_tokens"] == 16384
     [log] = logs(events, "judge_truncated")
-    assert log["level"] == "warn" and log["max_tokens"] == 16384 and log["unjudged"] == 4
+    assert log["level"] == "warn" and log["max_tokens"] == MAX_TOKENS and log["unjudged"] == 4
     assert log["message"] == f"结论句裁判未完成：有 4 句结论未裁判：{CUT_16K}，{ADVICE}"
     assert logs(events, "judge_failed") == [], "不混进 judge_failed：那一行的下一步是检查接入、重新运行"
 
@@ -315,7 +315,7 @@ async def test_the_judge_asks_for_the_larger_budget(monkeypatch, stored):
     models = Models(monkeypatch, Reasoner())
     outcome, _ = await judged(stored)
     assert outcome["counts"]["supported"] == 4
-    assert [s.max_tokens for s in models.specs] == [MAX_TOKENS] == [16384], "平常只建一个模型"
+    assert [s.max_tokens for s in models.specs] == [MAX_TOKENS] == [131072], "平常只建一个模型"
     assert "truncated" in REASONS and FALLBACK_MAX_TOKENS == 4096
 
 
@@ -325,7 +325,7 @@ async def test_a_rejected_budget_falls_back_to_4096_once_for_all_batches(monkeyp
     raw = "".join(f"第 {i} 个区域的销售额增长来自新客。[[see:m:gmv]]" for i in range(BATCH_SIZE * 2 + 3))
     outcome, _ = await judged(stored, raw)
     assert outcome["counts"]["supported"] == BATCH_SIZE * 2 + 3 and outcome["gaps"] == []
-    assert [s.max_tokens for s in models.specs] == [16384, 4096]
+    assert [s.max_tokens for s in models.specs] == [MAX_TOKENS, 4096]
     assert models.rejecting.calls == 1, "第一批退回过，后面几批直接用小的"
     assert [kind for kind, _ in model.calls] == ["structured"] * 3
 
@@ -337,16 +337,16 @@ async def test_a_rejected_budget_is_remembered_for_the_next_reports(monkeypatch,
     first, _ = await judged(stored)
     second, _ = await judged(stored)
     assert first["counts"]["supported"] == 4 and second["counts"]["supported"] == 4
-    assert models.rejecting.calls == 1, "第二份报告没有再按 16384 撞一次"
+    assert models.rejecting.calls == 1, "第二份报告没有再按大额度撞一次"
 
 
 async def test_a_self_hosted_max_new_tokens_rejection_falls_back(monkeypatch, stored):
     tgi = Rejecting("Input validation error: `inputs` tokens + `max_new_tokens` must be <= 8192. "
-                    "Given: 3000 `inputs` tokens and 16384 `max_new_tokens`", status_code=422)
+                    "Given: 3000 `inputs` tokens and 131072 `max_new_tokens`", status_code=422)
     models = Models(monkeypatch, Reasoner(), rejects_above=4096, rejecting=tgi)
     outcome, _ = await judged(stored)
     assert outcome["counts"]["supported"] == 4 and outcome["gaps"] == []
-    assert [s.max_tokens for s in models.specs] == [16384, 4096] and tgi.calls == 1
+    assert [s.max_tokens for s in models.specs] == [MAX_TOKENS, 4096] and tgi.calls == 1
 
 
 async def test_a_truncation_after_the_fallback_names_the_small_budget(monkeypatch, stored):
@@ -406,7 +406,7 @@ async def test_a_real_client_cut_off_in_the_json_schema_call(monkeypatch, stored
     assert outcome["unjudged"] == {"truncated": 4}
     assert outcome["gaps"] == [f"有 4 句结论未裁判：{CUT_16K}，{ADVICE}"]
     assert len(fake.bodies) == 1 and "response_format" in fake.bodies[0]
-    assert fake.bodies[0]["max_completion_tokens"] == 16384
+    assert fake.bodies[0]["max_completion_tokens"] == MAX_TOKENS
     assert outcome["usage"]["output_tokens"] == 16384, "异常里带着的那次用量照记"
 
 
@@ -418,7 +418,7 @@ async def test_a_real_client_rejecting_the_budget_falls_back_to_4096(monkeypatch
     fake = gateway(monkeypatch, answer, cap=8192)
     outcome, _ = await judged(stored)
     assert outcome["counts"]["supported"] == 4 and outcome["gaps"] == []
-    assert [b.get("max_completion_tokens") for b in fake.bodies] == [16384, 4096]
+    assert [b.get("max_completion_tokens") for b in fake.bodies] == [MAX_TOKENS, 4096]
 
 
 async def test_a_real_anthropic_cut_with_a_half_written_list(monkeypatch, stored):
@@ -432,6 +432,6 @@ async def test_a_real_anthropic_cut_with_a_half_written_list(monkeypatch, stored
     fake = messages_api(monkeypatch, [(half, "max_tokens", 16384)], model=PRICED, module=judge_mod)
     outcome, events = await judged(stored)
     assert outcome["unjudged"] == {"truncated": 4} and outcome["counts"]["supported"] == 0
-    assert len(fake.bodies) == 1 and fake.bodies[0]["max_tokens"] == 16384, "没有再退回纯文本"
+    assert len(fake.bodies) == 1 and fake.bodies[0]["max_tokens"] == MAX_TOKENS, "没有再退回纯文本"
     [end] = [d for k, d in events if k == EventType.LLM_END]
     assert end["truncated"] is True and end["error"] == CUT_16K

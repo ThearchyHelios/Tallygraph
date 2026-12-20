@@ -153,7 +153,16 @@ const MODEL_FIELDS: FieldDef[] = [
     key: 'temperature', label: '温度', type: 'number', min: 0, max: 2, step: 0.1, advanced: true,
     help: 'Claude 4.6 之后的模型不支持此项，填写后将被自动忽略',
   },
-  { key: 'max_tokens', label: '最大输出 token', type: 'number', min: 1, advanced: true },
+  {
+    key: 'max_tokens',
+    label: '最大输出 token',
+    type: 'number',
+    min: 1,
+    max: 131072,
+    placeholder: '131072（默认 128K）',
+    advanced: true,
+    help: '留空默认按 128K（131072）请求，若所选模型接入上限更小会自动回退',
+  },
 ]
 
 /**

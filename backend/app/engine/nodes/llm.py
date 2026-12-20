@@ -41,6 +41,7 @@ from app.engine.toolcalls import (
     run_bounded,
 )
 from app.providers import catalog
+from app.providers.budget import DEFAULT_FALLBACK_MAX_TOKENS, MAX_OUTPUT_TOKENS, wrap_budget_fallback
 from app.providers.factory import (
     ModelSpec,
     ProviderNotConfigured,
@@ -93,7 +94,7 @@ def _model_spec(ctx: NodeContext) -> ModelSpec:
         provider=ctx.cfg("provider"),
         model=ctx.cfg("model"),
         temperature=ctx.cfg("temperature"),
-        max_tokens=ctx.cfg("max_tokens"),
+        max_tokens=ctx.cfg("max_tokens") or MAX_OUTPUT_TOKENS,
         thinking=ctx.cfg("thinking"),
         effort=ctx.cfg("effort"),
     )
@@ -313,6 +314,7 @@ async def run_llm(state: GraphState, ctx: NodeContext) -> dict[str, Any]:
             model, model_id = await get_chat_model(session, spec)
         except ProviderNotConfigured as e:
             raise NodeError(ctx.node.id, not_configured(e)) from e
+    model = wrap_budget_fallback(model, spec, model_id, fallback=DEFAULT_FALLBACK_MAX_TOKENS, get_model=get_chat_model)
 
     messages = await _build_messages(state, ctx)
     schema = ctx.cfg("output_schema")
@@ -511,6 +513,9 @@ async def run_agent(state: GraphState, ctx: NodeContext) -> dict[str, Any]:
             base_model, model_id = await get_chat_model(session, model_spec)
         except ProviderNotConfigured as e:
             raise NodeError(ctx.node.id, not_configured(e)) from e
+    base_model = wrap_budget_fallback(
+        base_model, model_spec, model_id, fallback=DEFAULT_FALLBACK_MAX_TOKENS, get_model=get_chat_model
+    )
 
     # 绑了分析工具、本体工具、口径查询或显式开启调查策略时建分析容器：本节点查过的结果、做过的分析与健康核查都放在这里
     bound_names = ctx.cfg("tools", []) or []
@@ -1283,14 +1288,13 @@ def cited_schema(schema: dict[str, Any]) -> dict[str, Any]:
     return {"title": "cited_fields", **rewrite(schema)}
 
 
-#: cite_fields 结构化抽取的输出额度。thinking: off 只对 Anthropic 有用：经 OpenAI 兼容接口接入的推理模型
-#: （DeepSeek 系等）关不掉思考，推理也算在这个额度里。以前是 4096：2026-10 一次运行 4 个 Agent 的抽取全部在
-#: 推理阶段就用完了额度（completion_tokens=4096），一个字段都没写出来。节点配了更大的「最大输出 token」就用节点的
-EXTRACT_MAX_TOKENS = 16384
-#: 被截断时额度翻倍重试一次，最多到这里
-EXTRACT_RETRY_CAP = 32768
-#: 服务方嫌额度太大、拒收时依次退到这几档（DeepSeek chat 系只收 8K）。拒收发生在请求刚发出时，不产生用量
-_EXTRACT_FALLBACKS = (8192, 4096)
+#: cite_fields 结构化抽取的输出额度（默认 64K，截断时可翻倍重试至 128K）。
+#: 经 OpenAI 兼容接口接入的推理模型思考也算在这个额度里；节点配了更大的「最大输出 token」就用节点的
+EXTRACT_MAX_TOKENS = 65536
+#: 被截断时额度翻倍重试一次，最多到这里（128K）
+EXTRACT_RETRY_CAP = MAX_OUTPUT_TOKENS
+#: 服务方嫌额度太大、拒收时依次退到这几档。拒收发生在请求刚发出时，不产生用量
+_EXTRACT_FALLBACKS = (32768, 16384, 8192, 4096)
 #: 服务方嫌额度太大时报错里会出现的字样（和 api/copilot.py 改图时退回小额度是同一个判断）
 _BUDGET_WORDS = ("max_tokens", "max_completion_tokens", "max_output_tokens", "maximum context length")
 #: 截断类报错的原话：openai 的 LengthFinishReasonError（结构化输出解析时 finish_reason=length）

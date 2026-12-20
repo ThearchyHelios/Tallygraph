@@ -15,6 +15,7 @@ from app.engine.expressions import (
     render_deep,
 )
 from app.engine.state import GraphState, message_text, template_context
+from app.providers.budget import MAX_OUTPUT_TOKENS, wrap_budget_fallback
 from app.providers.factory import ModelSpec, get_chat_model
 
 # 分支和循环的"决定"写在 nodes[node_id] 里，编译器的路由函数再读出来。
@@ -77,15 +78,14 @@ async def _classify_with_llm(
         "只返回 JSON：{\"key\": <类别key>, \"reason\": <一句话理由>}"
     )
 
+    branch_spec = ModelSpec(
+        provider=ctx.cfg("provider"),
+        model=ctx.cfg("model"),
+        max_tokens=int(ctx.cfg("max_tokens") or MAX_OUTPUT_TOKENS),
+    )
     async with SessionLocal() as session:
-        model, _ = await get_chat_model(
-            session,
-            ModelSpec(
-                provider=ctx.cfg("provider"),
-                model=ctx.cfg("model"),
-                max_tokens=512,
-            ),
-        )
+        model, model_id = await get_chat_model(session, branch_spec)
+    model = wrap_budget_fallback(model, branch_spec, model_id, fallback=4096, get_model=get_chat_model)
 
     schema = {
         "title": "classify",  # langchain 靠 title 识别 JSON Schema dict

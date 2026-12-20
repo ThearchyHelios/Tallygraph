@@ -317,6 +317,7 @@ async def _invoke_vision_model_async(data: bytes, mime: str) -> str | None:
 
     from app.db.base import SessionLocal
     from app.engine.state import message_text
+    from app.providers.budget import MAX_OUTPUT_TOKENS, wrap_budget_fallback
     from app.providers.factory import ModelSpec, get_chat_model
 
     b64 = base64.b64encode(data).decode("ascii")
@@ -327,8 +328,10 @@ async def _invoke_vision_model_async(data: bytes, mime: str) -> str | None:
         ]
     )
     try:
+        spec = ModelSpec(max_tokens=MAX_OUTPUT_TOKENS)
         async with SessionLocal() as session:
-            model, _ = await get_chat_model(session, ModelSpec(max_tokens=1500))
+            model, model_id = await get_chat_model(session, spec)
+        model = wrap_budget_fallback(model, spec, model_id, fallback=4096, get_model=get_chat_model)
         reply = await model.ainvoke([msg])
         out = message_text(reply).strip()
         return out or None
