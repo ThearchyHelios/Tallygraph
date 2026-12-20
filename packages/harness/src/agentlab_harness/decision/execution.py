@@ -159,11 +159,12 @@ async def _bridge_approval_task(
             run_row = await db.get(Run, decision.run_id)
             if run_row is None:
                 return None
+            short_summary = str(option.summary or decision.decision_domain or decision.decision_id).strip()[:52]
             task = Task(
                 run_id=decision.run_id,
                 node_id="decision_gate6",
                 kind="approve",
-                title=f"{title_prefix}：{decision.decision_domain or decision.decision_id} -> {option.option_id}",
+                title=f"{title_prefix}：{short_summary}（{option.option_id}）",
                 policy=eff_policy,
                 status="pending",
                 correlation_key=f"decision:{decision.decision_id}:{option.option_id}",
@@ -922,6 +923,20 @@ async def execute_decision_stage6(
 
     contention.release(decision.decision_id, final_status="committed")
     final_state = "auto_executed_l3" if (autonomy == "L3" and not guardrail_violations and not exec_req.approved) else "approved_and_executed"
+    has_live_connector = any(r.get("connector_mode") == "live_capability" for r in receipts)
+    all_ledger_only = bool(receipts) and all(r.get("connector_mode") == "ledger_only" for r in receipts)
+    if final_state == "auto_executed_l3":
+        final_msg = f"L3 护栏内自动执行完成（共 {len(receipts)} 步动作回执）"
+    elif not receipts:
+        final_msg = "已完成人工签批并归档决策台账（该方案无外部系统写回动作，请按方案线下推进执行）"
+    elif exec_req.environment == "simulated":
+        final_msg = f"已在演练环境完成审批模拟（共 {len(receipts)} 步模拟回执，未触发外部系统写回）"
+    elif all_ledger_only:
+        final_msg = f"已完成内部签批留痕（{len(receipts)} 步动作尚未对接外部系统写回接口，请按方案线下执行）"
+    elif has_live_connector:
+        final_msg = f"已获批准并完成外部系统写回落账（共 {len(receipts)} 步回执，环境：{exec_req.environment}）"
+    else:
+        final_msg = f"已获批准并完成审批台账落账（共 {len(receipts)} 步回执，环境：{exec_req.environment}）"
     return DecisionExecutionResult(
         decision_id=decision.decision_id,
         option_id=option.option_id,
@@ -936,9 +951,5 @@ async def execute_decision_stage6(
         contention_warnings=contention_warnings,
         guardrail_violations=guardrail_violations,
         idempotency_key=exec_req.idempotency_key or (receipts[0]["idempotency_key"] if receipts else None),
-        message=(
-            f"L3 护栏内自动执行完成（{len(receipts)} 步 ActionRecord 落账）"
-            if final_state == "auto_executed_l3"
-            else f"已获批准并完成安全写回落账（{len(receipts)} 步 ActionRecord，环境：{exec_req.environment}）"
-        ),
+        message=final_msg,
     )

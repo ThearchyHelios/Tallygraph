@@ -971,6 +971,7 @@ export const useChat = create<ChatState>((set, get) => ({
     useConversations.getState().touch(conversationId, question)
     void launchTurn(flowOf(conversationId, id), {
       conversation_id: conversationId, question, depth,
+      auto_route: depth === 'fast',
       ...(scope.length ? { datasource_ids: scope.map((d) => d.id) } : {}),
     })
     return true

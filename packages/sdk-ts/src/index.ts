@@ -977,12 +977,18 @@ export function createHarnessClient(options: HarnessClientOptions = {}) {
         entity_keys?: string[]
         turn_id?: string
         mc_trials?: number
+        use_llm?: boolean
       }) =>
         requestJson<Record<string, unknown>>('/api/harness/decisions/draft', {
           method: 'POST',
           body: JSON.stringify(body),
         }),
-      groundingCatalog: () => requestJson<Record<string, unknown>>('/api/harness/decisions/grounding-catalog'),
+      groundingCatalog: (turnId?: string) =>
+        requestJson<Record<string, unknown>>(
+          turnId
+            ? `/api/harness/decisions/grounding-catalog?turn_id=${encodeURIComponent(turnId)}`
+            : '/api/harness/decisions/grounding-catalog',
+        ),
       groundFacts: (body: { context_refs?: string[]; fact_bindings?: Record<string, string> }) =>
         requestJson<FactGroundingResult>('/api/harness/decisions/ground-facts', {
           method: 'POST',

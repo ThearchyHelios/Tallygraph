@@ -291,35 +291,62 @@ def _universal_solve(facts: dict[str, Any], policy: dict[str, Any], assumptions:
             )
         )
 
-    assumptions_list: list[AssumptionItem] = [
-        AssumptionItem(
-            key="demand_shock",
-            label="需求/收入环境扰动系数",
-            value=float(assumptions.get("demand_shock", 0.0)),
-            editable=True,
-            range=[-0.4, 0.4],
-            causal_grade="explicit_assumption",
-            note="用于评估市场需求、转化或增长偏离预期时的抗冲击能力",
-        ),
-        AssumptionItem(
-            key="cost_shock",
-            label="成本/投入超支扰动系数",
-            value=float(assumptions.get("cost_shock", 0.0)),
-            editable=True,
-            range=[-0.2, 0.5],
-            causal_grade="explicit_assumption",
-            note="衡量执行成本、获客单价或资源费率超支的影响",
-        ),
-        AssumptionItem(
-            key="risk_shock",
-            label="流失/违约风险扰动系数",
-            value=float(assumptions.get("risk_shock", 0.0)),
-            editable=True,
-            range=[-0.3, 0.8],
-            causal_grade="explicit_assumption",
-            note="衡量客户流失、SLA 违约或项目延期等负面风险抬升的影响",
-        ),
-    ]
+    assumptions_list: list[AssumptionItem] = []
+    custom_assumptions = facts.get("assumptions_spec")
+    if isinstance(custom_assumptions, list) and custom_assumptions:
+        for item in custom_assumptions[:8]:
+            if not isinstance(item, Mapping) or not item.get("key"):
+                continue
+            akey = str(item["key"]).strip()
+            aval = float(assumptions.get(akey, item.get("value", 0.0)))
+            raw_range = item.get("range")
+            rng = (
+                [float(raw_range[0]), float(raw_range[1])]
+                if isinstance(raw_range, (list, tuple)) and len(raw_range) == 2
+                else [round(aval - max(0.2, abs(aval) * 0.5), 4), round(aval + max(0.2, abs(aval) * 0.5), 4)]
+            )
+            assumptions_list.append(
+                AssumptionItem(
+                    key=akey,
+                    label=str(item.get("label") or akey),
+                    value=aval,
+                    unit=str(item.get("unit") or ""),
+                    editable=bool(item.get("editable", True)),
+                    range=rng,
+                    causal_grade="explicit_assumption",
+                    note=str(item.get("note") or ""),
+                )
+            )
+    if not assumptions_list:
+        assumptions_list = [
+            AssumptionItem(
+                key="demand_shock",
+                label="需求/客流环境扰动系数",
+                value=float(assumptions.get("demand_shock", 0.0)),
+                editable=True,
+                range=[-0.4, 0.4],
+                causal_grade="explicit_assumption",
+                note="用于评估实际需求、客流或转化偏离预期时的抗冲击能力",
+            ),
+            AssumptionItem(
+                key="cost_shock",
+                label="成本/投入超支扰动系数",
+                value=float(assumptions.get("cost_shock", 0.0)),
+                editable=True,
+                range=[-0.2, 0.5],
+                causal_grade="explicit_assumption",
+                note="衡量执行成本、活动预算或资源费率超支的影响",
+            ),
+            AssumptionItem(
+                key="risk_shock",
+                label="波动/风险放大扰动系数",
+                value=float(assumptions.get("risk_shock", 0.0)),
+                editable=True,
+                range=[-0.3, 0.8],
+                causal_grade="explicit_assumption",
+                note="衡量客群流失、履约违约或天气/外部波动抬升的影响",
+            ),
+        ]
     # 若自定义情景带入了额外数值假设，也自动暴露为可调滑块
     known_keys = {a.key for a in assumptions_list}
     for ak, av in assumptions.items():
@@ -336,6 +363,32 @@ def _universal_solve(facts: dict[str, Any], policy: dict[str, Any], assumptions:
                 )
             )
 
+    custom_ui_schema: dict[str, Any] | None = None
+    raw_ui_metrics = facts.get("ui_metrics_spec")
+    if isinstance(raw_ui_metrics, list) and raw_ui_metrics:
+        cleaned_metrics: list[dict[str, Any]] = []
+        for item in raw_ui_metrics[:6]:
+            if not isinstance(item, Mapping) or not item.get("key"):
+                continue
+            cleaned_metrics.append(
+                {
+                    "key": str(item["key"]).strip(),
+                    "label": str(item.get("label") or item["key"]).strip(),
+                    "format": str(item.get("format") or "number").strip(),
+                    **({"unit": str(item["unit"]).strip()} if str(item.get("unit") or "").strip() else {}),
+                    **({"direction": str(item["direction"]).strip()} if item.get("direction") in ("maximize", "minimize") else {}),
+                }
+            )
+        if cleaned_metrics:
+            custom_ui_schema = {"primary_metrics": cleaned_metrics}
+
+    g_status = str(facts.get("_grounding_status") or "").strip()
+    if g_status:
+        custom_ui_schema = {**(custom_ui_schema or {}), "grounding_status": g_status}
+    unverified_keys = facts.get("_unverified_fact_keys")
+    if isinstance(unverified_keys, list) and unverified_keys:
+        custom_ui_schema = {**(custom_ui_schema or {}), "unverified_fact_keys": [str(x) for x in unverified_keys]}
+
     formula_summary = "; ".join(
         f"{k}={v}" for k, v in list(_universal_formulas_for(opt_specs[0], facts).items())[:4]
     )
@@ -348,12 +401,20 @@ def _universal_solve(facts: dict[str, Any], policy: dict[str, Any], assumptions:
             causal_grade="deterministic_formula",
         )
     ]
-    return {
+    out_payload: dict[str, Any] = {
         "options": options,
         "assumptions": assumptions_list,
         "evidence_refs": evidence_refs,
-        "rollback_or_followup": "执行后请持续追踪核心目标指标的真实偏差（Decision Drift），并在必要时通过补偿动作或策略回放校准假设分布。",
+        "rollback_or_followup": str(
+            facts.get("rollback_or_followup")
+            or "执行后请持续追踪核心目标指标的真实偏差（Decision Drift），并在必要时通过补偿动作或策略回放校准假设分布。"
+        ),
     }
+    if custom_ui_schema:
+        out_payload["ui_schema"] = custom_ui_schema
+    if str(facts.get("approver_role") or "").strip():
+        out_payload["required_approver_role"] = str(facts["approver_role"]).strip()
+    return out_payload
 
 
 def build_universal_scenario_method() -> DecisionMethodSpec:

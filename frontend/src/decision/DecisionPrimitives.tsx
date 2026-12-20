@@ -116,13 +116,20 @@ export const EXECUTION_STATE_META: Record<
   execution_unknown: { label: '执行结果待核实', color: 'var(--st-waiting)', bg: 'var(--st-waiting-soft)' },
 }
 
-export function formatDecisionMetric(value: number | undefined | null, fmt?: string): string {
+export function formatDecisionMetric(value: number | undefined | null, fmt?: string, unit?: string): string {
   if (value == null || Number.isNaN(Number(value))) return '—'
   const n = Number(value)
   if (fmt === 'percent') return `${(n * 100).toFixed(1)}%`
   if (fmt === 'currency_cny') return `¥${n.toLocaleString('zh-CN', { maximumFractionDigits: 0 })}`
   if (fmt === 'days') return `${n.toFixed(1).replace(/\.0$/, '')} 天`
-  return Number.isInteger(n) ? n.toLocaleString('zh-CN') : n.toFixed(3).replace(/\.?0+$/, '')
+  const formatted = Math.abs(n) >= 100
+    ? n.toLocaleString('zh-CN', { maximumFractionDigits: 1 })
+    : Number.isInteger(n)
+      ? n.toLocaleString('zh-CN')
+      : n.toFixed(3).replace(/\.?0+$/, '')
+  const cleanUnit = (unit ?? '').trim()
+  if (cleanUnit && cleanUnit !== '比例') return `${formatted} ${cleanUnit}`
+  return formatted
 }
 
 export function formatAssumptionValue(value: unknown): string {
@@ -148,11 +155,11 @@ export function formatAssumptionValue(value: unknown): string {
   return String(value)
 }
 
-export function formatMetricDelta(value: number | undefined | null, fmt?: string): string {
+export function formatMetricDelta(value: number | undefined | null, fmt?: string, unit?: string): string {
   if (value == null || Number.isNaN(Number(value)) || Math.abs(Number(value)) < 1e-9) return '0'
   const n = Number(value)
   const sign = n > 0 ? '+' : ''
-  return `${sign}${formatDecisionMetric(n, fmt)}`
+  return `${sign}${formatDecisionMetric(n, fmt, unit)}`
 }
 
 export const METRIC_LABEL_FALLBACKS: Record<string, { label: string; format?: string }> = {
@@ -476,20 +483,20 @@ export function OptionComparisonMatrix({
                   const pRange = pctMap[opt.option_id]?.[m.key]
                   return (
                     <td key={m.key} className="tnum px-2.5 py-2.5 text-right align-top whitespace-nowrap">
-                      <div className="font-medium text-fg">{formatDecisionMetric(val, m.format)}</div>
+                      <div className="font-medium text-fg">{formatDecisionMetric(val, m.format, m.unit)}</div>
                       {whatIfChanged && (
                         <div className="text-2xs font-medium text-[var(--accent)]">
-                          原 {formatDecisionMetric(prevVal, m.format)}
+                          原 {formatDecisionMetric(prevVal, m.format, m.unit)}
                         </div>
                       )}
                       {!whatIfChanged && !opt.is_baseline && delta != null && Math.abs(delta) > 1e-9 && (
                         <div className="text-2xs text-faint">
-                          对比基线 {formatMetricDelta(delta, m.format)}
+                          对比基线 {formatMetricDelta(delta, m.format, m.unit)}
                         </div>
                       )}
                       {!compact && pRange && pRange.p10 != null && pRange.p90 != null && (
                         <div className="text-2xs text-faint" title="压力测试 P10 至 P90 置信区间">
-                          区间 {formatDecisionMetric(pRange.p10, m.format)}～{formatDecisionMetric(pRange.p90, m.format)}
+                          区间 {formatDecisionMetric(pRange.p10, m.format, m.unit)}～{formatDecisionMetric(pRange.p90, m.format, m.unit)}
                         </div>
                       )}
                     </td>
@@ -866,7 +873,20 @@ export function WhatIfControls({
       ),
     [output.assumptions],
   )
-  const policyFields = useMemo(() => (method?.policy_schema ?? []).slice(0, 2), [method])
+  const policyFields = useMemo(() => {
+    const activeMetricKeys = new Set<string>()
+    for (const o of output.options ?? []) {
+      for (const k of Object.keys(o.projected_metrics ?? {})) activeMetricKeys.add(k)
+    }
+    return (method?.policy_schema ?? [])
+      .filter((pf) => {
+        if ((pf.key === 'min_margin_rate' || pf.key === 'min_margin') && !activeMetricKeys.has('margin_rate') && !activeMetricKeys.has('gross_margin_rate')) {
+          return false
+        }
+        return true
+      })
+      .slice(0, 2)
+  }, [method, output.options])
   const [draftValues, setDraftValues] = useState<Record<string, number>>({})
   const [policyDrafts, setPolicyDrafts] = useState<Record<string, string>>({})
 
@@ -934,12 +954,17 @@ export function WhatIfControls({
           const [min, max] = a.range as [number, number]
           const step = max - min <= 1 ? 0.01 : max - min <= 10 ? 0.1 : 1
           const val = currentVal(a.key, Number(a.value))
+          const asPercent = a.key.includes('shock') || a.key.endsWith('_pct') || a.key.endsWith('_rate') || (min >= -1 && max <= 1 && max - min <= 1.5)
+          const fmtSliderVal = (v: number) =>
+            asPercent
+              ? `${v > 0 ? '+' : ''}${Math.round(v * 100)}%`
+              : Number(v).toFixed(step < 0.1 ? 2 : step < 1 ? 1 : 0)
           return (
             <label key={a.key} className="block space-y-1 rounded border bg-bg p-2 text-2xs">
               <div className="flex items-center justify-between gap-1">
                 <span className="font-medium text-fg">{a.label || a.key}</span>
                 <span className="mono tnum font-semibold text-[var(--accent)]">
-                  {Number(val).toFixed(step < 0.1 ? 2 : step < 1 ? 1 : 0)}
+                  {fmtSliderVal(val)}
                 </span>
               </div>
               <input
@@ -953,8 +978,8 @@ export function WhatIfControls({
                 onChange={(e) => setDraftValues((prev) => ({ ...prev, [a.key]: Number(e.target.value) }))}
               />
               <div className="tnum flex justify-between text-faint">
-                <span>{min}</span>
-                <span>{max}</span>
+                <span>{fmtSliderVal(min)}</span>
+                <span>{fmtSliderVal(max)}</span>
               </div>
             </label>
           )
@@ -1080,29 +1105,34 @@ export function GovernanceActionBar({
           </div>
           <p className="text-2xs text-dim">{autoMeta.hint}</p>
         </div>
-        <div className="flex flex-wrap items-center gap-2 text-2xs">
-          <label className="inline-flex items-center gap-1 text-dim">
-            <span className="shrink-0">执行环境：</span>
-            <select
-              className="field w-auto shrink-0 py-1 text-2xs"
-              value={environment}
-              onChange={(e) => setEnvironment(e.target.value as 'simulated' | 'test' | 'prod')}
-            >
-              <option value="simulated">演练环境（不触发外部写回）</option>
-              <option value="test">测试环境</option>
-              <option value="prod">生产环境</option>
-            </select>
-          </label>
-          <label className="inline-flex items-center gap-1 text-dim">
-            <input
-              type="checkbox"
-              className="accent-[var(--accent)]"
-              checked={shadow}
-              onChange={(e) => setShadow(e.target.checked)}
-            />
-            <span>影子模式留痕</span>
-          </label>
-        </div>
+        <details className="rounded border bg-bg px-2 py-1 text-2xs">
+          <summary className="cursor-pointer select-none text-dim">
+            执行设置：{shadow ? '影子演练留痕' : environment === 'prod' ? '生产写回' : environment === 'test' ? '测试环境' : '演练模拟'}
+          </summary>
+          <div className="mt-2 flex flex-wrap items-center gap-2 border-t pt-2">
+            <label className="inline-flex items-center gap-1 text-dim">
+              <span className="shrink-0">执行环境：</span>
+              <select
+                className="field w-auto shrink-0 py-1 text-2xs"
+                value={environment}
+                onChange={(e) => setEnvironment(e.target.value as 'simulated' | 'test' | 'prod')}
+              >
+                <option value="simulated">演练环境（不触发外部写回）</option>
+                <option value="test">测试环境</option>
+                <option value="prod">生产环境</option>
+              </select>
+            </label>
+            <label className="inline-flex items-center gap-1 text-dim">
+              <input
+                type="checkbox"
+                className="accent-[var(--accent)]"
+                checked={shadow}
+                onChange={(e) => setShadow(e.target.checked)}
+              />
+              <span>影子模式留痕</span>
+            </label>
+          </div>
+        </details>
       </div>
 
       {selectedOption && selectedOption.action_plan.length > 0 && (
@@ -1188,6 +1218,39 @@ export function GovernanceActionBar({
           </div>
           <p className="leading-relaxed text-fg">{execResult.message}</p>
 
+          {(execResult.action_receipts ?? []).length > 0 && (
+            <div className="space-y-1 rounded border bg-panel p-2 text-2xs" data-decision-action-receipts="">
+              <div className="font-medium text-fg">动作执行回执明细（真实连接状态透明展示）：</div>
+              {execResult.action_receipts.map((rcpt, idx) => {
+                const cmode = String(rcpt.connector_mode ?? '')
+                const modeLabel =
+                  cmode === 'live_capability'
+                    ? '外部系统接口已写回'
+                    : cmode === 'ledger_only'
+                      ? '仅内部签批留痕（未对接外部接口，需线下执行）'
+                      : cmode === 'simulated'
+                        ? '演练模拟（未写回外部）'
+                        : cmode || String(rcpt.state ?? '')
+                const modeColor =
+                  cmode === 'live_capability'
+                    ? 'var(--st-done)'
+                    : cmode === 'ledger_only'
+                      ? 'var(--st-waiting)'
+                      : 'var(--text-dim)'
+                return (
+                  <div key={idx} className="flex flex-wrap items-center justify-between gap-2 border-t pt-1 first:border-t-0 first:pt-0">
+                    <span className="text-fg">
+                      {String(rcpt.summary || rcpt.capability || `动作 #${idx + 1}`)}
+                    </span>
+                    <span className="rounded border px-1.5 py-0.5 font-medium" style={{ color: modeColor }}>
+                      {modeLabel}
+                    </span>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+
           {execResult.stale_diff && (
             <div className="space-y-1.5 rounded border bg-panel p-2">
               <div className="font-medium" style={{ color: 'var(--st-failed)' }}>
@@ -1270,7 +1333,8 @@ export function GovernanceActionBar({
                 onClick={() => void triggerExec(false)}
                 data-decision-create-approval=""
               >
-                {busy ? <Spinner size={12} /> : <FileCheck2 size={12} aria-hidden />} 发起人工审批待办
+                {busy ? <Spinner size={12} /> : <FileCheck2 size={12} aria-hidden />}
+                {selectedOption && selectedOption.action_plan.length > 0 ? '发起人工审批待办' : '提交负责人审批'}
               </button>
             )}
             <button
@@ -1285,7 +1349,9 @@ export function GovernanceActionBar({
                 ? '记录影子演练结论'
                 : output.autonomy_level === 'L3'
                   ? '触发 L3 护栏检查并执行'
-                  : '批准并执行所选方案'}
+                  : selectedOption && selectedOption.action_plan.length > 0
+                    ? '批准并执行所选方案'
+                    : '确认采纳并归档方案'}
             </button>
           </>
         )}
@@ -1799,13 +1865,16 @@ function ParetoFrontierChart({ output }: { output: HarnessDecisionOutput }) {
             )
           })}
           <text x={padL + plotW / 2} y={H - 6} textAnchor="middle" fontSize={10} fill="var(--text-faint)">
-            {xMetric.label}（{formatDecisionMetric(minX, xMetric.format)} → {formatDecisionMetric(maxX, xMetric.format)}）
+            {xMetric.label}（{formatDecisionMetric(minX, xMetric.format, xMetric.unit)} → {formatDecisionMetric(maxX, xMetric.format, xMetric.unit)}）
+          </text>
+          <text x={padL - 8} y={padT - 6} textAnchor="end" fontSize={9.5} fill="var(--text-dim)">
+            {yMetric.label}
           </text>
           <text x={padL - 8} y={padT + 10} textAnchor="end" fontSize={10} fill="var(--text-faint)">
-            {formatDecisionMetric(maxY, yMetric.format)}
+            {formatDecisionMetric(maxY, yMetric.format, yMetric.unit)}
           </text>
           <text x={padL - 8} y={padT + plotH} textAnchor="end" fontSize={10} fill="var(--text-faint)">
-            {formatDecisionMetric(minY, yMetric.format)}
+            {formatDecisionMetric(minY, yMetric.format, yMetric.unit)}
           </text>
         </svg>
       </div>
@@ -1997,18 +2066,19 @@ export function SimulationDistributionChart({ output }: { output: HarnessDecisio
               方案 <span className="mono font-medium text-fg">{activeOptId}</span> · 指标「{metricSpec?.label || hist.metric}」概率密度分布
             </span>
             <span className="tnum">
-              P05 {formatDecisionMetric(hist.p05, metricSpec?.format)} · 中位 {formatDecisionMetric(hist.p50, metricSpec?.format)} · P95 {formatDecisionMetric(hist.p95, metricSpec?.format)}
+              P05 {formatDecisionMetric(hist.p05, metricSpec?.format, metricSpec?.unit)} · 中位 {formatDecisionMetric(hist.p50, metricSpec?.format, metricSpec?.unit)} · P95 {formatDecisionMetric(hist.p95, metricSpec?.format, metricSpec?.unit)}
             </span>
           </div>
           <div className="relative rounded border bg-bg px-2.5 pb-2 pt-3">
             <svg viewBox="0 0 400 112" className="h-28 w-full overflow-visible" role="img" aria-label="蒙特卡洛概率分布直方图">
               {hist.counts.map((cnt, idx) => {
                 const bw = 400 / hist.counts.length
-                const bh = Math.max(1, (cnt / maxCount) * 90)
+                const bh = Math.max(1, (cnt / maxCount) * 86)
                 const binCenter = hist.edges[idx] != null && hist.edges[idx + 1] != null
                   ? (hist.edges[idx] + hist.edges[idx + 1]) / 2
                   : hist.p50
-                const inTail = binCenter <= hist.p05
+                const isMinimize = metricSpec?.direction === 'minimize'
+                const inTail = isMinimize ? binCenter >= hist.p95 : binCenter <= hist.p05
                 return (
                   <rect
                     key={idx}
@@ -2021,20 +2091,23 @@ export function SimulationDistributionChart({ output }: { output: HarnessDecisio
                     fillOpacity={inTail ? 0.55 : 0.72}
                   >
                     <title>
-                      {`${formatDecisionMetric(hist.edges[idx], metricSpec?.format)} ～ ${formatDecisionMetric(hist.edges[idx + 1], metricSpec?.format)}：${cnt.toLocaleString('zh-CN')} 次（${((cnt / Math.max(1, hist.total)) * 100).toFixed(1)}%）`}
+                      {`${formatDecisionMetric(hist.edges[idx], metricSpec?.format, metricSpec?.unit)} ～ ${formatDecisionMetric(hist.edges[idx + 1], metricSpec?.format, metricSpec?.unit)}：${cnt.toLocaleString('zh-CN')} 次（${((cnt / Math.max(1, hist.total)) * 100).toFixed(1)}%）`}
                     </title>
                   </rect>
                 )
               })}
-              {/* P05、P50、P95 竖向参考线 */}
-              <line x1={xPct(hist.p05) * 4} y1={4} x2={xPct(hist.p05) * 4} y2={98} stroke="var(--err)" strokeWidth={1.2} strokeDasharray="3 2" />
-              <line x1={xPct(hist.p50) * 4} y1={4} x2={xPct(hist.p50) * 4} y2={98} stroke="var(--text)" strokeWidth={1.5} />
-              <line x1={xPct(hist.p95) * 4} y1={4} x2={xPct(hist.p95) * 4} y2={98} stroke="var(--ok)" strokeWidth={1.2} strokeDasharray="3 2" />
+              {/* P05、P50、P95 竖向参考线与直接文字标注 */}
+              <line x1={xPct(hist.p05) * 4} y1={12} x2={xPct(hist.p05) * 4} y2={98} stroke="var(--err)" strokeWidth={1.2} strokeDasharray="3 2" />
+              <text x={Math.max(14, Math.min(386, xPct(hist.p05) * 4))} y={9} textAnchor="middle" fontSize="8.5" fill="var(--err)">P05</text>
+              <line x1={xPct(hist.p50) * 4} y1={12} x2={xPct(hist.p50) * 4} y2={98} stroke="var(--text)" strokeWidth={1.5} />
+              <text x={Math.max(18, Math.min(382, xPct(hist.p50) * 4))} y={9} textAnchor="middle" fontSize="8.5" fill="var(--text)">中位</text>
+              <line x1={xPct(hist.p95) * 4} y1={12} x2={xPct(hist.p95) * 4} y2={98} stroke="var(--ok)" strokeWidth={1.2} strokeDasharray="3 2" />
+              <text x={Math.max(14, Math.min(386, xPct(hist.p95) * 4))} y={9} textAnchor="middle" fontSize="8.5" fill="var(--ok)">P95</text>
               <text x={4} y={109} fontSize="9" fill="var(--text-faint)">
-                {formatDecisionMetric(edgeMin, metricSpec?.format)}
+                {formatDecisionMetric(edgeMin, metricSpec?.format, metricSpec?.unit)}
               </text>
               <text x={396} y={109} fontSize="9" fill="var(--text-faint)" textAnchor="end">
-                {formatDecisionMetric(edgeMax, metricSpec?.format)}
+                {formatDecisionMetric(edgeMax, metricSpec?.format, metricSpec?.unit)}
               </text>
             </svg>
           </div>
@@ -2042,19 +2115,19 @@ export function SimulationDistributionChart({ output }: { output: HarnessDecisio
             <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
               <div className="rounded border bg-bg px-2 py-1.5 text-2xs">
                 <div className="text-faint">期望均值</div>
-                <div className="tnum font-semibold text-fg">{formatDecisionMetric(tail.mean, metricSpec?.format)}</div>
+                <div className="tnum font-semibold text-fg">{formatDecisionMetric(tail.mean, metricSpec?.format, metricSpec?.unit)}</div>
               </div>
               <div className="rounded border bg-bg px-2 py-1.5 text-2xs">
-                <div className="text-faint">波动标准差</div>
-                <div className="tnum font-semibold text-fg">{formatDecisionMetric(tail.std, metricSpec?.format)}</div>
+                <div className="text-faint">波动幅度（标准差）</div>
+                <div className="tnum font-semibold text-fg">{formatDecisionMetric(tail.std, metricSpec?.format, metricSpec?.unit)}</div>
               </div>
-              <div className="rounded border bg-bg px-2 py-1.5 text-2xs">
-                <div className="text-faint">VaR 95%（临界分位）</div>
-                <div className="tnum font-semibold text-[var(--warn)]">{formatDecisionMetric(tail.var95, metricSpec?.format)}</div>
+              <div className="rounded border bg-bg px-2 py-1.5 text-2xs" title="VaR 95%：在 95% 情景下结果不差于该底线">
+                <div className="text-faint">较差情景底线（95% 置信）</div>
+                <div className="tnum font-semibold text-[var(--warn)]">{formatDecisionMetric(tail.var95, metricSpec?.format, metricSpec?.unit)}</div>
               </div>
-              <div className="rounded border bg-bg px-2 py-1.5 text-2xs">
-                <div className="text-faint">CVaR 95%（最差 5% 均值）</div>
-                <div className="tnum font-semibold text-[var(--err)]">{formatDecisionMetric(tail.cvar95, metricSpec?.format)}</div>
+              <div className="rounded border bg-bg px-2 py-1.5 text-2xs" title="CVaR 95%：极端最差 5% 情景的平均表现">
+                <div className="text-faint">极端最差 5% 均值</div>
+                <div className="tnum font-semibold text-[var(--err)]">{formatDecisionMetric(tail.cvar95, metricSpec?.format, metricSpec?.unit)}</div>
               </div>
             </div>
           )}
@@ -2086,10 +2159,15 @@ export function DomainVisualSlot({ output }: { output: HarnessDecisionOutput }) 
   return (
     <div className="space-y-3" data-domain-visual-slot="">
       <SimulationDistributionChart output={output} />
-      <div className="grid gap-3 xl:grid-cols-2">
-        <ParetoFrontierChart output={output} />
-        <UncertaintyIntervalChart output={output} />
-      </div>
+      <details className="rounded-lg border bg-panel px-3 py-2 text-xs">
+        <summary className="cursor-pointer font-medium text-dim select-none">
+          展开多目标均衡与分位区间对比图（高级分析）
+        </summary>
+        <div className="mt-3 grid gap-3 xl:grid-cols-2">
+          <ParetoFrontierChart output={output} />
+          <UncertaintyIntervalChart output={output} />
+        </div>
+      </details>
       {CustomPlugin ? (
         <CustomPlugin output={output} />
       ) : margins.length > 0 ? (

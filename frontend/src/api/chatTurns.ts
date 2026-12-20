@@ -85,6 +85,7 @@ export interface ChatTurnStart {
   mode?: ChatTurnMode
   max_steps?: number
   depth?: ChatDepth
+  auto_route?: boolean
 }
 
 /** 事件日志里的一条（服务端 app/chat/job.py 的模块说明列了各种 type） */

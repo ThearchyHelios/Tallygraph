@@ -186,10 +186,27 @@ async def _resolve_candidate_metric_for_turn(
 
     all_metrics = await list_metrics(session, status="enabled")
     q_low = str(getattr(turn, "question", "") or "").lower()
+    # 结合本轮查询涉及的物理表对候选口径打分，避免问题提到「月报」却盲目命中审计日志操作次数
+    ev_cat, _ = await _collect_turn_query_evidence(session, turn=turn)
+    queried_sql = " ".join(str(v.get("sql") or "").lower() for v in ev_cat.values())
+    scored: list[tuple[int, Any]] = []
     for m in all_metrics:
         tokens = [m.key.lower(), (m.name or "").lower(), *[str(a).lower() for a in (m.aliases or [])]]
-        if any(tok and tok in q_low for tok in tokens):
-            return m
+        score = 0
+        if any(tok and len(tok) >= 2 and tok in q_low for tok in tokens):
+            score += 20
+        mtbl = str(getattr(m, "table_name", "") or "").lower()
+        if mtbl and mtbl in queried_sql:
+            score += 30
+        if score > 0:
+            if "total" in m.key.lower() or "合计" in (m.name or "") or "总" in (m.name or ""):
+                score += 8
+            if "audit" in m.key.lower() or "操作次数" in (m.name or ""):
+                score -= 10
+            scored.append((score, m))
+    if scored:
+        scored.sort(key=lambda x: x[0], reverse=True)
+        return scored[0][1]
     return all_metrics[0] if len(all_metrics) == 1 else None
 
 

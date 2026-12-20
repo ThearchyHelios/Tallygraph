@@ -292,8 +292,103 @@ export interface HarnessDecisionStageTrace {
 export interface HarnessDecisionUiMetric {
   key: string
   label: string
+  unit?: string
   format?: 'percent' | 'currency_cny' | 'days' | 'number' | string
   direction?: 'maximize' | 'minimize'
+}
+
+export interface HarnessDecisionTurnContext {
+  turn_id: string
+  conversation_id: string
+  question: string
+  answer_excerpt: string
+  query_count: number
+  datasources: string[]
+  tables: string[]
+  queries: Array<{
+    alias: string
+    source: string
+    sql: string
+    columns: string[]
+    row_count: number
+    sample_rows: Array<Record<string, unknown>>
+    numeric_stats: Record<string, { mean: number; median: number; sum: number; latest: number; cv: number; count: number }>
+  }>
+  numeric_highlights: Array<{
+    query: string
+    source: string
+    column: string
+    latest: number
+    mean: number
+    sum: number
+    count: number
+    cv: number
+  }>
+  matched_metrics: Array<{ key: string; name: string; unit?: string; source_id: string; table_name?: string }>
+  attribution_summaries: Array<{
+    metric_key: string
+    metric_name: string
+    verdict: string
+    base_period?: unknown
+    base_value?: unknown
+    target_period?: unknown
+    target_value?: unknown
+  }>
+  suggestions: {
+    datasource: string
+    table: string
+    metric_keys: string[]
+    entity_keys: string[]
+    problem_hint: string
+  }
+}
+
+export interface HarnessDecisionEditableFact {
+  key: string
+  label: string
+  value: number
+  unit?: string
+  is_percent?: boolean
+  source?: string
+  is_assumption?: boolean
+  hint?: string
+}
+
+export interface HarnessDecisionEditablePolicy {
+  key: string
+  label: string
+  value: number
+  unit?: string
+  is_percent?: boolean
+  hint?: string
+}
+
+export interface HarnessDecisionEditableOption {
+  option_id: string
+  summary: string
+  is_baseline: boolean
+  params: Record<string, number>
+  trade_offs: string[]
+}
+
+export interface HarnessDecisionDraftResult {
+  mode: string
+  archetype: string
+  archetype_label: string
+  modeling_source: 'llm_semantic_plus_deterministic_ast' | 'data_statistical_model' | 'template_fallback' | string
+  model_name?: string | null
+  grounding_status?: 'verified_data' | 'mixed_assumptions' | 'hypothetical_only' | string
+  needs_fact_confirmation: boolean
+  approver_role?: string
+  decision_request: Record<string, unknown>
+  editable_facts: HarnessDecisionEditableFact[]
+  editable_policy?: HarnessDecisionEditablePolicy[]
+  editable_options: HarnessDecisionEditableOption[]
+  discovered_metrics: Array<{ key: string; name: string; unit?: string; stats?: Record<string, number> }>
+  discovered_entities: Array<{ key: string; label: string; constraint_count: number; action_count: number }>
+  data_profile: Record<string, unknown>
+  turn_context?: HarnessDecisionTurnContext | null
+  notes: string[]
 }
 
 export interface HarnessDecisionUiSchema {
@@ -301,6 +396,8 @@ export interface HarnessDecisionUiSchema {
   primary_metrics?: HarnessDecisionUiMetric[]
   default_modes_by_role?: Record<string, 'workbench' | 'approval' | 'audit'>
   visual_plugin?: string
+  grounding_status?: 'verified_data' | 'mixed_assumptions' | 'hypothetical_only' | string
+  unverified_fact_keys?: string[]
 }
 
 export interface HarnessDecisionOutput {
@@ -847,21 +944,9 @@ export const harness = {
     entity_keys?: string[]
     turn_id?: string
     mc_trials?: number
-  }) =>
-    post<{
-      ok: boolean
-      mode: string
-      as_of_timestamp: string
-      archetype: string
-      archetype_label: string
-      recommended_mc_trials: number
-      decision_request: Record<string, unknown>
-      discovered_metrics: Array<{ key: string; name: string; unit?: string; stats?: Record<string, number> }>
-      discovered_entities: Array<{ key: string; label: string; constraint_count: number; action_count: number }>
-      data_profile: Record<string, unknown>
-      notes: string[]
-    }>('/harness/decisions/draft', body),
-  getDecisionGroundingCatalog: () =>
+    use_llm?: boolean
+  }) => post<HarnessDecisionDraftResult>('/harness/decisions/draft', body),
+  getDecisionGroundingCatalog: (turnId?: string) =>
     get<{
       metrics: Array<{ key: string; name: string; unit?: string; description?: string; source_id: string; uri: string }>
       entities: Array<{ key: string; label: string; description?: string; constraint_count: number; action_count: number; uri: string }>
@@ -873,7 +958,8 @@ export const harness = {
         tables: Array<{ name: string; has_catalog: boolean; columns: string[] }>
       }>
       caliber_workflows: Array<{ workflow_id: string; name: string; published_version: number; uri: string }>
-    }>('/harness/decisions/grounding-catalog'),
+      turn_context?: HarnessDecisionTurnContext | null
+    }>(turnId ? `/harness/decisions/grounding-catalog?turn_id=${encodeURIComponent(turnId)}` : '/harness/decisions/grounding-catalog'),
   groundDecisionFacts: (body: { context_refs?: string[]; fact_bindings?: Record<string, string> }) =>
     post<{
       facts: Record<string, unknown>
