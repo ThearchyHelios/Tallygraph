@@ -826,6 +826,85 @@ class PlatformCatalogPort:
                 stats=st,
             )
 
+    async def forecast_metric(
+        self,
+        metric_key: str,
+        *,
+        horizon: int = 1,
+        principal: Any = None,
+    ) -> Any:
+        """复用平台 `app.analysis.forecast.forecast_series` 对受管语义指标生成 P10/P50/P90 区间预测。"""
+        from agentlab_harness.decision.ports import ForecastInterval
+        from app.analysis.common import Env
+        from app.analysis.forecast import Z90, forecast_series
+        from app.api import deps
+        from app.data.engine import QueryLimits, run_query
+        from app.data.guard import check as check_sql_guard
+        from app.data.semantic_metrics import authorized_metric_source_ids, compile_metric_sql, get_metric
+        from app.db.base import SessionLocal
+        from app.db.models import DataSource
+
+        eff_principal = principal if principal is not None else deps.current_principal()
+        restricted = deps.restricted()
+        async with SessionLocal() as db:
+            allowed_sids = await authorized_metric_source_ids(db, eff_principal) if restricted else None
+            m = await get_metric(db, metric_key)
+            if m is None or m.status != "enabled":
+                return None
+            if allowed_sids is not None and m.source_id not in allowed_sids:
+                return None
+            ds = await db.get(DataSource, m.source_id)
+            if ds is None or not ds.enabled:
+                return None
+            if not getattr(m, "date_column", None):
+                return None
+            compiled_sql, _ = compile_metric_sql(m, source=ds, group_by_date=True, limit=90)
+            safe_sql = check_sql_guard(str(compiled_sql), readonly=True, source_name=ds.name, dialect=ds.kind or "sqlite")
+            qres = await run_query(ds, safe_sql, limits=QueryLimits(max_rows=90), principal=eff_principal)
+            rows = list(qres.rows or [])
+            cols = [str(c) for c in (qres.columns or [])]
+            if len(rows) < 4 or len(cols) < 2:
+                return None
+            t_col, v_col = cols[0], cols[-1]
+            snap_rows = [
+                [r[0], r[-1]] if isinstance(r, (list, tuple)) else [r.get(t_col), r.get(v_col)]
+                for r in rows
+            ]
+            try:
+                env = Env(
+                    snaps={"Q1": {"columns": [t_col, v_col], "rows": snap_rows}},
+                    settings={},
+                    today=None,
+                )
+                fc_res = forecast_series(
+                    {"source": "Q1", "period": t_col, "value": v_col, "horizon": max(1, min(12, int(horizon)))},
+                    env,
+                )
+            except Exception:  # noqa: BLE001
+                return None
+            fc_points = (fc_res.get("data") or {}).get("forecast") or fc_res.get("forecast") or []
+            if not fc_points:
+                return None
+            target_pt = fc_points[min(len(fc_points) - 1, max(0, int(horizon) - 1))]
+            p10 = _safe_float(target_pt.get("p10") if isinstance(target_pt, Mapping) else None)
+            p50 = _safe_float(target_pt.get("p50") if isinstance(target_pt, Mapping) else None)
+            p90 = _safe_float(target_pt.get("p90") if isinstance(target_pt, Mapping) else None)
+            if p10 is None or p50 is None or p90 is None or p90 <= p10:
+                return None
+            est_std = max(1e-6, (p90 - p10) / (2.0 * float(Z90)))
+            return ForecastInterval(
+                metric_key=m.key,
+                horizon=max(1, min(12, int(horizon))),
+                p10=round(p10, 4),
+                p50=round(p50, 4),
+                p90=round(p90, 4),
+                mean=round(p50, 4),
+                std=round(est_std, 4),
+                unit=m.unit or "",
+                method="damped_holt",
+                note=f"基于 {len(rows)} 期历史序列的区间预测（P10–P90）",
+            )
+
 
 class PlatformLLMPort:
     """复用主平台模型接入工厂与 128K 自动降级兜底的结构化 JSON 调用端口。"""

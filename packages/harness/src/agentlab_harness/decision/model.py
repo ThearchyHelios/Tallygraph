@@ -18,6 +18,7 @@ RankingMode = Literal["weighted", "lexicographic"]
 ProblemShape = Literal["compare_options", "combinatorial", "diagnostic", "realtime_control"]
 ApprovalPolicyKind = Literal["any", "all"]
 ExecutionEnvironmentKind = Literal["ledger_only", "simulated", "live"]
+DistributionSourceKind = Literal["history", "forecast", "ai_assumption", "user_defined"]
 
 _AUTONOMY_ORDER: dict[str, int] = {"L1": 1, "L2": 2, "L3": 3, "L4": 4}
 
@@ -249,6 +250,8 @@ class Parameter(BaseModel):
     evidence_grade: CausalGrade = "explicit_assumption"
     evidence_source: str | None = None
     distribution: dict[str, Any] | None = None
+    distribution_source: DistributionSourceKind = "ai_assumption"
+    distribution_note: str = ""
 
     def resolved_dimension(self) -> DimensionKind:
         if self.dimension != "unknown":
@@ -431,6 +434,9 @@ class WorksheetSimulationResult(BaseModel):
     breach_probability_by_option: dict[str, float] = Field(default_factory=dict)
     percentiles_by_option: dict[str, dict[str, float]] = Field(default_factory=dict)
     perturbed_parameters: list[dict[str, Any]] = Field(default_factory=list)
+    ai_assumption_param_count: int = 0
+    history_param_count: int = 0
+    forecast_param_count: int = 0
     assumptions_note: str = "参数之间按相互独立处理；分布来自假设区间，不是实测分布。"
 
 

@@ -33,6 +33,13 @@ const TRIAL_PRESETS = [
   { value: 200_000, label: '200,000 次（高精度）' },
 ]
 
+const DIST_SOURCE_META: Record<string, { label: string; color: string; bg: string }> = {
+  history: { label: '历史统计', color: 'var(--st-done)', bg: 'var(--st-done-soft)' },
+  forecast: { label: '区间预测', color: 'var(--accent)', bg: 'var(--st-running-soft)' },
+  user_defined: { label: '人工设定', color: 'var(--text-dim)', bg: 'var(--bg-elev)' },
+  ai_assumption: { label: 'AI 假设', color: 'var(--st-waiting)', bg: 'var(--st-waiting-soft)' },
+}
+
 export function WorksheetSimulationPanel({
   worksheet,
   values,
@@ -60,9 +67,14 @@ export function WorksheetSimulationPanel({
   useEffect(() => {
     const init: Record<string, LocalDistConfig> = {}
     for (const p of worksheet.parameters) {
-      const savedKind = String((p.distribution as { kind?: string } | null)?.kind || 'triangular')
+      const defaultEnabled =
+        p.provenance === 'assumption' || p.distribution_source === 'history' || p.distribution_source === 'forecast'
+      const savedKind = String(
+        (p.distribution as { kind?: string } | null)?.kind ||
+          (p.distribution_source === 'history' || p.distribution_source === 'forecast' ? 'normal' : 'triangular'),
+      )
       init[p.key] = {
-        enabled: p.provenance === 'assumption',
+        enabled: defaultEnabled,
         kind: savedKind === 'normal' || savedKind === 'uniform' ? savedKind : 'triangular',
       }
     }
@@ -215,10 +227,13 @@ export function WorksheetSimulationPanel({
         </div>
       </div>
 
-      {/* 如实声明局限 */}
+      {/* 如实声明局限与分布来源 */}
       <div className="flex items-start gap-1.5 rounded-md border bg-bg px-2.5 py-2 text-2xs text-dim" data-sim-disclaimer="">
         <Info size={12} className="mt-0.5 shrink-0 text-faint" aria-hidden />
-        <span>参数之间按相互独立处理；分布来自假设区间，不是实测分布。固定同一种子可完全复现结果。</span>
+        <span>
+          {result?.assumptions_note ||
+            '参数之间按相互独立处理；历史与预测指标采用 P10–P90 分布，其余参数来自假设区间。固定同一种子可完全复现结果。'}
+        </span>
       </div>
 
       {/* 可折叠参数分布配置 */}
@@ -253,7 +268,19 @@ export function WorksheetSimulationPanel({
                       }
                     />
                     <span className="truncate font-medium text-fg">{p.label}</span>
-                    <span className="chip shrink-0">{p.provenance === 'measured' ? '实测' : '假设'}</span>
+                    {(() => {
+                      const ds = DIST_SOURCE_META[p.distribution_source ?? 'ai_assumption'] ?? DIST_SOURCE_META.ai_assumption
+                      return (
+                        <span
+                          className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium"
+                          style={{ color: ds.color, background: ds.bg }}
+                          title={p.distribution_note || ds.label}
+                          data-dist-source={p.distribution_source ?? 'ai_assumption'}
+                        >
+                          {p.distribution_note ? p.distribution_note.slice(0, 12) : ds.label}
+                        </span>
+                      )
+                    })()}
                   </label>
                   <select
                     className="field py-0.5 text-2xs"
@@ -298,7 +325,11 @@ export function WorksheetSimulationPanel({
           <div className="flex flex-wrap items-center justify-between gap-2 text-2xs text-dim">
             <span>
               已完成 <strong className="tnum text-fg">{result.trials.toLocaleString('zh-CN')}</strong> 次模拟（种子{' '}
-              <span className="mono">{result.seed}</span>，扰动 {result.perturbed_parameters.length} 项参数）
+              <span className="mono">{result.seed}</span>，扰动 {result.perturbed_parameters.length} 项参数
+              {(result.ai_assumption_param_count ?? 0) > 0
+                ? `，其中有 ${result.ai_assumption_param_count} 个关键参数仍是 AI 假设`
+                : ''}
+              ）
             </span>
             <span className="tnum text-faint">耗时 {result.elapsed_ms} ms</span>
           </div>

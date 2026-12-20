@@ -30,11 +30,24 @@ def _safe_float(v: Any) -> float | None:
         return None
 
 
+def _quantile(sorted_vals: list[float], q: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    if len(sorted_vals) == 1:
+        return sorted_vals[0]
+    pos = max(0.0, min(1.0, q)) * (len(sorted_vals) - 1)
+    lo = int(math.floor(pos))
+    hi = min(len(sorted_vals) - 1, lo + 1)
+    frac = pos - lo
+    return sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * frac
+
+
 def _numeric_stats(values: list[float]) -> dict[str, Any]:
     clean = [float(v) for v in values if isinstance(v, (int, float)) and math.isfinite(float(v))]
     if not clean:
         return {}
     n = len(clean)
+    s_vals = sorted(clean)
     mean = sum(clean) / n
     var = sum((x - mean) ** 2 for x in clean) / max(1, n - 1) if n >= 2 else 0.0
     std = math.sqrt(max(0.0, var))
@@ -44,8 +57,11 @@ def _numeric_stats(values: list[float]) -> dict[str, Any]:
         "latest": round(clean[-1], 4),
         "mean": round(mean, 4),
         "sum": round(sum(clean), 4),
-        "min": round(min(clean), 4),
-        "max": round(max(clean), 4),
+        "min": round(s_vals[0], 4),
+        "max": round(s_vals[-1], 4),
+        "p10": round(_quantile(s_vals, 0.10), 4),
+        "p50": round(_quantile(s_vals, 0.50), 4),
+        "p90": round(_quantile(s_vals, 0.90), 4),
         "std": round(std, 4),
         "cv": round(min(1.0, cv), 4),
     }

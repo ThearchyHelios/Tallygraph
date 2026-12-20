@@ -100,9 +100,11 @@ class LocalCatalogPort:
         *,
         metrics: list[MetricInfo] | None = None,
         entities: list[EntityInfo] | None = None,
+        forecasts: dict[str, Any] | None = None,
     ) -> None:
         self._metrics = list(metrics or [])
         self._entities = list(entities or [])
+        self._forecasts = dict(forecasts or {})
 
     async def list_metrics(self, *, principal: Any = None) -> list[MetricInfo]:
         return list(self._metrics)
@@ -118,6 +120,15 @@ class LocalCatalogPort:
         principal: Any = None,
     ) -> MetricInfo | None:
         return next((m for m in self._metrics if m.key == metric_key), None)
+
+    async def forecast_metric(
+        self,
+        metric_key: str,
+        *,
+        horizon: int = 1,
+        principal: Any = None,
+    ) -> Any:
+        return self._forecasts.get(metric_key)
 
 
 class NullLLMPort:
