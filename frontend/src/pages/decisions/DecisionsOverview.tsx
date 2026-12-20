@@ -127,11 +127,23 @@ export function DecisionsOverview() {
 
                 <div className="rounded-lg border bg-panel p-3.5" data-kpi-card="executed">
                   <div className="flex items-center justify-between text-2xs text-dim">
-                    <span>本月已签批 / 执行</span>
+                    <span>本月已签批 / 已执行</span>
                     <CheckCircle2 size={13} style={{ color: 'var(--st-done)' }} aria-hidden />
                   </div>
-                  <div className="tnum mt-1.5 text-2xl font-semibold text-fg">
-                    {summary.executed_this_month_count}
+                  <div className="mt-1.5 flex items-baseline gap-3">
+                    <div>
+                      <span className="tnum text-2xl font-semibold text-fg" data-kpi-approved-month="">
+                        {summary.approved_this_month_count}
+                      </span>
+                      <span className="ml-1 text-2xs text-dim">已签批</span>
+                    </div>
+                    <span className="text-faint">/</span>
+                    <div>
+                      <span className="tnum text-2xl font-semibold text-fg" data-kpi-executed-month="">
+                        {summary.executed_this_month_count}
+                      </span>
+                      <span className="ml-1 text-2xs text-dim">已执行</span>
+                    </div>
                   </div>
                   <div className="mt-1 text-2xs text-faint">统计月份 {summary.month}</div>
                 </div>

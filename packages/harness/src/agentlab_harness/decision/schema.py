@@ -17,6 +17,8 @@ from pydantic import BaseModel, Field
 
 DecisionStatus = Literal["RECOMMENDED", "NEEDS_INPUT", "REFUSED"]
 AutonomyLevel = Literal["L1", "L2", "L3", "L4"]
+FactSourceKind = Literal["bound", "turn", "user_entered", "model_example"]
+DataBasisKind = Literal["measured", "mixed", "user_entered", "example"]
 CausalGrade = Literal[
     "deterministic_formula",
     "controlled_enrichment",
@@ -240,6 +242,8 @@ class DecisionRequest(BaseModel):
     fact_bindings: dict[str, str] = Field(default_factory=dict)
     outcome_metric_bindings: dict[str, str] = Field(default_factory=dict)
     facts: dict[str, Any] = Field(default_factory=dict)
+    fact_sources: dict[str, FactSourceKind] = Field(default_factory=dict)
+    turn_id: str | None = None
     fact_timestamps: dict[str, str] = Field(default_factory=dict)
     policy_overrides: dict[str, Any] = Field(default_factory=dict)
     assumptions_override: dict[str, Any] = Field(default_factory=dict)
@@ -287,6 +291,11 @@ class DecisionOutput(BaseModel):
     as_of_timestamp: str = Field(default_factory=utc_iso)
     valid_until: str = Field(default_factory=utc_iso)
     fact_fingerprint: str = ""
+    fact_sources: dict[str, FactSourceKind] = Field(default_factory=dict)
+    data_basis: DataBasisKind = "user_entered"
+    example_fact_keys: list[str] = Field(default_factory=list)
+    measured_fact_count: int = 0
+    assumption_fact_count: int = 0
     shadow_mode: bool = False
     governance_tier: Literal["sandbox", "governed"] = "governed"
     economic_audit: dict[str, Any] | None = None

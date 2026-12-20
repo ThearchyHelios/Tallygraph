@@ -29,6 +29,7 @@ import type {
   DecisionContextResponse,
   DecisionModel,
   DecisionRecord,
+  FactSourceKind,
   IntakeResult,
   Worksheet,
 } from '../../api/decisions'
@@ -60,6 +61,20 @@ function buildInitialFactValues(model: DecisionModel): Record<string, string> {
       }
     } else {
       out[f.key] = ''
+    }
+  }
+  return out
+}
+
+function buildInitialFactSources(model: DecisionModel): Record<string, FactSourceKind> {
+  const out: Record<string, FactSourceKind> = {}
+  for (const f of model.facts ?? []) {
+    if (f.binding) {
+      out[f.key] = 'bound'
+    } else if (f.default != null && String(f.default).trim() !== '') {
+      out[f.key] = 'model_example'
+    } else {
+      out[f.key] = 'user_entered'
     }
   }
   return out
@@ -101,6 +116,7 @@ export function DecisionsHome() {
   const [triggerText, setTriggerText] = useState('')
   const [autonomy, setAutonomy] = useState<AutonomyLevel>('L2')
   const [factInputs, setFactInputs] = useState<Record<string, string>>({})
+  const [factSources, setFactSources] = useState<Record<string, FactSourceKind>>({})
   const [policyInputs, setPolicyInputs] = useState<Record<string, string>>({})
 
   // 实验性面板（仅在 experimental_enabled 为真时按需拉取）
@@ -142,6 +158,7 @@ export function DecisionsHome() {
   const openModelRunner = useCallback((model: DecisionModel, prefillTrigger?: string) => {
     setSelectedModelId(model.model_id)
     setFactInputs(buildInitialFactValues(model))
+    setFactSources(buildInitialFactSources(model))
     setPolicyInputs(buildInitialPolicyValues(model))
     const allowed = allowedAutonomyLevels(model)
     const pref = model.default_autonomy || 'L2'
@@ -288,15 +305,18 @@ export function DecisionsHome() {
     e.preventDefault()
     if (!selectedModel) return
     const facts: Record<string, unknown> = {}
+    const submittedSources: Record<string, FactSourceKind> = {}
     for (const f of selectedModel.facts ?? []) {
       const raw = (factInputs[f.key] ?? '').trim()
       if (!raw) continue
       if (f.value_type === 'string') {
         facts[f.key] = raw
+        submittedSources[f.key] = factSources[f.key] ?? 'user_entered'
       } else {
         const num = Number(raw)
         if (!Number.isNaN(num)) {
           facts[f.key] = isPercentInputField(f) ? num / 100 : num
+          submittedSources[f.key] = factSources[f.key] ?? 'user_entered'
         }
       }
     }
@@ -315,6 +335,7 @@ export function DecisionsHome() {
       autonomy_level: autonomy,
       trigger_event: triggerText.trim() || selectedModel.title,
       facts,
+      fact_sources: submittedSources,
       policy,
     })
   }
@@ -495,7 +516,11 @@ export function DecisionsHome() {
               autonomy={autonomy}
               onAutonomyChange={setAutonomy}
               factInputs={factInputs}
-              onFactChange={(k, v) => setFactInputs((prev) => ({ ...prev, [k]: v }))}
+              factSources={factSources}
+              onFactChange={(k, v) => {
+                setFactInputs((prev) => ({ ...prev, [k]: v }))
+                setFactSources((prev) => ({ ...prev, [k]: 'user_entered' }))
+              }}
               policyInputs={policyInputs}
               onPolicyChange={(k, v) => setPolicyInputs((prev) => ({ ...prev, [k]: v }))}
               evalRunning={evalRunning}

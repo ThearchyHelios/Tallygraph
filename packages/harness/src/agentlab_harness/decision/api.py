@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 from collections.abc import Callable
 from datetime import datetime, timezone
@@ -20,6 +21,8 @@ from typing import Any, Literal
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
+
+from agentlab_harness.decision.approval import ExampleFactsApprovalError
 
 from agentlab_harness.decision.calibration import (
     DEFAULT_MIN_OUTCOME_SAMPLES,
@@ -297,6 +300,7 @@ def build_router(
         now_month = datetime.now(timezone.utc).strftime("%Y-%m")
         pending_approvals: list[dict[str, Any]] = []
         drifted_decisions: list[dict[str, Any]] = []
+        approved_this_month_count = 0
         executed_this_month_count = 0
         per_model: dict[str, dict[str, Any]] = {}
 
@@ -342,7 +346,13 @@ def build_router(
                     }
                 )
 
-            is_executed = exec_state in ("approved_and_executed", "approved_and_recorded", "auto_executed_l3") or approval_status == "approved"
+            is_approved = approval_status == "approved"
+            if is_approved:
+                appr_ts = str(rec.get("approval_resolved_at") or updated_at)
+                if appr_ts.startswith(now_month):
+                    approved_this_month_count += 1
+
+            is_executed = exec_state in ("approved_and_executed", "approved_and_recorded", "auto_executed_l3")
             if is_executed:
                 bucket["executed_count"] += 1
                 exec_ts = str(
@@ -352,6 +362,8 @@ def build_router(
                 )
                 if exec_ts.startswith(now_month):
                     executed_this_month_count += 1
+            elif is_approved:
+                bucket["executed_count"] += 1
 
             # 改选率双源统计（与 calibration.py 一致）
             exec_obj = rec.get("execution") or {}
@@ -382,27 +394,46 @@ def build_router(
                     )
 
         high_risk_assumptions: list[dict[str, Any]] = []
-        for raw_ws in worksheets[:15]:
+        for raw_ws in worksheets[:50]:
             if raw_ws.get("build_status") == "failed" or raw_ws.get("template_mode"):
                 continue
             try:
                 ws_obj = Worksheet.model_validate(raw_ws)
                 ev = evaluate_worksheet(ws_obj)
                 for item in ev.decisive_assumptions:
-                    if item.flips_winner or item.evidence_grade == "statistical_correlation":
+                    if isinstance(item, dict):
+                        flips = bool(item.get("flips_winner"))
+                        grade = item.get("evidence_grade")
+                        pkey = str(item.get("param_key") or "")
+                        plabel = str(item.get("param_label") or pkey)
+                        cwarn = item.get("correlation_warning")
+                        note_txt = str(item.get("hint") or item.get("note") or "")
+                    else:
+                        flips = bool(getattr(item, "flips_winner", False))
+                        grade = getattr(item, "evidence_grade", None)
+                        pkey = str(getattr(item, "param_key", "") or "")
+                        plabel = str(getattr(item, "param_label", pkey) or pkey)
+                        cwarn = getattr(item, "correlation_warning", None)
+                        note_txt = str(getattr(item, "hint", None) or getattr(item, "note", "") or "")
+                    if flips or grade == "statistical_correlation":
                         high_risk_assumptions.append(
                             {
                                 "worksheet_id": ws_obj.worksheet_id,
                                 "problem": ws_obj.problem[:120],
-                                "param_key": item.param_key,
-                                "param_label": item.param_label,
-                                "evidence_grade": item.evidence_grade,
-                                "flips_winner": bool(item.flips_winner),
-                                "correlation_warning": item.correlation_warning,
-                                "note": item.note,
+                                "param_key": pkey,
+                                "param_label": plabel,
+                                "evidence_grade": grade,
+                                "flips_winner": flips,
+                                "correlation_warning": cwarn,
+                                "note": note_txt,
                             }
                         )
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
+                logging.getLogger(__name__).warning(
+                    "summary_worksheet_eval_failed worksheet_id=%s err=%s",
+                    raw_ws.get("worksheet_id"),
+                    exc,
+                )
                 continue
 
         model_override_rates: list[dict[str, Any]] = []
@@ -423,6 +454,7 @@ def build_router(
             "total_worksheets": len(worksheets),
             "pending_approvals_count": len(pending_approvals),
             "pending_approvals": pending_approvals[:8],
+            "approved_this_month_count": approved_this_month_count,
             "executed_this_month_count": executed_this_month_count,
             "drifted_count": len(drifted_decisions),
             "drifted_decisions": drifted_decisions[:8],
@@ -1156,6 +1188,15 @@ def build_router(
                 approvers=body.approvers,
                 approval_policy=body.approval_policy,
             )
+        except ExampleFactsApprovalError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": exc.code,
+                    "message": str(exc),
+                    "example_fact_keys": exc.example_fact_keys,
+                },
+            ) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1236,6 +1277,15 @@ def build_router(
             res = await engine.rollback(decision_id, eff_body)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ExampleFactsApprovalError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": exc.code,
+                    "message": str(exc),
+                    "example_fact_keys": exc.example_fact_keys,
+                },
+            ) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return res.model_dump(mode="json")

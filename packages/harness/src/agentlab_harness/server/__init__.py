@@ -2058,6 +2058,11 @@ def mcp_harness_tool_definitions() -> list[dict[str, Any]]:
                     "trigger_event": {"type": "string", "description": "触发事件描述"},
                     "autonomy_level": {"type": "string", "enum": ["L1", "L2", "L3", "L4"]},
                     "facts": {"type": "object", "description": "客观业务事实字典"},
+                    "fact_sources": {
+                        "type": "object",
+                        "description": "每项业务事实的来源标记（bound / turn / user_entered / model_example），不传默认按 user_entered 处理",
+                    },
+                    "turn_id": {"type": "string", "description": "可选：关联的问数轮次 ID"},
                     "hard_constraints": {"type": "array", "items": {"type": "string"}},
                     "policy_overrides": {"type": "object"},
                     "assumptions_override": {"type": "object"},

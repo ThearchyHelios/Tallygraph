@@ -2,7 +2,7 @@
  * 路径 B：已选受管决策模型的评估参数表单（供 DecisionsHome 使用）。
  */
 import { AlertTriangle, FlaskConical, Play, X } from 'lucide-react'
-import type { AutonomyLevel, DecisionModel } from '../../api/decisions'
+import type { AutonomyLevel, DecisionModel, FactSourceKind } from '../../api/decisions'
 import { Spinner } from '../../components/ui'
 import { AUTONOMY_META } from './format'
 
@@ -23,6 +23,13 @@ export function allowedAutonomyLevels(model: DecisionModel): AutonomyLevel[] {
   return (['L1', 'L2', 'L3'] as AutonomyLevel[]).filter((lv) => AUTONOMY_RANK[lv] <= cap)
 }
 
+const FACT_SOURCE_META: Record<FactSourceKind, { label: string; color: string; bg: string }> = {
+  bound: { label: '已取数', color: 'var(--st-done)', bg: 'var(--st-done-soft)' },
+  turn: { label: '问数带入', color: 'var(--accent)', bg: 'var(--st-running-soft)' },
+  user_entered: { label: '已手填', color: 'var(--text-dim)', bg: 'var(--bg-elev)' },
+  model_example: { label: '示例值', color: 'var(--st-waiting)', bg: 'var(--st-waiting-soft)' },
+}
+
 export function GovernedRunnerPanel({
   model,
   triggerText,
@@ -30,6 +37,7 @@ export function GovernedRunnerPanel({
   autonomy,
   onAutonomyChange,
   factInputs,
+  factSources = {},
   onFactChange,
   policyInputs,
   onPolicyChange,
@@ -45,6 +53,7 @@ export function GovernedRunnerPanel({
   autonomy: AutonomyLevel
   onAutonomyChange: (v: AutonomyLevel) => void
   factInputs: Record<string, string>
+  factSources?: Record<string, FactSourceKind>
   onFactChange: (key: string, val: string) => void
   policyInputs: Record<string, string>
   onPolicyChange: (key: string, val: string) => void
@@ -61,6 +70,9 @@ export function GovernedRunnerPanel({
     model.approver_groups && model.approver_groups.length > 0
       ? `${model.approver_groups.join('、')} 用户组`
       : '管理员组'
+  const exampleRequiredCount = (model.facts ?? []).filter(
+    (f) => f.required && (factSources[f.key] ?? 'model_example') === 'model_example' && !f.binding,
+  ).length
 
   return (
     <section
@@ -126,6 +138,22 @@ export function GovernedRunnerPanel({
         </div>
       )}
 
+      {exampleRequiredCount > 0 && (
+        <div
+          className="flex items-start gap-2 rounded-md border px-3 py-2 text-xs"
+          style={{
+            borderColor: 'color-mix(in srgb, var(--st-waiting) 50%, var(--border))',
+            background: 'var(--st-waiting-soft)',
+          }}
+          data-example-facts-banner=""
+        >
+          <AlertTriangle size={14} className="mt-0.5 shrink-0" style={{ color: 'var(--st-waiting)' }} aria-hidden />
+          <div className="text-2xs text-fg leading-relaxed">
+            当前仍有 <strong>{exampleRequiredCount}</strong> 项必填输入为模型示例值。可以直接运行试算，但结果会限定为仅供参考，不能提交审批；请修改为真实数据或绑定口径后再发起正式评估。
+          </div>
+        </div>
+      )}
+
       <form className="space-y-3" onSubmit={onSubmit}>
         <div className="grid gap-3 sm:grid-cols-3">
           <label className="space-y-1 text-xs sm:col-span-2">
@@ -162,6 +190,8 @@ export function GovernedRunnerPanel({
               {model.facts.map((f) => {
                 const isPct = isPercentInputField(f)
                 const isJsonText = f.value_type === 'string' && f.key.endsWith('_json')
+                const srcKind: FactSourceKind = factSources[f.key] ?? (f.binding ? 'bound' : 'user_entered')
+                const srcMeta = FACT_SOURCE_META[srcKind]
                 return (
                   <label
                     key={f.key}
@@ -172,7 +202,16 @@ export function GovernedRunnerPanel({
                         {f.label}
                         {f.required && <span className="ml-0.5 text-[var(--st-failed)]">*</span>}
                       </span>
-                      {(f.unit || isPct) && <span className="text-faint">{isPct ? '%' : f.unit}</span>}
+                      <div className="flex items-center gap-1">
+                        <span
+                          className="rounded px-1.5 py-0.5 text-[10px] font-medium"
+                          style={{ color: srcMeta.color, background: srcMeta.bg }}
+                          data-fact-source={srcKind}
+                        >
+                          {srcMeta.label}
+                        </span>
+                        {(f.unit || isPct) && <span className="text-faint">{isPct ? '%' : f.unit}</span>}
+                      </div>
                     </div>
                     <div className="flex items-center gap-1.5">
                       {isJsonText ? (
