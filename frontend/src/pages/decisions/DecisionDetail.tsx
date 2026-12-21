@@ -204,7 +204,7 @@ export function DecisionDetail() {
       />
 
       <div className="min-h-0 flex-1 overflow-y-auto">
-        <div className="mx-auto max-w-5xl space-y-4 p-4">
+        <div className="mx-auto max-w-6xl space-y-4 p-4">
           {/* 顶部状态摘要（哈希摘要收进下方审计详情） */}
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-panel px-3.5 py-2.5 text-2xs">
             <div className="flex flex-wrap items-center gap-1.5">
