@@ -64,6 +64,8 @@ class TurnAttributeIn(BaseModel):
     max_object_hops: int = Field(default=2, ge=0, le=3)
     allow_proposed: bool = False
     force_drill: bool = False
+    filters: dict[str, Any] | None = None
+    use_turn_scope: bool = True
 
 
 class TurnAuditIn(BaseModel):
@@ -270,10 +272,19 @@ async def post_turn_attribute(
                     max_object_hops=body.max_object_hops,
                     allow_proposed=body.allow_proposed,
                     force_drill=body.force_drill,
+                    filters=body.filters,
+                    use_turn_scope=body.use_turn_scope,
                     actor=actor,
                 )
                 ctx.check_cancelled()
                 await bg_session.commit()
+            attr_run_id = str((res or {}).get("attribution_run_id") or "") if isinstance(res, dict) else ""
+            if attr_run_id:
+                ctx.progress(
+                    "四步漏斗异动归因与防篡改封存已完成",
+                    progress_pct=98,
+                    meta={"attribution_run_id": attr_run_id},
+                )
             return {
                 **(res if isinstance(res, dict) else {"result": res}),
                 "_phase": "四步漏斗异动归因与防篡改封存已完成",
@@ -285,7 +296,7 @@ async def post_turn_attribute(
             worker=_run_attr,
             owner=owner,
             dedupe_key=f"turn_attribute:{turn_id}",
-            href=f"/chat/{conv.id}",
+            href=f"/chat/{conv.id}?turn={turn_id}&focus=attribution",
             initial_phase="已提交后台归因分析队列…",
             meta={"turn_id": turn_id, "conversation_id": conv.id, "metric_key": body.metric_key},
         )
@@ -301,6 +312,8 @@ async def post_turn_attribute(
             max_object_hops=body.max_object_hops,
             allow_proposed=body.allow_proposed,
             force_drill=body.force_drill,
+            filters=body.filters,
+            use_turn_scope=body.use_turn_scope,
             actor=actor,
         )
     except PermissionError as exc:

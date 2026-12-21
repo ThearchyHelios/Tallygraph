@@ -326,11 +326,32 @@ def _render_governed_attribution_draft(tree: dict[str, Any], ctx: HarnessToolCon
     l3 = stages.get("l3_topology_events") or {}
 
     mname = str(tree.get("metric_name") or tree.get("metric_key") or "")
+    unit = str(tree.get("unit") or l0.get("unit") or "").strip()
+    scope_label = str(tree.get("scope_label") or l0.get("scope_label") or "").strip() or "全量口径（未限定单个对象）"
     verdict = str(tree.get("verdict") or "")
 
+    base_p = str(l0.get("base_period") or tree.get("base_period") or "")
+    base_wd = str(l0.get("base_weekday") or "")
+    target_p = str(l0.get("target_period") or tree.get("target_period") or "")
+    target_wd = str(l0.get("target_weekday") or "")
+    base_disp = f"{base_p}（{base_wd}）" if base_wd else base_p
+    target_disp = f"{target_p}（{target_wd}）" if target_wd else target_p
+    cmp_mode = str(l0.get("comparison_mode") or "")
+    cmp_label = (
+        "同星期周同比对比"
+        if cmp_mode == "wow_same_weekday"
+        else ("自定义对比期" if cmp_mode == "custom" else "相邻期对比")
+    )
+    unit_suffix = f"（指标单位：`{unit}`）" if unit else ""
+
     lines: list[str] = [f"### 指标「{mname}」多级漏斗异动归因报告"]
+    lines.append(f"- **统计范围与对比窗口**：范围 `{scope_label}` · {cmp_label}：{base_disp} → {target_disp}{unit_suffix}。")
     if tree.get("used_unconfirmed_topology"):
         lines.append("> 提示：本次探索包含尚未人工确认的候选拓扑路径，仅供探索参考。")
+
+    comp_warn = str(l0.get("comparability_warning") or "").strip()
+    if comp_warn:
+        lines.append(f"> 数据完整度提示：{comp_warn}，请核实目标期数据是否已完整入库。")
 
     q0 = str(l0.get("query_ref") or "")
     a0 = str(l0.get("analysis_ref") or "")
@@ -339,32 +360,111 @@ def _render_governed_attribution_draft(tree: dict[str, Any], ctx: HarnessToolCon
     q0_rc = int(q0_entry.get("row_count") or 0)
     last_r = int(l0["target_row_index"]) if isinstance(l0.get("target_row_index"), int) else max(0, q0_rc - 1)
     prev_r = int(l0["base_row_index"]) if isinstance(l0.get("base_row_index"), int) else max(0, q0_rc - 2)
+    prev_day_r = l0.get("prev_day_row_index")
+    m_col = q0_cols[-1] if len(q0_cols) >= 2 else ""
+
+    seasonality = l0.get("seasonality") if isinstance(l0.get("seasonality"), dict) else {}
+    use_sw_gate = bool(seasonality.get("use_same_weekday_gate") and cmp_mode != "custom")
+
+    def _append_quality_warnings() -> None:
+        dq_list = [w for w in (tree.get("data_quality_warnings") or []) if isinstance(w, dict)]
+        if not dq_list:
+            return
+        lines.append("- **口径与数据质量提示**：")
+        for dq in dq_list[:3]:
+            code = str(dq.get("code") or "")
+            if code == "ratio_over_100":
+                pk_p = str(dq.get("peak_period") or "")
+                pk_r = dq.get("peak_row_index")
+                pk_cite = (
+                    f"（峰值出现在 {pk_p}，取值 [[v:{q0}.r{pk_r}.{m_col}]]）"
+                    if (q0 and m_col and isinstance(pk_r, int) and 0 <= pk_r < q0_rc)
+                    else (f"（峰值出现在 {pk_p}）" if pk_p else "")
+                )
+                lines.append(
+                    f"  - 历史序列存在突破百分制上限的异常期次{pk_cite}，建议核查分子分母口径或单班/全天时长分母定义。"
+                )
+            elif code == "scale_regime_shift":
+                sp = str(dq.get("shift_period") or "")
+                lines.append(
+                    f"  - 历史序列在 {sp or '中途'} 前后发生显著量纲跳变（疑似小数口径与百分数口径切换），跨期对比应限定同标度窗口。"
+                )
+            elif code == "zero_periods_present":
+                lines.append("  - 近期历史序列包含零值期次（可能为节假日停产或未报工），已由稳健中位数基线自动抵抗拉偏。")
+            elif code == "ratio_negative":
+                lines.append("  - 历史序列存在负值记录，建议核查源表异常数据。")
 
     a0_cite = f"[[a:{a0}]]" if (a0 and a0 in ctx.evidence_catalog) else ""
     if verdict == "normal_fluctuation":
-        if a0_cite:
+        if use_sw_gate:
+            sw_wd = str(seasonality.get("target_weekday") or target_wd or "同星期")
+            lines.append(
+                f"- **波动基线门禁**：检测到显著工作日/周末周期效应，已切换至历史{sw_wd}稳健基线校验；"
+                f"当前目标期 {target_disp} 位于历史{sw_wd}常规波动带内，已按纪律早停不作过度下钻（常规全序列基线参考：{a0_cite or '已记录'}）。"
+            )
+        elif a0_cite:
             lines.append(f"- **波动基线门禁**：{a0_cite}；当前目标期位于历史稳健基线带内，已按纪律早停不作过度下钻。")
         else:
             lines.append("- **波动基线门禁**：当前目标期位于历史稳健基线带内，已按纪律早停不作过度下钻。")
-        if q0 and len(q0_cols) >= 2 and q0_rc >= 2:
-            m_col = q0_cols[-1]
-            lines.append(
-                f"- **对比期与目标期实测值**：对比基期取值 [[v:{q0}.r{prev_r}.{m_col}]]，目标期取值 [[v:{q0}.r{last_r}.{m_col}]]。"
+        if q0 and m_col and q0_rc >= 2:
+            val_line = (
+                f"- **对比期与目标期实测值**：对比基期 {base_disp} 取值 [[v:{q0}.r{prev_r}.{m_col}]]，"
+                f"目标期 {target_disp} 取值 [[v:{q0}.r{last_r}.{m_col}]]"
             )
+            if (
+                isinstance(prev_day_r, int)
+                and 0 <= prev_day_r < q0_rc
+                and prev_day_r != prev_r
+                and seasonality.get("prev_day_period")
+            ):
+                pd_disp = (
+                    f"{seasonality['prev_day_period']}（{seasonality.get('prev_day_weekday')}）"
+                    if seasonality.get("prev_day_weekday")
+                    else str(seasonality["prev_day_period"])
+                )
+                val_line += f"；前一日 {pd_disp} 实测值 [[v:{q0}.r{prev_day_r}.{m_col}]]（仅供参考）"
+            lines.append(val_line + "。")
+        _append_quality_warnings()
         return "\n".join(lines)
     if verdict == "partial_target_halted":
         lines.append(
-            f"- **波动基线门禁**：{a0_cite + ' ' if a0_cite else ''}目标期次尚未完结，已拦截跨层下钻以避免半期数据误判。"
+            f"- **波动基线门禁**：{a0_cite + ' ' if a0_cite else ''}目标期次 {target_disp} 尚未完结，已拦截跨层下钻以避免半期数据误判。"
         )
         return "\n".join(lines)
 
-    if a0_cite:
-        lines.append(f"- **波动基线门禁**：{a0_cite}")
-    if q0 and len(q0_cols) >= 2 and q0_rc >= 2:
-        m_col = q0_cols[-1]
+    if l0.get("force_drilled"):
         lines.append(
-            f"- **对比期与目标期实测值**：对比基期取值 [[v:{q0}.r{prev_r}.{m_col}]]，目标期取值 [[v:{q0}.r{last_r}.{m_col}]]。"
+            f"- **波动基线门禁（已启用强制下钻）**：{a0_cite + '；' if a0_cite else ''}"
+            "常规基线门禁未检出显著超界，本次应指令强制展开下钻拆因。"
         )
+    elif use_sw_gate:
+        sw_wd = str(seasonality.get("target_weekday") or target_wd or "同星期")
+        lines.append(
+            f"- **波动基线门禁**：检测到工作日/周末周期效应，按历史{sw_wd}稳健水平基线校验目标期 {target_disp} 已超出常规范围"
+            + (f"（全序列基线参考：{a0_cite}）" if a0_cite else "")
+            + "。"
+        )
+    elif a0_cite:
+        lines.append(f"- **波动基线门禁**：{a0_cite}")
+    if q0 and m_col and q0_rc >= 2:
+        val_line = (
+            f"- **对比期与目标期实测值**：对比基期 {base_disp} 取值 [[v:{q0}.r{prev_r}.{m_col}]]，"
+            f"目标期 {target_disp} 取值 [[v:{q0}.r{last_r}.{m_col}]]"
+        )
+        if (
+            isinstance(prev_day_r, int)
+            and 0 <= prev_day_r < q0_rc
+            and prev_day_r != prev_r
+            and seasonality.get("prev_day_period")
+        ):
+            pd_disp = (
+                f"{seasonality['prev_day_period']}（{seasonality.get('prev_day_weekday')}）"
+                if seasonality.get("prev_day_weekday")
+                else str(seasonality["prev_day_period"])
+            )
+            val_line += f"；前一日 {pd_disp} 实测值 [[v:{q0}.r{prev_day_r}.{m_col}]]（仅供参考）"
+        lines.append(val_line + "。")
+    _append_quality_warnings()
 
     if l1.get("performed"):
         a1 = str(l1.get("analysis_ref") or "")

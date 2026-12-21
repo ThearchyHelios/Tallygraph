@@ -61,6 +61,8 @@ export function ChatPage() {
   const [searchParams, setSearchParams] = useSearchParams()
   const navigate = useNavigate()
   const initialQuery = (searchParams.get('q') || '').trim()
+  const focusTurnId = (searchParams.get('turn') || '').trim()
+  const focusMode = (searchParams.get('focus') || '').trim()
   const prefilledQueryRef = useRef<string | null>(null)
   const currentId = useConversations((s) => s.currentId)
   const create = useConversations((s) => s.create)
@@ -354,6 +356,13 @@ export function ChatPage() {
                   question={turn.question}
                   done
                   readOnly={!!trashed}
+                  focusAttribution={focusMode === 'attribution' && !!focusTurnId && focusTurnId === turn.serverId}
+                  onFocusedAttribution={() => {
+                    const next = new URLSearchParams(searchParams)
+                    next.delete('turn')
+                    next.delete('focus')
+                    setSearchParams(next, { replace: true })
+                  }}
                 />
               )}
               {hasRemedies(turn) && (

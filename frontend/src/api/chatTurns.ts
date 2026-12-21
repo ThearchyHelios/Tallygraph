@@ -122,6 +122,16 @@ export interface TurnPendingTopology {
   total: number
 }
 
+export interface TurnAttributionQualityWarning {
+  code: string
+  severity?: 'warn' | 'info' | string
+  count?: number
+  peak_period?: string
+  peak_value?: number
+  shift_period?: string
+  message: string
+}
+
 export interface TurnAttributionTreeItem {
   alias: string
   artifact?: string
@@ -131,10 +141,14 @@ export interface TurnAttributionTreeItem {
   summary_markdown?: string
   metric_key: string
   metric_name: string
+  unit?: string
   datasource: string
+  scope_filters?: Record<string, unknown>
+  scope_label?: string
   base_period: string
   target_period: string
   verdict: string
+  data_quality_warnings?: TurnAttributionQualityWarning[]
   used_unconfirmed_topology: boolean
   unconfirmed_items: string[]
   stages: Record<string, Record<string, unknown>>
@@ -191,6 +205,8 @@ export interface TurnAttributionContextOut {
   query_count: number
   has_forecast?: boolean
   candidate_metric: { key: string; name: string } | null
+  detected_filters?: Record<string, unknown>
+  detected_scope_label?: string
   available_metrics?: Array<{ key: string; name: string }>
   anomaly_hint: TurnAnomalyHint | null
   suggest_attribution: boolean
@@ -218,6 +234,8 @@ export const chatTurns = {
       max_object_hops?: number
       allow_proposed?: boolean
       force_drill?: boolean
+      filters?: Record<string, unknown>
+      use_turn_scope?: boolean
     },
   ) =>
     post<{
@@ -237,6 +255,8 @@ export const chatTurns = {
       max_object_hops?: number
       allow_proposed?: boolean
       force_drill?: boolean
+      filters?: Record<string, unknown>
+      use_turn_scope?: boolean
     },
   ) => post<import('./jobs').PlatformJob>(`${turn(id)}/attribute?background=true`, body ?? {}),
   audit: (id: string, body: { kind: 'blind_recompute' | 'adversary' }) =>

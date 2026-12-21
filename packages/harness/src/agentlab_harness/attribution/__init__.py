@@ -394,8 +394,16 @@ async def run_autonomous_attribution(
     time_grain: str | None = None,
     max_object_hops: int | None = None,
     force_drill: bool = False,
+    filters: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """执行 L0→L3 确定性四步漏斗异动归因并封存 `ATn` 归因证据树。"""
+    from agentlab_harness.attribution.diagnostics import (
+        evaluate_daily_seasonality,
+        extract_scope_filters_for_metric,
+        format_period_with_weekday,
+        inspect_series_data_quality,
+        period_weekday_label,
+    )
     from app.analysis import stats as a_stats
     from app.analysis.decompose import lmdi as calc_lmdi
     from app.core.artifact_store import put_json
@@ -449,6 +457,13 @@ async def run_autonomous_attribution(
     if eff_grain in ("", "none", "hour", "year"):
         eff_grain = "day"
     all_ents = list(ont.entities_by_key.values())
+    eff_filters, scope_label = extract_scope_filters_for_metric(
+        metric=root_metric,
+        source_name=root_ds.name,
+        explicit_filters=filters,
+        use_turn_scope=False,
+        dialect=root_ds.kind,
+    )
     q1_sql, _ = compile_metric_sql(
         root_metric,
         source=root_ds,
@@ -457,6 +472,7 @@ async def run_autonomous_attribution(
         date_to=date_to,
         group_by_date=True,
         time_grain=eff_grain,
+        filters=eff_filters or None,
         limit=365,
     )
     q1_alias, q1_snap, _ = await execute_and_record_query(
@@ -491,17 +507,48 @@ async def run_autonomous_attribution(
         t_idx = len(period_vals) - 1
     eff_target, target_val = period_vals[t_idx]
 
+    seasonality = (
+        evaluate_daily_seasonality(period_vals, t_idx)
+        if eff_grain == "day"
+        else {"applicable": False}
+    )
+    data_quality_warnings = inspect_series_data_quality(
+        period_vals,
+        metric_name=root_metric.name or root_metric.key,
+        metric_key=root_metric.key,
+        unit=str(getattr(root_metric, "unit", "") or ""),
+        sql_expression=str(getattr(root_metric, "sql_expression", "") or ""),
+        sql_template=str(getattr(root_metric, "sql_template", "") or ""),
+    )
+    # 若存在超 100% 峰值日期，记下其在 Q1 中的行号以便合规报告直接引用 [[v:Q1.r...]]
+    period_to_row_idx = {p: idx for idx, (p, _) in enumerate(period_vals)}
+    for dq in data_quality_warnings:
+        pk = dq.get("peak_period")
+        if pk and pk in period_to_row_idx:
+            dq["peak_row_index"] = period_to_row_idx[pk]
+
+    comparison_mode = "dod"
     if base_period:
         b_idx = next((i for i, (p, _) in enumerate(period_vals) if p == base_period), None)
         if b_idx is None:
             raise ValueError(f"指标 `{root_metric.key}` 序列中不存在对比基期 `{base_period}`")
+        comparison_mode = "custom"
+    elif (
+        eff_grain == "day"
+        and seasonality.get("wow_base_idx") is not None
+        and t_idx >= 14
+    ):
+        # 日粒度历史 >= 2 周时默认对齐上周同星期（lag=7），避免周日比周六制造伪异动
+        b_idx = int(seasonality["wow_base_idx"])
+        comparison_mode = "wow_same_weekday"
     else:
         b_idx = max(0, t_idx - 1)
+        comparison_mode = "dod_fallback" if eff_grain == "day" else "prev_period"
     eff_base, base_val = period_vals[b_idx]
 
     agg_kind = infer_aggregation_type(root_metric.sql_expression)
     pref_basis = "level" if agg_kind == "ratio" else "change"
-    lag_dist = max(1, t_idx - b_idx)
+    lag_dist = 7 if comparison_mode == "wow_same_weekday" else max(1, t_idx - b_idx)
     a1_alias, a1_res, a1_text = await _invoke_analysis(
         ctx,
         tool_map,
@@ -543,32 +590,113 @@ async def run_autonomous_attribution(
     a1_status = str((a1_res or {}).get("status") or "")
     a1_reason = str((a1_res or {}).get("reason_code") or "")
     a1_verdict_code = str(((a1_res or {}).get("verdict") or {}).get("code") or "")
+    a1_caveats = list((a1_res or {}).get("caveats") or [])
+    comparability_warning = next(
+        (str(c.get("text") or "").strip() for c in a1_caveats if isinstance(c, Mapping) and c.get("code") == "comparability"),
+        "",
+    )
 
     is_partial_halt = a1_status == "refused" and a1_reason == "partial_target"
-    if a1_status == "ok":
+    use_sw_gate = bool(seasonality.get("use_same_weekday_gate") and not base_period)
+    sw_verdict = str(seasonality.get("same_weekday_verdict") or "")
+    if use_sw_gate and sw_verdict:
+        # 存在强周末周期且同星期样本充足（>=6周）时，以同星期稳健水平基线为准，消除周末拉宽工作日带宽及周日误报
+        is_anomaly = sw_verdict in ("outside_band", "far_outside_band")
+        effective_verdict_code = sw_verdict
+    elif a1_status == "ok":
         is_anomaly = a1_verdict_code in ("outside_band", "far_outside_band") or bool(quick_l0.get("is_anomaly"))
+        effective_verdict_code = a1_verdict_code or ("outside_band" if is_anomaly else "within_band")
     else:
         is_anomaly = bool(quick_l0.get("is_anomaly"))
+        effective_verdict_code = "outside_band" if is_anomaly else "within_band"
 
+    prev_day_idx = (t_idx - 1) if (eff_grain == "day" and t_idx >= 1) else None
     l0_stage: dict[str, Any] = {
         "query_ref": q1_alias,
         "analysis_ref": a1_alias,
         "is_anomaly": is_anomaly and not is_partial_halt,
-        "verdict_code": a1_reason if is_partial_halt else (a1_verdict_code or ("outside_band" if is_anomaly else "within_band")),
+        "verdict_code": a1_reason if is_partial_halt else effective_verdict_code,
+        "raw_baseline_verdict": a1_verdict_code,
+        "comparison_mode": comparison_mode,
         "base_period": eff_base,
+        "base_weekday": period_weekday_label(eff_base),
         "target_period": eff_target,
+        "target_weekday": period_weekday_label(eff_target),
         "base_row_index": b_idx,
         "target_row_index": t_idx,
+        "prev_day_row_index": prev_day_idx,
         "base_value": round(base_val, 6),
         "target_value": round(target_val, 6),
+        "unit": str(getattr(root_metric, "unit", "") or ""),
         "delta": round(delta_root, 6),
         "pct_change": round(pct_root, 6) if pct_root is not None else None,
-        "z_mad": quick_l0.get("z_mad"),
+        "z_mad": seasonality.get("same_weekday_z") if use_sw_gate else quick_l0.get("z_mad"),
         "direction": direction,
         "phrase": (a1_res or {}).get("phrase") or a1_text,
+        "comparability_warning": comparability_warning,
+        "seasonality": seasonality if seasonality.get("applicable") else None,
+        "scope_filters": dict(eff_filters),
+        "scope_label": scope_label,
+        "force_drilled": bool(force_drill and not is_anomaly and not is_partial_halt),
+        "period_display": f"{format_period_with_weekday(eff_base)} → {format_period_with_weekday(eff_target)}",
     }
 
     if (is_partial_halt or not is_anomaly) and not force_drill:
+        # 早停时若有已确认构成因子，附带只读的本期/基期因子快照（不做异动归因定性，防止隐藏对冲）
+        early_factor_snapshot: list[dict[str, Any]] = []
+        if not is_partial_halt:
+            early_links = [
+                lk for lk in ont.metric_links.get(root_metric.key.lower(), [])
+                if lk.get("kind") == "factor" and lk.get("target_metric_key") in ont.metrics_by_key
+            ]
+            for lk in early_links[:4]:
+                cm = ont.metrics_by_key[lk["target_metric_key"]]
+                cm_ds = ont.sources_by_id.get(cm.source_id)
+                if cm_ds is None:
+                    continue
+                cm_filters, _ = extract_scope_filters_for_metric(
+                    metric=cm,
+                    source_name=cm_ds.name,
+                    explicit_filters=eff_filters,
+                    use_turn_scope=False,
+                    dialect=cm_ds.kind,
+                )
+                try:
+                    cm_sql, _ = compile_metric_sql(
+                        cm,
+                        source=cm_ds,
+                        entities=all_ents,
+                        date_from=min(eff_base, eff_target),
+                        date_to=max(eff_base, eff_target),
+                        group_by_date=True,
+                        time_grain=eff_grain,
+                        filters=cm_filters or None,
+                        limit=30,
+                    )
+                    qcm_alias, qcm_snap, _ = await execute_and_record_query(
+                        ctx,
+                        datasource_name=cm_ds.name,
+                        sql=cm_sql,
+                        direct_metric_key=cm.key,
+                    )
+                    _track_ref(qcm_alias)
+                    val_by_p = {
+                        str(r[0]): float(r[-1])
+                        for r in (qcm_snap.get("rows") or [])
+                        if r and r[0] is not None and r[-1] is not None
+                    }
+                    if eff_base in val_by_p or eff_target in val_by_p:
+                        early_factor_snapshot.append({
+                            "metric_key": cm.key,
+                            "metric_name": cm.name,
+                            "unit": str(getattr(cm, "unit", "") or ""),
+                            "base_value": round(val_by_p[eff_base], 6) if eff_base in val_by_p else None,
+                            "target_value": round(val_by_p[eff_target], 6) if eff_target in val_by_p else None,
+                            "query_ref": qcm_alias,
+                        })
+                except Exception:  # noqa: BLE001
+                    continue
+
         verdict_top = "partial_target_halted" if is_partial_halt else "normal_fluctuation"
         tree = await _seal_attribution_tree(
             ctx,
@@ -579,12 +707,23 @@ async def run_autonomous_attribution(
             time_grain=eff_grain,
             verdict=verdict_top,
             l0_gate=l0_stage,
-            l1_factors={"performed": False, "focal_metric_key": root_metric.key, "focal_metric_name": root_metric.name, "factors": [], "dominant_factors": [], "pruned_factors": []},
+            l1_factors={
+                "performed": False,
+                "focal_metric_key": root_metric.key,
+                "focal_metric_name": root_metric.name,
+                "factors": [],
+                "dominant_factors": [],
+                "pruned_factors": [],
+                "snapshot": early_factor_snapshot,
+            },
             l2_entities={"performed": False, "anomalous_cohort": [], "control_cohort": [], "top_slices": []},
             l3_topology_events={"performed": False, "max_hops": eff_max_hops, "hops_traversed": [], "cochange_drivers": [], "enriched_events": [], "pruned_background_events": []},
             evidence_refs=evidence_refs,
             unconfirmed_items=unconfirmed_items,
             pending_proposed_count=ont.pending_proposed_count,
+            scope_filters=eff_filters,
+            scope_label=scope_label,
+            data_quality_warnings=data_quality_warnings,
         )
         return tree
 
@@ -651,6 +790,19 @@ async def run_autonomous_attribution(
             where_parts = [f"{d_bucket} IN ({_sql_lit(eff_base, focal_ds.kind)}, {_sql_lit(eff_target, focal_ds.kind)})"]
             if (focal_metric.filter_sql or "").strip():
                 where_parts.append(f"({focal_metric.filter_sql})")
+            if eff_filters:
+                for d_item in (focal_metric.dimensions or []):
+                    if not isinstance(d_item, Mapping):
+                        continue
+                    dk = str(d_item.get("key") or "")
+                    if dk in eff_filters:
+                        fv = eff_filters[dk]
+                        fcol = _q_ident(str(d_item.get("column") or dk).rsplit(".", 1)[-1], focal_ds.kind)
+                        if isinstance(fv, (list, tuple, set)):
+                            in_s = ", ".join(_sql_lit(x, focal_ds.kind) for x in fv)
+                            where_parts.append(f"{fcol} IN ({in_s})")
+                        else:
+                            where_parts.append(f"{fcol} = {_sql_lit(fv, focal_ds.kind)}")
             fac_sql = (
                 f"SELECT {', '.join(select_parts)} FROM {q_tbl} "
                 f"WHERE {' AND '.join(where_parts)} GROUP BY {d_bucket} ORDER BY {d_bucket} ASC"
@@ -698,6 +850,13 @@ async def run_autonomous_attribution(
                 m_ds = ont.sources_by_id.get(m_item.source_id)
                 if m_ds is None:
                     continue
+                m_filters, _ = extract_scope_filters_for_metric(
+                    metric=m_item,
+                    source_name=m_ds.name,
+                    explicit_filters=eff_filters,
+                    use_turn_scope=False,
+                    dialect=m_ds.kind,
+                )
                 m_sql, _ = compile_metric_sql(
                     m_item,
                     source=m_ds,
@@ -706,6 +865,7 @@ async def run_autonomous_attribution(
                     date_to=max(eff_base, eff_target),
                     group_by_date=True,
                     time_grain=eff_grain,
+                    filters=m_filters or None,
                     limit=60,
                 )
                 qm_alias, qm_snap, _ = await execute_and_record_query(
@@ -848,7 +1008,29 @@ async def run_autonomous_attribution(
     entity_obj = ont.entities_by_key.get(entity_key)
     entity_label = entity_obj.label if entity_obj is not None else (entity_key or "业务对象")
 
-    if entity_col and focal_metric.table_name and focal_metric.date_column:
+    l2_skipped_reason = ""
+    locked_entity_single_val: str | None = None
+    if eff_filters and entity_col:
+        ent_bare_check = entity_col.rsplit(".", 1)[-1].lower()
+        for d_item in (focal_metric.dimensions or []):
+            if not isinstance(d_item, Mapping):
+                continue
+            dk = str(d_item.get("key") or "")
+            d_col = str(d_item.get("column") or "").rsplit(".", 1)[-1].lower()
+            d_ek = str(d_item.get("entity_key") or "").lower()
+            if dk in eff_filters and (d_col == ent_bare_check or (entity_key and d_ek == entity_key.lower())):
+                fv = eff_filters[dk]
+                if not isinstance(fv, (list, tuple, set)):
+                    locked_entity_single_val = str(fv).strip()
+                elif len(fv) == 1:
+                    locked_entity_single_val = str(next(iter(fv))).strip()
+                break
+
+    if locked_entity_single_val:
+        # 作用域已锁定单一实体（如单条产线）：直接作为 1 元素异动队列穿透至 L3（避免拿 1 条记录做无意义的跨对象分群）
+        anomalous_cohort = [locked_entity_single_val]
+        l2_skipped_reason = f"已按作用域锁定单一{entity_label}（{locked_entity_single_val}），跳过跨对象分群并直接用于下游事件排查"
+    elif entity_col and focal_metric.table_name and focal_metric.date_column:
         focal_agg = infer_aggregation_type(focal_metric.sql_expression)
         masked_set = {name_key(c) for c in get_masked_columns(focal_ds.options)}
         dim_cols: list[str] = []
@@ -869,6 +1051,19 @@ async def run_autonomous_attribution(
         where_parts = [f"{d_bucket} IN ({_sql_lit(eff_base, focal_ds.kind)}, {_sql_lit(eff_target, focal_ds.kind)})"]
         if (focal_metric.filter_sql or "").strip():
             where_parts.append(f"({focal_metric.filter_sql})")
+        if eff_filters:
+            for d_item in (focal_metric.dimensions or []):
+                if not isinstance(d_item, Mapping):
+                    continue
+                dk = str(d_item.get("key") or "")
+                if dk in eff_filters:
+                    fv = eff_filters[dk]
+                    fcol = _q_ident(str(d_item.get("column") or dk).rsplit(".", 1)[-1], focal_ds.kind)
+                    if isinstance(fv, (list, tuple, set)):
+                        in_s = ", ".join(_sql_lit(x, focal_ds.kind) for x in fv)
+                        where_parts.append(f"{fcol} IN ({in_s})")
+                    else:
+                        where_parts.append(f"{fcol} = {_sql_lit(fv, focal_ds.kind)}")
 
         ratio_parts = _split_ratio_sql(focal_metric.sql_expression, dialect=focal_ds.kind) if focal_agg == "ratio" else None
         if ratio_parts is not None:
@@ -1081,6 +1276,7 @@ async def run_autonomous_attribution(
 
     l2_stage: dict[str, Any] = {
         "performed": bool(l2_query_ref),
+        "skipped_reason": l2_skipped_reason,
         "query_ref": l2_query_ref,
         "analysis_ref": l2_analysis_ref,
         "entity_key": entity_key,
@@ -1640,6 +1836,9 @@ async def run_autonomous_attribution(
         evidence_refs=evidence_refs,
         unconfirmed_items=unconfirmed_items,
         pending_proposed_count=ont.pending_proposed_count,
+        scope_filters=eff_filters,
+        scope_label=scope_label,
+        data_quality_warnings=data_quality_warnings,
     )
 
 
@@ -1708,6 +1907,9 @@ async def _seal_attribution_tree(
     evidence_refs: list[str],
     unconfirmed_items: list[str],
     pending_proposed_count: int,
+    scope_filters: Mapping[str, Any] | None = None,
+    scope_label: str = "",
+    data_quality_warnings: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
     from app.core.artifact_store import put_json
 
@@ -1718,11 +1920,15 @@ async def _seal_attribution_tree(
         "mode": ctx.mode,
         "metric_key": root_metric.key,
         "metric_name": root_metric.name,
+        "unit": str(getattr(root_metric, "unit", "") or ""),
         "datasource": root_ds.name,
+        "scope_filters": dict(scope_filters or {}),
+        "scope_label": scope_label or "全量口径（未限定单个对象）",
         "base_period": base_period,
         "target_period": target_period,
         "time_grain": time_grain,
         "verdict": verdict,
+        "data_quality_warnings": [dict(w) for w in data_quality_warnings],
         "epistemic_tier": "statistical_association",
         "epistemic_notice": (
             "本归因树提供可复算的统计共变、队列富集与时间对齐线索（第二档统计关联），不等同于反事实因果干预证明。"

@@ -200,12 +200,60 @@ async def describe_turn_context(
     attribution_summaries: list[dict[str, Any]] = []
     for tree in (meta.get("attribution_trees") or []):
         if isinstance(tree, Mapping):
+            stages = tree.get("stages") if isinstance(tree.get("stages"), Mapping) else {}
+            l0 = stages.get("l0_gate") if isinstance(stages.get("l0_gate"), Mapping) else {}
+            l1 = stages.get("l1_factors") if isinstance(stages.get("l1_factors"), Mapping) else {}
+            l2 = stages.get("l2_entities") if isinstance(stages.get("l2_entities"), Mapping) else {}
+            l3 = stages.get("l3_topology_events") if isinstance(stages.get("l3_topology_events"), Mapping) else {}
+            raw_factors = l1.get("factors") or l1.get("top_contributors") or []
+            factors_clean = [
+                {
+                    "metric_key": f.get("metric_key"),
+                    "metric_name": f.get("metric_name"),
+                    "share": f.get("share"),
+                    "base_value": f.get("base_value"),
+                    "target_value": f.get("target_value"),
+                    "pruned": bool(f.get("pruned")),
+                }
+                for f in raw_factors[:6]
+                if isinstance(f, Mapping)
+            ]
+            events_clean = [
+                {
+                    "event_type": ev.get("event_type"),
+                    "datasource": ev.get("datasource"),
+                    "table_name": ev.get("table_name"),
+                    "lift": ev.get("lift"),
+                }
+                for ev in (l3.get("enriched_events") or [])[:5]
+                if isinstance(ev, Mapping)
+            ]
+            dq_clean = [
+                {"code": w.get("code"), "message": w.get("message")}
+                for w in (tree.get("data_quality_warnings") or [])[:4]
+                if isinstance(w, Mapping)
+            ]
+            headline = str(
+                l0.get("phrase")
+                or tree.get("headline")
+                or tree.get("summary")
+                or (str(tree.get("summary_markdown") or "").strip().splitlines()[0] if tree.get("summary_markdown") else "")
+            ).strip()
             attribution_summaries.append(
                 {
                     "metric_key": tree.get("metric_key"),
                     "metric_name": tree.get("metric_name"),
-                    "headline": tree.get("headline") or tree.get("summary") or "",
-                    "l1_factors": ((tree.get("stages") or {}).get("l1_factors") or {}).get("top_contributors") or [],
+                    "verdict": tree.get("verdict") or "",
+                    "scope_label": tree.get("scope_label") or l0.get("scope_label") or "",
+                    "scope_filters": dict(tree.get("scope_filters") or l0.get("scope_filters") or {}),
+                    "base_period": tree.get("base_period") or l0.get("base_period") or "",
+                    "target_period": tree.get("target_period") or l0.get("target_period") or "",
+                    "attribution_run_id": tree.get("attribution_run_id") or "",
+                    "headline": headline[:300],
+                    "l1_factors": factors_clean,
+                    "anomalous_cohort": list((l2.get("anomalous_cohort") or [])[:6]),
+                    "enriched_events": events_clean,
+                    "data_quality_warnings": dq_clean,
                 }
             )
 
