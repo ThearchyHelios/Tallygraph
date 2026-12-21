@@ -62,6 +62,9 @@ import type {
   PolicyDef,
   PolicyReplayReport,
   ProblemShape,
+  PromotionBindingSuggestion,
+  PromotionConstraintSuggestion,
+  PromotionUnmatchedParam,
   RankingMode,
   ShadowPriceItem,
   SimulationDistribution,
@@ -77,6 +80,7 @@ import type {
   WorksheetObjective,
   WorksheetParameter,
   WorksheetPayload,
+  WorksheetPromotionSuggestion,
   WorksheetSimulationResult,
 } from '@agentlab/sdk'
 import { del, get, post, put } from './http'
@@ -141,6 +145,9 @@ export type {
   PolicyDef,
   PolicyReplayReport,
   ProblemShape,
+  PromotionBindingSuggestion,
+  PromotionConstraintSuggestion,
+  PromotionUnmatchedParam,
   RankingMode,
   ShadowPriceItem,
   SimulationDistribution,
@@ -156,6 +163,7 @@ export type {
   WorksheetObjective,
   WorksheetParameter,
   WorksheetPayload,
+  WorksheetPromotionSuggestion,
   WorksheetSimulationResult,
 }
 
@@ -276,6 +284,15 @@ export const decisions = {
       objective_directions?: Record<string, 'maximize' | 'minimize'>
     } = {},
   ) => post<PlatformJob>(`/decisions/worksheets/${encodeURIComponent(worksheetId)}/simulate?background=true`, body),
+
+  suggestWorksheetPromotion: (
+    worksheetId: string,
+    body: { use_llm?: boolean } = { use_llm: true },
+  ) =>
+    post<WorksheetPromotionSuggestion>(
+      `/decisions/worksheets/${encodeURIComponent(worksheetId)}/suggest-promotion`,
+      body,
+    ),
 
   promoteWorksheet: (
     worksheetId: string,

@@ -585,6 +585,49 @@ export interface WorksheetPayload {
   evaluation: ExploreResult
 }
 
+export interface PromotionBindingSuggestion {
+  param_key: string
+  param_label: string
+  param_unit?: string
+  param_dimension?: string
+  param_role: FactRoleKind
+  binding: string
+  metric_key: string
+  metric_name: string
+  metric_unit?: string
+  metric_dimension?: string
+  dimension_ok: boolean
+  confidence: 'high' | 'medium' | 'low' | string
+  already_bound: boolean
+  recommended: boolean
+  reason: string
+}
+
+export interface PromotionUnmatchedParam {
+  param_key: string
+  param_label: string
+  param_role: FactRoleKind
+  reason: string
+}
+
+export interface PromotionConstraintSuggestion {
+  expr: string
+  reason: string
+  existing: boolean
+}
+
+export interface WorksheetPromotionSuggestion {
+  worksheet_id: string
+  generated_by: 'llm' | 'deterministic'
+  title: string
+  industry: string
+  approver_role: string
+  suggested_bindings: PromotionBindingSuggestion[]
+  unmatched_params: PromotionUnmatchedParam[]
+  suggested_hard_constraints: PromotionConstraintSuggestion[]
+  summary: string
+}
+
 export interface DecisionOption {
   option_id: string
   summary: string

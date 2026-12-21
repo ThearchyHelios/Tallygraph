@@ -186,13 +186,49 @@ export function formatMetricDelta(
   return `${n > 0 ? '+' : ''}${formatDecisionMetric(n, fmt, unit, metricKey)}`
 }
 
-export function formatParamDisplay(value: number, unit?: string, dimension?: string): string {
-  if (dimension === 'rate' || unit === '%') return `${(value * 100).toFixed(1)}%`
-  if (dimension === 'currency' || unit === '元') return `¥${value.toLocaleString('zh-CN', { maximumFractionDigits: 0 })}`
-  if (dimension === 'throughput') {
-    return `${value.toLocaleString('zh-CN', { maximumFractionDigits: 2 })} ${unit || '单位/小时'}`
+export type ParamPercentMode = 'none' | 'fraction' | 'scaled_100'
+
+/**
+ * 判断工作表参数的百分比显示模式：
+ * - 含 `/` 或 `每` 的复合单位（如 `比例/小时`、`比例/比例`）一律不按纯百分数缩放；
+ * - 纯 `%` / `比例` 或 `rate` 参数：若数值或区间峰值 > 2.0，说明底层已按 0–100 存储（如 TEEP=63.088），
+ *   直接按百分数展示不再二次乘 100；否则按 0–1 小数比率处理（界面显示与输入统一为 ×100 百分数）。
+ */
+export function resolveParamPercentMode(param: {
+  unit?: string
+  dimension?: string
+  value?: number
+  range?: [number, number]
+}): ParamPercentMode {
+  const u = (param.unit ?? '').trim()
+  if (u.includes('/') || u.includes('每')) return 'none'
+  const isPureRate = u === '%' || u === '％' || u === '比例' || param.dimension === 'rate'
+  if (!isPureRate) return 'none'
+  const vals = [param.value, param.range?.[0], param.range?.[1]].filter(
+    (v): v is number => typeof v === 'number' && Number.isFinite(v),
+  )
+  const peak = vals.length > 0 ? Math.max(...vals.map((v) => Math.abs(v))) : 0
+  return peak > 2.0 ? 'scaled_100' : 'fraction'
+}
+
+export function formatParamDisplay(
+  value: number,
+  unit?: string,
+  dimension?: string,
+  range?: [number, number],
+): string {
+  const pctMode = resolveParamPercentMode({ unit, dimension, value, range })
+  if (pctMode === 'fraction') return `${(value * 100).toFixed(1)}%`
+  if (pctMode === 'scaled_100') return `${value.toFixed(1)}%`
+  const u = (unit ?? '').trim()
+  if ((dimension === 'currency' || u === '元') && !u.includes('/') && !u.includes('每')) {
+    return `¥${value.toLocaleString('zh-CN', { maximumFractionDigits: 0 })}`
   }
-  return `${value.toLocaleString('zh-CN', { maximumFractionDigits: 2 })}${unit ? ` ${unit}` : ''}`
+  if (dimension === 'throughput') {
+    return `${value.toLocaleString('zh-CN', { maximumFractionDigits: 2 })} ${u || '单位/小时'}`
+  }
+  const numStr = value.toLocaleString('zh-CN', { maximumFractionDigits: 4 })
+  return u ? `${numStr} ${u}` : numStr
 }
 
 export function formatLeverValue(

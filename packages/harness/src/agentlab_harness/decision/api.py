@@ -39,6 +39,7 @@ from agentlab_harness.decision.explore import (
     promote_worksheet_to_model,
     rebuild_worksheet,
     simulate_worksheet,
+    suggest_worksheet_promotion,
 )
 from agentlab_harness.decision.governed import (
     GovernedDecisionEngine,
@@ -229,6 +230,10 @@ class SimulateWorksheetBody(BaseModel):
     ranking_mode: RankingMode | None = None
     objective_weights: dict[str, float] | None = None
     objective_directions: dict[str, Literal["maximize", "minimize"]] | None = None
+
+
+class SuggestPromotionBody(BaseModel):
+    use_llm: bool = True
 
 
 class PromoteWorksheetBody(BaseModel):
@@ -933,6 +938,25 @@ def build_router(
             meta={"worksheet_id": worksheet_id, "trials": min(body.trials, MAX_GOVERNED_BG_MC_TRIALS)},
         )
         return JSONResponse(status_code=202, content=job)
+
+    @router.post("/decisions/worksheets/{worksheet_id}/suggest-promotion")
+    async def api_suggest_worksheet_promotion(
+        worksheet_id: str,
+        body: SuggestPromotionBody | None = None,
+    ) -> dict[str, Any]:
+        """自动识别工作表可绑定的受管语义指标、所属领域、默认审批岗位与硬约束，返回待人工确认的升级建议。"""
+        ports = ports_factory()
+        owner, is_restr, is_builder = _owner_from_principal(ports.current_principal())
+        if not is_builder:
+            raise HTTPException(status_code=403, detail="仅构建者或管理员可将推演工作表升级为受管决策模型")
+        raw = await ports.repository.get_worksheet(worksheet_id)
+        if raw is None:
+            raise HTTPException(status_code=404, detail=f"未找到假设推演工作表 `{worksheet_id}`")
+        if is_restr and raw.get("owner_key") not in (None, "", owner):
+            raise HTTPException(status_code=403, detail="无权访问该工作表")
+        ws = Worksheet.model_validate(raw)
+        use_llm = body.use_llm if body is not None else True
+        return await suggest_worksheet_promotion(ws, ports=ports, use_llm=use_llm)
 
     @router.post("/decisions/worksheets/{worksheet_id}/promote")
     async def api_promote_worksheet(worksheet_id: str, body: PromoteWorksheetBody) -> dict[str, Any]:
