@@ -280,7 +280,9 @@ export function AttributionFunnelCard({
               ? `偏离组 ${anomCohort.length} 个（${anomCohort.slice(0, 5).join('、')}） · 正常对照组 ${String(l2.control_count ?? 0)} 个`
               : l2.skipped_reason
                 ? String(l2.skipped_reason)
-                : '已在门禁阶段早停'}
+                : (isNormalEarlyStop || tree.verdict === 'partial_target_halted')
+                  ? '已在门禁阶段早停'
+                  : '该指标暂未绑定可拆分的已确认业务实体维度'}
           </div>
         </div>
 

@@ -162,6 +162,7 @@ export function ChatTurnAttributionBar({
   const [useTurnScope, setUseTurnScope] = useState<boolean>(true)
   const [attachChecked, setAttachChecked] = useState(false)
   const [highlightedKey, setHighlightedKey] = useState<string | null>(null)
+  const [revealSeq, setRevealSeq] = useState(0)
   const autoTriggeredRef = useRef<string | null>(null)
   const abortMapRef = useRef<Partial<Record<ActionKey, AbortController>>>({})
   const menuRef = useRef<HTMLDivElement | null>(null)
@@ -186,9 +187,7 @@ export function ChatTurnAttributionBar({
       window.clearTimeout(highlightTimerRef.current)
     }
     setHighlightedKey(cardKey)
-    requestAnimationFrame(() => {
-      attrResultRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
-    })
+    setRevealSeq((n) => n + 1)
     if (cardKey) {
       highlightTimerRef.current = window.setTimeout(() => {
         setHighlightedKey((cur) => (cur === cardKey ? null : cur))
@@ -196,6 +195,20 @@ export function ChatTurnAttributionBar({
       }, 3500)
     }
   }, [])
+
+  // 在 ctx 渲染出归因卡片 DOM 之后执行平滑滚动，并在 180ms 后复核一次以避免被首屏会话滚动顶回
+  useEffect(() => {
+    if (revealSeq === 0 || !ctx?.attribution_trees?.length) return
+    const scrollToCard = () => {
+      attrResultRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    }
+    const raf = requestAnimationFrame(scrollToCard)
+    const t = window.setTimeout(scrollToCard, 180)
+    return () => {
+      cancelAnimationFrame(raf)
+      window.clearTimeout(t)
+    }
+  }, [revealSeq, ctx?.attribution_trees?.length])
 
   useEffect(() => {
     setAttachChecked(false)

@@ -344,13 +344,21 @@ async def inspect_turn_attribution_context(
     from app.data.semantic_metrics import authorized_metric_source_ids, list_metrics
 
     avail_metrics: list[dict[str, str]] = []
+    seen_avail_keys: set[str] = set()
     try:
         all_m = await list_metrics(session, status="enabled")
         allowed_sids = await authorized_metric_source_ids(session, deps.current_principal()) if deps.restricted() else None
+        # 优先置顶本轮命中的候选指标，防止被 20 条上限截断导致前端下拉显示错位
+        if matched_metric is not None and (allowed_sids is None or matched_metric.source_id in allowed_sids):
+            avail_metrics.append({"key": matched_metric.key, "name": matched_metric.name})
+            seen_avail_keys.add(matched_metric.key)
         for m in all_m:
+            if m.key in seen_avail_keys:
+                continue
             if allowed_sids is not None and m.source_id not in allowed_sids:
                 continue
             avail_metrics.append({"key": m.key, "name": m.name})
+            seen_avail_keys.add(m.key)
             if len(avail_metrics) >= 20:
                 break
     except Exception:  # noqa: BLE001
