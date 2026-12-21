@@ -649,7 +649,9 @@ export interface DecisionPreflightCheck {
 export interface DecisionEconomicAudit {
   passed: boolean
   magnitude_anomaly?: boolean
+  anomaly_cause?: 'none' | 'unit_mismatch' | 'optimistic_assumption_or_scale_mismatch' | string
   anomalous_option_ids?: string[]
+  diagnostic_hints?: string[]
   summary?: string
   findings: Array<{
     code?: string

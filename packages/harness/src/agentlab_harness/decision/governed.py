@@ -969,11 +969,13 @@ class GovernedDecisionEngine:
             ranking_mode=spec.ranking_mode,
         )
 
-        # 经济学支配性、隐含影子价格与量级异常审计门禁（Layer 3）
+        # 经济学支配性、隐含影子价格（含 CAC 下限）与量级异常审计门禁（Layer 3）
         econ_audit = run_economic_sanity_audit(final_options, facts=req.facts, policy=merged_policy)
         dom_ids = set(econ_audit.get("dominated_option_ids") or [])
         anom_ids = set(econ_audit.get("anomalous_option_ids") or [])
         has_magnitude_anomaly = bool(econ_audit.get("magnitude_anomaly"))
+        anomaly_cause = str(econ_audit.get("anomaly_cause") or "none")
+        diagnostic_hints = [str(h) for h in (econ_audit.get("diagnostic_hints") or []) if h]
         magnitude_refusal_msgs: list[str] = []
 
         if dom_ids or anom_ids:
@@ -984,7 +986,12 @@ class GovernedDecisionEngine:
                 code_f = str(f_item.get("code") or "")
                 if not msg_f:
                     continue
-                if code_f in ("extreme_baseline_amplification", "extreme_roi_anomaly", "extreme_rate_magnitude"):
+                if code_f in (
+                    "extreme_baseline_amplification",
+                    "extreme_roi_anomaly",
+                    "extreme_rate_magnitude",
+                    "unrealistic_low_cac",
+                ):
                     magnitude_refusal_msgs.append(msg_f)
                     if oid_f in anom_ids:
                         findings_by_opt.setdefault(oid_f, []).append(f"量级理智门禁：{msg_f}")
@@ -993,11 +1000,22 @@ class GovernedDecisionEngine:
             for opt in final_options:
                 if opt.option_id in dom_ids or opt.option_id in anom_ids:
                     opt.feasible = False
+                    opt.weighted_score = None
+                    opt.pareto_rank = None
                     for vmsg in findings_by_opt.get(opt.option_id, []):
                         if vmsg not in opt.constraint_violations:
                             opt.constraint_violations.append(vmsg)
             if has_magnitude_anomaly:
                 recommended_id = None
+                # 整单拒答时清理所有残留评分/帕累托名次与过期压测胜率，避免与 REFUSED 状态自相矛盾
+                for opt in final_options:
+                    opt.weighted_score = None
+                    opt.pareto_rank = None
+                if sim_summary is not None:
+                    sim_summary.feasible_count = 0
+                    sim_summary.pareto_count = 0
+                    sim_summary.win_probability_by_option = {}
+                    sim_summary.breach_probability_by_option = {}
             else:
                 rem_feasible = [o for o in final_options if o.feasible]
                 if rem_feasible:
@@ -1082,10 +1100,20 @@ class GovernedDecisionEngine:
         final_status = "REFUSED" if has_magnitude_anomaly else ("RECOMMENDED" if recommended_id is not None else "REFUSED")
         if has_magnitude_anomaly:
             detail_txt = "；".join(dict.fromkeys(magnitude_refusal_msgs[:3]))
-            refusal_reason = (
-                f"疑似输入单位错配或量级异常，系统拒绝输出结论：{detail_txt}。"
-                "请核对输入字段单位（尤其是百分比字段是否误填原始数值）后重新评估。"
-            )
+            if anomaly_cause == "unit_mismatch":
+                refusal_reason = (
+                    f"疑似输入单位错配或量级异常，系统拒绝输出结论：{detail_txt}。"
+                    "请核对输入字段单位（尤其是百分比字段是否误填原始数值）后重新评估。"
+                )
+            else:
+                hint_suffix = (
+                    f" 建议核对：{'；'.join(diagnostic_hints)}。"
+                    if diagnostic_hints
+                    else " 请核对预期增幅、预算规模与覆盖基线后重新评估。"
+                )
+                refusal_reason = (
+                    f"商业假设过乐观或预算与基线量级不匹配，系统拒绝输出结论：{detail_txt}。{hint_suffix}"
+                )
         elif final_status == "RECOMMENDED":
             refusal_reason = None
         else:

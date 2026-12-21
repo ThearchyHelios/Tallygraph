@@ -373,31 +373,41 @@ export function DecisionDetail() {
           {/* 组合排程甘特图（仅当模型返回 schedule_gantt 视图数据时挂载） */}
           <ScheduleGanttView output={output} activeOptionId={selectedOption} />
 
-          {/* 蒙特卡洛风险压测摘要（仅当模型显式声明并运行了压测时展示） */}
+          {/* 蒙特卡洛风险压测摘要（仅当模型显式声明并运行了压测且未因异常拒答时展示胜率） */}
           {hasSim && output.simulation_summary && (
-            <section className="rounded-lg border bg-panel p-3.5 space-y-2 text-xs" data-decision-simulation="">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-semibold text-fg">
-                  模型声明不确定性压测（{output.simulation_summary.mc_trials?.toLocaleString('zh-CN')} 次仿真）
-                </span>
-                <span className="tnum text-2xs text-faint">
-                  耗时 {output.simulation_summary.elapsed_ms} ms
-                </span>
-              </div>
-              {output.simulation_summary.win_probability_by_option && (
-                <div className="flex flex-wrap gap-2 text-2xs">
-                  {Object.entries(output.simulation_summary.win_probability_by_option).map(([oid, prob]) => {
-                    const optObj = output.options.find((o) => o.option_id === oid)
-                    return (
-                      <span key={oid} className="rounded border bg-bg px-2 py-1 text-fg" title={`方案编号：${oid}`}>
-                        <span className="font-semibold">{formatOptionName(optObj, oid)}</span> 胜出概率{' '}
-                        <strong className="tnum">{(Number(prob) * 100).toFixed(1)}%</strong>
-                      </span>
-                    )
-                  })}
+            output.status === 'REFUSED' || hasMagnitudeAnomaly ? (
+              <section
+                className="rounded-lg border border-dashed bg-bg p-3 text-2xs text-dim"
+                data-decision-simulation-suppressed=""
+              >
+                模型声明压测（{output.simulation_summary.mc_trials?.toLocaleString('zh-CN')} 次仿真）：因本轮触发量级或假设异常已拒答，压测胜率不具参考意义，请调整输入参数后重新评估。
+              </section>
+            ) : (
+              <section className="rounded-lg border bg-panel p-3.5 space-y-2 text-xs" data-decision-simulation="">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-fg">
+                    模型声明不确定性压测（{output.simulation_summary.mc_trials?.toLocaleString('zh-CN')} 次仿真）
+                  </span>
+                  <span className="tnum text-2xs text-faint">
+                    耗时 {output.simulation_summary.elapsed_ms} ms
+                  </span>
                 </div>
-              )}
-            </section>
+                {output.simulation_summary.win_probability_by_option &&
+                  Object.keys(output.simulation_summary.win_probability_by_option).length > 0 && (
+                  <div className="flex flex-wrap gap-2 text-2xs">
+                    {Object.entries(output.simulation_summary.win_probability_by_option).map(([oid, prob]) => {
+                      const optObj = output.options.find((o) => o.option_id === oid)
+                      return (
+                        <span key={oid} className="rounded border bg-bg px-2 py-1 text-fg" title={`方案编号：${oid}`}>
+                          <span className="font-semibold">{formatOptionName(optObj, oid)}</span> 胜出概率{' '}
+                          <strong className="tnum">{(Number(prob) * 100).toFixed(1)}%</strong>
+                        </span>
+                      )
+                    })}
+                  </div>
+                )}
+              </section>
+            )
           )}
 
           {/* 审批与执行联动（审批操作统一在待办收件箱完成） */}

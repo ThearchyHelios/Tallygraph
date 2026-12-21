@@ -93,7 +93,7 @@ def builtin_commerce_models() -> list[DecisionModel]:
             facts=[
                 FactDef(key="baseline_metric", label="基准周期客流量", unit="人", dimension="count", role="historical_fact", default=20000.0, required=True, min=1.0, hint="建议绑定真实客流受管口径（优先取当前周期并对齐活动天数）"),
                 FactDef(key="action_budget_cny", label="全量活动投入预算", unit="元", dimension="currency", role="business_param", default=60000.0, required=True, min=0.0, hint="场地、搭建、推广与人力总预算"),
-                FactDef(key="target_uplift_pct", label="全量方案预期客流提升", unit="%", dimension="rate", role="effect_assumption", default=0.18, required=True, is_percent=True, min=-1.0, max=5.0, step=0.01, hint="行动效果假设（-100% 至 500%，不从历史问数自动填入）"),
+                FactDef(key="target_uplift_pct", label="全量方案预期客流提升", unit="%", dimension="rate", role="effect_assumption", default=0.18, required=True, is_percent=True, min=-1.0, max=5.0, step=0.01, hint="填写净增幅百分数（如 +18% 填 18；提升到原客流 130% 属于净增 +30%，应填 30 而非 130）"),
                 FactDef(key="unit_economic_value_cny", label="单客综合商业贡献", unit="元/人", dimension="unit_value", role="business_param", default=30.0, required=True, min=0.0, hint="客单消费/商户分成折算的单人贡献"),
             ],
             options=[
@@ -121,12 +121,14 @@ def builtin_commerce_models() -> list[DecisionModel]:
                 "projected_metric": "baseline_metric * max(0.3, 1 + target_uplift_pct * uplift_factor * (1 + demand_shock) - execution_risk * max(0, risk_shock))",
                 "incremental_metric": "projected_metric - baseline_metric",
                 "action_spend_cny": "action_budget_cny * budget_ratio * (1 + cost_shock)",
+                "implied_cac_cny": "action_spend_cny / max(1, incremental_metric)",
                 "estimated_net_value_cny": "incremental_metric * unit_economic_value_cny - action_spend_cny",
             },
             ui_metrics=[
                 UiMetricSpec(key="projected_metric", label="预计周期客流量", unit="人", format="number", direction="maximize"),
                 UiMetricSpec(key="incremental_metric", label="预计新增客流", unit="人", format="number", direction="maximize"),
                 UiMetricSpec(key="action_spend_cny", label="预计活动预算", unit="元", format="currency_cny", direction="minimize"),
+                UiMetricSpec(key="implied_cac_cny", label="隐含单客获客成本", unit="元/人", format="currency_cny", direction="minimize"),
                 UiMetricSpec(key="estimated_net_value_cny", label="预计综合净贡献", unit="元", format="currency_cny", direction="maximize"),
             ],
             objectives=[
@@ -137,9 +139,10 @@ def builtin_commerce_models() -> list[DecisionModel]:
                 "action_spend_cny <= policy_max_investment_cny",
                 "projected_metric >= baseline_metric * 0.85",
             ],
-            policy={"max_investment_cny": 120000.0},
+            policy={"max_investment_cny": 120000.0, "min_cac_cny": 0.5},
             policy_defs=[
-                PolicyDef(key="max_investment_cny", label="单次活动预算红线上限", unit="元", default=120000.0),
+                PolicyDef(key="max_investment_cny", label="单次活动预算红线上限", unit="元", default=120000.0, min=0.0, step=10000.0),
+                PolicyDef(key="min_cac_cny", label="单客获客成本合理下限", unit="元/人", default=0.5, min=0.0, max=500.0, step=0.5, hint="低于该值表明预算相对预期新增客流过小（设为 0 可关闭）"),
             ],
             default_assumptions={"demand_shock": 0.0, "cost_shock": 0.0, "risk_shock": 0.0},
             simulation=SimulationSpec(

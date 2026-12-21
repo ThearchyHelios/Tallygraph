@@ -11,6 +11,7 @@ import type {
   TurnRejectedMapping,
 } from '../../api/decisions'
 import { Spinner } from '../../components/ui'
+import { RunnerLiveSanityPreview } from './RunnerLiveSanityPreview'
 import { TableFactInput } from './TableFactInput'
 import { AUTONOMY_META } from './format'
 
@@ -528,6 +529,8 @@ export function GovernedRunnerPanel({
             </div>
           </div>
         )}
+
+        <RunnerLiveSanityPreview model={model} factInputs={factInputs} policyInputs={policyInputs} />
 
         <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
           <span className="text-2xs text-faint">

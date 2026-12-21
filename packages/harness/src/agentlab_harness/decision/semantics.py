@@ -499,6 +499,7 @@ _NON_AMPLIFICATION_METRIC_TOKENS = (
     "writeoff",
     "churn",
     "breach",
+    "cac",
 )
 
 
@@ -508,7 +509,7 @@ def run_economic_sanity_audit(
     facts: Mapping[str, Any],
     policy: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """经济学支配性、隐含影子价格与量级异常审计门禁。"""
+    """经济学支配性、隐含影子价格（含 CAC 下限）与量级异常审计门禁。"""
     allow_subsidy = bool(policy.get("allow_negative_roi_subsidy", False))
     baseline = next((o for o in options if getattr(o, "is_baseline", False)), None)
     base_metrics = dict(getattr(baseline, "projected_metrics", {}) or {}) if baseline is not None else {}
@@ -527,9 +528,30 @@ def run_economic_sanity_audit(
     else:
         max_cpu_cap = None
 
+    min_cac_policy = policy.get("min_cac_cny")
+    min_cac_floor = (
+        float(min_cac_policy)
+        if isinstance(min_cac_policy, (int, float)) and not isinstance(min_cac_policy, bool) and float(min_cac_policy) > 0
+        else None
+    )
+
     findings: list[dict[str, Any]] = []
     dominated_option_ids: list[str] = []
     anomalous_option_ids: list[str] = []
+    unit_mismatch_detected = False
+    assumption_scale_detected = False
+
+    # 检查输入中是否存在明显超出合理范围的百分比/比率值
+    for fk, fval in (facts or {}).items():
+        fk_low = str(fk).lower()
+        if (
+            any(fk_low.endswith(suf) for suf in ("_pct", "_rate", "_prob", "_share"))
+            and isinstance(fval, (int, float))
+            and not isinstance(fval, bool)
+            and math.isfinite(float(fval))
+            and abs(float(fval)) > 5.0
+        ):
+            unit_mismatch_detected = True
 
     for opt in options:
         if getattr(opt, "is_baseline", False):
@@ -538,6 +560,15 @@ def run_economic_sanity_audit(
         pm = dict(getattr(opt, "projected_metrics", {}) or {})
         spend_k, spend_v = _find_metric_by_candidates(pm, _SPEND_KEYS)
         net_k, net_v = _find_metric_by_candidates(pm, _NET_VALUE_KEYS)
+        vol_k, vol_v = _find_metric_by_candidates(pm, _PRIMARY_VOL_KEYS)
+        delta_v: float | None = None
+        if vol_k and vol_v is not None:
+            delta_v = vol_v if vol_k == "incremental_metric" else (vol_v - float(base_metrics.get(vol_k, 0.0)))
+        implied_cac: float | None = (
+            spend_v / delta_v
+            if (spend_k and spend_v is not None and spend_v > 0 and delta_v is not None and delta_v > 1e-6)
+            else None
+        )
 
         # Layer 3A：量级异常检查 — 任一正向基线核心业务量/收入指标放大超过 10 倍，或比率型指标绝对值超过 1000%
         for mk, raw_mv in pm.items():
@@ -549,6 +580,7 @@ def run_economic_sanity_audit(
             mk_low = str(mk).lower()
             mk_dim = infer_dimension(key=mk)
             if mk_dim == "rate" and not any(t in mk_low for t in ("roi", "ratio", "mult")) and abs(mv) > 10.0:
+                unit_mismatch_detected = True
                 findings.append(
                     {
                         "option_id": oid,
@@ -574,6 +606,7 @@ def run_economic_sanity_audit(
                     bv = float(raw_bv)
                     if math.isfinite(bv) and bv > 1e-6 and mv > bv * 10.0:
                         amp = mv / bv
+                        unit_mismatch_detected = True
                         findings.append(
                             {
                                 "option_id": oid,
@@ -592,12 +625,32 @@ def run_economic_sanity_audit(
                         if oid not in anomalous_option_ids:
                             anomalous_option_ids.append(oid)
 
-        # Layer 3B：极端 ROI 异常检查 — 增量净收益 / 投入预算 > 100 倍（>10,000% ROI）
+        # Layer 3B：极端 ROI 异常检查 — 区分“单位错配（ROI > 1000 倍或伴随超界）”与“商业假设过乐观/预算基线量级不匹配”
         if spend_k and spend_v is not None and spend_v > 0 and net_k and net_v is not None:
             base_net = float(base_metrics.get(net_k, 0.0))
             inc_net = net_v - base_net
             implied_roi = inc_net / spend_v
             if implied_roi > 100.0:
+                is_likely_unit_err = unit_mismatch_detected or implied_roi > 1000.0
+                if is_likely_unit_err:
+                    unit_mismatch_detected = True
+                    msg_roi = (
+                        f"疑似输入单位错配：方案 {oid} 投入 ¥{spend_v:,.0f} 产生增量净收益 ¥{inc_net:,.0f}"
+                        f"（隐含 ROI 达 {implied_roi:,.1f} 倍，超过 100 倍理智上限）"
+                    )
+                else:
+                    assumption_scale_detected = True
+                    cac_part = (
+                        f"（预计新增 {delta_v:,.0f}，相当于每新增 1 单位仅花费 ¥{implied_cac:,.2f}"
+                        + (f"，远低于设定单单位贡献 ¥{unit_val_ref:,.0f}" if unit_val_ref is not None else "")
+                        + "）"
+                        if implied_cac is not None and delta_v is not None
+                        else ""
+                    )
+                    msg_roi = (
+                        f"商业假设过乐观或预算与基线量级不匹配：方案 {oid} 投入 ¥{spend_v:,.0f} 产生增量净收益 ¥{inc_net:,.0f}"
+                        f"{cac_part}，隐含 ROI 达 {implied_roi:,.1f} 倍，超过 100 倍理智上限"
+                    )
                 findings.append(
                     {
                         "option_id": oid,
@@ -607,10 +660,8 @@ def run_economic_sanity_audit(
                         "spend_cny": round(spend_v, 2),
                         "incremental_net_value_cny": round(inc_net, 2),
                         "implied_roi": round(implied_roi, 2),
-                        "message": (
-                            f"疑似输入单位错配：方案 {oid} 投入 ¥{spend_v:,.0f} 产生增量净收益 ¥{inc_net:,.0f}"
-                            f"（隐含 ROI 达 {implied_roi:,.1f} 倍，超过 100 倍理智上限）"
-                        ),
+                        **({"implied_cost_per_unit_cny": round(implied_cac, 4)} if implied_cac is not None else {}),
+                        "message": msg_roi,
                     }
                 )
                 if oid not in anomalous_option_ids:
@@ -636,40 +687,103 @@ def run_economic_sanity_audit(
                 if not allow_subsidy:
                     dominated_option_ids.append(oid)
 
-        if spend_k and spend_v is not None and spend_v > 0:
-            vol_k, vol_v = _find_metric_by_candidates(pm, _PRIMARY_VOL_KEYS)
-            if vol_k and vol_v is not None:
-                delta_v = vol_v if vol_k == "incremental_metric" else (vol_v - float(base_metrics.get(vol_k, 0.0)))
-                if delta_v > 1e-6:
-                    implied_cpu = spend_v / delta_v
-                    if max_cpu_cap is not None and implied_cpu > max_cpu_cap:
-                        ratio = implied_cpu / max(1e-6, unit_val_ref or max_cpu_cap)
-                        findings.append(
-                            {
-                                "option_id": oid,
-                                "code": "excessive_shadow_price",
-                                "severity": "warning" if allow_subsidy else "blocking",
-                                "implied_cost_per_unit_cny": round(implied_cpu, 2),
-                                "reference_unit_value_cny": round(unit_val_ref, 2) if unit_val_ref is not None else None,
-                                "message": (
-                                    f"隐含单位成本异常：方案 {oid} 相当于每获取 1 单位增量花费 ¥{implied_cpu:,.1f}"
-                                    + (
-                                        f"（是设定单单位价值 ¥{unit_val_ref:,.1f} 的 {ratio:.1f} 倍）"
-                                        if unit_val_ref is not None
-                                        else ""
-                                    )
-                                ),
-                            }
-                        )
-                        if not allow_subsidy and oid not in dominated_option_ids:
-                            dominated_option_ids.append(oid)
+        # Layer 3C：隐含获客成本下限校验（防预算与基线量级脱钩）+ 隐含单位成本上限校验
+        if implied_cac is not None and spend_v is not None and delta_v is not None:
+            if min_cac_floor is not None and implied_cac < min_cac_floor:
+                assumption_scale_detected = True
+                already_roi_flagged = any(
+                    f.get("option_id") == oid and f.get("code") == "extreme_roi_anomaly" for f in findings
+                )
+                if not already_roi_flagged:
+                    findings.append(
+                        {
+                            "option_id": oid,
+                            "metric_key": "implied_cac_cny",
+                            "code": "unrealistic_low_cac",
+                            "severity": "error",
+                            "implied_cost_per_unit_cny": round(implied_cac, 4),
+                            "min_cac_cny": round(min_cac_floor, 4),
+                            "message": (
+                                f"隐含获客成本低于合理下限：方案 {oid} 投入 ¥{spend_v:,.0f} 预计新增 {delta_v:,.0f}，"
+                                f"单客获客成本仅 ¥{implied_cac:,.2f}，低于设定下限 ¥{min_cac_floor:,.2f}/人"
+                            ),
+                        }
+                    )
+                if oid not in anomalous_option_ids:
+                    anomalous_option_ids.append(oid)
+
+            if max_cpu_cap is not None and implied_cac > max_cpu_cap:
+                ratio = implied_cac / max(1e-6, unit_val_ref or max_cpu_cap)
+                findings.append(
+                    {
+                        "option_id": oid,
+                        "code": "excessive_shadow_price",
+                        "severity": "warning" if allow_subsidy else "blocking",
+                        "implied_cost_per_unit_cny": round(implied_cac, 2),
+                        "reference_unit_value_cny": round(unit_val_ref, 2) if unit_val_ref is not None else None,
+                        "message": (
+                            f"隐含单位成本异常：方案 {oid} 相当于每获取 1 单位增量花费 ¥{implied_cac:,.1f}"
+                            + (
+                                f"（是设定单单位价值 ¥{unit_val_ref:,.1f} 的 {ratio:.1f} 倍）"
+                                if unit_val_ref is not None
+                                else ""
+                            )
+                        ),
+                    }
+                )
+                if not allow_subsidy and oid not in dominated_option_ids:
+                    dominated_option_ids.append(oid)
 
     magnitude_anomaly = len(anomalous_option_ids) > 0
+    if not magnitude_anomaly:
+        anomaly_cause = "none"
+    elif unit_mismatch_detected:
+        anomaly_cause = "unit_mismatch"
+    else:
+        anomaly_cause = "optimistic_assumption_or_scale_mismatch"
+
+    diagnostic_hints: list[str] = []
+    if magnitude_anomaly and anomaly_cause == "optimistic_assumption_or_scale_mismatch":
+        for fk, fval in (facts or {}).items():
+            fk_low = str(fk).lower()
+            if (
+                ("uplift" in fk_low or fk_low.endswith("_pct"))
+                and isinstance(fval, (int, float))
+                and not isinstance(fval, bool)
+                and 1.0 <= float(fval) <= 5.0
+            ):
+                fv = float(fval)
+                diagnostic_hints.append(
+                    f"您填报的「{fk}」为 +{fv * 100:g}%（总量将增至 {1 + fv:g} 倍）；"
+                    f"若本意是「提升至原基线的 {fv * 100:g}%（即净增 +{(fv - 1.0) * 100:g}%）」，请改为填写 {(fv - 1.0) * 100:g}%"
+                )
+        raw_base = facts.get("baseline_metric")
+        raw_budget = facts.get("action_budget_cny")
+        if (
+            isinstance(raw_base, (int, float))
+            and not isinstance(raw_base, bool)
+            and float(raw_base) >= 100_000
+            and isinstance(raw_budget, (int, float))
+            and not isinstance(raw_budget, bool)
+            and float(raw_budget) > 0
+            and float(raw_budget) / float(raw_base) < 0.5
+        ):
+            diagnostic_hints.append(
+                f"当前预算（¥{float(raw_budget):,.0f}）相对高基数全盘指标（{float(raw_base):,.0f}）较小，"
+                "请确认是否应将基线缩小为活动实际覆盖时段/区域的客流量，或相应下调全盘预期增幅"
+            )
+
     if magnitude_anomaly:
-        summary = (
-            f"疑似输入单位错配或量级异常：方案 {'、'.join(anomalous_option_ids)} 触发 10 倍基线放大或 100 倍 ROI 红线，"
-            "已拦截推荐并要求核对输入单位。"
-        )
+        if anomaly_cause == "unit_mismatch":
+            summary = (
+                f"疑似输入单位错配或量级异常：方案 {'、'.join(anomalous_option_ids)} 触发 10 倍基线放大或极端 ROI 红线，"
+                "已拦截推荐并要求核对输入单位。"
+            )
+        else:
+            summary = (
+                f"商业假设过乐观或预算与基线量级不匹配：方案 {'、'.join(anomalous_option_ids)} 的隐含获客成本过低或 ROI 超过 100 倍上限，"
+                "已拦截推荐并要求核对预期增幅与覆盖基线。"
+            )
     elif dominated_option_ids:
         summary = (
             f"经济学理智门禁拦截 {len(dominated_option_ids)} 个负回报或单位成本畸高方案（{'、'.join(dominated_option_ids)}），已防止亏本方案击败维持现状。"
@@ -682,7 +796,9 @@ def run_economic_sanity_audit(
     return {
         "passed": len(dominated_option_ids) == 0 and not magnitude_anomaly,
         "magnitude_anomaly": magnitude_anomaly,
+        "anomaly_cause": anomaly_cause,
         "anomalous_option_ids": anomalous_option_ids,
+        "diagnostic_hints": diagnostic_hints,
         "allow_negative_roi_subsidy": allow_subsidy,
         "dominated_option_ids": dominated_option_ids,
         "findings": findings,
