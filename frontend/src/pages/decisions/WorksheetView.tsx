@@ -735,6 +735,7 @@ export function WorksheetView() {
 
           {promoteOpen && canPromote && (
             <WorksheetPromoteDrawer
+              worksheetId={worksheet.worksheet_id}
               parameters={worksheet.parameters}
               catalogMetrics={catalogMetrics}
               title={promoteTitle}

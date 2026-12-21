@@ -370,6 +370,83 @@ def _slugify_param_key(col: str, seen_keys: set[str], *, prefix: str = "measured
         idx += 1
 
 
+def _normalize_percent_scale_if_needed(
+    val: float,
+    *,
+    lo: float | None = None,
+    hi: float | None = None,
+    std: float | None = None,
+    unit: str = "",
+    dim: DimensionKind = "scalar",
+) -> tuple[float, float | None, float | None, float | None, bool]:
+    """将 0–100 百分数口径的纯比率实测指标（如 TEEP=63.088 表示 63.088%）规范化为 0–1 小数比率，
+    防止工作表内同一页同时混用 0–1 与 0–100 两种百分比尺度，或前端展示重复乘 100。
+    """
+    u = str(unit or "").strip()
+    if "/" in u or "每" in u:
+        return val, lo, hi, std, False
+    if dim != "rate" and u not in ("%", "％", "比例"):
+        return val, lo, hi, std, False
+    peak = max(
+        abs(val),
+        abs(lo) if lo is not None else 0.0,
+        abs(hi) if hi is not None else 0.0,
+    )
+    if 1.5 < peak <= 1000.0:
+        return (
+            val / 100.0,
+            (lo / 100.0) if lo is not None else None,
+            (hi / 100.0) if hi is not None else None,
+            (std / 100.0) if std is not None else None,
+            True,
+        )
+    return val, lo, hi, std, False
+
+
+def _infer_worksheet_param_role(p: Parameter, *, has_binding: bool = False) -> Literal["historical_fact", "effect_assumption", "business_param"]:
+    """推断工作表参数在受管模型中的角色：实测基线 / 预期效果假设 / 业务决策参数。"""
+    if has_binding or p.provenance == "measured":
+        return "historical_fact"
+    dim = p.resolved_dimension()
+    txt = f"{p.key} {p.label}".lower()
+    if dim in ("rate_per_duration", "rate_per_count"):
+        return "effect_assumption"
+    if any(
+        tok in txt
+        for tok in (
+            "提升",
+            "降幅",
+            "改善",
+            "弹性",
+            "转化",
+            "流失",
+            "波动",
+            "每加班",
+            "每提高",
+            "uplift",
+            "lift",
+            "gain",
+            "elasticity",
+            "churn",
+            "decay",
+            "impact",
+            "effect",
+            "recovery",
+        )
+    ):
+        return "effect_assumption"
+    if any(tok in txt for tok in ("基准", "当前", "历史", "实测", "baseline", "current_")):
+        return "historical_fact"
+    return "business_param"
+
+
+def _is_pure_percent_param(p: Parameter) -> bool:
+    u = str(p.unit or "").strip()
+    if "/" in u or "每" in u:
+        return False
+    return u in ("%", "％", "比例") or p.resolved_dimension() == "rate"
+
+
 def _default_range(value: float, dim: DimensionKind) -> tuple[float, float]:
     if dim == "rate":
         lo = max(0.0, round(value - max(0.05, abs(value) * 0.6), 4)) if value >= 0 else max(-0.5, round(value - 0.1, 4))
@@ -507,7 +584,11 @@ async def _collect_measured_parameters(
             cnt = int(h.get("count") or 1)
             min_v = _safe_float(h.get("min"))
             max_v = _safe_float(h.get("max"))
+            val, min_v, max_v, _, pct_norm = _normalize_percent_scale_if_needed(
+                val, lo=min_v, hi=max_v, unit=unit, dim=dim
+            )
             range_note = f"（区间 {min_v:g}～{max_v:g}）" if (min_v is not None and max_v is not None and max_v > min_v) else ""
+            scale_note = "；已将百分数折算为 0–1 比率" if pct_norm else ""
             measured.append(
                 Parameter(
                     key=key,
@@ -518,7 +599,7 @@ async def _collect_measured_parameters(
                     source=f"问数轮次 {turn.turn_id[:8]} · {src_name}.{col}",
                     range=_default_range(val, dim),
                     dimension=dim,
-                    note=f"来自问数快照近 {cnt} 期实测{'均值' if cnt > 1 else '值'}{range_note}",
+                    note=f"来自问数快照近 {cnt} 期实测{'均值' if cnt > 1 else '值'}{range_note}{scale_note}",
                     evidence_grade="deterministic_formula",
                     evidence_source=f"turn://{turn.turn_id}",
                 )
@@ -565,6 +646,14 @@ async def _collect_measured_parameters(
         dim = infer_dimension(unit=hist.unit, key=hist.key, label=hist.name)
         norm_hist_unit = _normalize_unit(hist.unit)
 
+        # 统一百分比实测口径：若 SQL 指标按 0–100 百分数存储（如 TEEP=63.088），规范为 0–1 小数比率
+        p10_raw = _safe_float(st.get("p10"))
+        p90_raw = _safe_float(st.get("p90"))
+        std_raw = _safe_float(st.get("std"))
+        val, p10_norm, p90_norm, std_norm, was_pct_scaled = _normalize_percent_scale_if_needed(
+            val, lo=p10_raw, hi=p90_raw, std=std_raw, unit=norm_hist_unit, dim=dim
+        )
+
         # C2：优先使用预测区间（未来导向问题）或历史 P10–P90 分位数，取代固定 0.5–1.5 倍区间
         param_range = _default_range(val, dim)
         param_dist: dict[str, Any] | None = None
@@ -580,19 +669,27 @@ async def _collect_measured_parameters(
             except Exception:  # noqa: BLE001
                 fc_obj = None
         if fc_obj is not None and float(getattr(fc_obj, "p90", 0.0)) > float(getattr(fc_obj, "p10", 0.0)):
-            fc_p10 = round(float(fc_obj.p10), 4)
-            fc_p50 = round(float(fc_obj.p50), 4)
-            fc_p90 = round(float(fc_obj.p90), 4)
-            fc_std = round(max(1e-6, float(getattr(fc_obj, "std", (fc_p90 - fc_p10) / 3.29))), 4)
+            fc_p50_raw = float(fc_obj.p50)
+            fc_p10_raw = float(fc_obj.p10)
+            fc_p90_raw = float(fc_obj.p90)
+            fc_std_raw = max(1e-6, float(getattr(fc_obj, "std", (fc_p90_raw - fc_p10_raw) / 3.29)))
+            fc_p50_n, fc_p10_n, fc_p90_n, fc_std_n, fc_scaled = _normalize_percent_scale_if_needed(
+                fc_p50_raw, lo=fc_p10_raw, hi=fc_p90_raw, std=fc_std_raw, unit=norm_hist_unit, dim=dim
+            )
+            fc_p10 = round(float(fc_p10_n if fc_p10_n is not None else fc_p10_raw), 4)
+            fc_p50 = round(float(fc_p50_n), 4)
+            fc_p90 = round(float(fc_p90_n if fc_p90_n is not None else fc_p90_raw), 4)
+            fc_std = round(max(1e-6, float(fc_std_n if fc_std_n is not None else fc_std_raw)), 4)
+            was_pct_scaled = was_pct_scaled or fc_scaled
             val = fc_p50 if fc_p50 > 0 else val
             param_range = (fc_p10, fc_p90)
             param_dist = {"kind": "normal", "mean": fc_p50, "std": fc_std, "low": fc_p10, "high": fc_p90, "enabled": True}
             dist_source = "forecast"
             dist_note = getattr(fc_obj, "note", "") or "区间预测（P10–P90）"
         else:
-            p10_v = _safe_float(st.get("p10"))
-            p90_v = _safe_float(st.get("p90"))
-            std_v = _safe_float(st.get("std"))
+            p10_v = p10_norm
+            p90_v = p90_norm
+            std_v = std_norm
             if hist_count >= 3 and p10_v is not None and p90_v is not None and p90_v > p10_v:
                 param_range = (round(p10_v, 4), round(p90_v, 4))
                 eff_std = round(std_v if (std_v is not None and std_v > 0) else (p90_v - p10_v) / 3.29, 4)
@@ -606,6 +703,8 @@ async def _collect_measured_parameters(
                 }
                 dist_source = "history"
                 dist_note = f"历史 {hist_count} 期（P10–P90）"
+        if was_pct_scaled:
+            dist_note = f"{dist_note} · 已按 0–1 比率规范化" if dist_note else "已按 0–1 比率规范化"
 
         target_key = "baseline_metric"
         if target_key in seen_keys:
@@ -2196,20 +2295,27 @@ def promote_worksheet_to_model(
     facts: list[FactDef] = []
     for p in ws.parameters:
         binding = bindings.get(p.key)
-        if not binding and p.provenance == "measured" and "metric://" in p.source:
-            m = re.search(r"(metric://[a-zA-Z0-9_.-]+)", p.source)
-            if m:
-                binding = m.group(1)
+        if not binding and p.provenance == "measured":
+            for src_cand in (p.evidence_source or "", p.source or ""):
+                m = re.search(r"(metric://[a-zA-Z0-9_.-]+)", src_cand)
+                if m:
+                    binding = m.group(1)
+                    break
+        pure_pct = _is_pure_percent_param(p) and abs(float(p.value)) <= 2.0
+        role = _infer_worksheet_param_role(p, has_binding=bool(binding))
         facts.append(
             FactDef(
                 key=p.key,
                 label=p.label,
-                unit=p.unit,
+                unit="%" if pure_pct else p.unit,
                 dimension=p.resolved_dimension(),
+                role=role,
                 binding=binding,
                 default=p.value,
                 required=True,
-                is_percent=(p.resolved_dimension() == "rate" or p.unit == "%"),
+                is_percent=pure_pct,
+                min=-1.0 if pure_pct else None,
+                max=5.0 if pure_pct else None,
                 hint=p.note or p.source,
                 evidence_grade=p.evidence_grade,
                 evidence_source=p.evidence_source or (p.source if p.provenance == "measured" else None),
@@ -2561,10 +2667,360 @@ def simulate_worksheet(
     )
 
 
+def _promo_tokenize(text: str) -> set[str]:
+    low = str(text or "").lower()
+    parts = re.findall(r"[a-z0-9]+|[\u4e00-\u9fff]{1,}", low)
+    stop = {"基准", "当前", "历史", "实测", "指标", "周期", "口径", "默认", "参数", "平均", "加权", "比例", "率"}
+    out: set[str] = set()
+    for p in parts:
+        if p in stop:
+            continue
+        if len(p) == 1 and re.match(r"^[\u4e00-\u9fff]$", p):
+            continue
+        out.add(p)
+        if re.match(r"^[\u4e00-\u9fff]{3,}$", p):
+            for i in range(len(p) - 1):
+                bg = p[i : i + 2]
+                if bg not in stop:
+                    out.add(bg)
+    return out
+
+
+def _promo_dims_compatible(p_dim: DimensionKind, m_dim: DimensionKind, *, p_unit: str, m_unit: str) -> bool:
+    if "/" in p_unit or "每" in p_unit:
+        return p_dim == m_dim and ("/" in m_unit or "每" in m_unit)
+    if p_dim == m_dim:
+        return True
+    if p_dim == "rate" or m_dim == "rate":
+        return p_dim == m_dim or (p_dim == "rate" and m_dim in ("scalar", "unknown"))
+    if p_dim in ("scalar", "unknown") or m_dim in ("scalar", "unknown"):
+        return True
+    if p_dim == "unit_value" and m_dim == "currency":
+        return True
+    return False
+
+
+def _infer_domain_and_approver(problem: str, param_labels: list[str]) -> tuple[str, str]:
+    hay = f"{problem} {' '.join(param_labels)}".lower()
+    if any(k in hay for k in ("产线", "排产", "排程", "teep", "oee", "达成率", "工单", "产能", "班次", "外协", "良率")):
+        return "制造业与生产运营", "生产计划经理与制造总监联合审批"
+    if any(k in hay for k in ("库存", "呆滞", "采购", "供应商", "物料", "交期", "bom")):
+        return "供应链与采购管理", "供应链总监与财务经理联合审批"
+    if any(k in hay for k in ("客流", "门店", "园区", "活动", "促销", "定价", "客单", "复购", "续费")):
+        return "商业运营与增长", "运营负责人与财务分析联合审批"
+    if any(k in hay for k in ("sla", "客服", "工单响应", "排班", "算力", "延迟", "故障")):
+        return "运营服务与基础设施", "运营交付总监与技术负责人审批"
+    return "企业自定义", "业务负责人与财务分析联合审批"
+
+
+async def suggest_worksheet_promotion(
+    ws: Worksheet,
+    *,
+    ports: DecisionPorts | None = None,
+    use_llm: bool = True,
+) -> dict[str, Any]:
+    """智能识别工作表升级为受管模型所需的名称、领域、审批角色、受管语义指标绑定与硬约束，
+    所有建议均经过目录存在性、量纲兼容性与 AST 语法确定性校验，最终交由人工确认后生效。
+    """
+    eff_ports = ports or get_decision_ports()
+    principal = eff_ports.current_principal()
+
+    try:
+        all_metrics = [m for m in await eff_ports.catalog.list_metrics(principal=principal) if m.actionable]
+    except Exception:  # noqa: BLE001
+        all_metrics = []
+    try:
+        all_entities = await eff_ports.catalog.list_entities(principal=principal)
+    except Exception:  # noqa: BLE001
+        all_entities = []
+
+    metric_by_key = {m.key: m for m in all_metrics}
+    metric_dims = {
+        m.key: infer_dimension(unit=m.unit, key=m.key, label=m.name) for m in all_metrics
+    }
+    param_by_key = {p.key: p for p in ws.parameters}
+    param_roles = {p.key: _infer_worksheet_param_role(p) for p in ws.parameters}
+
+    # 1. 识别已内嵌在工作表来源/证据中的受管口径（metric://...）
+    existing_metric_by_param: dict[str, str] = {}
+    for p in ws.parameters:
+        for src_cand in (p.evidence_source or "", p.source or ""):
+            m_hit = re.search(r"metric://([a-zA-Z0-9_.-]+)", src_cand)
+            if m_hit and m_hit.group(1) in metric_by_key:
+                existing_metric_by_param[p.key] = m_hit.group(1)
+                break
+
+    def_industry, def_approver = _infer_domain_and_approver(ws.problem, [p.label for p in ws.parameters])
+    out_title = _shorten_title(ws.problem, max_len=36) or ws.problem[:36]
+    out_industry = def_industry
+    out_approver = def_approver
+    generated_by: Literal["llm", "deterministic"] = "deterministic"
+    llm_bindings: dict[str, dict[str, Any]] = {}
+    llm_constraints: list[dict[str, str]] = []
+
+    # 2. 可选单次 LLM 语义识别（仅允许从真实目录 metric_key 中挑选，严禁编造指标）
+    if use_llm and ws.parameters:
+        sys_prompt = (
+            "你是企业决策治理架构师。请分析这份假设推演工作表，为其升级为「受管决策模型」提供建议配置。\n"
+            "硬性规则：\n"
+            "1. `bindings` 里的 `metric_key` 必须严格来自给定 `catalog_metrics` 的 `key`，严禁编造不存在的指标。\n"
+            "2. 仅给 `role == 'historical_fact'`（基准/历史实测类）参数绑定语义指标；"
+            "`role == 'effect_assumption'`（每加班1小时提升、外协改善幅度等行动效果假设）严禁绑定历史指标。\n"
+            "3. 绑定前必须核对量纲一致（例如百分比/比率不能绑定人次或金额）。\n"
+            "4. `hard_constraints` 里的 `expr` 必须是合法比较式且只引用给定 `formula_vars` 中的变量。\n"
+            "只输出单个 JSON 对象：{\"title\": \"...\", \"industry\": \"...\", \"approver_role\": \"...\", "
+            "\"bindings\": [{\"param_key\": \"...\", \"metric_key\": \"...\", \"confidence\": \"high|medium|low\", \"reason\": \"...\"}], "
+            "\"hard_constraints\": [{\"expr\": \"...\", \"reason\": \"...\"}]}。"
+        )
+        formula_vars = sorted(
+            {p.key for p in ws.parameters}
+            | set(ws.formulas.keys())
+            | {lk for o in ws.options for lk in o.levers}
+        )
+        user_payload = {
+            "problem": ws.problem[:240],
+            "parameters": [
+                {
+                    "key": p.key,
+                    "label": p.label,
+                    "unit": p.unit,
+                    "dimension": p.resolved_dimension(),
+                    "provenance": p.provenance,
+                    "role": param_roles[p.key],
+                    "current_source": p.source[:100],
+                    "already_metric_key": existing_metric_by_param.get(p.key),
+                }
+                for p in ws.parameters
+            ],
+            "formulas": ws.formulas,
+            "formula_vars": formula_vars,
+            "existing_hard_constraints": ws.hard_constraints,
+            "catalog_metrics": [
+                {
+                    "key": m.key,
+                    "name": m.name,
+                    "unit": m.unit,
+                    "dimension": metric_dims[m.key],
+                    "description": (m.description or "")[:80],
+                }
+                for m in all_metrics[:40]
+            ],
+            "catalog_entities": [
+                {"key": e.key, "label": e.label, "description": (e.description or "")[:60]}
+                for e in all_entities[:20]
+            ],
+        }
+        try:
+            parsed, model_id, _ = await eff_ports.llm.complete_json(
+                sys_prompt,
+                json.dumps(user_payload, ensure_ascii=False),
+                temperature=0.0,
+                timeout_s=25.0,
+            )
+            if isinstance(parsed, Mapping) and model_id is not None:
+                generated_by = "llm"
+                if isinstance(parsed.get("title"), str) and parsed["title"].strip():
+                    out_title = parsed["title"].strip()[:60]
+                if isinstance(parsed.get("industry"), str) and parsed["industry"].strip():
+                    out_industry = parsed["industry"].strip()[:40]
+                if isinstance(parsed.get("approver_role"), str) and parsed["approver_role"].strip():
+                    out_approver = parsed["approver_role"].strip()[:60]
+                if isinstance(parsed.get("bindings"), list):
+                    for item in parsed["bindings"]:
+                        if not isinstance(item, Mapping):
+                            continue
+                        pk = str(item.get("param_key") or "").strip()
+                        mk = str(item.get("metric_key") or "").strip()
+                        if pk in param_by_key and mk in metric_by_key:
+                            llm_bindings[pk] = {
+                                "metric_key": mk,
+                                "confidence": str(item.get("confidence") or "medium").lower(),
+                                "reason": str(item.get("reason") or "由模型语义匹配推荐").strip()[:120],
+                            }
+                if isinstance(parsed.get("hard_constraints"), list):
+                    for item in parsed["hard_constraints"][:8]:
+                        if isinstance(item, Mapping):
+                            expr = str(item.get("expr") or "").strip()
+                            reason = str(item.get("reason") or "建议补充业务硬红线").strip()[:120]
+                            if expr:
+                                llm_constraints.append({"expr": expr, "reason": reason})
+                        elif isinstance(item, str) and item.strip():
+                            llm_constraints.append({"expr": item.strip(), "reason": "建议补充业务硬红线"})
+        except Exception:  # noqa: BLE001
+            pass
+
+    # 3. 确定性校验与兜底匹配（确保零幻觉、量纲一致、效果假设不误绑）
+    suggested_bindings: list[dict[str, Any]] = []
+    unmatched_params: list[dict[str, Any]] = []
+    used_metric_keys: set[str] = set()
+
+    for p in ws.parameters:
+        role = param_roles[p.key]
+        p_dim = p.resolved_dimension()
+        ex_mk = existing_metric_by_param.get(p.key)
+
+        if ex_mk and ex_mk in metric_by_key:
+            m = metric_by_key[ex_mk]
+            m_dim = metric_dims[ex_mk]
+            dim_ok = _promo_dims_compatible(p_dim, m_dim, p_unit=p.unit, m_unit=m.unit)
+            used_metric_keys.add(ex_mk)
+            suggested_bindings.append(
+                {
+                    "param_key": p.key,
+                    "param_label": p.label,
+                    "param_unit": p.unit,
+                    "param_dimension": p_dim,
+                    "param_role": "historical_fact",
+                    "binding": f"metric://{m.key}",
+                    "metric_key": m.key,
+                    "metric_name": m.name,
+                    "metric_unit": m.unit,
+                    "metric_dimension": m_dim,
+                    "dimension_ok": dim_ok,
+                    "confidence": "high",
+                    "already_bound": True,
+                    "recommended": dim_ok,
+                    "reason": f"工作表已引用该受管口径「{m.name}」，升级后评估将自动拉取最新实测值",
+                }
+            )
+            continue
+
+        if role == "effect_assumption":
+            unmatched_params.append(
+                {
+                    "param_key": p.key,
+                    "param_label": p.label,
+                    "param_role": role,
+                    "reason": "属于行动效果假设（非历史实测指标），建议保持手工设定或结合试点实验校准，不绑定历史口径",
+                }
+            )
+            continue
+
+        chosen_mk: str | None = None
+        chosen_conf = "medium"
+        chosen_reason = ""
+
+        llm_pick = llm_bindings.get(p.key)
+        if llm_pick:
+            mk = llm_pick["metric_key"]
+            m = metric_by_key[mk]
+            m_dim = metric_dims[mk]
+            if _promo_dims_compatible(p_dim, m_dim, p_unit=p.unit, m_unit=m.unit):
+                chosen_mk = mk
+                chosen_conf = llm_pick["confidence"] if llm_pick["confidence"] in ("high", "medium", "low") else "medium"
+                chosen_reason = llm_pick["reason"]
+
+        if chosen_mk is None and role == "historical_fact" and all_metrics:
+            p_toks = _promo_tokenize(f"{p.key} {p.label}")
+            best: tuple[int, str] | None = None
+            for m in all_metrics:
+                if m.key in used_metric_keys:
+                    continue
+                if not _promo_dims_compatible(p_dim, metric_dims[m.key], p_unit=p.unit, m_unit=m.unit):
+                    continue
+                m_toks = _promo_tokenize(f"{m.key} {m.name} {' '.join(m.aliases or [])}")
+                ov = len(p_toks & m_toks)
+                if m.key.lower() == p.key.lower():
+                    ov += 10
+                if ov > 0 and (best is None or ov > best[0]):
+                    best = (ov, m.key)
+            if best is not None:
+                chosen_mk = best[1]
+                chosen_conf = "high" if best[0] >= 3 else "medium"
+                chosen_reason = f"按名称与量纲（{p_dim}）自动匹配受管口径「{metric_by_key[chosen_mk].name}」"
+
+        if chosen_mk and chosen_mk in metric_by_key:
+            m = metric_by_key[chosen_mk]
+            m_dim = metric_dims[chosen_mk]
+            used_metric_keys.add(chosen_mk)
+            suggested_bindings.append(
+                {
+                    "param_key": p.key,
+                    "param_label": p.label,
+                    "param_unit": p.unit,
+                    "param_dimension": p_dim,
+                    "param_role": role,
+                    "binding": f"metric://{m.key}",
+                    "metric_key": m.key,
+                    "metric_name": m.name,
+                    "metric_unit": m.unit,
+                    "metric_dimension": m_dim,
+                    "dimension_ok": True,
+                    "confidence": chosen_conf,
+                    "already_bound": False,
+                    "recommended": True,
+                    "reason": chosen_reason,
+                }
+            )
+        else:
+            unmatched_params.append(
+                {
+                    "param_key": p.key,
+                    "param_label": p.label,
+                    "param_role": role,
+                    "reason": (
+                        "目录中暂未找到量纲与语义完全匹配的受管指标，升级后可在评估表单中手工填报"
+                        if role == "historical_fact"
+                        else "属于业务配置参数（如预算、单价、工时上限），评估时按具体场景由业务人员输入"
+                    ),
+                }
+            )
+
+    # 4. 校验并合并硬约束（保留原工作表硬约束 + 过滤掉语法或变量非法的 AI 建议）
+    known_vars = {p.key for p in ws.parameters} | set(ws.formulas.keys()) | {lk for o in ws.options for lk in o.levers}
+    var_dims_all: dict[str, DimensionKind] = {p.key: p.resolved_dimension() for p in ws.parameters}
+    for o in ws.options:
+        for lk in o.levers:
+            lm = o.lever_meta.get(lk) or {}
+            var_dims_all.setdefault(lk, infer_dimension(unit=lm.get("unit"), key=lk, label=lm.get("label")))
+
+    suggested_constraints: list[dict[str, Any]] = []
+    seen_exprs: set[str] = set()
+    for c_expr in ws.hard_constraints:
+        cs = str(c_expr or "").strip()
+        if cs and cs not in seen_exprs:
+            seen_exprs.add(cs)
+            suggested_constraints.append({"expr": cs, "reason": "继承自当前工作表已验证硬约束", "existing": True})
+    for item in llm_constraints:
+        cs = item["expr"]
+        if not cs or cs in seen_exprs:
+            continue
+        try:
+            validate_expression_ast(cs)
+            refs = _collect_referenced_names({}, [cs])
+            if not refs or not refs.issubset(known_vars):
+                continue
+            dim_chk = validate_formula_dimensions(ws.formulas, var_dims_all, [cs])
+            if not dim_chk.get("ok"):
+                continue
+            seen_exprs.add(cs)
+            suggested_constraints.append({"expr": cs, "reason": item["reason"], "existing": False})
+        except ConstraintSyntaxError:
+            continue
+
+    rec_cnt = sum(1 for b in suggested_bindings if b["recommended"])
+    summary = (
+        f"已识别 {rec_cnt} 项可绑定受管语义指标（升级后评估自动取数）、"
+        f"{len(unmatched_params)} 项建议保持手工/场景填报，请逐项核对确认后再创建受管模型草稿。"
+    )
+    return {
+        "worksheet_id": ws.worksheet_id,
+        "generated_by": generated_by,
+        "title": out_title,
+        "industry": out_industry,
+        "approver_role": out_approver,
+        "suggested_bindings": suggested_bindings,
+        "unmatched_params": unmatched_params,
+        "suggested_hard_constraints": suggested_constraints,
+        "summary": summary,
+    }
+
+
 __all__ = [
     "create_worksheet",
     "evaluate_worksheet",
     "promote_worksheet_to_model",
     "rebuild_worksheet",
     "simulate_worksheet",
+    "suggest_worksheet_promotion",
 ]

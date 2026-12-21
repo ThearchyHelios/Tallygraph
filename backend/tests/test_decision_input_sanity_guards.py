@@ -454,3 +454,160 @@ async def test_venue_event_ops_min_cac_floor_catches_low_cac_even_under_100x_roi
     assert out_open.status == "RECOMMENDED"
     assert out_open.recommended_option_id == "OPT-1"
 
+
+@pytest.mark.asyncio
+async def test_worksheet_percent_normalization_and_suggest_promotion_guardrails(tmp_path) -> None:
+    """验证工作表 0–100 百分数指标归一化（TEEP）、复合单位保护，以及升级受管模型 AI 语义识别与确定性守卫。"""
+    from agentlab_harness.decision import (
+        OptionDef,
+        Parameter,
+        Worksheet,
+        WorksheetObjective,
+        promote_worksheet_to_model,
+        suggest_worksheet_promotion,
+    )
+    from agentlab_harness.decision.explore import _normalize_percent_scale_if_needed
+    from agentlab_harness.decision.ports import EntityInfo, MetricInfo
+
+    # 1. 0–100 百分数指标归一化（如 TEEP=63.088, P10=1.148, P90=93.284 -> 0–1 小数比率）
+    v, lo, hi, std, scaled = _normalize_percent_scale_if_needed(63.088, lo=1.148, hi=93.284, std=20.0, unit="%", dim="rate")
+    assert scaled is True
+    assert v == pytest.approx(0.63088, rel=1e-4)
+    assert lo == pytest.approx(0.01148, rel=1e-4)
+    assert hi == pytest.approx(0.93284, rel=1e-4)
+    assert std == pytest.approx(0.20, rel=1e-4)
+
+    # 0–1 小数比率不重复缩放；复合单位 比例/小时 不缩放
+    v2, _, _, _, scaled2 = _normalize_percent_scale_if_needed(0.6553, lo=0.356, hi=0.858, unit="%", dim="rate")
+    assert scaled2 is False and v2 == pytest.approx(0.6553)
+    v3, _, _, _, scaled3 = _normalize_percent_scale_if_needed(2.5, lo=1.0, hi=4.0, unit="比例/小时", dim="rate_per_duration")
+    assert scaled3 is False and v3 == pytest.approx(2.5)
+
+    # 2. 构造类似产线排程工作表（含实测达成率、TEEP、复合斜率假设与效果假设）
+    ws = Worksheet(
+        worksheet_id="ws_test_promote_sug",
+        problem="软饰产线当班计划达成率偏低，加班、外协与排程调整怎么选？",
+        parameters=[
+            Parameter(
+                key="baseline_metric",
+                label="基准软饰产线当班计划达成率（加权）",
+                unit="%",
+                value=0.6553,
+                provenance="measured",
+                source="受管口径「软饰产线当班计划达成率（加权）」（metric://plan_achievement_rate）",
+                range=(0.356, 0.858),
+                dimension="rate",
+                evidence_source="metric://plan_achievement_rate",
+            ),
+            Parameter(
+                key="teep_base",
+                label="基准TEEP（日/周期修正口径）",
+                unit="%",
+                value=0.6309,
+                provenance="assumption",
+                source="用户填写",
+                range=(0.0115, 0.9328),
+                dimension="rate",
+            ),
+            Parameter(
+                key="overtime_gain_per_h",
+                label="每加班1小时计划达成率提升",
+                unit="比例/小时",
+                value=0.025,
+                provenance="assumption",
+                source="AI 建议值",
+                range=(0.01, 0.04),
+                dimension="rate_per_duration",
+            ),
+            Parameter(
+                key="outsource_gain",
+                label="外协分担比例每提高10%的达成率提升",
+                unit="比例/比例",
+                value=0.4,
+                provenance="assumption",
+                source="AI 建议值",
+                range=(0.25, 0.5),
+                dimension="rate",
+            ),
+        ],
+        options=[
+            OptionDef(option_id="OPT-1", summary="周末加班补产", levers={"ot_hours": 4.0, "out_ratio": 0.0}),
+            OptionDef(option_id="OPT-2", summary="维持现状", is_baseline=True, levers={"ot_hours": 0.0, "out_ratio": 0.0}),
+        ],
+        formulas={
+            "plan_achievement": "min(1.0, baseline_metric + overtime_gain_per_h * ot_hours + outsource_gain * out_ratio)",
+        },
+        objectives=[WorksheetObjective(key="plan_achievement", label="计划达成率", unit="%", direction="maximize", weight=1.0)],
+        hard_constraints=["plan_achievement >= 0.5"],
+        outcome_key="plan_achievement",
+        ui_metrics=[UiMetricSpec(key="plan_achievement", label="计划达成率", unit="%", format="percent", direction="maximize")],
+    )
+
+    class _FakeCatalog:
+        async def list_metrics(self, *, principal=None):
+            return [
+                MetricInfo(key="plan_achievement_rate", name="软饰产线当班计划达成率（加权）", unit="%", actionable=True),
+                MetricInfo(key="teep", name="TEEP（日/周期修正口径）", unit="%", actionable=True),
+                MetricInfo(key="daily_output_qty", name="产线日产量", unit="件", actionable=True),
+            ]
+
+        async def list_entities(self, *, principal=None):
+            return [EntityInfo(key="prod_line", label="软饰产线", constraint_count=1, action_count=0)]
+
+        async def list_tables(self, *, principal=None):
+            return []
+
+        async def get_metric_history(self, metric_key, *, limit=60, principal=None):
+            return None
+
+    # 模拟 LLM 给出合理绑定 + 故意试图把产量(件)错绑到效果假设 + 故意给非法公式变量约束
+    class _MockSuggestLLM:
+        async def complete_json(self, system: str, user: str, *, temperature: float = 0.0, timeout_s: float = 25.0):
+            return (
+                {
+                    "title": "软饰产线计划达成率排程决策模型",
+                    "industry": "制造业与生产运营",
+                    "approver_role": "生产计划经理与制造总监联合审批",
+                    "bindings": [
+                        {"param_key": "baseline_metric", "metric_key": "plan_achievement_rate", "confidence": "high", "reason": "直接对应计划达成率"},
+                        {"param_key": "teep_base", "metric_key": "teep", "confidence": "high", "reason": "匹配受管 TEEP 口径"},
+                        {"param_key": "overtime_gain_per_h", "metric_key": "daily_output_qty", "confidence": "high", "reason": "错误尝试"},
+                        {"param_key": "outsource_gain", "metric_key": "nonexistent_metric", "confidence": "high", "reason": "幻觉指标"},
+                    ],
+                    "hard_constraints": [
+                        {"expr": "plan_achievement >= 0.70", "reason": "达标红线"},
+                        {"expr": "hallucinated_var <= 10", "reason": "不存在的变量应被过滤"},
+                    ],
+                },
+                "mock-llm",
+                "",
+            )
+
+    ports = replace(get_decision_ports(), catalog=_FakeCatalog(), llm=_MockSuggestLLM())
+    sug = await suggest_worksheet_promotion(ws, ports=ports, use_llm=True)
+
+    assert sug["generated_by"] == "llm"
+    assert sug["industry"] == "制造业与生产运营"
+    by_pk = {b["param_key"]: b for b in sug["suggested_bindings"]}
+    assert by_pk["baseline_metric"]["binding"] == "metric://plan_achievement_rate"
+    assert by_pk["baseline_metric"]["already_bound"] is True
+    assert by_pk["teep_base"]["binding"] == "metric://teep"
+    assert by_pk["teep_base"]["dimension_ok"] is True
+    # 效果假设严禁进入推荐绑定，且幻觉指标/非法变量硬约束必须被确定性守卫过滤
+    assert "overtime_gain_per_h" not in by_pk
+    assert "outsource_gain" not in by_pk
+    assert {u["param_key"] for u in sug["unmatched_params"]} == {"overtime_gain_per_h", "outsource_gain"}
+    c_exprs = [c["expr"] for c in sug["suggested_hard_constraints"]]
+    assert "plan_achievement >= 0.5" in c_exprs
+    assert "plan_achievement >= 0.70" in c_exprs
+    assert "hallucinated_var <= 10" not in c_exprs
+
+    # 升级模型时，复合单位 比例/小时 与 比例/比例 不应被标为纯 is_percent=True
+    promoted = promote_worksheet_to_model(ws, fact_bindings={"teep_base": "metric://teep"})
+    f_by_k = {f.key: f for f in promoted.facts}
+    assert f_by_k["baseline_metric"].is_percent is True and f_by_k["baseline_metric"].role == "historical_fact"
+    assert f_by_k["teep_base"].binding == "metric://teep" and f_by_k["teep_base"].is_percent is True
+    assert f_by_k["overtime_gain_per_h"].is_percent is False and f_by_k["overtime_gain_per_h"].role == "effect_assumption"
+    assert f_by_k["outsource_gain"].is_percent is False and f_by_k["outsource_gain"].role == "effect_assumption"
+
+

@@ -59,6 +59,7 @@ from agentlab_harness.decision.explore import (
     promote_worksheet_to_model,
     rebuild_worksheet,
     simulate_worksheet,
+    suggest_worksheet_promotion,
 )
 from agentlab_harness.decision.grounding import (
     FactGroundingResolver,
@@ -345,6 +346,7 @@ __all__ = [
     "simulate_worksheet",
     "solve_linear_program",
     "submit_for_approval",
+    "suggest_worksheet_promotion",
     "unregister_plausibility_rule",
     "utc_iso",
     "validate_expression_ast",
