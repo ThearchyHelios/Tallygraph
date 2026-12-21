@@ -56,6 +56,7 @@
 - 应用：从已发布版本派生入口表单、视图、待办和动作 → [应用](docs/zh-CN/apps.md)
 - 写外部系统：确认卡、幂等键，结果未知不自动重发 → [写外部系统](docs/zh-CN/apps.md#写外部系统)
 - 对外集成：入站钩子、访问密钥、分享链接、嵌入门户 → [对外集成](docs/zh-CN/apps.md#对外集成)
+- Full Harness 框架与跨项目嵌入：无头 REST/SSE、OpenAI 兼容 `/api/v1/*` 网关、MCP（HTTP 与 `mcp-stdio`）、A2A、HMAC 出站 Webhook、Python/TS SDK、CLI/TUI 与外部项目嵌入式集成 → [Full Harness 指南](docs/zh-CN/harness.md) · [示例工程](examples/README.md)
 - 定时任务、事件触发与通知 → [定时与通知](docs/zh-CN/schedules.md)
 
 **运维与安全**
@@ -96,6 +97,8 @@ conda env create -f environment.yml   # 首次：创建 agentlab 环境并安装
 | [数据目录](docs/zh-CN/data-catalog.md) | 目录记什么、起草与审阅、导出导入、数据剖析、SQL 检查、大库探查范围、结构与取值变化、标准业务实体桥 |
 | [工具、MCP 与能力登记](docs/zh-CN/tools.md) | 工具种类、审批档位、能力治理、写入能力的限制、登记端点、网络规则 |
 | [应用](docs/zh-CN/apps.md) | 生成应用、视图与印章、流程与待办、写外部系统、填报登记、个人应用、对外集成 |
+| [Full Harness 与跨项目嵌入](docs/zh-CN/harness.md) | 嵌入式 `Harness` 运行时、自定义工具与 Hook、OpenAI `/api/v1/*` 网关、MCP（HTTP 与 `mcp-stdio`）、A2A、出站 Webhook、Python/TS SDK、CLI/TUI 与外部集成示例 |
+| [企业决策智能扩展架构](docs/zh-CN/decision-intelligence.md) | 方案 A 无头决策治理内核蓝图、`DecisionRequest`/`DecisionOutput` 契约、7 阶段 Gate 状态机、四阶垂直求解器规范、业务角色决策 UI 规范与 P0–P2 演进路线 |
 | [回归评测与口径账本](docs/zh-CN/evaluation-and-ledger.md) | 题集与本体穿透对照、评测结果、逐个数标口径、按口径出具、对账、沉淀、召回、指标本体拓扑 |
 | [定时任务、事件触发与通知](docs/zh-CN/schedules.md) | 定时任务、事件触发、通知渠道与邮件、可订阅的事件 |
 | **部署运维** | |

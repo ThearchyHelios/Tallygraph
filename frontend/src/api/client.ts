@@ -41,6 +41,9 @@ import { capabilities, endpoints, notify } from './capabilities'
 import { blueprints, files, personal, templates } from './blueprints'
 // 问数据的一轮在服务端跑（编排完善第 1 波）：发起、看、停，实时流在 chatTurns.ts 的 streamChatTurn
 import { chatTurns } from './chatTurns'
+import { decisions } from './decisions'
+import { harness } from './harness'
+import { jobs } from './jobs'
 import { ontology } from './ontology'
 import { semanticMetrics } from './semanticMetrics'
 
@@ -192,6 +195,23 @@ export interface TableSchema {
   comment: string | null
   /** 老后端没有，只有 detail */
   columns?: SchemaColumn[]
+}
+
+export interface TableSampleOut {
+  columns: string[]
+  rows: unknown[][]
+  masked?: string[]
+  masked_columns?: string[]
+  total?: number
+  note?: string
+  items?: Record<string, unknown>[]
+}
+
+export interface InferCodesOut {
+  codes?: Record<string, string>
+  inferred?: Record<string, string>
+  mappings?: Record<string, string>
+  items?: { code: string; value?: string; meaning?: string; label?: string }[]
 }
 
 /** 知识库检索的一条命中 */
@@ -364,6 +384,35 @@ export const api = {
     /** 一张表的结构，带结构化的列信息，不用再去解析 detail 文本 */
     tableSchema: (id: string, table: string) =>
       get<TableSchema>(`/datasources/${id}/schema?table=${encodeURIComponent(table)}`),
+    /** 表前 N 行脱敏样例数据预览 */
+    sample: async (id: string, tableName: string, limit = 10, opts?: RequestOptions): Promise<TableSampleOut> => {
+      const ds = encodeURIComponent(id)
+      const tb = encodeURIComponent(tableName)
+      const q = qs({ limit })
+      try {
+        return await get<TableSampleOut>(`/datasources/${ds}/tables/${tb}/sample${q}`, opts)
+      } catch (e) {
+        if (e instanceof ApiError && e.status === 404) {
+          return get<TableSampleOut>(`/datasources/${ds}/catalog/${tb}/sample${q}`, opts)
+        }
+        throw e
+      }
+    },
+    /** 枚举列码值中文含义推断 */
+    inferCodes: async (id: string, tableName: string, colName: string, existing?: Record<string, string>): Promise<InferCodesOut> => {
+      const ds = encodeURIComponent(id)
+      const tb = encodeURIComponent(tableName)
+      const col = encodeURIComponent(colName)
+      const body = existing ? { existing } : {}
+      try {
+        return await post<InferCodesOut>(`/datasources/${ds}/tables/${tb}/columns/${col}/infer-codes`, body)
+      } catch (e) {
+        if (e instanceof ApiError && e.status === 404) {
+          return post<InferCodesOut>(`/datasources/${ds}/catalog/${tb}/columns/${col}/infer-codes`, body)
+        }
+        throw e
+      }
+    },
   },
 
   /**
@@ -395,6 +444,11 @@ export const api = {
     /** 用户同意后才调：preview_sha256 与服务端重算的不一致时回 409 ai_preview_stale */
     draftAi: (id: string, previewSha256: string) =>
       post<Staging>(`/datasources/imports/${encodeURIComponent(id)}/draft-ai`, { consent: true, preview_sha256: previewSha256 }),
+    draftAiBackground: (id: string, previewSha256: string) =>
+      post<import('./jobs').PlatformJob>(
+        `/datasources/imports/${encodeURIComponent(id)}/draft-ai?background=true`,
+        { consent: true, preview_sha256: previewSha256 },
+      ),
     trial: (id: string, body: { context_inputs?: Record<string, { start: string; end: string }>; signed_by?: string | null } = {}) =>
       post<Staging>(`/datasources/imports/${encodeURIComponent(id)}/trial`, body),
     commit: (id: string, body: {
@@ -669,6 +723,21 @@ export const api = {
     /** 运行中的删不了（409）；封存过的正式运行要 force，否则也是 409，detail 写明后果 */
     remove: (id: string, opts?: { force?: boolean }) =>
       del(`/runs/${id}${opts?.force ? '?force=true' : ''}`),
+    /** 多格式导出运行产物（GET /runs/{id}/export?format=xlsx|docx|svg|html） */
+    exportFile: async (runId: string, format: 'xlsx' | 'docx' | 'svg' | 'html'): Promise<{ blob: Blob; name: string | null }> => {
+      const path = `/runs/${encodeURIComponent(runId)}/export${qs({ format })}`
+      let res: Response
+      try {
+        res = await fetch(BASE + path, { headers: actorHeader() })
+      } catch (e: any) {
+        const err = new ApiError(0, NETWORK_MESSAGE, { kind: 'network', raw: `${e?.name ?? 'Error'}: ${e?.message ?? e}` })
+        report(false, err)
+        throw err
+      }
+      if (!res.ok) throw failure(res.status, res.statusText, await res.text().catch(() => ''), path)
+      report(true)
+      return { blob: await res.blob(), name: dispositionName(res.headers.get('Content-Disposition')) }
+    },
   },
 
   approvals: {
@@ -775,6 +844,8 @@ export const api = {
       get<KbDocument[]>(`/kb/documents${collection ? `?collection=${collection}` : ''}`),
     ingest: (body: { collection?: string; title?: string; content: string; source?: string }) =>
       post<KbDocument>('/kb/documents', body),
+    ingestBackground: (body: { collection?: string; title?: string; content: string; source?: string }) =>
+      post<KbDocument>('/kb/documents?background=true', body),
     /**
      * 上传一份文档。给了 onProgress 就报真实的字节进度（XHR）；字节发完以后是后端
      * 在解析、切块，那段没有进度，调用方写「处理中」，不要把条拉满冒充完成
@@ -886,6 +957,8 @@ export const api = {
      */
     judge: (runId: string, body: { units: string[]; report?: string }) =>
       post<EvidenceJudgeResult>(`/runs/${encodeURIComponent(runId)}/evidence/judge`, body),
+    judgeBackground: (runId: string, body: { units: string[]; report?: string }) =>
+      post<import('./jobs').PlatformJob>(`/runs/${encodeURIComponent(runId)}/evidence/judge?background=true`, body),
     /**
      * 推断的来源（期 4）：上传表格的一个单元格来自原表的哪一格、这次查询查的是哪一版数据、相关核对。按需算，
      * 推断不出来不是错误（200，结论在 status、reason、alert 里）。只在片段接口的查询步骤带 provenance: true 时请求；
@@ -994,6 +1067,9 @@ export const api = {
   identity,
   // 访问密钥与服务账号（下一轮第 2 波）
   accessKeys,
+  decisions,
+  harness,
+  jobs,
   // 口径账本：答案里每个数的口径标签、按口径正式出具、口径对账、可沉淀的问题（typesLedger.ts 是接口约定）
   caliberLedger,
   capabilities,
@@ -1006,8 +1082,50 @@ export const api = {
   files,
   personal,
 
-  // 问数据的一轮（服务端跑整轮：发起、看、停）
-  chatTurns,
+  // 问数据的一轮（服务端执行整轮：发起、看、停、反馈纠错与经验提炼）
+  chatTurns: {
+    ...chatTurns,
+    feedback: async (
+      turnId: string,
+      body: { rating: 'up' | 'down'; verdict?: 'up' | 'down'; reason?: string; category?: string; note?: string; comment?: string },
+    ) => {
+      const id = encodeURIComponent(turnId)
+      try {
+        return await post<{ ok?: boolean; id?: string; [k: string]: any }>(`/chat-turns/${id}/feedback`, body)
+      } catch (e) {
+        if (e instanceof ApiError && e.status === 404) {
+          return post<{ ok?: boolean; id?: string; [k: string]: any }>(`/chat/turns/${id}/feedback`, body)
+        }
+        throw e
+      }
+    },
+    distill: async (turnId: string, body?: { reason?: string; note?: string; add_to_eval?: boolean }) => {
+      const id = encodeURIComponent(turnId)
+      try {
+        return await post<{ ok?: boolean; summary?: string; message?: string; patch?: any; eval_case_id?: string; [k: string]: any }>(
+          `/chat-turns/${id}/distill`, body ?? {},
+        )
+      } catch (e) {
+        if (e instanceof ApiError && e.status === 404) {
+          return post<{ ok?: boolean; summary?: string; message?: string; patch?: any; eval_case_id?: string; [k: string]: any }>(
+            `/chat/turns/${id}/distill`, body ?? {},
+          )
+        }
+        throw e
+      }
+    },
+    pinToApp: async (turnId: string, body: { app_id?: string; title?: string; chart_mode?: string; run_id?: string }) => {
+      const id = encodeURIComponent(turnId)
+      try {
+        return await post<{ ok?: boolean; app_id?: string; page_id?: string; [k: string]: any }>(`/chat-turns/${id}/pin`, body)
+      } catch (e) {
+        if (e instanceof ApiError && e.status === 404) {
+          return post<{ ok?: boolean; app_id?: string; page_id?: string; [k: string]: any }>(`/chat/turns/${id}/pin`, body)
+        }
+        throw e
+      }
+    },
+  },
   // 业务本体：标准业务实体与跨口径指标拓扑
   ontology,
   // 独立语义指标库（SemanticMetric）：即存即生效指标卡片、在线试算与智能提取
@@ -1190,14 +1308,23 @@ const POLL_MS = 1500
 /** 不在进行中的状态：同服务端 api/runs._SETTLED，另加服务重启挂起的 suspended（轮询时没有后续事件会来） */
 const SETTLED_STATUS = new Set(['succeeded', 'failed', 'cancelled', 'interrupted', 'suspended'])
 
+export interface StreamRunHandlers {
+  onError?: (err: unknown) => void
+}
+
+const PERMANENT_POLL_STATUS = new Set([401, 403, 404])
+
 export function streamRun(
   runId: string,
   onEvent: (event: RunEvent) => void,
   // stream.end 带着运行的最终状态：连到一条已经不在进行中的运行（含 interrupted）
   // 时，客户端靠它知道不会再有事件，不能一直当它还在跑
   onClose?: (end?: { status?: RunStatus | string }) => void,
-  after = 0,
+  afterOrHandlers: number | StreamRunHandlers = 0,
+  maybeHandlers?: StreamRunHandlers,
 ): () => void {
+  const after = typeof afterOrHandlers === 'number' ? afterOrHandlers : 0
+  const handlers = typeof afterOrHandlers === 'object' && afterOrHandlers !== null ? afterOrHandlers : maybeHandlers
   let socket: WebSocket | null = null
   let closed = false
   let lastSeq = after
@@ -1239,7 +1366,20 @@ export function streamRun(
         }
       }
       retry = 0
-    } catch {
+    } catch (err) {
+      const status = err instanceof ApiError
+        ? err.status
+        : typeof (err as { status?: unknown })?.status === 'number'
+          ? (err as { status: number }).status
+          : undefined
+      if (status !== undefined && PERMANENT_POLL_STATUS.has(status)) {
+        closed = true
+        clearTimeout(pollTimer)
+        clearTimeout(wsRetryTimer)
+        handlers?.onError?.(err)
+        if (!handlers?.onError) onClose?.()
+        return
+      }
       // 断线、服务重启：退避重试，最多等 10 秒
       retry += 1
       delay = Math.min(POLL_MS * 2 ** retry, 10_000)

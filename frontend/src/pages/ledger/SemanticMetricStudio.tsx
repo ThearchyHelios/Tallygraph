@@ -474,7 +474,7 @@ export function MetricEditorModal({
                   <button key={c.name} type="button"
                           className="rounded border bg-panel px-1.5 py-0.5 text-[11px] text-dim hover:border-[var(--accent)] hover:text-fg"
                           title={`${c.name}（${c.type}）— 点击填入 SUM(${c.name})`}
-                          onClick={() => setSqlExpression((prev) => (prev ? `${prev}` : `SUM(${c.name})`))}>
+                          onClick={() => setSqlExpression(`SUM(${c.name})`)}>
                     <span className="mono">{c.name}</span>
                     {c.label && <span className="ml-1 text-faint">{c.label}</span>}
                   </button>
@@ -703,6 +703,7 @@ export function MetricSuggestModal({
     if (!open || !job || (job.status !== 'queued' && job.status !== 'running')) return
     let alive = true
     const timer = window.setInterval(() => {
+      if (document.hidden) return
       api.semanticMetrics.decomposeJobs.get(job.id).then(
         ({ job: fresh }) => {
           if (!alive) return
@@ -1058,15 +1059,15 @@ export function MetricSuggestModal({
                               <div className="flex flex-wrap items-center gap-1.5">
                                 <span className="font-medium text-fg">{c.name}</span>
                                 <span className="mono text-2xs text-faint">{c.key}</span>
-                                {c.unit && <span className="rounded border px-1 py-0.5 text-[10px] text-dim">{c.unit}</span>}
+                                {c.unit && <span className="rounded border px-1 py-0.5 text-2xs text-dim">{c.unit}</span>}
                                 <span className={clsx(
-                                  'rounded border px-1.5 py-0.5 text-[10px]',
+                                  'rounded border px-1.5 py-0.5 text-2xs',
                                   isTpl ? 'border-[var(--accent)]/50 text-[var(--accent)]' : 'text-dim',
                                 )}>
                                   {isTpl ? '多表 SQL 模板' : '单表聚合'}
                                 </span>
                                 {c.exists_in_db && (
-                                  <span className="rounded border px-1.5 py-0.5 text-[10px] text-[var(--warn)]">覆盖已有同名指标</span>
+                                  <span className="rounded border px-1.5 py-0.5 text-2xs text-[var(--st-waiting)]">覆盖已有同名指标</span>
                                 )}
                               </div>
                               {!isTpl ? (
@@ -1598,6 +1599,25 @@ export function SemanticMetricCardsSection({
     }
   }
 
+  const handleReviewLink = async (
+    m: SemanticMetric,
+    linkId: string | undefined,
+    status: 'confirmed' | 'rejected',
+  ) => {
+    if (!linkId) return
+    try {
+      await api.semanticMetrics.reviewLink(m.id, {
+        link_id: linkId,
+        status,
+        expected_version: m.version,
+      })
+      toast.ok(status === 'confirmed' ? '已确认指标构成或驱动关系' : '已驳回候选指标关系')
+      onReload()
+    } catch (e) {
+      toast.error(e)
+    }
+  }
+
   const entityMap = new Map(entities.map((e) => [e.key, e.label]))
 
   return (
@@ -1621,14 +1641,14 @@ export function SemanticMetricCardsSection({
                 <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
                   <span className="text-sm font-medium text-fg">{m.name}</span>
                   <span className="mono text-2xs text-faint">{m.key}</span>
-                  {m.unit && <span className="rounded border px-1.5 py-0.5 text-[10px] text-dim">{m.unit}</span>}
+                  {m.unit && <span className="rounded border px-1.5 py-0.5 text-2xs text-dim">{m.unit}</span>}
                   {isTemplate && (
-                    <span className="inline-flex items-center gap-0.5 rounded border border-[var(--accent)]/40 px-1.5 py-0.5 text-[10px] text-[var(--accent)]">
+                    <span className="inline-flex items-center gap-0.5 rounded border border-[var(--accent)]/40 px-1.5 py-0.5 text-2xs text-[var(--accent)]">
                       <Code2 size={10} aria-hidden /> 多表模板
                     </span>
                   )}
                   <span className={clsx(
-                    'rounded border px-1.5 py-0.5 text-[10px]',
+                    'rounded border px-1.5 py-0.5 text-2xs',
                     enabled ? 'border-[var(--accent)]/40 bg-accent-soft text-[var(--accent)]' : 'text-faint',
                   )}>
                     {enabled ? '即存即用' : '已停用'}
@@ -1693,6 +1713,67 @@ export function SemanticMetricCardsSection({
                     </span>
                   ))}
                 </div>
+
+                {(m.links ?? []).length > 0 && (
+                  <div className="space-y-1.5 rounded-md border bg-bg p-2.5 text-2xs" data-metric-ontology-links="">
+                    <div className="font-semibold text-dim">归因构成因子与上游驱动关系（{m.links?.length ?? 0} 项）</div>
+                    {(m.links ?? []).map((lk, lIdx) => {
+                      const pe = lk.probe_evidence
+                      const st = lk.status || 'confirmed'
+                      return (
+                        <div key={lk.id ?? lIdx} className="flex flex-wrap items-center justify-between gap-2 rounded border bg-panel px-2 py-1.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className={clsx(
+                              'rounded border px-1.5 py-0.5',
+                              st === 'confirmed' || st === 'verified'
+                                ? 'border-[var(--ok)]/30 text-[var(--ok)]'
+                                : st === 'proposed'
+                                  ? 'border-[var(--warn)]/40 text-[var(--warn)]'
+                                  : 'text-faint',
+                            )}>
+                              {st === 'confirmed' ? '已确认' : st === 'verified' ? '已验证' : st === 'proposed' ? '待确认' : '已驳回'}
+                            </span>
+                            <span className="font-medium text-fg">
+                              {lk.kind === 'upstream_driver' ? '上游驱动' : `构成因子（${lk.role || 'multiplier'}）`}
+                            </span>
+                            <span>→</span>
+                            <span className="mono font-medium text-fg">{lk.target_metric_key}</span>
+                            {lk.entity_key && <span className="text-dim">· 对齐实体 {entityMap.get(lk.entity_key) ?? lk.entity_key}</span>}
+                            {lk.lag_periods ? <span className="text-dim">· 领先 {lk.lag_periods} 期</span> : null}
+                            {pe?.probed && (
+                              <span className={clsx(
+                                'rounded border px-1.5 py-0.5',
+                                pe.closed ? 'border-[var(--ok)]/30 text-[var(--ok)]' : 'border-[var(--warn)]/40 text-[var(--warn)]',
+                              )}>
+                                实测闭合偏差：{((pe.closure_rel_error ?? 0) * 100).toFixed(2)}%
+                              </span>
+                            )}
+                          </div>
+                          {builder && lk.id && st === 'proposed' && (
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                className="btn btn-xs text-[var(--ok)]"
+                                aria-label={`确认指标关系 ${m.key} 到 ${lk.target_metric_key}`}
+                                onClick={() => void handleReviewLink(m, lk.id, 'confirmed')}
+                              >
+                                <Check size={11} aria-hidden /> 确认
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-xs text-faint"
+                                aria-label={`驳回指标关系 ${m.key} 到 ${lk.target_metric_key}`}
+                                onClick={() => void handleReviewLink(m, lk.id, 'rejected')}
+                              >
+                                <X size={11} aria-hidden /> 驳回
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
 
                 <div className="flex flex-wrap items-end gap-2 rounded-md border bg-elev p-2.5">
                   <div>

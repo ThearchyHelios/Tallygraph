@@ -28,6 +28,12 @@ import type { RunList, StatusCounts, TaskQueue } from './useRunsData'
 // 筛选条
 // -------------------------------------------------------------------------
 
+const normalizeCircledNumerals = (s: string): string =>
+  Array.from(s, (ch) => {
+    const cp = ch.codePointAt(0) ?? 0
+    return cp >= 0x2460 && cp <= 0x2473 ? String(cp - 0x245f) : ch
+  }).join('')
+
 export function FilterBar({
   text, onText, parsed, runClass, onRunClass, workflowId, onWorkflow, workflows, dupNames, origin, onOrigin,
 }: {
@@ -45,7 +51,8 @@ export function FilterBar({
   onOrigin: (v: string) => void
 }) {
   const options = useMemo(
-    () => [...workflows].sort((a, b) => a.name.localeCompare(b.name, 'zh-CN')),
+    () => [...workflows].sort((a, b) =>
+      normalizeCircledNumerals(a.name).localeCompare(normalizeCircledNumerals(b.name), 'zh-CN', { numeric: true })),
     [workflows],
   )
   // 链接里带着一个已经删掉的工作流：下拉里也得有它，否则选中项和实际筛选对不上

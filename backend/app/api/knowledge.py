@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
 from fastapi import (
     APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, UploadFile,
 )
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -241,7 +243,44 @@ class IngestIn(BaseModel):
 
 
 @kb_router.post("/documents", response_model=DocumentOut, status_code=201)
-async def ingest(payload: IngestIn, session: AsyncSession = Depends(get_session)) -> Document:
+async def ingest(
+    payload: IngestIn,
+    background: bool = Query(default=False, description="后台切块与生成向量，立即返回 processing 文档"),
+    session: AsyncSession = Depends(get_session),
+) -> Any:
+    if background:
+        from app.api import deps
+        from app.core.bg_jobs import PlatformJobContext, platform_jobs
+
+        doc = await kb.create_document(
+            session,
+            collection=payload.collection,
+            title=payload.title or "未命名文档",
+            content=payload.content,
+            source=payload.source,
+            mime="text/plain",
+            status="processing",
+        )
+        doc_id = doc.id
+        owner = deps.current_principal().username or None
+
+        async def _bg_doc(ctx: PlatformJobContext) -> dict[str, Any]:
+            ctx.progress("正在后台切块并写入向量索引…", progress_pct=30)
+            await _process_in_background(doc_id)
+            return {"doc_id": doc_id, "_phase": f"知识库文档「{doc.title}」已入库"}
+
+        platform_jobs.submit(
+            kind="kb_ingest",
+            title=f"知识库文档入库 · {doc.title[:28]}",
+            worker=_bg_doc,
+            owner=owner,
+            dedupe_key=f"kb_ingest:{doc_id}",
+            href="/knowledge",
+            initial_phase="已加入知识库后台切块队列…",
+            meta={"doc_id": doc_id, "collection": payload.collection},
+        )
+        return doc
+
     return await kb.ingest_document(
         session,
         collection=payload.collection,
@@ -274,7 +313,8 @@ async def upload(
     from app.memory.parsing import UnsupportedDocument, extract
 
     try:
-        content = extract(raw, file.filename or "", file.content_type or "")
+        # PDF / DOCX 解析为同步 CPU 密集操作，卸载到工作线程避免阻塞 FastAPI 事件循环
+        content = await asyncio.to_thread(extract, raw, file.filename or "", file.content_type or "")
     except UnsupportedDocument as e:
         # 原样交回：里面写的是"装哪个包"或"这是扫描件"，都能照着做
         raise HTTPException(415, str(e)) from None
@@ -287,10 +327,27 @@ async def upload(
         mime=file.content_type or "text/plain",
         status="processing",
     )
-    # 立刻返回，切块和算向量在后台跑。实测一个 10MB 文档用本地哈希要两分半，
-    # 换成远端 embedding 是几十分钟——压在请求里必然超时，而后端其实还在跑，
-    # 界面显示失败、数据其实成功，比直接拒绝还糟
-    background.add_task(_process_in_background, doc.id)
+    from app.api import deps
+    from app.core.bg_jobs import PlatformJobContext, platform_jobs
+
+    doc_id = doc.id
+    owner = deps.current_principal().username or None
+
+    async def _bg_upload(ctx: PlatformJobContext) -> dict[str, Any]:
+        ctx.progress("正在后台切块并生成文档向量…", progress_pct=35)
+        await _process_in_background(doc_id)
+        return {"doc_id": doc_id, "_phase": f"上传文档「{doc.title}」切块与向量化已完成"}
+
+    platform_jobs.submit(
+        kind="kb_ingest",
+        title=f"知识库文档处理 · {doc.title[:28]}",
+        worker=_bg_upload,
+        owner=owner,
+        dedupe_key=f"kb_ingest:{doc_id}",
+        href="/knowledge",
+        initial_phase="已接收文档，进入后台切块与向量化队列…",
+        meta={"doc_id": doc_id, "collection": collection},
+    )
     return doc
 
 
@@ -309,12 +366,18 @@ async def _process_in_background(doc_id: str) -> None:
         except Exception as e:  # noqa: BLE001
             logger.warning("文档 %s 处理失败：%s", doc_id, raw(e))
             await session.rollback()
+            await kb.cleanup_failed_document_chunks(session, doc_id)
             doc = await session.get(Document, doc_id)
+            collection_to_invalidate: str | None = None
             if doc:
+                collection_to_invalidate = doc.collection
                 reason, hint = explain(e)
+                doc.chunk_count = 0
                 doc.status = "failed"
                 doc.error = (f"文档分块或生成向量时出错：{reason}" + (f"。{hint}" if hint else ""))[:500]
-                await session.commit()
+            await session.commit()
+            if collection_to_invalidate is not None:
+                kb.invalidate_vector_cache(collection_to_invalidate)
 
 
 @kb_router.get("/search")
@@ -537,7 +600,7 @@ async def _stored_state() -> dict[str, Any] | None:
     return value
 
 
-async def _run_reindex(job: _ReindexJob, lock: Any = None) -> None:
+async def _run_reindex(job: _ReindexJob, lock: Any = None, ctx: Any = None) -> None:
     import asyncio
 
     from app.db.base import SessionLocal, utcnow
@@ -545,6 +608,13 @@ async def _run_reindex(job: _ReindexJob, lock: Any = None) -> None:
     async def report() -> None:
         while True:
             await _save_state(job)
+            if ctx is not None:
+                v = job.view()
+                total = max(1, int(v.get("total") or 0))
+                done = int(v.get("done") or 0)
+                pct = min(95, 10 + int(85 * (done / total)))
+                phase_lbl = "重建知识库分块向量" if v.get("phase") == "chunks" else "重建长期记忆向量"
+                ctx.progress(f"{phase_lbl}（{done}/{v.get('total', 0)}）", progress_pct=pct, done_items=done, total_items=int(v.get("total") or 0))
             await asyncio.sleep(1.0)
 
     reporter = asyncio.ensure_future(report())
@@ -555,6 +625,9 @@ async def _run_reindex(job: _ReindexJob, lock: Any = None) -> None:
             # 记忆不按 collection 分，重建就是全量
             out["memories_reindexed"] = await store.reindex(session, on_progress=job.memory_step)
         job.result, job.state, job.phase = out, "done", "done"
+    except asyncio.CancelledError:
+        job.state, job.error = "failed", "已由用户取消重建索引"
+        raise
     except Exception as e:  # noqa: BLE001 - 失败要落到任务状态上，不能只进日志
         logger.warning("重建索引失败：%s", raw(e))
         reason, hint = explain(e)
@@ -616,8 +689,39 @@ async def reindex(
         )
     job = _REINDEX = _ReindexJob(collection, chunks, memories)
     if background:
-        _REINDEX_TASK = asyncio.create_task(_run_reindex(job, lock))
-        return JSONResponse(job.view(), status_code=202)
+        from app.api import deps
+        from app.core.bg_jobs import PlatformJobContext, platform_jobs
+
+        owner = deps.current_principal().username or None
+
+        async def _bg_reindex(ctx: PlatformJobContext) -> dict[str, Any]:
+            await _run_reindex(job, lock, ctx=ctx)
+            if job.state == "failed":
+                raise RuntimeError(job.error or "重建索引失败")
+            res = job.result or {}
+            return {
+                **res,
+                "_phase": f"向量索引重建完成（知识 {res.get('reindexed', 0)} 段 · 记忆 {res.get('memories_reindexed', 0)} 条）",
+            }
+
+        reindex_token = job.view()["started_at"]
+        try:
+            pjob = platform_jobs.submit(
+                kind="kb_reindex",
+                title=f"知识库与记忆重建索引 · {collection or '全部集合'}",
+                worker=_bg_reindex,
+                owner=owner,
+                dedupe_key="kb_reindex",
+                href="/knowledge",
+                initial_phase=f"已启动后台向量重建（共 {chunks + memories} 项）…",
+                meta={"collection": collection or "all", "total": chunks + memories, "reindex_token": reindex_token},
+            )
+        except Exception:
+            await lock.give_back()
+            raise
+        if (pjob.get("meta") or {}).get("reindex_token") != reindex_token:
+            await lock.give_back()
+        return JSONResponse({**job.view(), "platform_job_id": pjob["job_id"]}, status_code=202)
 
     await _run_reindex(job, lock)
     if job.state == "failed":

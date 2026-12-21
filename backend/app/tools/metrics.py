@@ -14,10 +14,11 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import json
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
+from app.api import deps
 from app.data import catalog
 from app.data.engine import masked_columns
 from app.data.entities import list_entities
@@ -25,6 +26,7 @@ from app.data.names import name_key
 from app.data.semantic_metrics import (
     MetricInvalid,
     MetricNotFound,
+    authorized_metric_source_ids,
     compile_metric_sql,
     find_companion_lookup_tables,
     get_metric,
@@ -43,7 +45,9 @@ METRIC_GUIDE = ToolGuide(
     text=(
         "【语义指标查询纪律】\n"
         "当用户提问命中已启用的独立语义指标（metric_key）时，优先调用 `metric_query` 获取标准口径结果：\n"
-        "- 查某一天传 `date_from` 与 `date_to` 为同一日期；查趋势或近 N 日明细传区间并设 `group_by_date=true`；\n"
+        "- 查某一天传 `date_from` 与 `date_to` 为同一日期；查趋势或近 N 日明细传区间并设 `group_by_date=true`，"
+        "可选 `time_grain`（`day` / `week` / `month` / `quarter` / `year` / `hour`）；\n"
+        "- 需要原生计算环比、同比或各项占比时，直接传 `compare_mode`（`prev_period` 环比 / `yoy` 同比 / `pct_of_total` 占比），避免手工心算；\n"
         "- 按业务维度拆分传 `group_by`（填指标声明的维度 key）；按实体或维度筛选传 `filters`（可直接传业务名称，系统自动翻译底层编码）；\n"
         "- 若返回结果附带 `latest_available_date`（例如当日 T+1 尚未入库），可据此说明当日暂无数据或按需再查最新日期。"
     ),
@@ -56,10 +60,10 @@ class MetricQueryArgs(BaseModel):
     metric: str = Field(description="要查询的语义指标 key、指标 id 或唯一指标名称")
     date_from: str | None = Field(default=None, description="可选：起始业务日期 YYYY-MM-DD（闭区间）")
     date_to: str | None = Field(default=None, description="可选：结束业务日期 YYYY-MM-DD（闭区间）")
-    group_by_date: bool = Field(default=False, description="是否按时间序列分组输出趋势（如逐日/逐月）")
+    group_by_date: bool = Field(default=False, description="是否按时间序列分组输出趋势（如逐日、逐周、逐月、逐季、逐年）")
     time_grain: str | None = Field(
         default=None,
-        description="可选：时间分组粒度 day | month | hour（配合 group_by_date=true 使用，默认按指标设定）",
+        description="可选：时间分组粒度 day | week | month | quarter | year | hour（配合 group_by_date=true 使用，默认按指标设定）",
     )
     group_by: list[str] = Field(
         default_factory=list,
@@ -68,6 +72,10 @@ class MetricQueryArgs(BaseModel):
     filters: dict[str, Any] = Field(
         default_factory=dict,
         description="可选：按指标声明的维度过滤，例如 {'area': '西区'}（关联了标准业务实体的维度会自动翻译物理编码）",
+    )
+    compare_mode: Literal["none", "prev_period", "yoy", "pct_of_total"] = Field(
+        default="none",
+        description="可选：时间对比与占比计算模式 none | prev_period（环比）| yoy（同比）| pct_of_total（占总计百分比）",
     )
     limit: int = Field(default=200, ge=1, le=1000, description="分组查询最多返回行数，默认 200")
 
@@ -101,13 +109,25 @@ async def run_metric_query(
     time_grain: str | None = None,
     group_by: list[str] | None = None,
     filters: dict[str, Any] | None = None,
+    compare_mode: str = "none",
     limit: int = 200,
 ) -> str:
     async with SessionLocal() as session:
+        from app.auth.chat_policy import restricted_actor
+
+        actor = deps.current_principal() if deps.restricted() else ctx.started_by
+        is_user_restricted = deps.restricted() or bool(await restricted_actor(session, actor))
+        if is_user_restricted:
+            permitted_source_ids = await authorized_metric_source_ids(session, actor)
+        else:
+            permitted_source_ids = None
+
         try:
             row = await get_metric(session, metric)
         except MetricNotFound as exc:
             return f"查询失败：{exc}"
+        if permitted_source_ids is not None and row.source_id not in permitted_source_ids:
+            return f"查询失败：没有权限访问语义指标「{metric}」（未获得对应应用或数据源授权）"
         if row.status != "enabled":
             return f"查询失败：指标「{row.name}（{row.key}）」当前状态为 {row.status}，未启用"
         ds = await session.get(DataSource, row.source_id)
@@ -126,6 +146,7 @@ async def run_metric_query(
                 time_grain=time_grain,
                 group_by=group_by or [],
                 filters=filters or {},
+                compare_mode=compare_mode,
                 limit=limit,
             )
         except MetricInvalid as exc:
@@ -159,15 +180,36 @@ async def run_metric_query(
             "name": row.name,
             "unit": row.unit or "",
         }
-        if alignments:
+        if is_user_restricted:
+            payload.pop("sql", None)
+        if alignments and not is_user_restricted:
             payload["entity_alignments"] = alignments
+        elif alignments:
+            payload["entity_alignments"] = [
+                {
+                    "dimension": a.get("dimension"),
+                    "entity_key": a.get("entity_key"),
+                    "entity_label": a.get("entity_label"),
+                    "input": a.get("input"),
+                    "canonical_label": a.get("canonical_label"),
+                }
+                for a in alignments
+                if isinstance(a, Mapping)
+            ]
 
         has_groups = bool(group_by_date or group_by)
         rows_data = payload.get("rows") if isinstance(payload.get("rows"), list) else []
+        cols_data = [str(c).lower() for c in (payload.get("columns") or [])] if isinstance(payload.get("columns"), list) else []
+        metric_col_idx = cols_data.index(row.key.lower()) if row.key.lower() in cols_data else -1
         all_metric_null = bool(
             has_groups
             and rows_data
-            and all(isinstance(r, (list, tuple)) and len(r) >= 2 and r[-1] is None for r in rows_data)
+            and all(
+                isinstance(r, (list, tuple))
+                and len(r) >= 2
+                and (r[metric_col_idx] if -len(r) <= metric_col_idx < len(r) else r[-1]) is None
+                for r in rows_data
+            )
         )
         if all_metric_null:
             payload["all_metric_values_null"] = True
@@ -178,7 +220,7 @@ async def run_metric_query(
         is_empty_or_null = is_empty_metric_result(rows_data, has_groups=has_groups) or all_metric_null
         cache = ds.schema_cache if isinstance(ds.schema_cache, Mapping) else {}
         tables_map = (cache.get("tables") or {}) if isinstance(cache, Mapping) else {}
-        if is_empty_or_null and isinstance(tables_map, Mapping) and row.table_name:
+        if not is_user_restricted and is_empty_or_null and isinstance(tables_map, Mapping) and row.table_name:
             resolved_tbl = catalog.resolve_table_name(cache, row.table_name) or row.table_name
             masked_set = {name_key(c) for c in masked_columns(ds.options)}
             entries = await catalog.read_catalog(session, ds.id)
@@ -218,5 +260,22 @@ async def run_metric_query(
             )
             if latest_date:
                 payload["latest_available_date"] = latest_date
+
+        if group_by_date and not group_by and not is_empty_or_null and len(rows_data) >= 7:
+            try:
+                import app.harness  # noqa: F401
+                from agentlab_harness.attribution import quick_l0_anomaly_check
+
+                raw_cols = payload.get("columns") if isinstance(payload.get("columns"), list) else []
+                if len(raw_cols) == 2:
+                    l0 = quick_l0_anomaly_check(raw_cols, rows_data)
+                    if l0.get("is_anomaly"):
+                        payload["l0_anomaly_hint"] = {
+                            **l0,
+                            "metric_key": row.key,
+                            "metric_name": row.name,
+                        }
+            except Exception:  # noqa: BLE001
+                pass
 
         return json.dumps(payload, ensure_ascii=False, default=str)

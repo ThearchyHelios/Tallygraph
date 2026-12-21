@@ -34,13 +34,17 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import tempfile
 import time
 from collections import Counter
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any
+from pathlib import Path
+from typing import Any, Iterator
 
 from app.data import guard
-from app.data.engine import RowCollector, _jsonable, column_types, open_memory_sqlite
+from app.data.engine import RowCollector, _DqsOffConnection, _jsonable, column_types, open_memory_sqlite
+from app.data.federated import FederatedEngine, FederatedTable, has_duckdb
 from app.data.guard import QueryLimits, SqlRejected
 from app.data.names import name_key
 from app.engine.direct_select import _kw, _lex, _Lex
@@ -88,8 +92,16 @@ _ALLOWED_ACTIONS = frozenset({sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite
                               sqlite3.SQLITE_RECURSIVE})
 
 
+#: 输入总行数超过该阈值时，自动切换为磁盘溢写临时库或 DuckDB 加速执行，避免 :memory: 占用过大
+DISK_SPILL_THRESHOLD = 2_000
+
+
 class MergeError(ValueError):
     """合并做不成。消息直接给人看：哪个输入、为什么、怎么改。"""
+
+
+class MergeInputError(MergeError):
+    """上游输入不满足合并契约（如被截断、缺列或重复列名）。"""
 
 
 @dataclass(frozen=True)
@@ -206,32 +218,87 @@ def _checked(sql: str) -> str:
 # --------------------------------------------------------------------------
 
 
+@contextmanager
+def _open_merge_sqlite(spill_to_disk: bool) -> Iterator[sqlite3.Connection]:
+    """小于等于阈值时用内存库；超过阈值时落入临时目录磁盘 SQLite，避免大表撑爆进程内存。"""
+    if not spill_to_disk:
+        conn = open_memory_sqlite()
+        try:
+            yield conn
+        finally:
+            conn.close()
+        return
+
+    with tempfile.TemporaryDirectory(prefix="agentlab_merge_") as tmpdir:
+        db_file = Path(tmpdir) / "merge.db"
+        conn = sqlite3.connect(str(db_file), factory=_DqsOffConnection)
+        try:
+            conn.execute("PRAGMA journal_mode = OFF")
+            conn.execute("PRAGMA synchronous = OFF")
+            conn.execute("PRAGMA temp_store = FILE")
+            yield conn
+        finally:
+            conn.close()
+
+
 def execute(inputs: list[MergeInput], sql: str, *, limits: QueryLimits | None = None) -> MergeOutcome:
-    """把输入落进内存库，执行合并 SQL。做不成抛 MergeError（消息给人看）。"""
+    """把输入落进内存库或临时磁盘库，执行合并 SQL。做不成抛 MergeError（消息给人看）。"""
     limits = limits or QueryLimits()
     if not inputs:
-        raise MergeError("还没有配置输入：至少选择一个上游的查询节点")
+        raise MergeInputError("还没有配置输入：至少选择一个上游的查询节点")
     if len(inputs) > MAX_INPUTS:
-        raise MergeError(f"输入最多 {MAX_INPUTS} 个，这里有 {len(inputs)} 个。请先在源库里合并一部分")
+        raise MergeInputError(f"输入最多 {MAX_INPUTS} 个，这里有 {len(inputs)} 个。请先在源库里合并一部分")
     _check_aliases(inputs)
     tables = {inp.alias: _input_columns(inp) for inp in inputs}
     stmt = _checked(sql)
 
-    conn = open_memory_sqlite()
-    try:
-        rowids = {inp.alias: _load(conn, inp, tables[inp.alias]) for inp in inputs}
-        # 表落完就只读：授权回调之外的又一道（守卫、授权回调任何一处有漏洞，写也写不进去）
-        conn.execute("PRAGMA query_only = 1")
-        conn.set_authorizer(_authorize)
-        deadline = time.monotonic() + float(limits.timeout_seconds)
-        conn.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, 1000)
-        columns, rows, truncated = _read(conn, stmt, limits)
-        plan = _lineage_plan(stmt, inputs, tables, rowids)
-        lineage = _lineage(conn, plan, columns, rows, inputs, tables) if plan is not None else None
-    except sqlite3.Error as e:
-        raise MergeError(_sqlite_reason(e, limits)) from None
-    finally:
-        conn.close()
+    total_rows = sum(len(inp.snapshot["rows"]) for inp in inputs)
+    spill = total_rows > DISK_SPILL_THRESHOLD
+    probe_rowids = {inp.alias: _LINEAGE_COLUMN.format(i) for i, inp in enumerate(inputs)}
+    preliminary_plan = _lineage_plan(stmt, inputs, tables, probe_rowids)
+
+    # 当输入总行数超过阈值、无需逐格 rowid 来历且环境已安装 DuckDB 时，优先尝试向量化执行；SQLite 方言函数不兼容时自动回退磁盘库
+    if spill and preliminary_plan is None and has_duckdb():
+        try:
+            fed_tables = [
+                FederatedTable(
+                    alias=inp.alias,
+                    columns=tables[inp.alias],
+                    rows=inp.snapshot["rows"],
+                    column_types=inp.snapshot.get("column_types") if isinstance(inp.snapshot.get("column_types"), dict) else None,
+                )
+                for inp in inputs
+            ]
+            fed_res = FederatedEngine(backend="duckdb").execute(fed_tables, stmt, limits=limits)
+            warnings = _warnings(stmt, inputs, tables, fed_res.rows, fed_res.truncated, limits)
+            return MergeOutcome(
+                columns=fed_res.columns,
+                rows=fed_res.rows,
+                truncated=fed_res.truncated,
+                sql=stmt,
+                column_types=column_types(fed_res.columns, fed_res.rows),
+                warnings=warnings,
+                lineage=None,
+                inputs=[_summary(inp, tables[inp.alias]) for inp in inputs],
+                sources=_sources(inputs),
+                mask_columns=_masks(inputs, fed_res.columns, None),
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    with _open_merge_sqlite(spill) as conn:
+        try:
+            rowids = {inp.alias: _load(conn, inp, tables[inp.alias]) for inp in inputs}
+            # 表落完就只读：授权回调之外的又一道（守卫、授权回调任何一处有漏洞，写也写不进去）
+            conn.execute("PRAGMA query_only = 1")
+            conn.set_authorizer(_authorize)
+            deadline = time.monotonic() + float(limits.timeout_seconds)
+            conn.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, 1000)
+            columns, rows, truncated = _read(conn, stmt, limits)
+            plan = _lineage_plan(stmt, inputs, tables, rowids)
+            lineage = _lineage(conn, plan, columns, rows, inputs, tables) if plan is not None else None
+        except sqlite3.Error as e:
+            raise MergeError(_sqlite_reason(e, limits)) from None
 
     warnings = _warnings(stmt, inputs, tables, rows, truncated, limits)
     return MergeOutcome(
@@ -245,11 +312,11 @@ def _check_aliases(inputs: list[MergeInput]) -> None:
     seen: dict[str, str] = {}
     for inp in inputs:
         if problem := alias_problem(inp.alias):
-            raise MergeError(problem)
+            raise MergeInputError(problem)
         key = inp.alias.lower()
         if key in seen:
-            raise MergeError(f"别名「{seen[key]}」和「{inp.alias}」只差大小写：SQLite 的表名不分大小写，会被当成同一张表。"
-                             "请换一个别名")
+            raise MergeInputError(f"别名「{seen[key]}」和「{inp.alias}」只差大小写：SQLite 的表名不分大小写，会被当成同一张表。"
+                                  "请换一个别名")
         seen[key] = inp.alias
 
 
@@ -261,21 +328,21 @@ def _input_columns(inp: MergeInput) -> list[str]:
     snapshot = inp.snapshot
     if not isinstance(snapshot, dict) or not isinstance(snapshot.get("columns"), list) \
             or not isinstance(snapshot.get("rows"), list):
-        raise MergeError(f"{_who(inp)}不是查询结果：快照里没有列和行")
+        raise MergeInputError(f"{_who(inp)}不是查询结果：快照里没有列和行")
     if snapshot.get("truncated"):
-        raise MergeError(
+        raise MergeInputError(
             f"{_who(inp)}的查询结果被截断，只拿到了前 {len(snapshot['rows'])} 行。拿不完整的结果按键合并，缺的行不会报错，"
             "只会让合并结果悄悄少算。请在源库里先聚合到合并需要的粒度（例如按日期和门店 GROUP BY），"
             "或者加条件缩小范围，让结果不超过查询上限")
     columns = [str(c) for c in snapshot["columns"]]
     if not columns:
-        raise MergeError(f"{_who(inp)}的查询结果没有列")
+        raise MergeInputError(f"{_who(inp)}的查询结果没有列")
     seen: dict[str, str] = {}
     for name in columns:
         key = name_key(name)
         if key in seen:
-            raise MergeError(f"{_who(inp)}的结果里有重名的列「{name}」：SQLite 的列名不分大小写，同名的列放不进一张表。"
-                             "请在源查询中用 AS 给它们起不同的名字")
+            raise MergeInputError(f"{_who(inp)}的结果里有重名的列「{name}」：SQLite 的列名不分大小写，同名的列放不进一张表。"
+                                  "请在源查询中用 AS 给它们起不同的名字")
         seen[key] = name
     return columns
 

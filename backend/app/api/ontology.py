@@ -14,7 +14,7 @@ from __future__ import annotations
 from typing import Any, Literal
 
 from fastapi import APIRouter, BackgroundTasks, Body, Depends, File, Form, Header, HTTPException, Query, UploadFile
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -43,7 +43,7 @@ router = APIRouter(prefix="/api/ontology", tags=["ontology"])
 
 
 class EntityReviewIn(BaseModel):
-    target_kind: Literal["binding", "caliber_param"]
+    target_kind: Literal["binding", "caliber_param", "relation", "event_binding", "action_binding", "constraint_rule"]
     item_id: str
     status: Literal["proposed", "verified", "confirmed", "rejected"]
     reason: str = ""
@@ -312,6 +312,70 @@ async def api_get_ontology_graph(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     return await build_published_ontology_graph(session, include_proposed=include_proposed)
+
+
+@router.post("/discover-topology", response_model=None)
+async def api_discover_ontology_topology(
+    payload: dict[str, Any] = Body(default_factory=dict),
+    background: bool = Query(default=False, description="后台解耦执行并立即返回 202 任务单"),
+    x_actor: str | None = Header(default=None, alias="X-Actor"),
+    session: AsyncSession = Depends(get_session),
+) -> Any:
+    raw_sids = payload.get("source_ids")
+    source_ids = [str(s).strip() for s in raw_sids if str(s or "").strip()] if isinstance(raw_sids, list) else None
+    note = str(payload.get("note") or "")
+    use_llm = bool(payload.get("use_llm", True))
+    auto_apply_proposed = not bool(payload.get("dry_run", False))
+    actor = actor_of(x_actor) or "topology_discovery"
+    if background:
+        from app.api import deps
+        from app.core.bg_jobs import PlatformJobContext, platform_jobs
+        from app.db.base import SessionLocal
+
+        owner = deps.current_principal().username or actor
+
+        async def _run_topology(ctx: PlatformJobContext) -> dict[str, Any]:
+            ctx.progress("正在扫描数据源结构与受管语义指标…", progress_pct=20)
+            async with SessionLocal() as bg_session:
+                ctx.check_cancelled()
+                ctx.progress("正在运行只读 SQL 关联探针并计算对象关系命中率…", progress_pct=55)
+                res = await entity_discovery.discover_ontology_candidates(
+                    bg_session,
+                    source_ids=source_ids,
+                    note=note,
+                    use_llm=use_llm,
+                    auto_apply_proposed=auto_apply_proposed,
+                    actor=actor,
+                )
+                ctx.check_cancelled()
+                await bg_session.commit()
+            n_rel = len(res.get("relations") or []) if isinstance(res, dict) else 0
+            n_evt = len(res.get("event_bindings") or []) if isinstance(res, dict) else 0
+            return {
+                **(res if isinstance(res, dict) else {"result": res}),
+                "_phase": f"本体拓扑发现完成：候选关系 {n_rel} 条、事件绑定 {n_evt} 条",
+            }
+
+        job = platform_jobs.submit(
+            kind="ontology_topology",
+            title="业务本体跨源拓扑自动发现",
+            worker=_run_topology,
+            owner=owner,
+            dedupe_key="ontology_topology",
+            href="/data/ontology",
+            initial_phase="已提交后台本体拓扑发现队列…",
+            meta={"source_ids": source_ids or [], "dry_run": not auto_apply_proposed},
+        )
+        return JSONResponse(status_code=202, content=job)
+
+    return await entity_discovery.discover_ontology_candidates(
+        session,
+        source_ids=source_ids,
+        note=note,
+        use_llm=use_llm,
+        auto_apply_proposed=auto_apply_proposed,
+        actor=actor,
+    )
 
 
 @router.get("/workflows/{workflow_id}")

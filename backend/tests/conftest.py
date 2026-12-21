@@ -98,6 +98,9 @@ def _prepare_schema():
     import asyncio
 
     from app.db.base import Base, engine
+    from app.decision import install_platform_decision_ports
+
+    install_platform_decision_ports()
 
     async def create() -> None:
         async with engine.begin() as conn:

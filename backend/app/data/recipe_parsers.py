@@ -24,12 +24,18 @@ LABEL_MAX = 40
 #: 上下文格（统计期所在的格、文件名）长度上限
 CONTEXT_MAX = 80
 #: 单位封闭词表。新增单位要改代码（说明里由系统渲染「单位：万元」，数字检查时遮盖）
-UNITS: tuple[str, ...] = ("人次", "人", "元", "万元", "千元", "亿元", "千克", "吨", "个", "件", "户", "%")
+UNITS: tuple[str, ...] = (
+    "人次", "人", "元", "万元", "千元", "亿元", "千克", "吨", "个", "件", "户", "%",
+    "美元", "万美元", "欧元", "台", "套", "单", "笔", "张", "份", "条",
+    "BP", "bp", "kWh", "MWh", "GWh", "平方米", "立方米", "升", "公里", "‰",
+)
+#: 扩展单位集合（兼容常见包装量词如「箱」，保留默认封闭词表测试边界）
+EXTENDED_UNITS: tuple[str, ...] = (*UNITS, "箱", "盒", "袋", "瓶", "桶", "批")
 #: 列表合计行标签的候选词（起草器据此认合计行；配方里的 pick 必须取自实际格子文字的候选词）
 TOTAL_WORDS: tuple[str, ...] = ("合计", "总计", "小计", "汇总", "累计")
-#: 期 2 认得的解析器名（配方 JSON 里出现的取值，recipe_types 的 Literal 与此一致）
+#: 认得的解析器名（配方 JSON 里出现的取值，recipe_types 的 Literal 与此一致）
 LABEL_PARSERS = ("hour_range", "hour_range_total", "text")
-AXIS_PARSERS = ("month_day_or_date",)
+AXIS_PARSERS = ("month_day_or_date", "year_month", "quarter")
 CONTEXT_PARSERS = ("cn_date_range",)
 
 _WS = re.compile(r"\s+")
@@ -100,6 +106,25 @@ class AxisDate:
     month: int
     day: int
     form: Literal["text", "date"]
+
+
+@dataclass(frozen=True)
+class AxisYearMonth:
+    """年月轴上的一格：「2026-01」「2026年1月」（带年份）或「1月」..「12月」（year=None）。"""
+
+    year: int | None
+    month: int
+    canonical: str
+    form: Literal["text", "date"] = "text"
+
+
+@dataclass(frozen=True)
+class AxisQuarter:
+    """季度轴上的一格：「Q1」..「Q4」「2026-Q1」「第1季度」..「第4季度」。"""
+
+    year: int | None
+    quarter: int
+    canonical: str
 
 
 # --------------------------------------------------------------------------
@@ -316,6 +341,123 @@ def complete_year(cell: AxisDate, period: Period) -> _dt.date | None:
     return hits[0] if len(hits) == 1 else None
 
 
+_YM_ISO = re.compile(r"(\d{4})[-/.](\d{1,2})", re.ASCII)
+_YM_CN = re.compile(r"(\d{4})年(\d{1,2})月", re.ASCII)
+_M_ONLY = re.compile(r"(\d{1,2})月", re.ASCII)
+_CN_MONTH_NAMES: dict[str, int] = {
+    "正月": 1, "一月": 1, "二月": 2, "三月": 3, "四月": 4, "五月": 5, "六月": 6,
+    "七月": 7, "八月": 8, "九月": 9, "十月": 10, "十一月": 11, "十二月": 12,
+}
+_Q_ISO = re.compile(r"(?:(\d{4})[-/\s年]?)?[Qq]([1-4])", re.ASCII)
+_Q_REV = re.compile(r"([1-4])[Qq]", re.ASCII)
+_Q_CN = re.compile(r"(?:(\d{4})年?)?第?([1-4一二三四])季度", re.ASCII)
+_CN_Q_MAP: dict[str, int] = {"1": 1, "2": 2, "3": 3, "4": 4, "一": 1, "二": 2, "三": 3, "四": 4}
+
+
+def year_month(value: Any) -> AxisYearMonth | None:
+    """年月横轴的一格。认：「2026-01」「2026/1」「2026年1月」「1月」..「12月」「一月」..「十二月」以及月初日期格。"""
+    if isinstance(value, _dt.datetime):
+        if (value.hour, value.minute, value.second, value.microsecond) != (0, 0, 0, 0) or value.day != 1:
+            return None
+        return AxisYearMonth(value.year, value.month, f"{value.year:04d}-{value.month:02d}", "date")
+    if isinstance(value, _dt.date):
+        if value.day != 1:
+            return None
+        return AxisYearMonth(value.year, value.month, f"{value.year:04d}-{value.month:02d}", "date")
+    s = _bounded(value, LABEL_MAX)
+    if not s:
+        return None
+    s = _WS.sub("", s)
+    if s in _CN_MONTH_NAMES:
+        mo = _CN_MONTH_NAMES[s]
+        return AxisYearMonth(None, mo, f"{mo}月", "text")
+    if m := _M_ONLY.fullmatch(s):
+        mo = int(m.group(1))
+        return AxisYearMonth(None, mo, f"{mo}月", "text") if 1 <= mo <= 12 else None
+    for rx in (_YM_ISO, _YM_CN):
+        if m := rx.fullmatch(s):
+            y, mo = int(m.group(1)), int(m.group(2))
+            if 1900 <= y <= 2100 and 1 <= mo <= 12:
+                return AxisYearMonth(y, mo, f"{y:04d}-{mo:02d}", "text")
+            return None
+    return None
+
+
+def complete_year_month(cell: AxisYearMonth, period: Period | int | None = None) -> str | None:
+    """补全年份并返回规范年月字符串（如「2026-01」；未提供年份且原格无年份时返回「1月」）。"""
+    if cell.year is not None:
+        if isinstance(period, Period):
+            ym = (cell.year, cell.month)
+            if not ((period.start.year, period.start.month) <= ym <= (period.end.year, period.end.month)):
+                return None
+        return f"{cell.year:04d}-{cell.month:02d}"
+    if isinstance(period, int):
+        return f"{period:04d}-{cell.month:02d}"
+    if isinstance(period, Period):
+        hits = [
+            y for y in range(period.start.year, period.end.year + 1)
+            if (period.start.year, period.start.month) <= (y, cell.month) <= (period.end.year, period.end.month)
+        ]
+        return f"{hits[0]:04d}-{cell.month:02d}" if len(hits) == 1 else None
+    return cell.canonical
+
+
+def quarter(value: Any) -> AxisQuarter | None:
+    """季度横轴的一格。认：「Q1」..「Q4」「2026Q1」「2026-Q1」「第1季度」..「第4季度」「一季度」..「四季度」。"""
+    s = _bounded(value, LABEL_MAX)
+    if not s:
+        return None
+    compact = _WS.sub("", s)
+    if m := _Q_ISO.fullmatch(compact):
+        y = int(m.group(1)) if m.group(1) else None
+        if y is not None and not (1900 <= y <= 2100):
+            return None
+        q = int(m.group(2))
+        return AxisQuarter(y, q, f"{y:04d}-Q{q}" if y is not None else f"Q{q}")
+    if m := _Q_REV.fullmatch(compact):
+        q = int(m.group(1))
+        return AxisQuarter(None, q, f"Q{q}")
+    if m := _Q_CN.fullmatch(compact):
+        y = int(m.group(1)) if m.group(1) else None
+        if y is not None and not (1900 <= y <= 2100):
+            return None
+        q = _CN_Q_MAP[m.group(2)]
+        return AxisQuarter(y, q, f"{y:04d}-Q{q}" if y is not None else f"Q{q}")
+    return None
+
+
+def complete_quarter(cell: AxisQuarter, period: Period | int | None = None) -> str | None:
+    """补全年份并返回规范季度字符串（如「2026-Q1」或「Q1」）。"""
+    if cell.year is not None:
+        return f"{cell.year:04d}-Q{cell.quarter}"
+    if isinstance(period, int):
+        return f"{period:04d}-Q{cell.quarter}"
+    if isinstance(period, Period):
+        if period.start.year == period.end.year:
+            return f"{period.start.year:04d}-Q{cell.quarter}"
+        q_start_month = (cell.quarter - 1) * 3 + 1
+        hits = [
+            y for y in range(period.start.year, period.end.year + 1)
+            if (period.start.year, period.start.month) <= (y, q_start_month) <= (period.end.year, period.end.month)
+        ]
+        return f"{hits[0]:04d}-Q{cell.quarter}" if len(hits) == 1 else None
+    return cell.canonical
+
+
+def parse_axis_cell(
+    value: Any,
+    parser: Literal["month_day_or_date", "year_month", "quarter"] = "month_day_or_date",
+) -> AxisDate | AxisYearMonth | AxisQuarter | None:
+    """按指定的轴解析器解析交叉表横轴表头格。"""
+    if parser == "month_day_or_date":
+        return month_day_or_date(value)
+    if parser == "year_month":
+        return year_month(value)
+    if parser == "quarter":
+        return quarter(value)
+    return None
+
+
 # --------------------------------------------------------------------------
 # 单位、数字、区域外格子的分类
 # --------------------------------------------------------------------------
@@ -336,8 +478,8 @@ def split_unit_suffix(label: Any) -> tuple[str, str | None]:
     return m.group(1).strip(), m.group(2)
 
 
-def unit_known(unit: str | None) -> bool:
-    return unit in UNITS
+def unit_known(unit: str | None, *, extended: bool = False) -> bool:
+    return unit in (EXTENDED_UNITS if extended else UNITS)
 
 
 _PLAIN_NUMBER = re.compile(r"[-+]?\d+(?:\.\d+)?", re.ASCII)

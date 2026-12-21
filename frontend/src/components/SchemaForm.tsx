@@ -45,9 +45,10 @@ export function SchemaForm({ schema, value, onChange, errors, readOnly, onSubmit
   const required = new Set(schema.required ?? [])
   const byField = new Map<string, FormError>()
   const loose: FormError[] = []
+  const props = schema.properties ?? {}
   for (const e of errors ?? []) {
     const key = fieldOfPath(e.path)
-    if (key && schema.properties[key]) {
+    if (key && props[key]) {
       if (!byField.has(key)) byField.set(key, e)
     } else loose.push(e)
   }
@@ -78,10 +79,10 @@ export function SchemaForm({ schema, value, onChange, errors, readOnly, onSubmit
           </ul>
         </div>
       )}
-      {order.map((key) => (
-        <FieldRow key={key} id={`${prefix}-${key}`} name={key} field={schema.properties[key]}
+      {order.filter((key) => Boolean(props[key])).map((key) => (
+        <FieldRow key={key} id={`${prefix}-${key}`} name={key} field={props[key]}
                   required={required.has(key)} value={value[key]} error={byField.get(key)}
-                  readOnly={readOnly || !!schema.properties[key].readOnly} onChange={(v) => set(key, v)}
+                  readOnly={readOnly || !!props[key].readOnly} onChange={(v) => set(key, v)}
                   fileContext={fileContext} />
       ))}
     </div>

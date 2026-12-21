@@ -1731,9 +1731,11 @@ MODEL_NOTICE_OFF = 2
 MODEL_CONCURRENCY = 3
 #: 单次调用最多等多久（秒）。会思考的模型想得久，一段 40 列常常要几分钟；超时了拆小再问（同额度用完）
 MODEL_TIMEOUT_S = 420
-#: 输出额度。会思考的模型（经 OpenAI 兼容网关的推理模型等）思考也算在里面：8192 时上百列的表常常想完就没额度
-#: 写正文。保留思考（不关），加大额度；服务方嫌额度太大时退回 MODEL_FALLBACK_MAX_TOKENS（同 copilot、recipe_ai）
-MODEL_MAX_TOKENS = 32768
+#: 输出额度（128K）。会思考的模型（经 OpenAI 兼容网关的推理模型等）思考也算在里面：
+#: 保留思考（不关），放开额度到 128K；服务方嫌额度太大时退回 MODEL_FALLBACK_MAX_TOKENS（同 copilot、recipe_ai）
+from app.providers.budget import MAX_OUTPUT_TOKENS as _MAX_OUTPUT_TOKENS
+
+MODEL_MAX_TOKENS = _MAX_OUTPUT_TOKENS
 MODEL_FALLBACK_MAX_TOKENS = 8192
 #: 一段没写出来（额度用完、只给空壳）时拆成两半再问：最多拆几层、拆到最少几列为止
 MODEL_SPLIT_DEPTH = 3

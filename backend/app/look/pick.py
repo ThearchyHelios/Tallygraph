@@ -16,15 +16,20 @@ import re
 from typing import Any
 
 from app.look.base import PICK_LIMIT, PICK_TIMEOUT_S
-from app.providers.budget import BudgetFallback, budget_refused, cut_off, cut_words, truncated_error
+from app.providers.budget import (
+    BudgetFallback,
+    MAX_OUTPUT_TOKENS,
+    budget_refused,
+    cut_off,
+    cut_words,
+    truncated_error,
+)
 from app.providers.factory import ModelSpec, get_chat_model
 
 logger = logging.getLogger(__name__)
 
-#: 挑选调用的输出额度。挑出的十几个名字本身用不了几百 token，可经 OpenAI 兼容接入的推理模型（DeepSeek、GLM、Kimi 这一类）
-#: 收不到 thinking=off，思考也算在额度里：原来的 1024 常常想完就没额度写结果，回复是空的或 JSON 只写了一半，被当成
-#: 「不是约定的格式」，每次都把目录交回主模型。和证据裁判、核查（engine/judge.MAX_TOKENS）同一档
-PICK_MAX_TOKENS = 16384
+#: 挑选调用的输出额度（128K）。经 OpenAI 兼容接入的推理模型思考也算在额度里，与证据裁判、核查（engine/judge.MAX_TOKENS）同一档
+PICK_MAX_TOKENS = MAX_OUTPUT_TOKENS
 #: 服务方嫌 PICK_MAX_TOKENS 太大（400 / 422，或 anthropic SDK 在本地就拒了）时退回这个。被嫌大过的按 (接入, 模型, 额度)
 #: 记在进程里（providers/budget.BudgetFallback），和裁判、核查的记法相同、互相认
 PICK_FALLBACK_MAX_TOKENS = 4096

@@ -1161,12 +1161,13 @@ export function Tabs({ tabs, active, onChange, label, idPrefix }: {
     refs.current[key]?.focus()
   }
   return (
-    <div className="flex gap-1 border-b px-2" role="tablist" aria-label={label}>
+    <div className="flex gap-1 overflow-x-auto border-b px-2" role="tablist" aria-label={label}>
       {tabs.map((t, i) => {
         const selected = active === t.key
         return (
           <button
             key={t.key}
+            type="button"
             ref={(el) => { refs.current[t.key] = el }}
             role="tab"
             id={idPrefix ? `${idPrefix}-tab-${t.key}` : undefined}
@@ -1176,7 +1177,7 @@ export function Tabs({ tabs, active, onChange, label, idPrefix }: {
             onClick={() => onChange(t.key)}
             onKeyDown={(e) => move(e, i)}
             className={clsx(
-              'relative px-3 py-2 text-xs transition-colors',
+              'relative shrink-0 whitespace-nowrap px-3 py-2 text-xs transition-colors',
               selected ? 'text-fg' : 'text-faint hover:text-dim',
             )}
           >

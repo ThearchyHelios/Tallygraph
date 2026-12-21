@@ -22,6 +22,7 @@ from app.db.models_ontology import CanonicalEntity
 ENTITY_STATUSES = ("proposed", "verified", "confirmed", "rejected")
 ACTIVE_ENTITY_STATUSES = ("verified", "confirmed")
 ENTITY_SOURCES = ("human", "rule", "ai", "profile")
+RELATION_CARDINALITIES = ("1:1", "N:1", "1:N", "M:N")
 
 _KEY_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 
@@ -163,6 +164,143 @@ def normalize_caliber_param(raw: Any, *, index: int = 0, force_proposed: bool = 
     }
 
 
+def normalize_relation(
+    raw: Any,
+    *,
+    index: int = 0,
+    self_key: str = "",
+    actor: str | None = None,
+    force_proposed: bool = False,
+) -> dict[str, Any]:
+    at = f"relations[{index}]"
+    if not isinstance(raw, Mapping):
+        raise EntityInvalid("对象拓扑关系需要是对象", field=at)
+    relation_type = normalize_entity_key(raw.get("relation_type"), field=f"{at}.relation_type")
+    target_entity_key = normalize_entity_key(raw.get("target_entity_key"), field=f"{at}.target_entity_key")
+    if self_key and target_entity_key == self_key and relation_type == "same_as":
+        raise EntityInvalid("对象拓扑关系不能指向自身的等价关系", field=f"{at}.target_entity_key")
+    cardinality = str(raw.get("cardinality") or "N:1").strip().upper()
+    if cardinality not in RELATION_CARDINALITIES:
+        raise EntityInvalid(
+            f"关系基数「{cardinality}」无效，可选：{', '.join(RELATION_CARDINALITIES)}",
+            field=f"{at}.cardinality",
+        )
+    join_source_id = str(raw.get("join_source_id") or "").strip() or None
+    join_source_name = str(raw.get("join_source_name") or "").strip()
+    join_table = str(raw.get("join_table") or "").strip()
+    from_column = str(raw.get("from_column") or "").strip()
+    to_column = str(raw.get("to_column") or "").strip()
+    if not join_source_name:
+        raise EntityInvalid("对象拓扑关系缺少桥接数据源名称（join_source_name）", field=f"{at}.join_source_name")
+    if not join_table:
+        raise EntityInvalid("对象拓扑关系缺少桥接物理表名（join_table）", field=f"{at}.join_table")
+    if not from_column or not to_column:
+        raise EntityInvalid("对象拓扑关系须同时指定源实体列（from_column）与目标实体列（to_column）", field=at)
+    source = str(raw.get("source") or "human").strip()
+    if source not in ENTITY_SOURCES:
+        raise EntityInvalid(f"关系来源「{source}」无效，可选：{', '.join(ENTITY_SOURCES)}", field=f"{at}.source")
+    status = "proposed" if (force_proposed or (source in ("ai", "profile") and "status" not in raw)) else str(
+        raw.get("status") or "confirmed"
+    ).strip()
+    if force_proposed:
+        status = "proposed"
+    if status not in ENTITY_STATUSES:
+        raise EntityInvalid(f"关系状态「{status}」无效，可选：{', '.join(ENTITY_STATUSES)}", field=f"{at}.status")
+    out: dict[str, Any] = {
+        "id": str(raw.get("id") or "").strip() or new_id()[:12],
+        "relation_type": relation_type,
+        "target_entity_key": target_entity_key,
+        "cardinality": cardinality,
+        "join_source_id": join_source_id,
+        "join_source_name": join_source_name,
+        "join_table": join_table,
+        "from_column": from_column,
+        "to_column": to_column,
+        "date_column": str(raw.get("date_column") or "").strip(),
+        "filter_sql": str(raw.get("filter_sql") or "").strip(),
+        "status": status,
+        "source": source,
+        "note": str(raw.get("note") or "").strip(),
+        "reason": str(raw.get("reason") or "").strip(),
+        "updated_at": str(raw.get("updated_at") or utcnow().isoformat()),
+        "updated_by": str(raw.get("updated_by") or actor or "").strip() or None,
+    }
+    if isinstance(raw.get("probe_evidence"), Mapping):
+        out["probe_evidence"] = dict(raw["probe_evidence"])
+    return out
+
+
+def normalize_event_binding(
+    raw: Any,
+    *,
+    index: int = 0,
+    actor: str | None = None,
+    force_proposed: bool = False,
+) -> dict[str, Any]:
+    at = f"event_bindings[{index}]"
+    if not isinstance(raw, Mapping):
+        raise EntityInvalid("离散事件表绑定需要是对象", field=at)
+    name = str(raw.get("name") or "").strip()
+    source_id = str(raw.get("source_id") or "").strip() or None
+    source_name = str(raw.get("source_name") or "").strip()
+    table_name = str(raw.get("table_name") or "").strip()
+    entity_column = str(raw.get("entity_column") or "").strip()
+    timestamp_column = str(raw.get("timestamp_column") or "").strip()
+    event_type_column = str(raw.get("event_type_column") or "").strip()
+    if not source_name:
+        raise EntityInvalid("离散事件绑定缺少数据源名称（source_name）", field=f"{at}.source_name")
+    if not table_name:
+        raise EntityInvalid("离散事件绑定缺少事件物理表名（table_name）", field=f"{at}.table_name")
+    if not entity_column:
+        raise EntityInvalid("离散事件绑定缺少关联实体列（entity_column）", field=f"{at}.entity_column")
+    if not timestamp_column:
+        raise EntityInvalid("离散事件绑定缺少事件发生时间列（timestamp_column）", field=f"{at}.timestamp_column")
+    if not event_type_column:
+        raise EntityInvalid("离散事件绑定缺少事件类型列（event_type_column）", field=f"{at}.event_type_column")
+    raw_key = str(raw.get("key") or "").strip().lower()
+    if not raw_key:
+        slug = re.sub(r"[^a-z0-9_]+", "_", table_name.lower()).strip("_")
+        raw_key = slug if slug and slug[0].isalpha() else f"evt_{index + 1}"
+    key = normalize_entity_key(raw_key, field=f"{at}.key")
+    if not name:
+        name = key
+    severity_column = str(raw.get("severity_column") or "").strip()
+    detail_columns = _clean_str_list(raw.get("detail_columns"), field=f"{at}.detail_columns")
+    source = str(raw.get("source") or "human").strip()
+    if source not in ENTITY_SOURCES:
+        raise EntityInvalid(f"事件绑定来源「{source}」无效，可选：{', '.join(ENTITY_SOURCES)}", field=f"{at}.source")
+    status = "proposed" if (force_proposed or (source in ("ai", "profile") and "status" not in raw)) else str(
+        raw.get("status") or "confirmed"
+    ).strip()
+    if force_proposed:
+        status = "proposed"
+    if status not in ENTITY_STATUSES:
+        raise EntityInvalid(f"事件绑定状态「{status}」无效，可选：{', '.join(ENTITY_STATUSES)}", field=f"{at}.status")
+    out: dict[str, Any] = {
+        "id": str(raw.get("id") or "").strip() or new_id()[:12],
+        "key": key,
+        "name": name[:100],
+        "source_id": source_id,
+        "source_name": source_name,
+        "table_name": table_name,
+        "entity_column": entity_column,
+        "timestamp_column": timestamp_column,
+        "event_type_column": event_type_column,
+        "severity_column": severity_column,
+        "detail_columns": detail_columns,
+        "filter_sql": str(raw.get("filter_sql") or "").strip(),
+        "status": status,
+        "source": source,
+        "note": str(raw.get("note") or "").strip(),
+        "reason": str(raw.get("reason") or "").strip(),
+        "updated_at": str(raw.get("updated_at") or utcnow().isoformat()),
+        "updated_by": str(raw.get("updated_by") or actor or "").strip() or None,
+    }
+    if isinstance(raw.get("probe_evidence"), Mapping):
+        out["probe_evidence"] = dict(raw["probe_evidence"])
+    return out
+
+
 def normalize_entity_payload(payload: Mapping[str, Any], *, partial: bool = False,
                              actor: str | None = None) -> dict[str, Any]:
     if not isinstance(payload, Mapping):
@@ -217,6 +355,107 @@ def normalize_entity_payload(payload: Mapping[str, Any], *, partial: bool = Fals
         if not isinstance(raw_params, list):
             raise EntityInvalid("口径参数映射（caliber_params）需要是数组", field="caliber_params")
         out["caliber_params"] = [normalize_caliber_param(p, index=idx) for idx, p in enumerate(raw_params)]
+    self_key = str(out.get("key") or payload.get("key") or "").strip().lower()
+    if not partial or "relations" in payload:
+        raw_relations = payload.get("relations") or []
+        if not isinstance(raw_relations, list):
+            raise EntityInvalid("对象拓扑关系列表（relations）需要是数组", field="relations")
+        seen_rels: set[tuple[str, str, str, str, str, str]] = set()
+        relations: list[dict[str, Any]] = []
+        for idx, rel in enumerate(raw_relations):
+            norm = normalize_relation(rel, index=idx, self_key=self_key, actor=actor)
+            rel_key = (
+                norm["relation_type"].lower(),
+                norm["target_entity_key"].lower(),
+                norm["join_source_name"].lower(),
+                norm["join_table"].lower(),
+                norm["from_column"].lower(),
+                norm["to_column"].lower(),
+            )
+            if rel_key in seen_rels:
+                continue
+            seen_rels.add(rel_key)
+            relations.append(norm)
+        out["relations"] = relations
+    if not partial or "event_bindings" in payload:
+        raw_evts = payload.get("event_bindings") or []
+        if not isinstance(raw_evts, list):
+            raise EntityInvalid("离散事件绑定列表（event_bindings）需要是数组", field="event_bindings")
+        seen_evts: set[tuple[str, str, str, str]] = set()
+        event_bindings: list[dict[str, Any]] = []
+        for idx, ev in enumerate(raw_evts):
+            norm = normalize_event_binding(ev, index=idx, actor=actor)
+            ev_key = (
+                norm["source_name"].lower(),
+                norm["table_name"].lower(),
+                norm["entity_column"].lower(),
+                norm["event_type_column"].lower(),
+            )
+            if ev_key in seen_evts:
+                continue
+            seen_evts.add(ev_key)
+            event_bindings.append(norm)
+        out["event_bindings"] = event_bindings
+    if not partial or "action_bindings" in payload:
+        raw_actions = payload.get("action_bindings") or []
+        if not isinstance(raw_actions, list):
+            raise EntityInvalid("可执行动作绑定列表（action_bindings）需要是数组", field="action_bindings")
+        action_bindings: list[dict[str, Any]] = []
+        for idx, item in enumerate(raw_actions):
+            if not isinstance(item, Mapping):
+                raise EntityInvalid(f"action_bindings[{idx}] 需要是对象", field=f"action_bindings[{idx}]")
+            cap = str(item.get("capability_name") or item.get("capability") or "").strip()
+            if not cap:
+                raise EntityInvalid(f"action_bindings[{idx}] 缺少 capability_name", field=f"action_bindings[{idx}]")
+            st = str(item.get("status") or "proposed").strip()
+            if st not in ENTITY_STATUSES:
+                raise EntityInvalid(f"action_bindings[{idx}] 状态无效", field=f"action_bindings[{idx}]")
+            action_bindings.append(
+                {
+                    "id": str(item.get("id") or f"act_{idx + 1}"),
+                    "name": str(item.get("name") or cap),
+                    "capability_name": cap,
+                    "arg_mapping": dict(item.get("arg_mapping") or item.get("args_template") or {}),
+                    "min_autonomy_level": str(item.get("min_autonomy_level") or "L2"),
+                    "rollback_capability": str(item.get("rollback_capability") or "") or None,
+                    "approval_role": str(item.get("approval_role") or "").strip() or None,
+                    "description": str(item.get("description") or item.get("note") or "").strip(),
+                    "status": st,
+                    "note": str(item.get("note") or item.get("description") or ""),
+                    "updated_by": actor or item.get("updated_by"),
+                }
+            )
+        out["action_bindings"] = action_bindings
+    if not partial or "constraint_rules" in payload:
+        raw_rules = payload.get("constraint_rules") or []
+        if not isinstance(raw_rules, list):
+            raise EntityInvalid("业务约束规则列表（constraint_rules）需要是数组", field="constraint_rules")
+        constraint_rules: list[dict[str, Any]] = []
+        for idx, item in enumerate(raw_rules):
+            if not isinstance(item, Mapping):
+                raise EntityInvalid(f"constraint_rules[{idx}] 需要是对象", field=f"constraint_rules[{idx}]")
+            expr = str(item.get("expression") or "").strip()
+            if not expr:
+                raise EntityInvalid(f"constraint_rules[{idx}] 缺少 expression", field=f"constraint_rules[{idx}]")
+            st = str(item.get("status") or "proposed").strip()
+            if st not in ENTITY_STATUSES:
+                raise EntityInvalid(f"constraint_rules[{idx}] 状态无效", field=f"constraint_rules[{idx}]")
+            sev = str(item.get("severity") or "hard").strip()
+            if sev not in ("hard", "soft"):
+                raise EntityInvalid(f"constraint_rules[{idx}] severity 须为 hard 或 soft", field=f"constraint_rules[{idx}]")
+            constraint_rules.append(
+                {
+                    "id": str(item.get("id") or f"rule_{idx + 1}"),
+                    "name": str(item.get("name") or expr[:40]),
+                    "expression": expr,
+                    "severity": sev,
+                    "freshness_ttl_seconds": int(item.get("freshness_ttl_seconds") or 900),
+                    "status": st,
+                    "note": str(item.get("note") or ""),
+                    "updated_by": actor or item.get("updated_by"),
+                }
+            )
+        out["constraint_rules"] = constraint_rules
     return out
 
 
@@ -237,6 +476,10 @@ def _as_dict(entity: CanonicalEntity | Mapping[str, Any]) -> dict[str, Any]:
         "members": list(entity.members or []),
         "bindings": list(entity.bindings or []),
         "caliber_params": list(entity.caliber_params or []),
+        "relations": list(getattr(entity, "relations", None) or []),
+        "event_bindings": list(getattr(entity, "event_bindings", None) or []),
+        "action_bindings": list(getattr(entity, "action_bindings", None) or []),
+        "constraint_rules": list(getattr(entity, "constraint_rules", None) or []),
         "version": int(entity.version or 1),
         "created_by": entity.created_by,
         "updated_by": entity.updated_by,
@@ -305,6 +548,66 @@ def confirmed_caliber_params(
             continue
         out.append(dict(item))
     return out
+
+
+def confirmed_relations(
+    entity: CanonicalEntity | Mapping[str, Any],
+    *,
+    target_entity_key: str | None = None,
+    include_proposed: bool = False,
+) -> list[dict[str, Any]]:
+    """返回已生效（verified / confirmed；或 explore 显式允许时的 proposed）的对象拓扑关系边。"""
+    data = _as_dict(entity)
+    allowed = (*ACTIVE_ENTITY_STATUSES, "proposed") if include_proposed else ACTIVE_ENTITY_STATUSES
+    out: list[dict[str, Any]] = []
+    for item in data.get("relations") or []:
+        if not isinstance(item, Mapping) or item.get("status") not in allowed:
+            continue
+        if target_entity_key and _norm_token(item.get("target_entity_key")) != _norm_token(target_entity_key):
+            continue
+        out.append(dict(item))
+    return out
+
+
+def confirmed_event_bindings(
+    entity: CanonicalEntity | Mapping[str, Any],
+    *,
+    source_name: str | None = None,
+    include_proposed: bool = False,
+) -> list[dict[str, Any]]:
+    """返回已生效（verified / confirmed；或 explore 显式允许时的 proposed）的离散事件表绑定。"""
+    data = _as_dict(entity)
+    allowed = (*ACTIVE_ENTITY_STATUSES, "proposed") if include_proposed else ACTIVE_ENTITY_STATUSES
+    out: list[dict[str, Any]] = []
+    for item in data.get("event_bindings") or []:
+        if not isinstance(item, Mapping) or item.get("status") not in allowed:
+            continue
+        if source_name and _norm_token(item.get("source_name")) != _norm_token(source_name):
+            continue
+        out.append(dict(item))
+    return out
+
+
+def confirmed_action_bindings(
+    entity: CanonicalEntity | Mapping[str, Any],
+    *,
+    include_proposed: bool = False,
+) -> list[dict[str, Any]]:
+    """返回已生效（或显式允许时的 proposed）的对象可执行动作绑定。"""
+    data = _as_dict(entity)
+    allowed = (*ACTIVE_ENTITY_STATUSES, "proposed") if include_proposed else ACTIVE_ENTITY_STATUSES
+    return [dict(item) for item in (data.get("action_bindings") or []) if isinstance(item, Mapping) and item.get("status") in allowed]
+
+
+def confirmed_constraint_rules(
+    entity: CanonicalEntity | Mapping[str, Any],
+    *,
+    include_proposed: bool = False,
+) -> list[dict[str, Any]]:
+    """返回已生效（或显式允许时的 proposed）的对象硬/软约束规则。"""
+    data = _as_dict(entity)
+    allowed = (*ACTIVE_ENTITY_STATUSES, "proposed") if include_proposed else ACTIVE_ENTITY_STATUSES
+    return [dict(item) for item in (data.get("constraint_rules") or []) if isinstance(item, Mapping) and item.get("status") in allowed]
 
 
 def resolve_caliber_param(
@@ -472,6 +775,10 @@ async def create_entity(
         members=fields["members"],
         bindings=fields["bindings"],
         caliber_params=fields["caliber_params"],
+        relations=fields.get("relations", []),
+        event_bindings=fields.get("event_bindings", []),
+        action_bindings=fields.get("action_bindings", []),
+        constraint_rules=fields.get("constraint_rules", []),
         version=1,
         created_by=actor,
         updated_by=actor,
@@ -504,7 +811,7 @@ async def update_entity(
         if clash is not None and clash.id != row.id:
             raise EntityConflict(f"标准实体标识「{fields['key']}」已存在", field="key")
         row.key = fields["key"]
-    for attr in ("label", "description", "aliases", "members", "bindings", "caliber_params"):
+    for attr in ("label", "description", "aliases", "members", "bindings", "caliber_params", "relations", "event_bindings", "action_bindings", "constraint_rules"):
         if attr in fields:
             setattr(row, attr, fields[attr])
     row.version = int(row.version or 1) + 1
@@ -524,9 +831,20 @@ async def review_entity_item(
     actor: str | None = None,
     expected_version: int | None = None,
 ) -> CanonicalEntity:
-    """审阅单条物理表列绑定或口径参数映射（确认 confirmed / 驳回 rejected / 验证通过 verified）。"""
-    if target_kind not in ("binding", "caliber_param"):
-        raise EntityInvalid("审阅对象类型须为 binding 或 caliber_param", field="target_kind")
+    """审阅单条物理表列绑定、口径参数映射、对象拓扑关系或离散事件绑定（confirmed / rejected / verified）。"""
+    attr_map = {
+        "binding": "bindings",
+        "caliber_param": "caliber_params",
+        "relation": "relations",
+        "event_binding": "event_bindings",
+        "action_binding": "action_bindings",
+        "constraint_rule": "constraint_rules",
+    }
+    if target_kind not in attr_map:
+        raise EntityInvalid(
+            "审阅对象类型须为 binding、caliber_param、relation、event_binding、action_binding 或 constraint_rule",
+            field="target_kind",
+        )
     if status not in ENTITY_STATUSES:
         raise EntityInvalid(f"状态「{status}」无效，可选：{', '.join(ENTITY_STATUSES)}", field="status")
     row = await get_entity(session, entity_id)
@@ -535,7 +853,7 @@ async def review_entity_item(
     if expected_version is not None and int(expected_version) != int(row.version or 1):
         raise EntityConflict(f"标准实体「{row.label}」版本已变更（当前 v{row.version}），请刷新后重试", field="version")
 
-    attr = "bindings" if target_kind == "binding" else "caliber_params"
+    attr = attr_map[target_kind]
     items = [dict(x) for x in (getattr(row, attr) or []) if isinstance(x, Mapping)]
     found = False
     now = utcnow().isoformat()

@@ -1,13 +1,20 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
-import { ArrowLeft, Check, Network, Plus, Sparkles, Square, Trash2, X } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Link } from 'react-router-dom'
+import { ArrowLeft, Check, Network, Plus, Scale, Sparkles, Square, Trash2, X } from 'lucide-react'
 import clsx from 'clsx'
 import { api } from '../../api/client'
+import { followPlatformJob } from '../../api/jobs'
+import { useBackgroundTasks } from '../../store/backgroundTasks'
 import type { DataSourceName } from '../../types'
 import type {
   CanonicalEntity,
+  CanonicalEntityActionBinding,
   CanonicalEntityBinding,
   CanonicalEntityCaliberParam,
+  CanonicalEntityConstraintRule,
+  CanonicalEntityEventBinding,
   CanonicalEntityMember,
+  CanonicalEntityRelation,
   EntityApplyPatchOut,
   EntityDiscoveryJob,
   OntologyStatus,
@@ -32,6 +39,33 @@ const formatDurationSec = (sec: number): string => {
   const m = Math.floor(sec / 60)
   const s = sec % 60
   return s > 0 ? `${m} 分 ${s} 秒` : `${m} 分钟`
+}
+
+/** 独立计时器组件：仅重渲染自身数字，避免 1 Hz 定时器带动整棵实体图谱编辑页重绘 */
+function ElapsedTimer({
+  startedAt,
+  finishedAt,
+  active,
+  prefix = ' · 已用时 ',
+}: {
+  startedAt?: string | null
+  finishedAt?: string | null
+  active: boolean
+  prefix?: string
+}) {
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    if (!active) return
+    const tick = window.setInterval(() => {
+      if (!document.hidden) setNow(Date.now())
+    }, 1000)
+    return () => window.clearInterval(tick)
+  }, [active])
+  const startMs = parseUtcMs(startedAt)
+  const endMs = finishedAt ? parseUtcMs(finishedAt) : now
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) return null
+  const sec = Math.max(0, Math.floor((endMs - startMs) / 1000))
+  return <>{`${prefix}${formatDurationSec(sec)}`}</>
 }
 
 const formatCodes = (codes?: Record<string, string>) =>
@@ -79,6 +113,10 @@ interface DraftState {
   bindings: CanonicalEntityBinding[]
   members: (CanonicalEntityMember & { codesText: string; aliasesText: string })[]
   caliberParams: CanonicalEntityCaliberParam[]
+  relations: CanonicalEntityRelation[]
+  eventBindings: CanonicalEntityEventBinding[]
+  actionBindings: CanonicalEntityActionBinding[]
+  constraintRules: CanonicalEntityConstraintRule[]
 }
 
 function toDraft(entity: CanonicalEntity): DraftState {
@@ -96,6 +134,10 @@ function toDraft(entity: CanonicalEntity): DraftState {
       codesText: formatCodes(m.source_codes),
     })),
     caliberParams: (entity.caliber_params ?? []).map((p) => ({ ...p })),
+    relations: (entity.relations ?? []).map((r) => ({ ...r })),
+    eventBindings: (entity.event_bindings ?? []).map((eb) => ({ ...eb })),
+    actionBindings: (entity.action_bindings ?? []).map((ab) => ({ ...ab })),
+    constraintRules: (entity.constraint_rules ?? []).map((cr) => ({ ...cr })),
   }
 }
 
@@ -120,21 +162,25 @@ function blankDraft(sourceName: string, sourceId: string): DraftState {
       : [],
     members: [],
     caliberParams: [],
+    relations: [],
+    eventBindings: [],
+    actionBindings: [],
+    constraintRules: [],
   }
 }
 
 export function CanonicalEntitiesView({
-  sourceId,
-  sourceName,
+  sourceId = '',
+  sourceName = '',
   sources,
-  tables,
+  tables = [],
   onBack,
 }: {
-  sourceId: string
-  sourceName: string
+  sourceId?: string
+  sourceName?: string
   sources: DataSourceName[]
-  tables: string[]
-  onBack: () => void
+  tables?: string[]
+  onBack?: () => void
 }) {
   const [items, setItems] = useState<CanonicalEntity[]>([])
   const [loading, setLoading] = useState(true)
@@ -148,10 +194,11 @@ export function CanonicalEntitiesView({
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [discoverOpen, setDiscoverOpen] = useState(false)
   const [assistantOpen, setAssistantOpen] = useState(false)
+  const [discoveringTopology, setDiscoveringTopology] = useState(false)
+  const [metricLinksDiscovered, setMetricLinksDiscovered] = useState(0)
   const [activeJob, setActiveJob] = useState<EntityDiscoveryJob | null>(null)
   const [finishedBanner, setFinishedBanner] = useState<EntityDiscoveryJob | null>(null)
   const [progressDetailOpen, setProgressDetailOpen] = useState(false)
-  const [nowTick, setNowTick] = useState(() => Date.now())
   const [cancellingJob, setCancellingJob] = useState(false)
 
   const load = useCallback(async (pickId?: string | null) => {
@@ -198,6 +245,7 @@ export function CanonicalEntitiesView({
   useEffect(() => {
     if (!activeJob || (activeJob.status !== 'queued' && activeJob.status !== 'running')) return
     const timer = window.setInterval(() => {
+      if (document.hidden) return
       void api.ontology
         .getDiscoveryJob(activeJob.id)
         .then((job) => {
@@ -236,12 +284,6 @@ export function CanonicalEntitiesView({
     const firstSaved = res.entities?.[0]
     void load(firstSaved?.id ?? undefined)
   }
-
-  useEffect(() => {
-    if (!activeJob || (activeJob.status !== 'queued' && activeJob.status !== 'running')) return
-    const tick = window.setInterval(() => setNowTick(Date.now()), 1000)
-    return () => window.clearInterval(tick)
-  }, [activeJob])
 
   const sourceEntityCount = useMemo(() => {
     if (!sourceName) return items.length
@@ -323,6 +365,65 @@ export function CanonicalEntitiesView({
             source: p.source || 'human',
             note: (p.note ?? '').trim(),
           })),
+        relations: draft.relations
+          .filter((r) => r.target_entity_key.trim() && r.join_table.trim())
+          .map((r) => ({
+            ...(r.id ? { id: r.id } : {}),
+            relation_type: (r.relation_type || 'belongs_to').trim(),
+            target_entity_key: r.target_entity_key.trim(),
+            cardinality: r.cardinality || 'N:1',
+            join_source_id: sources.find((s) => s.name === r.join_source_name)?.id ?? r.join_source_id ?? null,
+            join_source_name: r.join_source_name.trim(),
+            join_table: r.join_table.trim(),
+            from_column: r.from_column.trim(),
+            to_column: r.to_column.trim(),
+            status: r.status || 'confirmed',
+            source: r.source || 'human',
+            note: (r.note ?? '').trim(),
+            ...(r.probe_evidence ? { probe_evidence: r.probe_evidence } : {}),
+          })),
+        event_bindings: draft.eventBindings
+          .filter((eb) => eb.table_name.trim() && eb.entity_column.trim() && eb.event_type_column.trim())
+          .map((eb) => ({
+            ...(eb.id ? { id: eb.id } : {}),
+            ...(eb.key ? { key: eb.key } : {}),
+            name: (eb.name || eb.table_name).trim(),
+            source_id: sources.find((s) => s.name === eb.source_name)?.id ?? eb.source_id ?? null,
+            source_name: eb.source_name.trim(),
+            table_name: eb.table_name.trim(),
+            entity_column: eb.entity_column.trim(),
+            timestamp_column: eb.timestamp_column.trim(),
+            event_type_column: eb.event_type_column.trim(),
+            severity_column: (eb.severity_column ?? '').trim(),
+            detail_columns: eb.detail_columns ?? [],
+            status: eb.status || 'confirmed',
+            source: eb.source || 'human',
+            note: (eb.note ?? '').trim(),
+            ...(eb.probe_evidence ? { probe_evidence: eb.probe_evidence } : {}),
+          })),
+        action_bindings: draft.actionBindings
+          .filter((ab) => ab.capability_name.trim())
+          .map((ab) => ({
+            ...(ab.id ? { id: ab.id } : {}),
+            name: (ab.name || ab.capability_name).trim(),
+            capability_name: ab.capability_name.trim(),
+            arg_mapping: ab.arg_mapping ?? {},
+            min_autonomy_level: ab.min_autonomy_level || 'L2',
+            rollback_capability: (ab.rollback_capability ?? '').trim() || null,
+            status: ab.status || 'confirmed',
+            note: (ab.note ?? '').trim(),
+          })),
+        constraint_rules: draft.constraintRules
+          .filter((cr) => cr.expression.trim())
+          .map((cr) => ({
+            ...(cr.id ? { id: cr.id } : {}),
+            name: (cr.name || cr.expression.slice(0, 40)).trim(),
+            expression: cr.expression.trim(),
+            severity: cr.severity === 'soft' ? 'soft' : 'hard',
+            freshness_ttl_seconds: Math.max(1, Number(cr.freshness_ttl_seconds) || 900),
+            status: cr.status || 'confirmed',
+            note: (cr.note ?? '').trim(),
+          })),
         ...(draft.id ? { version: draft.version } : {}),
       }
       const saved = draft.id
@@ -340,7 +441,7 @@ export function CanonicalEntitiesView({
   }
 
   const reviewItem = async (
-    targetKind: 'binding' | 'caliber_param',
+    targetKind: 'binding' | 'caliber_param' | 'relation' | 'event_binding' | 'action_binding' | 'constraint_rule',
     itemId: string | undefined,
     status: 'confirmed' | 'rejected',
   ) => {
@@ -380,14 +481,200 @@ export function CanonicalEntitiesView({
     }
   }
 
+  const pendingTopologyItems = useMemo(() => {
+    const out: {
+      entityId: string
+      entityKey: string
+      entityLabel: string
+      targetKind: 'relation' | 'event_binding' | 'action_binding' | 'constraint_rule'
+      itemId: string
+      title: string
+      sub: string
+      fanoutRisk: boolean
+    }[] = []
+    for (const ent of items) {
+      for (const rel of ent.relations ?? []) {
+        if (rel.status === 'proposed' && rel.id) {
+          const card = String(rel.probe_evidence?.empirical_cardinality || rel.cardinality || 'N:1')
+          const fanout = Boolean(rel.probe_evidence?.fanout_risk)
+          out.push({
+            entityId: ent.id,
+            entityKey: ent.key,
+            entityLabel: ent.label,
+            targetKind: 'relation',
+            itemId: rel.id,
+            title: `${ent.label} → ${rel.target_entity_key}（${rel.relation_type}）`,
+            sub: `${rel.join_source_name}.${rel.join_table} · 实测基数 ${card}`,
+            fanoutRisk: fanout,
+          })
+        }
+      }
+      for (const eb of ent.event_bindings ?? []) {
+        if (eb.status === 'proposed' && eb.id) {
+          const rowsCnt = eb.probe_evidence?.total_rows
+          out.push({
+            entityId: ent.id,
+            entityKey: ent.key,
+            entityLabel: ent.label,
+            targetKind: 'event_binding',
+            itemId: eb.id,
+            title: `${ent.label} 事件流 · ${eb.source_name}.${eb.table_name}`,
+            sub: `时间列 ${eb.timestamp_column} · 类型列 ${eb.event_type_column}${rowsCnt != null ? ` · 样本 ${rowsCnt} 行` : ''}`,
+            fanoutRisk: false,
+          })
+        }
+      }
+      for (const ab of ent.action_bindings ?? []) {
+        if (ab.status === 'proposed' && ab.id) {
+          out.push({
+            entityId: ent.id,
+            entityKey: ent.key,
+            entityLabel: ent.label,
+            targetKind: 'action_binding',
+            itemId: ab.id,
+            title: `${ent.label} 可执行动作 · ${ab.name || ab.capability_name}`,
+            sub: `能力 ${ab.capability_name} · 最低授权 ${ab.min_autonomy_level || 'L2'}`,
+            fanoutRisk: false,
+          })
+        }
+      }
+      for (const cr of ent.constraint_rules ?? []) {
+        if (cr.status === 'proposed' && cr.id) {
+          out.push({
+            entityId: ent.id,
+            entityKey: ent.key,
+            entityLabel: ent.label,
+            targetKind: 'constraint_rule',
+            itemId: cr.id,
+            title: `${ent.label} 业务约束 · ${cr.name || cr.expression}`,
+            sub: `${cr.severity === 'soft' ? '软约束' : '硬约束'} · ${cr.expression}`,
+            fanoutRisk: false,
+          })
+        }
+      }
+    }
+    return out
+  }, [items])
+
+  const topoAbortRef = useRef<AbortController | null>(null)
+
+  // 页面刷新后若仍有进行中的拓扑自动发现作业，自动恢复跟踪并在结束后刷新图谱
+  useEffect(() => {
+    const controller = new AbortController()
+    void api.jobs
+      .list({ activeOnly: true, dedupeKey: 'ontology_topology', limit: 1 })
+      .then((res) => {
+        const running = res.jobs?.[0]
+        if (!running || controller.signal.aborted) return
+        setDiscoveringTopology(true)
+        useBackgroundTasks.getState().upsertPlatformJob(running)
+        return followPlatformJob<Record<string, unknown>>(running, {
+          signal: controller.signal,
+          onUpdate: (j) => useBackgroundTasks.getState().upsertPlatformJob(j),
+        })
+          .then(() => {
+            void load()
+          })
+          .catch((e) => {
+            if (!(e instanceof DOMException && e.name === 'AbortError')) toast.error(e)
+          })
+          .finally(() => {
+            if (!controller.signal.aborted) setDiscoveringTopology(false)
+          })
+      })
+      .catch(() => {})
+    return () => {
+      controller.abort()
+      topoAbortRef.current?.abort()
+      topoAbortRef.current = null
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  const handleDiscoverTopology = async () => {
+    if (discoveringTopology) return
+    setDiscoveringTopology(true)
+    setSaveError(null)
+    const ac = new AbortController()
+    topoAbortRef.current?.abort()
+    topoAbortRef.current = ac
+    try {
+      const job = await api.ontology.discoverTopologyBackground(sourceId ? { source_ids: [sourceId] } : {})
+      if (ac.signal.aborted) return
+      useBackgroundTasks.getState().upsertPlatformJob(job)
+      const { result: res } = await followPlatformJob<Record<string, unknown>>(job, {
+        signal: ac.signal,
+        onUpdate: (j) => useBackgroundTasks.getState().upsertPlatformJob(j),
+      })
+      const relCnt = Number(res.relations_changed ?? 0)
+      const evtCnt = Number(res.event_bindings_changed ?? 0)
+      const lnkCnt = Number(res.metric_links_changed ?? 0)
+      const bindCnt = Number(res.bindings_changed ?? 0)
+      setMetricLinksDiscovered(lnkCnt)
+      await load()
+      const total = relCnt + evtCnt + lnkCnt + bindCnt
+      toast.ok(
+        total > 0
+          ? `自动探查完成：新增或更新对象关系 ${relCnt} 条、事件流 ${evtCnt} 处、表列绑定 ${bindCnt} 处${lnkCnt > 0 ? `、指标因子关系 ${lnkCnt} 条` : ''}`
+          : '已完成拓扑与只读 SQL 探针扫描，当前无新增候选项',
+      )
+    } catch (e) {
+      if (!(e instanceof DOMException && e.name === 'AbortError')) toast.error(e)
+    } finally {
+      setDiscoveringTopology(false)
+    }
+  }
+
+  const handleQuickReviewTopology = async (
+    entityId: string,
+    targetKind: 'relation' | 'event_binding' | 'action_binding' | 'constraint_rule',
+    itemId: string,
+    status: 'confirmed' | 'rejected',
+  ) => {
+    setSaving(true)
+    try {
+      const updated = await api.ontology.reviewEntity(entityId, {
+        target_kind: targetKind,
+        item_id: itemId,
+        status,
+      })
+      setItems((prev) => prev.map((it) => (it.id === updated.id ? updated : it)))
+      if (activeId === updated.id) {
+        setDraft(toDraft(updated))
+      }
+      toast.ok(status === 'confirmed' ? '已确认生效，现可参与问数据多跳异动归因' : '已驳回该候选拓扑项')
+    } catch (e) {
+      toast.error(e)
+    } finally {
+      setSaving(false)
+    }
+  }
+
   return (
-    <div className="flex min-h-0 flex-1" data-catalog-entities-view="">
-      <aside className="flex min-h-0 w-full flex-col border-r lg:w-[360px] lg:shrink-0">
+    <div className="flex min-h-0 flex-1 flex-col lg:flex-row" data-catalog-entities-view="">
+      <aside className="flex max-h-[42vh] min-h-0 w-full shrink-0 flex-col border-b lg:max-h-none lg:w-[360px] lg:border-b-0 lg:border-r">
         <div className="flex flex-wrap items-center justify-between gap-1.5 border-b px-3 py-2">
-          <button type="button" className="btn btn-xs btn-ghost" onClick={onBack} data-entity-back="">
-            <ArrowLeft size={12} aria-hidden /> 返回表目录
-          </button>
+          {onBack ? (
+            <button type="button" className="btn btn-xs btn-ghost" onClick={onBack} data-entity-back="">
+              <ArrowLeft size={12} aria-hidden /> 返回表目录
+            </button>
+          ) : (
+            <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-fg">
+              <Network size={13} className="text-[var(--accent)]" aria-hidden />
+              业务本体图谱
+            </span>
+          )}
           <div className="flex flex-wrap items-center gap-1">
+            <button
+              type="button"
+              className="btn btn-xs"
+              disabled={discoveringTopology || Boolean(activeJob)}
+              onClick={() => void handleDiscoverTopology()}
+              title="扫描数据源表关联与时间事件表，执行只读 SQL 探针实测基数与膨胀风险并生成待确认拓扑"
+              data-entity-discover-topology=""
+            >
+              {discoveringTopology ? <Spinner size={11} /> : <Network size={11} aria-hidden />} 自动发现拓扑
+            </button>
             <button
               type="button"
               className="btn btn-xs"
@@ -395,7 +682,7 @@ export function CanonicalEntitiesView({
               onClick={() => setDiscoverOpen(true)}
               data-entity-discover-open=""
             >
-              <Sparkles size={11} aria-hidden /> 扫描发现候选实体
+              <Sparkles size={11} aria-hidden /> 扫描候选实体
             </button>
             <button
               type="button"
@@ -406,17 +693,81 @@ export function CanonicalEntitiesView({
             >
               <Sparkles size={11} aria-hidden /> 实体助手
             </button>
+            <Link
+              to="/decisions"
+              className="btn btn-xs btn-ghost"
+              title="在企业决策工作台中使用已确认的业务约束与动作能力"
+            >
+              <Scale size={11} aria-hidden /> 企业决策
+            </Link>
             <button type="button" className="btn btn-xs btn-primary" onClick={startCreate} data-entity-new="">
               <Plus size={12} aria-hidden /> 新建实体
             </button>
           </div>
         </div>
 
+        {(pendingTopologyItems.length > 0 || metricLinksDiscovered > 0) && (
+          <details className="border-b bg-elev px-3 py-2 text-2xs" open data-ontology-pending-queue="">
+            <summary className="cursor-pointer font-medium text-fg">
+              待审阅候选拓扑（{pendingTopologyItems.length} 项对象与事件流
+              {metricLinksDiscovered > 0 ? `，另有 ${metricLinksDiscovered} 条指标因子关系` : ''}）
+            </summary>
+            <div className="mt-2 max-h-56 space-y-1.5 overflow-y-auto">
+              {pendingTopologyItems.map((cand) => (
+                <div key={`${cand.entityId}:${cand.targetKind}:${cand.itemId}`} className="rounded border bg-panel p-2">
+                  <div className="flex items-start justify-between gap-1.5">
+                    <button
+                      type="button"
+                      className="text-left font-medium text-fg hover:underline"
+                      onClick={() => {
+                        const found = items.find((it) => it.id === cand.entityId)
+                        if (found) selectEntity(found)
+                      }}
+                    >
+                      {cand.title}
+                    </button>
+                    {cand.fanoutRisk && (
+                      <span className="shrink-0 rounded border border-[var(--warn)]/40 px-1 py-0.5 text-[var(--warn)]">
+                        膨胀风险
+                      </span>
+                    )}
+                  </div>
+                  <div className="mt-0.5 text-faint">{cand.sub}</div>
+                  <div className="mt-1.5 flex items-center justify-end gap-1">
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-primary"
+                      disabled={saving}
+                      onClick={() => void handleQuickReviewTopology(cand.entityId, cand.targetKind, cand.itemId, 'confirmed')}
+                    >
+                      <Check size={10} aria-hidden /> 确认
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-ghost"
+                      disabled={saving}
+                      onClick={() => void handleQuickReviewTopology(cand.entityId, cand.targetKind, cand.itemId, 'rejected')}
+                    >
+                      <X size={10} aria-hidden /> 驳回
+                    </button>
+                  </div>
+                </div>
+              ))}
+              {metricLinksDiscovered > 0 && (
+                <div className="flex items-center justify-between gap-2 rounded border bg-panel px-2 py-1.5 text-dim">
+                  <span>同时发现了 {metricLinksDiscovered} 条指标构成因子或驱动关系候选</span>
+                  <Link to="/ledger/calibers" className="shrink-0 font-medium text-[var(--accent)] hover:underline">
+                    去口径页审阅
+                  </Link>
+                </div>
+              )}
+            </div>
+          </details>
+        )}
+
         {activeJob && (() => {
           const sum = activeJob.summary ?? {}
           const pct = Math.max(6, Math.min(98, sum.progress_pct ?? (activeJob.status === 'queued' ? 8 : 25)))
-          const startedMs = parseUtcMs(activeJob.started_at || activeJob.created_at)
-          const elapsedSec = Number.isFinite(startedMs) ? Math.max(0, Math.floor((nowTick - startedMs) / 1000)) : null
           const scopeBits: string[] = []
           if ((sum.sources_scanned ?? 0) > 0) {
             scopeBits.push(`数据源 ${sum.sources_scanned} 个${sum.tables_scanned ? `（${sum.tables_scanned} 张表）` : ''}`)
@@ -479,14 +830,20 @@ export function CanonicalEntitiesView({
               <div className="flex flex-wrap items-center justify-between gap-1 text-faint">
                 <span>{scopeBits.join(' · ') || '正在准备扫描上下文…'}</span>
                 <span className="tnum">
-                  {pct}%{elapsedSec != null ? ` · 已用时 ${formatDurationSec(elapsedSec)}` : ''}
+                  {pct}%
+                  <ElapsedTimer
+                    startedAt={activeJob.started_at || activeJob.created_at}
+                    finishedAt={activeJob.finished_at}
+                    active={activeJob.status === 'queued' || activeJob.status === 'running'}
+                    prefix=" · 已用时 "
+                  />
                 </span>
               </div>
               {candKeys.length > 0 && (
                 <div className="flex flex-wrap items-center gap-1 pt-0.5 text-faint">
                   <span>实时发现：</span>
                   {candKeys.slice(0, 6).map((k) => (
-                    <span key={k} className="rounded border bg-panel px-1 py-0.2 font-mono text-fg">
+                    <span key={k} className="rounded border bg-panel px-1 py-0.5 font-mono text-fg">
                       {k}
                     </span>
                   ))}
@@ -536,6 +893,7 @@ export function CanonicalEntitiesView({
           <div className="flex flex-wrap items-center gap-1" role="group" aria-label="筛选实体范围">
             <button
               type="button"
+              aria-pressed={scope === 'all'}
               className={clsx('btn btn-xs', scope === 'all' ? 'btn-primary' : 'btn-ghost')}
               onClick={() => setScope('all')}
               title="显示整个工作区全部数据源登记的标准业务实体"
@@ -546,6 +904,7 @@ export function CanonicalEntitiesView({
             {sourceName && (
               <button
                 type="button"
+                aria-pressed={scope === 'source'}
                 className={clsx('btn btn-xs', scope === 'source' ? 'btn-primary' : 'btn-ghost')}
                 onClick={() => setScope('source')}
                 title="仅筛选已绑定当前数据源物理表列的标准业务实体"
@@ -575,19 +934,22 @@ export function CanonicalEntitiesView({
               icon={<Network size={20} />}
               title="暂无标准业务实体"
               body="标准业务实体用于声明不同数据源之间的统一对象（如产线、门店、渠道）与编码对应关系，只有已确认的绑定才会用于跨源排查。"
-              action={(
-                <button type="button" className="btn btn-sm btn-primary" onClick={startCreate}>
-                  新建第一个业务实体
-                </button>
-              )}
             />
           ) : (
             <ul className="space-y-1">
               {filtered.map((entity) => {
                 const pendingCount = (entity.bindings ?? []).filter((b) => b.status === 'proposed').length
                   + (entity.caliber_params ?? []).filter((p) => p.status === 'proposed').length
+                  + (entity.relations ?? []).filter((r) => r.status === 'proposed').length
+                  + (entity.event_bindings ?? []).filter((eb) => eb.status === 'proposed').length
                 const activeCount = (entity.bindings ?? []).filter(
                   (b) => b.status === 'confirmed' || b.status === 'verified',
+                ).length
+                const activeRelCount = (entity.relations ?? []).filter(
+                  (r) => r.status === 'confirmed' || r.status === 'verified',
+                ).length
+                const activeEvtCount = (entity.event_bindings ?? []).filter(
+                  (eb) => eb.status === 'confirmed' || eb.status === 'verified',
                 ).length
                 const selected = activeId === entity.id
                 return (
@@ -608,7 +970,9 @@ export function CanonicalEntitiesView({
                         <span className="font-mono text-2xs text-faint">{entity.key}</span>
                       </div>
                       <div className="mt-1 flex flex-wrap items-center gap-2 text-2xs text-faint">
-                        <span>生效绑定 {activeCount} 处</span>
+                        <span>绑定 {activeCount} 处</span>
+                        {activeRelCount > 0 && <span>关系 {activeRelCount} 条</span>}
+                        {activeEvtCount > 0 && <span>事件流 {activeEvtCount} 处</span>}
                         {(entity.members ?? []).length > 0 && <span>成员 {entity.members.length} 项</span>}
                         {pendingCount > 0 && (
                           <span className="text-[var(--warn)]" data-entity-pending={pendingCount}>
@@ -965,6 +1329,610 @@ export function CanonicalEntitiesView({
                 </div>
               )}
             </section>
+
+            {/* 对象间拓扑关系（用于自主异动归因跨表/跨源多跳穿透） */}
+            <section className="space-y-2 rounded-lg border p-3" data-entity-relations="">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h3 className="font-semibold text-fg">对象间拓扑关系 · {draft.relations.length} 项</h3>
+                  <p className="text-2xs text-faint">
+                    声明当前业务对象到上游或关联对象（如门店到履约仓、设备到产线）的桥接表与基数；人工确认后方可参与受管模式异动归因穿透。
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  disabled={saving}
+                  onClick={() => setDraft({
+                    ...draft,
+                    relations: [
+                      ...draft.relations,
+                      {
+                        relation_type: 'supplied_by',
+                        target_entity_key: '',
+                        cardinality: 'N:1',
+                        join_source_name: sourceName || sources[0]?.name || '',
+                        join_table: '',
+                        from_column: '',
+                        to_column: '',
+                        status: 'confirmed',
+                        source: 'human',
+                      },
+                    ],
+                  })}
+                >
+                  <Plus size={11} aria-hidden /> 添加拓扑关系
+                </button>
+              </div>
+              {draft.relations.length > 0 && (
+                <div className="space-y-2">
+                  {draft.relations.map((rel, idx) => {
+                    const pe = rel.probe_evidence
+                    return (
+                      <div key={rel.id ?? idx} className="space-y-1.5 rounded border bg-elev p-2 text-xs">
+                        <div className="grid items-center gap-2 sm:grid-cols-12">
+                          <input
+                            className="field sm:col-span-2 font-mono"
+                            placeholder="关系类型（如 supplied_by）"
+                            aria-label={`拓扑关系 ${idx + 1} 类型`}
+                            value={rel.relation_type}
+                            onChange={(e) => setDraft({
+                              ...draft,
+                              relations: draft.relations.map((x, i) => (i === idx ? { ...x, relation_type: e.target.value } : x)),
+                            })}
+                          />
+                          <input
+                            className="field sm:col-span-2 font-mono"
+                            placeholder="目标实体标识（如 warehouse）"
+                            aria-label={`拓扑关系 ${idx + 1} 目标实体`}
+                            value={rel.target_entity_key}
+                            onChange={(e) => setDraft({
+                              ...draft,
+                              relations: draft.relations.map((x, i) => (i === idx ? { ...x, target_entity_key: e.target.value } : x)),
+                            })}
+                          />
+                          <select
+                            className="field sm:col-span-1"
+                            aria-label={`拓扑关系 ${idx + 1} 基数`}
+                            value={rel.cardinality}
+                            onChange={(e) => setDraft({
+                              ...draft,
+                              relations: draft.relations.map((x, i) => (i === idx ? { ...x, cardinality: e.target.value } : x)),
+                            })}
+                          >
+                            <option value="N:1">N:1</option>
+                            <option value="1:1">1:1</option>
+                            <option value="1:N">1:N</option>
+                            <option value="M:N">M:N</option>
+                          </select>
+                          <input
+                            className="field sm:col-span-2"
+                            list="catalog-entity-sources"
+                            placeholder="桥接数据源"
+                            aria-label={`拓扑关系 ${idx + 1} 桥接数据源`}
+                            value={rel.join_source_name}
+                            onChange={(e) => setDraft({
+                              ...draft,
+                              relations: draft.relations.map((x, i) => (i === idx ? { ...x, join_source_name: e.target.value } : x)),
+                            })}
+                          />
+                          <input
+                            className="field sm:col-span-2 font-mono"
+                            placeholder="桥接表名"
+                            aria-label={`拓扑关系 ${idx + 1} 桥接表名`}
+                            value={rel.join_table}
+                            onChange={(e) => setDraft({
+                              ...draft,
+                              relations: draft.relations.map((x, i) => (i === idx ? { ...x, join_table: e.target.value } : x)),
+                            })}
+                          />
+                          <input
+                            className="field sm:col-span-1 font-mono"
+                            placeholder="源列"
+                            aria-label={`拓扑关系 ${idx + 1} 源列`}
+                            value={rel.from_column}
+                            onChange={(e) => setDraft({
+                              ...draft,
+                              relations: draft.relations.map((x, i) => (i === idx ? { ...x, from_column: e.target.value } : x)),
+                            })}
+                          />
+                          <input
+                            className="field sm:col-span-1 font-mono"
+                            placeholder="目标列"
+                            aria-label={`拓扑关系 ${idx + 1} 目标列`}
+                            value={rel.to_column}
+                            onChange={(e) => setDraft({
+                              ...draft,
+                              relations: draft.relations.map((x, i) => (i === idx ? { ...x, to_column: e.target.value } : x)),
+                            })}
+                          />
+                          <div className="flex justify-end sm:col-span-1">
+                            <button
+                              type="button"
+                              className="btn btn-xs btn-ghost"
+                              aria-label={`移除拓扑关系 ${idx + 1}`}
+                              onClick={() => setDraft({
+                                ...draft,
+                                relations: draft.relations.filter((_, i) => i !== idx),
+                              })}
+                            >
+                              移除
+                            </button>
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-2xs">
+                          <div className="flex flex-wrap items-center gap-1.5 text-dim">
+                            <StatusPill status={rel.status} />
+                            {pe?.probed && (
+                              <>
+                                <span className="rounded border bg-panel px-1.5 py-0.5">
+                                  实测命中率：{Math.round((pe.join_hit_rate ?? 0) * 100)}%
+                                </span>
+                                {pe.empirical_cardinality && (
+                                  <span className="rounded border bg-panel px-1.5 py-0.5 font-mono">
+                                    实测基数：{pe.empirical_cardinality}
+                                  </span>
+                                )}
+                                {pe.fanout_risk && (
+                                  <span className="rounded border border-[var(--warn)]/40 px-1.5 py-0.5 text-[var(--warn)]">
+                                    扇出风险（下钻自动去重计数）
+                                  </span>
+                                )}
+                              </>
+                            )}
+                            {rel.reason && <span className="text-faint">{rel.reason}</span>}
+                          </div>
+                          {draft.id && rel.id && rel.status === 'proposed' && (
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                className="btn btn-xs text-[var(--ok)]"
+                                disabled={saving}
+                                aria-label={`确认拓扑关系 ${rel.relation_type} 到 ${rel.target_entity_key}`}
+                                onClick={() => void reviewItem('relation', rel.id, 'confirmed')}
+                              >
+                                <Check size={11} aria-hidden /> 确认
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-xs text-faint"
+                                disabled={saving}
+                                aria-label={`驳回拓扑关系 ${rel.relation_type} 到 ${rel.target_entity_key}`}
+                                onClick={() => void reviewItem('relation', rel.id, 'rejected')}
+                              >
+                                <X size={11} aria-hidden /> 驳回
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+            </section>
+
+            {/* 离散异常事件流绑定（用于 L3 对照组事件富集与背景噪声剪除） */}
+            <section className="space-y-2 rounded-lg border p-3" data-entity-event-bindings="">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h3 className="font-semibold text-fg">离散异常事件流绑定 · {draft.eventBindings.length} 项</h3>
+                  <p className="text-2xs text-faint">
+                    关联对象的故障告警、配置变更或运营动作表；归因时自动对异动组与正常对照组做去重覆盖率统计检验，过滤全量背景噪声。
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  disabled={saving}
+                  onClick={() => setDraft({
+                    ...draft,
+                    eventBindings: [
+                      ...draft.eventBindings,
+                      {
+                        name: '',
+                        source_name: sourceName || sources[0]?.name || '',
+                        table_name: '',
+                        entity_column: '',
+                        timestamp_column: '',
+                        event_type_column: '',
+                        status: 'confirmed',
+                        source: 'human',
+                      },
+                    ],
+                  })}
+                >
+                  <Plus size={11} aria-hidden /> 添加事件表绑定
+                </button>
+              </div>
+              {draft.eventBindings.length > 0 && (
+                <div className="space-y-2">
+                  {draft.eventBindings.map((eb, idx) => {
+                    const pe = eb.probe_evidence
+                    return (
+                      <div key={eb.id ?? idx} className="space-y-1.5 rounded border bg-elev p-2 text-xs">
+                        <div className="grid items-center gap-2 sm:grid-cols-12">
+                          <input
+                            className="field sm:col-span-2"
+                            placeholder="事件流名称"
+                            aria-label={`事件绑定 ${idx + 1} 名称`}
+                            value={eb.name}
+                            onChange={(e) => setDraft({
+                              ...draft,
+                              eventBindings: draft.eventBindings.map((x, i) => (i === idx ? { ...x, name: e.target.value } : x)),
+                            })}
+                          />
+                          <input
+                            className="field sm:col-span-2"
+                            list="catalog-entity-sources"
+                            placeholder="数据源名称"
+                            aria-label={`事件绑定 ${idx + 1} 数据源`}
+                            value={eb.source_name}
+                            onChange={(e) => setDraft({
+                              ...draft,
+                              eventBindings: draft.eventBindings.map((x, i) => (i === idx ? { ...x, source_name: e.target.value } : x)),
+                            })}
+                          />
+                          <input
+                            className="field sm:col-span-3 font-mono"
+                            placeholder="事件物理表名"
+                            aria-label={`事件绑定 ${idx + 1} 表名`}
+                            value={eb.table_name}
+                            onChange={(e) => setDraft({
+                              ...draft,
+                              eventBindings: draft.eventBindings.map((x, i) => (i === idx ? { ...x, table_name: e.target.value } : x)),
+                            })}
+                          />
+                          <input
+                            className="field sm:col-span-2 font-mono"
+                            placeholder="实体列"
+                            aria-label={`事件绑定 ${idx + 1} 实体列`}
+                            value={eb.entity_column}
+                            onChange={(e) => setDraft({
+                              ...draft,
+                              eventBindings: draft.eventBindings.map((x, i) => (i === idx ? { ...x, entity_column: e.target.value } : x)),
+                            })}
+                          />
+                          <input
+                            className="field sm:col-span-1 font-mono"
+                            placeholder="时间列"
+                            aria-label={`事件绑定 ${idx + 1} 时间列`}
+                            value={eb.timestamp_column}
+                            onChange={(e) => setDraft({
+                              ...draft,
+                              eventBindings: draft.eventBindings.map((x, i) => (i === idx ? { ...x, timestamp_column: e.target.value } : x)),
+                            })}
+                          />
+                          <input
+                            className="field sm:col-span-1 font-mono"
+                            placeholder="类型列"
+                            aria-label={`事件绑定 ${idx + 1} 事件类型列`}
+                            value={eb.event_type_column}
+                            onChange={(e) => setDraft({
+                              ...draft,
+                              eventBindings: draft.eventBindings.map((x, i) => (i === idx ? { ...x, event_type_column: e.target.value } : x)),
+                            })}
+                          />
+                          <div className="flex justify-end sm:col-span-1">
+                            <button
+                              type="button"
+                              className="btn btn-xs btn-ghost"
+                              aria-label={`移除事件绑定 ${idx + 1}`}
+                              onClick={() => setDraft({
+                                ...draft,
+                                eventBindings: draft.eventBindings.filter((_, i) => i !== idx),
+                              })}
+                            >
+                              移除
+                            </button>
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-2xs">
+                          <div className="flex flex-wrap items-center gap-1.5 text-dim">
+                            <StatusPill status={eb.status} />
+                            {pe?.probed && (
+                              <>
+                                <span className="rounded border bg-panel px-1.5 py-0.5">
+                                  实测行数：{pe.total_rows ?? 0}
+                                </span>
+                                <span className="rounded border bg-panel px-1.5 py-0.5">
+                                  事件类型：{pe.distinct_event_types ?? 0} 种
+                                </span>
+                                {pe.min_timestamp && pe.max_timestamp && (
+                                  <span className="rounded border bg-panel px-1.5 py-0.5 font-mono">
+                                    范围：{String(pe.min_timestamp).slice(0, 10)} 至 {String(pe.max_timestamp).slice(0, 10)}
+                                  </span>
+                                )}
+                              </>
+                            )}
+                            {eb.reason && <span className="text-faint">{eb.reason}</span>}
+                          </div>
+                          {draft.id && eb.id && eb.status === 'proposed' && (
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                className="btn btn-xs text-[var(--ok)]"
+                                disabled={saving}
+                                aria-label={`确认事件流绑定 ${eb.table_name}`}
+                                onClick={() => void reviewItem('event_binding', eb.id, 'confirmed')}
+                              >
+                                <Check size={11} aria-hidden /> 确认
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-xs text-faint"
+                                disabled={saving}
+                                aria-label={`驳回事件流绑定 ${eb.table_name}`}
+                                onClick={() => void reviewItem('event_binding', eb.id, 'rejected')}
+                              >
+                                <X size={11} aria-hidden /> 驳回
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+            </section>
+
+            {/* 企业决策智能：可执行动作绑定（Action Bindings） */}
+            <section className="space-y-2 border-t pt-3" data-entity-action-bindings="">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-xs font-semibold text-fg">可执行动作绑定（Action Bindings）</h3>
+                  <p className="text-2xs text-faint">
+                    定义允许施加在该业务实体上的受管写回能力、最低自动化等级（L1–L4）及回滚能力，供企业决策引擎校验。
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  data-entity-add-action=""
+                  onClick={() => setDraft({
+                    ...draft,
+                    actionBindings: [
+                      ...draft.actionBindings,
+                      {
+                        name: '',
+                        capability_name: '',
+                        min_autonomy_level: 'L2',
+                        rollback_capability: '',
+                        status: 'confirmed',
+                        note: '',
+                      },
+                    ],
+                  })}
+                >
+                  <Plus size={11} aria-hidden /> 添加可执行动作
+                </button>
+              </div>
+              {draft.actionBindings.length > 0 && (
+                <div className="space-y-2">
+                  {draft.actionBindings.map((ab, idx) => (
+                    <div key={ab.id ?? idx} className="space-y-1.5 rounded border bg-elev p-2 text-xs">
+                      <div className="grid items-center gap-2 sm:grid-cols-12">
+                        <input
+                          className="field sm:col-span-3"
+                          placeholder="动作名称（如：创建生产工单）"
+                          aria-label={`动作绑定 ${idx + 1} 名称`}
+                          value={ab.name}
+                          onChange={(e) => setDraft({
+                            ...draft,
+                            actionBindings: draft.actionBindings.map((x, i) => (i === idx ? { ...x, name: e.target.value } : x)),
+                          })}
+                        />
+                        <input
+                          className="field sm:col-span-3 font-mono"
+                          placeholder="能力标识（如 erp.create_order）"
+                          aria-label={`动作绑定 ${idx + 1} 能力标识`}
+                          value={ab.capability_name}
+                          onChange={(e) => setDraft({
+                            ...draft,
+                            actionBindings: draft.actionBindings.map((x, i) => (i === idx ? { ...x, capability_name: e.target.value } : x)),
+                          })}
+                        />
+                        <select
+                          className="field sm:col-span-2"
+                          aria-label={`动作绑定 ${idx + 1} 最低自动化等级`}
+                          value={ab.min_autonomy_level || 'L2'}
+                          onChange={(e) => setDraft({
+                            ...draft,
+                            actionBindings: draft.actionBindings.map((x, i) => (i === idx ? { ...x, min_autonomy_level: e.target.value } : x)),
+                          })}
+                        >
+                          <option value="L1">L1（仅支持）</option>
+                          <option value="L2">L2（需审批）</option>
+                          <option value="L3">L3（护栏自动）</option>
+                          <option value="L4">L4（实时闭环）</option>
+                        </select>
+                        <input
+                          className="field sm:col-span-3 font-mono"
+                          placeholder="回滚能力（可选）"
+                          aria-label={`动作绑定 ${idx + 1} 回滚能力`}
+                          value={ab.rollback_capability ?? ''}
+                          onChange={(e) => setDraft({
+                            ...draft,
+                            actionBindings: draft.actionBindings.map((x, i) => (i === idx ? { ...x, rollback_capability: e.target.value } : x)),
+                          })}
+                        />
+                        <div className="flex justify-end sm:col-span-1">
+                          <button
+                            type="button"
+                            className="btn btn-xs btn-ghost"
+                            aria-label={`移除动作绑定 ${idx + 1}`}
+                            onClick={() => setDraft({
+                              ...draft,
+                              actionBindings: draft.actionBindings.filter((_, i) => i !== idx),
+                            })}
+                          >
+                            移除
+                          </button>
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-2xs">
+                        <div className="flex items-center gap-1.5 text-dim">
+                          <StatusPill status={ab.status} />
+                          {ab.note && <span className="text-faint">{ab.note}</span>}
+                        </div>
+                        {draft.id && ab.id && ab.status === 'proposed' && (
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              className="btn btn-xs text-[var(--st-done)]"
+                              disabled={saving}
+                              onClick={() => void reviewItem('action_binding', ab.id, 'confirmed')}
+                            >
+                              <Check size={11} aria-hidden /> 确认
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-xs text-faint"
+                              disabled={saving}
+                              onClick={() => void reviewItem('action_binding', ab.id, 'rejected')}
+                            >
+                              <X size={11} aria-hidden /> 驳回
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+
+            {/* 企业决策智能：业务约束规则（Constraint Rules） */}
+            <section className="space-y-2 border-t pt-3" data-entity-constraint-rules="">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-xs font-semibold text-fg">业务约束规则（Constraint Rules）</h3>
+                  <p className="text-2xs text-faint">
+                    声明该实体的硬约束红线、软目标及数据保质期（秒），进入决策推演阶段四与阶段五强制校验。
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  data-entity-add-constraint=""
+                  onClick={() => setDraft({
+                    ...draft,
+                    constraintRules: [
+                      ...draft.constraintRules,
+                      {
+                        name: '',
+                        expression: '',
+                        severity: 'hard',
+                        freshness_ttl_seconds: 900,
+                        status: 'confirmed',
+                        note: '',
+                      },
+                    ],
+                  })}
+                >
+                  <Plus size={11} aria-hidden /> 添加约束规则
+                </button>
+              </div>
+              {draft.constraintRules.length > 0 && (
+                <div className="space-y-2">
+                  {draft.constraintRules.map((cr, idx) => (
+                    <div key={cr.id ?? idx} className="space-y-1.5 rounded border bg-elev p-2 text-xs">
+                      <div className="grid items-center gap-2 sm:grid-cols-12">
+                        <input
+                          className="field sm:col-span-3"
+                          placeholder="规则名称（如：最低毛利红线）"
+                          aria-label={`约束规则 ${idx + 1} 名称`}
+                          value={cr.name}
+                          onChange={(e) => setDraft({
+                            ...draft,
+                            constraintRules: draft.constraintRules.map((x, i) => (i === idx ? { ...x, name: e.target.value } : x)),
+                          })}
+                        />
+                        <input
+                          className="field sm:col-span-4 font-mono"
+                          placeholder="如 gross_margin_rate >= 0.15"
+                          aria-label={`约束规则 ${idx + 1} 表达式`}
+                          value={cr.expression}
+                          onChange={(e) => setDraft({
+                            ...draft,
+                            constraintRules: draft.constraintRules.map((x, i) => (i === idx ? { ...x, expression: e.target.value } : x)),
+                          })}
+                        />
+                        <select
+                          className="field sm:col-span-2"
+                          aria-label={`约束规则 ${idx + 1} 级别`}
+                          value={cr.severity || 'hard'}
+                          onChange={(e) => setDraft({
+                            ...draft,
+                            constraintRules: draft.constraintRules.map((x, i) => (i === idx ? { ...x, severity: e.target.value } : x)),
+                          })}
+                        >
+                          <option value="hard">硬约束（不可突破）</option>
+                          <option value="soft">软约束（权衡参考）</option>
+                        </select>
+                        <input
+                          type="number"
+                          min={1}
+                          className="field sm:col-span-2 font-mono"
+                          placeholder="保质期（秒）"
+                          aria-label={`约束规则 ${idx + 1} 保质期秒数`}
+                          value={cr.freshness_ttl_seconds ?? 900}
+                          onChange={(e) => setDraft({
+                            ...draft,
+                            constraintRules: draft.constraintRules.map((x, i) => (
+                              i === idx ? { ...x, freshness_ttl_seconds: Number(e.target.value) || 900 } : x
+                            )),
+                          })}
+                        />
+                        <div className="flex justify-end sm:col-span-1">
+                          <button
+                            type="button"
+                            className="btn btn-xs btn-ghost"
+                            aria-label={`移除约束规则 ${idx + 1}`}
+                            onClick={() => setDraft({
+                              ...draft,
+                              constraintRules: draft.constraintRules.filter((_, i) => i !== idx),
+                            })}
+                          >
+                            移除
+                          </button>
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-2xs">
+                        <div className="flex items-center gap-1.5 text-dim">
+                          <StatusPill status={cr.status} />
+                          <span className="rounded border bg-panel px-1.5 py-0.5">
+                            保质期：{cr.freshness_ttl_seconds ?? 900} 秒
+                          </span>
+                          {cr.note && <span className="text-faint">{cr.note}</span>}
+                        </div>
+                        {draft.id && cr.id && cr.status === 'proposed' && (
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              className="btn btn-xs text-[var(--st-done)]"
+                              disabled={saving}
+                              onClick={() => void reviewItem('constraint_rule', cr.id, 'confirmed')}
+                            >
+                              <Check size={11} aria-hidden /> 确认
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-xs text-faint"
+                              disabled={saving}
+                              onClick={() => void reviewItem('constraint_rule', cr.id, 'rejected')}
+                            >
+                              <X size={11} aria-hidden /> 驳回
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
           </div>
         )}
       </section>
@@ -995,7 +1963,6 @@ export function CanonicalEntitiesView({
       <DiscoveryProgressModal
         open={progressDetailOpen && Boolean(activeJob || finishedBanner)}
         job={activeJob ?? finishedBanner}
-        nowTick={nowTick}
         cancelling={cancellingJob}
         onCancel={() => void cancelDiscovery()}
         onPickEntity={(entityId) => {
@@ -1019,7 +1986,6 @@ const DISCOVERY_STEPS: { index: number; title: string }[] = [
 function DiscoveryProgressModal({
   open,
   job,
-  nowTick,
   cancelling,
   onCancel,
   onPickEntity,
@@ -1027,7 +1993,6 @@ function DiscoveryProgressModal({
 }: {
   open: boolean
   job: EntityDiscoveryJob | null
-  nowTick: number
   cancelling: boolean
   onCancel: () => void
   onPickEntity: (entityId: string) => void
@@ -1038,11 +2003,6 @@ function DiscoveryProgressModal({
   const sum = job.summary ?? {}
   const stepIndex = job.status === 'succeeded' ? 5 : (sum.step_index ?? (job.status === 'queued' ? 1 : 2))
   const pct = job.status === 'succeeded' ? 100 : Math.max(6, Math.min(99, sum.progress_pct ?? 20))
-  const startMs = parseUtcMs(job.started_at || job.created_at)
-  const endMs = job.finished_at ? parseUtcMs(job.finished_at) : nowTick
-  const durationSec = Number.isFinite(startMs) && Number.isFinite(endMs)
-    ? Math.max(0, Math.floor((endMs - startMs) / 1000))
-    : null
   const touched = sum.touched_entities ?? []
   const candKeys = sum.candidate_keys ?? []
   const skipped = sum.skipped_reasons ?? []
@@ -1077,7 +2037,13 @@ function DiscoveryProgressModal({
           <div className="flex items-center justify-between gap-2">
             <span className="font-medium text-fg">{job.phase || '正在扫描…'}</span>
             <span className="tnum text-2xs text-faint">
-              {pct}%{durationSec != null ? ` · 用时 ${formatDurationSec(durationSec)}` : ''}
+              {pct}%
+              <ElapsedTimer
+                startedAt={job.started_at || job.created_at}
+                finishedAt={job.finished_at}
+                active={isRunning}
+                prefix=" · 用时 "
+              />
             </span>
           </div>
           <div className="h-2 w-full overflow-hidden rounded-full bg-hover">

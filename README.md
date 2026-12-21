@@ -56,6 +56,7 @@ English | [Simplified Chinese](README.zh-CN.md)
 - Apps: entry forms, views, tasks, and actions derived from a published version → [Apps](docs/en/apps.md)
 - Writing to external systems: confirmation cards, idempotency keys, no automatic resend when the result is unknown → [Write to external systems](docs/en/apps.md#write-to-external-systems)
 - External integration: inbound hooks, access keys, share links, embedding in portals → [External integration](docs/en/apps.md#external-integration)
+- Full Harness framework & embedding: headless REST/SSE, OpenAI-compatible `/api/v1/*`, MCP HTTP & `mcp-stdio`, A2A, HMAC webhooks, Python/TS SDKs, CLI/TUI, and embedding into external Python/FastAPI projects → [Full Harness Guide](docs/en/harness.md) · [Examples](examples/README.md)
 - Schedules, event triggers, and notifications → [Schedules and notifications](docs/en/schedules.md)
 
 **Operations and security**
@@ -96,6 +97,8 @@ See [Deployment](docs/en/deployment.md) and [deploy/README.md](deploy/README.md)
 | [Data Catalog](docs/en/data-catalog.md) | What the catalog records, drafting and review, export and import, data profiling, SQL checks, introspection scope for large databases, schema and value changes, canonical entity bridges |
 | [Tools, MCP, and the Capability Registry](docs/en/tools.md) | Kinds of tools, approval levels, capability governance, limits on write capabilities, registered endpoints, network rules |
 | [Apps](docs/en/apps.md) | Creating apps, views and stamps, processes and tasks, writing to external systems, form submissions, personal apps, external integration |
+| [Full Harness & Embedding](docs/en/harness.md) | Embeddable `Harness` runtime, custom tools & hooks, OpenAI `/api/v1/*` gateway, MCP (`http` & `mcp-stdio`), A2A, outbound webhooks, Python/TS SDKs, CLI/TUI, starter examples |
+| [Enterprise Decision Intelligence Extension](docs/en/decision-intelligence.md) | Option A headless Decision Harness blueprint, `DecisionRequest`/`DecisionOutput` contracts, 7-stage Gate state machine, 4-tier vertical solver guide, role-oriented Decision UI spec, and P0–P2 roadmap |
 | [Evaluation and the Caliber Ledger](docs/en/evaluation-and-ledger.md) | Test suites and ontology penetration presets, evaluation results, caliber labels per number, issuance by caliber, reconciliation, distilling, recall, metric ontology topology |
 | [Schedules, Event Triggers, and Notifications](docs/en/schedules.md) | Schedules, event triggers, notification channels and email, subscribable events |
 | **Deployment and operations** | |

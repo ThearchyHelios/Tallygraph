@@ -29,7 +29,7 @@ import {
 } from './http'
 
 export interface EntityReviewPayload {
-  target_kind: 'binding' | 'caliber_param'
+  target_kind: 'binding' | 'caliber_param' | 'relation' | 'event_binding' | 'action_binding' | 'constraint_rule'
   item_id: string
   status: OntologyStatus
   reason?: string
@@ -159,6 +159,18 @@ export const ontology = {
       })}`,
       opts,
     ),
+  discoverTopology: (body?: {
+    source_ids?: string[]
+    note?: string
+    use_llm?: boolean
+    dry_run?: boolean
+  }) => post<Record<string, unknown>>('/ontology/discover-topology', body ?? {}),
+  discoverTopologyBackground: (body?: {
+    source_ids?: string[]
+    note?: string
+    use_llm?: boolean
+    dry_run?: boolean
+  }) => post<import('./jobs').PlatformJob>('/ontology/discover-topology?background=true', body ?? {}),
   workflow: (workflowId: string, opts?: RequestOptions & { version?: number }) =>
     get<WorkflowOntology>(
       `/ontology/workflows/${encodeURIComponent(workflowId)}${qs({ version: opts?.version })}`,

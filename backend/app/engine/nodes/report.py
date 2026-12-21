@@ -104,6 +104,7 @@ from app.engine.schema import (
 from app.engine.state import GraphState, message_text, thinking_text
 from app.engine.toolcalls import leaked_markup, markup_warning
 from app.providers import catalog as model_catalog
+from app.providers.budget import DEFAULT_FALLBACK_MAX_TOKENS, wrap_budget_fallback
 from app.providers.factory import ModelSpec, ProviderNotConfigured, get_chat_model, resolve_provider
 
 ON_VIOLATION = ("fail", "flag")
@@ -954,12 +955,16 @@ async def run_report(state: GraphState, ctx: NodeContext) -> dict[str, Any]:
 
     model, model_id, window = None, "evidence", 4096
     if not candidate:
+        mspec = _model_spec(ctx)
         async with SessionLocal() as session:
             try:
-                model, model_id = await get_chat_model(session, _model_spec(ctx))
+                model, model_id = await get_chat_model(session, mspec)
             except ProviderNotConfigured as e:
                 raise NodeError(ctx.node.id, not_configured(e)) from e
-            window = await model_window(session, _model_spec(ctx), model_id)
+            window = await model_window(session, mspec, model_id)
+        model = wrap_budget_fallback(
+            model, mspec, model_id, fallback=DEFAULT_FALLBACK_MAX_TOKENS, get_model=get_chat_model
+        )
 
     spec = ctx.run.spec
     # 目录按上游的产出建：这个节点自己上一次的产出（循环里重跑时）不算，它记下的 masked_metrics 这一次重新认
@@ -1024,11 +1029,15 @@ async def run_report(state: GraphState, ctx: NodeContext) -> dict[str, Any]:
     async def draft(payload: list[BaseMessage]) -> tuple[BaseMessage, str]:
         nonlocal nudged, model, model_id
         if model is None:
+            mspec = _model_spec(ctx)
             async with SessionLocal() as session:
                 try:
-                    model, model_id = await get_chat_model(session, _model_spec(ctx))
+                    model, model_id = await get_chat_model(session, mspec)
                 except ProviderNotConfigured as e:
                     raise NodeError(ctx.node.id, not_configured(e)) from e
+            model = wrap_budget_fallback(
+                model, mspec, model_id, fallback=DEFAULT_FALLBACK_MAX_TOKENS, get_model=get_chat_model
+            )
         stream = _RenderedStream(ctx, catalog, cells)
         began = time.perf_counter()
         response = await _invoke_streaming(model, payload, stream, model_id)  # type: ignore[arg-type]

@@ -58,9 +58,19 @@ PREFIX_LEN = len(KEY_PREFIX) + 8
 SERVICE_PREFIX = "svc-"
 SERVICE_KIND = "service"
 
-#: 能申请的 scope（A4）：读应用（列表、详情、页面、视图数据、实例）、发起入口和刷新视图、读待办、回复待办（只给个人密钥）、
-#: 读报告和证据。另有一个不用申请就有的 me（GET /api/auth/me 自省、/api/health）
-SCOPES = ("apps.read", "apps.run", "tasks.read", "tasks.respond", "reports.read")
+#: 能申请的 scope（A4）：读应用、发起入口与刷新视图、读待办、回复待办（只给个人密钥）、读报告与证据，
+#: 以及外部系统接入 Full Harness（harness.read / harness.run）与开放协议网关（protocols.use：OpenAI 兼容 / MCP / A2A）。
+#: 另有一个不用申请就有的 me（GET /api/auth/me 自省、/api/health）
+SCOPES = (
+    "apps.read",
+    "apps.run",
+    "tasks.read",
+    "tasks.respond",
+    "reports.read",
+    "harness.read",
+    "harness.run",
+    "protocols.use",
+)
 ME = "me"
 #: 新建时缺省只勾读的（集成-I3）
 READ_SCOPES = ("apps.read", "tasks.read", "reports.read")
@@ -253,6 +263,18 @@ async def introspect(session: Any, principal: Any) -> dict[str, Any]:
 
 #: 密钥 id → (还剩几个令牌, 上次补的时刻)
 _BUCKETS: dict[str, tuple[float, float]] = {}
+_MAX_BUCKETS = 4096
+_BUCKET_IDLE_S = 600.0
+
+
+def _prune_buckets(moment: float) -> None:
+    if len(_BUCKETS) < _MAX_BUCKETS:
+        return
+    stale = [k for k, (_, at) in _BUCKETS.items() if (moment - at) > _BUCKET_IDLE_S]
+    for k in stale:
+        _BUCKETS.pop(k, None)
+    while len(_BUCKETS) >= _MAX_BUCKETS:
+        _BUCKETS.pop(next(iter(_BUCKETS)), None)
 
 
 async def take_shared(key_id: str) -> int:
@@ -270,6 +292,8 @@ def take(key_id: str, *, now: float | None = None) -> int:
     RATE_PER_MINUTE / 60 个。"""
     rate = RATE_PER_MINUTE / 60.0
     moment = time.monotonic() if now is None else now
+    if key_id not in _BUCKETS:
+        _prune_buckets(moment)
     tokens, at = _BUCKETS.get(key_id, (float(RATE_PER_MINUTE), moment))
     tokens = min(float(RATE_PER_MINUTE), tokens + (moment - at) * rate)
     if tokens >= 1.0:
@@ -341,6 +365,103 @@ KEY_ROUTES: dict[tuple[str, str], KeyRoute] = {
     ("GET", "/api/artifacts/{artifact_id}"): KeyRoute(
         "reports.read", "按内容哈希取一件工件：只给报告文档、查询快照、指标集、动作回执几种，按使用者的遮罩处理",
         ("artifact_forbidden", "artifact_kind_forbidden", "artifact_not_found", KEY_APP_FORBIDDEN, KEY_APP_PERSONAL)),
+    # Full Harness 只读与审计核验（harness.read）
+    ("GET", "/api/harness/status"): KeyRoute("harness.read", "Harness 运行时状态、可用模式、子 Agent 与协议入口"),
+    ("GET", "/api/harness/capabilities"): KeyRoute("harness.read", "Harness 完整能力自省清单（模式、工具、协议与事件目录）"),
+    ("GET", "/api/harness/sessions"): KeyRoute("harness.read", "列出 Harness 持久化会话"),
+    ("GET", "/api/harness/sessions/{session_id}"): KeyRoute("harness.read", "读取 Harness 会话轨迹、证据台账与待审批项"),
+    ("GET", "/api/harness/sessions/{session_id}/events"): KeyRoute("harness.read", "读取或 SSE 订阅 Harness 会话事件流"),
+    ("GET", "/api/harness/sessions/{session_id}/evidence"): KeyRoute("harness.read", "查看会话证据台账（Q/A/M/AT/T）"),
+    ("GET", "/api/harness/sessions/{session_id}/evidence/{alias}"): KeyRoute("harness.read", "下钻单个证据编号的内容寻址快照"),
+    ("GET", "/api/harness/sessions/{session_id}/export"): KeyRoute("harness.read", "导出可跨环境迁移的会话与工件归档 JSON"),
+    ("GET", "/api/harness/sessions/{session_id}/verify"): KeyRoute("harness.read", "重算并核验会话最新封存运行的 SHA-256 完整性"),
+    ("GET", "/api/harness/sessions/{session_id}/bundle.html"): KeyRoute("harness.read", "导出离线零依赖浏览器自核验报告 HTML"),
+    ("GET", "/api/harness/sessions/{session_id}/proof.json"): KeyRoute("harness.read", "导出会话密码学 JSON 证据包"),
+    ("GET", "/api/harness/runs/{run_id}/verify"): KeyRoute("harness.read", "按 run_id 核验运行清单与工件 SHA-256 完整性", _RUN),
+    ("GET", "/api/harness/runs/{run_id}/proof.json"): KeyRoute("harness.read", "按 run_id 导出密码学 JSON 证据包", _RUN),
+    ("GET", "/api/harness/runs/{run_id}/bundle.html"): KeyRoute("harness.read", "按 run_id 导出离线自核验报告 HTML", _RUN),
+    ("GET", "/api/harness/tools"): KeyRoute("harness.read", "列出全部内置、分析算子与自定义插件工具元数据"),
+    ("GET", "/api/harness/permissions"): KeyRoute("harness.read", "查看待审批与历史权限请求"),
+    ("GET", "/api/harness/datasources"): KeyRoute("harness.read", "列出数据源摘要（不含凭据）与目录覆盖情况"),
+    ("GET", "/api/harness/calibers"): KeyRoute("harness.read", "列出受管语义指标与已发布口径卡工作流"),
+    ("GET", "/api/harness/calibers/export"): KeyRoute("harness.read", "导出 OSI JSON 或 dbt MetricFlow YAML 语义口径"),
+    ("GET", "/api/harness/workflows"): KeyRoute("harness.read", "列出工作流摘要、发布版本与图指纹"),
+    ("GET", "/api/harness/ontology"): KeyRoute("harness.read", "读取对象—关系—事件本体图谱"),
+    ("GET", "/api/harness/webhooks"): KeyRoute("harness.read", "列出已注册的出站事件 Webhook（隐藏密钥）"),
+    ("GET", "/api/harness/webhooks/{webhook_id}/deliveries"): KeyRoute("harness.read", "查看指定 Webhook 的投递日志"),
+    ("GET", "/api/harness/decisions/{decision_id}"): KeyRoute("harness.read", "兼容查看单次企业决策评估记录"),
+    ("GET", "/api/decisions"): KeyRoute("harness.read", "列出当前拥有者的受管决策记录"),
+    ("GET", "/api/decisions/context"): KeyRoute("harness.read", "获取当前账号授权的决策指标与实体上下文"),
+    ("GET", "/api/decisions/summary"): KeyRoute("harness.read", "汇总当前拥有者可见的决策管理概览指标（待批、本月执行、漂移、高风险假设与改选率）"),
+    ("POST", "/api/decisions/prefill-turn"): KeyRoute("harness.read", "将问数轮次实测快照映射到受管决策模型输入项"),
+    ("POST", "/api/decisions/table-sample"): KeyRoute("harness.read", "读取授权数据源物理表的抽样列与行供表格型输入导入"),
+    ("GET", "/api/decisions/worksheets"): KeyRoute("harness.read", "列出当前拥有者的假设推演工作表"),
+    ("GET", "/api/decisions/worksheets/{worksheet_id}"): KeyRoute("harness.read", "查看单份假设推演工作表与敏感性结果"),
+    ("GET", "/api/decisions/{decision_id}"): KeyRoute("harness.read", "查看单笔受管决策记录详情"),
+    ("GET", "/api/decision-models"): KeyRoute("harness.read", "列出受管决策模型库"),
+    ("GET", "/api/decision-models/{model_id}"): KeyRoute("harness.read", "查看单个受管决策模型定义"),
+    ("GET", "/api/decision-models/{model_id}/performance"): KeyRoute("harness.read", "查看受管决策模型运行表现、偏差中位数与校准建议"),
+    ("GET", "/api/jobs"): KeyRoute("harness.read", "列出当前拥有者的全平台统一后台作业与进度"),
+    ("GET", "/api/jobs/summary"): KeyRoute("harness.read", "统一聚合当前拥有者的全平台后台作业中心摘要"),
+    ("GET", "/api/jobs/{job_id}"): KeyRoute("harness.read", "查看单笔平台后台作业状态与执行结果"),
+    ("GET", "/api/jobs/{job_id}/events"): KeyRoute("harness.read", "订阅平台后台作业断连可续传的 SSE 进度流"),
+    # Full Harness 执行、诊断、固化与扩展管理（harness.run）
+    ("POST", "/api/harness/sessions"): KeyRoute("harness.run", "创建新的 Harness 会话"),
+    ("PATCH", "/api/harness/sessions/{session_id}"): KeyRoute("harness.run", "切换会话模式、更新模型或权限策略"),
+    ("DELETE", "/api/harness/sessions/{session_id}"): KeyRoute("harness.run", "删除 Harness 会话"),
+    ("POST", "/api/harness/sessions/{session_id}/fork"): KeyRoute("harness.run", "分叉会话并继承全部已封存证据"),
+    ("POST", "/api/harness/sessions/{session_id}/cancel"): KeyRoute("harness.run", "协作式取消会话中正在运行的轮次"),
+    ("POST", "/api/harness/sessions/{session_id}/compact"): KeyRoute("harness.run", "压缩早期对话轮次同时完整保留证据台账"),
+    ("POST", "/api/harness/sessions/import"): KeyRoute("harness.run", "导入可迁移会话归档并还原内容寻址工件"),
+    ("POST", "/api/harness/sessions/{session_id}/turns"): KeyRoute("harness.run", "发起一轮 Harness 执行（支持同步 JSON 与 SSE 流式）"),
+    ("POST", "/api/harness/sessions/{session_id}/query"): KeyRoute("harness.run", "在会话中执行受管只读 SQL 并入账证据 Qn"),
+    ("POST", "/api/harness/sessions/{session_id}/tools/{tool_name}"): KeyRoute("harness.run", "在会话上下文中直接执行指定 Harness 工具"),
+    ("POST", "/api/harness/sessions/{session_id}/permissions/{request_id}"): KeyRoute("harness.run", "审批回复会话交互权限门禁（once / always / reject）"),
+    ("POST", "/api/harness/sessions/{session_id}/subagents/{subagent_name}"): KeyRoute("harness.run", "触发专职子 Agent（blind-recompute / adversary / cataloger / investigator）"),
+    ("POST", "/api/harness/sessions/{session_id}/attribute"): KeyRoute("harness.run", "在会话中运行四步漏斗自主异动归因并封存"),
+    ("POST", "/api/harness/sessions/{session_id}/solidify"): KeyRoute("harness.run", "将会话证据链一键固化为带口径卡的受管 DAG 工作流"),
+    ("POST", "/api/harness/diagnostics/sql"): KeyRoute("harness.run", "对 SQL 执行认知 LSP 目录 7 类语义检查与口径等价预检"),
+    ("POST", "/api/harness/diagnostics/draft"): KeyRoute("harness.run", "核验报告草稿引用标记、裸数字与三档出具等级"),
+    ("POST", "/api/harness/calibers/prove"): KeyRoute("harness.run", "形式化证明候选 SQL 与受管口径 AST 等价性"),
+    ("POST", "/api/harness/workflows/{workflow_id}/lint"): KeyRoute("harness.run", "对工作流执行 G1–G5 发布治理门禁预检"),
+    ("POST", "/api/harness/workflows/{workflow_id}/run"): KeyRoute("harness.run", "触发受管工作流执行"),
+    ("POST", "/api/harness/ontology/discover"): KeyRoute("harness.run", "自动扫描候选对象关系与事件流并运行只读探针"),
+    ("POST", "/api/harness/ontology/review"): KeyRoute("harness.run", "审阅确认或驳回候选本体关系与事件绑定"),
+    ("POST", "/api/harness/webhooks"): KeyRoute("harness.run", "注册出站事件 Webhook（支持 HMAC-SHA256 签名）"),
+    ("DELETE", "/api/harness/webhooks/{webhook_id}"): KeyRoute("harness.run", "删除出站事件 Webhook"),
+    ("POST", "/api/harness/decisions"): KeyRoute("harness.run", "兼容执行受管企业决策评估（保留一个版本）"),
+    ("POST", "/api/decisions/intake"): KeyRoute("harness.read", "统一入口判断（识别查询、开放目标或受管模型）"),
+    ("POST", "/api/decisions/worksheets"): KeyRoute("harness.run", "创建路径 A 假设推演工作表"),
+    ("PUT", "/api/decisions/worksheets/{worksheet_id}"): KeyRoute("harness.run", "保存假设推演工作表修改"),
+    ("POST", "/api/decisions/worksheets/{worksheet_id}/evaluate"): KeyRoute("harness.read", "同步计算假设推演工作表结果与敏感性"),
+    ("POST", "/api/decisions/worksheets/{worksheet_id}/simulate"): KeyRoute("harness.run", "对假设推演工作表执行概率蒙特卡洛模拟"),
+    ("POST", "/api/decisions/worksheets/{worksheet_id}/rebuild"): KeyRoute("harness.run", "重新建模并覆盖指定的假设推演工作表"),
+    ("POST", "/api/decisions/worksheets/{worksheet_id}/promote"): KeyRoute("harness.run", "将工作表升级为受管决策模型草稿"),
+    ("POST", "/api/decisions/worksheets/{worksheet_id}/pilot-design"): KeyRoute("harness.read", "计算试点实验所需样本量、周期与早停准则"),
+    ("POST", "/api/decisions/worksheets/{worksheet_id}/pilot-complete"): KeyRoute("harness.run", "回填试点实测结果并升级假设证据等级"),
+    ("POST", "/api/decisions/optimize"): KeyRoute("harness.run", "起草并求解通用 LP/MILP 约束优化模型（默认 L1 仅供参考）"),
+    ("POST", "/api/decisions/optimize/solve"): KeyRoute("harness.read", "确定性重算已编辑的通用 LP/MILP 模型并输出影子价格"),
+    ("POST", "/api/decisions/optimize/promote"): KeyRoute("harness.run", "将业务确认的通用优化草稿保存为受管模型草稿"),
+    ("POST", "/api/decision-models"): KeyRoute("harness.run", "创建受管决策模型"),
+    ("PUT", "/api/decision-models/{model_id}"): KeyRoute("harness.run", "更新受管决策模型"),
+    ("PUT", "/api/decision-models/{model_id}/publish"): KeyRoute("harness.run", "校验黄金样例并发布受管决策模型新版本"),
+    ("DELETE", "/api/decision-models/{model_id}"): KeyRoute("harness.run", "删除自定义受管决策模型"),
+    ("POST", "/api/decision-models/{model_id}/replay"): KeyRoute("harness.run", "在历史决策快照上回放候选策略并对比影响"),
+    ("POST", "/api/decision-models/{model_id}/calibration/accept"): KeyRoute("harness.run", "采纳校准建议并生成受管模型新草稿版本"),
+    ("POST", "/api/decisions"): KeyRoute("harness.run", "执行路径 B 受管决策评估（支持后台作业）"),
+    ("POST", "/api/decisions/harvest-outcomes"): KeyRoute("harness.run", "扫描到期受管决策并按绑定口径自动回填实测结果"),
+    ("POST", "/api/decisions/{decision_id}/submit-approval"): KeyRoute("harness.run", "为受管决策单提交待办审批任务"),
+    ("POST", "/api/decisions/{decision_id}/execute"): KeyRoute("harness.run", "执行受管决策 Stage 6 落账或外部写回"),
+    ("POST", "/api/decisions/{decision_id}/rollback"): KeyRoute("harness.run", "对已执行的受管决策发起逆序补偿回滚"),
+    ("POST", "/api/decisions/{decision_id}/outcome"): KeyRoute("harness.run", "回填受管决策实际业务结果并计算偏差"),
+    ("POST", "/api/jobs/{job_id}/cancel"): KeyRoute("harness.run", "显式取消正在执行的平台后台作业"),
+    # 开放互操作协议网关（protocols.use）：OpenAI 兼容 API、MCP Streamable HTTP、A2A
+    ("GET", "/api/v1/models"): KeyRoute("protocols.use", "OpenAI 兼容接口：列出可用 Harness 虚拟模型"),
+    ("POST", "/api/v1/chat/completions"): KeyRoute("protocols.use", "OpenAI 兼容接口：发起受管对话（支持同步与 SSE 流式）"),
+    ("GET", "/api/mcp"): KeyRoute("protocols.use", "MCP Streamable HTTP 服务端能力探活与事件流"),
+    ("POST", "/api/mcp"): KeyRoute("protocols.use", "MCP Streamable HTTP JSON-RPC 2.0 工具、资源与提示模板入口"),
+    ("GET", "/api/a2a/agent-card"): KeyRoute("protocols.use", "A2A AgentCard 能力与技能清单"),
+    ("POST", "/api/a2a"): KeyRoute("protocols.use", "A2A JSON-RPC 2.0 跨平台 Agent 任务协作入口"),
 }
 
 #: 每个接口都可能回的几种（认人、门禁、限流）
@@ -462,7 +583,11 @@ async def key_gate(conn: HTTPConnection) -> None:
     principal = current_principal()
     if principal.via != "key":
         return
-    entry = KEY_ROUTES.get(route_of(conn))
+    rk = route_of(conn)
+    if rk == ("GET", "/.well-known/agent.json"):
+        entry = KEY_ROUTES.get(("GET", "/api/a2a/agent-card"))
+    else:
+        entry = KEY_ROUTES.get(rk)
     if entry is None:
         raise _forbidden(ROUTE_FORBIDDEN_TEXT, KEY_ROUTE_FORBIDDEN)
     if entry.scope not in principal.scopes:

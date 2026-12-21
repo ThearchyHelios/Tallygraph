@@ -85,6 +85,7 @@ export interface ChatTurnStart {
   mode?: ChatTurnMode
   max_steps?: number
   depth?: ChatDepth
+  auto_route?: boolean
 }
 
 /** 事件日志里的一条（服务端 app/chat/job.py 的模块说明列了各种 type） */
@@ -102,12 +103,168 @@ export interface ChatTurnStreamEnd {
   httpStatus?: number
 }
 
+export interface TurnAnomalyHint {
+  is_anomaly: boolean
+  metric_key: string
+  metric_name: string
+  period?: string
+  value?: number
+  prev_period?: string
+  prev_value?: number
+  pct_change?: number | null
+  z_mad?: number
+  direction?: 'up' | 'down'
+}
+
+export interface TurnPendingTopology {
+  entity_candidates: number
+  metric_links: number
+  total: number
+}
+
+export interface TurnAttributionQualityWarning {
+  code: string
+  severity?: 'warn' | 'info' | string
+  count?: number
+  peak_period?: string
+  peak_value?: number
+  shift_period?: string
+  message: string
+}
+
+export interface TurnAttributionTreeItem {
+  alias: string
+  artifact?: string
+  attribution_run_id?: string
+  manifest_hash?: string
+  tier?: string
+  summary_markdown?: string
+  metric_key: string
+  metric_name: string
+  unit?: string
+  datasource: string
+  scope_filters?: Record<string, unknown>
+  scope_label?: string
+  base_period: string
+  target_period: string
+  verdict: string
+  data_quality_warnings?: TurnAttributionQualityWarning[]
+  used_unconfirmed_topology: boolean
+  unconfirmed_items: string[]
+  stages: Record<string, Record<string, unknown>>
+  evidence_refs: string[]
+}
+
+export interface TurnAuditRecord {
+  kind: 'blind_recompute' | 'adversary'
+  label: string
+  run_id: string
+  manifest_hash?: string
+  tier: string
+  markdown: string
+  created_at: string
+}
+
+export interface TurnSolidifiedWorkflow {
+  workflow_id: string
+  name: string
+  graph_hash: string
+  nodes_count: number
+  metrics_count: number
+  lint_valid: boolean
+  lint_issues: Record<string, unknown>[]
+  studio_path: string
+}
+
+export interface TurnEmbeddedDecision {
+  decision_id: string
+  status: 'RECOMMENDED' | 'NEEDS_INPUT' | 'REFUSED' | string
+  decision_domain?: string
+  method_id?: string | null
+  recommended_option_id?: string | null
+  baseline_option_id?: string | null
+  options: Array<{
+    option_id: string
+    summary: string
+    is_baseline?: boolean
+    feasible?: boolean
+    projected_metrics?: Record<string, number>
+    trade_offs?: string[]
+  }>
+  mc_trials?: number
+  breach_probability_by_option?: Record<string, number>
+  win_probability_by_option?: Record<string, number>
+  hitl_required?: boolean
+  required_approver_role?: string
+}
+
+export interface TurnAttributionContextOut {
+  turn_id: string
+  run_id: string | null
+  has_queries: boolean
+  query_count: number
+  has_forecast?: boolean
+  candidate_metric: { key: string; name: string } | null
+  detected_filters?: Record<string, unknown>
+  detected_scope_label?: string
+  available_metrics?: Array<{ key: string; name: string }>
+  anomaly_hint: TurnAnomalyHint | null
+  suggest_attribution: boolean
+  suggest_decision?: boolean
+  decisions?: TurnEmbeddedDecision[]
+  attribution_trees: TurnAttributionTreeItem[]
+  pending_topology: TurnPendingTopology
+  audits: TurnAuditRecord[]
+  solidified_workflow: TurnSolidifiedWorkflow | null
+}
+
 const turn = (id: string) => `/chat/turns/${encodeURIComponent(id)}`
 
 export const chatTurns = {
   start: (body: ChatTurnStart) => post<{ turn_id: string; turn: ConversationTurn | null }>('/chat/turns', body),
   get: (id: string) => get<{ id: string; conversation_id: string; job: ConversationTurn['job']; turn: ConversationTurn }>(turn(id)),
   cancel: (id: string) => post<{ ok: boolean }>(`${turn(id)}/cancel`, {}),
+  attributionContext: (id: string) => get<TurnAttributionContextOut>(`${turn(id)}/attribution-context`),
+  attribute: (
+    id: string,
+    body?: {
+      metric_key?: string
+      target_period?: string
+      base_period?: string
+      max_object_hops?: number
+      allow_proposed?: boolean
+      force_drill?: boolean
+      filters?: Record<string, unknown>
+      use_turn_scope?: boolean
+    },
+  ) =>
+    post<{
+      ok: boolean
+      attribution_tree: TurnAttributionTreeItem
+      attribution_run_id: string
+      tier: string
+      summary_markdown: string
+      pending_topology: TurnPendingTopology
+    }>(`${turn(id)}/attribute`, body ?? {}),
+  attributeBackground: (
+    id: string,
+    body?: {
+      metric_key?: string
+      target_period?: string
+      base_period?: string
+      max_object_hops?: number
+      allow_proposed?: boolean
+      force_drill?: boolean
+      filters?: Record<string, unknown>
+      use_turn_scope?: boolean
+    },
+  ) => post<import('./jobs').PlatformJob>(`${turn(id)}/attribute?background=true`, body ?? {}),
+  audit: (id: string, body: { kind: 'blind_recompute' | 'adversary' }) =>
+    post<{ ok: boolean; audit: TurnAuditRecord }>(`${turn(id)}/audit`, body),
+  auditBackground: (id: string, body: { kind: 'blind_recompute' | 'adversary' }) =>
+    post<import('./jobs').PlatformJob>(`${turn(id)}/audit?background=true`, body),
+  solidify: (id: string, body?: { name?: string; description?: string }) =>
+    post<{ ok: boolean; workflow: TurnSolidifiedWorkflow }>(`${turn(id)}/solidify`, body ?? {}),
 }
 
 /** 多久什么都没收到就当连接死了（服务端心跳 15 秒一拍） */

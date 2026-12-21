@@ -5,14 +5,17 @@
  *    保存后自动接入问数页「快速直查」与 metric_query 工具；支持在线试算与从数据目录 / 业务文档批量提取。
  * 2. 工作流受管口径（CaliberDescriptor）：固定工作流版本@口径卡，用于多步编排与正式出具对账。
  */
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { ChevronDown, Layers, Play, Plus, RefreshCw, Search, Sparkles, Zap } from 'lucide-react'
+import { Check, ChevronDown, Layers, Network, Play, Plus, RefreshCw, Search, Sparkles, X, Zap } from 'lucide-react'
 import clsx from 'clsx'
 import { api } from '../../api/client'
+import { followPlatformJob } from '../../api/jobs'
+import { useAttachPlatformJob } from '../../lib/useAttachPlatformJob'
+import { useBackgroundTasks } from '../../store/backgroundTasks'
 import type { SemanticDecomposeJob, SemanticMetric } from '../../api/semanticMetrics'
 import { SchemaForm } from '../../components/SchemaForm'
-import { EmptyState, ErrorState, Notice, PageHeader, Skeleton, Spinner, toast } from '../../components/ui'
+import { EmptyState, ErrorState, IconButton, Notice, PageHeader, Skeleton, Spinner, toast } from '../../components/ui'
 import { LEDGER_TEXT } from '../../lib/terms'
 import { LEDGER_UI } from '../../lib/termsLedger'
 import { useAtLeast } from '../../store/auth'
@@ -53,6 +56,94 @@ export function CaliberCatalog() {
   const [values, setValues] = useState<Record<string, Record<string, unknown>>>({})
   const [trials, setTrials] = useState<Record<string, CaliberTrialOut>>({})
   const [busy, setBusy] = useState<string | null>(null)
+  const [discoveringLinks, setDiscoveringLinks] = useState(false)
+  const discoverAbortRef = useRef<AbortController | null>(null)
+
+  useEffect(() => () => {
+    discoverAbortRef.current?.abort()
+    discoverAbortRef.current = null
+  }, [])
+
+  useAttachPlatformJob<Record<string, unknown>>({
+    enabled: builder,
+    dedupeKey: 'ontology_topology',
+    onAttach: () => setDiscoveringLinks(true),
+    onSucceeded: () => loadMetrics(),
+    onError: (err) => toast.error(err),
+    onSettled: () => setDiscoveringLinks(false),
+  })
+
+  const pendingMetricLinks = useMemo(() => {
+    const out: {
+      metricId: string
+      metricKey: string
+      metricName: string
+      linkId: string
+      kind: string
+      targetKey: string
+      role: string
+      lagPeriods: number
+      closureErr?: number | null
+    }[] = []
+    for (const m of metrics) {
+      for (const lk of m.links ?? []) {
+        if (lk.status === 'proposed' && lk.id) {
+          out.push({
+            metricId: m.id,
+            metricKey: m.key,
+            metricName: m.name,
+            linkId: lk.id,
+            kind: lk.kind,
+            targetKey: lk.target_metric_key,
+            role: lk.role || '',
+            lagPeriods: lk.lag_periods ?? 0,
+            closureErr: typeof lk.probe_evidence?.closure_rel_error === 'number' ? lk.probe_evidence.closure_rel_error : null,
+          })
+        }
+      }
+    }
+    return out
+  }, [metrics])
+
+  const handleDiscoverMetricLinks = async () => {
+    if (discoveringLinks) return
+    setDiscoveringLinks(true)
+    try {
+      const job = await api.ontology.discoverTopologyBackground()
+      useBackgroundTasks.getState().upsertPlatformJob(job)
+      const ac = new AbortController()
+      discoverAbortRef.current?.abort()
+      discoverAbortRef.current = ac
+      const { result: res } = await followPlatformJob<Record<string, unknown>>(job, {
+        signal: ac.signal,
+        onUpdate: (j) => useBackgroundTasks.getState().upsertPlatformJob(j),
+      })
+      const lnkCnt = Number(res.metric_links_changed ?? 0)
+      loadMetrics()
+      toast.ok(
+        lnkCnt > 0
+          ? `自动探查完成：发现 ${lnkCnt} 条指标构成因子或跨源上游驱动候选，请审阅确认`
+          : '已完成指标算术闭合与上游驱动探查，当前无新增候选关系',
+      )
+    } catch (e) {
+      if (!(e instanceof DOMException && e.name === 'AbortError')) toast.error(e)
+    } finally {
+      setDiscoveringLinks(false)
+    }
+  }
+
+  const handleReviewMetricLink = async (metricId: string, linkId: string, status: 'confirmed' | 'rejected') => {
+    setBusy(`link:${linkId}`)
+    try {
+      await api.semanticMetrics.reviewLink(metricId, { link_id: linkId, status })
+      loadMetrics()
+      toast.ok(status === 'confirmed' ? '已确认指标关系，现可参与问数据异动因子拆解与伴随波动归因' : '已驳回该候选指标关系')
+    } catch (e) {
+      toast.error(e)
+    } finally {
+      setBusy(null)
+    }
+  }
 
   const refreshDecomposeBanner = () => {
     if (!builder) return
@@ -94,6 +185,7 @@ export function CaliberCatalog() {
     if (!builder || !bannerJob || (bannerJob.status !== 'queued' && bannerJob.status !== 'running')) return
     let alive = true
     const timer = window.setInterval(() => {
+      if (document.hidden) return
       api.semanticMetrics.decomposeJobs.active().then(
         ({ active, latest }) => {
           if (!alive) return
@@ -167,14 +259,23 @@ export function CaliberCatalog() {
   return (
     <div className="flex h-full flex-col" data-caliber-catalog="">
       <PageHeader icon={<Layers size={14} />} title="口径" subtitle="独立语义指标卡片（即存即生效）与工作流受管口径目录"
-                  actions={<>
+                  actions={<div className="flex min-w-0 items-center gap-1 overflow-x-auto">
                     {builder && (
                       <>
-                        <button type="button" className="btn btn-xs btn-primary" data-metric-create-btn=""
+                        <button type="button" className="btn btn-xs btn-primary shrink-0" data-metric-create-btn=""
                                 onClick={() => { setEditingMetric(null); setEditorOpen(true) }}>
-                          <Zap size={12} aria-hidden /> 新建指标卡片
+                          <Zap size={12} aria-hidden /> <span className="hidden sm:inline">新建指标卡片</span><span className="sm:hidden">新建指标</span>
                         </button>
-                        <button type="button" className="btn btn-xs" data-metric-suggest-btn=""
+                        <button type="button" className="btn btn-xs shrink-0" data-metric-discover-links-btn=""
+                                disabled={discoveringLinks}
+                                title="实测校验指标间的乘积/比率闭合关系与跨实体上游滞后驱动关系"
+                                onClick={() => void handleDiscoverMetricLinks()}>
+                          {discoveringLinks ? <Spinner size={11} /> : <Network size={12} aria-hidden />}
+                          <span className="hidden xl:inline">自动发现因子关系</span>
+                          <span className="hidden sm:inline xl:hidden">发现因子</span>
+                        </button>
+                        <button type="button" className="btn btn-xs shrink-0" data-metric-suggest-btn=""
+                                title="从业务文档或数据目录一键拆解并提取语义指标卡片"
                                 onClick={() => {
                                   const activeRunning = bannerJob && (bannerJob.status === 'queued' || bannerJob.status === 'running')
                                     ? bannerJob
@@ -182,18 +283,18 @@ export function CaliberCatalog() {
                                   setModalInitialJob(activeRunning)
                                   setSuggestOpen(true)
                                 }}>
-                          <Sparkles size={12} aria-hidden /> 文档一键拆解 / 提取指标
+                          <Sparkles size={12} aria-hidden />
+                          <span className="hidden xl:inline">文档一键拆解 / 提取指标</span>
+                          <span className="hidden sm:inline xl:hidden">文档提取</span>
                         </button>
                       </>
                     )}
-                    <Link to="/ledger/drafts" className={clsx('btn btn-xs', !builder && 'btn-primary')} data-caliber-drafts-link=""
+                    <Link to="/ledger/drafts" className={clsx('btn btn-xs shrink-0', !builder && 'btn-primary')} data-caliber-drafts-link=""
                            title="从业务文档起草工作流受管口径；已经有答案的，在草稿里接一次运行">
                       <Plus size={12} aria-hidden /> {LEDGER_UI.drafts.entry}
                     </Link>
-                    <button type="button" className="btn btn-xs btn-ghost" onClick={load} title="重新加载">
-                      <RefreshCw size={12} aria-hidden /> 刷新
-                    </button>
-                  </>} />
+                    <IconButton label="刷新" icon={<RefreshCw size={12} aria-hidden />} onClick={load} />
+                  </div>} />
       <div className="min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto max-w-5xl space-y-3 p-4">
           {builder && bannerJob && bannerJob.id !== dismissedJobId && (
@@ -234,6 +335,58 @@ export function CaliberCatalog() {
                      placeholder="按指标名、标识、物理表或工作流查找" aria-label="查找口径" />
             </label>
           </div>
+
+          {builder && pendingMetricLinks.length > 0 && (
+            <details className="rounded-md border bg-elev px-3.5 py-2.5 text-xs" open data-pending-metric-links="">
+              <summary className="cursor-pointer font-medium text-fg">
+                待审阅指标构成因子与上游驱动候选（{pendingMetricLinks.length} 条 · 确认后用于问数据异动归因拆解）
+              </summary>
+              <div className="mt-2 space-y-1.5">
+                {pendingMetricLinks.map((item) => (
+                  <div key={`${item.metricId}:${item.linkId}`} className="flex flex-wrap items-center justify-between gap-2 rounded border bg-panel px-2.5 py-1.5 text-2xs">
+                    <div className="min-w-0 text-dim">
+                      <span className="font-medium text-fg">{item.metricName}（{item.metricKey}）</span>
+                      <span className="mx-1.5 text-faint">→</span>
+                      <span className="mono text-fg">{item.targetKey}</span>
+                      <span className="ml-2 rounded border px-1 py-0.5 text-faint">
+                        {item.kind === 'factor' ? `构成因子 · ${item.role || '乘数'}` : `上游驱动 · 领先 ${item.lagPeriods} 期`}
+                      </span>
+                      {item.closureErr != null && (
+                        <span className="ml-1.5 text-faint">
+                          实测闭合误差 {(item.closureErr * 100).toFixed(2)}%
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-primary"
+                        disabled={busy === `link:${item.linkId}`}
+                        onClick={() => void handleReviewMetricLink(item.metricId, item.linkId, 'confirmed')}
+                      >
+                        <Check size={10} aria-hidden /> 确认
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-ghost"
+                        disabled={busy === `link:${item.linkId}`}
+                        onClick={() => void handleReviewMetricLink(item.metricId, item.linkId, 'rejected')}
+                      >
+                        <X size={10} aria-hidden /> 驳回
+                      </button>
+                    </div>
+                  </div>
+                ))}
+                <div className="pt-1 text-right text-2xs text-faint">
+                  对象间供货/归属拓扑与异常事件表绑定请在{' '}
+                  <Link to="/data/ontology" className="text-[var(--accent)] hover:underline">
+                    数据 → 业务本体
+                  </Link>{' '}
+                  中审阅
+                </div>
+              </div>
+            </details>
+          )}
 
           {showMetrics && (
             <SemanticMetricCardsSection
@@ -282,7 +435,7 @@ export function CaliberCatalog() {
                               <span className="text-sm font-medium">{d.workflow_name}</span>
                               <span className="text-2xs text-faint">v{d.version}</span>
                               {d.card.caliber && <span className="text-xs text-dim">· {d.card.caliber}</span>}
-                              <span className="rounded border px-1.5 py-0.5 text-[10px] text-dim">
+                              <span className="rounded border px-1.5 py-0.5 text-2xs text-dim">
                                 {(LEDGER_TEXT.level as Record<string, string>)[d.level] ?? d.level}
                               </span>
                             </div>
@@ -293,7 +446,7 @@ export function CaliberCatalog() {
                               {d.dependencies.tables.length > 0 ? ` · 读 ${d.dependencies.tables.join('、')}` : ''}
                             </div>
                           </div>
-                          <div className="flex shrink-0 items-center gap-2 text-[10px] text-faint">
+                          <div className="flex shrink-0 items-center gap-2 text-2xs text-faint">
                             <span>{d.composable ? '可组合' : '不可组合'}</span>
                             <span>{d.issuance.auto_issue ? '可自动出具' : '只可一键出具'}</span>
                             <ChevronDown size={14} className={clsx('transition-transform', expanded && 'rotate-180')} aria-hidden />

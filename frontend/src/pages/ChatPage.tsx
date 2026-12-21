@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from 'react'
-import { Link, useLocation, useNavigate, useParams } from 'react-router-dom'
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import {
   AlertCircle, ArrowRight, BookOpen, Check, ChevronDown, ChevronRight, CloudOff, Database, History, Layers, LayoutGrid, ListTree,
-  MessageSquare, PenLine, Play, RotateCw, Settings2, ShieldCheck, StepForward, Tag, Trash2, Wrench, Zap,
+  MessageSquare, PenLine, Pin, Play, Plus, RotateCw, Settings2, ShieldCheck, StepForward, Tag, Trash2, Wrench, Zap,
 } from 'lucide-react'
 import clsx from 'clsx'
 import type { ChatDepth, GroundingSummary } from '../api/chatTurns'
@@ -10,8 +10,9 @@ import { ApiError, api } from '../api/client'
 import { ApprovalCard } from '../run/RunPanel'
 import { AssistantStream, type StreamTurn, type TurnFailure } from '../run/AssistantStream'
 import { PromptBox } from '../run/Composer'
-import { decodeCopilot, decodeRun, exitLabels } from '../run/decode'
+import { createRunDecoder, decodeCopilot, exitLabels, type ExitLabelOf, type RunDecoder, type Step } from '../run/decode'
 import { catalogPatchesOf } from '../run/catalogPatch'
+import { ChatTurnAttributionBar } from '../run/AttributionFunnelCard'
 import { LedgerTurn } from '../run/LedgerTurn'
 import { sourceHandles } from '../canvas/nodeDefs'
 import { isComposing, PageHeader, Skeleton, Spinner, StatusBadge, TechDetails, toast } from '../components/ui'
@@ -57,7 +58,12 @@ export function ChatPage() {
   const setDepth = useChat((s) => s.setDepth)
   const depth = useChat((s) => s.depth)
   const { conversationId } = useParams()
+  const [searchParams, setSearchParams] = useSearchParams()
   const navigate = useNavigate()
+  const initialQuery = (searchParams.get('q') || '').trim()
+  const focusTurnId = (searchParams.get('turn') || '').trim()
+  const focusMode = (searchParams.get('focus') || '').trim()
+  const prefilledQueryRef = useRef<string | null>(null)
   const currentId = useConversations((s) => s.currentId)
   const create = useConversations((s) => s.create)
   const select = useConversations((s) => s.select)
@@ -87,16 +93,37 @@ export function ChatPage() {
   const pickScope = (next: ScopeSource[]) => setScope(scopeKey, next)
 
   // URL → store。这是 currentId 唯一的写入口，别处一律靠导航
-  useEffect(() => { select(conversationId ?? null) }, [conversationId, select])
+  useEffect(() => {
+    select(conversationId ?? null)
+    if (conversationId) prefilledQueryRef.current = null
+  }, [conversationId, select])
+
+  // 外部页面（如企业决策的诊断分流卡片）通过 /chat?q=... 跳过来时，预填问题到干净的新对话输入框，
+  // 不弹回历史对话，也不丢失用户原问题
+  useEffect(() => {
+    if (!initialQuery || prefilledQueryRef.current === initialQuery) return
+    prefilledQueryRef.current = initialQuery
+    setDraft(initialQuery)
+    setTip('已带入来自企业决策的诊断问题，直接发送即可启动查数与异动归因')
+    const next = new URLSearchParams(searchParams)
+    next.delete('q')
+    setSearchParams(next, { replace: true })
+    requestAnimationFrame(() => {
+      const el = inputRef.current
+      if (!el) return
+      el.focus()
+      el.setSelectionRange(el.value.length, el.value.length)
+    })
+  }, [initialQuery, searchParams, setSearchParams])
 
   // /chat 不带 id：落到上次那个，没有就列表第一条。用 replace 而不是 push，
   // 否则按后退会回到这个空壳地址、又被弹回来，人就卡在这儿出不去了
   useEffect(() => {
-    if (conversationId || listLoading || !list.length) return
+    if (conversationId || listLoading || !list.length || initialQuery || prefilledQueryRef.current) return
     const last = lastVisited()
     const target = list.find((c) => c.id === last)?.id ?? list[0].id
     navigate(`/chat/${target}`, { replace: true })
-  }, [conversationId, listLoading, list, navigate])
+  }, [conversationId, listLoading, list, navigate, initialQuery])
 
   // 地址指着一个不存在的对话（被删了、链接过期了）。不能白屏，也不能一声不响
   // 地跳走——点开一个链接却到了别的地方，得让人知道为什么。
@@ -190,6 +217,7 @@ export function ChatPage() {
     // 地址要跟上，否则内容已经在新对话里、地址栏还停在 /chat
     if (id !== currentId) navigate(`/chat/${id}`, { replace: true })
     if (!ask(id, q, { scope })) return
+    prefilledQueryRef.current = null
     setDraft('')
     setTip(null)
   }
@@ -220,12 +248,14 @@ export function ChatPage() {
 
   // 三种「没有轮次」要分开画：还在取、取失败、真的是空的。以前三者都是「问点什么」，
   // 加载失败时用户一提问，历史在这次页面里就再也回不来了
+  const hasPrefilledNewChat = !currentId && Boolean(initialQuery || prefilledQueryRef.current)
   const view: 'pending' | 'loading' | 'error' | 'hero' | 'stream' =
-    !currentId ? (listLoading || list.length ? 'pending' : 'hero')
-      : loadState === 'error' && !turns?.length ? 'error'
-      : (loadState === 'loading' || !loadState) && !turns?.length ? 'loading'
-      : !turns?.length ? 'hero'
-      : 'stream'
+    hasPrefilledNewChat ? 'hero'
+      : !currentId ? (listLoading || list.length ? 'pending' : 'hero')
+        : loadState === 'error' && !turns?.length ? 'error'
+          : (loadState === 'loading' || !loadState) && !turns?.length ? 'loading'
+            : !turns?.length ? 'hero'
+              : 'stream'
 
   // 库列表还在取、或者没取回来时也挂着：从上一问接过来的范围照样会发出去，得看得见。
   // 没东西可摆时它自己不画
@@ -285,6 +315,7 @@ export function ChatPage() {
         inputRef={inputRef}
         draft={draft}
         setDraft={setDraft}
+        tip={tip}
         onSend={() => void send()}
         onPick={pick}
         blocked={blocked}
@@ -312,12 +343,28 @@ export function ChatPage() {
         renderTurnActions={(t) => {
           const turn = turns?.find((x) => x.id === t.id)
           if (!currentId || !turn) return null
-          // 轮次底部：口径账本的摘要和动作（交付了的轮次才有：封存后在后台比对，见 run/LedgerTurn），再是补救动作
-          const ledger = turn.phase === 'done' && !!turn.run?.id && !turn.asked
-          if (!ledger && !hasRemedies(turn)) return null
+          // 轮次底部：口径账本的摘要和动作（交付了的轮次才有：封存后在后台比对，见 run/LedgerTurn），再是异动归因/事后核查与补救动作
+          const doneWithRun = turn.phase === 'done' && !!turn.run?.id && !turn.asked
+          const canAttr = doneWithRun && !!turn.serverId
+          if (!doneWithRun && !hasRemedies(turn)) return null
           return (
             <>
-              {ledger && <LedgerTurn runId={turn.run!.id} runClass={turn.run!.run_class} done readOnly={!!trashed} />}
+              {doneWithRun && <LedgerTurn runId={turn.run!.id} runClass={turn.run!.run_class} done readOnly={!!trashed} />}
+              {canAttr && (
+                <ChatTurnAttributionBar
+                  turnId={turn.serverId}
+                  question={turn.question}
+                  done
+                  readOnly={!!trashed}
+                  focusAttribution={focusMode === 'attribution' && !!focusTurnId && focusTurnId === turn.serverId}
+                  onFocusedAttribution={() => {
+                    const next = new URLSearchParams(searchParams)
+                    next.delete('turn')
+                    next.delete('focus')
+                    setSearchParams(next, { replace: true })
+                  }}
+                />
+              )}
               {hasRemedies(turn) && (
                 <Remedies conversationId={currentId} turnId={t.id} last={t.id === lastId} onRephrase={rephrase}
                           readOnly={!!trashed} />
@@ -406,15 +453,139 @@ export function ChatPage() {
  * 按轮次对象缓存：store 只替换变了的那一轮，其余轮次引用不变，于是一条事件
  * 只重解码它自己那一轮，而不是整个会话的每一轮。
  */
+interface TurnStreamMemo {
+  ops: ChatTurn['ops']
+  events: ChatTurn['events']
+  visible: boolean
+  finalStatus?: string
+  finalPending?: boolean
+  graph: ChatTurn['graph']
+  steps: Step[]
+  catalogPatches: ReturnType<typeof catalogPatchesOf>
+  status: StreamTurn['status']
+  phase: ChatTurn['phase']
+  rejected: ChatTurn['rejected']
+  asked: ChatTurn['asked']
+  thinking: ChatTurn['thinking']
+  output: ChatTurn['output']
+  failure: ChatTurn['failure']
+  errorText: ChatTurn['error']
+  queries: number | undefined
+  serverId: ChatTurn['serverId']
+  runId: string | undefined
+  runClass: NonNullable<ChatTurn['run']>['run_class'] | undefined
+  explanation: ChatTurn['explanation']
+  noQuery: ChatTurn['noQuery']
+  review: ChatTurn['review']
+  rawOutput: ChatTurn['rawOutput']
+  startedAt: ChatTurn['startedAt']
+  endedAt: ChatTurn['endedAt']
+  metaMs: number | undefined
+  usage: ReturnType<typeof usageOfTurn>
+  streamTurn: StreamTurn
+}
+
 const streamCache = new WeakMap<ChatTurn, StreamTurn>()
+const opsDecodeCache = new WeakMap<ChatTurn['ops'], {
+  copilotSteps: Step[]
+  catalogPatches: ReturnType<typeof catalogPatchesOf>
+}>()
+const eventsMemoCache = new WeakMap<ChatTurn['events'], TurnStreamMemo>()
+const turnDecoders = new Map<string, {
+  graph: ChatTurn['graph']
+  exitLabelOf?: ExitLabelOf
+  decoder: RunDecoder
+}>()
+const MAX_TURN_DECODERS = 64
+
+function decoderForTurn(turn: ChatTurn): RunDecoder {
+  const cur = turnDecoders.get(turn.id)
+  if (cur && cur.graph === turn.graph) return cur.decoder
+  const exitLabelOf = turn.graph?.nodes?.length
+    ? exitLabels(turn.graph.nodes.map((n) => ({ id: n.id, type: n.type, config: n.data?.config })), sourceHandles)
+    : undefined
+  const decoder = createRunDecoder({ exitLabelOf })
+  if (!cur && turnDecoders.size >= MAX_TURN_DECODERS) {
+    const oldest = turnDecoders.keys().next().value
+    if (oldest !== undefined) turnDecoders.delete(oldest)
+  }
+  turnDecoders.set(turn.id, { graph: turn.graph, exitLabelOf, decoder })
+  return decoder
+}
 
 function toStreamTurn(turn: ChatTurn): StreamTurn {
-  const hit = streamCache.get(turn)
-  if (hit) return hit
+  const directHit = streamCache.get(turn)
+  if (directHit) return directHit
+
   const live = turn.phase === 'planning' || turn.phase === 'building' || turn.phase === 'running'
+  const status = live ? liveLine(turn)
+    : turn.asked && (turn.phase === 'done' || turn.phase === 'ready') ? CHAT_BLUEPRINT_TEXT.asked
+    : turn.phase === 'checking' || turn.phase === 'suspended' || turn.phase === 'ready' || turn.phase === 'unknown'
+      ? turn.status
+      : undefined
+  const visible = stepsVisible(turn)
+  const finalStatus = turn.final?.status
+  const finalPending = turn.final?.pending
+  const usage = usageOfTurn(turn)
+
+  // 流式阶段 patchTurn 每秒多次克隆外层 ChatTurn（writing / status 跳动），但 turn.ops 和 turn.events 引用未变：
+  // 按 ops / events 引用命中缓存，避免每次 token 增量把整轮轨迹从头重算
+  const prevMemo = eventsMemoCache.get(turn.events)
+  const traceUnchanged = !!prevMemo
+    && prevMemo.ops === turn.ops
+    && prevMemo.events === turn.events
+    && prevMemo.visible === visible
+    && prevMemo.finalStatus === finalStatus
+    && prevMemo.finalPending === finalPending
+    && prevMemo.graph === turn.graph
+
+  if (
+    traceUnchanged
+    && prevMemo.status === status
+    && prevMemo.phase === turn.phase
+    && prevMemo.rejected === turn.rejected
+    && prevMemo.asked === turn.asked
+    && prevMemo.thinking === turn.thinking
+    && prevMemo.output === turn.output
+    && prevMemo.failure === turn.failure
+    && prevMemo.errorText === turn.error
+    && prevMemo.queries === turn.meta?.queries
+    && prevMemo.serverId === turn.serverId
+    && prevMemo.runId === turn.run?.id
+    && prevMemo.runClass === turn.run?.run_class
+    && prevMemo.explanation === turn.explanation
+    && prevMemo.noQuery === turn.noQuery
+    && prevMemo.review === turn.review
+    && prevMemo.rawOutput === turn.rawOutput
+    && prevMemo.startedAt === turn.startedAt
+    && prevMemo.endedAt === turn.endedAt
+    && prevMemo.metaMs === turn.meta?.ms
+    && prevMemo.usage === usage
+  ) {
+    streamCache.set(turn, prevMemo.streamTurn)
+    return prevMemo.streamTurn
+  }
+
+  let opsDecoded = opsDecodeCache.get(turn.ops)
+  if (!opsDecoded) {
+    opsDecoded = {
+      copilotSteps: decodeCopilot(turn.ops),
+      catalogPatches: catalogPatchesOf(turn.ops),
+    }
+    opsDecodeCache.set(turn.ops, opsDecoded)
+  }
+
+  // 从库里恢复、还没点开「执行过程」的轮次只有问题和答案；点开后又收起的，步骤留在内存里但不画
+  const steps = traceUnchanged
+    ? prevMemo.steps
+    : visible
+      ? [...opsDecoded.copilotSteps, ...decoderForTurn(turn).decode(turn.events, turn.final)]
+      : []
+
   const f = turn.failure
   const out: StreamTurn = {
     id: turn.id,
+    serverTurnId: turn.serverId ?? turn.id,
     question: turn.question,
     // 取消、中断在流里按「结束了」画：它们不是故障，不该出红框；头部的徽标和
     // 状态词由 statusCode 说清，要做什么由下面的补救动作说清
@@ -431,19 +602,8 @@ function toStreamTurn(turn: ChatTurn): StreamTurn {
       : undefined,
     tone: turn.phase === 'suspended' || turn.phase === 'unknown' ? 'warn' : undefined,
     // 进行中的写此刻在做什么；结束了的用全站统一的状态词
-    status: live ? liveLine(turn)
-      : turn.asked && (turn.phase === 'done' || turn.phase === 'ready') ? CHAT_BLUEPRINT_TEXT.asked
-      : turn.phase === 'checking' || turn.phase === 'suspended' || turn.phase === 'ready' || turn.phase === 'unknown'
-        ? turn.status
-        : undefined,
-    // 从库里恢复、还没点开「执行过程」的轮次只有问题和答案；点开后又收起的，
-    // 步骤留在内存里但不画
-    steps: stepsVisible(turn) ? [...decodeCopilot(turn.ops), ...decodeRun(turn.events, turn.final, {
-      // 分支、循环那一行写这一轮工作流里出口的说明，不写 case 的 key
-      exitLabelOf: turn.graph?.nodes?.length
-        ? exitLabels(turn.graph.nodes.map((n) => ({ id: n.id, type: n.type, config: n.data?.config })), sourceHandles)
-        : undefined,
-    })] : [],
+    status,
+    steps,
     thinking: turn.thinking,
     output: turn.output,
     error: turn.phase === 'error' && f ? streamError(turn, f) : turn.error || undefined,
@@ -454,7 +614,7 @@ function toStreamTurn(turn: ChatTurn): StreamTurn {
     graph: turn.graph,
     graphNote: turn.explanation,
     // 助手提出的数据目录修改：每条一张卡片，人点保存才写入。不随「执行过程」收起——要人拿主意的事不能藏着
-    catalogPatches: catalogPatchesOf(turn.ops),
+    catalogPatches: opsDecoded.catalogPatches,
     noQuery: turn.noQuery,
     review: turn.review,
     rawOutput: turn.rawOutput,
@@ -464,7 +624,39 @@ function toStreamTurn(turn: ChatTurn): StreamTurn {
     elapsedMs: !live && turn.endedAt ? turn.endedAt - turn.startedAt : turn.meta?.ms ?? undefined,
     cost: costOf(turn),
   }
+
   streamCache.set(turn, out)
+  eventsMemoCache.set(turn.events, {
+    ops: turn.ops,
+    events: turn.events,
+    visible,
+    finalStatus,
+    finalPending,
+    graph: turn.graph,
+    steps,
+    catalogPatches: opsDecoded.catalogPatches,
+    status,
+    phase: turn.phase,
+    rejected: turn.rejected,
+    asked: turn.asked,
+    thinking: turn.thinking,
+    output: turn.output,
+    failure: turn.failure,
+    errorText: turn.error,
+    queries: turn.meta?.queries,
+    serverId: turn.serverId,
+    runId: turn.run?.id,
+    runClass: turn.run?.run_class,
+    explanation: turn.explanation,
+    noQuery: turn.noQuery,
+    review: turn.review,
+    rawOutput: turn.rawOutput,
+    startedAt: turn.startedAt,
+    endedAt: turn.endedAt,
+    metaMs: turn.meta?.ms,
+    usage,
+    streamTurn: out,
+  })
   return out
 }
 
@@ -571,6 +763,140 @@ function MakeAppButton({ runId, scope }: { runId: string; scope: BlueprintScope 
   )
 }
 
+function PinToAppButton({ turnId, runId, question, scope }: {
+  turnId: string
+  runId: string
+  question: string
+  scope: BlueprintScope
+}) {
+  const navigate = useNavigate()
+  const [open, setOpen] = useState(false)
+  const [loading, setLoading] = useState(false)
+  const [pinningId, setPinningId] = useState<string | null>(null)
+  const [apps, setApps] = useState<{ id: string; name: string }[]>([])
+  const wrapRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (!open) return
+    const onDoc = (e: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) setOpen(false)
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false)
+    }
+    document.addEventListener('mousedown', onDoc)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('mousedown', onDoc)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [open])
+
+  const toggle = async () => {
+    const next = !open
+    setOpen(next)
+    if (!next) return
+    setLoading(true)
+    try {
+      const res = await api.apps.list()
+      const editable = (res.items ?? [])
+        .filter((a) => a.my_role === 'manage' && a.status !== 'archived')
+        .map((a) => ({ id: a.id, name: a.name }))
+      setApps(editable)
+    } catch {
+      setApps([])
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const pinExisting = async (app: { id: string; name: string }) => {
+    if (pinningId) return
+    setPinningId(app.id)
+    try {
+      await api.chatTurns.pinToApp(turnId, {
+        app_id: app.id,
+        title: question.trim().slice(0, 60) || '问数卡片',
+        run_id: runId,
+      })
+      setOpen(false)
+      toast.ok(`已固定到「${app.name}」`, {
+        action: { label: '去查看', onClick: () => navigate(`/apps/${encodeURIComponent(app.id)}`) },
+      })
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 404) {
+        setOpen(false)
+        navigate(`/apps/${encodeURIComponent(app.id)}/edit`)
+        toast.info(`已打开「${app.name}」编辑器，可将该轮运行添加为视图卡片`)
+      } else {
+        toast.error(e)
+      }
+    } finally {
+      setPinningId(null)
+    }
+  }
+
+  const pinNew = async () => {
+    if (pinningId) return
+    setPinningId('__new__')
+    try {
+      const bp = await api.blueprints.create({ source: { kind: 'run', id: runId }, scope })
+      useBlueprint.getState().adopt(bp)
+      setOpen(false)
+      navigate(blueprintPath(bp.id))
+    } catch (e) {
+      toast.error(e)
+    } finally {
+      setPinningId(null)
+    }
+  }
+
+  return (
+    <div ref={wrapRef} className="relative inline-flex" data-pin-to-app="">
+      <button type="button" className="btn btn-xs btn-ghost" aria-expanded={open}
+              title="将本轮分析结果与图表固定到已有应用看板，或新建看板"
+              onClick={() => void toggle()} data-pin-to-app-trigger="">
+        <Pin size={11} aria-hidden /> 固定到应用
+      </button>
+      {open && (
+        <div className="absolute bottom-full left-0 z-30 mb-1.5 w-60 rounded-lg border bg-panel p-1.5 shadow-lg"
+             style={{ borderColor: 'var(--border)', boxShadow: 'var(--elev-2)' }}
+             role="menu" aria-label="选择要固定的应用看板" data-pin-to-app-menu="">
+          <div className="px-2 py-1 text-2xs font-medium text-faint">选择目标应用看板</div>
+          {loading ? (
+            <div className="flex items-center gap-1.5 px-2 py-2 text-xs text-dim">
+              <Spinner size={11} /> 正在加载应用列表…
+            </div>
+          ) : apps.length > 0 ? (
+            <div className="max-h-44 overflow-y-auto py-0.5">
+              {apps.map((app) => (
+                <button key={app.id} type="button" role="menuitem" disabled={!!pinningId}
+                        onClick={() => void pinExisting(app)}
+                        className="flex w-full items-center justify-between gap-2 rounded px-2 py-1.5 text-left text-xs hover:bg-hover disabled:opacity-50"
+                        data-pin-app-target={app.id}>
+                  <span className="min-w-0 truncate">{app.name}</span>
+                  {pinningId === app.id ? <Spinner size={11} /> : <ArrowRight size={11} className="shrink-0 text-faint" aria-hidden />}
+                </button>
+              ))}
+            </div>
+          ) : (
+            <div className="px-2 py-1.5 text-2xs text-faint">暂无可编辑的应用看板</div>
+          )}
+          <div className="mt-1 border-t border-hairline pt-1">
+            <button type="button" role="menuitem" disabled={!!pinningId}
+                    onClick={() => void pinNew()}
+                    className="flex w-full items-center gap-1.5 rounded px-2 py-1.5 text-left text-xs text-[var(--accent)] hover:bg-hover disabled:opacity-50"
+                    data-pin-app-new="">
+              {pinningId === '__new__' ? <Spinner size={11} /> : <Plus size={11} aria-hidden />}
+              <span>新建应用看板并固定</span>
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
 function TurnExtras({ turnId, readOnly }: {
   turnId: string
   /** 会话在回收站里：只能看，不发起运行，审批也等恢复之后再处理 */
@@ -643,6 +969,14 @@ function TurnExtras({ turnId, readOnly }: {
             </button>
           )}
           {canApp && <MakeAppButton runId={runId!} scope={makeScope!} />}
+          {canApp && (
+            <PinToAppButton
+              turnId={turn.serverId ?? turn.id}
+              runId={runId!}
+              question={turn.question}
+              scope={makeScope!}
+            />
+          )}
         </div>
       )}
       {/* 通过了运行就接着跑：回收站里的会话左栏找不到，跑起来没人看着 */}
@@ -1037,7 +1371,7 @@ function TurnSkeleton() {
  * 大输入框的 hero 态，默认落地页反而更简陋。第一印象该是「它懂我的业务」：
  * 能接到哪些库、有没有知识库和工具摆在输入框下面，例句用的是这些库自己的词。
  */
-function ChatHero({ sources, usable, scope, onScope, picker, inputRef, draft, setDraft, onSend, onPick, blocked }: {
+function ChatHero({ sources, usable, scope, onScope, picker, inputRef, draft, setDraft, tip, onSend, onPick, blocked }: {
   sources: SourcesState
   /** 能限定的库（启用着的） */
   usable: Source[]
@@ -1047,6 +1381,7 @@ function ChatHero({ sources, usable, scope, onScope, picker, inputRef, draft, se
   inputRef: RefObject<HTMLTextAreaElement | null>
   draft: string
   setDraft: (v: string) => void
+  tip?: string | null
   onSend: () => void
   onPick: (q: string) => void
   blocked: string | null
@@ -1079,6 +1414,15 @@ function ChatHero({ sources, usable, scope, onScope, picker, inputRef, draft, se
           </p>
         </div>
 
+        {tip && (
+          <div
+            className="mb-2 rounded-md border px-3 py-1.5 text-center text-2xs text-dim"
+            style={{ background: 'var(--st-running-soft)', borderColor: 'color-mix(in srgb, var(--accent) 35%, var(--border))' }}
+            data-chat-prefill-tip=""
+          >
+            {tip}
+          </div>
+        )}
         <PromptBox
           inputRef={inputRef}
           size="hero"

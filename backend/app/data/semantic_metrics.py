@@ -13,10 +13,12 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import time
 from collections.abc import Mapping, Sequence
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 from functools import lru_cache
 from typing import Any
 
@@ -46,8 +48,13 @@ logger = logging.getLogger(__name__)
 
 METRIC_STATUSES = ("enabled", "draft", "disabled")
 METRIC_SOURCES = ("human", "ai")
+METRIC_LINK_KINDS = ("factor", "upstream_driver")
+METRIC_FACTOR_ROLES = ("numerator", "denominator", "multiplier", "addend", "subtrahend", "component")
+METRIC_LINK_STATUSES = ("proposed", "verified", "confirmed", "rejected")
+ACTIVE_METRIC_LINK_STATUSES = ("verified", "confirmed")
 CALC_MODES = ("expression", "sql_template")
-TIME_GRAINS = ("day", "month", "hour", "none")
+TIME_GRAINS = ("day", "week", "month", "quarter", "year", "hour", "none")
+COMPARE_MODES = ("none", "prev_period", "yoy", "pct_of_total")
 ALLOWED_TEMPLATE_SLOTS = frozenset(
     {
         "select_dims",
@@ -281,6 +288,130 @@ def validate_sql_fragment(
     return clean
 
 
+def normalize_metric_link(
+    raw: Any,
+    *,
+    index: int = 0,
+    self_key: str = "",
+    force_proposed: bool = False,
+    actor: str | None = None,
+) -> dict[str, Any]:
+    from app.db.base import new_id
+
+    at = f"links[{index}]"
+    if not isinstance(raw, Mapping):
+        raise MetricInvalid("指标关系（link）需要是对象", field=at)
+    kind = str(raw.get("kind") or "factor").strip().lower()
+    if kind not in METRIC_LINK_KINDS:
+        raise MetricInvalid(f"指标关系类型「{kind}」不支持，可选：{', '.join(METRIC_LINK_KINDS)}", field=f"{at}.kind")
+    target_key = normalize_metric_key(raw.get("target_metric_key"), field=f"{at}.target_metric_key")
+    if self_key and target_key == self_key:
+        raise MetricInvalid(f"指标「{self_key}」不能将自身设为构成因子或上游驱动", field=f"{at}.target_metric_key")
+
+    role = str(raw.get("role") or ("multiplier" if kind == "factor" else "")).strip().lower()
+    if kind == "factor":
+        if role not in METRIC_FACTOR_ROLES:
+            raise MetricInvalid(f"构成因子角色「{role}」无效，可选：{', '.join(METRIC_FACTOR_ROLES)}", field=f"{at}.role")
+    else:
+        role = ""
+
+    entity_key = str(raw.get("entity_key") or "").strip().lower()
+    if entity_key and not _KEY_RE.match(entity_key):
+        raise MetricInvalid(f"对齐实体标识「{entity_key}」格式不合法", field=f"{at}.entity_key")
+
+    lag_periods = 0
+    if kind == "upstream_driver" and raw.get("lag_periods") not in (None, ""):
+        try:
+            lag_periods = max(0, min(int(raw.get("lag_periods")), 12))
+        except (TypeError, ValueError) as exc:
+            raise MetricInvalid("滞后期数（lag_periods）须为 0~12 的整数", field=f"{at}.lag_periods") from exc
+
+    src = str(raw.get("source") or "human").strip().lower()
+    if src not in ("human", "rule", "docdraft", "ai"):
+        src = "human"
+    status = "proposed" if (force_proposed or (src in ("ai", "docdraft") and "status" not in raw)) else str(
+        raw.get("status") or "confirmed"
+    ).strip().lower()
+    if force_proposed:
+        status = "proposed"
+    if status not in METRIC_LINK_STATUSES:
+        raise MetricInvalid(f"指标关系状态「{status}」无效", field=f"{at}.status")
+    probe_ev = dict(raw["probe_evidence"]) if isinstance(raw.get("probe_evidence"), Mapping) else None
+    return {
+        "id": str(raw.get("id") or "").strip() or new_id()[:12],
+        "kind": kind,
+        "target_metric_key": target_key,
+        "role": role,
+        "entity_key": entity_key,
+        "lag_periods": lag_periods,
+        "status": status,
+        "source": src,
+        "reason": str(raw.get("reason") or "").strip()[:300],
+        "probe_evidence": probe_ev,
+        "updated_at": str(raw.get("updated_at") or datetime.now(timezone.utc).isoformat()),
+        "updated_by": str(raw.get("updated_by") or actor or "").strip() or None,
+    }
+
+
+def confirmed_metric_links(
+    row: SemanticMetric | Mapping[str, Any],
+    *,
+    kind: str | None = None,
+    include_proposed: bool = False,
+    allow_proposed: bool = False,
+) -> list[dict[str, Any]]:
+    raw_links = (row.get("links") if isinstance(row, Mapping) else getattr(row, "links", None)) or []
+    allowed = (*ACTIVE_METRIC_LINK_STATUSES, "proposed") if (include_proposed or allow_proposed) else ACTIVE_METRIC_LINK_STATUSES
+    out: list[dict[str, Any]] = []
+    for item in raw_links:
+        if not isinstance(item, Mapping) or item.get("status") not in allowed:
+            continue
+        if kind and item.get("kind") != kind:
+            continue
+        out.append(dict(item))
+    return out
+
+
+async def _validate_metric_factor_acyclic(
+    session: AsyncSession,
+    self_key: str,
+    candidate_links: Sequence[Mapping[str, Any]],
+) -> None:
+    """确保独立语义指标间的 factor 构成图严格无环（DAG）。"""
+    direct_factors = [
+        str(lk.get("target_metric_key") or "").strip()
+        for lk in candidate_links
+        if lk.get("kind") == "factor" and lk.get("status") != "rejected" and lk.get("target_metric_key")
+    ]
+    if not direct_factors:
+        return
+    all_rows = list((await session.execute(select(SemanticMetric.key, SemanticMetric.links))).all())
+    adj: dict[str, list[str]] = {
+        str(k): [
+            str(lk.get("target_metric_key"))
+            for lk in (lks or [])
+            if isinstance(lk, Mapping)
+            and lk.get("kind") == "factor"
+            and lk.get("status") != "rejected"
+            and lk.get("target_metric_key")
+        ]
+        for k, lks in all_rows
+    }
+    adj[self_key] = direct_factors
+
+    visited: set[str] = set()
+    stack: list[tuple[str, list[str]]] = [(t, [self_key, t]) for t in direct_factors]
+    while stack:
+        curr, path = stack.pop()
+        if curr == self_key:
+            raise MetricInvalid(f"指标构成因子（factor）不能形成循环依赖：{' -> '.join(path)}", field="links")
+        if curr in visited:
+            continue
+        visited.add(curr)
+        for nxt in adj.get(curr, ()):
+            stack.append((nxt, [*path, nxt]))
+
+
 def metric_to_dict(
     row: SemanticMetric,
     *,
@@ -308,9 +439,11 @@ def metric_to_dict(
         "calc_mode": calc_mode,
         "aggregation_type": "template" if calc_mode == "sql_template" else infer_aggregation_type(row.sql_expression),
         "dimensions": dims,
+        "links": list(getattr(row, "links", None) or []),
         "default_time_grain": row.default_time_grain or "day",
         "has_date_column": bool(str(row.date_column or "").strip()),
         "status": row.status or "enabled",
+        "decision_role": getattr(row, "decision_role", None),
         "source": row.source or "human",
         "version": int(row.version or 1),
         "created_by": row.created_by,
@@ -701,6 +834,27 @@ async def _normalize_metric_payload(
     if source_origin not in METRIC_SOURCES:
         source_origin = "human"
 
+    raw_links = payload.get("links") if "links" in payload else (getattr(existing, "links", None) if existing else [])
+    if raw_links is None:
+        raw_links = []
+    if not isinstance(raw_links, list):
+        raise MetricInvalid("指标关系列表（links）需要是数组", field="links")
+    seen_link_pairs: set[tuple[str, str, str]] = set()
+    links: list[dict[str, Any]] = []
+    for idx, lk in enumerate(raw_links):
+        norm_lk = normalize_metric_link(lk, index=idx, self_key=key)
+        dedup_k = (norm_lk["kind"], norm_lk["target_metric_key"], norm_lk["role"])
+        if dedup_k in seen_link_pairs:
+            continue
+        seen_link_pairs.add(dedup_k)
+        links.append(norm_lk)
+    await _validate_metric_factor_acyclic(session, key, links)
+
+    raw_role = payload.get("decision_role") if "decision_role" in payload else getattr(existing, "decision_role", None)
+    decision_role = str(raw_role).strip().lower() if raw_role is not None and str(raw_role).strip() else None
+    if decision_role is not None and decision_role not in ("outcome_kpi", "control_lever", "observability"):
+        raise MetricInvalid("决策角色仅支持 outcome_kpi、control_lever 或 observability", field="decision_role")
+
     return ds, {
         "key": key,
         "name": name,
@@ -715,8 +869,10 @@ async def _normalize_metric_payload(
         "date_column": date_column,
         "filter_sql": filter_sql,
         "dimensions": dims,
+        "links": links,
         "default_time_grain": grain,
         "status": status,
+        "decision_role": decision_role,
         "source": source_origin,
     }
 
@@ -818,6 +974,44 @@ async def delete_metric(session: AsyncSession, metric_id: str) -> SemanticMetric
     return row
 
 
+async def review_metric_link(
+    session: AsyncSession,
+    metric_id_or_key: str,
+    *,
+    link_id: str,
+    status: str,
+    reason: str = "",
+    actor: str | None = None,
+    expected_version: int | None = None,
+) -> SemanticMetric:
+    """审阅单条指标因子或上游驱动关系（confirmed / rejected / verified）。"""
+    if status not in METRIC_LINK_STATUSES:
+        raise MetricInvalid(f"指标关系状态「{status}」无效，可选：{', '.join(METRIC_LINK_STATUSES)}", field="status")
+    row = await get_metric(session, metric_id_or_key)
+    if expected_version is not None and int(expected_version) != int(row.version or 1):
+        raise MetricConflict("该指标已被其他人修改，请刷新后重试", field="version")
+    items = [dict(x) for x in (getattr(row, "links", None) or []) if isinstance(x, Mapping)]
+    found = False
+    now_iso = datetime.now(timezone.utc).isoformat()
+    for item in items:
+        if str(item.get("id") or "") == str(link_id or "").strip():
+            item["status"] = status
+            if reason.strip():
+                item["reason"] = reason.strip()[:300]
+            item["updated_at"] = now_iso
+            item["updated_by"] = actor
+            found = True
+            break
+    if not found:
+        raise MetricNotFound(f"指标「{row.name}」中不存在关系项「{link_id}」")
+    await _validate_metric_factor_acyclic(session, row.key, items)
+    row.links = items
+    row.version = int(row.version or 1) + 1
+    row.updated_by = actor
+    await session.flush()
+    return row
+
+
 # --------------------------------------------------------------------------
 # 确定性 SQL 编译与业务实体编码翻译
 # --------------------------------------------------------------------------
@@ -845,7 +1039,7 @@ def _quote_single_part(part: str, kind: str | None, *, force_quote: bool = False
                 return '"' + val.replace('"', '""') + '"'
             return clean
         return '"' + clean.replace('"', '""') + '"'
-    q = "`" if k in ("mysql", "mariadb") else '"'
+    q = "`" if k in ("mysql", "mariadb", "starrocks", "doris") else '"'
     return f"{q}{clean.replace(q, q + q)}{q}"
 
 
@@ -913,13 +1107,25 @@ def _format_col_ref(source: DataSource, table_name: str, col_expr: str) -> str:
     return f"{prefix}.{_quote_single_part(col_name, source.kind, force_quote=force_col)}"
 
 
-def _sql_literal(val: Any) -> str:
+def _sql_literal(val: Any, dialect: str | None = None) -> str:
     if isinstance(val, bool):
         return "1" if val else "0"
-    if isinstance(val, (int, float)):
+    if isinstance(val, (int, float, Decimal)):
+        if (isinstance(val, float) and (math.isnan(val) or math.isinf(val))) or (
+            isinstance(val, Decimal) and not val.is_finite()
+        ):
+            raise MetricInvalid("指标过滤值不能为 NaN 或 Infinity", field="filters")
+        if isinstance(val, Decimal):
+            return format(val, "f")
         return str(val)
     text = str(val if val is not None else "")
-    escaped = text.replace("'", "''")
+    if "\x00" in text:
+        raise MetricInvalid("指标过滤值不能包含空字节", field="filters")
+    k = (dialect or "").strip().lower()
+    if k in ("mysql", "mariadb", "starrocks", "doris"):
+        escaped = text.replace("\\", "\\\\").replace("'", "''")
+    else:
+        escaped = text.replace("'", "''")
     return f"'{escaped}'"
 
 
@@ -947,62 +1153,101 @@ def _column_temporal_kind(source: DataSource, table_name: str, column_name: str)
                 return "date"
     if k == "oracle":
         return "datetime"
-    if k in ("postgres", "postgresql", "mysql", "mariadb"):
+    if k in ("postgres", "postgresql", "mysql", "mariadb", "starrocks", "doris"):
         return "date"
     return "text"
 
 
-def _date_expr_for_grain(quoted_col: str, grain: str, kind: str | None, *, temporal_kind: str = "") -> str:
+def _date_bucket_expr(quoted_col: str, grain: str, kind: str | None, *, temporal_kind: str = "") -> str:
+    """按数据库方言生成时间分桶表达式，支持 day / week（周一对齐）/ month / quarter（YYYY-Qn）/ year（YYYY）/ hour。"""
     k = (kind or "").strip().lower()
+    g = (grain or "day").strip().lower()
+
     if k == "oracle":
-        if temporal_kind == "text":
-            if grain == "month":
-                return f"SUBSTR({quoted_col}, 1, 7)"
-            if grain == "hour":
-                return f"SUBSTR({quoted_col}, 1, 13) || ':00'"
-            return f"SUBSTR({quoted_col}, 1, 10)"
-        if grain == "month":
-            return f"TO_CHAR({quoted_col}, 'YYYY-MM')"
-        if grain == "hour":
-            return f"TO_CHAR({quoted_col}, 'YYYY-MM-DD HH24') || ':00'"
-        return f"TO_CHAR({quoted_col}, 'YYYY-MM-DD')"
+        dt_expr = f"TO_DATE(SUBSTR({quoted_col}, 1, 10), 'YYYY-MM-DD')" if temporal_kind == "text" else quoted_col
+        if g == "week":
+            return f"TO_CHAR(TRUNC({dt_expr}, 'IW'), 'YYYY-MM-DD')"
+        if g == "quarter":
+            return f"TO_CHAR({dt_expr}, 'YYYY') || '-Q' || TO_CHAR({dt_expr}, 'Q')"
+        if g == "year":
+            return f"SUBSTR({quoted_col}, 1, 4)" if temporal_kind == "text" else f"TO_CHAR({quoted_col}, 'YYYY')"
+        if g == "month":
+            return f"SUBSTR({quoted_col}, 1, 7)" if temporal_kind == "text" else f"TO_CHAR({quoted_col}, 'YYYY-MM')"
+        if g == "hour":
+            return (
+                f"SUBSTR({quoted_col}, 1, 13) || ':00'"
+                if temporal_kind == "text"
+                else f"TO_CHAR({quoted_col}, 'YYYY-MM-DD HH24') || ':00'"
+            )
+        return f"SUBSTR({quoted_col}, 1, 10)" if temporal_kind == "text" else f"TO_CHAR({quoted_col}, 'YYYY-MM-DD')"
+
     if k in ("postgres", "postgresql"):
-        if temporal_kind == "text":
-            if grain == "month":
-                return f"SUBSTR({quoted_col}, 1, 7)"
-            if grain == "hour":
-                return f"SUBSTR({quoted_col}, 1, 13) || ':00'"
-            return f"SUBSTR({quoted_col}, 1, 10)"
-        if grain == "month":
-            return f"TO_CHAR({quoted_col}, 'YYYY-MM')"
-        if grain == "hour":
-            return f"TO_CHAR({quoted_col}, 'YYYY-MM-DD HH24') || ':00'"
-        return f"CAST({quoted_col} AS DATE)"
-    if k in ("mysql", "mariadb"):
-        if grain == "month":
+        ts_expr = f"CAST({quoted_col} AS TIMESTAMP)" if temporal_kind == "text" else quoted_col
+        if g == "week":
+            return f"TO_CHAR(DATE_TRUNC('week', {ts_expr}), 'YYYY-MM-DD')"
+        if g == "quarter":
+            return f"TO_CHAR({ts_expr}, 'YYYY') || '-Q' || TO_CHAR({ts_expr}, 'Q')"
+        if g == "year":
+            return f"SUBSTR({quoted_col}, 1, 4)" if temporal_kind == "text" else f"TO_CHAR({quoted_col}, 'YYYY')"
+        if g == "month":
+            return f"SUBSTR({quoted_col}, 1, 7)" if temporal_kind == "text" else f"TO_CHAR({quoted_col}, 'YYYY-MM')"
+        if g == "hour":
+            return (
+                f"SUBSTR({quoted_col}, 1, 13) || ':00'"
+                if temporal_kind == "text"
+                else f"TO_CHAR({quoted_col}, 'YYYY-MM-DD HH24') || ':00'"
+            )
+        return f"SUBSTR({quoted_col}, 1, 10)" if temporal_kind == "text" else f"CAST({quoted_col} AS DATE)"
+
+    if k in ("mysql", "mariadb", "starrocks", "doris"):
+        if g == "week":
+            if k in ("starrocks", "doris"):
+                return f"DATE_FORMAT(DATE_TRUNC('week', {quoted_col}), '%Y-%m-%d')"
+            return f"DATE_FORMAT(DATE_SUB(DATE({quoted_col}), INTERVAL WEEKDAY({quoted_col}) DAY), '%Y-%m-%d')"
+        if g == "quarter":
+            return f"CONCAT(YEAR({quoted_col}), '-Q', QUARTER({quoted_col}))"
+        if g == "year":
+            return f"DATE_FORMAT({quoted_col}, '%Y')"
+        if g == "month":
             return f"DATE_FORMAT({quoted_col}, '%Y-%m')"
-        if grain == "hour":
+        if g == "hour":
             return f"DATE_FORMAT({quoted_col}, '%Y-%m-%d %H:00')"
         return f"DATE({quoted_col})"
-    if grain == "month":
+
+    # SQLite 及其他轻量方言回退
+    day_str = f"SUBSTR(CAST({quoted_col} AS TEXT), 1, 10)"
+    if g == "week":
+        return f"DATE({day_str}, '-' || ((CAST(STRFTIME('%w', {day_str}) AS INTEGER) + 6) % 7) || ' days')"
+    if g == "quarter":
+        return (
+            f"SUBSTR(CAST({quoted_col} AS TEXT), 1, 4) || '-Q' || "
+            f"CAST(((CAST(SUBSTR(CAST({quoted_col} AS TEXT), 6, 2) AS INTEGER) - 1) / 3 + 1) AS TEXT)"
+        )
+    if g == "year":
+        return f"SUBSTR(CAST({quoted_col} AS TEXT), 1, 4)"
+    if g == "month":
         return f"SUBSTR(CAST({quoted_col} AS TEXT), 1, 7)"
-    if grain == "hour":
+    if g == "hour":
         return f"SUBSTR(CAST({quoted_col} AS TEXT), 1, 13) || ':00'"
-    return f"SUBSTR(CAST({quoted_col} AS TEXT), 1, 10)"
+    return day_str
+
+
+def _date_expr_for_grain(quoted_col: str, grain: str, kind: str | None, *, temporal_kind: str = "") -> str:
+    return _date_bucket_expr(quoted_col, grain, kind, temporal_kind=temporal_kind)
 
 
 def _format_date_bound_sql(bound: str, *, kind: str | None, temporal_kind: str) -> str:
     k = (kind or "").strip().lower()
     if temporal_kind in ("text", "datetime_text") or k == "sqlite":
-        return _sql_literal(bound)
+        return _sql_literal(bound, dialect=kind)
     if k == "oracle":
         if _ISO_DATE_RE.match(bound):
             return f"DATE '{bound}'"
         norm_ts = bound.replace("T", " ")
         if len(norm_ts) == 16:
             norm_ts += ":00"
-        return f"TO_DATE({_sql_literal(norm_ts)}, 'YYYY-MM-DD HH24:MI:SS')"
-    return _sql_literal(bound)
+        return f"TO_DATE({_sql_literal(norm_ts, dialect=kind)}, 'YYYY-MM-DD HH24:MI:SS')"
+    return _sql_literal(bound, dialect=kind)
 
 
 def _validate_date_bound(raw: str, *, field: str) -> str:
@@ -1123,6 +1368,121 @@ def _apply_row_limit(sql: str, limit: int, kind: str | None, *, force_if_missing
     return f"{clean} LIMIT {safe_n}"
 
 
+def _strip_trailing_top_level_order_by(sql: str) -> str:
+    """剥离顶层末尾 ORDER BY 子句，便于外层 CTE 统一控制排序并兼容各数据库方言。"""
+    stripped = sql.strip()
+    n = len(stripped)
+    i = 0
+    depth = 0
+    last_order_pos: int | None = None
+    while i < n:
+        ch = stripped[i]
+        if ch == "'":
+            i += 1
+            while i < n:
+                if stripped[i] == "'":
+                    if i + 1 < n and stripped[i + 1] == "'":
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch in ('"', "`"):
+            q = ch
+            i += 1
+            while i < n:
+                if stripped[i] == q:
+                    if i + 1 < n and stripped[i + 1] == q:
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "(":
+            depth += 1
+            i += 1
+            continue
+        if ch == ")":
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        if depth == 0 and (i == 0 or not (stripped[i - 1].isalnum() or stripped[i - 1] == "_")):
+            m_ord = re.match(r"ORDER\s+BY\b", stripped[i:], re.IGNORECASE)
+            if m_ord:
+                last_order_pos = i
+                i += m_ord.end()
+                continue
+        i += 1
+    if last_order_pos is not None:
+        return stripped[:last_order_pos].rstrip()
+    return stripped
+
+
+_YOY_LAG_BY_GRAIN: dict[str, int] = {
+    "year": 1,
+    "quarter": 4,
+    "month": 12,
+    "week": 52,
+    "day": 365,
+    "hour": 8760,
+}
+
+
+def _wrap_compare_mode_sql(
+    base_sql: str,
+    *,
+    compare_mode: str,
+    metric_col_alias: str,
+    time_col_alias: str,
+    dim_col_aliases: Sequence[str],
+    grain: str,
+    kind: str | None,
+    desc_clause: str,
+    safe_limit: int,
+    has_groups: bool,
+) -> str:
+    with_prefix, main_select = _split_top_level_with_clause(base_sql)
+    clean_main = _TRAILING_LIMIT_RE.sub("", main_select).strip()
+    clean_main = _strip_trailing_top_level_order_by(clean_main)
+    cte_header = f"{with_prefix}, base AS ({clean_main})" if with_prefix else f"WITH base AS ({clean_main})"
+    metric_ref = f"base.{metric_col_alias}"
+
+    if compare_mode == "pct_of_total":
+        pct_alias = _quote_ident("pct_of_total", kind, is_alias=True)
+        outer = (
+            f"{cte_header} "
+            f"SELECT base.*, ROUND(100.0 * {metric_ref} / NULLIF(SUM({metric_ref}) OVER (), 0), 2) AS {pct_alias} "
+            f"FROM base"
+        )
+        if time_col_alias:
+            outer += f" ORDER BY base.{time_col_alias} ASC"
+        elif dim_col_aliases:
+            outer += f" ORDER BY {metric_ref} {desc_clause}"
+        return _apply_row_limit(outer, safe_limit, kind, force_if_missing=has_groups)
+
+    lag_offset = 1 if compare_mode == "prev_period" else _YOY_LAG_BY_GRAIN.get(grain, 12)
+    part_clause = (
+        f"PARTITION BY {', '.join(f'base.{a}' for a in dim_col_aliases)} "
+        if dim_col_aliases
+        else ""
+    )
+    win = f"OVER ({part_clause}ORDER BY base.{time_col_alias} ASC)"
+    prev_expr = f"LAG({metric_ref}, {lag_offset}) {win}"
+    prev_alias = _quote_ident("prev_value", kind, is_alias=True)
+    chg_alias = _quote_ident("change_pct", kind, is_alias=True)
+    outer = (
+        f"{cte_header} "
+        f"SELECT base.*, {prev_expr} AS {prev_alias}, "
+        f"ROUND(100.0 * ({metric_ref} - {prev_expr}) / NULLIF({prev_expr}, 0), 2) AS {chg_alias} "
+        f"FROM base"
+    )
+    order_cols = [f"base.{time_col_alias} ASC", *(f"base.{a} ASC" for a in dim_col_aliases)]
+    outer += f" ORDER BY {', '.join(order_cols)}"
+    return _apply_row_limit(outer, safe_limit, kind, force_if_missing=has_groups)
+
+
 def compile_metric_sql(
     metric: Mapping[str, Any] | SemanticMetric,
     *,
@@ -1134,6 +1494,7 @@ def compile_metric_sql(
     time_grain: str | None = None,
     group_by: Sequence[str] | None = None,
     filters: Mapping[str, Any] | None = None,
+    compare_mode: str = "none",
     limit: int = 200,
 ) -> tuple[str, list[dict[str, Any]]]:
     """把语义指标卡片（单表表达式或多表参数化 SQL 模板）与动态查询条件编译为单条确定性只读 SELECT 语句。
@@ -1196,7 +1557,15 @@ def compile_metric_sql(
     if grain not in TIME_GRAINS or grain == "none":
         grain = "day"
 
+    cmp_mode = str(compare_mode or "none").strip().lower()
+    if cmp_mode not in COMPARE_MODES:
+        allowed_modes = "、".join(COMPARE_MODES)
+        raise MetricInvalid(f"对比计算模式（compare_mode={compare_mode}）无效，仅支持：{allowed_modes}", field="compare_mode")
+    if cmp_mode in ("prev_period", "yoy") and not group_by_date:
+        raise MetricInvalid("环比或同比计算需要开启按时间分组（group_by_date=true）", field="compare_mode")
+
     date_temporal_kind = _column_temporal_kind(source, table_name, date_col) if date_col else "text"
+    time_col_alias = ""
 
     if group_by_date:
         if not date_col:
@@ -1205,14 +1574,19 @@ def compile_metric_sql(
         # 当粒度是 day 且列本身是不含时分秒的纯 DATE 类型（非 Oracle DATE / 非 TIMESTAMP）时直接按原列分组
         if grain == "day" and date_temporal_kind == "date":
             bare_date_lower = date_col.rsplit(".", 1)[-1].lower()
-            date_alias = _quote_ident("stat_date" if bare_date_lower != "stat_date" else date_col.rsplit(".", 1)[-1], kind, is_alias=True)
-            dim_selects.append(f"{q_date} AS {date_alias}" if bare_date_lower != "stat_date" else q_date)
+            time_col_alias = _quote_ident(
+                "stat_date" if bare_date_lower != "stat_date" else date_col.rsplit(".", 1)[-1],
+                kind,
+                is_alias=True,
+            )
+            dim_selects.append(f"{q_date} AS {time_col_alias}" if bare_date_lower != "stat_date" else q_date)
             group_exprs.append(q_date)
             order_parts.append("1 ASC")
             tpl_order_parts.append(f"{q_date} ASC")
         else:
             d_expr = _date_expr_for_grain(q_date, grain, kind, temporal_kind=date_temporal_kind)
-            dim_selects.append(f"{d_expr} AS {_quote_ident('period', kind, is_alias=True)}")
+            time_col_alias = _quote_ident("period", kind, is_alias=True)
+            dim_selects.append(f"{d_expr} AS {time_col_alias}")
             group_exprs.append(d_expr)
             order_parts.append("1 ASC")
             tpl_order_parts.append(f"{d_expr} ASC")
@@ -1229,14 +1603,22 @@ def compile_metric_sql(
         if matched_dim not in selected_dims:
             selected_dims.append(matched_dim)
 
+    dim_col_aliases: list[str] = []
     for d in selected_dims:
         raw_d_col = str(d["column"])
         q_col = _format_col_ref(source, table_name, raw_d_col)
         d_key = str(d["key"])
-        if raw_d_col.lower() == d_key.lower():
+        bare_d_col = raw_d_col.rsplit(".", 1)[-1]
+        if bare_d_col.lower() == d_key.lower() and "." not in raw_d_col:
             dim_selects.append(q_col)
+            dim_col_aliases.append(_quote_ident(bare_d_col, kind, is_alias=True))
+        elif raw_d_col.lower() == d_key.lower():
+            dim_selects.append(q_col)
+            dim_col_aliases.append(_quote_ident(bare_d_col, kind, is_alias=True))
         else:
-            dim_selects.append(f"{q_col} AS {_quote_ident(d_key, kind, is_alias=True)}")
+            d_alias = _quote_ident(d_key, kind, is_alias=True)
+            dim_selects.append(f"{q_col} AS {d_alias}")
+            dim_col_aliases.append(d_alias)
         group_exprs.append(q_col)
 
     where_parts: list[str] = []
@@ -1306,9 +1688,9 @@ def compile_metric_sql(
             resolved_vals.append(v)
         q_col = _format_col_ref(source, table_name, col_name)
         if len(resolved_vals) == 1:
-            where_parts.append(f"{q_col} = {_sql_literal(resolved_vals[0])}")
+            where_parts.append(f"{q_col} = {_sql_literal(resolved_vals[0], dialect=kind)}")
         else:
-            in_list = ", ".join(_sql_literal(x) for x in resolved_vals)
+            in_list = ", ".join(_sql_literal(x, dialect=kind) for x in resolved_vals)
             where_parts.append(f"{q_col} IN ({in_list})")
 
     safe_limit = max(1, min(int(limit or 200), 1000))
@@ -1337,6 +1719,22 @@ def compile_metric_sql(
                     order_parts.append(f"{len(select_parts)} {desc_clause}")
             if order_parts:
                 sql += " ORDER BY " + ", ".join(order_parts)
+            if cmp_mode != "none":
+                return (
+                    _wrap_compare_mode_sql(
+                        sql,
+                        compare_mode=cmp_mode,
+                        metric_col_alias=metric_col_alias,
+                        time_col_alias=time_col_alias,
+                        dim_col_aliases=dim_col_aliases,
+                        grain=grain,
+                        kind=kind,
+                        desc_clause=desc_clause,
+                        safe_limit=safe_limit,
+                        has_groups=bool(group_exprs),
+                    ),
+                    alignments,
+                )
             sql = _apply_row_limit(sql, safe_limit, kind, force_if_missing=bool(group_exprs))
             return sql, alignments
 
@@ -1353,31 +1751,41 @@ def compile_metric_sql(
             date_col=date_col,
             kind=kind,
         )
-        compiled = _SELECT_DIMS_SLOT_RE.sub(
-            (f"{', '.join(dim_selects)}, " if dim_selects else ""),
-            sql_template,
-        )
-        compiled = _WHERE_SLOT_RE.sub(
-            (f"WHERE {' AND '.join(where_parts)}" if where_parts else ""),
-            compiled,
-        )
-        compiled = _AND_WHERE_SLOT_RE.sub(
-            (f"AND ({' AND '.join(where_parts)})" if where_parts else ""),
-            compiled,
-        )
-        compiled = _GROUP_BY_SLOT_RE.sub(
-            (f"GROUP BY {', '.join(group_exprs)}" if group_exprs else ""),
-            compiled,
-        )
-        compiled = _ORDER_BY_SLOT_RE.sub(
-            (f"ORDER BY {', '.join(tpl_order_parts)}" if tpl_order_parts else ""),
-            compiled,
-        )
-        compiled = _DATE_FROM_SLOT_RE.sub(_sql_literal(d_from) if d_from else "NULL", compiled)
-        compiled = _DATE_TO_SLOT_RE.sub(_sql_literal(d_to) if d_to else "NULL", compiled)
-        compiled = _PERIOD_DAYS_SLOT_RE.sub(period_days_sql, compiled)
-        compiled = _LIMIT_SLOT_RE.sub(str(safe_limit), compiled)
+        select_dims_repl = f"{', '.join(dim_selects)}, " if dim_selects else ""
+        where_repl = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
+        and_where_repl = f"AND ({' AND '.join(where_parts)})" if where_parts else ""
+        group_by_repl = f"GROUP BY {', '.join(group_exprs)}" if group_exprs else ""
+        order_by_repl = f"ORDER BY {', '.join(tpl_order_parts)}" if tpl_order_parts else ""
+        date_from_repl = _sql_literal(d_from, dialect=kind) if d_from else "NULL"
+        date_to_repl = _sql_literal(d_to, dialect=kind) if d_to else "NULL"
+        limit_repl = str(100000 if cmp_mode != "none" else safe_limit)
+
+        compiled = _SELECT_DIMS_SLOT_RE.sub(lambda _: select_dims_repl, sql_template)
+        compiled = _WHERE_SLOT_RE.sub(lambda _: where_repl, compiled)
+        compiled = _AND_WHERE_SLOT_RE.sub(lambda _: and_where_repl, compiled)
+        compiled = _GROUP_BY_SLOT_RE.sub(lambda _: group_by_repl, compiled)
+        compiled = _ORDER_BY_SLOT_RE.sub(lambda _: order_by_repl, compiled)
+        compiled = _DATE_FROM_SLOT_RE.sub(lambda _: date_from_repl, compiled)
+        compiled = _DATE_TO_SLOT_RE.sub(lambda _: date_to_repl, compiled)
+        compiled = _PERIOD_DAYS_SLOT_RE.sub(lambda _: period_days_sql, compiled)
+        compiled = _LIMIT_SLOT_RE.sub(lambda _: limit_repl, compiled)
         compiled = re.sub(r"[ \t]+\n", "\n", compiled).strip()
+        if cmp_mode != "none":
+            return (
+                _wrap_compare_mode_sql(
+                    compiled,
+                    compare_mode=cmp_mode,
+                    metric_col_alias=metric_col_alias,
+                    time_col_alias=time_col_alias,
+                    dim_col_aliases=dim_col_aliases,
+                    grain=grain,
+                    kind=kind,
+                    desc_clause=desc_clause,
+                    safe_limit=safe_limit,
+                    has_groups=bool(group_exprs),
+                ),
+                alignments,
+            )
         compiled = _apply_row_limit(
             compiled,
             safe_limit,
@@ -1396,6 +1804,22 @@ def compile_metric_sql(
             order_parts.append(f"{len(select_parts)} {desc_clause}")
     if order_parts:
         sql += " ORDER BY " + ", ".join(order_parts)
+    if cmp_mode != "none":
+        return (
+            _wrap_compare_mode_sql(
+                sql,
+                compare_mode=cmp_mode,
+                metric_col_alias=metric_col_alias,
+                time_col_alias=time_col_alias,
+                dim_col_aliases=dim_col_aliases,
+                grain=grain,
+                kind=kind,
+                desc_clause=desc_clause,
+                safe_limit=safe_limit,
+                has_groups=bool(group_exprs),
+            ),
+            alignments,
+        )
     sql = _apply_row_limit(sql, safe_limit, kind, force_if_missing=bool(group_exprs))
     return sql, alignments
 
@@ -1452,6 +1876,7 @@ async def preview_metric(
     time_grain: str | None = None,
     group_by: Sequence[str] | None = None,
     filters: Mapping[str, Any] | None = None,
+    compare_mode: str = "none",
     limit: int = 50,
 ) -> dict[str, Any]:
     """在线试算一条已保存或未保存草稿状态的指标定义（搭建者工作台预览用）。"""
@@ -1475,6 +1900,7 @@ async def preview_metric(
         time_grain=time_grain,
         group_by=group_by,
         filters=filters,
+        compare_mode=compare_mode,
         limit=limit,
     )
     started = time.perf_counter()
@@ -2153,3 +2579,229 @@ async def suggest_metrics_from_source(
         "candidates": accepted,
         "skipped": skipped,
     }
+
+
+def to_caliber_card_spec(metric: SemanticMetric | Mapping[str, Any]) -> dict[str, Any]:
+    """将独立语义指标（SemanticMetric 或字典）转换为标准口径卡片 / QueryCore 兼容的规范化定义。"""
+    if isinstance(metric, Mapping):
+        raw = dict(metric)
+    else:
+        raw = {
+            "id": getattr(metric, "id", ""),
+            "key": getattr(metric, "key", ""),
+            "name": getattr(metric, "name", ""),
+            "aliases": list(getattr(metric, "aliases", None) or []),
+            "description": getattr(metric, "description", "") or "",
+            "unit": getattr(metric, "unit", "") or "",
+            "source_id": getattr(metric, "source_id", "") or "",
+            "calc_mode": getattr(metric, "calc_mode", "expression") or "expression",
+            "table_name": getattr(metric, "table_name", "") or "",
+            "sql_expression": getattr(metric, "sql_expression", "") or "",
+            "sql_template": getattr(metric, "sql_template", "") or "",
+            "date_column": getattr(metric, "date_column", "") or "",
+            "filter_sql": getattr(metric, "filter_sql", "") or "",
+            "dimensions": list(getattr(metric, "dimensions", None) or []),
+            "default_time_grain": getattr(metric, "default_time_grain", "day") or "day",
+            "status": getattr(metric, "status", "enabled") or "enabled",
+        }
+
+    key = normalize_metric_key(raw.get("key") or raw.get("metric_id") or raw.get("id") or "metric_value")
+    name = str(raw.get("name") or raw.get("display_name") or key).strip() or key
+    description = str(raw.get("description") or "").strip()
+    unit = str(raw.get("unit") or "").strip()
+    source_id = str(raw.get("source_id") or raw.get("datasource_id") or "").strip()
+    calc_mode = str(raw.get("calc_mode") or ("sql_template" if raw.get("sql_template") else "expression")).strip()
+    table_name = str(raw.get("table_name") or raw.get("source_table") or "").strip()
+    sql_expression = str(raw.get("sql_expression") or "").strip()
+    sql_template = str(raw.get("sql_template") or "").strip()
+    date_column = str(raw.get("date_column") or "").strip()
+    filter_sql = str(raw.get("filter_sql") or "").strip()
+    grain = str(raw.get("default_time_grain") or "day").strip() or "day"
+    status = str(raw.get("status") or "enabled").strip() or "enabled"
+    aliases = [str(a).strip() for a in (raw.get("aliases") or []) if str(a).strip()]
+
+    dims: list[dict[str, Any]] = []
+    for idx, d in enumerate(raw.get("dimensions") or []):
+        if isinstance(d, Mapping) and str(d.get("column") or d.get("key") or "").strip():
+            d_col = str(d.get("column") or d.get("key") or "").strip()
+            d_key = str(d.get("key") or "").strip().lower() or f"dim_{idx + 1}"
+            d_label = str(d.get("label") or d_key).strip() or d_key
+            d_ent = str(d.get("entity_key") or "").strip().lower()
+            dims.append({"key": d_key, "label": d_label, "column": d_col, "entity_key": d_ent})
+
+    entry_fields: list[dict[str, Any]] = []
+    if date_column or calc_mode == "sql_template":
+        entry_fields.extend(
+            [
+                {"name": "date_from", "type": "date", "required": False, "default": "", "description": "起始业务日期"},
+                {"name": "date_to", "type": "date", "required": False, "default": "", "description": "结束业务日期"},
+            ]
+        )
+    for d in dims:
+        entry_fields.append(
+            {
+                "name": d["key"],
+                "type": "string",
+                "required": False,
+                "default": "",
+                "description": d["label"],
+                **({"entity_key": d["entity_key"]} if d["entity_key"] else {}),
+            }
+        )
+
+    contract = {"shape": "scalar"}
+    metric_item = {
+        "id": key,
+        "metric_id": key,
+        "name": name,
+        "label": name,
+        "unit": unit,
+        "description": description,
+        "expression": f"cell(nodes.fetch, 0, {key!r})",
+        "contract": dict(contract),
+    }
+
+    return {
+        "kind": "caliber_card_spec",
+        "bridge_source": "semantic_metric",
+        "id": str(raw.get("id") or key),
+        "metric_id": key,
+        "key": key,
+        "name": name,
+        "display_name": name,
+        "aliases": aliases,
+        "description": description,
+        "unit": unit,
+        "status": status,
+        "source_id": source_id,
+        "datasource_id": source_id,
+        "calc_mode": calc_mode,
+        "aggregation_type": infer_aggregation_type(sql_expression),
+        "table_name": table_name,
+        "source_table": table_name,
+        "sql_expression": sql_expression,
+        "sql_template": sql_template,
+        "date_column": date_column,
+        "filter_sql": filter_sql,
+        "default_time_grain": grain,
+        "dimensions": dims,
+        "entry_fields": entry_fields,
+        "contract": contract,
+        "metrics": [metric_item],
+        "card": {
+            "caliber": name,
+            "caliber_version": "v1",
+            "metrics": [dict(metric_item)],
+        },
+    }
+
+
+async def authorized_metric_source_ids(session: AsyncSession, actor: Any) -> set[str]:
+    """解析受限普通用户（role == 'user'）通过 AppGrant 已获授权（>= use）的数据源 ID 集合。"""
+    from app.api.deps import Principal
+    from app.apps.access import app_role, at_least, usable_calibers
+    from app.auth import keys
+    from app.auth.chat_policy import effective_actor
+    from app.db.models import WorkflowVersion
+    from app.db.models_apps import App, AppGrant, AppVersion
+    from app.db.models_blueprints import RecordsTable
+    from app.engine.launch import tool_bindings
+    from app.engine.schema import GraphSpec
+    from app.tools.datasource import source_of_tool
+
+    who = effective_actor(actor)
+    if not who:
+        return set()
+    principal = (
+        actor
+        if isinstance(actor, Principal)
+        else Principal(username=str(who), role="user", verified=True, mode="local")
+    )
+    authorized_ids: set[str] = set()
+    authorized_names: set[str] = set()
+
+    # 访问密钥按 app_ids 严格收窄且不碰个人应用：仅非密钥或未限定 app_ids 的主体继承全局可用口径
+    wf_pairs: set[tuple[str, int]] = set()
+    if getattr(principal, "via", None) != "key" or principal.app_ids is None:
+        permitted_versions = await usable_calibers(session, who)
+        wf_pairs.update(permitted_versions.keys())
+
+    granted_app_ids = set((await session.execute(select(AppGrant.app_id))).scalars().all())
+    if granted_app_ids:
+        apps = list((await session.execute(select(App).where(App.id.in_(granted_app_ids)))).scalars().all())
+        permitted_app_ids: set[str] = set()
+        for app_row in apps:
+            if getattr(app_row, "status", "active") == "archived":
+                continue
+            if not keys.app_allowed(principal, app_row):
+                continue
+            role = await app_role(session, principal, app_row)
+            if at_least(role, "use"):
+                permitted_app_ids.add(app_row.id)
+        if permitted_app_ids:
+            rec_source_ids = (
+                await session.execute(
+                    select(RecordsTable.source_id).where(RecordsTable.app_id.in_(permitted_app_ids))
+                )
+            ).scalars().all()
+            authorized_ids.update(str(sid) for sid in rec_source_ids if sid)
+
+            ver_rows = list(
+                (
+                    await session.execute(
+                        select(AppVersion).where(AppVersion.app_id.in_(permitted_app_ids))
+                    )
+                ).scalars().all()
+            )
+            pub_ver_by_app = {a.id: a.published_version for a in apps if a.id in permitted_app_ids}
+            for vr in ver_rows:
+                target_v = pub_ver_by_app.get(vr.app_id)
+                if target_v is not None and vr.version != target_v:
+                    continue
+                for pin in vr.pins or []:
+                    if isinstance(pin, Mapping) and pin.get("workflow_id") and pin.get("version") is not None:
+                        try:
+                            wf_pairs.add((str(pin["workflow_id"]), int(pin["version"])))
+                        except (TypeError, ValueError):
+                            pass
+                slots = (vr.bindings or {}).get("slots") if isinstance(vr.bindings, Mapping) else None
+                if isinstance(slots, Mapping):
+                    for slot_val in slots.values():
+                        if isinstance(slot_val, Mapping):
+                            if slot_val.get("source_id"):
+                                authorized_ids.add(str(slot_val["source_id"]))
+                            if slot_val.get("source"):
+                                authorized_names.add(str(slot_val["source"]))
+
+    if wf_pairs:
+        wf_ids = {wf_id for wf_id, _ in wf_pairs}
+        wv_rows = list(
+            (await session.execute(select(WorkflowVersion).where(WorkflowVersion.workflow_id.in_(wf_ids))))
+            .scalars()
+            .all()
+        )
+        for wv in wv_rows:
+            if (str(wv.workflow_id), int(wv.version)) not in wf_pairs:
+                continue
+            if not isinstance(wv.graph, Mapping):
+                continue
+            try:
+                spec = GraphSpec.model_validate(dict(wv.graph))
+            except Exception:  # noqa: BLE001
+                continue
+            for _, tool_name in tool_bindings(spec):
+                if (sname := source_of_tool(tool_name)) is not None:
+                    authorized_names.add(sname)
+
+    if authorized_names:
+        ds_ids = (
+            await session.execute(
+                select(DataSource.id).where(
+                    DataSource.name.in_(authorized_names),
+                    DataSource.enabled.is_(True),
+                )
+            )
+        ).scalars().all()
+        authorized_ids.update(str(rid) for rid in ds_ids if rid)
+
+    return authorized_ids

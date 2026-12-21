@@ -51,10 +51,11 @@ CLASS_LABEL = {"interactive": "交互", "app": "应用", "schedule": "定时", "
 #: 运行来源 → 类别（engine/origin.ORIGIN_KINDS）。没记来源的（直接调 run_manager.start、升级前的）算交互：同以前不设限
 ORIGIN_CLASS = {
     "chat": "interactive", "canvas": "interactive", "launcher": "interactive", "trial": "interactive",
-    "personal_app": "interactive",
-    "app_entry": "app", "app_view": "app", "hook": "app", "api": "app",
+    "personal_app": "interactive", "harness": "interactive",
+    "app_entry": "app", "app_view": "app", "hook": "app", "api": "app", "mcp": "app",
     "schedule": "schedule",
     "eval": "system", "recall": "system", "reconcile": "system", "app_backfill": "system", "ledger_issue": "system",
+    "caliber_trial": "system",
 }
 SETTING_KEY = "concurrency"
 DEFAULT_PRIORITY = {"interactive": 40, "app": 30, "schedule": 20, "system": 10}

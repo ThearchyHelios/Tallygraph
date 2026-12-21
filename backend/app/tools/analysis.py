@@ -34,7 +34,7 @@ logger = logging.getLogger(__name__)
 
 #: ToolContext.extra 里放本节点分析容器（AnalysisScope）的键
 SCOPE_KEY = "analysis_scope"
-#: 五个分析工具的名字（contract.TOOL_NAMES）
+#: 全部内置确定性分析工具的名字集合（contract.TOOL_NAMES，含变化拆解、基线、趋势、差异检验、可比性、跨源对账、伴随异动、多维根因、队列留存、转化漏斗、预测与流速）
 ANALYSIS_TOOLS = frozenset(contract.TOOL_NAMES.values())
 #: 交回 agent 的那一段开头的编号写法，和查询的「【证据 Qn】」一个样子
 REPLY_HEAD = "【分析 {alias}】"

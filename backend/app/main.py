@@ -35,8 +35,22 @@ from app.api import caliber_import as caliber_import_api
 from app.api import ontology as ontology_api
 # 独立语义指标库（即存即用指标卡片与在线试算）
 from app.api import semantic_metrics as semantic_metrics_api
+# 前沿生态与多格式交付（MCP Streamable HTTP、A2A 协作协议、OpenTelemetry 观测、Office/SVG 导出、IM 双向回调）
+from app.api import a2a as a2a_api, bg_jobs as bg_jobs_api, exports as exports_api, mcp_server as mcp_server_api, telemetry as telemetry_api
+import app.harness as harness_api
+from app.notify import im_bot as im_bot_api
 from app.api.coded import CodedHTTPException, coded_handler
-from app.api.deps import chat_scope, evidence_scope, private_run_scope, require_role, role_by_method, run_scope
+from app.api.deps import (
+    chat_scope,
+    decision_scope,
+    evidence_scope,
+    harness_scope,
+    private_run_scope,
+    protocol_scope,
+    require_role,
+    role_by_method,
+    run_scope,
+)
 from app.auth.keys import key_gate
 from app.auth.middleware import AuthMiddleware
 from app.core.config import settings
@@ -139,6 +153,17 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
 
     if scheduler.scheduler_enabled():
         await scheduler.start()
+    try:
+        from agentlab_harness.config import load_config as _load_harness_cfg
+        from agentlab_harness.session import session_manager as _hsm
+        from agentlab_harness.webhooks import webhook_manager as _hwm
+
+        _hsm.reap_stale_running_sessions()
+        _hcfg, _, _ = _load_harness_cfg()
+        if _hcfg.webhooks:
+            _hwm.sync_from_config(_hcfg.webhooks)
+    except Exception as _hexc:  # noqa: BLE001
+        logger.warning("Harness 启动自整备跳过：%s", _hexc)
     logger.info("AgentLab 就绪 · 数据目录 %s", settings.data_dir)
     try:
         yield
@@ -164,6 +189,18 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         await eval_runner.shutdown()
         await eval_snapshots.manager.shutdown()
         await run_manager.shutdown()
+        try:
+            from app.core.bg_jobs import platform_jobs as _pjobs_stop
+
+            await _pjobs_stop.shutdown(timeout_s=3.0)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            from agentlab_harness.webhooks import webhook_manager as _hwm_stop
+
+            await _hwm_stop.flush(timeout_s=2.0)
+        except Exception:  # noqa: BLE001
+            pass
         from app.sandbox.manager import sandbox_manager
 
         await sandbox_manager.close()
@@ -244,8 +281,19 @@ def _register_cache_handlers() -> None:
 
         clear_cache()
 
+    def kb_vectors(key: str | None) -> None:
+        from app.memory.kb import invalidate_vector_cache
+
+        invalidate_vector_cache(key, broadcast=False)
+
+    async def custom_models(_key: str | None) -> None:
+        from app.providers.catalog import _reload_custom_models_from_db
+
+        await _reload_custom_models_from_db()
+
     for name, fn in (("auth_settings", auth_settings), ("public_url", public_address), ("embeddings", embeddings),
-                     ("capabilities", capabilities), ("datasource_engine", datasource_engine), ("app_pages", app_pages)):
+                     ("capabilities", capabilities), ("datasource_engine", datasource_engine), ("app_pages", app_pages),
+                     ("kb_vectors", kb_vectors), ("custom_models", custom_models)):
         caches.on(name, fn)
 
 
@@ -262,9 +310,18 @@ def _register_reapers() -> None:
     async def documents(live: Any) -> int:
         return await _reap_documents(live)
 
+    async def platform_bg_jobs(live: Any) -> int:
+        try:
+            from app.core.bg_jobs import platform_jobs as _pjobs_reap
+
+            return _pjobs_reap.reap_interrupted(live=live)
+        except Exception:  # noqa: BLE001
+            return 0
+
     for name, fn in (
         ("运行", run_manager.reap),
         ("处理中的文档", documents),
+        ("全平台后台作业", platform_bg_jobs),
         ("口径起草任务", lambda live: draft_jobs.startup(live=live)),
         ("口径增量导入", lambda live: import_jobs.startup(live=live)),
         ("数据目录起草任务", lambda live: catalog_jobs.startup(live=live)),
@@ -382,8 +439,9 @@ for router, guard in (
     (bundle.router, [*_BUILDER, private_run_scope]),
     (inquiry.router, [*_BUILDER, private_run_scope]),
     (whatif.router, [*_BUILDER, private_run_scope]),
-    # 口径账本按运行读的接口（/api/runs/{run_id}/ledger…）：和证据同一道门
+    # 口径账本按运行读的接口（/api/runs/{run_id}/ledger…）与多格式报告导出（/api/runs/{run_id}/export）：和证据同一道门
     (ledger_api.runs_router, [evidence_scope]),
+    (exports_api.router, [evidence_scope]),
     (runs.router, [run_scope]),
     (runs.approvals_router, _BUILDER),
     (evidence.router, [evidence_scope]),
@@ -449,11 +507,37 @@ for router, guard in (
     # 口径账本里按答案出具、对账的（第 3 波）：登录即可，接口里按运行和应用授权判
     (ledger_api.answers_router, _USER),
     (access_keys_api.router, _USER),
+    # 前沿生态互操作：MCP Streamable HTTP、A2A 跨平台 Agent 协议、OpenTelemetry 指标/追踪、企业 IM 双向签名回调
+    (mcp_server_api.router, _USER),
+    (a2a_api.well_known_router, []),
+    (a2a_api.router, _USER),
+    (telemetry_api.router, _ADMIN),
+    (im_bot_api.router, []),
+    # Full Harness 无头会话、认知 LSP 诊断、子 Agent 核查、固化编排、离线封存与 OpenAI 兼容网关
+    (bg_jobs_api.router, _USER),
+    (harness_api.router, [harness_scope]),
+    (harness_api.openai_router, [protocol_scope]),
 ):
     app.include_router(router, dependencies=guard)
 
+from agentlab_harness.decision.api import build_router as _build_decision_router  # noqa: E402
+from app.decision import build_platform_ports as _build_platform_decision_ports  # noqa: E402
+
+app.include_router(
+    _build_decision_router(_build_platform_decision_ports, prefix="/api"),
+    dependencies=[decision_scope],
+)
+
 
 app.add_exception_handler(CodedHTTPException, coded_handler)
+
+
+from app.core.bg_jobs import JobQuotaExceededError
+
+
+@app.exception_handler(JobQuotaExceededError)
+async def job_quota_handler(_: Request, exc: JobQuotaExceededError) -> JSONResponse:
+    return JSONResponse(status_code=429, content={"detail": str(exc), "code": "job_quota_exceeded"})
 
 
 @app.exception_handler(ValueError)

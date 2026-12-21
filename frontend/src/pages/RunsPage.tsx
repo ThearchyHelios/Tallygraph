@@ -219,7 +219,12 @@ export function RunsPage() {
       />
 
       <div className="flex min-h-0 flex-1">
-        <aside className="flex w-[360px] shrink-0 flex-col border-r bg-panel xl:w-[400px]" aria-label="运行列表">
+        <aside
+          className={runId
+            ? 'hidden md:flex md:w-[360px] md:shrink-0 md:flex-col md:border-r md:bg-panel xl:w-[400px]'
+            : 'flex w-full flex-col bg-panel md:w-[360px] md:shrink-0 md:border-r xl:w-[400px]'}
+          aria-label="运行列表"
+        >
           <RunTabs tabs={tabs} active={tab} onChange={setTab} label="记录分类" idPrefix="runs" />
           <FilterBar
             text={draft} onText={setText} parsed={parsed}
@@ -260,7 +265,12 @@ export function RunsPage() {
         </aside>
 
         {/* 外壳已经有 <main>，这里再套一个就是两个主区域地标 */}
-        <section className="flex min-h-0 min-w-0 flex-1 flex-col" aria-label="运行详情">
+        <section
+          className={runId
+            ? 'flex min-h-0 min-w-0 flex-1 flex-col'
+            : 'hidden min-h-0 min-w-0 flex-1 flex-col md:flex'}
+          aria-label="运行详情"
+        >
           {runId
             ? <RunDetailView key={runId} runId={runId} onChange={onRunChange} onDeleted={onDeleted} />
             : <Overview pending={allPending} oldest={allOldest} running={allRunning} failed={allFailed} plus={allPlus}

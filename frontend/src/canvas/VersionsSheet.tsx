@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Archive, ChevronLeft, History, LayoutGrid, RotateCcw, ShieldCheck } from 'lucide-react'
+import { Archive, ChevronDown, ChevronLeft, Code2, History, LayoutGrid, RotateCcw, ShieldCheck } from 'lucide-react'
 import clsx from 'clsx'
 import { api } from '../api/client'
 import {
@@ -191,12 +191,146 @@ export function VersionsSheet({ workflow, onClose }: { workflow: Workflow; onClo
   )
 }
 
+function formatNodeReadableText(node: FlowNode | undefined): string {
+  if (!node) return ''
+  const cfg = (node.data.config ?? {}) as Record<string, unknown>
+  const sections: string[] = []
+  if (node.data.label) sections.push(`# 节点：${node.data.label}（${node.data.nodeType}）`)
+
+  const textKeys: [string, string][] = [
+    ['sql', 'SQL 查询'],
+    ['system_prompt', '系统提示词'],
+    ['prompt', '提示词'],
+    ['instructions', '指令说明'],
+    ['template', '模板正文'],
+    ['code', '脚本代码'],
+  ]
+  const handled = new Set<string>()
+  for (const [k, title] of textKeys) {
+    const v = cfg[k]
+    if (typeof v === 'string' && v.trim()) {
+      sections.push(`-- ${title}（${k}）\n${v.trim()}`)
+      handled.add(k)
+    }
+  }
+
+  const rest: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(cfg)) {
+    if (handled.has(k) || v === undefined || v === '') continue
+    rest[k] = v
+  }
+  if (Object.keys(rest).length > 0) {
+    sections.push(`-- 节点参数\n${JSON.stringify(rest, null, 2)}`)
+  }
+  return sections.join('\n\n')
+}
+
+interface DiffLine {
+  kind: 'same' | 'add' | 'del'
+  text: string
+}
+
+function computeLineDiff(beforeText: string, afterText: string): DiffLine[] {
+  const a = beforeText ? beforeText.split('\n') : []
+  const b = afterText ? afterText.split('\n') : []
+  if (a.length === 0 && b.length === 0) return []
+  const MAX_LINES = 180
+  const aSlice = a.slice(0, MAX_LINES)
+  const bSlice = b.slice(0, MAX_LINES)
+  const m = aSlice.length
+  const n = bSlice.length
+  const dp: number[][] = Array.from({ length: m + 1 }, () => Array<number>(n + 1).fill(0))
+  for (let i = m - 1; i >= 0; i -= 1) {
+    for (let j = n - 1; j >= 0; j -= 1) {
+      dp[i][j] = aSlice[i] === bSlice[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1])
+    }
+  }
+  const out: DiffLine[] = []
+  let i = 0
+  let j = 0
+  while (i < m && j < n) {
+    if (aSlice[i] === bSlice[j]) {
+      out.push({ kind: 'same', text: aSlice[i] })
+      i += 1
+      j += 1
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      out.push({ kind: 'del', text: aSlice[i] })
+      i += 1
+    } else {
+      out.push({ kind: 'add', text: bSlice[j] })
+      j += 1
+    }
+  }
+  while (i < m) { out.push({ kind: 'del', text: aSlice[i] }); i += 1 }
+  while (j < n) { out.push({ kind: 'add', text: bSlice[j] }); j += 1 }
+  return out
+}
+
+function NodeConfigDiffPanel({ targetNodes, currentNodes, diff }: {
+  targetNodes: FlowNode[]
+  currentNodes: FlowNode[]
+  diff: GraphDiff
+}) {
+  const entries = useMemo(() => {
+    const curMap = new Map(currentNodes.map((n) => [n.id, n]))
+    const tgtMap = new Map(targetNodes.map((n) => [n.id, n]))
+    const ids = [...diff.changed, ...diff.added, ...diff.removed].slice(0, 12)
+    return ids.map((id) => {
+      const curNode = curMap.get(id)
+      const tgtNode = tgtMap.get(id)
+      const title = tgtNode?.data.label || curNode?.data.label || id
+      const status = diff.added.includes(id) ? '将恢复' : diff.removed.includes(id) ? '将移除' : '配置变更'
+      const lines = computeLineDiff(formatNodeReadableText(curNode), formatNodeReadableText(tgtNode))
+      return { id, title, status, lines }
+    }).filter((e) => e.lines.some((l) => l.kind !== 'same'))
+  }, [targetNodes, currentNodes, diff])
+
+  if (!entries.length) {
+    return <div className="mt-1.5 rounded border bg-panel px-2 py-1.5 text-2xs text-faint">节点文本配置无逐行差异</div>
+  }
+
+  return (
+    <div className="mt-1.5 max-h-64 space-y-2 overflow-y-auto rounded-md border bg-panel p-2" data-version-code-diff="">
+      {entries.map((entry) => (
+        <div key={entry.id} className="overflow-hidden rounded border border-hairline">
+          <div className="flex items-center justify-between gap-2 border-b border-hairline bg-elev px-2 py-1 text-2xs">
+            <span className="truncate font-medium text-fg">{entry.title}</span>
+            <span className="shrink-0 text-faint">{entry.status}</span>
+          </div>
+          <div className="overflow-x-auto py-0.5 font-mono text-[11px] leading-relaxed">
+            {entry.lines.map((ln, idx) => (
+              <div
+                key={idx}
+                className="flex whitespace-pre px-2 py-0.5"
+                style={
+                  ln.kind === 'add'
+                    ? { background: 'var(--st-done-soft)', color: 'var(--st-done)' }
+                    : ln.kind === 'del'
+                      ? { background: 'var(--st-failed-soft)', color: 'var(--st-failed)' }
+                      : undefined
+                }
+              >
+                <span className="w-4 shrink-0 select-none opacity-75">
+                  {ln.kind === 'add' ? '+' : ln.kind === 'del' ? '−' : ' '}
+                </span>
+                <span className={ln.kind === 'same' ? 'text-dim' : undefined}>{ln.text || ' '}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      ))}
+    </div>
+  )
+}
+
 function VersionPreview({ version, target, diff, lock, onRestore }: {
   version: number; target: { nodes: FlowNode[]; edges: Edge[] }; diff: GraphDiff
   lock: EditLock; onRestore: () => void
 }) {
   const current = useStudio((s) => s.nodes)
+  const [showCodeDiff, setShowCodeDiff] = useState(false)
   const same = diff.total === 0
+  const hasNodeDiff = diff.changed.length > 0 || diff.added.length > 0 || diff.removed.length > 0
   const label = (id: string, pool: FlowNode[]) => pool.find((n) => n.id === id)?.data.label || id
   const lines = [
     ...diff.added.map((id) => ({ kind: 'add' as const, text: label(id, target.nodes) })),
@@ -210,7 +344,22 @@ function VersionPreview({ version, target, diff, lock, onRestore }: {
         <div className="mt-2 text-2xs text-faint">与当前画布相同（节点位置可能不同）</div>
       ) : (
         <>
-          <div className="mt-2 text-2xs text-dim">恢复后与当前画布相比：</div>
+          <div className="mt-2 flex items-center justify-between gap-2 text-2xs text-dim">
+            <span>恢复后与当前画布相比：</span>
+            {hasNodeDiff && (
+              <button
+                type="button"
+                aria-expanded={showCodeDiff}
+                onClick={() => setShowCodeDiff((v) => !v)}
+                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-2xs text-[var(--accent)] hover:bg-hover"
+                data-version-code-diff-toggle=""
+              >
+                <Code2 size={11} aria-hidden />
+                <span>{showCodeDiff ? '收起逐行对比' : '逐行对比配置'}</span>
+                <ChevronDown size={10} className={clsx('transition-transform', showCodeDiff && 'rotate-180')} aria-hidden />
+              </button>
+            )}
+          </div>
           <ul className="mt-1 space-y-0.5 text-2xs">
             {lines.slice(0, 8).map((l, i) => (
               <li key={i} className="flex items-center gap-1.5">
@@ -228,6 +377,9 @@ function VersionPreview({ version, target, diff, lock, onRestore }: {
               </li>
             )}
           </ul>
+          {showCodeDiff && hasNodeDiff && (
+            <NodeConfigDiffPanel targetNodes={target.nodes} currentNodes={current} diff={diff} />
+          )}
         </>
       )}
       <button type="button" className="btn btn-sm mt-2 w-full justify-center" disabled={same || lock != null}

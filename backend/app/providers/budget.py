@@ -21,6 +21,12 @@ from collections.abc import Awaitable, Callable, Hashable
 from contextlib import aclosing
 from typing import Any
 
+#: 全项目默认输出额度上限（128K）：适配思考型模型（reasoning_content / adaptive thinking）与长输出任务。
+#: 服务方若拒绝该额度，由 BudgetFallback 自动退回 DEFAULT_FALLBACK_MAX_TOKENS 并在进程内记住，不中断业务
+MAX_OUTPUT_TOKENS = 131072
+#: 服务方嫌大额度（128K）太大时的默认安全退回档位
+DEFAULT_FALLBACK_MAX_TOKENS = 8192
+
 #: 服务方嫌额度太大时报错里会出现的字样：超过模型的输出上限（DeepSeek chat 系只到 8K），
 #: 或者输入加额度超过上下文长度（本地 vLLM）。助手改图按这一份认，data/recipe_ai.py 的测试拿它比对
 BUDGET_WORDS = ("max_tokens", "max_completion_tokens", "max_output_tokens", "maximum context length")
@@ -204,5 +210,57 @@ class BudgetFallback:
         return self._derived(lambda m: m.with_structured_output(schema, **kwargs))
 
 
-__all__ = ["BUDGET_WORDS", "LENGTH_WORDS", "LOCAL_REFUSAL", "WIDER_BUDGET_WORDS", "BudgetFallback", "budget_refused",
-           "budget_rejected", "cut_off", "cut_words", "error_usage", "truncated_error"]
+def wrap_budget_fallback(
+    model: Any,
+    spec: Any,
+    model_id: str,
+    *,
+    fallback: int = DEFAULT_FALLBACK_MAX_TOKENS,
+    provider: Any = None,
+    get_model: Callable[[Any, Any], Awaitable[tuple[Any, str]]] | None = None,
+    build_fallback: Callable[[], Awaitable[Any]] | None = None,
+    rejected: Callable[[BaseException], bool] = budget_refused,
+    shared_with: BudgetFallback | None = None,
+) -> Any:
+    """将按大额度建好的模型包一层 BudgetFallback：服务方嫌额度太大时延迟按 fallback 档位重建并重来。
+
+    演示模型、已包过 BudgetFallback 的模型，或额度本来就不大于 fallback 的模型原样返回。
+    """
+    from app.providers.mock_model import MockChatModel
+
+    if isinstance(model, (BudgetFallback, MockChatModel)):
+        return model
+    big_limit = getattr(spec, "max_tokens", None)
+    if not isinstance(big_limit, int) or big_limit <= fallback:
+        return model
+    if build_fallback is None:
+        if provider is not None:
+            async def _build_from_provider() -> Any:
+                from app.providers.factory import build_chat_model
+
+                return build_chat_model(provider, spec.model_copy(update={"max_tokens": fallback}))
+
+            build_fallback = _build_from_provider
+        else:
+            async def _build_from_session() -> Any:
+                from app.db.base import SessionLocal
+                from app.providers.factory import get_chat_model
+
+                loader = get_model or get_chat_model
+                async with SessionLocal() as session:
+                    return (await loader(session, spec.model_copy(update={"max_tokens": fallback})))[0]
+
+            build_fallback = _build_from_session
+    return BudgetFallback(
+        model,
+        build=build_fallback,
+        limits=(big_limit, fallback),
+        shared_with=shared_with,
+        rejected=rejected,
+        key=(getattr(spec, "provider", None), model_id, big_limit),
+    )
+
+
+__all__ = ["BUDGET_WORDS", "DEFAULT_FALLBACK_MAX_TOKENS", "LENGTH_WORDS", "LOCAL_REFUSAL", "MAX_OUTPUT_TOKENS",
+           "WIDER_BUDGET_WORDS", "BudgetFallback", "budget_refused", "budget_rejected", "cut_off", "cut_words",
+           "error_usage", "truncated_error", "wrap_budget_fallback"]

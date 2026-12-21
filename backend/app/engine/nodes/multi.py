@@ -6,7 +6,7 @@ import time
 from typing import Any
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
-from langgraph.errors import GraphRecursionError
+from langgraph.errors import GraphBubbleUp, GraphInterrupt, GraphRecursionError
 from langgraph.func import task
 
 from app.analysis.contract import CallError
@@ -16,8 +16,9 @@ from app.core.events import EventType
 from app.db.base import SessionLocal
 from app.db.models import Workflow
 from app.engine.context import (
-    LABEL_PREFIX_KEY, PREFIX_KEY, STREAM_KEY, NodeContext, NodeError, stream_writer,
+    LABEL_PREFIX_KEY, PREFIX_KEY, STREAM_KEY, NodeContext, NodeError, NodeRejected, stream_writer,
 )
+from app.process.actions import ActionPending
 from app.engine.evidence import ledger_enabled, next_exec
 from app.engine.lineage import whole_ref
 from app.engine.state import GraphState, message_text, template_context
@@ -31,6 +32,7 @@ from app.engine.toolcalls import (
     run_bounded,
 )
 from app.providers import catalog
+from app.providers.budget import MAX_OUTPUT_TOKENS, wrap_budget_fallback
 from app.providers.factory import ModelSpec, bind_tools_safely, get_chat_model
 from app.engine.sql_problems import event_checks
 from app.data import catalog_view
@@ -94,15 +96,16 @@ async def run_supervisor(state: GraphState, ctx: NodeContext) -> dict[str, Any]:
     if not goal.strip():
         goal = json.dumps(template_context(state).get("input"), ensure_ascii=False)
 
+    sup_spec = ModelSpec(
+        provider=ctx.cfg("provider"),
+        model=ctx.cfg("model"),
+        max_tokens=int(ctx.cfg("max_tokens") or MAX_OUTPUT_TOKENS),
+    )
     async with SessionLocal() as session:
-        supervisor_model, sup_model_id = await get_chat_model(
-            session,
-            ModelSpec(
-                provider=ctx.cfg("provider"),
-                model=ctx.cfg("model"),
-                max_tokens=int(ctx.cfg("max_tokens", 2048) or 2048),
-            ),
-        )
+        supervisor_model, sup_model_id = await get_chat_model(session, sup_spec)
+    supervisor_model = wrap_budget_fallback(
+        supervisor_model, sup_spec, sup_model_id, fallback=4096, get_model=get_chat_model
+    )
 
     roster = "\n".join(
         f"- {n}：{agent_map[n].get('description') or agent_map[n].get('system', '')[:100]}"
@@ -298,9 +301,9 @@ async def run_supervisor(state: GraphState, ctx: NodeContext) -> dict[str, Any]:
         t0 = time.perf_counter()
         try:
             out: dict[str, Any] = await _member(name, instruction, progress, tally)
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, GraphBubbleUp, GraphInterrupt, ActionPending, NodeRejected, KeyboardInterrupt, SystemExit):
             raise
-        except BaseException as exc:  # noqa: BLE001 - 一个专家挂了不该拖垮整轮
+        except Exception as exc:  # noqa: BLE001 - 一个专家挂了不该拖垮整轮
             # 把失败当成它的产出交回调度者，让它决定改派还是收工
             why = describe_exception(exc)
             text = f"（{name} 执行失败：{why}）"
@@ -322,15 +325,14 @@ async def run_supervisor(state: GraphState, ctx: NodeContext) -> dict[str, Any]:
         # 下钻用——每个编号对应的逻辑查询与执行身份记在这次调用的调用记录里，随团队产出一起封存
         scope = (AnalysisScope(node_id=ctx.node.id, snapshot=run_snapshot(ctx.run))
                  if any(is_analysis_tool(t) for t in cfg.get("tools", []) or []) else None)
+        member_spec = ModelSpec(
+            provider=cfg.get("provider") or ctx.cfg("provider"),
+            model=cfg.get("model") or ctx.cfg("model"),
+            max_tokens=int(cfg.get("max_tokens") or MAX_OUTPUT_TOKENS),
+        )
         async with SessionLocal() as session:
-            model, model_id = await get_chat_model(
-                session,
-                ModelSpec(
-                    provider=cfg.get("provider") or ctx.cfg("provider"),
-                    model=cfg.get("model") or ctx.cfg("model"),
-                    max_tokens=int(cfg.get("max_tokens") or 4096),
-                ),
-            )
+            model, model_id = await get_chat_model(session, member_spec)
+            model = wrap_budget_fallback(model, member_spec, model_id, fallback=4096, get_model=get_chat_model)
             # K10：这次运行的类别、发起人与来源照运行记录来——成员绑的 caliber_query 和调用工具节点、Agent、别条路
             # 上拿到同一个答案（formal 父 Run 走 formal judge、用发起人当主体、把固定的数据版本与选项带进派生的子运行）
             from app.engine.runner import RUN_OPTIONS_KEY
@@ -578,7 +580,15 @@ async def run_supervisor(state: GraphState, ctx: NodeContext) -> dict[str, Any]:
             return await work(round_no, name, instruction, progress, parallel)
 
         started = time.perf_counter()
-        results = await asyncio.gather(*(_one(n, i, len(batch)) for n, i in batch))
+        tasks = [asyncio.create_task(_one(n, i, len(batch))) for n, i in batch]
+        try:
+            results = await asyncio.gather(*tasks)
+        except BaseException:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
         wall_ms = int((time.perf_counter() - started) * 1000)
 
         # 进展仍按派活顺序拼：它是下一轮调度者读的输入，语义不随谁先回来而变

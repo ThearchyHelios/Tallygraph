@@ -140,8 +140,8 @@ _CFG_KEYS: dict[str, frozenset[str]] = {
 }
 #: 只在调模型时才读的（_calls_model）：条件分支让模型分类、结构校验让模型修复（默认开着）、知识检索用模型重排
 _CFG_KEYS_IF: dict[str, frozenset[str]] = {
-    "branch": frozenset({"input", "instruction", "provider", "model"}),
-    "validate": frozenset({"provider", "model"}),
+    "branch": frozenset({"input", "instruction", "provider", "model", "max_tokens"}),
+    "validate": frozenset({"provider", "model", "max_tokens"}),
     "retrieve": _MODEL_KEYS,
 }
 #: 改了也不影响交出的值的默认设置：审批策略只管调用工具前问不问人

@@ -148,7 +148,7 @@ def _set_sqlite_pragma(dbapi_conn, _record):  # pragma: no cover - 驱动回调
     cur.execute("PRAGMA synchronous=NORMAL")
     cur.execute("PRAGMA journal_size_limit=67108864")
     cur.execute("PRAGMA foreign_keys=ON")
-    cur.execute("PRAGMA busy_timeout=5000")
+    cur.execute("PRAGMA busy_timeout=30000")
     cur.close()
 
 
@@ -236,7 +236,14 @@ def make_engine(url: str | None = None, *, application_name: str = APPLICATION_N
         # 清空的那一行），已经关掉的连接会留在池里，下一个取到它的人拿到的是
         # "no active connection"。探活失败会被当成断开，换一条新的——SQLite 本地一次
         # SELECT 1 的代价，换池子不被污染。
-        made = create_async_engine(url, echo=False, future=True, pool_pre_ping=True)
+        sqlite_pool_kw: dict[str, Any] = {}
+        if ":memory:" not in url:
+            sqlite_pool_kw = {
+                "pool_size": max(settings.db_pool_size, 32),
+                "max_overflow": max(settings.db_max_overflow, 128),
+                "pool_timeout": max(settings.db_pool_timeout, 60),
+            }
+        made = create_async_engine(url, echo=False, future=True, pool_pre_ping=True, **sqlite_pool_kw)
         event.listen(made.sync_engine, "connect", _set_sqlite_pragma)
         return made
     from app.db import postgres
@@ -300,6 +307,34 @@ async def dispose_session_engine() -> None:
     if _session_engine is not None:
         await _session_engine.dispose()
         _session_engine = None
+
+
+async def rebind_sqlite_data_dir(data_dir: Any) -> None:
+    """嵌入式 Harness 指定独立 data_dir 时，将本地 SQLite 引擎与 SessionLocal 原地重绑至新目录，防止污染主库。"""
+    from pathlib import Path
+
+    global engine
+    resolved = Path(data_dir).resolve()
+    resolved.mkdir(parents=True, exist_ok=True)
+    if settings.database_url:
+        settings.data_dir = resolved
+        settings.ensure_dirs()
+        return
+    old_db_path = settings.db_path
+    settings.data_dir = resolved
+    settings.ensure_dirs()
+    if settings.db_path == old_db_path:
+        return
+    old_engine = engine
+    prev_compiler = getattr(old_engine.sync_engine.dialect, "statement_compiler", None)
+    engine = make_engine()
+    if prev_compiler is not None and type(engine.sync_engine.dialect) is type(old_engine.sync_engine.dialect):
+        engine.sync_engine.dialect.statement_compiler = prev_compiler
+    SessionLocal.configure(bind=engine)
+    try:
+        await old_engine.dispose()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def check_pgbouncer() -> None:
@@ -498,6 +533,14 @@ _COLUMN_MIGRATIONS: list[tuple[str, str, str]] = [
     # 独立语义指标库升级：支持多表 JOIN / CTE 参数化 SQL 模板口径，存量卡片默认保持单表聚合（expression）
     ("semantic_metrics", "calc_mode", "VARCHAR(24) DEFAULT 'expression'"),
     ("semantic_metrics", "sql_template", "TEXT DEFAULT ''"),
+    # 对象—关系—事件自主归因层与企业决策本体动作/约束层升级
+    ("semantic_metrics", "links", "JSON DEFAULT '[]'"),
+    ("canonical_entities", "relations", "JSON DEFAULT '[]'"),
+    ("canonical_entities", "event_bindings", "JSON DEFAULT '[]'"),
+    ("canonical_entities", "action_bindings", "JSON DEFAULT '[]'"),
+    ("canonical_entities", "constraint_rules", "JSON DEFAULT '[]'"),
+    # 企业决策重构：允许口径负责人显式标注语义指标的决策角色（outcome_kpi / control_lever / observability）
+    ("semantic_metrics", "decision_role", "VARCHAR(24)"),
 ]
 
 #: 迁移补上的列要建的索引：(索引名, 表, 列或多列)。create_all 不碰已有的表，表上新列的索引也就不会建。

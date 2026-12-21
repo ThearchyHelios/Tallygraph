@@ -16,9 +16,9 @@
 """
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Header, HTTPException, Query, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Body, Depends, File, Form, Header, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -51,6 +51,7 @@ from app.data.semantic_metrics import (
     list_metrics,
     metric_to_dict,
     preview_metric,
+    review_metric_link,
     suggest_metrics_from_source,
     update_metric,
 )
@@ -81,8 +82,10 @@ class MetricCreateIn(BaseModel):
     date_column: str = ""
     filter_sql: str = ""
     dimensions: list[MetricDimensionIn] = Field(default_factory=list)
+    links: list[dict[str, Any]] = Field(default_factory=list)
     default_time_grain: str = "day"
     status: str = "enabled"
+    decision_role: Literal["outcome_kpi", "control_lever", "observability"] | None = None
     source: str = "human"
 
 
@@ -100,13 +103,22 @@ class MetricUpdateIn(BaseModel):
     date_column: str | None = None
     filter_sql: str | None = None
     dimensions: list[MetricDimensionIn] | None = None
+    links: list[dict[str, Any]] | None = None
     default_time_grain: str | None = None
     status: str | None = None
+    decision_role: Literal["outcome_kpi", "control_lever", "observability"] | None = None
     expected_version: int | None = None
 
 
 class MetricBatchCreateIn(BaseModel):
     items: list[MetricCreateIn] = Field(min_length=1, max_length=50)
+
+
+class MetricLinkReviewIn(BaseModel):
+    link_id: str = Field(min_length=1)
+    status: Literal["proposed", "verified", "confirmed", "rejected"]
+    reason: str = ""
+    expected_version: int | None = None
 
 
 class MetricPreviewIn(BaseModel):
@@ -118,6 +130,7 @@ class MetricPreviewIn(BaseModel):
     time_grain: str | None = None
     group_by: list[str] = Field(default_factory=list)
     filters: dict[str, Any] = Field(default_factory=dict)
+    compare_mode: str = "none"
     limit: int = Field(default=50, ge=1, le=200)
 
 
@@ -303,6 +316,66 @@ async def api_apply_decompose_job(
         raise _raise_metric_error(exc) from exc
 
 
+@router.get("/export-osi")
+async def api_export_osi(
+    format: str = Query(default="osi"),
+    source_id: str | None = Query(default=None),
+    status: str | None = Query(default=None),
+    metric_ids: str | None = Query(default=None),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    from app.data.semantic_interchange import export_semantic_interchange
+
+    id_list = [x.strip() for x in (metric_ids or "").split(",") if x.strip()] if metric_ids else None
+    try:
+        return await export_semantic_interchange(
+            session,
+            fmt=format,
+            source_id=source_id,
+            status=status,
+            metric_ids=id_list,
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise _raise_metric_error(exc) from exc
+
+
+@router.post("/import-osi")
+async def api_import_osi(
+    payload: dict[str, Any] = Body(...),
+    source_id: str | None = Query(default=None),
+    format: str | None = Query(default=None),
+    overwrite: bool | None = Query(default=None),
+    session: AsyncSession = Depends(get_session),
+    x_actor: str | None = Header(default=None),
+) -> dict[str, Any]:
+    from app.data.semantic_interchange import import_semantic_interchange
+
+    has_wrapper = any(k in payload for k in ("document", "content"))
+    doc_in = payload.get("document") if has_wrapper else payload
+    content_in = payload.get("content") if has_wrapper else None
+    eff_source_id = source_id or (str(payload["source_id"]) if payload.get("source_id") else None)
+    eff_format = format or str(payload.get("format") or "auto")
+    eff_overwrite = overwrite if overwrite is not None else bool(payload.get("overwrite", True))
+    eff_status = str(payload.get("status") or "enabled")
+    eff_dry_run = bool(payload.get("dry_run", False))
+
+    try:
+        return await import_semantic_interchange(
+            session,
+            document=doc_in if isinstance(doc_in, dict) else None,
+            content=str(content_in) if content_in is not None else None,
+            fmt=eff_format,
+            source_id=eff_source_id,
+            overwrite=eff_overwrite,
+            status=eff_status,
+            dry_run=eff_dry_run,
+            actor=actor_of(x_actor),
+        )
+    except Exception as exc:  # noqa: BLE001
+        await session.rollback()
+        raise _raise_metric_error(exc) from exc
+
+
 @router.get("/{metric_id}")
 async def api_get_metric(metric_id: str, session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
     try:
@@ -379,6 +452,46 @@ async def api_delete_metric(metric_id: str, session: AsyncSession = Depends(get_
     return {"ok": True, "deleted_id": row.id, "deleted_key": row.key}
 
 
+@router.post("/{metric_id}/links/review")
+async def api_review_metric_link(
+    metric_id: str,
+    payload: MetricLinkReviewIn,
+    session: AsyncSession = Depends(get_session),
+    x_actor: str | None = Header(default=None),
+) -> dict[str, Any]:
+    try:
+        row = await review_metric_link(
+            session,
+            metric_id,
+            link_id=payload.link_id,
+            status=payload.status,
+            reason=payload.reason,
+            actor=actor_of(x_actor),
+            expected_version=payload.expected_version,
+        )
+        await session.commit()
+        await session.refresh(row)
+    except Exception as exc:  # noqa: BLE001
+        await session.rollback()
+        raise _raise_metric_error(exc) from exc
+    src_names = await _source_names_map(session, {row.source_id} if row.source_id else set())
+    return {"metric": metric_to_dict(row, source_name=src_names.get(row.source_id, ""))}
+
+
+@router.post("/{metric_id}/promote-caliber")
+async def api_promote_metric_caliber(
+    metric_id: str,
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    from app.data.semantic_interchange import promote_metric_to_caliber
+
+    try:
+        row = await get_metric(session, metric_id)
+        return await promote_metric_to_caliber(session, row)
+    except Exception as exc:  # noqa: BLE001
+        raise _raise_metric_error(exc) from exc
+
+
 @router.post("/preview")
 async def api_preview_metric(
     payload: MetricPreviewIn,
@@ -395,6 +508,7 @@ async def api_preview_metric(
             time_grain=payload.time_grain,
             group_by=payload.group_by,
             filters=payload.filters,
+            compare_mode=payload.compare_mode,
             limit=payload.limit,
         )
     except Exception as exc:  # noqa: BLE001

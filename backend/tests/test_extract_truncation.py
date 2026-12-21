@@ -114,25 +114,25 @@ async def test_the_default_budget_leaves_room_for_reasoning(monkeypatch):
     spy = Extraction(monkeypatch, lambda budget: None)
     row = await wait((await run_manager.start(graph=graph(card=False), input_payload={})).id)
     assert row.status == "succeeded", row.error
-    assert spy.budgets == [16384], "推理模型的思考也算在额度里：默认至少 16384"
+    assert spy.budgets == [65536], "推理模型的思考也算在额度里：默认至少 65536"
 
 
 async def test_a_larger_node_budget_is_used(monkeypatch):
     spy = Extraction(monkeypatch, lambda budget: None)
-    row = await wait((await run_manager.start(graph=graph(card=False, max_tokens=24000), input_payload={})).id)
+    row = await wait((await run_manager.start(graph=graph(card=False, max_tokens=96000), input_payload={})).id)
     assert row.status == "succeeded", row.error
-    assert spy.budgets == [24000]
+    assert spy.budgets == [96000]
 
 
 async def test_a_cut_off_extraction_is_retried_with_a_larger_budget(monkeypatch):
     def outcome(budget):
-        if budget < 32768:
+        if budget < 131072:
             raise length_error(completion=budget)
 
     spy = Extraction(monkeypatch, outcome)
     row = await wait((await run_manager.start(graph=graph(card=False), input_payload={})).id)
     assert row.status == "succeeded", row.error
-    assert spy.budgets == [16384, 32768], "截断后翻倍重试一次"
+    assert spy.budgets == [65536, 131072], "截断后翻倍重试一次"
     bot = await output_of(row.id, "bot")
     assert bot["data"]["gmv"] == 600.5 and bot["data_evidence"]["gmv"]["status"] == "verified"
     evts = await events(row.id)
@@ -141,9 +141,9 @@ async def test_a_cut_off_extraction_is_retried_with_a_larger_budget(monkeypatch)
     assert [w["fields"] for w in logs(evts, "agent_field_unverified")] == [["region"]]
     # 两次调用各记一行：第一次写明为什么重来
     ends = [e.data for e in evts if e.type == "llm.end" and e.data.get("purpose") == "cite_fields"]
-    assert len(ends) == 2 and "32768" in ends[0]["error"] and not ends[1].get("error")
+    assert len(ends) == 2 and "131072" in ends[0]["error"] and not ends[1].get("error")
     # 被截断那次的用量照样记账（花出去的 token 是真的）
-    assert ends[0]["output_tokens"] == 16384
+    assert ends[0]["output_tokens"] == 65536
 
 
 async def test_cut_off_twice_is_reported_as_truncation_with_fields_empty(monkeypatch):
@@ -153,7 +153,7 @@ async def test_cut_off_twice_is_reported_as_truncation_with_fields_empty(monkeyp
     spy = Extraction(monkeypatch, outcome)
     row = await wait((await run_manager.start(graph=graph(card=False), input_payload={})).id)
     assert row.status == "succeeded", row.error
-    assert spy.budgets == [16384, 32768], "只重试一次"
+    assert spy.budgets == [65536, 131072], "只重试一次"
     bot = await output_of(row.id, "bot")
     assert bot["data"] == {k: None for k in SCHEMA["properties"]}, "记空值，不以 0 代替"
     assert all(e["status"] == "unresolved" for e in bot["data_evidence"].values())
@@ -163,10 +163,10 @@ async def test_cut_off_twice_is_reported_as_truncation_with_fields_empty(monkeyp
     assert warn["level"] == "warn" and warn["fields"] == list(SCHEMA["properties"])
     message = warn["message"]
     assert "推理阶段就用完了" in message and "结构化结论没能写出来" in message
-    assert "32768" in message and "非推理模型" in message and "最大输出 token" in message
+    assert "131072" in message and "非推理模型" in message and "最大输出 token" in message
     assert "请稍后重试" not in message and "测试该模型" not in message, "重试、测试模型都不解决额度问题"
     assert "未以 0 代替" in message
-    assert warn.get("max_tokens") == 32768
+    assert warn.get("max_tokens") == 131072
 
 
 async def test_a_node_budget_at_the_cap_is_not_retried(monkeypatch):
@@ -174,11 +174,11 @@ async def test_a_node_budget_at_the_cap_is_not_retried(monkeypatch):
         raise length_error(completion=budget)
 
     spy = Extraction(monkeypatch, outcome)
-    row = await wait((await run_manager.start(graph=graph(card=False, max_tokens=40000), input_payload={})).id)
+    row = await wait((await run_manager.start(graph=graph(card=False, max_tokens=140000), input_payload={})).id)
     assert row.status == "succeeded", row.error
-    assert spy.budgets == [40000], "额度已经超过重试上限，再调一次也一样"
+    assert spy.budgets == [140000], "额度已经超过重试上限，再调一次也一样"
     [warn] = logs(await events(row.id), "agent_field_truncated")
-    assert "40000" in warn["message"]
+    assert "140000" in warn["message"]
 
 
 async def test_a_budget_the_service_rejects_falls_back(monkeypatch):
@@ -189,7 +189,7 @@ async def test_a_budget_the_service_rejects_falls_back(monkeypatch):
     spy = Extraction(monkeypatch, outcome)
     row = await wait((await run_manager.start(graph=graph(card=False), input_payload={})).id)
     assert row.status == "succeeded", row.error
-    assert spy.budgets == [16384, 8192]
+    assert spy.budgets == [65536, 32768, 16384, 8192]
     bot = await output_of(row.id, "bot")
     assert bot["data_evidence"]["gmv"]["status"] == "verified"
 
@@ -201,7 +201,7 @@ async def test_other_failures_are_reported_as_before(monkeypatch):
     spy = Extraction(monkeypatch, outcome)
     row = await wait((await run_manager.start(graph=graph(card=False), input_payload={})).id)
     assert row.status == "succeeded", row.error
-    assert spy.budgets == [16384], "不是截断就不重试"
+    assert spy.budgets == [65536], "不是截断就不重试"
     evts = await events(row.id)
     assert not logs(evts, "agent_field_truncated")
     [warn] = logs(evts, "agent_field_unverified")

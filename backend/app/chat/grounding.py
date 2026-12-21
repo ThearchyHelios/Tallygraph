@@ -25,10 +25,18 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api import deps
+from app.chat.code_memory import (
+    apply_code_pattern,
+    extract_code_tokens,
+    infer_patterns_from_entity_members,
+    match_code_token_against_value,
+    recall_code_hints_for_question,
+)
 from app.data import catalog, catalog_profile_jobs, schema_view
 from app.data.entities import confirmed_bindings, list_entities, translate_entity_value
 from app.data.names import name_key
-from app.data.semantic_metrics import find_companion_lookup_tables, list_metrics
+from app.data.semantic_metrics import authorized_metric_source_ids, find_companion_lookup_tables, list_metrics
 from app.db.models import DataSource
 from app.memory.embeddings import _tokens
 
@@ -47,6 +55,7 @@ class GroundingBundle:
     narrowed_sources: list[DataSource] = field(default_factory=list)
     matched_metrics: list[dict[str, Any]] = field(default_factory=list)
     matched_entities: list[dict[str, Any]] = field(default_factory=list)
+    matched_code_hints: list[dict[str, Any]] = field(default_factory=list)
     matched_tables: list[dict[str, Any]] = field(default_factory=list)
     guardrails: list[dict[str, str]] = field(default_factory=list)
     system_context: str = ""
@@ -76,6 +85,7 @@ def _match_entities_fast(
 ) -> list[dict[str, Any]]:
     text_lower = question.lower()
     ascii_words = {m.group(0).lower() for m in _ASCII_WORD_RE.finditer(question)}
+    code_tokens = extract_code_tokens(question)
     hits: list[tuple[int, dict[str, Any]]] = []
 
     for ent in entities:
@@ -87,8 +97,9 @@ def _match_entities_fast(
         if not active_bindings:
             continue
 
-        # 1) 优先匹配具体成员值（如「西区」「L2产线」「静安寺店」）
+        # 1) 优先匹配具体成员值（支持精确命中与去前缀反向命中，如 10500002 -> LN10500002）
         matched_members: list[dict[str, Any]] = []
+        matched_member_vals: set[str] = set()
         for m in ent.members or []:
             if not isinstance(m, Mapping):
                 continue
@@ -108,6 +119,11 @@ def _match_entities_fast(
                 *flat_codes,
             ]
             hit_term = next((t for t in candidate_terms if _term_in_text(t, text_lower, ascii_words)), None)
+            if not hit_term and code_tokens:
+                for tok in code_tokens:
+                    if any(match_code_token_against_value(tok, ct) is not None for ct in candidate_terms if ct):
+                        hit_term = tok
+                        break
             if hit_term:
                 resolved_by_source: dict[str, str] = {}
                 target_codes_by_source: dict[str, list[str]] = {}
@@ -123,6 +139,7 @@ def _match_entities_fast(
                         if target_val:
                             resolved_by_source[sname] = target_val
                             target_codes_by_source[sname] = [target_val]
+                matched_member_vals.add(m_val.lower())
                 matched_members.append(
                     {
                         "member_id": str(m.get("id") or ""),
@@ -135,6 +152,31 @@ def _match_entities_fast(
                         "target_codes": target_codes_by_source,
                     }
                 )
+
+        # 1b) 若存在未直接命中枚举的新编号，按该实体已确认成员归纳出的编码规律（如 LN + 8位数字）自动泛化识别
+        if code_tokens and not matched_members and (ent.members or []):
+            ent_patterns = infer_patterns_from_entity_members(ent.members or [])
+            for tok in code_tokens:
+                for pat in ent_patterns:
+                    gen_code = apply_code_pattern(tok, pat)
+                    if gen_code and gen_code.lower() not in matched_member_vals:
+                        matched_member_vals.add(gen_code.lower())
+                        res_by_src = {str(b.get("source_name") or ""): gen_code for b in active_bindings if b.get("source_name")}
+                        tc_by_src = {s: [c] for s, c in res_by_src.items()}
+                        matched_members.append(
+                            {
+                                "member_id": "",
+                                "matched_term": tok,
+                                "value": gen_code,
+                                "label": gen_code,
+                                "canonical_value": gen_code,
+                                "canonical_label": gen_code,
+                                "resolved_codes": res_by_src,
+                                "target_codes": tc_by_src,
+                                "pattern_inferred": True,
+                            }
+                        )
+                        break
 
         # 2) 再匹配实体维度名本身（如「各产线」「按门店」「分区域」）
         ent_terms = [str(ent.label or ""), str(ent.key or ""), *(str(a) for a in (ent.aliases or []) if a)]
@@ -352,10 +394,19 @@ async def ground_question(
     source_by_id = {ds.id: ds for ds in candidate_sources}
     allowed_source_keys = {name_key(ds.name) for ds in candidate_sources}
 
-    # 合并当前问题与上一轮简短上下文用于消歧指代（权重以当前问题为主）
+    # 合并当前问题与前序上下文（短追问拼尾部全文；长追问仍保留前序「已命中语义 / 本会话已核实编码筛选」锚点行）
     combined_q = question.strip()
-    if history_text and len(combined_q) < 24:
-        combined_q = f"{combined_q}\n{history_text[-300:]}"
+    if history_text:
+        if len(combined_q) < 24:
+            combined_q = f"{combined_q}\n{history_text[-400:]}"
+        else:
+            anchor_lines = [
+                ln.strip()
+                for ln in history_text.splitlines()
+                if ln.strip().startswith(("已命中语义：", "本会话已核实编码筛选："))
+            ]
+            if anchor_lines:
+                combined_q = f"{combined_q}\n" + "\n".join(anchor_lines[-4:])
 
     q_lower = question.lower()
     q_ascii = {m.group(0).lower() for m in _ASCII_WORD_RE.finditer(question)}
@@ -376,8 +427,13 @@ async def ground_question(
         allowed_source_names=allowed_source_keys,
     )
 
-    # 3. 启用态独立语义指标匹配
+    # 3. 启用态独立语义指标匹配（受限普通用户仅可见已获 AppGrant 授权的数据源下的指标）
+    deps_restricted = deps.restricted()
+    is_restricted = bool(restricted or deps_restricted)
     enabled_metrics = await list_metrics(session, status="enabled")
+    if deps_restricted:
+        permitted_source_ids = await authorized_metric_source_ids(session, deps.current_principal())
+        enabled_metrics = [m for m in enabled_metrics if m.source_id in permitted_source_ids]
     if explicit_sources:
         exp_ids = {ds.id for ds in explicit_sources}
         scoped_metrics = [m for m in enabled_metrics if m.source_id in exp_ids] or enabled_metrics
@@ -438,6 +494,21 @@ async def ground_question(
             }
         )
 
+    # 4b. 毫秒级召回跨会话已验证编码映射、编码规律泛化与数据剖析样例线索（0 LLM / 0 向量调用）
+    masked_by_source = {c["ds"].id: c["masked"] for c in ds_ctx_list}
+    profile_by_source = {c["ds"].id: c["facts"] for c in ds_ctx_list if c["facts"]}
+    try:
+        matched_code_hints = await recall_code_hints_for_question(
+            session,
+            question=combined_q,
+            sources=narrowed_sources,
+            masked_by_source=masked_by_source,
+            profile_by_source=profile_by_source,
+            limit=6,
+        )
+    except Exception:  # noqa: BLE001
+        matched_code_hints = []
+
     total_picked = 0
 
     def _pick_table(ctx: dict[str, Any], tname: str, reason: str, *, cap: int = MAX_GROUNDED_TABLES) -> bool:
@@ -449,14 +520,15 @@ async def ground_question(
         total_picked += 1
         return True
 
-    # (a) 命中指标的底表跨源最优先入选
-    for ctx in ds_ctx_list:
-        ds = ctx["ds"]
-        for mm in matched_metrics:
-            if mm["source_id"] == ds.id:
-                resolved = catalog.resolve_table_name(ctx["cache"], mm["table_name"])
-                if resolved:
-                    _pick_table(ctx, resolved, f"指标「{mm['name']}」底表", cap=MAX_GROUNDED_TABLES + 2)
+    # (a) 命中指标的底表跨源最优先入选（受限普通用户不把指标底表物理名暴露进预命中表块）
+    if not deps_restricted:
+        for ctx in ds_ctx_list:
+            ds = ctx["ds"]
+            for mm in matched_metrics:
+                if mm["source_id"] == ds.id:
+                    resolved = catalog.resolve_table_name(ctx["cache"], mm["table_name"])
+                    if resolved:
+                        _pick_table(ctx, resolved, f"指标「{mm['name']}」底表", cap=MAX_GROUNDED_TABLES + 2)
 
     # (b) 命中实体的绑定表跨源次优先入选
     for ctx in ds_ctx_list:
@@ -467,6 +539,16 @@ async def ground_question(
                     resolved = catalog.resolve_table_name(ctx["cache"], b["table_name"])
                     if resolved:
                         _pick_table(ctx, resolved, f"实体「{me['label']}」绑定表")
+
+    # (b2) 历史已验证编码映射 / 编码规律命中的物理表优先入选（避免重新 db_schema + LIKE 排查）
+    if not deps_restricted and matched_code_hints:
+        for ctx in ds_ctx_list:
+            ds = ctx["ds"]
+            for ch in matched_code_hints:
+                if ch["source_id"] == ds.id:
+                    resolved = catalog.resolve_table_name(ctx["cache"], ch["table_name"])
+                    if resolved:
+                        _pick_table(ctx, resolved, f"历史已验证编码映射（{ch['question_token']}→{ch['resolved_code']}）")
 
     # (c) 各候选源 BM25 检索统一收集并按得分全局排序选表（0 LLM 调用）
     if total_picked < MAX_GROUNDED_TABLES:
@@ -601,16 +683,23 @@ async def ground_question(
                 for d in (mm.get("dimensions") or [])
                 if isinstance(d, Mapping)
             ) or "无"
-            mode_tag = "｜模式：多表参数化 SQL 模板（必须调用 `metric_query` 执行，勿手写跨表拼凑）" if mm.get("calc_mode") == "sql_template" else ""
-            m_lines.append(
-                f"- 指标 `{mm['key']}`｜名称：{mm['name']}"
-                + (f"（单位：{mm['unit']}）" if mm["unit"] else "")
-                + f"｜数据源：`{mm['source_name']}`｜底表：`{mm['table_name']}`{mode_tag}"
-                + (f"｜时间列：`{mm['date_column']}`" if mm["date_column"] else "")
-                + f"\n  口径表达式：`{mm['sql_expression']}`"
-                + (f"｜有效过滤：`{mm['filter_sql']}`" if mm["filter_sql"] else "")
-                + f"｜可分组/过滤维度：{dims_desc}"
-            )
+            if is_restricted:
+                m_lines.append(
+                    f"- 指标 `{mm['key']}`｜显示名称：{mm['name']}"
+                    + (f"（单位：{mm['unit']}）" if mm["unit"] else "")
+                    + f"｜可分组/过滤维度：{dims_desc}"
+                )
+            else:
+                mode_tag = "｜模式：多表参数化 SQL 模板（必须调用 `metric_query` 执行，勿手写跨表拼凑）" if mm.get("calc_mode") == "sql_template" else ""
+                m_lines.append(
+                    f"- 指标 `{mm['key']}`｜名称：{mm['name']}"
+                    + (f"（单位：{mm['unit']}）" if mm["unit"] else "")
+                    + f"｜数据源：`{mm['source_name']}`｜底表：`{mm['table_name']}`{mode_tag}"
+                    + (f"｜时间列：`{mm['date_column']}`" if mm["date_column"] else "")
+                    + f"\n  口径表达式：`{mm['sql_expression']}`"
+                    + (f"｜有效过滤：`{mm['filter_sql']}`" if mm["filter_sql"] else "")
+                    + f"｜可分组/过滤维度：{dims_desc}"
+                )
             if mm["description"]:
                 m_lines.append(f"  口径说明：{mm['description']}")
         ctx_parts.append("\n".join(m_lines))
@@ -624,8 +713,24 @@ async def ground_question(
             e_lines.append(f"- 标准实体 `{me['key']}`（{me['label']}）｜物理列绑定：{bind_desc}")
             for mem in me["matched_members"]:
                 codes_str = "，".join(f"{s}=`{c}`" for s, c in mem["resolved_codes"].items()) or f"标准值=`{mem['value']}`"
-                e_lines.append(f"  · 提问词「{mem['matched_term']}」→ 标准成员「{mem['label']}」→ 各库底层编码：{codes_str}")
+                tag = "（按实体编码规律自动补齐前缀）" if mem.get("pattern_inferred") else ""
+                e_lines.append(f"  · 提问词「{mem['matched_term']}」→ 标准成员「{mem['label']}」{tag}→ 各库底层编码：{codes_str}")
         ctx_parts.append("\n".join(e_lines))
+
+    if matched_code_hints and not is_restricted:
+        c_lines = ["## 二·续、历史已验证编码映射与编码规律（优先直接用于 WHERE 过滤验证，无需重复全库排查）"]
+        for ch in matched_code_hints:
+            conf = ch.get("confidence")
+            if conf == "verified_exact":
+                note = f"历史已验证 {ch.get('use_count', 1)} 次精确命中"
+            elif conf == "verified_pattern":
+                note = f"按历史已验证同类编码规律（示例 `{ch.get('example_code')}`）自动推算"
+            else:
+                note = "数据剖析样例直接命中"
+            c_lines.append(
+                f"- 提问编号 `{ch['question_token']}` → 优先查 `{ch['source_name']}.{ch['table_name']}.{ch['column_name']} = '{ch['resolved_code']}'`（{note}）"
+            )
+        ctx_parts.append("\n".join(c_lines))
 
     if guardrails:
         g_lines = ["## 三、数据目录强制防错护栏（写 SQL 时必须遵守）"]
@@ -645,8 +750,8 @@ async def ground_question(
         ]
         ctx_parts.append("## 五、本轮可用数据源清单\n" + "\n".join(overview))
 
-    # 7. 组装前端可观测摘要（restricted=True 时隐去物理表名、列名与底层编码）
-    if restricted:
+    # 7. 组装前端可观测摘要（restricted 或 deps.restricted() 时隐去物理表名、列名与底层编码）
+    if is_restricted:
         ui_metrics = [
             {
                 "id": m["id"],
@@ -740,10 +845,27 @@ async def ground_question(
         ui_tables = matched_tables
         ui_guardrails = guardrails[:8]
 
+    ui_code_hints = (
+        [{"question_token": ch["question_token"], "confidence": ch["confidence"]} for ch in matched_code_hints[:4]]
+        if is_restricted
+        else [
+            {
+                "source_name": ch["source_name"],
+                "table_name": ch["table_name"],
+                "column_name": ch["column_name"],
+                "question_token": ch["question_token"],
+                "resolved_code": ch["resolved_code"],
+                "confidence": ch["confidence"],
+            }
+            for ch in matched_code_hints[:6]
+        ]
+    )
+
     ui_summary = {
         "elapsed_ms": elapsed_ms,
         "metrics": ui_metrics,
         "entities": ui_entities,
+        "code_hints": ui_code_hints,
         "tables": ui_tables,
         "guardrails": ui_guardrails,
         "narrowed_sources": [{"id": ds.id, "name": ds.name} for ds in narrowed_sources],
@@ -755,6 +877,7 @@ async def ground_question(
         narrowed_sources=narrowed_sources,
         matched_metrics=matched_metrics,
         matched_entities=matched_entities,
+        matched_code_hints=matched_code_hints,
         matched_tables=matched_tables,
         guardrails=guardrails,
         system_context="\n\n".join(ctx_parts),

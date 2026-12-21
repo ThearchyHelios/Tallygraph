@@ -19,7 +19,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Header, HTTPException, Request
+from fastapi import APIRouter, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 
 from app.api.coded import CodedHTTPException
@@ -40,14 +40,55 @@ def _refused(e: InquiryRefused) -> Any:
 
 
 @router.post("/{run_id}/inquiries", response_model=None)
-async def ask_inquiry(run_id: str, request: Request, x_actor: str | None = Header(default=None)) -> Any:
-    """问一个问题。回答要等 agent 查完库（最长约为设置里的时长上限再加半分钟收尾），接口一直等到回答完才返回。"""
+async def ask_inquiry(
+    run_id: str,
+    request: Request,
+    background: bool = Query(default=False, description="后台解耦执行并立即返回 202 任务单"),
+    x_actor: str | None = Header(default=None),
+) -> Any:
+    """问一个问题。传 background=true 时进入后台解耦执行并立即返回 202，断连不丢失回答。"""
     try:
         body = await request.json()
     except (ValueError, UnicodeDecodeError):
         body = None
     try:
-        return await inquiry.ask(run_id, inquiry.parse_ask(body), actor=actor_of(x_actor))
+        parsed = inquiry.parse_ask(body)
+    except InquiryRefused as e:
+        return _refused(e)
+
+    actor = actor_of(x_actor)
+    if background:
+        from app.api import deps
+        from app.core.bg_jobs import PlatformJobContext, platform_jobs
+
+        owner = deps.current_principal().username or actor
+        q_short = (parsed.question or "").strip()[:30]
+
+        async def _run_inquiry(ctx: PlatformJobContext) -> dict[str, Any]:
+            ctx.progress("正在调度只读核查代理查询底表并组织证据回复…", progress_pct=30)
+            try:
+                res = await inquiry.ask(run_id, parsed, actor=actor)
+            except InquiryRefused as exc:
+                raise RuntimeError(exc.message) from exc
+            return {
+                **(res if isinstance(res, dict) else {"result": res}),
+                "_phase": "审批质询只读查数与证据回复已完成",
+            }
+
+        job = platform_jobs.submit(
+            kind="run_inquiry",
+            title=f"审批质询核查 · {q_short or parsed.unit}",
+            worker=_run_inquiry,
+            owner=owner,
+            dedupe_key=f"run_inquiry:{run_id}",
+            href=f"/runs/{run_id}",
+            initial_phase="已提交后台审批质询任务…",
+            meta={"run_id": run_id, "report": parsed.report, "unit": parsed.unit},
+        )
+        return JSONResponse(status_code=202, content=job)
+
+    try:
+        return await inquiry.ask(run_id, parsed, actor=actor)
     except InquiryRefused as e:
         return _refused(e)
 

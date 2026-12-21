@@ -28,6 +28,7 @@
 from __future__ import annotations
 
 import json
+import os
 from http.cookies import SimpleCookie
 from typing import Any
 
@@ -37,8 +38,9 @@ from app.core.config import settings
 #: 开登录时匿名也能访问的接口
 _PUBLIC = frozenset({"/api/health", "/api/auth/me", "/api/auth/login", "/api/auth/logout", "/api/auth/oidc/start",
                      "/api/auth/oidc/callback", "/api/auth/jwks", "/api/auth/bootstrap"})
-#: 只认签名、不走会话的入站钩子（也不查 CSRF：调用方是外部系统，没有浏览器的 Origin）
+#: 只认签名、不走会话的入站钩子与企业 IM 回调（也不查 CSRF：调用方是外部系统，没有浏览器的 Origin）
 _HOOKS = "/api/hooks/"
+_IM_BOTS = "/api/im/"
 #: 分享链接的读接口（04 细案 C2）：不用登录，接口里只认请求头 X-AgentLab-Share，会话有没有都不看。只有 GET：非 GET 照常查 CSRF
 _SHARES = "/api/shares/"
 #: FastAPI 自带的接口说明（main.py 里 FastAPI() 的缺省地址）：开登录时要搭建者
@@ -68,17 +70,31 @@ def _is_docs(path: str) -> bool:
     return any(path == p or path.startswith(p + "/") for p in _DOCS)
 
 
+def _trust_proxy_headers() -> bool:
+    return os.environ.get("AGENTLAB_TRUST_PROXY_HEADERS", "").strip().lower() in ("1", "true", "yes")
+
+
+def _http_scheme(raw_scheme: str | None) -> str:
+    scheme = (raw_scheme or "http").strip().lower()
+    return {"ws": "http", "wss": "https"}.get(scheme, scheme or "http")
+
+
 def _origin_ok(origin: str, headers: dict[str, str], scope: dict[str, Any]) -> bool:
     from app.core.public_url import origin_of, public_base_url
 
     allowed = {o.rstrip("/") for o in settings.cors_origins}
     # 对外访问地址（环境变量或设置里的那一项，core/public_url.py）：反向代理后面请求的 Host 不一定是它
-    if address := public_base_url():
+    address = public_base_url()
+    if address:
         allowed.add(origin_of(address))
-    host = headers.get("x-forwarded-host") or headers.get("host")
-    if host:
-        scheme = headers.get("x-forwarded-proto") or scope.get("scheme") or "http"
-        allowed.add(f"{scheme}://{host}")
+    direct_host = headers.get("host")
+    if direct_host:
+        allowed.add(f"{_http_scheme(scope.get('scheme'))}://{direct_host}")
+    if not address and _trust_proxy_headers():
+        fwd_host = (headers.get("x-forwarded-host") or "").split(",", 1)[0].strip()
+        if fwd_host:
+            fwd_proto = (headers.get("x-forwarded-proto") or "").split(",", 1)[0].strip()
+            allowed.add(f"{_http_scheme(fwd_proto or scope.get('scheme'))}://{fwd_host}")
     return origin.rstrip("/") in allowed
 
 
@@ -139,7 +155,7 @@ class AuthMiddleware:
 
         path = scope.get("path") or ""
         is_api = path.startswith("/api/")
-        if scope["type"] == "http" and is_api and not path.startswith(_HOOKS) \
+        if scope["type"] == "http" and is_api and not path.startswith(_HOOKS) and not path.startswith(_IM_BOTS) \
                 and scope.get("method", "GET").upper() not in _SAFE_METHODS:
             if CSRF_HEADER not in headers:
                 await _reply(send, 403, "请求缺少来源标记，已拒绝。请从 AgentLab 页面操作", "csrf_header")
@@ -149,6 +165,13 @@ class AuthMiddleware:
                 await _reply(send, 403, "请求来自其他站点，已拒绝", "csrf_origin")
                 return
 
+        if scope["type"] == "websocket":
+            ws_origin = headers.get("origin")
+            if ws_origin and not _origin_ok(ws_origin, headers, scope):
+                await receive()
+                await send({"type": "websocket.close", "code": 1008})
+                return
+
         principal = await resolve(headers, mode)
         if scope["type"] == "websocket" and not principal.username:
             # 握手前关闭：服务端回 403，不建立连接。登录了的不在这里一刀切：能不能连哪次运行要看运行（run_scope）
@@ -156,7 +179,7 @@ class AuthMiddleware:
             await send({"type": "websocket.close", "code": 1008})
             return
         if (scope["type"] == "http" and is_api and not principal.username and path not in _PUBLIC
-                and not path.startswith(_HOOKS) and not path.startswith(_SHARES)):
+                and not path.startswith(_HOOKS) and not path.startswith(_IM_BOTS) and not path.startswith(_SHARES)):
             await _reply(send, 401, "请先登录", AUTH_REQUIRED)
             return
         if scope["type"] == "http" and _is_docs(path) and (refused := refusal(principal, "builder")) is not None:
@@ -185,8 +208,8 @@ class AuthMiddleware:
             return
         path = scope.get("path") or ""
         method = str(scope.get("method", "GET")).upper()
-        if not path.startswith("/api/"):
-            # 页面、FastAPI 自带的接口说明都不对密钥开放
+        if not path.startswith("/api/") and not (method == "GET" and path == "/.well-known/agent.json"):
+            # 页面、FastAPI 自带的接口说明都不对密钥开放（A2A 标准发现端点 /.well-known/agent.json 例外）
             await _reply(send, 403, keys.ROUTE_FORBIDDEN_TEXT, keys.KEY_ROUTE_FORBIDDEN)
             return
         client = scope.get("client")
