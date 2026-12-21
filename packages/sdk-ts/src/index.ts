@@ -15,6 +15,7 @@ export type RankingMode = 'weighted' | 'lexicographic'
 export type DecisionStatus = 'RECOMMENDED' | 'NEEDS_INPUT' | 'REFUSED'
 export type AutonomyLevel = 'L1' | 'L2' | 'L3' | 'L4'
 export type FactSourceKind = 'bound' | 'turn' | 'user_entered' | 'model_example'
+export type FactRoleKind = 'historical_fact' | 'effect_assumption' | 'business_param'
 export type DataBasisKind = 'measured' | 'mixed' | 'user_entered' | 'example'
 export type ApprovalStatus = 'not_submitted' | 'pending' | 'approved' | 'rejected'
 export type CausalGrade =
@@ -65,6 +66,7 @@ export interface FactDef {
   label: string
   unit?: string
   dimension?: string
+  role?: FactRoleKind
   binding?: string | null
   default?: number | string | Array<Record<string, unknown>> | null
   required?: boolean
@@ -223,14 +225,49 @@ export interface ContextTableItem {
   label: string
 }
 
+export interface TurnMappedDetail {
+  fact_key: string
+  label: string
+  unit?: string
+  role?: FactRoleKind
+  fact_dimension?: string
+  value: unknown
+  source_label: string
+  candidate_label?: string
+  candidate_dimension?: string
+  dimension_ok?: boolean
+  range_ok?: boolean
+  period_note?: string | null
+}
+
+export interface TurnRejectedMapping {
+  fact_key: string
+  label: string
+  candidate_label: string
+  candidate_value: unknown
+  candidate_dimension?: string
+  fact_dimension?: string
+  dimension_ok?: boolean
+  range_ok?: boolean
+  reason: string
+}
+
 export interface TurnPrefillResult {
   model_id: string
   turn_id: string
   facts: Record<string, unknown>
   fact_sources: Record<string, FactSourceKind>
   missing_keys: string[]
-  mapped_details: Array<{ fact_key: string; label: string; value: unknown; source_label: string }>
-  turn_summary: { turn_id: string; question: string; query_count: number; tables: string[] }
+  mapped_details: TurnMappedDetail[]
+  reference_hints?: Record<string, string>
+  rejected_mappings?: TurnRejectedMapping[]
+  turn_summary: {
+    turn_id: string
+    question: string
+    query_count: number
+    tables: string[]
+    period_note?: string | null
+  }
 }
 
 export interface DecisionTableSample {
@@ -611,6 +648,8 @@ export interface DecisionPreflightCheck {
 
 export interface DecisionEconomicAudit {
   passed: boolean
+  magnitude_anomaly?: boolean
+  anomalous_option_ids?: string[]
   summary?: string
   findings: Array<{
     code?: string

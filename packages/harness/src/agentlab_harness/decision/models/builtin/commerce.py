@@ -27,11 +27,11 @@ def builtin_commerce_models() -> list[DecisionModel]:
             solver_key="promo_pricing",
             execution_engine="deterministic_python_solver",
             facts=[
-                FactDef(key="base_price_cny", label="商品标准单价", unit="元", dimension="unit_value", default=500, required=True, min=1, step=10),
-                FactDef(key="unit_cost_cny", label="单位综合成本", unit="元", dimension="unit_value", default=250, required=True, min=1, step=10),
-                FactDef(key="baseline_volume", label="原价基准销量", unit="件", dimension="count", value_type="integer", default=1200, required=True, min=1, step=50),
-                FactDef(key="available_stock_qty", label="当前可售库存上限", unit="件", dimension="count", value_type="integer", default=1800, required=True, min=1, step=50),
-                FactDef(key="promo_budget_cny", label="促销补贴预算上限", unit="元", dimension="currency", default=100000, required=True, min=0, step=10000),
+                FactDef(key="base_price_cny", label="商品标准单价", unit="元", dimension="unit_value", role="historical_fact", default=500, required=True, min=1, step=10),
+                FactDef(key="unit_cost_cny", label="单位综合成本", unit="元", dimension="unit_value", role="historical_fact", default=250, required=True, min=1, step=10),
+                FactDef(key="baseline_volume", label="原价基准销量", unit="件", dimension="count", role="historical_fact", value_type="integer", default=1200, required=True, min=1, step=50),
+                FactDef(key="available_stock_qty", label="当前可售库存上限", unit="件", dimension="count", role="historical_fact", value_type="integer", default=1800, required=True, min=1, step=50),
+                FactDef(key="promo_budget_cny", label="促销补贴预算上限", unit="元", dimension="currency", role="business_param", default=100000, required=True, min=0, step=10000),
             ],
             ui_metrics=[
                 UiMetricSpec(key="net_contribution_cny", label="预计净贡献利润", unit="元", format="currency_cny", direction="maximize"),
@@ -91,10 +91,10 @@ def builtin_commerce_models() -> list[DecisionModel]:
             compute="formula",
             execution_engine="deterministic_vectorized_ast_solver",
             facts=[
-                FactDef(key="baseline_metric", label="基准周期客流量", unit="人", dimension="count", default=20000.0, required=True, hint="建议绑定真实客流受管口径"),
-                FactDef(key="action_budget_cny", label="全量活动投入预算", unit="元", dimension="currency", default=60000.0, required=True, hint="场地、搭建、推广与人力总预算"),
-                FactDef(key="target_uplift_pct", label="全量方案预期客流提升", unit="%", dimension="rate", default=0.18, required=True, is_percent=True, hint="参考过往同类活动真实增幅"),
-                FactDef(key="unit_economic_value_cny", label="单客综合商业贡献", unit="元/人", dimension="unit_value", default=30.0, required=True, hint="客单消费/商户分成折算的单人贡献"),
+                FactDef(key="baseline_metric", label="基准周期客流量", unit="人", dimension="count", role="historical_fact", default=20000.0, required=True, min=1.0, hint="建议绑定真实客流受管口径（优先取当前周期并对齐活动天数）"),
+                FactDef(key="action_budget_cny", label="全量活动投入预算", unit="元", dimension="currency", role="business_param", default=60000.0, required=True, min=0.0, hint="场地、搭建、推广与人力总预算"),
+                FactDef(key="target_uplift_pct", label="全量方案预期客流提升", unit="%", dimension="rate", role="effect_assumption", default=0.18, required=True, is_percent=True, min=-1.0, max=5.0, step=0.01, hint="行动效果假设（-100% 至 500%，不从历史问数自动填入）"),
+                FactDef(key="unit_economic_value_cny", label="单客综合商业贡献", unit="元/人", dimension="unit_value", role="business_param", default=30.0, required=True, min=0.0, hint="客单消费/商户分成折算的单人贡献"),
             ],
             options=[
                 OptionDef(
@@ -179,8 +179,8 @@ def builtin_commerce_models() -> list[DecisionModel]:
             compute="formula",
             execution_engine="deterministic_vectorized_ast_solver",
             facts=[
-                FactDef(key="base_revenue", label="基准周期续费/订阅营收", unit="元", dimension="currency", default=2000000.0, required=True),
-                FactDef(key="base_cost", label="基准周期交付与服务成本", unit="元", dimension="currency", default=1240000.0, required=True),
+                FactDef(key="base_revenue", label="基准周期续费/订阅营收", unit="元", dimension="currency", role="historical_fact", default=2000000.0, required=True, min=1.0),
+                FactDef(key="base_cost", label="基准周期交付与服务成本", unit="元", dimension="currency", role="historical_fact", default=1240000.0, required=True, min=0.0),
             ],
             options=[
                 OptionDef(
@@ -225,8 +225,8 @@ def builtin_commerce_models() -> list[DecisionModel]:
             ],
             policy={"min_margin_rate": 0.15, "max_investment_cny": 200000.0},
             policy_defs=[
-                PolicyDef(key="min_margin_rate", label="最低净利率红线", unit="%", default=0.15, is_percent=True),
-                PolicyDef(key="max_investment_cny", label="权益与促销投入上限", unit="元", default=200000.0),
+                PolicyDef(key="min_margin_rate", label="最低净利率红线", unit="%", default=0.15, is_percent=True, min=0.0, max=0.9, step=0.01),
+                PolicyDef(key="max_investment_cny", label="权益与促销投入上限", unit="元", default=200000.0, min=0.0),
             ],
             default_assumptions={"demand_shock": 0.0, "cost_shock": 0.0, "risk_shock": 0.0},
             simulation=SimulationSpec(

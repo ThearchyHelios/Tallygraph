@@ -33,6 +33,7 @@ import { PageHeader, Spinner, toast } from '../../components/ui'
 import { DecisionConclusionCard } from '../../decision/components/DecisionConclusionCard'
 import { DecisionExecutionCard } from '../../decision/components/DecisionExecutionCard'
 import { DecisionOutcomeCard } from '../../decision/components/DecisionOutcomeCard'
+import { LegacyAnomalyBanner, detectDecisionMagnitudeAnomalies } from '../../decision/components/LegacyAnomalyBanner'
 import { OptionCompareTable } from '../../decision/components/OptionCompareTable'
 import { ScheduleGanttView } from '../../decision/components/ScheduleGanttView'
 import {
@@ -112,10 +113,13 @@ export function DecisionDetail() {
   const approvalMeta = APPROVAL_STATUS_META[approvalStatus] ?? APPROVAL_STATUS_META.not_submitted
   const ttl = formatTtlCountdown(output.valid_until)
   const isExampleData = output.data_basis === 'example' || (output.example_fact_keys?.length ?? 0) > 0
+  const anomalyReasons = detectDecisionMagnitudeAnomalies(record, output)
+  const hasMagnitudeAnomaly = anomalyReasons.length > 0
   const canSubmitApproval =
     output.status === 'RECOMMENDED' &&
     output.autonomy_level !== 'L1' &&
     !isExampleData &&
+    !hasMagnitudeAnomaly &&
     approvalStatus === 'not_submitted'
   const isOverride = Boolean(
     selectedOption && output.recommended_option_id && selectedOption !== output.recommended_option_id,
@@ -230,6 +234,9 @@ export function DecisionDetail() {
               </span>
             </div>
           </div>
+
+          {/* 历史封存记录量级/单位异常提醒横幅 */}
+          <LegacyAnomalyBanner record={record} output={output} reasons={anomalyReasons} />
 
           {/* 顶部确定性结论卡 */}
           <DecisionConclusionCard output={output} />
@@ -400,7 +407,11 @@ export function DecisionDetail() {
               <span className="text-2xs text-faint">{autoMeta.hint}</span>
             </div>
 
-            {isExampleData ? (
+            {hasMagnitudeAnomaly ? (
+              <div className="rounded-md border bg-bg p-2.5 text-2xs" style={{ color: 'var(--st-failed)' }} data-approval-blocked-anomaly="">
+                本条记录存在输入单位错配或量级异常，禁止提交审批；请点击上方「带正确口径重新评估」生成有效决策单。
+              </div>
+            ) : isExampleData ? (
               <div className="rounded-md border bg-bg p-2.5 text-2xs text-dim" data-approval-blocked-example="">
                 当前决策基于模型示例数据推演，禁止提交审批；请返回评估表单替换为实测数据或手工核对后重新计算。
               </div>

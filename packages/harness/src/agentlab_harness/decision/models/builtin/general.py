@@ -30,12 +30,12 @@ def builtin_general_models() -> list[DecisionModel]:
             compute="formula",
             execution_engine="deterministic_vectorized_ast_solver",
             facts=[
-                FactDef(key="base_revenue", label="基准周期收入/产出", unit="元", dimension="currency", default=2000000.0, required=True, min=1, step=50000, hint="任意受管营收/业务口径或数据表"),
-                FactDef(key="base_cost", label="基准周期成本", unit="元", dimension="currency", default=1350000.0, required=True, min=0, step=50000, hint="财务/业务成本口径"),
-                FactDef(key="investment_cny", label="计划新增投入", unit="元", dimension="currency", default=180000.0, required=False, min=0, step=10000, hint="项目预算/营销/扩编投入"),
-                FactDef(key="expected_uplift_pct", label="目标收入/产出提升率", unit="%", dimension="rate", default=0.16, required=False, is_percent=True, min=-0.5, max=2.0, step=0.01, hint="历史实验或行业基准"),
-                FactDef(key="churn_risk_pct", label="潜在流失/违约损耗率", unit="%", dimension="rate", default=0.03, required=False, is_percent=True, min=0.0, max=0.5, step=0.01, hint="历史留存/违约统计"),
-                FactDef(key="cost_delta_pct", label="配套变动成本增幅", unit="%", dimension="rate", default=0.04, required=False, is_percent=True, min=-0.3, max=1.0, step=0.01, hint="变动成本弹性"),
+                FactDef(key="base_revenue", label="基准周期收入/产出", unit="元", dimension="currency", role="historical_fact", default=2000000.0, required=True, min=1, step=50000, hint="任意受管营收/业务口径或数据表"),
+                FactDef(key="base_cost", label="基准周期成本", unit="元", dimension="currency", role="historical_fact", default=1350000.0, required=True, min=0, step=50000, hint="财务/业务成本口径"),
+                FactDef(key="investment_cny", label="计划新增投入", unit="元", dimension="currency", role="business_param", default=180000.0, required=False, min=0, step=10000, hint="项目预算/营销/扩编投入"),
+                FactDef(key="expected_uplift_pct", label="目标收入/产出提升率", unit="%", dimension="rate", role="effect_assumption", default=0.16, required=False, is_percent=True, min=-0.5, max=2.0, step=0.01, hint="历史实验或行业基准"),
+                FactDef(key="churn_risk_pct", label="潜在流失/违约损耗率", unit="%", dimension="rate", role="effect_assumption", default=0.03, required=False, is_percent=True, min=0.0, max=0.5, step=0.01, hint="历史留存/违约统计"),
+                FactDef(key="cost_delta_pct", label="配套变动成本增幅", unit="%", dimension="rate", role="effect_assumption", default=0.04, required=False, is_percent=True, min=-0.3, max=1.0, step=0.01, hint="变动成本弹性"),
             ],
             options=[],  # 空表示允许请求传入自定义 options_spec，或按默认全量/灰度/基线生成
             formulas={},  # 默认回退 DEFAULT_UNIVERSAL_FORMULAS
@@ -102,13 +102,13 @@ def builtin_general_models() -> list[DecisionModel]:
             solver_key="lp_allocation",
             execution_engine="deterministic_concave_optimizer",
             facts=[
-                FactDef(key="total_budget_cny", label="待分配总预算/资源额", unit="元", dimension="currency", default=1000000.0, required=True, min=1000, step=50000),
-                FactDef(key="bucket_a_name", label="方向 A 名称", unit="", dimension="scalar", value_type="string", default="核心搜索与内容增长", required=False),
-                FactDef(key="bucket_a_roi", label="方向 A 基准 ROI", unit="倍", dimension="scalar", default=3.2, required=False, min=0.1, step=0.1),
-                FactDef(key="bucket_b_name", label="方向 B 名称", unit="", dimension="scalar", value_type="string", default="老客留存与复购运营", required=False),
-                FactDef(key="bucket_b_roi", label="方向 B 基准 ROI", unit="倍", dimension="scalar", default=2.6, required=False, min=0.1, step=0.1),
-                FactDef(key="bucket_c_name", label="方向 C 名称", unit="", dimension="scalar", value_type="string", default="新渠道探索与孵化", required=False),
-                FactDef(key="bucket_c_roi", label="方向 C 基准 ROI", unit="倍", dimension="scalar", default=2.1, required=False, min=0.1, step=0.1),
+                FactDef(key="total_budget_cny", label="待分配总预算/资源额", unit="元", dimension="currency", role="business_param", default=1000000.0, required=True, min=1000, step=50000),
+                FactDef(key="bucket_a_name", label="方向 A 名称", unit="", dimension="scalar", role="business_param", value_type="string", default="核心搜索与内容增长", required=False),
+                FactDef(key="bucket_a_roi", label="方向 A 基准 ROI", unit="倍", dimension="scalar", role="effect_assumption", default=3.2, required=False, min=0.1, max=20.0, step=0.1),
+                FactDef(key="bucket_b_name", label="方向 B 名称", unit="", dimension="scalar", role="business_param", value_type="string", default="老客留存与复购运营", required=False),
+                FactDef(key="bucket_b_roi", label="方向 B 基准 ROI", unit="倍", dimension="scalar", role="effect_assumption", default=2.6, required=False, min=0.1, max=20.0, step=0.1),
+                FactDef(key="bucket_c_name", label="方向 C 名称", unit="", dimension="scalar", role="business_param", value_type="string", default="新渠道探索与孵化", required=False),
+                FactDef(key="bucket_c_roi", label="方向 C 基准 ROI", unit="倍", dimension="scalar", role="effect_assumption", default=2.1, required=False, min=0.1, max=20.0, step=0.1),
             ],
             ui_metrics=[
                 UiMetricSpec(key="net_value_cny", label="预计净回报", unit="元", format="currency_cny", direction="maximize"),
@@ -169,9 +169,9 @@ def builtin_general_models() -> list[DecisionModel]:
             compute="formula",
             execution_engine="deterministic_vectorized_ast_solver",
             facts=[
-                FactDef(key="base_revenue", label="基准周期业务收入", unit="元", dimension="currency", default=2000000.0, required=True),
-                FactDef(key="base_cost", label="基准周期运营成本", unit="元", dimension="currency", default=1300000.0, required=True),
-                FactDef(key="sla_penalty_base", label="峰值 SLA 违约/客诉风险敞口", unit="元", dimension="currency", default=160000.0, required=True),
+                FactDef(key="base_revenue", label="基准周期业务收入", unit="元", dimension="currency", role="historical_fact", default=2000000.0, required=True, min=1.0),
+                FactDef(key="base_cost", label="基准周期运营成本", unit="元", dimension="currency", role="historical_fact", default=1300000.0, required=True, min=0.0),
+                FactDef(key="sla_penalty_base", label="峰值 SLA 违约/客诉风险敞口", unit="元", dimension="currency", role="historical_fact", default=160000.0, required=True, min=0.0),
             ],
             options=[
                 OptionDef(
@@ -216,8 +216,8 @@ def builtin_general_models() -> list[DecisionModel]:
             ],
             policy={"min_margin_rate": 0.12, "max_investment_cny": 320000.0},
             policy_defs=[
-                PolicyDef(key="min_margin_rate", label="最低净利率红线", unit="%", default=0.12, is_percent=True),
-                PolicyDef(key="max_investment_cny", label="扩容固定投入上限", unit="元", default=320000.0),
+                PolicyDef(key="min_margin_rate", label="最低净利率红线", unit="%", default=0.12, is_percent=True, min=0.0, max=0.9, step=0.01),
+                PolicyDef(key="max_investment_cny", label="扩容固定投入上限", unit="元", default=320000.0, min=0.0),
             ],
             default_assumptions={"demand_shock": 0.0, "cost_shock": 0.0, "risk_shock": 0.0},
             simulation=SimulationSpec(

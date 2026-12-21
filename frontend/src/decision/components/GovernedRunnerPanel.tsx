@@ -1,8 +1,15 @@
 /**
  * 路径 B：已选受管决策模型的评估参数表单（供 DecisionsHome 使用）。
  */
-import { AlertTriangle, FlaskConical, Play, Sparkles, X } from 'lucide-react'
-import type { AutonomyLevel, ContextTableItem, DecisionModel, FactSourceKind } from '../../api/decisions'
+import { AlertTriangle, CheckCircle2, FlaskConical, Play, Sparkles, X, XCircle } from 'lucide-react'
+import type {
+  AutonomyLevel,
+  ContextTableItem,
+  DecisionModel,
+  FactSourceKind,
+  TurnMappedDetail,
+  TurnRejectedMapping,
+} from '../../api/decisions'
 import { Spinner } from '../../components/ui'
 import { TableFactInput } from './TableFactInput'
 import { AUTONOMY_META } from './format'
@@ -84,6 +91,12 @@ export function GovernedRunnerPanel({
   activeTurnId = null,
   turnPrefillBusy = false,
   turnMissingKeys = [],
+  turnMappedDetails = [],
+  turnReferenceHints = {},
+  turnRejectedMappings = [],
+  turnPeriodNote = null,
+  turnMappingConfirmed = true,
+  onTurnMappingConfirmChange,
   onPrefillFromTurn,
   policyInputs,
   onPolicyChange,
@@ -105,6 +118,12 @@ export function GovernedRunnerPanel({
   activeTurnId?: string | null
   turnPrefillBusy?: boolean
   turnMissingKeys?: string[]
+  turnMappedDetails?: TurnMappedDetail[]
+  turnReferenceHints?: Record<string, string>
+  turnRejectedMappings?: TurnRejectedMapping[]
+  turnPeriodNote?: string | null
+  turnMappingConfirmed?: boolean
+  onTurnMappingConfirmChange?: (confirmed: boolean) => void
   onPrefillFromTurn?: () => Promise<void>
   policyInputs: Record<string, string>
   onPolicyChange: (key: string, val: string) => void
@@ -124,6 +143,10 @@ export function GovernedRunnerPanel({
   const exampleRequiredCount = (model.facts ?? []).filter(
     (f) => f.required && (factSources[f.key] ?? 'model_example') === 'model_example' && !f.binding,
   ).length
+  const hasMappedMismatch = turnMappedDetails.some(
+    (m) => m.dimension_ok === false || m.range_ok === false,
+  )
+  const needsMappingConfirm = turnMappedDetails.length > 0 && !turnMappingConfirmed
 
   return (
     <section
@@ -191,28 +214,125 @@ export function GovernedRunnerPanel({
 
       {activeTurnId && (
         <div
-          className="flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2 text-2xs"
+          className="space-y-2 rounded-md border px-3 py-2.5 text-2xs"
           style={{
             borderColor: 'color-mix(in srgb, var(--accent) 45%, var(--border))',
             background: 'var(--st-running-soft)',
           }}
           data-turn-prefill-banner=""
         >
-          <div className="text-fg">
-            已关联问数实测轮次（<span className="mono">{activeTurnId.slice(0, 12)}</span>）
-            {turnMissingKeys.length > 0
-              ? `；有 ${turnMissingKeys.length} 项必填数据未在问数中出现，已留空待您补充。`
-              : '，实测指标已自动带入对应输入项。'}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-fg">
+              已关联问数实测轮次（<span className="mono">{activeTurnId.slice(0, 12)}</span>）
+              {turnMissingKeys.length > 0
+                ? `；有 ${turnMissingKeys.length} 项必填数据未在问数中匹配或属于效果假设，已留空待您核对补充。`
+                : '，实测基准指标已带入，请在下方确认映射关系与单位。'}
+            </div>
+            {onPrefillFromTurn && (
+              <button
+                type="button"
+                className="btn btn-xs"
+                disabled={turnPrefillBusy}
+                onClick={() => void onPrefillFromTurn()}
+              >
+                {turnPrefillBusy ? <Spinner size={11} /> : <Sparkles size={11} aria-hidden />} 重新带入问数数据
+              </button>
+            )}
           </div>
-          {onPrefillFromTurn && (
-            <button
-              type="button"
-              className="btn btn-xs"
-              disabled={turnPrefillBusy}
-              onClick={() => void onPrefillFromTurn()}
+
+          {turnPeriodNote && (
+            <div
+              className="flex items-start gap-1.5 rounded border px-2 py-1.5 text-2xs text-fg"
+              style={{
+                borderColor: 'color-mix(in srgb, var(--st-waiting) 55%, var(--border))',
+                background: 'var(--st-waiting-soft)',
+              }}
+              data-turn-period-note=""
             >
-              {turnPrefillBusy ? <Spinner size={11} /> : <Sparkles size={11} aria-hidden />} 重新带入问数数据
-            </button>
+              <AlertTriangle size={12} className="mt-0.5 shrink-0" style={{ color: 'var(--st-waiting)' }} aria-hidden />
+              <span>{turnPeriodNote}</span>
+            </div>
+          )}
+
+          {(turnMappedDetails.length > 0 || turnRejectedMappings.length > 0) && (
+            <div className="rounded border bg-panel p-2 space-y-2" data-turn-mapping-table="">
+              <div className="text-2xs font-semibold text-fg">问数带入映射与量纲核对表</div>
+              <div className="overflow-x-auto">
+                <table className="w-full border-collapse text-left text-2xs">
+                  <thead>
+                    <tr className="border-b text-faint">
+                      <th className="py-1 pr-2 font-medium">问数来源列与实测值</th>
+                      <th className="py-1 pr-2 font-medium">目标输入项（单位）</th>
+                      <th className="py-1 font-medium">量纲与范围校验</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y">
+                    {turnMappedDetails.map((m) => {
+                      const ok = m.dimension_ok !== false && m.range_ok !== false
+                      const valStr =
+                        typeof m.value === 'number'
+                          ? m.unit === '%'
+                            ? `${(m.value * 100).toLocaleString('zh-CN', { maximumFractionDigits: 2 })}%`
+                            : m.value.toLocaleString('zh-CN')
+                          : String(m.value)
+                      return (
+                        <tr
+                          key={m.fact_key}
+                          style={!ok ? { background: 'var(--st-failed-soft)' } : undefined}
+                          data-turn-mapped-row={m.fact_key}
+                        >
+                          <td className="py-1.5 pr-2 text-fg">
+                            <span className="font-medium">{m.source_label}</span>
+                            <span className="mono ml-1.5 text-dim">= {valStr}</span>
+                          </td>
+                          <td className="py-1.5 pr-2 text-fg">
+                            {m.label}
+                            {m.unit ? <span className="ml-1 text-faint">（{m.unit}）</span> : null}
+                          </td>
+                          <td className="py-1.5">
+                            {ok ? (
+                              <span className="inline-flex items-center gap-1" style={{ color: 'var(--st-done)' }}>
+                                <CheckCircle2 size={11} aria-hidden /> 量纲与范围一致
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 font-medium" style={{ color: 'var(--st-failed)' }}>
+                                <XCircle size={11} aria-hidden /> 量纲或范围不匹配
+                              </span>
+                            )}
+                          </td>
+                        </tr>
+                      )
+                    })}
+                    {turnRejectedMappings.map((rej, idx) => (
+                      <tr
+                        key={`${rej.fact_key}-${idx}`}
+                        style={{ background: 'var(--st-failed-soft)' }}
+                        data-turn-rejected-row={rej.fact_key}
+                      >
+                        <td className="py-1.5 pr-2 text-fg">
+                          {rej.candidate_label} <span className="mono text-dim">= {String(rej.candidate_value)}</span>
+                        </td>
+                        <td className="py-1.5 pr-2 text-fg">{rej.label}</td>
+                        <td className="py-1.5 font-medium" style={{ color: 'var(--st-failed)' }}>
+                          已拦截：{rej.reason}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              {turnMappedDetails.length > 0 && onTurnMappingConfirmChange && (
+                <label className="flex items-center gap-2 pt-1 text-2xs font-medium text-fg cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={turnMappingConfirmed}
+                    onChange={(e) => onTurnMappingConfirmChange(e.target.checked)}
+                    data-turn-mapping-confirm=""
+                  />
+                  <span>我已核对以上问数带入映射、周期口径与字段单位，确认无误</span>
+                </label>
+              )}
+            </div>
           )}
         </div>
       )}
@@ -352,7 +472,18 @@ export function GovernedRunnerPanel({
                       )}
                       {isPct && <span className="shrink-0 text-xs font-medium text-dim">%</span>}
                     </div>
-                    {f.binding ? (
+                    {turnReferenceHints[f.key] ? (
+                      <div
+                        className="rounded border px-1.5 py-1 text-2xs text-fg leading-snug"
+                        style={{
+                          borderColor: 'color-mix(in srgb, var(--accent) 35%, var(--border))',
+                          background: 'var(--st-running-soft)',
+                        }}
+                        data-fact-reference-hint={f.key}
+                      >
+                        {turnReferenceHints[f.key]}
+                      </div>
+                    ) : f.binding ? (
                       <div className="mono truncate text-2xs text-[var(--st-done)]">已绑定 {f.binding}</div>
                     ) : f.hint ? (
                       <div className="truncate text-faint" title={f.hint}>
@@ -406,11 +537,18 @@ export function GovernedRunnerPanel({
           <button
             type="submit"
             className="btn btn-primary btn-sm"
-            disabled={evalRunning}
+            disabled={evalRunning || hasMappedMismatch || needsMappingConfirm}
+            title={
+              hasMappedMismatch
+                ? '存在量纲或范围不匹配的带入映射，请修正后再评估'
+                : needsMappingConfirm
+                  ? '请先勾选确认上方的问数带入映射核对表'
+                  : undefined
+            }
             data-runner-submit=""
           >
             {evalRunning ? <Spinner size={12} /> : <Play size={12} aria-hidden />}
-            {evalRunning ? '后台评估中…' : '运行受管评估'}
+            {evalRunning ? '后台评估中…' : needsMappingConfirm ? '请先确认带入映射' : '运行受管评估'}
           </button>
         </div>
       </form>

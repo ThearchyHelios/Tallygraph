@@ -189,9 +189,9 @@ async def test_b3_platform_list_tables_and_sample_table_with_real_sqlite(tmp_pat
     conn.close()
 
     ds_name = "wave_b3_sqlite_jobs"
-    async with SessionLocal() as db:
-        from sqlalchemy import delete
+    from sqlalchemy import delete
 
+    async with SessionLocal() as db:
         await db.execute(delete(DataSource).where(DataSource.name == ds_name))
         db.add(
             DataSource(
@@ -199,17 +199,33 @@ async def test_b3_platform_list_tables_and_sample_table_with_real_sqlite(tmp_pat
                 kind="sqlite",
                 database=str(db_file),
                 readonly=True,
-                schema_cache={"tables": [{"name": "work_orders", "columns": ["job_id", "duration_hours", "due_hours", "family"]}]},
+                schema_cache={
+                    "tables": {
+                        "work_orders": {
+                            "columns": [
+                                {"name": "job_id", "type": "TEXT"},
+                                {"name": "duration_hours", "type": "REAL"},
+                                {"name": "due_hours", "type": "REAL"},
+                                {"name": "family", "type": "TEXT"},
+                            ]
+                        }
+                    }
+                },
             )
         )
         await db.commit()
 
-    tables = await PlatformCatalogPort().list_tables()
-    assert any(t["datasource"] == ds_name and t["table"] == "work_orders" for t in tables)
+    try:
+        tables = await PlatformCatalogPort().list_tables()
+        assert any(t["datasource"] == ds_name and t["table"] == "work_orders" for t in tables)
 
-    sample = await PlatformFactSource().sample_table(ds_name, "work_orders", limit=10)
-    assert sample is not None
-    assert sample.sampled_rows == 2
-    assert len(sample.rows) == 2
-    assert sample.rows[0]["job_id"] == "WO-1"
+        sample = await PlatformFactSource().sample_table(ds_name, "work_orders", limit=10)
+        assert sample is not None
+        assert sample.sampled_rows == 2
+        assert len(sample.rows) == 2
+        assert sample.rows[0]["job_id"] == "WO-1"
+    finally:
+        async with SessionLocal() as db:
+            await db.execute(delete(DataSource).where(DataSource.name == ds_name))
+            await db.commit()
 

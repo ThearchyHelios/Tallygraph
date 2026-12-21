@@ -218,6 +218,7 @@ def model_to_method_spec(model: DecisionModel) -> DecisionMethodSpec:
             "type": f.value_type,
             "unit": f.unit,
             "dimension": f.resolved_dimension(),
+            "role": f.role,
             "required": f.required,
             "default": f.default,
             "binding": f.binding,

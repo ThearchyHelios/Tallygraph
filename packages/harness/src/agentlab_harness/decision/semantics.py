@@ -478,6 +478,28 @@ def _find_metric_by_candidates(metrics: Mapping[str, float], candidates: tuple[s
 _SPEND_KEYS = ("action_spend_cny", "cash_outflow_cny", "investment_cny", "fixed_expand_cost", "campaign_cost_cny", "promo_cost_cny")
 _NET_VALUE_KEYS = ("estimated_net_value_cny", "net_value_cny", "net_profit_cny", "expected_profit_after_churn_cny", "net_contribution_cny")
 _PRIMARY_VOL_KEYS = ("projected_metric", "incremental_metric", "projected_footfall", "projected_volume")
+_NON_AMPLIFICATION_METRIC_TOKENS = (
+    "tardiness",
+    "delay",
+    "wait",
+    "loss",
+    "penalty",
+    "cost",
+    "spend",
+    "outflow",
+    "budget",
+    "investment",
+    "recovered",
+    "recovery",
+    "salvage",
+    "scrap",
+    "shortfall",
+    "backlog",
+    "violation",
+    "writeoff",
+    "churn",
+    "breach",
+)
 
 
 def run_economic_sanity_audit(
@@ -486,7 +508,7 @@ def run_economic_sanity_audit(
     facts: Mapping[str, Any],
     policy: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """经济学支配性与隐含影子价格审计门禁。"""
+    """经济学支配性、隐含影子价格与量级异常审计门禁。"""
     allow_subsidy = bool(policy.get("allow_negative_roi_subsidy", False))
     baseline = next((o for o in options if getattr(o, "is_baseline", False)), None)
     base_metrics = dict(getattr(baseline, "projected_metrics", {}) or {}) if baseline is not None else {}
@@ -507,6 +529,7 @@ def run_economic_sanity_audit(
 
     findings: list[dict[str, Any]] = []
     dominated_option_ids: list[str] = []
+    anomalous_option_ids: list[str] = []
 
     for opt in options:
         if getattr(opt, "is_baseline", False):
@@ -516,8 +539,83 @@ def run_economic_sanity_audit(
         spend_k, spend_v = _find_metric_by_candidates(pm, _SPEND_KEYS)
         net_k, net_v = _find_metric_by_candidates(pm, _NET_VALUE_KEYS)
 
+        # Layer 3A：量级异常检查 — 任一正向基线核心业务量/收入指标放大超过 10 倍，或比率型指标绝对值超过 1000%
+        for mk, raw_mv in pm.items():
+            if not isinstance(raw_mv, (int, float)) or isinstance(raw_mv, bool):
+                continue
+            mv = float(raw_mv)
+            if not math.isfinite(mv):
+                continue
+            mk_low = str(mk).lower()
+            mk_dim = infer_dimension(key=mk)
+            if mk_dim == "rate" and not any(t in mk_low for t in ("roi", "ratio", "mult")) and abs(mv) > 10.0:
+                findings.append(
+                    {
+                        "option_id": oid,
+                        "metric_key": mk,
+                        "code": "extreme_rate_magnitude",
+                        "severity": "error",
+                        "projected_value": round(mv, 4),
+                        "message": (
+                            f"疑似输入单位错配：方案 {oid} 的比率指标「{mk}」计算结果达 {mv * 100:,.1f}%"
+                            "（绝对值超过 1,000% 理智上限）"
+                        ),
+                    }
+                )
+                if oid not in anomalous_option_ids:
+                    anomalous_option_ids.append(oid)
+            if (
+                mk in base_metrics
+                and mk_dim in ("count", "currency")
+                and not any(tok in mk_low for tok in _NON_AMPLIFICATION_METRIC_TOKENS)
+            ):
+                raw_bv = base_metrics.get(mk)
+                if isinstance(raw_bv, (int, float)) and not isinstance(raw_bv, bool):
+                    bv = float(raw_bv)
+                    if math.isfinite(bv) and bv > 1e-6 and mv > bv * 10.0:
+                        amp = mv / bv
+                        findings.append(
+                            {
+                                "option_id": oid,
+                                "metric_key": mk,
+                                "code": "extreme_baseline_amplification",
+                                "severity": "error",
+                                "baseline_value": round(bv, 4),
+                                "projected_value": round(mv, 4),
+                                "amplification_ratio": round(amp, 2),
+                                "message": (
+                                    f"疑似输入单位错配：方案 {oid} 的「{mk}」达 {mv:,.2f}，"
+                                    f"为维持现状基线（{bv:,.2f}）的 {amp:,.1f} 倍，超过 10 倍理智上限"
+                                ),
+                            }
+                        )
+                        if oid not in anomalous_option_ids:
+                            anomalous_option_ids.append(oid)
+
+        # Layer 3B：极端 ROI 异常检查 — 增量净收益 / 投入预算 > 100 倍（>10,000% ROI）
         if spend_k and spend_v is not None and spend_v > 0 and net_k and net_v is not None:
             base_net = float(base_metrics.get(net_k, 0.0))
+            inc_net = net_v - base_net
+            implied_roi = inc_net / spend_v
+            if implied_roi > 100.0:
+                findings.append(
+                    {
+                        "option_id": oid,
+                        "metric_key": net_k,
+                        "code": "extreme_roi_anomaly",
+                        "severity": "error",
+                        "spend_cny": round(spend_v, 2),
+                        "incremental_net_value_cny": round(inc_net, 2),
+                        "implied_roi": round(implied_roi, 2),
+                        "message": (
+                            f"疑似输入单位错配：方案 {oid} 投入 ¥{spend_v:,.0f} 产生增量净收益 ¥{inc_net:,.0f}"
+                            f"（隐含 ROI 达 {implied_roi:,.1f} 倍，超过 100 倍理智上限）"
+                        ),
+                    }
+                )
+                if oid not in anomalous_option_ids:
+                    anomalous_option_ids.append(oid)
+
             if net_v < base_net - 1e-6:
                 loss_delta = base_net - net_v
                 msg = (
@@ -566,20 +664,29 @@ def run_economic_sanity_audit(
                         if not allow_subsidy and oid not in dominated_option_ids:
                             dominated_option_ids.append(oid)
 
+    magnitude_anomaly = len(anomalous_option_ids) > 0
+    if magnitude_anomaly:
+        summary = (
+            f"疑似输入单位错配或量级异常：方案 {'、'.join(anomalous_option_ids)} 触发 10 倍基线放大或 100 倍 ROI 红线，"
+            "已拦截推荐并要求核对输入单位。"
+        )
+    elif dominated_option_ids:
+        summary = (
+            f"经济学理智门禁拦截 {len(dominated_option_ids)} 个负回报或单位成本畸高方案（{'、'.join(dominated_option_ids)}），已防止亏本方案击败维持现状。"
+        )
+    elif findings and allow_subsidy:
+        summary = "已按战略补贴模式放行负净回报试算方案，请重点核对投入上限与预期效果。"
+    else:
+        summary = "全部候选方案通过经济学支配性、隐含成本与量级理智检验。"
+
     return {
-        "passed": len(dominated_option_ids) == 0,
+        "passed": len(dominated_option_ids) == 0 and not magnitude_anomaly,
+        "magnitude_anomaly": magnitude_anomaly,
+        "anomalous_option_ids": anomalous_option_ids,
         "allow_negative_roi_subsidy": allow_subsidy,
         "dominated_option_ids": dominated_option_ids,
         "findings": findings,
-        "summary": (
-            f"经济学理智门禁拦截 {len(dominated_option_ids)} 个负回报或单位成本畸高方案（{'、'.join(dominated_option_ids)}），已防止亏本方案击败维持现状。"
-            if dominated_option_ids
-            else (
-                "已按战略补贴模式放行负净回报试算方案，请重点核对投入上限与预期效果。"
-                if findings and allow_subsidy
-                else "全部候选方案通过经济学支配性与隐含成本理智检验。"
-            )
-        ),
+        "summary": summary,
     }
 
 
