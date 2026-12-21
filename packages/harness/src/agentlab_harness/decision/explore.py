@@ -83,7 +83,8 @@ _WORKSHEET_SYSTEM_PROMPT = (
     "7. **AST 语法安全**：`formulas` 只用扁平变量名（实测参数、假设参数、方案 levers 或前序公式键），仅用 `+ - * /` 和 `min max abs round clip`，严禁点号属性访问。\n"
     "8. **行动目标标题**：`action_title` 为简洁明确的中文行动推演标题（10~36 字）；若原 `problem` 是纯查数问句，结合实测指标改写为可推演的行动目标。\n"
     "9. 若公式把某个总量拆分为多个部分，可在 `part_of` 中声明守恒关系（如 `{\"total_qty\": [\"inhouse_qty\", \"outsource_qty\"]}`）。\n"
-    "10. 只输出单个合法 JSON 对象，不附带额外解释。"
+    "10. **对齐上游异动归因证据**：若上下文含 `ask_data_turn.attribution_findings`，优先围绕已确认的 L1 主导因子与 L3 富集事件设计行动方案；若归因判定为 `normal_fluctuation`（常规波动早停），切勿编造紧急抢修或无据大额投入方案，应突出基线观察或低成本常规优化并在方案 `cons` 中标明未检出统计异常。\n"
+    "11. 只输出单个合法 JSON 对象，不附带额外解释。"
 )
 
 _ACTION_GOAL_TOKENS = (
@@ -1440,6 +1441,36 @@ async def create_worksheet(
 
     measured_params, notes = await _collect_measured_parameters(clean_problem, turn=eff_turn, ports=eff_ports)
 
+    attr_summaries = list(eff_turn.attribution_summaries or []) if eff_turn is not None else []
+    for att in attr_summaries[:2]:
+        m_lbl = str(att.get("metric_name") or att.get("metric_key") or "目标指标")
+        sc_lbl = str(att.get("scope_label") or "").strip()
+        scope_part = f"（范围：{sc_lbl}）" if sc_lbl else ""
+        verd = str(att.get("verdict") or "")
+        if verd == "normal_fluctuation":
+            notes.append(
+                f"上游异动归因提示：指标「{m_lbl}」{scope_part}当前判定处于历史稳健正常波动区间（已早停），"
+                "建议谨慎评估是否需要投入新增预算，或先回到问数页执行强制下钻确认根因。"
+            )
+        elif att.get("l1_factors") or att.get("enriched_events"):
+            dom_f = [
+                f"{f.get('metric_name') or f.get('metric_key')}({round(float(f.get('share') or 0) * 100)}%)"
+                for f in (att.get("l1_factors") or [])
+                if not f.get("pruned")
+            ][:3]
+            ev_s = [str(e.get("event_type") or "") for e in (att.get("enriched_events") or []) if e.get("event_type")][:3]
+            clue_bits = []
+            if dom_f:
+                clue_bits.append("主导因子：" + "、".join(dom_f))
+            if ev_s:
+                clue_bits.append("富集异常事件：" + "、".join(ev_s))
+            if clue_bits:
+                notes.append(f"已带入上游归因线索「{m_lbl}」{scope_part}：{'；'.join(clue_bits)}。")
+        for dq in (att.get("data_quality_warnings") or [])[:2]:
+            dq_msg = str(dq.get("message") or "").strip()
+            if dq_msg:
+                notes.append(f"上游归因口径/数据质量警示：{dq_msg}")
+
     turn_summary = (
         {
             "turn_id": eff_turn.turn_id,
@@ -1447,6 +1478,7 @@ async def create_worksheet(
             "root_question": eff_root_question or eff_turn.question,
             "query_count": eff_turn.query_count,
             "tables": eff_turn.tables[:6],
+            **({"attribution": attr_summaries[:2]} if attr_summaries else {}),
         }
         if eff_turn is not None
         else None
@@ -1479,6 +1511,7 @@ async def create_worksheet(
                 "tables": eff_turn.tables[:6],
                 "numeric_highlights": eff_turn.numeric_highlights[:6],
                 "query_samples": _compact_turn_samples(eff_turn),
+                **({"attribution_findings": attr_summaries[:2]} if attr_summaries else {}),
             }
         user_prompt = (
             "请为以下业务问题生成假设推演工作表 JSON（字段："

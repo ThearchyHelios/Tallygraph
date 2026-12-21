@@ -87,22 +87,26 @@ function mapPlatformJob(j: PlatformJob): BackgroundTaskItem {
   const wsObj = resObj && resObj.worksheet && typeof resObj.worksheet === 'object'
     ? (resObj.worksheet as Record<string, unknown>)
     : null
-  const metaWsId =
-    j.meta && typeof j.meta === 'object' && typeof (j.meta as Record<string, unknown>).worksheet_id === 'string'
-      ? String((j.meta as Record<string, unknown>).worksheet_id)
-      : null
+  const metaObj = j.meta && typeof j.meta === 'object' ? (j.meta as Record<string, unknown>) : null
+  const metaWsId = metaObj && typeof metaObj.worksheet_id === 'string' ? String(metaObj.worksheet_id) : null
+  const metaConvId = metaObj && typeof metaObj.conversation_id === 'string' ? String(metaObj.conversation_id) : null
+  const metaTurnId = metaObj && typeof metaObj.turn_id === 'string' ? String(metaObj.turn_id) : null
   const worksheetId = (wsObj && typeof wsObj.worksheet_id === 'string' ? String(wsObj.worksheet_id) : null) || metaWsId
   const defaultTitle =
     kindStr === 'decision_worksheet_build'
       ? '假设推演工作表建模'
-      : isDecision
-        ? '受管决策评估'
-        : '后台任务'
+      : kindStr === 'turn_attribute'
+        ? '问数据四步异动归因'
+        : isDecision
+          ? '受管决策评估'
+          : '后台任务'
   const resolvedHref = decisionId
     ? `/decisions/${encodeURIComponent(decisionId)}`
     : worksheetId
       ? `/decisions/worksheets/${encodeURIComponent(worksheetId)}`
-      : j.href || (isDecision ? '/decisions' : '/')
+      : kindStr === 'turn_attribute' && metaConvId && metaTurnId
+        ? `/chat/${encodeURIComponent(metaConvId)}?turn=${encodeURIComponent(metaTurnId)}&focus=attribution`
+        : j.href || (isDecision ? '/decisions' : '/')
   return {
     id: j.job_id,
     category: isDecision ? 'decision' : 'platform',

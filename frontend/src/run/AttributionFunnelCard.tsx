@@ -30,18 +30,11 @@ import { useAtLeast } from '../store/auth'
 import { useBackgroundTasks } from '../store/backgroundTasks'
 import { useCatalog, useOnReconnect } from '../store/catalog'
 import { Markdown } from './Markdown'
+import { AttributionFunnelCard, formatVerdictLabel } from './AttributionFunnelCardView'
+
+export { AttributionFunnelCard }
 
 const ATTRIBUTION_WORDS = ['为什么', '原因', '归因', '异动', '暴跌', '突增', '下跌', '下滑', '激增', '怎么回事', '根因', '下钻']
-
-const VERDICT_LABELS: Record<string, string> = {
-  normal_fluctuation: '波动处于历史稳健正常区间',
-  partial_target_halted: '目标期未完结（已早停避免误判）',
-  insufficient_history: '历史基线期次不足',
-  attributed: '已完成多跳归因与对照组富集核验',
-  anomalous_drill: '偏离历史稳健基线，进入下钻归因',
-  localized_without_events: '已定位偏离对象队列（未检出独占异常事件）',
-  no_anomalous_entities: '未检出显著偏离个体对象',
-}
 
 type ActionKey = 'attribute' | 'preview' | 'blind_recompute' | 'adversary' | 'solidify'
 
@@ -49,11 +42,8 @@ interface RunningTaskState {
   jobId?: string
   progressPct?: number | null
   message?: string
-}
-
-function formatVerdictLabel(raw: unknown): string {
-  const s = String(raw ?? '').trim()
-  return VERDICT_LABELS[s] ?? (s || '已核查')
+  metricLabel?: string
+  scopeLabel?: string
 }
 
 function isExplicitAttributionQuestion(q?: string): boolean {
@@ -145,181 +135,20 @@ function EmbeddedDecisionCard({ decision }: { decision: TurnEmbeddedDecision }) 
   )
 }
 
-export function AttributionFunnelCard({
-  tree,
-  pendingTopology,
-  readOnly = false,
-  canOpenDecision = true,
-  previewBusy = false,
-  turnId,
-  onPreviewProposed,
-}: {
-  tree: TurnAttributionTreeItem
-  pendingTopology?: TurnPendingTopology | null
-  readOnly?: boolean
-  canOpenDecision?: boolean
-  previewBusy?: boolean
-  turnId?: string | null
-  onPreviewProposed?: () => void
-}) {
-  const l0 = (tree.stages?.l0_gate ?? {}) as Record<string, unknown>
-  const l1 = (tree.stages?.l1_factors ?? {}) as Record<string, unknown>
-  const l2 = (tree.stages?.l2_entities ?? {}) as Record<string, unknown>
-  const l3 = (tree.stages?.l3_topology_events ?? {}) as Record<string, unknown>
-  const factors = Array.isArray(l1.factors) ? (l1.factors as Record<string, unknown>[]) : []
-  const anomCohort = Array.isArray(l2.anomalous_cohort) ? (l2.anomalous_cohort as string[]) : []
-  const hops = Array.isArray(l3.hops_traversed) ? (l3.hops_traversed as Record<string, unknown>[]) : []
-  const enriched = Array.isArray(l3.enriched_events) ? (l3.enriched_events as Record<string, unknown>[]) : []
-  const pruned = Array.isArray(l3.pruned_background_events) ? (l3.pruned_background_events as Record<string, unknown>[]) : []
-  const pendingTotal = pendingTopology?.total ?? 0
-  const pendingEnts = pendingTopology?.entity_candidates ?? 0
-  const pendingLinks = pendingTopology?.metric_links ?? 0
-  const decisionUrl = `/decisions/new?${turnId ? `turn=${encodeURIComponent(turnId)}&` : ''}q=${encodeURIComponent(`针对指标「${tree.metric_name || tree.metric_key}」异动（${formatVerdictLabel(l0.verdict_code ?? tree.verdict)}）制定应对决策`)}`
-
-  return (
-    <div className="w-full basis-full space-y-2.5 rounded-md border bg-elev p-3 text-xs" data-attribution-funnel-card={tree.alias}>
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5 font-semibold text-fg">
-          <Network size={14} className="text-[var(--accent)]" aria-hidden />
-          <span>多级漏斗异动归因证据卡片（{tree.metric_name || tree.metric_key}）</span>
-        </div>
-        <div className="flex flex-wrap items-center gap-1.5 text-2xs">
-          {tree.used_unconfirmed_topology && (
-            <span className="rounded border border-[var(--warn)]/40 px-1.5 py-0.5 text-[var(--warn)]">
-              含未确认候选拓扑（临时试探）
-            </span>
-          )}
-          {tree.attribution_run_id && (
-            <Link
-              to={`/runs/${tree.attribution_run_id}`}
-              className="inline-flex items-center gap-1 rounded border bg-panel px-1.5 py-0.5 text-dim hover:bg-hover hover:text-fg"
-              title="前往记录页核验 SHA-256 证据清单并导出离线可验真报告"
-            >
-              查看证据记录 <ExternalLink size={10} aria-hidden />
-            </Link>
-          )}
-          {canOpenDecision && (
-            <Link
-              to={decisionUrl}
-              className="inline-flex items-center gap-1 rounded border border-[var(--accent)]/40 bg-accent-soft/20 px-1.5 py-0.5 font-medium text-[var(--accent)] hover:bg-accent-soft/40"
-              title="带着本轮异动归因数据与背景进入企业决策工作台，对比可行行动方案"
-              data-attribution-to-decision=""
-            >
-              <Scale size={10} aria-hidden /> 进入企业决策推演
-            </Link>
-          )}
-        </div>
-      </div>
-
-      <div className="grid gap-2 sm:grid-cols-2">
-        <div className="rounded border bg-panel p-2 text-2xs">
-          <div className="font-semibold text-fg">1. 稳健基线门禁</div>
-          <div className="mt-1 text-dim">
-            基期 {String(l0.base_period ?? '')}（{String(l0.base_value ?? '')}） → 目标期 {String(l0.target_period ?? '')}（{String(l0.target_value ?? '')}）
-            · 判定：{formatVerdictLabel(l0.verdict_code ?? tree.verdict)}
-          </div>
-        </div>
-
-        <div className="rounded border bg-panel p-2 text-2xs">
-          <div className="font-semibold text-fg">2. 构成因子拆解</div>
-          <div className="mt-1 text-dim">
-            {Boolean(l1.performed) && factors.length > 0
-              ? factors
-                .map((f) => `${String(f.metric_name || f.metric_key)}（${Math.round(Number(f.share ?? 0) * 100)}%${f.pruned ? '，已剪除' : ''}）`)
-                .join(' · ')
-              : `锁定叶指标 ${String(l1.focal_metric_name || tree.metric_name)}`}
-          </div>
-        </div>
-
-        <div className="rounded border bg-panel p-2 text-2xs">
-          <div className="font-semibold text-fg">3. 偏离对象队列定位</div>
-          <div className="mt-1 text-dim">
-            {Boolean(l2.performed)
-              ? `偏离组 ${anomCohort.length} 个（${anomCohort.slice(0, 5).join('、')}） · 正常对照组 ${String(l2.control_count ?? 0)} 个`
-              : '已在门禁阶段早停'}
-          </div>
-        </div>
-
-        <div className="rounded border bg-panel p-2 text-2xs">
-          <div className="font-semibold text-fg">4. 跨源拓扑穿透与事件富集</div>
-          <div className="mt-1 text-dim">
-            穿透 {hops.length} 跳 · 富集异常事件 {enriched.length} 类 · 已排除背景噪声 {pruned.length} 类
-          </div>
-        </div>
-      </div>
-
-      {enriched.length > 0 && (
-        <div className="space-y-1 rounded border bg-panel p-2 text-2xs">
-          <div className="font-semibold text-[var(--ok)]">通过正常对照组检验的显著富集事件</div>
-          {enriched.map((ev, idx) => (
-            <div key={idx} className="text-dim">
-              · 【第 {String(ev.hop ?? 0)} 跳 · {String(ev.datasource)}.{String(ev.table_name)}】
-              <strong className="ml-1 text-fg">{String(ev.event_type)}</strong>
-              （偏离组 {String(ev.anom_hit_entities)}/{String(ev.anom_cohort_size)}，对照组 {String(ev.ctrl_hit_entities)}/{String(ev.ctrl_cohort_size)}，富集 {String(ev.lift)} 倍）
-            </div>
-          ))}
-        </div>
-      )}
-
-      {pruned.length > 0 && (
-        <details className="rounded border bg-panel text-2xs">
-          <summary className="cursor-pointer px-2 py-1.5 font-medium text-dim">
-            查看已被正常对照组排除的全局背景噪声事件（{pruned.length} 类）
-          </summary>
-          <div className="space-y-1 border-t px-2 py-1.5 text-faint">
-            {pruned.map((pev, idx) => (
-              <div key={idx}>
-                · <span className="mono text-dim">{String(pev.event_type)}</span>：{String(pev.reason ?? '')}
-              </div>
-            ))}
-          </div>
-        </details>
-      )}
-
-      {!readOnly && pendingTotal > 0 && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-[var(--warn)]/40 bg-panel px-2.5 py-2 text-2xs"
-             data-attribution-pending-topology="">
-          <div className="text-dim">
-            检测到 {pendingTotal} 项候选拓扑尚未人工确认（默认正式归因仅穿透已确认关系）：
-            {pendingEnts > 0 && (
-              <Link to="/data/ontology" className="ml-1.5 font-medium text-[var(--accent)] hover:underline">
-                去「数据 · 业务本体」审阅（{pendingEnts} 项）
-              </Link>
-            )}
-            {pendingLinks > 0 && (
-              <Link to="/ledger/calibers" className="ml-1.5 font-medium text-[var(--accent)] hover:underline">
-                去「口径」审阅因子关系（{pendingLinks} 条）
-              </Link>
-            )}
-          </div>
-          {!tree.used_unconfirmed_topology && onPreviewProposed && (
-            <button
-              type="button"
-              className="btn btn-xs"
-              disabled={previewBusy}
-              onClick={onPreviewProposed}
-              title="不修改全局本体状态，仅在本轮带未确认候选标记临时预览候选拓扑穿透线索"
-              data-attribution-preview-proposed=""
-            >
-              {previewBusy ? <Spinner size={11} /> : <Search size={11} aria-hidden />} 仅本轮带未确认标记临时试探
-            </button>
-          )}
-        </div>
-      )}
-    </div>
-  )
-}
-
 export function ChatTurnAttributionBar({
   turnId,
   question,
   done,
   readOnly = false,
+  focusAttribution = false,
+  onFocusedAttribution,
 }: {
   turnId: string | null | undefined
   question?: string
   done: boolean
   readOnly?: boolean
+  focusAttribution?: boolean
+  onFocusedAttribution?: () => void
 }) {
   const navigate = useNavigate()
   const builder = useAtLeast('builder')
@@ -330,10 +159,15 @@ export function ChatTurnAttributionBar({
   const [expandedAudit, setExpandedAudit] = useState<string | null>(null)
   const [menuOpen, setMenuOpen] = useState(false)
   const [selectedMetricKey, setSelectedMetricKey] = useState<string>('')
+  const [useTurnScope, setUseTurnScope] = useState<boolean>(true)
   const [attachChecked, setAttachChecked] = useState(false)
+  const [highlightedKey, setHighlightedKey] = useState<string | null>(null)
   const autoTriggeredRef = useRef<string | null>(null)
   const abortMapRef = useRef<Partial<Record<ActionKey, AbortController>>>({})
   const menuRef = useRef<HTMLDivElement | null>(null)
+  const attrResultRef = useRef<HTMLDivElement | null>(null)
+  const progressRef = useRef<HTMLDivElement | null>(null)
+  const highlightTimerRef = useRef<number | null>(null)
 
   const setTaskRunning = useCallback((key: ActionKey, state: RunningTaskState | null) => {
     setRunningMap((prev) => {
@@ -347,10 +181,31 @@ export function ChatTurnAttributionBar({
     })
   }, [])
 
+  const revealAttributionCard = useCallback((cardKey: string | null) => {
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current)
+    }
+    setHighlightedKey(cardKey)
+    requestAnimationFrame(() => {
+      attrResultRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+    })
+    if (cardKey) {
+      highlightTimerRef.current = window.setTimeout(() => {
+        setHighlightedKey((cur) => (cur === cardKey ? null : cur))
+        highlightTimerRef.current = null
+      }, 3500)
+    }
+  }, [])
+
   useEffect(() => {
     setAttachChecked(false)
     setMenuOpen(false)
+    setUseTurnScope(true)
     return () => {
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current)
+        highlightTimerRef.current = null
+      }
       for (const ac of Object.values(abortMapRef.current)) {
         ac?.abort()
       }
@@ -375,8 +230,20 @@ export function ChatTurnAttributionBar({
     }
   }, [menuOpen])
 
-  const loadContext = useCallback(() => {
-    if (!done || !turnId) return () => {}
+  const loadContext = useCallback(async () => {
+    if (!done || !turnId) return null
+    try {
+      const res = await api.chatTurns.attributionContext(turnId)
+      setCtx(res)
+      setSelectedMetricKey((prev) => prev || res.candidate_metric?.key || res.available_metrics?.[0]?.key || '')
+      return res
+    } catch {
+      return null
+    }
+  }, [done, turnId])
+
+  useEffect(() => {
+    if (!done || !turnId) return
     let alive = true
     api.chatTurns.attributionContext(turnId).then(
       (res) => {
@@ -391,36 +258,99 @@ export function ChatTurnAttributionBar({
     }
   }, [done, turnId])
 
-  useEffect(() => loadContext(), [loadContext])
-  useOnReconnect(() => { if (done && turnId && !ctx) loadContext() })
+  useOnReconnect(() => {
+    if (done && turnId && !ctx) void loadContext()
+  })
 
-  useAttachPlatformJob<{
-    attribution_tree?: TurnAttributionTreeItem
-    pending_topology?: TurnPendingTopology
-  }>({
-    enabled: Boolean(done && turnId && !readOnly),
-    dedupeKey: turnId ? `turn_attribute:${turnId}` : null,
-    onAttach: (job) => setTaskRunning('attribute', { jobId: job.job_id, progressPct: job.progress_pct, message: job.phase }),
-    onChecked: () => setAttachChecked(true),
-    onSucceeded: (res) => {
-      if (res?.attribution_tree) {
+  // 从后台任务中心或跨页通知带 ?turn=...&focus=attribution 跳回时，自动拉新、滚动定位并高亮归因结果
+  useEffect(() => {
+    if (!focusAttribution || !done || !turnId) return
+    let cancelled = false
+    void (async () => {
+      const fresh = await loadContext()
+      if (cancelled) return
+      const latest = fresh?.attribution_trees?.[fresh.attribution_trees.length - 1]
+      const key = latest ? `${latest.alias}:${latest.used_unconfirmed_topology ? 'exp' : 'gov'}` : '__focus__'
+      revealAttributionCard(key)
+      onFocusedAttribution?.()
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [focusAttribution, done, turnId, loadContext, revealAttributionCard, onFocusedAttribution])
+
+  const applyAttributionSuccess = useCallback(
+    async (
+      res: {
+        attribution_tree?: TurnAttributionTreeItem
+        attribution_run_id?: string
+        pending_topology?: TurnPendingTopology
+      } | undefined,
+      opts: { allowProposed?: boolean; forceDrill?: boolean } = {},
+    ) => {
+      let finalTree = res?.attribution_tree
+      if (finalTree) {
         let updated = false
         setCtx((prev) => {
           if (!prev) return prev
           updated = true
           const rest = prev.attribution_trees.filter(
-            (t) => !(t.metric_key === res.attribution_tree!.metric_key && t.used_unconfirmed_topology === res.attribution_tree!.used_unconfirmed_topology),
+            (t) => !(t.metric_key === finalTree!.metric_key && t.used_unconfirmed_topology === finalTree!.used_unconfirmed_topology),
           )
           return {
             ...prev,
-            attribution_trees: [...rest, res.attribution_tree!],
-            ...(res.pending_topology ? { pending_topology: res.pending_topology } : {}),
+            attribution_trees: [...rest, finalTree!],
+            ...(res?.pending_topology ? { pending_topology: res.pending_topology } : {}),
           }
         })
-        if (!updated) loadContext()
+        if (!updated) {
+          const fresh = await loadContext()
+          finalTree = fresh?.attribution_trees?.[fresh.attribution_trees.length - 1] ?? finalTree
+        }
       } else {
-        loadContext()
+        const fresh = await loadContext()
+        finalTree = fresh?.attribution_trees?.[fresh.attribution_trees.length - 1]
       }
+
+      if (finalTree) {
+        const cardKey = `${finalTree.alias}:${finalTree.used_unconfirmed_topology ? 'exp' : 'gov'}`
+        revealAttributionCard(cardKey)
+        const runId = finalTree.attribution_run_id || res?.attribution_run_id
+        const verdictText = formatVerdictLabel(finalTree.stages?.l0_gate?.verdict_code ?? finalTree.verdict)
+        const prefix = opts.allowProposed
+          ? '临时试探归因已完成'
+          : opts.forceDrill
+            ? '强制下钻归因已完成'
+            : '异动归因已完成'
+        toast.ok(`${prefix}（${finalTree.metric_name || finalTree.metric_key}：${verdictText}）`, {
+          ...(runId
+            ? {
+                action: {
+                  label: '打开可验证报告',
+                  onClick: () => navigate(`/runs/${runId}`),
+                },
+              }
+            : {}),
+        })
+      } else {
+        toast.ok('异动归因已完成，已更新本轮结果')
+      }
+    },
+    [loadContext, navigate, revealAttributionCard],
+  )
+
+  useAttachPlatformJob<{
+    attribution_tree?: TurnAttributionTreeItem
+    attribution_run_id?: string
+    pending_topology?: TurnPendingTopology
+  }>({
+    enabled: Boolean(done && turnId && !readOnly),
+    dedupeKey: turnId ? `turn_attribute:${turnId}` : null,
+    onAttach: (job) => setTaskRunning('attribute', { jobId: job.job_id, progressPct: job.progress_pct, message: job.phase }),
+    onUpdate: (job) => setTaskRunning('attribute', { jobId: job.job_id, progressPct: job.progress_pct, message: job.phase }),
+    onChecked: () => setAttachChecked(true),
+    onSucceeded: (res) => {
+      void applyAttributionSuccess(res)
     },
     onError: (err) => toast.error(err),
     onSettled: () => {
@@ -441,10 +371,10 @@ export function ChatTurnAttributionBar({
           updated = true
           return { ...prev, audits: [...prev.audits.filter((a) => a.kind !== 'blind_recompute'), res.audit!] }
         })
-        if (!updated) loadContext()
+        if (!updated) void loadContext()
         setExpandedAudit('blind_recompute')
       } else {
-        loadContext()
+        void loadContext()
       }
     },
     onError: (err) => toast.error(err),
@@ -463,10 +393,10 @@ export function ChatTurnAttributionBar({
           updated = true
           return { ...prev, audits: [...prev.audits.filter((a) => a.kind !== 'adversary'), res.audit!] }
         })
-        if (!updated) loadContext()
+        if (!updated) void loadContext()
         setExpandedAudit('adversary')
       } else {
-        loadContext()
+        void loadContext()
       }
     },
     onError: (err) => toast.error(err),
@@ -488,52 +418,70 @@ export function ChatTurnAttributionBar({
     }
   }
 
-  const runAttribution = async (allowProposed = false, overrideMetricKey?: string) => {
+  const runAttribution = async (
+    allowProposed = false,
+    overrideMetricKey?: string,
+    opts: { forceDrill?: boolean; useTurnScopeOverride?: boolean } = {},
+  ) => {
     const key: ActionKey = allowProposed ? 'preview' : 'attribute'
     if (!turnId || runningMap[key]) return
     const targetMetric = overrideMetricKey || selectedMetricKey || ctx?.candidate_metric?.key
+    const effUseScope = opts.useTurnScopeOverride ?? useTurnScope
+    const metricObj =
+      ctx?.available_metrics?.find((m) => m.key === targetMetric)
+      ?? (ctx?.candidate_metric?.key === targetMetric ? ctx?.candidate_metric : null)
+    const metricLabel = metricObj?.name || targetMetric || '自动识别口径'
+    const scopeText = effUseScope && ctx?.detected_scope_label ? ctx.detected_scope_label : '全量口径'
+
     setMenuOpen(false)
-    setTaskRunning(key, { message: '正在执行多跳归因…' })
+    setTaskRunning(key, {
+      message: opts.forceDrill ? '正在忽略门禁强制下钻拆因…' : '正在执行多级漏斗异动归因…',
+      progressPct: 10,
+      metricLabel,
+      scopeLabel: scopeText,
+    })
+    requestAnimationFrame(() => {
+      progressRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+    })
     try {
       const job = await api.chatTurns.attributeBackground(turnId, {
         metric_key: targetMetric,
         allow_proposed: allowProposed,
+        force_drill: Boolean(opts.forceDrill),
+        use_turn_scope: effUseScope,
       })
-      setTaskRunning(key, { jobId: job.job_id, progressPct: job.progress_pct, message: job.phase || '正在执行多跳归因…' })
+      setTaskRunning(key, {
+        jobId: job.job_id,
+        progressPct: job.progress_pct,
+        message: job.phase || '正在执行多级漏斗异动归因…',
+        metricLabel,
+        scopeLabel: scopeText,
+      })
       useBackgroundTasks.getState().upsertPlatformJob(job)
       const ac = new AbortController()
       abortMapRef.current[key]?.abort()
       abortMapRef.current[key] = ac
       const { result: res } = await followPlatformJob<{
         ok: boolean
-        attribution_tree: TurnAttributionTreeItem
-        attribution_run_id: string
-        tier: string
-        summary_markdown: string
-        pending_topology: TurnPendingTopology
+        attribution_tree?: TurnAttributionTreeItem
+        attribution_run_id?: string
+        tier?: string
+        summary_markdown?: string
+        pending_topology?: TurnPendingTopology
       }>(job, {
         signal: ac.signal,
         onUpdate: (j) => {
           useBackgroundTasks.getState().upsertPlatformJob(j)
-          setTaskRunning(key, { jobId: j.job_id, progressPct: j.progress_pct, message: j.phase })
+          setTaskRunning(key, {
+            jobId: j.job_id,
+            progressPct: j.progress_pct,
+            message: j.phase,
+            metricLabel,
+            scopeLabel: scopeText,
+          })
         },
       })
-      if (res?.attribution_tree) {
-        setCtx((prev) => {
-          if (!prev) return prev
-          const rest = prev.attribution_trees.filter(
-            (t) => !(t.metric_key === res.attribution_tree.metric_key && t.used_unconfirmed_topology === res.attribution_tree.used_unconfirmed_topology),
-          )
-          return {
-            ...prev,
-            attribution_trees: [...rest, res.attribution_tree],
-            pending_topology: res.pending_topology,
-          }
-        })
-      } else {
-        loadContext()
-      }
-      if (allowProposed) toast.info('已生成含未确认候选拓扑的本轮临时试探归因')
+      await applyAttributionSuccess(res, { allowProposed, forceDrill: Boolean(opts.forceDrill) })
     } catch (e) {
       if (!(e instanceof DOMException && e.name === 'AbortError')) toast.error(e)
     } finally {
@@ -589,7 +537,7 @@ export function ChatTurnAttributionBar({
         })
         setExpandedAudit(kind)
       } else {
-        loadContext()
+        void loadContext()
       }
       toast.ok(kind === 'blind_recompute' ? '双盲独立复算已完成' : '反方审稿核查已完成')
     } catch (e) {
@@ -630,6 +578,7 @@ export function ChatTurnAttributionBar({
   const decisions: TurnEmbeddedDecision[] = ctx.decisions ?? []
   const availableMetrics = ctx.available_metrics ?? (ctx.candidate_metric ? [ctx.candidate_metric] : [])
   const hint = ctx.anomaly_hint
+  const detectedScope = (ctx.detected_scope_label ?? '').trim()
   const showHintBanner = Boolean(!readOnly && trees.length === 0 && hint?.is_anomaly)
   const showDecisionCTA = Boolean(!readOnly && builder && decisions.length === 0 && (ctx.suggest_decision || ctx.has_queries || ctx.has_forecast))
   const showToolkitBar = Boolean(!readOnly && (ctx.has_queries || ctx.has_forecast || availableMetrics.length > 0 || audits.length > 0))
@@ -641,11 +590,13 @@ export function ChatTurnAttributionBar({
   const adversaryAudit = audits.find((a) => a.kind === 'adversary')
   const activeAudit = expandedAudit ? audits.find((a) => a.kind === expandedAudit) ?? null : null
   const runningEntries = Object.entries(runningMap) as Array<[ActionKey, RunningTaskState]>
+  const activeAttrRun = runningMap.attribute ?? runningMap.preview ?? null
+  const activeAttrKey: ActionKey | null = runningMap.attribute ? 'attribute' : runningMap.preview ? 'preview' : null
 
   if (!trees.length && !audits.length && !decisions.length && !showHintBanner && !showToolkitBar) return null
 
   return (
-    <div className="w-full basis-full space-y-2" data-chat-turn-attribution="">
+    <div className="w-full basis-full space-y-2" data-chat-turn-attribution={turnId}>
       {/* 1. 本轮已直接产出的企业决策卡片 */}
       {decisions.map((dec) => (
         <EmbeddedDecisionCard key={dec.decision_id} decision={dec} />
@@ -659,6 +610,7 @@ export function ChatTurnAttributionBar({
         >
           <div className="text-dim">
             检测到指标「<strong className="text-fg">{hint.metric_name}</strong>」在 {hint.period} 显著偏离历史常态波动区间
+            {detectedScope ? `（将限定：${detectedScope}）` : ''}
           </div>
           <button
             type="button"
@@ -672,19 +624,71 @@ export function ChatTurnAttributionBar({
         </div>
       )}
 
-      {/* 3. 多级漏斗异动归因卡片 */}
-      {trees.map((tree) => (
-        <AttributionFunnelCard
-          key={`${tree.alias}:${tree.used_unconfirmed_topology ? 'exp' : 'gov'}`}
-          tree={tree}
-          pendingTopology={ctx.pending_topology}
-          readOnly={readOnly}
-          canOpenDecision={builder}
-          previewBusy={Boolean(runningMap.preview)}
-          turnId={turnId}
-          onPreviewProposed={() => void runAttribution(true)}
-        />
-      ))}
+      {/* 2.5 运行中的归因内联进度卡片（点「开始」后原地可见进度，完成后自动切换为完整归因报告卡片） */}
+      {activeAttrRun && activeAttrKey && (
+        <div
+          ref={progressRef}
+          className="w-full basis-full space-y-2 rounded-md border border-[var(--accent)]/40 bg-elev p-3 text-xs"
+          data-chat-attribution-progress=""
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5 font-medium text-fg">
+              <Spinner size={13} />
+              <span>正在执行多级漏斗异动归因{activeAttrRun.metricLabel ? `（${activeAttrRun.metricLabel}）` : ''}</span>
+              {activeAttrRun.scopeLabel && (
+                <span className="rounded border bg-panel px-1.5 py-0.5 text-2xs font-normal text-dim">
+                  范围：{activeAttrRun.scopeLabel}
+                </span>
+              )}
+            </div>
+            {activeAttrRun.jobId && (
+              <button
+                type="button"
+                className="btn btn-xs btn-ghost text-dim hover:text-[var(--err)]"
+                onClick={() => void cancelRunningTask(activeAttrKey)}
+              >
+                <X size={11} aria-hidden /> 取消
+              </button>
+            )}
+          </div>
+          <div className="h-1.5 w-full overflow-hidden rounded-full bg-panel">
+            <div
+              className="h-full rounded-full bg-[var(--accent)] transition-[width] duration-300"
+              style={{ width: `${Math.max(12, Math.min(99, Number(activeAttrRun.progressPct ?? 20)))}%` }}
+            />
+          </div>
+          <div className="flex items-center justify-between text-2xs text-dim">
+            <span>{activeAttrRun.message || '正在校验波动基线与拆解因子，完成后将自动在此展开结果…'}</span>
+            {typeof activeAttrRun.progressPct === 'number' && activeAttrRun.progressPct > 0 && (
+              <span className="mono">{Math.round(activeAttrRun.progressPct)}%</span>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* 3. 多级漏斗异动归因卡片（完成后自动滚动定位并展开完整正文） */}
+      <div ref={attrResultRef} className="space-y-2">
+        {trees.map((tree) => {
+          const cardKey = `${tree.alias}:${tree.used_unconfirmed_topology ? 'exp' : 'gov'}`
+          const isHighlighted = highlightedKey === cardKey || highlightedKey === '__focus__'
+          return (
+            <AttributionFunnelCard
+              key={cardKey}
+              tree={tree}
+              pendingTopology={ctx.pending_topology}
+              readOnly={readOnly}
+              canOpenDecision={builder}
+              previewBusy={Boolean(runningMap.preview)}
+              forceDrillBusy={Boolean(runningMap.attribute)}
+              highlighted={isHighlighted}
+              defaultExpanded
+              turnId={turnId}
+              onPreviewProposed={() => void runAttribution(true, tree.metric_key)}
+              onForceDrill={() => void runAttribution(false, tree.metric_key, { forceDrill: true })}
+            />
+          )
+        })}
+      </div>
 
       {/* 4. 紧凑单行：状态胶囊 + 情境决策入口 + 收纳式「核验与延伸」菜单 */}
       {showToolkitBar && (
@@ -852,7 +856,7 @@ export function ChatTurnAttributionBar({
                 <div className={`space-y-1 ${builder && ctx.has_queries ? 'border-t pt-1.5' : ''}`}>
                   <div className="px-2 py-0.5 text-2xs font-semibold text-faint">深入归因与决策推演</div>
                   {availableMetrics.length > 0 && (
-                    <div className="space-y-1 rounded bg-panel/60 px-2 py-1.5">
+                    <div className="space-y-1.5 rounded bg-panel/60 px-2 py-1.5">
                       <div className="flex items-center justify-between gap-2">
                         <span className="font-medium text-fg">异动归因下钻</span>
                         <button
@@ -878,6 +882,20 @@ export function ChatTurnAttributionBar({
                         </select>
                       ) : (
                         <div className="text-2xs text-dim">目标口径：{availableMetrics[0].name}</div>
+                      )}
+                      {detectedScope && (
+                        <label className="flex cursor-pointer items-start gap-1.5 text-2xs text-dim" data-chat-attribution-scope-toggle="">
+                          <input
+                            type="checkbox"
+                            className="mt-0.5"
+                            checked={useTurnScope}
+                            onChange={(e) => setUseTurnScope(e.target.checked)}
+                          />
+                          <span>
+                            限定当前对象：<strong className="text-fg">{detectedScope}</strong>
+                            （取消则按全量口径）
+                          </span>
+                        </label>
                       )}
                     </div>
                   )}

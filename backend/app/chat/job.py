@@ -202,12 +202,16 @@ class ChatDriver(TurnDriver):
                                       run=run, detail=detail)
 
     async def run_input(self, session: AsyncSession, graph: dict[str, Any]) -> dict[str, Any]:
-        """入口填问题和这一轮之前的几轮问答（conversations.run_history，同以前页面上的 historyOf）：重试、重新运行较早的
-        一轮时，后面接着问过的几轮不算进来。"""
+        """入口填问题和这一轮之前的几轮问答（含已核实编码筛选锚点，回退 conversations.run_history）。"""
         from app.api.conversations import run_history
         from app.chat import turn as policy
+        from app.chat.router import extract_conversation_context
 
-        history = await run_history(session, self.execution.conversation_id, before_seq=self.execution.turn_seq)
+        history = await extract_conversation_context(
+            session,
+            self.execution.conversation_id,
+            before_seq=self.execution.turn_seq,
+        ) or await run_history(session, self.execution.conversation_id, before_seq=self.execution.turn_seq)
         return policy.fill_input(graph, self.question, history)
 
     async def launch_args(self, session: AsyncSession, graph: dict[str, Any]) -> dict[str, Any]:
@@ -472,6 +476,8 @@ class ChatTurnExecution(runtime.JobRun):
             _track_late(self.turn_id, driver.late_review)
             await _mark_late(self.turn_id, True)
         await self._job(status="succeeded", stage=None, finished_at=utcnow())
+        if outcome == "done" and self.run_id and driver.question:
+            _later(_distill_verified_code_memory(self.run_id, driver.question))
 
     async def _end(self, outcome: str, output: Any = None) -> None:
         turn, run = await self._write(_snapshot, self.turn_id, self.run_id)
@@ -606,6 +612,17 @@ async def _mark_late(turn_id: str, pending: bool) -> None:
 def _later(coro: Any) -> None:
     with contextlib.suppress(RuntimeError):
         asyncio.ensure_future(coro)
+
+
+async def _distill_verified_code_memory(run_id: str, question: str) -> None:
+    """后台异步沉淀本轮问数成功查出非空数据的「提问编号 ↔ 表.列 = 码值」线索，绝不阻塞主问答交付。"""
+    try:
+        from app.chat.code_memory import record_verified_code_hints_from_run
+
+        async with SessionLocal() as session:
+            await record_verified_code_hints_from_run(session, run_id=run_id, question=question)
+    except Exception:  # noqa: BLE001
+        logger.debug("问数据：异步沉淀编码映射线索跳过（run_id=%s）", run_id, exc_info=True)
 
 
 def late_pending(turn_id: str) -> bool:

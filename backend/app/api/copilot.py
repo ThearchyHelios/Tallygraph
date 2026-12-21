@@ -2410,10 +2410,19 @@ async def answer_ops(payload: GenerateIn, *, catalog_view: Any = None, analysis_
         if payload.intent == "answer" and not chat_user:
             from app.chat.grounding import ground_question
 
+            hist_ctx = ""
+            if getattr(payload, "conversation_id", None):
+                try:
+                    from app.chat.router import extract_conversation_context
+
+                    hist_ctx = await extract_conversation_context(session, payload.conversation_id)
+                except Exception:  # noqa: BLE001
+                    hist_ctx = ""
             gb = await ground_question(
                 session,
                 _question_of(payload),
                 datasource_ids=payload.datasource_ids,
+                history_text=hist_ctx,
                 restricted=False,
             )
             extra_blocks: list[str] = []
@@ -2436,6 +2445,13 @@ async def answer_ops(payload: GenerateIn, *, catalog_view: Any = None, analysis_
                         if codes:
                             e_lines.append(f"  · 「{mem['matched_term']}」→ 标准成员「{mem['label']}」→ {codes}")
                 extra_blocks.append("\n".join(e_lines))
+            if gb.matched_code_hints:
+                c_lines = ["【历史已验证编码映射与编码规律（优先直接用于 WHERE 过滤验证，无需重复全库排查）】"]
+                for ch in gb.matched_code_hints:
+                    c_lines.append(
+                        f"- 提问编号 `{ch['question_token']}` → 优先查 `{ch['source_name']}.{ch['table_name']}.{ch['column_name']} = '{ch['resolved_code']}'`"
+                    )
+                extra_blocks.append("\n".join(c_lines))
             if extra_blocks:
                 deep_grounding_note = "\n\n" + "\n\n".join(extra_blocks)
         if payload.intent == "answer":

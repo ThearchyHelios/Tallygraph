@@ -222,18 +222,34 @@ async def extract_conversation_context(
     rows.reverse()
 
     blocks: list[str] = []
+    run_ids_seen: list[str] = []
     for row in rows:
-        q_text = _compact_text(row.question or "", max_chars=120)
+        q_text = _compact_text(row.question or "", max_chars=160)
         if not q_text:
             continue
         ans_raw = (row.answer or "").strip() or (row.explanation or "").strip()
-        ans_text = _compact_text(ans_raw, max_chars=100)
+        ans_text = _compact_text(ans_raw, max_chars=220)
         anchors = _extract_turn_anchors(row.meta)
+        rid = str(getattr(row, "run_id", None) or "").strip()
+        if not rid and isinstance(row.meta, Mapping):
+            rid = str(row.meta.get("runId") or "").strip()
+        if rid and rid not in run_ids_seen:
+            run_ids_seen.append(rid)
         lines = [f"问：{q_text}"]
         if ans_text:
             lines.append(f"答：{ans_text}")
         if anchors:
             lines.append(f"已命中语义：{anchors}")
         blocks.append("\n".join(lines))
+
+    if run_ids_seen:
+        try:
+            from app.chat.code_memory import extract_session_verified_sql_facts
+
+            sql_facts = await extract_session_verified_sql_facts(session, run_ids=run_ids_seen[-3:], limit=5)
+            if sql_facts:
+                blocks.append(f"本会话已核实编码筛选：{'；'.join(sql_facts)}")
+        except Exception:  # noqa: BLE001
+            pass
 
     return "\n\n".join(blocks)

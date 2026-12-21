@@ -100,13 +100,17 @@ async def get_jobs_summary(
         st = _norm_status(r.get("status"))
         kind_s = str(r.get("kind") or "platform")
         cat = "decision" if kind_s.startswith("decision") else "platform"
-        ws_meta_id = str((r.get("meta") or {}).get("worksheet_id") or "").strip()
+        meta_d = r.get("meta") if isinstance(r.get("meta"), dict) else {}
+        ws_meta_id = str(meta_d.get("worksheet_id") or "").strip()
+        conv_meta_id = str(meta_d.get("conversation_id") or "").strip()
+        turn_meta_id = str(meta_d.get("turn_id") or "").strip()
         raw_href = str(r.get("href") or "").strip()
-        eff_href = (
-            f"/decisions/worksheets/{ws_meta_id}"
-            if ws_meta_id and raw_href in ("", "/", "/decisions")
-            else (raw_href or ("/decisions" if cat == "decision" else "/"))
-        )
+        if ws_meta_id and raw_href in ("", "/", "/decisions"):
+            eff_href = f"/decisions/worksheets/{ws_meta_id}"
+        elif kind_s == "turn_attribute" and conv_meta_id and turn_meta_id and "focus=attribution" not in raw_href:
+            eff_href = f"/chat/{conv_meta_id}?turn={turn_meta_id}&focus=attribution"
+        else:
+            eff_href = raw_href or ("/decisions" if cat == "decision" else "/")
         items.append({
             "id": str(r["job_id"]),
             "source": "platform",

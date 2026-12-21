@@ -258,6 +258,24 @@ async def inspect_turn_attribution_context(
                 seen_art_ids.add(art.id)
 
     matched_metric = await _resolve_candidate_metric_for_turn(session, turn=turn)
+    detected_filters: dict[str, Any] = {}
+    detected_scope_label = ""
+    if matched_metric is not None:
+        from agentlab_harness.attribution.diagnostics import extract_scope_filters_for_metric
+        from app.db.models import DataSource
+
+        m_ds = await session.get(DataSource, matched_metric.source_id)
+        sql_list = [str(v.get("sql") or "") for v in ev_cat.values() if v.get("sql")]
+        grounding_map = meta.get("grounding") if isinstance(meta.get("grounding"), Mapping) else None
+        detected_filters, detected_scope_label = extract_scope_filters_for_metric(
+            metric=matched_metric,
+            source_name=m_ds.name if m_ds is not None else "",
+            grounding=grounding_map,
+            sql_list=sql_list,
+            use_turn_scope=True,
+            dialect=m_ds.kind if m_ds is not None else None,
+        )
+
     anomaly_hint: dict[str, Any] | None = None
     if matched_metric is not None and not saved_trees:
         for _alias, snap in snaps:
@@ -360,6 +378,8 @@ async def inspect_turn_attribution_context(
             if matched_metric is not None
             else None
         ),
+        "detected_filters": detected_filters,
+        "detected_scope_label": detected_scope_label,
         "available_metrics": avail_metrics,
         "anomaly_hint": anomaly_hint,
         "suggest_attribution": suggest_attribution,
@@ -386,11 +406,14 @@ async def execute_turn_attribution(
     max_object_hops: int = 2,
     allow_proposed: bool = False,
     force_drill: bool = False,
+    filters: Mapping[str, Any] | None = None,
+    use_turn_scope: bool = True,
     actor: str | None = None,
 ) -> dict[str, Any]:
     """针对问数据某一轮执行四步确定性漏斗异动归因，封存标准 `Run` 并将归因证据树挂载到该轮元数据。"""
     from agentlab_harness.agent import _render_governed_attribution_draft
     from agentlab_harness.attribution import run_autonomous_attribution
+    from agentlab_harness.attribution.diagnostics import extract_scope_filters_for_metric
     from agentlab_harness.config import load_config
     from agentlab_harness.diagnostics import diagnose_response
     from agentlab_harness.snapshot import persist_and_seal_harness_run
@@ -399,6 +422,7 @@ async def execute_turn_attribution(
     from app.api.conversations import turn_meta
     from app.auth.chat_policy import restricted_actor
     from app.data.semantic_metrics import authorized_metric_source_ids
+    from app.db.models import DataSource
 
     target_metric = await _resolve_candidate_metric_for_turn(
         session,
@@ -416,6 +440,18 @@ async def execute_turn_attribution(
             raise PermissionError(f"没有权限对语义指标「{target_metric.name}」执行跨源异动归因")
 
     eff_mode = "explore" if allow_proposed else "governed"
+    turn_meta_cur = dict(turn_meta(turn) or {})
+    ev_cat_for_scope, _ = await _collect_turn_query_evidence(session, turn=turn)
+    target_ds = await session.get(DataSource, target_metric.source_id)
+    eff_filters, scope_label = extract_scope_filters_for_metric(
+        metric=target_metric,
+        source_name=target_ds.name if target_ds is not None else "",
+        grounding=turn_meta_cur.get("grounding") if isinstance(turn_meta_cur.get("grounding"), Mapping) else None,
+        sql_list=[str(v.get("sql") or "") for v in ev_cat_for_scope.values() if v.get("sql")],
+        explicit_filters=filters,
+        use_turn_scope=use_turn_scope,
+        dialect=target_ds.kind if target_ds is not None else None,
+    )
     cfg, _, _ = load_config()
     attr_run_id = uuid.uuid4().hex
     ctx = HarnessToolContext(
@@ -434,6 +470,7 @@ async def execute_turn_attribution(
         base_period=base_period,
         max_object_hops=max_object_hops,
         force_drill=force_drill,
+        filters=eff_filters or None,
     )
     raw_draft = _render_governed_attribution_draft(tree, ctx)
     rep = diagnose_response(
@@ -445,11 +482,12 @@ async def execute_turn_attribution(
         run_id=attr_run_id,
         cfg=cfg.diagnostics,
     )
+    title_scope = f" · {scope_label}" if scope_label else ""
     seal = await persist_and_seal_harness_run(
         run_id=attr_run_id,
         session_id=f"chat_{turn.conversation_id}",
         turn_id=turn.id,
-        title=f"问数据异动归因 · {target_metric.name}",
+        title=f"问数据异动归因 · {target_metric.name}{title_scope}",
         mode=eff_mode,
         question=turn.question or f"归因指标 {target_metric.name}",
         raw_answer=raw_draft,
