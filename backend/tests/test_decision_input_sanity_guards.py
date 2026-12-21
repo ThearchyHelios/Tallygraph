@@ -610,4 +610,39 @@ async def test_worksheet_percent_normalization_and_suggest_promotion_guardrails(
     assert f_by_k["overtime_gain_per_h"].is_percent is False and f_by_k["overtime_gain_per_h"].role == "effect_assumption"
     assert f_by_k["outsource_gain"].is_percent is False and f_by_k["outsource_gain"].role == "effect_assumption"
 
+    # 3. 无关领域比率参数（如续费率）不得因同含英文词 `rate` 误绑到审核通过率指标
+    ws_saas = Worksheet(
+        worksheet_id="ws_test_no_false_rate_bind",
+        problem="企业版续费率 82% 提升方案推演",
+        parameters=[
+            Parameter(
+                key="baseline_renewal_rate",
+                label="现状企业版续费率",
+                unit="比例",
+                value=0.82,
+                provenance="assumption",
+                source="用户输入",
+                range=(0.6, 0.95),
+                dimension="rate",
+            ),
+        ],
+        options=[
+            OptionDef(option_id="OPT-1", summary="专属服务", levers={"lift": 0.05}),
+            OptionDef(option_id="OPT-2", summary="维持现状", is_baseline=True, levers={"lift": 0.0}),
+        ],
+        formulas={"renewal": "min(0.99, baseline_renewal_rate + lift)"},
+        objectives=[WorksheetObjective(key="renewal", label="续费率", unit="%", direction="maximize", weight=1.0)],
+        outcome_key="renewal",
+        ui_metrics=[UiMetricSpec(key="renewal", label="续费率", unit="%", format="percent", direction="maximize")],
+    )
+
+    class _UnrelatedRateCatalog(_FakeCatalog):
+        async def list_metrics(self, *, principal=None):
+            return [MetricInfo(key="zy_narrative_approved_rate", name="月报AI总结审核通过率", unit="%", actionable=True)]
+
+    ports_det = replace(get_decision_ports(), catalog=_UnrelatedRateCatalog())
+    sug_det = await suggest_worksheet_promotion(ws_saas, ports=ports_det, use_llm=False)
+    assert sug_det["suggested_bindings"] == []
+
+
 
