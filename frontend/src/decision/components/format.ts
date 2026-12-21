@@ -64,6 +64,17 @@ export function formatOptionName(
   return opt?.option_id || fallbackId || '未命名方案'
 }
 
+export function formatOptionSubtitle(
+  opt?: { option_id: string; summary?: string | null } | null,
+): string | null {
+  const raw = String(opt?.summary ?? '').trim()
+  if (!raw) return null
+  const head = raw.split(/[（(:：；;]/)[0]?.trim() || ''
+  if (!head || head === raw) return null
+  const rest = raw.slice(head.length).trim().replace(/^[（(:：；;]+/, '').replace(/[）)]+$/, '').trim()
+  return rest || null
+}
+
 export const CAUSAL_GRADE_LABEL: Record<CausalGrade, { label: string; color: string }> = {
   deterministic_formula: { label: '确定性公式', color: 'var(--st-done)' },
   controlled_enrichment: { label: '受控实验或规则校验', color: 'var(--accent)' },
@@ -116,7 +127,14 @@ export function formatDecisionMetric(
     const pct = isAlreadyPercentScaled(n, metricKey) ? n : n * 100
     return `${pct.toFixed(1)}%`
   }
-  if (fmt === 'currency_cny') return `¥${n.toLocaleString('zh-CN', { maximumFractionDigits: 0 })}`
+  if (fmt === 'currency_cny') {
+    const isPerUnit = Boolean((unit ?? '').includes('/'))
+    const needDecimals = isPerUnit || (Math.abs(n) > 0 && Math.abs(n) < 100 && !Number.isInteger(n))
+    return `¥${n.toLocaleString('zh-CN', {
+      minimumFractionDigits: needDecimals ? 2 : 0,
+      maximumFractionDigits: needDecimals ? 2 : 0,
+    })}`
+  }
   if (fmt === 'days') return `${n.toFixed(1).replace(/\.0$/, '')} 天`
   const formatted = Math.abs(n) >= 100
     ? n.toLocaleString('zh-CN', { maximumFractionDigits: 1 })
@@ -130,6 +148,31 @@ export function formatDecisionMetric(
     return `${pct.toFixed(1)}%`
   }
   return formatted
+}
+
+export function formatCompactMetric(
+  value: number | undefined | null,
+  fmt?: string,
+  unit?: string,
+  metricKey?: string,
+): string {
+  if (value == null || Number.isNaN(Number(value))) return '—'
+  const n = Number(value)
+  const abs = Math.abs(n)
+  const sign = n < 0 ? '-' : ''
+  if (fmt === 'percent') {
+    const pct = isAlreadyPercentScaled(n, metricKey) ? n : n * 100
+    return `${pct.toFixed(1)}%`
+  }
+  if (fmt === 'currency_cny') {
+    if (abs >= 1e8) return `${sign}¥${(abs / 1e8).toFixed(2)}亿`
+    if (abs >= 1e4) return `${sign}¥${(abs / 1e4).toFixed(1)}万`
+    return formatDecisionMetric(n, fmt, unit, metricKey)
+  }
+  if (fmt === 'days') return formatDecisionMetric(n, fmt, unit, metricKey)
+  if (abs >= 1e8) return `${sign}${(abs / 1e8).toFixed(2)}亿`
+  if (abs >= 1e4) return `${sign}${(abs / 1e4).toFixed(1)}万`
+  return formatDecisionMetric(n, fmt, unit, metricKey)
 }
 
 export function formatMetricDelta(
