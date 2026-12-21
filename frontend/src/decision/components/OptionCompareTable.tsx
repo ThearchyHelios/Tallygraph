@@ -28,6 +28,8 @@ export function OptionCompareTable({
   const breachMap = output.simulation_summary?.breach_probability_by_option ?? {}
   const pctMap = output.simulation_summary?.percentiles_by_option ?? {}
   const hasSim = Boolean(output.simulation_summary && (output.simulation_summary.mc_trials ?? 0) > 0)
+  const suppressSimStats = output.status === 'REFUSED' || Boolean(output.economic_audit?.magnitude_anomaly)
+  const showSimColumn = hasSim && !suppressSimStats && Object.keys(breachMap).length > 0
 
   if (!output.options || output.options.length === 0) {
     return (
@@ -56,7 +58,7 @@ export function OptionCompareTable({
                 {m.label}
               </th>
             ))}
-            {hasSim && Object.keys(breachMap).length > 0 && (
+            {showSimColumn && (
               <th scope="col" className="border-b px-2.5 py-2 text-right font-medium">压测违约率</th>
             )}
             <th scope="col" className="border-b px-3 py-2 font-medium">关键利弊权衡</th>
@@ -108,7 +110,7 @@ export function OptionCompareTable({
                         维持现状基线
                       </span>
                     )}
-                    {opt.pareto_rank === 1 && (
+                    {opt.feasible && output.status !== 'REFUSED' && opt.pareto_rank === 1 && (
                       <span className="rounded border border-[var(--accent)]/40 px-1.5 py-0.5 text-2xs text-[var(--accent)]">
                         帕累托前沿
                       </span>
@@ -146,7 +148,7 @@ export function OptionCompareTable({
                 {metrics.map((m) => {
                   const val = opt.projected_metrics?.[m.key]
                   const delta = opt.metric_deltas_vs_baseline?.[m.key]
-                  const pRange = hasSim ? pctMap[opt.option_id]?.[m.key] : undefined
+                  const pRange = hasSim && !suppressSimStats ? pctMap[opt.option_id]?.[m.key] : undefined
                   return (
                     <td key={m.key} className="tnum px-2.5 py-2.5 text-right align-top whitespace-nowrap">
                       <div className="font-medium text-fg">{formatDecisionMetric(val, m.format, m.unit)}</div>
@@ -163,7 +165,7 @@ export function OptionCompareTable({
                     </td>
                   )
                 })}
-                {hasSim && Object.keys(breachMap).length > 0 && (
+                {showSimColumn && (
                   <td className="tnum px-2.5 py-2.5 text-right align-top whitespace-nowrap">
                     {breach != null ? (
                       <span

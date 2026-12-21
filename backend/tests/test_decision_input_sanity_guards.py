@@ -368,3 +368,89 @@ async def test_all_10_builtin_models_randomized_fuzz_and_out_of_range_rejection(
                 )
                 assert out_bad.status == "NEEDS_INPUT", (model.model_id, f.key, out_bad.status)
                 assert any(m.field == f.key for m in out_bad.missing_inputs)
+
+
+@pytest.mark.asyncio
+async def test_dec_4603_optimistic_assumption_cause_cac_coupling_and_residual_cleanup(tmp_path) -> None:
+    """回归 `dec_4603caeedb684f`：区分假设过乐观与单位错配、给出 +130% vs +30% 提示，并清空拒答态残留压测胜率与评分。"""
+    eng = DecisionEngine(storage_dir=tmp_path)
+    out = await eng.evaluate(
+        {
+            "method_id": "venue-event-ops",
+            "decision_domain": "commerce.venue_event_ops",
+            "trigger_event": "重现 dec_4603caeedb684f 过乐观增幅",
+            "facts": {
+                "baseline_metric": 1124720,
+                "action_budget_cny": 150000,
+                "target_uplift_pct": 1.3,
+                "unit_economic_value_cny": 30,
+            },
+            "fact_sources": {
+                "baseline_metric": "turn",
+                "action_budget_cny": "user_entered",
+                "target_uplift_pct": "user_entered",
+                "unit_economic_value_cny": "user_entered",
+            },
+            "policy_overrides": {"max_investment_cny": 120000},
+            "simulation_config": {"enable_monte_carlo": True, "mc_trials": 200},
+        },
+        persist=False,
+        seal=False,
+    )
+    assert out.status == "REFUSED"
+    assert out.recommended_option_id is None
+    assert out.economic_audit is not None
+    assert out.economic_audit["magnitude_anomaly"] is True
+    assert out.economic_audit["anomaly_cause"] == "optimistic_assumption_or_scale_mismatch"
+    assert out.refusal_reason and "商业假设过乐观" in out.refusal_reason
+    assert "30%" in out.refusal_reason
+    assert "¥0.10" in out.refusal_reason or "¥0.08" in out.refusal_reason
+    # 整单拒答后不得残留帕累托名次、评分或压测胜率
+    for opt in out.options:
+        assert opt.weighted_score is None
+        assert opt.pareto_rank is None
+    assert out.simulation_summary is not None
+    assert out.simulation_summary.win_probability_by_option == {}
+    assert out.simulation_summary.feasible_count == 0
+    opt1 = next(o for o in out.options if o.option_id == "OPT-1")
+    assert opt1.projected_metrics["implied_cac_cny"] == pytest.approx(150000.0 / (1124720.0 * 1.3), rel=1e-3)
+
+
+@pytest.mark.asyncio
+async def test_venue_event_ops_min_cac_floor_catches_low_cac_even_under_100x_roi(tmp_path) -> None:
+    """`venue-event-ops` 的 `min_cac_cny` 下限在 ROI 未破 100 倍时也能拦截过低隐含获客成本，且设为 0 时允许显式放行。"""
+    eng = DecisionEngine(storage_dir=tmp_path)
+    base_req: dict[str, Any] = {
+        "method_id": "venue-event-ops",
+        "decision_domain": "commerce.venue_event_ops",
+        "trigger_event": "测试隐含 CAC 下限护栏",
+        "facts": {
+            "baseline_metric": 1124720,
+            "action_budget_cny": 100000,
+            "target_uplift_pct": 0.25,
+            "unit_economic_value_cny": 10,
+        },
+        "fact_sources": {
+            "baseline_metric": "turn",
+            "action_budget_cny": "user_entered",
+            "target_uplift_pct": "user_entered",
+            "unit_economic_value_cny": "user_entered",
+        },
+        "simulation_config": {"enable_monte_carlo": False},
+    }
+    # 默认 min_cac_cny=0.5：单客获客成本仅 ~¥0.27–¥0.36，ROI ~27 倍 (<100 倍)，但仍被 CAC 下限拦截
+    out_blocked = await eng.evaluate(base_req, persist=False, seal=False)
+    assert out_blocked.status == "REFUSED"
+    assert out_blocked.economic_audit is not None
+    assert out_blocked.economic_audit["anomaly_cause"] == "optimistic_assumption_or_scale_mismatch"
+    assert any(f.get("code") == "unrealistic_low_cac" for f in out_blocked.economic_audit["findings"])
+
+    # 显式把 min_cac_cny 设为 0（例如纯自然传播活动）后放行
+    out_open = await eng.evaluate(
+        {**base_req, "policy_overrides": {"min_cac_cny": 0.0}},
+        persist=False,
+        seal=False,
+    )
+    assert out_open.status == "RECOMMENDED"
+    assert out_open.recommended_option_id == "OPT-1"
+
