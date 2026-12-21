@@ -2670,7 +2670,52 @@ def simulate_worksheet(
 def _promo_tokenize(text: str) -> set[str]:
     low = str(text or "").lower()
     parts = re.findall(r"[a-z0-9]+|[\u4e00-\u9fff]{1,}", low)
-    stop = {"基准", "当前", "历史", "实测", "指标", "周期", "口径", "默认", "参数", "平均", "加权", "比例", "率"}
+    stop = {
+        "基准",
+        "当前",
+        "现状",
+        "历史",
+        "实测",
+        "指标",
+        "周期",
+        "口径",
+        "默认",
+        "参数",
+        "平均",
+        "加权",
+        "比例",
+        "率",
+        "月度",
+        "日均",
+        "合计",
+        "总计",
+        "rate",
+        "pct",
+        "ratio",
+        "cnt",
+        "count",
+        "num",
+        "qty",
+        "val",
+        "value",
+        "cny",
+        "amt",
+        "amount",
+        "total",
+        "avg",
+        "mean",
+        "sum",
+        "daily",
+        "monthly",
+        "weekly",
+        "annual",
+        "baseline",
+        "base",
+        "current",
+        "metric",
+        "max",
+        "min",
+    }
     out: set[str] = set()
     for p in parts:
         if p in stop:
@@ -2911,23 +2956,37 @@ async def suggest_worksheet_promotion(
                 chosen_reason = llm_pick["reason"]
 
         if chosen_mk is None and role == "historical_fact" and all_metrics:
-            p_toks = _promo_tokenize(f"{p.key} {p.label}")
-            best: tuple[int, str] | None = None
-            for m in all_metrics:
-                if m.key in used_metric_keys:
-                    continue
-                if not _promo_dims_compatible(p_dim, metric_dims[m.key], p_unit=p.unit, m_unit=m.unit):
-                    continue
-                m_toks = _promo_tokenize(f"{m.key} {m.name} {' '.join(m.aliases or [])}")
-                ov = len(p_toks & m_toks)
-                if m.key.lower() == p.key.lower():
-                    ov += 10
-                if ov > 0 and (best is None or ov > best[0]):
-                    best = (ov, m.key)
-            if best is not None:
-                chosen_mk = best[1]
-                chosen_conf = "high" if best[0] >= 3 else "medium"
-                chosen_reason = f"按名称与量纲（{p_dim}）自动匹配受管口径「{metric_by_key[chosen_mk].name}」"
+            # 若 LLM 已成功识别且未绑定该参数，仅允许精确 key 匹配兜底，避免无关词元误绑
+            exact_m = next(
+                (
+                    m
+                    for m in all_metrics
+                    if m.key not in used_metric_keys
+                    and m.key.lower() == p.key.lower()
+                    and _promo_dims_compatible(p_dim, metric_dims[m.key], p_unit=p.unit, m_unit=m.unit)
+                ),
+                None,
+            )
+            if exact_m is not None:
+                chosen_mk = exact_m.key
+                chosen_conf = "high"
+                chosen_reason = f"参数键名与受管口径「{exact_m.name}」完全一致且量纲匹配"
+            elif generated_by != "llm":
+                p_toks = _promo_tokenize(f"{p.key} {p.label}")
+                best: tuple[int, str] | None = None
+                for m in all_metrics:
+                    if m.key in used_metric_keys:
+                        continue
+                    if not _promo_dims_compatible(p_dim, metric_dims[m.key], p_unit=p.unit, m_unit=m.unit):
+                        continue
+                    m_toks = _promo_tokenize(f"{m.key} {m.name} {' '.join(m.aliases or [])}")
+                    ov = len(p_toks & m_toks)
+                    if ov > 0 and (best is None or ov > best[0]):
+                        best = (ov, m.key)
+                if best is not None:
+                    chosen_mk = best[1]
+                    chosen_conf = "high" if best[0] >= 3 else "medium"
+                    chosen_reason = f"按名称与量纲（{p_dim}）自动匹配受管口径「{metric_by_key[chosen_mk].name}」"
 
         if chosen_mk and chosen_mk in metric_by_key:
             m = metric_by_key[chosen_mk]
