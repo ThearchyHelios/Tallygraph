@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta, timezone
+import math
 from pathlib import Path
 import time
 from typing import Any
@@ -106,6 +107,112 @@ def _evaluate_l3_guardrails(
     return all_ok, results
 
 
+def _validate_input_fact_bounds(
+    spec: DecisionMethodSpec,
+    facts: dict[str, Any],
+) -> list[MissingInputItem]:
+    """Layer 2 求解前输入数值边界门禁：拦截越界或疑似单位错配（如把人数填入百分比字段）的输入。"""
+    issues: list[MissingInputItem] = []
+    if spec.source_model is not None:
+        defs = [
+            {
+                "key": f.key,
+                "label": f.label or f.key,
+                "unit": f.unit,
+                "value_type": f.value_type,
+                "is_percent": bool(f.is_percent or f.value_type == "percent" or (f.unit or "").strip() == "%"),
+                "min": f.min,
+                "max": f.max,
+            }
+            for f in spec.source_model.facts
+        ]
+    else:
+        defs = [
+            {
+                "key": str(f.get("key") or ""),
+                "label": str(f.get("label") or f.get("key") or ""),
+                "unit": str(f.get("unit") or ""),
+                "value_type": str(f.get("type") or "number"),
+                "is_percent": bool(f.get("is_percent") or f.get("type") == "percent" or str(f.get("unit") or "").strip() == "%"),
+                "min": f.get("min"),
+                "max": f.get("max"),
+            }
+            for f in (spec.fact_schema or [])
+            if isinstance(f, dict) and f.get("key")
+        ]
+
+    for fd in defs:
+        key = fd["key"]
+        if key not in facts or facts[key] is None:
+            continue
+        if fd["value_type"] in ("table", "string"):
+            continue
+        raw = facts[key]
+        if isinstance(raw, bool):
+            issues.append(
+                MissingInputItem(
+                    field=key,
+                    reason=f"输入「{fd['label']}」({key}) 应为数值，当前为布尔值 `{raw}`",
+                    acquisition_hint=f"请填入合法数值（单位：{fd['unit'] or '无'}）",
+                    required=True,
+                )
+            )
+            continue
+        try:
+            v = float(raw)
+        except (TypeError, ValueError):
+            issues.append(
+                MissingInputItem(
+                    field=key,
+                    reason=f"输入「{fd['label']}」({key}) 无法解析为数值（当前：`{raw}`）",
+                    acquisition_hint=f"请填入合法数值（单位：{fd['unit'] or '无'}）",
+                    required=True,
+                )
+            )
+            continue
+        if not math.isfinite(v):
+            issues.append(
+                MissingInputItem(
+                    field=key,
+                    reason=f"输入「{fd['label']}」({key}) 为非法非有限数值",
+                    acquisition_hint=f"请填入有限实数（单位：{fd['unit'] or '无'}）",
+                    required=True,
+                )
+            )
+            continue
+
+        is_pct = bool(fd["is_percent"])
+        lo = fd["min"] if fd["min"] is not None else (-1.0 if is_pct else None)
+        hi = fd["max"] if fd["max"] is not None else (5.0 if is_pct else None)
+        if (lo is not None and v < float(lo)) or (hi is not None and v > float(hi)):
+            if is_pct:
+                lo_s = f"{float(lo) * 100:g}%" if lo is not None else "-∞"
+                hi_s = f"{float(hi) * 100:g}%" if hi is not None else "+∞"
+                reason = (
+                    f"输入「{fd['label']}」({key}) 数值越界：当前为 {v * 100:,.2f}%（原始值 {v:g}），"
+                    f"应在 {lo_s} 至 {hi_s} 之间（对应小数 {lo:g} 至 {hi:g}），疑似单位错配"
+                )
+                hint = "请核对百分比单位（界面直接输入百分数如 15 代表 15%，API 传入小数 0.15）"
+            else:
+                lo_s = f"{float(lo):g}" if lo is not None else "-∞"
+                hi_s = f"{float(hi):g}" if hi is not None else "+∞"
+                unit_s = f" {fd['unit']}" if fd["unit"] else ""
+                reason = (
+                    f"输入「{fd['label']}」({key}) 数值越界：当前为 {v:g}{unit_s}，"
+                    f"允许范围为 [{lo_s}, {hi_s}]"
+                )
+                hint = f"请核对「{fd['label']}」的口径与单位（{fd['unit'] or '数值'}）后重新输入"
+            issues.append(
+                MissingInputItem(
+                    field=key,
+                    reason=reason,
+                    acquisition_hint=hint,
+                    required=True,
+                )
+            )
+    return issues
+
+
 def run_preflight_checks(output: DecisionOutput) -> list[PreFlightCheckItem]:
     """企业决策智能规范 §8 最小自检清单（6 项硬检查）。"""
     checks: list[PreFlightCheckItem] = []
@@ -174,7 +281,19 @@ def run_preflight_checks(output: DecisionOutput) -> list[PreFlightCheckItem]:
         p5 = bool(output.refusal_reason)
         m5 = f"如实触发 REFUSED：{output.refusal_reason}"
     else:
-        if output.data_basis == "example" or example_count > 0:
+        econ_audit = output.economic_audit or {}
+        if econ_audit.get("magnitude_anomaly"):
+            p5 = False
+            m5 = "经济学量级审计检测到疑似输入单位错配或极端放大，禁止放行推荐结论"
+        elif (
+            econ_audit
+            and econ_audit.get("passed") is False
+            and not econ_audit.get("allow_negative_roi_subsidy")
+            and output.recommended_option_id in (econ_audit.get("dominated_option_ids") or [])
+        ):
+            p5 = False
+            m5 = "推荐方案未通过经济学支配性与隐含成本审计"
+        elif output.data_basis == "example" or example_count > 0:
             p5 = False
             m5 = (
                 f"推荐结论依赖未确认的模型示例值（{'、'.join((output.example_fact_keys or [])[:6])}），"
@@ -185,7 +304,7 @@ def run_preflight_checks(output: DecisionOutput) -> list[PreFlightCheckItem]:
             m5 = "缺少输入事实来源证据，无法核验数据齐备性"
         else:
             p5 = True
-            m5 = f"必填输入来源已全部核验（实测 {output.measured_fact_count} 项、人工/模型假设 {output.assumption_fact_count} 项），在已验证模型边界内"
+            m5 = f"必填输入来源与量级审计已全部核验（实测 {output.measured_fact_count} 项、人工/模型假设 {output.assumption_fact_count} 项），在已验证模型边界内"
     checks.append(PreFlightCheckItem(item=5, code="honest_refusal_or_needs_input", passed=p5, message=m5))
 
     if output.autonomy_level in ("L3", "L4") and output.status == "RECOMMENDED":
@@ -672,10 +791,30 @@ class GovernedDecisionEngine:
         }
         facts_with_meta = {**req.facts, "_as_of_timestamp": as_of_iso}
         elig = self.registry.run_eligibility(spec, facts_with_meta, merged_policy)
+        bounds_issues = _validate_input_fact_bounds(spec, req.facts)
 
-        if not elig.eligible:
-            st = "NEEDS_INPUT" if elig.status == "NEEDS_INPUT" else "REFUSED"
-            stage_trace.append(StageTraceItem(stage=3, name="Method & Eligibility", gate="Gate 3", status="blocked", detail=f"{st}: {elig.refusal_reason or len(elig.missing_inputs)}", elapsed_ms=int((time.monotonic() - t3) * 1000)))
+        if not elig.eligible or bounds_issues:
+            if not elig.eligible and elig.status == "REFUSED":
+                st = "REFUSED"
+                merged_missing = list(elig.missing_inputs)
+            else:
+                st = "NEEDS_INPUT"
+                merged_missing = list(elig.missing_inputs)
+                seen_fields = {m.field for m in merged_missing}
+                for bi in bounds_issues:
+                    if bi.field not in seen_fields:
+                        merged_missing.append(bi)
+                        seen_fields.add(bi.field)
+            stage_trace.append(
+                StageTraceItem(
+                    stage=3,
+                    name="Method & Eligibility",
+                    gate="Gate 3",
+                    status="blocked",
+                    detail=f"{st}: {elig.refusal_reason or (bounds_issues[0].reason if bounds_issues else len(merged_missing))}",
+                    elapsed_ms=int((time.monotonic() - t3) * 1000),
+                )
+            )
             out = DecisionOutput(
                 decision_id=decision_id,
                 request_id=req.request_id,
@@ -684,11 +823,15 @@ class GovernedDecisionEngine:
                 status=st,  # type: ignore[arg-type]
                 autonomy_level=eff_autonomy,
                 method_used=MethodUsed(method_id=spec.method_id, version=spec.version, execution_engine=spec.execution_engine, policy_version=eff_policy_version),
-                missing_inputs=elig.missing_inputs,
-                refusal_reason=elig.refusal_reason,
+                missing_inputs=merged_missing,
+                refusal_reason=elig.refusal_reason if st == "REFUSED" else None,
                 hitl_required=eff_autonomy in ("L1", "L2"),
                 required_approver_role=spec.required_approver_role,
-                rollback_or_followup="补齐缺失业务事实后重新评估",
+                rollback_or_followup=(
+                    "请核对越界或疑似单位错配的输入参数后重新评估"
+                    if bounds_issues
+                    else "补齐缺失业务事实后重新评估"
+                ),
                 as_of_timestamp=as_of_iso,
                 valid_until=valid_until_iso,
                 fact_fingerprint=fact_fp,
@@ -826,27 +969,42 @@ class GovernedDecisionEngine:
             ranking_mode=spec.ranking_mode,
         )
 
-        # 经济学支配性与隐含影子价格理智门禁
+        # 经济学支配性、隐含影子价格与量级异常审计门禁（Layer 3）
         econ_audit = run_economic_sanity_audit(final_options, facts=req.facts, policy=merged_policy)
         dom_ids = set(econ_audit.get("dominated_option_ids") or [])
-        if dom_ids:
+        anom_ids = set(econ_audit.get("anomalous_option_ids") or [])
+        has_magnitude_anomaly = bool(econ_audit.get("magnitude_anomaly"))
+        magnitude_refusal_msgs: list[str] = []
+
+        if dom_ids or anom_ids:
             findings_by_opt: dict[str, list[str]] = {}
             for f_item in (econ_audit.get("findings") or []):
                 oid_f = str(f_item.get("option_id") or "")
-                if oid_f in dom_ids and f_item.get("message"):
-                    findings_by_opt.setdefault(oid_f, []).append(f"经济理智门禁：{f_item['message']}")
+                msg_f = str(f_item.get("message") or "")
+                code_f = str(f_item.get("code") or "")
+                if not msg_f:
+                    continue
+                if code_f in ("extreme_baseline_amplification", "extreme_roi_anomaly", "extreme_rate_magnitude"):
+                    magnitude_refusal_msgs.append(msg_f)
+                    if oid_f in anom_ids:
+                        findings_by_opt.setdefault(oid_f, []).append(f"量级理智门禁：{msg_f}")
+                elif oid_f in dom_ids:
+                    findings_by_opt.setdefault(oid_f, []).append(f"经济理智门禁：{msg_f}")
             for opt in final_options:
-                if opt.option_id in dom_ids:
+                if opt.option_id in dom_ids or opt.option_id in anom_ids:
                     opt.feasible = False
                     for vmsg in findings_by_opt.get(opt.option_id, []):
                         if vmsg not in opt.constraint_violations:
                             opt.constraint_violations.append(vmsg)
-            rem_feasible = [o for o in final_options if o.feasible]
-            if rem_feasible:
-                rem_feasible.sort(key=lambda o: (o.weighted_score if o.weighted_score is not None else -1e9), reverse=True)
-                recommended_id = rem_feasible[0].option_id
-            else:
+            if has_magnitude_anomaly:
                 recommended_id = None
+            else:
+                rem_feasible = [o for o in final_options if o.feasible]
+                if rem_feasible:
+                    rem_feasible.sort(key=lambda o: (o.weighted_score if o.weighted_score is not None else -1e9), reverse=True)
+                    recommended_id = rem_feasible[0].option_id
+                else:
+                    recommended_id = None
 
         if ontology_action_bindings:
             for ab in ontology_action_bindings:
@@ -921,12 +1079,17 @@ class GovernedDecisionEngine:
 
         # -- Stage 5: Risk, Refusal & 6-Item Pre-Flight Gate (Gate 5) --------
         t5 = time.monotonic()
-        final_status = "RECOMMENDED" if recommended_id is not None else "REFUSED"
-        refusal_reason = (
-            None
-            if final_status == "RECOMMENDED"
-            else "当前约束条件下不存在任何满足全部硬约束的可行解（可查看最小修复建议作为谈判参考）。"
-        )
+        final_status = "REFUSED" if has_magnitude_anomaly else ("RECOMMENDED" if recommended_id is not None else "REFUSED")
+        if has_magnitude_anomaly:
+            detail_txt = "；".join(dict.fromkeys(magnitude_refusal_msgs[:3]))
+            refusal_reason = (
+                f"疑似输入单位错配或量级异常，系统拒绝输出结论：{detail_txt}。"
+                "请核对输入字段单位（尤其是百分比字段是否误填原始数值）后重新评估。"
+            )
+        elif final_status == "RECOMMENDED":
+            refusal_reason = None
+        else:
+            refusal_reason = "当前约束条件下不存在任何满足全部硬约束的可行解（可查看最小修复建议作为谈判参考）。"
         l3_guardrail_results: list[dict[str, Any]] = []
         if eff_autonomy in ("L3", "L4") and final_status == "RECOMMENDED":
             rec_opt_for_guardrail = next((o for o in final_options if o.option_id == recommended_id), None)
@@ -1296,7 +1459,8 @@ class GovernedDecisionEngine:
         rec = await ports.repository.get_record(decision_id)
         if rec is None:
             raise KeyError(f"决策记录 `{decision_id}` 不存在")
-        req_raw = dict(rec.get("request") or {})
+        allowed_fields = set(DecisionRequest.model_fields.keys())
+        req_raw = {k: v for k, v in (rec.get("request") or {}).items() if k in allowed_fields}
         req_raw["facts"] = {**(rec.get("facts_snapshot") or req_raw.get("facts") or {}), **(facts_override or {})}
         req_raw["policy_overrides"] = {**(req_raw.get("policy_overrides") or {}), **(policy_overrides or {})}
         req_raw["assumptions_override"] = {**(req_raw.get("assumptions_override") or {}), **(assumptions_override or {})}

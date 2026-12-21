@@ -252,7 +252,12 @@ async def run_policy_replay(
         if cancel_event is not None and cancel_event.is_set():
             raise asyncio.CancelledError()
         orig_out = rec.get("output") or {}
-        orig_req_raw = copy.deepcopy(rec.get("request") or {})
+        allowed_fields = set(DecisionRequest.model_fields.keys())
+        orig_req_raw = {
+            k: v
+            for k, v in copy.deepcopy(rec.get("request") or {}).items()
+            if k in allowed_fields
+        }
         if not orig_req_raw:
             continue
 

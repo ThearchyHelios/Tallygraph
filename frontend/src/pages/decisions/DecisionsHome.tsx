@@ -31,6 +31,8 @@ import type {
   FactSourceKind,
   IntakeResult,
   OptimizationPayload,
+  TurnMappedDetail,
+  TurnRejectedMapping,
   Worksheet,
 } from '../../api/decisions'
 import { PageHeader, Spinner, toast } from '../../components/ui'
@@ -76,6 +78,11 @@ export function DecisionsHome() {
   const [factSources, setFactSources] = useState<Record<string, FactSourceKind>>({})
   const [turnPrefillBusy, setTurnPrefillBusy] = useState(false)
   const [turnMissingKeys, setTurnMissingKeys] = useState<string[]>([])
+  const [turnMappedDetails, setTurnMappedDetails] = useState<TurnMappedDetail[]>([])
+  const [turnReferenceHints, setTurnReferenceHints] = useState<Record<string, string>>({})
+  const [turnRejectedMappings, setTurnRejectedMappings] = useState<TurnRejectedMapping[]>([])
+  const [turnPeriodNote, setTurnPeriodNote] = useState<string | null>(null)
+  const [turnMappingConfirmed, setTurnMappingConfirmed] = useState(true)
   const [policyInputs, setPolicyInputs] = useState<Record<string, string>>({})
 
   // 通用约束优化（Wave F1）状态
@@ -145,6 +152,12 @@ export function DecisionsHome() {
       setFactInputs(nextInputs)
       setFactSources(nextSources)
       setTurnMissingKeys(res.missing_keys ?? [])
+      const mapped = res.mapped_details ?? []
+      setTurnMappedDetails(mapped)
+      setTurnReferenceHints(res.reference_hints ?? {})
+      setTurnRejectedMappings(res.rejected_mappings ?? [])
+      setTurnPeriodNote(res.turn_summary?.period_note ?? null)
+      setTurnMappingConfirmed(mapped.length === 0)
     } catch (err) {
       toast.error(err)
     } finally {
@@ -165,11 +178,21 @@ export function DecisionsHome() {
         setFactInputs({})
         setFactSources({})
         setTurnMissingKeys([])
+        setTurnMappedDetails([])
+        setTurnReferenceHints({})
+        setTurnRejectedMappings([])
+        setTurnPeriodNote(null)
+        setTurnMappingConfirmed(false)
         void prefillRunnerFromTurn(model, effTurn)
       } else {
         setFactInputs(buildInitialFactValues(model))
         setFactSources(buildInitialFactSources(model))
         setTurnMissingKeys([])
+        setTurnMappedDetails([])
+        setTurnReferenceHints({})
+        setTurnRejectedMappings([])
+        setTurnPeriodNote(null)
+        setTurnMappingConfirmed(true)
       }
     },
     [activeTurnId, prefillRunnerFromTurn],
@@ -379,7 +402,7 @@ export function DecisionsHome() {
       turn_id: activeTurnId || undefined,
       facts,
       fact_sources: submittedSources,
-      policy,
+      policy_overrides: policy,
     })
   }
 
@@ -585,6 +608,12 @@ export function DecisionsHome() {
               activeTurnId={activeTurnId}
               turnPrefillBusy={turnPrefillBusy}
               turnMissingKeys={turnMissingKeys}
+              turnMappedDetails={turnMappedDetails}
+              turnReferenceHints={turnReferenceHints}
+              turnRejectedMappings={turnRejectedMappings}
+              turnPeriodNote={turnPeriodNote}
+              turnMappingConfirmed={turnMappingConfirmed}
+              onTurnMappingConfirmChange={setTurnMappingConfirmed}
               onPrefillFromTurn={
                 activeTurnId ? () => prefillRunnerFromTurn(selectedModel, activeTurnId) : undefined
               }

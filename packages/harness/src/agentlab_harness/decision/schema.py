@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from typing import Any, Literal
 import uuid
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 DecisionStatus = Literal["RECOMMENDED", "NEEDS_INPUT", "REFUSED"]
 AutonomyLevel = Literal["L1", "L2", "L3", "L4"]
@@ -231,6 +231,8 @@ class StageTraceItem(BaseModel):
 
 
 class DecisionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     request_id: str = Field(default_factory=lambda: f"dec-req-{uuid.uuid4().hex[:12]}")
     decision_domain: str = ""
     method_id: str | None = None

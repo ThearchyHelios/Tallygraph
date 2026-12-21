@@ -708,7 +708,13 @@ class PlatformCatalogPort:
                     tables.append({"datasource": ds.name, "table": clean_t, "label": label or clean_t})
                 if not cat_map:
                     cached_tables = (ds.schema_cache or {}).get("tables") if isinstance(ds.schema_cache, Mapping) else None
-                    if isinstance(cached_tables, list) and cached_tables:
+                    if isinstance(cached_tables, Mapping) and cached_tables:
+                        for tname in list(cached_tables.keys())[:40]:
+                            clean_t = str(tname or "").strip()
+                            if clean_t and (ds.name, clean_t) not in seen:
+                                seen.add((ds.name, clean_t))
+                                tables.append({"datasource": ds.name, "table": clean_t, "label": clean_t})
+                    elif isinstance(cached_tables, list) and cached_tables:
                         for tbl in cached_tables[:40]:
                             tname = str((tbl.get("name") if isinstance(tbl, Mapping) else getattr(tbl, "name", "")) or "").strip()
                             if tname and (ds.name, tname) not in seen:
@@ -718,11 +724,18 @@ class PlatformCatalogPort:
                         try:
                             schema = await introspect(ds)
                             raw_tbls = schema.get("tables") if isinstance(schema, Mapping) else getattr(schema, "tables", None)
-                            for tbl in (raw_tbls or [])[:40]:
-                                tname = str((tbl.get("name") if isinstance(tbl, Mapping) else getattr(tbl, "name", "")) or "").strip()
-                                if tname and (ds.name, tname) not in seen:
-                                    seen.add((ds.name, tname))
-                                    tables.append({"datasource": ds.name, "table": tname, "label": tname})
+                            if isinstance(raw_tbls, Mapping):
+                                for tname in list(raw_tbls.keys())[:40]:
+                                    clean_t = str(tname or "").strip()
+                                    if clean_t and (ds.name, clean_t) not in seen:
+                                        seen.add((ds.name, clean_t))
+                                        tables.append({"datasource": ds.name, "table": clean_t, "label": clean_t})
+                            else:
+                                for tbl in (raw_tbls or [])[:40]:
+                                    tname = str((tbl.get("name") if isinstance(tbl, Mapping) else getattr(tbl, "name", "")) or "").strip()
+                                    if tname and (ds.name, tname) not in seen:
+                                        seen.add((ds.name, tname))
+                                        tables.append({"datasource": ds.name, "table": tname, "label": tname})
                         except Exception:  # noqa: BLE001
                             pass
             return tables
@@ -787,7 +800,7 @@ class PlatformCatalogPort:
             if allowed_sids is not None and m.source_id not in allowed_sids:
                 return None
             ds = await db.get(DataSource, m.source_id)
-            if ds is None or not ds.enabled:
+            if ds is None:
                 return None
             has_date = bool(getattr(m, "date_column", None))
             compiled_sql, _ = compile_metric_sql(
@@ -863,7 +876,7 @@ class PlatformCatalogPort:
             if allowed_sids is not None and m.source_id not in allowed_sids:
                 return None
             ds = await db.get(DataSource, m.source_id)
-            if ds is None or not ds.enabled:
+            if ds is None:
                 return None
             if not getattr(m, "date_column", None):
                 return None

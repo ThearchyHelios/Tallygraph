@@ -19,6 +19,7 @@ ProblemShape = Literal["compare_options", "combinatorial", "diagnostic", "foreca
 ApprovalPolicyKind = Literal["any", "all"]
 ExecutionEnvironmentKind = Literal["ledger_only", "simulated", "live"]
 DistributionSourceKind = Literal["history", "forecast", "ai_assumption", "user_defined"]
+FactRoleKind = Literal["historical_fact", "effect_assumption", "business_param"]
 
 _AUTONOMY_ORDER: dict[str, int] = {"L1": 1, "L2": 2, "L3": 3, "L4": 4}
 
@@ -41,6 +42,7 @@ class FactDef(BaseModel):
     label: str
     unit: str = ""
     dimension: DimensionKind = "unknown"
+    role: FactRoleKind = "historical_fact"
     binding: str | None = None  # metric://... | sql://... | caliber://... ; None 表示待人工填写
     default: float | str | list[dict[str, Any]] | None = None
     required: bool = True
@@ -450,6 +452,7 @@ __all__ = [
     "DecisionRecord",
     "ExploreResult",
     "FactDef",
+    "FactRoleKind",
     "OptionDef",
     "OptionFeasibility",
     "Parameter",
