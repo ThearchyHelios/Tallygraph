@@ -1,0 +1,78 @@
+"""Surface parity and authorization must survive role and source changes."""
+import uuid
+import pytest
+
+from app.api import deps
+from app.core.artifact_store import load
+from app.data.semantic_metrics import get_metric
+from app.db.models import Artifact
+from app.db.models_apps import App, AppGrant, AppVersion
+from tests.test_monitoring_facts import diagnosis
+from tests.test_watch_context import watch_source  # noqa: F401
+
+
+@pytest.mark.asyncio
+async def test_revision_and_claim_trace_require_exact_evidence(watch_source):
+    session, client, _, key = watch_source
+    first = await diagnosis(client, key)
+    run = first["diagnosis_run_id"]
+    claim = next(c for c in first["verified_claims"] if c["kind"] == "contribution" and c["subject"] == "NIGHT")
+    url = f"checks/{run}/claims/{claim['claim_id']}"
+    proof = await client.get(url, params={"revision": 1})
+    assert proof.status_code == 200, proof.text
+    assert proof.json()["claim"] == claim
+    assert proof.json()["facts"][0]["subject"] == "NIGHT"
+    assert proof.json()["facts"][0]["object_path"]["scope"]["factory_code"] == "F01"
+    assert proof.json()["verification_basis"] == "independent_recomputation"
+    assert (await client.get(url + "x")).status_code == 404
+    assert (await client.get(url + "?revision=2")).status_code == 409
+    assert (await client.get(f"checks/{run}?revision=2")).status_code == 409
+    assert (await client.get(f"checks/{run}")).headers["cache-control"] == "no-store"
+    from app.monitoring.projection import authorized_report
+    fresh = await authorized_report(session, run_id=run, principal=deps.current_principal(), current=True)
+    assert fresh["summary_markdown"] == first["summary_markdown"]
+    metric = await get_metric(session, key)
+    metric.version += 1
+    await session.commit()
+    old = (await client.get(f"checks/{run}")).json()
+    assert old["supersession"]["current"] is False
+    from fastapi import HTTPException
+    with pytest.raises(HTTPException) as exc:
+        await authorized_report(session, run_id=run, principal=deps.current_principal(), current=True)
+    assert exc.value.status_code == 409
+    await session.delete(await session.get(Artifact, (load(first["fact_bundle"])["evidence_id"], run)))
+    await session.commit()
+    for route in [url, f"checks/{run}"]:
+        response = await client.get(route)
+        assert response.status_code == 503 and response.json()["code"] == "evidence_unavailable"
+        assert "62.22" not in response.text
+
+
+@pytest.mark.asyncio
+async def test_revoked_reader_cannot_use_known_report_ask_reevaluate_or_artifacts(watch_source, monkeypatch):
+    session, client, source, key = watch_source
+    actor = deps.Principal(username="last_reader", mode="local", role="user", verified=True)
+    monkeypatch.setattr(deps, "auth_mode", lambda: "local")
+    monkeypatch.setattr(deps, "current_principal", lambda: actor)
+    monkeypatch.setattr(deps, "restricted", lambda: True)
+    application = App(id=uuid.uuid4().hex, name="监控", published_version=1, status="active", created_by="admin")
+    version = AppVersion(app_id=application.id, version=1, spec={}, spec_hash="v", pins=[],
+                         bindings={"slots": {"main": {"source_id": source}}})
+    grant = AppGrant(app_id=application.id, principal_kind="user", principal=actor.username, role="use")
+    session.add_all([application, version, grant])
+    await session.commit()
+    report = await diagnosis(client, key)
+    rid = report["diagnosis_run_id"]
+    url = f"checks/{rid}"
+    assert (await client.get(url)).status_code == 200
+    proof = await client.get(url + "/claims/observation.0")
+    assert proof.status_code == 200 and source not in proof.text
+    assert "artifact" not in proof.text and "numerator_sql" not in proof.text
+    assert "fact_bundle" not in report and "ai_narrative_structured" not in report
+    await session.delete(grant)
+    await session.commit()
+    for response in [await client.get(url), await client.get(url + "/claims/observation.0"),
+                     await client.post(url + "/ask", json={"question": "详情"}),
+                     await client.post(url + "/reevaluate", json={"reason": "再看一次"})]:
+        assert response.status_code == 403 and "62.22" not in response.text
+    assert not await deps.can_read_run(actor, rid)

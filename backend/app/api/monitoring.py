@@ -44,6 +44,7 @@ from app.db.models import Artifact, DataSource, Run
 from app.monitoring.ai_runtime import answer_diagnosis_followup, parse_nl_watch_draft
 from app.monitoring.check_sheet import sanitize_report_for_restricted
 from app.monitoring.claims import normalize_event_enrichment
+from app.monitoring.projection import authorized_report, claim_details, visible_metric_keys
 from app.monitoring.demo import init_isolated_demo_env, reset_isolated_demo_env
 from app.monitoring.diagnose import (
     DiagnosisRequest,
@@ -127,7 +128,13 @@ async def _idempotency_begin(
     except MonitoringConflictError as exc:
         raise CodedHTTPException(409, str(exc), exc.code) from None
     if not is_new:
-        return None, JSONResponse(status_code=row.status_code or 200, content=dict(row.response_payload or {}))
+        response = dict(row.response_payload or {})
+        if operation == "monitoring.checks.create" and response.get("diagnosis_run_id"):
+            response = await authorized_report(
+                session, run_id=response["diagnosis_run_id"], principal=deps.current_principal()
+            )
+        return None, JSONResponse(status_code=row.status_code or 200, content=response,
+                                  headers={"Cache-Control": "no-store"})
     return row.id, None
 
 
@@ -718,34 +725,22 @@ async def create_batch_monitoring_check(
 @router.get("/checks/{run_id}")
 async def get_monitoring_check(
     run_id: str,
+    revision: int | None = Query(default=None, ge=1),
     session: AsyncSession = Depends(get_session),
-) -> dict[str, Any]:
-    """Retrieve a sealed diagnosis/check report by `run_id` using existing Run permissions."""
-    run = await session.get(Run, run_id)
-    if run is None:
-        raise HTTPException(status_code=404, detail="找不到对应的指标检查或归因运行记录")
+):
+    result = await authorized_report(session, run_id=run_id, principal=deps.current_principal(), revision=revision)
+    return JSONResponse(_sanitize_legacy_lift_on_read(result), headers={"Cache-Control": "no-store"})
 
-    principal = deps.current_principal()
-    if not await deps.can_read_run(principal, run):
-        raise CodedHTTPException(403, "没有权限查看该指标检查运行记录", "run_forbidden")
 
-    art = (
-        await session.execute(
-            select(Artifact)
-            .where(Artifact.run_id == run_id, Artifact.kind == "diagnosis_report")
-            .order_by(Artifact.created_at.desc())
-            .limit(1)
-        )
-    ).scalars().first()
-    if art is None:
-        raise HTTPException(status_code=404, detail="该运行记录不包含指标诊断报告工件")
-
-    loaded = load_artifact(art.id)
-    if not isinstance(loaded, dict):
-        raise HTTPException(status_code=500, detail="诊断报告工件内容损坏或不可读")
-
-    loaded = _sanitize_legacy_lift_on_read(loaded)
-    return _sanitize_for_restricted(loaded) if deps.restricted() else loaded
+@router.get("/checks/{run_id}/claims/{claim_id}")
+async def get_claim(
+    run_id: str, claim_id: str,
+    revision: int | None = Query(default=None, ge=1),
+    session: AsyncSession = Depends(get_session),
+):
+    result = await claim_details(session, run_id=run_id, claim_id=claim_id, principal=deps.current_principal(),
+                                 revision=revision)
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
 
 # ---------------------------------------------------------------------------
@@ -1548,25 +1543,7 @@ async def _load_authorized_diagnosis_report(
     run_id: str,
     principal: Any,
 ) -> dict[str, Any]:
-    run = await session.get(Run, run_id)
-    if run is None:
-        raise CodedHTTPException(404, "找不到对应的诊断运行记录", "run_not_found")
-    if not await deps.can_read_run(principal, run):
-        raise CodedHTTPException(403, "没有权限读取该诊断记录", "run_forbidden")
-    art = (
-        await session.execute(
-            select(Artifact)
-            .where(Artifact.run_id == run_id, Artifact.kind == "diagnosis_report")
-            .order_by(Artifact.created_at.desc())
-            .limit(1)
-        )
-    ).scalars().first()
-    if art is None:
-        raise CodedHTTPException(404, "该运行记录不包含指标诊断报告工件", "artifact_not_found")
-    loaded = load_artifact(art.id)
-    if not isinstance(loaded, dict):
-        raise CodedHTTPException(500, "诊断报告工件损坏或不可读", "artifact_corrupt")
-    return loaded
+    return await authorized_report(session, run_id=run_id, principal=principal)
 
 
 @router.post("/checks/{run_id}/ask")
@@ -1675,6 +1652,7 @@ async def api_reevaluate_check_report(
     """Re-evaluate a sealed historical diagnosis report under frozen watch version without mutating original artifact."""
     principal = deps.current_principal()
     actor = deps.actor_of(x_actor) or principal.username or "monitoring_user"
+    await authorized_report(session, run_id=run_id, principal=principal)
     try:
         res = await reevaluate_diagnosis_report(
             session,

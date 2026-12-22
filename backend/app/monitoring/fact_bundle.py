@@ -12,8 +12,10 @@ from typing import Any
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.artifact_store import canonical_json, content_hash, load_bounded_local, put_json
+from app.data.engine import masked_columns
+from app.data.rls import rls_cache_tag
 from app.data.semantic_metrics import get_metric
-from app.db.models import Artifact
+from app.db.models import Artifact, DataSource
 from app.monitoring.snapshot_signals import event_stage, report_signals
 
 SCHEMA = "monitoring.evidence.v1"
@@ -181,7 +183,7 @@ def build_facts(inputs: dict, ctx: dict, evidence_id: str, queries: dict) -> dic
     return facts
 
 
-async def seal_facts(session, report, *, tool_context, gate, actor, as_of_utc, budget, reference_source=None):
+async def seal_facts(session, report, *, tool_context, gate, actor, as_of_utc, budget, principal, reference_source=None):
     vc = report["verification_context"]
     run_id = report["diagnosis_run_id"]
     sources = {vc["source_id"], *tool_context.query_source_ids.values()}
@@ -192,11 +194,18 @@ async def seal_facts(session, report, *, tool_context, gate, actor, as_of_utc, b
         metric = await get_metric(session, row["metric_key"])
         children[metric.key] = {"source_id": metric.source_id, "version": metric.version}
         sources.add(metric.source_id)
+    policies = {}
+    for sid in sources:
+        source = await session.get(DataSource, sid)
+        if source is None:
+            raise EvidenceUnavailable
+        policies[sid] = {"rls": rls_cache_tag(source, principal), "masked": sorted(masked_columns(source.options))}
     inputs = _inputs(report)
     context = {
         **{key: report.get(key) for key in DIMENSIONS},
         "source_run_id": run_id, "report_revision": 1, "verification": inputs["verification"],
         "source_id": vc["source_id"], "source_ids": sorted(sources), "factors": children,
+        "source_policies": policies,
         "workspace_id": vc["published_workspace_id"],
         "boundary_id": _digest([vc["published_workspace_id"], vc["source_id"]]),
         "watch_id": gate.get("watch_id"), "observation_id": gate.get("observation_id"),

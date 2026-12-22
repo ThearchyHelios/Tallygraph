@@ -460,6 +460,12 @@ def sanitize_report_for_restricted(report: dict[str, Any]) -> dict[str, Any]:
     _collect_physical_names(report, physical_names)
     out = copy.deepcopy(dict(report))
     out["restricted"] = True
+    for key in ("fact_bundle", "report_artifact", "ai_narrative_structured", "governed_markdown",
+                "historical_review_references", "presentation_hash"):
+        out.pop(key, None)
+    for key in ("verified_claims", "field_review", "limitations", "investigation"):
+        if out.get(key):
+            out[key] = _strip_sensitive_recursive(out[key], physical_names)
 
     for txt_k in ("narrative_markdown", "summary_markdown", "answer"):
         if isinstance(out.get(txt_k), str) and physical_names:
@@ -495,7 +501,8 @@ def sanitize_report_for_restricted(report: dict[str, Any]) -> dict[str, Any]:
             at["stages"] = _strip_sensitive_recursive(at["stages"], physical_names)
         if isinstance(at.get("evidence"), list):
             at["evidence"] = _strip_sensitive_recursive(at["evidence"], physical_names)
-        out["attribution_tree"] = at
+        # The nested tree also contains duplicate raw conclusions and sample rows.
+        out["attribution_tree"] = _strip_sensitive_recursive(at, physical_names)
 
     if isinstance(out.get("dimension_breakdowns"), list):
         out["dimension_breakdowns"] = _strip_sensitive_recursive(out["dimension_breakdowns"], physical_names)

@@ -148,6 +148,11 @@ async def run_readable(principal: Any, run: Any) -> bool:
             return bool(owner) and bool(principal.username) and owner == principal.username
         if builder:
             return True
+        if run.origin_kind == "harness":
+            from app.monitoring.projection import run_sources_readable
+
+            if not await run_sources_readable(session, run.id, principal):
+                return False
         if run.started_by == principal.username:
             return True
         if await _participated(session, principal, run.id):

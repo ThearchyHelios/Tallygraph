@@ -342,7 +342,7 @@ async def execute_metric_diagnosis(
         bundle = await seal_facts(
             session, report, tool_context=ctx, gate=req.trusted_watch_gate or {}, actor=actor_label,
             as_of_utc=as_of_utc, budget=ledger.snapshot(ctx.evidence_catalog)["budget"] if ledger.enabled else None,
-            reference_source=ref_source,
+            reference_source=ref_source, principal=req.principal,
         )
         present(report, bundle)
         # The reevaluation path publishes only after adding the comparison audit.
