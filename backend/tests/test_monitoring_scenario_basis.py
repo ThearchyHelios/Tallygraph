@@ -74,6 +74,14 @@ async def test_summary_and_altered_periods_cannot_become_actuals(watch_source, s
         cursor[path[-1]] = value
         card, gaps = baseline(copy, bundle)
         assert card is None and gaps, path
+    # Published model rounds to two decimals, independent count card keeps four.
+    bundle["context"]["workspace_id"] = "demo"
+    report["verification_context"]["reconcile_spec_source"] = "published_model"
+    report["reconciliation"]["target"]["value"] = "62.2200"
+    bundle["facts"]["target"]["value"] = "62.22"
+    assert baseline(report, bundle)[0]["display"] == "62.22"
+    report["reconciliation"]["target"]["independent_value"] = "62.2200"
+    assert baseline(report, bundle)[0] is None
     missing = await diagnosis(client, key, reconcile_spec=None)
     unsupported = await client.get(f"checks/{missing['diagnosis_run_id']}/scenarios")
     assert unsupported.json()["state"] == "unsupported" and unsupported.json()["gaps"]

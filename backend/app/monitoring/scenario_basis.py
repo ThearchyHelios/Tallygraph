@@ -96,8 +96,14 @@ def baseline(report: dict, bundle: dict | None) -> tuple[dict | None, list[str]]
         if not 0 <= n <= d or not d:
             raise ValueError
         ratio = reconcile_ratio_values(n, d).value
-        if ratio is None or any(Decimal(str(v)) != Decimal(_round_dec(ratio, "0.0001"))
-                                for v in (target["independent_value"], target["value"], fact["value"])):
+        # Published model SQL rounds to 2 places; independent reconciliation stores
+        # 4. Require exact matches at both declared precisions, never a user tolerance.
+        exact = Decimal(_round_dec(ratio, "0.0001"))
+        primary = {exact}
+        if ctx.get("workspace_id") and report["verification_context"].get("reconcile_spec_source") == "published_model":
+            primary.add(Decimal(_round_dec(ratio)))
+        if (Decimal(str(target["independent_value"])) != exact or Decimal(str(target["value"])) not in primary
+                or Decimal(str(fact["value"])) != Decimal(str(target["value"]))):
             gaps.append("零干预回代与封存值不符，请复核原口径。")
     except (KeyError, InvalidOperation, ValueError):
         gaps.append("需映射整数净数量和固定总量，分母必须为正且不小于分子。")
