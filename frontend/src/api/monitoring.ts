@@ -575,6 +575,12 @@ export interface DiagnosisReport {
     unexplained_residual: number | null
     unexplained_notes: string[]
     queries_used: number
+    prerequisite_queries_used?: number
+    total_source_requests?: number
+    query_snapshot_count?: number
+    stopped_stage?: string
+    source_requests_by_stage?: Record<string, number>
+    llm_calls_by_stage?: Record<string, number>
     depth_used: number
     llm_calls_used: number
     elapsed_seconds: number

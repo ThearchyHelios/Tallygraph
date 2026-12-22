@@ -260,7 +260,7 @@ export function MonitoringAttributionDetailPage() {
       toast.ok(
         res.status === 'blocked_by_data_quality'
           ? '核对检查已完成：检测到数据质量/口径阻断项，已阻止错误归因'
-          : '指标检查与归因单已完成并封存',
+          : res.status === 'budget_limited' ? '诊断预算不足，已保留本次核验记录' : '指标检查与归因单已完成并封存',
       )
       navigate(`/monitoring/checks/${res.diagnosis_run_id}`)
     } catch (e) {
@@ -952,7 +952,9 @@ export function MonitoringAttributionDetailPage() {
                           </li>
                         ) : (
                           <li className="text-dim">
-                            {report.status === 'blocked_by_data_quality' || report.mode === 'check' || report.attribution_tree == null
+                            {report.status === 'budget_limited'
+                              ? '诊断已达预算上限，事件取证未完成。'
+                              : report.status === 'blocked_by_data_quality' || report.mode === 'check' || report.attribution_tree == null
                               ? '尚未执行事件核查：因前置数据质量/口径核对被阻断或当前仅执行纯核对检查，未发起事件取证（不等同于已查无记录）。'
                               : unverifiableEventBindings.length > 0
                                 ? '事件归属无法核实：已按安全边界停止跨上级关联取证（详见第 4 栏）。'
@@ -1611,12 +1613,24 @@ export function MonitoringAttributionDetailPage() {
                       <span className="font-semibold text-fg">自主调查执行审计轨迹</span>
                       <div className="flex flex-wrap gap-3 text-2xs text-dim tnum">
                         <span>模式：<b className="mono text-fg">{report.investigation.investigation_mode || report.investigation.planner_mode}</b></span>
-                        <span>查询 {report.investigation.queries_used}/{String(report.investigation.budget?.max_queries ?? '—')}</span>
+                        {report.investigation.total_source_requests != null && (
+                          <>
+                            <span>数据源总请求 {report.investigation.total_source_requests}/{String(report.investigation.budget?.max_source_requests ?? '不限')}</span>
+                            <span>独立核验 {report.investigation.prerequisite_queries_used ?? '—'}</span>
+                            <span>证据快照 {report.investigation.query_snapshot_count ?? '—'}</span>
+                          </>
+                        )}
+                        <span>归因查询 {report.investigation.queries_used}/{String(report.investigation.budget?.max_queries ?? '—')}</span>
                         <span>深度 {report.investigation.depth_used}/{String(report.investigation.budget?.max_depth ?? '—')}</span>
                         <span>模型调用 {report.investigation.llm_calls_used}/{String(report.investigation.budget?.max_llm_calls ?? '—')}</span>
                         <span>停止原因：<b className="mono text-fg">{report.investigation.stop_reason}</b></span>
                       </div>
                     </div>
+                    {report.status === 'budget_limited' && (
+                      <p role="status" className="mt-2 text-warn" data-testid="diagnosis-budget-limited">
+                        预算不足，诊断已暂停取证。已核验的信息仍可查看，调整预算后可重新诊断。
+                      </p>
+                    )}
                     {report.investigation.steps.length > 0 && (
                       <ol className="mt-2 space-y-1.5 text-2xs text-dim">
                         {report.investigation.steps.map((st, idx) => (

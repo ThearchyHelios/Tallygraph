@@ -20,6 +20,8 @@ Strict guarantees:
 """
 from __future__ import annotations
 
+import math
+
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
@@ -247,18 +249,29 @@ def validate_policy_config(
                 "message": "对比类监控规则必须明确指定变化阈值（如 drop_pp、drop_pct、rise_pp、rise_pct 或 threshold_delta）",
             })
 
-    if bud:
-        if bud.get("max_queries") is not None and int(bud["max_queries"]) < 1:
-            issues.append({"code": "invalid_budget", "field": "budget.max_queries", "blocking": True, "message": "budget.max_queries 必须 >= 1"})
-        if bud.get("max_seconds") is not None and float(bud["max_seconds"]) < 5:
-            issues.append({"code": "invalid_budget", "field": "budget.max_seconds", "blocking": True, "message": "budget.max_seconds 必须 >= 5"})
-        if bud.get("max_depth") is not None and int(bud["max_depth"]) < 0:
-            issues.append({"code": "invalid_budget", "field": "budget.max_depth", "blocking": True, "message": "budget.max_depth 不能为负"})
-        if bud.get("max_hops") is not None and int(bud["max_hops"]) < 0:
-            issues.append({"code": "invalid_budget", "field": "budget.max_hops", "blocking": True, "message": "budget.max_hops 不能为负"})
-        if bud.get("max_llm_calls") is not None and int(bud["max_llm_calls"]) < 0:
-            issues.append({"code": "invalid_budget", "field": "budget.max_llm_calls", "blocking": True, "message": "budget.max_llm_calls 不能为负"})
+    issues.extend(validate_budget_limits(bud, seconds_minimum=5))
+    return issues
 
+
+def validate_budget_limits(budget: Mapping[str, Any], *, seconds_minimum: float = 1) -> list[dict[str, Any]]:
+    """Apply identical admission rules to an ad hoc check and a frozen watch."""
+    issues = []
+    for field, floor in {
+        "max_queries": 1, "max_depth": 0, "max_hops": 0, "max_source_requests": 0,
+        "max_llm_calls": 0, "max_seconds": seconds_minimum,
+    }.items():
+        value = budget.get(field)
+        if value is None:
+            continue
+        try:
+            numeric = float(value) if field == "max_seconds" else int(str(value))
+            if isinstance(value, bool) or not math.isfinite(numeric) or numeric < floor:
+                raise ValueError
+        except (TypeError, ValueError, OverflowError):
+            issues.append({
+                "code": "invalid_budget", "field": f"budget.{field}", "blocking": True,
+                "message": f"请为 {field} 指定不小于 {floor:g} 的有效" + ("秒数" if field == "max_seconds" else "整数"),
+            })
     return issues
 
 

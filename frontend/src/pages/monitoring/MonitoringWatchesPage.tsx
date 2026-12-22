@@ -72,6 +72,7 @@ interface WatchFormState {
   require_verified_trust: boolean
   investigation_mode: 'deterministic' | 'ai_assisted' | 'autonomous'
   max_queries: number
+  max_source_requests: number | ''
   max_depth: number
   max_hops: number
   max_seconds: number
@@ -106,6 +107,7 @@ const DEFAULT_FORM: WatchFormState = {
   require_verified_trust: false,
   investigation_mode: 'ai_assisted',
   max_queries: 12,
+  max_source_requests: '',
   max_depth: 2,
   max_hops: 1,
   max_seconds: 60,
@@ -163,6 +165,7 @@ function buildDraftConfigFromForm(f: WatchFormState): Record<string, unknown> {
     rule,
     budget: {
       max_queries: f.max_queries,
+      max_source_requests: f.max_source_requests === '' ? null : f.max_source_requests,
       max_depth: f.max_depth,
       max_hops: f.max_hops,
       max_seconds: f.max_seconds,
@@ -314,6 +317,7 @@ export function MonitoringWatchesPage() {
             require_verified_trust: Boolean(dc.require_verified_trust),
             investigation_mode: (String(bud.investigation_mode ?? 'ai_assisted') as WatchFormState['investigation_mode']),
             max_queries: Number(bud.max_queries ?? 12),
+            max_source_requests: bud.max_source_requests == null ? '' : Number(bud.max_source_requests),
             max_depth: bud.max_depth != null ? Number(bud.max_depth) : 2,
             max_hops: bud.max_hops != null ? Number(bud.max_hops) : 1,
             max_seconds: bud.max_seconds != null ? Number(bud.max_seconds) : 60,
@@ -405,6 +409,7 @@ export function MonitoringWatchesPage() {
       require_verified_trust: Boolean(cfg.require_verified_trust),
       investigation_mode: (String(bud.investigation_mode ?? 'ai_assisted') as WatchFormState['investigation_mode']),
       max_queries: Number(bud.max_queries ?? 12),
+      max_source_requests: bud.max_source_requests == null ? '' : Number(bud.max_source_requests),
       max_depth: bud.max_depth != null ? Number(bud.max_depth) : 2,
       max_hops: bud.max_hops != null ? Number(bud.max_hops) : 1,
       max_seconds: bud.max_seconds != null ? Number(bud.max_seconds) : 60,
@@ -455,6 +460,7 @@ export function MonitoringWatchesPage() {
         require_verified_trust: Boolean(dc.require_verified_trust),
         investigation_mode: (String(bud.investigation_mode ?? 'ai_assisted') as WatchFormState['investigation_mode']),
         max_queries: Number(bud.max_queries ?? 12),
+        max_source_requests: bud.max_source_requests == null ? '' : Number(bud.max_source_requests),
         max_depth: bud.max_depth != null ? Number(bud.max_depth) : 2,
         max_hops: bud.max_hops != null ? Number(bud.max_hops) : 1,
         max_seconds: bud.max_seconds != null ? Number(bud.max_seconds) : 60,
@@ -1016,7 +1022,7 @@ export function MonitoringWatchesPage() {
                                     to={`/monitoring/checks/${o.diagnosis_run_id}`}
                                     className="text-2xs font-medium text-accent hover:underline"
                                   >
-                                    查看归因
+                                    {o.diagnosis_status === 'skipped_budget' ? '预算不足 · 查看记录' : '查看归因'}
                                   </Link>
                                 ) : (
                                   <span className="text-2xs text-faint">{o.diagnosis_status}</span>
@@ -1359,28 +1365,41 @@ export function MonitoringWatchesPage() {
                   <option value="2">2 期（异常当期及前 2 期）</option>
                 </select>
               </div>
-              <div className="sm:col-span-2 grid grid-cols-5 gap-2">
+              <div className="sm:col-span-2 grid grid-cols-2 gap-2 sm:grid-cols-3">
+                <label>
+                  <span className="mb-1 block text-2xs text-dim">诊断总请求上限（含核验）</span>
+                  <input
+                    type="number" min={0} step={1} className="field tnum" placeholder="不额外限制"
+                    data-testid="watch-max-source-requests"
+                    value={form.max_source_requests}
+                    onChange={(e) => setForm({ ...form, max_source_requests: e.target.value === '' ? '' : Number(e.target.value) })}
+                  />
+                </label>
                 <div>
-                  <label className="mb-1 block text-2xs text-dim">max_queries</label>
+                  <label className="mb-1 block text-2xs text-dim">归因查询上限</label>
                   <input type="number" min={1} className="field tnum" value={form.max_queries} onChange={(e) => setForm({ ...form, max_queries: Number(e.target.value) })} />
                 </div>
                 <div>
-                  <label className="mb-1 block text-2xs text-dim">max_depth (可为0)</label>
+                  <label className="mb-1 block text-2xs text-dim">最大调查深度</label>
                   <input type="number" min={0} className="field tnum" value={form.max_depth} onChange={(e) => setForm({ ...form, max_depth: Number(e.target.value) })} />
                 </div>
                 <div>
-                  <label className="mb-1 block text-2xs text-dim">max_hops (可为0)</label>
+                  <label className="mb-1 block text-2xs text-dim">最多跨对象层数</label>
                   <input type="number" min={0} max={3} className="field tnum" value={form.max_hops} onChange={(e) => setForm({ ...form, max_hops: Number(e.target.value) })} />
                 </div>
                 <div>
-                  <label className="mb-1 block text-2xs text-dim">max_seconds</label>
+                  <label className="mb-1 block text-2xs text-dim">诊断时限（秒）</label>
                   <input type="number" min={5} max={300} className="field tnum" value={form.max_seconds} onChange={(e) => setForm({ ...form, max_seconds: Number(e.target.value) })} />
                 </div>
                 <div>
-                  <label className="mb-1 block text-2xs text-dim">max_llm_calls (可为0)</label>
+                  <label className="mb-1 block text-2xs text-dim">模型调用上限</label>
                   <input type="number" min={0} className="field tnum" value={form.max_llm_calls} onChange={(e) => setForm({ ...form, max_llm_calls: Number(e.target.value) })} />
                 </div>
               </div>
+              <p className="sm:col-span-2 text-2xs leading-relaxed text-dim">
+                每次诊断单独计量。总请求包括独立核验、归因取数和分页，触发诊断的监控检查另计。
+                总上限填 0 将阻止诊断取数，证据快照不重复计次。
+              </p>
               <div className="sm:col-span-2 flex flex-wrap items-center justify-between gap-3 rounded-lg border bg-elev/40 px-3 py-2.5">
                 <div className="flex flex-wrap items-center gap-4">
                   <label className="inline-flex items-center gap-2 text-xs text-fg">

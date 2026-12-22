@@ -354,7 +354,8 @@ async def attach_diagnosis_to_incident(
 ) -> MetricIncident:
     """Attach a sealed diagnosis run to the incident and advance to `pending_review` if still detected."""
     old_state = incident.state
-    new_state = "pending_review" if old_state in ("detected", "ongoing", "reopened") else old_state
+    limited = diagnosis_report.get("status") == "budget_limited"
+    new_state = "pending_review" if not limited and old_state in ("detected", "ongoing", "reopened") else old_state
     run_id = str(diagnosis_report.get("diagnosis_run_id") or "")
     incident.latest_diagnosis_run_id = run_id or incident.latest_diagnosis_run_id
     incident.summary_fact_card = dict(diagnosis_report.get("fact_card") or {})
@@ -373,11 +374,12 @@ async def attach_diagnosis_to_incident(
         session,
         incident_id=incident.id,
         request_id=f"diag:{obs.id}:{run_id[:12]}",
-        action="diagnosed",
+        action="budget_limited" if limited else "diagnosed",
         from_state=old_state,
         to_state=new_state,
         actor=actor,
-        reason=f"已完成自主归因诊断（Run {run_id[:8]}），等待业务人员人工复核。",
+        reason=("诊断预算不足，取证未完成，调整预算后可重新诊断。" if limited else
+                f"已完成自主归因诊断（Run {run_id[:8]}），等待业务人员人工复核。"),
         evidence_refs=list(diagnosis_report.get("evidence_refs") or [])[:12],
         observation_id=obs.id,
         diagnosis_run_id=run_id or None,

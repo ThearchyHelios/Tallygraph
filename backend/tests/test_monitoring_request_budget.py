@@ -86,3 +86,57 @@ async def test_concurrent_diagnoses_share_no_budget_and_last_slot_is_atomic():
         assert budget.queries_used == cap
 
     await asyncio.gather(run(1), run(3), run(7))
+
+
+@pytest.mark.asyncio
+async def test_budget_from_api_applies_to_checks_previews_and_scheduled_diagnosis(tmp_path):
+    from httpx import ASGITransport, AsyncClient
+    from sqlalchemy import select
+    from app.db.base import SessionLocal
+    from app.db.models_monitoring import MetricIncidentEvent, MetricObservation, MetricWatch
+    from app.main import app
+    from app.monitoring.store import transition_watch_state
+    from app.monitoring.worker import monitoring_scheduler_tick
+    from tests.test_monitoring_continuous_lifecycle import _sh_utc
+
+    async with isolated_sqlite_app_db(tmp_path) as session:
+        path = tmp_path / "limits.db"
+        _build_mfg_edge_sqlite(path)
+        _, key = await _register_mfg_metric_and_factors(session, path)
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test/api/monitoring/") as client:
+            body = dict(metric_key=key, scope={"factory_code": "F01", "line_code": "L01"}, mode="check",
+                        base_period="2026-11-23", target_period="2026-11-30", reconcile_spec=MFG_RECONCILE_SPEC)
+            for invalid in (-1, "oops", False, 1.5):
+                response = await client.post("checks?background=false", json={
+                    **body, "budget": {"max_source_requests": invalid},
+                })
+                assert response.status_code == 422, response.text
+            zero = {"max_source_requests": 0, "max_llm_calls": 0, "max_queries": 2}
+            result = (await client.post("checks?background=false", json={**body, "budget": zero})).json()
+            assert result["status"] == "budget_limited"
+            assert result["investigation"]["total_source_requests"] == 0
+            report = (await client.post("checks?background=false", json=body)).json()
+            run_id = report["diagnosis_run_id"]
+            cfg = (await client.get(f"checks/{run_id}/watch-draft")).json()["draft_config"]
+            cfg["budget"] = zero
+            cfg["rule"]["consecutive"] = 1
+            prev = (await client.post("watches/preview-draft", json={"config": cfg})).json()
+            assert prev["valid"] and prev["budget_preview"]["max_source_requests"] == 0
+            assert "limited_source_budget" in {w["code"] for w in prev["warnings"]}
+            draft = (await client.post("watches", json={
+                "metric_key": key, "name": "受限诊断", "draft_config": cfg, "from_check_run_id": run_id,
+            })).json()
+            wid = draft["id"]
+            version = await client.post(f"watches/{wid}/versions", json={"expected_revision": draft["revision"]})
+            assert version.status_code == 201 and version.json()["budget"]["max_source_requests"] == 0
+            async with SessionLocal() as s:
+                watch = await s.get(MetricWatch, wid)
+                await transition_watch_state(s, watch_id=wid, expected_revision=watch.revision,
+                                             target_state="shadow", version=1, now=_sh_utc("2026-12-01", 7))
+            await monitoring_scheduler_tick(now=_sh_utc("2026-12-01"))
+            async with SessionLocal() as s:
+                obs = (await s.scalars(select(MetricObservation).where(MetricObservation.watch_id == wid))).one()
+                assert obs.gate_status == "breached" and obs.diagnosis_status == "skipped_budget"
+                assert obs.diagnosis_run_id
+                actions = set(await s.scalars(select(MetricIncidentEvent.action)))
+                assert "budget_limited" in actions and "diagnosed" not in actions

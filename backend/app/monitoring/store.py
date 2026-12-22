@@ -426,6 +426,9 @@ async def validate_watch_config(
         )
     )
 
+    if any(i.get("code") == "invalid_budget" for i in issues):
+        return {"valid": False, "issues": issues, "warnings": warnings}
+
     # Validate optional cron & timezone
     tz_name = str(config.get("timezone") or "Asia/Shanghai")
     try:
@@ -460,6 +463,10 @@ async def validate_watch_config(
 
     bud_raw = config.get("budget") if isinstance(config.get("budget"), Mapping) else {}
     max_llm_calls = max(0, opt_int(bud_raw, "max_llm_calls", 3))
+    total_limit = opt_int(bud_raw, "max_source_requests", 0) if bud_raw.get("max_source_requests") is not None else None
+    if total_limit is not None and total_limit < 2:
+        warnings.append({"code": "limited_source_budget",
+                         "message": "总请求上限可能不足以完成两期核验。到达上限时将停止诊断并标记预算不足。"})
     raw_inv_mode = str(
         (bud_raw or {}).get("investigation_mode")
         or config.get("investigation_mode")
@@ -518,6 +525,7 @@ async def validate_watch_config(
         "restricted": is_restricted,
         "permitted_source_count": len(permitted_source_ids) if permitted_source_ids is not None else None,
         "budget_preview": {
+            "max_source_requests": total_limit,
             "max_queries": max(1, opt_int(bud_raw, "max_queries", 12)),
             "max_depth": max(0, opt_int(bud_raw, "max_depth", 2)),
             "max_hops": max(0, opt_int(bud_raw, "max_hops", 1)),
@@ -557,6 +565,7 @@ async def create_watch(
 
     val = await validate_watch_config(session, config=cfg, principal=principal)
     blocking_create_codes = (
+        "invalid_budget",
         "metric_not_found",
         "datasource_inactive",
         "monitoring_forbidden",

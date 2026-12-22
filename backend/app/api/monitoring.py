@@ -30,7 +30,7 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from fastapi.responses import JSONResponse, PlainTextResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -157,6 +157,15 @@ class MonitoringCheckIn(BaseModel):
     require_verified_trust: bool = False
     investigation_mode: Literal["deterministic", "ai_assisted", "autonomous"] = "deterministic"
     budget: dict[str, Any] | None = None
+
+    @field_validator("budget")
+    @classmethod
+    def check_limits(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        from app.monitoring.policy import validate_budget_limits
+
+        if problems := validate_budget_limits(value or {}):
+            raise ValueError(problems[0]["message"])
+        return value
 
 
 class BatchCheckPeriodPairIn(BaseModel):
@@ -378,7 +387,7 @@ async def create_monitoring_check(
                 "mode": payload.investigation_mode,
                 "budget": dict(payload.budget or {}),
             }
-            if payload.mode == "diagnose" and (payload.investigation_mode != "deterministic" or payload.budget)
+            if payload.budget or (payload.mode == "diagnose" and payload.investigation_mode != "deterministic")
             else None
         ),
     )

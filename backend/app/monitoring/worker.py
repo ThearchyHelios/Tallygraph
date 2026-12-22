@@ -1180,11 +1180,10 @@ async def process_claimed_observation(
         return {"ok": False, "status": "stale_watch"}
     obs.diagnosis_run_id = str(diagnosis_report.get("diagnosis_run_id") or "")
     obs.run_id = obs.diagnosis_run_id
-    obs.diagnosis_status = (
-        "skipped_quality"
-        if diagnosis_report.get("status") == "blocked_by_data_quality"
-        else "completed"
-    )
+    obs.diagnosis_status = {
+        "budget_limited": "skipped_budget",
+        "blocked_by_data_quality": "skipped_quality",
+    }.get(diagnosis_report.get("status"), "completed")
     obs.lease_until = None
     obs.last_error = None
     obs.updated_at = utcnow()
@@ -1199,17 +1198,18 @@ async def process_claimed_observation(
             diagnosis_report=diagnosis_report,
             actor="monitoring_worker",
         )
-        notify_dec = await evaluate_and_dispatch_notification(
-            session,
-            watch=watch,
-            ver=ver,
-            incident=inc,
-            event_kind="incident.diagnosed",
-            period=obs.period_end,
-            trust_level=obs.trust_level,
-            is_replay=False,
-            sender_fn=sender_fn,
-        )
+        if obs.diagnosis_status == "completed":
+            notify_dec = await evaluate_and_dispatch_notification(
+                session,
+                watch=watch,
+                ver=ver,
+                incident=inc,
+                event_kind="incident.diagnosed",
+                period=obs.period_end,
+                trust_level=obs.trust_level,
+                is_replay=False,
+                sender_fn=sender_fn,
+            )
 
     await session.commit()
     return {
