@@ -55,7 +55,9 @@ async def read_sheet(session, scenario_id, principal):
         raise CodedHTTPException(404, "没有可见的工作表。", "not_visible")
     card, _ = await read_basis(session, item.run_id, principal)
     control, current = await latest(session, item.run_id, "control"), await latest(session, item.run_id, "sheet")
-    return {**view(item), "state": state(item, card, control, current)}
+    from app.monitoring.scenario_decisions import attach
+
+    return await attach(session, {**view(item), "state": state(item, card, control, current)}, principal)
 
 
 async def workspace(session, run_id, principal):
@@ -66,10 +68,12 @@ async def workspace(session, run_id, principal):
     history = list(await session.scalars(select(ScenarioRevision).where(
         ScenarioRevision.run_id == run_id, ScenarioRevision.kind == "sheet"
     ).order_by(ScenarioRevision.revision.desc()).limit(24)))
+    from app.monitoring.scenario_decisions import attach
+
     sheet = history[0] if history else None
     return {"enabled": True, "state": "ready" if card else "unsupported", "baseline": card, "gaps": gaps,
             "history": [{"id": r.id, "revision": r.revision, "changed": r.body["changed"]} for r in history],
-            "sheet": {**view(sheet), "state": state(sheet, card, control, sheet)} if sheet else None,
+            "sheet": await attach(session, {**view(sheet), "state": state(sheet, card, control, sheet)}, principal) if sheet else None,
             "can_configure": principal.at_least("admin"), "control_revision": control.revision if control else 0,
             "control": view(control) if control and card and control.basis == card["fingerprint"] else None}
 

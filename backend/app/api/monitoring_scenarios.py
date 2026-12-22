@@ -91,3 +91,17 @@ async def compare(run_id: str, payload: Compare, key: Key, session: AsyncSession
 @router.get("/scenarios/{scenario_id}")
 async def inspect_scenario(scenario_id: str, session: AsyncSession = Depends(get_session)):
     return await scenarios.read_sheet(session, scenario_id, deps.current_principal())
+
+
+class Decision(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_revision: Count
+    choice: Literal["baseline", "supplement", "low", "high"]
+    reason: Text
+
+
+@router.post("/scenarios/{scenario_id}/decisions")
+async def decide(scenario_id: str, payload: Decision, key: Key, session: AsyncSession = Depends(get_session)):
+    from app.monitoring.scenario_decisions import choose
+
+    return await choose(session, scenario_id, deps.current_principal(), payload, key)

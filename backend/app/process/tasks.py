@@ -572,6 +572,8 @@ async def respond(task_id: str, principal: Any, *, decision: Any, values: dict[s
         if task is None:
             raise TaskRefused("待办不存在，所属的运行可能已被删除", status_code=404)
         _refuse_key(task, principal)
+        if task.node_id == "scenario_review" and (task.form or {}).get("format") == "agentlab.scenario_approval/1":
+            raise TaskRefused("请在归因详情的情景对比中核对方案修订后审批。", code="scenario_review_required")
         if task.kind == "reconcile":
             return await _respond_reconcile(session, task, principal, decision, values, note)
         if task.kind == REVIEW_KIND:
