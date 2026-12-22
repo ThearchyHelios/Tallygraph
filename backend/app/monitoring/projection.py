@@ -184,11 +184,22 @@ async def resolve_report(session, *, run_id: str, principal, current=False, revi
         if reason == "current":
             report["field_review"] = await _review(session, run_id, ctx)
     else:
-        report.update(evidence_status="legacy", verified_claims=[], limitations=["历史报告未逐条核验。"])
-        report["summary_markdown"] = "历史报告未逐条核验。请重新检查后使用量化结论。"
-        report.pop("governed_markdown", None)
-        report.pop("ai_narrative_structured", None)
-        report["historical_review_references"] = []
+        # Keep the original artifact for authorized re-evaluation. In historical
+        # views no duplicated prose, observations or cards can certify themselves.
+        report = {k: report.get(k) for k in (
+            "diagnosis_run_id", "metric_key", "metric_name", "metric_version", "scope", "scope_label",
+            "unit", "timezone", "time_grain", "base_period", "target_period", "supersession",
+        )}
+        note = "历史报告未逐条核验。请重新检查后使用量化结论。"
+        report.update(
+            ok=True, status="historical", verdict="unverified", evidence_status="legacy",
+            summary_markdown=note, limitations=[note], verified_claims=[], independently_verified=False,
+            trust_level="unverified_observational", base_value=None, target_value=None, delta=None,
+            manifest_hash="", definition_hash="", evidence_refs=[], fact_card={},
+            narrative_guard_violations=[], historical_review_references=[], investigation=None,
+            conclusions={"verified_facts": [], "quantified_contributions": [], "evidenced_associations": [],
+                         "pending_verification": [{"claim": note, "action": "重新检查"}]},
+        )
     if report.get("evidence_status") in ("legacy", "observation_only", "no_baseline"):
         report["dimension_breakdowns"] = []
         report["factor_decomposition"] = {"performed": False, "status": "not_verified", "factors": []}
@@ -204,8 +215,6 @@ async def resolve_report(session, *, run_id: str, principal, current=False, revi
             }
         else:
             report["attribution_tree"] = None
-        if report.get("evidence_status") == "legacy":
-            report["investigation"] = None
         if isinstance(report.get("conclusions"), dict):
             report["conclusions"]["quantified_contributions"] = []
     if restricted(principal):

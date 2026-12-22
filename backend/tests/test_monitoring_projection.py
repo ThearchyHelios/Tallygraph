@@ -110,3 +110,35 @@ async def test_frozen_scope_parity_and_independently_sealed_followup(watch_sourc
     await session.commit()
     assert (await client.get(f"checks/{rid}")).status_code == 403
     assert rid not in (await client.get("reports/weekly")).text
+
+
+@pytest.mark.asyncio
+async def test_old_report_cannot_publish_unverified_fields_via_weekly_or_followup(watch_source):
+    from app.core.artifact_store import put_json
+    from app.db.models import Run
+
+    session, client, _, key = watch_source
+    old = load((await diagnosis(client, key))["report_artifact"])
+    for field in ("fact_bundle", "evidence_version", "report_revision", "report_complete",
+                  "verified_claims", "presentation_hash", "evidence_status", "claim_policy", "verification_context"):
+        old.pop(field, None)
+    rid = old["diagnosis_run_id"] = uuid.uuid4().hex
+    stale = "旧错误断言 DAY"
+    old["fact_card"]["top_contributor"] = stale
+    old["conclusions"]["verified_facts"][0]["claim"] = stale
+    old["conclusions"]["evidenced_associations"][0]["claim"] = stale
+    old["field_review"] = {"confirmed_reason": {"reason": stale}}
+    session.add(Run(id=rid, workflow_id=None, status="succeeded", origin_kind="monitoring_check"))
+    await session.commit()
+    await put_json(old, kind="diagnosis_report", run_id=rid, node_id="agent1")
+    historical = (await client.get("checks/" + rid)).json()
+    assert "未逐条核验" in historical["summary_markdown"] and historical["evidence_status"] == "legacy"
+    assert not historical["conclusions"]["verified_facts"] and not historical["fact_card"]
+    assert not historical["independently_verified"] and historical["delta"] is None
+    weekly = (await client.get("reports/weekly")).json()
+    entry = next(c for c in weekly["standalone_checks"] if c["run_id"] == rid)
+    assert entry["trust_level"] == "unverified_observational" and not entry["event_clues_count"]
+    followup = await client.post(f"checks/{rid}/ask", json={"question": "有哪些事件线索？"})
+    assert followup.is_success and "未逐条核验" in followup.text
+    for surface in (historical, weekly, followup.json()):
+        assert stale not in str(surface)

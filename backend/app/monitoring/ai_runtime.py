@@ -1368,6 +1368,10 @@ async def answer_diagnosis_followup(
         )
 
     deterministic_answer = "\n".join(answer_lines)
+    if report.get("evidence_status") == "legacy":
+        deterministic_answer = report["summary_markdown"]
+        frozen_points = []
+        exploration_offered = False
     final_answer = deterministic_answer
     answer_mode = "deterministic_grounded"
     meter = Meter()
