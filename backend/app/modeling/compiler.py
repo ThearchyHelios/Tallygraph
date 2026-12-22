@@ -259,6 +259,20 @@ def infer_semantic_blueprint(
         None,
     )
 
+    for role in ("start_ts_column", "end_ts_column", "denominator_day_column"):
+        if explicit.get(role) and explicit[role] not in fcols:
+            return None
+    start_ts_col = explicit.get("start_ts_column") or start_ts_col
+    end_ts_col = explicit.get("end_ts_column") or end_ts_col
+    calendar = None
+    if explicit.get("calendar_table"):
+        cols = (schema_profile.get("tables") or {}).get(explicit["calendar_table"], [])
+        scope = explicit.get("calendar_scope_columns") or {}
+        if (explicit.get("calendar_date_column") in cols and explicit.get("calendar_period_column") in cols
+                and all(f in fcols and c in cols for f, c in scope.items())):
+            calendar = {"table": explicit["calendar_table"], "source_day": explicit["calendar_date_column"],
+                        "period": explicit["calendar_period_column"], "scope": scope}
+
     # Pre-identify spec-mentioned & AI-mapped measure columns so renamed measures (e.g. `max_by_team`)
     # are NEVER mistakenly classified into `dim_cols`!
     pre_spec_measures = {
@@ -518,7 +532,8 @@ def infer_semantic_blueprint(
         "numerator_col": num_col,
         "denominator_col": primary_denom,
         "denominator_shift_col": denom_shift_col,
-        "denominator_day_col": denom_day_col,
+        "denominator_day_col": explicit.get("denominator_day_column") or denom_day_col,
+        "calendar": calendar,
         "denominator_is_capacity_ceiling": denom_is_capacity_ceiling,
         "intermediate_col": intermediate_col,
         "deduction": ded_info if use_deduction else None,

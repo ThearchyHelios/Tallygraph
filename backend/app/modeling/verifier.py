@@ -642,6 +642,32 @@ async def _check_interval_boundaries(
     plan = spec.period_assignment
     if not plan:
         return {**out, "detail": "缺少时间归属规则。"}
+    if plan.calendar:
+        from datetime import date
+        from app.monitoring.reconcile import fact_period_source
+
+        out.update(code="calendar_mapping", label="业务日历覆盖与唯一性")
+        try:
+            fact, assigned = fact_period_source(source, spec)
+            where = f" WHERE ({spec.valid_filter_sql})" if spec.valid_filter_sql else ""
+            sql = (f"SELECT {assigned}, COUNT(*) FROM {fact} r{where} GROUP BY {assigned}")
+            result = await run_query(source, check(sql, readonly=True, dialect=source.kind, source_name=source.name),
+                                     limits=QueryLimits(timeout_seconds=12, max_rows=10000))
+            if getattr(result, "truncated", False):
+                return {**out, "detail": "日历覆盖核验未完成，请按数据范围拆分后再试。"}
+            conflicts = 0
+            for day, count in result.rows:
+                try:
+                    if date.fromisoformat(str(day)).isoformat() != str(day):
+                        conflicts += int(count)
+                except ValueError:
+                    conflicts += int(count)
+            n = sum(int(row[1]) for row in result.rows)
+        except Exception:
+            return {**out, "detail": "无法读取授权日历映射，请检查来源表和关联键。"}
+        return {**out, "status": "passed" if n and not conflicts else "failed",
+                "row_count": n, "conflicts": conflicts,
+                "detail": (f"核对 {n} 行，{conflicts} 行缺少唯一有效的日历统计日期。" if n else "没有可核对的日期。")}
     table = _format_table_ref(source, spec.fact_table)
     fields = [_format_col_ref(source, spec.fact_table, c) for c in plan.identity]
     endpoint = _format_col_ref(source, spec.fact_table, plan.column)
@@ -772,7 +798,7 @@ async def _run_edge_case_probes(
         # Include interval boundaries *outside* the reference spreadsheet. A
         # pair of equal adjacent tail quantities can otherwise mask a bad day.
         assigned = ReconciliationSpec.from_mapping(reconcile_spec).period_assignment
-        if assigned and assigned.strategy in ("interval_start", "interval_end"):
+        if assigned and assigned.strategy in ("interval_start", "interval_end", "calendar_lookup"):
             checks.append(await _check_interval_boundaries(source, reconcile_spec, periods))
         else:
             checks.append({"code": "cross_day_boundary", "label": "跨日边界检查",

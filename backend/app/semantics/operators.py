@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Mapping
 
-from app.semantics.periods import PeriodAssignment, blocking_issue
+from app.semantics.periods import CalendarBinding, PeriodAssignment, blocking_issue
 
 PERIOD_ALIASES = {
     "": "business_date",
@@ -44,7 +44,11 @@ class RatioOperators:
             else:
                 issues.append(blocking_issue("INTERVAL_BINDING_REQUIRED", "period_assignment", role))
         elif strategy == "calendar_lookup":
-            issues.append(blocking_issue("CALENDAR_BINDING_REQUIRED", "period_assignment", "calendar"))
+            try:
+                cal = CalendarBinding.from_dict(bindings.get("calendar") or {})
+                period = PeriodAssignment(strategy, identity[0], identity, calendar=cal)
+            except ValueError:
+                issues.append(blocking_issue("CALENDAR_BINDING_REQUIRED", "period_assignment", "calendar"))
         elif strategy != "business_date":
             issues.append(blocking_issue("STRATEGY_UNSUPPORTED", "period_assignment", "strategy"))
 

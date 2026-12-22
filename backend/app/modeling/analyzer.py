@@ -2388,7 +2388,9 @@ async def run_workspace_analysis(
 
             start_ts = next((c for c in fcols if "start" in c.lower() and ("ts" in c.lower() or "time" in c.lower())), None)
             end_ts = next((c for c in fcols if "end" in c.lower() and ("ts" in c.lower() or "time" in c.lower())), None)
-            if start_ts and end_ts:
+            start_ts = saved_col_roles.get("start_ts_column") or start_ts
+            end_ts = saved_col_roles.get("end_ts_column") or end_ts
+            if start_ts in fcols and end_ts in fcols:
                 try:
                     q_cd = f"SELECT COUNT(*) FROM {ftbl} WHERE SUBSTR(CAST({start_ts} AS TEXT), 1, 10) != SUBSTR(CAST({end_ts} AS TEXT), 1, 10)"
                     r_cd = await run_query(primary_ds, q_cd, limits=QueryLimits(timeout_seconds=8, max_rows=5))
@@ -2445,6 +2447,8 @@ async def run_workspace_analysis(
                             "unit": "%",
                             "default_time_grain": "day",
                             "technical": tech_obj,
+                            "binding_issues": compiled["issues"],
+                            "unmapped_rules": compiled["unmapped_rules"],
                         },
                         provenance=[{"doc_title": "业务规范与数据结构联合起草", "version_label": "v1", "location": ftbl, "excerpt": f"{bp['numerator_col']} / {bp['denominator_col']}"}],
                     )
@@ -3491,7 +3495,7 @@ async def save_workspace_field_mappings(
                 allowed_cols.update(col_set)
 
     clean_roles: dict[str, Any] = {}
-    for tbl_k in ("fact_table_name", "event_table_name"):
+    for tbl_k in ("fact_table_name", "event_table_name", "calendar_table"):
         tv = str(column_roles.get(tbl_k) or "").strip()
         if tv:
             if allowed_tables and tv not in allowed_tables:
@@ -3500,6 +3504,11 @@ async def save_workspace_field_mappings(
 
     for role_k in (
         "date_column",
+        "start_ts_column",
+        "end_ts_column",
+        "denominator_day_column",
+        "calendar_date_column",
+        "calendar_period_column",
         "numerator_column",
         "denominator_column",
         "intermediate_column",
@@ -3515,6 +3524,26 @@ async def save_workspace_field_mappings(
             if allowed_cols and val not in allowed_cols:
                 raise MonitoringValidationError(f"字段「{val}」不在该工作区已授权数据源的表结构中", code="invalid_column_mapping")
             clean_roles[role_k] = val
+    calendar_keys = ("calendar_table", "calendar_date_column", "calendar_period_column")
+    if any(clean_roles.get(k) for k in calendar_keys) or column_roles.get("calendar_scope_columns"):
+        from app.semantics.periods import CalendarBinding
+
+        scope = column_roles.get("calendar_scope_columns") or {}
+        try:
+            cal = CalendarBinding.from_dict({"table": clean_roles.get("calendar_table"),
+                "source_day": clean_roles.get("calendar_date_column"), "period": clean_roles.get("calendar_period_column"),
+                "scope": scope})
+        except ValueError:
+            raise MonitoringValidationError("请同时指定日历表、来源日期、统计日期和合法范围键", code="invalid_column_mapping") from None
+        primary = await session.get(DataSource, str(ws.source_ids[0])) if ws.source_ids else None
+        profile = _detect_schema_profile(primary) if primary and primary.enabled else {}
+        tables = profile.get("tables") or {}
+        cal_cols = tables.get(cal.table, [])
+        fact_name = clean_roles.get("fact_table_name") or (profile.get("fact_table") or [""])[0]
+        if (not {cal.source_day, cal.period, *scope.values()}.issubset(cal_cols)
+                or not set(scope).issubset(tables.get(fact_name, []))):
+            raise MonitoringValidationError("日历字段和关联键须来自同一已授权数据源的对应数据表", code="invalid_column_mapping")
+        clean_roles["calendar_scope_columns"] = dict(scope)
     if isinstance(column_roles.get("event_parent_columns"), Mapping):
         ep_clean: dict[str, str] = {}
         for pk, pv in column_roles["event_parent_columns"].items():

@@ -167,6 +167,13 @@ class WorkspacePatchIn(BaseModel):
 
 class FieldMappingsIn(BaseModel):
     fact_table_name: str = ""
+    start_ts_column: str = ""
+    end_ts_column: str = ""
+    denominator_day_column: str = ""
+    calendar_table: str = ""
+    calendar_date_column: str = ""
+    calendar_period_column: str = ""
+    calendar_scope_columns: dict[str, str] = Field(default_factory=dict)
     date_column: str = ""
     numerator_column: str = ""
     denominator_column: str = ""
