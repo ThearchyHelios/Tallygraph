@@ -199,3 +199,63 @@ async def test_controlled_planner_cannot_bypass_evidence(watch_source, monkeypat
     assert [r["tool"] for r in result["steps"]][:3] == ["verify_metric", "plan", "inspect_events"]
     assert "free_sql" not in str(result)
     assert "factory_code" not in str(calls)
+
+
+@pytest.mark.asyncio
+async def test_scheduler_skips_waiting_manual_backlog_and_preserves_sealed_stop(watch_source):
+    from app.monitoring.investigations import recover
+
+    db, client, _, key = watch_source
+    run = (await diagnosis(client, key))["diagnosis_run_id"]
+    queued = (await start(client, run)).json()
+    assert not await claim(queued["id"], recovering=True)
+    item = await db.get(Investigation, queued["id"])
+    # Simulate a process interruption after a terminal step sealed but before the lease was released.
+    item.state, item.token, item.expires = "running", "lost", base.utcnow() - timedelta(seconds=1)
+    db.add(InvestigationStep(investigation_id=item.id, ordinal=1, tool="verify_metric",
+                             reservation_id=base.new_id(), output={"stop": "input_changed"}))
+    for i in range(34):
+        db.add(Investigation(run_id=base.new_id(), actor_ref="local", context={"manual": True}, limits=item.limits,
+                             digest=item.digest, request_key=base.new_id(), deadline=item.deadline,
+                             created_at=item.created_at - timedelta(seconds=i+1)))
+    await db.commit()
+    assert await recover() == ["investigation:" + item.id]
+    data = (await client.get(f"investigations/{item.id}")).json()
+    assert data["stop_reason"] == "input_changed"
+    assert len(data["steps"]) == 1 and data["usage"]["source_requests"] == 0
+    assert data["status_url"] == f"/api/monitoring/investigations/{item.id}"
+
+
+@pytest.mark.asyncio
+async def test_owner_is_checked_again_after_role_change(watch_source, monkeypatch):
+    from app.api import deps
+    from app.db.models_identity import User
+
+    db, client, _, key = watch_source
+    run = (await diagnosis(client, key))["diagnosis_run_id"]
+    owner = User(username="investigator", role="builder")
+    other = User(username="other_builder", role="builder")
+    db.add_all([owner, other])
+    await db.commit()
+
+    def identity(account):
+        return deps.Principal(username=account.username, user_id=account.id, mode="local",
+                              role="builder", verified=True)
+
+    actor = identity(owner)
+    monkeypatch.setattr(deps, "current_principal", lambda: actor)
+    monkeypatch.setattr(deps, "auth_mode", lambda: "local")
+    reply = await start(client, run, question="仅供发起者查看")
+    assert reply.status_code == 202, reply.text
+    job = reply.json()
+    actor = identity(other)
+    for response in (await client.get(f"investigations/{job['id']}"), await action(client, job, "pause", "p")):
+        assert response.status_code == 404 and "仅供发起者查看" not in response.text
+    actor = identity(owner)
+    owner.role = "user"
+    await db.commit()
+    assert (await client.get(f"investigations/{job['id']}")).status_code == 404
+    assert await advance(job["id"])
+    async with base.SessionLocal() as session:
+        record = await session.get(Investigation, job["id"])
+        assert (record.stop_reason, record.queries) == ("permission_changed", 0)

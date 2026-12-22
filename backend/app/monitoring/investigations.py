@@ -16,9 +16,10 @@ from app.auth.sessions import groups_of
 from app.core.coded import CodedHTTPException
 from app.db import base
 from app.db.base import new_id, utcnow
+from app.db.portable import json_eq
 from app.db.models_identity import User
 from app.db.models_investigation import (
-    Investigation as Job, InvestigationSlot as Slot, InvestigationStep as Step, Reservation,
+    Investigation as Job, InvestigationSlot as Slot, InvestigationStep as Step,
 )
 from app.monitoring.investigation_hypotheses import (
     Material, PREDICTIONS, comparison_design, counter_evidence, findings, hypotheses,
@@ -159,6 +160,7 @@ async def steps(db, jid):
 async def methods(db, job, principal):
     from app.monitoring.case_search import recommend_methods
     return await recommend_methods(db, run_id=job.run_id, principal=principal,
+                                   execution_principal=await current_actor(db, job.actor_ref),
                                    as_of=datetime.fromisoformat(job.context["source"]["as_of_utc"]))
 
 
@@ -172,13 +174,14 @@ async def view(db, job, principal):
         actions.append("advance")
     if not report["supersession"]["current"] or job.deadline <= utcnow():
         actions = [x for x in actions if x == "cancel"]
-    suggestions = []
-    if "recommend_methods" in outputs and report["supersession"]["current"]:
-        suggestions = await methods(db, job, principal)
     meter = Meter(job.id, job.token or "")
     usage = await meter.usage()
     usage.update(query_snapshots=0, metadata_steps=sum(s.tool not in ("verify_metric", "inspect_counter_examples", "plan") for s in records))
-    return {"id": job.id, "run_id": job.run_id, "revision": job.revision, "state": job.state, "mode": job.mode,
+    suggestions = []
+    if "recommend_methods" in outputs and report["supersession"]["current"]:
+        suggestions = await methods(db, job, principal)
+        await authorized(db, job, principal)
+    return {"id": job.id, "status_url": f"/api/monitoring/investigations/{job.id}", "run_id": job.run_id, "revision": job.revision, "state": job.state, "mode": job.mode,
             "question": job.context["question"], "previous_id": job.context["previous_id"], "manual": job.context["manual"],
             "budget": job.limits, "usage": usage, "deadline": job.deadline, "stop_reason": job.stop_reason,
             "current": report["supersession"]["current"], "allowed_actions": actions,
@@ -218,15 +221,18 @@ async def act(db, job, principal, item: Action, key):
     return True
 
 
-def claimable(now):
-    return or_(Job.state == "queued", and_(Job.state == "running", Job.expires <= now))
+def claimable(now, *, recovering=False):
+    queued = Job.state == "queued"
+    if recovering:
+        queued = and_(queued, json_eq(Job.context, "manual", False))
+    return or_(queued, and_(Job.state == "running", Job.expires <= now))
 
 
-async def claim(jid):
+async def claim(jid, *, recovering=False):
     now, token = utcnow(), new_id()
     async with base.SessionLocal() as db:
-        acquired = await db.execute(update(Job).where(Job.id == jid, claimable(now)).values(
-            token=token, expires=now+timedelta(seconds=30), state="running", revision=Job.revision+1))
+        acquired = await db.execute(update(Job).where(Job.id == jid, claimable(now, recovering=recovering)).values(
+            token=token, expires=now+timedelta(seconds=30), state="running", revision=Job.revision+1).execution_options(synchronize_session=False))
         await db.commit()
         return token if acquired.rowcount else None
 
@@ -293,6 +299,17 @@ async def plan(model, available):
     return {"suggested": order, "fallback": not order}
 
 
+def outcome(job, history):
+    # A worker may exit after sealing a step but before releasing its lease.
+    sealed = {s.tool: s.output for s in history}
+    for result in sealed.values():
+        if result.get("stop"):
+            return "limited", result["stop"]
+    if all(t in sealed and not sealed[t].get("gaps") for t in job.context["checklist"]):
+        return "completed", "evidence_sufficient"
+    return "limited", "no_new_information"
+
+
 async def process(jid, token):
     try:
         job, principal, report, bundle, history = await load(jid, token)
@@ -306,7 +323,7 @@ async def process(jid, token):
                 historical = [item for method in current for item in method.get("tool_suggestions", [])]
         tool = next_tool(job, history, historical)
         if not tool:
-            return await finish(jid, token, "limited", "no_new_information")
+            return await finish(jid, token, *outcome(job, history))
         model = None
         if tool == "plan":
             from app.monitoring.ai_runtime import resolve_monitoring_llm
@@ -359,10 +376,7 @@ async def process(jid, token):
             job, records = await db.get(Job, jid), await steps(db, jid)
         if next_tool(job, records):
             return await finish(jid, token, "queued", "")
-        done = {s.tool: s.output for s in records}
-        adequate = all(t in done and not done[t].get("gaps") for t in job.context["checklist"])
-        return await finish(jid, token, "completed" if adequate else "limited",
-                            "evidence_sufficient" if adequate else "no_new_information")
+        return await finish(jid, token, *outcome(job, records))
     except Refused as exc:
         if str(exc) == "lost_lease":
             return False
@@ -376,8 +390,8 @@ async def process(jid, token):
     return await finish(jid, token, "limited", reason)
 
 
-async def advance(jid):
-    token = await claim(jid)
+async def advance(jid, *, recovering=False):
+    token = await claim(jid, recovering=recovering)
     return bool(token and await process(jid, token))
 
 
@@ -399,12 +413,13 @@ async def recover():
             if result.rowcount:
                 await db.execute(delete(Slot).where(Slot.investigation_id == jid))
         await db.commit()
-        rows = list(await db.scalars(select(Job).where(claimable(now)).order_by(Job.created_at).limit(32)))
+        # Exclude queued manual jobs before LIMIT. They wait for a person, potentially for many ticks.
+        candidates = select(Job.id).where(claimable(now, recovering=True)).order_by(Job.created_at, Job.id).limit(32)
+        ids = list(await db.scalars(candidates))
     handled = []
-    for job in rows:
-        if not job.context["manual"] or job.state == "running":
-            if await advance(job.id):
-                handled.append("investigation:" + job.id)
+    for jid in ids:
+        if await advance(jid, recovering=True):
+            handled.append("investigation:" + jid)
         if len(handled) >= 3:
             break
     return handled
