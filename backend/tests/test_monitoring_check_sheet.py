@@ -854,6 +854,14 @@ async def test_check_sheet_logistics_renamed_published_model_and_observation_onl
     assert cs_log["period_delta"]["delta"] == -10.0
     assert rep_log["factor_decomposition"]["performed"] is True, json.dumps(rep_log["factor_decomposition"], ensure_ascii=False)
 
+    from app.monitoring.fact_bundle import resolve_facts
+    sealed = await resolve_facts(session, rep_log, run_id=rep_log["diagnosis_run_id"])
+    assert sealed["context"]["workspace_id"] == ws_id
+    assert sealed["facts"]["target"]["value"] == "80.0"
+    assert sealed["facts"]["delta"]["unit"] == "pp"
+    factors = [f for f in sealed["facts"].values() if f["kind"] == "factor"]
+    assert factors and abs(sum(float(f["value"]) for f in factors) + 10) < 0.01
+    assert all(f["object_path"]["scope"] == {"hub_zone": "EAST", "depot_id": "WH01"} for f in factors)
     # Multi-object batch check sheet via monitoring_target per_object on renamed schema!
     batch_log = await client.post(
         "/api/monitoring/checks/batch",

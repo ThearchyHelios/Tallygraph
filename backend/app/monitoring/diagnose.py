@@ -243,6 +243,7 @@ async def execute_metric_diagnosis(
 
     cfg, _, _ = load_config()
     eff_mode = "explore" if req.allow_proposed else "governed"
+    as_of_utc = _utc_iso()
     run_id = uuid.uuid4().hex
     eff_session_id = req.session_id or f"monitoring_{run_id[:12]}"
     eff_turn_id = req.turn_id or f"check_{run_id[:12]}"
@@ -332,6 +333,22 @@ async def execute_metric_diagnosis(
         "published_workspace_id": str(getattr(metric, "owner_workspace_id", "") or "") or None,
         "published_candidate_ref": metric.key if reconcile_spec_source == "published_model" else None,
     }
+
+    async def finish_report(report: dict[str, Any]) -> dict[str, Any]:
+        from app.monitoring.fact_bundle import seal_facts
+
+        await seal_facts(
+            session, report, tool_context=ctx, gate=req.trusted_watch_gate or {}, actor=actor_label,
+            as_of_utc=as_of_utc, budget=ledger.snapshot(ctx.evidence_catalog)["budget"] if ledger.enabled else None,
+            reference_source=ref_source,
+        )
+        # The reevaluation path publishes only after adding the comparison audit.
+        if req.origin_kind != "monitoring_reevaluation":
+            report["report_artifact"] = await put_json(
+                report, kind="diagnosis_report", run_id=run_id, node_id="agent1",
+                meta={"metric_key": metric.key, "status": report["status"], "verdict": report["verdict"]},
+            )
+        return report
 
     async def seal_without_attribution() -> dict[str, Any]:
         limited = ledger.refusal
@@ -548,15 +565,7 @@ async def execute_metric_diagnosis(
             "evidence_refs": evidence_refs,
             "restricted": is_restricted,
         }
-        report_art = await put_json(
-            report_payload,
-            kind="diagnosis_report",
-            run_id=run_id,
-            node_id="agent1",
-            meta={"metric_key": metric.key, "status": status_code, "verdict": verdict_code},
-        )
-        report_payload["report_artifact"] = report_art
-        return report_payload
+        return await finish_report(report_payload)
 
     if should_stop_early or ledger.refusal:
         return await seal_without_attribution()
@@ -1043,15 +1052,7 @@ async def execute_metric_diagnosis(
         "frozen_policy_mode": str(((tree.get("stages") or {}).get("l3_topology_events") or {}).get("frozen_policy_mode") or "live_current"),
         "restricted": is_restricted,
     }
-    report_art = await put_json(
-        report_payload,
-        kind="diagnosis_report",
-        run_id=run_id,
-        node_id="agent1",
-        meta={"metric_key": metric.key, "status": "completed", "verdict": report_payload["verdict"]},
-    )
-    report_payload["report_artifact"] = report_art
-    return report_payload
+    return await finish_report(report_payload)
 
 
 async def audit_potentially_affected_reports(

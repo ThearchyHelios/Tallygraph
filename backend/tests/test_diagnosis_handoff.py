@@ -45,6 +45,11 @@ async def test_quality_loss_between_gate_and_diagnosis_does_not_mark_incident_di
         assert result["status"] == "skipped_quality" and result["diagnosis_run_id"]
         report = load(result["diagnosis_report"]["report_artifact"])
         assert report["status"] == "blocked_by_data_quality" and report["attribution_tree"] is None
+        from app.monitoring.fact_bundle import resolve_facts
+        packet = await resolve_facts(s, report, run_id=result["diagnosis_run_id"])
+        assert packet["context"]["observation_id"] == oid and packet["context"]["watch_version"] == 2
+        assert packet["context"]["watch_id"] == watch_case.watch
+        assert packet["context"]["verification"] == "blocked" and "delta" not in packet["facts"]
         incident = await watch_case.incident()
         assert incident.state == "detected" and incident.latest_diagnosis_run_id == result["diagnosis_run_id"]
         events = list(await s.scalars(select(MetricIncidentEvent).where(MetricIncidentEvent.observation_id == oid)))

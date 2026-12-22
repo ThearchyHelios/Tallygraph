@@ -61,6 +61,7 @@ class HarnessToolContext:
     hooks: Any = None
     cancel_event: asyncio.Event | None = None
     solidified_workflows: list[dict[str, Any]] = field(default_factory=list)
+    query_source_ids: dict[str, str] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
         if self.analysis_scope is None:
@@ -567,6 +568,7 @@ async def execute_and_record_query(
         "zero_columns": diag_report.zero_columns,
     }
     ctx.evidence_catalog[alias] = ledger_entry
+    ctx.query_source_ids[alias] = ds.id
     ctx.sql_reports[alias] = diag_report
 
     if ctx.analysis_scope is not None:
