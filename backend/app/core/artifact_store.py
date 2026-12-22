@@ -3,6 +3,10 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
+import os
+import re
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -123,6 +127,57 @@ def load(artifact_id: str) -> Any | None:
     if content_hash(text) != artifact_id:
         raise ValueError(f"工件 {artifact_id[:12]}… 内容与哈希不符，疑似被篡改")
     return json.loads(text)
+
+
+class ArtifactSizeLimit(ValueError):
+    """The on-disk artifact exceeds the local reader's byte limit."""
+
+
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return obj
+
+
+def _finite_number(raw: str) -> float:
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON number")
+    return value
+
+
+def load_bounded_local(artifact_id: str, *, max_bytes: int) -> Any:
+    """Read a regular local, content-addressed JSON file without trusting database size."""
+    if max_bytes < 1 or len(artifact_id) != 64 or any(c not in "0123456789abcdef" for c in artifact_id):
+        raise ValueError("invalid artifact reference")
+    path = _path_of(artifact_id)
+    if path.parent.parent.is_symlink() or path.parent.is_symlink() or not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError("invalid local artifact")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    with os.fdopen(os.open(path, flags), "rb", buffering=0) as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("invalid local artifact")
+        if info.st_size > max_bytes:
+            raise ArtifactSizeLimit
+        data = source.read(info.st_size)
+        if os.fstat(source.fileno()).st_size != len(data) or content_hash(data) != artifact_id:
+            raise ValueError("invalid artifact contents")
+    # Reject extreme nesting before invoking the recursive JSON decoder,
+    # irrespective of the host interpreter's current recursion limit.
+    depth = 0
+    quoted = False
+    for token in re.finditer(rb'\\.|["\[\]{}]', data):
+        char = token[0]
+        if char == b'"':
+            quoted = not quoted
+        elif not quoted:
+            depth += 1 if char in (b"{", b"[") else -1
+            if not 0 <= depth <= 96:
+                raise ValueError("invalid JSON nesting")
+    return json.loads(data.decode("utf-8"), object_pairs_hook=_unique_json_object,
+                      parse_float=_finite_number, parse_constant=_finite_number)
 
 
 def read_bytes(artifact_id: str, *, verify: bool = True) -> bytes | None:

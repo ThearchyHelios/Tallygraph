@@ -10,7 +10,7 @@ from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.cluster.version import schema_version, source_fingerprint
-from app.core.artifact_store import load
+from app.core.artifact_store import ArtifactSizeLimit, load_bounded_local
 from app.core.config import settings
 from app.db.base import utcnow
 from app.db.models import Artifact
@@ -25,6 +25,7 @@ _FACTOR = (
     "factor_scope_restricted", "factor_rollup_restricted", "no_factor_links", "not_applicable", "unclosed",
 )
 _MODES = ("deterministic", "ai_assisted", "autonomous")
+_REPORT_BYTES = 4 * 1024 * 1024
 _REPORT_LIMIT = 20
 _OBS_LIMIT = 1000
 
@@ -51,13 +52,21 @@ def _category(error: str | None) -> str:
 
 def _report_summary(artifact_id: str, size: int) -> dict[str, Any]:
     # Bounded, local reads only. Never echo source identifiers, narratives or sample rows.
-    if size > 4 * 1024 * 1024:
+    if type(size) is not int or size < 0:
+        return {"status": "unreadable"}
+    if size > _REPORT_BYTES:
         return {"status": "size_limit"}
     try:
-        report = load(artifact_id)
-    except (OSError, ValueError, RecursionError):
+        report = load_bounded_local(artifact_id, max_bytes=_REPORT_BYTES)
+    except ArtifactSizeLimit:
+        return {"status": "size_limit"}
+    except (OSError, ValueError, RecursionError, OverflowError):
         return {"status": "unreadable"}
-    if not isinstance(report, dict):
+    sections = ("factor_decomposition", "conclusions", "fact_card", "attribution_tree",
+                "investigation", "ai_runtime", "ai_usage", "reevaluation_audit")
+    if not isinstance(report, dict) or any(
+        report.get(key) is not None and not isinstance(report[key], dict) for key in sections
+    ):
         return {"status": "unreadable"}
 
     def section(key: str) -> dict[str, Any]:
