@@ -1,7 +1,9 @@
 """An immutable ratio card built from an authorized M07 observation, never from raw rows."""
 from __future__ import annotations
 
+import ast
 from decimal import Decimal, InvalidOperation
+from graphlib import TopologicalSorter
 import os
 
 from agentlab_harness.decision.model import DecisionModel, FactDef, UiMetricSpec
@@ -29,6 +31,22 @@ MODEL = DecisionModel(
 )
 MODEL_REF = {"id": MODEL.model_id, "version": MODEL.version}
 MAX_COUNT = 10**12
+
+
+def validate_model(model: DecisionModel) -> None:
+    """Only the reviewed single-lever graph can use this solver. Never evaluate user expressions."""
+    facts = {item.key: item for item in model.facts}
+    graph = {k: {node.id for node in ast.walk(ast.parse(expression, mode="eval")) if isinstance(node, ast.Name)}
+             for k, expression in model.formulas.items()}
+    tuple(TopologicalSorter(graph).static_order())
+    if (len(model.facts) != 3 or set(facts) != {"numerator", "denominator", "increment"}
+            or any(f.dimension != "count" or f.unit != "unit_count" for f in model.facts)
+            or {f.key for f in model.facts if f.role == "effect_assumption"} != {"increment"}
+            or model.formulas != {"projected": "100 * (numerator + increment) / denominator"}):
+        raise ValueError("推演模型的依赖、量纲或可控变量已发生变化。")
+
+
+validate_model(MODEL)
 
 
 def enabled() -> bool:

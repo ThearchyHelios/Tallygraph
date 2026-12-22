@@ -1453,6 +1453,7 @@ from app.db import models_decision  # noqa: E402,F401
 from app.db.models_decision import DecisionModelRow, DecisionRecordRow, DecisionWorksheetRow  # noqa: E402,F401
 from app.db import models_investigation  # noqa: E402,F401
 from app.db import models_monitoring_cases  # noqa: E402,F401
+from app.db import models_monitoring_scenarios  # noqa: E402,F401
 from app.db.models_monitoring import (  # noqa: E402,F401
     MetricIncident,
     MetricIncidentEvent,
