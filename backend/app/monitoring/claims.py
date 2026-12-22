@@ -1248,10 +1248,11 @@ def _render_fact_card_markdown(
             )
     elif fact_card.get("unverifiable_event_bindings") or fact_card.get("frozen_policy_issues"):
         lines.append("- 事件取证因归属校验或历史规则快照限制已按安全边界停止（详见第 4 栏，不作「未命中」结论）。")
-    elif status in ("blocked_by_data_quality", "checked"):
+    elif status in ("blocked_by_data_quality", "checked") or fact_card.get("event_coverage") == "events_not_run":
         lines.append("- 因前置数据质量/口径核对未通过或当前为纯核对检查，尚未执行关联事件取证核查（不等同于已查无记录）。")
     else:
-        lines.append("- 暂无经对照校验的关联事件或上游共变记录。")
+        lines.append("- 在已核查的对象和时间窗内未命中记录。" if fact_card.get("event_coverage") == "events_no_hits"
+                     else "- 当前事件覆盖不足，无法确定窗口内是否有匹配记录。")
 
     lines.append("\n#### 4. 尚待现场核实的原因与下一步动作")
     for item in conclusions["pending_verification"] or [{"claim": "请核对原始业务记录并补充现场复核结论。", "action": "补充现场确认记录。"}]:

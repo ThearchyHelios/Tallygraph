@@ -337,11 +337,14 @@ async def execute_metric_diagnosis(
     async def finish_report(report: dict[str, Any]) -> dict[str, Any]:
         from app.monitoring.fact_bundle import seal_facts
 
-        await seal_facts(
+        from app.monitoring.claim_policy import present
+
+        bundle = await seal_facts(
             session, report, tool_context=ctx, gate=req.trusted_watch_gate or {}, actor=actor_label,
             as_of_utc=as_of_utc, budget=ledger.snapshot(ctx.evidence_catalog)["budget"] if ledger.enabled else None,
             reference_source=ref_source,
         )
+        present(report, bundle)
         # The reevaluation path publishes only after adding the comparison audit.
         if req.origin_kind != "monitoring_reevaluation":
             report["report_artifact"] = await put_json(

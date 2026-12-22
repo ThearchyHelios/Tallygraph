@@ -51,6 +51,12 @@ def _check_slices(report: Mapping[str, Any], text: str) -> list[str]:
 def _expected_body(report: Mapping[str, Any]) -> str:
     """Check display integrity in addition to independent label and value checks."""
     conclusions = report["conclusions"]
+    if report.get("claim_policy"):
+        catalog = {c["claim_id"]: c["text"] for c in report["verified_claims"]}
+        if report.get("evidence_status") == "observation_only":
+            return catalog["observation.0"]
+        if report.get("narrative_mode") in ("validated_narrative", "ai_validated_narrative"):
+            return "\n".join(catalog[k] for k in report["ai_narrative_structured"]["selected_claims"])
     if report.get("narrative_mode") in ("validated_narrative", "ai_validated_narrative"):
         refs = report["ai_narrative_structured"]["selected_refs"]
         sections = {"observation": "verified_facts", "contribution": "quantified_contributions",
