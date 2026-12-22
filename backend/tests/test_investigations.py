@@ -1,4 +1,7 @@
 from datetime import timedelta
+import json
+import os
+from pathlib import Path
 
 import pytest
 from sqlalchemy import select
@@ -15,6 +18,15 @@ from tests.test_investigation_hypotheses import delivery_report
 def enable(monkeypatch):
     monkeypatch.setenv("AGENTLAB_MONITORING_INVESTIGATIONS", "1")
     monkeypatch.delenv("AGENTLAB_INVESTIGATION_MODEL", raising=False)
+
+
+def receipt(name, data):
+    """Optional non-production acceptance evidence from these fixtures only."""
+    if folder := os.getenv("MONITORING_SYNTHETIC_INVESTIGATION_OUT"):
+        output = Path(folder)
+        output.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with (output / f"{name}.json").open("x", encoding="utf-8") as dest:
+            json.dump(data, dest, ensure_ascii=False, indent=2)
 
 
 async def start(client, run, key="job", **extra):
@@ -91,6 +103,7 @@ async def test_same_facts_and_caps_in_three_modes(watch_source, tmp_path, indust
     check = await diagnosis(client, key) if industry == "mfg" else await delivery_report(db, client, tmp_path)
     run = check["diagnosis_run_id"]
     initial = []
+    records = []
     for mode in ("deterministic", "ai_assisted", "autonomous"):
         response = await start(client, run, mode, mode=mode, budget={"max_queries": 2, "max_llm_calls": 1})
         assert response.status_code == 202, response.text
@@ -103,8 +116,16 @@ async def test_same_facts_and_caps_in_three_modes(watch_source, tmp_path, indust
         assert result["usage"]["source_requests"] == 2
         assert result["usage"]["llm_calls"] == 0
         assert result["hypotheses"] and all(not r["confirmed"] for r in result["hypotheses"])
+        assert result["usage"]["source_requests"] == sum(row["source_requests"] for row in result["attempts"])
+        assert all(row["state"] == "sealed" for row in result["attempts"])
         initial.append(result["steps"][0]["output"]["checked_values"])
+        records.append(result)
+    values = [13000 / 180, 11200 / 180] if industry == "mfg" else [90, 80]
+    assert list(map(float, initial[0])) == pytest.approx(values)
     assert initial[0] == initial[1] == initial[2]
+    receipt(industry, {"synthetic": True, "model": "offline", "run": run, "expected": values,
+                       "report_revision": check["report_revision"], "metric_version": check["metric_version"],
+                       "scope": check["scope"], "definition_hash": check["definition_hash"], "jobs": records})
 
 
 @pytest.mark.asyncio
@@ -326,3 +347,4 @@ async def test_late_worker_audits_dispatch_without_publishing_or_reissuing(watch
     assert after["usage"]["late_results"] == 1
     assert after["attempts"][0]["state"] == "late_ignored"
     assert "late private payload" not in str(after)
+    receipt("lease", {"synthetic": True, "model": "offline", "dispatched": len(calls), "before": before, "after": after})
