@@ -60,7 +60,8 @@ class TrialTests(unittest.TestCase):
     def test_default_invocation_is_isolated(self):
         app = trial.Trial(self.folder)
         with patch.object(trial, "docker") as command, patch.object(trial, "resource", return_value=""), \
-                patch.object(app, "load"), patch.object(app, "check"), patch.object(trial.socket, "socket"):
+                patch.object(app, "load"), patch.object(app, "check"), patch.object(app, "assert_data_class"), \
+                patch.object(trial.socket, "socket"):
             app.install("linux/amd64", False)
         calls = [call.args for call in command.call_args_list]
         network, = [args for args in calls if args[:2] == ("network", "create")]
@@ -78,4 +79,30 @@ class TrialTests(unittest.TestCase):
         with patch.object(trial, "resource", return_value="foreign"), patch.object(trial, "docker") as command:
             with self.assertRaisesRegex(ValueError, "归属"):
                 app.stop()
+        command.assert_not_called()
+
+    def test_demo_only_purge_and_immutable_volume_class(self):
+        app = trial.Trial(self.folder)
+        with patch.object(trial, "resource", return_value="site"), patch.object(app, "owned"), \
+                patch.object(trial, "docker") as command:
+            with self.assertRaisesRegex(ValueError, "confirm"):
+                app.purge_demo("wrong")
+            with self.assertRaisesRegex(ValueError, "卷标"):
+                app.purge_demo("demo01")
+            app.cfg["DATA_CLASS"] = "site"
+            with self.assertRaisesRegex(ValueError, "demo"):
+                app.purge_demo("demo01")
+        command.assert_not_called()
+
+    def test_upgrade_never_marks_site_data_as_demo_or_copies_live_volume(self):
+        old = trial.Trial(self.folder)
+        self.env.write_text(self.example.replace("demo01", "demo02"))
+        app = trial.Trial(self.folder)
+        with patch.object(old, "owned"), patch.object(old, "assert_data_class"), \
+                patch.object(trial, "resource", return_value="running"), patch.object(trial, "docker") as command:
+            with self.assertRaisesRegex(ValueError, "stop"):
+                app.allow_copy(old)
+            old.cfg["DATA_CLASS"] = "site"
+            with self.assertRaisesRegex(ValueError, "原数据用途"):
+                app.allow_copy(old)
         command.assert_not_called()

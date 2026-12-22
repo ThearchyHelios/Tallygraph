@@ -1,4 +1,3 @@
 #!/bin/sh
 set -eu
-cd "$(dirname "$0")"
-exec python3 -I -S trial.py "$@"
+exec python3 -I -S "$(dirname "$0")/trial.py" "$@"

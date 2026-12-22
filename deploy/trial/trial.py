@@ -115,7 +115,8 @@ def docker(*args: str, optional=False) -> str:
 
 
 def local_engine() -> str:
-    endpoint = os.getenv("DOCKER_HOST") or docker("context", "inspect", "-f", "{{.Endpoints.docker.Host}}")
+    endpoint = os.getenv("DOCKER_HOST") if not os.getenv("DOCKER_CONTEXT") else None
+    endpoint = endpoint or docker("context", "inspect", "-f", "{{.Endpoints.docker.Host}}")
     if not endpoint.startswith("unix://"):
         raise ValueError("仅支持本机 Docker Unix 套接字。")
     return docker("version", "-f", "{{.Server.Os}}/{{.Server.Arch}}")
@@ -163,11 +164,26 @@ class Trial:
             if owner != state["owner"]:
                 raise ValueError("实例资源缺失或归属不符，已停止操作。")
 
-    def install(self, host: str, emulate: bool):
+    def assert_data_class(self):
+        if resource("volume", self.volume, f'index .Labels "{LABEL}.class"') != self.cfg["DATA_CLASS"]:
+            raise ValueError("卷标与数据用途不一致，拒绝操作。")
+
+    def allow_copy(self, old: Trial):
+        old.owned()
+        old.assert_data_class()
+        if self.cfg["DATA_CLASS"] != old.cfg["DATA_CLASS"] or self.app == old.app:
+            raise ValueError("升级必须使用新实例名并保持原数据用途。")
+        if resource("container", old.app, ".State.Status") != "exited" or docker(
+                "container", "ls", "-q", "--filter", "volume=" + old.volume):
+            raise ValueError("请先从原目录执行 stop，确认原卷无人写入。")
+
+    def install(self, host: str, emulate: bool, old: Trial | None = None):
         if self.state.exists() or any(resource(kind, name, ".Name") for kind, name in self.resources):
             raise ValueError("实例已存在。请换用新的解包目录、名称和端口。")
         if host != self.platform and not emulate:
             raise ValueError("平台不匹配。请换用匹配包，或确认具备模拟器后加 --emulate。")
+        if old:
+            self.allow_copy(old)
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", self.port))
         self.load()
@@ -175,7 +191,15 @@ class Trial:
         with self.state.open("x", encoding="utf-8") as stream:
             json.dump({"owner": owner, "config": self.cfg, "image": self.build["image_id"]}, stream)
         label = ["--label", f"{LABEL}={owner}"]
-        docker("volume", "create", *label, self.volume)
+        docker("volume", "create", *label, "--label", f'{LABEL}.class={self.cfg["DATA_CLASS"]}', self.volume)
+        self.assert_data_class()
+        if old:
+            self.allow_copy(old)
+            docker("run", "--rm", "--pull=never", "--platform", self.platform, "--network", "none", *PROXY,
+                   "--mount", f"type=volume,src={old.volume},dst=/previous,readonly",
+                   "--mount", f"type=volume,src={self.volume},dst=/data", self.image,
+                   "python", "-I", "-S", "-c",
+                   "import shutil; shutil.copytree('/previous', '/data', symlinks=True, dirs_exist_ok=True)")
         docker("network", "create", *label, *(["--internal"] if self.offline else []), self.network)
         run = ["run", "--pull=never", "--platform", self.platform, "-d", *label, *PROXY,
                "--cap-drop=ALL", "--security-opt", "no-new-privileges"]
@@ -186,7 +210,7 @@ class Trial:
                "-e", "AGENTLAB_SCHEDULER=" + self.cfg["SCHEDULER"], self.image)
         if self.offline:
             docker(*run, "--name", self.relay, "--network", "bridge", *publish,
-                   "--read-only", "--tmpfs", "/data", "--no-healthcheck",
+                   "--read-only", "--init", "--tmpfs", "/data", "--no-healthcheck",
                    self.image, "python", "-I", "-S", "-c", RELAY, self.app)
             docker("network", "connect", self.network, self.relay)
         self.check()
@@ -229,10 +253,24 @@ class Trial:
         docker("start", self.app, *([self.relay] if self.offline else []))
         self.check()
 
+    def purge_demo(self, confirm: str):
+        if self.cfg["DATA_CLASS"] != "demo" or confirm != self.cfg["INSTANCE"]:
+            raise ValueError("仅可清除 demo 演练数据，须用 --confirm 指定当前实例名。")
+        self.owned()
+        self.assert_data_class()
+        self.stop()
+        docker("container", "rm", self.relay, self.app)
+        docker("network", "rm", self.network)
+        docker("volume", "rm", self.volume)
+        self.state.unlink()
+        print("已清除指定演练实例及其数据卷。保留镜像、安装包与本机下载文件。")
+
 
 def main():
     parser = argparse.ArgumentParser(description="AgentLab 独立试用包")
-    parser.add_argument("action", choices=["verify", "install", "check", "start", "stop", "restart"])
+    parser.add_argument("action", choices=["verify", "install", "upgrade", "check", "start", "stop", "restart", "purge-demo"])
+    parser.add_argument("--from-package", type=Path, help="升级时提供已停止的原试用包目录")
+    parser.add_argument("--confirm", help="清理演练数据时输入演练实例名")
     parser.add_argument("--emulate", action="store_true", help="允许使用已安装的跨架构模拟器")
     args = parser.parse_args()
     folder = Path(__file__).resolve().parent
@@ -241,8 +279,12 @@ def main():
         return
     trial = Trial(folder)
     host = local_engine()
-    if args.action == "install":
-        trial.install(host, args.emulate)
+    if args.action in {"install", "upgrade"}:
+        if (args.action == "upgrade") != bool(args.from_package):
+            parser.error("仅 upgrade 必须提供 --from-package 原试用包目录。")
+        trial.install(host, args.emulate, Trial(args.from_package.resolve()) if args.from_package else None)
+    elif args.action == "purge-demo":
+        trial.purge_demo(args.confirm)
     elif args.action == "check":
         trial.check()
     else:
