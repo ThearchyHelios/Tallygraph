@@ -44,7 +44,7 @@ from app.db.models import Artifact, DataSource, Run
 from app.monitoring.ai_runtime import answer_diagnosis_followup, parse_nl_watch_draft
 from app.monitoring.check_sheet import sanitize_report_for_restricted
 from app.monitoring.claims import normalize_event_enrichment
-from app.monitoring.projection import authorized_report, claim_details, visible_metric_keys
+from app.monitoring.projection import authorized_report, claim_details, project_incident, visible_metric_keys
 from app.monitoring.demo import init_isolated_demo_env, reset_isolated_demo_env
 from app.monitoring.diagnose import (
     DiagnosisRequest,
@@ -412,7 +412,7 @@ async def create_monitoring_check(
             if idem_req_id:
                 await fail_idempotent_request(session, idem_req_id)
             raise CodedHTTPException(422, str(exc), "monitoring_invalid") from None
-        out = _sanitize_for_restricted(result) if is_restricted else result
+        out = await authorized_report(session, run_id=result["diagnosis_run_id"], principal=principal)
         if idem_req_id:
             await complete_idempotent_request(
                 session,
@@ -434,7 +434,7 @@ async def create_monitoring_check(
             res = await execute_metric_diagnosis(bg_session, diag_req)
             ctx.check_cancelled()
             await bg_session.commit()
-        clean_res = _sanitize_for_restricted(res) if is_restricted else res
+            clean_res = await authorized_report(bg_session, run_id=res["diagnosis_run_id"], principal=principal)
         run_id = str(clean_res.get("diagnosis_run_id") or "")
         ctx.progress(
             "指标检查与归因分析已完成并封存",
@@ -1400,7 +1400,7 @@ async def api_list_incidents(
 ) -> dict[str, Any]:
     principal = deps.current_principal()
     owner_filter = principal.username if deps.restricted() else None
-    return await list_incidents(
+    listing = await list_incidents(
         session,
         watch_id=watch_id,
         state=state,
@@ -1412,12 +1412,27 @@ async def api_list_incidents(
         date_from=date_from,
         date_to=date_to,
         owner_filter=owner_filter,
+        metric_keys=await visible_metric_keys(session, principal),
         limit=limit,
         cursor=cursor,
     )
+    for item in listing["items"]:
+        await project_incident(session, item, principal)
+    return listing
 
 
-@router.get("/incidents/{incident_id}")
+async def _require_incident_access(incident_id: str, session: AsyncSession = Depends(get_session)):
+    from app.db.models_monitoring import MetricIncident
+
+    inc = await session.get(MetricIncident, incident_id)
+    if inc is None:
+        raise CodedHTTPException(404, "找不到异常事件", "incident_not_found")
+    await _require_watch_access(inc.watch_id, session)
+    if deps.restricted() and inc.latest_diagnosis_run_id:
+        await authorized_report(session, run_id=inc.latest_diagnosis_run_id, principal=deps.current_principal())
+
+
+@router.get("/incidents/{incident_id}", dependencies=[Depends(_require_incident_access)])
 async def api_get_incident(
     incident_id: str,
     session: AsyncSession = Depends(get_session),
@@ -1427,10 +1442,10 @@ async def api_get_incident(
         raise CodedHTTPException(404, f"找不到异常事件「{incident_id}」", "incident_not_found")
     if deps.restricted() and detail.get("watch_owner") and detail.get("watch_owner") != deps.current_principal().username:
         raise CodedHTTPException(403, "没有权限查看该异常事件", "incident_forbidden")
-    return detail
+    return await project_incident(session, detail, deps.current_principal())
 
 
-@router.post("/incidents/{incident_id}/actions")
+@router.post("/incidents/{incident_id}/actions", dependencies=[Depends(_require_incident_access)])
 async def api_incident_action(
     incident_id: str,
     payload: IncidentActionIn,
@@ -1517,7 +1532,7 @@ async def api_monitoring_briefing(
 ) -> dict[str, Any]:
     principal = deps.current_principal()
     owner_filter = principal.username if deps.restricted() else None
-    return await build_monitoring_briefing(session, owner_filter=owner_filter)
+    return await build_monitoring_briefing(session, owner_filter=owner_filter, principal=principal)
 
 
 @router.post("/watches/parse-nl")
@@ -1567,7 +1582,7 @@ async def api_ask_check_followup(
     return _sanitize_for_restricted(ans) if deps.restricted() else ans
 
 
-@router.post("/incidents/{incident_id}/ask")
+@router.post("/incidents/{incident_id}/ask", dependencies=[Depends(_require_incident_access)])
 async def api_ask_incident_followup(
     incident_id: str,
     payload: FollowUpAskIn,
@@ -1622,6 +1637,8 @@ async def api_list_reviews(
         action=action,
         metric_key=metric_key,
         data_issue_only=data_issue_only,
+        owner_filter=deps.current_principal().username if deps.restricted() else None,
+        principal=deps.current_principal(),
         limit=limit,
     )
 
@@ -1667,7 +1684,7 @@ async def api_reevaluate_check_report(
     except ValueError as exc:
         raise CodedHTTPException(404, str(exc), "run_not_found") from None
     await session.commit()
-    return _sanitize_for_restricted(res) if deps.restricted() else res
+    return await authorized_report(session, run_id=res["diagnosis_run_id"], principal=principal)
 
 
 @router.get("/reports/weekly", response_model=None)

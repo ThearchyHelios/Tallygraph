@@ -19,6 +19,7 @@ from app.db.models_monitoring import (
     MetricObservation,
     MetricWatch,
 )
+from app.monitoring.projection import excerpt, project_incident, visible_metric_keys, visible_report
 from app.monitoring.episodes import OPEN_INCIDENT_STATES, serialize_incident
 
 _SEV_RANK = {"critical": 4, "high": 3, "warning": 2, "info": 1}
@@ -80,11 +81,14 @@ async def build_monitoring_briefing(
     session: AsyncSession,
     *,
     owner_filter: str | None = None,
+    principal: Any = None,
 ) -> dict[str, Any]:
     """Build Page 1 (经营简报) from real persisted monitoring state."""
     w_stmt = select(MetricWatch).where(MetricWatch.state != "archived").order_by(desc(MetricWatch.updated_at))
     if owner_filter:
         w_stmt = w_stmt.where(MetricWatch.owner == owner_filter)
+    if principal is not None and (keys := await visible_metric_keys(session, principal)) is not None:
+        w_stmt = w_stmt.where(MetricWatch.metric_key.in_(keys))
     watches = list((await session.execute(w_stmt)).scalars().all())
     watch_by_id = {w.id: w for w in watches}
     watch_ids = list(watch_by_id.keys())
@@ -185,7 +189,7 @@ async def build_monitoring_briefing(
         d["latest_expected_value"] = lat_obs.expected_value if lat_obs else None
         d["unit"] = lat_obs.unit if lat_obs else ""
         d["trust_level"] = lat_obs.trust_level if lat_obs else "unverified_observational"
-        top_incidents_out.append(d)
+        top_incidents_out.append(await project_incident(session, d, principal))
 
     # Key trends (up to 4 watches, oldest -> newest)
     key_trends: list[dict[str, Any]] = []
@@ -283,6 +287,7 @@ async def list_review_records(
     metric_key: str | None = None,
     data_issue_only: bool = False,
     owner_filter: str | None = None,
+    principal: Any = None,
     limit: int = 100,
 ) -> dict[str, Any]:
     """List structured human review & feedback records across all incidents."""
@@ -296,6 +301,8 @@ async def list_review_records(
     )
     if owner_filter:
         stmt = stmt.where(MetricWatch.owner == owner_filter)
+    if principal is not None and (keys := await visible_metric_keys(session, principal)) is not None:
+        stmt = stmt.where(MetricWatch.metric_key.in_(keys))
     if action:
         stmt = stmt.where(MetricIncidentEvent.action == action)
     if metric_key:
@@ -343,8 +350,6 @@ async def build_weekly_report(
     restricted: bool = False,
 ) -> dict[str, Any]:
     """Generate a real data-backed weekly executive analysis report + Markdown export."""
-    from app.api import deps
-    from app.core.artifact_store import load as load_artifact
     from app.db.models import Artifact, Run
 
     now = utcnow()
@@ -356,6 +361,8 @@ async def build_weekly_report(
         w_stmt = w_stmt.where(MetricWatch.metric_key == metric_key)
     if owner_filter:
         w_stmt = w_stmt.where(MetricWatch.owner == owner_filter)
+    if principal is not None and (keys := await visible_metric_keys(session, principal)) is not None:
+        w_stmt = w_stmt.where(MetricWatch.metric_key.in_(keys))
     watches = list((await session.execute(w_stmt)).scalars().all())
     watch_by_id = {w.id: w for w in watches}
     watch_ids = list(watch_by_id.keys())
@@ -363,35 +370,26 @@ async def build_weekly_report(
     # Collect authorized standalone diagnosis/check runs (single-shot check sheets) so the weekly report
     # stays 100% consistent with individual check runs even before watches are created!
     standalone_checks: list[dict[str, Any]] = []
-    sealed_report_by_run: dict[str, dict[str, Any]] = {}
-    art_rows = (
-        await session.execute(
-            select(Artifact, Run)
+    # Key ownership is filtered before taking the 30 visible standalone reports.
+    stmt = (select(Artifact.run_id, func.max(Artifact.created_at).label("last_at"))
             .join(Run, Run.id == Artifact.run_id)
-            .where(Artifact.kind == "diagnosis_report")
-            .order_by(desc(Artifact.created_at))
-            .limit(80)
-        )
-    ).all()
-    for art, run_obj in art_rows:
-        if principal is not None and not await deps.can_read_run(principal, run_obj):
-            continue
-        loaded_rep = load_artifact(art.id)
-        if not isinstance(loaded_rep, dict):
-            continue
-        if metric_key and str(loaded_rep.get("metric_key") or "") != metric_key:
-            continue
-        if run_obj.id not in sealed_report_by_run:
-            sealed_report_by_run[run_obj.id] = {**loaded_rep, "_created_at": art.created_at}
-
-    # Scheduled diagnoses are never standalone checks, even when the
-    # incident was corrected, archived or belongs to a previous version.
-    scheduled = set(await session.scalars(
-        select(MetricObservation.diagnosis_run_id).where(
-            MetricObservation.diagnosis_run_id.in_(sealed_report_by_run.keys()),
-        )
-    ))
-    single_checks = [(rid, rep) for rid, rep in sealed_report_by_run.items() if rid not in scheduled][:30]
+            .where(Artifact.kind == "diagnosis_report", Artifact.created_at >= since_dt,
+                   ~select(MetricObservation.id).where(MetricObservation.diagnosis_run_id == Artifact.run_id).exists())
+            .group_by(Artifact.run_id).order_by(desc("last_at"), Artifact.run_id))
+    single_checks = []
+    offset = 0
+    while len(single_checks) < 30:
+        page = (await session.execute(stmt.offset(offset).limit(40))).all()
+        for rid, created in page:
+            rep = await visible_report(session, rid, principal)
+            if not rep or (metric_key and rep.get("metric_key") != metric_key):
+                continue
+            single_checks.append((rid, {**rep, "_created_at": created}))
+            if len(single_checks) == 30:
+                break
+        if len(page) < 40:
+            break
+        offset += len(page)
     if not watch_ids:
         for rid, rep_d in single_checks:
             fc_s = dict(rep_d.get("fact_card") or {})
@@ -416,6 +414,7 @@ async def build_weekly_report(
             ]
             standalone_checks.append({
                 "run_id": rid,
+                **excerpt(rep_d),
                 "metric_key": str(rep_d.get("metric_key") or ""),
                 "metric_name": str(rep_d.get("metric_name") or rep_d.get("metric_key") or ""),
                 "scope_label": str(rep_d.get("scope_label") or "全量口径"),
@@ -488,7 +487,7 @@ async def build_weekly_report(
         .limit(200)
     ))
     review_rows = (await list_review_records(
-        session, metric_key=metric_key, owner_filter=owner_filter, limit=100,
+        session, metric_key=metric_key, owner_filter=owner_filter, principal=principal, limit=100,
     ))["items"]
 
     # Determine effective report calendar window from real observations
@@ -548,8 +547,8 @@ async def build_weekly_report(
 
     for inc in inc_rows:
         w = watch_by_id.get(inc.watch_id)
-        fc = dict(inc.summary_fact_card or {})
-        linked_rep = sealed_report_by_run.get(str(inc.latest_diagnosis_run_id or "")) if inc.latest_diagnosis_run_id else None
+        linked_rep = await visible_report(session, inc.latest_diagnosis_run_id, principal)
+        fc = dict((linked_rep or {}).get("fact_card") or {})
         linked_cs = dict(linked_rep.get("check_sheet") or {}) if isinstance(linked_rep, dict) else {}
         watch_inc_counter[inc.watch_id] += 1
         top_c = str(fc.get("top_contributor") or "").strip()
@@ -591,7 +590,8 @@ async def build_weekly_report(
             "observation_only": bool(linked_cs.get("observation_only", False)),
             "peak_delta": _r2(inc.peak_delta),
             "occurrence_count": inc.occurrence_count,
-            "latest_diagnosis_run_id": inc.latest_diagnosis_run_id,
+            "latest_diagnosis_run_id": inc.latest_diagnosis_run_id if linked_rep else None,
+            **excerpt(linked_rep),
             "top_contributor": top_c or "待核查",
             "concentrated_object": str(fc.get("concentrated_object") or "待核查"),
             "evidence_strength": str(fc.get("evidence_strength") or ""),
@@ -637,6 +637,7 @@ async def build_weekly_report(
         ]
         standalone_checks.append({
             "run_id": rid,
+            **excerpt(rep_d),
             "metric_key": str(rep_d.get("metric_key") or ""),
             "metric_name": str(rep_d.get("metric_name") or rep_d.get("metric_key") or ""),
             "scope_label": str(rep_d.get("scope_label") or "全量口径"),

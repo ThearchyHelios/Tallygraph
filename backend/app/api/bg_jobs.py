@@ -45,6 +45,45 @@ def _can_access_job(job: dict[str, Any], *, owner: str | None, is_admin: bool, i
     return False
 
 
+async def _monitoring_view(job: dict[str, Any]) -> dict[str, Any] | None:
+    """A job's stored result and metadata never grant permanent access."""
+    if not str(job.get("kind") or "").startswith("monitoring_"):
+        return job
+    from app.db.base import SessionLocal
+    from app.db.models_monitoring import MetricWatch
+    from app.monitoring.projection import authorized_report, visible_metric_keys
+
+    principal = deps.current_principal()
+    meta = job.get("meta") or {}
+    async with SessionLocal() as session:
+        keys = await visible_metric_keys(session, principal)
+        if keys is not None:
+            if meta.get("watch_id"):
+                watch = await session.get(MetricWatch, meta["watch_id"])
+                if not watch or watch.owner != principal.username or watch.metric_key not in keys:
+                    return None
+            elif meta.get("metric_key") not in keys:
+                return None
+        result = job.get("result") or {}
+        if run_id := result.get("diagnosis_run_id"):
+            try:
+                fresh = await authorized_report(session, run_id=run_id, principal=principal)
+            except HTTPException:
+                return None
+            return {**job, "result": fresh}
+        if keys is not None and result:
+            from app.monitoring.check_sheet import sanitize_report_for_restricted
+            return {**job, "result": sanitize_report_for_restricted(result)}
+    return job
+
+
+async def _checked_view(job):
+    view = await _monitoring_view(job)
+    if view is None:
+        raise HTTPException(403, "当前无权查看该检查的结果。")
+    return view
+
+
 def _assert_job_access(job: dict[str, Any]) -> None:
     owner, is_admin, is_builder, is_key = _access_context()
     if not _can_access_job(job, owner=owner, is_admin=is_admin, is_builder=is_builder, is_key=is_key):
@@ -96,6 +135,8 @@ async def get_jobs_summary(
     # 1. PlatformJobManager (/api/jobs，已统一承接企业决策评估与全平台后台作业)
     for r in platform_jobs.list_jobs(owner=None, active_only=active_only, limit=200, include_result=False):
         if not _can_access_job(r, owner=owner, is_admin=is_admin, is_builder=is_builder, is_key=is_key):
+            continue
+        if await _monitoring_view(r) is None:
             continue
         st = _norm_status(r.get("status"))
         kind_s = str(r.get("kind") or "platform")
@@ -461,6 +502,8 @@ async def list_platform_jobs(
         r for r in platform_jobs.list_jobs(owner=None, active_only=True, limit=200, include_result=False)
         if _can_access_job(r, owner=owner, is_admin=is_admin, is_builder=is_builder, is_key=is_key)
     ]
+    visible = [view for job in visible if (view := await _monitoring_view(job)) is not None]
+    active_all = [job for job in active_all if await _monitoring_view(job) is not None]
     rows = visible[:limit]
     return {"count": len(rows), "active_count": len(active_all), "jobs": rows}
 
@@ -472,7 +515,7 @@ async def get_platform_job(job_id: str) -> dict[str, Any]:
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     _assert_job_access(job)
-    return job
+    return await _checked_view(job)
 
 
 @router.post("/{job_id}/cancel")
@@ -496,12 +539,23 @@ async def stream_platform_job_events(
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     _assert_job_access(initial)
+    initial = await _checked_view(initial)
 
     async def _sse() -> AsyncIterator[str]:
         cursor = int(after_seq)
         yield f"event: job.snapshot\ndata: {json.dumps({'job': initial}, ensure_ascii=False, default=str)}\n\n"
         if initial.get("status") in TERMINAL_STATUSES:
             return
+        # Never replay an old job.completed body after a role change.
+        if str(initial.get("kind") or "").startswith("monitoring_"):
+            while True:
+                await asyncio.sleep(0.5)
+                current = await _monitoring_view(platform_jobs.get(job_id, include_result=True))
+                if current is None:
+                    return
+                yield f"event: job.snapshot\ndata: {json.dumps({'job': current}, ensure_ascii=False, default=str)}\n\n"
+                if current.get("status") in TERMINAL_STATUSES:
+                    return
         try:
             with platform_jobs.open_subscription(job_id, after_seq=cursor, replay=True) as (backlog, queue):
                 for item in backlog:

@@ -193,4 +193,7 @@ def present(report, bundle):
     report["governed_markdown"] = report["summary_markdown"]
     if report.get("attribution_tree"):
         report["attribution_tree"]["summary_markdown"] = report["summary_markdown"]
+        if report["evidence_status"] == "observation_only":
+            report["attribution_tree"]["factor_decomposition"] = {"performed": False, "factors": []}
+            report["attribution_tree"]["dimension_breakdowns"] = []
     report["presentation_hash"] = content_hash(canonical_json([allowed, report["summary_markdown"]]))

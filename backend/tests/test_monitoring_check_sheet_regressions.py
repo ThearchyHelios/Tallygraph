@@ -565,6 +565,11 @@ async def test_check_sheet_regression_3_reevaluation_preserves_verification_cont
     # Create a separate legacy run artifact referencing the stripped payload
     from app.db.models import Run
     legacy_run_id = uuid.uuid4().hex
+    # A genuine legacy report predates the run-bound evidence bundle.
+    legacy_payload["diagnosis_run_id"] = legacy_run_id
+    for field in ("fact_bundle", "evidence_version", "report_revision", "report_complete",
+                  "verified_claims", "presentation_hash", "evidence_status"):
+        legacy_payload.pop(field, None)
     session.add(
         Run(
             id=legacy_run_id,

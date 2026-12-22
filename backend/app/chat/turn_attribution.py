@@ -98,6 +98,9 @@ async def _collect_turn_query_evidence(
             if ar_id and ar_id not in run_ids:
                 run_ids.append(ar_id)
 
+    from app.api import deps
+
+    run_ids = [rid for rid in run_ids if await deps.can_read_run(deps.current_principal(), rid)]
     evidence_catalog: dict[str, dict[str, Any]] = {}
     loaded_snaps: list[tuple[str, dict[str, Any]]] = []
     if not run_ids:
@@ -231,12 +234,24 @@ async def inspect_turn_attribution_context(
     ev_cat, snaps = await _collect_turn_query_evidence(session, turn=turn)
     pending_top = await count_pending_topology(session)
 
-    saved_trees: list[dict[str, Any]] = [
-        dict(x) for x in (meta.get("attribution_trees") or []) if isinstance(x, Mapping)
-    ]
+    from app.api import deps
+    from app.monitoring.projection import visible_report
+
+    viewer = deps.current_principal()
+    saved_trees: list[dict[str, Any]] = []
+    for saved in meta.get("attribution_trees") or []:
+        if not isinstance(saved, Mapping):
+            continue
+        rid = saved.get("attribution_run_id")
+        if rid:
+            fresh = await visible_report(session, rid, viewer)
+            if fresh and fresh.get("attribution_tree"):
+                saved_trees.append(fresh["attribution_tree"])
+        elif not deps.restricted():
+            saved_trees.append(dict(saved))
     seen_art_ids = {str(t.get("artifact") or "") for t in saved_trees if t.get("artifact")}
 
-    if run_id:
+    if run_id and await deps.can_read_run(viewer, run_id):
         at_arts = list(
             (
                 await session.execute(
@@ -472,8 +487,12 @@ async def execute_turn_attribution(
     )
 
     attr_run_id = str(diag["attribution_run_id"])
-    enriched_tree = diag.get("attribution_tree")
-    summary_md = str(diag.get("governed_markdown") or diag.get("summary_markdown") or "")
+    from app.api import deps
+    from app.monitoring.projection import authorized_report
+    viewer = eff_principal if isinstance(eff_principal, deps.Principal) else deps.current_principal()
+    visible = await authorized_report(session, run_id=attr_run_id, principal=viewer)
+    enriched_tree = visible.get("attribution_tree")
+    summary_md = visible.get("summary_markdown") or ""
     tier = str(diag.get("tier") or "formal")
 
     if isinstance(enriched_tree, dict):

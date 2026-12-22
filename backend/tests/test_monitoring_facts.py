@@ -83,7 +83,10 @@ async def test_coverage_does_not_invent_a_contribution_or_zero_hits(watch_source
     session, client, _, key = watch_source
     rep = await diagnosis(client, key, **args)
     from app.monitoring.fact_bundle import resolve_facts
-    b = await resolve_facts(session, rep, run_id=rep["diagnosis_run_id"])
+    if state == "observation_only":
+        assert rep["dimension_breakdowns"] == [] and not rep["factor_decomposition"]["performed"]
+    # Read the immutable input, not the public view with withheld quantities.
+    b = await resolve_facts(session, load(rep["report_artifact"]), run_id=rep["diagnosis_run_id"])
     assert b["context"]["verification"] == state
     assert not any(f["kind"] in ("slice", "factor") for f in b["facts"].values())
     if state != "observation_only":

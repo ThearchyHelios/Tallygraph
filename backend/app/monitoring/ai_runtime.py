@@ -1198,7 +1198,9 @@ async def answer_diagnosis_followup(
             })
 
     # 2. Optional read-only Live Exploration (ONLY when explicitly requested OR asked about peers/90d recurrence with allow_live_exploration)
-    can_explore = bool(allow_live_exploration)
+    can_explore = bool(allow_live_exploration and report.get("diagnosis_run_id")
+                       and (report.get("supersession") or {}).get("current", True)
+                       and report.get("evidence_status") not in ("legacy", "blocked", "no_baseline"))
     exploration_offered = False
     if (wants_peers or wants_recurrence) and not can_explore:
         exploration_offered = True
@@ -1218,7 +1220,8 @@ async def answer_diagnosis_followup(
                 all_ents = await list_entities(session)
 
                 # Live exploration A: Peer comparison on target_period (relaxing finest object key while keeping parent scope locked!)
-                if wants_peers and target_period:
+                if (wants_peers and target_period and
+                        (not hasattr(principal, "at_least") or principal.at_least("builder"))):
                     scoped_dims = [
                         str(d["key"])
                         for d in (metric.dimensions or [])
@@ -1257,7 +1260,7 @@ async def answer_diagnosis_followup(
                 # Live exploration B: 90-day historical recurrence scan on same scope
                 if wants_recurrence and target_period and len(target_period) >= 10:
                     td = date.fromisoformat(target_period[:10])
-                    start_90 = (td - timedelta(days=90)).isoformat()
+                    start_90 = (td - timedelta(days=89)).isoformat()
                     sql_90, _ = compile_metric_sql(
                         metric,
                         source=source,
@@ -1296,7 +1299,21 @@ async def answer_diagnosis_followup(
                 "note": f"实时扩展探索未能完成（{type(exc).__name__}），以下回答严格基于已封存诊断证据。",
             })
 
-    # 3. Synthesize clear grounded response (AI-assisted when real/stub LLM available + deterministic fallback)
+    # New exploration is never added to the old diagnosis or its verified claims.
+    from app.core.artifact_store import put_json
+    from app.db.base import utcnow
+
+    for finding in live_findings:
+        if finding["kind"] == "exploration_error":
+            continue
+        finding["queried_at"] = utcnow().isoformat()
+        finding["reference"] = await put_json(
+            {"scope": scope, "query_scope": finding.get("scope_used", scope), "metric_key": metric_key,
+             "report_revision": report.get("report_revision"), "run_id": report.get("diagnosis_run_id"),
+             "result": finding}, kind="monitoring_followup", run_id=report["diagnosis_run_id"],
+        )
+
+    # 3. Synthesize only from the authorized projection.
     answer_lines: list[str] = [
         f"**基于已封存诊断证据（{metric_name} · {base_period} → {target_period}）**：",
         f"- 总体变化：{fact_card.get('anomaly_magnitude', '无')}；最大贡献：{fact_card.get('top_contributor', '无')}；集中对象：{fact_card.get('concentrated_object', '无')}。",
@@ -1354,70 +1371,32 @@ async def answer_diagnosis_followup(
     final_answer = deterministic_answer
     answer_mode = "deterministic_grounded"
     meter = Meter()
-    chat_model, model_meta = await resolve_monitoring_llm(session, injected_model=injected_model)
-
-    if chat_model is not None:
+    model_meta = {"provider_kind": "deterministic_only", "is_real_llm": False}
+    # Callers may explicitly provide a selector. Free text is never a second
+    # way of publishing unverified numeric or causal assertions.
+    choices = {c["claim_id"]: c["text"] for c in report.get("verified_claims", [])}
+    if injected_model is not None and choices:
         try:
-            sys_p = (
-                "你是 AgentLab 指标异常追问助手。严格依据输入的已封存证据与可选实时探索结果回答用户问题。"
-                "严禁编造输入中不存在的数值或日期，严禁将关联线索表述为已证实因果。"
-                "若使用了实时探索结果，必须明确区分「已封存历史诊断」与「新实时探索结果」。"
-            )
             with metering(meter):
-                resp = await chat_model.ainvoke([
-                    SystemMessage(content=sys_p),
-                    HumanMessage(
-                        content=json.dumps(
-                            {
-                                "question": q,
-                                "frozen_summary": deterministic_answer,
-                                "frozen_points": frozen_points,
-                                "live_findings": live_findings,
-                            },
-                            ensure_ascii=False,
-                            default=str,
-                        )
-                    ),
+                selected = await injected_model.ainvoke([
+                    SystemMessage(content='只选相关声明编号，返回 JSON 对象 {"selected_refs":["..."]}。'),
+                    HumanMessage(content=json.dumps({"question": q, "choices": list(choices)}, ensure_ascii=False)),
                 ])
-            cand = _strip_hidden_reasoning(getattr(resp, "content", resp))
-            # Collect allowed numbers including live findings
-            allowed_nums = collect_allowed_ground_truth_numbers(
-                base_value=report.get("base_value"),
-                target_value=report.get("target_value"),
-                delta=report.get("delta"),
-                factor_decomp=factor_decomp,
-                dimension_breakdowns=breakdowns,
-                conclusions=conclusions,
-                investigation=investigation,
-            )
-            for lf in live_findings:
-                for p in lf.get("peers") or []:
-                    if p.get("value") is not None:
-                        allowed_nums.append(float(p["value"]))
-                for d in lf.get("similar_anomaly_days") or []:
-                    if d.get("value") is not None:
-                        allowed_nums.append(float(d["value"]))
-                if lf.get("total_periods_scanned") is not None:
-                    allowed_nums.append(float(lf["total_periods_scanned"]))
-                if lf.get("similar_count") is not None:
-                    allowed_nums.append(float(lf["similar_count"]))
-            viols = validate_narrative_claims(
-                cand,
-                metric_name=metric_name,
-                delta=float(report["delta"]) if report.get("delta") is not None else None,
-                has_field_confirmed_cause=False,
-                allowed_numbers=allowed_nums,
-            )
-            if not viols:
-                final_answer = cand
+            model_meta = {"provider_kind": "controlled_stub", "is_real_llm": False}
+            ids = _extract_json_object(_strip_hidden_reasoning(selected.content)).get("selected_refs")
+            if isinstance(ids, list) and ids and all(k in choices for k in ids):
+                final_answer = "\n".join(choices[k] for k in ids[:3]) + "\n" + deterministic_answer
                 answer_mode = "ai_grounded"
-        except Exception:  # noqa: BLE001
+        except (ValueError, TypeError, KeyError, AttributeError, RuntimeError):
             pass
 
     return {
         "ok": True,
         "question": q,
         "answer_markdown": final_answer,
+        "summary_markdown": report.get("summary_markdown", ""),
+        "report_revision": report.get("report_revision"),
+        "verified_claims": report.get("verified_claims", []),
         "answer_mode": answer_mode,
         "evidence_origin": "frozen_and_live_exploration" if live_findings else "frozen_evidence",
         "live_exploration_executed": live_queries_executed > 0,

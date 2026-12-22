@@ -192,8 +192,20 @@ async def resolve_report(session, *, run_id: str, principal, current=False, revi
     if report.get("evidence_status") in ("legacy", "observation_only", "no_baseline"):
         report["dimension_breakdowns"] = []
         report["factor_decomposition"] = {"performed": False, "status": "not_verified", "factors": []}
-        report["attribution_tree"] = None
-        report["investigation"] = None
+        # Retain the observed baseline for chat consumers without exposing
+        # unverified decomposition, raw query tables or nested narratives.
+        tree = report.get("attribution_tree")
+        if isinstance(tree, dict) and report.get("evidence_status") == "observation_only":
+            report["attribution_tree"] = {
+                **{k: tree.get(k) for k in ("metric_key", "used_unconfirmed_topology", "scope_filters",
+                                           "attribution_run_id", "verdict", "summary_markdown")},
+                "stages": {"l0_gate": (tree.get("stages") or {}).get("l0_gate", {})},
+                "factor_decomposition": report["factor_decomposition"], "dimension_breakdowns": [],
+            }
+        else:
+            report["attribution_tree"] = None
+        if report.get("evidence_status") == "legacy":
+            report["investigation"] = None
         if isinstance(report.get("conclusions"), dict):
             report["conclusions"]["quantified_contributions"] = []
     if restricted(principal):
@@ -225,3 +237,33 @@ async def claim_details(session, *, run_id, claim_id, principal, revision):
         "as_of_utc": ctx["as_of_utc"], "timezone": ctx["timezone"], "data_revision": ctx["data_revision"],
         "calendar_revision": ctx["calendar_revision"], "supersession": report["supersession"],
     }
+
+
+def excerpt(report):
+    if not report:
+        return {"verified_claims": [], "summary_markdown": "", "report_revision": None}
+    return {k: report.get(k) for k in ("summary_markdown", "report_revision", "evidence_status", "supersession")} | {
+        "verified_claims": (report.get("verified_claims") or [])[:3],
+        "next_step": next((p.get("action") for p in (report.get("conclusions") or {}).get("pending_verification") or []
+                           if p.get("action")), None),
+    }
+
+
+async def visible_report(session, run_id, principal):
+    if not run_id:
+        return None
+    try:
+        return await authorized_report(session, run_id=run_id, principal=principal or deps.current_principal())
+    except CodedHTTPException:
+        return None
+
+
+async def project_incident(session, item, principal):
+    rid = item.get("latest_diagnosis_run_id")
+    report = await visible_report(session, rid, principal)
+    if rid and not report:
+        item.update(summary_fact_card={}, investigation_summary={}, latest_diagnosis_run_id=None)
+    if report:
+        item["summary_fact_card"] = report.get("fact_card") or {}
+    item.update(excerpt(report))
+    return item

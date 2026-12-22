@@ -69,6 +69,10 @@ async def test_revoked_reader_cannot_use_known_report_ask_reevaluate_or_artifact
     assert proof.status_code == 200 and source not in proof.text
     assert "artifact" not in proof.text and "numerator_sql" not in proof.text
     assert "fact_bundle" not in report and "ai_narrative_structured" not in report
+    from app.api.bg_jobs import _monitoring_view
+    job = {"kind": "monitoring_check", "meta": {"metric_key": key},
+           "result": {"diagnosis_run_id": rid, "summary_markdown": "obsolete"}}
+    assert (await _monitoring_view(job))["result"]["summary_markdown"] == report["summary_markdown"]
     await session.delete(grant)
     await session.commit()
     for response in [await client.get(url), await client.get(url + "/claims/observation.0"),
@@ -76,3 +80,33 @@ async def test_revoked_reader_cannot_use_known_report_ask_reevaluate_or_artifact
                      await client.post(url + "/reevaluate", json={"reason": "再看一次"})]:
         assert response.status_code == 403 and "62.22" not in response.text
     assert not await deps.can_read_run(actor, rid)
+    assert await _monitoring_view(job) is None
+
+
+@pytest.mark.asyncio
+async def test_frozen_scope_parity_and_independently_sealed_followup(watch_source):
+    session, client, source, key = watch_source
+    report = await diagnosis(client, key)
+    rid = report["diagnosis_run_id"]
+    weekly = (await client.get("reports/weekly")).json()
+    card = next(c for c in weekly["standalone_checks"] if c["run_id"] == rid)
+    assert card["summary_markdown"] == report["summary_markdown"]
+    assert card["report_revision"] == 1
+    assert card["verified_claims"] == report["verified_claims"][:3]
+    ask = await client.post(f"checks/{rid}/ask", json={"question": "为什么？最近三个月有反复发生吗？",
+                                                      "allow_live_exploration": True})
+    assert ask.is_success, ask.text
+    ans = ask.json()
+    assert ans["summary_markdown"] == card["summary_markdown"]
+    assert ans["live_exploration_executed"] and ans["live_exploration"]
+    aid = ans["live_exploration"][0]["reference"]
+    assert (await session.get(Artifact, (aid, rid))).kind == "monitoring_followup"
+    assert load(aid)["scope"] == report["scope"]
+    assert load(aid)["report_revision"] == 1
+    assert "live_exploration" not in load(report["report_artifact"])
+    from app.db.models import DataSource
+    ds = await session.get(DataSource, source)
+    ds.options = {**(ds.options or {}), "mask_columns": ["gross_qty"]}
+    await session.commit()
+    assert (await client.get(f"checks/{rid}")).status_code == 403
+    assert rid not in (await client.get("reports/weekly")).text

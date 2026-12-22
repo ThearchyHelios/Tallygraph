@@ -198,8 +198,18 @@ async def describe_turn_context(
 
     meta = dict(turn_meta(turn_row) or {})
     attribution_summaries: list[dict[str, Any]] = []
+    from app.api import deps
+    from app.monitoring.projection import visible_report
+
     for tree in (meta.get("attribution_trees") or []):
         if isinstance(tree, Mapping):
+            if rid := tree.get("attribution_run_id"):
+                rep = await visible_report(db, rid, deps.current_principal())
+                if not rep or not rep.get("attribution_tree"):
+                    continue
+                tree = rep["attribution_tree"]
+            elif deps.restricted():
+                continue
             stages = tree.get("stages") if isinstance(tree.get("stages"), Mapping) else {}
             l0 = stages.get("l0_gate") if isinstance(stages.get("l0_gate"), Mapping) else {}
             l1 = stages.get("l1_factors") if isinstance(stages.get("l1_factors"), Mapping) else {}
