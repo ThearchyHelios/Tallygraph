@@ -32,6 +32,8 @@ backend/.venv
 # 打包产物和不进镜像的东西
 release
 release/
+outputs
+outputs/
 docs/
 scripts/
 deploy/

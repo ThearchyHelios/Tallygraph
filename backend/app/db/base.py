@@ -88,6 +88,12 @@ class Base(DeclarativeBase):
     type_annotation_map = {dict[str, Any]: PortableJSON, list[Any]: PortableJSON, datetime: UTCDateTime}
 
 
+# Always guard Base.metadata.drop_all against non-ephemeral / protected / unowned DB connections!
+from app.db.safety import install_destructive_metadata_guard as _install_destructive_metadata_guard
+
+_install_destructive_metadata_guard(Base.metadata)
+
+
 @event.listens_for(Column, "after_parent_attach")
 def _portable_integer(column: Column, table: Any) -> None:
     """应用库的 Integer 列在 PostgreSQL 上换成 BIGINT（SQLite 照旧是 INTEGER，主键照旧是 rowid）。
@@ -541,6 +547,9 @@ _COLUMN_MIGRATIONS: list[tuple[str, str, str]] = [
     ("canonical_entities", "constraint_rules", "JSON DEFAULT '[]'"),
     # 企业决策重构：允许口径负责人显式标注语义指标的决策角色（outcome_kpi / control_lever / observability）
     ("semantic_metrics", "decision_role", "VARCHAR(24)"),
+    # 跨工作区发布与回退归属隔离（存量手工/历史对象保持 NULL，不自动覆盖）
+    ("semantic_metrics", "owner_workspace_id", "VARCHAR(32)"),
+    ("canonical_entities", "owner_workspace_id", "VARCHAR(32)"),
 ]
 
 #: 迁移补上的列要建的索引：(索引名, 表, 列或多列)。create_all 不碰已有的表，表上新列的索引也就不会建。
@@ -570,6 +579,8 @@ _INDEX_MIGRATIONS: list[tuple[str, str, str | tuple[str, ...]]] = [
     ("ix_caliber_drafts_workflow_id", "caliber_drafts", "workflow_id"),
     ("ix_caliber_write_requests_workflow_id", "caliber_write_requests", "workflow_id"),
     ("ix_trigger_deliveries_event_id", "trigger_deliveries", "event_id"),
+    ("ix_semantic_metrics_owner_workspace_id", "semantic_metrics", "owner_workspace_id"),
+    ("ix_canonical_entities_owner_workspace_id", "canonical_entities", "owner_workspace_id"),
 ]
 
 

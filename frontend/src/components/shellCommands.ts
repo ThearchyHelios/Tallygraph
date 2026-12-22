@@ -3,8 +3,8 @@ import type { ComponentType } from 'react'
 import type { NavigateFunction } from 'react-router-dom'
 import { create } from 'zustand'
 import {
-  BookOpen, CalendarClock, Database, FlaskConical, Gauge, History, Layers,
-  LayoutGrid, MessageSquare, Scale, Settings, Wrench,
+  Activity, BookOpen, CalendarClock, Database, FlaskConical, Gauge, History, Layers,
+  LayoutGrid, MessageSquare, Network, Scale, Settings, Wrench,
 } from 'lucide-react'
 import { ApiError, api } from '../api/client'
 import { atLeast, loginOn, prefsLocalOnly, useAuth } from '../store/auth'
@@ -50,6 +50,10 @@ export const PAGES: PageDef[] = [
   { to: '/ledger/calibers', label: '口径', hint: '查看已发布口径的入口、依赖，并按参数试运行', icon: Layers, shortcut: 'Alt+L', keywords: 'caliber ledger 口径 指标 试运行 入口' },
   // 企业决策智能：统一入口分流、假设推演工作表与受管决策模型评估
   { to: '/decisions', label: '决策', hint: '假设推演工作表、受管决策评估与待办审批闭环', icon: Scale, shortcut: 'Alt+D', keywords: 'decision decisions harness 决策 企业决策 假设推演 工作表 受管模型 审批 敏感性' },
+  // 智能监控：经营简报、指标持续跟踪、历史回放、异常中心、自主归因与分析周报
+  { to: '/monitoring', label: '监控', hint: '经营简报、指标持续追踪、历史回放、异常中心、归因分析与周报', icon: Activity, shortcut: 'Alt+M', keywords: 'monitoring watch metric 监控 智能监控 简报 指标跟踪 回放 异常 归因 周报 复核' },
+  // 业务建模与维护中心：多文档联合理解、业务确认队列、独立对账发布与日常变更维护
+  { to: '/modeling', label: '建模', hint: '上传业务文档与数据联合建模、待我确认、试算对账及日常口径维护', icon: Network, shortcut: 'Alt+B', keywords: 'modeling business ontology caliber 业务建模 建模 待我确认 试算 对账 口径升级 日常维护' },
   { to: '/settings', label: '设置', hint: '模型接入、访问密钥、Harness 运行时与偏好', icon: Settings, shortcut: 'Alt+7', keywords: 'settings provider harness webhook permissions 权限 外部接入 开放协议 访问密钥 模型 署名 主题 偏好' },
 ]
 
@@ -59,7 +63,7 @@ export const PAGES: PageDef[] = [
  */
 export function visiblePages(me: Principal | null | undefined): PageDef[] {
   if (!loginOn(me) || atLeast(me, 'builder')) return PAGES
-  const keep = new Set(['/apps', '/settings', ...(me?.user_can_chat ? ['/chat'] : [])])
+  const keep = new Set(['/apps', '/monitoring', '/modeling', '/settings', ...(me?.user_can_chat ? ['/chat'] : [])])
   return PAGES.filter((p) => keep.has(p.to))
 }
 

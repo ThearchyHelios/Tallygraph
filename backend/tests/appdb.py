@@ -12,6 +12,12 @@ import re
 from typing import Any
 
 from app.core.config import settings
+from app.db.safety import (
+    assert_owned_pg_database_drop_allowed,
+    assert_sqlite_path_owned_for_test,
+    register_owned_pg_test_db,
+    register_owned_sqlite_test_db,
+)
 
 
 def is_postgres() -> bool:
@@ -37,6 +43,7 @@ def execute(*statements: str | tuple[str, tuple[Any, ...]]) -> None:
         return
     import sqlite3
 
+    assert_sqlite_path_owned_for_test(settings.db_path, operation="appdb.execute")
     db = sqlite3.connect(settings.db_path, timeout=5)
     try:
         for sql, params in items:
@@ -55,6 +62,7 @@ def query(sql: str, *params: Any) -> list[tuple[Any, ...]]:
             return [tuple(r) for r in conn.execute(re.sub(r"\?", "%s", sql), params).fetchall()]
     import sqlite3
 
+    assert_sqlite_path_owned_for_test(settings.db_path, operation="appdb.execute")
     db = sqlite3.connect(settings.db_path, timeout=5)
     try:
         return [tuple(r) for r in db.execute(sql, params).fetchall()]
@@ -95,8 +103,37 @@ def fresh_postgres_database(tag: str):
     name = f"{url.database}_{tag}_{uuid.uuid4().hex[:8]}"
     with psycopg.connect(_pg_conninfo(), autocommit=True) as conn:
         conn.execute(f'CREATE DATABASE "{name}"')
+    target_url = url.set(database=name).render_as_string(hide_password=False)
+    register_owned_pg_test_db(target_url, database_name=name)
     try:
-        yield url.set(database=name).render_as_string(hide_password=False)
+        yield target_url
     finally:
+        assert_owned_pg_database_drop_allowed(target_url, name)
         with psycopg.connect(_pg_conninfo(), autocommit=True) as conn:
             conn.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+
+
+@contextlib.asynccontextmanager
+async def isolated_sqlite_app_db(tmp_path):
+    """Create a brand-new, per-test owned SQLite app database and rebind `app.db.base` cleanly.
+
+    Eliminates ALL calls to `Base.metadata.drop_all` on shared `app_engine` in tests!
+    Restores the prior session data_dir cleanly on exit.
+    """
+    from pathlib import Path
+    import uuid as _uuid
+
+    from app.db import base as db_base
+
+    prev_dir = settings.data_dir
+    iso_dir = Path(tmp_path) / f"iso_app_{_uuid.uuid4().hex[:10]}"
+    (iso_dir / "uploads").mkdir(parents=True, exist_ok=True)
+    register_owned_sqlite_test_db(iso_dir / "agentlab.db")
+    await db_base.rebind_sqlite_data_dir(iso_dir)
+    try:
+        async with db_base.engine.begin() as conn:
+            await conn.run_sync(db_base.Base.metadata.create_all)
+        async with db_base.SessionLocal() as session:
+            yield session
+    finally:
+        await db_base.rebind_sqlite_data_dir(prev_dir)

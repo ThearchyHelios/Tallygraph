@@ -337,7 +337,8 @@ def normalize_metric_link(
     if status not in METRIC_LINK_STATUSES:
         raise MetricInvalid(f"指标关系状态「{status}」无效", field=f"{at}.status")
     probe_ev = dict(raw["probe_evidence"]) if isinstance(raw.get("probe_evidence"), Mapping) else None
-    return {
+    app_scope = dict(raw["applicable_scope"]) if isinstance(raw.get("applicable_scope"), Mapping) else None
+    out_link: dict[str, Any] = {
         "id": str(raw.get("id") or "").strip() or new_id()[:12],
         "kind": kind,
         "target_metric_key": target_key,
@@ -351,6 +352,9 @@ def normalize_metric_link(
         "updated_at": str(raw.get("updated_at") or datetime.now(timezone.utc).isoformat()),
         "updated_by": str(raw.get("updated_by") or actor or "").strip() or None,
     }
+    if app_scope is not None:
+        out_link["applicable_scope"] = app_scope
+    return out_link
 
 
 def confirmed_metric_links(
@@ -444,6 +448,7 @@ def metric_to_dict(
         "has_date_column": bool(str(row.date_column or "").strip()),
         "status": row.status or "enabled",
         "decision_role": getattr(row, "decision_role", None),
+        "owner_workspace_id": getattr(row, "owner_workspace_id", None),
         "source": row.source or "human",
         "version": int(row.version or 1),
         "created_by": row.created_by,
@@ -855,6 +860,13 @@ async def _normalize_metric_payload(
     if decision_role is not None and decision_role not in ("outcome_kpi", "control_lever", "observability"):
         raise MetricInvalid("决策角色仅支持 outcome_kpi、control_lever 或 observability", field="decision_role")
 
+    raw_owner_ws = (
+        payload.get("owner_workspace_id")
+        if "owner_workspace_id" in payload
+        else getattr(existing, "owner_workspace_id", None)
+    )
+    owner_workspace_id = str(raw_owner_ws).strip()[:32] if raw_owner_ws is not None and str(raw_owner_ws).strip() else None
+
     return ds, {
         "key": key,
         "name": name,
@@ -873,6 +885,7 @@ async def _normalize_metric_payload(
         "default_time_grain": grain,
         "status": status,
         "decision_role": decision_role,
+        "owner_workspace_id": owner_workspace_id,
         "source": source_origin,
     }
 

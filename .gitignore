@@ -32,5 +32,11 @@ uv.lock
 # 离线打包产物（scripts/package-docker.sh）
 /release/
 
-# 内部设计与阶段方案草稿（仅本地保留，不入库）
+# 内部设计、阶段性产物与计划文档（仅本地保留，不入库）
 /docs/design/
+/docs/plans/
+/outputs/
+.worktrees/
+
+# 其他临时文件
+.VSCodeCounter/

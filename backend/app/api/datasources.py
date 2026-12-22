@@ -823,6 +823,426 @@ async def test_source(source_id: str, session: AsyncSession = Depends(get_sessio
     return await _test_saved(session, await _get_or_404(session, source_id))
 
 
+_DIALECT_DRIVER_MODULE: dict[str, tuple[str, str]] = {
+    "sqlite": ("aiosqlite", "aiosqlite"),
+    "parquet": ("aiosqlite", "aiosqlite / pyarrow"),
+    "postgresql": ("asyncpg", "asyncpg"),
+    "postgres": ("asyncpg", "asyncpg"),
+    "mysql": ("aiomysql", "aiomysql"),
+    "mariadb": ("aiomysql", "aiomysql"),
+    "starrocks": ("aiomysql", "aiomysql"),
+    "doris": ("aiomysql", "aiomysql"),
+    "oracle": ("oracledb", "oracledb (thin mode)"),
+}
+
+
+def _classify_preflight_error(error: str, detail: str, kind: str) -> str:
+    low = f"{error} {detail}".lower()
+    if "no module named" in low or "未安装该数据库的驱动" in low or "driver" in low and "missing" in low:
+        return "driver_missing"
+    if any(t in low for t in ("不支持「", "unsupported")):
+        return "unsupported_kind"
+    if any(t in low for t in ("ora-01031", "insufficient privileges", "permission denied", "select command denied")):
+        return "permission_denied"
+    if any(t in low for t in ("ora-01017", "password authentication failed", "access denied", "invalid username/password", "(1045", "用户名或密码错误")):
+        return "auth_failed"
+    if any(t in low for t in ("ora-12514", "ora-12505", "service_name", "sid")):
+        return "invalid_config"
+    if any(t in low for t in ("文件不存在", "unable to open database file", "未填写数据库文件路径", "未填写数据文件路径")):
+        return "file_missing"
+    if any(t in low for t in ("file is not a database", "不是 sqlite 数据库")):
+        return "not_a_database"
+    if any(t in low for t in ("应用自己的数据文件", "保留路径", "不能连")):
+        return "reserved_path"
+    if any(t in low for t in ("timeout", "timed out", "长时间没有响应", "超时")):
+        return "timeout"
+    if any(t in low for t in ("网络不通", "connection refused", "nodename", "name or service not known", "ora-12541", "ora-12545", "dpy-600")):
+        return "network_unreachable"
+    if any(t in low for t in ("unknown database", "does not exist", "不存在该数据库", "(1049")):
+        return "database_not_found"
+    if kind in ("postgresql", "postgres", "mysql", "mariadb", "oracle", "starrocks", "doris") and not low.strip():
+        return "invalid_config"
+    return "connection_error"
+
+
+async def _run_preflight_checks(
+    session: AsyncSession,
+    source: DataSource,
+    *,
+    cached: bool,
+    saved: DataSource | None = None,
+) -> dict[str, Any]:
+    """Structured 5-stage read-only readiness check: driver -> config -> connectivity -> readonly -> schema preview.
+
+    Reuses existing connector driver args, `_probe`, and read-only SQLAlchemy inspection.
+    NEVER mutates target DB and NEVER echoes passwords or secrets!
+    """
+    import asyncio
+    import importlib.util
+    import time
+
+    from sqlalchemy import inspect as sa_inspect
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from sqlalchemy.pool import NullPool
+
+    started = time.perf_counter()
+    kind = (source.kind or "").strip().lower()
+    checks: list[dict[str, Any]] = []
+
+    def _finish(
+        *,
+        ok: bool,
+        error_category: str,
+        summary: str,
+        next_action: str,
+        table_count: int = 0,
+        sample_tables: list[str] | None = None,
+        available_schemas: list[str] | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "ok": ok,
+            "kind": kind,
+            "error_category": error_category,
+            "summary": summary,
+            "next_action": next_action,
+            "elapsed_ms": int((time.perf_counter() - started) * 1000),
+            "checks": checks,
+            "table_count": table_count,
+            "sample_tables": list(sample_tables or []),
+            "available_schemas": list(available_schemas or []),
+            "url": _safe_url(source),
+        }
+
+    # Stage 1: Driver check
+    if kind not in SUPPORTED_KINDS:
+        checks.append({
+            "key": "driver",
+            "label": "1. 数据库驱动检查",
+            "status": "failed",
+            "message": f"不支持「{kind or '空'}」类型的数据库",
+            "fix_hint": f"请选择已支持的连接器类型：{'、'.join(SUPPORTED_KINDS)}",
+        })
+        return _finish(
+            ok=False,
+            error_category="unsupported_kind",
+            summary=f"连接器类型「{kind}」不受支持",
+            next_action=f"请切换为已支持的只读数据源类型（{'、'.join(SUPPORTED_KINDS)}）或改用本地 Excel/CSV 导入。",
+        )
+
+    mod_name, drv_label = _DIALECT_DRIVER_MODULE.get(kind, ("", kind))
+    drv_ok = True if not mod_name else (importlib.util.find_spec(mod_name) is not None)
+    if kind == "parquet" and drv_ok:
+        drv_ok = importlib.util.find_spec("pyarrow") is not None
+        if not drv_ok:
+            drv_label = "pyarrow"
+    if not drv_ok:
+        checks.append({
+            "key": "driver",
+            "label": "1. 数据库驱动检查",
+            "status": "failed",
+            "message": f"当前运行环境尚未安装 {drv_label} 驱动",
+            "fix_hint": "请安装后端数据库驱动扩展包（pip install 'agentlab-backend[db]'）并重启服务，或改用本地表格上传。",
+        })
+        return _finish(
+            ok=False,
+            error_category="driver_missing",
+            summary=f"缺少 {drv_label} 数据库驱动",
+            next_action="请安装对应 Python 数据库驱动后重试，或先上传本地 Excel/CSV 文件进行业务建模。",
+        )
+    checks.append({
+        "key": "driver",
+        "label": "1. 数据库驱动检查",
+        "status": "passed",
+        "message": f"已检测到 {drv_label} 驱动就绪",
+        "fix_hint": "",
+    })
+
+    # Stage 2: Configuration & path safety check
+    is_upload_or_rec = saved is not None and (_is_upload(saved) or _is_records(saved))
+    if not is_upload_or_rec:
+        reserved = _reserved_reason(kind, source.database)
+        if reserved:
+            checks.append({
+                "key": "config",
+                "label": "2. 连接配置校验",
+                "status": "failed",
+                "message": reserved,
+                "fix_hint": "请填写独立业务库路径或只读业务数据库地址，严禁指向应用内部库。",
+            })
+            return _finish(
+                ok=False,
+                error_category="reserved_path",
+                summary=reserved,
+                next_action="请更换为独立的业务数据库或上传本地表格文件。",
+            )
+        missing_file = _missing_sqlite_file(source)
+        if missing_file:
+            reason, hint, _ = missing_file
+            checks.append({
+                "key": "config",
+                "label": "2. 连接配置校验",
+                "status": "failed",
+                "message": reason,
+                "fix_hint": hint,
+            })
+            return _finish(
+                ok=False,
+                error_category="file_missing",
+                summary=reason,
+                next_action=hint,
+            )
+        if kind in ("postgresql", "postgres", "mysql", "mariadb", "starrocks", "doris", "oracle"):
+            if not str(source.host or "").strip():
+                checks.append({
+                    "key": "config",
+                    "label": "2. 连接配置校验",
+                    "status": "failed",
+                    "message": "未填写数据库主机地址（host）",
+                    "fix_hint": "请填写内网或本地数据库主机名/IP 与端口号后重新测试。",
+                })
+                return _finish(
+                    ok=False,
+                    error_category="invalid_config",
+                    summary="缺少数据库主机地址",
+                    next_action="请补全主机地址、端口、数据库/service_name 及只读账号信息后重试。",
+                )
+            opts = dict(source.options or {})
+            if kind == "oracle" and not (str(source.database or "").strip() or str(opts.get("service_name") or "").strip() or str(opts.get("sid") or "").strip()):
+                checks.append({
+                    "key": "config",
+                    "label": "2. 连接配置校验",
+                    "status": "failed",
+                    "message": "Oracle 连接未填写 service_name 或 SID",
+                    "fix_hint": "请在「数据库 / service_name」栏填写服务名，或在高级参数指定 sid。",
+                })
+                return _finish(
+                    ok=False,
+                    error_category="invalid_config",
+                    summary="Oracle 缺少 service_name 或 SID",
+                    next_action="请填写 Oracle service_name（或 SID）后重新测试。",
+                )
+            try:
+                engine_args(source)
+            except Exception as exc:  # noqa: BLE001
+                reason, hint = _explain_connect(exc, kind)
+                checks.append({
+                    "key": "config",
+                    "label": "2. 连接配置校验",
+                    "status": "failed",
+                    "message": reason,
+                    "fix_hint": hint,
+                })
+                return _finish(
+                    ok=False,
+                    error_category="invalid_config",
+                    summary=f"连接参数校验未通过：{reason}",
+                    next_action=hint or "请检查连接参数格式后重试。",
+                )
+
+    checks.append({
+        "key": "config",
+        "label": "2. 连接配置校验",
+        "status": "passed",
+        "message": "连接参数完整且符合只读安全路径边界",
+        "fix_hint": "",
+    })
+
+    # Stage 3: Connectivity probe (reuses `_probe` / `_test_saved`)
+    if saved is not None and _is_upload(saved):
+        try:
+            probe_target = await table_versions.resolve_source(session, saved)
+        except table_versions.SnapshotMissing as exc:
+            checks.append({
+                "key": "connectivity",
+                "label": "3. 网络与连通性测试",
+                "status": "failed",
+                "message": str(exc),
+                "fix_hint": "请重新上传该本地表格文件。",
+            })
+            return _finish(
+                ok=False,
+                error_category="file_missing",
+                summary=str(exc),
+                next_action="请重新上传本地 Excel/CSV 文件。",
+            )
+        probe_res = await _probe(probe_target, cached=True)
+    else:
+        probe_target = source
+        probe_res = await _probe(probe_target, cached=cached)
+
+    if not probe_res.get("ok"):
+        err_msg = str(probe_res.get("error") or "连接失败")
+        hint_msg = str(probe_res.get("hint") or "请检查连接地址、网络访问策略及凭据后重试")
+        cat = _classify_preflight_error(err_msg, str(probe_res.get("detail") or ""), kind)
+        checks.append({
+            "key": "connectivity",
+            "label": "3. 网络与连通性测试",
+            "status": "failed",
+            "message": err_msg,
+            "fix_hint": hint_msg,
+        })
+        return _finish(
+            ok=False,
+            error_category=cat,
+            summary=err_msg,
+            next_action=hint_msg,
+        )
+    checks.append({
+        "key": "connectivity",
+        "label": "3. 网络与连通性测试",
+        "status": "passed",
+        "message": f"数据库连通成功（延迟 {probe_res.get('elapsed_ms', 0)} ms）",
+        "fix_hint": "",
+    })
+
+    # Stage 4: Read-only permission check
+    if not bool(source.readonly):
+        checks.append({
+            "key": "readonly_permission",
+            "label": "4. 只读安全边界检查",
+            "status": "warning",
+            "message": "当前数据源未勾选「只读模式」，自助建模与监控强烈建议开启只读连接以防误写。",
+            "fix_hint": "建议在数据源设置中勾选只读模式并使用只读业务账号。",
+        })
+    else:
+        checks.append({
+            "key": "readonly_permission",
+            "label": "4. 只读安全边界检查",
+            "status": "passed",
+            "message": "已启用只读模式，SQL 守卫将自动拦截任何写操作与多语句。",
+            "fix_hint": "",
+        })
+
+    # Stage 5: Bounded read-only schema preview (tables & views)
+    sample_tables: list[str] = []
+    available_schemas: list[str] = []
+    try:
+        if saved is not None and isinstance(saved.schema_cache, dict) and (saved.schema_cache.get("tables") or {}):
+            tmap = saved.schema_cache.get("tables") or {}
+            sample_tables = sorted(str(t) for t in tmap.keys())
+            available_schemas = list(saved.schema_cache.get("available_schemas") or [])
+        else:
+            schema_opt = str((source.options or {}).get("schema") or "").strip() or None
+            eng = None
+            dispose_eng = False
+            try:
+                if cached:
+                    eng = await engines.get(probe_target)
+                else:
+                    url, extra = engine_args(probe_target)
+                    eng = create_async_engine(url, poolclass=NullPool, **extra)
+                    dispose_eng = True
+                async with asyncio.timeout(_TEST_TIMEOUT):
+                    async with eng.connect() as conn:
+                        def _inspect_sync(sync_conn):
+                            insp = sa_inspect(sync_conn)
+                            tbls = list(insp.get_table_names(schema=schema_opt))
+                            try:
+                                views = list(insp.get_view_names(schema=schema_opt))
+                            except Exception:  # noqa: BLE001
+                                views = []
+                            try:
+                                schs = list(insp.get_schema_names())
+                            except Exception:  # noqa: BLE001
+                                schs = []
+                            return sorted(dict.fromkeys([*tbls, *views])), schs[:20]
+
+                        sample_tables, available_schemas = await conn.run_sync(_inspect_sync)
+            finally:
+                if eng is not None and dispose_eng:
+                    await eng.dispose()
+    except Exception as exc:  # noqa: BLE001
+        reason, hint = _explain_connect(exc, kind)
+        cat = _classify_preflight_error(reason, raw(exc), kind)
+        checks.append({
+            "key": "schema_preview",
+            "label": "5. 只读表结构探查",
+            "status": "failed",
+            "message": f"无法读取表结构：{reason}",
+            "fix_hint": hint or "请确认当前只读账号拥有目标 Schema 下表/视图的 SELECT 权限。",
+        })
+        return _finish(
+            ok=False,
+            error_category=cat if cat != "connection_error" else "permission_denied",
+            summary=f"连通成功但无法读取表结构：{reason}",
+            next_action=hint or "请检查只读账号对目标 Schema 或视图的查询授权。",
+        )
+
+    t_count = len(sample_tables)
+    if t_count == 0:
+        hint_s = (
+            f"当前 Schema 下未发现可读表或视图（可选 Schema：{'、'.join(available_schemas[:6])}），请在连接参数中指定正确 schema 或授予视图查询权限。"
+            if available_schemas
+            else "当前数据库下未发现任何可读表或视图，请确认目标库包含业务表或检查账号权限。"
+        )
+        checks.append({
+            "key": "schema_preview",
+            "label": "5. 只读表结构探查",
+            "status": "failed",
+            "message": "未发现可读业务表或视图（0 张表）",
+            "fix_hint": hint_s,
+        })
+        return _finish(
+            ok=False,
+            error_category="schema_empty",
+            summary="连接成功但目标范围内无可读表或视图",
+            next_action=hint_s,
+            table_count=0,
+            sample_tables=[],
+            available_schemas=available_schemas,
+        )
+
+    checks.append({
+        "key": "schema_preview",
+        "label": "5. 只读表结构探查",
+        "status": "passed",
+        "message": f"已探查到 {t_count} 张可读表/视图（示例：{', '.join(sample_tables[:5])}）",
+        "fix_hint": "",
+    })
+    return _finish(
+        ok=True,
+        error_category="none",
+        summary=f"全部 5 项前置检查通过：已就绪并探查到 {t_count} 张可读表/视图。",
+        next_action="可以保存并关联至业务建模空间，开始上传规范文档与参考核对表。",
+        table_count=t_count,
+        sample_tables=sample_tables[:15],
+        available_schemas=available_schemas,
+    )
+
+
+@router.post("/preflight")
+async def preflight_draft_source(
+    payload: DataSourceTestIn,
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """5-stage read-only preflight check for unsaved datasource draft (driver/config/connectivity/readonly/schema)."""
+    saved = await session.get(DataSource, payload.id) if payload.id else None
+    draft = _draft_source(payload, saved) if payload.kind in SUPPORTED_KINDS else DataSource(
+        name=payload.name or "draft",
+        kind=payload.kind,
+        host=payload.host,
+        port=payload.port,
+        database=payload.database,
+        username=payload.username,
+        options=dict(payload.options or {}),
+        readonly=payload.readonly,
+    )
+    return await _run_preflight_checks(session, draft, cached=False, saved=saved)
+
+
+@router.post("/{source_id}/preflight")
+async def preflight_saved_source(
+    source_id: str,
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """5-stage read-only preflight check for a saved datasource."""
+    row = await _get_or_404(session, source_id)
+    res = await _run_preflight_checks(session, row, cached=True, saved=row)
+    row.last_check = health.record(res.get("ok"), res.get("elapsed_ms"), None if res.get("ok") else res.get("summary"))
+    await session.commit()
+    return res
+
+
 def _refused(reason: str) -> dict[str, Any]:
     """不去连就能判定失败的测连接结果（形状和 _probe 的一样）。"""
     return {"ok": False, "error": reason, "hint": "", "detail": "", "elapsed_ms": 0, "url": ""}

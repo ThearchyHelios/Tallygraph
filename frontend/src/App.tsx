@@ -39,6 +39,14 @@ const DecisionsOverview = lazy(() => import('./pages/decisions/DecisionsOverview
 const WorksheetView = lazy(() => import('./pages/decisions/WorksheetView').then((module) => ({ default: module.WorksheetView })))
 const DecisionDetail = lazy(() => import('./pages/decisions/DecisionDetail').then((module) => ({ default: module.DecisionDetail })))
 const ModelLibrary = lazy(() => import('./pages/decisions/ModelLibrary').then((module) => ({ default: module.ModelLibrary })))
+const MonitoringBriefingPage = lazy(() => import('./pages/monitoring/MonitoringBriefingPage').then((module) => ({ default: module.MonitoringBriefingPage })))
+const MonitoringWatchesPage = lazy(() => import('./pages/monitoring/MonitoringWatchesPage').then((module) => ({ default: module.MonitoringWatchesPage })))
+const MonitoringReplayPage = lazy(() => import('./pages/monitoring/MonitoringReplayPage').then((module) => ({ default: module.MonitoringReplayPage })))
+const MonitoringIncidentsPage = lazy(() => import('./pages/monitoring/MonitoringIncidentsPage').then((module) => ({ default: module.MonitoringIncidentsPage })))
+const MonitoringAttributionDetailPage = lazy(() => import('./pages/monitoring/MonitoringAttributionDetailPage').then((module) => ({ default: module.MonitoringAttributionDetailPage })))
+const MonitoringReviewsPage = lazy(() => import('./pages/monitoring/MonitoringReviewsPage').then((module) => ({ default: module.MonitoringReviewsPage })))
+const MonitoringWeeklyReportPage = lazy(() => import('./pages/monitoring/MonitoringWeeklyReportPage').then((module) => ({ default: module.MonitoringWeeklyReportPage })))
+const ModelingWorkspacePage = lazy(() => import('./pages/modeling/ModelingWorkspacePage').then((module) => ({ default: module.ModelingWorkspacePage })))
 const NotFound = lazy(() => import('./pages/NotFound').then((module) => ({ default: module.NotFound })))
 const AppsHome = lazy(() => import('./pages/apps/AppsHome').then((module) => ({ default: module.AppsHome })))
 const AppPage = lazy(() => import('./pages/apps/AppPage').then((module) => ({ default: module.AppPage })))
@@ -334,6 +342,19 @@ async function loadShellComponent(): Promise<{ default: ComponentType }> {
                 <Route path="/decisions/models" element={<ModelLibrary />} />
                 <Route path="/decisions/worksheets/:worksheetId" element={<WorksheetView />} />
                 <Route path="/decisions/:decisionId" element={<DecisionDetail />} />
+                {/* 智能监控：经营简报、指标跟踪、历史回放、异常中心、归因分析详情、复核记录与分析周报 */}
+                <Route path="/monitoring" element={<MonitoringBriefingPage />} />
+                <Route path="/monitoring/watches" element={<MonitoringWatchesPage />} />
+                <Route path="/monitoring/watches/:watchId/replay" element={<MonitoringReplayPage />} />
+                <Route path="/monitoring/incidents" element={<MonitoringIncidentsPage />} />
+                <Route path="/monitoring/incidents/:incidentId" element={<MonitoringAttributionDetailPage />} />
+                <Route path="/monitoring/attribution" element={<MonitoringAttributionDetailPage />} />
+                <Route path="/monitoring/checks/:runId" element={<MonitoringAttributionDetailPage />} />
+                <Route path="/monitoring/reviews" element={<MonitoringReviewsPage />} />
+                <Route path="/monitoring/reports" element={<MonitoringWeeklyReportPage />} />
+                {/* AI 业务建模与日常维护中心 */}
+                <Route path="/modeling" element={<ModelingWorkspacePage />} />
+                <Route path="/modeling/:workspaceId" element={<ModelingWorkspacePage />} />
                 {/* 旧 Harness 孤岛地址平滑重定向回「问数据」 */}
                 <Route path="/harness" element={<Navigate to="/chat" replace />} />
                 <Route path="/harness/:sessionId" element={<Navigate to="/chat" replace />} />
@@ -547,8 +568,8 @@ async function loadShellComponent(): Promise<{ default: ComponentType }> {
                 aria-keyshortcuts={ariaShortcut(p.shortcut)}
                 className={({ isActive }) => clsx(
                   'group relative flex h-11 w-full flex-col items-center justify-center gap-1 rounded-md text-2xs leading-none outline-none',
-                  // 四档互斥高度媒体查询，确保 12 项导航 + 底部后台任务与遥测托盘在 860 / 680 / 600 / 540 / 480px 视口均不溢出
-                  '[@media(min-height:681px)_and_(max-height:860px)]:h-9 [@media(min-height:601px)_and_(max-height:680px)]:h-8 [@media(min-height:541px)_and_(max-height:600px)]:h-7 [@media(min-height:541px)_and_(max-height:600px)]:gap-0 [@media(max-height:540px)]:h-6 [@media(max-height:540px)]:gap-0',
+                  // 四档互斥高度媒体查询，确保 13 项导航 + 底部后台任务与遥测托盘在 920 / 720 / 620 / 540 / 480px 视口均不溢出
+                  '[@media(min-height:721px)_and_(max-height:920px)]:h-9 [@media(min-height:621px)_and_(max-height:720px)]:h-8 [@media(min-height:541px)_and_(max-height:620px)]:h-7 [@media(min-height:541px)_and_(max-height:620px)]:gap-0 [@media(max-height:540px)]:h-6 [@media(max-height:540px)]:gap-0',
                   'transition-colors focus-visible:ring-2 focus-visible:ring-[var(--accent)]',
                   isActive ? 'bg-hover font-medium text-fg' : 'text-dim hover:bg-hover hover:text-fg',
                 )}

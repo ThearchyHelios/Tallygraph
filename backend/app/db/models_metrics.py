@@ -59,6 +59,8 @@ class SemanticMetric(Base, TimestampMixin):
     status: Mapped[str] = mapped_column(String(24), default="enabled", index=True)
     #: 决策语义角色（可选，显式标注）：outcome_kpi | control_lever | observability
     decision_role: Mapped[str | None] = mapped_column(String(24), default=None)
+    #: 归属建模工作区 ID（由业务建模发布时登记，防止跨工作区同名覆盖与误回退；存量手工指标为 None）
+    owner_workspace_id: Mapped[str | None] = mapped_column(String(32), default=None, index=True)
     #: 来源：human（人工创建） | ai（目录/文档智能提取）
     source: Mapped[str] = mapped_column(String(24), default="human")
     #: 乐观锁版本号（从 1 起，每次修改加 1）

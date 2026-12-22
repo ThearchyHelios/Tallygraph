@@ -297,13 +297,27 @@ export function AttributionFunnelCard({
       {enriched.length > 0 && (
         <div className="space-y-1 rounded border bg-panel p-2 text-2xs">
           <div className="font-semibold text-[var(--ok)]">通过正常对照组检验的显著富集事件</div>
-          {enriched.map((ev, idx) => (
-            <div key={idx} className="text-dim">
-              · 【第 {String(ev.hop ?? 0)} 跳 · {String(ev.datasource)}.{String(ev.table_name)}】
-              <strong className="ml-1 text-fg">{String(ev.event_type)}</strong>
-              （偏离组 {String(ev.anom_hit_entities)}/{String(ev.anom_cohort_size)}，对照组 {String(ev.ctrl_hit_entities)}/{String(ev.ctrl_cohort_size)}，富集 {String(ev.lift)} 倍）
-            </div>
-          ))}
+          {enriched.map((ev, idx) => {
+            const liftVal = typeof ev.lift === 'number' && Number.isFinite(ev.lift) ? ev.lift : null
+            const ctrlSize = Number(ev.ctrl_cohort_size ?? 0)
+            const ctrlHits = Number(ev.ctrl_hit_entities ?? 0)
+            const liftDesc =
+              liftVal != null && !(ctrlSize === 0 || (ctrlHits === 0 && liftVal >= 99))
+                ? `富集 ${liftVal} 倍`
+                : String(
+                    ev.lift_note ||
+                      (ctrlSize === 0
+                        ? '无有效对照组，仅展示命中频次'
+                        : '对照组零命中，不展示虚高倍数'),
+                  )
+            return (
+              <div key={idx} className="text-dim">
+                · 【第 {String(ev.hop ?? 0)} 跳 · {String(ev.datasource)}.{String(ev.table_name)}】
+                <strong className="ml-1 text-fg">{String(ev.event_type)}</strong>
+                （偏离组 {String(ev.anom_hit_entities)}/{String(ev.anom_cohort_size)}，对照组 {String(ev.ctrl_hit_entities)}/{String(ev.ctrl_cohort_size)}，{liftDesc}）
+              </div>
+            )
+          })}
         </div>
       )}
 

@@ -70,6 +70,8 @@ class AttributionConfig(BaseModel):
     min_factor_share: float = Field(default=0.15, ge=0.0, le=1.0)
     cohort_max_entities: int = Field(default=200, ge=10, le=1000)
     event_alpha: float = Field(default=0.05, gt=0.0, le=0.5)
+    event_page_size: int = Field(default=500, ge=10, le=900)
+    event_max_pages: int = Field(default=6, ge=1, le=20)
     auto_l0_hint_on_trend: bool = True
 
 

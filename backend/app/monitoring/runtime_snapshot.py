@@ -1,0 +1,163 @@
+"""Read-only, offline support snapshot. Never serialize ORM rows or raw errors."""
+from __future__ import annotations
+
+import asyncio
+from collections import Counter
+from datetime import timedelta
+from typing import Any
+
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.cluster.version import schema_version, source_fingerprint
+from app.core.artifact_store import load
+from app.core.config import settings
+from app.db.base import utcnow
+from app.db.models import Artifact
+from app.db.models_modeling import ModelingCandidate, ModelingQuestion
+from app.db.models_monitoring import (
+    INCIDENT_STATES, OBSERVATION_DIAGNOSIS_STATUSES, OBSERVATION_GATE_STATUSES,
+    WATCH_STATES, MetricIncident, MetricObservation, MetricWatch,
+)
+
+_FACTOR = (
+    "closed", "missing_factor_values", "factor_scope_unverified", "factor_scope_ambiguous_parent",
+    "factor_scope_restricted", "factor_rollup_restricted", "no_factor_links", "not_applicable", "unclosed",
+)
+_MODES = ("deterministic", "ai_assisted", "autonomous")
+_REPORT_LIMIT = 20
+_OBS_LIMIT = 1000
+
+
+def _known(value: Any, allowed: tuple[str, ...]) -> str:
+    # Even status columns can contain strings from an older build or external source.
+    return value if isinstance(value, str) and value in allowed else "other"
+
+
+def _category(error: str | None) -> str:
+    if not error:
+        return "none"
+    lower = error.lower()
+    for key, hints in (
+        ("timeout", ("timeout", "timed out", "超时")),
+        ("access", ("permission", "forbidden", "unauthorized", "权限", "拒绝", "ora-01017")),
+        ("connection", ("connection", "connect failed", "连接", "ora-125", "dpy-600")),
+        ("definition", ("definition_hash", "定义指纹", "口径变更")),
+    ):
+        if any(hint in lower for hint in hints):
+            return key
+    return "other"
+
+
+def _report_summary(artifact_id: str, size: int) -> dict[str, Any]:
+    # Bounded, local reads only. Never echo source identifiers, narratives or sample rows.
+    if size > 4 * 1024 * 1024:
+        return {"status": "size_limit"}
+    try:
+        report = load(artifact_id)
+    except (OSError, ValueError, RecursionError):
+        return {"status": "unreadable"}
+    if not isinstance(report, dict):
+        return {"status": "unreadable"}
+
+    def section(key: str) -> dict[str, Any]:
+        obj = report.get(key)
+        return obj if isinstance(obj, dict) else {}
+
+    factors = section("factor_decomposition")
+    events = section("conclusions").get("evidenced_associations")
+    events = events if isinstance(events, list) else []
+    evidence = [e for e in events if isinstance(e, dict) and e.get("kind") == "enriched_event"]
+    comp_issues = section("fact_card").get("event_completeness_issues")
+    if not isinstance(comp_issues, list):
+        l3_sec = section("attribution_tree").get("stages")
+        l3_sec = l3_sec.get("l3_topology_events") if isinstance(l3_sec, dict) else {}
+        comp_issues = l3_sec.get("event_completeness_issues") if isinstance(l3_sec, dict) else []
+    comp_issue_count = len(comp_issues) if isinstance(comp_issues, list) else 0
+    return {
+        "status": _known(report.get("status"), ("completed", "blocked_by_data_quality", "failed")),
+        "independently_verified": report.get("independently_verified") is True,
+        "factor": _known(factors.get("status"), _FACTOR),
+        "factor_closed": factors.get("closure_verified") is True,
+        "event_count": len(evidence),
+        "incomplete_trace_count": sum(
+            bool(e.get("trace_degraded")) or not all(e.get(k) for k in ("rule_version", "event_window", "full_object_label"))
+            for e in evidence
+        ),
+        "incomplete_event_evidence_count": comp_issue_count,
+        "planner": _known(section("investigation").get("planner_mode"), _MODES),
+        "real_model": section("ai_runtime").get("is_real_llm") is True,
+        "reevaluated": bool(section("reevaluation_audit")),
+    }
+
+
+async def runtime_snapshot(session: AsyncSession, days: int) -> dict[str, Any]:
+    """All timestamps refer to the export window, never to production shifts."""
+    now = utcnow()
+    since = now - timedelta(days=days)
+
+    async def groups(column: Any, allowed: tuple[str, ...]) -> dict[str, int]:
+        counts: Counter[str] = Counter()
+        for status, count in await session.execute(select(column, func.count()).group_by(column)):
+            counts[_known(status, allowed)] += count
+        return dict(counts)
+
+    watch_states = await groups(MetricWatch.state, WATCH_STATES)
+    overdue = await session.scalar(select(func.count()).select_from(MetricWatch).where(
+        MetricWatch.state.in_(("shadow", "active")), MetricWatch.next_check_at < now - timedelta(minutes=5),
+    ))
+    watch_errors = Counter(
+        _category(err) for err in (await session.scalars(
+            select(MetricWatch.last_error).where(MetricWatch.last_error.is_not(None), MetricWatch.last_error != "")
+        ))
+    )
+    obs = MetricObservation
+    rows = (await session.execute(
+        select(obs.gate_status, obs.diagnosis_status, obs.trigger_kind, obs.attempts, obs.last_error)
+        .where(obs.observed_at.between(since, now), obs.is_replay.is_(False), obs.is_superseded.is_(False))
+        .order_by(obs.observed_at.desc(), obs.id.desc()).limit(_OBS_LIMIT + 1)
+    )).all()
+    sample = rows[:_OBS_LIMIT]
+    # A re-evaluation can write two artifacts for the same run. Take its latest report once.
+    artifacts = (await session.execute(
+        select(Artifact.id, Artifact.run_id, Artifact.size)
+        .where(Artifact.kind == "diagnosis_report", Artifact.created_at.between(since, now))
+        .order_by(Artifact.created_at.desc(), Artifact.id.desc()).limit(_REPORT_LIMIT * 3 + 1)
+    )).all()
+    latest: dict[str, tuple[str, int]] = {}
+    for artifact in artifacts:
+        latest.setdefault(artifact.run_id or artifact.id, (artifact.id, artifact.size))
+    reports = [await asyncio.to_thread(_report_summary, *entry) for entry in list(latest.values())[:_REPORT_LIMIT]]
+    return {
+        "format": "agentlab.monitoring.v1",
+        "generated_at_utc": now.isoformat(),
+        "window_days": days,
+        "runtime": {
+            "backend_fingerprint": source_fingerprint(),
+            "schema_fingerprint": schema_version(),
+            "application_db": _known(settings.db_dialect, ("sqlite", "postgresql")),
+            "scheduler_configured": settings.scheduler,
+        },
+        "current": {
+            "watches": watch_states,
+            "overdue_by_5m": overdue,
+            "watch_errors": dict(watch_errors),
+            "incidents": await groups(MetricIncident.state, INCIDENT_STATES),
+            "candidate_checks": await groups(ModelingCandidate.verification_status, (
+                "verified", "verified_restricted", "failed", "unverified", "blocked", "pending",
+            )),
+            "open_questions": await session.scalar(select(func.count()).select_from(ModelingQuestion)
+                                                  .where(ModelingQuestion.status == "open")),
+        },
+        "observations": {
+            "count": len(sample),
+            "truncated": len(rows) > _OBS_LIMIT,
+            "gate": dict(Counter(_known(r.gate_status, OBSERVATION_GATE_STATUSES) for r in sample)),
+            "diagnosis": dict(Counter(_known(r.diagnosis_status, OBSERVATION_DIAGNOSIS_STATUSES) for r in sample)),
+            "trigger": dict(Counter(_known(r.trigger_kind, ("scheduled", "manual", "event")) for r in sample)),
+            "retried": sum(r.attempts > 1 for r in sample),
+            "errors": dict(Counter(_category(r.last_error) for r in sample if r.last_error)),
+        },
+        "reports_truncated": len(latest) > _REPORT_LIMIT or len(artifacts) > _REPORT_LIMIT * 3,
+        "recent_reports": reports,
+    }

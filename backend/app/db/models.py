@@ -1451,3 +1451,18 @@ from app.db.models_metrics import SemanticDecomposeJob, SemanticMetric  # noqa: 
 # 企业决策子系统持久化模型（受管决策模型、受管决策记录、假设推演工作表）
 from app.db import models_decision  # noqa: E402,F401
 from app.db.models_decision import DecisionModelRow, DecisionRecordRow, DecisionWorksheetRow  # noqa: E402,F401
+from app.db.models_monitoring import (  # noqa: E402,F401
+    MetricIncident,
+    MetricIncidentEvent,
+    MetricObservation,
+    MetricWatch,
+    MetricWatchVersion,
+    MonitoringRequest,
+)
+from app.db.models_modeling import (  # noqa: E402,F401
+    ModelingCandidate,
+    ModelingPublishSnapshot,
+    ModelingQuestion,
+    ModelingSourceDoc,
+    ModelingWorkspace,
+)

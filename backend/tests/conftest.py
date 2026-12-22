@@ -15,11 +15,19 @@ from __future__ import annotations
 import atexit
 import os
 import tempfile
+import uuid
 from pathlib import Path
+
+from app.db.safety import (
+    assert_owned_pg_database_drop_allowed,
+    register_owned_pg_test_db,
+    register_owned_sqlite_test_db,
+)
 
 _TMP = Path(tempfile.mkdtemp(prefix="agentlab-tests-"))
 os.environ["AGENTLAB_DATA_DIR"] = str(_TMP)
 os.environ["AGENTLAB_DISABLE_DOTENV"] = "1"
+register_owned_sqlite_test_db(_TMP / "agentlab.db")
 # 剥离宿主机环境里可能携带的真实模型密钥与地址，防止测试或 seed 误调线上付费接口；需要测环境变量回退的用例用 monkeypatch.setenv 单独设
 for _env_key in (
     "ANTHROPIC_API_KEY",
@@ -39,39 +47,42 @@ os.environ.setdefault("AGENTLAB_SCHEDULER", "0")
 
 
 def _postgres_database(admin_url: str) -> str:
-    """AGENTLAB_TEST_DATABASE_URL 给的是管理用的库：每个 xdist 进程在同一台服务器上建一个自己的空库（库名加进程号后缀，
-    已有的同名库先删掉），进程退出时删掉。返回这个库的地址。scripts/test-postgres.sh 起临时容器、设好这个变量。
-    这里导入的 app.db.urls 只用 SQLAlchemy 的地址解析，不碰 settings（settings 要等环境变量都设好）。"""
+    """AGENTLAB_TEST_DATABASE_URL 给的是管理用的库：每个 xdist 进程在同一台服务器上建一个本次唯一的空库
+    （严禁先删除同名库，防止误删非本次测试库），进程退出时仅删本次创建并登记归属的库。"""
     import psycopg
     from sqlalchemy.engine import make_url
 
     from app.db.urls import libpq_conninfo, normalize_database_url
 
     url = make_url(normalize_database_url(admin_url))
-    name = f"{url.database}_{os.environ.get('PYTEST_XDIST_WORKER', 'main')}"
+    worker = os.environ.get("PYTEST_XDIST_WORKER", "main")
+    name = f"{url.database}_t_{worker}_{os.getpid()}_{uuid.uuid4().hex[:8]}"
     admin = libpq_conninfo(url.render_as_string(hide_password=False))
 
     def run(sql: str) -> None:
         with psycopg.connect(admin, autocommit=True) as conn:
             conn.execute(sql)
 
-    run(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
     run(f'CREATE DATABASE "{name}"')
+    target_url = url.set(database=name).render_as_string(hide_password=False)
+    register_owned_pg_test_db(target_url, database_name=name)
 
     def drop() -> None:
         try:
+            assert_owned_pg_database_drop_allowed(target_url, name)
             run(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
         except Exception:  # noqa: BLE001 - 服务器先走了（容器已删）就算了
             pass
 
     atexit.register(drop)
-    return url.set(database=name).render_as_string(hide_password=False)
+    return target_url
 
 
 # 应用库：缺省数据目录里的 SQLite。设了 AGENTLAB_TEST_DATABASE_URL 就跑在 PostgreSQL 上。不管哪种，都盖掉环境和 .env
-# 里可能有的 AGENTLAB_DATABASE_URL / AGENTLAB_CHECKPOINT_URL：测试绝不能连到真在用的库上
+# 里可能有的 AGENTLAB_DATABASE_URL / AGENTLAB_DATABASE_DIRECT_URL / AGENTLAB_CHECKPOINT_URL：测试绝不能连到真在用的库上
 _TEST_PG = os.environ.get("AGENTLAB_TEST_DATABASE_URL", "").strip()
 os.environ["AGENTLAB_CHECKPOINT_URL"] = ""
+os.environ["AGENTLAB_DATABASE_DIRECT_URL"] = ""
 os.environ["AGENTLAB_DATABASE_URL"] = _postgres_database(_TEST_PG) if _TEST_PG else ""
 if _TEST_PG:
     # 每个测试一个事件循环（pytest-asyncio 的缺省），asyncpg 的连接不能跨循环用：引擎先按不用连接池建，

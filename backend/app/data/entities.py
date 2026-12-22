@@ -76,6 +76,20 @@ def _clean_str_list(raw: Any, *, field: str) -> list[str]:
     return out
 
 
+def _clean_col_map(raw: Any, *, field: str) -> dict[str, str]:
+    if raw in (None, {}):
+        return {}
+    if not isinstance(raw, Mapping):
+        raise EntityInvalid(f"字段「{field}」需要是「维度键 → 物理列名」映射对象", field=field)
+    out: dict[str, str] = {}
+    for k, v in raw.items():
+        ks = str(k or "").strip()
+        vs = str(v or "").strip()
+        if ks and vs:
+            out[ks] = vs
+    return out
+
+
 def normalize_member(raw: Any, *, index: int = 0) -> dict[str, Any]:
     at = f"members[{index}]"
     if not isinstance(raw, Mapping):
@@ -216,6 +230,7 @@ def normalize_relation(
         "join_table": join_table,
         "from_column": from_column,
         "to_column": to_column,
+        "scope_columns": _clean_col_map(raw.get("scope_columns"), field=f"{at}.scope_columns"),
         "date_column": str(raw.get("date_column") or "").strip(),
         "filter_sql": str(raw.get("filter_sql") or "").strip(),
         "status": status,
@@ -228,6 +243,31 @@ def normalize_relation(
     if isinstance(raw.get("probe_evidence"), Mapping):
         out["probe_evidence"] = dict(raw["probe_evidence"])
     return out
+
+
+EVENT_TIMESTAMP_KINDS: tuple[str, ...] = (
+    "",
+    "auto",
+    "offset_aware",
+    "naive_local",
+    "date_only",
+    "native_timestamp",
+    "require_offset_or_stored_tz",
+)
+
+
+def event_binding_channel_key(entity_key: str, eb: Mapping[str, Any]) -> str:
+    """Return a deterministic, non-credential identity key for a single event stream channel.
+
+    Distinguishes cross-source same-name tables and same-table multi-channel bindings
+    (e.g. different `event_type_column` or `entity_column`).
+    """
+    ekey = str(entity_key or eb.get("entity_key") or "").strip().lower()
+    src_ref = str(eb.get("source_id") or eb.get("source_name") or "").strip().lower()
+    tbl = str(eb.get("table_name") or "").strip().lower()
+    ecol = str(eb.get("entity_column") or "").strip().lower()
+    tcol = str(eb.get("event_type_column") or "").strip().lower()
+    return f"{ekey}::{src_ref}::{tbl}::{ecol}::{tcol}"
 
 
 def normalize_event_binding(
@@ -266,6 +306,60 @@ def normalize_event_binding(
         name = key
     severity_column = str(raw.get("severity_column") or "").strip()
     detail_columns = _clean_str_list(raw.get("detail_columns"), field=f"{at}.detail_columns")
+    scope_columns = _clean_col_map(raw.get("scope_columns"), field=f"{at}.scope_columns")
+    parent_scope_columns = _clean_col_map(raw.get("parent_scope_columns"), field=f"{at}.parent_scope_columns")
+    for pk, pv in parent_scope_columns.items():
+        scope_columns.setdefault(pk, pv)
+    record_id_column = str(raw.get("record_id_column") or "").strip()
+    raw_lag = raw.get("event_window_lag_periods")
+    event_window_lag_periods: int | None = None
+    if raw_lag is not None and raw_lag != "":
+        try:
+            lag_int = int(raw_lag)
+        except (TypeError, ValueError) as exc:
+            raise EntityInvalid("事件时间窗口滞后期数（event_window_lag_periods）须为 0~12 的整数", field=f"{at}.event_window_lag_periods") from exc
+        if lag_int < 0 or lag_int > 12:
+            raise EntityInvalid("事件时间窗口滞后期数（event_window_lag_periods）须在 0~12 之间", field=f"{at}.event_window_lag_periods")
+        event_window_lag_periods = lag_int
+    require_onsite_confirmation = (
+        bool(raw.get("require_onsite_confirmation"))
+        if raw.get("require_onsite_confirmation") is not None
+        else True
+    )
+    raw_cutoff = raw.get("business_day_cutoff_hour")
+    business_day_cutoff_hour: int | None = None
+    if raw_cutoff is not None and raw_cutoff != "":
+        try:
+            cutoff_int = int(raw_cutoff)
+        except (TypeError, ValueError) as exc:
+            raise EntityInvalid("业务日切分小时（business_day_cutoff_hour）须为 0~23 的整数", field=f"{at}.business_day_cutoff_hour") from exc
+        if cutoff_int < 0 or cutoff_int > 23:
+            raise EntityInvalid("业务日切分小时（business_day_cutoff_hour）须在 0~23 之间", field=f"{at}.business_day_cutoff_hour")
+        business_day_cutoff_hour = cutoff_int
+    rule_version = str(raw.get("rule_version") or "").strip()[:120]
+    rule_source = str(raw.get("rule_source") or "").strip()[:120]
+    tz_name = str(raw.get("timezone") or "").strip()[:64]
+    stored_tz = str(raw.get("stored_timezone") or "").strip()[:64]
+    timestamp_kind = str(raw.get("timestamp_kind") or "").strip().lower()[:40]
+    if timestamp_kind not in EVENT_TIMESTAMP_KINDS:
+        raise EntityInvalid(
+            f"事件时间规范类型（timestamp_kind）「{timestamp_kind}」无效，可选：{', '.join(k for k in EVENT_TIMESTAMP_KINDS if k)}",
+            field=f"{at}.timestamp_kind",
+        )
+    calendar_ref = str(raw.get("calendar_ref") or "").strip()[:80]
+    shift_mode = str(raw.get("shift_mode") or "").strip()[:32]
+    non_working_days = [
+        str(d).strip()
+        for d in (raw.get("non_working_days") or [])
+        if str(d).strip() in ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+    ]
+    non_working_dates = [
+        str(d).strip()[:10]
+        for d in (raw.get("non_working_dates") or [])
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(d).strip())
+    ]
+    owner_ws_eb = str(raw.get("owner_workspace_id") or "").strip()[:32] or None
+    cross_day_attr = str(raw.get("cross_day_attribution") or "").strip()[:48]
     source = str(raw.get("source") or "human").strip()
     if source not in ENTITY_SOURCES:
         raise EntityInvalid(f"事件绑定来源「{source}」无效，可选：{', '.join(ENTITY_SOURCES)}", field=f"{at}.source")
@@ -288,6 +382,23 @@ def normalize_event_binding(
         "event_type_column": event_type_column,
         "severity_column": severity_column,
         "detail_columns": detail_columns,
+        "scope_columns": scope_columns,
+        "parent_scope_columns": parent_scope_columns,
+        "record_id_column": record_id_column,
+        "event_window_lag_periods": event_window_lag_periods,
+        "require_onsite_confirmation": require_onsite_confirmation,
+        "rule_version": rule_version,
+        "rule_source": rule_source,
+        "timezone": tz_name,
+        "stored_timezone": stored_tz,
+        "timestamp_kind": timestamp_kind,
+        "calendar_ref": calendar_ref,
+        "shift_mode": shift_mode,
+        "non_working_days": non_working_days,
+        "non_working_dates": non_working_dates,
+        "owner_workspace_id": owner_ws_eb,
+        "business_day_cutoff_hour": business_day_cutoff_hour,
+        "cross_day_attribution": cross_day_attr,
         "filter_sql": str(raw.get("filter_sql") or "").strip(),
         "status": status,
         "source": source,
@@ -381,15 +492,16 @@ def normalize_entity_payload(payload: Mapping[str, Any], *, partial: bool = Fals
         raw_evts = payload.get("event_bindings") or []
         if not isinstance(raw_evts, list):
             raise EntityInvalid("离散事件绑定列表（event_bindings）需要是数组", field="event_bindings")
-        seen_evts: set[tuple[str, str, str, str]] = set()
+        seen_evts: set[tuple[str, str, str, str, str]] = set()
         event_bindings: list[dict[str, Any]] = []
         for idx, ev in enumerate(raw_evts):
             norm = normalize_event_binding(ev, index=idx, actor=actor)
             ev_key = (
-                norm["source_name"].lower(),
+                str(norm.get("source_id") or norm["source_name"]).strip().lower(),
                 norm["table_name"].lower(),
                 norm["entity_column"].lower(),
                 norm["event_type_column"].lower(),
+                norm.get("filter_sql", "").strip().lower(),
             )
             if ev_key in seen_evts:
                 continue
@@ -456,6 +568,9 @@ def normalize_entity_payload(payload: Mapping[str, Any], *, partial: bool = Fals
                 }
             )
         out["constraint_rules"] = constraint_rules
+    if "owner_workspace_id" in payload:
+        raw_ows = payload.get("owner_workspace_id")
+        out["owner_workspace_id"] = str(raw_ows).strip()[:32] if raw_ows is not None and str(raw_ows).strip() else None
     return out
 
 
@@ -480,6 +595,7 @@ def _as_dict(entity: CanonicalEntity | Mapping[str, Any]) -> dict[str, Any]:
         "event_bindings": list(getattr(entity, "event_bindings", None) or []),
         "action_bindings": list(getattr(entity, "action_bindings", None) or []),
         "constraint_rules": list(getattr(entity, "constraint_rules", None) or []),
+        "owner_workspace_id": getattr(entity, "owner_workspace_id", None),
         "version": int(entity.version or 1),
         "created_by": entity.created_by,
         "updated_by": entity.updated_by,
@@ -683,9 +799,15 @@ def translate_entity_value(
                     break
         return {"canonical": canonical, "label": label, "target_value": target_value}
 
-    if from_source and not confirmed_bindings(data, source_name=from_source):
+    if from_source and not (
+        confirmed_bindings(data, source_name=from_source)
+        or confirmed_event_bindings(data, source_name=from_source)
+    ):
         return None
-    if to_source and not confirmed_bindings(data, source_name=to_source):
+    if to_source and not (
+        confirmed_bindings(data, source_name=to_source)
+        or confirmed_event_bindings(data, source_name=to_source)
+    ):
         return None
     return {"canonical": probe, "label": probe, "target_value": probe}
 
@@ -779,6 +901,7 @@ async def create_entity(
         event_bindings=fields.get("event_bindings", []),
         action_bindings=fields.get("action_bindings", []),
         constraint_rules=fields.get("constraint_rules", []),
+        owner_workspace_id=fields.get("owner_workspace_id"),
         version=1,
         created_by=actor,
         updated_by=actor,
@@ -811,7 +934,7 @@ async def update_entity(
         if clash is not None and clash.id != row.id:
             raise EntityConflict(f"标准实体标识「{fields['key']}」已存在", field="key")
         row.key = fields["key"]
-    for attr in ("label", "description", "aliases", "members", "bindings", "caliber_params", "relations", "event_bindings", "action_bindings", "constraint_rules"):
+    for attr in ("label", "description", "aliases", "members", "bindings", "caliber_params", "relations", "event_bindings", "action_bindings", "constraint_rules", "owner_workspace_id"):
         if attr in fields:
             setattr(row, attr, fields[attr])
     row.version = int(row.version or 1) + 1

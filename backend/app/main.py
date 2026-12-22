@@ -35,6 +35,10 @@ from app.api import caliber_import as caliber_import_api
 from app.api import ontology as ontology_api
 # 独立语义指标库（即存即用指标卡片与在线试算）
 from app.api import semantic_metrics as semantic_metrics_api
+# 指标可信核对与单次自主归因：独立于问数据轮次的显式主体检查与归因接口
+from app.api import monitoring as monitoring_api
+# AI 业务建模与日常维护中心：多文档联合理解、业务确认队列、独立对账发布与三路差异维护
+from app.api import modeling as modeling_api
 # 前沿生态与多格式交付（MCP Streamable HTTP、A2A 协作协议、OpenTelemetry 观测、Office/SVG 导出、IM 双向回调）
 from app.api import a2a as a2a_api, bg_jobs as bg_jobs_api, exports as exports_api, mcp_server as mcp_server_api, telemetry as telemetry_api
 import app.harness as harness_api
@@ -502,6 +506,10 @@ for router, guard in (
     (ontology_api.router, _BUILDER),
     # 独立语义指标库（即存即用指标卡片）：同口径与本体工作台权限（搭建者及以上）
     (semantic_metrics_api.router, _BUILDER),
+    # 指标可信核对与单次自主归因：接口内部按显式主体与数据源授权核验
+    (monitoring_api.router, _USER),
+    # AI 业务建模与日常维护中心：业务用户可上传/确认/试算，发布与回退由接口内部严格门禁搭建者权限
+    (modeling_api.router, _USER),
     # 下一轮第 2 波：评测只给搭建者；访问密钥登录即可，接口里再按本人 / 管理员判
     (evals_api.router, _BUILDER),
     # 口径账本里按答案出具、对账的（第 3 波）：登录即可，接口里按运行和应用授权判

@@ -1,0 +1,686 @@
+"""Independent Metric Incident Lifecycle & Append-Only Audit Timeline (`episodes.py`).
+
+Manages `metric_incidents` and `metric_incident_events`:
+- Aggregates consecutive same-direction anomalies on the same `(watch_id, scope_hash, direction)`
+  into a SINGLE incident episode (`episode_key` unique).
+- Strictly decouples `metric_recovered` (指标是否恢复) from `resolution_state` (现场根因是否确认/驳回).
+- Supports all 9 lifecycle states:
+  `detected`, `ongoing`, `escalated`, `pending_review`, `confirmed`, `rejected`,
+  `recovered`, `reopened`, `closed`.
+- All state-changing human actions enforce optimistic CAS (`expected_revision` -> 409) and
+  append-only idempotent events (`UniqueConstraint(incident_id, request_id)`).
+"""
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from datetime import datetime
+from typing import Any
+
+from sqlalchemy import and_, desc, or_, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.db.base import new_id, utcnow
+from app.db.models_monitoring import (
+    MetricIncident,
+    MetricIncidentEvent,
+    MetricObservation,
+    MetricWatch,
+    MetricWatchVersion,
+)
+from app.db.portable import insert_ignore
+from app.monitoring.policy import RuleEvalResult
+from app.monitoring.store import MonitoringConflictError, MonitoringValidationError
+
+OPEN_INCIDENT_STATES = ("detected", "ongoing", "escalated", "pending_review", "reopened")
+
+
+def _severity_rank(sev: str) -> int:
+    return {"info": 0, "warning": 1, "high": 2, "critical": 3}.get(str(sev or "warning"), 1)
+
+
+def allowed_actions_for_incident(inc: MetricIncident) -> list[str]:
+    if inc.state == "closed":
+        return ["reopen"]
+    acts = ["ack", "confirm", "reject", "close"]
+    if inc.state in ("recovered", "confirmed", "rejected"):
+        acts.append("reopen")
+    return acts
+
+
+def serialize_incident_event(ev: MetricIncidentEvent) -> dict[str, Any]:
+    return {
+        "id": ev.id,
+        "incident_id": ev.incident_id,
+        "request_id": ev.request_id,
+        "action": ev.action,
+        "from_state": ev.from_state,
+        "to_state": ev.to_state,
+        "actor": ev.actor,
+        "reason": ev.reason,
+        "evidence_refs": list(ev.evidence_refs or []),
+        "observation_id": ev.observation_id,
+        "diagnosis_run_id": ev.diagnosis_run_id,
+        "notify_dedupe_key": ev.notify_dedupe_key,
+        "meta": dict(ev.meta or {}),
+        "created_at": ev.created_at.isoformat() if ev.created_at else None,
+    }
+
+
+def serialize_incident(
+    inc: MetricIncident,
+    *,
+    events: Sequence[MetricIncidentEvent] | None = None,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "id": inc.id,
+        "episode_key": inc.episode_key,
+        "watch_id": inc.watch_id,
+        "watch_version": inc.watch_version,
+        "metric_key": inc.metric_key,
+        "scope_hash": inc.scope_hash,
+        "scope_label": inc.scope_label,
+        "direction": inc.direction,
+        "state": inc.state,
+        "resolution_state": inc.resolution_state,
+        "metric_recovered": bool(inc.metric_recovered),
+        "recovered_at": inc.recovered_at.isoformat() if inc.recovered_at else None,
+        "severity": inc.severity,
+        "first_observation_id": inc.first_observation_id,
+        "latest_observation_id": inc.latest_observation_id,
+        "first_period": inc.first_period,
+        "latest_period": inc.latest_period,
+        "peak_delta": inc.peak_delta,
+        "latest_delta": inc.latest_delta,
+        "consecutive_periods": inc.consecutive_periods,
+        "occurrence_count": inc.occurrence_count,
+        "latest_diagnosis_run_id": inc.latest_diagnosis_run_id,
+        "summary_title": inc.summary_title,
+        "summary_fact_card": dict(inc.summary_fact_card or {}),
+        "investigation_summary": dict(inc.investigation_summary or {}),
+        "revision": inc.revision,
+        "allowed_actions": allowed_actions_for_incident(inc),
+        "opened_at": inc.opened_at.isoformat() if inc.opened_at else None,
+        "last_seen_at": inc.last_seen_at.isoformat() if inc.last_seen_at else None,
+        "closed_at": inc.closed_at.isoformat() if inc.closed_at else None,
+    }
+    if events is not None:
+        out["timeline"] = [serialize_incident_event(e) for e in events]
+    return out
+
+
+async def append_incident_event(
+    session: AsyncSession,
+    *,
+    incident_id: str,
+    request_id: str,
+    action: str,
+    from_state: str,
+    to_state: str,
+    actor: str,
+    reason: str = "",
+    evidence_refs: Sequence[str] = (),
+    observation_id: str | None = None,
+    diagnosis_run_id: str | None = None,
+    notify_dedupe_key: str | None = None,
+    meta: Mapping[str, Any] | None = None,
+) -> bool:
+    """Append an idempotent audit event (`UniqueConstraint(incident_id, request_id)`). Returns True if inserted."""
+    stmt = (
+        insert_ignore(session, MetricIncidentEvent.__table__)
+        .values(
+            id=new_id(),
+            incident_id=incident_id,
+            request_id=request_id[:128],
+            action=action[:32],
+            from_state=from_state[:24],
+            to_state=to_state[:24],
+            actor=actor[:120],
+            reason=reason,
+            evidence_refs=list(evidence_refs),
+            observation_id=observation_id,
+            diagnosis_run_id=diagnosis_run_id,
+            notify_dedupe_key=notify_dedupe_key[:160] if notify_dedupe_key else None,
+            meta=dict(meta or {}),
+            created_at=utcnow(),
+        )
+        .on_conflict_do_nothing(index_elements=["incident_id", "request_id"])
+    )
+    res = await session.execute(stmt)
+    return res.rowcount == 1
+
+
+async def find_open_incident(
+    session: AsyncSession,
+    *,
+    watch_id: str,
+    scope_hash: str,
+    direction: str,
+) -> MetricIncident | None:
+    return (
+        await session.execute(
+            select(MetricIncident)
+            .where(
+                MetricIncident.watch_id == watch_id,
+                MetricIncident.scope_hash == scope_hash,
+                MetricIncident.direction == direction,
+                or_(
+                    MetricIncident.state.in_(OPEN_INCIDENT_STATES),
+                    and_(
+                        MetricIncident.state == "confirmed",
+                        MetricIncident.metric_recovered.is_(False),
+                    ),
+                ),
+            )
+            .order_by(desc(MetricIncident.last_seen_at))
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+
+
+async def record_breach_on_incident(
+    session: AsyncSession,
+    *,
+    watch: MetricWatch,
+    ver: MetricWatchVersion,
+    obs: MetricObservation,
+    eval_res: RuleEvalResult,
+    scope_label: str = "",
+    actor: str = "monitoring_worker",
+) -> tuple[MetricIncident, bool]:
+    """Open or update the active incident episode for a breached observation. Returns `(incident, is_new)`."""
+    now = utcnow()
+    direction = eval_res.direction
+    delta_v = eval_res.delta_vs_expected
+
+    existing = await find_open_incident(
+        session,
+        watch_id=watch.id,
+        scope_hash=obs.scope_hash,
+        direction=direction,
+    )
+    if existing is not None:
+        old_state = existing.state
+        # Determine escalation (severity increase OR worsening delta by >= 20% beyond previous peak)
+        worsened = False
+        if _severity_rank(eval_res.severity) > _severity_rank(existing.severity):
+            worsened = True
+        elif delta_v is not None and existing.peak_delta is not None and abs(delta_v) >= abs(existing.peak_delta) * 1.2 + 0.5:
+            worsened = True
+
+        new_state = "escalated" if worsened else ("ongoing" if old_state == "detected" else old_state)
+        new_sev = eval_res.severity if _severity_rank(eval_res.severity) >= _severity_rank(existing.severity) else existing.severity
+        new_peak = delta_v if (existing.peak_delta is None or (delta_v is not None and abs(delta_v) > abs(existing.peak_delta))) else existing.peak_delta
+
+        existing.state = new_state
+        existing.severity = new_sev
+        existing.latest_observation_id = obs.id
+        existing.latest_period = max(existing.latest_period or "", obs.period_end)
+        existing.latest_delta = delta_v
+        existing.peak_delta = new_peak
+        existing.consecutive_periods = max(existing.consecutive_periods, eval_res.consecutive_breach_count)
+        existing.occurrence_count = int(existing.occurrence_count or 1) + 1
+        existing.metric_recovered = False
+        existing.last_seen_at = now
+        existing.revision = int(existing.revision or 1) + 1
+        existing.updated_at = now
+
+        action = "escalated" if worsened else "continued"
+        await append_incident_event(
+            session,
+            incident_id=existing.id,
+            request_id=f"obs:{obs.id}:{action}",
+            action=action,
+            from_state=old_state,
+            to_state=new_state,
+            actor=actor,
+            reason="; ".join(eval_res.reasons) or f"统计期 {obs.period_end} 持续异常",
+            observation_id=obs.id,
+            meta={"period": obs.period_end, "delta_vs_expected": delta_v, "severity": new_sev},
+        )
+        await session.flush()
+        return existing, False
+
+    # Check if there is a recently recovered (unclosed) incident we should reopen if configured
+    reopen_target = (
+        await session.execute(
+            select(MetricIncident)
+            .where(
+                MetricIncident.watch_id == watch.id,
+                MetricIncident.scope_hash == obs.scope_hash,
+                MetricIncident.direction == direction,
+                MetricIncident.state == "recovered",
+                MetricIncident.resolution_state == "unverified",
+            )
+            .order_by(desc(MetricIncident.last_seen_at))
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if reopen_target is not None and bool((ver.rule_config or {}).get("reopen_unverified_on_recurrence", False)):
+        old_state = reopen_target.state
+        reopen_target.state = "reopened"
+        reopen_target.metric_recovered = False
+        reopen_target.latest_observation_id = obs.id
+        reopen_target.latest_period = obs.period_end
+        reopen_target.latest_delta = delta_v
+        reopen_target.occurrence_count = int(reopen_target.occurrence_count or 1) + 1
+        reopen_target.last_seen_at = now
+        reopen_target.revision = int(reopen_target.revision or 1) + 1
+        reopen_target.updated_at = now
+        await append_incident_event(
+            session,
+            incident_id=reopen_target.id,
+            request_id=f"obs:{obs.id}:reopen",
+            action="reopen",
+            from_state=old_state,
+            to_state="reopened",
+            actor=actor,
+            reason=f"统计期 {obs.period_end} 再次触发异常，自动重新打开未复核事件",
+            observation_id=obs.id,
+        )
+        await session.flush()
+        return reopen_target, False
+
+    # Open a new episode with unique episode_key
+    ep_key = f"{watch.id}:{obs.scope_hash[:12]}:{direction}:{obs.period_end}"
+    # Guard against colliding episode_key if an earlier closed episode started on same period
+    dup = (
+        await session.execute(select(MetricIncident).where(MetricIncident.episode_key == ep_key))
+    ).scalar_one_or_none()
+    if dup is not None:
+        ep_key = f"{ep_key}:{obs.id[:6]}"
+
+    inc = MetricIncident(
+        id=new_id(),
+        episode_key=ep_key,
+        watch_id=watch.id,
+        watch_version=ver.version,
+        metric_key=ver.metric_key,
+        scope_hash=obs.scope_hash,
+        scope_label=scope_label or "全量口径",
+        direction=direction,
+        state="detected",
+        resolution_state="unverified",
+        metric_recovered=False,
+        severity=eval_res.severity,
+        first_observation_id=obs.id,
+        latest_observation_id=obs.id,
+        first_period=obs.period_end,
+        latest_period=obs.period_end,
+        peak_delta=delta_v,
+        latest_delta=delta_v,
+        consecutive_periods=eval_res.consecutive_breach_count,
+        occurrence_count=1,
+        summary_title=f"{watch.name}（{scope_label or '全量'}）{obs.period_end} 异常",
+        opened_at=now,
+        last_seen_at=now,
+        revision=1,
+    )
+    session.add(inc)
+    await session.flush()
+    await append_incident_event(
+        session,
+        incident_id=inc.id,
+        request_id=f"obs:{obs.id}:opened",
+        action="opened",
+        from_state="",
+        to_state="detected",
+        actor=actor,
+        reason="; ".join(eval_res.reasons) or f"首次在 {obs.period_end} 触发异常",
+        observation_id=obs.id,
+        meta={"period": obs.period_end, "delta_vs_expected": delta_v, "severity": eval_res.severity},
+    )
+    return inc, True
+
+
+async def attach_diagnosis_to_incident(
+    session: AsyncSession,
+    *,
+    incident: MetricIncident,
+    obs: MetricObservation,
+    diagnosis_report: Mapping[str, Any],
+    actor: str = "monitoring_worker",
+) -> MetricIncident:
+    """Attach a sealed diagnosis run to the incident and advance to `pending_review` if still detected."""
+    old_state = incident.state
+    new_state = "pending_review" if old_state in ("detected", "ongoing", "reopened") else old_state
+    run_id = str(diagnosis_report.get("diagnosis_run_id") or "")
+    incident.latest_diagnosis_run_id = run_id or incident.latest_diagnosis_run_id
+    incident.summary_fact_card = dict(diagnosis_report.get("fact_card") or {})
+    if isinstance(diagnosis_report.get("investigation"), Mapping):
+        inv_copy = dict(diagnosis_report["investigation"])
+        inv_copy.pop("additional_breakdowns", None)
+        incident.investigation_summary = inv_copy
+    incident.state = new_state
+    incident.revision = int(incident.revision or 1) + 1
+    incident.updated_at = utcnow()
+
+    await append_incident_event(
+        session,
+        incident_id=incident.id,
+        request_id=f"diag:{obs.id}:{run_id[:12]}",
+        action="diagnosed",
+        from_state=old_state,
+        to_state=new_state,
+        actor=actor,
+        reason=f"已完成自主归因诊断（Run {run_id[:8]}），等待业务人员人工复核。",
+        evidence_refs=list(diagnosis_report.get("evidence_refs") or [])[:12],
+        observation_id=obs.id,
+        diagnosis_run_id=run_id or None,
+        meta={
+            "verdict": diagnosis_report.get("verdict"),
+            "trust_level": diagnosis_report.get("trust_level"),
+        },
+    )
+    await session.flush()
+    return incident
+
+
+async def record_recovery_on_incident(
+    session: AsyncSession,
+    *,
+    watch: MetricWatch,
+    obs: MetricObservation,
+    eval_res: RuleEvalResult,
+    actor: str = "monitoring_worker",
+) -> MetricIncident | None:
+    """Mark an open incident's metric as recovered WITHOUT overwriting `resolution_state`."""
+    inc = await find_open_incident(
+        session,
+        watch_id=watch.id,
+        scope_hash=obs.scope_hash,
+        direction=eval_res.direction,
+    )
+    if inc is None:
+        return None
+    now = utcnow()
+    old_state = inc.state
+    inc.metric_recovered = True
+    inc.recovered_at = now
+    inc.state = "recovered"
+    inc.latest_observation_id = obs.id
+    inc.latest_period = max(inc.latest_period or "", obs.period_end)
+    inc.latest_delta = eval_res.delta_vs_expected
+    inc.last_seen_at = now
+    inc.revision = int(inc.revision or 1) + 1
+    inc.updated_at = now
+
+    await append_incident_event(
+        session,
+        incident_id=inc.id,
+        request_id=f"obs:{obs.id}:recovered",
+        action="recovered",
+        from_state=old_state,
+        to_state="recovered",
+        actor=actor,
+        reason=(
+            f"统计期 {obs.period_end} 连续 {eval_res.consecutive_recover_count} 期回到恢复区间内，指标已恢复；"
+            f"根因复核状态仍独立保持为「{inc.resolution_state}」。"
+        ),
+        observation_id=obs.id,
+        meta={"period": obs.period_end, "resolution_state": inc.resolution_state},
+    )
+    await session.flush()
+    return inc
+
+
+async def record_superseded_on_incident(
+    session: AsyncSession,
+    *,
+    watch_id: str,
+    old_obs: MetricObservation,
+    new_obs: MetricObservation,
+    reason: str,
+    actor: str = "monitoring_worker",
+) -> None:
+    """Annotate any incident referencing a superseded observation without altering historical evidence."""
+    rows = list(
+        (
+            await session.execute(
+                select(MetricIncident).where(
+                    MetricIncident.watch_id == watch_id,
+                    (MetricIncident.first_observation_id == old_obs.id)
+                    | (MetricIncident.latest_observation_id == old_obs.id),
+                )
+            )
+        ).scalars().all()
+    )
+    for inc in rows:
+        await append_incident_event(
+            session,
+            incident_id=inc.id,
+            request_id=f"superseded:{old_obs.id}:{new_obs.id}",
+            action="superseded",
+            from_state=inc.state,
+            to_state=inc.state,
+            actor=actor,
+            reason=reason,
+            observation_id=new_obs.id,
+            meta={"old_observation_id": old_obs.id, "new_observation_id": new_obs.id},
+        )
+
+
+async def apply_incident_action(
+    session: AsyncSession,
+    *,
+    incident_id: str,
+    expected_revision: int,
+    action: str,
+    actor: str,
+    reason: str = "",
+    evidence_refs: Sequence[str] = (),
+    root_cause_note: str = "",
+    data_issue_flag: bool = False,
+    improvement_action: str = "",
+    request_id: str | None = None,
+) -> dict[str, Any]:
+    """Apply a human review/lifecycle action (`ack`, `confirm`, `reject`, `resolve`, `reopen`, `close`) with CAS.
+
+    Structured human feedback (`root_cause_note`, `data_issue_flag`, `improvement_action`) is persisted
+    for auditability and evaluation WITHOUT ever auto-mutating production formulas, rules, or model configs.
+    """
+    inc = await session.get(MetricIncident, incident_id)
+    if inc is None:
+        raise ValueError(f"找不到异常事件「{incident_id}」")
+
+    act = str(action or "").strip().lower()
+    if act not in ("ack", "confirm", "reject", "resolve", "reopen", "close"):
+        raise MonitoringValidationError(f"不支持的事件操作「{act}」", code="invalid_incident_action")
+
+    ev_refs = [str(r).strip() for r in (evidence_refs or []) if str(r).strip()]
+    if act == "confirm" and not ev_refs:
+        raise MonitoringValidationError(
+            "确认异常根因（confirm）必须提供至少一条可追溯证据引用（evidence_refs）",
+            code="evidence_required_for_confirm",
+        )
+
+    old_state = inc.state
+    new_state = old_state
+    new_resolution = inc.resolution_state
+    closed_at: datetime | None = inc.closed_at
+
+    if act == "ack":
+        new_state = "pending_review" if old_state in ("detected", "ongoing", "escalated", "reopened") else old_state
+    elif act == "confirm":
+        new_resolution = "confirmed"
+        new_state = "confirmed" if not inc.metric_recovered else "recovered"
+    elif act == "reject":
+        new_resolution = "rejected"
+        new_state = "rejected"
+    elif act == "resolve":
+        if new_resolution == "unverified":
+            new_resolution = "inconclusive"
+        new_state = "closed"
+        closed_at = utcnow()
+    elif act == "close":
+        new_state = "closed"
+        closed_at = utcnow()
+    elif act == "reopen":
+        new_state = "reopened"
+        closed_at = None
+
+    inv_sum = dict(inc.investigation_summary or {})
+    feedback_list = list(inv_sum.get("human_feedback") or [])
+    if root_cause_note.strip() or improvement_action.strip() or data_issue_flag or reason.strip():
+        feedback_list.append({
+            "action": act,
+            "actor": actor,
+            "reason": reason.strip(),
+            "root_cause_note": root_cause_note.strip(),
+            "data_issue_flag": bool(data_issue_flag),
+            "improvement_action": improvement_action.strip(),
+            "evidence_refs": ev_refs,
+            "recorded_at": utcnow().isoformat(),
+        })
+        inv_sum["human_feedback"] = feedback_list[-30:]
+
+    res = await session.execute(
+        update(MetricIncident)
+        .where(MetricIncident.id == incident_id, MetricIncident.revision == expected_revision)
+        .values(
+            state=new_state,
+            resolution_state=new_resolution,
+            closed_at=closed_at,
+            investigation_summary=inv_sum,
+            revision=expected_revision + 1,
+            updated_at=utcnow(),
+        )
+        .execution_options(synchronize_session=False)
+    )
+    if res.rowcount != 1:
+        await session.rollback()
+        fresh = await session.get(MetricIncident, incident_id)
+        raise MonitoringConflictError(
+            "异常事件已被其他操作更新，请刷新修订号后重试",
+            code="revision_conflict",
+            current_revision=fresh.revision if fresh else None,
+        )
+
+    req_id = (request_id or "").strip() or f"act:{act}:rev{expected_revision}:{new_id()[:8]}"
+    await append_incident_event(
+        session,
+        incident_id=incident_id,
+        request_id=req_id,
+        action=act,
+        from_state=old_state,
+        to_state=new_state,
+        actor=actor,
+        reason=reason.strip(),
+        evidence_refs=ev_refs,
+        meta={
+            "resolution_state": new_resolution,
+            "metric_recovered": bool(inc.metric_recovered),
+            "root_cause_note": root_cause_note.strip(),
+            "data_issue_flag": bool(data_issue_flag),
+            "improvement_action": improvement_action.strip(),
+        },
+    )
+    await session.commit()
+    session.expire(inc)
+    detail = await get_incident_detail(session, incident_id)
+    assert detail is not None
+    return detail
+
+
+async def list_incidents(
+    session: AsyncSession,
+    *,
+    watch_id: str | None = None,
+    state: str | None = None,
+    metric_key: str | None = None,
+    severity: str | None = None,
+    resolution_state: str | None = None,
+    metric_recovered: bool | None = None,
+    scope_query: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    owner_filter: str | None = None,
+    limit: int = 50,
+    cursor: str | None = None,
+) -> dict[str, Any]:
+    stmt = select(MetricIncident)
+    if owner_filter:
+        owned_wids = list(
+            (
+                await session.execute(
+                    select(MetricWatch.id).where(MetricWatch.owner == owner_filter)
+                )
+            ).scalars().all()
+        )
+        if not owned_wids:
+            return {"items": [], "next_cursor": None, "has_more": False}
+        stmt = stmt.where(MetricIncident.watch_id.in_(owned_wids))
+    if watch_id:
+        stmt = stmt.where(MetricIncident.watch_id == watch_id)
+    if state:
+        stmt = stmt.where(MetricIncident.state == state)
+    if metric_key:
+        stmt = stmt.where(MetricIncident.metric_key == metric_key)
+    if severity:
+        stmt = stmt.where(MetricIncident.severity == severity)
+    if resolution_state:
+        stmt = stmt.where(MetricIncident.resolution_state == resolution_state)
+    if metric_recovered is not None:
+        stmt = stmt.where(MetricIncident.metric_recovered.is_(bool(metric_recovered)))
+    if scope_query:
+        q_like = f"%{scope_query.strip()}%"
+        stmt = stmt.where(
+            MetricIncident.scope_label.ilike(q_like) | MetricIncident.summary_title.ilike(q_like)
+        )
+    if date_from:
+        stmt = stmt.where(MetricIncident.latest_period >= date_from.strip()[:10])
+    if date_to:
+        stmt = stmt.where(MetricIncident.first_period <= date_to.strip()[:10])
+    if cursor:
+        stmt = stmt.where(MetricIncident.id < cursor)
+    stmt = stmt.order_by(desc(MetricIncident.last_seen_at), desc(MetricIncident.id)).limit(max(1, min(limit, 200)) + 1)
+    rows = list((await session.execute(stmt)).scalars().all())
+    has_more = len(rows) > limit
+    items = rows[:limit]
+
+    # Enrich each incident with watch name & latest observation value/trust for the Incident Inbox
+    watch_ids = list({i.watch_id for i in items})
+    obs_ids = list({i.latest_observation_id for i in items if i.latest_observation_id})
+    watch_map: dict[str, MetricWatch] = {}
+    obs_map: dict[str, MetricObservation] = {}
+    if watch_ids:
+        w_rows = (await session.execute(select(MetricWatch).where(MetricWatch.id.in_(watch_ids)))).scalars().all()
+        watch_map = {w.id: w for w in w_rows}
+    if obs_ids:
+        o_rows = (await session.execute(select(MetricObservation).where(MetricObservation.id.in_(obs_ids)))).scalars().all()
+        obs_map = {o.id: o for o in o_rows}
+
+    serialized: list[dict[str, Any]] = []
+    for inc in items:
+        d = serialize_incident(inc)
+        w = watch_map.get(inc.watch_id)
+        o = obs_map.get(inc.latest_observation_id or "")
+        d["watch_name"] = w.name if w else inc.watch_id
+        d["watch_owner"] = w.owner if w else ""
+        d["latest_metric_value"] = o.metric_value if o else None
+        d["latest_expected_value"] = o.expected_value if o else None
+        d["unit"] = o.unit if o else ""
+        d["trust_level"] = o.trust_level if o else "unverified_observational"
+        d["quality_status"] = o.quality_status if o else "passed"
+        serialized.append(d)
+
+    return {
+        "items": serialized,
+        "next_cursor": items[-1].id if has_more and items else None,
+        "has_more": has_more,
+    }
+
+
+async def get_incident_detail(session: AsyncSession, incident_id: str) -> dict[str, Any] | None:
+    inc = await session.get(MetricIncident, incident_id)
+    if inc is None:
+        return None
+    events = list(
+        (
+            await session.execute(
+                select(MetricIncidentEvent)
+                .where(MetricIncidentEvent.incident_id == incident_id)
+                .order_by(MetricIncidentEvent.created_at.asc(), MetricIncidentEvent.id.asc())
+            )
+        ).scalars().all()
+    )
+    return serialize_incident(inc, events=events)

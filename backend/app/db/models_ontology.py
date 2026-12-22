@@ -45,6 +45,8 @@ class CanonicalEntity(Base, TimestampMixin):
     action_bindings: Mapped[list[Any]] = mapped_column(default=list)
     #: 对象业务硬/软约束规则与新鲜度 TTL（DI 本体约束层）：[{id, name, expression, severity, freshness_ttl_seconds, status, note, updated_at, updated_by}]
     constraint_rules: Mapped[list[Any]] = mapped_column(default=list)
+    #: 归属建模工作区 ID（由业务建模发布时登记，防止跨工作区同名实体与事件流互相覆盖；存量手工实体为 None）
+    owner_workspace_id: Mapped[str | None] = mapped_column(String(32), default=None, index=True)
     #: 乐观锁版本号（从 1 起，每次修改加 1）
     version: Mapped[int] = mapped_column(Integer, default=1)
     created_by: Mapped[str | None] = mapped_column(String(100), default=None)

@@ -418,19 +418,16 @@ async def execute_turn_attribution(
     use_turn_scope: bool = True,
     actor: str | None = None,
 ) -> dict[str, Any]:
-    """针对问数据某一轮执行四步确定性漏斗异动归因，封存标准 `Run` 并将归因证据树挂载到该轮元数据。"""
-    from agentlab_harness.agent import _render_governed_attribution_draft
-    from agentlab_harness.attribution import run_autonomous_attribution
+    """针对问数据某一轮执行四步确定性漏斗异动归因，封存标准 `Run` 并将归因证据树挂载到该轮元数据。
+
+    核心授权、归因执行与封存逻辑已抽离至 `app.monitoring.diagnose.execute_metric_diagnosis`，
+    本入口保留会话轮次权限上下文提取与 `turn.meta` 回写，确保会话路径与独立监控路径同源一致。
+    """
     from agentlab_harness.attribution.diagnostics import extract_scope_filters_for_metric
-    from agentlab_harness.config import load_config
-    from agentlab_harness.diagnostics import diagnose_response
-    from agentlab_harness.snapshot import persist_and_seal_harness_run
-    from agentlab_harness.tool import HarnessToolContext
     from app.api import deps
     from app.api.conversations import turn_meta
-    from app.auth.chat_policy import restricted_actor
-    from app.data.semantic_metrics import authorized_metric_source_ids
     from app.db.models import DataSource
+    from app.monitoring.diagnose import DiagnosisRequest, execute_metric_diagnosis
 
     target_metric = await _resolve_candidate_metric_for_turn(
         session,
@@ -440,18 +437,11 @@ async def execute_turn_attribution(
     if target_metric is None:
         raise ValueError("当前轮次未命中可归因的启用态语义指标，请先在「口径」页创建指标或在提问中指明指标名称")
 
-    eff_actor = deps.current_principal() if deps.restricted() else actor
-    is_restricted = deps.restricted() or bool(await restricted_actor(session, eff_actor))
-    if is_restricted:
-        permitted = await authorized_metric_source_ids(session, eff_actor)
-        if target_metric.source_id not in permitted:
-            raise PermissionError(f"没有权限对语义指标「{target_metric.name}」执行跨源异动归因")
-
-    eff_mode = "explore" if allow_proposed else "governed"
+    eff_principal = deps.current_principal() if deps.restricted() else (actor or deps.current_principal())
     turn_meta_cur = dict(turn_meta(turn) or {})
     ev_cat_for_scope, _ = await _collect_turn_query_evidence(session, turn=turn)
     target_ds = await session.get(DataSource, target_metric.source_id)
-    eff_filters, scope_label = extract_scope_filters_for_metric(
+    eff_filters, _ = extract_scope_filters_for_metric(
         metric=target_metric,
         source_name=target_ds.name if target_ds is not None else "",
         grounding=turn_meta_cur.get("grounding") if isinstance(turn_meta_cur.get("grounding"), Mapping) else None,
@@ -460,85 +450,55 @@ async def execute_turn_attribution(
         use_turn_scope=use_turn_scope,
         dialect=target_ds.kind if target_ds is not None else None,
     )
-    cfg, _, _ = load_config()
-    attr_run_id = uuid.uuid4().hex
-    ctx = HarnessToolContext(
-        session_id=f"chat_{turn.conversation_id}",
-        turn_id=turn.id,
-        run_id=attr_run_id,
-        mode=eff_mode,
-        config=cfg,
-        interactive_permissions=False,
+
+    diag = await execute_metric_diagnosis(
+        session,
+        DiagnosisRequest(
+            metric_key=target_metric.key,
+            base_period=base_period,
+            target_period=target_period,
+            scope=eff_filters,
+            mode="diagnose",
+            force_drill=force_drill,
+            max_object_hops=max_object_hops,
+            allow_proposed=allow_proposed,
+            principal=eff_principal,
+            origin_kind="chat_turn",
+            session_id=f"chat_{turn.conversation_id}",
+            turn_id=turn.id,
+            question=turn.question or f"归因指标 {target_metric.name}",
+            strict_scope_keys=False,
+        ),
     )
 
-    tree = await run_autonomous_attribution(
-        ctx,
-        metric_key=target_metric.key,
-        target_period=target_period,
-        base_period=base_period,
-        max_object_hops=max_object_hops,
-        force_drill=force_drill,
-        filters=eff_filters or None,
-    )
-    raw_draft = _render_governed_attribution_draft(tree, ctx)
-    rep = diagnose_response(
-        raw_text=raw_draft,
-        evidence_catalog=ctx.evidence_catalog,
-        mode=eff_mode,
-        sql_reports=ctx.sql_reports,
-        masked_columns=ctx.masked_columns,
-        run_id=attr_run_id,
-        cfg=cfg.diagnostics,
-    )
-    title_scope = f" · {scope_label}" if scope_label else ""
-    seal = await persist_and_seal_harness_run(
-        run_id=attr_run_id,
-        session_id=f"chat_{turn.conversation_id}",
-        turn_id=turn.id,
-        title=f"问数据异动归因 · {target_metric.name}{title_scope}",
-        mode=eff_mode,
-        question=turn.question or f"归因指标 {target_metric.name}",
-        raw_answer=raw_draft,
-        compiled_markdown=rep.markdown,
-        report_doc=rep.doc,
-        tier=rep.tier,
-        evidence_catalog=ctx.evidence_catalog,
-        diagnostics=[d.to_dict() for d in rep.diagnostics],
-        caliber_matches=rep.caliber_matches,
-        usage={"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0, "model": "deterministic/attribution-funnel"},
-        started_by=str(actor or "chat_user"),
-    )
+    attr_run_id = str(diag["attribution_run_id"])
+    enriched_tree = diag.get("attribution_tree")
+    summary_md = str(diag.get("governed_markdown") or diag.get("summary_markdown") or "")
+    tier = str(diag.get("tier") or "formal")
 
-    enriched_tree = {
-        **tree,
-        "attribution_run_id": attr_run_id,
-        "manifest_hash": seal["manifest_hash"],
-        "tier": rep.tier,
-        "summary_markdown": rep.markdown,
-    }
-
-    meta = dict(turn_meta(turn) or {})
-    existing_trees = [
-        dict(x)
-        for x in (meta.get("attribution_trees") or [])
-        if isinstance(x, Mapping)
-        and not (
-            x.get("metric_key") == enriched_tree["metric_key"]
-            and bool(x.get("used_unconfirmed_topology")) == bool(enriched_tree["used_unconfirmed_topology"])
-        )
-    ]
-    existing_trees.append(enriched_tree)
-    meta["attribution_trees"] = existing_trees
-    turn.meta = meta
-    await session.commit()
+    if isinstance(enriched_tree, dict):
+        meta = dict(turn_meta(turn) or {})
+        existing_trees = [
+            dict(x)
+            for x in (meta.get("attribution_trees") or [])
+            if isinstance(x, Mapping)
+            and not (
+                x.get("metric_key") == enriched_tree["metric_key"]
+                and bool(x.get("used_unconfirmed_topology")) == bool(enriched_tree["used_unconfirmed_topology"])
+            )
+        ]
+        existing_trees.append(enriched_tree)
+        meta["attribution_trees"] = existing_trees
+        turn.meta = meta
+        await session.commit()
 
     pending_top = await count_pending_topology(session)
     return {
         "ok": True,
         "attribution_tree": enriched_tree,
         "attribution_run_id": attr_run_id,
-        "tier": rep.tier,
-        "summary_markdown": rep.markdown,
+        "tier": tier,
+        "summary_markdown": summary_md,
         "pending_topology": pending_top,
     }
 

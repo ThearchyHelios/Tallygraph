@@ -292,6 +292,7 @@ async def process_due(now: datetime | None = None) -> None:
     from app.auth import keys
     from app.chat import log as chat_log
     from app.files import store as files_store
+    from app.monitoring.worker import monitoring_scheduler_tick
     from app.notify import digest
     from app.process import actions, tasks
 
@@ -299,7 +300,8 @@ async def process_due(now: datetime | None = None) -> None:
                        ("没有提交的上传文件清理", files_store.cleanup_tick), ("访问密钥的请求记录", keys.tick),
                        ("每天的待办汇总", digest.digest_due), ("访问密钥快到期的提醒", digest.keys_due),
                        ("已结束的问数据轮次的事件日志清理", chat_log.purge_tick),
-                       ("企业决策结果到期回填提醒", _decision_outcome_tick)):
+                       ("企业决策结果到期回填提醒", _decision_outcome_tick),
+                       ("指标持续监控与自主归因", monitoring_scheduler_tick)):
         try:
             done = await step(now)
             if isinstance(done, list) and done:

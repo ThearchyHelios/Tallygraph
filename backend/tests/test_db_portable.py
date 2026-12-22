@@ -453,14 +453,19 @@ def scratch_pg():
     admin = make_url(db_base.settings.db_url)
     name = f"{admin.database}_mig_{uuid.uuid4().hex[:8]}"
     conninfo = libpq_conninfo(admin.render_as_string(hide_password=False))
+    from app.db.safety import assert_owned_pg_database_drop_allowed, register_owned_pg_test_db
+
     with psycopg.connect(conninfo, autocommit=True) as conn:
         conn.execute(f'CREATE DATABASE "{name}"')
     url = admin.set(drivername="postgresql+psycopg", database=name)
+    url_str = url.render_as_string(hide_password=False)
+    register_owned_pg_test_db(url_str, database_name=name)
     engine = create_engine(url)
     try:
         yield engine
     finally:
         engine.dispose()
+        assert_owned_pg_database_drop_allowed(url_str, name)
         with psycopg.connect(conninfo, autocommit=True) as conn:
             conn.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
 
