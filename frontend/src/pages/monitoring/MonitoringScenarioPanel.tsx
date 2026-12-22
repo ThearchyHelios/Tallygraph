@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react'
-import { ApiError, get } from '../../api/http'
+import { useEffect, useRef, useState } from 'react'
+import { ApiError, get, request } from '../../api/http'
 
 type Basis = {
   fingerprint: string
@@ -7,43 +7,144 @@ type Basis = {
   metric_version: number
   report_revision: number
   target_period: string
+  model_ref: { id: string; version: string }
   scope: Record<string, unknown>
   numerator: number
   denominator: number
   display: string
 }
-type Workspace = { enabled: boolean; baseline?: Basis; gaps: string[] }
+type Control = {
+  id: string
+  revision: number
+  maximum: number
+  step: number
+  owner: string
+  source: string
+  valid_until: string
+  expired: boolean
+  verified_actor: boolean
+}
+type Workspace = {
+  enabled: boolean
+  baseline?: Basis
+  gaps: string[]
+  can_configure: boolean
+  control?: Control
+  control_revision: number
+}
+
+type Save = (path: string, body: object) => Promise<void>
+const field = 'field mt-1 w-full'
+const date = (s: string) => new Date(s).toLocaleString('zh-CN')
+const source = (card: Basis) => ({
+  expected_revision: card.report_revision, basis: card.fingerprint, model_ref: card.model_ref,
+})
+
+function VariableForm({ data, card, save }: { data: Workspace; card: Basis; save: Save }) {
+  const limit = card.denominator - card.numerator
+  if (!limit) return <p>已达到固定总量，没有可调空间。请复核其他可控因素。</p>
+  const rule = data.control
+  return (
+    <div className="space-y-2">
+      {rule && (
+        <div className="rounded-lg border bg-bg p-3">
+          <p className="font-medium">可回收净数量 · 修订 {rule.revision} {rule.expired && '· 已过期'}</p>
+          <p>0 至 {rule.maximum} 件，每次 {rule.step} 件 · {rule.owner} · 有效至 {date(rule.valid_until)}</p>
+          <p className="break-words text-xs text-dim">业务依据　{rule.source}</p>
+          {!rule.verified_actor && <p className="text-xs text-dim">本机演练配置，仅可讨论。正式审批需登录后重新确认。</p>}
+        </div>
+      )}
+      {!rule && !data.can_configure && <p>请管理员先确认净数量的业务上限、步长和来源。</p>}
+      {data.can_configure && (
+        <details open={!rule || rule.expired}>
+          <summary className="cursor-pointer text-sm font-medium">{rule ? '修订可控量' : '确认可控量'}</summary>
+          <form className="mt-2 space-y-2" onSubmit={e => {
+            e.preventDefault()
+            const input = new FormData(e.currentTarget)
+            void save('/control', {
+              ...source(card), prior_revision: data.control_revision, variable: 'increment', unit: 'unit_count',
+              maximum: Number(input.get('maximum')), step: Number(input.get('step')),
+              owner: input.get('owner'), source: input.get('source'),
+              valid_until: new Date(String(input.get('valid_until'))).toISOString(),
+            })
+          }}>
+            <p className="text-xs text-dim">确认分子、分母均按件数统计。上限需有业务依据，不能从历史贡献推算。新修订使旧待批项失效。</p>
+            <div className="grid gap-2 sm:grid-cols-2">
+              <label>可回收上限（件）<input required type="number" name="maximum" min={1} max={limit} className={field} /></label>
+              <label>调整步长（件）<input required type="number" name="step" min={1} max={limit} className={field} /></label>
+              <label>责任岗位<input required name="owner" maxLength={120} className={field} /></label>
+              <label>有效至（本机时间）<input required type="datetime-local" name="valid_until" className={field} /></label>
+            </div>
+            <label className="block">授权来源与适用条件<input required name="source" maxLength={500} className={field} /></label>
+            <button className="btn btn-sm" type="submit">保存可控量</button>
+          </form>
+        </details>
+      )}
+    </div>
+  )
+}
 
 export function MonitoringScenarioPanel({ runId }: { runId: string }) {
+  const url = `/monitoring/checks/${encodeURIComponent(runId)}/scenarios`
   const [data, setData] = useState<Workspace>()
   const [error, setError] = useState('')
   const [reload, setReload] = useState(0)
+  const [saving, setSaving] = useState(false)
+  const pending = useRef<{ key: string; body: string } | null>(null)
+  const refresh = () => setReload(x => x + 1)
+  const failed = (err: unknown) => {
+    if (err instanceof ApiError && [401, 403, 404].includes(err.status)) {
+      setData(undefined)
+      setError('')
+      return
+    }
+    if (err instanceof ApiError && err.status === 409) setData(undefined)
+    setError(err instanceof ApiError ? err.message : '无法读取推演依据，请稍后重试。')
+  }
   useEffect(() => {
     const controller = new AbortController()
-    setData(undefined)
     setError('')
-    get<Workspace>(`/monitoring/checks/${encodeURIComponent(runId)}/scenarios`, { signal: controller.signal })
+    get<Workspace>(url, { signal: controller.signal })
       .then(result => { if (!controller.signal.aborted) setData(result) })
-      .catch(err => {
-        if (controller.signal.aborted) return
-        if (err instanceof ApiError && [401, 403, 404].includes(err.status)) return
-        setError('无法读取推演依据，请检查来源是否可用。')
-      })
+      .catch(err => { if (!controller.signal.aborted) failed(err) })
     return () => controller.abort()
-  }, [runId, reload])
-  if (error) return <p role="alert">{error} <button className="btn btn-sm" onClick={() => setReload(x => x + 1)}>重试</button></p>
-  if (!data?.enabled) return null
+  }, [url, reload])
+
+  const save: Save = async (path, body) => {
+    if (saving) return
+    const serialized = JSON.stringify(body)
+    const action = path + serialized
+    if (pending.current?.body !== action) pending.current = { key: crypto.randomUUID(), body: action }
+    setSaving(true)
+    setError('')
+    try {
+      await request(path.startsWith('/') ? url + path : url, {
+        method: 'POST', body: serialized, headers: { 'Idempotency-Key': pending.current.key },
+      })
+      pending.current = null
+      refresh()
+    } catch (err) {
+      failed(err)
+    } finally {
+      setSaving(false)
+    }
+  }
+  const warning = error && <p role="alert">{error} <button className="btn btn-sm" onClick={refresh}>刷新重试</button></p>
+  if (!data?.enabled) return warning || null
   const card = data.baseline
   return (
     <details className="rounded-xl border bg-panel p-4 text-sm" data-testid="monitoring-scenarios">
       <summary className="cursor-pointer font-semibold">情景对比</summary>
+      {warning}
       {!card ? <p className="mt-3 text-dim">{data.gaps.join(' ')}</p> : (
-        <div className="mt-3 space-y-2">
+        <fieldset className="mt-3 min-w-0 space-y-3" disabled={saving}>
           <p>{card.metric_key} v{card.metric_version} · 报告修订 {card.report_revision} · {card.target_period}</p>
           <p className="text-dim">{Object.entries(card.scope).map(([k,v]) => k + ' ' + String(v)).join(' · ') || '全部授权对象'}</p>
           <p className="tabular-nums">零干预复算　{card.numerator} ÷ {card.denominator} × 100 = <strong>{card.display}%</strong></p>
           <p className="text-xs text-dim">分母固定，仅作条件试算。原检查不变，尚未证明可以挽回的数量。</p>
-        </div>
+          <VariableForm key={data.control_revision} data={data} card={card} save={save} />
+          <button className="btn btn-sm btn-ghost" onClick={refresh}>刷新推演依据</button>
+        </fieldset>
       )}
     </details>
   )
