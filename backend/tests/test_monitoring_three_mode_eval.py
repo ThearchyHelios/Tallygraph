@@ -24,6 +24,9 @@ from typing import Any
 import pytest
 from sqlalchemy import select
 
+from app.api import deps
+from app.monitoring.projection import resolve_report
+from app.monitoring.projection_evaluation import capture, score_projection
 from app.core.artifact_store import load as load_artifact
 from app.data import introspect as introspect_mod
 from app.data.entities import create_entity
@@ -509,6 +512,22 @@ async def test_continuous_three_mode_seal_first_score_after_benchmark_dual_indus
 
         # 4. PHASE B: SCORE AFTER (read sealed artifacts from a FRESH DB session and evaluate against hidden labels!)
         scorecard: dict[str, list[dict[str, Any]]] = {}
+        from httpx import ASGITransport, AsyncClient
+        from app.main import app
+        receipts = {}
+        # Keep the sealed reference and the HTTP projection separate. Complete
+        # every read before consulting the first independent answer label.
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            for scen_key, prof_name, run_id, _ in sealed_index:
+                actor = deps.current_principal()
+                async with SessionLocal() as reader:
+                    view, bundle = await resolve_report(reader, run_id=run_id, principal=actor, revision=1)
+                response = await client.get(f"/api/monitoring/checks/{run_id}?revision=1")
+                assert response.is_success, response.text
+                as_of = bundle["context"]["as_of_utc"]
+                expected = capture(view, actor=actor, as_of=as_of, profile=prof_name)
+                entry = capture(response.json(), actor=actor, as_of=as_of, profile=prof_name)
+                receipts[run_id] = (expected, entry, bundle)
         async with SessionLocal() as fresh:
             for scen_key, prof_name, run_id, bud_cfg in sealed_index:
                 art = (
@@ -527,7 +546,31 @@ async def test_continuous_three_mode_seal_first_score_after_benchmark_dual_indus
                     profile_name=prof_name,
                     budget_spec=bud_cfg,
                 )
+                expected, entry, bundle = receipts[run_id]
+                row["projected"] = score_projection(entry, expected=expected, bundle=bundle, labels=_HIDDEN_EVAL_LABELS[scen_key])
+                assert row["projected"]["passed"], (scen_key, prof_name, row["projected"])
+                assert row["projected"]["summary_sha256"] == row["summary_sha256"]
+                assert row["projected"]["answers"]["rate"] == 1
+                assert row["projected"]["binding"]["rate"] == 1
+                assert row["projected"]["support"]["rate"] == 1
+                assert row["projected"]["source_requests"] >= row["queries_used"]
+                assert entry["report"]["summary_markdown"] == sealed_rep["summary_markdown"]
                 scorecard.setdefault(scen_key, []).append(row)
+
+        if folder := os.environ.get("MONITORING_SYNTHETIC_PACKET"):
+            dest = Path(folder)
+            dest.mkdir(mode=0o700, parents=True, exist_ok=False)
+            files = {
+                "questions": scenario_inputs,
+                "labels": _HIDDEN_EVAL_LABELS,
+                "candidates": {rid: data[1] for rid, data in receipts.items()},
+                "references": {
+                    rid: {"case": scenario, "expected": receipts[rid][0], "bundle": receipts[rid][2]}
+                    for scenario, _, rid, _ in sealed_index
+                },
+            }
+            for name, payload in files.items():
+                (dest / (name + ".json")).write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
 
         # Optional artifact dump for acceptance documentation
         dump_path = os.environ.get("MONITORING_BENCHMARK_OUT")

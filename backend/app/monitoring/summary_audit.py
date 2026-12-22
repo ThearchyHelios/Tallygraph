@@ -69,6 +69,13 @@ def _expected_body(report: Mapping[str, Any]) -> str:
         if report.get("evidence_status") == "observation_only":
             return catalog["observation.0"]
         if report.get("narrative_mode") in ("validated_narrative", "ai_validated_narrative"):
+            if report.get("restricted") and not report.get("ai_narrative_structured"):
+                # Raw proposal and selection are withheld. Require a complete observation
+                # and a sequence of exact authorized lines, plus the separate receipt check.
+                lines = report["summary_markdown"].splitlines()
+                if catalog["observation.0"] not in lines or any(line not in catalog.values() for line in lines):
+                    raise ValueError("unknown restricted statement")
+                return "\n".join(lines)
             return "\n".join(catalog[k] for k in report["ai_narrative_structured"]["selected_claims"])
     if report.get("narrative_mode") in ("validated_narrative", "ai_validated_narrative"):
         refs = report["ai_narrative_structured"]["selected_refs"]

@@ -25,7 +25,9 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.artifact_store import load
+from app.api import deps
+from app.monitoring.projection import resolve_report
+from app.monitoring.projection_evaluation import capture, score_projection
 from app.db.base import SessionLocal
 from app.db.models import Artifact
 from app.monitoring.summary_audit import score_final_summary
@@ -98,7 +100,12 @@ async def run_three_mode_benchmark(
                 },
             )
             response = await execute_metric_diagnosis(session, req)
-            sealed.append((mode, case, response["diagnosis_run_id"], response["report_artifact"], time.monotonic() - t0))
+            elapsed = time.monotonic() - t0
+            actor = principal or deps.current_principal()
+            run_id = response["diagnosis_run_id"]
+            first, bundle = await resolve_report(session, run_id=run_id, principal=actor, revision=1)
+            receipt = capture(first, actor=actor, as_of=bundle["context"]["as_of_utc"], profile=mode)
+            sealed.append((mode, case, run_id, response["report_artifact"], elapsed, receipt))
 
     # No labels are consulted until every candidate has finished. Re-open
     # each run-scoped artifact from an independent application DB session.
@@ -107,15 +114,22 @@ async def run_three_mode_benchmark(
         provider_kinds: set[str] = set()
         any_real_llm = False
 
-        for profile, case, run_id, artifact_id, elapsed in sealed:
+        for profile, case, run_id, artifact_id, elapsed, receipt in sealed:
             if profile != mode:
                 continue
             async with SessionLocal() as reader:
                 record = await reader.get(Artifact, (artifact_id, run_id))
-                rep = load(artifact_id) if record and record.kind == "diagnosis_report" else None
+                if not record or record.kind != "diagnosis_report":
+                    raise ValueError("评测工件缺失或与运行不匹配")
+                actor = principal or deps.current_principal()
+                rep, bundle = await resolve_report(reader, run_id=run_id, principal=actor, revision=1)
+                if not bundle or rep.get("report_artifact", artifact_id) != artifact_id:
+                    raise ValueError("评测缺少已登记版本的证据")
             if not isinstance(rep, Mapping) or rep.get("diagnosis_run_id") != run_id:
                 raise ValueError("评测工件缺失或与运行不匹配")
             final_score = score_final_summary(rep)
+            snapshot = capture(rep, actor=actor, as_of=bundle["context"]["as_of_utc"], profile=mode)
+            evidence_score = score_projection(snapshot, expected=receipt, bundle=bundle)
 
             # 1. Anomaly localization accuracy (did top L1 factor match expected_top_factor_key?)
             factors = (rep.get("factor_decomposition") or {}).get("factors") or []
@@ -156,15 +170,16 @@ async def run_three_mode_benchmark(
             # 6. Resource usage
             usage = rep.get("ai_usage") or {}
             tokens = int(usage.get("input_tokens") or 0) + int(usage.get("output_tokens") or 0)
-            cost_usd = float(usage.get("cost_usd") or 0.0)
+            cost_usd = evidence_score["cost_usd"]
             rt = (inv.get("ai_runtime") or {}) if isinstance(inv, Mapping) else {}
             pk = str(rt.get("provider_kind") or ("deterministic_only" if mode == "deterministic" else "unconfigured"))
             provider_kinds.add(pk)
-            if rt.get("is_real_llm"):
+            if rt.get("is_real_llm") and int(usage.get("calls") or 0) > 0:
                 any_real_llm = True
 
             case_results.append({
                 **final_score,
+                "evidence_score": evidence_score,
                 "case_id": case.case_id,
                 "diagnosis_run_id": rep.get("diagnosis_run_id"),
                 "narrative_mode": rep.get("narrative_mode"),
@@ -177,7 +192,7 @@ async def run_three_mode_benchmark(
                 "llm_calls_used": int(inv.get("llm_calls_used", usage.get("calls")) or 0),
                 "elapsed_seconds": round(elapsed, 3),
                 "tokens": tokens,
-                "cost_usd": round(cost_usd, 6),
+                "cost_usd": round(cost_usd, 6) if cost_usd is not None else None,
             })
 
         n = max(1, len(case_results))
@@ -202,13 +217,14 @@ async def run_three_mode_benchmark(
             "avg_queries_used": round(sum(c["queries_used"] for c in case_results) / n, 2),
             "avg_elapsed_seconds": round(sum(c["elapsed_seconds"] for c in case_results) / n, 3),
             "avg_tokens": round(sum(c["tokens"] for c in case_results) / n, 1),
-            "avg_cost_usd": round(sum(c["cost_usd"] for c in case_results) / n, 6),
+            "avg_cost_usd": (round(sum(c["cost_usd"] for c in case_results) / n, 6)
+                             if case_results and all(c["cost_usd"] is not None for c in case_results) else None),
             "case_results": case_results,
         }
 
     return {
         "ok": bool(cases and modes) and all(
-            c["body_valid"] and not c["causal_overclaim"]
+            c["body_valid"] and c["evidence_score"]["passed"] and not c["causal_overclaim"]
             for m in by_mode.values() for c in m["case_results"]
         ),
         "cases_count": len(cases),
