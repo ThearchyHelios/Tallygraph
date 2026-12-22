@@ -127,6 +127,8 @@ class DiagnosisLedger:
     ) -> Any:
         """Run one stage under the shared wall clock and source admission hook."""
         self.enter_stage(stage)
+        if self.enabled and self.remaining_seconds <= 0:
+            self._refuse("budget_timeout")
         if model_call:
             if self.enabled and self.llm_calls_used >= self.budget.max_llm_calls:
                 self._refuse("budget_llm_exhausted")

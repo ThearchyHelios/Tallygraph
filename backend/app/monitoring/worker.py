@@ -1073,6 +1073,14 @@ async def process_claimed_observation(
         await session.commit()
         return {"ok": False, "status": "aborted_watch_paused"}
 
+    budget_cfg = dict(ver.budget_config or {})
+    max_seconds = max(5.0, opt_float(budget_cfg, "max_seconds", 60.0))
+    # The inner ledger enforces the evidence deadline. Reserve separate time
+    # for local sealing, and keep the running claim valid through that work.
+    hard_limit = max_seconds + 15
+    lease = (now or utcnow()) + timedelta(seconds=hard_limit + 5)
+    if obs.lease_until is None or obs.lease_until < lease:
+        obs.lease_until = lease
     await session.commit()
 
     async def retain_claim() -> MetricObservation | None:
@@ -1089,14 +1097,13 @@ async def process_claimed_observation(
             return None
         return await session.get(MetricObservation, observation_id, populate_existing=True)
 
-    budget_cfg = dict(ver.budget_config or {})
-    max_seconds = max(5.0, opt_float(budget_cfg, "max_seconds", 60.0))
     max_hops = max(0, opt_int(budget_cfg, "max_hops", 1))
     max_llm_calls = max(0, opt_int(budget_cfg, "max_llm_calls", 3))
     inv_mode = str(budget_cfg.get("investigation_mode") or ("deterministic" if max_llm_calls == 0 else "ai_assisted")).strip().lower()
     if max_llm_calls == 0:
         inv_mode = "deterministic"
 
+    watchdog = asyncio.timeout(hard_limit)
     try:
         eff_principal = await _resolve_watch_principal(session, ver, explicit_principal=principal)
         t_date = date.fromisoformat(obs.period_end[:10])
@@ -1153,17 +1160,20 @@ async def process_claimed_observation(
                 "planner_fn": (None if max_llm_calls == 0 else planner_fn),
             },
         )
-        diagnosis_report = await asyncio.wait_for(
-            execute_metric_diagnosis(session, diag_req),
-            timeout=max_seconds,
-        )
+        async with watchdog:
+            diagnosis_report = await execute_metric_diagnosis(session, diag_req)
     except Exception as exc:  # noqa: BLE001 - retryable with exponential backoff
         err_now = now or utcnow()
         await session.rollback()
         obs = await retain_claim()
         if obs is None:
             return {"ok": False, "status": "stale_claim"}
-        if obs.attempts < obs.max_attempts:
+        if watchdog.expired():
+            # If even local sealing stalled, retrying could reissue an entire
+            # request budget. Leave an explicit, terminal incomplete record.
+            obs.diagnosis_status = "skipped_budget"
+            obs.next_retry_at = None
+        elif obs.attempts < obs.max_attempts:
             backoff_s = min(600, 30 * (2 ** max(0, obs.attempts - 1)))
             obs.diagnosis_status = "retryable"
             obs.next_retry_at = err_now + timedelta(seconds=backoff_s)
@@ -1171,7 +1181,8 @@ async def process_claimed_observation(
             obs.diagnosis_status = "failed"
             obs.next_retry_at = None
         obs.lease_until = None
-        obs.last_error = f"{type(exc).__name__}: {exc}"
+        obs.last_error = ("诊断时间预算已耗尽，封存超时，未发布诊断结果。"
+                          if watchdog.expired() else f"{type(exc).__name__}: {exc}")
         obs.updated_at = err_now
         await session.commit()
         return {"ok": False, "status": obs.diagnosis_status, "error": obs.last_error}

@@ -175,6 +175,15 @@ async def execute_metric_diagnosis(
     from agentlab_harness.tool import HarnessToolContext
     from app.core.artifact_store import put_json
 
+    # Start one clock before loading the definition and authorization context.
+    inv_cfg_raw = dict(req.investigation_config or {}) if isinstance(req.investigation_config, Mapping) else {}
+    inv_budget_cfg = dict(inv_cfg_raw.get("budget") or {}) if isinstance(inv_cfg_raw.get("budget"), Mapping) else {}
+    budget = InvestigationBudget.from_mapping(inv_budget_cfg)
+    ledger = DiagnosisLedger(budget, enabled=bool(inv_cfg_raw.get("enabled") or inv_budget_cfg))
+    inv_mode = str(inv_cfg_raw.get("mode") or inv_budget_cfg.get("investigation_mode") or "deterministic").strip().lower()
+    if inv_mode not in ("deterministic", "ai_assisted", "autonomous") or budget.max_llm_calls == 0:
+        inv_mode = "deterministic"
+
     try:
         metric = await get_metric(session, req.metric_key)
     except MetricNotFound as exc:
@@ -250,14 +259,6 @@ async def execute_metric_diagnosis(
     # Steps 1 & 2: Reconciliation & Data Quality Gate
     # -----------------------------------------------------------------------
     diag_meter = Meter()
-    inv_cfg_raw = dict(req.investigation_config or {}) if isinstance(req.investigation_config, Mapping) else {}
-    inv_budget_cfg = dict(inv_cfg_raw.get("budget") or {}) if isinstance(inv_cfg_raw.get("budget"), Mapping) else {}
-    budget = InvestigationBudget.from_mapping(inv_budget_cfg)
-    ledger = DiagnosisLedger(budget, enabled=bool(inv_cfg_raw.get("enabled") or inv_budget_cfg))
-    inv_mode = str(inv_cfg_raw.get("mode") or inv_budget_cfg.get("investigation_mode") or "deterministic").strip().lower()
-    if inv_mode not in ("deterministic", "ai_assisted", "autonomous") or budget.max_llm_calls == 0:
-        inv_mode = "deterministic"
-
     reconciliation: ReconciliationReport | None = None
     if req.base_period and req.target_period:
         try:
