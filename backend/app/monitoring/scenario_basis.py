@@ -78,6 +78,8 @@ def baseline(report: dict, bundle: dict | None) -> tuple[dict | None, list[str]]
         return None, ["来源修订已变更或缺少逐项证据，请重新检查。"]
     if not bundle or report.get("evidence_status") != "verified":
         return None, ["缺少核验通过的证据卡，摘要或观察值无法直接推演。"]
+    if not (report.get("verification_context") or {}).get("reconcile_spec"):
+        return None, ["缺少封存的计件复算规则，请补齐受管映射。"]
     ctx, fact = bundle["context"], bundle["facts"].get("target", {})
     rec = report.get("reconciliation") or {}
     target, definition = rec.get("target") or {}, rec.get("definition_snapshot") or {}
@@ -117,7 +119,8 @@ def baseline(report: dict, bundle: dict | None) -> tuple[dict | None, list[str]]
         "target_period", "base_period", "timezone", "calendar_revision", "as_of_utc", "data_revision",
         "observation_id", "watch_version", "workspace_id", "boundary_id",
     )}
-    result.update(run_id=ctx["source_run_id"], report_artifact=report["report_artifact"],
+    result.update(verification_hash=fingerprint(report["verification_context"]),
+                  run_id=ctx["source_run_id"], report_artifact=report["report_artifact"],
                   fact_bundle=report["fact_bundle"], model_ref=MODEL_REF, fact_id=fact["fact_id"],
                   numerator=n, denominator=d, value=str(ratio), display=_round_dec(ratio), unit="percent")
     result["fingerprint"] = fingerprint(result)

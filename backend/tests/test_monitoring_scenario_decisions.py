@@ -124,6 +124,10 @@ async def test_bind_exact_revision_and_approver(watch_source, scenarios, monkeyp
     assert (await client.post(review,json=data,headers=headers())).status_code==409
     task = await session.get(Task,pending["approval_task_id"],populate_existing=True)
     assert task.status=="resolved" and task.resolved_by==other.username
+    if verdict == "approve":
+        assert 0 < task.outcome["source_check"]["source_requests"] <= 32
+    else:
+        assert "source_check" not in task.outcome
     assert not await session.scalar(select(ActionRecord.id).where(ActionRecord.run_id==task.run_id))
     monkeypatch.setenv("AGENTLAB_MONITORING_SCENARIOS","0")
     old = (await client.get(f"scenarios/{item['id']}")).json()
@@ -161,9 +165,50 @@ async def test_pending_must_be_revalidated(watch_source, scenarios, monkeypatch,
     else:
         monkeypatch.setenv("AGENTLAB_MONITORING_SCENARIOS","0")
     monkeypatch.setattr(deps,"current_principal",lambda:other)
+    before = (await client.get(f"scenarios/{item['id']}")).json()["decision"]
+    assert not before["can_review"] and not before["current"]
     response=await client.post(review,json=action,headers=headers())
     assert response.status_code==409, (changed,response.text)
     state = (await client.get(f"scenarios/{item['id']}")).json()["decision"]
     assert not state["approved"] and state["state"]=="needs_revalidation"
     task=await session.get(Task,pending["approval_task_id"],populate_existing=True)
     assert task.status==("pending" if changed=="disabled" else "cancelled")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["same_ratio", "different_rate", "unavailable"])
+async def test_reconcile_approval_with_current_counts(watch_source, scenarios, monkeypatch, change):
+    import sqlite3
+    from pathlib import Path
+
+    from app.db.models import DataSource
+
+    session, client, source, key = watch_source
+    _, other, _ = await participants(session, monkeypatch)
+    _, _, _, item, pending, review, data = await request_approval(client, key)
+    monkeypatch.setattr(deps, "current_principal", lambda: other)
+    source_path = Path((await session.get(DataSource, source)).database)
+    assert source_path.name == "sealed-source.db"
+    if change == "unavailable":
+        from app.monitoring import reconcile
+
+        async def unavailable(*args, **kwargs):
+            raise TimeoutError("unavailable")
+        monkeypatch.setattr(reconcile, "run_query", unavailable)
+    else:
+        # Two production rows, four scrap units. 112/180 and 224/360 have the same rate.
+        with sqlite3.connect(source_path) as db:
+            result = db.execute(
+                "UPDATE mfg_shift_prod SET gross_qty=gross_qty+?, theory_qty=? "
+                "WHERE factory_code='F01' AND line_code='L01' AND prod_date='2026-11-30'",
+                (56, 360) if change == "same_ratio" else (1, 180),
+            )
+            assert result.rowcount == 2
+        db.close()
+    response = await client.post(review, json=data, headers=headers())
+    assert response.status_code == (503 if change == "unavailable" else 409), response.text
+    current = (await client.get(f"scenarios/{item['id']}")).json()
+    assert current["baseline"] == item["baseline"]
+    assert not current["decision"]["approved"]
+    task = await session.get(Task, pending["approval_task_id"], populate_existing=True)
+    assert task.status == ("pending" if change == "unavailable" else "cancelled")

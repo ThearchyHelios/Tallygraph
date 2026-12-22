@@ -12,6 +12,7 @@ from app.db.models_monitoring_scenarios import ScenarioDecision, ScenarioRevisio
 from app.db.models_process import Task, TaskAssignment
 from app.monitoring import scenarios
 from app.monitoring.scenario_basis import fingerprint, identity, read_basis
+from app.monitoring.scenario_recheck import reread_counts
 from app.process import tasks
 
 FORMAT = "agentlab.scenario_approval/1"
@@ -27,7 +28,12 @@ def forbidden():
 
 async def decision_view(session, row, principal, sheet_state):
     pending = row.state == "pending"
-    current = sheet_state in ("ready", "discussion")
+    current = row.state != "needs_revalidation" and sheet_state in ("ready", "discussion")
+    if current and row.state in {"pending", "approved"}:
+        sheet = await session.get(ScenarioRevision, row.scenario_id)
+        current = bool(sheet and sheet_state == "ready" and principal.verified
+                       and row.seal == seal(sheet, row.choice, row.reason, row.actor_ref)
+                       and await _valid_actors(session, sheet, row, principal.mode))
     state = "needs_revalidation" if pending and not current else row.state
     review = (state == "pending" and principal.verified and principal.at_least("admin")
               and row.actor_ref != identity(principal) and bool(await session.scalar(select(TaskAssignment.id).where(
@@ -165,6 +171,10 @@ async def _valid_actors(session, sheet, row, mode):
 
 
 async def review(session, scenario_id, receipt_id, principal, payload, key):
+    return await _review(session, scenario_id, receipt_id, principal, payload, key, recheck=None)
+
+
+async def _review(session, scenario_id, receipt_id, principal, payload, key, *, recheck):
     scenarios.require_enabled()
     who = identity(principal)
     if not principal.verified or not principal.at_least("admin"):
@@ -204,10 +214,14 @@ async def review(session, scenario_id, receipt_id, principal, payload, key):
         raise forbidden()
     if (item["state"] != "ready" or row.seal != seal(sheet, row.choice, row.reason, row.actor_ref)
             or not await _valid_actors(session, sheet, row, principal.mode)
-            or sheet.valid_until <= utcnow()):
+            or sheet.valid_until <= utcnow() or recheck == {}):
         await invalidate_pending(session, row.run_id, row.id)
         await session.commit()
         raise scenarios.conflict()
+
+    if recheck is None and payload.action == "approve":
+        checked = await reread_counts(session, sheet.body["baseline"], reviewer)
+        return await _review(session, scenario_id, receipt_id, principal, payload, key, recheck=checked or {})
 
     now = utcnow()
     result = await session.execute(
@@ -218,6 +232,8 @@ async def review(session, scenario_id, receipt_id, principal, payload, key):
     if result.rowcount != 1:
         raise scenarios.conflict()
     response = {"decision": payload.action}
+    if recheck:
+        response["source_check"] = recheck
     marked = await session.execute(
         update(TaskAssignment).where(TaskAssignment.id == mine.id, TaskAssignment.status == "pending")
         .values(status="responded", responded_by=reviewer.username, responded_at=now, verified=True, response=response)
