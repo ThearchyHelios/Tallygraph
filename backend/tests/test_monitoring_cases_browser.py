@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 from pathlib import Path
 import socket
@@ -18,8 +19,15 @@ from tests.test_monitoring_cases import reviewed_source, watch_case  # noqa: F40
 
 
 @pytest.mark.skipif(not os.getenv("AGENTLAB_CASES_BROWSER_DIST"), reason="requires a frontend build and local Chromium")
-async def test_local_review_in_chromium(reviewed_source, tmp_path):
+async def test_local_review_in_chromium(reviewed_source, tmp_path, monkeypatch):
+    from tests.test_monitoring_case_search import add_period
+    from tests.test_observation_revisions import C, MFG_RECONCILE_SPEC
+
     case, inc, actor = reviewed_source
+    monkeypatch.setenv("AGENTLAB_CASE_RETRIEVAL", "1")
+    add_period(case)
+    later = {"base_period": "2026-11-23", "target_period": C, "mode": "diagnose", "force_drill": True,
+             "reconcile_spec": MFG_RECONCILE_SPEC, "investigation_mode": "deterministic"}
     root = Path(__file__).resolve().parents[2]
     out = Path(os.getenv("AGENTLAB_CASES_BROWSER_OUT", tmp_path))
     out.mkdir(exist_ok=True, parents=True)
@@ -45,7 +53,7 @@ async def test_local_review_in_chromium(reviewed_source, tmp_path):
                 check = await asyncio.create_subprocess_exec(
                     "node", str(root / "scripts/check-monitoring-cases.mjs"), str(sock.getsockname()[1]),
                     str(out), actor, inc.latest_diagnosis_run_id, cwd=root,
-                    env={**os.environ, "CASE_TEST_PASSWORD": password},
+                    env={**os.environ, "CASE_TEST_PASSWORD": password, "CASE_TEST_INPUT": json.dumps(later)},
                 )
                 try:
                     assert await asyncio.wait_for(check.wait(), timeout=120) == 0

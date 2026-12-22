@@ -18,6 +18,7 @@ export type ReviewDetails = {
   reason_codes: string[]
   basis: string
   method: string
+  impact: string
   conditions: string
   differences: string
   counterexample: string
@@ -35,7 +36,28 @@ export type CaseItem = ReviewDetails & {
   reasons: CaseReason[]
   document_ref: (CaseHint & { title: string; metric_impact: string }) | null
 }
-export type ReviewQueue = { enabled: boolean; sources: AvailableSource[]; items: CaseItem[]; reasons: CaseReason[] }
+export type Action = 'submit' | 'approve' | 'reject' | 'revise' | 'retire' | 'restore'
+export type Rating = 'helpful' | 'unhelpful' | 'misleading'
+export type Decision = { revision: number; actor: string; action: Action | 'review' | 'misleading'; at: string; decision: string; restored_from?: number }
+export type ReviewQueue = {
+  enabled: boolean
+  sources: AvailableSource[]
+  items: CaseItem[]
+  reasons: CaseReason[]
+  actions: Record<string, Action[]>
+  history: Record<string, Decision[]>
+}
+export type Suggestion = {
+  case_id: string
+  revision: number
+  kind: 'historical_method' | 'historical_counterexample'
+  method: string
+  similarities: string[]
+  differences: string[]
+  counterexample: string
+  conditions: string
+  valid_until: string
+}
 
 const send = <T>(path: string, payload: unknown, key?: string) => request<T>('/monitoring' + path, {
   method: 'POST', body: JSON.stringify(payload), cache: 'no-store',
@@ -45,5 +67,11 @@ const send = <T>(path: string, payload: unknown, key?: string) => request<T>('/m
 export const caseApi = {
   queue: (signal: AbortSignal) => request<ReviewQueue>('/monitoring/cases', { signal, cache: 'no-store', timeoutMs: 20_000 }),
   hints: (id: string, doc: CaseMaterial) => send<{ items: CaseHint[] }>(`/incidents/${id}/case-candidates`, doc),
+  recommendations: (run: string, signal: AbortSignal) =>
+    request<{ items: Suggestion[] }>(`/monitoring/cases/recommendations/${encodeURIComponent(run)}`, { signal, cache: 'no-store', timeoutMs: 20_000 }),
+  decide: (item: CaseItem, action: Action, decision: string, key: string, draft?: { method: string; impact: string }) =>
+    send<CaseItem>(`/cases/${item.case_id}/actions`, { expected_revision: item.revision, action, decision, ...draft }, key),
+  feedback: (item: Suggestion, run: string, rating: Rating, decision: string, key: string) =>
+    send(`/cases/${item.case_id}/feedback`, { expected_revision: item.revision, run_id: run, rating, decision }, key),
   review: (id: string, data: ReviewDetails, key: string) => send<CaseItem>(`/incidents/${id}/cases`, data, key),
 }

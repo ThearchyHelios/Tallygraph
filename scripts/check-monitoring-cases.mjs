@@ -43,6 +43,13 @@ try {
   await dialog.locator('select[name="verdict"]').selectOption('additional')
   await dialog.locator('input[value="mix"]').check()
   await dialog.locator('input[value="availability"]').check()
+  await dialog.getByText('参考本机资料（可选）').click()
+  await dialog.getByLabel('选择纯文本资料').setInputFiles({
+    name: '合成核验规范.txt', mimeType: 'text/plain',
+    buffer: Buffer.from('UNSELECTED_RAW_DOCUMENT_LINE\n对象构成变化，比较对象占比与分母。'),
+  })
+  await dialog.getByLabel(/已核实第 2 行 · 比较对象占比与分母/).check()
+  assert(!(await dialog.innerHTML()).includes('UNSELECTED_RAW_DOCUMENT_LINE'))
   for (const [key, text] of Object.entries({
     basis: '现场核对排程变更和对象构成，仍缺对照记录', method: '先核对排程，再比较对象构成',
     conditions: '对象和口径一致', differences: '计划区间长度可能不同', counterexample: '排程变动但指标未变化',
@@ -56,6 +63,10 @@ try {
   await button(dialog, '保存复核并生成草稿').click()
   const draft = await (await response).json()
   assert.equal(draft.state, 'draft')
+  assert.equal(draft.document_ref.metric_impact, 'recheck')
+  assert.equal(draft.document_ref.line, 2)
+  assert(draft.impact.includes('核查顺序') && !JSON.stringify(draft).includes('UNSELECTED_RAW_DOCUMENT_LINE'))
+  log.citationConfirmed = true
   assert.equal(draft.source.run_id, run)
   assert.equal(draft.source.report_revision, 1)
   assert.deepEqual(draft.reason_codes.sort(), ['availability', 'mix'])
@@ -67,7 +78,46 @@ try {
   assert.equal(await card.getByRole('link', { name: /原报告/ }).getAttribute('href'), '/monitoring/checks/' + run)
   await card.screenshot({ path: join(out, 'draft.png') })
   log.retried = log.keyboard = log.persisted = true
+  const decide = async (p, action, reason) => {
+    await button(p, action).click()
+    const decision = p.getByRole('dialog')
+    await decision.getByLabel('操作依据').fill(reason)
+    const waiting = p.waitForResponse(r => r.url().includes('/cases/') && r.request().method() === 'POST')
+    await button(decision, '确认' + action).click()
+    const result = await waiting
+    assert.equal(result.status(), 200)
+    await decision.waitFor({ state: 'hidden' })
+    return result.json()
+  }
+  assert.equal((await decide(page, '提交审核', '已核对适用对象与时效')).state, 'in_review')
+  await page.getByText(/待审核 · v2/).waitFor()
+  assert.equal(await button(page, '审核发布').count(), 0)
   const manager = await open('manager')
+  const published = await decide(manager, '审核发布', '确认来源和反例完整，仅用于同范围核查')
+  assert.equal(published.state, 'approved')
+  assert.equal(published.revision, 3)
+  await manager.getByText(/已发布 · v3/).waitFor()
+  await manager.getByText('审核记录').click()
+  await manager.getByText(/确认来源和反例完整/).waitFor()
+  await manager.getByRole('article').filter({ hasText: '已发布' }).screenshot({ path: join(out, 'approval.png') })
+  const next = await page.request.post(base + '/api/monitoring/checks?background=false', {
+    headers, data: { metric_key: draft.source.metric_key, scope: draft.source.scope, ...JSON.parse(process.env.CASE_TEST_INPUT) },
+  })
+  assert.equal(next.status(), 200)
+  const target = (await next.json()).diagnosis_run_id
+  await page.goto(base + '/monitoring/checks/' + target)
+  await page.getByRole('link', { name: '查看现场复核与案例' }).click()
+  await page.getByText('本次核查可参考的方法').waitFor()
+  await page.getByText(/统计期不同，必须重新取得本期证据/).waitFor()
+  await page.getByRole('region', { name: '本次核查可参考的方法' }).screenshot({ path: join(out, 'suggestion.png') })
+  const feedback = await decide(page, '导致错误方向', '对照期取值不具代表性')
+  assert.equal(feedback.state, 'retired')
+  await page.reload()
+  await page.getByText(/暂无符合当前范围和截止时间的方法/).waitFor()
+  assert.equal(await button(page, '导致错误方向').count(), 0)
+  await manager.reload()
+  await manager.getByText(/已撤回 · v4/).waitFor()
+  log.publication = { target, revision: published.revision, harmfulRetired: true, authorCannotApprove: true }
   const people = await (await manager.request.get(base + '/api/users')).json()
   const owner = (people.items ?? people).find(u => u.username === actor)
   assert(owner)
