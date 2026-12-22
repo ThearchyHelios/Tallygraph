@@ -28,7 +28,7 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
@@ -1497,7 +1497,16 @@ async def api_incident_action(
 # ---------------------------------------------------------------------------
 
 
-@router.get("/runtime-snapshot", dependencies=[deps.require_role("admin")])
+async def _snapshot_window(request: Request) -> None:
+    # Reject duplicate or coercible decimals before request validation can
+    # echo the raw input in an error. Keep the integer OpenAPI schema intact.
+    values = request.query_params.getlist("days")
+    if values and (len(values) != 1 or not values[0].isascii() or not values[0].isdigit()
+                   or len(values[0]) > 2 or not 1 <= int(values[0]) <= 30):
+        raise HTTPException(422, "请选择 1 到 30 天的整数窗口。", headers={"Cache-Control": "no-store"})
+
+
+@router.get("/runtime-snapshot", dependencies=[deps.require_role("admin"), Depends(_snapshot_window)])
 async def api_runtime_snapshot(
     days: int = Query(default=7, ge=1, le=30),
     session: AsyncSession = Depends(get_session),

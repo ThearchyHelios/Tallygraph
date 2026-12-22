@@ -6,7 +6,7 @@ from collections import Counter
 from datetime import timedelta
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.cluster.version import schema_version, source_fingerprint
@@ -134,16 +134,24 @@ async def runtime_snapshot(session: AsyncSession, days: int) -> dict[str, Any]:
         .order_by(obs.observed_at.desc(), obs.id.desc()).limit(_OBS_LIMIT + 1)
     )).all()
     sample = rows[:_OBS_LIMIT]
-    # A re-evaluation can write two artifacts for the same run. Take its latest report once.
+    # Rank references in the local DB before reading files. An arbitrary number
+    # of revisions of one run must not crowd other runs out of the window.
+    # A legacy artifact with no run is its own group, even when another run
+    # happens to have the same identifier.
+    latest = select(
+        Artifact.id, Artifact.run_id, Artifact.size, Artifact.created_at,
+        func.row_number().over(
+            partition_by=(Artifact.run_id, case((Artifact.run_id == "", Artifact.id), else_="")),
+            order_by=(Artifact.created_at.desc(), Artifact.id.desc()),
+        ).label("ordinal"),
+    ).where(Artifact.kind == "diagnosis_report", Artifact.created_at.between(since, now)).subquery()
     artifacts = (await session.execute(
-        select(Artifact.id, Artifact.run_id, Artifact.size)
-        .where(Artifact.kind == "diagnosis_report", Artifact.created_at.between(since, now))
-        .order_by(Artifact.created_at.desc(), Artifact.id.desc()).limit(_REPORT_LIMIT * 3 + 1)
+        select(latest.c.id, latest.c.size)
+        .where(latest.c.ordinal == 1)
+        .order_by(latest.c.created_at.desc(), latest.c.id.desc(), latest.c.run_id.desc())
+        .limit(_REPORT_LIMIT + 1)
     )).all()
-    latest: dict[str, tuple[str, int]] = {}
-    for artifact in artifacts:
-        latest.setdefault(artifact.run_id or artifact.id, (artifact.id, artifact.size))
-    reports = [await asyncio.to_thread(_report_summary, *entry) for entry in list(latest.values())[:_REPORT_LIMIT]]
+    reports = [await asyncio.to_thread(_report_summary, *entry) for entry in artifacts[:_REPORT_LIMIT]]
     return {
         "format": "agentlab.monitoring.v1",
         "generated_at_utc": now.isoformat(),
@@ -174,6 +182,6 @@ async def runtime_snapshot(session: AsyncSession, days: int) -> dict[str, Any]:
             "retried": sum(r.attempts > 1 for r in sample),
             "errors": dict(Counter(_category(r.last_error) for r in sample if r.last_error)),
         },
-        "reports_truncated": len(latest) > _REPORT_LIMIT or len(artifacts) > _REPORT_LIMIT * 3,
+        "reports_truncated": len(artifacts) > _REPORT_LIMIT,
         "recent_reports": reports,
     }
