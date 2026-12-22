@@ -37,6 +37,7 @@ from app.data.semantic_metrics import (
     list_metrics,
 )
 from app.db.models import DataSource
+from app.monitoring.narrative import project_proposal, selectable_claims
 from app.monitoring.claims import (
     _r2,
     collect_allowed_ground_truth_numbers,
@@ -289,16 +290,12 @@ async def generate_ai_assisted_narrative(
 ) -> tuple[str | None, list[dict[str, str]], dict[str, Any] | None]:
     """Generate an AI-assisted business narrative strictly grounded in deterministic facts & verified by Claim Guard."""
     sys_prompt = (
-        "你是 AgentLab 企业指标分析专家。请严格依据给定的确定性计算事实和四层结论生成简明业务解读。\n"
-        "铁律：\n"
-        "1. 只能引用输入中已经出现的数值、日期与证据编号，严禁编造任何数值或日期；\n"
-        "2. 严格区分「个百分点（pp）」与「相对百分比（%）」；\n"
-        "3. 严禁把关联事件表述为「根本原因」「确认为」「已证实原因」「必然导致」，必须标注待现场核实；\n"
-        "4. 严禁把不同业务维度的贡献相加。\n"
-        "只输出 JSON 对象：{\"executive_summary\": string, \"factor_interpretation\": [string], "
-        "\"counter_examples\": [string], \"pending_checks\": [string], \"recommended_actions\": [string]}"
+        "请在已核验事实中挑选与本次变化最相关的 1 至 3 条，优先选择可核实的对象与贡献。"
+        "只返回 JSON 对象，字段 selected_refs 为 available_claims 中编号的数组。"
+        "不得新增编号、正文或数值，关联记录只供核查。"
     )
     compact_ctx = {
+        "available_claims": selectable_claims(conclusions),
         "metric_key": metric_key,
         "metric_name": metric_name,
         "unit": unit,
@@ -323,6 +320,12 @@ async def generate_ai_assisted_narrative(
             resp = await chat_model.ainvoke(msgs)
         _record_usage_if_unhooked(meter, before_calls, resp, str(getattr(chat_model, "model_name", "unknown")))
         parsed = _extract_json_object(getattr(resp, "content", resp))
+        if "selected_refs" in parsed:
+            refs = parsed["selected_refs"]
+            if (set(parsed) != {"selected_refs"} or not isinstance(refs, list)
+                    or not 1 <= len(refs) <= 3 or not all(isinstance(x, str) for x in refs)):
+                raise ValueError("Invalid selections")
+            return project_proposal(text="", references=refs, conclusions=conclusions)
         structured = StructuredNarrativeOutput.model_validate(parsed)
     except (ValidationError, ValueError, Exception) as exc:  # noqa: BLE001
         return None, [{"code": "ai_narrative_error", "message": f"AI 摘要解析失败（{type(exc).__name__}），已回退确定性事实卡。"}], None
@@ -370,9 +373,19 @@ async def generate_ai_assisted_narrative(
         closure_verified=bool(factor_decomp.get("closure_verified")) if factor_decomp.get("performed") else None,
         require_metric_name=True,
     )
-    if viols:
-        return None, viols, structured.model_dump()
-    return rendered, [], structured.model_dump()
+    # Older model adapters propose prose. Only retain references that have
+    # passed relationship checks. Never persist rejected text, even in errors.
+    projected, errors, card = project_proposal(
+        text=structured.executive_summary, references=None, conclusions=conclusions,
+        metric_name=metric_name, metric_key=metric_key, unit=unit,
+        base_period=str(context.get("base_period")), target_period=str(context.get("target_period")),
+        base_value=base_value, target_value=target_value, dimension_breakdowns=dimension_breakdowns,
+        factor_decomp=factor_decomp,
+    )
+    if viols or errors:
+        return None, [{"code": v["code"], "message": "模型提议未通过事实核验，已显示系统事实卡。"}
+                      for v in [*viols, *errors]], None
+    return projected, [], card
 
 
 # ---------------------------------------------------------------------------

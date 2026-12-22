@@ -40,6 +40,7 @@ from app.monitoring.claims import (
     collect_allowed_ground_truth_numbers,
     validate_narrative_claims,
 )
+from app.monitoring.narrative import project_proposal
 from app.monitoring.ai_runtime import generate_ai_assisted_narrative, resolve_monitoring_llm
 from app.providers.usage import Meter
 from app.monitoring.drilldown import (
@@ -843,13 +844,23 @@ async def execute_metric_diagnosis(
                 allowed_evidence_refs=allowed_refs,
                 closure_verified=bool(factor_decomp.get("closure_verified")) if factor_decomp.get("performed") else None,
             )
-            if viols:
-                narrative_guard_violations = viols
+            approved, relation_errors, structured_out = project_proposal(
+                text=cand_str, references=None, conclusions=conclusions, metric_name=metric.name,
+                metric_key=metric.key, unit=str(metric.unit or ""), base_period=eff_base, target_period=eff_target,
+                base_value=base_val_f, target_value=target_val_f, dimension_breakdowns=dimension_breakdowns,
+                factor_decomp=factor_decomp,
+            )
+            if viols or relation_errors:
+                narrative_guard_violations = [
+                    {"code": v["code"], "message": "模型提议未通过事实核验，已显示系统事实卡。"}
+                    for v in [*viols, *relation_errors]
+                ]
                 narrative_mode = "fact_card_fallback"
                 final_narrative_md = det_fact_md
             else:
                 narrative_mode = "validated_narrative"
-                final_narrative_md = cand_str
+                ai_narrative_structured = structured_out
+                final_narrative_md = str(approved or det_fact_md)
         except Exception as exc:  # noqa: BLE001
             narrative_guard_violations = [
                 {"code": "narrative_unavailable", "message": f"模型摘要不可用（{type(exc).__name__}），已自动回退确定性事实卡。"}
