@@ -53,3 +53,41 @@ async def workspace(run_id: str, session: AsyncSession = Depends(get_session)):
 @router.post("/checks/{run_id}/scenarios/control")
 async def configure(run_id: str, payload: Control, key: Key, session: AsyncSession = Depends(get_session)):
     return await scenarios.append(session, run_id, deps.current_principal(), key, payload, "control")
+
+
+class Resource(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: Text
+    option: Literal["low", "high"]
+    quantity: Count
+    exclusive_group: Text | None = None
+
+
+class Costs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    unit_price: str | None = Field(None, pattern=r"^[0-9]{1,10}(\.[0-9]{1,4})?$")
+    currency: str | None = Field(None, pattern=r"^[A-Z]{3}$")
+    basis: Text | None = None
+    source: Text | None = None
+    period: Text | None = None
+
+
+class Compare(Revision):
+    control_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    low: Count
+    high: Count
+    target: str = Field(pattern=r"^[0-9]{1,3}(\.[0-9]{1,6})?$")
+    priority: Literal["quantity", "cost", "minimum_change", "undecided"]
+    assumption: Text
+    costs: Costs | None = None
+    resources: list[Resource] = Field(default_factory=list, max_length=64)
+
+
+@router.post("/checks/{run_id}/scenarios")
+async def compare(run_id: str, payload: Compare, key: Key, session: AsyncSession = Depends(get_session)):
+    return await scenarios.append(session, run_id, deps.current_principal(), key, payload, "sheet")
+
+
+@router.get("/scenarios/{scenario_id}")
+async def inspect_scenario(scenario_id: str, session: AsyncSession = Depends(get_session)):
+    return await scenarios.read_sheet(session, scenario_id, deps.current_principal())
