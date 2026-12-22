@@ -1,4 +1,4 @@
-import { actorHeader, del, get, patch, post } from './http'
+import { actorHeader, del, get, patch, post, request } from './http'
 
 // ---------------------------------------------------------------------------
 // Shared Types (aligned with backend/app/api/monitoring.py)
@@ -818,19 +818,69 @@ export interface WatchDraftPreviewResult extends WatchValidationResult {
   next_check_at_preview?: string | null
 }
 
+export interface RuntimeFinding {
+  stage: 'watch' | 'schedule' | 'source' | 'quality' | 'diagnosis' | 'evidence' | 'model' | 'coverage'
+  status: 'observed' | 'attention' | 'unknown' | 'inactive'
+  reason: string
+  count: number
+}
+
+type SnapshotCounts = Record<string, number>
+
 export interface MonitoringRuntimeSnapshot {
   format: 'agentlab.monitoring.v1'
   generated_at_utc: string
   window_days: number
-  runtime: { scheduler_configured: boolean; backend_fingerprint: string }
-  current: { watches: Record<string, number>; overdue_by_5m: number; open_questions: number }
-  observations: { count: number; truncated: boolean; diagnosis: Record<string, number> }
-  recent_reports: Array<{ status: string }>
+  runtime: {
+    scheduler_configured: boolean
+    backend_fingerprint: string
+    schema_fingerprint: string
+    application_db: 'sqlite' | 'postgresql' | 'other'
+  }
+  current: {
+    watches: SnapshotCounts
+    overdue_by_5m: number
+    watch_errors: SnapshotCounts
+    incidents: SnapshotCounts
+    candidate_checks: SnapshotCounts
+    open_questions: number
+  }
+  observations: {
+    count: number
+    truncated: boolean
+    gate: SnapshotCounts
+    diagnosis: SnapshotCounts
+    trigger: SnapshotCounts
+    retried: number
+    errors: SnapshotCounts
+  }
+  recent_reports: Array<{ status: 'unreadable' | 'size_limit' } | {
+    status: 'completed' | 'failed' | 'blocked_by_data_quality' | 'other'
+    independently_verified: boolean
+    factor: string
+    factor_closed: boolean
+    event_count: number
+    incomplete_trace_count: number
+    incomplete_event_evidence_count?: number
+    planner: 'deterministic' | 'ai_assisted' | 'autonomous' | 'other'
+    reevaluated: boolean
+    real_model: boolean
+  }>
   reports_truncated: boolean
+  diagnostics?: {
+    rules_version: 1
+    scope: 'instance'
+    window: 'utc_closed'
+    login_enabled: boolean
+    history: { prior_blocks: number; linked_success: number; conflicts: number }
+    report_signals: SnapshotCounts
+    findings: RuntimeFinding[]
+  }
 }
 
 export const monitoringApi = {
-  runtimeSnapshot: (days: number) => get<MonitoringRuntimeSnapshot>(`/monitoring/runtime-snapshot?days=${days}`),
+  runtimeSnapshot: (days: number, signal?: AbortSignal) =>
+    request<MonitoringRuntimeSnapshot>(`/monitoring/runtime-snapshot?days=${days}`, { signal, cache: 'no-store', timeoutMs: 30_000 }),
   // Briefing & Demo (note: http.ts `get`/`post`/`patch` automatically prepends `/api`)
   getBriefing: () => get<MonitoringBriefing>('/monitoring/briefing'),
   initDemo: () => post<Record<string, unknown>>('/monitoring/demo/init'),

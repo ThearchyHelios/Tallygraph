@@ -84,7 +84,9 @@ export function MonitoringLayout({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {me && atLeast(me, 'admin') && <RuntimeSnapshotExport />}
+            {me && (me.mode === 'off' || me.verified) && atLeast(me, 'admin') && (
+              <RuntimeSnapshotExport key={`${me.mode}:${me.username}`} loginEnabled={loginOn(me)} />
+            )}
             {onRefresh && (
               <button type="button" className="btn btn-sm btn-ghost" onClick={onRefresh} title="刷新数据">
                 <RefreshCw size={13} />
