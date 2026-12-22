@@ -90,7 +90,22 @@ const KIND_ICON: Record<TaskKind, typeof Hand> = {
 /** 一天没人处理就用琥珀色写等了多久，同审批卡 */
 const STALE_MS = 24 * 3_600_000
 
-export function TaskCard({ task, onResolved, compact = false, send, showOwner = true, showSignoffs = true, trial = false }: TaskCardProps) {
+export function TaskCard(props: TaskCardProps) {
+  const { task } = props
+  if (task.payload?.kind === 'scenario_review' && task.node_id === 'scenario_review') {
+    return (
+      <section className="space-y-3 p-4 text-sm">
+        <p>请先核对固定的方案修订、数量上限、适用期限和假设，再提交审批意见。</p>
+        <Link className="btn btn-sm btn-primary" to={'/monitoring/checks/' + encodeURIComponent(task.run_id)}>
+          前往情景对比
+        </Link>
+      </section>
+    )
+  }
+  return <ProcessTaskCard {...props} />
+}
+
+function ProcessTaskCard({ task, onResolved, compact = false, send, showOwner = true, showSignoffs = true, trial = false }: TaskCardProps) {
   const toast = useToast()
   const payload: Record<string, any> = task.payload ?? {}
   const kind = task.kind

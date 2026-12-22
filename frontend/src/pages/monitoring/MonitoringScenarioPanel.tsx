@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { CompareForm, Comparison, type ScenarioSheet } from './ScenarioCompare'
+import { DecisionPanel } from './ScenarioDecision'
 import { ApiError, get, request } from '../../api/http'
 
 type Basis = {
@@ -141,8 +142,8 @@ export function MonitoringScenarioPanel({ runId }: { runId: string }) {
     <details className="rounded-xl border bg-panel p-4 text-sm" data-testid="monitoring-scenarios">
       <summary className="cursor-pointer font-semibold">情景对比</summary>
       {warning}
-      {!card ? <p className="mt-3 text-dim">{data.gaps.join(' ')}</p> : (
-        <fieldset className="mt-3 min-w-0 space-y-3" disabled={saving}>
+      <fieldset className="mt-3 min-w-0 space-y-3" disabled={saving}>
+        {!card ? <p className="text-dim">{data.gaps.join(' ')}</p> : (<>
           <p>{card.metric_key} v{card.metric_version} · 报告修订 {card.report_revision} · {card.target_period}</p>
           <p className="text-dim">{Object.entries(card.scope).map(([k,v]) => k + ' ' + String(v)).join(' · ') || '全部授权对象'}</p>
           <p className="tabular-nums">零干预复算　{card.numerator} ÷ {card.denominator} × 100 = <strong>{card.display}%</strong></p>
@@ -153,7 +154,9 @@ export function MonitoringScenarioPanel({ runId }: { runId: string }) {
               ...source(card), prior_revision: data.sheet?.revision ?? 0, control_id: data.control!.id,
               valid_until: data.control!.valid_until, ...input,
             })} />}
+        </>)}
           {data.sheet && <Comparison sheet={data.sheet} />}
+          {data.sheet && <DecisionPanel key={data.sheet.id} sheet={data.sheet} save={card ? save : undefined} />}
           {data.history.length > 1 && <div className="flex flex-wrap gap-2">
             {data.history.slice(1).map(item => <button className="btn btn-sm" key={item.id}
               onClick={() => get<ScenarioSheet>('/monitoring/scenarios/' + item.id).then(setHistory).catch(failed)}>
@@ -162,9 +165,9 @@ export function MonitoringScenarioPanel({ runId }: { runId: string }) {
             {history && <button className="btn btn-sm" onClick={() => setHistory(undefined)}>收起对照</button>}
           </div>}
           {history && <Comparison sheet={history} />}
+          {history && <DecisionPanel sheet={history} />}
           <button className="btn btn-sm btn-ghost" onClick={refresh}>刷新推演依据</button>
-        </fieldset>
-      )}
+      </fieldset>
     </details>
   )
 }

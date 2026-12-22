@@ -1,8 +1,11 @@
 import { useState } from 'react'
 import type { FormEvent } from 'react'
+import type { Receipt } from './ScenarioDecision'
 
 export type ScenarioSheet = {
   id: string
+  decision?: Receipt
+  baseline: { numerator: number; denominator: number; display: string; model_ref: { version: string } }
   revision: number
   state: string
   actor: string
@@ -110,7 +113,7 @@ export function Comparison({ sheet }: { sheet: ScenarioSheet }) {
   const { inputs, result: { goal, options, sensitivity, unknowns } } = sheet
   return (
     <section aria-label="条件试算结果" className="space-y-3 rounded-lg border p-3">
-      <h3 className="font-semibold">方案修订 {sheet.revision} · {states[sheet.state]} · {sheet.actor}</h3>
+      <h3 className="font-semibold">方案修订 {sheet.revision} · {sheet.decision && sheet.state === 'ready' ? '已提交决定' : states[sheet.state]} · {sheet.actor}</h3>
       <p className="break-words">{inputs.assumption} · 优先项「{priorities[inputs.priority]}」· 有效至 {new Date(sheet.valid_until).toLocaleString('zh-CN')}</p>
       <p className="text-xs text-dim">本次调整　{sheet.changed.map(k => fields[k]).join('、') || '输入未变'}。三项方案分别比较，增量不可相加。</p>
       <div className="grid gap-2 sm:grid-cols-3">
@@ -133,6 +136,7 @@ export function Comparison({ sheet }: { sheet: ScenarioSheet }) {
       <p className="text-xs text-dim">{unknowns.join(' ')}</p>
       <details>
         <summary className="cursor-pointer">复算依据</summary>
+        <p>模型 v{sheet.baseline.model_ref.version} · 100 ×（{sheet.baseline.numerator} + 增量）÷ {sheet.baseline.denominator}，零干预 {sheet.baseline.display}%</p>
         <p className="break-words">{sheet.control.owner} · {sheet.control.source} · 上限 {sheet.control.maximum} 件</p>
         {inputs.costs && <p>{Object.values(inputs.costs).filter(Boolean).join(' · ')}</p>}
         {inputs.resources.map((r,i) => <p key={i}>{r.option === 'low' ? '保守' : '积极'} · {r.id} · {r.quantity} 件 · {r.exclusive_group || '无互斥组'}</p>)}
