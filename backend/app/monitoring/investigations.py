@@ -19,7 +19,7 @@ from app.db.base import new_id, utcnow
 from app.db.portable import json_eq
 from app.db.models_identity import User
 from app.db.models_investigation import (
-    Investigation as Job, InvestigationSlot as Slot, InvestigationStep as Step,
+    Investigation as Job, InvestigationSlot as Slot, InvestigationStep as Step, Reservation,
 )
 from app.monitoring.investigation_hypotheses import (
     Material, PREDICTIONS, comparison_design, counter_evidence, findings, hypotheses,
@@ -176,7 +176,7 @@ async def view(db, job, principal):
     if not report["supersession"]["current"] or job.deadline <= utcnow():
         actions = [x for x in actions if x == "cancel"]
     meter = Meter(job.id, job.token or "")
-    usage = await meter.usage()
+    usage, attempts = await meter.snapshot()
     usage.update(query_snapshots=0, metadata_steps=sum(s.tool not in ("verify_metric", "inspect_counter_examples", "plan") for s in records))
     suggestions = []
     if "recommend_methods" in outputs and report["supersession"]["current"]:
@@ -184,7 +184,8 @@ async def view(db, job, principal):
         await authorized(db, job, principal)
     return {"id": job.id, "status_url": f"/api/monitoring/investigations/{job.id}", "run_id": job.run_id, "revision": job.revision, "state": job.state, "mode": job.mode,
             "question": job.context["question"], "previous_id": job.context["previous_id"], "manual": job.context["manual"],
-            "budget": job.limits, "usage": usage, "deadline": job.deadline, "stop_reason": job.stop_reason,
+            "budget": job.limits, "usage": usage, "attempts": attempts,
+            "deadline": job.deadline, "stop_reason": job.stop_reason,
             "current": report["supersession"]["current"], "allowed_actions": actions,
             "comparison": job.context["comparison"], "method_suggestions": suggestions,
             "steps": [{"ordinal": s.ordinal, "tool": s.tool, "output": s.output, "at": s.sealed_at} for s in records],
@@ -316,6 +317,12 @@ async def process(jid, token):
         job, principal, report, bundle, history = await load(jid, token)
         if job.deadline <= utcnow():
             return await finish(jid, token, "limited", "budget_timeout")
+        async with base.SessionLocal() as db:
+            unresolved = await db.scalar(select(Reservation.state).where(
+                Reservation.investigation_id == jid, Reservation.state != "sealed").limit(1))
+        if unresolved:
+            reason = {"expired": "budget_timeout", "failed": "tool_unavailable"}.get(unresolved, "uncertain_dispatch")
+            return await finish(jid, token, "limited", reason)
         ctx, facts = bundle["context"], bundle["facts"]
         historical = []
         if any(s.tool == "recommend_methods" for s in history):

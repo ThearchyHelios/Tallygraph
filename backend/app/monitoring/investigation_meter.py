@@ -124,7 +124,13 @@ class Meter:
                 ).values(
                     queries=Job.queries - (sources - count), model_calls=Job.model_calls - (int(model) - invoked)))
                 if not changed.rowcount:
-                    raise Refused("expired")
+                    # Only this attempt's audit survives losing the lease. Never refund, advance,
+                    # or retain data from an operation whose authority is no longer current.
+                    await db.execute(update(Reservation).where(
+                        Reservation.id == rid, Reservation.token == self.token, Reservation.state == "reserved",
+                    ).values(sources=count, models=invoked, finished=now, state="late_ignored"))
+                    await db.commit()
+                    raise Refused("lost_lease")
                 await db.execute(update(Reservation).where(Reservation.id == rid).values(
                     sources=count, models=invoked, finished=now, state="expired" if expired else state))
                 if expired:
@@ -135,11 +141,26 @@ class Meter:
                                              ordinal=ordinal, tool=stage, output=result))
                 await db.commit()
 
-    async def usage(self):
+    async def snapshot(self):
         async with base.SessionLocal() as db:
             job = await db.get(Job, self.job_id)
-            rows = list((await db.scalars(select(Reservation).where(Reservation.investigation_id == self.job_id))).all())
-            return {"queries": job.queries, "source_requests": sum(r.sources for r in rows),
-                    "pending_source_requests": sum(r.source_cap for r in rows if r.state == "reserved"),
-                    "llm_calls": job.model_calls, "tool_calls": job.tools,
-                    "depth": max((r.depth for r in rows), default=0), "hops": max((r.hops for r in rows), default=0)}
+            rows = list(await db.scalars(select(Reservation).where(
+                Reservation.investigation_id == self.job_id).order_by(Reservation.created_at, Reservation.id)))
+            source_calls = sum(r.sources for r in rows)
+            model_calls = sum(r.models for r in rows if r.state != "reserved")
+            usage = {
+                "queries": job.queries, "source_requests": source_calls,
+                "pending_source_requests": max(0, job.queries - source_calls),
+                "llm_calls": model_calls, "pending_llm_calls": max(0, job.model_calls - model_calls),
+                "tool_calls": job.tools, "late_results": sum(r.state == "late_ignored" for r in rows),
+                "depth": max((r.depth for r in rows), default=0), "hops": max((r.hops for r in rows), default=0),
+            }
+            attempts = [{
+                "tool": r.stage, "state": r.state, "at": r.created_at, "finished": r.finished,
+                "source_cap": r.source_cap, "source_requests": r.sources,
+                "llm_calls": r.models if r.state != "reserved" else None, "depth": r.depth, "hops": r.hops,
+            } for r in rows]
+            return usage, attempts
+
+    async def usage(self):
+        return (await self.snapshot())[0]

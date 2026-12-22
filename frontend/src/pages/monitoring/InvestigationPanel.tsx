@@ -17,7 +17,7 @@ type Item = {
   current: boolean
   deadline: string
   budget: { max_queries: number; max_source_requests: number; max_tools: number; max_llm_calls: number }
-  usage: { source_requests: number; pending_source_requests: number; tool_calls: number; llm_calls: number }
+  usage: { source_requests: number; pending_source_requests: number; tool_calls: number; llm_calls: number; pending_llm_calls: number; late_results: number }
   allowed_actions: Action[]
   steps: Array<{ ordinal: number; tool: string; at: string; output: {
     fallback?: boolean; refs?: string[]; checked_values?: string[]; history?: { sample_size?: number }
@@ -38,7 +38,7 @@ const states: Record<string, string> = {
 const reasons: Record<string, string> = {
   evidence_sufficient: '已完成核查清单', source_blocked: '无法核对数据源', input_changed: '数据或定义已变更，请重新检查',
   no_new_information: '可执行的检查已完成，仍有待补资料', budget_timeout: '已到调查截止时间', budget_exhausted: '剩余额度不足',
-  user_cancelled: '已按要求停止', uncertain_dispatch: '无法确认上次派发结果，保留原预留额度', tool_unavailable: '工具暂不可用',
+  user_cancelled: '已按要求停止', uncertain_dispatch: '上次派发结果未封存，已停止重试并保留原额度占用', tool_unavailable: '工具暂不可用',
   permission_changed: '权限已变化',
 }
 const translate = (text: string) => Object.entries(tools).reduce((value, [key, label]) => value.replace(key, label), text)
@@ -156,7 +156,9 @@ function Investigation({ runId, revision }: { runId: string; revision: number })
         {job.usage.pending_source_requests > 0 && '（另有预留 ' + job.usage.pending_source_requests + '）'}
         {' · '}工具 {job.usage.tool_calls} / {job.budget.max_tools}
         {' · '}模型 {job.usage.llm_calls} / {job.budget.max_llm_calls}
-        {job.mode !== 'deterministic' && !job.usage.llm_calls && ' · 尚未调用模型，按规则核查'}
+        {job.usage.pending_llm_calls > 0 && '（另有预留 ' + job.usage.pending_llm_calls + '）'}
+        {job.mode !== 'deterministic' && !job.usage.llm_calls && !job.usage.pending_llm_calls && ' · 尚未调用模型，按规则核查'}
+        {job.usage.late_results > 0 && ' · 已忽略迟返结果 ' + job.usage.late_results + ' 次'}
       </p>
       {!job.current && <p role="alert">原检查已失效。请重新检查，历史记录仅供核对。</p>}
       {job.stop_reason && <p>{reasons[job.stop_reason] ?? '已停止，需人工复查。'}</p>}

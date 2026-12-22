@@ -166,7 +166,8 @@ async def test_late_result_cannot_seal_after_pause(watch_source, monkeypatch):
     wait.set()
     await task
     report = (await client.get(f"investigations/{jid}")).json()
-    assert report["steps"] == [] and report["usage"]["pending_source_requests"] == 1
+    assert report["steps"] == [] and report["usage"]["pending_source_requests"] == 0
+    assert report["usage"]["source_requests"] == report["usage"]["late_results"] == 1
     assert report["state"] == "paused"
     await action(client, report, "resume", "r")
     await advance(jid)
@@ -282,3 +283,46 @@ async def test_bound_dimension_and_comparison_are_sealed_before_dispatch(watch_s
     assert {entry["axis"] for entry in result["components"]} == {axis}
     assert "NIGHT" in {entry["subject"] for entry in result["components"]}
     assert latest["usage"]["depth"] == 1
+
+
+@pytest.mark.asyncio
+async def test_late_worker_audits_dispatch_without_publishing_or_reissuing(watch_source, monkeypatch):
+    import asyncio
+    from app.monitoring import investigations as service
+    from app.data.request_budget import reserve_source_request
+
+    _, client, _, key = watch_source
+    run = (await diagnosis(client, key))["diagnosis_run_id"]
+    jid = (await start(client, run, budget={"max_queries": 1})).json()["id"]
+    dispatched, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def delayed(*_, **kw):
+        reserve_source_request()
+        calls.append(1)
+        dispatched.set()
+        await release.wait()
+        return {"support": ["late private payload"]}
+
+    monkeypatch.setattr(service, "reread", delayed)
+    task = asyncio.create_task(advance(jid))
+    try:
+        await asyncio.wait_for(dispatched.wait(), timeout=8)
+        async with base.SessionLocal() as db:
+            job = await db.get(Investigation, jid)
+            job.expires = base.utcnow()-timedelta(seconds=1)
+            await db.commit()
+        assert await advance(jid)
+        before = (await client.get(f"investigations/{jid}")).json()
+    finally:
+        release.set()
+        await task
+    after = (await client.get(f"investigations/{jid}")).json()
+    assert before["stop_reason"] == after["stop_reason"] == "uncertain_dispatch"
+    assert before["revision"] == after["revision"] and not after["steps"]
+    assert before["usage"]["pending_source_requests"] == 1
+    assert after["usage"]["pending_source_requests"] == 0
+    assert after["usage"]["source_requests"] == after["usage"]["queries"] == len(calls) == 1
+    assert after["usage"]["late_results"] == 1
+    assert after["attempts"][0]["state"] == "late_ignored"
+    assert "late private payload" not in str(after)
