@@ -46,3 +46,15 @@ backend/tests/
 **/.DS_Store
 .idea/
 .vscode/
+
+# 本地会话、验收夹具、离线恢复和连接材料
+codex-session-*.md
+**/codex-session-*.md
+**/*.ovpn
+**/*.p12
+**/*.pem
+**/*.key
+**/*.sqlite-*
+**/backups
+**/backups/
+**/.aws
