@@ -885,6 +885,13 @@ async def verify_workspace_candidates(
             continue
         payload = dict(cand.payload or {})
         tech = dict(payload.get("technical") or {})
+        if payload.get("requires_reanalysis"):
+            cand.verification_status = "unverified"
+            cand.blocks_formal_alert = True
+            cand.verification_report = {"status": "unverified", "invalidated_reason": "bindings_changed",
+                                        "reason": "行业包或字段映射已修改，请重新分析。"}
+            results_summary.append({"candidate_key": cand.candidate_key, "verification_status": "unverified"})
+            continue
         raw_src_id = str(tech.get("source_id") or "").strip()
         if not linked_source_ids:
             cand.verification_status = "unverified"

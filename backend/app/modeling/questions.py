@@ -115,6 +115,8 @@ async def _recompute_candidate_from_answered_questions(
         payload["_pre_question_overrides"] = list(cand.local_override_fields or [])
 
     base_payload = copy.deepcopy(dict(payload["_pre_question_base"]))
+    if payload.get("requires_reanalysis"):
+        base_payload["requires_reanalysis"] = True
     base_scope = copy.deepcopy(dict(payload.get("_pre_question_scope") or {}))
     base_overrides = list(payload.get("_pre_question_overrides") or [])
 

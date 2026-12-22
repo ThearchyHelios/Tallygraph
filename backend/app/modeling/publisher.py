@@ -475,6 +475,9 @@ async def preview_publish_impact(
                     "question_id": q.id,
                     "message": f"候选「{c.label}」受未解决的待确认问题「{q.title}」阻断",
                 })
+        if (c.payload or {}).get("requires_reanalysis"):
+            blockers.append({"code": "requires_reanalysis", "candidate_key": c.candidate_key,
+                             "message": "行业包或字段映射已修改，请重新分析并核验。"})
         # ANY unmapped confirmed business rule is a HARD publish blocker!
         c_unmapped = [str(x).strip() for x in ((c.payload or {}).get("unmapped_rules") or []) if str(x).strip()]
         if c_unmapped:

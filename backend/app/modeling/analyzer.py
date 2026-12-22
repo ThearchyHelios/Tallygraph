@@ -28,6 +28,8 @@ import time
 from typing import Any
 
 from sqlalchemy import desc, select
+
+from app.domain_packs.registry import CALENDARS, options as pack_options, select_pack, validate_selection
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -356,6 +358,7 @@ _DEFAULT_BUSINESS_SETTINGS: dict[str, Any] = {
     "timestamp_kind": "auto",
     "business_day_cutoff_hour": 0,
     "calendar_ref": "standard_daily",
+    "domain_pack": "auto",
     "shift_mode": "two_shift",
     "non_working_days": [],
     "non_working_dates": [],
@@ -364,9 +367,7 @@ _DEFAULT_BUSINESS_SETTINGS: dict[str, Any] = {
 _VALID_TIMESTAMP_KINDS = frozenset({
     "auto", "explicit_offset", "naive_with_stored_tz", "date_only", "require_offset_or_stored_tz",
 })
-_VALID_CALENDAR_REFS = frozenset({
-    "standard_daily", "factory_2shift", "factory_3shift", "workdays_mon_fri", "logistics_7d",
-})
+_VALID_CALENDAR_REFS = frozenset(CALENDARS)
 _VALID_SHIFT_MODES = frozenset({"single_shift", "two_shift", "three_shift", "continuous_24h", "custom"})
 _VALID_WEEKDAYS = frozenset({"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"})
 _WEEKDAY_ORDER = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
@@ -451,6 +452,11 @@ def normalize_business_settings(raw: Mapping[str, Any] | None, *, base: Mapping[
     merged = {**_DEFAULT_BUSINESS_SETTINGS, **(dict(base) if isinstance(base, Mapping) else {})}
     if not isinstance(raw, Mapping):
         return merged
+    if "domain_pack" in raw:
+        try:
+            merged["domain_pack"] = validate_selection(raw["domain_pack"])
+        except ValueError as exc:
+            raise MonitoringValidationError(str(exc), code="invalid_domain_pack") from None
     if raw.get("timezone") is not None:
         merged["timezone"] = _validate_iana_tz(str(raw.get("timezone") or ""), field_label="业务归属时区")
     if "stored_timezone" in raw:
@@ -880,6 +886,8 @@ async def _build_onboarding_state(
         "steps": steps,
         "blockers": blockers,
         "config_advisories": config_advisories,
+        "domain_options": pack_options(),
+        "selected_pack": summary.get("selected_pack"),
         "business_settings": biz_settings,
         "draft_checkpoint": checkpoint,
         "last_document_change_impact": summary.get("last_document_change_impact"),
@@ -1403,6 +1411,12 @@ async def _upsert_candidate(
     # Preserve customer local overrides!
     overrides = set(existing.local_override_fields or [])
     merged = dict(existing.payload or {})
+    if merged.pop("requires_reanalysis", False):
+        merged.pop("_pre_question_base", None)
+        merged.pop("unmapped_rules", None)
+        merged.pop("issues", None)
+        if isinstance(merged.get("technical"), Mapping):
+            merged["technical"] = {k: v for k, v in merged["technical"].items() if f"technical.{k}" in overrides}
     for k, v in payload.items():
         if k == "technical" and isinstance(v, Mapping):
             cur_t = dict(merged.get("technical") or {})
@@ -2085,6 +2099,14 @@ async def run_workspace_analysis(
         sprof = _detect_schema_profile(src_item)
         for tn, tcols in (sprof.get("tables") or {}).items():
             authorized_tables_map[tn] = list(tcols)
+    from app.modeling.compiler import _spec_corpus
+
+    spec_txt = _spec_corpus(docs)
+    domain = select_pack(
+        normalize_business_settings((ws.last_analysis_summary or {}).get("business_settings"))["domain_pack"],
+        text=f"{ws.domain_label or ''} {spec_txt}",
+        schema=" ".join(c for cols in authorized_tables_map.values() for c in cols),
+    )
     llm_validated, ai_audit = await _run_modeling_llm_assist(
         chat_model=chat_model,
         model_meta=model_meta,
@@ -2398,11 +2420,7 @@ async def run_workspace_analysis(
                     )
                     m_key = f"cand_{re.sub(r'[^a-z0-9_]+', '_', ftbl.lower())}_rate"[:48]
                     m_lbl = f"{ws.domain_label or ftbl} 核心指标"
-                    spec_txt = "\n".join(d.raw_text for d in docs if d.doc_role != "reference_answer")
-                    if "TEEP" in spec_txt.upper():
-                        m_lbl = "产线 TEEP"
-                    elif "履约率" in spec_txt or "SLA" in spec_txt.upper():
-                        m_lbl = "订单准时履约率"
+                    m_lbl = domain.metric_label(spec_txt, m_lbl)
                     tech_obj = {
                         "key": m_key,
                         "source_id": primary_ds.id,
@@ -3117,6 +3135,7 @@ async def run_workspace_analysis(
     ws.status = "awaiting_confirmation" if questions_created else "verified"
     ws.last_analysis_summary = {
         "analyzed_at": utcnow().isoformat(),
+        "selected_pack": domain.metadata(),
         "ai_status": ai_status,
         "ai_audit": ai_audit,
         "extracted_terms": list(llm_validated.get("terms") or []),
@@ -3321,7 +3340,12 @@ async def update_workspace_settings(
     if business_settings is not None:
         if not is_builder and any(k in business_settings for k in ("stored_timezone", "timestamp_kind")):
             raise PermissionError("修改底层存储时区（stored_timezone）与时间戳解析策略需要授权搭建者（builder）权限")
+        if not is_builder and "domain_pack" in business_settings:
+            raise PermissionError("行业包配置需要授权搭建者权限")
         norm_bs = normalize_business_settings(business_settings, base=summ.get("business_settings"))
+        if norm_bs["domain_pack"] != (summ.get("business_settings") or {}).get("domain_pack", "auto"):
+            summ.pop("selected_pack", None)
+            await _invalidate_role_dependent_metrics(session, workspace_id)
         summ["business_settings"] = norm_bs
 
         # Propagate confirmed timezone/calendar/shift/non-working/event-window settings onto ALL workspace event_binding candidates!
@@ -3427,6 +3451,20 @@ async def update_workspace_settings(
     return detail
 
 
+async def _invalidate_role_dependent_metrics(session: AsyncSession, workspace_id: str) -> None:
+    """The next analysis must reconstruct bindings before a fresh verification."""
+    candidates = (await session.execute(select(ModelingCandidate).where(
+        ModelingCandidate.workspace_id == workspace_id,
+        ModelingCandidate.kind.in_(["metric", "factor_link"]),
+    ))).scalars()
+    for candidate in candidates:
+        candidate.payload = {**(candidate.payload or {}), "requires_reanalysis": True}
+        candidate.verification_status = "unverified"
+        candidate.verification_report = {"invalidated_reason": "bindings_changed"}
+        candidate.blocks_formal_alert = True
+        candidate.revision = int(candidate.revision or 0) + 1
+
+
 async def save_workspace_field_mappings(
     session: AsyncSession,
     workspace_id: str,
@@ -3501,6 +3539,8 @@ async def save_workspace_field_mappings(
         clean_roles["denominator_is_capacity_ceiling"] = bool(column_roles["denominator_is_capacity_ceiling"])
 
     summary = dict(ws.last_analysis_summary or {})
+    if clean_roles != summary.get("confirmed_column_roles", {}):
+        await _invalidate_role_dependent_metrics(session, workspace_id)
     summary["confirmed_column_roles"] = clean_roles
     ws.last_analysis_summary = summary
     ws.revision = int(ws.revision or 1) + 1
