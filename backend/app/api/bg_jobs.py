@@ -57,7 +57,7 @@ async def _monitoring_view(job: dict[str, Any]) -> dict[str, Any] | None:
     from app.api.conversations import turn_access
     from app.db.base import SessionLocal
     from app.db.models_monitoring import MetricWatch
-    from app.monitoring.projection import authorized_report, visible_metric_keys
+    from app.monitoring.projection import authorized_report, visible_metric_keys, visible_watch
 
     principal = deps.current_principal()
     meta = job.get("meta") or {}
@@ -78,11 +78,22 @@ async def _monitoring_view(job: dict[str, Any]) -> dict[str, Any] | None:
             if conversation.id != meta.get("conversation_id"):
                 return None
         if meta.get("watch_id"):
-            keys = await visible_metric_keys(session, principal)
-            if keys is not None:
-                watch = await session.get(MetricWatch, meta["watch_id"])
-                if not watch or watch.owner != principal.username or watch.metric_key not in keys:
+            watch = await session.get(MetricWatch, meta["watch_id"])
+            if not await visible_watch(session, watch, principal):
+                return None
+            if result:
+                from app.api.monitoring import _manual_check_view, _watch_view
+
+                if result.get("watch_id") != watch.id:
                     return None
+                if job["kind"] == "monitoring_watch_check":
+                    try:
+                        result = await _manual_check_view(session, result, principal)
+                    except HTTPException:
+                        return None
+                else:
+                    result = _watch_view(result)
+                return {**job, "result": result}
         elif not run_id:
             # A completed check needs its seal, even in the metadata-only job list.
             if result or job.get("status") == "succeeded":
@@ -104,9 +115,6 @@ async def _monitoring_view(job: dict[str, Any]) -> dict[str, Any] | None:
                     "pending_topology": result.get("pending_topology"),
                 }
             return {**job, "result": fresh}
-        if deps.restricted() and result:
-            from app.monitoring.check_sheet import sanitize_report_for_restricted
-            return {**job, "result": sanitize_report_for_restricted(result)}
     return job
 
 
