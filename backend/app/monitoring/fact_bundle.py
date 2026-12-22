@@ -214,6 +214,7 @@ async def seal_facts(session, report, *, tool_context, gate, actor, as_of_utc, b
         "boundary_id": _digest([vc["published_workspace_id"], vc["source_id"]]),
         "watch_id": gate.get("watch_id"), "observation_id": gate.get("observation_id"),
         "watch_version": gate.get("watch_version"), "actor_ref": actor,
+        "watch_actor_id": getattr(principal, "user_id", None) if gate.get("watch_id") else None,
         "permission_basis": "restricted" if report["restricted"] else "builder",
         "calendar_revision": _digest([vc.get(k) for k in ("calendar_ref", "calendar_rule", "calendar_tags")]),
         "as_of_utc": as_of_utc, "as_of_date": vc["as_of_date"], "data_revision": None,

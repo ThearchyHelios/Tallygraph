@@ -61,7 +61,7 @@ async def _load(key):
 
 
 async def _authorize_sources(session, principal, report, context):
-    from app.monitoring.source_identity import source_revision
+    from app.monitoring.source_identity import source_revision, watch_actor_allowed
 
     try:
         metric = await get_metric(session, report["metric_key"])
@@ -85,6 +85,8 @@ async def _authorize_sources(session, principal, report, context):
                 or rls_cache_tag(source, principal) != saved.get("rls", "")
                 or sorted(masked_columns(source.options)) != saved.get("masked", [])):
             raise _denied()
+    if not await watch_actor_allowed(session, context, sources):
+        raise _denied()
     return metric
 
 
@@ -162,7 +164,7 @@ async def resolve_report(session, *, run_id: str, principal, current=False, revi
     run = await session.get(Run, run_id)
     if not run:
         raise CodedHTTPException(404, "找不到对应运行。", "run_not_found")
-    if not await deps.can_read_run(principal, run):
+    if principal.mode != "off" and not await deps.can_read_run(principal, run):
         raise _denied()
     key = await _latest(session, run_id)
     if key is None:
