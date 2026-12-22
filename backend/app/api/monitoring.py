@@ -1211,6 +1211,18 @@ async def api_transition_watch_state(
     return out
 
 
+async def _manual_check_view(session, result, principal):
+    # Retain the observation envelope. Only return an inline diagnosis when
+    # the worker actually produced one and it is still readable at delivery.
+    out = _watch_view(result)
+    if result.get("diagnosis_report") is not None:
+        rid = result.get("diagnosis_run_id")
+        out["diagnosis_report"] = (
+            await authorized_report(session, run_id=rid, principal=principal) if rid else None
+        )
+    return out
+
+
 @router.post("/watches/{watch_id}/check", response_model=None, dependencies=[Depends(_require_watch_access)])
 async def api_manual_watch_check(
     watch_id: str,
@@ -1229,7 +1241,7 @@ async def api_manual_watch_check(
 
     if not background:
         try:
-            return await execute_watch_check(
+            result = await execute_watch_check(
                 session,
                 watch_id=watch_id,
                 target_period=req_body.target_period,
@@ -1238,6 +1250,7 @@ async def api_manual_watch_check(
                 principal=principal,
                 run_diagnosis_inline=req_body.run_diagnosis_inline,
             )
+            return await _manual_check_view(session, result, principal)
         except PermissionError as exc:
             raise CodedHTTPException(403, str(exc), "monitoring_forbidden") from None
         except ValueError as exc:
@@ -1256,6 +1269,7 @@ async def api_manual_watch_check(
                 run_diagnosis_inline=req_body.run_diagnosis_inline,
             )
             await bg_session.commit()
+            res = await _manual_check_view(bg_session, res, principal)
         ctx.progress("监控检查已完成", progress_pct=100)
         return res
 
@@ -1287,7 +1301,7 @@ async def api_replay_watch(
 
     if not background:
         try:
-            return await run_watch_replay(
+            result = await run_watch_replay(
                 session,
                 watch_id=watch_id,
                 version=payload.version,
@@ -1301,6 +1315,7 @@ async def api_replay_watch(
                 override_target=payload.override_target,
                 principal=principal,
             )
+            return _watch_view(result)
         except PermissionError as exc:
             raise CodedHTTPException(403, str(exc), "monitoring_forbidden") from None
         except ValueError as exc:
@@ -1324,7 +1339,7 @@ async def api_replay_watch(
                 principal=principal,
             )
         ctx.progress("历史回放已完成", progress_pct=100)
-        return res
+        return _watch_view(res)
 
     job = platform_jobs.submit(
         kind="monitoring_watch_replay",

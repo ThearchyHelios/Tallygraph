@@ -38,6 +38,15 @@ async def test_owner_has_no_history_after_source_access_changes(watch_case):
                     assert before.is_success and "mfg_shift_prod" not in before.text, url
                     if url in ("incidents", "briefing", "reports/weekly", watch + "/observations"):
                         assert "62.22" in before.text, url
+                manual = await client.post(prefix + watch + "/check", json={
+                    "target_period": "2026-11-29", "run_diagnosis_inline": False,
+                })
+                assert manual.is_success and "observation" in manual.json()
+                assert "quality_summary" not in manual.text and "mfg_shift_prod" not in manual.text
+                replay = await client.post(prefix + watch + "/replay", json={
+                    "start_period": "2026-11-29", "end_period": "2026-11-30",
+                })
+                assert replay.is_success and "mfg_shift_prod" not in replay.text
                 ds = await db.get(DataSource, watch_case.source)
                 for reason in ("rls", "mask", "disabled", "revoked"):
                     ds.enabled = reason != "disabled"
@@ -57,3 +66,20 @@ async def test_owner_has_no_history_after_source_access_changes(watch_case):
         finally:
             await admin.aclose()
             await auth_env.reset()
+
+
+@pytest.mark.asyncio
+async def test_manual_inline_result_reopens_report_and_preserves_observation(watch_case):
+    from app.api import deps
+    from app.api.monitoring import _manual_check_view
+
+    await watch_case.tick(C)
+    rid = (await watch_case.incident()).latest_diagnosis_run_id
+    async with SessionLocal() as db:
+        result = {"diagnosis_run_id": rid, "diagnosis_report": {"summary_markdown": "unverified"},
+                  "observation": {"gate_status": "breached"}}
+        view = await _manual_check_view(db, result, deps.current_principal())
+        assert view["diagnosis_report"]["verified_claims"]
+        assert view["observation"] == result["observation"]
+        assert view["diagnosis_report"]["summary_markdown"] != "unverified"
+        assert result["diagnosis_report"] == {"summary_markdown": "unverified"}
