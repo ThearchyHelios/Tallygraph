@@ -17,6 +17,7 @@ from app.data.rls import rls_cache_tag
 from app.data.semantic_metrics import get_metric
 from app.db.models import Artifact, DataSource
 from app.monitoring.snapshot_signals import event_stage, report_signals
+from app.monitoring.source_identity import source_revision
 
 SCHEMA = "monitoring.evidence.v1"
 MAX_BYTES = 16 * 1024 * 1024
@@ -199,7 +200,10 @@ async def seal_facts(session, report, *, tool_context, gate, actor, as_of_utc, b
         source = await session.get(DataSource, sid)
         if source is None:
             raise EvidenceUnavailable
-        policies[sid] = {"rls": rls_cache_tag(source, principal), "masked": sorted(masked_columns(source.options))}
+        policies[sid] = {
+            "rls": rls_cache_tag(source, principal), "masked": sorted(masked_columns(source.options)),
+            "connection_revision": source_revision(source), "snapshot_revision": source.current_snapshot_id,
+        }
     inputs = _inputs(report)
     context = {
         **{key: report.get(key) for key in DIMENSIONS},

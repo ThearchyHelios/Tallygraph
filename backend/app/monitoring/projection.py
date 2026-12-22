@@ -61,6 +61,8 @@ async def _load(key):
 
 
 async def _authorize_sources(session, principal, report, context):
+    from app.monitoring.source_identity import source_revision
+
     try:
         metric = await get_metric(session, report["metric_key"])
     except (MetricNotFound, KeyError):
@@ -79,7 +81,8 @@ async def _authorize_sources(session, principal, report, context):
         raise _denied()
     for source in sources:
         saved = (context.get("source_policies") or {}).get(source.id, {})
-        if (not source.enabled or rls_cache_tag(source, principal) != saved.get("rls", "")
+        if (not source.enabled or (context and source_revision(source) != saved.get("connection_revision"))
+                or rls_cache_tag(source, principal) != saved.get("rls", "")
                 or sorted(masked_columns(source.options)) != saved.get("masked", [])):
             raise _denied()
     return metric
@@ -102,6 +105,12 @@ async def run_sources_readable(session, run_id, principal):
 async def _current_status(session, run_id, metric, ctx):
     if not ctx:
         return "legacy"
+    # An upload may publish a new data snapshot without changing its connection.
+    # The sealed report remains historical, but may no longer drive new actions.
+    for sid, policy in ctx["source_policies"].items():
+        current = await session.get(DataSource, sid, populate_existing=True)
+        if not current or current.current_snapshot_id != policy.get("snapshot_revision"):
+            return "source_snapshot_changed"
     live = snapshot_metric_definition(metric, entities=await list_entities(session), timezone_name=ctx["timezone"])
     if (live.definition_hash != ctx["definition_hash"] or live.metric_version != ctx["metric_version"]
             or metric.status != "enabled"):
