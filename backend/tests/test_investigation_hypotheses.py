@@ -115,3 +115,14 @@ async def test_same_protocol_for_renamed_logistics(watch_source, tmp_path):
     actual = await reread(report, bundle["context"])
     assert list(map(float, actual["checked_values"])) == [90, 80]
     assert counter_evidence(report, bundle["facts"], bundle["context"])["gaps"]
+
+
+@pytest.mark.parametrize("coverage, expected", [
+    ("events_restricted", "无权"), ("events_not_run", "未执行"),
+    ("events_incomplete", "不完整"), ("events_no_hits", "未发现"), ("events_unknown", "无法确认"),
+])
+def test_only_complete_negative_search_counts_as_opposition(coverage, expected):
+    from app.monitoring.investigation_hypotheses import sealed_findings
+    result = sealed_findings("inspect_events", {"coverage": {"kind": "coverage", "value": coverage}})
+    assert bool(result["opposition"]) == (coverage == "events_no_hits")
+    assert expected in str(result["opposition"] + result["gaps"])

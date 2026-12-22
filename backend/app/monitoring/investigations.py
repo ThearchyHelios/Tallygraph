@@ -109,7 +109,7 @@ async def create(db, principal, run, body: Start, key):
         raise CodedHTTPException(422, "需要通过独立核验且有完整两期数据的检查。", "non_comparable")
     ctx = bundle["context"]
     scope = ctx.get("scope") or {}
-    axes = {row.get("axis") for row in bundle["facts"].values() if row.get("kind") == "slice"}
+    axes = {row["object_path"]["axis"] for row in bundle["facts"].values() if row.get("kind") == "slice"}
     if ((body.scope is not None and body.scope != scope) or not set(body.dimensions) <= axes):
         raise CodedHTTPException(422, "调查不得改变已核验对象或引入未获准的维度。", "invalid_binding")
     slot = fingerprint([ctx["boundary_id"], owner, run, body.expected_revision])
@@ -135,7 +135,8 @@ async def create(db, principal, run, body: Start, key):
     if min(budget["max_queries"], budget["max_source_requests"]) < 1:
         raise CodedHTTPException(429, "最低复算需要一次来源请求。", "budget_unavailable")
     context = {"policy": POLICY, "source_digest": fingerprint(bundle), "source": ctx, "manual": body.manual,
-               "comparison": comparison_design(ctx), "question": body.question, "previous_id": body.previous_id,
+               "comparison": comparison_design(ctx, report, bundle["facts"] if budget["max_hops"] else {}),
+               "question": body.question, "previous_id": body.previous_id,
                "dimensions": sorted(set(body.dimensions)), "material": body.material.model_dump(mode="json") if body.material else None,
                "checklist": list(TOOLS[:5])}
     job = Job(id=new_id(), run_id=run, actor_ref=owner, context=context, digest=digest, request_key=request,

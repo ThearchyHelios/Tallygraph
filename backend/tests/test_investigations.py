@@ -259,3 +259,26 @@ async def test_owner_is_checked_again_after_role_change(watch_source, monkeypatc
     async with base.SessionLocal() as session:
         record = await session.get(Investigation, job["id"])
         assert (record.stop_reason, record.queries) == ("permission_changed", 0)
+
+
+@pytest.mark.asyncio
+async def test_bound_dimension_and_comparison_are_sealed_before_dispatch(watch_source):
+    from app.api import deps
+    from app.monitoring.projection import resolve_report
+
+    db, client, _, key = watch_source
+    run = (await diagnosis(client, key))["diagnosis_run_id"]
+    _, bundle = await resolve_report(db, run_id=run, principal=deps.current_principal(), current=True)
+    axis = next(row["object_path"]["axis"] for row in bundle["facts"].values() if row["kind"] == "slice")
+    assert (await start(client, run, "bad", dimensions=[axis, "unbound_axis"])).status_code == 422
+    reply = await start(client, run, "good", dimensions=[axis], manual=False)
+    assert reply.status_code == 202, reply.text
+    initial = reply.json()
+    assert initial["comparison"]["anomaly_window"]["start"] < initial["comparison"]["anomaly_window"]["end"]
+    assert initial["comparison"]["event_windows"] and not initial["steps"]
+    latest = (await client.get(f"investigations/{initial['id']}")).json()
+    assert latest["comparison"] == initial["comparison"]
+    result = next(step["output"] for step in latest["steps"] if step["tool"] == "drill_dimension")
+    assert {entry["axis"] for entry in result["components"]} == {axis}
+    assert "NIGHT" in {entry["subject"] for entry in result["components"]}
+    assert latest["usage"]["depth"] == 1

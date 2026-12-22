@@ -105,7 +105,7 @@ def hypotheses(scope, outputs):
                        falsifier=falsifier, tools=list(tools))
         for tool in tools:
             if tool not in outputs:
-                row["gaps"].append("待执行或受限的核查项：" + tool)
+                row["gaps"].append("尚未完成" + tool + "。")
                 continue
             for key in ("support", "opposition", "gaps"):
                 row[key].extend(outputs[tool].get(key, []))
@@ -115,8 +115,21 @@ def hypotheses(scope, outputs):
     return rows
 
 
-def comparison_design(ctx):
+def comparison_design(ctx, report=None, facts=None):
+    window = None
+    if ctx["time_grain"] == "day":
+        zone = ZoneInfo(ctx["timezone"] or "UTC")
+        rule = ((report or {}).get("verification_context") or {}).get("calendar_rule") or {}
+        start = datetime.fromisoformat(ctx["target_period"]).replace(
+            tzinfo=zone, hour=int(rule.get("business_day_cutoff_hour") or 0))
+        window = {"start": start.isoformat(), "end": (start+timedelta(days=1)).isoformat()}
+    observed = [
+        {"ref": ref, "rule_version": row["rule_version"], "period": row["period"],
+         "lag_periods": row["window"].get("lag_periods")}
+        for ref, row in (facts or {}).items() if row["kind"] == "event" and isinstance(row.get("window"), dict)
+    ]
     return {
+        "anomaly_window": window, "event_windows": observed,
         "scope": ctx["scope"], "grain": ctx["time_grain"], "as_of_utc": ctx["as_of_utc"],
         "matching": ["same_object", "same_weekday"], "history_days": 28, "minimum_sample": 2,
         "exclusions": ["baseline", "target", "future", "missing", "calendar_exception"],
@@ -142,11 +155,8 @@ def counter_evidence(report, facts, ctx, material=None):
         samples.append(sample)
     if ctx.get("time_grain") != "day":
         return findings(gaps=["当前粒度缺少经确认的时段对照设计。"], controls=samples)
-    zone = ZoneInfo(ctx["timezone"] or "UTC")
-    rule = (report.get("verification_context") or {}).get("calendar_rule") or {}
-    start = datetime.fromisoformat(ctx["target_period"]).replace(
-        tzinfo=zone, hour=int(rule.get("business_day_cutoff_hour") or 0))
-    out = countercheck(material, cutoff, {"start": start, "end": start+timedelta(days=1)}, background=background)
+    window = comparison_design(ctx, report, facts)["anomaly_window"]
+    out = countercheck(material, cutoff, window, background=background)
     out.update(controls=samples, coverage=coverage)
     if not samples or any(s["status"] != "valid" for s in samples):
         out["gaps"].append("可比对象不足或对照未命中，不报告富集倍数。")
@@ -161,21 +171,30 @@ def sealed_findings(tool, facts, *, dimensions=()):
             if row["kind"] == "event":
                 out["refs"].append(fid)
                 out["support"].append(f"{row['period']} 有同对象的 {row['subject']} 记录，需核实实际影响。")
-        if not out["refs"]:
-            out["gaps"].append("没有可定位的关联记录。未查询、范围受限与无命中需分别核对。")
+        if out["coverage"] == "events_no_hits" and not out["refs"]:
+            out["opposition"].append("已核查的对象和时间窗内未发现关联记录。")
+        elif out["coverage"] != "events_observed" or not out["refs"]:
+            out["gaps"].append({
+                "events_restricted": "部分关联记录无权读取，无法排除事件影响。",
+                "events_not_run": "未执行关联记录查询。",
+                "events_incomplete": "关联记录查询被截断或依据不完整，需补查。",
+            }.get(out["coverage"], "关联记录的核查范围无法确认。"))
         return out
 
     allowed = ("factor",) if tool == "verify_factors" else ("slice", "others", "unallocated_deduction")
     result = []
     for fid, row in facts.items():
-        if row["kind"] not in allowed or (dimensions and row["axis"] not in dimensions):
+        axis = (row.get("object_path") or {}).get("axis")
+        if row["kind"] not in allowed or (dimensions and axis not in dimensions):
             continue
         out["refs"].append(fid)
-        result.append({k: row.get(k) for k in ("subject", "axis", "value", "unit", "complete", "offset", "kind")})
+        label = row.get("display_name") or row["subject"]
+        component = {k: row.get(k) for k in ("subject", "value", "unit", "complete", "offset", "kind")}
+        result.append({**component, "axis": axis, "display_name": label})
         if row.get("offset"):
-            out["opposition"].append(f"{row['subject']} 的贡献方向相反。")
+            out["opposition"].append(f"{label} 的贡献方向相反。")
         elif Decimal(row["value"]) != 0:
-            out["support"].append(f"{row['subject']} 存在同向贡献，仅说明构成变化。")
+            out["support"].append(f"{label} 存在同向贡献，仅说明构成变化。")
     out["components"] = result[:20]
     out["ranking_allowed"] = bool(result) and len(result) <= 20 and all(r["complete"] for r in result)
     if not result:
@@ -196,7 +215,7 @@ async def reread(report, ctx, *, controls=False):
     from app.db.models import DataSource
 
     start, target = ctx["base_period"], ctx["target_period"]
-    design = comparison_design(ctx)
+    design = comparison_design(ctx, report)
     if controls:
         if ctx["time_grain"] != "day":
             return findings(gaps=["仅为日粒度配置了同星期历史检查。"])
