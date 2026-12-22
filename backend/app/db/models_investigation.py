@@ -69,3 +69,10 @@ class InvestigationStep(Base):
     tool: Mapped[str] = mapped_column(String(32))
     output: Mapped[dict[str, Any]]
     sealed_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
+
+
+class InvestigationSlot(Base):
+    """One active investigation for an actor, security boundary and source revision."""
+    __tablename__ = "monitoring_investigation_slots"
+    slot: Mapped[str] = mapped_column(String(64), primary_key=True)
+    investigation_id: Mapped[str] = mapped_column(String(32), unique=True)

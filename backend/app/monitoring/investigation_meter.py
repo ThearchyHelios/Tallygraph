@@ -73,7 +73,7 @@ class Meter:
     async def call(self, stage: str, operation: str, run: Callable[[], Awaitable[Any]], *,
                    sources: int = 0, model: bool = False, depth: int = 0, hops: int = 0,
                    authorize: Callable[[], Awaitable[None]] | None = None, ordinal: int | None = None):
-        if (stage not in (("plan", "interpret") if model else TOOLS) or min(sources, depth, hops) < 0
+        if (stage not in (("plan", "interpret") if model else (*TOOLS, "plan")) or min(sources, depth, hops) < 0
                 or (model and sources) or not operation or len(operation) > 64):
             raise Refused("invalid_tool")
         depth = max(depth, int(stage == "drill_dimension"))

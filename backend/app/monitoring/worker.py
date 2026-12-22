@@ -1346,4 +1346,8 @@ async def monitoring_scheduler_tick(now: datetime | None = None) -> list[str]:
         except Exception:  # noqa: BLE001
             logger.exception("监控观察 %s 后台归因处理失败", oid)
 
+    # Resume abandoned investigations under the original actor and resource limits.
+    from app.monitoring.investigations import recover
+
+    handled.extend(await recover())
     return handled
