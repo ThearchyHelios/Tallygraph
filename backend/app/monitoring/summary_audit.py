@@ -91,7 +91,7 @@ def _expected_body(report: Mapping[str, Any]) -> str:
     return _render_fact_card_markdown(
         metric=SimpleNamespace(name=report["metric_name"], key=report["metric_key"]),
         scope_label=report["scope_label"], base_period=report["base_period"],
-        target_period=report["target_period"], status=report["verdict"],
+        target_period=report["target_period"], status="checked" if report.get("status") == "checked" else report["verdict"],
         conclusions=conclusions, fact_card=report["fact_card"],
     )
 
@@ -103,7 +103,7 @@ def score_final_summary(report: Mapping[str, Any]) -> dict[str, Any]:
     status = "evaluated"
     if not isinstance(text, str) or not text.strip():
         issues.append("missing_summary_markdown")
-    elif report.get("status") in ("budget_limited", "blocked_by_data_quality", "checked"):
+    elif report.get("status") in ("budget_limited", "blocked_by_data_quality") or report.get("evidence_status") == "no_baseline":
         status = "not_applicable"
     else:
         try:

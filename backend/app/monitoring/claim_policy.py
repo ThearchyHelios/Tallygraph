@@ -165,7 +165,7 @@ def present(report, bundle):
         if approved:
             focus[f"association.{i}"] = approved
 
-    if report["status"] == "completed":
+    if report["status"] in ("completed", "checked"):
         selected = (report.get("ai_narrative_structured") or {}).get("selected_refs")
         if selected and all(k in focus for k in selected) and allowed:
             body = "\n".join(focus[k]["text"] for k in selected)
@@ -183,7 +183,8 @@ def present(report, bundle):
             body = _render_fact_card_markdown(
                 metric=SimpleNamespace(name=report["metric_name"], key=report["metric_key"]),
                 scope_label=report["scope_label"], base_period=report["base_period"],
-                target_period=report["target_period"], status=report["verdict"], conclusions=conclusions, fact_card=card,
+                target_period=report["target_period"], status="checked" if report["status"] == "checked" else report["verdict"],
+                conclusions=conclusions, fact_card=card,
             )
         if not allowed:
             body = "没有可复核的两期读数，暂不提供量化结论。请检查比较期和核验依据。"

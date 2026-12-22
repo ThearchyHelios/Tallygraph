@@ -100,6 +100,15 @@ def score_projection(candidate: dict, *, expected: dict, bundle: dict, labels: d
     if bool(report.get("restricted")) != bool(expected["report"].get("restricted")):
         issues.append("access_mismatch")
 
+    # An identical Markdown digest says nothing about accompanying evidence,
+    # human confirmations, supersession or billing. Compare the authorized fields.
+    for field in ("fact_bundle", "evidence_status", "status", "supersession", "field_review", "ai_usage",
+                  "ai_runtime", "investigation", "base_value", "target_value", "delta", "narrative_mode",
+                  "report_artifact", "trust_level", "independently_verified", "narrative_guard_violations"):
+        if report.get(field) != expected["report"].get(field):
+            issues.append(field + "_mismatch")
+    if report.get("evidence_status") != ctx["verification"]:
+        issues.append("evidence_status_mismatch")
     answerable = {"base", "target", "delta"} <= facts.keys()
     registered = {c["claim_id"]: c for c in expected["report"].get("verified_claims", [])}
     actual = report.get("verified_claims") or []

@@ -70,3 +70,23 @@ async def test_explicit_missing_shift_counts_as_unknown_not_answered(watch_sourc
     assert row["passed"] and row["unknowns"]["rate"] == 1 and row["answers"]["rate"] is None
     answer["report"].pop("summary_markdown")
     assert not score_projection(answer, expected=receipt, bundle=bundle)["passed"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("args", [{"mode": "check"}, {}, {"reconcile_spec": None}])
+async def test_same_text_cannot_hide_changed_evidence_confirmation_or_usage(watch_source, args):
+    _, client, _, key = watch_source
+    report = await diagnosis(client, key, **args)
+    bundle = load(report["fact_bundle"])
+    receipt = capture(report, actor=deps.current_principal(), as_of=bundle["context"]["as_of_utc"], profile="deterministic")
+    delivered = {**receipt, "report": (await client.get("checks/" + report["diagnosis_run_id"])).json()}
+    score = score_projection(delivered, expected=receipt, bundle=bundle)
+    assert score["passed"], score
+    for field, forged in (("evidence_status", "blocked"), ("fact_bundle", "other"),
+                          ("field_review", {"confirmed_reason": {"reason": "伪造确认"}}),
+                          ("ai_usage", {"calls": 17}), ("supersession", {"current": False}),
+                          ("base_value", 0), ("status", "blocked_by_data_quality")):
+        changed = deepcopy(delivered)
+        changed["report"][field] = forged
+        scored = score_projection(changed, expected=receipt, bundle=bundle)
+        assert not scored["passed"] and scored["summary_sha256"] == score["summary_sha256"], field
