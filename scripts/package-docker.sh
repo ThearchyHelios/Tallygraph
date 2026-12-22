@@ -8,6 +8,9 @@ usage() {
 用法：./scripts/package-docker.sh [--platform linux/arm64|linux/amd64] [--version <版本>] [--out <目录>] [--gzip] [--no-microvm]
                                   [--no-postgres] [--keep <数量>]
 
+试用：./scripts/package-docker.sh --trial --version <新版本> --platform linux/amd64 --out <新目录> --keep 0
+       仅打包隔离试用所需的单个镜像和工具。详见 deploy/trial/README.md。
+
   --platform <平台>  目标机的平台。默认按本机架构取 linux/<arch>。64 位系统的 ARM 单板机是 linux/arm64，
                      普通 PC 和服务器是 linux/amd64。和本机架构不同时 docker 用模拟构建，会慢很多。
   --version <版本>   镜像标签和包名里的版本。默认 git describe --tags --always --dirty，拿不到就用短哈希加日期。
@@ -28,6 +31,10 @@ USAGE
 }
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+if [ "${1:-}" = "--trial" ]; then
+  exec python3 "$ROOT/scripts/package_trial.py" "$@"
+fi
 
 PLATFORM=""
 VERSION=""
