@@ -115,7 +115,7 @@ def fresh_postgres_database(tag: str):
 
 @contextlib.asynccontextmanager
 async def isolated_sqlite_app_db(tmp_path):
-    """Create a brand-new, per-test owned SQLite app database and rebind `app.db.base` cleanly.
+    """Rebind the application to an owned, per-test database in the selected dialect.
 
     Eliminates ALL calls to `Base.metadata.drop_all` on shared `app_engine` in tests!
     Restores the prior session data_dir cleanly on exit.
@@ -128,6 +128,34 @@ async def isolated_sqlite_app_db(tmp_path):
     prev_dir = settings.data_dir
     iso_dir = Path(tmp_path) / f"iso_app_{_uuid.uuid4().hex[:10]}"
     (iso_dir / "uploads").mkdir(parents=True, exist_ok=True)
+    if is_postgres():
+        # rebind_sqlite_data_dir only moves the artifact directory on PG. A
+        # shared DB would let rows from a previous case affect this case.
+        from tests import jsonguard, pgpool
+
+        previous_engine = db_base.engine
+        previous_url = settings.database_url
+        with fresh_postgres_database("iso") as url:
+            isolated = db_base.make_engine(url)
+            pgpool.install(isolated)
+            jsonguard.install(isolated.sync_engine.dialect)
+            try:
+                settings.database_url = url
+                settings.data_dir = iso_dir
+                settings.ensure_dirs()
+                db_base.engine = isolated
+                db_base.SessionLocal.configure(bind=isolated)
+                async with isolated.begin() as conn:
+                    await conn.run_sync(db_base.Base.metadata.create_all)
+                async with db_base.SessionLocal() as session:
+                    yield session
+            finally:
+                db_base.SessionLocal.configure(bind=previous_engine)
+                db_base.engine = previous_engine
+                settings.data_dir = prev_dir
+                settings.database_url = previous_url
+                await isolated.dispose()
+        return
     register_owned_sqlite_test_db(iso_dir / "agentlab.db")
     await db_base.rebind_sqlite_data_dir(iso_dir)
     try:
