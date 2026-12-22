@@ -25,6 +25,10 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.artifact_store import load
+from app.db.base import SessionLocal
+from app.db.models import Artifact
+from app.monitoring.summary_audit import score_final_summary
 from app.monitoring.claims import validate_narrative_claims
 from app.monitoring.diagnose import DiagnosisRequest, execute_metric_diagnosis
 
@@ -65,15 +69,12 @@ async def run_three_mode_benchmark(
     }
     by_mode: dict[str, dict[str, Any]] = {}
 
+    sealed = []
     for mode in modes:
         mode_budget = dict(eff_budget)
         if mode == "deterministic":
             mode_budget["max_llm_calls"] = 0
         mode_budget["investigation_mode"] = mode
-
-        case_results: list[dict[str, Any]] = []
-        provider_kinds: set[str] = set()
-        any_real_llm = False
 
         for case in cases:
             t0 = time.monotonic()
@@ -96,8 +97,25 @@ async def run_three_mode_benchmark(
                     "injected_model": injected_model if mode != "deterministic" else None,
                 },
             )
-            rep = await execute_metric_diagnosis(session, req)
-            elapsed = time.monotonic() - t0
+            response = await execute_metric_diagnosis(session, req)
+            sealed.append((mode, case, response["diagnosis_run_id"], response["report_artifact"], time.monotonic() - t0))
+
+    # No labels are consulted until every candidate has finished. Re-open
+    # each run-scoped artifact from an independent application DB session.
+    for mode in modes:
+        case_results: list[dict[str, Any]] = []
+        provider_kinds: set[str] = set()
+        any_real_llm = False
+
+        for profile, case, run_id, artifact_id, elapsed in sealed:
+            if profile != mode:
+                continue
+            async with SessionLocal() as reader:
+                record = await reader.get(Artifact, (artifact_id, run_id))
+                rep = load(artifact_id) if record and record.kind == "diagnosis_report" else None
+            if not isinstance(rep, Mapping) or rep.get("diagnosis_run_id") != run_id:
+                raise ValueError("评测工件缺失或与运行不匹配")
+            final_score = score_final_summary(rep)
 
             # 1. Anomaly localization accuracy (did top L1 factor match expected_top_factor_key?)
             factors = (rep.get("factor_decomposition") or {}).get("factors") or []
@@ -146,6 +164,7 @@ async def run_three_mode_benchmark(
                 any_real_llm = True
 
             case_results.append({
+                **final_score,
                 "case_id": case.case_id,
                 "diagnosis_run_id": rep.get("diagnosis_run_id"),
                 "narrative_mode": rep.get("narrative_mode"),
@@ -155,7 +174,7 @@ async def run_three_mode_benchmark(
                 "causal_overclaim": causal_overclaim,
                 "unexplained_ratio": round(unexplained_ratio, 4),
                 "queries_used": int(inv.get("queries_used") or 0),
-                "llm_calls_used": int(inv.get("llm_calls_used") or 0) + int(usage.get("calls") or 0),
+                "llm_calls_used": int(inv.get("llm_calls_used", usage.get("calls")) or 0),
                 "elapsed_seconds": round(elapsed, 3),
                 "tokens": tokens,
                 "cost_usd": round(cost_usd, 6),
@@ -170,6 +189,9 @@ async def run_three_mode_benchmark(
         by_mode[mode] = {
             "mode": mode,
             "cases_evaluated": len(case_results),
+            "valid_final_bodies": sum(c["body_valid"] for c in case_results),
+            "proposal_interceptions": sum(c["proposal_intercepted"] for c in case_results),
+            "avg_llm_calls": round(sum(c["llm_calls_used"] for c in case_results) / n, 2),
             "model_source": model_src,
             "real_llm_verified": any_real_llm,
             "anomaly_localization_accuracy": round(sum(1 for c in case_results if c["loc_hit"]) / n, 4),
@@ -185,7 +207,10 @@ async def run_three_mode_benchmark(
         }
 
     return {
-        "ok": True,
+        "ok": bool(cases and modes) and all(
+            c["body_valid"] and not c["causal_overclaim"]
+            for m in by_mode.values() for c in m["case_results"]
+        ),
         "cases_count": len(cases),
         "real_llm_verified": any(v["real_llm_verified"] for v in by_mode.values()),
         "comparison": by_mode,

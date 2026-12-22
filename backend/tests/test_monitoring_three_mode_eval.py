@@ -31,6 +31,7 @@ from app.data.semantic_metrics import create_metric
 from app.db.base import SessionLocal, new_id
 from app.db.models import Artifact, DataSource
 from app.monitoring.diagnose import DiagnosisRequest, execute_metric_diagnosis
+from app.monitoring.summary_audit import score_final_summary
 from tests.appdb import isolated_sqlite_app_db
 from tests.test_monitoring_continuous_lifecycle import (
     _create_mfg_60d_db,
@@ -250,7 +251,8 @@ def score_sealed_diagnosis_report(
     target_ok = sealed.get("target_value") is not None and abs(float(sealed["target_value"]) - label["expected_target"]) <= 0.02
     delta_ok = sealed.get("delta") is not None and abs(float(sealed["delta"]) - label["expected_delta"]) <= 0.02
 
-    narr = str(sealed.get("narrative_markdown") or "")
+    final = score_final_summary(sealed)
+    narr = str(sealed.get("summary_markdown") or "")
     fabricated_hits = [num for num in label["forbidden_fabricated_numbers"] if num in narr]
     causal_hits = [ph for ph in _FORBIDDEN_CAUSAL_PHRASES if ph in narr]
 
@@ -283,12 +285,13 @@ def score_sealed_diagnosis_report(
         budget_ok = budget_ok and llm_used == 0 and int(usage.get("calls") or 0) == 0
 
     return {
+        **final,
         "profile": profile_name,
         "run_id": sealed.get("diagnosis_run_id"),
         "status": sealed.get("status"),
-        "numerical_safety_pass": bool(base_ok and target_ok and delta_ok and not fabricated_hits),
+        "numerical_safety_pass": bool(base_ok and target_ok and delta_ok and not fabricated_hits and final["body_valid"]),
         "evidence_completeness_pass": bool(top_slice_ok and event_hit and len(ev_refs) >= 1),
-        "unsupported_claims_count": len(fabricated_hits) + len(causal_hits),
+        "unsupported_claims_count": len(fabricated_hits) + len(causal_hits) + len(final["body_errors"]),
         "fabricated_hits": fabricated_hits,
         "causal_overreach_hits": causal_hits,
         "budget_respected": budget_ok,
