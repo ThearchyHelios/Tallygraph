@@ -12,7 +12,6 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from decimal import Decimal
-import inspect
 from typing import Any, Literal
 import uuid
 
@@ -20,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 import app.harness  # noqa: F401
 from app.data.engine import QueryLimits, run_query
+from app.data.request_budget import SourceRequestLimitExceeded
 from app.data.entities import list_entities
 from app.data.semantic_metrics import (
     MetricNotFound,
@@ -29,6 +29,7 @@ from app.data.semantic_metrics import (
 )
 from app.db.models import DataSource
 from app.db.models_metrics import SemanticMetric
+from app.monitoring.budget import DiagnosisLedger, InvestigationBudget
 from app.monitoring.check_sheet import build_diagnosis_check_sheet
 from app.monitoring.claims import (
     _build_four_tier_conclusions,
@@ -261,28 +262,42 @@ async def execute_metric_diagnosis(
     # -----------------------------------------------------------------------
     # Steps 1 & 2: Reconciliation & Data Quality Gate
     # -----------------------------------------------------------------------
+    diag_meter = Meter()
+    inv_cfg_raw = dict(req.investigation_config or {}) if isinstance(req.investigation_config, Mapping) else {}
+    inv_budget_cfg = dict(inv_cfg_raw.get("budget") or {}) if isinstance(inv_cfg_raw.get("budget"), Mapping) else {}
+    budget = InvestigationBudget.from_mapping(inv_budget_cfg)
+    ledger = DiagnosisLedger(budget, enabled=bool(inv_cfg_raw.get("enabled") or inv_budget_cfg))
+    inv_mode = str(inv_cfg_raw.get("mode") or inv_budget_cfg.get("investigation_mode") or "deterministic").strip().lower()
+    if inv_mode not in ("deterministic", "ai_assisted", "autonomous") or budget.max_llm_calls == 0:
+        inv_mode = "deterministic"
+
     reconciliation: ReconciliationReport | None = None
     if req.base_period and req.target_period:
-        reconciliation = await reconcile_metric_periods(
-            session,
-            metric=metric,
-            source=source,
-            base_period=req.base_period,
-            target_period=req.target_period,
-            scope=eff_scope,
-            time_grain=eff_grain,
-            timezone_name=req.timezone,
-            as_of_date=req.as_of_date,
-            tolerance_pp=req.tolerance_pp,
-            expected_values=req.expected_values,
-            expected_source=req.expected_source,
-            reference_metric=ref_metric,
-            reference_source=ref_source,
-            reconcile_spec=spec_obj,
-            calendar_tags=req.calendar_tags,
-            base_definition_hash=req.base_definition_hash,
-            entities=all_entities,
-        )
+        try:
+            reconciliation = await ledger.run(
+                "reconciliation", reconcile_metric_periods,
+                session,
+                metric=metric,
+                source=source,
+                base_period=req.base_period,
+                target_period=req.target_period,
+                scope=eff_scope,
+                time_grain=eff_grain,
+                timezone_name=req.timezone,
+                as_of_date=req.as_of_date,
+                tolerance_pp=req.tolerance_pp,
+                expected_values=req.expected_values,
+                expected_source=req.expected_source,
+                reference_metric=ref_metric,
+                reference_source=ref_source,
+                reconcile_spec=spec_obj,
+                calendar_tags=req.calendar_tags,
+                base_definition_hash=req.base_definition_hash,
+                entities=all_entities,
+            )
+        except SourceRequestLimitExceeded:
+            # Partial probes cannot establish trust or a business failure.
+            reconciliation = None
 
     blocked_by_trust = bool(
         reconciliation is not None
@@ -326,22 +341,33 @@ async def execute_metric_diagnosis(
         "published_workspace_id": str(getattr(metric, "owner_workspace_id", "") or "") or None,
         "published_candidate_ref": metric.key if reconcile_spec_source == "published_model" else None,
     }
-    if should_stop_early and reconciliation is not None:
-        is_blocked = reconciliation.blocks_attribution or blocked_by_trust or blocked_by_unrecoverable_ctx
-        status_code = "blocked_by_data_quality" if is_blocked else "checked"
-        verdict_code = (
-            "unrecoverable_verification_context"
-            if (blocked_by_unrecoverable_ctx and not reconciliation.blocks_attribution)
-            else (
-                "blocked_by_unverified_trust"
-                if (blocked_by_trust and not reconciliation.blocks_attribution)
-                else (
-                    "blocked_by_data_quality"
-                    if reconciliation.blocks_attribution
-                    else ("check_passed_with_warnings" if reconciliation.quality_status == "passed_with_warnings" else "check_passed")
-                )
-            )
+
+    async def seal_without_attribution() -> dict[str, Any]:
+        limited = ledger.refusal
+        base_period = reconciliation.base_period if reconciliation else str(req.base_period or "")
+        target_period = reconciliation.target_period if reconciliation else str(req.target_period or "")
+        definition = (
+            reconciliation.definition_snapshot
+            if reconciliation is not None
+            else snapshot_metric_definition(metric, entities=all_entities, timezone_name=req.timezone)
         )
+        is_blocked = bool(limited or (reconciliation and reconciliation.blocks_attribution)
+                          or blocked_by_trust or blocked_by_unrecoverable_ctx)
+        status_code = "blocked_by_data_quality" if is_blocked else "checked"
+        if limited:
+            status_code = "budget_limited"
+            verdict_code = limited
+        elif reconciliation is None:
+            raise RuntimeError("缺少核验结果，无法封存检查报告。")
+        elif reconciliation.blocks_attribution:
+            verdict_code = "blocked_by_data_quality"
+        elif blocked_by_unrecoverable_ctx:
+            verdict_code = "unrecoverable_verification_context"
+        elif blocked_by_trust:
+            verdict_code = "blocked_by_unverified_trust"
+        else:
+            verdict_code = "check_passed_with_warnings" if reconciliation.quality_status == "passed_with_warnings" else "check_passed"
+        evidence_refs = [f"reconcile:{run_id[:12]}"] if reconciliation else []
         conclusions, fact_card = _build_four_tier_conclusions(
             metric=metric,
             reconciliation=reconciliation,
@@ -350,18 +376,52 @@ async def execute_metric_diagnosis(
             dimension_breakdowns=[],
             l0_baseline_status="not_run",
             unauthorized_skipped=0,
-            evidence_refs=[],
+            evidence_refs=evidence_refs,
             restricted=is_restricted,
         )
-        summary_md = _render_fact_card_markdown(
-            metric=metric,
-            scope_label=scope_label,
-            base_period=reconciliation.base_period,
-            target_period=reconciliation.target_period,
-            status=status_code,
-            conclusions=conclusions,
-            fact_card=fact_card,
-        )
+        note = ""
+        if limited:
+            limit_label = {
+                "budget_source_requests_exhausted": "诊断总请求预算",
+                "budget_queries_exhausted": "归因查询预算",
+                "budget_timeout": "诊断时间预算",
+            }.get(limited, "诊断预算")
+            stage = "独立核验" if ledger.stage == "reconciliation" else "归因取证"
+            note = f"{limit_label}已用尽，{stage}未完成。尚无法判断是否存在关联事件或业务原因。"
+            action = f"请提高{limit_label}后重新执行。"
+            conclusions["pending_verification"] = [{
+                "kind": "budget_limited",
+                "code": limited,
+                "status_label": "预算不足",
+                "evidence_status": "blocked",
+                "claim": note,
+                "action": action,
+            }]
+            fact_card.update(
+                evidence_strength=note, next_verification_action=action,
+                top_contributor="未完成取证", concentrated_object="未完成取证",
+                investigation_stop_reason=limited, investigation_queries_used=ledger.queries_used,
+            )
+            if reconciliation is None:
+                fact_card["anomaly_magnitude"] = "未完成核验"
+            # The normal renderer assumes an event search was completed. A
+            # budget refusal must never be described as a negative search.
+            summary_md = "\n\n".join([
+                f"### 指标「{metric.name}」 · 预算不足",
+                note,
+                *(item["claim"] for item in conclusions["verified_facts"]),
+                action,
+            ])
+        else:
+            summary_md = _render_fact_card_markdown(
+                metric=metric,
+                scope_label=scope_label,
+                base_period=base_period,
+                target_period=target_period,
+                status=status_code,
+                conclusions=conclusions,
+                fact_card=fact_card,
+            )
         rep = diagnose_response(
             raw_text=summary_md,
             evidence_catalog=ctx.evidence_catalog,
@@ -378,7 +438,7 @@ async def execute_metric_diagnosis(
             turn_id=eff_turn_id,
             title=f"指标核对检查 · {metric.name}{title_scope}",
             mode=eff_mode,
-            question=req.question or f"检查指标 {metric.name}（{reconciliation.base_period} → {reconciliation.target_period}）",
+            question=req.question or f"检查指标 {metric.name}（{base_period} → {target_period}）",
             raw_answer=summary_md,
             compiled_markdown=summary_md,
             report_doc=rep.doc,
@@ -389,11 +449,11 @@ async def execute_metric_diagnosis(
             usage={"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0, "model": "deterministic/monitoring-check"},
             started_by=actor_label,
         )
-        early_base_v = float(reconciliation.base.value) if reconciliation.base.value is not None else None
-        early_target_v = float(reconciliation.target.value) if reconciliation.target.value is not None else None
+        early_base_v = float(reconciliation.base.value) if reconciliation and reconciliation.base.value is not None else None
+        early_target_v = float(reconciliation.target.value) if reconciliation and reconciliation.target.value is not None else None
         early_delta_v = (
             float(reconciliation.delta)
-            if reconciliation.delta is not None
+            if reconciliation and reconciliation.delta is not None
             else (
                 (early_target_v - early_base_v)
                 if (early_base_v is not None and early_target_v is not None)
@@ -403,8 +463,8 @@ async def execute_metric_diagnosis(
         early_check_sheet = build_diagnosis_check_sheet(
             metric=metric,
             reconciliation=reconciliation,
-            base_period=reconciliation.base_period,
-            target_period=reconciliation.target_period,
+            base_period=base_period,
+            target_period=target_period,
             base_value=early_base_v,
             target_value=early_target_v,
             tolerance_pp=req.tolerance_pp,
@@ -417,6 +477,19 @@ async def execute_metric_diagnosis(
             reconcile_spec_source=reconcile_spec_source,
             unrecoverable_verification_note=req.unrecoverable_verification_note,
         )
+        if limited:
+            early_check_sheet["attribution_allowed"] = False
+            early_check_sheet["failure_reasons"].append({
+                "code": limited, "period": None, "category": "budget_limited",
+                "message": note, "next_action": fact_card["next_verification_action"],
+            })
+            if reconciliation is None:
+                early_check_sheet.update(
+                    status="budget_limited", verification_basis="blocked",
+                    observation_only=False, observation_boundary_note=None,
+                )
+                for period in early_check_sheet["periods"]:
+                    period["status"] = "not_checked"
         if req.unrecoverable_verification_note:
             conclusions["pending_verification"].insert(
                 0,
@@ -435,7 +508,7 @@ async def execute_metric_diagnosis(
         fact_card["target_value"] = early_check_sheet["period_delta"]["target_value"]
         fact_card["delta"] = early_check_sheet["period_delta"]["delta"]
         fact_card["unit"] = str(getattr(metric, "unit", "") or "")
-        fact_card["trust_level"] = reconciliation.trust_level
+        fact_card["trust_level"] = early_check_sheet["trust_level"]
         fact_card["failure_reasons"] = [r["message"] for r in early_check_sheet["failure_reasons"]]
 
         report_payload = {
@@ -449,14 +522,14 @@ async def execute_metric_diagnosis(
             "tier": rep.tier,
             "metric_key": metric.key,
             "metric_name": metric.name,
-            "metric_version": reconciliation.definition_snapshot.metric_version,
-            "definition_hash": reconciliation.definition_snapshot.definition_hash,
-            "trust_level": reconciliation.trust_level,
-            "independently_verified": reconciliation.independently_verified,
+            "metric_version": definition.metric_version,
+            "definition_hash": definition.definition_hash,
+            "trust_level": early_check_sheet["trust_level"],
+            "independently_verified": early_check_sheet["independently_verified"],
             "scope": eff_scope,
             "scope_label": scope_label or "全量口径",
-            "base_period": reconciliation.base_period,
-            "target_period": reconciliation.target_period,
+            "base_period": base_period,
+            "target_period": target_period,
             "base_value": _r4(early_base_v) if early_base_v is not None else None,
             "target_value": _r4(early_target_v) if early_target_v is not None else None,
             "delta": _r4(early_delta_v) if early_delta_v is not None else None,
@@ -466,18 +539,22 @@ async def execute_metric_diagnosis(
             "comparison_kind": "blocked" if is_blocked else "reconciliation_only",
             "l0_baseline_status": "not_run",
             "check_sheet": early_check_sheet,
-            "verification_context": verification_context_snap,
-            "reconciliation": reconciliation.to_dict(),
+            "verification_context": {**verification_context_snap, "definition_hash": definition.definition_hash},
+            "reconciliation": reconciliation.to_dict() if reconciliation else None,
             "attribution_tree": None,
             "factor_decomposition": {"performed": False, "status": "not_run", "closure_verified": False, "factors": []},
             "dimension_breakdowns": [],
-            "investigation": None,
+            "investigation": (
+                ledger.stopped_summary(verdict_code, inv_mode, ctx.evidence_catalog, note)
+                if ledger.enabled else None
+            ),
+            "ai_usage": diag_meter.summary(),
             "conclusions": conclusions,
             "fact_card": fact_card,
             "narrative_mode": "deterministic_fact_card",
             "narrative_guard_violations": [],
             "summary_markdown": summary_md,
-            "evidence_refs": [f"reconcile:{run_id[:12]}"],
+            "evidence_refs": evidence_refs,
             "restricted": is_restricted,
         }
         report_art = await put_json(
@@ -490,134 +567,103 @@ async def execute_metric_diagnosis(
         report_payload["report_artifact"] = report_art
         return report_payload
 
+    if should_stop_early or ledger.refusal:
+        return await seal_without_attribution()
+
     # -----------------------------------------------------------------------
     # Step 3: L0 Anomaly Gate & Harness Four-Step Attribution (L0–L3)
     # -----------------------------------------------------------------------
-    l0_baseline_status = "evaluated"
-    has_trusted_gate = bool(req.trusted_watch_gate and req.trusted_watch_gate.get("breached"))
-    effective_force_drill = bool(req.force_drill or has_trusted_gate)
-    comparison_kind = (
-        "watch_rule_triggered"
-        if has_trusted_gate
-        else ("forced_comparison" if req.force_drill else "baseline_gated")
-    )
+    try:
+        l0_baseline_status = "evaluated"
+        has_trusted_gate = bool(req.trusted_watch_gate and req.trusted_watch_gate.get("breached"))
+        effective_force_drill = bool(req.force_drill or has_trusted_gate)
+        comparison_kind = (
+            "watch_rule_triggered"
+            if has_trusted_gate
+            else ("forced_comparison" if req.force_drill else "baseline_gated")
+        )
 
-    if req.base_period and req.target_period:
-        probe_sql, _ = compile_metric_sql(
-            metric,
-            source=source,
-            entities=all_entities,
-            group_by_date=True,
+        if req.base_period and req.target_period:
+            probe_sql, _ = compile_metric_sql(
+                metric,
+                source=source,
+                entities=all_entities,
+                group_by_date=True,
+                time_grain=eff_grain,
+                filters=eff_scope or None,
+                limit=30,
+            )
+            probe_res = await ledger.run(
+                "initial_probe", run_query, source, probe_sql, limits=QueryLimits(timeout_seconds=10, max_rows=30),
+            )
+            valid_pts = [r for r in (probe_res.rows or []) if r and r[0] is not None and r[-1] is not None]
+            if len(valid_pts) < 7:
+                l0_baseline_status = "insufficient_history"
+                effective_force_drill = True
+                if not has_trusted_gate:
+                    comparison_kind = "designated_comparison"
+
+        factor_queries: dict[tuple[str, str, str], dict[str, float]] = {}
+        tree = await ledger.run(
+            "attribution", run_autonomous_attribution,
+            ctx,
+            metric_key=metric.key,
+            target_period=req.target_period,
+            base_period=req.base_period,
             time_grain=eff_grain,
+            max_object_hops=max(0, min(int(req.max_object_hops), 3, budget.max_hops if ledger.enabled else 3)),
+            on_stage=ledger.enter_stage,
+            factor_queries=factor_queries,
+            force_drill=effective_force_drill,
             filters=eff_scope or None,
-            limit=30,
+            allowed_source_ids=permitted_source_ids,
+            respect_partial_halt=(reconciliation is None or req.as_of_date is None),
+            frozen_event_policy=req.frozen_event_policy,
+            frozen_event_policy_meta=req.frozen_event_policy_meta,
+            timezone_name=req.timezone,
+            restricted=is_restricted,
         )
-        probe_res = await run_query(source, probe_sql, limits=QueryLimits(timeout_seconds=10, max_rows=30))
-        valid_pts = [r for r in (probe_res.rows or []) if r and r[0] is not None and r[-1] is not None]
-        if len(valid_pts) < 7:
-            l0_baseline_status = "insufficient_history"
-            effective_force_drill = True
-            if not has_trusted_gate:
-                comparison_kind = "designated_comparison"
 
-    tree = await run_autonomous_attribution(
-        ctx,
-        metric_key=metric.key,
-        target_period=req.target_period,
-        base_period=req.base_period,
-        time_grain=eff_grain,
-        max_object_hops=max(0, min(int(req.max_object_hops), 3)),
-        force_drill=effective_force_drill,
-        filters=eff_scope or None,
-        allowed_source_ids=permitted_source_ids,
-        respect_partial_halt=(reconciliation is None or req.as_of_date is None),
-        frozen_event_policy=req.frozen_event_policy,
-        frozen_event_policy_meta=req.frozen_event_policy_meta,
-        timezone_name=req.timezone,
-        restricted=is_restricted,
-    )
+        l0 = (tree.get("stages") or {}).get("l0_gate") or {}
+        eff_base = str(l0.get("base_period") or req.base_period or "")
+        eff_target = str(l0.get("target_period") or req.target_period or "")
+        base_val_f = float(l0["base_value"]) if l0.get("base_value") is not None else 0.0
+        target_val_f = float(l0["target_value"]) if l0.get("target_value") is not None else 0.0
 
-    l0 = (tree.get("stages") or {}).get("l0_gate") or {}
-    eff_base = str(l0.get("base_period") or req.base_period or "")
-    eff_target = str(l0.get("target_period") or req.target_period or "")
-    base_val_f = float(l0["base_value"]) if l0.get("base_value") is not None else 0.0
-    target_val_f = float(l0["target_value"]) if l0.get("target_value") is not None else 0.0
-
-    def_snap = (
-        reconciliation.definition_snapshot
-        if reconciliation is not None
-        else snapshot_metric_definition(metric, entities=all_entities, timezone_name=req.timezone)
-    )
-
-    if l0_baseline_status == "insufficient_history":
-        l0["baseline_model_status"] = "insufficient_history"
-        l0["comparison_kind"] = comparison_kind
-        if tree.get("verdict") == "normal_fluctuation":
-            tree["verdict"] = "designated_comparison"
-
-    if has_trusted_gate:
-        l0["trusted_watch_gate"] = dict(req.trusted_watch_gate or {})
-
-    # -----------------------------------------------------------------------
-    # Steps 4 & 5: Closed-Form L1 Factor Verification, L2 Drill-Down & Optional Autonomous Investigation
-    # -----------------------------------------------------------------------
-    tree_halted = tree.get("verdict") in ("normal_fluctuation", "partial_target_halted")
-    investigation_summary: dict[str, Any] | None = None
-    diag_meter = Meter()
-    inv_cfg_raw = dict(req.investigation_config or {}) if isinstance(req.investigation_config, Mapping) else {}
-    inv_budget_cfg = dict(inv_cfg_raw.get("budget") or {}) if isinstance(inv_cfg_raw.get("budget"), Mapping) else {}
-    llm_budget_zero = inv_budget_cfg.get("max_llm_calls") is not None and int(inv_budget_cfg["max_llm_calls"]) <= 0
-    inv_mode = str(
-        inv_cfg_raw.get("mode")
-        or inv_budget_cfg.get("investigation_mode")
-        or ("deterministic" if llm_budget_zero else "deterministic")
-    ).strip().lower()
-    if inv_mode not in ("deterministic", "ai_assisted", "autonomous") or llm_budget_zero:
-        inv_mode = "deterministic"
-    if tree_halted:
-        factor_decomp: dict[str, Any] = {
-            "performed": False,
-            "status": f"halted_{tree.get('verdict')}",
-            "closure_verified": False,
-            "factors": [],
-            "offset_items": [],
-            "residual": None,
-            "unauthorized_skipped": 0,
-        }
-        dimension_breakdowns: list[dict[str, Any]] = []
-    else:
-        factor_decomp = await verify_factor_decomposition(
-            session,
-            metric=metric,
-            source=source,
-            base_period=eff_base,
-            target_period=eff_target,
-            base_value=base_val_f,
-            target_value=target_val_f,
-            scope=eff_scope,
-            time_grain=eff_grain,
-            entities=all_entities,
-            permitted_source_ids=permitted_source_ids,
-            allow_proposed=req.allow_proposed,
-            tolerance_pp=req.tolerance_pp,
+        def_snap = (
+            reconciliation.definition_snapshot
+            if reconciliation is not None
+            else snapshot_metric_definition(metric, entities=all_entities, timezone_name=req.timezone)
         )
-        dimension_breakdowns = await run_dimension_drilldowns(
-            metric=metric,
-            source=source,
-            base_period=eff_base,
-            target_period=eff_target,
-            parent_base=base_val_f,
-            parent_target=target_val_f,
-            scope=eff_scope,
-            time_grain=eff_grain,
-            entities=all_entities,
-            reconcile_spec=spec_obj,
-        )
-        if inv_cfg_raw.get("enabled"):
-            from app.monitoring.investigator import InvestigationBudget, run_autonomous_investigation
 
-            budget = InvestigationBudget.from_mapping(inv_budget_cfg)
-            investigation_summary = await run_autonomous_investigation(
+        if l0_baseline_status == "insufficient_history":
+            l0["baseline_model_status"] = "insufficient_history"
+            l0["comparison_kind"] = comparison_kind
+            if tree.get("verdict") == "normal_fluctuation":
+                tree["verdict"] = "designated_comparison"
+
+        if has_trusted_gate:
+            l0["trusted_watch_gate"] = dict(req.trusted_watch_gate or {})
+
+        # -----------------------------------------------------------------------
+        # Steps 4 & 5: Closed-Form L1 Factor Verification, L2 Drill-Down & Optional Autonomous Investigation
+        # -----------------------------------------------------------------------
+        tree_halted = tree.get("verdict") in ("normal_fluctuation", "partial_target_halted")
+        investigation_summary: dict[str, Any] | None = None
+        if tree_halted:
+            factor_decomp: dict[str, Any] = {
+                "performed": False,
+                "status": f"halted_{tree.get('verdict')}",
+                "closure_verified": False,
+                "factors": [],
+                "offset_items": [],
+                "residual": None,
+                "unauthorized_skipped": 0,
+            }
+            dimension_breakdowns: list[dict[str, Any]] = []
+        else:
+            factor_decomp = await ledger.run(
+                "factor_verification", verify_factor_decomposition,
                 session,
                 metric=metric,
                 source=source,
@@ -628,24 +674,63 @@ async def execute_metric_diagnosis(
                 scope=eff_scope,
                 time_grain=eff_grain,
                 entities=all_entities,
-                reconcile_spec=spec_obj,
-                factor_decomp=factor_decomp,
-                initial_breakdowns=dimension_breakdowns,
-                tree=tree,
                 permitted_source_ids=permitted_source_ids,
-                budget=budget,
-                investigation_mode=inv_mode,
-                planner_fn=inv_cfg_raw.get("planner_fn"),
-                model_spec=inv_cfg_raw.get("model_spec"),
-                injected_model=inv_cfg_raw.get("injected_model"),
-                meter=diag_meter,
+                allow_proposed=req.allow_proposed,
+                factor_queries=factor_queries,
+                tolerance_pp=req.tolerance_pp,
             )
-            if investigation_summary.get("additional_breakdowns"):
-                seen_dims = {b["dimension_key"] for b in dimension_breakdowns}
-                for extra_bd in investigation_summary["additional_breakdowns"]:
-                    if extra_bd["dimension_key"] not in seen_dims:
-                        dimension_breakdowns.append(extra_bd)
-                        seen_dims.add(extra_bd["dimension_key"])
+            dimension_breakdowns = await ledger.run(
+                "dimension_drilldown", run_dimension_drilldowns,
+                metric=metric,
+                source=source,
+                base_period=eff_base,
+                target_period=eff_target,
+                parent_base=base_val_f,
+                parent_target=target_val_f,
+                scope=eff_scope,
+                time_grain=eff_grain,
+                entities=all_entities,
+                reconcile_spec=spec_obj,
+            )
+            if inv_cfg_raw.get("enabled"):
+                from app.monitoring.investigator import run_autonomous_investigation
+
+                investigation_summary = await run_autonomous_investigation(
+                    session,
+                    metric=metric,
+                    source=source,
+                    base_period=eff_base,
+                    target_period=eff_target,
+                    base_value=base_val_f,
+                    target_value=target_val_f,
+                    scope=eff_scope,
+                    time_grain=eff_grain,
+                    entities=all_entities,
+                    reconcile_spec=spec_obj,
+                    factor_decomp=factor_decomp,
+                    initial_breakdowns=dimension_breakdowns,
+                    tree=tree,
+                    permitted_source_ids=permitted_source_ids,
+                    ledger=ledger,
+                    investigation_mode=inv_mode,
+                    planner_fn=inv_cfg_raw.get("planner_fn"),
+                    model_spec=inv_cfg_raw.get("model_spec"),
+                    injected_model=inv_cfg_raw.get("injected_model"),
+                    meter=diag_meter,
+                )
+                if investigation_summary.get("additional_breakdowns"):
+                    seen_dims = {b["dimension_key"] for b in dimension_breakdowns}
+                    for extra_bd in investigation_summary["additional_breakdowns"]:
+                        if extra_bd["dimension_key"] not in seen_dims:
+                            dimension_breakdowns.append(extra_bd)
+                            seen_dims.add(extra_bd["dimension_key"])
+    except SourceRequestLimitExceeded:
+        return await seal_without_attribution()
+
+    if ledger.enabled and investigation_summary is None:
+        investigation_summary = ledger.stopped_summary(
+            str(tree.get("verdict") or "not_requested"), inv_mode, ctx.evidence_catalog,
+        )
 
     # -----------------------------------------------------------------------
     # Steps 6, 7 & 8: Four-Tier Conclusions, Claim Guard & Governed Report Sealing
@@ -728,9 +813,11 @@ async def execute_metric_diagnosis(
         reconciliation=reconciliation,
     )
 
-    if req.narrative_fn is not None and not llm_budget_zero:
+    can_narrate = ledger.llm_calls_used < budget.max_llm_calls and not ledger.source_limit()
+    if req.narrative_fn is not None and can_narrate:
         try:
-            cand = req.narrative_fn(
+            cand = await ledger.run(
+                "narrative", req.narrative_fn,
                 {
                     "metric_key": metric.key,
                     "metric_name": metric.name,
@@ -739,10 +826,9 @@ async def execute_metric_diagnosis(
                     "delta": target_val_f - base_val_f,
                     "conclusions": conclusions,
                     "fact_card": fact_card,
-                }
+                },
+                model_call=True,
             )
-            if inspect.isawaitable(cand):
-                cand = await cand
             cand_str = str(cand or "").strip()
             viols = validate_narrative_claims(
                 cand_str,
@@ -770,20 +856,20 @@ async def execute_metric_diagnosis(
             ]
             narrative_mode = "fact_card_fallback"
             final_narrative_md = det_fact_md
-    elif inv_mode in ("ai_assisted", "autonomous") and not llm_budget_zero:
-        max_llm = int(inv_budget_cfg.get("max_llm_calls", 3)) if inv_budget_cfg.get("max_llm_calls") is not None else 3
-        used_so_far = int((investigation_summary or {}).get("llm_calls_used") or 0)
-        if used_so_far < max_llm:
+    elif inv_mode in ("ai_assisted", "autonomous") and can_narrate:
+        try:
             chat_model, model_meta = await resolve_monitoring_llm(
                 session,
                 model_spec=inv_cfg_raw.get("model_spec"),
                 injected_model=inv_cfg_raw.get("injected_model"),
+                max_retries=0,  # A hidden provider retry would bypass the shared model budget.
             )
             ai_runtime_info.update(model_meta)
             if investigation_summary is not None:
                 investigation_summary["ai_runtime"] = dict(ai_runtime_info)
             if chat_model is not None:
-                ai_md, viols, structured_out = await generate_ai_assisted_narrative(
+                ai_md, viols, structured_out = await ledger.run(
+                    "narrative", generate_ai_assisted_narrative,
                     chat_model,
                     meter=diag_meter,
                     context={"base_period": eff_base, "target_period": eff_target, "fact_card": fact_card},
@@ -800,10 +886,9 @@ async def execute_metric_diagnosis(
                     dimension_breakdowns=dimension_breakdowns,
                     conclusions=conclusions,
                     investigation=investigation_summary,
+                    model_call=True,
                 )
                 ai_narrative_structured = structured_out
-                if investigation_summary is not None:
-                    investigation_summary["llm_calls_used"] = used_so_far + 1
                 if ai_md and not viols:
                     narrative_mode = "ai_validated_narrative"
                     final_narrative_md = ai_md
@@ -812,9 +897,19 @@ async def execute_metric_diagnosis(
                     narrative_mode = "fact_card_fallback"
                     final_narrative_md = det_fact_md
 
+        except SourceRequestLimitExceeded:
+            narrative_mode = "fact_card_fallback"
+            narrative_guard_violations = [{
+                "code": str(ledger.refusal), "message": "摘要预算已用尽，保留确定性事实卡。",
+            }]
+
     usage_summary = diag_meter.summary()
     if investigation_summary is not None:
+        investigation_summary.update(ledger.snapshot(ctx.evidence_catalog))
         investigation_summary["ai_usage"] = usage_summary
+        if ledger.refusal:
+            investigation_summary["stop_reason"] = ledger.refusal
+            fact_card["investigation_stop_reason"] = ledger.refusal
     seal_usage = {
         "input_tokens": int(usage_summary.get("input_tokens") or 0),
         "output_tokens": int(usage_summary.get("output_tokens") or 0),

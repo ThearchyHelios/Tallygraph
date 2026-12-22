@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import calendar
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 import json
@@ -1205,6 +1205,8 @@ async def run_autonomous_attribution(
     frozen_event_policy_meta: Mapping[str, Any] | None = None,
     timezone_name: str = "Asia/Shanghai",
     restricted: bool = False,
+    on_stage: Callable[[str], None] | None = None,
+    factor_queries: dict[tuple[str, str, str], dict[str, float]] | None = None,
 ) -> dict[str, Any]:
     """执行 L0→L3 确定性四步漏斗异动归因并封存 `ATn` 归因证据树。"""
     from agentlab_harness.attribution.diagnostics import (
@@ -1267,6 +1269,8 @@ async def run_autonomous_attribution(
     # =========================================================================
     # Stage L0: Anomaly Gate (Q1 + A1 baseline)
     # =========================================================================
+    if on_stage:
+        on_stage("l0_gate")
     eff_grain = (time_grain or root_metric.default_time_grain or "day").strip().lower()
     if eff_grain in ("", "none", "hour", "year"):
         eff_grain = "day"
@@ -1518,6 +1522,8 @@ async def run_autonomous_attribution(
                     continue
 
         verdict_top = "partial_target_halted" if is_partial_halt else "normal_fluctuation"
+        if on_stage:
+            on_stage("seal")
         tree = await _seal_attribution_tree(
             ctx,
             root_metric=root_metric,
@@ -1551,6 +1557,8 @@ async def run_autonomous_attribution(
     # =========================================================================
     # Stage L1: Metric Factor DAG Decomposition (Q_fac + A_fac)
     # =========================================================================
+    if on_stage:
+        on_stage("l1_factors")
     focal_metric = root_metric
     focal_ds = root_ds
     focal_direction = direction
@@ -1718,6 +1726,17 @@ async def run_autonomous_attribution(
                 for r in qm_snap.get("rows") or []:
                     if r and r[0] is not None and r[-1] is not None:
                         factor_rows_by_period.setdefault(str(r[0]), {})[m_item.key] = float(r[-1])
+                # Allow the caller's independent closure calculation to reuse
+                # these exact child observations, never a different scope.
+                if (
+                    factor_queries is not None and m_item is not focal_metric
+                    and not qm_snap.get("truncated") and not qm_snap.get("masked_columns")
+                    and qm_snap.get("sql") == m_sql and qm_snap.get("source") == m_ds.name
+                ):
+                    factor_queries[(m_ds.id, m_item.key, m_sql)] = {
+                        str(r[0]).strip(): float(r[-1]) for r in (qm_snap.get("rows") or [])
+                        if r and r[0] is not None and r[-1] is not None
+                    }
 
         b_map = factor_rows_by_period.get(eff_base, {})
         t_map = factor_rows_by_period.get(eff_target, {})
@@ -1823,6 +1842,8 @@ async def run_autonomous_attribution(
     # =========================================================================
     # Stage L2: Multi-Dimensional Entity Localization (Q_dim + A_dim)
     # =========================================================================
+    if on_stage:
+        on_stage("l2_entities")
     entity_key, entity_col, metric_dims = _match_entity_for_metric(
         focal_metric,
         focal_ds,
@@ -2373,6 +2394,8 @@ async def run_autonomous_attribution(
     # =========================================================================
     # Stage L3: 1–2 Hop Object Traversal, Upstream Cochange & Event Enrichment
     # =========================================================================
+    if on_stage:
+        on_stage("l3_topology_events")
     hops_traversed: list[dict[str, Any]] = []
     cochange_drivers: list[dict[str, Any]] = []
     enriched_events: list[dict[str, Any]] = []
@@ -3933,6 +3956,8 @@ async def run_autonomous_attribution(
         if (enriched_events or any(d.get("cochanged") for d in cochange_drivers))
         else ("localized_with_incomplete_events" if event_completeness_issues else "localized_without_events")
     )
+    if on_stage:
+        on_stage("seal")
     return await _seal_attribution_tree(
         ctx,
         root_metric=root_metric,

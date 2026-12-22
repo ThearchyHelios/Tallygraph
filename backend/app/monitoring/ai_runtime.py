@@ -123,6 +123,7 @@ async def resolve_monitoring_llm(
     *,
     model_spec: Mapping[str, Any] | None = None,
     injected_model: Any = None,
+    max_retries: int = 1,
 ) -> tuple[Any | None, dict[str, Any]]:
     """Resolve an AgentLab chat model without inventing a parallel framework.
 
@@ -152,7 +153,7 @@ async def resolve_monitoring_llm(
         max_tokens=int(spec_raw.get("max_tokens") or 1200),
         thinking="off",
         timeout=int(spec_raw.get("timeout") or 25),
-        max_retries=1,
+        max_retries=max_retries,
     )
     try:
         provider = await resolve_provider(session, spec.provider, spec.model)

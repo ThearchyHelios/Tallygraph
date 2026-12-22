@@ -179,6 +179,7 @@ async def verify_factor_decomposition(
     permitted_source_ids: set[str] | None,
     allow_proposed: bool = False,
     tolerance_pp: Decimal = DEFAULT_TOLERANCE_PP,
+    factor_queries: Mapping[tuple[str, str, str], Mapping[str, float]] | None = None,
 ) -> dict[str, Any]:
     """Verify mathematical closure and compute exact factor contributions (LMDI / additive)."""
     links = confirmed_metric_links(metric, kind="factor", include_proposed=allow_proposed)
@@ -195,6 +196,7 @@ async def verify_factor_decomposition(
             "note": f"指标「{metric.key}」尚未登记已确认的构成因子关系，不根据名称猜测乘积公式。",
         }
 
+    from app.data.rls import has_rls_policies
     from app.monitoring.subjects import resolve_canonical_object_scope
 
     canon_scope, ambig_parents = await resolve_canonical_object_scope(
@@ -288,12 +290,16 @@ async def verify_factor_decomposition(
             filters=cm_scope or None,
             limit=60,
         )
-        res = await run_query(cm_ds, sql, limits=QueryLimits(timeout_seconds=15, max_rows=60))
-        by_p = {
-            str(r[0]).strip(): float(r[-1])
-            for r in (res.rows or [])
-            if r and r[0] is not None and r[-1] is not None
-        }
+        # Recheck authorization and recompile the complete scoped request
+        # before reusing L1 observations from this diagnosis only.
+        by_p = (factor_queries or {}).get((cm_ds.id, cm.key, sql))
+        if by_p is None or has_rls_policies(cm_ds):
+            res = await run_query(cm_ds, sql, limits=QueryLimits(timeout_seconds=15, max_rows=60))
+            by_p = {
+                str(r[0]).strip(): float(r[-1])
+                for r in (res.rows or [])
+                if r and r[0] is not None and r[-1] is not None
+            }
         if base_period not in by_p or target_period not in by_p:
             return {
                 "performed": False,

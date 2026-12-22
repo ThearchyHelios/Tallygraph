@@ -24,6 +24,7 @@ from sqlalchemy import event, text
 from app.core.crypto import decrypt
 from app.data import guard
 from app.data.guard import QueryLimits, SqlRejected, check, is_write
+from app.data.request_budget import reserve_source_request
 
 logger = logging.getLogger(__name__)
 
@@ -1758,6 +1759,7 @@ async def run_query(
         # 挂旧版本靠 URI 写法的 mode=ro：只有以 URI 只读打开的 SQLite 连接认它（_sqlite_url）
         raise ValueError("只有只读的 SQLite 数据源能挂其他库")
 
+    reserve_source_request()
     engine = await engines.get(source)
     started = time.perf_counter()
 

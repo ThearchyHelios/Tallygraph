@@ -23,6 +23,7 @@ from sqlalchemy.engine.reflection import ObjectKind
 
 from app.core.errors import describe_exception, first_line
 from app.data.engine import engines
+from app.data.request_budget import SourceRequestLimitExceeded, reflection_connection
 
 # 一次探查最多带回多少张表。生产库动辄上千张，全拉回来既慢又没人看得完。
 _MAX_TABLES = 200
@@ -88,9 +89,11 @@ async def schema_stats(source: Any) -> list[tuple[str, int]]:
     sql = _SCHEMA_STATS_SQL.get(kind, _SCHEMA_STATS_SQL["_standard"])
     engine = await engines.get(source)
     try:
-        async with engine.connect() as conn:
+        async with reflection_connection(engine) as conn:
             rows = (await conn.execute(_text(sql))).fetchall()
         return [(str(r[0]), int(r[1])) for r in rows if r[0]]
+    except SourceRequestLimitExceeded:
+        raise
     except Exception:  # noqa: BLE001 - 方言不认就算了，降级到纯名字列表
         return []
 
@@ -119,7 +122,7 @@ async def list_schemas(source: Any) -> list[str]:
         # 有统计就只留真有对象的，并按对象数降序——业务库自然浮到前面
         return [s for s, n in stats if n > 0 and s.lower() not in _SYSTEM_SCHEMAS]
 
-    async with engine.connect() as conn:
+    async with reflection_connection(engine) as conn:
         names = await conn.run_sync(_names)
     return [n for n in names if n.lower() not in _SYSTEM_SCHEMAS]
 
@@ -491,8 +494,10 @@ async def introspect(source: Any, *, schema: str | None = None) -> dict[str, Any
         return payload
 
     try:
-        async with engine.connect() as conn:
+        async with reflection_connection(engine) as conn:
             payload = await conn.run_sync(_collect_multi if multi_mode else _collect_single)
+    except SourceRequestLimitExceeded:
+        raise
     except Exception as exc:  # noqa: BLE001
         # schema 名填错是高频事故（大小写、拼写、或者根本不知道该填什么），
         # 直接把驱动异常抛出去等于让人自己去猜。先看看连接本身好不好：

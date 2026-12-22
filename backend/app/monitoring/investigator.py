@@ -14,42 +14,18 @@ Operates strictly inside already-authorized scopes and datasources:
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
-import inspect
-import time
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.data.request_budget import SourceRequestLimitExceeded
 from app.db.models import DataSource
 from app.db.models_metrics import SemanticMetric
 from app.monitoring.ai_runtime import build_llm_planner_fn, resolve_monitoring_llm
 from app.monitoring.drilldown import run_dimension_drilldowns
-from app.monitoring.evaluator import opt_float, opt_int
+from app.monitoring.budget import DiagnosisLedger, InvestigationBudget
 from app.monitoring.quality import ReconciliationSpec
 from app.providers.usage import Meter
-
-
-@dataclass(frozen=True)
-class InvestigationBudget:
-    max_queries: int = 12
-    max_depth: int = 2
-    max_hops: int = 1
-    max_seconds: float = 60.0
-    max_llm_calls: int = 3
-    sufficiency_share: float = 0.80
-
-    @classmethod
-    def from_mapping(cls, raw: Mapping[str, Any] | None) -> "InvestigationBudget":
-        d = dict(raw or {})
-        return cls(
-            max_queries=max(1, opt_int(d, "max_queries", 12)),
-            max_depth=max(0, opt_int(d, "max_depth", 2)),
-            max_hops=max(0, opt_int(d, "max_hops", 1)),
-            max_seconds=max(1.0, opt_float(d, "max_seconds", 60.0)),
-            max_llm_calls=max(0, opt_int(d, "max_llm_calls", 3)),
-            sufficiency_share=max(0.1, min(1.0, opt_float(d, "sufficiency_share", 0.80))),
-        )
 
 
 def _deterministic_next_step(
@@ -147,6 +123,7 @@ async def run_autonomous_investigation(
     tree: Mapping[str, Any],
     permitted_source_ids: set[str] | None,
     budget: InvestigationBudget | None = None,
+    ledger: DiagnosisLedger | None = None,
     investigation_mode: str = "deterministic",
     planner_fn: Callable[[dict[str, Any]], Awaitable[Mapping[str, Any]] | Mapping[str, Any]] | None = None,
     model_spec: Mapping[str, Any] | None = None,
@@ -154,7 +131,8 @@ async def run_autonomous_investigation(
     meter: Meter | None = None,
 ) -> dict[str, Any]:
     """Execute bounded hypothesis-driven investigation over authorized dimensions & counter-examples."""
-    bud = budget or InvestigationBudget()
+    ledger = ledger or DiagnosisLedger(budget or InvestigationBudget())
+    bud = ledger.budget
     eff_mode = str(investigation_mode or "deterministic").strip().lower()
     if eff_mode not in ("deterministic", "ai_assisted", "autonomous"):
         eff_mode = "deterministic"
@@ -162,7 +140,6 @@ async def run_autonomous_investigation(
         eff_mode = "deterministic"
 
     eff_meter = meter if meter is not None else Meter()
-    started = time.monotonic()
     parent_delta = target_value - base_value
 
     all_dims = [dict(d) for d in (metric.dimensions or []) if isinstance(d, Mapping) and d.get("key")]
@@ -185,11 +162,12 @@ async def run_autonomous_investigation(
     }
     if active_planner is not None:
         ai_runtime["provider_kind"] = "custom_callback"
-    elif eff_mode == "autonomous" and bud.max_llm_calls > 0:
+    elif eff_mode == "autonomous" and bud.max_depth and not ledger.source_limit():
         chat_model, meta = await resolve_monitoring_llm(
             session,
             model_spec=model_spec,
             injected_model=injected_model,
+            max_retries=0,
         )
         ai_runtime.update(meta)
         if chat_model is not None:
@@ -204,10 +182,6 @@ async def run_autonomous_investigation(
         if dk:
             executed_queries.add(("dimension", dk))
 
-    # Initial queries consumed by L0–L3 + initial breakdowns
-    initial_q_refs = [r for r in (tree.get("evidence_refs") or []) if str(r).startswith("Q")]
-    queries_used = len(initial_q_refs) + len(all_breakdowns)
-    llm_calls_used = 0
     depth_used = 0
     duplicate_queries_prevented = 0
     unauthorized_proposals_blocked = 0
@@ -254,12 +228,8 @@ async def run_autonomous_investigation(
     inspected_tools: set[str] = set()
 
     for step_idx in range(1, max_loop_iters + 1):
-        elapsed = time.monotonic() - started
-        if elapsed >= bud.max_seconds:
-            stop_reason = "budget_timeout"
-            break
-        if queries_used >= bud.max_queries:
-            stop_reason = "budget_queries_exhausted"
+        if reason := ledger.source_limit():
+            stop_reason = reason
             break
         if depth_used >= bud.max_depth:
             stop_reason = "budget_depth_reached"
@@ -283,12 +253,11 @@ async def run_autonomous_investigation(
 
         proposal: dict[str, Any]
         if active_planner is not None:
-            if llm_calls_used >= bud.max_llm_calls:
+            if ledger.llm_calls_used >= bud.max_llm_calls:
                 stop_reason = "budget_llm_exhausted"
                 break
-            llm_calls_used += 1
             try:
-                raw_prop = active_planner({
+                raw_prop = await ledger.run("planner", active_planner, {
                     "step": step_idx,
                     "metric_key": metric.key,
                     "metric_name": metric.name,
@@ -299,16 +268,17 @@ async def run_autonomous_investigation(
                     "allowed_actions": allowed_actions,
                     "remaining_dimensions": [d["key"] for d in remaining_dims],
                     "executed_dimensions": [k for _, k in sorted(executed_queries)],
-                    "queries_remaining": max(0, bud.max_queries - queries_used),
+                    "queries_remaining": ledger.remaining_queries,
                     "depth_remaining": max(0, bud.max_depth - depth_used),
-                    "llm_calls_remaining": max(0, bud.max_llm_calls - llm_calls_used),
+                    "llm_calls_remaining": max(0, bud.max_llm_calls - ledger.llm_calls_used - 1),
                     "enriched_events_count": len(enriched_events),
                     "counter_examples_count": len(counter_examples),
-                })
-                if inspect.isawaitable(raw_prop):
-                    raw_prop = await raw_prop
+                }, model_call=True)
                 proposal = dict(raw_prop or {})
                 planner_mode = "ai_autonomous_planned" if eff_mode == "autonomous" else "ai_planned"
+            except SourceRequestLimitExceeded as exc:
+                stop_reason = str(exc)
+                break
             except Exception as exc:  # noqa: BLE001 - LLM offline/invalid -> deterministic fallback
                 planner_mode = "planner_offline_deterministic_fallback"
                 proposal = _deterministic_next_step(
@@ -352,8 +322,8 @@ async def run_autonomous_investigation(
                 "stop_condition": proposal.get("stop_condition") or stop_reason,
                 "hypothesis_status": "sufficient",
                 "stop_reason": stop_reason,
-                "queries_used": queries_used,
-                "llm_calls_used": llm_calls_used,
+                "queries_used": ledger.queries_used,
+                "llm_calls_used": ledger.llm_calls_used,
             })
             break
 
@@ -394,8 +364,8 @@ async def run_autonomous_investigation(
                 "evidence_refs_returned": ev_refs,
                 "hypothesis_status": "supported" if enriched_events else "inconclusive",
                 "result_status": f"{len(enriched_events)}_enriched_events",
-                "queries_used": queries_used,
-                "llm_calls_used": llm_calls_used,
+                "queries_used": ledger.queries_used,
+                "llm_calls_used": ledger.llm_calls_used,
             })
             continue
 
@@ -429,8 +399,8 @@ async def run_autonomous_investigation(
                 "evidence_refs_returned": [c.get("event_type") or c.get("metric_key") for c in counter_examples if c.get("event_type") or c.get("metric_key")],
                 "hypothesis_status": "refuted_background" if counter_examples else "inconclusive",
                 "result_status": f"{len(counter_examples)}_counter_examples",
-                "queries_used": queries_used,
-                "llm_calls_used": llm_calls_used,
+                "queries_used": ledger.queries_used,
+                "llm_calls_used": ledger.llm_calls_used,
             })
             continue
 
@@ -475,23 +445,37 @@ async def run_autonomous_investigation(
 
         # Execute deterministic drill-down within remaining query budget
         executed_queries.add(q_sig)
-        queries_used += 1
         depth_used += 1
 
-        new_bds = await run_dimension_drilldowns(
-            metric=metric,
-            source=source,
-            base_period=base_period,
-            target_period=target_period,
-            parent_base=base_value,
-            parent_target=target_value,
-            scope=scope,
-            time_grain=time_grain,
-            entities=entities,
-            reconcile_spec=reconcile_spec,
-            max_dims=1,
-            only_dimensions=[cand_dim],
-        )
+        try:
+            new_bds = await ledger.run(
+                "investigation", run_dimension_drilldowns,
+                metric=metric,
+                source=source,
+                base_period=base_period,
+                target_period=target_period,
+                parent_base=base_value,
+                parent_target=target_value,
+                scope=scope,
+                time_grain=time_grain,
+                entities=entities,
+                reconcile_spec=reconcile_spec,
+                max_dims=1,
+                only_dimensions=[cand_dim],
+            )
+        except SourceRequestLimitExceeded as exc:
+            stop_reason = str(exc)
+            steps_trace.append({
+                "step": step_idx,
+                "status": "budget_limited",
+                "selected_tool": "drill_dimension",
+                "dimension": cand_dim,
+                "hypothesis_status": "inconclusive",
+                "stop_reason": stop_reason,
+                "queries_used": ledger.queries_used,
+                "llm_calls_used": ledger.llm_calls_used,
+            })
+            break
         hyp_status = "inconclusive"
         if new_bds:
             all_breakdowns.extend(new_bds)
@@ -521,8 +505,8 @@ async def run_autonomous_investigation(
             "evidence_refs_returned": [f"dimension:{cand_dim}"],
             "hypothesis_status": hyp_status,
             "result_status": new_bds[0].get("status") if new_bds else "empty",
-            "queries_used": queries_used,
-            "llm_calls_used": llm_calls_used,
+            "queries_used": ledger.queries_used,
+            "llm_calls_used": ledger.llm_calls_used,
         })
 
     final_explained, unexplained_residual = _compute_explained_share(
@@ -538,7 +522,7 @@ async def run_autonomous_investigation(
         )
     if unexplained_residual is not None and abs(unexplained_residual) > 0.05:
         unexplained_notes.append(f"构成因子拆解存在 {unexplained_residual:+.4f} 未解释残差，需核查口径或遗漏因子。")
-    if stop_reason in ("budget_queries_exhausted", "budget_timeout", "budget_llm_exhausted"):
+    if stop_reason in ("budget_queries_exhausted", "budget_source_requests_exhausted", "budget_timeout", "budget_llm_exhausted"):
         unexplained_notes.append(f"自主调查因预算上限停止（{stop_reason}），可能仍有未展开的维度或关联事件。")
 
     return {
@@ -551,19 +535,10 @@ async def run_autonomous_investigation(
         "explained_share": round(final_explained, 4),
         "unexplained_residual": unexplained_residual,
         "unexplained_notes": unexplained_notes,
-        "queries_used": queries_used,
+        **ledger.snapshot({}),
         "depth_used": depth_used,
-        "llm_calls_used": llm_calls_used,
-        "elapsed_seconds": round(time.monotonic() - started, 3),
         "duplicate_queries_prevented": duplicate_queries_prevented,
         "unauthorized_proposals_blocked": unauthorized_proposals_blocked,
-        "budget": {
-            "max_queries": bud.max_queries,
-            "max_depth": bud.max_depth,
-            "max_hops": bud.max_hops,
-            "max_seconds": bud.max_seconds,
-            "max_llm_calls": bud.max_llm_calls,
-        },
         "supporting_evidence": supporting_evidence,
         "counter_examples": counter_examples,
         "steps": steps_trace,
