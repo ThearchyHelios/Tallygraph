@@ -114,6 +114,18 @@ const DEFAULT_FORM: WatchFormState = {
   max_llm_calls: 3,
 }
 
+function readThresholds(rule: Record<string, unknown>, baseline: Record<string, unknown>) {
+  if (baseline.kind === 'fixed_threshold') {
+    return { threshold: Number(rule.threshold ?? 3), recover_threshold: Number(rule.recover_value ?? 1) }
+  }
+  const unit = String(rule.change_unit ?? 'pp')
+  const primary = rule.direction === 'up' ? 'rise' : 'drop'
+  return {
+    threshold: Number(rule[`${primary}_${unit}`] ?? rule.threshold_delta ?? 3),
+    recover_threshold: Number(rule[`recover_${unit}`] ?? rule.recover_abs ?? 1),
+  }
+}
+
 function buildDraftConfigFromForm(f: WatchFormState): Record<string, unknown> {
   const scope: Record<string, unknown> = { ...(f.scope || {}) }
   const rule: Record<string, unknown> = {
@@ -121,6 +133,7 @@ function buildDraftConfigFromForm(f: WatchFormState): Record<string, unknown> {
     change_unit: f.change_unit,
     consecutive: f.consecutive,
     recover_periods: f.recover_periods,
+    event_window_lag_periods: null,
   }
   if (f.event_window_lag_periods.trim() !== '') {
     const parsedLag = Number(f.event_window_lag_periods.trim())
@@ -317,9 +330,8 @@ export function MonitoringWatchesPage() {
             baseline_kind: String(base.kind ?? 'same_weekday_prev_week'),
             direction: (String(rule.direction ?? 'down') as 'down' | 'up' | 'both'),
             change_unit: (String(rule.change_unit ?? 'pp') as 'pp' | 'pct' | 'abs'),
-            threshold: Number(rule.drop_pp ?? rule.drop_pct ?? rule.rise_pp ?? rule.threshold ?? rule.threshold_delta ?? 3.0),
+            ...readThresholds(rule, base),
             consecutive: Number(rule.consecutive ?? 2),
-            recover_threshold: Number(rule.recover_pp ?? rule.recover_pct ?? rule.recover_abs ?? rule.recover_value ?? 1.0),
             recover_periods: Number(rule.recover_periods ?? 2),
             event_window_lag_periods: rule.event_window_lag_periods != null ? String(rule.event_window_lag_periods) : '',
             require_verified_trust: Boolean(dc.require_verified_trust),
@@ -384,7 +396,7 @@ export function MonitoringWatchesPage() {
   }
 
   const openEditModal = (w: MonitoringWatch) => {
-    const cfg = (w.latest_version_detail ?? w.draft_config ?? {}) as Record<string, unknown>
+    const cfg = (w.draft_config && Object.keys(w.draft_config).length ? w.draft_config : w.latest_version_detail ?? {}) as Record<string, unknown>
     const rule = (cfg.rule ?? {}) as Record<string, unknown>
     const base = (cfg.baseline ?? {}) as Record<string, unknown>
     const bud = (cfg.budget ?? {}) as Record<string, unknown>
@@ -415,9 +427,8 @@ export function MonitoringWatchesPage() {
       baseline_kind: String(base.kind ?? 'same_weekday_prev_week'),
       direction: (String(rule.direction ?? 'down') as 'down' | 'up' | 'both'),
       change_unit: (String(rule.change_unit ?? 'pp') as 'pp' | 'pct' | 'abs'),
-      threshold: Number(rule.drop_pp ?? rule.drop_pct ?? rule.rise_pp ?? rule.threshold ?? rule.threshold_delta ?? 3.0),
+      ...readThresholds(rule, base),
       consecutive: Number(rule.consecutive ?? 2),
-      recover_threshold: Number(rule.recover_pp ?? rule.recover_pct ?? rule.recover_value ?? 1.0),
       recover_periods: Number(rule.recover_periods ?? 2),
       event_window_lag_periods: rule.event_window_lag_periods != null ? String(rule.event_window_lag_periods) : '',
       require_verified_trust: Boolean(cfg.require_verified_trust),
@@ -467,9 +478,8 @@ export function MonitoringWatchesPage() {
         baseline_kind: String(base.kind ?? 'same_weekday_prev_week'),
         direction: (String(rule.direction ?? 'down') as 'down' | 'up' | 'both'),
         change_unit: (String(rule.change_unit ?? 'pp') as 'pp' | 'pct' | 'abs'),
-        threshold: Number(rule.drop_pp ?? rule.drop_pct ?? rule.rise_pp ?? rule.threshold ?? rule.threshold_delta ?? 3.0),
+        ...readThresholds(rule, base),
         consecutive: Number(rule.consecutive ?? 2),
-        recover_threshold: Number(rule.recover_pp ?? rule.recover_pct ?? rule.recover_value ?? 1.0),
         recover_periods: Number(rule.recover_periods ?? 2),
         event_window_lag_periods: rule.event_window_lag_periods != null ? String(rule.event_window_lag_periods) : '',
         require_verified_trust: Boolean(dc.require_verified_trust),
@@ -1384,7 +1394,9 @@ export function MonitoringWatchesPage() {
                   <option value="">沿用已发布事件绑定默认规则</option>
                   <option value="0">0 期（仅查异常当期）</option>
                   <option value="1">1 期（异常当期及前 1 期）</option>
-                  <option value="2">2 期（异常当期及前 2 期）</option>
+                  {Array.from({ length: 13 }, (_, i) => i + 2).map(n => (
+                    <option key={n} value={n}>{n} 期（异常当期及前 {n} 期）</option>
+                  ))}
                 </select>
               </div>
               <div className="sm:col-span-2 grid grid-cols-2 gap-2 sm:grid-cols-3">

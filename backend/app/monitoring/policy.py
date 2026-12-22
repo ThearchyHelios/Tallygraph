@@ -176,7 +176,8 @@ def validate_policy_config(
         })
 
     change_unit = _resolve_change_unit(r_cfg, unit)
-    if change_unit not in SUPPORTED_CHANGE_UNITS:
+    explicit_unit = str(r_cfg.get("change_unit") or "").strip().lower()
+    if explicit_unit and explicit_unit not in SUPPORTED_CHANGE_UNITS:
         issues.append({
             "code": "invalid_change_unit",
             "field": "rule.change_unit",
@@ -201,6 +202,14 @@ def validate_policy_config(
             "blocking": True,
             "message": "恢复期数 rule.recover_periods 必须在 1 到 30 之间",
         })
+
+    keys = ["threshold_delta"]
+    if change_unit in ("pp", "pct"):
+        if direction in ("down", "both"):
+            keys.append(f"drop_{change_unit}")
+        if direction in ("up", "both"):
+            keys.append(f"rise_{change_unit}")
+    has_delta_th = any(r_cfg.get(k) is not None for k in keys)
 
     if b_kind == "fixed_threshold":
         op = str(r_cfg.get("op") or ("lt" if direction == "down" else "gt")).strip().lower()
@@ -228,7 +237,6 @@ def validate_policy_config(
             })
     elif b_kind in ("rolling_baseline", "rolling_median_mad"):
         z_th = r_cfg.get("z_threshold")
-        has_delta_th = any(r_cfg.get(k) is not None for k in ("drop_pp", "rise_pp", "drop_pct", "rise_pct", "threshold_delta"))
         if z_th is None and not has_delta_th:
             issues.append({
                 "code": "missing_rolling_threshold",
@@ -237,16 +245,12 @@ def validate_policy_config(
                 "message": "滚动基准规则必须提供 z_threshold 或变化幅度阈值（drop_pp / drop_pct / threshold_delta）",
             })
     else:
-        has_th = any(
-            r_cfg.get(k) is not None
-            for k in ("drop_pp", "rise_pp", "drop_pct", "rise_pct", "threshold_delta", "z_threshold")
-        )
-        if not has_th:
+        if not has_delta_th and r_cfg.get("z_threshold") is None:
             issues.append({
                 "code": "missing_change_threshold",
-                "field": "rule.drop_pp",
+                "field": f"rule.{keys[-1]}",
                 "blocking": True,
-                "message": "对比类监控规则必须明确指定变化阈值（如 drop_pp、drop_pct、rise_pp、rise_pct 或 threshold_delta）",
+                "message": "请指定与比较单位和方向匹配的变化阈值（" + "、".join(keys) + "）",
             })
 
     issues.extend(validate_budget_limits(bud, seconds_minimum=5))
@@ -617,24 +621,16 @@ def evaluate_observation_point(
         metric_change = pct_exp if change_unit == "pct" else delta_exp
         change_label = "%" if change_unit == "pct" else (" 个百分点" if change_unit == "pp" else f" {unit}")
 
-        drop_th = (
-            float(r_cfg["drop_pct"])
-            if change_unit == "pct" and r_cfg.get("drop_pct") is not None
-            else (
-                float(r_cfg["drop_pp"])
-                if r_cfg.get("drop_pp") is not None
-                else (float(r_cfg["threshold_delta"]) if r_cfg.get("threshold_delta") is not None else None)
-            )
-        )
-        rise_th = (
-            float(r_cfg["rise_pct"])
-            if change_unit == "pct" and r_cfg.get("rise_pct") is not None
-            else (
-                float(r_cfg["rise_pp"])
-                if r_cfg.get("rise_pp") is not None
-                else (float(r_cfg["threshold_delta"]) if r_cfg.get("threshold_delta") is not None else None)
-            )
-        )
+        # Previously frozen versions may contain fields for more than one unit.
+        # Match the explicit unit first so stale percentage points never win.
+        def threshold(direction_key: str, fallback: str) -> float | None:
+            key = f"{direction_key}_{change_unit}"
+            if change_unit == "abs" or r_cfg.get(key) is None:
+                key = fallback
+            return float(r_cfg[key]) if r_cfg.get(key) is not None else None
+
+        drop_th = threshold("drop", "threshold_delta")
+        rise_th = threshold("rise", "threshold_delta")
         z_th = float(r_cfg["z_threshold"]) if r_cfg.get("z_threshold") is not None else None
 
         breach_by_delta = False
@@ -672,15 +668,7 @@ def evaluate_observation_point(
             raw_breached = breach_by_delta or breach_by_z
 
         # Recovery threshold (default: within recover_pp / recover_pct of baseline, or not breached)
-        rec_th = (
-            float(r_cfg["recover_pct"])
-            if change_unit == "pct" and r_cfg.get("recover_pct") is not None
-            else (
-                float(r_cfg["recover_pp"])
-                if r_cfg.get("recover_pp") is not None
-                else (float(r_cfg["recover_abs"]) if r_cfg.get("recover_abs") is not None else None)
-            )
-        )
+        rec_th = threshold("recover", "recover_abs")
         if not raw_breached:
             if rec_th is not None and metric_change is not None:
                 if direction == "down":

@@ -118,3 +118,70 @@ def test_switching_metrics_drops_old_calendar_sql_and_scope():
         {"metric_key": "next", "rule": {"consecutive": 3}},
     )
     assert result == {"metric_key": "next", "rule": {"consecutive": 3}, "budget": {"max_queries": 1}}
+
+
+def test_changing_unit_and_clearing_event_override_replaces_editable_rules_only():
+    from app.monitoring.watch_context import merge_watch_config
+
+    saved = {"rule": {"drop_pp": 3, "rise_pp": 3, "recover_pp": 1, "change_unit": "pp",
+                      "event_window_lag_periods": 4, "business_day_cutoff_hour": 8, "skip_weekends": True}}
+    partial = merge_watch_config(saved, {"rule": {"consecutive": 3}})
+    assert partial["rule"]["event_window_lag_periods"] == 4 and partial["rule"]["drop_pp"] == 3
+    edit = {"change_unit": "abs", "direction": "down", "threshold_delta": 8, "recover_abs": 2,
+            "consecutive": 1, "recover_periods": 1}
+    updated = merge_watch_config(saved, {"rule": edit})
+    assert updated["rule"] == {**edit, "business_day_cutoff_hour": 8, "skip_weekends": True}
+    zero = merge_watch_config(updated, {"rule": {"event_window_lag_periods": 0}})
+    assert zero["rule"]["event_window_lag_periods"] == 0
+    assert "event_window_lag_periods" not in merge_watch_config(
+        zero, {"rule": {"event_window_lag_periods": None}})["rule"]
+
+
+def test_existing_mixed_version_uses_thresholds_of_explicit_unit():
+    from app.monitoring.policy import SeriesPoint, evaluate_observation_point
+
+    def check(value, **extra):
+        return evaluate_observation_point(
+            target_period="2026-11-30", target_value=value, history=[SeriesPoint("2026-11-23", 80)],
+            baseline_config={"kind": "same_weekday_prev_week"},
+            rule_config={"drop_pp": 3, "recover_pp": 1, "change_unit": "abs", "direction": "down",
+                         "threshold_delta": 8, "recover_abs": 2, "consecutive": 1, "recover_periods": 1},
+            **extra,
+        )
+    assert check(75).gate_status == "normal"
+    assert check(72).triggered
+    assert check(78, has_active_incident=True).recovered
+
+
+@pytest.mark.asyncio
+async def test_saved_rule_changes_survive_edit_preview_and_freeze(watch_source):
+    _, client, _, key = watch_source
+    rid = await _run(client, key)
+    cfg = (await client.get(f"checks/{rid}/watch-draft")).json()["draft_config"]
+    cfg["rule"].update(change_unit="pp", drop_pp=3, recover_pp=1, event_window_lag_periods=5)
+    draft = (await client.post("watches", json={
+        "metric_key": key, "name": "修改阈值", "draft_config": cfg, "from_check_run_id": rid,
+    })).json()
+    wid = draft["id"]
+    changes = {"rule": {"change_unit": "pct", "direction": "up", "rise_pct": 12, "recover_pct": 2,
+                        "consecutive": 1, "recover_periods": 1, "event_window_lag_periods": None}}
+    preview = await client.post(f"watches/{wid}/validate", json={"config": changes})
+    assert preview.json()["valid"], preview.text
+    updated = await client.patch(f"watches/{wid}", json={"expected_revision": draft["revision"], "draft_config": changes})
+    assert updated.is_success, updated.text
+    frozen = await client.post(f"watches/{wid}/versions", json={"expected_revision": updated.json()["revision"]})
+    assert frozen.status_code == 201, frozen.text
+    for rule in (updated.json()["draft_config"]["rule"], frozen.json()["rule"]):
+        assert rule["rise_pct"] == 12 and rule["recover_pct"] == 2
+        assert not {"drop_pp", "recover_pp", "event_window_lag_periods"}.intersection(rule)
+    assert frozen.json()["calendar_tags"] == {"2026-12-04": "holiday"}
+
+
+@pytest.mark.parametrize("rule", [{"change_unit": "abs", "drop_pp": 3},
+                                     {"change_unit": "pct", "direction": "up", "drop_pct": 3},
+                                     {"change_unit": "bogus", "threshold_delta": 3}])
+def test_mismatched_threshold_cannot_freeze_as_ineffective_rule(rule):
+    from app.monitoring.policy import validate_policy_config
+
+    issues = validate_policy_config(baseline_config={"kind": "same_weekday_prev_week"}, rule_config=rule)
+    assert any(i["blocking"] for i in issues)

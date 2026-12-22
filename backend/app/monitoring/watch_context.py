@@ -67,6 +67,30 @@ async def published_watch_context(session: AsyncSession, metric: SemanticMetric)
     return result
 
 
+_THRESHOLD_FIELDS = {
+    "op", "threshold", "lower", "upper", "recover_value",
+    "drop_pct", "rise_pct", "recover_pct", "drop_pp", "rise_pp", "recover_pp",
+    "threshold_delta", "recover_abs",
+}
+
+
+def _merge_rule(defaults: Mapping[str, Any], edits: Mapping[str, Any]) -> dict[str, Any]:
+    # A form replaces the comparison as a unit. Partial API updates to unrelated
+    # settings must not reset thresholds, event bindings or the calendar.
+    whole_form = {"direction", "change_unit", "consecutive", "recover_periods"} <= edits.keys()
+    changed_unit = "change_unit" in edits and edits["change_unit"] != defaults.get("change_unit")
+    result = dict(defaults)
+    if whole_form or changed_unit or ("op" in edits and edits.get("op") != defaults.get("op")):
+        for key in _THRESHOLD_FIELDS:
+            result.pop(key, None)
+    if whole_form:
+        result.pop("event_window_lag_periods", None)
+    result.update(edits)
+    if result.get("event_window_lag_periods") in (None, ""):
+        result.pop("event_window_lag_periods", None)
+    return result
+
+
 def merge_watch_config(defaults: Mapping[str, Any], edits: Mapping[str, Any]) -> dict[str, Any]:
     """The form edits thresholds independently from date policy. Keep both."""
     if (defaults.get("metric_key") and edits.get("metric_key")
@@ -74,8 +98,8 @@ def merge_watch_config(defaults: Mapping[str, Any], edits: Mapping[str, Any]) ->
         # A different metric starts its own source, scope and calendar policy.
         defaults = {k: v for k, v in defaults.items() if k in {"schedule", "budget", "notifications"}}
     merged = {**defaults, **edits}
-    if defaults.get("rule"):
-        merged["rule"] = {**defaults["rule"], **(edits.get("rule") or {})}
+    if defaults.get("rule") or edits.get("rule"):
+        merged["rule"] = _merge_rule(defaults.get("rule") or {}, edits.get("rule") or {})
     if defaults.get("calendar_tags"):
         merged["calendar_tags"] = {**defaults["calendar_tags"], **(edits.get("calendar_tags") or {})}
     if defaults.get("reconcile_spec") and not edits.get("reconcile_spec"):
