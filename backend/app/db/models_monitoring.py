@@ -247,6 +247,17 @@ class MetricObservation(Base, TimestampMixin):
     observed_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
 
 
+class MetricCascadeProgress(Base):
+    """补传修订与后续重算的持久化进度。完成或被新修订取代后删除。"""
+
+    __tablename__ = "metric_cascade_progress"
+    observation_id: Mapped[str] = mapped_column(
+        ForeignKey("metric_observations.id", ondelete="CASCADE"), primary_key=True,
+    )
+    after_period: Mapped[str] = mapped_column(String(32))
+    streak_changed: Mapped[bool] = mapped_column(Boolean)
+
+
 class MetricIncident(Base, TimestampMixin):
     """独立于单次 Run 的异常事件聚合记录（指标恢复与根因确认解耦管理）。"""
 

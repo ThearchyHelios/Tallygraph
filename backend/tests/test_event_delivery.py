@@ -112,3 +112,70 @@ async def test_concurrent_subscribers_consume_once_per_active_version(watch_case
     rows = await _receipts()
     assert len(rows) == len({(r.watch_version_id, r.event_id) for r in rows}) == 6
     assert len({r.watch_version_id for r in rows}) == 2
+
+
+@pytest.mark.asyncio
+async def test_retry_after_corrected_period_was_committed_finishes_later_periods(watch_case, monkeypatch):
+    """Interrupt inside the real cascade, after A has committed and before B can change."""
+    from app.monitoring import worker
+
+    case = watch_case
+    await case.tick(C)
+    original = await case.incident()
+    case.change(A, 18)
+    await _enqueue(case, period=A)
+    now = _sh_utc(C, 9)
+
+    async def interrupt_on_child(*args, **kwargs):
+        assert kwargs["trigger_kind"] == "cascade_reeval" and kwargs["target_period"] == B
+        raise RuntimeError("interrupted after the parent committed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(worker, "execute_watch_check", interrupt_on_child)
+        assert not await consume_data_events(now, execute_watch_check)
+    assert (await case.rows(A))[-1].gate_status == "normal"
+    assert (await case.rows(B))[-1].gate_status == "breached"
+    assert [r.state for r in await _receipts()] == ["claimed"]
+
+    assert len(await consume_data_events(now + timedelta(minutes=3), execute_watch_check)) == 1
+    assert [r.state for r in await _receipts()] == ["completed"]
+    assert len(await case.rows(A)) == 2
+    assert [r.gate_status for r in await case.rows(B)] == ["breached", "warning"]
+    incident = await case.incident()
+    assert incident.id == original.id and incident.state == "retracted" and incident.occurrence_count == 0
+    await _enqueue(case, period=A)
+    with monkeypatch.context() as patch:
+        patch.setattr(worker, "execute_watch_check", interrupt_on_child)
+        assert len(await consume_data_events(now + timedelta(minutes=5), execute_watch_check)) == 1
+
+
+@pytest.mark.asyncio
+async def test_cascade_cursor_commits_together_with_each_child(watch_case, monkeypatch):
+    from app.db.models_monitoring import MetricCascadeProgress
+    from app.monitoring import worker
+
+    case = watch_case
+    await case.tick(C)
+    await case.tick("2026-12-02")
+    case.change(A, 18)
+    await _enqueue(case, period=A)
+    now = _sh_utc("2026-12-02", 8, 15)
+    calls = []
+
+    async def interrupt_after_first_child(*args, **kwargs):
+        calls.append(kwargs["target_period"])
+        if len(calls) == 2:
+            raise RuntimeError("interrupted after the first child")
+        return await execute_watch_check(*args, **kwargs)
+
+    monkeypatch.setattr(worker, "execute_watch_check", interrupt_after_first_child)
+    assert not await consume_data_events(now, execute_watch_check)
+    assert calls == [B, C]
+    async with SessionLocal() as s:
+        pending = (await s.scalars(select(MetricCascadeProgress))).one()
+        assert pending.after_period == B and pending.streak_changed
+    assert len(await consume_data_events(now + timedelta(minutes=3), execute_watch_check)) == 1
+    assert calls == [B, C, C]
+    async with SessionLocal() as s:
+        assert not await s.scalar(select(MetricCascadeProgress))
+    assert (await case.incident()).state == "retracted"

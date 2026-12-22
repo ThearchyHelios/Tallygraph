@@ -12,10 +12,10 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models_monitoring import MetricObservation, MetricWatch
+from app.db.models_monitoring import MetricCascadeProgress, MetricObservation, MetricWatch
 from app.monitoring.quality import _canonical_sha256
 
 UNAVAILABLE = ("source_unavailable", "permission_revoked")
@@ -105,6 +105,7 @@ async def publish_observation(
 
     values["rule_eval"] = dict(values["rule_eval"], content_digest=digest)
     if prior is not None:
+        await session.execute(delete(MetricCascadeProgress).where(MetricCascadeProgress.observation_id == prior.id))
         values["supersedes_id"] = prior.id
         values["input_digest"] = _canonical_sha256({"previous": prior.id, "content": digest})
         if not prior.is_superseded:
@@ -133,3 +134,44 @@ async def publish_observation(
     session.add(row)
     await session.flush()
     return ObservationRevision(row, prior, previous_result)
+
+
+def later_periods(obs: MetricObservation):
+    return (
+        select(MetricObservation.period_end)
+        .where(
+            MetricObservation.watch_id == obs.watch_id,
+            MetricObservation.version == obs.version,
+            MetricObservation.scope_hash == obs.scope_hash,
+            MetricObservation.is_replay.is_(False),
+            MetricObservation.is_superseded.is_(False),
+        )
+        .distinct()
+        .order_by(MetricObservation.period_end)
+    )
+
+
+async def checkpoint_cascade(
+    session: AsyncSession,
+    revision: ObservationRevision,
+    *,
+    parent: tuple[str, str] | None,
+    start: bool,
+) -> None:
+    """Publish each cursor movement in the transaction that publishes the corresponding period."""
+    progress = MetricCascadeProgress
+    period = revision.row.period_end
+    if parent:
+        parent_id, after = parent
+        moved = await session.execute(
+            update(progress)
+            .where(progress.observation_id == parent_id, progress.after_period == after)
+            .values(after_period=period, streak_changed=not revision.reused)
+        )
+        if moved.rowcount != 1:
+            await session.rollback()
+            raise ValueError("补传重算进度已变化，请重试")
+    elif start and not revision.reused:
+        later = later_periods(revision.row).where(MetricObservation.period_end > period).limit(1)
+        if await session.scalar(later):
+            session.add(progress(observation_id=revision.row.id, after_period=period, streak_changed=True))

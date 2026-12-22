@@ -23,7 +23,7 @@ import logging
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import desc, or_, select, update
+from sqlalchemy import delete, desc, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.data.entities import list_entities
@@ -31,6 +31,7 @@ from app.data.semantic_metrics import MetricNotFound, get_metric
 from app.db.base import SessionLocal, current_owner, new_id, utcnow
 from app.db.models import DataSource
 from app.db.models_monitoring import (
+    MetricCascadeProgress,
     MetricIncident,
     MetricObservation,
     MetricWatch,
@@ -60,7 +61,7 @@ from app.monitoring.evaluator import (
     version_continuity_signature,
 )
 from app.monitoring.notifications import evaluate_and_dispatch_notification
-from app.monitoring.observation_history import lock_watch, publish_observation
+from app.monitoring.observation_history import checkpoint_cascade, later_periods, lock_watch, publish_observation
 from app.monitoring.policy import SeriesPoint
 from app.monitoring.quality import _canonical_sha256, snapshot_metric_definition
 from app.monitoring.replay import fetch_metric_series
@@ -257,6 +258,7 @@ async def execute_watch_check(
     run_diagnosis_inline: bool = True,
     backfill_missing_periods: bool = False,
     _cascade_depth: int = 0,
+    _cascade_parent: tuple[str, str] | None = None,
     _expected_version: int | None = None,
     _subject_override: SubjectSpec | None = None,
     _prefetched_series: list[SeriesPoint] | None = None,
@@ -770,23 +772,10 @@ async def execute_watch_check(
     prior_same_period = revision.previous
     if target_val is not None and (watch.watermark_period is None or eff_period >= watch.watermark_period):
         watch.watermark_period = eff_period
-    if revision.reused:
-        existing_incident = await incident_for_observation(session, obs)
-        await session.commit()
-        return {
-            "ok": True,
-            "deduplicated": True,
-            "status": "duplicate_observation_reused",
-            "watch_id": watch.id,
-            "observation": serialize_observation(obs),
-            "incident_id": existing_incident.id if existing_incident else None,
-            "diagnosis_run_id": obs.diagnosis_run_id,
-            "notifications_sent": 0,
-        }
-
+    await checkpoint_cascade(session, revision, parent=_cascade_parent, start=_cascade_depth == 0)
     incident: MetricIncident | None = None
     notify_decision = None
-    if revision.previous_result is not None:
+    if not revision.reused and revision.previous_result is not None:
         incident = await record_superseded_on_incident(
             session,
             watch_id=watch.id,
@@ -796,7 +785,7 @@ async def execute_watch_check(
             actor=actor_label,
         )
 
-    if eval_res.triggered and incident is None:
+    if not revision.reused and eval_res.triggered and incident is None:
         incident, _ = await record_breach_on_incident(
             session,
             watch=watch,
@@ -806,7 +795,7 @@ async def execute_watch_check(
             scope_label=active_scope_label,
             actor=actor_label,
         )
-    elif eval_res.recovered and incident is None:
+    elif not revision.reused and eval_res.recovered and incident is None:
         incident = await record_recovery_on_incident(
             session,
             watch=watch,
@@ -833,24 +822,13 @@ async def execute_watch_check(
     # following period is unchanged. Keep walking the streak while it changes;
     # beyond convergence only revisit dates that could read the corrected data.
     downstream_reevaluated: list[str] = []
-    if _cascade_depth == 0:
-        later = (
-            select(MetricObservation.period_end)
-            .where(
-                MetricObservation.watch_id == watch.id,
-                MetricObservation.version == ver.version,
-                MetricObservation.scope_hash == active_scope_hash,
-                MetricObservation.is_replay.is_(False),
-                MetricObservation.is_superseded.is_(False),
-            )
-            .distinct()
-            .order_by(MetricObservation.period_end)
-            .limit(32)
-        )
+    progress = await session.get(MetricCascadeProgress, obs.id, populate_existing=True) if _cascade_depth == 0 else None
+    if progress:
+        later = later_periods(obs).limit(32)
         baseline_kind = b_cfg.get("kind") or "same_weekday_median"
         through = t_date + timedelta(days=lookback_days)
-        cursor = eff_period
-        streak_changed = True
+        cursor = checkpoint = progress.after_period
+        streak_changed = progress.streak_changed
         while True:
             page = list(await session.scalars(later.where(MetricObservation.period_end > cursor)))
             if not page:
@@ -876,14 +854,37 @@ async def execute_watch_check(
                     run_diagnosis_inline=False,
                     backfill_missing_periods=False,
                     _cascade_depth=1,
+                    _cascade_parent=(obs.id, checkpoint),
                     _expected_version=_expected_version,
                     _subject_override=_subject_override,
                 )
+                if not casc.get("ok"):
+                    raise ValueError("后续统计期未能完成重算，请重试")
+                checkpoint = period
                 streak_changed = not casc.get("deduplicated")
                 if streak_changed:
                     downstream_reevaluated.append(period)
             if len(page) < 32 or (not streak_changed and date.fromisoformat(cursor[:10]) > through):
                 break
+
+        await session.execute(delete(MetricCascadeProgress).where(
+            MetricCascadeProgress.observation_id == obs.id, MetricCascadeProgress.after_period == checkpoint,
+        ))
+        await session.commit()
+
+    if revision.reused:
+        existing_incident = await incident_for_observation(session, obs)
+        return {
+            "ok": True,
+            "deduplicated": True,
+            "status": "duplicate_observation_reused",
+            "watch_id": watch.id,
+            "observation": serialize_observation(obs),
+            "incident_id": existing_incident.id if existing_incident else None,
+            "diagnosis_run_id": obs.diagnosis_run_id,
+            "notifications_sent": 0,
+            "downstream_reevaluated": downstream_reevaluated,
+        }
 
     # 9. Inline or deferred diagnosis execution (normal periods skip completely -> 0 LLM/query cost!)
     diagnosis_report: dict[str, Any] | None = None
