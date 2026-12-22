@@ -8,7 +8,7 @@ Reuses existing AgentLab capabilities without duplicating them:
 
 Security & domain-independence guarantees:
 - Documents are treated STRICTLY as untrusted data (never executed as SQL, never invoking tools or leaking credentials).
-- ZERO hardcoded Yanfeng/TEEP business rules in platform core: every candidate, conflict, and question is derived
+- Domain packs supply vocabulary. every candidate, conflict, and question is derived
   from uploaded docs + live authorized database introspection + generic cross-industry rule-conflict axes.
 - Candidates live strictly inside `modeling_candidates` and NEVER mutate live `SemanticMetric` or `CanonicalEntity`
   before explicit approval and authorized publish.
@@ -30,7 +30,7 @@ from typing import Any
 from sqlalchemy import desc, select
 
 from app.modeling.period_evidence import OPTIONS, affirmative_clauses, period_question, proposals
-from app.domain_packs.registry import CALENDARS, options as pack_options, select_pack, validate_selection
+from app.domain_packs.registry import CALENDARS, DomainPack, options as pack_options, select_pack, validate_selection
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -1504,7 +1504,7 @@ async def _upsert_question(
     return q
 
 
-def _detect_schema_profile(ds: DataSource) -> dict[str, Any]:
+def _detect_schema_profile(ds: DataSource, domain: DomainPack | None = None) -> dict[str, Any]:
     """Generically classify tables & columns from a DataSource's schema_cache (zero customer hardcoding)."""
     from app.modeling.compiler import is_date_like_col
 
@@ -1521,6 +1521,7 @@ def _detect_schema_profile(ds: DataSource) -> dict[str, Any]:
                         cols.append(cn)
             tables[str(tname)] = cols
 
+    domain = domain or select_pack(schema=" ".join(c for cols in tables.values() for c in cols))
     fact_table = None
     deduction_table = None
     event_table = None
@@ -1531,7 +1532,7 @@ def _detect_schema_profile(ds: DataSource) -> dict[str, Any]:
     for tname, cols in tables.items():
         tl = tname.lower()
         cl_set = {c.lower() for c in cols}
-        if any(k in tl for k in ("scrap", "defect", "bhg", "return", "cancel", "reject")):
+        if any(k in tl for k in domain.terms("deduction_table")):
             deduction_table = (tname, cols)
         elif any(k in tl for k in ("event", "stop", "alert", "incident", "outage")) or (
             any("event_type" in c for c in cl_set) and any("time" in c or "date" in c for c in cl_set)
@@ -2166,7 +2167,8 @@ async def run_workspace_analysis(
     entity_keys_created: list[str] = []
 
     if primary_ds is not None:
-        prof = _detect_schema_profile(primary_ds)
+        prof = _detect_schema_profile(primary_ds, domain)
+        prof["pack"] = domain
         saved_col_roles: dict[str, Any] = dict((ws.last_analysis_summary or {}).get("confirmed_column_roles") or {})
         saved_biz_settings: dict[str, Any] = normalize_business_settings(
             (ws.last_analysis_summary or {}).get("business_settings")
@@ -2234,6 +2236,7 @@ async def run_workspace_analysis(
                 docs=docs,
                 source_id=primary_ds.id,
                 existing_metric_tech=existing_tech,
+                explicit_column_roles=saved_col_roles,
             )
             if bp is not None:
                 existing_tech["semantic_blueprint"] = bp
@@ -2408,7 +2411,8 @@ async def run_workspace_analysis(
             end_ts = next((c for c in fcols if "end" in c.lower() and ("ts" in c.lower() or "time" in c.lower())), None)
             start_ts = saved_col_roles.get("start_ts_column") or start_ts
             end_ts = saved_col_roles.get("end_ts_column") or end_ts
-            if start_ts in fcols and end_ts in fcols:
+            if (start_ts in fcols and end_ts in fcols
+                    and all(re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", col) for col in (ftbl, start_ts, end_ts))):
                 try:
                     q_cd = f"SELECT COUNT(*) FROM {ftbl} WHERE SUBSTR(CAST({start_ts} AS TEXT), 1, 10) != SUBSTR(CAST({end_ts} AS TEXT), 1, 10)"
                     r_cd = await run_query(primary_ds, q_cd, limits=QueryLimits(timeout_seconds=8, max_rows=5))
@@ -2819,7 +2823,7 @@ async def run_workspace_analysis(
                 priority="high",
                 assigned_role="business_owner",
                 title=f"事件表「{ev_amb['table_name']}」中哪一列代表业务事件类型？",
-                business_context="系统在事件表中发现多个候选分类字段，请确认哪一列代表停机/异常/延迟等事件类型（而非工厂或区域等作用域编码）。",
+                business_context="系统在事件表中发现多个候选分类字段，请确认哪一列代表事件类型。",
                 recommended_option=ev_opts[0]["key"],
                 options=ev_opts,
                 provenance=[{"doc_title": "事件表结构探查", "version_label": "schema", "location": ev_amb["table_name"], "excerpt": f"候选列: {[c['column'] for c in ev_amb['choices']]}"}],
@@ -2871,8 +2875,8 @@ async def run_workspace_analysis(
         questions_created.append(grouping["question_key"])
 
     # Axis 2: Deduction / Scrap date attribution conflict (occurrence date vs registration date)
-    ev_ded_prod = _find_line_evidence(docs, ("生产发生日", "按发生日", "同日扣减", "按生产日", "实际发生日期"))
-    ev_ded_reg = _find_line_evidence(docs, ("登记日", "录入日", "报废登记", "次日报废", "审核日", "不限日期"))
+    ev_ded_prod = _find_line_evidence(docs, domain.terms("occurrence_terms"))
+    ev_ded_reg = _find_line_evidence(docs, domain.terms("registration_terms"))
     if metric_keys_created and ((ev_ded_prod and ev_ded_reg) or (probe_findings["has_deduction_table"] and (ev_ded_prod or ev_ded_reg))):
         prov = [*ev_ded_prod[:2], *ev_ded_reg[:2]]
         await _upsert_question(
@@ -2882,31 +2886,31 @@ async def run_workspace_analysis(
             category="conflict" if (ev_ded_prod and ev_ded_reg) else "business_rule",
             priority="high",
             assigned_role="domain_owner",
-            title="报废或扣减记录应按生产/业务发生日归属，还是按系统登记日归属？",
+            title="扣减记录应按业务发生日还是系统登记日归属？",
             business_context=(
-                "若扣减表缺少与统计期的日期对齐条件，次日或历史期间的报废记录会混入当日分子，造成指标被严重拉低。"
-                "下方展示两种口径在样例数据上的计算差异，请确认业务标准口径。"
+                "发生日期和登记日期可能不同，选择的日期决定本期扣减范围。"
+                "请按业务规范选择，确认后将重新核验。"
             ),
             recommended_option="keep_existing" if keep_existing else "occurrence_date",
             options=[*keep_options,
                 {
                     "key": "occurrence_date",
-                    "label": "按生产/业务发生日归属并严格限定统计期",
-                    "business_effect": "当日只扣减归属当日的报废/异常记录，杜绝跨期数据混入",
+                    "label": "按业务发生日归属",
+                    "business_effect": "只扣减发生在该统计期内的记录",
                     "rule_patch": {"deduction_date_rule": "occurrence_date"},
                 },
                 {
                     "key": "registration_date",
-                    "label": "按财务/质量登记日归属（仍须限定在统计期内）",
+                    "label": "按登记日归属",
                     "business_effect": "按登记日期落在统计期内的记录扣减，需在周报中注明跨日滞后影响",
                     "rule_patch": {"deduction_date_rule": "registration_date"},
                 },
             ],
             provenance=prov,
             sample_comparison={
-                "option_a_label": "按发生日限定日期（不混入次日报废）",
-                "option_b_label": "未限定日期/跨期混入（旧风险口径）",
-                "impact_note": "跨期扣减混入会导致当日良品率/TEEP 出现明显虚低（如合成反例中 72.22% 被拉低至 27.78%）",
+                "option_a_label": "按发生日限定日期",
+                "option_b_label": "按登记日限定日期",
+                "impact_note": "具体差异请查看确认后的试算结果。",
             },
             impact_summary={"affected_metrics": affected_metrics, "affects_monitoring": True},
             blocks_candidate_keys=affected_metrics,
@@ -2914,7 +2918,7 @@ async def run_workspace_analysis(
         questions_created.append("deduction_date_attribution")
 
     # Axis 3: Multi-row per entity-day denominator deduplication
-    ev_cap_dedup = _find_line_evidence(docs, ("预聚合", "不重复计算", "全天产能", "只计一次", "按班次拆分", "多条记录"))
+    ev_cap_dedup = _find_line_evidence(docs, domain.terms("dedup_terms"))
     ev_cap_sum = _find_line_evidence(docs, ("直接求和", "逐行累加", "每行按全天", "原口径"))
     if metric_keys_created and ((ev_cap_dedup and ev_cap_sum) or (probe_findings["has_multi_row_per_day"] and (ev_cap_dedup or ev_cap_sum))):
         prov = [*ev_cap_dedup[:2], *ev_cap_sum[:2]]
@@ -2925,30 +2929,30 @@ async def run_workspace_analysis(
             category="conflict" if (ev_cap_dedup and ev_cap_sum) else "business_rule",
             priority="high",
             assigned_role="domain_owner",
-            title="同一业务对象同一天存在多条记录（如白班+夜班）时，全天理论产能/分母应如何计入？",
+            title="同一对象同一天有多条明细时，分母应如何计入？",
             business_context=(
                 f"数据探查发现同一对象同日最多存在 {probe_findings.get('max_rows_per_object_day', 2)} 条明细记录。"
-                "若每条记录都直接累加一整天（24 小时）理论产能，会导致分母翻倍、指标腰斩。"
+                "如果每行都记录了相同上限，直接求和会重复计算。"
             ),
             recommended_option="keep_existing" if keep_existing else "pre_aggregate_by_grain",
             options=[*keep_options,
                 {
                     "key": "pre_aggregate_by_grain",
-                    "label": "按对象×日期×班次预聚合，每个班次仅计本班理论产能",
-                    "business_effect": "无论当日拆成几条工单/班次记录，全天理论产能恒为 24 小时口径，杜绝重复累计",
+                    "label": "按对象、日期和已指定的明细层级预聚合",
+                    "business_effect": "按字段定义处理可加数量与重复上限。",
                     "rule_patch": {"capacity_dedup_rule": "pre_aggregate_by_grain"},
                 },
                 {
                     "key": "distinct_day_capacity",
-                    "label": "按对象×自然日去重计入 1 次全天理论产能",
-                    "business_effect": "适用于不分班次、仅按自然日汇总统计的场景",
+                    "label": "每个对象每天只计一次整日分母",
+                    "business_effect": "需要整日分母列。字段未绑定时会暂停发布。",
                     "rule_patch": {"capacity_dedup_rule": "distinct_day_capacity"},
                 },
             ],
             provenance=prov,
             sample_comparison={
                 "max_rows_per_object_day": probe_findings.get("max_rows_per_object_day", 2),
-                "impact_note": "同日 2 条记录若重复累加全天产能，72.22% 会失真腰斩至 34.72%；预聚合后稳定保持 72.22%。",
+                "impact_note": "以当前数据源的试算和独立核验结果为准。",
             },
             impact_summary={"affected_metrics": affected_metrics, "affects_monitoring": True},
             blocks_candidate_keys=affected_metrics,
@@ -2956,7 +2960,7 @@ async def run_workspace_analysis(
         questions_created.append("multi_row_capacity_dedup")
 
     # Axis 4: Single-grain vs multi-object rollup closure for factor decomposition
-    ev_factor_doc = _find_line_evidence(docs, ("乘积", "OEE", "计划利用率", "汇总", "闭合", "因子", "出库率", "送达率"))
+    ev_factor_doc = _find_line_evidence(docs, domain.terms("factor_terms"))
     factor_cands = list(
         (
             await session.execute(
@@ -2976,9 +2980,9 @@ async def run_workspace_analysis(
             category="grain_closure",
             priority="medium",
             assigned_role="domain_owner",
-            title="单班/单对象成立的指标乘积因子关系，在多班次或跨对象汇总时是否要求严格闭合？",
+            title="明细层级成立的乘积因子关系，在跨对象汇总时是否要求严格闭合？",
             business_context=(
-                "当不同对象或班次的产能/单量权重不同时，部分旧版比率口径直接相乘在汇总层级可能无法代数闭合。"
+                "当不同对象或明细层级的权重不同时，部分旧版比率口径直接相乘在汇总层级可能无法代数闭合。"
                 "请确认汇总层级是采用统一分母通分口径，还是将因子拆解限定在已通过闭合校验的粒度范围内。"
             ),
             recommended_option="unified_denominator_or_restrict",

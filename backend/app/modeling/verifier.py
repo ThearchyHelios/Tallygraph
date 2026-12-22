@@ -325,7 +325,6 @@ def _normalize_ref_scope_for_metric(
     return dict(sorted(norm_scope.items())), unknown_cols
 
 
-_SUBGRAIN_FACTOR_TOKENS = ("shift", "carrier", "channel", "slot", "batch", "vendor", "subgrain")
 _MAX_FACTOR_OBJECTS = 200
 _MAX_FACTOR_SUBGRAINS = 400
 
@@ -377,8 +376,11 @@ def _split_metric_dims_for_factors(
 
     # 3. Generic token fallback
     if subgrain_dim is None:
+        from app.domain_packs.registry import select_pack
+
+        hints = select_pack(schema=" ".join(dims)).terms("subgrain")
         subgrain_dim = next(
-            (d for d in dims if any(tok in d.lower() for tok in _SUBGRAIN_FACTOR_TOKENS)),
+            (d for d in dims if any(tok in d.lower() for tok in hints)),
             None,
         )
 
@@ -760,14 +762,14 @@ async def _run_edge_case_probes(
                 incomplete = [str(r[0]) for r in (r_sub.rows or []) if int(r[1] or 0) < len(exp_subs)]
                 checks.append({
                     "code": "missing_sub_grain",
-                    "label": "缺班/缺失子粒度检测",
+                    "label": "明细层级缺失检测",
                     "status": "warning" if incomplete else "passed",
                     "detail": f"检测到 {len(incomplete)} 期缺少完整子粒度（{', '.join(incomplete[:3])}），运行时将自动阻断错误归因" if incomplete else "试算期内子粒度齐全",
                 })
             except Exception:  # noqa: BLE001
-                checks.append({"code": "missing_sub_grain", "label": "缺班/缺失子粒度检测", "status": "not_applicable", "detail": "无需子粒度探查"})
+                checks.append({"code": "missing_sub_grain", "label": "明细层级缺失检测", "status": "not_applicable", "detail": "无需子粒度探查"})
         else:
-            checks.append({"code": "missing_sub_grain", "label": "缺班/缺失子粒度检测", "status": "not_applicable", "detail": "未声明子粒度要求"})
+            checks.append({"code": "missing_sub_grain", "label": "明细层级缺失检测", "status": "not_applicable", "detail": "未声明子粒度要求"})
 
         # Zero denominator / positive parameter check
         zero_found = False
@@ -805,10 +807,10 @@ async def _run_edge_case_probes(
                            "status": "not_applicable", "detail": "按已绑定的业务日期分组，不重算区间归属。"})
     else:
         for code, lbl in (
-            ("missing_sub_grain", "缺班/缺失子粒度检测"),
+            ("missing_sub_grain", "明细层级缺失检测"),
             ("zero_denominator", "零分母与空值保护"),
             ("parameter_shift", "节拍/系数变化适应性"),
-            ("cross_day_boundary", "跨零点班次/跨日归属检查"),
+            ("cross_day_boundary", "跨日归属检查"),
         ):
             checks.append({"code": code, "label": lbl, "status": "not_applicable", "detail": "未提供底层明细对账规范，待技术补充后执行明细级检查"})
 
