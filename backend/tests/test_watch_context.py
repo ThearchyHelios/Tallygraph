@@ -229,3 +229,61 @@ async def test_rollback_restores_empty_fields_without_draft_or_new_publication_d
     drift = await client.post(f"{route}/rollback", json={"expected_revision": 4, "target_version": 1})
     assert drift.status_code == 409 and drift.json()["code"] == "rollback_definition_changed"
     assert (await client.get(route)).json()["latest_version"] == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lose_access", [False, True])
+async def test_saved_unfrozen_draft_rechecks_origin_before_preview_as_well_as_freeze(watch_source, monkeypatch, lose_access):
+    session, client, _, key = watch_source
+    rid = await _run(client, key)
+    draft = (await client.post("watches", json={
+        "metric_key": key, "name": "未冻结", "from_check_run_id": rid,
+    })).json()
+    if lose_access:
+        async def denied(*_):
+            return False
+        monkeypatch.setattr(deps, "can_read_run", denied)
+    else:
+        metric = await get_metric(session, key)
+        metric.version += 1
+        await session.commit()
+    for action in ["validate", "versions"]:
+        response = await client.post(f"watches/{draft['id']}/{action}", json={"expected_revision": 1})
+        assert response.status_code == (403 if lose_access else 409), response.text
+        assert "numerator_sql" not in response.text
+    assert not (await session.scalars(select(MetricWatchVersion))).all()
+
+
+@pytest.mark.asyncio
+async def test_empty_pinned_context_is_not_replaced_by_later_publication(watch_source, monkeypatch):
+    from app.monitoring import diagnose
+    from app.monitoring.worker import execute_watch_check
+
+    session, client, _, key = watch_source
+    scope = {"factory_code": "F01", "line_code": "L01"}
+    cfg = {"scope": scope, "baseline": {"kind": "same_weekday_prev_week"},
+           "rule": {"drop_pp": 1, "consecutive": 1, "business_day_cutoff_hour": 3},
+           "budget": {"max_llm_calls": 0}, "calendar_ref": "old"}
+    draft = (await client.post("watches", json={"name": "历史核验", "metric_key": key, "draft_config": cfg})).json()
+    wid = draft["id"]
+    v1 = await client.post(f"watches/{wid}/versions", json={"expected_revision": 1})
+    assert v1.status_code == 201 and not v1.json()["reconcile_spec"]
+
+    async def latest(*_):
+        return {"calendar_ref": "new", "calendar_tags": {"2026-12-04": "holiday"},
+                "rule": {"business_day_cutoff_hour": 8}, "reconcile_spec": MFG_RECONCILE_SPEC}
+    monkeypatch.setattr(diagnose, "published_watch_context", latest)
+    out = await execute_watch_check(session, watch_id=wid, target_period="2026-11-30")
+    assert out["diagnosis_run_id"], out
+    report = out["diagnosis_report"]
+    original = await diagnose.reevaluate_diagnosis_report(
+        session, original_run_id=out["diagnosis_run_id"], use_current_policy=False)
+    for result in [report, original]:
+        snapshot = result["verification_context"]
+        assert snapshot["calendar_ref"] == "old" and snapshot["calendar_rule"]["business_day_cutoff_hour"] == 3
+        assert not snapshot["reconcile_spec"] and not snapshot["calendar_tags"]
+    await session.commit()
+    current = await diagnose.reevaluate_diagnosis_report(
+        session, original_run_id=out["diagnosis_run_id"], use_current_policy=True)
+    assert current["verification_context"]["calendar_ref"] == "new"
+    assert current["verification_context"]["reconcile_spec"]["fact_table"] == MFG_RECONCILE_SPEC["fact_table"]

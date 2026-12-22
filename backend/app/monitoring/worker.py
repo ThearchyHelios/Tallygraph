@@ -1131,7 +1131,14 @@ async def process_claimed_observation(
             max_object_hops=max_hops,
             allow_proposed=False,
             reconcile_spec=ver.reconcile_spec,
-            calendar_tags=ver.calendar_tags or None,
+            calendar_tags=dict(ver.calendar_tags or {}),
+            frozen_calendar={
+                "calendar_ref": ver.calendar_ref,
+                "rule": {key: _ver_rc[key] for key in (
+                    "skip_weekends", "skip_calendar_tags", "non_working_days", "non_working_dates",
+                    "business_day_cutoff_hour", "shift_mode",
+                ) if key in _ver_rc},
+            },
             base_definition_hash=ver.definition_hash,
             require_verified_trust=bool(ver.require_verified_trust),
             frozen_event_policy=_frozen_ev_pol,

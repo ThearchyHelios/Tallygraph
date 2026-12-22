@@ -1013,6 +1013,16 @@ async def api_patch_watch_draft(
         raise CodedHTTPException(422, str(exc), exc.code, extra={"issues": exc.issues}) from None
 
 
+async def _saved_watch_edits(
+    session: AsyncSession, detail: dict[str, Any], config: dict[str, Any] | None,
+) -> dict[str, Any]:
+    existing = detail.get("draft_config") or {}
+    edits = await _watch_config(session, config)
+    if origin := existing.get("_check_origin"):
+        return await _watch_config(session, merge_watch_config(existing, edits), run_id=origin)
+    return edits
+
+
 @router.post("/watches/{watch_id}/validate", dependencies=[Depends(_require_watch_access)])
 async def api_validate_watch(
     watch_id: str,
@@ -1022,7 +1032,7 @@ async def api_validate_watch(
     detail = await get_watch_detail(session, watch_id)
     if detail is None:
         raise CodedHTTPException(404, f"找不到监控任务「{watch_id}」", "watch_not_found")
-    edits = await _watch_config(session, payload.config if payload else None)
+    edits = await _saved_watch_edits(session, detail, payload.config if payload else None)
     cfg = merge_watch_config(detail.get("draft_config") or {}, edits)
     cfg.setdefault("metric_key", detail["metric_key"])
     return await _preview_watch_config(session, cfg)
@@ -1052,11 +1062,7 @@ async def api_create_watch_version(
     detail = await get_watch_detail(session, watch_id)
     if not detail:
         raise CodedHTTPException(404, "找不到监控任务", "watch_not_found")
-    existing = detail.get("draft_config") or {}
-    origin = existing.get("_check_origin")
-    edits = await _watch_config(session, payload.config)
-    if origin:
-        edits = await _watch_config(session, merge_watch_config(existing, edits), run_id=origin)
+    edits = await _saved_watch_edits(session, detail, payload.config)
     idem_req_id, cached = await _idempotency_begin(
         session,
         actor=actor,

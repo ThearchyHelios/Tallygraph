@@ -100,6 +100,8 @@ class DiagnosisRequest:
     calendar_tags: dict[str, str] | None = None
     base_definition_hash: str | None = None
     require_verified_trust: bool = False
+    # A pinned calendar, even if empty, also pins the absence of a verification spec.
+    frozen_calendar: dict[str, Any] | None = None
     #: Optional frozen event-window & object-scope policy (pinned on MetricWatchVersion or historical re-eval)
     frozen_event_policy: dict[str, Any] | None = None
     frozen_event_policy_meta: dict[str, Any] | None = None
@@ -201,7 +203,11 @@ async def execute_metric_diagnosis(
         eff_grain = "day"
 
     all_entities = await list_entities(session)
-    published = await published_watch_context(session, metric)
+    published = (
+        await published_watch_context(session, metric)
+        if req.frozen_calendar is None
+        else {"calendar_ref": req.frozen_calendar.get("calendar_ref"), "rule": req.frozen_calendar.get("rule")}
+    )
     calendar_tags = req.calendar_tags if req.calendar_tags is not None else published.get("calendar_tags")
     spec_obj: ReconciliationSpec | None = None
     reconcile_spec_source = "none"
@@ -1388,7 +1394,10 @@ async def reevaluate_diagnosis_report(
         reference_metric_key=orig_ref_metric_key,
         reconcile_spec=restored_spec,
         reconcile_spec_source_override=restored_spec_source_override,
-        calendar_tags=orig_cal_tags or None,
+        calendar_tags=None if use_current_policy else orig_cal_tags,
+        frozen_calendar=None if use_current_policy else {
+            "calendar_ref": (orig_vc or {}).get("calendar_ref"), "rule": (orig_vc or {}).get("calendar_rule"),
+        },
         base_definition_hash=orig_base_def_hash,
         require_verified_trust=orig_require_verified,
         unrecoverable_verification_note=unrecoverable_verif_note,
