@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { CompareForm, Comparison, type ScenarioSheet } from './ScenarioCompare'
 import { ApiError, get, request } from '../../api/http'
 
 type Basis = {
@@ -28,6 +29,8 @@ type Workspace = {
   enabled: boolean
   baseline?: Basis
   gaps: string[]
+  sheet?: ScenarioSheet
+  history: {id: string; revision: number}[]
   can_configure: boolean
   control?: Control
   control_revision: number
@@ -89,6 +92,7 @@ export function MonitoringScenarioPanel({ runId }: { runId: string }) {
   const [data, setData] = useState<Workspace>()
   const [error, setError] = useState('')
   const [reload, setReload] = useState(0)
+  const [history, setHistory] = useState<ScenarioSheet>()
   const [saving, setSaving] = useState(false)
   const pending = useRef<{ key: string; body: string } | null>(null)
   const refresh = () => setReload(x => x + 1)
@@ -104,6 +108,7 @@ export function MonitoringScenarioPanel({ runId }: { runId: string }) {
   useEffect(() => {
     const controller = new AbortController()
     setError('')
+    setHistory(undefined)
     get<Workspace>(url, { signal: controller.signal })
       .then(result => { if (!controller.signal.aborted) setData(result) })
       .catch(err => { if (!controller.signal.aborted) failed(err) })
@@ -118,7 +123,7 @@ export function MonitoringScenarioPanel({ runId }: { runId: string }) {
     setSaving(true)
     setError('')
     try {
-      await request(path.startsWith('/') ? url + path : url, {
+      await request(path.startsWith('/monitoring/') ? path : url + path, {
         method: 'POST', body: serialized, headers: { 'Idempotency-Key': pending.current.key },
       })
       pending.current = null
@@ -143,6 +148,20 @@ export function MonitoringScenarioPanel({ runId }: { runId: string }) {
           <p className="tabular-nums">零干预复算　{card.numerator} ÷ {card.denominator} × 100 = <strong>{card.display}%</strong></p>
           <p className="text-xs text-dim">分母固定，仅作条件试算。原检查不变，尚未证明可以挽回的数量。</p>
           <VariableForm key={data.control_revision} data={data} card={card} save={save} />
+          {data.control && !data.control.expired && <CompareForm key={'comparison'+data.control.id}
+            submit={input => void save('', {
+              ...source(card), prior_revision: data.sheet?.revision ?? 0, control_id: data.control!.id,
+              valid_until: data.control!.valid_until, ...input,
+            })} />}
+          {data.sheet && <Comparison sheet={data.sheet} />}
+          {data.history.length > 1 && <div className="flex flex-wrap gap-2">
+            {data.history.slice(1).map(item => <button className="btn btn-sm" key={item.id}
+              onClick={() => get<ScenarioSheet>('/monitoring/scenarios/' + item.id).then(setHistory).catch(failed)}>
+              对照修订 {item.revision}
+            </button>)}
+            {history && <button className="btn btn-sm" onClick={() => setHistory(undefined)}>收起对照</button>}
+          </div>}
+          {history && <Comparison sheet={history} />}
           <button className="btn btn-sm btn-ghost" onClick={refresh}>刷新推演依据</button>
         </fieldset>
       )}
