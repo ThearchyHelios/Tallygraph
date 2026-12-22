@@ -87,6 +87,7 @@ from app.monitoring.store import (
     update_watch_draft,
     validate_watch_config,
 )
+from app.monitoring.watch_context import from_check, merge_watch_config
 from app.monitoring.worker import execute_watch_check
 
 router = APIRouter(prefix="/api/monitoring", tags=["monitoring"])
@@ -216,6 +217,7 @@ class WatchDraftPatchIn(BaseModel):
 
 
 class WatchValidateIn(BaseModel):
+    from_check_run_id: str | None = None
     config: dict[str, Any] | None = None
 
 
@@ -751,12 +753,40 @@ async def get_monitoring_check(
 # ---------------------------------------------------------------------------
 
 
-@router.get("/checks/{run_id}/watch-draft")
-async def api_watch_draft_from_check(
-    run_id: str,
-    session: AsyncSession = Depends(get_session),
+def _watch_view(value: Any) -> Any:
+    """Technical mappings stay on the server for business users."""
+    if isinstance(value, list):
+        return [_watch_view(v) for v in value]
+    if not isinstance(value, dict):
+        return value
+    hidden = {"_check_origin"}
+    if deps.restricted():
+        hidden.update(("reconcile_spec", "event_policy", "event_policy_meta", "sql", "sql_template",
+                       "sql_expression", "filter_sql", "valid_filter_sql", "dependency_payload"))
+    return {k: _watch_view(v) for k, v in value.items() if k not in hidden}
+
+
+async def _require_watch_access(watch_id: str, session: AsyncSession = Depends(get_session)) -> None:
+    if not deps.restricted():
+        return
+    from app.db.models_monitoring import MetricWatch
+
+    watch = await session.get(MetricWatch, watch_id)
+    principal = deps.current_principal()
+    if not watch or watch.owner != principal.username:
+        raise CodedHTTPException(403, "没有权限查看该监控任务", "watch_forbidden")
+    try:
+        metric = await get_metric(session, watch.metric_key)
+        await authorize_diagnosis_access(session, metric=metric, principal=principal)
+    except (PermissionError, MetricNotFound):
+        raise CodedHTTPException(403, "当前没有该任务的指标数据权限", "watch_forbidden") from None
+
+
+async def _authorized_check_for_watch(
+    session: AsyncSession, run_id: str, metric_key: str | None = None,
 ) -> dict[str, Any]:
-    """Generate a pre-filled editable watch draft + affected-object preview directly from a check run."""
+    from app.monitoring.quality import snapshot_metric_definition
+
     run = await session.get(Run, run_id)
     if run is None:
         raise CodedHTTPException(404, f"找不到诊断运行「{run_id}」", "check_not_found")
@@ -767,7 +797,7 @@ async def api_watch_draft_from_check(
         await session.execute(
             select(Artifact)
             .where(Artifact.run_id == run_id, Artifact.kind == "diagnosis_report")
-            .order_by(Artifact.created_at.desc())
+            .order_by(Artifact.created_at.desc(), Artifact.id.desc())
             .limit(1)
         )
     ).scalars().first()
@@ -776,6 +806,50 @@ async def api_watch_draft_from_check(
     loaded = load_artifact(art.id)
     if not isinstance(loaded, dict):
         raise CodedHTTPException(404, "诊断工件无法读取", "artifact_unreadable")
+    if loaded.get("diagnosis_run_id") != run_id or not loaded.get("metric_key"):
+        raise CodedHTTPException(409, "检查单来源与运行不匹配", "check_origin_mismatch")
+    if metric_key and loaded["metric_key"] != metric_key:
+        raise CodedHTTPException(422, "已切换指标，请重新选择检查单或独立建任务。", "check_metric_mismatch")
+    try:
+        metric = await get_metric(session, loaded["metric_key"])
+        await authorize_diagnosis_access(session, metric=metric, principal=principal)
+    except (PermissionError, MetricNotFound):
+        raise CodedHTTPException(403, "当前没有检查单对应的数据权限", "check_forbidden") from None
+    context = loaded.get("verification_context") or {}
+    snapshot = snapshot_metric_definition(
+        metric, timezone_name=context.get("timezone") or loaded.get("timezone") or "Asia/Shanghai",
+    )
+    fingerprint = context.get("definition_hash") or loaded.get("definition_hash")
+    if (not fingerprint or fingerprint != snapshot.definition_hash
+            or context.get("source_id", metric.source_id) != metric.source_id):
+        raise CodedHTTPException(409, "检查后指标定义或来源已变，请重新检查。", "check_definition_changed")
+    return loaded
+
+
+async def _watch_config(
+    session: AsyncSession, config: dict[str, Any] | None, *, run_id: str | None = None, key: str | None = None,
+) -> dict[str, Any]:
+    cfg = dict(config or {})
+    cfg.pop("_check_origin", None)
+    if deps.restricted():
+        cfg.pop("reconcile_spec", None)
+    if key and cfg.get("metric_key", key) != key:
+        raise CodedHTTPException(422, "任务指标与草稿指标不同，请重新选择。", "check_metric_mismatch")
+    if run_id:
+        report = await _authorized_check_for_watch(session, run_id, key or cfg.get("metric_key"))
+        cfg = from_check(report, cfg)
+        cfg["_check_origin"] = run_id
+    return cfg
+
+
+@router.get("/checks/{run_id}/watch-draft")
+async def api_watch_draft_from_check(
+    run_id: str,
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """Generate a pre-filled editable watch draft + affected-object preview directly from a check run."""
+    loaded = await _authorized_check_for_watch(session, run_id)
+    principal = deps.current_principal()
     return await build_watch_draft_from_check_run(
         session,
         report=loaded,
@@ -791,8 +865,8 @@ async def api_preview_watch_draft(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     """Validate an unsaved watch draft and preview affected objects, checks per run & next fire time."""
-    cfg = dict(payload.config or {})
-    val = await validate_watch_config(session, config=cfg, principal=deps.current_principal())
+    cfg = await _watch_config(session, payload.config, run_id=payload.from_check_run_id)
+    val = await validate_watch_config(session, config=cfg, principal=deps.current_principal(), resolved=cfg)
     sched_cfg = dict(cfg.get("schedule") or {})
     tz_name = str(cfg.get("timezone") or "Asia/Shanghai")
     next_preview = None
@@ -810,7 +884,7 @@ async def api_preview_watch_draft(
         except Exception:  # noqa: BLE001
             next_preview = None
     val["next_check_at_preview"] = next_preview
-    return val
+    return _watch_view(val)
 
 
 @router.get("/watches")
@@ -823,7 +897,7 @@ async def api_list_watches(
 ) -> dict[str, Any]:
     principal = deps.current_principal()
     owner_filter = principal.username if deps.restricted() else None
-    return await list_watches(
+    result = await list_watches(
         session,
         metric_key=metric_key,
         state=state,
@@ -831,6 +905,14 @@ async def api_list_watches(
         limit=limit,
         cursor=cursor,
     )
+    if deps.restricted():
+        from app.data.semantic_metrics import authorized_metric_source_ids
+        from app.db.models_metrics import SemanticMetric
+
+        allowed = await authorized_metric_source_ids(session, principal)
+        keys = set(await session.scalars(select(SemanticMetric.key).where(SemanticMetric.source_id.in_(allowed))))
+        result["items"] = [item for item in result["items"] if item["metric_key"] in keys]
+    return _watch_view(result)
 
 
 @router.post("/watches", status_code=201)
@@ -843,6 +925,9 @@ async def api_create_watch(
     principal = deps.current_principal()
     actor = deps.actor_of(x_actor) or principal.username or "monitoring_user"
 
+    draft_cfg = await _watch_config(
+        session, payload.draft_config, run_id=payload.from_check_run_id, key=payload.metric_key,
+    )
     idem_req_id, cached = await _idempotency_begin(
         session,
         actor=actor,
@@ -852,34 +937,6 @@ async def api_create_watch(
     )
     if cached is not None:
         return cached
-
-    draft_cfg = dict(payload.draft_config or {})
-    # Optional pre-fill from an existing check run ("持续跟踪此指标")
-    if payload.from_check_run_id:
-        run = await session.get(Run, payload.from_check_run_id)
-        if run is not None and await deps.can_read_run(principal, run):
-            art = (
-                await session.execute(
-                    select(Artifact)
-                    .where(Artifact.run_id == run.id, Artifact.kind == "diagnosis_report")
-                    .order_by(Artifact.created_at.desc())
-                    .limit(1)
-                )
-            ).scalars().first()
-            if art is not None:
-                loaded = load_artifact(art.id)
-                if isinstance(loaded, dict):
-                    vctx = loaded.get("verification_context") if isinstance(loaded.get("verification_context"), dict) else {}
-                    draft_cfg.setdefault("metric_key", loaded.get("metric_key") or payload.metric_key)
-                    draft_cfg.setdefault("scope", loaded.get("scope") or {})
-                    draft_cfg.setdefault("grain", loaded.get("time_grain") or "day")
-                    draft_cfg.setdefault("timezone", vctx.get("timezone") or loaded.get("timezone") or "Asia/Shanghai")
-                    if "reconcile_spec" not in draft_cfg and isinstance(vctx.get("reconcile_spec"), dict):
-                        draft_cfg["reconcile_spec"] = dict(vctx["reconcile_spec"])
-                    if "calendar_tags" not in draft_cfg and isinstance(vctx.get("calendar_tags"), dict):
-                        draft_cfg["calendar_tags"] = dict(vctx["calendar_tags"])
-                    if "require_verified_trust" not in draft_cfg and "require_verified_trust" in vctx:
-                        draft_cfg["require_verified_trust"] = bool(vctx["require_verified_trust"])
 
     try:
         out = await create_watch(
@@ -902,6 +959,7 @@ async def api_create_watch(
         status = 404 if exc.code == "metric_not_found" else 422
         raise CodedHTTPException(status, str(exc), exc.code, extra={"issues": exc.issues}) from None
 
+    out = _watch_view(out)
     if idem_req_id:
         await complete_idempotent_request(
             session,
@@ -913,7 +971,7 @@ async def api_create_watch(
     return JSONResponse(status_code=201, content=out)
 
 
-@router.get("/watches/{watch_id}")
+@router.get("/watches/{watch_id}", dependencies=[Depends(_require_watch_access)])
 async def api_get_watch(
     watch_id: str,
     session: AsyncSession = Depends(get_session),
@@ -923,24 +981,26 @@ async def api_get_watch(
         raise CodedHTTPException(404, f"找不到监控任务「{watch_id}」", "watch_not_found")
     if deps.restricted() and detail.get("owner") != deps.current_principal().username:
         raise CodedHTTPException(403, "没有权限查看该监控任务", "watch_forbidden")
-    return detail
+    return _watch_view(detail)
 
 
-@router.patch("/watches/{watch_id}")
+@router.patch("/watches/{watch_id}", dependencies=[Depends(_require_watch_access)])
 async def api_patch_watch_draft(
     watch_id: str,
     payload: WatchDraftPatchIn,
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     try:
-        return await update_watch_draft(
+        updated = await update_watch_draft(
             session,
             watch_id=watch_id,
             expected_revision=payload.expected_revision,
             name=payload.name,
             description=payload.description,
-            draft_config=payload.draft_config,
+            draft_config=await _watch_config(session, payload.draft_config) if payload.draft_config is not None else None,
+            principal=deps.current_principal(),
         )
+        return _watch_view(updated)
     except ValueError as exc:
         raise CodedHTTPException(404, str(exc), "watch_not_found") from None
     except MonitoringConflictError as exc:
@@ -949,7 +1009,7 @@ async def api_patch_watch_draft(
         raise CodedHTTPException(422, str(exc), exc.code, extra={"issues": exc.issues}) from None
 
 
-@router.post("/watches/{watch_id}/validate")
+@router.post("/watches/{watch_id}/validate", dependencies=[Depends(_require_watch_access)])
 async def api_validate_watch(
     watch_id: str,
     payload: WatchValidateIn | None = None,
@@ -958,12 +1018,13 @@ async def api_validate_watch(
     detail = await get_watch_detail(session, watch_id)
     if detail is None:
         raise CodedHTTPException(404, f"找不到监控任务「{watch_id}」", "watch_not_found")
-    cfg = {**(detail.get("draft_config") or {}), **(payload.config if (payload and payload.config) else {})}
+    edits = await _watch_config(session, payload.config if payload else None)
+    cfg = merge_watch_config(detail.get("draft_config") or {}, edits)
     cfg.setdefault("metric_key", detail["metric_key"])
-    return await validate_watch_config(session, config=cfg, principal=deps.current_principal())
+    return _watch_view(await validate_watch_config(session, config=cfg, principal=deps.current_principal()))
 
 
-@router.get("/watches/{watch_id}/versions")
+@router.get("/watches/{watch_id}/versions", dependencies=[Depends(_require_watch_access)])
 async def api_list_watch_versions(
     watch_id: str,
     session: AsyncSession = Depends(get_session),
@@ -971,10 +1032,10 @@ async def api_list_watch_versions(
     detail = await get_watch_detail(session, watch_id)
     if detail is None:
         raise CodedHTTPException(404, f"找不到监控任务「{watch_id}」", "watch_not_found")
-    return {"watch_id": watch_id, "items": await list_watch_versions(session, watch_id)}
+    return _watch_view({"watch_id": watch_id, "items": await list_watch_versions(session, watch_id)})
 
 
-@router.post("/watches/{watch_id}/versions", status_code=201)
+@router.post("/watches/{watch_id}/versions", status_code=201, dependencies=[Depends(_require_watch_access)])
 async def api_create_watch_version(
     watch_id: str,
     payload: WatchVersionCreateIn,
@@ -984,6 +1045,14 @@ async def api_create_watch_version(
 ) -> Any:
     principal = deps.current_principal()
     actor = deps.actor_of(x_actor) or principal.username or "monitoring_user"
+    detail = await get_watch_detail(session, watch_id)
+    if not detail:
+        raise CodedHTTPException(404, "找不到监控任务", "watch_not_found")
+    existing = detail.get("draft_config") or {}
+    origin = existing.get("_check_origin")
+    edits = await _watch_config(session, payload.config)
+    if origin:
+        edits = await _watch_config(session, merge_watch_config(existing, edits), run_id=origin)
     idem_req_id, cached = await _idempotency_begin(
         session,
         actor=actor,
@@ -998,7 +1067,7 @@ async def api_create_watch_version(
             session,
             watch_id=watch_id,
             expected_revision=payload.expected_revision,
-            config=payload.config,
+            config=edits,
             actor=actor,
             note=payload.note,
             principal=principal,
@@ -1020,6 +1089,7 @@ async def api_create_watch_version(
             await fail_idempotent_request(session, idem_req_id)
         raise CodedHTTPException(422, str(exc), exc.code, extra={"issues": exc.issues}) from None
 
+    out = _watch_view(out)
     if idem_req_id:
         await complete_idempotent_request(
             session,
@@ -1031,7 +1101,7 @@ async def api_create_watch_version(
     return JSONResponse(status_code=201, content=out)
 
 
-@router.post("/watches/{watch_id}/rollback", status_code=201)
+@router.post("/watches/{watch_id}/rollback", status_code=201, dependencies=[Depends(_require_watch_access)])
 async def api_rollback_watch(
     watch_id: str,
     payload: WatchRollbackIn,
@@ -1073,6 +1143,7 @@ async def api_rollback_watch(
             await fail_idempotent_request(session, idem_req_id)
         raise CodedHTTPException(422, str(exc), exc.code, extra={"issues": exc.issues}) from None
 
+    out = _watch_view(out)
     if idem_req_id:
         await complete_idempotent_request(
             session,
@@ -1084,7 +1155,7 @@ async def api_rollback_watch(
     return JSONResponse(status_code=201, content=out)
 
 
-@router.post("/watches/{watch_id}/state")
+@router.post("/watches/{watch_id}/state", dependencies=[Depends(_require_watch_access)])
 async def api_transition_watch_state(
     watch_id: str,
     payload: WatchStateChangeIn,
@@ -1130,6 +1201,7 @@ async def api_transition_watch_state(
             await fail_idempotent_request(session, idem_req_id)
         raise CodedHTTPException(422, str(exc), exc.code, extra={"issues": exc.issues}) from None
 
+    out = _watch_view(out)
     if idem_req_id:
         await complete_idempotent_request(
             session,
@@ -1141,7 +1213,7 @@ async def api_transition_watch_state(
     return out
 
 
-@router.post("/watches/{watch_id}/check", response_model=None)
+@router.post("/watches/{watch_id}/check", response_model=None, dependencies=[Depends(_require_watch_access)])
 async def api_manual_watch_check(
     watch_id: str,
     payload: WatchManualCheckIn | None = None,
@@ -1201,7 +1273,7 @@ async def api_manual_watch_check(
     return JSONResponse(status_code=202, content=job)
 
 
-@router.post("/watches/{watch_id}/replay", response_model=None)
+@router.post("/watches/{watch_id}/replay", response_model=None, dependencies=[Depends(_require_watch_access)])
 async def api_replay_watch(
     watch_id: str,
     payload: WatchReplayIn,
@@ -1268,7 +1340,7 @@ async def api_replay_watch(
     return JSONResponse(status_code=202, content=job)
 
 
-@router.get("/watches/{watch_id}/observations")
+@router.get("/watches/{watch_id}/observations", dependencies=[Depends(_require_watch_access)])
 async def api_list_watch_observations(
     watch_id: str,
     include_superseded: bool = Query(default=False),
@@ -1290,7 +1362,7 @@ async def api_list_watch_observations(
     )
 
 
-@router.get("/watches/{watch_id}/health")
+@router.get("/watches/{watch_id}/health", dependencies=[Depends(_require_watch_access)])
 async def api_watch_health(
     watch_id: str,
     session: AsyncSession = Depends(get_session),
@@ -1729,7 +1801,7 @@ async def api_metric_monitoring_context(
         raise CodedHTTPException(404, str(exc), "metric_not_found") from None
 
 
-@router.get("/watches/{watch_id}/context")
+@router.get("/watches/{watch_id}/context", dependencies=[Depends(_require_watch_access)])
 async def api_watch_monitoring_context(
     watch_id: str,
     search: str | None = Query(default=None),

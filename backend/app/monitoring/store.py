@@ -32,6 +32,7 @@ from app.db.portable import insert_ignore
 from app.monitoring.diagnose import authorize_diagnosis_access, resolve_diagnosis_scope
 from app.monitoring.evaluator import opt_float, opt_int
 from app.monitoring.observation_history import content_digest
+from app.monitoring.watch_context import from_check, merge_watch_config, published_watch_context
 from app.monitoring.policy import validate_policy_config
 from app.monitoring.quality import (
     _canonical_sha256,
@@ -355,6 +356,7 @@ async def validate_watch_config(
     *,
     config: Mapping[str, Any],
     principal: Any = None,
+    resolved: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Validate watch configuration, checking metric, source auth, scope, policy rules, cron & SQL hygiene."""
     issues: list[dict[str, Any]] = []
@@ -391,6 +393,9 @@ async def validate_watch_config(
         issues.append({"code": "monitoring_forbidden", "field": "execution_principal_ref", "blocking": True, "message": str(exc)})
         return {"valid": False, "issues": issues, "warnings": warnings}
 
+    config = merge_watch_config(await published_watch_context(session, metric), config)
+    if resolved is not None:
+        resolved.update(config)
     all_entities = await list_entities(session)
 
     # Validate scope strictly (reject arrays, bad JSON shapes, unknown dims, nonexistent object codes!)
@@ -453,7 +458,8 @@ async def validate_watch_config(
         ):
             warnings.append(r.to_dict())
 
-    if not config.get("reconcile_spec"):
+    spec = config.get("reconcile_spec")
+    if not isinstance(spec, Mapping) or not spec.get("fact_table"):
         warnings.append({
             "code": "no_reconcile_spec",
             "message": "未配置独立分子分母复算规范（reconcile_spec），运行时将标记为「未独立复算（观测级）」。",
@@ -521,6 +527,8 @@ async def validate_watch_config(
         "monitoring_target": norm_target,
         "target_preview": target_preview,
         "metric_snapshot": snap.to_dict(),
+        "has_reconcile_spec": isinstance(spec, Mapping) and bool(spec.get("fact_table")),
+        "calendar_ref": str(config.get("calendar") or config.get("calendar_ref") or ""),
         "actor": actor_label,
         "restricted": is_restricted,
         "permitted_source_count": len(permitted_source_ids) if permitted_source_ids is not None else None,
@@ -675,6 +683,7 @@ async def update_watch_draft(
     name: str | None = None,
     description: str | None = None,
     draft_config: Mapping[str, Any] | None = None,
+    principal: Any = None,
 ) -> dict[str, Any]:
     watch = await session.get(MetricWatch, watch_id)
     if watch is None:
@@ -688,13 +697,14 @@ async def update_watch_draft(
     if description is not None:
         updates["description"] = description.strip()
     if draft_config is not None:
-        merged = {**(watch.draft_config or {}), **dict(draft_config)}
+        merged = merge_watch_config(watch.draft_config or {}, draft_config)
         merged["metric_key"] = str(merged.get("metric_key") or watch.metric_key)
-        val = await validate_watch_config(session, config=merged)
+        val = await validate_watch_config(session, config=merged, principal=principal)
         bad_patch = [
             i
             for i in val["issues"]
             if i.get("code") in (
+                "invalid_budget", "monitoring_forbidden", "metric_not_found", "datasource_inactive",
                 "invalid_scope",
                 "invalid_monitoring_target",
                 "invalid_monitor_mode",
@@ -884,10 +894,10 @@ async def create_watch_version(
     if watch.state == "archived":
         raise MonitoringValidationError("已归档的监控任务不可新增版本", code="watch_archived")
 
-    merged_cfg = {**(watch.draft_config or {}), **(dict(config) if config else {})}
+    merged_cfg = merge_watch_config(watch.draft_config or {}, config or {})
     merged_cfg["metric_key"] = str(merged_cfg.get("metric_key") or watch.metric_key)
 
-    val = await validate_watch_config(session, config=merged_cfg, principal=principal)
+    val = await validate_watch_config(session, config=merged_cfg, principal=principal, resolved=merged_cfg)
     if not val["valid"]:
         raise MonitoringValidationError(
             val["issues"][0]["message"],
@@ -896,6 +906,9 @@ async def create_watch_version(
         )
 
     snap = val["metric_snapshot"]
+    # The initial freeze has resolved the authorized run. Later versions use
+    # their own stored configuration, independent of historical run access.
+    merged_cfg.pop("_check_origin", None)
     next_ver = int(watch.latest_version or 0) + 1
     eff_scope = val["resolved_scope"]
     tz_name = str(merged_cfg.get("timezone") or "Asia/Shanghai")
@@ -982,34 +995,7 @@ async def create_watch_version(
     if frozen_ev_meta:
         rule_to_store["_frozen_event_policy_meta"] = frozen_ev_meta
 
-    # Auto-inherit published model reconcile_spec when omitted so watches execute full independent verification!
-    eff_reconcile_spec: dict[str, Any] | None = (
-        dict(merged_cfg["reconcile_spec"]) if isinstance(merged_cfg.get("reconcile_spec"), Mapping) else None
-    )
-    if eff_reconcile_spec is None:
-        try:
-            metric_for_rs = await get_metric(session, snap["metric_key"])
-            if getattr(metric_for_rs, "owner_workspace_id", None):
-                from app.db.models_modeling import ModelingCandidate as _MC
-
-                pub_c = (
-                    await session.execute(
-                        select(_MC)
-                        .where(
-                            _MC.workspace_id == str(metric_for_rs.owner_workspace_id),
-                            _MC.kind == "metric",
-                            _MC.target_ref == metric_for_rs.key,
-                            _MC.status == "published",
-                        )
-                        .limit(1)
-                    )
-                ).scalar_one_or_none()
-                if pub_c is not None:
-                    raw_rs = ((pub_c.payload or {}).get("technical") or {}).get("reconcile_spec")
-                    if isinstance(raw_rs, Mapping) and raw_rs.get("fact_table"):
-                        eff_reconcile_spec = dict(raw_rs)
-        except Exception:  # noqa: BLE001
-            eff_reconcile_spec = None
+    eff_reconcile_spec = merged_cfg.get("reconcile_spec") if val["has_reconcile_spec"] else None
 
     ver_row = MetricWatchVersion(
         id=new_id(),
@@ -1528,13 +1514,14 @@ async def build_watch_draft_from_check_run(
         "notifications": [],
         "require_verified_trust": bool(vctx.get("require_verified_trust", False)),
     }
-    if not redact_technical and isinstance(vctx.get("reconcile_spec"), Mapping):
-        draft_cfg["reconcile_spec"] = dict(vctx["reconcile_spec"])
-
-    val = await validate_watch_config(session, config=draft_cfg, principal=principal)
+    draft_cfg = from_check(report, draft_cfg)
+    val = await validate_watch_config(session, config=draft_cfg, principal=principal, resolved=draft_cfg)
     if redact_technical:
         draft_cfg.pop("reconcile_spec", None)
-    next_preview = _compute_next_check_at(draft_cfg["schedule"], tz_name)
+    next_preview = _compute_next_check_at(
+        draft_cfg["schedule"], tz_name, rule_config=draft_cfg["rule"], baseline_config=draft_cfg["baseline"],
+        calendar_ref=draft_cfg.get("calendar_ref") or "", calendar_tags=draft_cfg["calendar_tags"],
+    )
     return {
         "from_check_run_id": run_id,
         "name": f"{metric_name}（{scope_label}）持续跟踪"[:180],
@@ -1558,6 +1545,8 @@ async def build_watch_draft_from_check_run(
             "valid": val.get("valid"),
             "issues": val.get("issues"),
             "warnings": val.get("warnings"),
+            "has_reconcile_spec": val.get("has_reconcile_spec"),
+            "calendar_ref": val.get("calendar_ref"),
             "budget_preview": val.get("budget_preview"),
         },
         "next_check_at_preview": next_preview.isoformat() if next_preview else None,

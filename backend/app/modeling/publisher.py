@@ -1180,6 +1180,7 @@ async def publish_workspace_candidates(
             "migrated_watches": [],
         }
         applied = {
+            "effective_business_settings": copy.deepcopy(ws_bs),
             "metrics_created": [],
             "metrics_updated": [],
             "published_metric_map": {},

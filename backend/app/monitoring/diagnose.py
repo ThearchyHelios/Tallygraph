@@ -41,6 +41,7 @@ from app.monitoring.claims import (
     validate_narrative_claims,
 )
 from app.monitoring.narrative import project_proposal
+from app.monitoring.watch_context import published_watch_context
 from app.monitoring.ai_runtime import generate_ai_assisted_narrative, resolve_monitoring_llm
 from app.providers.usage import Meter
 from app.monitoring.drilldown import (
@@ -200,6 +201,8 @@ async def execute_metric_diagnosis(
         eff_grain = "day"
 
     all_entities = await list_entities(session)
+    published = await published_watch_context(session, metric)
+    calendar_tags = req.calendar_tags if req.calendar_tags is not None else published.get("calendar_tags")
     spec_obj: ReconciliationSpec | None = None
     reconcile_spec_source = "none"
     if isinstance(req.reconcile_spec, ReconciliationSpec):
@@ -208,32 +211,9 @@ async def execute_metric_diagnosis(
     elif isinstance(req.reconcile_spec, Mapping) and req.reconcile_spec.get("fact_table"):
         spec_obj = ReconciliationSpec.from_mapping(req.reconcile_spec)
         reconcile_spec_source = req.reconcile_spec_source_override or "request"
-    elif getattr(metric, "owner_workspace_id", None):
-        # Auto-resolve published reconcile_spec from the owning ModelingWorkspace so published models
-        # automatically execute real independent numerator/denominator recomputation!
-        try:
-            from sqlalchemy import select as _sel
-            from app.db.models_modeling import ModelingCandidate as _MC
-
-            pub_cand = (
-                await session.execute(
-                    _sel(_MC)
-                    .where(
-                        _MC.workspace_id == str(metric.owner_workspace_id),
-                        _MC.kind == "metric",
-                        _MC.target_ref == metric.key,
-                        _MC.status == "published",
-                    )
-                    .limit(1)
-                )
-            ).scalar_one_or_none()
-            if pub_cand is not None:
-                raw_rs = ((pub_cand.payload or {}).get("technical") or {}).get("reconcile_spec")
-                if isinstance(raw_rs, Mapping) and raw_rs.get("fact_table"):
-                    spec_obj = ReconciliationSpec.from_mapping(raw_rs)
-                    reconcile_spec_source = "published_model"
-        except Exception:  # noqa: BLE001
-            spec_obj = None
+    elif published.get("reconcile_spec"):
+        spec_obj = ReconciliationSpec.from_mapping(published["reconcile_spec"])
+        reconcile_spec_source = "published_model"
 
     ref_metric: SemanticMetric | None = None
     ref_source: DataSource | None = None
@@ -292,7 +272,7 @@ async def execute_metric_diagnosis(
                 reference_metric=ref_metric,
                 reference_source=ref_source,
                 reconcile_spec=spec_obj,
-                calendar_tags=req.calendar_tags,
+                calendar_tags=calendar_tags,
                 base_definition_hash=req.base_definition_hash,
                 entities=all_entities,
             )
@@ -322,7 +302,10 @@ async def execute_metric_diagnosis(
             else None
         ),
         "expected_source": str(req.expected_source or ""),
-        "calendar_tags": dict(req.calendar_tags) if req.calendar_tags else None,
+        "calendar_tags": dict(calendar_tags) if calendar_tags else None,
+        "calendar_ref": published.get("calendar_ref"),
+        "calendar_rule": published.get("rule"),
+        "source_id": metric.source_id,
         "as_of_date": str(req.as_of_date) if req.as_of_date is not None else None,
         "timezone": str(req.timezone or "Asia/Shanghai"),
         "time_grain": eff_grain,
@@ -473,7 +456,7 @@ async def execute_metric_diagnosis(
             expected_source=req.expected_source,
             scope=eff_scope,
             scope_label=scope_label or "全量口径",
-            calendar_tags=req.calendar_tags,
+            calendar_tags=calendar_tags,
             blocked_by_trust=blocked_by_trust,
             reconcile_spec_source=reconcile_spec_source,
             unrecoverable_verification_note=req.unrecoverable_verification_note,
@@ -988,7 +971,7 @@ async def execute_metric_diagnosis(
         expected_source=req.expected_source,
         scope=eff_scope,
         scope_label=scope_label or "全量口径",
-        calendar_tags=req.calendar_tags,
+        calendar_tags=calendar_tags,
         blocked_by_trust=False,
         reconcile_spec_source=reconcile_spec_source,
     )
