@@ -69,6 +69,9 @@ APPROVAL_GRAPH = _chain(
     _node("start", "input", fields=[{"name": "question"}]),
     _sleep_code(1.0),
     _node("gate", "human", mode="approve", title="看一眼再接着"),
+    # Resume starts a new subscription segment. Give both viewers time to
+    # reconnect before the non-persistent token stream begins.
+    _node("after_approval", "code", language="python", code="import time; time.sleep(0.8); print('ok')"),
     _node("write", "llm", prompt="用三句话写一段说明"),
     _node("out", "output", fields=[{"name": "结果", "value": "{{ nodes.write.text }}"}]),
 )
@@ -231,6 +234,12 @@ class Stream:
         return [int(m["seq"]) for m in self.messages if m.get("seq") and m.get("type") not in ("llm.token",
                                                                                                 "llm.thinking.delta")]
 
+    async def reconnect(self) -> None:
+        assert self.messages[-1].get("type") == "stream.end"
+        assert self.messages[-1].get("status") == "interrupted"
+        self.url = self.url.split("?", 1)[0] + f"?after={max(self.seqs())}"
+        await self.start()
+
     async def ended(self, timeout: float = 30.0) -> None:
         assert self.task is not None
         await asyncio.wait_for(self.task, timeout=timeout)
@@ -271,11 +280,18 @@ async def test_2_live_events_across_workers_and_one_decision(workers):
 
         await _until(paused, what="停在审批上")
         await _until(lambda: _has(on_b, "run.interrupted"), what="B 上的流收到 run.interrupted")
+        await asyncio.gather(on_a.ended(), on_b.ended())
         # 同一个决定同时发给两个进程：只执行一次
         decided = await asyncio.gather(
             client.post(f"{a.base}/api/runs/{run_id}/resume", json={"response": {"approved": True}}),
             client.post(f"{b.base}/api/runs/{run_id}/resume", json={"response": {"approved": True}}))
         assert sorted(r.status_code for r in decided)[0] == 200, [r.text for r in decided]
+
+        async def resumed() -> Any:
+            return (await _run(client, a, run_id))["status"] in ("queued", "running")
+
+        await _until(resumed, what="审批之后进入下一执行段")
+        await asyncio.gather(on_a.reconnect(), on_b.reconnect())
 
         async def finished() -> Any:
             return (await _run(client, a, run_id))["status"] in ("succeeded", "failed")
