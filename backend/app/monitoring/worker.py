@@ -36,7 +36,6 @@ from app.db.models_monitoring import (
     MetricWatch,
     MetricWatchVersion,
 )
-from app.db.models_triggers import TriggerEvent
 from app.monitoring.diagnose import (
     DiagnosisRequest,
     authorize_diagnosis_access,
@@ -50,6 +49,7 @@ from app.monitoring.episodes import (
     record_recovery_on_incident,
     record_superseded_on_incident,
 )
+from app.monitoring.event_delivery import consume_data_events
 from app.monitoring.evaluator import (
     evaluate_watch_period,
     extract_full_calendar_policy,
@@ -1249,7 +1249,7 @@ async def monitoring_scheduler_tick(now: datetime | None = None) -> list[str]:
     """One scheduler tick for continuous metric watches (plugged into `app.scheduler.loop.process_due`).
 
     1. Claims cron-due watches (`state in ('shadow', 'active')` & `next_check_at <= now`).
-    2. Scans recent data-update `TriggerEvent`s (`table.version`, `source.changed`) for event-driven watches.
+    2. Claims undelivered data-update `TriggerEvent`s (`table.version`, `source.changed`) for event-driven watches.
     3. Claims & processes pending, retryable, and lease-expired (crash-recovered) observations.
     """
     ref_now = now or utcnow()
@@ -1313,81 +1313,8 @@ async def monitoring_scheduler_tick(now: datetime | None = None) -> list[str]:
         except Exception:  # noqa: BLE001 - single watch error never halts scheduler loop
             logger.exception("指标监控任务 %s 定时检查失败", wid)
 
-    # 2. Data-update triggered watches (reusing existing `trigger_events` table with 24h outage window & event dedupe!)
-    since = ref_now - timedelta(hours=24)
-    async with SessionLocal() as session:
-        recent_events = list(
-            (
-                await session.execute(
-                    select(TriggerEvent)
-                    .where(
-                        TriggerEvent.event.in_(("table.version", "source.changed")),
-                        TriggerEvent.occurred_at >= since,
-                    )
-                    .order_by(TriggerEvent.occurred_at.asc())
-                    .limit(100)
-                )
-            ).scalars().all()
-        )
-        if recent_events:
-            src_ids = {ev.subject_id for ev in recent_events if ev.subject_id}
-            active_watches = list(
-                (
-                    await session.execute(
-                        select(MetricWatch)
-                        .where(MetricWatch.state.in_(("shadow", "active")), MetricWatch.active_version.is_not(None))
-                    )
-                ).scalars().all()
-            )
-            for w in active_watches:
-                ver = (
-                    await session.execute(
-                        select(MetricWatchVersion).where(
-                            MetricWatchVersion.watch_id == w.id,
-                            MetricWatchVersion.version == w.active_version,
-                        )
-                    )
-                ).scalar_one_or_none()
-                if ver is None or ver.source_id not in src_ids:
-                    continue
-                if not bool((ver.schedule_config or {}).get("on_data_update", False)):
-                    continue
-                matching_events = [e for e in recent_events if e.subject_id == ver.source_id]
-                if not matching_events:
-                    continue
-                cand_refs = [f"{e.event}:{e.id}" for e in matching_events]
-                already_handled = set(
-                    (
-                        await session.execute(
-                            select(MetricObservation.trigger_ref).where(
-                                MetricObservation.watch_id == w.id,
-                                MetricObservation.trigger_ref.in_(cand_refs),
-                            )
-                        )
-                    ).scalars().all()
-                )
-                for ev_hit in matching_events:
-                    ev_ref = f"{ev_hit.event}:{ev_hit.id}"
-                    if ev_ref in already_handled:
-                        continue
-                    p_end = (ev_hit.payload or {}).get("period_end") if isinstance(ev_hit.payload, Mapping) else None
-                    try:
-                        await asyncio.wait_for(
-                            execute_watch_check(
-                                session,
-                                watch_id=w.id,
-                                target_period=str(p_end) if p_end else None,
-                                trigger_kind="data_event",
-                                trigger_ref=ev_ref,
-                                as_of_dt=ref_now,
-                                run_diagnosis_inline=False,
-                            ),
-                            timeout=45.0,
-                        )
-                        already_handled.add(ev_ref)
-                        handled.append(f"event:{w.id}:{ev_hit.id[:6]}")
-                    except Exception:  # noqa: BLE001
-                        logger.exception("指标监控任务 %s 数据更新触发检查失败", w.id)
+    # 2. Consume a bounded page of matching data changes for active watch versions.
+    handled.extend(await consume_data_events(ref_now, execute_watch_check))
 
     # 3. Claim & process pending, retryable, or lease-expired observations (crash recovery!)
     async with SessionLocal() as session:

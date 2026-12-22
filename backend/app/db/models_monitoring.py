@@ -167,6 +167,24 @@ class MetricWatchVersion(Base):
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
 
 
+class MetricEventReceipt(Base):
+    """每个监控版本独立消费来源事件。完成标记与观察去重、通用调度派发互不依赖。"""
+
+    __tablename__ = "metric_event_receipts"
+    watch_version_id: Mapped[str] = mapped_column(
+        ForeignKey("metric_watch_versions.id", ondelete="CASCADE"), primary_key=True,
+    )
+    event_id: Mapped[str] = mapped_column(
+        ForeignKey("trigger_events.id", ondelete="CASCADE"), primary_key=True, index=True,
+    )
+    state: Mapped[str] = mapped_column(String(16))  # claimed | completed | invalid
+    token: Mapped[str] = mapped_column(String(32))
+    lease_until: Mapped[datetime | None] = mapped_column(UTCDateTime, default=None)
+    claimed_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    #: 首轮扫描下界，用于在重启或积压超过 24 小时后继续消费。
+    covered_since: Mapped[datetime] = mapped_column(UTCDateTime)
+
+
 class MetricObservation(Base, TimestampMixin):
     """单次监控观察记录（去重、并发认领租约、失败重试、数据修订取代链）。"""
 
