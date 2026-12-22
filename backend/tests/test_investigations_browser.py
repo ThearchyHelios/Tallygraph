@@ -10,6 +10,8 @@ from fastapi import FastAPI
 import pytest
 import uvicorn
 
+from app.db import base
+from app.db.models import DataSource
 from app.main import app
 from app.web import mount_web
 from tests.test_monitoring_facts import diagnosis
@@ -20,12 +22,21 @@ from tests.test_watch_context import watch_source  # noqa: F401
 @pytest.mark.asyncio
 async def test_chromium_investigation(watch_source, tmp_path, monkeypatch):
     monkeypatch.setenv("AGENTLAB_MONITORING_INVESTIGATIONS", "1")
-    _, client, _, key = watch_source
+    _, client, source, key = watch_source
     run = (await diagnosis(client, key))["diagnosis_run_id"]
     root = Path(__file__).resolve().parents[2]
     out = Path(os.getenv("AGENTLAB_INVESTIGATION_OUT", tmp_path))
     out.mkdir(parents=True, exist_ok=True)
     static = FastAPI()
+
+    @static.post("/test-only/revoke")
+    async def revoke():
+        async with base.SessionLocal() as db:
+            row = await db.get(DataSource, source)
+            row.enabled = False
+            await db.commit()
+        return {"disabled": True}
+
     mount_web(static, Path(os.environ["AGENTLAB_INVESTIGATION_DIST"]).resolve())
 
     async def local(scope, receive, send):

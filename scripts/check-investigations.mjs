@@ -10,7 +10,7 @@ const base = 'http://127.0.0.1:' + port
 const browser = await chromium.launch({ executablePath: resolveChrome(), headless: true })
 const errors = []
 const log = { browser: browser.version(), run }
-const page = await browser.newPage({ viewport: { width: 1440, height: 960 }, serviceWorkers: 'block' })
+const page = await browser.newPage({ viewport: { width: 1440, height: 960 }, serviceWorkers: 'block', timezoneId: 'Asia/Shanghai' })
 page.setDefaultTimeout(10000)
 page.on('pageerror', e => errors.push(e.name))
 await page.route('**/*', r => r.request().url().startsWith(base + '/') ? r.continue() : r.abort())
@@ -49,10 +49,32 @@ try {
   log.stopped = await panel.innerText()
   assert(log.stopped.includes('反证') && log.stopped.includes('支持') && log.stopped.includes('待补'))
   await panel.getByLabel('逐步执行').uncheck()
+  await panel.getByLabel('补充时间记录').check()
+  for (const [name, value] of Object.entries({
+    记录时间: '2026-11-30T20:00', 计划开始: '2026-11-30T15:00', 计划结束: '2026-11-30T16:00',
+    中断开始: '2026-11-30T17:00', 中断结束: '2026-11-30T18:00',
+  })) await panel.getByLabel(name, { exact: true }).fill(value)
   const next = await send('新建调查修订', '/investigations')
   assert.equal(next.previous_id, id)
   await panel.getByText(/核查受限|已完成/).first().waitFor()
   log.newRevision = await panel.innerText()
+  assert(log.newRevision.includes('中断均在计划活动时段之外'))
+  assert(!/factor\.\d|dimension\.\d|base、target/.test(log.newRevision))
+  const list = base + '/api/monitoring/checks/' + run + '/investigations'
+  await page.route(list, r => r.fulfill({ status: 503, json: { detail: 'test_only_unavailable' } }), { times: 1 })
+  await action('刷新调查').click()
+  await panel.getByRole('alert').waitFor()
+  log.transient = await panel.innerText()
+  assert(!log.transient.includes('中断均在计划活动时段之外'))
+  await action('刷新调查').click()
+  await panel.getByText(/中断均在计划活动时段之外/).waitFor()
+  const disabled = await page.request.post(base + '/test-only/revoke')
+  assert(disabled.ok())
+  const refused = page.waitForResponse(r => r.url() === list && r.status() === 403)
+  await action('刷新调查').click()
+  log.revoked = (await refused).status()
+  await panel.waitFor({ state: 'detached' })
+  assert(!(await page.locator('body').innerText()).includes('中断均在计划活动时段之外'))
   assert.deepEqual(errors, [])
   writeFileSync(join(out, 'browser.json'), JSON.stringify(log, null, 2))
 } catch (e) {

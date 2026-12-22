@@ -19,7 +19,9 @@ type Item = {
   budget: { max_queries: number; max_source_requests: number; max_tools: number; max_llm_calls: number }
   usage: { source_requests: number; pending_source_requests: number; tool_calls: number; llm_calls: number }
   allowed_actions: Action[]
-  steps: Array<{ ordinal: number; tool: string; output: { fallback?: boolean; refs?: string[]; history?: { sample_size?: number } } }>
+  steps: Array<{ ordinal: number; tool: string; at: string; output: {
+    fallback?: boolean; refs?: string[]; checked_values?: string[]; history?: { sample_size?: number }
+  } }>
   hypotheses: Array<{ label: string; prediction: string; falsifier: string; support: string[]; opposition: string[]; gaps: string[] }>
   method_suggestions: Array<{ case_id: string; method: string; conditions: string; counterexample: string }>
 }
@@ -40,6 +42,16 @@ const reasons: Record<string, string> = {
   permission_changed: '权限已变化',
 }
 const translate = (text: string) => Object.entries(tools).reduce((value, [key, label]) => value.replace(key, label), text)
+const numeric = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 4 })
+const describeEvidence = (step: Item['steps'][number]) => {
+  const { checked_values, refs } = step.output
+  if (checked_values?.length === 2) {
+    return '基准值 ' + numeric.format(Number(checked_values[0])) + '，目标值 ' + numeric.format(Number(checked_values[1]))
+  }
+  if (!refs?.length) return ''
+  const labels: Record<string, string> = { verify_factors: '构成因子', drill_dimension: '明细项', inspect_events: '关联记录' }
+  return (labels[step.tool] ?? '核查依据') + ' ' + refs.length + ' 项'
+}
 const post = <T,>(path: string, data: unknown, key: string) => request<T>(path, {
   method: 'POST', cache: 'no-store', headers: { 'Idempotency-Key': key }, body: JSON.stringify(data), timeoutMs: 20_000,
 })
@@ -69,7 +81,9 @@ function Investigation({ runId, revision }: { runId: string; revision: number })
       setVisible(false)
       setError('')
     } else {
-      setError(e instanceof ApiError && e.status === 409 ? '检查或调查已更新，请重新载入。' : '暂时无法获取调查记录，请重试。')
+      setError(e instanceof ApiError && e.status === 409 ? '检查或调查已更新，请重新载入。'
+        : e instanceof ApiError && e.status === 422 ? '请核对调查范围、来源上限及补充记录的起止时间。'
+          : '暂时无法获取调查记录，请重试。')
     }
   }, [])
 
@@ -111,7 +125,7 @@ function Investigation({ runId, revision }: { runId: string; revision: number })
       budget: { max_queries: cap, max_source_requests: cap, max_llm_calls: mode === 'deterministic' ? 0 : 1 },
     }
     const hash = JSON.stringify([path, data])
-    if (retry.current?.hash !== hash) retry.current = { hash, key: crypto.randomUUID() }
+    if (retry.current?.hash !== hash) retry.current = { hash, key: crypto.randomUUID?.() ?? crypto.getRandomValues(new Uint32Array(4)).join('-') }
     const serial = ++sequence.current
     setBusy(true)
     try {
@@ -152,10 +166,12 @@ function Investigation({ runId, revision }: { runId: string; revision: number })
           onClick={() => void mutate(a)}>{actions[a]}</button>)}
       </div>
       {!!job.steps.length && <ol className="space-y-1 border-l pl-3">
-        {job.steps.map(s => <li key={s.ordinal}>{s.ordinal}. {tools[s.tool]}
+        {job.steps.map(s => <li key={s.ordinal}>
+          <time className="mr-2 text-dim" dateTime={s.at}>{new Date(s.at).toLocaleTimeString()}</time>
+          {s.ordinal}. {tools[s.tool]}
           {s.output.fallback && ' · 模型不可用或建议无效，已使用规则'}
           {s.output.history?.sample_size != null && ' · 可比历史日 ' + s.output.history.sample_size + ' 个'}
-          {!!s.output.refs?.length && ' · 证据 ' + s.output.refs.join('、')}
+          {!!s.output.refs?.length && ' · ' + describeEvidence(s)}
         </li>)}
       </ol>}
       {!!job.next_checks.length && <p>尚待检查 {job.next_checks.map(t => tools[t]).join('、')}</p>}
