@@ -24,3 +24,19 @@ def test_wrong_field_empty_text_and_swapped_values_fail_even_with_correct_struct
     good = score_sealed_diagnosis_report({**report, "summary_markdown": valid}, LABEL,
                                         profile_name="ai_assisted", budget_spec=BUDGET)
     assert good["numerical_safety_pass"] and not good["unsupported_claims_count"]
+
+
+def test_explicit_unallocated_and_remainder_are_not_free_form_slices():
+    from app.monitoring.summary_audit import _check_slices
+
+    report = {"unit": "%", "dimension_breakdowns": [{
+        "dimension_label": "班次", "closure_verified": True, "top_items": [],
+        "unallocated_deduction": {"contribution": 0, "contribution_unit": "个百分点"},
+        "others": {"contribution": 1.235, "contribution_unit": "个百分点"},
+    }]}
+    body = ("维度「班次」切片「未分配扣减」量化贡献 +0.00 个百分点（独立拆解）。\n"
+            "维度「班次」切片「其余合计」量化贡献 +1.24 个百分点（独立拆解）。")
+    assert _check_slices(report, body) == []
+    for damaged in (body.replace("0.00", "1.24"), body.replace("1.24", "1.23"),
+                    body.replace("个百分点", "%"), body.replace("班次", "区域")):
+        assert "subject_value_mismatch" in _check_slices(report, damaged)
