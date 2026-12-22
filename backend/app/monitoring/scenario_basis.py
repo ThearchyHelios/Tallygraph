@@ -8,10 +8,7 @@ import os
 
 from agentlab_harness.decision.model import DecisionModel, FactDef, UiMetricSpec
 
-from sqlalchemy import select
-
 from app.core.coded import CodedHTTPException
-from app.db.models import DataSource
 from app.monitoring.projection import resolve_report
 from app.monitoring.quality import _canonical_sha256 as fingerprint, _round_dec, reconcile_ratio_values
 
@@ -119,7 +116,8 @@ def baseline(report: dict, bundle: dict | None) -> tuple[dict | None, list[str]]
         "target_period", "base_period", "timezone", "calendar_revision", "as_of_utc", "data_revision",
         "observation_id", "watch_version", "workspace_id", "boundary_id",
     )}
-    result.update(verification_hash=fingerprint(report["verification_context"]),
+    result.update(source_versions=fingerprint(ctx["source_policies"]),
+                  verification_hash=fingerprint(report["verification_context"]),
                   run_id=ctx["source_run_id"], report_artifact=report["report_artifact"],
                   fact_bundle=report["fact_bundle"], model_ref=MODEL_REF, fact_id=fact["fact_id"],
                   numerator=n, denominator=d, value=str(ratio), display=_round_dec(ratio), unit="percent")
@@ -130,14 +128,6 @@ def baseline(report: dict, bundle: dict | None) -> tuple[dict | None, list[str]]
 async def read_basis(session, run_id, principal):
     identity(principal)
     report, bundle = await resolve_report(session, run_id=run_id, principal=principal)
-    card, gaps = baseline(report, bundle)
-    if card:
-        # A changed connection, schema, or access configuration requires new confirmation.
-        # Data content is sealed by the observation revision in resolve_report.
-        ctx = bundle["context"]
-        ids = ctx.get("source_ids") or [ctx["source_id"]]
-        versions = await session.execute(select(DataSource.id, DataSource.updated_at)
-                                         .where(DataSource.id.in_(ids)).order_by(DataSource.id))
-        card["source_versions"] = fingerprint([(key, at.isoformat()) for key, at in versions])
-        card["fingerprint"] = fingerprint({k: v for k, v in card.items() if k != "fingerprint"})
-    return card, gaps
+    # resolve_report checks connection identities and snapshot revisions. Refreshing
+    # catalog statistics on an unchanged source must not invalidate a signed sheet.
+    return baseline(report, bundle)

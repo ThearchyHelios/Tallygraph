@@ -40,6 +40,9 @@ async def test_frozen_basis_reads_verified_period_only(watch_source, scenarios, 
     await session.commit()
     old = (await client.get(endpoint)).json()
     assert old["state"] == "unsupported" and not old.get("baseline")
+    logged_in = deps.Principal(username="assigned", user_id="assigned", role="builder", mode="local", verified=True)
+    monkeypatch.setattr(deps, "current_principal", lambda: logged_in)
+
     async def revoked(*_):
         return False
     monkeypatch.setattr(deps, "can_read_run", revoked)

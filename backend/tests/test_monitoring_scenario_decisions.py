@@ -160,7 +160,7 @@ async def test_pending_must_be_revalidated(watch_source, scenarios, monkeypatch,
         (await session.get(User,proposer.user_id)).disabled=True
         await session.commit()
     elif changed=="source":
-        (await session.get(DataSource,source)).name="updated_source"
+        (await session.get(DataSource,source)).current_snapshot_id = "0" * 64
         await session.commit()
     else:
         monkeypatch.setenv("AGENTLAB_MONITORING_SCENARIOS","0")
@@ -212,3 +212,20 @@ async def test_reconcile_approval_with_current_counts(watch_source, scenarios, m
     assert not current["decision"]["approved"]
     task = await session.get(Task, pending["approval_task_id"], populate_existing=True)
     assert task.status == ("pending" if change == "unavailable" else "cancelled")
+
+
+@pytest.mark.asyncio
+async def test_catalog_refresh_is_not_a_new_data_snapshot(watch_source, scenarios, monkeypatch):
+    from app.db.base import utcnow
+    from app.db.models import DataSource
+
+    session, client, source, key = watch_source
+    _, reviewer, _ = await participants(session, monkeypatch)
+    _, _, _, _, _, review, action = await request_approval(client, key)
+    connection = await session.get(DataSource, source)
+    connection.schema_synced_at = utcnow()
+    await session.commit()
+    monkeypatch.setattr(deps, "current_principal", lambda: reviewer)
+    result = await client.post(review, json=action, headers=headers())
+    assert result.status_code == 200, result.text
+    assert result.json()["approved"]

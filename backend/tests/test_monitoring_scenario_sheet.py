@@ -53,6 +53,9 @@ async def test_freeze_and_reauthorize_on_retry(watch_source, scenarios, monkeypa
     assert (await client.get(f"scenarios/{second['id']}")).json()["state"] == "needs_revalidation"
     assert (await client.post(url, json=dict(req, prior_revision=2), headers=headers())).status_code == 409
 
+    logged_in = deps.Principal(username="assigned", user_id="assigned", role="builder", mode="local", verified=True)
+    monkeypatch.setattr(deps, "current_principal", lambda: logged_in)
+
     async def revoked(*_):
         return False
     monkeypatch.setattr(deps, "can_read_run", revoked)
