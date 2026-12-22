@@ -24,7 +24,19 @@ _admit: ContextVar[Callable[[bool], None] | None] = ContextVar("source_request_a
 @contextmanager
 def source_request_guard(admit: Callable[[bool], None]) -> Iterator[None]:
     """Bind a synchronous check-and-debit callback to this task and its children."""
-    token = _admit.set(admit)
+    parent = _admit.get()
+    if parent is None or parent == admit:
+        effective = admit
+    else:
+        # Nested ledgers must not replace the root deadline or its remaining
+        # allowance. Check both before charging either. No await in between.
+        def effective(debit: bool) -> None:
+            parent(False)
+            admit(False)
+            if debit:
+                parent(True)
+                admit(True)
+    token = _admit.set(effective)
     try:
         yield
     finally:
