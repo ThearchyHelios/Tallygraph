@@ -2391,7 +2391,7 @@ async def run_workspace_analysis(
                     compiled = compile_executable_metric_from_rules(
                         bp,
                         {
-                            "cross_day_attribution": "shift_start_date",
+                            "cross_day_attribution": "business_date",
                             "deduction_date_rule": "occurrence_date" if bp.get("deduction") else "",
                             "capacity_dedup_rule": "pre_aggregate_by_grain",
                         },
@@ -2789,6 +2789,22 @@ async def run_workspace_analysis(
             )
             questions_created.append(f"event_type_col_{ev_amb['table_name']}")
 
+    # For imported, custom SQL do not pretend that an unsupported change
+    # has been applied. Keeping the governed definition is an explicit choice.
+    root_metric = (await session.scalars(select(ModelingCandidate).where(
+        ModelingCandidate.workspace_id == workspace_id, ModelingCandidate.kind == "metric",
+        ModelingCandidate.candidate_key == primary_metric_key,
+    ))).first() if primary_metric_key else None
+    root_tech = ((root_metric.payload or {}).get("technical") or {}) if root_metric else {}
+    root_blueprint = root_tech.get("semantic_blueprint") or {}
+    keep_existing = not root_blueprint and bool(root_tech.get("origin_live_id"))
+    keep_options = [{
+        "key": "keep_existing",
+        "label": "保留现有受管公式，本次不修改这项规则",
+        "business_effect": "原公式无法自动改写。若要改变规则，请先由搭建者补齐映射。",
+        "rule_patch": {},
+    }] if keep_existing else []
+
     # Axis 1: Cross-midnight shift / cross-day attribution conflict (ONLY when metrics exist!)
     ev_shift_start = _find_line_evidence(docs, ("开班日", "班次开始日", "开始日期", "起始日", "按开班", "发货日", "下单日"))
     ev_shift_end = _find_line_evidence(docs, ("结束日", "下班日", "交班日", "跨零点归入次日", "签收日", "入账日"))
@@ -2807,11 +2823,19 @@ async def run_workspace_analysis(
                 "检测到两份业务资料或实际数据中存在跨过 00:00 的记录，不同归属日期会直接影响每日统计值与上周同日对比基准。"
                 "请按现场核算习惯选择统一归属口径。"
             ),
-            recommended_option="shift_start_date",
-            options=[
+            recommended_option="keep_existing" if keep_existing else (
+                "shift_start_date" if root_blueprint.get("start_ts_column") else "business_date"
+            ),
+            options=[*keep_options,
+                {
+                    "key": "business_date",
+                    "label": "使用来源已核定的业务日期",
+                    "business_effect": "按来源业务日期分组。仅在来源已完成归期时使用，不根据起止时间重新推算。",
+                    "rule_patch": {"cross_day_attribution": "business_date"},
+                },
                 {
                     "key": "shift_start_date",
-                    "label": "归入开班/发生起始日（推荐）",
+                    "label": "归入完整区间的起始日",
                     "business_effect": "20:00 至次日 08:00 的夜班计入 20:00 所在生产日，与排产计划日保持一致",
                     "rule_patch": {"cross_day_attribution": "shift_start_date"},
                 },
@@ -2855,11 +2879,11 @@ async def run_workspace_analysis(
                 "若扣减表缺少与统计期的日期对齐条件，次日或历史期间的报废记录会混入当日分子，造成指标被严重拉低。"
                 "下方展示两种口径在样例数据上的计算差异，请确认业务标准口径。"
             ),
-            recommended_option="occurrence_date",
-            options=[
+            recommended_option="keep_existing" if keep_existing else "occurrence_date",
+            options=[*keep_options,
                 {
                     "key": "occurrence_date",
-                    "label": "按生产/业务发生日归属并严格限定统计期（推荐）",
+                    "label": "按生产/业务发生日归属并严格限定统计期",
                     "business_effect": "当日只扣减归属当日的报废/异常记录，杜绝跨期数据混入",
                     "rule_patch": {"deduction_date_rule": "occurrence_date"},
                 },
@@ -2898,11 +2922,11 @@ async def run_workspace_analysis(
                 f"数据探查发现同一对象同日最多存在 {probe_findings.get('max_rows_per_object_day', 2)} 条明细记录。"
                 "若每条记录都直接累加一整天（24 小时）理论产能，会导致分母翻倍、指标腰斩。"
             ),
-            recommended_option="pre_aggregate_by_grain",
-            options=[
+            recommended_option="keep_existing" if keep_existing else "pre_aggregate_by_grain",
+            options=[*keep_options,
                 {
                     "key": "pre_aggregate_by_grain",
-                    "label": "按对象×日期×班次预聚合，每个班次仅计本班理论产能（推荐）",
+                    "label": "按对象×日期×班次预聚合，每个班次仅计本班理论产能",
                     "business_effect": "无论当日拆成几条工单/班次记录，全天理论产能恒为 24 小时口径，杜绝重复累计",
                     "rule_patch": {"capacity_dedup_rule": "pre_aggregate_by_grain"},
                 },

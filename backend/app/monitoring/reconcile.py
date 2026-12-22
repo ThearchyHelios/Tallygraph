@@ -121,6 +121,31 @@ async def _run_readonly_probe(source: DataSource, sql: str) -> tuple[list[str], 
     return list(res.columns), [list(r) for r in res.rows]
 
 
+def fact_period_source(source: DataSource, spec: ReconciliationSpec) -> tuple[str, str]:
+    """Retain raw rows for independent probes. Assign dates via a partition
+    rather than the metric SQL's grouped aggregates. Never splice user SQL.
+    """
+    table = _format_table_ref(source, spec.fact_table)
+    plan = spec.period_assignment
+    if plan is None or plan.strategy == "business_date":
+        if plan and plan.column != spec.period_column:
+            raise ValueError("Inconsistent business date binding")
+        return table, _format_col_ref(source, spec.fact_table, spec.period_column)
+    if tuple(plan.identity) != (spec.period_column, *[c for c in spec.grain_columns if c != spec.period_column]):
+        raise ValueError("Inconsistent interval grain")
+    meta = ((source.schema_cache or {}).get("tables") or {}).get(spec.fact_table) or {}
+    if any(str(c.get("name") or "").lower() == "_al_period" for c in meta.get("columns") or []):
+        raise ValueError("Reserved period alias conflicts with an existing column")
+    keys = ", ".join(_format_col_ref(source, spec.fact_table, c) for c in plan.identity)
+    time_col = _format_col_ref(source, spec.fact_table, plan.column)
+    op = "MIN" if plan.strategy == "interval_start" else "MAX"
+    return (
+        f"(SELECT raw_rows.*, SUBSTR(CAST({op}({time_col}) OVER (PARTITION BY {keys}) AS TEXT), "
+        f"1, 10) AS _al_period FROM {table} raw_rows)",
+        "_al_period",
+    )
+
+
 async def _probe_reconciliation_spec_for_period(
     source: DataSource,
     spec: ReconciliationSpec,
@@ -147,8 +172,8 @@ async def _probe_reconciliation_spec_for_period(
         return telemetry
 
     _validate_column_identifier(spec.period_column, field="reconcile_spec.period_column", allow_qualified=True)
-    q_fact = _format_table_ref(source, spec.fact_table)
-    q_pcol = _format_col_ref(source, spec.fact_table, spec.period_column)
+    q_fact, q_pcol = fact_period_source(source, spec)
+    unaliased = q_fact + " period_rows" if q_fact.startswith("(") else q_fact
     p_bucket = _date_bucket_expr(q_pcol, grain, source.kind, temporal_kind="text")
     p_lit = _sql_literal(period, dialect=source.kind)
 
@@ -164,18 +189,42 @@ async def _probe_reconciliation_spec_for_period(
             _validate_column_identifier(gc, field="reconcile_spec.grain_columns", allow_qualified=True)
         q_grain = [_format_col_ref(source, spec.fact_table, gc) for gc in spec.grain_columns]
         null_cond = " OR ".join(f"{c} IS NULL" for c in q_grain)
+        # The date aggregate ignores NULLs. Inspect all endpoints, including
+        # wholly unassigned intervals in the requested source bucket. Never
+        # use the source date to silently assign such records to the metric.
+        probe_where, invalid = where_sql, "1=0"
+        assignment = spec.period_assignment
+        if assignment and assignment.identity:
+            endpoint = _format_col_ref(source, spec.fact_table, assignment.column)
+            origin = _format_col_ref(source, spec.fact_table, spec.period_column)
+            original_bucket = _date_bucket_expr(origin, grain, source.kind, temporal_kind="text")
+            invalid = f"{endpoint} IS NULL OR LENGTH(CAST({endpoint} AS TEXT)) < 10 OR {q_pcol} IS NULL"
+            if assignment.strategy == "interval_start":
+                invalid += f" OR {q_pcol} <> SUBSTR(CAST({origin} AS TEXT), 1, 10)"
+            probe_where = " AND ".join([
+                f"({fact_where[0]} OR ({original_bucket} = {p_lit} AND ({invalid})))", *fact_where[1:],
+            ])
         dup_sql = (
             f"SELECT COUNT(*) AS total_rows, "
-            f"SUM(CASE WHEN {null_cond} THEN 1 ELSE 0 END) AS null_grain_rows "
-            f"FROM {q_fact} WHERE {where_sql}"
+            f"SUM(CASE WHEN {null_cond} THEN 1 ELSE 0 END) AS null_grain_rows, "
+            f"SUM(CASE WHEN {invalid} THEN 1 ELSE 0 END) AS invalid_intervals "
+            f"FROM {unaliased} WHERE {probe_where}"
         )
         _, rows = await _run_readonly_probe(source, dup_sql)
         total_rows = int(rows[0][0] or 0) if rows else 0
         null_grain_rows = int(rows[0][1] or 0) if rows else 0
+        if rows and int(rows[0][2] or 0):
+            checks.append(DataQualityCheck(
+                code="interval_time_conflict", category="granularity", status="fail", blocking=True,
+                issue_category="insufficient_data", period=period,
+                message=f"统计期 {period} 有区间时间缺失或与业务日期冲突，请核对归期依据。",
+                details={"invalid_rows": int(rows[0][2])},
+            ))
+            return telemetry
 
         grp_sql = (
             f"SELECT COUNT(*) FROM ("
-            f"SELECT {', '.join(q_grain)} FROM {q_fact} WHERE {where_sql} "
+            f"SELECT {', '.join(q_grain)} FROM {unaliased} WHERE {where_sql} "
             f"GROUP BY {', '.join(q_grain)}"
             f") _g"
         )
@@ -209,7 +258,7 @@ async def _probe_reconciliation_spec_for_period(
             q_ent = [_format_col_ref(source, spec.fact_table, ec) for ec in entity_cols]
             ent_sql = (
                 f"SELECT MAX(cnt) FROM ("
-                f"SELECT COUNT(*) AS cnt FROM {q_fact} WHERE {where_sql} "
+                f"SELECT COUNT(*) AS cnt FROM {unaliased} WHERE {where_sql} "
                 f"GROUP BY {', '.join(q_ent)}"
                 f") _eg"
             )
@@ -245,7 +294,7 @@ async def _probe_reconciliation_spec_for_period(
                     q_split = [_format_col_ref(source, spec.fact_table, sc_col) for sc_col in spec.split_row_key_columns]
                     split_sql = (
                         f"SELECT COUNT(*) FROM ("
-                        f"SELECT {', '.join(q_split)} FROM {q_fact} WHERE {where_sql} "
+                        f"SELECT {', '.join(q_split)} FROM {unaliased} WHERE {where_sql} "
                         f"GROUP BY {', '.join(q_split)}"
                         f") _sg"
                     )
@@ -328,7 +377,7 @@ async def _probe_reconciliation_spec_for_period(
         q_dgrp = [_format_col_ref(source, spec.fact_table, dg_col) for dg_col in spec.denominator_dedup_grain]
         cap_conf_sql = (
             f"SELECT COUNT(*) FROM ("
-            f"SELECT {', '.join(q_dgrp)} FROM {q_fact} WHERE {where_sql} "
+            f"SELECT {', '.join(q_dgrp)} FROM {unaliased} WHERE {where_sql} "
             f"GROUP BY {', '.join(q_dgrp)} "
             f"HAVING COUNT(DISTINCT {q_dcap}) > 1"
             f") _cc"
@@ -356,7 +405,7 @@ async def _probe_reconciliation_spec_for_period(
     if spec.sub_grain_column:
         _validate_column_identifier(spec.sub_grain_column, field="reconcile_spec.sub_grain_column", allow_qualified=True)
         q_sub = _format_col_ref(source, spec.fact_table, spec.sub_grain_column)
-        sub_sql = f"SELECT DISTINCT {q_sub} FROM {q_fact} WHERE {where_sql} AND {q_sub} IS NOT NULL ORDER BY 1"
+        sub_sql = f"SELECT DISTINCT {q_sub} FROM {unaliased} WHERE {where_sql} AND {q_sub} IS NOT NULL ORDER BY 1"
         _, s_rows = await _run_readonly_probe(source, sub_sql)
         observed = [str(r[0]).strip() for r in s_rows if r and r[0] is not None]
         calc.observed_sub_grains = observed
@@ -402,7 +451,7 @@ async def _probe_reconciliation_spec_for_period(
         q_rc = _format_col_ref(source, spec.fact_table, req_col)
         pos_sql = (
             f"SELECT SUM(CASE WHEN {q_rc} IS NULL OR {q_rc} <= 0 THEN 1 ELSE 0 END) "
-            f"FROM {q_fact} WHERE {where_sql}"
+            f"FROM {unaliased} WHERE {where_sql}"
         )
         _, p_rows = await _run_readonly_probe(source, pos_sql)
         bad_cnt = int(p_rows[0][0] or 0) if p_rows else 0
@@ -433,7 +482,7 @@ async def _probe_reconciliation_spec_for_period(
                 f"{_format_col_ref(source, spec.master_table, f'm.{m_col}')}"
             )
         f_where_aliased = [
-            f"{_date_bucket_expr(_format_col_ref(source, spec.fact_table, f'f.{spec.period_column}'), grain, source.kind, temporal_kind='text')} = {p_lit}"
+            f"{_date_bucket_expr(f'f.{q_pcol}', grain, source.kind, temporal_kind='text')} = {p_lit}"
         ]
         if spec.valid_filter_sql:
             f_where_aliased.append(f"({spec.valid_filter_sql})")
@@ -599,7 +648,7 @@ async def _probe_reconciliation_spec_for_period(
             ]
             m_join = f" LEFT JOIN {q_master} m ON {' AND '.join(on_parts)}"
         f_where_ind = [
-            f"{_date_bucket_expr(_format_col_ref(source, spec.fact_table, f'{fact_alias}.{spec.period_column}'), grain, source.kind, temporal_kind='text')} = {p_lit}"
+            f"{_date_bucket_expr(f'{fact_alias}.{q_pcol}', grain, source.kind, temporal_kind='text')} = {p_lit}"
         ]
         if spec.valid_filter_sql:
             f_where_ind.append(f"({spec.valid_filter_sql})")

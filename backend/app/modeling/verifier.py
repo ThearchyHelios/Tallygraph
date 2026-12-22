@@ -400,7 +400,7 @@ async def _eval_metric_grouped_matrix(
     """Batch-evaluate `(period, group_tuple) -> {value, numerator, denominator, zero_denominator}` in read-only SQL."""
     from app.data.guard import check as guard_check
     from app.data.semantic_metrics import _date_bucket_expr, _format_col_ref, _format_table_ref, _sql_literal
-    from app.monitoring.reconcile import _build_scope_where
+    from app.monitoring.reconcile import _build_scope_where, fact_period_source
 
     if not periods:
         return {"ok": False, "error": "缺少校验日期范围", "by_key": {}, "truncated": False}
@@ -462,8 +462,8 @@ async def _eval_metric_grouped_matrix(
         try:
             spec = ReconciliationSpec.from_mapping(reconcile_spec_raw)
             if spec.numerator_sql and spec.denominator_sql:
-                q_fact = _format_table_ref(source, spec.fact_table)
-                q_p = _format_col_ref(source, spec.fact_table, f"f.{spec.period_column}")
+                q_fact, period_col = fact_period_source(source, spec)
+                q_p = f"f.{period_col}"
                 p_bkt = _date_bucket_expr(q_p, grain, source.kind, temporal_kind="text")
                 p_lits = ", ".join(_sql_literal(p, dialect=source.kind) for p in clean_periods)
                 w_parts = [f"{p_bkt} IN ({p_lits})"]
@@ -630,6 +630,53 @@ async def _eval_metric_def_for_periods(
     return {"ok": True, "sql": sql, "columns": cols, "rows": rows, "by_period": by_p}
 
 
+async def _check_interval_boundaries(
+    source: DataSource, raw_spec: Mapping[str, Any], periods: Sequence[str],
+) -> dict[str, Any]:
+    """Check full interval identities, including periods absent in independent references."""
+    from app.data.guard import check
+    from app.data.semantic_metrics import _format_col_ref, _format_table_ref, _sql_literal
+
+    out = {"code": "cross_day_boundary", "label": "跨日区间归属核对", "status": "failed"}
+    spec = ReconciliationSpec.from_mapping(raw_spec)
+    plan = spec.period_assignment
+    if not plan:
+        return {**out, "detail": "缺少时间归属规则。"}
+    table = _format_table_ref(source, spec.fact_table)
+    fields = [_format_col_ref(source, spec.fact_table, c) for c in plan.identity]
+    endpoint = _format_col_ref(source, spec.fact_table, plan.column)
+    origin = _format_col_ref(source, spec.fact_table, spec.period_column)
+    group = ", ".join(fields)
+    where = f" WHERE ({spec.valid_filter_sql})" if spec.valid_filter_sql else ""
+    start_check = " OR first_day <> source_day" if plan.strategy == "interval_start" else ""
+    present = ", ".join(_sql_literal(x, dialect=source.kind) for x in periods)
+    untested = f"source_day NOT IN ({present})" if present else "1=1"
+    sql = (
+        "SELECT COUNT(*), SUM(CASE WHEN first_day <> last_day THEN 1 ELSE 0 END), "
+        f"SUM(CASE WHEN first_day <> last_day AND {untested} THEN 1 ELSE 0 END), "
+        f"SUM(CASE WHEN source_day IS NULL OR missing > 0{start_check} THEN 1 ELSE 0 END) "
+        f"FROM (SELECT SUBSTR(CAST({origin} AS TEXT), 1, 10) AS source_day, "
+        f"MIN(SUBSTR(CAST({endpoint} AS TEXT), 1, 10)) AS first_day, "
+        f"MAX(SUBSTR(CAST({endpoint} AS TEXT), 1, 10)) AS last_day, "
+        f"SUM(CASE WHEN {endpoint} IS NULL OR LENGTH(CAST({endpoint} AS TEXT)) < 10 THEN 1 ELSE 0 END) "
+        f"AS missing FROM {table}{where} GROUP BY {group}) boundaries"
+    )
+    try:
+        result = await run_query(source, check(sql, readonly=True, dialect=source.kind, source_name=source.name),
+                                 limits=QueryLimits(timeout_seconds=12, max_rows=1))
+        n, split, outside, conflicts = (int(x or 0) for x in result.rows[0])
+    except Exception:
+        return {**out, "detail": "无法检查完整区间，请核对时间字段映射后重试。"}
+    return {
+        **out, "status": "failed" if conflicts or not n else "passed",
+        "interval_count": n, "split_date_count": split, "outside_reference_periods": outside,
+        "conflicts": conflicts,
+        "detail": (f"有 {conflicts} 个区间缺少时间或与来源业务日冲突，请确认日期与区间标识。"
+                   if conflicts else f"核对了 {n} 个区间，其中 {split} 个区间的明细跨日，{outside} 个不在试算日期内。"
+                   if n else "没有可核对的区间。"),
+    }
+
+
 async def _run_edge_case_probes(
     *,
     source: DataSource,
@@ -722,26 +769,14 @@ async def _run_edge_case_probes(
             "detail": "检测到多组不同节拍/系数参数，聚合时须使用分子分母通分口径" if param_varies else "试算期内关键计算参数保持一致",
         })
 
-        # Cross-day boundary check (detect timestamp columns spanning midnight)
-        has_cross_day = False
-        schema_tables = (source.schema_cache or {}).get("tables") or {}
-        t_meta = schema_tables.get(ftbl) if isinstance(schema_tables, Mapping) else None
-        col_names = [str(c.get("name") or "") for c in (t_meta.get("columns") or []) if isinstance(c, Mapping)] if isinstance(t_meta, Mapping) else []
-        start_ts = next((c for c in col_names if "start" in c.lower() and ("ts" in c.lower() or "time" in c.lower())), None)
-        end_ts = next((c for c in col_names if "end" in c.lower() and ("ts" in c.lower() or "time" in c.lower())), None)
-        if start_ts and end_ts:
-            try:
-                q_cd = f"SELECT COUNT(*) FROM {ftbl} WHERE {w_sql} AND SUBSTR(CAST({start_ts} AS TEXT), 1, 10) != SUBSTR(CAST({end_ts} AS TEXT), 1, 10)"
-                r_cd = await run_query(source, q_cd, limits=QueryLimits(timeout_seconds=8, max_rows=5))
-                has_cross_day = bool(r_cd.rows and int(r_cd.rows[0][0] or 0) > 0)
-            except Exception:  # noqa: BLE001
-                pass
-        checks.append({
-            "code": "cross_day_boundary",
-            "label": "跨零点班次/跨日归属检查",
-            "status": "warning" if has_cross_day else "passed",
-            "detail": "检测到跨零点班次记录，已按已确认的跨日归属业务规则对齐统计日期" if has_cross_day else "试算期无未处理跨日边界冲突",
-        })
+        # Include interval boundaries *outside* the reference spreadsheet. A
+        # pair of equal adjacent tail quantities can otherwise mask a bad day.
+        assigned = ReconciliationSpec.from_mapping(reconcile_spec).period_assignment
+        if assigned and assigned.strategy in ("interval_start", "interval_end"):
+            checks.append(await _check_interval_boundaries(source, reconcile_spec, periods))
+        else:
+            checks.append({"code": "cross_day_boundary", "label": "跨日边界检查",
+                           "status": "not_applicable", "detail": "按已绑定的业务日期分组，不重算区间归属。"})
     else:
         for code, lbl in (
             ("missing_sub_grain", "缺班/缺失子粒度检测"),

@@ -21,6 +21,7 @@ import re
 from typing import Any
 
 from app.db.models import DataSource
+from app.semantics.periods import PeriodAssignment, blocking_issue
 from app.db.models_modeling import ModelingCandidate, ModelingSourceDoc
 
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -455,8 +456,6 @@ def infer_semantic_blueprint(
         )
         if not occ_date_col:
             occ_date_col = next((c for c in dcols if "date" in c.lower()), None)
-        if not reg_date_col:
-            reg_date_col = occ_date_col
         # Shared join keys between fact & deduction table
         shared_joins = [c for c in dim_cols if c.lower() in dcols_low]
         join_pairs = [(c, dcols_low[c.lower()]) for c in shared_joins]
@@ -548,18 +547,28 @@ def compile_executable_metric_from_rules(
     ded_rule = str(rules.get("deduction_date_rule") or "").strip()
     cap_rule = str(rules.get("capacity_dedup_rule") or "").strip()
 
-    unmapped_rules: list[str] = []
-
-    # 1. Effective period expression driven by `cross_day_attribution`
-    if cross_day == "shift_end_date" and end_ts:
-        eff_period_expr = f"SUBSTR(CAST(f.{end_ts} AS TEXT), 1, 10)"
-    elif cross_day == "shift_start_date" and start_ts:
-        eff_period_expr = f"SUBSTR(CAST(f.{start_ts} AS TEXT), 1, 10)"
+    issues = []
+    # A date and the complete dimension path identify an interval in the input.
+    # Its records may have different dates on the clock. Group before assignment.
+    identity = (date_col, *dim_cols)
+    period = PeriodAssignment("business_date", date_col)
+    if cross_day in ("shift_start_date", "shift_end_date"):
+        start = cross_day == "shift_start_date"
+        col = start_ts if start else end_ts
+        if col:
+            period = PeriodAssignment("interval_start" if start else "interval_end", col, identity)
+        else:
+            issues.append(blocking_issue("INTERVAL_BINDING_REQUIRED", "period_assignment",
+                                         "start_ts_column" if start else "end_ts_column"))
     elif cross_day == "factory_calendar":
-        eff_period_expr = f"f.{date_col}"
-        unmapped_rules.append("cross_day_attribution=factory_calendar: 当前数据源缺少工厂生产日历表映射，暂按业务日期列回退，请技术人员补充日历表关联")
-    else:
-        eff_period_expr = f"f.{date_col}"
+        issues.append(blocking_issue("CALENDAR_BINDING_REQUIRED", "period_assignment", "calendar"))
+    elif cross_day not in ("", "business_date"):
+        issues.append(blocking_issue("STRATEGY_UNSUPPORTED", "period_assignment", "strategy"))
+    eff_period_expr = period.grouped_expression()
+    if ded_rule not in ("", "registration_date", "occurrence_date"):
+        issues.append(blocking_issue("STRATEGY_UNSUPPORTED", "deduction", "strategy"))
+    if cap_rule not in ("", "pre_aggregate_by_grain", "distinct_day_capacity", "naive_row_sum"):
+        issues.append(blocking_issue("STRATEGY_UNSUPPORTED", "denominator", "strategy"))
 
     # 2. Pre-aggregated fact CTE driven by `capacity_dedup_rule`
     # Guarantees: splitting a shift into 2+ rows NEVER double-counts shift/day capacity!
@@ -591,7 +600,7 @@ def compile_executable_metric_from_rules(
                 f"           SUM(f.{num_col}) AS num_raw,\n"
                 f"           MAX(f.{use_day_col}) AS day_cap_raw\n"
                 f"    FROM {ftbl} f\n"
-                f"    GROUP BY {eff_period_expr}" + (f", {dim_group_f}" if dim_group_f else "") + "\n"
+                f"    GROUP BY f.{date_col}" + (f", {dim_group_f}" if dim_group_f else "") + "\n"
                 f"),\n"
                 f"day_cnt AS (\n"
                 f"    SELECT {date_col}" + (f", {', '.join(obj_cols)}" if obj_cols else "") + ",\n"
@@ -615,7 +624,7 @@ def compile_executable_metric_from_rules(
                 f"           SUM(f.{num_col}) AS num_raw,\n"
                 f"           MAX(f.{use_day_col}) AS denom_val\n"
                 f"    FROM {ftbl} f\n"
-                f"    GROUP BY {eff_period_expr}" + (f", {obj_grp}" if obj_grp else "") + "\n"
+                f"    GROUP BY f.{date_col}" + (f", {obj_grp}" if obj_grp else "") + "\n"
                 f")"
             )
     elif cap_rule == "naive_row_sum" and (denom_day_col or denom_col):
@@ -626,7 +635,7 @@ def compile_executable_metric_from_rules(
             f"           SUM(f.{num_col}) AS num_raw,\n"
             f"           SUM(f.{use_naive}) AS denom_val\n"
             f"    FROM {ftbl} f\n"
-            f"    GROUP BY {eff_period_expr}" + (f", {dim_group_f}" if dim_group_f else "") + "\n"
+            f"    GROUP BY f.{date_col}" + (f", {dim_group_f}" if dim_group_f else "") + "\n"
             f")"
         )
     else:
@@ -641,7 +650,7 @@ def compile_executable_metric_from_rules(
             f"           SUM(f.{num_col}) AS num_raw,\n"
             f"           {denom_agg}(f.{use_shift_or_primary}) AS denom_val\n"
             f"    FROM {ftbl} f\n"
-            f"    GROUP BY {eff_period_expr}" + (f", {dim_group_f}" if dim_group_f else "") + "\n"
+            f"    GROUP BY f.{date_col}" + (f", {dim_group_f}" if dim_group_f else "") + "\n"
             f")"
         )
 
@@ -650,13 +659,10 @@ def compile_executable_metric_from_rules(
     if isinstance(ded_cfg, Mapping) and ded_cfg.get("table"):
         dtbl = _safe_ident(str(ded_cfg["table"]))
         amt_col = _safe_ident(str(ded_cfg["amount_col"]))
-        d_date_col = _safe_ident(
-            str(
-                ded_cfg["registration_date_col"]
-                if ded_rule == "registration_date" and ded_cfg.get("registration_date_col")
-                else ded_cfg["occurrence_date_col"]
-            )
-        )
+        d_date_key = "registration_date_col" if ded_rule == "registration_date" else "occurrence_date_col"
+        if not ded_cfg.get(d_date_key):
+            issues.append(blocking_issue("DEDUCTION_DATE_REQUIRED", "deduction", d_date_key))
+        d_date_col = _safe_ident(str(ded_cfg.get(d_date_key) or ded_cfg.get("occurrence_date_col") or date_col))
         jpairs = [(_safe_ident(str(fc)), _safe_ident(str(dc))) for fc, dc in (ded_cfg.get("join_pairs") or [])]
         d_sel = ", ".join(f"d.{dc} AS {fc}" for fc, dc in jpairs)
         d_grp = ", ".join(f"d.{dc}" for _, dc in jpairs)
@@ -763,10 +769,10 @@ def compile_executable_metric_from_rules(
         rec_denom_col = use_shift_or_primary
         rec_denom_sql = f"SUM(f.{use_shift_or_primary})"
 
-    rec_period_col = end_ts if (cross_day == "shift_end_date" and end_ts) else date_col
     reconcile_spec: dict[str, Any] = {
         "fact_table": ftbl,
-        "period_column": rec_period_col,
+        "period_column": date_col,
+        "period_assignment": period.to_dict(),
         "scope_columns": {c: c for c in dim_cols},
         "grain_columns": [*dim_cols, date_col],
         "numerator_sql": f"SUM(f.{num_col})",
@@ -798,22 +804,23 @@ def compile_executable_metric_from_rules(
     if isinstance(ded_cfg, Mapping) and ded_cfg.get("table"):
         dtbl_r = _safe_ident(str(ded_cfg["table"]))
         amt_r = _safe_ident(str(ded_cfg["amount_col"]))
-        d_date_r = _safe_ident(
-            str(
-                ded_cfg["registration_date_col"]
-                if ded_rule == "registration_date" and ded_cfg.get("registration_date_col")
-                else ded_cfg["occurrence_date_col"]
-            )
-        )
+        d_date_r = d_date_col
         jpairs_r = [(_safe_ident(str(fc)), _safe_ident(str(dc))) for fc, dc in (ded_cfg.get("join_pairs") or [])]
         reconcile_spec["deduction_table"] = dtbl_r
         reconcile_spec["deduction_period_column"] = d_date_r
         reconcile_spec["deduction_scope_columns"] = {fc: dc for fc, dc in jpairs_r}
         reconcile_spec["deduction_amount_sql"] = f"SUM(b.{amt_r})"
 
+    elif ded_rule:
+        issues.append(blocking_issue("DEDUCTION_BINDING_REQUIRED", "deduction", "deduction_table"))
+
+    # Preserve the v1 string-list contract, but do not return executable fallback
+    # SQL for a rule we cannot honor. All publication paths consume these issues.
+    unmapped_rules = [f"{i['code']} ({', '.join(i['missing_bindings'])})" for i in issues]
     return {
+        "issues": issues,
         "calc_mode": "sql_template",
-        "sql_template": full_sql,
+        "sql_template": "" if issues else full_sql,
         "sql_expression": "",
         "table_name": ftbl,
         "date_column": date_col,
@@ -936,14 +943,18 @@ def apply_business_rules_to_candidate(
     payload = copy.deepcopy(dict(cand.payload or {}))
     tech = dict(payload.get("technical") or {})
     blueprint = tech.get("semantic_blueprint")
-    if not isinstance(blueprint, Mapping) or not blueprint.get("fact_table"):
-        return []
-
     active_rules = {
         k: payload[k]
         for k in ("cross_day_attribution", "deduction_date_rule", "capacity_dedup_rule")
         if payload.get(k)
     }
+    if not isinstance(blueprint, Mapping) or not blueprint.get("fact_table"):
+        if active_rules:
+            payload["unmapped_rules"] = ["SEMANTIC_BLUEPRINT_REQUIRED"]
+            payload["binding_issues"] = [blocking_issue("SEMANTIC_BLUEPRINT_REQUIRED", "metric", "semantic_blueprint")]
+            cand.payload = payload
+            return payload["unmapped_rules"]
+        return []
     if not active_rules:
         # Restore original pre-rule SQL if saved (clean undo when all rules withdrawn!)
         orig = tech.get("_original_technical")
@@ -953,6 +964,7 @@ def apply_business_rules_to_candidate(
                     tech[k] = copy.deepcopy(orig[k])
             payload["technical"] = tech
             payload.pop("unmapped_rules", None)
+            payload.pop("binding_issues", None)
             cand.payload = payload
         return []
 
@@ -975,7 +987,9 @@ def apply_business_rules_to_candidate(
     payload["technical"] = tech
     if compiled["unmapped_rules"]:
         payload["unmapped_rules"] = list(compiled["unmapped_rules"])
+        payload["binding_issues"] = compiled["issues"]
     else:
+        payload.pop("binding_issues", None)
         payload.pop("unmapped_rules", None)
     cand.payload = payload
     return list(compiled["unmapped_rules"])

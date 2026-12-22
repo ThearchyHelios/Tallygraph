@@ -33,6 +33,7 @@ from sqlglot import exp
 
 from app.data.semantic_metrics import confirmed_metric_links
 from app.db.models_metrics import SemanticMetric
+from app.semantics.periods import PeriodAssignment
 
 DEFAULT_TOLERANCE_PP = Decimal("0.01")
 _ISO_DATE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})$")
@@ -399,6 +400,7 @@ class ReconciliationSpec:
     scale: Literal["percent", "ratio", "raw"] = "percent"
     physical_bounds: tuple[float, float] | None = (0.0, 100.0)
     percentage_only: bool = False
+    period_assignment: PeriodAssignment | None = None
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any]) -> "ReconciliationSpec":
@@ -452,6 +454,8 @@ class ReconciliationSpec:
             scale=str(raw.get("scale") or "percent"),  # type: ignore[arg-type]
             physical_bounds=parsed_bounds,
             percentage_only=bool(raw.get("percentage_only", False)),
+            period_assignment=(PeriodAssignment.from_dict(raw["period_assignment"])
+                               if raw.get("period_assignment") is not None else None),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -459,6 +463,7 @@ class ReconciliationSpec:
         return {
             "fact_table": self.fact_table,
             "period_column": self.period_column,
+            **({"period_assignment": self.period_assignment.to_dict()} if self.period_assignment else {}),
             "scope_columns": dict(self.scope_columns or {}),
             "grain_columns": list(self.grain_columns or []),
             "valid_filter_sql": self.valid_filter_sql,

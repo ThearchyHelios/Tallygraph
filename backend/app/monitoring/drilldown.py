@@ -32,7 +32,7 @@ from app.db.models import DataSource
 from app.db.models_metrics import SemanticMetric
 from app.monitoring.claims import _r2, _r4, _sign_dir
 from app.monitoring.quality import DEFAULT_TOLERANCE_PP, ReconciliationSpec, _parse_period_span
-from app.monitoring.reconcile import _build_scope_where
+from app.monitoring.reconcile import _build_scope_where, fact_period_source
 
 
 def resolve_diagnosis_scope(
@@ -685,9 +685,9 @@ async def _ratio_drilldown_via_spec(
     except Exception:  # noqa: BLE001
         return None
 
-    q_fact = _format_table_ref(source, spec.fact_table)
+    q_fact, period_col = fact_period_source(source, spec)
     q_dim = _format_col_ref(source, spec.fact_table, f"f.{fact_dim_col}")
-    q_p = _format_col_ref(source, spec.fact_table, f"f.{spec.period_column}")
+    q_p = f"f.{period_col}"
     p_bucket = _date_bucket_expr(q_p, grain, source.kind, temporal_kind="text")
 
     m_join = ""
