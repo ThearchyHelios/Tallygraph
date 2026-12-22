@@ -132,6 +132,9 @@ async def append(session, run_id, principal, key, payload, kind):
             "verified_actor": principal.verified, "previous_id": previous.id if previous else None,
             "changed": sorted(k for k, v in parameters.items() if prior.get(k) != v),
         }
+    from app.monitoring.scenario_decisions import invalidate_pending
+
+    await invalidate_pending(session, run_id)
     session.add(row)
     try:
         await session.commit()

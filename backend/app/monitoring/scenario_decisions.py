@@ -1,16 +1,18 @@
 """Monitoring decisions share the process inbox, not the automatic execution path."""
 from __future__ import annotations
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 
 from app.core.coded import CodedHTTPException
-from app.db.base import new_id
+from app.auth.sessions import principal_of
+from app.db.base import new_id, utcnow
 from app.db.models import User
 from app.db.models_monitoring_scenarios import ScenarioDecision, ScenarioRevision
 from app.db.models_process import Task, TaskAssignment
 from app.monitoring import scenarios
-from app.monitoring.scenario_basis import fingerprint, identity
+from app.monitoring.scenario_basis import fingerprint, identity, read_basis
+from app.process import tasks
 
 FORMAT = "agentlab.scenario_approval/1"
 
@@ -111,3 +113,125 @@ async def choose(session, scenario_id, principal, payload, key):
             raise scenarios.conflict() from None
         sheet = await scenarios.read_sheet(session, scenario_id, principal)
     return await decision_view(session, receipt, principal, sheet["state"])
+
+
+async def invalidate_pending(session, run_id, receipt_id=None):
+    """Retire pending inbox entries in the same transaction that supersedes a revision."""
+    query = update(ScenarioDecision).where(ScenarioDecision.run_id == run_id, ScenarioDecision.state == "pending")
+    if receipt_id:
+        query = query.where(ScenarioDecision.id == receipt_id)
+    task_ids = list(await session.scalars(query.values(state="needs_revalidation")
+                                          .returning(ScenarioDecision.approval_task_id)))
+    if task_ids:
+        await session.execute(update(Task).where(Task.id.in_(task_ids), Task.status == "pending")
+                              .values(status="cancelled", resolved_at=utcnow()))
+        await session.execute(update(TaskAssignment).where(TaskAssignment.task_id.in_(task_ids),
+                                                           TaskAssignment.status == "pending")
+                              .values(status="withdrawn"))
+
+
+async def _active_user(session, ref, name, role, mode):
+    if not ref.startswith("account:"):
+        return None
+    user = await session.get(User, ref.removeprefix("account:"), populate_existing=True)
+    if not user or user.disabled or user.kind != "person" or user.username != name:
+        return None
+    actor = await principal_of(session, user, mode)
+    return actor if actor.at_least(role) else None
+
+
+async def _valid_actors(session, sheet, row, mode):
+    control = await session.get(ScenarioRevision, sheet.control_id)
+    if not control or scenarios.view(control) != sheet.body["control"]:
+        return False
+    people = {}
+    for item, role in ((control, "admin"), (sheet, "builder"), (row, "builder")):
+        if item.actor_ref not in people:
+            actor = await _active_user(session, item.actor_ref, item.actor, role, mode)
+            if not actor:
+                return False
+            try:
+                card, _ = await read_basis(session, row.run_id, actor)
+            except CodedHTTPException as exc:
+                if exc.status_code == 403:
+                    return False
+                raise
+            if not card or card["fingerprint"] != sheet.basis:
+                return False
+            people[item.actor_ref] = actor.username
+        if item.actor != people[item.actor_ref]:
+            return False
+    return True
+
+
+async def review(session, scenario_id, receipt_id, principal, payload, key):
+    scenarios.require_enabled()
+    who = identity(principal)
+    if not principal.verified or not principal.at_least("admin"):
+        raise forbidden()
+    reviewer = await _active_user(session, who, principal.username, "admin", principal.mode)
+    if not reviewer:
+        raise forbidden()
+    sheet = await session.get(ScenarioRevision, scenario_id)
+    if not sheet or sheet.kind != "sheet":
+        raise CodedHTTPException(404, "没有可见的工作表。", "not_visible")
+    await scenarios.lock_source(session, sheet.run_id)
+    item = await scenarios.read_sheet(session, scenario_id, reviewer)
+    row = await session.get(ScenarioDecision, receipt_id, populate_existing=True)
+    if not row or row.scenario_id != scenario_id or row.run_id != sheet.run_id:
+        raise scenarios.conflict()
+    if row.actor_ref == who or row.actor == reviewer.username:
+        raise forbidden()
+    if row.revision != payload.expected_revision or sheet.revision != row.revision or row.seal != payload.receipt_hash:
+        raise scenarios.conflict()
+    request_key = fingerprint([scenario_id, receipt_id, who, "review", key])
+    digest = fingerprint(payload.model_dump())
+    if row.state != "pending":
+        if row.review_key == request_key and row.review_digest == digest:
+            return await decision_view(session, row, reviewer, item["state"])
+        raise scenarios.conflict()
+    task = await session.get(Task, row.approval_task_id, with_for_update=True, populate_existing=True)
+    if (not task or task.status != "pending" or task.run_id != sheet.run_id or task.node_id != "scenario_review"
+            or task.correlation_key != f"scenario:{row.id}"
+            or task.form != {"format": FORMAT, "revision": row.revision, "seal": row.seal}):
+        raise scenarios.conflict()
+    assignments = (await tasks._assignments(session, [task.id], fresh=True)).get(task.id, [])
+    try:
+        mine = tasks._pick(task, assignments, reviewer)
+    except tasks.TaskRefused:
+        raise forbidden() from None
+    if mine.principal_kind != "user" or mine.principal != reviewer.username:
+        raise forbidden()
+    if (item["state"] != "ready" or row.seal != seal(sheet, row.choice, row.reason, row.actor_ref)
+            or not await _valid_actors(session, sheet, row, principal.mode)
+            or sheet.valid_until <= utcnow()):
+        await invalidate_pending(session, row.run_id, row.id)
+        await session.commit()
+        raise scenarios.conflict()
+
+    now = utcnow()
+    result = await session.execute(
+        update(ScenarioDecision).where(ScenarioDecision.id == row.id, ScenarioDecision.state == "pending")
+        .values(state="approved" if payload.action == "approve" else "rejected", review_key=request_key,
+                review_digest=digest, reviewed_by=reviewer.username, reviewed_at=now, review_note=payload.note)
+    )
+    if result.rowcount != 1:
+        raise scenarios.conflict()
+    response = {"decision": payload.action}
+    marked = await session.execute(
+        update(TaskAssignment).where(TaskAssignment.id == mine.id, TaskAssignment.status == "pending")
+        .values(status="responded", responded_by=reviewer.username, responded_at=now, verified=True, response=response)
+    )
+    closed = await session.execute(
+        update(Task).where(Task.id == task.id, Task.status == "pending")
+        .values(status="resolved", outcome=response, resolved_by=reviewer.username, resolved_at=now)
+    )
+    if marked.rowcount != 1 or closed.rowcount != 1:
+        await session.rollback()
+        raise scenarios.conflict()
+    await session.execute(update(TaskAssignment).where(TaskAssignment.task_id == task.id,
+                                                       TaskAssignment.status == "pending")
+                          .values(status="withdrawn"))
+    await session.commit()
+    await session.refresh(row)
+    return await decision_view(session, row, reviewer, item["state"])

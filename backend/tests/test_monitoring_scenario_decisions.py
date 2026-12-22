@@ -83,3 +83,87 @@ async def test_approval_request_has_no_action_and_no_second_choice(watch_source,
     assert (await client.post(url,json=choice("baseline"),headers=idem)).status_code == 409
     assert (await client.post(url,json=choice("low"),headers=headers())).status_code == 409
     assert not await session.scalar(select(func.count()).select_from(ActionRecord).where(ActionRecord.run_id==task.run_id))
+
+
+async def request_approval(client, key):
+    url, control, data, item = await sheet(client,key)
+    link = f"scenarios/{item['id']}/decisions"
+    response = await client.post(link, json=choice(), headers=headers())
+    assert response.status_code == 200, response.text
+    pending = response.json()
+    review = f"{link}/{pending['id']}/actions"
+    action = dict(action="approve", expected_revision=item["revision"],
+                  receipt_hash=pending["receipt_hash"], note="只批准固定假设内的试验")
+    return url, control, data, item, pending, review, action
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("verdict",["approve","reject"])
+async def test_bind_exact_revision_and_approver(watch_source, scenarios, monkeypatch, verdict):
+    session, client, _, key = watch_source
+    proposer, other, builder = await participants(session,monkeypatch)
+    url, _, _, item, pending, review, data = await request_approval(client,key)
+    data["action"] = verdict
+    for unauthorized in (proposer,builder):
+        monkeypatch.setattr(deps, "current_principal", lambda: unauthorized)
+        assert (await client.post(review,json=data,headers=headers())).status_code == 403
+    monkeypatch.setattr(deps, "current_principal", lambda: other)
+    assert (await client.get(url)).json()["sheet"]["decision"]["can_review"]
+    for invalid in (dict(receipt_hash="b"*64), dict(expected_revision=3)):
+        assert (await client.post(review,json=data|invalid,headers=headers())).status_code==409
+    assert (await client.post(review,json=dict(data, choice="low"),headers=headers())).status_code==422
+    idem = headers()
+    saved = await client.post(review,json=data,headers=idem)
+    assert saved.is_success, saved.text
+    receipt = saved.json()
+    assert receipt["state"] == ("approved" if verdict=="approve" else "rejected")
+    assert receipt["approved"] == (verdict=="approve") and receipt["reviewed_by"] == other.username
+    assert receipt["receipt_hash"] == pending["receipt_hash"]
+    assert (await client.post(review,json=data,headers=idem)).json()==receipt
+    assert (await client.post(review,json=dict(data,note="changed"),headers=idem)).status_code==409
+    assert (await client.post(review,json=data,headers=headers())).status_code==409
+    task = await session.get(Task,pending["approval_task_id"],populate_existing=True)
+    assert task.status=="resolved" and task.resolved_by==other.username
+    assert not await session.scalar(select(ActionRecord.id).where(ActionRecord.run_id==task.run_id))
+    monkeypatch.setenv("AGENTLAB_MONITORING_SCENARIOS","0")
+    old = (await client.get(f"scenarios/{item['id']}")).json()
+    assert old["decision"]["state"] == receipt["state"] and not old["decision"]["current"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed",["control","parameters","metric","expiry","proposer","disabled","source"])
+async def test_pending_must_be_revalidated(watch_source, scenarios, monkeypatch, changed):
+    from datetime import timedelta
+
+    from app.data.semantic_metrics import get_metric
+    from app.db.base import utcnow
+    from app.db.models import DataSource
+    from app.monitoring import scenarios as routes
+
+    session, client, source, key = watch_source
+    proposer, other, _ = await participants(session,monkeypatch)
+    url, control, data, item, pending, review, action = await request_approval(client,key)
+    if changed=="control":
+        assert (await client.post(url+"/control",json=dict(control,prior_revision=1,maximum=4),headers=headers())).is_success
+    elif changed=="parameters":
+        assert (await client.post(url,json=dict(data,prior_revision=1,high=5),headers=headers())).is_success
+    elif changed=="metric":
+        (await get_metric(session,key)).version += 1
+        await session.commit()
+    elif changed=="expiry":
+        monkeypatch.setattr(routes,"utcnow",lambda:utcnow()+timedelta(days=2))
+    elif changed=="proposer":
+        (await session.get(User,proposer.user_id)).disabled=True
+        await session.commit()
+    elif changed=="source":
+        (await session.get(DataSource,source)).name="updated_source"
+        await session.commit()
+    else:
+        monkeypatch.setenv("AGENTLAB_MONITORING_SCENARIOS","0")
+    monkeypatch.setattr(deps,"current_principal",lambda:other)
+    response=await client.post(review,json=action,headers=headers())
+    assert response.status_code==409, (changed,response.text)
+    state = (await client.get(f"scenarios/{item['id']}")).json()["decision"]
+    assert not state["approved"] and state["state"]=="needs_revalidation"
+    task=await session.get(Task,pending["approval_task_id"],populate_existing=True)
+    assert task.status==("pending" if changed=="disabled" else "cancelled")

@@ -8,7 +8,10 @@ import os
 
 from agentlab_harness.decision.model import DecisionModel, FactDef, UiMetricSpec
 
+from sqlalchemy import select
+
 from app.core.coded import CodedHTTPException
+from app.db.models import DataSource
 from app.monitoring.projection import resolve_report
 from app.monitoring.quality import _canonical_sha256 as fingerprint, _round_dec, reconcile_ratio_values
 
@@ -124,4 +127,14 @@ def baseline(report: dict, bundle: dict | None) -> tuple[dict | None, list[str]]
 async def read_basis(session, run_id, principal):
     identity(principal)
     report, bundle = await resolve_report(session, run_id=run_id, principal=principal)
-    return baseline(report, bundle)
+    card, gaps = baseline(report, bundle)
+    if card:
+        # A changed connection, schema, or access configuration requires new confirmation.
+        # Data content is sealed by the observation revision in resolve_report.
+        ctx = bundle["context"]
+        ids = ctx.get("source_ids") or [ctx["source_id"]]
+        versions = await session.execute(select(DataSource.id, DataSource.updated_at)
+                                         .where(DataSource.id.in_(ids)).order_by(DataSource.id))
+        card["source_versions"] = fingerprint([(key, at.isoformat()) for key, at in versions])
+        card["fingerprint"] = fingerprint({k: v for k, v in card.items() if k != "fingerprint"})
+    return card, gaps

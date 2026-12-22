@@ -105,3 +105,19 @@ async def decide(scenario_id: str, payload: Decision, key: Key, session: AsyncSe
     from app.monitoring.scenario_decisions import choose
 
     return await choose(session, scenario_id, deps.current_principal(), payload, key)
+
+
+class Review(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_revision: Count
+    receipt_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    action: Literal["approve", "reject"]
+    note: Text
+
+
+@router.post("/scenarios/{scenario_id}/decisions/{receipt_id}/actions")
+async def review_decision(scenario_id: str, receipt_id: str, payload: Review, key: Key,
+                          session: AsyncSession = Depends(get_session)):
+    from app.monitoring.scenario_decisions import review
+
+    return await review(session, scenario_id, receipt_id, deps.current_principal(), payload, key)
