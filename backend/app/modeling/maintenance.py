@@ -772,6 +772,12 @@ async def retrieve_review_case_memory(
     - Respects caller's authorized datasources (`authorized_metric_source_ids`).
     - Cites original `incident_id`, review `actor`, `evidence_refs`, and whether `definition_hash` matches.
     """
+    # A loose text match cannot identify a compatible source or an approved revision.
+    # In case-enabled deployments, retrieve methods separately against the sealed current Run.
+    from app.monitoring.cases import enabled as cases_enabled
+    if cases_enabled():
+        return []
+
     try:
         metric = await get_metric(session, metric_key)
     except Exception:  # noqa: BLE001

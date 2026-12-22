@@ -69,3 +69,26 @@ async def suggest(incident_id: str, payload: LocalDocument, session: AsyncSessio
         raise cases.invisible()
     await cases.resolve_source(session, incident_id, deps.current_principal())
     return {"items": cases.suggestions(payload), "strategy": "local_bm25"}
+
+
+class CaseAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_revision: int = Field(gt=0, strict=True)
+    action: Literal["submit", "approve", "reject", "retire"]
+    decision: Text
+
+
+@router.post("/cases/{case_id}/actions")
+async def case_action(case_id: str, payload: CaseAction, key: Key, session: AsyncSession = Depends(get_session)):
+    from app.monitoring.case_publication import transition
+
+    return await transition(session, deps.current_principal(), case_id, payload, key)
+
+
+@router.get("/cases/recommendations/{run_id}")
+async def recommendations(run_id: str, session: AsyncSession = Depends(get_session)):
+    from app.db.base import utcnow
+    from app.monitoring.case_search import recommend_methods
+
+    items = await recommend_methods(session, run_id=run_id, principal=deps.current_principal(), as_of=utcnow())
+    return {"items": items}

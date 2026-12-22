@@ -16,6 +16,7 @@ from app.db.models_monitoring import (
 )
 from app.db.models_monitoring_cases import CaseRevision
 from app.monitoring.diagnose import authorize_diagnosis_access
+from app.monitoring.projection import resolve_report
 from app.monitoring.quality import _canonical_sha256 as fingerprint
 from app.monitoring.worker import _resolve_watch_principal
 
@@ -36,10 +37,25 @@ def identity(principal: deps.Principal) -> str:
     return "account:" + principal.user_id
 
 
-async def load_report(session, *, run_id, principal):
-    from app.monitoring.projection import authorized_report
+# A manual check seals default calendar fields as None. A watch saves the
+# same defaults as empty strings and dictionaries. Never collapse a named calendar.
+_EMPTY_CALENDARS = {fingerprint([ref, rule, tags]) for ref in (None, "")
+                    for rule in (None, {}) for tags in (None, {})}
 
-    return await authorized_report(session, run_id=run_id, principal=principal, current=True)
+
+def binding_keys(metric, ctx):
+    binding = {key: ctx[key] for key in ("metric_key", "metric_version", "scope", "definition_hash", "time_grain")}
+    calendar = ctx["calendar_revision"]
+    return (fingerprint([ctx["boundary_id"], metric.id]),
+            fingerprint([binding, ctx["timezone"], None if calendar in _EMPTY_CALENDARS else calendar]))
+
+
+def timing(report):
+    # Compare the lag class only. Raw historical events never become a current tool input.
+    rows = (report.get("conclusions") or {}).get("evidenced_associations", [])
+    windows = [row.get("event_window") for row in rows if row.get("kind") == "enriched_event"]
+    lags = {w.get("lag_periods") for w in windows if isinstance(w, dict) and type(w.get("lag_periods")) is int}
+    return sorted(lags)
 
 
 async def resolve_source(session: AsyncSession, incident_id: str, principal: deps.Principal,
@@ -86,10 +102,10 @@ async def resolve_source(session: AsyncSession, incident_id: str, principal: dep
         for actor in (principal, worker, execution_principal):
             if actor is not None:
                 await authorize_diagnosis_access(session, metric=metric, principal=actor)
-        report = await load_report(session, run_id=obs.diagnosis_run_id, principal=principal)
+        report, bundle = await resolve_report(session, run_id=obs.diagnosis_run_id, principal=principal, current=True)
         for actor in (worker, execution_principal):
             if isinstance(actor, deps.Principal) and actor != principal:
-                await load_report(session, run_id=obs.diagnosis_run_id, principal=actor)
+                await resolve_report(session, run_id=obs.diagnosis_run_id, principal=actor, current=True)
     except (PermissionError, HTTPException):
         raise invisible() from None
     binding = {
@@ -100,12 +116,15 @@ async def resolve_source(session: AsyncSession, incident_id: str, principal: dep
     if (any(report.get(key) != value for key, value in expected.items())
             or report.get("evidence_status") != "verified" or not report.get("report_revision")):
         raise invisible()
-    boundary = fingerprint([metric.source_id, metric.owner_workspace_id, metric.id])
+    ctx = bundle["context"]
+    if ctx.get("observation_id") != obs.id or ctx.get("watch_id") != version.watch_id:
+        raise invisible()
+    boundary, compatibility = binding_keys(metric, ctx)
     return inc, {
         **binding, "run_id": obs.diagnosis_run_id, "report_revision": report["report_revision"],
         "incident_id": inc.id, "observation_id": obs.id, "period_end": obs.period_end,
         "direction": inc.direction, "watch_version": version.version, "watch_id": version.watch_id,
-        "boundary": boundary, "compatibility": fingerprint([binding, version.timezone, version.calendar_ref]),
+        "boundary": boundary, "compatibility": compatibility, "timing": timing(report),
     }
 
 

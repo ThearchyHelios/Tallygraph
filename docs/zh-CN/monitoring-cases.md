@@ -16,3 +16,11 @@
 ## 隔离复测
 
 在项目隔离环境的 backend 目录运行 `python -m pytest tests/test_data_safety_isolation.py tests/test_monitoring_cases.py -o addopts= -q`。真实浏览器用例需先构建同一版本前端。指定 `AGENTLAB_CASES_BROWSER_DIST` 为构建输出绝对路径、`AGENTLAB_CASES_BROWSER_OUT` 为临时证据目录，再运行 `python -m pytest tests/test_monitoring_cases_browser.py -o addopts= -q`。仅在临时应用库和本机回环端口运行，使用合成数据和临时登录身份。
+
+## 检索已发布的核查方法
+
+另行设置 `AGENTLAB_CASE_RETRIEVAL=1` 启用。清除此变量可单独停用检索，保留复核与原检查。开启案例功能后，旧版按展示名称模糊匹配历史原文的路径停止参与新报告。案例查询不调用客户库、模型或向量服务。
+
+应用通过 `GET /api/monitoring/cases/recommendations/{run_id}` 读取建议。该运行必须已有当期可核验报告。只推荐同一来源、工作区、指标版本、日历、粒度和完整对象键下更早期间的方法。发布时间不得晚于本次调查截止。过期、撤销、定义变化、证据撤权或原复核重开，都可能让匹配变为零条。日期、影响因素和反证要在当期重新核查。检索只给工具建议和可比性说明，不能用历史损失证明本期原因。
+
+在隔离环境的 backend 目录执行 `python -m pytest tests/test_monitoring_case_search.py -o addopts= -q`。测试先从复核入口生成草稿，再以不同的登录身份提交与审核，用相同对象新一期检查验证推荐，并在读取期间撤销该案例。
