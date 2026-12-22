@@ -78,7 +78,9 @@ async def queue(session, principal):
     if not enabled():
         return {"enabled": False, "sources": [], "items": [], "reasons": []}
     identity(principal)
-    sources, items = [], []
+    from app.monitoring.case_publication import allowed, audit, history
+
+    sources, items, decisions, actions = [], [], {}, {}
     ids = await session.scalars(select(MetricIncident.id).where(
         MetricIncident.latest_diagnosis_run_id.is_not(None), MetricIncident.state != "retracted",
     ).order_by(MetricIncident.last_seen_at.desc()))
@@ -96,7 +98,11 @@ async def queue(session, principal):
             except HTTPException:
                 continue
             items.append(project(case))
-    return {"enabled": True, "sources": sources, "items": items, "reasons": list(dictionary().values())}
+            trail = await history(session, case)
+            decisions[case.case_id] = audit(trail)
+            actions[case.case_id] = await allowed(session, principal, trail)
+    return {"enabled": True, "sources": sources, "items": items, "reasons": list(dictionary().values()),
+            "history": decisions, "actions": actions}
 
 
 async def receipt(session, principal, scope, operation, resource, key, payload):

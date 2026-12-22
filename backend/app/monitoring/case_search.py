@@ -12,8 +12,8 @@ from app.db.base import utcnow
 from app.db.models_identity import User
 from app.db.models_monitoring_cases import CaseRevision
 from app.monitoring import cases
-from app.monitoring.case_publication import compatible_reasons
-from app.monitoring.case_sources import binding_keys, check_dependency, fingerprint, identity, timing
+from app.monitoring.case_publication import blocked, compatible_reasons, signature
+from app.monitoring.case_sources import binding_keys, check_dependency, identity, timing
 from app.monitoring.projection import resolve_report
 
 
@@ -102,7 +102,7 @@ async def recommend_methods(session, *, run_id: str, principal, as_of: datetime,
     ranked = []
     for row in await session.scalars(query):
         if (row.source["run_id"] == run_id or row.source["period_end"] >= target["period"]
-                or not compatible_reasons(row)):
+                or not compatible_reasons(row) or await blocked(session, row)):
             continue
         try:
             await check_dependency(session, row, principal, execution_principal=execution_principal)
@@ -122,7 +122,9 @@ async def recommend_methods(session, *, run_id: str, principal, as_of: datetime,
             await check_dependency(session, fresh, principal, execution_principal=execution_principal)
         except HTTPException:
             continue
-        key = fingerprint([item["kind"], " ".join(item["method"].casefold().split()), sorted(item["reason_codes"])])
+        if await blocked(session, fresh):
+            continue
+        key = signature(fresh)
         if key not in seen:
             result.append(item)
             seen.add(key)

@@ -38,3 +38,26 @@ class CaseRevision(Base):
     # Receipts never cache a visible response. A retry must still pass today's authorization.
     request_key: Mapped[str] = mapped_column(String(64))
     request_digest: Mapped[str] = mapped_column(String(64))
+
+
+class CaseFeedback(Base):
+    """A use of one approved revision in a different, independently authorized investigation."""
+
+    __tablename__ = "monitoring_case_feedback"
+    __table_args__ = (
+        UniqueConstraint("case_id", "revision", "run_id", "actor_ref"),
+        UniqueConstraint("request_key"),
+        Index("ix_case_feedback_method", "signature", "rating"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    case_id: Mapped[str] = mapped_column(String(32))
+    revision: Mapped[int] = mapped_column(Integer)
+    run_id: Mapped[str] = mapped_column(String(32))
+    actor_ref: Mapped[str] = mapped_column(String(128))
+    signature: Mapped[str] = mapped_column(String(64))
+    rating: Mapped[str] = mapped_column(String(24))
+    decision: Mapped[str] = mapped_column(String(600))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
+    request_key: Mapped[str] = mapped_column(String(64))
+    request_digest: Mapped[str] = mapped_column(String(64))

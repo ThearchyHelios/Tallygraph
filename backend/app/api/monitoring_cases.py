@@ -44,6 +44,7 @@ class FieldReview(BaseModel):
     report_revision: int = Field(gt=0, strict=True)
     verdict: Literal["confirmed", "additional", "rejected", "invalid_data", "uncertain"]
     reason_codes: list[Text] = Field(max_length=4)
+    impact: Text = "用于安排核查顺序，实际效果待复核"
     basis: Text
     method: Text
     conditions: Text
@@ -74,7 +75,9 @@ async def suggest(incident_id: str, payload: LocalDocument, session: AsyncSessio
 class CaseAction(BaseModel):
     model_config = ConfigDict(extra="forbid")
     expected_revision: int = Field(gt=0, strict=True)
-    action: Literal["submit", "approve", "reject", "retire"]
+    action: Literal["submit", "approve", "reject", "retire", "revise", "restore"]
+    method: Text | None = None
+    impact: Text | None = None
     decision: Text
 
 
@@ -92,3 +95,18 @@ async def recommendations(run_id: str, session: AsyncSession = Depends(get_sessi
 
     items = await recommend_methods(session, run_id=run_id, principal=deps.current_principal(), as_of=utcnow())
     return {"items": items}
+
+
+class Feedback(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    run_id: str = Field(min_length=1, max_length=32)
+    expected_revision: int = Field(gt=0, strict=True)
+    rating: Literal["helpful", "unhelpful", "misleading"]
+    decision: Text
+
+
+@router.post("/cases/{case_id}/feedback")
+async def feedback(case_id: str, payload: Feedback, key: Key, session: AsyncSession = Depends(get_session)):
+    from app.monitoring.case_publication import feedback as record
+
+    return await record(session, deps.current_principal(), case_id, payload, key)
