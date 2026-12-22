@@ -164,7 +164,9 @@ class Trial:
             if owner != state["owner"]:
                 raise ValueError("实例资源缺失或归属不符，已停止操作。")
 
-    def assert_data_class(self):
+    def assert_data_class(self, owner: str | None = None):
+        if owner and resource("volume", self.volume, f'index .Labels "{LABEL}"') != owner:
+            raise ValueError("卷名已被其他实例占用，拒绝写入。")
         if resource("volume", self.volume, f'index .Labels "{LABEL}.class"') != self.cfg["DATA_CLASS"]:
             raise ValueError("卷标与数据用途不一致，拒绝操作。")
 
@@ -192,7 +194,7 @@ class Trial:
             json.dump({"owner": owner, "config": self.cfg, "image": self.build["image_id"]}, stream)
         label = ["--label", f"{LABEL}={owner}"]
         docker("volume", "create", *label, "--label", f'{LABEL}.class={self.cfg["DATA_CLASS"]}', self.volume)
-        self.assert_data_class()
+        self.assert_data_class(owner)
         if old:
             self.allow_copy(old)
             docker("run", "--rm", "--pull=never", "--platform", self.platform, "--network", "none", *PROXY,
@@ -217,11 +219,16 @@ class Trial:
 
     def check(self):
         self.owned()
+        self.assert_data_class()
+        mounts = json.loads(resource("container", self.app, "json .Mounts"))
+        if (len(mounts) != 1 or mounts[0]["Destination"] != "/data" or not mounts[0]["RW"]
+                or mounts[0]["Type"] != "volume" or mounts[0].get("Name") != self.volume):
+            raise ValueError("数据卷挂载与实例不匹配。")
         entry = self.relay if self.offline else self.app
         if docker("port", entry, "8000/tcp") != f"127.0.0.1:{self.port}":
             raise ValueError("端口未限制为本机访问。")
-        if (resource("network", self.network, ".Internal") != str(self.offline).lower()
-                or resource("container", self.app, "len .NetworkSettings.Networks") != "1"):
+        networks = json.loads(resource("container", self.app, "json .NetworkSettings.Networks"))
+        if resource("network", self.network, ".Internal") != str(self.offline).lower() or set(networks) != {self.network}:
             raise ValueError("应用网络配置已改变。")
         for _ in range(90):
             http = HTTPConnection("127.0.0.1", self.port, timeout=2)

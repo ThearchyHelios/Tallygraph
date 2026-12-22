@@ -94,6 +94,15 @@ class TrialTests(unittest.TestCase):
                 app.purge_demo("demo01")
         command.assert_not_called()
 
+    def test_rejects_volume_race_and_unexpected_mount(self):
+        app = trial.Trial(self.folder)
+        with patch.object(trial, "resource", return_value="foreign"), self.assertRaisesRegex(ValueError, "拒绝写入"):
+            app.assert_data_class("expected")
+        with patch.object(app, "owned"), patch.object(app, "assert_data_class"), \
+                patch.object(trial, "resource", return_value='[{"Destination":"/data","RW":true,"Type":"bind"}]'):
+            with self.assertRaisesRegex(ValueError, "挂载"):
+                app.check()
+
     def test_upgrade_never_marks_site_data_as_demo_or_copies_live_volume(self):
         old = trial.Trial(self.folder)
         self.env.write_text(self.example.replace("demo01", "demo02"))
