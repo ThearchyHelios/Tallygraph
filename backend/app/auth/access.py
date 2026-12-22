@@ -1,9 +1,10 @@
 """运行、工件的读权限（§3.12「运行、证据、工件（只读）」那一行）。
 
-关登录：都能读。开登录后：
+关闭登录时也要检查监控运行的来源和完整性。开登录后：
 - 只给拥有者的运行（PRIVATE_ORIGINS，docs/design/normal-user-apps.md N7、§3.12「看别人的个人应用内容」一行全是 ✗）：
   个人应用的刷新、个人蓝图的试运行只有拥有者能读——管理员、搭建者也不例外，运行、证据、工件、文件下载、运行列表、
   事件和实时流一个口径（private_owner / hidden_runs）；
+- 监控运行的读取还要通过当前来源权限检查，包括对 builder 及以上强制执行的行级策略；
 - builder 及以上：别的运行都能读；
 - user 角色只能读：
   - 自己发起的运行；
@@ -122,16 +123,41 @@ async def _viewed_by_granted_app(session: AsyncSession, run: Any, apps: set[str]
     return False
 
 
+def monitoring_candidate(run: Any) -> bool:
+    kind = getattr(run, "origin_kind", None) or ""
+    return kind in ("harness", "chat_turn") or kind.startswith("monitoring_")
+
+
+async def monitoring_readable(session: AsyncSession, principal: Any, run: Any) -> bool:
+    """Apply the same source policy to raw runs, lists, evidence and downloads.
+
+    A monitoring Run is sealed before its final diagnosis artifact is attached.
+    New Runs have an explicit marker. Older versions used a reserved session
+    prefix or left monitoring artifacts alongside the report.
+    """
+    if not monitoring_candidate(run):
+        return True
+    from app.db.models import Artifact
+    from app.monitoring.projection import run_sources_readable
+
+    kinds = set(await session.scalars(select(Artifact.kind).where(
+        Artifact.run_id == run.id, Artifact.kind.in_(("diagnosis_report", "monitoring_facts", "monitoring_evidence")),
+    )))
+    if "diagnosis_report" in kinds:
+        return await run_sources_readable(session, run.id, principal)
+    origin = run.origin if isinstance(run.origin, dict) else {}
+    return not (kinds or origin.get("monitoring") or str(origin.get("session_id") or "").startswith("monitoring_")
+                or (run.origin_kind or "").startswith("monitoring_"))
+
+
 async def run_readable(principal: Any, run: Any) -> bool:
     """能不能读这次运行（证据、事件、工件）。run 可以是 Run，也可以是运行 id。
 
-    关登录：能。只给拥有者的运行（private_owner）：只有拥有者能读，管理员、搭建者也不例外。builder 及以上：别的都能读，
-    不存在的运行也答「能」（接口照旧回 404，不改成 403）。user：见模块开头。"""
-    if principal.mode == "off":
-        return True
-    builder = principal.at_least("builder")
+    监控运行的来源权限与完整性始终复查。只给拥有者的运行（private_owner）在开登录后只有拥有者能读。
+    不存在的运行对搭建者也答「能」（接口照旧回 404，不改成 403）。user：见模块开头。"""
+    builder = principal.mode == "off" or principal.at_least("builder")
     if builder and run is not None and not isinstance(run, str) \
-            and (getattr(run, "origin_kind", None) or "") not in PRIVATE_ORIGINS:
+            and (getattr(run, "origin_kind", None) or "") not in PRIVATE_ORIGINS and not monitoring_candidate(run):
         return True
     if not builder and not principal.username:
         return False
@@ -143,16 +169,15 @@ async def run_readable(principal: Any, run: Any) -> bool:
             run = await session.get(Run, run)
         if run is None:
             return builder
+        if principal.mode == "off":
+            return await monitoring_readable(session, principal, run)
         private, owner = await private_owner(session, run)
         if private:
             return bool(owner) and bool(principal.username) and owner == principal.username
+        if not await monitoring_readable(session, principal, run):
+            return False
         if builder:
             return True
-        if run.origin_kind == "harness":
-            from app.monitoring.projection import run_sources_readable
-
-            if not await run_sources_readable(session, run.id, principal):
-                return False
         if run.started_by == principal.username:
             return True
         if await _participated(session, principal, run.id):
@@ -167,17 +192,22 @@ async def run_readable(principal: Any, run: Any) -> bool:
 async def artifact_readable(principal: Any, artifact_id: str) -> bool:
     """能不能读这件工件：引用它的某次运行能读就能读。工件按内容寻址，同一件可能被好几次运行引用。不挂在任何运行上的
     工件：builder 及以上照旧能读，user 读不了。只被别人的个人应用刷新、个人蓝图试运行引用的，builder 及以上也读不了。"""
-    if principal.mode == "off":
-        return True
     from app.db.base import SessionLocal
-    from app.db.models import Artifact
+    from app.db.models import Artifact, Run
+    from sqlalchemy.orm import load_only
 
+    # A deliberately standalone registration has an empty Run ID. Losing
+    # the registration (or its Run) never converts an artifact to standalone.
     async with SessionLocal() as session:
-        run_ids = [r for r in (await session.execute(
-            select(Artifact.run_id).where(Artifact.id == artifact_id))).scalars() if r]
-    if not run_ids:
-        return principal.at_least("builder")
-    for run_id in run_ids:
-        if await run_readable(principal, run_id):
+        rows = (await session.execute(
+            select(Artifact.run_id, Run).outerjoin(Run, Run.id == Artifact.run_id)
+            .where(Artifact.id == artifact_id)
+            .options(load_only(Run.id, Run.origin_kind, Run.origin, Run.started_by, Run.app_id,
+                               Run.run_class, Run.workflow_id, Run.version))
+        )).all()
+    if rows and not any(rid for rid, _ in rows):
+        return principal.mode == "off" or principal.at_least("builder")
+    for _, run in rows:
+        if run is not None and await run_readable(principal, run):
             return True
     return False

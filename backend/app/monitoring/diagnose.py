@@ -459,6 +459,7 @@ async def execute_metric_diagnosis(
             caliber_matches=rep.caliber_matches,
             usage={"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0, "model": "deterministic/monitoring-check"},
             started_by=actor_label,
+            monitoring=True,
         )
         early_base_v = float(reconciliation.base.value) if reconciliation and reconciliation.base.value is not None else None
         early_target_v = float(reconciliation.target.value) if reconciliation and reconciliation.target.value is not None else None
@@ -948,6 +949,7 @@ async def execute_metric_diagnosis(
         caliber_matches=rep.caliber_matches,
         usage=seal_usage,
         started_by=actor_label,
+        monitoring=True,
     )
 
     enriched_tree = {

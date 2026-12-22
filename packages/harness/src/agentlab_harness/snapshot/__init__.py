@@ -63,6 +63,7 @@ async def persist_and_seal_harness_run(
     usage: dict[str, Any] | None = None,
     started_by: str | None = None,
     repairs_attempted: int = 0,
+    monitoring: bool = False,
 ) -> dict[str, Any]:
     """将一次 Harness 会话轮次完整写入标准 `Run` + 原生兼容 `RunEvent` + `Artifact` 并执行 SHA-256 封存。"""
     (
@@ -216,6 +217,9 @@ async def persist_and_seal_harness_run(
     }
     if started_by:
         origin_data["actor"] = started_by
+    if monitoring:
+        # Consumers must wait for the diagnosis report, including for chat turns.
+        origin_data["monitoring"] = True
 
     _add("run.origin", None, origin_data)
     _add("run.started", None, {"mode": mode, "session_id": session_id, "turn_id": turn_id, "run_class": run_class})

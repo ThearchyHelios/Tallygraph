@@ -208,7 +208,7 @@ async def describe_turn_context(
                 if not rep or not rep.get("attribution_tree"):
                     continue
                 tree = rep["attribution_tree"]
-            elif deps.restricted():
+            else:
                 continue
             stages = tree.get("stages") if isinstance(tree.get("stages"), Mapping) else {}
             l0 = stages.get("l0_gate") if isinstance(stages.get("l0_gate"), Mapping) else {}

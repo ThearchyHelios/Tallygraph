@@ -147,7 +147,7 @@ def require_role(role: str) -> Any:
 
 
 async def can_read_run(principal: Principal, run: Any) -> bool:
-    """能不能读这次运行（证据、事件、工件）。关登录或 builder 以上：能。user：有授权的应用视图运行、自己参与的实例。"""
+    """检查运行和监控来源权限，供证据、事件、工件共用。"""
     from app.auth import run_readable
 
     return await run_readable(principal, run)
@@ -258,16 +258,14 @@ def masked_at_boundary(run: Any) -> bool:
 async def run_events_readable(principal: Principal, run: Any) -> bool:
     """能不能读这次运行的原始记录、事件和实时流（GET /api/runs/{id}、/events、/graph，WebSocket /stream）。
 
-    关登录：能。builder 及以上：这次运行它能读就能（can_read_run：别人的个人应用刷新、个人蓝图试运行读不了）。
+    关闭登录或 builder 及以上也要通过来源检查。登录后还需通过个人内容检查。
     user：问数据的运行（origin_kind=chat），这次它能读（can_read_run），而且查询结果在工具边界就遮过（masked_at_boundary）。
     三个条件缺一不可：没在边界遮过的运行，事件里 tool.end 的预览、运行状态里是查询结果的原文，遮罩管不到——自己发起的
     应用实例、有授权的应用视图运行经应用页和证据接口读（那两处按派生遮罩给）。服务端替他派生的运行也带着边界遮罩，但图
     不是他的助手搭的：口径对账（ledger/reconcile）的图里原样是口径取数节点的 SQL 模板（口径的 SQL 可能写着遮罩值，所以
     问数据里使用者不看口径），同样经证据接口读（展示的 SQL 里写着的遮罩值换成「已遮罩」，同应用视图运行）。实际上满足
     三条的就是它自己开登录后发起的问数据运行；关登录时自报同名留下的老运行没在边界遮过，开了登录也读不到。"""
-    if principal.mode == "off":
-        return True
-    if principal.at_least("builder"):
+    if principal.mode == "off" or principal.at_least("builder"):
         return await can_read_run(principal, run)
     if run is None or not principal.username or getattr(run, "origin_kind", None) != "chat" \
             or not masked_at_boundary(run):
@@ -281,8 +279,8 @@ def _own_chat_run(principal: Principal, run: Any) -> bool:
 
 
 async def _run_scope(conn: HTTPConnection) -> None:
-    """/api/runs 下的接口和运行的实时流。builder 及以上放行，只有别人的个人应用刷新、个人蓝图试运行例外（只给拥有者，
-    _refuse_private）；user 角色只在管理员开了问数据（Q2）时能碰这组接口：
+    """/api/runs 下的接口和运行的实时流。监控来源和个人内容权限始终生效。
+    user 角色只在管理员开了问数据（Q2）时能碰这组接口：
     - 列表、别人的运行一律不给（记录页是给搭建者看的）；
     - 能发起（只能是问数据的探索运行，start_run 里按请求体再查）；能停止自己的问数据运行；
     - 能读运行记录、事件、运行时的图，能连 WebSocket：按运行判（run_events_readable），握手时就判，不再一刀切只给
@@ -290,9 +288,7 @@ async def _run_scope(conn: HTTPConnection) -> None:
     - 自己发起的应用实例、有授权的应用视图运行、参与的实例，经应用页（/api/apps/{id}/instances）和证据接口
       （evidence_scope）读，这里不给原始事件和状态：tool.end 的预览、运行状态里是查询结果的原文，遮罩管不到。"""
     principal = current_principal()
-    if principal.mode == "off":
-        return
-    if principal.at_least("builder"):
+    if principal.mode == "off" or principal.at_least("builder"):
         await _refuse_private(conn, principal)
         return
     if conn.scope["type"] == "websocket":
@@ -342,8 +338,7 @@ _RUN_QUERY_KEYS = ("base",)
 
 
 async def _refuse_private(conn: HTTPConnection, principal: Principal) -> None:
-    """builder 及以上：路径里的运行（和对比的基准）是别人的个人应用刷新、个人蓝图试运行时拒（403，WebSocket 握手前
-    1008）。不存在的运行放过去，由接口照旧回 404。"""
+    """检查运行及对比基准的监控来源和个人内容权限。不存在的运行由接口照旧回 404。"""
     ids = [conn.path_params.get("run_id"), *(conn.query_params.get(k) for k in _RUN_QUERY_KEYS)]
     for run_id in (i for i in ids if i):
         if await can_read_run(principal, run_id):
@@ -352,15 +347,16 @@ async def _refuse_private(conn: HTTPConnection, principal: Principal) -> None:
             from fastapi import WebSocketException, status
 
             raise WebSocketException(code=status.WS_1008_POLICY_VIOLATION)
+        from app.auth.access import monitoring_candidate
+
+        if monitoring_candidate(await _load_run(run_id)):
+            raise _forbidden()
         raise CodedHTTPException(403, PRIVATE_RUN, RUN_PRIVATE)
 
 
 async def _private_run_scope(conn: HTTPConnection) -> None:
-    """只给搭建者的运行子路由（main.py 里对比、可验证报告、质询、假设分析）：角色由 require_role 判，这里只管别人的
-    个人应用刷新、个人蓝图试运行。"""
-    principal = current_principal()
-    if principal.mode != "off":
-        await _refuse_private(conn, principal)
+    """搭建者的运行子路由由 require_role 验证角色，在此检查监控来源和个人内容权限。"""
+    await _refuse_private(conn, current_principal())
 
 
 def restricted() -> bool:
@@ -370,12 +366,11 @@ def restricted() -> bool:
 
 
 async def _evidence_scope(conn: HTTPConnection) -> None:
-    """/api/runs/{run_id}/evidence… 这组证据接口：builder 及以上放行，别人的个人应用刷新、个人蓝图试运行除外（只给
-    拥有者）；user 角色只读（GET），而且这次运行要能读（can_read_run）。证据接口交出的查询行本身按派生遮罩处理过。"""
+    """证据接口检查监控来源和个人内容权限，普通用户只能用 GET 读取有权查看的运行。"""
     principal = current_principal()
-    if principal.mode == "off" or conn.scope["type"] != "http":
+    if conn.scope["type"] != "http":
         return
-    if principal.at_least("builder"):
+    if principal.mode == "off" or principal.at_least("builder"):
         await _refuse_private(conn, principal)
         return
     ensure_role("user")

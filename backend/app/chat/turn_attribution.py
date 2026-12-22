@@ -235,44 +235,26 @@ async def inspect_turn_attribution_context(
     pending_top = await count_pending_topology(session)
 
     from app.api import deps
-    from app.monitoring.projection import visible_report
+    from app.monitoring.projection import visible_metric_keys, visible_report
 
     viewer = deps.current_principal()
     saved_trees: list[dict[str, Any]] = []
-    for saved in meta.get("attribution_trees") or []:
-        if not isinstance(saved, Mapping):
-            continue
-        rid = saved.get("attribution_run_id")
-        if rid:
-            fresh = await visible_report(session, rid, viewer)
-            if fresh and fresh.get("attribution_tree"):
-                saved_trees.append(fresh["attribution_tree"])
-        elif not deps.restricted():
-            saved_trees.append(dict(saved))
-    seen_art_ids = {str(t.get("artifact") or "") for t in saved_trees if t.get("artifact")}
-
-    if run_id and await deps.can_read_run(viewer, run_id):
-        at_arts = list(
-            (
-                await session.execute(
-                    select(Artifact)
-                    .where(Artifact.run_id == run_id, Artifact.kind == "attribution_tree")
-                    .order_by(Artifact.created_at.asc())
-                )
-            ).scalars()
-        )
-        for art in at_arts:
-            if art.id in seen_art_ids:
-                continue
-            try:
-                loaded = load_artifact(art.id)
-            except Exception:  # noqa: BLE001
-                continue
-            if isinstance(loaded, dict):
-                saved_trees.append({**loaded, "artifact": art.id, "attribution_run_id": run_id})
-                seen_art_ids.add(art.id)
+    linked_runs = list(dict.fromkeys(
+        saved["attribution_run_id"] for saved in meta.get("attribution_trees") or []
+        if isinstance(saved, Mapping) and isinstance(saved.get("attribution_run_id"), str)
+        and saved["attribution_run_id"]
+    ))
+    if run_id and run_id not in linked_runs:
+        linked_runs.append(run_id)
+    for rid in linked_runs:
+        fresh = await visible_report(session, rid, viewer)
+        if fresh and fresh.get("attribution_tree"):
+            saved_trees.append(fresh["attribution_tree"])
 
     matched_metric = await _resolve_candidate_metric_for_turn(session, turn=turn)
+    keys = await visible_metric_keys(session, viewer)
+    if matched_metric and keys is not None and matched_metric.key not in keys:
+        matched_metric = None
     detected_filters: dict[str, Any] = {}
     detected_scope_label = ""
     if matched_metric is not None:
@@ -314,7 +296,7 @@ async def inspect_turn_attribution_context(
 
     # 收集本轮问数直接调用 decision_evaluate 产出的决策快照（decision_snapshot）
     decisions_out: list[dict[str, Any]] = []
-    if run_id:
+    if run_id and await deps.can_read_run(viewer, run_id):
         dec_arts = list(
             (
                 await session.execute(
@@ -354,23 +336,21 @@ async def inspect_turn_attribution_context(
                 }
             )
 
-    from app.api import deps
     from app.chat.router import is_decision_intent
-    from app.data.semantic_metrics import authorized_metric_source_ids, list_metrics
+    from app.data.semantic_metrics import list_metrics
 
     avail_metrics: list[dict[str, str]] = []
     seen_avail_keys: set[str] = set()
     try:
         all_m = await list_metrics(session, status="enabled")
-        allowed_sids = await authorized_metric_source_ids(session, deps.current_principal()) if deps.restricted() else None
         # 优先置顶本轮命中的候选指标，防止被 20 条上限截断导致前端下拉显示错位
-        if matched_metric is not None and (allowed_sids is None or matched_metric.source_id in allowed_sids):
+        if matched_metric is not None:
             avail_metrics.append({"key": matched_metric.key, "name": matched_metric.name})
             seen_avail_keys.add(matched_metric.key)
         for m in all_m:
             if m.key in seen_avail_keys:
                 continue
-            if allowed_sids is not None and m.source_id not in allowed_sids:
+            if keys is not None and m.key not in keys:
                 continue
             avail_metrics.append({"key": m.key, "name": m.name})
             seen_avail_keys.add(m.key)

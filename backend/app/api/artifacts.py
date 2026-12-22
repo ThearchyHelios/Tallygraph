@@ -25,7 +25,14 @@ async def get_artifact(artifact_id: str) -> dict[str, Any]:
     就是边界：只给白名单里的几种，按派生遮罩处理后再给（_masked_for_user），别的种类一律不给。"""
     principal = current_principal()
     restricted = principal.mode != "off" and not principal.at_least("builder")
-    if principal.mode != "off" and not await can_read_artifact(principal, artifact_id):
+    if not await can_read_artifact(principal, artifact_id):
+        if not restricted:
+            from app.db.base import SessionLocal
+            from app.db.models import Artifact
+
+            async with SessionLocal() as session:
+                if not await session.scalar(select(Artifact.id).where(Artifact.id == artifact_id).limit(1)):
+                    raise CodedHTTPException(404, "工件不存在，可能已被删除", ARTIFACT_NOT_FOUND)
         raise CodedHTTPException(403, "没有权限查看这件工件", ARTIFACT_FORBIDDEN)
     try:
         content = artifact_store.load(artifact_id)

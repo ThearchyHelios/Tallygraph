@@ -428,7 +428,24 @@ async def list_runs(
     stmt = stmt.order_by(Run.created_at.desc(), Run.id.desc()).limit(limit)
     if before is not None:
         stmt = stmt.where(Run.created_at < before)
-    return list((await session.execute(stmt)).scalars())
+    from app.api.deps import current_principal
+    from app.auth.access import monitoring_readable
+
+    # A filtered row must not appear as an early end-of-list to the client.
+    viewer = current_principal()
+    items = []
+    offset = 0
+    while len(items) < limit:
+        page = list(await session.scalars(stmt.offset(offset)))
+        for run in page:
+            if await monitoring_readable(session, viewer, run):
+                items.append(run)
+                if len(items) == limit:
+                    break
+        if len(page) < limit:
+            break
+        offset += len(page)
+    return items
 
 
 @router.get("/unlisted")

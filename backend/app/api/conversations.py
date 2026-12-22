@@ -163,12 +163,11 @@ def _turn_out(turn: ConversationTurn, job: Any = None) -> TurnOut:
     out.meta = turn_meta(turn)
     # Historical turn metadata cannot authorize a saved monitoring tree.
     # The dedicated attribution endpoint resolves it under the live identity.
-    from app.api import deps
-    if deps.restricted():
-        if out.meta:
-            out.meta = {k: v for k, v in out.meta.items() if k != "attribution_trees"}
-        if isinstance(out.review, dict) and isinstance(out.review.get("meta"), dict):
-            out.review = {**out.review, "meta": out.meta}
+    if out.meta:
+        out.meta = {k: v for k, v in out.meta.items() if k != "attribution_trees"}
+    if isinstance(out.review, dict) and isinstance(out.review.get("meta"), dict):
+        clean = {k: v for k, v in out.review["meta"].items() if k != "attribution_trees"}
+        out.review = {**out.review, "meta": clean}
     out.job = job_view(job) if job is not None else None
     return out
 
