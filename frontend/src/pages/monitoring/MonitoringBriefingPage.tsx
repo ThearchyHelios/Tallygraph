@@ -222,6 +222,12 @@ export function MonitoringBriefingPage() {
                           >
                             {inc.summary_title}
                           </Link>
+                          {inc.verified_claims?.length ? (
+                            <div className="mt-2 space-y-1 text-xs text-dim">
+                              {inc.verified_claims.slice(0, 3).map(c => <p key={c.claim_id}>{c.text}</p>)}
+                              <p className="text-fg">下一步 · {inc.next_step || '打开详情核对证据及覆盖范围'}</p>
+                            </div>
+                          ) : (
                           <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-2xs text-dim">
                             <span>
                               偏离：<b className="text-[var(--err)] tnum">{String(fc.anomaly_magnitude || (inc.peak_delta != null ? `${inc.peak_delta}` : '—'))}</b>
@@ -229,6 +235,7 @@ export function MonitoringBriefingPage() {
                             <span>主要贡献：<b className="text-fg">{String(fc.top_contributor || '待下钻')}</b></span>
                             <span>集中对象：<b className="text-fg">{String(fc.concentrated_object || inc.scope_label)}</b></span>
                           </div>
+                          )}
                         </div>
                         <button
                           type="button"

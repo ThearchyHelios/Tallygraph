@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import clsx from 'clsx'
 import {
@@ -20,6 +20,10 @@ import {
   Sparkles,
   X,
 } from 'lucide-react'
+import { atLeast, loginOn, useAuth } from '../../store/auth'
+import { ClaimEvidence } from './ClaimEvidence'
+import { InvestigationPanel } from './InvestigationPanel'
+import { MonitoringScenarioPanel } from './MonitoringScenarioPanel'
 import { monitoringApi } from '../../api/monitoring'
 import type {
   DiagnosisReport,
@@ -87,6 +91,13 @@ function formatSampleDetailFields(sample: Record<string, unknown>): string {
 }
 
 export function MonitoringAttributionDetailPage() {
+  const { incidentId, runId } = useParams()
+  const me = useAuth(s => s.me)
+  const key = JSON.stringify([incidentId, runId, me?.mode, me?.username, me?.role, me?.groups, me?.verified])
+  return <Detail key={key} canBuild={!!me && (!loginOn(me) || atLeast(me, 'builder'))} />
+}
+
+function Detail({ canBuild }: { canBuild: boolean }) {
   const { incidentId, runId } = useParams<{ incidentId?: string; runId?: string }>()
   const [searchParams] = useSearchParams()
   const navigate = useNavigate()
@@ -163,40 +174,60 @@ export function MonitoringAttributionDetailPage() {
     }
   }, [adhocMetric])
 
+  const sequence = useRef(0)
   const loadDetail = useCallback(async () => {
+    const request = ++sequence.current
+    setReport(null)
+    setIncident(null)
+    setWatchObs([])
+    setEvidenceDrawerOpen(false)
+    setSelectedEvidenceRef(null)
+    setQaHistory([])
     setLoading(true)
     setError(null)
     try {
       if (incidentId) {
         const inc = await monitoringApi.getIncident(incidentId)
-        setIncident(inc)
+        if (request !== sequence.current) return
         const [rep, obs] = await Promise.all([
           inc.latest_diagnosis_run_id
-            ? monitoringApi.getCheckReport(inc.latest_diagnosis_run_id).catch(() => null)
+            ? monitoringApi.getCheckReport(inc.latest_diagnosis_run_id)
             : Promise.resolve(null),
           monitoringApi.listWatchObservations(inc.watch_id, { limit: 35 }).catch(() => ({ items: [] })),
         ])
+        if (request !== sequence.current) return
+        setIncident(inc)
         setReport(rep)
         setWatchObs([...obs.items].reverse())
-        if (rep && !evidenceRefsInput) {
-          setEvidenceRefsInput(`run:${rep.diagnosis_run_id}`)
+        if (rep) {
+          setEvidenceRefsInput(previous => previous || `run:${rep.diagnosis_run_id}`)
         }
       } else if (runId) {
         setIncident(null)
         const rep = await monitoringApi.getCheckReport(runId)
+        if (request !== sequence.current) return
         setReport(rep)
         setWatchObs([])
       }
     } catch (e) {
-      setError(e instanceof Error ? e.message : '加载归因分析详情失败')
+      if (request === sequence.current) setError(e instanceof Error ? e.message : '加载归因分析详情失败')
     } finally {
-      setLoading(false)
+      if (request === sequence.current) setLoading(false)
     }
-  }, [incidentId, runId, evidenceRefsInput])
+  }, [incidentId, runId])
 
   useEffect(() => {
     if (isLanding) void loadLanding()
     else void loadDetail()
+    const refresh = () => { if (!isLanding) void loadDetail() }
+    const onRestore = (event: PageTransitionEvent) => { if (event.persisted) refresh() }
+    window.addEventListener('focus', refresh)
+    window.addEventListener('pageshow', onRestore)
+    return () => {
+      sequence.current++
+      window.removeEventListener('focus', refresh)
+      window.removeEventListener('pageshow', onRestore)
+    }
   }, [isLanding, loadLanding, loadDetail])
 
   const handleRunAdhoc = async () => {
@@ -273,6 +304,7 @@ export function MonitoringAttributionDetailPage() {
   const handleAsk = async (qText?: string, forceLive?: boolean) => {
     const q = (qText ?? question).trim()
     if (!q) return
+    const request = sequence.current
     const live = forceLive ?? allowLiveExplore
     setAskBusy(true)
     try {
@@ -281,7 +313,7 @@ export function MonitoringAttributionDetailPage() {
         : runId
           ? await monitoringApi.askCheckFollowUp(runId, q, live)
           : null
-      if (ans) {
+      if (ans && request === sequence.current) {
         setQaHistory((prev) => [...prev, ans])
         if (!qText) setQuestion('')
       }
@@ -843,8 +875,12 @@ export function MonitoringAttributionDetailPage() {
                     borderColor: 'color-mix(in srgb, var(--accent) 22%, var(--border))',
                   }}
                 >
-                  <Markdown text={report.summary_markdown} />
+                  <div data-testid="monitoring-summary" data-run-id={report.diagnosis_run_id}>
+                    <Markdown text={report.summary_markdown} />
+                  </div>
                 </div>
+
+                <ClaimEvidence report={report} onLoss={loadDetail} />
 
                 {/* Four-Tier Explicit Cards */}
                 <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2">
@@ -1069,6 +1105,16 @@ export function MonitoringAttributionDetailPage() {
                   </div>
                 </div>
               </section>
+
+              {report.diagnosis_run_id && report.report_revision && report.evidence_status === 'verified' && report.supersession?.current && (
+                <>
+                  <Link className="text-xs text-accent hover:underline" to={`/monitoring/reviews?caseRun=${encodeURIComponent(report.diagnosis_run_id)}`}>
+                    查看现场复核与案例
+                  </Link>
+                  <InvestigationPanel key={report.diagnosis_run_id} runId={report.diagnosis_run_id} revision={report.report_revision} />
+                  {canBuild && <MonitoringScenarioPanel key={report.diagnosis_run_id} runId={report.diagnosis_run_id} />}
+                </>
+              )}
 
               {/* C & D. Contribution Charts & Interactive Expandable Attribution Tree */}
               {report.check_sheet && !report.check_sheet.attribution_allowed ? (
@@ -1762,6 +1808,9 @@ export function MonitoringAttributionDetailPage() {
                       </div>
                       <div className="mt-2 leading-relaxed">
                         <Markdown text={qa.answer_markdown} />
+                        {qa.live_exploration.map((finding, i) => finding.reference ? (
+                          <p className="mt-2 break-all text-2xs text-dim" key={i}>本次追问新增证据 · {String(finding.reference)}</p>
+                        ) : null)}
                       </div>
                       {qa.live_exploration_offered && !qa.live_exploration_executed && (
                         <button

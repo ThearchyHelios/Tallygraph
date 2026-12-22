@@ -304,7 +304,42 @@ export interface IncidentTimelineEvent {
   created_at: string | null
 }
 
+export interface VerifiedClaim {
+  claim_id: string
+  text: string
+  kind: string
+  run_id: string
+  revision: number
+  base_period: string
+  target_period: string
+  scope: Record<string, unknown>
+}
+export interface ClaimTrace {
+  claim: VerifiedClaim
+  facts: Array<{
+    fact_id: string
+    subject: string
+    display_name?: string
+    value: string
+    unit: string
+    period?: string
+    operator: string
+    object_path: { axis?: string }
+    evidence_refs: Array<{ kind: string; artifact?: string; path?: Array<string | number>; revision: number }>
+  }>
+  verification: string
+  verification_basis: string
+  coverage: string
+  as_of_utc: string
+  timezone: string
+  data_revision: string | null
+  calendar_revision: string
+  supersession: { current: boolean; reason: string }
+}
+
 export interface MonitoringIncident {
+  verified_claims?: VerifiedClaim[]
+  next_step?: string | null
   id: string
   episode_key: string
   watch_id: string
@@ -493,6 +528,14 @@ export interface StandaloneWeeklyCheck {
 }
 
 export interface DiagnosisReport {
+  report_revision?: number
+  evidence_status?: string
+  supersession?: { current: boolean; reason: string }
+  verified_claims?: VerifiedClaim[]
+  field_review?: {
+    metric_recovered: boolean | null
+    confirmed_reason?: { reason: string; actor: string; recorded_at: string; evidence_refs: string[] }
+  } | null
   ok: boolean
   mode: string
   status: string
@@ -1022,6 +1065,8 @@ export const monitoringApi = {
     calendar_tags?: Record<string, string>
     require_verified_trust?: boolean
   }) => post<BatchCheckSheetResult>('/monitoring/checks/batch', body),
+  getClaim: (runId: string, id: string, revision: number, signal: AbortSignal) =>
+    get<ClaimTrace>(`/monitoring/checks/${encodeURIComponent(runId)}/claims/${encodeURIComponent(id)}?revision=${revision}`, { signal }),
   getCheckReport: (runId: string) => get<DiagnosisReport>(`/monitoring/checks/${encodeURIComponent(runId)}`),
   auditAffectedReports: (params?: { metric_key?: string; limit?: number }) =>
     get<{ ok: boolean; scanned_count: number; affected_count: number; items: Array<Record<string, unknown>>; audit_notice: string }>(
