@@ -49,3 +49,32 @@ async def test_new_revision_during_source_check_cannot_be_approved(watch_source,
     assert (await client.post(review, json=data, headers=headers())).status_code == 409
     assert (await session.get(Task, receipt["approval_task_id"])).status == "cancelled"
     assert (await session.get(ScenarioDecision, receipt["id"])).state == "needs_revalidation"
+
+
+@pytest.mark.asyncio
+async def test_rebound_data_source_is_never_queried(watch_source, scenarios, monkeypatch, tmp_path):
+    from app.monitoring import scenario_recheck
+    from tests.test_monitoring_source_identity import rebind
+
+    session, client, sid, key = watch_source
+    _, reviewer, _ = await participants(session, monkeypatch)
+    _, _, _, _, receipt, review, data = await request_approval(client, key)
+    monkeypatch.setattr(deps, "current_principal", lambda: reviewer)
+    original = scenario_recheck.resolve_report
+    dispatches = []
+
+    async def replace_source(db, **kwargs):
+        report = await original(db, **kwargs)
+        await rebind(db, sid, tmp_path / "different.sqlite")
+        return report
+
+    async def observe_dispatch(*args, **kwargs):
+        dispatches.append(kwargs["source"].id)
+        raise ValueError("must not dispatch")
+
+    monkeypatch.setattr(scenario_recheck, "resolve_report", replace_source)
+    monkeypatch.setattr(scenario_recheck, "reconcile_metric_periods", observe_dispatch)
+    result = await client.post(review, json=data, headers=headers())
+    assert not dispatches
+    assert result.status_code == 403
+    assert (await session.get(ScenarioDecision, receipt["id"])).state != "approved"
