@@ -185,3 +185,47 @@ def test_mismatched_threshold_cannot_freeze_as_ineffective_rule(rule):
 
     issues = validate_policy_config(baseline_config={"kind": "same_weekday_prev_week"}, rule_config=rule)
     assert any(i["blocking"] for i in issues)
+
+
+@pytest.mark.asyncio
+async def test_rollback_restores_empty_fields_without_draft_or_new_publication_defaults(watch_source, monkeypatch):
+    from app.monitoring import store
+
+    session, client, _, key = watch_source
+    create = await client.post("watches", json={
+        "metric_key": key, "name": "可回退", "draft_config": {"scope": {"factory_code": "F01", "line_code": "L01"}},
+    })
+    wid = create.json()["id"]
+    route = f"watches/{wid}"
+    old = (await client.post(f"{route}/versions", json={"expected_revision": 1})).json()
+    assert old["version"] == 1 and old["calendar_tags"] == {} and old["reconcile_spec"] is None
+    newer = await client.post(f"{route}/versions", json={"expected_revision": 2, "config": {
+        "calendar_ref": "new", "calendar_tags": {"2026-12-04": "holiday"},
+        "rule": {"skip_weekends": True, "event_window_lag_periods": 2},
+        "reconcile_spec": MFG_RECONCILE_SPEC, "schedule_id": "new-schedule",
+    }})
+    assert newer.status_code == 201, newer.text
+    assert newer.json()["reconcile_spec"] and newer.json()["rule"]["skip_weekends"]
+
+    before = (await client.get(f"{route}/versions")).json()["items"]
+
+    async def new_publication(*_):
+        return {"calendar_tags": {"2026-12-05": "holiday"}, "rule": {"business_day_cutoff_hour": 8},
+                "reconcile_spec": MFG_RECONCILE_SPEC}
+
+    monkeypatch.setattr(store, "published_watch_context", new_publication)
+    restored = await client.post(f"{route}/rollback", json={"expected_revision": 3, "target_version": 1})
+    assert restored.status_code == 201, restored.text
+    result = restored.json()
+    assert result["version"] == 3 and result["rolled_back_from_version"] == 1
+    for field in ("calendar_tags", "calendar_ref", "rule", "reconcile_spec", "schedule_id", "event_policy",
+                  "event_policy_meta", "budget", "scope", "monitoring_target", "definition_hash"):
+        assert result[field] == old[field], field
+    history = (await client.get(f"{route}/versions")).json()["items"]
+    assert len(history) == 3 and [v for v in history if v["version"] < 3] == before
+    metric = await get_metric(session, key)
+    metric.version += 1
+    await session.commit()
+    drift = await client.post(f"{route}/rollback", json={"expected_revision": 4, "target_version": 1})
+    assert drift.status_code == 409 and drift.json()["code"] == "rollback_definition_changed"
+    assert (await client.get(route)).json()["latest_version"] == 3

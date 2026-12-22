@@ -357,6 +357,7 @@ async def validate_watch_config(
     config: Mapping[str, Any],
     principal: Any = None,
     resolved: dict[str, Any] | None = None,
+    inherit_publication: bool = True,
 ) -> dict[str, Any]:
     """Validate watch configuration, checking metric, source auth, scope, policy rules, cron & SQL hygiene."""
     issues: list[dict[str, Any]] = []
@@ -393,7 +394,8 @@ async def validate_watch_config(
         issues.append({"code": "monitoring_forbidden", "field": "execution_principal_ref", "blocking": True, "message": str(exc)})
         return {"valid": False, "issues": issues, "warnings": warnings}
 
-    config = merge_watch_config(await published_watch_context(session, metric), config)
+    if inherit_publication:
+        config = merge_watch_config(await published_watch_context(session, metric), config)
     if resolved is not None:
         resolved.update(config)
     all_entities = await list_entities(session)
@@ -885,7 +887,7 @@ async def create_watch_version(
     actor: str,
     note: str = "",
     principal: Any = None,
-    rolled_back_from_version: int | None = None,
+    _restore: MetricWatchVersion | None = None,
 ) -> dict[str, Any]:
     """Validate and freeze an immutable `MetricWatchVersion` without auto-activating it."""
     watch = await session.get(MetricWatch, watch_id)
@@ -894,10 +896,16 @@ async def create_watch_version(
     if watch.state == "archived":
         raise MonitoringValidationError("已归档的监控任务不可新增版本", code="watch_archived")
 
-    merged_cfg = merge_watch_config(watch.draft_config or {}, config or {})
+    # A restored snapshot is a complete configuration, including empty fields.
+    # Recheck current access and availability without borrowing newer defaults.
+    if _restore is not None and _restore.watch_id != watch_id:
+        raise ValueError("回退版本不属于此任务")
+    merged_cfg = dict(config or {}) if _restore is not None else merge_watch_config(watch.draft_config or {}, config or {})
     merged_cfg["metric_key"] = str(merged_cfg.get("metric_key") or watch.metric_key)
 
-    val = await validate_watch_config(session, config=merged_cfg, principal=principal, resolved=merged_cfg)
+    val = await validate_watch_config(
+        session, config=merged_cfg, principal=principal, resolved=merged_cfg, inherit_publication=_restore is None,
+    )
     if not val["valid"]:
         raise MonitoringValidationError(
             val["issues"][0]["message"],
@@ -906,6 +914,11 @@ async def create_watch_version(
         )
 
     snap = val["metric_snapshot"]
+    if _restore is not None and _restore.definition_hash != snap["definition_hash"]:
+        raise MonitoringConflictError(
+            "该版本的指标定义或来源已变化，请重新核验并保存新版本。",
+            code="rollback_definition_changed", current_revision=watch.revision,
+        )
     # The initial freeze has resolved the authorized run. Later versions use
     # their own stored configuration, independent of historical run access.
     merged_cfg.pop("_check_origin", None)
@@ -913,7 +926,7 @@ async def create_watch_version(
     eff_scope = val["resolved_scope"]
     tz_name = str(merged_cfg.get("timezone") or "Asia/Shanghai")
     sched_cfg = dict(merged_cfg.get("schedule") or {})
-    sched_id = merged_cfg.get("schedule_id") or watch.schedule_id
+    sched_id = merged_cfg.get("schedule_id", watch.schedule_id)
 
     # Optimistic CAS bump on parent watch
     res = await session.execute(
@@ -939,7 +952,7 @@ async def create_watch_version(
         )
 
     norm_target = dict(val.get("monitoring_target") or extract_monitoring_target(merged_cfg))
-    if norm_target["mode"] in ("per_object", "both") and not norm_target.get("object_snapshot"):
+    if _restore is None and norm_target["mode"] in ("per_object", "both") and not norm_target.get("object_snapshot"):
         # Freeze known object roster snapshot at version creation time (for missing_data & new_object tracking)
         snap_objs = (val.get("target_preview") or {}).get("snapshot_objects") or []
         if snap_objs:
@@ -956,7 +969,9 @@ async def create_watch_version(
     # additions, edits, filter changes, or deletions NEVER silently rewrite old versions!
     explicit_frozen_ev = (merged_cfg.get("rule") or {}).get("_frozen_event_policy")
     explicit_frozen_meta = (merged_cfg.get("rule") or {}).get("_frozen_event_policy_meta")
-    if rolled_back_from_version is not None and isinstance(explicit_frozen_ev, Mapping):
+    if _restore is not None:
+        if not isinstance(explicit_frozen_ev, Mapping):
+            raise MonitoringValidationError("旧版本缺少事件绑定快照，请重新核准配置。", code="rollback_policy_missing")
         frozen_ev_policy = dict(explicit_frozen_ev)
         if isinstance(explicit_frozen_meta, Mapping):
             frozen_ev_meta = dict(explicit_frozen_meta)
@@ -1021,7 +1036,7 @@ async def create_watch_version(
         execution_principal_ref=str(merged_cfg.get("execution_principal_ref") or actor),
         notifications=list(merged_cfg.get("notifications") or []),
         require_verified_trust=bool(merged_cfg.get("require_verified_trust", False)),
-        rolled_back_from_version=rolled_back_from_version,
+        rolled_back_from_version=_restore.version if _restore is not None else None,
         note=note.strip(),
         created_by=actor,
     )
@@ -1085,7 +1100,7 @@ async def rollback_watch_version(
         actor=actor,
         note=reason.strip() or f"回退自版本 v{target_version}",
         principal=principal,
-        rolled_back_from_version=target_version,
+        _restore=old,
     )
 
 
