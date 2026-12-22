@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { Link } from 'react-router-dom'
 import { ChevronDown, ChevronRight } from 'lucide-react'
 import { monitoringApi, type ClaimTrace, type DiagnosisReport, type VerifiedClaim } from '../../api/monitoring'
 
@@ -13,9 +14,47 @@ const coverage: Record<string, string> = {
 const method: Record<string, string> = {
   period: '按业务期间取值', difference: '本期减基期', additive: '加法分解',
   symmetric_ratio: '对称比率分解', closure: '贡献闭合检查', window: '按事件窗口匹配',
-  quality: '质量检查', windows: '事件覆盖检查', ratio: '比率分解', product: '乘积分解',
+  factor: '因子分解', quality: '质量检查', windows: '事件覆盖检查', ratio: '比率分解', product: '乘积分解',
 }
 const units: Record<string, string> = { percent: '%', pp: ' 个百分点', number: '', event: '', status: '' }
+
+const basis: Record<string, string> = {
+  external_reference_and_independent: '外部参考与独立复算均通过',
+  external_reference: '外部参考核对', independent_recomputation: '独立复算',
+  observation_only: '仅观察，未独立核验',
+}
+const factNames: Record<string, string> = {
+  quality: '核验状态', base: '基期读数', target: '本期读数', delta: '两期变化', coverage: '事件覆盖',
+}
+const quality: Record<string, string> = { verified: '通过', observation_only: '仅观察', blocked: '核验未通过' }
+
+function Compare({ original, current }: { original: string; current: DiagnosisReport }) {
+  const [previous, setPrevious] = useState<DiagnosisReport>()
+  const [failed, setFailed] = useState(false)
+  useEffect(() => {
+    let cancelled = false
+    monitoringApi.getCheckReport(original).then(result => {
+      if (cancelled) return
+      if (result.diagnosis_run_id === original && result.metric_key === current.metric_key) setPrevious(result)
+      else setFailed(true)
+    }).catch(() => { if (!cancelled) setFailed(true) })
+    return () => { cancelled = true }
+  }, [original, current.metric_key])
+  if (failed) return <p role="alert">原报告当前不可读取，无法比较。</p>
+  if (!previous) return <p role="status">核对原报告权限…</p>
+  return (
+    <div className="grid gap-3 sm:grid-cols-2" data-testid="revision-comparison">
+      {[previous, current].map((item, i) => (
+        <div key={item.diagnosis_run_id} className="min-w-0 space-y-1 rounded-lg border p-3">
+          <p className="font-semibold">{i ? '本次重评' : '原检查'} · 口径 v{item.metric_version}</p>
+          <p>{item.scope_label}</p>
+          <p>{item.verified_claims?.find(c => c.kind === 'observation')?.text ?? '没有可逐条核对的读数'}</p>
+          {i === 0 && <Link className="text-accent" to={`/monitoring/checks/${encodeURIComponent(original)}`}>查看原检查</Link>}
+        </div>
+      ))}
+    </div>
+  )
+}
 
 function Trace({ claim, onLoss }: { claim: VerifiedClaim; onLoss: () => void }) {
   const [data, setData] = useState<ClaimTrace>()
@@ -48,20 +87,28 @@ function Trace({ claim, onLoss }: { claim: VerifiedClaim; onLoss: () => void }) 
       {!data.supersession.current && <p>该证据对应历史修订。</p>}
       <p className="text-fg">{Object.entries(claim.scope).map(([key, value]) => `${key} = ${value}`).join(' · ') || '授权范围内全部对象'}</p>
       <p>基期 {claim.base_period} · 本期 {claim.target_period} · {data.timezone}</p>
-      <p>{data.verification_basis === 'independent_recomputation' ? '独立复算' : data.verification === 'verified' ? '已核验' : '仅观察'} · {coverage[data.coverage] ?? '事件覆盖情况未知'}</p>
-      {data.facts.map(fact => (
-        <div key={fact.fact_id} className="border-t pt-2">
-          <p className="text-fg">{fact.period} {fact.object_path.axis} {fact.display_name || fact.subject} · {fact.value}{units[fact.unit] ?? fact.unit}</p>
-          <p>{method[fact.operator.split('.')[0]] || '分解算子'}（{fact.operator}）</p>
-          {fact.evidence_refs.map((ref, index) => (
-            <p key={index} className="break-all text-2xs">
-              {ref.kind === 'query_snapshot' ? '查询快照' : '检查记录'} · 修订 {ref.revision}
-              {ref.path && <span> · {ref.path.join(' / ')}</span>}
-              {ref.artifact && <span> · {ref.artifact}</span>}
-            </p>
-          ))}
-        </div>
-      ))}
+      <p>{basis[data.verification_basis] ?? quality[data.verification] ?? '核验方式未知'} · {coverage[data.coverage] ?? '事件覆盖情况未知'}</p>
+      <dl className="divide-y rounded-lg border bg-panel px-3">
+        {data.facts.map(fact => (
+          <div key={fact.fact_id} className="grid gap-1 py-2 sm:grid-cols-[minmax(0,1fr)_auto] sm:gap-x-3">
+            <dt className="text-fg">{factNames[fact.fact_id] || (fact.kind === 'residual' ? '未解释差额' : fact.display_name || fact.subject)} {fact.period}</dt>
+            <dd className="font-semibold text-fg tnum">{coverage[fact.value] ?? quality[fact.value] ?? fact.value}{units[fact.unit] ?? fact.unit}</dd>
+            <dd>{method[fact.operator.split('.')[0]] || '分解算子'}（{fact.operator}）{fact.rule_version && ` · 规则 ${fact.rule_version}`}</dd>
+            <dd className="sm:col-span-2">
+              <details>
+                <summary className="cursor-pointer text-accent">查看 {fact.evidence_refs.length} 项来源</summary>
+                {fact.evidence_refs.map((ref, index) => (
+                  <p key={index} className="mt-1 break-all text-2xs">
+                    {ref.kind === 'query_snapshot' ? '查询快照' : '检查记录'} · 修订 {ref.revision}
+                    {ref.path && <span> · {ref.path.join(' / ')}</span>}
+                    {ref.artifact && <span> · {ref.artifact}</span>}
+                  </p>
+                ))}
+              </details>
+            </dd>
+          </div>
+        ))}
+      </dl>
       <p>截至 {data.as_of_utc} · 日历 {data.calendar_revision.slice(0, 10)} · 数据版本 {data.data_revision ?? '来源未提供'}</p>
     </div>
   )
@@ -69,6 +116,8 @@ function Trace({ claim, onLoss }: { claim: VerifiedClaim; onLoss: () => void }) 
 
 export function ClaimEvidence({ report, onLoss }: { report: DiagnosisReport; onLoss: () => void }) {
   const [open, setOpen] = useState<string>()
+  const [comparing, setComparing] = useState(false)
+  const original = report.reevaluation_audit?.original_run_id
   const review = report.field_review
   const confirmed = review?.confirmed_reason
   const claims = report.verified_claims ?? []
@@ -81,6 +130,12 @@ export function ClaimEvidence({ report, onLoss }: { report: DiagnosisReport; onL
         <p role="status" className="rounded-lg border p-3 text-[var(--warn)]">
           {report.evidence_status === 'legacy' ? '历史报告未逐条核验。' : '当前查看的是历史修订。'} 请重新检查后再用于决策。
         </p>
+      )}
+      {typeof original === 'string' && original && original !== report.diagnosis_run_id && (
+        <>
+          <button type="button" className="btn btn-sm" aria-expanded={comparing} onClick={() => setComparing(!comparing)}>对照原检查</button>
+          {comparing && <Compare original={original} current={report} />}
+        </>
       )}
       {!!claims.length && (
         <>

@@ -318,7 +318,10 @@ export interface ClaimTrace {
   claim: VerifiedClaim
   facts: Array<{
     fact_id: string
+    kind: string
     subject: string
+    event_scope?: Record<string, unknown>
+    rule_version?: string
     display_name?: string
     value: string
     unit: string

@@ -784,6 +784,9 @@ async def _authorized_check_for_watch(
     principal = deps.current_principal()
     if not await deps.can_read_run(principal, run):
         raise CodedHTTPException(403, "没有权限读取该检查单", "check_forbidden")
+    view = await authorized_report(session, run_id=run_id, principal=principal)
+    if not view["supersession"]["current"]:
+        raise CodedHTTPException(409, "该检查已进入历史记录，请重新检查后建立跟踪。", "check_definition_changed")
     art = (
         await session.execute(
             select(Artifact)

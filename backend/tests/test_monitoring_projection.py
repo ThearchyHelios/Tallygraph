@@ -135,6 +135,7 @@ async def test_old_report_cannot_publish_unverified_fields_via_weekly_or_followu
     assert "未逐条核验" in historical["summary_markdown"] and historical["evidence_status"] == "legacy"
     assert not historical["conclusions"]["verified_facts"] and not historical["fact_card"]
     assert not historical["independently_verified"] and historical["delta"] is None
+    assert (await client.get(f"checks/{rid}/watch-draft")).status_code == 409
     weekly = (await client.get("reports/weekly")).json()
     entry = next(c for c in weekly["standalone_checks"] if c["run_id"] == rid)
     assert entry["trust_level"] == "unverified_observational" and not entry["event_clues_count"]

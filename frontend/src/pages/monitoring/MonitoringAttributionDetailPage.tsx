@@ -405,7 +405,7 @@ function Detail({ canBuild }: { canBuild: boolean }) {
 
   const deltaUnit = useMemo(() => {
     if (!report) return ''
-    return report.unit.includes('%') ? '个百分点' : report.unit
+    return report.unit?.includes('%') ? '个百分点' : report.unit || ''
   }, [report])
 
   // ---------------------------------------------------------------------------
@@ -698,8 +698,10 @@ function Detail({ canBuild }: { canBuild: boolean }) {
     <MonitoringLayout
       title={incident ? incident.summary_title : report ? `${report.metric_name} · 单次归因详情` : '归因分析详情'}
       subtitle={
-        report
-          ? `${report.scope_label} · 对比周期 ${report.base_period} → ${report.target_period} · 口径 v${report.metric_version} (${report.definition_hash.slice(0, 10)})`
+        report?.evidence_status === 'legacy'
+          ? '早期检查记录 · 请先重评'
+          : report
+          ? `${report.scope_label} · 对比周期 ${report.base_period} → ${report.target_period} · 口径 v${report.metric_version}${report.definition_hash ? ` (${report.definition_hash.slice(0, 10)})` : ""}`
           : incident
             ? `${incident.scope_label} · ${incident.first_period} ~ ${incident.latest_period}`
             : ''
@@ -707,7 +709,7 @@ function Detail({ canBuild }: { canBuild: boolean }) {
       onRefresh={() => void loadDetail()}
       actions={
         <div className="flex flex-wrap items-center gap-2">
-          {report && (
+          {report && report.supersession?.current !== false && (
             <Link
               to={`/monitoring/watches?from_check=${encodeURIComponent(report.diagnosis_run_id)}`}
               className="btn btn-sm btn-primary"
@@ -716,7 +718,7 @@ function Detail({ canBuild }: { canBuild: boolean }) {
               从本次检查建持续跟踪
             </Link>
           )}
-          {report && (
+          {report && report.evidence_status !== "legacy" && (
             <button type="button" className="btn btn-sm" onClick={() => openEvidence()}>
               <FileSearch size={13} />
               证据抽屉 ({report.evidence_refs.length})
@@ -741,6 +743,14 @@ function Detail({ canBuild }: { canBuild: boolean }) {
             重试
           </button>
         </div>
+      ) : report?.evidence_status === 'legacy' ? (
+        <section className="space-y-3 rounded-xl border bg-panel p-5 text-sm">
+          <h2 className="font-semibold">历史检查</h2>
+          <p>{report.summary_markdown}</p>
+          <button type="button" disabled={reevalBusy} className="btn btn-sm btn-primary" onClick={() => void handleReevaluate(false)}>
+            {reevalBusy ? '正在重评…' : '按原规则重评并保留原件'}
+          </button>
+        </section>
       ) : (
         <div className="flex flex-col gap-5">
           {/* A. Anomaly Overview Card */}
@@ -845,10 +855,10 @@ function Detail({ canBuild }: { canBuild: boolean }) {
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <Sparkles size={16} className="text-accent" />
-                    <h2 className="text-sm font-semibold text-fg">AI 归因分析摘要与四层结论边界</h2>
+                    <h2 className="text-sm font-semibold text-fg">归因摘要与核验依据</h2>
                   </div>
                   <span className="text-2xs text-faint">
-                    所有数值均由确定性算子计算；统计关联不等同于确定因果
+                    数值由程序计算，事件与原因需分别核实
                   </span>
                 </div>
 
@@ -1782,7 +1792,8 @@ function Detail({ canBuild }: { canBuild: boolean }) {
               <label className="inline-flex items-center gap-2 text-2xs text-dim">
                 <input
                   type="checkbox"
-                  checked={allowLiveExplore}
+                  disabled={report?.supersession?.current === false}
+                  checked={allowLiveExplore && report?.supersession?.current !== false}
                   onChange={(e) => setAllowLiveExplore(e.target.checked)}
                 />
                 允许只读实时探索（扩大对象范围横向对比 / 近 90 天历史复发扫描，并与历史正式诊断显式区分）
