@@ -86,5 +86,5 @@ def audit(archive: Path, context: Path, version: str, arch: str) -> dict:
         if not (set(inputs) | {"app/web/index.html"}) <= seen:
             raise ValueError("镜像缺少必要源码或前端。")
         return {"platform": "linux/" + arch, "version": version, "image": tag,
-                "image_id": "sha256:" + manifest["Config"].split("/")[-1], "layers": len(layers),
+                "manifest_id": item["digest"], "image_id": "sha256:" + manifest["Config"].split("/")[-1], "layers": len(layers),
                 "layer_entries": members, "app_files": len(seen)}

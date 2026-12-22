@@ -20,6 +20,7 @@ import copy
 import re
 from typing import Any
 
+from app.domain_packs.registry import DomainPack, select_pack
 from app.db.models import DataSource
 from app.semantics.operators import RatioOperators, check_join_path
 from app.semantics.periods import blocking_issue
@@ -27,27 +28,7 @@ from app.db.models_modeling import ModelingCandidate, ModelingSourceDoc
 
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
-# Generic semantic role scoring tokens (domain-agnostic, never tied to one customer)
-_NUMERATOR_TOKENS = (
-    "good", "delivered_on_time", "on_time", "qualified", "pass", "ok_qty", "actual_output",
-    "completed", "fulfilled", "net_output", "valid_output", "dispatched_on_time",
-)
-_THEORY_DENOM_TOKENS = (
-    "theory", "theoretical", "full_cap", "max_cap", "calendar_cap", "cap_racks", "capacity",
-)
-_SHIFT_QUALIFIERS = ("shift", "per_shift", "sub", "slot", "batch")
 _DAY_QUALIFIERS = ("full_day", "day_", "daily", "total_day", "24h")
-_GENERAL_DENOM_TOKENS = (
-    "total_orders", "total_qty", "total_count", "total_shipments", "order_count", "total_units",
-    "target_qty", "planned", "plan_", "budget", "denominator",
-)
-_INTERMEDIATE_FACTOR_TOKENS = (
-    "planned", "dispatched_on_time", "plan_racks", "plan_qty", "scheduled", "shipped_on_time",
-)
-_DIM_TOKENS = (
-    "_code", "_id", "shift", "carrier", "warehouse", "line", "factory", "region", "store",
-    "plant", "shop", "workshop", "channel", "dept", "category", "team",
-)
 _MEASURE_EXCLUSION_TOKENS = (
     "_racks", "_qty", "_count", "_cnt", "_amount", "_amt", "_minutes", "_mins", "_hours", "_hrs",
     "_seconds", "_rate", "_ratio", "_pct", "_price", "_cost", "_value", "theory", "theoretical",
@@ -60,11 +41,6 @@ _MEASURE_EXCLUSION_TOKENS = (
 def _is_measure_like_col(col: str) -> bool:
     low = str(col or "").lower()
     return any(tok in low for tok in _MEASURE_EXCLUSION_TOKENS)
-
-
-def _is_capacity_ceiling_col(col: str) -> bool:
-    low = str(col or "").lower()
-    return any(tok in low for tok in (*_THEORY_DENOM_TOKENS, *_DAY_QUALIFIERS))
 
 
 def _safe_ident(name: str) -> str:
@@ -90,10 +66,17 @@ def _mentioned_columns_near(corpus: str, cols: Sequence[str], context_keywords: 
     hits: list[str] = []
     # Check narrow clause-level segments first (splitting on commas too so "分子 A，分母 B" never cross-contaminates!)
     clauses = [seg.strip() for seg in re.split(r"[\n。；;！？!?，,]+", corpus) if seg.strip()]
+    # Do not infer a role for *every* identifier in an equation merely
+    # because another identifier happens to contain a role hint.
+    signs = [
+        re.compile(rf"(?<![A-Za-z0-9_]){re.escape(term)}(?![A-Za-z0-9_])", re.IGNORECASE)
+        if term.isascii() else re.compile(re.escape(term))
+        for term in context_keywords
+    ]
     for col in cols:
         pat = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(col)}(?![A-Za-z0-9_])", re.IGNORECASE)
         for seg in clauses:
-            if pat.search(seg) and any(kw in seg.lower() for kw in context_keywords):
+            if pat.search(seg) and any(sign.search(seg) for sign in signs):
                 if col not in hits:
                     hits.append(col)
                 break
@@ -141,6 +124,7 @@ def _extract_ai_role_columns(
     *,
     table_name: str,
     valid_cols: Sequence[str],
+    pack: DomainPack,
 ) -> dict[str, list[str]]:
     """Map validated LLM concept_mappings onto semantic blueprint slots (strictly verified against authorized columns!)."""
     valid_map = {str(c).lower(): str(c) for c in valid_cols}
@@ -171,26 +155,26 @@ def _extract_ai_role_columns(
         if any(k in concept for k in ("date", "period", "biz_day", "stat_date", "日期", "统计日", "业务日")):
             if canon_c not in roles["date"]:
                 roles["date"].append(canon_c)
-        elif any(k in concept for k in ("intermediate", "planned", "dispatched", "计划", "排产", "出库", "中间因子")):
+        elif any(k in concept for k in pack.terms("intermediate_terms")):
             if canon_c not in roles["intermediate"]:
                 roles["intermediate"].append(canon_c)
-        elif any(k in concept for k in ("numerator", "good", "output", "delivered", "on_time", "分子", "良品", "合格", "产出", "准时送达", "达成")):
+        elif any(k in concept for k in (*pack.terms("numerator_terms"), *pack.terms("numerator"))):
             if canon_c not in roles["numerator"]:
                 roles["numerator"].append(canon_c)
-        elif any(k in concept for k in ("theory", "capacity", "ceiling", "max_cap", "理论", "满载", "产能")):
+        elif any(k in concept for k in (*pack.terms("ceiling_terms"), *pack.terms("ceiling"))):
             if canon_c not in roles["denominator_capacity"]:
                 roles["denominator_capacity"].append(canon_c)
             if canon_c not in roles["denominator"]:
                 roles["denominator"].append(canon_c)
-        elif any(k in concept for k in ("denominator", "total", "分母", "总订单", "总量", "总数")):
+        elif any(k in concept for k in pack.terms("denominator_terms")):
             if canon_c not in roles["denominator"]:
                 roles["denominator"].append(canon_c)
-        elif any(k in concept for k in ("shift", "carrier", "subgrain", "sub_grain", "班次", "承运商", "子粒度")):
+        elif any(k in concept for k in (*pack.terms("subgrain"), *pack.terms("subgrain_terms"))):
             if canon_c not in roles["subgrain"]:
                 roles["subgrain"].append(canon_c)
             if canon_c not in roles["dimension"]:
                 roles["dimension"].append(canon_c)
-        elif any(k in concept for k in ("entity", "object", "dimension", "line", "warehouse", "factory", "region", "对象", "产线", "仓库", "工厂", "区域", "维度")):
+        elif any(k in concept for k in (*pack.terms("dimension"), *pack.terms("dimension_terms"))):
             if canon_c not in roles["dimension"]:
                 roles["dimension"].append(canon_c)
     return roles
@@ -217,7 +201,15 @@ def infer_semantic_blueprint(
     corpus = _spec_corpus(docs)
     corpus_low = corpus.lower()
     explicit = dict(explicit_column_roles or {})
-    ai_roles = _extract_ai_role_columns(ai_concept_mappings, table_name=ftbl, valid_cols=fcols)
+    pack = schema_profile.get("pack") or select_pack(text=corpus, schema=" ".join(fcols))
+    ai_roles = _extract_ai_role_columns(ai_concept_mappings, table_name=ftbl, valid_cols=fcols, pack=pack)
+    ceiling_tokens = pack.terms("ceiling")
+    subgrain_tokens = pack.terms("subgrain")
+    dimension_tokens = (*pack.terms("dimension"), *subgrain_tokens)
+    intermediate_tokens = pack.terms("intermediate")
+    numerator_terms = pack.terms("numerator_terms")
+    denominator_terms = (*pack.terms("denominator_terms"),
+                         *(t for t in pack.terms("ceiling_terms") if t not in pack.data.get("metric_names", {})))
 
     # Date & timestamp columns (explicit -> existing -> AI mapping -> generic date-like col -> clause-scoped spec mention)
     date_col = ""
@@ -238,7 +230,7 @@ def infer_semantic_blueprint(
                 fcols,
                 ("统计日期", "业务日期", "生产日期", "订单日期", "日期", "stat_date", "biz_day", "period", "date"),
             )
-            if not _is_measure_like_col(c) and not any(t in c.lower() for t in _THEORY_DENOM_TOKENS)
+            if not _is_measure_like_col(c) and not any(t in c.lower() for t in ceiling_tokens)
         ]
         date_like_spec = [c for c in spec_date_cols if is_date_like_col(c)]
         if date_like_spec:
@@ -259,6 +251,20 @@ def infer_semantic_blueprint(
         None,
     )
 
+    for role in ("start_ts_column", "end_ts_column", "denominator_day_column"):
+        if explicit.get(role) and explicit[role] not in fcols:
+            return None
+    start_ts_col = explicit.get("start_ts_column") or start_ts_col
+    end_ts_col = explicit.get("end_ts_column") or end_ts_col
+    calendar = None
+    if explicit.get("calendar_table"):
+        cols = (schema_profile.get("tables") or {}).get(explicit["calendar_table"], [])
+        scope = explicit.get("calendar_scope_columns") or {}
+        if (explicit.get("calendar_date_column") in cols and explicit.get("calendar_period_column") in cols
+                and all(f in fcols and c in cols for f, c in scope.items())):
+            calendar = {"table": explicit["calendar_table"], "source_day": explicit["calendar_date_column"],
+                        "period": explicit["calendar_period_column"], "scope": scope}
+
     # Pre-identify spec-mentioned & AI-mapped measure columns so renamed measures (e.g. `max_by_team`)
     # are NEVER mistakenly classified into `dim_cols`!
     pre_spec_measures = {
@@ -271,7 +277,7 @@ def infer_semantic_blueprint(
             *_mentioned_columns_near(
                 corpus,
                 fcols,
-                ("分子", "良品", "合格", "准时", "送达", "达成", "产出", "除以", "分母", "理论", "满载", "产能", "总订单", "总量", "总数"),
+                (*numerator_terms, *denominator_terms),
             ),
             *(
                 str(explicit[k])
@@ -293,7 +299,7 @@ def infer_semantic_blueprint(
             and c not in (start_ts_col, end_ts_col)
             and c.lower() not in pre_spec_measures
             and (
-                any(tok in c.lower() for tok in _DIM_TOKENS)
+                any(tok in c.lower() for tok in dimension_tokens)
                 or c in ai_roles["dimension"]
                 or c in [str(x) for x in (explicit.get("dimension_columns") or [])]
                 or c in (explicit.get("parent_object_column"), explicit.get("object_column"), explicit.get("subgrain_column"))
@@ -321,7 +327,7 @@ def infer_semantic_blueprint(
             ai_roles["subgrain"][0]
             if ai_roles["subgrain"] and ai_roles["subgrain"][0] in dim_cols
             else next(
-                (c for c in dim_cols if any(k in c.lower() for k in ("shift", "batch", "slot", "carrier", "channel"))),
+                (c for c in dim_cols if any(k in c.lower() for k in subgrain_tokens)),
                 None,
             )
         )
@@ -334,9 +340,9 @@ def infer_semantic_blueprint(
         for c in _mentioned_columns_near(
             corpus,
             fcols,
-            ("分子", "良品", "合格", "准时", "送达", "达成", "产出", "good", "on_time", "delivered", "numerator"),
+            numerator_terms,
         )
-        if not any(t in c.lower() for t in (*_THEORY_DENOM_TOKENS, *_DAY_QUALIFIERS))
+        if not any(t in c.lower() for t in (*ceiling_tokens, *_DAY_QUALIFIERS))
     ]
     pref_num: list[str] = []
     if explicit.get("numerator_column") in fcols:
@@ -347,7 +353,7 @@ def infer_semantic_blueprint(
     num_col = _pick_best_col(
         fcols,
         preferred_exact=pref_num,
-        token_groups=[_NUMERATOR_TOKENS],
+        token_groups=[pack.terms("numerator")],
         exclude={date_col, *(dim_cols or []), *(x for x in (start_ts_col, end_ts_col) if x)},
     )
     if not num_col:
@@ -356,17 +362,17 @@ def infer_semantic_blueprint(
     # Denominator columns: distinguish theory/capacity vs planned vs general total!
     # CRITICAL: when business spec / AI / explicit mapping names a capacity column
     # (even renamed like `max_by_team`!), resolve it accurately AND mark `denominator_is_capacity_ceiling=True`!
-    spec_wants_theory = any(k in corpus_low for k in ("理论产能", "理论架", "理论", "满载", "theory", "teep", "capacity"))
+    spec_wants_theory = any(k in corpus_low for k in pack.terms("ceiling_terms"))
     spec_den_cols = _mentioned_columns_near(
         corpus,
         fcols,
-        ("除以", "分母", "理论", "满载", "产能", "总订单", "总量", "总数", "theory", "capacity", "total", "denominator"),
+        denominator_terms,
     )
     excl_den = {date_col, num_col, *(dim_cols or []), *(x for x in (start_ts_col, end_ts_col) if x)}
 
     def _is_intermediate_col(col: str) -> bool:
         cl = col.lower()
-        return any(tok in cl for tok in _INTERMEDIATE_FACTOR_TOKENS)
+        return any(tok in cl for tok in intermediate_tokens)
 
     pref_den: list[str] = []
     if explicit.get("denominator_column") in fcols:
@@ -377,9 +383,9 @@ def infer_semantic_blueprint(
 
     theory_cols = [
         c for c in fcols
-        if c.lower() not in {x.lower() for x in excl_den} and any(t in c.lower() for t in _THEORY_DENOM_TOKENS)
+        if c.lower() not in {x.lower() for x in excl_den} and any(t in c.lower() for t in ceiling_tokens)
     ]
-    denom_shift_col = next((c for c in theory_cols if any(q in c.lower() for q in _SHIFT_QUALIFIERS)), None)
+    denom_shift_col = next((c for c in theory_cols if any(q in c.lower() for q in subgrain_tokens)), None)
     denom_day_col = next((c for c in theory_cols if any(q in c.lower() for q in _DAY_QUALIFIERS)), None)
     if not denom_shift_col and theory_cols:
         denom_shift_col = next((c for c in theory_cols if c != denom_day_col), theory_cols[0])
@@ -402,19 +408,19 @@ def infer_semantic_blueprint(
         primary_denom = _pick_best_col(
             non_inter_cols,
             preferred_exact=[*non_inter_spec_den, *([denom_shift_col] if denom_shift_col else [])],
-            token_groups=[_THEORY_DENOM_TOKENS, _GENERAL_DENOM_TOKENS],
+            token_groups=[ceiling_tokens, pack.terms("denominator")],
             exclude=excl_den,
         ) or _pick_best_col(
             fcols,
             preferred_exact=[*pref_den, *spec_den_cols],
-            token_groups=[_THEORY_DENOM_TOKENS, _GENERAL_DENOM_TOKENS],
+            token_groups=[ceiling_tokens, pack.terms("denominator")],
             exclude=excl_den,
         )
     if not primary_denom:
         return None
 
     denom_is_capacity_ceiling = bool(
-        _is_capacity_ceiling_col(primary_denom)
+        any(tok in primary_denom.lower() for tok in (*ceiling_tokens, *_DAY_QUALIFIERS))
         or primary_denom in ai_roles["denominator_capacity"]
         or (spec_wants_theory and (primary_denom in non_inter_spec_den or primary_denom in theory_cols or explicit.get("denominator_is_capacity_ceiling")))
     )
@@ -432,7 +438,7 @@ def infer_semantic_blueprint(
     intermediate_col = _pick_best_col(
         fcols,
         preferred_exact=pref_inter,
-        token_groups=[_INTERMEDIATE_FACTOR_TOKENS],
+        token_groups=[intermediate_tokens],
         exclude={*excl_den, primary_denom, *(x for x in (denom_shift_col, denom_day_col) if x)},
     )
 
@@ -446,20 +452,20 @@ def infer_semantic_blueprint(
         # Find numeric deduction quantity column
         amt_col = _pick_best_col(
             dcols,
-            token_groups=[("scrap_racks", "scrap_carriers", "scrap_parts", "scrap_qty", "scrap", "defect", "return_qty", "cancel_qty", "deduct", "loss", "qty", "count")],
-            exclude={"id", "stat_date", "prod_date", "scrap_date", "reg_date", "date"},
+            token_groups=[pack.terms("deduction")],
+            exclude={"id", "date", *pack.terms("occurrence_date"), *pack.terms("registration_date")},
         )
         # Distinguish occurrence/production date vs registration/entry date!
         occ_date_col = next(
-            (c for c in dcols if any(k in c.lower() for k in ("prod_date", "occur", "stat_date", "biz_date", "event_date", "work_date"))),
+            (c for c in dcols if any(k in c.lower() for k in pack.terms("occurrence_date"))),
             None,
         )
         reg_date_col = next(
-            (c for c in dcols if any(k in c.lower() for k in ("scrap_date", "reg_date", "record_date", "entry_date", "log_date", "create_date"))),
+            (c for c in dcols if any(k in c.lower() for k in pack.terms("registration_date"))),
             None,
         )
         if not occ_date_col:
-            occ_date_col = dcols_low.get("date") or dcols_low.get("scrap_date")
+            occ_date_col = next((dcols_low[c] for c in pack.terms("unclassified_date") if c in dcols_low), None)
             if occ_date_col == reg_date_col:
                 reg_date_col = None
         # Shared join keys between fact & deduction table
@@ -500,7 +506,7 @@ def infer_semantic_blueprint(
     use_deduction = bool(
         ded_info
         and (
-            any(k in corpus_low for k in ("报废", "扣减", "剔除", "不良", "退货", "scrap", "defect", "deduct"))
+            any(k in corpus_low for k in pack.terms("deduction_terms"))
             or (ded_info["table"].lower() in existing_sql.lower())
         )
     )
@@ -508,6 +514,7 @@ def infer_semantic_blueprint(
     return {
         "source_id": source_id,
         "fact_table": ftbl,
+        "domain_pack": pack.metadata(),
         "date_column": date_col,
         "start_ts_column": start_ts_col,
         "end_ts_column": end_ts_col,
@@ -518,7 +525,8 @@ def infer_semantic_blueprint(
         "numerator_col": num_col,
         "denominator_col": primary_denom,
         "denominator_shift_col": denom_shift_col,
-        "denominator_day_col": denom_day_col,
+        "denominator_day_col": explicit.get("denominator_day_column") or denom_day_col,
+        "calendar": calendar,
         "denominator_is_capacity_ceiling": denom_is_capacity_ceiling,
         "intermediate_col": intermediate_col,
         "deduction": ded_info if use_deduction else None,
@@ -551,162 +559,78 @@ def compile_executable_metric_from_rules(
     period = ops.period
     eff_period_expr = period.grouped_expression()
     ded_rule = ops.adjustment_date
-    dim_select_f = ", ".join(f"f.{c}" for c in dim_cols)
-    dim_group_f = dim_select_f
-    use_shift_or_primary = _safe_ident(ops.denominator)
+    # First reconstruct whole source intervals. A repeated value only
+    # contributes once; additive counts still sum when records are split.
+    denom_col = _safe_ident(ops.denominator)
     effective_day_dedup = ops.once_per_period
-    if effective_day_dedup:
-        # Deduplicate full-day denominator at (period, object_join_cols) level
-        use_day_col = use_shift_or_primary
-        obj_sel = ", ".join(f"f.{c}" for c in obj_cols)
-        obj_grp = ", ".join(f"f.{c}" for c in obj_cols)
-        if sub_col and sub_col in dim_cols:
-            grain_cte = (
-                f"fact_base AS (\n"
-                f"    SELECT {eff_period_expr} AS {date_col}, {dim_select_f},\n"
-                f"           SUM(f.{num_col}) AS num_raw,\n"
-                f"           MAX(f.{use_day_col}) AS day_cap_raw\n"
-                f"    FROM {ftbl} f\n"
-                f"    GROUP BY f.{date_col}" + (f", {dim_group_f}" if dim_group_f else "") + "\n"
-                f"),\n"
-                f"day_cnt AS (\n"
-                f"    SELECT {date_col}" + (f", {', '.join(obj_cols)}" if obj_cols else "") + ",\n"
-                f"           COUNT(*) AS sub_cnt\n"
-                f"    FROM fact_base\n"
-                f"    GROUP BY {date_col}" + (f", {', '.join(obj_cols)}" if obj_cols else "") + "\n"
-                f"),\n"
-                f"fact_grain AS (\n"
-                f"    SELECT fb.{date_col}, " + ", ".join(f"fb.{c}" for c in dim_cols) + ",\n"
-                f"           fb.num_raw,\n"
-                f"           fb.day_cap_raw * 1.0 / NULLIF(dc.sub_cnt, 0) AS denom_val\n"
-                f"    FROM fact_base fb\n"
-                f"    JOIN day_cnt dc ON dc.{date_col} = fb.{date_col}"
-                + ("".join(f" AND dc.{c} = fb.{c}" for c in obj_cols))
-                + "\n)"
-            )
-        else:
-            grain_cte = (
-                f"fact_grain AS (\n"
-                f"    SELECT {eff_period_expr} AS {date_col}" + (f", {obj_sel}" if obj_sel else "") + ",\n"
-                f"           SUM(f.{num_col}) AS num_raw,\n"
-                f"           MAX(f.{use_day_col}) AS denom_val\n"
-                f"    FROM {ftbl} f\n"
-                f"    GROUP BY f.{date_col}" + (f", {obj_grp}" if obj_grp else "") + "\n"
-                f")"
-            )
-    else:
-        denom_agg = "MAX" if ops.repeated else "SUM"
-        grain_cte = (
-            f"fact_grain AS (\n"
-            f"    SELECT {eff_period_expr} AS {date_col}" + (f", {dim_select_f}" if dim_select_f else "") + ",\n"
-            f"           SUM(f.{num_col}) AS num_raw,\n"
-            f"           {denom_agg}(f.{use_shift_or_primary}) AS denom_val\n"
-            f"    FROM {ftbl} f\n"
-            f"    GROUP BY f.{date_col}" + (f", {dim_group_f}" if dim_group_f else "") + "\n"
-            f")"
-        )
+    denom_agg = "MAX" if ops.repeated or effective_day_dedup else "SUM"
+    grouping = ", ".join(f"f.{c}" for c in [date_col, *dim_cols])
+    dims = "".join(f", f.{c}" for c in dim_cols)
+    ctes = [
+        f"fact_grain AS (\n"
+        f"    SELECT {eff_period_expr} AS {date_col}{dims},\n"
+        f"           SUM(f.{num_col}) AS num_raw, {denom_agg}(f.{denom_col}) AS denom_val\n"
+        f"    FROM {ftbl} f GROUP BY {grouping}\n)"
+    ]
 
-    # 3. Period-scoped deduction CTE driven by `deduction_date_rule`
+    # A daily ceiling or a coarser adjustment sets a lower bound on
+    # reportable granularity. Do not allocate it equally to smaller slices.
+    reportable = list(obj_cols if effective_day_dedup else dim_cols)
     ded_cfg = blueprint.get("deduction") or (blueprint.get("available_deduction") if ded_rule else None)
+    adjustment, join = "", ""
     if isinstance(ded_cfg, Mapping) and ded_cfg.get("table"):
         dtbl = _safe_ident(str(ded_cfg["table"]))
         amt_col = _safe_ident(str(ded_cfg["amount_col"]))
         d_date_key = "registration_date_col" if ded_rule == "registration_date" else "occurrence_date_col"
         if not ded_cfg.get(d_date_key):
             issues.append(blocking_issue("DEDUCTION_DATE_REQUIRED", "deduction", d_date_key))
-        d_date_col = _safe_ident(str(ded_cfg.get(d_date_key) or ded_cfg.get("occurrence_date_col") or date_col))
+        d_date_col = _safe_ident(str(ded_cfg.get(d_date_key) or date_col))
         jpairs = [(_safe_ident(str(fc)), _safe_ident(str(dc))) for fc, dc in (ded_cfg.get("join_pairs") or [])]
         issues.extend(check_join_path(obj_cols, dim_cols, jpairs))
-        d_sel = ", ".join(f"d.{dc} AS {fc}" for fc, dc in jpairs)
-        d_grp = ", ".join(f"d.{dc}" for _, dc in jpairs)
-        j_on = " AND ".join(f"ded.{fc} = fg.{fc}" for fc, _ in jpairs)
-        # If deduction joins at coarser grain than fact_grain (e.g. object-day while fact_grain has shift_code),
-        # split deduction evenly across fact_grain rows in that (period, join_cols) so SUM(s.good_val) NEVER double-subtracts!
-        join_f_cols = [fc for fc, _ in jpairs]
-        extra_fg_cols = [c for c in dim_cols if c not in join_f_cols]
-        if extra_fg_cols:
-            fg_cnt_cte = (
-                f"fg_cnt AS (\n"
-                f"    SELECT {date_col}" + (f", {', '.join(join_f_cols)}" if join_f_cols else "") + ",\n"
-                f"           COUNT(*) AS grain_rows\n"
-                f"    FROM fact_grain\n"
-                f"    GROUP BY {date_col}" + (f", {', '.join(join_f_cols)}" if join_f_cols else "") + "\n"
-                f"),\n"
-            )
-            ded_cte = (
-                f"ded_agg AS (\n"
-                f"    SELECT d.{d_date_col} AS {date_col}" + (f", {d_sel}" if d_sel else "") + ",\n"
-                f"           SUM(d.{amt_col}) AS ded_amt\n"
-                f"    FROM {dtbl} d\n"
-                f"    WHERE d.{d_date_col} IS NOT NULL\n"
-                f"    GROUP BY d.{d_date_col}" + (f", {d_grp}" if d_grp else "") + "\n"
-                f"),\n"
-            )
-            fg_join_cnt = f"    JOIN fg_cnt fc ON fc.{date_col} = fg.{date_col}" + "".join(
-                f" AND fc.{c} = fg.{c}" for c in join_f_cols
-            )
-            ded_term = "COALESCE(ded.ded_amt, 0.0) * 1.0 / NULLIF(fc.grain_rows, 0)"
-        else:
-            fg_cnt_cte = ""
-            ded_cte = (
-                f"ded_agg AS (\n"
-                f"    SELECT d.{d_date_col} AS {date_col}" + (f", {d_sel}" if d_sel else "") + ",\n"
-                f"           SUM(d.{amt_col}) AS ded_amt\n"
-                f"    FROM {dtbl} d\n"
-                f"    WHERE d.{d_date_col} IS NOT NULL\n"
-                f"    GROUP BY d.{d_date_col}" + (f", {d_grp}" if d_grp else "") + "\n"
-                f"),\n"
-            )
-            fg_join_cnt = ""
-            ded_term = "COALESCE(ded.ded_amt, 0.0)"
+        reportable = [c for c in reportable if c in dict(jpairs)]
+        shared = [(fc, dc) for fc, dc in jpairs if fc in reportable]
+        d_sel = "".join(f", d.{dc} AS {fc}" for fc, dc in shared)
+        d_grp = "".join(f", d.{dc}" for _, dc in shared)
+        ctes.append(
+            f"ded_agg AS (\n"
+            f"    SELECT d.{d_date_col} AS {date_col}{d_sel}, SUM(d.{amt_col}) AS ded_amt\n"
+            f"    FROM {dtbl} d WHERE d.{d_date_col} IS NOT NULL\n"
+            f"    GROUP BY d.{d_date_col}{d_grp}\n)"
+        )
+        adjustment = " - COALESCE(ded.ded_amt, 0.0)"
+        join = f" LEFT JOIN ded_agg ded ON ded.{date_col} = fg.{date_col}" + "".join(
+            f" AND ded.{fc} = fg.{fc}" for fc in reportable
+        )
 
-        s_cte = (
-            f"s AS (\n"
-            f"    SELECT fg.{date_col}" + ("".join(f", fg.{c}" for c in dim_cols)) + ",\n"
-            f"           fg.num_raw - ({ded_term}) AS good_val,\n"
-            f"           fg.denom_val\n"
-            f"    FROM fact_grain fg\n"
-            + (f"{fg_join_cnt}\n" if fg_join_cnt else "")
-            + f"    LEFT JOIN ded_agg ded ON ded.{date_col} = fg.{date_col}"
-            + (f" AND {j_on}" if j_on else "")
-            + "\n)"
+    fact = "fact_grain"
+    if reportable != dim_cols or effective_day_dedup or period.calendar:
+        fact = "fact_rollup"
+        keys = ", ".join([date_col, *reportable])
+        op = "MAX" if effective_day_dedup else "SUM"
+        ctes.append(
+            f"fact_rollup AS (\n"
+            f"    SELECT {keys}, SUM(num_raw) AS num_raw, {op}(denom_val) AS denom_val\n"
+            f"    FROM fact_grain GROUP BY {keys}\n)"
         )
-        full_sql = (
-            f"WITH {grain_cte},\n"
-            f"{fg_cnt_cte}"
-            f"{ded_cte}"
-            f"{s_cte}\n"
-            f"SELECT\n"
-            f"    {{{{select_dims}}}}\n"
-            f"    ROUND(SUM(s.good_val) * 100.0 / NULLIF(SUM(s.denom_val), 0), 2) AS value\n"
-            f"FROM s\n"
-            f"WHERE 1=1 {{{{and_where}}}}\n"
-            f"{{{{group_by}}}}\n"
-            f"{{{{order_by}}}}"
-        )
-    else:
-        s_cte = (
-            f"s AS (\n"
-            f"    SELECT fg.{date_col}" + ("".join(f", fg.{c}" for c in dim_cols)) + ",\n"
-            f"           fg.num_raw AS good_val,\n"
-            f"           fg.denom_val\n"
-            f"    FROM fact_grain fg\n"
-            f")"
-        )
-        full_sql = (
-            f"WITH {grain_cte},\n"
-            f"{s_cte}\n"
-            f"SELECT\n"
-            f"    {{{{select_dims}}}}\n"
-            f"    ROUND(SUM(s.good_val) * 100.0 / NULLIF(SUM(s.denom_val), 0), 2) AS value\n"
-            f"FROM s\n"
-            f"WHERE 1=1 {{{{and_where}}}}\n"
-            f"{{{{group_by}}}}\n"
-            f"{{{{order_by}}}}"
-        )
+    dim_projection = "".join(f", fg.{c}" if c in reportable else f", NULL AS {c}" for c in dim_cols)
+    ctes.append(
+        f"s AS (\n"
+        f"    SELECT fg.{date_col}{dim_projection}, fg.num_raw{adjustment} AS good_val, fg.denom_val\n"
+        f"    FROM {fact} fg{join}\n)"
+    )
+    full_sql = "WITH " + ",\n".join(ctes) + (
+        "\nSELECT {{select_dims}} ROUND(SUM(s.good_val) * 100.0 / NULLIF(SUM(s.denom_val), 0), 2) AS value"
+        "\nFROM s WHERE 1=1 {{and_where}}\n{{group_by}}\n{{order_by}}"
+    )
+    dimensions = []
+    for d in blueprint.get("dimensions") or []:
+        dim = dict(d)
+        if dim.get("column") in dim_cols and dim["column"] not in reportable:
+            dim["contribution_only"] = True
+        dimensions.append(dim)
 
     # Matching independent reconcile_spec (consistent with compiled numerator, denominator & deduction!)
-    rec_denom_col = use_shift_or_primary
+    rec_denom_col = denom_col
     rec_agg = "MAX" if effective_day_dedup or ops.repeated else "SUM"
     rec_denom_sql = f"{rec_agg}(f.{rec_denom_col})"
 
@@ -730,9 +654,9 @@ def compile_executable_metric_from_rules(
         reconcile_spec["fact_required_positive_columns"] = [rec_denom_col]
     elif ops.repeated:
         reconcile_spec["allow_split_rows_in_grain"] = True
-        reconcile_spec["denominator_dedup_column"] = use_shift_or_primary
+        reconcile_spec["denominator_dedup_column"] = denom_col
         reconcile_spec["denominator_dedup_grain"] = [*dim_cols, date_col]
-        reconcile_spec["fact_required_positive_columns"] = [use_shift_or_primary]
+        reconcile_spec["fact_required_positive_columns"] = [denom_col]
     elif start_ts and end_ts:
         reconcile_spec["allow_split_rows_in_grain"] = True
 
@@ -765,7 +689,7 @@ def compile_executable_metric_from_rules(
         "sql_expression": "",
         "table_name": ftbl,
         "date_column": date_col,
-        "dimensions": list(blueprint.get("dimensions") or []),
+        "dimensions": dimensions,
         "reconcile_spec": reconcile_spec,
         "unmapped_rules": unmapped_rules,
     }
@@ -883,6 +807,11 @@ def apply_business_rules_to_candidate(
         return []
     payload = copy.deepcopy(dict(cand.payload or {}))
     tech = dict(payload.get("technical") or {})
+    if payload.get("uncompiled_decision"):
+        payload["unmapped_rules"] = ["DECISION_BINDING_REQUIRED"]
+        payload["binding_issues"] = [blocking_issue("DECISION_BINDING_REQUIRED", "metric", "operator")]
+        cand.payload = payload
+        return payload["unmapped_rules"]
     blueprint = tech.get("semantic_blueprint")
     active_rules = {
         k: payload[k]

@@ -48,6 +48,7 @@ class CleanContext(unittest.TestCase):
         self.assertFalse(first["source_dirty"])
         root = self.work / "test" / "context"
         self.assertTrue((root / "frontend/src/home.tsx").exists())
+        self.assertTrue((root / "frontend/src/pages/monitoring/snapshotAdvice.json").exists())
         self.assertTrue((root / "packages/sdk-py/src/api.py").exists())
         self.assertFalse(any(p.read_text() == "SHOULD_NOT_SHIP" for p in root.rglob("*") if p.is_file()))
         self.write("backend/app/a.py", "edited")

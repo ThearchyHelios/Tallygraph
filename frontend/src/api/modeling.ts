@@ -236,7 +236,14 @@ export interface ModelingOnboardingBlocker {
   can_retry: boolean
 }
 
+interface DomainPackMetadata {
+  id: string
+  title: string
+  version: number
+}
+
 export interface ModelingBusinessSettings {
+  domain_pack?: string | DomainPackMetadata
   timezone: string
   stored_timezone: string
   timestamp_kind: 'auto' | 'explicit_offset' | 'naive_with_stored_tz' | 'date_only' | 'require_offset_or_stored_tz'
@@ -288,6 +295,8 @@ export interface ModelingOnboardingState {
     title: string
     message: string
   }>
+  domain_options?: { packs: DomainPackMetadata[]; calendars: Record<string, string> }
+  selected_pack?: DomainPackMetadata | null
   business_settings: ModelingBusinessSettings
   draft_checkpoint: {
     last_active_tab?: string
@@ -517,6 +526,13 @@ export const modelingApi = {
     wsId: string,
     body: {
       fact_table_name?: string
+      start_ts_column?: string
+      end_ts_column?: string
+      denominator_day_column?: string
+      calendar_table?: string
+      calendar_date_column?: string
+      calendar_period_column?: string
+      calendar_scope_columns?: Record<string, string>
       date_column?: string
       numerator_column?: string
       denominator_column?: string

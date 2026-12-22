@@ -136,6 +136,21 @@ def fact_period_source(source: DataSource, spec: ReconciliationSpec) -> tuple[st
     meta = ((source.schema_cache or {}).get("tables") or {}).get(spec.fact_table) or {}
     if any(str(c.get("name") or "").lower() == "_al_period" for c in meta.get("columns") or []):
         raise ValueError("Reserved period alias conflicts with an existing column")
+    if plan.calendar:
+        # Check mapping cardinality independently of the metric's scalar subquery.
+        cal = plan.calendar
+        keys = [(plan.column, cal.source_day), *cal.scope]
+        targets = [_format_col_ref(source, cal.table, c) for _, c in keys]
+        selected = ", ".join(f"{c} AS k{i}" for i, c in enumerate(targets))
+        join = " AND ".join(f"r.{_format_col_ref(source, spec.fact_table, k)} = m.k{i}"
+                            for i, (k, _) in enumerate(keys))
+        period = _format_col_ref(source, cal.table, cal.period)
+        return (
+            f"(SELECT r.*, m.assigned AS _al_period FROM {table} r LEFT JOIN "
+            f"(SELECT {selected}, MIN({period}) AS assigned FROM {_format_table_ref(source, cal.table)} "
+            f"GROUP BY {', '.join(targets)} HAVING COUNT(*) = 1) m ON {join})",
+            "_al_period",
+        )
     keys = ", ".join(_format_col_ref(source, spec.fact_table, c) for c in plan.identity)
     time_col = _format_col_ref(source, spec.fact_table, plan.column)
     op = "MIN" if plan.strategy == "interval_start" else "MAX"
@@ -201,9 +216,14 @@ async def _probe_reconciliation_spec_for_period(
             invalid = f"{endpoint} IS NULL OR LENGTH(CAST({endpoint} AS TEXT)) < 10 OR {q_pcol} IS NULL"
             if assignment.strategy == "interval_start":
                 invalid += f" OR {q_pcol} <> SUBSTR(CAST({origin} AS TEXT), 1, 10)"
-            probe_where = " AND ".join([
-                f"({fact_where[0]} OR ({original_bucket} = {p_lit} AND ({invalid})))", *fact_where[1:],
-            ])
+            if assignment.calendar:
+                # Missing assignments have no reliable target bucket. Fail closed for that scope.
+                invalid += f" OR LENGTH(CAST({q_pcol} AS TEXT)) <> 10"
+                probe_where = " AND ".join([f"({fact_where[0]} OR ({invalid}))", *fact_where[1:]])
+            else:
+                probe_where = " AND ".join([
+                    f"({fact_where[0]} OR ({original_bucket} = {p_lit} AND ({invalid})))", *fact_where[1:],
+                ])
         dup_sql = (
             f"SELECT COUNT(*) AS total_rows, "
             f"SUM(CASE WHEN {null_cond} THEN 1 ELSE 0 END) AS null_grain_rows, "
@@ -215,9 +235,10 @@ async def _probe_reconciliation_spec_for_period(
         null_grain_rows = int(rows[0][1] or 0) if rows else 0
         if rows and int(rows[0][2] or 0):
             checks.append(DataQualityCheck(
-                code="interval_time_conflict", category="granularity", status="fail", blocking=True,
+                code="calendar_mapping_conflict" if assignment and assignment.calendar else "interval_time_conflict", category="granularity", status="fail", blocking=True,
                 issue_category="insufficient_data", period=period,
-                message=f"统计期 {period} 有区间时间缺失或与业务日期冲突，请核对归期依据。",
+                message=("来源日期缺少唯一有效的日历映射，请核对日期与范围。" if assignment and assignment.calendar
+                         else f"统计期 {period} 有区间时间缺失或与业务日期冲突，请核对归期依据。"),
                 details={"invalid_rows": int(rows[0][2])},
             ))
             return telemetry

@@ -57,29 +57,29 @@ _DIFF_FIELDS = (
 )
 
 
-def _extract_v2_rules_from_text(text: str) -> dict[str, Any]:
+def _extract_v2_rules_from_text(text: str, selection: Any = "auto") -> dict[str, Any]:
     """Deterministically extract structured rule revisions from a v2 specification document."""
     out: dict[str, Any] = {}
     if not text.strip():
         return out
-    # Cross-day attribution
-    if any(k in text for k in ("归入结束日", "按结束日", "归入交班次日")):
-        out["cross_day_attribution"] = "shift_end_date"
-    elif any(k in text for k in ("生产日历", "工厂日历")):
-        out["cross_day_attribution"] = "factory_calendar"
-    elif any(k in text for k in ("归入开班日", "按开班日", "按起始日")):
-        out["cross_day_attribution"] = "shift_start_date"
+    from app.domain_packs.registry import select_pack
+    from app.modeling.period_evidence import OPTIONS, affirmative_clauses, evidence
+
+    strategies = {e["strategy"] for e in evidence(text, select_pack(selection, text=text))}
+    if len(strategies) == 1:
+        out["cross_day_attribution"] = OPTIONS[strategies.pop()][0]
+    positive = " ".join(affirmative_clauses(text))
 
     # Deduction date rule
-    if any(k in text for k in ("按登记日", "按录入日", "登记日期")):
+    if any(k in positive for k in ("按登记日", "按录入日", "登记日期")):
         out["deduction_date_rule"] = "registration_date"
-    elif any(k in text for k in ("按生产发生日", "按发生日", "严格按发生日")):
+    elif any(k in positive for k in ("按生产发生日", "按发生日", "严格按发生日")):
         out["deduction_date_rule"] = "occurrence_date"
 
     # Capacity dedup rule
-    if any(k in text for k in ("按自然日去重", "按天去重")):
+    if any(k in positive for k in ("按自然日去重", "按天去重")):
         out["capacity_dedup_rule"] = "distinct_day_capacity"
-    elif any(k in text for k in ("按班次预聚合", "预聚合", "本班理论产能")):
+    elif any(k in positive for k in ("按班次预聚合", "预聚合", "本班理论产能")):
         out["capacity_dedup_rule"] = "pre_aggregate_by_grain"
 
     # Threshold / summary updates
@@ -131,7 +131,8 @@ async def import_revised_spec_and_diff(
     doc_row = await session.get(ModelingSourceDoc, doc_dict["id"])
     assert doc_row is not None
 
-    extracted_r = _extract_v2_rules_from_text(doc_row.raw_text)
+    selection = ((ws.last_analysis_summary or {}).get("business_settings") or {}).get("domain_pack", "auto")
+    extracted_r = _extract_v2_rules_from_text(doc_row.raw_text, selection)
     if proposed_field_overrides:
         extracted_r.update(dict(proposed_field_overrides))
 

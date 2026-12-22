@@ -325,7 +325,6 @@ def _normalize_ref_scope_for_metric(
     return dict(sorted(norm_scope.items())), unknown_cols
 
 
-_SUBGRAIN_FACTOR_TOKENS = ("shift", "carrier", "channel", "slot", "batch", "vendor", "subgrain")
 _MAX_FACTOR_OBJECTS = 200
 _MAX_FACTOR_SUBGRAINS = 400
 
@@ -377,8 +376,11 @@ def _split_metric_dims_for_factors(
 
     # 3. Generic token fallback
     if subgrain_dim is None:
+        from app.domain_packs.registry import select_pack
+
+        hints = select_pack(schema=" ".join(dims)).terms("subgrain")
         subgrain_dim = next(
-            (d for d in dims if any(tok in d.lower() for tok in _SUBGRAIN_FACTOR_TOKENS)),
+            (d for d in dims if any(tok in d.lower() for tok in hints)),
             None,
         )
 
@@ -412,50 +414,56 @@ async def _eval_metric_grouped_matrix(
     nd_by_key: dict[tuple[str, tuple[tuple[str, str], ...]], dict[str, float | None]] = {}
     truncated = False
 
-    try:
-        sql, _ = compile_metric_sql(
-            metric_def,
-            source=source,
-            entities=entities,
-            date_from=clean_periods[0],
-            date_to=clean_periods[-1],
-            group_by_date=True,
-            time_grain=grain,
-            group_by=g_dims or None,
-            filters=dict(scope) if scope else None,
-            limit=limit + 1,
-        )
-        res = await run_query(source, sql, limits=QueryLimits(timeout_seconds=20, max_rows=limit + 1))
-        rows = list(res.rows or [])
-        if len(rows) > limit:
-            truncated = True
-            rows = rows[:limit]
-        n_g = len(g_dims)
-        for r in rows:
-            if not r or len(r) < n_g + 2 or r[0] is None:
-                continue
-            p_str = str(r[0]).strip()[:10]
-            if p_str not in p_set:
-                continue
-            sc_items: list[tuple[str, str]] = []
-            if scope:
-                for sk, sv in sorted(scope.items()):
-                    if sv is not None and str(sv).strip():
-                        sc_items.append((str(sk), str(sv).strip()))
-            valid_g = True
-            for idx, dk in enumerate(g_dims):
-                gv = r[1 + idx]
-                if gv is None or not str(gv).strip():
-                    valid_g = False
-                    break
-                sc_items.append((dk, str(gv).strip()))
-            if not valid_g:
-                continue
-            sc_tup = tuple(sorted(dict(sc_items).items()))
-            raw_v = r[-1]
-            val_by_key[(p_str, sc_tup)] = _r2(float(raw_v)) if raw_v is not None else None
-    except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "error": str(exc), "by_key": {}, "truncated": False}
+    # Net ratios are undefined for these slices. Still inspect raw keys
+    # and independently test for zero in same-grain factor denominators.
+    contribution_only = any(
+        d.get("key") in g_dims and d.get("contribution_only") for d in metric_def.get("dimensions") or []
+    )
+    if not contribution_only:
+        try:
+            sql, _ = compile_metric_sql(
+                metric_def,
+                source=source,
+                entities=entities,
+                date_from=clean_periods[0],
+                date_to=clean_periods[-1],
+                group_by_date=True,
+                time_grain=grain,
+                group_by=g_dims or None,
+                filters=dict(scope) if scope else None,
+                limit=limit + 1,
+            )
+            res = await run_query(source, sql, limits=QueryLimits(timeout_seconds=20, max_rows=limit + 1))
+            rows = list(res.rows or [])
+            if len(rows) > limit:
+                truncated = True
+                rows = rows[:limit]
+            n_g = len(g_dims)
+            for r in rows:
+                if not r or len(r) < n_g + 2 or r[0] is None:
+                    continue
+                p_str = str(r[0]).strip()[:10]
+                if p_str not in p_set:
+                    continue
+                sc_items: list[tuple[str, str]] = []
+                if scope:
+                    for sk, sv in sorted(scope.items()):
+                        if sv is not None and str(sv).strip():
+                            sc_items.append((str(sk), str(sv).strip()))
+                valid_g = True
+                for idx, dk in enumerate(g_dims):
+                    gv = r[1 + idx]
+                    if gv is None or not str(gv).strip():
+                        valid_g = False
+                        break
+                    sc_items.append((dk, str(gv).strip()))
+                if not valid_g:
+                    continue
+                sc_tup = tuple(sorted(dict(sc_items).items()))
+                raw_v = r[-1]
+                val_by_key[(p_str, sc_tup)] = _r2(float(raw_v)) if raw_v is not None else None
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc), "by_key": {}, "truncated": False}
 
     # Independent numerator & denominator batch probe (distinguishes zero_denominator from missing_data!)
     if isinstance(reconcile_spec_raw, Mapping) and reconcile_spec_raw.get("fact_table") and reconcile_spec_raw.get("period_column"):
@@ -561,6 +569,10 @@ async def _eval_metric_grouped_matrix(
                     raw_d = float(r[-1]) if r[-1] is not None else None
                     ded_v = ded_lookup.get((p_str, gk), 0.0)
                     net_n = (raw_n - ded_v) if raw_n is not None else None
+                    if contribution_only:
+                        net_n = None
+                        if spec.denominator_dedup_grain and not set(dim_phys_cols) <= set(spec.denominator_dedup_grain):
+                            raw_d = None
                     nd_by_key[(p_str, sc_tup)] = {
                         "numerator": _r2(net_n),
                         "denominator": _r2(raw_d),
@@ -581,6 +593,7 @@ async def _eval_metric_grouped_matrix(
             z_den = True
         by_key[k] = {
             "value": val,
+            "contribution_only": contribution_only,
             "numerator": num,
             "denominator": den,
             "zero_denominator": z_den,
@@ -642,6 +655,32 @@ async def _check_interval_boundaries(
     plan = spec.period_assignment
     if not plan:
         return {**out, "detail": "缺少时间归属规则。"}
+    if plan.calendar:
+        from datetime import date
+        from app.monitoring.reconcile import fact_period_source
+
+        out.update(code="calendar_mapping", label="业务日历覆盖与唯一性")
+        try:
+            fact, assigned = fact_period_source(source, spec)
+            where = f" WHERE ({spec.valid_filter_sql})" if spec.valid_filter_sql else ""
+            sql = (f"SELECT {assigned}, COUNT(*) FROM {fact} r{where} GROUP BY {assigned}")
+            result = await run_query(source, check(sql, readonly=True, dialect=source.kind, source_name=source.name),
+                                     limits=QueryLimits(timeout_seconds=12, max_rows=10000))
+            if getattr(result, "truncated", False):
+                return {**out, "detail": "日历覆盖核验未完成，请按数据范围拆分后再试。"}
+            conflicts = 0
+            for day, count in result.rows:
+                try:
+                    if date.fromisoformat(str(day)).isoformat() != str(day):
+                        conflicts += int(count)
+                except ValueError:
+                    conflicts += int(count)
+            n = sum(int(row[1]) for row in result.rows)
+        except Exception:
+            return {**out, "detail": "无法读取授权日历映射，请检查来源表和关联键。"}
+        return {**out, "status": "passed" if n and not conflicts else "failed",
+                "row_count": n, "conflicts": conflicts,
+                "detail": (f"核对 {n} 行，{conflicts} 行缺少唯一有效的日历统计日期。" if n else "没有可核对的日期。")}
     table = _format_table_ref(source, spec.fact_table)
     fields = [_format_col_ref(source, spec.fact_table, c) for c in plan.identity]
     endpoint = _format_col_ref(source, spec.fact_table, plan.column)
@@ -734,14 +773,14 @@ async def _run_edge_case_probes(
                 incomplete = [str(r[0]) for r in (r_sub.rows or []) if int(r[1] or 0) < len(exp_subs)]
                 checks.append({
                     "code": "missing_sub_grain",
-                    "label": "缺班/缺失子粒度检测",
+                    "label": "明细层级缺失检测",
                     "status": "warning" if incomplete else "passed",
                     "detail": f"检测到 {len(incomplete)} 期缺少完整子粒度（{', '.join(incomplete[:3])}），运行时将自动阻断错误归因" if incomplete else "试算期内子粒度齐全",
                 })
             except Exception:  # noqa: BLE001
-                checks.append({"code": "missing_sub_grain", "label": "缺班/缺失子粒度检测", "status": "not_applicable", "detail": "无需子粒度探查"})
+                checks.append({"code": "missing_sub_grain", "label": "明细层级缺失检测", "status": "not_applicable", "detail": "无需子粒度探查"})
         else:
-            checks.append({"code": "missing_sub_grain", "label": "缺班/缺失子粒度检测", "status": "not_applicable", "detail": "未声明子粒度要求"})
+            checks.append({"code": "missing_sub_grain", "label": "明细层级缺失检测", "status": "not_applicable", "detail": "未声明子粒度要求"})
 
         # Zero denominator / positive parameter check
         zero_found = False
@@ -772,17 +811,17 @@ async def _run_edge_case_probes(
         # Include interval boundaries *outside* the reference spreadsheet. A
         # pair of equal adjacent tail quantities can otherwise mask a bad day.
         assigned = ReconciliationSpec.from_mapping(reconcile_spec).period_assignment
-        if assigned and assigned.strategy in ("interval_start", "interval_end"):
+        if assigned and assigned.strategy in ("interval_start", "interval_end", "calendar_lookup"):
             checks.append(await _check_interval_boundaries(source, reconcile_spec, periods))
         else:
             checks.append({"code": "cross_day_boundary", "label": "跨日边界检查",
                            "status": "not_applicable", "detail": "按已绑定的业务日期分组，不重算区间归属。"})
     else:
         for code, lbl in (
-            ("missing_sub_grain", "缺班/缺失子粒度检测"),
+            ("missing_sub_grain", "明细层级缺失检测"),
             ("zero_denominator", "零分母与空值保护"),
             ("parameter_shift", "节拍/系数变化适应性"),
-            ("cross_day_boundary", "跨零点班次/跨日归属检查"),
+            ("cross_day_boundary", "跨日归属检查"),
         ):
             checks.append({"code": code, "label": lbl, "status": "not_applicable", "detail": "未提供底层明细对账规范，待技术补充后执行明细级检查"})
 
@@ -1498,7 +1537,7 @@ async def verify_workspace_candidates(
         dim_keys = [
             str(d.get("key") or "")
             for d in (metric_def.get("dimensions") or [])
-            if isinstance(d, Mapping) and d.get("key")
+            if isinstance(d, Mapping) and d.get("key") and not d.get("contribution_only")
         ]
         if periods and dim_keys and any_eval_error is None:
             drill_dims = dim_keys[:3]
@@ -1840,7 +1879,8 @@ async def verify_workspace_candidates(
                 fail_reason = f"因子「{ch_names}」在 {sc_lbl} ({period_s}) 分母为 0，不可计算"
             elif pv is None:
                 row_st = "missing_data"
-                fail_reason = f"主指标在 {sc_lbl} ({period_s}) 缺少数据"
+                fail_reason = (f"{sc_lbl} 缺少同粒度的扣减或分母，不能拆分净指标。"
+                               if p_cell and p_cell.get("contribution_only") else f"主指标在 {sc_lbl} ({period_s}) 缺少数据")
             elif missing_children:
                 row_st = "missing_data"
                 ch_names = "、".join(ch_detail[k]["label"] for k in missing_children)

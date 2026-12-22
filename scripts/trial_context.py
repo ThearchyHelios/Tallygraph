@@ -15,6 +15,7 @@ ENTRY_FILES = {
     "backend/app/report_export/runtime.js", "backend/app/report_export/template.html",
     "frontend/index.html", "frontend/vite.config.ts", "frontend/package.json",
     "frontend/public/favicon.svg", "frontend/tsconfig.json",
+    "frontend/src/pages/monitoring/snapshotAdvice.json",
     "packages/sdk-ts/package.json", "packages/sdk-ts/tsconfig.json",
     "packages/sdk-ts/tsconfig.build.json",
 }

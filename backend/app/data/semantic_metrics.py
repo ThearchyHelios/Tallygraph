@@ -203,6 +203,7 @@ def normalize_dimension(
         "label": label[:80],
         "column": col,
         "entity_key": entity_key,
+        **({"contribution_only": True} if raw.get("contribution_only") is True else {}),
     }
 
 
@@ -1613,6 +1614,8 @@ def compile_metric_sql(
         if matched_dim is None:
             avail = "、".join(f"{d.get('key')}({d.get('label')})" for d in dims) or "无已声明维度"
             raise MetricInvalid(f"指标「{m.get('key')}」不支持按「{raw_g}」分组；可用维度：{avail}", field="group_by")
+        if matched_dim.get("contribution_only"):
+            raise MetricInvalid("此维度缺少同粒度分母或扣减，只能查看贡献明细，无法按该维度计算净指标。", field="group_by")
         if matched_dim not in selected_dims:
             selected_dims.append(matched_dim)
 
@@ -1663,6 +1666,8 @@ def compile_metric_sql(
         if matched_dim is None:
             avail = "、".join(f"{d.get('key')}({d.get('label')})" for d in dims) or "无已声明过滤维度"
             raise MetricInvalid(f"指标「{m.get('key')}」不支持按「{raw_fk}」过滤；可用维度：{avail}", field="filters")
+        if matched_dim.get("contribution_only"):
+            raise MetricInvalid("此维度缺少同粒度分母或扣减，无法按该维度筛选净指标。", field="filters")
         col_name = str(matched_dim["column"])
         bare_col_key = name_key(col_name.rsplit(".", 1)[-1])
         ent = (

@@ -8,7 +8,7 @@ Reuses existing AgentLab capabilities without duplicating them:
 
 Security & domain-independence guarantees:
 - Documents are treated STRICTLY as untrusted data (never executed as SQL, never invoking tools or leaking credentials).
-- ZERO hardcoded Yanfeng/TEEP business rules in platform core: every candidate, conflict, and question is derived
+- Domain packs supply vocabulary. every candidate, conflict, and question is derived
   from uploaded docs + live authorized database introspection + generic cross-industry rule-conflict axes.
 - Candidates live strictly inside `modeling_candidates` and NEVER mutate live `SemanticMetric` or `CanonicalEntity`
   before explicit approval and authorized publish.
@@ -29,7 +29,8 @@ from typing import Any
 
 from sqlalchemy import desc, select
 
-from app.domain_packs.registry import CALENDARS, options as pack_options, select_pack, validate_selection
+from app.modeling.period_evidence import OPTIONS, affirmative_clauses, period_question, proposals
+from app.domain_packs.registry import CALENDARS, DomainPack, options as pack_options, select_pack, validate_selection
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -211,7 +212,7 @@ def serialize_candidate(c: ModelingCandidate, *, include_technical: bool = True)
     """Serialize candidate; hides raw SQL / table / column mapping from business-only (`user`) role!"""
     payload = dict(c.payload or {})
     if not include_technical:
-        payload = {k: v for k, v in payload.items() if k != "technical"}
+        payload = {k: v for k, v in payload.items() if k not in ("technical", "ai_concept_mappings") and not k.startswith("_")}
     vrep = dict(c.verification_report or {})
     if not include_technical and isinstance(vrep.get("drilldown"), dict):
         # Business users see summary & period comparisons, not raw unauthorized SQL snippets
@@ -1348,7 +1349,7 @@ def _find_line_evidence(docs: Sequence[ModelingSourceDoc], keywords: Sequence[st
             clean = line.strip()
             if not clean:
                 continue
-            if any(k in clean for k in keywords):
+            if any(k in clause for clause in affirmative_clauses(clean) for k in keywords):
                 hits.append({
                     "doc_id": doc.id,
                     "doc_title": doc.title,
@@ -1467,6 +1468,7 @@ async def _upsert_question(
         if existing.status in ("answered", "rejected"):
             # Preserve human decision & avoid repeat nagging!
             return existing
+        existing.category = category
         existing.title = title
         existing.business_context = business_context
         existing.recommended_option = recommended_option
@@ -1502,7 +1504,7 @@ async def _upsert_question(
     return q
 
 
-def _detect_schema_profile(ds: DataSource) -> dict[str, Any]:
+def _detect_schema_profile(ds: DataSource, domain: DomainPack | None = None) -> dict[str, Any]:
     """Generically classify tables & columns from a DataSource's schema_cache (zero customer hardcoding)."""
     from app.modeling.compiler import is_date_like_col
 
@@ -1519,6 +1521,7 @@ def _detect_schema_profile(ds: DataSource) -> dict[str, Any]:
                         cols.append(cn)
             tables[str(tname)] = cols
 
+    domain = domain or select_pack(schema=" ".join(c for cols in tables.values() for c in cols))
     fact_table = None
     deduction_table = None
     event_table = None
@@ -1529,7 +1532,7 @@ def _detect_schema_profile(ds: DataSource) -> dict[str, Any]:
     for tname, cols in tables.items():
         tl = tname.lower()
         cl_set = {c.lower() for c in cols}
-        if any(k in tl for k in ("scrap", "defect", "bhg", "return", "cancel", "reject")):
+        if any(k in tl for k in domain.terms("deduction_table")):
             deduction_table = (tname, cols)
         elif any(k in tl for k in ("event", "stop", "alert", "incident", "outage")) or (
             any("event_type" in c for c in cl_set) and any("time" in c or "date" in c for c in cl_set)
@@ -1829,6 +1832,8 @@ async def _run_modeling_llm_assist(
         "\"concept_mappings\": [{\"concept\": str, \"table\": str, \"column\": str, \"confidence\": float, \"reason\": str}]}], "
         "\"conflicts\": [{\"question_key\": str, \"title\": str, \"business_context\": str, \"quote_a\": str, \"quote_b\": str, "
         "\"options\": [{\"key\": str, \"label\": str, \"business_effect\": str}]}]}\n"
+        "可额外提供 period_proposals 数组。每项包含 strategy 和 quote。strategy 仅允许 business_date、interval_start、"
+        "interval_end 或 calendar_lookup。quote 须为包含统计动作的完整原文分句。排除否定、仅核对和跳过假期的日期。"
         "注意：concept_mappings 中的 table 与 column 必须逐字来自提供的已授权表结构；quote 必须逐字摘自业务资料。"
     )
     user_prompt = (
@@ -2015,6 +2020,8 @@ async def _run_modeling_llm_assist(
         qkey = re.sub(r"[^a-z0-9_]+", "_", str(cf.get("question_key") or "").lower()).strip("_")[:48]
         if not qkey:
             qkey = f"ai_conflict_{hashlib.sha256(title.encode('utf-8')).hexdigest()[:8]}"
+        if not (qa_ok and qb_ok) or qa == qb:
+            continue
         clean_conflicts.append({
             "question_key": qkey,
             "title": title,
@@ -2024,7 +2031,18 @@ async def _run_modeling_llm_assist(
             "options": opts_clean,
         })
 
+    suggested_periods = parsed.get("period_proposals")
+    period_proposals = []
+    if isinstance(suggested_periods, list):
+        for entry in suggested_periods[:12]:
+            if not isinstance(entry, Mapping) or _has_forbidden_sql(entry):
+                continue
+            strategy, quote = str(entry.get("strategy") or ""), str(entry.get("quote") or "").strip()
+            if strategy in OPTIONS and _quote_in_corpus(quote) and len(quote) <= 200:
+                if any(quote in affirmative_clauses(chunk) for chunk in corpus_parts):
+                    period_proposals.append({"strategy": strategy, "quote": quote})
     base_audit["validated_counts"] = {
+        "period_proposals": len(period_proposals),
         "terms": len(clean_terms),
         "mappings": valid_mappings_total,
         "conflicts": len(clean_conflicts),
@@ -2035,7 +2053,7 @@ async def _run_modeling_llm_assist(
         "unverified_quotes": unverified_quote_cnt,
     }
 
-    has_any_valid = bool(clean_terms or clean_proposals or clean_conflicts)
+    has_any_valid = bool(clean_terms or clean_proposals or clean_conflicts or period_proposals)
     if not has_any_valid:
         base_audit["status"] = "llm_failed_fallback"
         base_audit["fallback_reason"] = (
@@ -2048,6 +2066,7 @@ async def _run_modeling_llm_assist(
         "terms": clean_terms,
         "metric_proposals": clean_proposals,
         "conflicts": clean_conflicts,
+        "period_proposals": period_proposals,
     }, base_audit
 
 
@@ -2148,7 +2167,8 @@ async def run_workspace_analysis(
     entity_keys_created: list[str] = []
 
     if primary_ds is not None:
-        prof = _detect_schema_profile(primary_ds)
+        prof = _detect_schema_profile(primary_ds, domain)
+        prof["pack"] = domain
         saved_col_roles: dict[str, Any] = dict((ws.last_analysis_summary or {}).get("confirmed_column_roles") or {})
         saved_biz_settings: dict[str, Any] = normalize_business_settings(
             (ws.last_analysis_summary or {}).get("business_settings")
@@ -2216,6 +2236,7 @@ async def run_workspace_analysis(
                 docs=docs,
                 source_id=primary_ds.id,
                 existing_metric_tech=existing_tech,
+                explicit_column_roles=saved_col_roles,
             )
             if bp is not None:
                 existing_tech["semantic_blueprint"] = bp
@@ -2388,7 +2409,10 @@ async def run_workspace_analysis(
 
             start_ts = next((c for c in fcols if "start" in c.lower() and ("ts" in c.lower() or "time" in c.lower())), None)
             end_ts = next((c for c in fcols if "end" in c.lower() and ("ts" in c.lower() or "time" in c.lower())), None)
-            if start_ts and end_ts:
+            start_ts = saved_col_roles.get("start_ts_column") or start_ts
+            end_ts = saved_col_roles.get("end_ts_column") or end_ts
+            if (start_ts in fcols and end_ts in fcols
+                    and all(re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", col) for col in (ftbl, start_ts, end_ts))):
                 try:
                     q_cd = f"SELECT COUNT(*) FROM {ftbl} WHERE SUBSTR(CAST({start_ts} AS TEXT), 1, 10) != SUBSTR(CAST({end_ts} AS TEXT), 1, 10)"
                     r_cd = await run_query(primary_ds, q_cd, limits=QueryLimits(timeout_seconds=8, max_rows=5))
@@ -2445,6 +2469,8 @@ async def run_workspace_analysis(
                             "unit": "%",
                             "default_time_grain": "day",
                             "technical": tech_obj,
+                            "binding_issues": compiled["issues"],
+                            "unmapped_rules": compiled["unmapped_rules"],
                         },
                         provenance=[{"doc_title": "业务规范与数据结构联合起草", "version_label": "v1", "location": ftbl, "excerpt": f"{bp['numerator_col']} / {bp['denominator_col']}"}],
                     )
@@ -2797,7 +2823,7 @@ async def run_workspace_analysis(
                 priority="high",
                 assigned_role="business_owner",
                 title=f"事件表「{ev_amb['table_name']}」中哪一列代表业务事件类型？",
-                business_context="系统在事件表中发现多个候选分类字段，请确认哪一列代表停机/异常/延迟等事件类型（而非工厂或区域等作用域编码）。",
+                business_context="系统在事件表中发现多个候选分类字段，请确认哪一列代表事件类型。",
                 recommended_option=ev_opts[0]["key"],
                 options=ev_opts,
                 provenance=[{"doc_title": "事件表结构探查", "version_label": "schema", "location": ev_amb["table_name"], "excerpt": f"候选列: {[c['column'] for c in ev_amb['choices']]}"}],
@@ -2823,66 +2849,34 @@ async def run_workspace_analysis(
         "rule_patch": {},
     }] if keep_existing else []
 
-    # Axis 1: Cross-midnight shift / cross-day attribution conflict (ONLY when metrics exist!)
-    ev_shift_start = _find_line_evidence(docs, ("开班日", "班次开始日", "开始日期", "起始日", "按开班", "发货日", "下单日"))
-    ev_shift_end = _find_line_evidence(docs, ("结束日", "下班日", "交班日", "跨零点归入次日", "签收日", "入账日"))
-    ev_shift_cal = _find_line_evidence(docs, ("生产日历", "工厂日历", "跨零点", "夜班", "跨日"))
-    if metric_keys_created and ((ev_shift_start and ev_shift_end) or (probe_findings["has_cross_day_timestamps"] and ev_shift_cal)):
-        prov = [*ev_shift_start[:2], *ev_shift_end[:2]] or ev_shift_cal[:2]
+    grouping_evidence = proposals(docs, domain, llm_validated.get("period_proposals") or [])
+    for row in grouping_evidence:
+        row["excerpt"] = _sanitize_excerpt(row["excerpt"], 200)
+    grouping = period_question(grouping_evidence, domain, root_blueprint,
+                               bool(probe_findings["has_cross_day_timestamps"]))
+    if metric_keys_created and grouping:
+        if root_tech.get("origin_live_id") and grouping["question_key"] == "confirm_grouping_date":
+            # Confirming the governed date alone must not replace an existing metric formula.
+            for option in grouping["options"]:
+                if option["key"] == "business_date":
+                    option["rule_patch"] = {}
+                    option["business_effect"] = "保留现有受管公式与日期，确认它已符合规范要求。"
+        if keep_existing:
+            grouping.update(recommended_option="keep_existing", options=[*keep_options, *grouping["options"]])
         await _upsert_question(
-            session,
-            workspace_id=workspace_id,
-            question_key="cross_day_shift_attribution",
-            category="conflict" if (ev_shift_start and ev_shift_end) else "business_rule",
-            priority="high",
-            assigned_role="business_owner",
-            title="夜班或跨零点业务记录，应归入开班日、结束日还是工厂生产日历？",
-            business_context=(
-                "检测到两份业务资料或实际数据中存在跨过 00:00 的记录，不同归属日期会直接影响每日统计值与上周同日对比基准。"
-                "请按现场核算习惯选择统一归属口径。"
-            ),
-            recommended_option="keep_existing" if keep_existing else (
-                "shift_start_date" if root_blueprint.get("start_ts_column") else "business_date"
-            ),
-            options=[*keep_options,
-                {
-                    "key": "business_date",
-                    "label": "使用来源已核定的业务日期",
-                    "business_effect": "按来源业务日期分组。仅在来源已完成归期时使用，不根据起止时间重新推算。",
-                    "rule_patch": {"cross_day_attribution": "business_date"},
-                },
-                {
-                    "key": "shift_start_date",
-                    "label": "归入完整区间的起始日",
-                    "business_effect": "20:00 至次日 08:00 的夜班计入 20:00 所在生产日，与排产计划日保持一致",
-                    "rule_patch": {"cross_day_attribution": "shift_start_date"},
-                },
-                {
-                    "key": "shift_end_date",
-                    "label": "归入结束/交班次日",
-                    "business_effect": "跨零点记录计入结束时刻所在自然日，需同步调整日报截止水位",
-                    "rule_patch": {"cross_day_attribution": "shift_end_date"},
-                },
-                {
-                    "key": "factory_calendar",
-                    "label": "按企业生产/业务日历表映射",
-                    "business_effect": "统一遵循工厂日历表定义的统计日与非生产日跳过规则",
-                    "rule_patch": {"cross_day_attribution": "factory_calendar"},
-                },
-            ],
-            provenance=prov,
-            sample_comparison={
-                "note": "跨零点记录若未统一归属，会导致白班与夜班分摊到不同自然日，破坏连续两天异常判断。",
-                "cross_day_rows_detected": probe_findings.get("cross_day_row_count", 0),
-            },
+            session, workspace_id=workspace_id, priority="high", assigned_role="business_owner",
+            **grouping,
+            provenance=grouping_evidence[:8] or [{"doc_title": "授权数据探查", "location": "区间时间",
+                "excerpt": f"发现 {probe_findings.get('cross_day_row_count', 0)} 条跨日明细"}],
+            sample_comparison={"cross_day_rows_detected": probe_findings.get("cross_day_row_count", 0)},
             impact_summary={"affected_metrics": affected_metrics, "affects_monitoring": True},
             blocks_candidate_keys=affected_metrics,
         )
-        questions_created.append("cross_day_shift_attribution")
+        questions_created.append(grouping["question_key"])
 
     # Axis 2: Deduction / Scrap date attribution conflict (occurrence date vs registration date)
-    ev_ded_prod = _find_line_evidence(docs, ("生产发生日", "按发生日", "同日扣减", "按生产日", "实际发生日期"))
-    ev_ded_reg = _find_line_evidence(docs, ("登记日", "录入日", "报废登记", "次日报废", "审核日", "不限日期"))
+    ev_ded_prod = _find_line_evidence(docs, domain.terms("occurrence_terms"))
+    ev_ded_reg = _find_line_evidence(docs, domain.terms("registration_terms"))
     if metric_keys_created and ((ev_ded_prod and ev_ded_reg) or (probe_findings["has_deduction_table"] and (ev_ded_prod or ev_ded_reg))):
         prov = [*ev_ded_prod[:2], *ev_ded_reg[:2]]
         await _upsert_question(
@@ -2892,31 +2886,31 @@ async def run_workspace_analysis(
             category="conflict" if (ev_ded_prod and ev_ded_reg) else "business_rule",
             priority="high",
             assigned_role="domain_owner",
-            title="报废或扣减记录应按生产/业务发生日归属，还是按系统登记日归属？",
+            title="扣减记录应按业务发生日还是系统登记日归属？",
             business_context=(
-                "若扣减表缺少与统计期的日期对齐条件，次日或历史期间的报废记录会混入当日分子，造成指标被严重拉低。"
-                "下方展示两种口径在样例数据上的计算差异，请确认业务标准口径。"
+                "发生日期和登记日期可能不同，选择的日期决定本期扣减范围。"
+                "请按业务规范选择，确认后将重新核验。"
             ),
             recommended_option="keep_existing" if keep_existing else "occurrence_date",
             options=[*keep_options,
                 {
                     "key": "occurrence_date",
-                    "label": "按生产/业务发生日归属并严格限定统计期",
-                    "business_effect": "当日只扣减归属当日的报废/异常记录，杜绝跨期数据混入",
+                    "label": "按业务发生日归属",
+                    "business_effect": "只扣减发生在该统计期内的记录",
                     "rule_patch": {"deduction_date_rule": "occurrence_date"},
                 },
                 {
                     "key": "registration_date",
-                    "label": "按财务/质量登记日归属（仍须限定在统计期内）",
+                    "label": "按登记日归属",
                     "business_effect": "按登记日期落在统计期内的记录扣减，需在周报中注明跨日滞后影响",
                     "rule_patch": {"deduction_date_rule": "registration_date"},
                 },
             ],
             provenance=prov,
             sample_comparison={
-                "option_a_label": "按发生日限定日期（不混入次日报废）",
-                "option_b_label": "未限定日期/跨期混入（旧风险口径）",
-                "impact_note": "跨期扣减混入会导致当日良品率/TEEP 出现明显虚低（如合成反例中 72.22% 被拉低至 27.78%）",
+                "option_a_label": "按发生日限定日期",
+                "option_b_label": "按登记日限定日期",
+                "impact_note": "具体差异请查看确认后的试算结果。",
             },
             impact_summary={"affected_metrics": affected_metrics, "affects_monitoring": True},
             blocks_candidate_keys=affected_metrics,
@@ -2924,7 +2918,7 @@ async def run_workspace_analysis(
         questions_created.append("deduction_date_attribution")
 
     # Axis 3: Multi-row per entity-day denominator deduplication
-    ev_cap_dedup = _find_line_evidence(docs, ("预聚合", "不重复计算", "全天产能", "只计一次", "按班次拆分", "多条记录"))
+    ev_cap_dedup = _find_line_evidence(docs, domain.terms("dedup_terms"))
     ev_cap_sum = _find_line_evidence(docs, ("直接求和", "逐行累加", "每行按全天", "原口径"))
     if metric_keys_created and ((ev_cap_dedup and ev_cap_sum) or (probe_findings["has_multi_row_per_day"] and (ev_cap_dedup or ev_cap_sum))):
         prov = [*ev_cap_dedup[:2], *ev_cap_sum[:2]]
@@ -2935,30 +2929,30 @@ async def run_workspace_analysis(
             category="conflict" if (ev_cap_dedup and ev_cap_sum) else "business_rule",
             priority="high",
             assigned_role="domain_owner",
-            title="同一业务对象同一天存在多条记录（如白班+夜班）时，全天理论产能/分母应如何计入？",
+            title="同一对象同一天有多条明细时，分母应如何计入？",
             business_context=(
                 f"数据探查发现同一对象同日最多存在 {probe_findings.get('max_rows_per_object_day', 2)} 条明细记录。"
-                "若每条记录都直接累加一整天（24 小时）理论产能，会导致分母翻倍、指标腰斩。"
+                "如果每行都记录了相同上限，直接求和会重复计算。"
             ),
             recommended_option="keep_existing" if keep_existing else "pre_aggregate_by_grain",
             options=[*keep_options,
                 {
                     "key": "pre_aggregate_by_grain",
-                    "label": "按对象×日期×班次预聚合，每个班次仅计本班理论产能",
-                    "business_effect": "无论当日拆成几条工单/班次记录，全天理论产能恒为 24 小时口径，杜绝重复累计",
+                    "label": "按对象、日期和已指定的明细层级预聚合",
+                    "business_effect": "按字段定义处理可加数量与重复上限。",
                     "rule_patch": {"capacity_dedup_rule": "pre_aggregate_by_grain"},
                 },
                 {
                     "key": "distinct_day_capacity",
-                    "label": "按对象×自然日去重计入 1 次全天理论产能",
-                    "business_effect": "适用于不分班次、仅按自然日汇总统计的场景",
+                    "label": "每个对象每天只计一次整日分母",
+                    "business_effect": "需要整日分母列。字段未绑定时会暂停发布。",
                     "rule_patch": {"capacity_dedup_rule": "distinct_day_capacity"},
                 },
             ],
             provenance=prov,
             sample_comparison={
                 "max_rows_per_object_day": probe_findings.get("max_rows_per_object_day", 2),
-                "impact_note": "同日 2 条记录若重复累加全天产能，72.22% 会失真腰斩至 34.72%；预聚合后稳定保持 72.22%。",
+                "impact_note": "以当前数据源的试算和独立核验结果为准。",
             },
             impact_summary={"affected_metrics": affected_metrics, "affects_monitoring": True},
             blocks_candidate_keys=affected_metrics,
@@ -2966,7 +2960,7 @@ async def run_workspace_analysis(
         questions_created.append("multi_row_capacity_dedup")
 
     # Axis 4: Single-grain vs multi-object rollup closure for factor decomposition
-    ev_factor_doc = _find_line_evidence(docs, ("乘积", "OEE", "计划利用率", "汇总", "闭合", "因子", "出库率", "送达率"))
+    ev_factor_doc = _find_line_evidence(docs, domain.terms("factor_terms"))
     factor_cands = list(
         (
             await session.execute(
@@ -2986,9 +2980,9 @@ async def run_workspace_analysis(
             category="grain_closure",
             priority="medium",
             assigned_role="domain_owner",
-            title="单班/单对象成立的指标乘积因子关系，在多班次或跨对象汇总时是否要求严格闭合？",
+            title="明细层级成立的乘积因子关系，在跨对象汇总时是否要求严格闭合？",
             business_context=(
-                "当不同对象或班次的产能/单量权重不同时，部分旧版比率口径直接相乘在汇总层级可能无法代数闭合。"
+                "当不同对象或明细层级的权重不同时，部分旧版比率口径直接相乘在汇总层级可能无法代数闭合。"
                 "请确认汇总层级是采用统一分母通分口径，还是将因子拆解限定在已通过闭合校验的粒度范围内。"
             ),
             recommended_option="unified_denominator_or_restrict",
@@ -3105,11 +3099,15 @@ async def run_workspace_analysis(
                 title=cf["title"],
                 business_context=cf["business_context"] or "AI 在多份业务资料中识别到口径分歧，请业务负责人核对确认。",
                 recommended_option=cf["options"][0]["key"],
-                options=cf["options"],
+                options=[{**op, "business_effect": "此项尚未绑定可执行规则，选择后暂停发布。请搭建者落实并复核。",
+                          "rule_patch": {"uncompiled_decision": qk}} for op in cf["options"]] + [{
+                              "key": "keep_existing", "label": "保留原有计算规则",
+                              "business_effect": "仅保留分歧记录，不修改计算规则。", "rule_patch": {},
+                          }],
                 provenance=prov_cf,
-                sample_comparison={"note": "由结构化 AI 校验生成，原文摘录已核对。"},
+                sample_comparison={"note": "原文摘录已核对。意见不会自动更改计算规则。"},
                 impact_summary={"affected_metrics": affected_metrics},
-                blocks_candidate_keys=[],
+                blocks_candidate_keys=affected_metrics,
             )
             questions_created.append(qk)
             existing_qkeys.add(qk)
@@ -3136,6 +3134,7 @@ async def run_workspace_analysis(
     ws.last_analysis_summary = {
         "analyzed_at": utcnow().isoformat(),
         "selected_pack": domain.metadata(),
+        "grouping_evidence": grouping_evidence[:32],
         "ai_status": ai_status,
         "ai_audit": ai_audit,
         "extracted_terms": list(llm_validated.get("terms") or []),
@@ -3491,7 +3490,7 @@ async def save_workspace_field_mappings(
                 allowed_cols.update(col_set)
 
     clean_roles: dict[str, Any] = {}
-    for tbl_k in ("fact_table_name", "event_table_name"):
+    for tbl_k in ("fact_table_name", "event_table_name", "calendar_table"):
         tv = str(column_roles.get(tbl_k) or "").strip()
         if tv:
             if allowed_tables and tv not in allowed_tables:
@@ -3500,6 +3499,11 @@ async def save_workspace_field_mappings(
 
     for role_k in (
         "date_column",
+        "start_ts_column",
+        "end_ts_column",
+        "denominator_day_column",
+        "calendar_date_column",
+        "calendar_period_column",
         "numerator_column",
         "denominator_column",
         "intermediate_column",
@@ -3515,6 +3519,26 @@ async def save_workspace_field_mappings(
             if allowed_cols and val not in allowed_cols:
                 raise MonitoringValidationError(f"字段「{val}」不在该工作区已授权数据源的表结构中", code="invalid_column_mapping")
             clean_roles[role_k] = val
+    calendar_keys = ("calendar_table", "calendar_date_column", "calendar_period_column")
+    if any(clean_roles.get(k) for k in calendar_keys) or column_roles.get("calendar_scope_columns"):
+        from app.semantics.periods import CalendarBinding
+
+        scope = column_roles.get("calendar_scope_columns") or {}
+        try:
+            cal = CalendarBinding.from_dict({"table": clean_roles.get("calendar_table"),
+                "source_day": clean_roles.get("calendar_date_column"), "period": clean_roles.get("calendar_period_column"),
+                "scope": scope})
+        except ValueError:
+            raise MonitoringValidationError("请同时指定日历表、来源日期、统计日期和合法范围键", code="invalid_column_mapping") from None
+        primary = await session.get(DataSource, str(ws.source_ids[0])) if ws.source_ids else None
+        profile = _detect_schema_profile(primary) if primary and primary.enabled else {}
+        tables = profile.get("tables") or {}
+        cal_cols = tables.get(cal.table, [])
+        fact_name = clean_roles.get("fact_table_name") or (profile.get("fact_table") or [""])[0]
+        if (not {cal.source_day, cal.period, *scope.values()}.issubset(cal_cols)
+                or not set(scope).issubset(tables.get(fact_name, []))):
+            raise MonitoringValidationError("日历字段和关联键须来自同一已授权数据源的对应数据表", code="invalid_column_mapping")
+        clean_roles["calendar_scope_columns"] = dict(scope)
     if isinstance(column_roles.get("event_parent_columns"), Mapping):
         ep_clean: dict[str, str] = {}
         for pk, pv in column_roles["event_parent_columns"].items():
