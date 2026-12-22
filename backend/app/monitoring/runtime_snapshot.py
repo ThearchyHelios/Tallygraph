@@ -8,6 +8,7 @@ from typing import Any
 
 from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app.cluster.version import schema_version, source_fingerprint
 from app.core.artifact_store import ArtifactSizeLimit, load_bounded_local
@@ -20,6 +21,7 @@ from app.db.models_monitoring import (
     WATCH_STATES, MetricIncident, MetricObservation, MetricWatch,
 )
 
+from app.monitoring.snapshot_advice import findings
 from app.monitoring.snapshot_signals import event_stage, report_signals
 
 
@@ -165,7 +167,26 @@ async def runtime_snapshot(session: AsyncSession, days: int) -> dict[str, Any]:
         .limit(_REPORT_LIMIT + 1)
     )).all()
     reports = [await asyncio.to_thread(_report_summary, *entry) for entry in artifacts[:_REPORT_LIMIT]]
-    return {
+    # History has its own denominator. Require an explicit revision edge
+    # and identical version, scope and period before claiming a successful reread.
+    prior = aliased(obs)
+    blocked = (
+        prior.observed_at.between(since, now), prior.is_replay.is_(False), prior.is_superseded.is_(True),
+        prior.gate_status.in_(("source_unavailable", "permission_revoked")),
+    )
+    eligible = (obs.observed_at.between(since, now), obs.is_replay.is_(False), obs.is_superseded.is_(False))
+    direct = select(func.count(func.distinct(prior.id))).select_from(prior).join(
+        obs, obs.supersedes_id == prior.id
+    ).where(*blocked, *eligible, obs.watch_id == prior.watch_id, obs.scope_hash == prior.scope_hash,
+            obs.version == prior.version, obs.period_end == prior.period_end,
+            obs.observed_at >= prior.observed_at, obs.metric_value.is_not(None),
+            obs.gate_status.in_(("normal", "warning", "breached", "recovered")))
+    duplicates = select(obs.watch_id).where(*eligible).group_by(
+        obs.watch_id, obs.version, obs.scope_hash, obs.period_end,
+    ).having(func.count() > 1).subquery()
+    from app.api.deps import auth_mode
+
+    data = {
         "format": "agentlab.monitoring.v1",
         "generated_at_utc": now.isoformat(),
         "window_days": days,
@@ -201,6 +222,14 @@ async def runtime_snapshot(session: AsyncSession, days: int) -> dict[str, Any]:
             "rules_version": 1,
             "scope": "instance",
             "window": "utc_closed",
+            "login_enabled": auth_mode() != "off",
+            "history": {
+                "prior_blocks": await session.scalar(select(func.count()).select_from(prior).where(*blocked)),
+                "linked_success": await session.scalar(direct),
+                "conflicts": await session.scalar(select(func.count()).select_from(duplicates)),
+            },
             "report_signals": dict(Counter(code for _, signals in reports for code in sorted(signals))),
         },
     }
+    data["diagnostics"]["findings"] = findings(data)
+    return data
