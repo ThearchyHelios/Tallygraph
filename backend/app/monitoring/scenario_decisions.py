@@ -251,3 +251,25 @@ async def _review(session, scenario_id, receipt_id, principal, payload, key, *, 
     await session.commit()
     await session.refresh(row)
     return await decision_view(session, row, reviewer, item["state"])
+
+
+async def inbox_visible(session, task, principal):
+    """Only link current, named, actionable tasks. Historical receipts remain on their sheet."""
+    if (task.status != "pending" or not getattr(principal, "verified", False)
+            or not principal.at_least("admin") or getattr(principal, "mode", "off") == "off"):
+        return False
+    try:
+        reviewer = await _active_user(session, identity(principal), principal.username, "admin", principal.mode)
+        if not reviewer:
+            return False
+        row = await session.scalar(select(ScenarioDecision).where(
+            ScenarioDecision.approval_task_id == task.id, ScenarioDecision.state == "pending",
+            ScenarioDecision.run_id == task.run_id,
+        ))
+        if (not row or task.correlation_key != f"scenario:{row.id}"
+                or task.form != {"format": FORMAT, "revision": row.revision, "seal": row.seal}):
+            return False
+        item = await scenarios.read_sheet(session, row.scenario_id, reviewer)
+    except CodedHTTPException:
+        return False
+    return bool(item["decision"] and item["decision"]["can_review"])

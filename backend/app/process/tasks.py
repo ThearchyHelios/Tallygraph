@@ -572,7 +572,7 @@ async def respond(task_id: str, principal: Any, *, decision: Any, values: dict[s
         if task is None:
             raise TaskRefused("待办不存在，所属的运行可能已被删除", status_code=404)
         _refuse_key(task, principal)
-        if task.node_id == "scenario_review" and (task.form or {}).get("format") == "agentlab.scenario_approval/1":
+        if _scenario(task):
             raise TaskRefused("请在归因详情的情景对比中核对方案修订后审批。", code="scenario_review_required")
         if task.kind == "reconcile":
             return await _respond_reconcile(session, task, principal, decision, values, note)
@@ -1044,6 +1044,8 @@ async def _run(run_id: str) -> Run | None:
 
 async def _can_manage(session: AsyncSession, task: Task, principal: Any) -> bool:
     """改派、催办：关登录或管理员都行；builder 要有这个应用的 manage 授权（或者是应用的创建者）；没有应用的待办 builder 就行。"""
+    if _scenario(task):
+        return False
     if getattr(principal, "mode", "off") == "off" or principal.at_least("admin"):
         return True
     if not principal.at_least("builder"):
@@ -1353,6 +1355,19 @@ def _mine(principal: Any) -> Any:
     return exists().where(TaskAssignment.task_id == Task.id, TaskAssignment.status != "withdrawn", or_(*conds))
 
 
+def _scenario(task: Task) -> bool:
+    return task.node_id == "scenario_review" and (task.correlation_key or "").startswith("scenario:")
+
+
+async def _inbox_visible(session: AsyncSession, task: Task, principal: Any) -> bool:
+    if not _scenario(task):
+        return True
+    from app.monitoring.scenario_basis import enabled
+    from app.monitoring.scenario_decisions import inbox_visible
+
+    return enabled() and await inbox_visible(session, task, principal)
+
+
 async def list_tasks(principal: Any, *, assigned: str = "me", statuses: list[str] | None = None,
                      app_id: str | None = None, run_id: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
     async with SessionLocal() as session:
@@ -1365,7 +1380,19 @@ async def list_tasks(principal: Any, *, assigned: str = "me", statuses: list[str
             stmt = stmt.where(Task.run_id == run_id)
         if assigned == "me" and (clause := _mine(principal)) is not None:
             stmt = stmt.where(clause)
-        tasks = list((await session.execute(stmt)).scalars())
+        # Apply the limit to visible entries so a withdrawn scenario cannot hide an older task.
+        tasks = []
+        offset = 0
+        while len(tasks) < limit:
+            page = list(await session.scalars(stmt.offset(offset)))
+            for task in page:
+                if await _inbox_visible(session, task, principal):
+                    tasks.append(task)
+                if len(tasks) == limit:
+                    break
+            if len(page) < limit:
+                break
+            offset += limit
         return await _describe(session, tasks, principal)
 
 
@@ -1375,11 +1402,21 @@ async def count(principal: Any) -> dict[str, Any]:
     latest 是其中最新一条的开出时间：前端的新待办通知看它变没变，而不只看数——同一拍里一条处理掉、一条新来，数不变，
     新的那条照样要通知。"""
     async with SessionLocal() as session:
-        stmt = select(Task.app_id.is_not(None), func.count(), func.max(Task.created_at)).where(Task.status == "pending")
+        scenario = and_(func.coalesce(Task.node_id, "") == "scenario_review",
+                        func.coalesce(Task.correlation_key, "").startswith("scenario:"))
+        stmt = select(Task.app_id.is_not(None), func.count(), func.max(Task.created_at)).where(
+            Task.status == "pending", ~scenario)
+        reviews = select(Task).where(Task.status == "pending", scenario)
         if (clause := _mine(principal)) is not None:
             stmt = stmt.where(clause)
+            reviews = reviews.where(clause)
         rows = {has_app: (n, latest) for has_app, n, latest in
                 (await session.execute(stmt.group_by(Task.app_id.is_not(None)))).all()}
+        if getattr(principal, "verified", False) and principal.at_least("admin"):
+            for task in await session.scalars(reviews):
+                if await _inbox_visible(session, task, principal):
+                    n, stamp = rows.get(False, (0, None))
+                    rows[False] = (n + 1, max(stamp, task.created_at) if stamp else task.created_at)
     apps, other = int(rows.get(True, (0, None))[0]), int(rows.get(False, (0, None))[0])
     stamps = [latest for _, latest in rows.values() if latest is not None]
     latest = max(stamps) if stamps else None
@@ -1390,7 +1427,7 @@ async def count(principal: Any) -> dict[str, Any]:
 async def detail(task_id: str, principal: Any) -> dict[str, Any] | None:
     async with SessionLocal() as session:
         task = await session.get(Task, task_id)
-        if task is None:
+        if task is None or not await _inbox_visible(session, task, principal):
             return None
         return (await _describe(session, [task], principal))[0]
 
@@ -1421,7 +1458,11 @@ async def _describe(session: AsyncSession, tasks: list[Task], principal: Any) ->
             from app.ledger.recall import task_payload
 
             payload = await task_payload(session, task, principal)
-        run = runs.get(task.run_id)
+        scenario = _scenario(task)
+        run = None if scenario else runs.get(task.run_id)
+        if scenario:
+            payload = {"kind": "scenario_review"}
+            rows = [a for a in rows if _matches(a, principal)]
         out.append({
             "id": task.id, "approval_id": task.approval_id, "run_id": task.run_id, "node_id": task.node_id,
             "node_label": _node_label(run.graph if run else None, task.node_id),
@@ -1430,13 +1471,13 @@ async def _describe(session: AsyncSession, tasks: list[Task], principal: Any) ->
             # 实例的标题（应用入口按 instance_title 起的）：同一个人工节点的待办标题一样，列表里靠它分开
             "instance_title": str((run.origin or {}).get("title") or "") or None if run else None,
             "kind": task.kind, "title": task.title,
-            "form": task.form, "policy": task.policy or {"kind": "any"}, "status": task.status,
+            "form": None if scenario else task.form, "policy": task.policy or {"kind": "any"}, "status": task.status,
             "due_at": _iso(task.due_at), "escalation_level": task.escalation_level, "payload": payload,
             "assignments": [{
                 "id": a.id, "principal_kind": a.principal_kind, "principal": a.principal, "source": a.source,
                 "status": a.status, "responded_by": a.responded_by, "responded_at": _iso(a.responded_at),
                 "decision": (a.response or {}).get("decision"), "verified": a.verified} for a in rows],
-            "can_respond": task.status == "pending" and any(_matches(a, principal) for a in rows)
+            "can_respond": not scenario and task.status == "pending" and any(_matches(a, principal) for a in rows)
                            and not _voted(task, rows, principal),
             "progress": progress(task, rows),
             "my_response": my_response(rows, principal),
