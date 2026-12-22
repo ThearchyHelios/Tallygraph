@@ -5,7 +5,7 @@ import asyncio
 import json
 from typing import Any, AsyncIterator
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -45,36 +45,94 @@ def _can_access_job(job: dict[str, Any], *, owner: str | None, is_admin: bool, i
     return False
 
 
+def _is_attribution_job(job: dict[str, Any]) -> bool:
+    kind = str(job.get("kind") or "")
+    return kind == "turn_attribute" or kind.startswith("monitoring_")
+
+
 async def _monitoring_view(job: dict[str, Any]) -> dict[str, Any] | None:
     """A job's stored result and metadata never grant permanent access."""
-    if not str(job.get("kind") or "").startswith("monitoring_"):
+    if not _is_attribution_job(job):
         return job
+    from app.api.conversations import turn_access
     from app.db.base import SessionLocal
     from app.db.models_monitoring import MetricWatch
     from app.monitoring.projection import authorized_report, visible_metric_keys
 
     principal = deps.current_principal()
     meta = job.get("meta") or {}
+    result = job.get("result") or {}
+    chat = job["kind"] == "turn_attribute"
+    run_field = "attribution_run_id" if chat else "diagnosis_run_id"
+    run_id = result.get(run_field) or meta.get(run_field)
+    if run_id and meta.get(run_field, run_id) != run_id:
+        return None
     async with SessionLocal() as session:
-        keys = await visible_metric_keys(session, principal)
-        if keys is not None:
-            if meta.get("watch_id"):
+        if chat:
+            if not meta.get("turn_id") or (deps.restricted() and not deps.user_can_chat()):
+                return None
+            try:
+                conversation, _ = await turn_access(session, meta["turn_id"])
+            except HTTPException:
+                return None
+            if conversation.id != meta.get("conversation_id"):
+                return None
+        if meta.get("watch_id"):
+            keys = await visible_metric_keys(session, principal)
+            if keys is not None:
                 watch = await session.get(MetricWatch, meta["watch_id"])
                 if not watch or watch.owner != principal.username or watch.metric_key not in keys:
                     return None
-            elif meta.get("metric_key") not in keys:
+        elif not run_id:
+            # A completed check needs its seal, even in the metadata-only job list.
+            if result or job.get("status") == "succeeded":
                 return None
-        result = job.get("result") or {}
-        if run_id := result.get("diagnosis_run_id"):
+            keys = await visible_metric_keys(session, principal)
+            if keys is not None and meta.get("metric_key") not in keys:
+                return None
+        if run_id:
             try:
                 fresh = await authorized_report(session, run_id=run_id, principal=principal)
             except HTTPException:
                 return None
+            if not result:
+                return job
+            if chat:
+                fresh = {
+                    "ok": True, "attribution_run_id": run_id, "attribution_tree": fresh.get("attribution_tree"),
+                    "summary_markdown": fresh["summary_markdown"], "tier": fresh.get("tier"),
+                    "pending_topology": result.get("pending_topology"),
+                }
             return {**job, "result": fresh}
-        if keys is not None and result:
+        if deps.restricted() and result:
             from app.monitoring.check_sheet import sanitize_report_for_restricted
             return {**job, "result": sanitize_report_for_restricted(result)}
     return job
+
+
+async def _stream_view(request: Request | None, job_id: str) -> dict[str, Any] | None:
+    """Refresh the same session on each snapshot. Never continue with the opening role."""
+    from app.auth.middleware import resolve
+
+    original = deps.current_principal()
+    if deps.auth_mode() != original.mode:
+        return None
+    principal = original
+    if original.mode != "off":
+        if not request or original.via != "session":
+            return None
+        principal = await resolve(dict(request.headers), original.mode)
+        if not principal.user_id or principal.user_id != original.user_id:
+            return None
+    token = deps.set_principal(principal)
+    try:
+        current = platform_jobs.get(job_id, include_result=True)
+        _assert_job_access(current)
+        return await _monitoring_view(current)
+    except (KeyError, HTTPException):
+        return None
+    finally:
+        deps.reset_principal(token)
 
 
 async def _checked_view(job):
@@ -136,7 +194,8 @@ async def get_jobs_summary(
     for r in platform_jobs.list_jobs(owner=None, active_only=active_only, limit=200, include_result=False):
         if not _can_access_job(r, owner=owner, is_admin=is_admin, is_builder=is_builder, is_key=is_key):
             continue
-        if await _monitoring_view(r) is None:
+        r = await _monitoring_view(r)
+        if r is None:
             continue
         st = _norm_status(r.get("status"))
         kind_s = str(r.get("kind") or "platform")
@@ -525,13 +584,15 @@ async def cancel_platform_job(job_id: str) -> dict[str, Any]:
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     _assert_job_access(existing)
-    return platform_jobs.cancel(job_id)
+    await _checked_view(existing)
+    return await _checked_view(platform_jobs.cancel(job_id))
 
 
 @router.get("/{job_id}/events")
 async def stream_platform_job_events(
     job_id: str,
     after_seq: int = Query(default=0, ge=0),
+    request: Request = None,
 ) -> StreamingResponse:
     """可断连续传的后台作业进度 SSE 流（仅订阅；客户端断开绝不中止后台任务）。"""
     try:
@@ -547,10 +608,10 @@ async def stream_platform_job_events(
         if initial.get("status") in TERMINAL_STATUSES:
             return
         # Never replay an old job.completed body after a role change.
-        if str(initial.get("kind") or "").startswith("monitoring_"):
+        if _is_attribution_job(initial):
             while True:
                 await asyncio.sleep(0.5)
-                current = await _monitoring_view(platform_jobs.get(job_id, include_result=True))
+                current = await _stream_view(request, job_id)
                 if current is None:
                     return
                 yield f"event: job.snapshot\ndata: {json.dumps({'job': current}, ensure_ascii=False, default=str)}\n\n"
