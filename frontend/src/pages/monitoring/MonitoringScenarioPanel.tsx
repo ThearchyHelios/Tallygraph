@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { CompareForm, Comparison, type ScenarioSheet } from './ScenarioCompare'
 import { DecisionPanel } from './ScenarioDecision'
+import { useCatalog } from '../../store/catalog'
 import { ApiError, get, request } from '../../api/http'
 
 type Basis = {
@@ -128,6 +129,7 @@ export function MonitoringScenarioPanel({ runId }: { runId: string }) {
         method: 'POST', body: serialized, headers: { 'Idempotency-Key': pending.current.key },
       })
       pending.current = null
+      void useCatalog.getState().refreshApprovals()
       refresh()
     } catch (err) {
       failed(err)
@@ -155,18 +157,18 @@ export function MonitoringScenarioPanel({ runId }: { runId: string }) {
               valid_until: data.control!.valid_until, ...input,
             })} />}
         </>)}
-          {data.sheet && <Comparison sheet={data.sheet} />}
-          {data.sheet && <DecisionPanel key={data.sheet.id} sheet={data.sheet} save={card ? save : undefined} />}
-          {data.history.length > 1 && <div className="flex flex-wrap gap-2">
-            {data.history.slice(1).map(item => <button className="btn btn-sm" key={item.id}
-              onClick={() => get<ScenarioSheet>('/monitoring/scenarios/' + item.id).then(setHistory).catch(failed)}>
-              对照修订 {item.revision}
-            </button>)}
-            {history && <button className="btn btn-sm" onClick={() => setHistory(undefined)}>收起对照</button>}
-          </div>}
-          {history && <Comparison sheet={history} />}
-          {history && <DecisionPanel sheet={history} />}
-          <button className="btn btn-sm btn-ghost" onClick={refresh}>刷新推演依据</button>
+        {data.sheet && <Comparison sheet={data.sheet} />}
+        {data.sheet && <DecisionPanel key={data.sheet.id} sheet={data.sheet} save={card ? save : undefined} />}
+        {data.history.length > 1 && <div className="flex flex-wrap gap-2">
+          {data.history.slice(1).map(item => <button className="btn btn-sm" key={item.id}
+            onClick={() => get<ScenarioSheet>('/monitoring/scenarios/' + item.id).then(setHistory).catch(failed)}>
+            对照修订 {item.revision}
+          </button>)}
+          {history && <button className="btn btn-sm" onClick={() => setHistory(undefined)}>收起对照</button>}
+        </div>}
+        {history && <Comparison sheet={history} />}
+        {history && <DecisionPanel sheet={history} />}
+        <button className="btn btn-sm btn-ghost" onClick={refresh}>刷新推演依据</button>
       </fieldset>
     </details>
   )
