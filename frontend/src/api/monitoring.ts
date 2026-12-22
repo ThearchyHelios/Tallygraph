@@ -73,6 +73,8 @@ export interface MonitoringWatch {
 }
 
 export interface WatchValidationResult {
+  has_reconcile_spec?: boolean
+  calendar_ref?: string
   valid: boolean
   issues: Array<{ code: string; field?: string; blocking?: boolean; message: string }>
   warnings: Array<{ code: string; message: string }>
@@ -854,8 +856,8 @@ export const monitoringApi = {
     post<NLWatchParseResult>('/monitoring/watches/parse-nl', { prompt, preferred_metric_key }),
   getWatchDraftFromCheck: (runId: string) =>
     get<WatchDraftFromCheckResult>(`/monitoring/checks/${encodeURIComponent(runId)}/watch-draft`),
-  previewWatchDraft: (config: Record<string, unknown>) =>
-    post<WatchDraftPreviewResult>('/monitoring/watches/preview-draft', { config }),
+  previewWatchDraft: (config: Record<string, unknown>, fromCheckRunId?: string) =>
+    post<WatchDraftPreviewResult>('/monitoring/watches/preview-draft', { config, from_check_run_id: fromCheckRunId }),
   createWatch: (body: {
     name: string
     metric_key: string
@@ -868,7 +870,7 @@ export const monitoringApi = {
     body: { expected_revision: number; name?: string; description?: string; draft_config?: Record<string, unknown> },
   ) => patch<MonitoringWatch>(`/monitoring/watches/${encodeURIComponent(watchId)}`, body),
   validateWatch: (watchId: string, config?: Record<string, unknown>) =>
-    post<WatchValidationResult>(`/monitoring/watches/${encodeURIComponent(watchId)}/validate`, { config }),
+    post<WatchDraftPreviewResult>(`/monitoring/watches/${encodeURIComponent(watchId)}/validate`, { config }),
   listWatchVersions: (watchId: string) =>
     get<{ watch_id: string; items: MonitoringWatchVersion[] }>(
       `/monitoring/watches/${encodeURIComponent(watchId)}/versions`,

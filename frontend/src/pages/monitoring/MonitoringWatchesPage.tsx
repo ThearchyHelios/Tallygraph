@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import {
   Activity,
@@ -202,12 +202,20 @@ export function MonitoringWatchesPage() {
   const [nlPrompt, setNlPrompt] = useState('')
   const [nlResult, setNlResult] = useState<NLWatchParseResult | null>(null)
   const [nlBusy, setNlBusy] = useState(false)
-  const [form, setForm] = useState<WatchFormState>(DEFAULT_FORM)
+  const [form, setFormState] = useState<WatchFormState>(DEFAULT_FORM)
   const [saving, setSaving] = useState(false)
   const [editingWatch, setEditingWatch] = useState<MonitoringWatch | null>(null)
   const [fromCheckDraft, setFromCheckDraft] = useState<WatchDraftFromCheckResult | null>(null)
   const [draftPreview, setDraftPreview] = useState<WatchDraftPreviewResult | null>(null)
   const [previewBusy, setPreviewBusy] = useState(false)
+  const previewSequence = useRef(0)
+  const origin = fromCheckDraft?.metric_key === form.metric_key ? fromCheckDraft.from_check_run_id : undefined
+  const setForm: typeof setFormState = useCallback((value) => {
+    previewSequence.current += 1
+    setPreviewBusy(false)
+    setDraftPreview(null)
+    setFormState(value)
+  }, [])
 
   const loadList = useCallback(async () => {
     setLoading(true)
@@ -294,7 +302,7 @@ export function MonitoringWatchesPage() {
                 }
               : null,
           )
-          setForm({
+          setFormState({
             name: res.name,
             description: res.description,
             metric_key: res.metric_key,
@@ -353,9 +361,15 @@ export function MonitoringWatchesPage() {
       toast.warn('请先选择受管语义指标')
       return
     }
+    const sequence = ++previewSequence.current
     setPreviewBusy(true)
+    setDraftPreview(null)
     try {
-      const res = await monitoringApi.previewWatchDraft(buildDraftConfigFromForm(form))
+      const config = buildDraftConfigFromForm(form)
+      const res = editingWatch
+        ? await monitoringApi.validateWatch(editingWatch.id, config)
+        : await monitoringApi.previewWatchDraft(config, origin)
+      if (sequence !== previewSequence.current) return
       setDraftPreview(res)
       if (!res.valid && res.issues.length > 0) {
         toast.warn(`配置存在 ${res.issues.length} 项阻断问题，请按提示调整`)
@@ -363,9 +377,9 @@ export function MonitoringWatchesPage() {
         toast.ok(`预览完成：预计命中 ${res.target_preview?.object_count ?? 1} 个对象，每次检查 ${res.target_preview?.estimated_checks_per_run ?? 1} 项`)
       }
     } catch (e) {
-      toast.error(e)
+      if (sequence === previewSequence.current) toast.error(e)
     } finally {
-      setPreviewBusy(false)
+      if (sequence === previewSequence.current) setPreviewBusy(false)
     }
   }
 
@@ -425,6 +439,7 @@ export function MonitoringWatchesPage() {
     try {
       const res = await monitoringApi.parseNLWatch(nlPrompt.trim())
       setNlResult(res)
+      setFromCheckDraft(null)
       const dc = res.draft_config || {}
       const rule = (dc.rule ?? {}) as Record<string, unknown>
       const base = (dc.baseline ?? {}) as Record<string, unknown>
@@ -520,14 +535,14 @@ export function MonitoringWatchesPage() {
           metric_key: form.metric_key.trim(),
           description: form.description.trim(),
           draft_config: draftCfg,
-          from_check_run_id: fromCheckDraft?.from_check_run_id ?? undefined,
+          from_check_run_id: origin,
         })
         if (saveImmutableVersion) {
           const v = await monitoringApi.createWatchVersion(created.id, {
             expected_revision: created.revision,
             config: draftCfg,
-            note: fromCheckDraft
-              ? `由检查单 ${fromCheckDraft.from_check_run_id.slice(0, 10)} 建立并冻结 v1`
+            note: origin
+              ? `由检查单 ${origin.slice(0, 10)} 建立并冻结 v1`
               : nlResult
                 ? '由自然语言起草并人工核对后保存 v1'
                 : '初始配置版本 v1',
@@ -1216,7 +1231,14 @@ export function MonitoringWatchesPage() {
                 <select
                   className="field"
                   value={form.metric_key}
-                  onChange={(e) => setForm({ ...form, metric_key: e.target.value, scope: {}, explicitAllScope: false, scopeError: null })}
+                  onChange={(e) => {
+                    setFromCheckDraft(null)
+                    setNlResult(null)
+                    setForm({
+                      ...DEFAULT_FORM, metric_key: e.target.value, name: form.name,
+                      cron: form.cron, on_data_update: form.on_data_update,
+                    })
+                  }}
                 >
                   <option value="">请选择指标…</option>
                   {metrics.map((m) => (
@@ -1440,6 +1462,13 @@ export function MonitoringWatchesPage() {
                     </span>
                     <span className="text-faint">外部通知默认关闭（静默观察）</span>
                   </div>
+                  {draftPreview.has_reconcile_spec != null && (
+                    <div className="flex flex-wrap gap-3 text-2xs text-dim" data-testid="watch-rule-origin">
+                      <span>{draftPreview.has_reconcile_spec ? '已绑定独立复算规范' : '仅观察读数'}</span>
+                      <span>业务日历 · {draftPreview.calendar_ref || '默认'}</span>
+                      {origin && <span>沿用检查单 {origin.slice(0, 10)}</span>}
+                    </div>
+                  )}
                   {draftPreview.target_preview && (
                     <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-3 text-fg">
                       <div>
