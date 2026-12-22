@@ -888,6 +888,7 @@ async def create_watch_version(
     note: str = "",
     principal: Any = None,
     _restore: MetricWatchVersion | None = None,
+    _model_rollback: frozenset[str] | None = None,
 ) -> dict[str, Any]:
     """Validate and freeze an immutable `MetricWatchVersion` without auto-activating it."""
     watch = await session.get(MetricWatch, watch_id)
@@ -914,7 +915,16 @@ async def create_watch_version(
         )
 
     snap = val["metric_snapshot"]
-    if _restore is not None and _restore.definition_hash != snap["definition_hash"]:
+    compared_hash = snap["definition_hash"]
+    if _restore is not None and _model_rollback and _restore.metric_key in _model_rollback:
+        # The model publisher restores the original definition via update_metric,
+        # which advances the revision. Compare every field under the old number,
+        # then pin the new, actual revision on the freshly minted watch.
+        restored = await get_metric(session, _restore.metric_key)
+        payload = {col.key: getattr(restored, col.key) for col in restored.__table__.columns}
+        payload["version"] = _restore.metric_version
+        compared_hash = snapshot_metric_definition(payload, timezone_name=_restore.timezone).definition_hash
+    if _restore is not None and _restore.definition_hash != compared_hash:
         raise MonitoringConflictError(
             "该版本的指标定义或来源已变化，请重新核验并保存新版本。",
             code="rollback_definition_changed", current_revision=watch.revision,
@@ -1041,7 +1051,10 @@ async def create_watch_version(
         created_by=actor,
     )
     session.add(ver_row)
-    await session.commit()
+    if _model_rollback is None:
+        await session.commit()
+    else:
+        await session.flush()
     session.expire(watch)
     await session.refresh(ver_row)
 
@@ -1060,6 +1073,7 @@ async def rollback_watch_version(
     actor: str,
     reason: str = "",
     principal: Any = None,
+    _model_rollback: frozenset[str] | None = None,
 ) -> dict[str, Any]:
     """Roll back safely by minting a NEW immutable version from `target_version` (old history untouched)."""
     old = (
@@ -1101,6 +1115,7 @@ async def rollback_watch_version(
         note=reason.strip() or f"回退自版本 v{target_version}",
         principal=principal,
         _restore=old,
+        _model_rollback=_model_rollback,
     )
 
 
@@ -1123,6 +1138,7 @@ async def transition_watch_state(
     reason: str = "",
     principal: Any = None,
     now: datetime | None = None,
+    _defer_commit: bool = False,
 ) -> dict[str, Any]:
     """Transition watch lifecycle state (`draft -> shadow -> active`, `paused`, `archived`) with CAS."""
     watch = await session.get(MetricWatch, watch_id)
@@ -1212,7 +1228,10 @@ async def transition_watch_state(
             code="revision_conflict",
             current_revision=fresh.revision if fresh else None,
         )
-    await session.commit()
+    if _defer_commit:
+        await session.flush()
+    else:
+        await session.commit()
     session.expire(watch)
     detail = await get_watch_detail(session, watch_id)
     assert detail is not None

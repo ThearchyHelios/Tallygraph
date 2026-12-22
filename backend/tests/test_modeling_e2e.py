@@ -1013,6 +1013,9 @@ async def test_b06_v2_three_way_diff_cas_atomic_rollback_idempotency_and_watch_c
     # 5. Safe rollback to pre-snapshot-v1 state!
     ws_now = await db_session.get(ModelingWorkspace, ws["id"])
     assert ws_now is not None
+    from sqlalchemy import event
+    commits = []
+    event.listen(db_session.sync_session, "after_commit", commits.append)
     rb = await rollback_publish_snapshot(
         db_session,
         workspace_id=ws["id"],
@@ -1024,6 +1027,18 @@ async def test_b06_v2_three_way_diff_cas_atomic_rollback_idempotency_and_watch_c
     )
     assert rb["ok"] is True
     assert rb["action"] == "rollback"
+    assert len(commits) == 1  # model, watch version and activation in a single transaction
+    await db_session.refresh(wm_row)
+    assert wm_row.active_version == 3
+    from app.monitoring.quality import snapshot_metric_definition
+    restored = await get_metric(db_session, "demo_mon_teep")
+    versions = list(await db_session.scalars(select(MetricWatchVersion).where(
+        MetricWatchVersion.watch_id == wm_row.id).order_by(MetricWatchVersion.version)))
+    assert len(versions) == 3 and versions[2].rolled_back_from_version == 1
+    assert versions[2].rule_config == versions[0].rule_config
+    assert versions[2].metric_version == restored.version > versions[0].metric_version
+    assert versions[2].definition_hash == snapshot_metric_definition(
+        restored, timezone_name=versions[2].timezone).definition_hash
 
 
 # ---------------------------------------------------------------------------

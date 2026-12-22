@@ -2029,6 +2029,7 @@ async def rollback_publish_snapshot(
                 actor=actor,
                 reason=reason.strip() or f"跟随建模快照 v{target_snapshot_version} 回退",
                 principal=principal,
+                _model_rollback=frozenset(restored_metrics),
             )
             rb_ver_num = int(rb["version"])
             if w_state in ("shadow", "active"):
@@ -2041,6 +2042,7 @@ async def rollback_publish_snapshot(
                     version=rb_ver_num,
                     reason=f"跟随建模快照 v{target_snapshot_version} 切换回原版本",
                     principal=principal,
+                    _defer_commit=True,
                 )
             rolled_back_watches.append({"watch_id": w_id, "new_version": rb_ver_num, "restored_from": pver})
 
