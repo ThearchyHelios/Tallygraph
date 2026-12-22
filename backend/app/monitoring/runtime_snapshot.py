@@ -20,6 +20,9 @@ from app.db.models_monitoring import (
     WATCH_STATES, MetricIncident, MetricObservation, MetricWatch,
 )
 
+from app.monitoring.snapshot_signals import event_stage, report_signals
+
+
 _FACTOR = (
     "closed", "missing_factor_values", "factor_scope_unverified", "factor_scope_ambiguous_parent",
     "factor_scope_restricted", "factor_rollup_restricted", "no_factor_links", "not_applicable", "unclosed",
@@ -50,24 +53,24 @@ def _category(error: str | None) -> str:
     return "other"
 
 
-def _report_summary(artifact_id: str, size: int) -> dict[str, Any]:
+def _report_summary(artifact_id: str, size: int) -> tuple[dict[str, Any], set[str]]:
     # Bounded, local reads only. Never echo source identifiers, narratives or sample rows.
     if type(size) is not int or size < 0:
-        return {"status": "unreadable"}
+        return {"status": "unreadable"}, {"unreadable"}
     if size > _REPORT_BYTES:
-        return {"status": "size_limit"}
+        return {"status": "size_limit"}, {"size_limit"}
     try:
         report = load_bounded_local(artifact_id, max_bytes=_REPORT_BYTES)
     except ArtifactSizeLimit:
-        return {"status": "size_limit"}
+        return {"status": "size_limit"}, {"size_limit"}
     except (OSError, ValueError, RecursionError, OverflowError):
-        return {"status": "unreadable"}
+        return {"status": "unreadable"}, {"unreadable"}
     sections = ("factor_decomposition", "conclusions", "fact_card", "attribution_tree",
                 "investigation", "ai_runtime", "ai_usage", "reevaluation_audit")
     if not isinstance(report, dict) or any(
         report.get(key) is not None and not isinstance(report[key], dict) for key in sections
     ):
-        return {"status": "unreadable"}
+        return {"status": "unreadable"}, {"unreadable"}
 
     def section(key: str) -> dict[str, Any]:
         obj = report.get(key)
@@ -77,13 +80,12 @@ def _report_summary(artifact_id: str, size: int) -> dict[str, Any]:
     events = section("conclusions").get("evidenced_associations")
     events = events if isinstance(events, list) else []
     evidence = [e for e in events if isinstance(e, dict) and e.get("kind") == "enriched_event"]
-    comp_issues = section("fact_card").get("event_completeness_issues")
-    if not isinstance(comp_issues, list):
-        l3_sec = section("attribution_tree").get("stages")
-        l3_sec = l3_sec.get("l3_topology_events") if isinstance(l3_sec, dict) else {}
-        comp_issues = l3_sec.get("event_completeness_issues") if isinstance(l3_sec, dict) else []
-    comp_issue_count = len(comp_issues) if isinstance(comp_issues, list) else 0
-    return {
+    comp_issue_count = max(
+        len(issues) if isinstance(issues, list) else 0 for issues in (
+            section("fact_card").get("event_completeness_issues"), event_stage(report).get("event_completeness_issues"),
+        )
+    )
+    summary = {
         "status": _known(report.get("status"), ("completed", "blocked_by_data_quality", "failed")),
         "independently_verified": report.get("independently_verified") is True,
         "factor": _known(factors.get("status"), _FACTOR),
@@ -95,9 +97,11 @@ def _report_summary(artifact_id: str, size: int) -> dict[str, Any]:
         ),
         "incomplete_event_evidence_count": comp_issue_count,
         "planner": _known(section("investigation").get("planner_mode"), _MODES),
-        "real_model": section("ai_runtime").get("is_real_llm") is True,
         "reevaluated": bool(section("reevaluation_audit")),
     }
+    signals = report_signals(report, summary)
+    summary["real_model"] = "real_call_recorded" in signals
+    return summary, signals
 
 
 async def runtime_snapshot(session: AsyncSession, days: int) -> dict[str, Any]:
@@ -192,5 +196,11 @@ async def runtime_snapshot(session: AsyncSession, days: int) -> dict[str, Any]:
             "errors": dict(Counter(_category(r.last_error) for r in sample if r.last_error)),
         },
         "reports_truncated": len(artifacts) > _REPORT_LIMIT,
-        "recent_reports": reports,
+        "recent_reports": [summary for summary, _ in reports],
+        "diagnostics": {
+            "rules_version": 1,
+            "scope": "instance",
+            "window": "utc_closed",
+            "report_signals": dict(Counter(code for _, signals in reports for code in sorted(signals))),
+        },
     }
