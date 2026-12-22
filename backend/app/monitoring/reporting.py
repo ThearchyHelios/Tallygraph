@@ -19,7 +19,8 @@ from app.db.models_monitoring import (
     MetricObservation,
     MetricWatch,
 )
-from app.monitoring.projection import excerpt, project_incident, visible_metric_keys, visible_report
+from app.monitoring.projection import excerpt, project_incident, visible_report
+from app.monitoring.watch_access import visible_watch_ids
 from app.monitoring.episodes import OPEN_INCIDENT_STATES, serialize_incident
 
 _SEV_RANK = {"critical": 4, "high": 3, "warning": 2, "info": 1}
@@ -87,8 +88,8 @@ async def build_monitoring_briefing(
     w_stmt = select(MetricWatch).where(MetricWatch.state != "archived").order_by(desc(MetricWatch.updated_at))
     if owner_filter:
         w_stmt = w_stmt.where(MetricWatch.owner == owner_filter)
-    if principal is not None and (keys := await visible_metric_keys(session, principal)) is not None:
-        w_stmt = w_stmt.where(MetricWatch.metric_key.in_(keys))
+    if principal is not None:
+        w_stmt = w_stmt.where(MetricWatch.id.in_(await visible_watch_ids(session, principal)))
     watches = list((await session.execute(w_stmt)).scalars().all())
     watch_by_id = {w.id: w for w in watches}
     watch_ids = list(watch_by_id.keys())
@@ -301,8 +302,8 @@ async def list_review_records(
     )
     if owner_filter:
         stmt = stmt.where(MetricWatch.owner == owner_filter)
-    if principal is not None and (keys := await visible_metric_keys(session, principal)) is not None:
-        stmt = stmt.where(MetricWatch.metric_key.in_(keys))
+    if principal is not None:
+        stmt = stmt.where(MetricWatch.id.in_(await visible_watch_ids(session, principal)))
     if action:
         stmt = stmt.where(MetricIncidentEvent.action == action)
     if metric_key:
@@ -361,8 +362,8 @@ async def build_weekly_report(
         w_stmt = w_stmt.where(MetricWatch.metric_key == metric_key)
     if owner_filter:
         w_stmt = w_stmt.where(MetricWatch.owner == owner_filter)
-    if principal is not None and (keys := await visible_metric_keys(session, principal)) is not None:
-        w_stmt = w_stmt.where(MetricWatch.metric_key.in_(keys))
+    if principal is not None:
+        w_stmt = w_stmt.where(MetricWatch.id.in_(await visible_watch_ids(session, principal)))
     watches = list((await session.execute(w_stmt)).scalars().all())
     watch_by_id = {w.id: w for w in watches}
     watch_ids = list(watch_by_id.keys())

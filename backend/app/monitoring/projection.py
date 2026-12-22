@@ -20,6 +20,7 @@ from app.monitoring.check_sheet import sanitize_report_for_restricted
 from app.monitoring.claim_policy import catalog, rejection
 from app.monitoring.fact_bundle import EvidenceUnavailable, MAX_BYTES, resolve_facts
 from app.monitoring.quality import snapshot_metric_definition
+from app.monitoring.watch_access import visible_watch as visible_watch
 
 
 def _denied():

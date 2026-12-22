@@ -753,10 +753,13 @@ async def list_incidents(
     date_to: str | None = None,
     owner_filter: str | None = None,
     metric_keys: list[str] | None = None,
+    visible_ids: list[str] | None = None,
     limit: int = 50,
     cursor: str | None = None,
 ) -> dict[str, Any]:
     stmt = select(MetricIncident)
+    if visible_ids is not None:
+        stmt = stmt.where(MetricIncident.watch_id.in_(visible_ids))
     if metric_keys is not None:
         stmt = stmt.where(MetricIncident.metric_key.in_(metric_keys))
     if owner_filter:

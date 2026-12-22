@@ -16,6 +16,7 @@ from typing import Any
 from sqlalchemy import desc, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.monitoring.watch_access import BOUNDARY, freeze_access
 from app.data.entities import list_entities
 from app.data.semantic_metrics import MetricNotFound, get_metric
 from app.db.base import new_id, utcnow
@@ -211,7 +212,7 @@ def serialize_version(v: MetricWatchVersion) -> dict[str, Any]:
     rule_clean = {
         k: val
         for k, val in (v.rule_config or {}).items()
-        if k not in ("monitoring_target", "_frozen_event_policy", "_frozen_event_policy_meta")
+        if k not in ("monitoring_target", "_frozen_event_policy", "_frozen_event_policy_meta", BOUNDARY)
     }
     target_cfg = extract_monitoring_target(rule_config=v.rule_config or {})
     event_policy = dict((v.rule_config or {}).get("_frozen_event_policy") or {})
@@ -285,7 +286,7 @@ def serialize_watch(
         "next_check_at": watch.next_check_at.isoformat() if watch.next_check_at else None,
         "last_checked_at": watch.last_checked_at.isoformat() if watch.last_checked_at else None,
         "watermark_period": watch.watermark_period,
-        "draft_config": dict(watch.draft_config or {}),
+        "draft_config": {k: v for k, v in (watch.draft_config or {}).items() if k != BOUNDARY},
         "revision": watch.revision,
         "last_error": watch.last_error,
         "allowed_actions": allowed_actions_for_watch(watch),
@@ -597,6 +598,7 @@ async def create_watch(
     if val.get("monitoring_target"):
         cfg["monitoring_target"] = dict(val["monitoring_target"])
 
+    cfg[BOUNDARY] = await freeze_access(session, metric_key.strip(), principal)
     watch = MetricWatch(
         id=new_id(),
         owner=owner,
@@ -654,10 +656,13 @@ async def list_watches(
     metric_key: str | None = None,
     state: str | None = None,
     owner: str | None = None,
+    visible_ids: list[str] | None = None,
     limit: int = 50,
     cursor: str | None = None,
 ) -> dict[str, Any]:
     stmt = select(MetricWatch)
+    if visible_ids is not None:
+        stmt = stmt.where(MetricWatch.id.in_(visible_ids))
     if metric_key:
         stmt = stmt.where(MetricWatch.metric_key == metric_key)
     if state:
@@ -719,6 +724,7 @@ async def update_watch_draft(
         merged["scope"] = dict(val["resolved_scope"])
         if val.get("monitoring_target"):
             merged["monitoring_target"] = dict(val["monitoring_target"])
+        merged[BOUNDARY] = await freeze_access(session, merged["metric_key"], principal)
         updates["draft_config"] = merged
         updates["metric_key"] = merged["metric_key"]
 
@@ -938,6 +944,8 @@ async def create_watch_version(
     sched_cfg = dict(merged_cfg.get("schedule") or {})
     sched_id = merged_cfg.get("schedule_id", watch.schedule_id)
 
+    merged_cfg[BOUNDARY] = await freeze_access(session, snap["metric_key"], principal)
+
     # Optimistic CAS bump on parent watch
     res = await session.execute(
         update(MetricWatch)
@@ -970,7 +978,7 @@ async def create_watch_version(
     rule_to_store = {
         k: v
         for k, v in (merged_cfg.get("rule") or {}).items()
-        if k not in ("monitoring_target", "_frozen_event_policy", "_frozen_event_policy_meta")
+        if k not in ("monitoring_target", "_frozen_event_policy", "_frozen_event_policy_meta", BOUNDARY)
     }
     if norm_target["mode"] != "overall" or norm_target.get("split_by"):
         rule_to_store["monitoring_target"] = norm_target
@@ -1016,6 +1024,7 @@ async def create_watch_version(
             except (TypeError, ValueError):
                 pass
     # Always write BOTH keys (even when 0 bindings!) so authoritative-empty is distinguished from legacy-missing!
+    rule_to_store[BOUNDARY] = merged_cfg[BOUNDARY]
     rule_to_store["_frozen_event_policy"] = frozen_ev_policy
     if frozen_ev_meta:
         rule_to_store["_frozen_event_policy_meta"] = frozen_ev_meta

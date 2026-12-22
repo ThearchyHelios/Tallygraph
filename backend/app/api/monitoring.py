@@ -44,7 +44,8 @@ from app.db.models import Artifact, DataSource, Run
 from app.monitoring.ai_runtime import answer_diagnosis_followup, parse_nl_watch_draft
 from app.monitoring.check_sheet import sanitize_report_for_restricted
 from app.monitoring.claims import normalize_event_enrichment
-from app.monitoring.projection import authorized_report, claim_details, project_incident, visible_metric_keys
+from app.monitoring.projection import authorized_report, claim_details, project_incident
+from app.monitoring.watch_access import visible_watch, visible_watch_ids
 from app.monitoring.demo import init_isolated_demo_env, reset_isolated_demo_env
 from app.monitoring.diagnose import (
     DiagnosisRequest,
@@ -754,27 +755,22 @@ def _watch_view(value: Any) -> Any:
         return [_watch_view(v) for v in value]
     if not isinstance(value, dict):
         return value
-    hidden = {"_check_origin"}
+    hidden = {"_check_origin", "_source_access"}
     if deps.restricted():
         hidden.update(("reconcile_spec", "event_policy", "event_policy_meta", "sql", "sql_template",
-                       "sql_expression", "filter_sql", "valid_filter_sql", "dependency_payload"))
+                       "sql_expression", "filter_sql", "valid_filter_sql", "dependency_payload",
+                       "quality_summary", "last_error", "rule_eval", "source_id", "execution_principal_ref"))
     return {k: _watch_view(v) for k, v in value.items() if k not in hidden}
 
 
 async def _require_watch_access(watch_id: str, session: AsyncSession = Depends(get_session)) -> None:
-    if not deps.restricted():
-        return
     from app.db.models_monitoring import MetricWatch
 
     watch = await session.get(MetricWatch, watch_id)
-    principal = deps.current_principal()
-    if not watch or watch.owner != principal.username:
-        raise CodedHTTPException(403, "没有权限查看该监控任务", "watch_forbidden")
-    try:
-        metric = await get_metric(session, watch.metric_key)
-        await authorize_diagnosis_access(session, metric=metric, principal=principal)
-    except (PermissionError, MetricNotFound):
-        raise CodedHTTPException(403, "当前没有该任务的指标数据权限", "watch_forbidden") from None
+    if not watch and not deps.restricted():
+        raise CodedHTTPException(404, "找不到监控任务", "watch_not_found")
+    if not await visible_watch(session, watch, deps.current_principal()):
+        raise CodedHTTPException(403, "当前没有该任务的指标数据权限", "watch_forbidden")
 
 
 async def _authorized_check_for_watch(
@@ -901,16 +897,10 @@ async def api_list_watches(
         metric_key=metric_key,
         state=state,
         owner=owner_filter,
+        visible_ids=await visible_watch_ids(session, principal),
         limit=limit,
         cursor=cursor,
     )
-    if deps.restricted():
-        from app.data.semantic_metrics import authorized_metric_source_ids
-        from app.db.models_metrics import SemanticMetric
-
-        allowed = await authorized_metric_source_ids(session, principal)
-        keys = set(await session.scalars(select(SemanticMetric.key).where(SemanticMetric.source_id.in_(allowed))))
-        result["items"] = [item for item in result["items"] if item["metric_key"] in keys]
     return _watch_view(result)
 
 
@@ -1357,7 +1347,7 @@ async def api_list_watch_observations(
     detail = await get_watch_detail(session, watch_id)
     if detail is None:
         raise CodedHTTPException(404, f"找不到监控任务「{watch_id}」", "watch_not_found")
-    return await list_watch_observations(
+    result = await list_watch_observations(
         session,
         watch_id=watch_id,
         include_superseded=include_superseded,
@@ -1365,6 +1355,7 @@ async def api_list_watch_observations(
         limit=limit,
         cursor=cursor,
     )
+    return _watch_view(result)
 
 
 @router.get("/watches/{watch_id}/health", dependencies=[Depends(_require_watch_access)])
@@ -1412,7 +1403,7 @@ async def api_list_incidents(
         date_from=date_from,
         date_to=date_to,
         owner_filter=owner_filter,
-        metric_keys=await visible_metric_keys(session, principal),
+        visible_ids=await visible_watch_ids(session, principal),
         limit=limit,
         cursor=cursor,
     )

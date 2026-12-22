@@ -298,8 +298,11 @@ async def execute_watch_check(
         await session.commit()
         raise ValueError(str(exc)) from exc
 
+    from app.monitoring.watch_access import connection_matches, matches
+
     source = await session.get(DataSource, metric.source_id)
-    if source is None or not source.enabled:
+    if (source is None or not source.enabled or source.id != ver.source_id
+            or not connection_matches(ver.rule_config, source)):
         return await _record_blocked_gate_observation(
             session,
             watch=watch,
@@ -307,7 +310,7 @@ async def execute_watch_check(
             eff_period=eff_period,
             now=now,
             gate_status="source_unavailable",
-            error_msg=f"数据源不可用或已停用：{metric.source_id}（未判定为业务下降）",
+            error_msg=f"数据源不可用、已改绑或已停用：{metric.source_id}（未判定为业务下降）",
             unit=str(metric.unit or ""),
             trigger_kind=trigger_kind,
             trigger_ref=trigger_ref,
@@ -338,6 +341,8 @@ async def execute_watch_check(
     # 2. Explicit execution principal & authorization re-verification
     try:
         eff_principal = await _resolve_watch_principal(session, ver, explicit_principal=principal)
+        if not matches(ver.rule_config, source, eff_principal):
+            raise PermissionError("来源的读取范围已变更，请重新核准监控版本。")
         actor_label, _, _ = await authorize_diagnosis_access(
             session,
             metric=metric,
