@@ -21,7 +21,8 @@ import re
 from typing import Any
 
 from app.db.models import DataSource
-from app.semantics.periods import PeriodAssignment, blocking_issue
+from app.semantics.operators import RatioOperators, check_join_path
+from app.semantics.periods import blocking_issue
 from app.db.models_modeling import ModelingCandidate, ModelingSourceDoc
 
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -418,6 +419,9 @@ def infer_semantic_blueprint(
         or (spec_wants_theory and (primary_denom in non_inter_spec_den or primary_denom in theory_cols or explicit.get("denominator_is_capacity_ceiling")))
     )
 
+    if "denominator_is_capacity_ceiling" in explicit:
+        denom_is_capacity_ceiling = bool(explicit["denominator_is_capacity_ceiling"])
+
     # Intermediate factor column (enables closed 2-factor decomposition: num/inter * inter/denom = num/denom!)
     pref_inter: list[str] = []
     if explicit.get("intermediate_column") in fcols:
@@ -455,11 +459,13 @@ def infer_semantic_blueprint(
             None,
         )
         if not occ_date_col:
-            occ_date_col = next((c for c in dcols if "date" in c.lower()), None)
+            occ_date_col = dcols_low.get("date") or dcols_low.get("scrap_date")
+            if occ_date_col == reg_date_col:
+                reg_date_col = None
         # Shared join keys between fact & deduction table
         shared_joins = [c for c in dim_cols if c.lower() in dcols_low]
         join_pairs = [(c, dcols_low[c.lower()]) for c in shared_joins]
-        if amt_col and occ_date_col and join_pairs:
+        if amt_col and (occ_date_col or reg_date_col) and join_pairs:
             # Check if deduction table also has a conversion factor table (e.g. part_code -> conv_factor)
             ded_info = {
                 "table": dtbl,
@@ -539,58 +545,19 @@ def compile_executable_metric_from_rules(
     obj_cols = [_safe_ident(str(c)) for c in (blueprint.get("object_join_cols") or dim_cols)]
     sub_col = _safe_ident(str(blueprint["subgrain_col"])) if blueprint.get("subgrain_col") else None
     num_col = _safe_ident(str(blueprint["numerator_col"]))
-    denom_col = _safe_ident(str(blueprint["denominator_col"]))
-    denom_shift_col = _safe_ident(str(blueprint["denominator_shift_col"])) if blueprint.get("denominator_shift_col") else None
-    denom_day_col = _safe_ident(str(blueprint["denominator_day_col"])) if blueprint.get("denominator_day_col") else None
-
-    cross_day = str(rules.get("cross_day_attribution") or "").strip()
-    ded_rule = str(rules.get("deduction_date_rule") or "").strip()
-    cap_rule = str(rules.get("capacity_dedup_rule") or "").strip()
-
-    issues = []
-    # A date and the complete dimension path identify an interval in the input.
-    # Its records may have different dates on the clock. Group before assignment.
-    identity = (date_col, *dim_cols)
-    period = PeriodAssignment("business_date", date_col)
-    if cross_day in ("shift_start_date", "shift_end_date"):
-        start = cross_day == "shift_start_date"
-        col = start_ts if start else end_ts
-        if col:
-            period = PeriodAssignment("interval_start" if start else "interval_end", col, identity)
-        else:
-            issues.append(blocking_issue("INTERVAL_BINDING_REQUIRED", "period_assignment",
-                                         "start_ts_column" if start else "end_ts_column"))
-    elif cross_day == "factory_calendar":
-        issues.append(blocking_issue("CALENDAR_BINDING_REQUIRED", "period_assignment", "calendar"))
-    elif cross_day not in ("", "business_date"):
-        issues.append(blocking_issue("STRATEGY_UNSUPPORTED", "period_assignment", "strategy"))
+    # Resolve each role once for both SQL and independent reconciliation.
+    ops = RatioOperators.resolve(blueprint, rules, (date_col, *dim_cols))
+    issues = list(ops.issues)
+    period = ops.period
     eff_period_expr = period.grouped_expression()
-    if ded_rule not in ("", "registration_date", "occurrence_date"):
-        issues.append(blocking_issue("STRATEGY_UNSUPPORTED", "deduction", "strategy"))
-    if cap_rule not in ("", "pre_aggregate_by_grain", "distinct_day_capacity", "naive_row_sum"):
-        issues.append(blocking_issue("STRATEGY_UNSUPPORTED", "denominator", "strategy"))
-
-    # 2. Pre-aggregated fact CTE driven by `capacity_dedup_rule`
-    # Guarantees: splitting a shift into 2+ rows NEVER double-counts shift/day capacity!
-    # Also respects additive count denominators (e.g. total_orders, planned_racks) vs repeated ceiling capacity columns!
+    ded_rule = ops.adjustment_date
     dim_select_f = ", ".join(f"f.{c}" for c in dim_cols)
-    dim_group_f = ", ".join(f"f.{c}" for c in dim_cols)
-    use_shift_or_primary = denom_shift_col or denom_col
-    # Treat as full-day dedup if explicitly `distinct_day_capacity`, OR if no shift-level capacity column exists
-    # and the only capacity column is a full-day ceiling repeated across subgrain rows!
-    effective_day_dedup = (
-        (cap_rule == "distinct_day_capacity" and (denom_day_col or denom_col))
-        or (
-            cap_rule != "naive_row_sum"
-            and denom_day_col
-            and use_shift_or_primary == denom_day_col
-            and sub_col
-            and sub_col in dim_cols
-        )
-    )
+    dim_group_f = dim_select_f
+    use_shift_or_primary = _safe_ident(ops.denominator)
+    effective_day_dedup = ops.once_per_period
     if effective_day_dedup:
         # Deduplicate full-day denominator at (period, object_join_cols) level
-        use_day_col = denom_day_col or denom_col
+        use_day_col = use_shift_or_primary
         obj_sel = ", ".join(f"f.{c}" for c in obj_cols)
         obj_grp = ", ".join(f"f.{c}" for c in obj_cols)
         if sub_col and sub_col in dim_cols:
@@ -627,23 +594,8 @@ def compile_executable_metric_from_rules(
                 f"    GROUP BY f.{date_col}" + (f", {obj_grp}" if obj_grp else "") + "\n"
                 f")"
             )
-    elif cap_rule == "naive_row_sum" and (denom_day_col or denom_col):
-        use_naive = denom_day_col or denom_col
-        grain_cte = (
-            f"fact_grain AS (\n"
-            f"    SELECT {eff_period_expr} AS {date_col}" + (f", {dim_select_f}" if dim_select_f else "") + ",\n"
-            f"           SUM(f.{num_col}) AS num_raw,\n"
-            f"           SUM(f.{use_naive}) AS denom_val\n"
-            f"    FROM {ftbl} f\n"
-            f"    GROUP BY f.{date_col}" + (f", {dim_group_f}" if dim_group_f else "") + "\n"
-            f")"
-        )
     else:
-        # Recommended default (`pre_aggregate_by_grain`):
-        # - Repeated capacity ceiling columns use MAX() per grain (prevents split-row fanout!).
-        # - Additive count/volume denominators (e.g. total_orders, planned_racks) use SUM() per grain!
-        denom_is_ceiling = bool(blueprint.get("denominator_is_capacity_ceiling")) or _is_capacity_ceiling_col(use_shift_or_primary)
-        denom_agg = "MAX" if denom_is_ceiling else "SUM"
+        denom_agg = "MAX" if ops.repeated else "SUM"
         grain_cte = (
             f"fact_grain AS (\n"
             f"    SELECT {eff_period_expr} AS {date_col}" + (f", {dim_select_f}" if dim_select_f else "") + ",\n"
@@ -664,6 +616,7 @@ def compile_executable_metric_from_rules(
             issues.append(blocking_issue("DEDUCTION_DATE_REQUIRED", "deduction", d_date_key))
         d_date_col = _safe_ident(str(ded_cfg.get(d_date_key) or ded_cfg.get("occurrence_date_col") or date_col))
         jpairs = [(_safe_ident(str(fc)), _safe_ident(str(dc))) for fc, dc in (ded_cfg.get("join_pairs") or [])]
+        issues.extend(check_join_path(obj_cols, dim_cols, jpairs))
         d_sel = ", ".join(f"d.{dc} AS {fc}" for fc, dc in jpairs)
         d_grp = ", ".join(f"d.{dc}" for _, dc in jpairs)
         j_on = " AND ".join(f"ded.{fc} = fg.{fc}" for fc, _ in jpairs)
@@ -753,21 +706,9 @@ def compile_executable_metric_from_rules(
         )
 
     # Matching independent reconcile_spec (consistent with compiled numerator, denominator & deduction!)
-    if effective_day_dedup:
-        rec_denom_col = denom_day_col or denom_col
-        rec_denom_sql = f"MAX(f.{rec_denom_col})"
-    elif cap_rule == "naive_row_sum" and (denom_day_col or denom_col):
-        rec_denom_col = denom_day_col or denom_col
-        rec_denom_sql = f"SUM(f.{rec_denom_col})"
-    elif denom_shift_col:
-        rec_denom_col = denom_shift_col
-        rec_denom_sql = f"SUM(f.{denom_shift_col})"
-    elif _is_capacity_ceiling_col(use_shift_or_primary):
-        rec_denom_col = use_shift_or_primary
-        rec_denom_sql = f"MAX(f.{use_shift_or_primary})"
-    else:
-        rec_denom_col = use_shift_or_primary
-        rec_denom_sql = f"SUM(f.{use_shift_or_primary})"
+    rec_denom_col = use_shift_or_primary
+    rec_agg = "MAX" if effective_day_dedup or ops.repeated else "SUM"
+    rec_denom_sql = f"{rec_agg}(f.{rec_denom_col})"
 
     reconcile_spec: dict[str, Any] = {
         "fact_table": ftbl,
@@ -787,12 +728,12 @@ def compile_executable_metric_from_rules(
         reconcile_spec["denominator_dedup_column"] = rec_denom_col
         reconcile_spec["denominator_dedup_grain"] = [*obj_cols, date_col]
         reconcile_spec["fact_required_positive_columns"] = [rec_denom_col]
-    elif cap_rule != "naive_row_sum" and (bool(blueprint.get("denominator_is_capacity_ceiling")) or _is_capacity_ceiling_col(use_shift_or_primary)):
+    elif ops.repeated:
         reconcile_spec["allow_split_rows_in_grain"] = True
         reconcile_spec["denominator_dedup_column"] = use_shift_or_primary
         reconcile_spec["denominator_dedup_grain"] = [*dim_cols, date_col]
         reconcile_spec["fact_required_positive_columns"] = [use_shift_or_primary]
-    elif cap_rule != "naive_row_sum" and start_ts and end_ts:
+    elif start_ts and end_ts:
         reconcile_spec["allow_split_rows_in_grain"] = True
 
     if reconcile_spec.get("allow_split_rows_in_grain"):
