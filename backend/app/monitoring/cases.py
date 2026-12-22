@@ -1,6 +1,8 @@
 """Local, explicitly approved methods. No review is a new fact about another investigation."""
 from __future__ import annotations
 
+import asyncio
+import json
 import os
 from typing import Any
 
@@ -56,6 +58,51 @@ def suggestions(document):
             hit = dict(code=code, line=line + 1, quote=lines[line][:240], question=reason["evidence"])
             hits.append((scores[line], hit))
     return [row for _, row in sorted(hits, key=lambda pair: -pair[0])[:3]]
+
+
+async def propose_questions(session, document):
+    """A governed model can order local hits and choose a question, never write a claim or a locator."""
+    local = suggestions(document)
+    fallback = {"items": local, "strategy": "local_bm25"}
+    if not local or os.getenv("AGENTLAB_CASE_SUGGESTION_MODEL") != "1":
+        return fallback
+    from langchain_core.messages import HumanMessage, SystemMessage
+    from app.monitoring.ai_runtime import resolve_monitoring_llm
+
+    try:
+        model, meta = await resolve_monitoring_llm(session, model_spec={"max_tokens": 160, "timeout": 8}, max_retries=0)
+        if model is None:
+            return fallback
+        # No customer text, names, excerpts, line numbers, identifiers or credentials leave the instance.
+        inputs = {"kind": document.kind, "choices": [
+            {"id": i, "category": row["code"]} for i, row in enumerate(local, 1)
+        ]}
+        response = await asyncio.wait_for(model.ainvoke([
+            SystemMessage(content='按资料类型选出应先核查的候选，并选择核对依据 evidence 或反例 counterexample。'
+                          '只返回 JSON 数组，每项仅含候选 id 和 question，不得新增候选、推断事实或输出正文。'),
+            HumanMessage(content=json.dumps(inputs)),
+        ]), timeout=10)
+        plan = json.loads(str(response.content)[:2048])
+        if not isinstance(plan, list) or not 1 <= len(plan) <= len(local):
+            return fallback
+        seen = set()
+        selected = []
+        catalog = dictionary()
+        for step in plan:
+            if not isinstance(step, dict) or set(step) != {"id", "question"}:
+                return fallback
+            index, question = step["id"], step["question"]
+            if (type(index) is not int or not 1 <= index <= len(local)
+                    or index in seen or question not in ("evidence", "counterexample")):
+                return fallback
+            row = local[index - 1]
+            selected.append({**row, "question": catalog[row["code"]][question]})
+            seen.add(index)
+        strategy = "controlled_stub" if meta.get("provider_kind") == "controlled_stub" else "model_assisted"
+        return {"items": selected, "strategy": strategy}
+    except Exception:
+        # A provider failure must not stop field review or expose its error to the client.
+        return fallback
 
 
 def latest():
@@ -151,6 +198,11 @@ async def create_draft(session, principal, incident_id, payload, key):
                       if (c["code"], c["line"]) == (citation.code, citation.line)), None)
         if not match or citation.code not in payload.reason_codes:
             raise CodedHTTPException(422, "请确认原文位置与所选分类。", "invalid_binding")
+        if citation.question is not None:
+            category = reasons[citation.code]
+            if citation.question not in (category["evidence"], category["counterexample"]):
+                raise CodedHTTPException(422, "请选择当前可用的核查问题。", "invalid_binding")
+            match["question"] = citation.question
         document_ref = {**match, "kind": citation.document.kind, "title": citation.document.title,
                         "digest": fingerprint(citation.document.text), "metric_impact": citation.metric_impact}
     actor = principal.username or "local"

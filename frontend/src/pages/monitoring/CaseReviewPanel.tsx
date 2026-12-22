@@ -22,7 +22,7 @@ const fields = [
 const sourceLabel = (s: AvailableSource | CaseItem['source']) =>
   [s.metric_key + ' v' + s.metric_version, Object.values(s.scope).join(' / ') || '全量', s.period_end].join(' · ')
 
-type Citation = { document: CaseMaterial; code: string; line: number }
+type Citation = { document: CaseMaterial; code: string; line: number; question: string }
 
 function Material({ source, onCitation }: { source: AvailableSource; onCitation: (c: Citation) => void }) {
   const [found, setFound] = useState<{ doc: CaseMaterial; hits: CaseHint[] }>()
@@ -37,10 +37,11 @@ function Material({ source, onCitation }: { source: AvailableSource; onCitation:
     setNote('正在本机比对文档…')
     try {
       const doc = { kind, title: file.name, text: await file.text() }
-      const { items } = await caseApi.hints(source.incident_id, doc)
+      const { items, strategy } = await caseApi.hints(source.incident_id, doc)
       if (request.current !== id) return
       setFound({ doc, hits: items })
-      setNote(items.length ? '候选问题来自本地关键词检索。只有选择并核实原文后才会附上引用。' : '未匹配到候选问题，可继续手动复核。')
+      const label = strategy === 'controlled_stub' ? '受控测试建议' : strategy === 'model_assisted' ? '模型辅助建议' : '本地关键词检索'
+      setNote(items.length ? label + '。只有选择并核实原文后才会附上引用。' : '未匹配到候选问题，可继续手动复核。')
     } catch {
       if (request.current === id) setNote('文档无法读取，请核对格式和当前权限。')
     }
@@ -61,7 +62,7 @@ function Material({ source, onCitation }: { source: AvailableSource; onCitation:
       <label className="flex gap-2"><input type="radio" name="citation" value="" defaultChecked /> 不引用</label>
       {found.hits.map(h => <label key={h.code} className="flex gap-2">
         <input type="radio" name="citation" value={h.code}
-          onChange={() => onCitation({ document: found.doc, code: h.code, line: h.line })} />
+          onChange={() => onCitation({ document: found.doc, code: h.code, line: h.line, question: h.question })} />
         <span className="break-all">已核实第 {h.line} 行 · {h.question} · {h.quote}</span>
       </label>)}
       <label className="flex items-center gap-2">指标口径影响

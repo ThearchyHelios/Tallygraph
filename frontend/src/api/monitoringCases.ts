@@ -66,7 +66,7 @@ const send = <T>(path: string, payload: unknown, key?: string) => request<T>('/m
 
 export const caseApi = {
   queue: (signal: AbortSignal) => request<ReviewQueue>('/monitoring/cases', { signal, cache: 'no-store', timeoutMs: 20_000 }),
-  hints: (id: string, doc: CaseMaterial) => send<{ items: CaseHint[] }>(`/incidents/${id}/case-candidates`, doc),
+  hints: (id: string, doc: CaseMaterial) => send<{ items: CaseHint[]; strategy: 'controlled_stub' | 'local_bm25' | 'model_assisted' }>(`/incidents/${id}/case-candidates`, doc),
   recommendations: (run: string, signal: AbortSignal) =>
     request<{ items: Suggestion[] }>(`/monitoring/cases/recommendations/${encodeURIComponent(run)}`, { signal, cache: 'no-store', timeoutMs: 20_000 }),
   decide: (item: CaseItem, action: Action, decision: string, key: string, draft?: { method: string; impact: string }) =>

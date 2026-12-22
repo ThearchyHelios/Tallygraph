@@ -210,3 +210,40 @@ async def test_per_object_logistics_review_after_recovery(tmp_path, monkeypatch)
         assert (await get_cases(c))["items"][0]["source"]["run_id"] == inc.latest_diagnosis_run_id
         await db.refresh(inc)
         assert inc.metric_recovered and inc.resolution_state == "confirmed"
+
+
+async def test_controlled_candidate_question_is_bound_to_local_lines(reviewed_source, monkeypatch):
+    from types import SimpleNamespace
+    import json
+    from app.monitoring import ai_runtime
+
+    _, inc, _ = reviewed_source
+    doc = {"kind": "report", "title": "CASE_PRIVATE_NAME", "text": "CASE_PRIVATE_TEXT\n对象构成变化，比较对象占比与分母。"}
+    calls = []
+    replies = ['[{"id":1,"question":"counterexample"}]', '[{"id":999,"question":"CASE_PRIVATE_MODEL"}]']
+
+    class Controlled:
+        async def ainvoke(self, messages):
+            calls.append([m.content for m in messages])
+            return SimpleNamespace(content=replies.pop(0))
+
+    async def resolver(*args, **kwargs):
+        return Controlled(), {"provider_kind": "controlled_stub"}
+
+    monkeypatch.setattr(ai_runtime, "resolve_monitoring_llm", resolver)
+    monkeypatch.delenv("AGENTLAB_CASE_SUGGESTION_MODEL", raising=False)
+    async with auth_env.client() as c:
+        path = ROUTE + f"/incidents/{inc.id}/case-candidates"
+        assert (await c.post(path, json=doc)).json()["strategy"] == "local_bm25"
+        assert not calls
+        monkeypatch.setenv("AGENTLAB_CASE_SUGGESTION_MODEL", "1")
+        controlled = (await c.post(path, json=doc)).json()
+        assert controlled["strategy"] == "controlled_stub"
+        assert controlled["items"][0]["question"] == "固定对象权重后复算"
+        assert controlled["items"][0]["line"] == 2
+        prompt = json.dumps(calls, ensure_ascii=False)
+        assert "CASE_PRIVATE" not in prompt and "与分母" not in prompt and inc.id not in prompt
+        fallback = await c.post(path, json=doc)
+        assert fallback.json()["strategy"] == "local_bm25"
+        assert "CASE_PRIVATE_MODEL" not in fallback.text
+        assert not (await get_cases(c))["items"]

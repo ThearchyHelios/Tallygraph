@@ -33,6 +33,7 @@ class Citation(BaseModel):
     document: LocalDocument
     code: Text
     line: int = Field(gt=0)
+    question: Text | None = None
     confirmed: Literal[True]
     metric_impact: Literal["unchanged", "recheck", "new_version"]
 
@@ -69,7 +70,7 @@ async def suggest(incident_id: str, payload: LocalDocument, session: AsyncSessio
     if not cases.enabled():
         raise cases.invisible()
     await cases.resolve_source(session, incident_id, deps.current_principal())
-    return {"items": cases.suggestions(payload), "strategy": "local_bm25"}
+    return await cases.propose_questions(session, payload)
 
 
 class CaseAction(BaseModel):

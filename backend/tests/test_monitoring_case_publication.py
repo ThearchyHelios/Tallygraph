@@ -78,3 +78,21 @@ async def test_unknown_never_merits_publication(draft_case):
         result = await submit(author, f"/incidents/{source['incident_id']}/cases", body, verdict)
         assert result.is_success
         assert (await act(author, result.json(), "submit")).status_code == 422
+
+
+async def test_expired_case_is_not_recommended_or_restored(draft_case, monkeypatch):
+    from datetime import timedelta
+    from app.db.base import utcnow
+    from app.monitoring import case_publication, case_search, cases
+
+    case, admin, author, _, draft = draft_case
+    published = await approve(admin, author, draft)
+    current = await later_run(author, draft["source"])
+    assert (await recall(author, current)).json()["items"]
+    after_expiry = utcnow() + timedelta(days=32)
+    for module in (case_publication, case_search, cases):
+        monkeypatch.setattr(module, "utcnow", lambda: after_expiry)
+    assert not (await recall(author, current)).json()["items"]
+    queue = await get_cases(admin)
+    assert queue["items"][0]["state"] == "expired" and not queue["actions"][draft["case_id"]]
+    assert (await act(admin, published, "restore")).status_code == 409
