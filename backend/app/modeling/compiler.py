@@ -559,162 +559,78 @@ def compile_executable_metric_from_rules(
     period = ops.period
     eff_period_expr = period.grouped_expression()
     ded_rule = ops.adjustment_date
-    dim_select_f = ", ".join(f"f.{c}" for c in dim_cols)
-    dim_group_f = dim_select_f
-    use_shift_or_primary = _safe_ident(ops.denominator)
+    # First reconstruct whole source intervals. A repeated value only
+    # contributes once; additive counts still sum when records are split.
+    denom_col = _safe_ident(ops.denominator)
     effective_day_dedup = ops.once_per_period
-    if effective_day_dedup:
-        # Deduplicate full-day denominator at (period, object_join_cols) level
-        use_day_col = use_shift_or_primary
-        obj_sel = ", ".join(f"f.{c}" for c in obj_cols)
-        obj_grp = ", ".join(f"f.{c}" for c in obj_cols)
-        if sub_col and sub_col in dim_cols:
-            grain_cte = (
-                f"fact_base AS (\n"
-                f"    SELECT {eff_period_expr} AS {date_col}, {dim_select_f},\n"
-                f"           SUM(f.{num_col}) AS num_raw,\n"
-                f"           MAX(f.{use_day_col}) AS day_cap_raw\n"
-                f"    FROM {ftbl} f\n"
-                f"    GROUP BY f.{date_col}" + (f", {dim_group_f}" if dim_group_f else "") + "\n"
-                f"),\n"
-                f"day_cnt AS (\n"
-                f"    SELECT {date_col}" + (f", {', '.join(obj_cols)}" if obj_cols else "") + ",\n"
-                f"           COUNT(*) AS sub_cnt\n"
-                f"    FROM fact_base\n"
-                f"    GROUP BY {date_col}" + (f", {', '.join(obj_cols)}" if obj_cols else "") + "\n"
-                f"),\n"
-                f"fact_grain AS (\n"
-                f"    SELECT fb.{date_col}, " + ", ".join(f"fb.{c}" for c in dim_cols) + ",\n"
-                f"           fb.num_raw,\n"
-                f"           fb.day_cap_raw * 1.0 / NULLIF(dc.sub_cnt, 0) AS denom_val\n"
-                f"    FROM fact_base fb\n"
-                f"    JOIN day_cnt dc ON dc.{date_col} = fb.{date_col}"
-                + ("".join(f" AND dc.{c} = fb.{c}" for c in obj_cols))
-                + "\n)"
-            )
-        else:
-            grain_cte = (
-                f"fact_grain AS (\n"
-                f"    SELECT {eff_period_expr} AS {date_col}" + (f", {obj_sel}" if obj_sel else "") + ",\n"
-                f"           SUM(f.{num_col}) AS num_raw,\n"
-                f"           MAX(f.{use_day_col}) AS denom_val\n"
-                f"    FROM {ftbl} f\n"
-                f"    GROUP BY f.{date_col}" + (f", {obj_grp}" if obj_grp else "") + "\n"
-                f")"
-            )
-    else:
-        denom_agg = "MAX" if ops.repeated else "SUM"
-        grain_cte = (
-            f"fact_grain AS (\n"
-            f"    SELECT {eff_period_expr} AS {date_col}" + (f", {dim_select_f}" if dim_select_f else "") + ",\n"
-            f"           SUM(f.{num_col}) AS num_raw,\n"
-            f"           {denom_agg}(f.{use_shift_or_primary}) AS denom_val\n"
-            f"    FROM {ftbl} f\n"
-            f"    GROUP BY f.{date_col}" + (f", {dim_group_f}" if dim_group_f else "") + "\n"
-            f")"
-        )
+    denom_agg = "MAX" if ops.repeated or effective_day_dedup else "SUM"
+    grouping = ", ".join(f"f.{c}" for c in [date_col, *dim_cols])
+    dims = "".join(f", f.{c}" for c in dim_cols)
+    ctes = [
+        f"fact_grain AS (\n"
+        f"    SELECT {eff_period_expr} AS {date_col}{dims},\n"
+        f"           SUM(f.{num_col}) AS num_raw, {denom_agg}(f.{denom_col}) AS denom_val\n"
+        f"    FROM {ftbl} f GROUP BY {grouping}\n)"
+    ]
 
-    # 3. Period-scoped deduction CTE driven by `deduction_date_rule`
+    # A daily ceiling or a coarser adjustment sets a lower bound on
+    # reportable granularity. Do not allocate it equally to smaller slices.
+    reportable = list(obj_cols if effective_day_dedup else dim_cols)
     ded_cfg = blueprint.get("deduction") or (blueprint.get("available_deduction") if ded_rule else None)
+    adjustment, join = "", ""
     if isinstance(ded_cfg, Mapping) and ded_cfg.get("table"):
         dtbl = _safe_ident(str(ded_cfg["table"]))
         amt_col = _safe_ident(str(ded_cfg["amount_col"]))
         d_date_key = "registration_date_col" if ded_rule == "registration_date" else "occurrence_date_col"
         if not ded_cfg.get(d_date_key):
             issues.append(blocking_issue("DEDUCTION_DATE_REQUIRED", "deduction", d_date_key))
-        d_date_col = _safe_ident(str(ded_cfg.get(d_date_key) or ded_cfg.get("occurrence_date_col") or date_col))
+        d_date_col = _safe_ident(str(ded_cfg.get(d_date_key) or date_col))
         jpairs = [(_safe_ident(str(fc)), _safe_ident(str(dc))) for fc, dc in (ded_cfg.get("join_pairs") or [])]
         issues.extend(check_join_path(obj_cols, dim_cols, jpairs))
-        d_sel = ", ".join(f"d.{dc} AS {fc}" for fc, dc in jpairs)
-        d_grp = ", ".join(f"d.{dc}" for _, dc in jpairs)
-        j_on = " AND ".join(f"ded.{fc} = fg.{fc}" for fc, _ in jpairs)
-        # If deduction joins at coarser grain than fact_grain (e.g. object-day while fact_grain has shift_code),
-        # split deduction evenly across fact_grain rows in that (period, join_cols) so SUM(s.good_val) NEVER double-subtracts!
-        join_f_cols = [fc for fc, _ in jpairs]
-        extra_fg_cols = [c for c in dim_cols if c not in join_f_cols]
-        if extra_fg_cols:
-            fg_cnt_cte = (
-                f"fg_cnt AS (\n"
-                f"    SELECT {date_col}" + (f", {', '.join(join_f_cols)}" if join_f_cols else "") + ",\n"
-                f"           COUNT(*) AS grain_rows\n"
-                f"    FROM fact_grain\n"
-                f"    GROUP BY {date_col}" + (f", {', '.join(join_f_cols)}" if join_f_cols else "") + "\n"
-                f"),\n"
-            )
-            ded_cte = (
-                f"ded_agg AS (\n"
-                f"    SELECT d.{d_date_col} AS {date_col}" + (f", {d_sel}" if d_sel else "") + ",\n"
-                f"           SUM(d.{amt_col}) AS ded_amt\n"
-                f"    FROM {dtbl} d\n"
-                f"    WHERE d.{d_date_col} IS NOT NULL\n"
-                f"    GROUP BY d.{d_date_col}" + (f", {d_grp}" if d_grp else "") + "\n"
-                f"),\n"
-            )
-            fg_join_cnt = f"    JOIN fg_cnt fc ON fc.{date_col} = fg.{date_col}" + "".join(
-                f" AND fc.{c} = fg.{c}" for c in join_f_cols
-            )
-            ded_term = "COALESCE(ded.ded_amt, 0.0) * 1.0 / NULLIF(fc.grain_rows, 0)"
-        else:
-            fg_cnt_cte = ""
-            ded_cte = (
-                f"ded_agg AS (\n"
-                f"    SELECT d.{d_date_col} AS {date_col}" + (f", {d_sel}" if d_sel else "") + ",\n"
-                f"           SUM(d.{amt_col}) AS ded_amt\n"
-                f"    FROM {dtbl} d\n"
-                f"    WHERE d.{d_date_col} IS NOT NULL\n"
-                f"    GROUP BY d.{d_date_col}" + (f", {d_grp}" if d_grp else "") + "\n"
-                f"),\n"
-            )
-            fg_join_cnt = ""
-            ded_term = "COALESCE(ded.ded_amt, 0.0)"
+        reportable = [c for c in reportable if c in dict(jpairs)]
+        shared = [(fc, dc) for fc, dc in jpairs if fc in reportable]
+        d_sel = "".join(f", d.{dc} AS {fc}" for fc, dc in shared)
+        d_grp = "".join(f", d.{dc}" for _, dc in shared)
+        ctes.append(
+            f"ded_agg AS (\n"
+            f"    SELECT d.{d_date_col} AS {date_col}{d_sel}, SUM(d.{amt_col}) AS ded_amt\n"
+            f"    FROM {dtbl} d WHERE d.{d_date_col} IS NOT NULL\n"
+            f"    GROUP BY d.{d_date_col}{d_grp}\n)"
+        )
+        adjustment = " - COALESCE(ded.ded_amt, 0.0)"
+        join = f" LEFT JOIN ded_agg ded ON ded.{date_col} = fg.{date_col}" + "".join(
+            f" AND ded.{fc} = fg.{fc}" for fc in reportable
+        )
 
-        s_cte = (
-            f"s AS (\n"
-            f"    SELECT fg.{date_col}" + ("".join(f", fg.{c}" for c in dim_cols)) + ",\n"
-            f"           fg.num_raw - ({ded_term}) AS good_val,\n"
-            f"           fg.denom_val\n"
-            f"    FROM fact_grain fg\n"
-            + (f"{fg_join_cnt}\n" if fg_join_cnt else "")
-            + f"    LEFT JOIN ded_agg ded ON ded.{date_col} = fg.{date_col}"
-            + (f" AND {j_on}" if j_on else "")
-            + "\n)"
+    fact = "fact_grain"
+    if reportable != dim_cols or effective_day_dedup or period.calendar:
+        fact = "fact_rollup"
+        keys = ", ".join([date_col, *reportable])
+        op = "MAX" if effective_day_dedup else "SUM"
+        ctes.append(
+            f"fact_rollup AS (\n"
+            f"    SELECT {keys}, SUM(num_raw) AS num_raw, {op}(denom_val) AS denom_val\n"
+            f"    FROM fact_grain GROUP BY {keys}\n)"
         )
-        full_sql = (
-            f"WITH {grain_cte},\n"
-            f"{fg_cnt_cte}"
-            f"{ded_cte}"
-            f"{s_cte}\n"
-            f"SELECT\n"
-            f"    {{{{select_dims}}}}\n"
-            f"    ROUND(SUM(s.good_val) * 100.0 / NULLIF(SUM(s.denom_val), 0), 2) AS value\n"
-            f"FROM s\n"
-            f"WHERE 1=1 {{{{and_where}}}}\n"
-            f"{{{{group_by}}}}\n"
-            f"{{{{order_by}}}}"
-        )
-    else:
-        s_cte = (
-            f"s AS (\n"
-            f"    SELECT fg.{date_col}" + ("".join(f", fg.{c}" for c in dim_cols)) + ",\n"
-            f"           fg.num_raw AS good_val,\n"
-            f"           fg.denom_val\n"
-            f"    FROM fact_grain fg\n"
-            f")"
-        )
-        full_sql = (
-            f"WITH {grain_cte},\n"
-            f"{s_cte}\n"
-            f"SELECT\n"
-            f"    {{{{select_dims}}}}\n"
-            f"    ROUND(SUM(s.good_val) * 100.0 / NULLIF(SUM(s.denom_val), 0), 2) AS value\n"
-            f"FROM s\n"
-            f"WHERE 1=1 {{{{and_where}}}}\n"
-            f"{{{{group_by}}}}\n"
-            f"{{{{order_by}}}}"
-        )
+    dim_projection = "".join(f", fg.{c}" if c in reportable else f", NULL AS {c}" for c in dim_cols)
+    ctes.append(
+        f"s AS (\n"
+        f"    SELECT fg.{date_col}{dim_projection}, fg.num_raw{adjustment} AS good_val, fg.denom_val\n"
+        f"    FROM {fact} fg{join}\n)"
+    )
+    full_sql = "WITH " + ",\n".join(ctes) + (
+        "\nSELECT {{select_dims}} ROUND(SUM(s.good_val) * 100.0 / NULLIF(SUM(s.denom_val), 0), 2) AS value"
+        "\nFROM s WHERE 1=1 {{and_where}}\n{{group_by}}\n{{order_by}}"
+    )
+    dimensions = []
+    for d in blueprint.get("dimensions") or []:
+        dim = dict(d)
+        if dim.get("column") in dim_cols and dim["column"] not in reportable:
+            dim["contribution_only"] = True
+        dimensions.append(dim)
 
     # Matching independent reconcile_spec (consistent with compiled numerator, denominator & deduction!)
-    rec_denom_col = use_shift_or_primary
+    rec_denom_col = denom_col
     rec_agg = "MAX" if effective_day_dedup or ops.repeated else "SUM"
     rec_denom_sql = f"{rec_agg}(f.{rec_denom_col})"
 
@@ -738,9 +654,9 @@ def compile_executable_metric_from_rules(
         reconcile_spec["fact_required_positive_columns"] = [rec_denom_col]
     elif ops.repeated:
         reconcile_spec["allow_split_rows_in_grain"] = True
-        reconcile_spec["denominator_dedup_column"] = use_shift_or_primary
+        reconcile_spec["denominator_dedup_column"] = denom_col
         reconcile_spec["denominator_dedup_grain"] = [*dim_cols, date_col]
-        reconcile_spec["fact_required_positive_columns"] = [use_shift_or_primary]
+        reconcile_spec["fact_required_positive_columns"] = [denom_col]
     elif start_ts and end_ts:
         reconcile_spec["allow_split_rows_in_grain"] = True
 
@@ -773,7 +689,7 @@ def compile_executable_metric_from_rules(
         "sql_expression": "",
         "table_name": ftbl,
         "date_column": date_col,
-        "dimensions": list(blueprint.get("dimensions") or []),
+        "dimensions": dimensions,
         "reconcile_spec": reconcile_spec,
         "unmapped_rules": unmapped_rules,
     }

@@ -414,50 +414,56 @@ async def _eval_metric_grouped_matrix(
     nd_by_key: dict[tuple[str, tuple[tuple[str, str], ...]], dict[str, float | None]] = {}
     truncated = False
 
-    try:
-        sql, _ = compile_metric_sql(
-            metric_def,
-            source=source,
-            entities=entities,
-            date_from=clean_periods[0],
-            date_to=clean_periods[-1],
-            group_by_date=True,
-            time_grain=grain,
-            group_by=g_dims or None,
-            filters=dict(scope) if scope else None,
-            limit=limit + 1,
-        )
-        res = await run_query(source, sql, limits=QueryLimits(timeout_seconds=20, max_rows=limit + 1))
-        rows = list(res.rows or [])
-        if len(rows) > limit:
-            truncated = True
-            rows = rows[:limit]
-        n_g = len(g_dims)
-        for r in rows:
-            if not r or len(r) < n_g + 2 or r[0] is None:
-                continue
-            p_str = str(r[0]).strip()[:10]
-            if p_str not in p_set:
-                continue
-            sc_items: list[tuple[str, str]] = []
-            if scope:
-                for sk, sv in sorted(scope.items()):
-                    if sv is not None and str(sv).strip():
-                        sc_items.append((str(sk), str(sv).strip()))
-            valid_g = True
-            for idx, dk in enumerate(g_dims):
-                gv = r[1 + idx]
-                if gv is None or not str(gv).strip():
-                    valid_g = False
-                    break
-                sc_items.append((dk, str(gv).strip()))
-            if not valid_g:
-                continue
-            sc_tup = tuple(sorted(dict(sc_items).items()))
-            raw_v = r[-1]
-            val_by_key[(p_str, sc_tup)] = _r2(float(raw_v)) if raw_v is not None else None
-    except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "error": str(exc), "by_key": {}, "truncated": False}
+    # Net ratios are undefined for these slices. Still inspect raw keys
+    # and independently test for zero in same-grain factor denominators.
+    contribution_only = any(
+        d.get("key") in g_dims and d.get("contribution_only") for d in metric_def.get("dimensions") or []
+    )
+    if not contribution_only:
+        try:
+            sql, _ = compile_metric_sql(
+                metric_def,
+                source=source,
+                entities=entities,
+                date_from=clean_periods[0],
+                date_to=clean_periods[-1],
+                group_by_date=True,
+                time_grain=grain,
+                group_by=g_dims or None,
+                filters=dict(scope) if scope else None,
+                limit=limit + 1,
+            )
+            res = await run_query(source, sql, limits=QueryLimits(timeout_seconds=20, max_rows=limit + 1))
+            rows = list(res.rows or [])
+            if len(rows) > limit:
+                truncated = True
+                rows = rows[:limit]
+            n_g = len(g_dims)
+            for r in rows:
+                if not r or len(r) < n_g + 2 or r[0] is None:
+                    continue
+                p_str = str(r[0]).strip()[:10]
+                if p_str not in p_set:
+                    continue
+                sc_items: list[tuple[str, str]] = []
+                if scope:
+                    for sk, sv in sorted(scope.items()):
+                        if sv is not None and str(sv).strip():
+                            sc_items.append((str(sk), str(sv).strip()))
+                valid_g = True
+                for idx, dk in enumerate(g_dims):
+                    gv = r[1 + idx]
+                    if gv is None or not str(gv).strip():
+                        valid_g = False
+                        break
+                    sc_items.append((dk, str(gv).strip()))
+                if not valid_g:
+                    continue
+                sc_tup = tuple(sorted(dict(sc_items).items()))
+                raw_v = r[-1]
+                val_by_key[(p_str, sc_tup)] = _r2(float(raw_v)) if raw_v is not None else None
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc), "by_key": {}, "truncated": False}
 
     # Independent numerator & denominator batch probe (distinguishes zero_denominator from missing_data!)
     if isinstance(reconcile_spec_raw, Mapping) and reconcile_spec_raw.get("fact_table") and reconcile_spec_raw.get("period_column"):
@@ -563,6 +569,10 @@ async def _eval_metric_grouped_matrix(
                     raw_d = float(r[-1]) if r[-1] is not None else None
                     ded_v = ded_lookup.get((p_str, gk), 0.0)
                     net_n = (raw_n - ded_v) if raw_n is not None else None
+                    if contribution_only:
+                        net_n = None
+                        if spec.denominator_dedup_grain and not set(dim_phys_cols) <= set(spec.denominator_dedup_grain):
+                            raw_d = None
                     nd_by_key[(p_str, sc_tup)] = {
                         "numerator": _r2(net_n),
                         "denominator": _r2(raw_d),
@@ -583,6 +593,7 @@ async def _eval_metric_grouped_matrix(
             z_den = True
         by_key[k] = {
             "value": val,
+            "contribution_only": contribution_only,
             "numerator": num,
             "denominator": den,
             "zero_denominator": z_den,
@@ -1526,7 +1537,7 @@ async def verify_workspace_candidates(
         dim_keys = [
             str(d.get("key") or "")
             for d in (metric_def.get("dimensions") or [])
-            if isinstance(d, Mapping) and d.get("key")
+            if isinstance(d, Mapping) and d.get("key") and not d.get("contribution_only")
         ]
         if periods and dim_keys and any_eval_error is None:
             drill_dims = dim_keys[:3]
@@ -1868,7 +1879,8 @@ async def verify_workspace_candidates(
                 fail_reason = f"因子「{ch_names}」在 {sc_lbl} ({period_s}) 分母为 0，不可计算"
             elif pv is None:
                 row_st = "missing_data"
-                fail_reason = f"主指标在 {sc_lbl} ({period_s}) 缺少数据"
+                fail_reason = (f"{sc_lbl} 缺少同粒度的扣减或分母，不能拆分净指标。"
+                               if p_cell and p_cell.get("contribution_only") else f"主指标在 {sc_lbl} ({period_s}) 缺少数据")
             elif missing_children:
                 row_st = "missing_data"
                 ch_names = "、".join(ch_detail[k]["label"] for k in missing_children)
