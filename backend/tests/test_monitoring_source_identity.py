@@ -82,3 +82,25 @@ async def test_fresh_snapshot_requires_new_check_before_continuation(watch_sourc
     receipt = (await client.get(f"investigations/{job['id']}")).json()
     assert not receipt["current"] and receipt["stop_reason"] == "input_changed"
     assert receipt["usage"]["source_requests"] == 0
+
+
+@pytest.mark.asyncio
+async def test_rebind_between_approval_and_materializing_source_dispatches_nothing(watch_source, tmp_path, monkeypatch):
+    from app.monitoring import investigations as service
+
+    monkeypatch.setenv("AGENTLAB_MONITORING_INVESTIGATIONS", "1")
+    _, client, sid, key = watch_source
+    report = await diagnosis(client, key)
+    job = (await start(client, report["diagnosis_run_id"])).json()
+    reread = service.reread
+
+    async def interleaved(*args, **kwargs):
+        async with SessionLocal() as db:
+            await rebind(db, sid, tmp_path / "late-replacement.sqlite")
+        return await reread(*args, **kwargs)
+
+    monkeypatch.setattr(service, "reread", interleaved)
+    assert await advance(job["id"])
+    async with SessionLocal() as db:
+        item = await db.get(Investigation, job["id"])
+        assert item.queries == 0 and item.state == "limited"

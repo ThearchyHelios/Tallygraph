@@ -208,11 +208,13 @@ async def reread(report, ctx, *, controls=False):
     """Inspect the original scope only. Do not leave an app DB transaction open over the read."""
     from datetime import date
 
+    from app.api.deps import current_principal
     from app.data.engine import QueryLimits, run_query
     from app.data.entities import list_entities
     from app.data.semantic_metrics import compile_metric_sql, get_metric
     from app.db import base
     from app.db.models import DataSource
+    from app.monitoring.source_identity import is_dispatch_source
 
     start, target = ctx["base_period"], ctx["target_period"]
     design = comparison_design(ctx, report)
@@ -229,7 +231,7 @@ async def reread(report, ctx, *, controls=False):
     async with base.SessionLocal() as db:
         metric = await get_metric(db, ctx["metric_key"])
         source = await db.get(DataSource, metric.source_id)
-        if (not source or not source.enabled or source.id != ctx["source_id"]
+        if (not is_dispatch_source(source, ctx, current_principal()) or metric.status != "enabled"
                 or metric.version != ctx["metric_version"]):
             raise ValueError("stale_input")
         sql, _ = compile_metric_sql(metric, source=source, entities=await list_entities(db),

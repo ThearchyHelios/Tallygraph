@@ -57,3 +57,17 @@ async def watch_actor_allowed(session, context, sources) -> bool:
         if not all(source.id in allowed for source in sources):
             return False
     return all(rls_cache_tag(source, actor) == context["source_policies"][source.id]["rls"] for source in sources)
+
+
+def is_dispatch_source(source, context, principal) -> bool:
+    """Validate the exact ORM object leaving the app transaction for an authorized read."""
+    from app.data.engine import masked_columns
+    from app.data.rls import rls_cache_tag
+
+    if not source or not source.enabled or source.id != context["source_id"]:
+        return False
+    saved = context["source_policies"].get(source.id) or {}
+    return (source_revision(source) == saved.get("connection_revision")
+            and source.current_snapshot_id == saved.get("snapshot_revision")
+            and sorted(masked_columns(source.options)) == saved.get("masked")
+            and rls_cache_tag(source, principal) == saved.get("rls"))
