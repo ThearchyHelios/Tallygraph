@@ -898,6 +898,11 @@ def apply_business_rules_to_candidate(
         return []
     payload = copy.deepcopy(dict(cand.payload or {}))
     tech = dict(payload.get("technical") or {})
+    if payload.get("uncompiled_decision"):
+        payload["unmapped_rules"] = ["DECISION_BINDING_REQUIRED"]
+        payload["binding_issues"] = [blocking_issue("DECISION_BINDING_REQUIRED", "metric", "operator")]
+        cand.payload = payload
+        return payload["unmapped_rules"]
     blueprint = tech.get("semantic_blueprint")
     active_rules = {
         k: payload[k]
