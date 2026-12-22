@@ -109,6 +109,7 @@ const INC_STATE_MAP: Record<string, { label: string; color: string }> = {
   confirmed: { label: '已确认', color: 'var(--accent)' },
   rejected: { label: '已驳回', color: 'var(--text-dim)' },
   recovered: { label: '指标已恢复', color: 'var(--ok)' },
+  retracted: { label: '数据更正已撤销', color: 'var(--dim)' },
   reopened: { label: '已重开', color: 'var(--err)' },
   closed: { label: '已关闭', color: 'var(--text-faint)' },
 }

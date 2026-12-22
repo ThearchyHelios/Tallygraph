@@ -27,6 +27,7 @@ OBSERVATION_GATE_STATUSES = (
     "missing_data",
     "delayed_data",
     "permission_revoked",
+    "source_unavailable",
 )
 OBSERVATION_DIAGNOSIS_STATUSES = (
     "not_needed",
@@ -49,6 +50,7 @@ INCIDENT_STATES = (
     "recovered",
     "reopened",
     "closed",
+    "retracted",
 )
 INCIDENT_RESOLUTION_STATES = ("unverified", "confirmed", "rejected", "inconclusive")
 INCIDENT_ACTIONS = (
@@ -64,6 +66,7 @@ INCIDENT_ACTIONS = (
     "reopen",
     "close",
     "superseded",
+    "retracted",
     "note",
     "notify_suppressed",
     "notify_sent",
@@ -183,7 +186,7 @@ class MetricObservation(Base, TimestampMixin):
     period_start: Mapped[str] = mapped_column(String(32))
     period_end: Mapped[str] = mapped_column(String(32))
     base_period: Mapped[str | None] = mapped_column(String(32), default=None)
-    #: 按两期输入数据版本、范围与口径计算的稳定指纹（不含随机请求号）
+    #: 首次写入为输入指纹，后续修订包含前驱 ID。稳定内容指纹见 rule_eval.content_digest。
     input_digest: Mapped[str] = mapped_column(String(64))
     data_version_ref: Mapped[str] = mapped_column(String(128), default="")
     run_id: Mapped[str | None] = mapped_column(String(32), default=None)
@@ -243,7 +246,7 @@ class MetricIncident(Base, TimestampMixin):
     scope_hash: Mapped[str] = mapped_column(String(64))
     scope_label: Mapped[str] = mapped_column(String(255), default="")
     direction: Mapped[str] = mapped_column(String(24), default="down")
-    #: detected | ongoing | escalated | pending_review | confirmed | rejected | recovered | reopened | closed
+    #: detected | ongoing | escalated | pending_review | confirmed | rejected | recovered | reopened | closed | retracted
     state: Mapped[str] = mapped_column(String(24), default="detected")
     #: unverified | confirmed | rejected | inconclusive（独立于 metric_recovered 管理）
     resolution_state: Mapped[str] = mapped_column(String(24), default="unverified")

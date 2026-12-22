@@ -96,9 +96,23 @@ async def runtime_snapshot(session: AsyncSession, days: int) -> dict[str, Any]:
     now = utcnow()
     since = now - timedelta(days=days)
 
-    async def groups(column: Any, allowed: tuple[str, ...]) -> dict[str, int]:
+    # Legacy imports can have observations before a version pointer is known.
+    # Fall back to the newest observed version, never mix all historic versions.
+    last_observed = (
+        select(func.max(MetricObservation.version))
+        .where(MetricObservation.watch_id == MetricWatch.id, MetricObservation.is_replay.is_(False))
+        .correlate(MetricWatch).scalar_subquery()
+    )
+    version = func.coalesce(MetricWatch.active_version, func.nullif(MetricWatch.latest_version, 0), last_observed)
+
+    async def groups(column: Any, allowed: tuple[str, ...], *, incidents: bool = False) -> dict[str, int]:
         counts: Counter[str] = Counter()
-        for status, count in await session.execute(select(column, func.count()).group_by(column)):
+        query = select(column, func.count()).group_by(column)
+        if incidents:
+            query = query.join(MetricWatch, MetricWatch.id == MetricIncident.watch_id).where(
+                MetricIncident.watch_version == version,
+            )
+        for status, count in await session.execute(query):
             counts[_known(status, allowed)] += count
         return dict(counts)
 
@@ -114,7 +128,9 @@ async def runtime_snapshot(session: AsyncSession, days: int) -> dict[str, Any]:
     obs = MetricObservation
     rows = (await session.execute(
         select(obs.gate_status, obs.diagnosis_status, obs.trigger_kind, obs.attempts, obs.last_error)
-        .where(obs.observed_at.between(since, now), obs.is_replay.is_(False), obs.is_superseded.is_(False))
+        .join(MetricWatch, MetricWatch.id == obs.watch_id)
+        .where(obs.observed_at.between(since, now), obs.is_replay.is_(False), obs.is_superseded.is_(False),
+               obs.version == version)
         .order_by(obs.observed_at.desc(), obs.id.desc()).limit(_OBS_LIMIT + 1)
     )).all()
     sample = rows[:_OBS_LIMIT]
@@ -142,7 +158,7 @@ async def runtime_snapshot(session: AsyncSession, days: int) -> dict[str, Any]:
             "watches": watch_states,
             "overdue_by_5m": overdue,
             "watch_errors": dict(watch_errors),
-            "incidents": await groups(MetricIncident.state, INCIDENT_STATES),
+            "incidents": await groups(MetricIncident.state, INCIDENT_STATES, incidents=True),
             "candidate_checks": await groups(ModelingCandidate.verification_status, (
                 "verified", "verified_restricted", "failed", "unverified", "blocked", "pending",
             )),
@@ -154,7 +170,7 @@ async def runtime_snapshot(session: AsyncSession, days: int) -> dict[str, Any]:
             "truncated": len(rows) > _OBS_LIMIT,
             "gate": dict(Counter(_known(r.gate_status, OBSERVATION_GATE_STATUSES) for r in sample)),
             "diagnosis": dict(Counter(_known(r.diagnosis_status, OBSERVATION_DIAGNOSIS_STATUSES) for r in sample)),
-            "trigger": dict(Counter(_known(r.trigger_kind, ("scheduled", "manual", "event")) for r in sample)),
+            "trigger": dict(Counter(_known(r.trigger_kind, ("scheduled", "manual", "event", "data_event", "gap_backfill", "cascade_reeval")) for r in sample)),
             "retried": sum(r.attempts > 1 for r in sample),
             "errors": dict(Counter(_category(r.last_error) for r in sample if r.last_error)),
         },

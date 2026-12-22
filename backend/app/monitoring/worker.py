@@ -37,7 +37,6 @@ from app.db.models_monitoring import (
     MetricWatchVersion,
 )
 from app.db.models_triggers import TriggerEvent
-from app.db.portable import insert_ignore
 from app.monitoring.diagnose import (
     DiagnosisRequest,
     authorize_diagnosis_access,
@@ -46,7 +45,7 @@ from app.monitoring.diagnose import (
 )
 from app.monitoring.episodes import (
     attach_diagnosis_to_incident,
-    find_open_incident,
+    incident_for_observation,
     record_breach_on_incident,
     record_recovery_on_incident,
     record_superseded_on_incident,
@@ -54,7 +53,6 @@ from app.monitoring.episodes import (
 from app.monitoring.evaluator import (
     evaluate_watch_period,
     extract_full_calendar_policy,
-    extract_skip_calendar_config,
     is_explicitly_skipped_period,
     iter_intermediate_periods,
     opt_float,
@@ -62,6 +60,7 @@ from app.monitoring.evaluator import (
     version_continuity_signature,
 )
 from app.monitoring.notifications import evaluate_and_dispatch_notification
+from app.monitoring.observation_history import lock_watch, publish_observation
 from app.monitoring.policy import SeriesPoint
 from app.monitoring.quality import _canonical_sha256, snapshot_metric_definition
 from app.monitoring.replay import fetch_metric_series
@@ -182,9 +181,6 @@ async def _record_blocked_gate_observation(
     eff_scope = dict(scope_payload) if scope_payload is not None else dict(ver.scope or {})
     eff_shash = scope_hash or ver.scope_hash
     clean_err = str(error_msg or gate_status)[:600]
-    watch.last_error = clean_err
-    watch.last_checked_at = now
-    watch.updated_at = now
     digest = _compute_input_digest(
         watch_id=watch.id,
         version=ver.version,
@@ -198,68 +194,52 @@ async def _record_blocked_gate_observation(
         trust_level="blocked_insufficient_data",
         gate_status=gate_status,
     )
-    obs_id = new_id()
-    await session.execute(
-        insert_ignore(session, MetricObservation.__table__)
-        .values(
-            id=obs_id,
-            watch_id=watch.id,
-            version=ver.version,
-            scope_hash=eff_shash,
-            scope_payload=eff_scope,
-            period_start=eff_period,
-            period_end=eff_period,
-            input_digest=digest,
-            data_version_ref=f"def:{ver.definition_hash[:12]}",
-            trigger_kind=trigger_kind,
-            trigger_ref=trigger_ref,
-            unit=unit,
-            quality_status="blocked",
-            trust_level="blocked_insufficient_data",
-            gate_status=gate_status,
-            breached=False,
-            consecutive_breach_count=0,
-            consecutive_recover_count=0,
-            diagnosis_status="skipped_quality",
-            attempts=0,
-            max_attempts=3,
-            is_superseded=False,
-            is_replay=False,
-            rule_eval={
-                "gate_status": gate_status,
-                "triggered": False,
-                "recovered": False,
-                "reasons": [clean_err],
-            },
-            quality_summary={"error": clean_err, "gate_status": gate_status},
-            last_error=clean_err,
-            observed_at=now,
-            created_at=now,
-            updated_at=now,
-        )
-        .on_conflict_do_nothing(
-            index_elements=["watch_id", "version", "scope_hash", "period_end", "input_digest"]
-        )
+    await lock_watch(session, watch)
+    revision = await publish_observation(
+        session, watch, now=now, error=clean_err,
+        id=new_id(),
+        version=ver.version,
+        scope_hash=eff_shash,
+        scope_payload=eff_scope,
+        period_start=eff_period,
+        period_end=eff_period,
+        input_digest=digest,
+        data_version_ref=f"def:{ver.definition_hash[:12]}",
+        trigger_kind=trigger_kind,
+        trigger_ref=trigger_ref,
+        unit=unit,
+        quality_status="blocked",
+        trust_level="blocked_insufficient_data",
+        gate_status=gate_status,
+        breached=False,
+        consecutive_breach_count=0,
+        consecutive_recover_count=0,
+        diagnosis_status="skipped_quality",
+        attempts=0,
+        max_attempts=3,
+        is_superseded=False,
+        is_replay=False,
+        rule_eval={
+            "gate_status": gate_status,
+            "triggered": False,
+            "recovered": False,
+            "reasons": [clean_err],
+        },
+        quality_summary={"error": clean_err, "gate_status": gate_status},
+        last_error=clean_err,
+        observed_at=now,
+        created_at=now,
+        updated_at=now,
     )
     await session.commit()
-    obs_row = (
-        await session.execute(
-            select(MetricObservation).where(
-                MetricObservation.watch_id == watch.id,
-                MetricObservation.version == ver.version,
-                MetricObservation.scope_hash == eff_shash,
-                MetricObservation.period_end == eff_period,
-                MetricObservation.input_digest == digest,
-            )
-        )
-    ).scalar_one_or_none()
     return {
         "ok": False,
         "status": gate_status,
         "watch_id": watch.id,
         "version": ver.version,
         "period": eff_period,
-        "observation": serialize_observation(obs_row) if obs_row else None,
+        "observation": serialize_observation(revision.row),
+        "deduplicated": revision.reused,
         "error": clean_err,
         "notifications_sent": 0,
     }
@@ -277,6 +257,7 @@ async def execute_watch_check(
     run_diagnosis_inline: bool = True,
     backfill_missing_periods: bool = False,
     _cascade_depth: int = 0,
+    _expected_version: int | None = None,
     _subject_override: SubjectSpec | None = None,
     _prefetched_series: list[SeriesPoint] | None = None,
     planner_fn: Callable[[dict[str, Any]], Awaitable[Mapping[str, Any]] | Mapping[str, Any]] | None = None,
@@ -290,6 +271,8 @@ async def execute_watch_check(
         raise ValueError(f"找不到监控任务「{watch_id}」")
 
     ver_num = watch.active_version or watch.latest_version
+    if _expected_version is not None and (ver_num != _expected_version or watch.state not in ("shadow", "active")):
+        raise ValueError("任务已停用或生效版本已切换")
     if not ver_num:
         raise ValueError("监控任务尚未保存不可变配置版本，无法执行检查")
 
@@ -452,26 +435,30 @@ async def execute_watch_check(
                 trigger_ref=trigger_ref,
             )
 
-        # Supersede any prior watch-level outage/permission placeholder for this period now that data is reachable
-        await session.execute(
-            update(MetricObservation)
-            .where(
-                MetricObservation.watch_id == watch.id,
-                MetricObservation.version == ver.version,
-                MetricObservation.scope_hash == ver.scope_hash,
-                MetricObservation.period_end == eff_period,
-                MetricObservation.is_superseded.is_(False),
-                MetricObservation.gate_status.in_(("source_unavailable", "permission_revoked")),
+        # For an overall calculation the placeholder must remain until the
+        # overall result is actually published (and linked to its predecessor).
+        # Per-object only watches have no such aggregate slot on success.
+        if not any(subject.is_overall for subject in subj_info["subjects"]):
+            await lock_watch(session, watch)
+            await session.execute(
+                update(MetricObservation)
+                .where(
+                    MetricObservation.watch_id == watch.id,
+                    MetricObservation.version == ver.version,
+                    MetricObservation.scope_hash == ver.scope_hash,
+                    MetricObservation.period_end == eff_period,
+                    MetricObservation.is_superseded.is_(False),
+                    MetricObservation.gate_status.in_(("source_unavailable", "permission_revoked")),
+                )
+                .values(
+                    is_superseded=True,
+                    superseded_reason="数据源连接或权限恢复后已完成逐对象重查",
+                    updated_at=now,
+                )
+                .execution_options(synchronize_session=False)
             )
-            .values(
-                is_superseded=True,
-                superseded_reason="数据源连接或权限恢复后已完成逐对象重查",
-                updated_at=now,
-            )
-            .execution_options(synchronize_session=False)
-        )
-        watch.last_error = None
-        await session.commit()
+            watch.last_error = None
+            await session.commit()
 
         subject_results: list[dict[str, Any]] = []
         triggered_subjects: list[dict[str, Any]] = []
@@ -490,6 +477,7 @@ async def execute_watch_check(
                 run_diagnosis_inline=run_diagnosis_inline,
                 backfill_missing_periods=backfill_missing_periods,
                 _cascade_depth=_cascade_depth,
+                _expected_version=_expected_version,
                 _subject_override=subj,
                 _prefetched_series=s_series,
                 planner_fn=planner_fn,
@@ -503,7 +491,7 @@ async def execute_watch_check(
                 "scope_label": subj.scope_label,
                 "is_overall": subj.is_overall,
                 "is_new_object": subj.is_new_object,
-                "gate_status": s_out.get("status"),
+                "gate_status": (s_out.get("observation") or {}).get("gate_status", s_out.get("status")),
                 "deduplicated": bool(s_out.get("deduplicated")),
                 "observation": s_out.get("observation"),
                 "incident_id": s_out.get("incident_id"),
@@ -519,7 +507,8 @@ async def execute_watch_check(
 
         return {
             "ok": True,
-            "deduplicated": all(sr["deduplicated"] for sr in subject_results) if subject_results else False,
+            "deduplicated": all(sr["deduplicated"] for sr in subject_results)
+            and (overall_result is None or bool(overall_result["deduplicated"])),
             "monitoring_mode": target_cfg["mode"],
             "status": "breached" if triggered_subjects else (overall_result["gate_status"] if overall_result else "normal"),
             "watch_id": watch.id,
@@ -575,20 +564,24 @@ async def execute_watch_check(
     target_val = target_pt.value if target_pt is not None else None
 
     # 4. Read prior streak state from latest earlier non-superseded observation strictly for `active_scope_hash`!
-    prev_obs = (
-        await session.execute(
-            select(MetricObservation)
-            .where(
-                MetricObservation.watch_id == watch.id,
-                MetricObservation.scope_hash == active_scope_hash,
-                MetricObservation.is_replay.is_(False),
-                MetricObservation.is_superseded.is_(False),
-                MetricObservation.period_end < eff_period,
-            )
-            .order_by(desc(MetricObservation.period_end), desc(MetricObservation.observed_at))
-            .limit(1)
+    previous_stmt = (
+        select(MetricObservation)
+        .where(
+            MetricObservation.watch_id == watch.id,
+            MetricObservation.scope_hash == active_scope_hash,
+            MetricObservation.is_replay.is_(False),
+            MetricObservation.is_superseded.is_(False),
+            MetricObservation.period_end < eff_period,
         )
-    ).scalar_one_or_none()
+        .order_by(
+            MetricObservation.period_end.desc(),
+            (MetricObservation.version == ver.version).desc(),
+            MetricObservation.observed_at.desc(),
+            MetricObservation.id.desc(),
+        )
+        .limit(1)
+    )
+    prev_obs = await session.scalar(previous_stmt)
 
     # Optional bounded gap backfill when requested (rebuilds accurate streak after scheduler outage/pause)
     should_backfill = (backfill_missing_periods or bool(r_cfg.get("auto_backfill_gaps", False))) and _cascade_depth == 0
@@ -622,23 +615,11 @@ async def execute_watch_check(
                     run_diagnosis_inline=False,
                     backfill_missing_periods=False,
                     _cascade_depth=_cascade_depth + 1,
+                    _expected_version=_expected_version,
                     _subject_override=_subject_override,
                     _prefetched_series=([p for p in series if p.period <= mp] if _prefetched_series is not None else None),
                 )
-            prev_obs = (
-                await session.execute(
-                    select(MetricObservation)
-                    .where(
-                        MetricObservation.watch_id == watch.id,
-                        MetricObservation.scope_hash == active_scope_hash,
-                        MetricObservation.is_replay.is_(False),
-                        MetricObservation.is_superseded.is_(False),
-                        MetricObservation.period_end < eff_period,
-                    )
-                    .order_by(desc(MetricObservation.period_end), desc(MetricObservation.observed_at))
-                    .limit(1)
-                )
-            ).scalar_one_or_none()
+            prev_obs = await session.scalar(previous_stmt)
 
     same_rule_sig = True
     if prev_obs is not None and prev_obs.version != ver.version:
@@ -657,13 +638,21 @@ async def execute_watch_check(
 
     prev_breach = int(prev_obs.consecutive_breach_count or 0) if prev_obs else 0
     prev_recover = int(prev_obs.consecutive_recover_count or 0) if prev_obs else 0
-    direction = str(r_cfg.get("direction") or "down").strip().lower()
-    open_inc = await find_open_incident(
-        session,
-        watch_id=watch.id,
-        scope_hash=active_scope_hash,
-        direction=direction,
-    )
+    # A correction must see the episode state *before* the corrected
+    # period, not an incident opened by that period or one in the future.
+    episode_active = False
+    if prev_obs is not None and same_rule_sig:
+        active = (prev_obs.rule_eval or {}).get("episode_active")
+        if active is None:  # pre-upgrade history and transient read failures
+            last_transition = await session.scalar(
+                previous_stmt.where(
+                    MetricObservation.version == prev_obs.version,
+                    MetricObservation.gate_status.in_(("breached", "recovered")),
+                )
+            )
+            episode_active = bool(last_transition and last_transition.breached)
+        else:
+            episode_active = bool(active)
 
     # 5-7. Unified shared evaluation & Data Quality Gate (100% identical to historical replay!)
     p_eval = await evaluate_watch_period(
@@ -679,7 +668,7 @@ async def execute_watch_check(
         prev_gate_status=prev_obs.gate_status if prev_obs else None,
         prev_breach=prev_breach,
         prev_recover=prev_recover,
-        has_active_incident=(open_inc is not None),
+        has_active_incident=episode_active,
         same_rule_signature=same_rule_sig,
         run_reconciliation=True,
         as_of_dt=now,
@@ -714,46 +703,14 @@ async def execute_watch_check(
         consecutive_recover_count=eval_res.consecutive_recover_count,
     )
 
-    # Check exact duplicate observation (identical input_digest -> idempotent no-op!)
-    exact_dup = (
-        await session.execute(
-            select(MetricObservation).where(
-                MetricObservation.watch_id == watch.id,
-                MetricObservation.version == ver.version,
-                MetricObservation.scope_hash == active_scope_hash,
-                MetricObservation.period_end == eff_period,
-                MetricObservation.input_digest == input_digest,
-            )
-        )
-    ).scalar_one_or_none()
-    if exact_dup is not None:
-        return {
-            "ok": True,
-            "deduplicated": True,
-            "status": "duplicate_observation_reused",
-            "watch_id": watch.id,
-            "observation": serialize_observation(exact_dup),
-            "incident_id": open_inc.id if open_inc else None,
-            "diagnosis_run_id": exact_dup.diagnosis_run_id,
-            "notifications_sent": 0,
-        }
-
-    # Check if an earlier non-superseded observation exists for the SAME period & scope_hash with a DIFFERENT input_digest
-    prior_same_period = (
-        await session.execute(
-            select(MetricObservation)
-            .where(
-                MetricObservation.watch_id == watch.id,
-                MetricObservation.version == ver.version,
-                MetricObservation.scope_hash == active_scope_hash,
-                MetricObservation.period_end == eff_period,
-                MetricObservation.is_replay.is_(False),
-                MetricObservation.is_superseded.is_(False),
-            )
-            .order_by(desc(MetricObservation.observed_at))
-            .limit(1)
-        )
-    ).scalar_one_or_none()
+    # Source reads are complete. Serialize only the small publication
+    # transaction and reject an obsolete predecessor rather than merging
+    # streaks computed against different revisions.
+    await lock_watch(session, watch)
+    current_prev = await session.scalar(previous_stmt)
+    if (current_prev.id if current_prev else None) != (prev_obs.id if prev_obs else None):
+        await session.rollback()
+        raise ValueError("前序观察已修订，请重新检查当前统计期")
 
     needs_diag = bool(eval_res.triggered and eval_res.actual_base_period is not None and not quality_blocked)
     diag_status = (
@@ -766,10 +723,9 @@ async def execute_watch_check(
         )
     )
 
-    obs_id = new_id()
-    obs_values = dict(
-        id=obs_id,
-        watch_id=watch.id,
+    revision = await publish_observation(
+        session, watch, now=now,
+        id=new_id(),
         version=ver.version,
         scope_hash=active_scope_hash,
         scope_payload=dict(active_scope),
@@ -797,73 +753,50 @@ async def execute_watch_check(
         diagnosis_status=diag_status,
         attempts=0,
         max_attempts=3,
-        supersedes_id=prior_same_period.id if prior_same_period else None,
         is_superseded=False,
         superseded_reason=None,
         is_replay=False,
-        rule_eval=eval_res.to_dict(),
+        rule_eval=dict(
+            eval_res.to_dict(),
+            episode_active=bool(eval_res.triggered or (episode_active and not eval_res.recovered)),
+        ),
         quality_summary=rec_report.to_dict() if rec_report is not None else {},
         last_error=quality_block_reason or None,
         observed_at=now,
         created_at=now,
         updated_at=now,
     )
-    ins_res = await session.execute(
-        insert_ignore(session, MetricObservation.__table__)
-        .values(**obs_values)
-        .on_conflict_do_nothing(
-            index_elements=["watch_id", "version", "scope_hash", "period_end", "input_digest"]
-        )
-    )
-    if ins_res.rowcount != 1:
-        existing_race = (
-            await session.execute(
-                select(MetricObservation).where(
-                    MetricObservation.watch_id == watch.id,
-                    MetricObservation.version == ver.version,
-                    MetricObservation.scope_hash == active_scope_hash,
-                    MetricObservation.period_end == eff_period,
-                    MetricObservation.input_digest == input_digest,
-                )
-            )
-        ).scalar_one()
+    obs = revision.row
+    prior_same_period = revision.previous
+    if target_val is not None and (watch.watermark_period is None or eff_period >= watch.watermark_period):
+        watch.watermark_period = eff_period
+    if revision.reused:
+        existing_incident = await incident_for_observation(session, obs)
+        await session.commit()
         return {
             "ok": True,
             "deduplicated": True,
             "status": "duplicate_observation_reused",
             "watch_id": watch.id,
-            "observation": serialize_observation(existing_race),
-            "incident_id": open_inc.id if open_inc else None,
-            "diagnosis_run_id": existing_race.diagnosis_run_id,
+            "observation": serialize_observation(obs),
+            "incident_id": existing_incident.id if existing_incident else None,
+            "diagnosis_run_id": obs.diagnosis_run_id,
             "notifications_sent": 0,
         }
 
-    obs = await session.get(MetricObservation, obs_id)
-    assert obs is not None
-
-    if prior_same_period is not None:
-        prior_same_period.is_superseded = True
-        prior_same_period.superseded_reason = f"数据修订或晚到补数产生新观察 {obs.id[:8]}（新指纹 {input_digest[:10]}）"
-        prior_same_period.updated_at = now
-        await record_superseded_on_incident(
+    incident: MetricIncident | None = None
+    notify_decision = None
+    if revision.previous_result is not None:
+        incident = await record_superseded_on_incident(
             session,
             watch_id=watch.id,
-            old_obs=prior_same_period,
+            old_obs=revision.previous_result,
             new_obs=obs,
-            reason=prior_same_period.superseded_reason,
+            reason=f"统计期 {eff_period} 取数修订，按新观察重新核算有效异常期数",
             actor=actor_label,
         )
 
-    # Update watch online watermark & last_checked_at
-    if target_val is not None and (watch.watermark_period is None or eff_period >= watch.watermark_period):
-        watch.watermark_period = eff_period
-    watch.last_checked_at = now
-    watch.last_error = None
-
-    incident: MetricIncident | None = None
-    notify_decision = None
-
-    if eval_res.triggered:
+    if eval_res.triggered and incident is None:
         incident, _ = await record_breach_on_incident(
             session,
             watch=watch,
@@ -873,7 +806,7 @@ async def execute_watch_check(
             scope_label=active_scope_label,
             actor=actor_label,
         )
-    elif eval_res.recovered:
+    elif eval_res.recovered and incident is None:
         incident = await record_recovery_on_incident(
             session,
             watch=watch,
@@ -896,52 +829,65 @@ async def execute_watch_check(
 
     await session.commit()
 
-    # 8b. Cascade re-evaluation to affected downstream observations strictly within `active_scope_hash`!
+    # A corrected value can be a later baseline even when the immediately
+    # following period is unchanged. Keep walking the streak while it changes;
+    # beyond convergence only revisit dates that could read the corrected data.
     downstream_reevaluated: list[str] = []
     if _cascade_depth == 0:
-        later_periods = list(
-            (
-                await session.execute(
-                    select(MetricObservation.period_end)
-                    .where(
-                        MetricObservation.watch_id == watch.id,
-                        MetricObservation.version == ver.version,
-                        MetricObservation.scope_hash == active_scope_hash,
-                        MetricObservation.is_replay.is_(False),
-                        MetricObservation.is_superseded.is_(False),
-                        MetricObservation.period_end > eff_period,
-                    )
-                    .order_by(MetricObservation.period_end.asc())
-                    .limit(30)
-                )
-            ).scalars().all()
-        )
-        seen_later: list[str] = []
-        for lp in later_periods:
-            if lp not in seen_later:
-                seen_later.append(lp)
-        for lp in seen_later:
-            casc = await execute_watch_check(
-                session,
-                watch_id=watch.id,
-                target_period=lp,
-                trigger_kind="cascade_reeval",
-                trigger_ref=f"cascade_from:{eff_period}",
-                as_of_dt=now,
-                principal=eff_principal,
-                run_diagnosis_inline=False,
-                backfill_missing_periods=False,
-                _cascade_depth=_cascade_depth + 1,
-                _subject_override=_subject_override,
+        later = (
+            select(MetricObservation.period_end)
+            .where(
+                MetricObservation.watch_id == watch.id,
+                MetricObservation.version == ver.version,
+                MetricObservation.scope_hash == active_scope_hash,
+                MetricObservation.is_replay.is_(False),
+                MetricObservation.is_superseded.is_(False),
             )
-            if not casc.get("deduplicated"):
-                downstream_reevaluated.append(lp)
-            else:
+            .distinct()
+            .order_by(MetricObservation.period_end)
+            .limit(32)
+        )
+        baseline_kind = b_cfg.get("kind") or "same_weekday_median"
+        through = t_date + timedelta(days=lookback_days)
+        cursor = eff_period
+        streak_changed = True
+        while True:
+            page = list(await session.scalars(later.where(MetricObservation.period_end > cursor)))
+            if not page:
+                break
+            for period in page:
+                cursor = period
+                if not streak_changed:
+                    day = date.fromisoformat(period[:10])
+                    if day > through:
+                        break
+                    if baseline_kind == "same_weekday_prev_week" and (day - t_date).days != 7:
+                        continue
+                    if baseline_kind == "same_weekday_median" and day.weekday() != t_date.weekday():
+                        continue
+                casc = await execute_watch_check(
+                    session,
+                    watch_id=watch.id,
+                    target_period=period,
+                    trigger_kind="cascade_reeval",
+                    trigger_ref=f"cascade_from:{eff_period}",
+                    as_of_dt=now,
+                    principal=eff_principal,
+                    run_diagnosis_inline=False,
+                    backfill_missing_periods=False,
+                    _cascade_depth=1,
+                    _expected_version=_expected_version,
+                    _subject_override=_subject_override,
+                )
+                streak_changed = not casc.get("deduplicated")
+                if streak_changed:
+                    downstream_reevaluated.append(period)
+            if len(page) < 32 or (not streak_changed and date.fromisoformat(cursor[:10]) > through):
                 break
 
     # 9. Inline or deferred diagnosis execution (normal periods skip completely -> 0 LLM/query cost!)
     diagnosis_report: dict[str, Any] | None = None
-    if needs_diag and run_diagnosis_inline:
+    if needs_diag and run_diagnosis_inline and obs.diagnosis_status == "pending":
         claimed = await claim_specific_observation(session, obs.id, worker_id=f"inline:{actor_label}")
         if claimed:
             diag_out = await process_claimed_observation(
@@ -997,6 +943,7 @@ async def claim_specific_observation(
         update(MetricObservation)
         .where(
             MetricObservation.id == observation_id,
+            MetricObservation.is_replay.is_(False),
             MetricObservation.is_superseded.is_(False),
             or_(
                 MetricObservation.diagnosis_status == "pending",
@@ -1077,11 +1024,32 @@ async def process_claimed_observation(
     sender_fn: Callable[[dict[str, Any], dict[str, Any]], Awaitable[bool] | bool] | None = None,
 ) -> dict[str, Any]:
     """Execute bounded diagnosis for a claimed observation with timeout, retry & pause re-check."""
-    obs = await session.get(MetricObservation, observation_id)
+    obs = await session.get(MetricObservation, observation_id, populate_existing=True)
     if obs is None:
         return {"ok": False, "status": "not_found"}
 
-    watch = await session.get(MetricWatch, obs.watch_id)
+    owned = (
+        MetricObservation.id == observation_id,
+        MetricObservation.attempts == obs.attempts,
+        MetricObservation.claim_owner == obs.claim_owner,
+        MetricObservation.is_superseded.is_(False),
+        MetricObservation.is_replay.is_(False),
+    )
+    started = await session.execute(
+        update(MetricObservation)
+        .where(
+            *owned,
+            MetricObservation.diagnosis_status == "claimed",
+            MetricObservation.lease_until > (now or utcnow()),
+        )
+        .values(diagnosis_status="running")
+        .execution_options(synchronize_session=False)
+    )
+    if started.rowcount != 1:
+        await session.commit()
+        return {"ok": False, "status": "stale_claim"}
+    await session.refresh(obs)
+    watch = await session.get(MetricWatch, obs.watch_id, populate_existing=True)
     ver = (
         await session.execute(
             select(MetricWatchVersion).where(
@@ -1097,15 +1065,28 @@ async def process_claimed_observation(
         return {"ok": False, "status": "failed"}
 
     # Re-check watch paused/archived status BEFORE launching expensive queries
-    if watch.state in ("paused", "archived"):
+    if watch.state in ("paused", "archived") or (watch.active_version or watch.latest_version) != obs.version:
         obs.diagnosis_status = "skipped_quality"
-        obs.last_error = f"监控任务处于 {watch.state} 状态，已中止待执行归因"
+        obs.last_error = "任务暂停、归档或生效版本变化，已中止待执行归因"
         obs.lease_until = None
         await session.commit()
         return {"ok": False, "status": "aborted_watch_paused"}
 
-    obs.diagnosis_status = "running"
     await session.commit()
+
+    async def retain_claim() -> MetricObservation | None:
+        # A different process may have reclaimed the lease or a correction may
+        # have superseded this row while the remote queries were in flight.
+        result = await session.execute(
+            update(MetricObservation)
+            .where(*owned, MetricObservation.diagnosis_status == "running")
+            .values(lease_until=None)
+            .execution_options(synchronize_session=False)
+        )
+        if result.rowcount != 1:
+            await session.commit()
+            return None
+        return await session.get(MetricObservation, observation_id, populate_existing=True)
 
     budget_cfg = dict(ver.budget_config or {})
     max_seconds = max(5.0, opt_float(budget_cfg, "max_seconds", 60.0))
@@ -1170,8 +1151,10 @@ async def process_claimed_observation(
         )
     except Exception as exc:  # noqa: BLE001 - retryable with exponential backoff
         err_now = now or utcnow()
-        obs = await session.get(MetricObservation, observation_id)
-        assert obs is not None
+        await session.rollback()
+        obs = await retain_claim()
+        if obs is None:
+            return {"ok": False, "status": "stale_claim"}
         if obs.attempts < obs.max_attempts:
             backoff_s = min(600, 30 * (2 ** max(0, obs.attempts - 1)))
             obs.diagnosis_status = "retryable"
@@ -1186,9 +1169,15 @@ async def process_claimed_observation(
         return {"ok": False, "status": obs.diagnosis_status, "error": obs.last_error}
 
     # Re-fetch after diagnosis to verify watch was not paused mid-flight
+    obs = await retain_claim()
+    if obs is None:
+        return {"ok": False, "status": "stale_claim"}
     await session.refresh(watch)
-    obs = await session.get(MetricObservation, observation_id)
-    assert obs is not None
+    if watch.state in ("paused", "archived") or (watch.active_version or watch.latest_version) != obs.version:
+        obs.diagnosis_status = "skipped_quality"
+        obs.last_error = "诊断期间监控状态或生效版本已变化，未发布结果"
+        await session.commit()
+        return {"ok": False, "status": "stale_watch"}
     obs.diagnosis_run_id = str(diagnosis_report.get("diagnosis_run_id") or "")
     obs.run_id = obs.diagnosis_run_id
     obs.diagnosis_status = (
@@ -1200,15 +1189,9 @@ async def process_claimed_observation(
     obs.last_error = None
     obs.updated_at = utcnow()
 
-    direction = str((obs.rule_eval or {}).get("direction") or (ver.rule_config or {}).get("direction") or "down")
-    inc = await find_open_incident(
-        session,
-        watch_id=watch.id,
-        scope_hash=obs.scope_hash,
-        direction=direction,
-    )
+    inc = await incident_for_observation(session, obs)
     notify_dec = None
-    if inc is not None:
+    if inc is not None and inc.latest_observation_id == obs.id and inc.state not in ("closed", "rejected"):
         await attach_diagnosis_to_incident(
             session,
             incident=inc,
@@ -1318,6 +1301,7 @@ async def monitoring_scheduler_tick(now: datetime | None = None) -> list[str]:
                     execute_watch_check(
                         session,
                         watch_id=wid,
+                        _expected_version=active_ver,
                         trigger_kind="scheduled",
                         trigger_ref=f"cron:{claimed_at.isoformat()}",
                         as_of_dt=ref_now,

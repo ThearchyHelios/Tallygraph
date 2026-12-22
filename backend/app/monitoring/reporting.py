@@ -9,7 +9,7 @@ from collections import Counter
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import desc, select
+from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.base import utcnow
@@ -22,11 +22,58 @@ from app.db.models_monitoring import (
 from app.monitoring.episodes import OPEN_INCIDENT_STATES, serialize_incident
 
 _SEV_RANK = {"critical": 4, "high": 3, "warning": 2, "info": 1}
+_QUALITY_ISSUES = ("data_quality_blocked", "missing_data", "delayed_data", "source_unavailable", "permission_revoked")
 _HUMAN_REVIEW_ACTIONS = ("ack", "confirm", "reject", "resolve", "reopen", "close")
 
 
 def _r2(v: float | None) -> float | None:
     return round(float(v), 2) if v is not None else None
+
+
+def _current_observations(watch_ids: list[str], periods: int):
+    # Bound each series separately. A high-volume watch or per-object series
+    # must not push the latest results of other watches out of the briefing.
+    obs = MetricObservation
+    rank = func.row_number().over(
+        partition_by=(obs.watch_id, obs.scope_hash),
+        order_by=(obs.period_end.desc(), obs.observed_at.desc(), obs.id.desc()),
+    )
+    current = (
+        select(obs.id, rank.label("position"))
+        .join(MetricWatch, MetricWatch.id == obs.watch_id)
+        .where(
+            obs.watch_id.in_(watch_ids),
+            obs.version == func.coalesce(MetricWatch.active_version, MetricWatch.latest_version),
+            obs.is_replay.is_(False),
+            obs.is_superseded.is_(False),
+        )
+        .subquery()
+    )
+    return (
+        select(obs)
+        .join(current, current.c.id == obs.id)
+        .where(current.c.position <= periods)
+        .order_by(obs.period_end.desc(), obs.observed_at.desc(), obs.id.desc())
+    )
+
+
+def _current_incidents(watch_ids: list[str]):
+    return (
+        select(MetricIncident)
+        .join(MetricWatch, MetricWatch.id == MetricIncident.watch_id)
+        .where(
+            MetricIncident.watch_id.in_(watch_ids),
+            MetricIncident.watch_version == func.coalesce(MetricWatch.active_version, MetricWatch.latest_version),
+            MetricIncident.state != "retracted",
+        )
+        .order_by(desc(MetricIncident.last_seen_at))
+    )
+
+
+def _priority(obs: MetricObservation) -> tuple[str, int]:
+    # A normal sibling must never hide another subject's breach on the same date.
+    priority = {"breached": 4, "warning": 3, "recovered": 1, "normal": 1}
+    return obs.period_end, priority.get(obs.gate_status, 2)
 
 
 async def build_monitoring_briefing(
@@ -66,33 +113,20 @@ async def build_monitoring_briefing(
         }
 
     # Fetch recent non-replay, non-superseded observations for all visible watches
-    obs_rows = list(
-        (
-            await session.execute(
-                select(MetricObservation)
-                .where(
-                    MetricObservation.watch_id.in_(watch_ids),
-                    MetricObservation.is_replay.is_(False),
-                    MetricObservation.is_superseded.is_(False),
-                )
-                .order_by(desc(MetricObservation.period_end), desc(MetricObservation.observed_at))
-                .limit(600)
-            )
-        ).scalars().all()
-    )
+    obs_rows = list(await session.scalars(_current_observations(watch_ids, 30)))
 
     latest_by_watch: dict[str, MetricObservation] = {}
-    series_by_watch: dict[str, list[MetricObservation]] = {}
+    series: dict[tuple[str, str], list[MetricObservation]] = {}
     data_updated_at: datetime | None = None
     quality_alerts: list[dict[str, Any]] = []
 
     for o in obs_rows:
         if data_updated_at is None or (o.observed_at and o.observed_at > data_updated_at):
             data_updated_at = o.observed_at
-        if o.watch_id not in latest_by_watch:
+        if o.watch_id not in latest_by_watch or _priority(o) > _priority(latest_by_watch[o.watch_id]):
             latest_by_watch[o.watch_id] = o
-        series_by_watch.setdefault(o.watch_id, []).append(o)
-        if o.gate_status in ("data_quality_blocked", "missing_data", "delayed_data") and len(quality_alerts) < 12:
+        series.setdefault((o.watch_id, o.scope_hash), []).append(o)
+        if o.gate_status in _QUALITY_ISSUES and len(quality_alerts) < 12:
             w = watch_by_id.get(o.watch_id)
             quality_alerts.append({
                 "observation_id": o.id,
@@ -107,22 +141,13 @@ async def build_monitoring_briefing(
             })
 
     # Fetch incidents for visible watches
-    inc_rows = list(
-        (
-            await session.execute(
-                select(MetricIncident)
-                .where(MetricIncident.watch_id.in_(watch_ids))
-                .order_by(desc(MetricIncident.last_seen_at))
-                .limit(200)
-            )
-        ).scalars().all()
-    )
+    inc_rows = list(await session.scalars(_current_incidents(watch_ids)))
 
     normal_cnt = 0
     anomaly_cnt = 0
     quality_cnt = 0
     for wid, obs in latest_by_watch.items():
-        if obs.gate_status in ("data_quality_blocked", "missing_data", "delayed_data"):
+        if obs.gate_status in _QUALITY_ISSUES:
             quality_cnt += 1
         elif obs.gate_status in ("breached", "warning"):
             anomaly_cnt += 1
@@ -154,7 +179,8 @@ async def build_monitoring_briefing(
         d = serialize_incident(inc)
         d["watch_name"] = w.name if w else inc.watch_id
         d["watch_state"] = w.state if w else ""
-        lat_obs = latest_by_watch.get(inc.watch_id)
+        scope_rows = series.get((inc.watch_id, inc.scope_hash))
+        lat_obs = scope_rows[0] if scope_rows else None
         d["latest_metric_value"] = lat_obs.metric_value if lat_obs else None
         d["latest_expected_value"] = lat_obs.expected_value if lat_obs else None
         d["unit"] = lat_obs.unit if lat_obs else ""
@@ -164,15 +190,16 @@ async def build_monitoring_briefing(
     # Key trends (up to 4 watches, oldest -> newest)
     key_trends: list[dict[str, Any]] = []
     for w in watches[:4]:
-        pts_raw = list(reversed(series_by_watch.get(w.id, [])[:30]))
-        if not pts_raw:
+        latest_o = latest_by_watch.get(w.id)
+        if latest_o is None:
             continue
-        latest_o = pts_raw[-1]
+        pts_raw = list(reversed(series[(w.id, latest_o.scope_hash)]))
         key_trends.append({
             "watch_id": w.id,
             "watch_name": w.name,
             "metric_key": w.metric_key,
             "state": w.state,
+            "scope": dict(latest_o.scope_payload or {}),
             "unit": latest_o.unit or "",
             "latest_period": latest_o.period_end,
             "latest_value": _r2(latest_o.metric_value),
@@ -255,6 +282,7 @@ async def list_review_records(
     action: str | None = None,
     metric_key: str | None = None,
     data_issue_only: bool = False,
+    owner_filter: str | None = None,
     limit: int = 100,
 ) -> dict[str, Any]:
     """List structured human review & feedback records across all incidents."""
@@ -266,6 +294,8 @@ async def list_review_records(
         .order_by(desc(MetricIncidentEvent.created_at))
         .limit(max(1, min(limit, 200)))
     )
+    if owner_filter:
+        stmt = stmt.where(MetricWatch.owner == owner_filter)
     if action:
         stmt = stmt.where(MetricIncidentEvent.action == action)
     if metric_key:
@@ -354,8 +384,16 @@ async def build_weekly_report(
         if run_obj.id not in sealed_report_by_run:
             sealed_report_by_run[run_obj.id] = {**loaded_rep, "_created_at": art.created_at}
 
+    # Scheduled diagnoses are never standalone checks, even when the
+    # incident was corrected, archived or belongs to a previous version.
+    scheduled = set(await session.scalars(
+        select(MetricObservation.diagnosis_run_id).where(
+            MetricObservation.diagnosis_run_id.in_(sealed_report_by_run.keys()),
+        )
+    ))
+    single_checks = [(rid, rep) for rid, rep in sealed_report_by_run.items() if rid not in scheduled][:30]
     if not watch_ids:
-        for rid, rep_d in list(sealed_report_by_run.items())[:30]:
+        for rid, rep_d in single_checks:
             fc_s = dict(rep_d.get("fact_card") or {})
             cs_s = dict(rep_d.get("check_sheet") or {})
             clues_s = [
@@ -440,32 +478,18 @@ async def build_weekly_report(
             "markdown": empty_md,
         }
 
-    # Fetch observations & incidents (include all recent non-superseded history so synthetic historical dates are covered!)
-    obs_rows = list(
-        (
-            await session.execute(
-                select(MetricObservation)
-                .where(
-                    MetricObservation.watch_id.in_(watch_ids),
-                    MetricObservation.is_replay.is_(False),
-                    MetricObservation.is_superseded.is_(False),
-                )
-                .order_by(desc(MetricObservation.period_end))
-                .limit(500)
-            )
-        ).scalars().all()
-    )
-    inc_rows = list(
-        (
-            await session.execute(
-                select(MetricIncident)
-                .where(MetricIncident.watch_id.in_(watch_ids))
-                .order_by(desc(MetricIncident.last_seen_at))
-                .limit(200)
-            )
-        ).scalars().all()
-    )
-    review_rows = (await list_review_records(session, metric_key=metric_key, limit=100))["items"]
+    obs_rows = list(await session.scalars(_current_observations(watch_ids, max(30, 2 * eff_days))))
+    # Weekly history retains genuine recoveries and reviews across version
+    # switches. A correction with zero valid breaches is never a recovery.
+    inc_rows = list(await session.scalars(
+        select(MetricIncident)
+        .where(MetricIncident.watch_id.in_(watch_ids), MetricIncident.state != "retracted")
+        .order_by(desc(MetricIncident.last_seen_at))
+        .limit(200)
+    ))
+    review_rows = (await list_review_records(
+        session, metric_key=metric_key, owner_filter=owner_filter, limit=100,
+    ))["items"]
 
     # Determine effective report calendar window from real observations
     all_periods = sorted({o.period_end for o in obs_rows if o.period_end})
@@ -484,10 +508,13 @@ async def build_weekly_report(
     overall_changes: list[dict[str, Any]] = []
     for w in watches:
         w_obs = list(reversed(obs_by_watch.get(w.id, [])))
-        valid_vals = [float(o.metric_value) for o in w_obs if o.metric_value is not None]
         if not w_obs:
             continue
-        latest_o = w_obs[-1]
+        latest_o = max(w_obs, key=_priority)
+        valid_vals = [
+            float(o.metric_value) for o in w_obs
+            if o.scope_hash == latest_o.scope_hash and o.metric_value is not None
+        ]
         recent_slice = valid_vals[-eff_days:]
         prior_slice = valid_vals[-(eff_days * 2) : -eff_days] if len(valid_vals) > eff_days else []
         avg_recent = (sum(recent_slice) / len(recent_slice)) if recent_slice else None
@@ -496,6 +523,7 @@ async def build_weekly_report(
             "watch_id": w.id,
             "watch_name": w.name,
             "metric_key": w.metric_key,
+            "scope": dict(latest_o.scope_payload or {}),
             "unit": latest_o.unit or "",
             "observations_count": len(w_obs),
             "latest_period": latest_o.period_end,
@@ -507,7 +535,7 @@ async def build_weekly_report(
             "avg_delta": _r2(avg_recent - avg_prior) if (avg_recent is not None and avg_prior is not None) else None,
             "breach_count": sum(1 for o in w_obs if o.breached),
             "quality_blocked_count": sum(
-                1 for o in w_obs if o.gate_status in ("data_quality_blocked", "missing_data", "delayed_data")
+                1 for o in w_obs if o.gate_status in _QUALITY_ISSUES
             ),
         })
 
@@ -544,6 +572,7 @@ async def build_weekly_report(
             "incident_id": inc.id,
             "watch_id": inc.watch_id,
             "watch_name": w.name if w else inc.watch_id,
+            "watch_version": inc.watch_version,
             "metric_key": inc.metric_key,
             "scope_label": inc.scope_label,
             "summary_title": inc.summary_title,
@@ -576,12 +605,14 @@ async def build_weekly_report(
         core_anomalies.append(entry)
         if inc.metric_recovered:
             recovered_incidents.append(entry)
-        if inc.state in OPEN_INCIDENT_STATES or (inc.resolution_state == "unverified" and inc.state != "closed"):
+        if w and inc.watch_version == (w.active_version or w.latest_version) and (
+            inc.state in OPEN_INCIDENT_STATES or (inc.resolution_state == "unverified" and inc.state != "closed")
+        ):
             unresolved_items.append(entry)
 
     # Also include authorized standalone single-shot checks not already referenced by an incident!
     incident_run_ids = {str(a.get("latest_diagnosis_run_id") or "") for a in core_anomalies if a.get("latest_diagnosis_run_id")}
-    for rid, rep_d in list(sealed_report_by_run.items())[:30]:
+    for rid, rep_d in single_checks:
         if rid in incident_run_ids:
             continue
         fc_s = dict(rep_d.get("fact_card") or {})
@@ -655,7 +686,7 @@ async def build_weekly_report(
             "reason": o.last_error or "; ".join((o.rule_eval or {}).get("reasons") or []),
         }
         for o in obs_rows
-        if o.gate_status in ("data_quality_blocked", "missing_data", "delayed_data")
+        if o.gate_status in _QUALITY_ISSUES
     ][:20]
 
     # 4. Improvement tracking from structured human reviews

@@ -1815,11 +1815,16 @@ export function MonitoringAttributionDetailPage() {
                           data-testid="incident-recovery-state"
                           style={{ color: incident.metric_recovered ? 'var(--ok)' : 'var(--warn)' }}
                         >
-                          {incident.metric_recovered ? '指标已恢复' : '尚未恢复'}
+                          {incident.state === 'retracted' ? '更正撤销，不计恢复' : incident.metric_recovered ? '指标已恢复' : '尚未恢复'}
                         </div>
                       </div>
                     </div>
 
+                    {incident.state === 'retracted' ? (
+                      <p className="mt-3 rounded-lg border bg-elev p-3 text-xs leading-relaxed text-dim" role="status">
+                        数据更正后，该事件已无有效异常日。历史证据和复核记录保留，当前无需处置。
+                      </p>
+                    ) : (
                     <div className="mt-3 grid grid-cols-1 gap-2.5 text-xs">
                       <div className="grid grid-cols-2 gap-2">
                         <div>
@@ -1897,6 +1902,7 @@ export function MonitoringAttributionDetailPage() {
                         </button>
                       </div>
                     </div>
+                    )}
                   </div>
 
                   {/* Append-Only Timeline */}

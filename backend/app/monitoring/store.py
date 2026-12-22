@@ -31,6 +31,7 @@ from app.db.models_monitoring import (
 from app.db.portable import insert_ignore
 from app.monitoring.diagnose import authorize_diagnosis_access, resolve_diagnosis_scope
 from app.monitoring.evaluator import opt_float, opt_int
+from app.monitoring.observation_history import content_digest
 from app.monitoring.policy import validate_policy_config
 from app.monitoring.quality import (
     _canonical_sha256,
@@ -1233,6 +1234,7 @@ def serialize_observation(obs: MetricObservation) -> dict[str, Any]:
         "period_end": obs.period_end,
         "base_period": obs.base_period,
         "input_digest": obs.input_digest,
+        "content_digest": content_digest(obs),
         "data_version_ref": obs.data_version_ref,
         "run_id": obs.run_id,
         "diagnosis_run_id": obs.diagnosis_run_id,
@@ -1301,12 +1303,14 @@ async def get_watch_health(session: AsyncSession, watch_id: str) -> dict[str, An
     if watch is None:
         raise ValueError(f"找不到监控任务「{watch_id}」")
 
+    active_ver_num = watch.active_version or watch.latest_version
     obs_rows = list(
         (
             await session.execute(
                 select(MetricObservation)
                 .where(
                     MetricObservation.watch_id == watch_id,
+                    MetricObservation.version == active_ver_num,
                     MetricObservation.is_replay.is_(False),
                     MetricObservation.is_superseded.is_(False),
                 )
@@ -1332,7 +1336,8 @@ async def get_watch_health(session: AsyncSession, watch_id: str) -> dict[str, An
                 .select_from(MetricIncident)
                 .where(
                     MetricIncident.watch_id == watch_id,
-                    MetricIncident.state.not_in(("closed", "recovered")),
+                    MetricIncident.watch_version == active_ver_num,
+                    MetricIncident.state.not_in(("closed", "recovered", "rejected", "retracted")),
                 )
             )
         ).scalar()
@@ -1340,7 +1345,6 @@ async def get_watch_health(session: AsyncSession, watch_id: str) -> dict[str, An
     )
 
     definition_drifted = False
-    active_ver_num = watch.active_version or watch.latest_version
     if active_ver_num:
         ver_row = (
             await session.execute(
@@ -1364,6 +1368,7 @@ async def get_watch_health(session: AsyncSession, watch_id: str) -> dict[str, An
         + by_gate.get("missing_data", 0)
         + by_gate.get("delayed_data", 0)
         + by_gate.get("source_unavailable", 0)
+        + by_gate.get("permission_revoked", 0)
     )
     healthy = (
         not definition_drifted

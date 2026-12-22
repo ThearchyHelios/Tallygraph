@@ -99,6 +99,7 @@ export function MonitoringIncidentsPage() {
               <option value="confirmed">已确认</option>
               <option value="rejected">已驳回</option>
               <option value="recovered">指标已恢复</option>
+              <option value="retracted">数据更正已撤销</option>
               <option value="reopened">已重开</option>
               <option value="closed">已关闭</option>
             </select>
