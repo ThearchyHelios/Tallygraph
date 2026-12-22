@@ -6,6 +6,8 @@ import type { ReviewRecord } from '../../api/monitoring'
 import { Spinner, toast } from '../../components/ui'
 import { formatDateTime } from '../../lib/format'
 import { MonitoringLayout } from './MonitoringLayout'
+import { atLeast, useAuth } from '../../store/auth'
+import { CaseReviewPanel } from './CaseReviewPanel'
 import { IncidentStateBadge } from './MonitoringCharts'
 
 const ACTION_LABELS: Record<string, string> = {
@@ -18,6 +20,7 @@ const ACTION_LABELS: Record<string, string> = {
 }
 
 export function MonitoringReviewsPage() {
+  const me = useAuth(s => s.me)
   const [items, setItems] = useState<ReviewRecord[]>([])
   const [loading, setLoading] = useState(true)
   const [actionFilter, setActionFilter] = useState('')
@@ -51,6 +54,9 @@ export function MonitoringReviewsPage() {
       onRefresh={() => void load()}
     >
       <div className="flex flex-col gap-4">
+        {me && (me.mode === 'off' || me.verified) && atLeast(me, 'builder') && (
+          <CaseReviewPanel key={`${me.mode}:${me.username}`} onSaved={() => void load()} />
+        )}
         <section className="flex flex-wrap items-center gap-3 rounded-xl border bg-panel p-3.5 text-xs">
           <select
             className="field h-7 w-36 text-xs"

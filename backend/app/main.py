@@ -37,6 +37,7 @@ from app.api import ontology as ontology_api
 from app.api import semantic_metrics as semantic_metrics_api
 # 指标可信核对与单次自主归因：独立于问数据轮次的显式主体检查与归因接口
 from app.api import monitoring as monitoring_api
+from app.api import monitoring_cases
 # AI 业务建模与日常维护中心：多文档联合理解、业务确认队列、独立对账发布与三路差异维护
 from app.api import modeling as modeling_api
 # 前沿生态与多格式交付（MCP Streamable HTTP、A2A 协作协议、OpenTelemetry 观测、Office/SVG 导出、IM 双向回调）
@@ -508,6 +509,7 @@ for router, guard in (
     (semantic_metrics_api.router, _BUILDER),
     # 指标可信核对与单次自主归因：接口内部按显式主体与数据源授权核验
     (monitoring_api.router, _USER),
+    (monitoring_cases.router, _BUILDER),
     # AI 业务建模与日常维护中心：业务用户可上传/确认/试算，发布与回退由接口内部严格门禁搭建者权限
     (modeling_api.router, _USER),
     # 下一轮第 2 波：评测只给搭建者；访问密钥登录即可，接口里再按本人 / 管理员判

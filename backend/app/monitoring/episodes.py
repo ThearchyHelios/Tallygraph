@@ -606,6 +606,8 @@ async def apply_incident_action(
     data_issue_flag: bool = False,
     improvement_action: str = "",
     request_id: str | None = None,
+    commit: bool = True,
+    mark_inconclusive: bool = False,
 ) -> dict[str, Any]:
     """Apply a human review/lifecycle action (`ack`, `confirm`, `reject`, `resolve`, `reopen`, `close`) with CAS.
 
@@ -639,6 +641,9 @@ async def apply_incident_action(
 
     if act == "ack":
         new_state = "pending_review" if old_state in ("detected", "ongoing", "escalated", "reopened") else old_state
+        if mark_inconclusive:
+            new_state = "recovered" if inc.metric_recovered else "pending_review"
+            new_resolution = "inconclusive"
     elif act == "confirm":
         new_resolution = "confirmed"
         new_state = "confirmed" if not inc.metric_recovered else "recovered"
@@ -694,6 +699,13 @@ async def apply_incident_action(
             current_revision=fresh.revision if fresh else None,
         )
 
+    review_observation = inc.latest_observation_id
+    if inc.latest_diagnosis_run_id:
+        linked = await session.scalar(select(MetricIncidentEvent.observation_id).where(
+            MetricIncidentEvent.incident_id == incident_id, MetricIncidentEvent.action == "diagnosed",
+            MetricIncidentEvent.diagnosis_run_id == inc.latest_diagnosis_run_id,
+        ).order_by(MetricIncidentEvent.created_at.desc()).limit(1))
+        review_observation = linked or review_observation
     req_id = (request_id or "").strip() or f"act:{act}:rev{expected_revision}:{new_id()[:8]}"
     await append_incident_event(
         session,
@@ -705,7 +717,10 @@ async def apply_incident_action(
         actor=actor,
         reason=reason.strip(),
         evidence_refs=ev_refs,
+        diagnosis_run_id=inc.latest_diagnosis_run_id,
+        observation_id=review_observation,
         meta={
+            "incident_revision": expected_revision + 1,
             "resolution_state": new_resolution,
             "metric_recovered": bool(inc.metric_recovered),
             "root_cause_note": root_cause_note.strip(),
@@ -713,7 +728,11 @@ async def apply_incident_action(
             "improvement_action": improvement_action.strip(),
         },
     )
-    await session.commit()
+    if commit:
+        await session.commit()
+    else:
+        # A structured field review and its case draft share one transaction.
+        await session.flush()
     session.expire(inc)
     detail = await get_incident_detail(session, incident_id)
     assert detail is not None
