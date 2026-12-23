@@ -31,6 +31,7 @@ from app.monitoring.quality import _canonical_sha256 as fingerprint
 
 TERMINAL = {"completed", "failed", "limited", "cancelled"}
 POLICY = "investigation.v1"
+LEASE = timedelta(seconds=30)
 
 
 class Start(BaseModel):
@@ -201,15 +202,18 @@ async def act(db, job, principal, item: Action, key):
         if job.actions[operation] != digest:
             raise conflict()
         return False
-    state = {"pause": "paused", "resume": "queued", "cancel": "cancelled", "advance": "queued"}[item.action]
+    state = {"pause": "paused", "resume": "queued", "cancel": "cancelled", "advance": "running"}[item.action]
     if (item.expected_revision != job.revision or job.state in TERMINAL
             or (item.action == "pause" and job.state == "paused")
             or (item.action == "resume" and job.state != "paused")
             or (item.action == "advance" and (not job.context["manual"] or job.state != "queued"))
             or (item.action != "cancel" and job.deadline <= utcnow())):
         raise conflict()
+    # Claim a manual step in the same revision as its receipt. A delayed callback must
+    # never pick up a later queue entry after the user has paused and resumed.
+    token = new_id() if item.action == "advance" else None
     update_result = await db.execute(update(Job).where(Job.id == job.id, Job.revision == item.expected_revision)
-        .values(revision=Job.revision+1, state=state, token=None, expires=None,
+        .values(revision=Job.revision+1, state=state, token=token, expires=utcnow()+LEASE if token else None,
                 actions={**job.actions, operation: digest}, stop_reason="user_cancelled" if state == "cancelled" else ""))
     if not update_result.rowcount:
         await db.rollback()
@@ -234,7 +238,7 @@ async def claim(jid, *, recovering=False):
     now, token = utcnow(), new_id()
     async with base.SessionLocal() as db:
         acquired = await db.execute(update(Job).where(Job.id == jid, claimable(now, recovering=recovering)).values(
-            token=token, expires=now+timedelta(seconds=30), state="running", revision=Job.revision+1).execution_options(synchronize_session=False))
+            token=token, expires=now+LEASE, state="running", revision=Job.revision+1).execution_options(synchronize_session=False))
         await db.commit()
         return token if acquired.rowcount else None
 

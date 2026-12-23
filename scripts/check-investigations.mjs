@@ -5,6 +5,8 @@ import { chromium } from '../frontend/node_modules/playwright-core/index.mjs'
 import { resolveChrome } from './lib/env.mjs'
 
 const [port, out, run] = process.argv.slice(2)
+const password = process.env.INVESTIGATION_TEST_PASSWORD
+delete process.env.INVESTIGATION_TEST_PASSWORD
 assert(/^\d+$/.test(port) && run)
 const base = 'http://127.0.0.1:' + port
 const browser = await chromium.launch({ executablePath: resolveChrome(), headless: true })
@@ -18,23 +20,59 @@ const panel = page.getByRole('region', { name: '调查记录' })
 const action = name => panel.getByRole('button', { name, exact: true })
 async function send(name, suffix) {
   const done = page.waitForResponse(r => r.request().method() === 'POST' && r.url().endsWith(suffix))
-  await action(name).focus()
-  await page.keyboard.press('Enter')
+  if (password) await action(name).click()
+  else {
+    await action(name).focus()
+    await page.keyboard.press('Enter')
+  }
   const response = await done
   assert(response.ok(), (await response.text()).slice(0, 200))
   return response.json()
 }
 try {
   await page.goto(base + '/monitoring/checks/' + run)
+  if (password) {
+    await page.locator('#login-username').fill('investigator')
+    await page.locator('#login-password').fill(password)
+    await page.locator('[data-login-form] button').click()
+  }
   await panel.getByLabel('逐步执行').check()
   const item = await send('发起调查', '/investigations')
   const id = item.id
-  await send('执行下一步', '/actions')
-  await panel.getByText(/来源请求 1 \/ 4/).waitFor()
+  const dispatch = await send('执行下一步', '/actions')
+  assert.equal(dispatch.state, 'running')
+  assert(!dispatch.allowed_actions.includes('advance'))
+  if (password) {
+    // The worker has committed before the panel's next scheduled poll.
+    const url = base + '/api/monitoring/investigations/' + id
+    let done = false
+    for (let i = 0; i < 50; i++) {
+      const view = await (await page.request.get(url)).json()
+      if (view.state === 'queued' && view.steps?.length === 1) { done = true; break }
+      await page.waitForTimeout(30)
+    }
+    assert(done)
+  } else await panel.getByText(/来源请求 1 \/ 4/).waitFor()
   await send('暂停调查', '/actions')
   await page.reload()
   await panel.getByText(/已暂停/).waitFor()
   log.paused = await panel.innerText()
+  if (password) {
+    // A second tab resumed this job. Keep the current tab actionable on conflict.
+    const status = base + '/api/monitoring/investigations/' + id
+    const paused = await (await page.request.get(status)).json()
+    const other = await page.request.post(status + '/actions', {
+      headers: { 'X-AgentLab-Request': '1', 'Idempotency-Key': 'other-tab-resume' },
+      data: { action: 'resume', expected_revision: paused.revision },
+    })
+    assert.equal(other.status(), 200)
+    await action('继续调查').click()
+    await panel.getByText(/调查进度已变化/).waitFor()
+    await action('执行下一步').waitFor()
+    log.conflict = await panel.innerText()
+    assert(log.conflict.includes('来源请求 1 / 4'))
+    await send('暂停调查', '/actions')
+  }
   await send('继续调查', '/actions')
   await send('执行下一步', '/actions')
   await panel.locator('li').nth(1).waitFor()

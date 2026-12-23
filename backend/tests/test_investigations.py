@@ -71,6 +71,37 @@ async def test_pause_resume_cancel_and_idempotency(watch_source):
 
 
 @pytest.mark.asyncio
+async def test_manual_dispatch_receipt_claims_only_the_requested_step(watch_source, monkeypatch):
+    from app.monitoring import investigations as service
+
+    _, client, _, key = watch_source
+    run = (await diagnosis(client, key))["diagnosis_run_id"]
+    job = (await start(client, run)).json()
+    worker = service.process
+    callbacks = []
+
+    async def delayed(jid, token):
+        callbacks.append((jid, token))
+
+    monkeypatch.setattr(service, "process", delayed)
+    dispatched = (await action(client, job, "advance", "first")).json()
+    assert dispatched["state"] == "running" and "advance" not in dispatched["allowed_actions"]
+    assert (await action(client, job, "advance", "first")).json()["revision"] == dispatched["revision"]
+    assert (await action(client, dispatched, "advance", "second")).status_code == 409
+    paused = (await action(client, dispatched, "pause", "pause")).json()
+    resumed = (await action(client, paused, "resume", "resume")).json()
+    assert len(callbacks) == 1
+    assert not await worker(*callbacks[0])
+    snapshot = (await client.get(f"investigations/{job['id']}")).json()
+    assert snapshot["state"] == "queued" and snapshot["revision"] == resumed["revision"]
+    assert snapshot["usage"]["source_requests"] == 0 and not snapshot["steps"]
+    monkeypatch.setattr(service, "process", worker)
+    assert (await action(client, snapshot, "advance", "next")).status_code == 200
+    after = (await client.get(f"investigations/{job['id']}")).json()
+    assert after["state"] == "queued" and len(after["steps"]) == 1
+
+
+@pytest.mark.asyncio
 async def test_reclaimed_lease_refuses_late_worker_and_edited_input(watch_source):
     _, client, _, key = watch_source
     run = (await diagnosis(client, key))["diagnosis_run_id"]

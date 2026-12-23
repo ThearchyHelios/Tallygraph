@@ -56,7 +56,7 @@ async def act(job_id: str, body: service.Action, key: Key, session: Session, bac
     changed = await service.act(session, job, principal, body, key)
     if changed:
         if body.action == "advance":
-            background.add_task(service.advance, job.id)
+            background.add_task(service.process, job.id, job.token)
         elif body.action == "resume" and not job.context["manual"]:
             background.add_task(service.run, job.id)
     return await service.view(session, job, principal)

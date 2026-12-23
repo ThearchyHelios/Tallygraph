@@ -66,6 +66,7 @@ function Investigation({ runId, revision }: { runId: string; revision: number })
   const [job, setJob] = useState<Item | null>(null)
   const [visible, setVisible] = useState(false)
   const [error, setError] = useState('')
+  const [conflict, setConflict] = useState(false)
   const [busy, setBusy] = useState(false)
   const [manual, setManual] = useState(false)
   const [mode, setMode] = useState<Mode>('deterministic')
@@ -77,6 +78,7 @@ function Investigation({ runId, revision }: { runId: string; revision: number })
 
   const fail = useCallback((e: unknown) => {
     setJob(null)
+    setConflict(false)
     if (e instanceof ApiError && [401, 403, 404].includes(e.status)) {
       setVisible(false)
       setError('')
@@ -128,6 +130,7 @@ function Investigation({ runId, revision }: { runId: string; revision: number })
     if (retry.current?.hash !== hash) retry.current = { hash, key: crypto.randomUUID?.() ?? crypto.getRandomValues(new Uint32Array(4)).join('-') }
     const serial = ++sequence.current
     setBusy(true)
+    setConflict(false)
     try {
       const result = await post<Item>(path, data, retry.current.key)
       if (serial !== sequence.current) return
@@ -135,7 +138,19 @@ function Investigation({ runId, revision }: { runId: string; revision: number })
       setError('')
       setJob(result)
       setSupplement(false)
-    } catch (e) { if (serial === sequence.current) fail(e) }
+      // An accepted step may finish before the first normal poll. Never enable
+      // controls against the dispatch receipt until we have re-read progress.
+      if (result.state === 'running' || (result.state === 'queued' && !result.manual)) {
+        await new Promise(resolve => window.setTimeout(resolve, 250))
+        if (serial === sequence.current) await refresh()
+      }
+    } catch (e) {
+      if (serial !== sequence.current) return
+      if (e instanceof ApiError && e.status === 409) {
+        setConflict(true)
+        await refresh()
+      } else fail(e)
+    }
     finally { setBusy(false) }
   }
 
@@ -149,6 +164,7 @@ function Investigation({ runId, revision }: { runId: string; revision: number })
       <button className="btn btn-xs ml-auto" type="button" onClick={() => void refresh()} disabled={busy}><RotateCw size={12} />刷新调查</button>
     </header>
     {error && <p role="alert" className="text-[var(--warn)]">{error}</p>}
+    {conflict && visible && <p role="alert">调查进度已变化，本次操作未执行。请核对最新记录后再操作。</p>}
     {job && <>
       {job.question && <p>{job.question}</p>}
       <p className="text-dim">
