@@ -80,6 +80,7 @@ async def test_create_evidenced_math_without_technical_inputs(live):
                         "核查昨日销售额下滑。用支付笔数乘客单价拆解销售额。提出假设，取消笔数增加可能影响销售额，请补充反例检查。",
                         catalog=catalog)
     nodes = result["proposal"]["nodes"]
+    assert not any(n["kind"] == "dimension" for n in nodes)
     assert any(n["kind"] == "formula" and n["operation"] == "product" and
                set(n["operands"]) == {"transactions", "mean_order"} for n in nodes)
     assert any(n["kind"] == "hypothesis" and n["evidence_key"] == "cancelled"

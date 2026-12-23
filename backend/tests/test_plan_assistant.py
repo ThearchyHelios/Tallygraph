@@ -49,13 +49,17 @@ async def test_offline_must_never_return_synthetic_advice(tmp_path):
 
 def _suggest(node):
     raw = {"reply": "供核对", "references": ["m1"],
-           "proposal": {"title": "区域复核", "nodes": [{"id": "a", "label": "按渠道", **node}]}}
+           "proposal": {"title": "区域复核", "nodes": [{"id": "a", "label": "按渠道", "source": "m1", **node}]}}
     return _answer(json.dumps(raw), {"m1": "按渠道核算销售额。"},
                    catalog=[{"key": "total", "dimensions": [{"key": "channel"}]}, {"key": "net"}])
 
 
 @pytest.mark.parametrize("node", [
     {"kind": "dimension", "dimension": "not_visible"},
+    {"kind": "dimension", "dimension": "channel", "evidence_key": "net"},
+    {"kind": "hypothesis", "dimension": "channel"},
+    {"kind": "investigation", "operands": ["net"]},
+    {"kind": "hypothesis", "source": ""},
     {"kind": "hypothesis", "evidence_key": "cross_source"},
     {"kind": "hypothesis", "evidence_key": "total"},
     {"kind": "hypothesis", "source": "unknown"},
@@ -71,8 +75,10 @@ def test_draft_never_binds_unknown_keys_or_cites_invented_material(node):
 
 
 def test_draft_uses_business_quote_selected_from_source():
-    result = _suggest({"kind": "dimension", "dimension": "channel", "source": "m1"})
+    result = _suggest({"kind": "dimension", "dimension": "channel", "source": "m1",
+                       "countercheck": "核查渠道归类是否调整。"})
     assert result["proposal"]["nodes"][0]["source"] == "按渠道核算销售额。"
+    assert result["proposal"]["nodes"][0]["countercheck"] == "核查渠道归类是否调整。"
 
 
 def _revise(patch, **overrides):

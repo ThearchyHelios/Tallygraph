@@ -64,11 +64,14 @@ _CREATE_PROMPT = """请根据用户本次要求、先前回复和材料，创建
 把缺失的证据或验证方法标为待核实，不要凭空制造新指标。用本次明确回答消解历史歧义。
 proposal 应为 {"title":"业务方案名","objective":"业务目的","nodes":[按调查顺序排列的节点]}。
 节点禁止添加任何额外字段。示范仅表示字段格式，替换示范值，不要照搬：
+示范一，用户给出计算关系和独立证据，只有以下两步：
+{"id":"n1","kind":"formula","label":"总量构成","source":"m1","operation":"product","operands":["count","average"]}
+{"id":"n2","kind":"hypothesis","label":"流量减少假设","source":"m1","evidence_key":"traffic","evidence_direction":"drop","countercheck":"检查流量未减少时是否也下降"}
+示范二，用户明确指定分组维度和人工核实的假设，只有以下两步：
 {"id":"n1","kind":"dimension","label":"按区域核对","source":"m1","dimension":"region"}
 {"id":"n2","parent_id":"n1","kind":"hypothesis","label":"活动是否结束","source":"m1","description":"人工核查活动记录","countercheck":"对比未参加活动的对象"}
-{"id":"n3","kind":"investigation","label":"核对登记","source":"m1","description":"查看登记时间","condition":"drop","threshold":3,"countercheck":"排除补录影响"}
-{"id":"n4","kind":"formula","label":"收入构成","source":"m1","operation":"product","operands":["orders","avg_sale"]}
-{"id":"n5","kind":"hypothesis","label":"流量减少假设","source":"m1","evidence_key":"traffic","evidence_direction":"drop","countercheck":"检查流量未减少的区域是否也下降"}
+示范三，用户要求增加有触发条件的调查步骤：
+{"id":"n1","kind":"investigation","label":"核对登记","source":"m1","description":"查看登记时间","condition":"drop","threshold":3,"countercheck":"排除补录影响"}
 节点字段只允许 id、kind、label、source、description、parent_id、metric_key、dimension、operation、operands、countercheck、condition、threshold、evidence_key、evidence_direction。
 严禁使用 dimensions 数组或 investigation 字段。调查方法写在 description 里。
 id 使用字母和数字。子节点 parent_id 指向上级 id，根层省略。层级最多五层。每步用简短中文标签，
@@ -83,8 +86,13 @@ hypothesis 是业务假设，investigation 是具体核实步骤。两者应给�
 触发条件只在材料中明确要求时设置，condition=drop 或 rise，threshold 为主指标单位的变化量绝对值，
 百分数按百分点。相对百分比或单位不明时先澄清，禁止擅自换算。
 输出前确认：用户提出的每条假设若在目录有对应的观察指标，必须在假设本身填写 evidence_key 及预期变化 evidence_direction。
-只编排用户要求的分析，不添加无关维度，不询问可通过数据获取的结果。
-reply、questions 与节点名称和描述面向业务人员，只写业务名称，不写内部键、编号或技术细节。"""
+只编排用户要求的分析，不添加无关维度、额外假设，不询问可通过数据获取的结果。每个节点 source 必填。
+反例核查写在对应步骤的 countercheck 中。维度和公式步骤不能填写 evidence_key 或 evidence_direction。
+主指标不能作为自己假设的证据。目录只有一个指标或要求人工核实时必须省略 evidence_key 和 evidence_direction。
+标题须完整保留用户所说的主指标原名。全篇保持该指标的含义、汇总方式和单位，严禁把数量改为比率、均值或其他度量。
+目标只说明将核查什么，禁止臆断责任归属和原因。用户只提一个假设，就只给一个 hypothesis。
+目录列出的维度只供选择。若用户指定了算式但没有点名维度，不生成任何 dimension 节点。
+reply 用一句简短中文说明方案。用户可见的说明、提问和名称只写业务名称，禁止出现内部英文键、材料编号或技术细节。"""
 _REVISE_PROMPT = """按用户最新要求和新版业务材料修订 draft，只提出局部修改建议。旧版未涉及的步骤和字段必须保留。
 reply 简要说明影响、证据缺口和需要重新验证的内容。不能声称操作已执行。无法确定时先提问，proposal 传 null。
 仅输出以下变更格式，禁止输出完整 nodes。示例只说明结构，按需替换，空列表可省略。
@@ -289,7 +297,11 @@ def _bindings(proposal: PlanDocument, root: str, catalog: list[dict], materials:
             raise ValueError("invalid operands")
         if n.kind == "hypothesis" and n.evidence_key == key:
             raise ValueError("circular evidence")
-        if n.source and prior.get(n.id) != n:
+        if prior.get(n.id) != n:
+            if n.kind in {"dimension", "formula"} and n.evidence_key:
+                raise ValueError("evidence metric requires an investigation or hypothesis")
+            if (n.kind != "formula" and n.operands) or (n.kind != "dimension" and n.dimension):
+                raise ValueError("unrelated grouping or formula")
             if n.source not in materials:
                 raise ValueError("unknown source")
             n.source = materials[n.source]
