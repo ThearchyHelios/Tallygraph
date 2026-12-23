@@ -15,7 +15,8 @@ import json
 import math
 import re
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from contextlib import asynccontextmanager
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -153,6 +154,38 @@ def _pick_primary_column(
     return best_col, best_label, best_unit, best_is_additive
 
 
+@asynccontextmanager
+async def _decision_read(principal: Any) -> AsyncIterator[tuple[Any, Any, set[str] | None]]:
+    """目录、事实与问数上下文使用同一个身份。已受限的请求不能由调用方改换使用者。"""
+    from app.api import deps
+    from app.auth.chat_policy import effective_actor, restricted_actor
+    from app.data.semantic_metrics import authorized_metric_source_ids
+    from app.db.base import SessionLocal
+
+    actor = deps.current_principal() if deps.restricted() else effective_actor(principal)
+    async with SessionLocal() as db:
+        if isinstance(actor, str):
+            from app.auth.sessions import groups_of
+            from app.db.models import User
+
+            # 只有发起人姓名时复核账号和组授权，不能凭姓名获得搭建者权限。
+            user = await db.scalar(select(User).where(User.username == actor.strip()))
+            if user is None or user.disabled:
+                raise PermissionError("决策任务的发起账号不存在或已停用")
+            actor = deps.Principal(username=user.username, user_id=user.id, groups=await groups_of(db, user.id),
+                                   role="user", mode="local")
+        if not isinstance(actor, deps.Principal):
+            raise PermissionError("无法识别决策任务的发起账号")
+        # 后台没有请求中间件。会话归属和遮罩也要在相同的上下文里判断。
+        token = deps.set_principal(actor)
+        try:
+            limited = deps.restricted() or await restricted_actor(db, actor)
+            allowed = await authorized_metric_source_ids(db, actor) if limited else None
+            yield db, actor, allowed
+        finally:
+            deps.reset_principal(token)
+
+
 class PlatformFactSource:
     """基于主平台数据源、受管语义口径、业务本体与问数轮次的事实取证实现。"""
 
@@ -164,17 +197,11 @@ class PlatformFactSource:
         as_of_iso: str | None = None,
         principal: Any = None,
     ) -> GroundingPayload:
-        from app.api import deps
         from app.decision.caliber import issued_metric
         from app.data.engine import QueryLimits, masked_columns, run_query
         from app.data.entities import get_entity_by_key, list_entities
         from app.data.guard import check as check_sql_guard
-        from app.data.semantic_metrics import (
-            authorized_metric_source_ids,
-            compile_metric_sql,
-            get_metric,
-        )
-        from app.db.base import SessionLocal
+        from app.data.semantic_metrics import compile_metric_sql, get_metric
         from app.db.models import DataSource
 
         now_iso = as_of_iso or utc_iso()
@@ -190,11 +217,7 @@ class PlatformFactSource:
         if not pairs:
             return out
 
-        eff_principal = principal if principal is not None else deps.current_principal()
-        restricted = deps.restricted()
-        async with SessionLocal() as db:
-            allowed_sids = await authorized_metric_source_ids(db, eff_principal) if restricted else None
-
+        async with _decision_read(principal) as (db, eff_principal, allowed_sids):
             for explicit_fact_key, uri in pairs:
                 parsed = urlparse(uri)
                 scheme = (parsed.scheme or "").lower()
@@ -514,14 +537,7 @@ class PlatformFactSource:
         return out
 
     async def describe_turn(self, turn_id: str, *, principal: Any = None) -> TurnContext | None:
-        from app.api import deps
-        from app.data.semantic_metrics import authorized_metric_source_ids
-        from app.db.base import SessionLocal
-
-        eff_principal = principal if principal is not None else deps.current_principal()
-        restricted = deps.restricted()
-        async with SessionLocal() as db:
-            allowed_sids = await authorized_metric_source_ids(db, eff_principal) if restricted else None
+        async with _decision_read(principal) as (db, _, allowed_sids):
             return await describe_turn_context(db, turn_id, allowed_sids=allowed_sids)
 
     async def sample_table(
@@ -532,18 +548,12 @@ class PlatformFactSource:
         limit: int = 300,
         principal: Any = None,
     ) -> TableSample | None:
-        from app.api import deps
         from app.data import catalog as data_catalog
         from app.data.engine import QueryLimits, masked_columns, run_query
         from app.data.guard import check as check_sql_guard
-        from app.data.semantic_metrics import authorized_metric_source_ids
-        from app.db.base import SessionLocal
         from app.db.models import DataSource
 
-        eff_principal = principal if principal is not None else deps.current_principal()
-        restricted = deps.restricted()
-        async with SessionLocal() as db:
-            allowed_sids = await authorized_metric_source_ids(db, eff_principal) if restricted else None
+        async with _decision_read(principal) as (db, eff_principal, allowed_sids):
             ds = (
                 await db.execute(select(DataSource).where((DataSource.name == datasource) | (DataSource.id == datasource)))
             ).scalar_one_or_none()
@@ -605,15 +615,10 @@ class PlatformCatalogPort:
     """基于主平台语义指标与标准实体的目录查询实现。"""
 
     async def list_metrics(self, *, principal: Any = None) -> list[MetricInfo]:
-        from app.api import deps
-        from app.data.semantic_metrics import authorized_metric_source_ids, list_metrics
-        from app.db.base import SessionLocal
+        from app.data.semantic_metrics import list_metrics
         from app.db.models import DataSource
 
-        eff_principal = principal if principal is not None else deps.current_principal()
-        restricted = deps.restricted()
-        async with SessionLocal() as db:
-            allowed_sids = await authorized_metric_source_ids(db, eff_principal) if restricted else None
+        async with _decision_read(principal) as (db, _, allowed_sids):
             rows = await list_metrics(db, status="enabled")
             ds_rows = list((await db.execute(select(DataSource))).scalars())
             ds_name_by_id = {d.id: d.name for d in ds_rows}
@@ -647,17 +652,11 @@ class PlatformCatalogPort:
 
     async def list_tables(self, *, principal: Any = None) -> list[dict[str, str]]:
         """列出当前主体有权读取的数据源及其目录物理表（供表格型输入导入使用）。"""
-        from app.api import deps
         from app.data import catalog as data_catalog
         from app.data.introspect import introspect
-        from app.data.semantic_metrics import authorized_metric_source_ids
-        from app.db.base import SessionLocal
         from app.db.models import DataSource
 
-        eff_principal = principal if principal is not None else deps.current_principal()
-        restricted = deps.restricted()
-        async with SessionLocal() as db:
-            allowed_sids = await authorized_metric_source_ids(db, eff_principal) if restricted else None
+        async with _decision_read(principal) as (db, _, allowed_sids):
             ds_rows = list((await db.execute(select(DataSource))).scalars())
             tables: list[dict[str, str]] = []
             seen: set[tuple[str, str]] = set()
@@ -712,15 +711,9 @@ class PlatformCatalogPort:
             return tables
 
     async def list_entities(self, *, principal: Any = None) -> list[EntityInfo]:
-        from app.api import deps
         from app.data.entities import list_entities
-        from app.data.semantic_metrics import authorized_metric_source_ids
-        from app.db.base import SessionLocal
 
-        eff_principal = principal if principal is not None else deps.current_principal()
-        restricted = deps.restricted()
-        async with SessionLocal() as db:
-            allowed_sids = await authorized_metric_source_ids(db, eff_principal) if restricted else None
+        async with _decision_read(principal) as (db, _, allowed_sids):
             all_ents = await list_entities(db)
             out: list[EntityInfo] = []
             for ent in all_ents:
@@ -754,17 +747,12 @@ class PlatformCatalogPort:
         limit: int = 60,
         principal: Any = None,
     ) -> MetricInfo | None:
-        from app.api import deps
         from app.data.engine import QueryLimits, run_query
         from app.data.guard import check as check_sql_guard
-        from app.data.semantic_metrics import authorized_metric_source_ids, compile_metric_sql, get_metric
-        from app.db.base import SessionLocal
+        from app.data.semantic_metrics import compile_metric_sql, get_metric
         from app.db.models import DataSource
 
-        eff_principal = principal if principal is not None else deps.current_principal()
-        restricted = deps.restricted()
-        async with SessionLocal() as db:
-            allowed_sids = await authorized_metric_source_ids(db, eff_principal) if restricted else None
+        async with _decision_read(principal) as (db, eff_principal, allowed_sids):
             m = await get_metric(db, metric_key)
             if m is None or m.status != "enabled":
                 return None
@@ -830,17 +818,12 @@ class PlatformCatalogPort:
         from agentlab_harness.decision.ports import ForecastInterval
         from app.analysis.common import Env
         from app.analysis.forecast import Z90, forecast_series
-        from app.api import deps
         from app.data.engine import QueryLimits, run_query
         from app.data.guard import check as check_sql_guard
-        from app.data.semantic_metrics import authorized_metric_source_ids, compile_metric_sql, get_metric
-        from app.db.base import SessionLocal
+        from app.data.semantic_metrics import compile_metric_sql, get_metric
         from app.db.models import DataSource
 
-        eff_principal = principal if principal is not None else deps.current_principal()
-        restricted = deps.restricted()
-        async with SessionLocal() as db:
-            allowed_sids = await authorized_metric_source_ids(db, eff_principal) if restricted else None
+        async with _decision_read(principal) as (db, eff_principal, allowed_sids):
             m = await get_metric(db, metric_key)
             if m is None or m.status != "enabled":
                 return None

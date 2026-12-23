@@ -231,3 +231,107 @@ async def test_decision_and_preview_use_identical_business_parameters(
     for suffix in ("&region=华西", "&version=99", "&unknown=1", "&date_from="):
         result = await PlatformFactSource().resolve([uri + suffix])
         assert result.unresolved_refs and not result.facts
+
+
+@pytest.mark.parametrize("key,name,table,date,valid,expr,values", INDUSTRIES)
+async def test_decision_catalog_and_business_figures_follow_the_same_grant_in_a_worker(
+    client, business_source, tmp_path, key, name, table, date, valid, expr, values,
+):
+    """同一位业务负责人在应用内选择指标和后台生成决策时，只能使用授权给本人的经营范围。"""
+    from sqlalchemy import delete
+
+    from app.api import deps
+    from app.data.entities import create_entity, delete_entity
+    from app.db.models import Conversation, ConversationTurn, User
+    from app.db.models_metrics import SemanticMetric
+    from app.decision.adapters import PlatformCatalogPort
+    from tests.fixtures.sources import forget_source, sqlite_source
+    from tests.test_ledger_nlchange import _grant_app
+
+    user = Principal(username=f"owner_{key}", role="user", mode="local", verified=True)
+    graph = S.chain(
+        S.node("start", "input", fields=[]),
+        S.node("report", "tool", tool=S.tool(), args={"sql": f"SELECT {expr} AS figure FROM {table} WHERE {valid}"}),
+        S.node("card", "metrics", caliber=name, caliber_version="v1", metrics=[
+            {"id": key, "name": name, "expression": "cell(nodes.report, 0, 'figure')"}]),
+        S.node("out", "output", fields=[{"name": name, "value": "{{ nodes.card.text }}"}]))
+    asset = await _auto_asset(graph=graph)
+    await confirm(asset, await add_record(asset, metric_ids=(key,)))
+    await publish(client, asset)
+    await _grant_app(asset["workflow_id"], asset["version"], who=user.username)
+    own_name = S.CURRENT["source"]
+    other_name = f"{own_name}_other"
+    other_id = await sqlite_source(other_name, tmp_path / "querycore.db")
+    other_key = f"other_{key}"
+    entities = []
+    account = User(username=user.username, role=user.role)
+    conversation = Conversation(kind="chat", created_by=user.username, title=f"{name}业务决策")
+    try:
+        async with SessionLocal() as db:
+            for metric, source_id, source in ((key, business_source, own_name), (other_key, other_id, other_name)):
+                label = "本部门" if metric == key else "其他部门"
+                await create_metric(db, dict(key=metric, name=f"{label}{name}", source_id=source_id, table_name=table,
+                                             date_column=date, filter_sql=valid, sql_expression=expr, status="enabled",
+                                             dimensions=[dict(key="region", label="区域", column="area")]))
+                entity = await create_entity(db, dict(key=f"{metric}_area", label=f"{source}业务区域",
+                                                      bindings=[dict(source_id=source_id, source_name=source,
+                                                                     table_name=table, column_name="area")]))
+                entities.append(entity.id)
+            db.add_all([account, conversation])
+            await db.flush()
+            turn = ConversationTurn(conversation_id=conversation.id, seq=1, status="done",
+                                    question=f"上月本部门{name}和其他部门{name}分别是多少？")
+            db.add(turn)
+            await db.commit()
+
+        catalog, facts = PlatformCatalogPort(), PlatformFactSource()
+        allowed = f"metric://{key}?date_from=2026-09-01&date_to=2026-09-30&region=华东"
+        outside = f"metric://{other_key}"
+
+        async def business_view(principal=None):
+            context = await facts.describe_turn(turn.id, principal=principal)
+            assert context and context.question == turn.question
+            assert {m["key"] for m in context.matched_metrics} & {key, other_key} == {key}
+            metrics = {m.key for m in await catalog.list_metrics(principal=principal)}
+            assert metrics & {key, other_key} == {key}
+            tables = {(t["datasource"], t["table"]) for t in await catalog.list_tables(principal=principal)}
+            assert (own_name, table) in tables and (other_name, table) not in tables
+            areas = {m.key for m in await catalog.list_entities(principal=principal)}
+            assert areas & {f"{key}_area", f"{other_key}_area"} == {f"{key}_area"}
+            result = await facts.resolve([allowed, outside], principal=principal)
+            assert result.facts == {key: values[0]} and result.grounded_count == 1
+            assert [ref["source"] for ref in result.evidence_refs] == [allowed]
+            assert result.unresolved_refs == [{"ref": outside, "reason": f"当前账号无权读取指标 `{other_key}` 所属数据源"}]
+            sample = await facts.sample_table(own_name, table, principal=principal)
+            assert sample and sample.sampled_rows > 0
+            assert await facts.sample_table(other_name, table, principal=principal) is None
+            history = await catalog.get_metric_history(key, principal=principal)
+            assert history and history.stats["count"] > 0
+            assert await catalog.get_metric_history(other_key, principal=principal) is None
+            assert await catalog.forecast_metric(other_key, principal=principal) is None
+            return sample.rows, history.stats, await catalog.forecast_metric(key, principal=principal)
+
+        before = deps.current_principal()
+        token = deps.set_principal(user)
+        try:
+            requested = await business_view()
+            assert await business_view(before) == requested
+            assert deps.current_principal() == user
+        finally:
+            deps.reset_principal(token)
+        assert await business_view(user) == requested
+        assert await business_view(user.username) == requested
+        with pytest.raises(PermissionError, match="账号不存在或已停用"):
+            await catalog.list_metrics(principal=f"absent_{key}")
+        assert deps.current_principal() == before
+        assert {m.key for m in await catalog.list_metrics()} >= {key, other_key}
+    finally:
+        async with SessionLocal() as db:
+            await db.execute(delete(ConversationTurn).where(ConversationTurn.conversation_id == conversation.id))
+            await db.execute(delete(Conversation).where(Conversation.id == conversation.id))
+            await db.execute(delete(User).where(User.id == account.id))
+            for entity_id in entities:
+                await delete_entity(db, entity_id)
+            await db.execute(delete(SemanticMetric).where(SemanticMetric.source_id == other_id))
+            await db.commit()
+        await forget_source(other_id)
