@@ -225,6 +225,12 @@ export function MonitoringBriefingPage() {
                           >
                             {inc.summary_title}
                           </Link>
+                          {inc.incident_timing && (
+                            <div className="mt-1 text-xs leading-relaxed text-dim">
+                              首次越线 {inc.incident_timing.onset_period ?? '待核实'} · 触发期 {inc.incident_timing.trigger_period}
+                              {inc.incident_timing.limitation && <p className="text-fg">{inc.incident_timing.limitation}</p>}
+                            </div>
+                          )}
                           {inc.verified_claims?.length ? (
                             <div className="mt-2 space-y-1 text-xs text-dim">
                               {inc.verified_claims.slice(0, 3).map(c => <p key={c.claim_id}>{c.text}</p>)}

@@ -826,6 +826,15 @@ function Detail({ canBuild }: { canBuild: boolean }) {
                   )}
                 </div>
 
+                {incident?.incident_timing && (
+                  <div className="mt-3 space-y-1 text-xs leading-relaxed text-dim" data-testid="incident-timing">
+                    <p>
+                      首次越线 {incident.incident_timing.onset_period ?? '待核实'} · 触发期 {incident.incident_timing.trigger_period}
+                      {' · '}首次建单 {formatDateTime(incident.incident_timing.first_detected_at)}
+                    </p>
+                    {incident.incident_timing.limitation && <p className="text-fg">{incident.incident_timing.limitation}</p>}
+                  </div>
+                )}
                 <div className="mt-3 flex flex-wrap items-baseline gap-4 tnum">
                   {report?.target_value != null && (
                     <button

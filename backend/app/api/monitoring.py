@@ -1473,7 +1473,7 @@ async def api_incident_action(
         payload=payload.model_dump(mode="json"),
     )
     if cached is not None:
-        return cached
+        return await project_incident(session, dict(cached), principal)
     try:
         out = await apply_incident_action(
             session,
@@ -1509,7 +1509,7 @@ async def api_incident_action(
             response_payload=out,
             resource_ref=f"{incident_id}:{out['state']}",
         )
-    return out
+    return await project_incident(session, dict(out), principal)
 
 
 # ---------------------------------------------------------------------------

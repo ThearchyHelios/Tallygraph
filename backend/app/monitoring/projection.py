@@ -19,6 +19,7 @@ from app.db.models_monitoring import MetricIncident, MetricIncidentEvent, Metric
 from app.monitoring.check_sheet import sanitize_report_for_restricted
 from app.monitoring.claim_policy import catalog, rejection
 from app.monitoring.fact_bundle import EvidenceUnavailable, MAX_BYTES, resolve_facts
+from app.monitoring.incident_timing import incident_timing
 from app.monitoring.quality import snapshot_metric_definition
 from app.monitoring.watch_access import visible_watch as visible_watch
 
@@ -287,6 +288,7 @@ async def visible_report(session, run_id, principal):
 async def project_incident(session, item, principal):
     rid = item.get("latest_diagnosis_run_id")
     report = await visible_report(session, rid, principal)
+    item["incident_timing"] = None if rid and not report else await incident_timing(session, item, report)
     if rid and not report:
         item.update(summary_fact_card={}, investigation_summary={}, latest_diagnosis_run_id=None)
     if report:

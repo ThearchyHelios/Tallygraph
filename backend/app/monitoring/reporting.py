@@ -22,6 +22,7 @@ from app.db.models_monitoring import (
 from app.monitoring.projection import excerpt, project_incident, visible_report
 from app.monitoring.watch_access import visible_watch_ids
 from app.monitoring.episodes import serialize_incident
+from app.monitoring.incident_timing import incident_timing
 from app.monitoring.incident_status import followup_condition, is_active, needs_followup, needs_review
 
 _SEV_RANK = {"critical": 4, "high": 3, "warning": 2, "info": 1}
@@ -678,6 +679,8 @@ async def build_weekly_report(
             "incomplete_event_evidence_count": len(incomp_ev),
             "link": f"/monitoring/incidents/{inc.id}",
         }
+        if not inc.latest_diagnosis_run_id or linked_rep:
+            entry["incident_timing"] = await incident_timing(session, serialize_incident(inc), linked_rep)
         if in_window:
             core_anomalies.append(entry)
             if inc.metric_recovered:
@@ -793,6 +796,12 @@ async def build_weekly_report(
                 f"峰值偏离 `{item['peak_delta']}`，最大贡献：{item['top_contributor']}，集中对象：{item['concentrated_object']}{ev_txt}，"
                 f"状态：`{item['state']}` / 复核：`{item['resolution_state']}`，详情：`{item['link']}`）"
             )
+            timing = item.get("incident_timing")
+            if timing:
+                md_lines.append(
+                    f"  - 首次越线 {timing['onset_period'] or '待核实'}，触发期 {timing['trigger_period']}，"
+                    f"首次建单 {timing['first_detected_at']}。{timing['limitation'] or ''}"
+                )
     else:
         md_lines.append("- 本周期无触发业务异常事件。")
 

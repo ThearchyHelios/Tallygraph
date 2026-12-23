@@ -370,7 +370,15 @@ export interface ClaimTrace {
   supersession: { current: boolean; reason: string }
 }
 
+interface IncidentTiming {
+  onset_period: string | null
+  trigger_period: string
+  first_detected_at: string
+  limitation: string | null
+}
+
 export interface MonitoringIncident {
+  incident_timing?: IncidentTiming | null
   is_active: boolean
   needs_review: boolean
   needs_followup: boolean
@@ -837,7 +845,7 @@ export interface WeeklyReport {
   period_from: string
   period_to: string
   overall_changes: Array<Record<string, unknown>>
-  core_anomalies: Array<Record<string, unknown>>
+  core_anomalies: Array<Record<string, unknown> & { incident_timing?: IncidentTiming | null }>
   standalone_checks?: StandaloneWeeklyCheck[]
   top_impact_factors: Array<{ factor: string; incident_count: number }>
   recurring_issues: Array<Record<string, unknown>>

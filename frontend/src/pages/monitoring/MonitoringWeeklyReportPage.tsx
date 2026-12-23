@@ -246,6 +246,12 @@ export function MonitoringWeeklyReportPage() {
                             关联线索（非因果）：{(a.event_clues_summary as string[]).join('；')}
                           </div>
                         )}
+                        {a.incident_timing && (
+                          <div className="mt-1 text-xs text-dim">
+                            首次越线 {a.incident_timing.onset_period ?? '待核实'} · 触发期 {a.incident_timing.trigger_period}
+                            {a.incident_timing.limitation && <p>{a.incident_timing.limitation}</p>}
+                          </div>
+                        )}
                         {Number(a.unverifiable_event_count ?? 0) > 0 && (
                           <div className="mt-1 text-[11px] text-[var(--warn)]">
                             事件归属无法核实（已按安全边界停止跨上级事件关联）

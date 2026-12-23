@@ -8,6 +8,8 @@ from fastapi import FastAPI
 import pytest
 import uvicorn
 
+from app.db.base import SessionLocal
+from app.db.models_monitoring import MetricIncident
 from app.main import app
 from app.web import mount_web
 from tests.test_observation_revisions import C, watch_case  # noqa: F401
@@ -23,6 +25,19 @@ async def test_weekly_last_page_and_download(watch_case, tmp_path):
     out = Path(os.getenv("AGENTLAB_WEEKLY_OUT", tmp_path))
     out.mkdir(parents=True, exist_ok=True)
     static = FastAPI()
+
+    @static.post("/test-only/next-day/" + first.id)
+    async def publish_next_day():
+        from tests.test_monitoring_review_lifecycle import next_day
+        async with SessionLocal() as session:
+            before = await session.get(MetricIncident, first.id)
+        assert before.resolution_state == "rejected" and before.latest_period == first.latest_period
+        await next_day(watch_case, 1, normal=False)
+        async with SessionLocal() as session:
+            after = await session.get(MetricIncident, first.id)
+        assert after.latest_period == C
+        return {"id": after.id}
+
     mount_web(static, Path(os.environ["AGENTLAB_WEEKLY_DIST"]).resolve())
 
     async def local(scope, receive, send):
