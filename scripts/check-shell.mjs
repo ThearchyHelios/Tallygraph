@@ -9,6 +9,7 @@
 // 掐断 /api。所有非 GET 请求（主题切换会 PUT 设置）都在探针里应答，不写库。
 // 跑之前前端得起着（./scripts/dev.sh），默认连 5273。对别的实例（比如一份沙箱拷贝）跑时
 // 带上地址：AGENTLAB_WEB=http://localhost:<前端端口> node scripts/check-shell.mjs
+import { professionalNavigation } from './lib/navigation.mjs'
 import { chromium } from '../frontend/node_modules/playwright-core/index.mjs'
 
 const WEB = process.env.AGENTLAB_WEB ?? 'http://localhost:5273'
@@ -145,9 +146,15 @@ await section('导航', '=== 导航 ===', async () => {
 
   const box = await nav(page).boundingBox()
   check('导航宽 64px（w-16）', Math.round(box.width) === 64, `${box.width}`)
+  const everyday = await nav(page).locator('li > a[aria-keyshortcuts]').evaluateAll(links => links.map(link => link.getAttribute('href')))
+  check('日常导航优先显示工作、问数据、指标、监控、应用和管理',
+    everyday.join(',') === '/work,/chat,/metrics,/monitoring,/apps,/manage', everyday.join(','))
+  await nav(page).locator('[data-approval-badge]').waitFor({timeout: 8000})
+  check('日常导航仍有待审批直达入口', await nav(page).locator('[data-approval-badge]').isVisible())
+  await professionalNavigation(page)
   const labels = await nav(page).locator('li > a[aria-keyshortcuts] > span:not([aria-hidden])').allInnerTexts()
   const pages = ['问数据', '编排', '应用', '记录', '数据', '工具', '知识', '定时任务', '评测', '口径', '决策', '监控', '建模', '设置']
-  check('主导航完整列出所有页面，设置仍在最后', labels.join(',') === pages.join(','), labels.join(','))
+  check('专业导航完整列出原有页面，设置仍在最后', labels.join(',') === pages.join(','), labels.join(','))
   const keys = await nav(page).locator('li > a[aria-keyshortcuts]').evaluateAll((els) => els.map((el) => el.getAttribute('aria-keyshortcuts')))
   check('保留原有快捷键，决策、监控、建模分别用 ⌥D、⌥M、⌥B',
     keys.join(',') === 'Alt+1,Alt+2,Alt+9,Alt+3,Alt+4,Alt+5,Alt+6,Alt+8,Alt+0,Alt+L,Alt+D,Alt+M,Alt+B,Alt+7', keys.join(','))
@@ -282,6 +289,7 @@ await section('待审批徽标', '\n=== 待审批徽标 ===', async () => {
     const { ctx, page } = await open({ theme, state })
     await page.goto(`${WEB}/chat`)
     await waitNav(page)
+    await professionalNavigation(page)
     const badge = page.locator('[data-approval-badge]')
     await badge.waitFor({ timeout: 8000 })
     const b = await badge.boundingBox()
@@ -726,6 +734,7 @@ await section('离开前确认', '\n=== 离开前确认 ===', async () => {
     check('……守卫跟着撤了，页面自己的重定向不再被问', (await asks()) === 2, `${await asks()} 次 · ${chatAt}`)
     await regard()
 
+    await professionalNavigation(page)
     await nav(page).locator('a[href="/data"]').click()
     check('点左侧导航先问守卫（恰好一次），去向是 /data', await asked(3) && (await lastAsk()) === '/data', `${await asks()} 次 · ${await lastAsk()}`)
     await answer(false)
@@ -804,6 +813,7 @@ await section('离开前确认 · 面板开着时后退', '\n=== 离开前确认
   const { ctx, page } = await open({ state })
   await page.goto(`${WEB}/runs`)
   await waitNav(page)
+  await professionalNavigation(page)
   await nav(page).locator('a[href="/settings"]').click()
   await page.getByRole('tab', { name: '偏好设置' }).click()
   const actor = page.locator('#pref-actor')

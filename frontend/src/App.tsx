@@ -22,6 +22,7 @@ import type { Principal } from './typesApp'
 
 // 页面按需加载；外壳和导航始终可用，加载失败由现有错误边界提供恢复入口。
 const ChatPage = lazy(() => import('./pages/ChatPage').then((module) => ({ default: module.ChatPage })))
+const WorkPage = lazy(() => import('./pages/WorkPage').then(m => ({ default: m.WorkPage })))
 const StudioPage = lazy(() => import('./pages/StudioPage').then((module) => ({ default: module.StudioPage })))
 const RunsPage = lazy(() => import('./pages/RunsPage').then((module) => ({ default: module.RunsPage })))
 const ComparePage = lazy(() => import('./pages/runs/ComparePage').then((module) => ({ default: module.ComparePage })))
@@ -192,7 +193,7 @@ async function loadShellComponent(): Promise<{ default: ComponentType }> {
   const { Logo } = logoMod
   const {
     CommandPalette, ShortcutHelp, PAGES, flushThemePref, openShortcutHelp, toggleCommandPalette, toggleNotify,
-    toggleTheme, usePages, useTheme, visiblePages, waitedFor,
+    toggleTheme, usePages, useTheme, visiblePages, navigationPages, waitedFor,
   } = shellCommandsMod
   const { applyTheme, normalizeTheme } = themeMod
   const { composeTitle, flagAttention, notifyInBackground, notifySupported, paintFavicon, useSignals } = notifyMod
@@ -300,6 +301,8 @@ async function loadShellComponent(): Promise<{ default: ComponentType }> {
               <Suspense fallback={<PageLoading />}><Routes>
                 {/* 默认落到对话页：多数人要的是答案，画布留给要自己编排的人。使用者落到应用首页 */}
                 <Route path="/" element={<HomeRedirect />} />
+                <Route path="/work" element={<WorkPage />} />
+                <Route path="/manage" element={<WorkPage management />} />
                 <Route path="/chat" element={<ChatPage />} />
                 <Route path="/chat/:conversationId" element={<ChatPage />} />
                 <Route path="/studio" element={<StudioPage />} />
@@ -402,7 +405,7 @@ async function loadShellComponent(): Promise<{ default: ComponentType }> {
     if (personalAppsOn(me) && pathname.startsWith('/blueprints/')) return null
     // 企业决策审批深链：普通审批人可从待办卡直达单笔决策的审批与证据视图
     if (pathname.startsWith('/decisions/')) return null
-    if (pathname === '/metrics' && (me?.user_can_chat || me?.can_review_definitions)) return null
+    if (pathname === '/monitoring/maintenance' || pathname.startsWith('/monitoring/maintenance/')) return '/monitoring'
     const ok = visiblePages(me).some((p) => pathname === p.to || pathname.startsWith(`${p.to}/`))
     return ok ? null : '/apps'
   }
@@ -520,7 +523,7 @@ async function loadShellComponent(): Promise<{ default: ComponentType }> {
       <Link
         to="/"
         aria-label={live ? 'AgentLab 首页（有运行正在进行）' : 'AgentLab 首页'}
-        className="group relative mx-auto mb-2 mt-3 flex h-10 w-10 shrink-0 items-center justify-center rounded-lg outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-[var(--accent)] [@media(max-height:860px)]:mb-1 [@media(max-height:860px)]:mt-1 [@media(min-height:601px)_and_(max-height:860px)]:h-8 [@media(min-height:541px)_and_(max-height:600px)]:h-7 [@media(max-height:540px)]:my-1 [@media(max-height:540px)]:h-6"
+        className="group relative mx-auto mb-2 mt-3 flex h-10 w-10 shrink-0 items-center justify-center rounded-lg outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-[var(--accent)] [@media(max-height:860px)]:my-0 [@media(max-height:860px)]:h-6"
       >
         <Logo size={22} live={live} className="text-accent" title="" />
         <Tip>
@@ -532,14 +535,33 @@ async function loadShellComponent(): Promise<{ default: ComponentType }> {
   }
 
   function Nav({ stalled }: { stalled: CatalogCheck[] }) {
-    const pages = usePages()
+    const me = useAuth((s) => s.me)
+    const key = 'agentlab.navigation.' + JSON.stringify([me?.mode, me?.username])
+    return <Navigation key={key} preferenceKey={key} stalled={stalled} builder={atLeast(me, 'builder')} />
+  }
+
+  function Navigation({ stalled, preferenceKey, builder }: {
+    stalled: CatalogCheck[]; preferenceKey: string; builder: boolean
+  }) {
+    const [professional, setProfessional] = useState(() => {
+      try { return sessionStorage.getItem(preferenceKey) === 'professional' } catch { return false }
+    })
+    const pages = navigationPages(usePages(), professional)
+    const switchView = () => {
+      setProfessional(!professional)
+      try { sessionStorage.setItem(preferenceKey, professional ? 'daily' : 'professional') }
+      catch { /* Keep the switch usable with storage disabled. */ }
+    }
     // 导航项按可用高度均分收缩，底部任务和遥测始终留在视口内。提示和浮层向侧面展开。
     return (
       <nav aria-label="主导航" className="relative z-30 flex w-16 shrink-0 flex-col border-r bg-panel">
         <Suspense fallback={<BrandLink live={false} />}>
           <LazyBrandLink />
         </Suspense>
-        <div aria-hidden className="mx-4 mb-2 h-px shrink-0 bg-hairline [@media(max-height:860px)]:mb-1" />
+        <button type="button" className="mx-1 mb-1 h-6 shrink-0 [@media(max-height:860px)]:mb-0 rounded-md border bg-elev text-2xs text-dim hover:bg-hover focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+          aria-label={professional ? '切换到日常导航' : '切换到专业导航'} onClick={switchView}>
+          {professional ? '日常导航' : '专业导航'}
+        </button>
 
         <ul className="flex min-h-0 flex-col [@media(min-height:900px)]:gap-0.5">
           {pages.map((p) => (
@@ -568,14 +590,14 @@ async function loadShellComponent(): Promise<{ default: ComponentType }> {
                   </>
                 )}
               </NavLink>
-              {p.to === '/runs' && <ApprovalBadge />}
+              {builder && (p.to === '/runs' || p.to === '/work') && <ApprovalBadge />}
               {p.to === '/apps' && <AppsBadge />}
-              {p.to === '/decisions' && <DecisionBadge />}
+              {(p.to === '/decisions' || p.to === '/manage') && <DecisionBadge />}
             </li>
           ))}
         </ul>
 
-        <div className="mt-auto flex shrink-0 flex-col items-center gap-1.5 pb-2 pt-2 [@media(max-height:860px)]:gap-1 [@media(max-height:860px)]:pb-1 [@media(max-height:860px)]:pt-1 [@media(max-height:540px)]:gap-0.5 [@media(max-height:540px)]:py-1">
+        <div className="mt-auto flex shrink-0 flex-col items-center gap-1.5 pb-2 pt-2 [@media(max-height:860px)]:gap-0.5 [@media(max-height:860px)]:py-0.5">
           <div className="flex items-center gap-0.5">
             <NotifyToggle />
             <ThemeToggle />

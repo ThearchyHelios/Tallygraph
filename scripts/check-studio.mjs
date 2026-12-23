@@ -8,6 +8,7 @@
 // 跑之前前端得起着（./scripts/dev.sh），默认连 5273。对别的实例（比如一份沙箱拷贝）跑时
 // 带上地址：AGENTLAB_WEB=http://localhost:<前端端口> node scripts/check-studio.mjs
 import { readFileSync } from 'node:fs'
+import { professionalNavigation } from './lib/navigation.mjs'
 import { chromium } from '../frontend/node_modules/playwright-core/index.mjs'
 
 const WEB = process.env.AGENTLAB_WEB ?? 'http://localhost:5273'
@@ -2148,6 +2149,7 @@ await section('有未保存改动时换工作流：换页之前问，只问一�
   // 去别的页不拦：画布还在 store 里，回来还是它
   await S(page, () => window.__studio.getState().updateNode('lookup', { label: '背景检索（又没存）' }))
   await page.waitForTimeout(150)
+  await professionalNavigation(page)
   await page.locator('nav[aria-label="主导航"] a[href="/runs"]').click()
   await page.waitForTimeout(500)
   check('去别的页不问', await ask.count() === 0 && here() === '/runs', here())
@@ -2180,6 +2182,7 @@ await section('有未保存改动时换工作流：换页之前问，只问一�
     s.updateNode(n.id, { label: `${n.data.label}（没存）` })
   })
   const toRuns = async () => {
+    await professionalNavigation(page)
     await page.locator('nav[aria-label="主导航"] a[href="/runs"]').click()
     await page.waitForFunction(() => location.pathname === '/runs', null, { timeout: 3000 }).catch(() => {})
     await page.waitForTimeout(400)

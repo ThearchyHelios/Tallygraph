@@ -53,6 +53,7 @@
 // 所有写请求都被拦在浏览器里，不碰任何库。
 // 跑之前前端得起着（./scripts/dev.sh），默认连 5273。对别的实例（比如一份沙箱拷贝）跑时
 // 带上地址：AGENTLAB_WEB=http://localhost:<前端端口> node scripts/check-chat.mjs
+import { professionalNavigation } from './lib/navigation.mjs'
 import { chromium } from '../frontend/node_modules/playwright-core/index.mjs'
 import { mkdirSync, readFileSync } from 'node:fs'
 import { ISSUE, RECALL, RECONCILE, WHOLE, WHOLE_LABELS, ledgerOf, metricDetail, reconciledOf } from './ledger-fixtures.mjs'
@@ -3563,6 +3564,7 @@ for (const theme of THEMES) {
     })
     const getsBefore = log.sourceGets
     // 站内跳走再回来：页面重新挂载，不整页刷新
+    await professionalNavigation(page)
     await page.locator('nav[aria-label="主导航"] a[href="/runs"]').click()
     await page.waitForURL((u) => u.pathname.startsWith('/runs'), { timeout: 5000 }).catch(() => {})
     await page.locator('nav[aria-label="主导航"] a[href^="/chat"]').first().click()
@@ -3572,6 +3574,7 @@ for (const theme of THEMES) {
     check('别处刚加的库出现在首屏的标签里', await page.locator('[data-scope-chip="ds-new"]').waitFor({ timeout: 5000 })
       .then(() => true, () => false))
     const freshGets = log.sourceGets
+    await professionalNavigation(page)
     await page.locator('nav[aria-label="主导航"] a[href="/runs"]').click()
     await page.waitForURL((u) => u.pathname.startsWith('/runs'))
     await page.locator('nav[aria-label="主导航"] a[href^="/chat"]').first().click()

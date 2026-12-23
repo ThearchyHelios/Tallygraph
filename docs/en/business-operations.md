@@ -63,3 +63,9 @@ Check two payments from one person and an excluded transaction. Add valid paymen
 Start with pending incidents, adjust tracking in My watches or review business results in Overview. Diagnosis, plans, weekly reports and review history appear within those tasks. Recovered incidents can still need review. Completed items remain available in history.
 
 Verify that incidents with identical timestamps remain reachable across pages using the follow-up filter. Pagination follows the displayed time order. Completing follow-up preserves the original record and evidence.
+
+## Finding work by responsibility
+
+Daily navigation presents My work, Ask, Metrics, Monitoring and Apps according to permissions. Builders and administrators can also reach specialist tools in Management. Existing links, shortcuts and commands remain valid. Switching to professional navigation expands the tools for this account in the current session.
+
+Review assignments, incidents, modeling confirmations and definition reviews in My work. Retry an unavailable section independently. Open the original page for the full queue beyond the recent items.

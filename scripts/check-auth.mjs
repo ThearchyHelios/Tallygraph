@@ -24,6 +24,7 @@
 //
 //   node scripts/check-auth.mjs
 // 对别的实例跑时带上地址：AGENTLAB_WEB=http://localhost:<前端端口> node scripts/check-auth.mjs
+import { professionalNavigation } from './lib/navigation.mjs'
 import { chromium } from '../frontend/node_modules/playwright-core/index.mjs'
 import { resolveChrome } from './lib/env.mjs'
 
@@ -182,10 +183,17 @@ const userNav = ['应用:/apps', '监控:/monitoring', '建模:/modeling', '设�
 const fullNav = ['问数据:/chat', '编排:/studio', '应用:/apps', '记录:/runs', '数据:/data', '工具:/tools',
   '知识:/knowledge', '定时任务:/schedules', '评测:/evals', '口径:/ledger/calibers', '决策:/decisions',
   '监控:/monitoring', '建模:/modeling', '设置:/settings']
+const everyday = ['我的工作:/work', '监控:/monitoring', '应用:/apps']
+const withMetrics = ['我的工作:/work', '问数据:/chat', '指标:/metrics', '监控:/monitoring', '应用:/apps']
 async function checkNav(page, name, expected) {
+  const allowed = expected === fullNav ? [...withMetrics, '管理:/manage'] : expected === userNav ? everyday : withMetrics
+  const regular = await nav(page).locator('li > a[aria-keyshortcuts]').evaluateAll((links) =>
+    links.map((link) => link.querySelector('span:not([aria-hidden])')?.innerText + ':' + link.getAttribute('href')))
+  check('日常导航按授权展示业务入口', regular.join(',') === allowed.join(','), regular.join(','))
+  await professionalNavigation(page)
   const actual = await nav(page).locator('li > a[aria-keyshortcuts]').evaluateAll((links) =>
     links.map((link) => link.querySelector('span:not([aria-hidden])')?.innerText + ':' + link.getAttribute('href')))
-  check(name, actual.join(',') === expected.join(','), actual.join(','))
+  check('专业导航 · ' + name, actual.join(',') === expected.join(','), actual.join(','))
 }
 
 await section('没登录：送到登录页，登录后回原处', async () => {
@@ -379,6 +387,7 @@ for (const who of ['user', 'builder']) {
       permissions = new Promise((resolve) => { release = resolve })
       const requested = page.waitForRequest('**/api/modeling/workspaces', { timeout: 6000 })
       if (action === '进入') {
+        await professionalNavigation(page)
         await nav(page).locator('a[href="/modeling"]').click()
         await page.getByRole('button', { name: '新建建模空间', exact: true }).click()
       } else await page.getByRole('button', { name: '刷新', exact: true }).click()

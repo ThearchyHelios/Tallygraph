@@ -14,6 +14,7 @@
 //   PUBLISH_ONLY=choice,老后端 只跑段名里含这些字的段
 //   PUBLISH_SHOTS=<目录>      几处界面各截一张亮、暗（含 360px）
 import { mkdirSync } from 'node:fs'
+import { professionalNavigation } from './lib/navigation.mjs'
 import { chromium } from '../frontend/node_modules/playwright-core/index.mjs'
 
 const WEB = process.env.AGENTLAB_WEB ?? 'http://localhost:5273'
@@ -1895,6 +1896,7 @@ await section('点名的模型接入：在设置里删了接入，回到画布�
   await waitFor(page, async () => state.validates > 0)
   check('起初点名的接入启用着：没有接入问题', (await providerIssues()).length === 0)
   const before = state.validates
+  await professionalNavigation(page)
   await page.locator('nav[aria-label="主导航"] a[href="/settings"]').click()
   await page.locator('[data-provider="demo-main"]').waitFor()
   await page.getByRole('button', { name: '删除模型接入 demo-main' }).click()
@@ -1908,6 +1910,7 @@ await section('点名的模型接入：在设置里删了接入，回到画布�
     `${before} → ${state.validates} · ${said.join(' | ').slice(0, 100)}`)
   // 接入表没再变：来回切页不重复校验
   const settled = state.validates
+  await professionalNavigation(page)
   await page.locator('nav[aria-label="主导航"] a[href="/settings"]').click()
   await page.locator('[data-provider="demo-off"]').waitFor()
   await page.evaluate(() => history.back())

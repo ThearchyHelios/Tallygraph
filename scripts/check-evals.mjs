@@ -29,6 +29,7 @@
 //   AGENTLAB_WEB=http://localhost:<前端端口> AGENTLAB_API=http://localhost:<后端端口>/api node scripts/check-evals.mjs
 // CHECK_ONLY=加题,发起 只跑段名里含这些字的段。
 import { mkdirSync } from 'node:fs'
+import { professionalNavigation } from './lib/navigation.mjs'
 import { chromium } from '../frontend/node_modules/playwright-core/index.mjs'
 
 const WEB = process.env.AGENTLAB_WEB ?? 'http://localhost:5273'
@@ -546,6 +547,7 @@ const hasHumanValue = (exps) => (exps ?? []).some((e) => ['value', 'values', 'ex
 
 await section('导航：评测在设置前面、⌥0；使用者看不到', async () => {
   const builder = await open('/chat', { state: freshState({ me: BUILDER }) })
+  await professionalNavigation(builder.page)
   const nav = builder.page.locator('nav[aria-label="主导航"]')
   await nav.waitFor()
   const labels = await nav.locator('li > a[aria-keyshortcuts] > span:not([aria-hidden])').allInnerTexts()
@@ -557,6 +559,7 @@ await section('导航：评测在设置前面、⌥0；使用者看不到', asyn
   check('⌥0 切到评测页', await builder.page.waitForURL(/\/evals(\?|$)/, { timeout: 5000 }).then(() => true, () => false), builder.page.url())
 
   const user = await open('/apps', { state: freshState({ me: USER }) })
+  await professionalNavigation(user.page)
   const uNav = user.page.locator('nav[aria-label="主导航"]')
   await uNav.waitFor()
   check('使用者：导航里没有「评测」', await uNav.locator('a[href="/evals"]').count() === 0,

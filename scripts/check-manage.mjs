@@ -12,6 +12,7 @@
 //   AGENTLAB_WEB=http://localhost:<前端端口> AGENTLAB_API=http://localhost:<后端端口>/api node scripts/check-manage.mjs
 // 截图：CHECK_SHOTS=/某个目录 时把关键状态存下来；CHECK_THEME=light 换浅色跑一遍。
 import { readFileSync } from 'node:fs'
+import { professionalNavigation } from './lib/navigation.mjs'
 import { chromium } from '../frontend/node_modules/playwright-core/index.mjs'
 
 const WEB = process.env.AGENTLAB_WEB ?? 'http://localhost:5273'
@@ -439,6 +440,7 @@ await section('设置 · 偏好', async () => {
   await shot(page, 'prefs-dirty')
 
   // 左侧导航离开：先问
+  await professionalNavigation(page)
   await page.locator('nav a[href="/tools"]').first().click()
   await page.waitForTimeout(300)
   check('有未保存的改动时点导航先问', (await dialog(page).innerText().catch(() => '')).includes('还没保存'))

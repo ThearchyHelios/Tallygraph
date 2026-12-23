@@ -4,7 +4,7 @@ import type { NavigateFunction } from 'react-router-dom'
 import { create } from 'zustand'
 import {
   Activity, BookOpen, CalendarClock, Database, FlaskConical, Gauge, History, Layers,
-  LayoutGrid, MessageSquare, Network, Scale, Settings, Wrench,
+  Inbox, LayoutGrid, ListChecks, MessageSquare, Network, Scale, Settings, SlidersHorizontal, Wrench,
 } from 'lucide-react'
 import { ApiError, api } from '../api/client'
 import { atLeast, loginOn, prefsLocalOnly, useAuth } from '../store/auth'
@@ -55,16 +55,29 @@ export const PAGES: PageDef[] = [
   // 业务建模与维护中心：多文档联合理解、业务确认队列、独立对账发布与日常变更维护
   { to: '/modeling', label: '建模', hint: '上传业务文档与数据联合建模、待我确认、试算对账及日常口径维护', icon: Network, shortcut: 'Alt+B', keywords: 'modeling business ontology caliber 业务建模 建模 待我确认 试算 对账 口径升级 日常维护' },
   { to: '/settings', label: '设置', hint: '模型接入、访问密钥、Harness 运行时与偏好', icon: Settings, shortcut: 'Alt+7', keywords: 'settings provider harness webhook permissions 权限 外部接入 开放协议 访问密钥 模型 署名 主题 偏好' },
+  { to: '/work', label: '我的工作', hint: '查看待办、异常和需要核对的指标', icon: Inbox, shortcut: 'Alt+W', keywords: 'work 工作台 待我确认 待办 复核 审核' },
+  { to: '/metrics', label: '指标', hint: '查找、对比和维护有权使用的口径', icon: ListChecks, shortcut: 'Alt+I', keywords: 'metrics 指标目录 业务语义 对比 口径 建议' },
+  { to: '/manage', label: '管理', hint: '维护数据、指标、监控和发布设置', icon: SlidersHorizontal, shortcut: 'Alt+G', keywords: 'manage 管理 维护 数据 建模 发布' },
 ]
 
-/**
- * 使用者可以进入应用、监控、建模和个人设置。管理员允许提问时增加问数据入口。
- * 搭建者、管理员和关闭登录的实例显示完整导航。各页面按权限决定可用操作。
- */
+export function canBrowseDefinitions(me: Principal | null | undefined): boolean {
+  return atLeast(me, 'builder') || !!me?.user_can_chat || !!me?.can_review_definitions
+}
+
+/** Route eligibility and the command palette must not depend on the selected sidebar. */
 export function visiblePages(me: Principal | null | undefined): PageDef[] {
   if (!loginOn(me) || atLeast(me, 'builder')) return PAGES
-  const keep = new Set(['/apps', '/monitoring', '/modeling', '/settings', ...(me?.user_can_chat ? ['/chat'] : [])])
+  const keep = new Set(['/work', '/apps', '/monitoring', '/modeling', '/settings'])
+  if (me?.user_can_chat) keep.add('/chat')
+  if (canBrowseDefinitions(me)) keep.add('/metrics')
   return PAGES.filter((p) => keep.has(p.to))
+}
+
+const daily = ['/work', '/chat', '/metrics', '/monitoring', '/apps', '/manage']
+const hubs = new Set(['/work', '/metrics', '/manage'])
+export function navigationPages(pages: PageDef[], professional: boolean): PageDef[] {
+  if (professional) return pages.filter(page => !hubs.has(page.to))
+  return daily.flatMap(path => pages.filter(page => page.to === path))
 }
 
 export function usePages(): PageDef[] {

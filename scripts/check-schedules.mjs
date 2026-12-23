@@ -31,6 +31,7 @@
 // 对别的实例跑时带上地址：AGENTLAB_WEB=http://localhost:<前端端口> AGENTLAB_API=http://localhost:<后端端口>/api …
 // SCHEDULES_SHOTS=<目录> 时亮暗两套各截几张，供人眼复核；CHECK_ONLY=列表,新建 只跑段名里含这些字的段。
 import { mkdirSync } from 'node:fs'
+import { professionalNavigation } from './lib/navigation.mjs'
 import { chromium } from '../frontend/node_modules/playwright-core/index.mjs'
 
 const WEB = process.env.AGENTLAB_WEB ?? 'http://localhost:5273'
@@ -1468,6 +1469,7 @@ await section('新建：离开前确认', async () => {
   const { page, errors } = await open('/schedules/new')
   await page.locator('[data-schedule-form]').waitFor()
   await page.locator('[data-field="name"]').fill('半截')
+  await professionalNavigation(page)
   await page.locator('nav[aria-label="主导航"] a[href="/runs"]').click()
   const dialog = page.locator('[role="dialog"]')
   check('改了一半离开：先问一句', await dialog.waitFor({ timeout: 3000 }).then(() => true, () => false)
