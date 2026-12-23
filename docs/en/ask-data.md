@@ -2,29 +2,39 @@ English | [Simplified Chinese](../zh-CN/ask-data.md)
 
 # Ask Data and Copilot
 
-This page covers the Ask Data page and Copilot: what happens after you ask a question, how to check the numbers in an answer, and how Copilot looks at tables and checks its own work. Copilot is the model that generates and edits workflows from natural language. It is for people who use Ask Data and for builders. The user interface is currently available in Simplified Chinese only.
-
 ## Ask a question
 
-1. Open the Ask Data page and ask in natural language.
-2. If the assistant asks for clarification, select an option or supply the missing details before it queries the data.
-3. When the answer contains numbers, it goes out through a report-writer node, and each segment opens to its provenance (see [Evidence and Issuance](evidence.md)).
+Open **Ask Data**, select the data sources and specify a metric, period and business scope. For example, ask for last week’s total receipts in East China. You can send the question directly or check the definition first. Conversations are saved and can be shared by link.
 
-Conversations are saved and can be shared by link.
+The interface is in Simplified Chinese. The calendar and reply rules recognize Chinese expressions. See the [Chinese guide](../zh-CN/ask-data.md) for phrases you can use directly.
+
+## Check definitions before asking
+
+1. Select **Look up definitions** beside the question box. Search by name, alias or source. The directory shows definitions available to you within the current scope. Pick one and select **View details** to read it, or pick two and select **Compare two** to compare. Reading the descriptions runs no business data query.
+2. Check the source, version, included records, what gets counted and how. For example, “ticket volume” could count all support tickets or only resolved tickets. Select **Show only differences and missing details** to show differences and missing details. **Unspecified** means information is missing. Ask the maintainer about rows marked **Needs review**. Matching descriptions alone cannot establish that two definitions give the same results.
+3. Select **Ask using this definition** or choose the left or right definition in the comparison. Look for **Selected for this question** beside the question box. An empty box fills with the name. An existing draft stays intact. Include the name or alias, add the dates and scope, then send. Before sending, select **Clear selection** to remove the selection and keep the text. The selection applies to this question only and leaves team defaults unchanged.
+
+If a definition has no business date, ask for the value without a period. For example, a member register may only support counting members across the registered records. The answer states that no date filter was applied. To ask about yesterday or a monthly trend, select a definition with a business date.
 
 ## Confirm the reporting criteria
 
-The calendar and reply rules currently recognize Chinese expressions. See the [Chinese guide](../zh-CN/ask-data.md) for phrases you can use directly.
+If several definitions match after you send a question, the assistant may ask you to choose before it queries the data. Select **View full details** to review options A and B. With more than two matches, use the menus to change the pair. **Choose A** or **Choose B** sends your choice immediately and continues the original question. If the buttons are disabled, check for an unsent draft or another selection in the question box. You may still need to specify dates or grouping.
 
 Suppose your team defines active members as distinct members. Ask for recent active members by day or by week. Give the last two complete calendar weeks as the date range, then select weekly grouping. Request a total for the whole range to count distinct members again. Adding weekly counts would count anyone active in both weeks twice.
 
-- **Dates** use the metric’s published time zone and business day cutoff. The default is midnight in Shanghai. With a 6 am cutoff, a request at 5 am for today uses the preceding calendar date. Both endpoints are included. Weeks start on Monday. The last seven days include today, while the last seven complete days end yesterday. The current month ends on the day of the question.
-- **Definitions** come from enabled metrics available within your authorized scope. If a shared alias refers to either all tickets or resolved tickets, check the names before selecting. You can reply by position. A request for clarification runs no query. If a published definition and an independent metric both match, check the report name and source. The former uses the pinned version with its declared time zone, entities and supported periods. The latter uses the selected metric card.
+- **Dates** depend on the question calendar shown under **Question date and day cutoff**. With a 6 am cutoff, a request at 5 am for today uses the preceding calendar date. Check **Date basis** to see how records are assigned to dates. Independent metrics default to midnight in Shanghai when no question calendar is set. Both endpoints are included. Weeks start on Monday. The last seven days include today, while the last seven complete days end yesterday. The current month ends on the day of the question.
+- **Definitions** may include both a published definition and an independent metric. Check the report name and source. A published definition uses the selected version with its declared time zone, entities and supported periods. An independent metric uses its metric card. Check the notes to see whether the grouping is fixed or a default.
 - **Filters** work best with registered business names. If an exclusion is unclear, specify which members to include. A directory listing two regions may be incomplete.
-- **Follow-ups** can amend the grouping or date range of the immediately preceding question. You can refresh before replying. Restate the question if you switch accounts or data sources. A changed, disabled or revoked metric requires a fresh check.
-- **Verification** starts with the displayed dates, grouping and metric version. Click a number to inspect its source. Missing periods remain gaps. Values from other dates cannot fill an empty interval.
+- **Follow-ups and retries** can use the preceding question in the same conversation. You can refresh before replying. Retrying under the same account and scope checks the selected definition and your access again. If the version changed, was disabled or is no longer available to you, refresh the directory and select an available definition. After changing accounts or data sources, ask a new question. If a definition is missing, clear the search and ask the maintainer to verify access.
 
 These rules cover single-window questions. For fiscal calendars, cross-period comparisons, multiple dimensions and attribution, supply the business dates and comparison basis explicitly. See [Configuration](configuration.md#model-access) for model setup.
+
+## Check numbers in an answer
+
+Start with the dates, grouping and metric version. Missing periods remain gaps. Values from other dates cannot fill an empty interval.
+
+- **Number sources** explain how a value was calculated. Select a cited number in the report to inspect the calculation and available sources. See [Evidence and Issuance](evidence.md).
+- **Comparison with published definitions** shows how this calculation relates to a team definition. For eligible exploratory answers, results appear after the run finishes. Open **Definition** in the evidence panel. Check whether the system proved equivalent data retrieval, the assistant used a specific version, or a definition was merely related. A cited number can have no match or no comparison. Even with proven equivalence, check that the definition answers your question.
 
 ## What happens in a turn
 

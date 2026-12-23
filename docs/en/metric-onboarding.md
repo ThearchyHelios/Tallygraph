@@ -27,6 +27,12 @@ Save a separate historical report with columns named `period` and `expected_valu
 
 If one member appears in two branches, deduplicate again across branches for the overall count. Adding branch counts may overstate the total. You cannot assign the overlap directly to either branch as a contribution.
 
+## Check the published metric with a business question
+
+In **Ask Data**, select **Look up definitions** beside the question box and search for the monthly active users metric. People with access to the **Definitions** page can also read and compare definitions there. If names repeat, compare two entries and check the source, version and calculation. This example needs distinct members. A row count would treat the three May records for one member as three people. If the counted object is marked **Unspecified**, ask the maintainer to confirm it.
+
+In **Ask Data**, choose the version under **Look up definitions** and ask for monthly active users in April 2026, then again for May 2026. The sample covers only S1. Check your selection and scope before each send. Compare the answers with the independent report. Expect two members in April and one in May. Reading the definition checks the rule. Reconciliation checks the actual numbers. See [Ask Data and Copilot](ask-data.md) and the [Chinese sample questions](../zh-CN/metric-onboarding.md).
+
 ## Choose a different metric definition
 
 | Business question | What the builder should confirm | What to check |
