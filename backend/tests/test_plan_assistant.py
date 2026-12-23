@@ -44,3 +44,31 @@ async def test_offline_must_never_return_synthetic_advice(tmp_path):
         with pytest.raises(RuntimeError, match="真实模型"):
             await assist(session, mode="extract", metric=metric, catalog=[metric], message="调查挂号等待时长",
                          document="", draft={}, history=[], feedback=[])
+
+
+def _suggest(node):
+    raw = {"reply": "供核对", "references": ["m1"],
+           "proposal": {"title": "区域复核", "nodes": [{"id": "a", "label": "按渠道", **node}]}}
+    return _answer(json.dumps(raw), {"m1": "按渠道核算销售额。"},
+                   catalog=[{"key": "total", "dimensions": [{"key": "channel"}]}, {"key": "net"}])
+
+
+@pytest.mark.parametrize("node", [
+    {"kind": "dimension", "dimension": "not_visible"},
+    {"kind": "hypothesis", "evidence_key": "cross_source"},
+    {"kind": "hypothesis", "evidence_key": "total"},
+    {"kind": "hypothesis", "source": "unknown"},
+    {"kind": "investigation", "parent_id": "a"},
+    {"kind": "formula", "operands": ["net", "net"]},
+    {"kind": "formula", "operands": ["net", "total"]},
+    {"kind": "formula", "operands": ["net", "missing"]},
+    {"kind": "hypothesis", "threshold": "2"},
+])
+def test_draft_never_binds_unknown_keys_or_cites_invented_material(node):
+    with pytest.raises(ValueError):
+        _suggest(node)
+
+
+def test_draft_uses_business_quote_selected_from_source():
+    result = _suggest({"kind": "dimension", "dimension": "channel", "source": "m1"})
+    assert result["proposal"]["nodes"][0]["source"] == "按渠道核算销售额。"

@@ -19,10 +19,11 @@ pytestmark = pytest.mark.asyncio(loop_scope="module")
 @pytest_asyncio.fixture(loop_scope="module")
 async def live(tmp_path):
     model = os.environ["AGENTLAB_PLAN_LIVE_MODEL"]
-    assert model and model != "mock"
+    port = int(os.getenv("AGENTLAB_PLAN_LIVE_PORT", "1234"))
+    assert model and model != "mock" and 0 < port < 65536
     async with isolated_sqlite_app_db(tmp_path) as session:
         session.add(Provider(name="local-plan-acceptance", kind="openai_compatible", default_model=model,
-                             base_url="http://127.0.0.1:1234/v1", enabled=True))
+                             base_url=f"http://127.0.0.1:{port}/v1", enabled=True))
         await session.commit()
 
         async def ask(mode, metric, message, *, document="", history=(), draft=None, catalog=(), feedback=()):
@@ -56,3 +57,30 @@ async def test_extract(live, metric, message, doc, term):
     assert result["proposal"] is None and result["questions"]
     assert term in json.dumps(result["questions"], ensure_ascii=False)
     assert doc in result["references"]
+
+
+@pytest.mark.parametrize("metric,dim,goal,answer", [
+    (RETAIL, "channel", "销售额下滑，优先按渠道查看。", "采用日报不扣退款。再添加一个人工核查缺货的假设。"),
+    (MEMBERS, "area", "想了解月活下降，按大区对比。", "月活按登录。再加一个人工核实活动结束的假设。"),
+])
+async def test_create(live, metric, dim, goal, answer):
+    result = await live("create", metric, answer, history=[
+        {"role": "user", "content": goal}, {"role": "assistant", "content": "请明确统计口径。"},
+    ])
+    draft = result["proposal"]
+    assert draft and draft["objective"]
+    assert any(n["kind"] == "dimension" and n["dimension"] == dim for n in draft["nodes"])
+    assert any(n["kind"] == "hypothesis" and n["countercheck"] and not n["evidence_key"] for n in draft["nodes"])
+
+
+async def test_create_evidenced_math_without_technical_inputs(live):
+    catalog = [item("transactions", "支付笔数", "笔"), item("mean_order", "客单价", "元"),
+               item("cancelled", "取消笔数", "笔")]
+    result = await live("create", RETAIL,
+                        "核查昨日销售额下滑。用支付笔数乘客单价拆解销售额。提出假设，取消笔数增加可能影响销售额，请补充反例检查。",
+                        catalog=catalog)
+    nodes = result["proposal"]["nodes"]
+    assert any(n["kind"] == "formula" and n["operation"] == "product" and
+               set(n["operands"]) == {"transactions", "mean_order"} for n in nodes)
+    assert any(n["kind"] == "hypothesis" and n["evidence_key"] == "cancelled"
+               and n["evidence_direction"] == "rise" and n["countercheck"] for n in nodes)
