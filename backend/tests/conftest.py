@@ -153,6 +153,24 @@ def unpublished_workspace():
 
 
 @pytest.fixture
+async def temporary_app_grants():
+    """登记本例新建的应用，结束时收回其授权，避免「所有人」影响后续账号的可见列表。"""
+    from sqlalchemy import delete
+
+    from app.db.base import SessionLocal
+    from app.db.models import AppGrant
+
+    app_ids: set[str] = set()
+    try:
+        yield app_ids
+    finally:
+        if app_ids:
+            async with SessionLocal() as session:
+                await session.execute(delete(AppGrant).where(AppGrant.app_id.in_(app_ids)))
+                await session.commit()
+
+
+@pytest.fixture
 async def scratch_source():
     """测试里建的 SQLite 数据源：source_id = await scratch_source("shop", 库文件路径, options={...})。同名的旧源先删掉（连同
     它的数据目录、剖析和现查缓存，tests/fixtures/sources.sqlite_source），测试结束时再删一遍、清掉现查缓存（forget_source）。

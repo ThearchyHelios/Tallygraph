@@ -113,9 +113,10 @@ async def test_a_grant_to_a_group_reaches_the_people_in_it():
         assert (wf, 1) not in await usable_calibers(session, erin)
 
 
-async def test_a_grant_to_everyone_reaches_anyone_with_an_identity():
+async def test_a_grant_to_everyone_reaches_anyone_with_an_identity(temporary_app_grants):
     wf = await _workflow()
     app = await _app({"alias": "week", "workflow_id": wf, "version": 1})
+    temporary_app_grants.add(app)
     await _grant(app, EVERYONE, "", "use")
 
     async with SessionLocal() as session:
@@ -219,9 +220,10 @@ async def test_a_grant_on_an_app_that_does_not_pin_this_version_grants_nothing()
 # 没有主体、停用、没有授权
 # --------------------------------------------------------------------------
 
-async def test_without_a_subject_there_is_no_caliber_authorization():
+async def test_without_a_subject_there_is_no_caliber_authorization(temporary_app_grants):
     wf = await _workflow()
     app = await _app({"alias": "week", "workflow_id": wf, "version": 1})
+    temporary_app_grants.add(app)
     await _grant(app, EVERYONE, "", "manage")  # 所有人都有，但没有主体的人不算
 
     async with SessionLocal() as session:

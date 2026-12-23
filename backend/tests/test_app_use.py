@@ -311,9 +311,10 @@ async def test_auto_views_launch_when_the_page_opens(client):
 # --------------------------------------------------------------------------
 
 
-async def test_login_off_allows_everything(client):
+async def test_login_off_allows_everything(client, temporary_app_grants):
     wf, hash_ = await workflow(EXPENSE)
     app_id = await published_app(client, expense_spec(wf, hash_))
+    temporary_app_grants.add(app_id)
     detail = (await client.get(f"/api/apps/{app_id}")).json()
     assert detail["my_role"] == "manage" and detail["draft_bindings"] == {"slots": {}}
     grants = await client.put(f"/api/apps/{app_id}/grants", json={"items": [
