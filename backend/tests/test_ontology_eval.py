@@ -1,4 +1,4 @@
-"""Wave 1-c 单元测试：三源虚构制造库确定性生成、ontology_suite.json 导入、零人工填数门禁、gold 试算与调查过程评分。"""
+"""三源虚构制造库确定性生成、ontology_suite.json 导入、零人工填数门禁、gold 试算与调查过程评分。"""
 from __future__ import annotations
 
 import json
@@ -36,7 +36,7 @@ def test_multi_source_ontology_builder_is_byte_deterministic(tmp_path):
 
 
 def test_human_value_keys_and_invalid_investigation_fields_are_rejected():
-    # 严禁在 reconcile / cochange / investigation 期望里手填判定、数值或驱动段（评测-D4）
+    # 严禁在 reconcile / cochange / investigation 期望里手填判定、数值或驱动段
     for bad_exp in (
         {"kind": "verdict", "op": "reconcile", "params": {"measure": "a", "target_measure": "b"}, "verdict": "diverged"},
         {"kind": "verdict", "op": "cochange", "params": {"period": "d", "measure": "a", "driver_measure": "b"}, "judgement": "co_anomalous"},
@@ -199,7 +199,7 @@ def test_score_grades_ontology_investigation_source_health_and_new_verdicts():
 
 
 def test_ontology_tools_variant_preset_fingerprint_and_copilot_ablation():
-    """W3-b.1：ontology_tools 预设对照、指纹兼容（开着时与历史完全一致）与助手关断门禁。"""
+    """ontology_tools 预设对照、指纹兼容（开着时与历史完全一致）与助手关断门禁。"""
     from app.api import copilot, evals
     from app.eval import compare, variants
 
@@ -248,7 +248,7 @@ def test_ontology_tools_variant_preset_fingerprint_and_copilot_ablation():
 
 
 def test_template_twelve_validates_and_publishes_as_governed():
-    """W3-b.2：内置模板「⑫ 跨源指标异动与对账诊断」通过图校验并可直接按受管级别发布。"""
+    """内置模板「⑫ 跨源指标异动与对账诊断」通过图校验并可直接按受管级别发布。"""
     import copy
 
     from app.engine.governance import publish_issues

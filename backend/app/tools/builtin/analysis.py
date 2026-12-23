@@ -1,4 +1,4 @@
-"""agent 分析工具（docs/design/analysis-round/00-总方案.md §3.2）：变化拆解、波动基线、趋势、差异检验、可比性检查，一个算子
+"""agent 分析工具：变化拆解、波动基线、趋势、差异检验、可比性检查，一个算子
 一个工具（名字取 contract.TOOL_NAMES），参数各自聚焦，模型少写错。
 
 - **参数只有「算什么」**：引用本节点查过的结果（query: "Q3"，和交回模型的「【证据 Q3】」同一个编号）、列的角色、期次、
@@ -22,7 +22,7 @@ from app.tools.registry import ToolContext, ToolGuide, register
 
 CATEGORY = "分析"
 
-#: 「分析方法」：五个分析工具共用，绑了任一个就注入 system（第 2 波定稿为第二版）。改了方法就改 id 里的版本号：评测的
+#: 「分析方法」：五个分析工具共用，绑了任一个就注入 system（第二版）。改了方法就改 id 里的版本号：评测的
 #: prompt_fingerprint 认得出提示词变了
 ANALYSIS_METHOD_PROMPT = """\
 # 分析方法（平台内置，用分析工具时照这个做）

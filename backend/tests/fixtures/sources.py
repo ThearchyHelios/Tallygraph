@@ -1,7 +1,7 @@
 """测试里建的数据源，用完就删。
 
 数据源表在每个测试进程的测试库里是共用的：留下来的源会出现在助手的数据源清单里（50 张表的合成库还会
-触发挑表、多一次模型调用），别的用例的结果就跟着执行顺序变。阶段 1B 就是这样被绊过一次。
+触发挑表、多一次模型调用），别的用例的结果就跟着执行顺序变。
 删数据源时它的数据目录随外键级联删除（测试库开着 PRAGMA foreign_keys=ON）。
 
 分析相关的用例都建名叫 shop 的源（sqlite_source / forget_source，tests/conftest.py 的 scratch_source 夹具按它们建、按它们删）：
@@ -69,7 +69,7 @@ async def forget_source(source_id: str | None = None, *, name: str | None = None
 
 
 async def introspect_now(client, source_id: str, *, expect: int = 202) -> dict:
-    """探查结构并等它做完（探查是后台任务：POST /introspect 回 202 和任务，next-round 03 A1），返回数据源此刻的样子
+    """探查结构并等它做完（探查是后台任务：POST /introspect 回 202 和任务），返回数据源此刻的样子
     （DataSourceOut）。expect 不是 202 时只发请求、断言状态码，返回响应体。"""
     from app.data import introspect_jobs
 

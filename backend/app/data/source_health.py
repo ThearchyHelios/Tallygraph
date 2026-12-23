@@ -1,4 +1,4 @@
-"""跨数据源健康与漂移快速探针（source_health，W1-b）。
+"""跨数据源健康与漂移快速探针（source_health）。
 
 用于指标异动与跨源穿透时的第 1 顺位核查（先排数，后归因）：
 1. 读取 `SourceChange` 待处理变化记录（`date_stalled`、`date_gap`、`volume_drop`、`rows_drop`、`codes_new`、

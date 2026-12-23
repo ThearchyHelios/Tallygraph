@@ -22,13 +22,13 @@
     [[v:A<n>.r<行>.<列>]]           分析结论结果表里的一格；[[table:A<n> …]] 整表，表头写结果表的列名
     [[see:<ref>,<ref>…]]           依据：挂在句末，不渲染
 
-分析结论（docs/design/analysis-round/）在台账里是 kind analysis 的条目，写作目录编号 A1…（和 Q、K 同一套按台账先后
+分析结论在台账里是 kind analysis 的条目，写作目录编号 A1…（和 Q、K 同一套按台账先后
 编号的规则，只收报告祖先里的）。目录条目带着从工件取回、复验过哈希的整份结论（result，app/analysis/contract.catalog_result
 读它）；存进报告文档的目录只留摘要，整份结论按工件取回。受管级别的正式出具里，agent 现场做的分析（条目带 call_id）和
 agent 查的格同一个规矩：出具契约没开「单元格引用」就和直接引用单元格一样解析不了；分析卡做的（带 item）总能引用。
 
 实体只在这次运行冻结了表结构（schema_snapshot）时才核对：目录里没有表和字段条目的，
-t / c 仍按一期判为解析不了（「这种引用在后续版本支持」），反引号里的名字也不查；报告节点
+无法核对 t / c 引用，反引号里的名字也不查；报告节点
 写了 entities: off 的，照实说是它关掉的。表结构快照不全（库里的表太多、只存了一部分）时，
 找不到的名字只说「核对不了」，不说「可能是编造的」。自动链接的名字只是标注：一句结论挂没挂
 依据，只看写作者自己写的 [[…]] 和 [[see:…]]。
@@ -274,7 +274,7 @@ def query_eid(kind: str, artifact: str | None, entry: dict[str, Any] | None) -> 
 
 
 def ledger_enabled(run: Any) -> bool:
-    """这次运行记不记证据台账（以及二期的其他新行为）。
+    """这次运行记不记证据台账。
 
     判断「升级前发起的运行」沿用护栏那次加的快照：agent_limits 为 None 的运行可能正停在
     某个审批上，节点恢复时整个重放——多一个 task、给模型的消息多一行，checkpoint 里缓存
@@ -823,15 +823,15 @@ _MARKER_GUARD = rf"(?=[^\[\]\n]{{0,{MARKER_MAX - 4}}}\]\])"
 MARKER_RE = re.compile(
     r"\[\[" + _MARKER_GUARD + r"[ \t]*(?P<kind>[A-Za-z]+)[ \t]*:(?P<body>[^\[\]\n]*?)\]\]")
 SUPPORTED_KINDS = frozenset({"m", "i", "see", "v", "table", "t", "c", "q", MARKER_KIND, HEALTH_MARKER})
-#: 三期起没有「以后才支持」的标记了；留着这个名字给老代码 import
+#: 保留空集合供旧代码导入
 LATER_KINDS: frozenset[str] = frozenset()
-#: 这次运行没冻结表结构（没查过库、升级前的运行）时，t / c 仍按一期判为解析不了，原因是这一句
+#: 这次运行没冻结表结构（没查过库、升级前的运行）时，t / c 引用无法核对，原因是这一句
 LATER_REASON = "本次运行没有记录表结构，无法核对表名和字段名"
-#: 升级前（二期）组装的文档里存的原因原文。只拿来认出那样的老文档（_phase_two_cite），不再显示给人：
-#: 它说的是「以后才支持」，而那份文档真正的情况是生成于升级前
+#: 升级前组装的文档里存的原因原文。只拿来认出那样的老文档（_legacy_unresolved_cite），不再显示给人：
+#: 仅用于匹配旧文档中的原始字符串
 LEGACY_LATER_REASON = "这种引用在后续版本支持"
-#: 认出二期文档后显示的原因
-PHASE_TWO_REASON = "这份报告生成于系统升级前，当时不解析这类引用"
+#: 认出旧版文档后显示的原因
+LEGACY_UNRESOLVED_REASON = "这份报告生成于系统升级前，当时不解析这类引用"
 #: 沙箱代码节点的产出不能直接引用：它能做任意计算，那种数要进口径卡、留下代入式
 CODE_REASON = "沙箱代码计算出的数字不能直接引用，需先登记到口径卡"
 #: 受管级别的正式出具，契约里没写 "cells": true 时复核按这个原因拒掉单元格引用
@@ -841,7 +841,7 @@ CELLS_REASON = "受管级别出具需要在出具契约中开启「单元格引�
 ANALYSIS_CELLS_REASON = "受管级别出具中，Agent 现场做的分析和它查到的单元格同一个规矩：需要在出具契约中开启「单元格引用」"
 #: 节点字段引用：给人看的原因，和交回写作者改写时的指令（_Reason 的 fix）
 NODE_FIELD_REASON = "不支持引用节点字段：数字需来自查询单元格或口径卡指标"
-NODE_FIELD_FIX = "节点字段引用在后续版本支持：数要从查询单元格 [[v:Q1.r0.列]] 或口径卡指标 [[m:…]] 来"
+NODE_FIELD_FIX = "不要引用节点字段。请用查询单元格 [[v:Q1.r0.列]] 或口径卡指标 [[m:…]] 标明数字来源"
 
 
 class _Reason(str):
@@ -963,7 +963,7 @@ def build_catalog(
     写作目录，只为了有人写 [[v:N:calc.x]] 时能说清为什么不行。
 
     表和字段（t:<表>、c:<表>.<列>、c:<列>）来自三处：表结构快照（schema 条目）、查询 SQL 用到的
-    表、查询结果的列，后两样只认带着表结构快照的查询条目（见 query_entry_fields）。二期的台账
+    表、查询结果的列，后两样只认带着表结构快照的查询条目（见 query_entry_fields）。旧版台账
     里没有这些，编不出实体条目，实体核对也就不启用。
     """
     if not metrics_from:
@@ -1120,7 +1120,7 @@ def _analysis_entry(entry: dict[str, Any], alias: str, snaps: _Snapshots) -> dic
 
 
 def analysis_card(entry: dict[str, Any] | None) -> bool:
-    """这条分析结论是不是分析卡做的（台账条目带 item、不带 call_id）：模板定好的分析总能引用（00-总方案 D10）。agent 工具
+    """这条分析结论是不是分析卡做的（台账条目带 item、不带 call_id）：模板定好的分析总能引用。agent 工具
     现场做的（带 call_id）在受管级别的正式出具里和 agent 查的格同一个规矩（cells_allowed）。"""
     return isinstance(entry, dict) and bool(entry.get("item")) and not entry.get("call_id")
 
@@ -1674,7 +1674,7 @@ def _query_entry(alias: str, catalog: dict[str, Any]) -> tuple[dict[str, Any] | 
 
 def _cells_refused(alias: str, catalog: dict[str, Any], cells_allowed: bool) -> str | None:
     """单元格、整表引用这一次能不能解析：受管级别的正式出具、契约没开「单元格引用」时（cells_allowed=False）解析不了，
-    原因是 CELLS_REASON；分析结论的结果表同一个规矩，只是分析卡做的总能引用（analysis_card，00-总方案 D10）。"""
+    原因是 CELLS_REASON；分析结论的结果表同一个规矩，只是分析卡做的总能引用（analysis_card）。"""
     if cells_allowed:
         return None
     if _is_analysis_alias(alias):
@@ -1978,7 +1978,7 @@ _ANALYSIS_FIX = (f"分析结论的判定语写 [[{MARKER_KIND}:A1]]，具名的�
 
 def _resolve_analysis(marker: dict[str, Any], catalog: dict[str, Any], snaps: _Snapshots,
                       cells_allowed: bool) -> dict[str, Any]:
-    """[[a:A3]] → 判定语：分析结论里系统按模板渲染好的那一整句（判定是平台的算子算的，写作者只引用，00-总方案 D5）。
+    """[[a:A3]] → 判定语：分析结论里系统按模板渲染好的那一整句（判定是平台的算子算的，写作者只引用）。
     [[a:A3.top_share|pct]] → 具名标量：结论 values 里的一项（数一律十进制字符串），按单元格的规则渲染，换算同 [[m:]]。
     没写换算、结论给这个数记了格式（value_formats）的按它渲染（0.62 显示成 62.0%，不是 0.62），实际用的换算记进引用。
 
@@ -2090,7 +2090,7 @@ def _resolve_entity(marker: dict[str, Any], catalog: dict[str, Any], snaps: _Sna
     """[[t:orders]] / [[c:orders.amount]]：显示名字本身（照写作者写的大小写），出处是目录里的表或字段。
 
     报告节点关掉了实体层（entities: off）时照实说关掉了；这次运行没冻结表结构时没有东西可以核对，
-    按一期的样子判为解析不了。名字哪里都找不到的是可疑实体（unknown: True）：它不是写法错了，是可能
+    按旧格式判为解析不了。名字哪里都找不到的是可疑实体（unknown: True）：它不是写法错了，是可能
     编造了一个名字——出口按缺口处理，不拦。表结构快照不全时找不到的名字只是核对不了（unverified: True）。
     """
     kind, ref = marker["kind"], (marker.get("ref") or "").strip()
@@ -3495,8 +3495,8 @@ def compose_doc(
     # 分析结论只留摘要（stored_entry）：整份结论在工件里，按工件取回、复验哈希
     kept = {a: stored_entry(e) for a, e in catalog.items() if e.get("kind") not in ENTITY_KINDS or a in used}
     # entity_syntax：这份文档按哪一版实体语法组装，复核照它走（verify_doc）。在文档顶层，参与内容哈希
-    # provenance：期 4 的文档标记（P4-SPEC 1.4）。带它的文档才有查询步骤的提示字段、推断来源、裁判摘录的新行；
-    # 没有它的（期 4 之前组装的）一律按原样展示。写在顶层、参与内容哈希，事后补不上：补了哈希就变，封存链就断
+    # provenance：来源追溯标记。带它的文档才有查询步骤的提示字段、推断来源、裁判摘录的新行；
+    # 没有它的（缺少来源标记的）一律按原样展示。写在顶层、参与内容哈希，事后补不上：补了哈希就变，封存链就断
     # cell_display：有单元格因为显示规则改了写法（ISO 日期时间）才记，记的是渲染得出这些格子的最低一版，复核照它渲染；
     # 没有的文档和以前一字不差
     # analysis_claims：报告节点要核分析说法时记下处置和说法表版本，复核照它走（只有带这一项的文档核判断词）
@@ -3783,7 +3783,7 @@ def verify_doc(
                                                  f"排版片段中混入了正文内容「{text[:30]}」", **where))
             elif seg.get("ref"):
                 ref = str(seg["ref"])
-                cite = _phase_two_cite(seg, ref, text) \
+                cite = _legacy_unresolved_cite(seg, ref, text) \
                     or resolve_ref(ref, catalog, cells_allowed=cells_allowed, loader=snaps)
                 ok = cite["status"] == "resolved"
                 if ok and ref.startswith("c:") and (seg.get("cite") or {}).get("short") is True \
@@ -3924,12 +3924,12 @@ def doc_entity_syntax(doc: Any) -> int | None:
     return raw if type(raw) is int and raw in ENTITY_SYNTAXES else None
 
 
-def _phase_two_cite(seg: dict[str, Any], ref: str, text: str) -> dict[str, Any] | None:
-    """升级前（二期）组装的文档里的 t / c / q：那时一律判为解析不了，正文是占位，原因是 LEGACY_LATER_REASON。
+def _legacy_unresolved_cite(seg: dict[str, Any], ref: str, text: str) -> dict[str, Any] | None:
+    """升级前组装的文档里的 t / c / q：那时一律判为解析不了，正文是占位，原因是 LEGACY_LATER_REASON。
 
     这样的文档升级后才被复核（运行停在报告和出口之间）时，按当时的规矩查：正文确实是占位、确实
     没有出处，记解析不了——不能因为今天解析得了，就把它判成「渲染对不上」（完整性问题，出口记缺口）。
-    只认「原因是 LEGACY_LATER_REASON（或现在的 LATER_REASON）并且正文恰好是占位」的片段：自称二期却显示了
+    只认「原因是 LEGACY_LATER_REASON（或现在的 LATER_REASON）并且正文恰好是占位」的片段：自称旧格式却显示了
     别的字的，照现在的规矩查。
     """
     kind, _, body = ref.partition(":")
@@ -3939,7 +3939,7 @@ def _phase_two_cite(seg: dict[str, Any], ref: str, text: str) -> dict[str, Any] 
             or text != placeholder(kind, body):
         return None
     alias = stored.get("alias") if isinstance(stored.get("alias"), str) else ref
-    reason = PHASE_TWO_REASON if said == LEGACY_LATER_REASON else LATER_REASON
+    reason = LEGACY_UNRESOLVED_REASON if said == LEGACY_LATER_REASON else LATER_REASON
     return {"ref": body, "alias": alias, "kind": stored.get("kind") or kind, "role": _ROLE.get(kind, "value"),
             "status": "unresolved", "reason": reason, "rendered": text}
 
@@ -4313,7 +4313,7 @@ def _query_prompt(entry: dict[str, Any], snaps: _Snapshots, cells_allowed: bool,
     return lines
 
 
-#: 写作目录里「分析结论」一段开头的写法（给模型看）。判定由平台的算子算好、系统按模板渲染，写作者只引用（00-总方案 D5）
+#: 写作目录里「分析结论」一段开头的写法（给模型看）。判定由平台的算子算好、系统按模板渲染，写作者只引用
 ANALYSIS_PROMPT = (
     "分析结论（系统按平台的方法算好的判定。判定语、具名的数、结果表都只能用引用标记写，系统照结论渲染、逐字核对）：\n"
     "写法：判定语单独写 [[a:A1]]，系统换成整句判定；具名的数写 [[a:A1.键]]，换算同指标，比重、变化率这类比率写成 "
@@ -5126,7 +5126,7 @@ def analysis_recheck(result: dict[str, Any], load: Callable[[str], Any], *,
     return out
 
 
-#: 变化拆解结果表里不是「段」的那几列（细案 01 §2：可加、乘积两种模式的数列和说明列）
+#: 变化拆解结果表里不是「段」的那几列
 _DECOMPOSE_NUMBERS = ("base", "target", "delta", "pct", "share", "contrib", "flag")
 
 

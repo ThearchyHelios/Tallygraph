@@ -224,9 +224,9 @@ async def _snapshot_infos(session: AsyncSession, rows: list[DataSource]) -> dict
     """各上传源当前版本的摘要：{源 id: {id, created_at, file_name, raw_state, mode, periods, period_start,
     period_end, activated_at}}。两次查询取齐，不逐个查。
 
-    文件名、原件状态取最近的那一期（按统计期排在最后的）；期 3 按期累积时一个快照有多期，卡片另写模式、期数、
+    文件名、原件状态取最近的那一期（按统计期排在最后的）；按期累积时一个快照有多期，卡片另写模式、期数、
     统计期范围。activated_at 是最近一次成为当前版本的时刻：回滚之后卡片写「…启用」，不再写快照当初的导入时间
-    （期 3 之前的快照没有这一列，按 created_at）。"""
+    （旧版快照没有这一列，按 created_at）。"""
     wanted = {r.current_snapshot_id: r.id for r in rows if _is_upload(r) and r.current_snapshot_id}
     if not wanted:
         return {}
@@ -1542,7 +1542,7 @@ async def get_schema(source_id: str, table: str | None = None,
         from app.data import catalog_profile_jobs
 
         key = data_catalog.resolve_table_name(getattr(row, "schema_cache", None), table)
-        # 剖析事实（行数、日期范围）：四处同一段文字（next-round 遗留 e）
+        # 剖析事实（行数、日期范围）：四处同一段文字
         facts = await catalog_profile_jobs.last_facts(session, found.id, [key]) if key else {}
         detail = schema_view.table_detail(row, table, catalog_notes={n: e.notes for n, e in entries.items()},
                                           profile=facts)
@@ -1732,8 +1732,8 @@ async def upload_table(
 async def list_imports(source_id: str, session: AsyncSession = Depends(get_session)) -> list[dict[str, Any]]:
     """上传表格的导入记录，新的在前。手工登记的源没有导入记录，返回空列表。
 
-    期 3（P3-SPEC 7.6）补了接受明细、作废记录、导入清单、配方第几版、各表行数、作废接受的预案（revoke_plan），
-    以及同一份原件在别处的引用（raw_shared_with、raw_open_stagings）：清除对话框在提交前就要列出来。"""
+    记录包含接受明细、作废记录、导入清单、配方版本、各表行数和作废接受的预案（revoke_plan）。
+    清除原件前，可通过 raw_shared_with、raw_open_stagings 查看同一份原件的其他引用。"""
     from app.data import source_versions
 
     row = await _get_or_404(session, source_id)
@@ -1753,14 +1753,12 @@ async def purge_raw(
     source_id: str, import_id: str, request: Request, x_actor: str | None = Header(default=None),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
-    """清除一次导入的原件。导入记录、哈希和库都保留，原件文件删掉，记下时间、署名和理由。
+    """清除一次导入的原件，保留导入记录、内容哈希和数据库，并记录清除时间、署名和理由。
 
-    按内容清除：同一份内容可能被别的导入共用（同一个文件传过两次、传给过两个源），清除的
-    目的是让这份内容从服务器上消失，所以文件照删，那些导入一并标成已清除，回执的
-    also_purged 逐条列出（期 3 的界面要把它展示出来，不能静默带过）。
+    同一份文件可能被多次导入或用于多个数据源。清除后，所有共用这份原件的导入记录都会标为已清除，
+    响应中的 also_purged 列出同时受影响的其他导入记录。
 
-    期 3：请求体手工读成 dict（评审二-m8：原来用 pydantic，空理由由 FastAPI 自动回 422，响应体不是 {detail, code}），
-    错误一律带机读码。confirm 键收但不强求（7.7：期 1、期 2 的调用方不带它）；带了而不是 true 时拒绝。
+    confirm 可省略，提交时必须为 true。错误响应包含 detail 和 code。
     """
     from app.data import source_versions
 

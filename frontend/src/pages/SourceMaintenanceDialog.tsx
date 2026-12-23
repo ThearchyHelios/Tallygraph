@@ -13,9 +13,9 @@ import { MAINTENANCE_TEXT as T } from '../lib/terms'
 import { EnableSwitch, FireStatusChip, NextRun } from './schedules/parts'
 
 // ===========================================================================
-// 数据源的定时维护（docs/design/next-round/03-数据接入与目录维护.md B4，目录-D5）：按数据源开、缺省关、只在设定的时段跑。
+// 数据源的定时维护：按数据源开、缺省关、只在设定的时段跑。
 //
-// 定时只有一套（总方案 X4）：维护就是一条 target_kind=source_maintenance、target_id=数据源 id 的定时任务，这里是它的快捷入口。
+// 定时只有一套：维护就是一条 target_kind=source_maintenance、target_id=数据源 id 的定时任务，这里是它的快捷入口。
 // 频率用定时任务同一个选择器（components/FreqPicker），保存成 POST /api/schedules（ScheduleTargetCreate）；已经有了的改频率、
 // 开关走 PATCH（SchedulePatch，带读到的版本）。做哪几步存在数据源上（PUT /api/datasources/{id}/maintenance）。下一次什么
 // 时候、最近一次建了哪些任务、哪几步没执行和原因都照服务端给的写（触发记录的 inputs）；剖析没开、调度没开时照实说到点会怎样。

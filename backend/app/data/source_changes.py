@@ -1,4 +1,4 @@
-"""数据源的变化记录（docs/design/next-round/03-数据接入与目录维护.md B3）：结构变化、取值变化的记录、去重、处理和拉取。
+"""数据源的变化记录：结构变化、取值变化的记录、去重、处理和拉取。
 
 **为什么要有它。** 以前表结构变了、码值多了一个新取值都没有地方记：审阅页看不到，通知发不了，口径账本的召回也没有可以
 订阅的源。现在全站只有 source_changes 这一份记录（格式 agentlab-change/1）：
@@ -70,7 +70,7 @@ ACTION_STATUS = {"clean_catalog": "resolved", "add_codes": "resolved", "redraft"
 #: 理由最长几个字
 NOTE_MAX = 500
 
-#: 变化的叫法（接口给人看的 summary 用；前端第 4 波的变化标签页在 lib/terms.ts 另有一份，逐字对照）
+#: 变化的叫法（接口给人看的 summary 用；前端的变化标签页在 lib/terms.ts 另有一份，逐字对照）
 KIND_LABEL = {
     sd.TABLE_ADDED: "新出现的表", sd.TABLE_REMOVED: "表已删除", sd.TABLE_LEFT_SCOPE: "表离开了探查范围",
     sd.TABLE_REFLECT_FAILED: "这次读不到表结构", sd.COLUMN_ADDED: "新加了列", sd.COLUMN_REMOVED: "删除了列",
@@ -250,7 +250,7 @@ async def load(session: AsyncSession, source_id: str, change_id: str) -> SourceC
 
 async def counts(session: AsyncSession, source_id: str) -> dict[str, Any]:
     """一个源还要人看的变化（开着的、知道了还没处理的）：{pending, by_severity: {action, warning, info}, open}。数据源卡片的
-    角标「N 个变化要处理」按 by_severity.action（第 4 波）。"""
+    角标「N 个变化要处理」按 by_severity.action。"""
     rows = (await session.execute(select(SourceChange.status, SourceChange.severity, func.count()).where(
         SourceChange.source_id == source_id, SourceChange.status.in_(PENDING))
         .group_by(SourceChange.status, SourceChange.severity))).all()
@@ -361,7 +361,7 @@ async def notify_after_job(source_id: str, job_id: str) -> int:
 
         await outbox.emit_source_changed(source_id, job_id, n)
     try:
-        # 口径账本的召回（next-round 02 做法 7 三）：这次记下的变化里表或列被删、类型变了的，标用过它的答案「依据的表结构已变」
+        # 口径账本的召回：这次记下的变化里表或列被删、类型变了的，标用过它的答案「依据的表结构已变」
         from app.ledger import recall
 
         recall.spawn(recall.consume_source_changes())
@@ -556,7 +556,7 @@ __all__ = [
 
 
 # ==========================================================================
-# 给界面的（第 4 波 W4-d：审阅页「变化」标签页、数据源列表的角标）
+# 给界面的（审阅页「变化」标签页、数据源列表的角标）
 # ==========================================================================
 
 #: 处理过的：解决了的、标为误报的（「变化」标签页的「处理过的」）

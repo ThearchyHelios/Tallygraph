@@ -1,9 +1,9 @@
-"""数据事件触发的规则（docs/design/orchestration-round/00-总方案.md §4）：触发条件的写法与校验、给人看的说法、输入模板里的
+"""数据事件触发的规则：触发条件的写法与校验、给人看的说法、输入模板里的
 {{ event.* }}、示例事件、防环。
 
 **一套定时机制（X4）。** 事件触发不是另一套调度：它就是一个 trigger_kind=event 的定时任务，目标只能是工作流。认领、重叠跳过、
 触发记录、通知、正式运行只从发布版本发起，全部沿用定时任务那一套（scheduler/service.fire_once）；不同的只是「什么时候触发」
-——不是到点，而是三种数据事件之一（已拍板：不接「口径发布」）：
+——不是到点，而是三种数据事件之一（不接「口径发布」）：
 
 - table.version：一张按期累积的上传表格启用了新的一期（data/table_versions 启用那一下）。可选只认新增的一期（period=new）：
   重传、替换已有那一期（改错数）的不算；
@@ -563,7 +563,7 @@ SAMPLE_SCAN = 20
 
 
 async def _rejected_via_of(session: Any, run_id: str) -> list[Any] | None:
-    """这次运行途经的驳回：run.finished 事件里的 rejected_via（W1-b 的驳回出口写的），没有为 None。"""
+    """这次运行途经的驳回：run.finished 事件里的 rejected_via（驳回出口写的），没有为 None。"""
     from app.db.models import RunEvent
 
     data = (await session.execute(select(RunEvent.data).where(RunEvent.run_id == run_id, RunEvent.type == "run.finished")
@@ -586,8 +586,8 @@ def table_payload(name: str, *, snapshot_id: str, period_start: str | None, peri
 
 
 def run_payload(run: Any, rejected_via: Any = None) -> dict[str, Any]:
-    """workflow.finished 的事件内容：不含出口字段（派发时按 run_id 读成果）。rejected_via 是途经了哪几个关卡的驳回（W1-b 的
-    驳回出口；runner 收尾时交进来），没途经驳回为 None。"""
+    """workflow.finished 的事件内容不含出口字段，派发时按 run_id 读成果。
+    rejected_via 记录途经的驳回出口，由 runner 收尾时传入。未途经驳回出口时为 None。"""
     via = (list(rejected_via) if isinstance(rejected_via, (list, tuple)) else [rejected_via]) if rejected_via else None
     return {"workflow": run.workflow_name or "", "workflow_id": run.workflow_id or "", "run_id": run.id,
             "finished_at": _iso(run.finished_at), "app_id": run.app_id, "origin_kind": run.origin_kind,

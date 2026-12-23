@@ -200,7 +200,7 @@ def read_bytes(artifact_id: str, *, verify: bool = True) -> bytes | None:
 
 async def forget(ids: Any) -> list[str]:
     """回收工件文件：这几个 id 里，引用表（artifacts）里**一条引用都不剩**的，删掉文件；还有引用的一个不动。返回删掉了
-    哪几个（docs/design/next-round/01-效果度量与回归评测.md 做法 16）。
+    哪几个。
 
     为什么按引用数、不按调用方说的：工件按内容寻址，同样的内容只存一份——评测的一次运行和用户的一次运行查到同一份结果、
     冻结了同一份表结构，文件就是同一个。调用方先删自己那几行引用（删运行时它名下的引用行），再把这些 id 交给这里；别的

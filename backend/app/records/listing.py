@@ -5,7 +5,7 @@
 在前；被更正过的行默认不列，history 打开时列出并标 superseded。
 
 遮罩：别人提交的行里，数据源设了遮罩的列（「填什么」里标了敏感的，加上管理员在数据页手工加的）换成「已遮罩」——和看板证据
-同一套遮罩列、同一个说法（P4、P5）；自己提交的行照原样给（是自己填的）。附件列遮掉之后连文件的引用也不给。
+同一套遮罩列、同一个说法；自己提交的行照原样给（是自己填的）。附件列遮掉之后连文件的引用也不给。
 
 返回的形状同 frontend/src/typesBlueprint.ts 的 RecordsPage，每个键都在：{table, version, columns, items, mine_only,
 next_cursor, state}。next_cursor 是下一页的游标（「版本:序号」），没有下一页为 null；state 是 ok（有这张表，items 可能
@@ -36,7 +36,7 @@ async def _masked(session: AsyncSession, row: Any) -> set[str]:
 
 
 def _shown(item: dict[str, Any], version: int, masked: set[str], viewer: str | None) -> dict[str, Any]:
-    """一行交给看的人的样子：别人提交的行，遮罩列有值的换成「已遮罩」（P4）。"""
+    """一行交给看的人的样子：别人提交的行，遮罩列有值的换成「已遮罩」。"""
     from app.engine.evidence_reader import MASKED
 
     out = {**item, "_version": version}

@@ -22,7 +22,7 @@ export type RunPhase =
   | 'idle' | 'queued' | 'running' | 'waiting' | 'succeeded' | 'failed' | 'cancelled' | 'suspended'
 
 /**
- * rejected：这一步被人驳回（node.failed 带 reason=rejected，总方案 X9）。是人的决定、不是故障：不画失败色，不算「失败于 X」，
+ * rejected：这一步被人驳回（node.failed 带 reason=rejected）。是人的决定、不是故障：不画失败色，不算「失败于 X」，
  * 下游也不是「被阻断」（运行收成了 cancelled，没走到的照旧是未到达）。老运行的 node.failed 没有 reason，照旧是 failed
  */
 export type NodeState =
@@ -85,7 +85,7 @@ export interface NodeTrace {
   /** 分支命中的理由 */
   reason?: string
   /**
-   * 被驳回、走了「驳回」出口（node.finished 带 outcome=rejected，docs/design/orchestration-round/00-总方案.md §3）：这一步正常
+   * 被驳回、走了「驳回」出口（node.finished 带 outcome=rejected）：这一步正常
    * 结束了、下游照常往下走，状态记 rejected（中性色，不是失败）。exitTo 是驳回出口转到的那几步的名字（node.finished 的 to）。
    * 下一次执行开始时清掉
    */
@@ -280,7 +280,7 @@ function openIndex(segs: Segment[], kind: Segment['kind'], agent?: string): numb
 }
 
 /**
- * 子工作流里的一步（节点 id「子工作流节点 id/…」，docs/design/orchestration-round/00-总方案.md §2）：它在子工作流节点那一步
+ * 子工作流里的一步（节点 id「子工作流节点 id/…」）：它在子工作流节点那一步
  * 里面跑，节点计数、并行数、「当前在跑」都算在子工作流那一步上，不另算
  */
 export const isSubStep = (id: string): boolean => id.includes('/')

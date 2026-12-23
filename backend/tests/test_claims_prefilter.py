@@ -102,7 +102,7 @@ def test_an_explicit_request_overrides_the_screen_but_not_the_kind():
 
 
 def test_cites_are_the_authors_own():
-    """自动链接的名字不算依据（三期 D2）：只提到表名的句子不会因此排进优先级 1。"""
+    """自动链接的名字不算依据：只提到表名的句子不会因此排进优先级 1。"""
     ledger = [{"kind": "schema", "node_id": "fetch", "exec": 1, "artifact": "a" * 64, "source": "shop",
                "schema": None, "synced_at": None, "tables": {"orders": ["amount", "region"]}}]
     cat = build_catalog(nodes={}, ledger=ledger)

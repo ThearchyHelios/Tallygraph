@@ -1,4 +1,4 @@
-"""口径账本的读接口（next-round 02 做法 3、9、10）：GET /api/runs/{id}/ledger、证据片段的 ledger 键、报告导出的「口径」一步、
+"""口径账本的读接口：GET /api/runs/{id}/ledger、证据片段的 ledger 键、报告导出的「口径」一步、
 导出留痕、GET /api/ledger/stats。
 
 - 比对过的运行：标签、整题判断、每条查询的比对，写明封存后比对、不在封存范围内；工作流名按现在的取；
@@ -61,7 +61,7 @@ async def test_a_matched_run_gives_labels_and_the_whole_judgement(client, monkey
     body = await ledger_of(client, row.id)
     assert body["state"] == "matched" and body["note"] == "封存后比对，不在封存范围内" and body["post_seal"] is True
     assert body["trigger"] == "sealed" and body["retro"] is False and "retro_note" not in body
-    # 第 3 波起整题等价时有「按口径出具」这一项（详细的在 tests/test_ledger_issue.py）
+    # 整题等价时有「按口径出具」这一项（详细的在 tests/test_ledger_issue.py）
     assert [a["kind"] for a in body["actions"]] == ["issue"] and body["primary"] == "write"
     [caliber] = body["calibers"]
     assert caliber["workflow_name"] == "周销售" and caliber["level_text"] == "受管" and caliber["caliber"] == f"{wf}@1"
@@ -291,12 +291,12 @@ async def test_stats_count_what_the_fixtures_did(client, monkeypatch):
     assert body["e3"]["chat_runs"] == 0 and body["e3"]["threshold"] == {"runs": 3, "conversations": 2}
     usage = {u["caliber"]: u for u in body["e4"]["usage"]}
     assert usage[f"{wf}@1"]["proven_runs"] == 1
-    # 召回（第 4 波）：这一段时间里没有发布新版本，没有召回
+    # 召回：这一段时间里没有发布新版本，没有召回
     assert body["e4"]["per_publish"]["available"] is True and body["e4"]["per_publish"]["groups"] == 0
 
 
 async def test_e4_usage_counts_formal_runs_only_of_workflows_with_a_caliber_card(client):
-    """E4 的版本用量只算有口径卡的工作流（下一轮验收：没有口径卡的普通发布工作流的正式运行也被当成口径计数）。卡是转抄别处
+    """E4 的版本用量只算有口径卡的工作流（没有口径卡的普通发布工作流的正式运行也被当成口径计数）。卡是转抄别处
     口径（caliber_from）的不算源头口径，同 recall.source_cards。"""
     from datetime import datetime, timezone
 
@@ -325,7 +325,7 @@ async def test_e4_usage_counts_formal_runs_only_of_workflows_with_a_caliber_card
 
 
 async def test_stats_take_the_run_ids_the_caller_names(monkeypatch):
-    """评测（第 3 波）直接调 compute_stats，点名自己的运行：只算这几次。"""
+    """评测直接调 compute_stats，点名自己的运行：只算这几次。"""
     from app.ledger.stats import compute_stats
 
     await S.publish()

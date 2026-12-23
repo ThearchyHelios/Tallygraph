@@ -1,8 +1,8 @@
-"""框选转锚点（recipe_select，WP-2，P3-SPEC 第 4 节）：八种 as 各一例成功，泛化不了的每个 code 各一例；c01 的规则
+"""框选转锚点（recipe_select）：八种 as 各一例成功，泛化不了的每个 code 各一例；c01 的规则
 等价（框选结果与草稿 canonical 相同）；列表复用起草器（占位符、合并填充、跳过空行）；after_title 跳过含数字的格；
 客户端表名的校验和撞名（含退役名）；重放比对。
 
-网格用读取层（xlsx_cells.read_grid）从合成夹具读出；干跑用期 2 的执行器。期 2 的执行器不给 RegionMark 填块 id，
+网格用读取层（xlsx_cells.read_grid）从合成夹具读出；干跑用旧版执行器。旧版执行器不给 RegionMark 填块 id，
 recipe_select 在没有块 id 时退回用起草器的定位函数近似，这里两种都测（块 id 的那一路用手写的 Extraction）。
 """
 from __future__ import annotations
@@ -222,10 +222,10 @@ def test_subtotal_in_the_middle_is_never_imported_as_data(ref, bottom, where):
 
 @pytest.mark.parametrize("ref,bottom", [
     ("A1:C7", "box"),        # 小计夹在框中间、合计在框底
-    ("A1:C3", "auto"),       # 按规则推断：起草器把夹在中间的小计提议成小计（期 5），框选同样
+    ("A1:C3", "auto"),       # 按规则推断：起草器把夹在中间的小计提议成小计，框选同样
 ])
 def test_subtotal_in_the_middle_becomes_subtotals_not_data(ref, bottom):
-    """期 5：夹在中间、第一列以合计字样开头的行提议成小计（ListRows.subtotals）：不进数据，按各组明细核对。"""
+    """夹在中间、第一列以合计字样开头的行提议成小计（ListRows.subtotals）：不进数据，按各组明细核对。"""
     b = _subtotals()
     res = selection_edit(None, b.grid, sel(ref, "list", "明细", bottom=bottom), extraction=None)
     assert res.ok, res.problems

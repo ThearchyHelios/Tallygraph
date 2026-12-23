@@ -83,7 +83,7 @@ async def test_the_query_step_names_the_catalog_version_it_was_checked_against()
 
 
 async def test_a_query_without_a_frozen_catalog_says_nothing_extra():
-    """没对照过目录的查询（老快照、没有目录的源）：步骤的形状和以前一字不差（期 4 的金样逐字比对）。"""
+    """没对照过目录的查询（老快照、没有目录的源）：步骤的形状和以前一字不差（金样逐字比对）。"""
     schema_id = await put({"source": "scenic", **_schema_cache()}, kind="schema_snapshot")
     for extra in ({}, {"schema_artifact": schema_id}):
         query = {"columns": ["n"], "rows": [[4]], "row_count": 1, "truncated": False, "source": "scenic",

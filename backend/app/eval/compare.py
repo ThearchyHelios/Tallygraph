@@ -1,4 +1,4 @@
-"""和上一次比、A/B 对照（细案 01 做法 12；评测-D10）。纯计算的部分（transitions、pair_table、fingerprint_diff）不读库；
+"""和上一次比、A/B 对照。纯计算的部分（transitions、pair_table、fingerprint_diff）不读库；
 选基准（pick_baseline）读库。
 
 **选基准**：发起时点名的基线（baseline_id）> 同题集里钉住的基线（pinned，同一变体）> 同题集、同一变体（variants.variant_key）

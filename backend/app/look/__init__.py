@@ -1,4 +1,4 @@
-"""助手按需查看（look 文档第二部分 + 总方案 L1–L4，docs/design/app-platform-and-look.md 第五部分）。BE-4 实现。
+"""助手按需查看。
 
 - base.py      LookKind 接口、targets / 记录的形状、上限常量、生成过程的注入接口（Applier / Checker）
 - tables.py    表（库概览、表目录、表详情，含遮罩；与 db_schema__、/schema 共用 data/schema_view.py）

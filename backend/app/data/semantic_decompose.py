@@ -577,7 +577,7 @@ async def _execute_job(job_id: str) -> None:
             scopes = list(job.scopes or ["metrics"])
             requested_tables = list((job.result or {}).get("table_names") or [])
 
-            # ---------------- 阶段 1：准备表结构与归档知识库 ----------------
+            # ---------------- 准备表结构与归档知识库 ----------------
             t_step = time.perf_counter()
             steps = _update_step_list(steps, "prepare", status="running", detail="正在加载数据源表结构与口径文档")
             await _commit_progress(
@@ -744,7 +744,7 @@ async def _execute_job(job_id: str) -> None:
 
             model, model_id = await catalog_assistant.resolve_model(session)
 
-            # ---------------- 阶段 2：拆解字段符号映射与表目录补丁 ----------------
+            # ---------------- 拆解字段符号映射与表目录补丁 ----------------
             catalog_patches: list[dict[str, Any]] = []
             catalog_skipped: list[str] = []
             guardrail_notes: list[dict[str, str]] = []
@@ -885,7 +885,7 @@ async def _execute_job(job_id: str) -> None:
                     steps=steps,
                 )
 
-            # ---------------- 阶段 3：提取单表与多表参数化指标口径 ----------------
+            # ---------------- 提取单表与多表参数化指标口径 ----------------
             metric_candidates: list[dict[str, Any]] = []
             metric_skipped: list[dict[str, str]] = []
 
@@ -973,7 +973,7 @@ async def _execute_job(job_id: str) -> None:
                     steps=steps,
                 )
 
-            # ---------------- 阶段 4：识别标准业务实体与编码映射 ----------------
+            # ---------------- 识别标准业务实体与编码映射 ----------------
             entity_changes: list[dict[str, Any]] = []
             entity_skipped: list[str] = []
 

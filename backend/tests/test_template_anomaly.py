@@ -68,7 +68,7 @@ def test_the_template_publishes_as_governed():
 
 
 def test_template_nine_also_publishes_as_governed():
-    """模板 ⑨ 在第 1 波补了分析说法核对设为严格：同样直接按受管级别发布，没有错误。"""
+    """模板 ⑨ 的分析说法核对设为严格：同样直接按受管级别发布，没有错误。"""
     nine = next(t for t in TEMPLATES if t["name"].startswith("⑨"))
     spec = GraphSpec.model_validate(copy.deepcopy({"nodes": nine["nodes"], "edges": nine["edges"]}))
     errors = [i for i in publish_issues(spec, level="governed") if i.level == "error"]

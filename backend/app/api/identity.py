@@ -1,4 +1,4 @@
-"""用户、组、审计（BE-1，只给管理员：main.py 挂 require_role("admin")）；人和组的名录（只读，给搭建者及以上）。
+"""用户、组、审计（只给管理员：main.py 挂 require_role("admin")）；人和组的名录（只读，给搭建者及以上）。
 设计文档 §2.7、§3.10。
 
 - 用户名一经建立就不改（各「人」列开了登录就写它）；改叫法改显示名。单点登录来的用户角色每次登录按映射重算，这里改了
@@ -43,7 +43,7 @@ def user_out(row: User) -> dict[str, Any]:
             "email": row.email, "role": row.role, "disabled": row.disabled,
             "source": "oidc" if row.oidc_subject else "local", "last_login_at": _iso(row.last_login_at),
             "created_at": _iso(row.created_at),
-            # 服务账号（next-round 04 A1）在「设置 → 访问密钥」里建和停用，这里只标出来
+            # 服务账号在「设置 → 访问密钥」里建和停用，这里只标出来
             "kind": row.kind or "person"}
 
 
@@ -114,7 +114,7 @@ async def update_user(user_id: str, payload: UserPatch, session: AsyncSession = 
     if row is None:
         raise HTTPException(404, "用户不存在")
     if row.kind == "service" and ((payload.role is not None and payload.role != row.role) or payload.password):
-        # 服务账号角色固定使用者、没有口令、不能登录（访问密钥一律按使用者算，next-round 04 A1、A3）
+        # 服务账号角色固定使用者、没有口令、不能登录（访问密钥一律按使用者算）
         raise HTTPException(409, "服务账号的角色固定是使用者，也不能设密码：它只持有访问密钥，在「设置 → 访问密钥」里管理")
     changes: dict[str, Any] = {}
     if payload.role is not None and payload.role != row.role:

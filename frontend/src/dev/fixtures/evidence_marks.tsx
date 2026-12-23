@@ -6,7 +6,7 @@ import type { EvidenceDocData, Run } from '../../types'
 import judge from '../../run/__tests__/evidence-judge.json'
 
 /**
- * 正文里被反方审过的句子（期 4，run/EvidenceDoc 的句末标记）的预览用例，scripts/check-evidence.mjs 按它们检查。报告文档
+ * 正文里被反方审过的句子（run/EvidenceDoc 的句末标记）的预览用例，scripts/check-evidence.mjs 按它们检查。报告文档
  * 取自 run/__tests__/evidence-judge.json 的 plain（后端 compose_doc 真跑出来的周报，内容虚构）；证据图、片段接口、审计
  * 接口都由检查脚本伪造，这里不发任何写请求。
  *

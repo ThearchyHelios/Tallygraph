@@ -279,9 +279,9 @@ async def test_upload_still_refuses_to_take_over_other_sources(client, tmp_path)
 
 
 async def test_reupload_over_a_tampered_build_file_restores_it(client, store):
-    """重传同一文件、服务端的构建文件被改成 0 字节（期 1 这里回 500）：用这次上传恢复，原文件挪进隔离区。
+    """重传同一文件、服务端的构建文件被改成 0 字节（旧版这里回 500）：用这次上传恢复，原文件挪进隔离区。
 
-    响应里的 build_restored 字段由 WP-5 加，那条断言在 test_p3_api_errors.py；这里只看状态码、隔离区和指针。
+    响应里的 build_restored 字段的断言在 test_table_import_api_errors.py；这里只看状态码、隔离区和指针。
     """
     name, raw = unique(), xlsx(V1)
     first = (await upload(client, name, raw)).json()

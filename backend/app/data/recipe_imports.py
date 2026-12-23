@@ -1,11 +1,11 @@
-"""按配方导入的流程（期 2，WP-5c；P2-SPEC 第 7 节）：暂存 → 起草 → 回答问题 / 改配方 → 试运行 → 确认并启用，
+"""按配方导入的流程：暂存 → 起草 → 回答问题 / 改配方 → 试运行 → 确认并启用，
 以及「上传新一期」（按已确认的配方重放）和「修改配方」（不换文件）。
 
 **暂存区是唯一的工作台。** 起草、回答、改配方、试运行都只改 import_stagings 里的一行，提交成功的那个事务
 （table_versions.publish_build）才碰数据源、导入记录和快照。所以任何拒收、放弃、过期都不动当前快照，
 暂存区结束即瘦身（table_versions.close_staging）。
 
-**各模块经 Pipeline 接缝调用。** 静态校验、读取、执行、核对、说明、起草、差异卡、确认项都来自别的工作包，
+**各模块经 Pipeline 接缝调用。** 静态校验、读取、执行、核对、说明、起草、差异卡、确认项分别由其他模块提供，
 这里只编排：default_pipeline() 在函数体里惰性导入真模块，测试替换 pipeline() 返回假实现，状态机的每条
 分支（错误码、提交事务、并发）都能在不依赖真表格的情况下测到。
 
@@ -22,7 +22,7 @@
   一侧用这份完整回执，不用只截了前 50 条规范写法的 TrialOut.receipt。
 - 发布前不改会话里的任何对象：对暂存区的修改一律放进 publish_build 的 before_commit（锁内、同一事务）。
 
-**期 3（WP-5）补的几条：**
+**编辑与累积规则：**
 - 修复按钮与框选（edits/preview、apply、undo）：补丁由服务端按封闭选项算，客户端只发提议 id、选项和理由；
   应用时在同一个工作配方上重新换算，哈希对不上就是预览之后配方或理由变了（edit_stale）。每次修改的修改前起点
   记在暂存区的 edits 里，撤销只撤最近一次，PUT 整份替换会清空撤销栈（之前的修改标 superseded）；
@@ -167,10 +167,10 @@ _AI_NEXT = {
 
 @dataclass
 class Pipeline:
-    """各工作包的函数。default_pipeline() 接真模块；测试替换 pipeline() 返回假实现。
+    """各模块的函数。default_pipeline() 接真模块；测试替换 pipeline() 返回假实现。
 
-    在 P2-SPEC 10 节的清单上多了几项：scan（暂存、上传新一期要扫描）、column_null_counts（说明只给本期真有
-    空值的列写空值说明，WP-3 的要求）、first_call_text（同意框展示首次调用要发出的全文）、grid_max_cells /
+    其中包括 scan（暂存、上传新一期要扫描）、column_null_counts（说明只给本期真有
+    空值的列写空值说明）、first_call_text（同意框展示首次调用要发出的全文）、grid_max_cells /
     draft_max_rows（大表部分干跑的阈值）、units（单位词表，StagingOut 给表单用）。
     """
 
@@ -204,23 +204,23 @@ class Pipeline:
     units: tuple[str, ...] = ()
     #: (模型对象, 模型 id, 可用性)：同意与发送只解析一次模型（AU-7）。None 时退回 ai_availability，ai_draft 自己解析
     resolve_model: Callable[..., Awaitable[tuple[Any, str, AiAvailability]]] | None = None
-    # ---- 期 3（P3-SPEC 12.6）。都给默认值 None：期 2 测试里全关键字构造的假 Pipeline 照旧成立，没接上的功能
+    # ---- 都给默认值 None：现有测试里全关键字构造的假 Pipeline 照旧成立，没接上的功能
     # 按「没有」处理（没有修复提议、不做累积计划），状态机的其余分支照常测
-    #: WP-2 recipe_fixes：问题 → 修复提议；选中的选项 → 补丁
+    #: recipe_fixes：问题 → 修复提议；选中的选项 → 补丁
     propose_fixes: Callable[..., list[Any]] | None = None
     fix_ops: Callable[..., EditResult] | None = None
-    #: WP-2 recipe_select：框选 → 补丁；重放比对
+    #: recipe_select：框选 → 补丁；重放比对
     selection_edit: Callable[..., EditResult] | None = None
     replay_compare: Callable[..., Any] | None = None
-    #: WP-2 recipe_suggest：按规则重新起草的结果按来源对齐到现行配方的名字（6.3）
+    #: recipe_suggest：按规则重新起草的结果按来源对齐到现行配方的名字（6.3）
     align_to_contract: Callable[..., tuple[dict[str, Any], list[str]]] | None = None
-    #: WP-3 recipe_compare：新旧配方对照
+    #: recipe_compare：新旧配方对照
     compare_recipes: Callable[..., dict[str, Any]] | None = None
-    #: WP-4 recipe_accumulate：累积计划、配方演进分档、并集物化
+    #: recipe_accumulate：累积计划、配方演进分档、并集物化
     plan_accumulate: Callable[..., Any] | None = None
     classify_changes: Callable[..., Any] | None = None
     materialize_union: Callable[..., Any] | None = None
-    #: WP-3 recipe_notes：物化快照的说明
+    #: recipe_notes：物化快照的说明
     build_union_notes: Callable[..., SchemaNotes] | None = None
 
 
@@ -236,7 +236,7 @@ def default_pipeline() -> Pipeline:
         recipe_sha256=recipe.recipe_sha256,
         canonical=recipe.canonical_recipe,
         apply_patch=recipe.apply_patch,
-        # CSV / TSV 也走配方：csv_grid 适配成一张「工作表」，其余照旧交给 xlsx_scan（Excel 期 5）
+        # CSV / TSV 也走配方：csv_grid 适配成一张「工作表」，其余照旧交给 xlsx_scan
         scan=csv_grid.scan_any,
         scan_to_json=xlsx_scan.scan_to_json,
         scan_from_json=xlsx_scan.scan_from_json,
@@ -340,7 +340,7 @@ _EXTRACTION_PARTS: dict[str, Callable[[Any], Any]] = {
     "outside_text": lambda v: [OutsideText(**_known(OutsideText, x)) for x in v or []],
     "sheets": lambda v: SheetsOut(**_known(SheetsOut, v)),
     "axes": lambda v: [AxisOut(**_known(AxisOut, x)) for x in v or []],
-    # 期 3：排除的行（契约 ExcludedRows，第 8 节遗留项 4）。期 3 之前的回执没有这个键，按默认值（空列表）
+    # 排除的行（契约 ExcludedRows）。旧版回执没有这个键，按默认值（空列表）
     "rows_excluded": lambda v: [ExcludedRows(**_known(ExcludedRows, x)) for x in v or [] if isinstance(x, dict)],
 }
 
@@ -441,7 +441,7 @@ class _Snap:
     #: 起点配方（上传新一期的现行配方）的哈希：工作配方与它相同时按重放校验
     base_sha: str | None = None
     context: dict[str, Any] = field(default_factory=dict)
-    #: 现行配方（canonical 形式）：数据源**当前的** current_recipe_id 对应的那一版（3.3，评审一-m7）。kind 为
+    #: 现行配方（canonical 形式）：数据源**当前的** current_recipe_id 对应的那一版。kind 为
     #: reupload / redraft 时给，静态校验据此放宽常量沿用、只查改动过的部分的认领；first / switch 为 None
     base_recipe: dict[str, Any] | None = None
 
@@ -513,7 +513,7 @@ def _validate(p: Pipeline, snap: _Snap, work: Any, facts: DraftFacts | None) -> 
     """静态校验。上传新一期、工作配方仍是现行配方时按重放校验（不查认领）；其余带系统发现查认领。
 
     有现行配方（kind 为 reupload / redraft）时把它作为 base 传下去（3.3）：常量可以沿用已确认的 pick，认领检查
-    只查与现行配方相比改动过的部分。base 只在有值时传：期 2 测试里的假 validate 没有这个关键字（12.0）。"""
+    只查与现行配方相比改动过的部分。base 只在有值时传：现有测试里的假 validate 没有这个关键字（12.0）。"""
     if not isinstance(work, dict):
         return None, []
     if snap.kind == "reupload" and snap.base_sha:
@@ -692,7 +692,7 @@ async def _require_recipe_source(session: AsyncSession, source: DataSource) -> T
 
 async def current_import(session: AsyncSession, source: DataSource | None) -> tuple[SourceSnapshot | None,
                                                                                     TableImport | None]:
-    """源的当前快照和其中最近的那一期导入（期 2 替换模式下一个快照只有一期）。"""
+    """源的当前快照和其中最近的那一期导入（替换模式下一个快照只有一期）。"""
     if source is None or not source.current_snapshot_id:
         return None, None
     snap = await session.get(SourceSnapshot, source.current_snapshot_id)
@@ -707,7 +707,7 @@ async def _prev_doc(session: AsyncSession, source: DataSource | None,
 
     按配方导入的源取现行导入的导入清单（7.7：回执、核对含 C1 C2、统计期、配方哈希都在里面），不取
     TableBuild.report——构建可能被复用，回执里没有 C1、C2，文件名也不是那一次的。简单导入的源（切换）
-    取期 1 的构建回执，没有格子账，差异卡只给 rows、period。
+    取简单导入的构建回执，没有格子账，差异卡只给 rows、period。
     """
     if source is None or imp is None:
         return None
@@ -1004,9 +1004,9 @@ def _check_answers(questions: list[Question], answers: dict[str, Any]) -> dict[s
 
 
 async def _base_of(session: AsyncSession, staging: ImportStaging) -> tuple[str | None, dict[str, Any] | None]:
-    """(按重放校验时比的现行配方哈希, 静态校验的 base)。一律取数据源**当前的** current_recipe_id（3.3，评审一-m7）：
+    """(按重放校验时比的现行配方哈希, 静态校验的 base)。一律取数据源**当前的** current_recipe_id：
     启用旧版本、移除、作废都会改它，静态校验、只列有变化的确认项、试运行三处取的「现行配方」必须一致。暂存区的
-    base_recipe_id 只是创建时的记录。哈希只给上传新一期（修改配方期 2 起就一律带系统发现校验）。"""
+    base_recipe_id 只是创建时的记录。哈希只给上传新一期（修改配方时必须校验系统发现）。"""
     if staging.kind not in ("reupload", "redraft"):
         return None, None
     source = await session.get(DataSource, staging.source_id)
@@ -1046,7 +1046,7 @@ def carry_answers(p: Pipeline, base: Any, questions: list[Question], old_questio
     返回 (保留的回答, answers_dropped)。answers_dropped 每项 {id, text, reason}：text 取自旧问题（gone 的问题在新
     问题里已经没有了，界面只拿到 id 的话要么露出 id，要么什么都显示不了）。
 
-    为什么不清空（期 2 的写法）：PUT 进来的配方本来就体现了之前的回答（占位符已经在列表里），清空之后看起来像没
+    为什么不清空：PUT 进来的配方本来就体现了之前的回答（占位符已经在列表里），清空之后看起来像没
     答过，用户会以为要重答，或者以为自己的选择丢了。
 
     reapply（只有撤销修改用）：这几个回答是在那次修改**之后**才做的，撤销恢复的起点当然还没有体现它们。按上面的
@@ -1144,7 +1144,7 @@ def _apply_rebase(staging: ImportStaging, base: Any, rebased: _Rebased, *, origi
 
 def _supersede_edits(staging: ImportStaging) -> None:
     """整份替换工作配方（PUT、采用 AI 草稿）：之前的修改标 superseded，不能再撤销，也不再出 fix:* / select:* 确认项
-    （它们的效果可能已经不在新配方里），只作为历史进导入清单（3.1，评审丙-M4）。"""
+    （它们的效果可能已经不在新配方里），只作为历史进导入清单。"""
     edits = [dict(e) for e in staging.edits or [] if isinstance(e, dict)]
     if edits:
         staging.edits = [{**e, "superseded": True} for e in edits]
@@ -1195,7 +1195,7 @@ async def put_recipe(session: AsyncSession, staging: ImportStaging, recipe: dict
     """PUT imports/{id}/recipe：整份配方作为新的起点（answers_base 换成它），照存；静态校验的问题写进
     recipe_problems（有问题也存，只是不能试运行）。
 
-    期 3：回答在新起点上仍然成立的保留（carry_answers），不成立的进 answers_dropped；撤销栈清空，之前的修改标
+    回答在新起点上仍然成立的保留（carry_answers），不成立的进 answers_dropped；撤销栈清空，之前的修改标
     superseded（3.1）。origin="rules_redraft"（采用按规则重新起草的结果，6.3）时配方的哈希必须等于最近一次
     redraft-rules 给出的那份（redraft_mismatch）：服务端据此记 recipe_origin=rules_redraft，确认清单按首次导入
     列出全部配方类项并出 redraft_adopted，起草器识别出的定位规则才会逐项经过人的确认（H3）。"""
@@ -1220,7 +1220,7 @@ async def put_recipe(session: AsyncSession, staging: ImportStaging, recipe: dict
 
 
 # ==========================================================================
-# 期 3：修复按钮、框选（edits/preview、apply、undo），按规则重新起草
+# 修复按钮、框选（edits/preview、apply、undo），按规则重新起草
 # ==========================================================================
 
 
@@ -1409,7 +1409,7 @@ async def edit_preview(session: AsyncSession, staging: ImportStaging, req: EditR
     source = await session.get(DataSource, staging.source_id)
     row = await current_recipe(session, source)
     if row is not None and isinstance(run.new, dict):
-        # 9.4：breaking 是 table_changes 算出的「表名 → 人话列表」，不是 EditResult.breaking 那个布尔（WP-0 交接）
+        # 9.4：breaking 是 table_changes 算出的「表名 → 人话列表」，不是 EditResult.breaking 那个布尔
         try:
             out["breaking"] = dict(p.breaking_changes(row.recipe, run.new))
         except Exception:  # noqa: BLE001 - 修改后的配方不合 schema 时没有可比的表结构
@@ -2033,7 +2033,7 @@ async def _accumulate_step(session: AsyncSession, p: Pipeline, staging: ImportSt
     try:
         if cur_kind == "recipe":
             parts = await sv.load_parts(session, snapshot)
-            # 退役只按结果各期有数据的列判定（WP-8 修补）：当前版本的表结构里，只留结果各期（当前各期去掉本期要替换的
+            # 退役只按结果各期有数据的列判定：当前版本的表结构里，只留结果各期（当前各期去掉本期要替换的
             # 那一期）的配方里有、或者目标配方里有的列。否则两种情况都会出一条任何一期都没有数据的必勾 retire:*，
             # 文案还写「早期各期保留原值」：移除唯一含某列的那一期之后（留下的全空目标列），以及替换唯一含某列的那一期
             # （被替换掉的旧数据不在新版本里）。替换该期时这一列就是从当前配方里消失了，由 breaking:<表> 要人确认
@@ -2069,7 +2069,6 @@ async def _accumulate_step(session: AsyncSession, p: Pipeline, staging: ImportSt
     if len(plan.parts) < 2:
         if plan.dropped:
             # restart、模式切换后只剩本期：快照库就是本期的构建库，说明照单期写，另加「此前各期不在当前版本中」
-            # （2.8 开头，评审一-m10）
             acc.notes = _add_single_after_drop(run.notes) if run.notes is not None else None
         return acc
     by_id = {x.info.import_id: x for x in parts}
@@ -2174,7 +2173,7 @@ async def _prior_acceptances(session: AsyncSession, source_id: str, build_id: st
 
 
 def _same_candidate(cx: _Context, acc: _Acc | None) -> str | None:
-    """「与某次导入完全相同」看哪一期：替换该期时是被替换的那一期；当前版本只有一期时是它（期 2 的写法）。"""
+    """「与某次导入完全相同」看哪一期：替换该期时是被替换的那一期；当前版本只有一期时是它。"""
     if acc is not None and acc.plan is not None and acc.plan.get("action") == "replace_period":
         return (acc.plan.get("replaces") or {}).get("import_id")
     if cx.snapshot is not None and len(cx.snapshot.imports or []) == 1 and cx.imp is not None:
@@ -2229,7 +2228,7 @@ async def run_trial(session: AsyncSession, staging: ImportStaging, *,
         problems_out = [_jsonable(x) for x in ex.problems]
         status = trial_status(ex.problems, run.checks, notes_problems)
         inputs = _build_inputs(ex)
-        # 执行器语义标记（table_versions.recipe_engine_semantics）：只有受修补 3 影响的配方（列表跳过空行）才有，
+        # 执行器语义标记（table_versions.recipe_engine_semantics）：只有跳过空行的列表配方才有，
         # 这类配方的构建因此换 id，不会复用修补前的执行器建的旧库；提交时按同一份配方重算，与这里一致
         build_id = table_versions.recipe_build_id(staging.source_id, staging.raw_sha256, recipe_sha, inputs,
                                                   semantics=table_versions.recipe_engine_semantics(parsed))
@@ -2293,7 +2292,7 @@ async def run_trial(session: AsyncSession, staging: ImportStaging, *,
             "acceptable": acceptable_ids(run.checks), "notes": notes_view,
             "diff": [_jsonable(d) for d in diff] if diff is not None else None,
             "same_as_import": same, "base_snapshot_id": base_snapshot,
-            # 期 3（9.4 TrialOut）
+            # 试运行结果
             "accumulate": plan_json, "recipe_compare": compare,
             "union_checks": acc.union_checks if acc is not None else None,
             "prior_acceptances": await _prior_acceptances(session, staging.source_id, build_id),
@@ -2388,13 +2387,13 @@ def _manifest(*, staging_id: str, kind: str, source_id: str, info: table_version
         "period": copy.deepcopy(ex_dict.get("period")),
         "checks": checks,
         "acceptances": {"overrides": overrides, "waivers": waivers}, "confirmations": confirmed,
-        # receipt 照 asdict(Extraction) 去掉 problems：期 3 的 rows_excluded（排除的行，H2）随之写进来，只取本次
-        # 试运行的 Extraction，不取复用构建登记的回执（那里没有这个字段，第 8 节遗留项 4）
+        # receipt 照 asdict(Extraction) 去掉 problems：rows_excluded（排除的行，H2）随之写进来，只取本次
+        # 试运行的 Extraction，不取复用构建登记的回执（那里没有这个字段）
         "receipt": receipt,
         "notes": {"templates": dict(notes.templates),
                   "rendered": {t: {"comment": n.comment, "columns": dict(n.columns)} for t, n in notes.tables.items()}},
         "ai": ai,
-        # 期 3：修复、框选的修改记录（含已被整份替换覆盖的，作为历史；不带撤销用的修改前起点）
+        # 修复、框选的修改记录（含已被整份替换覆盖的，作为历史；不带撤销用的修改前起点）
         "edits": copy.deepcopy(list(edits or [])),
         # 是否认证照实记（05-已知遗留 (c)）：开了登录、署名是登录的人时为真。以前写死 False，封存的证据记错了事实
         "signed_by": {"name": signed_by, "verified": bool(signer_verified and signed_by)},
@@ -2430,8 +2429,8 @@ async def commit_staging(session: AsyncSession, staging: ImportStaging, *, trial
     """POST imports/{id}/commit（7.8）：预检 → （与现行导入相同时）不新建记录 → 发布构建、写配方、导入记录、
     快照、清单，切指针。失败时指针不动，暂存区退回 drafting（试运行库已被发布流程消耗）。
 
-    期 3 的三条路径（12.6）：
-    - 结果只有一期、快照库就是本期的构建库（替换模式，按期累积的 first / restart / 替换唯一的一期）：照期 2 走
+    的三条路径（12.6）：
+    - 结果只有一期、快照库就是本期的构建库（替换模式，按期累积的 first / restart / 替换唯一的一期）：全量校验
       publish_build，带 snapshot_fields（mode、目标配方：累积快照的 id 要用）；
     - 结果有两期及以上：试运行时已物化好并集，这里走 publish_snapshot（本期构建、并集都 link，写导入清单和快照清单）；
     - 与当前版本里的某一期完全相同（同一构建、同一配方、同一文件名、没有接受、统计期不是人工录入）：不新建任何记录。
@@ -2943,7 +2942,7 @@ def staging_out(staging: ImportStaging, source: DataSource | None, *,
         "committed_import_id": staging.committed_import_id,
         "created_at": _iso(staging.created_at), "updated_at": _iso(staging.updated_at),
         "expires_at": _iso(staging.expires_at),
-        # 期 3（9.4 StagingOut）
+        # 暂存区内容
         "fixes": [_jsonable(f) for f in fixes],
         "recipe_sha256": staging.recipe_sha256,
         "edits": [_edit_out(e, last=i == len(edits) - 1, open_=open_) for i, e in enumerate(edits)],
@@ -2953,7 +2952,7 @@ def staging_out(staging: ImportStaging, source: DataSource | None, *,
 
 def _with_fix_ids(fixes: list[Any], where: str, trial: Any, staging: ImportStaging
                   ) -> tuple[Any, list[dict[str, Any]], list[dict[str, Any]]]:
-    """按提议的 anchor 把 fix_ids 写到对应的问题上（3.1，评审丙-B2）：界面只按 fix_ids 放按钮，不靠 code 加坐标去猜
+    """按提议的 anchor 把 fix_ids 写到对应的问题上：界面只按 fix_ids 放按钮，不靠 code 加坐标去猜
     （title_not_found 没有坐标，两个分段同时找不到标题时只有这样才分得清）。没有提议的问题 fix_ids 为 []。
     返回 (trial, draft_problems, recipe_problems)，都是新的副本。"""
     by_problem: dict[int, list[str]] = {}

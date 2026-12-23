@@ -10,7 +10,7 @@ import { fieldOfIssue } from './issues'
 import type { FieldDef, FieldRenderProps } from './nodeDefs'
 
 /**
- * 核查类节点（反方审稿、双盲复算）检查器里的几样通用控件，两个节点共用这一份（期 3 两个工作包各写过一份，期 4 合并）：
+ * 核查类节点（反方审稿、双盲复算）检查器里的几样通用控件，两个节点共用这一份：
  * - NodePick / nodePickField：从画布上挑本节点上游的某一类节点（要审的报告、要复算的口径卡），留空按缺省取上游的那一个；
  * - TriState / triStateField：跟随设置 / 开启 / 关闭三态（配置里没有这一项、true、false）；
  * - ProviderPick、ModelInput / verifyModelFields：核查模型的接入加模型，写法同结论句裁判的模型选择；

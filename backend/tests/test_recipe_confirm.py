@@ -234,7 +234,7 @@ def test_recipe_class_only_when_recipe_differs():
     assert not recipe_differs("reupload", explicit, compact)
     assert ids(ConfirmContext(kind="reupload", recipe=explicit, old_recipe=compact, extraction=ex, checks=[], diff=[],
                               prev=BASE[0])) == set()
-    # 改了配方：期 3 起只列签名有变化的配方类项（P3-SPEC 6.2），没变的已在现行配方提交时确认过
+    # 改了配方：只列签名有变化的配方类项，没变的已在现行配方提交时确认过
     r = flow()
     r["sheets"][0]["blocks"][0]["values"]["blank"] = "null"
     got = ids(ConfirmContext(kind="redraft", recipe=r, old_recipe=FLOW, extraction=ex, checks=[], diff=[],
@@ -590,7 +590,7 @@ def test_rows_after_stop():
 
 
 def test_empty_list_block_needs_confirmation():
-    """AU-1：执行器报 list_empty（列表块只有表头）→ 必勾 empty_block:<块>，首次、重传都出。"""
+    """执行器报 list_empty（列表块只有表头）→ 必勾 empty_block:<块>，首次、重传都出。"""
     prob = {"code": "list_empty", "category": "confirm", "cells": ["销售!A3"],
             "message": "工作表「销售」的列表「列表1」的表头之下没有数据行：本期这张表将导入 0 行。"}
     item = next(i for i in confirm_items(first(LIST, list_ex(problems=[prob]))) if i.id == "empty_block:列表1")
@@ -618,7 +618,7 @@ def test_rows_after_stop_two_blocks_uses_lineage():
 
 
 def test_rows_after_stop_from_a_skip_list_goes_to_the_block_named_in_the_message():
-    """跳过空行的列表按表下说明收尾、那格文字不像说明时也报 rows_after_stop（WP-8 评审意见 4）。同一工作表上另有一个
+    """跳过空行的列表按表下说明收尾、那格文字不像说明时也报 rows_after_stop。同一工作表上另有一个
     stop 模式的列表：只按 blank_rows=stop 找候选会把它归到列表1；消息里写着「列表「列表2」」，确认项按它记在列表2 上。"""
     r = copy.deepcopy(LIST)
     r["sheets"][0]["blocks"][0]["rows"] = {}

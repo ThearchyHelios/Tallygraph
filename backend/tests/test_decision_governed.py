@@ -4,7 +4,7 @@
 - 内置求解器与公式模型七阶段完整评估、6 项发前自检与 SHA-256 封存；
 - 缺数返回 `NEEDS_INPUT`（拒绝编造默认值）；无可行解返回 `REFUSED`；
 - 声明式蒙特卡洛：有 `simulation.distributions` 的模型默认 2,000 次（上限 20,000），未声明则 0 次；
-- Stage 6 提交审批（改选非推荐方案必须填改选原因）、审批回调与 Stage 7 偏差计算（Decision Drift）。
+- 提交审批（改选非推荐方案必须填改选原因）、审批回调与 偏差计算（Decision Drift）。
 """
 from __future__ import annotations
 
@@ -161,7 +161,7 @@ async def test_governed_approval_override_and_outcome_drift(tmp_path: Path) -> N
     assert approved["approval_status"] == "approved"
     assert approved["chosen_option_id"] == "OPT-2"
 
-    # Stage 7 事后结果回填与偏差计算
+    # 事后结果回填与偏差计算
     updated, drift = await engine.record_outcome(
         out.decision_id,
         {"actual_metrics": {"gross_margin_rate": 0.14, "net_profit_cny": 28000}},
@@ -173,8 +173,8 @@ async def test_governed_approval_override_and_outcome_drift(tmp_path: Path) -> N
 
 
 @pytest.mark.asyncio
-async def test_wave1_autonomy_cap_l3_guardrails_and_sod(tmp_path: Path) -> None:
-    """Wave 1A & 1B 内核守卫：max_autonomy 上限封顶、L3 护栏强校验降级、职责分离拦自批。"""
+async def test_autonomy_cap_l3_guardrails_and_sod(tmp_path: Path) -> None:
+    """内核守卫：max_autonomy 上限封顶、L3 护栏强校验降级、职责分离拦自批。"""
     ports = build_local_ports(storage_dir=tmp_path)
     engine = GovernedDecisionEngine(ports=ports)
 

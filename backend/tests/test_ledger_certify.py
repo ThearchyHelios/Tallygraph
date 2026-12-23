@@ -1,4 +1,4 @@
-"""沉淀：可沉淀的问题（认证队列）和「固化成口径草稿」（next-round 02 做法 8，app/ledger/certify.py）。
+"""沉淀：可沉淀的问题（认证队列）和「固化成口径草稿」。
 
 真的跑三次问数据（两段对话、同一个 SQL 形状、日期不同，虚构店铺库），等后台比对做完：
 - 队列：确定性重复进队（3 次运行、2 段对话），变了的字面量是参数候选、不变的是常量，形状里不带取值；同一个问题问了 3 次
@@ -224,7 +224,7 @@ async def test_freezing_makes_a_fixed_sql_draft_that_passes_the_governed_gate(cl
 
 
 async def test_freezing_uses_the_given_name_and_catalog_labels_and_no_dates_without_parameters(client, monkeypatch):
-    """传了名字：口径卡用它（下一轮验收：以前用代表问题的原文）。指标名能从数据目录取到中文名的用中文名，取不到照旧用
+    """传了名字：口径卡用它（以前用代表问题的原文）。指标名能从数据目录取到中文名的用中文名，取不到照旧用
     列名。没有入口参数（字面量都没变过）时报告指令照旧写问题原文：那时问题里的日期就是口径的常量。"""
     from app.data import catalog
     from app.db.models import DataSource

@@ -1,4 +1,4 @@
-"""期 1 合并后的集成：版本底座（table_versions）发布出来的快照，经连接层（engine）查询。
+"""Excel 快照导入集成：版本底座（table_versions）发布出来的快照，经连接层（engine）查询。
 
 两边是分开开发的：连接层用替身对象测了 immutable 和哈希核对，版本底座测了发布和钉版本。
 这里把真的 SourceView 交给真的 EngineCache，确认几件只有接起来才看得出的事：

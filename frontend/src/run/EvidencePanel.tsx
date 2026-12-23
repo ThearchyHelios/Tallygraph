@@ -63,25 +63,25 @@ import {
  * 事后插行），接口是从封存范围内的事件找的文档。两边不是同一份时，接口的封存状态和
  * 证据链说的是另一份报告——不能挂到正文上画成绿的，要醒目地说正文不是封存的那一份。
  *
- * 三期多了两种步骤：表或字段（出现在哪几次查询里、表结构快照的同步时间、字段类型；可疑的
+ * 还支持两种步骤：表或字段（出现在哪几次查询里、表结构快照的同步时间、字段类型；可疑的
  * 名字给出最接近的已知名字），逐字引文（原文所在的文档和片段，引文在原文里的位置高亮）。
  * 画布右栏里点开片段时，把证据路径交给画布（evidenceHost），节点名点一下就对准那个节点。
  *
- * 四期多了「模型的解释」：只对结论句显示——裁判模型的判定、理由（斜体）、带「模型判断 · 模型名 · 非确定」
+ * 还提供「模型的解释」：只对结论句显示——裁判模型的判定、理由（斜体）、带「模型判断 · 模型名 · 非确定」
  * 的徽标，封存之后按需追加的另写「封存后追加」。探索运行里还没判过的句子给「请模型判断这句」；到了上限
  * 写明是哪个上限、到哪里调。点句末徽标打开的是整句（kind: 'unit'）：句子、模型的解释、挂的依据、封存。
  *
- * 裁判拆档（JR）：证据不足的写明缺什么；裁判模型和写作模型相同、模型不在价格表里时在「模型的解释」下提醒；
+ * 裁判拆档：证据不足的写明缺什么；裁判模型和写作模型相同、模型不在价格表里时在「模型的解释」下提醒；
  * 表名实体步骤列出字段清单；讲方法、讲结构的句子在「挂的依据」下直接列出 SQL 和字段清单。
  *
- * Excel 导入期 4：上传表格的单元格多三节——数据版本、推断的来源、相关核对（EvidenceProvenance）。只在片段是单元格
+ * Excel 导入：上传表格的单元格多三节——数据版本、推断的来源、相关核对（EvidenceProvenance）。只在片段是单元格
  * 引用、且片段接口的查询步骤带 provenance: true 时请求推断来源接口；推断来源的缓存只在面板开着期间有效。
  *
  * 数字推演（WhatIf.tsx）：指标步骤上的「推演」展开推演区，改输入的值、在查询步骤里勾掉几行，看这个数和报告会变成
  * 多少。推演不是出具，不写运行记录、不改报告。勾选框只在推演时出现在查询步骤的结果窗口里，只有这个指标用到的行能勾，
  * 表格底下带着推演结果。
  *
- * 核查状态（期 4）：指标步骤多一行双盲复算的结果（一致、不一致和审核人选了什么、未能完成、已跳过），选了盲算、两边都
+ * 核查状态：指标步骤多一行双盲复算的结果（一致、不一致和审核人选了什么、未能完成、已跳过），选了盲算、两边都
  * 不对、没选、未能完成的写明报告里的数没换、已记为缺口；句子被反方审过的（点开整句、点开句中的数字都一样）多一节反方
  * 审稿，用审批卡那一块的单句展示（run/ChallengeSummary 的 scope="claim"）：这一句的判断、它可能没反查成的说明，展开看
  * 反方的理由和查询，不画报告级的标题和计数，不说出具会不会降档（运行已经结束，看报告的出具横幅）。正文里被审过的句子
@@ -100,7 +100,7 @@ import {
  */
 
 /**
- * 期 4：证据接口在指标步骤上给的双盲复算状态（类型 EvidenceDualCheck，照 api/evidence.py 的 _dual_check_of）。没有双盲
+ * 证据接口在指标步骤上给的双盲复算状态（类型 EvidenceDualCheck，照 api/evidence.py 的 _dual_check_of）。没有双盲
  * 复算复核过这份指标集时没有这个键；状态不是一个词的不认
  */
 function dualCheckOf(step?: EvidenceStep): EvidenceDualCheck | null {
@@ -359,7 +359,7 @@ function SegmentBody({ panelId, doc, artifact, runId, runClass, seg, unit, block
   const isHealth = !isAnalysis && (cite?.kind === 'source_health' || entry?.kind === 'source_health' || healthChain.some((s) => s.step === 'source_health'))
   const isMetric = !isAnalysis && !isHealth && (cite?.kind === 'metric' || entry?.kind === 'metric' || !!metricStep)
   const isInput = !isAnalysis && !isHealth && (cite?.kind === 'input' || entry?.kind === 'input' || !!inputStep)
-  // 三期：有出处的表名字段名、引文（原话对不上的引文也画这一节：说清原文在哪、对不上）
+  // 有出处的表名字段名、引文（原话对不上的引文也画这一节：说清原文在哪、对不上）
   const isEntity = !isAnalysis && !isHealth && !isMetric && !isInput && seg.kind === 'entity' && state === 'deterministic'
   const isQuote = !isAnalysis && !isHealth && !isMetric && !isInput && seg.kind === 'quote'
   // 报告直接引用的查询单元格（[[v:Q3.r5.amount]]、整表里的一格）：证据链就是那一次查询
@@ -367,7 +367,7 @@ function SegmentBody({ panelId, doc, artifact, runId, runClass, seg, unit, block
     && (cite?.kind === 'cell' || entry?.kind === 'query' || !!queries.length)
   const bad = state === 'none' || state === 'suspect' || state === 'unverified'
   const closest = closestNames(detail?.closest ?? entityStep?.closest)
-  // 期 4：推断的来源。条件写死成「片段是单元格引用、它的查询步骤带了提示」：期 4 之前的运行、手工源（查询步骤没有
+  // 推断的来源。条件写死成「片段是单元格引用、它的查询步骤带了提示」：未记录推断来源的运行、手工源（查询步骤没有
   // 提示）、指标片段（cite.kind 是 metric，哪怕它链上的查询步骤误带了提示）一个请求都不多发。接口答的是另一份报告
   // （docForeign）时 detail 为空、链是空的，也就不请求
   const provenanceOn = !!runId && cite?.kind === 'cell' && queries.some((q) => q.provenance === true)
@@ -776,7 +776,7 @@ function ClaimBody({ doc, artifact, runId, runClass, unit, block, mark }: {
 }
 
 /**
- * 反方审稿对这一句的判断（期 4），整句面板、片段面板共用。用审批卡那一块的单句展示（ChallengeSummary 的 scope="claim"）：
+ * 反方审稿对这一句的判断，整句面板、片段面板共用。用审批卡那一块的单句展示（ChallengeSummary 的 scope="claim"）：
  * 只画这一句的判断、它可能没反查成的说明（透传 unreviewed，和整份报告的计数对一下），展开看反方的理由和它执行的查询；
  * 不画报告级的标题、四种判断的计数和别的句子。判断是反方模型给的，那一块自己写明。
  *
@@ -1440,7 +1440,7 @@ function MetricPart({ step, entry, inputs, runId, runClass, seal, pending, faile
   // 输入取自「查询区间里这张表没有数据」的列：值照算，那个 0 不代表真的是 0，出具同样按缺口降档
   const noData = step?.no_data === true || entry?.no_data === true
   const noDataReason = step?.no_data_reason || entry?.no_data_reason || EVIDENCE_TEXT.noDataFallback
-  // 期 4：双盲复算复核过这个指标才有
+  // 双盲复算复核过这个指标才有
   const dualCheck = dualCheckOf(step)
   // 输入追没追到原始数据：和「有出处」（确定性复算一致）分开说。卡上没有输入、老服务端没给时不说
   const untraced = Array.isArray(step?.untraced) ? step.untraced.filter((u) => u && typeof u === 'object') : null
@@ -1576,7 +1576,7 @@ function MetricPart({ step, entry, inputs, runId, runClass, seal, pending, faile
 }
 
 /**
- * 这个指标的双盲复算结果（期 4），一行：与盲算结果一致（带盲算值）、不一致（带盲算值和审核人选了什么）、未能完成（带原因）、
+ * 这个指标的双盲复算结果，一行：与盲算结果一致（带盲算值）、不一致（带盲算值和审核人选了什么）、未能完成（带原因）、
  * 已跳过（带原因）。状态词和同一节里按代入式重算的「复算」分开说：那是同一组输入再算一遍，这是另起一路独立取数，
  * 标签上悬停、读屏都说得出是什么。
  *
@@ -1644,7 +1644,7 @@ function IntegrityList({ code, items }: { code: string; items: string[] }) {
 function InputChip({ input, link }: { input: EvidenceInput; link?: InputLink }) {
   const host = useEvidenceHost()
   const missing = input.status === 'missing' || input.value == null
-  // 取自遮罩列（期 4）：服务端已把值换成「已遮罩」，这里照查询表格里遮罩格的样子写，读着不像一个真值。遮没遮核对不了的
+  // 取自遮罩列：服务端已把值换成「已遮罩」，这里照查询表格里遮罩格的样子写，读着不像一个真值。遮没遮核对不了的
   // （快照读不出来）一样不显示值，写「无法核对」，悬停说明原因
   const unverified = unverifiedOf(input)
   const masked = !missing && (maskedOf(input).length > 0 || !!unverified)
@@ -1850,7 +1850,7 @@ function SourcesPart({ inputs, linkOf }: { inputs: EvidenceInput[]; linkOf: (inp
 }
 
 /**
- * 取自遮罩列的输入在「输入来源」里怎么说（期 4）：核对结果照说，只是不写值——核对不一致时 inputSource 会把两边的值都写
+ * 取自遮罩列的输入在「输入来源」里怎么说：核对结果照说，只是不写值——核对不一致时 inputSource 会把两边的值都写
  * 出来。另附一句为什么不显示值。遮没遮核对不了的（快照读不出来）直接说原因：卡上记的核对结果对着的那份快照已经读不出来了
  */
 function maskedSource(inp: EvidenceInput): { tone: SourceTone; text: string; reason?: string } {

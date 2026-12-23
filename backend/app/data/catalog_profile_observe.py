@@ -1,4 +1,4 @@
-"""取值观察：剖析引擎的四类观察检查（docs/design/next-round/03-数据接入与目录维护.md B2）。
+"""取值观察：剖析引擎的四类观察检查。
 
 **为什么要有它。** 码值出现新取值、比例剧变、业务日期断档、某天没数据，以前都看不到：确认过的码值列不再取分布，大表只看
 物理顺序最老的前 10 万行，没有最新业务日期、按日行数、总行数的观察和历史；「已列全」过期以后 SQL 检查还照它提示。
@@ -494,7 +494,7 @@ def observe_reason(last: datetime | None, *, now: datetime | None = None) -> str
 
 async def observed_facts(session: AsyncSession, source_id: str,
                          tables: Iterable[str] | None = None) -> dict[str, dict[str, Any]]:
-    """给助手看的观察结论（经 schema_view.profile_lines 和剖析事实同一节，next-round X7）：{表名: {freshness: [{column, max,
+    """给助手看的观察结论（经 schema_view.profile_lines 和剖析事实同一节）：{表名: {freshness: [{column, max,
     at}], rows: {rows, method, at_least, at}}}，每种取最近一次。遮罩在渲染那一刻再核（不在这里滤）。"""
     query = select(TableObservation).where(TableObservation.source_id == source_id,
                                            TableObservation.kind.in_(("freshness", "rows")))
@@ -525,7 +525,7 @@ __all__ = ["KIND_LABEL", "OBSERVE_CODES_MAX", "OBSERVE_EVERY_H", "OBSERVE_KINDS"
 
 
 # ==========================================================================
-# 给人看的（第 4 波 W4-d：表详情「结构与取值变化」一节、变化的依据）
+# 给人看的（表详情「结构与取值变化」一节、变化的依据）
 # ==========================================================================
 
 #: 表详情里每种观察给最近几次

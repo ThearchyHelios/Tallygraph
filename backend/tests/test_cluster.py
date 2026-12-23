@@ -1,4 +1,4 @@
-"""多进程协调（app/cluster，docs/design/orchestration-round §5 W2-b）在一个进程里能验的那几样：别的进程用库里的行装出来
+"""多进程协调（app/cluster）在一个进程里能验的那几样：别的进程用库里的行装出来
 （一个登记着、租约没过期的「同伴」，一个从没登记过的「已经没了的进程」）。两种库都跑；真起两个进程的端到端见
 test_multiprocess_e2e.py。"""
 from __future__ import annotations
@@ -175,7 +175,7 @@ async def test_interactive_takes_the_reserve_at_once_and_it_is_never_lent(monkey
     await asyncio.wait_for(asyncio.gather(*tasks), timeout=10)
 
 
-@pytest.mark.skipif(app_settings.db_dialect != "postgresql", reason="SQLite 只有一个进程，名额在进程里（复核 R-b3），没有别的进程的名额行")
+@pytest.mark.skipif(app_settings.db_dialect != "postgresql", reason="SQLite 只有一个进程，名额在进程里，没有别的进程的名额行")
 async def test_slots_held_by_a_process_that_is_gone_are_taken_back(monkeypatch):
     _policy(monkeypatch, 1, interactive=(1, 40))
     async with SessionLocal() as session:
@@ -187,7 +187,7 @@ async def test_slots_held_by_a_process_that_is_gone_are_taken_back(monkeypatch):
         assert rows == ["mine"], "没了的进程占着的名额收回了"
 
 
-@pytest.mark.skipif(app_settings.db_dialect != "postgresql", reason="SQLite 只有一个进程，名额在进程里（复核 R-b3），没有别的进程的名额行")
+@pytest.mark.skipif(app_settings.db_dialect != "postgresql", reason="SQLite 只有一个进程，名额在进程里，没有别的进程的名额行")
 async def test_slots_of_a_live_peer_are_left_alone(monkeypatch):
     _policy(monkeypatch, 1, interactive=(1, 40))
     await _peer(PEER)
@@ -338,9 +338,9 @@ async def test_stopping_a_run_whose_owner_is_gone_takes_it_over_and_abandons_it(
     assert row.status == "cancelled" and row.end_reason == "stopped"
 
 
-@pytest.mark.skipif(app_settings.db_dialect != "postgresql", reason="SQLite 只有一个进程，名额在进程里（复核 R-b3）")
+@pytest.mark.skipif(app_settings.db_dialect != "postgresql", reason="SQLite 只有一个进程，名额在进程里")
 async def test_a_slot_is_released_under_the_identity_it_was_taken_with(monkeypatch):
-    """复核 R-b10：拿着名额的时候隔离换了身份，放名额照样删得到那一行（按要名额时的身份删），不用等旧身份过期才收回。"""
+    """拿着名额的时候隔离换了身份，放名额照样删得到那一行（按要名额时的身份删），不用等旧身份过期才收回。"""
     _policy(monkeypatch, 2, interactive=(2, 40))
     monkeypatch.setattr(identity, "OWNER", identity.OWNER)
     async with slots.hold("rb10-run", "chat"):
@@ -351,7 +351,7 @@ async def test_a_slot_is_released_under_the_identity_it_was_taken_with(monkeypat
 
 
 async def test_registering_again_tidies_up_what_the_retired_identity_left(monkeypatch):
-    """复核 R-b10：隔离之后新身份登记上，旧身份的登记、名额、同源队的位置删掉，当班租约交出，发给它的请求转到新身份名下照办——
+    """隔离之后新身份登记上，旧身份的登记、名额、同源队的位置删掉，当班租约交出，发给它的请求转到新身份名下照办——
     停止请求对停在断点上的那次运行照停止的规矩收成 cancelled。"""
     from app.cluster import requests, version
     from app.cluster import service as service_mod
@@ -414,7 +414,7 @@ async def test_leadership_is_handed_over_when_the_lease_runs_out():
 
 
 def test_the_fence_judges_by_the_sleep_aware_clock_and_falls_back_to_the_wall(monkeypatch):
-    """复核 R-b7、R-b14：取得到计入休眠的钟时只看它——它走过两个租约（合盖、挂起）算续晚了，墙钟往前、往后跳一小时不算（只算
+    """取得到计入休眠的钟时只看它——它走过两个租约（合盖、挂起）算续晚了，墙钟往前、往后跳一小时不算（只算
     两只钟对不上，jumped）；取不到计入休眠的钟时，monotonic 和墙钟里走得多的那只说了算（墙钟当后备）。"""
     from app.cluster import fence
 
@@ -447,7 +447,7 @@ def test_the_fence_judges_by_the_sleep_aware_clock_and_falls_back_to_the_wall(mo
 
 @pytest.mark.skipif(app_settings.db_dialect != "postgresql", reason="SQLite 只有一个进程，租约用本机的钟")
 async def test_leases_use_the_database_clock_not_the_local_wall_clock(monkeypatch):
-    """复核 R-b7：本机墙钟快了一个小时——别的进程照样算活着、它拿着的当班租约照样抢不走；按库的时钟自己的租约已经过期时，续租
+    """本机墙钟快了一个小时——别的进程照样算活着、它拿着的当班租约照样抢不走；按库的时钟自己的租约已经过期时，续租
     不再续这个身份，而是隔离。"""
     from app.cluster import fence
     from app.cluster.service import service
@@ -475,7 +475,7 @@ async def test_leases_use_the_database_clock_not_the_local_wall_clock(monkeypatc
     try:
         assert await service.renew(), "按库的时钟没过期：续上"
         monkeypatch.setattr(fence, "SLEEP_AWARE", True)
-        for jump in (3600.0, -3600.0):                   # 单进程、墙钟往前往后跳一小时（复核 R-b14）
+        for jump in (3600.0, -3600.0):                   # 单进程、墙钟往前往后跳一小时
             monkeypatch.setattr(fence, "_wall", lambda jump=jump: time.time() + jump)
             assert not fence.stale() and fence.jumped()
             fence.check()
@@ -551,7 +551,7 @@ async def test_a_daily_quota_is_taken_up_to_the_limit_by_concurrent_callers():
 
 
 async def test_a_quota_is_given_back_to_the_day_it_was_taken(monkeypatch):
-    """复核 R-b11：23:59:59 占、00:00:01 发起失败——退回前一天那一份，第二天的不动。"""
+    """23:59:59 占、00:00:01 发起失败——退回前一天那一份，第二天的不动。"""
     from app.cluster import quota
 
     name = f"test-quota-{new_id()[:8]}"
@@ -660,7 +660,7 @@ async def test_preflight_refuses_a_beating_peer_and_waits_out_a_stale_one():
 
 @pytest.mark.skipif(app_settings.db_dialect != "postgresql", reason="preflight 只在 PostgreSQL 上看")
 async def test_preflight_names_every_live_process_of_another_version():
-    """复核 R-b13：一个心跳在走、一个心跳停着——报错两个都列出来（只点名先看到心跳的那个，人停掉它再起还会被另一个拦下）。"""
+    """一个心跳在走、一个心跳停着——报错两个都列出来（只点名先看到心跳的那个，人停掉它再起还会被另一个拦下）。"""
     from app.cluster import version
 
     await _peer_version(PEER, "0.0.9+old+aaaaaaaaaaaa")
@@ -684,7 +684,7 @@ async def test_preflight_names_every_live_process_of_another_version():
 
 
 def test_the_fingerprint_changes_with_the_dependency_lock(monkeypatch, tmp_path):
-    """复核 R-b13：依赖锁文件变了（升了依赖）源码指纹跟着变；锁文件取不到时换成几个关键包的版本。"""
+    """依赖锁文件变了（升了依赖）源码指纹跟着变；锁文件取不到时换成几个关键包的版本。"""
     from app.cluster import version
 
     lock = tmp_path / "requirements.lock"
@@ -708,7 +708,7 @@ def test_the_fingerprint_changes_with_the_dependency_lock(monkeypatch, tmp_path)
 
 
 async def test_a_known_seq_collision_is_not_rescanned_on_every_start(tmp_path, caplog):
-    """复核 R-b13：存量库里有撞了号的事件——第一次启动整表数一遍、记下结果、不建唯一索引；之后启动只核对记下的那几处，不再整表
+    """存量库里有撞了号的事件——第一次启动整表数一遍、记下结果、不建唯一索引；之后启动只核对记下的那几处，不再整表
     GROUP BY；撞号处理掉之后再数一遍、建索引、删掉记录。用一个单独的 SQLite 库（两种库的测试里都跑）。"""
     import logging
 
@@ -763,7 +763,7 @@ async def test_a_known_seq_collision_is_not_rescanned_on_every_start(tmp_path, c
 
 @pytest.mark.sqlite_only
 async def test_an_idle_single_process_writes_nothing_for_coordination(monkeypatch):
-    """复核 R-b3：SQLite（只有一个进程）空闲时协调不写库——不续租约、不写当班、不周期接手；要名额、放名额也不落库。用另一条连接
+    """SQLite（只有一个进程）空闲时协调不写库——不续租约、不写当班、不周期接手；要名额、放名额也不落库。用另一条连接
     读 PRAGMA data_version：别的连接提交过写事务它就会变。"""
     import sqlite3
 
@@ -790,7 +790,7 @@ async def test_an_idle_single_process_writes_nothing_for_coordination(monkeypatc
 
 
 def test_the_worker_count_comes_from_the_backend_settings():
-    """复核 R-b4：prod.sh、Docker 的入口按 python -m app.cluster workers 起几个进程（后端自己读环境变量和 .env）；SQLite 而大于 1 时
+    """prod.sh、Docker 的入口按 python -m app.cluster workers 起几个进程（后端自己读环境变量和 .env）；SQLite 而大于 1 时
     照实报错、退出码 2。"""
     backend = Path(__file__).resolve().parents[1]
     base = {k: v for k, v in os.environ.items() if not k.startswith("AGENTLAB_")}
@@ -809,7 +809,7 @@ def test_the_worker_count_comes_from_the_backend_settings():
 
 
 async def test_the_relay_rereads_a_little_behind_so_a_late_commit_is_not_skipped():
-    """复核 R-b5：号先取后提交，号大的先提交时游标会越过号小的那一条——转发器往回留一小段重读、按发布过的 seq 去重。"""
+    """号先取后提交，号大的先提交时游标会越过号小的那一条——转发器往回留一小段重读、按发布过的 seq 去重。"""
     from app.cluster.relay import relay
     from app.core.bus import bus
 
@@ -838,7 +838,7 @@ async def test_the_relay_rereads_a_little_behind_so_a_late_commit_is_not_skipped
 
 
 async def test_cache_invalidations_committed_out_of_order_are_all_applied(monkeypatch):
-    """复核 R-b5：缓存失效的通知 id 大的先提交，id 小的后到也照样处理（往回留一小段重读、按 id 去重）。"""
+    """缓存失效的通知 id 大的先提交，id 小的后到也照样处理（往回留一小段重读、按 id 去重）。"""
     from app.cluster import caches
     from app.db.models_cluster import CacheEvent
 
@@ -859,7 +859,7 @@ async def test_cache_invalidations_committed_out_of_order_are_all_applied(monkey
 
 
 def test_a_long_merged_delta_is_split_not_cut():
-    """复核 R-b6：几条正文增量合成一条之后超过载荷上限，按字切成几条（不切坏 UTF-8），拼回来一字不少。"""
+    """几条正文增量合成一条之后超过载荷上限，按字切成几条（不切坏 UTF-8），拼回来一字不少。"""
     import json
 
     from app.cluster.relay import PAYLOAD_MAX, _chunks

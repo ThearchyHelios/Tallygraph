@@ -163,7 +163,7 @@ async def test_the_list_says_where_each_conversation_last_stopped(client):
 
 
 async def test_a_rejected_turn_is_listed_as_rejected_not_cancelled(client):
-    """被审批人驳回结束的一轮（运行 cancelled + end_reason=rejected，05-已知遗留 (a)）：列表说「被驳回」，不和手动停止混成
+    """被审批人驳回结束的一轮（运行 cancelled + end_reason=rejected）：列表说「被驳回」，不和手动停止混成
     cancelled——发问的人不一定知道被驳回了，以前驳回记成失败，列表标的是「失败」。认法两条：前端落库时记下的
     meta.rejected，和页面关掉、轮次还停在 running 时运行的 end_reason。手动停止照旧是 cancelled。"""
     cases: dict[str, tuple[str, str | None]] = {}

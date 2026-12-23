@@ -1,7 +1,7 @@
 // 问数据页的检查：会话、轮次、运行全部在浏览器这一侧伪造，页面走的是真的
 // chat store / ChatPage / AssistantStream，只有后端换成了脚本。
 //
-// 一轮问数据在服务端跑（docs/design/orchestration-round/00-总方案.md §1）：页面只发起（POST /api/chat/turns）、只播放
+// 一轮问数据在服务端跑：页面只发起（POST /api/chat/turns）、只播放
 // （GET /api/chat/turns/{id}/stream）。这里伪造的服务端（startTurn / driveTurn，照 backend/app/chat/job.py 的做法）用原来那几份
 // 剧本把一轮跑完：生成（copilotScript）→ 发起运行（launchScript）→ 等运行的剧本放完（fakeStream）→ 复核（reviewScript）→
 // 照服务端的写法拼那一行（end）。log.gens / runStarts / reviews 照旧记下服务端这一侧做了什么，log.patches 用来守「页面不再写
@@ -138,7 +138,7 @@ const GRAPH = {
 }
 
 /**
- * 问数据的答案（可点击证据第二期）：input → agent → report → output，报告直接引用 agent 查过的
+ * 问数据的答案：input → agent → report → output，报告直接引用 agent 查过的
  * 单元格、整表。文档是 compose_doc 真跑出来的，片段接口的答复带查询步骤（窗口、高亮、遮罩）
  */
 const EVQ = JSON.parse(readFileSync(new URL('../frontend/src/run/__tests__/evidence-query.json', import.meta.url), 'utf8'))
@@ -1783,7 +1783,7 @@ for (const theme of THEMES) {
     const t = (await chatState(page)).byConversation.c0trunc.at(-1)
     check('显示的是完整答案', String(t.output?.answer ?? '').length === FULL.length, `${String(t.output?.answer ?? '').length} / ${FULL.length}`)
     check('llm.token 没进 events', !t.events.some((e) => e.type === 'llm.token'), `${t.events.length} 条`)
-    // 一轮在服务端跑（docs/design/orchestration-round §1）：那一行由服务端写，页面不再 PATCH 这一轮的结局
+    // 一轮在服务端跑：那一行由服务端写，页面不再 PATCH 这一轮的结局
     check('页面不写这一轮的结局（不 PATCH 轮次）', log.patches.slice(patchesBefore).length === 0,
       JSON.stringify(log.patches.slice(patchesBefore).map((p) => Object.keys(p.body))))
     const meta = t.meta
@@ -1817,7 +1817,7 @@ for (const theme of THEMES) {
     await ctx.close()
   })
 
-  await section('evidence', '成果带逐段证据：复核只加说明，不改写答案（可点击证据第一期）', async () => {
+  await section('evidence', '成果带逐段证据：复核只加说明，不改写答案', async () => {
     const { page, ctx, errors } = await open(theme)
     // 文档记着的运行要和成果的运行对得上（run-evid），不然前端按「别的运行写的」退回普通文本
     await page.route(/\/api\/artifacts\//, (route) => route.fulfill({ json: { id: EVIDENCE.doc_artifact,
@@ -1844,7 +1844,7 @@ for (const theme of THEMES) {
     await ctx.close()
   })
 
-  await section('askdata', '问数据的答案带逐段证据：实时、刷新后补回、复核守卫、窄屏抽屉（可点击证据第二期）', async () => {
+  await section('askdata', '问数据的答案带逐段证据：实时、刷新后补回、复核守卫、窄屏抽屉', async () => {
     const routeEvidence = async (page) => {
       // 文档记着的运行要和成果的运行对得上（run-evq），片段按运行认
       await page.route(/\/api\/artifacts\//, (route) => route.fulfill({ json: { id: EVQ.doc_artifact, content: EVQ_DOC } }))
@@ -2123,7 +2123,7 @@ for (const theme of THEMES) {
         && cardText.includes('张工 驳回了「查数」：数字对不上') && !cardText.includes('你已停止本轮'), cardText)
       check('被驳回的没有「继续运行」', !(await card.getByRole('button', { name: '继续运行' }).count()))
       // 过程里被驳回的那一步（node.failed 带 reason=rejected）：停止的剪影、中性色、行尾写「被驳回」，
-      // 不是绿色的「完成」勾，也不是失败的红三角（总方案 X9、细案 5.3「各处都写被驳回」）
+      // 不是绿色的「完成」勾，也不是失败的红三角
       await page.locator('[data-turn]').first().getByRole('button', { name: '查看执行过程' }).click()
       const stepRow = page.locator('[data-turn]').first().locator('[data-node-id="ag"][data-step-status]').first()
       await stepRow.waitFor({ timeout: 4000 }).catch(() => {})
@@ -3179,7 +3179,7 @@ for (const theme of THEMES) {
     check('补交付完成', await shows(page, '补交付的答案：三条记录。', 5000))
     delete ctl.reviewDelay['run-late']
 
-    // 停在半路的几轮（这一波之前页面推的老轮次，服务端没有它们的任务）：页面不再自己收尾、不写库，请服务端接着等各自的
+    // 停在半路的几轮（旧版由页面驱动的轮次，服务端没有它们的任务）：页面不再自己收尾、不写库，请服务端接着等各自的
     // 那次运行、照常收尾（POST /api/chat/turns mode=resume），结局照服务端写的那一行摆
     ctl.approvals = [{ id: 'ap-t', run_id: 'run-t-wait', node_id: 'ag', mode: 'approve', title: '确认一下',
       payload: {}, status: 'pending', response: {}, created_at: new Date().toISOString() }]
@@ -3349,7 +3349,7 @@ for (const theme of THEMES) {
   })
 
   await section('stale', '断在建图阶段的老轮次：页面不替它写库；重试本轮交给服务端', async () => {
-    // 这一波之前页面推的老轮次停在 running、又没有运行：建图那条流随页面、随上次的进程一起没了。以前页面按「多久没动静」
+    // 旧版由页面驱动的轮次停在 running、又没有运行：建图那条流随页面、随上次的进程一起没了。以前页面按「多久没动静」
     // 替它写回 error；现在服务端启动时整理它们（chat/job.startup），页面只照实摆「上次未完成」，不写库。
     // 服务端还在建图的一轮带着任务（ConversationTurn.job），照它在跑的样子接着播（见「刷新后接着看」那一段）
     const { page, ctx, errors } = await open(theme)

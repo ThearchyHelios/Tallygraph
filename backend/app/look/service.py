@@ -1,4 +1,4 @@
-"""查看服务（look 文档 §2.5.3，总方案 L2、L3）：一行 look → 交回给模型的文字 + 发给前端的记录。
+"""查看服务（look 文档 §2.5.3）：一行 look → 交回给模型的文字 + 发给前端的记录。
 
 处理顺序：
   1. need 没写：回「look 要写 need」，不算次数；次数用完：回「按已查看的结构完成」，不再查看。
@@ -149,7 +149,7 @@ class LookService:
             n=budget.used if budget else self._n, limit=budget.limit if budget else LOOK_LIMIT)
         try:
             body, objects, keys = await self._run(line, need, record)
-        except Exception as e:  # noqa: BLE001 - 查看是辅助步骤，出错不挡生成（P3）
+        except Exception as e:  # noqa: BLE001 - 查看是辅助步骤，出错不挡生成
             from app.core.errors import explain
 
             logger.exception("查看出错：%s", need)

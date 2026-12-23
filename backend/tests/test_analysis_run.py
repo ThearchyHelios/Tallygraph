@@ -44,7 +44,7 @@ async def _run(op, mode, params, *, probe=None, **kw):
 
 
 def _assert_shape(result):
-    """结论的字段、取值严格按契约。两样可选的（第 2 波 S1 加）：结论的 value_formats（具名的数的换算）、结果表的
+    """结论的字段、取值严格按契约。两样可选的：结论的 value_formats（具名的数的换算）、结果表的
     formats（以比率存的列的换算）——都为空时整项不写，和以前的结论一字不差。"""
     assert set(result) <= set(c.AnalysisResult.__annotations__)
     assert set(c.AnalysisResult.__annotations__) - set(result) <= {"value_formats"}

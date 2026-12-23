@@ -1,4 +1,4 @@
-"""剖析事实进 look 的表详情（docs/design/next-round/05-已知遗留.md (e)）。
+"""剖析事实进 look 的表详情。
 
 剖析记下的行数估算和依据、各日期列的范围以前只在 catalog_profile_tasks 里，助手写 SQL 时不知道表有多大、数据到哪天。现在
 经 schema_view.profile_lines 成一节，look、运行时 db_schema、/schema、表助手四处同一段文字，附「只供写查询参考……不能

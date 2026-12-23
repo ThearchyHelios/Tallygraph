@@ -10,7 +10,7 @@
 **调用次数的预算**（N11）：起草蓝图 1 次主调用加最多 2 次查看；填关节每组 1 次调用、各自最多 1 次查看（系统先代为查看
 这一组要用的表，不占次数），不同的组并行。并行调用出错（多半是模型服务限流）的组，等别的组做完再按顺序试一次。
 
-**留痕**（P2）：蓝图对话每轮落一条对话记录（kind=blueprint 的 Conversation，问题和回答都进历史；助手反问的那一轮回答
+**留痕**：蓝图对话每轮落一条对话记录（kind=blueprint 的 Conversation，问题和回答都进历史；助手反问的那一轮回答
 记成反问，meta.asked 同问数据和画布的写法），蓝图的每个 bp_* 操作、每个填上的关节各写一条 blueprint_events。
 """
 from __future__ import annotations
@@ -291,7 +291,7 @@ async def blueprint_stream(payload: BlueprintStreamIn, session: AsyncSession = D
     picker = Picker(pick_spec)
     personal = row.scope == "personal"
     calibers = await CaliberKind.load(session, picker=picker)
-    # 个人蓝图不写回别的系统：能力只列只读的（同使用者的问数据，P4）
+    # 个人蓝图不写回别的系统：能力只列只读的（同使用者的问数据）
     looks = LookService([await TableKind.load(await copilot._sources(session, None), picker=picker), calibers,
                          await CapabilityKind.load(picker=picker, read_only=personal)])
     system = "\n\n".join(part for part in (

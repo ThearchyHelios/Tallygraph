@@ -195,28 +195,28 @@ function DatasourceConsumers() {
 }
 
 const EV_DOC = evidenceFixture.doc as unknown as EvidenceDocData
-/** 第二期：查询单元格、整表、口径卡来源（evidence-query.json，compose_doc 真跑出来的） */
+/** 查询单元格、整表、口径卡来源（evidence-query.json，compose_doc 真跑出来的） */
 const EV_QUERY = evidenceQuery.doc as unknown as EvidenceDocData
 const EV_LEGACY = evidenceFixture.legacy
-/** 第三期：表名字段名、可疑实体、核对不了的名字、逐字引文（evidence-entity.json，compose_doc 真跑出来的） */
+/** 表名字段名、可疑实体、核对不了的名字、逐字引文（evidence-entity.json，compose_doc 真跑出来的） */
 const EV_ENTITY = evidenceEntity.doc as unknown as EvidenceDocData
-/** 第四期：结论句裁判。正式运行节点里判好的（inline）、探索运行按需判的（on_demand）、没开裁判的探索运行 */
+/** 结论句裁判。正式运行节点里判好的（inline）、探索运行按需判的（on_demand）、没开裁判的探索运行 */
 const EV_JUDGE = evidenceJudge.formal.doc as unknown as EvidenceDocData
 const EV_JUDGE_EXPLORE = evidenceJudge.explore.doc as unknown as EvidenceDocData
 const EV_JUDGE_PLAIN = evidenceJudge.plain.doc as unknown as EvidenceDocData
 /**
- * 裁判拆档（JR）：证据相矛盾、证据不足（写明缺什么）、讲方法的句子（只挂表名字段名和整份查询）、裁判模型和写作
+ * 裁判拆档：证据相矛盾、证据不足（写明缺什么）、讲方法的句子（只挂表名字段名和整份查询）、裁判模型和写作
  * 模型相同、模型不在价格表里。探索运行那份的证据图里带着一条拆档之前留下的「证据不支持」（evidence-verdict.json）
  */
 const EV_VERDICT = evidenceVerdict.formal.doc as unknown as EvidenceDocData
 const EV_VERDICT_EXPLORE = evidenceVerdict.explore.doc as unknown as EvidenceDocData
 /**
- * Excel 导入期 4：上传表格的单元格追到原表格子（evidence-provenance.json）。文档由 compose_doc 真跑、带文档标记；
+ * Excel 导入：上传表格的单元格追到原表格子（evidence-provenance.json）。文档由 compose_doc 真跑、带文档标记；
  * 片段接口、推断来源接口、导入清单的工件都由 check-evidence 用 page.route 伪造（按 runId 认出这一份夹具）
  */
 const EV_PROVENANCE = evidenceProvenance.doc as unknown as EvidenceDocData
 /**
- * 分析能力一轮：判定语、具名的数、结果表的格（evidence-analysis.json，真运行组装的文档）。agent 那份有三句说法违规和系统写的
+ * 分析结果：判定语、具名的数、结果表的格（evidence-analysis.json，真运行组装的文档）。agent 那份有三句说法违规和系统写的
  * 分析范围；card 是分析卡的结论（报告里有一张表引用结果表的格）；metric 是口径卡指标上挂着两期可比性。片段接口、证据图、分析
  * 范围编号的出处链由 check-evidence 用 page.route 伪造（按 runId 认出这一份夹具）
  */
@@ -256,7 +256,7 @@ const DEMO_RECEIPT: TrialReceipt = {
   ],
 }
 
-/** 期 3 的共用件：提示条 Notice（从导入向导挪进 ui.tsx）、回执块（向导回执和版本页清单视图共用） */
+/** 共用件：提示条 Notice（从导入向导挪进 ui.tsx）、回执块（向导回执和版本页清单视图共用） */
 function NoticeKitDemo() {
   const [focused, setFocused] = useState('')
   return (
@@ -329,7 +329,7 @@ function EvidenceOnly() {
         </div>
         <EvidenceDemo />
         {/*
-          第二期：报告直接引用查询单元格、整表，口径卡的输入核对到 agent 字段和查询快照。
+          报告直接引用查询单元格、整表，口径卡的输入核对到 agent 字段和查询快照。
           片段接口由 check-evidence 用 page.route 伪造（按 runId 认出这一份夹具）
         */}
         <div className="flex flex-col gap-4" id="evidence-query-demo">
@@ -342,7 +342,7 @@ function EvidenceOnly() {
           </div>
         </div>
         {/*
-          第三期：表名字段名（反引号里的、标记的、自动链接的）、可疑实体、核对不了的名字、逐字引文。
+          表名字段名（反引号里的、标记的、自动链接的）、可疑实体、核对不了的名字、逐字引文。
           片段接口由 check-evidence 用 page.route 伪造（按 runId 认出这一份夹具）
         */}
         <div className="flex flex-col gap-4" id="evidence-entity-demo">
@@ -374,7 +374,7 @@ function EvidenceOnly() {
           </div>
         </div>
         {/*
-          第四期：结论句裁判。片段接口、按需裁判接口由 check-evidence 用 page.route 伪造（按 runId 认出夹具）。
+          结论句裁判。片段接口、按需裁判接口由 check-evidence 用 page.route 伪造（按 runId 认出夹具）。
           探索运行没开裁判的那份不给运行类别：面板按运行 id 取一次
         */}
         <div className="flex flex-col gap-4" id="evidence-judge-demo">
@@ -448,7 +448,7 @@ function EvidenceOnly() {
           </div>
         </div>
         {/*
-          Excel 导入期 4：推断的来源。宽栏一份、360 宽的画布右栏一份（栏内展开，不出横向滚动）
+          Excel 导入：推断的来源。宽栏一份、360 宽的画布右栏一份（栏内展开，不出横向滚动）
         */}
         <div className="flex flex-col gap-4" id="evidence-provenance-demo">
           <div id="evidence-provenance" className="rounded-lg border p-3">
@@ -461,7 +461,7 @@ function EvidenceOnly() {
                          label="answer" dense tally />
           </div>
         </div>
-        {/* 分析能力一轮：分析结论的出处链、说法违规的标注、系统写的分析范围、口径卡指标上的两期可比性 */}
+        {/* 分析结果：分析结论的出处链、说法违规的标注、系统写的分析范围、口径卡指标上的两期可比性 */}
         <div className="flex flex-col gap-4" id="evidence-analysis-demo">
           <div id="evidence-analysis" className="rounded-lg border p-3">
             <div className="mb-1 text-2xs text-faint">分析结论（Agent 的分析工具）、说法违规、分析范围</div>

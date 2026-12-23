@@ -1,5 +1,5 @@
-"""题目的形状与校验（app/eval/cases.py、suites.py）：数值期望不许人填（评测-D4）、文字要点不计入准确率、只做单轮
-（评测-D12）、变量只认定时任务那份、期望和期望来源配得上、题目指纹只看内容。纯函数，不碰库。"""
+"""题目的形状与校验（app/eval/cases.py、suites.py）：数值期望不许人填、文字要点不计入准确率、只做单轮
+、变量只认定时任务那份、期望和期望来源配得上、题目指纹只看内容。纯函数，不碰库。"""
 from __future__ import annotations
 
 from datetime import datetime

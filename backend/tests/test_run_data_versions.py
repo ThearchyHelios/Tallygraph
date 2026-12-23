@@ -1,4 +1,4 @@
-"""运行固定上传表格的数据版本（期 1 WP-D）。
+"""运行固定上传表格的数据版本。
 
 上传源每次重传是一个新快照。运行发起时把这张图用到的上传源的当前快照记进 runs.data_versions，
 之后这次运行里的一切——工具描述、db_schema、冻结的表结构、查询结果——都出自那一版：
@@ -452,7 +452,7 @@ async def test_tools_follow_the_pinned_snapshot_and_record_data_version():
 
 
 async def test_pinned_snapshot_collected_by_gc_gives_a_clear_error_and_never_reads_current(monkeypatch):
-    # 期 3 起回收另外保留最近 SNAPSHOT_KEEP 个快照；调成 0（期 1 的规则），没人引用的 S1 才会在重传后被回收
+    # 回收另外保留最近 SNAPSHOT_KEEP 个快照；调成 0（旧版规则），没人引用的 S1 才会在重传后被回收
     monkeypatch.setattr(table_versions, "SNAPSHOT_KEEP", 0)
     src = uniq()
     sid, s1 = await publish(src, V1)

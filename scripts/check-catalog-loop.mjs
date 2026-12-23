@@ -357,7 +357,7 @@ function loopHandlers(state, replies = {}) {
   }
   return [
     [/^GET \/datasources$/, (route) => json(state.sources)(route)],
-    // 数据源的变化、取值观察、后台任务条（next-round 第 4 波）：这里没有，给空的（不放行到服务端去查一个假的源）
+    // 数据源的变化、取值观察、后台任务条：这里没有，给空的（不放行到服务端去查一个假的源）
     [/^GET \/datasources\/check-loop-[a-z]+\/changes$/, json({ items: [], total: 0, counts: { pending: 0, open: 0, by_severity: { action: 0, warning: 0, info: 0 } } })],
     [/^GET \/datasources\/check-loop-[a-z]+\/observations$/, json({ table: '', series: [] })],
     [/^GET \/datasources\/check-loop-[a-z]+\/background-jobs$/, json({ items: [] })],

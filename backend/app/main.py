@@ -18,20 +18,20 @@ from app.api import (
     actions as actions_api, apps as apps_api, auth as auth_api, capabilities as capabilities_api, hooks as hooks_api,
     identity as identity_api, ledger as ledger_api, notify as notify_api, tasks as tasks_api,
 )
-# 下一轮第 2 波（docs/design/next-round）：评测、访问密钥
+# 评测、访问密钥
 from app.api import access_keys as access_keys_api, evals as evals_api
-# 第 3 波：分享链接、数据源的变化记录
+# 分享链接、数据源的变化记录
 from app.api import shares as shares_api, source_changes as source_changes_api
 # 普通用户建应用（docs/design/normal-user-apps.md §3.10）：蓝图、模板、文件、个人应用。权限在接口里按蓝图的范围和拥有者判
 from app.api import (
     blueprints as blueprints_api, copilot_blueprint, files as files_api, personal as personal_api,
     templates as templates_api,
 )
-# 编排完善第 1 波（docs/design/orchestration-round §1）：问数据的一轮在服务端跑
+# 问数据的一轮在服务端跑
 from app.api import chat_turns as chat_turns_api
 # 增量重导入（K11）：建一次导入、看工作项和冲突、接受选定字段、拒绝、人工对齐、恢复
 from app.api import caliber_import as caliber_import_api
-# 指标本体穿透（W1-a）：标准业务实体与跨口径指标关系网
+# 指标本体穿透：标准业务实体与跨口径指标关系网
 from app.api import ontology as ontology_api
 # 独立语义指标库（即存即用指标卡片与在线试算）
 from app.api import semantic_metrics as semantic_metrics_api
@@ -375,7 +375,7 @@ async def _reap_documents(live: Any) -> int:
 
 
 async def _platform_startup() -> None:
-    """应用平台的启动整理（BE-1）：登录设置、对外访问地址读进缓存；自定义工具请求头、MCP env 和请求头里的存量明文加密
+    """应用平台的启动整理：登录设置、对外访问地址读进缓存；自定义工具请求头、MCP env 和请求头里的存量明文加密
     一遍（幂等）；存量的内网 MCP 服务改为绑定登记端点（只在升级后第一次启动时做）；能力登记同步一次。后三样出错只记
     日志：最坏是登记暂时不全，不该让服务起不来。"""
     from app.auth import current_mode, load_settings
@@ -409,7 +409,7 @@ async def _platform_startup() -> None:
         logger.exception("能力登记同步失败，服务照常启动")
 
 
-# 访问密钥的门禁（app/auth/keys.py 的 key_gate，docs/design/next-round/04-对外集成与触达.md A2）挂在全站一次：每个路由都先过它，
+# 访问密钥的门禁（app/auth/keys.py 的 key_gate）挂在全站一次：每个路由都先过它，
 # 按访问密钥认出来的请求只放行 KEY_ROUTES 里的接口；别的认法（会话、关登录、钩子）一律放过，由各组路由自己的依赖判
 app = FastAPI(
     title="AgentLab",
@@ -505,7 +505,7 @@ for router, guard in (
     (ledger_api.router, _BUILDER),
     # 增量重导入（K11）：和 /api/ledger 其余写接口同一道门（搭建者）；访问密钥不开放（不登记 KEY_ROUTES）
     (caliber_import_api.router, _BUILDER),
-    # 指标本体穿透（W1-a）：标准业务实体与指标本体图谱（搭建者及以上）
+    # 指标本体穿透：标准业务实体与指标本体图谱（搭建者及以上）
     (ontology_api.router, _BUILDER),
     # 独立语义指标库（即存即用指标卡片）：同口径与本体工作台权限（搭建者及以上）
     (semantic_metrics_api.router, _BUILDER),
@@ -517,9 +517,9 @@ for router, guard in (
     (monitoring_scenarios.router, _BUILDER),
     # AI 业务建模与日常维护中心：业务用户可上传/确认/试算，发布与回退由接口内部严格门禁搭建者权限
     (modeling_api.router, _USER),
-    # 下一轮第 2 波：评测只给搭建者；访问密钥登录即可，接口里再按本人 / 管理员判
+    # 评测只给搭建者；访问密钥登录即可，接口里再按本人 / 管理员判
     (evals_api.router, _BUILDER),
-    # 口径账本里按答案出具、对账的（第 3 波）：登录即可，接口里按运行和应用授权判
+    # 口径账本里按答案出具、对账的：登录即可，接口里按运行和应用授权判
     (ledger_api.answers_router, _USER),
     (access_keys_api.router, _USER),
     # 前沿生态互操作：MCP Streamable HTTP、A2A 跨平台 Agent 协议、OpenTelemetry 指标/追踪、企业 IM 双向签名回调

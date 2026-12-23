@@ -291,7 +291,7 @@ await section('协作团队的泳道', async () => {
   }
 })
 
-// ---------------------------------------------------------------- 第二波
+// ---------------------------------------------------------------- 预览场景
 const SHOTS = process.env.STREAM_SHOTS
 /** 打开一个预览场景。shots 目录给了就亮暗各截一张，供人眼复核 */
 async function open(query, { w = 1100, h = 800, reduced = false, name } = {}) {
@@ -1320,7 +1320,7 @@ await section('助手栏：展开之前的轮次', async () => {
   await ctx.close()
 })
 
-// ---------------------------------------------------------------- 第三波
+// ---------------------------------------------------------------- 颜色与样式
 /** 量一个 CSS 颜色表达式算出来的 rgb，跟元素的实际颜色比 */
 const colorOf = (page, v) => page.evaluate((expr) => {
   const probe = document.createElement('span')
@@ -1896,7 +1896,7 @@ await section('画布右栏：去审批、放弃、出具横幅、回执（REQ-1
   await page.evaluate(() => window.__studio.getState().select(null))
   await page.waitForTimeout(200)
 
-  // 对照数据目录的 SQL 检查（数据目录阶段 4B）：自查没修好的错误、不挡运行的提醒各一组，写中文规则名、级别、表和列、
+  // 对照数据目录的 SQL 检查：自查没修好的错误、不挡运行的提醒各一组，写中文规则名、级别、表和列、
   // SQL 片段，不露规则编号；「定位」落到调用工具参数里的 SQL，光标放在 sql 的值开头
   const SQL = 'SELECT o.region, SUM(o.amount) AS amt\nFROM orders o JOIN order_items i ON i.order_id = o.id\nGROUP BY o.region'
   await page.evaluate((sql) => {
@@ -2121,7 +2121,7 @@ await section('画布右栏：去审批、放弃、出具横幅、回执（REQ-1
   await ctx.close()
 })
 
-await section('逐段证据：带 _evidence 的成果（可点击证据第一期）', async () => {
+await section('逐段证据：带 _evidence 的成果', async () => {
   // 报告文档和片段接口用夹具伪造（后端 compose_doc 真跑出来的，只用通用名），非 GET 一律拦掉
   const { readFileSync } = await import('node:fs')
   const fx = JSON.parse(readFileSync(new URL('../frontend/src/run/__tests__/evidence-doc.json', import.meta.url), 'utf8'))

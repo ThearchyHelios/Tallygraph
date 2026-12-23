@@ -1,4 +1,4 @@
-"""期 2、期 3 契约文件（recipe_types、recipe_parsers）的测试：只用合成字符串和合成夹具（参考配方、期 2 基线、
+"""配方契约（recipe_types、recipe_parsers）的测试：只用合成字符串和合成夹具（参考配方、旧版基线、
 flow 夹具），不读任何真实文件。"""
 from __future__ import annotations
 
@@ -175,7 +175,7 @@ def test_prose_problems(text, ok):
     assert (T.prose_problems(text) == []) is ok
 
 
-# ---- 评审后补的契约用例（P2-SPEC「评审意见处理」） ----
+# ---- 契约用例 ----
 
 
 def test_measures_keys_must_match_expect_verbatim():
@@ -245,12 +245,12 @@ def test_axis_checks_are_a_set():
 
 
 # ==========================================================================
-# 期 3 契约（P3-SPEC 9.2、12.1 WP-0）：新字段的默认值等于旧行为、语言仍封闭、资格函数、字段名钉住
+# 契约：新字段的默认值等于旧行为、语言仍封闭、资格函数、字段名钉住
 # ==========================================================================
 
-#: 参考配方的哈希（期 2 实测值）：期 3 加了字段也不能变，期 2 的构建 id 才不失效
+#: 参考配方的哈希（旧版实测值）：加了字段也不能变，旧版构建 id 才不失效
 REF_RECIPE_SHA = "971a8eba5ac606bd0552c43ff83b5c361d134c77d471bfe2d28e440ebfcc07b4"
-P2_BASELINE = json.loads((Path(__file__).parent / "fixtures" / "recipes" / "p2_baseline.json").read_text(encoding="utf-8"))
+LEGACY_RECIPE_BASELINE = json.loads((Path(__file__).parent / "fixtures" / "recipes" / "legacy_recipe_baseline.json").read_text(encoding="utf-8"))
 
 
 def _flow(**changes) -> dict:
@@ -259,9 +259,9 @@ def _flow(**changes) -> dict:
     return data
 
 
-def test_reference_recipe_hash_unchanged_with_p3_fields():
+def test_reference_recipe_hash_unchanged_with_accumulation_fields():
     recipe = T.Recipe.model_validate(FLOW)
-    assert recipe_sha256(recipe) == REF_RECIPE_SHA == P2_BASELINE["recipe"]["recipe_sha256"]
+    assert recipe_sha256(recipe) == REF_RECIPE_SHA == LEGACY_RECIPE_BASELINE["recipe"]["recipe_sha256"]
     # 完整形式里新字段都在、都取默认值；再解析一遍哈希不变（新字段的默认值不进 canonical）
     full = recipe.model_dump(mode="json")
     sheet, block = full["sheets"][0], full["sheets"][0]["blocks"][0]
@@ -343,7 +343,7 @@ def test_ignore_fields_only_where_the_spec_puts_them():
         T.Recipe.model_validate(data)
 
 
-# ---- accumulate_blockers（P3-SPEC 2.2）
+# ---- accumulate_blockers
 
 #: c01 规则草稿的形状（列表块，表头 地区 产品 销量 金额，合计行另存；没有可解析的统计期区间）
 C01_LIKE = {
@@ -376,7 +376,7 @@ def test_accumulate_blockers_list_shape_is_unkeyed():
     got = T.accumulate_blockers(T.Recipe.model_validate(data))
     assert [(p.code, p.path) for p in got] == [("accumulate_unkeyed", "/tables/0"), ("accumulate_unkeyed", "/tables/1")]
     assert "没有指定每一行属于哪一期" in got[0].message
-    # 合计行另存的表：各期的合计项相同，主键分不开各期（期 5 列表可以累积以后仍然不行）
+    # 合计行另存的表：各期的合计项相同，主键分不开各期（列表可以累积以后仍然不行）
     assert "合计行、小计行另存的表不能按期累积" in got[1].message
     assert "「月报」" in got[0].message and "「月报_表内合计」" in got[1].message
     # c01 的草稿本来就没有统计期：两条都报，统计期那条在前（起草卡片取第一条的人话）
@@ -430,30 +430,23 @@ def test_new_fields_default_to_old_behaviour():
 
 
 def test_region_mark_json_always_carries_block():
-    """RegionMark 的 JSON 一律带 block 键（None 也带）。期 2 的 test_recipe_imports.py 的
-    test_stage_first_does_not_create_the_source_and_keeps_the_raw 逐字比 marks、不含 block，WP-0 合并后会失败；
-    那个文件归 WP-5（P3-SPEC 12.0），由 WP-5 改期望值。这条测试防止有人为了让那条期 2 断言通过而去掉这个字段
-    或者改成不输出 None。"""
+    """序列化 RegionMark 时，即使 block 为 None，也必须保留该键。"""
     assert asdict(T.RegionMark("甲表", "value", "A2:B3")) == {"sheet": "甲表", "role": "value", "ref": "A2:B3",
                                                              "block": None}
     assert asdict(T.RegionMark("甲表", "value", "A2:B3", block="列表1"))["block"] == "列表1"
 
 
-def test_trial_receipt_view_carries_rows_excluded_once_wp5_lands():
-    """评审：TrialOut.receipt 只抄 recipe_imports._RECEIPT_VIEW 里的键。不把 rows_excluded 加进去，向导回执就一律
-    显示「这次导入未记录排除的行」。这一行归 WP-5（recipe_imports.py），所以这条测试在 WP-5 合并前跳过：
-    以 Pipeline 有没有 propose_fixes 字段（WP-5 按 P3-SPEC 12.6 加的接缝）判断 WP-5 是否已合并。"""
+def test_trial_receipt_view_carries_rows_excluded():
+    """试运行回执需将排除行传给向导，避免误报导入过程没有记录排除行。"""
     from app.data import recipe_imports
 
-    if "propose_fixes" not in {f.name for f in dataclasses.fields(recipe_imports.Pipeline)}:
-        pytest.skip("WP-5 还没有合并：试运行回执的白名单由 WP-5 补 rows_excluded")
     rows = [asdict(T.ExcludedRows("甲表", "blank_skipped", [[5, 5]], 2, block="列表1"))]
     view = recipe_imports._receipt_view({"tables": [], "rows_excluded": rows}, None)
     assert view.get("rows_excluded") == rows, "TrialOut.receipt 缺 rows_excluded：把它加进 recipe_imports._RECEIPT_VIEW"
 
 
 def test_edit_result_breaking_is_internal_bool():
-    """EditResult.breaking 是布尔；EditPreview JSON 的 breaking 是「表名 → 人话列表」，由 WP-5 另算并覆盖（9.4）。
+    """EditResult.breaking 是布尔；EditPreview JSON 的 breaking 是「表名 → 人话列表」，由接口层单独计算并覆盖。
     这里只钉住契约这一侧的类型，免得有人把两者改成同一个值。"""
     assert typing.get_type_hints(T.EditResult)["breaking"] is bool
     assert T.EditResult(True, "fix", "k", "t", [], [], [], [], []).breaking is False
@@ -490,7 +483,7 @@ def test_closed_value_sets():
         "header", "row_label", "section_title", "total_word", "axis", "after_title", "outside_text")
     assert _literal(T.EditResult, "kind") == ("fix", "selection")
     assert _literal(T.ChangeClass, "change") == ("same", "compatible", "retire", "semantic")
-    assert T.FIX_KINDS[-2:] == ("declare_subtotals", "declare_text_measure")   # 期 5、文字指标依次加在末尾
+    assert T.FIX_KINDS[-2:] == ("declare_subtotals", "declare_text_measure")   # 列表与文字指标分别添加在末尾
     assert T.FIX_KINDS[:-2] == ("remove_label", "add_label", "edit_members", "rename_title", "declare_total",
                                 "ignore_cells", "declare_placeholder", "declare_hidden", "rename_sheet")
     assert T.SELECTION_AS == ("list", "crosstab", "segment", "derived", "section_title", "ignore_rows",
@@ -531,7 +524,7 @@ def test_selection_json_key_is_as():
     {"sheet": "月报", "ref": "C5", "as": "list", "options": 1},
 ])
 def test_selection_from_json_rejects_malformed_with_value_error_only(body):
-    """评审：options 写成字符串、列表时原来抛的是 dict() 的 ValueError / TypeError，文档却只说 KeyError，接口层照
+    """options 写成字符串、列表时原来抛的是 dict() 的 ValueError / TypeError，文档却只说 KeyError，接口层照
     文档只接 KeyError 的话这些请求会变成 500。现在任何形状不对都只抛 ValueError（不是 KeyError、TypeError 的
     子类），消息是给人看的中文，接口层 except ValueError → 422 edit_invalid。"""
     with pytest.raises(ValueError) as exc:
@@ -601,12 +594,12 @@ CONTRACT_SHAPES = {
 
 
 @pytest.mark.parametrize("name", sorted(CONTRACT_SHAPES))
-def test_p3_dataclass_shapes(name):
+def test_repair_and_accumulation_dataclass_shapes(name):
     assert _shape(getattr(T, name)) == CONTRACT_SHAPES[name]
 
 
-def test_p3_fields_added_to_p2_dataclasses():
-    """期 2 已有的 dataclass 只在末尾追加字段（位置构造照旧成立），新字段都有默认值。"""
+def test_default_values_of_new_fields_in_legacy_dataclasses():
+    """旧版已有的 dataclass 只在末尾追加字段（位置构造照旧成立），新字段都有默认值。"""
     assert _shape(T.RegionMark)[-1] == ("block", None) and [n for n, _ in _shape(T.RegionMark)] == [
         "sheet", "role", "ref", "block"]
     assert _shape(T.Problem)[-2:] == [("fix", None), ("fix_args", None)]
@@ -617,8 +610,8 @@ def test_p3_fields_added_to_p2_dataclasses():
                                      ("source", "recipe")]
 
 
-def test_p3_json_shapes_match_spec_examples():
-    """asdict 出来的键与 P3-SPEC 9.4 的 JSON 示例一致（dataclass 字段与 JSON 同名）。"""
+def test_repair_and_accumulation_json_shapes_match_examples():
+    """asdict 出来的键与 JSON 示例一致（dataclass 字段与 JSON 同名）。"""
     proposal = T.FixProposal(
         id="fx-1a2b3c4d5e6f", kind="remove_label", problem_code="label_missing",
         title="在分段「日间」的期望标签中去掉「7-8」", cells=["客流汇总!B10"],
@@ -640,27 +633,27 @@ def test_p3_json_shapes_match_spec_examples():
                        "anchor": "补录（人次）", "block": "交叉表"}
 
 
-# ---- 期 2 基线（WP-1 的测试常量；这里先确认现在的代码能复现，免得基线本身算错）
+# ---- 旧版基线
 
-def test_p2_baseline_reproduces():
+def test_legacy_recipe_baseline_reproduces():
     from app.data import raw_store, recipe_engine, table_versions, xlsx_scan
     from tests.fixtures.xlsx.flow import flow_workbook
 
     raw, name = flow_workbook(dt.date(2026, 8, 1), 31)
-    assert name == P2_BASELINE["fixture"]["file_name"]
-    assert hashlib.sha256(raw).hexdigest() == P2_BASELINE["fixture"]["raw_sha256"]
+    assert name == LEGACY_RECIPE_BASELINE["fixture"]["file_name"]
+    assert hashlib.sha256(raw).hexdigest() == LEGACY_RECIPE_BASELINE["fixture"]["raw_sha256"]
     with tempfile.TemporaryDirectory() as d:
         db = Path(d) / "d00.db"
         ex = recipe_engine.execute(T.Recipe.model_validate(FLOW), raw, name, xlsx_scan.scan(raw), str(db))
         table_versions.settle_journal(db)
         assert ex.ok
-        assert baseline_file_hash(db, writer_version=P2_BASELINE["sqlite_writer_version"]) == P2_BASELINE["db_sha256"]
-    assert ex.table_hashes == P2_BASELINE["table_hashes"]
-    assert {t.name: t.rows for t in ex.tables} == P2_BASELINE["rows"]
-    ids = P2_BASELINE["ids"]
-    raw_sha = P2_BASELINE["fixture"]["raw_sha256"]
+        assert baseline_file_hash(db, writer_version=LEGACY_RECIPE_BASELINE["sqlite_writer_version"]) == LEGACY_RECIPE_BASELINE["db_sha256"]
+    assert ex.table_hashes == LEGACY_RECIPE_BASELINE["table_hashes"]
+    assert {t.name: t.rows for t in ex.tables} == LEGACY_RECIPE_BASELINE["rows"]
+    ids = LEGACY_RECIPE_BASELINE["ids"]
+    raw_sha = LEGACY_RECIPE_BASELINE["fixture"]["raw_sha256"]
     assert table_versions.recipe_build_id(ids["source_id"], raw_sha, REF_RECIPE_SHA, {}) == ids["recipe_build_id"]
-    # 参考配方（交叉表）不带执行器语义标记（WP-8 评审意见 1）：提交路径按配方算出的构建 id 仍是基线记的那个
+    # 参考配方（交叉表）不带执行器语义标记：提交路径按配方算出的构建 id 仍是基线记的那个
     marks = table_versions.recipe_engine_semantics(T.Recipe.model_validate(FLOW))
     assert marks == {}
     assert table_versions.recipe_build_id(ids["source_id"], raw_sha, REF_RECIPE_SHA, {},

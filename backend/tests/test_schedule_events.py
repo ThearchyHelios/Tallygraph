@@ -1,4 +1,4 @@
-"""数据事件触发（docs/design/orchestration-round/00-总方案.md §4；scheduler/triggers.py、scheduler/outbox.py）。
+"""数据事件触发。
 
 - 三种事件在发生处各记一条待派发事件，调度的一拍取走、派给合条件的事件触发任务、发起一次正式运行：
   上传表格按期累积的新一期启用（data/table_versions）、正式运行成功结束（engine/runner 收尾）、探查 / 剖析新记了要处理的变化
@@ -400,7 +400,7 @@ async def test_source_changed_once_per_job_with_counts():
 # --------------------------------------------------------------------------
 
 
-from tests.test_table_versions_p3 import Chain, store  # noqa: E402,F401  （store：每个测试一个独立的数据目录）
+from tests.test_table_versions_accumulation import Chain, store  # noqa: E402,F401  （store：每个测试一个独立的数据目录）
 
 
 async def test_table_version_on_each_new_period():

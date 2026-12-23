@@ -2,7 +2,7 @@
  * 数据源的变化（结构变化、取值变化）、表详情的「结构与取值变化」一节、定时维护、目录页的后台任务条的文案（next-round 03 B2–B4、
  * 05 (g)）。规矩同 terms.ts 开头的术语表。
  *
- * 叫法（总方案 X10）：「结构变化」「取值变化」，和已经在用的「目录有变化」（目录版本变了，CATALOG_DRIFT_TEXT）分开；严重程度
+ * 叫法：「结构变化」「取值变化」，和已经在用的「目录有变化」（目录版本变了，CATALOG_DRIFT_TEXT）分开；严重程度
  * 「要处理 / 提醒 / 说明」同 SCHEMA_DRIFT_TEXT.severity。
  *
  * terms.ts 末尾 `export * from './termsSource'`：调用方照旧从 lib/terms 导入。

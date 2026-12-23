@@ -22,7 +22,7 @@ import { useRunClock } from '../run/useRunClock'
  * 数据全部来自航迹（run/trace.ts），不另解读事件：画布、胶囊、这里、记录页
  * 对同一次运行讲同一个故事。游标就是 replayAt：拖到哪一刻，画布就回到哪一刻。
  *
- * 做成纯 props 组件：画布下面接 useStudio，记录页（第三波）接自己的局部状态。
+ * 做成纯 props 组件：画布下面接 useStudio，记录页接自己的局部状态。
  */
 
 export interface TimelineGraph {

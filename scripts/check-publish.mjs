@@ -1,6 +1,6 @@
 // 发布前检查与自动修复的检查：发布弹窗打开就列问题、逐条修（auto / choice / assist）、
 // 先预览再「应用并重新检查」、问题面板里的「发布前检查」、老后端（两个接口 404）照旧。
-// 另有一键升级为可追溯结构（可点击证据五期）：问题面板的快速修复、升级预览、应用走现有的保存、
+// 另有一键升级为可追溯结构：问题面板的快速修复、升级预览、应用走现有的保存、
 // 从记录页横幅跳过来（?upgrade=1）。升级接口和校验给的那条建议同样在浏览器里伪造。
 // 还有点名的模型接入不存在或已停用（K1）：一处一行、各有一组要人选的修复，问题面板不露键名，
 // 在设置里删了接入回到画布要重新校验。接入表、校验同样伪造。
@@ -151,7 +151,7 @@ const ASK = {
 }
 
 /**
- * 调用工具节点里写死的 SQL 对照数据目录查出了问题（数据目录阶段 4B）：门禁的问题 code 是规则编号，field 是 args.sql。
+ * 调用工具节点里写死的 SQL 对照数据目录查出了问题：门禁的问题 code 是规则编号，field 是 args.sql。
  * 参数里 sql 不在第一行，定位要在 JSON 里找到这个键
  */
 const SQLWF = {
@@ -1046,7 +1046,7 @@ await section('问题面板的发布前检查：选档、同一套修法、点�
   check('切回「校验」照旧是原来的问题清单', await page.locator('[data-preflight="panel"]').count() === 0)
 })
 
-await section('SQL 检查（数据目录阶段 4B）：发布前检查写中文规则名，点一条定位到调用工具参数里的 SQL', async () => {
+await section('SQL 检查：发布前检查写中文规则名，点一条定位到调用工具参数里的 SQL', async () => {
   const { page, state, errors } = await open({ id: 'pf-sql' })
   await openDialog(page)
   const row = dialog(page).locator('[data-preflight-issue="fanout_sum"]')
@@ -1331,7 +1331,7 @@ await section('choice 里选「交给 Copilot」：请求带 assist、等待时�
   check('没有页面错误', !errors.length && !errors2.length, [...errors, ...errors2].join(' | '))
 })
 
-// ================================================================ 一键升级为可追溯结构（五期）
+// ================================================================ 一键升级为可追溯结构
 
 const dock = (page) => page.locator('#dock-problems')
 async function openProblems(page) {

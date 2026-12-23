@@ -3,8 +3,8 @@
 覆盖真实线上缺陷 `dec_5117c29083d540`（张园问数轮次 `ee07605ac2fb443f8818897b4551022f`）：
 1. Layer 1：严格问数预填（`effect_assumption` 禁止自动填入、`reference_hints` 给出历史 -15.8%、
    优先当期 `同期客流 1,124,720` 而非上月同期 `1,335,367`、抽取 `21天` 周期提示、移除宽松中文二字兜底）；
-2. Layer 2：Stage 3 求解前输入数值边界门禁（`target_uplift_pct=1124720` 触发 `NEEDS_INPUT` 并说明 -100% 至 500%）；
-3. Layer 3：Stage 4/5 求解后 10 倍基线放大与 100 倍增量 ROI 审计触发 `REFUSED` + Pre-Flight #5 拦截；
+2. Layer 2：求解前输入数值边界门禁（`target_uplift_pct=1124720` 触发 `NEEDS_INPUT` 并说明 -100% 至 500%）；
+3. Layer 3：求解后 10 倍基线放大与 100 倍增量 ROI 审计触发 `REFUSED` + Pre-Flight #5 拦截；
 4. Bugfix：`DecisionRequest` 启用 `extra="forbid"`，误传 `policy` 返回 HTTP 422，`policy_overrides` 正确生效；
 5. 全 10 个内置模型随机化 Fuzz 测试：合理输入零误杀且无 >10x 基线异常，超界百分比输入全部拦截。
 """
@@ -127,7 +127,7 @@ def test_layer1_all_builtin_models_have_explicit_roles_and_percent_bounds() -> N
 
 @pytest.mark.asyncio
 async def test_layer2_presolve_bounds_gate_blocks_unit_mismatch_with_needs_input(tmp_path) -> None:
-    """Layer 2：直接传入 `target_uplift_pct=1124720` 必须在 Stage 3 被拦截为 NEEDS_INPUT，绝不进入求解产出万亿数字。"""
+    """Layer 2：直接传入 `target_uplift_pct=1124720` 必须在求解前被拦截为 NEEDS_INPUT，绝不进入求解产出万亿数字。"""
     eng = DecisionEngine(storage_dir=tmp_path)
     out = await eng.evaluate(
         {
@@ -161,7 +161,7 @@ async def test_layer2_presolve_bounds_gate_blocks_unit_mismatch_with_needs_input
 
 @pytest.mark.asyncio
 async def test_layer3_postsolve_magnitude_audit_refuses_extreme_amplification_and_roi(tmp_path) -> None:
-    """Layer 3：即使绕过 Stage 3 边界校验，求解后 >10 倍基线放大或 >100 倍 ROI 也必须强制 REFUSED 且 Pre-Flight #5 拦截。"""
+    """Layer 3：即使绕过输入边界校验，求解后 >10 倍基线放大或 >100 倍 ROI 也必须强制 REFUSED 且 Pre-Flight #5 拦截。"""
     amp_model = DecisionModel(
         model_id="test-extreme-amp-model",
         version="1.0.0",

@@ -63,7 +63,7 @@ export function RowsExcluded({ rows, onFocus }: RowsExcludedProps) {
   )
 }
 
-/** 规格（P3-SPEC 10.1）里的旧名：字段统一叫 rows_excluded 之后组件改名 RowsExcluded，这个别名留给照旧名引用的地方 */
+/** 规格里的旧名：字段统一叫 rows_excluded 之后组件改名 RowsExcluded，这个别名留给照旧名引用的地方 */
 export const RowsDropped = RowsExcluded
 
 /**

@@ -195,8 +195,8 @@ def as_personal(spec: dict[str, Any], *, blueprint_id: str, graph_hash: str) -> 
 
 async def _base_spec(session: AsyncSession, blueprint: Any, graph: dict[str, Any], name: str, description: str,
                      graph_hash: str) -> dict[str, Any]:
-    """新存的个人应用用哪份描述：这张图实例化时模板排布的应用草稿（blueprints/trial.app_spec_for，P6）；没有的（自由形）
-    按派生规则从图出（trial.draft_app_spec，和共享应用同一份规则，P3）；再改成个人应用的样子（as_personal）。"""
+    """新存的个人应用用哪份描述：这张图实例化时模板排布的应用草稿（blueprints/trial.app_spec_for）；没有的（自由形）
+    按派生规则从图出（trial.draft_app_spec，和共享应用同一份规则）；再改成个人应用的样子（as_personal）。"""
     from app.blueprints.trial import app_spec_for, draft_app_spec
 
     base, _ = await app_spec_for(session, blueprint, graph_hash)

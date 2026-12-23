@@ -1809,7 +1809,7 @@ export function CanonicalEntitiesView({
                 <div>
                   <h3 className="text-xs font-semibold text-fg">业务约束规则（Constraint Rules）</h3>
                   <p className="text-2xs text-faint">
-                    声明该实体的硬约束红线、软目标及数据保质期（秒），进入决策推演阶段四与阶段五强制校验。
+                    设置硬约束、软目标和数据有效期（秒）。决策推演会检查已确认的硬约束和数据有效期。
                   </p>
                 </div>
                 <button

@@ -1,4 +1,4 @@
-"""身份接口（BE-1）：/me、登录、登出、OIDC、登录方式设置、引导第一个管理员、JWKS。设计文档 §2.7、§3.10。
+"""身份接口：/me、登录、登出、OIDC、登录方式设置、引导第一个管理员、JWKS。
 
 登录方式三种：off（默认）/ local / oidc，环境变量 AGENTLAB_AUTH_MODE 优先于这里的设置（env_locked）。
 - 从 off（或 oidc）切到 local：库里还没有能用口令登录的管理员时，必须在同一个请求里建出第一个管理员（bootstrap），
@@ -39,7 +39,7 @@ _OIDC_FIELDS = ("issuer", "client_id", "client_secret", "scopes", "username_clai
 def principal_out(p: Principal) -> dict[str, Any]:
     from app.auth import personal_keys_enabled
 
-    # personal_keys：管理员开没开个人访问密钥（next-round 04 A1），不是管理员的人在设置里据此给不给「访问密钥」一页
+    # personal_keys：管理员开没开个人访问密钥，不是管理员的人在设置里据此给不给「访问密钥」一页
     return {"mode": p.mode, "username": p.username, "display_name": p.display_name or p.username,
             "role": p.role or "user", "groups": list(p.groups), "verified": p.verified,
             "user_can_chat": user_can_chat(), "personal_keys": personal_keys_enabled()}
@@ -67,7 +67,7 @@ async def me(x_actor: str | None = Header(default=None), session: AsyncSession =
         return JSONResponse(status_code=401, content={"detail": "请先登录", "code": AUTH_REQUIRED,
                                                       "mode": principal.mode, "can_bootstrap": can_bootstrap})
     if principal.via == "key":
-        # 用访问密钥自省（next-round 04 A4 的 me）：另给这把密钥的名字、开头、scope、限定的应用、到期时间
+        # 用访问密钥自省：另给这把密钥的名字、开头、scope、限定的应用、到期时间
         from app.auth.keys import introspect
 
         return {**await principal_full(session, principal), "key": await introspect(session, principal)}

@@ -1,6 +1,6 @@
 """转抄上游口径卡的保守规则：上游那张卡在这次运行的任何一次执行里有一个指标取自遮罩格，转抄出来的指标就不给值。
 
-复核第 3 轮（91aa34d）找到两处：
+两类回归用例：
 - 循环里卡转抄自己上一轮（nodes.acc.metrics[0].value if nodes.acc else cell(nodes.q, 0, 'v')），SQL 带模板，第一轮取号码、
   第二轮取姓名。写作目录（withheld_metrics）只有运行状态里最后一次的产出，自引用在依赖图上成环，环上最后一轮没有直接取自
   遮罩格的输入，照给：完整号码进了报告正文和成果，自查通过、正式运行成功；封存之后按每次执行往回认才写「已遮罩」。
@@ -161,7 +161,7 @@ def test_any_withheld_metric_on_the_copied_card_withholds_every_form_of_copy():
 
 
 def test_a_card_copying_its_own_rounds_is_withheld_only_when_some_round_is():
-    """卡 acc 跑三轮，每一轮转抄自己上一轮（字面量下标）、整张自己（护栏）。没有哪一轮取自遮罩格：照给（第 3 轮修好的那条）；
+    """卡 acc 跑三轮，每一轮转抄自己上一轮（字面量下标）、整张自己（护栏）。没有哪一轮取自遮罩格：照给；
     只有第一轮取自号码列：三轮都不给——第三轮读到的第二轮本身也只是转抄来的，按整张卡认，不看读到的是哪一次。"""
     from app.engine.recompute import CopyEdge, MetricLinks, masked_closure
 

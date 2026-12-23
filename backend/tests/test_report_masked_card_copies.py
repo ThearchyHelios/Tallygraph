@@ -1,13 +1,13 @@
 """第二张口径卡转抄上游口径卡里取自遮罩格的指标：转抄来的指标同样不给值。
 
-复核第 1 轮发现：卡 2 上的指标写 nodes.card.metrics[0].value、vars.kpi.metrics[0].value（卡 1 设了 assign_to）或
+卡 2 上的指标写 nodes.card.metrics[0].value、vars.kpi.metrics[0].value（卡 1 设了 assign_to）或
 nodes.card.text（清单文字逐条写着「指标（名称）= 值」），取值链认不出出处（recompute.input_origin 只认查询结果），只按出处认
 时直接照给：写作目录写着号码，文档的证据目录里值、渲染、标签都是号码，可验证报告里报告文档和卡 2 的节点完成事件都带着号码。
 
 现在转抄上游口径卡的输入按转抄的那张卡认（recompute.card_input 认出转抄了哪张卡，recompute.masked_closure 在指标依赖图上
 一次认，api/evidence.py 的 _CopyGraph、bundle/build.py 的 _Store.metric_word 各自按自己的口径认好转抄以外的输入交进去）：那张
 卡在这次运行里有一个指标取自遮罩格，转抄它的指标就写「已遮罩」，转抄的是号码、客户数还是整张清单、数指标个数都一样（转抄的
-保守规则，复核第 3 轮：只按值认的写法漏过了由遮罩格算出来的数，见 test_report_masked_copy_any_run）。那张卡上没有取自遮罩格的
+保守规则，只按值认的写法漏过了由遮罩格算出来的数，见 test_report_masked_copy_any_run）。那张卡上没有取自遮罩格的
 指标时照常。写作目录、报告自查、可验证报告同一个判断。
 
 真跑的部分用虚构的 SQLite 会员库（号码是编的），写作者是 MockChatModel 照剧本写。

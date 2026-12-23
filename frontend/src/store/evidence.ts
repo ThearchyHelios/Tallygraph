@@ -20,11 +20,11 @@ import type {
  * 出错的不缓存成定论：下次点开再取一次（后端刚重启、接口还没部署到这个版本都会是
  * 一时的）。正在取的不重复发。
  *
- * 四期：封存之后按需追加的结论句判定按 `runId@报告` 记在 judged 里（按需裁判接口、片段接口叠上的
+ * 封存之后按需追加的结论句判定按 `runId@报告` 记在 judged 里（按需裁判接口、片段接口叠上的
  * 判定都记进来），正文的句末徽标、横幅的结论句计数据此盖过文档里的「未裁判 · 按需」。封存的文档本身
  * 一个字不改。同一句正在判的不重复发；判过的（判定不是未裁判）不再给按钮，也就不会再发
  *
- * Excel 导入期 4：推断的来源按片段的缓存键记在 provenance 里，但**只在面板开着期间有效**。回答里有当前状态
+ * Excel 导入：推断的来源按片段的缓存键记在 provenance 里，但**只在面板开着期间有效**。回答里有当前状态
  * （原件已清除、接受已作废）和取决于数据文件现状的结论（被修改过、已回收），在版本页清除、作废、回滚之后，
  * 关掉面板再打开就要看到新结论。所以面板挂载时 holdProvenance，最后一个面板关掉（或换了运行）时清掉这次
  * 运行的槽；同一次打开里来回点同一片段只取一次
@@ -77,7 +77,7 @@ interface EvidenceState {
   asks: Record<string, Slot<EvidenceJudgeResult>>
   /** 运行类别（formal / exploratory）：没开裁判的文档靠它认探索运行，按需取一次 */
   runClasses: Record<string, Slot<string | null>>
-  /** 推断的来源（Excel 导入期 4），键同 segmentKey。只在面板开着期间有效，见 holdProvenance */
+  /** 推断的来源，键同 segmentKey。只在面板开着期间有效，见 holdProvenance */
   provenance: Record<string, Slot<EvidenceProvenance>>
   loadProvenance: (runId: string, segmentId: string, report?: string) => Promise<void>
   /**

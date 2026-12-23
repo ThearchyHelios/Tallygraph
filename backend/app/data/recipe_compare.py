@@ -1,6 +1,6 @@
-"""新旧配方对照（期 3，WP-3；P3-SPEC 6.2、9.4 的 RecipeComparison）。
+"""新旧配方对照（RecipeComparison）。
 
-**为什么要有对照。** 期 2 改配方之后只有两种信号：破坏性变更（breaking:*，按表一句）和配方类确认项。修复按钮、
+**为什么要有对照。** 单独修改配方时只有两种信号：破坏性变更（breaking:*，按表一句）和配方类确认项。修复按钮、
 框选、按规则重新起草都会改分段的定位、标签集合、忽略规则、工作表名，这些不在破坏性变更里，人也不会去逐字
 比两份 JSON。对照把两份配方摆在一起：表、列（类型、单位、来源）、主键、表的种类、分段（标题、标签增删、
 忽略规则）、关系、工作表名、导入模式，以及按期累积的分档。试运行回执、确认清单顶部、修复预览、重新起草的
@@ -140,7 +140,7 @@ def _segment_entries(old: Recipe, new: Recipe) -> list[dict[str, Any]]:
         else:
             status = "same"
         # 新增、去掉的分段：标签全部列出（_diff_texts 对空的一边自然给出全部）。起草器换了分段 id 时，新分段的
-        # 标题和标签就是它新认出的定位规则，redraft_adopted 要逐项写出来让人确认（P3-SPEC 6.3）
+        # 标题和标签就是它新认出的定位规则，redraft_adopted 要逐项写出来让人确认
         out.append(_entry(sid, status, title, (added, removed), ([], [])))
     ob, nb = blocks(old), blocks(new)
     for bid in list(dict.fromkeys([*nb, *ob])):
@@ -207,7 +207,7 @@ def _accumulate(plan: Any) -> dict[str, Any] | None:
 
 def compare_recipes(old: Recipe | dict[str, Any], new: Recipe | dict[str, Any], *,
                     plan: dict[str, Any] | None = None) -> dict[str, Any]:
-    """新旧配方逐项对照（RecipeComparison，P3-SPEC 9.4）。
+    """新旧配方逐项对照（RecipeComparison）。
 
     - tables：每张表的列（新增、删除、变化；类型、单位、来源，changes 是 table_changes 的 kind）、主键、种类，
       breaking 是这张表除单位以外的破坏性变化（与确认项 breaking:<表> 同一口径）。单位变化的表排最前，其余

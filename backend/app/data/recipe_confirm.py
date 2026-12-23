@@ -1,7 +1,7 @@
-"""确认项（期 2，WP-5b；P2-SPEC 7.5）：试运行之后、提交之前必须逐项勾选的清单。
+"""确认项：试运行之后、提交之前必须逐项勾选的清单。
 
 **为什么要有确认项。** 配方语言是封闭的，但仍有不少取值是「放宽」：占位符存空值、千分位文本按数字、公式按
-保存值、跳过空行、忽略多出的列、不核对文件名里的日期……每一项都可能让本该拒收的文件被导入。原则（评审甲-5）：
+保存值、跳过空行、忽略多出的列、不核对文件名里的日期……每一项都可能让本该拒收的文件被导入。原则：
 配方里每个放宽取值，**只要配置了**就出确认项，计数类写上本期个数；配方与现行的不同时（首次、切换、改配方后
 的第一次提交，或配方哈希变了）列出全部配方类；每期都要重新看的（含数字的区域外文字、空行之后的文字、
 统计期人工录入、工作表改名……）每次都按本期情况算；差异卡里需确认的项原样收进来。
@@ -18,7 +18,7 @@ rows_after_stop 就没了；上传新一期漏传现行配方，破坏性变更�
 函数，服务端也发现不了。所以 kind 只认四种；reupload、redraft 必须给现行配方和上一期回执；extraction
 必须带齐 EXTRACTION_KEYS、不能是部分干跑；checks 必须给；有上一期时差异卡必须给（可以是空列表）。
 
-期 3（P3-SPEC 6.2、9.5）：
+
 - **只列有变化的配方类确认项**：首次、切换、采用「按规则重新起草」（recipe_origin=rules_redraft）仍列全部；其余
   上传新一期、修改配方只列 recipe_item_signatures 与现行配方不同的项。没变的项在现行配方提交时已经由人确认过
   （TableRecipe.confirmations），重复勾选只会让人习惯性地全勾。例外：按本期数据才出、或内容随数据变的几项
@@ -51,7 +51,7 @@ _AXIS_CHECK = {"contiguous": "逐日连续", "covers_context": "恰好覆盖统�
 _TABLE_KIND = {"data": "明细数据", "reported_total": "原表合计"}
 #: 统计期上下文的 id（契约 ContextSpec.id 只能是它）。确认项 id「context_human:统计期」由它拼出来
 _PERIOD_ID = "统计期"
-#: ConfirmContext.kind 的取值（P2-SPEC 7.2、7.3）
+#: ConfirmContext.kind 的取值
 KINDS: tuple[str, ...] = ("first", "reupload", "redraft", "switch")
 #: confirm_items 读到的 Extraction 字段：缺一个，对应的确认项就会静默消失或写错个数
 EXTRACTION_KEYS: tuple[str, ...] = (
@@ -64,7 +64,7 @@ _PREV_KEYS: tuple[str, ...] = ("outside_text", "sheets")
 
 @dataclass
 class ConfirmContext:
-    """confirm_items 的输入（字段顺序同 P2-SPEC 7.5）。"""
+    """confirm_items 的输入。"""
 
     #: first / reupload / redraft / switch
     kind: str
@@ -88,16 +88,16 @@ class ConfirmContext:
     facts: Any = None
     #: 数据源现在设的遮罩列（options.mask_columns）。切换、改配方之后列名变了，遮罩按列名匹配会静默失效（AU-6）
     mask_columns: list[str] | None = None
-    #: 期 3：累积计划（AccumulatePlan 或它的 asdict）。新配方 mode=accumulate、或者现行是累积时由试运行给出；
+    #: 累积计划（AccumulatePlan 或它的 asdict）。新配方 mode=accumulate、或者现行是累积时由试运行给出；
     #: period_replace、accumulate_restart、retire、mode_switch、accumulate_unit_risk 由它出
     accumulate: Any = None
-    #: 期 3：暂存区里已应用的修改（StagingOut.edits 的形状），每条出 fix:<key> 或 select:<key>。调用方只传未被
+    #: 暂存区里已应用的修改（StagingOut.edits 的形状），每条出 fix:<key> 或 select:<key>。调用方只传未被
     #: 覆盖的；superseded 为真的这里也会跳过（PUT 之后它们的效果可能已经不在新配方里）
     edits: list[dict[str, Any]] | None = None
-    #: 期 3：recipe_origin=rules_redraft 时 compare_recipes(现行, 采用的配方) 的结果，redraft_adopted 据此逐条列出
+    #: recipe_origin=rules_redraft 时 compare_recipes(现行, 采用的配方) 的结果，redraft_adopted 据此逐条列出
     #: 变化；不给时按 old_recipe 现算
     redraft_compare: dict[str, Any] | None = None
-    #: 期 3：区域外文字的差异项（accumulate_unit_risk 用）；不给时从 diff 里取 outside_* 和统计期写法的项。
+    #: 区域外文字的差异项（accumulate_unit_risk 用）；不给时从 diff 里取 outside_* 和统计期写法的项。
     #: diff_reports 收到追加或替换该期的累积计划时，配方变了也比区域外文字，所以通常不用另给；另算时用
     #: recipe_diff.outside_items(上一期, 本期)，不能传空列表顶替（传了就只看它，单位变化会静默消失）
     outside_diff: list[Any] | None = None
@@ -239,11 +239,11 @@ _STORE_NAME = {"canonical": "规范写法", "raw": "原文"}
 
 
 def table_changes(old_recipe: Recipe | dict[str, Any], new_recipe: Recipe | dict[str, Any]) -> list[TableChange]:
-    """新旧配方逐表比较（P2-SPEC 7.5）。新增表、新增列不算；比较范围：表删除或改名、列删除或改名、
+    """新旧配方逐表比较。新增表、新增列不算；比较范围：表删除或改名、列删除或改名、
     类型（含 TEXT ↔ DATE 的写法）、单位、grain、kind、值列占位符的含义、常量列的取值，以及每列取自原表的
     哪个标签或表头、列表文字列的存法（列名类型都没变、内容却整列换了的几种，AU-2）。
 
-    期 2 是替换模式，这些变化会让已启用的工作流和报告的口径静默改变；期 3 按期累积时，同一列前后各期单位
+    在替换模式下，这些变化会让已启用的工作流和报告的口径静默改变；按期累积时，同一列前后各期单位
     不一致是灾难性的。表改名和删除分不开（配方里没有改名记录），一律报「删除或改名」。
     """
     old, new = as_recipe(old_recipe), as_recipe(new_recipe)
@@ -331,7 +331,7 @@ def breaking_changes(old_recipe: Recipe | dict[str, Any], new_recipe: Recipe | d
 
 
 def _affinity(sql_type: str) -> str:
-    """手工源、期 1 上传源的列类型写法 → INTEGER / REAL / TEXT（SQLite 的类型亲和规则，够比较用）。"""
+    """手工源、简单上传源的列类型写法 → INTEGER / REAL / TEXT（SQLite 的类型亲和规则，够比较用）。"""
     t = sql_type.upper()
     if "INT" in t:
         return "INTEGER"
@@ -417,7 +417,7 @@ def _validate(ctx: ConfirmContext) -> dict[str, Any]:
 
 
 def confirm_items(ctx: ConfirmContext) -> list[ConfirmItem]:
-    """生成必勾的确认项（P2-SPEC 7.5、P3-SPEC 6.2、9.5）。顺序：单位变化（排最前）、其余破坏性变更、切换、
+    """生成必勾的确认项。顺序：单位变化（排最前）、其余破坏性变更、切换、
     按期累积（重新开始、切换模式、退役、替换该期、单位风险）、采用重新起草、配方类、修改记录、AI 类、本期类、差异卡。
 
     配方类：首次、切换、采用按规则重新起草时列全部；其余只列签名与现行配方不同的（recipe_item_signatures）。
@@ -443,7 +443,7 @@ def confirm_items(ctx: ConfirmContext) -> list[ConfirmItem]:
             if ch.kind == "unit":
                 continue
             # 同一张表已有 retire:*（按期累积时退役的列和表保留在并集里），删除或改名就不在 breaking 里再列一遍；
-            # 早已退役的同样不列（P3-SPEC 2.5）
+            # 早已退役的同样不列
             if ch.kind in ("column_removed", "table_removed") and (
                     ch.table in retired_tables or (ch.table, ch.column) in retired_existing):
                 continue
@@ -469,7 +469,7 @@ def confirm_items(ctx: ConfirmContext) -> list[ConfirmItem]:
 
     if differs:
         # 首次、切换、采用重新起草：列全部（重新起草的分段定位、标签集合、工作表匹配名不在签名里，任何一项都
-        # 兜不住，评审一-M6）。其余只列新增的、签名变了的
+        # 兜不住）。其余只列新增的、签名变了的
         full = ctx.kind in ("first", "switch") or ctx.recipe_origin == "rules_redraft" or old is None
         sub = _Bag(None if full else _changed_items(recipe, old, ex, ctx.prev))
         _recipe_items(sub, recipe, ex, ctx.facts, ai=ctx.recipe_origin in ("ai", "mixed"))
@@ -490,7 +490,7 @@ def confirm_items(ctx: ConfirmContext) -> list[ConfirmItem]:
 
 
 # --------------------------------------------------------------------------
-# 期 3：只列有变化的配方类确认项（P3-SPEC 6.2）
+# 只列有变化的配方类确认项
 # --------------------------------------------------------------------------
 
 
@@ -534,7 +534,7 @@ def _signatures(recipe: Recipe, sheet_name: Callable[[SheetRecipe], str]) -> dic
                 total = block.rows.total_row
                 out[f"total_row:{block.id}"] = _sig(
                     None if total is None else (total.label_column, total.pick, total.keep_as))
-                # 期 5：穿插的小计、每行属于哪一期
+                # 穿插的小计、每行属于哪一期
                 subt = block.rows.subtotals
                 out[f"subtotals:{block.id}"] = _sig(
                     None if subt is None else (subt.label_column, subt.pick, subt.scope, subt.group_column, subt.keep_as))
@@ -557,7 +557,7 @@ def _signatures(recipe: Recipe, sheet_name: Callable[[SheetRecipe], str]) -> dic
 
 
 def recipe_item_signatures(recipe: Recipe | dict[str, Any]) -> dict[str, str]:
-    """配方类确认项 id → 签名（P3-SPEC 6.2 的表）。改配方之后只列「新增的、签名变了的」配方类项。
+    """配方类确认项 id → 签名。改配方之后只列「新增的、签名变了的」配方类项。
 
     签名只看配方内容：占位符的含义、空格与千分位与公式的处理、合并单元格、缺的日期断言、文件名核对、
     忽略的列（多出的列怎么处理加按表头忽略的表头和理由）、跳过空行、合计段与合计行、年份来源、关系、不登记的理由、
@@ -597,9 +597,9 @@ def _changed_items(recipe: Recipe, old: Recipe, ex: dict[str, Any],
 
 
 def _data_signatures(recipe: Recipe, rec: dict[str, Any]) -> dict[str, str | None]:
-    """按数据出的那几种配方类确认项 → 本期（或上一期回执）的实际内容（P3-SPEC 6.2 的补充，评审意见 H3）。
+    """按数据出的那几种配方类确认项 → 本期（或上一期回执）的实际内容。
 
-    为什么要有：签名只看配方内容，但下面几项在期 2 里只在本期数据满足条件时才出，或者内容随数据变：
+    为什么要有：签名只看配方内容，但下面几项只在本期数据满足条件时才出，或者内容随数据变：
     - ignored_columns:<块>：实际被忽略的表头集合（extra_columns=ignore 时本期没有多出的列就不出）；
     - formula_cached:<列表块>：本期有没有按保存值导入的公式格（列表的默认取值就是放宽，有公式格才出）；
     - year_from:<块>：日期表头的写法集合（表头都是完整日期时不出）；
@@ -610,7 +610,7 @@ def _data_signatures(recipe: Recipe, rec: dict[str, Any]) -> dict[str, str | Non
     没出、从未被人确认过的这几项就永远不用确认了。所以配方变了时，这几项的实际内容和上一期回执（ctx.prev，现行
     导入的导入清单）不同也照列。
 
-    回执里缺对应字段（期 3 之前的导入没有 rows_excluded、手写的最小回执）时值为 None：一边 None、一边有值就算不同，
+    回执里缺对应字段（旧版导入没有 rows_excluded、手写的最小回执）时值为 None：一边 None、一边有值就算不同，
     照列；两边都缺则相同。工作表按 id 换成各自回执里的实际工作表名（改了名的照样对得上）。
     """
     out: dict[str, str | None] = {}
@@ -659,7 +659,7 @@ def _data_signatures(recipe: Recipe, rec: dict[str, Any]) -> dict[str, str | Non
 
 
 # --------------------------------------------------------------------------
-# 期 3：修改记录、重新起草、按期累积（P3-SPEC 9.5）
+# 修改记录、重新起草、按期累积
 # --------------------------------------------------------------------------
 
 
@@ -721,7 +721,7 @@ def _compare_lines(cmp: dict[str, Any]) -> list[str]:
 
 
 def _redraft_item(bag: _Bag, ctx: ConfirmContext, recipe: Recipe, old: Recipe | None) -> None:
-    """采用了按规则重新起草的配方（P3-SPEC 6.3）：起草器识别出的定位规则要逐项经过人的确认，不能因为只列
+    """采用了按规则重新起草的配方：起草器识别出的定位规则要逐项经过人的确认，不能因为只列
     有变化的配方类项就直接成为现行配方（H3）。"""
     cmp = plain(ctx.redraft_compare)
     if not isinstance(cmp, dict):
@@ -773,7 +773,7 @@ def _retired_scope(plan: dict[str, Any] | None) -> tuple[set[str], set[tuple[str
     return tables, existing
 
 
-#: 区域外文字里提示单位或口径的词（P3-SPEC 2.5）
+#: 区域外文字里提示单位或口径的词
 _SCOPE_WORDS = ("单位", "口径", "统计范围", "计量")
 #: 含单位字、却不是在说单位的常见词。按规格「出现即算」，只把这些词先去掉再找单位词：单字单位（人、元、个、件、户）
 #: 太容易出现在别的词里，「编制人：测试员甲」→「编制人：测试员乙」这种每期都可能变的落款不该要求确认单位。
@@ -788,7 +788,7 @@ _UNIT_STOPWORDS = (
 
 
 def _unit_pattern() -> re.Pattern[str]:
-    """单位词（P3-SPEC 2.5：新旧文字里出现 UNITS 词表中的词，或出现「单位」「口径」「统计范围」「计量」之一）。
+    """单位词（新旧文字里出现 UNITS 词表中的词，或出现「单位」「口径」「统计范围」「计量」之一）。
     出现就算，不论前后是什么：「货运量按吨统计」→「按件统计」、「每户」→「每人」、「元/件」→「元/个」都是单位真的变了。
     误报靠 _UNIT_STOPWORDS 先去掉（_unit_tokens）。单位前面的数量级（万、千、百、亿）算进同一个词：「人次」→「万人次」
     要能比出不同；多字的排在单字前面，「人次」不会被拆成「人」。"""
@@ -813,7 +813,7 @@ _OUTSIDE_KINDS = ("outside_added", "outside_removed", "outside_changed", "contex
 
 
 def _unit_risks(ctx: ConfirmContext, recipe: Recipe, old: Recipe | None) -> list[str]:
-    """按期累积时单位写在配方之外、只表现为区域外文字变化的那几种（评审一-M10）。返回涉及单位或口径的变化。"""
+    """按期累积时单位写在配方之外、只表现为区域外文字变化的那几种。返回涉及单位或口径的变化。"""
     out: list[str] = []
     source = ctx.outside_diff if ctx.outside_diff is not None else ctx.diff
     for d in source or []:
@@ -839,7 +839,7 @@ def _segments(recipe: Recipe) -> list[Any]:
 
 
 def _switch_to_accumulate_text(plan: dict[str, Any], ctx: ConfirmContext, dropped: list[dict[str, Any]]) -> str | None:
-    """mode_switch:replace->accumulate 冒号后面那一句（P3-SPEC 2.4 表）。按 action 分开写，不能只看 parts：
+    """mode_switch:replace->accumulate 冒号后面那一句。按 action 分开写，不能只看 parts：
 
     - append：当前那一期原样保留，parts 里它是 new=False 的那一项；
     - replace_period：当前那一期被本次替换（修改配方后重新导入同一个文件，或者同一统计期再传），parts 里只有本期，
@@ -881,7 +881,7 @@ def _switch_to_accumulate_text(plan: dict[str, Any], ctx: ConfirmContext, droppe
 
 def _accumulate_items(bag: _Bag, plan: dict[str, Any], ctx: ConfirmContext, recipe: Recipe,
                       old: Recipe | None) -> None:
-    """按期累积的必勾项（P3-SPEC 2.4、2.5、9.5），来源都是 accumulate。"""
+    """按期累积的必勾项，来源都是 accumulate。"""
     action, switch = plan.get("action"), plan.get("mode_switch")
     dropped = [p for p in plan.get("dropped") or [] if isinstance(p, dict)]
     n = len(dropped)
@@ -954,7 +954,7 @@ def _accumulate_items(bag: _Bag, plan: dict[str, Any], ctx: ConfirmContext, reci
 def _mask_items(bag: _Bag, ctx: ConfirmContext, recipe: Recipe, old: Recipe | None) -> None:
     """遮罩列在新结构里找不到同名列（不区分大小写）：出必勾 mask_lost:<列>（AU-6）。
 
-    遮罩按列名匹配：从简单导入切换过来，「金额（元）」的列名从期 1 的「金额_元」变成「金额」；改配方改了列名也一样。
+    遮罩按列名匹配：从简单导入切换过来，「金额（元）」的列名从「金额_元」变成「金额」；改配方改了列名也一样。
     只报这次变化弄丢的：旧结构里本来就没有这一列的遮罩（早就不生效了）不算。
     """
     new_cols = {c.name.lower() for cols in derive_tables(recipe)[0].values() for c in cols}
@@ -1037,7 +1037,7 @@ def _recipe_items(bag: _Bag, recipe: Recipe, ex: dict[str, Any], facts: Any, *, 
         heads = [str(h) for h in ignored.get(b.id) or []]
         extra = isinstance(b, ListBlock) and b.extra_columns == "ignore"
         if b.ignore_columns:
-            # 期 3 的按表头忽略（修复按钮 ⑥、框选）：配置了就出，写明每条规则和理由，细节里是本期实际忽略的列
+            # 按表头忽略时写明每条规则和理由，细节里列出本期实际忽略的列。
             rules = "、".join(f"「{short(r.header, 20)}」（理由：{short(r.reason)}）" for r in b.ignore_columns)
             tail = "；其余多出的列也不导入" if extra else ""
             now = "本期忽略的列：" + "、".join(heads) if heads else "本期没有命中的列"
@@ -1083,7 +1083,7 @@ def _recipe_items(bag: _Bag, recipe: Recipe, ex: dict[str, Any], facts: Any, *, 
                       else "这个块没有数字列，合计行里的内容不核对")
             bag.add(f"total_row:{b.id}", f"{prefix}改作核对{keep}", detail)
     for b in lists:
-        # 期 5：穿插在明细中间的小计行：不进数据，按各组明细核对。要人确认：这几行从此不在本表里
+        # 穿插在明细中间的小计行：不进数据，按各组明细核对。要人确认：这几行从此不在本表里
         subt = b.rows.subtotals
         if subt is not None:
             rows = rows_text(derived_rows.get(f"{b.id}{SUBTOTAL_KEY}"))
@@ -1151,7 +1151,7 @@ def _recipe_items(bag: _Bag, recipe: Recipe, ex: dict[str, Any], facts: Any, *, 
         if parts:
             bag.add(f"hidden:{name}", f"工作表「{name}」的" + "；".join(parts))
 
-    # 两种取值的后果（P3-SPEC 2.2，评审三-m4）：首次导入时由人确认，这就是 D14 的「首次导入时由人确认」
+    # 两种取值的后果：首次导入时由人确认，这就是 D14 的「首次导入时由人确认」
     bag.add("mode", "导入模式：每期替换" if recipe.mode == "replace" else "导入模式：按期累积", MODE_DETAIL[recipe.mode])
 
 
@@ -1163,7 +1163,7 @@ MODE_DETAIL = {
 
 
 def _excluded_rows(ex: dict[str, Any], reason: str) -> list[dict[str, Any]] | None:
-    """本期 rows_excluded 里某种原因的项；回执里没有这个字段（期 3 之前）时 None，个数就不写。"""
+    """本期 rows_excluded 里某种原因的项；回执里没有这个字段时 None，个数就不写。"""
     if "rows_excluded" not in ex:
         return None
     entries = (plain(x) for x in ex.get("rows_excluded") or [])
@@ -1184,7 +1184,7 @@ def _rule_text(anchor: str, reason: str, entries: list[dict[str, Any]] | None) -
 
 
 def _ignore_rule_items(bag: _Bag, recipe: Recipe, ex: dict[str, Any]) -> None:
-    """期 3 的忽略规则（修复按钮 ⑥ 和框选写入）：按行标签忽略 ignore_rows:<块>、按同一行文字忽略区域外的数字
+    """的忽略规则（修复按钮 ⑥ 和框选写入）：按行标签忽略 ignore_rows:<块>、按同一行文字忽略区域外的数字
     ignore_outside:<工作表>。配置了就出，写上每条规则的理由和本期命中的行数（可以是 0）。"""
     rows = _excluded_rows(ex, "ignored_rows")
     for sheet in recipe.sheets:
@@ -1282,7 +1282,7 @@ def _period_items(bag: _Bag, recipe: Recipe, ex: dict[str, Any], ctx: ConfirmCon
         bag.add(f"rows_after_stop:{blk}", "；".join(str(p.get("message") or "") for p in probs),
                 "、".join(cells[:20]), source="outside")
 
-    # 期 5：没配小计的列表里像小计的数据行：照常导入了，要人确认它们确实是数据（不是的话用修复按钮改作小计核对）
+    # 没配小计的列表里像小计的数据行：照常导入了，要人确认它们确实是数据（不是的话用修复按钮改作小计核对）
     for p in ex.get("problems") or []:
         p = plain(p)
         if isinstance(p, dict) and p.get("code") == "subtotal_suspect":
@@ -1308,7 +1308,7 @@ def _period_items(bag: _Bag, recipe: Recipe, ex: dict[str, Any], ctx: ConfirmCon
         if not isinstance(c, dict) or c.get("kind") != "relation_not_comparable":
             continue
         checked, failed = int(c.get("checked") or 0), int(c.get("failed") or 0)
-        # 约定（P2-SPEC 5.2）：failed 是不相等的分组数；全部相等时 failed 记 0、checked 记分组数
+        # 约定：failed 是不相等的分组数；全部相等时 failed 记 0、checked 记分组数
         if checked > 0 and failed == 0:
             r = relations.get(str(c.get("id")))
             if isinstance(r, NotComparable):
@@ -1340,7 +1340,7 @@ def _period_items(bag: _Bag, recipe: Recipe, ex: dict[str, Any], ctx: ConfirmCon
 
 def _outside_exempt(o: dict[str, Any], p_out: dict[str, dict[str, Any]], p_per: dict[str, str],
                     c_per: dict[str, str], c_ann: dict[str, str]) -> bool:
-    """带附加文字的统计期格免确认的两种情况（P2-SPEC 7.5 outside_digits）：
+    """带附加文字的统计期格免确认的两种情况（outside_digits）：
 
     (a) 上一期同一格是区域外纯文字，且它的 match_key 等于本期这格去掉统计期之后的文字（标题加了年月，D17、D27）；
     (b) 上一期同一格也是统计期来源，且两期是同一句（每月重复的同一句）：数字遮盖后的模板相同，**并且**只去掉
@@ -1366,8 +1366,8 @@ def _stop_block(problem: dict[str, Any], recipe: Recipe, ex: dict[str, Any]) -> 
     """rows_after_stop 属于哪个列表块。问题对象里没有块键，按工作表和溯源的列范围找：同一工作表上被空行停下的
     列表块只有一个就是它；有多个时取列范围与问题格相交、数据在问题格之上、最靠近的那个。
 
-    执行器的消息里写着「列表「块」」，恰好认出一个块时直接用它。跳过空行的列表按表下说明收尾时也会报这个问题
-    （WP-8 修补 3 与评审意见 4），下面按 blank_rows=stop 找候选的办法找不到它。"""
+    执行器的消息里写着「列表「块」」，恰好认出一个块时直接用它。跳过空行的列表按表下说明收尾时也会报这个问题，
+    按 blank_rows=stop 找候选无法覆盖这种情况。"""
     message = str(problem.get("message") or "")
     named = [b.id for _, _, b in _blocks(recipe, ex) if isinstance(b, ListBlock) and f"列表「{b.id}」" in message]
     if len(named) == 1:

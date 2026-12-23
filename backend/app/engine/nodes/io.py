@@ -549,7 +549,7 @@ def _check_citations(
         gaps.append(f"报告「{node.title}」的文档未通过复核：{broken[0]}{more}")
     unknown, unverified = suspicious["unknown_entity"], suspicious["unverified_entity"]
     if unknown and governed:
-        # 用户拍板：可疑实体在受管级别的正式出具里按「有缺口」降档，不拦截——反引号里的一个业务词
+        # 可疑实体在受管级别的正式出具里按「有缺口」降档，不拦截——反引号里的一个业务词
         # 也可能被当成名字，为它不予出具太重；探索运行、已发布级别只标注
         names = "".join(f"「{n}」" for n in dict.fromkeys(u["name"] for u in unknown[:5]))
         more = "等" if len(unknown) > 5 else ""
@@ -948,7 +948,7 @@ _ANALYSIS_ORDER = ("off", "check", "strict")
 
 def _analysis_claims(out: dict[str, Any], doc: dict[str, Any], payload: Any, found: list[dict[str, Any]], *,
                      title: str, node_id: str) -> None:
-    """分析说法核对的出口独立复核（00-总方案 §3.5、D9）：found 是 verify_doc 这次重新核出的说法违规（只有文档记了
+    """分析说法核对的出口独立复核：found 是 verify_doc 这次重新核出的说法违规（只有文档记了
     analysis_claims 那一项才核，老文档复核结果不变）。
 
     处置取报告文档记下的和报告节点产出里写的更严的那个：strict 有违规就记一条缺口（降档），报告节点报上来的同一条

@@ -1,4 +1,4 @@
-"""助手润色只改呈现（D-h；设计文档 A8 第 2 条）。
+"""助手润色只改呈现。
 
 AppApplier 只放行组件操作和页面（app_add / app_update / app_remove / app_move / app_page）；app_set 只放行待办外观
 （task_ui）和表单里的外观键（title、description、x-order、x-widget、x-enum-labels）。改钉住的版本、入口、视图、岗位、

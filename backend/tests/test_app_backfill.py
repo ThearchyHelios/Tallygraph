@@ -1,4 +1,4 @@
-"""按新口径补算（D-f；设计文档 §3.4 趋势那一行、X3 的 app_backfill）。
+"""按新口径补算。
 
 - 只有视图的钉住项最近一次升版选了 recompute 才补算；取旧版本在同一来源上最近 N 期（N 不超过趋势的 last）已封存正式
   运行的输入，用新版本逐个发起正式运行（来源 app_backfill，带 app_id / app_version，按钉住的 graph_hash 核对）；

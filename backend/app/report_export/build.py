@@ -296,7 +296,7 @@ def render_body(doc: Mapping[str, Any]) -> str:
     return f'<div class="doc">{"".join(_render_block(b) for b in blocks)}</div>'
 
 
-#: 「分析范围」各组的叫法（00-总方案 §3.6），按这个顺序写
+#: 「分析范围」各组的叫法，按这个顺序写
 SCOPE_TITLES = (("phenomena", "现象"), ("decomposed", "拆过"), ("excluded", "排除"), ("refused", "算不了"))
 SCOPE_NOTE = "这一段由系统按这次运行的分析结论写成，写作者改不了；点开编号看判定标准、计算、输入和复算。"
 #: 「检验」那一项后面接的校正说明（analysis.contract.ScopeBlock.corrected）：只做了一次的，一次里比了几对的已按次数校正；

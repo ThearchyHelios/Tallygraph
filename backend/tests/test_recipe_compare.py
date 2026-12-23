@@ -1,4 +1,4 @@
-"""新旧配方对照（recipe_compare.compare_recipes，P3-SPEC 6.2、9.4 的 RecipeComparison）。
+"""新旧配方对照（recipe_compare.compare_recipes）。
 
 配方手写（假名），以参考配方为基线，按修复按钮、框选、重新起草会改到的地方逐项改。
 """
@@ -11,7 +11,7 @@ from typing import Any
 from app.data.recipe_compare import compare_recipes, relation_text
 from app.data.recipe_types import Recipe
 from tests.test_recipe_confirm import LIST
-from tests.test_recipe_confirm_p3 import plan
+from tests.test_recipe_change_confirmation import plan
 from tests.test_recipe_diff import FLOW
 
 

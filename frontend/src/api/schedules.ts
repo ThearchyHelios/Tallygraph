@@ -31,8 +31,7 @@ export const schedules = {
   /** 输入模板里能用的变量（schedule.yesterday 这类），按触发时间计算 */
   variables: (opts?: RequestOptions) => get<ScheduleVariable[]>('/schedules/variables', opts),
   /**
-   * 事件触发任务的模板里能用的变量：schedule.*（上一次计划触发时间除外）加上这种事件的 event.*（docs/design/orchestration-round
-   * §4）。老服务端不认这两个参数，照旧给 cron 的那一份
+   * 事件触发任务的模板里能用的变量：schedule.*（上一次计划触发时间除外）加上这种事件的 event.*。老服务端不认这两个参数，照旧给 cron 的那一份
    */
   eventVariables: (event: ScheduleEventKind, opts?: RequestOptions) =>
     get<ScheduleVariable[]>(`/schedules/variables${qs({ trigger_kind: 'event', event })}`, opts),

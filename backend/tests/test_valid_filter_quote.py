@@ -1,4 +1,4 @@
-"""有效记录条件按 quote_name 强制加引号（第 1 波留下的一处，next-round 03 C1 ③）。
+"""有效记录条件按 quote_name 强制加引号。
 
 Oracle 库里本来就是小写的列（建表时写了 "status"）探查时记了 quote_name。拼有效记录条件时只按 SqlDialect.quote（要加才加）
 写成不带引号的 status，Oracle 转成大写 STATUS，找的是另一列。存进目录的写法（stored_valid_filter）和剖析核对查询

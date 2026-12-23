@@ -1,4 +1,4 @@
-"""分析期望：贡献（contribution）、判定（verdict）的算法和评分（docs/design/analysis-round/00-总方案.md §3.8）。
+"""分析期望：贡献（contribution）、判定（verdict）的算法和评分。
 
 **期望怎么算。** 期望 SQL 在业务库上查一次（gold.py 的 SQL 探针，和别的期望同一份快照），在这份快照上用平台的算子
 （app.analysis.run，和作答里的分析工具、分析卡同一个函数）算一次分析，判定就是期望：

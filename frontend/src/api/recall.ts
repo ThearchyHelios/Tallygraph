@@ -1,5 +1,5 @@
 /**
- * 口径召回的接口（docs/design/next-round/02-口径账本.md 做法 7、8），挂在 api.recall 上。形状见 typesRecall.ts。
+ * 口径召回的接口，挂在 api.recall 上。形状见 typesRecall.ts。
  *
  * - preview：发布弹窗的召回预告（把这一版发布成新版本之后，旧版本被谁用过、预计重算几组、超出上限几组）；
  * - batches：版本历史里口径升到这一版之后的召回批次（每组的结论、「另有 M 组未重算」）；

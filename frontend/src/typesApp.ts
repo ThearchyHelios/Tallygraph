@@ -1,5 +1,5 @@
 /**
- * 应用平台的前后端接口约定（docs/design/app-platform-and-look.md 第三部分）。
+ * 应用平台的前后端接口约定。
  *
  * 契约骨架之后冻结：要改，向编排者提，由编排者统一改，前后端同时对齐。字段名和后端返回一字不差。
  */
@@ -22,12 +22,12 @@ export interface Principal {
   /** 开登录后 user 角色能不能问数据（Q2，管理员开关） */
   user_can_chat?: boolean
   /**
-   * 管理员开没开「使用者可以建个人应用」（设置 apps.user_personal_apps，docs/design/normal-user-apps.md N7）。使用者读不到
+   * 管理员开没开「使用者可以建个人应用」（设置 apps.user_personal_apps）。使用者读不到
    * 设置，开关随认人、登录接口一起给（服务端 api/auth.principal_full）；老服务端不给时按关
    */
   user_personal_apps?: boolean
   /**
-   * 管理员开没开个人访问密钥（auth.personal_keys，docs/design/next-round/04-对外集成与触达.md A1）：关着时不是管理员的人在设置
+   * 管理员开没开个人访问密钥（auth.personal_keys）：关着时不是管理员的人在设置
    * 里看不到「访问密钥」（建不了，已有的个人密钥也不生效）。老服务端不给时按关
    */
   personal_keys?: boolean
@@ -163,7 +163,7 @@ export type Disposition = 'recompute' | 'dual' | 'incomparable'
 
 export interface AppPin {
   alias: string
-  /** 共享应用钉工作流版本；个人应用（docs/design/normal-user-apps.md N7）写 blueprint，workflow_id 为空 */
+  /** 共享应用钉工作流版本；个人应用写 blueprint，workflow_id 为空 */
   workflow_id: string | null
   /** 还没发布（蓝图试运行时派生的草稿）、或个人应用时为空 */
   version: number | null
@@ -519,9 +519,9 @@ export interface InstanceRow {
 // ---------------------------------------------------------------------------
 
 /**
- * 待办的种类。review 是个人应用提交审核（docs/design/normal-user-apps.md N7）：不挂在运行的中断上，同意不在待办上点——
+ * 待办的种类。review 是个人应用提交审核：不挂在运行的中断上，同意不在待办上点——
  * 处理人取一份共享副本、走发布单（发布单做完这条自动记为已发布），不发布就退回（decision=reject）；payload 见 ReviewTaskPayload。
- * recall 是口径召回（docs/design/next-round/02-口径账本.md 做法 7）：口径升版后答案的数变了（「按新版重新出具」decision=reissue、
+ * recall 是口径召回：口径升版后答案的数变了（「按新版重新出具」decision=reissue、
  * 「知道了」decision=ack），或者答案依据的目录、表结构变了（只有「知道了」）；payload 见 typesRecall.ts 的 RecallTaskPayload
  */
 export type TaskKind =
@@ -805,7 +805,7 @@ export interface SharePayload {
 }
 
 /**
- * 登记的通知事件（GET /api/notify/events，服务端 notify/service.EVENTS，总方案 X6）。scopes 是推给哪几条路：global
+ * 登记的通知事件（GET /api/notify/events，服务端 notify/service.EVENTS）。scopes 是推给哪几条路：global
  * 全局渠道自己订阅，user 相关的人自己的个人渠道，app 应用版本里的订阅；空的是登记了、还没有推送的，界面上不列
  */
 export interface NotifyEventRow {
@@ -951,7 +951,7 @@ export interface CapabilityReviewOutcome {
 }
 
 // ---------------------------------------------------------------------------
-// 大库下的查看（docs/design/next-round/03-数据接入与目录维护.md A2，第 2 波 W2-a）
+// 大库下的查看
 
 export interface LookObject {
   /** 点名或挑中探查范围外的表，当场读了结构、加进了探查范围（全名） */
@@ -961,7 +961,7 @@ export interface LookObject {
 }
 
 // ---------------------------------------------------------------------------
-// 访问密钥与服务账号（docs/design/next-round/04-对外集成与触达.md A1–A7，服务端 api/access_keys.py、auth/keys.py）
+// 访问密钥与服务账号
 // ---------------------------------------------------------------------------
 
 /** 能申请的权限（auth/keys.SCOPES）；另有不用申请的 me */

@@ -121,7 +121,7 @@ class HookReceipt(Base):
 
 
 class ApiReceipt(Base):
-    """用访问密钥发起实例、刷新视图时按 Idempotency-Key 去重的记录（docs/design/next-round/04-对外集成与触达.md A4）。
+    """用访问密钥发起实例、刷新视图时按 Idempotency-Key 去重的记录。
 
     按 (拥有者, 幂等键) 唯一，不按密钥：轮换了密钥，同一个键照样认得出是同一件事。状态机和钩子的收件记录是同一套
     （process/receipts.py）：processing 认领、处理中 → accepted / rejected；停在 processing 太久的可以重新认领。钩子那张表
@@ -149,7 +149,7 @@ class ApiReceipt(Base):
 
 
 class ViewShare(Base):
-    """分享链接（docs/design/next-round/04-对外集成与触达.md C2，集成-I6）：拿到链接、不用登录就能看应用的一页（只读，
+    """分享链接：拿到链接、不用登录就能看应用的一页（只读，
     可以嵌进门户）。
 
     链接写成 /s#<分享 key>：key 在 # 后面，打开页面时不发给服务器、不进访问日志和 Referer，页面读出来再放进请求头

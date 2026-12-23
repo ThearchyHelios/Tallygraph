@@ -144,7 +144,7 @@ WARN_CODES: dict[str, tuple[str, str]] = {
     # 缺口降档），是缺口不是断裂；但换一张有这段数据的表再建一次大概率就好，所以能给出重来的指示（REBUILD）
     "query_no_data": ("query_no_data", DEGRADED),
     "metric_no_data": ("metric_no_data", DEGRADED),
-    # 分析能力一轮（00-总方案 §3.7）：只写说明、不自动重来（NOTE_ONLY）。答案照常交付，缺口照实说一句就够了：
+    # 分析能力一轮：只写说明、不自动重来（NOTE_ONLY）。答案照常交付，缺口照实说一句就够了：
     # 报告里判断词没挂对分析结论、原因没有依据，重写后仍有（check 标在报告里，strict 另记出具缺口）
     "report_analysis_claims": ("report_analysis_claims", DEGRADED),
     "investigation_incomplete": ("investigation_incomplete", DEGRADED),
@@ -153,7 +153,7 @@ WARN_CODES: dict[str, tuple[str, str]] = {
     REFUSED_CODE: (REFUSED_CODE, DEGRADED),
     # 口径卡上用到两次查询的指标没做成可比性检查（探查失败、算不了）：指标照常算，两期能不能直接比要人自己核对
     "metric_comparability_skipped": ("metric_comparability_skipped", DEGRADED),
-    # 指标本体与跨源穿透异常信号（P1）：默认只说明、不进 RETRYABLE，由 anomaly_escalation 决定提示按钮或自动升级最多 1 轮
+    # 指标本体与跨源穿透异常信号：默认只说明、不进 RETRYABLE，由 anomaly_escalation 决定提示按钮或自动升级最多 1 轮
     "metric_contract_violated": ("metric_contract_violated", DEGRADED),
     "ontology_reconcile_alert": ("ontology_reconcile_alert", DEGRADED),
     "source_health_anomalous": ("source_health_anomalous", DEGRADED),
@@ -164,7 +164,7 @@ ANALYSIS_CALL_FAILED = "analysis_call_failed"
 METRIC_CONTRACT_VIOLATED = "metric_contract_violated"
 ONTOLOGY_RECONCILE_ALERT = "ontology_reconcile_alert"
 SOURCE_HEALTH_ANOMALOUS = "source_health_anomalous"
-#: 可触发「沿本体排查关联数据源」诊断升级提示（或 auto 模式下最多 1 轮自动升级）的硬异常信号（P1）
+#: 可触发「沿本体排查关联数据源」诊断升级提示（或 auto 模式下最多 1 轮自动升级）的硬异常信号
 ESCALATION_SIGNALS = frozenset({
     METRIC_CONTRACT_VIOLATED,
     "query_no_data",
@@ -180,7 +180,7 @@ RETRYABLE = {"step_limit", "tool_error", "empty_completion", "node_failed"}
 #: 答案照常交付，复核照样可以给出「按复核重来」的指示（should_retry、chat/turn.retry_after_review 都认）
 REBUILD = {"query_no_data", "metric_no_data"}
 
-#: 只写说明、不自动重来的信号（00-总方案 §3.7）：都是缺口（DEGRADED）、不进 RETRYABLE / REBUILD。一次运行的信号全是
+#: 只写说明、不自动重来的信号：都是缺口（DEGRADED）、不进 RETRYABLE / REBUILD。一次运行的信号全是
 #: 这几种时复核不叫模型，说明就照信号原话写（review）：答案照常、报告里已经标出，叫一次模型只是把同一句话换个说法
 NOTE_ONLY = frozenset({
     "investigation_incomplete",
@@ -295,7 +295,7 @@ def scan(events: Iterable[Any], output: Mapping[str, Any] | None = None) -> list
                 add("tool_error", f"工具 {tool} 调用失败：{err}", BROKEN)
 
         elif etype == EventType.NODE_FAILED and data.get("reason") == "rejected":
-            # 人的驳回（engine/compiler 给被驳回的那一步的 node.failed 带 reason=rejected，总方案 X9）：不是故障，不说「执行
+            # 人的驳回（engine/compiler 给被驳回的那一步的 node.failed 带 reason=rejected）：不是故障，不说「执行
             # 失败」；也不进 RETRYABLE——重跑只会把同一件事再问一遍人。答案没走完是缺口，记 DEGRADED（没有成果时
             # empty_output 另按 BROKEN 说）
             err = str(data.get("error") or "").strip()[:200]

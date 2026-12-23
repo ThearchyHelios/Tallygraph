@@ -47,7 +47,6 @@ class NodeType(StrEnum):
     # 分析卡：对上游查询快照做固定的几项确定性分析（拆解、基线、趋势、差异、可比性），和口径卡平级（engine/nodes/analysis.py）
     ANALYSIS = "analysis"
     REPORT = "report"  # 报告撰写：模型只写引用标记，数字由系统从口径卡取出来渲染
-    # 下面两种目前只是占位（执行器原样放行），各自的工作包补上真正的逻辑
     DUAL_CHECK = "dual_check"  # 双盲复算：另起一路独立算一遍，和原结果比对
     CHALLENGE = "challenge"  # 反方审稿：专挑报告的毛病，提出反驳意见
 
@@ -148,7 +147,7 @@ class GraphSpec(BaseModel):
 
 
 # --------------------------------------------------------------------------
-# 驳回出口（docs/design/orchestration-round/00-总方案.md §3）
+# 驳回出口
 # --------------------------------------------------------------------------
 
 #: 会被人驳回、能接「驳回」出口的节点：人工节点（审批、补充输入、编辑稿件）、调用工具（工具调用审批、写入前的动作确认）、
@@ -811,7 +810,7 @@ CLAIMS_VALUES = (*REPORT_CLAIMS, CLAIMS_JUDGE)
 JUDGE_KEYS = ("provider", "model", "max_claims", "max_cost_usd", "timeout_s", "rewrite_once", "on_unsupported")
 #: 证据相矛盾时正式运行怎么判档：degrade 降档（默认）/ withhold 不予出具。探索运行只标注
 JUDGE_ON_UNSUPPORTED = ("degrade", "withhold")
-#: 报告撰写节点的分析说法核对（analysis_claims，docs/design/analysis-round/00-总方案.md §3.5、engine/analysis_claims）：
+#: 报告撰写节点的分析说法核对（analysis_claims）：
 #: off 不核；check（缺省，问数据也是它）判断词没挂对分析结论的句子交回写作者重写一次、仍有的标出，不影响出具档位；
 #: strict 按最多重写次数重写，仍有的计入出具缺口（受管级别要求它，门禁 G3）
 ANALYSIS_CLAIMS_VALUES = ("off", "check", "strict")
@@ -2007,7 +2006,7 @@ def _caliber_from_issues(node: GraphNode, policies: set[str], labels: dict[str, 
                          spec: GraphSpec | None = None) -> list[ValidationIssue]:
     """钉住别的工作流里一张口径卡：{workflow_id, workflow_version, node_id} 三项都要写对。
 
-    可选的 nodes（节点改名映射，next-round 02 做法 4）：那一版口径卡读的取数节点拷进这张图时改了名，{原 id: 这张图里的 id}。
+    可选的 nodes（节点改名映射）：那一版口径卡读的取数节点拷进这张图时改了名，{原 id: 这张图里的 id}。
     形状和运行时同一个判断（metrics.rename_problem）；改名后的节点要在这张图里、在口径卡上游——不然运行时口径卡取不到输入。"""
     cfg = node.config
     ref = cfg.get("caliber_from")

@@ -1,4 +1,4 @@
-"""入站签名钩子（附录 C，BE-2 提供）。签名同出站通用格式：HMAC-SHA256(f"{ts}." + body)，时间窗 5 分钟，
+"""入站签名钩子（附录 C）。签名同出站通用格式：HMAC-SHA256(f"{ts}." + body)，时间窗 5 分钟，
 Idempotency-Key 去重。start 按入口发起实例；signal 按 correlation 解决一条「等外部系统」的待办。
 
 请求头：
@@ -368,7 +368,7 @@ async def delete_hook(session: AsyncSession, app_id: str, name: str) -> bool:
 
 
 # --------------------------------------------------------------------------
-# 收件记录（给 GET /api/apps/{id}/hooks/{name}/receipts 用，docs/design/next-round/04-对外集成与触达.md A6）
+# 收件记录（给 GET /api/apps/{id}/hooks/{name}/receipts 用）
 #
 # 外部系统说「我发过了」，管理应用的人要查得到收到没有、为什么被拒。验过签名的请求在 hook_receipts 里本来就有一行；
 # 验签失败的不落库（匿名的人能拿它把库刷满），只在进程里按钩子记最近一小时的次数，界面上写「近 1 小时验签失败 N 次」。

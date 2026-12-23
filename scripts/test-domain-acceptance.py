@@ -18,7 +18,7 @@ GROUPS = (
     "attribution", "business_windows", "domain_", "full_harness_attribution", "investigation",
     "ledger", "measure", "modeling", "monitoring", "observation", "period", "ratio_windows",
     "semantic", "sql_semantics", "watch", "ask_data_optimization", "auto_route_source_scope",
-    "batch7_ask_data_and_semantics", "catalog_semantics", "copilot_entity_guide", "entity_agent",
+    "ask_data_and_semantics", "catalog_semantics", "copilot_entity_guide", "entity_agent",
 )
 REQUIRED = {
     "test_domain_upgrade", "test_domain_journeys", "test_domain_entrypoints", "test_measure_journeys",

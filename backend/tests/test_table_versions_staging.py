@@ -1,4 +1,4 @@
-"""按配方导入（期 2）的版本底座：数据模型、publish_build、暂存区的回收与清理保护。
+"""按配方导入的版本底座：数据模型、publish_build、暂存区的回收与清理保护。
 
 要守住的几件事：
 - publish_build 发布的必须是用户试运行、核对过的那份库：哈希对不上不 link；试运行库不在时不能
@@ -52,7 +52,7 @@ def store(monkeypatch, tmp_path):
 RECIPE_SHA = "c" * 64
 
 
-def unique(prefix: str = "wp5a") -> str:
+def unique(prefix: str = "version") -> str:
     return f"{prefix}_{uuid.uuid4().hex[:10]}"
 
 
@@ -236,7 +236,7 @@ def test_new_columns_are_mapped_and_migrated():
 
 
 def test_migration_adds_the_new_columns_to_an_old_database(tmp_path):
-    """期 1 的库升级：新列补上、存量行为 NULL；新表由 create_all 建。"""
+    """旧版库升级：新列补上、存量行为 NULL；新表由 create_all 建。"""
     path = tmp_path / "old.db"
     conn = sqlite3.connect(path)
     conn.execute("CREATE TABLE data_sources (id VARCHAR(32) PRIMARY KEY, name VARCHAR(100))")
@@ -290,7 +290,7 @@ def test_recipe_build_id_covers_every_input(monkeypatch):
     assert table_versions.recipe_build_id("s1", "a" * 64, "e" * 64, {}) != base
     period = {"context": {"统计期": {"start": "2026-09-01", "end": "2026-09-30"}}}
     assert table_versions.recipe_build_id("s1", "a" * 64, "b" * 64, period) != base
-    # 与期 1 的构建 id 不会撞：组成不同
+    # 与旧版构建 id 不会撞：组成不同
     opts = table_versions.parse_options("a.xlsx", header_row=1, mixed="reject", raw_mode=False)
     assert table_versions.build_id("s1", "a" * 64, opts) != base
     # 解析器、执行器升级换掉构建 id
@@ -309,8 +309,8 @@ def test_recipe_build_options_shape():
 
 
 def test_engine_semantics_marks_only_lists_that_skip_blank_rows():
-    """执行器语义标记（WP-8 评审意见 1）：只有含 blank_rows=skip 列表块的配方带 list_note_after_blank，构建 id 和
-    构建选项随之变；交叉表、stop 模式的列表不带，构建 id 与期 2 逐字相同（不升 RECIPE_ENGINE_VER 的前提）。"""
+    """执行器语义标记：只有含 blank_rows=skip 列表块的配方带 list_note_after_blank，构建 id 和
+    构建选项随之变；交叉表、stop 模式的列表不带，构建 id 与旧版逐字相同（不升 RECIPE_ENGINE_VER 的前提）。"""
     def recipe(**rows: Any) -> recipe_types.Recipe:
         return recipe_types.Recipe.model_validate({
             "recipe_format": "agentlab-recipe/2",
@@ -477,7 +477,7 @@ async def test_wal_trial_settled_before_hashing_matches_at_publish(store):
 
 async def test_reused_build_reports_the_existing_file_hash(store, monkeypatch):
     """同一个构建 id 再发布：复用已有文件，PublishInfo.db_sha256 是已有文件的，不是这次试运行库的。"""
-    # 期 3 起回收另外保留最近 SNAPSHOT_KEEP 个快照；调成 0（期 1、期 2 的规则）才测得出「被替换的那一期随回收置 retired」
+    # 回收另外保留最近 SNAPSHOT_KEEP 个快照；调成 0（原回收策略）才测得出「被替换的那一期随回收置 retired」
     monkeypatch.setattr(table_versions, "SNAPSHOT_KEEP", 0)
     name, raw = unique(), raw_bytes()
     sid = uuid.uuid4().hex
@@ -883,7 +883,7 @@ async def test_purging_a_raw_discards_open_stagings_that_use_it(store):
     async with SessionLocal() as session:
         imp = await session.get(TableImport, imp.id)
         result = await table_versions.purge_import_raw(session, imp, reason="合成理由", signed_by="测试员")
-    deleted, others = result                                   # 期 1 的两元组解包照旧
+    deleted, others = result                                   # 旧版两元组解包照旧
     assert deleted is True and others == []
     assert [s.id for s in result.discarded_stagings] == [hit_id]
     assert_slimmed(await get(ImportStaging, hit_id), "discarded")

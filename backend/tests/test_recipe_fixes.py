@@ -1,8 +1,8 @@
-"""修复按钮（recipe_fixes，WP-2，P3-SPEC 第 3 节）：九种提议各自出与不出的条件、补丁形状、应用后静态校验通过。
+"""修复按钮（recipe_fixes）：九种提议各自出与不出的条件、补丁形状、应用后静态校验通过。
 
-问题的 fix_args 按 3.2 的形状手写（执行器填写它是 WP-1 的事，这里不依赖）；干跑用期 2 的执行器
-（recipe_engine.execute）。D04、D09、D13、D18 在期 2 执行器上就能验证「修复后干跑通过」；D16、D21 要用到忽略规则的
-执行语义（WP-1），这里只验证补丁和静态校验，干跑留给集成验收（WP-8 A6b）。夹具全部合成、假名。
+问题的 fix_args 按 3.2 的形状手写（独立于执行器）；干跑用旧版执行器
+（recipe_engine.execute）。D04、D09、D13、D18 在旧版执行器上就能验证「修复后干跑通过」；D16、D21 要用到忽略规则的
+执行语义，这里只验证补丁和静态校验，干跑留给集成验收。夹具全部合成、假名。
 """
 from __future__ import annotations
 
@@ -109,7 +109,7 @@ def test_ids_are_deterministic_and_prefixed():
 
 
 def test_problem_without_fix_args_gets_no_proposal():
-    """期 2 的执行器只透传 fix、没有 fix_args：界面不能光靠 fix 字符串构造补丁，不出提议。"""
+    """旧版执行器只透传 fix、没有 fix_args：界面不能光靠 fix 字符串构造补丁，不出提议。"""
     p = dict(P_D04)
     p.pop("fix_args")
     assert F.propose_fixes(full(), [p], [], None) == []
@@ -117,7 +117,7 @@ def test_problem_without_fix_args_gets_no_proposal():
 
 
 def test_anchor_index_points_at_the_right_problem():
-    """两个分段同时找不到标题：title_not_found 没有坐标，只有 anchor 下标分得清（评审三-B2）。"""
+    """两个分段同时找不到标题：title_not_found 没有坐标，只有 anchor 下标分得清。"""
     night = {"code": "title_not_found", "category": "structure", "message": "…", "cells": [], "fix": "rename_title",
              "fix_args": {"segment": "夜间", "title": "夜间时段客流（人次）",
                           "candidates": [{"cell": f"{SHEET}!B21", "text": "夜间分时段客流（人次）"}]}}
@@ -375,7 +375,7 @@ def test_rename_title_keep_d09_end_to_end():
     assert res.ops == [{"op": "replace", "path": f"{S}/1/locate/title", "value": "日间分时段客流（人次）"}]
     assert res.title == "分段「日间」的分段标题改为「日间分时段客流（人次）」，「时段类别」沿用「日间」"
     new = apply_patch(full(), res.ops)
-    # 3.3 (b)：沿用现行配方的 pick，静态校验通过；没有 base 时照期 2 报 const_not_candidate
+    # 3.3 (b)：沿用现行配方的 pick，静态校验通过；没有 base 时照旧版报 const_not_candidate
     assert problems_after(new) == []
     assert [p.code for p in validate_recipe(new, origin="manual")[1]] == ["const_not_candidate"]
     ext = dry("D09", new)
@@ -545,7 +545,7 @@ def test_declare_placeholder():
 
 
 def test_declare_hidden_applies_on_full_form_defaults():
-    """⑧ 在 hidden 取默认值的配方上也能应用：入参是完整形式，hidden.rows 总在（评审二-M1）。"""
+    """⑧ 在 hidden 取默认值的配方上也能应用：入参是完整形式，hidden.rows 总在。"""
     canonical_like = Recipe.model_validate(full()).model_dump(mode="json", exclude_defaults=True)
     assert "hidden" not in canonical_like["sheets"][0]
     p = one(P_HID)

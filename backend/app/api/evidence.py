@@ -38,12 +38,12 @@ certain_masks；转抄上游口径卡的指标在指标依赖图上一次认，_
 把选中的报告文档渲染成自包含的 HTML，每个数字点得开和网页上同一个拼法的面板
 （口径、来源、计算方式），同样的引用共用一条链。
 
-期 4 的核查状态同样只读封存范围内的东西：指标步骤带双盲复算的结果（_dual_check_of，读双盲复算节点的产出和台账
+的核查状态同样只读封存范围内的东西：指标步骤带双盲复算的结果（_dual_check_of，读双盲复算节点的产出和台账
 条目），句子带反方审稿的判断（_challenge_of，读反方审稿节点的产出和审稿记录）。它们是核查，不是证据：没有就不带这两个键。
 证据图的每份报告另带一张被反方审过的句子 → 判断的表（_challenge_verdicts，和 _challenge_of 同一个读法），正文据此挂
 句末标记，不用逐句请求片段接口。
 
-结论句的判定（四期）是模型给的，不是证据：正式运行的判定在报告文档里、随文档封存；探索运行
+结论句的判定是模型给的，不是证据：正式运行的判定在报告文档里、随文档封存；探索运行
 按需裁判（POST …/evidence/judge），判定作为 evidence.judged 事件追加在封存之后，只填补没判过的
 句子。交给裁判的摘录同样只取封存范围内的工件，每份查询快照里确定取自遮罩列的列不给（_judge_loader，报告撰写节点
 当场裁判同一个函数）。
@@ -255,7 +255,7 @@ async def evidence_graph(run_id: str) -> dict[str, Any]:
     inputs = _input_payloads(sealed)
     masks = _Masks(sealed)
     for report in reports:
-        # 期 4：被反方审过的句子 → 判断，正文据此给它们挂句末标记。文档读不出来的不给；一句都没审的没有这个键
+        # 被反方审过的句子 → 判断，正文据此给它们挂句末标记。文档读不出来的不给；一句都没审的没有这个键
         marks = _challenge_verdicts(sealed, report) if report.doc is not None else {}
         body["reports"].append({
             "node_id": report.node_id, "doc_artifact": report.doc_artifact,
@@ -600,7 +600,7 @@ def _guess_legacy(sealed: _Sealed, texts: list[tuple[str, str]],
 def _legacy_pool(sealed: _Sealed) -> list[dict[str, Any]]:
     """猜候选用的已封存条目（guess_sources 的 sealed 参数），按在封存事件里第一次出现的顺序。
 
-    查询快照三条路：tool.end.query_artifact、node.finished.evidence 的 query 条目，以及二期以前的运行
+    查询快照三条路：tool.end.query_artifact、node.finished.evidence 的 query 条目，以及没有台账的旧版运行
     ——那时 tool.end 只有 tool_snapshot，查询快照的 id 嵌在它的内容里（数据源工具交回的 JSON），
     内容寻址，所以同样追得到。只认数据源工具（db_query__）：别的工具拼一个同样形状的 JSON，里面的
     id 不是我们落的。查询按这个顺序编 Q1、Q2…，只为候选好认，和哪份报告的目录都无关。
@@ -662,7 +662,7 @@ async def evidence_segment(run_id: str, segment_id: str, report: str | None = No
     masked = _chain_masked(chain)
     verdict = _effective_verdicts(chosen, sealed)[0].get(str(unit.get("id")))
     challenged = _challenge_of(sealed, chosen, str(unit.get("id")))
-    # 口径账本（next-round 02 做法 3）：这个数来自哪一份口径。比对在封存之后做、不在封存范围内，标签里写明；没比对过的运行
+    # 口径账本：这个数来自哪一份口径。比对在封存之后做、不在封存范围内，标签里写明；没比对过的运行
     # （老运行、不是数的片段）没有这个键，返回一字不差
     from app.ledger.view import segment_label
 
@@ -676,7 +676,7 @@ async def evidence_segment(run_id: str, segment_id: str, report: str | None = No
         "unit": {"id": unit.get("id"), "kind": unit.get("kind"), "text": markdown[start:end],
                  "span": unit.get("span"), "cites": unit.get("cites") or [],
                  **({"verdict": verdict} if verdict is not None else {}),
-                 # 期 4：反方审稿对这一句的判断，没审到这一句的没有这个键
+                 # 反方审稿对这一句的判断，没审到这一句的没有这个键
                  **({"challenge": challenged} if challenged is not None else {}),
                  "on_demand": _on_demand(sealed, doc, str(unit.get("id")), verdict, chosen.claims)},
         "block": {"id": block.get("id"), "type": block.get("type")},
@@ -807,7 +807,7 @@ async def _chain(seg: dict[str, Any], doc: dict[str, Any], sealed: _Sealed,
         return _health_chain(seg, cite, entry, sealed)
     if cite.get("kind") == "cell":
         locator = cite.get("locator") or {}
-        # 只有直接引用的单元格才可能推断来源（P4-SPEC 2.8.2）。指标链里的查询步骤不带：指标片段的推断来源只会
+        # 只有直接引用的单元格才可能推断来源。指标链里的查询步骤不带：指标片段的推断来源只会
         # 回「不是单元格」，带上提示等于让界面白发一次请求
         return await _query_steps(str(entry.get("artifact") or ""), [(locator.get("row"), locator.get("column"))],
                                   doc, sealed, masks, hint=doc.get("provenance") == DOC_PROVENANCE, entry=entry)
@@ -828,7 +828,7 @@ async def _chain(seg: dict[str, Any], doc: dict[str, Any], sealed: _Sealed,
 # 分析结论的出处链
 # --------------------------------------------------------------------------
 
-#: 「在验证什么」（hypothesis）旁边那句：它不是结论，只在证据面板显示（细案 01 §7.3）。谁写的照实说：Agent 现场做的
+#: 「在验证什么」（hypothesis）旁边那句：它不是结论，只在证据面板显示。谁写的照实说：Agent 现场做的
 #: （台账条目带 call_id）写「Agent 写的假设」，分析卡做的（带 item）是模板作者写的，写「分析卡上写的『在验证什么』」
 HYPOTHESIS_LABEL = "Agent 写的假设"
 HYPOTHESIS_NOTE = f"{HYPOTHESIS_LABEL}：说明这次在验证什么，不是分析结论，也不进报告正文"
@@ -837,12 +837,12 @@ CARD_HYPOTHESIS_NOTE = f"{CARD_HYPOTHESIS_LABEL}：模板作者写的那一句�
 UNSEALED_ANALYSIS = "这份分析结论不属于封存范围内的任何事件（封存前的台账里没有它），不能作为证据展示"
 TAMPERED_ANALYSIS = "分析结论与哈希不一致，疑似被修改，不展示其中的判定和数"
 MISSING_ANALYSIS = "无法读取分析结论"
-#: 口径卡指标上的可比性结论不进台账（00-总方案 §3.4）：它记在封存过的口径卡指标集里，卡上记着它的 sha256，属于封存链的
+#: 口径卡指标上的可比性结论不进台账：它记在封存过的口径卡指标集里，卡上记着它的 sha256，属于封存链的
 #: 延伸（同推演认 value_artifact）。指标那一步没封存的，这份结论也不算封存
 COMPARABILITY_CHAINED = ("这份可比性结论不进台账：口径卡执行时自动做的，记在封存过的口径卡指标集里（卡上记着它的 sha256），"
                          "随卡一起封存")
 UNSEALED_COMPARABILITY = "这份可比性结论记在口径卡上，可这张卡的指标集不在封存范围内，不能作为证据展示"
-#: 每个算子用到的阈值（细案 01 §10「用在」一栏）：方法一步只列这几个，判定标准照它们写
+#: 每个算子用到的阈值：方法一步只列这几个，判定标准照它们写
 _OP_SETTINGS: dict[str, tuple[str, ...]] = {
     "decompose": ("main_share", "concentration", "offset_ratio", "flat_pct", "min_denominator", "max_drill_depth",
                   "table_top_k"),
@@ -858,7 +858,7 @@ _INPUT_ROLES = {"data": "数据", "base": "基期", "target": "本期", "headlin
                 "headline_target": "本期总数", "parent": "上一层拆解",
                 "primary": "主侧数据", "counterpart": "对侧数据", "driver": "上游驱动"}
 _RATIO_ROLES = {"headline_base": "基期整体比率", "headline_target": "本期整体比率"}
-#: 闭合核对：headline 的那一格对着结论里的哪个数（细案 01 §2.1、§2.2）。可加拆解对各段之和（base_total / target_total），
+#: 闭合核对：headline 的那一格对着结论里的哪个数。可加拆解对各段之和（base_total / target_total），
 #: 比率拆解对整体比率，即各段分子之和 ÷ 分母之和（r_base_total / r_target_total）
 _HEADLINE_TOTALS = {
     "additive": {"headline_base": "base_total", "headline_target": "target_total"},
@@ -984,7 +984,7 @@ def _analysis_rendered(seg: dict[str, Any], cite: dict[str, Any], entry: dict[st
 async def _analysis_chain(seg: dict[str, Any], cite: dict[str, Any], entry: dict[str, Any], doc: dict[str, Any],
                           sealed: _Sealed, masks: _Masks, *, chained: bool | None = None,
                           queries: bool = True) -> list[dict[str, Any]]:
-    """分析结论的出处链（00-总方案 §3.3）：判定 → 方法 → 计算 → 输入 → 复算 → 封存。
+    """分析结论的出处链：判定 → 方法 → 计算 → 输入 → 复算 → 封存。
 
     - 判定（analysis）：判定语、判定标准、判定码和点名的段、附带说明、算不了的原因，这一处引用的是哪一项（判定语、具名标量、
       结果表的一格，列另写结果表记的列名 column_label）；「在验证什么」另列，谁写的照实标：Agent 现场做的写「Agent 写的假设」
@@ -1270,7 +1270,7 @@ async def _metric_chain(seg: dict[str, Any], cite: dict[str, Any], entry: dict[s
         "source": await _caliber_source((card or {}).get("source")),
         "caliber_upgrade": _caliber_upgrade(sealed.upgrades.get(str(entry.get("node_id") or ""))),
     }
-    # 期 4：这个指标做没做过双盲复算、结果如何。没有双盲复算复核过这份指标集时没有这个键，老运行一字不差
+    # 这个指标做没做过双盲复算、结果如何。没有双盲复算复核过这份指标集时没有这个键，老运行一字不差
     if checked := _dual_check_of(sealed, str(entry.get("node_id") or ""), artifact, metric_id, metric):
         step["dual_check"] = checked
     # 跨两份同形查询算的环比、同比：口径卡执行时自动做的可比性检查（analysis.contract.MetricComparability），点得开那份
@@ -1704,7 +1704,7 @@ async def withheld_metrics(catalog: dict[str, Any], *, nodes: dict[str, Any], le
 
     只按出处认（by_value=False）：认不出出处的输入（写死的目标、数据整形算出来的数）不因为值碰巧等于遮罩列里的某一格就
     算取自遮罩列。证据面板为了展示按值多遮一层，这里跟着多算，「单笔目标 20,000元」这种普通指标就在报告里成了「已遮罩」，
-    引用它的正式运行判失败、写作者也改不掉（报告自查第 3 轮去掉按值认是同一个道理）。数据整形把号码取出来再赋给变量的，
+    引用它的正式运行判失败、写作者也改不掉。数据整形把号码取出来再赋给变量的，
     出处认不出，这里照给（已知的缺口，同证据面板对改过形状的结果）。这时运行还没封存，不看事件：
     - 卡上的指标取自运行状态里口径卡节点的产出（nodes，和台账里那份指标集是同一份内容），按位置取的一格顺着运行状态里的
       产出走取值链（口径卡算的时候读到的就是它们）
@@ -1917,7 +1917,7 @@ def _located(locator: dict[str, Any]) -> list[tuple[Any, Any]]:
 
 async def _caliber_source(source: Any) -> dict[str, Any] | None:
     """钉住别处口径卡（caliber_from）时，定义取自哪个工作流的哪一版；带上工作流现在的名字方便认。取数节点拷进这张图时
-    改了名的（caliber_from.nodes，next-round 02 做法 4），来源里照带 nodes 映射：指标的输入写的是改名后的节点，面板据此
+    改了名的（caliber_from.nodes），来源里照带 nodes 映射：指标的输入写的是改名后的节点，面板据此
     说清它们对应那一版里的哪个取数节点。"""
     if not isinstance(source, dict) or not source.get("workflow_id"):
         return None
@@ -2675,7 +2675,7 @@ def _owned_columns(snap: dict[str, Any], sure: set[str], base: set[str], kind: s
     写这份快照的全部遮罩列。报告自查按它判违规、写违规说明。
 
     遮罩按列名设在整个数据源上（data/engine.py 的 masked_columns 只认列名，不带表名）：设了 name，stores.name、
-    customers.name、视图里的 name 都算，和证据面板、可验证报告的遮法一致。自查不推断「这项遮罩本意管哪张表」：第 3 轮
+    customers.name、视图里的 name 都算，和证据面板、可验证报告的遮法一致。自查不推断「这项遮罩本意管哪张表」：曾经
     这样推断过（遮罩列在几张表里都有时只认另有别的遮罩列的那几张），视图、没有第二个遮罩列的表（employees.name）因此被
     排除，正式运行照常成功、姓名写进了报告。SQL 血缘（sqlglot.lineage，按查询当时冻结的表结构展开 *、认出不带表名的列出自
     哪张表）只用来：
@@ -2824,11 +2824,11 @@ async def _query_step(artifact: str, cells: list[tuple[Any, Any]], doc: dict[str
     快照只认封存范围内的事件交回过的那些（tool.end.query_artifact、node.finished.evidence 的
     query 条目）；目录里写着、事件里追不到的，照实说不认，一行都不给。
 
-    hint（期 4，P4-SPEC 2.8.2）：调用方是带文档标记的单元格片段时为真。这时快照若是上传表格的（有 data_version），
-    步骤多一个 `provenance: true`，界面据此才去请求推断来源接口；其余情况一个键都不加，形状和期 4 之前完全相同
-    （期 4 之前的文档、手工源、指标链都不多发请求）。不看封存状态：未封存的运行照常推断，响应里照实标明。
+    hint：调用方是带文档标记的单元格片段时为真。这时快照若是上传表格的（有 data_version），
+    步骤多一个 `provenance: true`，界面据此才去请求推断来源接口；其余情况一个键都不加，形状和旧格式完全相同
+    （没有来源标记的文档、手工源、指标链都不多发请求）。不看封存状态：未封存的运行照常推断，响应里照实标明。
 
-    checks：快照里记下的 SQL 检查结果（数据目录阶段 2B，见 _query_checks），只在查出问题时有这个键。
+    checks：快照里记下的 SQL 检查结果（见 _query_checks），只在查出问题时有这个键。
     """
     catalog = doc.get("catalog") or {}
     alias = _query_alias(catalog, artifact, entry)
@@ -2939,7 +2939,7 @@ def _catalog_of(snap: dict[str, Any]) -> dict[str, Any]:
     数据源查询工具每次查询都把当时的表结构和数据目录冻结进表结构快照（tools/datasource._store_schema），SQL 检查
     对照的就是这一版。面板上写「数据目录：入园记录 第 3 版」：事后目录改了、升了版本，看得出这次查询按的是哪一版。
     catalog 只列 SQL 用到、而且冻结了目录的表：[{table, label?, version}]。这条查询没对照过目录（合并查询、老快照、
-    没探查过结构或没有目录的源、表结构快照读不出来）时两个键都不加：步骤的形状和以前一字不差（期 4 的金样逐字比对）。
+    没探查过结构或没有目录的源、表结构快照读不出来）时两个键都不加：步骤的形状和以前一字不差（基准样例逐字比对）。
     """
     schema_id = snap.get("schema_artifact")
     if not isinstance(schema_id, str) or not schema_id:
@@ -3169,20 +3169,17 @@ def _leads_to_upload(snap: dict[str, Any], cells: list[tuple[Any, Any]], depth: 
 
 
 # --------------------------------------------------------------------------
-# GET /api/runs/{run_id}/evidence/segments/{segment_id}/provenance（期 4：推断的来源）
+# GET /api/runs/{run_id}/evidence/segments/{segment_id}/provenance（推断的来源）
 # --------------------------------------------------------------------------
 
 
 @router.get("/{run_id}/evidence/segments/{segment_id}/provenance")
 async def evidence_provenance(run_id: str, segment_id: str, report: str | None = None) -> dict[str, Any]:
-    """点开报告里一个直接引用的查询单元格时，这一格来自原表的哪个工作表、哪一格（P4-SPEC 2.8.1）。
+    """推断报告中直接引用的查询单元格来自原表的哪个工作表、哪一格。
 
-    选报告、错误码和片段接口相同（run_not_found、evidence_report_not_found、evidence_doc_tampered、
-    evidence_doc_missing、evidence_segment_not_found）。其余情况一律 200：推断不出来不是错误，结论写在
-    status、reason、alert 里。按需算、不缓存（2.9）：原件是否清除、数据文件是否被改都是当前状态，事后会变。
-
-    返回 `asdict(ProvenanceOut)`：CellSource 的「from」在 Python 里叫 from_，asdict 已经换回「from」；返回注解
-    写 dict，不写 ProvenanceOut，和其余证据路由一样不让框架按类型再校验、再序列化一遍（provenance_types 模块说明）。
+    报告选择规则和错误码与片段接口相同（run_not_found、evidence_report_not_found、evidence_doc_tampered、
+    evidence_doc_missing、evidence_segment_not_found）。无法推断来源时仍返回 200，具体结论见 status、reason 和 alert。
+    每次请求都会根据原件和数据文件的当前状态重新判断。
     """
     sealed = await _sealed(run_id)
     chosen, (_block, _unit, seg) = _open_segment(sealed, report, segment_id)
@@ -3294,7 +3291,7 @@ async def export_report_html(run_id: str, report: str | None = None) -> Response
     正文由服务端按报告文档渲染（不执行脚本也读得到）；带出处链的数据嵌在页面里，执行脚本后每个数字、
     无证据的数字、可疑的表名字段名都点得开——面板是网页上证据面板同一个拼法（_chain）：口径卡、口径与
     版本、原式、代入式、输入、复算、SQL、被引用的行。封存状态逐项标明；没封存的运行照常导出（和网页上
-    读报告一个道理）。不追加运行事件、不改运行记录，只记一条导出审计（report.exported，next-round 02 做法 9：召回要找得到
+    读报告一个道理）。不追加运行事件、不改运行记录，只记一条导出审计（report.exported，召回要找得到
     谁导出过这份报告）。口径账本比对过的运行，面板最上面多「口径」一步（同一份标签，写明封存后比对、不在封存范围内）。
 
     一次运行里有好几份报告时用 ?report=<节点 id> 指定；不指定取成果里标注的那一份（和片段接口同一个选法）。
@@ -3403,7 +3400,7 @@ _SNAPSHOT_ERRORS: tuple[type[BaseException], ...] = (SnapshotMissing, SnapshotTa
 
 
 def _snapshot_failure(exc: BaseException) -> tuple[Reason, Alert | None]:
-    """R14 之后抛出的数据文件异常 → (原因, 标红提示)（P4-SPEC 2.3 的异常映射）。
+    """R14 之后抛出的数据文件异常 → (原因, 标红提示)。
 
     **顺序是守卫点**：SnapshotManifestMismatch 同时继承 SnapshotMissing 和引擎的 SnapshotTampered
     （table_versions.py 的定义），必须最先认，否则会被当成文件被改（db_tampered）或文件不在（snapshot_gone）：
@@ -3424,11 +3421,11 @@ def _snapshot_failure(exc: BaseException) -> tuple[Reason, Alert | None]:
 
 
 class _Artifacts:
-    """一次请求里取过的工件（P4-SPEC 2.9「同一工件只取一次」）。取回的结果按 _fetch 的口径记 (内容, hash_ok)。
+    """一次请求里取过的工件。取回的结果按 _fetch 的口径记 (内容, hash_ok)。
 
     - `await get(id)`：在线程里取（快照、清单可能几十 KB 到几 MB，读文件、复验哈希不该卡事件循环，H9）；
     - `load(id)`：同步取，语义同 artifact_store.load（取不到 None，哈希不符抛 ValueError），给已经在线程里跑的
-      纯函数当 loader 用（WP-B 的 resolve_chain 等）。两条路共用同一份备忘。
+      纯函数当 loader 用（resolve_chain 等）。两条路共用同一份备忘。
     """
 
     def __init__(self) -> None:
@@ -3467,7 +3464,7 @@ def _cell_ref(cite: dict[str, Any], entry: dict[str, Any]) -> CellRef | None:
 
 async def segment_provenance(report: _Report, seg: dict[str, Any], sealed: _Sealed, *,
                              masks: _Masks) -> ProvenanceOut:
-    """一个片段的推断来源：按 P4-SPEC 2.3 的规则表顺序判断，第一条不满足的就是结论。
+    """一个片段的推断来源：按以下规则依次判断，第一条不满足的就是结论。
 
     **封存状态不进规则**（1.3 调整 11）：未封存（停在审批上）、封存核对不通过的运行照常判断，`sealed` 照实给
     sealed.trusted，界面另加一句。查询快照、表结构快照按「本次运行的事件交回过」认（sealed.queries、
@@ -3488,7 +3485,7 @@ async def segment_provenance(report: _Report, seg: dict[str, Any], sealed: _Seal
     def none(code: Any) -> ProvenanceOut:
         return ProvenanceOut(status="none", reason=refuse(code), **base)
 
-    # R0：期 4 之前组装的文档（没有标记）一律不推断，期 4 之前的面板不变（1.4）
+    # R0：缺少来源标记的文档（没有标记）一律不推断，原有面板不变（1.4）
     if doc.get("provenance") != DOC_PROVENANCE:
         return none("legacy_doc")
     # 合并查询结果里的格：先按逐格来历追到输入的那一格，再对那一格照常判断；追不到就只有表级来历
@@ -3561,7 +3558,7 @@ async def _merge_provenance(report: _Report, seg: dict[str, Any], entry: dict[st
 
 async def _drill(base: dict[str, Any], *, seg: dict[str, Any], entry: dict[str, Any], query: dict[str, Any],
                  schema: dict[str, Any], artifacts: _Artifacts, masks: _Masks, sealed: _Sealed) -> ProvenanceOut:
-    """R5–R17（P4-SPEC 2.3）：第一条不满足的就是结论。
+    """R5–R17：第一条不满足的就是结论。
 
     - R5、R6 只看内容寻址的工件（resolve_chain，放线程：要逐份取回清单、复验哈希）。链断了就什么来历都不给：
       status none、version 为 null，标红；
@@ -3695,7 +3692,7 @@ async def _open_and_locate(base: dict[str, Any], table_only: Callable[..., Prove
     rowid, now = found[0]
     if not _same_cell(now, value):
         # 值对不上先强制整份重算一次哈希（不走 EngineCache 的指纹捷径：原地改写同样字节数、再还原修改时间的改动，
-        # 指纹认不出，P4-SPEC 2.6）。文件确实变了 → 标红；没变 → 这条 SQL 的含义和判据认定的不同，不标红
+        # 指纹认不出）。文件确实变了 → 标红；没变 → 这条 SQL 的含义和判据认定的不同，不标红
         if not await provenance_db.rehash(view):
             return table_only(refuse("db_tampered"), alert("db_tampered"))
         return table_only(refuse("recheck_mismatch"))
@@ -4306,10 +4303,10 @@ def _sealed_loader(sealed: _Sealed, *, chain: bool = False) -> Callable[[str], A
     取回时照旧复验哈希。别的一律当取不到——人为插进工件表的行、封存之后才追加的事件引用的快照，
     都不能送进裁判的摘录。报告文档里的目录也不例外：目录写着哪件工件，不等于它在封存链上。
 
-    chain（期 4，P4-SPEC 2.8.3）：只有带文档标记的文档传真。这时另外认封存范围内的表结构快照经哈希链列出的
+    chain：只有带文档标记的文档传真。这时另外认封存范围内的表结构快照经哈希链列出的
     导入清单、快照清单（以及快照清单各期的导入清单）：这些 id 写在内容寻址、又在封存范围内的表结构快照里，属于
     封存链的延伸，不是数据库列。扩展集合**惰性**计算：第一次被要一件不在基本范围里的工件时才算，同一个 loader
-    只算一次（一次请求一个 loader）。chain 为假时和期 4 之前完全相同，期 4 之前的文档不会因为任何一份清单出错。
+    只算一次（一次请求一个 loader）。chain 为假时和旧格式完全相同，没有来源标记的文档不会因为任何一份清单出错。
     """
     allowed = {*sealed.queries, *sealed.schemas, *sealed.retrievals, *(str(a) for _, a in sealed.ledger)}
     extended: set[str] | None = None
@@ -4560,7 +4557,7 @@ async def _judge_now(sealed: _Sealed, report: _Report, units: list[str]) -> dict
     event = None
     lost = False
     if pending:
-        # 带期 4 标记的文档才让裁判取得到哈希链上的清单（摘录的来历行要用）；老文档的 loader 和以前完全相同
+        # 带来源追溯标记的文档才让裁判取得到哈希链上的清单（摘录的来历行要用）；老文档的 loader 和以前完全相同
         loader = _sealed_loader(sealed, chain=doc.get("provenance") == DOC_PROVENANCE)
         masked = await judging.source_masks(catalog, loader=loader)
         request = judging.prepare(doc, catalog, units=pending, masked=masked,

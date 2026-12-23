@@ -322,7 +322,7 @@ async def test_login_off_allows_everything(client):
     assert grants.json()["items"] == [{"principal_kind": "group", "principal": "财务", "role": "observe"},
                                       {"principal_kind": "everyone", "principal": "", "role": "use"}]
     assert (await client.get(f"/api/apps/{app_id}/grants")).json() == grants.json()
-    # 钩子按名字（D-g）：草稿里声明了才能生成密钥
+    # 钩子按名字：草稿里声明了才能生成密钥
     assert (await client.post(f"/api/apps/{app_id}/hooks/erp/rotate")).status_code == 404
     draft = (await client.get(f"/api/apps/{app_id}")).json()["draft"]
     draft["hooks"] = [{"name": "erp", "kind": "start", "entry": "apply"}]
@@ -391,7 +391,7 @@ async def test_pages_are_cached_by_version_page_runs_and_role(client, monkeypatc
     third = (await client.get(f"/api/apps/{app_id}/pages/home", params=params)).json()
     assert calls == [run_id, run_id]
     assert third["sources"]["od"]["stamp"]["notes"] == ["工作流的当前发布版本是 v2，本应用固定在 v1"]
-    # 管理员新加了遮罩列：来源运行没换，缓存的视图也不能再交出去（P4）
+    # 管理员新加了遮罩列：来源运行没换，缓存的视图也不能再交出去
     from app.db.models import DataSource
 
     name = f"masked-{uuid.uuid4().hex[:6]}"

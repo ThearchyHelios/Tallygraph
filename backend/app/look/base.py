@@ -28,7 +28,7 @@ CONTEXT_TABLE_LIMIT = 16    # 一次查看最多给几张表的详情（含中�
 #: 挑选时限。经 OpenAI 兼容接入的推理模型关不掉思考（look/pick.PICK_MAX_TOKENS），先想再写：原来的 20 秒常常想到一半就
 #: 掐了，交回目录让主模型自己再看一遍反而更慢
 PICK_TIMEOUT_S = 45
-#: 大库的检索预筛（next-round 03 A2）：候选超过这么多张时，挑选模型只看检索（schema_view.search_tables）的前这么多个命中、
+#: 大库的检索预筛：候选超过这么多张时，挑选模型只看检索（schema_view.search_tables）的前这么多个命中、
 #: 工作流已用到的表、命中表的一跳关联表（最多 NEIGHBOR_LIMIT 张），挑选提示词从几万字降到几千字；不超过时照旧给整份目录
 PREFILTER_LIMIT = 120
 NEIGHBOR_LIMIT = 40

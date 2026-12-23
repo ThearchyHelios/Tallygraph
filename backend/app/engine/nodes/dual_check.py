@@ -87,7 +87,7 @@ from app.engine.tolerance import agree as _agree, delta_pct as _delta_pct
 
 #: 节点产出的状态：跳过、全部一致、核成了一部分（其余无法复算）、一个都没核成、人已裁决
 SKIPPED, AGREED, PARTIAL, NONE_CHECKED, RESOLVED = "skipped", "agreed", "partial", "unchecked", "resolved"
-#: 审核人驳回了裁决、接了驳回出口沿它往下走（docs/design/orchestration-round/00-总方案.md §3）：这一步的结论
+#: 审核人驳回了裁决、接了驳回出口沿它往下走：这一步的结论
 REJECTED = "rejected"
 #: 单个指标的结果：一致、不一致、无法复算
 SAME, DIFFERENT, UNCHECKED = "agreed", "disagreed", "unchecked"

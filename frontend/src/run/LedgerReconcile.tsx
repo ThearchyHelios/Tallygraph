@@ -16,7 +16,7 @@ import type {
 import { BindingList, DiffList, caliberOf } from './LedgerStep'
 
 /**
- * 口径对账（docs/design/next-round/02-口径账本.md 做法 6 的界面）：「差在哪」比对时就有，「差多少」点开才跑一次确定性
+ * 口径对账：「差在哪」比对时就有，「差多少」点开才跑一次确定性
  * 派生的只读图（来源 reconcile，服务端专用），差值在对账卡里算（叙述层无算术，界面也不算）。
  *
  * 流程：核对参数 → 发起 → 三个数各自点得开。

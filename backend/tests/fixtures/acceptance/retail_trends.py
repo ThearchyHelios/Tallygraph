@@ -1,4 +1,4 @@
-"""分析题用的虚构零售库（docs/design/analysis-round/00-总方案.md §3.8、D14）。店名、金额都是编的，和任何真实业务无关。
+"""分析题用的虚构零售库。店名、金额都是编的，和任何真实业务无关。
 
     python -m tests.fixtures.acceptance.retail_trends <输出 .db 路径> [--today YYYY-MM-DD]
 

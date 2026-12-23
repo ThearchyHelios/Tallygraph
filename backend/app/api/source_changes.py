@@ -1,10 +1,10 @@
-"""数据源的变化记录（docs/design/next-round/03-数据接入与目录维护.md B3）：结构变化、取值变化，查看与处理；以及同一前缀下
+"""数据源的变化记录：结构变化、取值变化，查看与处理；以及同一前缀下
 数据源定时维护要做哪几步（B4）。
 
 挂在 /api/datasources/{id}/… 下，要在 datasources 的通配 /{source_id} 之前登记（main.py）：
 
 - GET  /{id}/changes                 变化列表（缺省开着的和知道了的；status=all 全部）：按「使用次数权重 × 严重程度」排，
-                                     同分新的在前；带各级别的计数（数据源卡片的角标「N 个变化要处理」按它，第 4 波）
+                                     同分新的在前；带各级别的计数（数据源卡片的角标「N 个变化要处理」按它）
 - GET  /{id}/changes/{change_id}     一条变化
 - POST /{id}/changes/{change_id}/resolve  处理：{action, note?, codes?}。动作落到目录已有的写入接口并记目录版本
                                      （data/source_changes.handle）；误报必须写理由（422）；已经处理过的 409
@@ -13,7 +13,7 @@
 - PUT  /{id}/maintenance             改要做哪几步：{steps: [introspect | profile_needed | observe]}。定时本身（cron、时区、开关）
                                      在 /api/schedules 里建（target_kind=source_maintenance），这里只管步骤
 
-第 4 波（W4-d）给界面加的：
+供界面使用的字段：
 
 - GET  /upkeep                       数据源列表一次取齐：各源要处理的变化条数（卡片角标）、指向它的维护定时（频率、开没开、
                                      下一次）
@@ -49,7 +49,7 @@ router = APIRouter(prefix="/api/datasources", tags=["source-changes"])
 LIMIT_MAX = 200
 #: 列表的状态筛选：pending 开着的和知道了的（缺省）、handled 处理过的（解决了的、标为误报的）、all、或者某一个状态
 STATUS_FILTERS = ("pending", "handled", "all", *sc.STATUSES)
-#: 变化的两类：结构变化、取值变化（叫法分开，和已有的「目录有变化」也分开，总方案 X10）
+#: 变化的两类：结构变化、取值变化（叫法分开，和已有的「目录有变化」也分开）
 CATEGORIES = {"struct": tuple(sd.STRUCT_KINDS), "value": tuple(sc.VALUE_KINDS)}
 #: 处理动作建的任务是哪一种
 _JOB_OF = {"redraft": "draft", "reprofile": "profile"}

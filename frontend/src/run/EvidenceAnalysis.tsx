@@ -11,7 +11,7 @@ import { ResultTable } from './AssistantStream'
 import { useEvidenceHost } from './evidenceHost'
 
 /*
- * 证据面板、正文里分析结论的几块（docs/design/analysis-round/00-总方案.md §3.3、§3.6）：
+ * 证据面板、正文里分析结论的几块：
  *
  * - 分析结论的出处链：判定（判定语、判定标准、点名的段、附带说明、算不了的原因、这一处引用的是哪一项、谁做的、Agent 写的假设）
  *   → 方法（方法与版本、参数、实际用的阈值、现查结果）→ 计算（关键数的代入式、具名的数、结果表）→ 输入（每份一步：角色、落到哪个

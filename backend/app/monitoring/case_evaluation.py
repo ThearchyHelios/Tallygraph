@@ -1,4 +1,4 @@
-"""Offline comparison of the two final M08 projections. Never call an investigator or a model here."""
+"""Offline comparison of the two final case projections. Never call an investigator or a model here."""
 from __future__ import annotations
 
 from dataclasses import dataclass

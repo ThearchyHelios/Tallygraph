@@ -1,4 +1,4 @@
-"""An immutable ratio card built from an authorized M07 observation, never from raw rows."""
+"""An immutable ratio card built from an authorized monitoring observation, never from raw rows."""
 from __future__ import annotations
 
 import ast

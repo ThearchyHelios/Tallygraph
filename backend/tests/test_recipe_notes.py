@@ -261,7 +261,7 @@ def test_blocking_relation_failure_skips_relation_note():
 
 
 def two_totals_recipe() -> dict:
-    """日间、夜间各有一组合计行，都另存进 时段客流_表内合计（P2-SPEC 6.1 允许两段时段合表）。"""
+    """日间、夜间各有一组合计行，都另存进 时段客流_表内合计。"""
     data = deepcopy(FLOW)
     segs = data["sheets"][0]["blocks"][0]["segments"]
     segs[1]["stop_parser"] = "hour_range_total"
@@ -380,7 +380,7 @@ def test_sum_eq_with_nulls():
 
 
 def test_sum_eq_without_rows_says_so_and_not_checked():
-    """AU-1：没有数据行时 R 判无法核对（checked=0、unverifiable=0）：说明写「没有数据行」，不写「已核对」「因空值」。"""
+    """没有数据行时 R 判无法核对（checked=0、unverifiable=0）：说明写「没有数据行」，不写「已核对」「因空值」。"""
     r1 = chk("R1", "relation_sum_eq", "unverifiable", "data_quality", checked=0, unverifiable=0, acceptable=True)
     comment = notes_for(checks=flow_checks(R1=r1), acceptances=accept("R1")).tables["日客流"].comment
     assert "全日客流 与 分区甲、分区乙 之和的关系在本期没有数据行，未能核对：不要据此推算，也不要把这几列相加" in comment
@@ -554,7 +554,7 @@ def test_t_mixed_and_missing_templates():
 
 
 def test_list_total_with_blank_cells_does_not_claim_every_column():
-    """合计行里 现金、刷卡 的格子是空的（P2-SPEC 4.4：空格不生成合计格），T 只核对了 金额 并通过：
+    """合计行里 现金、刷卡 的格子是空的，T 只核对了 金额 并通过：
     不能写「各列都核对一致」，要点名哪几列的合计格为空。只看合计格，不依赖 null_counts。"""
     notes = list_notes(derived=[list_item("金额")])
     assert notes.problems == []
@@ -625,7 +625,7 @@ def test_rows_after_stop_goes_to_block_above():
 
 
 def test_rows_after_stop_from_a_skip_list_goes_to_the_block_named_in_the_message():
-    """跳过空行的列表按表下说明收尾、那格文字不像说明时报的 rows_after_stop（WP-8 评审意见 4）也写进那张表的说明：
+    """跳过空行的列表按表下说明收尾、那格文字不像说明时报的 rows_after_stop也写进那张表的说明：
     消息里写着「列表「费用」」，按它找块；只按 blank_rows=stop 找的话，这张表的说明里没有这一句。"""
     data = deepcopy(LIST_RECIPE)
     second = deepcopy(data["sheets"][0]["blocks"][0])
@@ -653,7 +653,7 @@ def test_null_notes_follow_actual_nulls_when_counts_given():
 
 
 def test_four_arg_call_without_null_counts_is_conservative():
-    """规格里 build_notes 是 4 参数调用（P2-SPEC 5.4、7.8 第 3 步）。Extraction 里的占位符计数是整份文件的、
+    """规格里 build_notes 是 4 参数调用。Extraction 里的占位符计数是整份文件的、
     不分列，4 参数调用时只能对「可能有空值」的值列都写空值那一句，宁多勿漏。
 
     这条钉住这层依赖：9.7 第 2 步要的 全日客流 列说明是「单位：人次」，只有调用方把

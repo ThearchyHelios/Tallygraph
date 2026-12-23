@@ -85,7 +85,7 @@ def assignee_problem(value: Any) -> str | None:
 def human_issues(node: GraphNode) -> list[tuple[str, str, str]]:
     """人工节点新配置的问题：[(编号, 说明, 字段)]。schema.validate_graph 按错误报。
 
-    form 合不合目录用应用包的 validate_form_schema（表单只有一种说法，P5）；只有写了 form 的节点才去问它。"""
+    form 合不合目录用应用包的 validate_form_schema（表单只有一种说法）；只有写了 form 的节点才去问它。"""
     cfg = node.config
     out: list[tuple[str, str, str]] = []
     mode = cfg.get("mode") or "approve"

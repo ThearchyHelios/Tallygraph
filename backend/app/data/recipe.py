@@ -1,7 +1,7 @@
-"""配方语言的静态校验、规范形式与哈希、JSON Patch（期 2，WP-1）。
+"""配方语言的静态校验、规范形式与哈希、JSON Patch。
 
 配方保存时（起草、回答问题、PUT、AI 草稿）都过这里：schema 由契约里的 pydantic 模型保证（recipe_types，
-extra="forbid"、取值能枚举的一律 Literal），这里补上 pydantic 表达不了的语义规则（P2-SPEC 2.2 的 13 条）。
+extra="forbid"、取值能枚举的一律 Literal），这里补上 pydantic 表达不了的语义规则。
 problems 为空才能试运行；validate_recipe 不抛异常，问题按「位置说明：原因」的整句给人看，path 是 JSON
 Pointer（向导表单据此把问题挂到对应字段旁边）。
 
@@ -10,7 +10,7 @@ tables[].units 的键、TotalRow.label_column 都必须与 derive_tables 推出�
 match_key。文件里写法的变化（全角、空白）由执行器按 match_key 认，与配方内部的引用无关；配方内部若也宽容，
 「Sales」和「sales」这种差一点的写法会被静默认成同一张表，下游 SQL 却按另一个名字查。
 
-**哈希的前向兼容**（期 3 要给配方加修复类字段）。canonical 形式去掉等于默认值的字段（pydantic 的
+**哈希的前向兼容**。canonical 形式去掉等于默认值的字段（pydantic 的
 exclude_defaults 对 default_factory 同样生效；axis.checks 在契约里按集合规范化，顺序不同的默认值也会被去掉），
 于是以后新增一个带默认值的字段，已存配方的哈希和构建 id 都不变。配套的规矩：
 - **不改已有字段的默认值**（改了的话，省略写法的旧配方含义就变了，哈希却不变）；
@@ -376,7 +376,7 @@ def parse_recipe(data: dict[str, Any]) -> Recipe:
 
 
 # ==========================================================================
-# 语义校验（P2-SPEC 2.2）
+# 语义校验
 # ==========================================================================
 
 
@@ -434,7 +434,7 @@ class _Checker:
         self.facts = facts
         self.origin = origin
         #: 现行配方（上传新一期、修改配方时），3.3 的「沿用已确认的常量」和「认领只查改动过的部分」用。
-        #: 首次导入、从简单导入切换时为 None，照期 2 全查
+        #: 首次导入、从简单导入切换时为 None，对整份配方校验
         self.base = base
         self.data = recipe.model_dump(mode="json")
         self.problems: list[RecipeProblem] = []
@@ -540,7 +540,7 @@ class _Checker:
     # ---- 7. 格式版本、导入模式 ----
 
     def check_mode(self) -> None:
-        # 期 3：按期累积按资格判（契约 accumulate_blockers，起草器、累积计划共用同一份）；mode_unsupported 不再产生
+        # 按期累积按资格判（契约 accumulate_blockers，起草器、累积计划共用同一份）；mode_unsupported 不再产生
         if self.r.mode != "accumulate":
             return
         for p in accumulate_blockers(self.r):
@@ -614,7 +614,7 @@ class _Checker:
             base = ("sheets", si, "blocks", bi)
             cols = [(c.name, base + ("columns", n, "name")) for n, c in enumerate(block.columns)]
             if block.period is not None and block.period.synthesize:
-                # 期 5：加上的统计期起止两列也是这张表的列，和表头推出的列名不能撞
+                # 加上的统计期起止两列也是这张表的列，和表头推出的列名不能撞
                 pp = base + ("period", "synthesize")
                 cols += [(LIST_PERIOD_START, pp), (LIST_PERIOD_END, pp)]
             out.append(_Writer(block.table, base + ("table",), "data", cols, origin=_pointer(base)))
@@ -696,7 +696,7 @@ class _Checker:
                 continue
             for bi, block in enumerate(sheet.blocks):
                 if isinstance(block, ListBlock) and block.period is not None:
-                    # 期 5：每行属于哪一期要拿统计期来核对（按日期列）或填进去（加起止两列）
+                    # 每行属于哪一期要拿统计期来核对（按日期列）或填进去（加起止两列）
                     self.add(("sheets", si, "blocks", bi, "period"), "covers_without_context",
                              "要按统计期核对或填写每一行的统计期，但这个工作表没有配置统计期")
                 if not isinstance(block, CrosstabBlock):
@@ -897,7 +897,7 @@ class _Checker:
     def check_placeholders(self) -> None:
         """占位符不能像数；也不能含数字（origin 不是 replay 时）。「18-19」「约3000」不像一个数，却是数据本身：
         当成占位符，整格的内容就静默存成空值，干跑照样通过。表示无数据的符号（「·」「—」「/」「无」）不含数字；
-        已提交的配方里沿用下来的（同一块、canon 相同）放行，重放也不报，免得期 3 之前存下的配方在下一期被拒。"""
+        已提交的配方里沿用下来的（同一块、canon 相同）放行，重放也不报，免得未使用忽略规则的旧配方在下一期被拒。"""
         literal = self.origin != "replay"
         carried = self.base_placeholders() if literal else {}
         for si, sheet in enumerate(self.r.sheets):
@@ -1081,7 +1081,7 @@ class _Checker:
                 seen.setdefault(key, c.header)
 
     def check_subtotals(self, base: tuple[Any, ...], block: ListBlock, names: list[str]) -> None:
-        """期 5：小计行的标签列、分组列要是这个列表的列；按组小计要给分组列；小计和合计的开头词不能互为前缀
+        """小计行的标签列、分组列要是这个列表的列；按组小计要给分组列；小计和合计的开头词不能互为前缀
         （「合计」「合计小计」：一行就分不清是小计还是合计）；配了小计又声明没有小计（no_subtotals）是矛盾的。"""
         sub = block.rows.subtotals
         if sub is None:
@@ -1110,7 +1110,7 @@ class _Checker:
                          f"小计行的开头词「{sub.pick}」和合计行的「{total.pick}」一个是另一个的开头，分不清是小计还是合计")
 
     def check_list_period(self, base: tuple[Any, ...], block: ListBlock, names: list[str]) -> None:
-        """期 5：每行属于哪一期，按日期列核对和加起止两列只能二选一；按日期列时那一列要是这个列表的日期列。"""
+        """每行属于哪一期，按日期列核对和加起止两列只能二选一；按日期列时那一列要是这个列表的日期列。"""
         period = block.period
         if period is None:
             return
@@ -1127,15 +1127,15 @@ class _Checker:
                 self.add(pp + ("column",), "list_period_invalid",
                          f"核对统计期的列「{period.column}」的类型要是日期")
 
-    # ---- 期 3：忽略规则、表头上方的标题（P3-SPEC 9.2） ----
+    # ---- 忽略规则、表头上方的标题 ----
 
     def check_ignores(self) -> None:
         """忽略规则的三条：ignore_conflict（同一行、同一列既导入又忽略；交叉表忽略的表头是日期）、ignore_duplicate
         （同一列表里写了两遍），以及 period_literal 的扩展范围。
 
-        period_literal 只在 origin 不是 replay 时报：期 2 已有的配方按重放校验时不受影响；人改配方、用修复按钮或
+        period_literal 只在 origin 不是 replay 时报：旧配方按重放校验时不受影响；人改配方、用修复按钮或
         框选时才拦。锚点文字含数字（「注：9月补录」「2026年8月 销售月报」）时，这条规则写进配方以后下一期必然
-        对不上，也违背「配方里不写统计期的值」的原则（评审一-M11、二-m11）。"""
+        对不上，也违背「配方里不写统计期的值」的原则。"""
         literal = self.origin != "replay"
         for si, sheet in enumerate(self.r.sheets):
             sp = ("sheets", si)
@@ -1253,8 +1253,8 @@ class _Checker:
         assert self.facts is not None
         facts = {f.id: f for f in self.facts.facts}
         scope = self.changed_scope()
-        # scope 为 None：首次导入、从简单导入切换，照期 2 全查。否则只查改动过的关系、成员落在改动过的
-        # measures 段上的关系，以及落在改动过的 measures 段上的事实（3.3 第 11 条，评审一-M3）
+        # scope 为 None：首次导入、从简单导入切换，对整份配方校验。否则只查改动过的关系、成员落在改动过的
+        # measures 段上的关系，以及落在改动过的 measures 段上的事实
         rels = set(range(len(self.r.relations))) if scope is None else self.relations_in(scope)
         claimers: dict[str, list[int]] = {}
         for i, rel in enumerate(self.r.relations):
@@ -1367,7 +1367,7 @@ class _Checker:
     def dimension_segs(self, seg_ids: list[str], near: MeasuresSegment | None) -> list[DimensionSegment]:
         """not_equal_sum 的 a 指向的 dimension 分段：按 id 找；有改过名找不到的，取与 b 那个 measures 段同块的全部 dimension 段。
 
-        起草时 a 就是交叉表里的全部 dimension 段（P2-SPEC 6.1 第 10 条），段 id 取自常量的 pick（8b）；用户在向导
+        起草时 a 就是交叉表里的全部 dimension 段，段 id 取自常量的 pick（8b）；用户在向导
         里改了分段名、或 AI 起草时另起了名字，id 就对不上。Fact 只记 a 的分段 id、不记标签，没法像 measures 段那样
         按标签认，所以按「同块的全部 dimension 段」认，并且个数必须与 a 相同、没改名的那几段也必须在其中：
         多了少了说明内容变了，照样报对不上。
@@ -1464,7 +1464,7 @@ def validate_recipe(
     """静态校验，不抛异常。schema 不过时返回 (None, problems)；语义问题返回 (recipe, problems)。
 
     facts 给了（首次导入、改配方）才查认领；重放（origin="replay"）不传。origin="ai" 时 note 必须为空。
-    base（期 3）是现行配方（数据源当前的 current_recipe_id 对应的那份，canonical 或完整形式都行），上传新一期、
+    base是现行配方（数据源当前的 current_recipe_id 对应的那份，canonical 或完整形式都行），上传新一期、
     修改配方时传：常量沿用现行配方里逐字相同的 pick 时放行（3.3 (b)），认领只查改动过的部分（3.3 第 11 条）。
     base 本身不合 schema 时按没给处理（它是已提交过的配方，正常不会出现）。problems 为空才可试运行。
     """

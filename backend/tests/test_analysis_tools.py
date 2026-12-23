@@ -1,4 +1,4 @@
-"""agent 分析工具（docs/design/analysis-round/00-总方案.md §3.2）：参数、方法说明、查询容器、台账、编号、下钻、次数上限、
+"""agent 分析工具：参数、方法说明、查询容器、台账、编号、下钻、次数上限、
 遮罩列、续跑。
 
 算子（app.analysis.run）换成按请求交回假结论的替身（tests/fixtures/analysis_ops.FakeOps），断言入口交给算子的东西、算子

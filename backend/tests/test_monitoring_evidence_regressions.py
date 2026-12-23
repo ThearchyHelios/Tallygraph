@@ -206,9 +206,9 @@ async def test_event_time_attribution_offset_mixed_reverse_and_equivalent_instan
             status="confirmed",
             timezone="Asia/Shanghai",
         )
-        await _register_teep_metric_and_entity(session, ds=ds, metric_key="m60_offset", entity_key="m60_line", event_binding=eb)
+        await _register_teep_metric_and_entity(session, ds=ds, metric_key="evidence_offset", entity_key="evidence_line", event_binding=eb)
         _, sealed, manual = await _schedule_and_run_two_days(
-            session, metric_key="m60_offset", scope={"factory_code": "F01", "line_code": "L01"}
+            session, metric_key="evidence_offset", scope={"factory_code": "F01", "line_code": "L01"}
         )
         expected = [("TYPE_IN", "IN", "2026-11-30", "v1")]
         assert _ev_sig(sealed) == expected
@@ -248,9 +248,9 @@ async def test_event_time_attribution_offset_mixed_reverse_and_equivalent_instan
                 status="confirmed",
                 timezone="Asia/Shanghai",
             )
-            await _register_teep_metric_and_entity(session, ds=ds, metric_key="m60_mixed", entity_key="m60_line", event_binding=eb)
+            await _register_teep_metric_and_entity(session, ds=ds, metric_key="evidence_mixed", entity_key="evidence_line", event_binding=eb)
             _, sealed, manual = await _schedule_and_run_two_days(
-                session, metric_key="m60_mixed", scope={"factory_code": "F01", "line_code": "L01"}
+                session, metric_key="evidence_mixed", scope={"factory_code": "F01", "line_code": "L01"}
             )
             expected = [("TYPE_IN", "IN", "2026-11-30", "v1")]
             assert _ev_sig(sealed) == expected
@@ -290,11 +290,11 @@ async def test_event_time_attribution_offset_mixed_reverse_and_equivalent_instan
                 status="confirmed",
                 timezone="Asia/Shanghai",
             )
-            await _register_teep_metric_and_entity(session, ds=ds, metric_key="m60_eq", entity_key="m60_line", event_binding=eb)
+            await _register_teep_metric_and_entity(session, ds=ds, metric_key="evidence_eq", entity_key="evidence_line", event_binding=eb)
             rep = await execute_metric_diagnosis(
                 session,
                 DiagnosisRequest(
-                    metric_key="m60_eq",
+                    metric_key="evidence_eq",
                     base_period="2026-11-23",
                     target_period="2026-11-30",
                     scope={"factory_code": "F01", "line_code": "L01"},
@@ -351,11 +351,11 @@ async def test_event_time_attribution_half_open_cutoff_history_and_unparseable(t
             status="confirmed",
             timezone="Asia/Shanghai",
         )
-        await _register_teep_metric_and_entity(session, ds=ds, metric_key="m60_cutoff", entity_key="m60_line", event_binding=eb)
+        await _register_teep_metric_and_entity(session, ds=ds, metric_key="evidence_cutoff", entity_key="evidence_line", event_binding=eb)
         rep = await execute_metric_diagnosis(
             session,
             DiagnosisRequest(
-                metric_key="m60_cutoff",
+                metric_key="evidence_cutoff",
                 base_period="2026-11-23",
                 target_period="2026-11-30",
                 scope={"factory_code": "F01", "line_code": "L01"},
@@ -410,10 +410,10 @@ async def test_frozen_event_policy_frozen_filter_add_delete_streams_and_cross_so
             status="confirmed",
             timezone="Asia/Shanghai",
         )
-        await _register_teep_metric_and_entity(session, ds=ds, metric_key="m60_filter", entity_key="m60_line", event_binding=eb_v1)
+        await _register_teep_metric_and_entity(session, ds=ds, metric_key="evidence_filter", entity_key="evidence_line", event_binding=eb_v1)
 
         async def _switch_to_after(s: AsyncSession) -> None:
-            ent = await get_entity_by_key(s, "m60_line")
+            ent = await get_entity_by_key(s, "evidence_line")
             assert ent is not None
             await update_entity(
                 s,
@@ -425,7 +425,7 @@ async def test_frozen_event_policy_frozen_filter_add_delete_streams_and_cross_so
 
         diag_run_id, sealed, manual = await _schedule_and_run_two_days(
             session,
-            metric_key="m60_filter",
+            metric_key="evidence_filter",
             scope={"factory_code": "F01", "line_code": "L01"},
             mutate_between_ticks=_switch_to_after,
         )
@@ -476,14 +476,14 @@ async def test_frozen_event_policy_frozen_filter_add_delete_streams_and_cross_so
             timezone="Asia/Shanghai",
         )
         eb2 = dict(eb1, event_type_column="reason_code", rule_version="secondary")
-        await _register_teep_metric_and_entity(session, ds=ds, metric_key="m60_streams", entity_key="m60_line", event_binding=eb1)
-        ent0 = await get_entity_by_key(session, "m60_line")
+        await _register_teep_metric_and_entity(session, ds=ds, metric_key="evidence_streams", entity_key="evidence_line", event_binding=eb1)
+        ent0 = await get_entity_by_key(session, "evidence_line")
         assert ent0 is not None
         await update_entity(session, ent0.id, {"event_bindings": [eb1, eb2]}, actor="builder")
         await session.commit()
 
         async def _add_aux_table(s: AsyncSession) -> None:
-            ent = await get_entity_by_key(s, "m60_line")
+            ent = await get_entity_by_key(s, "evidence_line")
             assert ent is not None
             await update_entity(
                 s,
@@ -495,7 +495,7 @@ async def test_frozen_event_policy_frozen_filter_add_delete_streams_and_cross_so
 
         diag_run_id, sealed, manual = await _schedule_and_run_two_days(
             session,
-            metric_key="m60_streams",
+            metric_key="evidence_streams",
             scope={"factory_code": "F01", "line_code": "L01"},
             mutate_between_ticks=_add_aux_table,
         )
@@ -532,14 +532,14 @@ async def test_frozen_event_policy_frozen_filter_add_delete_streams_and_cross_so
             event_type_column="event_type",
             status="confirmed",
         )
-        await _register_teep_metric_and_entity(session, ds=ds, metric_key="m60_zero_eb", entity_key="m60_line", event_binding=dummy_eb)
-        ent_clear = await get_entity_by_key(session, "m60_line")
+        await _register_teep_metric_and_entity(session, ds=ds, metric_key="evidence_zero_eb", entity_key="evidence_line", event_binding=dummy_eb)
+        ent_clear = await get_entity_by_key(session, "evidence_line")
         assert ent_clear is not None
         await update_entity(session, ent_clear.id, {"event_bindings": []}, actor="builder")
         await session.commit()
 
         async def _add_first_binding(s: AsyncSession) -> None:
-            ent = await get_entity_by_key(s, "m60_line")
+            ent = await get_entity_by_key(s, "evidence_line")
             assert ent is not None
             await update_entity(
                 s,
@@ -570,7 +570,7 @@ async def test_frozen_event_policy_frozen_filter_add_delete_streams_and_cross_so
 
         _, sealed, manual = await _schedule_and_run_two_days(
             session,
-            metric_key="m60_zero_eb",
+            metric_key="evidence_zero_eb",
             scope={"factory_code": "F01", "line_code": "L01"},
             mutate_between_ticks=_add_first_binding,
         )
@@ -609,9 +609,9 @@ async def test_frozen_event_policy_data_backfill_diff_rollback_legacy_snapshot_a
             status="confirmed",
             timezone="Asia/Shanghai",
         )
-        await _register_teep_metric_and_entity(session, ds=ds, metric_key="m60_audit", entity_key="m60_line", event_binding=eb)
+        await _register_teep_metric_and_entity(session, ds=ds, metric_key="evidence_audit", entity_key="evidence_line", event_binding=eb)
         diag_run_id, sealed, _ = await _schedule_and_run_two_days(
-            session, metric_key="m60_audit", scope={"factory_code": "F01", "line_code": "L01"}
+            session, metric_key="evidence_audit", scope={"factory_code": "F01", "line_code": "L01"}
         )
         assert _ev_sig(sealed) == [("TYPE_STOP", "EV1", "2026-11-30", "v1")]
 
@@ -642,16 +642,16 @@ async def test_frozen_event_policy_data_backfill_diff_rollback_legacy_snapshot_a
             )
             assert "EV1" in qa["answer_markdown"]
             assert "EV2" not in qa["answer_markdown"]
-            weekly = await build_weekly_report(reader, days=14, metric_key="m60_audit")
+            weekly = await build_weekly_report(reader, days=14, metric_key="evidence_audit")
             assert weekly["core_anomalies"]
             assert any("TYPE_STOP" in s for s in weekly["core_anomalies"][0]["event_clues_summary"])
 
         # Rollback preserves complete v1 frozen filter even after live entity moves to v2
         async with SessionLocal() as s2:
-            w_row = (await s2.execute(select(MetricWatch).where(MetricWatch.metric_key == "m60_audit"))).scalars().one()
+            w_row = (await s2.execute(select(MetricWatch).where(MetricWatch.metric_key == "evidence_audit"))).scalars().one()
             w_audit_id = w_row.id
             w_audit_rev = int(w_row.revision)
-            ent = await get_entity_by_key(s2, "m60_line")
+            ent = await get_entity_by_key(s2, "evidence_line")
             assert ent is not None
             await update_entity(
                 s2,
@@ -681,8 +681,8 @@ async def test_frozen_event_policy_data_backfill_diff_rollback_legacy_snapshot_a
             rc_legacy = dict(v1_row.rule_config or {})
             rc_legacy.pop("_frozen_event_policy_meta", None)
             rc_legacy["_frozen_event_policy"] = {
-                "m60_line::equip_events": {
-                    "entity_key": "m60_line",
+                "evidence_line::equip_events": {
+                    "entity_key": "evidence_line",
                     "table_name": "equip_events",
                     "event_window_lag_periods": 0,
                     "rule_version": "v1",
@@ -725,10 +725,10 @@ async def test_frozen_event_policy_data_backfill_diff_rollback_legacy_snapshot_a
                 timezone="Asia/Shanghai",
             )
             await _register_teep_metric_and_entity(
-                s_perm, ds=ds_fact, metric_key="m60_perm", entity_key="m60_line", event_binding=eb_cross
+                s_perm, ds=ds_fact, metric_key="evidence_perm", entity_key="evidence_line", event_binding=eb_cross
             )
             run_perm_id, sealed_perm, _ = await _schedule_and_run_two_days(
-                s_perm, metric_key="m60_perm", scope={"factory_code": "F01", "line_code": "L01"}
+                s_perm, metric_key="evidence_perm", scope={"factory_code": "F01", "line_code": "L01"}
             )
             assert _ev_sig(sealed_perm) == [("TYPE_SECRET", "SECRET1", "2026-11-30", "v1")]
 
@@ -759,7 +759,7 @@ async def test_frozen_event_policy_data_backfill_diff_rollback_legacy_snapshot_a
 
 
 # ===========================================================================
-# P1: Unified Subject Identity (factor/AH == factor/AI, Expansion Dedup & Ambiguity)
+# Unified Subject Identity (factor/AH == factor/AI, Expansion Dedup & Ambiguity)
 # ===========================================================================
 
 
@@ -1068,8 +1068,8 @@ async def test_evidence_runtime_snapshot_compatibility_and_min_disclosure(tmp_pa
             status="confirmed",
             timezone="Asia/Shanghai",
         )
-        await _register_teep_metric_and_entity(session, ds=ds, metric_key="m60_snap", entity_key="m60_line", event_binding=eb)
-        await _schedule_and_run_two_days(session, metric_key="m60_snap", scope={"factory_code": "F01", "line_code": "L01"})
+        await _register_teep_metric_and_entity(session, ds=ds, metric_key="evidence_snap", entity_key="evidence_line", event_binding=eb)
+        await _schedule_and_run_two_days(session, metric_key="evidence_snap", scope={"factory_code": "F01", "line_code": "L01"})
 
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=fastapi_app), base_url="http://testserver") as client:
             res = await client.get("/api/monitoring/runtime-snapshot", params={"days": 7})
@@ -1077,7 +1077,7 @@ async def test_evidence_runtime_snapshot_compatibility_and_min_disclosure(tmp_pa
             assert res.headers.get("cache-control") == "no-store"
             body = res.json()
             assert body["format"] == "agentlab.monitoring.v1"
-            for secret in ("PRIVATE_EV_99", "PRIVATE_FAULT_CODE", "src_secret_snap", "secret summary", "m60_snap"):
+            for secret in ("PRIVATE_EV_99", "PRIVATE_FAULT_CODE", "src_secret_snap", "secret summary", "evidence_snap"):
                 assert secret not in res.text
 
             # Non-admin still rejected with 403
@@ -1122,11 +1122,11 @@ async def test_event_time_attribution_date_only_stored_tz_cross_year_and_strict_
             status="confirmed",
             timezone="Asia/Shanghai",
         )
-        await _register_teep_metric_and_entity(session, ds=ds, metric_key="m60_tsc", entity_key="m60_line", event_binding=eb_utc)
+        await _register_teep_metric_and_entity(session, ds=ds, metric_key="evidence_tsc", entity_key="evidence_line", event_binding=eb_utc)
         rep = await execute_metric_diagnosis(
             session,
             DiagnosisRequest(
-                metric_key="m60_tsc",
+                metric_key="evidence_tsc",
                 base_period="2026-11-23",
                 target_period="2026-11-30",
                 scope={"factory_code": "F01", "line_code": "L01"},
@@ -1140,7 +1140,7 @@ async def test_event_time_attribution_date_only_stored_tz_cross_year_and_strict_
         ]
 
         # Switch to strict contract `require_offset_or_stored_tz` WITHOUT `stored_timezone` -> naive rows blocked & disclosed!
-        ent = await get_entity_by_key(session, "m60_line")
+        ent = await get_entity_by_key(session, "evidence_line")
         assert ent is not None
         await update_entity(
             session,
@@ -1156,7 +1156,7 @@ async def test_event_time_attribution_date_only_stored_tz_cross_year_and_strict_
         rep_strict = await execute_metric_diagnosis(
             session,
             DiagnosisRequest(
-                metric_key="m60_tsc",
+                metric_key="evidence_tsc",
                 base_period="2026-11-23",
                 target_period="2026-11-30",
                 scope={"factory_code": "F01", "line_code": "L01"},
@@ -1220,22 +1220,22 @@ async def test_frozen_event_policy_deleted_binding_cross_source_same_table_and_c
             timezone="Asia/Shanghai",
         )
         eb_b = dict(eb_a, source_id=ds_b.id, source_name=ds_b.name, rule_version="v1_b")
-        await _register_teep_metric_and_entity(session, ds=ds_a, metric_key="m60_xsrc", entity_key="m60_line", event_binding=eb_a)
-        ent0 = await get_entity_by_key(session, "m60_line")
+        await _register_teep_metric_and_entity(session, ds=ds_a, metric_key="evidence_xsrc", entity_key="evidence_line", event_binding=eb_a)
+        ent0 = await get_entity_by_key(session, "evidence_line")
         assert ent0 is not None
         await update_entity(session, ent0.id, {"event_bindings": [eb_a, eb_b]}, actor="builder")
         await session.commit()
 
         # Delete ALL live event bindings between tick 1 and tick 2!
         async def _delete_all_live_bindings(s: AsyncSession) -> None:
-            ent = await get_entity_by_key(s, "m60_line")
+            ent = await get_entity_by_key(s, "evidence_line")
             assert ent is not None
             await update_entity(s, ent.id, {"event_bindings": []}, actor="builder")
             await s.commit()
 
         diag_run_id, sealed, manual = await _schedule_and_run_two_days(
             session,
-            metric_key="m60_xsrc",
+            metric_key="evidence_xsrc",
             scope={"factory_code": "F01", "line_code": "L01"},
             mutate_between_ticks=_delete_all_live_bindings,
         )

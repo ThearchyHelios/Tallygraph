@@ -1,4 +1,4 @@
-"""快速直查问数引擎（M3）、毫秒级确定性语义预命中（M2）与独立语义指标库 + metric_query 工具（M1）端到端测试。"""
+"""快速直查问数引擎、毫秒级确定性语义预命中与独立语义指标库 + metric_query 工具端到端测试。"""
 from __future__ import annotations
 
 import json

@@ -1,4 +1,4 @@
-"""核查 agent 交理由的写法和收尾超时记的上限（期 5 真实模型验收 M1）。
+"""核查 agent 交理由的写法和收尾超时记的上限。
 
 - 交结果的提示（VERIFY_FINAL_PROMPT，双盲复算、反方审稿、审批质询共用）和写作者一致：依据写在句末，不放进括号或句子
   中间。以前写的是「提到某次查询时写 [[see:Q1]]」，模型就写成「结果一致（[[see:Q3]]，原报告…）」，反方审稿的系统提示
@@ -91,7 +91,7 @@ async def test_see_written_in_brackets_renders_clean_in_the_rationale(monkeypatc
 
 
 async def test_see_brackets_written_together_do_not_glue_two_numbers(monkeypatch, shop):
-    """两个只装着依据的括号连着写、数字包着粗体（复核第 2 轮）：去掉括号之后两个数不能挨成一个（「2303 笔」），句末前
+    """两个只装着依据的括号连着写、数字包着粗体：去掉括号之后两个数不能挨成一个（「2303 笔」），句末前
     悬着的逗号也去掉。"""
     name, _ = shop
     said = ("未作废订单合计 **[[v:Q1.r0.total]]**（[[see:Q1]]）（[[see:Q2]]）[[v:Q2.r0.n]] 笔都已核对，口径一致，"
@@ -109,7 +109,7 @@ async def test_see_brackets_written_together_do_not_glue_two_numbers(monkeypatch
 
 
 async def test_a_bare_see_between_two_numbers_and_other_brackets_render_clean(monkeypatch, shop):
-    """依据直接夹在两个数之间（两边什么都没有）、写进方括号（复核第 3 轮）：两个数不能挨成一个（「2303 笔」），括号不能
+    """依据直接夹在两个数之间（两边什么都没有）、写进方括号：两个数不能挨成一个（「2303 笔」），括号不能
     剩下「［］」；两条依据照样挂在句子上。"""
     name, _ = shop
     said = "未作废订单合计 [[v:Q1.r0.total]][[see:Q1]][[v:Q2.r0.n]] 笔都已核对［[[see:Q2]]］。"

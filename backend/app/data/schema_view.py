@@ -8,12 +8,12 @@
 这一列的各项（含码值、带具体取值的说明）都不给。和表助手（data/catalog_assistant.py）是同一条规矩。代价是运行时
 agent 看到的目录少了遮罩列那部分（docs/zh-CN/data-catalog.md 写明）。
 
-**剖析事实**（next-round 遗留 e）：剖析记下的行数估算和依据、各日期列的范围（catalog_profile_jobs.last_facts）在表详情里
+**剖析事实**：剖析记下的行数估算和依据、各日期列的范围（catalog_profile_jobs.last_facts）在表详情里
 成一节（profile_lines），后面跟一句固定提示「只供写查询参考……不能作为回答里的数」——剖析数字是会过期的观测，叙述层无算术靠
 这句和裁判守住。遮罩按渲染这一刻的设置重滤（剖析之后才加遮罩的列，范围不出现）；上传表格只在剖析时的快照和这次读的快照
 一致时给，不一致写「剖析早于当前版本，不给」。look、运行时 db_schema、/schema、表助手四处都是这一段文字。
 
-**大库的检索预筛**（search_tables，next-round 03 A2）：几千张表的库，挑表时不能把整份表目录交给挑选模型。按需求做一次 BM25：
+**大库的检索预筛**（search_tables）：几千张表的库，挑表时不能把整份表目录交给挑选模型。按需求做一次 BM25：
 文档是表名、注释、目录里的中文名 / 粒度 / 说明、列名、列的中文名（遮罩列只用列名）；探查范围外的对象只按名字和注释参与，
 权重低一档。切词用 memory/embeddings._tokens（英文按词、中文按字补二元组）加 catalog.name_words（下划线、驼峰拆词）。
 
@@ -49,7 +49,7 @@ PATH_LINES_LIMIT = 12
 OVERVIEW_LINE_PROMPT = "- {name}（{kind}，{access}）：{description}｜{state}"
 OVERVIEW_TABLES_PROMPT = "共 {total} 张表"
 OVERVIEW_PARTIAL_PROMPT = "共 {total} 张表，只探查了 {explored} 张"
-#: 有对象索引的源（next-round 03 A1）：范围外的表有名字，点名查看时按需加入
+#: 有对象索引的源：范围外的表有名字，点名查看时按需加入
 OVERVIEW_SCOPED_PROMPT = "共 {total} 张表，探查范围内 {explored} 张（范围外的点名查看时按需加入）"
 OVERVIEW_CATALOG_ALL_PROMPT = "都有数据目录"
 OVERVIEW_CATALOG_SOME_PROMPT = "{n} 张有数据目录"
@@ -72,7 +72,7 @@ PROFILE_HINT_PROMPT = "只供写查询参考（定时间范围、估表大小）
 #: 日期范围最早和最晚是同一天：这张表很可能只存最新一天（每天整表重灌），拿它算上周、上月只会查出 0
 PROFILE_ONE_DAY_PROMPT = "剖析时这张表的 {column} 只有一天（{day}）的数据，可能每天整表重灌：算历史周期请换有历史的表"
 PROFILE_STALE_PROMPT = "数据剖析：剖析早于当前版本，不给"
-#: 取值观察的结论（next-round 03 B2）：最新业务日期；行数比剖析的新时用观察的
+#: 取值观察的结论：最新业务日期；行数比剖析的新时用观察的
 PROFILE_LATEST_PROMPT = "最新业务日期 {column} 到 {value}（取值观察，{day}）"
 OBSERVE_HEAD_PROMPT = "取值观察（{day}）：{facts}"
 

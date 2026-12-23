@@ -1,5 +1,5 @@
-"""按位置取自遮罩列的一格（vars.res.rows[1][2]、nodes.fetch.rows[0][0]）在推演之外的两处：期 4 I2a 把它接进了
-recompute 的还原（_positional），用 recompute 的地方都跟着变，这里把变化钉住。
+"""按位置取自遮罩列的一格（vars.res.rows[1][2]、nodes.fetch.rows[0][0]）在推演之外也需要还原来源。
+验证 recompute._positional 对以下两个调用方的影响。
 
 - 双盲复算的预检（dual_check._plan_metric 什么都不改先重算一遍）：以前这种指标照常盲算，遮着的那一格还会作为字面量
   写进给盲算模型的计算式；现在预检判它用到了遮罩列，按无法复算记，原因不说「推演」（这里不是推演）。数据整形只是原样

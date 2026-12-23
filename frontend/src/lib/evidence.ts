@@ -7,17 +7,17 @@
  * 「未裁判」借 --st-cancelled（暗字色），「猜测」借 --st-idle（最淡的字色）——
  * 绝不用确定性的绿，模型的判断不能长得像系统核对过的事实。
  *
- * 一期（数字层）只会出现两种：确定性（引用解析成功）和无证据（裸数字、引用不存在）。
- * 三期多了表名字段名、逐字引文：有出处的实体、引文和数字同一套「有出处」线型（状态就是
+ * 数字层只会出现两种：确定性（引用解析成功）和无证据（裸数字、引用不存在）。
+ * 还支持表名字段名、逐字引文：有出处的实体、引文和数字同一套「有出处」线型（状态就是
  * 确定性，另有 EVIDENCE_KIND_STYLE 给它们各自的字形和说法）；可疑实体（可能是编造的
  * 名字）和核对不了的名字是无证据的两个变体，线型同无证据、字形和文字各不相同；旧运行
  * 按数值猜的候选用最淡的点状线。
  *
- * 四期接上了概率性的几种：结论句的判定是模型给的，只在句末挂一枚小徽标（◆ 有依据、◇ 部分有依据、
+ * 还支持概率性的几种：结论句的判定是模型给的，只在句末挂一枚小徽标（◆ 有依据、◇ 部分有依据、
  * ! 证据相矛盾且整句浅底、○ 证据不足、? 未裁判），整句的字不画线。判定有两个来源：封存的文档里节点当场判的，
  * 和探索运行里点开再判、封存之后追加的（后者盖过前者，另写「封存后追加」）。
  *
- * 裁判拆档（JR）：原来的「证据不支持」拆成证据相矛盾（证据和原句冲突）和证据不足（证据里没有相关信息，
+ * 裁判拆档：原来的「证据不支持」拆成证据相矛盾（证据和原句冲突）和证据不足（证据里没有相关信息，
  * 裁判写明缺什么）。证据不足是中性的：不用红，字形用 ○，和未裁判的 ? 分得开。旧文档、旧事件里的
  * unsupported 原样保留，外观同证据相矛盾，叫法照旧「证据不支持」。
  */
@@ -551,7 +551,7 @@ export function locatable(doc: EvidenceDocData, v: EvidenceViolation): EvidenceS
 export interface EvidenceTally {
   /** 数字总数：带引用的数字片段 + 裸数字（含列表序号、代码块标签里的） */
   total: number
-  /** 四期：结论句按判定分的句数。文档没开裁判、也没有按需判过的句子时是 null（横幅不多说这一段） */
+  /** 结论句按判定分的句数。文档没开裁判、也没有按需判过的句子时是 null（横幅不多说这一段） */
   claims?: ClaimTallyCounts | null
   /** 可疑实体（可能是编造的名字）、核对不了的名字：数字那半句之外另说 */
   suspect?: number
@@ -601,7 +601,7 @@ export function docTally(doc: EvidenceDocData): EvidenceTally {
     : uncited != null && unresolved != null
       ? Math.max(0, uncited + unresolved - none)
       : segs.filter((s) => segmentState(s) === 'none' && s.kind !== 'number').length
-  // 三期：可疑实体、核对不了的名字。stats 缺这两个键（老文档、没开实体层）时按违规清单数
+  // 可疑实体、核对不了的名字。stats 缺这两个键（老文档、没开实体层）时按违规清单数
   const suspect = num(st.unknown_entities) ?? all.filter((v) => v.code === 'unknown_entity').length
   const unverified = num(st.unverified_entities) ?? all.filter((v) => v.code === 'unverified_entity').length
   return { total, cited, none, other, hidden: hidden.length, structural, noSegment: hidden.length - structural,
@@ -820,7 +820,7 @@ export function segmentsOf(blocks: EvidenceBlock[]): EvidenceSegment[] {
 }
 
 // -------------------------------------------------------------------------
-// 三期：实体步骤、引文步骤、画布上的证据路径
+// 实体步骤、引文步骤、画布上的证据路径
 // -------------------------------------------------------------------------
 
 /**
@@ -930,7 +930,7 @@ export function stampCounts(stats: EvidenceStats | null | undefined, claims?: st
 }
 
 // -------------------------------------------------------------------------
-// 四期：结论句裁判
+// 结论句裁判
 // -------------------------------------------------------------------------
 
 /**

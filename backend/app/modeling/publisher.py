@@ -1410,7 +1410,7 @@ async def publish_workspace_candidates(
                 if _simulate_failure_after_step is not None and step_no >= _simulate_failure_after_step:
                     raise RuntimeError("simulated_mid_publish_failure")
 
-            # Phase A2: Standalone `event_binding` updates (e.g. user modified event time window & republished ONLY event_binding!)
+            # Standalone `event_binding` updates (e.g. user modified event time window & republished ONLY event_binding!)
             published_entity_keys = {
                 str(x.target_ref or (x.payload or {}).get("technical", {}).get("key") or x.candidate_key)
                 for x in cands
@@ -1503,7 +1503,7 @@ async def publish_workspace_candidates(
                 if _simulate_failure_after_step is not None and step_no >= _simulate_failure_after_step:
                     raise RuntimeError("simulated_mid_publish_failure")
 
-            # Phase B: Metrics — publish factor CHILDREN before factor PARENTS so every parent `links`
+            # Metrics — publish factor CHILDREN before factor PARENTS so every parent `links`
             # entry resolves to the exact finalized child `SemanticMetric.key` (including isolated & versioned keys)!
             factor_parent_keys = {
                 str((fc.payload or {}).get("parent_metric_key") or "")
@@ -1730,7 +1730,7 @@ async def publish_workspace_candidates(
                         })
             applied["pending_watch_migrations"] = pending_migs
 
-            # Phase C: CAS bump on workspace + persist snapshot (`migrating` if watches pending, else `committed`)!
+            # CAS bump on workspace + persist snapshot (`migrating` if watches pending, else `committed`)!
             upd_ws = await session.execute(
                 update(ModelingWorkspace)
                 .where(ModelingWorkspace.id == workspace_id, ModelingWorkspace.revision == expected_revision)

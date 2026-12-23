@@ -317,7 +317,7 @@ async def test_a_sealed_formal_run_needs_force(client):
 
 @pytest.mark.parametrize("state", ["sent", "unknown", "confirmed", "failed"])
 async def test_a_run_that_wrote_to_an_external_system_cannot_be_deleted(client, state):
-    """生效记录随运行级联删除（P8）：写过外部系统的运行不能删，强制删除也不行。演练不算生效，照常能删。"""
+    """生效记录随运行级联删除：写过外部系统的运行不能删，强制删除也不行。演练不算生效，照常能删。"""
     from app.db.models import ActionRecord
 
     run_id = await _plain_run(status="interrupted" if state in ("sent", "unknown") else "succeeded",

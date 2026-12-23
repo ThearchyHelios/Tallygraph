@@ -1,4 +1,4 @@
-"""取值观察：剖析引擎的四类观察检查、口径、撤销「已列全」、遮罩（next-round 03 B2）。
+"""取值观察：剖析引擎的四类观察检查、口径、撤销「已列全」、遮罩。
 
 SQLite 夹具（虚构的店铺订单表：状态码、支付日、金额；支付日打头有索引）走真实的后台剖析任务（范围 observe）：
 
@@ -230,7 +230,7 @@ async def test_large_table_basis_window_or_first_rows_and_no_cross_basis_compare
 
 async def test_future_business_dates_stay_out_of_the_daily_window(client, tmp_path):
     """业务日期最晚到明天、今天只写了几行：按日行数的查询只数到今天（上界，今天以后的不算），不记量跌。以前窗口只有下界，
-    明天那一天也进了窗口，比较器再退一天就退到今天这个不完整的日子上，记出一条量跌（下一轮验收）。"""
+    明天那一天也进了窗口，比较器再退一天就退到今天这个不完整的日子上，记出一条量跌。"""
     path = tmp_path / "ahead.db"
     _build(path, rows=0)
     db = sqlite3.connect(path)
@@ -272,7 +272,7 @@ def test_observation_today_is_the_server_local_date(monkeypatch):
 
 
 async def test_the_profile_jobs_api_takes_the_observe_scope(client, shop):
-    """取值观察以前只能经定时维护触发：POST /catalog/profile-jobs 的 scope 只收 needed、all（下一轮验收）。现在也收 observe：
+    """取值观察以前只能经定时维护触发：POST /catalog/profile-jobs 的 scope 只收 needed、all。现在也收 observe：
     只观察、不剖析；12 小时内都观察过时 409 profile_nothing，说清为什么。"""
     sid, _ = shop
     r = await client.post(f"/api/datasources/{sid}/catalog/profile-jobs", json={"scope": "observe"})

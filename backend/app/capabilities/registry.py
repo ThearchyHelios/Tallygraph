@@ -1,4 +1,4 @@
-"""能力登记的对外接口（附录 C，BE-1 提供）。
+"""能力登记的对外接口（附录 C）。
 
 capabilities 一行 = 图里一个可调用的工具（主键就是图里写的工具名，tools/registry.build_tools 的命名规则），分两层：
 - 系统同步（sync_all）：内置工具、数据源（db_query__ / db_schema__）、自定义工具、MCP 工具。source_hash 比对，只改变了的；
@@ -419,7 +419,7 @@ async def snapshot_masked_columns(snap: dict[str, Any]) -> set[str]:
     """一份端点快照要遮的列（小写）：落快照时记下的（mask_columns），加上能力现在的遮罩字段按表格映射落到的列。
 
     端点快照的列是能力登记的表格映射排出来的，没有 SQL 改名这回事，按列名遮就是准的。管理员事后给能力加了遮罩字段，
-    来源运行没换，证据面板和视图也得跟着遮（P4，同数据源事后加遮罩列）。能力删掉了的只能按快照记下的遮。
+    来源运行没换，证据面板和视图也得跟着遮（同数据源事后加遮罩列）。能力删掉了的只能按快照记下的遮。
     证据面板（api/evidence._mask_sets）和应用视图（apps/resolve._snapshot）共用这一份。"""
     from app.capabilities.endpoints import masked_columns_of
     from app.db.base import SessionLocal

@@ -1,4 +1,4 @@
-"""Wave 1-b 单元测试：数据源健康度检查 check_source_health、跨源对账算子 reconcile、伴随异动算子 cochange 及 Agent 工具接入。"""
+"""数据源健康度检查 check_source_health、跨源对账算子 reconcile、伴随异动算子 cochange 及 Agent 工具接入。"""
 from __future__ import annotations
 
 import asyncio

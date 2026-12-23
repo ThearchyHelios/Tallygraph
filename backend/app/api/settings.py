@@ -714,7 +714,7 @@ def catalog_draft_values(stored: Any) -> dict[str, Any]:
 #: 全站只认一个对外地址（core/public_url.py）：环境变量 AGENTLAB_PUBLIC_URL 设了的话这一项不生效、不能改（PUT 回 409）。
 #: 键名沿用 notify 一组，界面上在「设置 → 通用」
 NOTIFY_GROUP = public_url.SETTING_GROUP
-#: digest_at：每天几点给订阅了「每天的待办汇总」的个人渠道发汇总（HH:MM，按服务端所在时区；notify/digest.py，04 细案 B3）
+#: digest_at：每天几点给订阅了「每天的待办汇总」的个人渠道发汇总（HH:MM，按服务端所在时区；notify/digest.py）
 NOTIFY_DEFAULTS: dict[str, Any] = {public_url.SETTING_KEY: None, "digest_at": "09:00"}
 NOTIFY_SETTING_LABEL = {public_url.SETTING_KEY: "对外访问地址", "digest_at": "待办汇总的发送时间"}
 #: GET /api/settings 另给的只读一组：{value: 生效的对外访问地址, env_locked: 是不是环境变量指定的}。设置页据此显示
@@ -788,7 +788,7 @@ def public_url_values(stored_notify: Any) -> dict[str, Any]:
 #: user_personal_apps：开了登录时使用者能不能建个人应用、刷新、提交审核（默认关，同问数据的开关；搭建者及以上不受它管）。
 #: 关登录时它照样生效：关着就没有个人应用的入口。只有管理员能改（整个设置接口的改动都要管理员）
 APPS_GROUP = "apps"
-#: share_links：能不能建分享链接（只读、不用登录就能看的视图页，api/shares.py，04 细案 C2、集成-I6）。缺省关；关掉时已有的
+#: share_links：能不能建分享链接（只读、不用登录就能看的视图页，api/shares.py）。缺省关；关掉时已有的
 #: 分享链接一并打不开（管理员随时收得回来），撤销照常能做
 APPS_DEFAULTS: dict[str, Any] = {"on_demand_daily_limit": 200, "user_personal_apps": False, "share_links": False}
 APPS_SETTING_LABEL = {"on_demand_daily_limit": "按需视图每日上限", "user_personal_apps": "使用者可以建个人应用",
@@ -841,10 +841,10 @@ async def apps_settings(session: AsyncSession) -> dict[str, Any]:
 
 
 # --------------------------------------------------------------------------
-# 评测：并发、每题时限、单次和每日金额上限、保留几次、结论裁判的缺省（docs/design/next-round/01-效果度量与回归评测.md 做法 17）
+# 评测：并发、每题时限、单次和每日金额上限、保留几次、结论裁判的缺省
 # --------------------------------------------------------------------------
 
-#: 设置里 eval 这一组（评测-D9 拍板的缺省：同时 2 题、每题 900 秒、单次评测 2 美元、评测每日 5 美元）。前四项是全站的预算
+#: 设置里 eval 这一组（默认预算：同时 2 题、每题 900 秒、单次评测 2 美元、评测每日 5 美元）。前四项是全站的预算
 #: 缺省，题集上改过的项盖过它（app/eval/suites.effective_budget）；评测每日的金额上限是评测那本账（engine/spend.eval_spend，
 #: 单独记账，不挤占裁判、核查的额度）的上限，题集只能往下收。keep_runs：每个题集保留最近几次评测的明细（钉住的基线、A/B
 #: 引用的那一对另外留着，总表永久保留，app/eval/cleanup.py）。judge：发起评测时变体里没写的话，结论裁判开不开（缺省关：
@@ -911,7 +911,7 @@ async def eval_settings(session: AsyncSession) -> dict[str, Any]:
 
 
 # --------------------------------------------------------------------------
-# 分析：判定用的阈值和次数上限（docs/design/analysis-round/01-算子与判定.md §10）。键、缺省、取值范围、叫法、校验都在
+# 分析：判定用的阈值和次数上限。键、缺省、取值范围、叫法、校验都在
 # app/analysis/contract.py 一处：设置页、发起时的快照（run.options["analysis"]，engine/launch.py）、分析卡上的覆盖按同一张表。
 # agent 改不了这些：分析工具的参数里没有阈值。搭建者只读，管理员写（整个设置接口的规矩）
 # --------------------------------------------------------------------------
@@ -965,7 +965,7 @@ async def analysis_settings(session: AsyncSession) -> dict[str, Any]:
 
 
 # --------------------------------------------------------------------------
-# 邮件服务（notify/mail.py，04 细案 B2）：只有管理员能改（整个设置接口的改动都要管理员），口令加密存、读的时候只说配没配
+# 邮件服务（notify/mail.py）：只有管理员能改（整个设置接口的改动都要管理员），口令加密存、读的时候只说配没配
 # --------------------------------------------------------------------------
 
 MAIL_GROUP = "mail"
@@ -1025,7 +1025,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "agent_max_steps": 100,
         "agent_budget_tokens": 2_000_000,
         "agent_budget_usd": None,
-        # 问数简单查询撞上硬异常信号时的处置策略（P1）：prompt（默认，正常交付并提示一键本体排查）/ auto（自动升级最多 1 轮）
+        # 问数简单查询撞上硬异常信号时的处置策略：prompt（默认，正常交付并提示一键本体排查）/ auto（自动升级最多 1 轮）
         "anomaly_escalation_mode": "prompt",
     },
     "limits": {

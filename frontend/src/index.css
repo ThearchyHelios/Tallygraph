@@ -1675,7 +1675,7 @@
   outline: 2px solid var(--accent);
   outline-offset: 1px;
 }
-/* 说法违规（分析能力一轮）：那段文字是可点的片段，但只在判断词那几个字下面画线——波浪线、提醒色，和「无证据」的点状线分得开；
+/* 说法违规：那段文字是可点的片段，但只在判断词那几个字下面画线——波浪线、提醒色，和「无证据」的点状线分得开；
    整段不画线 */
 .ev-seg[data-ev-state="claim"] { text-decoration-line: none; }
 .ev-claim-word {
@@ -1696,7 +1696,7 @@
   vertical-align: 1px;
   color: var(--st-waiting);
 }
-/* 结论句的判定（四期）：句末上标的小字形，是按钮但不像按钮。颜色随判定（组件写成 --ev-glyph），
+/* 结论句的判定：句末上标的小字形，是按钮但不像按钮。颜色随判定（组件写成 --ev-glyph），
    绝不用确定性的绿；整句的字不画线——判定是模型给的，不能长得像系统核对过的数字 */
 .ev-badge {
   display: inline-block;

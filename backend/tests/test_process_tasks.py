@@ -274,7 +274,7 @@ async def test_login_on_only_assignees_can_respond():
 @pytest.fixture
 async def stray_due_task():
     """别的测试留下的、早就到期、可升级的待办（-n 8 下同一个库里常有）。tick 扫全库，按条数断言的测试会被它带偏：
-    这里先放一条，测试只断言自己造的那条在不在 tick 交回的 id 里（05-已知遗留 (f)）。"""
+    这里先放一条，测试只断言自己造的那条在不在 tick 交回的 id 里。"""
     async with SessionLocal() as session:
         run = Run(workflow_name="别的测试留下的", status="interrupted", graph={}, input={})
         session.add(run)

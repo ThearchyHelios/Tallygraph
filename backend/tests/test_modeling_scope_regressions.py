@@ -1,8 +1,7 @@
 """Permanent Regression Suite: Composite Event Scope, Confirmed Time Windows,
 Factor Scope Alignment, Traceability, Domain-Neutral Wording, Real Scheduler & Re-Evaluation.
 
-Covers all 12 independent audit cases (`T, U, W, AA, AB, Z, X, Y, AC, AD, AE, AF`) plus
-boundary/negative/permission/re-evaluation/real-scheduler invariants:
+Scope, permissions, re-evaluation, and scheduling invariants:
 - Cross-factory & cross-region same-name event isolation, mixed same-timestamp events,
   anti-Cartesian 2x2 tuple disjunction, missing parent key refusal (`事件归属无法核实`),
   renamed parent columns, 3-level hierarchies, unauthorized source & restricted redaction.
@@ -10,11 +9,11 @@ boundary/negative/permission/re-evaluation/real-scheduler invariants:
   does NOT suppress `target-1` when `lag=1`, `base_period` NEVER widens window, no out-of-window
   fallback, rule change + withdraw + republish + frozen `MetricWatchVersion` isolation & rollback,
   cross-month/cross-year/UTC-TZ/cross-midnight cutoff, and unconfirmed legacy conservative `lag=0`.
-- P1: Full-matrix factor verification aligned with primary metric required dates & live objects,
+- Full-matrix factor verification aligned with primary metric required dates & live objects,
   independent `single_object_evidence` / `sub_grain_evidence` / `rollup_evidence`, partial re-verify
   preserving failures, primary-only publish decoupling, and runtime `applicable_scope` enforcement
   blocking L01 zero-denominator while decomposing L02/L03/L04 cleanly.
-- §6: Full per-event provenance (`full_object_scope`, `business_period`, `event_timestamp`,
+- Full per-event provenance (`full_object_scope`, `business_period`, `event_timestamp`,
   `timezone`, `source_record_id`/`trace_ref`, `rule_version`, `inclusion_reason`), domain-neutral
   & logistics wording, single-source consistency across Detail / Follow-Up Q&A / Weekly Report,
   real `monitoring_scheduler_tick` E2E, and controlled affected old-report audit + re-evaluation.
@@ -289,7 +288,7 @@ async def _register_teep_metric_and_entity(
 
 
 @pytest.mark.asyncio
-async def test_p0a_cross_factory_same_line_no_false_event_and_mixed_same_ts(
+async def test_cross_factory_same_line_no_false_event_and_mixed_same_ts(
     db_session: AsyncSession, tmp_path: Path
 ):
     """Case W + mixed same-timestamp: F01/L01 must NEVER cite F02/L01 events, and must isolate exact same-timestamp F01 vs F02 events."""
@@ -299,12 +298,12 @@ async def test_p0a_cross_factory_same_line_no_false_event_and_mixed_same_ts(
             ("EV-F02-01", "2026-11-30 22:15:00", "F02", "L01", "EQUIPMENT_STOP", 52.0, "F02 厂区 L01 液压泵停机"),
         ],
     )
-    ds = await _register_with_schema(db_session, name="p0a_double_factory", db_path=db_path)
+    ds = await _register_with_schema(db_session, name="two_factories", db_path=db_path)
     await _register_teep_metric_and_entity(
         db_session,
         ds=ds,
-        metric_key="m58_teep_w",
-        entity_key="m58_line_w",
+        metric_key="scope_teep_w",
+        entity_key="scope_line_w",
         event_binding={
             "source_id": ds.id,
             "source_name": ds.name,
@@ -327,7 +326,7 @@ async def test_p0a_cross_factory_same_line_no_false_event_and_mixed_same_ts(
     rep_clean = await execute_metric_diagnosis(
         db_session,
         DiagnosisRequest(
-            metric_key="m58_teep_w",
+            metric_key="scope_teep_w",
             base_period="2026-11-23",
             target_period="2026-11-30",
             scope={"factory_code": "F01", "line_code": "L01"},
@@ -348,7 +347,7 @@ async def test_p0a_cross_factory_same_line_no_false_event_and_mixed_same_ts(
     rep_mixed = await execute_metric_diagnosis(
         db_session,
         DiagnosisRequest(
-            metric_key="m58_teep_w",
+            metric_key="scope_teep_w",
             base_period="2026-11-23",
             target_period="2026-11-30",
             scope={"factory_code": "F01", "line_code": "L01"},
@@ -367,7 +366,7 @@ async def test_p0a_cross_factory_same_line_no_false_event_and_mixed_same_ts(
 
 
 @pytest.mark.asyncio
-async def test_p0a_anti_cartesian_2x2_composite_pairs(db_session: AsyncSession, tmp_path: Path):
+async def test_anti_cartesian_2x2_composite_pairs(db_session: AsyncSession, tmp_path: Path):
     """2x2 composite cohorts (F01/L01 + F02/L02 anomalous vs F01/L02 + F02/L01 control) must NEVER suffer Cartesian IN×IN leakage."""
     db_path = tmp_path / "cartesian_2x2.db"
     conn = sqlite3.connect(db_path)
@@ -437,7 +436,7 @@ async def test_p0a_anti_cartesian_2x2_composite_pairs(db_session: AsyncSession, 
     await create_metric(
         db_session,
         {
-            "key": "m58_cart_teep",
+            "key": "scope_cart_teep",
             "name": "跨厂产线利用率",
             "source_id": ds.id,
             "status": "enabled",
@@ -460,7 +459,7 @@ async def test_p0a_anti_cartesian_2x2_composite_pairs(db_session: AsyncSession, 
     rep = await execute_metric_diagnosis(
         db_session,
         DiagnosisRequest(
-            metric_key="m58_cart_teep",
+            metric_key="scope_cart_teep",
             base_period="2026-11-23",
             target_period="2026-11-30",
             scope={},
@@ -471,16 +470,16 @@ async def test_p0a_anti_cartesian_2x2_composite_pairs(db_session: AsyncSession, 
 
 
 @pytest.mark.asyncio
-async def test_p0a_cross_region_logistics_and_domain_neutral_wording(
+async def test_cross_region_logistics_and_domain_neutral_wording(
     db_session: AsyncSession, tmp_path: Path
 ):
     """Case AA + §6: EAST/WH01 must NEVER cite SOUTH/WH01 event AND must use logistics wording (zero manufacturing copy!)."""
     db_path = _build_double_region_logistics_db(tmp_path)
-    ds = await _register_with_schema(db_session, name="p0a_logistics_aa", db_path=db_path)
+    ds = await _register_with_schema(db_session, name="regional_logistics", db_path=db_path)
     await create_entity(
         db_session,
         {
-            "key": "m58_wh_aa",
+            "key": "scope_wh_aa",
             "label": "仓库",
             "bindings": [{"source_id": ds.id, "source_name": ds.name, "table_name": "fulfillment_daily", "column_name": "warehouse_code", "status": "confirmed"}],
             "event_bindings": [
@@ -505,7 +504,7 @@ async def test_p0a_cross_region_logistics_and_domain_neutral_wording(
     await create_metric(
         db_session,
         {
-            "key": "m58_sla_aa",
+            "key": "scope_sla_aa",
             "name": "订单准时履约率",
             "source_id": ds.id,
             "status": "enabled",
@@ -520,7 +519,7 @@ async def test_p0a_cross_region_logistics_and_domain_neutral_wording(
             "default_time_grain": "day",
             "dimensions": [
                 {"key": "region_code", "label": "大区", "column": "region_code"},
-                {"key": "warehouse_code", "label": "仓库", "column": "warehouse_code", "entity_key": "m58_wh_aa"},
+                {"key": "warehouse_code", "label": "仓库", "column": "warehouse_code", "entity_key": "scope_wh_aa"},
                 {"key": "carrier_code", "label": "承运商", "column": "carrier_code"},
             ],
         },
@@ -529,7 +528,7 @@ async def test_p0a_cross_region_logistics_and_domain_neutral_wording(
     rep = await execute_metric_diagnosis(
         db_session,
         DiagnosisRequest(
-            metric_key="m58_sla_aa",
+            metric_key="scope_sla_aa",
             base_period="2026-11-23",
             target_period="2026-11-30",
             scope={"region_code": "EAST", "warehouse_code": "WH01"},
@@ -547,7 +546,7 @@ async def test_p0a_cross_region_logistics_and_domain_neutral_wording(
 
 
 @pytest.mark.asyncio
-async def test_p0a_missing_parent_key_stops_as_unverifiable(db_session: AsyncSession, tmp_path: Path):
+async def test_missing_parent_key_stops_as_unverifiable(db_session: AsyncSession, tmp_path: Path):
     """Case AB: Missing parent key in event table MUST stop cleanly with `event_ownership_unverifiable` while preserving numeric facts."""
     db_path = _build_double_factory_db(
         tmp_path,
@@ -557,12 +556,12 @@ async def test_p0a_missing_parent_key_stops_as_unverifiable(db_session: AsyncSes
             ("EV-AMBIG-01", "2026-11-30 22:00:00", "L01", "EQUIPMENT_STOP", 48.0, "未记录厂区的停机事件"),
         ],
     )
-    ds = await _register_with_schema(db_session, name="p0a_missing_parent", db_path=db_path)
+    ds = await _register_with_schema(db_session, name="missing_parent", db_path=db_path)
     await _register_teep_metric_and_entity(
         db_session,
         ds=ds,
-        metric_key="m58_teep_ab",
-        entity_key="m58_line_ab",
+        metric_key="scope_teep_ab",
+        entity_key="scope_line_ab",
         event_binding={
             "source_id": ds.id,
             "source_name": ds.name,
@@ -579,7 +578,7 @@ async def test_p0a_missing_parent_key_stops_as_unverifiable(db_session: AsyncSes
     rep = await execute_metric_diagnosis(
         db_session,
         DiagnosisRequest(
-            metric_key="m58_teep_ab",
+            metric_key="scope_teep_ab",
             base_period="2026-11-23",
             target_period="2026-11-30",
             scope={"factory_code": "F01", "line_code": "L01"},
@@ -605,7 +604,7 @@ async def test_p0a_missing_parent_key_stops_as_unverifiable(db_session: AsyncSes
 
 
 @pytest.mark.asyncio
-async def test_p0a_renamed_parent_columns_and_three_level_hierarchy(db_session: AsyncSession, tmp_path: Path):
+async def test_renamed_parent_columns_and_three_level_hierarchy(db_session: AsyncSession, tmp_path: Path):
     """Case Z + 3-level hierarchy: renamed `plant_id`/`line_id` AND `country -> region -> warehouse` both isolate cleanly."""
     # Part 1: Renamed parent & entity columns
     db_path = _build_double_factory_db(
@@ -618,12 +617,12 @@ async def test_p0a_renamed_parent_columns_and_three_level_hierarchy(db_session: 
             ("EV-R-F01", "2026-11-30 21:00:00", "F01", "L01", "TARGET_PLANT_STOP", 40.0, "F01 停机"),
         ],
     )
-    ds = await _register_with_schema(db_session, name="p0a_renamed_ds", db_path=db_path)
+    ds = await _register_with_schema(db_session, name="renamed_columns", db_path=db_path)
     await _register_teep_metric_and_entity(
         db_session,
         ds=ds,
-        metric_key="m58_teep_z",
-        entity_key="m58_line_z",
+        metric_key="scope_teep_z",
+        entity_key="scope_line_z",
         event_binding={
             "source_id": ds.id,
             "source_name": ds.name,
@@ -642,7 +641,7 @@ async def test_p0a_renamed_parent_columns_and_three_level_hierarchy(db_session: 
     rep_z = await execute_metric_diagnosis(
         db_session,
         DiagnosisRequest(
-            metric_key="m58_teep_z",
+            metric_key="scope_teep_z",
             base_period="2026-11-23",
             target_period="2026-11-30",
             scope={"factory_code": "F01", "line_code": "L01"},
@@ -669,11 +668,11 @@ async def test_p0a_renamed_parent_columns_and_three_level_hierarchy(db_session: 
     conn.execute("INSERT INTO wh_ev VALUES ('E-US', '2026-11-30 10:00:00', 'US', 'EAST', 'WH01', 'US_PORT_HOLD')")
     conn.commit()
     conn.close()
-    ds3 = await _register_with_schema(db_session, name="p0a_3lvl", db_path=db3)
+    ds3 = await _register_with_schema(db_session, name="three_level_hierarchy", db_path=db3)
     await create_entity(
         db_session,
         {
-            "key": "m58_wh_3lvl",
+            "key": "scope_wh_3lvl",
             "label": "仓库",
             "bindings": [{"source_id": ds3.id, "source_name": ds3.name, "table_name": "wh_daily", "column_name": "warehouse_code", "status": "confirmed"}],
             "event_bindings": [
@@ -697,7 +696,7 @@ async def test_p0a_renamed_parent_columns_and_three_level_hierarchy(db_session: 
     await create_metric(
         db_session,
         {
-            "key": "m58_sla_3lvl",
+            "key": "scope_sla_3lvl",
             "name": "跨国仓履约率",
             "source_id": ds3.id,
             "status": "enabled",
@@ -713,7 +712,7 @@ async def test_p0a_renamed_parent_columns_and_three_level_hierarchy(db_session: 
             "dimensions": [
                 {"key": "country_code", "label": "国家", "column": "country_code"},
                 {"key": "region_code", "label": "大区", "column": "region_code"},
-                {"key": "warehouse_code", "label": "仓库", "column": "warehouse_code", "entity_key": "m58_wh_3lvl"},
+                {"key": "warehouse_code", "label": "仓库", "column": "warehouse_code", "entity_key": "scope_wh_3lvl"},
             ],
         },
     )
@@ -721,7 +720,7 @@ async def test_p0a_renamed_parent_columns_and_three_level_hierarchy(db_session: 
     rep3 = await execute_metric_diagnosis(
         db_session,
         DiagnosisRequest(
-            metric_key="m58_sla_3lvl",
+            metric_key="scope_sla_3lvl",
             base_period="2026-11-23",
             target_period="2026-11-30",
             scope={"country_code": "CN", "region_code": "EAST", "warehouse_code": "WH01"},
@@ -732,7 +731,7 @@ async def test_p0a_renamed_parent_columns_and_three_level_hierarchy(db_session: 
 
 
 @pytest.mark.asyncio
-async def test_p0a_restricted_user_permission_and_trace_redaction(db_session: AsyncSession, tmp_path: Path):
+async def test_restricted_user_permission_and_trace_redaction(db_session: AsyncSession, tmp_path: Path):
     """Restricted principal without event source permission skips event source; with permission gets redacted trace_ref."""
     db_fact = _build_double_factory_db(tmp_path, name="fact_only.db")
     db_ev = _build_double_factory_db(
@@ -745,8 +744,8 @@ async def test_p0a_restricted_user_permission_and_trace_redaction(db_session: As
     await _register_teep_metric_and_entity(
         db_session,
         ds=ds_fact,
-        metric_key="m58_teep_rbac",
-        entity_key="m58_line_rbac",
+        metric_key="scope_teep_rbac",
+        entity_key="scope_line_rbac",
         members=[
             {
                 "value": "L01",
@@ -776,7 +775,7 @@ async def test_p0a_restricted_user_permission_and_trace_redaction(db_session: As
         rep_denied = await execute_metric_diagnosis(
             db_session,
             DiagnosisRequest(
-                metric_key="m58_teep_rbac",
+                metric_key="scope_teep_rbac",
                 base_period="2026-11-23",
                 target_period="2026-11-30",
                 scope={"factory_code": "F01", "line_code": "L01"},
@@ -792,7 +791,7 @@ async def test_p0a_restricted_user_permission_and_trace_redaction(db_session: As
         rep_ok = await execute_metric_diagnosis(
             db_session,
             DiagnosisRequest(
-                metric_key="m58_teep_rbac",
+                metric_key="scope_teep_rbac",
                 base_period="2026-11-23",
                 target_period="2026-11-30",
                 scope={"factory_code": "F01", "line_code": "L01"},
@@ -813,7 +812,7 @@ async def test_p0a_restricted_user_permission_and_trace_redaction(db_session: As
 
 
 @pytest.mark.asyncio
-async def test_p0b_confirmed_lag0_vs_lag1_republish_watch_freeze_and_rollback(
+async def test_confirmed_lag0_vs_lag1_republish_watch_freeze_and_rollback(
     db_session: AsyncSession, tmp_path: Path
 ):
     """Cases X, Y, AC, AD + watch version freeze:
@@ -823,7 +822,7 @@ async def test_p0b_confirmed_lag0_vs_lag1_republish_watch_freeze_and_rollback(
     """
     db_path = _build_double_factory_db(
         tmp_path,
-        name="p0b_window.db",
+        name="event_window.db",
         extra_events=[
             # Routine event on target day (every day in history so pruned as background!)
             *[(f"RT-{i}", f"{(date(2026,10,20)+timedelta(days=i)).isoformat()} 08:00:00", "F01", "L01", "ROUTINE_CHECK", 5.0, "常规点检") for i in range(42)],
@@ -833,9 +832,9 @@ async def test_p0b_confirmed_lag0_vs_lag1_republish_watch_freeze_and_rollback(
             ("EV-OLD5", "2026-11-25 14:00:00", "F01", "L01", "OLD_FIVE_DAY_STOP", 70.0, "五天前故障"),
         ],
     )
-    ds = await _register_with_schema(db_session, name="p0b_win_ds", db_path=db_path)
+    ds = await _register_with_schema(db_session, name="event_window_source", db_path=db_path)
 
-    ws = await create_workspace(db_session, name="P0B 窗口建模", source_ids=[ds.id], owner="builder")
+    ws = await create_workspace(db_session, name="事件窗口建模", source_ids=[ds.id], owner="builder")
     await add_source_document(
         db_session,
         workspace_id=ws["id"],
@@ -899,7 +898,7 @@ async def test_p0b_confirmed_lag0_vs_lag1_republish_watch_freeze_and_rollback(
         workspace_id=ws["id"],
         expected_revision=det["revision"],
         selected_candidate_keys=pub_keys,
-        request_id="pub_p0b_lag0",
+        request_id="publish_window_lag0",
         actor="builder",
     )
     metric_key = (pub1["applied_summary"].get("metrics_published") or [None])[0]
@@ -952,7 +951,7 @@ async def test_p0b_confirmed_lag0_vs_lag1_republish_watch_freeze_and_rollback(
         workspace_id=ws["id"],
         expected_revision=det["revision"],
         selected_candidate_keys=ev_keys,
-        request_id="pub_p0b_lag1",
+        request_id="publish_window_lag1",
         actor="builder",
     )
 
@@ -973,7 +972,7 @@ async def test_p0b_confirmed_lag0_vs_lag1_republish_watch_freeze_and_rollback(
     w = await create_watch(
         db_session,
         owner="builder",
-        name="P0B 冻结版本验证",
+        name="事件窗口冻结版本验证",
         metric_key=metric_key,
         draft_config={
             "scope": {"factory_code": "F01", "line_code": "L01"},
@@ -1006,7 +1005,7 @@ async def test_p0b_confirmed_lag0_vs_lag1_republish_watch_freeze_and_rollback(
         workspace_id=ws["id"],
         expected_revision=det["revision"],
         selected_candidate_keys=ev_keys,
-        request_id="pub_p0b_back_lag0",
+        request_id="publish_window_back_lag0",
         actor="builder",
     )
 
@@ -1032,11 +1031,11 @@ async def test_p0b_confirmed_lag0_vs_lag1_republish_watch_freeze_and_rollback(
 
 
 @pytest.mark.asyncio
-async def test_p0b_cross_month_cross_year_utc_timezone_cutoff_and_unconfirmed_default(
+async def test_cross_month_cross_year_utc_timezone_cutoff_and_unconfirmed_default(
     db_session: AsyncSession, tmp_path: Path
 ):
     """Cross-month, cross-year, UTC 'Z' -> Asia/Shanghai, cross-midnight cutoff=8, and unconfirmed legacy conservative lag=0."""
-    db_path = tmp_path / "p0b_boundaries.db"
+    db_path = tmp_path / "window_boundaries.db"
     conn = sqlite3.connect(db_path)
     conn.execute("CREATE TABLE prod_d (stat_date TEXT, line_code TEXT, good_racks REAL, theory_racks REAL)")
     conn.execute("CREATE TABLE ev_d (event_id TEXT PRIMARY KEY, event_ts TEXT, line_code TEXT, event_type TEXT)")
@@ -1057,11 +1056,11 @@ async def test_p0b_cross_month_cross_year_utc_timezone_cutoff_and_unconfirmed_de
     conn.commit()
     conn.close()
 
-    ds = await _register_with_schema(db_session, name="p0b_bounds_ds", db_path=db_path)
+    ds = await _register_with_schema(db_session, name="window_boundary_source", db_path=db_path)
     await create_entity(
         db_session,
         {
-            "key": "m58_line_b",
+            "key": "scope_line_b",
             "label": "产线",
             "bindings": [{"source_id": ds.id, "source_name": ds.name, "table_name": "prod_d", "column_name": "line_code", "status": "confirmed"}],
             "event_bindings": [
@@ -1082,7 +1081,7 @@ async def test_p0b_cross_month_cross_year_utc_timezone_cutoff_and_unconfirmed_de
     await create_metric(
         db_session,
         {
-            "key": "m58_teep_b",
+            "key": "scope_teep_b",
             "name": "产线 TEEP",
             "source_id": ds.id,
             "status": "enabled",
@@ -1095,7 +1094,7 @@ async def test_p0b_cross_month_cross_year_utc_timezone_cutoff_and_unconfirmed_de
             "numerator_expr": "SUM(good_racks) * 100.0",
             "denominator_expr": "SUM(theory_racks)",
             "default_time_grain": "day",
-            "dimensions": [{"key": "line_code", "label": "产线", "column": "line_code", "entity_key": "m58_line_b"}],
+            "dimensions": [{"key": "line_code", "label": "产线", "column": "line_code", "entity_key": "scope_line_b"}],
         },
     )
     await db_session.commit()
@@ -1107,7 +1106,7 @@ async def test_p0b_cross_month_cross_year_utc_timezone_cutoff_and_unconfirmed_de
     rep_unconf = await execute_metric_diagnosis(
         db_session,
         DiagnosisRequest(
-            metric_key="m58_teep_b",
+            metric_key="scope_teep_b",
             base_period="2025-12-25",
             target_period="2026-01-01",
             scope={"line_code": "L01"},
@@ -1121,8 +1120,8 @@ async def test_p0b_cross_month_cross_year_utc_timezone_cutoff_and_unconfirmed_de
 
     # 2. Cross-month (2025-12-01) with frozen lag=1 captures 2025-11-30 CROSS_MONTH_STOP!
     policy_lag1 = {
-        "m58_line_b::ev_d": {
-            "entity_key": "m58_line_b",
+        "scope_line_b::ev_d": {
+            "entity_key": "scope_line_b",
             "table_name": "ev_d",
             "event_window_lag_periods": 1,
             "rule_source": "business_confirmed",
@@ -1134,7 +1133,7 @@ async def test_p0b_cross_month_cross_year_utc_timezone_cutoff_and_unconfirmed_de
     rep_cm = await execute_metric_diagnosis(
         db_session,
         DiagnosisRequest(
-            metric_key="m58_teep_b",
+            metric_key="scope_teep_b",
             base_period="2025-11-24",
             target_period="2025-12-01",
             scope={"line_code": "L01"},
@@ -1149,7 +1148,7 @@ async def test_p0b_cross_month_cross_year_utc_timezone_cutoff_and_unconfirmed_de
     rep_cy = await execute_metric_diagnosis(
         db_session,
         DiagnosisRequest(
-            metric_key="m58_teep_b",
+            metric_key="scope_teep_b",
             base_period="2025-12-25",
             target_period="2026-01-01",
             scope={"line_code": "L01"},
@@ -1165,8 +1164,8 @@ async def test_p0b_cross_month_cross_year_utc_timezone_cutoff_and_unconfirmed_de
     # 4. Cross-midnight shift cutoff_hour=8 on 2026-01-01 with lag=0:
     #    2026-01-01 04:30 CST falls BEFORE 08:00 cutoff -> belongs to 2025-12-31, so 2026-01-01 lag=0 MUST exclude it!
     policy_cutoff8 = {
-        "m58_line_b::ev_d": {
-            "entity_key": "m58_line_b",
+        "scope_line_b::ev_d": {
+            "entity_key": "scope_line_b",
             "table_name": "ev_d",
             "event_window_lag_periods": 0,
             "rule_source": "business_confirmed",
@@ -1178,7 +1177,7 @@ async def test_p0b_cross_month_cross_year_utc_timezone_cutoff_and_unconfirmed_de
     rep_cut = await execute_metric_diagnosis(
         db_session,
         DiagnosisRequest(
-            metric_key="m58_teep_b",
+            metric_key="scope_teep_b",
             base_period="2025-12-25",
             target_period="2026-01-01",
             scope={"line_code": "L01"},
@@ -1191,7 +1190,7 @@ async def test_p0b_cross_month_cross_year_utc_timezone_cutoff_and_unconfirmed_de
 
 
 # ---------------------------------------------------------------------------
-# 3. P1 · Factor Verification Coverage Aligned With Published Scope
+# 3. Factor Verification Coverage Aligned With Published Scope
 # ---------------------------------------------------------------------------
 
 
@@ -1224,7 +1223,7 @@ async def test_modeling_factor_restricted_scope_partial_reverify_primary_decoupl
         conn.commit()
 
     ds = await _register_with_schema(db_session, name="factor_scope_ds", db_path=db_path)
-    ws = await create_workspace(db_session, name="P1 因子范围建模", source_ids=[ds.id], owner="builder")
+    ws = await create_workspace(db_session, name="因子范围建模", source_ids=[ds.id], owner="builder")
     await add_source_document(
         db_session,
         workspace_id=ws["id"],
@@ -1379,8 +1378,8 @@ async def test_real_scheduler_tick_e2e_single_source_and_controlled_reevaluation
     await _register_teep_metric_and_entity(
         db_session,
         ds=ds,
-        metric_key="m58_teep_sched",
-        entity_key="m58_line_sched",
+        metric_key="scope_teep_sched",
+        entity_key="scope_line_sched",
         event_binding={
             "source_id": ds.id,
             "source_name": ds.name,
@@ -1403,7 +1402,7 @@ async def test_real_scheduler_tick_e2e_single_source_and_controlled_reevaluation
         db_session,
         owner="builder",
         name="调度端到端监控",
-        metric_key="m58_teep_sched",
+        metric_key="scope_teep_sched",
         draft_config={
             "scope": {"factory_code": "F01", "line_code": "L01"},
             "grain": "day",
@@ -1469,7 +1468,7 @@ async def test_real_scheduler_tick_e2e_single_source_and_controlled_reevaluation
     assert "EV-F01-30" in qa["answer_markdown"]
     assert "OTHER_PLANT_STOP" not in qa["answer_markdown"]
 
-    weekly = await build_weekly_report(db_session, days=14, metric_key="m58_teep_sched")
+    weekly = await build_weekly_report(db_session, days=14, metric_key="scope_teep_sched")
     assert weekly["core_anomalies"]
     assert any("MOULD_HEATER_FAULT" in s for s in weekly["core_anomalies"][0]["event_clues_summary"])
     assert "OTHER_PLANT_STOP" not in weekly["markdown"]
@@ -1481,7 +1480,7 @@ async def test_real_scheduler_tick_e2e_single_source_and_controlled_reevaluation
             id=legacy_run_id,
             workflow_name="legacy_diagnosis",
             status="succeeded",
-            input={"metric_key": "m58_teep_sched"},
+            input={"metric_key": "scope_teep_sched"},
             output={},
             started_by="builder",
         )
@@ -1493,7 +1492,7 @@ async def test_real_scheduler_tick_e2e_single_source_and_controlled_reevaluation
         "verdict": "attributed",
         "diagnosis_run_id": legacy_run_id,
         "manifest_hash": "legacy_hash_1234",
-        "metric_key": "m58_teep_sched",
+        "metric_key": "scope_teep_sched",
         "metric_name": "产线 TEEP",
         "scope": {"factory_code": "F01", "line_code": "L01"},
         "scope_label": "工厂=F01 · 产线=L01",
@@ -1523,11 +1522,11 @@ async def test_real_scheduler_tick_e2e_single_source_and_controlled_reevaluation
         kind="diagnosis_report",
         run_id=legacy_run_id,
         node_id="agent1",
-        meta={"metric_key": "m58_teep_sched", "status": "completed"},
+        meta={"metric_key": "scope_teep_sched", "status": "completed"},
     )
     await db_session.commit()
 
-    audit_res = await audit_potentially_affected_reports(db_session, metric_key="m58_teep_sched")
+    audit_res = await audit_potentially_affected_reports(db_session, metric_key="scope_teep_sched")
     assert any(it["run_id"] == legacy_run_id for it in audit_res["items"])
     assert not any(it["run_id"] == diag_run_id for it in audit_res["items"])
 

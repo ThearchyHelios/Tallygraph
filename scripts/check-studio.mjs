@@ -101,7 +101,7 @@ const TEAM_BOUND = {
     ? { ...n, data: { ...n.data, config: { ...n.data.config, tools: [...QUERY_TOOLS] } } } : n)),
 }
 
-// 可疑实体、引文、表名字段名的报告（可点击证据三期）：夹具是后端真跑出来的，只用通用名
+// 可疑实体、引文、表名字段名的报告：夹具是后端真跑出来的，只用通用名
 const fxe = JSON.parse(readFileSync(new URL('../frontend/src/run/__tests__/evidence-entity.json', import.meta.url), 'utf8'))
 const EV_GRAPH = {
   nodes: [
@@ -131,7 +131,7 @@ const MERGE_GRAPH = {
     edge('q_visits', 'merge'), edge('think', 'merge'), edge('merge', 'done')],
 }
 
-// 分析卡（分析能力一轮）：整体周销售、按地区两周各查一次，分析卡做两项（波动基线、按地区的变化拆解，带总数核对），报告引用它的
+// 分析卡：整体周销售、按地区两周各查一次，分析卡做两项（波动基线、按地区的变化拆解，带总数核对），报告引用它的
 // 结论。上游另有一个模型调用节点，检查器的输入下拉里不该有它。全是虚构零售库的通用名
 const TOTALS_SQL = 'SELECT week, SUM(amount) AS gmv FROM orders GROUP BY week ORDER BY week'
 const REGION_SQL = 'SELECT region, week, SUM(amount) AS gmv FROM orders GROUP BY region, week ORDER BY region, week'

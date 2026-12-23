@@ -1,5 +1,5 @@
 /**
- * 试运行（/blueprints/:id/trial?run=…，docs/design/normal-user-apps.md N4、§3.5、§4.3）：应用的样子，对着这次试运行解析。
+ * 试运行（/blueprints/:id/trial?run=…）：应用的样子，对着这次试运行解析。
  *
  * - 页面用应用页同一个 ViewRenderer 渲染 GET /api/blueprints/{id}/preview 的视图模型（预览：不发起正式运行、不提交表单），
  *   印章由服务端写「试运行」；顶部横幅写「试运行：数据是真的，但这不是正式结果」，配这次的输入和「换一期再试」；

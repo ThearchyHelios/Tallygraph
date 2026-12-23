@@ -1,4 +1,4 @@
-"""变化拆解（细案 01 §2）：变化从哪来。三种模式，agent 按指标的性质选，算子核对选得对不对。
+"""变化拆解：变化从哪来。三种模式，agent 按指标的性质选，算子核对选得对不对。
 
 **参数**（AnalysisRequest.params；列名不分大小写，按快照认）：
 
@@ -15,7 +15,7 @@
 
 **计算**全程 Fraction（快照里的数按字面换成精确的有理数）：各段之和逐位等于总变化；比率拆解的结构效应、自身效应按中点
 对称拆，Σmix + Σrate 逐位等于比率的变化；乘积拆解是 LMDI-I（对数），浮点，各因子贡献之和在浮点误差内等于总变化。判定、
-阈值、边界照细案 §2.1–§2.4。
+
 """
 from __future__ import annotations
 
@@ -574,7 +574,7 @@ def _as_fraction_or_zero(value: Any) -> Fraction:
 
 def ratio_effects(segs: Sequence[tuple[Fraction | None, Fraction | None, Fraction | None, Fraction | None]]
                   ) -> tuple[Fraction, Fraction, list[tuple[Fraction, ...]]]:
-    """比率拆解的计算（细案 §2.2，中点对称拆法）。segs 是各段 (分子_基期, 分母_基期, 分子_本期, 分母_本期)，两期分母都为 0
+    """比率拆解的计算。segs 是各段 (分子_基期, 分母_基期, 分子_本期, 分母_本期)，两期分母都为 0
     的段先剔掉。交回 (R, R', 各段 (w, w', r, r', mix, rate))：Σmix + Σrate = R' − R 逐位成立（Σ(w' − w) = 0）。一边分母为 0
     的段：那一边权重 0、比率取另一边的（自身效应为 0，变化全记在结构上）。"""
     if not segs:

@@ -1,4 +1,4 @@
-"""期 4「推断的来源」的 SQL 判据：认出「从一张表里直接选取若干列」这一种形状（P4-SPEC 2.4、7.2）。
+"""推断来源的 SQL 判据：认出「从一张表里直接选取若干列」这一种形状。
 
 下钻要回答「查询结果的第 i 列是哪张表的哪一列」。只有一张表、每个结果列都是这张表某列的直接引用时，这个问题才有
 唯一的答案；改名、表达式、多表、子查询、集合运算之后，结果列装的可能是另一列的值，值恰好相等时就会下钻到错误的
@@ -17,7 +17,7 @@
   这里一律当空白：SQLite 不当空白的位置整条 SQL 执行不了，不会留下查询快照，判据碰不到；能执行的位置读法相同。
 
 **为什么不用 `evidence._sql_scan`**：它按多方言「宁可少认一张表」设计，单引号里认反斜杠转义、方括号里含引号时不当
-标识符。藏在 `ESCAPE '\\'` 或 `AS [t']` 后面的 `UNION ALL` 在它眼里不存在，SQLite 却照样执行（P4-SPEC 附录 B7）。
+标识符。藏在 `ESCAPE '\\'` 或 `AS [t']` 后面的 `UNION ALL` 在它眼里不存在，SQLite 却照样执行。
 对 `sql_tables` 那只是少认一张表，对下钻就是错格子。`_sql_scan`、`sql_tables` 本身不动（H7）。
 
 **执行时与存下的字面不同的一处**：engine 经 SQLAlchemy 的 `text()` 执行，它把 `\\:` 改成 `:`、把 `:名字` 当成绑定
@@ -30,10 +30,10 @@
 - multi_table：JOIN、逗号连接、子查询、公用表表达式、集合运算；
 - unparsed：不是 SELECT、多条语句、表的写法不认识、限定名不是本表、列或表找不到、重名、`*` 对不上、尾部写法不认识。
 
-判据绑在文档标记 `DOC_PROVENANCE = 1` 上（P4-SPEC 1.4）：以后放宽文法要升版本号、给 recognize 加 version 参数，
+判据绑在文档标记 `DOC_PROVENANCE = 1` 上：以后放宽文法要升版本号、给 recognize 加 version 参数，
 已有 `provenance: 1` 的文档仍按这一版判，结论不跟着变。
 
-只许导入守卫、names 和 provenance_types（P4-SPEC 7.2）：判据是纯函数，不连库，不依赖证据层和接口层。
+只许导入守卫、names 和 provenance_types：判据是纯函数，不连库，不依赖证据层和接口层。
 """
 from __future__ import annotations
 
@@ -168,7 +168,7 @@ def _is_name(lex: _Lex | None) -> bool:
 # 关键字表
 # ==========================================================================
 
-#: P4-SPEC 2.4：尾部（以及整条语句里）不得出现的词，按细分归组。七组的并集就是规格的那张表，测试钉住
+#: 尾部（以及整条语句里）不得出现的词，按细分归组。七组的并集就是规格的那张表，测试钉住
 _COMPOUND = frozenset({"union", "intersect", "except"})
 _CTE = frozenset({"with", "recursive"})
 _SUBQUERY = frozenset({"select", "values"})
@@ -180,7 +180,7 @@ _AGGREGATE = frozenset({"group", "having"})
 _TAIL_ODD = frozenset({"from", "distinct"})
 FORBIDDEN = _COMPOUND | _CTE | _SUBQUERY | _JOIN | _WINDOW | _AGGREGATE | _TAIL_ODD
 
-#: 不加引号时是字面量的关键字（P4-SPEC 2.4）。CURRENT_* 永远是关键字；TRUE、FALSE 只在表里有同名列时才指那一列，
+#: 不加引号时是字面量的关键字。CURRENT_* 永远是关键字；TRUE、FALSE 只在表里有同名列时才指那一列，
 #: 读法取决于表结构，一律拒最保守
 _LITERAL_KEYWORDS = frozenset({"null", "true", "false", "current_date", "current_time", "current_timestamp"})
 
@@ -205,7 +205,7 @@ _AFTER_TABLE = frozenset({
     *_JOIN, *_COMPOUND,
 })
 
-#: 尾部允许的开头（P4-SPEC 2.4 文法）：只过滤、排序、截取行，不改变结果列的来历
+#: 尾部允许的开头：只过滤、排序、截取行，不改变结果列的来历
 _TAIL_START = frozenset({"where", "order", "limit"})
 
 
@@ -221,7 +221,7 @@ def _refuse(code: str, detail: str) -> SelectRefusal:
 def _statement(lexes: list[_Lex]) -> list[_Lex] | SelectRefusal:
     """去掉尾部的分号；分号后面还有东西就是多条语句。
 
-    存下的 SQL 是 guard.check 的返回值，本来就没有分号和注释。P4-SPEC 7.2 写的是「出现就按 multi_statement 拒」，
+    存下的 SQL 是 guard.check 的返回值，本来就没有分号和注释。遇到这些内容时按 multi_statement 拒绝，
     但 2.4 的文法写了 `[;]`，原型的 24 例（期望不变）和 6.3 要求注释里的 JOIN、尾分号照样认可，两处矛盾。这里取
     后者，按 SQLite 的读法接受尾分号、把注释当空白：两者都不改变这条语句选了什么，读法又和执行时相同，不会因此
     认错；真正的第二条语句照样拒。
@@ -272,7 +272,7 @@ def _item_start(lex: _Lex | None) -> SelectRefusal | None:
 
 
 def _after_item(lex: _Lex | None) -> SelectRefusal:
-    """选取项后面只能紧跟「,」或 FROM（P4-SPEC 2.4）。其余的分别是什么。"""
+    """选取项后面只能紧跟「,」或 FROM。其余的分别是什么。"""
     kw = _kw(lex)
     if lex is None:
         # 没有 FROM：不是从表里选
@@ -371,7 +371,7 @@ def _from_clause(body: list[_Lex], k: int) -> tuple[str, str | None, int] | Sele
 
 
 def _tail(body: list[_Lex], k: int) -> SelectRefusal | None:
-    """尾部只能以 WHERE / ORDER / LIMIT 开头，里面不得有 P4-SPEC 2.4 那张表里的词。
+    """尾部只能以 WHERE / ORDER / LIMIT 开头，里面不得出现下列禁止的词。
 
     整条语句里的集合运算、子查询、连接、窗口已经在 _global_shape 拦了，这里只剩 GROUP / HAVING（聚合）和尾部的
     FROM、DISTINCT。
@@ -408,7 +408,7 @@ def recognize(sql: str, *, result_columns: list[str], tables: dict[str, list[str
               ) -> DirectSelect | SelectRefusal:
     """tables：冻结表结构里的 {表名: [列名…]}（按定义顺序）。
 
-    认可（P4-SPEC 2.4 的文法）→ DirectSelect；否则 → SelectRefusal(code, detail)。纯函数，不连库，不抛异常。
+    认可→ DirectSelect；否则 → SelectRefusal(code, detail)。纯函数，不连库，不抛异常。
     文法对应 DOC_PROVENANCE = 1（1.4）；以后放宽文法时加 version 参数，不改这一版的结论。
 
     判断顺序：分词和语句个数 → 是不是 SELECT（WITH 开头是公用表表达式）→ 整条语句里的集合运算、公用表表达式、
@@ -471,7 +471,7 @@ def recognize(sql: str, *, result_columns: list[str], tables: dict[str, list[str
             # `SELECT "日期", "日期"`、`SELECT Key, key`：locate_cell 按第一次出现取，说不清是哪一个
             return _refuse("unparsed", "ambiguous_column")
         columns.append(column)
-    # 结果列按位置对应第 i 个选取项，不按名字认（SQLite 返回的列名有时是原写法、有时是定义名，P4-SPEC 2.4）。
+    # 结果列按位置对应第 i 个选取项，不按名字认（SQLite 返回的列名有时是原写法、有时是定义名）。
     # 个数必须相等；名字只作一致性核对：直接引用的列，SQLite 返回的名字按 name_key 一定等于那一列，
     # 不等说明这份结果不是这条 SQL 的，不下钻
     if len(result_columns) != len(columns) or any(
@@ -498,7 +498,7 @@ _CLAUSE_WORDS = frozenset({
 
 
 def tables_in(sql: str, tables: dict[str, list[str]]) -> list[str]:
-    """SQL 里出现的冻结表结构的表名（原样），按第一次出现的顺序去重。读法同 recognize，宁可多认（P4-SPEC 2.4）。
+    """SQL 里出现的冻结表结构的表名（原样），按第一次出现的顺序去重。读法同 recognize，宁可多认。
 
     每个带引号的名字、代码里的每个词都按 name_key 对表名：列名或别名恰好和某张表同名时会多出这张表，后果只是
     摘录里多一行说明；漏认的后果是裁判拿不到「原表写明的合计，不要相加」。不用 2 版的 `sql_tables`：它的读法和

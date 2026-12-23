@@ -1,6 +1,6 @@
 """证据面板、推演收「这次运行查到过的遮罩值」：只收确定取自遮罩列的值；按快照工件在进程里记下，不再每次都读一遍。
 
-复核发现（第 3 轮）：
+遮罩回归场景。
 - 收值按的是面板展示用的 hidden（宁可多遮）：SQL 认不准、整份遮的快照，hidden 是全部列，里面的区域名、金额都被收成
   遮罩值。之后任何查询步骤里展示的 SQL「WHERE region = '华东' AND amount > 12345.5」都显示成「已遮罩」，整份结果当输入
   的指标值等于这些数时也写「已遮罩」。现在只收确定取自遮罩列的那几列（_MaskSets.sure，同 masking 收值的口径），整份遮
@@ -118,8 +118,8 @@ async def test_values_of_a_snapshot_masked_whole_are_not_collected(engine_up, ma
     ("SELECT TRIM(c.phone) FROM customers c ORDER BY c.id", "TRIM(c.phone)"),
 ])
 async def test_values_of_an_unaliased_expression_over_every_column_are_collected(engine_up, mall, sql, column):
-    """复核第 4 轮：没起别名、表达式盖住全部结果列，SQL 认得出这一列取自遮罩列（按位置），不是认不准、整份算进来的：
-    算确定取自遮罩列（sure），值照收，之后别的查询步骤里写着的号码显示成「已遮罩」（第 3 轮一个值都收不到，号码原样显示）。"""
+    """没起别名、表达式盖住全部结果列，SQL 认得出这一列取自遮罩列（按位置），不是认不准、整份算进来的：
+    算确定取自遮罩列（sure），值照收，之后别的查询步骤里写着的号码显示成「已遮罩」。"""
     from app.api.evidence import _Masks, _Shown, _mask_sets
 
     art = await put(sql, [column], [[p] for p in PHONES])

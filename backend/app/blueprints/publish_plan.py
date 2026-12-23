@@ -731,7 +731,7 @@ _APP_PUBLISHED = ("enable_schedule", "grant", "first_run")
 
 
 def _where_we_stand(ctx: _Run, kind: str, message: str) -> str:
-    """停下时的白话原因前面说清现在的状态：工作流已发布、应用还没有；或者应用已经发布好了（补偿：发布撤不回，P1）。"""
+    """停下时的白话原因前面说清现在的状态：工作流已发布、应用还没有；或者应用已经发布好了（补偿：发布撤不回）。"""
     if kind in _PUBLISHED_NO_APP and "publish_workflow" in ctx.results and not message.startswith("工作流已经发布"):
         return f"工作流已经发布，应用还没有：{message}"
     if kind in _APP_PUBLISHED and not message.startswith("应用已经发布"):

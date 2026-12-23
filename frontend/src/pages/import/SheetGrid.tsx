@@ -79,7 +79,7 @@ const TINT: Record<string, string> = {
   outside_text: 'var(--text-faint)',
   ignored_column: 'var(--st-unreached)',
   hidden_excluded: 'var(--st-unreached)',
-  // 期 3：按配方忽略的行、区域外数字。与忽略的列同一族颜色：都是「有意不导入」
+  // 按配方忽略的行、区域外数字。与忽略的列同一族颜色：都是「有意不导入」
   ignored: 'var(--st-unreached)',
 }
 

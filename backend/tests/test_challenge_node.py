@@ -1132,7 +1132,7 @@ async def test_the_challenge_agent_never_sees_masked_values(monkeypatch, tmp_pat
 
 
 async def test_masked_values_written_into_the_rationale_are_masked_in_any_shape(monkeypatch, tmp_path):
-    """复核第 1 轮：报告取数把遮罩列改了名字选出来（buyer_phone AS 手机号），摘录按列名遮不住，反方 agent 看得到号码，
+    """报告取数把遮罩列改了名字选出来（buyer_phone AS 手机号），摘录按列名遮不住，反方 agent 看得到号码，
     把它换个写法写进理由（139-0000-0001、+86 139 0000 0002）。审稿记录里的理由正文、理由文档都换成「已遮罩」：值从这句
     挂的报告快照里按 SQL 认出来收（和审批质询收报告快照的办法一样），连同 agent 查询时在工具边界遮掉的值；同时报告
     快照里的值在反查之前就交给查询工具，agent 查到写着同一个号码的别的表时也看不到。以前理由原样存下、随运行封存。"""
@@ -1411,7 +1411,7 @@ async def test_the_node_refuses_the_same_bad_settings_at_run_time():
 
 
 def test_values_the_agent_found_are_masked_in_the_rationale_when_the_report_fills_the_cap(monkeypatch):
-    """复核第 2 轮：报告快照里的遮罩值收满了上限 SECRETS_MAX，反方 agent 查询时遮掉的号码照样认得出（agent 查到的先收）。
+    """报告快照里的遮罩值收满了上限 SECRETS_MAX，反方 agent 查询时遮掉的号码照样认得出（agent 查到的先收）。
     以前先收报告的值、满了就停，agent 查到的号码写进理由原样存下。"""
     from app.engine import masking
     from app.engine.evidence import compose_doc

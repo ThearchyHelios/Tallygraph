@@ -52,7 +52,7 @@ type Phase = 'pick' | 'uploading' | 'loading' | 'work' | 'confirm' | 'done' | 'f
 type View = 'draft' | 'result'
 
 const NAME_RE = /^[a-z][a-z0-9_]{0,40}$/
-/** 提交时遇到这些：试运行库已被消耗、作废或被改过，回到配方步骤重新试运行（期 3 加了并集、各期被改过的两种） */
+/** 提交时遇到这些：试运行库已被消耗、作废或被改过，回到配方步骤重新试运行（包括并集和各期被改过的情况） */
 const RERUN_CODES = new Set(['trial_required', 'trial_tampered', 'base_changed', 'name_taken', 'union_tampered', 'part_tampered'])
 /** 选择框收的扩展名，与 RECIPE_TEXT.pickFormats 的说法一致 */
 // CSV / TSV 也走配方（服务端 csv_grid 把它适配成一张「工作表」，名字固定为 CSV）
@@ -186,7 +186,7 @@ export function ImportWizard({ entry, taken = [], onClose, onCommitted, onChange
   const [confirmError, setConfirmError] = useState<string | null>(null)
   const [periodError, setPeriodError] = useState<string | null>(null)
   const [done, setDone] = useState<CommitOut | null>(null)
-  // 期 3：修复面板、框选、预览在网格上的「修改后」、按规则重新起草
+  // 修复面板、框选、预览在网格上的「修改后」、按规则重新起草
   const [fixOpen, setFixOpen] = useState<string | null>(null)
   const [selection, setSelection] = useState<GridSelection | null>(null)
   const [selAs, setSelAs] = useState<SelectionAs | null>(null)

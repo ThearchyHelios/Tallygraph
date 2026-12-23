@@ -7,7 +7,7 @@
 错过的触发（服务停机、进程卡住）：只看最近应触发的那一次——在宽限内补一次（kind=misfire），超出就记一条
 skipped_misfire；更早的积压只记一条跳过，不补。下一次一律推进到现在之后，不会醒来就把积压的一口气全发起。
 
-事件触发的任务（docs/design/orchestration-round/00-总方案.md §4）不在 fire_due 里：它们没有 next_run_at。每一拍发完到点的，
+事件触发的任务不在 fire_due 里：它们没有 next_run_at。每一拍发完到点的，
 接着派待派发事件（scheduler/outbox.dispatch_due）。调度关着时这一拍不存在，事件留在表里。
 
 **多进程只有一个进程当班**（app/cluster/leader.py）：循环在每个进程里都起，每一拍先看本进程当不当班，不当班这一拍什么都
@@ -142,7 +142,7 @@ async def dispatch_events(now: datetime | None = None) -> None:
 
 
 async def _decision_outcome_tick(now: datetime | None = None) -> list[str]:
-    """企业决策智能 Stage 7 闭环结果到期回填与自动采数扫描：
+    """企业决策结果到期回填与自动采数扫描：
     若决策单绑定了 `outcome_metric_bindings`，自动从实时指标/数据源采数并回写 Decision Drift；
     否则向事件总线与出站 Webhook 推送 `decision.outcome_due`。"""
     try:
@@ -286,7 +286,7 @@ async def process_due(now: datetime | None = None) -> None:
     """流程的一拍（app/process）：待办的提醒、升级、超时驳回（永不自动批准）；结果未知的写入按退避去查；
     上传了却一直没提交的文件过了时限清掉（app/files，每小时一次）；访问密钥的请求记录批量写库、过了保留期的清掉
     （auth/keys.py，每小时清一次：每个请求同步写一行会和运行抢 SQLite 的写锁，所以攒到这一拍写）；每天到点发待办汇总、
-    访问密钥到期前 7 天和 1 天各提醒一次（notify/digest.py，04 细案 B3：按日期认领、按审计去重，推送放在后台，不拖这一拍）；
+    访问密钥到期前 7 天和 1 天各提醒一次（notify/digest.py）；
     已结束超过保留期的问数据轮次整轮删事件日志（chat/log.purge_tick，每小时一次）。
     各自出错只记日志：这一拍出错不该让调度循环停下，下一拍照常再查。"""
     from app.auth import keys

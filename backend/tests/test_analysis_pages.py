@@ -1,7 +1,7 @@
-"""分析结论在两份自包含页面里的渲染（第 1 波 W1-b）：报告导出（report_export/runtime.js）点开判定语、分析范围里的编号；
+"""分析结论在两份自包含页面里的渲染：报告导出（report_export/runtime.js）点开判定语、分析范围里的编号；
 可验证报告（bundle/verifier.js）点开判定语看分析结论一节、正文后面的分析范围。
 
-浏览器里的完整检查（check-report-export、check-bundle）第 2 波由编排者跑；这里在 node 里用一个最小的 DOM 替身把两份脚本
+浏览器里的完整检查（check-report-export、check-bundle）单独运行；这里在 node 里用一个最小的 DOM 替身把两份脚本
 真正跑一遍，挡住渲染分析结论那几步时的脚本错误（引用了不存在的文案、函数），并核对面板里写出来的字。
 """
 from __future__ import annotations

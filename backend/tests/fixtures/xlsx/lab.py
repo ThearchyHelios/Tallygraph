@@ -1,7 +1,7 @@
 """9.3 的实验室难缠用例，按 xlsx-lab/case*.py 的结构重写成合成夹具：地区、产品、人名一律换成假名。
 
 各函数返回 (xlsx 字节, 文件名)，不写磁盘。openpyxl 写不出来的形态（公式缓存值、XlsxWriter 式的「缓存为 0 加
-打开时重算」）在压缩包层面补。期望（规则草稿 → 试运行）见 P2-SPEC 9.3，WP-7 验收。
+打开时重算」）在压缩包层面补。期望（规则草稿 → 试运行）见配方集成测试。
 """
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ def _variant(v: str, allowed: tuple[str, ...]) -> str:
     return v
 
 
-#: c01 挪位（shift）时，表的上方另加的两行说明（不含数字：只让「挪了位置」这一件事不同，P3-SPEC 11.1）
+#: c01 挪位（shift）时，表的上方另加的两行说明（不含数字：只让「挪了位置」这一件事不同）
 C01_SHIFT_NOTES = ("说明：本表为合成测试数据", "说明：口径与上月相同")
 
 
@@ -49,9 +49,9 @@ def c01(variant: str = "literal", *, shift: tuple[int, int] = (0, 0)) -> tuple[b
     literal：合计写死；uncached：合计是公式、没有缓存值（openpyxl 直接写出的样子）；cached：补上缓存值。
     期望：列表块 + total_row(pick=合计, keep_as)；区域外含数字的文字只有 C1、C3 两格（outside_digits ×2）。
 
-    shift=(行, 列)（期 3，框选回放验收 4.6 第 2 条）：整张表（含 C1:C3 的标题、单位、编制行和下方的备注、
+    shift=(行, 列)（框选回放）：整张表（含 C1:C3 的标题、单位、编制行和下方的备注、
     合计公式的引用）整体往下挪若干行、往右挪若干列；往下挪了 2 行及以上时，第 1、2 行另加两行不含数字的说明
-    （C01_SHIFT_NOTES，写在挪位后的首列）。shift=(3, 2) 时表头落在 E8。默认 (0, 0) 与期 2 逐字节相同。
+    （C01_SHIFT_NOTES，写在挪位后的首列）。shift=(3, 2) 时表头落在 E8。默认 (0, 0) 与旧版逐字节相同。
     """
     variant = _variant(variant, C01_VARIANTS)
     dr, dc = shift

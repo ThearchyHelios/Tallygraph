@@ -44,7 +44,7 @@ PROVIDER_LEFT_FIX = "；也可在各条问题下方选择改用的模型接入"
 
 
 class WorkflowOrigin(BaseModel):
-    """新工作流出自哪次运行、哪段对话、哪一轮（next-round 02 做法 9）：问数据的「在画布里打开」带上它，和从运行提取（/copilot/
+    """新工作流出自哪次运行、哪段对话、哪一轮：问数据的「在画布里打开」带上它，和从运行提取（/copilot/
     from-run）记成同一个形状 {run_id, conversation_id?, turn_id?}。「口径 → 来源问题」、认证队列的「在画布里打开过」都读它。"""
 
     run_id: str = Field(min_length=1, max_length=32)
@@ -415,7 +415,7 @@ class VersionDetailOut(VersionOut):
     catalog_versions: dict[str, Any] | None = None
     #: 发布之后目录有变化的表：[{source, source_id, table, label, published, current, impact}]
     catalog_changes: list[dict[str, Any]] = Field(default_factory=list)
-    #: 发布时记下的表结构版本 {源名: {表名: 结构版本}}（只记写死的 SQL 直接引用的表，next-round 03 B1）；记录之前发布的为 null
+    #: 发布时记下的表结构版本 {源名: {表名: 结构版本}}（只记写死的 SQL 直接引用的表）；记录之前发布的为 null
     schema_versions: dict[str, Any] | None = None
     #: 发布之后结构版本变了的表：[{source, source_id, table, label, published, current, removed, changes, more}]
     schema_changes: list[dict[str, Any]] = Field(default_factory=list)
@@ -644,7 +644,7 @@ async def commit_publish(session: AsyncSession, workflow: Workflow, snapshot: Wo
 
     spec = GraphSpec.model_validate(snapshot.graph)
     capabilities = await capability_versions_for(session, graph_tool_names(snapshot.graph))
-    # 发布时的目录版本、表的结构版本（next-round 03 B1）：也是这一版图上的读取，先算好
+    # 发布时的目录版本、表的结构版本：也是这一版图上的读取，先算好
     catalog = await catalog_versions_for(session, spec)
     schema = await schema_versions_for(session, spec)
     # 发布依据（K07）：清单工件由另一个会话按内容寻址写下，所以必须在改这一版之前做（上面那句注释同一个道理，
@@ -672,12 +672,12 @@ async def commit_publish(session: AsyncSession, workflow: Workflow, snapshot: Wo
     workflow.published_by = actor
     # 发布事件和版本行上的最新投影同一个事务提交：发布这一步没提交，事件也不会落（「发布失败无事件」）
     await session.commit()
-    # 口径账本（next-round 02 做法 8）：从问数据固化出的口径发布了，来源运行在后台按它补比一次（不挡发布）
+    # 口径账本：从问数据固化出的口径发布了，来源运行在后台按它补比一次（不挡发布）
     from app.ledger import recall as ledger_recall
     from app.ledger.certify import after_publish
 
     after_publish(workflow.id, workflow.origin)
-    # 口径召回（next-round 02 做法 7、拍板 L6）：用过旧版本的答案在后台按计划排队重算（每次最多 recall_limit 组），失败不影响发布
+    # 口径召回：用过旧版本的答案在后台按计划排队重算（每次最多 recall_limit 组），失败不影响发布
     ledger_recall.after_publish(workflow.id, snapshot.version, actor)
     return {
         "ok": True,
@@ -697,7 +697,7 @@ async def commit_publish(session: AsyncSession, workflow: Workflow, snapshot: Wo
 @router.get("/{workflow_id}/recall-preview")
 async def recall_preview(workflow_id: str, version: int | None = None,
                          session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
-    """发布弹窗的召回预告（next-round 02 做法 7、8）：把 version（缺省是最新保存的那一版）发布成新版本之后，旧版本被多少问数
+    """发布弹窗的召回预告：把 version（缺省是最新保存的那一版）发布成新版本之后，旧版本被多少问数
     回答、导出、定时任务、应用用过，预计自动重算几组，超出上限的几组（「另有 M 组未重算」），不能重算的原因各几组。和发布之后
     真的召回走同一份计划（ledger/recall.build_plan），规模一致。只读，不发起。"""
     from app.ledger import recall as ledger_recall
@@ -808,7 +808,7 @@ async def check_graph(session: AsyncSession, graph: Any, level: str) -> dict[str
     providers = await _providers(session, spec)
     with with_subgraphs(await load_subgraphs(session, spec)):
         out = check(spec, level=level, versions=versions, cards=cards, checkers=checkers, providers=providers)
-    # 这一版直接引用的表上还没处理的结构变化（next-round 03 B1）：发布弹窗照别的警告一样列出来，不拦发布
+    # 这一版直接引用的表上还没处理的结构变化：发布弹窗照别的警告一样列出来，不拦发布
     out["issues"] = [*out["issues"], *await open_structure_issues(session, spec)]
     return out
 

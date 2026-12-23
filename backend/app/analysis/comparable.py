@@ -1,4 +1,4 @@
-"""可比性检查（细案 01 §6）：比两期之前先确认能比。三处用到：agent 单独调用（analysis_comparable）；变化拆解给了两份快照时
+"""可比性检查：比两期之前先确认能比。三处用到：agent 单独调用（analysis_comparable）；变化拆解给了两份快照时
 先做；口径卡跨两份查询算环比、同比时自动做（入口经 run 调）。波动基线、趋势判本期完整用这里的 span_coverage。
 
 五项检查，每项 pass / warn / fail / unknown（unknown 只写「核对不了」，不判不可比）：

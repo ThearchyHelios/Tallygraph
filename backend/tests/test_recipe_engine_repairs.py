@@ -1,13 +1,13 @@
-"""配方执行器的期 3 改动（P3-SPEC 9.2、3.1、3.2、第 8 节遗留项 4、11.3 WP-1、11.4 WP-1 守卫点）。
+"""配方执行器的排除行和修复建议。
 
 - 三种忽略规则（ignore_rows / ignore_columns / ignore_outside）的执行语义，以及「只忽略命中的」这几条守卫点；
 - 修复按钮的参数 Problem.fix_args：每个有修复按钮的 code 一个形状断言，另有一组用特征数 987654 放在数据格里，
   断言任何 fix_args 都不含它；
 - 区域标记带块 id，按块合矩形；
 - 回执里「排除的行」的六种原因及其行号、格数；
-- 没用新字段的配方，D00 构建库与期 2 逐字节相同（期 2 基线由 WP-0 在 2d5e50f 上算好，见 p2_baseline.json）。
+- 没用新字段的配方，D00 构建库与旧版逐字节相同（旧版基线在 2d5e50f 上算好，见 legacy_recipe_baseline.json）。
 
-夹具一律现造：期 2 引擎测试的 flow_book / sales_book，加上 fixtures/xlsx 的漂移夹具（假名、随机数）。
+夹具一律现造：旧版引擎测试的 flow_book / sales_book，加上 fixtures/xlsx 的漂移夹具（假名、随机数）。
 """
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ from tests.test_recipe_engine_list import SHEET as LS
 
 N = 987654
 SEP = dt.date(2026, 9, 1)
-BASELINE = json.loads((Path(__file__).parent / "fixtures" / "recipes" / "p2_baseline.json").read_text(encoding="utf-8"))
+BASELINE = json.loads((Path(__file__).parent / "fixtures" / "recipes" / "legacy_recipe_baseline.json").read_text(encoding="utf-8"))
 
 
 def run(book: tuple[bytes, str], recipe: dict[str, Any], db: str | None = None, **kw: Any) -> Extraction:
@@ -61,7 +61,7 @@ def excluded(ex: Extraction) -> list[dict[str, Any]]:
 
 
 def flow_with(**block: Any) -> dict[str, Any]:
-    """参考配方，交叉表块上加期 3 的字段（ignore_rows / ignore_columns）。"""
+    """参考配方，交叉表块上加字段（ignore_rows / ignore_columns）。"""
     data = copy.deepcopy(FLOW)
     data["sheets"][0]["blocks"][0].update(block)
     return data
@@ -79,11 +79,11 @@ def _set(**cells: Any):
 
 
 # ==========================================================================
-# 期 2 基线：没用新字段的配方，库与期 2 逐字节相同
+# 旧版基线：没用新字段的配方，库与旧版逐字节相同
 # ==========================================================================
 
 
-def test_d00_build_is_byte_identical_to_phase_2(tmp_path):
+def test_d00_build_is_byte_identical_to_legacy_build(tmp_path):
     raw, name = flow_workbook(dt.date(2026, 8, 1), 31)
     assert name == BASELINE["fixture"]["file_name"]
     db = tmp_path / "d00.db"
@@ -97,7 +97,7 @@ def test_d00_build_is_byte_identical_to_phase_2(tmp_path):
 
 
 def test_rules_whose_anchors_do_not_appear_change_nothing(tmp_path):
-    """锚点在某一期没出现：什么也不忽略、也不报错，库和期 2 一样（9.2「锚点在某一期没出现就什么也不忽略」）。"""
+    """锚点在某一期没出现：什么也不忽略、也不报错，库和旧版一样（9.2「锚点在某一期没出现就什么也不忽略」）。"""
     data = flow_with(ignore_rows=[rule("label", "补录（人次）")], ignore_columns=[rule("header", "合计")])
     data["sheets"][0]["ignore_outside"] = [rule("anchor", "补录说明")]
     raw, name = flow_workbook(dt.date(2026, 8, 1), 31)
@@ -122,7 +122,7 @@ def test_problem_fix_table_follows_spec_3_1():
         "axis_extra_cells": "ignore_cells", "column_extra": "ignore_cells", "row_unclaimed": "ignore_cells",
         "outside_number": "ignore_cells", "hidden_rows": "declare_hidden", "hidden_cols": "declare_hidden",
         "sheet_missing": "rename_sheet",
-        # 期 5：没配小计的列表里像小计的行
+        # 没配小计的列表里像小计的行
         "subtotal_suspect": "declare_subtotals"}
     assert set(recipe_engine.PROBLEM_FIX.values()) <= set(FIX_KINDS)
     # edit_members 只来自静态校验；cell_unclaimed、rows_after_stop 没有修复按钮
@@ -299,7 +299,7 @@ def test_no_fix_for_single_cells_rows_after_stop_and_overflow(monkeypatch):
 def test_row_unclaimed_offers_the_ignore_button_only_for_a_text_label():
     """row_unclaimed 的修复只有「按行标签忽略」（3.1）。标签是文字时给按钮，提示与按钮一致、不再让人把标签加进
     分段（那条路认领不到隔了空行的这一行）；标签是数或像数的文字时没有能写进配方的锚点：不给按钮（fix 与
-    fix_args 都为空），提示也不提按标签忽略（评审意见：原来给了 raw 为 null 的按钮，点了写不进 IgnoreRow）。"""
+    fix_args 都为空），提示也不提按标签忽略（原来给了 raw 为 null 的按钮，点了写不进 IgnoreRow）。"""
     (p,) = problems(run(flow_book(days=3, edit=_set(B32="补录（人次）", C32=5)), FLOW), "row_unclaimed")
     assert p.fix == "ignore_cells" and p.fix_args["labels"] == [{"raw": "补录（人次）", "cell": f"{FS}!B32"}]
     assert "按行标签忽略" in p.message and "添加到某个分段" not in p.message
@@ -504,7 +504,7 @@ def _with_list_below(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def test_crosstab_ignore_columns_stop_at_the_blocks_own_rows_above_a_list(tmp_path):
-    """评审意见：数据区底部只按本块自己的行算。表下另有一张列表、列范围盖到被忽略的列时，原来按整张表的数据行
+    """数据区底部只按本块自己的行算。表下另有一张列表、列范围盖到被忽略的列时，原来按整张表的数据行
     取底部、又赶在列表之前认领，被忽略的列一直认领到列表的最后一行，列表再认领就报 segment_overlap（结构类、
     没有修复按钮）。现在按表头忽略的列只到交叉表最后一个数据行，列表照常导入，F 列上列表的格归列表。"""
     got: dict[str, int] = {}
@@ -513,7 +513,7 @@ def test_crosstab_ignore_columns_stop_at_the_blocks_own_rows_above_a_list(tmp_pa
         got["n"] = _total_column(ws)
         _list_below(ws)
     book = flow_book(days=3, edit=edit)
-    # 期 2 配方：只报多出的列（它的修复按钮正是「按表头忽略」）
+    # 旧版配方：只报多出的列（它的修复按钮正是「按表头忽略」）
     assert codes(run(book, _with_list_below(copy.deepcopy(FLOW)))) == {"axis_extra_cells"}
     db = str(tmp_path / "list.db")
     ex = run(book, _with_list_below(flow_with(ignore_columns=[rule("header", "合计")])), db)
@@ -608,7 +608,7 @@ def test_region_marks_carry_the_block_id():
 
 
 def test_regions_of_different_blocks_are_not_merged():
-    """并排的两张列表（中间隔一空列）：期 2 的值区合成一个矩形，期 3 按块分开。"""
+    """并排的两张列表（中间隔一空列）：值区按块分开，不能合成一个矩形。"""
     raw, fn = lab.c08("side")
     data = {"recipe_format": "agentlab-recipe/2", "sheets": [{"id": "s", "match": {"name": "并排"}, "blocks": [
         {"id": "左表", "layout": "list", "table": "地区金额",
@@ -642,7 +642,7 @@ def test_stream_and_grid_agree_on_blocks_and_excluded_rows(monkeypatch):
 
 
 # ==========================================================================
-# 排除的行：六种原因（遗留项 4、L4）
+# 排除的行：六种原因
 # ==========================================================================
 
 

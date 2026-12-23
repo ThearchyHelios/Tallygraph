@@ -50,7 +50,7 @@ FORMAL_GRAPH_LOCKED = "formal_graph_locked"
 ACTION_UNRESOLVED = "action_unresolved"
 RUN_REJECTED = "run_rejected"
 
-#: 运行为什么结束在 cancelled（Run.end_reason，docs/design/next-round/00-总方案.md X9）
+#: 运行为什么结束在 cancelled（Run.end_reason）
 END_REJECTED = "rejected"
 END_STOPPED = "stopped"
 #: 被驳回的运行不能继续运行：从断点重跑会读到同一个驳回答复、再停在同一处
@@ -1296,12 +1296,12 @@ class RunManager:
             await bus.close(run_id)
         if app_id and (status in ("succeeded", "failed") or end_reason == END_REJECTED):
             # 应用实例结束、失败：按应用订阅推送（app/notify/service.py）。放到后台，接收端慢不拖着收尾。被驳回的走
-            # 「实例结束」（next-round X6）：发起人要知道结果，订阅「实例失败」的人盯的是故障；手动停止的不推，同以前
+            # 「实例结束」：发起人要知道结果，订阅「实例失败」的人盯的是故障；手动停止的不推，同以前
             from app.notify.service import notify_run, spawn
 
             spawn(notify_run(run_id, "run.failed" if status == "failed" else "run.finished"))
         if status == "succeeded":
-            # 口径账本（docs/design/next-round/02-口径账本.md 做法 2）：探索运行成功结束、封存完，拿这次执行的 SQL 和已发布口径
+            # 口径账本：探索运行成功结束、封存完，拿这次执行的 SQL 和已发布口径
             # 比对。和通知同一个位置、同样放到后台：比对是 CPU 活，在线程里限时限并发，不拖着收尾；结果追加在封存之后
             from app.ledger import match as ledger_match
 

@@ -531,7 +531,7 @@ async def _open(run_id: str, ask: Ask) -> _Opening:
         raise _invalid(DOC_TAMPERED, "report")
     if report.doc is None:
         raise _invalid(DOC_MISSING, "report")
-    # 带期 4 标记的文档才让摘录取得到哈希链上的清单，和按需裁判同一个口径
+    # 带来源追溯标记的文档才让摘录取得到哈希链上的清单，和按需裁判同一个口径
     loader = _sealed_loader(sealed, chain=report.doc.get("provenance") == DOC_PROVENANCE)
     return _Opening(run_id=run_id, mode="sealed", title=title, versions=versions, events=list(sealed.events),
                     doc=report.doc, loader=loader, seal=(sealed.run_manifest_seq, sealed.manifest_hash),
@@ -622,7 +622,7 @@ def _table_text(block: dict[str, Any], markdown: str) -> str:
 
 def _excerpts(doc: dict[str, Any], catalog: dict[str, Any], cand: judging.Candidate, loader: Callable[[str], Any],
               masked: dict[str, Any], mask: ExcerptMask | None = None) -> list[str]:
-    """这句挂的每件证据的摘录：和 judge.prepare 一样逐件摘（带期 4 标记的文档多来历行），指向原报告编号的写法标上
+    """这句挂的每件证据的摘录：和 judge.prepare 一样逐件摘（带来源追溯标记的文档多来历行），指向原报告编号的写法标上
     「原报告」——agent 自己的查询也编 Q1、Q2…，不分开的话会把它们混成一回事。
     摘录先遮，模型从任务里也看不到遮罩值（mask，见 ExcerptMask）：数据源遮罩的列、按 SQL 认出改了名字的
     （buyer_phone AS 手机号）不给；文字格、SQL 里的字符串和注释里的遮罩值按值换成「已遮罩」，换了写法的号码也认，和遮罩列

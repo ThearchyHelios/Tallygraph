@@ -34,7 +34,7 @@ export interface WebhookForm {
 }
 
 /**
- * 事件触发的设置（docs/design/orchestration-round/00-总方案.md §4）。对象按事件种类：表格、数据源、上游工作流都记在 subjectId，
+ * 事件触发的设置。对象按事件种类：表格、数据源、上游工作流都记在 subjectId，
  * 交上去时按种类写成 source_id / workflow_id。过滤只在对应的事件种类上交：期次给上传表格，应用、来源给上游工作流
  */
 export interface TriggerForm {

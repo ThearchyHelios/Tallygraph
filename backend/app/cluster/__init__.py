@@ -1,4 +1,4 @@
-"""多进程协调（docs/design/orchestration-round/00-总方案.md §5 W2-b）：应用库是 PostgreSQL 时可以起几个工作进程（uvicorn
+"""多进程协调：应用库是 PostgreSQL 时可以起几个工作进程（uvicorn
 --workers N，或者几个容器指着同一个库、同一个数据目录），SQLite 只支持单进程。
 
 - identity：这个进程是谁（OWNER）；workers：登记、租约、谁还活着；state：手上的那一份「谁还活着」

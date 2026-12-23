@@ -6,9 +6,9 @@
 3. 用 AgentLab 自己的剖析（catalog_profile.profile_table，目录读写换成内存里的）逐表剖析，经只读连接、守卫、单条时限，
    和线上走的是同一条路；
 4. 直接跑取值观察要用的新查询（按日行数、时间窗口里的取值分布、块采样、最新业务日期）；
-5. 对象索引的字典查询（第 2 波，data/source_objects.list_objects：MySQL information_schema.TABLES、PostgreSQL pg_class 加
+5. 对象索引的字典查询（data/source_objects.list_objects：MySQL information_schema.TABLES、PostgreSQL pg_class 加
    obj_description、Oracle ALL_OBJECTS 加 ALL_TAB_COMMENTS）：走字典查询（不退回 Inspector）、类型、注释、行数估算对得上；
-6. 取值观察的四类检查（第 3 波，data/catalog_profile_observe）经剖析引擎跑一遍（只观察，目录读写换成内存里的）：行数、
+6. 取值观察的四类检查（data/catalog_profile_observe）经剖析引擎跑一遍（只观察，目录读写换成内存里的）：行数、
    码值观察（小表整表、大表 PG / Oracle 块采样、MySQL 按存储顺序的前 N 行）、最新业务日期（大表业务日期列打头有索引）；
 7. 断言：所有查询零报错（留痕里没有超时、失败、守卫拒），每个结论和下面按夹具定义手算的一致。
 
@@ -394,7 +394,7 @@ async def run_target(t: Target) -> None:
             check(total <= N_EVENTS_OLD + N_EVENTS_NEW, f"块采样跑得通（取到 {total} 行）")
         else:
             check(sampled is None, "MySQL / MariaDB 没有块采样，照实返回 None")
-        # ---- 对象索引的字典查询（第 2 波）
+        # ---- 对象索引的字典查询
         index = await source_objects.list_objects(source, None)
         found = {o.name: o for o in index.objects}
         check(index.method == "dictionary" and index.note is None,
@@ -408,7 +408,7 @@ async def run_target(t: Target) -> None:
         est = found["events"].est_rows
         check(est is None or est > 0, f"对象索引的行数估算（做过统计的表）：{est}")
 
-        # ---- 取值观察（第 3 波）：只观察，经剖析引擎、只读守卫、单条时限
+        # ---- 取值观察：只观察，经剖析引擎、只读守卫、单条时限
         paid = _key(orders, "paid_at")
         obs_notes = {
             "orders": {"business_date": {"value": {"column": paid}, "source": "human", "status": "confirmed"},

@@ -1,4 +1,4 @@
-// 可点击证据（第一期：数字层）的回归检查：报告文档逐段渲染、证据面板、键盘、读屏、
+// 可点击证据（数字层）的回归检查：报告文档逐段渲染、证据面板、键盘、读屏、
 // 减少动效、窄栏，以及旧契约「按位置标记」和没有 _evidence 的旧回答。
 //
 // 守的是这些「看着没坏、其实用不了」的地方：两种状态的下划线长得一样（去掉颜色就分不
@@ -25,23 +25,23 @@ const CHROME = process.env.CHROME_PATH
 const SHOTS = process.env.EVIDENCE_SHOTS
 const root = new URL('..', import.meta.url).pathname
 const fx = JSON.parse(readFileSync(`${root}frontend/src/run/__tests__/evidence-doc.json`, 'utf8'))
-// 第二期：报告直接引用查询单元格、整表，口径卡的输入核对到 agent 字段和查询快照。文档同样是
+// 报告直接引用查询单元格、整表，口径卡的输入核对到 agent 字段和查询快照。文档同样是
 // compose_doc 真跑出来的（查询快照走 loader），片段接口的答复按方案第 5 节和 NOTES-A2 的形状拼
 const fxq = JSON.parse(readFileSync(`${root}frontend/src/run/__tests__/evidence-query.json`, 'utf8'))
-// 第三期：表名字段名（反引号里的、标记的、自动链接的）、可疑实体、核对不了的名字、逐字引文，
+// 表名字段名（反引号里的、标记的、自动链接的）、可疑实体、核对不了的名字、逐字引文，
 // 以及没有契约的旧运行按数值猜的候选。文档和猜测都是后端真跑出来的（compose_doc / guess_sources）
 const fxe = JSON.parse(readFileSync(`${root}frontend/src/run/__tests__/evidence-entity.json`, 'utf8'))
-// 第四期：结论句裁判。文档由 compose_doc 真跑，候选句由 judge.prepare 真跑，判定是剧本（模拟裁判模型），
+// 结论句裁判。文档由 compose_doc 真跑，候选句由 judge.prepare 真跑，判定是剧本（模拟裁判模型），
 // 经 judge 的 summarize / apply_judgement 写回：正式运行（节点里判好的）、探索运行（按需）、没开裁判的探索运行
 const fxj = JSON.parse(readFileSync(`${root}frontend/src/run/__tests__/evidence-judge.json`, 'utf8'))
-// 裁判拆档（JR）：证据相矛盾、证据不足（写明缺什么）、讲方法的句子、裁判模型和写作模型相同、模型不在价格表里。
+// 裁判拆档：证据相矛盾、证据不足（写明缺什么）、讲方法的句子、裁判模型和写作模型相同、模型不在价格表里。
 // 文档由 compose_doc 真跑、证据链由 api/evidence.py 的 _chain 真跑；判定和表名实体步骤的 fields 照前后端接口约定写
 const fxv = JSON.parse(readFileSync(`${root}frontend/src/run/__tests__/evidence-verdict.json`, 'utf8'))
 const JUDGE_SETS = [fxj.formal, fxj.explore, fxj.plain, fxv.formal, fxv.explore]
-// Excel 导入期 4：推断的来源。文档由 compose_doc 真跑（带文档标记），片段答复由 _chain 真跑，推断来源的答复按契约
-// （backend/app/data/provenance_types.py）拼；cases 写明每个场景是哪个片段、片段文字、覆盖 P4-SPEC 4.4 的哪几条
+// Excel 导入：推断的来源。文档由 compose_doc 真跑（带文档标记），片段答复由 _chain 真跑，推断来源的答复按契约
+// （backend/app/data/provenance_types.py）拼；cases 写明每个场景是哪个片段、片段文字、覆盖的场景
 const fxp = JSON.parse(readFileSync(`${root}frontend/src/run/__tests__/evidence-provenance.json`, 'utf8'))
-// 分析能力一轮：分析结论（判定语、具名的数、结果表的格）、说法违规、系统写的分析范围、口径卡指标上的两期可比性。文档、片段接口、
+// 分析结果：分析结论（判定语、具名的数、结果表的格）、说法违规、系统写的分析范围、口径卡指标上的两期可比性。文档、片段接口、
 // 证据图、审计、分析范围每个编号的出处链（GET …/evidence/analyses/{alias}）都是真后端答的（/tmp/agentlab-fix/w2c 的录制脚本）
 const fxa = JSON.parse(readFileSync(`${root}frontend/src/run/__tests__/evidence-analysis.json`, 'utf8'))
 const FXA = [fxa.agent, fxa.card, fxa.metric]
@@ -83,17 +83,17 @@ function judgeReply(set, body) {
 }
 
 /**
- * 伪造证据相关的 GET；片段请求记账（缓存：同一个片段点两次只取一次）。四期：按需裁判的 POST 也在这里认
+ * 伪造证据相关的 GET；片段请求记账（缓存：同一个片段点两次只取一次）。按需裁判的 POST 也在这里认
  * （记进 hits 的 judge:<运行>:<句子>），别的非 GET 一律拦掉。judge 给了就用它答（改坏验证、触顶、出错）；
  * segPatch 给了就改片段接口的答复（比如 on_demand 说运行还没封存）。
  *
- * Excel 导入期 4：推断来源接口（…/segments/<id>/provenance）在片段正则之前单独认，不分运行、不分夹具，一律记成
+ * Excel 导入：推断来源接口（…/segments/<id>/provenance）在片段正则之前单独认，不分运行、不分夹具，一律记成
  * prov:<运行>:<片段>——片段正则以 $ 结尾认不出它，落到 r.continue() 会得到一个没有机读码的 404，界面按「老服务端」
  * 三节都不画，只看 DOM 的断言不论前端发没发请求都会过。推断来源夹具的运行按 provenance[<片段>] 作答，其余一律回
  * 可识别的哨兵（418，harness_unexpected_provenance），界面会画出「未能获取推断的来源」。prov 给了就由它改答复
  * （prov(运行, 片段, 默认答复) → {status?, json} 或它的 Promise：延迟、出错、老服务端）
  *
- * 期 4：graph 给了就由它改四期夹具（结论句裁判那几份）的证据图答复（graph(夹具, 证据图拷贝) → 证据图），并把每次请求
+ * graph 给了就由它改结论句裁判夹具的证据图答复（graph(夹具, 证据图拷贝) → 证据图），并把每次请求
  * 记成 graph:<运行>（数得出同一次运行取了几回）；不给时照夹具答、不记
  */
 async function routed(page, { judge = null, segPatch = null, prov = null, graph = null } = {}) {
@@ -145,7 +145,7 @@ async function routed(page, { judge = null, segPatch = null, prov = null, graph 
       return r.fulfill({ json: fxp.artifacts[art] })
     }
     if (art && FXP_MANIFESTS.has(art)) return r.fulfill({ status: 404, json: { detail: '工件不存在' } })
-    // 四期的报告工件：问数据页的答案（Output → EvidenceField）按工件 id 取文档
+    // 结论句裁判的报告工件：问数据页的答案（Output → EvidenceField）按工件 id 取文档
     const jart = JUDGE_SETS.find((x) => url.pathname === `/api/artifacts/${x.doc_artifact}`)
     if (jart) return r.fulfill({ json: { id: jart.doc_artifact, content: jart.doc } })
     // 裁判拆档：讲方法的句子在「挂的依据」下列出 SQL，取的是查询快照工件
@@ -178,7 +178,7 @@ async function routed(page, { judge = null, segPatch = null, prov = null, graph 
       }
     }
     const seg = url.pathname.match(/\/api\/runs\/([^/]+)\/evidence\/segments\/([^/]+)$/)
-    // 按运行认夹具：第一期、第二期（查询链）、第三期（实体、引文）各有自己的片段
+    // 按运行认夹具：数字、查询链、实体和引文各有自己的片段
     const set = url.pathname.includes(`/runs/${fxq.run_id}/`) ? fxq : url.pathname.includes(`/runs/${fxe.run_id}/`) ? fxe : fx
     if (seg) {
       hits.push(`${set === fxq ? 'q:' : set === fxe ? 'e:' : ''}${decodeURIComponent(seg[2])}`)
@@ -212,7 +212,7 @@ async function open(url, { w = 1280, h = 1000, reduced = false, patchQuery = nul
   const hits = await routed(page, { judge, segPatch, prov, graph })
   // 打开页面之前再挂的路由（排在 routed 前面，认不出的交回 routed）：报告一挂上就取这次运行的证据图，换答复得赶在那之前
   if (before) await before(page)
-  // 预览页直接 import 第二期夹具（vite 把 JSON 当模块给）：要一份改过的文档时把那个模块换掉
+  // 预览页直接 import 查询链夹具（vite 把 JSON 当模块给）：要一份改过的文档时把那个模块换掉
   if (patchQuery) {
     await page.route((u) => new URL(u).pathname.endsWith('/run/__tests__/evidence-query.json'), (r) =>
       r.fulfill({ contentType: 'application/javascript', body: `export default ${JSON.stringify(patchQuery(structuredClone(fxq)))}` }))
@@ -614,7 +614,7 @@ await section('analysis', '分析结论：判定语、具名的数、结果表�
   check('计算一步：关键数的代入式照服务端', (await calc.locator('[data-ev-analysis-formulas]').innerText()).includes('华东的占比 = 华东的变化 ÷ 总变化 = -300 ÷ （-340） = 88.2%'))
   check('……具名的数、结果表（表头是给人看的列名）', await calc.locator('[data-ev-analysis-value="top_share"]').count() === 1
     && (await calc.locator('[data-ev-analysis-table] th').allInnerTexts()).join('、').includes('占变化的比重'))
-  // 第 2 波 S1：占比、变化率按百分数显示（以前照原样写 0.8823529412），空格写「—」不写 null
+  // 占比、变化率按百分数显示（以前照原样写 0.8823529412），空格写「—」不写 null
   check('……具名的数按结论记的格式写：占比 88.2%，不是 0.8823529412',
     (await calc.locator('[data-ev-analysis-value="top_share"]').innerText()).includes('88.2%')
     && !(await calc.locator('[data-ev-analysis-value="top_share"]').innerText()).includes('0.88'))
@@ -639,7 +639,7 @@ await section('analysis', '分析结论：判定语、具名的数、结果表�
   check('分析结论的数不走口径账本：没有「口径」一步', await p.locator('[data-ev-ledger]').count() === 0)
   check('面板底下写服务端的说明（判定只说明变化来自哪里）', (await p.locator('[data-ev-analysis-note]').innerText()).includes('判定只说明变化来自哪里'))
 
-  // 没写换算的具名的数、结果表的格：按结论记的格式显示（第 2 波 S1），正文、出处链、整表一致
+  // 没写换算的具名的数、结果表的格：按结论记的格式显示，正文、出处链、整表一致
   for (const [sid, text] of [['s19', '-30.0%'], ['s21', '88.2%'], ['s23', '88.2%']]) {
     check(`没写换算的 ${sid === 's23' ? '具名的数 [[a:A1.top_share]]' : '结果表的格 [[v:A1.r0.' + (sid === 's19' ? 'pct' : 'share') + ']]'}按结论记的格式显示 ${text}`,
       (await box.locator(`[data-seg="${sid}"]`).innerText()) === text, await box.locator(`[data-seg="${sid}"]`).innerText())
@@ -854,8 +854,8 @@ await section('integrity', '证据接口复核出问题：醒目写出来，不�
 })
 
 /**
- * 组件预览页，一期夹具那份报告（#evidence-wide）的片段接口按 answer(segId, 夹具里那一份的拷贝) 回：返回对象就当 200，
- * 返回数字就当那个状态码。它的证据图按 graph(夹具拷贝) 回。在打开页面之前挂上：报告一挂上就会取证据图（期 4 起正文
+ * 组件预览页，数字夹具那份报告（#evidence-wide）的片段接口按 answer(segId, 夹具里那一份的拷贝) 回：返回对象就当 200，
+ * 返回数字就当那个状态码。它的证据图按 graph(夹具拷贝) 回。在打开页面之前挂上：报告一挂上就会取证据图（正文
  * 要它带的反方审稿标记），换答复晚了，取回来缓存住的就是换之前那一份。别的请求照 routed 答
  */
 async function probe(answer, { graph = (g) => g } = {}) {
@@ -975,7 +975,7 @@ await section('fields', '成果字段取文档：别的运行写的、没记正�
 })
 
 // ---------------------------------------------------------------------------
-// 第二期：查询步骤、输入来源、整表、口径卡来源（夹具 evidence-query.json）
+// 查询步骤、输入来源、整表、口径卡来源（夹具 evidence-query.json）
 // ---------------------------------------------------------------------------
 const Q = '#evidence-query'
 const QN = '#evidence-query-narrow'
@@ -983,7 +983,7 @@ const QN = '#evidence-query-narrow'
 const qseg = (text, nth = 0) => Object.values(fxq.segments).filter((d) => d.segment.text === text)[nth]?.segment.id
 const Q3 = fxq.snapshots.Q3.artifact
 const qsteps = (text) => fxq.segments[qseg(text)].chain.filter((st) => st.step === 'query')
-/** 第二期的组件预览：片段接口按 answer(segId, 夹具拷贝) 回（数字当状态码），其余照 routed */
+/** 查询链的组件预览：片段接口按 answer(segId, 夹具拷贝) 回（数字当状态码），其余照 routed */
 async function probeQ(answer, opts = {}) {
   const r = await open('/ui-harness.html?evidence=1', opts)
   await r.page.route((u) => new URL(u).pathname.includes(`/runs/${fxq.run_id}/evidence/segments/`), (route) => {
@@ -1052,9 +1052,9 @@ await section('query', '查询步骤：SQL 带复制、被引用的行和格高�
     return !!note && !!seal && !!(seal.compareDocumentPosition(note) & Node.DOCUMENT_POSITION_FOLLOWING)
   }))
   check('查询快照复验通过时不多说一句', await panel(page).locator('[data-ev-integrity]').count() === 0)
-  // Excel 导入期 4 之前的报告：查询步骤不带推断来源的提示，前端一个请求都不多发、三节都不画（P4-SPEC 4.4 第 14 条）。
+  // Excel 导入的旧版报告：查询步骤不带推断来源的提示，前端一个请求都不多发、三节都不画。
   // 断言请求记账，不只看 DOM：老服务端那种 404 也会让三节不画
-  check('期 4 之前的报告（查询步骤没有提示）：不请求推断的来源，面板里没有数据版本、推断的来源',
+  check('未记录推断来源的报告（查询步骤没有提示）：不请求推断的来源，面板里没有数据版本、推断的来源',
     !harness.hits.some((h) => h.startsWith('prov:'))
     && await panel(page).locator('[data-ev-provenance], [data-ev-prov-version], [data-ev-prov-checks]').count() === 0,
     harness.hits.filter((h) => h.startsWith('prov:')).join(','))
@@ -1337,7 +1337,7 @@ await section('incomplete', '截断的查询结果整组算出来的指标：标
   await cut.ctx.close()
 })
 
-await section('sqlcheck', 'SQL 检查（数据目录阶段 4B）：查询步骤列出级别、规则名、说明、表和列、SQL 片段；指标未通过时标出来并写明原因', async () => {
+await section('sqlcheck', 'SQL 检查：查询步骤列出级别、规则名、说明、表和列、SQL 片段；指标未通过时标出来并写明原因', async () => {
   await openQ(page, '1,288')
   check('没查出问题的查询步骤不出 SQL 检查', await panel(page).locator('[data-ev-sql-checks]').count() === 0)
   check('没有冻结目录的查询步骤不写数据目录版本', await panel(page).locator('[data-ev-catalog]').count() === 0)
@@ -1647,7 +1647,7 @@ await section('studio', '报告撰写节点：画布认得、检查器能配（R
   check('「指标来自」只列上游的口径卡（下游那张不列）', opts.length === 1 && opts[0].includes('周报口径'), opts.join(' | '))
   const onViolation = await p.locator('[data-field="on_violation"] option').allInnerTexts()
   check('违规时的默认写明按运行类别', onViolation[0]?.includes('探索运行正常产出'), onViolation.join(' | '))
-  // 结论句策略 claims（off / require_citation / judge，四期放开了 judge）和表名字段名核对 entities
+  // 结论句策略 claims（off / require_citation / judge）和表名字段名核对 entities
   // 表名字段名核对收在「高级选项」里（很少要改），先展开
   await p.locator('button[aria-expanded]', { hasText: '高级选项' }).click().catch(() => {})
   await p.waitForTimeout(100)
@@ -1655,7 +1655,7 @@ await section('studio', '报告撰写节点：画布认得、检查器能配（R
   check('检查器有结论句策略、表名字段名核对（高级选项里）两项', fields.includes('claims') && all.includes('entities')
     && !fields.includes('entities'), all.join(','))
   const claimVals = await p.locator('[data-field="claims"] option').evaluateAll((els) => els.map((e) => e.value))
-  check('结论句策略三档：off / require_citation / judge（四期放开了模型裁判）', claimVals.join(',') === 'off,require_citation,judge',
+  check('结论句策略三档：off / require_citation / judge', claimVals.join(',') === 'off,require_citation,judge',
     claimVals.join(','))
   const claimsLabel = await p.locator('[data-field="claims"] label').first().innerText().catch(() => '')
   check('结论句策略有中文标签（发布前修复的预览也用它）', /结论句/.test(claimsLabel) && !/claims/.test(claimsLabel), claimsLabel)
@@ -1680,7 +1680,7 @@ await section('studio', '报告撰写节点：画布认得、检查器能配（R
   const shown = await p.locator('[data-field="claims"] select').evaluate((el) => el.options[el.selectedIndex]?.textContent ?? '')
   check('config 里写着无法识别的值：下拉照实显示，不装成 off', shown.includes('sometimes') && shown.includes('无法识别'), shown)
 
-  // 四期：选模型裁判，高级选项里出现结论句裁判的子配置（裁判模型、三项上限各自能设不限、改写一次、证据相矛盾时）
+  // 选模型裁判，高级选项里出现结论句裁判的子配置（裁判模型、三项上限各自能设不限、改写一次、证据相矛盾时）
   check('没选模型裁判时不出结论句裁判那一组', await p.locator('[data-field="judge"]').count() === 0)
   await p.locator('[data-field="claims"] select').selectOption('judge')
   check('选「请模型逐句判断」写进 config.claims = judge', (await cfgOf())?.claims === 'judge')
@@ -1954,7 +1954,7 @@ await section('config', '配置项：agent 的 cite_fields、code 的证据角�
   await ctx.close()
 })
 
-// ------------------------------------------------------------------ 第三期：实体、引文、旧运行的猜测
+// ------------------------------------------------------------------ 实体、引文、旧运行的猜测
 
 const E = {
   num: segOf(fxe.doc, '45,678.5'), orders: segOf(fxe.doc, 'orders'), week: segOf(fxe.doc, 'orders.week'),
@@ -1965,7 +1965,7 @@ const E = {
 }
 const ent = '#evidence-entity'
 
-await section('entity', '三期：表名字段名、可疑实体、逐字引文——四通道分得开', async () => {
+await section('entity', '表名字段名、可疑实体、逐字引文——四通道分得开', async () => {
   check('夹具里认得出每一种片段', Object.values(E).every(Boolean), JSON.stringify(E))
   const look = await page.evaluate(([sel, E]) => Object.fromEntries(Object.entries(E).map(([k, id]) => {
     const el = document.querySelector(`${sel} [data-seg="${id}"]`)
@@ -2014,7 +2014,7 @@ await section('entity', '三期：表名字段名、可疑实体、逐字引文�
     jumps.join(',') === [E.bare, E.coupon, E.discount, E.miss, E.bare].join(','), jumps.join(','))
 })
 
-await section('e-panel', '三期：面板里的实体步骤、可疑实体的提示、引文步骤', async () => {
+await section('e-panel', '面板里的实体步骤、可疑实体的提示、引文步骤', async () => {
   const p = panel(page)
   await page.locator(`${ent} [data-seg="${E.week}"]`).click()
   await page.waitForSelector('[data-evidence-panel] [data-ev-entity-type]', { timeout: 4000 }).catch(() => {})
@@ -2074,7 +2074,7 @@ await section('e-panel', '三期：面板里的实体步骤、可疑实体的提
   }
 })
 
-await section('e-narrow', '三期在 360px：栏内展开不横向滚动；减少动效', async () => {
+await section('e-narrow', '实体与引文在 360px：栏内展开不横向滚动；减少动效', async () => {
   const narrow = '#evidence-entity-narrow'
   const overflow = () => page.evaluate((sel) => {
     const el = document.querySelector(sel)
@@ -2106,7 +2106,7 @@ await section('e-narrow', '三期在 360px：栏内展开不横向滚动；减�
   const guessAnim = await r.page.evaluate(() => document.querySelector('#evidence-guess [data-ev-guess]')?.getAnimations({ subtree: true })
     .filter((a) => !(a instanceof CSSTransition && Number(a.effect?.getTiming().duration) <= 0.01)).length ?? -1)
   check('减少动效：展开猜测没有动画', guessAnim === 0, String(guessAnim))
-  check('没有运行时报错（三期 360px）', r.errors.length === 0, r.errors.join(' | '))
+  check('没有运行时报错（实体与引文 360px）', r.errors.length === 0, r.errors.join(' | '))
   await r.ctx.close()
 })
 
@@ -2185,7 +2185,7 @@ await section('guess', '旧运行按数值猜的候选：默认折叠，展开�
 })
 
 // ---------------------------------------------------------------------------
-// 第四期：结论句裁判
+// 结论句裁判
 // ---------------------------------------------------------------------------
 
 const J = '#evidence-judge'
@@ -2198,7 +2198,7 @@ const activeKey = (pg) => pg.evaluate(() => document.activeElement?.getAttribute
   ?? (document.activeElement?.getAttribute('data-ev-claim') ? `claim:${document.activeElement.getAttribute('data-ev-claim')}` : null)
   ?? (document.activeElement?.closest('[data-evidence-panel]') ? 'panel' : document.activeElement?.tagName ?? null))
 
-await section('judge', '四期：结论句的句末徽标——四通道、不用确定性的绿、整句不画线、n / N 也跳到证据不支持的句子', async () => {
+await section('judge', '结论句的句末徽标——四通道、不用确定性的绿、整句不画线、n / N 也跳到证据不支持的句子', async () => {
   const u = fxj.formal.units
   const look = await page.evaluate(({ sel, units }) => Object.fromEntries(Object.entries(units).map(([k, id]) => {
     const el = document.querySelector(`${sel} [data-ev-claim="${id}"]`)
@@ -2286,7 +2286,7 @@ await section('judge', '四期：结论句的句末徽标——四通道、不�
   check('对照：一期的报告（没有判定）一个徽标都不挂', await page.locator(`${wide} [data-ev-claim], ${wide} [data-ev-claim-shade]`).count() === 0)
 })
 
-await section('j-panel', '四期：面板里「模型的解释」、「请模型判断这句」只在探索运行没判过时出现、触顶、封存后追加', async () => {
+await section('j-panel', '面板里「模型的解释」、「请模型判断这句」只在探索运行没判过时出现、触顶、封存后追加', async () => {
   const r = await open('/ui-harness.html?evidence=1')
   const pg = r.page
   const p = pg.locator('[data-evidence-panel]')
@@ -2449,7 +2449,7 @@ await section('j-panel', '四期：面板里「模型的解释」、「请模型
   await lost.ctx.close()
 })
 
-await section('j-narrow', '四期在 360px：徽标和「模型的解释」栏内展开不横向滚动；减少动效', async () => {
+await section('j-narrow', '结论句裁判在 360px：徽标和「模型的解释」栏内展开不横向滚动；减少动效', async () => {
   const narrow = '#evidence-judge-narrow'
   const overflow = () => page.evaluate((sel) => {
     const el = document.querySelector(sel)
@@ -2495,7 +2495,7 @@ await section('j-narrow', '四期在 360px：徽标和「模型的解释」栏�
   await r.ctx.close()
 })
 
-await section('j-banner', '四期：出具横幅多一段「结论 N 句（支持 a · 无证据 b）」', async () => {
+await section('j-banner', '出具横幅多一段「结论 N 句（支持 a · 无证据 b）」', async () => {
   const at = (key) => page.locator(`#issuance-claims [data-issuance-case="${key}"]`)
   const judged = await at('judged').locator('[data-evidence-line]').innerText().catch(() => '')
   check('结论句那一段：和数字那一段同一种说法', judged.includes('3 个数字都有出处') && judged.includes('结论 4 句（有依据 1 · 部分有依据 1 · 证据不支持 1 · 未裁判 1）'), judged)
@@ -2510,7 +2510,7 @@ await section('j-banner', '四期：出具横幅多一段「结论 N 句（支�
   const [color, done] = [await all.evaluate((el) => getComputedStyle(el).color).catch(() => ''), await colorOf(page, '--st-done')]
   check('全都支持：不给「定位下一处」，也不用确定性的绿', await at('all').locator('[data-evidence-next]').count() === 0 && !!color && color !== done,
     `${color} / ${done}`)
-  check('对照：三期那一份（没有判定）照旧写「未附依据的结论句」', await page.locator('#issuance-line [data-issuance-case="suspect"] [data-evidence-line-claims]').count() === 1)
+  check('对照：实体与引文夹具（没有判定）照旧写「未附依据的结论句」', await page.locator('#issuance-line [data-issuance-case="suspect"] [data-evidence-line-claims]').count() === 1)
   // 开了裁判的文档：没挂依据的那句送了裁判、按判定数进了「支持 3」，出具照样按没挂依据记 1 句——不能被吞掉
   const ju = await at('judge-uncited').locator('[data-evidence-line]').innerText().catch(() => '')
   check('开了裁判、出具还记着未附依据的结论句：结论句那一段旁边另起「未附依据的结论句 1」',
@@ -2529,7 +2529,7 @@ await section('j-banner', '四期：出具横幅多一段「结论 N 句（支�
   }
 })
 
-await section('j-stream', '四期：问数据页、画布右栏的横幅（Output 这条路）——按需判过的结论句数进横幅，开了裁判的报告没挂依据的照样写出来', async () => {
+await section('j-stream', '问数据页、画布右栏的横幅（Output 这条路）——按需判过的结论句数进横幅，开了裁判的报告没挂依据的照样写出来', async () => {
   // 按需裁判把「退款 29 单，其中大多数是部分退款」判成证据不支持（这句有数字，点得开）
   const pu = fxj.plain.doc.blocks.flatMap((b) => b.units).find((x2) => x2.id === 'u3')
   const pnum = pu.segments.find((x2) => x2.kind === 'number').id
@@ -2580,7 +2580,7 @@ await section('j-stream', '四期：问数据页、画布右栏的横幅（Outpu
 })
 
 // ---------------------------------------------------------------------------
-// 裁判拆档（JR）：证据相矛盾 / 证据不足、缺什么、裁判模型的两条提醒、理由 120 字、字段清单、讲方法的句子
+// 裁判拆档：证据相矛盾 / 证据不足、缺什么、裁判模型的两条提醒、理由 120 字、字段清单、讲方法的句子
 // ---------------------------------------------------------------------------
 
 const V = '#evidence-verdict'
@@ -2952,7 +2952,7 @@ await section('jr-banner', '裁判拆档：出具横幅的结论句计数带上�
 })
 
 // ---------------------------------------------------------------------------
-// Excel 导入期 4：推断的来源（夹具 evidence-provenance.json，P4-SPEC 4.4）
+// Excel 导入：推断的来源（夹具 evidence-provenance.json）
 // ---------------------------------------------------------------------------
 const PV = '#evidence-provenance'
 const PVN = '#evidence-provenance-narrow'
@@ -2983,13 +2983,13 @@ async function tableOnly(p, name, want, what) {
 const noSections = async (p) => (await pv(p, '[data-ev-provenance], [data-ev-prov-version], [data-ev-prov-checks]').count()) === 0
 const activeHas = (p, attr) => p.evaluate((a) => document.activeElement?.hasAttribute(a) ?? false, attr)
 
-await section('provenance', '期 4：推断的来源——数据版本、格子与逐条、相关核对，只在上传表格的单元格上请求', async () => {
+await section('provenance', '推断的来源——数据版本、格子与逐条、相关核对，只在上传表格的单元格上请求', async () => {
   const ids = Object.fromEntries(Object.keys(fxp.cases).map((k) => [k, pseg(k)]))
   check('夹具的场景都能按片段文字认出来（和 cases 记的编号一致）', Object.entries(fxp.cases).every(([k, c]) => ids[k] === c.segment),
     JSON.stringify(ids))
-  // 前面各节点开的都是期 4 之前的报告、没有提示的查询步骤：一个推断来源请求都不该有（4.4 第 14 条的全局版）
+  // 前面各节点开的都是未记录推断来源的报告、没有提示的查询步骤：一个推断来源请求都不该有（4.4 第 14 条的全局版）
   const stray = harness.hits.filter((h) => h.startsWith('prov:'))
-  check('其他夹具（期 4 之前的报告）点开过的片段一个推断来源请求都没发', stray.length === 0, stray.join(','))
+  check('其他夹具（未记录推断来源的报告）点开过的片段一个推断来源请求都没发', stray.length === 0, stray.join(','))
 
   // ---- 1. 宽表的一格：格子、逐条、相关核对、位置、标题
   await openP(page, 'wide')
@@ -3078,7 +3078,7 @@ await section('provenance', '期 4：推断的来源——数据版本、格子�
     for (const theme of ['dark', 'light']) {
       await page.evaluate((t) => document.documentElement.setAttribute('data-theme', t), theme)
       await page.waitForTimeout(250)
-      await page.screenshot({ path: `${SHOTS}/evidence-p4-manifest-${theme}.png` })
+      await page.screenshot({ path: `${SHOTS}/evidence-provenance-manifest-${theme}.png` })
     }
     await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'))
   }
@@ -3090,7 +3090,7 @@ await section('provenance', '期 4：推断的来源——数据版本、格子�
     for (const theme of ['dark', 'light']) {
       await page.evaluate((t) => document.documentElement.setAttribute('data-theme', t), theme)
       await page.waitForTimeout(250)
-      await panel(page).screenshot({ path: `${SHOTS}/evidence-p4-inferred-${theme}.png` })
+      await panel(page).screenshot({ path: `${SHOTS}/evidence-provenance-inferred-${theme}.png` })
     }
     await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'))
   }
@@ -3159,7 +3159,7 @@ await section('provenance', '期 4：推断的来源——数据版本、格子�
     for (const theme of ['dark', 'light']) {
       await page.evaluate((t) => document.documentElement.setAttribute('data-theme', t), theme)
       await page.waitForTimeout(250)
-      await panel(page).screenshot({ path: `${SHOTS}/evidence-p4-tampered-${theme}.png` })
+      await panel(page).screenshot({ path: `${SHOTS}/evidence-provenance-tampered-${theme}.png` })
     }
     await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'))
   }
@@ -3252,7 +3252,7 @@ await section('provenance', '期 4：推断的来源——数据版本、格子�
     for (const theme of ['dark', 'light']) {
       await page.evaluate((t) => document.documentElement.setAttribute('data-theme', t), theme)
       await page.waitForTimeout(250)
-      await panel(page).screenshot({ path: `${SHOTS}/evidence-p4-many-${theme}.png` })
+      await panel(page).screenshot({ path: `${SHOTS}/evidence-provenance-many-${theme}.png` })
     }
     await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'))
   }
@@ -3281,7 +3281,7 @@ await section('provenance', '期 4：推断的来源——数据版本、格子�
     for (const theme of ['dark', 'light']) {
       await page.evaluate((t) => document.documentElement.setAttribute('data-theme', t), theme)
       await page.waitForTimeout(250)
-      await page.locator(PVN).screenshot({ path: `${SHOTS}/evidence-p4-360-${theme}.png` })
+      await page.locator(PVN).screenshot({ path: `${SHOTS}/evidence-provenance-360-${theme}.png` })
     }
     await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'))
   }
@@ -3591,10 +3591,10 @@ await section('copy-r2','按后端原文匹配的地方：后端现在的原文�
     got.suspect.join(' ｜ '))
 })
 
-// ---------------------------------------------------------------- 期 4：核查状态
+// ---------------------------------------------------------------- 核查状态
 
 /**
- * 双盲复算的几种状态，按片段挂到一期夹具的指标步骤上。形状照服务端（api/evidence.py 的 _dual_check_of）：一致、不一致
+ * 双盲复算的几种状态，按片段挂到数字夹具的指标步骤上。形状照服务端（api/evidence.py 的 _dual_check_of）：一致、不一致
  * （审核人采用原流程 / 采用盲算 / 没选）、未能完成（带原因）、已跳过（带原因代码）。DUAL_MORE 是第二轮：跳过的另几种原因
  * （关闭了、没有来自查询的输入、认不出的代码）和「两边都不对」
  */
@@ -3641,7 +3641,7 @@ function contrastOf(fg, bg) {
   return (a + 0.05) / (b + 0.05)
 }
 
-await section('verify', '期 4：指标步骤的双盲复算、取自遮罩列的输入、反方审稿的判断', async () => {
+await section('verify', '指标步骤的双盲复算、取自遮罩列的输入、反方审稿的判断', async () => {
   // ---- 指标步骤多一行双盲复算的结果；没复核过的不画
   const r = await probe((id, body) => {
     const metric = body.chain?.find((st) => st.step === 'metric')
@@ -3892,7 +3892,7 @@ await section('verify', '期 4：指标步骤的双盲复算、取自遮罩列�
   }
 })
 
-// ---------------------------------------------------------------- 期 4：正文里被反方审过的句子
+// ---------------------------------------------------------------- 正文里被反方审过的句子
 
 /**
  * 证据图带的被反方审过的句子（服务端 _challenge_verdicts，{句子: 判断}）：没开裁判的那份挂在纯文字的结论句（u2、u4、u6
@@ -3974,7 +3974,7 @@ async function loudStack(pg, sel) {
     expanded: got.expanded, hover: got.hover }
 }
 
-await section('marks', '期 4：被反方审过的句子在正文里挂句末标记——和裁判徽标并在一起、点开是整句面板、不逐句请求', async () => {
+await section('marks', '被反方审过的句子在正文里挂句末标记——和裁判徽标并在一起、点开是整句面板、不逐句请求', async () => {
   const r = await open('/ui-harness.html?evidence=1', { graph: markGraph, segPatch: markSeg })
   const pg = r.page
   await pg.waitForSelector(`${JP} [data-ev-challenge-mark]`, { timeout: 5000 }).catch(() => {})
@@ -4135,7 +4135,7 @@ await section('marks', '期 4：被反方审过的句子在正文里挂句末标
   await n.ctx.close()
 })
 
-await section('mark-panel', '期 4：从只有反方标记的句子打开整句面板——片段接口还没答、答不了时，「反方审稿」一节照样写出判断，取不到给重试', async () => {
+await section('mark-panel', '从只有反方标记的句子打开整句面板——片段接口还没答、答不了时，「反方审稿」一节照样写出判断，取不到给重试', async () => {
   // 正文的标记来自证据图（challenge_verdicts），面板里的理由、整份报告的计数要等这一句第一个片段的片段接口（unit.challenge）。
   // 只认片段接口的话：还在取时这一节什么都不写，答 500 时整节消失、也不说为什么——用户点的可是醒目的「被推翻」，没开裁判的
   // 报告里这几句也没有别的入口。u2 的第一个片段 s11 先压着不答、放行时答 500，重试时照常答；u4（无法判断）的 s17 一律 500
@@ -4215,7 +4215,7 @@ await section('mark-panel', '期 4：从只有反方标记的句子打开整句�
   await n.ctx.close()
 })
 
-await section('mark-tab', '期 4：一个可点的片段都没有的报告，标记随证据图晚到：标记进 Tab 顺序', async () => {
+await section('mark-tab', '一个可点的片段都没有的报告，标记随证据图晚到：标记进 Tab 顺序', async () => {
   // 用例 evidence-marks-text（dev/fixtures/evidence_marks.tsx）：挂上时整份报告没有键盘目标（没有可点片段、没开裁判、没给
   // 质询），拿 Tab 位的是空的；证据图晚 0.7 秒到，带着被审过的三句。只在「拿着 Tab 位的那个没了」时补的话，空的从来不补：
   // 三枚标记都是 tabindex=-1，Tab 直接跳过整份报告
@@ -4247,7 +4247,7 @@ await section('mark-tab', '期 4：一个可点的片段都没有的报告，标
   await r.ctx.close()
 })
 
-await section('stale', '期 4：手里那份证据图过期了（报告改写过、运行收尾之前取的）：正文、证据页重取一次，对上了就不再取', async () => {
+await section('stale', '手里那份证据图过期了（报告改写过、运行收尾之前取的）：正文、证据页重取一次，对上了就不再取', async () => {
   // 正文有运行就取证据图，同一次运行只取一回、之后一直用缓存。审批卡里展开过报告的话，缓存的是运行停在审批上那一刻的图：
   // 之后报告改写了（第二次审批、同一张卡换稿），新稿在那份图里找不到，一个标记都不挂；审批之后才审完的反方审稿，成果区
   // 也看不到；证据页挂上时只在「运行已结束、图没封存」时重取，停在第二次审批上的运行、别处正在取的那份都不管，画的是
@@ -4379,7 +4379,7 @@ await section('stale', '期 4：手里那份证据图过期了（报告改写过
   await d.ctx.close()
 })
 
-await section('ask', '期 4：句末「质询」图标平时的对比度——深浅两套、页面底色和面板底色上都 ≥ 3:1，显出来时不撑开排版', async () => {
+await section('ask', '句末「质询」图标平时的对比度——深浅两套、页面底色和面板底色上都 ≥ 3:1，显出来时不撑开排版', async () => {
   // 平时是淡淡的一个小图标（字色压一层不透明度），可 WCAG 1.4.11 要求界面组件对背景 ≥ 3:1（以前最淡的字色压到 60%，深色
   // 约 2.75、浅色约 2.33）。用例 evidence-ask（dev/fixtures/evidence_ask.tsx）：同一份报告摆在页面底色（同审批卡）和面板
   // 底色（同证据页）上，深浅两套各量一遍，按叠上不透明度之后的颜色算

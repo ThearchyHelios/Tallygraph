@@ -150,7 +150,7 @@ def _wrap(
             except asyncio.CancelledError:
                 raise
             except NodeRejected as e:
-                # 人的决定（驳回、超时驳回），不是故障（总方案 X9）：「失败重试」「出错时继续」都是给故障准备的。重试只会把
+                # 人的决定（驳回、超时驳回），不是故障：「失败重试」「出错时继续」都是给故障准备的。重试只会把
                 # 同一件事再问一遍人；on_error=continue 会把驳回吞掉接着往下走，最后以 succeeded 结束，通知、定时推送、
                 # 发布单都看不到这次驳回。所以不重试、不被容错接住；节点这一步照旧记一条 node.failed（时间线、实例进度
                 # 按它收尾这一步），交给 runner 收成 cancelled + end_reason=rejected
@@ -176,7 +176,7 @@ def _wrap(
         elapsed = int((time.perf_counter() - started) * 1000)
         if isinstance(last_error, NodeRejected) and not last_error.stop \
                 and (targets := reject_targets(run_ctx.spec, node)):
-            # 接了「驳回」出口：驳回不让运行结束，这一步正常结束、沿驳回那条边往下走（总方案 §3）。没接的照旧往下收成
+            # 接了「驳回」出口：驳回不让运行结束，这一步正常结束、沿驳回那条边往下走。没接的照旧往下收成
             # node.failed（reason=rejected）+ 运行 cancelled，一字不变
             return await _rejected_exit(node, ctx, last_error, targets, elapsed=elapsed, attempt=attempt + 1)
         message = _describe(last_error)
@@ -184,7 +184,7 @@ def _wrap(
         # error 是给人看的那句，原始异常放 detail，排查的人照样拿得到。
         # 被驳回的这一步照旧发 node.failed（时间线、实例进度按它收尾这一步），另带 reason=rejected（和 run.cancelled 同一个
         # 字段名）、哪种关卡、结论、谁、备注：画布、航迹、时间线、问数据过程、复核规则、实例进度都按这一个字段认「被驳回」，
-        # 不再画成失败、也不再各自去猜报错原文（总方案 X9）。真的出错的 node.failed 一字不变，没有这几个键
+        # 不再画成失败、也不再各自去猜报错原文。真的出错的 node.failed 一字不变，没有这几个键
         ctx.emit(EventType.NODE_FAILED, error=message, duration_ms=elapsed, node_id=node.id,
                  detail=_detail(last_error), **_rejected(last_error))
 

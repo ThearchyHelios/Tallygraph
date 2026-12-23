@@ -1,5 +1,5 @@
 /**
- * 普通用户建应用的接口约定（docs/design/normal-user-apps.md 第三部分）：蓝图、场景模板、试运行、发布单、文件、记录。
+ * 普通用户建应用的接口约定：蓝图、场景模板、试运行、发布单、文件、记录。
  * 和后端 app/blueprints/spec.py、app/db/models_blueprints.py 一一对应。改这里要同时改后端（骨架阶段冻结）。
  */
 import type { AppComponent, Disposition, LintIssue, LookEvent, ViewModel } from './typesApp'

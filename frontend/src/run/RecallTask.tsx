@@ -1,5 +1,5 @@
 /**
- * recall 待办的卡身（待办箱、待办页里 TaskCard 的一段；docs/design/next-round/02-口径账本.md 做法 7）。
+ * recall 待办的卡身（待办箱、待办页里 TaskCard 的一段）。
  *
  * 三种来由（payload.reason，服务端 ledger/recall.task_payload 给）：
  * - caliber：口径发布了新版本，同一份数据上新旧两版各算一次，这一组答案用到的数变了。列旧口径的值、新口径的值、两版之差

@@ -1,4 +1,4 @@
-"""运行的并发名额（run_slots，docs/design/orchestration-round/00-总方案.md §5 W2-b「优先级与并发」）。
+"""运行的并发名额（run_slots）。
 
 **为什么。** 以前是 runner 里一把进程内的信号量（AGENTLAB_MAX_CONCURRENT_RUNS，缺省 20），谁先到谁先跑：一次评测几十道题、
 一批口径召回，就能把 20 个名额占满，问数据、画布试跑在后面排队。多进程之后信号量也只管得了本进程。

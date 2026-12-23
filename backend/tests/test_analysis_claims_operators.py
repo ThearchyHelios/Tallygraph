@@ -1,4 +1,4 @@
-"""说法核对挂真算子算出来的结论（app/analysis，第 1 波 W1-a）：判定、点名的段、方向、新高新低、连续、抵消、结构、差异的两组、
+"""说法核对挂真算子算出来的结论（app/analysis）：判定、点名的段、方向、新高新低、连续、抵消、结构、差异的两组、
 算不了，都按算子真给的形状核（tests/analysis_samples 的样例：虚构零售库 shop）。再经组装和复核走一遍：判定语 [[a:A1]] 和
 具名标量 [[a:A1.键]] 整段不扫，[[see:A1]] 当依据。"""
 from __future__ import annotations
@@ -192,7 +192,7 @@ def test_a_contradicting_sentence_next_to_the_phrase_is_caught(driver_catalog):
 
 
 def test_a_factor_source_named_after_the_verb_is_recognised():
-    """V5（真实模型验收 6/2）：因子拆解正确的主来源被判不符。「这波涨幅主要由订单量放大带来」里主来源写在判断词后面
+    """因子拆解正确的主来源被判不符。「这波涨幅主要由订单量放大带来」里主来源写在判断词后面
     （「订单量」），以前只看判断词前面，认成没点名、或者错认到前一个分句的「客单价」上。"""
     result = {"op": "decompose", "mode": "factor", "status": "ok",
               "verdict": {"code": "driver", "subjects": [["订单数"]], "direction": "up"},

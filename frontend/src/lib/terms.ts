@@ -195,7 +195,7 @@ export const NODE_TYPE_LABEL: Record<NodeType, string> = {
   challenge: '反方审稿',
 }
 
-/** 与 decode.ts 里旧名字同名的出口，第二波改成从这里导入时不用改调用处 */
+/** 与 decode.ts 里旧名字同名的出口，改为从这里导入时不用改调用处 */
 export const TYPE_LABEL: Record<string, string> = NODE_TYPE_LABEL
 
 /** 未知类型原样返回：助手可能生成不存在的类型，显示原码比显示空白好查 */
@@ -218,7 +218,7 @@ export const APPROVAL_POLICY_LABEL: Record<'dangerous' | 'always' | 'never', str
  * 可点击证据：片段状态的叫法。正文里片段的 aria-label、面板标题、图例都用这一份。
  * 外观（线型、字形、颜色）在 lib/evidence.ts，和这里一一对应。
  *
- * 概率性的几种（四期的结论句裁判）挂在句末的徽标上：有依据、部分有依据、证据相矛盾、证据不足都是模型的判断，
+ * 概率性的几种（结论句裁判）挂在句末的徽标上：有依据、部分有依据、证据相矛盾、证据不足都是模型的判断，
  * 叫法里写明「模型判断」；未裁判不带「有引用」——没挂依据、只有方向词的结论句也会送裁判、也会没判。
  * 证据不支持是裁判拆档之前的取值：已封存的文档、已有的事件里保留原样，照旧这样叫（新判的不再出现）。
  */
@@ -314,7 +314,7 @@ export const EVIDENCE_TEXT = {
   originChipHint: '这个数由口径卡确定性算出、复算一致，但算式用到的输入没有一路追到查询快照',
   /** 按位置取的格穿过了原样解析查询结果的整形节点 */
   through: (label: string) => `经「${label}」原样解析`,
-  /** 读子工作流出口的字段，出处接上子图里的那一格（docs/design/orchestration-round/00-总方案.md §2） */
+  /** 读子工作流出口的字段，出处接上子图里的那一格 */
   viaSubgraph: (label: string, field: string) => (field ? `经子工作流「${label}」的出口字段「${field}」` : `经子工作流「${label}」`),
   /** 停在子工作流的入口：子图的运行输入是父图按「输入」模板拼出来的，不是原始数据 */
   subgraphInput: '子工作流的运行输入',
@@ -388,7 +388,7 @@ export const EVIDENCE_TEXT = {
   docOtherRun: '证据文档不属于本次运行，按普通文本显示',
   ambiguous: (candidates: string[]) => `出处不唯一：候选 ${candidates.join('、')}`,
 
-  // ---- 第二期：查询步骤、输入来源、口径卡来源 ----
+  // ---- 查询步骤、输入来源、口径卡来源 ----
   query: (alias: string) => `查询 ${alias}`.trim(),
   copySql: '复制 SQL',
   /** 窗口外的行：面板只拿到被引用的行加前后各 2 行 */
@@ -429,7 +429,7 @@ export const EVIDENCE_TEXT = {
   caliberUpgrade: (latest: string | null, policy: string) =>
     `${latest ? `上游已有 ${latest}` : '上游有新版本'}，按「${policy}」处置`,
 
-  // ---- 第三期：表名字段名、逐字引文、旧运行的猜测 ----
+  // ---- 表名字段名、逐字引文、旧运行的猜测 ----
   entity: '表结构',
   table: '表',
   column: '字段',
@@ -478,7 +478,7 @@ export const EVIDENCE_TEXT = {
   guessDiff: (d: string) => `相差 ${d}`,
   guessCandidates: '可能来自',
 
-  // ---- 期 4：推断的来源（上传表格的单元格追到原表格子，P4-SPEC 4.2）----
+  // ---- 推断的来源（上传表格的单元格追到原表格子）----
   // 用词同版本页：不写「快照」「构建」「并集」，写「数据版本」「这一期」「数据文件」；署名一律标「署名（未认证）」。
   // 不下钻的原因、标红的提示由服务端给原文（provenance_types.REASON_TEXT / ALERT_TEXT），界面原样显示，不在这里另写
   provenance: {
@@ -550,7 +550,7 @@ export const EVIDENCE_TEXT = {
     failed: '未能获取推断的来源',
   },
 
-  // ---- 期 4：核查状态。指标步骤上的双盲复算、取自遮罩列的输入（反方审稿的判断复用审批卡的 CHALLENGE_TEXT）----
+  // ---- 核查状态。指标步骤上的双盲复算、取自遮罩列的输入（反方审稿的判断复用审批卡的 CHALLENGE_TEXT）----
   /**
    * 指标步骤上的一行：「双盲复算：状态（盲算 值），审核人的选择。后果」。状态词和同一节里按代入式重算的「复算一致 /
    * 无法复算」分开说（两件事），用时间线上的说法（与盲算结果一致 / 不一致）；选项名照审批卡的 choices 原样加引号。
@@ -651,7 +651,7 @@ export function claimTally(c: ClaimTallyCounts): string {
 }
 
 /**
- * 结论句裁判（四期）在证据面板、句末徽标里的说法。判断是模型给的：一律写明「模型判断」「非确定」，
+ * 结论句裁判在证据面板、句末徽标里的说法。判断是模型给的：一律写明「模型判断」「非确定」，
  * 封存之后按需追加的另写「封存后追加」
  */
 export const JUDGE_TEXT = {
@@ -780,7 +780,7 @@ export function runCostText(usd: number | null | undefined, unpriced: number, ap
   return `${(approx || unpriced > 0) && usd > 0 ? '≥ ' : ''}${formatCost(usd)}`
 }
 
-/** 问数据的一轮在服务端跑（编排完善第 1 波 W1-a）：使用者（user 角色）不能继续运行时，补救区里那句「怎么办」 */
+/** 问数据的一轮在服务端跑：使用者（user 角色）不能继续运行时，补救区里那句「怎么办」 */
 export const CHAT_TURN_TEXT = {
   /** 服务重启打断的一轮：使用者没有「继续运行」，只说重新运行 */
   suspendedHintForUser: '如需整轮重来，请点击「重新运行本轮」。',
@@ -1358,7 +1358,7 @@ export const RAW_STATE_LABEL: Record<string, string> = {
 }
 
 /**
- * 版本页（数据源卡片上的「版本」，P3-SPEC 7.8、附录 C）。整页不出现「快照」「并集」「构建」，一律写「版本」
+ * 版本页（数据源卡片上的「版本」）。整页不出现「快照」「并集」「构建」，一律写「版本」
  * 「这一期」「数据文件」；署名一律标「署名（未认证）」；指向这个入口时写「数据源卡片上的「版本」」，不写「版本页」。
  * 服务端返回的错误原话直接显示，不在这里重复。
  *
@@ -1384,7 +1384,7 @@ export const VERSIONS_TEXT = {
   activatedTitle: (at: string, created: string) => `当前版本于 ${at} 启用，导入于 ${created}`,
   period: (start: string, end: string) => `${start} 至 ${end}`,
   periodUnknown: '统计期未记录',
-  /** 没有统计期的一期（简单导入、期 3 之前的导入）用文件名指代 */
+  /** 没有统计期的一期（简单导入、旧版导入）用文件名指代 */
   periodFile: (file: string) => `${file}（统计期未记录）`,
   periods: (n: number) => `${formatNumber(n)} 期`,
   /** 当前版本的各期之间本来就有空缺（移除过中间一期、某个月没导入）：每次打开都写，不只在移除时的确认框里写一次 */
@@ -1527,7 +1527,7 @@ export const VERSIONS_TEXT = {
   /** tokens 是 formatTokens 的结果（带单位），cost 是 formatCost 的结果 */
   aiUsage: (calls: number, tokens: string, cost: string) => `调用模型 ${formatNumber(calls)} 次，共 ${tokens}，约 ${cost}`,
   aiNone: '这次导入没有调用模型',
-  /** 期 4 起，带来源标记的报告里，裁判摘录会带上可见单元格里的区域外文字（隐藏行列里的不送） */
+  /** 带来源标记的报告里，裁判摘录会带上可见单元格里的区域外文字（隐藏行列里的不送） */
   outsideTextNote: '区域外文字不导入数据表；核对报告时，裁判可以看到其中可见单元格的文字',
   revokedBadge: '接受已作废',
   /** 当前版本或回滚目标被别人改过（base_changed、revoke_target_changed）：服务端原话说了变的是什么，这里只说列表已刷新 */
@@ -1536,7 +1536,7 @@ export const VERSIONS_TEXT = {
 } as const
 
 /**
- * 按配方导入（期 2）：向导、原始网格、建议卡片、配方面板、试运行回执、确认清单、差异卡、AI 起草。
+ * 按配方导入：向导、原始网格、建议卡片、配方面板、试运行回执、确认清单、差异卡、AI 起草。
  * 后端返回的问题、确认项、核对标题是整句人话，界面原样显示；这里只放界面自己的文字和枚举的显示名。
  *
  * 配方面板里不出现「正则」一类字样：配方语言是封闭的，没有任何字段能写匹配规则
@@ -1704,7 +1704,7 @@ export const RECIPE_TEXT = {
   totalLabelColumn: '合计标签所在的列',
   totalPick: '合计行以此开头',
   totalKeep: '原表合计另存为表（留空则只核对）',
-  // 期 5：穿插的小计行（ListRows.subtotals）、列表每期怎么更新（ListBlock.period）
+  // 穿插的小计行（ListRows.subtotals）、列表每期怎么更新（ListBlock.period）
   subtotals: '小计行',
   subtotalsOn: '有小计行',
   subtotalsHint: '夹在明细中间的小计不进数据，按它所管的那组明细逐列求和核对',
@@ -1812,7 +1812,7 @@ export const RECIPE_TEXT = {
   diffNone: '与上一期相比没有需要说明的差异',
   sameAsImport: (seq: string) => `与第 ${seq} 次导入相同，无需重复导入`,
 
-  // ======== 期 3（P3-SPEC 10.2）。向导新增的部分和版本页一样不出现「快照」「并集」「构建」，「锚点」是内部术语也不上界面
+  // ======== 导入向导的文案和版本页一样不出现「快照」「并集」「构建」，「锚点」是内部术语也不上界面
   // ---- 网格框选
   selectToggle: '框选',
   selectToggleHint: '在表格上按住拖动选出一块区域，或在下方输入区域；按文字定位，不记坐标',
@@ -1974,7 +1974,7 @@ export const CONFIRM_SOURCE_LABEL: Record<string, string> = {
 }
 
 /**
- * 按期累积（P3-SPEC 2.2–2.5、10.2）：累积计划、导入模式。行数分「本期」「启用后当前版本」两栏，
+ * 按期累积：累积计划、导入模式。行数分「本期」「启用后当前版本」两栏，
  * 不写「并集行数」
  */
 export const ACCUMULATE_TEXT = {
@@ -2011,14 +2011,14 @@ export const ACCUMULATE_TEXT = {
   checks: '整体核对',
   modeField: '导入模式',
   modeLabel: { accumulate: '按期累积', replace: '每期替换' } as Record<string, string>,
-  /** 两种取值的后果（P3-SPEC 2.2，评审三-m4）：问题选项下方、配方面板单选下方各显示一句 */
+  /** 两种取值的后果：问题选项下方、配方面板单选下方各显示一句 */
   modeConsequence: {
     accumulate: '每期以统计期为键加入当前版本；统计期与已有各期部分重叠的文件会被拒收，同一统计期再传要确认替换',
     replace: '每次上传新一期，当前版本只含新的一期，此前各期留在历史版本中',
   } as Record<string, string>,
 } as const
 
-/** 新旧配方对照（P3-SPEC 6.2、9.4）：试运行回执、确认清单顶部、修复预览、重新起草共用 */
+/** 新旧配方对照：试运行回执、确认清单顶部、修复预览、重新起草共用 */
 export const COMPARE_TEXT = {
   title: '配方前后对照',
   none: '配方没有变化',
@@ -2103,7 +2103,7 @@ export const LEDGER_ROLE_LABEL: Record<string, string> = {
   hidden_excluded: '排除的隐藏行',
   total_label: '合计标签',
   total_value: '合计格',
-  /** 期 3：按配方忽略的行、区域外数字（ignore_rows、ignore_outside） */
+  /** 按配方忽略的行、区域外数字（ignore_rows、ignore_outside） */
   ignored: '按配方忽略',
 }
 
@@ -2149,7 +2149,7 @@ export const DIFF_KIND_LABEL: Record<string, string> = {
   outside_moved: '区域外文字挪了位置',
   ignored_columns: '忽略的列',
   hidden: '隐藏的行列',
-  // 期 3：按期累积、忽略规则（P3-SPEC 9.5）
+  // 按期累积、忽略规则
   period_added: '新增的一期',
   period_replaced: '替换的一期',
   period_gap: '各期之间的空缺',
@@ -3917,7 +3917,7 @@ export const COPILOT_CONTEXT_TEXT = {
 }
 
 // ---------------------------------------------------------------------------
-// 下面几块是复核套件各工作包的文案位：名字先占好，各包只往自己那块里加，不去改同一处。
+// 复核套件的文案按功能集中维护。
 // 还没做出来的功能，界面上统一写 PENDING_TEXT 那一句
 // ---------------------------------------------------------------------------
 
@@ -4654,9 +4654,9 @@ export const BUNDLE_TEXT = {
 }
 
 /**
- * 口径账本（docs/design/next-round/02-口径账本.md）。探索运行封存之后，服务端在后台拿这次执行的 SQL 和已发布口径的取数比对，
- * 追加一条 ledger.matched（封存之后，不在封存范围内）。这一波只有时间线上那一行；逐个数的标签、证据面板的「口径」一步、对账在
- * 第 4 波接上界面（接口 GET /api/runs/{id}/ledger 已就绪）。叫法同总方案 X10：来自口径（受管 / 已发布）· 等价已证明 / 助手选用、
+ * 口径账本。探索运行封存之后，服务端在后台拿这次执行的 SQL 和已发布口径的取数比对，
+ * 追加一条 ledger.matched（封存之后，不在封存范围内）。时间线显示比对结果。
+ * 口径账本（GET /api/runs/{id}/ledger）的展示用语：来自口径（受管 / 已发布）· 等价已证明 / 助手选用、
  * 相关口径、这次的推理
  */
 export const LEDGER_TEXT = {
@@ -4677,7 +4677,7 @@ export const LEDGER_TEXT = {
   retro: '按现在的口径回看',
   /** 从问数据固化出的口径发布之后，对来源运行补比的那一次（服务端 trigger=certified） */
   certified: '按之后发布的口径回看',
-  /** 标签的四种、认法的两种（第 4 波的证据面板、轮次摘要用同一套） */
+  /** 标签的四种、认法的两种（证据面板、轮次摘要用同一套） */
   kind: { caliber: '来自口径', related: '相关口径', reasoning: '这次的推理', unknown: '没有比对' },
   how: { independent: '等价已证明', composed: '助手选用' },
   level: { governed: '受管', published: '已发布' },
@@ -5473,7 +5473,7 @@ export const VERIFY_SETTING_TEXT = {
 }
 
 // ===========================================================================
-// 应用平台：搭建面的文案（docs/design/app-platform-and-look.md 第四部分）。使用面（应用首页、应用页、发起、实例、待办、
+// 应用平台：搭建面的文案。使用面（应用首页、应用页、发起、实例、待办、
 // 登录）的文案在 termsApp.ts，同一个词不在两处定义。
 //
 // - 版本写「固定版本」：应用固定了哪几个工作流版本。不写钉住。
@@ -5534,7 +5534,7 @@ export const SYSTEM_RUNS_TEXT = {
 }
 
 /**
- * 驳回 ≠ 失败（docs/design/next-round/05-已知遗留.md (a)）：人的驳回让运行结束在 cancelled + end_reason=rejected，
+ * 驳回 ≠ 失败：人的驳回让运行结束在 cancelled + end_reason=rejected，
  * run.cancelled 带着在哪一步（label）、谁（actor）、结论（decision）、备注（note）。时间线、问数据的终态、记录页都照这一份说，
  * 不再按报错原文猜
  */
@@ -5563,7 +5563,7 @@ export const REJECTED_TEXT = {
   /** 画布节点卡上被驳回的那一步：一句话，悬停写原话 */
   card: '被驳回',
   /**
-   * 「驳回」出口（docs/design/orchestration-round/00-总方案.md §3）：审批、补充输入、编辑稿件、动作确认、代码和工具审批、
+   * 「驳回」出口：审批、补充输入、编辑稿件、动作确认、代码和工具审批、
    * 双盲裁决接了它时，驳回之后沿它往下走。画布上出口的字
    */
   exit: '驳回',
@@ -5825,9 +5825,7 @@ export const NOTIFY_TEXT = {
   scopes: { global: '全局', app: '应用', user: '个人' } as Record<string, string>,
   events: '订阅的事件',
   /**
-   * 通知事件的叫法：和服务端 notify/service.EVENTS 一一对应、逐字一致（test_notify_events 对照），事件只在那里登记（总方案
-   * X6）。哪种渠道能订阅哪些、推没推，由服务端说（GET /api/notify/events 的 scopes）：本轮登记了、还没有推送的几个这里
-   * 先有叫法，界面上不列，实现推送的那一块不用再改这张表
+   * 通知事件的叫法：和服务端 notify/service.EVENTS 一一对应、逐字一致（test_notify_events 对照），事件只在那里登记。哪种渠道能订阅哪些、推没推，由服务端说（GET /api/notify/events 的 scopes）：已登记但尚未启用推送的事件只保留名称，界面上不列出
    */
   eventLabel: {
     'task.opened': '待办打开', 'run.finished': '运行结束', 'run.failed': '运行失败', 'action.unknown': '动作结果未知',
@@ -6428,5 +6426,5 @@ export const CAPABILITY_REVIEW_TEXT: typeof CATALOG_REVIEW_TEXT = {
 // 应用平台使用面的文案（FE-5 维护）。调用方照旧从 lib/terms 导入
 export * from './termsApp'
 export * from './termsBlueprint'
-// 数据源的变化、定时维护、后台任务条（下一轮第 4 波 W4-d）
+// 数据源的变化、定时维护、后台任务条
 export * from './termsSource'

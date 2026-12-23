@@ -75,7 +75,7 @@ class Settings(BaseSettings):
     # 密码不对、库不存在这种等也没用的不等
     db_startup_timeout: int = 90
 
-    # --- 多进程（app/cluster，docs/design/orchestration-round §5 W2-b）---
+    # --- 多进程---
     # 几个工作进程（scripts/prod.sh、Docker 的入口按它给 uvicorn --workers）。只有应用库是 PostgreSQL 时才能大于 1：
     # SQLite 只支持单进程，启动时拒绝（app/cluster/guard.py）
     workers: int = 1

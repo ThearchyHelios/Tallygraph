@@ -122,8 +122,7 @@ export function topology(graph: GraphLike): Topology {
 }
 
 /**
- * 拓扑序里插上图上没有的那几个节点：子工作流里的步骤（节点 id「子工作流节点 id/…」，docs/design/orchestration-round/00-总方案.md
- * §2）排在它们的子工作流节点后面（嵌套的接在上一层后面），别的（老运行里改过图的）照旧排在最后。泳道、航迹的节点列表用它
+ * 拓扑序里插上图上没有的那几个节点：子工作流里的步骤（节点 id「子工作流节点 id/…」）排在它们的子工作流节点后面（嵌套的接在上一层后面），别的（老运行里改过图的）照旧排在最后。泳道、航迹的节点列表用它
  */
 export function withSubSteps(order: string[], ids: string[]): string[] {
   const known = new Set(order)

@@ -315,7 +315,7 @@ async def patch_blueprint(blueprint_id: str, payload: BlueprintPatch, session: A
     principal = _principal(x_actor)
     bp = await _blueprint(session, blueprint_id)
     if payload.name is not None and payload.name.strip() != (bp.name or ""):
-        # 改名也留痕（P2）：名字进工作流和应用的名字、口径卡的标题
+        # 改名也留痕：名字进工作流和应用的名字、口径卡的标题
         from app.blueprints.trial import record_event
 
         before, bp.name = bp.name, payload.name.strip()

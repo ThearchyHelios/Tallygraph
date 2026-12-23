@@ -1,5 +1,5 @@
 /**
- * 应用编辑（搭建面，docs/design/app-platform-and-look.md 第四部分、A1、A2、A8）：/apps/:appId/edit[/:section]。
+ * 应用编辑（搭建面）：/apps/:appId/edit[/:section]。
  *
  * 分节：固定版本、页面（页面树 + 属性面板）、入口与表单（JSON 编辑）、预览、检查、发布、岗位与授权、钩子、通知；
  * 右侧是助手（应用润色）。

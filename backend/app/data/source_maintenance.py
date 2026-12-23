@@ -1,8 +1,8 @@
-"""数据源的定时维护：探查 → 剖析需要的表 → 取值观察（docs/design/next-round/03-数据接入与目录维护.md B4，目录-D5）。
+"""数据源的定时维护：探查 → 剖析需要的表 → 取值观察。
 
 **为什么要有它。** 以前只能手动探查、手动剖析，目录只在点按钮那一刻是对的；结构变化、取值漂移要靠定期观察才看得到。
 
-**定时只有一套**（总方案 X4）：维护就是一条 Schedule，target_kind=source_maintenance、target_id=数据源 id。认领、错过的只补
+**定时只有一套**：维护就是一条 Schedule，target_kind=source_maintenance、target_id=数据源 id。认领、错过的只补
 最近一次、积压只记一条、重叠跳过、触发记录、通知都是 scheduler 那一套（scheduler/service.py 按目标种类导入本模块：fire 到点
 发起一次、check_target 建任务时核对目标），不另建表、不另写 cron。按数据源开、缺省关（没有这条定时就不维护），只在设定的
 时段跑（cron 自己定）。
@@ -235,7 +235,7 @@ async def _start(source_id: str, steps: list[str], *, actor: str, fire_at: str,
 
 
 async def schedules_for(session: Any, source_id: str) -> list[dict[str, Any]]:
-    """指向这个数据源的维护定时（数据源设置里「定时维护」的快捷入口读它，第 4 波）：[{id, name, cron, timezone, enabled,
+    """指向这个数据源的维护定时（数据源设置里「定时维护」的快捷入口读它）：[{id, name, cron, timezone, enabled,
     next_run_at}]。"""
     from app.db.models import Schedule
 

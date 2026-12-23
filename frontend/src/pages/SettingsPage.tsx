@@ -62,7 +62,7 @@ const TABS = [
   // 应用平台（A7）：登录方式和人、通知渠道、管理类操作的留痕
   { key: 'identity', label: IDENTITY_TEXT.tab },
   { key: 'notify', label: NOTIFY_TEXT.tab },
-  // 访问密钥（下一轮第 2 波）：管理员管服务账号和全部密钥，别人管自己的个人访问密钥
+  // 访问密钥：管理员管服务账号和全部密钥，别人管自己的个人访问密钥
   { key: 'keys', label: ACCESS_KEY_TEXT.tab },
   { key: 'audit', label: IDENTITY_TEXT.audit },
 ]

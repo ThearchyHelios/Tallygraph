@@ -525,7 +525,7 @@ async def test_a_missing_choice_is_recorded_as_no_choice(monkeypatch, shop, clie
 
 
 async def test_rejecting_the_approval_ends_the_run_as_rejected(monkeypatch, shop, client):
-    """明确驳回裁决：人的决定，不是故障（05-已知遗留 (a)）。运行收成 cancelled + end_reason=rejected，原话照旧。"""
+    """明确驳回裁决：人的决定，不是故障。运行收成 cancelled + end_reason=rejected，原话照旧。"""
     name, _ = shop
     Blind(monkeypatch, name, {"销售额": (RIGHT, "gmv")})
     run = await start(graph(name, BY_ORDER_DATE))
@@ -540,7 +540,7 @@ async def test_rejecting_the_approval_ends_the_run_as_rejected(monkeypatch, shop
 
 
 async def test_rejecting_the_approval_with_a_reject_exit_goes_on_along_it(monkeypatch, shop, client):
-    """裁决接了「驳回」出口（docs/design/orchestration-round/00-总方案.md §3）：驳回时这一步正常结束、沿驳回边往下走，产出带
+    """裁决接了「驳回」出口：驳回时这一步正常结束、沿驳回边往下走，产出带
     哪种关卡、结论、备注；运行照它的路径结束。"""
     name, _ = shop
     Blind(monkeypatch, name, {"销售额": (RIGHT, "gmv")})
@@ -1120,7 +1120,7 @@ async def test_a_renamed_masked_column_in_the_blind_query_is_masked_before_the_b
 
 
 async def test_a_metric_summed_over_a_masked_column_is_not_blind_computed(monkeypatch, tmp_path):
-    """复核第 1 轮：金额这一列设了遮罩，指标是 SUM(amount)。核查 agent 的查询结果在工具边界遮好，汇总遮罩列的值也遮
+    """金额这一列设了遮罩，指标是 SUM(amount)。核查 agent 的查询结果在工具边界遮好，汇总遮罩列的值也遮
     （只有一行的汇总就是那一行的原值），盲算交回的格子注定取不到。所以派出盲算之前按 SQL 认出这一列由遮罩列算出，
     直接按无法复算记、说清原因，不白花一次盲算的钱。以前只按列名认，gmv 认不出，盲算照样派出去，最后才在格子引用上
     被拒，原因说成「盲算交回的格子引用不可用」。"""

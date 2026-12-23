@@ -29,7 +29,7 @@ data/catalog_job_runtime.py），逐表剖析（引擎在 data/catalog_profile.p
   启动时还一次性迁移剖析设置的旧键（catalog_profile.migrate_settings）。
 - **保留**（prune）：每个源保留最近 KEEP_JOBS 个结束了的剖析任务，更早的删掉；某张表「上次剖析」所在的任务不删，表详情的
   「上次剖析」一直在。
-- **取值观察**（next-round 03 B2，data/catalog_profile_observe）：范围另有两种——observe（有数据目录、观察到期的表，只做
+- **取值观察**（data/catalog_profile_observe）：范围另有两种——observe（有数据目录、观察到期的表，只做
   观察检查）和 maintenance（定时维护用：需要剖析的表做剖析，观察到期的表做观察，两样都要的两样都做）。每张表做哪几样按建
   任务时列出的检查项定；观察到的随这张表的结果落库（同一个事务），和同口径的历史比出的取值变化写进 source_changes。人点的
   「需要剖析 / 全部 / 指定的表」照旧不观察。
@@ -287,7 +287,7 @@ async def waiting_for(session: AsyncSession, job: CatalogProfileJob) -> str | No
     if ahead is not None:
         if any(kind in ("draft", "sync_draft") for kind in ahead):
             return "draft"
-        # 排在同源的探查任务后面（next-round 03 A1：探查也进同一条队）
+        # 排在同源的探查任务后面（探查也进同一条队）
         return "introspect" if "introspect" in ahead else None
     from app.data import catalog_jobs
 
@@ -426,7 +426,7 @@ async def last_facts(session: AsyncSession, source_id: str,
     row_estimate, date_ranges, snapshot_id, observed?}}，一条查询批量取。没有行数估算也没有日期范围的不给；tables 给了只取
     这几张。observed 是取值观察最近一次的结论（catalog_profile_observe.observed_facts：最新业务日期、行数），有就给。
 
-    look、运行时 db_schema、/schema、表助手四处都经 schema_view.profile_lines 渲染这一份（next-round 遗留 e）：剖析数字
+    look、运行时 db_schema、/schema、表助手四处都经 schema_view.profile_lines 渲染这一份：剖析数字
     是会过期的观测，不写进数据目录；遮罩、快照在渲染那一刻再核。"""
     inner = _ranked(source_id, CatalogProfileTask.table_name, CatalogProfileTask.job_id,
                     CatalogProfileTask.started_at, CatalogProfileTask.finished_at, CatalogProfileTask.row_estimate,
@@ -445,7 +445,7 @@ async def last_facts(session: AsyncSession, source_id: str,
         at = row["finished_at"] or row["started_at"]
         out[row["table_name"]] = {"at": _iso(at), "job_id": row["job_id"], "row_estimate": estimate,
                                   "date_ranges": ranges, "snapshot_id": row["snapshot_id"]}
-    # 取值观察的结论（最新业务日期、行数，next-round 03 B2）和剖析事实同一节：只有观察、没剖析过的表也给
+    # 取值观察的结论（最新业务日期、行数）和剖析事实同一节：只有观察、没剖析过的表也给
     from app.data import catalog_profile_observe
 
     for table, observed in (await catalog_profile_observe.observed_facts(session, source_id, tables)).items():

@@ -84,7 +84,7 @@ async def start_entry(app_id: str, entry_id: str, values: dict[str, Any], princi
 
     钩子发起的（origin_kind=hook）来源里另记钩子名和这次请求的幂等键（hook_key）：处理到一半服务停了、同一个键重新
     认领时，按它找已经发起的实例（process/hooks.py），不重复发起。
-    用访问密钥发起的（docs/design/next-round/04-对外集成与触达.md A4）来源仍是 app_entry，另记 via=key、哪一把密钥、叫什么
+    用访问密钥发起的来源仍是 app_entry，另记 via=key、哪一把密钥、叫什么
     （auth/keys.trace）和这次的幂等键（idempotency_key），同样在封存范围内：查得到是哪把密钥发起的，重新认领时按它找。
 
     principal.username 记成发起人（关登录时是自报的署名，调用方按 X-Actor 填好）。发起被 launch_run 拒绝时抛

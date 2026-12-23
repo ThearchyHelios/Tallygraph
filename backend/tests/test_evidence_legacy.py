@@ -4,7 +4,7 @@
   比对，每个数字最多 3 个候选，state 记 candidate，写明「猜测的来源，不能当证据」。按
   (run_id, manifest_hash) 放进内存 LRU（再带上数据源遮罩的指纹：事后加了遮罩要重算），猜测放到
   线程里跑，不堵事件循环
-- 二期以前的运行没有 tool.end.query_artifact：查询快照的 id 只嵌在 tool_snapshot 的内容里，
+- 旧版运行没有 tool.end.query_artifact：查询快照的 id 只嵌在 tool_snapshot 的内容里，
   顺着封存事件里的 tool_snapshot（取回时复验哈希）找
 - legacy_contract：旧契约 matched 的指标详情同样只从封存的口径卡里取
 - 人为插进 artifacts 表的行、封存之后追加的事件指向的工件，一律不当证据
@@ -211,7 +211,7 @@ async def test_masked_columns_are_never_candidates_even_after_caching(client, wa
     assert all(c["locator"]["column"] != "gmv" for s in after.values() for c in s.get("candidates") or [])
 
 
-async def test_runs_from_before_phase_two_are_followed_through_the_tool_snapshot(client, warehouse, monkeypatch):
+async def test_legacy_runs_are_followed_through_the_tool_snapshot(client, warehouse, monkeypatch):
     async def no_snapshot(session):
         return None
 

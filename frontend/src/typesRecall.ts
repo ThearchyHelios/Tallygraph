@@ -1,5 +1,5 @@
 /**
- * 口径召回的接口形状（服务端 app/ledger/recall.py、uses.py；docs/design/next-round/02-口径账本.md 做法 7、8）。
+ * 口径召回的接口形状（服务端 app/ledger/recall.py、uses.py）。
  *
  * 界面层不放逻辑：几组、能不能重算、为什么不能、数变没变、能不能重新出具，都由服务端给，界面只照着画。
  */

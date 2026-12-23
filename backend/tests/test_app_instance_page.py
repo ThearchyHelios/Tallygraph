@@ -191,8 +191,7 @@ async def test_the_instance_says_which_outcome_it_reached():
     await _wait(back, ("succeeded",))
     view = await _page(app_id, back, user("qianqi"))
     # 走了退回分支：运行是「已完成」，流程的结论是「已退回」。这是否定的结局（从「驳回」出口走到的成果节点），状态
-    # 标记同「未确认（被驳回）」，不画成成功；时间线上驳回的那一步同样，照实写被驳回、转到了哪一步（驳回出口，
-    # docs/design/orchestration-round/00-总方案.md §3）
+    # 标记同「未确认（被驳回）」，不画成成功；时间线上驳回的那一步同样，照实写被驳回、转到了哪一步（驳回出口）
     assert (view["hdr"]["status_code"], view["hdr"]["status_text"]) == ("cancelled", "已退回")
     assert view["tl"]["status_code"] == "cancelled"
     review = next(s for s in view["tl"]["steps"] if s["node"] == "review")

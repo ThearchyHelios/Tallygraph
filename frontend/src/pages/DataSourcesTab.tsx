@@ -926,8 +926,8 @@ const REACTIVATED_AFTER_MS = 60_000
  * 上传表格当前启用的是哪一版：哪个文件、什么时候导入的。库文件的路径按版本变（而且不是用户
  * 传的那个文件），写出来没有意义；同名重传之后，这一行变了才说明新版本真的启用了。
  *
- * 期 3：在版本页里启用旧版本之后，「3 小时前导入」说的是那个版本当初的导入时间，不是它成为当前版本的时间，
- * 这时改写「…启用」（评审三-M8）；按期累积的写期数
+ * 在版本页里启用旧版本之后，「3 小时前导入」说的是那个版本当初的导入时间，不是它成为当前版本的时间，
+ * 这时改写「…启用」；按期累积的写期数
  */
 function UploadVersion({ snap }: { snap: CurrentSnapshot }) {
   const legacy = isLegacySnapshot(snap)
@@ -948,7 +948,7 @@ function UploadVersion({ snap }: { snap: CurrentSnapshot }) {
       {reactivated
         ? <span className="tnum" data-current-activated="">· {VERSIONS_TEXT.activatedAt(formatRelative(snap.activated_at))}</span>
         : at && <span className="tnum">· {UPLOAD_TEXT.importedAt(formatRelative(snap.created_at))}</span>}
-      {/* 只有服务端写明了导入模式才写：简单导入、期 3 之前的版本没有 mode，不替它们说「每期替换」 */}
+      {/* 只有服务端写明了导入模式才写：简单导入、旧版本没有 mode，不替它们说「每期替换」 */}
       {snap.mode && (
         <span className="tnum" data-current-mode={snap.mode}
               title={snap.period_start && snap.period_end ? VERSIONS_TEXT.period(snap.period_start, snap.period_end) : undefined}>

@@ -56,7 +56,7 @@ def user_can_chat() -> bool:
     return bool(_stored.get("user_can_chat"))
 
 
-#: 登录设置里「个人访问密钥」开关的键（docs/design/next-round/04-对外集成与触达.md A1，界面上在「设置 → 访问密钥」）
+#: 登录设置里「个人访问密钥」开关的键（界面上在「设置 → 访问密钥」）
 PERSONAL_KEYS = "personal_keys"
 
 

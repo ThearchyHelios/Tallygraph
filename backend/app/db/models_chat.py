@@ -1,4 +1,4 @@
-"""问数据的一轮在服务端跑（docs/design/orchestration-round/00-总方案.md §1）：这一轮的后台任务和它的事件日志。
+"""问数据的一轮在服务端跑：这一轮的后台任务和它的事件日志。
 
 由 app/db/models.py 末尾整模块导入，create_all 建表（都是新表，不改已有表）。这里不导入 app.db.models：models.py 导入本模块时
 自己还没加载完，外键一律按表名写。

@@ -10,7 +10,7 @@ import { useCatalog } from '../../store/catalog'
 import type { CertifyItem, CertifyQueue as Queue, CertifyTurn } from '../../typesLedger'
 
 /**
- * 可沉淀的问题（认证队列，docs/design/next-round/02-口径账本.md 做法 8；服务端 app/ledger/certify.py）：工作流列表页
+ * 可沉淀的问题（认证队列）：工作流列表页
  * （编排页的「工作流」弹窗）里的一个抽屉。
  *
  * 同一类问题被反复问、Agent 反复写出同一个形状的 SQL，就该沉淀成一份口径：以后再问，比对器认得出「等价已证明」，还能按

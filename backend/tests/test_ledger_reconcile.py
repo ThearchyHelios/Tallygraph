@@ -1,4 +1,4 @@
-"""口径对账：差多少（next-round 02 做法 6，app/ledger/reconcile.py、ledger/derive.reconcile_graph）。
+"""口径对账：差多少。
 
 真的跑探索运行（虚构店铺库、mock 模型写报告）、等后台比对做完，再点开对账：
 - 动作：有相关口径的查询给「看差多少」；参数是按「同一列、同一运算符」猜的，要先核对（needs_check）；
@@ -289,7 +289,7 @@ async def test_users_read_their_reconcile_runs_only_through_the_evidence(client,
 
 
 async def test_the_reconcile_view_gives_the_panel_what_it_draws(client, monkeypatch):
-    """界面层不放逻辑（W4-c 账本前端）：「看差多少」那一项带上口径的入口字段（核对参数的表单照它画：哪几项、必填、有没有
+    """界面层不放逻辑（账本前端）：「看差多少」那一项带上口径的入口字段（核对参数的表单照它画：哪几项、必填、有没有
     缺省值）；认不出列怎么配时 409 另带可选的列和口径卡上的指标（选对照的那一步照它画）；对过的账列出对账卡和每一组的
     这次 / 口径 / 差值 / 相对差是哪几个指标（三个数各自点得开，界面不按命名规则去拼指标 id）。"""
     wf = await S.publish(graph=S.caliber_graph(expression="cell(nodes.fetch, 0, 'gmv') * 1"))

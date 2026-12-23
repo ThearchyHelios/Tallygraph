@@ -367,7 +367,7 @@ def test_more_than_one_worker_needs_postgres(tmp_path):
 
 
 def test_tilde_in_data_dir_is_the_sudo_users_home(tmp_path):
-    """复核 R-d6：DATA_DIR=~/… 用 sudo 运行时按 SUDO_USER 的家目录展开（getent passwd 取），不是 /root；展开后的绝对路径打印出来。"""
+    """DATA_DIR=~/… 用 sudo 运行时按 SUDO_USER 的家目录展开（getent passwd 取），不是 /root；展开后的绝对路径打印出来。"""
     deploy = Deploy(tmp_path, env_lines=["DATA_DIR=~/agentlab_data"])
     alice = tmp_path / "home" / "alice"
     alice.mkdir(parents=True)
@@ -651,7 +651,7 @@ def test_a_failed_copy_leaves_the_sqlite_service_as_it_was_and_rerunning_works(d
 
 
 def test_a_database_that_keeps_restarting_is_stopped_and_left_without_a_restart_policy(deploy):
-    """复核 R-d2：库的镜像起不来、容器一遍遍重启（restarting）时，回退要真停下它、关掉重启策略；再起时恢复。"""
+    """库的镜像起不来、容器一遍遍重启（restarting）时，回退要真停下它、关掉重启策略；再起时恢复。"""
     _sqlite_deployment(deploy)
     (deploy.pkg / "postgres-image.tar").write_text(f"alpine:latest \n{PG_IMAGE} \n")
     out = deploy("migrate-to-postgres", ok=False, DEPLOY_POSTGRES_IMAGE="alpine:latest", FAKE_RESTARTING_IMAGE="alpine:latest")
@@ -817,7 +817,7 @@ def test_migrate_needs_a_sqlite_database(deploy):
 
 
 # --------------------------------------------------------------------------
-# 同一台机器上两个部署：名字记在数据目录里，容器、数据卷带部署编号（复核 R-d1）
+# 同一台机器上两个部署：名字记在数据目录里，容器、数据卷带部署编号
 # --------------------------------------------------------------------------
 
 
@@ -892,7 +892,7 @@ def test_an_unlabelled_container_is_recognised_by_its_password_mount(tmp_path):
 
 
 def test_uninstall_removes_only_its_own_network(tmp_path):
-    """复核 R-d3：网络带着部署编号的标签，卸载时只删自己建的；早先建的没标签，按数据目录里记着的网络名认。"""
+    """网络带着部署编号的标签，卸载时只删自己建的；早先建的没标签，按数据目录里记着的网络名认。"""
     a = Deploy(tmp_path / "a")
     a("install", "--postgres")
     dep = a.state_values()["id"]

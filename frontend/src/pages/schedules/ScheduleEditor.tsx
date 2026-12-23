@@ -25,7 +25,7 @@ import { WorkflowPicker } from './WorkflowPicker'
  * 新建、修改定时任务的表单。宽屏左边是表单、右边是接下来 5 次触发的预览（跟着滚动停在顶上）；窄屏预览排在
  * 频率下面，改了频率当场看得到。
  *
- * 新建时先选「定时 / 事件触发」（docs/design/orchestration-round/00-总方案.md §4）：事件触发的没有频率，那一节换成事件
+ * 新建时先选「定时 / 事件触发」：事件触发的没有频率，那一节换成事件
  * （TriggerEditor 的 EventSection），预览按一次事件渲染输入（不列触发时间），变量多出 {{ event.* }}。触发方式建好之后不能改。
  *
  * schedule 为 null 是新建。修改时只交改了的字段，带上 version：详情页页头的开关改过之后，version 是开关交回的

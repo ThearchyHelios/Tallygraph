@@ -1,4 +1,4 @@
-"""第六批（Batch 6 / P2-P3）：语义指标收敛、流式与 I/O 性能、分层架构解耦与工程门禁回归测试。
+"""语义指标收敛、流式与 I/O 性能、分层架构解耦与工程门禁回归测试。
 
 覆盖：
 1. `SemanticMetric -> Caliber Card` 统一桥接转换（`to_caliber_card_spec`）与受限 `user` 角色 `AppGrant` 资产级 ACL + 提示词物理表/SQL 脱敏；

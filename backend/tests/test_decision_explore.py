@@ -823,15 +823,15 @@ async def test_worksheet_accepts_more_than_12_assumption_parameters(tmp_path: Pa
 
 
 @pytest.mark.asyncio
-async def test_wave3_worksheet_monte_carlo_and_causal_evidence_grades(tmp_path: Path) -> None:
-    """Wave 3 验收：工作表向量化概率模拟（同种子可复现、违约拦截、独立声明）与因果证据等级流转。"""
+async def test_worksheet_monte_carlo_and_causal_evidence_grades(tmp_path: Path) -> None:
+    """工作表向量化概率模拟（同种子可复现、违约拦截、独立声明）与因果证据等级流转。"""
     from agentlab_harness.decision.explore import simulate_worksheet
     from agentlab_harness.decision.governed import GovernedDecisionEngine
     from agentlab_harness.decision.model import OptionDef, Parameter, UiMetricSpec, Worksheet, WorksheetObjective
     from agentlab_harness.decision.schema import DecisionRequest
 
     ws = Worksheet(
-        worksheet_id="ws_wave3_sim",
+        worksheet_id="ws_probability_sim",
         problem="促销折扣与预算投产对比",
         parameters=[
             Parameter(
@@ -916,7 +916,7 @@ async def test_wave3_worksheet_monte_carlo_and_causal_evidence_grades(tmp_path: 
     assert abs(sum(sim_a.win_probability_by_option.values()) - 1.0) < 1e-2
 
     # 3. 升级为受管模型后，证据等级与来源完整带过去，且受管评估发前自检给出非阻塞提醒
-    promoted = promote_worksheet_to_model(ws, model_id="wave3-causal-promoted")
+    promoted = promote_worksheet_to_model(ws, model_id="causal-promoted")
     f_uplift = next(f for f in promoted.facts if f.key == "uplift_rate")
     assert f_uplift.evidence_grade == "statistical_correlation"
     assert f_uplift.evidence_source == "turn://attr-001"
@@ -927,7 +927,7 @@ async def test_wave3_worksheet_monte_carlo_and_causal_evidence_grades(tmp_path: 
     engine = GovernedDecisionEngine(ports=ports)
     out = await engine.evaluate(
         DecisionRequest(
-            method_id="wave3-causal-promoted",
+            method_id="causal-promoted",
             facts={"base_rev": 100000.0, "uplift_rate": 0.25, "campaign_cost": 18000.0},
         ),
         persist=False,

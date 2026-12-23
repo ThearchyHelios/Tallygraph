@@ -1,4 +1,4 @@
-"""数据源的对象索引、探查范围、后台探查任务（docs/design/next-round/03-数据接入与目录维护.md A1）。
+"""数据源的对象索引、探查范围、后台探查任务。
 
 由 app/db/models.py 末尾整模块导入，create_all 建表。
 
@@ -8,8 +8,8 @@
 只有范围内的行带着反射到的完整结构（meta）。schema_cache 由 data/source_objects.rebuild_schema_cache 从范围内已反射的行
 物化出来，形状不变：消费它的两百多处不用改。
 
-**结构版本。** 每张表一个指纹（反射到的结构的规范 JSON 的哈希）和 struct_version：指纹变了才加 1。第 3 波的结构差异按它
-钉版本、出前后差异；这一波只把版本写好，不出变化记录。
+**结构版本。** 每张表都有结构指纹（反射到的结构的规范 JSON 的哈希）和 struct_version。
+指纹变化时版本号加 1，结构差异按版本号比较。
 
 **探查任务。** 探查改成后台任务（data/introspect_jobs.py），生命周期是 core/job_runtime 那一套：和同源的起草、剖析排同一条
 队（SourceLanes 的 introspect），逐表记状态，能停止，服务重启标中断、不续跑。表照剖析任务的写法：任务一行、逐表一行。
@@ -102,7 +102,7 @@ class IntrospectJob(Base):
     status: Mapped[str] = mapped_column(String(20), default="queued")
     #: 认领这一行的工作进程（app/cluster；缺省是建它的进程）。多进程时启动整理、接手只碰属主不在了的行
     owner: Mapped[str | None] = mapped_column(String(120), default=current_owner)
-    #: manual 人点的 | schedule 定时维护（第 3 波）
+    #: manual 人点的 | schedule 定时维护
     trigger: Mapped[str] = mapped_column(String(20), default="manual")
     #: 这次探查的是哪个 schema（"" 是默认 schema）
     schema_name: Mapped[str] = mapped_column(String(255), default="")
@@ -138,7 +138,7 @@ class IntrospectTask(Base):
 
 
 # --------------------------------------------------------------------------
-# 第 3 波：取值观察、变化记录（docs/design/next-round/03-数据接入与目录维护.md B2、B3）
+# 取值观察、变化记录
 # --------------------------------------------------------------------------
 
 

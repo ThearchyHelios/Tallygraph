@@ -1,5 +1,4 @@
-"""分析期望（贡献、判定）的规矩和评分（app/eval/judgements.py、cases.py、score.py；docs/design/analysis-round/00-总方案.md
-§3.8）。纯计算：期望的分析结论用 app/analysis/testing 的假结论（形状同真算子），答案直接构造。走真运行的在
+"""分析期望（贡献、判定）的规矩和评分（app/eval/judgements.py、cases.py、score.py）。纯计算：期望的分析结论用 app/analysis/testing 的假结论（形状同真算子），答案直接构造。走真运行的在
 tests/test_eval_analysis_runs.py。地区、门店、数字都是虚构的。
 
 - 校验：贡献恒为变化拆解、要选模式；判定是另外四种分析；参数只能写分析工具的那几个、不能写阈值、不能写输入；来源、方向、
@@ -356,7 +355,7 @@ def test_e1_follows_the_analysis_inputs_down_the_drill():
 
 
 async def test_an_estimate_that_cannot_be_computed_still_marks_the_calls_unpriced(monkeypatch):
-    """真实模型验收 V10：题集从没评过、模型又不在价格表里时估不出每题花费。以前按 0 预留却记成「有价」，
+    """题集从没评过、模型又不在价格表里时估不出每题花费。以前按 0 预留却记成「有价」，
     评测账本上看不出这些都是未计价的调用；现在金额照 0 记，但记成估不出。"""
     from app.db.base import SessionLocal
     from app.db.models_eval import EvalSuite

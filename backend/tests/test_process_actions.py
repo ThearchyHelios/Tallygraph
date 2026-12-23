@@ -1,4 +1,4 @@
-"""动作：调用工具节点写外部系统（app/process/actions.py，设计文档 §3.8、§7.2）。
+"""动作：调用工具节点写外部系统（app/process/actions.py）。
 
 用假外部系统（tests/fakes/fake_erp.py）数「它收到了几次写请求」：
 - 确认卡是遮罩后的预览 + 内容指纹；确认之后上游变了，指纹对不上，拒发；
@@ -465,7 +465,7 @@ async def test_a_rejected_confirmation_reads_as_a_decision_not_a_fault(erp, capa
     task = await _task(run_id, "action_confirm")
     await tasks.respond(task.id, ANN, decision="reject", note="金额不对")
     final = await _wait(run_id, ("succeeded", "failed", "cancelled"))
-    # 驳回是人的决定，不是故障（05-已知遗留 (a)）：运行收成 cancelled + end_reason=rejected，原话照旧写未确认（被驳回），
+    # 驳回是人的决定，不是故障：运行收成 cancelled + end_reason=rejected，原话照旧写未确认（被驳回），
     # run.cancelled 带上在哪一步、谁、备注；实例页按人的决定说
     assert (final.status, final.end_reason) == ("cancelled", "rejected")
     assert final.error.startswith("「pay」未确认（被驳回），没有发送：金额不对")
@@ -481,7 +481,7 @@ async def test_a_rejected_confirmation_reads_as_a_decision_not_a_fault(erp, capa
 
 
 async def test_a_rejected_confirmation_with_a_reject_exit_sends_nothing_and_goes_on(erp, capabilities):
-    """动作确认接了「驳回」出口（docs/design/orchestration-round/00-总方案.md §3）：驳回时照旧不发送写入、记「未确认（被驳回）」，
+    """动作确认接了「驳回」出口：驳回时照旧不发送写入、记「未确认（被驳回）」，
     这一步正常结束、沿驳回边往下走（这里是通知申请人），运行照它的路径结束；实例页写「未确认（被驳回），转到「通知申请人」」。"""
     capabilities(await _endpoint(test=True), lookup=False)
     graph = pay_graph()

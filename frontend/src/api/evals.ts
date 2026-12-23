@@ -5,7 +5,7 @@
  * 开头的说明）。错误都是 ApiError：改题集、改题目版本不符回 409；题目没过试算回 422（detail 是原因，field 指明是哪一格，
  * code 给程序认：eval_gold_masked 遮罩列、eval_gold_guard 没过只读守卫……）。
  *
- * 「口径命中与重复度」的详细分布直接调口径账本的 GET /api/ledger/stats（总方案 X2：E1–E4 只有一份实现），也放在这里。
+ * 「口径命中与重复度」的详细分布直接调口径账本的 GET /api/ledger/stats（复用同一份指标实现），也放在这里。
  */
 import type {
   EvalCaliber, EvalCaseBody, EvalCaseSaved, EvalCompare, EvalEstimate, EvalImported, EvalImportPlan, EvalPair,

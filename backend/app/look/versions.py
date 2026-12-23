@@ -1,6 +1,6 @@
-"""查看的对象之一：工作流版本（总方案 L3、§5.3）。应用润色时看钉住的版本，模型也可以再看别的。
+"""查看的对象之一：工作流版本。应用润色时看钉住的版本，模型也可以再看别的。
 
-只列「已发布且未退役」的版本（app/apps/versions.published_versions，P5 的唯一说法），详情由 app/apps/describe.py 的
+只列「已发布且未退役」的版本（app/apps/versions.published_versions），详情由 app/apps/describe.py 的
 describe_version 给：入口字段、人工节点、口径卡指标、报告、取数节点、写入动作，以及版本、级别、哈希，不含任何密钥。
 
 点名写法：source 写工作流名（或 id），name 写 "v3"（或 3）；不写 name 取最新的已发布版本。

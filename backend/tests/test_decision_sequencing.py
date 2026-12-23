@@ -1,4 +1,4 @@
-"""Wave 5 测试：OR-Tools CP-SAT 多产线工单组合排程求解器与路由验证。"""
+"""OR-Tools CP-SAT 多产线工单组合排程求解器与路由验证。"""
 from __future__ import annotations
 
 import json

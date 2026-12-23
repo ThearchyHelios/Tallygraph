@@ -1,4 +1,4 @@
-"""按配方导入的接口（期 2，WP-5c；P2-SPEC 7.3）：暂存、回答问题、改配方、AI 起草、试运行、提交、放弃，
+"""按配方导入的接口：暂存、回答问题、改配方、AI 起草、试运行、提交、放弃，
 以及「上传新一期」「修改配方」「查看当前配方」。
 
 流程和状态都在 app.data.recipe_imports 里，这里只做三件事：解析请求、取署名、把业务错误转成带机读码的
@@ -11,7 +11,7 @@ CodedHTTPException（body 是 {"detail": 中文, "code": 机读码}，前端按 
 现有的 /{source_id}、/{source_id}/test|introspect|schema|imports 不重叠；在 main.py 里登记在 datasources
 之前，免得 /imports/… 被通配的 {source_id} 先截走。
 
-期 3（WP-5）加了 edits/preview、edits/apply、edits/undo、redraft-rules，PUT recipe 收可选的 origin；只读进程
+支持 edits/preview、edits/apply、edits/undo、redraft-rules，PUT recipe 收可选的 origin；只读进程
 （没拿到版本存储的守卫）里会写版本存储的入口一律回 503 store_unavailable（第 8 节遗留项 5），body 照样是
 {detail, code}：前端把不是 JSON 的 503 当成网络断开。
 """
@@ -239,7 +239,7 @@ async def put_recipe(staging_id: str, request: Request, session: AsyncSession = 
 
 
 # --------------------------------------------------------------------------
-# 期 3：修复按钮、框选、撤销、按规则重新起草
+# 修复按钮、框选、撤销、按规则重新起草
 # --------------------------------------------------------------------------
 
 _EDIT_SHAPE = "请求里要么给修复（fix），要么给框选（selection），二选一"
@@ -479,7 +479,7 @@ async def commit(staging_id: str, request: Request, x_actor: str | None = Header
         "source": (await _out(session, source)).model_dump() if source is not None else None,
         "import_id": result.import_id, "snapshot_id": result.snapshot_id, "build_id": result.build_id,
         "recipe_id": result.recipe_id, "build_reused": result.build_reused, "unchanged": result.unchanged,
-        # 期 3：同版本数据文件被改过、已用本次的文件恢复；启用后当前版本含几期；直接启用了内容相同的已有版本
+        # 同版本数据文件被改过、已用本次的文件恢复；启用后当前版本含几期；直接启用了内容相同的已有版本
         "build_restored": result.build_restored, "parts": result.parts, "snapshot_reused": result.snapshot_reused,
     })
 

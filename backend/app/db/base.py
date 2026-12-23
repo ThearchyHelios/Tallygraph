@@ -37,7 +37,7 @@ def new_id() -> str:
 
 def current_owner() -> str:
     """认领一行时记的属主：这个工作进程（app/cluster/identity.OWNER）。运行、问数据的一轮、各种后台任务表的 owner 列缺省取它：
-    建这一行的进程就是认领它的进程，和这一行同一个事务写下，不会有「行建好了、还没人认领」的空档（多进程，W2-b）。"""
+    建这一行的进程就是认领它的进程，和这一行同一个事务写下，不会有「行建好了、还没人认领」的空档（多进程）。"""
     from app.cluster.identity import owner
 
     return owner()
@@ -411,7 +411,7 @@ _COLUMN_MIGRATIONS: list[tuple[str, str, str]] = [
     ("workflow_versions", "graph_hash", "VARCHAR(64)"),
     # 存量版本回填成 NULL：不知道当时按哪一档发布的，正式运行照旧看工作流的 status
     ("workflow_versions", "level", "VARCHAR(20)"),
-    # 发布时的数据目录版本（阶段 4A）。存量版本回填成 NULL：不知道当时按哪一版目录发布的，正式运行不提醒
+    # 发布时的数据目录版本。存量版本回填成 NULL：不知道当时按哪一版目录发布的，正式运行不提醒
     ("workflow_versions", "catalog_versions", "JSON"),
     ("approvals", "resolved_by", "VARCHAR(100)"),
     # 存量向量没有这两列，回填成空串 / 0 —— 正好表示"不知道是谁建的"，
@@ -435,7 +435,7 @@ _COLUMN_MIGRATIONS: list[tuple[str, str, str]] = [
     ("data_sources", "current_snapshot_id", "VARCHAR(64)"),
     # 存量运行没有钉过版本，NULL 正好表示「升级前发起的」
     ("runs", "data_versions", "JSON"),
-    # 按配方导入（期 2）。新表 table_recipes、import_stagings 由 create_all 建；这些是已有表的新列，
+    # 按配方导入。新表 table_recipes、import_stagings 由 create_all 建；这些是已有表的新列，
     # 存量行一律 NULL：存量的源都是简单导入或手工源，存量的导入记录都不是按配方导入的
     ("data_sources", "current_recipe_id", "VARCHAR(32)"),
     ("table_imports", "recipe_id", "VARCHAR(32)"),
@@ -449,8 +449,8 @@ _COLUMN_MIGRATIONS: list[tuple[str, str, str]] = [
     ("table_imports", "manifest_artifact", "VARCHAR(64)"),
     ("table_imports", "signed_by", "VARCHAR(100)"),
     ("table_imports", "staging_id", "VARCHAR(32)"),
-    # 期 3：按期累积、版本页（P3-SPEC 9.6）。新表 snapshot_activations 由 create_all 建；存量行一律 NULL，
-    # 含义是「期 3 之前的」：快照的 mode 按 replace、recipe_id 取最后一期导入的、activated_at 按 created_at
+    # 按期累积、版本页。新表 snapshot_activations 由 create_all 建；存量行一律 NULL，
+    # 含义是「旧版」：快照的 mode 按 replace、recipe_id 取最后一期导入的、activated_at 按 created_at
     ("source_snapshots", "mode", "VARCHAR(20)"),
     ("source_snapshots", "recipe_id", "VARCHAR(32)"),
     ("source_snapshots", "activated_at", "DATETIME"),
@@ -498,23 +498,23 @@ _COLUMN_MIGRATIONS: list[tuple[str, str, str]] = [
     ("apps", "scope", "VARCHAR(20) DEFAULT 'shared'"),
     ("apps", "owner", "VARCHAR(100)"),
     ("apps", "blueprint_id", "VARCHAR(32)"),
-    # 下一轮（docs/design/next-round/00-总方案.md X4、X9）：运行为什么结束在 cancelled；定时的目标种类和 id；
+    # 记录运行结束在 cancelled 的原因；定时的目标种类和 id；
     # 定时触发建的那次评测。存量行：end_reason 为空，target_kind 是 workflow（target_id 由 scheduler 按 workflow_id 读）
     ("runs", "end_reason", "VARCHAR(20)"),
     ("schedules", "target_kind", "VARCHAR(20) DEFAULT 'workflow'"),
     ("schedules", "target_id", "VARCHAR(32)"),
     ("schedule_fires", "eval_run_id", "VARCHAR(32)"),
-    # 编排完善（docs/design/orchestration-round/00-总方案.md §4）：定时任务的触发方式。存量行都是 cron
+    # 编排完善：定时任务的触发方式。存量行都是 cron
     ("schedules", "trigger_kind", "VARCHAR(20) DEFAULT 'cron'"),
     # 第一版补这一列时没带缺省值：在那之前建过定时任务的库里这一列是 NULL（读时 or {} 兜着），模型是 NOT NULL。
     # 现在带上缺省值；已经补过、留着 NULL 的由 _NOT_NULL_BACKFILLS 填上
     ("schedules", "trigger", "JSON DEFAULT '{}'"),
-    # 第 2 波：服务账号（users.kind）；剖析上传表格源时的快照
+    # 服务账号（users.kind）；剖析上传表格源时的快照
     ("users", "kind", "VARCHAR(20) DEFAULT 'person'"),
     ("catalog_profile_tasks", "snapshot_id", "VARCHAR(32)"),
-    # 第 3 波：发布时这一版引用的表的结构版本
+    # 发布时这一版引用的表的结构版本
     ("workflow_versions", "schema_versions", "JSON"),
-    # 编排完善第 2 波 W2-b（多进程协调）：认领这一行的工作进程（app/cluster）。存量行为空：升级前的进程认领的，按「属主不在了」
+    # 认领这一行的工作进程（app/cluster）。存量行为空：升级前的进程认领的，按「属主不在了」
     # 处理（升级要停掉全部进程再起）
     ("runs", "owner", "VARCHAR(120)"),
     ("chat_turn_jobs", "owner", "VARCHAR(120)"),
@@ -564,7 +564,7 @@ _INDEX_MIGRATIONS: list[tuple[str, str, str | tuple[str, ...]]] = [
     ("ix_runs_wf_ver_status", "runs", ("workflow_id", "version", "status")),
     ("ix_conversations_app_id", "conversations", "app_id"),
     ("ix_conversations_created_by", "conversations", "created_by"),
-    # 口径账本按种类反查工件（kind=caliber_match，next-round 02 做法 2）
+    # 口径账本按种类反查工件（kind=caliber_match）
     ("ix_artifacts_kind", "artifacts", "kind"),
     # 增量重导入的工作项按持久对齐键认（K11）：候选顺序、条数变了也要认得出同一个工作项
     ("ix_caliber_import_items_align_key", "caliber_import_items", "align_key"),

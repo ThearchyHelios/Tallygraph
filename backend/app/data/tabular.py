@@ -423,7 +423,7 @@ def as_text(value: Any) -> str:
     """一个单元格要存进 TEXT 列的写法，与简单导入完全一致（配方导入的列表 TEXT 列、主键列共用）。
 
     零点的日期写成 YYYY-MM-DD，带时刻的 YYYY-MM-DD HH:MM:SS，time 写成 HH:MM:SS，原生数字按常规写法，
-    文本去首尾空白。两条导入路径各写一套的话，期 1 修掉的「日期存成 … 00:00:00」（#23）会在另一条路上重现。
+    文本去首尾空白。两条导入路径各写一套的话，曾经出现过的「日期存成 … 00:00:00」（#23）会在另一条路上重现。
     空值（None）是空字符串：调用方先判空，这里只保证不写出「None」。
     """
     if value is None:
@@ -1154,7 +1154,7 @@ def worksheet_for(book: Any, sheet: xlsx_scan.SheetScan) -> Any:
     return found[0]
 
 
-#: 旧名字：期 1 的调用方和测试照旧可用（配方导入的读取层 xlsx_cells 用上面的公开名）
+#: 旧名字：旧调用方和测试照旧可用（配方导入的读取层 xlsx_cells 用上面的公开名）
 _open_book = open_book
 _worksheet_for = worksheet_for
 

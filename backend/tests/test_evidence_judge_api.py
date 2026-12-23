@@ -1,4 +1,4 @@
-"""按需裁判接口 POST /api/runs/{id}/evidence/judge（四期）。
+"""按需裁判接口 POST /api/runs/{id}/evidence/judge。
 
 探索运行不在节点里花裁判的钱：点开哪句才判哪句。
 

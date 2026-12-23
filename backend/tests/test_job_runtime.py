@@ -1,4 +1,4 @@
-"""后台任务运行时上移到 core/job_runtime.py（docs/design/next-round/00-总方案.md X5）。
+"""后台任务运行时上移到 core/job_runtime.py。
 
 守三件事：老路径 data/catalog_job_runtime 拿到的是同一个模块（同一条队、同一批名字，起草、剖析的 import 不用改）；
 同源队里的事是开放的——新的一种登记一行就和起草、剖析排进同一条队、同源串行；没登记的 kind 当场报错，不会悄悄排成
@@ -45,7 +45,7 @@ def test_a_registered_label_cannot_change():
 
 
 def test_a_new_kind_queues_behind_the_existing_ones_on_the_same_source():
-    """新登记的一种（第 2 波的后台探查就是这样加进来的）和起草排进同一条队：同源串行，不同源并行。"""
+    """新登记的一种（例如后台探查）和起草排进同一条队：同源串行，不同源并行。"""
     import app.data.catalog_jobs  # noqa: F401 - 登记 draft
 
     job_runtime.register_lane_kind("test-introspect", "测试探查")

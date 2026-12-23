@@ -14,7 +14,7 @@
 5. 收尾：文档落成 report_doc 工件，report.checked 事件进封存；仍然违规时按
    on_violation 失败（fail）或者照常产出、把违规片段标出来（flag）
 
-三期起目录里还有表和字段（这次运行冻结的表结构）、知识库检索的原话。可疑实体（反引号里
+目录里还有表和字段（这次运行冻结的表结构）、知识库检索的原话。可疑实体（反引号里
 写了个哪里都找不到的名字）只标注：不重写、不失败，受管级别的正式出具按缺口降档；表结构快照
 不全时核对不了的名字（unverified_entity）只标注。entities: off 整层不管表名、字段名。
 结论句策略 claims：off（默认）不管；require_citation 在写作提示里要求结论句挂依据（自动链接的
@@ -29,7 +29,7 @@
   不重复调用、不重复计费。写作调用不进 checkpoint，接着跑时会重写一稿——所以判定带着输入指纹，
   对不上这一稿的不用
 
-分析能力一轮（docs/design/analysis-round/00-总方案.md §3.5–3.6）：判定和数字一样由系统渲染，写作者只引用。
+分析能力一轮：判定和数字一样由系统渲染，写作者只引用。
 
 - 分析说法核对 analysis_claims：「主要来自」「异常」「持续上升」这类判断词要挂对应的分析结论、判定对得上，因果词要有
   知识库原话或运行输入作依据（engine/analysis_claims，确定的词表 + 绑定，不调模型）。check（缺省，问数据也是它）交回写作者
@@ -200,7 +200,7 @@ def _outer(node_id: Any) -> str:
 def with_subgraphs(allowed: set[str], ids: Iterable[Any]) -> set[str]:
     """报告收证据的范围（祖先节点）加上范围里的子工作流交回来的那些（multi.run_subgraph：台账条目、口径卡的节点 id 是
     「子工作流节点 id/…」，嵌套的一层层接上）：子工作流在报告上游，它里面查过的数、算过的口径卡也在上游
-    （docs/design/orchestration-round/00-总方案.md §2）。"""
+    。"""
     out = set(allowed)
     out.update(i for i in ids if isinstance(i, str) and "/" in i and _outer(i) in allowed)
     return out
@@ -352,7 +352,7 @@ def _trimmed_message(writer: WriterCatalog) -> str:
     """写作目录有省略时的那条警告（给人看）：省略的是什么、各来源省略了几次，写作模型看不到哪些明细。
 
     放不下不一定省略了查询：查询全都列出、只是有的只列前几行，或者只省略了表和字段的说明。以前一律按「省略查询」写，
-    全部列出时成了「0 次只列编号和摘要（）。写作模型看不到这些查询的明细」，说的不是实情。"""
+    全部列出时成了「0 次只列编号和摘要。写作模型看不到这些查询的明细」，说的不是实情。"""
     head = f"证据目录超出篇幅（约 {writer.budget} 字，按写作模型的上下文窗口确定）："
     if writer.omitted:
         per = "、".join(f"{r['title']}省略 {r['omitted']} 次" for r in writer.nodes if r["omitted"])
@@ -442,7 +442,7 @@ _CITABLE = {"metric": "口径卡指标", "query": "查询结果", "retrieval": "
 
 
 def _no_evidence(catalog: dict[str, Any], cells: bool) -> str | None:
-    """目录里没有可引用的来源时给一句话，说清缺的是哪种；有就返回 None。分析结论按 00-总方案 D10 认：分析卡做的总能引用
+    """目录里没有可引用的来源时给一句话，说清缺的是哪种；有就返回 None。分析结论的引用规则如下：分析卡做的总能引用
     （判定语、具名的数），Agent 现场做的和它查的格同一个规矩——受管级别的正式出具没开「单元格引用」时引用不了。"""
     kinds = {entry.get("kind") for entry in catalog.values()}
     if not kinds & set(_CITABLE):
@@ -505,8 +505,8 @@ class _MaskedCells:
     的哪一列。证据面板为了展示宁可多遮（SQL 认不准时整份的列都遮），自查不跟着多算：多算一列就是一次判失败，写作者也
     改不掉。
 
-    只查引用，不按值在正文里找遮罩值：两个字的姓名会撞上「销售高峰」这类常用词，正式运行因此判失败（复核第 3 轮去掉了
-    按值认）；正文里照抄的号码本来就会被「数字没有出处」拦下。
+    只查引用，不按值在正文里找遮罩值。两个字的姓名会撞上「销售高峰」这类常用词，导致正式运行误报。
+    正文里照抄的号码会被「数字没有出处」拦下。
 
     组装好一稿之后才认：只读正文引用到的那几份快照（读盘复验哈希放进线程），每份只读一次，重写的稿子不再读；没引用格子的
     一份都不读。"""

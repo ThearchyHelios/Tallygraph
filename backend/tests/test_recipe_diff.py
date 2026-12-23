@@ -1,7 +1,7 @@
 """差异卡（recipe_diff）的测试。
 
-回执一律手写（结构照 P2-SPEC 9.1 的「结构仿照客流表」夹具，假名、假数），不依赖执行器（WP-2）和夹具
-生成器（WP-1）：差异卡是纯函数，输入就是回执 dict。WP-7 会再用真夹具把 9.2 的 31 例跑一遍。
+回执一律手写（结构照「结构仿照客流表」夹具，假名、假数），不依赖执行器和夹具
+生成器：差异卡是纯函数，输入就是回执 dict。集成测试用真夹具覆盖全部 31 例。
 
 本文件还放着两个测试文件共用的回执构造器（flow_doc 等），test_recipe_confirm 从这里导入。
 """
@@ -335,7 +335,7 @@ def _d26():
     return doc, name
 
 
-#: 代号 → (构造, 差异的精确集合, 本期类与 diff 确认项的精确集合；带 * 的按前缀)。P2-SPEC 9.2 的表
+#: 代号 → (构造, 差异的精确集合, 本期类与 diff 确认项的精确集合；带 * 的按前缀)。
 DRIFT: dict[str, tuple[Callable[[], tuple[dict[str, Any], str]], set[str], set[str]]] = {
     "D01": (sep, {"period", "rows"}, set()),
     "D02": (_d02, {"period"}, set()),
@@ -773,7 +773,7 @@ def test_hidden():
 
 
 def test_limited_when_prev_is_simple_import():
-    # 期 1 的 TableBuild.report：没有 ledger，只有表和行数
+    # 旧版 TableBuild.report：没有 ledger，只有表和行数
     prev = ({"receipt": {"tables": [{"name": "客流汇总", "rows": 29, "columns": []}]}, "checks": [], "period": None},
             "客流.xlsx")
     diff = run(prev, _d28())

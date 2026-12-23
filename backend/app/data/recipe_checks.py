@@ -1,4 +1,4 @@
-"""配方导入的核对（P2-SPEC 5.2）：在执行器写好的临时库上用 SQL 重算，得出「通过 / 不一致 / 无法核对」。
+"""配方导入的核对：在执行器写好的临时库上用 SQL 重算，得出「通过 / 不一致 / 无法核对」。
 
 为什么算术放在这里、而且只用 SQL：执行器只搬数、记来历，不做加法（H1）。核对用库里真正存下的值重算，
 SQL 原文和参数原样进 CheckResult、进导入清单，复核的人拿同一条 SQL 在同一个库上能得到同一个数。
@@ -73,13 +73,13 @@ class CheckPlan:
     k: dict[str, str] = field(default_factory=dict)
     #: derived 分段键 → G 编号（只给有公式格的 derived 段）
     g: dict[str, str] = field(default_factory=dict)
-    #: 列表块键 → T 编号（每个有合计行的列表块一条）；期 5：块键 + SUBTOTAL_KEY → 这个块的小计核对（一条）
+    #: 列表块键 → T 编号（每个有合计行的列表块一条）；块键 + SUBTOTAL_KEY → 这个块的小计核对（一条）
     t: dict[str, str] = field(default_factory=dict)
     items: dict[str, list[DerivedItem]] = field(default_factory=dict)
 
 
 def _recipe_keys(recipe: Recipe) -> tuple[list[str], list[str]]:
-    """配方里 derived 分段键、带合计行的列表块键，按配方里的先后。期 5：带小计的列表块另有一个键（块键 +
+    """配方里 derived 分段键、带合计行的列表块键，按配方里的先后。带小计的列表块另有一个键（块键 +
     SUBTOTAL_KEY），排在这个块的合计行后面：同一块的小计和合计各编一个 T，结论分开写。"""
     derived: list[str] = []
     totals: list[str] = []
@@ -96,7 +96,7 @@ def _recipe_keys(recipe: Recipe) -> tuple[list[str], list[str]]:
 
 
 def is_subtotal_key(key: str) -> bool:
-    """T 编号的键是不是一个块的小计核对（期 5）。"""
+    """T 编号的键是不是一个块的小计核对。"""
     return key.endswith(SUBTOTAL_KEY)
 
 
@@ -208,7 +208,7 @@ def _is_int_value(x: Any) -> bool:
 
 
 def same_number(a: Any, b: Any) -> bool:
-    """两边都是整数值时精确相等，否则相对容差 1e-9（P2-SPEC 5.2 的比较规则）。"""
+    """两边都是整数值时精确相等，否则相对容差 1e-9。"""
     if isinstance(a, bool) or isinstance(b, bool) or not isinstance(a, (int, float)) \
             or not isinstance(b, (int, float)):
         return False
@@ -465,7 +465,7 @@ def sum_eq_conditions(total: str, parts: list[str], types: dict[str, str]) -> tu
     - mismatch：合计与各部分之和不等。只在 nonnull 成立时有意义，调用方自己和 nonnull 组合（AND，或者 CASE 里
       先判 anynull）。有一列是 REAL 时按相对误差 1e-9 比（浮点加法有舍入），全是整数时严格比。
 
-    为什么抽出来：导入时的核对（_check_sum_eq）和证据面板的行级核对（provenance_db.row_status，P4-SPEC 2.7）
+    为什么抽出来：导入时的核对（_check_sum_eq）和证据面板的行级核对（provenance_db.row_status）
     必须用同一段代码生成的条件。面板说「这一天成立」，就得和导入时的结论是同一个判断，不能各写一份、日后改了一边。
     types 是列名 → INTEGER / REAL / TEXT（回执里这一期的列类型），缺的列按非 REAL 处理。
     """
@@ -583,7 +583,7 @@ def _check_pk(sql: _Sql, cid: str, title: str, table: str, grain: list[str]) -> 
 
 def _check_period_rows(sql: _Sql, cid: str, title: str, table: str, column: str, period: Any,
                        lineage: dict[str, dict[str, list[list[Any]]]]) -> CheckResult:
-    """期 5：列表按日期列分期（ListPeriod.column、check=within_context）时，每行的这一列都落在本期统计期内。
+    """列表按日期列分期（ListPeriod.column、check=within_context）时，每行的这一列都落在本期统计期内。
     日期为空的行也算不在：看不出它属于哪一期。不在的行按期累积会混进别的期（统计期互不重叠的前提就破了），
     所以是结构类、不能写理由接受。统计期没定下来（要人录入）时不会走到这里：那时不建库。"""
     if period is None or not period.start or not period.end:

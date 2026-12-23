@@ -25,7 +25,7 @@ const changedCount = (a: Draft, b: Draft): number =>
   + CONCURRENCY_CLASSES.filter((k) => a.priorities[k].trim() !== b.priorities[k]).length
 
 /**
- * 设置页「偏好设置」里「运行并发」一节（docs/design/orchestration-round §5 W2-b）：全站总上限，交互、应用、定时、系统四类各自的
+ * 设置页「偏好设置」里「运行并发」一节：全站总上限，交互、应用、定时、系统四类各自的
  * 上限和优先级，旁边写各类现在在跑、在等几个（/system 的 cluster.runs）。
  *
  * 自己读、自己存（PUT /settings 只带 concurrency 一组），带自己的离开前确认，同评测那一节的做法。搭建者只读、管理员写

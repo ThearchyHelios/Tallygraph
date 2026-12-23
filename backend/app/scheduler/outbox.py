@@ -1,9 +1,9 @@
-"""待派发事件（docs/design/orchestration-round/00-总方案.md §4）：在发生处写、调度循环一拍取走、按触发条件派给定时任务、去抖
+"""待派发事件：在发生处写、调度循环一拍取走、按触发条件派给定时任务、去抖
 合并、发起。触发条件的写法和说法在 triggers.py，发起在 service.fire_once。
 
 **写（发生处）。** 三处，各自只加一两行调用这里：
 - 上传表格按期累积的新一期启用（data/table_versions 的 publish_build / publish_snapshot，切指针的同一个事务）：stage_table_version；
-- 正式运行成功收尾（engine/runner 的 _finalize，写终态的同一个事务）：stage_run_finished；途经驳回的（W1-b 的驳回出口）带上
+- 正式运行成功收尾（engine/runner 的 _finalize，写终态的同一个事务）：stage_run_finished；途经驳回的（驳回出口）带上
   rejected_via，缺省不认它的任务不派；
 - 探查、剖析任务结束、这一批新记了「要处理」的变化（data/source_changes.notify_after_job）：emit_source_changed，一个任务一条。
   这一处不和变化记录同一个事务（一批只触发一次要等任务结束才知道），中间丢了的由每一拍的 backfill_source_changes 按任务号补写，
@@ -92,7 +92,7 @@ def stage_run_finished(session: Any, run: Run, rejected_via: Any = None) -> None
     """正式运行成功结束：往收尾的会话里加一条 workflow.finished（不提交，随终态一起提交）。探索运行、没挂在工作流上的不算。
     这次运行自己是事件触发的，事件带上它的触发深度和经过的运行，下游据此防环。
 
-    rejected_via：这次运行途经了哪几个关卡的驳回（W1-b 的驳回出口：按驳回那条路走完，状态仍是 succeeded；runner 收尾时把
+    rejected_via：这次运行途经了哪几个关卡的驳回（驳回出口：按驳回那条路走完，状态仍是 succeeded；runner 收尾时把
     _rejected_via(state) 交进来），缺省 None 是没途经驳回。照发，事件里带上它：缺省不认途经驳回的任务不派（triggers.matches）。"""
     if run.status != "succeeded" or run.run_class != "formal" or not run.workflow_id:
         return

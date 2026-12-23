@@ -1,6 +1,7 @@
-"""Wave C 测试：
-1. C1：CP-SAT 分层求解（第一层只最小化延误并计算纯延误差距，第二层锁定延误优化换型与完工），共享总预算不超支，输出业务可读说明；
-2. C2：工作表模拟分布优先采用历史统计 P10–P90 或预测端口区间（可桩替换），准确统计历史/预测/AI假设参数个数。
+"""排程与概率模拟。
+
+1. CP-SAT 分层求解（第一层只最小化延误并计算纯延误差距，第二层锁定延误优化换型与完工），共享总预算不超支，输出业务可读说明；
+2. 工作表模拟分布优先采用历史统计 P10–P90 或预测端口区间（可桩替换），准确统计历史/预测/AI假设参数个数。
 """
 from __future__ import annotations
 
@@ -43,8 +44,8 @@ def _make_30_jobs() -> tuple[str, str]:
 
 
 @pytest.mark.asyncio
-async def test_c1_lexicographic_cp_sat_shared_budget_and_readable_optimality_note(tmp_path) -> None:
-    """C1：10 单仍证明最优；30 单在总预算内完成、显著优于基线，差距仅针对延误计算且文案可读。"""
+async def test_lexicographic_cp_sat_shared_budget_and_readable_optimality_note(tmp_path) -> None:
+    """10 单仍证明最优；30 单在总预算内完成、显著优于基线，差距仅针对延误计算且文案可读。"""
     eng = DecisionEngine(storage_dir=tmp_path)
 
     # 10 单：证明最优
@@ -100,8 +101,8 @@ async def test_c1_lexicographic_cp_sat_shared_budget_and_readable_optimality_not
 
 
 @pytest.mark.asyncio
-async def test_c2_data_driven_distributions_from_history_and_forecast_stub(tmp_path) -> None:
-    """C2：历史统计使用 P10–P90，未来预测问题使用 CatalogPort.forecast_metric 区间，模拟结果如实统计来源。"""
+async def test_data_driven_distributions_from_history_and_forecast_stub(tmp_path) -> None:
+    """历史统计使用 P10–P90，未来预测问题使用 CatalogPort.forecast_metric 区间，模拟结果如实统计来源。"""
     # 1. 历史 P10–P90 统计驱动
     hist_metric = MetricInfo(
         key="daily_orders",

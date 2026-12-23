@@ -1,4 +1,4 @@
-"""Wave E 验收测试：自动复盘取数闭环（E1）+ 通用 HTTP 能力双开关写回四态验证（E2）。"""
+"""自动复盘取数闭环和通用 HTTP 能力双开关写回四态验证。"""
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
@@ -67,8 +67,8 @@ class _StubMetricFactSource(LocalFactSource):
 
 
 @pytest.mark.asyncio
-async def test_e1_default_review_days_and_auto_outcome_harvest(tmp_path) -> None:
-    """E1: 验证默认 30 天与按模型自定义复盘周期、到期前跳过、到期后自动取数并附证据链。"""
+async def test_default_review_days_and_auto_outcome_harvest(tmp_path) -> None:
+    """验证默认 30 天与按模型自定义复盘周期、到期前跳过、到期后自动取数并附证据链。"""
     base_ports = build_local_ports(storage_dir=tmp_path)
     stub_fs = _StubMetricFactSource({"metric://actual_net_value": 18500.0})
     ports = DecisionPorts(
@@ -176,8 +176,8 @@ async def test_e1_default_review_days_and_auto_outcome_harvest(tmp_path) -> None
 
 
 @pytest.mark.asyncio
-async def test_e2_generic_http_capability_live_writeback_all_four_cases(monkeypatch) -> None:
-    """E2: 使用主平台 PlatformApprovalPort + DB Capability + Mock HTTP endpoint_request 验证双开关/成功/失败自动补偿/幂等/显式回滚。"""
+async def test_generic_http_capability_live_writeback_all_four_cases(monkeypatch) -> None:
+    """使用主平台 PlatformApprovalPort + DB Capability + Mock HTTP endpoint_request 验证双开关/成功/失败自动补偿/幂等/显式回滚。"""
     from app.capabilities.registry import EndpointResult
     from app.db.base import SessionLocal, init_db
     from app.db.models import Capability
@@ -198,7 +198,7 @@ async def test_e2_generic_http_capability_live_writeback_all_four_cases(monkeypa
                         description=f"通用 HTTP 外部写回测试能力 {cname}",
                         effect_system="write",
                         effect="write",
-                        source_hash="wave_e_test",
+                        source_hash="review_test",
                     )
                 )
         await db.commit()
@@ -245,8 +245,8 @@ async def test_e2_generic_http_capability_live_writeback_all_four_cases(monkeypa
     registry = DecisionMethodRegistry(register_builtins=False)
 
     @registry.register(
-        method_id="wave-e-http-live@1.0.0",
-        domain="demo.wave_e_http",
+        method_id="writeback-http-live@1.0.0",
+        domain="demo.writeback_http",
         title="通用 HTTP 双开关写回模型",
         default_autonomy="L2",
         max_autonomy="L2",
@@ -296,7 +296,7 @@ async def test_e2_generic_http_capability_live_writeback_all_four_cases(monkeypa
     monkeypatch.delenv("AGENTLAB_DECISION_LIVE_WRITEBACK", raising=False)
     out0 = await engine.evaluate(
         DecisionRequest(
-            method_id="wave-e-http-live@1.0.0",
+            method_id="writeback-http-live@1.0.0",
             trigger_event="测试双开关未开启拦截",
             facts={"order_qty": 10},
             fact_sources={"order_qty": "user_entered"},
@@ -318,7 +318,7 @@ async def test_e2_generic_http_capability_live_writeback_all_four_cases(monkeypa
     # Case 1 (成功) + Case 2 (幂等重放) + Case 3 (显式逆序回滚)
     out1 = await engine.evaluate(
         DecisionRequest(
-            method_id="wave-e-http-live@1.0.0",
+            method_id="writeback-http-live@1.0.0",
             trigger_event="测试真实写回成功、幂等与显式回滚",
             facts={"order_qty": 25},
             fact_sources={"order_qty": "user_entered"},
@@ -356,7 +356,7 @@ async def test_e2_generic_http_capability_live_writeback_all_four_cases(monkeypa
     fail_on_commit["enabled"] = True
     out_fail = await engine.evaluate(
         DecisionRequest(
-            method_id="wave-e-http-live@1.0.0",
+            method_id="writeback-http-live@1.0.0",
             trigger_event="测试第 2 步失败自动补偿回滚",
             facts={"order_qty": 30},
             fact_sources={"order_qty": "user_entered"},
@@ -374,8 +374,8 @@ async def test_e2_generic_http_capability_live_writeback_all_four_cases(monkeypa
 
 
 @pytest.mark.asyncio
-async def test_e1_harvest_outcomes_http_endpoint() -> None:
-    """E1: 验证 POST /api/decisions/harvest-outcomes 路由可直接调用且受访问密钥注册表覆盖。"""
+async def test_harvest_outcomes_http_endpoint() -> None:
+    """验证 POST /api/decisions/harvest-outcomes 路由可直接调用且受访问密钥注册表覆盖。"""
     import httpx
     from app.main import app
 

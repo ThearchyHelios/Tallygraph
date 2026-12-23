@@ -1,4 +1,4 @@
-"""大库下的 look、db_schema、目录搜索（docs/design/next-round/03-数据接入与目录维护.md A2）。
+"""大库下的 look、db_schema、目录搜索。
 
 3,000 张表的合成库（tests/fixtures/catalog/large.py）：探查范围 ord_*、sal_* 加上 5 张有数据目录的目标表，其余在范围外，
 对象索引里只有名字和注释。这组守的是：

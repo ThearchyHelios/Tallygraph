@@ -4,12 +4,12 @@
 只有一份。发起本身走 engine/launch.py 的 launch_run，和 HTTP 发起是同一套规则——正式运行只能从当前发布版本
 发起，这一条不会在定时任务这边被绕过。
 
-**事件触发**（docs/design/orchestration-round/00-总方案.md §4）：trigger_kind=event 的任务不按 cron 到点，而是由数据事件触发
+**事件触发**：trigger_kind=event 的任务不按 cron 到点，而是由数据事件触发
 （scheduler/triggers.py 的规则、scheduler/outbox.py 的派发）。派发到了照样调 fire_once（kind=event，带上事件 EventFire）：
 重叠跳过、记触发、发起运行还是这一份；多出来的只有三样——输入模板里能用 {{ event.* }}、运行来源里记 trigger、触发链超过
 上限不发起。触发记录的 inputs 写 {event: 事件的说明, inputs: 渲染出的输入}。
 
-**定时的目标**（docs/design/next-round/00-总方案.md X4：定时只有一套）：一个定时任务指向一个目标——工作流、评测题集
+**定时的目标**：一个定时任务指向一个目标——工作流、评测题集
 （app/eval/scheduled.py）或数据源维护（app/data/source_maintenance.py）。认领、补跑、重叠跳过、触发记录、通知都只有这一套，
 fire_once 按目标种类分派；建任务、改目标时核对目标也按种类交给各自的模块（check_target）。
 老表的 workflow_id 是非空约束，只加不改的迁移放宽不了：目标不是工作流时它存空串。这条规矩只在 target_of /
@@ -92,7 +92,7 @@ def target_of(schedule: Any) -> tuple[str, str]:
     return kind, getattr(schedule, "target_id", None) or ""
 
 
-#: 非工作流目标各由一个模块处理（next-round X4）：模块里有
+#: 非工作流目标各由一个模块处理：模块里有
 #:   async def fire(*, schedule_id, fire_at, kind, actor, target_id, name, tz, cron_expr) -> ScheduleFire | None
 #:     到点发起一次（持着 launch_lock 调用）；触发记录用本模块的 record_fire 写，和工作流同一套去重、同一种状态词
 #:   async def check_target(session, target_id) -> str | None

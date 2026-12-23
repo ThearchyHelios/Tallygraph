@@ -1,5 +1,5 @@
 /**
- * 普通用户建应用的接口（docs/design/normal-user-apps.md §3.10）：蓝图、试运行、发布单、模板、文件、个人应用、页面编辑候选、记录。
+ * 普通用户建应用的接口：蓝图、试运行、发布单、模板、文件、个人应用、页面编辑候选、记录。
  * 约定在 typesBlueprint.ts。流式的蓝图助手、填关节走 store 里的 SSE（同 copilot），不在这里。
  */
 import type { ConversationDetail } from '../types'

@@ -102,9 +102,9 @@ export interface RecipeColumn { name: string; type: string; role: string; header
 
 /** 列表合计行另存的表固定有这一列（契约 LIST_TOTAL_DIM） */
 const LIST_TOTAL_DIM = '合计项'
-/** 期 5：列表小计另存的表固定有这一列（契约 LIST_SUBTOTAL_DIM） */
+/** 列表小计另存的表固定有这一列（契约 LIST_SUBTOTAL_DIM） */
 const LIST_SUBTOTAL_DIM = '小计项'
-/** 期 5：列表每行加统计期时的两列（契约 LIST_PERIOD_START / LIST_PERIOD_END） */
+/** 列表每行加统计期时的两列（契约 LIST_PERIOD_START / LIST_PERIOD_END） */
 const LIST_PERIOD_COLUMNS = ['统计期起', '统计期止']
 
 /**
@@ -512,7 +512,7 @@ function Group({ title, children, attr }: { title: ReactNode; children: ReactNod
 }
 
 /**
- * 忽略规则（期 3：修复按钮、框选加进来的 ignore_rows、ignore_columns、ignore_outside）：只读列出锚点原文和理由，
+ * 忽略规则（修复按钮、框选加进来的 ignore_rows、ignore_columns、ignore_outside）：只读列出锚点原文和理由，
  * 每条可以移除（移除走 PUT recipe，和面板里的其他修改一样）。要新增只能经修复按钮或框选：锚点文字必须取自格子原文，
  * 手写容易写错，也可能写进带年月的文字（下一期必然对不上）
  */
@@ -1093,7 +1093,7 @@ function RelationEditor({ k, rel, columns, edit, cached }: {
 // ===========================================================================
 
 /**
- * 配方面板：期 2 可编辑的字段（P2-SPEC 8.1 的清单）做成表单，其余字段只读，另给「查看配方 JSON」
+ * 配方面板可编辑的字段做成表单，其余字段只读，另给「查看配方 JSON」
  * 「粘贴配方」作兜底。每次修改都把整份配方交给 onSave（PUT recipe）；静态检查的问题按 path 挂在
  * 对应字段旁边，挂不上的列在面板顶部。
  *

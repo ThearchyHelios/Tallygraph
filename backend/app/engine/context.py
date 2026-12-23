@@ -152,7 +152,7 @@ REJECTION_KINDS = ("approve", "input", "edit", "action_confirm", "code", "tool",
 
 
 class NodeRejected(NodeError):
-    """人的决定让运行到这里结束：驳回、超时驳回（docs/design/next-round/05-已知遗留.md (a)）。
+    """人的决定让运行到这里结束：驳回、超时驳回。
 
     这不是故障。以前六处驳回都抛普通的 NodeError，运行记成 failed：通知推「实例失败」，定时推「运行失败」，发布单把
     驳回过的试运行说成「试运行失败了」，记录页还给「继续运行」——接着跑只会读到同一个驳回答复、再停一次。现在 runner
@@ -163,7 +163,7 @@ class NodeRejected(NodeError):
     Run.error 和以前一字不差。kind 见 REJECTION_KINDS；decision 是 reject 或 expired_reject（同待办的结论）。
 
     节点在画布上接了「驳回」出口（REJECT_HANDLE，engine/schema.reject_targets）时，驳回不让运行结束：compiler 接住它，
-    这一步正常结束、产出 exit_payload()、沿驳回那条边往下走（docs/design/orchestration-round/00-总方案.md §3）。stop 为真
+    这一步正常结束、产出 exit_payload()、沿驳回那条边往下走。stop 为真
     的除外：审批节点明说了「驳回即终止运行」，那条驳回边照旧走不到（以前就是这样），运行照旧收成被驳回。"""
 
     def __init__(self, node_id: str, message: str, *, kind: str, decision: str = "reject",

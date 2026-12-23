@@ -1,4 +1,4 @@
-"""分析说法核对（engine/analysis_claims.py，细案 01 §9）：判断词要挂对应的分析结论、判定对得上，因果词要有依据。
+"""分析说法核对（engine/analysis_claims.py）：判断词要挂对应的分析结论、判定对得上，因果词要有依据。
 
 - 说法表：每类的判断词认得出，常见的非判断写法（持续关注、异常订单、相当于、数据异常）不算；「大幅」收进异常类，看清它在
   常见写法里的表现
@@ -379,7 +379,7 @@ def test_guesses_quotes_inputs_and_data_caveats_are_not_unsupported_causes(sente
     ("华东下滑，拖累了整体。", []),                                         # 拖累看整个分句，没点名的按主要来源
 ])
 def test_sources_and_causes_attached_to_a_decomposition(text, found):
-    """挂了按地区拆解、判「主要来自华东」的结论（复核 R4）：原因按因果词的那一边认；说的来源得是拆解里的段。"""
+    """挂了按地区拆解、判「主要来自华东」的结论：原因按因果词的那一边认；说的来源得是拆解里的段。"""
     assert [(v["code"], v["claim"]) for v in said(text, "A1", results={"A1": fake_result()})] == found
 
 
@@ -541,7 +541,7 @@ def test_compose_and_verify_bind_the_sentence_to_its_see_marker():
     ("[[a:A1]]，下降主要来自这一地区。", [(ac.MISMATCH, "主要来自")]),
 ])
 def test_strict_documents_close_the_source_and_cause_loopholes(raw, want):
-    """复核 R4 的几个口子（strict 下挂一份按地区拆解、判「主要来自华东」的 A1）：经组装和复核都核出来。"""
+    """原因与来源的边界（strict 下挂一份按地区拆解、判「主要来自华东」的 A1）：经组装和复核都核出来。"""
     cat = catalog(A1=fake_result())
     doc = compose_doc(raw, cat, analysis_claims="strict")
     assert [(v["code"], v["text"]) for v in found(doc)] == want

@@ -760,7 +760,7 @@ export const NODE_DEFS: Record<NodeType, NodeDef> = {
     description: DUAL_CHECK_TEXT.description,
     // 两路不一致时请人裁决，裁决可以驳回：普通出口之外有一个「驳回」出口，见 sourceHandles
     hasTarget: true, sources: null,
-    // 配置的键和缺省见 types.ts 的 DualCheckConfig（期 3 约定）。口径卡、指标、口径说明要看画布上别的节点，
+    // 配置的键和缺省见 types.ts 的 DualCheckConfig（字段约定）。口径卡、指标、口径说明要看画布上别的节点，
     // 盲算模型是接入加模型，启用是三态，都交给 DualCheckFields 画；type 只管默认值和校验时当什么看。
     // 盲算模型不放进高级选项：时间线上「模型相同」那一行的「打开设置」要定位到它，高级选项收着时定位不到
     fields: [
@@ -891,7 +891,7 @@ export function sourceHandles(type: NodeType, config: Record<string, any>): Hand
 }
 
 /**
- * 「驳回」出口（docs/design/orchestration-round/00-总方案.md §3）：接了它，驳回（含超时驳回）时这一步正常结束、沿它往下走；
+ * 「驳回」出口：接了它，驳回（含超时驳回）时这一步正常结束、沿它往下走；
  * 没接，驳回让运行结束。和后端 engine/schema.REJECT_HANDLE 同一个 id。颜色是中性的：驳回是人的决定，不是故障
  */
 export const REJECT_HANDLE = 'rejected'

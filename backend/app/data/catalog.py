@@ -1012,7 +1012,7 @@ async def review_entry(session: AsyncSession, source_id: str, table: str, path: 
 
 def after_review(source_id: str, table: str, before: Mapping[str, Any] | None, written: CatalogEntry) -> None:
     """审阅、人工编辑、保存提案写进目录之后（已提交）：影响数字的项被驳回或改了的，口径账本在后台找出依据了它的答案、标
-    「依据有变」（ledger/recall.after_review，docs/design/next-round/02-口径账本.md 做法 7 二）。不挡这次写入，出错只记日志。"""
+    「依据有变」（ledger/recall.after_review）。不挡这次写入，出错只记日志。"""
     from app.ledger import recall
 
     recall.after_review(source_id, table, before, written.notes, written.version)
@@ -1041,7 +1041,7 @@ async def save_human_edit(session: AsyncSession, source_id: str, table: str, sub
 
 
 # ==========================================================================
-# 目录修改提案：对话里的纠正（阶段 4A）
+# 目录修改提案：对话里的纠正
 #
 # 用户在助手里说出一条数据事实（「status=9 表示作废」），模型发一条 catalog_patch；这里逐项核对、算出改前和
 # 改后，转给前端做成卡片。**提案本身从不落库**：要人点「保存到数据目录」，带着读到的版本走 save_patch，

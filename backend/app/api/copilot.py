@@ -497,7 +497,7 @@ def _question_of(payload: GenerateIn) -> str | None:
     return (payload.question or "").strip() or payload.instruction
 
 
-#: 问数据的包装里「分析类问题」那一条形状（00-总方案 §3.7）：问原因、来源、异常、趋势、差异的，判定由平台的分析工具算、系统写
+#: 问数据的包装里「分析类问题」那一条形状：问原因、来源、异常、趋势、差异的，判定由平台的分析工具算、系统写
 #: 判定语，报告引用它。问题意图另由自查按 app/analysis/intent 的词表再核一遍：分析类问题而查库的 agent 没绑分析工具时交回改一轮
 ANALYSIS_SHAPE_PROMPT = (
     "- 问的是为什么、怎么变了、哪里拖累、谁贡献最大、是否异常、正常吗、波动、趋势、是不是真的更高、指标为什么越界或两套账对不上这类分析问题时，搭 "
@@ -554,7 +554,7 @@ def _user_message(payload: GenerateIn, *, patch: bool, analysis_tools: bool = Tr
             "不要重复发现表结构。没有适用口径、需要探索时才用 db_query__* / db_schema__*，"
             "不要只对问题本身做文字加工（改写、摘要、分类都不是回答）\n"
             "- 出口节点给出的应当是这个问题的答案本身\n"
-            # 二期起报告能直接引用 agent 查过的单元格：答案里的每个数都点得开出处，不必为问数硬塞一张口径卡。
+            # 报告能直接引用 agent 查过的单元格：答案里的每个数都点得开出处，不必为问数硬塞一张口径卡。
             # 只问表结构、清单的没有数要核对，多一次写作调用只是多等十几秒
             "- 没有适用的已发布口径、需要探索且答案里有数字时，搭 input → agent → report → output：agent 绑 db_query__ 去查，report 的 instructions 写"
             "「回答：{{ input.question }}」（可以附上 {{ nodes.agent的id.text }} 当分析思路），数用 [[v:Q1.r0.列名]] "
@@ -563,7 +563,7 @@ def _user_message(payload: GenerateIn, *, patch: bool, analysis_tools: bool = Tr
             # 分析类问题那一条形状（ANALYSIS_SHAPE_PROMPT）：评测「关掉分析工具」那一臂不给；「关掉本体穿透」那一臂去掉本体工具指引
             + ((ANALYSIS_SHAPE_PROMPT if ontology_tools else ANALYSIS_SHAPE_NO_ONTOLOGY_PROMPT) if analysis_tools else "")
             + "- 只问表结构、清单（有哪些表、有哪些字段、列出名单）的，不加 report，agent → output 就行\n"
-            # 三期起报告会核对写出来的表名、字段名：instructions 里让它「列出用到的表」时，编出来的名字会被标出来
+            # 报告会核对写出来的表名、字段名：instructions 里让它「列出用到的表」时，编出来的名字会被标出来
             "- report 提到表名、字段名时写 [[t:表名]] / [[c:表名.字段名]]（英文名也可以放进反引号，中文名不行："
             "反引号里的中文名不核对），只写 agent 真查过的名字，"
             "编造的会被标出来；要引用知识库原话就在 report 前接 retrieve，用 [[q:K1|原话]] 逐字引用。问数是探索运行，"
@@ -1004,7 +1004,7 @@ def _graph_system(sources: list[Any], scope: set[str] | None, datasources: str, 
         "5. 能用 3 个节点解决就别堆 8 个"
         f"{user_prompt if chat_user else ''}\n\n"
         f"{_STREAM_PROTOCOL}"
-        # 问数据里能选用已发布口径时（next-round 02 做法 4）：协议多一段 use_caliber，「什么时候该看」换成问数据那一份
+        # 问数据里能选用已发布口径时：协议多一段 use_caliber，「什么时候该看」换成问数据那一份
         + (f"\n{copilot_context.USE_CALIBER_PROMPT}" if copilot_context.composing(looks) else "")
         + (f"\n\n{looks.guide()}\n{copilot_context.look_when(looks)}" if looks.kinds else "")
     )
@@ -1535,7 +1535,7 @@ def _numeric_input(field: Any) -> bool:
 
 
 def _evidence_source(node: Any) -> bool:
-    """报告撰写能从这个节点拿到可引用的证据：口径卡、分析卡（结论总能引用，判定语、具名的数、结果表，00-总方案 D10）、
+    """报告撰写能从这个节点拿到可引用的证据：口径卡、分析卡（结论总能引用，判定语、具名的数、结果表）、
     调用工具、配了工具的 agent、知识检索，以及声明了数值字段的入口（运行输入进证据目录，报告用 [[i:字段]] 引用）。
     子工作流、协作团队里面是什么看不见，一律算有——这条会把图打回去让模型改，宁可漏判不可误判。
 
@@ -2317,7 +2317,7 @@ async def _auto_route_ops(payload: GenerateIn) -> list[dict[str, Any]] | None:
 async def answer_ops(payload: GenerateIn, *, catalog_view: Any = None, analysis_tools: bool = True,
                      ontology_tools: bool = True):
     """生成过程：按需求起草、按需查看、自查修正、排版校验，逐条交出操作（op dict）。问数据页（经 SSE）和评测（直接迭代）
-    走的是这同一条路（细案 01 做法 2）。
+    走的是这同一条路。
 
     读到 look 就停下、查看、接着写，查看记录作为 look 操作交出（前端存进这一轮的 meta.looks）。结束时（done 或流断）交一条
     final：累积的图排版、校验后整体给出——过程可见性来自操作流，最终质量仍由和手工编排相同的 layout + validate 保证。模型
@@ -2397,7 +2397,7 @@ async def answer_ops(payload: GenerateIn, *, catalog_view: Any = None, analysis_
         baseline = copy.deepcopy(
             (payload.base_graph or {}).get("nodes") or (prev_graph or {}).get("nodes") or [])
         # 查看服务：读目录、读能力登记在开流之前做完。现有工作流（画布上的原图、问数据追问时上一轮的图）查过的表列在概览里。
-        # 问数据另看已发布口径（next-round 02 做法 4），两档按身份分（K14）：搭建者及以上 look 之后可以用 use_caliber 把口径
+        # 问数据另看已发布口径，两档按身份分（K14）：搭建者及以上 look 之后可以用 use_caliber 把口径
         # 带进图（服务端把它的取数节点拷过来，图里因此看得到拷进来的 SQL）；**普通使用者也看**，但只列它有授权的那些版本
         # （look/calibers 按 actor 收窄），且不给 use_caliber——改用口径查询工具，提示与工具绑定都引导到 caliber_query
         kinds = ("table", "capability", "caliber") if payload.intent == "answer" else ("table", "capability")
@@ -2991,7 +2991,7 @@ async def upgrade_evidence(
     background: bool = Query(default=False, description="后台解耦执行可追溯结构升级并返回 202 任务单"),
     session: AsyncSession = Depends(get_session),
 ) -> Any:
-    """一键升级为可追溯结构（证据五期）：返回升级后的整张图和逐项变更——只是预览，不改库、不保存。
+    """一键升级为可追溯结构：返回升级后的整张图和逐项变更——只是预览，不改库、不保存。
 
     传 background=true（推荐配合 assist=true）时在后台执行升级与助手辅助改写，断连不丢失预览草稿。
     """
@@ -3062,7 +3062,7 @@ async def upgrade_evidence(
 
 
 # --------------------------------------------------------------------------
-# 应用润色（总方案 A8）：应用草稿由工作流版本确定性派生（app/apps/derive.py），助手只改布局、文案、控件选择。
+# 应用润色：应用草稿由工作流版本确定性派生（app/apps/derive.py），助手只改布局、文案、控件选择。
 # 走同一个生成过程：系统先代为查看钉住的版本，模型可以再看别的版本和能力；落地调 app/apps/ops.apply_app_op，
 # 自查调 app/apps/lint.lint_app。岗位绑定只能由人来做：助手只留空并在说明里提醒
 # --------------------------------------------------------------------------
@@ -3144,7 +3144,7 @@ def _app_catalog() -> str:
 
 async def _derived_drafts(session: AsyncSession, pins: list[dict[str, Any]]) -> str:
     """每个钉住的版本确定性派生出的草稿，给模型对照着润色。派生是参考：哪一个派生不出来（版本没了、派生出错）就不给
-    那一份，不挡润色（P3），应用检查照样把问题列出来。"""
+    那一份，不挡润色，应用检查照样把问题列出来。"""
     from app.apps import derive
 
     drafts = []
@@ -3331,7 +3331,7 @@ class FromRunIn(BaseModel):
     #: 问数据回答上点「做成应用」时带上：这次运行出自哪段对话的哪一轮，记进新工作流的来源（workflows.origin）
     conversation_id: str | None = None
     turn_id: str | None = None
-    #: 固化成口径草稿（next-round 02 做法 8，app/ledger/certify.freeze）：报告引用的查询变成固定 SQL 的取数节点，跨轮变化
+    #: 固化成口径草稿（app/ledger/certify.freeze）：报告引用的查询变成固定 SQL 的取数节点，跨轮变化
     #: 的字面量成为参数（不保留 Agent）。peers 是同一组（同一个 SQL 形状）的别的运行，认哪些字面量位置变了
     freeze: bool = False
     peers: list[str] = Field(default_factory=list, max_length=50)
@@ -3349,7 +3349,7 @@ async def extract_template(
     人审、改名、发布之后才成为正式模板——提取器是模板的作者，不是发布者。
 
     新工作流记下来源（workflows.origin = {run_id, conversation_id?, turn_id?}）：从这里发布、再做成应用的那条路
-    （总方案 A8）事后查得到它出自哪次运行、哪段对话。
+    事后查得到它出自哪次运行、哪段对话。
     """
     from app.db.models import WorkflowVersion
     from app.core.artifact_store import graph_hash
@@ -3662,7 +3662,7 @@ async def review_of_run(session: AsyncSession, run: Any, *, question: str, provi
                 out["retry_instruction"] = follow_up
                 out["escalation"] = True
             elif esc_mode == "prompt" and all(s.kind in rv.ESCALATION_SIGNALS for s in signals):
-                # P1：默认 prompt 模式下，简单查数命中硬异常信号只提示用户一键本体排查，不自动烧额外一轮重跑
+                # 默认 prompt 模式下，简单查数命中硬异常信号只提示用户一键本体排查，不自动烧额外一轮重跑
                 out["retry_instruction"] = None
         out["usage"] = spent.summary()
         return out

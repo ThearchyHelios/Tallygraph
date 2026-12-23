@@ -489,7 +489,7 @@ await section('URL 指得到', async () => {
   }
 
   {
-    // 数据源在第二波搬出了设置页，自成一页 /data；老链接 /settings/datasources 重定向过去
+    // 数据源有独立页面 /data；老链接 /settings/datasources 重定向过去
     const selected = (page) => page.getByRole('tab', { selected: true }).allInnerTexts()
     const direct = await visit('/data/databases')
     check('深链接直达数据库那一屏',

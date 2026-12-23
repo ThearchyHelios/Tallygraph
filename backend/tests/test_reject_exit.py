@@ -1,4 +1,4 @@
-"""驳回出口（docs/design/orchestration-round/00-总方案.md §3）。
+"""驳回出口。
 
 审批、补充输入、编辑稿件、工具调用审批、代码执行审批（动作确认、双盲裁决在 test_process_actions.py、test_dual_check_node.py
 里，要假的外部系统、口径卡）在画布上多一个可选的「驳回」出口（sourceHandle="rejected"）：

@@ -1,4 +1,4 @@
-"""用量计量（providers/usage.py；细案 01 做法 3）：助手建图（含挑表、接着写、自查修正）和复核的用量也记。
+"""用量计量（providers/usage.py）：助手建图（含挑表、接着写、自查修正）和复核的用量也记。
 
 守的是：
 - 按模型累计 tokens 和调用次数，金额按价格目录算；目录外的模型、回复没带用量（而目录价又不是 0）的调用记 unpriced_calls，
@@ -115,7 +115,7 @@ class Bare(Scripted):
 
 
 async def test_the_model_name_comes_from_the_model_object_when_the_call_parameters_lack_it():
-    """评测汇总里助手用量的模型以前记成 unknown（下一轮验收）：演示模型的调用参数里没有模型名，计量也就认不出。现在
+    """评测汇总里助手用量的模型以前记成 unknown：演示模型的调用参数里没有模型名，计量也就认不出。现在
     调用参数里没有时看 LangChain 照模型对象给回调的 ls_model_name；演示模型自己也把 model_name 报进调用参数。"""
     from app.providers.mock_model import MockChatModel
 
@@ -167,7 +167,7 @@ def test_the_call_parameters_of_each_provider_kind_carry_the_configured_model(bu
 
 
 async def test_the_eval_driver_on_the_demo_model_records_its_name(monkeypatch):
-    """评测作答走演示模型时，助手用量记在演示模型的名下，不是 unknown（下一轮验收：写作用量的模型对、助手的记成 unknown）。"""
+    """评测作答走演示模型时，助手用量记在演示模型的名下，不是 unknown（写作用量的模型对、助手的记成 unknown）。"""
     import app.api.copilot as copilot
     from app.eval import answer
     from app.providers.mock_model import MockChatModel
@@ -342,7 +342,7 @@ async def _sse(client, body: dict) -> list[dict]:
 
 async def test_answer_ops_ends_with_the_usage_of_every_build_call(client, monkeypatch):
     """起草、自查修正各一次。读到 done 那一行之后照样把模型的流读完（模型照约定 done 就是最后一行，读完只多收流末尾那一段
-    用量）：输出 token 报全了、金额估得出，这一轮的花费不再是下限（第 1 波的遗留：以前读到 done 就关流，输出 token 一个都
+    用量）：输出 token 报全了、金额估得出，这一轮的花费不再是下限（以前读到 done 就关流，输出 token 一个都
     拿不到，两次都记成估不出）。"""
     import app.api.copilot as copilot
 

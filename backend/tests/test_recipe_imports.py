@@ -1,4 +1,4 @@
-"""按配方导入的流程（recipe_imports，WP-5c）：用假 Pipeline 测状态机、提交事务、并发与失败回滚。
+"""按配方导入的流程（recipe_imports）：用假 Pipeline 测状态机、提交事务、并发与失败回滚。
 
 假 Pipeline 返回固定的扫描、网格、Extraction、核对和说明；试运行写一个真的 SQLite 小库（publish_build、
 探查、哈希核对都是真的）。各用例按需改 FakeState。接口层的错误码在 test_table_imports_api 里逐个打。
@@ -132,7 +132,7 @@ def make_trial_db(path: str, rows: int, tag: str) -> None:
 
 def fake_pipeline(state: FakeState) -> Pipeline:
     def validate(data, *, facts=None, origin="manual", **kw):
-        # 期 3：现行配方作为 base 传进来（只在有现行配方时传，P3-SPEC 12.0）
+        # 现行配方作为 base 传进来（只在有现行配方时传）
         state.calls["validate"].append({"origin": origin, "facts": facts, **kw})
         try:
             parsed = Recipe.model_validate(data)
@@ -241,7 +241,7 @@ def fake_pipeline(state: FakeState) -> Pipeline:
         return AiDraftResult(d, usage, 1, None, compressed.chars, compressed.sha256)
 
     def diff_reports(prev, cur, *, prev_file_name, cur_file_name, recipe=None, recipe_changed=None, **kw):
-        # 期 3：按期累积时多一个 accumulate=（只在有累积计划时传，P3-SPEC 12.0）
+        # 按期累积时多一个 accumulate=（只在有累积计划时传）
         state.calls["diff_reports"].append({"prev": prev, "cur": cur, "prev_file_name": prev_file_name,
                                             "cur_file_name": cur_file_name, "recipe": recipe,
                                             "recipe_changed": recipe_changed, **kw})
@@ -294,7 +294,7 @@ async def client():
         yield c
 
 
-def unique(prefix: str = "wp5c") -> str:
+def unique(prefix: str = "recipe_import") -> str:
     return f"{prefix}_{letters(10)}"
 
 
@@ -488,7 +488,7 @@ async def test_answers_replay_from_base_and_reset_by_put(client, fake):
     assert b["recipe"] == FLOW_FULL and b["answers"] == {"q_relation:F1": {"value": "register", "reason": None}}
     # 每次回答前按工作配方取系统发现
     assert fake.calls["detect_facts"][-1] == FLOW_FULL
-    # PUT 之后起点换掉。期 3（第 8 节遗留项 2）：新起点仍体现「登记」这个回答（R1 已在配方里），回答保留、
+    # PUT 之后起点换掉。新起点仍体现「登记」这个回答（R1 已在配方里），回答保留、
     # answers_dropped 为空，不再一律清空
     changed = copy.deepcopy(FLOW_FULL)
     changed["tables"][0]["note"] = "口径说明"
@@ -1238,7 +1238,7 @@ async def test_expiry_happens_on_get(client, fake):
 
 
 # ==========================================================================
-# AI 起草（P2-SPEC 9.6 的 WP-5c 部分）
+# AI 起草
 # ==========================================================================
 
 
@@ -1358,7 +1358,7 @@ async def test_ai_failed_without_a_working_recipe_points_to_pasting_one(client, 
 
 
 async def test_ai_draft_dry_run_is_awaited_inside_a_parse_slot_off_the_event_loop(client, fake):
-    """AI 每次尝试之后的干跑（WP-4 遗留）：接口层交给 ai_draft 的是协程函数，执行器在线程池里跑、
+    """AI 每次尝试之后的干跑：接口层交给 ai_draft 的是协程函数，执行器在线程池里跑、
     占着一个解析名额；不在事件循环线程上同步执行。"""
     fake.complete = False
     fake.slot = table_versions.parse_slot()

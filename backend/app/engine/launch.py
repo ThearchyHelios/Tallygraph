@@ -189,7 +189,7 @@ async def launch_run(
         # 数据目录和口径卡不同：目录是给人和助手看的说明，不是运行的输入。发布之后变了只提醒、不拦——
         # 拦下来等于让一次文字修订卡住正式出具
         catalog_changes = await catalog_drift(session, snapshot.catalog_versions)
-        # 表结构同理（next-round 03 B1）：发布之后结构版本变了只提醒、不拦——只是加了一列不该卡住正式出具，真删了列查询
+        # 表结构同理：发布之后结构版本变了只提醒、不拦——只是加了一列不该卡住正式出具，真删了列查询
         # 本身会照实报错
         schema_changes = await schema_drift(session, snapshot.schema_versions)
     else:
@@ -362,7 +362,7 @@ async def _has_verify_nodes(session: AsyncSession, spec: GraphSpec) -> bool:
 async def _with_analysis_snapshot(session: AsyncSession, graph: dict[str, Any],
                                   options: dict[str, Any] | None) -> dict[str, Any] | None:
     """图里（含子工作流）有分析卡、或 Agent / 协作成员绑了分析工具时，把分析设置（api/settings.py 的 analysis 一组：
-    判定用的阈值、次数上限）快照进 options["analysis"]（docs/design/analysis-round/00-总方案.md §3.10）。
+    判定用的阈值、次数上限）快照进 options["analysis"]。
 
     道理同 _with_verify_snapshot：分析在运行中途读阈值，审批停下期间有人改了设置，恢复后的那一段就按另一套阈值判，正式
     运行也说不清当时按什么规则判的「主要来自」。分析工具、分析卡只读这一份（app/tools/analysis.py 的 run_snapshot），

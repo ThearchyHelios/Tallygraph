@@ -1,6 +1,6 @@
-"""期 3 的说明（recipe_notes，P3-SPEC 2.8、3.2 ⑥）：build_notes 返回片段、单期的忽略说明、按期累积的并集说明。
+"""说明（recipe_notes）：build_notes 返回片段、单期的忽略说明、按期累积的并集说明。
 
-不依赖执行器、核对模块的库和 WP-4 的物化：核对结果、Extraction、各期空值数都在测试里手写（假名、假数），
+不依赖执行器、核对模块的库和并集物化：核对结果、Extraction、各期空值数都在测试里手写（假名、假数），
 并集的表结构用 derive_tables 加手写的退役列模拟 materialize_union 的 UnionReport.tables。
 """
 from __future__ import annotations
@@ -26,7 +26,7 @@ AUG = ("2026-08-01", "2026-08-31")
 SEP = ("2026-09-01", "2026-09-30")
 OCT = ("2026-10-01", "2026-10-31")
 
-#: 期 3 新增的模板（P3-SPEC 2.8 的代码块，加上单期的 ignored_rows、ignored_cells）
+#: 模板
 NEW_NOTE_KEYS = {
     "accumulate", "accumulate_gap", "single_after_drop", "table_partial_periods", "table_absent",
     "sum_eq_union_mixed", "sum_eq_union_pending", "sum_eq_union_partial", "sum_eq_members_vary",
@@ -120,7 +120,7 @@ NULLS_NO_B = {**NULLS, "日客流": {k: v for k, v in NULLS["日客流"].items()
     {"C1": chk("C1", "context_agree", "mismatch", "data_quality", acceptable=True)},
 ])
 def test_fragments_join_to_the_same_template(override):
-    """片段只是多返回的结构：按顺序用「。」拼起来，就是期 2 的表说明模板，一字不差。"""
+    """片段只是多返回的结构：按顺序用「。」拼起来，就是旧版表说明模板，一字不差。"""
     notes = notes_for(checks=flow_checks(**override))
     for table, frags in notes.fragments.items():
         assert "。".join(f.template for f in frags) == notes.templates.get(table, "")
@@ -175,7 +175,7 @@ def test_crosstab_ignore_columns_reuse_ignored_columns_note():
     data["sheets"][0]["blocks"][0]["ignore_columns"] = [{"header": "合计", "reason": "右侧的月合计列不导入"}]
     ex = flow_extraction(ignored_columns={"交叉表": ["合计"]})
     assert "原表另有未导入的列" in comment(notes_for(data, extraction=ex))
-    # 配了规则、本期没有命中：不写；没配规则（期 2 的交叉表）：照期 2 不写
+    # 配了规则、本期没有命中：不写；没配规则（旧版交叉表）：照旧版不写
     assert "未导入的列" not in comment(notes_for(data))
     assert "未导入的列" not in comment(notes_for(extraction=ex))
 
@@ -239,7 +239,7 @@ R1_MISMATCH = chk("R1", "relation_sum_eq", "mismatch", "data_quality", checked=3
 
 
 def test_sum_eq_one_period_accepted_mismatch_is_mixed():
-    """D26 与 8 月累积（P3-SPEC 2.8 的例子）：不再出现「已逐日核对」，用 sum_eq_union_mixed。"""
+    """D26 与 8 月累积：不再出现「已逐日核对」，用 sum_eq_union_mixed。"""
     notes = union([part(), part(span=SEP, checks=flow_checks(R1=R1_MISMATCH), acceptances=accept("R1"))])
     assert notes.problems == []
     c = comment(notes)
@@ -281,7 +281,7 @@ def test_sum_eq_members_vary():
 
 def test_sum_eq_reordered_parts_are_the_same_members():
     """9 月的 R1 只把分项倒了个序：成员相同，用目标那一期（9 月）的「已逐日核对」句子，不写「各期登记的分项列不同」
-    （这句会进模型可见的说明，评审意见）。"""
+    （这句会进模型可见的说明）。"""
     swapped = deepcopy(FLOW)
     swapped["relations"][0]["parts"] = list(reversed(swapped["relations"][0]["parts"]))
     notes = union([part(), part(swapped, SEP)])

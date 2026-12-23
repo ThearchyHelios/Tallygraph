@@ -1,5 +1,5 @@
 {
- "_comment": "可点击证据第四期（结论句裁判）的夹具：/tmp/agentlab-fix/E4-front/gen_fixture.py 生成。文档由 compose_doc 真跑，候选句由 judge.prepare 真跑，判定是剧本（模拟裁判模型），经 judge 的 summarize / apply_judgement 写回。只用通用名",
+ "_comment": "可点击证据（结论句裁判）的夹具。文档由 compose_doc 真跑，候选句由 judge.prepare 真跑，判定是剧本（模拟裁判模型），经 judge 的 summarize / apply_judgement 写回。只用通用名",
  "model": "judge-model-b",
  "formal": {
   "run_id": "run-evidence-judge",

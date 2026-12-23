@@ -434,7 +434,7 @@ async def test_cancelled_run_is_not_pushed(recorder):
 
 async def test_a_rejected_run_is_pushed_as_not_issued(recorder):
     """被人驳回的那一期（cancelled + end_reason=rejected）：按「运行结束」推「未出具（被驳回）」，写驳回的那一步，不写驳回的
-    备注和原话（可能带着数）；订阅「运行失败」的不收（05-已知遗留 (a)）。"""
+    备注和原话（可能带着数）；订阅「运行失败」的不收。"""
     _, fire_id, run_id = await make(run_status="cancelled", output={}, fmt="wecom", url=WECOM)
     await set_run(run_id, end_reason="rejected", error_node_id="pay", error="「付款」未确认（被驳回），没有发送：金额 0042 不对",
                   graph={"nodes": [{"id": "pay", "type": "tool", "data": {"label": "付款", "config": {}}}],

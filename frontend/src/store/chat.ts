@@ -27,7 +27,7 @@ import type {
  * 一轮对话 = 一次「建图 → 跑图 → 出结果」。图对用户是隐藏的（想看可以展开），
  * 但它仍然是真实存在的工作流，跑完能存成模板、能在画布里继续改。
  *
- * **一轮在服务端跑，这里只发起、只播放**（docs/design/orchestration-round/00-总方案.md §1）。以前建图、发起运行、复核、
+ * **一轮在服务端跑，这里只发起、只播放**。以前建图、发起运行、复核、
  * 按复核重来、落库都是这一页在推：网络一抖，建图那条流就断了、建了一半的图丢掉；页面一关，这一轮停在 running，没人复核、
  * 不会重来，15 分钟后才被判成断了。现在一轮是服务端的一个后台任务（backend/app/chat/job.py）：这里 POST /api/chat/turns 发起，
  * 再订阅这一轮的事件日志（api/chatTurns 的 streamChatTurn：先回放、再接实时，断了按 seq 自动补齐），收到什么照原来的渲染
@@ -727,7 +727,7 @@ function restoreTurn(t: ConversationTurn): ChatTurn {
     // 服务端还在跑：hydrate 从这一次尝试的第一条事件接着播
     ;({ phase, status } = live)
   } else if (t.status === 'running') {
-    // 上次停在半路（服务重启后没接着收尾、或者这一波之前页面推的老轮次）：有运行就请服务端接着收尾；没有运行说明断在
+    // 上次停在半路（服务重启后没接着收尾、或者旧版由页面驱动的轮次）：有运行就请服务端接着收尾；没有运行说明断在
     // 建图阶段，没有断点可续
     phase = runId ? 'checking' : 'error'
     status = runId ? PHASE_TEXT.checking : PHASE_TEXT.error
@@ -1080,7 +1080,7 @@ export const useChat = create<ChatState>((set, get) => ({
       play(flowOf(conversationId, turnId), turn.serverId, Math.max(0, turn.job.attempt_seq - 1))
       return
     }
-    // 库里那一行停在半路、服务端又没在跑它（服务重启后没接着收尾、这一波之前页面推的老轮次）：请服务端接着等那次运行、
+    // 库里那一行停在半路、服务端又没在跑它（服务重启后没接着收尾、旧版由页面驱动的轮次）：请服务端接着等那次运行、
     // 照常复核收尾，不在这一页上自己收尾
     if (turn.phase === 'checking' && turn.serverId && turn.run?.id) {
       patch(() => ({ hydrated: 'pending' }))

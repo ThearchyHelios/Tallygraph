@@ -1,4 +1,4 @@
-"""调用工具节点作证的第二道（D-p，同 nodes/llm.py）：名字是平台执行的查询还不够，非数据源的工具交回的工件还得是这次
+"""调用工具节点作证的第二道：名字是平台执行的查询还不够，非数据源的工具交回的工件还得是这次
 运行落下的端点快照（capabilities.registry.snapshot_owned）。拼一个同样形状的 JSON、塞别的工件 id，不进台账、tool.end
 上也不带 query_artifact。
 """

@@ -1,5 +1,5 @@
 /**
- * 详情页顶部确定性结论卡（Wave D3，纯模板生成，所有数字严格来自确定性计算结果）。
+ * 详情页顶部确定性结论卡（纯模板生成，所有数字严格来自确定性计算结果）。
  */
 import { CheckCircle2, Info } from 'lucide-react'
 import type { DecisionOutput } from '../../api/decisions'

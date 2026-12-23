@@ -17,7 +17,7 @@
 - WebSocket：没登录的握手前就关掉；登录了的交给路由，按运行判（api/deps.py 的 run_scope：user 角色只能连自己能读、
   查询结果在工具边界遮过的运行，也就是自己的问数据运行；应用实例页照旧轮询）。
 
-访问密钥（Authorization: Bearer agl_…，auth/keys.py，docs/design/next-round/04-对外集成与触达.md A2）：
+访问密钥（Authorization: Bearer agl_…，auth/keys.py）：
 - 带了密钥的请求只按密钥认：不看 cookie、不看 X-Actor，也不查 CSRF——Authorization 头跨站发不出来（要过 CORS 预检，只放行
   登记的前端地址），同一个请求带了会话 cookie 也不起作用；
 - 认不出（无效、到期、撤销、拥有者停用、个人密钥开关关了）回 401，各带各的 code，绝不退回匿名或会话；
@@ -41,7 +41,7 @@ _PUBLIC = frozenset({"/api/health", "/api/auth/me", "/api/auth/login", "/api/aut
 #: 只认签名、不走会话的入站钩子与企业 IM 回调（也不查 CSRF：调用方是外部系统，没有浏览器的 Origin）
 _HOOKS = "/api/hooks/"
 _IM_BOTS = "/api/im/"
-#: 分享链接的读接口（04 细案 C2）：不用登录，接口里只认请求头 X-AgentLab-Share，会话有没有都不看。只有 GET：非 GET 照常查 CSRF
+#: 分享链接的读接口：不用登录，接口里只认请求头 X-AgentLab-Share，会话有没有都不看。只有 GET：非 GET 照常查 CSRF
 _SHARES = "/api/shares/"
 #: FastAPI 自带的接口说明（main.py 里 FastAPI() 的缺省地址）：开登录时要搭建者
 _DOCS = ("/docs", "/redoc", "/openapi.json")

@@ -1,5 +1,5 @@
 /**
- * 通用约束优化建模与确定性求解面板（Wave F1：LP/MILP + 对偶影子价格，默认 L1 仅供参考）。
+ * 通用约束优化建模与确定性求解面板（LP/MILP + 对偶影子价格，默认 L1 仅供参考）。
  */
 import { useState } from 'react'
 import { AlertTriangle, CheckCircle2, Play, Rocket, Sliders, X } from 'lucide-react'

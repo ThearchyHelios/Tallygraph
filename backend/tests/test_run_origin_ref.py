@@ -1,4 +1,4 @@
-"""运行 ↔ 轮次的来源链（next-round 02 做法 9）：POST /api/runs 的 origin_ref、「在画布里打开」的 WorkflowIn.origin。
+"""运行 ↔ 轮次的来源链：POST /api/runs 的 origin_ref、「在画布里打开」的 WorkflowIn.origin。
 
 - origin_ref 只在来源是问数据时收：核对对话用不用得了、对话在不在、这一轮是不是这段对话的，写进 Run.origin 和封存的 run.origin；
   别的来源带它、伪造的（别的对话的轮次、不存在的对话）一律拒收；

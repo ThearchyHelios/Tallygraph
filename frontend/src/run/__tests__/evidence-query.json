@@ -1,5 +1,5 @@
 {
- "_comment": "可点击证据第二期（查询链、单元格、整表、口径卡来源）的前端夹具。报告文档由后端 evidence.py 的 compose_doc 真跑生成（查询快照走 loader）；片段接口的答复照 api/evidence.py 的形状拼（row_index、highlight.cells、masked、source、caliber_upgrade）。snapshots.Q3 是「打开完整快照」取回的工件内容（遮罩列已替换）。只用通用示例名。",
+ "_comment": "可点击证据（查询链、单元格、整表、口径卡来源）的前端夹具。报告文档由后端 evidence.py 的 compose_doc 真跑生成（查询快照走 loader）；片段接口的答复照 api/evidence.py 的形状拼（row_index、highlight.cells、masked、source、caliber_upgrade）。snapshots.Q3 是「打开完整快照」取回的工件内容（遮罩列已替换）。只用通用示例名。",
  "run_id": "run-evidence-query",
  "doc_artifact": "78f5ccfda6bf4a9c74813ef0797677d8159e3a672feb187fcafe25595dd4f56a",
  "doc": {

@@ -1,4 +1,4 @@
-"""13k. `decision.grounding` — Stage 2 事实取证门面（纯内核，零 `app.*` 依赖）。
+"""`decision.grounding` — Stage 2 事实取证门面（纯内核，零 `app.*` 依赖）。
 
 所有平台数据源、语义指标、本体实体与口径查询均委托给注入的 `FactSource` 端口；
 独立包模式下自动使用 `LocalFactSource`（可配置静态绑定），绝不直接导入 `app.*`。

@@ -1,4 +1,4 @@
-"""版本页接口（期 3，WP-5；P3-SPEC 第 7 节）：版本列表、启用旧版本、清单、移除一期、作废接受、导入记录的新字段。
+"""版本页接口：版本列表、启用旧版本、清单、移除一期、作废接受、导入记录的新字段。
 真管线、经 HTTP；只有接口不提供的观察点（快照记录、导入记录的状态、snapshot_activations）才直接读库。
 
 夹具一律合成、假名（客流表：分区甲、分区乙……），数字是随机数；不调用任何模型。
@@ -16,7 +16,7 @@ from app.db.base import SessionLocal, utcnow
 from app.db.models import DataSource, SnapshotActivation, SourceSnapshot, TableImport
 from tests.fixtures.xlsx.drift import AUG, DRIFT_CASES, SEP
 from tests.fixtures.xlsx.flow import flow_workbook
-from tests.test_table_imports_api_p3 import (  # noqa: F401 - client、store 是夹具
+from tests.test_table_import_repairs_api import (  # noqa: F401 - client、store 是夹具
     API, client, commit, confirms, count, db_get, first_import, reupload, store, trial, unique,
 )
 
@@ -289,7 +289,7 @@ async def test_revoke_in_replace_mode_rolls_back_to_the_planned_target(client):
     assert resp.json()["action"] == "rollback" and resp.json()["snapshot_id"] == v["s1"]
     assert (await db_get(TableImport, v["sep"])).revoked is not None
     assert await count(client, v["name"], "日客流") == 31
-    # 同一份文件再传（同一个构建）：作废那次的接受理由已被判定为不成立，不再作为「上次接受的理由」给出（第 5 节、H3）
+    # 同一份文件再传（同一个构建）：作废那次的接受理由已被判定为不成立，不再作为「上次接受的理由」给出
     assert v["trial"]["trial"]["acceptable"], "D26 有要写理由接受的核对"
     raw, fn = DRIFT_CASES["D26"].build(413)
     st = await reupload(client, sid, raw, fn)
@@ -345,7 +345,7 @@ async def test_every_version_route_is_reached(client):
         assert resp.status_code == status, (url, resp.text)
         if status != 200:
             assert resp.json().get("code"), (url, resp.text)
-    # 期 1 的两条照旧：导入记录列表、清除原件
+    # 旧版两条照旧：导入记录列表、清除原件
     assert (await client.get(f"{API}/{sid}/imports")).status_code == 200
     resp = await client.post(f"{API}/{sid}/imports/{v['aug']}/purge-raw", json={"reason": "  "})
     assert resp.status_code == 422 and resp.json()["code"] == "reason_required"
@@ -430,7 +430,7 @@ async def test_revoke_of_a_middle_period_publishes_a_new_version_and_records_rev
 
 
 # ==========================================================================
-# 评审后补：锁外读到的当前版本与确认框绑定（ABA）、过期的 expected_current、移除时复活、并集只取决于剩下的各期、
+# 锁外读到的当前版本与确认框绑定（ABA）、过期的 expected_current、移除时复活、并集只取决于剩下的各期、
 # 移除坏掉的正是那一期、原件共用的另一个源已删除
 # ==========================================================================
 
@@ -485,7 +485,7 @@ async def test_removing_a_middle_period_with_a_stale_expected_current_is_base_ch
 
 
 async def test_remove_binds_the_version_it_read_to_the_confirmed_one(client, monkeypatch):
-    """ABA（评审意见）：用户看到的当前版本是 E=[8, 9, 10]；别人先移除 10 月，当前变成 C=[8, 9]；用户随后按 E 发「移除
+    """ABA：用户看到的当前版本是 E=[8, 9, 10]；别人先移除 10 月，当前变成 C=[8, 9]；用户随后按 E 发「移除
     9 月」。处理器读到的是 C，算出 keep=[8]；若处理中又有人把 E 启用回来，锁内 E==E 照样通过，结果只剩 [8]，10 月
     悄悄丢了。必须在读到当前版本之后立刻比对 expected_current，409 base_changed，一个切换都不做。"""
     from app.data import table_versions
@@ -569,7 +569,7 @@ async def test_remove_revives_a_retired_snapshot_of_the_same_imports(client, mon
 
 async def _fix_until_passed(client, st: dict[str, Any]) -> dict[str, Any]:
     """按提议依次修（加、去标签，更新关系成员），直到试运行通过。"""
-    from tests.test_table_imports_api_p3 import fixed
+    from tests.test_table_import_repairs_api import fixed
 
     for _ in range(6):
         trial_ok = (st.get("trial") or {}).get("status") == "passed"
@@ -590,7 +590,7 @@ async def _fix_until_passed(client, st: dict[str, Any]) -> dict[str, Any]:
 
 async def test_removing_the_only_period_with_a_column_leaves_no_phantom_retired_column(client):
     """并集只取决于（剩下各期, 目标配方）：8 月 R0；9 月 D13 用修复加「分区丙」（R1）；10 月修复去掉「分区丙」（R2，
-    退役）；移除 9 月之后剩下的 8 月、10 月都没有分区丙，新并集不该再有这一列、快照清单也不记它（评审意见：原来按
+    退役）；移除 9 月之后剩下的 8 月、10 月都没有分区丙，新并集不该再有这一列、快照清单也不记它（原来按
     当前并集的表结构推退役列，出现全为空值的「幽灵」列，since 还写成第一期）。"""
     from tests.fixtures.xlsx.drift import OCT
 
@@ -625,7 +625,7 @@ async def test_removing_the_only_period_with_a_column_leaves_no_phantom_retired_
 async def test_removing_back_to_an_earlier_set_revives_it_even_after_the_recipe_returned(client, monkeypatch):
     """SNAPSHOT_KEEP=0。8 月、10 月按 R0 得 S_ao（已回收）→ 补传 9 月 D13（修复加分区丙，R1）→ 11 月修复去掉分区丙（R2，
     与 R0 逐字相同、记录不同）→ 移除 9 月 → 移除 11 月：剩 [8 月, 10 月]、目标 R2，快照 id 正是 S_ao。复活它，不报
-    snapshot_conflict（评审意见：原来并集带着幽灵列、id 不同；配方记录 id 也不同）。现行配方回到 S_ao 记的那条，内容不变。"""
+    snapshot_conflict（原来并集带着幽灵列、id 不同；配方记录 id 也不同）。现行配方回到 S_ao 记的那条，内容不变。"""
     from app.data import table_versions
     from app.db.models import TableRecipe
     from tests.fixtures.xlsx.drift import OCT
@@ -669,7 +669,7 @@ async def test_removing_back_to_an_earlier_set_revives_it_even_after_the_recipe_
 
 async def test_removing_the_broken_period_itself_is_allowed(client):
     """被移除的那一期先排除、不校验（7.4「移除的正好是那一期时……不报这个错」）：它的构建记录不在了、或者统计期库列
-    被改过，照样能把它移出去；坏的是别的期时照旧拒绝（评审意见：原来 part_missing 的消息建议「先移除这一期」，却走
+    被改过，照样能把它移出去；坏的是别的期时照旧拒绝（原来 part_missing 的消息建议「先移除这一期」，却走
     不通）。"""
     from sqlalchemy import delete
 
@@ -708,8 +708,8 @@ async def test_removing_the_broken_period_itself_is_allowed(client):
 
 async def test_raw_shared_with_names_a_deleted_source_instead_of_null(client):
     """同一份原件传给两个源，删掉其中一个：另一个源的 raw_shared_with 仍列出这条引用（原件还在、清除时会一并清除），
-    名字给「已删除的数据源」而不是 null（界面的类型是 string，直接拼进文案，评审意见）。"""
-    from tests.test_p3_api_errors import sheet_bytes, upload
+    名字给「已删除的数据源」而不是 null（界面的类型是 string，直接拼进文案）。"""
+    from tests.test_table_import_api_errors import sheet_bytes, upload
 
     raw = sheet_bytes(455)
     ra, rb = await upload(client, unique("sha"), raw), await upload(client, unique("shb"), raw)

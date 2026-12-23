@@ -1,4 +1,4 @@
-"""用真数试运行（docs/design/normal-user-apps.md N4、§3.5，包 B2 的 blueprints/trial.py 和 apps/resolve.py 的 trial 旁路）。
+"""用真数试运行。
 
 - 试运行是探索运行，来源记 trial（origin 里是蓝图 id），蓝图记下这次运行；成功结束后蓝图记「试运行过」；
 - 预览：草稿应用对着这次运行解析——视图来源一律是这次运行（kind=trial），印章的来源写「试运行」、trial=true、说明里写

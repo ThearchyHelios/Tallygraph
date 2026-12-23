@@ -10,12 +10,12 @@ import type { AppSpec } from '../typesApp'
 import type { Blueprint, BpAsk, BpOp, JointState, PlainIssue } from '../typesBlueprint'
 
 /**
- * 蓝图页的状态（docs/design/normal-user-apps.md §2.2、§2.11、§4.2）：每个蓝图一桶——蓝图本身、对话的轮次、填关节的进度。
+ * 蓝图页的状态：每个蓝图一桶——蓝图本身、对话的轮次、填关节的进度。
  *
  * 写法照 store/chat.ts：这里**只存原始流**（助手的操作），翻译归 run/decode.ts（decodeCopilot 的 blueprint 语境）；
  * 忙不忙按蓝图算、由轮次的相位推出来，取消句柄记在模块里按蓝图分开，切走再回来不会关错别人的流。
  *
- * 蓝图以服务端为准（P7）：助手的 bp_* 操作由服务端 BlueprintApplier 落地，流里的 final 带落地后的整份蓝图；人在卡片上的修改
+ * 蓝图以服务端为准：助手的 bp_* 操作由服务端 BlueprintApplier 落地，流里的 final 带落地后的整份蓝图；人在卡片上的修改
  * 也是 bp_* 操作，经 PATCH /api/blueprints/{id} 落地、来源记成 user。前端不在本地模拟落地——流里的操作只用来讲过程，
  * 没收到 final 时流一结束就重取一次。
  *

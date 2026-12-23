@@ -181,7 +181,7 @@ const NOTE = '基准运行中「退货明细」的查询结果已截断（只保
 const NOTE_B2 = '以更早的一次运行为基准'
 
 /**
- * 分析卡（分析能力一轮，engine/compare._analyses）：两次运行的分析卡按节点和项的标识对齐。形状照服务端真算出来的（用
+ * 分析卡（分析结果，engine/compare._analyses）：两次运行的分析卡按节点和项的标识对齐。形状照服务端真算出来的（用
  * tests/fixtures/compare_runs 的虚构周报加分析卡的 analysis.end 跑 compare.compare）：判定变了两项、判定一样判定语的数变了
  * 一项、这次新增（算不了）一项、这次没有一项
  */

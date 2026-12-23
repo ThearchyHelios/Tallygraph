@@ -1,4 +1,4 @@
-"""能力登记与端点（BE-1）：/api/capabilities、/api/endpoints。设计文档 §2.6、§3.9、§3.10。
+"""能力登记与端点：/api/capabilities、/api/endpoints。
 
 权限（§3.12「MCP stdio、端点和凭据、能力治理、模型接入」那一行）：搭建者只读，改动只给管理员。main.py 给整组挂
 require_role("builder")，写接口在里面再要 admin。

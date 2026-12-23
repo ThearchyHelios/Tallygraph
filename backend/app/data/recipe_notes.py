@@ -1,4 +1,4 @@
-"""按核对结果生成表说明和列说明（P2-SPEC 5.4），再写进要冻结的表结构（schema_cache）。
+"""按核对结果生成表说明和列说明，再写进要冻结的表结构（schema_cache）。
 
 说明进模型可见文本：introspect.describe_table 把表和列的 comment 拼进 db_schema 的输出，摘要里也有。
 所以这里守三条规矩：
@@ -12,8 +12,8 @@
 - **模板是常量，拼接只用 .format()**：模板放在 NOTE_TEXT / COLUMN_TEXT 里，{a} {b} 这类槽位由 _tok 填入引用；
   这样模板本身经得起文案检查，填进去的名字也不会被当成格式串再解析一次。
 
-期 3（P3-SPEC 2.8）：build_notes 顺带返回每张表说明的片段（SchemaNotes.fragments，NoteFragment 的 key 是片段族、
-subject 是关系 id 或表名），渲染结果与期 2 逐字相同；build_union_notes 对按期累积物化的快照库逐期调 build_notes，
+build_notes 顺带返回每张表说明的片段（SchemaNotes.fragments，NoteFragment 的 key 是片段族、
+subject 是关系 id 或表名），渲染结果与原格式逐字相同；build_union_notes 对按期累积物化的快照库逐期调 build_notes，
 按 (片段族, subject) 合并、取最弱：任一期没核对、或者还没确认接受，合并后的说法就不能比它强。
 """
 from __future__ import annotations
@@ -62,7 +62,7 @@ NOTE_TEXT = {
     "sum_eq_passed": "{total} 等于 {parts} 之和（导入时已{per}核对）：求合计只用 {total}，不要把这几列相加",
     "sum_eq_mismatch_accepted": "{total} 与 {parts} 之和的关系在本期个别{unit}不成立，已由用户确认接受，详见导入清单："
                                 "不要据此推算，也不要把这几列相加",
-    # 试运行回执的预览按「全部未接受」生成（P2-SPEC 7.4），这时还不能写「已由用户确认接受」
+    # 试运行回执的预览按「全部未接受」生成，这时还不能写「已由用户确认接受」
     "sum_eq_mismatch_pending": "{total} 与 {parts} 之和的关系在本期个别{unit}不成立，尚未确认接受："
                                "不要据此推算，也不要把这几列相加",
     "sum_eq_nulls": "{total} 与 {parts} 之和的关系在本期部分{unit}因空值未能核对：不要据此推算，也不要把这几列相加",
@@ -88,7 +88,7 @@ NOTE_TEXT = {
     "total_k_mixed": "原表写明的合计，按原表保存的值存储。本期合计值未能核对",
     "total_overlap": "各{dim}覆盖的时段可能互相重叠：不要彼此相加，也不要与 {base} 相加",
     "list_total_passed": "原表合计行的值，已按各列明细求和核对一致：不要与 {base} 相加",
-    # 合计行里空着的数字格不生成合计格（P2-SPEC 4.4），T 只核对了其余的列：不能说「各列」都一致
+    # 合计行里空着的数字格不生成合计格，T 只核对了其余的列：不能说「各列」都一致
     "list_total_passed_partial": "原表合计行的值。本期原表 {cols} 的合计格为空，其余各列已按明细求和核对一致："
                                  "不要与 {base} 相加",
     "list_total_uncached": "原表合计行的值。本期原表未保存计算结果，合计值为空，未能核对：不要与 {base} 相加",
@@ -108,10 +108,10 @@ NOTE_TEXT = {
     "period_conflict_pending": "本期统计期的写法在原表或文件名中有冲突，尚未确认接受",
     "period_human": "本期统计期为人工录入",
     "outside_digits": "本期原表附有说明文字（可能涉及口径），内容见证据面板",
-    # ---- 期 3：按配方忽略的行和格（单期也用，P3-SPEC 3.2 ⑥）
+    # ---- 按配方忽略的行和格（单期也用）
     "ignored_rows": "原表另有按配方忽略的行，内容见证据面板",
     "ignored_cells": "原表另有按配方忽略的单元格，内容见证据面板",
-    # ---- 期 3：按期累积的并集说明（P3-SPEC 2.8）。各期合并时取最弱：部分期没核对、还没确认接受，都不能写成
+    # ---- 按期累积的并集说明。各期合并时取最弱：部分期没核对、还没确认接受，都不能写成
     # 「已核对」「已由用户确认接受」；不含「一致」（CONSISTENT_KEYS 之外）
     "accumulate": "本表按统计期累积多期数据，各期互不重叠：比较不同期时请按 {col} 筛选",
     "accumulate_gap": "本表按统计期累积多期数据，各期互不重叠，但各期之间有空缺：比较不同期之前请先查询 {col} 的覆盖范围",
@@ -138,7 +138,7 @@ NOTE_TEXT = {
     "ignored_rows_union": "部分期的原表另有按配方忽略的行，内容见证据面板",
     "ignored_cells_union": "部分期的原表另有按配方忽略的单元格，内容见证据面板",
     "dim_values_vary": "各期的 {dim} 取值不完全相同：跨期比较前请先确认两期都有的取值",
-    # ---- 期 5：列表按期累积、穿插的小计。列表可以累积以后，空行之后的文字行也要有并集说法
+    # ---- 列表按期累积、穿插的小计。列表可以累积以后，空行之后的文字行也要有并集说法
     "rows_after_stop_union": "部分期的原表在空行之后另有未导入的文字行，内容见证据面板",
     "subtotal_kept": "原表穿插的小计在 {table}，不要与本表相加",
     "subtotal_not_kept": "原表穿插的小计行未导入本表",
@@ -155,11 +155,11 @@ COLUMN_TEXT = {
     "null_both": "空值表示原表为{meaning}占位符或空格，不代表零；求和时请同时统计非空个数",
     "date": "格式 YYYY-MM-DD",
     "date_year_from_period": "格式 YYYY-MM-DD，年份按统计期补全",
-    # ---- 期 3：并集里的列（P3-SPEC 2.8 第 4 步）。缺这一列的期是结构性空值，不能说成「原表为空格」
+    # ---- 并集里的列。缺这一列的期是结构性空值，不能说成「原表为空格」
     "col_partial_periods": "部分期没有这一列的数据，为空值",
     "col_absent": "当前版本的数据中没有这一列，为空值",
     "col_retired": "这一列自某一期起不再导入，此后各期为空值",
-    # ---- 期 5：列表按期累积时由系统加的统计期起止两列（ListPeriod.synthesize）。不含数字（说明不许报数）
+    # ---- 列表按期累积时由系统加的统计期起止两列（ListPeriod.synthesize）。不含数字（说明不许报数）
     "period_start": "本期统计期的第一天，取自表内的统计期或人工录入的统计期，格式 YYYY-MM-DD",
     "period_end": "本期统计期的最后一天，取自表内的统计期或人工录入的统计期，格式 YYYY-MM-DD",
 }
@@ -216,7 +216,7 @@ class _Writers:
     lists: list[ListBlock] = field(default_factory=list)
     #: 把合计行另存进本表的列表块
     list_totals: list[ListBlock] = field(default_factory=list)
-    #: 期 5：把穿插的小计另存进本表的列表块
+    #: 把穿插的小计另存进本表的列表块
     list_subtotals: list[ListBlock] = field(default_factory=list)
 
     def add_sheet(self, sheet: SheetRecipe) -> None:
@@ -414,7 +414,7 @@ def _base_total_fragments(w: _Writers) -> list[NoteFragment]:
         b.rows.total_row is not None and not b.rows.total_row.keep_as for b in w.lists)
     if dropped:
         out.append(NoteFragment("total_not_kept", None, NOTE_TEXT["total_not_kept"]))
-    # 期 5：穿插的小计行不在本表里：另存在哪，或者没导入
+    # 穿插的小计行不在本表里：另存在哪，或者没导入
     for b in w.lists:
         sub = b.rows.subtotals
         if sub is None:
@@ -479,7 +479,7 @@ def _kept_total_fragments(ctx: _Ctx, table: str, w: _Writers) -> list[NoteFragme
             frag = _frag(key, table, NOTE_TEXT[key].format(base=_tab(block.table)))
         _add_unique(out, frag)
     for block in w.list_subtotals:
-        # 期 5：另存的小计：T 通过才说「核对一致」，没核对上的（无法核对）照实说部分未能核对；不一致的整份拒收
+        # 另存的小计：T 通过才说「核对一致」，没核对上的（无法核对）照实说部分未能核对；不一致的整份拒收
         t = ctx.check(table, ctx.plan.t.get(f"{block.id}{SUBTOTAL_KEY}"), f"块「{block.id}」的小计行")
         if t is None or _blocking(t):
             continue
@@ -489,7 +489,7 @@ def _kept_total_fragments(ctx: _Ctx, table: str, w: _Writers) -> list[NoteFragme
 
 
 def _uncovered_total_columns(ctx: _Ctx, block: ListBlock) -> list[str]:
-    """列表合计行里没有生成合计格的数字列（原表合计格是空的，P2-SPEC 4.4），按配方列序。
+    """列表合计行里没有生成合计格的数字列（原表合计格是空的），按配方列序。
 
     这些列在合计表里存的是空值、T 也没核对过。按合计格算而不按库里的空值数算：4 参数调用（不带 null_counts）
     时照样成立。
@@ -527,10 +527,10 @@ def _hidden_fragments(ctx: _Ctx, table: str, w: _Writers) -> list[NoteFragment]:
 
 
 def _ignored_fragments(ctx: _Ctx, w: _Writers) -> list[NoteFragment]:
-    """按配方忽略的列、行、单元格（期 3 ⑥）：本期确实忽略了才写，内容只进证据面板，说明里不写原文。
+    """按配方忽略的列、行、单元格：本期确实忽略了才写，内容只进证据面板，说明里不写原文。
 
-    - 列：期 2 的列表 extra_columns=ignore，加上期 3 的 ignore_columns（交叉表、列表），本期 ignored_columns 里
-      这个块有表头才写。期 2 的配方没有 ignore_columns，判断与期 2 完全相同；
+    - 列：列表 extra_columns=ignore，加上ignore_columns（交叉表、列表），本期 ignored_columns 里
+      这个块有表头才写。旧版配方没有 ignore_columns，判断与原行为完全相同；
     - 行：rows_excluded 里 reason=ignored_rows、block 是写入本表的块；
     - 单元格：rows_excluded 里 reason=ignored_outside、工作表是写入本表的工作表（区域外的格不属于任何块）。
     """
@@ -567,7 +567,7 @@ def _rows_after_stop_tables(ctx: _Ctx) -> set[str]:
         sheet_name, first_row = parsed[0], parsed[2]
         on_sheet = [b for s in ctx.recipe.sheets if _actual_sheet(s, ctx.extraction) == sheet_name
                     for b in s.blocks if isinstance(b, ListBlock)]
-        # 消息里写着「列表「块」」：恰好认出一个块就用它。跳过空行的列表按表下说明收尾时也报这个问题（WP-8），
+        # 消息里写着「列表「块」」：恰好认出一个块就用它。跳过空行的列表按表下说明收尾时也报这个问题，
         # 下面按 blank_rows=stop 找的办法找不到它
         named = [b for b in on_sheet if f"列表「{b.id}」" in p.message]
         if len(named) == 1:
@@ -600,7 +600,7 @@ def _period_fragments(ctx: _Ctx, w: _Writers) -> list[NoteFragment]:
 
 
 def _table_fragments(ctx: _Ctx, table: str, after_stop: set[str]) -> list[NoteFragment]:
-    """一张表说明的全部片段，按拼接顺序。顺序与期 2 的 _table_template 相同：渲染结果逐字不变。"""
+    """一张表说明的全部片段，按拼接顺序。顺序与原有的 _table_template 相同：渲染结果逐字不变。"""
     w = ctx.writers.get(table, _Writers())
     spec = next((t for t in ctx.recipe.tables if t.name == table), None)
     frags: list[NoteFragment | None] = [_grain_fragment(table, ctx.grains.get(table, []))]
@@ -689,7 +689,7 @@ def _date_key(ctx: _Ctx, w: _Writers, table: str, col: ColumnOut) -> str | None:
 
 
 def _period_column_key(col: ColumnOut) -> str | None:
-    """期 5：系统加的统计期起止两列（role=period）用哪条列说明。"""
+    """系统加的统计期起止两列（role=period）用哪条列说明。"""
     if col.role != "period":
         return None
     return "period_start" if col.name == LIST_PERIOD_START else "period_end" if col.name == LIST_PERIOD_END else None
@@ -767,11 +767,11 @@ def build_notes(recipe: Recipe, extraction: Extraction, checks: list[CheckResult
     null_counts（recipe_checks.column_null_counts 的结果）：给了就只对本期真有空值的值列写空值说明。
     不给时只能按配方推断——Extraction.placeholders 是整份文件的计数、不分列，于是配了占位符且本期出现过、
     或空格存空值的块里，每个值列都写（宁可多写一句「空值表示……」，不能漏写）。
-    **试运行预览和提交都应传 null_counts**：参考配方（D00）的 全日客流 列说明要是「单位：人次」
-    （P2-SPEC 7.4、9.7 第 2 步），不传就会多出空值那一句。
+    **试运行预览和提交都应传 null_counts**。例如「全日客流」列没有空值时，说明只应包含「单位：人次」。
+    缺少空值计数时，说明里会多出空值解释。
 
-    期 3：fragments 记下每张表说明的片段（按拼接顺序），给 build_union_notes 逐期合并用；templates、tables 的
-    渲染结果与期 2 逐字相同。
+    fragments 记下每张表说明的片段（按拼接顺序），给 build_union_notes 逐期合并用；templates、tables 的
+    渲染结果与原格式逐字相同。
     """
     ctx = _make_ctx(recipe, extraction, checks, acceptances)
     tables = ctx.tables
@@ -822,7 +822,7 @@ def apply_notes(schema_cache: dict[str, Any], notes: SchemaNotes) -> dict[str, A
     return out
 
 
-# ---------------------------------------------------------------- 期 3：按期累积的并集说明（P3-SPEC 2.8）
+# ---------------------------------------------------------------- 按期累积的并集说明
 
 #: 片段 key → 片段族。合并按 (片段族, subject) 进行；同一族的几个 key 是同一件事的几种结论
 _FAMILY: dict[str, str] = {
@@ -857,7 +857,7 @@ _STRUCTURAL = frozenset({"grain", "hour_range", "const", "total_kept", "total_no
 _ANY_UNION = {"hidden_excluded": "hidden_excluded_union", "hidden_included": "hidden_included_union",
               "ignored_columns": "ignored_columns_union", "ignored_rows": "ignored_rows_union",
               "ignored_cells": "ignored_cells_union", "outside_digits": "outside_digits_union",
-              # 期 5：列表可以按期累积了，空行之后的文字行任一期有就写
+              # 列表可以按期累积了，空行之后的文字行任一期有就写
               "rows_after_stop": "rows_after_stop_union"}
 _K_PASSED = frozenset({"total_k_passed", "total_k_passed_g_unverifiable"})
 
@@ -911,7 +911,7 @@ def _sum_eq_members(recipe: Recipe, rid: str | None) -> tuple[str, tuple[str, ..
 
 def _merge_sum_eq(table: str, subject: str | None, group: dict[int, NoteFragment], having: list[int], ref: int,
                   parts: list[_UPart], problems: list[str]) -> NoteFragment | None:
-    """sum_eq 按各期最弱合并（P3-SPEC 2.8 表）。优先级：有一期尚未确认接受 > 部分期没有这条关系 > 有一期没成立或
+    """sum_eq 按各期最弱合并。优先级：有一期尚未确认接受 > 部分期没有这条关系 > 有一期没成立或
     没核对 > 各期成员不同 > 各期都通过且成员相同。理由：前两种都不能写「已核对」「已由用户确认接受」；尚未接受的
     排最前，是因为那一期还要人处理，界面上要看得见。"""
     present = [group[i] for i in having if i in group]
@@ -966,7 +966,7 @@ def _merge_group(table: str, family: str, subject: str | None, group: dict[int, 
     """一组 (片段族, subject) 跨期合并成一个片段（两期及以上时）。group：期的下标 → 那一期的片段。
 
     「部分期缺失」只在含这张表的那几期里算（having）：不含这张表的期在并集里没有这张表的行，不需要它的核对。
-    这样退役的合计表只在早期出现时，说明取最后一个含它的那一期的（P3-SPEC 2.8 的例子），而同一张表里某一期
+    这样退役的合计表只在早期出现时，说明取最后一个含它的那一期的，而同一张表里某一期
     没登记这条关系，照样按「部分期未核对」写。"""
     present = [group[i] for i in having if i in group]
     if family in _STRUCTURAL:
@@ -1005,7 +1005,7 @@ _UNMERGEABLE = {"list_total": "列表合计行、小计行的核对结论"}
 
 
 def _axis_column(recipe: Recipe, table: str) -> str | None:
-    """各期按哪一列区分（说明里「请按 {col} 筛选」）：交叉表的日期轴；期 5 起列表按 period 绑定的日期列，或者
+    """各期按哪一列区分（说明里「请按 {col} 筛选」）：交叉表的日期轴；列表按 period 绑定的日期列，或者
     系统加的统计期起那一列。"""
     tables, _ = derive_tables(recipe)
     axes = [c.name for c in tables.get(table, []) if c.role == "axis"]
@@ -1021,7 +1021,7 @@ def _union_table_fragments(table: str, having: list[int], parts: list[_UPart], r
     single = len(parts) == 1
     out: list[tuple[tuple[int, int], NoteFragment]] = []
     if single:
-        # 物化的单期快照（移除、作废之后，P3-SPEC 7.4）：那一期自己的说法就是准确的，不说「部分期」
+        # 物化的单期快照（移除、作废之后）：那一期自己的说法就是准确的，不说「部分期」
         out = [((_FAMILY_ORDER.index(_FAMILY.get(f.key, "note")), n), f)
                for n, f in enumerate(parts[0].notes.fragments.get(table, []))]
     else:
@@ -1076,7 +1076,7 @@ def _union_column_templates(table: str, columns: list[ColumnOut], having: list[i
                             target_cols: dict[str, ColumnOut] | None, retired: set[tuple[str, str]],
                             union_kinds: dict[str, str], null_counts: Mapping[str, Mapping[str, int]] | None,
                             part_null_counts: list[dict[str, dict[str, int]]] | None) -> dict[str, str]:
-    """并集里每一列的说明（P3-SPEC 2.8 第 4 步）：
+    """并集里每一列的说明：
     - 日期：任一期年份取自统计期就用「年份按统计期补全」；
     - 单位：目标配方里有的列取目标配方的，退役列取最后一个还含它的那一期的；
     - 空值：只按含这一列的那几期统计（每期的空值数、那几期出现过的占位符、空格存空值的设置）。不含这一列的期是
@@ -1136,7 +1136,7 @@ def build_union_notes(target: Recipe, parts: list[UnionNotePart], *, union_table
                       part_null_counts: list[dict[str, dict[str, int]]] | None,
                       added: list[dict], retired: list[dict], label_sets: list[dict],
                       gaps: bool, dropped: bool = False) -> SchemaNotes:
-    """按期累积物化的快照库的说明（P3-SPEC 2.8）。parts 按统计期排序，可以只有一期（物化的单期快照，7.4）。
+    """按期累积物化的快照库的说明。parts 按统计期排序，可以只有一期（物化的单期快照，7.4）。
 
     做法：逐期调 build_notes（该期的配方、Extraction、核对、接受、空值数），按 (片段族, subject) 合并、取最弱：
     - 部分期没有这条关系、这张合计表的结论：按「未能核对」写，绝不沿用「已核对」；
@@ -1208,7 +1208,7 @@ def build_union_notes(target: Recipe, parts: list[UnionNotePart], *, union_table
 
 def add_single_after_drop(notes: SchemaNotes) -> SchemaNotes:
     """累积模式下 restart 的结果：快照库就是本期的构建库（build_notes 生成说明），但此前各期已移出当前版本
-    （计划的 dropped 非空）。给每张表加 single_after_drop，免得模型以为当前版本就是全部历史（评审一-m10）。
+    （计划的 dropped 非空）。给每张表加 single_after_drop，免得模型以为当前版本就是全部历史。
     返回新的 SchemaNotes，不改入参。"""
     out = copy.deepcopy(notes)
     text = NOTE_TEXT["single_after_drop"]

@@ -709,7 +709,7 @@ _OP_SYMBOLS = {
 }
 
 
-#: arithmetic=False 时不能调用的函数：它们本身就是在算数（应用的可见性表达式只做比较、布尔运算、取值和 in，P7）
+#: arithmetic=False 时不能调用的函数：它们本身就是在算数（应用的可见性表达式只做比较、布尔运算、取值和 in）
 _ARITH_FUNCS = frozenset({"abs", "min", "max", "sum", "round", "int", "float"})
 _ARITH_SYMBOLS = {
     "Add": "+", "Sub": "-", "Mult": "*", "Div": "/", "FloorDiv": "//", "Mod": "%", "Pow": "**",
@@ -974,7 +974,7 @@ def eval_expression(expr: str, ctx: dict[str, Any], *, track: TruncatedUse | Non
     不给就不跟踪：分支条件、数据整形、复算的行为和以前完全一样。
 
     roots / arithmetic 同 parse_expression。给了 roots 时只从 ctx 里取这些根名字：别的键哪怕在 ctx 里也取到 None，
-    调用方往上下文里多放了什么，表达式都够不着（应用的可见性表达式，P4）。
+    调用方往上下文里多放了什么，表达式都够不着（应用的可见性表达式）。
     """
     expr = (expr or "").strip()
     if not expr:

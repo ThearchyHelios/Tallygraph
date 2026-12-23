@@ -86,7 +86,7 @@ async def run_human(state: GraphState, ctx: NodeContext) -> dict[str, Any]:
 async def _process(state: GraphState, ctx: NodeContext) -> dict[str, Any]:
     """人工节点的流程配置，按这一刻的状态算好，放进中断内容。
 
-    form_from 取上游 agent 拟的表单：运行时按目录校验，不合规退回节点上的静态 form，并记一条警告（P3：不挡运行）。
+    form_from 取上游 agent 拟的表单：运行时按目录校验，不合规退回节点上的静态 form，并记一条警告（不挡运行）。
     警告经 once 发：退不退回只取决于状态，重放时结果一样，task 的位置不会错开。"""
     from app.engine.expressions import resolve_path
     from app.engine.lint_process import normalize_policy

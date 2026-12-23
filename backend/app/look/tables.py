@@ -4,7 +4,7 @@
 - resolve：点名直取，认全名、只写表名、大小写不同、「库名.表名」（catalog.resolve_table_name）；只有一个候选库时可以不写库名；
 - pick：候选库的表加起来不超过 PICK_LIMIT 张就全给，否则用挑选模型按需求从表目录（表名｜中文名｜粒度）里挑；候选超过
   PREFILTER_LIMIT 张（几千张表的库）时先按需求检索一遍（schema_view.search_tables，BM25），挑选模型只看前 PREFILTER_LIMIT
-  个命中、工作流已用到的表、命中表的一跳关联表（next-round 03 A2）；
+  个命中、工作流已用到的表、命中表的一跳关联表；
 - 按需加入：点名或挑中探查范围外的表（对象索引里有、schema_cache 里没有），当场只读反射这一张、落盘、留痕
   （source_objects.add_to_scope：谁、哪一轮、哪一次查看、需求原文），每次查看最多 ON_DEMAND_PER_LOOK 张，超了照实说；
   look 记录里记 added_to_scope。读到的结构这一轮接着用（换成带新缓存的源），下一轮、运行时、SQL 检查、目录都看得到；

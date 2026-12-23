@@ -1,7 +1,7 @@
-"""期 4 证据下钻的契约（P4-SPEC 7.1，WP-0）：provenance_types 的常量、取值、原文、响应形状和中间结构。
+"""证据下钻的契约：provenance_types 的常量、取值、原文、响应形状和中间结构。
 
-并行的几个工作包看不到彼此的代码，只靠这份契约对齐。这里钉住的是「改了就会合错」的东西：字段名、顺序、缺省值、
-asdict 之后的 JSON 键（逐层对 P4-SPEC 2.8.1）、原文覆盖每个 code、原文守文案规范。另外两份 WP-0 交付物也在这里
+检查前后端共同依赖的契约，覆盖字段名、顺序、缺省值、
+asdict 之后的 JSON 键（逐层核对）、原文覆盖每个 code、原文守文案规范。前端类型和旧文档样本也在这里
 做最低限度的自检：前端夹具里每一份推断来源的答复都能按契约读回、满足不变式；金样的工件 id 等于内容哈希。
 """
 from __future__ import annotations
@@ -24,7 +24,7 @@ from app.data import recipe_types as T
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURE = ROOT / "frontend" / "src" / "run" / "__tests__" / "evidence-provenance.json"
-GOLDEN = Path(__file__).resolve().parent / "fixtures" / "evidence" / "pre_p4_golden.json"
+GOLDEN = Path(__file__).resolve().parent / "fixtures" / "evidence" / "legacy_evidence_golden.json"
 
 # ---------------------------------------------------------------------------
 # 常量与取值
@@ -69,7 +69,7 @@ def test_literals():
 
 
 def test_module_imports_only_stdlib():
-    """识别器只许导入守卫、names 和这个模块（P4-SPEC 7.2）：这里不能把配方模块、pydantic 拖进来。"""
+    """识别器只许导入守卫、names 和这个模块：这里不能把配方模块、pydantic 拖进来。"""
     tree = ast.parse(Path(P.__file__).read_text("utf-8"))
     mods = set()
     for node in ast.walk(tree):
@@ -101,7 +101,7 @@ def _shape(cls) -> list[tuple[str, object]]:
 
 
 SHAPES: dict[str, list[tuple[str, object]]] = {
-    # 响应（P4-SPEC 2.8.1）
+    # 响应
     "ReportRef": [("node_id", REQ), ("doc_artifact", REQ)],
     "CellRef": [("alias", REQ), ("row", REQ), ("column", REQ), ("artifact", None)],
     "Reason": [("code", REQ), ("detail", ""), ("text", REQ)],
@@ -131,10 +131,10 @@ SHAPES: dict[str, list[tuple[str, object]]] = {
     "ProvenanceOut": [("schema", P.SCHEMA), ("report", REQ), ("segment", REQ), ("cell", None), ("status", REQ),
                       ("reason", None), ("alert", None), ("sealed", REQ), ("version", None),
                       ("cell_source", None), ("checks", FACTORY), ("merge", FACTORY)],
-    # 合并查询结果里的格经过的每一次合并（P3：合并查询节点）
+    # 合并查询结果里的格经过的每一次合并（合并查询节点）
     "MergeHop": [("alias", REQ), ("node_id", None), ("input", None), ("query", None), ("row", None),
                  ("column", None)],
-    # 中间结构（P4-SPEC 7.2–7.4）
+    # 中间结构
     "DirectSelect": [("table", REQ), ("alias", REQ), ("columns", REQ)],
     "SelectRefusal": [("code", REQ), ("detail", REQ)],
     "ChainPart": [("seq", REQ), ("import_id", REQ), ("manifest_id", REQ), ("manifest", REQ), ("union_rows", REQ)],
@@ -182,7 +182,7 @@ def test_intermediate_types_take_positional_args_as_the_spec_writes_them():
 
 
 # ---------------------------------------------------------------------------
-# asdict 之后逐层对 P4-SPEC 2.8.1 的 JSON
+# asdict 之后逐层核对 JSON
 # ---------------------------------------------------------------------------
 
 KEYS = {
@@ -312,7 +312,7 @@ def test_cell_source_from_key():
     # 从 JSON 读回来：键是 from
     b = P.CellSource(**{**d, "from": [P.FromCell(**x) for x in d["from"]]})
     assert b == a
-    # replace 不丢 from（WP-C 回查后用 replace 补 rowid、pk、recheck 是常见写法）
+    # replace 不丢 from
     c = dataclasses.replace(a, rowid=5, pk={"日期": "2026-08-05"})
     assert c.from_ == [fc] and c.rowid == 5
     # replace 换 from：两种名字都认，Python 名字优先
@@ -333,7 +333,7 @@ def test_cell_source_from_key():
 
 
 def test_pydantic_sees_the_same_json_as_asdict():
-    """WP-C 若把 ProvenanceOut 写成返回注解或 response_model，pydantic 会按类型再序列化一遍：输出必须等于 asdict，
+    """接口若把 ProvenanceOut 写成返回注解或 response_model，pydantic 会按类型再序列化一遍：输出必须等于 asdict，
     不能悄悄少掉「from」（只改字段表、不改注解时就是这样）。从 JSON 校验回来的实例也要能照常读写 from_。"""
     ta = pydantic.TypeAdapter(P.ProvenanceOut)
     out = full_out()
@@ -386,7 +386,7 @@ def test_reason_text_covers_every_code():
     assert set(P.ALERT_TEXT) == set(get_args(P.AlertCode))
     for code, text in P.ALERT_TEXT.items():
         assert text == P.REASON_TEXT[code]
-    # 4.2 的原文（WP-0 写定，界面原样显示）：抽几条与规格逐字对照
+    # 4.2 的原文：抽几条与规格逐字对照
     assert P.REASON_TEXT["simple_upload"] == "这份表格按表头行直接导入，没有记录原表格子的溯源"
     assert P.REASON_TEXT["masked"] == "这一格涉及设置了遮罩的列，不推断来源"
     assert P.REASON_TEXT["null_value"] == "这一格是空值，不推断来源"
@@ -432,7 +432,7 @@ def test_refuse_and_alert():
 
 
 @pytest.mark.parametrize("code,detail", [
-    # 原型识别器自己的名字（p4-probe/probe_recognizer.py），WP-A 照抄就会走到这里；还有 2.4 没逐条写的写法
+    # 同时覆盖原型识别器的名称和其他等价写法
     ("unparsed", "indexed_by"), ("multi_table", "union"), ("expression", "aggregate"),
     ("alias", "expression_or_alias"), ("multi_table", "subquery_or_compound"), ("alias", "join"),
 ])
@@ -620,7 +620,7 @@ def _pk_cols(out: P.ProvenanceOut) -> str:
 
 
 def test_frontend_fixture_canonical_follows_the_a8_rule():
-    """CanonicalView 的口径（P4-SPEC 2.5、6.2 A8、A18）：这一行标签列（dim、合计项）的原文与数据库里的值不同时给出，
+    """CanonicalView 的口径：这一行标签列（dim、合计项）的原文与数据库里的值不同时给出，
     被引用的是值列也给；相同、或这一行没有标签列（宽表的行标签是指标名，column 为 null）时为 null。"""
     fx = _fixture()
     given = set()
@@ -662,7 +662,7 @@ def test_frontend_fixture_cases_point_at_real_segments():
 
 
 # ---------------------------------------------------------------------------
-# 前端类型（frontend/src/types.ts）与契约逐个字段对齐：合并后 types.ts 归 WP-D，改名会在这里暴露
+# 前端类型（frontend/src/types.ts）与契约逐个字段对齐：改名会在这里暴露
 # ---------------------------------------------------------------------------
 
 TYPES_TS = ROOT / "frontend" / "src" / "types.ts"
@@ -752,7 +752,7 @@ TS_NAME = {py: ts for ts, py in TS_INTERFACES.items()}
 
 def test_frontend_types_match_the_contract():
     """字段名、顺序之外，逐个字段比类型：取值联合（含行内的 'override' | 'waiver' 这种）、可空性、数组、嵌套接口。
-    合并后 types.ts 归 WP-D，这里是唯一能发现它和服务端契约漂开的地方。"""
+    这里是唯一能发现它和服务端契约漂开的地方。"""
     _ts_alignment(TYPES_TS.read_text("utf-8"))
 
 
@@ -783,7 +783,7 @@ def _ts_alignment(src: str) -> None:
 
 
 @pytest.mark.parametrize("old,new", [
-    # 评审实测过抓不到的两处，加上几种同类的改法：都必须让上面的对齐测试失败
+    # 曾经漏掉的两处，加上几种同类的改法：都必须让上面的对齐测试失败
     ("  kind: 'override' | 'waiver'\n", "  kind: 'overrides' | 'waivers'\n"),
     ("  rowid: number\n", "  rowid: string\n"),
     ("  raw_state: 'kept' | 'purged' | 'absent' | null\n", "  raw_state: 'kept' | 'purged' | null\n"),
@@ -797,7 +797,7 @@ def _ts_alignment(src: str) -> None:
 ])
 def test_frontend_type_alignment_catches_drift(old, new):
     src = TYPES_TS.read_text("utf-8")
-    start = src.index("// 期 4：推断的来源")
+    start = src.index("// 推断的来源")
     assert old in src[start:], old
     with pytest.raises(AssertionError):
         _ts_alignment(src[:start] + src[start:].replace(old, new, 1))
@@ -813,7 +813,7 @@ def test_golden_is_content_addressed():
 
     g = json.loads(GOLDEN.read_text("utf-8"))
     assert "2cdbf9a" in g["_comment"] and g["commit"] == "2cdbf9a"
-    assert g["script"].endswith("p4-golden/gen.py")
+    assert g["script"] == "gen.py"
     for aid, content in g["artifacts"].items():
         assert content_hash(canonical_json(content)) == aid
     assert set(g["reports"]) == {"recipe", "simple", "manual"}

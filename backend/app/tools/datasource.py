@@ -87,7 +87,7 @@ class _SchemaArgs(BaseModel):
         default=None,
         description='表名。可以一次给多张："user" 或 ["user","roles"]；留空则列出表（表多时只列前 50 张）',
     )
-    # 几千张表的库（next-round 03 A2）：不知道表名时按需求的关键词查，和助手 look 用同一个检索
+    # 几千张表的库：不知道表名时按需求的关键词查，和助手 look 用同一个检索
     keyword: str | None = Field(
         default=None,
         description="不知道表名时写要查的内容的关键词（如「退货 门店」），按表名、注释、数据目录检索相关的表",
@@ -206,13 +206,13 @@ def reported_total_tables(source: Any) -> list[str]:
 #: 原表写明的合计表在工具描述、db_schema 表清单里的标记。不含数字（H11）
 REPORTED_TOTAL_MARK = "（原表写明的合计，不要彼此相加，也不要与明细相加）"
 
-#: 按配方导入的源在工具描述「可用表」之后多加的两句（P2-SPEC 5.4，不含数字）
+#: 按配方导入的源在工具描述「可用表」之后多加的两句（不含数字）
 RECIPE_QUERY_HINT = " 中文表名和列名请加双引号。查单个值时，把主键列一起选出来，证据面板才能追到原表格子。"
 
 #: 冻结 schema_snapshot 时从 schema_cache 复制的顶层键。import_mode、import_manifests 只有按配方导入的源才有：
 #: 冻结进来以后，schema_snapshot 的内容哈希就承诺了导入清单（证据链按哈希从封存事件走到清单，中间不经过
-#: 可改的数据库列，H5）；手工源和期 1 的上传源没有这两个键，冻结内容和原来一字不差。
-#: snapshot_manifest（期 3，P3-SPEC 2.9）：按期累积物化的快照才有，是快照清单的内容哈希。冻结进来以后证据链是
+#: 可改的数据库列，H5）；手工源和简单导入的上传源没有这两个键，冻结内容和原来一字不差。
+#: snapshot_manifest：按期累积物化的快照才有，是快照清单的内容哈希。冻结进来以后证据链是
 #: 封存事件 → schema_snapshot → 快照清单 → 各期导入清单 → 原件或清除记录，每一跳都按内容哈希
 _FROZEN_SCHEMA_KEYS = ("schema", "synced_at", "truncated", "total", "import_mode", "import_manifests",
                        "snapshot_manifest")
@@ -318,7 +318,7 @@ class _LiveSource:
 
 
 async def _extras_of(source: Any) -> tuple[dict[str, dict[str, Any]], frozenset[str] | None]:
-    """建工具时读一次（和目录同一时机）：这个源的剖析事实（db_schema 的表详情附一节，next-round 遗留 e）、对象索引里探查
+    """建工具时读一次（和目录同一时机）：这个源的剖析事实（db_schema 的表详情附一节）、对象索引里探查
     范围外的对象（name_key；SQL 检查照实列「未按目录检查的表」，点名时按需加入）。没有对象索引的源（上传表格、升级前探查的）
     范围外是 None。读不到就当没有：少一节说明，不挡工具。"""
     from app.data import catalog_profile_jobs, source_objects
@@ -971,7 +971,7 @@ def _make_schema_tool(source: Any, *, fixed: bool = False,
     catalog：建工具时读到的数据目录，查单表时附在字段清单后面；facts：剖析事实，单表详情里附一节。单表的说法和助手查看、
     /schema 接口是同一份（data/schema_view.table_detail）：遮罩列只给列名和类型，它的注释和目录项都不给（look 文档 D6）。
 
-    几千张表的库（next-round 03 A2）：不传 table 时只列范围内前 SCHEMA_LIST_LIMIT 张、提示用 keyword 或 table；keyword 和
+    几千张表的库：不传 table 时只列范围内前 SCHEMA_LIST_LIMIT 张、提示用 keyword 或 table；keyword 和
     助手 look 用同一个检索（schema_view.search_tables）。点名探查范围外的表（outside 里有）当场只读反射、加进范围（每次运行
     最多 ON_DEMAND_PER_RUN 张，留痕记这次运行和节点）；表已不在、读不到结构、范围外没加进来的分开说。
     """

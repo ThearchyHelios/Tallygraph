@@ -6,7 +6,7 @@
 - 运行钉住的快照不被回收，钉住的快照没了就明确报错，绝不退回当前版本；
 - 原件按哈希只存一份、只读、没有下载口子，清除后记录还在。
 
-夹具一律现造（openpyxl），标签用假名。解析器（tabular.load_into）的新接口由 WP-B 实现：
+夹具一律现造（openpyxl），标签用假名。解析器（tabular.load_into）的接口：
 它还没合进来时，用这里的最小替身（只认简单的一行表头 + 数据）；合进来以后自动换成真的。
 """
 from __future__ import annotations
@@ -33,7 +33,7 @@ from app.db.base import SessionLocal
 from app.db.models import DataSource, Run, SourceSnapshot, TableBuild, TableImport
 
 # --------------------------------------------------------------------------
-# 解析器替身（WP-B 合并前）
+# 解析器替身
 # --------------------------------------------------------------------------
 
 REAL_PARSER = "raw_mode" in inspect.signature(tabular.load_into).parameters
@@ -471,7 +471,7 @@ def quarantined(store: Path, source_id: str) -> list[Path]:
 
 async def test_existing_target_with_wrong_hash_is_restored_and_quarantined(store):
     """同一个构建的目标文件已存在、哈希和登记的不一样（0 字节残骸、被改过）：这次的临时库哈希等于登记值，
-    就把已有文件挪进隔离区、用临时库恢复（期 3 遗留项 1；期 1 这里一律失败，同一个文件永远传不上去）。"""
+    就把已有文件挪进隔离区、用临时库恢复（旧版这里一律失败，同一个文件永远传不上去）。"""
     name = unique()
     raw = xlsx(V1)
     sid, first = await publish(name, raw=raw)
@@ -537,7 +537,7 @@ async def test_unregistered_file_at_target_is_quarantined_and_publish_succeeds(s
 async def test_reupload_probes_the_new_file_even_when_the_old_engine_is_cached(store):
     """旧版本的引擎还在缓存里时重传：冻结进新快照的必须是新库的结构，不是缓存引擎指着的旧库。
 
-    引擎缓存的键若只有源 id（WP-A 之前），探查拿到的就是旧库的引擎。探查改用一次性的键，
+    引擎缓存的键若只有源 id，探查拿到的就是旧库的引擎。探查改用一次性的键，
     发布时再核对探查到的表和解析回执是否一致。
     """
     name = unique()
@@ -754,7 +754,7 @@ async def test_reusing_a_build_with_an_empty_hash_fills_it_in(store):
 
 
 async def test_old_versions_are_reclaimed_when_nothing_references_them(store, monkeypatch):
-    # 期 3 起回收在当前快照、运行引用的之外另外保留每个源最近 SNAPSHOT_KEEP 个快照；调成 0（期 1 的规则）
+    # 回收在当前快照、运行引用的之外另外保留每个源最近 SNAPSHOT_KEEP 个快照；调成 0（旧版规则）
     # 才测得出「没人引用就回收」
     monkeypatch.setattr(table_versions, "SNAPSHOT_KEEP", 0)
     name = unique()

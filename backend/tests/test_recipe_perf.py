@@ -1,4 +1,4 @@
-"""9.5 的性能（WP-7）：合成 20 万行 × 10 列的列表（同 p2-probe/perf.py 的结构），量 4.9 的各项目标。
+"""配方性能：合成 20 万行 × 10 列的列表，验证执行时间与内存占用。
 
 默认跳过；`RECIPE_PERF=1` 时跑（仓库里没有现成的慢测试标记，按规格用环境变量开关）。量到的数字打印出来
 （加 -s 看得到），也经 record_property 进 junit 报告。判定照 9.5：超过目标 1.5 倍算不通过（断言失败），
@@ -11,7 +11,7 @@
 - 上传新一期（扫描 + 试运行）≤ 25 s；整列有公式（有缓存值）的同样大小 ≤ 40 s（整列公式的表暂存后试运行
   规格没给目标，只记录）；
 - 结构仿照客流表的夹具：暂存 ≤ 1 s，单次回答 ≤ 0.5 s，试运行 ≤ 1 s。
-20 万行的夹具与 p2-probe/perf.py 一样用 openpyxl 的 write_only 写出，它不写 `<dimension>`；Excel 存盘的文件都有
+20 万行的夹具用 openpyxl 的 write_only 写出，它不写 `<dimension>`；Excel 存盘的文件都有
 这个元素。openpyxl 只读模式打开工作簿时，缺 `<dimension>` 的工作表会被整张解析一遍（parse_dimensions 一直读到
 </sheetData>），所以每项都分「无 dimension（同 perf.py）」和「有 dimension（同 Excel 存盘）」两种各量一次，
 目标对两种一视同仁。
@@ -341,10 +341,10 @@ def teardown_module(_module) -> None:
 
 
 # --------------------------------------------------------------------------
-# 期 3（WP-8，P3-SPEC 11.5）：按期累积的物化、累积试运行、修复与框选的预览
+# 按期累积的物化、累积试运行、修复与框选的预览
 # --------------------------------------------------------------------------
 
-#: 12 期 × 20 万行 × 10 列的合成表（同 p3-probe/probe_perf.py 的结构：每期 30 天 × 6667 个项目，主键 (日期, 项目)）
+#: 12 期 × 20 万行 × 10 列的合成表（每期 30 天 × 6667 个项目，主键 (日期, 项目)）
 UNION_PERIODS = 12
 UNION_COLS = ["日期", "项目", "类别"] + [f"值{i}" for i in range(7)]
 
@@ -428,16 +428,16 @@ def test_perf_materialize_twelve_periods_of_two_hundred_thousand_rows(record_pro
         elapsed = time.perf_counter() - t0
     assert report.ok, [c for c in report.checks if c.status != "passed"]
     assert report.rows == {"明细": UNION_PERIODS * (ROWS // 30) * 30}
-    rows = [judge(record_property, "期 3：12 期 × 20 万行累积物化（含核对、哈希）", elapsed, 8.0),
-            judge(record_property, "期 3：其中组合表哈希", hashing["s"], 0.2),
-            judge(record_property, "期 3：物化的进程内存增量", peak.delta, None, "MB"),
-            judge(record_property, "期 3：并集库大小", out.stat().st_size / 1e6, None, "MB")]
+    rows = [judge(record_property, "12 期 × 20 万行累积物化（含核对、哈希）", elapsed, 8.0),
+            judge(record_property, "其中组合表哈希", hashing["s"], 0.2),
+            judge(record_property, "物化的进程内存增量", peak.delta, None, "MB"),
+            judge(record_property, "并集库大小", out.stat().st_size / 1e6, None, "MB")]
     assert_all(rows)
 
 
 async def _accumulate_first(client, seed: int) -> str:
     """参考夹具 8 月按期累积首次导入（回答问题、宽表改名、提交），返回数据源 id。"""
-    from tests.test_recipe_acceptance_p3 import answers_for, rename_wide
+    from tests.test_recipe_repair_acceptance import answers_for, rename_wide
 
     raw, fn = flow_workbook(dt.date(2026, 8, 1), 31, seed=seed)
     resp = await client.post("/api/datasources/imports/stage", files={"file": (fn, raw, XLSX)},
@@ -468,12 +468,12 @@ async def test_perf_flow_fixture_accumulate_trial_and_previews(client, record_pr
     assert resp.status_code == 201, resp.text
     st = resp.json()
     assert st["trial"]["status"] == "passed" and st["trial"]["accumulate"]["action"] == "append"
-    rows = [judge(record_property, "期 3：客流夹具 8+9 月上传新一期（扫描 + 试运行 + 物化）", up_s, None)]
+    rows = [judge(record_property, "客流夹具 8+9 月上传新一期（扫描 + 试运行 + 物化）", up_s, None)]
     resp, trial_s = await _timed(client.post(f"/api/datasources/imports/{st['id']}/trial", json={}))
     assert resp.status_code == 200, resp.text
     assert resp.json()["trial"]["accumulate"]["union"]["rows"] == {"日客流": 61, "时段客流": 1037,
                                                                    "时段客流_表内合计": 183}
-    rows.append(judge(record_property, "期 3：客流夹具 8+9 月试运行（含物化）", trial_s, 1.5))
+    rows.append(judge(record_property, "客流夹具 8+9 月试运行（含物化）", trial_s, 1.5))
     await client.delete(f"/api/datasources/imports/{st['id']}")
 
     raw, fn = DRIFT_CASES["D04"].build(33)
@@ -482,12 +482,12 @@ async def test_perf_flow_fixture_accumulate_trial_and_previews(client, record_pr
     resp, fix_s = await _timed(client.post(f"/api/datasources/imports/{st['id']}/edits/preview",
                                            json={"fix": {"id": fx["id"], "option": "remove"}}))
     assert resp.status_code == 200 and resp.json()["ok"], resp.text
-    rows.append(judge(record_property, "期 3：修复预览（D04 去掉标签）", fix_s, 1.0))
+    rows.append(judge(record_property, "修复预览（D04 去掉标签）", fix_s, 1.0))
     sel = {"sheet": "客流汇总", "ref": "B4:AG30", "as": "crosstab", "options": {}}
     resp, cross_s = await _timed(client.post(f"/api/datasources/imports/{st['id']}/edits/preview",
                                              json={"selection": sel}))
     assert resp.status_code == 200, resp.text
-    rows.append(judge(record_property, "期 3：框选预览（客流夹具框为交叉表整块）", cross_s, 1.0))
+    rows.append(judge(record_property, "框选预览（客流夹具框为交叉表整块）", cross_s, 1.0))
 
     raw, fn = lab.c01("literal")
     st = (await client.post("/api/datasources/imports/stage", files={"file": (fn, raw, XLSX)},
@@ -496,5 +496,5 @@ async def test_perf_flow_fixture_accumulate_trial_and_previews(client, record_pr
     resp, list_s = await _timed(client.post(f"/api/datasources/imports/{st['id']}/edits/preview",
                                             json={"selection": sel}))
     assert resp.status_code == 200 and resp.json()["ok"], resp.text
-    rows.append(judge(record_property, "期 3：框选预览（c01 框为列表）", list_s, 1.0))
+    rows.append(judge(record_property, "框选预览（c01 框为列表）", list_s, 1.0))
     assert_all(rows)

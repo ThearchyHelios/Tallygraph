@@ -639,7 +639,7 @@ async def run_agent(state: GraphState, ctx: NodeContext) -> dict[str, Any]:
             content, ok = str(e), False
             extra = {"error": str(e), "timed_out": True}
         except CallError as e:
-            # 分析调用写错了（列不存在、列被遮罩、分析次数用完……，细案 01 §8.1）：不记结论、不进台账，原话交回模型照着改
+            # 分析调用写错了（列不存在、列被遮罩、分析次数用完……）：不记结论、不进台账，原话交回模型照着改
             content, ok = call_error_text(e), False
             extra = {"error": content[:300], "call_error": e.code}
         except Exception as e:  # noqa: BLE001 - 工具失败要喂回模型，让它自己纠错

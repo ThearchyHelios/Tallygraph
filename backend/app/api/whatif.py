@@ -1407,7 +1407,7 @@ def _card_of(sealed: _Sealed, cards: list[tuple[str, str, dict[str, Any]]], node
              report: str | None) -> tuple[str, dict[str, Any], int]:
     """要推演的那份指标集：(工件 id, 内容, 那次执行的 node.started 序号)。
 
-    哪些 node.finished 算这张卡的执行，和 _sealed_cards 一样认：台账里的 metric_set 条目；一期以前没有台账的，画布上确实
+    哪些 node.finished 算这张卡的执行，和 _sealed_cards 一样认：台账里的 metric_set 条目；没有台账的旧版运行，画布上确实
     是口径卡的节点，产出本身就是指标集。同一张卡在循环里算过几次时，选报告引用的那一份（指定了 report 看那份报告，
     没指定看任意一份），都没引用就取最后一次。内容只认 _sealed_cards 取回、复验过哈希的：执行记录里有、内容却对不上
     哈希的说清是被改过，不说「没有这张卡」。

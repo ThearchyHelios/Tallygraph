@@ -1,4 +1,4 @@
-"""Exercise a real pre-M10.4 publication and read it after two application starts.
+"""Exercise a previously published metric and read it after two application starts.
 
 Run from backend with python -m pytest tests/test_domain_upgrade.py. The previous
 application is extracted from local git history. No database dump is required.
@@ -15,10 +15,10 @@ import pytest
 
 from tests.appdb import fresh_postgres_database, is_postgres
 
-BASELINE = "627b2919223b5c3eca3f422afd1d3b407026dc9d"
+BASELINE = "dc1a7d93bb844e8d7f88172855141bb97c20c736"
 
 
-def test_pre_m104_publication_diagnosis_and_pinned_watch_survive(tmp_path):
+def test_legacy_publication_diagnosis_and_pinned_watch_survive(tmp_path):
     current = Path(__file__).resolve().parents[2]
     fixture = Path(__file__).with_name("fixtures") / "domain_upgrade.py"
     previous = tmp_path / "previous"

@@ -67,9 +67,9 @@ interface MetricView {
   full: DualCheckMetric | null
 }
 
-/** 盲算一边的输入，约定之外服务端另带核查 agent 组装的理由文档（期 4；老工件没有） */
+/** 盲算一边的输入，约定之外服务端另带核查 agent 组装的理由文档（老工件没有） */
 type BlindInput = DualCheckBlindInput & { rationale_doc?: unknown }
-/** 完整对照，约定之外服务端另带几个指标落到同一项上时每种选择组合的预告（期 4；老工件没有） */
+/** 完整对照，约定之外服务端另带几个指标落到同一项上时每种选择组合的预告（老工件没有） */
 type Card = DualCheckCard & { catalog_joint?: unknown }
 
 /**

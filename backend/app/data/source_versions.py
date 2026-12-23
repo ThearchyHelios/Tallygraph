@@ -1,4 +1,4 @@
-"""按期累积与版本页的数据侧（期 3，WP-5；P3-SPEC 2.3、2.6、2.9、第 5、7 节）。
+"""按期累积与版本页的数据侧。
 
 两类调用方共用这里：
 - 试运行、提交（recipe_imports）：组装当前快照的各期（PartInfo）、当前版本实际的表结构、快照清单里的退役记录，
@@ -7,10 +7,10 @@
   新字段（revoke_plan、raw_shared_with……）。
 
 **各期的统计期只信导入清单。** 导入清单是内容寻址的工件（artifact_store.load 会复验内容哈希），库列
-table_imports.period_start / period_end 是可改的：两者对不上说明库列被改过，按 part_tampered 拒绝（2.3，
-评审一-m11），不拿被改过的统计期去判重叠、做物化。
+table_imports.period_start / period_end 是可改的。两者对不上时按 part_tampered 拒绝，
+避免使用被改过的统计期判断重叠或做物化。
 
-**写操作一律经 WP-4 的原语**（publish_snapshot、activate_snapshot），锁内比对 expected_current；这里只在锁外
+**写操作一律经 table_versions 的发布函数**（publish_snapshot、activate_snapshot），锁内比对 expected_current；这里只在锁外
 组装输入、映射错误码。锁外读到的东西在锁内可能已经变了：当前版本变了由 base_changed 兜住，回滚目标被回收、
 被作废由 activate_snapshot 的 snapshot_unavailable、contains_revoked 兜住，都不会悄悄切到别的版本。另外，锁外
 读到的当前版本必须就是确认框依据的那个（_check_base）：留下哪几期、回滚到哪里都按它算，只靠锁内比对挡不住
@@ -41,7 +41,7 @@ from app.db.models import (
 
 logger = logging.getLogger(__name__)
 
-#: 快照清单的格式版本（P3-SPEC 2.9）
+#: 快照清单的格式版本
 SNAPSHOT_MANIFEST_FORMAT = "agentlab-snapshot-manifest/1"
 #: GET snapshots 最多列几个（7.1）
 SNAPSHOTS_MAX = 50
@@ -121,7 +121,7 @@ def _signer_verified(artifact_id: str | None) -> bool:
 
 
 def _rows_of(report: dict[str, Any] | None) -> dict[str, int]:
-    """构建回执里各表的行数（执行器回执、期 1 的解析回执都是 tables: [{name, rows}]）。"""
+    """构建回执里各表的行数（执行器回执、简单导入的解析回执都是 tables: [{name, rows}]）。"""
     out: dict[str, int] = {}
     for t in (report or {}).get("tables") or []:
         if isinstance(t, dict) and t.get("name") is not None:
@@ -248,7 +248,7 @@ def tables_in_parts(tables: dict[str, list[ColumnOut]] | None,
                     parts: list[Part], *, also: Recipe | None = None) -> dict[str, list[ColumnOut]] | None:
     """当前版本的表结构里，只留下至少一期剩下的构建里有的表和列（顺序照旧）。移除、作废一期时用。
 
-    also：这份配方（试运行的目标配方）推出的表和列也留下。试运行路径用它（WP-8 修补）：parts 给结果各期（当前版本的
+    also：这份配方（试运行的目标配方）推出的表和列也留下。试运行路径用它：parts 给结果各期（当前版本的
     各期去掉本期要替换的那一期，recipe_imports._replaced_part），筛掉「结果各期都没有、目标配方也没有」的幽灵列，
     免得累积计划把它当成「这次才退役」、出一条任何一期都没有数据的必勾项（文案还写「早期各期保留原值」）。两种情况：
     移除唯一含「分区丙」的那一期之后，当前并集按目标配方仍留着一列全为空值的分区丙；替换唯一含分区丙的那一期，
@@ -375,7 +375,7 @@ def _since(periods: list[str], having: list[str]) -> str | None:
 
 def columns_doc(report: dict[str, Any], periods: list[str]) -> dict[str, dict[str, dict[str, Any]]]:
     """快照清单的 columns：部分期才有的列标 added（periods 列出哪几期有），退役的列标 retired（since、unit）。
-    整张表退役时把它的每一列都标 retired：classify_changes 要每一列都是 retired 才认作「早已退役」（WP-4 交接）。"""
+    整张表退役时把它的每一列都标 retired：classify_changes 要每一列都是 retired 才认作「早已退役」。"""
     tables = report.get("tables") if isinstance(report.get("tables"), dict) else {}
     out: dict[str, dict[str, dict[str, Any]]] = {}
 
@@ -474,7 +474,7 @@ async def _recipe_seqs(session: AsyncSession, ids: set[str]) -> dict[str, int]:
 
 
 def snapshot_recipe_id(snap: SourceSnapshot, imps: dict[str, TableImport]) -> str | None:
-    """快照的配方：期 3 之前的快照没记 recipe_id，取最后一期导入的（9.6）；简单导入为 None。"""
+    """快照的配方：旧版快照没记 recipe_id，取最后一期导入的（9.6）；简单导入为 None。"""
     if snap.recipe_id:
         return snap.recipe_id
     last = imps.get(str(snap.imports[-1])) if snap.imports else None
@@ -702,7 +702,7 @@ def _revoked_record(reason: str, signed_by: str | None, signer_verified: bool = 
 
 
 async def rollback_target(session: AsyncSession, source: DataSource, import_id: str) -> SourceSnapshot | None:
-    """替换模式下作废接受的回滚目标（第 5 节，评审一-M8）：同源快照里保留着、可以启用（7.1 的 activatable）、不含
+    """替换模式下作废接受的回滚目标：同源快照里保留着、可以启用（7.1 的 activatable）、不含
     这条导入、也不含任何已作废导入的，按 coalesce(activated_at, created_at) 倒序的第一个。"""
     snaps = list((await session.execute(select(SourceSnapshot).where(SourceSnapshot.source_id == source.id))).scalars())
     revoked = {i for (i,) in (await session.execute(
@@ -1018,7 +1018,7 @@ def _acceptance_rows(imp: TableImport) -> list[dict[str, Any]]:
 
 
 async def import_records(session: AsyncSession, source: DataSource, imps: list[TableImport]) -> list[dict[str, Any]]:
-    """GET /{source_id}/imports 的行（期 1 的字段照旧，期 3 补字段，7.6）。几样一次查齐，不逐条查。"""
+    """GET /{source_id}/imports 的行。几样一次查齐，不逐条查。"""
     current_ids: set[str] = set()
     cur: _Current | None = None
     if source.current_snapshot_id:
@@ -1067,7 +1067,7 @@ async def import_records(session: AsyncSession, source: DataSource, imps: list[T
             "signed_by": imp.signed_by, "overrides": len(imp.overrides or []), "waivers": len(imp.waivers or []),
             # 署名是不是认证过的身份：按这一期导入清单里记下的（05-已知遗留 (c)；旧清单写的是 False，照记下的说，不改写）
             "signed_by_verified": _signer_verified(imp.manifest_artifact),
-            # 期 3（7.6）
+            # 导入明细
             "acceptances": _acceptance_rows(imp), "revoked": imp.revoked, "manifest_artifact": imp.manifest_artifact,
             "recipe_seq": seqs.get(imp.recipe_id) if imp.recipe_id else None, "in_current": in_current,
             "rows": _rows_of(b.report if b is not None else None), "revoke_plan": plan,

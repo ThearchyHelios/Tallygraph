@@ -1,7 +1,7 @@
-"""Excel 期 5（下一轮 03 细案 E）：列表按期累积、穿插的小计、表格对象起草、CSV 走配方。
+"""Excel 列表：列表按期累积、穿插的小计、表格对象起草、CSV 走配方。
 
 不连接口的部分：执行器、核对、静态校验、累积资格、并集物化、起草。夹具全是合成的通用名字（门店一、分区甲、
-订单 A001……），数字是手写的小数，手算得出。接口的端到端在 test_recipe_p5_e2e.py。
+订单 A001……），数字是手写的小数，手算得出。接口的端到端在 test_recipe_list_periods_e2e.py。
 """
 from __future__ import annotations
 
@@ -251,7 +251,7 @@ def test_lists_become_eligible_for_accumulation_once_bound():
 
 
 def _built(raw: bytes, recipe: dict[str, Any], tag: str) -> tuple[str, Any]:
-    folder = Path(tempfile.mkdtemp(prefix="p5-built-"))
+    folder = Path(tempfile.mkdtemp(prefix="list-built-"))
     db = folder / f"{tag}.db"
     ex = _run(raw, recipe, str(db))
     assert ex.ok, [p.message for p in ex.problems]
@@ -286,7 +286,7 @@ def test_two_months_of_a_list_materialize_into_one_union(tmp_path, period):
 
 
 def test_the_same_order_in_two_periods_is_a_union_key_conflict(tmp_path):
-    """明细跨期重复（同一订单两期都出现）按日期列分期时主键冲突，U2 拒收（细案风险条：语义要在配方里显式声明）。"""
+    """明细跨期重复（同一订单两期都出现）按日期列分期时主键冲突，U2 拒收（语义要在配方里显式声明）。"""
     recipe = {**_orders({"synthesize": "统计期"}), "mode": "accumulate"}
     aug = _built(_book(ORDERS, top=[PERIOD_CELL], start=3), recipe, "aug2")
     sep = _built(_book(ORDERS, top=[("A1", "统计时间：2026年9月1日至2026年9月30日")], start=3), recipe, "sep2")

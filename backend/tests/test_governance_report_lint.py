@@ -445,7 +445,7 @@ async def test_an_already_governed_version_keeps_running_formally(client, engine
 
 
 # --------------------------------------------------------------------------
-# validate：报告撰写节点的 claims 只接受 off / require_citation / judge（四期放开 judge）
+# validate：报告撰写节点的 claims 只接受 off / require_citation / judge
 # --------------------------------------------------------------------------
 
 

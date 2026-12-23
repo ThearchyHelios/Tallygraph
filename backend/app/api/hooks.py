@@ -1,4 +1,4 @@
-"""入站钩子（BE-2）：POST /api/hooks/{hook_id}，只认签名、不走会话。设计文档 §2.4。
+"""入站钩子：POST /api/hooks/{hook_id}，只认签名、不走会话。
 
 签名、时间窗、幂等键、start / signal 的规则见 app/process/hooks.py。钩子的增删在 /api/apps/{id}/hooks（应用包）。
 开了登录时，身份中间件要放过这条路径（外部系统没有会话，也不带 X-AgentLab-Request）。

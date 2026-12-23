@@ -1,4 +1,4 @@
-"""结论句裁判：另一个模型按证据逐句判断报告里的话站不站得住（可点击证据第四期）。
+"""结论句裁判：另一个模型按证据逐句判断报告里的话站不站得住。
 
 数字、实体、引文是确定性的，系统自己取值、自己核对。可「增长主要来自华东」说得对不对，规则判断不了，
 只能交给模型——这是概率性的判断，所以这里每一步都说实话、留余地：
@@ -9,7 +9,7 @@
    哪一格和那次查询的 SQL；查询给 SQL 前 300 字和被引用的行（最多 20 行，数据源遮罩的列不给；宽表先给
    被引用的列，再补满 12 列）；表附上字段清单和类型（最多 60 个，遮罩的列不列，快照不完整要注明），
    字段附上类型和所属的表，两样都附上出现过的查询 SQL；知识库片段最多 600 字。快照一律经 loader 取
-   （按需裁判传只认封存工件的那个）。规则里写明数字已经由系统核对过。带期 4 文档标记的报告，上传表格的
+   （按需裁判传只认封存工件的那个）。规则里写明数字已经由系统核对过。带来源追溯标记的报告，上传表格的
    查询在 SQL 之后另有来历行（来源、口径、已接受、区域外文字，_provenance_lines）
 3. 调用（judge_doc）：一份报告合并成一次调用，超过每批的句数就分批；结构化输出失败退回 JSON 解析，
    再失败就记未裁判。thinking 关掉，输出额度 MAX_TOKENS（推理模型的思考也算在里面），服务方嫌大时退回
@@ -403,10 +403,10 @@ def _shown_columns(columns: list[str], cited: Iterable[str]) -> list[str]:
 def _query_excerpt(alias: str, entry: dict[str, Any], rows: set[int], cols: Iterable[str], whole: bool,
                    fetch: _Fetch, masked: dict[str, Any] | None, *, provenance_on: bool = False,
                    mask: Any = None) -> str | None:
-    """一条查询的摘录：头、SQL、（期 4）来历行、列、被引用的行。
+    """一条查询的摘录：头、SQL、来历行、列、被引用的行。
 
-    provenance_on：文档带期 4 标记时为真（prepare 算）。这时上传表格的查询快照（有 data_version）在 SQL 之后、「列：」
-    之前多几行来历（_provenance_lines）；其余情况一个字都不多，期 4 之前的文档、手工源的摘录和以前逐字相同。
+    provenance_on：文档带来源追溯标记时为真（prepare 算）。这时上传表格的查询快照（有 data_version）在 SQL 之后、「列：」
+    之前多几行来历（_provenance_lines）；其余情况一个字都不多，没有来源标记的文档、手工源的摘录和以前逐字相同。
     mask：给核查 agent 的摘录才给（engine/inquiry.py 的 ExcerptMask），分段遮：改了名字的遮罩列也不给（_derived）；SQL
     先遮再截（截在半截的值认不出）；列名、来历行按值换；格子逐格遮，数值格照原样。
     """
@@ -463,11 +463,11 @@ def _merge_line(snapshot: dict[str, Any]) -> str:
 
 
 def _provenance_lines(snapshot: dict[str, Any], fetch: _Fetch, hidden: set[str]) -> list[str]:
-    """上传表格的查询快照的来历行（P4-SPEC 3.2、3.3）：provenance.judge_lines 生成，这里只负责取冻结的表结构快照、
+    """上传表格的查询快照的来历行：provenance.judge_lines 生成，这里只负责取冻结的表结构快照、
     算 SQL 用到的表（direct_select.tables_in，和执行这条 SQL 的 SQLite 同一种读法，宁可多认），把现成的遮罩交过去。
 
     - 两个模块在函数体内导入：judge 被设置接口等地方导入，不能因此拉进整套配方模块；也只有带标记的文档、上传
-      表格的快照才走到这里，期 4 之前的文档一次都不碰它们（测试用桩钉住）；
+      表格的快照才走到这里，没有来源标记的文档一次都不碰它们（测试用桩钉住）；
     - 工件一律经同一个 fetch 取（按需裁判时是只认封存工件、带标记才扩展到哈希链上清单的那个 loader），取不到、
       哈希不符的都当没有：judge_lines 据此写「导入清单无法读取…」那一行，不中断摘录；
     - 确定：同样的工件永远得到同样的行（摘录进断点指纹）。生成过程中出了意外（工件形状不对）同样落到那一行，
@@ -795,7 +795,7 @@ def _excerpt(alias: str, entry: dict[str, Any], cands: list[Candidate], fetch: _
              masked: dict[str, Any] | None, catalog: dict[str, Any], *, provenance_on: bool = False,
              mask: Any = None) -> str | None:
     """一件证据的摘录。provenance_on 只交给查询摘录（_query_excerpt）：指标摘录里「输入取自查询 Qn」的那几行不加
-    来历（P4-SPEC 调整 1），表名、字段名的摘录照旧。mask 只给核查 agent 的摘录（见 prepare）。"""
+    来历，表名、字段名的摘录照旧。mask 只给核查 agent 的摘录（见 prepare）。"""
     kind = entry.get("kind")
     if kind == "metric":
         return _metric_excerpt(alias, entry, fetch, catalog, masked, mask)
@@ -923,8 +923,8 @@ def prepare(doc: dict[str, Any], catalog: dict[str, Any] | None = None, *, units
     遮，数值格照原样；列名、知识库片段、来历行按值换。报告里的指标值、原式、运行输入不遮（报告本来就摆在读者眼前）。
     以前先渲染好整段、再整段按值换，阈值、没设遮罩的数也成了「已遮罩」。结论句裁判自己的摘录不给它，和以前逐字相同。
 
-    摘录按文档标记分版本（P4-SPEC 1.4、3.3）：带 `provenance: DOC_PROVENANCE` 的文档，上传表格的查询摘录多几行
-    来历；没有标记的（期 4 之前组装的）和以前逐字相同，复用键、断点指纹都不变，已判过的句子照旧复用。
+    摘录按文档标记分版本：带 `provenance: DOC_PROVENANCE` 的文档，上传表格的查询摘录多几行
+    来历；没有标记的（缺少来源标记的）和以前逐字相同，复用键、断点指纹都不变，已判过的句子照旧复用。
     """
     catalog = catalog if catalog is not None else (doc.get("catalog") or {})
     cands = candidates(doc, units)
@@ -1175,7 +1175,7 @@ async def daily_spend() -> dict[str, Any]:
 
 
 #: 这一次裁判记在哪本每日账上、按哪个每日上限：缺省（None）是裁判自己那本和裁判设置的每日上限。评测打开结论裁判时
-#: 走的是按需裁判同一条路（app/eval/judging.py），花费却要记在评测那本账上（细案 01 做法 11、17：评测单独记账）——
+#: 走的是按需裁判同一条路（app/eval/judging.py），花费却要记在评测那本账上——
 #: 记在裁判这本上，评测一跑，当天别的报告就因为到了上限而降档。上下文变量，只管这一段调用
 _CHARGE_TO: ContextVar[tuple[spend.Ledger, float | None] | None] = ContextVar("judge_charge_to", default=None)
 

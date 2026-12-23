@@ -1,4 +1,4 @@
-"""数据源的后台探查任务（POST /api/datasources/{id}/introspect，docs/design/next-round/03-数据接入与目录维护.md A1）。
+"""数据源的后台探查任务（POST /api/datasources/{id}/introspect）。
 
 以前探查是一次同步请求、结果整份替换 schema_cache、不排队：MySQL 一张表一次往返，范围一大同步请求就超时；和起草、剖析同时
 进行时，目录和结构会对不上。现在：
@@ -20,7 +20,7 @@
 
 任务最后的状态：有表读不到是 partial，否则 succeeded；整体出错（数据源没了、连不上）是 failed。
 
-**结构变化**（第 3 波，next-round 03 B1）：探查顺带把前后差异记进 source_changes（data/source_changes.py），每条带影响面
+**结构变化**：探查顺带把前后差异记进 source_changes（data/source_changes.py），每条带影响面
 （data/catalog_impact.structure_impact）。刷新对象索引时记新出现的表、真删除的表（第一次建索引只建基线）；开始执行时记
 离开范围的、有数据目录的表，以及范围规则和上一次探查不同（scope_changed）；逐批读完时拿上一次的结构和这一次的比
 （data/schema_diff.diff_table），在范围里却读不到结构的记 table_reflect_failed（不算删除）。升级后第一次读到（结构版本 0）
@@ -360,7 +360,7 @@ async def prune(session: AsyncSession, source_id: str, *, keep: int = KEEP_JOBS)
 
 
 # ==========================================================================
-# 结构变化（next-round 03 B1）
+# 结构变化
 # ==========================================================================
 
 #: 一次刷新对象索引最多记几条「新出现的表」（几千个按月新建的分区表这类：照实记前面的，其余只进日志）

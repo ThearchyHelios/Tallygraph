@@ -1,4 +1,4 @@
-"""第八批（Batch 8）：跨源列式联邦引擎、AST 级 RLS 行级安全、脏表格/API 连接器与多维归因/留存/漏斗/预测/Goal-Seek 回归测试。
+"""跨源列式联邦引擎、AST 级 RLS 行级安全、脏表格/API 连接器与多维归因/留存/漏斗/预测/Goal-Seek 回归测试。
 
 覆盖：
 1. `data/rls.py` + `data/engine.py`：AST 级声明式行级权限（穿透 CTE / JOIN / 子查询、默认 `1 = 0` 拒绝泄露、管理员豁免与 `run_query` 实库拦截）；

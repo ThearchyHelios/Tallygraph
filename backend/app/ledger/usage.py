@@ -1,4 +1,4 @@
-"""口径调用审计（next-round 02 的后续）：谁在什么时候、用哪一版口径、带什么参数。
+"""口径调用审计：谁在什么时候、用哪一版口径、带什么参数。
 
 `caliber_match` 是封存后的等价证明，不是调用日志；一次 `use_caliber` 组合或一次按口径正式出具，在这里各记一条
 `AuditEvent`（action=caliber.use）。和账本其他部分一样不另建表：audit_events 已经按 subject 建了索引，按

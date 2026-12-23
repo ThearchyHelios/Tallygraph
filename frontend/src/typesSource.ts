@@ -1,5 +1,5 @@
 /**
- * 数据源的变化、取值观察、定时维护、后台任务条的接口约定（docs/design/next-round/03-数据接入与目录维护.md B2–B4、05 (g)）。
+ * 数据源的变化、取值观察、定时维护、后台任务条的接口约定。
  * 和后端 app/api/source_changes.py、app/data/source_changes.py（agentlab-change/1）、app/data/catalog_profile_observe.py 一一对应。
  *
  * 能不能做、依据什么、现在怎样都由服务端给（actions、basis_text、affects.catalog[*].now），界面只照写，不自己判。
@@ -10,7 +10,7 @@ import type { Schedule, ScheduleFire } from './types'
 
 export type SourceChangeSeverity = 'info' | 'warning' | 'action'
 export type SourceChangeStatus = 'open' | 'acknowledged' | 'resolved' | 'dismissed'
-/** 结构变化 / 取值变化（叫法分开，和已有的「目录有变化」也分开，总方案 X10） */
+/** 结构变化 / 取值变化（叫法分开，和已有的「目录有变化」也分开） */
 export type SourceChangeCategory = 'struct' | 'value'
 /** 清理目录项、加入码值、重新起草、重新剖析、知道了、误报（必须写理由） */
 export type SourceChangeAction = 'clean_catalog' | 'add_codes' | 'redraft' | 'reprofile' | 'acknowledge' | 'dismiss'

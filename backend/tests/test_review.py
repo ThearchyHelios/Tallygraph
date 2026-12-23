@@ -96,7 +96,7 @@ def test_node_and_run_failures_are_broken():
 
 
 def test_a_rejected_node_is_a_human_decision_not_a_fault():
-    """被驳回的那一步节点层照旧发 node.failed，数据里带 reason=rejected（总方案 X9、05 (a)）：复核不能把它说成「执行失败」，
+    """被驳回的那一步节点层照旧发 node.failed，数据里带 reason=rejected：复核不能把它说成「执行失败」，
     更不能当成「重跑一次大概率能好」——重跑只会把同一件事再问一遍人。没有 reason 的老运行照旧按失败算。"""
     signals = rv.scan([
         ev(EventType.NODE_STARTED, node_id="gate", label="把关"),
@@ -479,7 +479,7 @@ def test_a_rewrite_counts_by_the_final_judgement():
 
 
 # --------------------------------------------------------------------------
-# 分析能力一轮的信号：只写说明、不自动重来（00-总方案 §3.7）
+# 分析信号：只写说明、不自动重来
 # --------------------------------------------------------------------------
 
 #: check 下判断词重写一次后仍没挂对分析结论：报告照常产出，标在报告里

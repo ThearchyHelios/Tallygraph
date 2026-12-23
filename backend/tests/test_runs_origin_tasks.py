@@ -1,4 +1,4 @@
-"""运行接口的来源和待办（D-r）：RunOut 带 origin_kind、origin、app_id、app_version；列表按来源筛（none 是来源未记录的
+"""运行接口的来源和待办：RunOut 带 origin_kind、origin、app_id、app_version；列表按来源筛（none 是来源未记录的
 老运行）；/api/approvals 每项带对应的待办 id（回复改走 /api/tasks/{id}/respond），还没补上待办的为空。"""
 from __future__ import annotations
 

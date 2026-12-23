@@ -339,14 +339,14 @@ export interface CurrentSnapshot {
   file_name: string
   /** 原件：kept 保存在服务端；purged 已清除；absent 没有保存（迁移前上传的老版本） */
   raw_state: 'kept' | 'purged' | 'absent' | (string & {})
-  /** 期 3：导入模式。简单导入、期 3 之前的版本没有或为 null（按每期替换理解） */
+  /** 导入模式。简单导入、旧版本没有或为 null（按每期替换理解） */
   mode?: 'replace' | 'accumulate' | (string & {}) | null
-  /** 期 3：当前版本含几期（按期累积时可以多于 1） */
+  /** 当前版本含几期（按期累积时可以多于 1） */
   periods?: number
-  /** 期 3：各期统计期的最早起点、最晚终点；没有统计期为 null */
+  /** 各期统计期的最早起点、最晚终点；没有统计期为 null */
   period_start?: string | null
   period_end?: string | null
-  /** 期 3：最近一次成为当前版本的时刻（回滚之后卡片写「…启用」，不再写当初的导入时间） */
+  /** 最近一次成为当前版本的时刻（回滚之后卡片写「…启用」，不再写当初的导入时间） */
   activated_at?: string | null
 }
 
@@ -424,7 +424,7 @@ export interface UploadResult {
   snapshot_id?: string
   /** 同一份文件、同样的选项以前导入过，沿用了那次的库 */
   build_reused?: boolean
-  /** 期 3：服务端的同版本数据文件曾被改动，已用本次上传的文件恢复（P3-SPEC 第 8 节遗留项 1） */
+  /** 服务端的同版本数据文件曾被改动，已用本次上传的文件恢复 */
   build_restored?: boolean
   /** reason：hidden 隐藏工作表不导入；empty 没有内容。state：visible / hidden / veryHidden */
   skipped_sheets?: { sheet: string; state: string; reason: string }[]
@@ -434,7 +434,7 @@ export interface UploadResult {
 }
 
 // ---------------------------------------------------------------------------
-// 按配方导入（期 2：/api/datasources/imports/*、/{id}/reupload|redraft|recipe）
+// 按配方导入（/api/datasources/imports/*、/{id}/reupload|redraft|recipe）
 // 字段与后端 recipe_types.py 的 dataclass 同名；后端多出来的字段界面不认也不报错
 // ---------------------------------------------------------------------------
 
@@ -453,7 +453,7 @@ export interface RecipeProblem {
   path: string
   code: string
   message: string
-  /** 期 3：这条问题对应的修复提议 id（Staging.fixes 里的 FixProposal.id）；没有提议为 [] 或缺省 */
+  /** 这条问题对应的修复提议 id（Staging.fixes 里的 FixProposal.id）；没有提议为 [] 或缺省 */
   fix_ids?: string[]
 }
 
@@ -466,11 +466,11 @@ export interface ImportProblem {
   category: ImportProblemCategory
   message: string
   cells?: string[]
-  /** 修复按钮的种类（FixKind）；界面不靠它放按钮，只按 fix_ids 放（P3-SPEC 3.1） */
+  /** 修复按钮的种类（FixKind）；界面不靠它放按钮，只按 fix_ids 放 */
   fix?: string | null
-  /** 期 3：构造修复补丁的参数（只含原文和坐标），界面不直接用：补丁由服务端算 */
+  /** 构造修复补丁的参数（只含原文和坐标），界面不直接用：补丁由服务端算 */
   fix_args?: Record<string, any> | null
-  /** 期 3：这条问题对应的修复提议 id（Staging.fixes 里的 FixProposal.id）；没有提议为 [] 或缺省 */
+  /** 这条问题对应的修复提议 id（Staging.fixes 里的 FixProposal.id）；没有提议为 [] 或缺省 */
   fix_ids?: string[]
 }
 
@@ -495,12 +495,12 @@ export interface CheckResult {
 }
 
 /**
- * 确认项的来源（契约 ConfirmItem.source），确认清单按它分组（P3-SPEC 9.5）：recipe 配方；edit 修改（fix:*、select:*、
+ * 确认项的来源（契约 ConfirmItem.source），确认清单按它分组：recipe 配方；edit 修改（fix:*、select:*、
  * redraft_adopted）；accumulate 累积；outside / sheet / context 本期；diff 差异；switch 切换
  */
 export type ConfirmSource = 'recipe' | 'diff' | 'outside' | 'sheet' | 'context' | 'switch' | 'edit' | 'accumulate' | (string & {})
 
-/** 启用前要逐条勾选的一项（契约 ConfirmItem；id 的取值见 P2-SPEC 7.5、P3-SPEC 9.5） */
+/** 启用前要逐条勾选的一项（契约 ConfirmItem） */
 export interface ConfirmItem {
   id: string
   label: string
@@ -590,12 +590,12 @@ export interface GridPreview {
   hidden_cols?: number[]
 }
 
-/** 格子的去向（契约 Role），按区域给出。期 3 新增角色 ignored（按配方忽略） */
+/** 格子的去向（契约 Role），按区域给出。角色 ignored（按配方忽略） */
 export interface RegionMark {
   sheet: string
   role: string
   ref: string
-  /** 期 3：所在块的 id（区域外文字、统计期为 null）：网格按块描边、框选的重放比对按它过滤 */
+  /** 所在块的 id（区域外文字、统计期为 null）：网格按块描边、框选的重放比对按它过滤 */
   block?: string | null
 }
 
@@ -636,8 +636,8 @@ export interface OutsideText {
   kind: 'text' | 'text_digits' | (string & {})
   period_source?: boolean
   /**
-   * 期 4：所在行或列是否被隐藏（执行器写入）。true 在隐藏行列里；false 可见；null 或没有这个键：导入时没有记录
-   * （期 4 之前的清单）。裁判摘录只送 false 的项，界面照常显示全部区域外文字
+   * 所在行或列是否被隐藏（执行器写入）。true 在隐藏行列里；false 可见；null 或没有这个键：导入时没有记录
+   * （未记录推断来源的清单）。裁判摘录只送 false 的项，界面照常显示全部区域外文字
    */
   hidden?: boolean | null
 }
@@ -654,9 +654,9 @@ export interface TrialReceipt {
   formula_cells_accepted?: number
   full_calc_on_load?: boolean
   db_sha256?: string
-  /** 期 3：排除的行（H2）。期 3 之前的回执没有这个字段：缺省表示「未记录」，不等于「没有排除」。
-   * 服务端：试运行回执（TrialOut.receipt）只抄 recipe_imports._RECEIPT_VIEW 白名单里的键，WP-5 要把
-   * rows_excluded 加进去；导入清单的 receipt 也要有。期 3 的试运行一律带这个键（没有排除时是 []） */
+  /** 排除的行（H2）。旧版回执没有这个字段：缺省表示「未记录」，不等于「没有排除」。
+   * 服务端：试运行回执（TrialOut.receipt）只抄 recipe_imports._RECEIPT_VIEW 白名单里的键，其中包含
+   * rows_excluded。导入清单的 receipt 和试运行结果都带这个键（没有排除时是 []） */
   rows_excluded?: ExcludedRows[]
   [key: string]: any
 }
@@ -679,13 +679,13 @@ export interface TrialOut {
   diff?: DiffItem[] | null
   same_as_import?: { id: string; seq: number } | null
   base_snapshot_id?: string | null
-  /** 期 3：累积计划。新配方是按期累积、或现行是按期累积时给出 */
+  /** 累积计划。新配方是按期累积、或现行是按期累积时给出 */
   accumulate?: AccumulatePlan | null
-  /** 期 3：工作配方与现行配方不同时的新旧对照 */
+  /** 工作配方与现行配方不同时的新旧对照 */
   recipe_compare?: RecipeComparison | null
-  /** 期 3：并集的结构核对 U1–U3（物化了才有） */
+  /** 并集的结构核对 U1–U3（物化了才有） */
   union_checks?: CheckResult[] | null
-  /** 期 3：同一份构建以前被接受过的理由，只读显示，不预填 */
+  /** 同一份构建以前被接受过的理由，只读显示，不预填 */
   prior_acceptances?: PriorAcceptance[]
 }
 
@@ -740,13 +740,13 @@ export interface Staging {
   base_snapshot_id?: string | null
   /** 提交后生成的导入记录 id；未提交为 null */
   committed_import_id?: string | null
-  /** 期 3：修复提议（按当前问题现算）。问题对象上的 fix_ids 指向这里的 id */
+  /** 修复提议（按当前问题现算）。问题对象上的 fix_ids 指向这里的 id */
   fixes?: FixProposal[]
-  /** 期 3：当前工作配方的哈希（撤销是否可用、预览是否过期都按它判断） */
+  /** 当前工作配方的哈希（撤销是否可用、预览是否过期都按它判断） */
   recipe_sha256?: string | null
-  /** 期 3：已应用的修改（修复、框选），按 seq 升序 */
+  /** 已应用的修改（修复、框选），按 seq 升序 */
   edits?: StagingEdit[]
-  /** 期 3：改配方后不再成立、被移除的回答 */
+  /** 改配方后不再成立、被移除的回答 */
   answers_dropped?: AnswerDropped[]
   created_at?: string
   updated_at?: string
@@ -775,11 +775,11 @@ export interface CommitOut {
   build_reused: boolean
   /** 与某次导入完全相同，未新建版本 */
   unchanged: boolean
-  /** 期 3：服务端的同版本数据文件曾被改动，已用本次上传的文件恢复 */
+  /** 服务端的同版本数据文件曾被改动，已用本次上传的文件恢复 */
   build_restored?: boolean
-  /** 期 3：启用后当前版本含几期 */
+  /** 启用后当前版本含几期 */
   parts?: number
-  /** 期 3：与此前某个版本内容相同，直接启用了那个版本 */
+  /** 与此前某个版本内容相同，直接启用了那个版本 */
   snapshot_reused?: boolean
 }
 
@@ -796,7 +796,7 @@ export interface CurrentRecipe {
 }
 
 // ---------------------------------------------------------------------------
-// 期 3：修复按钮、框选、按期累积、配方对照、版本页（P3-SPEC 第 9 节）。字段与后端 recipe_types.py 的 dataclass
+// 修复按钮、框选、按期累积、配方对照、版本页。字段与后端 recipe_types.py 的 dataclass
 // 和接口的 JSON 同名（Selection 的 as 除外：后端 dataclass 叫 as_，JSON 里是 as）
 // ---------------------------------------------------------------------------
 
@@ -887,7 +887,7 @@ export interface ReplayCompare {
   window_rows?: number | null
 }
 
-/** POST edits/preview 的返回（P3-SPEC 9.4 EditPreview） */
+/** POST edits/preview 的返回 */
 export interface EditPreview {
   ok: boolean
   kind: 'fix' | 'selection' | (string & {})
@@ -908,7 +908,7 @@ export interface EditPreview {
   dry_run: { problems: ImportProblem[]; partial: boolean; marks: RegionMark[] } | null
   replay: ReplayCompare | null
   /** 对现行配方的破坏性变化：表名 → 人话列表；空对象表示没有。
-   * 注意：这不是后端 EditResult.breaking（那是服务端内部的布尔）。WP-5 组装预览时必须总是用
+   * 注意：这不是后端 EditResult.breaking（那是服务端内部的布尔）。组装预览时必须总是用
    * table_changes 算出的字典覆盖它；收到布尔说明服务端漏了覆盖，Object.entries(false) 是 []，
    * 破坏性变化会从预览里消失 */
   breaking: Record<string, string[]>
@@ -942,7 +942,7 @@ export interface StagingEdit {
   superseded: boolean
   /** 只有最后一条、未被覆盖的为 true */
   undoable: boolean
-  /** kind=fix：人选的是哪条提议、哪一项、写的理由（与 edits/apply 请求里的 fix 同形）。WP-5 评审修复之前记下的修改没有 */
+  /** kind=fix：人选的是哪条提议、哪一项、写的理由（与 edits/apply 请求里的 fix 同形）。旧版记录可能缺少此项 */
   fix?: { id: string; option: string; reason: string | null }
   /** kind=selection：这次框选（Selection.to_json，键是 as，options 总是对象）。同上，旧记录没有 */
   selection?: SelectionRequest & { options: SelectionOptions }
@@ -1028,7 +1028,7 @@ export interface TableColumnRef {
   periods?: string[]
 }
 
-/** 各期维度取值的差异（P3-SPEC 2.5） */
+/** 各期维度取值的差异 */
 export interface LabelSetDiff {
   table: string
   column: string
@@ -1036,7 +1036,7 @@ export interface LabelSetDiff {
   periods: { start: string; end: string; missing: string[]; extra: string[] }[]
 }
 
-/** 累积计划（TrialOut.accumulate，P3-SPEC 9.4 AccumulatePlan） */
+/** 累积计划（TrialOut.accumulate） */
 export interface AccumulatePlan {
   mode: 'replace' | 'accumulate' | (string & {})
   action: AccumulateAction
@@ -1070,7 +1070,7 @@ export interface CompareColumnBrief {
 
 export type CompareStatus = 'added' | 'removed' | 'changed' | 'same' | (string & {})
 
-/** 新旧配方对照（P3-SPEC 9.4 RecipeComparison，WP-3 compare_recipes 产出） */
+/** 新旧配方对照（由 compare_recipes 生成） */
 export interface RecipeComparison {
   tables: {
     name: string
@@ -1118,7 +1118,7 @@ export interface RedraftRulesOut {
   compare: RecipeComparison | null
 }
 
-// ---- 版本页（P3-SPEC 第 7 节）
+// ---- 版本页
 
 /** 一期的统计期引用：简单导入或没有统计期的期，start、end 为 null，带 file_name */
 export interface PeriodRef {
@@ -1266,7 +1266,7 @@ export interface RevokePlan {
   reason: string | null
 }
 
-/** GET /{source_id}/imports 的一行（期 1 接口，期 3 补字段，7.6） */
+/** GET /{source_id}/imports 的一行 */
 export interface ImportRecord {
   id: string
   seq: number
@@ -1291,7 +1291,6 @@ export interface ImportRecord {
   /** 接受的条数 */
   overrides: number
   waivers: number
-  /** 期 3 */
   acceptances?: ImportAcceptance[]
   revoked?: { at: string; reason: string; signed_by: string | null; signed_by_verified: boolean } | null
   manifest_artifact?: string | null
@@ -1599,8 +1598,7 @@ export interface Conversation {
   id: string
   title: string
   /**
-   * 前端建的只有 chat、canvas；服务端另建两种：app 是应用编辑器的助手对话，blueprint 是蓝图对话（docs/design/normal-user-apps.md
-   * §2.2，权限跟着蓝图走，经 GET /api/blueprints/{id}/conversation 读）
+   * 前端建的只有 chat、canvas；服务端另建两种：app 是应用编辑器的助手对话，blueprint 是蓝图对话（权限跟着蓝图走，经 GET /api/blueprints/{id}/conversation 读）
    */
   kind: 'chat' | 'canvas' | 'app' | 'blueprint'
   workflow_id?: string | null
@@ -1647,7 +1645,7 @@ export interface ConversationTurn {
    * （conversations.BUILD_STALE），前端判断同一件事时用同一只钟。老后端没有
    */
   updated_at?: string
-  /** 这一轮在服务端的任务（问数据整轮在服务端跑，backend/app/chat/job.job_view）。这一波之前的老轮次没有，为 null */
+  /** 这一轮在服务端的任务（问数据整轮在服务端跑，backend/app/chat/job.job_view）。旧版轮次没有，为 null */
   job?: ChatTurnJob | null
 }
 
@@ -1759,7 +1757,7 @@ export interface ReviewResult {
    * 是 null。老服务端没有这个字段，问数据页照原来的规则自己判
    */
   retry_instruction?: string | null
-  /** 简单问数命中硬异常信号时的跨源本体排查升级提示（P1） */
+  /** 简单问数命中硬异常信号时的跨源本体排查升级提示 */
   anomaly_escalation?: AnomalyEscalation | null
   /** 复核这一次的用量（服务端 providers/usage.py 的汇总，没调模型时全 0）：这一轮的花费 = 助手 + 运行 + 复核 */
   usage?: {
@@ -1889,7 +1887,7 @@ export interface EvidenceUnit {
   /** 列表项的缩进层级 */
   depth?: number
   /**
-   * 结论句裁判的判定（四期）：只有送了裁判的候选句有。正式运行（以及交给人工审批的探索运行）里节点当场判的
+   * 结论句裁判的判定：只有送了裁判的候选句有。正式运行（以及交给人工审批的探索运行）里节点当场判的
    * 进封存（post_seal false）；其余探索运行里候选句先标 unjudged + reason on_demand，点开再判
    */
   verdict?: EvidenceVerdict
@@ -2021,7 +2019,7 @@ export interface EvidenceBlock {
 
 export interface EvidenceViolation {
   /**
-   * uncited_number / unresolved_ref / render_mismatch / eid_mismatch / …；分析能力一轮的说法违规：analysis_claim_uncited
+   * uncited_number / unresolved_ref / render_mismatch / eid_mismatch / …；分析结果的说法违规：analysis_claim_uncited
    * （判断词未挂分析结论）、analysis_claim_mismatch（判断与分析结论不符）、causal_unsupported（因果说法没有依据）
    */
   code: string
@@ -2054,12 +2052,12 @@ export interface EvidenceStats {
   see?: number
   uncited_claims?: number
   violations?: number
-  /** 三期：有出处的实体、引文片段数；可疑实体、核对不了的名字数。老文档没有这几个键，缺省当 0 */
+  /** 有出处的实体、引文片段数；可疑实体、核对不了的名字数。老文档没有这几个键，缺省当 0 */
   entities?: number
   quotes?: number
   unknown_entities?: number
   unverified_entities?: number
-  /** 四期：claims 为 judge 时追加，候选句按判定的句数（unsupported 是拆档之前的取值，旧文档里才有） */
+  /** claims 为 judge 时追加，候选句按判定的句数（unsupported 是拆档之前的取值，旧文档里才有） */
   supported?: number
   partial?: number
   contradicted?: number
@@ -2081,9 +2079,9 @@ export interface EvidenceDocData {
   blocks: EvidenceBlock[]
   stats?: EvidenceStats
   violations?: EvidenceViolation[]
-  /** 四期：写作时结论句策略是 judge 才有 */
+  /** 写作时结论句策略是 judge 才有 */
   judge?: EvidenceJudgeSummary
-  /** 分析能力一轮：报告节点核分析说法时记下的处置（check / strict）和说法表版本；老文档没有 */
+  /** 分析结果：报告节点核分析说法时记下的处置（check / strict）和说法表版本；老文档没有 */
   analysis_claims?: { mode?: string; lexicon?: number }
   /** 系统写的「分析范围」：这次有分析结论、报告节点没关掉时才有 */
   analysis_scope?: AnalysisScope
@@ -2132,7 +2130,7 @@ export interface EvidenceGraph {
               /** 写这份报告时的结论句策略（report.checked 里记的；老后端、升级前的运行没有） */
               claims?: string | null
               /**
-               * 四期：封存之后按需追加的判定（evidence.judged 叠在一起），{unit: 判定}。后端没给时前端只认
+               * 封存之后按需追加的判定（evidence.judged 叠在一起），{unit: 判定}。后端没给时前端只认
                * 点开时片段接口、按需裁判接口答的那几句
                */
               post_seal_verdicts?: Record<string, EvidenceVerdict> | null
@@ -2141,7 +2139,7 @@ export interface EvidenceGraph {
               /** 最近一次按需裁判用的模型：和写作模型相同没有、在不在价格表里 */
               judge_meta?: EvidenceJudgeMeta | null
               /**
-               * 期 4：被反方审过的句子 → 判断（_challenge_verdicts，和片段接口的 unit.challenge 同一个读法，每句的判断
+               * 被反方审过的句子 → 判断（_challenge_verdicts，和片段接口的 unit.challenge 同一个读法，每句的判断
                * 一字不差）。正文据此给被审过的句子挂句末标记、点开整句面板。一句都没审、文档读不出来、老服务端都没有这个键
                */
               challenge_verdicts?: EvidenceChallengeVerdicts }[]
@@ -2169,7 +2167,7 @@ export interface EvidenceInput {
   node_id?: string
   /**
    * 一期：input / transform / agent / code / tool / llm …（产出节点的类型）；
-   * 二期能追到查询快照那一格的两种：agent_field（agent 开了 cite_fields 的字段）、tool_cell（cell() 取数）
+   * 能追到查询快照那一格的两种：agent_field（agent 开了 cite_fields 的字段）、tool_cell（cell() 取数）
    */
   via?: string
   field?: string
@@ -2205,12 +2203,12 @@ export interface EvidenceInput {
   /** agent 的数组字段：引用的行段到了截断查询结果的末行，后面还有没取回的行（query 步骤上是快照本身截断了） */
   truncated?: boolean | null
   /**
-   * 期 4：取自数据源设置了遮罩的列（_withheld）：服务端已把值换成「已遮罩」、拿掉 model_value / snapshot_value，这里写明
+   * 取自数据源设置了遮罩的列（_withheld）：服务端已把值换成「已遮罩」、拿掉 model_value / snapshot_value，这里写明
    * 是哪几列。没遮的没有这个键
    */
   masked?: string[]
   /**
-   * 期 4：遮没遮核对不了（查询快照、取值链上的产出读不出来）：值同样换成「已遮罩」，这是原因（人话，服务端写好的一句）。
+   * 遮没遮核对不了（查询快照、取值链上的产出读不出来）：值同样换成「已遮罩」，这是原因（人话，服务端写好的一句）。
    * 不进 masked：面板底下「这些列设置了遮罩」不把它们算进去
    */
   mask_unverified?: string
@@ -2220,7 +2218,7 @@ export interface EvidenceInput {
    */
   upstream?: EvidenceUpstreamRef | null
   /**
-   * 子工作流（docs/design/orchestration-round/00-总方案.md §2）：读子工作流出口的字段、接上子图里那一格的出处时，经过的子工作流
+   * 子工作流：读子工作流出口的字段、接上子图里那一格的出处时，经过的子工作流
    * 节点和出口字段（subgraph、field）；node_id 落在子工作流里（「子工作流节点 id/…」）时证据接口另给图上的名字
    * （node_label、subgraph_label：「子工作流 › 节点」），画布、记录页认不出这个 id 时照它写。via 为 subgraph_input：停在
    * 子工作流的入口（子图的运行输入不是父图的原始数据）
@@ -2239,7 +2237,7 @@ export interface EvidenceUpstreamRef {
 }
 
 // ---------------------------------------------------------------------------
-// 期 4：证据接口里的核查状态（api/evidence.py）。是核查，不是证据：没核查过的指标、句子不带这些键。形状照服务端的
+// 证据接口里的核查状态（api/evidence.py）。是核查，不是证据：没核查过的指标、句子不带这些键。形状照服务端的
 // 真实输出逐字核对过，前端认的时候仍按「认不出就不画」写（run/EvidencePanel.tsx 的 dualCheckOf / challengeOf）
 // ---------------------------------------------------------------------------
 
@@ -2398,7 +2396,7 @@ export interface EvidenceUntraced {
 }
 
 // ---------------------------------------------------------------------------
-// 分析能力一轮（docs/design/analysis-round）：分析结论在证据里的样子。形状照服务端 api/evidence.py 的 _analysis_chain、
+// 分析结果：分析结论在证据里的样子。形状照服务端 api/evidence.py 的 _analysis_chain、
 // _comparability_view，报告文档的 analysis_scope（analysis.contract.ScopeBlock），出具声明的 analysis_claims / comparability /
 // untraced（engine/nodes/io.py）。判定语、判定标准、原因、附带说明、代入式、闭合核对的数都是服务端写好的字，界面照原样显示
 // ---------------------------------------------------------------------------
@@ -2704,7 +2702,7 @@ export interface EvidenceStep extends Omit<EvidenceInput, 'status'> {
   no_data?: boolean | EvidenceNoData[]
   /** metric：没有数据的原因（人话，「所依据的查询区间里这张表没有数据：…」） */
   no_data_reason?: string
-  /** metric（期 4）：这个指标的双盲复算状态。没有双盲复算复核过这份指标集时没有这个键 */
+  /** metric：这个指标的双盲复算状态。没有双盲复算复核过这份指标集时没有这个键 */
   dual_check?: EvidenceDualCheck
   /**
    * metric：输入里追不到原始数据（查询快照里的格、运行输入）的，空数组是都追到了；卡上没有输入、老服务端没有这个键。
@@ -2749,7 +2747,7 @@ export interface EvidenceStep extends Omit<EvidenceInput, 'status'> {
   /** 数据源改名或删掉了、按查询当时记下的遮罩处理时的那句说明。行照样有 */
   mask_note?: string
   /**
-   * 期 4：可以请求推断来源（GET …/segments/{sid}/provenance）。只有带文档标记的报告、单元格片段的查询步骤、
+   * 可以请求推断来源（GET …/segments/{sid}/provenance）。只有带文档标记的报告、单元格片段的查询步骤、
    * 查询快照来自上传的表格时才有，且恒为 true；其余一个键都不加。前端只在 seg.cite?.kind === 'cell' 且它为 true 时请求
    */
   provenance?: boolean
@@ -2761,7 +2759,7 @@ export interface EvidenceStep extends Omit<EvidenceInput, 'status'> {
   input_of?: string
   /** metric：跨两份同形查询算的环比、同比，口径卡执行时自动做的可比性检查。没做过检查的指标没有这个键 */
   comparability?: EvidenceComparability
-  // ---- entity：表或字段（三期）----
+  // ---- entity：表或字段----
   /** entity：table / column */
   kind?: string
   table?: string
@@ -2794,7 +2792,7 @@ export interface EvidenceStep extends Omit<EvidenceInput, 'status'> {
   comment?: string
   nullable?: boolean
   primary_key?: boolean
-  // ---- quote：逐字引文（三期）----
+  // ---- quote：逐字引文----
   /** quote：引文所在那条命中的原文（也可能放在 content 里） */
   text?: string
   /** quote：引文所在那条命中的全文；快照不在封存范围里、取不回来时是 null */
@@ -2869,7 +2867,7 @@ export interface EvidenceSegmentDetail {
           verdict?: EvidenceVerdict
           /** 这一句能不能请模型判断、不能的话为什么 */
           on_demand?: EvidenceOnDemand
-          /** 期 4：反方审稿对这一句的判断。没审到这一句的没有这个键 */
+          /** 反方审稿对这一句的判断。没审到这一句的没有这个键 */
           challenge?: EvidenceUnitChallenge }
   block?: { id?: string; type?: string }
   chain?: EvidenceStep[]
@@ -2892,8 +2890,8 @@ export interface EvidenceSegmentDetail {
 }
 
 // -------------------------------------------------------------------------
-// 期 4：推断的来源（GET /runs/{id}/evidence/segments/{sid}/provenance?report=…）
-// 契约照 backend/app/data/provenance_types.py（asdict 之后的 JSON，P4-SPEC 2.8.1）。这是期 4 新加的接口，
+// 推断的来源（GET /runs/{id}/evidence/segments/{sid}/provenance?report=…）
+// 契约照 backend/app/data/provenance_types.py（asdict 之后的 JSON）。
 // 答复里每个键都在（值可以是 null），所以这里不写成可选；老服务端没有这个接口时回 404 且没有 code，三节都不画。
 // -------------------------------------------------------------------------
 
@@ -2992,7 +2990,7 @@ export interface ProvenancePart {
   raw_sha256: string | null
   /** 区域（「客流汇总!B4:AG30」，多张表用「、」连）；取不到为 null */
   region: string | null
-  /** 排除的行数之和；期 3 之前的回执没有记录时为 null */
+  /** 排除的行数之和；旧版回执没有记录时为 null */
   excluded_rows: number | null
   recipe_sha256: string | null
   /** 配方第几版（当前状态）；取不到为 null */
@@ -4182,7 +4180,7 @@ export interface WhatIfResult {
 
 /**
  * 运行列表里的定时来源：发起它的定时任务，手动发起的是 null，老服务端不给。写在这里而不是上面 Run 的定义里：
- * 同名接口会合并，定时任务的类型集中在文件末尾这一段，不和别的工作包改同一处
+ * 同名接口会合并，定时任务的类型集中在文件末尾这一段
  */
 export interface Run {
   schedule_id?: string | null
@@ -4334,7 +4332,7 @@ export interface ScheduleCreate {
 }
 
 /**
- * POST /api/schedules 建非工作流目标（评测题集、数据源维护，总方案 X4）的请求体：写 target_kind、target_id，不写工作流、
+ * POST /api/schedules 建非工作流目标（评测题集、数据源维护）的请求体：写 target_kind、target_id，不写工作流、
  * 输入模板和 Webhook（服务端回 422，field 是那一项）；运行类别不用。改的时候照样用 SchedulePatch（只带 name、cron、timezone、
  * enabled、misfire_grace_s 这几项）
  */
@@ -4388,7 +4386,7 @@ export interface ScheduleRunResult {
 }
 
 // ---------------------------------------------------------------------------
-// 数据事件触发（docs/design/orchestration-round/00-总方案.md §4；服务端 scheduler/triggers.py、outbox.py）：一个
+// 数据事件触发（服务端 scheduler/triggers.py、outbox.py）：一个
 // trigger_kind=event 的定时任务，目标只能是工作流。同名接口会合并，这里只往上面几个类型上补字段
 // ---------------------------------------------------------------------------
 
@@ -4685,7 +4683,7 @@ export interface RunComparison {
   summary: RunCompareSummary
   template: RunCompareTemplate
   metrics: RunCompareMetric[]
-  /** 分析卡按项对齐（分析能力一轮）；老服务端没有 */
+  /** 分析卡按项对齐；老服务端没有 */
   analyses?: RunCompareAnalysis[]
   queries: RunCompareQuery[]
   notes: string[]
@@ -4695,7 +4693,7 @@ export interface RunComparison {
 export type RunWithSchedule = Run & { schedule_id?: string | null }
 
 // ---------------------------------------------------------------------------
-// 双盲复算：审批 payload、完整对照工件、节点配置，以及设置里「核查」一组（期 3 前后端共用的约定）
+// 双盲复算：审批 payload、完整对照工件、节点配置，以及设置里「核查」一组（前后端共用）
 // ---------------------------------------------------------------------------
 
 /** 审核人对一个指标的裁决：a 采用原流程的结果，b 采用盲算的结果，neither 两边都不对 */
@@ -4869,10 +4867,10 @@ export interface ApprovalChallenge {
   /** challenge_artifact 工件 id。服务端保存审稿记录失败时为 null：判断照样有，理由和查询看不了 */
   artifact: string | null
   on_refuted?: 'degrade' | 'flag' | (string & {})
-  /** 期 4（nodes/challenge.challenge_summary）：没能反查的句数，都记为无法判断。升级前的产出、老服务端没有 */
+  /** （nodes/challenge.challenge_summary）：没能反查的句数，都记为无法判断。升级前的产出、老服务端没有 */
   unreviewed?: number
   /**
-   * 期 4：被推翻的会不会让出具降档（按降档处置、又接在带出具契约的成果节点上游才为真）。升级前的产出、老服务端没有，
+   * 被推翻的会不会让出具降档（按降档处置、又接在带出具契约的成果节点上游才为真）。升级前的产出、老服务端没有，
    * 审批卡按「没写只标注就降档」的旧规则说
    */
   degrades?: boolean
@@ -5026,7 +5024,7 @@ export interface InquirySnapshot {
 }
 
 // ---------------------------------------------------------------------------
-// 应用平台（docs/design/app-platform-and-look.md）：运行来源、版本的发布 / 退役与使用情况、从运行提取的来源。
+// 应用平台：运行来源、版本的发布 / 退役与使用情况、从运行提取的来源。
 // 接口约定的主体在 typesApp.ts（冻结）；这里只往已有的类型上补字段，同名接口会合并
 // ---------------------------------------------------------------------------
 
@@ -5071,7 +5069,7 @@ export interface DataSourceName {
 }
 
 // ---------------------------------------------------------------------------
-// 驳回 ≠ 失败（docs/design/next-round/05-已知遗留.md (a)，总方案 X9）
+// 驳回 ≠ 失败
 
 /** 运行为什么结束在 cancelled（服务端 Run.end_reason）：rejected 人工驳回，stopped 手动停止。其余终态、老运行为空 */
 export type RunEndReason = 'rejected' | 'stopped'
@@ -5081,7 +5079,7 @@ export interface Run {
 }
 
 // ---------------------------------------------------------------------------
-// 大库：对象索引、探查范围、后台探查（docs/design/next-round/03-数据接入与目录维护.md A1、A2，第 2 波 W2-a）
+// 大库：对象索引、探查范围、后台探查
 
 /** 探查范围的摘要（服务端 schema_cache.scope）：范围内几张、读到结构的、读不到的、范围外的、上限、各原因几张 */
 export interface SchemaScope {

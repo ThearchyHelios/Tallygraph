@@ -143,7 +143,7 @@ async def graph_external_write(session: AsyncSession, graph_json: Any) -> str | 
     """一张图里有没有调用工具节点会写外部系统（graph_side_effect 里的那一条）：有的交回一句原因，没有返回 None。
 
     口径召回（ledger/recall）只用这一条：召回图是从口径卡往上派生的取数和口径卡，图里别处的人工节点、按流程使用的问题
-    碰不到它（细案做法 7 不重算的只有缺入口字段、数据部分不能复用、会写外部系统三种）；替人整张图重跑的补算、按口径出具
+    碰不到它；替人整张图重跑的补算、按口径出具
     仍然走 graph_side_effect 全套。"""
     from app.engine.schema import GraphSpec
 

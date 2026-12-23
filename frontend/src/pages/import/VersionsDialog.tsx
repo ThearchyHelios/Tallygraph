@@ -17,22 +17,22 @@ import { RAW_STATE_LABEL, SIGNER_TEXT, VERSIONS_TEXT as VT } from '../../lib/ter
 import { ManifestBody, signerText } from './ManifestBody'
 
 // ===========================================================================
-// 版本页（数据源卡片上的「版本」，P3-SPEC 7.8）：当前版本的各期、历史版本、全部导入记录三个页签，
+// 版本页（数据源卡片上的「版本」）：当前版本的各期、历史版本、全部导入记录三个页签，
 // 每一期的操作（查看清单、移除、作废接受、清除原件）就近放在那一期上。
 //
 // 整页不出现「快照」「并集」「构建」：用户关心的是「数据源现在用的是哪个版本、包含哪几期」，内部怎么存
-// 不该成为理解的门槛（评审三-m1）。写操作一律先确认、后果逐条列出；之后重新取列表，409 时显示服务端原话
+// 不该成为理解的门槛。写操作一律先确认、后果逐条列出；之后重新取列表，409 时显示服务端原话
 // 并刷新——确认框是按刷新前的列表给的，别人在这期间改过当前版本，旧的确认就不作数了。
 // ===========================================================================
 
 /**
- * 当前版本、被运行引用的版本之外，系统再保留最近几个版本（P3-SPEC 1.4 的 P3-3 定为 3，用户可推翻）。快照列表接口
+ * 当前版本、被运行引用的版本之外，系统再保留最近几个版本（默认保留 3 个）。快照列表接口
  * 不返回这个数，先在这里写死：改后端 table_versions.py 的 SNAPSHOT_KEEP 时必须同步改这里，否则保留规则那句话
  * 会说错。后端测试 test_versions_page_keep_count_matches_backend 核对两边一致
  */
 const KEEP_RECENT = 3
 
-/** 一期的统计期：没有统计期的期（简单导入、期 3 之前的导入）用文件名指代，什么都没有写「统计期未记录」 */
+/** 一期的统计期：没有统计期的期（简单导入、旧版导入）用文件名指代，什么都没有写「统计期未记录」 */
 function periodText(start: string | null | undefined, end: string | null | undefined, file?: string | null): string {
   if (start && end) return VT.period(start, end)
   return file ? VT.periodFile(file) : VT.periodUnknown
@@ -62,7 +62,7 @@ function gapsOf(refs: PeriodRef[]): { start: string; end: string }[] {
   return out
 }
 
-/** 简单导入的版本没有配方，导入模式写「简单导入」；期 3 之前的版本没有 mode，按每期替换理解 */
+/** 简单导入的版本没有配方，导入模式写「简单导入」；旧版本没有 mode，按每期替换理解 */
 const modeText = (s: { recipe: SnapshotOut['recipe']; mode: SnapshotOut['mode'] }) =>
   (!s.recipe ? VT.simpleImport : VT.modeLabel[s.mode ?? 'replace'] ?? VT.modeLabel.replace)
 

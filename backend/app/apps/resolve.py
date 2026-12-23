@@ -1,7 +1,7 @@
 """页面解析与视图模型 agentlab.view/1（§3.4–§3.6）。
 
-界面层不放逻辑（P7）：页面上的每个值都在这里按绑定从运行产物里取出来、渲染好，带着证据指针交给前端；前端只按组件名找
-渲染器。不可见的组件不下发，遮罩值不出服务端（P4）；取不到的照实放进 problems，不吞掉（P1）。
+界面层不放逻辑：页面上的每个值都在这里按绑定从运行产物里取出来、渲染好，带着证据指针交给前端；前端只按组件名找
+渲染器。不可见的组件不下发，遮罩值不出服务端；取不到的照实放进 problems，不吞掉。
 
 视图的数据有三种来源（A3）：
 - latest_sealed：钉住版本、同一 graph_hash 最近一次成功且已封存的正式运行（scheduler/auto_compare.sealed_now 判断这一次
@@ -13,7 +13,7 @@
 
 印章（截至 / 口径 / 出具档位 / 来源）由这里算；定时任务改跑了新版本而应用还钉在旧版本这类错位照实写进 notes。
 
-分享链接（docs/design/next-round/04-对外集成与触达.md C2，api/shares.py）是解析时的另一条旁路（resolve_page 的 share）：
+分享链接是解析时的另一条旁路（resolve_page 的 share）：
 拿到链接、不用登录的人看到的就是使用者看到的那份遮罩视图，但只有定时出数的那部分——
 - 只解析 latest_sealed 视图（fixed 模式取建分享时存下的那几次运行 id，SharedView.runs）；按需、实例、个人应用的探索视图换成
   写明原因的空态（SHARE_SEALED_ONLY），从不发起运行（按需视图不自动发起，因为它根本不按按需解析）；
@@ -59,7 +59,7 @@ BACKFILL_ORIGIN = "app_backfill"
 SEALED_ORIGINS = ("launcher", "schedule", "app_entry", "app_view", "hook", "api")
 #: 不算的，各有原因：
 #: - app_backfill：按新口径补算的是现在才算的历史期，不是「最近一次」；趋势另经 trend_runs 按它对应的输入期排进去；
-#: - ledger_issue：问数据的答案按已治理口径正式出具（docs/design/next-round/02-口径账本.md §5），参数是从某人的提问里
+#: - ledger_issue：问数据的答案按已治理口径正式出具，参数是从某人的提问里
 #:   绑出来的。取到它，看板、趋势、分享链接就悄悄换成了那个人问的那组数；
 #: - 其余是探索运行（问数据、画布试跑、试运行、个人应用的刷新，评测、口径对账、口径召回、口径试跑），本来就不是正式运行。
 NOT_SEALED_ORIGINS = (BACKFILL_ORIGIN, "ledger_issue", "chat", "canvas", "trial", "personal_app", "eval", "reconcile",
@@ -541,7 +541,7 @@ def _key_trace(principal: Any) -> dict[str, Any]:
 
 
 # --------------------------------------------------------------------------
-# 视图数据 agentlab.viewdata/1（docs/design/next-round/04-对外集成与触达.md A5）
+# 视图数据 agentlab.viewdata/1
 #
 # 给外部系统（门户、BI）拉封存的数：按应用当前发布版解析这个视图取的是哪一次封存运行，交出印章、清单哈希和这次运行封存的
 # 所有口径卡指标——原值 value、渲染好的 text、遮罩状态、证据指针。不让集成方解析页面视图模型：组件 id 和布局一改集成就坏，
@@ -676,7 +676,7 @@ def clear_cache() -> None:
 
 async def _mask_fingerprint(session: AsyncSession) -> str:
     """遮罩设置的指纹：各数据源的遮罩列、各能力的遮罩字段。进页面缓存的键：管理员给数据源新加了遮罩列、改了能力的
-    遮罩之后，来源运行没换，缓存里的视图也不能再交出去（P4）。按库里现在的样子算，不靠各改动处记得清缓存——数据源、
+    遮罩之后，来源运行没换，缓存里的视图也不能再交出去。按库里现在的样子算，不靠各改动处记得清缓存——数据源、
     能力登记的改动入口不止一处。"""
     from app.data.engine import masked_columns
     from app.db.models import Capability, DataSource
@@ -1714,7 +1714,7 @@ async def legacy_rejected(session: AsyncSession, run: Run) -> bool:
 
 def instance_state(run: Run, trail: _Trail) -> dict[str, str]:
     """实例给人看的状态 {code, text}：code 是界面画状态标记用的状态（运行的那几种，加 held），text 说这件事办到哪了、
-    结论是什么，不只是运行状态（P1）。
+    结论是什么，不只是运行状态。
 
     - 走完了：图里有几个成果节点（分支的几种结局，如「已通过」「已退回」）、恰好走到了其中一个的，写走到的那一个；只有
       一个成果节点的、几个成果节点并行都走到了的（「周报」「明细」一起出）写「已完成」——那不是哪一种结局。走到的是
@@ -1751,7 +1751,7 @@ def instance_state(run: Run, trail: _Trail) -> dict[str, str]:
             negative = any(_decision(trail, gate)[1] in _REJECTIONS or gate in trail.rejected_out for gate in gates)
             return {"code": "cancelled" if negative else "succeeded", "text": title(reached[0])}
         if trail.rejected_out:
-            # 走了「驳回」出口（总方案 §3）：运行照驳回那条路结束，照实说被驳回、转到了哪一步；是人的决定，不画成成功
+            # 走了「驳回」出口：运行照驳回那条路结束，照实说被驳回、转到了哪一步；是人的决定，不画成成功
             node_id, data = list(trail.rejected_out.items())[-1]
             return {"code": "cancelled", "text": f"「{title(node_id)}」{rejected_exit_text(data)}"}
         return {"code": "succeeded", "text": STATUS_TEXT["succeeded"]}
@@ -1873,7 +1873,7 @@ async def _timeline(session: AsyncSession, ctx: _Page) -> dict[str, Any]:
         RunEvent.run_id == run.id, RunEvent.type.in_(tuple(_STEP_STATE))).order_by(RunEvent.seq))).all()
     trail = (await _trails(session, [run]))[run.id]
     steps: dict[str, dict[str, Any]] = {}
-    #: 被驳回的那一步：node.failed 上带着 reason=rejected 和结论（engine/compiler，总方案 X9）。工具调用审批、代码执行审批
+    #: 被驳回的那一步：node.failed 上带着 reason=rejected 和结论（engine/compiler）。工具调用审批、代码执行审批
     #: 这类驳回没开待办，以前只能落成「失败」；老运行的 node.failed 没有 reason，照旧按待办认
     rejected: dict[str, dict[str, Any]] = {}
     #: 走了「驳回」出口的那一步：node.finished 带 outcome=rejected（engine/compiler._rejected_exit），节点照常结束
@@ -1988,7 +1988,7 @@ def _action_row(record: Any, *, user: bool) -> dict[str, Any]:
         out["note"] = f"{first}，经{who}核实为未生效，已放弃发送"
     elif record.state == "failed":
         out["error"] = record.error or "没有生效"
-    # 回执是外部系统的原文：user 角色不给（P4），给哈希和状态就够核对
+    # 回执是外部系统的原文：user 角色不给，给哈希和状态就够核对
     if not user:
         out["receipt"] = record.receipt
     return out

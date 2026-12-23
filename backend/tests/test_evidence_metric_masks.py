@@ -1,4 +1,4 @@
-"""证据面板指标步骤的遮罩（期 4 I2a）：取自遮罩列的输入，输入标签和代入式里都不显示它的值。
+"""证据面板指标步骤的遮罩：取自遮罩列的输入，输入标签和代入式里都不显示它的值。
 
 以前只有查询步骤的结果窗口把遮罩列换成「已遮罩」，指标步骤的输入（「值 ← 路径」）和代入式照样写着原值——同一个
 号码，表格里遮着，上面的标签里亮着。现在：
@@ -362,7 +362,7 @@ async def test_a_positional_cell_that_cannot_be_traced_is_withheld(parsed, why):
 
 
 async def test_a_reshaped_result_without_a_snapshot_or_a_source_is_shown_as_is():
-    """数据整形改过形状的结果（既没带快照的 id，也没带数据源名）认不出出处：照常显示。已知的缺口，写在交付说明里。"""
+    """数据整形改过形状的结果（既没带快照的 id，也没带数据源名）认不出出处：照常显示。此时无法追溯来源。"""
     from app.core.artifact_store import put_json
 
     out = await put_json(PARSED, kind="node_output")

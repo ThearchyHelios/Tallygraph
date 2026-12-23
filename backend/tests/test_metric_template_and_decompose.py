@@ -647,7 +647,7 @@ TEEP > 100% 必属源数据错误。
         assert r_active.status_code == 200
         assert r_active.json()["latest"]["id"] == job_id
 
-        # 核心断言：阶段 2 提取出的 EXT_VAL_01（计划开班时长，大写对齐！）与 EXT_VAL_34 存储说明已在内存里链式传给阶段 3！
+        # 指标建模提示中必须包含提取到的 EXT_VAL_01（计划开班时长）和 EXT_VAL_34 存储说明。
         metric_stage_prompt = next(u for s, u in captured_prompts if "语义指标建模专家" in s)
         assert "EXT_VAL_01 (REAL) — 计划开班时长，单位：秒，度量：flow" in metric_stage_prompt
         assert "底表直接存百分数" in metric_stage_prompt

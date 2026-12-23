@@ -11,7 +11,7 @@ import { RecipeCompare } from './RecipeCompare'
 import { CellChips, ChoiceGroup } from './SuggestionCards'
 
 // ===========================================================================
-// 修复面板（P3-SPEC 3.1、10.2）：向导右栏里的内联面板，不用 Modal——Modal 的根节点是全屏遮罩，会挡住网格，
+// 修复面板：向导右栏里的内联面板，不用 Modal——Modal 的根节点是全屏遮罩，会挡住网格，
 // 人就看不到要求标出的格子。流程：选项（封闭、无默认）→ 预览（服务端算补丁、干跑）→ 应用（带预览给的配方哈希）。
 // 补丁 ops 是 /sheets/0/blocks/0/… 这类键名，不上界面
 // ===========================================================================
@@ -20,7 +20,7 @@ import { CellChips, ChoiceGroup } from './SuggestionCards'
 let previewSeq = 0
 
 /**
- * 提议或框选对应的内容已不在当前工作配方里（P3-SPEC 10.2 错误表）：刷新暂存区、关掉面板。
+ * 提议或框选对应的内容已不在当前工作配方里：刷新暂存区、关掉面板。
  * 两条路都会遇到：409 fix_stale、422 edit_not_applicable，以及预览里 ok=false 的原因（fix_ops 换算不上时
  * 返回 edit_not_applicable，按 4.4 第 2 步 200 返回）。后者要是只把原因摆在面板里，人对着一个禁用的
  * 「应用」却不知道该重新打开问题，所以同样按错误表处理
@@ -131,7 +131,7 @@ function MessageList({ items, onFocus, attr }: {
 }
 
 /**
- * 预览没通过（ok=false）的原因：逐条显示，坐标可点（P3-SPEC 4.3）。修复和框选共用：「应用」禁用时，
+ * 预览没通过（ok=false）的原因：逐条显示，坐标可点。修复和框选共用：「应用」禁用时，
  * 人必须看得到为什么，不能只剩一块空的预览区
  */
 function BlockedReasons({ problems, prefix, onFocus }: {

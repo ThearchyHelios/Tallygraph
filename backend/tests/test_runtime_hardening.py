@@ -1,4 +1,4 @@
-"""第一批 P0 止血修复、安全加固与多模型适配回归测试。"""
+"""运行时隔离、安全加固与多模型适配回归测试。"""
 from __future__ import annotations
 
 import asyncio

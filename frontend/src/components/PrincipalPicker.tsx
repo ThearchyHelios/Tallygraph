@@ -38,7 +38,7 @@ export interface PrincipalPickerProps {
    */
   source?: CandidateSource
   /**
-   * 能不能选服务账号（docs/design/next-round/04-对外集成与触达.md A1）：应用授权能（外部系统按授权读应用）；岗位绑定、改派
+   * 能不能选服务账号：应用授权能（外部系统按授权读应用）；岗位绑定、改派
    * 不能（服务账号只持有访问密钥，回复不了待办）——缺省不能，名录里的服务账号不列、填了说清是服务账号
    */
   allowService?: boolean

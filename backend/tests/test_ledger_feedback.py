@@ -1,9 +1,9 @@
-"""对账结果的「说明有用 / 看不懂」（next-round 02 做法 10 的 E2；app/ledger/feedback.py）。
+"""对账结果的「说明有用 / 看不懂」。
 
 真的跑：虚构店铺库里的问数据答案（算上了退款）和受管口径「周销售」（只算已支付）对一次账，再在结果上给反馈：
 - 反馈记成对账运行上的封存后事件 ledger.feedback（批注不是证据，不进封存范围）；同一个人改主意只算最后一次；
 - 账本接口 reconciled 每一项带上反馈（看的这个人给过的、各几个），界面照着画选中的那一个；
-- 统计 E2 数到它（不再写「第 4 波接上」）；
+- 统计 E2 数到它；
 - 不认的反馈、不是这个答案的对账、还没跑完的对账照实拒绝。
 数据都是编的。
 """
@@ -58,7 +58,8 @@ async def reconciled(client, monkeypatch) -> tuple[str, str]:
 async def test_feedback_is_a_post_seal_note_counted_by_e2(client, monkeypatch):
     answer, rec = await reconciled(client, monkeypatch)
     before = (await client.get("/api/ledger/stats")).json()["e2"]["feedback"]
-    assert before["available"] is True and "第 4 波" not in str(before)
+    assert before["available"] is True
+    assert set(before) == {"available", "useful", "unclear", "runs", "useful_rate"}
 
     res = await client.post(f"/api/ledger/answers/{answer}/reconcile/{rec}/feedback", json={"verdict": "useful"})
     assert res.status_code == 200, res.text

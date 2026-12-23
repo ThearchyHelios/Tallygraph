@@ -1,7 +1,7 @@
-"""期 3 的确认项（recipe_confirm，P3-SPEC 6.2、9.5）：只列有变化的配方类项、修改记录、采用重新起草、按期累积。
+"""确认项（recipe_confirm）：只列有变化的配方类项、修改记录、采用重新起草、按期累积。
 
 回执和配方都是手写的（假名、假数），构造器在 test_recipe_diff、test_recipe_confirm 里；累积计划按契约
-AccumulatePlan 的 JSON 形状手写（WP-4 的 plan_accumulate 在这一波还没合并，这里不依赖它）。
+AccumulatePlan 的 JSON 形状手写。
 """
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from app.data.recipe_types import AccumulatePlan, ConfirmItem, DiffItem
 from tests.test_recipe_confirm import LIST, flow, list_ex
 from tests.test_recipe_diff import BASE, D00_CONFIRMS, FLOW, SHEET, extraction_of, sep
 
-#: 配方类确认项的前缀（6.2 的签名表 + 期 3 新增的两种）
+#: 配方类确认项的前缀（6.2 的签名表 + 两种）
 RECIPE_PREFIXES = ("placeholder:", "blank_null:", "text_number:", "formula_cached:", "merged_fill:",
                    "checks_relaxed:", "cross_check_off:", "ignored_columns:", "blank_skip:", "derived:", "total_row:",
                    "year_from:", "relation:", "dismissed:", "unit:", "hidden:", "mode", "ignore_rows:",
@@ -191,7 +191,7 @@ def test_list_signature_rows(what, mutate, want):
 
 
 # --------------------------------------------------------------------------
-# 6.2 的补充：按本期数据才出的配方类项，数据变了也照列（评审意见 H3）
+# 6.2 的补充：按本期数据才出的配方类项，数据变了也照列
 # --------------------------------------------------------------------------
 
 
@@ -255,7 +255,7 @@ def test_ignore_rows_hits_change_listed():
     assert recipe_ids(redraft(new, old=old, ex=ex, prev=prev)) == {"blank_null:交叉表", "ignore_rows:交叉表"}
     same = _flow_prev(rows_excluded=[{**hit, "rows": [[30, 38]]}])          # 行号挪了、行数和锚点没变
     assert recipe_ids(redraft(new, old=old, ex=ex, prev=same)) == {"blank_null:交叉表"}
-    # 上一期回执没有 rows_excluded（期 3 之前的导入）：不知道上次命中几行，照列
+    # 上一期回执没有 rows_excluded（升级前的导入）：不知道上次命中几行，照列
     assert "ignore_rows:交叉表" in recipe_ids(redraft(new, old=old, ex=ex, prev=BASE[0]))
 
 
@@ -278,7 +278,7 @@ def test_ignore_outside_and_hidden_content_change_listed():
 
 
 def test_data_signature_does_not_apply_when_recipe_unchanged():
-    """配方没变时不列配方类项（期 2 起如此），数据的变化由差异卡兜住。"""
+    """配方没变时不列配方类项（沿用原规则），数据的变化由差异卡兜住。"""
     ex = extraction_of(sep()[0])
     prev = _flow_prev(axes=[{"block": "交叉表", "form": "date"}])
     assert recipe_ids(redraft(FLOW, ex=ex, prev=prev, kind="reupload")) == set()
@@ -466,7 +466,7 @@ def test_accumulate_restart_lists_changes_and_count():
 
 
 def test_retire_only_for_retired_new_and_dedupes_breaking():
-    """去掉分区乙：期 2 的 breaking:日客流（删除或改名了列）在有 retire:* 时不再重复；早已退役的不出确认项。"""
+    """去掉分区乙：旧版 breaking:日客流（删除或改名了列）在有 retire:* 时不再重复；早已退役的不出确认项。"""
     new = flow(mode="accumulate")
     s = seg(new, 0)
     s["labels"]["expect"] = ["全日客流（人次）", "分区甲（人次）"]
@@ -479,7 +479,7 @@ def test_retire_only_for_retired_new_and_dedupes_breaking():
     assert item.label == "表「日客流」的列「分区乙」自本期起不再导入：早期各期保留原值，本期起为空值"
     assert item.source == "accumulate" and "两列并存" in item.detail
     assert "breaking:日客流" not in got
-    # 没有计划（每期替换）：照期 2 出 breaking
+    # 没有计划（每期替换）：照旧版出 breaking
     assert "breaking:日客流" in by_id(redraft(new, old=flow(mode="accumulate"), kind="reupload"))
     # 只在早已退役里：不出 retire，也不出 breaking
     got = acc_items(plan(retired_existing=[{"table": "日客流", "column": "分区乙"}]), new)
@@ -513,7 +513,7 @@ def test_mode_switch_texts():
 def test_mode_switch_with_replace_period():
     """替换改累积走「修改配方」（redraft）或同一统计期再传：plan_accumulate 给 action=replace_period、parts 只有本期、
     dropped 为空、replaces 是当前那一期。mode_switch 要写那一期由本次重新导入后作为第一期，不能落到「没有统计期」，
-    与同一清单里的 period_replace 自相矛盾（评审意见）。"""
+    与同一清单里的 period_replace 自相矛盾。"""
     cur = {"import_id": "i1", "seq": 1, "start": "2026-08-01", "end": "2026-08-31", "file_name": "八月.xlsx",
            "new": False, "rows": {}, "blockers": []}
     new_part = {"import_id": None, "seq": None, "start": "2026-08-01", "end": "2026-08-31", "file_name": "八月.xlsx",
@@ -556,7 +556,7 @@ def outside_change(old: str, new: str, cell: str = "客流汇总!B33") -> DiffIt
     ("注：12% 为估算", "注：15% 为估算", True),
     ("编制人：测试员甲", "编制人：测试员乙", False),
     ("注：东门闸机故障", "注：西门闸机故障", False),
-    # 单字单位出现即算（规格 2.5），不只认紧跟数字或在括号里的写法（评审意见）
+    # 单字单位出现即算（规格 2.5），不只认紧跟数字或在括号里的写法
     ("货运量按吨统计", "货运量按件统计", True),
     ("金额：元", "金额：万", True),
     ("每户", "每人", True),
@@ -614,7 +614,7 @@ def test_ignore_rule_items_with_counts():
     assert got["ignore_outside:客流汇总"].label == (
         "工作表「客流汇总」按同一行的文字忽略导入区域之外的数字：「补录说明」（理由：说明里的数字；本期 2 行）")
     assert got["ignore_rows:交叉表"].source == "recipe"
-    # 本期没有命中：照出，0 行；回执里没有 rows_excluded（期 3 之前）：不写行数
+    # 本期没有命中：照出，0 行；回执里没有 rows_excluded（升级前）：不写行数
     ex["rows_excluded"] = []
     assert "本期 0 行" in by_id(confirm_items(ConfirmContext(kind="first", recipe=r, extraction=ex,
                                                             checks=[])))["ignore_rows:交叉表"].label

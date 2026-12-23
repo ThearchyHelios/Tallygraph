@@ -87,8 +87,7 @@ function asQuery(x: unknown): InquiryQuery | null {
 }
 
 /**
- * 一条问答认不认得：至少得有问题。别的字段缺了、类型不对的按没有算——服务端由另一个工作包按同一份约定实现，
- * 字段名对得上，取值照样可能缺
+ * 一条问答认不认得：至少得有问题。别的字段缺了、类型不对的按没有算。即使字段名匹配也需检查取值。
  */
 export function asInquiry(x: unknown): Inquiry | null {
   if (!x || typeof x !== 'object') return null

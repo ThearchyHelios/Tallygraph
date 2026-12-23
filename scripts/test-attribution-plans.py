@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the production UI and replay M10.5 with a real local OpenAI-compatible model.
+"""Build the production UI and verify attribution plan workflows with a real local OpenAI-compatible model.
 
 Run with the backend's Python. Requires AGENTLAB_PLAN_LIVE_MODEL and an existing local
 server on AGENTLAB_PLAN_LIVE_PORT (default 1234). No production settings are modified.

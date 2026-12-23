@@ -18,7 +18,7 @@ GET /api/runs/{run_id}/compare?base={base_id}：{target, base, summary, template
 结果里。读工件、比 SQL、重算都在线程里做：快照大的时候不挡住同一进程里别的请求。
 
 路径挂在 /api/runs/{run_id}/… 下面；这个路由登记在 runs.router 之前，以后加 /api/runs/compare 这类固定路径也不会
-被 /{run_id} 吃掉。定时任务结束后自动对比（期 4）直接调 pick_base、compare_runs。
+被 /{run_id} 吃掉。定时任务结束后自动对比直接调 pick_base、compare_runs。
 """
 from __future__ import annotations
 

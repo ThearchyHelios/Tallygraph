@@ -839,7 +839,7 @@ async def test_autonomous_auth_revocation_definition_drift_notifications_and_tee
             assert r_rev["status"] == "permission_revoked"
             assert r_rev["notifications_sent"] == 0
 
-            # 3) Active watch + explicit notification gate test + P4 payload hygiene + dedupe!
+            # 3) Active watch + explicit notification gate test + payload hygiene + dedupe!
             await transition_watch_state(session, watch_id=wid, expected_revision=3, target_state="active", version=1)
             sent_payloads: list[dict[str, Any]] = []
 
@@ -857,7 +857,7 @@ async def test_autonomous_auth_revocation_definition_drift_notifications_and_tee
             assert r_silent["notifications_sent"] == 0
             assert len(sent_payloads) == 0
 
-            # Explicitly enable notifications for unit test of P4 hygiene & deduplication
+            # Explicitly enable notifications for unit test of payload hygiene & deduplication
             watch_row = await session.get(MetricWatch, wid)
             ver_row = (
                 await session.execute(
@@ -883,7 +883,7 @@ async def test_autonomous_auth_revocation_definition_drift_notifications_and_tee
                 )
                 assert d_sent.sent is True
                 assert len(sent_payloads) == 1
-                # P4 hygiene: NO raw metric value (63.0 / -9.0) or SQL in outbound message!
+                # payload hygiene: NO raw metric value (63.0 / -9.0) or SQL in outbound message!
                 serialized = str(sent_payloads[0])
                 assert "63.0" not in serialized and "SELECT" not in serialized and "synth_line" not in serialized
 

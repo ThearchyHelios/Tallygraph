@@ -1,6 +1,6 @@
-"""9.4 的数据变异：在 XML 层改 D00 的字节（flow_workbook(2026-08-01, 31)），保留缓存值。
+"""配方输入变异：在 XML 层改 D00 的字节（flow_workbook(2026-08-01, 31)），保留缓存值。
 
-做法同 xlsx-lab 评审时的 mutate.py，但输入是合成夹具。openpyxl 写不出来的形态（去掉公式留缓存、陈旧的
+在工作簿的 XML 中直接修改合成夹具。openpyxl 写不出来的形态（去掉公式留缓存、陈旧的
 <dimension>、右侧多出的格子不进 <dimension>）只能这么造。每种变异只改预定的格子，其余字节级不动
 （test_fixtures_xlsx 逐格比对）。
 """
@@ -11,7 +11,7 @@ import re
 from . import patch_parts, sheet_part
 from .flow import SHEET
 
-#: 代号 → (改法, 期望的结果, 期望出现的问题 code 或核对 id)。照 P2-SPEC 9.4 抄录，WP-7 验收时逐项比
+#: 代号 → (改法, 期望的结果, 期望出现的问题 code 或核对 id)。验收时逐项对比
 MUTATIONS: dict[str, tuple[str, str, tuple[str, ...]]] = {
     "P1": ("第 28–30 行去掉公式、保留缓存值", "passed", ()),
     "P1b": ("第 28–30 行保留公式、去掉缓存值", "needs_decision", ("K1",)),

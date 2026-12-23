@@ -3,7 +3,7 @@
  *
  * 前端只校验目录规定的子集，后端用 jsonschema 复核、以后端为准；两边的错误格式都是 {path, code, message}，
  * 服务端 422 回来的错误和这里算出的错误挂到同一个位置。不支持 pattern：JS 和 Python 的正则语义不同，前端放行、
- * 后端拒收的情形就是从这里来的（P5）。
+ * 后端拒收的情形就是从这里来的。
  *
  * 只有一层：顶层 object，字段是 string / number / integer / boolean，数组只装枚举字符串（多选）。
  *

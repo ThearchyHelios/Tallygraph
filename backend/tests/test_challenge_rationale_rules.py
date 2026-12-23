@@ -1,4 +1,4 @@
-"""反方审稿的理由：依据写进括号不再断句，占位词不当理由（期 5 真实模型验收 M1）。
+"""反方审稿的理由：依据写进括号不再断句，占位词不当理由。
 
 真实模型验收里，反方的理由「先按订单状态做全量概览核对口径（[[see:Q1]]）：」「复算写作者的原查询（同 SQL 同过滤条件，
 [[see:Q2]]）」渲染成「（）：」「（同 SQL 同过滤条件，）」：审稿记录（rationale 和 rationale_doc）随正式运行封存，审批卡上
@@ -52,7 +52,7 @@ async def test_see_in_brackets_does_not_break_the_rationale(monkeypatch, shop):
 
 
 async def test_see_brackets_written_together_do_not_glue_two_numbers(monkeypatch, shop):
-    """两个只装着依据的括号连着写、数字包着粗体（复核第 2 轮）：去掉之后两个数不能挨成一个（「9001,200」），句末前悬着的
+    """两个只装着依据的括号连着写、数字包着粗体：去掉之后两个数不能挨成一个（「9001,200」），句末前悬着的
     逗号也去掉。"""
     plays = {
         "华南销售额超过华东": Play([NET], "refuted", "扣除退款后华南、华东分别为 **[[v:Q1.r1.净销售额]]**（[[see:Q1]]）"
@@ -67,7 +67,7 @@ async def test_see_brackets_written_together_do_not_glue_two_numbers(monkeypatch
 
 
 async def test_a_bare_see_between_two_numbers_and_other_brackets_do_not_break_the_rationale(monkeypatch, shop):
-    """依据直接夹在两个数之间（两边什么都没有）、写进方头括号（复核第 3 轮）：两个数不能挨成一个（「9001,200」），括号
+    """依据直接夹在两个数之间（两边什么都没有）、写进方头括号：两个数不能挨成一个（「9001,200」），括号
     不能剩下「【】」。"""
     plays = {
         "华南销售额超过华东": Play([NET], "refuted", "扣除退款后华南、华东分别为 [[v:Q1.r1.净销售额]][[see:Q1]]"

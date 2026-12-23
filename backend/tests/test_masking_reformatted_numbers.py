@@ -139,7 +139,7 @@ def test_many_masked_numbers_are_matched_without_stalling():
     assert "199-0000" not in out and out.count(MASKED) == text.count("199-0000")
 
 
-#: 复核第 1 轮：别的空白、减号作分隔符的写法（模型输出里不换行空格、窄空格并不少见）
+#: 别的空白、减号作分隔符的写法（模型输出里不换行空格、窄空格并不少见）
 OTHER_SEPARATORS = [
     pytest.param("199 1474 2785", id="不换行空格"),
     pytest.param("199 1474 2785", id="窄不换行空格"),

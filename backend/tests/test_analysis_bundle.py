@@ -1,4 +1,4 @@
-"""分析结论进可验证报告（第 1 波 W1-b）：bundle/build.py 带上结论工件和它的输入快照，verifier.js 在 node 里核对。
+"""分析结论进可验证报告：bundle/build.py 带上结论工件和它的输入快照，verifier.js 在 node 里核对。
 
 - 报告引用的分析结论按原字节嵌入，连同输入快照；服务端导出时按封存的输入复算一遍（真的 app.analysis.recompute），结果记在
   工件条目上（recheck）

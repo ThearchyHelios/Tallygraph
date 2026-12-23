@@ -1,4 +1,4 @@
-"""驳回出口和数据事件触发接在一起（docs/design/orchestration-round/00-总方案.md §3、§4；合并时接上的那一下：runner._finalize
+"""驳回出口和数据事件触发接在一起（runner._finalize
 把 _rejected_via(state) 交给 outbox.stage_run_finished）。
 
 一次正式运行在审批那一步被驳回、走驳回出口跑完（状态 succeeded）：写下的 workflow.finished 带上途经了哪个关卡的驳回，

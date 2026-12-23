@@ -293,7 +293,7 @@ async def run_shadow_draft(model: Any, source: Any, tables: Sequence[str], *,
                            existing: Mapping[str, Mapping[str, Any]] | None = None,
                            background: Background | None = None,
                            hooks: Hooks | None = None) -> dict[str, ModelOutcome]:
-    """影子起草的入口（评测的目录快照，docs/design/next-round/01-效果度量与回归评测.md 做法 6）：和 run_model_draft 同一个
+    """影子起草的入口（评测的目录快照）：和 run_model_draft 同一个
     起草引擎、同样的分段和失败处理，只有一处不同——开了数据剖析的源，表级那段写完后不经剖析去业务库数有效行过滤排除了
     多少行（_vet），照收、note 写明没有核对（SHADOW_NOT_CHECKED）。影子起草要的是「只看表结构」：不查业务库、不占数据源
     的队。写不写目录由调用方定（评测写进内存里的目录副本，不调 write_entry）。"""

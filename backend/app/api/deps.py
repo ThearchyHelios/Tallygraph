@@ -53,8 +53,8 @@ class Principal:
     groups: tuple[str, ...] = field(default_factory=tuple)
     verified: bool = False
     mode: str = "off"
-    #: 经什么认出来的（docs/design/next-round/04-对外集成与触达.md A2）：off 关登录的自报署名；session 会话 cookie（开登录时
-    #: 匿名也是这一种：没认出会话）；key 访问密钥；hook 入站钩子的签名；share 分享链接（第 3 波）
+    #: 经什么认出来的：off 关登录的自报署名；session 会话 cookie（开登录时
+    #: 匿名也是这一种：没认出会话）；key 访问密钥；hook 入站钩子的签名；share 分享链接
     via: str = "session"
     #: 按访问密钥认出来的（via=key）：哪一把、叫什么、带哪些 scope、限定在哪些应用（None 是不限应用）。别的认法都是空的。
     #: 权限封顶在使用者（A3，auth/keys.principal_for_key）：role 一律是 user，这几项只在门禁（auth/keys.key_gate）里再收窄
@@ -120,7 +120,7 @@ def signer_of(given: Any, header: str | None, limit: int = 100) -> str | None:
 def signer_verified() -> bool:
     """signer_of 记下的署名是不是认证过的身份：开了登录、这次请求的身份认证过时为真；关登录时署名是自报的，为假。
 
-    导入清单、累积快照清单、作废记录、清除原件记录的「是否认证」记这个（docs/design/next-round/05-已知遗留.md (c)），
+    导入清单、累积快照清单、作废记录、清除原件记录的「是否认证」记这个，
     和审计表、待办派单、run.origin 的 verified 同一个口径。证据要在生成那一刻定下：调用方和 signed_by 一起往下传。"""
     principal = _principal.get()
     return principal is not None and principal.mode != "off" and bool(principal.verified)
@@ -216,7 +216,7 @@ def ensure_role(role: str) -> None:
 
 def ensure_can_publish(level: str | None) -> None:
     """发布工作流（Q8）：受管级只给管理员，已发布级给搭建者及以上。版本退役直接 ensure_role("admin")。
-    BE-3 在 api/workflows.py 的发布、退役接口开头调。"""
+    api/workflows.py 在发布、退役接口开头调用。"""
     ensure_role("admin" if level == "governed" else "builder")
 
 

@@ -1,4 +1,4 @@
-"""助手的生成过程（总方案 L1，look 文档 D9）和五个入口怎么用查看。
+"""助手的生成过程和五个入口怎么用查看。
 
 模型一律用剧本，不调真接口。守的是：
 - 读到 look 就停（look 之后的内容丢弃），查看结果作为下一条消息交回，接着写；消息结构照 look §2.5.5
@@ -496,7 +496,7 @@ async def test_capabilities_show_shape_not_secrets_and_answering_lists_only_read
 
 
 def _fake_app_ops(monkeypatch) -> list:
-    """应用操作的替身（BE-3 的 apply_app_op 还没接上时）：app_add 加到页面末尾，app_update 合并 props。"""
+    """应用操作的替身（apply_app_op）：app_add 加到页面末尾，app_update 合并 props。"""
     from app.apps import ops
     from app.api.copilot_gen import app_component
     from app.look.base import Applied

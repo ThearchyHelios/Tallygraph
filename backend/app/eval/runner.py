@@ -1,4 +1,4 @@
-"""评测执行：一次评测一个后台任务，每题 × 重复 × 臂一项（细案 01 做法 9；评测-D9、D10；总方案 X5）。
+"""评测执行：一次评测一个后台任务，每题 × 重复 × 臂一项。
 
 **后台任务。** 用 core/job_runtime（和数据目录的起草、剖析，影子起草同一套生命周期）：进程内一个 asyncio 任务；能停；
 写库经 SerialWriter 一条一条来、停止时不被打断；服务重启时排队、进行中的标中断，**不自动续跑**——复制出来的数据目录
@@ -60,7 +60,7 @@ EVAL_INVALID = "eval_run_invalid"
 EVAL_BUSY = "eval_run_busy"
 EVAL_FINISHED = "eval_run_finished"
 NOTHING_TO_RETRY = "eval_nothing_to_retry"
-#: 止损（细案 01 做法 9）
+#: 止损
 STOP_COPILOT = 3
 STOP_WINDOW = 10
 STOP_TIMEOUTS = 7

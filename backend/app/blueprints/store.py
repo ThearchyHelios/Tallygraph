@@ -5,7 +5,7 @@
   搭建者列表里看不到、直接访问回 404；审核副本的拥有者是处理审核的那位搭建者（personal.copy_for_review）。个人蓝图只给
   拥有者，而且管理员开了个人应用（blueprints/personal.allowed）。看不到的蓝图一律当没有（404），不说它在不在；
 - 落地：bp_* 操作按 blueprints/ops.apply_bp_op 逐个落到存着的那一份上，每个操作写一条 blueprint_events（谁、核实过没有、
-  来源、位置、改之前、改之后，P2）。复用口径卡的操作先按库里那一版核对（look/calibers.verify_reuse）并补上它读的列；
+  来源、位置、改之前、改之后）。复用口径卡的操作先按库里那一版核对（look/calibers.verify_reuse）并补上它读的列；
 - 关节：卡片改了，生成关节的依据跟着变的那几组标回「待填」（instantiate.filled_from），蓝图上的关节状态随之更新。
 """
 from __future__ import annotations
@@ -235,7 +235,7 @@ _DIGEST_SKIP = ("asks",)
 
 def spec_digest(blueprint: Any) -> str:
     """卡片内容的指纹（加上名字，名字进工作流和应用）：发布单出单时记下，执行、接着做之前再算一遍，对不上就是出单之后
-    卡片又改过——改「谁来做」「多久更新」「谁能看」这类不一定改图哈希的卡片，也认得出来（P1：摘要里说的就是要发布的）。"""
+    卡片又改过——改「谁来做」「多久更新」「谁能看」这类不一定改图哈希的卡片，也认得出来（摘要里说的就是要发布的）。"""
     from app.core.artifact_store import canonical_json, content_hash
 
     spec = {k: v for k, v in (blueprint.spec or {}).items() if k not in _DIGEST_SKIP}
@@ -255,7 +255,7 @@ def context_of(blueprint: Any) -> dict[str, Any]:
 
 async def records_context(session: AsyncSession, blueprint: Any, *, create: bool = False) -> dict[str, str] | None:
     """填报登记的记录表 {table, source}（records/tables）：不是填报登记的为 None。实例化、试运行、填关节、发布单都从这里取，
-    同一张蓝图只有这一种写法（P5）。
+    同一张蓝图只有这一种写法。
 
     table 写「键.v版本」：写入时 records/tables.find_table 认得它，图也就固定在这一个表版本上（N8：应用版本固定表版本，
     表单不兼容地改了出新版本，图跟着变、要重新发布）。source 是这一版登记成的数据源名（汇总的 SQL 查它）。
@@ -331,7 +331,7 @@ def blueprint_issues_of(blueprint: Any) -> list[dict[str, Any]]:
 async def data_source_problems(session: AsyncSession, spec: dict[str, Any], *,
                                template_id: str | None) -> list[dict[str, Any]]:
     """「看哪些数」对到的数据源和表在不在。卡片的白名单（ops._table）只核形状、不查库：对到一个不存在的源，要到试运行
-    发起时才报「绑定的工具不存在」，用户还找不到在哪改——这里提前在卡片上照实说，挡住试运行和发布（P1）。
+    发起时才报「绑定的工具不存在」，用户还找不到在哪改——这里提前在卡片上照实说，挡住试运行和发布。
 
     本应用的记录表写 @records，只有填报登记认；源存在、表结构探查过、表却不在里面的，同样照实说。没探查过的不猜。"""
     from app.data import catalog

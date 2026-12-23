@@ -1,6 +1,6 @@
 /**
  * 数据源的变化、取值观察、定时维护的步骤、后台任务条的接口（服务端 app/api/source_changes.py），挂在 api.sourceChanges 上。
- * 定时本身（cron、时区、开关）走 api.schedules（target_kind=source_maintenance，总方案 X4：定时只有一套）。
+ * 定时本身（cron、时区、开关）走 api.schedules（target_kind=source_maintenance，统一调度）。
  *
  * 请求函数从 ./http 导入，不从 ./client 导入（client.ts 要导入这个文件，反过来就成了循环，见 http.ts 开头的说明）。
  * 误报没写理由 422、处理过的再处理 409、目录被别人刚改过 409，message 是服务端给的中文

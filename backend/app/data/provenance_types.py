@@ -1,13 +1,11 @@
-"""证据下钻（期 4「推断的来源」）的契约：常量、取值、服务端原文、响应形状和各工作包之间传递的中间结构。
+"""证据下钻的契约，包括常量、服务端文案、响应形状和模块间传递的中间结构。
 
-由编排者在第 0 步（WP-0）提交，各工作包只通过这里的类型和 P4-SPEC.md 第 7 节写明的函数签名交互，**不改签名**；
-需要改的写进交付说明，由编排者改。这里只有声明，业务逻辑只有三个小函数（refuse、alert、contract_problems）：
-接口、测试、前端夹具三处要用同一份原文和同一套不变式。
+refuse、alert、contract_problems 让接口、测试和前端夹具共享同一份原文和同一套不变式。
 
-**为什么只用标准库**：识别器（engine/direct_select.py）只许导入守卫、names 和这个模块（P4-SPEC 7.2），这里一旦
+**为什么只用标准库**：识别器（engine/direct_select.py）只许导入守卫、names 和这个模块，这里一旦
 导入 recipe_types、pydantic，判据就被拖进整套配方模块。和 recipe_types 重名的取值（核对状态）在契约测试里钉住一致。
 
-**响应形状**（P4-SPEC 2.8.1）：`dataclasses.asdict(ProvenanceOut(...))` 就是接口返回的 JSON，键名、顺序和规格逐字
+**响应形状**：`dataclasses.asdict(ProvenanceOut(...))` 就是接口返回的 JSON，键名、顺序和规格逐字
 一致。响应用的 dataclass 一律 kw_only：字段多、并行的几个包各自构造，按位置传参错一位不会报错，按名字传错了立刻报。
 中间结构（Chain、DirectSelect 等）照规格的写法可以按位置构造。
 
@@ -15,12 +13,12 @@
 `asdict` / `fields` / `dataclasses.replace` / `typing.get_type_hints`、pydantic 和 JSON 里一律是「from」（见 _json_keys）。
 构造时也认 `**{"from": …}`，从 JSON 读回来可以直接 `CellSource(**d)`。
 
-**路由怎么返回**（WP-C）：照现有证据路由的写法，`return dataclasses.asdict(out)`，返回注解写 `dict[str, Any]`。
+**路由怎么返回**：照现有证据路由的写法，`return dataclasses.asdict(out)`，返回注解写 `dict[str, Any]`。
 把 ProvenanceOut 写成返回注解或 `response_model` 也得到同样的 JSON（pydantic 按 `__annotations__` 收集 dataclass
 字段，_json_keys 把注解里的名字也改成了「from」，契约测试钉住 TypeAdapter 和 FastAPI 带类型路由的输出等于 asdict），
 但不推荐：那样每次响应都要按类型再校验、再序列化一遍，与其余证据路由不一致。
 
-**文档标记**（P4-SPEC 1.4）：compose_doc 组装的新文档顶层写 `"provenance": DOC_PROVENANCE`。识别器的文法、
+**文档标记**：compose_doc 组装的新文档顶层写 `"provenance": DOC_PROVENANCE`。识别器的文法、
 `tables_in` 的读法都绑在这个版本号上；以后放宽文法要升版本号，已有 `provenance: 1` 的文档仍按 1 的文法判。
 """
 from __future__ import annotations
@@ -37,12 +35,12 @@ _log = logging.getLogger(__name__)
 # 版本与常量
 # ==========================================================================
 
-#: 文档标记的版本号：带这个标记的文档才走期 4 的行为（查询步骤的提示字段、推断来源接口、裁判摘录的新行）
+#: 文档标记的版本号。只有带标记的文档才启用来源追溯，包括查询提示、单元格来源和裁判摘录。
 DOC_PROVENANCE = 1
 #: 推断来源接口响应的 schema
 SCHEMA = "agentlab.provenance/1"
 
-#: 裁判摘录（P4-SPEC 3.2）：来源的分期行最多几期（取最近的几期，其余写「另有 n 期」）
+#: 裁判摘录：来源的分期行最多几期（取最近的几期，其余写「另有 n 期」）
 PROV_PARTS = 3
 #: 已接受的理由最多几条
 PROV_ACCEPT = 4
@@ -62,10 +60,10 @@ PROV_CHARS = 1200
 #: inferred：给出格子；table_only：只给表级来历（version 非空），附原因；none：什么都不画，或只画一句原因 / 红色提示
 Status = Literal["inferred", "table_only", "none"]
 
-#: 不下钻的原因（P4-SPEC 2.3 的规则表、2.4 的识别器分组）。同一个 code 可能出现在不同 status 下：
+#: 不下钻的原因。同一个 code 可能出现在不同 status 下：
 #: chain_mismatch 在 R6（清单链本身对不上）是 none，在 R13、R17 和异常映射里是 table_only
 ReasonCode = Literal[
-    # R0：文档没有标记（期 4 之前组装的）
+    # R0：文档没有标记（缺少来源标记的）
     "legacy_doc",
     # R1：不是直接引用的查询单元格（指标、实体、代码节点和 Agent 字段的取数）
     "not_cell",
@@ -99,18 +97,17 @@ ReasonCode = Literal[
     "merge_no_lineage",
 ]
 
-#: 标红的提示。出现时 reason.code 与它相同，界面只画提示、不再画 reason.text（P4-SPEC 4.1、4.2 末尾）
+#: 标红的提示。出现时 reason.code 与它相同，界面只画提示、不再画 reason.text
 AlertCode = Literal["db_tampered", "chain_mismatch", "manifest_unreadable"]
 
-#: SQL 判据的拒绝分组（DirectSelect / SelectRefusal，P4-SPEC 2.4）
+#: SQL 判据的拒绝分组（DirectSelect / SelectRefusal）
 RefusalCode = Literal["expression", "alias", "multi_table", "unparsed"]
 
 #: 每个分组允许的细分（Reason.detail / SelectRefusal.detail）。duplicate_pk（R9）、authorizer、compound（R15）
 #: 由接口一侧补上，同样归 multi_table。界面只显示分组的原文，detail 给测试和日志用。
 #:
-#: 识别器（WP-A）的每个拒绝分支都必须落在这里，测试对每个拒绝用例断言 `detail in DETAILS[code]`。原型
-#: p4-probe/probe_recognizer.py 返回的 expression_or_alias、subquery_or_compound、table_shape 之类是原型自己的名字，
-#: 移植时要逐个映射，不能照抄。2.4 没逐条写的几种按文法归：
+#: 识别器的每个拒绝分支都必须落在这里，测试对每个拒绝用例断言 `detail in DETAILS[code]`。
+#: 根据查询语法对拒绝原因分类。
 #:   INDEXED BY（表名后面的词被当成省略 AS 的表别名，再往后不是 WHERE / ORDER / LIMIT）→ unparsed · tail_shape；
 #:   表函数（表名紧跟「(」）→ unparsed · table_shape；FROM 后面直接是「(」（子查询）→ multi_table · subquery；
 #:   带库名的表（main."日客流"）→ unparsed · qualified_table；聚合、函数调用、运算 → expression · expression。
@@ -148,7 +145,7 @@ YearFrom = Literal["period", "human"]
 Loader = Callable[[str], Any]
 
 # ==========================================================================
-# 服务端原文（P4-SPEC 4.2）：界面原样显示 reason.text、alert.text，不另写
+# 服务端原文：界面原样显示 reason.text、alert.text，不另写
 # ==========================================================================
 
 _RECHECK_TEXT = "按主键回查数据文件，结果与查询结果不一致，不推断来源"
@@ -156,7 +153,7 @@ _RECHECK_TEXT = "按主键回查数据文件，结果与查询结果不一致，
 #: code → 原文。pk_missing 里的「{列}」由 refuse 用 fmt 填（没带齐的主键列，多列用「、」连）
 REASON_TEXT: dict[str, str] = {
     "legacy_doc": "这份报告生成于系统升级前，不推断原表格子",
-    # not_cell、not_upload 界面不画（P4-SPEC 4.1 渲染矩阵），原文只给日志和测试，规格的原文表里没有，由 WP-0 补
+    # not_cell、not_upload 界面不画，原文只给日志和测试，规格的原文表里没有
     "not_cell": "这一处不是直接引用的查询单元格，不推断原表格子",
     "not_sealed": "查询快照或表结构快照不在本次运行的记录里，不推断来源",
     "not_upload": "这次查询的数据源不是上传的表格，不推断原表格子",
@@ -164,7 +161,7 @@ REASON_TEXT: dict[str, str] = {
     "manifest_unreadable": "导入清单无法读取或与哈希不一致，无法给出来历",
     # 规格原文是「…可能被修改过：只显示导入清单记录的来历」。chain_mismatch 也用于 R6（清单链本身对不上，
     # version 为 null，什么来历都不显示），那句后半句在 R6 时不属实，所以去掉；table_only 时数据版本一节照样画出来，
-    # 不需要再说（交付说明里写明）
+    # 不需要再说
     "chain_mismatch": "数据文件的登记与导入清单不一致，可能被修改过",
     "db_tampered": "数据文件与登记的版本不一致，可能被修改过：只显示导入清单记录的来历",
     "snapshot_gone": "这一版的数据文件已回收或不存在，无法按主键回查，只显示导入清单记录的来历",
@@ -194,7 +191,7 @@ _QUOTED = re.compile(r'"(?:[^"]|"")*"')
 
 
 # ==========================================================================
-# 响应（GET /api/runs/{run_id}/evidence/segments/{segment_id}/provenance，P4-SPEC 2.8.1）
+# 响应（GET /api/runs/{run_id}/evidence/segments/{segment_id}/provenance）
 # ==========================================================================
 
 
@@ -342,8 +339,8 @@ class StateNote:
 class PartView:
     """数据版本里的一期（按统计期升序）。前半来自导入清单（内容寻址），raw_state 起的三项来自导入记录（当前状态）。
 
-    version_view（WP-B）只填清单里的那部分：recipe_seq、raw_state、purged、revoked 留 None，has_row 全 False，
-    由接口一侧（WP-C）从数据库补、按格子所在的一期标 has_row。
+    version_view只填清单里的那部分：recipe_seq、raw_state、purged、revoked 留 None，has_row 全 False，
+    由接口一侧从数据库补、按格子所在的一期标 has_row。
     """
 
     import_id: str
@@ -357,7 +354,7 @@ class PartView:
     raw_sha256: str | None
     #: S9：回执 regions 里块内各角色区域的外接矩形，按工作表（「客流汇总!B4:AG30」），多张表用「、」连；取不到为 None
     region: str | None = None
-    #: S9：回执 rows_excluded 的行数之和；期 3 之前的回执没有这个键时为 None
+    #: S9：回执 rows_excluded 的行数之和；旧版回执没有这个键时为 None
     excluded_rows: int | None = None
     recipe_sha256: str | None = None
     #: 配方是第几版：取自配方记录（当前状态），取不到为 None
@@ -388,7 +385,7 @@ class VersionView:
     union: bool
     tables: list[TableRef] = field(default_factory=list)
     #: 能不能在面板里查看导入清单：数据源设有任何遮罩（当前设置 ∪ 快照记录）时 False。
-    #: version_view（WP-B）不知道遮罩，一律给 True，由接口一侧（WP-C）改
+    #: version_view不知道遮罩，一律给 True，由接口一侧改
     manifest_view: bool = True
     parts: list[PartView] = field(default_factory=list)
 
@@ -424,7 +421,7 @@ class YearSource:
 
 @dataclass(kw_only=True)
 class CanonicalView:
-    """这一行的标签原文和数据库里的值（规范写法）不同时给出（P4-SPEC 2.5 dim 一行、6.2 A8、A18），否则为 null。
+    """这一行的标签原文和数据库里的值（规范写法）不同时给出，否则为 null。
 
     比的是这一行的**标签列**：交叉表逆透视出的 dim 列（原文取自 labels[].raw）、合计表的合计项列（原文取自
     DerivedItem.label_raw）。raw 是那一格的原文，canonical 是这一行该列在数据库里的值（即 pk 里那一列的值）。
@@ -459,8 +456,8 @@ class Recheck:
 class CellSource:
     """推断出的格子：只在 inferred 时有，否则 null。
 
-    locate（WP-B）填格子、附带的格、年份、规范写法、merged_fill、part_seq、part_rowid；pk、rowid、raw_purged、recheck
-    由接口一侧（WP-C）回查后填。Python 里「from」写成 from_，JSON 里是「from」（见模块说明）。
+    locate填格子、附带的格、年份、规范写法、merged_fill、part_seq、part_rowid；pk、rowid、raw_purged、recheck
+    由接口一侧回查后填。Python 里「from」写成 from_，JSON 里是「from」（见模块说明）。
     """
 
     table: str
@@ -533,7 +530,7 @@ class MergeHop:
 
 @dataclass(kw_only=True)
 class ProvenanceOut:
-    """推断来源接口的响应。asdict 之后就是 P4-SPEC 2.8.1 的 JSON；不变式见 contract_problems。"""
+    """推断来源接口的响应。asdict 之后即为响应 JSON；不变式见 contract_problems。"""
 
     schema: str = SCHEMA
     report: ReportRef
@@ -554,13 +551,13 @@ class ProvenanceOut:
 
 
 # ==========================================================================
-# 跨包的中间结构（P4-SPEC 7.2–7.4）
+# 跨包的中间结构
 # ==========================================================================
 
 
 @dataclass
 class DirectSelect:
-    """识别器认可的直接选取（WP-A recognize 的结果）。"""
+    """识别器认可的直接选取（recognize 的结果）。"""
 
     #: 冻结表结构里的表名（原样）
     table: str
@@ -592,7 +589,7 @@ class ChainPart:
 
 @dataclass
 class Chain:
-    """查询快照 → 表结构快照 → 清单（resolve_chain 的结果，P4-SPEC 2.2）。"""
+    """查询快照 → 表结构快照 → 清单（resolve_chain 的结果）。"""
 
     #: 查询快照记的数据源名
     source: str
@@ -623,7 +620,7 @@ class ChainProblem:
 
 @dataclass
 class Located:
-    """locate 的结果：格子所在的一期、该期的 rowid、推断出的格子（rowid、pk、recheck 留给 WP-C 填）。"""
+    """locate 的结果：格子所在的一期、该期的 rowid、推断出的格子（rowid、pk、recheck 由接口层补充）。"""
 
     part: ChainPart
     part_rowid: int
@@ -640,7 +637,7 @@ class LocateProblem:
 
 @dataclass
 class SumEqRule:
-    """关系核对的行级规则：只在服务端内部流转，不进响应。WP-C 据此用 sum_eq_conditions 拼 SQL、按快照库的 rowid 跑。"""
+    """关系核对的行级规则：只在服务端内部流转，不进响应。接口据此用 sum_eq_conditions 拼 SQL、按快照库的 rowid 跑。"""
 
     table: str
     total: str
@@ -651,7 +648,7 @@ class SumEqRule:
 
 @dataclass
 class RelatedCheckPlan:
-    """related_checks 的一项：check 进响应（row_status 由 WP-C 填），rule 是关系核对的行级规则（其余核对为 None）。"""
+    """related_checks 的一项：check 进响应（row_status 由接口填），rule 是关系核对的行级规则（其余核对为 None）。"""
 
     check: RelatedCheck
     rule: SumEqRule | None
@@ -706,7 +703,7 @@ def alert(code: AlertCode) -> Alert:
 
 
 def contract_problems(out: ProvenanceOut) -> list[str]:
-    """响应的不变式（P4-SPEC 2.3、2.8.1、4.1 渲染矩阵），给接口和验收测试断言用；空列表表示通过。
+    """响应的不变式，给接口和验收测试断言用；空列表表示通过。
 
     不在构造时强制：违反不变式是实现的错，应该在测试里暴露，不该在线上把整个请求变成 500。
     """

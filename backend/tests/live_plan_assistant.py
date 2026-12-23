@@ -1,6 +1,6 @@
 """Explicit local real-model acceptance. No credentials, business data or paid endpoints.
 
-AGENTLAB_PLAN_LIVE_MODEL=qwen3.6-35b-a3b-m105 python -m pytest -o addopts= -s tests/live_plan_assistant.py
+AGENTLAB_PLAN_LIVE_MODEL=qwen3.6-35b-a3b python -m pytest -o addopts= -s tests/live_plan_assistant.py
 """
 import json
 import os

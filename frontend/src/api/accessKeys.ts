@@ -1,5 +1,5 @@
 /**
- * 访问密钥与服务账号（/api/access-keys，docs/design/next-round/04-对外集成与触达.md A1–A7），挂在 api.accessKeys 上。形状见
+ * 访问密钥与服务账号（/api/access-keys），挂在 api.accessKeys 上。形状见
  * typesApp.ts。密钥明文只在建、轮换的回包里（key）出现一次，之后哪个接口都拿不到。
  */
 import type {

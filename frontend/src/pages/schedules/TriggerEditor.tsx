@@ -12,7 +12,7 @@ import {
 import { isUnsupported } from './parts'
 
 /**
- * 数据事件触发的表单部件（docs/design/orchestration-round/00-总方案.md §4）：新建时选「定时 / 事件触发」（TriggerModePicker），
+ * 数据事件触发的表单部件：新建时选「定时 / 事件触发」（TriggerModePicker），
  * 选了事件触发时用 EventSection 替换频率那一节——事件种类、对象、过滤、去抖、时区。
  *
  * 能选哪些对象、不能选的为什么不能选，都是服务端给的（GET /api/schedules/trigger-options）：这里只照着画，不自己判「是不是

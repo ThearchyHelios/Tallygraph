@@ -127,11 +127,11 @@ class TableImport(Base):
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
     activated_at: Mapped[datetime | None] = mapped_column(UTCDateTime, default=None)
 
-    # 以下是按配方导入（期 2）才有的列，简单导入一律为空。状态仍只有 active / superseded / retired：
+    # 以下是按配方导入才有的列，简单导入一律为空。状态仍只有 active / superseded / retired：
     # 没发布的尝试记在 import_stagings 上，不进这张表——回收的保护集合、seq 的递增、导入列表都按
     # 这张表算，塞进未发布的尝试会同时扰动这三处
     recipe_id: Mapped[str | None] = mapped_column(String(32), default=None)
-    # 统计期（YYYY-MM-DD）。期 3 按期累积时按它排序
+    # 统计期（YYYY-MM-DD）。按期累积时按它排序
     period_start: Mapped[str | None] = mapped_column(String(10), default=None)
     period_end: Mapped[str | None] = mapped_column(String(10), default=None)
     # 统计期的来源与原文（PeriodOut）
@@ -150,7 +150,7 @@ class TableImport(Base):
     # 署名（自报，未认证）
     signed_by: Mapped[str | None] = mapped_column(String(100), default=None)
     staging_id: Mapped[str | None] = mapped_column(String(32), default=None)
-    # 期 3：作废接受（界面叫「撤回这一期」）的记录 {at, reason, signed_by, signed_by_verified: false}。
+    # 作废接受（界面叫「撤回这一期」）的记录 {at, reason, signed_by, signed_by_verified: false}。
     # 导入记录本身不删、接受内容不改（H4、H5），只在这里记下作废；含作废导入的快照不能再启用
     revoked: Mapped[dict[str, Any] | None] = mapped_column(default=None)
 
@@ -256,19 +256,19 @@ class ImportStaging(Base, TimestampMixin):
     expires_at: Mapped[datetime | None] = mapped_column(UTCDateTime, default=None)
     # 进入 committed / discarded / expired 的时刻
     closed_at: Mapped[datetime | None] = mapped_column(UTCDateTime, default=None)
-    # 期 3：已应用的修改（修复、框选）。每条含撤销用的 before（answers_base、recipe_origin）、base_sha256_after、
+    # 已应用的修改（修复、框选）。每条含撤销用的 before（answers_base、recipe_origin）、base_sha256_after、
     # superseded；接口不给 before。结束时瘦身清空，提交前先抄进导入清单（含已被覆盖的，作为历史）
     edits: Mapped[list[Any] | None] = mapped_column(default=list)
-    # 期 3：改配方后丢弃的回答 [{id, text, reason: changed | gone}]（遗留项 2）。结束时清空
+    # 改配方后丢弃的回答 [{id, text, reason: changed | gone}]（遗留项 2）。结束时清空
     answers_dropped: Mapped[list[Any] | None] = mapped_column(default=list)
-    # 期 3：最近一次「按规则重新起草」给出的对齐配方的哈希。PUT recipe 带 origin=rules_redraft 时核对它；结束时清空
+    # 最近一次「按规则重新起草」给出的对齐配方的哈希。PUT recipe 带 origin=rules_redraft 时核对它；结束时清空
     redraft_sha256: Mapped[str | None] = mapped_column(String(64), default=None)
 
 
 class SourceSnapshot(Base):
     """数据源的一个可查询版本：若干期导入合成的一个库，加上冻结的表结构。
 
-    「每期替换」：一个快照就是一期导入，db_path 直接用那次构建的库。「按期累积」（期 3）：imports 是
+    「每期替换」：一个快照就是一期导入，db_path 直接用那次构建的库。「按期累积」：imports 是
     各期导入记录、按统计期排序，两期及以上（或一期但那一期的配方不是目标配方）时 db_path 指向物化出的
     并集库（tables/<源>/snapshots/<并集 id>.db，并集也登记成一个构建）。
     运行固定的是快照 id（runs.data_versions），表结构和数据出自同一个版本。
@@ -285,7 +285,7 @@ class SourceSnapshot(Base):
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
     # 没有运行、也不是当前版本时由回收标上；之后钉着它的请求明确报「版本不存在」
     retired_at: Mapped[datetime | None] = mapped_column(UTCDateTime, default=None)
-    # 以下是期 3 的新列，存量行一律 NULL，含义是「期 3 之前的」：
+    # 以下列用于版本管理，存量行一律 NULL，含义是「旧版」：
     # replace / accumulate；NULL 按 replace 处理
     mode: Mapped[str | None] = mapped_column(String(20), default=None)
     # 快照库按哪一版配方的表结构建的；NULL 时取 imports 最后一期的 recipe_id，简单导入为 NULL
@@ -527,7 +527,7 @@ class CatalogProfileTask(Base):
     version: Mapped[int] = mapped_column(Integer, default=0)
     # 整张表的原因：表结构里没有、视图、空表、没有可剖析的项、写入一直冲突、停止 / 中断 / 止损
     error: Mapped[str | None] = mapped_column(Text, default=None)
-    # 剖析上传表格源时那一刻的快照（数据库源为空）：上传表格换了版本之后，旧版本的剖析事实不再交给 look（next-round 遗留 e）
+    # 剖析上传表格源时那一刻的快照（数据库源为空）：上传表格换了版本之后，旧版本的剖析事实不再交给 look
     snapshot_id: Mapped[str | None] = mapped_column(String(32), default=None)
     started_at: Mapped[datetime | None] = mapped_column(UTCDateTime, default=None)
     finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime, default=None)
@@ -635,7 +635,7 @@ class WorkflowVersion(Base, TimestampMixin):
     retire_note: Mapped[str | None] = mapped_column(Text, default=None)
     # 发布时这一版用到的能力的治理版本：{能力名: version}。正式运行发起时有漂移只提醒、不拦
     capability_versions: Mapped[dict[str, Any] | None] = mapped_column(default=None)
-    # 发布时这一版直接引用的表的结构版本 {源名: {表名: 结构版本}}（next-round 03 B1）：正式运行发起时比对，变了只提醒、
+    # 发布时这一版直接引用的表的结构版本 {源名: {表名: 结构版本}}：正式运行发起时比对，变了只提醒、
     # 不拦（schema.drift），写法照 catalog_versions。加这一列之前发布的版本为空
     schema_versions: Mapped[dict[str, Any] | None] = mapped_column(default=None)
 
@@ -670,7 +670,7 @@ class Run(Base, TimestampMixin):
     input: Mapped[dict[str, Any]] = mapped_column(default=dict)
     output: Mapped[dict[str, Any]] = mapped_column(default=dict)
     error: Mapped[str | None] = mapped_column(Text, default=None)
-    # 运行为什么结束在 cancelled（docs/design/next-round/00-总方案.md X9）：rejected 人工驳回、stopped 手动停止。
+    # 运行为什么结束在 cancelled：rejected 人工驳回、stopped 手动停止。
     # 其余终态、加这一列之前的运行为空
     end_reason: Mapped[str | None] = mapped_column(String(20), default=None)
     usage: Mapped[dict[str, Any]] = mapped_column(default=dict)  # tokens / cost / 各节点耗时
@@ -724,7 +724,7 @@ class RunEvent(Base):
     """完整事件流落库 —— 这既是 trace，也是页面刷新后重建时间线的依据。"""
 
     __tablename__ = "run_events"
-    # (run_id, seq) 唯一（编排完善第 2 波 W2-b）：撞号时报错，不悄悄写两条——封存按 seq 排序算哈希，撞了号核对时对时不对。
+    # (run_id, seq) 唯一：撞号时报错，不悄悄写两条——封存按 seq 排序算哈希，撞了号核对时对时不对。
     # 存量库由 db/base._migrate 补建（先查有没有重复，有就照实记日志、不建）
     __table_args__ = (Index("ux_run_events_run_seq", "run_id", "seq", unique=True),)
 
@@ -1009,12 +1009,12 @@ class Schedule(Base, TimestampMixin):
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     name: Mapped[str] = mapped_column(String(200), default="")
-    # 定时的目标（next-round X4，定时只有一套）：workflow 发起工作流运行；eval_suite 跑一次评测题集；
+    # 定时的目标：workflow 发起工作流运行；eval_suite 跑一次评测题集；
     # source_maintenance 维护一个数据源（探查、剖析、取值观察）。加这一列之前的任务都是 workflow
     target_kind: Mapped[str] = mapped_column(String(20), default="workflow")
     # 目标的 id：workflow 时同 workflow_id；其余两种是题集 id、数据源 id
     target_id: Mapped[str | None] = mapped_column(String(32), default=None, index=True)
-    # 怎么触发（docs/design/orchestration-round/00-总方案.md §4）：cron 按 cron 表达式到点触发（加这一列之前的都是）；
+    # 怎么触发：cron 按 cron 表达式到点触发（加这一列之前的都是）；
     # event 由事件触发，trigger 写事件种类和对象（table.version / workflow.finished / source.changed，见 scheduler 的说明）。
     # event 时 cron 存空串（老表的非空约束），下一次触发时间为空
     trigger_kind: Mapped[str] = mapped_column(String(20), default="cron")
@@ -1065,7 +1065,7 @@ class ScheduleFire(Base):
     # started | skipped_overlap | skipped_misfire | failed_to_start
     status: Mapped[str] = mapped_column(String(30), default="started")
     run_id: Mapped[str | None] = mapped_column(String(32), default=None, index=True)
-    # 目标是评测题集时，这一次触发建的那次评测（target_kind=eval_suite，next-round X4）
+    # 目标是评测题集时，这一次触发建的那次评测（target_kind=eval_suite）
     eval_run_id: Mapped[str | None] = mapped_column(String(32), default=None)
     reason: Mapped[str | None] = mapped_column(Text, default=None)
     # 渲染后的输入，就是交给运行的那一份
@@ -1074,7 +1074,7 @@ class ScheduleFire(Base):
     # 停在审批是 interrupted:approval:<段>、挂起是 interrupted:held:<段>（见 scheduler/webhook.py 的 _state_of）。
     # 和现在算出来的不同才再看要不要推送，同一状态只处理一次
     notified_status: Mapped[str | None] = mapped_column(String(30), default=None)
-    # 和同一任务上一次运行的比较结果（工件 id），后续的运行对比工作包写
+    # 和同一任务上一次运行的比较结果（工件 id）
     compare_artifact: Mapped[str | None] = mapped_column(String(64), default=None)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
 
@@ -1102,7 +1102,7 @@ class WebhookDelivery(Base):
 
 
 # --------------------------------------------------------------------------
-# 口径账本（docs/design/next-round/02-口径账本.md 做法 8 的文档一侧）
+# 口径账本
 # --------------------------------------------------------------------------
 
 
@@ -1434,15 +1434,15 @@ from app.db.models_process import (  # noqa: E402,F401
 from app.db.models_blueprints import (  # noqa: E402,F401
     Blueprint, BlueprintEvent, PublishPlan, RecordsTable, StoredFile,
 )
-# 下一轮第 2 波（docs/design/next-round）：数据源对象索引与后台探查（models_sources）、评测（models_eval）。整模块导入，
+# 数据源对象索引与后台探查（models_sources）、评测（models_eval）。整模块导入，
 # 各自的模型类由那两个文件自己登记，这里不逐个列名
 from app.db import models_chat, models_eval, models_sources  # noqa: E402,F401
-# 编排完善第 1 波（docs/design/orchestration-round/00-总方案.md §4）：数据事件触发的待派发事件和去抖等待
+# 数据事件触发的待派发事件和去抖等待
 from app.db import models_triggers  # noqa: E402,F401
-# 编排完善第 2 波 W2-b（docs/design/orchestration-round/00-总方案.md §5）：多进程协调——工作进程的登记和租约、调度当班、
+# 多进程协调——工作进程的登记和租约、调度当班、
 # 跨进程的请求、运行的并发名额、同源队、按时间窗的计数
 from app.db import models_cluster  # noqa: E402,F401
-# 指标本体穿透（W1-a）：标准业务实体与跨源映射
+# 指标本体穿透：标准业务实体与跨源映射
 from app.db import models_ontology  # noqa: E402,F401
 from app.db.models_ontology import CanonicalEntity  # noqa: E402,F401
 # 独立语义指标库（即存即用指标卡片）与文档拆解后台任务：与受管工作流口径并存

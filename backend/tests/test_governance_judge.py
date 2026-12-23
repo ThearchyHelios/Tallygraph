@@ -1,4 +1,4 @@
-"""四期：受管模板放开 claims: judge（结论句由另一个模型按证据逐句裁判），但要写明预算。
+"""受管模板支持 claims: judge（结论句由另一个模型按证据逐句裁判），但要写明预算。
 
 - G3：报告撰写节点的 claims 在受管级别认 require_citation 或 judge；写 judge 的，生效的 judge 配置里
   必须有 max_cost_usd 这个键——写金额，或者显式写 null 表示不限。没写就是 error（已发布级别只给警告）：

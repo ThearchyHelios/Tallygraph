@@ -335,7 +335,7 @@ def build_router(
 
     @router.post("/decisions/prefill-turn")
     async def api_decision_prefill_turn(body: PrefillTurnBody) -> dict[str, Any]:
-        """从问数轮次实测快照抽取并映射到指定受管模型的输入项（Wave B1）。"""
+        """从问数轮次实测快照抽取并映射到指定受管模型的输入项。"""
         ports = ports_factory()
         raw = await ports.repository.get_model(body.model_id)
         model = DecisionModel.model_validate(raw) if raw is not None else get_builtin_model(body.model_id)
@@ -348,7 +348,7 @@ def build_router(
 
     @router.post("/decisions/table-sample")
     async def api_decision_table_sample(body: TableSampleBody) -> dict[str, Any]:
-        """读取授权数据源物理表的抽样列与行数据（供表格型输入导入，Wave B3）。"""
+        """读取授权数据源物理表的抽样列与行数据（供表格型输入导入）。"""
         ports = ports_factory()
         principal = ports.current_principal()
         sample = await ports.fact_source.sample_table(
@@ -363,7 +363,7 @@ def build_router(
 
     @router.post("/decisions/harvest-outcomes")
     async def api_decision_harvest_outcomes(body: HarvestOutcomesBody | None = None) -> dict[str, Any]:
-        """扫描已到复盘期的受管决策并按绑定指标自动回填实测结果（Wave E1）。"""
+        """扫描已到复盘期的受管决策并按绑定指标自动回填实测结果。"""
         ports = ports_factory()
         owner, is_restr, _ = _owner_from_principal(ports.current_principal())
         eff_body = body or HarvestOutcomesBody()
@@ -378,7 +378,7 @@ def build_router(
 
     @router.post("/decisions/optimize")
     async def api_decision_optimize(body: OptimizeProblemBody) -> dict[str, Any]:
-        """通用 LP/MILP 约束优化起草与确定性求解（Wave F1，默认 L1 仅供参考）。"""
+        """通用 LP/MILP 约束优化起草与确定性求解（默认 L1 仅供参考）。"""
         ports = ports_factory()
         if body.draft is not None:
             try:
@@ -402,7 +402,7 @@ def build_router(
 
     @router.post("/decisions/optimize/solve")
     async def api_decision_optimize_solve(draft: OptimizationDraft) -> dict[str, Any]:
-        """对用户核对修改后的 LP/MILP 模型执行确定性重算与影子价格求解（Wave F1）。"""
+        """对用户核对修改后的 LP/MILP 模型执行确定性重算与影子价格求解。"""
         try:
             sol = solve_optimization_draft(draft)
         except ValueError as exc:
@@ -415,7 +415,7 @@ def build_router(
 
     @router.post("/decisions/optimize/promote")
     async def api_decision_optimize_promote(body: PromoteOptimizationBody) -> dict[str, Any]:
-        """将业务确认后的通用优化草稿保存为受管模型草稿（Wave F1）。"""
+        """将业务确认后的通用优化草稿保存为受管模型草稿。"""
         ports = ports_factory()
         owner, _, is_builder = _owner_from_principal(ports.current_principal())
         if not is_builder:
@@ -991,7 +991,7 @@ def build_router(
 
     @router.post("/decisions/worksheets/{worksheet_id}/pilot-design")
     async def api_worksheet_pilot_design(worksheet_id: str, body: PilotDesignRequest) -> dict[str, Any]:
-        """针对未验证因果或相关性假设，用标准统计检验公式确定性计算试点样本量与周期（Wave F3）。"""
+        """针对未验证因果或相关性假设，用标准统计检验公式确定性计算试点样本量与周期。"""
         ports = ports_factory()
         owner, is_restr, _ = _owner_from_principal(ports.current_principal())
         raw = await ports.repository.get_worksheet(worksheet_id)
@@ -1012,7 +1012,7 @@ def build_router(
 
     @router.post("/decisions/worksheets/{worksheet_id}/pilot-complete")
     async def api_worksheet_pilot_complete(worksheet_id: str, body: PilotCompleteRequest) -> dict[str, Any]:
-        """回填小范围试点实测结果并将对应参数证据等级升级为受控实验证据（Wave F3）。"""
+        """回填小范围试点实测结果并将对应参数证据等级升级为受控实验证据。"""
         ports = ports_factory()
         owner, is_restr, _ = _owner_from_principal(ports.current_principal())
         raw = await ports.repository.get_worksheet(worksheet_id)
@@ -1467,7 +1467,7 @@ def build_router(
             return res.model_dump(mode="json")
 
         async def _exec_worker(ctx: Any) -> dict[str, Any]:
-            _report_job_progress(ctx, 20, f"正在执行决策 {decision_id} 的 Stage 6 写回门禁与落账…")
+            _report_job_progress(ctx, 20, f"正在执行决策 {decision_id} 的写回门禁与落账…")
             res = await engine.execute(decision_id, eff_body)
             _report_job_progress(ctx, 100, "决策执行写回已完成")
             return res.model_dump(mode="json")

@@ -1,7 +1,7 @@
 """agent 的 cite_fields：结构化字段逐个标出处，值以快照为准。
 
 以前 agent 的 output_schema 根本不生效，给口径卡供数只能靠 transform 从自由文本里抠，
-抠不到的字段模型会顺手填个 0——报告里「退款 0 单」看着像查过，其实是没查到。二期：
+抠不到的字段模型会顺手填个 0——报告里「退款 0 单」看着像查过，其实是没查到。回归覆盖以下情形：
 
 - 写了 output_schema 并开 cite_fields: true 时，循环结束后做一次结构化抽取：每个字段
   写 {value, from: {call: "Q1", row: 0, column: "gmv"}}，查不到就填 null
@@ -384,7 +384,7 @@ async def test_continuing_after_a_failure_past_the_extraction_does_not_extract_a
 
 
 async def test_run_paused_under_the_previous_code_resumes_cleanly(monkeypatch):
-    """护栏之后、二期之前发起的运行（有 agent_limits 快照）停在审批上，升级后恢复：checkpoint 里
+    """升级前发起的运行（有 agent_limits 快照）停在审批上，升级后恢复：checkpoint 里
     缓存的 tool_step 是旧形状（没有 snapshot / query_artifact）。恢复不能崩、不能重复执行、不能
     重复问人；旧的那次调用不编号、不进台账，之后的照常编号。"""
     from app.engine.nodes import llm as llm_mod

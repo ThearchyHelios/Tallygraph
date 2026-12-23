@@ -796,7 +796,7 @@ async def run_subgraph(state: GraphState, ctx: NodeContext) -> dict[str, Any]:
     （engine/context.STREAM_KEY；以前只设了前缀没用上，子图里每一步在运行的事件里一条都没有），时间线上看得到它内部每一步，
     封存也就覆盖了它查过的数。它有独立的状态，不会污染父图的变量池。
 
-    证据交回父图（docs/design/orchestration-round/00-总方案.md §2），三样：
+    证据交回父图，三样：
     - 台账：子图记下的条目（查询快照、口径卡的指标集……）节点 id 加上前缀并进父图的 evidence，父图报告撰写的目录据此收进
       子图里的查询和口径卡（report.report_catalog），cell(nodes.<子图>.output.<原样交出的查询结果>, …) 也按台账认得出快照；
     - 口径卡：子图里口径卡的产出以「子工作流节点 id/卡」为 id 进父图的 nodes（目录要卡上的指标值；父图转抄它的指标时认得

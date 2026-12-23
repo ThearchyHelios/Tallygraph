@@ -1,4 +1,4 @@
-"""问数据一轮的「决定」（app/chat/turn.py；细案 01 做法 1）。
+"""问数据一轮的「决定」（app/chat/turn.py）。
 
 要不要运行、输入怎么填、要不要带着原图重来、重来时说什么，从问数据页下沉到后端：final 带 next，复核带 retry_instruction，
 问数据的一轮后来整个搬到了服务端（chat/drive.py、chat/job.py），页面只发起、只播放。这里守：
@@ -126,7 +126,7 @@ def _ts() -> str:
 
 
 def test_the_page_no_longer_keeps_its_own_copy_of_the_decisions():
-    """一轮整个搬到服务端之后（docs/design/orchestration-round §1），问数据页只发起、只播放：要不要运行、要不要重来、重来说
+    """一轮整个搬到服务端之后，问数据页只发起、只播放：要不要运行、要不要重来、重来说
     什么、入口怎么填都只在这里（和 chat/drive.py），页面上那份退路（MAX_ATTEMPTS、fillInput、retryInstruction）去掉了——
     两份并存迟早走样，界面层也不放逻辑。以前这里逐字对照两边的常量和措辞，现在守的是页面上没有这几样。"""
     ts = _ts()

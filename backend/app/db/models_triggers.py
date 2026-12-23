@@ -1,4 +1,4 @@
-"""数据事件触发的待派发事件和去抖等待（docs/design/orchestration-round/00-总方案.md §4）。
+"""数据事件触发的待派发事件和去抖等待。
 
 由 app/db/models.py 末尾整模块导入，create_all 建表（都是新表，只加不改）。这里不导入 app.db.models：models.py 导入本模块时
 自己还没加载完，外键一律按表名写。
@@ -13,7 +13,7 @@
 事件在任务结束后另开会话写（data/source_changes.notify_after_job）。中间进程死了、库被锁住写不进，变化记录在、事件没有：
 调度的一拍按任务号补写（scheduler/outbox.backfill_source_changes），dedupe_key（source.changed:<任务号>）唯一，补写和正常的
 那一次不会记成两条。
-调度关着（AGENTLAB_SCHEDULER）时没人取，事件留在表里，接口照实说有几条在等。第 2 波多进程时，取走靠的是条件 UPDATE，
+调度关着（AGENTLAB_SCHEDULER）时没人取，事件留在表里，接口照实说有几条在等。多进程时，取走靠的是条件 UPDATE，
 多个进程也只有一个取得到。
 
 - TriggerEvent 一次事件：种类（table.version / workflow.finished / source.changed）、对象 id、给模板用的事件内容、触发链

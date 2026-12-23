@@ -38,8 +38,7 @@ type Bucket = keyof typeof fixtures
 
 /**
  * 各功能自带的预览用例：dev/fixtures/*.tsx 各自导出 cases（用例名 → 组件），?syn=<用例名> 先在这里找，
- * 找不到再走下面 synthetic() 里的用例。新功能加预览只加自己的文件，不用改这里——几个工作包同时加用例，
- * 不会在这一个文件上互相冲突。写法见 dev/fixtures/_example.tsx
+ * 找不到再走下面 synthetic() 里的用例。新增预览时在对应的功能文件中添加用例即可。写法见 dev/fixtures/_example.tsx
  */
 type FixtureCases = Record<string, () => JSX.Element>
 const FIXTURE_CASES: FixtureCases = {}
@@ -253,7 +252,7 @@ function evidenceTurns(): StreamTurn[] {
 }
 
 /**
- * 四期：结论句裁判走问数据页、画布右栏同一条路（Output → EvidenceField → 出具横幅）。
+ * 结论句裁判走问数据页、画布右栏同一条路（Output → EvidenceField → 出具横幅）。
  * - judge-plain：探索运行、报告没开裁判（require_citation）。点开结论句请模型判断之后，横幅得多出「结论 N 句」那一段；
  * - judge-formal：正式运行、报告 claims=judge，节点里判好了。没挂依据的那句送了裁判（到上限没判），出具照样按没挂依据记缺口。
  * 报告工件、片段接口、按需裁判的 POST 由 check-evidence 用 page.route 伪造（夹具 evidence-judge.json）

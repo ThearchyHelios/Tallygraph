@@ -136,7 +136,7 @@ def test_backup_sqlite_copies_a_consistent_snapshot_including_the_wal(tmp_path, 
 
 
 def test_backup_sqlite_also_copies_the_record_tables(tmp_path):
-    """复核 R-d4：填报的记录表 records/**/*.db（原地追加写的 SQLite）也用备份接口拷进同一份备份，相对路径照旧。"""
+    """填报的记录表 records/**/*.db（原地追加写的 SQLite）也用备份接口拷进同一份备份，相对路径照旧。"""
     sqlite3.connect(tmp_path / "agentlab.db").close()
     (tmp_path / "records" / "nested").mkdir(parents=True)
     rec = sqlite3.connect(tmp_path / "records" / "sales.v1.db")

@@ -4,7 +4,7 @@
 「项」的形状、状态、审阅规矩都沿用数据目录（data/catalog.py）：{value, source, status, note, reason, updated_at}，状态
 proposed（推断）/ verified（有确证）/ confirmed（已确认）/ rejected（驳回）。一个返回字段就当数据目录里的一列：能写的项
 同列级的项（中文名、含义、单位、度量类型、码值），取值规矩、公式检查、人工编辑的语义都直接用 catalog 的实现（把 fields
-当成 {"columns": fields} 交给它），说法另换成「返回字段」。一种说法（P5）：助手查看能力时读的中文名、审阅队列、界面
+当成 {"columns": fields} 交给它），说法另换成「返回字段」。一种说法：助手查看能力时读的中文名、审阅队列、界面
 上的状态，和数据目录是同一回事。
 
 - **写进来**（normalize_fields，能力治理 PUT /api/capabilities/{name}/governance 调）：同数据目录的人工编辑

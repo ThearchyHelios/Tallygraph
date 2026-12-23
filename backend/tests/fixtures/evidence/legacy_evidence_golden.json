@@ -1,7 +1,7 @@
 {
- "_comment": "期 4「期 4 之前不变」的金样（P4-SPEC 6.6），WP-0 在提交 2cdbf9a 的代码上生成（临时 worktree，工作区与该提交一致），生成脚本 p4-golden/gen.py（仓库外，job 删除后就没了；本文件自带全部输入，不依赖它重跑）。只用假名、合成数据，没有调用真实模型。artifacts 是三份报告用到的全部输入工件（查询快照、表结构快照、导入清单），WP-E 逐个 put_json 进临时数据目录、断言返回的 id 等于键，再比输出。reports.<recipe|simple|manual>：catalog = 文档自己存的目录（doc.catalog），markdown = 写作者的原文（带标记，等于 doc.source）；outputs 的四项是这样算的——verify_doc = evidence.verify_doc(doc, catalog, loader=artifact_store.load) 的 ok / stats / violations；excerpts = judge.prepare(doc, catalog, loader=artifact_store.load).excerpts；chain = {片段 id: api.evidence._chain(seg, doc, sealed, 'write')}，只取 cite.kind == 'cell' 的片段，sealed = _Sealed(run_id, graph={}, seal=sealed.seal, events=[], queries=sealed.queries, schemas=sealed.schemas)，_chain 内部 new 的 _Masks 换成预填 memo 的替身（_memo = {源名: (masks 里的列转小写, True)}，不查库）；doc = 报告节点存下的文档原样（没有 provenance 键），doc_artifact 是它的 id。生成时另用真接口 GET /evidence/segments/<id> 对照过 chain 逐字相同。",
+ "_comment": "旧文档的证据回归样本，在提交 2cdbf9a 上生成，含全部合成输入，不调用模型。artifacts 是三份报告用到的全部输入工件（查询快照、表结构快照、导入清单），测试逐个 put_json 进临时数据目录、断言返回的 id 等于键，再比输出。reports.<recipe|simple|manual>：catalog = 文档自己存的目录（doc.catalog），markdown = 写作者的原文（带标记，等于 doc.source）；outputs 的四项是这样算的——verify_doc = evidence.verify_doc(doc, catalog, loader=artifact_store.load) 的 ok / stats / violations；excerpts = judge.prepare(doc, catalog, loader=artifact_store.load).excerpts；chain = {片段 id: api.evidence._chain(seg, doc, sealed, 'write')}，只取 cite.kind == 'cell' 的片段，sealed = _Sealed(run_id, graph={}, seal=sealed.seal, events=[], queries=sealed.queries, schemas=sealed.schemas)，_chain 内部 new 的 _Masks 换成预填 memo 的替身（_memo = {源名: (masks 里的列转小写, True)}，不查库）；doc = 报告节点存下的文档原样（没有 provenance 键），doc_artifact 是它的 id。生成时另用真接口 GET /evidence/segments/<id> 对照过 chain 逐字相同。",
  "commit": "2cdbf9a",
- "script": "p4-golden/gen.py",
+ "script": "gen.py",
  "artifacts": {
   "875a12edba167e8ea7dc25edf8456abdb36dc69f7604e0e48fb94dcc61257b8f": {
    "column_types": {

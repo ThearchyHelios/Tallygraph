@@ -84,7 +84,7 @@ _DECISION_INTENT_RE = _COMPLEX_INTENT_RULES[-1][2]
 
 
 def is_decision_intent(question: str) -> bool:
-    """判定自然语言请求是否属于规范性企业决策问题（Stage 1 意图识别）。"""
+    """判定自然语言请求是否属于规范性企业决策问题（意图识别）。"""
     clean_q = str(question or "").strip()
     return bool(clean_q and _DECISION_INTENT_RE.search(clean_q))
 

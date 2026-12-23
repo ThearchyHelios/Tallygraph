@@ -1,4 +1,4 @@
-"""分享链接（api/shares.py + apps/resolve.py 的 share 旁路，docs/design/next-round/04-对外集成与触达.md C2）。
+"""分享链接（api/shares.py + apps/resolve.py 的 share 旁路）。
 
 守的是：
 - 管理员开关缺省关，关着建不了、已有的打不开；只有应用的 manage 能建；个人应用、没发布的、这一页没有定时出数的视图都建不了；
@@ -227,7 +227,7 @@ async def test_fixed_mode_stays_on_the_runs_it_was_created_with(world):  # noqa:
 
 async def test_runs_issued_from_questions_are_never_the_latest(world):  # noqa: F811
     """问数据的答案按口径正式出具的运行（ledger_issue）参数是从某人的提问里绑出来的：应用页、趋势、分享链接（latest 和建
-    fixed 时取的那次）、视图数据接口的「最近一次封存」都不取它，下载报告也不认它（复核 H1）。"""
+    fixed 时取的那次）、视图数据接口的「最近一次封存」都不取它，下载报告也不认它。"""
     from app.engine.launch import launch_run
 
     svc = await auth_env.make_service()
@@ -326,7 +326,7 @@ async def test_revoked_and_expired_links_say_so_with_410(world):  # noqa: F811
     admin = await auth_env.login("root")
     r = await admin.delete(f"/api/apps/{app_id}/shares/{gone['id']}")
     assert r.status_code == 200 and r.json()["state"] == "revoked" and r.json()["revoked_by"] == "root"
-    # 撤销交回的那一条和建、列的同一个形状：page_title 是页面标题，不是页面 id（下一轮验收：以前撤销回的是「home」）
+    # 撤销交回的那一条和建、列的同一个形状：page_title 是页面标题，不是页面 id（以前撤销回的是「home」）
     assert gone["page_title"] == "首页" and r.json()["page_title"] == gone["page_title"], r.json()["page_title"]
     again = await admin.delete(f"/api/apps/{app_id}/shares/{gone['id']}")
     assert again.json()["page_title"] == "首页", "撤销过的再撤销照旧交回它，标题一样"

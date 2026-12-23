@@ -7,7 +7,7 @@ import { formatDateTime, formatNumber } from '../lib/format'
 import { INTROSPECT_SCOPE_TEXT as ST } from '../lib/terms'
 
 // ===========================================================================
-// 探查范围（docs/design/next-round/03-数据接入与目录维护.md A1）：几千张表的库只完整读取范围内的表。
+// 探查范围：几千张表的库只完整读取范围内的表。
 //
 // 规则写在这里，存在数据源上（options.introspect_scope，只经 PUT /introspect-scope 改，数据源表单不碰它）。命中数是服务端
 // 对着存着的对象索引现数的（POST /introspect-scope/preview，不连库）：边改边看命中多少张、超没超上限，超了的话探查会被

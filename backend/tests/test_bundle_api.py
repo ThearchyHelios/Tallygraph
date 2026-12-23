@@ -354,7 +354,7 @@ async def test_a_failed_run_is_exportable(client, monkeypatch):
 
 
 async def test_a_rejected_run_carries_its_end_reason(client, monkeypatch):
-    """被审批人驳回结束的运行（cancelled + end_reason=rejected，05-已知遗留 (a)）：可验证报告和报告导出的元信息都带上
+    """被审批人驳回结束的运行（cancelled + end_reason=rejected）：可验证报告和报告导出的元信息都带上
     end_reason，页面照它写「被驳回」，不写成手动停止的「已取消」。"""
     row = await sealed_run(monkeypatch)
     async with SessionLocal() as session:

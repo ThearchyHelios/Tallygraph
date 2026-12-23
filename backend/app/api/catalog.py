@@ -27,7 +27,7 @@
 - POST   /catalog/{table}/assistant  表助手：对话完善这张表的目录（text/event-stream），提案不写目录
                                  （data/catalog_assistant.py）
 - GET    /catalog/search         在对象索引里按名字、注释找表（含探查范围外的）；POST /catalog/scope/add 把范围外的表加进
-                                 探查范围（当场只读读结构、记进规则的显式列出，next-round 03 A2）
+                                 探查范围（当场只读读结构、记进规则的显式列出）
 
 规则都在 data/catalog.py，这里只做取源、转换形状和把异常翻成状态码：版本不符 409，结构不合规、审阅路径
 不对 422，源或表不存在 404。所有写操作记下署名（api/deps.actor_of：开了登录是认证过的用户名，否则请求头 X-Actor 的自报）。
@@ -256,7 +256,7 @@ async def list_catalog(source_id: str, session: AsyncSession = Depends(get_sessi
     """表清单：探查范围内、读到了结构的每张表各一行（没有目录的也列），使用次数多的在前；目录还在、表结构里没有的排最后，
     各带 absent_reason（表已不在、数据源里没有、在探查范围外、读不到结构，见 _summary_row）。
 
-    几千张表的库只列探查范围内的（next-round 03 A1）：范围外的在对象索引里，用 GET /catalog/search 找、POST /catalog/scope/add
+    几千张表的库只列探查范围内的：范围外的在对象索引里，用 GET /catalog/search 找、POST /catalog/scope/add
     加进来。schema_truncated 是「有范围外的对象」，schema_total 是对象索引里一共几张（含视图）；scope 是范围的摘要
     （schema_cache 的 scope：in_scope、reflected、failed、out_of_scope、cap、各原因几张），升级前探查的源为 null。
     """

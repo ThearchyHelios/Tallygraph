@@ -1,4 +1,4 @@
-"""期 4「证据下钻」集成验收（P4-SPEC 6.2 的 A1–A26、6.5 的性能，WP-E）。
+"""「证据下钻」集成验收。
 
 真管线、真运行：从暂存合成工作簿开始，经接口回答问题、试运行、提交（导入），再用真 runner 跑「工具节点
 db_query__<源> × N → 报告节点 → 输出」的图（写作模型是剧本化的 MockChatModel，不调用任何真实模型），运行跑完自动
@@ -8,11 +8,11 @@ db_query__<源> × N → 报告节点 → 输出」的图（写作模型是剧�
 「封存范围内的事件被改过」这类状态时才直接改库、改文件（6.1 的篡改）。
 
 每份响应都按契约（provenance_types）逐层核对键集合、还原成 ProvenanceOut，再断言 `contract_problems(out) == []`
-（WP-0 交接：漏了映射的细分、回查参数对不上都靠这一条暴露）。
+。
 
 **夹具组织**：不改状态的用例共用一个模块级的「世界」：十二个合成的源（每期替换、按期累积、D26 写理由接受（替换与
 累积各一）、人工录入统计期、设遮罩（宽表、列表各一）、列表、简单导入、手工源、D28 区域外文字及其隐藏行变体）和四次运行（主运行一次
-引用全部用例的格子；期 4 之前形状的文档一次（A21 用）；停在审批上的一次；留给 A23 篡改事件的一次）。世界在单独的
+引用全部用例的格子；升级前形状的文档一次（A21 用）；停在审批上的一次；留给 A23 篡改事件的一次）。世界在单独的
 事件循环里建好，建完关掉数据层和数据库的连接，用例各自的事件循环里重新连。改数据文件、改登记哈希、清除原件、作废
 接受、改坏清单的用例（A5、A5b、A9、A14、A25、A26），以及运行期间要装桩的 A6，各建自己的源和运行，互不影响。
 
@@ -99,7 +99,7 @@ def long_sql(day: str, hour: str) -> str:
     return f'SELECT "日期", "时段", "客流" FROM "时段客流" WHERE "日期" = \'{day}\' AND "时段" = \'{hour}\''
 
 
-#: 实测 B7 的两种写法和 WP-A 补充的 U+FEFF 写法：藏在后面的 UNION ALL 把分区甲的值装进名为「全日客流」的结果列。
+#: 实测 B7 的两种写法和 U+FEFF 写法：藏在后面的 UNION ALL 把分区甲的值装进名为「全日客流」的结果列。
 #: 第一段一行都选不出来（只有 8 月的数），结果的 r0 实际来自分区甲；夹具让 2026-08-03 的全日客流恰好等于分区甲，
 #: 所以只比值的回查分不出来，只能靠 R7 认出集合运算
 A24_SQL = {
@@ -117,12 +117,12 @@ A24_SQL = {
 # ==========================================================================
 
 
-def unique(prefix: str = "p4e") -> str:
+def unique(prefix: str = "provenance") -> str:
     return f"{prefix}_{uuid.uuid4().hex[:10]}"
 
 
 def answers_for(questions: list[dict[str, Any]], mode: str) -> dict[str, dict[str, Any]]:
-    """系统发现一律「登记」，q_mode 按 mode，其余能存为空值的选「存为空值」（期 2、3 验收的写法）。"""
+    """系统发现一律「登记」，q_mode 按 mode，其余能存为空值的选「存为空值」（参考配方的写法）。"""
     out = {}
     for q in questions:
         values = [o["value"] for o in q["options"]]
@@ -138,7 +138,7 @@ def answers_for(questions: list[dict[str, Any]], mode: str) -> dict[str, dict[st
 
 
 def rename_wide(rec: dict[str, Any], old: str, new: str) -> dict[str, Any]:
-    """把规则起草的宽表名改成 new：表名、写入它的分段（id 一起改）、关系里引用的表名（期 2 验收 9.7 第 1 步）。"""
+    """把规则起草的宽表名改成 new：表名、写入它的分段（id 一起改）、关系里引用的表名。"""
     rec = json.loads(json.dumps(rec, ensure_ascii=False))
     for sheet in rec["sheets"]:
         for block in sheet["blocks"]:
@@ -230,7 +230,7 @@ async def add_period(c: AsyncClient, src: Source, raw: bytes, fn: str, *,
 
 
 async def simple_upload(c: AsyncClient, raw: bytes, fn: str, name: str) -> Source:
-    """期 1 的简单导入（/upload）：没有导入清单，表结构快照没有 import_mode。"""
+    """旧版简单导入（/upload）：没有导入清单，表结构快照没有 import_mode。"""
     r = await c.post(f"{API}/upload", files={"file": (fn, raw, XLSX)}, data={"name": name})
     assert r.status_code == 201, r.text
     async with SessionLocal() as session:
@@ -280,7 +280,7 @@ def list_book(sheet: str, header: tuple[str, ...], rows: list[tuple[Any, ...]]) 
 
 def rework(raw: bytes, edit: Any, sheet: str = SHEET) -> bytes:
     """在合成夹具上改几处（edit(工作表)），其余照旧。openpyxl 存盘会丢掉公式的缓存值：先按原文件读出缓存值，存盘后
-    用 excel_saved 填回去，表内合计的公式照样有缓存，核对不受影响（期 3 验收 edit_cells 的写法）。"""
+    用 excel_saved 填回去，表内合计的公式照样有缓存，核对不受影响（验收 edit_cells 的写法）。"""
     book = load_workbook(io.BytesIO(raw))
     values = load_workbook(io.BytesIO(raw), data_only=True)
     ws, wv = book[sheet], values[sheet]
@@ -351,7 +351,7 @@ async def run_report(sources: dict[str, Source], cites: list[Cite], *, gate: boo
                      legacy: bool = False) -> RunInfo:
     """跑一次「工具节点 × N → 报告节点 →（审批）→ 输出」。每处引用一句话，句子不含数字；查询按工具节点的先后编号。
 
-    legacy=True：报告节点的 compose_doc 换成去掉 provenance 键的包装（6.1「期 4 之前的文档」），存下的就是一份真正的
+    legacy=True：报告节点的 compose_doc 换成去掉 provenance 键的包装（6.1「升级前的文档」），存下的就是一份真正的
     老形状文档。gate=True：报告之后接一个人工审批节点，运行停在审批上（未封存）。"""
     from app.engine.nodes import report as report_node
     from app.providers import mock_model
@@ -703,7 +703,7 @@ async def _build(base: Path) -> World:
 @pytest.fixture(scope="module", autouse=True)
 def module_store(tmp_path_factory):
     """整个模块一个数据目录（世界的数据文件、工件、原件存档都在里面）；规则起草不完整时的 AI 可用性换成「不可用」
-    的桩，连模型对象都不建；验收必须跑真管线（recipe_imports.pipeline() 接的是各工作包的真函数）。"""
+    的桩，连模型对象都不建；验收必须跑真管线（recipe_imports.pipeline() 接的是实际执行函数）。"""
     from app.data import recipe_ai, recipe_engine, recipe_imports, recipe_suggest
     from app.data.recipe_types import AiAvailability
 
@@ -713,7 +713,7 @@ def module_store(tmp_path_factory):
     async def no_model(session: Any) -> Any:
         return None, "", AiAvailability(False, reason="验收测试不接模型")
 
-    data = tmp_path_factory.mktemp("p4e") / "data"
+    data = tmp_path_factory.mktemp("provenance") / "data"
     (data / "uploads").mkdir(parents=True)
     mp = pytest.MonkeyPatch()
     mp.setattr(settings, "data_dir", data)
@@ -776,7 +776,7 @@ async def own_flow(made: list[Source], *, seed: int, legacy: bool = False) -> tu
 
 @pytest.fixture
 def tripwire(monkeypatch) -> list[str]:
-    """把 provenance、direct_select 两个模块的公开函数换成一调用就记下来并抛错的桩（P4-SPEC 3.3）：期 4 之前的文档、
+    """把 provenance、direct_select 两个模块的公开函数换成一调用就记下来并抛错的桩：升级前的文档、
     非上传源的裁判摘录不许碰它们。"""
     from app.data import provenance as provenance_mod
     from app.engine import direct_select as direct_select_mod
@@ -825,14 +825,14 @@ def db_rowid(snapshot: SourceSnapshot, table: str, pk: dict[str, Any]) -> int:
 async def assert_drilled(out: ProvenanceOut, run: RunInfo, key: str, *, table: str, column: str, role: str,
                          pk: dict[str, Any], sheet: str, cell: str, part_seq: int, kind: str = "data",
                          sealed: bool = True) -> None:
-    """inferred 的公共部分：格子、主键、快照库的 rowid、按主键回查的那一句（? 占位、按主键顺序，WP-0 交接）。"""
+    """inferred 的公共部分：格子、主键、快照库的 rowid、按主键回查的那一句（? 占位、按主键顺序）。"""
     assert out.status == "inferred", (out.status, out.reason, out.alert)
     assert out.reason is None and out.alert is None and out.sealed is sealed
     assert out.cell == cell_ref(run, key)
     cs = out.cell_source
     assert (cs.table, cs.column, cs.column_role, cs.kind) == (table, column, role, kind)
     assert cs.pk == pk and list(cs.pk) == list(pk)
-    # 键序（回查的 WHERE、params 同序）是冻结表结构的 primary_key，不是 SELECT 里的顺序（WP-0 交接）
+    # 键序（回查的 WHERE、params 同序）是冻结表结构的 primary_key，不是 SELECT 里的顺序
     frozen = artifact_store.load(query_snapshot(run, key)["schema_artifact"])["tables"][table]
     assert list(cs.pk) == frozen["primary_key"]
     assert (cs.sheet, cs.cell, cs.part_seq) == (sheet, cell, part_seq)
@@ -847,7 +847,7 @@ async def assert_drilled(out: ProvenanceOut, run: RunInfo, key: str, *, table: s
 
 
 # ==========================================================================
-# final.md 第 5 节「期 4」的四条（A1–A6）
+# 旧文档兼容性与来源追溯（A1–A6）
 # ==========================================================================
 
 
@@ -991,8 +991,8 @@ async def test_a5b_registered_hash_that_disagrees_with_the_manifest_is_flagged_r
     assert out.version.source == src.name and out.version.snapshot_id == src.snapshot
 
 
-async def test_a6_a_pre_p4_run_keeps_its_panel_and_review(engine_up, client, tripwire):
-    """A6：期 4 之前的文档（报告节点的 compose_doc 换成去掉 provenance 键的包装，存下的就是老形状，6.1）：
+async def test_a6_a_legacy_run_keeps_its_panel_and_review(engine_up, client, tripwire):
+    """A6：升级前的文档（报告节点的 compose_doc 换成去掉 provenance 键的包装，存下的就是老形状，6.1）：
     查询步骤没有 provenance 键（界面一个请求都不多发）；推断来源接口回 none · legacy_doc，cell 照给；复核（verify_doc）
     没有 state_mismatch、证据图里报告文档复验通过；裁判摘录在 SQL 与「列：」之间没有新行，也不碰 provenance、
     direct_select 两个模块。三份金样逐字不变见 test_provenance_unchanged.py（6.6）。"""
@@ -1110,7 +1110,7 @@ async def test_a9_purging_the_original_keeps_the_cell(own, client):
 
 
 async def test_a10_a_manual_source_is_not_an_upload(world, fresh_engines, client, tripwire):
-    """A10：手工 SQLite 源上的格子：查询步骤**没有** provenance 键；推断来源接口回 none · not_upload；裁判摘录与期 4
+    """A10：手工 SQLite 源上的格子：查询步骤**没有** provenance 键；推断来源接口回 none · not_upload；裁判摘录与
     之前同一个形状（SQL 与「列：」之间没有新行，带不带文档标记逐字相同），也不碰 provenance、direct_select。"""
     from app.engine import judge as judging
 
@@ -1138,7 +1138,7 @@ async def test_a11_an_aggregate_only_gets_table_level_provenance(world, fresh_en
 
 
 async def test_a12_a_simple_upload_has_no_lineage(world, fresh_engines, client):
-    """A12：期 1 的简单导入（/upload）：none · simple_upload，只说一句、不标红、没有数据版本。查询步骤带提示（上传源
+    """A12：旧版简单导入（/upload）：none · simple_upload，只说一句、不标红、没有数据版本。查询步骤带提示（上传源
     都有 data_version），界面会来问一次，得到这一句（2.8.2）。"""
     w = world
     assert (await query_step(client, w.main, "a12"))["provenance"] is True
@@ -1420,8 +1420,8 @@ async def test_a21_on_demand_judge_reaches_the_chain_only_for_marked_documents(w
                                                                                client, judge_spy):
     """A21：按需裁判的取证范围（探索运行）。带标记的文档：`_sealed_loader(sealed, chain=True)` 取得到封存范围内的
     表结构快照经哈希链列出的导入清单；一份真实存在、但不在这条链上的清单（D26 源被替换掉的 8 月那一期）取不到。
-    不带标记（chain=False）：链上的清单也取不到，和期 4 之前相同。接口一侧：按需裁判送给裁判的摘录，带标记的文档
-    有来源行，期 4 之前的文档没有。"""
+    不带标记（chain=False）：链上的清单也取不到，和升级前相同。接口一侧：按需裁判送给裁判的摘录，带标记的文档
+    有来源行，升级前的文档没有。"""
     from app.api import evidence as api
 
     w = world
@@ -1484,12 +1484,12 @@ async def test_a23_a_broken_seal_is_drilled_and_marked_unsealed(world, fresh_eng
 
 @pytest.mark.parametrize("variant", sorted(A24_SQL))
 async def test_a24_hidden_compound_queries_are_refused(world, fresh_engines, client, monkeypatch, variant):
-    """A24：藏起来的集合运算（实测 B7 的 `ESCAPE '\\'`、`AS [t']` 两种写法，加上 WP-A 补的记号开头的 U+FEFF）：
+    """A24：藏起来的集合运算（实测 B7 的 `ESCAPE '\\'`、`AS [t']` 两种写法，加上 记号开头的 U+FEFF）：
     结果列名是「全日客流」，r0 的值实际取自分区甲；夹具让 2026-08-03 两列的值恰好相等，只比值的回查分不出来。
     必须由 R7 认出：table_only · multi_table，细分 compound；不给格子。
 
     R15 的兜底（EXPLAIN 里 UNION ALL 有两个 ResultRow）给出的结论和 R7 一字不差，只看接口结论分不出是哪一道
-    拦下的：R7 失效时 R15 照样给 compound，这条用例照样通过（评审实测：R7 整个拿掉，单元测试 23 条失败、这里
+    拦下的：R7 失效时 R15 照样给 compound，这条用例照样通过（R7 整个拿掉，单元测试 23 条失败、这里
     全过）。所以把 provenance_db.compile_facts 换成放行的桩（只读了本表、ResultRow 1、没有 Yield）——这时能给出
     compound 的只剩 R7，R7 一漏就会一路下钻到 R17，给出分区甲那一格却说是全日客流（回查的值恰好相等，也拦不住）。
     另外两条断言：桩一次也没被调用（R7 在打开数据文件之前就拒绝了）；对照组 A4 在同一个桩下照常推断、桩被调用过，
@@ -1521,7 +1521,7 @@ async def test_a24_hidden_compound_queries_are_refused(world, fresh_engines, cli
 
 
 def patch_everywhere(monkeypatch, module: Any, name: str, fake: Any) -> None:
-    """把 module.name 换成 fake；接口模块里按名字导入了同一个函数对象的，一并换掉（不依赖 WP-C 的导入写法）。"""
+    """把 module.name 换成 fake；接口模块里按名字导入了同一个函数对象的，一并换掉（不依赖接口模块的导入写法）。"""
     from app.api import evidence as api
 
     real = getattr(module, name)
@@ -1575,8 +1575,8 @@ async def test_a25_a_recheck_mismatch_forces_a_full_rehash(own, client, monkeypa
     assert_table_only(out, "db_tampered", alert=True)
 
 
-async def test_a26_a_pre_p4_document_never_touches_a_broken_manifest(own, client, judge_spy):
-    """A26：期 4 之前形状的文档 + 坏清单：把表结构快照列出的导入清单文件改坏一个字节，再走按需裁判（接口），送给
+async def test_a26_a_legacy_document_never_touches_a_broken_manifest(own, client, judge_spy):
+    """A26：升级前形状的文档 + 坏清单：把表结构快照列出的导入清单文件改坏一个字节，再走按需裁判（接口），送给
     裁判的摘录与清单完好时逐字相同：老文档的 `_sealed_loader` chain 为假，根本不去取清单。"""
     src, run = await own_flow(own, seed=88, legacy=True)
     assert "provenance" not in run.doc

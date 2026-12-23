@@ -1,7 +1,7 @@
-"""指标本体与数据源健康内置工具（W2-a）：ontology_neighbors、source_health 与跨源实体参数对齐。
+"""指标本体与数据源健康内置工具：ontology_neighbors、source_health 与跨源实体参数对齐。
 
 三条边界铁律：
-1. **状态门禁（P2）**：运行期自动穿透只暴露与使用 `verified / confirmed` 状态的指标边（`links`）和标准实体绑定
+1. **状态门禁**：运行期自动穿透只暴露与使用 `verified / confirmed` 状态的指标边（`links`）和标准实体绑定
    （`bindings` / `caliber_params`），`proposed` 候选一律不参与运行期穿透。
 2. **权限对齐（铁律 2 / K14）**：普通使用者（`restricted_actor == True`）调用 `ontology_neighbors` 时，仅返回已授权给其应用
    （`apps/access.usable_calibers`）的目标口径版本，无权邻居连名字、工作流 ID、表名都不暴露（仅计入 `omitted_unauthorized_count`）；
@@ -46,15 +46,15 @@ ONTOLOGY_GUIDE = ToolGuide(
     id="ontology.method@1",
     text=(
         "【跨源本体穿透与异常排查纪律】\n"
-        "1. 先核健康与对账（第 1 阶段）：指标出现断崖下跌、无数据、契约越界（如比率 > 100%）或跨库口径分歧时，先调 "
+        "1. 先核健康与对账：指标出现断崖下跌、无数据、契约越界（如比率 > 100%）或跨库口径分歧时，先调 "
         "ontology_neighbors 查看已确认的 1 跳本体关系（factor 构成因子 / reconciles_with 对账镜像 / upstream_driver 上游驱动）"
         "及跨源标准实体桥；涉及外部关联源时优先调 source_health 核查是否存在断更（date_stalled）、断档（date_gap）、"
         "行数骤降（volume_drop）或新增未识别编码（codes_new）。若存在 reconciles_with 镜像口径，取数后调 analysis_reconcile "
         "核对差额。一旦确认为源表断档或对账失配，立即停在数据故障结论（引用 [[h:H1]] 或 [[a:A1]]），不在问题数据上强拆业务维度。\n"
-        "2. 同源定切片再跨源（第 2 阶段）：源健康正常、业务统计波动超带（outside_band / far_outside_band）时，先在同源用 "
+        "2. 同源定切片再跨源：源健康正常、业务统计波动超带（outside_band / far_outside_band）时，先在同源用 "
         "analysis_decompose 锁定贡献最大的业务实体切片（如异常产线、仓库或渠道），再将该切片写入 ontology_neighbors 的 "
         "entity_filters 获取对齐后的邻居口径调用参数。\n"
-        "3. 跨源穿透与非因果纪律（第 3 阶段）：按 recommended_caliber_query 调用 caliber_query（在 inputs 中传目标参数或标准实体键，"
+        "3. 跨源穿透与非因果纪律：按 recommended_caliber_query 调用 caliber_query（在 inputs 中传目标参数或标准实体键，"
         "平台确定性翻译跨源编码）拉取邻居指标，最多穿透 2 跳。核对 upstream_driver 同步波动一律调用 analysis_cochange 并引用系统"
         "判定语；统计伴随不等于因果证明，没有知识库明确规则依据时严禁写成「导致 / 引起 / 造成」。"
     ),

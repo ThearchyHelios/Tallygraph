@@ -1,6 +1,6 @@
-"""期 4「期 4 之前不变」的金样断言（P4-SPEC 6.6、1.4，WP-E）。
+"""兼容旧文档的金样断言。
 
-金样 `tests/fixtures/evidence/pre_p4_golden.json` 由 WP-0 在期 4 改动之前的提交（2cdbf9a）上真跑管线生成，自带三份
+金样 `tests/fixtures/evidence/legacy_evidence_golden.json` 在引入来源追溯前的提交（2cdbf9a）上真跑管线生成，自带三份
 报告（配方源、简单导入、手工源）的全部输入工件和四项输出：verify_doc、裁判摘录、_chain（单元格片段的查询步骤）、
 文档本身。这里不重跑管线（导入清单里有 created_at，重跑得到的 id 会不同），而是：
 
@@ -8,8 +8,8 @@
    金样被改过，后面的比较就没有意义）；
 2. 用新代码对同样的输入重算，逐字比金样。
 
-为什么要这一层：期 4 的承诺是「期 4 之前的运行、非上传源的面板、复核、裁判摘录一个字都不变」（0.2 补充 1）。
-文档标记 `provenance` 是唯一的开关（1.4）：没有它的文档必须走和期 4 之前完全相同的路径，连 provenance、
+旧文档和非上传源的面板、复核结果和裁判摘录必须与升级前完全一致。
+文档标记 `provenance` 是唯一的开关（1.4）：没有它的文档必须走和升级前完全相同的路径，连 provenance、
 direct_select 两个模块的函数都不许碰（3.3）；带上它之后，非上传源仍然一字不差，上传源只在约定的位置多出约定的东西
 （查询步骤只多 `provenance: true`；摘录只在 SQL 那一行之后、「列：」之前多出来历行）。
 
@@ -35,13 +35,13 @@ from app.engine import direct_select as direct_select_mod
 from app.engine import judge
 from app.engine.evidence import iter_segments, verify_doc
 
-GOLDEN_PATH = Path(__file__).parent / "fixtures" / "evidence" / "pre_p4_golden.json"
+GOLDEN_PATH = Path(__file__).parent / "fixtures" / "evidence" / "legacy_evidence_golden.json"
 GOLDEN: dict[str, Any] = json.loads(GOLDEN_PATH.read_text("utf-8"))
 REPORTS = ("recipe", "simple", "manual")
 #: 上传表格的两份（查询快照有 data_version）：带上标记后查询步骤多 provenance: true、摘录多来历行
 UPLOADS = ("recipe", "simple")
 
-#: 来历行（P4-SPEC 3.2）可能的行首：来源、来源的分期行（两个空格缩进）、口径、已接受、区域外文字、截断说明
+#: 来历行可能的行首：来源、来源的分期行（两个空格缩进）、口径、已接受、区域外文字、截断说明
 NEW_LINE_HEADS = ("来源：", "  ", "口径：", "已接受（", "区域外", "另有 ", "…另有部分来历信息未列出")
 
 
@@ -73,9 +73,9 @@ async def rebuilt(monkeypatch, tmp_path) -> dict[str, str]:
 
 @pytest.fixture
 def tripwire(monkeypatch) -> list[str]:
-    """把 provenance、direct_select 两个模块的公开函数全换成一调用就记下来并抛错的桩（P4-SPEC 3.3、6.6）。
+    """把 provenance、direct_select 两个模块的公开函数全换成一调用就记下来并抛错的桩。
 
-    老文档（没有标记）走的路径必须和期 4 之前完全相同，连这两个模块都不许碰：桩被调用一次，用例就失败。函数体内
+    老文档（没有标记）走的路径必须和升级前完全相同，连这两个模块都不许碰：桩被调用一次，用例就失败。函数体内
     `from app.data.provenance import judge_lines` 这种写法每次调用时现取模块属性，同样会撞上桩。"""
     hits: list[str] = []
     patched: list[str] = []
@@ -87,7 +87,7 @@ def tripwire(monkeypatch) -> list[str]:
 
             def boom(*_a: Any, __name: str = f"{mod.__name__}.{name}", **_kw: Any) -> Any:
                 hits.append(__name)
-                raise AssertionError(f"期 4 之前的文档不该调用 {__name}")
+                raise AssertionError(f"升级前的文档不该调用 {__name}")
 
             monkeypatch.setattr(mod, name, boom)
             patched.append(name)
@@ -108,7 +108,7 @@ def report(name: str) -> dict[str, Any]:
 
 def old_doc(name: str) -> dict[str, Any]:
     doc = copy.deepcopy(report(name)["outputs"]["doc"])
-    assert "provenance" not in doc, "金样里的文档是期 4 之前组装的，不该有 provenance 键"
+    assert "provenance" not in doc, "金样里的文档是升级前组装的，不该有 provenance 键"
     return doc
 
 
@@ -221,7 +221,7 @@ def test_golden_records_three_kinds_of_sources(rebuilt):
 
 
 # ==========================================================================
-# 期 4 之前的文档（没有标记）：一个字都不变，也不碰新模块
+# 升级前的文档（没有标记）：一个字都不变，也不碰新模块
 # ==========================================================================
 
 
@@ -357,7 +357,7 @@ def test_marked_recipe_excerpts_gain_the_provenance_lines():
 
     - 来源行：上传的表格、每期替换、第 1 次导入、统计期取自 客流汇总!B2、文件名与 sha256 前 12 位、区域（S9）；
     - 口径：SQL 用到的表的说明（冻结表结构的 comment 原文）、查询结果列的说明；
-    - 区域外文字：金样的清单是期 4 之前导入的，OutsideText 没有 hidden 字段，只计条数、不送全文（调整 10）；
+    - 区域外文字：金样的清单是升级前导入的，OutsideText 没有 hidden 字段，只计条数、不送全文（调整 10）；
     - 没有接受理由（D00 没有接受）。"""
     name = "recipe"
     got = excerpts(marked_doc(name), name)

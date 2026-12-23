@@ -1,5 +1,5 @@
 /**
- * 口径账本的接口（docs/design/next-round/02-口径账本.md），挂在 api.caliberLedger 上。形状见 typesLedger.ts。
+ * 口径账本的接口，挂在 api.caliberLedger 上。形状见 typesLedger.ts。
  *
  * - run：GET /api/runs/{id}/ledger，一次运行里每个数的口径标签、整题判断、能做的动作、出具过的正式运行、对过的账；
  * - issue：按口径正式出具（参数只由服务端从比对工件里取，这里只能选「按哪份口径」）；

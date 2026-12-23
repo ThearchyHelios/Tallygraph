@@ -1,4 +1,4 @@
-"""Wave F 验收测试：通用 LP/MILP 建模求解与影子价格（F1）、预测型路由（F2）、试点实验设计器（F3）。"""
+"""通用 LP/MILP 建模求解与影子价格、预测型路由、试点实验设计器。"""
 from __future__ import annotations
 
 import math
@@ -27,8 +27,8 @@ from agentlab_harness.decision import (
 )
 
 
-def test_f1_continuous_lp_optimal_and_exact_shadow_prices() -> None:
-    """F1: 连续 LP（配比/预算分配）返回精确最优解与绑定约束的对偶影子价格。"""
+def test_continuous_lp_optimal_and_exact_shadow_prices() -> None:
+    """连续 LP（配比/预算分配）返回精确最优解与绑定约束的对偶影子价格。"""
     # Maximize 3x + 2y subject to: x + y <= 4, 2x + y <= 5, x >= 0, y >= 0
     # Optimum: x=1, y=3, obj=9; binding constraints duals: c1=1.0, c2=1.0; non-binding c3: dual=0.0
     draft = OptimizationDraft(
@@ -87,8 +87,8 @@ def test_f1_continuous_lp_optimal_and_exact_shadow_prices() -> None:
     assert sp_by_key["cap_loose"].shadow_price == pytest.approx(0.0, abs=1e-4)
 
 
-def test_f1_milp_shift_rostering_integer_solution() -> None:
-    """F1: 混合整数规划（班次排班）产出严格整数解并标注线性松弛参考影子价格。"""
+def test_milp_shift_rostering_integer_solution() -> None:
+    """混合整数规划（班次排班）产出严格整数解并标注线性松弛参考影子价格。"""
     # Minimize 400*day_staff + 520*night_staff
     # s.t. day_staff >= 3, night_staff >= 2, day_staff + night_staff >= 7 (all integers)
     # Optimum: day_staff=5, night_staff=2 -> 5*400 + 2*520 = 3040
@@ -127,8 +127,8 @@ def test_f1_milp_shift_rostering_integer_solution() -> None:
     assert all(s.is_lp_relaxation for s in sol.shadow_prices)
 
 
-def test_f1_validation_guards_size_and_dimension() -> None:
-    """F1: 超出 2000 变量上限与跨物理量纲纯加和必须被硬拦截。"""
+def test_validation_guards_size_and_dimension() -> None:
+    """超出 2000 变量上限与跨物理量纲纯加和必须被硬拦截。"""
     too_many_vars = OptimizationDraft(
         problem="超大模型测试",
         variables=[OptVariable(key=f"v_{i}", label=f"变量{i}", low=0, high=10) for i in range(2001)],
@@ -160,8 +160,8 @@ def test_f1_validation_guards_size_and_dimension() -> None:
 
 
 @pytest.mark.asyncio
-async def test_f2_forecast_intent_routing(tmp_path) -> None:
-    """F2: 入口路由将纯预测类问题归类为 `problem_shape='forecast'` 与 `intent='not_decision'`。"""
+async def test_forecast_intent_routing(tmp_path) -> None:
+    """入口路由将纯预测类问题归类为 `problem_shape='forecast'` 与 `intent='not_decision'`。"""
     clear_intake_cache()
 
     class _ForecastStubLLM:
@@ -199,8 +199,8 @@ async def test_f2_forecast_intent_routing(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_f3_pilot_design_formula_and_evidence_upgrade(tmp_path) -> None:
-    """F3: 试点样本量确定性公式精度校验 + 试点完成后证据等级升级为 controlled_enrichment。"""
+async def test_pilot_design_formula_and_evidence_upgrade(tmp_path) -> None:
+    """试点样本量确定性公式精度校验 + 试点完成后证据等级升级为 controlled_enrichment。"""
     # 比例检验：p0=0.10, mde=0.02 (p1=0.12), alpha=0.05, power=0.80, 50/50 分流
     # 教科书两样本双侧比例 Z 检验每组约 3835~3845 人
     plan = design_pilot_experiment(
@@ -255,8 +255,8 @@ async def test_f3_pilot_design_formula_and_evidence_upgrade(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_f1_and_f3_http_routes_end_to_end() -> None:
-    """验证 Wave F 新增 HTTP 接口（optimize/solve/promote + pilot-design/pilot-complete）均可正常调用。"""
+async def test_and_f3_http_routes_end_to_end() -> None:
+    """验证 新增 HTTP 接口（optimize/solve/promote + pilot-design/pilot-complete）均可正常调用。"""
     from app.main import app
 
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:

@@ -1,15 +1,13 @@
-"""Permanent Regression Suite Locking Down Audit Cases J–P & Deep Dual-Industry Attribution.
+"""Reconciliation, rule compilation and published attribution for manufacturing and logistics.
 
-Written RED-FIRST before fixes to prove every single defect in reconciliation & compilation regressions is reproduced
-with exact business assertions, and kept permanently after fixing:
-- (Cases J & P): Partial verification cannot clear full-matrix failures; unmapped rules block verification & publish.
-- (Cases K & M split-row): v2 rule acceptance recompiles executable SQL (72.22% -> 58.33%) & invalidates old verify;
+- Partial verification cannot clear full-matrix failures; unmapped rules block verification & publish.
+- v2 rule acceptance recompiles executable SQL (72.22% -> 58.33%) & invalidates old verify;
   legitimate split-shift work orders reconcile cleanly at 72.22% while conflicting capacity / duplicate ingestion still block.
-- (Cases M & N): Published factor links require verified executable child metrics; real event_type column detection
+- Published factor links require verified executable child metrics; real event_type column detection
   (never factory_code/region_code); full L01 & WH01 grounded attribution (exact shift/carrier contributions, published factors,
   verbatim event evidence, causal control when event removed).
-- (Case L): Interruption after watch version creation & before activation resumes existing v2 cleanly without duplicate v3.
-- P1 (Case O): Arbitrary renamed customer columns (`biz_day`, `accepted_qty`, `max_by_team`, plus an unseen second rename set
+- Interruption after watch version creation & before activation resumes existing v2 cleanly without duplicate v3.
+- Arbitrary renamed customer columns (`biz_day`, `accepted_qty`, `max_by_team`, plus an unseen second rename set
   & AI-validated concept mapping + explicit user mapping save) compile, verify, publish, monitor & attribute cleanly;
   genuinely unmappable tables emit an actionable mapping prompt instead of 0 metrics + 4 orphan questions.
 """
@@ -83,13 +81,13 @@ async def db_session(tmp_path: Path):
 
 
 @pytest.mark.asyncio
-async def test_p0a_case_j_partial_reverify_cannot_bypass_full_failure(
+async def test_partial_reverify_cannot_bypass_full_failure(
     db_session: AsyncSession, tmp_path: Path
 ):
     db_path = _create_reconciliation_sqlite(tmp_path)
     with sqlite3.connect(db_path) as conn:
         conn.execute("UPDATE line_shift_prod SET good_racks = 500 WHERE object_id = 'L02'")
-    ds = await _register_with_schema(db_session, name="p0a_j_ds", db_path=db_path)
+    ds = await _register_with_schema(db_session, name="partial_reverification", db_path=db_path)
 
     correct_sql = (
         "SELECT stat_date AS period, ROUND(SUM(good_racks)*100.0/NULLIF(SUM(theory_racks_shift),0),2) AS value "
@@ -185,12 +183,12 @@ async def test_p0a_case_j_partial_reverify_cannot_bypass_full_failure(
 
 
 @pytest.mark.asyncio
-async def test_p0a_case_p_unmapped_factory_calendar_blocks_verify_and_publish(
+async def test_unmapped_factory_calendar_blocks_verify_and_publish(
     db_session: AsyncSession, tmp_path: Path
 ):
     db_path = tmp_path / "p_cal.db"
     _build_blank_mfg_60d_db(db_path)
-    ds = await _register_with_schema(db_session, name="p0a_p_ds", db_path=db_path)
+    ds = await _register_with_schema(db_session, name="factory_calendar", db_path=db_path)
     ws = await create_workspace(db_session, name="Case P 工厂日历未映射", domain_label="制造", source_ids=[ds.id], owner="tester")
     await add_source_document(
         db_session,
@@ -265,13 +263,13 @@ async def test_p0a_case_p_unmapped_factory_calendar_blocks_verify_and_publish(
 
 
 @pytest.mark.asyncio
-async def test_p0b_case_k_v2_diff_acceptance_recompiles_sql_and_invalidates_old_verify(
+async def test_v2_diff_acceptance_recompiles_sql_and_invalidates_old_verify(
     db_session: AsyncSession, tmp_path: Path
 ):
     db_path = _create_reconciliation_sqlite(tmp_path)
     with sqlite3.connect(db_path) as conn:
         conn.execute("UPDATE scrap_log SET prod_date='2026-11-24', scrap_date='2026-11-23'")
-    ds = await _register_with_schema(db_session, name="p0b_k_ds", db_path=db_path)
+    ds = await _register_with_schema(db_session, name="rule_recompile", db_path=db_path)
 
     bad_sql = (
         "SELECT stat_date AS period, ROUND((SUM(good_racks) - (SELECT COALESCE(SUM(scrap_racks), 0) FROM scrap_log)) "
@@ -356,11 +354,11 @@ async def test_p0b_case_k_v2_diff_acceptance_recompiles_sql_and_invalidates_old_
 
 
 @pytest.mark.asyncio
-async def test_p0d_case_l_migration_interruption_after_version_create_no_duplicate_v3(
+async def test_migration_interruption_after_version_create_no_duplicate_v3(
     db_session: AsyncSession, tmp_path: Path
 ):
     db_path = _create_reconciliation_sqlite(tmp_path)
-    ds = await _register_with_schema(db_session, name="p0d_l_ds", db_path=db_path)
+    ds = await _register_with_schema(db_session, name="watch_migration", db_path=db_path)
 
     bad_sql = (
         "SELECT stat_date AS period, ROUND((SUM(good_racks) - (SELECT COALESCE(SUM(scrap_racks), 0) FROM scrap_log)) "
@@ -482,7 +480,7 @@ async def test_p0d_case_l_migration_interruption_after_version_create_no_duplica
 
 
 @pytest.mark.asyncio
-async def test_p0bc_case_m_manufacturing_split_rows_factors_events_and_deep_l01_attribution(
+async def test_manufacturing_split_rows_factors_events_and_deep_l01_attribution(
     db_session: AsyncSession, tmp_path: Path
 ):
     db_path = tmp_path / "case_m_mfg.db"
@@ -670,7 +668,7 @@ async def test_p0bc_case_m_manufacturing_split_rows_factors_events_and_deep_l01_
 
 
 @pytest.mark.asyncio
-async def test_p0c_case_n_logistics_factors_events_and_deep_wh01_attribution(
+async def test_logistics_factors_events_and_deep_wh01_attribution(
     db_session: AsyncSession, tmp_path: Path
 ):
     db_path = tmp_path / "case_n_sla.db"
@@ -765,7 +763,7 @@ async def test_p0c_case_n_logistics_factors_events_and_deep_wh01_attribution(
 
 
 # ---------------------------------------------------------------------------
-# P1 · Case O: Arbitrary Customer Column Names + AI/Human Mapping + Missing-Mapping UX
+# Case O: Arbitrary Customer Column Names + AI/Human Mapping + Missing-Mapping UX
 # ---------------------------------------------------------------------------
 
 
@@ -878,12 +876,12 @@ async def test_heterogeneous_heterogeneous_column_names_and_ai_mapping(
 # Additional Adversarial & Boundary Regressions:
 # - Split-row anti-examples (conflicting capacity 90 vs 120, duplicate ETL, missing shift, zero denom)
 # - Case L multi-watch mid-migration crash recovery (zero duplicate v3)
-# - P1 explicit field-mappings API on opaque schema + unseen customer rename set + dangling link audit
+# - Explicit field-mappings API on opaque schema + unseen customer rename set + dangling link audit
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_p0b_split_row_negative_anti_examples_hard_blocked(db_session: AsyncSession, tmp_path: Path):
+async def test_split_row_negative_anti_examples_hard_blocked(db_session: AsyncSession, tmp_path: Path):
     from app.monitoring.reconcile import reconcile_metric_periods
 
     db_path = tmp_path / "split_neg.db"
@@ -997,7 +995,7 @@ async def test_p0b_split_row_negative_anti_examples_hard_blocked(db_session: Asy
 
 
 @pytest.mark.asyncio
-async def test_p0d_case_l_multi_watch_mid_migration_crash_recovery(db_session: AsyncSession, tmp_path: Path, monkeypatch):
+async def test_multi_watch_mid_migration_crash_recovery(db_session: AsyncSession, tmp_path: Path, monkeypatch):
     from app.monitoring import store as mon_store
 
     db_path = tmp_path / "case_l_multi.db"

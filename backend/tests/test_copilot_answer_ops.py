@@ -1,4 +1,4 @@
-"""生成过程抽成可直接调用的 answer_ops（细案 01 做法 2）：SSE 路由只包一层，同一个剧本下输出逐条不变。
+"""生成过程抽成可直接调用的 answer_ops：SSE 路由只包一层，同一个剧本下输出逐条不变。
 
 评测和问数据页要走同一条生成路径：评测直接迭代 answer_ops 拿 model / look / check / final / reply / error 这些操作，
 问数据页照旧收 SSE。这里守：

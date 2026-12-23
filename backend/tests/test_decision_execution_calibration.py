@@ -1,4 +1,4 @@
-"""Wave 4 正式执行写回与闭环校准/回放测试套件：
+"""正式执行写回与闭环校准/回放测试套件：
 
 覆盖：
 1. 执行写回双开关保护（默认 ledger_only，未同时开启模型 live 与服务端 AGENTLAB_DECISION_LIVE_WRITEBACK=1 绝不调用外部）；
@@ -86,7 +86,7 @@ def test_double_gate_execution_environment(monkeypatch: pytest.MonkeyPatch) -> N
 
 
 @pytest.mark.asyncio
-async def test_stage6_execution_duplicate_block_toctou_and_reverse_rollback(tmp_path: Path) -> None:
+async def test_execution_duplicate_block_toctou_and_reverse_rollback(tmp_path: Path) -> None:
     rec_port = _RecordingApprovalPort()
     ports = build_local_ports(storage_dir=tmp_path)
     ports.approval = rec_port
@@ -175,15 +175,15 @@ async def test_stage6_execution_duplicate_block_toctou_and_reverse_rollback(tmp_
 
 
 @pytest.mark.asyncio
-async def test_wave4_platform_l2_l3_auto_execute_and_calibration_threshold() -> None:
+async def test_platform_l2_l3_auto_execute_and_calibration_threshold() -> None:
     """平台端到端验收：L2 签批自动触发执行、L3 护栏自动执行、校准样本门槛(<5 样本不足 / >=5 生成建议与草稿)及回放。"""
     async with AsyncHarnessClient.embedded(app=app) as sdk:
         # 1. 创建一个允许 L3 且带护栏的自定义公式模型（无外部动作，检验无动作平滑留痕）
-        m_id = "wave4-l3-cal-model"
+        m_id = "l3-calibration-model"
         m_payload = DecisionModel(
             model_id=m_id,
             version="1.0.0",
-            title="Wave4 自动执行与校准模型",
+            title="自动执行与校准模型",
             status="published",
             compute="formula",
             facts=[FactDef(key="rev", label="基准营收", unit="元", default=100000.0)],

@@ -3,8 +3,7 @@ Zero-History Honesty, Tie-Order Invariance & Budget-Exhausted Disclosure.
 
 All expected periods, record IDs, counts, and historical rates are hand-computed from
 fixed synthetic inputs (ZERO dependency on `outputs/`, temp paths, or code-under-test).
-Covers every scenario from the independent review plus budget-exhausted negative
-cases, SQL-limit-before-executor-cap, keyless ties, and cross-surface consistency
+Includes exhausted evidence budgets, SQL-limit-before-executor-cap, keyless ties, and cross-surface consistency
 (sealed report, summary markdown, weekly report, follow-up Q&A, runtime snapshot).
 """
 from __future__ import annotations
@@ -93,7 +92,7 @@ async def _run_scheduled_and_manual(
         status="confirmed",
         timezone="Asia/Shanghai",
     )
-    mkey = f"m60c_{name}"
+    mkey = f"coverage_{name}"
     await _register_teep_metric_and_entity(
         session,
         ds=ds,
@@ -340,7 +339,7 @@ async def test_evidence_completeness_02_same_day_and_tie_timestamp_order_invaria
                 status="confirmed",
                 timezone="Asia/Shanghai",
             )
-            mkey = f"m60c_{order}"
+            mkey = f"coverage_{order}"
             await _register_teep_metric_and_entity(
                 session, ds=ds, metric_key=mkey, entity_key=f"line_{order}", event_binding=eb
             )

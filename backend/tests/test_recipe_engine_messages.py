@@ -1,4 +1,4 @@
-"""model_message 契约测试（P2-SPEC 6.2、第 10 节 WP-2）。
+"""model_message 契约测试。
 
 AI 修订时回灌给模型的是 Problem.model_message，绝不退回 message（message 可以带格子里的值）。这里为执行器
 能产出的**每个** problem code 各造一个触发夹具，触发格里放特征数（987654）或特征文字，断言：
@@ -297,7 +297,7 @@ def c_rows_after_stop(mp):
 
 
 def c_list_empty(mp):
-    """AU-1：只有表头、没有数据行。触发格是表头之下本该有数据的地方，这里放不了值；断言表头文字之外的特征不外露。"""
+    """只有表头、没有数据行。触发格是表头之下本该有数据的地方，这里放不了值；断言表头文字之外的特征不外露。"""
     def edit(ws):
         for row in ws.iter_rows(min_row=4):
             for cell in row:
@@ -319,7 +319,7 @@ def c_total_row_blank(mp):
 
 
 def c_subtotal_blank(mp):
-    """期 5：穿插的小计行数字格全空：没有一列能核对，结构类。"""
+    """穿插的小计行数字格全空：没有一列能核对，结构类。"""
     data = list_recipe()
     data["sheets"][0]["blocks"][0]["rows"]["subtotals"] = {"label_column": "地区", "pick": "小计"}
 
@@ -331,7 +331,7 @@ def c_subtotal_blank(mp):
 
 
 def c_subtotal_suspect(mp):
-    """期 5：没配小计时，首列以合计字样开头、其余文字列空着的行像夹在中间的小计：照常导入，要人确认。"""
+    """没配小计时，首列以合计字样开头、其余文字列空着的行像夹在中间的小计：照常导入，要人确认。"""
     data = list_recipe()
 
     def edit(ws):

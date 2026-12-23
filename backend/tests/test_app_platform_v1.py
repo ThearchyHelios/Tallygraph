@@ -1,4 +1,4 @@
-"""验收 V1 的服务端部分（docs/design/app-platform-and-look.md §7.1）：定时任务上的看板应用。
+"""固定在工作流 v1 的定时看板应用。
 
 用虚构零售库（tests/fixtures/acceptance/retail.py）建源，customers.phone 设成遮罩列。工作流：取数 → 口径卡 → 报告 → 成果，
 受管级 v1，配一个定时任务；定时任务的正式运行用 launch_run 直接发起（带 schedule_id，补一条触发记录），报告的写作者用

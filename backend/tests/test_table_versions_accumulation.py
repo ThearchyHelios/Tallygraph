@@ -1,7 +1,7 @@
-"""按期累积与版本页（期 3，WP-4）的版本底座：快照 id、多期发布、启用旧快照、回收、隔离区、单进程守卫。
+"""按期累积与版本页的版本底座：快照 id、多期发布、启用旧快照、回收、隔离区、单进程守卫。
 
-要守住的几件事（P3-SPEC 2.1、2.6、2.9、2.10、7.2、第 8 节遗留项 1 与 5、11.3 的 WP-4 部分）：
-- 累积快照的 id 带目标配方的哈希，替换模式、简单导入的 id 与期 2 逐字相同；
+要守住的几件事：
+- 累积快照的 id 带目标配方的哈希，替换模式、简单导入的 id 与旧版逐字相同；
 - publish_snapshot / activate_snapshot 在锁内核对 expected_current，对不上 base_changed、什么都不动；
   快照 id 已存在时复用（没回收）或复活（已回收：文件在就清标记，文件没了就用这次的临时文件 link 回去，
   哈希必须等于登记值）；任何一步失败都回滚、删掉这次新 link 的文件；
@@ -41,7 +41,7 @@ from app.db.models import (
 )
 from tests.test_recipe_accumulate import REF, _built
 
-P2_BASELINE = json.loads((Path(__file__).parent / "fixtures" / "recipes" / "p2_baseline.json").read_text("utf-8"))
+LEGACY_RECIPE_BASELINE = json.loads((Path(__file__).parent / "fixtures" / "recipes" / "legacy_recipe_baseline.json").read_text("utf-8"))
 
 ENGINE = recipe_types.RECIPE_ENGINE_VER
 SHA_A, SHA_B = "a" * 64, "b" * 64
@@ -61,7 +61,7 @@ def store(monkeypatch, tmp_path):
 # --------------------------------------------------------------------------
 
 
-def unique(prefix: str = "wp4") -> str:
+def unique(prefix: str = "accumulate") -> str:
     return f"{prefix}_{uuid.uuid4().hex[:10]}"
 
 
@@ -280,7 +280,7 @@ async def chain() -> Chain:
 
 
 def test_snapshot_id_for_replace_is_unchanged_and_accumulate_carries_the_recipe():
-    ids = P2_BASELINE["ids"]
+    ids = LEGACY_RECIPE_BASELINE["ids"]
     assert table_versions.snapshot_id(ids["source_id"], ids["import_ids"], ENGINE, mode="replace") \
         == ids["snapshot_id_recipe"]
     assert table_versions.snapshot_id(ids["source_id"], ids["import_ids"], ENGINE, mode=None, recipe_sha=SHA_A) \
@@ -321,12 +321,12 @@ def test_new_models_and_migrations_are_registered():
     assert set(SnapshotActivation.__table__.columns.keys()) == {
         "id", "source_id", "snapshot_id", "previous_snapshot_id", "kind", "import_id", "reason", "signed_by",
         "created_at"}
-    # 暂存区结束时期 3 的三个字段也清空
+    # 暂存区结束时，三个字段也清空
     assert {"edits", "answers_dropped", "redraft_sha256"} <= set(table_versions.STAGING_SLIM)
     assert table_versions.SNAPSHOT_KEEP == 3 and table_versions.QUARANTINE_DAYS == 7
 
 
-def test_migration_adds_phase3_columns_to_an_old_database(tmp_path):
+def test_migration_adds_accumulation_columns_to_an_old_database(tmp_path):
     from sqlalchemy import create_engine, text
 
     from app.db import base as db_base
@@ -351,7 +351,7 @@ def test_migration_adds_phase3_columns_to_an_old_database(tmp_path):
 
 
 # ==========================================================================
-# publish_build 的期 3 字段
+# publish_build 的字段
 # ==========================================================================
 
 
@@ -574,7 +574,7 @@ async def test_existing_snapshot_with_other_content_is_a_conflict(store, field):
 
 @pytest.mark.parametrize("registered", [SHA_A, SHA_B])
 async def test_existing_snapshot_matches_on_recipe_content_not_record_id(store, registered):
-    """快照 id 按配方内容哈希算（WP-8 修补）：已有快照记的配方记录 rA 与这次传的 rB 不是同一条、内容相同时照样复用，
+    """快照 id 按配方内容哈希算：已有快照记的配方记录 rA 与这次传的 rB 不是同一条、内容相同时照样复用，
     现行配方跟着快照记的那条（rA，与 activate_snapshot 一致）；rA 登记的哈希与这次的不同才是 snapshot_conflict。
     改回按记录 id 比，内容相同的那一半会误报冲突。"""
     c = await chain()
@@ -764,7 +764,7 @@ async def test_activate_switches_back_atomically(store):
     assert await count_rows(c.sid, 'SELECT COUNT(*) FROM "日客流"') == 31
 
 
-async def test_activating_a_pre_phase3_snapshot_takes_the_recipe_of_its_last_import(store):
+async def test_activating_a_legacy_snapshot_takes_the_recipe_of_its_last_import(store):
     c = await chain()
     async with SessionLocal() as session:
         (await session.get(SourceSnapshot, c.s1)).recipe_id = None
@@ -852,7 +852,7 @@ def test_mask_lost_compares_names_without_case():
 
 
 # ==========================================================================
-# 查询时用快照清单交叉核对（P3-SPEC 2.9）
+# 查询时用快照清单交叉核对
 # ==========================================================================
 
 
@@ -909,7 +909,7 @@ async def test_snapshot_whose_manifest_is_gone_is_refused(store):
 
 
 async def test_gc_keeps_the_latest_snapshots_of_each_source(store, monkeypatch):
-    """当前版本之外再保留 SNAPSHOT_KEEP 个（P3-3）：KEEP=2、发布 5 次，留下当前的和此前的 2 个。"""
+    """当前版本之外再保留 SNAPSHOT_KEEP 个：KEEP=2、发布 5 次，留下当前的和此前的 2 个。"""
     monkeypatch.setattr(table_versions, "SNAPSHOT_KEEP", 2)
     name = unique()
     published = [await publish_small(name, [(i, "分区甲")]) for i in range(5)]
@@ -939,7 +939,7 @@ async def test_gc_quota_does_not_count_the_current_or_run_referenced_snapshots(s
     sid, p0 = await publish_small(name, [(0, "分区甲")])
     _, p1 = await publish_small(name, [(1, "分区甲")])
     async with SessionLocal() as session:
-        run = Run(workflow_name="wp4-quota", status="succeeded", data_versions={sid: {"snapshot": p1.snapshot_id}})
+        run = Run(workflow_name="snapshot-quota", status="succeeded", data_versions={sid: {"snapshot": p1.snapshot_id}})
         session.add(run)
         await session.commit()
         run_id = run.id
@@ -984,11 +984,11 @@ async def test_gc_does_not_keep_snapshots_of_deleted_sources(store, monkeypatch)
 
 
 async def test_run_referenced_union_snapshot_survives_gc_until_the_run_is_gone(store, monkeypatch):
-    """A4 的保护规则单独验证（评审一-m8）：SNAPSHOT_KEEP=0（当前版本本来就不占名额），S2（并集）只靠运行引用保护。"""
+    """A4 的保护规则单独验证：SNAPSHOT_KEEP=0（当前版本本来就不占名额），S2（并集）只靠运行引用保护。"""
     monkeypatch.setattr(table_versions, "SNAPSHOT_KEEP", 0)
     c = await chain()
     async with SessionLocal() as session:
-        run = Run(workflow_name="wp4-gc", status="succeeded", data_versions={c.sid: {"snapshot": c.s2}})
+        run = Run(workflow_name="snapshot-gc", status="succeeded", data_versions={c.sid: {"snapshot": c.s2}})
         session.add(run)
         await session.commit()
         run_id = run.id
@@ -1040,7 +1040,7 @@ async def test_startup_sweeps_orphan_union_files_and_follows_the_main_trial(stor
 
 
 # ==========================================================================
-# 隔离区的清理（第 8 节遗留项 1）
+# 隔离区的清理
 # ==========================================================================
 
 
@@ -1121,7 +1121,7 @@ async def test_startup_does_not_touch_the_quarantine(store):
 
 
 # ==========================================================================
-# 单进程守卫（第 8 节遗留项 5）
+# 单进程守卫
 # ==========================================================================
 
 _HOLD = """

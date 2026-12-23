@@ -2,8 +2,7 @@ import { Field, SectionBar } from '../../components/ui'
 import { LEDGER_UI } from '../../lib/termsLedger'
 
 /*
- * 设置页「偏好设置」里「口径账本」一节（服务端 api/settings.py 的 ledger 一组，docs/design/next-round/02-口径账本.md
- * 做法 5、7）：自动按口径正式出具的开关、每日上限、比对时限、口径升版后每次最多重算几组。
+ * 设置页「偏好设置」里「口径账本」一节（服务端 api/settings.py 的 ledger 一组）：自动按口径正式出具的开关、每日上限、比对时限、口径升版后每次最多重算几组。
  *
  * 照 VerifySettings.tsx 的写法：草稿由 PrefsTab 持有、和其余设置共用一条保存条（这一节只画、只报改动），存的时候整组写
  * ledger——服务端对没给的项回落到默认值，只发改过的那一项会把别的项冲回默认。字段名就是服务端 LEDGER_SETTING_LABEL 的

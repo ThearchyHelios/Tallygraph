@@ -30,7 +30,7 @@ CATALOG_PROFILE_FINISHED = "catalog_profile_finished"
 CATALOG_DRAFT_BUSY = "catalog_draft_busy"
 CATALOG_DRAFT_MODEL_UNAVAILABLE = "catalog_draft_model_unavailable"
 CATALOG_DRAFT_FINISHED = "catalog_draft_finished"
-#: 后台探查（api/datasources.py 的 /introspect，next-round 03 A1）：同一个源已有排队或进行中的探查任务（409，界面改去
+#: 后台探查（api/datasources.py 的 /introspect）：同一个源已有排队或进行中的探查任务（409，界面改去
 #: GET /introspect-jobs/active 显示那一个）；探查范围的规则命中超过上限（409，另带 hits、cap、pinned，不建任务、不截断）；
 #: 要停止的探查任务已经结束了（409）；对象清单都拿不到（400，连不上、schema 不对：失败照实记进了表结构缓存）
 INTROSPECT_BUSY = "introspect_busy"
@@ -40,7 +40,7 @@ INTROSPECT_FAILED = "introspect_failed"
 #: 探查范围的规则不合规（422）
 SCOPE_INVALID = "scope_invalid"
 
-# ---------------------------------------------------------------- 集成接口（04 细案 A7）
+# ---------------------------------------------------------------- 集成接口
 # 外部系统用访问密钥调的应用、待办、工件接口，以及角色、运行读权限的拒绝：按 code 认是哪种错，detail 照旧是给人看的那句
 
 #: 身份：没登录（401，中间件、auth.require 都回它）、角色不够（403，路由级依赖、接口内部的 ensure_role、开登录时的 /docs）

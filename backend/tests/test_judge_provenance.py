@@ -1,6 +1,6 @@
-"""裁判摘录的期 4 来历行（P4-SPEC 3.2–3.4）：按文档标记分版本、只对上传表格。
+"""裁判摘录的来历行：按文档标记分版本、只对上传表格。
 
-- 期 4 之前的文档（没有标记）：摘录逐字等于金样（tests/fixtures/evidence/pre_p4_golden.json），provenance、
+- 升级前的文档（没有标记）：摘录逐字等于金样（tests/fixtures/evidence/legacy_evidence_golden.json），provenance、
   direct_select 两个模块一次都不碰（用桩钉住：桩一被访问就抛错）；
 - 带标记的文档：手工源的摘录不变；上传源的查询摘录只在 SQL 那一行之后、「列：」之前多出 judge_lines 的行，
   去掉这些行就等于金样；同样的输入两次得到同样的字；
@@ -32,7 +32,7 @@ from app.engine.direct_select import tables_in
 from app.main import app
 from tests.test_provenance_api import import_flow, run_sql, sealed_of
 
-GOLDEN = Path(__file__).parent / "fixtures" / "evidence" / "pre_p4_golden.json"
+GOLDEN = Path(__file__).parent / "fixtures" / "evidence" / "legacy_evidence_golden.json"
 #: 3.2 区域外文字的小标题（限定语每块只写一次）
 OUTSIDE_HEAD = ("区域外文字（原表区域外的文字原文，未经系统核对；其中的数字不是查询结果，不能用来支持或否定报告中的"
                 "数字）：")
@@ -56,7 +56,7 @@ async def golden(monkeypatch, tmp_path) -> dict:
 
 
 class _Forbidden(types.ModuleType):
-    """桩模块：任何属性一被访问就记下来并抛错。期 4 之前的文档、手工源的摘录不该碰 provenance、direct_select。"""
+    """桩模块：任何属性一被访问就记下来并抛错。升级前的文档、手工源的摘录不该碰 provenance、direct_select。"""
 
     def __init__(self, name: str, touched: list[str]) -> None:
         super().__init__(name)
@@ -206,7 +206,7 @@ async def test_on_demand_loader_reaches_the_chain_only_for_marked_docs(golden):
     assert lines[0] == prov.SOURCE_BROKEN and any(line.startswith("口径：表 日客流") for line in lines)
 
 
-async def test_pre_p4_on_demand_judging_never_reads_a_broken_manifest(golden, forbidden):
+async def test_legacy_on_demand_judging_never_reads_a_broken_manifest(golden, forbidden):
     """A26：老文档（chain 为假）+ 表结构快照列出的导入清单文件被改坏：摘录与金样逐字相同，根本不去取清单。"""
     report = golden["reports"]["recipe"]
     snap = artifact_store.load(report["catalog"]["Q1"]["artifact"])

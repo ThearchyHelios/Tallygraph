@@ -7,8 +7,8 @@
 - 构建（table_builds）：一次解析的产物，id = sha256(源、原件、选项、解析器版本)。库文件写到
   新路径、改成 0444，之后不再动。同一个源重传同一个文件得到同一个构建。
 - 导入记录（table_imports）：一次上传。谁、何时、什么文件、原件留没留，都在这里。
-- 快照（source_snapshots）：数据源的一个可查询版本 = 若干期导入 + 冻结的表结构。期 1 只做
-  「每期替换」，一个快照就是一期，库直接用那次构建的文件。
+- 快照（source_snapshots）：数据源的一个可查询版本，由若干期导入和冻结的表结构组成。
+  在「每期替换」模式下，一个快照只有一期，直接使用那次构建的库文件。
 
 数据源上只记「当前快照」这一个指针（current_snapshot_id）。发布时先把文件写好、落盘，最后
 在一个事务里写三层记录并切指针：任何一步失败，指针不动，旧版完整可查。
@@ -19,13 +19,13 @@
 **回收。** 任何运行引用的快照、各源当前快照，以及它们用到的构建和原件受保护；其余的删文件、
 记录标 retired 留作审计。
 
-**按配方导入（期 2）。** 构建、导入记录、快照三层和查询路径都不变，只是多了两样：
+**按配方导入。** 构建、导入记录、快照三层和查询路径都不变，只是多了两样：
 - 发布拆成两步：publish_upload 只管解析，「把一个建好的临时库发布成新版本」抽成 publish_build，
   配方导入的提交事务也调它（带期望的库哈希、锁内的提交前回调）；
 - 暂存区（import_stagings）：没发布的尝试都在这里，提交成功前不碰数据源。它引用的原件、试运行库
   归这里的回收与清理管：未结束的暂存区保护原件，结束即瘦身，过期、放弃、清除原件都会结束它。
 
-**按期累积与版本页（期 3）。** 三层仍不变，只是一个快照可以有多期：
+**按期累积与版本页。** 三层仍不变，只是一个快照可以有多期：
 - 两期及以上（或一期但那一期的配方不是目标配方）时，快照库是物化出的并集（recipe_accumulate.materialize_union），
   也登记成一个构建（engine_ver=UNION_VER），文件在 tables/<源>/snapshots/<并集 id>.db；
 - publish_snapshot 发布多期的快照（提交、移除某一期、作废接受都走它），activate_snapshot 启用一个还保留着的
@@ -92,10 +92,8 @@ _PROBE = "~probe~"
 _SCHEMA_OPTION = "schema"
 
 #: 回收在「运行引用的、各源当前的」之外，再按 coalesce(activated_at, created_at) 倒序给每个源保留几个快照。
-#: 当前快照和被运行引用的快照**不占名额**：用户定案 P3-3 的原话是「当前版本、被运行引用的版本之外，再保留最近
-#: 几个」，版本页顶部常驻的保留规则（VERSIONS_TEXT.retentionRule）也这么说，名额要是把当前版本算进去，界面说的
-#: 「保留 3 个」实际只有 2 个可回滚。期 1 只保留前两类（等于这里取 0）：发布 9 月之后 8 月的快照马上被回收，回滚
-#: 在实际中几乎做不了。每个物化过的累积版本是一份全量副本，保留越多越占空间（P3-SPEC 1.4 P3-3 定为 3）
+#: 当前快照和被运行引用的快照不占名额，确保保留规则中承诺的历史版本可供回滚。
+#: 每个物化过的累积版本都是一份全量副本，保留越多越占空间。
 SNAPSHOT_KEEP = 3
 #: 隔离文件（发布时撞上的、内容和登记不一致的同版本文件）保留几天。隔离文件含整张表的数据，不能无限期留着（D13）
 QUARANTINE_DAYS = 7
@@ -110,7 +108,7 @@ class SnapshotMissing(ValueError):
 
 
 class SnapshotManifestMismatch(SnapshotMissing, _EngineSnapshotTampered):
-    """快照的哈希登记与它的快照清单（内容寻址）对不上：库列被改过，拒绝查询（P3-SPEC 2.9）。
+    """快照的哈希登记与它的快照清单（内容寻址）对不上：库列被改过，拒绝查询。
 
     同时是 SnapshotMissing 和引擎的 SnapshotTampered：解析源的调用方按前者处理（不退回当前版本），
     查询路径按后者处理，两边都不会把它漏成 500。
@@ -122,7 +120,7 @@ class SnapshotManifestMismatch(SnapshotMissing, _EngineSnapshotTampered):
 class PublishError(RuntimeError):
     """解析成功了，但没能把库文件安全地发布出去。指针没动，旧版照常可查。
 
-    code 是给接口层分支用的机读码（trial_missing / trial_tampered / raw_missing）；期 1 的抛出处
+    code 是给接口层分支用的机读码（trial_missing / trial_tampered / raw_missing）；简单导入路径
     不带，为 None，接口层照旧按 500 回原话。
     """
 
@@ -139,7 +137,7 @@ class StoreUnavailable(PublishError):
 
 
 class ActivationError(PublishError):
-    """启用旧快照失败。code 取 P3-SPEC 7.2 的值（snapshot_not_found、already_current、base_changed、
+    """启用旧快照失败。code 可取的值包括（snapshot_not_found、already_current、base_changed、
     snapshot_unavailable、snapshot_tampered、contains_revoked、mask_lost、not_upload_source），message 给人看。"""
 
     def __init__(self, code: str, message: str) -> None:
@@ -266,8 +264,8 @@ def snapshot_id(source_id: str, import_ids: list[str], engine_ver: str = ENGINE_
 
     mode == "accumulate" 时把 {"mode", "recipe_sha256"}（目标配方）加进哈希：累积快照的库按目标配方的表结构物化
     （列序、退役列），同一组导入配上不同的目标配方是内容不同的两个版本。只看导入记录的话，「移除该期」「撤销接受」
-    会复用到配方或模式不同的旧快照，悄悄把配方、模式退回去（P3-SPEC 2.1）。其余情况（替换模式、简单导入）哈希内容
-    与期 2 逐字相同，已有的快照 id 不失效：替换模式下快照的配方就是那一期导入的配方，由导入记录决定。
+    会复用到配方或模式不同的旧快照，悄悄把配方、模式退回去。其余情况（替换模式、简单导入）哈希内容
+    与原格式逐字相同，已有的快照 id 不失效：替换模式下快照的配方就是那一期导入的配方，由导入记录决定。
     """
     payload: dict[str, Any] = {"source_id": source_id, "imports": list(import_ids), "engine_ver": engine_ver}
     if mode == "accumulate":
@@ -278,18 +276,16 @@ def snapshot_id(source_id: str, import_ids: list[str], engine_ver: str = ENGINE_
 
 
 #: 执行器语义标记的键：列表块 blank_rows=skip 时，空行之后本块列范围内只有首列一格文字的行判为表的下边界
-#: （期 3 WP-8 修补 3，recipe_engine._ListRun._note_after_blank），不再读成一条数据
+#: （recipe_engine._ListRun._note_after_blank），不再读成一条数据
 LIST_NOTE_AFTER_BLANK = "list_note_after_blank"
 
 
 def recipe_engine_semantics(recipe: recipe_types.Recipe | None) -> dict[str, int]:
     """这份配方的构建要带的执行器语义标记（进 recipe_build_id 与 recipe_build_options），没有就 {}。
 
-    为什么不升 RECIPE_ENGINE_VER：它进每一个配方构建的 id，一升，交叉表配方（期 2 起已导入的报表都是这种）的构建
-    全部换 id、期 2 的构建不再复用，p2_baseline 记的 id 也随之失效（P3-SPEC 2.1：没用新字段的配方必须写出逐字节相同
-    的库）。而修补 3 只改了「列表 + 跳过空行」这一类配方的结果：同一原件、同一配方，修补前的执行器多读一条首列是
-    「注：……」的记录。构建 id 不变的话，数据目录里修补前建的同 id 构建（哈希等于登记值）会被 _publish_file 当成
-    复用，用户核对的试运行内容和发布出去的对不上。所以只给受影响的配方加标记，只有这类配方的构建换 id。
+    RECIPE_ENGINE_VER 参与每个配方的构建 id，直接升级会让所有已有构建失去复用资格。
+    旧版执行器在「列表 + 跳过空行」时会多读一条首列为「注：……」的记录。若继续复用该构建，
+    发布内容会与试运行不一致。因此只有受影响的配方才加语义标记、更换构建 id。
 
     以后再有只影响一类配方的执行器改动，照此另加一个键（值从 1 起），已有的键和值不要改：改了会让已有构建换 id。"""
     if recipe is None:
@@ -306,7 +302,7 @@ def recipe_build_options(recipe_sha: str, inputs: dict[str, Any], *,
     """按配方导入的构建登记的选项（TableBuild.options）。options_sha256 = sha_json(它)。
 
     semantics：recipe_engine_semantics(配方)，有标记时记成 "engine_semantics"，与 recipe_build_id 的输入一一对应；
-    没有标记时不写这个键，期 2 起已有构建的选项（和 options_sha256）不变。"""
+    没有标记时不写这个键，已有构建的选项（和 options_sha256）不变。"""
     options: dict[str, Any] = {"kind": "recipe", "recipe_sha256": recipe_sha,
                                "parser_ver": recipe_parsers.PARSER_VER, "inputs": inputs}
     if semantics:
@@ -324,7 +320,7 @@ def recipe_build_id(source_id: str, raw_sha: str, recipe_sha: str, inputs: dict[
     库不是同一个构建，不能复用旧文件。
 
     semantics：recipe_engine_semantics(配方)。执行器只对某一类配方改了结果时，用它让这类配方的构建换 id，其余
-    配方的 id 照旧（见 recipe_engine_semantics）。为空时不进哈希，id 与期 2 逐字相同。
+    配方的 id 照旧（见 recipe_engine_semantics）。为空时不进哈希，id 与原格式逐字相同。
     """
     payload: dict[str, Any] = {
         "source_id": source_id, "raw_sha256": raw_sha, "recipe_sha256": recipe_sha,
@@ -596,7 +592,7 @@ def verify_snapshot_manifest(source: Any, snapshot: SourceSnapshot) -> None:
 
     查询时核对文件用的期望哈希取自 source_snapshots.db_sha256 这个库列。有人同时改了库文件和库列（改成与
     文件一致的假值），文件哈希核对照样通过；快照清单是内容寻址的工件（artifact_store.load 会复验内容哈希），
-    改不了，所以再拿它交叉核对一次（P3-SPEC 2.9）。没有清单的快照（单期）不在此列。清单取不回来、内容哈希
+    改不了，所以再拿它交叉核对一次。没有清单的快照（单期）不在此列。清单取不回来、内容哈希
     不符、没有 union.db_sha256、快照 id 对不上，一律按不一致处理：证据链断了就不能当作没事。
     """
     mid = str(getattr(snapshot, "manifest_artifact", None) or "").strip()
@@ -909,7 +905,7 @@ _BUILD_CONFLICT = ("导入失败：服务端已有的同版本数据文件与登
 
 
 class Placed(NamedTuple):
-    """_publish_file 的结果。按前两项解包和期 1 一样：(库文件 sha256, 是否复用了已有文件)。"""
+    """_publish_file 的结果。按前两项解包得到 (库文件 sha256, 是否复用了已有文件)。"""
 
     sha: str
     #: 最终路径上的文件算作已有构建的那一份（含「恢复」）：发布失败时不删它
@@ -959,7 +955,7 @@ def _publish_file(tmp: Path, final: Path, expected_sha: str | None,
     - E 等于 R（有记录），或者没有记录而 E 等于 T：复用。后者是「上次发布到一半进程没了」的崩溃恢复；
     - 有记录、E 不等于 R、而 T 等于 R：同一构建按同样的输入确定地重建出了登记的那份（执行器、物化都是确定的），
       把已有文件挪进隔离区、link 临时库，结果算作复用并记 restored，日志写 WARNING。0 字节的残骸、被改过的
-      文件都不能冒充登记的版本，但也不该让同一个文件永远传不上去（期 1 这里一律 500）；
+      文件都不能冒充登记的版本，但也不该让同一个文件永远传不上去；
     - 没有记录、E 不等于 T：没人登记的孤儿文件（本来就会被启动清理删掉），同样挪进隔离区再 link，restored=False；
     - 有记录、E、T 都不等于 R：PublishError(code="build_conflict")，什么都不动。
 
@@ -1116,13 +1112,13 @@ async def publish_build(
     snapshot_fields: dict[str, Any] | None = None,
     activation: dict[str, Any] | None = None,
 ) -> ImportResult:
-    """把一个建好的临时库发布成数据源的新版本并启用。期 1 的上传和期 2 的配方提交都走这里。
+    """把一个建好的临时库发布成数据源的新版本并启用。简单上传和配方提交都走这里。
 
     1. 进锁后先确认临时库在且非空：settle_journal 的 sqlite3.connect 碰到不存在的文件会新建一个空库，
        不先查就会把空库当成新版本发布出去（PublishError code=trial_missing）。
     2. 原件：raw 给了就存档；为 None 时原件必须已在存档里（配方导入暂存时存过），否则 raw_missing。
     3. 发布库文件：落盘、（给了 expected_db_sha256 就先比哈希，code=trial_tampered）、link 到构建路径、0444。
-    4. 写构建记录（复用时照期 1 的规则）；schema_cache_for(view, info) 返回要冻结进快照的表结构。
+    4. 写构建记录（复用时原有规则）；schema_cache_for(view, info) 返回要冻结进快照的表结构。
        它在库文件落位之后、写任何导入记录之前调用：配方导入在这里写导入清单，这时导入 id、快照 id、
        序号、实际发布的库哈希都已确定。
     5. 写导入记录（import_fields 写进新列）、快照，旧的 active 导入置 superseded。
@@ -1133,10 +1129,10 @@ async def publish_build(
     7. 写一行 snapshot_activations（activation 给了就按它，默认 kind=commit）；加入数据源、切指针、提交。
        之后回收一次（失败只记日志）。
 
-    snapshot_fields（期 3）：{"mode", "recipe_id", "recipe_sha256"}。mode=accumulate 时快照 id 带上目标配方的哈希
+    snapshot_fields：{"mode", "recipe_id", "recipe_sha256"}。mode=accumulate 时快照 id 带上目标配方的哈希
     （snapshot_id 的说明），单期的累积快照（first、restart）也走这里；快照记录写 mode、recipe_id（没给时取
     import_fields 的 recipe_id）、activated_at。不加 expected_current：配方提交的 before_commit 已在锁内判 base_changed，
-    简单上传照期 1 的语义，后提交的为准。
+    简单上传时，后提交的为准。
 
     任何一步失败（包括 before_commit 抛的异常）都回滚，删掉这次 link 出来的库文件和这次新存的原件，
     指针不动，异常原样抛出。**tmp_db 一律被消耗**：成功时 link 走，失败时也删，调用方不能指望它还在。
@@ -1327,7 +1323,7 @@ async def publish_upload(
         raise
 
     async def schema(view: SourceView, info: PublishInfo) -> dict[str, Any]:
-        # 经模块里的旧名调用：期 1 的测试按这个名字替换探查，模拟发布到一半失败
+        # 经模块里的旧名调用：已有测试按这个名字替换探查，模拟发布到一半失败
         cache = await _introspect_view(view, info.report)
         _check_probe(cache, info.report, source_id)
         return cache
@@ -1340,7 +1336,7 @@ async def publish_upload(
 
 
 # --------------------------------------------------------------------------
-# 期 3：多期快照的发布、启用旧快照（回滚）
+# 多期快照的发布、启用旧快照（回滚）
 # --------------------------------------------------------------------------
 
 _BASE_CHANGED = "数据源的当前版本已被更新，请刷新版本列表后重试"
@@ -1384,7 +1380,7 @@ class NewImport:
 class SnapshotInfo:
     """publish_snapshot 交给 schema_cache_for 的发布结果：库文件已经落位，记录还没写。
 
-    WP-5 在 schema_cache_for 里写导入清单和快照清单。db_sha256 是这一期**实际发布（或复用）**的构建库哈希，
+    导入流程在 schema_cache_for 里写导入清单和快照清单。db_sha256 是这一期**实际发布（或复用）**的构建库哈希，
     union_db_sha256 是实际发布（或复用）的并集库哈希，清单取这里的。
     """
 
@@ -1490,7 +1486,7 @@ async def publish_snapshot(
     schema_cache_for: SnapshotSchemaFor, before_commit: BeforeCommit | None = None,
     activation: dict[str, Any] | None = None,
 ) -> SnapshotPublish:
-    """把一组导入发布成数据源的新快照并启用（P3-SPEC 2.6 发布）。累积提交、移除某一期、作废接受都走这里；
+    """把一组导入发布成数据源的新快照并启用。累积提交、移除某一期、作废接受都走这里；
     单期而且快照库就是那一期构建库的提交照旧走 publish_build。
 
     imports 按统计期排序（含新导入的 id）；union 为 None 时快照库就是 imports 里唯一那一期的构建库（这次的
@@ -1508,7 +1504,7 @@ async def publish_snapshot(
        - 已回收：复活。并集文件被回收删了的，第 2 步已经用这次的临时文件 link 回来，哈希必须等于登记的
          db_sha256（物化是确定的），否则 build_conflict；清掉快照和并集构建的回收标记（snapshot_revived）。
        复用、复活都用已有快照冻结的表结构，不调 schema_cache_for。
-    4. 新快照：schema_cache_for(view, info) 返回要冻结的表结构（WP-5 在这里写导入清单和快照清单；返回值里的
+    4. 新快照：schema_cache_for(view, info) 返回要冻结的表结构（在这里写导入清单和快照清单；返回值里的
        snapshot_manifest 记进快照的 manifest_artifact 索引列），再写构建记录（新的才写）、导入记录、快照记录。
     5. 状态：快照里的各期置 active，其余 active 的置 superseded；目标配方置 active。
     6. before_commit(新导入 id 或 None, 快照 id)：同一事务、锁内，pointer 还没切。之后写 snapshot_activations、
@@ -1630,7 +1626,7 @@ async def publish_snapshot(
             reused_snap = revived = False
             if existing is not None:
                 # 3. 快照 id 已存在：id 相同则内容必然相同。对不上说明 id 规则被破坏了（不应出现）。
-                # 期 3 之前的快照没记 recipe_id，按最后一期导入的算（9.6）
+                # 旧版快照没记 recipe_id，按最后一期导入的算（9.6）
                 had_recipe = existing.recipe_id or (rows[imports[-1]].recipe_id if imports[-1] in rows else None)
                 same_recipe = (had_recipe or None) == (recipe_id or None)
                 if not same_recipe and had_recipe and str(recipe_sha256 or "").strip():
@@ -1765,7 +1761,7 @@ async def publish_snapshot(
 
 
 def mask_lost(source_options: dict[str, Any] | None, schema_cache: dict[str, Any] | None) -> list[str]:
-    """数据源当前的遮罩列里，在这份表结构（快照冻结的 schema_cache）各表的列名中都找不到的（P3-SPEC 7.1）。
+    """数据源当前的遮罩列里，在这份表结构（快照冻结的 schema_cache）各表的列名中都找不到的。
 
     遮罩按列名生效（不分大小写，同 recipe_imports、evidence 的比法）：回滚到列名不同的版本，遮罩会悄悄失效，
     证据面板和裁判摘录会显示本该遮罩的值。启用、移除、作废之前拿它和目标版本比，丢失的要人确认。
@@ -1798,7 +1794,7 @@ async def activate_snapshot(
     kind: str = "activate", reason: str | None, signed_by: str | None,
     import_id: str | None = None, ack_mask_lost: list[str] | None = None,
 ) -> str:
-    """启用一个还保留着的旧快照（回滚），在版本存储锁内原子完成。返回原来的当前快照 id（P3-SPEC 7.2）。
+    """启用一个还保留着的旧快照（回滚），在版本存储锁内原子完成。返回原来的当前快照 id。
 
     1. require_store_writable()；select 重读数据源：不是上传源 not_upload_source；当前快照不等于
        expected_current 就 base_changed（确认框按旧的当前版本给的，不能照旧切过去）；
@@ -1806,7 +1802,7 @@ async def activate_snapshot(
        文件哈希等于登记值并与快照清单一致（每次都算，snapshot_tampered）、不含作废接受的导入（contains_revoked）；
        遮罩列丢失的集合不为空时必须等于 ack_mask_lost（mask_lost）；
     3. 切 current_snapshot_id、schema_cache 换成快照冻结的那份、database 换成快照库路径（只作显示）、
-       current_recipe_id 换成快照的 recipe_id（期 3 之前的快照取最后一期导入的；简单导入为 None，源回到简单导入）；
+       current_recipe_id 换成快照的 recipe_id（旧版快照取最后一期导入的；简单导入为 None，源回到简单导入）；
     4. 快照里的各期导入置 active、其余 superseded；目标配方置 active、其余 superseded；
     5. 写 activated_at 和一行 snapshot_activations（kind、import_id、理由、署名）；提交；
     6. 失效引擎缓存。
@@ -1883,12 +1879,12 @@ async def activate_snapshot(
 # 暂存区：结束、瘦身、过期、原件的存与放
 # --------------------------------------------------------------------------
 
-#: 暂存区多久不提交就过期（D9 未拍板，推测；常量可调）
+#: 暂存区多久不提交就过期
 STAGING_TTL = timedelta(days=7)
 #: 结束（瘦身）后的暂存区行保留多久。之后由回收删掉：用量和同意记录已经抄进配方表和导入清单
 STAGING_KEEP_CLOSED = timedelta(days=90)
-#: 配方源保留最近几次导入的原件（按 seq，被替换的也算）。期 3 的「破坏性变更用新配方重放历史原件」、
-#: 解析器升级的回归重放都要用到历史原件；构建库照常回收，需要时按原件重建。N 的取值待拍板
+#: 配方源按 seq 保留最近几次导入的原件，被替换的也算。破坏性变更和解析器升级时可以重放历史原件。
+#: 构建库照常回收，需要时按原件重建。
 RECIPE_RAW_KEEP = 12
 STAGING_OPEN = ("drafting", "trialed", "rejected")
 STAGING_CLOSED = ("committed", "discarded", "expired")
@@ -1899,7 +1895,7 @@ STAGING_SLIM: dict[str, Any] = {
     "scan": None, "grid_preview": None, "facts": None, "drafts": None, "trial": None,
     "answers_base": None, "cards": [], "questions": [], "draft_problems": [], "draft_partial": False,
     "answers": {}, "recipe_problems": [], "context_inputs": {}, "trial_key": None, "trial_path": None,
-    # 期 3：修改记录（含撤销用的旧 answers_base）、丢弃的回答、重新起草的哈希。提交前修改记录已抄进导入清单
+    # 修改记录（含撤销用的旧 answers_base）、丢弃的回答、重新起草的哈希。提交前修改记录已抄进导入清单
     "edits": [], "answers_dropped": [], "redraft_sha256": None,
 }
 
@@ -2140,7 +2136,7 @@ async def retire_source(session: AsyncSession, source_id: str) -> None:
 
 @dataclass
 class RawPurge:
-    """清除原件的结果。按两元组解包得到 (是否删了文件, 一并标成已清除的其他导入记录)，和期 1 一样。"""
+    """清除原件的结果。按两元组解包得到 (是否删了文件, 一并标成已清除的其他导入记录)。"""
 
     deleted: bool
     others: list[TableImport]
@@ -2249,7 +2245,7 @@ async def gc(session: AsyncSession) -> None:
       RECIPE_RAW_KEEP 次导入的原件（被替换、构建已回收的也留着原件，重放要用）；
     - 已结束的暂存区留下的原件没人要了就删，留下的试运行库也删（放弃、删源时没来得及删的）。
 
-    期 3 又多了几条：
+    又多了几条：
     - 受保护的快照再加上每个（还在的）源在当前快照、被运行引用的快照之外，按 coalesce(activated_at, created_at)
       倒序的前 SNAPSHOT_KEEP 个：回滚要有东西可回。受保护快照里的各期导入、它们的构建、并集构建（经 kept_paths）、
       原件都受保护；
@@ -2306,7 +2302,7 @@ async def gc(session: AsyncSession) -> None:
             if snap.retired_at is None:
                 snap.retired_at = now
                 touched_sources.add(snap.source_id)
-            # 期 1 的快照库就是构建库，由下面的构建处理；以后「按期累积」物化出的独立文件在这里删
+            # 简单导入的快照库就是构建库，由下面的构建处理；以后「按期累积」物化出的独立文件在这里删
             if snap.db_path not in build_paths and snap.db_path not in kept_paths:
                 files.append(snap.db_path)
         for build in builds:
@@ -2357,7 +2353,7 @@ async def gc(session: AsyncSession) -> None:
 
 
 def _snapshot_time(snap: SourceSnapshot) -> datetime:
-    """快照最近一次成为当前版本的时刻；期 3 之前的快照没有 activated_at，按 created_at。"""
+    """快照最近一次成为当前版本的时刻；旧版快照没有 activated_at，按 created_at。"""
     at = snap.activated_at or snap.created_at
     if at is None:
         return datetime.min.replace(tzinfo=timezone.utc)
@@ -2369,7 +2365,7 @@ def _recent_snapshots(snaps: list[SourceSnapshot], live_sources: set[str], prote
     还没回收的前 SNAPSHOT_KEEP 个快照。
 
     protected 里的不占名额：它们本来就不回收，占了名额，界面上「除当前版本和被运行引用的版本外，保留最近 3 个」
-    就成了假话（用户定案 P3-3）。已回收的也不参与排名：回收不会把它们复活（那是 publish_snapshot 的事），排进来
+    就成了假话。已回收的也不参与排名：回收不会把它们复活（那是 publish_snapshot 的事），排进来
     只会挤掉还能用的。已删除的源不保留：删源之后只有被运行引用的版本还留着。
     """
     by_source: dict[str, list[SourceSnapshot]] = {}

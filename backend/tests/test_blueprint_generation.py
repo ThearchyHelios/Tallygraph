@@ -1,4 +1,4 @@
-"""蓝图和关节的生成落地（docs/design/normal-user-apps.md N2、N3、§3.4）、蓝图的存与留痕、查看口径（look caliber）。
+"""蓝图和关节的生成落地、蓝图的存与留痕、查看口径（look caliber）。
 
 - TemplateApplier 只收 fill_joint，只收这一组里模板声明过的生成关节；改别的位置、别组的关节、用别的操作一律拒绝并照实
   交回（自查时交回模型一次、交付时列给人看）；

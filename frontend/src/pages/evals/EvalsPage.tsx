@@ -9,7 +9,7 @@ import { SuiteDetail } from './SuiteDetail'
 import { SuiteList } from './SuiteList'
 
 /**
- * 评测（顶级导航「评测」，搭建者以上可见；docs/design/next-round/01 第 18 项、评测-D8）。地址：
+ * 评测（顶级导航「评测」，搭建者以上可见）。地址：
  *
  * - /evals 题集列表；/evals/signals 口径命中与重复度；/evals/snapshots 目录快照与影子起草（三个页签）；
  * - /evals/suites/:id 一个题集（题目、评测记录；?add=1&question=… 打开加题并带上问法）；

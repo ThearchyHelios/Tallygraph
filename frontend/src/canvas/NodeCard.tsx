@@ -227,7 +227,7 @@ function reportStampTitle(r: ReportStamp): string {
     n(st.unverified_entities) ? `无法核实的名称 ${formatNumber(n(st.unverified_entities))} 个（仅标注，不计入）` : '',
     uncited ? `未附依据的结论句 ${formatNumber(uncited)} 句${r.claims === 'require_citation' || r.claims === 'judge'
       ? '（计入缺口）' : '（结论句策略不要求，不计入）'}` : '',
-    // 结论句裁判（四期）：模型的判断，不计入章上的两个数
+    // 结论句裁判：模型的判断，不计入章上的两个数
     r.claims === 'judge' && claimsLine(st) ? `${claimsLine(st)}（模型判断，非确定，不计入）` : '',
     '完整清单见记录页中本次运行的「证据」页签',
   ].filter(Boolean).join('\n')

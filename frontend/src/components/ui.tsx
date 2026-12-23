@@ -958,7 +958,7 @@ export type NoticeTone = 'warn' | 'err' | 'info'
  * 页面里的提示条：一句结论加可选的细节（children），按语气配色和图标。info 是 status（读屏礼貌播报），
  * warn / err 是 alert。attr 原样挂到根节点上，给检查脚本定位（data-wizard-notice 之类）。
  *
- * 原来是导入向导的局部组件，期 3 的修复面板、累积计划和版本页都要用，挪到这里共用，不各造一份
+ * 导入向导、修复面板、累积计划和版本页共用此组件。
  */
 export function Notice({ tone, children, attr, className }: {
   tone: NoticeTone; children: ReactNode; attr?: Record<string, string>; className?: string

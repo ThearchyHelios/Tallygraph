@@ -1,4 +1,4 @@
-"""配方静态校验的期 3 改动（WP-2，P3-SPEC 2.2、3.3、9.2）：按期累积的资格、沿用已确认的常量（L3）、认领只查改动过的
+"""配方静态校验：按期累积的资格、沿用已确认的常量、认领只查改动过的
 部分、period_literal 的扩展范围、忽略规则的 ignore_conflict / ignore_duplicate。
 
 只用契约里的参考配方（flow_recipe.json）和手写的小配方，不读 Excel。每条规则一正一反。
@@ -83,7 +83,7 @@ def test_accumulate_list_table_message_does_not_promise_future_versions():
 
 
 # ==========================================================================
-# 3.3 沿用已确认的常量（L3）
+# 3.3 沿用已确认的常量
 # ==========================================================================
 
 
@@ -96,12 +96,12 @@ def d09(pick: str = "日间") -> dict:
 
 
 def test_const_rule_a_candidate_word_still_passes():
-    # (a) 期 2 原规则：pick 是新标题的候选词（「日间分」）
+    # (a) 旧版原规则：pick 是新标题的候选词（「日间分」）
     assert codes(d09("日间分"), origin="manual") == []
 
 
 def test_const_rule_a_negative_without_base():
-    # 没有 base、不是重放：沿用「日间」不在候选词里，照期 2 报 const_not_candidate
+    # 没有 base、不是重放：沿用「日间」不在候选词里，照旧版报 const_not_candidate
     assert codes(d09(), origin="manual") == [("const_not_candidate", f"{SEG}/1/const/时段类别/pick")]
 
 
@@ -164,7 +164,7 @@ def test_unchanged_measures_do_not_check_claims_with_base():
     f_ne = Fact("F1", "not_equal_sum", "客流汇总", F2.text, dict(F2.detail))
     facts = DraftFacts(facts=[f_ne])
     assert codes(r, facts=facts, origin="manual", base=flow()) == []
-    # 没有 base（首次导入）照期 2 全查
+    # 没有 base（首次导入）照旧版全查
     got = codes(r, facts=facts, origin="manual")
     assert ("fact_claim_mismatch", "/relations/0/claims") in got
 

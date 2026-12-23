@@ -6,20 +6,18 @@
 - 待办派给的人自己的渠道（范围是 user、owner_id 是他的用户 id；开了登录才有）。
 同一个渠道只推一次。待办改派、升级、催办都是「有一条待办要你处理」，订阅了 task.opened 的渠道一并收到。
 
-消息里只放标题、状态、链接（P4，沿用定时任务 Webhook 的规矩）：不放报告里的数字，待办的标题用节点在图上的名字
+消息里只放标题、状态、链接（沿用定时任务 Webhook 的规矩）：不放报告里的数字，待办的标题用节点在图上的名字
 （搭图时起的），不用按运行数据渲染出来的那一句。链接要有对外访问地址（环境变量或设置，core/public_url.py）才有。
 
 推送放在后台（spawn）：接收端挂住时超时加重试要几十秒，不能拖着开待办、运行收尾。测试用 drain 等它们推完。
 
-事件只在这里登记（EVENTS，总方案 X6）：每个事件一行，名字、界面上的叫法（前端 lib/terms.ts 的 NOTIFY_TEXT.eventLabel
+事件只在这里登记（EVENTS）：每个事件一行，名字、界面上的叫法（前端 lib/terms.ts 的 NOTIFY_TEXT.eventLabel
 逐字一致，test_notify_events 对照）、推给哪几条路（scopes：global 全局渠道自己订阅、user 相关的人自己的个人渠道、app 应用
 版本 spec.notify 的订阅）。_channels 只走登记了的路，没登记的事件推不出去；接口按 scopes 收订阅，设置页和应用的通知按
-GET /api/notify/events 列。scopes 是空的，是登记了、还没有推送的事件：不收订阅、界面上不列——勾了却收不到，就是「看着
-生效、其实没生效」（个人渠道勾了实例结束、失败却收不到，04-对外集成与触达 B1，就是这么错的）。本轮第 1 波把六个新事件
-一次登记好；实现推送的那一块写自己的 notify_*，只改自己那一行的 scopes，不再改这张表的别处、也不再改前端的叫法表：几块
-并行改同一处必然冲突。以前存下的订阅不按 scopes 重新核对（api/notify._validated 只核对新勾的）。
+GET /api/notify/events 列。scopes 为空表示事件已登记但尚未开放推送，接口不收订阅，界面也不列出。
+以前存下的订阅不按 scopes 重新核对（api/notify._validated 只核对新勾的）。
 
-消息的结构，新事件一律照这个写（P4、D9）：标题、状态、条数、链接，外加编号（#前 6 位）和搭建时起的名字（应用、工作流、
+消息的结构，新事件一律照这个写：标题、状态、条数、链接，外加编号（#前 6 位）和搭建时起的名字（应用、工作流、
 节点在图上的名字，题集、数据源、访问密钥的名字）。条数说的是有几件事要处理（几个变化、通过几题、几条待办），可以放。
 不放：报告和答案里的数（金额、比例、差值、期望值），表名、列名、取值（码值、样例行），SQL，按运行数据渲染出来的句子。
 接收端是群机器人、外部系统，消息出了这个服务就不归遮罩管了。
@@ -68,7 +66,7 @@ EVENTS: dict[str, Event] = {
     "action.unknown": Event("动作结果未知", _EVERY),
     # 个人应用提交审核之后，搭建者发布了或退回了（docs/design/normal-user-apps.md N7）：发给提交人，不归哪个应用
     "review.done": Event("我提交审核的应用有结果", ("global", "user")),
-    # ---- 本轮登记的（总方案 X6）：scopes 为空的还没有推送；实现推送的那一块只改自己这一行的 scopes，消息照模块说明的规矩 ----
+    # ---- scopes 为空的事件尚未开放订阅 ----
     # 数据源有要处理的结构 / 取值变化（03 B3）：只推 severity 为 action 的，按源汇总；源名、各级别条数、链接
     "source.changed": Event("数据源有变化要处理", ("global",)),
     # 口径升版后召回重算，数真变了（02 第 7 项，notify_recall）：答案的主人有 recall 待办；推全局渠道和答案主人自己的个人
@@ -260,7 +258,7 @@ async def _where(session: Any, run: Run | None) -> str:
     return f"工作流「{run.workflow_name}」" if run.workflow_name else ""
 
 
-#: 管理员开了「默认发邮件给待办处理人」（设置 mail.default_for_assignees，04 细案 B2、集成-I5）之后，给哪些人自动建过个人
+#: 管理员开了「默认发邮件给待办处理人」（设置 mail.default_for_assignees）之后，给哪些人自动建过个人
 #: 邮件渠道：设置表里一行 {用户 id: 建的时间}（通知自己记的账，键的开头同 notify/digest.STATE_PREFIX，设置接口不列）。只在
 #: 第一次派到待办时建一次——本人删掉了就是不要，不再替他建回来
 MAIL_AUTO_KEY = "notify_state:mail_auto"
@@ -475,7 +473,7 @@ async def notify_run(run_id: str, event: str) -> int:
 
 async def notify_review(task_id: str, decision: str, *, owner: str, name: str, app_id: str | None) -> int:
     """个人应用提交审核有了结果（review.done，N7）：通知提交人——他自己订阅了这件事的个人渠道，加上订阅了它的全局渠道。
-    消息里只有应用名和结论，不放应用里的数（P4）。app_id 是链接过去的应用：发布了的是正式应用，退回的是他的个人应用。"""
+    消息里只有应用名和结论，不放应用里的数。app_id 是链接过去的应用：发布了的是正式应用，退回的是他的个人应用。"""
     event = "review.done"
     async with SessionLocal() as session:
         channels = await _channels(session, event, None, [owner])
@@ -532,7 +530,7 @@ async def notify_source_changed(source_id: str) -> int:
     """数据源有要处理的变化（source.changed，03 B3 ④、目录-D9）：只推还要人看（开着、知道了还没处理）的「要处理」级变化，
     按源汇总；消息里只有源名、各级别条数和链接，不放表名、列名、取值。探查、剖析任务结束时有新的「要处理」变化才调。
 
-    只推全局渠道（按源汇总，不归哪个人）；链接落到数据目录页的「变化」标签页（第 4 波 W4-d 有了这个标签页才打开订阅）。"""
+    只推全局渠道（按源汇总，不归哪个人）；链接落到数据目录页的「变化」标签页。"""
     from app.data import source_changes
     from app.db.models import DataSource
 
@@ -560,8 +558,8 @@ async def notify_source_changed(source_id: str) -> int:
 
 async def notify_eval(eval_run_id: str, event: str, *, passed: int, graded: int, regressed: int) -> int:
     """定时评测的通知（eval.regressed 有一道题从通过变成不通过、eval.failed 没评完：失败、到了上限、止损）。只推订阅了它的
-    全局渠道。消息里只有题集名、状态、通过几题、退步几题、评测编号和链接（细案 01 做法 15、总方案 X6）：不放期望值、答案里的数、
-    题目原文。链接去这次评测的详情页（/evals/runs/{评测 id}：进度、逐题结果、和上一次比；第 4 波评测页上线之前是定时任务的
+    全局渠道。消息里只有题集名、状态、通过几题、退步几题、评测编号和链接：不放期望值、答案里的数、
+    题目原文。链接去这次评测的详情页（/evals/runs/{评测 id}：进度、逐题结果、和上一次比；评测页上线之前是定时任务的
     触发历史），退步的那几题在详情页上点得开。"""
     from app.db.models_eval import EvalRun, EvalSuite
 
@@ -593,7 +591,7 @@ async def notify_eval(eval_run_id: str, event: str, *, passed: int, graded: int,
 
 
 # --------------------------------------------------------------------------
-# 每天的待办汇总、访问密钥快到期（04 细案 B3）：什么时候推由 notify/digest.py 在调度循环里定，这里只拼消息、推送
+# 每天的待办汇总、访问密钥快到期：什么时候推由 notify/digest.py 在调度循环里定，这里只拼消息、推送
 # --------------------------------------------------------------------------
 
 #: 汇总里最多列几条
@@ -614,7 +612,7 @@ def _local(moment: Any) -> str:
 async def notify_digest(user_id: str) -> int:
     """给一个人发今天的待办汇总（task.digest）：只推他自己订阅了这件事的个人渠道。没有待办不发（不每天发一条「0 条」）。
 
-    内容（P4、X6）：条数、最早的时限、最多 DIGEST_ITEMS 条（节点在图上的名字，加所在应用和时限）、去待办箱的链接；不放按运行
+    内容：条数、最早的时限、最多 DIGEST_ITEMS 条（节点在图上的名字，加所在应用和时限）、去待办箱的链接；不放按运行
     数据渲染出来的待办标题。「派给我的」和待办箱同一个判断（process/tasks._mine）。返回推了几个渠道。"""
     from app.auth import current_mode
     from app.auth.sessions import principal_of

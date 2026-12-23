@@ -7,7 +7,7 @@ const C = ANALYSIS_TEXT.compare
 
 /**
  * 分析卡区（engine/compare._analyses）：两次运行的分析卡按节点和分析项对齐，一项一行——算子的叫法、两次的判定语、变了没有。
- * 只列出两次的判定，不拆变化来源（方案 W1-c 的最小可用）。判定语、判定都是服务端给的原样；变化（same / verdict / phrase /
+ * 只列出两次的判定，不拆变化来源。判定语、判定都是服务端给的原样；变化（same / verdict / phrase /
  * added / removed）是服务端比出来的，界面只按它挑颜色。两次运行都没有分析卡（老服务端没有这一项）时不画这一区
  */
 export function Analyses({ analyses }: { analyses?: RunCompareAnalysis[] }) {

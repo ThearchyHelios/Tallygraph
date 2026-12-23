@@ -10,7 +10,7 @@ import {
 import { ReconcileDialog, ReconcileResults } from './LedgerReconcile'
 
 /**
- * 问数据轮次底部的口径账本（docs/design/next-round/02-口径账本.md 做法 11）：一行摘要（「3 个数来自口径「周销售」v3，
+ * 问数据轮次底部的口径账本：一行摘要（「3 个数来自口径「周销售」v3，
  * 1 个数是这次的推理」）和对应的动作——整题等价时按口径正式出具（能自动的写正在自动出具），有相关口径时对账；
  * 正式出具的结果（自动的、一键的）挂在轮次下面、点开去运行；对过的账一张结果卡片，三个数各自点得开，卡里写「差在哪」、
  * 问说明有没有帮助（说明有用 / 看不懂）。答案身上的召回标记（「已按口径「X」vN 核对，不影响」、依据有变、说的是这个答案的
@@ -21,7 +21,7 @@ import { ReconcileDialog, ReconcileResults } from './LedgerReconcile'
  * 能不能自动、不能的原因都是服务端给的；摘要只是把主报告里服务端标好的数按标签数一数、写出是哪份口径。
  */
 
-/** 摘要认的标签。分析结论的数不和口径比对（00-总方案 D11），但外部常量、规则派生、评估值要照实计数 */
+/** 摘要认的标签。分析结论的数不和口径比对，但外部常量、规则派生、评估值要照实计数 */
 const COUNTED_KINDS = ['caliber', 'external', 'derived', 'assessed', 'related', 'reasoning', 'unknown'] as const
 type CountedKind = (typeof COUNTED_KINDS)[number]
 const counted = (kind: unknown): kind is CountedKind => (COUNTED_KINDS as readonly unknown[]).includes(kind)

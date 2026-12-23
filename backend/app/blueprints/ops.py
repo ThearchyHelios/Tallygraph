@@ -10,7 +10,7 @@
 - 选模板只走 bp_template：记下模板和版本，按模板预置还没填的卡片（来源记「模板默认」、状态「待确认」）。
 
 「谁能看」（access）和写回的「结果不明时谁去核实」（/writeback/reconciler）只收用户的操作：授权、派活给谁是人的决定，
-助手提的没有「待确认」可挂（P2）。
+助手提的没有「待确认」可挂。
 落地前后都按 agentlab.blueprint/1 的形状核一遍（spec.parse_blueprint），不合形状的一律拒。
 """
 from __future__ import annotations
@@ -287,7 +287,7 @@ def _threshold(value: Any, spec: dict[str, Any]) -> Any:
 
 
 def _field_spec(value: Any, spec: dict[str, Any], name: str = "x") -> Any:
-    """「填什么」的一个字段：agentlab.form/1 的一个属性，另可写 required（是否必填）。按表单同一份规则核（P5）。"""
+    """「填什么」的一个字段：agentlab.form/1 的一个属性，另可写 required（是否必填）。按表单同一份规则核。"""
     from app.apps.forms import validate_form_schema
 
     if not isinstance(value, dict):
@@ -302,7 +302,7 @@ def _field_spec(value: Any, spec: dict[str, Any], name: str = "x") -> Any:
 
 
 def _capability(value: Any, _spec: dict[str, Any]) -> Any:
-    """写回的目标：能力登记里效果为写入的能力（写外部系统只经调用工具节点，总方案 A5）。读进程内快照，不查库。"""
+    """写回的目标：能力登记里效果为写入的能力（写外部系统只经调用工具节点）。读进程内快照，不查库。"""
     from app.capabilities.registry import cached_view, writes_externally
 
     name = str(value or "").strip()

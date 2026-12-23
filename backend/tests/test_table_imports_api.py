@@ -1,4 +1,4 @@
-"""按配方导入的接口（期 2，WP-5c）：真管线的端到端，加上用假 Pipeline 测的接口形状与错误码。
+"""按配方导入的接口：真管线的端到端，加上用假 Pipeline 测的接口形状与错误码。
 
 真管线（default_pipeline）跑「结构仿照客流表」的合成夹具（tests/fixtures/xlsx/flow.py，假名、随机数）：
 - 暂存 → 规则起草 → 回答问题 → 改表名（PUT）→ 试运行 → 提交；
@@ -51,7 +51,7 @@ async def client():
         yield c
 
 
-def unique(prefix: str = "wp5c") -> str:
+def unique(prefix: str = "recipe_import") -> str:
     return f"{prefix}_{letters(10)}"
 
 
@@ -113,7 +113,7 @@ async def first_import(client, name: str, seed: int = 1) -> dict[str, Any]:
     assert resp.status_code == 201, resp.text
     st = resp.json()
     sid = st["id"]
-    # 期 3：q_mode（这份报表每期怎么更新）答「每期替换」，与参考配方的哈希一致（P3-SPEC 12.0、1.5）
+    # q_mode（这份报表每期怎么更新）答「每期替换」，与参考配方的哈希一致
     answers = {q["id"]: {"value": "register" if q["id"].startswith("q_relation")
                          else "replace" if q["id"] == "q_mode" else "null"}
                for q in st["questions"]}
@@ -169,7 +169,7 @@ async def test_real_pipeline_first_import_stage_draft_answer_trial_commit(client
     assert [q["id"] for q in st["questions"]] == qids, "问题集合按起点配方生成，回答不改变它"
     answered = st["answers"]
 
-    # 改表名（PUT）：起点换成它；与参考配方逐字相同。期 3（第 8 节遗留项 2）：PUT 进来的配方已经体现了之前的
+    # 改表名（PUT）：起点换成它；与参考配方逐字相同。PUT 进来的配方已经体现了之前的
     # 回答，回答照旧保留（与新起点一致），没有被丢弃的回答
     resp = await client.put(f"/api/datasources/imports/{sid}/recipe",
                             json={"recipe": rename_wide(st["recipe"], "客流汇总_按日", "日客流")})
@@ -335,7 +335,7 @@ async def test_real_pipeline_same_file_again_is_unchanged(client):
 
 
 async def test_real_pipeline_changed_context_input_invalidates_earlier_trial_id(client):
-    """trial_key 含人工录入（WP-5c：改配方、改录入后失效）：同一配方、同一统计期换了署名再试运行，trial_id
+    """trial_key 含人工录入：同一配方、同一统计期换了署名再试运行，trial_id
     必须换；拿前一次（另一份录入）的 trial_id 提交返回 409 trial_required，不能发布成最新那次的结果。"""
     raw, fn = flow_workbook(AUG, 31, seed=1201, variant="noperiod")
     resp = await stage(client, unique(), raw, fn)

@@ -1,8 +1,8 @@
-"""期 3 接口的错误码与遗留项（WP-5，P3-SPEC 9.1、第 8 节遗留项 1、5）：真管线、经 HTTP。
+"""接口的错误码与异常恢复：真管线、经 HTTP。
 
-- 遗留项 1（接口部分）：重传撞上被改过的构建文件，用这次的文件恢复（build_restored=true）；记录的哈希也被改掉时
+- 重传撞上被改过的构建文件，用这次的文件恢复（build_restored=true）；记录的哈希也被改掉时
   409 build_conflict、指针不动。/upload 和配方提交各一例；
-- 遗留项 5（接口部分）：另一个进程占着版本存储的守卫时，写版本存储的接口一律 503 store_unavailable（body 照样是
+- 另一个进程占着版本存储的守卫时，写版本存储的接口一律 503 store_unavailable（body 照样是
   {detail, code}），只读的查询照常，过期处理跳过不抛；
 - 修改请求的形状（edit_invalid）、PUT 的 origin、redraft_mismatch、undo_stale、试运行的 part_tampered / part_missing、
   提交的 union_tampered、清除原件的机读码。
@@ -27,13 +27,13 @@ from app.db.base import SessionLocal
 from app.db.models import DataSource, ImportStaging, SourceSnapshot, TableBuild, TableImport
 from tests.fixtures.xlsx.drift import DRIFT_CASES, OCT, SEP
 from tests.fixtures.xlsx.flow import flow_workbook
-from tests.test_table_imports_api_p3 import (  # noqa: F401 - client、store 是夹具
+from tests.test_table_import_repairs_api import (  # noqa: F401 - client、store 是夹具
     API, XLSX, client, commit, db_get, first_import, reupload, store, trial, unique,
 )
 
 
 def sheet_bytes(seed: int) -> bytes:
-    """一份最简单的表格（期 1 的简单上传用）：表头加两行，数字随机。"""
+    """一份最简单的表格（旧版简单上传用）：表头加两行，数字随机。"""
     import random
 
     rnd = random.Random(seed)
@@ -58,7 +58,7 @@ def corrupt(path: Path, data: bytes = b"") -> None:
 
 
 # ==========================================================================
-# 遗留项 1：被改过的构建文件（接口部分）
+# 被改过的构建文件（接口部分）
 # ==========================================================================
 
 
@@ -111,7 +111,7 @@ async def test_recipe_commit_restores_a_tampered_build_and_reports_build_restore
 
 
 # ==========================================================================
-# 遗留项 5：只读进程（接口部分）
+# 只读进程（接口部分）
 # ==========================================================================
 
 _HOLD = """
@@ -202,11 +202,11 @@ async def test_read_only_process_refuses_activate_and_commit_keeps_the_trial(cli
 async def test_read_only_process_refuses_version_and_edit_writes_before_doing_any_work(client, held_guard, store,
                                                                                     monkeypatch):
     """只读进程：移除一期（要物化）、作废接受（累积模式，要物化）、edits/apply、edits/undo、POST /{id}/redraft 一律 503，
-    而且在组装各期、物化并集之前就停下：版本存储里不留任何临时文件（第 8 节遗留项 5「本进程不写入版本存储」，评审
-    意见：原来先物化、写进 snapshots/ 之后才由 publish_snapshot 拒绝）。"""
+    而且在组装各期、物化并集之前就停下：版本存储里不留任何临时文件（「本进程不写入版本存储」，
+    原来先物化、写进 snapshots/ 之后才由 publish_snapshot 拒绝）。"""
     from app.data import source_versions
     from tests.test_source_versions_api import accepted_september
-    from tests.test_table_imports_api_p3 import apply, preview
+    from tests.test_table_import_repairs_api import apply, preview
 
     v = await accepted_september(client, seed=521, mode="accumulate")
     sid = v["source_id"]

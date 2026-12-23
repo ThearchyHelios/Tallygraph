@@ -1,4 +1,4 @@
-"""认不全的写法整份遮，K3b 复核第 2 轮补的两类（engine/masking.py 的 _tainted_in、_opaque）：
+"""认不全的写法整份遮，以下两类（engine/masking.py 的 _tainted_in、_opaque）：
 
 - VALUES 里的 (表达式).*：Postgres 在 VALUES 里同样把复合类型的值、记录展开成好几列（文档：选出列表、VALUES、行构造器
   里的 composite.* 都展开），LATERAL VALUES 按表值函数认时一个元组项只算一列，column2 起的号码原样交给模型、落库。现在
@@ -8,7 +8,7 @@
   （ENGINE INNODB STATUS、BINLOG / RELAYLOG EVENTS、REPLICA STATUS、WARNINGS、CREATE TABLE / VIEW……）和 EXPLAIN 一条
   语句。以前工具边界的名单里没有，可验证报告那份整个挡 information_schema、不附带解析不了的快照，反而挡得住
 
-复核第 3 轮补的同一类：
+还有同类写法：
 - VALUES 当一张表用（FROM、JOIN、LATERAL 里的，WITH 里的一段，UNION 的一支）又读到遮罩列（含派生出来的名字）：各库给
   VALUES 的列起名不一样（Postgres、SQLite 叫 column1…，MySQL 8.0 叫 column_0…，MariaDB 拿第一行的值当列名），以前一律
   按 column1… 认，MySQL 派生表、CTE、LATERAL 里的 VALUES ROW 取了号码，原样交给模型、落库；套了括号的 VALUES（整条
@@ -125,7 +125,7 @@ def test_an_expression_star_inside_a_function_argument_masks_the_whole_result_to
 
 
 # --------------------------------------------------------------------------
-# VALUES 当一张表用（复核第 3 轮）
+# VALUES 当一张表用
 # --------------------------------------------------------------------------
 
 

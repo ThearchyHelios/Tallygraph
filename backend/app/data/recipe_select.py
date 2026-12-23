@@ -1,15 +1,15 @@
-"""框选转锚点（期 3，WP-2，P3-SPEC 第 4 节）：网格上框一块区域、选它是什么，换算成按文字认的配方规则。
+"""框选转锚点：网格上框一块区域、选它是什么，换算成按文字认的配方规则。
 
 **坐标不进配方**（4.1）：配方 schema 里没有任何坐标字段（extra="forbid"），框选的坐标只在换算的那一刻用两次——
 从格子里取锚点文字（表头、行标签、分段标题、合计词、轴右侧表头、同一行的文字），以及换算完干跑后把执行器认出的
 区域和框比对（replay_compare）。所以下个月行列挪了位置，配方照样按文字找到它（4.6 第 2 条用挪位的文件钉住）。
 
-**换算规则全部复用起草器**（期 2 规格 6.1，评审二-m12）：列表直接用起草器的列表计划和块构造函数
+**换算规则全部复用起草器**：列表直接用起草器的列表计划和块构造函数
 （recipe_suggest.list_block），框只决定表头行和列范围，列名、单位、类型、grain、合计行、跳过空行、占位符、合并
 单元格填充都由起草器按框内的数据推断；交叉表直接取规则起草对整张工作表的结果。换算不了就明确说为什么
 （EditResult.ok=False，problems 的 code 见 4.3），不退回写死坐标，也不猜。
 
-客户端传来的文字只有两种会进补丁：理由，以及经过名字校验、撞名检查的表名（options.table，评审一-m6）。
+客户端传来的文字只有两种会进补丁：理由，以及经过名字校验、撞名检查的表名（options.table）。
 """
 from __future__ import annotations
 
@@ -216,7 +216,7 @@ class _Located:
 
 
 def _locate(ctx: _Ctx) -> list[_Located]:
-    """这张工作表上配方各块认领的区域。干跑结果带块 id（RegionMark.block，期 3）时按它取；否则（期 2 的执行器、
+    """这张工作表上配方各块认领的区域。干跑结果带块 id（RegionMark.block）时按它取；否则（旧版执行器、
     没有干跑）用起草器的定位函数在网格上近似。交叉表另外总是用起草器定位一遍：标签列、轴行、各分段的行要用到。"""
     if ctx.si is None or ctx.parsed is None:
         return []
@@ -281,7 +281,7 @@ def _labels(ctx: _Ctx, col: int) -> list[tuple[int, str]] | None:
 
 
 def _new_table_name(ctx: _Ctx, want: str, used: set[str]) -> str | None:
-    """新表名：客户端给了 options.table 时过名字校验和撞名检查（含当前版本里退役的表名，评审一-m6），否则按 want
+    """新表名：客户端给了 options.table 时过名字校验和撞名检查（含当前版本里退役的表名），否则按 want
     推出并加 _2 去重。不合法或撞名时报问题、返回 None。"""
     given = ctx.sel.options.get("table")
     if given is None or given == "":
@@ -357,7 +357,7 @@ def _header_candidates(grid: Grid, headers: list[str], n: int) -> list[int]:
 
 def _after_title(ctx: _Ctx, top: int, cols: list[int], headers: list[str], n: int) -> tuple[str, str] | None | bool:
     """表头不止一处时找 after_title：表头行往上、块的列范围内最近的、整张表里唯一的、不含数字的文字格（4.2 第 2 条，
-    评审一-M11：最近的唯一文字格常常是「2026年8月 销售月报」这种带年月的标题，写进配方等于写死期次）。
+    最近的唯一文字格常常是「2026年8月 销售月报」这种带年月的标题，写进配方等于写死期次）。
     返回 (文字, 坐标)；不需要时 None；需要但找不到时 False。"""
     others = [t for t in _header_candidates(ctx.grid, headers, n) if t != top]
     if not others:
@@ -382,7 +382,7 @@ def _after_title(ctx: _Ctx, top: int, cols: list[int], headers: list[str], n: in
 
 
 def _no_extra_columns(ctx: _Ctx, rows: list[int], cols: list[int], ignored: set[str]) -> bool:
-    """执行器按表头行里包含锚点的最大连续非空段认列范围（期 2 规格 4.4）：框的左右紧挨着还有非空表头时，重放会把
+    """执行器按表头行里包含锚点的最大连续非空段认列范围：框的左右紧挨着还有非空表头时，重放会把
     它们也算进这张表（多出的列默认拒收），按文字无法表达「到这一列为止」，报 selection_extra_columns（4.2 第 3 条）。
     被替换的块上已经按表头忽略的列不算（ignored：表头的 match_key）。"""
     lo, hi = cols[0], cols[-1]
@@ -404,7 +404,7 @@ def _no_extra_columns(ctx: _Ctx, rows: list[int], cols: list[int], ignored: set[
 
 
 def _bottom_box(ctx: _Ctx, plan: Any, first: int) -> bool:
-    """bottom="box"：框的下边就是数据的末尾（4.2 第 5 条）。合计行照起草器的规则认（期 2 规格 6.1 第 11 条）。
+    """bottom="box"：框的下边就是数据的末尾（4.2 第 5 条）。合计行照起草器的规则认。
 
     - 框内最后一个非空行 last 的第一列以合计词开头、上面还有数据行：它是合计行（rows.total_row），不是数据行。
       框把合计行也框进来是很自然的操作，当成数据行导入的话求和翻倍，而且干跑、核对、重放比对都看不出来（H2）；
@@ -427,7 +427,7 @@ def _bottom_box(ctx: _Ctx, plan: Any, first: int) -> bool:
         ctx.fail("selection_bottom_not_anchorable",
                  f"框里只有表头和合计行（第 {last} 行），没有数据行：请把框扩大到数据所在的行")
         return False
-    # 期 5：框里夹在中间、第一列以合计字样开头、下面紧接着还有同一张表的明细的行（起草器 _scan_block 的同一条
+    # 框里夹在中间、第一列以合计字样开头、下面紧接着还有同一张表的明细的行（起草器 _scan_block 的同一条
     # 规则），照起草器提议成小计（_settle_subtotals）；提议不成的照旧报错
     mid = [r for r in data[1:] if S._total_word(S._label_of(grid.get(r, c1))) is not None]
     rest = [r for r in data if r not in mid]
@@ -1015,7 +1015,7 @@ def _dim_unit(title: str | None) -> str | None:
 
 def _merge_target(ctx: _Ctx, block: dict, parser: str, texts: list[str],
                   title: str | None) -> tuple[_Merge | None, str]:
-    """起草器第 5 条（P2-SPEC 6.1，recipe_suggest._group_dimensions）：dim.parser 相同、标签规范写法不相交、单位
+    """起草器第 5 条（recipe_suggest._group_dimensions）：dim.parser 相同、标签规范写法不相交、单位
     相同的维度分段写进同一张表，各段用常量列区分。框选新的维度分段时照这条找可以并入的表（同一块里、按分段
     顺序的第一张），常量取值照起草器第 8b 条取 candidate_words(新标题, 兄弟标题) 的第一个，并且要与已有的取值
     不同（起草器「选不出互不相同的常量就各成一张表」）。返回 (可以并入的表, 说明)：
@@ -1397,8 +1397,8 @@ def replay_compare(edit: EditResult, after: Extraction, *, window_rows: int | No
 
     actual 从 after.regions 里按 RegionMark.block 过滤出这个块的格子、按角色合成外接矩形。列表、交叉表按矩形相等判
     （表头矩形相等、数据矩形的行列范围相等、期望有合计行时合计行就是框下一行）；分段、合计行、分段标题、忽略这几种
-    框只是一部分，按「框里的格都被认成了期望的角色」判。干跑结果里没有块 id（期 2 的执行器）时退回按列范围取。
-    window_rows：大表的交互干跑只跑前若干行时，期望和实际都先裁到这些行再比（评审三-M3）。"""
+    框只是一部分，按「框里的格都被认成了期望的角色」判。干跑结果里没有块 id（旧版执行器）时退回按列范围取。
+    window_rows：大表的交互干跑只跑前若干行时，期望和实际都先裁到这些行再比。"""
     exp = {k: v for k, v in (edit.expected or {}).items()}
     tagged = any(m.block for m in after.regions)
     exp_rects = {k: _rect(v) for k, v in exp.items() if v}

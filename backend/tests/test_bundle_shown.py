@@ -829,7 +829,7 @@ ODD = UNSURE + "紧挨着这个数的字不在常见写法里，无法确认读�
 
 
 @pytest.mark.parametrize("ref, change, reason", [
-    # 长得像 l、I、1 的字放在销售额前面（复核第 2 轮的伪造写法）：西里尔、希腊、拉丁的竖线字母，ASCII 竖线，汉字「丨」，
+    # 长得像 l、I、1 的字放在销售额前面：西里尔、希腊、拉丁的竖线字母，ASCII 竖线，汉字「丨」，
     # 全角竖线、竖排的破折号、制表符的竖线
     *[("m:gmv", _glue_before("s3", chr(cp)), LOOKALIKE)
       for cp in (0x0406, 0x0399, 0x04C0, 0x01C0, 0x7C, 0x4E28, 0xFF5C, 0xFE31, 0x2502)],
@@ -859,7 +859,7 @@ ODD = UNSURE + "紧挨着这个数的字不在常见写法里，无法确认读�
 def test_a_character_outside_the_common_writing_next_to_a_value_is_not_green(ref, change, reason):
     """紧挨着核对过的数字头尾的那一个字改成白名单（COMMON）：汉字、中文标点、半角和全角空格、ASCII 字母（l、I、O、o 照旧算
     像数字的字母）、常用的半角标点和算式符号、上一轮放行的破折号写法以外的，一律判无法核对、写明原因，总览不再是绿色的
-    「全部通过」。复核第 2 轮用这些写法伪造（只改相邻的普通文字、重算全部哈希），以前全是绿的、提示也不显示。负号前面只认
+    「全部通过」。用这些写法伪造（只改相邻的普通文字、重算全部哈希），以前全是绿的、提示也不显示。负号前面只认
     ASCII 字母数字是编号；后面接 e 和数字的读作科学记数法，判不通过。"""
     result = "fail" if reason == GLUED else "na"
     got = _only(ref, change, result, reason)
@@ -892,7 +892,7 @@ RADICALS = "\u5202\u51ab\u6c35\u4ebb\u961d\u6274\u5fc4\u72ad\u793b\u8864\u8ba0\u
     ("m:conv_rate", _glue_before("s12", "\u2013"), DASHED),
 ])
 def test_lookalikes_named_by_the_third_review_are_not_green(ref, change, reason):
-    """复核第 3 轮点名的几类：弯撇号（U+2018、U+2019）紧挨着数字、偏旁形的汉字（刂、冫、氵这类，康熙部首、部首补充两个区块，
+    """以下几类：弯撇号（U+2018、U+2019）紧挨着数字、偏旁形的汉字（刂、冫、氵这类，康熙部首、部首补充两个区块，
     扩展 B 区里像竖线的字）、后面紧接着乘号或乘方再接数字、后面接着英文的量级写法（T、G、bn、m、b、billion、million、
     thousand 这类，隔着空白也算）、en dash 紧挨在数字前面。只改相邻的普通文字、重算全部哈希，以前都是绿色的「全部通过」、
     提示也不显示；现在判无法核对、写明原因，总览中性。"""

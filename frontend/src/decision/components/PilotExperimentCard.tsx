@@ -1,5 +1,5 @@
 /**
- * 确定性小范围试点实验设计器（Wave F3：计算试点样本量、周期、早停规则并回填升级为受控证据）。
+ * 确定性小范围试点实验设计器（计算试点样本量、周期、早停规则并回填升级为受控证据）。
  */
 import { useMemo, useState } from 'react'
 import { CheckCircle2, FlaskConical, Play } from 'lucide-react'

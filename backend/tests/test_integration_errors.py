@@ -1,4 +1,4 @@
-"""集成接口的错误码与 /docs（04 细案 A7）。
+"""集成接口的错误码与 /docs。
 
 外部系统按 code 认是哪种错，不按中文句子：应用（api/apps.py）、待办（api/tasks.py）、工件（api/artifacts.py）的错误，
 和角色、运行读权限的拒绝（api/deps.py、auth.require）全部带 code；detail 还是原来那一句，老前端照常显示。

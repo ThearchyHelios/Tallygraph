@@ -1,4 +1,4 @@
-"""合成 xlsx 夹具的自检（P2-SPEC 9.1–9.4）：坐标与规格的表一致、公式有缓存、变异只改到预定的格子。
+"""合成 xlsx 夹具的自检：坐标与规格的表一致、公式有缓存、变异只改到预定的格子。
 
 夹具是执行器、核对、差异卡验收的输入；它自己错了，下游的验收全都失去意义，所以这里逐格对。
 """
@@ -269,7 +269,7 @@ def test_drift_case_builds_with_the_intended_change(code):
 
 
 def test_d24w_hour_labels_are_fullwidth():
-    """期 3 的 D24w（P3-SPEC 11.1）：时段标签用全角数字和全角减号，规范写法仍是「7-8」；其余与 D01 相同。"""
+    """D24w：时段标签用全角数字和全角减号，规范写法仍是「7-8」；其余与 D01 相同。"""
     from app.data import recipe_parsers as P
 
     raw, name = flow_workbook(SEP, 30, variant="D24w")
@@ -418,7 +418,7 @@ def test_lab_c01():
 
 
 def test_lab_c01_shift():
-    """期 3 的 c01 挪位（P3-SPEC 4.6 第 2 条、11.1）：整张表往下 3 行、往右 2 列，表头落在 E8，上方另加两行
+    """c01 挪位：整张表往下 3 行、往右 2 列，表头落在 E8，上方另加两行
     不含数字的说明；shift=(0, 0) 与不传参数逐字节相同。"""
     for variant in lab.C01_VARIANTS:
         assert lab.c01(variant, shift=(0, 0)) == lab.c01(variant)

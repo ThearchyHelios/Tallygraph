@@ -391,7 +391,7 @@ await section('正式运行、没有被推翻的结论：不写降档', async ()
 
 await section('运行类别取不到：不说任何和出具有关的话，重新拿到焦点时再取', async () => {
   // 老服务端的审批不带运行类别，只能按运行 id 取。取不到就不知道是不是正式运行：以前写「暂时无法确认运行类别；如为
-  // 正式运行……会降档」外加重试。期 4 起取不到时和出具有关的话一句不说，窗口重新拿到焦点时再取，取到了正式运行降档
+  // 正式运行……会降档」外加重试。取不到时和出具有关的话一句不说，窗口重新拿到焦点时再取，取到了正式运行降档
   // 提示才出现。审批带着运行类别时照它说、不另取，见下一节
   const { ctx, page, hits, state, errors } = await open('challenge-approval-runfail')
   const block = page.locator('[data-challenge="write"]')

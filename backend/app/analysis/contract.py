@@ -1,4 +1,4 @@
-"""分析结论的契约（docs/design/analysis-round/00-总方案.md §3.1，细案 01 §1）。
+"""分析结论的契约。
 
 一次分析（agent 调一次分析工具，或分析卡里的一项）产出一份**分析结论**：内容寻址存成工件（ARTIFACT_KIND），证据台账里记一条
 LEDGER_KIND，写作目录编号 A1、A2……。这里只定形状、名字、缺省值和几个纯函数；算子在 app/analysis 的各模块里，入口（agent
@@ -92,7 +92,7 @@ def is_result(content: Any) -> bool:
     return isinstance(content, Mapping) and content.get("op") in OPS and isinstance(content.get("method"), str) \
         and isinstance(content.get("inputs"), list)
 
-#: 每个算子可能给出的判定（细案 01 §2–§6）
+#: 每个算子可能给出的判定
 VERDICTS: dict[str, tuple[str, ...]] = {
     "decompose": ("flat", "driver", "concentrated", "dispersed", "unclosed", "mix_driven", "rate_driven", "both"),
     "baseline": ("within_band", "outside_band", "far_outside_band"),
@@ -106,7 +106,7 @@ VERDICTS: dict[str, tuple[str, ...]] = {
     "funnel": ("bottleneck", "segment_bottleneck", "smooth"),
     "forecast": ("rising", "falling", "stable", "ahead", "on_track", "at_risk"),
 }
-#: 算不了的原因（细案 01 §8.2）。算不了也记成结论：写作者可以照实写「历史只有 5 周，判断不了是否异常」。最后两种是分析卡
+#: 算不了的原因。算不了也记成结论：写作者可以照实写「历史只有 5 周，判断不了是否异常」。最后两种是分析卡
 #: 里随数据变化的调用错误记成的（analysis.run 的 refuse_data_errors，见 app/analysis 的 DATA_ERRORS）：parent_refused 上一层
 #: 没做成；input_unavailable 这次的数据里没有要用的那一项（下钻的段、期次、总数那一格、要比的组……，reason 写是哪一项、哪个值）。
 #: untestable：差异检验一对都拿不到 p 值（两组各 1 个样本、样本量为 0……）
@@ -123,7 +123,7 @@ CAVEATS: tuple[str, ...] = (
 )
 
 # --------------------------------------------------------------------------
-# 设置（细案 01 §10）：键、缺省、取值范围。api/settings.py 的 analysis 一组、发起时的快照、分析卡上的覆盖都按这张表
+# 设置：键、缺省、取值范围。api/settings.py 的 analysis 一组、发起时的快照、分析卡上的覆盖都按这张表
 # --------------------------------------------------------------------------
 
 DEFAULTS: dict[str, Any] = {
@@ -241,7 +241,7 @@ class InputSnapshot(TypedDict, total=False):
     rows: list[list[Any]]
     truncated: bool
     masked: list[str]         # 不能当维度、度量的列（遮罩列、按 SQL 认出改了名字的遮罩列），比较时不分大小写
-    # 以下几项照查询快照里的原样带上（第 1 波 W1-a 加，都可选）：
+    # 以下几项照查询快照里的原样带上（都可选）：
     dialect: str              # SQL 的 sqlglot 方言（sqlite / mysql / postgres / oracle）；不给时按探查器的 dialect(数据源名)
     checks: list[dict[str, Any]]    # 快照里的 SQL 检查结果（level 为 error 的算可比性的数据问题）
     no_data: list[dict[str, Any]]   # 快照里的「查询区间里这张表没有数据」
@@ -260,8 +260,8 @@ class AnalysisInput(TypedDict, total=False):
     row: int                  # 一格时：第几行、哪一列、值（十进制字符串）
     column: str
     value: str | None
-    dialect: str              # 读这份快照的 SQL 用的方言（第 1 波 W1-a 加，可选）：复算按它读，界的写法才一样
-    masked: list[str]         # 这份快照当时不能当维度、度量的列（小写，只记列名；第 1 波 W1-a 加，可选）：复算按它认
+    dialect: str              # 读这份快照的 SQL 用的方言（可选）：复算按它读，界的写法才一样
+    masked: list[str]         # 这份快照当时不能当维度、度量的列（小写，只记列名；可选）：复算按它认
 
 
 class Probe(TypedDict, total=False):
@@ -274,7 +274,7 @@ class Probe(TypedDict, total=False):
     max: str | None
     basis: Literal["live", "profile", "observed"]
     at: str                   # 现查的时刻（ISO，服务端时区）
-    # 按运行当天现算的界（CURRENT_DATE、date('now', …)）在库里算出的值（第 1 波 W1-a 加，可选）：有 expr 的这一条记的是界，
+    # 按运行当天现算的界（CURRENT_DATE、date('now', …)）在库里算出的值（可选）：有 expr 的这一条记的是界，
     # 没有 table / column / min / max
     expr: str                 # 界的 SQL 写法（按这份快照的方言）
     value: str | None         # 库里算出的日期（带时刻的写成 YYYY-MM-DD HH:MM:SS）
@@ -297,10 +297,10 @@ class ResultTable(TypedDict):
     columns: list[str]        # 稳定的列 id（维度列照输入的列名，其余是 base、target、delta、share……）
     labels: dict[str, str]    # 列 id → 给人看的列名（基期、本期、变化、占变化的比重……）
     rows: list[list[Any]]     # 数一律十进制字符串或 None，维度值照原样
-    # 列 id → 类型（写法同查询快照的 column_types；第 1 波 W1-a 加，可选）：维度列照输入快照里那一列查询时记下的类型
+    # 列 id → 类型（写法同查询快照的 column_types；可选）：维度列照输入快照里那一列查询时记下的类型
     # （文本型的码值 "1203" 才不会被渲染成「1,203」；输入没记类型的不写），数值列 number，说明、叫法这类文字列 text
     column_types: NotRequired[dict[str, str]]
-    # 列 id → 换算（第 2 波加，可选）：占比、变化率、权重这类以比率存的列，渲染时按它换算，换算的写法同 [[m:]] 的后缀
+    # 列 id → 换算（可选）：占比、变化率、权重这类以比率存的列，渲染时按它换算，换算的写法同 [[m:]] 的后缀
     # （pct 显示成百分数、pp 显示成「+1.2 个百分点」）。引用这一列的一格、展开整表时没写换算的按它渲染，写作者自己写了换算的
     # 照他的（引用上记下实际用的换算，导出、可验证报告照它渲染）
     formats: NotRequired[dict[str, str]]
@@ -311,7 +311,7 @@ class AnalysisRequest(TypedDict, total=False):
 
     op: str
     mode: str | None
-    params: dict[str, Any]    # 各算子的参数（细案 01 §2–§6）：query / by / period / base / target / measure / numerator /
+    params: dict[str, Any]    # 各算子的参数：query / by / period / base / target / measure / numerator /
                               # denominator / factors / product / headline / parent / target / basis / grain / lag / label……
     hypothesis: str           # agent 写的这次在验证什么，只在证据面板显示，不进任何系统渲染的正文
 
@@ -329,7 +329,7 @@ class AnalysisResult(TypedDict, total=False):
     reason: str | None
     table: ResultTable | None
     values: dict[str, Any]    # 具名标量：[[a:A3.top_share]]；数一律十进制字符串
-    # 键 → 换算（第 2 波加，可选）：占比、变化率这类以比率存的数，渲染时按它换算（写法同 ResultTable.formats）。
+    # 键 → 换算（可选）：占比、变化率这类以比率存的数，渲染时按它换算（写法同 ResultTable.formats）。
     # [[a:A3.top_share]] 没写换算的按它渲染，写作者自己写了换算的照他的
     value_formats: dict[str, str]
     verdict: Verdict | None
@@ -343,7 +343,7 @@ class AnalysisResult(TypedDict, total=False):
 
 
 class CallError(Exception):
-    """调用错误（细案 01 §8.1）：列不存在、列被遮罩、角色和目录度量类型冲突、同一键同一期多行、期次不在列里、乘积
+    """调用错误：列不存在、列被遮罩、角色和目录度量类型冲突、同一键同一期多行、期次不在列里、乘积
     不闭合、parent 不对、下钻超深、这个 Agent 这次执行的分析次数用完（max_calls 按每个 Agent 每次执行计）。不记结论，message
     交回 agent（一种说法，告诉它怎么改）。
 
@@ -412,7 +412,7 @@ def catalog_result(entry: Mapping[str, Any] | None) -> AnalysisResult | None:
 
 
 class MetricComparability(TypedDict, total=False):
-    """口径卡指标上的可比性（00-总方案 §3.4 第 3 条）：指标的表达式用到两份同形、只差字面量的查询快照时，口径卡执行时
+    """口径卡指标上的可比性：指标的表达式用到两份同形、只差字面量的查询快照时，口径卡执行时
     自动做一次可比性检查，记在指标条目的 comparability 字段。写作目录照实提醒，带契约的出口按 verdict 记缺口或标注。"""
 
     artifact: str             # 那份可比性结论的工件 sha256
@@ -433,7 +433,7 @@ class ScopeItem(TypedDict, total=False):
 
 
 class ScopeBlock(TypedDict, total=False):
-    """报告文档的 analysis_scope 字段：系统写的「分析范围」（00-总方案 §3.6）。结构化数据随文档封存，不进正文、不过
+    """报告文档的 analysis_scope 字段：系统写的「分析范围」。结构化数据随文档封存，不进正文、不过
     裸数字和说法核对（不是模型写的）；网页、导出、可验证报告各自按它渲染，编号点得开。"""
 
     phenomena: list[ScopeItem]        # 可比性、基线、趋势

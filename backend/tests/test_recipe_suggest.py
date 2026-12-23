@@ -1,7 +1,7 @@
-"""WP-4 确定性起草（recipe_suggest）的测试。
+"""确定性起草（recipe_suggest）的测试。
 
 夹具一律在这里用 openpyxl 现造（假名：分区甲 / 分区乙，表名「客流汇总」），网格由 grid_from_ws 从 openpyxl 普通模式
-直接造出来，不依赖读取层（WP-2）；validate / dry_run 用桩，不依赖静态校验（WP-1）和执行器（WP-2）。
+直接造出来，不依赖读取层；validate / dry_run 用桩，不依赖静态校验和执行器。
 """
 from __future__ import annotations
 
@@ -72,7 +72,7 @@ def grid_from_ws(ws: Any, cache: dict[str, Any] | None = None) -> Grid:
 
 
 def build(wb: Workbook, cache: dict[str, dict[str, Any]] | None = None):
-    """保存成字节、跑期 1 的扫描、按可见工作表造网格。返回 (scan, grids)。"""
+    """保存成字节、跑旧版扫描、按可见工作表造网格。返回 (scan, grids)。"""
     bio = io.BytesIO()
     wb.save(bio)
     sc = xlsx_scan(bio.getvalue())
@@ -83,7 +83,7 @@ def build(wb: Workbook, cache: dict[str, dict[str, Any]] | None = None):
 
 def flow_book(start: dt.date = dt.date(2026, 8, 1), days: int = 31, *, seed: int = 0,
               big: tuple[int, int] = (3000, 9000)) -> tuple[Workbook, dict[str, dict[str, Any]], dict[str, Any]]:
-    """按 P2-SPEC 9.1 的坐标造「结构仿照客流表」：返回 (工作簿, 公式缓存, 填进去的数)。"""
+    """按参考布局的坐标造「结构仿照客流表」：返回 (工作簿, 公式缓存, 填进去的数)。"""
     rnd = random.Random(seed)
     wb = Workbook()
     ws = wb.active
@@ -154,7 +154,7 @@ def canonical(d: dict[str, Any]) -> dict[str, Any]:
 
 
 def rename_wide(recipe: dict[str, Any], old: str, new: str) -> dict[str, Any]:
-    """把宽表名、该段 id 和关系里引用的表名一并换掉（P2-SPEC 第 10 节 WP-4 测试的做法）。"""
+    """把宽表名、该段 id 和关系里引用的表名一并换掉。"""
     text = json.dumps(recipe, ensure_ascii=False)
     return json.loads(text.replace(json.dumps(old, ensure_ascii=False), json.dumps(new, ensure_ascii=False)))
 
@@ -180,7 +180,7 @@ def test_reference_layout_draft_matches_reference_recipe(flow):
     assert calls and calls[0][2] == "rules" and calls[0][1] is d.facts
     wide = d.recipe["tables"][0]["name"]
     assert wide == "客流汇总_按日"
-    # 期 3：参考布局符合按期累积的资格（交叉表、有统计期），草稿默认写 mode=accumulate（P3-SPEC 2.2），其余与
+    # 参考布局符合按期累积的资格（交叉表、有统计期），草稿默认写 mode=accumulate，其余与
     # 参考配方相同；q_mode 答「每期替换」后与参考配方逐字相同
     assert d.recipe["mode"] == "accumulate"
     assert canonical(rename_wide(d.recipe, wide, "日客流")) == canonical({**FLOW, "mode": "accumulate"})
@@ -190,7 +190,7 @@ def test_reference_layout_draft_matches_reference_recipe(flow):
 
 
 def apply_ops(doc: dict[str, Any], ops: list[dict[str, Any]], reason: str = "巧合") -> dict[str, Any]:
-    """RFC 6902 的 add / replace / remove 子集（测试自用；生产里是 WP-1 的 recipe.apply_patch）。"""
+    """RFC 6902 的 add / replace / remove 子集（测试自用；生产里是 recipe.apply_patch）。"""
     doc = json.loads(json.dumps(doc, ensure_ascii=False))
 
     def fill(v: Any) -> Any:
@@ -272,7 +272,7 @@ def test_reference_layout_cards_and_questions(flow):
     assert by_id["fact:F2"].question == "q_relation:F2"
 
     qs = {q.id: q for q in d.questions}
-    # q_mode 固定排在最后（期 2 的测试和性能用例取 questions[0]）
+    # q_mode 固定排在最后（旧版测试和性能用例取 questions[0]）
     assert [q.id for q in d.questions] == ["q_relation:F1", "q_placeholder:·", "q_relation:F2", "q_mode"]
     assert all(q.default is None for q in d.questions)
     for qid in ("q_relation:F1", "q_relation:F2"):
@@ -595,7 +595,7 @@ def test_unknown_unit_keeps_raw_name_and_gets_a_card():
 
 
 # ==========================================================================
-# 列表（P2-SPEC 6.1 第 11 条）
+# 列表
 # ==========================================================================
 
 
@@ -951,7 +951,7 @@ def test_list_subtotal_rows_in_middle_fail():
     assert [f for f in d.failures if "像合计行" in f] == [
         "工作表「门店」：第 4 行像合计行（B 列「小计」），但合计字样不在第一列，无法按合计行核对",
         "工作表「门店」：第 7 行像合计行（B 列「小计」），但合计字样不在第一列，无法按合计行核对"]
-    # 期 5：小计写在第一列、下面还有明细：提议成穿插的小计（不进数据，按上一行小计之后的明细核对），不再记失败
+    # 小计写在第一列、下面还有明细：提议成穿插的小计（不进数据，按上一行小计之后的明细核对），不再记失败
     wb2 = Workbook()
     ws2 = wb2.active
     ws2.title = "门店"
@@ -1135,7 +1135,7 @@ def test_long_list_with_many_blank_numbers_stays_one_block_and_fast():
 
 
 # ==========================================================================
-# 期 3（WP-2）：导入模式的默认值、q_mode、卡片（P3-SPEC 2.2）
+# 导入模式的默认值、q_mode、卡片
 # ==========================================================================
 
 
@@ -1190,7 +1190,7 @@ def test_ineligible_crosstab_has_no_q_mode(flow):
 
 
 # ==========================================================================
-# 期 3（WP-2）：按规则重新起草，并把名字对齐到现行配方（P3-SPEC 6.3）
+# 按规则重新起草，并把名字对齐到现行配方
 # ==========================================================================
 
 
@@ -1251,7 +1251,7 @@ def _two_tables(names: tuple[str, str], labels: tuple[list[str], list[str]]) -> 
 
 
 def test_align_to_contract_tie_is_not_paired():
-    """同一张起草的表有两个并列最大的候选：不配对，记进 report（评审一-m13）。"""
+    """同一张起草的表有两个并列最大的候选：不配对，记进 report。"""
     cand = _two_tables(("起草甲", "起草乙"), (["a", "b"], ["x", "y"]))
     cand["sheets"] = cand["sheets"][:1]
     cand["tables"] = cand["tables"][:1]

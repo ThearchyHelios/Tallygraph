@@ -1,7 +1,7 @@
-"""9.4 的数据变异（WP-7 验收）：在 XML 层改 D00 的字节（tests/fixtures/xlsx/mutate.py），按参考配方重放。
+"""配方输入变异：在 XML 层改 D00 的字节（tests/fixtures/xlsx/mutate.py），按参考配方重放。
 
 每个用例先把 D00（2026-08-01 起 31 天）按参考配方首次导入并启用，再把变异后的字节作为「上传新一期」重放：
-上传新一期自动试运行，回来时已带状态、问题、核对、回执和差异卡。期望照 P2-SPEC 9.4 的表逐条断言，
+上传新一期自动试运行，回来时已带状态、问题、核对、回执和差异卡。期望照变异表逐条断言，
 另加 MUTATIONS 里的「外加」用例 PKDUP（同一分段里一行写 8-9、另一行写 8－9）。
 
 拒收的用例另外断言：不能提交（409 trial_not_passed），当前快照没变（9.7 第 4 步「拒收的确认当前快照没变」）。
@@ -74,7 +74,7 @@ def _check(trial: dict[str, Any], cid: str) -> dict[str, Any] | None:
 async def _baseline(client, seed: int) -> dict[str, Any]:
     """D00 按参考配方首次导入并启用：暂存 → PUT 参考配方 → 试运行（passed）→ 勾全部确认项提交。"""
     raw, fn = flow_workbook(AUG, 31, seed=seed)
-    name = f"wp7mut_{uuid.uuid4().hex[:10]}"
+    name = f"recipe_mutate_{uuid.uuid4().hex[:10]}"
     resp = await client.post("/api/datasources/imports/stage", files={"file": (fn, raw, XLSX)}, data={"name": name})
     assert resp.status_code == 201, resp.text
     sid = resp.json()["id"]

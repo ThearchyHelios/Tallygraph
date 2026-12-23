@@ -1,4 +1,4 @@
-"""应用（BE-3）：增删改查、派生、检查、发布、版本、授权、页面解析、入口、实例、视图刷新、组件目录。设计文档 §3.10。
+"""应用：增删改查、派生、检查、发布、版本、授权、页面解析、入口、实例、视图刷新、组件目录。
 
 应用级权限按 §3.12（app/apps/access.py）：use 能用（入口、视图、自己的实例）；observe 另能看全部实例；manage 能搭建、
 发布、授权、管钩子。关登录时全部放行、等同 manage。
@@ -145,7 +145,7 @@ async def _summary(session: AsyncSession, app: App, principal: Principal, role: 
 
 def _personal_stub(app: App) -> dict[str, Any]:
     """管理员看到的别人的个人应用（列表、详情、归档的回包同一份）：名称、拥有者、状态、创建和更新时间，能归档；说明、
-    页面、数、运行、蓝图一概不给（P4，N7「管理员看得到谁有几个个人应用，可以归档，但不看内容」）。"""
+    页面、数、运行、蓝图一概不给（「管理员看得到谁有几个个人应用，可以归档，但不看内容」）。"""
     return {"id": app.id, "name": app.name, "description": "", "icon": "app", "status": app.status,
             "published_version": None, "level": None, "needs_upgrade": False, "pending_tasks": 0, "my_role": None,
             "created_at": app.created_at.isoformat() if app.created_at else None,
@@ -261,7 +261,7 @@ async def list_apps(include_archived: bool = False, scope: str | None = None,
     items = []
     for app in (await session.execute(query)).scalars():
         if not app_allowed(principal, app):
-            # 访问密钥（04 细案 A2）：个人应用不列，限定了应用的只列那几个
+            # 访问密钥：个人应用不列，限定了应用的只列那几个
             continue
         role = await app_role(session, principal, app)
         if role is None:
@@ -647,7 +647,7 @@ async def grants_problem(session: AsyncSession, items: list[tuple[str, str, str]
             wanted.append(key)
     if (mode := auth_mode()) != "off":
         known = await load_directory(session)
-        # 服务账号能拿授权（外部系统按授权读应用，docs/design/next-round/04-对外集成与触达.md A1），这里不算对不上
+        # 服务账号能拿授权（外部系统按授权读应用），这里不算对不上
         refused = [f"「{ROLE_TEXT[role]}」里的{m.text}" for kind, who, role in wanted
                    if (m := mismatch(known, mode, kind, who, allow_service=True)) is not None and m.blocking]
         if refused:
@@ -784,7 +784,7 @@ async def delete_hook(app_id: str, name: str, session: AsyncSession = Depends(ge
 @router.get("/{app_id}/hooks/{name}/receipts")
 async def hook_receipts(app_id: str, name: str, session: AsyncSession = Depends(get_session),
                         x_actor: str | None = Header(default=None)) -> dict[str, Any]:
-    """这个钩子最近收到的请求（04 细案 A6，要管理权限）：最近 100 条的幂等键、状态、时间、发起的实例或解决的待办、被拒的
+    """这个钩子最近收到的请求（需要管理权限）：最近 100 条的幂等键、状态、时间、发起的实例或解决的待办、被拒的
     原因，另给近 1 小时验签失败几次（不落库，只在进程里按钩子数）。还没生成密钥的是空的。"""
     from app.process import hooks
 
@@ -854,7 +854,7 @@ async def start(app_id: str, entry_id: str, payload: StartIn, session: AsyncSess
                 idempotency_key: str | None = Header(default=None, alias="Idempotency-Key")) -> Any:
     """发起一个实例。表单没通过校验回 422，带 {errors: [{path, code, message}]}。
 
-    用访问密钥发起（docs/design/next-round/04-对外集成与触达.md A4）：必须带 Idempotency-Key，同一个键重发交回同一个实例
+    用访问密钥发起：必须带 Idempotency-Key，同一个键重发交回同一个实例
     （duplicate: true），处理到一半服务停了的同一个键能认领回已发起的实例；入口表单里有文件控件的 422
     （key_files_unsupported：文件要先在应用里上传，密钥不开上传接口）。"""
     from app.apps.entries import EntryRefused, FormRejected, start_entry
@@ -961,7 +961,7 @@ async def refresh_view(app_id: str, view_id: str, payload: RefreshIn, session: A
                        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key")) -> Any:
     """按需视图：发起一次运行，或者命中缓存、接上同一个参数正在运行的那次。
 
-    用访问密钥刷新（04 细案 A4，集成-I3）：同发起实例，必须带 Idempotency-Key，同一个键重发交回同一次运行。刷新本来就按
+    用访问密钥刷新：同发起实例，必须带 Idempotency-Key，同一个键重发交回同一次运行。刷新本来就按
     参数去重（缓存、同一组参数只跑一份），幂等键再管住「上一次失败、缓存被清掉之后重发又发起一次」这种情形。"""
     from app.apps.entries import FormRejected
     from app.apps.resolve import ViewRefused, run_view
@@ -995,7 +995,7 @@ async def refresh_view(app_id: str, view_id: str, payload: RefreshIn, session: A
 @router.get("/{app_id}/views/{view_id}/data")
 async def view_data(app_id: str, view_id: str, params: str | None = None, session: AsyncSession = Depends(get_session),
                     x_actor: str | None = Header(default=None)) -> dict[str, Any]:
-    """视图数据（agentlab.viewdata/1，04 细案 A5）：按当前发布版解析这个视图取的是哪一次封存的正式运行，交出印章、清单哈希、
+    """视图数据（agentlab.viewdata/1）：按当前发布版解析这个视图取的是哪一次封存的正式运行，交出印章、清单哈希、
     口径卡指标的原值和渲染文字（遮罩的 value 为 null）、证据指针。按需视图读 ?params= 这组参数上次算的结果，不发起运行，
     没算过的 state=empty。界面和访问密钥都能用；个人应用没有发布版（409）。"""
     from app.apps.resolve import ViewRefused, view_data as data_of

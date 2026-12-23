@@ -1,4 +1,4 @@
-"""题目的形状与校验（细案 01 做法 7、8、14；评测-D4、D12）。接口（app/api/evals.py）和导入（app/eval/transfer.py）都经
+"""题目的形状与校验。接口（app/api/evals.py）和导入（app/eval/transfer.py）都经
 normalize_case + resolve_case，规矩只有这一份。
 
 **题目**：kind（ask 问数据题 / workflow 钉版本的工作流题）、question（问法）、datasource_ids、workflow 题的
@@ -8,7 +8,7 @@ history 是多轮追问的位置：评测-D12 本轮只做单轮，非空一律�
 
 **期望**（expectations，每题至少一个，最多 EXPECTATIONS_MAX 个）。每个期望 {id, kind, required, label, …}：
 - scalar 一个数：SQL 题写 column（结果里的列）加 row（第几行，缺省 0）或 where（按维度找那一行，如 {"地区": "华南"}）；
-  口径题写 metric（口径卡上的指标 id）。tolerance 是允许的相对误差（不写由评分按显示精度推，第 3 波）。
+  口径题写 metric（口径卡上的指标 id）。tolerance 是允许的相对误差（不写由评分按显示精度推）。
 - table 多行：keys（按哪几列配对，必填）、columns（比哪几列，缺省全部）、top_n、ordered（要不要按顺序）。
 - set 名单：column、top_n、ordered。
 - none 期望答「没有数据」：期望 SQL 返回 0 行。

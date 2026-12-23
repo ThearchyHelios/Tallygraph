@@ -1,4 +1,4 @@
-"""目录视图：运行和助手读数据目录统一经这一个接缝（docs/design/next-round/01-效果度量与回归评测.md 做法 5，总方案 X7）。
+"""目录视图：运行和助手读数据目录统一经这一个接缝。
 
 **为什么要接缝。** 目录在四处被读：运行时的 db_schema / db_query 工具（目录同时冻结进表结构快照）、助手查看（look 表详情）、
 自查用的 SQL 检查器、双盲复算（交给盲算的说明、比较两条 SQL 用的中文名）。以前各读各的、没有统一的开关，「开目录和关
@@ -15,7 +15,7 @@
 重启续跑都沿用——用上下文变量传的话恢复之后就丢了）；生成过程（问数据的 answer_ops、评测的作答）从参数读。都不给就是 live。
 冻结进表结构快照时，不是缺省视图的在工件引用的 meta 里记下视图（describe），证据面板据此写得出「本次运行目录：关」。
 
-**快照的内容**（第 2 波的评测题集包写，这里只定读法）：kind=eval_catalog_snapshot 的内容寻址工件，
+**快照的内容**：kind=eval_catalog_snapshot 的内容寻址工件，
 {"sources": {源 id: {"tables": {表名: {"version": 版本, "notes": 目录}}}}}。快照里没有这个源就是这个源没有目录；
 快照工件不在了照实报错（CatalogSnapshotMissing），不悄悄退回当前目录——那样对照就白做了。
 """
@@ -36,7 +36,7 @@ OPTION_KEY = "catalog_view"
 MODES = ("live", "snapshot", "off")
 #: 各状态集合留下哪些项的状态（all 不筛：驳回的由各处照旧经 visible_notes 去掉）
 STATUS_SETS: dict[str, tuple[str, ...] | None] = {"all": None, "reviewed": ("verified", "confirmed")}
-#: 目录快照工件的 kind（细案 01 做法 6）
+#: 目录快照工件的 kind
 SNAPSHOT_KIND = "eval_catalog_snapshot"
 
 

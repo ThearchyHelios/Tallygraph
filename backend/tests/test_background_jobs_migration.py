@@ -1,4 +1,4 @@
-"""全平台统一后台作业中心（PlatformJobManager / /api/jobs）与 P0/P1/P2 后台迁移接口回归测试。"""
+"""全平台统一后台作业中心（PlatformJobManager / /api/jobs）与 后台迁移接口回归测试。"""
 from __future__ import annotations
 
 import asyncio
@@ -22,10 +22,10 @@ async def test_platform_job_manager_lifecycle_dedupe_cancel_reap_and_shutdown(tm
     gate = asyncio.Event()
 
     async def _worker_ok(ctx: PlatformJobContext) -> dict[str, Any]:
-        ctx.progress("阶段 1/2：扫描结构…", progress_pct=40, done_items=1, total_items=2)
+        ctx.progress("扫描结构…", progress_pct=40, done_items=1, total_items=2)
         ctx.emit("op", {"step": "scan"})
         await gate.wait()
-        ctx.progress("阶段 2/2：落库收尾…", progress_pct=85, done_items=2, total_items=2)
+        ctx.progress("保存扫描结果…", progress_pct=85, done_items=2, total_items=2)
         return {"count": 7, "_phase": "扫描完成（7 条）"}
 
     j1 = mgr.submit(
@@ -180,8 +180,8 @@ async def test_platform_jobs_api_sse_disconnect_and_owner_isolation() -> None:
 
 
 @pytest.mark.asyncio
-async def test_migrated_p0_p1_endpoints_background_202_and_a2a_async_cancel() -> None:
-    """验证所有核心迁入后台的 P0/P1 路由在 ?background=true 下返回 202 并顺利在后台跑完。"""
+async def test_migrated_endpoints_background_202_and_a2a_async_cancel() -> None:
+    """验证所有核心迁入后台的 路由在 ?background=true 下返回 202 并顺利在后台跑完。"""
     from app.core.bg_jobs import platform_jobs
     from app.db.base import init_db
     from app.main import app as fastapi_app
@@ -279,8 +279,8 @@ async def test_migrated_p0_p1_endpoints_background_202_and_a2a_async_cancel() ->
 
 
 @pytest.mark.asyncio
-async def test_wave2_wave4_summary_liveness_reap_quota_bus_bounds_and_sdk(tmp_path: Path) -> None:
-    """验证 Wave 2A/4A/4B：/api/jobs/summary 聚合与 RBAC、多进程存活感知回收、单用户配额、Bus 会话上限与 SDK jobs 命名空间。"""
+async def test_summary_liveness_reap_quota_bus_bounds_and_sdk(tmp_path: Path) -> None:
+    """验证 /api/jobs/summary 聚合与 RBAC、多进程存活感知回收、单用户配额、Bus 会话上限与 SDK jobs 命名空间。"""
     from agentlab_harness.bus import HarnessBus
     from agentlab_sdk import AsyncHarnessClient
     from app.core.bg_jobs import JobQuotaExceededError, PlatformJob, PlatformJobContext, PlatformJobManager, platform_jobs

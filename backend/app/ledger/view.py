@@ -1,15 +1,15 @@
-"""口径账本交给界面的样子（docs/design/next-round/02-口径账本.md 做法 3）：GET /api/runs/{run_id}/ledger、证据片段接口的
+"""口径账本交给界面的样子：GET /api/runs/{run_id}/ledger、证据片段接口的
 ledger 键、报告导出的片段面板，三处读同一份比对工件、按同一套遮罩给。
 
 遮罩按读的那一刻重滤（同证据面板，api/evidence._Masks）：绑定的值是这次运行查到过的遮罩值时不给值（也就不能拿它代填出具），
 差异条目里的 SQL 片段走 _Shown 同一套换法。工作流名按现在的取（工件里不存名字）。
 
-界面层不放逻辑：标签、整题判断、能做的动作都由这里给。actions（第 3 波）：整题等价时按那份口径正式出具（能不能、能不能
+界面层不放逻辑：标签、整题判断、能做的动作都由这里给。actions：整题等价时按那份口径正式出具（能不能、能不能
 自动、不能的原因，ledger/issue.plan_issue，按看的这个人的权限判）；有相关口径的查询看差多少（口径对账，ledger/reconcile）。
-issued 是这次运行按口径出具过的正式运行，reconciled 是对过的账（各自的运行、状态，第 4 波起带上结果上的「说明有用 /
+issued 是这次运行按口径出具过的正式运行，reconciled 是对过的账（各自的运行、状态，带上结果上的「说明有用 /
 看不懂」：看的这个人给过的、各几个，ledger/feedback）。
 
-recall（第 4 波，ledger/recall.answer_marks）：这个答案身上的召回标记——「已按 vN 核对，不影响」（checked）、依据有变
+recall（ledger/recall.answer_marks）：这个答案身上的召回标记——「已按 vN 核对，不影响」（checked）、依据有变
 （basis）、看的这个人手上说的是它的 recall 待办（tasks）。几种状态都带：没比对过、不比对的答案照样可能被标依据有变。
 """
 from __future__ import annotations

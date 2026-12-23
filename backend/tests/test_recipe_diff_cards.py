@@ -1,4 +1,4 @@
-"""期 3 的差异卡（recipe_diff，P3-SPEC 9.5、第 8 节遗留项 4）：按期累积计划的差异项、按配方忽略的行。
+"""差异卡（recipe_diff）：按期累积计划的差异项、按配方忽略的行。
 
 回执手写（构造器在 test_recipe_diff），累积计划按契约 AccumulatePlan 的 JSON 形状手写。
 """
@@ -12,7 +12,7 @@ import pytest
 from app.data import recipe_diff as D
 from app.data.recipe_confirm import ConfirmContext, confirm_items
 from app.data.recipe_types import AccumulatePlan
-from tests.test_recipe_confirm_p3 import plan
+from tests.test_recipe_change_confirmation import plan
 from tests.test_recipe_diff import BASE, FLOW, SHEET, add_outside, extraction_of, kinds, run, sep
 
 
@@ -76,7 +76,7 @@ def test_columns_added_retired_and_labels_vary_are_info():
 
 
 def test_labels_vary_is_relative_to_all_other_periods_not_earlier_ones():
-    """label_sets 的 missing / extra 相对全部各期（评审意见）：8 月没有「7-8」，9 月、10 月有。上传 10 月时 extra 是
+    """label_sets 的 missing / extra 相对全部各期：8 月没有「7-8」，9 月、10 月有。上传 10 月时 extra 是
     「7-8」，但 9 月也有它，不能写「此前各期没有」；细节按期写出是哪一期缺。补传早期时同样不写「此前」。"""
     ls = [{"table": "时段客流", "column": "时段", "segment": "日间",
            "periods": [{"start": "2026-08-01", "end": "2026-08-31", "missing": ["7-8"], "extra": []},
@@ -164,8 +164,8 @@ def test_prev_without_rows_excluded_is_info_not_empty_list():
 
 
 def test_ignored_rows_and_ignored_columns_ids_do_not_collide():
-    """块 id 与工作表名相同（都叫「客流汇总」）时，期 2 的 diff:ignored:<块> 与 diff:ignored_rows:<工作表> 是两条：
-    确认清单按 id 去重（_Bag），共用前缀的话后一条会被吞掉（评审一-m4）。"""
+    """块 id 与工作表名相同（都叫「客流汇总」）时，旧版 diff:ignored:<块> 与 diff:ignored_rows:<工作表> 是两条：
+    确认清单按 id 去重（_Bag），共用前缀的话后一条会被吞掉。"""
     prev = with_excluded(BASE, [])
     prev[0]["receipt"]["ignored_columns"] = {SHEET: []}
     cur = with_excluded(sep(), [excl()])
@@ -181,7 +181,7 @@ def test_ignored_rows_and_ignored_columns_ids_do_not_collide():
 
 
 # --------------------------------------------------------------------------
-# 区域外文字：按期累积时配方变了也比（评审意见 H2）
+# 区域外文字：按期累积时配方变了也比
 # --------------------------------------------------------------------------
 
 
@@ -222,7 +222,7 @@ def test_outside_diff_runs_when_recipe_changed_under_accumulate(p):
 @pytest.mark.parametrize("p", [None, plan("restart", semantic=["x"]), plan("first"), plan("replace", mode="replace"),
                                plan("rejected")])
 def test_outside_diff_not_run_when_recipe_changed_without_accumulating(p):
-    """每期替换、重新开始累积、首次：只影响一期，配方变了照期 2 只给行数和统计期。"""
+    """每期替换、重新开始累积、首次：只影响一期，配方变了照旧版只给行数和统计期。"""
     prev, cur = _unit_moved()
     assert kinds(run(prev, cur, recipe=_blank_null(), recipe_changed=True, accumulate=p)) == {"period", "rows"}
 

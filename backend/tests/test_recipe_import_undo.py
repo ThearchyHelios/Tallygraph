@@ -1,7 +1,7 @@
-"""按配方导入期 3 的状态机（WP-5，P3-SPEC 3.1、3.3、第 8 节遗留项 2、12.6）：用假 Pipeline 测。
+"""按配方导入的状态机：用假 Pipeline 测。
 
-假管线沿用 test_recipe_imports 的（合成的扫描、网格、Extraction），只换上期 3 的几个接缝：propose_fixes、fix_ops
-用桩，补丁照真的 recipe_fixes.finish 算哈希（与暂存区同一口径）。真管线的流程在 test_table_imports_api_p3.py。
+假管线沿用 test_recipe_imports 的（合成的扫描、网格、Extraction），只替换修复和撤销所需的几个接口：propose_fixes、fix_ops
+用桩，补丁照真的 recipe_fixes.finish 算哈希（与暂存区同一口径）。真管线的流程在 test_table_import_repairs_api.py。
 """
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ API = "/api/datasources"
 
 
 def test_pipeline_new_fields_default_to_none_and_default_pipeline_wires_them():
-    """期 2 测试里全关键字构造的假 Pipeline 照旧成立：期 3 的接缝都有默认值 None（12.6）。"""
+    """旧版测试里全关键字构造的假 Pipeline 照旧成立：接缝都有默认值 None（12.6）。"""
     new = ("propose_fixes", "fix_ops", "selection_edit", "replay_compare", "align_to_contract", "compare_recipes",
            "plan_accumulate", "classify_changes", "materialize_union", "build_union_notes")
     fields = {f.name: f for f in dataclasses.fields(Pipeline)}
@@ -37,7 +37,7 @@ def test_pipeline_new_fields_default_to_none_and_default_pipeline_wires_them():
 
 
 # ==========================================================================
-# 遗留项 2：carry_answers
+# carry_answers
 # ==========================================================================
 
 
@@ -109,7 +109,7 @@ async def test_validate_gets_the_current_recipe_as_base_only_for_reupload(client
 
 
 async def test_base_follows_the_current_recipe_not_the_one_at_creation(client, fake):
-    """评审一-m7：暂存区 A 创建时现行配方是 r1；之后别的提交把现行换成 r2。A 再评估时 base 取 r2（三处一致）。"""
+    """：暂存区 A 创建时现行配方是 r1；之后别的提交把现行换成 r2。A 再评估时 base 取 r2（三处一致）。"""
     done = await recipe_source(client)
     source_id = done["source"]["id"]
     a = (await client.post(f"{API}/{source_id}/reupload", files={"file": ("a.xlsx", b"PK p3 a", "x")})).json()
@@ -228,7 +228,7 @@ async def test_preview_apply_undo_and_put_supersede_the_edit_stack(client, fake)
                              json={"answers": {"q_relation:F1": {"value": "dismiss", "reason": "合成理由"}}})
     dismissed_sha = resp.json()["recipe_sha256"]
     assert dismissed_sha != before and st["recipe_sha256"] == dismissed_sha
-    # 先回答（有效果的「不登记」）、再修改、再撤销：修改前的回答原样保留，配方回到修改前（评审意见：撤销丢回答）
+    # 先回答（有效果的「不登记」）、再修改、再撤销：修改前的回答原样保留，配方回到修改前（撤销丢回答）
     st = await _apply_note(client, st["id"], body)
     assert st["answers"] == {"q_relation:F1": {"value": "dismiss", "reason": "合成理由"}}
     resp = await client.post(f"{API}/imports/{st['id']}/edits/undo", json={})

@@ -1,5 +1,5 @@
 /**
- * 受管模型输入项口径绑定编辑器（Wave B2，供 ModelLibrary 使用）。
+ * 受管模型输入项口径绑定编辑器（供 ModelLibrary 使用）。
  *
  * 为每个业务事实输入项提供「绑定口径」下拉选择器（数据来自 CatalogPort.list_metrics），
  * 选中后写入 `FactDef.binding = "metric://<key>"`，让受管评估自动拉取实测值并触发新鲜度校验。

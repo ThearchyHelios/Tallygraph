@@ -22,7 +22,7 @@ from app.db.base import SessionLocal
 from app.db.models import Run, RunEvent
 from app.engine.evidence import (
     LEGACY_LATER_REASON,
-    PHASE_TWO_REASON,
+    LEGACY_UNRESOLVED_REASON,
     StreamRenderer,
     build_catalog,
     catalog_prompt,
@@ -149,8 +149,8 @@ def test_exit_check_rereads_the_snapshot(catalog):
     assert verify_doc(doc, catalog, loader=LOAD)["ok"] is True
 
 
-def phase_two(doc):
-    """把文档改回二期组装的样子：那时 q / t / c 一律判为解析不了，正文是占位，原因是 LEGACY_LATER_REASON。
+def legacy_document(doc):
+    """把文档还原为升级前的结构：那时 q / t / c 一律判为解析不了，正文是占位，原因是 LEGACY_LATER_REASON。
     占位的字和现在「目录里没有 K9」时一样，只有记下的原因不同。"""
     for seg in iter_segments(doc):
         if seg.get("issue") == "unresolved_ref" and seg["ref"][:2] in ("q:", "t:", "c:"):
@@ -159,15 +159,15 @@ def phase_two(doc):
 
 
 def test_quotes_from_before_the_upgrade_are_rechecked_the_old_way(catalog):
-    """二期的报告文档（升级前组装，停在报告和出口之间）升级后被复核：原话今天查得到也不能算
+    """旧版报告文档（升级前组装，停在报告和出口之间）升级后被复核：原话今天查得到也不能算
     「渲染对不上」——那会被出口当成完整性问题记缺口。按当时的规矩：占位，解析不了。"""
-    doc = phase_two(compose_doc("售后说[[q:K1|退款主要集中在东区]]。", {}, loader=LOAD))
+    doc = legacy_document(compose_doc("售后说[[q:K1|退款主要集中在东区]]。", {}, loader=LOAD))
     [seg] = quotes(doc)
     assert seg["text"] == "⟦?q:K1|退款主要集中在东区⟧"
     checked = verify_doc(doc, catalog, loader=LOAD)
     assert [v["code"] for v in checked["violations"]] == ["unresolved_ref"]
-    assert PHASE_TWO_REASON in checked["violations"][0]["message"]
-    # 只认占位：正文被改成了引文本身、又自称是二期的，照样按现在的规矩查
+    assert LEGACY_UNRESOLVED_REASON in checked["violations"][0]["message"]
+    # 只认占位：正文被改成了引文本身、又自称来自升级前，照样按现在的规矩查
     seg["text"] = "退款主要集中在东区"
     doc["markdown"] = "售后说退款主要集中在东区。"
     tail = [x for x in iter_segments(doc)][-1]
@@ -183,7 +183,7 @@ def test_entity_markers_from_before_the_upgrade_are_rechecked_the_old_way():
                "columns": ["gmv"], "rows": 1, "truncated": False, "schema_artifact": "5" * 64, "tables": ["orders"]},
               {"kind": "schema", "node_id": "f", "exec": 1, "artifact": "5" * 64, "source": "w",
                "tables": {"orders": ["id", "gmv"]}}]
-    doc = phase_two(compose_doc("看 [[t:orders]] 和 [[c:orders.gmv]]。", {}))
+    doc = legacy_document(compose_doc("看 [[t:orders]] 和 [[c:orders.gmv]]。", {}))
     assert [s["text"] for s in iter_segments(doc) if s.get("ref")] == ["⟦?t:orders⟧", "⟦?c:orders.gmv⟧"]
     checked = verify_doc(doc, build_catalog(nodes={}, ledger=ledger))
     assert [v["code"] for v in checked["violations"]] == ["unresolved_ref", "unresolved_ref"]

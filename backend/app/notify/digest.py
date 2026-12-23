@@ -1,4 +1,4 @@
-"""每天的待办汇总、访问密钥快到期：什么时候推（docs/design/next-round/04-对外集成与触达.md B3）。
+"""每天的待办汇总、访问密钥快到期：什么时候推。
 
 调度循环每一拍调一次（scheduler/loop.process_due 的步骤列表）；拼消息、推送在 notify/service（notify_digest、
 notify_key_expiring），推送放在后台（service.spawn）：接收端挂住时超时加重试要几十秒，不能拖着这一拍别的步骤。

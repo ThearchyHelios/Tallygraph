@@ -31,7 +31,7 @@ export function CellChips({ cells, onFocus, max = 6 }: { cells?: string[]; onFoc
 export interface ChoiceOption { value: string; label: string; detail?: string; badge?: ReactNode }
 
 /**
- * 封闭选项的单选组，**没有默认选中**：问题卡片和修复面板共用（P3-SPEC 10.1 复用清单）。选中哪一项、要不要
+ * 封闭选项的单选组，**没有默认选中**：问题卡片和修复面板共用。选中哪一项、要不要
  * 理由、什么时候发请求由调用方定；这里只负责画和报。attr 是每个选项根节点上的定位属性名（问题用 data-option，
  * 修复面板用 data-fix-option），检查脚本按它找
  */
@@ -68,7 +68,7 @@ export function ChoiceGroup({ name, label, options, value, disabled = false, att
 /**
  * 一个问题：单选，**没有默认选中**（起草器的建议只写在旁边，不替人选）。选需要理由的选项（如「不登记」）
  * 时先出理由框，写了理由点「提交」才发；普通选项选了就发。已选的按服务端存的回答回显。
- * 导入模式（q_mode）的两个选项下方各写一句后果（P3-SPEC 2.2）：选之前就知道每期上传会怎样
+ * 导入模式（q_mode）的两个选项下方各写一句后果：选之前就知道每期上传会怎样
  */
 function QuestionItem({ q, answer, busy, onAnswer }: {
   q: Question; answer?: QuestionAnswer; busy: boolean; onAnswer: (qid: string, a: QuestionAnswer) => Promise<boolean>

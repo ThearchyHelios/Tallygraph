@@ -1,4 +1,4 @@
-"""从钉住版本派生只读图（app/ledger/derive.py；总方案 X3：评测的口径题、账本的对账与召回共用这一个生成器）。
+"""从钉住版本派生只读图（app/ledger/derive.py；评测的口径题、账本的对账与召回共用这一个生成器）。
 
 - load_pinned：只认可复用的源头口径卡；工作流、版本、节点不在、不是口径卡、转抄别处、输入不是查库的格、取数节点引用了
   入口字段以外的值，照实拒收（NotDerivable，带机器码）。
@@ -135,7 +135,7 @@ async def test_draft_versions_load_but_say_they_are_not_published():
 
 
 async def test_prefixed_blocks_rename_and_map_for_two_calibers_in_one_graph():
-    """召回（第 3 波）要把新旧两版放进同一张图：带前缀的段改名，口径卡写出改名映射。"""
+    """召回要把新旧两版放进同一张图：带前缀的段改名，口径卡写出改名映射。"""
     pinned = await pinned_of(weekly())
     old = derive.caliber_block(pinned, prefix="old_")
     new = derive.caliber_block(pinned, prefix="new_")

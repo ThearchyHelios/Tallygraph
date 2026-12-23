@@ -1,8 +1,8 @@
-"""证据下钻（期 4）里碰数据库和数据文件的几步：provenance_db 的各函数，engine.py 的两处小改，sum_eq_conditions。
+"""证据下钻里碰数据库和数据文件的几步：provenance_db 的各函数，engine.py 的两处小改，sum_eq_conditions。
 
 数据文件都是测试里现造的小 SQLite 库（表名「日客流」「时段客流」，分区甲、分区乙，数字随机），数据文件记录
 直接写进测试库的 source_snapshots，不经导入管线：这里要钉的是回查、编译核对、强制重算、行级核对各自的口径，
-整条链（真导入、真运行）由 WP-E 的验收覆盖。
+整条链（真导入、真运行）由集成测试覆盖。
 """
 from __future__ import annotations
 

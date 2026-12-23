@@ -1,4 +1,4 @@
-"""入站签名钩子（app/process/hooks.py，设计文档 §2.4 第 8 条、§7.2）。
+"""入站签名钩子（app/process/hooks.py）。
 
 签名同出站通用格式：HMAC-SHA256(f"{ts}." + body)，时间窗 5 分钟；Idempotency-Key 去重——处理成功过的同一个键交回上次的
 结果、不再处理，被拒的可以用同一个键重试。signal 按关联键解决「等外部系统」的待办；start 按入口发起实例（来源记 hook）。
@@ -41,7 +41,7 @@ def node(nid, ntype, **config):
     return {"id": nid, "type": ntype, "position": {"x": 0, "y": 0}, "data": {"label": nid, "config": config}}
 
 
-#: 发布版里声明的钩子（D-g：收请求时按当前发布版的声明认 kind 和入口）
+#: 发布版里声明的钩子
 DECLARED = [{"name": "paid", "kind": "signal"}, {"name": "new", "kind": "start", "entry": "apply"}]
 
 
@@ -233,7 +233,7 @@ async def test_a_receipt_stuck_in_processing_can_be_reclaimed_without_starting_t
 
 
 async def test_hook_management_functions():
-    """按名字一行（D-g）：生成、轮换都落在同一行上，地址（行 id）不变、密钥换掉；删掉按名字删。"""
+    """按名字一行：生成、轮换都落在同一行上，地址（行 id）不变、密钥换掉；删掉按名字删。"""
     app_id = await _app()
     async with SessionLocal() as session:
         with pytest.raises(ValueError):
@@ -300,7 +300,7 @@ async def test_one_name_one_row_even_under_races(client, monkeypatch):
 
 
 async def test_a_hook_works_by_what_the_published_version_declares(client, monkeypatch):
-    """D-g：钩子做什么按应用当前发布版的声明认，不按行上记的。发布版里没声明的、停用的拒收；行上记的入口和发布版不一样时，
+    """钩子做什么按应用当前发布版的声明认，不按行上记的。发布版里没声明的、停用的拒收；行上记的入口和发布版不一样时，
     以发布版为准。"""
     calls: list[str] = []
 

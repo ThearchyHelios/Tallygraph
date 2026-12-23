@@ -15,22 +15,22 @@ import type {
 import { CopyChip } from './Markdown'
 
 /**
- * 证据面板里的「数据版本」「推断的来源」「相关核对」三节（Excel 导入期 4，P4-SPEC 4.1–4.3）。
+ * 证据面板里的「数据版本」「推断的来源」「相关核对」三节。
  *
  * 上传表格的单元格：这次查询查的是哪一版数据（各期的统计期、文件、原件状态、写过的接受理由），这一格来自原表的
  * 哪个工作表、哪一格（日期、年份、行标签、分段标题各取自哪里），以及这一行、这一格的核对结果。
  *
  * 数据都来自推断来源接口（按需算，面板打开那个片段时才算）。调用方只在片段是单元格引用、且片段接口的查询步骤
- * 带 provenance: true 时挂这个组件，所以期 4 之前的运行、手工源、指标片段一个请求都不多发。
+ * 带 provenance: true 时挂这个组件，所以未记录推断来源的运行、手工源、指标片段一个请求都不多发。
  *
  * 三节分两种性质，界面分开标注：
  * - 数据版本来自封存链上的导入清单（内容寻址），不加「推断」标注；
  * - 推断的来源、相关核对是先按主键认出这一行再推出来的，挂「推断，不属于已封存的证据」，用虚线左边框和
  *   别的几节区分。封存那一行（verdict）不受它影响，推断的来源不计入「已封存 · 核对一致」。
  *
- * 标题用 <h4>（读屏按标题跳得到），视觉照抄面板里 Part 的小标题；Part 本身不动——改它会改变期 4 之前所有面板的
+ * 标题用 <h4>（读屏按标题跳得到），视觉照抄面板里 Part 的小标题；Part 本身不动——改它会改变已有面板的
  * DOM。标红的提示用自己的属性 data-ev-prov-alert，不用 data-ev-integrity：现有断言数过后者的个数。
- * 折叠、展开不加动效（P4-SPEC 4.3）。
+ * 折叠、展开不加动效。
  */
 
 const P = EVIDENCE_TEXT.provenance
@@ -41,7 +41,7 @@ const HEAD = 'text-2xs font-medium text-faint'
 /** 期数多于这个数时折叠：只展开这一格所在的一期和最近一期 */
 const FOLD_AT = 3
 
-/** 原件 sha256 显示前几位（P4-SPEC 4.1：前 12 位） */
+/** 原件 sha256 显示前几位（前 12 位） */
 const SHA_PREFIX = 12
 
 /**
@@ -72,7 +72,7 @@ export function EvidenceProvenance({ runId, segId, report }: { runId: string; se
     )
   }
   if (slot.status === 'error' || !slot.data || typeof slot.data !== 'object') {
-    // 老服务端没有这个接口（404、405 且没有机读码）：三节都不画，和期 4 之前一样
+    // 老服务端没有这个接口（404、405 且没有机读码）：三节都不画，和旧版一致
     if (oldServer(slot.error)) return null
     return (
       <SourceShell state="error">
@@ -88,7 +88,7 @@ function oldServer(error: unknown): boolean {
   return error instanceof ApiError && (error.status === 404 || error.status === 405) && !error.code
 }
 
-/** 三节画不画、推断的来源那一节画什么（P4-SPEC 4.1 的渲染矩阵） */
+/** 三节画不画、推断的来源那一节画什么 */
 interface Plan {
   version: boolean
   source: 'none' | 'reason' | 'alert' | 'cell'

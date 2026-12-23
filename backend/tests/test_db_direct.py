@@ -70,7 +70,7 @@ def test_transaction_mode_without_a_direct_url_refuses_to_start(monkeypatch):
 
 
 def test_transaction_mode_with_a_direct_url_that_is_the_same_endpoint_refuses_to_start(monkeypatch):
-    """复核 R-b12：直连地址和应用库地址规范化之后连的是同一个主机端口（还是那个 PgBouncer）——同样拒绝，说清楚。"""
+    """直连地址和应用库地址规范化之后连的是同一个主机端口（还是那个 PgBouncer）——同样拒绝，说清楚。"""
     from app.db import base
 
     monkeypatch.setattr(settings, "database_url", Settings(database_url=APP, _env_file=None).database_url)
@@ -87,7 +87,7 @@ def test_transaction_mode_with_a_direct_url_that_is_the_same_endpoint_refuses_to
 
 
 def test_copying_checkpoints_goes_through_the_direct_url(monkeypatch, tmp_path):
-    """复核 R-b12：copy-to-postgres 搬断点缺省走直连地址（设了的话）；单独给了断点库地址就用它。"""
+    """copy-to-postgres 搬断点缺省走直连地址（设了的话）；单独给了断点库地址就用它。"""
     from app.db import to_postgres
 
     assert "db.internal:5432" in to_postgres.checkpoint_conninfo(APP, direct_url=DIRECT)

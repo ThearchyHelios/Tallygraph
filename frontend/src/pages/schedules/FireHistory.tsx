@@ -193,7 +193,7 @@ function FireRow({ fire: f, schedule, now }: { fire: ScheduleFire; schedule: Sch
 }
 
 /**
- * 事件触发的那一次（docs/design/orchestration-round/00-总方案.md §4）：由什么事件触发（服务端写好的那一句）、去抖合并了几次、
+ * 事件触发的那一次：由什么事件触发（服务端写好的那一句）、去抖合并了几次、
  * 在触发链上第几层；立即运行时按示例事件发起的照实标出来（示例值的另说）
  */
 function EventFire({ event }: { event: ScheduleFireEvent }) {

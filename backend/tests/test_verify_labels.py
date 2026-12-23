@@ -1,7 +1,7 @@
 """双盲复算、反方审稿各项配置的叫法放在 engine/labels.py（和别的节点一样），校验、执行报错和通用的 field_label /
 option_label 取的是同一份。
 
-以前双盲复算的字段叫法写在 schema.py 的 DUAL_CHECK_FIELD_LABEL 里（那时 labels.py 不归双盲复算的工作包），反方审稿的
+以前双盲复算的字段叫法写在 schema.py 的 DUAL_CHECK_FIELD_LABEL 里，反方审稿的
 写在 schema.py 的 CHALLENGE_LABEL 里：发布门禁、升级预览这些走 field_label 的地方拿不到它们，说成通用的「模型」「启用」，
 和检查器上的「盲算模型」「启用双盲复算」对不上。和检查器（lib/terms.ts 的 DUAL_CHECK_TEXT.field、CHALLENGE_TEXT.field
 与下拉选项）逐项比对在 check-verify、check-challenge 里做。

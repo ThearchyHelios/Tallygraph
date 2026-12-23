@@ -411,7 +411,7 @@ def test_rewrites_from_earlier_rounds_are_recognized(name, dialect, a, b):
 @pytest.mark.parametrize("name,dialect,a,b", sql_pairs.REGRESSIONS, ids=[f"{n}-{d}-{i}" for i, (n, d, _, _)
                                                                          in enumerate(sql_pairs.REGRESSIONS)])
 def test_differences_reported_in_earlier_rounds_are_never_called_equivalent(name, dialect, a, b):
-    """过去五轮复验、旧测试报过的每一处不同：一律不判等价，条目不为空、不自相矛盾；换个先后问也一样。第 5 轮回退的
+    """确认会改变查询结果的写法：一律不判等价，条目不为空、不自相矛盾；换个先后问也一样。曾经回退的
     「只在 IN / EXISTS / 标量子查询里用到的 CTE 里的不同」也在里面。"""
     for x, y in ((a, b), (b, a)):
         diff = explain_sql_diff(x, y, dialect, labels=LABELS)
@@ -685,7 +685,7 @@ def test_differences_outside_the_four_kinds_get_only_the_fallback(a, b):
      "口径是 paid_at >= '2026-09-01' AND paid_at < '2026-11-01'"),
 ], ids=lambda v: None)
 def test_rewritten_conditions_on_one_column_say_both_sides(a, b, aspect, text):
-    """同一列上的条件两边各写了一套、留下的取值不同（下一轮验收：口径 status = 'paid'，这次 status IN ('paid',
+    """同一列上的条件两边各写了一套、留下的取值不同（口径 status = 'paid'，这次 status IN ('paid',
     'refunded') 以前只给兜底）：说「这次对 X 的条件是 …，口径是 …」，aspect 两边都有（dual_check_facts 不会把它当成一边
     多出来的有效行条件）。各方言、给不给表结构都一样。"""
     for dialect in DIALECTS:
@@ -752,7 +752,7 @@ def test_explaining_rewritten_conditions_never_changes_the_equivalence_verdict(m
 
 
 def test_a_difference_inside_a_cte_used_only_in_a_condition_subquery_is_never_missed():
-    """第 5 轮回退的例子：只在 IN 子查询里用到的 CTE 里的条件不同，以前整个漏报（返回空列表）。现在条件里有子查询的不是
+    """曾经回退的例子：只在 IN 子查询里用到的 CTE 里的条件不同，以前整个漏报（返回空列表）。现在条件里有子查询的不是
     简单形状，不说具体的，但一定不判等价、给兜底说明和规范化后不同的行。EXISTS、标量子查询一样。"""
     head = "WITH p AS (SELECT * FROM orders WHERE status = '{}') SELECT COUNT(*) FROM users u WHERE "
     for tail in ("u.id IN (SELECT user_id FROM p)", "EXISTS (SELECT 1 FROM p WHERE p.user_id = u.id)",
@@ -792,7 +792,7 @@ def test_each_dialect_gives_the_same_three_findings(dialect):
     a = (f"SELECT COUNT(DISTINCT o.order_id) AS {q}订单数{q} FROM orders o "
          "WHERE o.paid_at >= '2026-09-01' AND o.is_deleted <> 1")
     b = f"SELECT COUNT(o.order_id) AS {q}订单数{q} FROM orders o WHERE o.created_at >= '2026-09-01'"
-    # <> 1 也把 is_deleted 为空的行筛掉了（第 3 轮复验：以前只说「排除了 is_deleted = 1 的行」）
+    # <> 1 也把 is_deleted 为空的行筛掉了（以前只说「排除了 is_deleted = 1 的行」）
     assert texts(a, b, dialect) == ["A 按 paid_at 筛时间，B 按 created_at",
                                     "A 排除了 is_deleted = 1 的行和 is_deleted 为空的行，B 没有",
                                     "A 对 order_id 去重计数，B 没去重"]
@@ -960,14 +960,14 @@ def test_a_facets_object_compares_with_itself_cleanly():
 
 
 # --------------------------------------------------------------------------
-# 第 2 轮复验的反例：等价的结论、具体说法的可靠性
+# 反例：等价的结论、具体说法的可靠性
 # --------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("name,dialect,a,b", sql_pairs.REGRESSIONS_R2,
                          ids=[f"{n}-{d}" for n, d, _, _ in sql_pairs.REGRESSIONS_R2])
 def test_round_two_counterexamples_are_never_equivalent(name, dialect, a, b):
-    """第 2 轮复验在 PostgreSQL / MySQL 上跑出结果不同的对：常量折叠（Decimal 和浮点数）、取两次负、HAVING 挪进 WHERE
+    """在 PostgreSQL / MySQL 上跑出结果不同的对：常量折叠（Decimal 和浮点数）、取两次负、HAVING 挪进 WHERE
     （不分大小写的排序规则下同组的值各不一样）、ORDER BY 里有聚合的 EXISTS / IN、列名表、合并的各支调换、BETWEEN
     SYMMETRIC、有并列的取行、DISTINCT ON。不管给不给表结构、谁先谁后，一律不判等价。"""
     for schema in (None, sql_pairs.schema_cache()):
@@ -1189,14 +1189,14 @@ def test_a_structural_change_is_still_a_different_template(dialect, a, b):
 
 
 # --------------------------------------------------------------------------
-# 第 3 轮复验的反例：等价的结论、具体说法的可靠性
+# 反例：等价的结论、具体说法的可靠性
 # --------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("name,dialect,a,b", sql_pairs.REGRESSIONS_R3,
                          ids=[f"{n}-{d}" for n, d, _, _ in sql_pairs.REGRESSIONS_R3])
 def test_round_three_counterexamples_are_never_equivalent(name, dialect, a, b):
-    """第 3 轮复验报的 blocker（PostgreSQL / MySQL 的写法、执行起来每次都不同的 RANDOM()）：外连接改内连接时 NOT IN、
+    """ blocker（PostgreSQL / MySQL 的写法、执行起来每次都不同的 RANDOM()）：外连接改内连接时 NOT IN、
     ALL、NOT … ANY、数组拼接其实留得下没关联上的行；ORDER BY 里单独一个名字先认列别名；没有 GROUP BY 的 HAVING 让
     语句只出一行；MySQL 的 /*! … */、!、--1、类型不同的 BETWEEN；不确定的函数；解析时换成同一个节点的写法。不管
     给不给表结构、谁先谁后，一律不判等价。"""
@@ -1210,7 +1210,7 @@ def test_round_three_counterexamples_are_never_equivalent(name, dialect, a, b):
 @pytest.mark.parametrize("name,dialect,a,b", sql_pairs.DIALECT_SAME_R3,
                          ids=[f"{n}-{d}" for n, d, _, _ in sql_pairs.DIALECT_SAME_R3])
 def test_round_three_equivalent_rewrites_get_at_most_the_fallback(name, dialect, a, b):
-    """第 3 轮复验报的 major（意思一样，却说了具体的不同）在 PostgreSQL / MySQL 上的写法：认得出就判等价，认不出只给
+    """ major（意思一样，却说了具体的不同）在 PostgreSQL / MySQL 上的写法：认得出就判等价，认不出只给
     兜底说明，不说「A 按 X 分组，B 按 Y 分组」「A 用 LEFT JOIN，B 用 INNER JOIN」这类其实不影响结果的话。"""
     for schema in (None, sql_pairs.schema_cache()):
         for x, y in ((a, b), (b, a)):
@@ -1383,7 +1383,7 @@ def test_a_join_rewritten_on_one_side_only_is_not_described_as_missing(dialect, 
 
 
 # --------------------------------------------------------------------------
-# 第 4 轮：解析保真守卫、具体说法只说真会影响结果的不同
+# 解析保真守卫、具体说法只说真会影响结果的不同
 # --------------------------------------------------------------------------
 
 
@@ -1505,7 +1505,7 @@ def test_only_literals_changed_in_misread_sql_is_still_the_same_template(dialect
      "SELECT COUNT(*) FROM orders o JOIN refunds r ON r.order_id = o.id JOIN payments p ON p.order_id = r.order_id"),
 ], ids=lambda v: None)
 def test_differences_that_cannot_change_the_result_are_not_described(a, b):
-    """第 4 轮之后自己压测的反例：两条结果一样（这几组数据上执行也一样），以前会说出不存在的不同——只筛掉空值的条件对
+    """等价改写的边界：两条结果一样（这几组数据上执行也一样），以前会说出不存在的不同——只筛掉空值的条件对
     跳过空值的聚合、只出一行又和行无关的结果、在组里定死的聚合参数、只出一行的去重、恒为假的条件、看不见没关联上的行的
     LEFT JOIN。给不给表结构都只许给兜底（或者认出等价）。"""
     databases = sql_pairs.build_databases()
@@ -1529,7 +1529,7 @@ def test_differences_that_cannot_change_the_result_are_not_described(a, b):
     ("SELECT COUNT(DISTINCT status) FROM orders WHERE id = 5", "SELECT COUNT(status) FROM orders WHERE id = 5"),
     ("SELECT o.id FROM orders o LEFT JOIN users u ON u.id = o.user_id", "SELECT o.id FROM orders o"),
     ("SELECT COUNT(*) FROM orders o JOIN users u ON u.id = o.user_id", "SELECT COUNT(*) FROM orders o"),
-    # 第 5 轮：按主键分组（或者经关联条件等于主键），同一组里这张表的列只有一个值——LEFT JOIN 把行复制了也一样
+    # 按主键分组（或者经关联条件等于主键），同一组里这张表的列只有一个值——LEFT JOIN 把行复制了也一样
     ("SELECT u.id, MAX(u.city), COUNT(o.id) FROM users u LEFT JOIN orders o ON o.user_id = u.id GROUP BY u.id",
      "SELECT u.id, MIN(u.city), COUNT(o.id) FROM users u LEFT JOIN orders o ON o.user_id = u.id GROUP BY u.id"),
     ("SELECT o.id, AVG(DISTINCT o.amount), COUNT(r.id) FROM orders o LEFT JOIN refunds r ON r.order_id = o.id "
@@ -1554,7 +1554,7 @@ def test_constraints_only_make_the_explanation_say_less(a, b):
 
 
 # --------------------------------------------------------------------------
-# 第 5 轮：PostgreSQL 写成符号的运算符、各库读法不同的注释；条件写在聚合里、时间窗口、反连接、经主键定下来的列
+# PostgreSQL 写成符号的运算符、各库读法不同的注释；条件写在聚合里、时间窗口、反连接、经主键定下来的列
 # --------------------------------------------------------------------------
 
 
@@ -1689,7 +1689,7 @@ def test_filters_the_other_side_really_does_not_have_are_still_told(a, b, expect
 ], ids=lambda v: None)
 @pytest.mark.parametrize("dialect", DIALECTS)
 def test_conditions_the_other_side_has_in_another_form_are_not_called_missing(a, b, dialect):
-    """第 5 轮：另一边其实有这个条件（写在聚合的参数里、写在 CASE / IIF / FILTER 里、乘上 0 / 1 的标记），或者这个条件
+    """另一边其实有这个条件（写在聚合的参数里、写在 CASE / IIF / FILTER 里、乘上 0 / 1 的标记），或者这个条件
     可能是认不出的时间窗口，或者是反连接——说「另一边没有这个条件」「另一边没有按时间筛选」就说错了，只给兜底。"""
     for x, y in ((a, b), (b, a)):
         diff = explain_sql_diff(x, y, dialect)

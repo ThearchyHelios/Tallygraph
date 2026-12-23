@@ -1,5 +1,5 @@
-"""证据下钻（期 4）接口一侧：文档标记、查询步骤的提示字段、按需裁判 loader 的链扩展、推断来源接口的路由和错误码、
-规则表 R0–R17（P4-SPEC 2.3）与 R14 之后的异常映射。
+"""证据下钻接口一侧：文档标记、查询步骤的提示字段、按需裁判 loader 的链扩展、推断来源接口的路由和错误码、
+规则表 R0–R17与 R14 之后的异常映射。
 
 三种写法：
 - 单元（R0–R4、loader、提示字段）：在测试里现造查询快照、表结构快照（内容寻址存进临时数据目录），拼一份内存里的
@@ -10,7 +10,7 @@
 - 接口：真 runner 加脚本化的模型，跑「工具节点 db_query__<源> → 报告节点」的图，经 AsyncClient(ASGITransport)
   取推断来源。手工 SQLite 源和上传源各一。
 
-每份结论都断言 contract_problems(out) == []。端到端验收（A1–A26）由 WP-E 覆盖。不调用任何模型。
+每份结论都断言 contract_problems(out) == []。端到端验收（A1–A26）见 test_provenance_acceptance.py。不调用任何模型。
 """
 from __future__ import annotations
 
@@ -169,7 +169,7 @@ def drill(monkeypatch):
 
 
 async def test_r0_legacy_doc_still_names_the_cell(drill):
-    """期 4 之前的文档（没有标记）一律 legacy_doc；cell 只看片段本身是不是单元格引用，与 status 无关。"""
+    """升级前的文档（没有标记）一律 legacy_doc；cell 只看片段本身是不是单元格引用，与 status 无关。"""
     sid = await schema_snapshot(import_mode="recipe")
     qid = await query_snapshot(sid)
     out = await provenance(doc_of(qid, marked=False), cell_seg(), sealed_of(queries=[qid], schemas=[sid]))
@@ -657,8 +657,8 @@ async def test_route_without_a_report(monkeypatch, flow_source, client):
     assert (resp.status_code, resp.json().get("code")) == (404, "evidence_report_not_found")
 
 
-async def test_route_on_a_pre_p4_document(monkeypatch, flow_source, client):
-    """期 4 之前组装的文档（报告节点存下的就是没有标记的老形状）：legacy_doc，cell 照样给。"""
+async def test_route_on_a_legacy_document(monkeypatch, flow_source, client):
+    """升级前组装的文档（报告节点存下的就是没有标记的老形状）：legacy_doc，cell 照样给。"""
     from app.engine.nodes import report as report_node
 
     real = report_node.compose_doc
@@ -776,7 +776,7 @@ async def import_flow(c: AsyncClient, *, mode: str = "replace", seed: int = 4101
 
 async def import_workbook(c: AsyncClient, raw: bytes, fn: str, *, mode: str = "replace",
                           rename: bool = True) -> Upload:
-    """暂存 → 回答问题 → （客流表）宽表改名「日客流」→ 试运行 → 勾全部确认项提交（同期 3 验收的公共做法）。
+    """暂存 → 回答问题 → （客流表）宽表改名「日客流」→ 试运行 → 勾全部确认项提交（沿用配方集成测试的设置）。
     rename=False 给不是客流表的夹具（lab.c01 列表），表名照规则起草的。"""
     name = f"p4c2_{uuid.uuid4().hex[:8]}"
     r = await c.post(f"{DS_API}/imports/stage", files={"file": (fn, raw, XLSX)}, data={"name": name})
@@ -874,7 +874,7 @@ async def edit_row(model, key, **values) -> dict:
 
 
 async def test_inferred_wide_cell(rep, client):
-    """宽表的一格（P4-SPEC 2.5 推演表第一行、6.2 A4）：格子、附带的格、年份、回查、相关核对、数据版本。"""
+    """宽表的一格：格子、附带的格、年份、回查、相关核对、数据版本。"""
     qid, sid = await run_sql(client, rep, WIDE_SQL)
     out = await drill_of(rep, qid, sid)
     snap = artifact_store.load(qid)
@@ -1142,7 +1142,7 @@ async def test_r12_r13_data_file_record(rep, client, monkeypatch):
         out = await drill_of(rep, stray, sid)
         assert (out.status, out.reason.code) == ("table_only", "snapshot_gone")
     # R13：登记哈希和清单里期望的库哈希不等（含为空）、source_id 不一致：标红。不带细分（契约的 Reason.detail
-    # 只装 DETAILS 和 ChainProblem / LocateProblem 的细分），和异常映射的 chain_mismatch 同一个形状（WP-E A5b）
+    # 只装 DETAILS 和 ChainProblem / LocateProblem 的细分），和异常映射的 chain_mismatch 同一个形状
     for change in ({"db_sha256": "0" * 64}, {"db_sha256": ""}, {"source_id": "f" * 32}):
         await edit_row(SourceSnapshot, rep.snapshot, **change)
         try:

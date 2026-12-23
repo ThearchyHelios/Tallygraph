@@ -93,7 +93,7 @@ def assess(scope: Any, question: str, policy: InvestigationPolicy) -> dict[str, 
     def pending(reason: str, next_step: str, stage: str) -> dict[str, Any]:
         return {**out, "status": "partial", "stage": stage, "reason": reason, "next_step": next_step}
 
-    # 第一阶段：数据源健康度、跨源对账与物理契约检查（发现源表故障或对账超差立即早停）
+    # 数据源健康度、跨源对账与物理契约检查（发现源表故障或对账超差立即早停）
     if has_health_anomaly:
         return {
             **out,
@@ -196,7 +196,7 @@ def assess(scope: Any, question: str, policy: InvestigationPolicy) -> dict[str, 
     if last.get("mode") == "additive" and coverage < policy.min_coverage:
         return pending("主要贡献项的解释覆盖程度不足", "检查其他候选维度和剩余差异，保留未解释的部分，不把贡献分解写成因果证明。", "coverage")
 
-    # 第三阶段：同源切片定位完成后，对已发现的 1 跳 factor / upstream_driver 本体邻居执行有界跨源穿透核查
+    # 同源切片定位完成后，对已发现的 1 跳 factor / upstream_driver 本体邻居执行有界跨源穿透核查
     driver_neighbors = [n for n in neighbors if n.get("kind") in ("upstream_driver", "factor")]
     if driver_neighbors and policy.max_ontology_hops > 0:
         within_budget = ontology_hops < policy.max_ontology_hops and cross_queries < policy.max_cross_queries

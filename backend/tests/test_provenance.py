@@ -1,4 +1,4 @@
-"""证据下钻的清单与格子（WP-B，P4-SPEC 2.2、2.5、2.7、3.2、6.3）。
+"""证据下钻的清单与格子。
 
 清单用真管线造（模块级夹具跑一遍）：经接口（AsyncClient + ASGITransport）导入几份合成的表格，从数据库取出冻结的
 表结构和导入清单，作为纯函数的输入。之后的用例只用内存里的工件和一个按 id 取的 loader，不再走管线：
@@ -578,8 +578,8 @@ def test_section_title_is_the_nearest_one_above_the_segment(world):
     assert got.cell.cell == "B21"
 
 
-def test_phase2_regions_without_block_keys(world):
-    """期 2 生成的清单 regions 没有 block 键：同一工作表上配方恰好只有一块时认它；两块时不猜。"""
+def test_legacy_regions_without_block_keys(world):
+    """旧版生成的清单 regions 没有 block 键：同一工作表上配方恰好只有一块时认它；两块时不猜。"""
     def strip(doc):
         for m in doc["receipt"]["regions"]:
             m.pop("block", None)
@@ -744,7 +744,7 @@ def test_version_view_acceptances_and_old_receipts(world):
     assert view.mode == "replace" and view.parts[0].seq == 2
 
     def old(doc):
-        # 期 3 之前的回执没有 rows_excluded（未记录，不是 0）；期 2 的 regions 没有 block 键（按块内角色认）
+        # 升级前的回执没有 rows_excluded（未记录，不是 0）；旧版 regions 没有 block 键（按块内角色认）
         del doc["receipt"]["rows_excluded"]
         for mk in doc["receipt"]["regions"]:
             mk.pop("block", None)

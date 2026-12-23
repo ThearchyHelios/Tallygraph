@@ -1,4 +1,4 @@
-"""13l. `decision.policies` — Stage 7 决策策略版本库与校准提案人工审批状态持久化。
+"""`decision.policies` — Stage 7 决策策略版本库与校准提案人工审批状态持久化。
 
 职责：
 - 将历史策略回放（Policy Replay）验证通过的候选策略发布为单调递增的版本化策略（`pol_<base>_v<N>`），

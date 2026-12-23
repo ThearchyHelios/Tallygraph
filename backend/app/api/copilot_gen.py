@@ -1,4 +1,4 @@
-"""助手的生成过程（总方案 L1，look 文档 D9）：画布改图、问数据、发布前修复、升级证据、应用润色共用一个循环。
+"""助手的生成过程：画布改图、问数据、发布前修复、升级证据、应用润色共用一个循环。
 
 循环只管四件事：读到 look 就停下、执行查看、接着写、计次数和上限。怎么落地（Applier）、怎么自查（Checker）由调用方
 注入（app/look/base.py 的协议）：图用 GraphApplier / GraphChecker，应用用 AppApplier / AppChecker。
@@ -262,8 +262,7 @@ async def _iter_ops(model: Any, messages: list[Any], *, lines: list[str] | None 
                     diag: StreamDiagnosis | None = None, raw: list[str] | None = None):
     """流式读模型输出，按行切出操作。done、look、ask 之后即停——后面就算有闲话也不要了；look 之后停下也就是
     「读到这一行就停止本次输出」。停下之后不马上关流：交出那一行、调用方接着要下一条时先把流读完（_drain，内容丢掉，最多
-    DRAIN_CHARS 字），流末尾那一段用量才收得到——以前读到这一行就关流，输出 token 一个都拿不到，问数据这一轮的花费多半是下限
-    （第 1 波遗留）。
+    DRAIN_CHARS 字），流末尾那一段用量才收得到。提前关流会让问数花费少算输出 token。
 
     除了操作，还把模型的思考原样转出去（thinking_text：Claude 的 thinking 块、OpenAI 兼容系的 reasoning_content），
     不把非 JSON 行当成思考。lines 给了的话，认出来的操作行原样记进去：接着写时作为 assistant 消息交回模型。
@@ -531,7 +530,7 @@ class GraphApplier:
 
     patches：目录修改提案转不转（只有用户亲口说了数据事实的画布、问数据才转）。
 
-    composer：问数据里能选用已发布口径时（ledger/compose.Composer，next-round 02 做法 4）。use_caliber 由它按那一版确定性
+    composer：问数据里能选用已发布口径时（ledger/compose.Composer）。use_caliber 由它按那一版确定性
     实例化成取数节点和口径卡，这里落地：节点、连线照 add_node / add_edge 记进 seen（兜底重放照样重放得出来），入口连到
     第一个取数节点（入口还没加的话，等入口加了再接）；转给界面的只是那一条 use_caliber，带上 result（选用了哪一版、生成了
     哪几个节点）。不合规的拒收：result 写原因、照样转给界面（过程里照实写一行），原因记进 refused，自查时交回模型改

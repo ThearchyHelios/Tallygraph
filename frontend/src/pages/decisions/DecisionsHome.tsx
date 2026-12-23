@@ -85,7 +85,7 @@ export function DecisionsHome() {
   const [turnMappingConfirmed, setTurnMappingConfirmed] = useState(true)
   const [policyInputs, setPolicyInputs] = useState<Record<string, string>>({})
 
-  // 通用约束优化（Wave F1）状态
+  // 通用约束优化状态
   const [optBusy, setOptBusy] = useState(false)
   const [optPayload, setOptPayload] = useState<OptimizationPayload | null>(null)
 
@@ -580,7 +580,7 @@ export function DecisionsHome() {
             )}
           </section>
 
-          {/* 2.0 通用约束优化建模面板（Wave F1） */}
+          {/* 2.0 通用约束优化建模面板 */}
           {optPayload && (
             <GenericOptimizationPanel
               payload={optPayload}

@@ -1,4 +1,4 @@
-"""Wave 2-c 单元测试：look 口径/表本体提示（按角色与授权脱敏）、Copilot 分析与本体提示词契约、P1 异常告警一键升级与最多 1 轮自动升级。"""
+"""look 口径/表本体提示（按角色与授权脱敏）、Copilot 分析与本体提示词契约、异常告警一键升级与最多 1 轮自动升级。"""
 from __future__ import annotations
 
 import uuid

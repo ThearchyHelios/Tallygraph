@@ -1,4 +1,4 @@
-"""期望答案：SQL 探针、口径探针、从运行认定（细案 01 做法 8、14；评测-D4）。
+"""期望答案：SQL 探针、口径探针、从运行认定。
 
 **期望不靠人填数，也不冻结数值。** 每次要期望（保存题目时试算一次、评测时作答前后各一次）都在业务库上重算一遍：
 
@@ -35,7 +35,7 @@ unresolved_caliber_upgrades（和正式运行用的是同一个判断），再�
 - dual：新旧两版各算一份期望，都报（旧的那一份照旧可比）；
 - incomparable：旧题归档，按新版本另建一道新题、重开基线。
 
-**作答前后各算一次**（bracket / settle，第 3 波的执行调它）：两次一样才判；不一样就记「作答期间数据变了，不判」。A/B 两臂
+**作答前后各算一次**（bracket / settle，执行时调用）：两次一样才判；不一样就记「作答期间数据变了，不判」。A/B 两臂
 共用同一次算出的期望：在 answer 里同时跑两臂即可。两次比的是期望值本身：分析结论里随运行当天、现查时刻、输入快照的
 工件变的几项不比（judgements.steady）。
 """
@@ -312,7 +312,7 @@ def _numeric(value: Any) -> bool:
 
 
 def _dims(columns: Sequence[str], row: Sequence[Any], skip: int) -> dict[str, Any]:
-    """这一行的维度：非数值的格（评分按它和答案里那一格所在行配对，第 3 波）。"""
+    """这一行的维度：非数值的格（评分按它和答案里那一格所在行配对）。"""
     return {c: row[i] for i, c in enumerate(columns) if i != skip and i < len(row) and row[i] is not None
             and not _numeric(row[i])}
 
@@ -742,7 +742,7 @@ def settle(before: GoldOutcome, after: GoldOutcome | None) -> Settled:
 async def bracket(case: Mapping[str, Any], ctx: Context, answer: Callable[[GoldOutcome], Awaitable[T]]
                   ) -> tuple[T | None, Settled]:
     """作答前算一次期望 → answer(作答前的期望) → 作答后再算一次 → settle。作答前就算不出来的（升版待处置、拒收、失败）
-    不作答，省下一次作答的钱，结论照搬原因（第 3 波记「跳过」或「不能评分」，不算答错）。A/B 两臂共用期望：在 answer
+    不作答，省下一次作答的钱，结论照搬原因（记「跳过」或「不能评分」，不算答错）。A/B 两臂共用期望：在 answer
     里同时跑两臂。"""
     before = await compute_gold(case, ctx)
     if not before.ok:

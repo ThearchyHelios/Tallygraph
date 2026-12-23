@@ -1,4 +1,4 @@
-"""按配方导入的端到端验收（期 2，WP-7；P2-SPEC 9.7 的 13 步）。
+"""按配方导入的端到端验收。
 
 **流程一律经 HTTP 接口**（`AsyncClient(transport=ASGITransport(app=app))`）：暂存、回答、改配方、AI 起草、
 试运行、提交、上传新一期、清除原件、发起运行、恢复运行、取工件、试跑工具，全部打真实的路由，管线是
@@ -7,8 +7,6 @@
 
 夹具：tests/fixtures/xlsx 的合成表格（假名、随机数），AI 用假模型（monkeypatch `recipe_ai.resolve_draft_model`），
 不调用任何真实模型，不读 .env。
-
-这份文件是验收：断言照规格写，跑出来失败的用例保留失败，不放宽断言、不标 xfail，根因在交付说明里逐条写。
 """
 from __future__ import annotations
 
@@ -196,8 +194,8 @@ def answer_all(questions: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
         if q["id"].startswith("q_relation"):
             out[q["id"]] = {"value": "register"}
         elif q["id"] == "q_mode":
-            # 期 3：q_mode 的 values[0] 是「按期累积」，配方哈希就不再等于参考配方。期 2 的用例都按每期替换走
-            # （P3-SPEC 12.0、1.5）；要累积的用例显式答 accumulate
+            # q_mode 的 values[0] 是「按期累积」，配方哈希就不再等于参考配方。旧版用例都按每期替换走
+            # ；要累积的用例显式答 accumulate
             out[q["id"]] = {"value": "replace"}
         elif "null" in values:
             out[q["id"]] = {"value": "null"}
@@ -266,7 +264,7 @@ async def test_step01_02_first_import_matches_the_reference_recipe_and_9_1(clien
     resp = await client.put(f"{API}/imports/{sid}/recipe", json={"recipe": rename_wide(st["recipe"], wide, "日客流")})
     assert resp.status_code == 200, resp.text
     st = resp.json()
-    # 期 3（第 8 节遗留项 2）：改名之后的配方仍然体现每一个回答，回答照旧保留，没有被丢弃的
+    # 改名之后的配方仍然体现每一个回答，回答照旧保留，没有被丢弃的
     assert st["recipe_problems"] == [] and st["answers"] == answered and st["answers_dropped"] == []
     ref, ref_problems = recipe.validate_recipe(FLOW_RECIPE, origin="manual")
     mine, mine_problems = recipe.validate_recipe(st["recipe"], origin="manual")
@@ -962,7 +960,7 @@ async def test_step13_purge_raw_discards_open_stagings_on_the_same_raw(client):
 
 
 # ==========================================================================
-# 拒收后修复（8.1：D09 这类拒收在期 2 靠配方面板修好）
+# 拒收后修复（8.1：D09 这类拒收在旧版靠配方面板修好）
 # ==========================================================================
 
 
@@ -986,7 +984,7 @@ async def test_rejected_reupload_is_fixed_by_editing_the_recipe_and_committed(cl
     assert resp.status_code == 200, resp.text
     st = resp.json()
     assert st["status"] == "drafting"
-    # 期 3（P3-SPEC 3.3 (b)，第 8 节遗留项 3）：pick「日间」是现行配方里确认过的、仍逐字出现在新标题里，沿用它
+    # pick「日间」是现行配方里确认过的、仍逐字出现在新标题里，沿用它
     # 不是新编的文字，静态校验放行；常量列的值不变，不是破坏性变更
     assert st["recipe_problems"] == [], st["recipe_problems"]
     resp = await trial(client, sid)
@@ -1009,8 +1007,8 @@ async def test_rejected_reupload_is_fixed_by_editing_the_recipe_and_committed(cl
 
 
 async def test_rejected_reupload_fixed_by_picking_a_new_word_still_reports_breaking(client):
-    """D09 改标题时另选新标题的候选词（期 2 的修法）：常量「时段类别」整列从「日间」换了值，7.5 的 breaking_changes
-    报常量取值变化，必须出 breaking:时段客流 让人确认，别的表不报（期 3 起只改标题可以沿用旧词，见上一个用例）。"""
+    """D09 改标题时另选新标题的候选词（旧版修法）：常量「时段类别」整列从「日间」换了值，7.5 的 breaking_changes
+    报常量取值变化，必须出 breaking:时段客流 让人确认，别的表不报（只改标题可以沿用旧词，见上一个用例）。"""
     name = unique()
     base = await first_import(client, name, seed=119)
     source_id = base["commit"]["source"]["id"]
@@ -1088,7 +1086,7 @@ async def test_discard_deletes_an_unreferenced_raw_and_closes_the_staging(client
 # 差异卡的种类与界面对得上（7.6 的取值表就是前端 DIFF_KIND_LABEL 的键）
 # ==========================================================================
 
-#: P2-SPEC 7.6 差异卡表格里的全部 kind（前端 frontend/src/lib/terms.ts 的 DIFF_KIND_LABEL 照它逐个给了中文名）
+#: 差异卡表格里的全部 kind（前端 frontend/src/lib/terms.ts 的 DIFF_KIND_LABEL 照它逐个给了中文名）
 SPEC_DIFF_KINDS = frozenset({
     "period", "rows", "placeholders", "checks", "file_name", "full_calc", "context_text", "context_source_added",
     "column_order", "label_writing", "header_writing", "canon_values", "row_order", "block_order", "derived_form",

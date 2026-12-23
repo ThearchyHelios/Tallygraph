@@ -725,7 +725,7 @@ function judgeTally(judge: unknown): string {
   return claimTally(claimCountsOf(c))
 }
 
-/** 报告撰写节点请裁判模型判断结论句（四期，claims: judge）：units 是这一批几句 */
+/** 报告撰写节点请裁判模型判断结论句（claims: judge）：units 是这一批几句 */
 const judgeTitle = (units: unknown) =>
   `请裁判模型判断${typeof units === 'number' && units > 0 ? ` ${formatNumber(units)} 句` : ''}结论`
 const JUDGE_FAILED_TITLE = '结论句裁判未能执行'
@@ -791,11 +791,10 @@ function gateTitle(tool: string, verdict: 'allow' | 'escalate' | 'team', reason:
 }
 
 /**
- * 双盲复算、反方审稿的日志代码（期 3 前后端共用的约定）。这几条按 code 和结构化字段解读，不看原话；后端发成 info 的
+ * 双盲复算、反方审稿的日志代码（前后端共用）。这几条按 code 和结构化字段解读，不看原话；后端发成 info 的
  * （一致、裁决、记入数据目录、审稿完成）也上时间线，不然这两种节点就是一个跑了几十秒、什么都没说的黑盒。
- * 无法复算（dual_check_unchecked）、未能反查（challenge_unreviewed）、只查了部分数据源（challenge_sources_lost）是
- * 期 4 补上的：以前认不得，只能照原话显示。核查模型的输出到了上限被截断（verify_truncated，两种节点共用的核查 Agent 发）
- * 是期 5 验收前补上的
+ * 无法复算（dual_check_unchecked）、未能反查（challenge_unreviewed）、只查了部分数据源（challenge_sources_lost），
+ * 以及核查模型输出被截断（verify_truncated），均应单独提示。
  */
 const VERIFY_LOG_CODES = new Set([
   'dual_check_skipped', 'dual_check_same_model', 'dual_check_agreed', 'dual_check_disagreed', 'dual_check_resolved',
@@ -1195,7 +1194,7 @@ function explainLog(code: string | undefined, message: string, d: Record<string,
     case 'dual_check_catalog': {
       // written：[{source, table, item, value}] 写进数据目录的已确认事实；skipped：[{reason}] 没写的（已有已确认的不覆盖……）。
       // item 是表级目录项的键（business_date / valid_filter / dedup），按数据目录页的叫法写；认不出的键不往界面上放，
-      // 只写表；老版本给的一句中文照写。value 是写进去的说法（期 4 起带），写法同审批卡上的「会记为」，两处一字不差
+      // 只写表；老版本给的一句中文照写。value 是写进去的说法，写法同审批卡上的「会记为」，两处一字不差
       const written = Array.isArray(d.written) ? d.written.filter(isRecord) : []
       const skipped = Array.isArray(d.skipped) ? d.skipped.filter(isRecord) : []
       const what = written.map((w) => {
@@ -2041,7 +2040,7 @@ export function createRunDecoder(opts?: DecodeOptions): RunDecoder {
         // 节点类型的中文名，至少能看出这步在干嘛
         const label = String(d.label ?? '')
         const typeName = TYPE_LABEL[String(d.node_type ?? '')]
-        // 子工作流里的一步（节点 id「子工作流节点 id/…」，docs/design/orchestration-round/00-总方案.md §2）：前面接上
+        // 子工作流里的一步（节点 id「子工作流节点 id/…」）：前面接上
         // 子工作流那一步的名字，看得出这是哪个子工作流里的
         const parentTitle = nodeId?.includes('/') ? nodeSteps.get(nodeId.slice(0, nodeId.lastIndexOf('/')))?.title : undefined
         const own = (label && label !== nodeId?.slice(nodeId.lastIndexOf('/') + 1) && label !== nodeId ? label : typeName)
@@ -2181,7 +2180,7 @@ export function createRunDecoder(opts?: DecodeOptions): RunDecoder {
         const step = nodeId ? nodeSteps.get(nodeId) : undefined
         const ms = num(d.duration_ms)
         if (d.reason === 'rejected') {
-          // 人的驳回（服务端给被驳回的那一步的 node.failed 带 reason=rejected，总方案 X9）：这一步写「被驳回」，副标题写谁、
+          // 人的驳回（服务端给被驳回的那一步的 node.failed 带 reason=rejected）：这一步写「被驳回」，副标题写谁、
           // 备注，原话放展开里；不画红、不当成出错（老运行的 node.failed 没有 reason，照旧按失败画）
           closeLlm(nodeId, 'cancelled', at)
           const sub = REJECTED_TEXT.step(d)
@@ -2994,7 +2993,7 @@ export function createRunDecoder(opts?: DecodeOptions): RunDecoder {
         const timing = d.timing ?? {}
         const active = num(timing.active_ms) ?? num(d.duration_ms)
         const wait = num(timing.wait_ms)
-        // 途经驳回（终态事件带 rejected_via，docs/design/orchestration-round/00-总方案.md §3）：照驳回那条路走完的，照实说
+        // 途经驳回（终态事件带 rejected_via）：照驳回那条路走完的，照实说
         // 在哪一步被驳回、转到了哪里。没有途经的和以前一字不差
         const via = REJECTED_TEXT.via(d.rejected_via)
         out.push({
@@ -3683,7 +3682,7 @@ function lookLine(o: LookObject): string {
     o.joined?.length ? LOOK_TEXT.joined(o.joined) : '',
     o.added_to_scope?.length ? LOOK_TEXT.added(o.added_to_scope) : '',
   ].filter(Boolean)
-  // 口径卡（caliber）是蓝图对到的已发布口径卡上的指标（docs/design/normal-user-apps.md N2）
+  // 口径卡（caliber）是蓝图对到的已发布口径卡上的指标
   const kind = o.kind
   const head = kind === 'table' ? `「${o.source ?? ''}」` : kind === 'capability' ? '能力' : kind === 'caliber' ? '口径卡' : '工作流版本'
   const partial = o.total != null && o.explored != null ? `（${LOOK_TEXT.partial(o.total, o.explored)}）` : ''

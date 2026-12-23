@@ -1,4 +1,4 @@
-"""对外访问地址只有一个说法（04 细案 B4，core/public_url.py）。
+"""对外访问地址只有一个说法（core/public_url.py）。
 
 以前有两个：环境变量 AGENTLAB_PUBLIC_URL 只管单点登录的回调和来源核对，设置里 notify 一组的 public_base_url 只管通知里的
 链接——只配了环境变量的部署，通知里不带链接。现在全站经 public_base_url() 取：

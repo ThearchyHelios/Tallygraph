@@ -339,7 +339,7 @@ TEMPLATES: list[dict[str, Any]] = [
         "edges": [_e("start", "review"), _e("review", "approved", "approved"), _e("review", "rejected", "rejected")],
     },
     {
-        # 分析能力一轮（docs/design/analysis-round/00-总方案.md §3.7）：模板定骨架——分析卡固定做哪几项分析写在图里，判定由
+        # 分析能力一轮：模板定骨架——分析卡固定做哪几项分析写在图里，判定由
         # 系统按平台的方法和阈值算、系统写判定语，报告撰写节点只引用。照模板 ⑨ 的写法，拿来就能按受管级别发布
         "name": "⑪ 异动分析（可追溯）",
         "description": "周销售额的异动分析，每个判断都可追溯：两个「调用工具」节点取数（整体按周、按地区两周），分析卡固定做"

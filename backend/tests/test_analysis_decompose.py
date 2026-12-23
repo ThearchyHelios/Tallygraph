@@ -1,4 +1,4 @@
-"""变化拆解（app/analysis/decompose.py，细案 01 §2）：三种恒等式逐位成立、辛普森、抵消、不闭合、下钻闭合与超深、新出现 /
+"""变化拆解（app/analysis/decompose.py）：三种恒等式逐位成立、辛普森、抵消、不闭合、下钻闭合与超深、新出现 /
 消失的段、比率当可加的调用错误……每个用例都顺带核对复算和运行逐字段相同（tests/analysis_samples.analyze）。"""
 from __future__ import annotations
 

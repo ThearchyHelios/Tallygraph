@@ -1,4 +1,4 @@
-"""评测题集的定时与通知（app/eval/scheduled.py、notify/service.notify_eval；细案 01 做法 15，总方案 X4、X6）。
+"""评测题集的定时与通知（app/eval/scheduled.py、notify/service.notify_eval）。
 
 - 定时接口按 target_kind 收评测题集：核对目标交给 app/eval/scheduled.check_target（题集在、没归档、有启用的题）；非工作流
   目标不收工作流、输入模板、Webhook（Webhook 的事件说的是那一次运行，非工作流目标收不到，照实拒）；接口返回目标的种类、id、
@@ -263,14 +263,14 @@ async def test_an_unfinished_scheduled_evaluation_pushes_failed(client, monkeypa
     message = json.loads(request.content)
     assert message["event"] == "eval.failed" and message["title"] == "定时评测「虚构失败题集」没有评完"
     assert "通过：0 / 3 题" in message["text"]
-    # 链接去这次评测的详情页（第 4 波评测页上线之前去定时任务的触发历史）；设了对外访问地址才有链接
+    # 链接去这次评测的详情页（评测页上线之前去定时任务的触发历史）；设了对外访问地址才有链接
     assert [link["url"] for link in message["links"]] == [f"https://agentlab.example.com/evals/runs/{fire.eval_run_id}"], \
         message["links"]
 
 
 def test_the_eval_events_say_they_are_for_scheduled_evaluations():
     """这两个事件只在定时发起的评测收尾时推（runner._conclude 认 trigger == "schedule"）：手动发起的那次人自己在看，不推。
-    叫法得照实说「定时」——只写「评测失败」，人勾上之后手动评测失败了永远收不到，界面上也没处说为什么（复核 L3）；
+    叫法得照实说「定时」——只写「评测失败」，人勾上之后手动评测失败了永远收不到，界面上也没处说为什么；
     eval.failed 也不只是失败：到了上限、止损停下（partial）同样推，所以说「没有评完」。"""
     assert notify.EVENTS["eval.regressed"].label == "定时评测有退步"
     assert notify.EVENTS["eval.failed"].label == "定时评测没有评完"

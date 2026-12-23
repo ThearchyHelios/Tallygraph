@@ -535,7 +535,7 @@ function handlers(state, replies = {}) {
   const P = 'check-prof-[a-z]+'
   return [
     [/^GET \/datasources$/, (route) => json(state.sources)(route)],
-    // 数据源的变化、取值观察、后台任务条（next-round 第 4 波）：这里没有，给空的（不放行到服务端去查一个假的源）
+    // 数据源的变化、取值观察、后台任务条：这里没有，给空的（不放行到服务端去查一个假的源）
     [/^GET \/datasources\/check-prof-[a-z]+\/changes$/, json({ items: [], total: 0, counts: { pending: 0, open: 0, by_severity: { action: 0, warning: 0, info: 0 } } })],
     [/^GET \/datasources\/check-prof-[a-z]+\/observations$/, json({ table: '', series: [] })],
     // 后台任务条的队列：照服务端（同源队先后），在做的在前、排着的按建的先后（05 (g)：界面不自己排）

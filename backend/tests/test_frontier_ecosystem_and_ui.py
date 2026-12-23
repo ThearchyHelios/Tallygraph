@@ -1,4 +1,4 @@
-"""第九批（Batch 9）：MCP Streamable HTTP、A2A 协议、OpenTelemetry、多格式报告导出、沙箱附件桥接、多模态、条件异常告警/IM 双向回调与并发批处理回归测试。
+"""MCP Streamable HTTP、A2A 协议、OpenTelemetry、多格式报告导出、沙箱附件桥接、多模态、条件异常告警/IM 双向回调与并发批处理回归测试。
 
 覆盖：
 1. `api/mcp_server.py` + `tools/builtin/elicit.py`：MCP Streamable HTTP（`initialize`、`tools/list`、`tools/call` 实库指标执行与缺失必填时间区间时的 `elicitation` 表单 Schema、`resources/list`）及 `elicit_clarification` 内置工具；

@@ -1,6 +1,6 @@
-"""通知事件的登记表（app/notify/service.EVENTS；总方案 X6）。
+"""通知事件的登记表（app/notify/service.EVENTS）。
 
-本轮新增的六个事件（数据源变化、口径召回、评测退步 / 失败、待办汇总、密钥到期）在第 1 波一次登记好：名字、界面上的叫法、
+六类通知事件（数据源变化、口径召回、评测退步 / 失败、待办汇总、密钥到期）统一登记：名字、界面上的叫法、
 推给哪几条路都在 EVENTS 一处，前端的叫法在 lib/terms.ts 的 NOTIFY_TEXT 一处。第 2、3 波实现推送的那一块只改自己那一行
 的范围，不再去改同一个元组、同一张叫法表（几块并行改同一处必然冲突）。这里守：
 
@@ -30,19 +30,19 @@ from app.notify import service
 TERMS_TS = Path(__file__).resolve().parents[2] / "frontend" / "src" / "lib" / "terms.ts"
 URL = "https://hooks.example.com/agentlab/notify-events-5d1c"
 
-#: 本轮登记的六个（总方案 X6）
+#: 通知事件
 THIS_ROUND = ("source.changed", "ledger.recall", "eval.regressed", "eval.failed", "task.digest", "key.expiring")
-#: 其中已经实现了推送、打开了订阅的（推给哪几条路）：定时评测的两个只推全局渠道（第 3 波 W3-c，notify_eval）；每天的待办汇总
-#: 只推个人渠道；访问密钥快到期，个人密钥推本人、服务账号的推全局渠道（第 3 波 W3-d，notify/digest.py）。其余还没有
+#: 其中已经实现了推送、打开了订阅的（推给哪几条路）：定时评测的两个只推全局渠道（notify_eval）；每天的待办汇总
+#: 只推个人渠道；访问密钥快到期，个人密钥推本人、服务账号的推全局渠道（notify/digest.py）。其余还没有
 PUSHED_THIS_ROUND = {
     "eval.regressed": {"global"},
     "eval.failed": {"global"},
     "task.digest": {"user"},
     "key.expiring": {"global", "user"},
-    # 第 4 波 W4-d：数据源有变化要处理，按源汇总、只推全局渠道（notify_source_changed）；链接落到「变化」标签页
+    # 数据源有变化要处理，按源汇总、只推全局渠道（notify_source_changed）；链接落到「变化」标签页
     "source.changed": {"global"},
     # （两行之间隔一行不动的，两个包各改各的、合并不撞）
-    # 第 4 波 W4-a：口径召回数真变了的待办推全局渠道和答案主人自己的个人渠道（notify_recall）
+    # 口径召回数真变了的待办推全局渠道和答案主人自己的个人渠道（notify_recall）
     "ledger.recall": {"global", "user"},
 }
 
@@ -126,7 +126,7 @@ async def test_events_endpoint_says_who_receives_each_event(client):
     assert by["review.done"]["scopes"] == ["global", "user"]
 
 
-#: 登记了、还没有推送的演示事件（第 4 波之后本轮的六个都推了，用它守「不收订阅、不列」这条规矩）
+#: 登记了、还没有推送的演示事件（验证「不收订阅、不列」这条规矩）
 UNPUSHED = "demo.unpushed"
 
 

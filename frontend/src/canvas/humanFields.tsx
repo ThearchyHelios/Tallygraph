@@ -2,7 +2,7 @@ import { HUMAN_NODE_TEXT as T, TOOL_WRITE_TEXT } from '../lib/terms'
 import type { FieldDef, FieldRenderProps } from './nodeDefs'
 
 /*
- * 人工节点的新配置（docs/design/app-platform-and-look.md §3.7）和调用工具节点写入确认派给谁（§3.8），给 nodeDefs 用。
+ * 人工节点的新配置和调用工具节点写入确认派给谁（§3.8），给 nodeDefs 用。
  *
  * 写在图里的是流程语义：派给谁（岗位、发起人、表达式、外部系统，外部系统带关联键）、多人策略、时限、超时处置、表单、关联键。
  * 图里只写岗位名，不写具体的人——岗位绑定到人或组在应用里做；没有应用的运行派给任何人，行为和以前一样。

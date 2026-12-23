@@ -1,4 +1,4 @@
-"""待办（BE-2）：列表、计数、详情、回复、改派、催办。设计文档 §3.7、§3.10。
+"""待办：列表、计数、详情、回复、改派、催办。
 
 身份经 api/deps.current_principal 取；关登录时它没有名字，用自报的署名（X-Actor）补上，回复人一栏才写得出人。
 回复被拒回 403 / 404 / 409 / 422，{detail, code}，一律带 code（外部系统按它认）；表单不通过时另带 errors（同应用入口的
@@ -66,7 +66,7 @@ async def list_tasks(
 
 
 async def _for_key(principal: Any, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """访问密钥（04 细案 A2）：个人应用、只给拥有者的运行（个人应用的刷新、蓝图试运行）里的待办不列；限定了应用的只列那几个
+    """访问密钥：个人应用、只给拥有者的运行（个人应用的刷新、蓝图试运行）里的待办不列；限定了应用的只列那几个
     应用里的（不属于应用的待办也不列）。不是密钥认出来的原样交回。"""
     if getattr(principal, "via", None) != "key":
         return items

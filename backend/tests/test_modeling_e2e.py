@@ -1,14 +1,14 @@
-"""Executable Acceptance Suite (B01–B08 + SQLite/PostgreSQL DDL portability).
+"""Business modeling workflows and SQLite/PostgreSQL DDL portability.
 
-Covers every acceptance item in the modeling & maintenance acceptance criteria:
-- B01: Multi-doc conflict -> business confirmation -> local recompute -> reload persistence -> dedup -> withdraw -> safe free-text routing to tech_builder.
-- B02: RBAC strict role isolation (`user` hides `technical`, 403 on publish/rollback/technical edit/demo seed, 403 on unauthorized datasource).
-- B03: Legacy buggy TEEP (`72.22% -> 34.72% -> 27.78%`) vs Candidate v2 (`72.22%`) side-by-side trial against independent reference answer; failed critical metric sets `blocks_formal_alert=True` and blocks publish/formal watch.
-- B04: Multi-object per-line monitoring (`overall` vs `per_object` vs `both`), same-name object disambiguation across factories (`F01/L01` vs `F02/L01`), missing row (`missing_data`), new object policy, immediate permission revocation.
-- B05: CJK-adjacent NL parsing (`每天检查F01工厂L01产线的TEEP`), invalid/nonexistent scope rejected (422), zero fake `100x` enrichment lift when control cohort is `0/0` or `0/N`.
-- B06: v2 spec 3-way B/L/R diff protecting local approved overrides, old watches keep running untouched, CAS 409 conflict, mid-publish simulated failure full rollback (zero partial/duplicate live records), idempotent `request_id`, selective watch migration & safe snapshot rollback.
-- B07: New business object (`L05`) & unknown event code (`NEW_SENSOR_DRIFT`) discovery, reject memory suppressing repeat prompt, read-only human review case memory wired into subsequent diagnosis without mutating current verdict/formulas.
-- B08: Order Fulfillment SLA cross-industry modeling + per-warehouse monitoring reuse on the exact same engine + SQLite & PostgreSQL DDL compilation check for all 5 modeling tables.
+Workflows covered by the API tests:
+- Multi-doc conflict -> business confirmation -> local recompute -> reload persistence -> dedup -> withdraw -> safe free-text routing to tech_builder.
+- RBAC strict role isolation (`user` hides `technical`, 403 on publish/rollback/technical edit/demo seed, 403 on unauthorized datasource).
+- Legacy buggy TEEP (`72.22% -> 34.72% -> 27.78%`) vs Candidate v2 (`72.22%`) side-by-side trial against independent reference answer; failed critical metric sets `blocks_formal_alert=True` and blocks publish/formal watch.
+- Multi-object per-line monitoring (`overall` vs `per_object` vs `both`), same-name object disambiguation across factories (`F01/L01` vs `F02/L01`), missing row (`missing_data`), new object policy, immediate permission revocation.
+- CJK-adjacent NL parsing (`每天检查F01工厂L01产线的TEEP`), invalid/nonexistent scope rejected (422), zero fake `100x` enrichment lift when control cohort is `0/0` or `0/N`.
+- v2 spec 3-way B/L/R diff protecting local approved overrides, old watches keep running untouched, CAS 409 conflict, mid-publish simulated failure full rollback (zero partial/duplicate live records), idempotent `request_id`, selective watch migration & safe snapshot rollback.
+- New business object (`L05`) & unknown event code (`NEW_SENSOR_DRIFT`) discovery, reject memory suppressing repeat prompt, read-only human review case memory wired into subsequent diagnosis without mutating current verdict/formulas.
+- Order Fulfillment SLA cross-industry modeling + per-warehouse monitoring reuse on the exact same engine + SQLite & PostgreSQL DDL compilation check for all 5 modeling tables.
 """
 from __future__ import annotations
 
@@ -183,12 +183,12 @@ async def _register_sqlite_ds(
 
 
 # ---------------------------------------------------------------------------
-# B01: Multi-Doc Conflict, Confirmation, Local Recompute, Reload, Dedup, Withdraw & Custom Routing
+# Multi-Doc Conflict, Confirmation, Local Recompute, Reload, Dedup, Withdraw & Custom Routing
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_b01_multidoc_conflict_confirmation_reload_dedup_withdraw_and_custom_routing(
+async def test_multidoc_conflict_confirmation_reload_dedup_withdraw_and_custom_routing(
     db_session: AsyncSession, tmp_path: Path
 ):
     await init_isolated_demo_env(db_session, actor="tester")
@@ -198,7 +198,7 @@ async def test_b01_multidoc_conflict_confirmation_reload_dedup_withdraw_and_cust
 
     ws = await create_workspace(
         db_session,
-        name="B01 TEEP 多文档建模测试",
+        name="TEEP 多文档建模测试",
         domain_label="制造业产线",
         source_ids=[teep_ds.id],
         owner="biz_alice",
@@ -326,12 +326,12 @@ async def test_b01_multidoc_conflict_confirmation_reload_dedup_withdraw_and_cust
 
 
 # ---------------------------------------------------------------------------
-# B02: RBAC & Data-Scope Enforcement (HTTP-Level)
+# RBAC & Data-Scope Enforcement (HTTP-Level)
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_b02_rbac_business_user_isolation_and_unauthorized_source_403(
+async def test_rbac_business_user_isolation_and_unauthorized_source_403(
     db_session: AsyncSession, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     await init_isolated_demo_env(db_session, actor="admin")
@@ -443,12 +443,12 @@ async def test_b02_rbac_business_user_isolation_and_unauthorized_source_403(
 
 
 # ---------------------------------------------------------------------------
-# B03: Legacy Buggy TEEP vs Candidate v2 Trial Verification & Failed Metric Blocking
+# Legacy Buggy TEEP vs Candidate v2 Trial Verification & Failed Metric Blocking
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_b03_teep_reconciliation_legacy_bug_vs_candidate_and_failed_metric_blocks(
+async def test_teep_reconciliation_legacy_bug_vs_candidate_and_failed_metric_blocks(
     db_session: AsyncSession, tmp_path: Path
 ):
     db_path = _create_reconciliation_sqlite(tmp_path)
@@ -482,7 +482,7 @@ async def test_b03_teep_reconciliation_legacy_bug_vs_candidate_and_failed_metric
 
     ws = await create_workspace(
         db_session,
-        name="B03 独立对账与阻断验证",
+        name="独立对账与阻断验证",
         domain_label="制造业",
         source_ids=[ds.id],
         owner="builder_chen",
@@ -625,12 +625,12 @@ async def test_b03_teep_reconciliation_legacy_bug_vs_candidate_and_failed_metric
 
 
 # ---------------------------------------------------------------------------
-# B04 & B05: Multi-Object Per-Line Monitoring, CJK NL Scope, Invalid 422, Zero Fake 100x Lift
+# Multi-Object Per-Line Monitoring, CJK NL Scope, Invalid 422, Zero Fake 100x Lift
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_b04_b05_per_object_disambiguation_cjk_nl_422_and_no_fake_100x(
+async def test_per_object_disambiguation_cjk_nl_422_and_no_fake_100x(
     db_session: AsyncSession, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     await init_isolated_demo_env(db_session, actor="tester")
@@ -683,7 +683,7 @@ async def test_b04_b05_per_object_disambiguation_cjk_nl_422_and_no_fake_100x(
     conn.commit()
     conn.close()
 
-    # B05-a: CJK-adjacent NL parsing (zero spaces!)
+    # CJK-adjacent NL parsing (zero spaces!)
     nl_cjk = await parse_nl_watch_draft(
         db_session,
         prompt="每天检查F01工厂L01产线的TEEP，连续两天低于上周同日3个点自动分析",
@@ -692,7 +692,7 @@ async def test_b04_b05_per_object_disambiguation_cjk_nl_422_and_no_fake_100x(
     assert nl_cjk["draft_config"]["scope"] == {"factory_code": "F01", "object_id": "L01"}
     assert nl_cjk["scope_valid"] is True
 
-    # B05-b: Nonexistent object code flagged invalid, and direct watch creation rejects with 422!
+    # Nonexistent object code flagged invalid, and direct watch creation rejects with 422!
     nl_bad = await parse_nl_watch_draft(
         db_session,
         prompt="每天检查F01工厂L99产线的TEEP",
@@ -716,7 +716,7 @@ async def test_b04_b05_per_object_disambiguation_cjk_nl_422_and_no_fake_100x(
             owner="tester",
         )
 
-    # B04-a: Per-object watch with same-name `L01` in F01 & F02 -> parent factory disambiguates cleanly!
+    # Per-object watch with same-name `L01` in F01 & F02 -> parent factory disambiguates cleanly!
     w_per = await create_watch(
         db_session,
         name="全厂逐线监控（防汇总掩盖）",
@@ -763,7 +763,7 @@ async def test_b04_b05_per_object_disambiguation_cjk_nl_422_and_no_fake_100x(
     assert len(replay["masked_by_overall_anomalies"]) >= 1
     assert len(subj_map) >= 5
 
-    # B04-b: Immediate permission revocation blocks check!
+    # Immediate permission revocation blocks check!
     async def _revoked_sources(_sess: Any, _actor: Any) -> set[str]:
         return set()
 
@@ -784,7 +784,7 @@ async def test_b04_b05_per_object_disambiguation_cjk_nl_422_and_no_fake_100x(
     assert revoked_res.get("notifications_sent", 0) == 0
     monkeypatch.undo()
 
-    # B05-c: Single-line diagnosis (control cohort = 0/0) MUST NEVER produce fake `100x` lift!
+    # Single-line diagnosis (control cohort = 0/0) MUST NEVER produce fake `100x` lift!
     diag = await execute_metric_diagnosis(
         db_session,
         DiagnosisRequest(
@@ -806,12 +806,12 @@ async def test_b04_b05_per_object_disambiguation_cjk_nl_422_and_no_fake_100x(
 
 
 # ---------------------------------------------------------------------------
-# B06: v2 Spec 3-Way Diff, Local Override Protection, CAS 409, Mid-Publish Rollback, Idempotency & Watch Coexistence
+# v2 Spec 3-Way Diff, Local Override Protection, CAS 409, Mid-Publish Rollback, Idempotency & Watch Coexistence
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_b06_v2_three_way_diff_cas_atomic_rollback_idempotency_and_watch_coexistence(
+async def test_v2_three_way_diff_cas_atomic_rollback_idempotency_and_watch_coexistence(
     db_session: AsyncSession, tmp_path: Path
 ):
     await init_isolated_demo_env(db_session, actor="builder_a")
@@ -821,7 +821,7 @@ async def test_b06_v2_three_way_diff_cas_atomic_rollback_idempotency_and_watch_c
 
     ws = await create_workspace(
         db_session,
-        name="B06 升级回退与并发测试",
+        name="升级回退与并发测试",
         domain_label="制造业",
         source_ids=[teep_ds.id],
         owner="builder_a",
@@ -1021,7 +1021,7 @@ async def test_b06_v2_three_way_diff_cas_atomic_rollback_idempotency_and_watch_c
         workspace_id=ws["id"],
         target_snapshot_version=1,
         expected_revision=ws_now.revision,
-        request_id="req_rb_b06_1",
+        request_id="rollback_after_upgrade",
         actor="builder_a",
         reason="回归验证安全回退",
     )
@@ -1042,12 +1042,12 @@ async def test_b06_v2_three_way_diff_cas_atomic_rollback_idempotency_and_watch_c
 
 
 # ---------------------------------------------------------------------------
-# B07: New Objects & Unknown Event Codes Discovery, Reject Memory & Human Review Case Memory
+# New Objects & Unknown Event Codes Discovery, Reject Memory & Human Review Case Memory
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_b07_new_object_unknown_code_reject_memory_and_review_case_memory(
+async def test_new_object_unknown_code_reject_memory_and_review_case_memory(
     db_session: AsyncSession, tmp_path: Path
 ):
     await init_isolated_demo_env(db_session, actor="tester")
@@ -1077,7 +1077,7 @@ async def test_b07_new_object_unknown_code_reject_memory_and_review_case_memory(
     conn.close()
 
     ws = await create_workspace(
-        db_session, name="B07 日常漂移发现测试", domain_label="制造业", source_ids=[teep_ds.id], owner="tester"
+        db_session, name="日常漂移发现测试", domain_label="制造业", source_ids=[teep_ds.id], owner="tester"
     )
     scan1 = await scan_maintenance_drift(
         db_session,
@@ -1122,11 +1122,11 @@ async def test_b07_new_object_unknown_code_reject_memory_and_review_case_memory(
         ).scalars().first()
         inc = MetricIncident(
             id=new_id(),
-            episode_key="ep_b07_mem",
-            watch_id=w.id if w else "w_b07",
+            episode_key="drift_episode_memory",
+            watch_id=w.id if w else "drift_watch",
             watch_version=1,
             metric_key="demo_mon_teep",
-            scope_hash="sh_b07",
+            scope_hash="drift_scope",
             scope_label="工厂=F01 · 产线=L01",
             direction="drop",
             state="confirmed",
@@ -1142,7 +1142,7 @@ async def test_b07_new_object_unknown_code_reject_memory_and_review_case_memory(
     ev = MetricIncidentEvent(
         id=new_id(),
         incident_id=inc.id,
-        request_id="req_b07_confirm",
+        request_id="confirm_discovery",
         action="confirm",
         from_state="open",
         to_state="confirmed",
@@ -1186,12 +1186,12 @@ async def test_b07_new_object_unknown_code_reject_memory_and_review_case_memory(
 
 
 # ---------------------------------------------------------------------------
-# B08: Cross-Industry Order Fulfillment SLA Reuse & SQLite/PostgreSQL DDL Check
+# Cross-Industry Order Fulfillment SLA Reuse & SQLite/PostgreSQL DDL Check
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_b08_cross_industry_order_fulfillment_sla_reuse_and_pg_ddl(
+async def test_cross_industry_order_fulfillment_sla_reuse_and_pg_ddl(
     db_session: AsyncSession, tmp_path: Path
 ):
     await init_isolated_demo_env(db_session, actor="ops_builder")
@@ -1202,7 +1202,7 @@ async def test_b08_cross_industry_order_fulfillment_sla_reuse_and_pg_ddl(
     # Run EXACT SAME modeling engine on Logistics Order Fulfillment SLA (zero manufacturing code!)
     ws = await create_workspace(
         db_session,
-        name="B08 物流订单履约率跨行业建模",
+        name="物流订单履约率跨行业建模",
         domain_label="供应链物流",
         source_ids=[sla_ds.id],
         owner="ops_builder",

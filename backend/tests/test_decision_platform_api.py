@@ -109,7 +109,7 @@ async def test_platform_decision_api_full_lifecycle() -> None:
         # 清理测试创建的自定义模型
         assert (await client.delete("/api/decision-models/test-promoted-growth")).status_code == 200
 
-        # 4. 路径 B 受管决策评估 + 提交待办收件箱审批 + 收件箱签批回调 + Stage 7 结果回填
+        # 4. 路径 B 受管决策评估 + 提交待办收件箱审批 + 收件箱签批回调 + 结果回填
         eval_r = await client.post(
             "/api/decisions",
             json={
@@ -161,7 +161,7 @@ async def test_platform_decision_api_full_lifecycle() -> None:
         assert after_approve["approval_status"] == "approved"
         assert after_approve["chosen_option_id"] == "OPT-2"
 
-        # Stage 7 结果回填
+        # 结果回填
         out_r = await client.post(
             f"/api/decisions/{dec_id}/outcome",
             json={"actual_metrics": {"gross_margin_rate": 0.18, "net_profit_cny": 39500}, "notes": "结单复盘"},
@@ -249,8 +249,8 @@ async def test_platform_background_job_and_compat_shim_and_sdk() -> None:
 
 
 @pytest.mark.asyncio
-async def test_platform_wave1_autonomy_cap_group_approval_and_sod() -> None:
-    """Wave 1A & 1B 平台接口验收：L3 上限封顶、用户组定向派发（禁止 anyone）、发起人自批返回 403、单人模式兼容。"""
+async def test_platform_autonomy_cap_group_approval_and_sod() -> None:
+    """平台接口验收：L3 上限封顶、用户组定向派发（禁止 anyone）、发起人自批返回 403、单人模式兼容。"""
     from sqlalchemy import select
     from app.db.base import SessionLocal
     from app.db.models import Task, TaskAssignment
@@ -415,8 +415,8 @@ async def test_platform_wave1_autonomy_cap_group_approval_and_sod() -> None:
 
 
 @pytest.mark.asyncio
-async def test_wave2_mcp_whitelist_worksheet_tools_and_cli() -> None:
-    """Wave 2 验收：MCP 只读白名单无失效旧名、4 个工作表 MCP 工具端到端可用、CLI 选项完整。"""
+async def test_mcp_whitelist_worksheet_tools_and_cli() -> None:
+    """MCP 只读白名单无失效旧名、4 个工作表 MCP 工具端到端可用、CLI 选项完整。"""
     from click.testing import CliRunner
     from app.api.mcp_server import _HARNESS_READ_ONLY_MCP_TOOLS
     from agentlab_harness.cli import cli
@@ -479,8 +479,8 @@ async def test_wave2_mcp_whitelist_worksheet_tools_and_cli() -> None:
 
 
 @pytest.mark.asyncio
-async def test_wave3_platform_worksheet_simulate_and_200k_background_cap() -> None:
-    """Wave 3 平台接口验收：工作表概率模拟（同步 20k 上限、后台 200k 上限、同种子复现）及受管模型后台高次数模拟。"""
+async def test_platform_worksheet_simulate_and_200k_background_cap() -> None:
+    """平台接口验收：工作表概率模拟（同步 20k 上限、后台 200k 上限、同种子复现）及受管模型后台高次数模拟。"""
     async with AsyncHarnessClient.embedded(app=app) as sdk:
         ws_payload = await sdk.decisions.create_worksheet("如何权衡渠道投放与转化？", use_llm=False)
         ws_id = ws_payload["worksheet"]["worksheet_id"]
@@ -534,8 +534,8 @@ async def test_wave3_platform_worksheet_simulate_and_200k_background_cap() -> No
 
 
 @pytest.mark.asyncio
-async def test_wave6_decision_summary_aggregation_and_owner_isolation() -> None:
-    """Wave 6 验收：GET /api/decisions/summary 准确聚合待批/本月执行/漂移/改选率，并严格遵守普通用户拥有者隔离。"""
+async def test_decision_summary_aggregation_and_owner_isolation() -> None:
+    """GET /api/decisions/summary 准确聚合待批/本月执行/漂移/改选率，并严格遵守普通用户拥有者隔离。"""
     from tests.fakes import auth_env
 
     await auth_env.reset()

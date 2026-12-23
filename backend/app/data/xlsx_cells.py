@@ -11,7 +11,7 @@ xlsx_scan 一字不差：值不是 None、也不是只含空白的文本，或�
 `<f t="shared" si="0"/>` 读成 `=SUM(B1:B4)`），合计公式的引用核对靠的就是这一点。
 
 **边界用扫描算出来的。** `<dimension>` 是写文件的程序自己填的，可能陈旧或者干脆没有：先 reset_dimensions，
-再按 SheetScan.bounds 传 min/max 行列（与期 1 的 tabular.load_into 相同）。
+再按 SheetScan.bounds 传 min/max 行列（与tabular.load_into 相同）。
 
 隐藏工作表一律不读（H10）：worksheet_for 只认可见的工作表，按部件路径配对，名字、路径、状态对不上就拒收。
 """
@@ -294,7 +294,7 @@ def _range_a1(span: tuple[int, int, int, int]) -> str:
 
 
 def preview(grid: Grid, *, max_rows: int = PREVIEW_MAX_ROWS, max_cols: int = PREVIEW_MAX_COLS) -> dict[str, Any]:
-    """给界面的网格预览（P2-SPEC 7.4 的 GridPreview）：左上角起最多 max_rows 行、max_cols 列。
+    """给界面的网格预览（GridPreview）：左上角起最多 max_rows 行、max_cols 列。
 
     cells 是 [行, 列, 写法, 种类]；formulas 是 {坐标: 公式原文}（悬停时显示）。这是给用户看的，数字照给；
     发给模型的压缩表示另有一套（recipe_ai.compress），不从这里取。

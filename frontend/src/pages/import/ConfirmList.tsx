@@ -14,12 +14,12 @@ import { CheckStatusChip, PriorAcceptances, renameFixIds } from './ImportReceipt
 // 必勾的集合由服务端按试运行结果重算，少勾一项服务端照样拒绝（422 confirm_required）
 // ===========================================================================
 
-/** 和破坏性变更同一档的确认项（P3-SPEC 9.5）：都会改变当前版本的内容或口径 */
+/** 和破坏性变更同一档的确认项：都会改变当前版本的内容或口径 */
 const TIER1 = ['breaking:', 'mode_switch:', 'retire:', 'period_replace:']
 const TIER1_IDS = new Set(['switch_from_simple', 'accumulate_restart', 'accumulate_unit_risk', 'redraft_adopted'])
 
 /**
- * 排序（P3-SPEC 9.5）：单位变化排最前（数量级变了，引用它的报告口径会变）；破坏性变更、切换、重新开始累积、
+ * 排序：单位变化排最前（数量级变了，引用它的报告口径会变）；破坏性变更、切换、重新开始累积、
  * 模式切换、退役、替换该期、单位口径风险、采用重新起草同一档；然后是差异卡里需确认的项；其余在后
  */
 export function rank(id: string): number {

@@ -1,4 +1,4 @@
-"""复核认分析能力一轮的信号（engine/review.py，00-总方案 §3.7）：只写说明、不自动重来。
+"""复核识别分析信号（engine/review.py）：只写说明、不自动重来。
 
 - 几次算不了的分析（analysis_refused）并成一条「有 n 次分析没做成」，点名是哪一项、为什么（叫法取契约的 OP_LABELS，不写工具名）；
 - 分析调用写错了（tool.error 带 call_error）：后来同一个分析工具做成了是 Agent 改对了，不报；一直没做成的并成一条
@@ -135,7 +135,7 @@ async def test_a_run_with_only_analysis_gaps_gets_a_note_without_the_model():
 
 
 def test_every_new_log_code_of_the_analysis_round_is_registered():
-    """第 1 波各包新加的分析日志代码都登记了，严重程度是缺口，不在重来的两组里。"""
+    """所有分析日志代码都登记了，严重程度是缺口，不在重来的两组里。"""
     from app.engine.nodes.metrics import COMPARABILITY_SKIPPED
 
     for code in (REFUSED_CODE, COMPARABILITY_SKIPPED, "report_analysis_claims"):

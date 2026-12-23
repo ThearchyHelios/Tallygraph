@@ -1,4 +1,4 @@
-"""蓝图的四个起点和权限（docs/design/normal-user-apps.md N1、§3.10，包 B2 的 api/blueprints.py）。
+"""蓝图的四个起点和权限。
 
 - conversation：空蓝图，另建一段蓝图对话（kind=blueprint）；
 - template：按模板预置卡片（选模板走 bp_template）；不认识的模板 422；
@@ -226,7 +226,7 @@ async def test_patch_applies_card_ops_as_the_user(client):
 
 
 async def test_renaming_a_blueprint_leaves_a_trace(client):
-    """改名也留痕（P2）：名字进工作流、应用的名字和口径卡的标题，谁什么时候从什么改成什么都记下；名字没变不记。"""
+    """改名也留痕：名字进工作流、应用的名字和口径卡的标题，谁什么时候从什么改成什么都记下；名字没变不记。"""
     from app.db.models_blueprints import BlueprintEvent
 
     bp = (await client.post("/api/blueprints", json={"source": {"kind": "template", "id": "periodic_board"},

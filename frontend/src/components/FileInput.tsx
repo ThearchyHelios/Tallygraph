@@ -1,5 +1,5 @@
 /**
- * 文件控件（docs/design/normal-user-apps.md N9、§3.8、§4.7）：表单里 x-widget 为 file 的字段。
+ * 文件控件：表单里 x-widget 为 file 的字段。
  *
  * 两步走：先上传（POST /api/files，带上下文：应用的入口、待办或蓝图），拿回引用 {file_id, name, size, sha256, type}，
  * 引用就是这个字段的值，随表单一起提交；服务端提交时核对引用属于提交人、没被别的提交用过，再绑到这次运行。

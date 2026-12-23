@@ -1,12 +1,12 @@
-"""从钉住的口径版本确定性地派生只读小图：全站唯一的生成器（docs/design/next-round/00-总方案.md X3）。
+"""从钉住的口径版本确定性地派生只读小图：全站唯一的生成器。
 
-**为什么只有一份。** 评测的口径题要算期望（细案 01 做法 8：在同一份数据上把口径重算一遍），口径账本的对账要在同一份
-数据上把「这次的取数」和口径各算一次（细案 02 做法 6），召回要把新旧两版口径各算一次（做法 7）。三处要的是同一件事：
+**为什么只有一份。** 评测的口径题要算期望，口径账本的对账要在同一份
+数据上把「这次的取数」和口径各算一次，召回要把新旧两版口径各算一次（做法 7）。三处要的是同一件事：
 从一个不可变的已发布版本里，把口径卡读的取数节点原样拷出来，后面接一张 caliber_from 固定到那一版的口径卡，跑一次探索
 运行。各写一份，口径的取法迟早走样——评测量出来的「对」和账本说的「等价」就不是同一个口径。
 
 **派生图长什么样**（assemble）：入口（字段照抄钉住版本的入口：类型、必填、缺省值都不变）→ 各段（Block）首尾相接 →
-收尾的卡（对账卡、召回卡，这一波没有）→ 出口（每张口径卡一个字段）。一段 = 那一版口径卡读的取数节点（id、配置原样
+收尾的卡（对账卡、召回卡）→ 出口（每张口径卡一个字段）。一段 = 那一版口径卡读的取数节点（id、配置原样
 照抄；图级 defaults 也照抄，节点上没写的项按同样的规则取值）+ 一张本地口径卡，caliber_from 固定到那一版的那张卡
 （名字、版本、指标式、取整、单位都按那一版，metrics 节点的 _pinned_caliber），「缺输入时」照抄原卡。节点一律首尾相接：
 同一次运行里先后查，差值只反映口径（或这次的取数）和数据，不反映图的形状。
@@ -23,17 +23,17 @@ caliber_from.metrics（运行时按 closure.effective_metrics 只算这几个）
 （NotDerivable，code=derive.selection_unresolved），**不静默退回整卡**；共享给未选中指标的那条 SQL 照样保留（它还在算谁
 记在闭包的 computes_unselected 上，不做投影）。
 
-**已实现的**：caliber_probe —— 一份口径的取数 + 口径卡（评测口径题的期望）；reconcile —— 口径对账（第 3 波，
-reconcile_graph）；组合式问数用的 caliber_block(card_id, inputs)（第 3 波）；recall —— 口径召回（第 4 波，recall_graph）。
+**已实现的**：caliber_probe —— 一份口径的取数 + 口径卡（评测口径题的期望）；reconcile —— 口径对账（
+reconcile_graph）；组合式问数用的 caliber_block(card_id, inputs)；recall —— 口径召回（recall_graph）。
 
-**扩展点**（第 3 波的账本按这里扩，不另写生成器）：
+**扩展点**：
 - 口径对账（02 做法 6）：assemble("reconcile", [ours, caliber_block(pinned)], tail=[对账卡])。ours 是「这次的取数」
   （执行过的 SQL 原文，节点 id ours_q1…，build 一个 Block 即可，不经 caliber_block），对账卡是本地 metrics 节点（差值、
   相对差，式子引用 cell(nodes.ours_q1, 0, '列') 和口径卡的指标，on_missing=null），出口的契约写 metrics_from。
 - 口径召回（02 做法 7，recall_graph）：assemble("recall", [caliber_block(old, prefix="old_"), caliber_block(new,
   prefix="new_")], tail=[召回卡])。同一张图里放两份口径，取数节点 id 会撞：caliber_block 带 prefix 时把拷出来的节点改名，
   口径卡的 caliber_from 带上改名映射 nodes={原 id: 新 id}，运行时 metrics._pinned_caliber 按语法树改写式子里的
-  cell(nodes.X…) 和 nodes.X（第 3 波起）。
+  cell(nodes.X…) 和 nodes.X。
 - 组合式问数（02 做法 4，ledger/compose.py）：不经 assemble（拷进的是问数据那张图），只用 caliber_block(prefix=…,
   card_id=…, inputs=…)：取数节点改名、模板按助手给的参数渲染成字面 SQL，口径卡带改名映射。
 - 新的派生种类登记进 KINDS，入口字段、出口、首尾相接都走 assemble，不在调用方拼节点。
@@ -544,7 +544,7 @@ def assemble(kind: str, blocks: Sequence[Block], *, fields: Sequence[Mapping[str
                         entry_fields=tuple(copy.deepcopy(dict(f)) for f in fields), origin=origin)
 
 
-#: 对账图里「这次的取数」节点、对账卡、多行时按键对齐的合并查询的 id（细案 02 做法 6）
+#: 对账图里「这次的取数」节点、对账卡、多行时按键对齐的合并查询的 id
 OURS_ID = "ours_q1"
 RECONCILE_CARD = "reconcile"
 ALIGN_ID = "align"
@@ -570,7 +570,7 @@ def ours_block(sql: str, tool: str, *, label: str = "这次的取数") -> Block:
 
 def reconcile_graph(pinned: Pinned, ours: Block, tail: Sequence[dict[str, Any]], *,
                     inputs: Mapping[str, Any]) -> DerivedGraph:
-    """口径对账（细案 02 做法 6）：入口（口径的入口字段，缺省值是这次的参数）→ 这次的取数 → 口径的取数（模板里保留
+    """口径对账：入口（口径的入口字段，缺省值是这次的参数）→ 这次的取数 → 口径的取数（模板里保留
     {{ input.x }}，运行时按入口渲染）→ 口径卡（caliber_from 固定那一版）→ tail（多行时的对齐合并查询、对账卡）→ 出口
     （契约 metrics_from 指向对账卡；不加报告、不调模型）。两边在同一次运行里先后查，差值在对账卡里算。
 
@@ -588,7 +588,7 @@ def reconcile_graph(pinned: Pinned, ours: Block, tail: Sequence[dict[str, Any]],
                     contract={"metrics_from": RECONCILE_CARD} if card is not None else None)
 
 
-#: 召回图里的召回卡（细案 02 做法 7）
+#: 召回图里的召回卡
 RECALL_CARD = "recall"
 
 
@@ -617,7 +617,7 @@ def recall_fields(old: Pinned, new: Pinned, inputs: Mapping[str, Any]) -> list[d
 
 def recall_graph(pairs: Sequence[tuple[Pinned, Pinned]], tail: Sequence[dict[str, Any]], *,
                  inputs: Mapping[str, Any]) -> DerivedGraph:
-    """口径召回（细案 02 做法 7）：入口（这一组的参数）→ 每一对口径卡：旧版的取数 + 旧版口径卡（caliber_from 固定旧版）、
+    """口径召回：入口（这一组的参数）→ 每一对口径卡：旧版的取数 + 旧版口径卡（caliber_from 固定旧版）、
     新版的取数 + 新版口径卡（固定新版），两版的取数节点各带前缀、口径卡的 caliber_from 带改名映射（不撞 id）→ tail（召回卡：
     两版之差在这里算，ledger/recall.recall_card）→ 出口（契约 metrics_from 指向召回卡；不加报告、不调模型）。
 
@@ -636,7 +636,7 @@ def recall_graph(pairs: Sequence[tuple[Pinned, Pinned]], tail: Sequence[dict[str
 
 
 def caliber_probe(pinned: Pinned, *, upgrade_policy: str | None = None) -> DerivedGraph:
-    """口径探针：一份口径的取数 + 口径卡（评测口径题的期望，细案 01 做法 8）。节点 id 和原图一样，入口字段照抄。
+    """口径探针：一份口径的取数 + 口径卡（评测口径题的期望）。节点 id 和原图一样，入口字段照抄。
     同样的 pinned 永远得到同一张图（确定性）。"""
     return assemble("caliber_probe", [caliber_block(pinned, upgrade_policy=upgrade_policy)],
                     fields=pinned.entry_fields, defaults=pinned.defaults)

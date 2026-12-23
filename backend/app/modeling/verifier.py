@@ -1745,7 +1745,7 @@ async def evaluate_workspace_candidates(
             "edge_checks": edge_checks,
         })
 
-    # 7. P1: Factor-Link Closure Verification aligned to the primary metric's FULL required matrix!
+    # 7. Factor-Link Closure Verification aligned to the primary metric's FULL required matrix!
     # Independently evaluates single_object, sub_grain (e.g. shift/carrier), and multi-object rollup across
     # EVERY required period & object — NEVER repeating {} twice or probing only v_periods[-1]!
     for fc in [c for c in cands if c.kind == "factor_link"]:

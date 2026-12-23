@@ -1,4 +1,4 @@
-"""按口径正式出具：路径一、二a（docs/design/next-round/02-口径账本.md 做法 5，拍板 L1、L5）。
+"""按口径正式出具：路径一、二a。
 
 问数据的答案整题等价于一份已发布口径（ledger/labels.whole_of：主报告里每个数都来自同一口径的同一版、参数一致）时，可以
 按那份口径发起一次正式运行——同一个问题，从此有了一份按已发布版本出具的、完整走过门禁的答案。
@@ -19,10 +19,10 @@
 - 补了缺省值之后表单校验通过（缺入口字段的照实说缺哪个）；这次的输入按参数完整性（ledger/params，各入口同一套）过一遍
   取数模板：缺参数（含绑定出来的是空串——空串不是值）、未声明参数、值承载不了、认不出参数写在哪（混进了运行时变量、
   参数写在表名或列名里）都不代填出具，明确不发那一条 SQL；
-- 权限（拍板 L5）：搭建者及以上（关登录时同）都可以；使用者只能按他有权使用的应用固定着的这一版出具（复用应用授权，
+- 权限：搭建者及以上（关登录时同）都可以；使用者只能按他有权使用的应用固定着的这一版出具（复用应用授权，
   apps/access），别的写「请搭建者出具」；都要读得到这次运行；
 - 当天没超上限（设置 ledger.issue_daily_limit，自动的、一键的合计）。
-**自动出具**（auto_issue，拍板 L1）另要：设置里开着、这次是问数据的答案（origin_kind=chat；画布试运行、蓝图试运行、
+**自动出具**（auto_issue）另要：设置里开着、这次是问数据的答案（origin_kind=chat；画布试运行、蓝图试运行、
 个人应用刷新也比对，但只给一键——画布上反复试跑一份等价的草图，每次都是新的来源运行，自动的话每试一次就多一次正式运行，
 含报告撰写的模型费用）、认法是独立等价（how=independent：Agent 自己写的 SQL 被证明等价；「助手选用」的只给一键——选哪份
 口径是助手凭问法判断的，由人点一下代替证明）、版本是受管级别。只在运行一封存就比完的那一次触发（ledger/match）。不满足的
@@ -181,7 +181,7 @@ def issued_view(run: Run) -> dict[str, Any]:
 
 
 async def _starter(session: Any, run: Run) -> Any:
-    """自动出具时按谁的权限判（拍板 L5）：这次运行的发起人。关登录时同管理员；账号不在了的按使用者算（宁可少出具）。"""
+    """自动出具时按谁的权限判：这次运行的发起人。关登录时同管理员；账号不在了的按使用者算（宁可少出具）。"""
     from app.api.deps import Principal
     from app.auth import current_mode
     from app.auth.sessions import principal_of
@@ -255,7 +255,7 @@ async def check_target(session: Any, plan: Plan, workflow: Any, *, principal: An
     """按口径出具的那一版能不能发起（plan_issue 和召回待办的「按新版重新出具」共用，ledger/recall.reissue）：那一版已发布、
     未退役；图里没有人工节点、不会写外部系统；入口字段的缺省值加上 plan.binding 过表单校验、再按参数完整性过一遍取数模板
     （ledger/params：缺参数、未声明参数、承载不了的值、认不出参数写在哪的模板都拒）；使用者只能按
-    他有权使用的应用固定着的这一版（拍板 L5）；同一个来源（source_run）、同一版、同一组参数发起过的交回那一次；当天没超
+    他有权使用的应用固定着的这一版；同一个来源（source_run）、同一版、同一组参数发起过的交回那一次；当天没超
     上限。填好 plan 的 level、expect_hash、inputs、granted_by_app、existing；不能出具的写进 plan.refuse，交回 None。"""
     from app.apps import versions as app_versions
     from app.apps.backfill import graph_side_effect
@@ -332,7 +332,7 @@ async def check_target(session: Any, plan: Plan, workflow: Any, *, principal: An
 
 
 async def _conversation_of(session: Any, run: Run) -> dict[str, str]:
-    """这次运行出自哪段对话的哪一轮：运行来源里封存的（origin_ref，第 2 波）；老运行退回 conversation_turns.run_id。"""
+    """这次运行出自哪段对话的哪一轮：运行来源里封存的（origin_ref）；老运行退回 conversation_turns.run_id。"""
     from app.db.models import ConversationTurn
 
     origin = run.origin if isinstance(run.origin, dict) else {}
@@ -440,7 +440,7 @@ async def plans_for(run_id: str, content: dict[str, Any] | None, *, principal: A
 
 
 async def auto_issue(run_id: str) -> str | None:
-    """比对完、整题等价时看能不能自动出具（拍板 L1），能就发起；返回新发起的正式运行 id。不能的、出错的只记日志：自动出具
+    """比对完、整题等价时看能不能自动出具，能就发起；返回新发起的正式运行 id。不能的、出错的只记日志：自动出具
     是辅助步骤，不影响运行本身和答案（照实说为什么没自动出具在 GET 账本的 actions 里）。"""
     from app.ledger import store
 

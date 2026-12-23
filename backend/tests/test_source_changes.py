@@ -1,4 +1,4 @@
-"""数据源的变化记录：接口、处理动作、给召回的拉取、通知（next-round 03 B3）。
+"""数据源的变化记录：接口、处理动作、给召回的拉取、通知。
 
 SQLite 夹具（虚构的店铺库）探查建基线、写目录，再删一列、重新探查得到真实的结构变化；取值变化（新码值）直接经
 source_changes.record 记一条。守的是：
@@ -8,7 +8,7 @@ source_changes.record 记一条。守的是：
   apply_patch（含义待填写、依据写变化编号）、记目录版本；知道了只改状态；剖析没开时「重新剖析」照实 422；
 - 同一个变化再次测到只更新 last_seen_at、seen_count；
 - list_changes 按 seq 游标拉、affecting 按表反查、triggers_recall 只认结构类和触及规则的新码值；
-- source.changed 的推送：没有渠道订阅时推不出去；全局渠道订阅了，消息里只有源名、条数和链接（第 4 波打开了订阅）。
+- source.changed 的推送：没有渠道订阅时推不出去；全局渠道订阅了，消息里只有源名、条数和链接（打开了订阅）。
 """
 from __future__ import annotations
 

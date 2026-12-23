@@ -283,7 +283,7 @@ async def test_an_old_draft_says_its_source_baseline_is_unknown(client):
 
 
 async def test_a_baseline_is_recomputed_from_the_artifact_and_never_read_from_the_payload(client):
-    """反例（复核）：payload 里写着 known、工件却不在（或被人改过）时，读草稿要照实说 baseline_unknown。
+    """反例：payload 里写着 known、工件却不在（或被人改过）时，读草稿要照实说 baseline_unknown。
 
     来源基线是**读工件现算**的：工件读得回来才 known（readable=true，段落以工件为准），读不回来就是 unknown
     （readable=false，带上那个工件 id 和原因），不照抄 payload 里存过的状态，也不抛出去把页面弄崩。"""

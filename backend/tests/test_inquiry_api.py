@@ -941,7 +941,7 @@ async def test_the_inquiry_agent_sees_and_stores_its_queries_masked(monkeypatch,
                  "ORDER BY d DESC LIMIT 2", [["已遮罩", 1200], ["已遮罩", 900]], id="CTE 列名表套 *"),
 ])
 async def test_a_star_renaming_the_masked_column_never_shows(monkeypatch, tmp_path, client, sql, rows):
-    """复核第 2 轮的 blocker：* 把手机号带进了别的列名（UNION 后一支的 *，结果的列名取第一支的「区域」；CTE 的列名表把
+    """* 把手机号带进了别的列名（UNION 后一支的 *，结果的列名取第一支的「区域」；CTE 的列名表把
     SELECT * 展开的列换了名字）。以前交给模型的工具结果里就有原值，回答「金额最大的一笔来自 13900000001」照常交出，事件、
     质询工件、通用工件接口都给原值。现在 * 展开落到的那几列查询时就遮掉：只展开一个子查询的按位置只遮号码那一列；展开
     数据源里的表的按查询当时的表结构数出号码排在第几，也只遮那一列。"""
@@ -1123,7 +1123,7 @@ async def test_a_threshold_matching_numbers_left_alone_elsewhere_is_sealed_as_wr
     pytest.param("SELECT COUNT(*) AS 人数 FROM sales WHERE age BETWEEN 20 + 5 AND 30 - 5",
                  "SELECT COUNT(*) AS 人数 FROM sales WHERE age BETWEEN 已遮罩 + 已遮罩 AND 已遮罩 - 已遮罩",
                  id="算出来的边界"),
-    # 第 3 轮复核：取模、整数相除（SQLite 里只留整数部分）算出来的边界
+    # 取模、整数相除（SQLite 里只留整数部分）算出来的边界
     pytest.param("SELECT COUNT(*) AS 人数 FROM sales WHERE age >= 25 AND age <= 125 % 100",
                  "SELECT COUNT(*) AS 人数 FROM sales WHERE age >= 已遮罩 AND age <= 已遮罩 % 已遮罩",
                  id="取模算出来的边界"),
@@ -1170,7 +1170,7 @@ LEVELS = ("CREATE TABLE sales (id INTEGER PRIMARY KEY, region TEXT, vip_level IN
 
 
 async def test_a_renamed_masked_column_keeps_values_that_match_labels_written_elsewhere(monkeypatch, tmp_path, client):
-    """第 2 轮复核：先按等级数大单（vip_level AS 等级，SUM(CASE … THEN 1 ELSE 0 END)），再找等级为 1、2 的。以前分档标签
+    """先按等级数大单（vip_level AS 等级，SUM(CASE … THEN 1 ELSE 0 END)），再找等级为 1、2 的。以前分档标签
     1、0 不收进遮罩值，改了名字的等级列也跟着不收，WHERE vip_level = 1 照原样封存，= 2 却遮了。现在只有只装着标签的
     列不收，两条都遮；按等级数大单的那份快照里，等级整列遮，大单数照常显示。"""
     name, source_id = await _source(tmp_path, options={"mask_columns": "vip_level"}, script=LEVELS)
@@ -1211,7 +1211,7 @@ async def test_a_renamed_masked_column_keeps_values_that_match_labels_written_el
                  "SELECT b.vip_level AS 等级 FROM (SELECT vip_level FROM sales) b", id="遮罩列经子查询按原名传出"),
 ])
 async def test_a_masked_column_after_a_label_in_a_union_keeps_its_values(monkeypatch, tmp_path, client, mixed):
-    """第 3 轮复核：UNION 的第一支是按条件数大单的标签（THEN 1 ELSE 0），另一支取的是等级（遮罩列原样选出，或者经按
+    """UNION 的第一支是按条件数大单的标签（THEN 1 ELSE 0），另一支取的是等级（遮罩列原样选出，或者经按
     原名选出的子查询、以标签的别名传出）。以前这一列被当成只装着标签，等级 1 撞上标签 1 不收，之后 WHERE vip_level = 1
     在查询清单、事件、质询工件里都照原样，= 2 却遮了。现在这一列在一支里取的是遮罩列，就照收，两条都遮。"""
     name, source_id = await _source(tmp_path, options={"mask_columns": "vip_level"}, script=LEVELS)
@@ -1253,7 +1253,7 @@ _BIG_ONE = "CASE WHEN amount > 1000 THEN 1 ELSE 0 END"
                  id="COLLATE 在前"),
 ])
 async def test_a_masked_column_shadowing_a_label_keeps_its_values(monkeypatch, tmp_path, client, shadowed):
-    """第 3 轮复验（J2 留下的缺口）：派生来源里 * 带出的等级、套了括号或 COLLATE 的等级排在同名的标签前面，SQLite 交回
+    """派生来源里 * 带出的等级、套了括号或 COLLATE 的等级排在同名的标签前面，SQLite 交回
     的是真实等级。以前这一列被当成只装着标签，等级 1 撞上标签 1 不收，之后 WHERE vip_level = 1 在查询清单、事件、质询
     工件里都照原样。现在不算只装着标签的列，两条都遮。"""
     name, source_id = await _source(tmp_path, options={"mask_columns": "vip_level"}, script=LEVELS)
@@ -1566,7 +1566,7 @@ NOTES = "SELECT region AS 区域, note AS 备注 FROM callbacks ORDER BY id"
 
 
 async def test_a_number_from_the_agents_other_query_is_masked_when_the_number_came_first(monkeypatch, tmp_path, client):
-    """复核第 1 轮（对基线回退）：报告取数没选手机号，号码只出现在 agent 自己的另一次查询里。先查号码、后查备注：号码
+    """报告取数没选手机号，号码只出现在 agent 自己的另一次查询里。先查号码、后查备注：号码
     查询时就遮掉、值并进内存，后面那次查询的备注在交给模型、落库之前就按值换掉，回答照常给出；质询工件、通用工件接口
     给的都是遮好的。以前事后取质询工件时收不到这个号码，备注原样给出。"""
     name, source_id = await _source(tmp_path, options={"mask_columns": "buyer_phone"}, script=CALLBACKS)
@@ -1596,7 +1596,7 @@ async def test_a_number_from_the_agents_other_query_is_masked_when_the_number_ca
 
 
 async def test_a_number_the_agent_found_is_masked_even_when_report_values_fill_the_cap(monkeypatch, tmp_path, client):
-    """复核第 2 轮：报告快照里的遮罩值收满了上限（这里把 SECRETS_MAX 调成报告正好收满的大小）。agent 先查出华东的号码
+    """报告快照里的遮罩值收满了上限（这里把 SECRETS_MAX 调成报告正好收满的大小）。agent 先查出华东的号码
     （查询时遮掉），再查回访备注：备注里的号码照样在交给模型之前换掉，回答、事件、质询工件里都没有。以前开始回答时先并
     报告的值、收满就停，agent 查到的号码并不进去：备注原样交给模型、原样落库，回答引用这一格时第二道防线也认不出，原值
     写进了运行记录。"""
@@ -1793,7 +1793,7 @@ _COUNT = "SELECT COUNT(*) AS 笔数 FROM sales WHERE "
                  _COUNT + "buyer_phone >= '已遮罩' AND buyer_phone <= '已遮罩'", id="字符串范围两头相同"),
     pytest.param(SALES, _COUNT + "buyer_phone BETWEEN '13900000001' AND '13900000001'",
                  _COUNT + "buyer_phone BETWEEN '已遮罩' AND '已遮罩'", id="字符串 BETWEEN 两头相同"),
-    # 两半拆到同一行集的不同地方：第 4 轮只在同一个条件里认，号码照原样封存，回答正文里也露了出来
+    # 两半拆到同一行集的不同地方：旧逻辑只在同一个条件里认，号码照原样封存，回答正文里也露了出来
     pytest.param(PHONES, "SELECT COUNT(*) AS 笔数 FROM sales s JOIN sales b ON b.id = s.id "
                  "AND b.buyer_phone >= 13900000001 WHERE b.buyer_phone <= 13900000001",
                  "SELECT COUNT(*) AS 笔数 FROM sales s JOIN sales b ON b.id = s.id "
@@ -1816,7 +1816,7 @@ _COUNT = "SELECT COUNT(*) AS 笔数 FROM sales WHERE "
     # 整数上相邻的两头把中间那一个隔开
     pytest.param(PHONES, _COUNT + "NOT (buyer_phone <= 13900000000 OR buyer_phone >= 13900000002)",
                  _COUNT + "NOT (buyer_phone <= 已遮罩 OR buyer_phone >= 已遮罩)", id="相邻的整数隔开"),
-    # 第 2 轮复核：一头是算式、等值的值是算式、两头不是整数、范围再用不等去掉一头、前面补零的号码。以前都照原样
+    # 一头是算式、等值的值是算式、两头不是整数、范围再用不等去掉一头、前面补零的号码。以前都照原样
     # 封存，后两种的号码还被当成阈值，回答正文跟着不遮
     pytest.param(PHONES, _COUNT + "buyer_phone BETWEEN 13900000000 + 1 AND 13900000009 - 8",
                  _COUNT + "buyer_phone BETWEEN 已遮罩 + 已遮罩 AND 已遮罩 - 已遮罩", id="算出来的边界"),

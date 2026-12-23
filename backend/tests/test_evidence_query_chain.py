@@ -1,4 +1,4 @@
-"""证据接口二期：片段链接上查询步骤，点开一个数一路追到快照里的那一格。
+"""证据接口：片段链接上查询步骤，点开一个数一路追到快照里的那一格。
 
 - 指标步骤、输入步骤之后接查询步骤：{step:"query", alias, tool, sql, columns, rows, row_offset, total_rows,
   truncated, highlight:{rows, cols}, artifact, hash_ok}

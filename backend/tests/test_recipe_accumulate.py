@@ -1,6 +1,6 @@
-"""按期累积（期 3，WP-4 recipe_accumulate）：配方演进的分档、累积计划、并集的物化。
+"""按期累积（recipe_accumulate）：配方演进的分档、累积计划、并集的物化。
 
-要守住的几件事（P3-SPEC 2.4–2.7、11.3 的 WP-4 部分）：
+要守住的几件事：
 - 计划的判定表逐行成立：不兼容即 restart，而且优先于部分重叠的 rejected；相等的统计期是「替换该期」、要确认；
   模式切换时当前那一期有统计期、满足资格、配方兼容才作为第一期；
 - 退役只对「这次才退役的」出确认项：连续三期只有第一次是 retired_new；退役名和新名只差大小写按不兼容；
@@ -185,7 +185,7 @@ def test_backfill_an_earlier_period_is_sorted_in():
 
 
 def test_backfill_with_a_period_typed_by_hand_carries_the_source():
-    """补传早期、本期统计期是人工录入：差异卡要改为需确认（2.3），计划把来源带给 WP-3。"""
+    """补传早期、本期统计期是人工录入：差异卡要改为需确认（2.3），计划把来源带给差异卡。"""
     p = plan(REF, AUG, parts=[part(SEP), part(OCT, seq=2)], source="human")
     assert p.action == "append" and p.backfill is True and p.period["source"] == "human"
     assert [x["new"] for x in p.parts] == [True, False, False]
@@ -219,7 +219,7 @@ def test_one_day_overlap_is_rejected():
 
 
 def test_incompatible_change_restarts_even_when_periods_overlap():
-    """restart 优先于 rejected（评审一-m12）：重叠的各期写进 overlaps 只作提示。"""
+    """restart 优先于 rejected：重叠的各期写进 overlaps 只作提示。"""
     p = plan(recipe(unit_changed), ("2026-08-15", "2026-09-14"), parts=[part(AUG), part(SEP, seq=2)])
     assert p.action == "restart" and [o["import_id"] for o in p.overlaps] == ["imp1", "imp2"]
     assert "不兼容" in p.reason and len(p.dropped) == 2
@@ -283,7 +283,7 @@ def test_unit_change_is_semantic():
 
 
 def test_removed_column_retires_only_once_over_three_periods():
-    """连续三期：去掉分区乙的那一期出 retired_new，之后各期是 retired_existing、不再出确认项（评审二-M3）。"""
+    """连续三期：去掉分区乙的那一期出 retired_new，之后各期是 retired_existing、不再出确认项。"""
     target = recipe(no_zone_b)
     first = plan(target, OCT, parts=[part(AUG), part(SEP, seq=2)])
     assert first.action == "append" and first.change == "retire"
@@ -440,7 +440,7 @@ def _built(start: str, days: int, seed: int = 0) -> tuple[str, str, str, str, tu
     import tempfile
 
     raw, name = flow_workbook(dt.date.fromisoformat(start), days, seed=seed)
-    folder = Path(tempfile.mkdtemp(prefix="wp4-built-"))
+    folder = Path(tempfile.mkdtemp(prefix="union-built-"))
     db = folder / f"{start}-{seed}.db"
     ex = recipe_engine.execute(REF, raw, name, xlsx_scan.scan(raw), str(db))
     assert ex.ok, ex.problems

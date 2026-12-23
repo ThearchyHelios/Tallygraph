@@ -260,7 +260,7 @@ async def read_sealed(run_id: str) -> Sealed:
 def metric_cards(sealed: Sealed) -> list[tuple[str, str, dict[str, Any]]]:
     """封存范围内的口径卡：(节点, 工件, 指标集)。取回时复验哈希，对不上的、取不回来的不要。
 
-    一期以后口径卡把指标集落成 metric_set 工件、记在台账里；一期以前没有，节点的产出（node.finished
+    口径卡把指标集落成 metric_set 工件并记在台账里。旧版没有台账时，节点的产出（node.finished
     的 node_output 工件）本身就是指标集——只对画布上确实是口径卡的节点这样认。
     """
     out: list[tuple[str, str, dict[str, Any]]] = []

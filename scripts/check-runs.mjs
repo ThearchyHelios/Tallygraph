@@ -1920,7 +1920,7 @@ await section('屏幕矮、节点多：读数区不被航迹坞压住', async ()
   fakes.delete('GET /api/approvals')
 })
 
-// ------------------------------------------------------------------ 证据页签（可点击证据三期）
+// ------------------------------------------------------------------ 证据页签
 
 // 夹具是后端真跑出来的（compose_doc、guess_sources、api/evidence.py 的审计函数），只用通用名
 const fxe = JSON.parse(readFileSync(new URL('../frontend/src/run/__tests__/evidence-entity.json', import.meta.url), 'utf8'))
@@ -2244,7 +2244,7 @@ await section('证据页签：裁判拆档——证据相矛盾、证据不足�
   }
 })
 
-await section('证据页签：分析说法违规的审计行写种类的叫法；工件页签认得分析结论（分析能力一轮）', async () => {
+await section('证据页签：分析说法违规的审计行写种类的叫法；工件页签认得分析结论', async () => {
   // 夹具是后端真跑的（evidence-analysis.json 的 agent：Agent 做了变化拆解、波动基线（算不了）、可比性检查，报告有三处说法违规）。
   // 审计行由 api/evidence.py 给出：说法违规列在「无证据」一组，issue 是 analysis_claim_mismatch 这几种
   const fxa = JSON.parse(readFileSync(new URL('../frontend/src/run/__tests__/evidence-analysis.json', import.meta.url), 'utf8'))
@@ -2270,7 +2270,7 @@ await section('证据页签：分析说法违规的审计行写种类的叫法�
       && claimed.every((r) => r.label.includes('，') && !r.label.includes('无证据')), JSON.stringify(claimed.map((r) => r.label)))
     check('……别的无证据行照旧写「无证据」（没挂依据的两句结论）', rows.filter((r) => !r.issue && r.state === '?无证据').length === 2,
       JSON.stringify(rows.map((r) => `${r.issue}:${r.state}`)))
-    // 第 2 波 S1 起报告多引了变化率、比重两格、一处没写换算的具名的数、整表展开的 8 格：有出处那一组的行数照夹具里
+    // 报告引用了变化率、比重两格、一处没写换算的具名的数、整表展开的 8 格：有出处那一组的行数照夹具里
     // 审计的「有出处」一组数（不再写死 3）
     const cited = a.audit.groups.find((g) => g.key === 'cited')?.count ?? 0
     check('……有出处那一组：判定语、具名的数、结果表的各格，行数和审计的一致', cited > 3
@@ -2348,7 +2348,7 @@ await section('证据页签：没有报告的运行照实说明（none / 旧运�
   fakes.delete(`GET /api/artifacts/${fxe.doc_artifact}`)
 })
 
-// ------------------------------------------------------------------ 没有逐段证据 → 升级这张图（可点击证据五期）
+// ------------------------------------------------------------------ 没有逐段证据 → 升级这张图
 
 await section('证据页签：没有逐段证据的运行给升级横幅，跳到编排页打开升级预览', async () => {
   const UP = 'fake0evupgrade000000000000000'

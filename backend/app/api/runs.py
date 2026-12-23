@@ -246,7 +246,7 @@ def _pick(payload: Any) -> dict[str, Any] | None:
 
 
 class OriginRef(BaseModel):
-    """问数据的运行属于哪段对话、哪一轮（next-round 02 做法 9）。服务端核对对话这个人用不用得了、这一轮是不是这段对话的，
+    """问数据的运行属于哪段对话、哪一轮。服务端核对对话这个人用不用得了、这一轮是不是这段对话的，
     写进 Run.origin 和封存的 run.origin 事件：运行和轮次之间从此有一条封存的链接（召回找答案的主人、统计按对话数重复都靠它），
     不再只靠前端写的 meta.runId。"""
 
@@ -279,7 +279,7 @@ class RunOut(BaseModel):
     input: dict[str, Any]
     output: dict[str, Any]
     error: str | None
-    #: 结束在 cancelled 的原因（docs/design/next-round/00-总方案.md X9）：rejected 人工驳回、stopped 手动停止。
+    #: 结束在 cancelled 的原因：rejected 人工驳回、stopped 手动停止。
     #: 其余终态、加这一列之前的运行为空。界面、通知、定时推送都读这一个字段，不再解析报错原文
     end_reason: str | None = None
     usage: dict[str, Any]
@@ -807,12 +807,11 @@ async def get_history(run_id: str, limit: int = 50) -> list[dict[str, Any]]:
 async def delete_run(
     run_id: str, force: bool = False, session: AsyncSession = Depends(get_session)
 ) -> None:
-    """删除运行记录。运行记录是出具的追溯依据，三种情况要拦：
+    """删除运行记录。
 
-    - 还在跑的：删了会留下没人管的执行任务，它还会往一条不存在的记录里写事件；
-    - 写过外部系统的（有演练以外的生效记录）：生效记录随运行级联删除，删了就对不上外部系统里已经发生的事（P8），
-      停在「结果未知、等核实」上的连核实待办一起没了。force 也不放行；工作流的删除检查（F4）也就绕不过去；
-    - 封存过的正式运行：删掉之后清单再也无法核对。确实要删，带 force=true。
+    - 执行中的运行无法删除。
+    - 存在演练以外的外部生效记录时，必须保留运行以供追溯与核实，即使指定 force=true 也无法删除。
+    - 删除已封存的正式运行需要指定 force=true。删除后无法再核对封存清单。
     """
     from sqlalchemy import func
 

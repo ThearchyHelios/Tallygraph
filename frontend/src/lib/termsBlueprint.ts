@@ -1,5 +1,5 @@
 /**
- * 普通用户建应用的文案（docs/design/normal-user-apps.md 第四部分）：新建应用的起点、蓝图卡片、试运行、发布摘要。
+ * 普通用户建应用的文案：新建应用的起点、蓝图卡片、试运行、发布摘要。
  * 包 F5 独占这个文件；页面编辑、文件控件、记录列表、个人应用的文案在 termsApp.ts（包 F6）。由 terms.ts 统一再导出。
  *
  * 规矩同 terms.ts 开头的术语表：「固定版本」不写钉住；「运行」不写跑；「服务端」不写后端；不在句子里裸写配置键名；
@@ -58,13 +58,13 @@ export const NEW_APP_TEXT = {
   homeEmptyBody: '点「新建应用」：说说你要什么、从场景模板开始，或把已有的问数据回答做成应用。',
 }
 
-/** 首批模板的名字（docs/design/normal-user-apps.md §3.3）：对话过程里只拿得到模板 id 时用它说；模板页、卡片用服务端给的名字 */
+/** 首批模板的名字：对话过程里只拿得到模板 id 时用它说；模板页、卡片用服务端给的名字 */
 export const TEMPLATE_LABEL: Record<string, string> = {
   periodic_board: '周期看板', approval: '审批流程', exception_handling: '异常处置', records: '填报登记',
   reconcile_writeback: '核对写回', freeform: '自由形',
 }
 
-/** 模板会产出什么（服务端的模板说明里没给时，按首批模板的应用页说，docs/design/normal-user-apps.md §3.3） */
+/** 模板会产出什么（服务端的模板说明里没给时，按首批模板的应用页说） */
 export const TEMPLATE_PRODUCES: Record<string, string> = {
   periodic_board: '一页看板：印章、指标、趋势、明细，可以按条件查看',
   approval: '发起按钮、我发起的、每一单的进度和待办',

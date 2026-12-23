@@ -1,4 +1,4 @@
-"""待办服务（附录 C，BE-2 提供）。
+"""待办服务（附录 C）。
 
 一次中断对应一条 Approval（给引擎）和一条 Task（给人）。所有人的决定都经 respond：按 policy 汇总，凑齐后在同一个
 事务里用条件 UPDATE 把 Task 从 pending 改成 resolving，抢到的请求负责调 run_manager.resume。引擎和重放都不改。
@@ -15,7 +15,7 @@
   时限，但调度不对它们做提醒、升级、超时驳回——试运行不该把待办推到真实的处理人、上级那里。
 - 个人应用提交审核（kind=review，N7）：没有 Approval、不恢复运行，挂在个人应用最近一次成功的刷新上；派给选定的搭建者
   或组。在待办里只能退回，同意要在共享副本上走发布单，发布完自动记为已发布（blueprints/personal.py）。
-- 口径召回（kind=recall，docs/design/next-round/02-口径账本.md 做法 7）：没有 Approval、不恢复运行。口径升版后数真变了的
+- 口径召回（kind=recall）：没有 Approval、不恢复运行。口径升版后数真变了的
   挂在召回运行上，派给答案的主人（开登录时每人一条，关登录时任何人）；动作「按新版重新出具」（走按口径出具同一套判法）
   和「知道了」。答案依据的目录、表结构变了的另两种只有「知道了」。开、收尾、内容都在 app/ledger/recall.py。
 """
@@ -239,7 +239,7 @@ async def _assign(session: AsyncSession, task: Task, run: Run | None, assignee: 
 
 #: 蓝图试运行的运行来源（engine/origin.py）：待办派给发起人自己、调度不处理时限
 TRIAL_ORIGIN = "trial"
-#: 服务账号（users.kind，docs/design/next-round/04-对外集成与触达.md A1）：只持有访问密钥、回复不了待办，所以不派给它——
+#: 服务账号（users.kind）：只持有访问密钥、回复不了待办，所以不派给它——
 #: 组展开时跳过、发起人是它时交给任何人、表达式里点了它的名字跳过、改派给它拒收
 SERVICE_KIND = "service"
 
@@ -261,7 +261,7 @@ def key_trace(principal: Any) -> dict[str, Any]:
 
 
 def _refuse_key(task: Task, principal: Any) -> None:
-    """用访问密钥回复待办（04 细案 A4，集成-I3）：只给个人访问密钥，只限审批、补充输入、编辑稿件三种。确认写入、核实写入
+    """用访问密钥回复待办：只给个人访问密钥，只限审批、补充输入、编辑稿件三种。确认写入、核实写入
     结果、双盲复算裁决、工具和代码审批要人在界面上看过确认卡再按，一律 403（key_task_kind）。表单里有文件控件的也不行
     （文件要先在应用里上传，422 key_files_unsupported）。不是访问密钥认出来的不管。"""
     if getattr(principal, "via", None) != "key":
@@ -667,7 +667,7 @@ async def _respond_decision_approval(
     values: dict[str, Any] | None,
     note: str | None,
 ) -> dict[str, Any]:
-    """企业决策智能 Stage 6 审批待办（`agentlab.decision_approval/1`）闭环处理：
+    """企业决策审批待办（`agentlab.decision_approval/1`）闭环处理：
     批准时续跑 `decision_engine.execute(..., approved=True)`（含 TOCTOU 差量与资源竞争校验），
     驳回时调用 `decision_engine.reject()` 释放软预占并记入 DecisionLog。"""
     from agentlab_harness.decision import get_active_decision_engine
@@ -822,7 +822,7 @@ async def _respond_decision_approval(
         execution_state=exec_state,
     )
 
-    # Wave 4：L2 待办签批通过后，自动触发后台作业 `decision_execute` 完成 Stage 6 落账/写回
+    # L2 待办签批通过后，自动触发后台作业 `decision_execute` 完成落账或写回
     exec_job_id: str | None = None
     if final_verdict == "approve":
         try:

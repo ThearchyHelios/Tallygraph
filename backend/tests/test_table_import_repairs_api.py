@@ -1,8 +1,8 @@
-"""按配方导入期 3 的接口（WP-5，P3-SPEC 9.1、12.6）：真管线、经 HTTP。
+"""按配方导入的接口：真管线、经 HTTP。
 
 覆盖按期累积的试运行与提交（追加、重叠拒收、替换该期、复用同一构建）、修复按钮（预览、应用、撤销、过期、
 PUT 覆盖）、按规则重新起草与采用、改配方后回答的延续、StagingOut 与 TrialOut 的新字段。版本页的接口在
-test_source_versions_api.py，错误码与遗留项在 test_p3_api_errors.py。
+test_source_versions_api.py，错误码与异常恢复在 test_table_import_api_errors.py。
 
 夹具一律合成、假名（tests/fixtures/xlsx 的客流表：分区甲、分区乙……），数字是随机数；不调用任何模型。
 """
@@ -197,7 +197,7 @@ async def test_accumulate_august_then_september_materializes_and_publishes_the_u
     assert t["recipe_compare"] is None, "配方没变：不给对照"
     assert t["prior_acceptances"] == []
     assert "union" not in t and "prev_import_id" not in t, "并集的内部信息不给界面"
-    assert t["receipt"]["rows_excluded"] == [], "TrialOut.receipt 带排除的行（期 3 的试运行一律带这个键）"
+    assert t["receipt"]["rows_excluded"] == [], "TrialOut.receipt 带排除的行（试运行一律带这个键）"
     union_file = table_versions.union_trial_path(Path((await db_get(ImportStaging, st["id"])).trial_path))
     assert union_file.is_file(), "并集在试运行里物化，和主试运行库放在同一目录"
     assert "本表按统计期累积多期数据" in t["notes"]["日客流"]["comment"], t["notes"]["日客流"]
@@ -520,7 +520,7 @@ async def test_d09_rename_title_keeps_the_confirmed_word(client):
 
 async def test_redraft_rules_then_adopt_lists_every_recipe_item_and_redraft_adopted(client):
     """redraft-rules 不改工作配方，记下对齐后的哈希；PUT（origin=rules_redraft）核对它，对不上 409 redraft_mismatch；
-    采用之后确认清单按首次导入列出全部配方类项，另出 redraft_adopted（6.3，评审一-M6）。首次导入不提供。"""
+    采用之后确认清单按首次导入列出全部配方类项，另出 redraft_adopted（6.3）。首次导入不提供。"""
     name = unique()
     base = await first_import(client, name, seed=316, mode="replace")
     # 与现行配方逐字相同的重新起草（同一版式的 9 月）：采用之后没有可确认的变化，只出 redraft_adopted 说明「相同」
@@ -630,14 +630,14 @@ async def test_c01_selection_preview_matches_the_rule_draft_and_applies(client):
 
 
 # ==========================================================================
-# 评审后补：撤销不丢回答、预览的 breaking、采用重新起草之后的来源、重新起草没得到配方、带接受的重传、退役链
+# 撤销不丢回答、预览的 breaking、采用重新起草之后的来源、重新起草没得到配方、带接受的重传、退役链
 # ==========================================================================
 
 
 async def test_undo_keeps_the_answers_given_before_the_edit(client):
     """先回答（导入模式选每期替换）、再用修复按钮、再撤销：撤销只撤这一次修改，修改前的回答照旧、不报「需要重新
     回答」，工作配方回到修改前（3.1）。原来撤销恢复的是还没叠加回答的起点，有效果的回答一律判 changed 丢掉，导入
-    模式悄悄退回草稿默认的按期累积（评审意见）。"""
+    模式悄悄退回草稿默认的按期累积。"""
     raw, fn = DRIFT_CASES["D21"].build(331)
     resp = await stage(client, unique(), raw, fn)
     assert resp.status_code == 201, resp.text
@@ -668,8 +668,8 @@ async def test_undo_keeps_the_answers_given_before_the_edit(client):
 
 
 async def test_preview_breaking_lists_the_table_changes_of_a_breaking_option(client):
-    """预览的 breaking 是 table_changes 算出的「表名 → 人话列表」（WP-0 交接）：D09 改分段标题时另选新词（pick，常量
-    取值变了），「时段客流」列出取值的变化；沿用原词（keep）为空字典。只断言「是字典」抓不住漏算（评审意见）。"""
+    """预览的 breaking 是 table_changes 算出的「表名 → 人话列表」：D09 改分段标题时另选新词（pick，常量
+    取值变了），「时段客流」列出取值的变化；沿用原词（keep）为空字典。只断言「是字典」抓不住漏算。"""
     base = await first_import(client, unique(), seed=336)
     raw, fn = DRIFT_CASES["D09"].build(336)
     st = await reupload(client, base["source_id"], raw, fn)
@@ -691,7 +691,7 @@ async def test_preview_breaking_lists_the_table_changes_of_a_breaking_option(cli
 async def test_an_adopted_redraft_is_stored_as_rules_and_next_month_does_not_ask_again(client):
     """采用按规则重新起草的配方并提交：配方记录、导入清单记 rules（只取 rules / ai / manual / mixed，界面按
     RECIPE_ORIGIN_LABEL 显示）。下个月照常上传同一版式：暂存区的来源是 rules，不再出 redraft_adopted，也不再列出全部
-    配方类项（6.2、6.3：只有在本暂存区采用时才出）。原来 rules_redraft 原样入库，之后每个月都要再勾一次（评审意见）。"""
+    配方类项（6.2、6.3：只有在本暂存区采用时才出）。原来 rules_redraft 原样入库，之后每个月都要再勾一次。"""
     name = unique()
     base = await first_import(client, name, seed=337, mode="replace")
     source_id = base["source_id"]
@@ -748,7 +748,7 @@ async def test_a_stored_rules_redraft_origin_is_read_as_rules_for_the_next_stagi
 
 async def test_redraft_rules_without_a_recipe_leaves_alignment_empty(client):
     """规则起草没得到配方时，失败原因只在 draft.failures；alignment 是「名字对齐」的报告，为空（界面把它放在那个标题下，
-    抄一份过去同一句话就出现两次，check-manage 伪造的也是 []，评审意见）。"""
+    抄一份过去同一句话就出现两次，check-manage 伪造的也是 []）。"""
     import io
 
     import openpyxl
@@ -770,7 +770,7 @@ async def test_redraft_rules_without_a_recipe_leaves_alignment_empty(client):
 
 
 async def test_same_file_again_with_an_acceptance_is_a_new_import(client):
-    """带接受的重传照常新建导入记录，接受要重写（第 5 节：unchanged 只适用于没有接受的情况）。回执旁给出上次（没作废的）
+    """带接受的重传照常新建导入记录，接受要重写（unchanged 只适用于没有接受的情况）。回执旁给出上次（没作废的）
     接受理由作参考，不预填。"""
     name = unique()
     base = await first_import(client, name, seed=340)
@@ -815,7 +815,7 @@ def _drop_total_table(recipe: dict[str, Any]) -> dict[str, Any]:
 async def test_a_table_retired_once_is_not_retired_again_next_month(client):
     """退役链（2.5）：9 月去掉合计表（必勾 retire:时段客流_表内合计，早期各期保留原值）；10 月同一配方，这张表已是
     「早已退役」（快照清单 columns 的 status），不再出 retire:*。试运行要把快照清单的退役记录传给分档，漏传就每个月
-    都再报一次退役（评审意见：变异「不传 retired_status」没有测试抓到）。"""
+    都再报一次退役（变异「不传 retired_status」没有测试抓到）。"""
     name = unique()
     base = await first_import(client, name, seed=341)
     source_id = base["source_id"]
@@ -849,7 +849,7 @@ async def test_a_table_retired_once_is_not_retired_again_next_month(client):
 
 
 async def test_appending_after_removing_the_only_period_with_a_column_asks_no_phantom_retire(client):
-    """试运行路径的幽灵退役项（WP-8 修补，WP-5 交付说明「需要你处理」第 2 条）：8 月 R0；9 月 D13 修复加「分区丙」（R1）；
+    """试运行路径的幽灵退役项：8 月 R0；9 月 D13 修复加「分区丙」（R1）；
     移除 9 月之后当前版本按 R1 物化成单期并集，「分区丙」是一列全为空值的目标列；10 月修复去掉分区丙（R2）追加。
     结果各期（8 月、10 月）和当前版本的任何一期都没有分区丙的数据，不该出 retire:日客流.分区丙，并集里也不再有这一列。
     改回「把未筛选的当前表结构传给累积计划」，这里会多出一条任何一期都没有数据的必勾退役项。"""
@@ -889,7 +889,7 @@ async def test_appending_after_removing_the_only_period_with_a_column_asks_no_ph
 
 
 async def test_a_target_column_without_data_is_not_reported_as_added_again(client):
-    """WP-8 修补的另一半：筛当前表结构时，目标配方里有的列照旧留着。8 月 R0；9 月 D13 修复加「分区丙」（R1）；移除 9 月之后
+    """筛当前表结构时，目标配方里有的列照旧留着。8 月 R0；9 月 D13 修复加「分区丙」（R1）；移除 9 月之后
     当前版本按 R1 物化，分区丙是全为空值的目标列；10 月的文件又有分区丙、按 R1 直接重放：当前版本本来就有这一列，计划里
     不该再报「新增列」（2.5 第 2 步按当前版本实际的表结构比）。只按各期配方筛、不留目标配方的列，这里会多出一条新增。"""
     from tests.test_source_versions_api import _fix_until_passed
@@ -915,7 +915,7 @@ async def test_a_target_column_without_data_is_not_reported_as_added_again(clien
 
 
 async def test_replacing_the_only_period_with_a_column_asks_breaking_not_a_phantom_retire(client):
-    """替换该期的幽灵退役项（WP-8 评审意见 2）：8 月 R0；9 月 D13 修复加「分区丙」（R1）后提交；再上传不含分区丙的 9 月
+    """替换该期的幽灵退役项：8 月 R0；9 月 D13 修复加「分区丙」（R1）后提交；再上传不含分区丙的 9 月
     （修复去掉分区丙后为 R2），替换该期。结果各期（8 月 R0、新 9 月 R2）都没有分区丙：不出 retire:*（文案写「早期各期
     保留原值」，可哪一期都没有这一列），改出必勾的 breaking:日客流（列从现行配方里消失，仍要人确认，不会变成静默）；
     提交后并集里没有分区丙，也没有全为空值的列。改回「把要被替换的那一期也算进结果各期」，这里会出 retire:日客流.分区丙，

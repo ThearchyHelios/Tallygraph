@@ -248,7 +248,7 @@ LEVEL_COUNTS = ("SELECT vip_level AS 等级, SUM(CASE WHEN amount > 1000 THEN 1 
 
 
 def test_a_renamed_masked_column_keeps_values_that_match_labels_written_elsewhere():
-    """第 2 轮复核：分档标签不收进遮罩值，以前对改了名字的遮罩列也一样——vip_level AS 等级 的 1、2、3 撞上同一条 SQL
+    """分档标签不收进遮罩值，以前对改了名字的遮罩列也一样——vip_level AS 等级 的 1、2、3 撞上同一条 SQL
     里按条件数个数的 THEN 1 ELSE 0，1 就不算遮罩值，之后 WHERE vip_level = 1 照原样封存。现在只跳过只装着标签的
     那几列的格子，改了名字的遮罩列照收。"""
     snapshot = {"source": "shop", "sql": LEVEL_COUNTS, "columns": ["等级", "大单数"],
@@ -312,7 +312,7 @@ LEVEL_ROWS = [[1], [0], [0], [1], [1], [2], [3], [1]]
      "RIGHT JOIN members USING (vip_level)", ["等级"], [[1], [2], [3]]),
 ])
 def test_a_column_that_also_carries_the_masked_column_is_not_a_label_column(sql, columns, rows):
-    """第 3 轮复核：只装着标签的列以前按名字认，从「所有名字都只装着标签」起往下剔，遮罩列原样选出（SELECT vip_level）
+    """只装着标签的列以前按名字认，从「所有名字都只装着标签」起往下剔，遮罩列原样选出（SELECT vip_level）
     时名字就是它自己，永远剔不掉；结果的 UNION 按位置那一遍只往里加标签，另一支取的是遮罩列也不剔，派生来源里的
     UNION 根本不按位置看。于是标签在前、遮罩列在后时，等级 1 撞上 THEN 1 就不收，之后 WHERE vip_level = 1 照原样
     封存。现在按作用域认每一项取自哪个来源，结果的这一列在每一支里都只装着标签才算，取自数据源里的表的一律不算。"""
@@ -378,7 +378,7 @@ SHADOWED = [
 
 @pytest.mark.parametrize("sql", SHADOWED)
 def test_a_masked_column_shadowing_a_label_in_a_derived_source_is_not_a_label_column(sql):
-    """第 3 轮复验（J2 留下的缺口）：派生来源里 * 带出的遮罩列、没起别名但套了括号或 COLLATE 的遮罩列排在同名的标签
+    """派生来源里 * 带出的遮罩列、没起别名但套了括号或 COLLATE 的遮罩列排在同名的标签
     前面，SQLite 交回的是真实等级（1、2、3），以前却按标签认、短码值不收，之后 WHERE vip_level = 1 照原样封存。现在
     第一个同名项前面有 * 带出这一列（或说不清带不带）、有去掉括号和 COLLATE 后同名的项，都不算只装着标签的列。"""
     plan = plan_of({"source": "shop", "sql": sql, "columns": ["档"], "rows": [[1], [2], [3]]}, {"vip_level"})
@@ -411,7 +411,7 @@ STAR_COLUMNS = ["id", "region", "amount", "bid", "档"]
 
 
 def test_a_star_over_a_table_known_to_lack_the_column_keeps_the_label():
-    """复核第 1 轮（收紧之后的多遮）：没写表名的 * 展开数据源里的表，以前一律算「说不清带不带这一列」，标签照收成
+    """没写表名的 * 展开数据源里的表，以前一律算「说不清带不带这一列」，标签照收成
     遮罩值，回答里的「大单」、SQL 里的 '大单' 都换成「已遮罩」。冻结的表结构里查得到这张表、又没有同名的列时，照旧
     按派生来源认标签；表里有同名的列、查不到表结构的，照旧不算（宁可多遮）。"""
     from app.engine import masking
@@ -672,7 +672,7 @@ def test_a_range_that_pins_a_single_value_is_a_lookup(phones, sql, shown):
      "SELECT 已遮罩 + 已遮罩 AS 号码, COUNT(*) AS 笔数 FROM sales"),
 ])
 def test_a_value_worked_out_from_several_numbers_is_read_as_that_value(phones, sql, sealed):
-    """第 2 轮复核：范围的一头写成算式（25 + 0、13900000000 + 1），夹住的值照样认得出，可算式里的数照原样留着，
+    """范围的一头写成算式（25 + 0、13900000000 + 1），夹住的值照样认得出，可算式里的数照原样留着，
     一算就是那个号码。算式按算出来的值认：夹住某一个值的、等值、IN 里的，算式里的数都换；正文里也不免遮。"""
     assert inquiry_mod._scrub_sql(sql, phones, {"buyer_phone", "age"}, "sqlite") == sealed
     assert inquiry_mod._shown_literals([(sql, "sqlite", {"buyer_phone", "age"})], phones) == set()
@@ -708,7 +708,7 @@ def test_a_threshold_worked_out_from_several_numbers_is_kept_like_one_number(amo
      "SELECT COUNT(*) FROM sales WHERE buyer_phone >= 已遮罩 AND buyer_phone < 已遮罩 / 已遮罩"),
 ])
 def test_a_value_worked_out_with_remainders_or_whole_division_is_read_as_that_value(phones, kind, sql, sealed):
-    """第 3 轮复核：取模（%、MOD）、整除（MySQL 的 DIV、DuckDB 的 //）写成的算式以前不按算出来的值认，age >= 25 AND
+    """取模（%、MOD）、整除（MySQL 的 DIV、DuckDB 的 //）写成的算式以前不按算出来的值认，age >= 25 AND
     age <= 125 % 100 照原样封存；整数相除在 SQLite、Postgres 里只留整数部分，以前按小数算（53 / 2 算成 26.5），
     夹住的值也认不出。现在都按数据源算出来的那一个值认，算式里的数都换，正文里也不免遮。"""
     assert inquiry_mod._scrub_sql(sql, phones, {"buyer_phone", "age"}, kind) == sealed
@@ -724,7 +724,7 @@ def test_division_that_keeps_the_fraction_is_read_as_written(phones, kind, divid
 
 
 def test_type_parameters_of_a_cast_bound_are_left_alone(amounts):
-    """第 3 轮复核：夹住某一个值的边界写成 CAST(v AS DECIMAL(10, 2)) 时，类型参数 10、2 以前也当成算出边界的数换掉，
+    """夹住某一个值的边界写成 CAST(v AS DECIMAL(10, 2)) 时，类型参数 10、2 以前也当成算出边界的数换掉，
     封存的 SQL 成了 DECIMAL(已遮罩, 已遮罩)，SQL 检查结果的片段里别处的 10、2 也跟着换。只换算出边界的那个数；Oracle
     的 CAST … DEFAULT 0 ON CONVERSION ERROR 里的 0 也不算出值，照原样。"""
     sql = ("SELECT COUNT(*) FROM sales WHERE amount >= CAST(30000 AS DECIMAL(10, 2)) "
@@ -770,7 +770,7 @@ def test_type_parameters_of_a_cast_bound_are_left_alone(amounts):
      "SELECT COUNT(*) FROM sales WHERE age BETWEEN 已遮罩 AND 27 AND age NOT IN (已遮罩, 27)"),
 ])
 def test_other_ways_of_looking_up_one_value_are_masked_too(phones, sql, sealed):
-    """第 2 轮复核留下的几种找值写法：遮罩列套了 CAST、汇总，同一个数换个写法，整数列上两头不是整数的范围，范围再用
+    """多种查找取值的写法：遮罩列套了 CAST、汇总，同一个数换个写法，整数列上两头不是整数的范围，范围再用
     不等、NOT IN 去掉一头。以前都照原样封存，长号码的那几种还因为照原样留着、被当成阈值，回答正文跟着不遮。"""
     assert inquiry_mod._scrub_sql(sql, phones, {"buyer_phone", "age"}, "sqlite") == sealed
     shown = inquiry_mod._shown_literals([(sql, "sqlite", {"buyer_phone", "age"})], phones)
@@ -865,7 +865,7 @@ def test_the_same_aggregate_pinned_from_both_sides_is_a_lookup(amounts, sql, sho
     "SELECT COUNT(*) FROM sales WHERE amount <= 20000 OR (amount >= 20000 AND visits > 25000)",
 ])
 def test_band_edges_shared_by_separate_conditions_are_thresholds(amounts, sql):
-    """第 3 轮收全句所有范围比较一起配对，列名认不出的（SUM(amount)、函数）还和哪一列都配：分档的两个 WHEN 分支、
+    """旧逻辑收全句所有范围比较一起配对，列名认不出的（SUM(amount)、函数）还和哪一列都配：分档的两个 WHEN 分支、
     两个选出列、UNION 两支各写一边，共用的那个边界就被当成「夹住了某一笔」遮掉，回答里「以 20000 元为界」也跟着遮。
     这些都是阈值：照原样封存，正文里复述也不遮。"""
     assert inquiry_mod._scrub_sql(sql, amounts, {"amount"}, "sqlite") == sql
@@ -903,7 +903,7 @@ _PHONE, _NEXT = "13900000001", "13900000002"
 ])
 def test_a_lookup_split_across_clauses_is_still_a_lookup(phones, kind, sql):
     """把找某一个值的两半拆到同一行集的不同地方（ON 和 WHERE、WHERE 和 HAVING、INTERSECT 两支、包在 CASE 或函数里、
-    子查询、CTE）：第 4 轮只在同一个条件里认，两半各自当阈值照原样留着，长的号码随即被当成「摆在读者眼前」，回答
+    子查询、CTE）：旧逻辑只在同一个条件里认，两半各自当阈值照原样留着，长的号码随即被当成「摆在读者眼前」，回答
     正文里也不遮，最后一道关跟着放行。只有分档的几种写法（CASE 的不同分支、不同的选出列、UNION 的不同支）各算各的，
     别的都按同一行集看：两半照样换掉，正文里也不免遮。"""
     written = sql.format(v=_PHONE, a=25)
@@ -1003,7 +1003,7 @@ def test_a_number_masked_elsewhere_in_the_sql_is_not_kept_as_a_threshold(phones,
     ("SELECT COUNT(*) AS 人数 FROM sales WHERE age >= 30 AND amount = 30", {"30"}),
 ])
 def test_a_threshold_stays_when_the_same_number_is_left_alone_elsewhere(ages, sql, shown):
-    """第 3 轮把「这条 SQL 别的字面量里写着同一个数」一律当成那里换掉了：日期、天数、标签里的数，没设遮罩的列上的
+    """旧逻辑把「这条 SQL 别的字面量里写着同一个数」一律当成那里换掉了：日期、天数、标签里的数，没设遮罩的列上的
     等值，那里其实一个字没换，阈值却跟着遮了，回答正文又照样写着它。现在只有别处确实换掉了才不留。"""
     assert inquiry_mod._scrub_sql(sql, ages, {"age"}, "sqlite") == sql
     assert inquiry_mod._shown_literals([(sql, "sqlite", {"age"})], ages) == shown
@@ -1032,7 +1032,7 @@ def test_a_threshold_goes_when_the_same_number_is_masked_elsewhere(ages, sql, se
 ])
 def test_a_short_number_masked_elsewhere_leaves_other_columns_and_limits_alone(ages, sql, sealed):
     """同一个短的数在别处换掉了，别的列上的阈值、LIMIT 撞上它照原样（已知局限）：短的数本来就不按值遮，撞上只是巧合，
-    一律换会把阈值、行数改得面目全非（第 2 轮起「age = 25 AND amount > 25 … LIMIT 25」就照原样留着阈值和行数）。
+    一律换会把阈值、行数改得面目全非（「age = 25 AND amount > 25 … LIMIT 25」就照原样留着阈值和行数）。
     正文里不免遮——反正短的数正文里也不按值遮。够长的数在别的列上照样换（visits = 20000 那条）。"""
     assert inquiry_mod._scrub_sql(sql, ages, {"age"}, "sqlite") == sealed
     assert inquiry_mod._shown_literals([(sql, "sqlite", {"age"})], ages) == set()

@@ -1,4 +1,4 @@
-"""决策内核边界守卫测试（Phase 1 + Phase 5 铁律）：
+"""决策内核边界守卫测试：
 
 1. 静态 AST 扫描 `packages/harness/src/agentlab_harness/decision/` 下的全部 `.py` 文件，
    强制断言零 `import app` / `from app...` 依赖；

@@ -1,4 +1,4 @@
-"""普通用户建应用的后端约定（docs/design/normal-user-apps.md 第五部分）：前端类型（typesApp.ts、typesBlueprint.ts）对着的
+"""普通用户建应用的后端约定：前端类型（typesApp.ts、typesBlueprint.ts）对着的
 那些常量和回包形状，在这里钉住，改了就要两边一起改。
 
 - 待办种类有 review（个人应用提交审核），事件类型有 file.extracted，表单错误 code 有 file；

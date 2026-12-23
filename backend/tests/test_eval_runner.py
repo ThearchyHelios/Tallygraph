@@ -1,4 +1,4 @@
-"""评测执行（app/eval/runner.py；细案 01 做法 9，评测-D9）。
+"""评测执行（app/eval/runner.py）。
 
 作答这一步多半换成桩（Driver.drive）：这里守的是后台任务本身——排队、并发上限（不超过 max_parallel，也不超过全局运行
 并发的四分之一）、停止、只重试没做完的、重启标中断不续跑、单次和每日金额上限（评测单独一本账，不占裁判、核查的额度）、
@@ -569,7 +569,7 @@ def test_the_judge_role_keeps_its_unpriced_calls():
 
 async def test_results_give_the_question_actually_asked_and_the_template_apart(client, monkeypatch):
     """逐题结果的 question 是这一题实际问的（变量按这次评测的截至时间渲染好了，和作答时 Driver 收到的一字不差），模板原文
-    另放 question_template（下一轮验收：以前 question 是带 {{ schedule.last_week_start }} 的原始模板）。没有变量的题两个一样。"""
+    另放 question_template（以前 question 是带 {{ schedule.last_week_start }} 的原始模板）。没有变量的题两个一样。"""
     from datetime import datetime, timezone
 
     from app.db.models_eval import EvalCase

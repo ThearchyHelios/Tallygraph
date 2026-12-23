@@ -10,7 +10,7 @@ Default safety posture:
 - `draft`, `shadow`, `paused`, `archived`, and `replay` NEVER emit outbound notifications.
 - Every dispatch/suppression decision is recorded in `metric_incident_events` with a unique
   `notify_dedupe_key` so retries & concurrent workers never produce duplicate sends.
-- Payloads strictly obey P4 hygiene: title, status, watch name, incident code, and deep link —
+- Payloads include only title, status, watch name, incident code, and deep link —
   NEVER raw business numbers, SQL statements, table names, or masked values.
 """
 from __future__ import annotations
@@ -66,13 +66,13 @@ class NotificationDecision:
         }
 
 
-def build_p4_safe_payload(
+def build_notification_payload(
     *,
     watch: MetricWatch,
     incident: MetricIncident,
     event_kind: str,
 ) -> dict[str, Any]:
-    """Construct P4-safe notification payload (title, status, incident ID, link — NO raw metrics/SQL)."""
+    """Construct a notification payload (title, status, incident ID, link — NO raw metrics/SQL)."""
     return {
         "event_kind": event_kind,
         "title": f"指标监控提醒 · {watch.name}",
@@ -101,7 +101,7 @@ async def evaluate_and_dispatch_notification(
 ) -> NotificationDecision:
     """Enforce silence gates, dedupe, and optionally dispatch via configured adapter."""
     dedupe_key = f"mon_notify:{incident.id}:{event_kind}:{period}"
-    payload = build_p4_safe_payload(watch=watch, incident=incident, event_kind=event_kind)
+    payload = build_notification_payload(watch=watch, incident=incident, event_kind=event_kind)
 
     suppressed: str | None = None
     if is_replay:

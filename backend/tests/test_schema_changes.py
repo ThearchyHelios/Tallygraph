@@ -1,4 +1,4 @@
-"""表结构变化：前后差异进变化记录、影响面、结构版本与 schema.drift、发布前检查（next-round 03 B1）。
+"""表结构变化：前后差异进变化记录、影响面、结构版本与 schema.drift、发布前检查。
 
 用一个 SQLite 夹具（虚构的店铺库：stores、orders、refunds）走一遍真实路径：后台探查建基线 → 写目录（人工确认的码值、
 有效记录条件、关联关系）→ 发布一个写死 SQL 的模板（记下结构版本）→ ALTER（删列、加列、改名、改类型、加注释）→ 重新探查：
@@ -264,8 +264,7 @@ async def test_first_introspect_after_upgrade_only_builds_a_baseline(client, sho
 
 
 def test_the_offline_verifier_names_the_publish_drift_events():
-    """可验证报告的离线核对页：schema.drift 和 catalog.drift 一样写在正式运行的封存范围里，事件清单要给中文说法（叫法照
-    总方案 X10：结构变化，和「数据目录变化」分开），不显示原文 schema.drift。"""
+    """可验证报告的离线核对页：schema.drift 和 catalog.drift 一样写在正式运行的封存范围里，事件清单要给中文说法（「结构变化」，和「数据目录变化」分开），不显示原文 schema.drift。"""
     import re
 
     script = (Path(__file__).resolve().parents[1] / "app" / "bundle" / "verifier.js").read_text(encoding="utf-8")

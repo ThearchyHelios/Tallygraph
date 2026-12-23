@@ -1,5 +1,5 @@
 /**
- * 蓝图助手和填关节（docs/design/normal-user-apps.md §2.2、§2.3、§2.11）：两条 SSE，帧同 streamCopilot（一帧一行
+ * 蓝图助手和填关节：两条 SSE，帧同 streamCopilot（一帧一行
  * `data: <JSON>`，空行分隔）。状态在 store/blueprint.ts，翻译在 run/decode.ts，这里只管收发。
  *
  * - POST /api/copilot/blueprint-stream {blueprint_id, instruction, model?}：蓝图对话（服务端 api/copilot_blueprint.py）。

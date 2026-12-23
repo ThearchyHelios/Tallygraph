@@ -1,4 +1,4 @@
-"""自我隔离（cluster/fence.py，复核 R-b1）：本进程卡住了、续不上租约，别的进程已经把它在跑的运行接手了——它缓过来之后不再写：
+"""自我隔离（cluster/fence.py）：本进程卡住了、续不上租约，别的进程已经把它在跑的运行接手了——它缓过来之后不再写：
 不写事件（不和接手的一边撞号）、不写断点、不写终态（不把接手的结果盖掉）。在一个进程里装出来：把「上次续上租约」拨到一个租约
 时长以前，再把运行改成接手之后的样子。两种库都跑。"""
 from __future__ import annotations
@@ -122,7 +122,7 @@ async def test_a_stalled_executor_does_not_overwrite_the_takeover(slow, caplog):
     gc.collect()
     await asyncio.sleep(0)
     noisy = [r.getMessage() for r in caplog.records if r.name == "asyncio"]
-    assert noisy == [], f"隔离时 asyncio 不该记回调异常、没人取的任务异常（复核 R-b8）：{noisy}"
+    assert noisy == [], f"隔离时 asyncio 不该记回调异常、没人取的任务异常：{noisy}"
     async with SessionLocal() as session:
         row = await session.get(Run, run_id)
     assert row.status == "interrupted" and row.owner is None, "接手之后的样子没被盖掉"
@@ -151,7 +151,7 @@ async def test_a_run_continued_elsewhere_finishes_once_and_the_stalled_side_stay
 
 @pytest.mark.parametrize("jump", [3600.0, -3600.0])
 async def test_a_wall_clock_jump_does_not_fence_a_running_run(slow, monkeypatch, jump):
-    """复核 R-b14：执行到一半本机墙钟往前 / 往后跳一小时（NTP 一步校时、手动改时间）——计入休眠的钟没问题，不隔离，运行照常跑完。"""
+    """执行到一半本机墙钟往前 / 往后跳一小时（NTP 一步校时、手动改时间）——计入休眠的钟没问题，不隔离，运行照常跑完。"""
     import time as _time
 
     monkeypatch.setattr(fence, "SLEEP_AWARE", True)
@@ -171,7 +171,7 @@ async def test_a_wall_clock_jump_does_not_fence_a_running_run(slow, monkeypatch,
 
 
 async def test_a_run_that_cannot_start_after_fencing_is_failed_with_the_real_reason(monkeypatch):
-    """复核 R-b15：隔离之后新身份一直没登记上，新发起的运行等不到（fence.ready）——这一行照实收成失败（写明是隔离后没能重新
+    """隔离之后新身份一直没登记上，新发起的运行等不到（fence.ready）——这一行照实收成失败（写明是隔离后没能重新
     登记，不是「服务重启时还在排队」），run.failed 记下来，执行任务也从 run_manager 里摘掉。"""
     from app.cluster import workers
     from app.engine.runner import NOT_REREGISTERED_QUEUED
@@ -215,7 +215,7 @@ async def test_a_repeated_seq_is_refused_by_the_database():
             await session.commit()
 
 
-# ---------------- 复核 R-b9：谁会被打停、谁不会 ----------------
+# ---------------- 谁会被打停、谁不会 ----------------
 
 
 async def test_only_executions_bound_to_a_generation_are_stopped_by_check():

@@ -1,4 +1,4 @@
-"""Wave 1-a 单元测试：标准实体 CanonicalEntity、指标本体 links、DAG 无环门禁、指纹/发布清单后向兼容与 /api/ontology 接口。"""
+"""标准实体 CanonicalEntity、指标本体 links、DAG 无环门禁、指纹/发布清单后向兼容与 /api/ontology 接口。"""
 from __future__ import annotations
 
 from datetime import date

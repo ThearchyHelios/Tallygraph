@@ -1,4 +1,4 @@
-// 普通用户建应用的创建链路（docs/design/normal-user-apps.md 第四部分 §4.1–§4.4、N11）：/apps/create、/blueprints/:id、
+// 普通用户建应用的创建链路：/apps/create、/blueprints/:id、
 // /blueprints/:id/trial、发布摘要。
 //
 // 守的是这些「看着没坏、其实不对」的地方：

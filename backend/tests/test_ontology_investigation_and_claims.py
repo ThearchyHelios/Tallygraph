@@ -1,4 +1,4 @@
-"""Wave 2-b 单元测试：三段式穿透充分性评估 investigation.assess、H{n} 源健康证据引用与离线包核验、analysis_claims V2 非因果护栏（D6）。"""
+"""三段式穿透充分性评估 investigation.assess、H{n} 源健康证据引用与离线包核验、analysis_claims V2 非因果护栏（D6）。"""
 from __future__ import annotations
 
 import json

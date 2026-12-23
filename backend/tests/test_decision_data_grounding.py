@@ -1,4 +1,4 @@
-"""Wave B 测试：受管模型接入问数实测、口径绑定与表格型工单三种录入方式等价性。"""
+"""受管模型接入问数实测、口径绑定与表格型工单三种录入方式等价性。"""
 from __future__ import annotations
 
 from dataclasses import replace
@@ -31,8 +31,8 @@ class _FakeTurnFactSource:
 
 
 @pytest.mark.asyncio
-async def test_b1_prefill_model_facts_from_turn_maps_scalars_and_leaves_unmapped_missing() -> None:
-    """B1：从问数快照映射实测数值，标为 turn 来源，未映射的必填项留空并写入 missing_keys（绝不填示例值）。"""
+async def test_prefill_model_facts_from_turn_maps_scalars_and_leaves_unmapped_missing() -> None:
+    """从问数快照映射实测数值，标为 turn 来源，未映射的必填项留空并写入 missing_keys（绝不填示例值）。"""
     model = get_builtin_model("mfg-order-quote-gate")
     assert model is not None
     turn = TurnContext(
@@ -59,8 +59,8 @@ async def test_b1_prefill_model_facts_from_turn_maps_scalars_and_leaves_unmapped
 
 
 @pytest.mark.asyncio
-async def test_b3_table_fact_three_input_paths_produce_identical_schedule(tmp_path) -> None:
-    """B3：问数快照导入、物理表列映射导入、CSV/手工表格（逗号分隔产线）三种路径产出完全一致的排程。"""
+async def test_table_fact_three_input_paths_produce_identical_schedule(tmp_path) -> None:
+    """问数快照导入、物理表列映射导入、CSV/手工表格（逗号分隔产线）三种路径产出完全一致的排程。"""
     model = get_builtin_model("mfg-job-sequencing")
     assert model is not None
     jobs_fact = next(f for f in model.facts if f.key == "jobs_json")
@@ -141,17 +141,17 @@ async def test_b3_table_fact_three_input_paths_produce_identical_schedule(tmp_pa
 
 
 @pytest.mark.asyncio
-async def test_b2_and_b3_platform_context_tables_and_custom_binding_roundtrip() -> None:
-    """B2 + B3 平台接口验证：/api/decisions/context 返回 tables 字段，自定义模型保存 FactDef.binding 生效。"""
+async def test_platform_context_tables_and_custom_binding_roundtrip() -> None:
+    """平台接口验证：/api/decisions/context 返回 tables 字段，自定义模型保存 FactDef.binding 生效。"""
     async with AsyncHarnessClient.embedded(app=app) as sdk:
         ctx = await sdk.decisions.context()
         assert "tables" in ctx and isinstance(ctx["tables"], list)
 
         # 保存带 metric:// 绑定的自定义模型
         m_payload = {
-            "model_id": "wave-b2-bound-model",
+            "model_id": "caliber-bound-model",
             "version": "1.0.0",
-            "title": "Wave B2 口径绑定测试模型",
+            "title": "口径绑定测试模型",
             "status": "draft",
             "compute": "formula",
             "facts": [
@@ -169,12 +169,12 @@ async def test_b2_and_b3_platform_context_tables_and_custom_binding_roundtrip() 
         created = await sdk.decisions.create_model(m_payload)
         saved_m = created.get("model") or created
         assert saved_m["facts"][0]["binding"] == "metric://sample_rev"
-        await sdk.decisions.delete_model("wave-b2-bound-model")
+        await sdk.decisions.delete_model("caliber-bound-model")
 
 
 @pytest.mark.asyncio
-async def test_b3_platform_list_tables_and_sample_table_with_real_sqlite(tmp_path) -> None:
-    """B3 回归保护：DataSource 无 enabled 列时，list_tables 与 sample_table 必须正常返回物理表和行样本。"""
+async def test_platform_list_tables_and_sample_table_with_real_sqlite(tmp_path) -> None:
+    """DataSource 无 enabled 列时，list_tables 与 sample_table 必须正常返回物理表和行样本。"""
     import sqlite3
     from app.db.base import SessionLocal, init_db
     from app.db.models import DataSource
@@ -188,7 +188,7 @@ async def test_b3_platform_list_tables_and_sample_table_with_real_sqlite(tmp_pat
     conn.commit()
     conn.close()
 
-    ds_name = "wave_b3_sqlite_jobs"
+    ds_name = "grounded_sqlite_jobs"
     from sqlalchemy import delete
 
     async with SessionLocal() as db:

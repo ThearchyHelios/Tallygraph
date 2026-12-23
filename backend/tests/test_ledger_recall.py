@@ -1,4 +1,4 @@
-"""口径召回（next-round 02 做法 7，拍板 L6、L7；app/ledger/uses.py、recall.py）。
+"""口径召回。
 
 真的跑：虚构店铺库、mock 模型写报告。受管口径「周销售」v1 只算已支付的，问数据问过几周、正式运行跑过；把它发布成 v2
 （改一个筛选条件）之后：
@@ -525,7 +525,7 @@ async def test_recall_notification_has_no_numbers(monkeypatch):
 
 
 async def test_recall_message_counts_answers_by_kind(monkeypatch):
-    """召回消息按种类分开写条数：一个问数回答、一次正式运行写「问数回答 1 个、正式运行 1 个」（下一轮验收：以前写「答案：2 个」，
+    """召回消息按种类分开写条数：一个问数回答、一次正式运行写「问数回答 1 个、正式运行 1 个」（以前写「答案：2 个」，
     读的人以为是两个问数回答）。只写条数，照旧不放数。"""
     from app.core.crypto import encrypt
     from app.db.models import NotifyChannel

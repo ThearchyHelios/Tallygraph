@@ -254,7 +254,7 @@
           h('summary', {}, T.comparabilityOpen), ...steps.map((x) => PARTS[x.step](x))))
       }
     }
-    // 双盲复算（期 4）：复核过这个指标才有
+    // 双盲复算：复核过这个指标才有
     if (isObj(step.dual_check)) {
       const d = step.dual_check
       const more = d.reason || (d.blind_rendered ? `盲算值 ${d.blind_rendered}` : '')

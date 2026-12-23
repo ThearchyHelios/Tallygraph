@@ -1,4 +1,4 @@
-"""探查范围外的表要说出来（数据目录完整性审查 F3 / B4；next-round 03 A1 之后按探查范围说）。
+"""探查范围外的表要说出来。
 
 以前探查结构每个数据源最多取 200 张表，多出来的不在表结构缓存里，哪儿都没说。现在全库对象进对象索引，探查范围（规则）
 圈出要读结构的那部分；范围外的表在对象索引里有名字。这组守的是：
@@ -148,7 +148,7 @@ async def test_schema_tool_adds_an_out_of_scope_table_instead_of_denying_it(wide
 
 
 async def test_schema_tool_on_demand_trail_records_who_started_the_run(wide):
-    """运行时 db_schema 按需加入范围的留痕：记上运行的发起人（by），不只是 run_id（下一轮验收：以前 by 是 null）。"""
+    """运行时 db_schema 按需加入范围的留痕：记上运行的发起人（by），不只是 run_id（以前 by 是 null）。"""
     from sqlalchemy import select as _select
 
     from app.data import source_objects
@@ -190,7 +190,7 @@ def test_legacy_truncated_cache_still_does_not_deny():
 
 async def test_catalog_detail_of_an_out_of_scope_table_says_so(client, wide):
     """对象索引里有、在探查范围外的表：GET /catalog/{表} 的 404 说「在探查范围外」，和 /schema、/catalog/search 同一套「不在」
-    （下一轮验收：以前说「可能已被删除或尚未探查结构」）；表助手、批量审阅的同一个错误也一样。对象索引里也没有的说「没有
+    （以前说「可能已被删除或尚未探查结构」）；表助手、批量审阅的同一个错误也一样。对象索引里也没有的说「没有
     这张表」。"""
     sid, _ = wide
     r = await client.get(f"/api/datasources/{sid}/catalog/t200")

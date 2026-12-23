@@ -120,7 +120,7 @@ async def recipe_import(client, recipe: dict) -> tuple[str, str]:
 
 
 async def simple_import(client) -> tuple[str, str]:
-    """期 1 的简单导入：按表头行导入，没有配方。"""
+    """旧版简单导入：按表头行导入，没有配方。"""
     name = f"dc_simple_{uuid.uuid4().hex[:8]}"
     r = await client.post(f"{API}/upload", files={"file": (f"{SHEET}.xlsx", workbook(), XLSX)}, data={"name": name})
     assert r.status_code == 201, r.text

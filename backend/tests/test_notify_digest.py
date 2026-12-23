@@ -1,4 +1,4 @@
-"""每天的待办汇总、访问密钥快到期（notify/digest.py + notify/service，docs/design/next-round/04-对外集成与触达.md B3）。
+"""每天的待办汇总、访问密钥快到期（notify/digest.py + notify/service）。
 
 守的是：
 - 待办汇总到设置的时间（notify.digest_at，按服务端时区）才发，只发给订阅了 task.digest 的个人渠道；内容是条数、最早时限、

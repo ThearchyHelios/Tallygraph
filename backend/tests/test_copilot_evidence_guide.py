@@ -40,16 +40,16 @@ def test_report_model_follows_the_same_model_rule():
 def test_answer_branch_mentions_traceable_reports():
     text = _user_message(GenerateIn(instruction="上周销售额多少", intent="answer"), patch=False)
     assert "report" in text and "口径卡" in text and "report_from" in text
-    # 二期起问数也带报告：agent 查过的单元格能被 report 直接 [[v:]] 引用，答案里的数逐个点得开
+    # 问数也带报告：agent 查过的单元格能被 report 直接 [[v:]] 引用，答案里的数逐个点得开
     assert "input → agent → report → output" in text
 
 
 # --------------------------------------------------------------------------
-# 二期：agent 的结构化字段、单元格引用、cell()、沙箱代码的角色
+# agent 的结构化字段、单元格引用、cell()、沙箱代码的角色
 # --------------------------------------------------------------------------
 
 
-def test_node_reference_covers_phase_two_evidence():
+def test_node_reference_covers_legacy_evidence():
     ref = NODE_REFERENCE
     for words in (
         ["output_schema", "cite_fields: true", "vars."],                        # agent 交结构化字段

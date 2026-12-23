@@ -1,4 +1,4 @@
-"""Pair live M08 runs over one seal. Hold labels outside the execution environment."""
+"""Pair live investigation runs over one seal. Hold labels outside the execution environment."""
 from __future__ import annotations
 
 import json

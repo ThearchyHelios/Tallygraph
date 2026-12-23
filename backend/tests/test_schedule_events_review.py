@@ -1,13 +1,13 @@
-"""数据事件触发复核意见的修正（docs/design/orchestration-round/00-总方案.md §4；scheduler/outbox.py、triggers.py）。
+"""数据事件触发、去抖与补写。
 
-- M1 途经驳回：正式运行走驳回出口跑完（succeeded，run.finished 带 rejected_via）照发 workflow.finished，事件内容带 rejected_via、
+- 途经驳回：正式运行走驳回出口跑完（succeeded，run.finished 带 rejected_via）照发 workflow.finished，事件内容带 rejected_via、
   说法接「（途经驳回）」、模板有 {{ event.rejected }}；触发条件缺省只认没途经驳回的，include_rejected 时也认；
-- C1 去抖积压：一拍处理到没有到点的窗口为止；已过宽限的几个窗口合成一条跳过（合并了几条、时间跨度），「调度未运行」只在
+- 去抖积压：一拍处理到没有到点的窗口为止；已过宽限的几个窗口合成一条跳过（合并了几条、时间跨度），「调度未运行」只在
   派发确实晚到（派给任务的时刻离事件发生超过宽限）时说，否则照实说积压；积压清完之后新来的事件照常触发；
-- C3 source.changed 按任务补写：同一个任务只记一条（dedupe），任务结束后没记上的（进程死了、库被锁）在调度的一拍按 job_id 补写；
-- C4 不同期次的 table.version 不合进同一个窗口：各期有各自的触发；同一期的重传照旧合并；
-- C5 应用补算（app_backfill）发的 workflow.finished 缺省不认，include_backfill 或只认补算时才认；
-- C6 预览、立即运行的示例事件和真派发同一套出口字段过滤（「_」开头的不给模板）。
+- source.changed 按任务补写：同一个任务只记一条（dedupe），任务结束后没记上的（进程死了、库被锁）在调度的一拍按 job_id 补写；
+- 不同期次的 table.version 不合进同一个窗口：各期有各自的触发；同一期的重传照旧合并；
+- 应用补算（app_backfill）发的 workflow.finished 缺省不认，include_backfill 或只认补算时才认；
+- 预览、立即运行的示例事件和真派发同一套出口字段过滤（「_」开头的不给模板）。
 
 工作流、表格、数据源都是虚构的。
 """
@@ -29,7 +29,7 @@ from tests.test_schedule_events import (  # noqa: F401  （engine_up：每个测
 
 
 # --------------------------------------------------------------------------
-# M1 途经驳回
+# 途经驳回
 # --------------------------------------------------------------------------
 
 
@@ -42,7 +42,7 @@ async def test_rejected_via_is_carried_and_excluded_by_default():
                                  "include_rejected": True}, template={"rej": "{{ event.rejected }}"}, name="也认驳回")
     a = await formal_run(upstream)
     async with SessionLocal() as session:
-        # runner 收尾时把这次运行途经的驳回交进来（W1-b 的 _rejected_via(state)）：这里直接调，覆盖那一下
+        # runner 收尾时把这次运行途经的驳回交进来（_rejected_via(state)）：这里直接调，覆盖那一下
         await session.execute(TriggerEvent.__table__.delete().where(TriggerEvent.subject_id == upstream))
         outbox.stage_run_finished(session, await session.get(Run, a.id),
                                   rejected_via=[{"node_id": "gate", "label": "主管审核"}])
@@ -94,7 +94,7 @@ def test_rejected_and_backfill_options_are_described():
 
 
 # --------------------------------------------------------------------------
-# C5 应用补算
+# 应用补算
 # --------------------------------------------------------------------------
 
 
@@ -108,7 +108,7 @@ def test_backfill_runs_are_excluded_unless_asked():
 
 
 # --------------------------------------------------------------------------
-# C6 示例事件的出口字段
+# 示例事件的出口字段
 # --------------------------------------------------------------------------
 
 
@@ -136,7 +136,7 @@ async def test_sample_skips_rejected_and_backfill_runs_by_default():
 
 
 # --------------------------------------------------------------------------
-# C1 去抖积压
+# 去抖积压
 # --------------------------------------------------------------------------
 
 
@@ -202,7 +202,7 @@ async def test_backlog_while_scheduler_ran_says_backlog_not_scheduler_off():
 
 
 # --------------------------------------------------------------------------
-# C4 不同期次各自一个窗口
+# 不同期次各自一个窗口
 # --------------------------------------------------------------------------
 
 
@@ -230,7 +230,7 @@ async def test_different_periods_get_their_own_windows():
 
 
 # --------------------------------------------------------------------------
-# C3 source.changed 按任务补写
+# source.changed 按任务补写
 # --------------------------------------------------------------------------
 
 

@@ -238,7 +238,7 @@ async def test_the_rewrite_request_says_the_value_must_not_be_written_in_any_for
 
 async def test_only_the_cited_snapshots_are_read_and_each_only_once(engine_up, mall, monkeypatch):
     """组装好一稿之后才读：只读正文引用到的那几份，每份只读一次，重写的稿子不再读；同一个数据源上没被引用的快照不读
-    （第 2 轮按值认时要把设了遮罩的都读一遍，第 3 轮去掉了按值认）。"""
+    。"""
     from app.core import artifact_store as store
     from app.engine.nodes.report import _MaskedCells
 

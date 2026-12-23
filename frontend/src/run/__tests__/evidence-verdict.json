@@ -1,5 +1,5 @@
 {
- "_comment": "结论句裁判改造（JR）的前端夹具：/tmp/agentlab-fix/judge-rework/gen_fixture.py 生成。文档由 compose_doc 真跑，判定写回、摘要由 judge 的 _outcome / summarize / apply_judgement 真跑（判定本身是剧本）；片段接口（含表名实体步骤的 fields、on_demand）、证据图的 post_seal_verdicts / judge_meta、审计行都由 api/evidence.py 的真实函数算出（封存范围在内存里拼，数据源遮罩为空）。explore 有一条拆档之前追加的旧取值 unsupported。只用通用名",
+ "_comment": "结论句裁判改造的前端夹具。文档由 compose_doc 真跑，判定写回、摘要由 judge 的 _outcome / summarize / apply_judgement 真跑（判定本身是剧本）；片段接口（含表名实体步骤的 fields、on_demand）、证据图的 post_seal_verdicts / judge_meta、审计行都由 api/evidence.py 的真实函数算出（封存范围在内存里拼，数据源遮罩为空）。explore 有一条拆档之前追加的旧取值 unsupported。只用通用名",
  "model": "judge-model-b",
  "writer": "writer-model-a",
  "long_rationale": "Q2 各渠道订单数为 app 800、web 300、store 130，相加是 1,230 单；Q1 的总订单数是 1,234 单，两者相差 4 单，与「相加一致」相矛盾。差额可能来自未填写渠道的订单，请核对 channel 为空的记录。",

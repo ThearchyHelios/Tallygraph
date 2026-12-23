@@ -1,11 +1,11 @@
-"""证据下钻（期 4「推断的来源」）里要碰数据库和数据文件的几步（P4-SPEC 2.3 R12–R16、2.7、2.9）。
+"""证据下钻里要碰数据库和数据文件的几步。
 
 识别器（engine/direct_select.py）和清单、格子（data/provenance.py）都是纯函数，不连库；这里收拢剩下的：
 取数据文件记录、绑定快照、按主键回查、编译核对、强制重算哈希、行级核对、导入记录上的当前状态。
 
 **为什么回查、行级核对都经 EngineCache**：查询本身就是经它打开快照的（immutable 只读、本进程首次整份核对哈希、
-之后每次取引擎和借连接都比文件指纹）。走同一条路，下钻核对过的就是查询读过的那个文件，保证范围也和查询相同
-（P4-SPEC 2.6 照实写了这个范围的边界）。编译核对另开一个连接，开前关后各比一次 EngineCache 记下的指纹。
+之后每次取引擎和借连接都比文件指纹）。下钻核对和查询读的是同一个文件，使用同样的校验范围。
+编译核对另开一个连接，开前关后各比一次 EngineCache 记下的指纹。
 
 **异常**：SnapshotManifestMismatch、SnapshotTampered、SnapshotMissing 一律原样抛出，由接口一侧按 2.3 的
 except 顺序映射成 chain_mismatch / db_tampered / snapshot_gone（api/evidence._snapshot_failure）。这里不吞、
@@ -34,7 +34,7 @@ from app.db.models import SourceSnapshot, TableImport, TableRecipe
 
 #: 数据文件记录在、却已回收或文件不在（绑定之前先认出来，免得取引擎时被当成「文件被改」标红）
 _GONE = "数据版本 {sid} 的数据文件已回收或不存在，无法按主键回查"
-#: EngineCache 里没有这个快照的指纹（不是快照引擎）：不该出现，按文件不在处理（P4-SPEC 2.9 末尾）
+#: EngineCache 里没有这个快照的指纹（不是快照引擎）：不该出现，按文件不在处理
 _NOT_PINNED = "数据版本 {sid} 没有核对过的数据文件记录，无法做编译核对"
 #: 编译核对前后，文件和 EngineCache 核对过的那份对不上：和借连接时指纹不符同一个说法
 _REPLACED = engine_mod._REPLACED
@@ -120,7 +120,7 @@ def _compile(path: str, pinned: engine_mod.Fingerprint, sql: str) -> CompileFact
     def observe(action: int, arg1: str | None, _arg2: str | None, _db: str | None, _trigger: str | None) -> int:
         nonlocal selects
         # SQLITE_READ 的 arg1 是表名（建表时的写法）。子查询、自连接读到的表都会报出来，改名、CTE 报的和合法写法
-        # 一样（P4-SPEC 2.4 末尾），所以这只是兜底，主判据仍是识别器
+        # 一样，所以这只是兜底，主判据仍是识别器
         if action == sqlite3.SQLITE_READ and arg1:
             reads.add(arg1)
         if action == sqlite3.SQLITE_SELECT:
@@ -171,7 +171,7 @@ async def rehash(view: SourceView) -> bool:
     """在线程里整份重算数据文件的 sha256，等于 view.expected_sha256 返回 True（R16 的强制重算）。
 
     不经 EngineCache 的指纹捷径：回查的值和快照对不上时才调。EngineCache 只在首次和指纹变化时重算，原地改写同样
-    字节数、再还原修改时间的改动在指纹不变期间认不出（P4-SPEC 2.6）；这里强制读一遍，才能把「文件确实被改了」
+    字节数、再还原修改时间的改动在指纹不变期间认不出；这里强制读一遍，才能把「文件确实被改了」
     和「这条 SQL 的含义与判据认定的不同」分开。文件读不出来、没有登记哈希时返回 False：核对不了就不能当没变。
     """
     expected = str(view.expected_sha256 or "").strip().lower()
@@ -197,7 +197,7 @@ async def row_status(view: SourceView, rule: SumEqRule, snapshot_rowid: int) -> 
     「含空值的行不参与比较、计入无法核对」一致。
 
     snapshot_rowid 是**快照库**的 rowid（cell_source.rowid，并集时是并集 rowid），不是该期构建库的 part_rowid：
-    SQL 跑在快照库上。各期的行是逐字节拷进并集库的，同一个条件照样成立（P3-SPEC 2.7）。
+    SQL 跑在快照库上。各期的行是逐字节拷进并集库的，同一个条件照样成立。
 
     规则里的列在快照库这张表里不存在（不该出现：关系取自格子所在那一期的配方，目标表结构只会多出退役列），或者
     没有这一行时返回 None，不报错。三类数据文件异常原样抛出。
@@ -225,7 +225,7 @@ async def import_states(session: AsyncSession, import_ids: list[str]) -> dict[st
 
     - raw_state：kept / purged / absent（table_imports.raw_state）；
     - purged、revoked：StateNote{at, signed_by, reason}，没有记录为 None。清除原件、作废接受都只记在导入记录上，
-      不在封存范围内，界面标「当前状态」（P4-SPEC 0.2 补充 2）；
+      不在封存范围内，界面标「当前状态」；
     - recipe_seq：这一期配方记录的 seq（table_recipes.seq，经 table_imports.recipe_id 找），取不到为 None。
 
     找不到的 import_id 不出现在结果里（调用方按 None 处理）。只取需要的几列：导入记录上还有核对摘要等大字段。

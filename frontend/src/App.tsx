@@ -418,7 +418,7 @@ async function loadShellComponent(): Promise<{ default: ComponentType }> {
     const me = useAuth((s) => s.me)
     const { pathname } = useLocation()
     if (!loginOn(me) || atLeast(me, 'builder') || pathname === '/') return null
-    // 个人蓝图（docs/design/normal-user-apps.md N7）：管理员开了个人应用时，使用者能进自己的蓝图页。它不是导航页，不在页面目录里
+    // 个人蓝图：管理员开了个人应用时，使用者能进自己的蓝图页。它不是导航页，不在页面目录里
     if (personalAppsOn(me) && pathname.startsWith('/blueprints/')) return null
     // 企业决策审批深链：普通审批人可从待办卡直达单笔决策的审批与证据视图
     if (pathname.startsWith('/decisions/')) return null

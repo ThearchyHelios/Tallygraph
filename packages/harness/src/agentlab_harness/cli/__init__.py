@@ -1449,7 +1449,7 @@ def cmd_decision_list(
 @click.option("--server", default=None)
 @click.option("--api-key", default=None)
 def cmd_decision_get(decision_id: str, server: str | None, api_key: str | None) -> None:
-    """查询单笔受管决策记录的完整快照、审批状态与阶段七偏差报告。"""
+    """查询单笔受管决策记录的完整快照、审批状态与偏差报告。"""
 
     async def _go() -> None:
         client = await _get_sdk_client(server, api_key)
@@ -1477,7 +1477,7 @@ def cmd_decision_submit_approval(
     server: str | None,
     api_key: str | None,
 ) -> None:
-    """Stage 6：提交受管决策单进入待办收件箱审批流。"""
+    """提交受管决策单进入待办收件箱审批流。"""
 
     async def _go() -> None:
         client = await _get_sdk_client(server, api_key)
@@ -1510,7 +1510,7 @@ def cmd_decision_outcome(
     server: str | None,
     api_key: str | None,
 ) -> None:
-    """Stage 7：回填实际业务观测结果并测算预期偏差（Decision Drift）。"""
+    """回填实际业务观测结果并测算预期偏差（Decision Drift）。"""
 
     async def _go() -> None:
         client = await _get_sdk_client(server, api_key)

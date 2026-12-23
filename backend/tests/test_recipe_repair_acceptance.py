@@ -1,14 +1,14 @@
-"""期 3 集成验收（WP-8，P3-SPEC 11.2、11.4、12.9）：真管线（default_pipeline）经接口走完整流程。
+"""配方修复集成验收：真管线（default_pipeline）经接口走完整流程。
 
 不用假 Pipeline：暂存、规则起草、回答问题、修复按钮、框选、试运行、累积计划、物化、确认项、提交、版本页的启用 /
-移除 / 作废 / 清除，全部是各工作包合并后的真代码；接口一律经 AsyncClient(transport=ASGITransport(app=app))，从暂存
+移除 / 作废 / 清除，全部使用生产实现；接口一律经 AsyncClient(transport=ASGITransport(app=app))，从暂存
 开始，不直接调内部函数拼结果。只有接口不提供的观察点（快照记录、导入记录、构建记录、运行记录、文件）才直接读库、
 看文件；造「数据目录被人改过」这类状态时才直接改库或改文件（11.4 的数据变异）。
 
-公共做法（11.2）：D00 8 月暂存，回答问题（系统发现一律登记、占位符存为空值），按期 2 验收的写法把宽表改名「日客流」，
+公共做法（11.2）：D00 8 月暂存，回答问题（系统发现一律登记、占位符存为空值），按旧版验收的写法把宽表改名「日客流」，
 q_mode 选「按期累积」，提交得到 S1。之后各例按「上传新一期」重放。
 
-夹具全部合成、假名（tests/fixtures/xlsx：分区甲、分区乙、分区丙……，数字随机）；不调用任何模型（期 3 没有新的模型
+夹具全部合成、假名（tests/fixtures/xlsx：分区甲、分区乙、分区丙……，数字随机）；不调用任何模型（没有新的模型
 调用，规则起草不完整时的 AI 可用性查询换成「不可用」的桩）。断言照规格写，不放宽、不标 xfail。
 """
 from __future__ import annotations
@@ -68,7 +68,7 @@ def store(monkeypatch, tmp_path):
 
 @pytest.fixture(autouse=True)
 def real_pipeline_no_model(monkeypatch):
-    """验收必须跑真管线：recipe_imports.pipeline() 接的是各工作包的真函数（含期 3 新增的累积、物化、修复、框选），
+    """验收必须跑真管线：recipe_imports.pipeline() 接的是实际执行函数（含累积、物化、修复、框选），
     不是别的测试留下的假实现。规则起草不完整时 StagingOut 会查 AI 可用性：换成「不可用」的桩，连模型对象都不建。"""
     from app.data import (
         recipe_accumulate, recipe_ai, recipe_engine, recipe_fixes, recipe_imports, recipe_notes, recipe_select,
@@ -101,7 +101,7 @@ async def client():
 # ==========================================================================
 
 
-def unique(prefix: str = "wp8") -> str:
+def unique(prefix: str = "recipe_repair") -> str:
     return f"{prefix}_{uuid.uuid4().hex[:10]}"
 
 
@@ -176,7 +176,7 @@ def all_comments(notes: dict[str, Any] | None) -> str:
 
 
 def rename_wide(rec: dict[str, Any], old: str, new: str) -> dict[str, Any]:
-    """把规则起草的宽表名改成 new：表名、写入它的分段（id 一起改）、关系里引用的表名（期 2 验收 9.7 第 1 步）。"""
+    """把规则起草的宽表名改成 new：表名、写入它的分段（id 一起改）、关系里引用的表名。"""
     rec = json.loads(json.dumps(rec, ensure_ascii=False))
     for sheet in rec["sheets"]:
         for block in sheet["blocks"]:
@@ -532,7 +532,7 @@ async def test_a4_runs_pinned_to_august_keep_reading_august(client):
 
 
 async def test_a4_a_union_snapshot_referenced_by_a_run_survives_gc(client, monkeypatch):
-    """A4 后半（保护规则单独验证，评审一-m8；1.5：KEEP 一律用 0）：在 S2（并集）上建运行记录，再走 restart 得到 S3；
+    """A4 后半（保护规则单独验证；1.5：KEEP 一律用 0）：在 S2（并集）上建运行记录，再走 restart 得到 S3；
     回收之后 S2 的并集文件仍在、记录没有 retired；删掉那条运行记录再回收，S2 被回收、并集文件删掉。"""
     monkeypatch.setattr(table_versions, "SNAPSHOT_KEEP", 0)
     v = await august_september(client, seed=43)
@@ -548,7 +548,7 @@ async def test_a4_a_union_snapshot_referenced_by_a_run_survives_gc(client, monke
     async with SessionLocal() as session:
         await table_versions.gc(session)
     assert union_file.is_file() and (await db_get(SourceSnapshot, v["s2"])).retired_at is None
-    assert (await db_get(SourceSnapshot, v["s1"])).retired_at is not None, "KEEP=0：没人引用的 S1 照期 1 回收"
+    assert (await db_get(SourceSnapshot, v["s1"])).retired_at is not None, "KEEP=0：没人引用的 S1 照旧版回收"
     async with SessionLocal() as session:
         await session.delete(await session.get(Run, run_id))
         await session.commit()
@@ -621,7 +621,7 @@ async def _fix_case(client, code: str, seed: int) -> dict[str, Any]:
     assert probs and {p["fix"] for p in probs} == {case["fix"]}, [(p["code"], p["fix"]) for p in problems(st)]
     if case["cell"] is not None:
         assert case["cell"] in {c for p in probs for c in p["cells"]}, [p["cells"] for p in probs]
-    # 问题旁边的按钮：提议挂在对应的那条问题上（fix_ids，评审三-B2）
+    # 问题旁边的按钮：提议挂在对应的那条问题上（fix_ids）
     fx = fix_of(st, case["fix"])
     assert any(fx["id"] in p["fix_ids"] for p in probs), (fx["id"], [p["fix_ids"] for p in probs])
     for kind, option in case["steps"]:
@@ -711,7 +711,7 @@ async def test_a6b_ignore_columns_and_rows_then_enable(client, code):
 
 
 async def test_a6c_d04_with_a_failing_r1_day_is_fixed_then_accepted(client):
-    """A6c（评审一-M3）：D04 上再改一格分区甲，使 R1 有一天不成立 → 应用 ① 后 recipe_problems 为空（R1 的认领不查）→
+    """A6c：D04 上再改一格分区甲，使 R1 有一天不成立 → 应用 ① 后 recipe_problems 为空（R1 的认领不查）→
     试运行 R1 mismatch、needs_decision → 写理由接受后提交 201；说明用 sum_eq_union_mixed、不含「已逐日核对」。"""
     base = await first_import(client, seed=81)
     raw, fn = DRIFT_CASES["D04"].build(82)
@@ -816,7 +816,7 @@ async def test_a8_rollback_to_an_earlier_version(client, monkeypatch):
     409 snapshot_unavailable（KEEP=0 造出已回收的快照，1.5）。
 
     9 月用 D13 走修复按钮（加「分区丙」），S2 的配方 R2 与 S1 的 R0 不是同一条：启用前现行配方是 R2，启用 S1 之后是 R0，
-    两条配方的状态互换。两期同一个配方时「现行配方跟着快照走」这一条测不出来（WP-8 评审意见 3）。"""
+    两条配方的状态互换。两期同一个配方时「现行配方跟着快照走」这一条测不出来。"""
     from app.data.engine import engines
 
     done = await _fix_case(client, "D13", seed=101)
@@ -927,7 +927,7 @@ async def test_a10_an_incompatible_change_restarts_the_accumulation(client):
     accumulate_restart；提交后当前快照只有 10 月，说明含 single_after_drop；S2 仍可启用（在 SNAPSHOT_KEEP 之内）。"""
     v = await august_september(client, seed=121)
     sid = v["source_id"]
-    # 不兼容与部分重叠同时出现：restart 优先（结果只有本期，不涉及重叠），重叠的各期只作提示（2.4，评审一-m12）
+    # 不兼容与部分重叠同时出现：restart 优先（结果只有本期，不涉及重叠），重叠的各期只作提示（2.4）
     st = await restart_with_unit_change(client, sid, start=date_of(2026, 8, 15), days=31, seed=120)
     assert st["trial"]["status"] == "passed" and st["trial"]["accumulate"]["action"] == "restart", st["trial"]
     assert [p["start"] for p in st["trial"]["accumulate"]["overlaps"]] == ["2026-08-01", "2026-09-01"]
@@ -976,7 +976,7 @@ async def drop_zone_b(client, st: dict[str, Any]) -> dict[str, Any]:
 async def test_a11_a_retired_column_is_kept_and_not_retired_again(client):
     """A11：去掉 measures 的分区乙（R1 不再登记）后累积 9 月 → 确认项有 retire:日客流.分区乙；并集里 8 月有值、9 月为空值；
     列说明含「自某一期起不再导入」，分区乙的单位仍是人次；日客流的说明用 sum_eq_union_partial，不含「已逐日核对」。
-    再累积 10 月（评审二-M3）：确认项里没有 retire:*，也没有 breaking:日客流；计划的 retired_existing 有分区乙。"""
+    再累积 10 月：确认项里没有 retire:*，也没有 breaking:日客流；计划的 retired_existing 有分区乙。"""
     base = await first_import(client, seed=131)
     sid, name = base["source_id"], base["name"]
     raw, fn = flow_workbook(SEP, 30, seed=132)
@@ -1099,7 +1099,7 @@ async def test_a13_query_snapshot_commits_to_the_snapshot_and_import_manifests(c
 
 
 async def test_a14_same_september_file_under_another_name_reuses_the_union(client):
-    """A14：9 月同一份文件换个名字再传（替换该期）→ 新导入记录（文件名不同，不是期 2 的「原样重传」），union_id 与 S2
+    """A14：9 月同一份文件换个名字再传（替换该期）→ 新导入记录（文件名不同，不是旧版「原样重传」），union_id 与 S2
     相同（并集 id 只取决于各期构建和目标表结构，不含导入记录 id），并集文件复用（新快照的库就是 S2 那个文件），
     db_sha256 相同。对照：同名原样再传不新建记录（unchanged）。"""
     v = await august_september(client, seed=161)
@@ -1291,7 +1291,7 @@ def rename_column(rec: dict[str, Any], old: str, new: str) -> dict[str, Any]:
 
 
 async def test_a18_1_a_new_column_colliding_with_a_retired_one_restarts(client):
-    """A18①：当前版本有退役列「PM2_5」时，新增「pm2_5」→ restart（SQLite 列名不分大小写，并集建表会报重名，评审一-m6）。"""
+    """A18①：当前版本有退役列「PM2_5」时，新增「pm2_5」→ restart（SQLite 列名不分大小写，并集建表会报重名）。"""
     base = await first_import(client, seed=191, edit=lambda rec: rename_column(rec, "分区乙", "PM2_5"))
     sid = base["source_id"]
     raw, fn = flow_workbook(SEP, 30, seed=192)
@@ -1319,7 +1319,7 @@ async def test_a18_1_a_new_column_colliding_with_a_retired_one_restarts(client):
 
 async def test_a18_2_unit_wording_outside_the_region_changing_needs_confirmation(client):
     """A18②：累积模式下 9 月区域外的「单位：人次」改成「单位：万人次」→ 确认项有 accumulate_unit_risk（单位写在配方之外，
-    classify_changes 看不到，评审一-M10）。"""
+    classify_changes 看不到）。"""
     raw8, _ = flow_workbook(AUG, 31, seed=194)
     base = await first_import(client, seed=194, raw=edit_cells(raw8, {"B32": "注：单位：人次"}))
     raw9, fn9 = flow_workbook(SEP, 30, seed=195)
@@ -1346,7 +1346,7 @@ async def test_purging_raw_files_from_the_version_page(client, store):
     """7.6：清除原件要理由（422 reason_required）；当前版本里的一期可以清，不在当前版本里的导入（被替换掉的那一期）也能清
     （purge-raw 不看导入状态，1.5）；清除后原件文件删掉、导入记录 raw_state=purged、署名照记；同一份内容在别的导入里的
     引用一并清除（also_purged），引用它的未完成导入一并放弃；那几期构建的隔离文件一并删掉；清除不影响累积：下一期照常
-    追加（期 3 不重放历史，2.5）。"""
+    追加（不重放历史，2.5）。"""
     v = await august_september(client, seed=301)
     sid = v["source_id"]
     aug = await db_get(TableImport, v["aug"])
@@ -1387,12 +1387,12 @@ async def test_purging_raw_files_from_the_version_page(client, store):
 
 
 # ==========================================================================
-# 遗留项 L1：被改过的构建文件（能重建就重建，否则明确报错）
+# 被改过的构建文件（能重建就重建，否则明确报错）
 # ==========================================================================
 
 
 def simple_sheet(seed: int) -> bytes:
-    """一份最简单的表格（期 1 的简单上传用）：表头加两行，数字随机。"""
+    """一份最简单的表格（旧版简单上传用）：表头加两行，数字随机。"""
     import io
     import random
 
@@ -1417,7 +1417,7 @@ def quarantined(store: Path, source_id: str) -> list[Path]:
     return sorted((store / "uploads" / "quarantine" / source_id).rglob("*.db"))
 
 
-async def test_l1_upload_restores_a_tampered_build_and_cleans_the_quarantine(client, store):
+async def test_upload_restores_a_tampered_build_and_cleans_the_quarantine(client, store):
     """L1（/upload）：同一文件重传、构建文件被改成 0 字节 → 201，build_restored=true，quarantine/<源 id>/ 里有原文件，
     快照的文件哈希恢复；构建记录的哈希也被改掉时 → 409 build_conflict，指针不动；隔离文件超过 7 天被回收删除；删除
     数据源后隔离目录被删。"""
@@ -1464,7 +1464,7 @@ async def test_l1_upload_restores_a_tampered_build_and_cleans_the_quarantine(cli
     assert not (store / "uploads" / "quarantine" / sid).exists()
 
 
-async def test_l1_recipe_commit_restores_conflicts_and_quarantines_an_orphan(client, store):
+async def test_recipe_commit_restores_conflicts_and_quarantines_an_orphan(client, store):
     """L1（配方提交）：8 月（每期替换）→ 9 月 → 8 月原文件再传（构建与第一次相同），第一次的构建文件被改成 0 字节 →
     201、build_restored=true；构建记录的哈希也被改掉 → 409 build_conflict、指针不动；目标位置有一个没人登记、内容不同的
     文件（孤儿）→ 隔离后 link，发布成功。"""
@@ -1510,11 +1510,11 @@ async def test_l1_recipe_commit_restores_conflicts_and_quarantines_an_orphan(cli
 
 
 # ==========================================================================
-# 遗留项 L2：改配方后回答延续
+# 改配方后回答延续
 # ==========================================================================
 
 
-async def test_l2_answers_survive_a_put_that_embodies_them(client):
+async def test_answers_survive_a_put_that_embodies_them(client):
     """L2：先回答 q_placeholder:·，再 PUT 一份体现了这个回答的配方 → answers 里仍有它，answers_dropped 为空；PUT 一份
     与回答矛盾的配方（去掉占位符）→ answers_dropped 有它（带问题文字）。"""
     raw, fn = flow_workbook(AUG, 31, seed=221)
@@ -1535,11 +1535,11 @@ async def test_l2_answers_survive_a_put_that_embodies_them(client):
 
 
 # ==========================================================================
-# 遗留项 L3：沿用已确认的常量（3.3），经接口
+# 沿用已确认的常量（3.3），经接口
 # ==========================================================================
 
 
-async def test_l3_keeping_a_confirmed_constant_follows_the_three_rules(client):
+async def test_keeping_a_confirmed_constant_follows_the_three_rules(client):
     """L3（3.3）：D09 改了日间的分段标题。(b) 沿用：base 里同一分段的 pick「日间」仍是新标题的子串 → 静态校验通过；
     反例：换成不在候选词里、base 里也没有的「时段」→ const_not_candidate；含数字的 pick → period_literal；(a) 候选词
     「日间分」→ 通过（但 breaking）；首次导入没有 base 时沿用不成立 → const_not_candidate；(c) 提交后下一期按重放校验
@@ -1583,7 +1583,7 @@ async def test_l3_keeping_a_confirmed_constant_follows_the_three_rules(client):
 
 
 # ==========================================================================
-# 遗留项 L4：排除的行（rows_excluded）；列表只剩表头必须确认（empty_block）
+# 排除的行（rows_excluded）；列表只剩表头必须确认（empty_block）
 # ==========================================================================
 
 
@@ -1609,7 +1609,7 @@ async def _commit_and_manifest(client, st: dict[str, Any]) -> dict[str, Any]:
     return artifact_store.load(imp.manifest_artifact)
 
 
-async def test_l4_rows_excluded_reach_the_receipt_and_the_import_manifest(client):
+async def test_rows_excluded_reach_the_receipt_and_the_import_manifest(client):
     """L4：c06 exclude → hidden_excluded；c08 gap skip → blank_skipped；D21 忽略 → ignored_rows（A6b 已提交过一次，这里
     再看清单）；列表停止后的文字行 → after_stop。trial.receipt.rows_excluded 经接口给出，导入清单的 receipt 里也有。"""
     # c06：隐藏行不导入
@@ -1644,8 +1644,8 @@ async def test_l4_rows_excluded_reach_the_receipt_and_the_import_manifest(client
     assert "ignored_rows" in excluded_reasons((await _commit_and_manifest(client, done["st"]))["receipt"])
 
 
-async def test_l4_a_list_that_drops_to_only_its_header_must_be_confirmed(client):
-    """遗留项 4 原意（期 2 AU-1 修复③）：上一期有数据行、本期只剩表头的列表重传，必须出 empty_block:<块> 必勾项，
+async def test_a_list_that_drops_to_only_its_header_must_be_confirmed(client):
+    """上一期有数据行、本期只剩表头的列表重传，必须出 empty_block:<块> 必勾项，
     不勾不能启用；勾上之后这张表是 0 行。"""
     raw, fn = list_book([("分区甲", "产品甲", 10), ("分区乙", "产品乙", 20), ("分区丙", "产品丙", 30)])
     st = await trial(client, (await stage(client, raw, fn))["id"])
@@ -1671,7 +1671,7 @@ async def test_l4_a_list_that_drops_to_only_its_header_must_be_confirmed(client)
 
 
 # ==========================================================================
-# 遗留项 L5：另一个进程持有存储守卫
+# 另一个进程持有存储守卫
 # ==========================================================================
 
 _HOLD = """
@@ -1684,7 +1684,7 @@ sys.stdin.read()
 
 
 @pytest.mark.sqlite_only  # 文件锁守卫只在 SQLite（单进程）时有：PostgreSQL 可以多进程，版本存储靠跨进程的锁（app/cluster/mutex）
-async def test_l5_another_process_holding_the_store_guard(client, store):
+async def test_another_process_holding_the_store_guard(client, store):
     """L5：子进程先占住 .store.lock → 本进程 acquire_store_guard() 返回 False；本进程调 startup：事先放好的临时文件和孤儿
     构建库一个都没删；/upload、stage、trial、commit、activate 返回 503 store_unavailable，GET 接口照常；过期处理不抛；
     子进程退出后重新调用返回 True，startup 照常清理。"""
@@ -1871,11 +1871,11 @@ async def test_mutation_snapshot_hash_column_rewritten_to_match_a_swapped_file(c
 
 
 # ==========================================================================
-# WP-8 修补 3：跳过空行的列表，表下隔着空行的说明不是数据（经真管线）
+# 跳过空行的列表，表下隔着空行的说明不是数据（经真管线）
 # ==========================================================================
 
 
-async def test_fix3_note_under_a_list_with_a_middle_gap_stays_outside(client):
+async def test_note_under_a_list_with_a_middle_gap_stays_outside(client):
     """列表中间有一个空行（起草成 blank_rows=skip），表下再隔一个空行有「注：……」：试运行 4 行，「注：……」进区域外文字，
     跳过的空行只有中间那一行；提交后表里没有首列是「注：……」的记录。框选整块（含中间空行）重放与框一致。曾静默多读进
     一行首列是说明、其余为空值的记录（p3w1a/fix-2.md「需要你决定的事项」第 5 条）。"""
@@ -1893,7 +1893,7 @@ async def test_fix3_note_under_a_list_with_a_middle_gap_stays_outside(client):
     assert t["status"] == "passed", t["problems"]
     assert rows_of(st)[block["table"]] == 4
     assert ("明细!A8", "注：以上为初步统计，以终稿为准。") in [(o["cell"], o["text"]) for o in t["receipt"]["outside_text"]]
-    # 列表停在哪一行、因为什么也看得出来（评审意见 4）：说明那一行记进排除的行（after_stop，1 格，锚点是说明文字）；
+    # 列表停在哪一行、因为什么也看得出来：说明那一行记进排除的行（after_stop，1 格，锚点是说明文字）；
     # 像说明，不出 rows_after_stop
     note = "注：以上为初步统计，以终稿为准。"
     assert [(x["reason"], x["rows"], x["cells"], x["anchor"]) for x in t["receipt"]["rows_excluded"]] == [
@@ -1911,7 +1911,7 @@ async def test_fix3_note_under_a_list_with_a_middle_gap_stays_outside(client):
 
 
 def _lone_tail_book(seed: int) -> tuple[bytes, str]:
-    """起草成 blank_rows=skip 的列表：中间一个空行，表尾隔一个空行是一条只填了首列的「分区丁」（评审意见 4 的探针）。
+    """起草成 blank_rows=skip 的列表：中间一个空行，表尾隔一个空行是一条只填了首列的「分区丁」。
     金额随 seed 变，地区和产品不变。"""
     import random
 
@@ -1921,8 +1921,8 @@ def _lone_tail_book(seed: int) -> tuple[bytes, str]:
                       ("分区丁", None, None)])
 
 
-async def test_fix3_a_lone_first_column_row_that_is_not_a_note_must_be_ticked_every_time(client):
-    """评审意见 4：表尾只填了首列的「分区丁」照旧当表的下边界（与起草器一致，不导入），但它不像说明：出 confirm 类的
+async def test_a_lone_first_column_row_that_is_not_a_note_must_be_ticked_every_time(client):
+    """表尾只填了首列的「分区丁」照旧当表的下边界（与起草器一致，不导入），但它不像说明：出 confirm 类的
     rows_after_stop（「第 7 行只有首列文字，已当作表下说明，没有导入」），必勾项 rows_after_stop:<块>，不勾不能提交；
     排除的行记 after_stop（锚点「分区丁」）。下一期重放同样的表尾，照样要勾。曾只出现在区域外文字里：确认项只有
     blank_skip 和 mode，排除的行里也没有它。"""
@@ -1964,8 +1964,8 @@ async def test_fix3_a_lone_first_column_row_that_is_not_a_note_must_be_ticked_ev
     assert await count(client, name, block["table"]) == 3
 
 
-async def test_fix3_a_build_from_the_old_engine_is_not_reused_for_the_same_file(client, monkeypatch):
-    """评审意见 1：修补 3 改了「列表 + 跳过空行」的执行结果，RECIPE_ENGINE_VER 没升（升了交叉表配方的构建全部换 id），
+async def test_a_build_from_the_old_engine_is_not_reused_for_the_same_file(client, monkeypatch):
+    """表下说明行的识别改变了「列表 + 跳过空行」的执行结果，RECIPE_ENGINE_VER 没升（升了交叉表配方的构建全部换 id），
     改为这类配方的构建 id 带执行器语义标记（table_versions.recipe_engine_semantics）。先用修补前的执行器（_note_after_blank
     恒 False、构建 id 不带标记）发布一次：5 行，其中一条首列是「注：……」。恢复后把同一文件换个名字重传：试运行 4 行，
     提交不复用旧构建（换了 id），发布出去的库就是这次试运行的库，表里 4 行。曾复用旧构建：核对的 4 行、发布的 5 行。"""

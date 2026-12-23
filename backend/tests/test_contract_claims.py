@@ -5,7 +5,7 @@
   照旧不管。升级前发起的运行不管图里写没写，一律按 off
 - 可疑实体（unknown_entity）：只在受管级别的正式运行里按「有缺口」降档，不拦截；探索运行、已发布级别
   只在 _issuance.entities 里标注。表结构快照不全时核对不了的名字（unverified_entity）在哪都只标注
-- 契约自己写 claims: require_citation 的同样生效；写 judge 的仍是后续版本，照实记缺口
+- 契约自己写 claims: require_citation 的同样生效；要求 judge 却没有裁判结果时，出具声明要记下缺口
 - 契约只能收紧、不能放松：报告节点要求了，契约写 ignore / off 照旧降档，写 withhold 收紧成不予出具；
   受管级别的正式运行里 ignore 一律当 degrade（没有哪道门禁查契约里的 claims）
 """

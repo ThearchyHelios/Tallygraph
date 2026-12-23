@@ -1,4 +1,4 @@
-"""问数据一轮里的几个「决定」（细案 01 做法 1，总方案 2.1）。
+"""问数据一轮里的几个「决定」。
 
 一轮问数据是：建图（助手的生成过程，api/copilot.answer_ops）→ 要不要运行 → 运行（输入怎么填）→ 复核 → 要不要带着原图
 重来一次、重来时说什么。以前这几个决定都写在问数据页里（frontend/src/store/chat.ts 的 plan / launch / settle / retry），
@@ -12,9 +12,9 @@
 
 接口把决定交给问数据页：/copilot/generate-stream 的 final 带 next（run | ready | done | fail），error 带 next（retry | fail），
 /copilot/review 的结果带 retry_instruction（要重来时是那句话，不重来是 null）。问数据页照后端给的走；老后端没有这两个字段时退回它自己那份同样的
-规则（tests/test_chat_turn_policy.py 逐条对照两边的常量和措辞）。评测（第 3 波）用同一组函数把一轮串起来。
+规则（tests/test_chat_turn_policy.py 逐条对照两边的常量和措辞）。评测用同一组函数把一轮串起来。
 
-整轮编排后来也搬到了服务端（docs/design/orchestration-round §1）：流程在 chat/drive.py（问数据和评测共用），问数据的后台任务在
+整轮编排后来也搬到了服务端：流程在 chat/drive.py（问数据和评测共用），问数据的后台任务在
 chat/job.py；页面只发起、只看，不再自己判这些。老服务端那条退路（页面自己那份规则）随之去掉。
 """
 from __future__ import annotations
@@ -63,7 +63,7 @@ EMPTY_FALLBACK = "这次请直接按输出格式给出操作（每行一个 JSON
 RETRY_USER_WITH_BASE = ("这个工作流上一次没有给出可用的结果：{reason}。\n\n"
                         "请针对这个原因改它（比如调大最大步数、改正工具参数、换个查询方式），"
                         "改完继续回答原来的问题：{question}")
-#: 简单查数命中硬异常信号时，界面提供的一键本体排查提示按钮文案与升级重跑指令（P1）
+#: 简单查数命中硬异常信号时，界面提供的一键本体排查提示按钮文案与升级重跑指令
 ESCALATION_BUTTON_LABEL = "指标触发异常，沿本体排查关联数据源"
 ESCALATION_WITH_BASE = (
     "上一次回答「{question}」时触发了指标或数据异常：{reason}。\n\n"
@@ -205,7 +205,7 @@ def user_retry_instruction(question: str, reason: str, has_base: bool) -> str:
 
 
 def escalation_instruction(question: str, reason: str, has_base: bool) -> str:
-    """指标触发硬异常信号后，沿业务本体排查关联数据源的诊断升级指令（P1）。"""
+    """指标触发硬异常信号后，沿业务本体排查关联数据源的诊断升级指令。"""
     template = ESCALATION_WITH_BASE if has_base else ESCALATION_FROM_SCRATCH
     return template.format(question=question, reason=reason)
 

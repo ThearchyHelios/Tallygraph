@@ -1,9 +1,9 @@
-"""题集的形状与校验（细案 01 做法 7、17；评测-D9）。
+"""题集的形状与校验。
 
 题集：name（必填）、description、timezone（题目里的 {{ schedule.* }} 按它算）、default_variant（发起评测时缺省用的变体，
 形状按 app/eval/variants.normalize_variant 核对）、budget（只存改过的项）、archived。改题集带上读到的 version（乐观锁，接口回 409）。
 
-**预算**（评测-D9，用户拍板）：缺省见 db/models_eval.DEFAULT_BUDGET——同时 2 题、每题 900 秒、单次评测 2 美元、评测每日
+**预算**：缺省见 db/models_eval.DEFAULT_BUDGET——同时 2 题、每题 900 秒、单次评测 2 美元、评测每日
 5 美元。全站的缺省在设置 eval 一组（管理员改），题集上改过的项盖过它；daily_max_usd 是评测那本账（engine/spend.eval_spend）
 的当日上限：评测单独记账，不挤占裁判、核查的额度，题集只能往下收。执行（预留、找补、触顶不再开新题）见 app/eval/runner.py。
 """

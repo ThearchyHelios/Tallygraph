@@ -1,4 +1,4 @@
-"""配方静态校验（recipe.py，P2-SPEC 2.2、2.3）：每条规则一正一反，反例断言 code 和 path。
+"""配方静态校验（recipe.py）：每条规则一正一反，反例断言 code 和 path。
 
 只用契约里的参考配方（flow_recipe.json）和在测试里手写的小配方，不读任何 Excel。
 """
@@ -298,11 +298,11 @@ def test_year_in_list_header_is_not_an_error():
 
 
 def test_accumulate_mode_follows_eligibility():
-    """期 3 改写（P3-SPEC 2.2）：按期累积不再一律报 mode_unsupported，改按资格判（契约 accumulate_blockers）。"""
+    """按期累积：按期累积不再一律报 mode_unsupported，改按资格判（契约 accumulate_blockers）。"""
     r = flow()
     r["mode"] = "accumulate"
     assert run(r) == []                      # 参考配方符合资格：交叉表、有统计期、covers_context、grain 含日期
-    # 去掉统计期：accumulate_needs_period（同时断言 covers_context、补年份都要求统计期，照期 2 报）
+    # 去掉统计期：accumulate_needs_period（同时断言 covers_context、补年份都要求统计期，照旧版报）
     r2 = flow()
     r2["mode"] = "accumulate"
     r2["sheets"][0]["context"] = []

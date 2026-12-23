@@ -692,7 +692,7 @@ await section('设置 · 起草模型', async () => {
 })
 
 await section('设置 · 应用：使用者可以建个人应用（只有管理员能改）', async () => {
-  // 管理员开关 apps.user_personal_apps（docs/design/normal-user-apps.md N7）：在「应用」一组，和按需视图每日上限一起整组写；
+  // 管理员开关 apps.user_personal_apps：在「应用」一组，和按需视图每日上限一起整组写；
   // 只有管理员能改，搭建者看得到、改不了。使用者那边的入口随认人接口的 user_personal_apps 变（check-auth 查）
   let stored = await get('/settings')
   stored = { ...stored, apps: { ...(stored.apps ?? {}), on_demand_daily_limit: 200, user_personal_apps: false } }
@@ -1139,7 +1139,7 @@ await section('设置 · 分析（判定用的阈值、次数上限：叫法同�
   // 读的是真后端补齐缺省之后的一组（有就用它），写走假的一份
   let stored = await get('/settings')
   if (!stored.analysis) {
-    check('服务端的设置里有 analysis 一组（分析能力一轮）', false, Object.keys(stored).join(','))
+    check('服务端的设置里有 analysis 一组', false, Object.keys(stored).join(','))
     return
   }
   const saved = { ...stored.analysis }
@@ -2225,8 +2225,8 @@ await section('数据 · 表格：卡片按来源区分、显示当前版本', a
 })
 
 // ---------------------------------------------------------------------------
-// 按配方导入（期 2）：接口全部伪造。夹具是契约里的参考配方（「结构仿照客流表」，假名）和照它造的
-// 假暂存区：网格按 P2-SPEC 9.1 的坐标摆（B2:AG30，非空格 771），另加一行没有去处的 B32:C32
+// 按配方导入：接口全部伪造。夹具是契约里的参考配方（「结构仿照客流表」，假名）和照它造的
+// 假暂存区：网格按样例坐标摆（B2:AG30，非空格 771），另加一行没有去处的 B32:C32
 // ---------------------------------------------------------------------------
 const FLOW_RECIPE = JSON.parse(readFileSync(new URL('../backend/tests/fixtures/recipes/flow_recipe.json', import.meta.url), 'utf8'))
 const RECIPE_UNITS = ['人次', '人', '元', '万元', '千元', '亿元', '千克', '吨', '个', '件', '户', '%']
@@ -2272,7 +2272,7 @@ function flowGrid() {
       formulas[`${col(2 + d)}${28 + i}`] = `=SUM(${col(2 + d)}${r1}:${col(2 + d)}${r2})`
     }
   })
-  // 表下补录的一行：没有分段认领它（P2-SPEC 9.2 的 D21）
+  // 表下补录的一行：没有分段认领它（D21）
   cells.push([32, 2, '补录（人次）', 'text'], [32, 3, '1,234', 'text'])
   const rows = []; for (let r = 2; r <= 32; r++) rows.push(r)
   const cols = []; for (let c = 2; c <= 33; c++) cols.push(c)
@@ -2601,7 +2601,7 @@ await section('数据 · 表格：按配方导入', async () => {
   await until(async () => puts().length === 5, 4000)
   check('切换「数据中间的空行」：发 PUT，blank_rows 变成跳过', puts()[4]?.body?.recipe?.sheets?.[1]?.blocks?.[0]?.rows?.blank_rows === 'skip')
   await page.waitForTimeout(300)
-  // 期 5：没配小计时可以声明「没有小计行」（以合计字样开头的行照常是数据，不再每期报「像小计的行」要人确认）
+  // 没配小计时可以声明「没有小计行」（以合计字样开头的行照常是数据，不再每期报「像小计的行」要人确认）
   replies.recipe.push(echo())
   await panel.locator('[data-field="/sheets/1/blocks/0/rows/no_subtotals"]').check()
   await until(async () => puts().length === 6, 4000)
@@ -3063,12 +3063,12 @@ await section('数据 · 表格：上传新一期', async () => {
 })
 
 // ---------------------------------------------------------------------------
-// 期 3（P3-SPEC 10.3）：修复按钮、框选转锚点、按期累积、配方对照与重新起草、改配方后回答保留。接口全部伪造，
+// 修复按钮、框选转锚点、按期累积、配方对照与重新起草、改配方后回答保留。接口全部伪造，
 // 夹具沿用上面的参考配方和假暂存区（假名、手写假数）。新增的界面文字一律不含「快照」「并集」「构建」「锚点」
 // 「放行」「钉」，也不露机读码
 // ---------------------------------------------------------------------------
-const P3_FORBIDDEN = /快照|并集|构建|锚点|放行|钉/
-const P3_CODES = /remove_label|ignore_cells|declare_placeholder|edit_members|rename_sheet|label_missing|row_unclaimed|selection_bottom_not_anchorable|period_overlap|q_mode|accumulate_restart|period_replace|replace_period|fact_claim_mismatch|union_tampered|build_conflict|store_unavailable/
+const IMPORT_INTERNAL_TERMS = /快照|并集|构建|锚点|放行|钉/
+const IMPORT_DIAGNOSTIC_CODES = /remove_label|ignore_cells|declare_placeholder|edit_members|rename_sheet|label_missing|row_unclaimed|selection_bottom_not_anchorable|period_overlap|q_mode|accumulate_restart|period_replace|replace_period|fact_claim_mismatch|union_tampered|build_conflict|store_unavailable/
 /** 向导里可见的文字（不含隐藏元素） */
 const wizardText = (page) => page.locator('[data-import-wizard]').innerText().catch(() => '')
 const sha = (c) => c.repeat(64)
@@ -3222,7 +3222,7 @@ await section('数据 · 表格：修复按钮', async () => {
   check('……[data-fix-compare] 显示预览返回的对照', (await panel.locator('[data-fix-compare]').innerText().catch(() => '')).includes('去掉标签：「7-8」'))
   const panelText = await panel.innerText()
   check('……面板文本里没有补丁路径（不含「/sheets/」「/blocks/」）', !panelText.includes('/sheets/') && !panelText.includes('/blocks/'))
-  check('……面板文本不含「快照」「并集」「构建」「锚点」「放行」「钉」，不露机读码', !P3_FORBIDDEN.test(panelText) && !P3_CODES.test(panelText), panelText.slice(0, 120))
+  check('……面板文本不含「快照」「并集」「构建」「锚点」「放行」「钉」，不露机读码', !IMPORT_INTERNAL_TERMS.test(panelText) && !IMPORT_DIAGNOSTIC_CODES.test(panelText), panelText.slice(0, 120))
   await page.locator('[data-preview-toggle] button', { hasText: '修改后' }).click()
   await page.waitForTimeout(150)
   check('……网格切到「修改后」时按预览的干跑着色（[data-preview-mark]）', await page.locator('[data-sheet-grid] [data-preview-mark]').count() > 0)
@@ -3387,7 +3387,7 @@ await section('数据 · 表格：修复按钮', async () => {
   check('……点了回到起草、打开修复面板', await page.locator('[data-fix-panel="fx-4e5f6a7b8c9d"]').count() === 1
         && await page.locator('[data-import-wizard][data-view="draft"]').count() === 1)
   const allText = await wizardText(page)
-  check('整个向导的新增文字不含「快照」「并集」「构建」「锚点」「放行」「钉」', !P3_FORBIDDEN.test(allText), allText.match(P3_FORBIDDEN)?.[0] ?? '')
+  check('整个向导的新增文字不含「快照」「并集」「构建」「锚点」「放行」「钉」', !IMPORT_INTERNAL_TERMS.test(allText), allText.match(IMPORT_INTERNAL_TERMS)?.[0] ?? '')
   check('没有原生对话框', natives.length === 0, natives.join(' | '))
   check('没有运行时报错', errors.length === 0, errors[0] ?? '')
   await close()
@@ -3526,7 +3526,7 @@ await section('数据 · 表格：框选转锚点', async () => {
         && await grid.locator('[data-replay-mark]').count() === 3, `${dashed} / ${solid}`)
   const spText = await page.locator('[data-selection-panel]').innerText()
   check('……面板整段文本不含「正则」「regex」「pattern」，并含「按文字定位」', !/正则|regex|pattern/i.test(spText) && spText.includes('按文字定位'))
-  check('……面板文本不含「快照」「并集」「构建」「锚点」「放行」「钉」', !P3_FORBIDDEN.test(spText), spText.match(P3_FORBIDDEN)?.[0] ?? '')
+  check('……面板文本不含「快照」「并集」「构建」「锚点」「放行」「钉」', !IMPORT_INTERNAL_TERMS.test(spText), spText.match(IMPORT_INTERNAL_TERMS)?.[0] ?? '')
 
   // ---- 换算不了：「应用」禁用，原因可见
   replies.preview.push((route, { body }) => json(listPreview(body, { ok: false, anchors: [], replay: null, dry_run: null, summary: [],
@@ -3643,7 +3643,7 @@ await section('数据 · 表格：框选转锚点', async () => {
   await narrow.close()
 })
 
-/** 按期累积的计划（契约 AccumulatePlan）：默认是参考配方 8 月加 9 月（P3-SPEC 2.12 的数字） */
+/** 按期累积的计划（契约 AccumulatePlan）：默认是参考配方 8 月加 9 月 */
 const AUG = { import_id: 'imp-8', seq: 1, start: '2026-08-01', end: '2026-08-31', file_name: '月报导出_2026-08-01_2026-08-31.xlsx', new: false,
   rows: { 日客流: 31, 时段客流: 527, 时段客流_表内合计: 93 }, blockers: [] }
 const SEP = { import_id: null, seq: null, start: '2026-09-01', end: '2026-09-30', file_name: '月报导出_2026-09-01_2026-09-30.xlsx', new: true,
@@ -3741,7 +3741,7 @@ await section('数据 · 表格：按期累积', async () => {
         && await cellOf('日客流', 'this') === '30' && await cellOf('时段客流', 'this') === '510' && await cellOf('时段客流_表内合计', 'this') === '90')
   check('……整体核对 U1–U3 列出', await accPlan.locator('[data-plan-checks] [data-check]').count() === 3)
   const planText = await accPlan.innerText()
-  check('……计划里不写「并集」「快照」，行数不叫「并集行数」', !P3_FORBIDDEN.test(planText) && planText.includes('新增一期'), planText.slice(0, 80))
+  check('……计划里不写「并集」「快照」，行数不叫「并集行数」', !IMPORT_INTERNAL_TERMS.test(planText) && planText.includes('新增一期'), planText.slice(0, 80))
 
   // ---- 重新开始累积：移出的期标「将不在当前版本中」，确认项写「此前」
   await back()
@@ -3888,7 +3888,7 @@ await section('数据 · 表格：配方对照与重新起草', async () => {
     ], grain: { old: ['日期'], new: ['日期'], changed: false }, kind: { old: 'data', new: 'data' },
     breaking: ['列「分区甲」类型 INTEGER → REAL', '值列的占位符「—」含义 无数据 → 不适用'] }],
     // 重新起草换了分段：新增的分段在 labels.added 里给全部标签，去掉的分段在 labels.removed 里给全部标签（compare_recipes
-    // 对空的一边自然给出全部，WP-3 评审修复）。界面要把标题和标签写进同一条，不能只剩一个分段 id
+    // 对空的一边自然给出全部）。界面要把标题和标签写进同一条，不能只剩一个分段 id
     segments: [
       { id: '夜间', status: 'added', title: { old: null, new: '夜间时段客流（人次）' },
         labels: { added: ['22-23', '23-24'], removed: [] }, ignore: { added: [], removed: [] } },
@@ -3991,7 +3991,7 @@ await section('数据 · 表格：配方对照与重新起草', async () => {
   await page.locator('[data-confirm-list]').waitFor({ timeout: 4000 }).catch(() => {})
   check('伪造采用后的试运行：确认清单里有 redraft_adopted', await page.locator('[data-confirm-list] [data-confirm-item="redraft_adopted"]').count() === 1)
   const text = await wizardText(page)
-  check('……新增的文字不含「快照」「并集」「构建」「锚点」「放行」「钉」，不露机读码', !P3_FORBIDDEN.test(text) && !/redraft_adopted|rules_redraft/.test(text))
+  check('……新增的文字不含「快照」「并集」「构建」「锚点」「放行」「钉」，不露机读码', !IMPORT_INTERNAL_TERMS.test(text) && !/redraft_adopted|rules_redraft/.test(text))
   check('没有原生对话框', natives.length === 0, natives.join(' | '))
   check('没有运行时报错', errors.length === 0, errors[0] ?? '')
   await close()
@@ -4640,7 +4640,7 @@ await section('工具 · 信任三档', async () => {
     (await detail.getByRole('radio').allInnerTexts()).join('|') === '需审批|始终允许 · 门控把关|始终允许',
     (await detail.getByRole('radio').allInnerTexts().catch(() => [])).join('|'))
   check('……现在选中的是后端给的「需审批」', await checkedIn(detail) === '需审批', await checkedIn(detail))
-  // 和能力治理同一种说法（P5）：三档只用于探索运行；正式运行一律问人，能力登记里「正式运行免审批」的只读能力除外
+  // 和能力治理同一种说法：三档只用于探索运行；正式运行一律问人，能力登记里「正式运行免审批」的只读能力除外
   const trustText = await page.locator('[data-trust-block]').innerText()
   check('……旁边说清三档的差别，写明正式运行不看这个设置、和能力治理的免审批一致',
     trustText.includes('这里的设置只用于探索运行') && trustText.includes('「正式运行免审批」的只读能力除外')

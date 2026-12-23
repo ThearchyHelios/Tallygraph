@@ -1,4 +1,4 @@
-"""确定性分析算子（docs/design/analysis-round/）：变化拆解、波动基线、趋势、差异检验、可比性检查。
+"""确定性分析算子：变化拆解、波动基线、趋势、差异检验、可比性检查。
 
 入口只有两个函数，agent 分析工具（tools/builtin）和分析卡（engine/nodes/analysis.py）都只经它们调用：
 

@@ -1,22 +1,22 @@
-"""账本（BE-3，只读）：工作流版本被哪些应用钉住、生效计数；生效记录查询。设计文档 §2.9 L4。
+"""账本（只读）：工作流版本被哪些应用钉住、生效计数；生效记录查询。
 
 不另建存储：ActionRecord 本身带着工作流、版本、graph_hash、能力版本、payload_hash、回执；「口径 → 应用」就是固定这一版的
 应用版本。用在发布弹窗、退役确认、版本列表三处。
 
-口径账本（docs/design/next-round/02-口径账本.md）在这里加的接口：
+口径账本在这里加的接口：
 - GET /api/runs/{run_id}/ledger（runs_router，和证据同一道门）：一次运行里每个数的口径标签、整题判断、每条查询的比对、能做的
   动作、出具过的正式运行、对过的账（app/ledger/view.py）；
 - GET /api/ledger/stats（router，搭建者）：账本自身给出的统计 E1–E4，从比对工件、运行、审计现算（app/ledger/stats.py）；
-- POST /api/ledger/answers/{run_id}/issue（answers_router，登录即可，第 3 波）：按口径正式出具（app/ledger/issue.py，拍板
-  L1、L5：参数只从比对工件取，使用者只能按他有权使用的应用固定着的版本出具）；
+- POST /api/ledger/answers/{run_id}/issue（answers_router，登录即可）：按口径正式出具（app/ledger/issue.py，
+  参数只从比对工件取，使用者只能按他有权使用的应用固定着的版本出具）；
 - POST /api/ledger/answers/{run_id}/reconcile（同上）：口径对账，点开才跑一次确定性派生的只读图（app/ledger/reconcile.py）。
   它派生出来的图实际执行的就是点名的这一版口径：**普通使用者先要有这一版的资产授权**（K14，`ensure_caliber_use`：缺了在
   派生、发起之前就 403 querycore_not_authorized，一条运行都不起，也不换路、不退底表）；builder / admin / 关登录照旧放行；
-- POST /api/ledger/answers/{run_id}/reconcile/{reconcile_id}/feedback（同上，第 4 波）：对账结果上的「说明有用 / 看不懂」
+- POST /api/ledger/answers/{run_id}/reconcile/{reconcile_id}/feedback（同上）：对账结果上的「说明有用 / 看不懂」
   （app/ledger/feedback.py，统计 E2）；
-- GET /api/ledger/certify-queue、POST /api/ledger/certify-queue/dismiss（router，搭建者，第 3 波）：可沉淀的问题、「不是口径」
+- GET /api/ledger/certify-queue、POST /api/ledger/certify-queue/dismiss（router，搭建者）：可沉淀的问题、「不是口径」
   （app/ledger/certify.py）。
-- GET /api/ledger/recall/{workflow_id}/{version}、POST …/continue（router，搭建者，第 4 波）：口径升到这一版之后的召回批次——
+- GET /api/ledger/recall/{workflow_id}/{version}、POST …/continue（router，搭建者）：口径升到这一版之后的召回批次——
   每组的结论、「另有 M 组未重算」、手动接着算（app/ledger/recall.py）。版本用量（workflow-versions）另加问数回答、导出、召回。
 - GET /api/ledger/calibers、GET /api/ledger/calibers/{workflow_id}/{version}/{node_id}（router，搭建者）：口径可调用描述
   （app/ledger/descriptor.py）：入口字段的 JSON Schema、依赖、能不能组合和出具；不返回 SQL 和参数值。
@@ -78,11 +78,11 @@ from app.ledger.authoring import (
 )
 
 router = APIRouter(prefix="/api/ledger", tags=["ledger"])
-#: 口径账本里按运行读的那几个（一个答案里每个数的口径标签等，docs/design/next-round/02-口径账本.md）：挂在
+#: 口径账本里按运行读的那几个（一个答案里每个数的口径标签等）：挂在
 #: /api/runs/{run_id}/ledger… 下，和证据接口同一道门（main.py 挂 evidence_scope：使用者只读、而且要能读这次运行）
 runs_router = APIRouter(prefix="/api/runs", tags=["ledger"])
-#: 按口径正式出具、口径对账这类要写的（docs/design/next-round/02-口径账本.md 做法 5、6）：使用者也能发起（总方案拍板
-#: 账本-L5：对账都可以，正式出具只限有权使用的应用固定着的口径版本），所以 main.py 只挂登录即可，接口里按运行和应用授权再判
+#: 按口径正式出具、口径对账这类要写的：使用者也能发起（
+#: 对账都可以，正式出具只限有权使用的应用固定着的口径版本），所以 main.py 只挂登录即可，接口里按运行和应用授权再判
 answers_router = APIRouter(prefix="/api/ledger/answers", tags=["ledger"])
 
 
@@ -138,7 +138,7 @@ async def ensure_caliber_use(session: AsyncSession, actor: Any, targets: Iterabl
 @router.get("/workflow-versions/{workflow_id}/{version}")
 async def workflow_version(workflow_id: str, version: int, session: AsyncSession = Depends(get_session)
                            ) -> dict[str, Any]:
-    """一个工作流版本被哪些应用固定、生效记录数、正式运行数；另加口径账本的用量（next-round 02 做法 8）：被几次问数回答用过
+    """一个工作流版本被哪些应用固定、生效记录数、正式运行数；另加口径账本的用量：被几次问数回答用过
     （answers：比对里等价已证明的探索运行）、导出过几次（exports：这些答案和这一版的正式运行上的报告导出审计）、定时任务几个、
     召回（recall：以这一版为新版本召回过几组、其中数变了几组，作为旧版本被召回过几组）。"""
     from app.apps.versions import usage
@@ -184,7 +184,7 @@ async def effects(workflow_id: str | None = None, version: int | None = None, ap
 
 
 # --------------------------------------------------------------------------
-# 口径账本（next-round 02）
+# 口径账本
 # --------------------------------------------------------------------------
 
 

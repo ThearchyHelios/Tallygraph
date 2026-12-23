@@ -1,5 +1,5 @@
 /**
- * 评测（docs/design/next-round/01-效果度量与回归评测.md 第 18 项）的接口形状：和服务端 backend/app/api/evals.py、
+ * 评测的接口形状：和服务端 backend/app/api/evals.py、
  * app/eval/*（cases、gold、variants、runner、stats、compare、snapshots、transfer）一一对应。
  *
  * 统计、结论、能不能做都由服务端给（界面层不放逻辑）：这里只描述形状，界面照着显示。字段的叫法在 lib/termsEval.ts。

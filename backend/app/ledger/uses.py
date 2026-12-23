@@ -1,4 +1,4 @@
-"""一份口径的旧版本被谁用过（docs/design/next-round/02-口径账本.md 做法 7 一）：口径发布新版本之后，召回要追的那些答案。
+"""一份口径的旧版本被谁用过：口径发布新版本之后，召回要追的那些答案。
 
 **为什么单独一个模块。** 召回（ledger/recall）要按参数去重成组、重算，发布弹窗要预告规模，版本历史要写「这一版被多少问数
 回答、导出、召回用过」——三处要的是同一份「用过」的清单。各数各的，预告的规模和实际召回的就对不上（验收要求两者一致）。
@@ -11,8 +11,8 @@
 - **固定了 W@V 的工作流版本发起的正式运行**（pinned：子工作流或口径卡 caliber_from 固定在 W@V，apps/versions.pinned_upstream
   同一个认法），参数是那次运行的输入里 W 的入口有的字段；
 - **固定这一版的应用**（apps/versions.pinning_apps）：应用发起过的正式运行在上面；还没有运行的只列出来，没有可重算的参数；
-- **导出记录**：上面这些运行上的 report.exported 审计（第 2 波），导出人也是答案的主人；
-- **问数轮次**：运行 origin 里封存的 conversation_id / turn_id（origin_ref，第 2 波），老运行退回 conversation_turns.run_id。
+- **导出记录**：上面这些运行上的 report.exported 审计，导出人也是答案的主人；
+- **问数轮次**：运行 origin 里封存的 conversation_id / turn_id（origin_ref），老运行退回 conversation_turns.run_id。
 
 **答案的主人**（owners，召回待办派给谁）：对话的 created_by（没有的退回运行的发起人）、导出人、定时任务的 created_by、应用的
 管理者（授权里的 manage，没有就是建应用的人）；别处发起的正式运行是它的发起人。只记 (user|group, 名字)，组由开待办时展开。
@@ -35,7 +35,7 @@ from app.db.models import Artifact, Run, Workflow, WorkflowVersion
 #: 用法的种类。answer 问数回答；schedule 定时任务发起的正式运行；app 应用发起的；formal 别处发起的；pinned 固定了这一版的
 #: 别的工作流版本发起的
 KINDS = ("answer", "schedule", "app", "formal", "pinned")
-#: 每个定时任务、每个应用最近几期（细案「定时任务最近 K 期」）
+#: 每个定时任务、每个应用最近几期
 PERIODS = 4
 #: 最多看多少次问数回答、多少次正式运行（各按新的在前）
 MAX_ANSWERS = 2000

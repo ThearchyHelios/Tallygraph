@@ -1,4 +1,4 @@
-"""差异卡（期 2，WP-5b；P2-SPEC 7.6）：上传新一期时，拿本期的导入回执和上一期的比，列出哪里和上次不一样。
+"""差异卡：上传新一期时，拿本期的导入回执和上一期的比，列出哪里和上次不一样。
 
 **为什么要有差异卡。** 配方能通过试运行，只说明这一期的文件「对得上结构」；标签写法、块的先后、合计由
 公式变成写死的数、区域外多了一句含数字的说明，这些都不会让试运行失败，却可能改变数据的口径（E3、E7、
@@ -21,22 +21,22 @@ axis_form、label_writing、canon_values 就静默消失了（H2）。所以：
 - 逐项比较时必须给本期配方：列表表头写法的确认项按**块**出，表 → 块只能从配方里查。
 
 cur 取自本次试运行；prev 取自**现行导入的导入清单**（7.7），不取 TableBuild.report：构建可能被复用，
-回执里没有 C1、C2，文件名也不是那一次导入的（评审甲-16）。上一期是简单导入（kind=switch，prev 是期 1 的
+回执里没有 C1、C2，文件名也不是那一次导入的。上一期是简单导入（kind=switch，prev 是简单导入的
 TableBuild.report，没有 ledger 键）或配方变了（redraft、改配方）时，两边的分段、块、表不一定对得上，
 只给 info 类的 rows、period；破坏性变更由 recipe_confirm 按新旧 derive_tables 另算（breaking:*）。
 
 **数字遮盖后的模板**（digit_template）：canon 之后把每一段连续的 ASCII 数字换成 ``{}``。文件名、统计期格、
 区域外文字的「写法变了」都按它比，每月必变的日期因此不算变化。
 
-**期 3**（P3-SPEC 9.5）：
+**按期累积和忽略规则**：
 - 给了累积计划（accumulate）时，按计划另出 period_added、period_replaced、period_gap（需确认）、period_backfill
   （本期统计期是人工录入时需确认）、columns_added、columns_retired、labels_vary。它们来自计划，与配方变没变无关；
 - 追加或替换该期时，区域外文字的差异（outside_*）**配方变了也照比**（outside_items，也公开给调用方单独算
   ConfirmContext.outside_diff）：本期和此前各期进同一列，单位写在区域外时变化只表现在这里，
-  recipe_confirm 的 accumulate_unit_risk 靠它（P3-SPEC 2.5）；
+  recipe_confirm 的 accumulate_unit_risk 靠它；
 - 逐项比较时按回执的 rows_excluded（排除的行）比「按配方忽略的行」：锚点集合或行数变了出 ignored_rows（需确认，
-  ``diff:ignored_rows:<工作表>``，与期 2 ignored_columns 的 ``diff:ignored:<块>`` 不共用前缀）。rows_excluded
-  不在 RECEIPT_KEYS 里：上一期（期 3 之前的导入）没有这个字段时出 info「上一期未记录排除的行」，不当作空列表比。
+  ``diff:ignored_rows:<工作表>``，与 ignored_columns 的 ``diff:ignored:<块>`` 不共用前缀）。rows_excluded
+  不在 RECEIPT_KEYS 里：上一期（旧版导入）没有这个字段时出 info「上一期未记录排除的行」，不当作空列表比。
 
 纯函数，不碰数据库、不读文件。
 """
@@ -75,7 +75,7 @@ CONFIRM_PREFIX: dict[str, str] = {
     "outside_changed": "diff:outside:",
     "ignored_columns": "diff:ignored:",
     "hidden": "diff:hidden:",
-    # 期 3。period_backfill、ignored_rows 只在特定情况下需确认（_item 的 confirm=False 时是 info）
+    # period_backfill、ignored_rows 只在特定情况下需确认（_item 的 confirm=False 时是 info）
     "period_gap": "diff:period_gap:",
     "period_backfill": "diff:period_backfill:",
     "ignored_rows": "diff:ignored_rows:",
@@ -300,7 +300,7 @@ def diff_reports(prev: dict[str, Any] | None, cur: dict[str, Any], *, prev_file_
     - recipe_changed：配方与上一期是否不同。不传时看 prev、cur 两边的配方哈希（顶层 ``recipe_sha256``，
       或导入清单的 ``recipe.sha256``）；两边没都带、又没传时报错，不默认「没变」。传了、两边也都带了哈希
       而两者矛盾时同样报错。
-    - accumulate（期 3）：累积计划（AccumulatePlan 或它的 asdict）。给了、而且是按期累积的追加或替换该期时，按计划
+    - accumulate：累积计划（AccumulatePlan 或它的 asdict）。给了、而且是按期累积的追加或替换该期时，按计划
       出统计期、列、维度取值的差异项；配方变了也比区域外文字（outside_items，两边回执缺 OUTSIDE_KEYS 时报错），
       见模块 docstring。
     """
@@ -318,7 +318,7 @@ def diff_reports(prev: dict[str, Any] | None, cur: dict[str, Any], *, prev_file_
     full = "ledger" in p_rec and not _recipe_changed(prev, cur, recipe_changed)
     if not full and accumulating(plan):
         # 按期累积的追加、替换该期：本期和此前各期进同一列，单位写在区域外时（lab.c01 的「单位：万元」），变化只
-        # 表现为区域外文字的差异（P3-SPEC 2.5，评审一-M10），accumulate_unit_risk 靠它。配方变了也照比：同一暂存区里
+        # 表现为区域外文字的差异，accumulate_unit_risk 靠它。配方变了也照比：同一暂存区里
         # 应用过一次修复，单位从「人次」改成「万人次」也不能没有提示（评审意见 H2）
         items += outside_items(prev, cur)
     if full:
@@ -363,7 +363,7 @@ def outside_items(prev: dict[str, Any], cur: dict[str, Any]) -> list[DiffItem]:
     """上一期 → 本期区域外文字的差异项（outside_added / outside_removed / outside_changed / outside_moved /
     context_source_added），与 diff_reports 逐项比较时的那几条相同。
 
-    公开出来是给按期累积用的（P3-SPEC 9.3 ConfirmContext.outside_diff）：accumulate_unit_risk 看区域外文字涉及单位
+    公开出来是给按期累积用的（ConfirmContext.outside_diff）：accumulate_unit_risk 看区域外文字涉及单位
     或口径的变化，而 diff_reports 在配方变了时不做逐项比较。diff_reports 收到追加或替换该期的累积计划时已经调用
     这里；调用方另算 outside_diff 时也用它。两边回执都必须带 OUTSIDE_KEYS，缺了报 ReceiptIncomplete，不按空处理
     （按空处理时单位变化就静默消失了）。
@@ -811,7 +811,7 @@ def _hidden_parts(h: dict[str, Any]) -> tuple[set[int] | None, set[str] | None]:
 def _diff_hidden(p_rec: dict[str, Any], c_rec: dict[str, Any]) -> list[DiffItem]:
     """照常导入（include）或排除（exclude）隐藏行列时，隐藏的是哪些行列变了。
 
-    规格只写了 include；exclude 下被排除的行变了同样会静默改变导入的数据，一并报（见交付说明）。
+    规格只写了 include；exclude 下被排除的行变了同样会静默改变导入的数据，一并报。
     reject_if_any 时有隐藏行列就拒收，不会走到这里。
     """
     a = {str(k): v for k, v in (p_rec.get("hidden") or {}).items() if isinstance(v, dict)}
@@ -833,7 +833,7 @@ def _diff_hidden(p_rec: dict[str, Any], c_rec: dict[str, Any]) -> list[DiffItem]
 
 
 # --------------------------------------------------------------------------
-# 期 3：按期累积的计划、排除的行
+# 按期累积的计划、排除的行
 # --------------------------------------------------------------------------
 
 
@@ -847,7 +847,7 @@ def _refs(entries: Any) -> list[str]:
 
 
 def _diff_accumulate(plan: Any, cur: dict[str, Any]) -> list[DiffItem]:
-    """按期累积的计划给出的差异项（P3-SPEC 2.3、2.5、9.5）。只在 mode=accumulate、action 是追加或替换该期时出：
+    """按期累积的计划给出的差异项。只在 mode=accumulate、action 是追加或替换该期时出：
     first / restart / replace 的结果只有本期，这些项无从说起（restart、模式切换另有必勾的确认项）。"""
     if not accumulating(plan):
         return []
@@ -870,7 +870,7 @@ def _diff_accumulate(plan: Any, cur: dict[str, Any]) -> list[DiffItem]:
     if plan.get("backfill") and period is not None:
         human = (period_of(cur) or {}).get("source") == "human"
         if human:
-            # 人工录入时日期的年份也按统计期补全：录错年份，同一份数据会按错误的年份进来（评审一-m12）
+            # 人工录入时日期的年份也按统计期补全：录错年份，同一份数据会按错误的年份进来
             out.append(_item("period_backfill", "本期统计期为人工录入，且早于已有各期：请核对年份和月份无误",
                              f"本期 {period[0]} 至 {period[1]}，按统计期排在已有各期之前", key=f"{period[0]}~{period[1]}"))
         else:
@@ -889,7 +889,7 @@ def _diff_accumulate(plan: Any, cur: dict[str, Any]) -> list[DiffItem]:
 
 
 def _labels_vary(plan: dict[str, Any], period: tuple[str, str] | None) -> list[DiffItem]:
-    """各期维度取值的差异（label_sets）里本期那一项（评审一-M2）。
+    """各期维度取值的差异（label_sets）里本期那一项。
 
     label_sets 的 missing 是相对全部各期（含本期，补传早期时还含更晚的期）的并集少了哪些，extra 是比各期的交集多了
     哪些，所以只能说「与其他各期相比」：本期没有的，其他期里至少有一期有；本期多的，其他期里至少有一期没有。不写
@@ -925,7 +925,7 @@ def _labels_vary(plan: dict[str, Any], period: tuple[str, str] | None) -> list[D
     return out
 
 
-#: 按配方忽略的行（rows_excluded 的这两种原因）：锚点集合或行数和上一期不同就要确认（P3-SPEC 3.2 ⑥）
+#: 按配方忽略的行（rows_excluded 的这两种原因）：锚点集合或行数和上一期不同就要确认
 _IGNORE_REASONS = ("ignored_rows", "ignored_outside")
 
 
@@ -954,7 +954,7 @@ def _excluded_total(rec: dict[str, Any]) -> int:
 def _diff_ignored_rows(p_rec: dict[str, Any], c_rec: dict[str, Any]) -> list[DiffItem]:
     """按配方忽略的行（ignore_rows、ignore_outside）和上一期不同：需确认 diff:ignored_rows:<工作表>。
 
-    上一期回执里没有 rows_excluded（期 3 之前的导入）时不当作空列表比：那样本期一有排除的行就成了「新增」，
+    上一期回执里没有 rows_excluded（旧版导入）时不当作空列表比：那样本期一有排除的行就成了「新增」，
     而上一期其实只是没记录。改出 info「上一期未记录排除的行，本期排除了 N 行」（本期没有排除的行就不出）。"""
     if "rows_excluded" not in p_rec:
         n = _excluded_total(c_rec)

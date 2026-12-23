@@ -1,4 +1,4 @@
-"""Permanent Regression Suite for Review Findings (, , ).
+"""Workspace ownership, publication rollback, and data source replacement.
 
 Self-contained with independent synthetic datasets and expectations (ZERO dependency on `outputs/`
 or machine-specific paths; per-test isolated SQLite app DB and upload directory).

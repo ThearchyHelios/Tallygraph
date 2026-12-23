@@ -717,7 +717,7 @@ export const COPILOT_OBJECT_ISSUES = [
 ]
 
 /**
- * 协作成员调分析工具（分析能力一轮）：分析员查一次按地区两周的销售额，做一次变化拆解、一次波动基线（两周历史不够，算不了）。
+ * 协作成员调分析工具：分析员查一次按地区两周的销售额，做一次变化拆解、一次波动基线（两周历史不够，算不了）。
  * 字段照 engine/nodes/multi.py：tool.end 带 agent、analysis_artifact 和判定那一小段（tools/analysis.event_view，编号是成员自己的
  * 分析容器里的）；算不了的另有一条 analysis_refused 的提醒（带 agent、call_id）。preview 是结论 JSON 的前一截，判定语在截掉的那段里
  */

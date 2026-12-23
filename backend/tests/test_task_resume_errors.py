@@ -1,4 +1,4 @@
-"""待办判定后恢复运行出错（D-o）。
+"""待办判定后恢复运行出错。
 
 以前只接 ValueError / KeyError：别的异常（库被锁、检查点读不出……）冒上去，待办停在 resolving，没人能再回复，只有
 重启时才收拾。现在任何异常都把待办退回 pending、这一票撤回、记日志，原因交回调用方（task_resume_failed）；修好之后
@@ -87,7 +87,7 @@ async def test_any_resume_error_puts_the_task_back(monkeypatch):
 
 
 async def test_the_periodic_takeover_leaves_a_task_that_is_being_resolved_alone(monkeypatch):
-    """复核 R-b2：当班进程隔一会儿的那一次接手（live.trust_mine）撞上一次正在判定、恢复的待办（停在 resolving 的那几秒），
+    """当班进程隔一会儿的那一次接手（live.trust_mine）撞上一次正在判定、恢复的待办（停在 resolving 的那几秒），
     单进程时也不能把它退回 pending、撤回那一票——只收拾停了两个租约时长以上的。启动时、又没有别的进程的那一次照旧全收拾。"""
     from app.cluster.workers import Liveness
 

@@ -1,10 +1,7 @@
-"""评测：题集、题目、评测、结果、目录快照（docs/design/next-round/01-效果度量与回归评测.md 做法 6、7）。
+"""评测：题集、题目、评测、结果、目录快照。
 
-由 app/db/models.py 末尾整模块导入，create_all 建表（只加不改：都是新表，总方案 X11）。这里不导入 app.db.models：
+由 app/db/models.py 末尾整模块导入，create_all 建表（只加不改：都是新表）。这里不导入 app.db.models：
 models.py 导入本模块时自己还没加载完，外键一律按表名写。
-
-**为什么一次定全。** 第 2 波只做题集、题目和期望答案的来源；第 3 波的执行、评分、对比、清理直接用 EvalRun、EvalResult
-的这些列。列一次定好，第 3 波不再改表（SQLite 上 ADD COLUMN 式的迁移改不了约束，只加列也要进迁移列表）。
 
 **为什么是强类型的几张表，不是「kind + JSON」的通用任务表。** 评测的进度（每题正在做什么、作答路径、结论、分段耗时、
 按角色的用量）要能按列筛、按列汇总；通用任务表丢掉这些列，后台任务运行时的说明里已经否决过（core/job_runtime.py）。
@@ -13,9 +10,9 @@ models.py 导入本模块时自己还没加载完，外键一律按表名写。
 - EvalCase 题目：kind（ask 问数据题 / workflow 钉版本的工作流题）、问法、数据源、期望（expectations）和期望答案的来源
   （gold：sql / caliber / from_run，见 app/eval/cases.py）、标签、乐观锁 version、case_hash（题目改过 hash 就变，和
   上一次比时标「题目改过，不可比」）。history 是给多轮追问留的位置（评测-D12：本轮只做单轮，必须为空）。
-- EvalRun 一次评测（第 3 波起用）：状态用后台任务的状态词，变体原样存一份、另存实际解析出的模型 id，指纹、配对（A/B）、
+- EvalRun 一次评测（用）：状态用后台任务的状态词，变体原样存一份、另存实际解析出的模型 id，指纹、配对（A/B）、
   基准、预算快照、计数、按角色的用量、停下的原因。
-- EvalResult 每题 × 重复 × 臂一项（第 3 波起用）：状态用逐项状态词，作答路径、结论、评分、复核、出具档位、分段耗时……
+- EvalResult 每题 × 重复 × 臂一项（用）：状态用逐项状态词，作答路径、结论、评分、复核、出具档位、分段耗时……
   job_id 是 eval_run_id 的别名：后台任务运行时的收尾（close_job、cancel_queued）按 task_model.job_id 认逐项。
 - EvalCatalogSnapshot 目录快照的登记（做法 6）：快照内容是内容寻址工件（kind=eval_catalog_snapshot，读法见
   data/catalog_view.py），这里记谁、何时、来源（当前目录 / 影子起草：起草模型、起草要求、是否先去掉模型起草的项）、影子
@@ -35,17 +32,17 @@ from app.db.base import Base, current_owner, TimestampMixin, UTCDateTime, new_id
 CASE_KINDS = ("ask", "workflow")
 #: 一次评测怎么发起的：手动、定时、A/B 一次发起两臂
 RUN_TRIGGERS = ("manual", "schedule", "pair")
-#: 逐题的作答路径（第 3 波）：直接回答、反问、只建不跑、建图失败、运行失败、跑完了、被驳回（总方案 X9：驳回记成路径，
+#: 逐题的作答路径：直接回答、反问、只建不跑、建图失败、运行失败、跑完了、被驳回（驳回记成路径，
 #: 不算失败）
 RESULT_PATHS = ("reply", "asked", "ready", "build_failed", "run_failed", "ran", "rejected")
-#: 逐题的结论（第 3 波）：通过、不通过、不能评分（遮罩、期望没算出来、作答期间数据变了）、跳过（口径升版待处置、到了上限）
+#: 逐题的结论：通过、不通过、不能评分（遮罩、期望没算出来、作答期间数据变了）、跳过（口径升版待处置、到了上限）
 VERDICTS = ("pass", "fail", "ungradable", "skipped")
 #: 目录快照的来源：当前目录、影子起草
 SNAPSHOT_ORIGINS = ("live", "shadow")
 
-#: 预算的缺省（评测-D9，用户拍板）：同时 2 题、每题 900 秒、单次评测 2 美元、评测每日 5 美元（评测单独一本账，不挤占
+#: 预算的缺省：同时 2 题、每题 900 秒、单次评测 2 美元、评测每日 5 美元（评测单独一本账，不挤占
 #: 裁判、核查的额度）。题集的 budget 只存改过的项，生效的是缺省加上它（app/eval/suites.effective_budget）；发起评测时
-#: 整份快照进 EvalRun.budget。这一波只定字段，执行、预留与找补在第 3 波。首次真实验收后按实际花费调
+#: 整份快照进 EvalRun.budget。执行时按此预留预算，再根据实际花费结算。
 DEFAULT_BUDGET: dict[str, Any] = {
     "max_parallel": 2,
     "per_case_timeout_s": 900,
@@ -55,7 +52,7 @@ DEFAULT_BUDGET: dict[str, Any] = {
 
 
 class EvalSuite(Base, TimestampMixin):
-    """一个题集。归档的不出现在缺省列表里、不能发起评测（第 3 波），题目和历次评测都留着。"""
+    """一个题集。归档的不出现在缺省列表里、不能发起评测，题目和历次评测都留着。"""
 
     __tablename__ = "eval_suites"
 
@@ -64,7 +61,7 @@ class EvalSuite(Base, TimestampMixin):
     description: Mapped[str] = mapped_column(Text, default="")
     # 题目、期望 SQL、口径输入里的 {{ schedule.* }} 按评测的截至时间在这个时区算（scheduler/service.template_values）
     timezone: Mapped[str] = mapped_column(String(64), default="Asia/Shanghai")
-    # 发起评测时缺省用的变体（助手模型、写作模型、裁判、目录视图、重复次数……，第 3 波解析）
+    # 发起评测时缺省用的变体（助手模型、写作模型、裁判、目录视图、重复次数……）
     default_variant: Mapped[dict[str, Any]] = mapped_column(default=dict)
     # 只存改过的预算项，缺省见 DEFAULT_BUDGET
     budget: Mapped[dict[str, Any]] = mapped_column(default=dict)
@@ -150,7 +147,7 @@ class EvalCatalogSnapshot(Base, TimestampMixin):
 
 
 class EvalRun(Base, TimestampMixin):
-    """一次评测（第 3 波的 app/eval/runner.py 写）。一次评测是一个后台任务，每题 × 重复次数 × 臂是一项（EvalResult）。
+    """一次评测（由 app/eval/runner.py 写入）。一次评测是一个后台任务，每题 × 重复次数 × 臂是一项（EvalResult）。
 
     题集有评测时不能删除（只能归档）：每次评测的总表（summary）永久保留，明细可以按保留规则清理（cleaned_at）。"""
 
@@ -200,7 +197,7 @@ class EvalRun(Base, TimestampMixin):
 
 
 class EvalResult(Base, TimestampMixin):
-    """一次评测里的一项：一道题 × 第几次重复 × 哪一臂（第 3 波写）。题目删了结果照留（case_id 不设外键）。"""
+    """一次评测里的一项：一道题 × 第几次重复 × 哪一臂。题目删了结果照留（case_id 不设外键）。"""
 
     __tablename__ = "eval_results"
     __table_args__ = (Index("ix_eval_results_run_case", "eval_run_id", "case_id"),)

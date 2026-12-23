@@ -3107,7 +3107,7 @@ export function IssuanceSqlChecks({ tier, checks }: { tier: string; checks: Issu
 }
 
 /**
- * 出具声明里分析能力一轮的三项（engine/nodes/io.py），都只在有的时候带：
+ * 出具声明里分析结果的三项（engine/nodes/io.py），都只在有的时候带：
  * - analysis_claims：分析说法核对，strict 或有违规时有——几处、记没记缺口（strict 记缺口、check 只标注）、前几处的原话
  * - comparability：报告引用的指标里两期有条件可比、不可比的，判定语和原因（不可比的另记了缺口，在其余缺口里）
  * - untraced：报告引用的指标里输入没追到原始数据的，追到哪个节点为止（受管级别的正式运行记缺口）
@@ -3251,7 +3251,7 @@ export function IssuanceBanner({ issuance, runClass, evidence }: {
   const numbersOk = !counts?.none && !counts?.other
   // 数字都有出处只在完整出具时用绿色：降档时「10 个数字都有出处」画成绿的，读的人会以为一切正常
   const numbersColor = !numbersOk ? 'var(--st-waiting)' : tier === 'formal' ? 'var(--st-done)' : 'var(--text-dim)'
-  // 四期：结论句有判定（开了裁判，或探索运行里按需判过）时多一段「结论 4 句（支持 3 · 无证据 1）」。
+  // 结论句有判定（开了裁判，或探索运行里按需判过）时多一段「结论 4 句（支持 3 · 无证据 1）」。
   // 没开裁判的文档里没挂依据的都数在这一段的「无证据」里，不再另起一句；开了裁判的文档里，没挂依据却送了
   // 裁判的句子按判定数、预筛放掉的不数——出具照样按没挂依据计缺口（require_citation、judge 都是），这时
   // 结论句那一段盖不全，照出具的数另起「没挂依据的结论句 N」，不能让花了档位的缺口从横幅上消失

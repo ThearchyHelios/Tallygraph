@@ -286,7 +286,7 @@ async def test_a_required_metric_without_a_value_is_missing(monkeypatch):
 
 
 async def test_claim_policies_are_not_silently_skipped(monkeypatch):
-    """结论句检查属于后续版本。契约声明了它，这一次就没核完，照实记一条 gap。"""
+    """契约要求核查结论句，但报告未提供裁判结果时，应降档并记明缺口。"""
     script(monkeypatch, CLEAN)
     row = await finish(weekly(contract={**CONTRACT, "strict": True, "claims": {"policy": "judge"}}))
     issuance = row.output["_issuance"]

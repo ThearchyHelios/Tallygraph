@@ -15,7 +15,7 @@ import type {
 import { ReconcileDialog, ReconcileResults } from './LedgerReconcile'
 
 /**
- * 口径账本在证据里的那一部分（docs/design/next-round/02-口径账本.md 做法 3、5、6 的界面）：
+ * 口径账本在证据里的那一部分：
  * - 证据面板出处链最上面的「口径」一步（LedgerPart）：来自口径——「X」v3（受管）· 参数 · 怎么认的（等价已证明 / 助手选用）
  *   · 按口径正式出具；相关口径——差在哪 + 看差多少（口径对账：核对参数 → 发起 → 三个数各自点得开）；这次的推理——
  *   写「没有相关的已发布口径」；没比对的写原因。比对还没出结果时写「正在比对口径」，store/ledger 按退避轮询，

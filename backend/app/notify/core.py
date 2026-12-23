@@ -38,7 +38,7 @@ from app.db.base import utcnow
 logger = logging.getLogger(__name__)
 
 FORMATS = ("generic", "feishu", "wecom", "dingtalk")
-#: 通知渠道能选的格式：Webhook 的四种，加上邮件（notify/mail.py，04 细案 B2，第五种格式）。定时任务的 Webhook 只有前四种
+#: 通知渠道能选的格式：Webhook 的四种，加上邮件（notify/mail.py）。定时任务的 Webhook 只有前四种
 #: （它只会发 HTTP），所以邮件不进 FORMATS：scheduler/webhook 再导出的、定时任务接口校验的都是那一份
 CHANNEL_FORMATS = (*FORMATS, "email")
 #: 格式在报错里的叫法，和界面上的选项一致

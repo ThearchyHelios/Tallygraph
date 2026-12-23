@@ -1,4 +1,4 @@
-"""分析卡（节点类型 analysis，docs/design/analysis-round/00-总方案.md §3.2）：画图时的校验、执行、产出的变量、受管规则、
+"""分析卡（节点类型 analysis）：画图时的校验、执行、产出的变量、受管规则、
 登记处（叫法、变量表、助手查看、目录影响面、升级提醒）。运行对比按项对齐见 tests/test_analysis_compare.py。
 
 算子（app.analysis.run）换成按请求交回假结论的替身（tests/fixtures/analysis_ops.FakeOps）；样例里的下钻那一项另用真算子

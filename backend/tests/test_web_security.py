@@ -1,4 +1,4 @@
-"""安全响应头（04 细案 C1）：app/web_security.py 的纯 ASGI 中间件，加上 mount_web 给页面算内联脚本的哈希。
+"""安全响应头：app/web_security.py 的纯 ASGI 中间件，加上 mount_web 给页面算内联脚本的哈希。
 
 要守住的：
 - 页面、/api 的响应（连同登录检查自己回的 401）都带 nosniff、Referrer-Policy 和 CSP frame-ancestors；

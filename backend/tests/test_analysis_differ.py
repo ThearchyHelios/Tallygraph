@@ -1,4 +1,4 @@
-"""差异检验（app/analysis/differ.py，细案 01 §5）：比率小样本走 Fisher、均值 Welch、Holm、rows 敏感性翻转。每个用例都顺带核对
+"""差异检验（app/analysis/differ.py）：比率小样本走 Fisher、均值 Welch、Holm、rows 敏感性翻转。每个用例都顺带核对
 复算和运行逐字段相同。"""
 from __future__ import annotations
 

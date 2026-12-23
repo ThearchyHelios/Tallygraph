@@ -34,14 +34,14 @@ UPGRADE_POLICIES = {"recompute", "dual", "incomparable"}
 
 UPGRADE_POLICY_LABELS = {k: option_label("upgrade_policy", k) for k in ("recompute", "dual", "incomparable")}
 
-#: 发布门禁的扩展检查（应用平台 §3.13）：各包把自己的检查登记在这里，不改下面的主循环。
+#: 发布门禁的扩展检查（应用平台 §3.13）：各模块把自己的检查登记在这里，不改下面的主循环。
 #: 每个检查的签名：check(spec, flag, *, level, strict) -> None，flag 同 lint_for_publish 里的那个
 #: （message, code=, node_id=, hard=, field=）。登记见 engine/lint_process.py、engine/lint_capabilities.py
 EXTRA_LINTS: list[Callable[..., None]] = []
 
 
 def _load_extra_lints() -> None:
-    """导入各包的检查模块（它们导入时把自己登记进 EXTRA_LINTS）。还没建的模块跳过。"""
+    """导入各模块的检查逻辑（它们导入时把自己登记进 EXTRA_LINTS）。还没建的模块跳过。"""
     import importlib
 
     for name in ("app.engine.lint_process", "app.engine.lint_capabilities"):
@@ -164,7 +164,7 @@ def publish_issues(spec: GraphSpec, *, level: str, checkers: Mapping[str, Any] |
 
 
 def _lint_reject_exits(spec: GraphSpec, flag: Callable[..., None]) -> None:
-    """「驳回」出口那条路要能走到成果节点或者结束（一个不再往下连的节点）（总方案 §3）：走不到的，驳回之后只能一直绕下去，
+    """「驳回」出口那条路要能走到成果节点或者结束（一个不再往下连的节点）：走不到的，驳回之后只能一直绕下去，
     运行会在步数上限处中止。各级都报错——这不是受管才有的要求，任何一次驳回都会把运行拖到那里。
 
     按图上的可达性认：从驳回出口连到的节点往下走，碰到成果节点或者没有出边的节点就算走得到。绕回关卡自己（「退回修改」：
@@ -305,7 +305,7 @@ def _lint_contract(
         _lint_metric_lineage(spec, sources, flag, node_id=node_id)
 
     # 引用模式下整张图没有口径卡（只引查询单元格的问数据图）：没有指标可列，strict + cells 已经保证
-    # 每个数点得开出处、对不上就不予出具（用户 2026-09-29 拍板）。有口径卡的照旧要列必需指标——
+    # 每个数点得开出处、对不上就不予出具。有口径卡的照旧要列必需指标——
     # 按图里有没有口径卡判，不按契约写没写 metrics_from，免得不写 metrics_from 就绕过去
     cells_only = contract.get("report_from") not in (None, "") and not metric_nodes
     if strict and not (contract.get("required") or []) and not cells_only:
@@ -796,7 +796,7 @@ async def unresolved_caliber_upgrades(
             pinned, wf_id = ref.get("workflow_version"), ref.get("workflow_id")
             extra = {"caliber_node": ref.get("node_id")}
             if isinstance(ref.get("nodes"), dict) and ref["nodes"]:
-                # 拷进这张图时改了名的取数节点（next-round 02 做法 4）：升版事件照记映射，证据面板说得清这张卡读的是哪几个
+                # 拷进这张图时改了名的取数节点：升版事件照记映射，证据面板说得清这张卡读的是哪几个
                 # 节点；升不升版、怎么处置和没改名的卡同一套规则
                 extra["caliber_nodes"] = dict(ref["nodes"])
             what = f"「{node.title}」（口径卡）引用的口径卡固定在 v{pinned}"
@@ -884,5 +884,5 @@ async def governed_formal(run_id: str) -> bool:
 
 def cells_allowed(contract: Any, *, governed: bool) -> bool:
     """报告能不能直接引用查询单元格。受管级别的正式运行要在契约里显式写 "cells": true；
-    探索运行和已发布级别一律允许（用户拍板）。"""
+    探索运行和已发布级别一律允许。"""
     return not governed or (isinstance(contract, dict) and contract.get("cells") is True)

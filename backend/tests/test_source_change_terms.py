@@ -1,4 +1,4 @@
-"""变化的叫法前后端一致（总方案 X10：一种说法）。
+"""变化的叫法前后端一致。
 
 服务端给人看的一句（source_changes.summary）用 KIND_LABEL，前端「变化」标签页、表详情的那一节用 lib/termsSource.ts 的
 SOURCE_CHANGE_KIND_LABEL：两边逐字对照，一边改了另一边没跟上，同一条变化在接口和界面上就是两种说法。写法同

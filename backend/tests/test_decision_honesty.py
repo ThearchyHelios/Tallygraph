@@ -1,7 +1,7 @@
-"""Wave A 诚实性回归测试：
-1. A1：管理概览 GET /api/decisions/summary 必须如实统计高风险假设（非零且匹配参数）并拆分已签批/已执行；
-2. A2：发前自检第 4、5 项必须能真正失败（不再恒为真）；
-3. A3：受管决策追踪 fact_sources，示例值强制 data_basis=example + L1 + 第 5 项失败 + submit-approval 返回 409 decision_example_facts；
+"""诚实性回归测试：
+1. 管理概览 GET /api/decisions/summary 必须如实统计高风险假设（非零且匹配参数）并拆分已签批/已执行；
+2. 发前自检第 4、5 项必须能真正失败（不再恒为真）；
+3. 受管决策追踪 fact_sources，示例值强制 data_basis=example + L1 + 第 5 项失败 + submit-approval 返回 409 decision_example_facts；
    替换为实测/手填后可通过自检并正常提交审批。
 """
 from __future__ import annotations
@@ -16,7 +16,7 @@ from app.main import app
 
 
 def test_preflight_items_4_and_5_actually_fail_when_evidence_or_example_facts_missing() -> None:
-    """A2：伪造一条无来源证据、无假设的 RECOMMENDED 决策单时，第 4、5 项均应失败；含示例值未入假设清单时第 4、5 项均失败。"""
+    """伪造一条无来源证据、无假设的 RECOMMENDED 决策单时，第 4、5 项均应失败；含示例值未入假设清单时第 4、5 项均失败。"""
     hollow = DecisionOutput(
         decision_id="dec_hollow_test",
         request_id="req_hollow",
@@ -52,14 +52,14 @@ def test_preflight_items_4_and_5_actually_fail_when_evidence_or_example_facts_mi
 
 
 @pytest.mark.asyncio
-async def test_wave_a_summary_high_risk_assumptions_nonzero_and_example_facts_blocked_409() -> None:
+async def test_summary_high_risk_assumptions_nonzero_and_example_facts_blocked_409() -> None:
     """A1 + A2 + A3 端到端接口验收。"""
     from agentlab_harness.decision.ports import get_decision_ports
 
     ports = get_decision_ports()
-    # A1：写入一张明确存在翻转结论假设的 ready 非示例工作表
+    # 写入一张明确存在翻转结论假设的 ready 非示例工作表
     ws = Worksheet(
-        worksheet_id="ws_wave_a_high_risk",
+        worksheet_id="ws_high_risk_assumptions",
         problem="产线加班与外协对比（验证概览高风险假设真值）",
         build_status="ready",
         template_mode=False,
@@ -99,13 +99,13 @@ async def test_wave_a_summary_high_risk_assumptions_nonzero_and_example_facts_bl
         summary = await sdk.decisions.summary()
         assert summary["high_risk_assumptions_count"] >= 1, summary
         assert any(
-            item["worksheet_id"] == "ws_wave_a_high_risk" and item["flips_winner"] is True
+            item["worksheet_id"] == "ws_high_risk_assumptions" and item["flips_winner"] is True
             for item in summary["high_risk_assumptions"]
         ), summary["high_risk_assumptions"]
         assert "approved_this_month_count" in summary
         assert "executed_this_month_count" in summary
 
-        # A3-1：带 model_example 来源评估 → 仍返回计算结果，但 data_basis=example、降级 L1、第 5 项失败、submit-approval 409
+        # 带 model_example 来源评估 → 仍返回计算结果，但 data_basis=example、降级 L1、第 5 项失败、submit-approval 409
         base_facts = {
             "order_qty": 500,
             "target_unit_price": 420,
@@ -119,7 +119,7 @@ async def test_wave_a_summary_high_risk_assumptions_nonzero_and_example_facts_bl
                 "method_id": "mfg-order-quote-gate",
                 "decision_domain": "manufacturing.order_acceptance",
                 "autonomy_level": "L2",
-                "trigger_event": "Wave A 示例值禁批验证",
+                "trigger_event": "示例值禁批验证",
                 "facts": base_facts,
                 "fact_sources": {k: "model_example" for k in base_facts},
             }
@@ -142,14 +142,14 @@ async def test_wave_a_summary_high_risk_assumptions_nonzero_and_example_facts_bl
         detail_409 = r_409.json().get("detail") or {}
         assert detail_409.get("code") == "decision_example_facts", detail_409
 
-        # A3-2：改为人工核对/问数带入后 → L2、自检 6/6 全过、提交审批成功
+        # 改为人工核对/问数带入后 → L2、自检 6/6 全过、提交审批成功
         real_out = await sdk.decisions.evaluate(
             {
                 "method_id": "mfg-order-quote-gate",
                 "decision_domain": "manufacturing.order_acceptance",
                 "autonomy_level": "L2",
-                "trigger_event": "Wave A 真实输入审批放行验证",
-                "turn_id": "turn_wave_a_1",
+                "trigger_event": "真实输入审批放行验证",
+                "turn_id": "turn_real_inputs",
                 "facts": base_facts,
                 "fact_sources": {
                     "order_qty": "turn",
@@ -167,7 +167,7 @@ async def test_wave_a_summary_high_risk_assumptions_nonzero_and_example_facts_bl
         assert real_out["assumption_fact_count"] == 3
         assert real_out["autonomy_level"] == "L2"
         assert all(c["passed"] for c in real_out["preflight_checks"]), real_out["preflight_checks"]
-        assert any(e["source"].startswith("turn://turn_wave_a_1#") for e in real_out["evidence_refs"])
+        assert any(e["source"].startswith("turn://turn_real_inputs#") for e in real_out["evidence_refs"])
 
         r_ok = await sdk._client.post(
             f"/api/decisions/{real_out['decision_id']}/submit-approval",

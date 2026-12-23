@@ -1,8 +1,8 @@
-"""按期累积（期 3，WP-4）：配方演进的分档、累积计划、并集的物化（P3-SPEC 2.4–2.7）。
+"""按期累积：配方演进的分档、累积计划、并集的物化。
 
 **为什么物化，不用视图。** 对外的表是各期最新分区的并集。视图（final.md R1 的否定结论）没法以 immutable 只读打开、
 没法按文件哈希核对，运行固定的版本也就说不清查的是哪一份数据。所以并集是一个真正的 STRICT + PRIMARY KEY 的
-SQLite 文件，和期 1、期 2 的快照库一样内容寻址、只读、按哈希核对；它也登记成一个构建（table_versions）。
+SQLite 文件，和单期快照库一样内容寻址、只读、按哈希核对；它也登记成一个构建（table_versions）。
 
 **为什么在试运行里物化。** 用户启用前看到的行数、结构核对和说明，就是启用后模型看到的那一份（H2）；提交在版本
 存储锁里只做文件 link 和写记录，不在锁里花几秒物化。所以这里的函数都是同步的，调用方放进线程池并占 parse_slot。
@@ -10,7 +10,7 @@ SQLite 文件，和期 1、期 2 的快照库一样内容寻址、只读、按�
 **确定性。** 写入顺序固定（期按统计期排序，表按列序，行按 rowid），同样的输入物化两次库文件哈希相同。publish_snapshot
 复活已回收的快照时靠这一条：重新物化出的文件哈希必须等于登记值。
 
-这里不碰数据库记录、不碰数据源：PartInfo 由 WP-5 组装（统计期取自各期导入清单），计划和报告原样交回给它。
+这里不碰数据库记录、不碰数据源：PartInfo 由导入流程组装（统计期取自各期导入清单），计划和报告原样交回给它。
 """
 from __future__ import annotations
 
@@ -35,7 +35,7 @@ from app.data.recipe_types import (
 from app.data.table_versions import settle_journal, sha_json
 
 #: table_changes 报出这些 kind 就是不兼容：单位、类型、常量取值只要和任何一期不同，同一列里就混了两种口径
-#: （P3-SPEC 2.5）。table_removed / column_removed 不在其中：按「当前版本的表结构」另判退役；
+#: table_removed / column_removed 不在其中，按「当前版本的表结构」另判退役。
 #: placeholder_meaning 属于兼容（占位符本来就存空值，只是说明的写法变了）
 INCOMPATIBLE_KINDS = ("type", "unit", "grain", "table_kind", "const_value", "source", "store")
 
@@ -96,7 +96,7 @@ def _dump(recipe: Recipe) -> dict[str, Any]:
 
 
 def overlap_message(period: dict[str, Any], overlaps: Iterable[dict[str, Any]]) -> str:
-    """period_overlap 问题的消息（P3-SPEC 2.3）。WP-5 组装试运行问题时用，免得两边各写一套文字。"""
+    """period_overlap 问题的消息。导入流程组装试运行问题时用，免得两边各写一套文字。"""
     others = "、".join(_period_text(o.get("start"), o.get("end")) for o in overlaps)
     return (f"本期统计期 {_period_text(period.get('start'), period.get('end'))} 与已有的 {others} 部分重叠：按期累积要求"
             "各期互不重叠。请检查文件的统计期；如需重新开始累积，可以在数据源卡片的「版本」中启用更早的版本，"
@@ -104,7 +104,7 @@ def overlap_message(period: dict[str, Any], overlaps: Iterable[dict[str, Any]]) 
 
 
 # ==========================================================================
-# 配方演进：兼容、退役、不兼容（P3-SPEC 2.5）
+# 配方演进：兼容、退役、不兼容
 # ==========================================================================
 
 
@@ -149,7 +149,7 @@ def _dim_segments(recipe: Recipe) -> list[tuple[Any, str, str]]:
 
 
 def _label_sets(parts: list[PartInfo]) -> list[dict[str, Any]]:
-    """各期维度取值的差异（评审一-M2）：按分段 id 比较各期配方里 dimension、derived 段的期望标签（规范写法，
+    """各期维度取值的差异：按分段 id 比较各期配方里 dimension、derived 段的期望标签（规范写法，
     按 match_key 比）。只在含这个分段的各期之间比；集合都相同就不列。
 
     missing 是相对全部各期并集少了哪些，extra 是比全部各期都有的（交集）多了哪些：D04 去掉「7-8」以后，
@@ -193,7 +193,7 @@ def _label_sets(parts: list[PartInfo]) -> list[dict[str, Any]]:
 def classify_changes(parts: list[PartInfo], target: Recipe, *,
                      current_tables: dict[str, list[ColumnOut]] | None,
                      retired_status: dict[str, dict[str, dict]] | None = None) -> ChangeClass:
-    """目标配方相对结果快照各期、当前版本的变化分三档（P3-SPEC 2.5，评审二-M3 后改）。
+    """目标配方相对结果快照各期、当前版本的变化分三档。
 
     1. **不兼容**：拿目标配方和 parts 里**每一期的配方**分别调 table_changes，出现 INCOMPATIBLE_KINDS 就是不兼容。
        逐期比是因为单位、类型、常量取值只要和任何一期不同，同一列里就混了两种口径。
@@ -282,7 +282,7 @@ def classify_changes(parts: list[PartInfo], target: Recipe, *,
 
 
 # ==========================================================================
-# 累积计划（P3-SPEC 2.4）
+# 累积计划
 # ==========================================================================
 
 
@@ -295,12 +295,12 @@ def plan_accumulate(*, new_recipe: Recipe, new_period: tuple[str, str], period_s
                     staging_kind: str, current_mode: str | None, current_snapshot_kind: str | None,
                     parts: list[PartInfo], current_tables: dict[str, list[ColumnOut]] | None,
                     retired_status: dict[str, dict[str, dict]] | None = None) -> AccumulatePlan:
-    """这次导入启用后，当前版本由哪几期组成（P3-SPEC 2.4 的判定表）。不物化：union 留给调用方物化后填。
+    """这次导入启用后，当前版本由哪几期组成。不物化：union 留给调用方物化后填。
 
     - 新配方是每期替换：replace，结果只有本期；当前是累积快照时 mode_switch=accumulate->replace，各期列进 dropped。
     - 新配方是按期累积：
       - 没有当前快照、当前是简单导入、首次导入或从简单导入切换：first；
-      - 现行也是累积：先判不兼容（restart 优先于 rejected，评审一-m12）——目标配方对结果快照里留下的任何一期
+      - 现行也是累积：先判不兼容（restart 优先于 rejected）——目标配方对结果快照里留下的任何一期
         不兼容，或者留下的某一期的配方不满足累积资格（parts[].blockers），restart，结果只有本期，此前各期列进
         dropped，部分重叠的各期写进 overlaps 只作提示。否则按统计期判：部分重叠 rejected；起止都相同
         replace_period；不相交 append（早于已有的某一期时 backfill）。修改配方、不换文件（staging_kind=redraft）
@@ -309,9 +309,9 @@ def plan_accumulate(*, new_recipe: Recipe, new_period: tuple[str, str], period_s
         （append / replace_period）；没有统计期或不满足资格时 first（reason 写明），不兼容时 restart。
 
     period 除了 start、end 还带 source（period_source：cells / human）：补传早期而本期统计期是人工录入时，差异卡的
-    period_backfill 要改为需确认（2.3，评审一-m12），WP-3 只拿得到计划，从这里读。
+    period_backfill 要改为需确认，差异卡只拿得到计划，从这里读。
     parts 里本期标 new: true；本期的 file_name、rows 这里不知道（签名里没有），留空，调用方按试运行回执补上。
-    结果只剩本期时不比新增、退役（没有早期各期可保留，列就跟着本期走，破坏性变化由期 2 的 breaking 确认项兜住），
+    结果只剩本期时不比新增、退役（没有早期各期可保留，列就跟着本期走，破坏性变化由breaking 确认项兜住），
     label_sets 也为空（restart 的结果只有本期）。rejected 时 parts 是原样不动的当前各期，label_sets 为空。
     current_tables 为 None 时按当前快照各期的配方推出表结构（含要被替换的那一期），新增、退役照样比得出来；
     早已退役的列只在真实的表结构里有，所以有当前快照时调用方应当给 current_tables。
@@ -424,14 +424,14 @@ def plan_accumulate(*, new_recipe: Recipe, new_period: tuple[str, str], period_s
 
 
 # ==========================================================================
-# 并集 id 与物化（P3-SPEC 2.1、2.6）
+# 并集 id 与物化
 # ==========================================================================
 
 
 def retired_columns(change: Any, current_tables: dict[str, list[ColumnOut]] | None) -> dict[str, list[ColumnOut]]:
     """把计划（AccumulatePlan）或 classify_changes 的结果里的退役项，换成 materialize_union 的 retired 参数。
 
-    顺序有讲究（P3-SPEC 2.6「退役列按退役先后追加」）：**先 retired_existing，再 retired_new**，各自按
+    顺序有讲究：**先 retired_existing，再 retired_new**，各自按
     current_tables 里的列序。当前版本的表结构里，早先退役的列本来就排在目标配方的列之后、按退役先后排着；这次才
     退役的列原是目标配方里的列，排在前面。照 current_tables 的顺序直接拼，新退役的就跑到早先退役的前面去了。
     退役列的顺序决定并集的建表语句，也就决定库文件的哈希：复活时重新物化要得到同一个哈希，同一组输入就必须
@@ -498,7 +498,7 @@ def union_id(source_id: str, parts: list[tuple[str, str, str]], target_recipe_sh
 
 def union_options(parts: list[tuple[str, str, str]], target_recipe_sha: str, *,
                   retired: dict[str, list[ColumnOut]] | None = None) -> dict[str, Any]:
-    """并集构建登记的 options（TableBuild.options，P3-SPEC 2.1）：{"kind": "union", "parts", "target_recipe_sha256"}，
+    """并集构建登记的 options（TableBuild.options）：{"kind": "union", "parts", "target_recipe_sha256"}，
     有退役列时加 "retired"。与 union_id 的输入一一对应，管理员按 options 就能复核 id 是怎么来的。"""
     options: dict[str, Any] = {"kind": "union", "parts": _ordered_parts(parts),
                                "target_recipe_sha256": target_recipe_sha}
@@ -509,7 +509,7 @@ def union_options(parts: list[tuple[str, str, str]], target_recipe_sha: str, *,
 
 
 class _Table:
-    """并集里的一张表：列（目标配方的在前、退役的按给定顺序追加在后）、主键、日期轴列。期 5：列表写入的表按 period
+    """并集里的一张表：列（目标配方的在前、退役的按给定顺序追加在后）、主键、日期轴列。列表写入的表按 period
     分期（list_period_columns）：按日期列的，U3 核对那一列落在该期统计期内；加统计期起止两列的，核对两列就是该期。"""
 
     def __init__(self, name: str, cols: list[ColumnOut], grain: list[str],
@@ -590,7 +590,7 @@ def _layout(target: Recipe, parts: list[UnionPart],
 
 def _create(conn: sqlite3.Connection, table: _Table) -> None:
     """建表，写法与执行器相同（recipe_engine._create_tables）：STRICT；主键列 NOT NULL；单列 INTEGER 主键写成
-    列约束的 PRIMARY KEY DESC，不让它成为 rowid 的别名（rowid 必须是插入序号，期 4 按 rowid 区间溯源）。"""
+    列约束的 PRIMARY KEY DESC，不让它成为 rowid 的别名（rowid 必须是插入序号，溯源时按 rowid 区间溯源）。"""
     types = {c.name: c.type for c in table.cols}
     alias = len(table.grain) == 1 and types.get(table.grain[0]) == "INTEGER"
     defs = []
@@ -615,7 +615,7 @@ def _check(cid: str, kind: str, title: str, *, checked: int, failed: list[str], 
 
 def materialize_union(out: Path, *, target: Recipe, parts: list[UnionPart],
                       retired: dict[str, list[ColumnOut]] | None = None) -> UnionReport:
-    """按目标配方的表结构，把各期构建库物化成一个并集库（P3-SPEC 2.6）。同步，调用方放进线程池并占 parse_slot。
+    """按目标配方的表结构，把各期构建库物化成一个并集库。同步，调用方放进线程池并占 parse_slot。
 
     parts 已按统计期排序，可以只有一期（移除、撤销之后剩一期而那一期的配方不是目标配方，7.4）。retired 是退役列：
     表 → 列，整张退役的表给全部的列，**用 retired_columns(计划, current_tables) 拼**（先 retired_existing、再
@@ -623,10 +623,10 @@ def materialize_union(out: Path, *, target: Recipe, parts: list[UnionPart],
 
     0. 逐期算构建库文件的 sha256，和 UnionPart.db_sha256（TableBuild 登记的）、manifest_db_sha256（导入清单里的）
        都比对，不一致抛 UnionError(part_tampered)；文件不在抛 part_missing。各期以 immutable 方式附加，SQLite 不会
-       再校验，被改过的库附加进来就被「洗白」成新版本了，所以必须在附加之前算（评审一-M4）。
+       再校验，被改过的库附加进来就被「洗白」成新版本了，所以必须在附加之前算。
     1. 先写 <out>.tmp-<随机>（open_checked_sqlite，关 DQS，回滚日志、不开 WAL），成功后 os.replace 到 out。
     2. 建表：目标配方的列在前、退役列追加在后；grain 非空时加 PRIMARY KEY，主键列 NOT NULL。
-    3. 逐期附加（mode=ro&immutable=1）、断言该期每张表 rowid 从 1 连续（不成立抛 union_failed：期 4 按偏移把并集
+    3. 逐期附加（mode=ro&immutable=1）、断言该期每张表 rowid 从 1 连续（不成立抛 union_failed：溯源时按偏移把并集
        rowid 换算回该期构建库，依赖这一条）、INSERT … SELECT … ORDER BY rowid（只选这一期有的列）、每期一个事务、
        提交后 DETACH（SQLite 不允许在事务里 DETACH；逐期附加也绕开了最多附加 10 个库的上限）。
     4. 记下每期每张表的 rowid 区间（并集里的、该期构建库里的）。
@@ -838,7 +838,7 @@ def _finish(conn: sqlite3.Connection, layout: dict[str, _Table], parts: list[Uni
             u2.append(f"表「{table.name}」有 {dup} 组主键重复")
     checks.append(_check("U2", "union_pk", "累积后主键不重复", checked=len(keyed), failed=u2, sql=sql2))
 
-    # U3 统计期：第 k 期的 rowid 区间里，日期都在 [start_k, end_k] 之内。期 5：按日期列分期的列表，日期为空也算不在；
+    # U3 统计期：第 k 期的 rowid 区间里，日期都在 [start_k, end_k] 之内。按日期列分期的列表，日期为空也算不在；
     # 加统计期起止两列的列表，两列必须正好是这一期
     u3: list[str] = []
     sql3, params3, checked3 = None, [], 0

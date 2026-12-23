@@ -6,12 +6,12 @@ import { analysisTeamRun } from '../../run/__tests__/synthetic'
 import type { RunEvent } from '../../types'
 
 /**
- * 分析能力一轮在问数据时间线、出具横幅上的样子，scripts/check-stream.mjs 按它检查：
+ * 分析结果在问数据时间线、出具横幅上的样子，scripts/check-stream.mjs 按它检查：
  *
  * - ?syn=analysis：两轮真跑出来的事件（fixtures.json 的 analysis_agent、analysis_card，后端测试库里的虚构零售库 shop、模型换成
  *   脚本录下的）。第一轮 Agent 查两次库、写错一次变化拆解（调用有误）、做变化拆解、波动基线（算不了）、可比性检查，报告有 3 处
  *   分析说法标注（check，不影响档位）；第二轮分析卡两项（波动基线算不了、按地区拆解）
- * - ?syn=analysis-issued：出具横幅里分析能力一轮的三项都在——分析说法 strict 记了缺口、指标两期有条件可比和不可比、报告引用的
+ * - ?syn=analysis-issued：出具横幅里分析结果的三项都在——分析说法 strict 记了缺口、指标两期有条件可比和不可比、报告引用的
  *   指标没追到原始数据（受管级别记了缺口）
  * - ?syn=analysis-team：协作成员调分析工具（编号是成员自己的）
  *

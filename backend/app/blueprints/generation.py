@@ -26,7 +26,7 @@ JOINT_UNFILLED = "tpl.joint_unfilled"
 METRIC_EXPR = "tpl.metric_expr"
 METRIC_COLUMN = "tpl.metric_column"
 SQL_REJECTED = "tpl.sql_rejected"
-#: 指标式里能用的函数：取格和算术（叙述层不做算术，算术只在口径卡里，P7）
+#: 指标式里能用的函数：取格和算术（叙述层不做算术，算术只在口径卡里）
 METRIC_FUNCS = frozenset({"cell", "round", "abs", "min", "max"})
 
 BLUEPRINT_REPAIR_PROMPT = (

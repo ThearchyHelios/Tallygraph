@@ -1,4 +1,4 @@
-"""数据源的定时维护（app/data/source_maintenance.py，next-round 03 B4、总方案 X4）。
+"""数据源的定时维护（app/data/source_maintenance.py）。
 
 定时只有一套：维护就是一条 target_kind=source_maintenance 的 Schedule，认领、补跑、积压只记一条都是 scheduler 那一套。
 这里守：
@@ -113,7 +113,7 @@ async def test_fire_builds_introspect_then_profile_in_order(client, tmp_path, ma
 
 async def test_observing_again_within_the_window_records_why_in_the_fire(client, tmp_path, made):
     """只选取值观察：12 小时内观察过的表不再观察，任务以 0 张表结束。建任务时就判断得出（这次没有探查、也没排在起草后面，
-    开始时表结构、目录不会变）：原因记进触发记录的 inputs.skipped 和 reason（下一轮验收：以前只在剖析任务的提醒里）。
+    开始时表结构、目录不会变）：原因记进触发记录的 inputs.skipped 和 reason（以前只在剖析任务的提醒里）。
     任务照建（触发照旧是 started，不当成没能发起）。"""
     sid = await _source(client, tmp_path / "c.db")
     try:

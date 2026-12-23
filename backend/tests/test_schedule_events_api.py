@@ -1,4 +1,4 @@
-"""事件触发的定时任务接口（api/schedules.py，docs/design/orchestration-round/00-总方案.md §4）。
+"""事件触发的定时任务接口（api/schedules.py）。
 
 - 建任务收 trigger_kind（cron 缺省，字段和行为一字不变）/ trigger：事件触发时 cron 存空串、下一次触发为空，目标只能是工作流；
   核对对象（表格在、是按期累积的上传表格；上游工作流在、已发布；数据源在；只认的应用在），输入模板按事件种类核对 {{ event.* }}；
@@ -382,7 +382,7 @@ async def test_trigger_options(client):
 
 
 async def test_include_rejected_and_backfill_through_the_api(client):
-    """复核 M1、C5：上游工作流的触发缺省不认途经驳回的、应用补算的，说法照实写；勾了「也认」的存下来、说法跟着变；
+    """上游工作流的触发缺省不认途经驳回的、应用补算的，说法照实写；勾了「也认」的存下来、说法跟着变；
     别的事件带这两项拒收"""
     a, a_name = await workflow("日报")
     b, _ = await workflow("汇总", fields=[{"name": "rej"}])

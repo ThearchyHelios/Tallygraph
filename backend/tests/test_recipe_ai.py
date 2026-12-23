@@ -1,4 +1,4 @@
-"""WP-4 AI 兜底起草（recipe_ai）的单元测试（P2-SPEC 9.6 的 WP-4 部分）。
+"""AI 兜底起草（recipe_ai）的单元测试。
 
 不调用任何真实模型：ai_draft 注入假模型（async ainvoke(messages) -> AIMessage）；可用性的用例用独立的内存库建接入，
 resolve_draft_model 走到 build_chat_model 时 monkeypatch 成假模型。夹具一律合成、假名。
@@ -634,7 +634,7 @@ async def test_rules_draft_section_hides_hidden_and_numeric_labels():
 
 
 # ==========================================================================
-# 评审修复：数据行不当表头外发、压缩表示只靠 text、日期轴不发值
+# 数据行不当表头外发、压缩表示只靠 text、日期轴不发值
 # ==========================================================================
 
 

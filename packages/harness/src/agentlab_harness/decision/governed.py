@@ -1,4 +1,4 @@
-"""路径 B：瘦身后的受管企业决策 7 阶段引擎（`decision.governed`，纯内核零 `app.*` 依赖）。
+"""受管企业决策 7 阶段引擎（`decision.governed`，纯内核零 `app.*` 依赖）。
 
 严格遵循企业决策智能规范（Stage 1–7 + 6 项 Pre-Flight 检查）：
 - 零 `app.*` 导入：所有事实取证、数据库持久化、长任务、审批待办与 SHA-256 封存一律走 `DecisionPorts`；
@@ -1139,7 +1139,7 @@ class GovernedDecisionEngine:
                 )
                 eff_autonomy = "L2"
 
-        # -- 输入事实来源追踪与示例数据降级护栏（Wave A3） -----------------
+        # -- 输入事实来源追踪与示例数据降级护栏 -----------------
         fact_label_map: dict[str, str] = {}
         if spec is not None and spec.source_model is not None:
             for fdef in spec.source_model.facts:

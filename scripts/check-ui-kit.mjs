@@ -477,7 +477,7 @@ await section('lib/evidence：证据状态的四通道元数据、报告节点�
     const eq = (name, got, want) => out.push([name, got === want, got === want ? '' : `得到 ${JSON.stringify(got)}，应为 ${JSON.stringify(want)}`])
     const ok = (name, cond, detail = '') => out.push([name, !!cond, cond ? '' : detail])
     const codes = ev.EVIDENCE_STATES
-    // 方案 6.1 的八种（确定性、概率性四种、无证据、连接性、旧运行候选），加三期无证据的两个变体：
+    // 方案 6.1 的八种（确定性、概率性四种、无证据、连接性、旧运行候选），加实体与引文无证据的两个变体：
     // 可疑实体（疑似不存在的名称）、无法核实（表结构快照不全），加裁判拆档的两种：证据相矛盾、证据不足
     ok('十二种状态一种不少', ['deterministic', 'supported', 'partial', 'contradicted', 'insufficient', 'unsupported', 'unjudged', 'none',
       'connective', 'candidate', 'suspect', 'unverified'].every((c) => codes.includes(c)) && codes.length === 12, codes.join(','))
@@ -603,7 +603,7 @@ await section('lib/evidence：证据状态的四通道元数据、报告节点�
   })) check(name, ok, detail)
 })
 
-await section('lib/evidence：结论句裁判（四期）——判定的徽标、计数、答复形状、改写一次', async () => {
+await section('lib/evidence：结论句裁判——判定的徽标、计数、答复形状、改写一次', async () => {
   for (const [name, ok, detail] of await page.evaluate(() => {
     const { evidence: ev, terms: t } = window.__ui.lib
     const fj = window.__ui.evidenceJudge
@@ -687,7 +687,7 @@ await section('lib/evidence：结论句裁判（四期）——判定的徽标�
   })) check(name, ok, detail)
 })
 
-await section('lib/evidence：裁判拆档（JR）——证据相矛盾、证据不足、计数、跳转轮次、模型提醒、审计行、讲方法的句子', async () => {
+await section('lib/evidence：裁判拆档——证据相矛盾、证据不足、计数、跳转轮次、模型提醒、审计行、讲方法的句子', async () => {
   for (const [name, ok, detail] of await page.evaluate(() => {
     const { evidence: ev, terms: t } = window.__ui.lib
     const fv = window.__ui.evidenceVerdict
@@ -1130,7 +1130,7 @@ await section('管理页共用件：页头、连通胶囊、单选组、删除�
   await page.evaluate(() => window.__ui.toast.dismiss())
 })
 
-await section('提示条 Notice、回执块（期 3 共用件：导入向导、修复面板、版本页都用这一份）', async () => {
+await section('提示条 Notice、回执块（共用件：导入向导、修复面板、版本页都用这一份）', async () => {
   await page.locator('#notice-demo').scrollIntoViewIfNeeded()
   const notices = page.locator('#notice-demo [data-notice]')
   check('Notice：三种语气各一条', (await notices.count()) === 3)
@@ -1168,7 +1168,7 @@ await section('提示条 Notice、回执块（期 3 共用件：导入向导、�
   await sum.locator('[data-excluded-rows="32-32"]').click()
   check('点行号定位到那一行（工作表!A行号）', (await page.locator('#receipt-focus').innerText()) === '客流汇总!A32')
   const unrecorded = page.locator('#receipt-unrecorded [data-summary-excluded]')
-  check('回执里没有 rows_excluded（期 3 之前的导入）：写「未记录」，不当作「没有」',
+  check('回执里没有 rows_excluded（旧版导入）：写「未记录」，不当作「没有」',
     (await unrecorded.getAttribute('data-summary-excluded')) === 'unrecorded'
     && (await unrecorded.innerText()).includes('这次导入未记录排除的行'))
 })

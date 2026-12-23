@@ -1,4 +1,4 @@
-"""多进程协调用的表（app/cluster，docs/design/orchestration-round/00-总方案.md §5 W2-b）。
+"""多进程协调用的表。
 
 由 app/db/models.py 末尾整模块导入，create_all 建表（都是新表）。认领用的 owner 列加在各自的表上（runs、chat_turn_jobs、
 各种后台任务表……，见 db/base 的迁移），这里只放协调本身的几张：

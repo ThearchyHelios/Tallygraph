@@ -10,7 +10,7 @@ from __future__ import annotations
 
 #: 平台内置能力：把一个文件按上传源已有的配方导入成一期
 TABLE_IMPORT_PERIOD = "table_import_period"
-#: 文件类型白名单（待拍板 Q5 按推荐）
+#: 文件类型白名单
 ALLOWED_MIME_PREFIXES = (
     "application/pdf",
     "application/msword",

@@ -1,6 +1,6 @@
 """值取自遮罩格的口径卡指标：交给写作者的目录、存进报告文档的证据目录里写「已遮罩」，引用它的报告自查记 masked_cell。
 
-验收第二轮发现：口径卡 phone_raw = cell(nodes.q_cust, 0, 'phone')（phone 设了遮罩），写作要求点名 [[m:phone_raw]]，报告自查
+原有缺陷：口径卡 phone_raw = cell(nodes.q_cust, 0, 'phone')（phone 设了遮罩），写作要求点名 [[m:phone_raw]]，报告自查
 判 ok、violations 为空，正文写出号码；证据面板的指标步骤写着「已遮罩」，同一步的 rendered、片段的字、引用的值却都是号码。
 报告自查以前只查 kind 为 cell 的引用；写作目录、文档的证据目录收着上游口径卡的全部指标（没被引用的也收），值和渲染原样写着。
 

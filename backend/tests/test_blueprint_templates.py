@@ -1,7 +1,7 @@
-"""场景模板与实例化（docs/design/normal-user-apps.md N3、§3.3、§3.4）。
+"""场景模板与实例化。
 
 每个模板用一张完整的示例蓝图实例化：
-- 生成关节没填时：画布校验（engine/schema.validate_graph）过得了，关节标「待填」，问题里是 tpl.joint_unfilled（P3）；
+- 生成关节没填时：画布校验（engine/schema.validate_graph）过得了，关节标「待填」，问题里是 tpl.joint_unfilled；
 - 骨架比对没有差异；生成关节都填上之后，发布前检查（governance.publish_issues，已发布级）没有 error；
 - 应用草稿合 agentlab.app/1 的形状，固定版本还没有版本号；定时任务、岗位绑定按卡片来。
 
@@ -268,7 +268,7 @@ def test_trial_inputs_follow_the_cadence():
 
 
 def test_freeform_people_rows_follow_the_imported_graph():
-    """自由形的「谁来做」按导入的图列（05-已知遗留 (d)）：同一个岗位用在几处合成一行、说明写全；发起人、表达式派单的步骤是
+    """自由形的「谁来做」按导入的图列：同一个岗位用在几处合成一行、说明写全；发起人、表达式派单的步骤是
     只读行；没有人工节点和写入的图一行都没有。卡片上留着、图里已经没有的岗位照实提醒，不静默删掉。"""
     from app.blueprints.ops import blueprint_issues
     from app.blueprints.templates import freeform

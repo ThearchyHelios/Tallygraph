@@ -80,7 +80,7 @@ async def ask(ctx: NodeContext, payload: dict[str, Any], **request: Any) -> Any:
 
 
 def reject_route(ctx: NodeContext) -> dict[str, Any] | None:
-    """驳回之后去哪（总方案 §3 的驳回出口），放进中断内容：待办卡的提示、驳回之后的那句、处理过的结果照它说，不再一律写
+    """驳回之后去哪，放进中断内容：待办卡的提示、驳回之后的那句、处理过的结果照它说，不再一律写
     「转入驳回分支」或「本次运行终止」。
 
     - {"to": [{node_id, label}]}：接了驳回出口，驳回后转到这几步（节点 id、名字按这次运行的说法：子工作流里的写

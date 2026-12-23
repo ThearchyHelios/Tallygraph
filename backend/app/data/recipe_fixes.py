@@ -1,4 +1,4 @@
-"""修复按钮（期 3，WP-2，P3-SPEC 第 3 节）：从问题算出封闭的修复提议，再把选中的选项换算成配方补丁。
+"""修复按钮：从问题算出封闭的修复提议，再把选中的选项换算成配方补丁。
 
 **客户端只发 fix_id、选项值和理由，不发补丁**（3.1）。补丁里的文字只有三种来源：
 - 文件里的原文：标签、表头、分段标题、锚点文字，都来自执行器填的 Problem.fix_args（执行器从格子里取）；
@@ -7,13 +7,13 @@
 没有正则，没有用户输入的匹配常量。所以 fix_ops 只认 proposal.options 里有的选项值：带文件原文的选项值
 （「<候选格>|pick:<词>」、新工作表名）都是服务端算出来放进去的，客户端改不了内容。
 
-**入参 recipe 一律是完整形式**（Recipe.model_validate(x).model_dump(mode="json")，与 answers_base 相同，评审二-M1）：
+**入参 recipe 一律是完整形式**（Recipe.model_validate(x).model_dump(mode="json")，与 answers_base 相同）：
 暂存区存的是 canonical 形式，等于默认值的字段被去掉了，在它上面写补丁，replace /sheets/{si}/hidden/rows 这类路径会
-不存在。WP-5 调用前先转成完整形式。补丁只用 recipe.apply_patch 支持的 add / replace / remove，路径按 id 在完整
+不存在。导入流程调用前先转成完整形式。补丁只用 recipe.apply_patch 支持的 add / replace / remove，路径按 id 在完整
 形式里找下标。
 
 提议不存库：staging_out 每次按暂存区里存的问题现算。同样的问题得到同样的提议 id（"fx-" + sha1(kind|目标键)[:12]），
-界面按问题上的 fix_ids 放按钮（FixAnchor，评审三-B2）。
+界面按问题上的 fix_ids 放按钮（FixAnchor）。
 """
 from __future__ import annotations
 
@@ -61,7 +61,7 @@ _PICK_OPTIONS_MAX = 3
 
 
 class EditRequestError(ValueError):
-    """修改请求本身不对（不是「泛化不了」）。code 是接口层要回的机读码（P3-SPEC 9.1）：
+    """修改请求本身不对（不是「泛化不了」）。code 是接口层要回的机读码：
 
     - edit_invalid：选项不在提议里、理由超长、框选的选项写错（422）；
     - reason_required：需要理由的选项没给理由（422；界面要先填理由再预览，10.2）。
@@ -189,7 +189,7 @@ def finish(recipe: dict[str, Any] | None, ops: list[dict[str, Any]], *, kind: st
     """应用补丁、按 schema 解析、算哈希（与暂存区的哈希同一口径：apply_patch → 解析 → recipe_sha256）。
 
     补丁应用不上或解析不过时 ok=False：正常流程不会出现（补丁按当前工作配方写），出现说明提议已经过期，
-    界面照原因提示重新打开问题。语义问题（静态校验的其余规则）不在这里判：预览时 WP-5 照常静态校验、干跑。"""
+    界面照原因提示重新打开问题。语义问题（静态校验的其余规则）不在这里判：预览时仍然静态校验、干跑。"""
     base = recipe if isinstance(recipe, dict) else {}
     try:
         new = apply_patch(base, ops)
@@ -759,7 +759,7 @@ def _o_declare_total(recipe: dict, p: FixProposal, opt: FixOption, reason: str |
 
 
 # ==========================================================================
-# 期 5：列表中间像小计的行改作小计核对
+# 列表中间像小计的行改作小计核对
 # ==========================================================================
 
 
@@ -1068,7 +1068,7 @@ def _o_declare_hidden(recipe: dict, p: FixProposal, opt: FixOption, reason: str 
 
 
 # ==========================================================================
-# ⑨ 更新工作表名（P3-SPEC 6.1）
+# ⑨ 更新工作表名
 # ==========================================================================
 
 
@@ -1215,7 +1215,7 @@ def fix_ops(recipe: dict[str, Any], proposal: FixProposal, option: str, reason: 
 
     选项不在 proposal.options 里、需要理由而没给（或超长）时抛 EditRequestError（code 见该类）。提议的目标在
     当前工作配方里已经找不到时返回 ok=False（problems 写原因）。理由去掉首尾空白后写进配方，进配方哈希：预览和
-    应用必须用同一个理由（评审三-B1）。"""
+    应用必须用同一个理由。"""
     opt = next((o for o in proposal.options if o.value == option), None)
     if opt is None:
         raise EditRequestError("edit_invalid", "所选的处理方式不在这条修复建议的选项里，请重新打开修复建议")
@@ -1237,7 +1237,7 @@ def fix_ops(recipe: dict[str, Any], proposal: FixProposal, option: str, reason: 
 
 
 def proposal_from_dict(data: dict[str, Any]) -> FixProposal:
-    """FixProposal 的 JSON（asdict）→ dataclass。WP-5 把提议存进响应、按 fix_id 找回来时用。"""
+    """FixProposal 的 JSON（asdict）→ dataclass。导入流程把提议存进响应、按 fix_id 找回来时用。"""
     opts = [FixOption(**{k: v for k, v in o.items() if k in {f.name for f in dataclasses.fields(FixOption)}})
             for o in data.get("options") or []]
     a = data.get("anchor") or {}

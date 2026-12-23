@@ -1,4 +1,4 @@
-"""定时任务的目标（docs/design/next-round/00-总方案.md X4：定时只有一套）。
+"""定时任务的目标。
 
 骨架给 Schedule 加了 target_kind / target_id；workflow_id 是老表上的非空约束，只加不改的迁移放宽不了。规矩只在
 scheduler/service.py 的一处封装里：workflow 目标的 target_id 同 workflow_id；不是工作流的目标 workflow_id 存空串。

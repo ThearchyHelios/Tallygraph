@@ -1,4 +1,4 @@
-"""驳回 ≠ 失败（docs/design/next-round/05-已知遗留.md (a)、(h)；总方案 X9）。
+"""驳回 ≠ 失败。
 
 人的驳回（工具调用审批、代码执行审批、审批设了驳回即终止、填写 / 编辑被驳回、动作确认、双盲裁决）以前在引擎里抛普通的
 NodeError，运行记成 failed：通知推「实例失败」，定时推「运行失败」，记录页给「继续运行」——接着跑只会读到同一个驳回答复、
@@ -110,7 +110,7 @@ async def test_a_rejection_ends_the_run_as_cancelled_with_who_and_why(kind):
 @pytest.mark.parametrize("kind", list(GATES))
 async def test_the_rejected_step_says_so_on_its_node_failed(kind):
     """节点层照旧发 node.failed（时间线、实例进度按它收尾这一步），数据里带上 reason=rejected（和 run.cancelled 同一个字段名）、
-    哪种关卡、结论、谁、备注：画布、航迹、时间线、问数据过程据此画「被驳回」，不画成失败（05 (a)、总方案 X9）。原话照旧。"""
+    哪种关卡、结论、谁、备注：画布、航迹、时间线、问数据过程据此画「被驳回」，不画成失败。原话照旧。"""
     run_id = await _rejected_run(kind)
     await _wait(run_id, ("cancelled", "failed", "succeeded"))
     [failed] = [e for e in await _events(run_id, "node.failed") if e.node_id == "gate"]
@@ -187,7 +187,7 @@ async def test_the_api_carries_end_reason_and_refuses_to_continue_a_rejected_run
 
 
 async def test_resume_on_a_rejected_run_says_rejected_with_the_same_code(client):
-    """对被驳回的运行调 /resume：照 end_reason 说「被驳回」，和 /continue 同一个错误码 run_rejected（下一轮验收：以前说
+    """对被驳回的运行调 /resume：照 end_reason 说「被驳回」，和 /continue 同一个错误码 run_rejected（以前说
     「这次运行已取消…已取消的运行请重新发起」）。手动停止的照旧说已取消；存量的 failed + 驳回也说被驳回，不再叫人点
     「继续运行」。"""
     run_id = await _rejected_run("approve")
@@ -296,7 +296,7 @@ async def test_a_run_still_queued_at_restart_gets_its_run_failed_event():
 @pytest.mark.parametrize("tolerance", [{"on_error": "continue"}, {"retries": 1, "retry_backoff": 0.01}])
 async def test_a_rejection_is_neither_retried_nor_swallowed_by_on_error(kind, tolerance):
     """「失败重试」「出错时继续」是给故障准备的。驳回是人的决定：重试只会把同一件事再问一遍人，on_error=continue 会把
-    驳回吞掉、接着往下走、最后以 succeeded 结束——通知、定时推送、发布单都看不到这次驳回（总方案 X9）。"""
+    驳回吞掉、接着往下走、最后以 succeeded 结束——通知、定时推送、发布单都看不到这次驳回。"""
     gate, said = GATES[kind]
     gate = {**gate, "data": {**gate["data"], "config": {**gate["data"]["config"], **tolerance}}}
     run = await run_manager.start(graph=chain(START, gate, OUT), input_payload={"q": "x"})

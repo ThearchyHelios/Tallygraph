@@ -1,4 +1,4 @@
-"""W1–W6 全量回归单测：实体作用域透传、日度周期性门禁、数据质量探针、决策工作表联动与编码记忆复用。"""
+"""实体作用域透传、日度周期性门禁、数据质量探针、决策工作表联动与编码记忆复用。"""
 from __future__ import annotations
 
 from datetime import date, timedelta
@@ -31,7 +31,7 @@ from app.chat.code_memory import (
 from app.chat.grounding import _match_entities_fast, ground_question
 
 
-def test_w1_scope_filter_extraction_handles_join_alias_and_skips_builtin() -> None:
+def test_scope_filter_extraction_handles_join_alias_and_skips_builtin() -> None:
     metric = SimpleNamespace(
         key="teep",
         name="TEEP（日/周期修正口径）",
@@ -80,7 +80,7 @@ def test_w1_scope_filter_extraction_handles_join_alias_and_skips_builtin() -> No
     assert empty_l == ""
 
 
-def test_w2_daily_seasonality_avoids_sunday_false_alarm_and_catches_tuesday_crash() -> None:
+def test_daily_seasonality_avoids_sunday_false_alarm_and_catches_tuesday_crash() -> None:
     # 构造 10 周（70 天）贴近真实产线 TEEP 分布：工作日 ~72%，周六 ~55%，周日真实波动 [29..63]
     start = date(2026, 10, 12)  # 周一
     weekday_base = [71.5, 73.0, 72.0, 74.0, 69.5, 55.0, 38.0]
@@ -117,7 +117,7 @@ def test_w2_daily_seasonality_avoids_sunday_false_alarm_and_catches_tuesday_cras
     assert tue_res["same_weekday_verdict"] in ("outside_band", "far_outside_band")
 
 
-def test_w3_data_quality_probes_and_governed_report_zero_uncited_numbers() -> None:
+def test_data_quality_probes_and_governed_report_zero_uncited_numbers() -> None:
     pts = [
         *[((date(2026, 6, 11) + timedelta(days=i)).isoformat(), 0.95 + i * 0.02) for i in range(12)],
         *[((date(2026, 7, 1) + timedelta(days=i)).isoformat(), 65.0 + (i % 7)) for i in range(40)],
@@ -225,7 +225,7 @@ def test_w3_data_quality_probes_and_governed_report_zero_uncited_numbers() -> No
 
 
 @pytest.mark.asyncio
-async def test_w5_worksheet_inherits_attribution_early_stop_and_quality_notes() -> None:
+async def test_worksheet_inherits_attribution_early_stop_and_quality_notes() -> None:
     turn = TurnContext(
         turn_id="turn_teep_1",
         question="昨天10500002的teep如何？",
@@ -261,7 +261,7 @@ async def test_w5_worksheet_inherits_attribution_early_stop_and_quality_notes() 
     assert ws.turn_summary["attribution"][0]["scope_label"] == "产线 = LN10500002"
 
 
-def test_w6_code_tokens_prefix_strip_and_entity_pattern_generalization() -> None:
+def test_code_tokens_prefix_strip_and_entity_pattern_generalization() -> None:
     toks = extract_code_tokens("昨天 2026-12-20 产线 10500002 的 TEEP 如何？对比前 30 天")
     assert toks == ["10500002"]
 
@@ -301,7 +301,7 @@ def test_w6_code_tokens_prefix_strip_and_entity_pattern_generalization() -> None
 
 
 @pytest.mark.asyncio
-async def test_w6_cross_session_code_memory_record_and_grounding_recall() -> None:
+async def test_cross_session_code_memory_record_and_grounding_recall() -> None:
     from app.core import artifact_store
     from app.db.base import SessionLocal, init_db
     from app.db.models import Artifact, DataSource, Run

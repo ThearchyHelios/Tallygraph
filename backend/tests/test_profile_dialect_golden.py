@@ -1,4 +1,4 @@
-"""剖析 SQL 的方言金样（下一轮 03 细案 C2）：没有真库时挡住方言写法的回退。
+"""剖析 SQL 的方言金样：没有真库时挡住方言写法的回退。
 
 三层，各挡各的：
 
@@ -71,7 +71,7 @@ def _queries(kind: str) -> list[tuple[str, str | None]]:
                                                   "2026-08-27", 21)),
         ("day_volume", d.day_volume_sql(orders, d.column(META["orders"], "paid_at"), "2026-08-27", "2026-10-01")),
         ("sample", d.sample_value_counts_sql(orders, status, 1, 21)),
-        # 第 3 波：取值观察的最新业务日期（文字存的日期按字符串比）
+        # 取值观察的最新业务日期（文字存的日期按字符串比）
         ("max_date", d.max_date_sql(orders, d.column(META["orders"], "paid_at"))),
         ("max_date_text", d.max_date_sql(orders, d.column(META["orders"], "biz_day"), text=True)),
     ]

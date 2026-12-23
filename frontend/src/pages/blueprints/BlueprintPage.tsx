@@ -1,5 +1,5 @@
 /**
- * 蓝图页（/blueprints/:id、/blueprints/:id/trial，docs/design/normal-user-apps.md §4.2–§4.4）。
+ * 蓝图页（/blueprints/:id、/blueprints/:id/trial）。
  *
  * - 卡片（默认）：左边和助手对话（BlueprintChat），右边卡片和生成的工作流（BlueprintCards）；
  * - 试运行（trial）：应用的样子对着这次试运行解析（TrialSection）。
@@ -148,7 +148,7 @@ function BlueprintLoadError({ error, onRetry }: { error: unknown; onRetry: () =>
 
 /**
  * 底部一条：试运行、发布、存成我的应用。缺什么按服务端的蓝图检查说（issues 里 error 级的：缺必填项、没对到表、关节没填上），
- * 界面不自己判哪些项必填（P7）；老服务端没给检查结果时不拦，试运行被拒时照实说服务端的原因
+ * 界面不自己判哪些项必填；老服务端没给检查结果时不拦，试运行被拒时照实说服务端的原因
  */
 function BottomBar({ entry, onPublish }: { entry: BpEntry; onPublish: () => void }) {
   const bp = entry.blueprint!

@@ -1,7 +1,7 @@
 """实体层：报告里写的表名、字段名能点开出处，写了不存在的名字会被标出来。
 
 以前 `refunds` 这种写在反引号里的名字，报告不管它存不存在：模型编一个听起来很像的表名，
-读者无从分辨。三期：
+读者无从分辨。回归覆盖以下情形：
 
 - 数据源工具每次查询都把当时的表结构冻结成 schema_snapshot 工件（内容寻址），台账记一条
   schema 条目；查询条目记下 SQL 里 FROM / JOIN 的表（注释和字符串里的不算）
@@ -110,7 +110,7 @@ def test_sql_tables_ignore_comments_strings_and_cte_names(sql, tables):
 
 
 def test_query_entry_carries_tables_only_with_a_schema_snapshot():
-    """没有表结构快照（数据源没探查过结构）的查询保持二期的形状：只凭 SQL 和结果列核对名字，
+    """没有表结构快照（数据源没探查过结构）的查询保持旧版形状：只凭 SQL 和结果列核对名字，
     反引号里写的真实表名（没进这条 SQL）会被误标成编造的，这种运行不启用实体核对。"""
     payload = {"artifact": Q_ART, "columns": ["gmv"], "rows": [[1]], "sql": SQL, "source": SOURCE}
     plain = query_entry_fields(payload)
@@ -146,7 +146,7 @@ def test_catalog_lists_tables_and_columns_from_all_three_sources(catalog):
     assert catalog["c:amount"]["tables"] == ["orders", "refunds"]
 
 
-def test_phase_two_ledgers_build_no_entities():
+def test_legacy_ledgers_build_no_entities():
     old = {k: v for k, v in QUERY.items() if k not in ("schema_artifact", "tables")}
     catalog = build_catalog(nodes={}, ledger=[old])
     assert not [a for a, e in catalog.items() if e["kind"] in ("table", "column")]
@@ -183,8 +183,8 @@ def test_unknown_marker_is_suspicious_not_unresolved(catalog):
     assert doc["stats"]["unknown_entities"] == 1 and doc["stats"]["unresolved"] == 1
 
 
-def test_entity_markers_without_any_schema_keep_the_phase_one_answer():
-    """这次运行没查过库（或者是升级前的运行）：没有东西可以核对，t / c 仍按一期判为解析不了。"""
+def test_entity_markers_without_any_schema_keep_the_original_answer():
+    """这次运行没查过库（或者是升级前的运行）：没有东西可以核对，t / c 仍按旧规则判为解析不了。"""
     catalog = build_catalog(nodes={}, inputs={"week": "2026-W37"})
     doc = compose_doc("看 [[t:orders]]，还有 `ghost_table`。", catalog)
     [seg] = [s for s in iter_segments(doc) if s.get("ref")]

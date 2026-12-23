@@ -1,4 +1,4 @@
-"""按引用的列投影（data/sql_semantics.py 的 project_select / project_template / output_names，next-round 口径账本：整题等价
+"""按引用的列投影（data/sql_semantics.py 的 project_select / project_template / output_names，口径账本整题等价
 按答案引用的那几列比）。
 
 投影本身不判等价，只把「没被引用、去掉也不改变被引用那几列取值」的选择项去掉，交给现有的绑定和判等价。这里守两件事：

@@ -1,7 +1,7 @@
-"""配方执行器：交叉表（P2-SPEC 4.2、4.3、4.5、4.6、4.7）。
+"""配方执行器：交叉表。
 
 夹具是测试里现造的「结构仿照客流表」（坐标同 9.1，名字全是假名、数字随机），按需要改几格造出各种漂移；
-配方用契约里的参考配方 flow_recipe.json。不依赖 WP-1 的夹具。
+配方用契约里的参考配方 flow_recipe.json。不依赖公共交叉表夹具。
 """
 from __future__ import annotations
 
@@ -274,7 +274,7 @@ def test_regions_do_not_split_on_blank_edge_days():
 
 
 # --------------------------------------------------------------------------
-# 评审后新增的行为
+# 边界条件
 # --------------------------------------------------------------------------
 
 
@@ -352,7 +352,7 @@ def test_outside_text_with_digits_needs_confirmation():
 
 
 def test_outside_text_records_whether_its_row_or_column_is_hidden():
-    """期 4（P4-SPEC 7.3、调整 10，评审 hid.py 的复现）：区域外文字在隐藏行、隐藏列里时 hidden 为 True，可见的为
+    """：区域外文字在隐藏行、隐藏列里时 hidden 为 True，可见的为
     False；带附加文字的统计期格（period_source）同样写。裁判摘录只送 hidden is False 的项，隐藏行里的内部备注
     不能多一条经裁判外发的通道。隐藏行列在认领区域之外，不触发 hidden_rows / hidden_cols。"""
     def edit(ws, info):
@@ -576,7 +576,7 @@ def test_row_codes():
     ex = run(flow_book(days=3, edit=extra_row))
     assert codes(ex) == {"row_unclaimed"}
     p = problem(ex, "row_unclaimed")
-    # 期 3 起改为按行标签忽略（P3-SPEC 3.1：隔了空行的那一行加标签也认领不到）；fix_args 见 test_recipe_engine_p3
+    # 按行标签忽略；fix_args 见 test_recipe_engine_repairs
     assert p.fix == "ignore_cells" and p.cells[0] == f"{SHEET}!B32"
     ex = run(flow_book(days=3, edit=lambda ws, info: set_value(ws, "D32", 987654)))
     assert codes(ex) == {"row_without_label"}

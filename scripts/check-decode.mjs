@@ -1359,7 +1359,7 @@ await section('分支、循环出口的说法（runfx-9、终验 NEW）', async 
   check('没有出口的节点不进表', labelOf('x', 'out') === undefined)
 })
 
-await section('报告核对 report.checked、口径卡的台账（可点击证据第一期）', async () => {
+await section('报告核对 report.checked、口径卡的台账', async () => {
   // 夹具由后端 evidence.py 的 compose_doc 真跑生成（只用通用名），report_checked 是报告节点发的那条事件的载荷
   const evidence = JSON.parse(readFileSync(`${root}frontend/src/run/__tests__/evidence-doc.json`, 'utf8'))
   const rc = evidence.report_checked
@@ -1398,7 +1398,7 @@ await section('报告核对 report.checked、口径卡的台账（可点击证�
     row?.title === '核对报告：7/12 数字有出处 · 无证据 5 · 另有 1 处引用无法解析', row?.title)
   check('有无证据的地方就是提醒，不是安静的一行', row?.level === 'warn', row?.level)
   check('能下钻到报告文档', row?.artifact === rc.doc_artifact, row?.artifact)
-  // 「这种引用在后续版本支持」是 evidence-doc.json 里一期老文档存下的原因（后端 LEGACY_LATER_REASON），夹具有意保留，
+  // 「这种引用在后续版本支持」是 evidence-doc.json 里旧版文档存下的原因（后端 LEGACY_LATER_REASON），夹具有意保留，
   // 这里借它确认老文档的违规原话照样进展开区
   check('违规清单放进展开区', !!row?.detail?.includes('数字「12」没有出处') && !!row.detail.includes('这种引用在后续版本支持'),
     row?.detail?.slice(0, 80))
@@ -1658,7 +1658,7 @@ await section('工具门控 tool.gated（工具信任三档）', async () => {
   check('……不是「未识别的事件」', !bare.some((s) => s.title === '未识别的事件'))
 })
 
-await section('agent 字段按出处核对（可点击证据第二期）：抽取调用单独成行、两个新警告码说人话', async () => {
+await section('agent 字段按出处核对：抽取调用单独成行、两个新警告码说人话', async () => {
   const E = (seq, type, node_id, data = {}) => ({ seq, type, node_id, ts: 1790000000 + seq, data })
   // 两条警告的原话：和 backend/app/engine/nodes/llm.py 的 _field_warnings 同一个格式。先核对后端源码还是这么说的
   const MISMATCH = '有 1 个字段与查询快照不一致，已按快照取值：order_cnt 模型给出 1240，快照为 1234'
@@ -1780,7 +1780,7 @@ await section('agent 字段按出处核对（可点击证据第二期）：抽�
     && !odd.some((s) => /undefined|NaN/.test(`${s.title}${s.sub ?? ''}`)), odd.map((s) => s.title).join(' | '))
 })
 
-await section('口径卡指标不完整（数据目录阶段 0）：截断的查询结果整组拿来算的指标，警告说人话并指到 SQL', async () => {
+await section('口径卡指标不完整：截断的查询结果整组拿来算的指标，警告说人话并指到 SQL', async () => {
   const E = (seq, type, node_id, data = {}) => ({ seq, type, node_id, ts: 1790000000 + seq, data })
   // 日志带着结构化字段（metric_name、reason），界面读字段，不从原话里解析。先核对后端还发这两个字段
   const REASON = '基于被截断的查询结果计算（只取回了前 1000 行），结果不完整'
@@ -1809,7 +1809,7 @@ await section('口径卡指标不完整（数据目录阶段 0）：截断的查
     bare?.title)
 })
 
-await section('结论句裁判（可点击证据第四期）：裁判调用单独成行、几条警告说人话、封存后按需裁判有记录', async () => {
+await section('结论句裁判：裁判调用单独成行、几条警告说人话、封存后按需裁判有记录', async () => {
   const E = (seq, type, node_id, data = {}) => ({ seq, type, node_id, ts: 1790000000 + seq, data })
   // 原话和后端同一个格式：engine/judge.py 的 run_request、engine/nodes/report.py 的改写一次。先核对后端源码还是这么说的
   const judgePy = readFileSync(`${root}backend/app/engine/judge.py`, 'utf8')
@@ -2206,7 +2206,7 @@ await section('按后端原文匹配的地方：后端现在的原文、整改�
     sub.join(' | '))
 })
 
-await section('SQL 检查（数据目录阶段 4B）：指标所依据的查询未通过检查说成一行；助手自查和交付的问题写中文规则名', async () => {
+await section('SQL 检查：指标所依据的查询未通过检查说成一行；助手自查和交付的问题写中文规则名', async () => {
   const E = (seq, type, node_id, data = {}) => ({ seq, type, node_id, ts: 1790000000 + seq, data })
   // 日志按查询归并（同一条查询的问题一行），带着结构化字段：metric_names、problems、checks、source_node、source_field。
   // 界面读字段，不从原话里解析。先核对后端还发这些字段
@@ -2314,8 +2314,8 @@ await section('并行查询配对（A1）、查询的 SQL 检查（tool.end.chec
   check('……下一步说改来源查询的 SQL', !!m?.next?.includes('来源查询的 SQL'), m?.next)
 })
 
-await section('双盲复算与反方审稿的日志（期 3）：按 code 和结构化字段说人话，info 也上时间线，老日志缺字段不崩', async () => {
-  // 期 3 前后端共用的约定：后端发 log 时带 code 和结构化字段，时间线按 code 解读、不从原话里认。原话照旧留在展开区。
+await section('双盲复算与反方审稿的日志：按 code 和结构化字段说人话，info 也上时间线，老日志缺字段不崩', async () => {
+  // 前后端共用的约定：后端发 log 时带 code 和结构化字段，时间线按 code 解读、不从原话里认。原话照旧留在展开区。
   // 一致、裁决、记入数据目录这几条后端发的是 info：不上时间线的话，双盲复算节点就是一个跑了几十秒、什么都没说的黑盒
   const E = (seq, type, node_id, data = {}) => ({ seq, type, node_id, ts: 1790000000 + seq, data })
   const CARD = 'c0ffee'.repeat(10) + 'beef'
@@ -2477,8 +2477,8 @@ await section('双盲复算与反方审稿的日志（期 3）：按 code 和结
   check('……缺字段的工件 id 不当成可下钻的工件', !rows.some((s) => s?.artifact != null))
 })
 
-await section('核查类日志与出具缺口（期 4）：无法复算、未能反查、只查了部分数据源说人话，核查报上来的缺口另起两组', async () => {
-  // 期 3 时这三个代码界面认不得，只能照原话显示；出具缺口里双盲复算、反方审稿报上来的几条读成
+await section('核查类日志与出具缺口：无法复算、未能反查、只查了部分数据源说人话，核查报上来的缺口另起两组', async () => {
+  // 出具缺口里双盲复算、反方审稿报上来的几条读成
   // 「校验不完整：反方审稿「反方审稿」：反方审稿推翻了 1 句结论…」，前缀和正文重复，归在「校验不完整」下也不准。
   // 核查报上来的另起，再分两组：查出了问题的（两路结果不一致、结论被推翻）是「核查未通过」，没核成的（指标无法复算）
   // 是「核查未完成」——没核过的数说成「未通过」，读的人会以为这个数被查出了错
@@ -2588,7 +2588,7 @@ await section('核查类日志与出具缺口（期 4）：无法复算、未能
     && JSON.stringify(mod.splitIssuanceGaps([fencedGap])) === JSON.stringify({ failed: [], unfinished: [], other: [fencedGap] })
     && fencedRow?.title === `降档出具：校验不完整：${fencedGap}`, `${fencedGap} / ${fencedRow?.title}`)
 
-  // dual_check_catalog 的 written 带了写进去的值（期 4）：时间线写「…记为「值」」，值的写法和审批卡上的「会记为「值」」
+  // dual_check_catalog 的 written 带了写进去的值：时间线写「…记为「值」」，值的写法和审批卡上的「会记为「值」」
   // 同一个函数（catalogPatch 的 patchValueText），两处一字不差
   const cp = await import(await load('/src/run/catalogPatch.ts'))
   const { DUAL_CHECK_TEXT: DCT } = await import(await load('/src/lib/terms.ts'))
@@ -2723,7 +2723,7 @@ await section('结论句裁判的输出到了上限被截断（judge_truncated�
     && !/undefined|NaN/.test(`${bare?.title}${bare?.next ?? ''}`), bare?.title)
 })
 
-await section('审批质询 approval.inquiry（期 4）：一行「审批人质询」，标题带问题前 40 字，副标题说回答是否完成、查了几次', async () => {
+await section('审批质询 approval.inquiry：一行「审批人质询」，标题带问题前 40 字，副标题说回答是否完成、查了几次', async () => {
   // 前后端共用的约定：运行停在审批上时服务端追加 approval.inquiry，node_id 为空；data 里有问题、划选的原文、回答正文、
   // 回答文档、成没成、触顶原因、查询（queries 和 inquiry_artifacts 两份）。以前这类事件落进「未识别的事件」
   const E = (seq, type, node_id, data = {}) => ({ seq, type, node_id, ts: 1790000000 + seq, data })

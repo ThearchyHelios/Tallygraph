@@ -1,5 +1,4 @@
-"""口径召回：口径升版、目录事实被驳回或修改、表结构变动之后，追回已经交付的答案（docs/design/next-round/02-口径账本.md
-做法 7，拍板 L6、L7；总方案 X1、X3、X6）。
+"""口径召回：口径升版、目录事实被驳回或修改、表结构变动之后，追回已经交付的答案。
 
 **一、口径升版。** 工作流 W 发布了新版本 N（api/workflows.commit_publish 提交之后在后台排队，失败不影响发布）：
 
@@ -34,7 +33,7 @@
 data/catalog_review.FIELD_GROUP 的 facts）：审阅写入之后（data/catalog 的审阅、人工编辑、保存提案，catalog_review 的批量审阅）
 在后台找出查过这张表、而且查询快照冻结的目录里看得到这一项的探索运行，追加 ledger.basis_changed（kind=catalog），界面标
 「依据有变」；对这些运行执行过的 SQL 按新目录跑一遍 SQL 检查（data/sqlcheck，纯计算），比冻结目录下多出错误级问题的才开
-一条 recall 待办（reason=catalog，只有「知道了」）通知答案的主人（拍板 L7：不自动重问）。同一个数据源排着做、批量审阅的几张表
+一条 recall 待办（reason=catalog，只有「知道了」）通知答案的主人。同一个数据源排着做、批量审阅的几张表
 合成一遍（catalog_pass）：查询快照按数据源在库里筛、凑够就停，冻结的表结构快照（大库的能有几 MB）同一份只读一次。
 
 **三、表结构变动**：消费 data/source_changes（list_changes(since_seq) 按 seq 游标拉，游标记在设置表里；探查、剖析任务结束、
@@ -1043,7 +1042,7 @@ def _cell(item: Mapping[str, Any], value: Any, text: Any, hide: Any, *, missing:
 
 
 async def answer_marks(session: Any, run_id: str, principal: Any) -> dict[str, Any]:
-    """一个答案（探索运行、正式运行）身上的召回标记，给问数据的轮次和证据面板「口径」一步（细案做法 7：界面标「依据有变」、
+    """一个答案（探索运行、正式运行）身上的召回标记，给问数据的轮次和证据面板「口径」一步（界面标「依据有变」、
     「已按 vN 核对，不影响」）：
 
     - checked：数没变、追加在这次运行上的 ledger.recalled（role=answer）——按哪份口径、从哪一版核对到哪一版、哪次召回、什么时候；

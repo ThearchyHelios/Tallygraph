@@ -2,7 +2,7 @@
  * 应用首页（/apps）：三个页签——待办（派给我的）、应用（我能用的）、我发起的（各应用里我发起的实例）。页签记在地址的
  * tab 上（?tab=inbox|apps|mine），徽标和命令面板可以直达。
  *
- * 关登录时在最上面挂一行说明：所有人都能使用全部功能，签批人是自报的署名（P1）。待办箱跟着外壳的心跳走：派给我的待办数
+ * 关登录时在最上面挂一行说明：所有人都能使用全部功能，签批人是自报的署名。待办箱跟着外壳的心跳走：派给我的待办数
  * 变了就重取一次列表，不另起轮询。
  */
 import { useEffect, useMemo, useRef, useState } from 'react'
@@ -32,7 +32,7 @@ export function AppsHome() {
   const tab: Tab = (TABS as readonly string[]).includes(search.get('tab') ?? '') ? search.get('tab') as Tab : 'inbox'
   const loginOn = useLoginOn()
   const inboxCount = useCatalog((s) => s.taskCounts?.mine ?? 0)
-  // 新建应用（docs/design/normal-user-apps.md §4.1）：搭建者建共享应用；使用者在管理员开了个人应用时也有，只能建个人应用。
+  // 新建应用：搭建者建共享应用；使用者在管理员开了个人应用时也有，只能建个人应用。
   // 三个起点（说需求、场景模板、已有的回答或已发布的工作流）都在新建页上
   const scope = useCreateScope()
   const create = scope && (

@@ -1,4 +1,4 @@
-"""访问密钥（docs/design/next-round/04-对外集成与触达.md A1–A7）：签发、认人、门禁、限流、幂等、请求记录、接口说明。
+"""访问密钥：签发、认人、门禁、限流、幂等、请求记录、接口说明。
 
 外部系统（门户、OA、BI）和个人脚本用一把访问密钥调接口：Authorization: Bearer agl_…。密钥是不记名的，泄露了就能被冒用，
 所以这一层的每个决定都往窄处取：
@@ -451,7 +451,7 @@ KEY_ROUTES: dict[tuple[str, str], KeyRoute] = {
     ("POST", "/api/decisions"): KeyRoute("harness.run", "执行路径 B 受管决策评估（支持后台作业）"),
     ("POST", "/api/decisions/harvest-outcomes"): KeyRoute("harness.run", "扫描到期受管决策并按绑定口径自动回填实测结果"),
     ("POST", "/api/decisions/{decision_id}/submit-approval"): KeyRoute("harness.run", "为受管决策单提交待办审批任务"),
-    ("POST", "/api/decisions/{decision_id}/execute"): KeyRoute("harness.run", "执行受管决策 Stage 6 落账或外部写回"),
+    ("POST", "/api/decisions/{decision_id}/execute"): KeyRoute("harness.run", "执行受管决策落账或外部写回"),
     ("POST", "/api/decisions/{decision_id}/rollback"): KeyRoute("harness.run", "对已执行的受管决策发起逆序补偿回滚"),
     ("POST", "/api/decisions/{decision_id}/outcome"): KeyRoute("harness.run", "回填受管决策实际业务结果并计算偏差"),
     ("POST", "/api/jobs/{job_id}/cancel"): KeyRoute("harness.run", "显式取消正在执行的平台后台作业"),

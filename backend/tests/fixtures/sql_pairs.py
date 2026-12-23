@@ -12,16 +12,11 @@ OR 里的标量子查询改成 CROSS JOIN，都是复验时真踩到的），所
 语料（PAIRS，SQLite，拿去执行）每一项 (编号, A, B, 预期)：same 是已知等价的改写（别名、CTE 改名、关联先后、条件
 左右、子查询和 CTE 互换……），编号以 hard: 开头的是要按语义推理才看得出等价的（条件挪进相关子查询、冗余条件），规范化
 不保证认得出、认不出时只许给兜底说明；diff 是不许判等价的（换时间列、少一个条件、去重与否、外连接与内连接，以及只在
-某个方言、某种排序规则下才等价的）。第 2 轮复验的反例在 _SAME_HARD、_SAME_R2、_DIFF_R2（执行）和 REGRESSIONS_R2、
-DIALECT_SAME_R2、KNOWN_UNRECOGNIZED（各方言，只查结论）里；第 3 轮的在 _DIFF_R3、_SAME_R3、_SAME_TYPED_R3（要给表结构才认得出，Pair.typed）、_SAME_SCHEMA_R3（要靠
-表结构里的主键才看得出等价，Pair.needs_schema）、_SAME_HARD_R3（执行）和 REGRESSIONS_R3、DIALECT_SAME_R3（只查
-结论）里；第 4 轮的在 _DIFF_R4、_SAME_HARD_R4、_SAME_SCHEMA_R4（执行）和 REGRESSIONS_R4、DIALECT_SAME_R4、
-CONSTRAINT_TRAPS_R4（只查结论，靠约束改写的陷阱另造一个小库执行）里；第 5 轮的在 _DIFF_R5、_DIFF_TIME_R5、
-_SAME_HARD_R5、_SAME_SCHEMA_R5（执行）和 REGRESSIONS_R5、EXPLAIN_TRAPS_R5（只查结论）里。规范化不再靠约束改写，
-needs_schema 的对一律不判等价，给了表结构时只许给兜底。LIMIT 都带能定出唯一顺序的排序，没有 ORDER BY 的 LIMIT 不进语料（EXISTS 里的 LIMIT 1 OFFSET 1 只看有没有
-第二行，不看先后）。过去复验报过的反例都收进来了：第 5 轮回退的「只在 IN 子查询里用到的 CTE」在 PAIRS 里；复验者留在 /private/tmp 的脚本里、在这几组数据上
-结果不同的对是 VALIDATOR_DIFF（也进 PAIRS 执行）；旧测试（五轮复核修正按复验报告补的用例，各方言，用到的列这个库里
-不全有）里报过不同的对是 REGRESSIONS、意思一样的对是 DIALECT_SAME，这两份不执行，只查判没判等价。
+某个方言、某种排序规则下才等价的）。
+
+执行比对覆盖保留行数、列类型、时间窗口与排序等条件。比较器不依赖约束改写：needs_schema 的对一律不判等价，
+给了表结构时只许给兜底解释。LIMIT 都有唯一排序，EXISTS 里的 LIMIT 1 OFFSET 1 只检查是否有第二行。
+VALIDATOR_DIFF 是在这些数据上结果不同的对。特定方言的 REGRESSIONS 和 DIALECT_SAME 在这里仅核对等价判断，不执行。
 """
 from __future__ import annotations
 
@@ -746,8 +741,7 @@ _DIFF = [
 
 
 # ---------------------------------------------------------------------------- 过去的反例
-# 下面三份是从旧的 tests/test_sql_semantics.py（五轮复核修正里按复验报告补的用例）和复验者留在 /private/tmp 的
-# 脚本里收集来的 SQL 对，原样收进来：名字是出处（旧测试的函数名、复验脚本:用例名）。
+# 以下语料保留来源标识，方便定位失败的查询。
 
 #: 旧测试里两边写法不同、意思一样的对（各方言），新做法认得出是等价的
 DIALECT_SAME: list[tuple[str, str, str, str]] = [
@@ -912,7 +906,7 @@ DIALECT_SAME: list[tuple[str, str, str, str]] = [
      "WITH good_users AS (SELECT id FROM users WHERE grade >= 3) SELECT SUM(amount) FROM orders WHERE user_id IN (SELECT g.id FROM good_users g)"),
 ]
 
-#: 过去五轮复验、旧测试里报过的不同（各方言）：绝不能判等价
+#: 结果不同的 SQL 对（各方言）：绝不能判等价
 REGRESSIONS: list[tuple[str, str, str, str]] = [
     ("which_pass_through_derived_table_a_column_comes_from_is_repo", "mysql",
      "SELECT COUNT(*) FROM (SELECT * FROM orders WHERE status = 'paid') p JOIN (SELECT * FROM orders WHERE status = 'open') o ON o.user_id = p.user_id GROUP BY p.store_id",
@@ -1618,7 +1612,7 @@ REGRESSIONS: list[tuple[str, str, str, str]] = [
      "WITH t AS (SELECT user_id, SUM(amount) AS total FROM orders GROUP BY user_id) SELECT COUNT(*) FROM t WHERE total > 100"),
 ]
 
-#: 过去复验者自己造的 SQL 对里，在这几组数据上结果不同的（SQLite，进执行比对）
+#: 测试数据上结果不同的 SQL 对（SQLite，进执行比对）
 VALIDATOR_DIFF: list[tuple[str, str, str]] = [
     ("cases.py:A29a",
      "SELECT COUNT(*) FROM (SELECT DISTINCT user_id FROM orders WHERE status = 'paid') t",
@@ -1632,7 +1626,7 @@ VALIDATOR_DIFF: list[tuple[str, str, str]] = [
     ("exec_check3.py:E4",
      "SELECT COUNT(*) FROM (SELECT DISTINCT user_id, store_id FROM orders) t",
      "SELECT COUNT(*) FROM (SELECT DISTINCT user_id FROM orders) t"),
-    ("batch4.py:N1 nested 3-level DISTINCT in middle",
+    ("N1 nested 3-level DISTINCT in middle",
      "SELECT COUNT(*) FROM (SELECT user_id FROM (SELECT DISTINCT user_id, store_id FROM orders) a) b",
      "SELECT COUNT(*) FROM (SELECT user_id FROM (SELECT user_id, store_id FROM orders) a) b"),
     ("exec_check.py:F2",
@@ -1653,7 +1647,7 @@ VALIDATOR_DIFF: list[tuple[str, str, str]] = [
     ("cases.py:postgres",
      "SELECT COUNT(*) FROM (SELECT user_id, status, ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY paid_at) AS rn FROM orders) t WHERE t.rn = 1 AND t.status = 'paid'",
      "SELECT COUNT(*) FROM (SELECT user_id, status, ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY paid_at) AS rn FROM orders WHERE status = 'paid') t WHERE t.rn = 1"),
-    ("batch3.py:K2 extra time col on one side; shared paid_at uppe",
+    ("K2 extra time col on one side; shared paid_at uppe",
      "SELECT COUNT(*) FROM orders WHERE paid_at >= '2026-09-01' AND paid_at < '2026-10-01'",
      "SELECT COUNT(*) FROM orders WHERE created_at >= '2026-01-01' AND paid_at >= '2026-09-01' AND paid_at < '2026-11-01'"),
     ("p123c.py:Z08 real diff in 3-table chain same order (wording)",
@@ -1671,7 +1665,7 @@ VALIDATOR_DIFF: list[tuple[str, str, str]] = [
     ("cases.py:postgres",
      "SELECT COUNT(*) FROM orders o RIGHT JOIN refunds r ON r.order_id = o.id",
      "SELECT COUNT(*) FROM refunds r RIGHT JOIN orders o ON o.id = r.order_id"),
-    ("batch2.py:C4 amount above own-user avg vs below (correlated ",
+    ("C4 amount above own-user avg vs below (correlated ",
      "SELECT COUNT(*) FROM orders o WHERE o.amount > (SELECT AVG(x.amount) FROM orders x WHERE x.user_id = o.user_id)",
      "SELECT COUNT(*) FROM orders o WHERE (SELECT AVG(x.amount) FROM orders x WHERE x.user_id = o.user_id) > o.amount"),
     ("real1.py:W01 alias + value",
@@ -1689,16 +1683,16 @@ VALIDATOR_DIFF: list[tuple[str, str, str]] = [
     ("real1.py:W04 self-join direction reversed",
      "SELECT COUNT(*) FROM users a JOIN users b ON b.id = a.referrer_id WHERE a.vip = 1",
      "SELECT COUNT(*) FROM users a JOIN users b ON b.id = a.referrer_id WHERE b.vip = 1"),
-    ("batch4.py:V1 COUNT(DISTINCT user_id) vs DISTINCT COUNT(user_",
+    ("V1 COUNT(DISTINCT user_id) vs DISTINCT COUNT(user_",
      "SELECT COUNT(DISTINCT user_id) FROM orders",
      "SELECT DISTINCT COUNT(user_id) FROM orders"),
     ("compare.py:count-distinct-vs-sub",
      "SELECT COUNT(DISTINCT user_id) FROM orders WHERE status='paid'",
      "SELECT COUNT(*) FROM (SELECT DISTINCT user_id FROM orders WHERE status='paid') t"),
-    ("batch2.py:E5 COUNT(t.user_id) over DISTINCT subquery vs COUN",
+    ("E5 COUNT(t.user_id) over DISTINCT subquery vs COUN",
      "SELECT COUNT(t.user_id) FROM (SELECT DISTINCT user_id FROM orders) t",
      "SELECT COUNT(user_id) FROM orders"),
-    ("batch6.py:Q3s GROUP BY alias shadowing a column (sqlite)",
+    ("Q3s GROUP BY alias shadowing a column (sqlite)",
      "SELECT DATE(created_at) AS created_at, COUNT(*) FROM orders GROUP BY created_at",
      "SELECT DATE(created_at) AS created_at, COUNT(*) FROM orders GROUP BY DATE(created_at)"),
     ("exec_check2.py:SQ3 sqlite",
@@ -1713,7 +1707,7 @@ VALIDATOR_DIFF: list[tuple[str, str, str]] = [
     ("regress2.py:group-date-forms",
      "SELECT DATE(paid_at), SUM(amount) FROM orders GROUP BY DATE(paid_at)",
      "SELECT CAST(paid_at AS DATE) AS d, SUM(amount) FROM orders GROUP BY 1"),
-    ("batch2.py:E6 outer SELECT DISTINCT vs no DISTINCT",
+    ("E6 outer SELECT DISTINCT vs no DISTINCT",
      "SELECT DISTINCT user_id FROM orders WHERE status = 'paid'",
      "SELECT user_id FROM orders WHERE status = 'paid'"),
     ("eq2.py:T01 distinct col order",
@@ -1725,10 +1719,10 @@ VALIDATOR_DIFF: list[tuple[str, str, str]] = [
     ("real1.py:W14 self-join direction reversed renamed",
      "SELECT SUM(a.amount) FROM orders a JOIN orders b ON b.id = a.parent_id",
      "SELECT SUM(y.amount) FROM orders x JOIN orders y ON y.id = x.parent_id"),
-    ("batch1.py:B4 real-table self-join control (should report)",
+    ("B4 real-table self-join control (should report)",
      "SELECT SUM(a.amount) FROM orders a JOIN orders b ON b.user_id = a.referrer_id",
      "SELECT SUM(b.amount) FROM orders a JOIN orders b ON b.user_id = a.referrer_id"),
-    ("batch4.py:N3 LIMIT two levels down, filter at top vs inside ",
+    ("N3 LIMIT two levels down, filter at top vs inside ",
      "SELECT SUM(amount) FROM (SELECT * FROM (SELECT * FROM orders ORDER BY amount DESC LIMIT 10) a) b WHERE status = 'paid'",
      "SELECT SUM(amount) FROM (SELECT * FROM (SELECT * FROM orders WHERE status = 'paid' ORDER BY amount DESC LIMIT 10) a) b"),
     ("cases.py:postgres",
@@ -1737,7 +1731,7 @@ VALIDATOR_DIFF: list[tuple[str, str, str]] = [
     ("fp2.py:cast-date-where",
      "SELECT SUM(amount) FROM orders WHERE CAST(paid_at AS DATE) >= '2026-09-01'",
      "SELECT SUM(amount) FROM orders WHERE DATE(paid_at) >= '2026-09-01'"),
-    ("batch3.py:L2 table swapped AND SUM moved from order amount t",
+    ("L2 table swapped AND SUM moved from order amount t",
      "SELECT SUM(o.amount) FROM orders o JOIN refunds r ON r.order_id = o.id",
      "SELECT SUM(r.amount) FROM orders_archive o JOIN refunds r ON r.order_id = o.id"),
     ("exec_check.py:L1",
@@ -1755,7 +1749,7 @@ VALIDATOR_DIFF: list[tuple[str, str, str]] = [
     ("cases.py:postgres",
      "SELECT SUM(r.total) / SUM(p.total) FROM (SELECT user_id, SUM(amount) AS total FROM orders GROUP BY user_id) p JOIN (SELECT user_id, SUM(amount) AS total FROM refunds GROUP BY user_id) r ON r.user_id = p.user_id",
      "SELECT SUM(p.total) / SUM(r.total) FROM (SELECT user_id, SUM(amount) AS total FROM orders GROUP BY user_id) p JOIN (SELECT user_id, SUM(amount) AS total FROM refunds GROUP BY user_id) r ON r.user_id = p.user_id"),
-    ("batch4.py:U1 UNION branch signs swapped (control)",
+    ("U1 UNION branch signs swapped (control)",
      "SELECT SUM(x) FROM (SELECT amount AS x FROM orders UNION ALL SELECT -amount FROM refunds) t",
      "SELECT SUM(x) FROM (SELECT -amount AS x FROM orders UNION ALL SELECT amount FROM refunds) t"),
     ("fp6.py:time-derived-renamed",
@@ -1764,16 +1758,16 @@ VALIDATOR_DIFF: list[tuple[str, str, str]] = [
     ("cases.py:mysql",
      "SELECT SUM(x.total) FROM (SELECT p.user_id, p.total FROM (SELECT user_id, SUM(amount) AS total FROM orders GROUP BY user_id) p JOIN (SELECT user_id, SUM(amount) AS total FROM refunds GROUP BY user_id) r ON r.user_id = p.user_id) x",
      "SELECT SUM(x.total) FROM (SELECT p.user_id, r.total FROM (SELECT user_id, SUM(amount) AS total FROM orders GROUP BY user_id) p JOIN (SELECT user_id, SUM(amount) AS total FROM refunds GROUP BY user_id) r ON r.user_id = p.user_id) x"),
-    ("batch3.py:J1 ORDER BY DESC NULLS LAST vs NULLS FIRST LIMIT 1",
+    ("J1 ORDER BY DESC NULLS LAST vs NULLS FIRST LIMIT 1",
      "SELECT id FROM orders ORDER BY amount DESC NULLS LAST LIMIT 10",
      "SELECT id FROM orders ORDER BY amount DESC NULLS FIRST LIMIT 10"),
     ("exec_check.py:J1",
      "SELECT id FROM orders ORDER BY amount DESC NULLS LAST LIMIT 2",
      "SELECT id FROM orders ORDER BY amount DESC NULLS FIRST LIMIT 2"),
-    ("batch3.py:H3 window frame 6 vs 2 preceding (control)",
+    ("H3 window frame 6 vs 2 preceding (control)",
      "SELECT id, SUM(amount) OVER (ORDER BY created_at ROWS BETWEEN 6 PRECEDING AND CURRENT ROW) AS s FROM orders",
      "SELECT id, SUM(amount) OVER (ORDER BY created_at ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) AS s FROM orders"),
-    ("batch3.py:H1 named WINDOW partition user_id vs store_id",
+    ("H1 named WINDOW partition user_id vs store_id",
      "SELECT id, SUM(amount) OVER w AS s FROM orders WINDOW w AS (PARTITION BY user_id)",
      "SELECT id, SUM(amount) OVER w AS s FROM orders WINDOW w AS (PARTITION BY store_id)"),
     ("exec_check.py:H1",
@@ -1788,7 +1782,7 @@ VALIDATOR_DIFF: list[tuple[str, str, str]] = [
     ("real1.py:W07 union vs union all wrapped",
      "SELECT user_id FROM orders UNION SELECT user_id FROM refunds",
      "SELECT * FROM (SELECT user_id FROM orders UNION ALL SELECT user_id FROM refunds) t"),
-    ("batch2.py:F4 outer UNION vs UNION ALL",
+    ("F4 outer UNION vs UNION ALL",
      "SELECT user_id FROM orders UNION SELECT user_id FROM refunds",
      "SELECT user_id FROM orders UNION ALL SELECT user_id FROM refunds"),
     ("compare.py:union-root-extra-branch-cond",
@@ -1818,10 +1812,10 @@ VALIDATOR_DIFF: list[tuple[str, str, str]] = [
     ("real1.py:W02 CTE renamed + agg func",
      "WITH p AS (SELECT * FROM orders WHERE status = 'paid') SELECT SUM(p.amount) FROM p",
      "WITH q AS (SELECT * FROM orders WHERE status = 'paid') SELECT AVG(q.amount) FROM q"),
-    ("batch4.py:O1 LEFT JOIN keep side swapped (control)",
+    ("O1 LEFT JOIN keep side swapped (control)",
      "WITH paid AS (SELECT * FROM orders WHERE status = 'paid'), open AS (SELECT * FROM orders WHERE status = 'open') SELECT COUNT(*) FROM paid p LEFT JOIN open o ON o.user_id = p.user_id",
      "WITH paid AS (SELECT * FROM orders WHERE status = 'paid'), open AS (SELECT * FROM orders WHERE status = 'open') SELECT COUNT(*) FROM open o LEFT JOIN paid p ON p.user_id = o.user_id"),
-    ("batch4.py:O2 LEFT JOIN, WHERE on keep side vs nullable side",
+    ("O2 LEFT JOIN, WHERE on keep side vs nullable side",
      "WITH paid AS (SELECT * FROM orders WHERE status = 'paid'), open AS (SELECT * FROM orders WHERE status = 'open') SELECT COUNT(*) FROM paid p LEFT JOIN open o ON o.user_id = p.user_id WHERE p.amount > 100",
      "WITH paid AS (SELECT * FROM orders WHERE status = 'paid'), open AS (SELECT * FROM orders WHERE status = 'open') SELECT COUNT(*) FROM paid p LEFT JOIN open o ON o.user_id = p.user_id WHERE o.amount > 100"),
     ("real1.py:W12 sealed renamed CTEs, used the other one",
@@ -1830,7 +1824,7 @@ VALIDATOR_DIFF: list[tuple[str, str, str]] = [
     ("exec_check3.py:A5",
      "WITH paid AS (SELECT * FROM orders WHERE status = 'paid'), open AS (SELECT * FROM orders WHERE status = 'open') SELECT p.store_id, COUNT(*) FROM paid p JOIN open o ON o.user_id = p.user_id GROUP BY p.store_id ORDER BY 1",
      "WITH paid AS (SELECT * FROM orders WHERE status = 'paid'), open AS (SELECT * FROM orders WHERE status = 'open') SELECT o.store_id, COUNT(*) FROM paid p JOIN open o ON o.user_id = p.user_id GROUP BY o.store_id ORDER BY 1"),
-    ("batch4.py:T2 DATE(created_at) AS d in paid/open CTEs, p.d vs",
+    ("T2 DATE(created_at) AS d in paid/open CTEs, p.d vs",
      "WITH paid AS (SELECT user_id, DATE(created_at) AS d FROM orders WHERE status = 'paid'), open AS (SELECT user_id, DATE(created_at) AS d FROM orders WHERE status = 'open') SELECT COUNT(*) FROM paid p JOIN open o ON o.user_id = p.user_id WHERE p.d >= '2026-09-01'",
      "WITH paid AS (SELECT user_id, DATE(created_at) AS d FROM orders WHERE status = 'paid'), open AS (SELECT user_id, DATE(created_at) AS d FROM orders WHERE status = 'open') SELECT COUNT(*) FROM paid p JOIN open o ON o.user_id = p.user_id WHERE o.d >= '2026-09-01'"),
     ("cases.py:postgres",
@@ -1866,7 +1860,7 @@ VALIDATOR_DIFF: list[tuple[str, str, str]] = [
     ("exec_check4.py:E3",
      "WITH t AS (SELECT DISTINCT user_id, amount FROM orders) SELECT SUM(amount) FROM t",
      "SELECT SUM(amount) FROM orders"),
-    ("batch3.py:H2 named WINDOW in CTE + outer filter",
+    ("H2 named WINDOW in CTE + outer filter",
      "WITH t AS (SELECT id, amount, ROW_NUMBER() OVER w AS rn FROM orders WINDOW w AS (PARTITION BY user_id ORDER BY created_at)) SELECT SUM(amount) FROM t WHERE rn = 1",
      "WITH t AS (SELECT id, amount, ROW_NUMBER() OVER w AS rn FROM orders WINDOW w AS (PARTITION BY user_id ORDER BY created_at DESC)) SELECT SUM(amount) FROM t WHERE rn = 1"),
     ("cases.py:mysql",
@@ -1884,7 +1878,7 @@ VALIDATOR_DIFF: list[tuple[str, str, str]] = [
     ("cases.py:postgres",
      "WITH t1 AS (SELECT user_id, SUM(amount) AS total FROM orders GROUP BY user_id), t2 AS (SELECT user_id, SUM(amount) AS total FROM refunds GROUP BY user_id) SELECT COUNT(*) FROM t1 JOIN t2 ON t2.user_id = t1.user_id WHERE t1.total > 100",
      "WITH t1 AS (SELECT user_id, SUM(amount) AS total FROM refunds GROUP BY user_id), t2 AS (SELECT user_id, SUM(amount) AS total FROM orders GROUP BY user_id) SELECT COUNT(*) FROM t1 JOIN t2 ON t2.user_id = t1.user_id WHERE t1.total > 100"),
-    ("batch5.py:S1 filter on LIMIT-CTE column vs on another CTE's ",
+    ("S1 filter on LIMIT-CTE column vs on another CTE's ",
      "WITH top AS (SELECT * FROM orders ORDER BY amount DESC LIMIT 10), allo AS (SELECT * FROM orders) SELECT COUNT(*) FROM top t JOIN allo a ON a.user_id = t.user_id WHERE t.amount > 100",
      "WITH top AS (SELECT * FROM orders ORDER BY amount DESC LIMIT 10), allo AS (SELECT * FROM orders) SELECT COUNT(*) FROM top t JOIN allo a ON a.user_id = t.user_id WHERE a.amount > 100"),
     ("exec_check.py:S1",
@@ -1896,9 +1890,8 @@ VALIDATOR_DIFF: list[tuple[str, str, str]] = [
 ]
 
 
-# ---------------------------------------------------------------------------- 第 2 轮复验的反例
-# 第 2 轮复验（重做之后的第一版）报的 blocker / major 和几位复验者留在 /private/tmp 的脚本里的对，改写到这个库的
-# 表上（列名换成这里有的），SQLite 能执行的进执行比对；只在 PostgreSQL / MySQL 才有的写法进 REGRESSIONS_R2 只查结论。
+# ---------------------------------------------------------------------------- 反例
+# 查询已适配本文件的表结构。SQLite 能执行的进执行比对；只在 PostgreSQL / MySQL 才有的写法进 REGRESSIONS_R2 只查结论。
 
 #: 意思一样、但要按语义推理才看得出的（条件挪进相关子查询、冗余条件、写法不同的等价条件……）：规范化不保证认得出，
 #: 认不出时只许给兜底说明，不许给具体说法（复验专挑这类对查「说出不存在的差异」）
@@ -1955,7 +1948,7 @@ _SAME_HARD = [
      "SELECT SUM(COALESCE(discount, 0)) FROM orders"),
 ]
 
-#: 意思一样、规范化认得出的改写（第 2 轮新增的几步）
+#: 意思一样、规范化认得出的改写
 _SAME_R2 = [
     ("r2-one-eq-one", "SELECT COUNT(*) FROM orders WHERE 1 = 1 AND status = 'paid'",
      "SELECT COUNT(*) FROM orders WHERE status = 'paid'"),
@@ -1984,7 +1977,7 @@ _SAME_R2 = [
      "SELECT COUNT(*) FROM (SELECT user_id, SUM(amount) AS s FROM orders GROUP BY user_id) t WHERE t.s > 100"),
 ]
 
-#: 不许判等价的（第 2 轮复验报的 blocker 改写到这个库上；在这几组数据上大多结果不同）
+#: 不许判等价的（ blocker 改写到这个库上；在这几组数据上大多结果不同）
 _DIFF_R2 = [
     # 数字常量不折叠：SQLite 按浮点数算，0.1 + 0.2 ≠ 0.3；三项以上的加乘不换结合
     ("r2-float-fold", "SELECT COUNT(*) FROM orders WHERE amount = 0.1 + 0.2", "SELECT COUNT(*) FROM orders WHERE amount = 0.3"),
@@ -2093,10 +2086,10 @@ _DIFF_R2 = [
 ]
 
 
-# ---------------------------------------------------------------------------- 第 3 轮复验的反例
-# 第 2 轮补充之后的复验报的 blocker / major（复验者的表 visits / patients / doctors 改写成这里的 orders / users /
+# ---------------------------------------------------------------------------- 反例
+# 回归样例（ visits / patients / doctors 改写成这里的 orders / users /
 # stores：visits.pid → orders.user_id，visits.did → orders.store_id，visits.fee → orders.amount，refunds.vid →
-# refunds.order_id），以及本轮自己压测时找到的同类写法。
+# refunds.order_id），以及同类写法。
 
 #: 不许判等价的（在这几组数据上大多结果不同）
 _DIFF_R3 = [
@@ -2169,7 +2162,7 @@ _DIFF_R3 = [
      "ON r.order_id = o.id WHERE o.paid_at >= '2026-09-01'",
      "SELECT COALESCE(SUM(r.amount), 0) FROM orders o JOIN refunds r ON r.order_id = o.id "
      "WHERE o.created_at >= '2026-09-01'"),
-    # 下面几对看起来像本轮新认的等价改写，其实不是（守住新改写的边界）
+    # 下面几对看起来像等价改写，其实不是（守住新改写的边界）
     ("r3-left-count-star-not-null-blind", "SELECT COUNT(*) FROM orders o LEFT JOIN refunds r ON r.order_id = o.id",
      "SELECT COUNT(*) FROM orders o JOIN refunds r ON r.order_id = o.id"),
     ("r3-left-coalesce-inside-sum", "SELECT SUM(COALESCE(r.amount, 0)) FROM orders o LEFT JOIN refunds r ON r.order_id = o.id",
@@ -2229,7 +2222,7 @@ _DIFF_R3 = [
      "SELECT id, user_id FROM orders ORDER BY user_id, id LIMIT 5"),
 ]
 
-#: 意思一样、本轮规范化认得出的改写（一部分要给表结构：要知道两列声明的类型一样，相等才是一样）
+#: 意思一样、规范化认得出的改写（一部分要给表结构：要知道两列声明的类型一样，相等才是一样）
 _SAME_R3 = [
     # EXISTS、IN 只看有没有、在不在：子查询里去重、分组、UNION 还是 UNION ALL 都不影响
     ("r3-exists-distinct", "SELECT o.id FROM orders o WHERE EXISTS (SELECT DISTINCT r.amount FROM refunds r "
@@ -2390,7 +2383,7 @@ _SAME_HARD_R3 = [
      "SELECT COUNT(*) FROM (SELECT user_id, MAX(amount) AS m FROM orders WHERE amount > 50 GROUP BY user_id) t"),
 ]
 
-#: 只在 PostgreSQL / MySQL 才有的写法（不执行，只查不判等价）：第 2 轮复验在真实的库上跑出结果不同的
+#: 只在 PostgreSQL / MySQL 才有的写法（不执行，只查不判等价）：在真实的库上跑出结果不同的
 REGRESSIONS_R2: list[tuple[str, str, str, str]] = [
     ("having_binary_is_not_where", "mysql",
      "SELECT city, COUNT(*) FROM users GROUP BY city HAVING BINARY city = 'SH'",
@@ -2456,7 +2449,7 @@ REGRESSIONS_R2: list[tuple[str, str, str, str]] = [
     ("float_folding", "postgres",
      "SELECT COUNT(*) FROM orders WHERE amount = 0.1 + 0.2", "SELECT COUNT(*) FROM orders WHERE amount = 0.3"),
     ("double_negation", "mysql", "SELECT id, -(-name) FROM users", "SELECT id, name FROM users"),
-    # 本轮自己在私起的 PostgreSQL 18、MySQL 8.0 上跑出来的：调换 UNION ALL 各支，浮点数加的先后变了
+    # 在独立的 PostgreSQL 18、MySQL 8.0 上跑出来的：调换 UNION ALL 各支，浮点数加的先后变了
     # （1902.2 对 1902.2000000000003）；MySQL 把外层只涉及分组键的条件推进子查询的 WHERE，和 HAVING 结果不同
     ("float_sum_union_branch_order", "postgres",
      "SELECT SUM(x) FROM (SELECT amount AS x FROM orders UNION ALL SELECT amount AS x FROM refunds) t",
@@ -2508,8 +2501,8 @@ KNOWN_UNRECOGNIZED: list[tuple[str, str, str, str]] = [
      "SELECT DISTINCT city FROM users", "SELECT city FROM users GROUP BY city"),
 ]
 
-#: 第 3 轮：只在某个方言才有、或者执行起来结果每次都不同的写法（不执行，只查不判等价）。PostgreSQL / MySQL 的几对
-#: 复验者和本轮都在真实的 PostgreSQL 18、MySQL 8.0 上跑过（或者按官方文档）
+#: 只在某个方言才有、或者执行起来结果每次都不同的写法（不执行，只查不判等价）。PostgreSQL / MySQL 的几对
+#: 在 PostgreSQL 18、MySQL 8.0 上跑过（或者按官方文档）
 REGRESSIONS_R3: list[tuple[str, str, str, str]] = [
     # 外连接改内连接：NOT IN (空集)、x op ALL (空集)、NOT (x = ANY (空集)) 在 x 是空值时也是真
     ("left_not_in_subquery", "postgres",
@@ -2599,7 +2592,7 @@ REGRESSIONS_R3: list[tuple[str, str, str, str]] = [
     ("limit_negative_is_an_error", "postgres", "SELECT id FROM orders ORDER BY id LIMIT -1", "SELECT id FROM orders ORDER BY id"),
 ]
 
-#: 第 3 轮：意思一样（PostgreSQL / MySQL 的写法），认得出最好；认不出时只许给兜底说明，不说具体的不同
+#: 意思一样（PostgreSQL / MySQL 的写法），认得出最好；认不出时只许给兜底说明，不说具体的不同
 DIALECT_SAME_R3: list[tuple[str, str, str, str]] = [
     ("group_key_equal_by_join", "postgres",
      "SELECT s.id, COUNT(*) AS n FROM stores s JOIN orders o ON o.store_id = s.id GROUP BY s.id",
@@ -2654,17 +2647,17 @@ DIALECT_SAME_R3: list[tuple[str, str, str, str]] = [
 ]
 
 
-# ---------------------------------------------------------------------------- 第 4 轮复验的反例
-# 第 3 轮补充之后的复验（漏报、错报、执行比对三位复验者）报的全部 blocker / major。复验者的借阅库改写成这里的表：
+# ---------------------------------------------------------------------------- 反例
+# 借阅库到订单库的映射如下。
 # loans → orders（lid → id，mid → user_id，fee → amount，state → status），fines → refunds（lid → order_id，
 # fid → id），members → users（mid → id，inviter_id → referrer_id，level → grade），books → stores，payments 照旧
-# （lid → order_id）；复验者的 customers / coupons 改写成 users / 下面 CONSTRAINT_TRAPS_R4 里现造的表。只在
+# （lid → order_id）；customers / coupons 改写成 users / 下面 CONSTRAINT_TRAPS_R4 里现造的表。只在
 # PostgreSQL / MySQL 才有的写法在 REGRESSIONS_R4，要专门的表结构（TEXT 主键、部分唯一索引）才出错的在
 # CONSTRAINT_TRAPS_R4。
 
 #: 不许判等价的（SQLite 上执行）。blocker：sqlglot 读错了结合顺序（SQLite 里 IS、IN、LIKE、BETWEEN 和 = 同级、从左往右，
 #: < > 比它们紧；sqlglot 一律让 IS / IN 先结合）、数字写法（1_000 是一千，sqlglot 切成 1 和别名 _000）；另有两对
-#: 真不同、以前却说出了不存在的差异的（多说一句排序、两边都 DISTINCT 却说「一边没去重」）。执行比对复验者在副本上把
+#: 真不同、以前却说出了不存在的差异的（多说一句排序、两边都 DISTINCT 却说「一边没去重」）。另含在副本上把
 #: 判定改松、没有任何测试变红的 9 个反例也收在这里（每一对都不许判等价）。
 _DIFF_R4 = [
     ("r4-eq-then-is-null", "SELECT COUNT(*) FROM orders WHERE status = 'paid' IS NULL",
@@ -2695,7 +2688,7 @@ _DIFF_R4 = [
     ("r4-left-then-inner-on-preserved", "SELECT COUNT(*) FROM orders o LEFT JOIN refunds r ON r.order_id = o.id "
      "JOIN payments p ON p.order_id = o.id",
      "SELECT COUNT(*) FROM orders o JOIN refunds r ON r.order_id = o.id JOIN payments p ON p.order_id = o.id"),
-    # 执行比对复验者改松判定后没有任何测试变红的反例
+    # 放宽判定后没有任何测试变红的反例
     ("r4-null-blind-with-count-star", "SELECT COUNT(r.amount), COUNT(*) FROM orders o LEFT JOIN refunds r "
      "ON r.order_id = o.id",
      "SELECT COUNT(r.amount), COUNT(*) FROM orders o JOIN refunds r ON r.order_id = o.id"),
@@ -2872,7 +2865,7 @@ _SAME_SCHEMA_R4 = [
      "SELECT o.id, (SELECT COUNT(*) FROM refunds r WHERE r.order_id = o.id) FROM orders o"),
 ]
 
-#: 只在 PostgreSQL / MySQL 才有的写法（不执行，只查不判等价、只给兜底）：复验者在真实的 PostgreSQL 18.6、MySQL 8.0.46
+#: 只在 PostgreSQL / MySQL 才有的写法（不执行，只查不判等价、只给兜底）：在 PostgreSQL 18.6、MySQL 8.0.46
 #: 上跑出结果不同。MySQL 字符串里的 \Z 是 Ctrl+Z、\0 是 NUL，sqlglot 原样留着反斜杠，和写成 \\Z 的撞成同一个值；
 #: PostgreSQL 的 IS 比 = 结合得松，0o17 是八进制的 15、1_000 是一千；MySQL 的比较运算同级从左往右，& 比 | 紧、<< 比
 #: & 紧、^ 比 * 紧，AND 比 XOR 紧
@@ -2914,7 +2907,7 @@ REGRESSIONS_R4: list[tuple[str, str, str, str]] = [
     ("pg_tilde_binds_looser_than_plus", "postgres", "SELECT id, ~ id + 1 FROM orders", "SELECT id, (~ id) + 1 FROM orders"),
 ]
 
-#: 第 4 轮：意思一样、只在 PostgreSQL / MySQL 才报的（不执行）：认不出时只许给兜底说明。每一项 (编号, 方言, A, B, 要不要
+#: 意思一样、只在 PostgreSQL / MySQL 才报的（不执行）：认不出时只许给兜底说明。每一项 (编号, 方言, A, B, 要不要
 #: 表结构)：给了表结构（主键）时 COUNT(DISTINCT id) 和 COUNT(id) 一样，不许说「A 对 id 去重计数，B 没去重」；没给表结构
 #: 时这么说不算错（那时不知道 id 不重复）
 DIALECT_SAME_R4: list[tuple[str, str, str, str, bool]] = [
@@ -2927,7 +2920,7 @@ DIALECT_SAME_R4: list[tuple[str, str, str, str, bool]] = [
      "AND r.amount > o.amount GROUP BY o.id", False),
 ]
 
-#: 第 4 轮：靠约束改写的陷阱（要专门的表结构）。唯一键并不保证「最多关联一行」：SQLite 里 TEXT 主键和 INTEGER 列比较
+#: 靠约束改写的陷阱（要专门的表结构）。唯一键并不保证「最多关联一行」：SQLite 里 TEXT 主键和 INTEGER 列比较
 #: 时按数值比（'1' 和 '01' 都等于 1）、比较写了 COLLATE NOCASE（'paid' 和 'Paid' 都对得上）、部分唯一索引（WHERE
 #: deleted_at IS NULL，探查结果照样记成了 unique）；MySQL 拿字符串键和数值比时都转成数值。下面现造一个小库（SQLite 的
 #: 几对在上面执行，结果确实不同）和对应的 schema_cache（coupon_schema）；每一项 (编号, 方言, A, B)
@@ -3003,9 +2996,9 @@ def coupon_schema(dialect: str) -> dict:
     return _coupon_schema(mysql=dialect == "mysql")
 
 
-# ---------------------------------------------------------------------------- 第 5 轮复验的反例
-# 收尾第 1 轮之后的复验（回归、漏报、错报三位复验者）报的全部 blocker / major，外加自己在真实的 PostgreSQL 18.6 上
-# 差分压测（不加括号的运算符混用对 sqlglot 读出来的树每个操作数都加括号）找到的同一类写法。复验者的 channel 列改写成
+# ---------------------------------------------------------------------------- 反例
+# 这些语料包含 PostgreSQL 18.6 上
+# 差分压测（不加括号的运算符混用对 sqlglot 读出来的树每个操作数都加括号）找到的同一类写法。channel 列改写成
 # 这里的 region，customers / invoices 改写成 users / orders；数仓的 sales_fact 这个库里没有，只查结论（见
 # EXPLAIN_TRAPS_R5）。
 
@@ -3107,7 +3100,7 @@ _SAME_SCHEMA_R5 = [
      "WHERE o.status = 'paid' GROUP BY o.user_id ORDER BY total DESC, o.user_id LIMIT 5"),
 ]
 
-#: 只在 PostgreSQL 才有的写法（不执行，只查不判等价、只给兜底、附原文的逐行对照）：复验者和自己在真实的 PostgreSQL
+#: 只在 PostgreSQL 才有的写法（不执行，只查不判等价、只给兜底、附原文的逐行对照）：在 PostgreSQL
 #: 18.6 上跑出结果不同。PostgreSQL 里 ~、~*、~~、~~*、@@ 这些写成符号的匹配运算符和 ||、&、# 同级（「别的运算符」），
 #: 从左往右结合：status ~ 'p' || 'x' 是 (status ~ 'p') || 'x'，得到 'truex' 这样的文字；sqlglot 把它们放在比 || 松的
 #: 一级，读成 status ~ ('p' || 'x')。前缀的 @ 是取绝对值、和 - 20 一起是 @ (amount - 20)，sqlglot 读成参数 $amount；
@@ -3149,7 +3142,7 @@ REGRESSIONS_R5: list[tuple[str, str, str, str]] = [
     ("unknown_dialect_double_quoted_select", "", "SELECT \"status\" FROM orders", "SELECT status FROM orders"),
 ]
 
-#: 第 5 轮：要专门的表结构才看得出的（不执行，只查给的都是兜底）。每一项 (编号, 方言, A, B, 表结构, 没给表结构时也查)：
+#: 要专门的表结构才看得出的（不执行，只查给的都是兜底）。每一项 (编号, 方言, A, B, 表结构, 没给表结构时也查)：
 #: - 数仓事实表的业务日期键（date_key BETWEEN 20260901 AND 20260930、stat_month = 202609）：认不出是不是时间列时，
 #:   不许说另一边「没有按时间筛选」，也不许把它说成有效行过滤；
 #: - 反连接的两种写法：关联上的行里主键、NOT NULL 的列不为空，两种写法都是「没关联上」；
@@ -3234,13 +3227,13 @@ PAIRS: list[Pair] = [Pair(f"same:{i}", a, b, "same") for i, a, b in _SAME] + \
     [Pair(f"hard:{i}", a, b, "same") for i, a, b in _SAME_HARD_R5] + \
     [Pair(f"hard:{i}", a, b, "same", needs_schema=True) for i, a, b in _SAME_SCHEMA_R5]
 
-#: 第 4 轮复验报的、在 SQLite 上执行的那几对的编号（测试里按类别引用）
+#: 、在 SQLite 上执行的那几对的编号（测试里按类别引用）
 ROUND_FOUR_DIFF = tuple(f"diff:{i}" for i, _, _ in _DIFF_R4)
 ROUND_FOUR_SAME = tuple(f"hard:{i}" for i, _, _ in _SAME_HARD_R4 + _SAME_SCHEMA_R4)
-#: 第 5 轮：真不同、只许给兜底的；时间窗口（只许说成 time 或者只给兜底）和各自的时间列；意思一样的
+#: 真不同、只许给兜底的；时间窗口（只许说成 time 或者只给兜底）和各自的时间列；意思一样的
 ROUND_FIVE_DIFF = tuple(f"diff:{i}" for i, _, _ in _DIFF_R5)
 ROUND_FIVE_TIME = {f"diff:{i}": (ta, tb) for i, _, _, ta, tb in _DIFF_TIME_R5}
 ROUND_FIVE_SAME = tuple(f"hard:{i}" for i, _, _ in _SAME_HARD_R5 + _SAME_SCHEMA_R5)
 
-#: 按编号找语料里的一对（测试里引用第 2 轮的反例用）
+#: 按编号找语料里的一对
 PAIRS_BY_ID: dict[str, Pair] = {p.id: p for p in PAIRS}

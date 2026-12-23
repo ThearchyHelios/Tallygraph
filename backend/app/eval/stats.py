@@ -1,4 +1,4 @@
-"""评测的汇总与统计（细案 01 做法 11、12；评测-D10）。所有汇总都在后端算好，界面直接显示（界面层不放逻辑：同一个数不能
+"""评测的汇总与统计。所有汇总都在后端算好，界面直接显示（界面层不放逻辑：同一个数不能
 有两套算法）。纯计算，输入是一次评测的逐题结果（EvalResult 的列，result_row 的形状）。
 
 - 准确率和可追溯准确率：分母是能判的题（通过 + 不通过）；不能评分、跳过的单列，既不算对也不算错，没跑的（停止、中断、
@@ -24,7 +24,7 @@ from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
-#: Wilson 区间和 95% 区间的 z 在分析的统计里（总方案 D13：分析和评测共用一套纯 Python 的统计），这里引用、行为不变
+#: Wilson 区间和 95% 区间的 z 在分析的统计里，这里引用、行为不变
 from app.analysis.stats import Z95, wilson
 
 #: 问数据页等复核最多这么久（毫秒，同 answer.REVIEW_PAGE_WAIT_S）

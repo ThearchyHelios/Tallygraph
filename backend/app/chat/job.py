@@ -1,4 +1,4 @@
-"""问数据的一轮在服务端跑（docs/design/orchestration-round/00-总方案.md §1）。
+"""问数据的一轮在服务端跑。
 
 **为什么。** 一轮问数据（建图 → 发起运行 → 复核 → 按复核重来、落库）以前是浏览器在推（frontend/src/store/chat.ts）：网络一抖，
 建图那条流断了、建了一半的图丢掉；发起运行、复核、重来、落库都要页面在，页面一关这一轮就停在 running，15 分钟后才被判成断了。
@@ -31,8 +31,8 @@
 调模型（复核、按复核重来），所以和调度循环同一个开关（AGENTLAB_SCHEDULER）：拷来的数据目录（检查脚本的 --stacks）启动时不替人
 做，这几轮停着，等人打开这段对话时页面再请服务端接着收尾（mode=resume）。
 
-**并发。** 归「交互」类（总方案 §5 W2-b）：这一波还是进程内的 core/job_runtime（一个 asyncio 任务一轮，不占数据源的队），
-和以前浏览器各推各的一样不设上限；第 2 波按库里的计数认领、按类别给并发上限和优先级（问数据优先于评测），租约到期别的进程接手。
+**并发。** 每轮问数属于交互任务，由 core/job_runtime 管理，不占数据源的队列。
+工作进程按类别和优先级认领任务，数据库记录并发占用。
 同时来的几次发起（两个标签页、连点几下）在库里排队：发起的核对和写入在一个事务里、第一句先占住这段对话（hold_conversation），
 同一段对话只起得来一轮、同一轮只排得上一次，第一条事件也在这个事务里写；事件的 seq 由任务行上的计数器发（chat/log.add）；
 同一行的几处写入（任务、晚到的复核、下一次尝试）先占住那一行再读改写（hold_turn），用量按增量记在库里那一份上，谁也不盖掉谁；
@@ -64,7 +64,7 @@ logger = logging.getLogger(__name__)
 MODES = ("ask", "retry", "escalate", "rerun", "max_steps", "run", "continue", "resume")
 #: 复核之后会自动重来的方式（用户点的「重新运行」「跑一下」「继续运行」照以前不自动重来）
 AUTO_RETRY_MODES = ("ask", "retry")
-#: 并发类别（第 2 波按它给上限和优先级）
+#: 并发类别（按它给上限和优先级）
 CONCURRENCY_CLASS = "interactive"
 #: 最多等复核多久（秒）：等不到先交原答案（同以前页面上的 REVIEW_TIMEOUT_MS）
 REVIEW_WAIT_S = 25.0
@@ -1305,7 +1305,7 @@ async def startup(*, resume: bool | None = None, live: Any = None) -> dict[str, 
     - 还在建图（没有运行）的这一轮标中断：那一行记 error 和原因（build_interrupted），可以重试本轮；
     - 已经发起了运行的：resume 为真（缺省看 AGENTLAB_SCHEDULER）就接着等那次运行、照常复核收尾；为假就停着（任务记
       interrupted、那一行不动），等人打开这段对话时页面再请服务端接着收尾；
-    - 老轮次（这一波之前浏览器推的，没有任务）停在 running、又没有运行的：同样标中断——它的建图那条流随上次的进程一起没了。
+    - 老轮次（浏览器直接推送的，没有任务）停在 running、又没有运行的：同样标中断——它的建图那条流随上次的进程一起没了。
 
     交回整理了几轮：{interrupted, resumed, parked, legacy}。"""
     from app.api.conversations import turn_run_id

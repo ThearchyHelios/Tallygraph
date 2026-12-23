@@ -637,7 +637,7 @@ async def _pinned_caliber(ctx: NodeContext) -> tuple[dict[str, Any], dict[str, A
     metrics = cfg.get("metrics") or []
     rename = ref.get("nodes") if isinstance(ref, dict) else None
     if rename not in (None, {}):
-        # 节点改名映射（next-round 02 做法 4）：那一版的式子读 nodes.fetch，这张图里拷过来的取数节点叫 c1_fetch。式子按
+        # 节点改名映射：那一版的式子读 nodes.fetch，这张图里拷过来的取数节点叫 c1_fetch。式子按
         # 语法树把 nodes.<原 id> 的根换成新 id 再算；来源里照记映射，证据、对比、升版处置据此认得是同一份口径
         if problem := rename_problem(rename):
             raise NodeError(ctx.node.id, f"「{field_label('caliber_from')}」的节点改名映射有误：{problem}")
@@ -900,7 +900,7 @@ def _display_of(definition: dict[str, Any]) -> tuple[dict[str, Any], str | None]
     """指标的显示格式：{decimals, format, bad_decimals}，以及写错时的一句话。
 
     写了 format 的是新写法，decimals 严格校验：-15 到 15 的整数。
-    没写 format 的是这一期之前的口径卡，旧代码能接受的照旧接受：以前只在值是小数时
+    没写 format 的是旧版口径卡，旧代码能接受的照旧接受：以前只在值是小数时
     round(value, int(decimals))，所以 int() 认得的都算数（"2"、-2、12）；int() 认不得的
     记成 bad_decimals，由调用方按值的类型决定——值是小数才报错（以前在这里崩），
     不是小数就忽略（以前根本用不到它）。
@@ -1052,7 +1052,7 @@ def _rendered(value: Any, definition: dict[str, Any], display: dict[str, Any]) -
 
 
 # --------------------------------------------------------------------------
-# 可比性检查（docs/design/analysis-round/00-总方案.md §3.4 第 3 条）
+# 可比性检查
 # --------------------------------------------------------------------------
 
 #: 可比性检查没做成（快照读不出来、探查失败、算子出错、算不了……）时那条日志的 code

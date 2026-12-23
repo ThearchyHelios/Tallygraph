@@ -5,7 +5,7 @@ import {
 } from '../../lib/termsAnalysis'
 
 /*
- * 设置页「偏好设置」里「分析」一节（服务端 api/settings.py 的 analysis 一组，docs/design/analysis-round/01-算子与判定.md §10）：
+ * 设置页「偏好设置」里「分析」一节（服务端 api/settings.py 的 analysis 一组）：
  * 判定用的阈值（「主要来源」的占比、「超出常规波动」的倍数……）、Agent 每次执行最多分析几次、最多下钻几层、列出前几段。
  *
  * 照 LedgerSettings.tsx 的写法：草稿由 PrefsTab 持有、和其余设置共用一条保存条（这一节只画、只报改动），存的时候整组写

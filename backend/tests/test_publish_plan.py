@@ -1,4 +1,4 @@
-"""一次确认发布：发布单（docs/design/normal-user-apps.md N5、§3.6，包 B2 的 blueprints/publish_plan.py）。
+"""一次确认发布：发布单。
 
 - 顺利走完：出单只读（什么都没建）、九步依次做完——存版本（工作流记下出自哪个蓝图）、预检、发布工作流、建定时任务
   （先停用）、建应用（钉住项换成发布的那一版、视图绑定时任务）、发布应用、启用定时任务、授权、跑第一次（按定时任务触发），
@@ -188,7 +188,7 @@ async def test_a_failed_trial_blocks_the_plan(client, tmp_path):
 
 async def test_a_rejected_trial_is_a_warning_not_a_failure(client, tmp_path):
     """最近一次试运行在某一步被驳回（cancelled + end_reason=rejected）：那是人的决定，不说成「试运行失败了」、不挡发布，
-    照实提醒没走完（05-已知遗留 (a)）。"""
+    照实提醒没走完。"""
     from sqlalchemy import update
 
     bp = await _board_from_run(client, tmp_path)
@@ -218,7 +218,7 @@ async def test_a_process_with_an_unbound_step_stops_at_preflight(client):
     assert (await client.post(f"/api/blueprints/{bp['id']}/instantiate")).status_code == 200
     plan = (await client.post(f"/api/blueprints/{bp['id']}/publish-plan", json={"level": "published"})).json()
     assert plan["ok"] is False
-    # 自由形按导入的图列出「谁来做」（05-已知遗留 (d)）：会签的 finance、超时升级的 director 各一行，没绑人报在那一行上；
+    # 自由形按导入的图列出「谁来做」：会签的 finance、超时升级的 director 各一行，没绑人报在那一行上；
     # 应用检查说的是同一件事（app.slot_unbound），不再重复列——它指的「谁来做」以前在自由形蓝图上不存在
     unbound = {p["path"]: p for p in plan["problems"] if p["code"] == "bp.people_unbound"}
     assert set(unbound) == {"/people/0/who", "/people/1/who"}
@@ -260,7 +260,7 @@ async def erp_write():
 
 
 async def test_a_freeform_blueprint_binds_who_does_each_step_of_the_imported_graph(client, erp_write):
-    """从已发布的「财务审批（岗位 finance）+ 写回（没登记查询）」工作流建自由形蓝图（05-已知遗留 (d)）：卡片上按图列出两行
+    """从已发布的「财务审批（岗位 finance）+ 写回（没登记查询）」工作流建自由形蓝图：卡片上按图列出两行
     ——finance 和写入结果不明时的核实人；不选人时发布单在这两行上报 bp.people_unbound，不再有指不到卡片的 app.slot_unbound /
     app.reconciler_unbound；选好人之后绑到应用的岗位，发布单不再挡。卡片上只定由谁做，改会签被拒（在画布上改）。"""
     from app.blueprints.publish_plan import bindings_of

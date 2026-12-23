@@ -464,7 +464,7 @@ class _Card:
 
 def _cards(side: Side) -> dict[str, _Card]:
     """每个口径卡节点最后一次执行的指标集，按第一次执行的先后。哪些 node.finished 算口径卡的执行，和
-    api/evidence._sealed_cards 一样认：台账里的 metric_set 条目；一期以前没有台账的，画布上是口径卡的节点的产出。"""
+    api/evidence._sealed_cards 一样认：台账里的 metric_set 条目；没有台账的旧版运行，画布上是口径卡的节点的产出。"""
     verified = {(node_id, artifact): card for node_id, artifact, card in side.cards}
     calibers = {str(n.get("id")) for n in side.graph.get("nodes") or []
                 if isinstance(n, dict) and n.get("type") == "metrics"}
@@ -625,8 +625,8 @@ def _shown(value: Any) -> str:
 def _expression(metric: dict[str, Any], source: Any = None) -> str:
     """表达式的规范写法：空白、括号写法不同的算同一个。解析不了的照原文。
 
-    source 是这张卡的来源（指标集上的 source）：钉住别处口径卡、取数节点拷进图里时改了名的（caliber_from.nodes，
-    next-round 02 做法 4），先按映射换回那一版里的写法再比——同一份口径换了节点名不算口径变了；取数本身变没变照旧按
+    source 是这张卡的来源（指标集上的 source）：钉住别处口径卡、取数节点拷进图里时改了名的（caliber_from.nodes），
+    先按映射换回那一版里的写法再比——同一份口径换了节点名不算口径变了；取数本身变没变照旧按
     输入的出处说。"""
     raw = source_expression(str(metric.get("expression") or "").strip(), source)
     try:

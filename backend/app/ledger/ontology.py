@@ -5,7 +5,7 @@
    - `factor`：构成因子 / 公式拆解（有向无环 DAG，发布门禁强拒任何自环或跨口径成环）；
    - `reconciles_with`：跨源镜像对账关系（可声明 abs_tol / rel_tol 对账容差，双向可对称）；
    - `upstream_driver`：跨源上游业务/物理驱动关系（带 entity_key 对齐实体与可选 lag_periods 滞后期）。
-2. **建议态与已确认态分离**（P2）：
+2. **建议态与已确认态分离**：
    - `status` 取值 `proposed | verified | confirmed | rejected`；
    - 文档起草（docdraft）或 AI 推荐产出的候选一律强制 `proposed`，**运行时自动穿透只遍历 `verified | confirmed`**。
 3. **自动反向血缘**：
@@ -562,7 +562,7 @@ async def ontology_publish_issues(
 
 
 def attach_docdraft_links(metric: Mapping[str, Any], raw_links: Any, chunks: Mapping[str, dict]) -> list[dict[str, Any]]:
-    """供 ledger/docdraft 规整模型从文档抽取的候选指标关系（P2）。
+    """供 ledger/docdraft 规整模型从文档抽取的候选指标关系。
 
     只有至少带一条可逐字核对原文的引文（或者明确复用本指标已核对通过的引文）才保留，且状态一律锁为 `proposed`、
     来源记为 `docdraft`，绝不直接变成运行时自动穿透的已确认边。

@@ -1,4 +1,4 @@
-"""邮件：通知渠道的第五种格式（notify/mail.py，docs/design/next-round/04-对外集成与触达.md B2）。
+"""邮件：通知渠道的第五种格式（notify/mail.py）。
 
 全程用假的 SMTP 工厂（mail._smtp_factory），不连任何邮件服务器。守的是：
 - 个人邮件渠道只发到拥有者在名录里的账号邮箱；账号没有邮箱时记一条失败的投递、写明原因；个人渠道不收地址；
@@ -336,7 +336,7 @@ async def test_personal_mail_channel_takes_no_address(smtp):
 
 async def test_users_listing_channels_do_not_get_global_recipients(smtp):
     """使用者列渠道照样看得到全局、应用渠道（应用的通知里要挑一个，只用名字和 id），但邮件渠道的收件地址只给能改它的人
-    （搭建者以上）：只给条数，不给地址。Webhook 只给主机名，邮件地址不能比它多露（复核 L2）。"""
+    （搭建者以上）：只给条数，不给地址。Webhook 只给主机名，邮件地址不能比它多露。"""
     from tests.fakes import auth_env
 
     await configure()

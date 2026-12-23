@@ -197,7 +197,7 @@ async def test_http_evidence_keeps_two_locatable_records(client):
 
 async def test_old_runs_query_steps_are_unchanged(client):
     """老条目（只有 exec）、老文档：查询步骤里一个执行身份字段都不加，eid 还是按 artifact 算的那个——
-    期 4 之前一字不差的承诺不因此破掉。"""
+    升级前一字不差的承诺不因此破掉。"""
     made = await sealed_run([
         step_of("a", exec_no=1),
         step_of("a", exec_no=2),

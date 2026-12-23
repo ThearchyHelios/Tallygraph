@@ -1,8 +1,6 @@
-"""Formal Regression Suite locking down Audit Cases A–I + AI Modeling.
+"""Reconcile business rules with reference data, then publish, migrate and roll back.
 
-Every assertion here encodes the exact business expectations from:
-
-DO NOT weaken assertions, widen tolerances, skip failures, or pre-inject correct SQL to bypass flow.
+Verification exercises the generated queries without injecting reference SQL.
 """
 from __future__ import annotations
 
@@ -82,7 +80,7 @@ async def _register_with_schema(session: AsyncSession, *, name: str, db_path: Pa
 
 
 @pytest.mark.asyncio
-async def test_p01_case_b_per_object_reconciliation_and_publish_gating(
+async def test_per_object_reconciliation_and_publish_gating(
     db_session: AsyncSession, tmp_path: Path
 ):
     db_path = _create_reconciliation_sqlite(tmp_path)
@@ -96,7 +94,7 @@ async def test_p01_case_b_per_object_reconciliation_and_publish_gating(
                 ("2026-11-23", "F02", "L01", "NIGHT", 550.0, 900.0, 1800.0, 760.0),
             ],
         )
-    ds = await _register_with_schema(db_session, name="p01_teep", db_path=db_path)
+    ds = await _register_with_schema(db_session, name="object_teep", db_path=db_path)
 
     correct_sql = (
         "SELECT stat_date AS period, ROUND(SUM(good_racks) * 100.0 / NULLIF(SUM(theory_racks_shift), 0), 2) AS value "
@@ -214,11 +212,11 @@ async def test_p01_case_b_per_object_reconciliation_and_publish_gating(
 
 
 @pytest.mark.asyncio
-async def test_p02_cases_cde_version_coexistence_migration_interruption_and_rollback(
+async def test_version_coexistence_migration_interruption_and_rollback(
     db_session: AsyncSession, tmp_path: Path
 ):
     db_path = _create_reconciliation_sqlite(tmp_path)
-    ds = await _register_with_schema(db_session, name="p02_teep", db_path=db_path)
+    ds = await _register_with_schema(db_session, name="migration_teep", db_path=db_path)
 
     buggy_sql = (
         "SELECT stat_date AS period, "
@@ -361,11 +359,11 @@ async def test_p02_cases_cde_version_coexistence_migration_interruption_and_roll
 
 
 @pytest.mark.asyncio
-async def test_p03_case_i_real_multipart_md_docx_csv_xlsx_and_bad_files(
+async def test_real_multipart_md_docx_csv_xlsx_and_bad_files(
     db_session: AsyncSession, tmp_path: Path
 ):
     db_path = _create_reconciliation_sqlite(tmp_path)
-    ds = await _register_with_schema(db_session, name="p03_teep", db_path=db_path)
+    ds = await _register_with_schema(db_session, name="multipart_teep", db_path=db_path)
     await create_metric(
         db_session,
         {
@@ -447,7 +445,7 @@ async def test_p03_case_i_real_multipart_md_docx_csv_xlsx_and_bad_files(
 
 
 @pytest.mark.asyncio
-async def test_p04_cases_a_h_executable_business_rules_and_selective_withdraw(
+async def test_executable_business_rules_and_selective_withdraw(
     db_session: AsyncSession, tmp_path: Path
 ):
     db_path = _create_reconciliation_sqlite(tmp_path)
@@ -462,7 +460,7 @@ async def test_p04_cases_a_h_executable_business_rules_and_selective_withdraw(
         conn.execute("UPDATE line_shift_prod SET good_racks = 700.0 WHERE stat_date='2026-11-23' AND factory_code='F01' AND object_id='L01' AND shift_code='NIGHT'")
         # Inject scrap with prod_date=2026-11-24 but scrap_date(reg_date)=2026-11-23 (and vice versa) -> distinguishes occurrence vs registration!
         conn.execute("INSERT INTO scrap_log VALUES ('2026-11-23', '2026-11-24', 'F01', 'L01', 90.0)")
-    ds = await _register_with_schema(db_session, name="p04_teep", db_path=db_path)
+    ds = await _register_with_schema(db_session, name="rules_teep", db_path=db_path)
 
     spec_new = (
         "TEEP 为良品架数 good_racks 扣除生产发生日的报废后，除以各班理论产能 theory_racks_shift 之和。"
@@ -613,7 +611,7 @@ async def test_p04_cases_a_h_executable_business_rules_and_selective_withdraw(
 
 
 @pytest.mark.asyncio
-async def test_p11_cases_f_g_group_scope_parsing_and_new_object_membership(
+async def test_group_scope_parsing_and_new_object_membership(
     db_session: AsyncSession,
 ):
     await init_isolated_demo_env(db_session, actor="tester")
@@ -722,7 +720,7 @@ async def test_p11_cases_f_g_group_scope_parsing_and_new_object_membership(
 
 
 @pytest.mark.asyncio
-async def test_p12_ai_modeling_invocation_validation_and_fallback_audit(
+async def test_ai_modeling_invocation_validation_and_fallback_audit(
     db_session: AsyncSession,
     tmp_path: Path,
 ):

@@ -1,4 +1,4 @@
-"""确定性起草（期 2，WP-4）：从扫描事实和网格推出一份配方草稿、系统发现的关系、建议卡片和待确认问题。
+"""确定性起草：从扫描事实和网格推出一份配方草稿、系统发现的关系、建议卡片和待确认问题。
 
 **所有产物只是草稿**（H3）。起草器只读格子、不做任何判定性的导入：它写出的配方要经静态校验（注入的
 validate）和执行器干跑（注入的 dry_run），再由人逐条确认之后才能启用。所以这里宁可认不出就说认不出
@@ -12,13 +12,13 @@ validate）和执行器干跑（注入的 dry_run），再由人逐条确认之�
 哪些是区域外文字、哪些格没有去处）直接用执行器的结论：同一件事只有执行器一套判法，这里自己定位只是没有
 干跑时的近似。
 
-**期 5（下一轮 03 细案 E）。** 有 Excel 表格对象（插入 → 表格）的工作表优先按表格对象出列表块（_lists_from_tables：
+**按表格对象起草。** 有 Excel 表格对象（插入 → 表格）的工作表优先按表格对象出列表块（_lists_from_tables：
 表头、列范围、汇总行都是表格对象给的，锚点仍按表头文字）；夹在明细中间、第一列以同一个合计字样开头的行提议成
 穿插的小计（_settle_subtotals），不再一律记起草失败；每个列表都问一道「每期怎么更新」（q_list_period），选按期
 累积时同时绑定每一行属于哪一期（按日期列核对，或加统计期起止两列）。
 
 **问题的 effects 怎么写。** 每个选项是一组 JSON Patch，路径按传进来的配方写；接口层从 answers_base 起、按
-问题顺序重放全部回答（P2-SPEC 7.2）。因此：
+问题顺序重放全部回答。因此：
 - 关系的两个选项都用整条 replace（「登记」写回完整的 sum_eq / not_comparable，「不登记」写 dismissed），
   与当前状态无关，先选 A 再改选 B 等于直接选 B；
 - 占位符的「不是」用 remove，同一块里有多个占位符时问题按下标从大到小排列，按问题顺序重放不会错位；
@@ -75,14 +75,14 @@ logger = logging.getLogger(__name__)
 ValidateFn = Callable[[dict[str, Any], DraftFacts | None, str], tuple[Recipe | None, list[RecipeProblem]]]
 #: 第三个参数是 origin（"rules" / "ai"）：draft 传 "rules"，ai_draft 传 "ai"——ai_note_forbidden 靠它触发
 DryRunFn = Callable[[Recipe], Extraction]
-#: AI 起草（recipe_ai.ai_draft）用的干跑可以是协程函数：WP-5c 注入的实现占一个解析名额、在线程池里跑执行器。
+#: AI 起草（recipe_ai.ai_draft）用的干跑可以是协程函数：导入流程注入的实现占一个解析名额、在线程池里跑执行器。
 #: 一次干跑可能要几秒，绝不能同步跑在事件循环上（会堵住同进程的所有请求）；见 run_dry_async
 AsyncDryRunFn = Callable[[Recipe], Awaitable[Extraction]]
-#: WP-5c 注入：网格路径的工作表完整干跑，超过 GRID_MAX_CELLS 的工作表 execute(max_rows=500) 部分干跑（4.9）
+#: 导入流程注入：网格路径的工作表完整干跑，超过 GRID_MAX_CELLS 的工作表 execute(max_rows=500) 部分干跑（4.9）
 
 #: 起草时每张工作表最多读多少行（接口层 read_grid 的 max_rows）
 DRAFT_MAX_ROWS = 500
-#: 列表的第一个表头只在前这么多行里找（P2-SPEC 6.1 第 11 条）
+#: 列表的第一个表头只在前这么多行里找
 LIST_HEADER_SCAN_ROWS = 50
 #: 卡片最多指向多少个格子（界面着色用，再多也看不过来）
 CARD_CELLS_MAX = 40
@@ -92,7 +92,7 @@ FACT_PARTS_MIN, FACT_PARTS_MAX = 2, 4
 #: （指标段一般只有几行；几十行的指标段多半是认错了版式，起草本来也不会完整）
 FACT_DEEP_MAX_ROWS = 20
 FACT_SEARCH_MAX_ROWS = 60
-#: 回灌给模型的问题最多几条（P2-SPEC 6.2）
+#: 回灌给模型的问题最多几条
 MODEL_LINES_MAX = 20
 
 #: 给模型看的问题行（起草失败原因、AI 修订回灌）：静态校验 = 路径 + 消息；干跑 = code + model_message + 坐标
@@ -327,7 +327,7 @@ def layout_hints(grid: Grid) -> LayoutHints:
 
     列表的表头只认两种：最上面那个表头（和与它同一行的并排表头），以及上方隔着空行（或「空行 + 小标题」）的
     后续表头。紧挨着上一张表的「表头」不认：数据行的数字格空着时（「王五 | 电话 | (空) | 备注」）它也像表头，
-    认了就会把姓名、电话当结构文字发给模型（P2-SPEC 6.2「列表数据列的文字只发列画像」）。起草那边已经不会在
+    认了就会把姓名、电话当结构文字发给模型（列表数据列只发送列画像）。起草那边已经不会在
     这种行上切开（_scan_block），这里再守一道：判错的代价是外发数据，宁可让模型少看一个表头。
     """
     axis = _axis_row(grid)
@@ -476,7 +476,7 @@ def _analyze_crosstab(grid: Grid, axis_row: int, date_cols: list[int]) -> _Cross
         msg = f"工作表「{sheet}」：第 {axis_row} 行最后一个日期右边还有格子（{_a1_list([(axis_row, c) for c in extra])}）"
         fail(_Failure(msg, msg))
 
-    # ---- 行分类（P2-SPEC 4.3）：只看标签列和轴列
+    # ---- 行分类：只看标签列和轴列
     bottom = _bottom(grid)
     kinds: list[tuple[int, str, str | None]] = []
     for r in range(axis_row + 1, bottom + 1):
@@ -577,7 +577,7 @@ def _analyze_crosstab(grid: Grid, axis_row: int, date_cols: list[int]) -> _Cross
             seg.stop = True
             x.segments.append(_Seg("derived", trows, tlabels, base=seg))
 
-    # ---- 数值区：类型、占位符、空格、公式（P2-SPEC 6.1 第 9 条）
+    # ---- 数值区：类型、占位符、空格、公式
     ints = True
     for seg in x.segments:
         for r, label in zip(seg.rows, seg.labels):
@@ -661,14 +661,14 @@ class _ListPlan:
     #: 按数据行收进来并记起草失败
     adjacent: list[tuple[int, list[int]]] = field(default_factory=list)
     #: 不在末尾第一列的合计字样：(行, 列)。第一列在中间或最上面、或者落在别的列上，都无法按合计行核对，
-    #: 记起草失败；不记就会把合计当明细导入，求和翻倍（H2）。期 5：第一列里同一个字样的穿插行先记进 subtotal_rows，
+    #: 记起草失败；不记就会把合计当明细导入，求和翻倍（H2）。第一列里同一个字样的穿插行先记进 subtotal_rows，
     #: 收完整块再判能不能提议成小计（_settle_subtotals）；判不了的才回到这里
     stray_totals: list[tuple[int, int]] = field(default_factory=list)
-    #: 期 5：穿插在明细中间、第一列以合计字样开头的行（不进 rows）和它们的字样；能提议成小计时 subtotal_word 非空
+    #: 穿插在明细中间、第一列以合计字样开头的行（不进 rows）和它们的字样；能提议成小计时 subtotal_word 非空
     subtotal_rows: list[int] = field(default_factory=list)
     subtotal_words: list[str] = field(default_factory=list)
     subtotal_word: str | None = None
-    #: 期 5：按 Excel 的表格对象起草的（xlsx_scan.TableScan 的名字）：表名优先用它，卡片里写明
+    #: 按 Excel 的表格对象起草的（xlsx_scan.TableScan 的名字）：表名优先用它，卡片里写明
     table_object: str | None = None
     # 命名阶段填
     id: str = ""
@@ -836,7 +836,7 @@ def _more_rows(grid: Grid, r: int, plan: _ListPlan, bottom: int, types: dict[int
 def _scan_block(grid: Grid, plan: _ListPlan, bottom: int) -> None:
     """从表头下一行往下收数据行，到空行（后面不是同一张表）、小标题 + 新表头、或末尾的合计行为止。
 
-    新表头只在空行或小标题之后才认（P2-SPEC 6.1 第 11 条的「第二个表头」）：块里上下行都是数据时，一行
+    新表头只在空行或小标题之后才认（第二个表头）：块里上下行都是数据时，一行
     「像表头」多半只是数字格空着，不能在那里切开。真像另一张表、却紧挨着数据的行记进 adjacent（起草失败）。
     """
     cols = plan.cols
@@ -868,7 +868,7 @@ def _scan_block(grid: Grid, plan: _ListPlan, bottom: int) -> None:
                   if cell is not None and _total_word(cell.value) is not None]
         plan.stray_totals.extend(others)
         if word is not None and plan.rows and not others:
-            # 期 5：夹在明细中间的合计字样，先当小计候选：不进数据行，收完整块再判（_settle_subtotals）
+            # 夹在明细中间的合计字样，先当小计候选：不进数据行，收完整块再判（_settle_subtotals）
             plan.subtotal_rows.append(r)
             plan.subtotal_words.append(word)
             r += 1
@@ -882,11 +882,11 @@ def _scan_block(grid: Grid, plan: _ListPlan, bottom: int) -> None:
 
 
 def _settle_subtotals(grid: Grid, plan: _ListPlan) -> None:
-    """期 5：夹在明细中间的合计字样能不能提议成小计（ListRows.subtotals，规则起草不再把它们记成失败）。
+    """夹在明细中间的合计字样能不能提议成小计（ListRows.subtotals，规则起草不再把它们记成失败）。
 
     能的条件：都在第一列、是同一个字样，每一行至少有一格数（没有数的小计核对不了）。末尾那一行和它们字样相同时
     （表以最后一组的小计结束，没有总计），它也是小计，不是合计行。不能的（字样不同、有一行没有数）照旧记进
-    stray_totals（起草失败，交给人或 AI），这些行回到数据行里——和期 4 的结果一样。"""
+    stray_totals（起草失败，交给人或 AI），这些行回到数据行里。"""
     if not plan.subtotal_rows:
         return
     words = set(plan.subtotal_words)
@@ -1064,7 +1064,7 @@ class _Sheet:
 
 
 def _lists_from_tables(grid: Grid, objects: list[TableScan]) -> _Lists | None:
-    """期 5：按 Excel 的表格对象（插入 → 表格）起草列表块。表格对象明确给出了表头行、列范围、数据行和汇总行，比按
+    """按 Excel 的表格对象（插入 → 表格）起草列表块。表格对象明确给出了表头行、列范围、数据行和汇总行，比按
     「像不像表头」猜可靠：数字格空着的行不会被当成表头，紧挨着的两张表也分得开。
 
     出来的块和按规则猜的一样只记文字：锚点仍按表头文字（不记坐标，下一期表格挪了位置照样认得出），汇总行按第一列
@@ -1214,7 +1214,7 @@ def _common_suffix(titles: list[str]) -> str:
 
 
 def _group_dimensions(segs: list[_Seg]) -> list[list[_Seg]]:
-    """合表：dim.parser 相同、标签规范写法集合两两不相交、单位相同的分段写进同一张表（P2-SPEC 6.1 第 5 条）。"""
+    """合表：dim.parser 相同、标签规范写法集合两两不相交、单位相同的分段写进同一张表。"""
     groups: list[list[_Seg]] = []
     for s in segs:
         keys = {_dim_key(s.parser, lab) for lab in s.labels}
@@ -1249,7 +1249,7 @@ def _dim_key(parser: str | None, label: str) -> str:
 
 
 def _measure_column(label: str, pos: int) -> tuple[str, str | None, str | None]:
-    """标签 → (列名, 词表内单位, 括号原文)。单位在词表里：列名去单位；不在词表：列名保留原文（P2-SPEC 6.1 第 8 条）。"""
+    """标签 → (列名, 词表内单位, 括号原文)。单位在词表里：列名去单位；不在词表：列名保留原文。"""
     name, unit = P.split_unit_suffix(label)
     if unit is not None and P.unit_known(unit):
         return to_sql_name(name, fallback=f"列{pos}"), unit, unit
@@ -1408,7 +1408,7 @@ def _analyze(scan: WorkbookScan, grids: dict[str, Grid]) -> _Analysis:
 def list_block(sheet: str, b: _ListPlan, *, block_id: str, tables_used: set[str],
                table: str | None = None) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None]:
     """列表计划 → (块, 主表的表定义, 合计表的表定义或 None)。起草和框选（recipe_select 的 as=list）共用这一个函数
-    （P3-SPEC 4.2、评审二-m12）：列名、单位、类型、grain、合计行、blank_rows、占位符、合并单元格填充都由这里按
+    来生成列名、单位、类型、grain、合计行、blank_rows、占位符与合并单元格填充。这些都由这里按
     计划推出，框选只决定表头行和列范围。各写一套的话，走了框选就会丢掉占位符、合并填充、跳过空行这些设置，
     框选得到的规则也不再与起草器相同（4.6 第 1 条要求同一份文件框选后配方哈希不变）。
 
@@ -1417,7 +1417,7 @@ def list_block(sheet: str, b: _ListPlan, *, block_id: str, tables_used: set[str]
     合计表名撞了已用的名字时照起草器的老行为：不另建表定义，keep_as 仍写这个名字（交给静态校验报）。"""
     b.id = block_id
     if table is None:
-        # 期 5：按表格对象起草的，表名优先用表格对象的名字（不含数字时；Excel 默认的「表1」不用）
+        # 按表格对象起草的，表名优先用表格对象的名字（不含数字时；Excel 默认的「表1」不用）
         named = b.table_object if b.table_object and not any(ch.isdigit() for ch in b.table_object) else None
         title = named or (b.title if b.title and not any(ch.isdigit() for ch in b.title) else None)
         want = _ENUM_PREFIX.sub("", P.split_unit_suffix(title)[0]) if title else sheet
@@ -1448,7 +1448,7 @@ def list_block(sheet: str, b: _ListPlan, *, block_id: str, tables_used: set[str]
         total = {"label_column": b.names[b.cols[0]], "pick": b.total_word, "keep_as": keep}
     subtotals = None
     if b.subtotal_word is not None:
-        # 期 5：穿插的小计只核对、不另存（另存的小计表不能按期累积，要另存由人在配方面板里打开）
+        # 穿插的小计只核对、不另存（另存的小计表不能按期累积，要另存由人在配方面板里打开）
         subtotals = {"label_column": b.names[b.cols[0]], "pick": b.subtotal_word, "scope": "since_previous",
                      "group_column": None, "keep_as": None}
     grain = [b.names[b.grain_col]] if b.grain_col is not None else []
@@ -1510,7 +1510,7 @@ def _segment_dict(s: _Seg) -> dict[str, Any]:
 
 
 def _facts_of(sheets: list[_Sheet]) -> DraftFacts:
-    """sum_eq 与 not_equal_sum（P2-SPEC 6.1 第 10 条）。编号按工作表、分段、合计行的先后。"""
+    """sum_eq 与 not_equal_sum。编号按工作表、分段、合计行的先后。"""
     facts: list[Fact] = []
     for sh in sheets:
         x = sh.cross
@@ -1596,7 +1596,7 @@ def _sum_holds(x: _Cross, total: int, parts: list[int]) -> int | None:
 
 
 def _relations_for(facts: DraftFacts, sheets: list[_Sheet]) -> list[dict[str, Any]]:
-    """每条事实一条认领：sum_eq 先编 R1…，not_comparable 接着编（P2-SPEC 6.1 第 8b 条）。"""
+    """每条事实一条认领：sum_eq 先编 R1…，not_comparable 接着编。"""
     segs = {s.id: s for sh in sheets if sh.cross for s in sh.cross.segments}
     out: list[dict[str, Any]] = []
     for f in facts.facts:
@@ -1757,7 +1757,7 @@ def draft(scan: WorkbookScan, grids: dict[str, Grid], filename: str, *,
     for_model = [f.model for f in an.failures]
     recipe = _full_form(an.recipe) if an.recipe is not None else None
     if recipe is not None and _eligible(recipe):
-        # D14 = A：按统计期出的报表默认按期累积，其他默认替换（P3-SPEC 2.2）；首次导入时由人经 q_mode 和确认项确认
+        # D14 = A：按统计期出的报表默认按期累积，其他默认替换；首次导入时由人经 q_mode 和确认项确认
         recipe["mode"] = "accumulate"
     extraction: Extraction | None = None
     if recipe is None and not failures:
@@ -1859,7 +1859,7 @@ def _is_async(fn: Any) -> bool:
 
 async def run_dry_async(recipe: Recipe, dry_run: DryRunFn | AsyncDryRunFn,
                         grids: dict[str, Grid]) -> tuple[Extraction | None, list[str], list[str]]:
-    """run_dry 的协程版（AI 起草在事件循环上用）：协程函数直接 await（WP-5c 注入的那份自己占解析名额、
+    """run_dry 的协程版（AI 起草在事件循环上用）：协程函数直接 await（导入流程注入的那份自己占解析名额、
     进线程池）；普通函数放进线程池跑，不在事件循环上执行。出错同 run_dry，变成一条起草失败原因。"""
     try:
         if _is_async(dry_run):
@@ -1959,7 +1959,7 @@ class _ListLoc:
     rows: list[int]
     total_row: int | None
     region: set[tuple[int, int]] = field(default_factory=set)
-    #: 期 5：穿插的小计行
+    #: 穿插的小计行
     subtotal_rows: list[int] = field(default_factory=list)
 
 
@@ -2301,13 +2301,13 @@ def questions_for(recipe: dict[str, Any], facts: DraftFacts, grids: dict[str, Gr
     if ext is not None and ext.sheets.skipped_hidden:
         for nm in _dedupe([item.get("sheet", "") for item in ext.sheets.skipped_hidden]):
             cards.append(_hidden_sheet_card(nm))
-    # 期 5：列表每期怎么更新的问题排在其余问题之后、q_mode 之前：它只和按期累积有关，不该顶掉期 2 起排在前面的问题
+    # 列表每期怎么更新的问题排在其余问题之后、q_mode 之前：它只和按期累积有关，不该顶掉排在前面的问题
     questions = ([q for q in questions if not q.id.startswith("q_list_period:")]
                  + [q for q in questions if q.id.startswith("q_list_period:")])
     blockers = accumulate_blockers(parsed)
     cards.append(_mode_card(blockers))
     if not blockers:
-        # q_mode 固定排在问题列表最后：期 2 的测试和性能用例取 questions[0]，不能被它顶掉（评审二-B2）
+        # q_mode 固定排在问题列表最后：现有测试和性能用例取 questions[0]，不能被它顶掉
         questions.append(_mode_question())
     return cards, questions
 
@@ -2319,8 +2319,8 @@ def _qid(base: str, block_id: str, used: set[str]) -> str:
     return qid
 
 
-#: 导入模式两种取值的后果（P3-SPEC 2.2，评审三-m4）：卡片的理由里写，确认项 mode 的 detail（WP-3）和界面
-#: q_mode 选项下方的说明（WP-6）也是这两句
+#: 导入模式两种取值的后果：卡片的理由里写，确认项 mode 的 detail和界面
+#: q_mode 选项下方的说明也是这两句
 MODE_CONSEQUENCE = {
     "accumulate": "每期以统计期为键加入当前版本；统计期与已有各期部分重叠的文件会被拒收，同一统计期再传要确认替换",
     "replace": "每次上传新一期，当前版本只含新的一期，此前各期留在历史版本中",
@@ -2775,7 +2775,7 @@ def _list_cards(si: int, bi: int, sheet: Any, block: ListBlock, loc: _ListLoc | 
 
 
 def _list_period_question(si: int, bi: int, sheet: Any, block: ListBlock, recipe: dict[str, Any]) -> Question:
-    """期 5：列表每期怎么更新、按期累积时每一行属于哪一期（ListBlock.period），一道题定：每期替换（不绑定）；按期
+    """列表每期怎么更新、按期累积时每一行属于哪一期（ListBlock.period），一道题定：每期替换（不绑定）；按期
     累积并按某个日期列核对（每个日期列一个选项）；按期累积并给每行加统计期起止两列。后两种同时把导入模式改成按期
     累积，所在工作表没配统计期的一并加上统计期（回执里统计期取自表内，没有就请人录入）。
 
@@ -2786,7 +2786,7 @@ def _list_period_question(si: int, bi: int, sheet: Any, block: ListBlock, recipe
     context = [] if sheet.context else _add_ops(recipe, ["sheets", si, "context"], [
         {"id": "统计期", "kind": "period", "parser": "cn_date_range", "prefer_prefix": None, "cross_check": "filename"}])
     mode = _add_ops(recipe, ["mode"], "accumulate")
-    # 「每期替换」排第一个：它就是草稿本来的样子（期 4 起各处取第一个选项的地方都不会因此改了配方）
+    # 「每期替换」排第一个：它就是草稿本来的样子（各处取第一个选项的地方都不会因此改了配方）
     options: list[dict[str, Any]] = [{"value": "none", "label": "每期替换", "needs_reason": False}]
     effects: dict[str, list[dict[str, Any]]] = {"none": _add_ops(recipe, base, None)}
     for c in block.columns:
@@ -2807,7 +2807,7 @@ def _list_period_question(si: int, bi: int, sheet: Any, block: ListBlock, recipe
 
 
 # ==========================================================================
-# 期 3：按规则重新起草，并把名字对齐到现行配方（P3-SPEC 6.3）
+# 按规则重新起草，并把名字对齐到现行配方
 # ==========================================================================
 
 #: 表配对的门槛：来源签名的 Jaccard 相似度至少这么多
@@ -2844,7 +2844,7 @@ def _table_signatures(recipe: Recipe) -> dict[str, set[tuple[str, str]]]:
 
 
 def _pair_tables(cand: Recipe, cur: Recipe, report: list[str]) -> dict[str, str]:
-    """起草的表 → 现行的表，一对一（评审一-m13）：Jaccard ≥ 0.5，按相似度从高到低贪心配对，一张现行表只配一次；
+    """起草的表 → 现行的表，一对一：Jaccard ≥ 0.5，按相似度从高到低贪心配对，一张现行表只配一次；
     同一张起草的表有两个并列最大的候选，或者两张起草的表对同一张现行表并列最大，都不配对，记进 report。"""
     cs, ks = _table_signatures(cand), _table_signatures(cur)
     scored: list[tuple[float, str, str]] = []
@@ -2880,7 +2880,7 @@ def _pair_tables(cand: Recipe, cur: Recipe, report: list[str]) -> dict[str, str]
 
 
 def align_to_contract(candidate: dict[str, Any], current: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
-    """把按规则重新起草的配方的名字对齐到现行配方（P3-SPEC 6.3）。规则封闭，只从现行配方里抄名字：
+    """把按规则重新起草的配方的名字对齐到现行配方。规则封闭，只从现行配方里抄名字：
 
     | 对象 | 怎么配对 | 对上以后 |
     | 表 | 来源签名的 Jaccard ≥ 0.5，一对一贪心，并列不配 | 改成现行的表名，并改掉一切引用 |

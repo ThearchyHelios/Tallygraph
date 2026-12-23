@@ -1,7 +1,7 @@
-"""配方执行器（期 2，WP-2）：按已确认的配方把 Excel 工作表确定性地抽成表，写进一个临时 SQLite 库。
+"""配方执行器：按已确认的配方把 Excel 工作表确定性地抽成表，写进一个临时 SQLite 库。
 
 **为什么要有执行器而不是「按原样导入」。** 交叉表、多块报表按原样进库，同一列里混着不同口径的行，模型只能
-猜（期 1 的「未规整」）。配方把「哪些格是数据、落进哪张表哪一列、合计怎么核对」写成封闭的规则，执行器逐格
+猜（简单导入的「未规整」）。配方把「哪些格是数据、落进哪张表哪一列、合计怎么核对」写成封闭的规则，执行器逐格
 执行、逐格记账，任何对不上的地方都报出来，绝不猜（H1–H3）。
 
 **每个非空格恰好一个去向（格子账）。** 去向见契约 Role：值、合计、表头、标签、分段标题、统计期、区域外文字、
@@ -14,10 +14,10 @@ pk_duplicate 同时出现）。块级的定位失败（找不到日期表头、�
 不再逐个报：区域都不知道在哪，报出来的只是噪声，根因已经报了。
 
 **给模型看的问题文字（model_message）只有位置和配方里的名字。** 坐标、行号、个数、分段 id、表名列名、配方
-写的期望标签和表头；格子里的任何内容（数值、文字、日期）都不放——AI 修订时回灌的就是它（P2-SPEC 6.2），
+写的期望标签和表头；格子里的任何内容（数值、文字、日期）都不放——AI 修订时回灌的就是它，
 模型要看格子写了什么，去压缩表示里按坐标找。message 是给人看的，可以带格子原文。
 
-**执行顺序**（P2-SPEC 4.2）：认工作表 → 选读法（网格 / 流式）→ 定位各块（交叉表定位不需要年份；列表直接抽完）
+**执行顺序**：认工作表 → 选读法（网格 / 流式）→ 定位各块（交叉表定位不需要年份；列表直接抽完）
 → 统计期（只看区域外的文字格）→ 交叉表补年份、断言、抽取 → 区域外文字分类 → 隐藏行列 → 格子账收尾 → 写库。
 
 **写库。** 一个事务写完全部表（默认的回滚日志模式，不开 WAL：WAL 下 settle 会改写文件头，库哈希跟着变）；
@@ -27,7 +27,7 @@ pk_duplicate 同时出现）。块级的定位失败（找不到日期表头、�
 建库连接用 engine.open_checked_sqlite（关 DQS，和核对模块同一个入口）。建表语句不经 SQL 守卫
 （同 tabular.py 开头的理由：导入是我们自己发起的可信操作）。
 
-**期 3（P3-SPEC 9.2、3.1、3.2、第 8 节遗留项 4）在这里加了四件事，没用新字段的配方写出的库与期 2 逐字节相同：**
+**以下四项规则不影响未使用相应字段的配方，写出的库与原格式逐字节相同：**
 - 三种忽略规则（ignore_rows / ignore_columns / ignore_outside）：都按文件里的文字认，锚点在某一期没出现就什么也
   不忽略、也不报错；被忽略的格去向是 ignored（按表头忽略的列沿用 ignored_column），不再报「没有去处」「区域外
   数字」。
@@ -40,7 +40,7 @@ pk_duplicate 同时出现）。块级的定位失败（找不到日期表头、�
 - 回执里的「排除的行」rows_excluded（H2：排除的行要写进回执）：隐藏行、列表跳过的空行、按规则忽略的行、
   停止之后没导入的文字行、只核对不另存的合计行。
 
-**期 5（下一轮 03 细案 E）又加了两件事，同样没用新字段的配方写出的库逐字节不变：**
+**列表的以下两项规则同样保留未使用相应字段时的原始输出：**
 - 列表中间穿插的小计（ListRows.subtotals）：小计行不进数据，每个数字格一条合计格，按它所管的那组明细（上一行小计
   之后的全部明细，或紧挨在上面、分组列相同的那几行）交给核对模块用 SQL 求和比对；整行记进排除的行（subtotal）。
 - 列表按期累积时由系统加的统计期起止两列（ListPeriod.synthesize）：列表在统计期定下来之前就抽完了，这两格先放
@@ -119,12 +119,12 @@ PROBLEM_CODES: dict[str, str] = {
     "pk_duplicate": "structure", "value_not_text": "structure", "value_not_hour_range": "structure",
 }
 
-#: 修复按钮的种类（契约 Problem.fix，取值见 FIX_KINDS）。参数 fix_args 的形状见 P3-SPEC 3.2，由报问题的地方随问题
-#: 一起填（合并类问题在 _Engine._fix_args 里补）。期 3 相对期 2 的改动（3.1）：
+#: 修复按钮的种类（契约 Problem.fix，取值见 FIX_KINDS）。参数 fix_args 由报问题的地方随问题
+#: 一起填（合并类问题在 _Engine._fix_args 里补）。按钮选择规则：
 #: - row_unclaimed 改为 ignore_cells（按行标签忽略）：分段是连续的数据行，隔了空行的那一行把标签加进分段也认领
 #:   不到，加标签只会再多报一条 label_missing；
 #: - cell_unclaimed 不给：数据行里单独一格没有能泛化的锚点（同一行的标签会把整行忽略掉），只能改文件或框选；
-#: - rows_after_stop 不给：它是需确认类，勾选即可启用，列表的按行忽略不在期 3 范围内；
+#: - rows_after_stop 不给：它是需确认类，勾选即可启用，列表不支持按行忽略；
 #: - column_extra（列表）给 ignore_cells（按表头忽略）、hidden_rows / hidden_cols 给 declare_hidden、
 #:   sheet_missing 给 rename_sheet。
 #: edit_members 不来自执行器（来自静态校验的 fact_claim_mismatch），rename_sheet 另有不是问题的触发
@@ -148,7 +148,7 @@ CELLS_MAX = 20
 PER_CODE_MAX = 50
 #: 规范写法对照最多几条
 CANON_MAX = 500
-#: declare_placeholder 的 fix_args.texts 最多几种（P3-SPEC 3.2 ⑦）；_Issue 多收一种，才知道是不是超了
+#: declare_placeholder 的 fix_args.texts 最多几种；_Issue 多收一种，才知道是不是超了
 PLACEHOLDER_TEXTS_MAX = 8
 #: 能当占位符提议的文字最长几个字（canon 之后）。更长的多半是备注、说明，不是「无数据」的记号
 PLACEHOLDER_TEXT_LEN = 8
@@ -166,7 +166,7 @@ _NOISE_CODES = frozenset({"outside_number", "outside_digits", "cell_unclaimed", 
                           "row_without_label", "rows_after_stop"})
 #: 像表下说明的开头（按 canon 之后比）。跳过空行的列表里，空行之后只有首列一格文字的行一律当表的下边界（与起草器
 #: 一致，_ListRun._note_after_blank）；以这些开头的只记进回执（rows_excluded、区域外文字），其余的另出 rows_after_stop
-#: 要人确认：它也可能是表尾一条只填了首列的数据行，静默移出去就少了一条记录（WP-8 评审意见 4）
+#: 要人确认：它也可能是表尾一条只填了首列的数据行，静默移出去就少了一条记录
 _NOTE_PREFIXES = tuple(canon(x) for x in ("注", "说明", "备注", "制表", "填表", "填报", "来源", "数据来源", "单位",
                                           "审核"))
 #: after_title 最长 40 字，算上空白和全角写法，比这更长的格不可能是它
@@ -366,7 +366,7 @@ def _row_spans(cells: list[tuple[int, GridCell]], claims: dict[int, str], layout
     出段，不看这一行哪几格碰巧是空的：末列常空的「备注」、隔行为空的金额，否则每行的段都不一样，20 万行的表会
     出 20 万个矩形（4.9「区域标记按矩形」）。固定列段里有去向或块对不上的格（块之间认领重叠）时退回按格出段。
     其余的格：同一去向、同一块的相邻已认领格合成一段（中间的空格一并覆盖，着色无妨），没有认领的格把段隔开
-    （未认领的格不在区域标记里，由问题的 cells 指出）。不同块的格不合段（期 3：框选的重放比对按块过滤区域，
+    （未认领的格不在区域标记里，由问题的 cells 指出）。不同块的格不合段（框选的重放比对按块过滤区域，
     并排的两张列表的值区合成一个矩形就分不出各自的范围了）。"""
     block_of: Callable[[int], str | None] = (blocks.get if isinstance(blocks, dict)  # type: ignore[assignment]
                                              else (lambda c: blocks))
@@ -515,7 +515,7 @@ class _Issue:
     count: int = 0
     cells: list[str] = field(default_factory=list)
     examples: list[str] = field(default_factory=list)
-    #: 期 3 修复参数要的位置：所在块（value_not_number）、所在行（outside_number 按行合并，一行一条）
+    #: 修复参数要的位置：所在块（value_not_number）、所在行（outside_number 按行合并，一行一条）
     block: str | None = None
     row: int | None = None
     #: value_not_number：能当占位符提议的文字（canon 后）→ 格数，最多收 PLACEHOLDER_TEXTS_MAX + 1 种
@@ -582,7 +582,7 @@ class _Problems:
             sheet: str | None = None, fix_args: dict[str, Any] | None = None) -> Problem | None:
         """记一条问题，返回它（超过 PER_CODE_MAX 合进「另有 N 处」时返回 None）。
 
-        fix 只在 fix_args 也给了时才填：修复补丁全靠 fix_args 构造，没有参数的修复按钮点了也没用（P3-SPEC 3.1）。
+        fix 只在 fix_args 也给了时才填：修复补丁全靠 fix_args 构造，没有参数的修复按钮点了也没用。
         title_not_found 的候选标题要等所有块认领完才知道，调用方拿返回的 Problem 之后再补（_Crosstab.post_claims）。"""
         key = (code, sheet)
         self._per[key] += 1
@@ -660,7 +660,7 @@ class _Sink:
         self.name = name
         self.cols = cols
         names = [c.name for c in cols]
-        #: 期 5：由系统加的统计期起止两列（ListPeriod.synthesize）在一行里的位置。列表是在统计期定下来之前抽完的，
+        #: 由系统加的统计期起止两列（ListPeriod.synthesize）在一行里的位置。列表是在统计期定下来之前抽完的，
         #: 这两格先放占位（_PERIOD_START / _PERIOD_END），统计期定下来以后（fill_period）写库时换成真值；在那之前
         #: 不分批写库（flush 等着），整张表留在内存里
         self.synth_idx = (names.index(synth[0]), names.index(synth[1])) \
@@ -756,7 +756,7 @@ class _Sink:
 _FAIL = object()
 #: 列表数据区里不能填充的合并单元格覆盖的空格（已经报了 merged_in_values）
 _MERGED = object()
-#: 期 5：加的统计期起止两列在统计期定下来之前的占位（_Sink.fill_period）。主键判重时它们和自己相等：
+#: 加的统计期起止两列在统计期定下来之前的占位（_Sink.fill_period）。主键判重时它们和自己相等：
 #: 同一期的行统计期都一样，判重只看其余的主键列，结论不变
 _PERIOD_START = object()
 _PERIOD_END = object()
@@ -785,14 +785,14 @@ class _Stopped:
     cells: list[str] = field(default_factory=list)
     #: 这些行在本块列范围内的非空格数（rows_excluded 的 after_stop 用；cells 只留前 CELLS_MAX 个坐标）
     n: int = 0
-    #: 跳过空行的列表按「表下说明」收尾时（_ListRun._note_after_blank，WP-8 修补 3）：说明那一行的行号、坐标、文字
+    #: 跳过空行的列表按「表下说明」收尾时（_ListRun._note_after_blank）：说明那一行的行号、坐标、文字
     #: （去了首尾空白），以及它像不像说明（_note_like）。stop 模式碰到空行收尾时都是 None
     note_row: int | None = None
     note_cell: str | None = None
     note_text: str | None = None
     note_like: bool = True
     #: 按表下说明收尾时，说明之下本块列范围内有字、但不到 need 格的行（第二行说明、单独一格的落款）和它们的格数：
-    #: 修补 3 之前这些行都会读成数据，现在交给了区域外，同样记进 rows_excluded（after_stop），不另出问题
+    #: 这些行属于区域外文字，同样记进 rows_excluded（after_stop），不另出问题
     tail: list[int] = field(default_factory=list)
     tail_n: int = 0
 
@@ -825,7 +825,7 @@ class _Sheet:
         self.stopped: list[_Stopped] = []
         #: 行 → 块登记的固定列段（_row_spans）：格子账收尾那一行时取走，流式路径里同时只有一两行
         self.layouts: dict[int, list[Span]] = {}
-        #: 排除的行：(原因, 块, 锚点) → [[[起, 止], …], 格数]，_phase4 收尾时出成 ExcludedRows
+        #: 排除的行：(原因, 块, 锚点) → [[[起, 止], …], 格数]，_finalize_sheet 收尾时出成 ExcludedRows
         self.excluded: dict[tuple[str, str | None, str | None], list[Any]] = {}
         #: ignore_outside 的锚点：[(match_key, 配方里的原文)]，按配方顺序
         self.outside_rules: list[tuple[str, str]] = [(k, x.anchor) for x in sr.ignore_outside
@@ -965,7 +965,7 @@ class _Crosstab:
         self.excluded: set[tuple[int, int]] = set()
         self.cell_index: dict[tuple[int, int], tuple[str, int]] = {}
         self.exclude_hidden = sh.sr.hidden.rows == "exclude"
-        #: 期 3 忽略规则：match_key → 配方里的原文（同一键取第一条；同键重复是静态校验的 ignore_duplicate）
+        #: 忽略规则：match_key → 配方里的原文（同一键取第一条；同键重复是静态校验的 ignore_duplicate）
         self.ignore_rows: dict[str, str] = {}
         for rule in block.ignore_rows:
             if (k := match_key(rule.label)):
@@ -1027,7 +1027,7 @@ class _Crosstab:
             return
         self.axis_cells = dates
         extra = [c for c, _ in row if c > self.last_c]
-        # 期 3：表头命中 ignore_columns 的列按表头忽略，不报 axis_extra_cells；其余照期 2
+        # 表头命中 ignore_columns 的列按表头忽略，不报 axis_extra_cells；其余沿用原规则
         self.ignored_cols = [c for c in extra if self.ignore_cols
                              and match_key(_text(grid.get(r, c).value)) in self.ignore_cols]  # type: ignore[union-attr]
         extra = [c for c in extra if c not in self.ignored_cols]
@@ -1061,7 +1061,7 @@ class _Crosstab:
         为什么放在 post_claims、底部只按本块自己的行算：kinds 覆盖轴行以下整张工作表，表下另有一张列表时，列表的
         行同样「标签列有字、日期列有值」。按整张表的 data 行取底部、又在列表认领之前先认领，被忽略的这一列会一直
         认领到列表的最后一行，列表再认领同一批格就成了 segment_overlap（结构类、没有修复按钮）：用户按了
-        「按表头忽略」，换来一条看不懂的结构错误。已归别的块的格照样跳过，与期 2 多出的列（axis_extra_cells 只
+        「按表头忽略」，换来一条看不懂的结构错误。已归别的块的格照样跳过，与多出的列（axis_extra_cells 只
         压掉、不认领）对别的块的效果一致。"""
         if not self.ignored_cols:
             return
@@ -1237,7 +1237,7 @@ class _Crosstab:
             cells = [sh.coord(r, lc) for r in unparsed]
             shown = [f"{cell_ref(r, lc)}「{_shown(self._label(r).value)}」" for r in unparsed]  # type: ignore[union-attr]
             name = _PARSER_NAME[spec.parser]
-            # declare_total 的前提之一：解析不了的行都在分段末尾、连成一段（P3-SPEC 3.2 ⑤）
+            # declare_total 的前提之一：解析不了的行都在分段末尾、连成一段
             at_end = unparsed == loc.rows[len(loc.rows) - len(unparsed):]
             eng.problems.add(
                 "label_unparsed", f"{where}：{_join(shown)}的标签无法按{name}解析",
@@ -1348,7 +1348,7 @@ class _Crosstab:
                 eng.problems.issue("merged_in_values", sh.name, self.where, sh.coord(r1, c1), ref)
         if self.title_missing:
             # rename_title 的候选：本块里像分段标题、又没被任何块认领的行（按行号升序）。要等所有块都认领完：
-            # 后面的分段、列表块可能还会认领标题行（P3-SPEC 3.2 ④）
+            # 后面的分段、列表块可能还会认领标题行
             cands = []
             for r, kind in sorted(self.kinds.items()):
                 if kind != "title" or (r, lc) in sh.owners:
@@ -1725,11 +1725,11 @@ class _ListRun:
         spec = eng.specs.get(block.table)
         self.grain = set(spec.grain) if spec else set()
         self.sink = eng.sinks[block.table]
-        #: 期 3：按表头忽略的列（ignore_columns）的 match_key。只管命中的列，其余多出的列照 extra_columns
+        #: 按表头忽略的列（ignore_columns）的 match_key。只管命中的列，其余多出的列照 extra_columns
         self.ignore_keys = {k for rule in block.ignore_columns if (k := match_key(rule.header))}
         total = block.rows.total_row
         self.total_idx = next((i for i, c in enumerate(self.cols) if total and c.name == total.label_column), None)
-        # 期 5：穿插的小计行（ListRows.subtotals）。sub_first：上一行小计（或表头）之后第一行明细的 rowid；按组小计
+        # 穿插的小计行（ListRows.subtotals）。sub_first：上一行小计（或表头）之后第一行明细的 rowid；按组小计
         # 时 run_first / run_value 是紧挨在上面、分组列取值相同的那一段明细的首个 rowid 和取值。sub_rows：小计所在的
         # 行 → 它管的明细的 rowid（合计行的公式引用了小计格时，按它换算回明细）
         self.sub = block.rows.subtotals
@@ -1743,9 +1743,9 @@ class _ListRun:
         self.run_value: Any = _NO_GROUP
         self.sub_hidden = False
         self.sub_rows: dict[int, list[int]] = {}
-        #: 期 5：加统计期起止两列（ListPeriod.synthesize）：每行末尾两格占位，统计期定下来以后由 _Sink 换成真值
+        #: 加统计期起止两列（ListPeriod.synthesize）：每行末尾两格占位，统计期定下来以后由 _Sink 换成真值
         self.synth = block.period is not None and block.period.synthesize is not None
-        #: 期 5：没配小计时，像夹在明细中间的小计的数据行（行号）和命中的合计字样：照常按数据导入，收尾时报
+        #: 没配小计时，像夹在明细中间的小计的数据行（行号）和命中的合计字样：照常按数据导入，收尾时报
         #: subtotal_suspect 要人确认（带修复按钮：改作小计核对）。人声明过没有小计（no_subtotals）的不看
         self.suspects: list[int] = []
         self.suspect_word: str | None = None
@@ -1959,7 +1959,7 @@ class _ListRun:
                 eng.problems.add("header_ambiguous", msg, msg, [sh.coord(hb, c) for c in cs], sheet=sh.name)
             bad = True
         if extra:
-            # 期 3：表头命中 ignore_columns 的列按期 2 extra_columns=ignore 的方式忽略；其余多出的列照 extra_columns
+            # 表头命中 ignore_columns 的列按 extra_columns=ignore 的方式忽略；其余多出的列照 extra_columns
             ignored = [c for c in extra if self.ignore_keys and match_key(composed[c]) in self.ignore_keys]
             rest = [c for c in extra if c not in ignored]
             if rest and self.block.extra_columns == "ignore":
@@ -2036,7 +2036,7 @@ class _ListRun:
 
     def _stop_blank(self, row: int, note: tuple[int, GridCell] | None = None) -> _Stopped:
         """列表到 row 之前为止（row 是收尾的那一段空行的第一行）。note：按表下说明收尾时说明那一行（行号, 那一格），
-        记进 _Stopped，_phase4 据此写排除的行、判要不要人确认。"""
+        记进 _Stopped，_finalize_sheet 据此写排除的行、判要不要人确认。"""
         self.done = True
         self.stop = ("blank", row)
         st = _Stopped(self.block.id, row, self.c1, self.c2, min(2, self.c2 - self.c1 + 1))
@@ -2070,7 +2070,7 @@ class _ListRun:
 
     def _note_after_blank(self, inb: dict[int, GridCell]) -> bool:
         """skip 模式下，空行之后这一行在本块列范围内只有首列一格文字、其余列全空：是表下隔着空行的说明文字
-        （「注：……」「制表人：……」），不是数据行（WP-8 修补，P3-SPEC 1.5 留给 WP-8 的那一条）。
+        （「注：……」「制表人：……」），不是数据行。
 
         起草器本来就这么认（recipe_suggest._compatible：空行之后要有两格以上、类型对得上才算同一张表），执行器却把
         空行之后的任何一行都当数据读：说明文字静默成了一条首列是「注：……」、其余全为空值的记录，回执里只多一行，
@@ -2078,8 +2078,8 @@ class _ListRun:
         回执，数字照常报 outside_number。首列是数、日期，或者正是合计行的标签时不算（那是缺数的数据行或合计行）；
         只有一列的块分不出来，照旧当数据。
 
-        判成下边界不等于静默（WP-8 评审意见 4）：这一行和其下交给区域外的行都记进排除的行（after_stop，锚点是这格
-        文字）；文字不像说明（_NOTE_PREFIXES）时另出 rows_after_stop 要人确认，见 _Engine._phase4。"""
+        判成下边界不等于静默：这一行和其下交给区域外的行都记进排除的行（after_stop，锚点是这格
+        文字）；文字不像说明（_NOTE_PREFIXES）时另出 rows_after_stop 要人确认，见 _Engine._finalize_sheet。"""
         if self.c2 <= self.c1 or len(inb) != 1 or self.c1 not in inb:
             return False
         cell = inb[self.c1]
@@ -2155,7 +2155,7 @@ class _ListRun:
         self._record(r, inb, cells, fills)
 
     def _watch_suspect(self, r: int, inb: dict[int, GridCell]) -> None:
-        """期 5：没配小计、也没声明没有小计时，认夹在明细中间的小计（照常按数据导入，收尾时报 subtotal_suspect）。
+        """没配小计、也没声明没有小计时，认夹在明细中间的小计（照常按数据导入，收尾时报 subtotal_suspect）。
 
         要同时满足才算：首列以合计字样开头、其余文字和日期列都空着、至少一格有数（_suspect_word）；上一行明细在某个
         文字或日期列上有值、这一行那一列空着；下一行明细在同一列上也有值，或者下面紧跟着合计行。所以候选先挂着，
@@ -2184,7 +2184,7 @@ class _ListRun:
         self.pending = []
 
     def _suspect_word(self, inb: dict[int, GridCell]) -> str | None:
-        """期 5：这一行本身像不像小计：首列是以合计字样（TOTAL_WORDS）开头的文字，其余文字、日期列都空着，至少一格
+        """这一行本身像不像小计：首列是以合计字样（TOTAL_WORDS）开头的文字，其余文字、日期列都空着，至少一格
         有数。像的话返回那个字样。以前这种行静默当数据导入，求和就把小计重复算了进去（H2）；现在照常导入，但收尾时
         报出来要人确认，并给「改作小计核对」的修复按钮。合计行已经在前面认走了。上下文的条件见 _watch_suspect。"""
         cell = inb.get(self.c1)
@@ -2358,7 +2358,7 @@ class _ListRun:
 
     def _subtotal_row(self, r: int, inb: dict[int, GridCell], cells: list[tuple[int, GridCell]],
                       label: GridCell) -> None:
-        """期 5：穿插在明细中间的一行小计。不进数据：标签格和数字格的去向是 total_label / total_value（同合计行），
+        """穿插在明细中间的一行小计。不进数据：标签格和数字格的去向是 total_label / total_value（同合计行），
         每个数字格一条合计格（DerivedItem，kind=column_sum，分段键是块 id + SUBTOTAL_KEY），核对模块按它所管的那组
         明细（rowid 闭区间）用 SQL 逐列求和比对，执行器不做加法（H1）；整行记进排除的行（reason=subtotal）。配了
         keep_as 的另存一行（小计项、按组时的分组取值、各数字列）。
@@ -2436,7 +2436,7 @@ class _ListRun:
 
 
 def _placeholder_sample(key: str) -> str | None:
-    """value_not_number 的这一格能不能当占位符提议（P3-SPEC 3.2 ⑦）：canon 之后不超过 PLACEHOLDER_TEXT_LEN 个字、
+    """value_not_number 的这一格能不能当占位符提议：canon 之后不超过 PLACEHOLDER_TEXT_LEN 个字、
     不像一个数，而且**不含数字**。规格只要求前两条；多拦「含数字」是因为 fix_args 不许带数据格的数值，「约987654」
     「9876.5万」这种写法不像一个数，却正是本期的数（含数字的占位符本来也没有意义：「—」「无」「/」才是）。"""
     if not key or len(key) > PLACEHOLDER_TEXT_LEN or looks_numeric_text(key) or any(ch.isdigit() for ch in key):
@@ -2685,7 +2685,7 @@ class _Engine:
         for rc in cells:
             hit = lookup(rc)
             if isinstance(hit, list):
-                rowids.extend(hit)       # 期 5：引用了小计格，换算成它管的明细
+                rowids.extend(hit)       # 引用了小计格，换算成它管的明细
             elif isinstance(hit, int):
                 rowids.append(hit)
             elif hit == "hidden":
@@ -2740,7 +2740,7 @@ class _Engine:
         for c in unclaimed:
             self.problems.issue("cell_unclaimed", sh.name, f"工作表「{sh.name}」第 {r} 行", sh.coord(r, c))
         for st in sh.stopped:
-            # 按表下说明收尾的：说明那一行由 _phase4 单独记，它和上面那段空行都不在这里看。空行里可能有只写在忽略列
+            # 按表下说明收尾的：说明那一行由 _finalize_sheet 单独记，它和上面那段空行都不在这里看。空行里可能有只写在忽略列
             # 的字，网格路径收尾时 _Stopped 已经在了、流式路径还没有，看了两条路径的结果就不一样
             if st.closed or r <= st.stop_row or (st.note_row is not None and r <= st.note_row):
                 continue
@@ -2758,7 +2758,7 @@ class _Engine:
 
     def _outside_number(self, sh: _Sheet, r: int, c: int, value: Any) -> None:
         """区域外的数字格。配了 ignore_outside 的工作表先压着：同一行有没有锚点文字，要等区域外的文字都分类完
-        （_phase4）才知道。没配的照期 2 当场记问题，问题的先后顺序不变。"""
+        （_finalize_sheet）才知道。没配的当场记问题，问题的先后顺序不变。"""
         if sh.outside_rules:
             sh.held.append((r, c, value))
             return
@@ -2785,7 +2785,7 @@ class _Engine:
         sh.held = []
 
     def _fix_args(self, it: _Issue) -> dict[str, Any] | None:
-        """合并类问题的修复参数（P3-SPEC 3.2 ⑥ outside、⑦），在所有工作表收尾之后算：区域外文字要等统计期定下来
+        """合并类问题的修复参数，在所有工作表收尾之后算：区域外文字要等统计期定下来
         才分类，锚点那时才齐。"""
         if it.code == "value_not_number":
             if it.block is None:
@@ -2813,7 +2813,7 @@ class _Engine:
         coord = sh.coord(r, c)
         sh.roles[role] += 1
         sh.regions.feed_row(r, [(c, role)])
-        # 期 4（P4-SPEC 3.2、调整 10）：记下这格是否在隐藏行列里。裁判摘录只把确知可见的区域外文字全文外发，
+        # 记下这格是否在隐藏行列里。裁判摘录只把确知可见的区域外文字全文外发，
         # 隐藏行列里常是内部备注（H10 的依据正是隐藏内容里实测有口令），不能借裁判多一条外发通道
         self.ex.outside_text.append(OutsideText(sh.name, coord, text, kind, period_source,  # type: ignore[arg-type]
                                                 hidden=_hidden_cell(sh, r, c)))
@@ -2953,11 +2953,11 @@ class _Engine:
         t1 = time.perf_counter()
         crosstabs: list[_Crosstab] = []
         for sh in self.sheets:
-            crosstabs.extend(self._phase1(sh))
+            crosstabs.extend(self._read_sheet_blocks(sh))
         t2 = time.perf_counter()
         period, period_reported, _ = self._period()
         if self.ex.period is not None:
-            # 期 5：列表加的统计期起止两列现在才有值（列表在统计期定下来之前就抽完了）
+            # 列表加的统计期起止两列现在才有值（列表在统计期定下来之前就抽完了）
             for sink in self.sinks.values():
                 if sink.synth_idx is not None:
                     sink.fill_period(self.ex.period.start, self.ex.period.end)
@@ -2965,7 +2965,7 @@ class _Engine:
             ct.complete_axis(period, period_reported)
             ct.extract()
         for sh in self.sheets:
-            self._phase4(sh)
+            self._finalize_sheet(sh)
         self.ex.sheets.skipped_hidden = [{"sheet": s.name, "state": s.state} for s in self.scan.sheets
                                          if s.state != "visible"]
         t3 = time.perf_counter()
@@ -3043,7 +3043,7 @@ class _Engine:
         visible = [s for s in self.scan.sheets if s.state == "visible" and s.nonempty > 0]
         used: set[str] = set()
         #: 找不到的工作表先记下，等全部认完再报：rename_sheet 的候选是「配方里其他工作表没认走的」可见工作表
-        #: （P3-SPEC 6.1），认完之前算不出来。这一段只报 sheet_missing，挪到循环之后问题的先后顺序不变
+        #: 认完之前无法确定候选。这一段只报 sheet_missing，挪到循环之后问题的先后顺序不变。
         missing: list[tuple[SheetRecipe, str]] = []
         for si, sr in enumerate(self.recipe.sheets):
             key = match_key(sr.match.name)
@@ -3076,7 +3076,7 @@ class _Engine:
                        "请删除该工作表，或在配方面板的「配方没有列出的其他工作表」中选择「记入回执，需确认」")
                 self.problems.add("sheet_unexpected", msg, msg)
 
-    def _phase1(self, sh: _Sheet) -> list[_Crosstab]:
+    def _read_sheet_blocks(self, sh: _Sheet) -> list[_Crosstab]:
         """读取、定位各块、列表直接抽完、格子账的第一遍（区域外的文字先存着，等统计期）。"""
         s = sh.scan
         p = self.problems
@@ -3174,7 +3174,7 @@ class _Engine:
                "文件可能由非常规程序生成，请在 Excel 中另存为 .xlsx 后重新上传")
         self.problems.add("pass_mismatch", msg, msg, sheet=sh.name)
 
-    def _phase4(self, sh: _Sheet) -> None:
+    def _finalize_sheet(self, sh: _Sheet) -> None:
         """区域外文字分类（统计期之后）、停止之后的行、隐藏行列、格子账收尾。"""
         period_cells = set(self.ex.period.cells) if self.ex.period and self.ex.period.source == "cells" else set()
         for r, c, text in sh.deferred:

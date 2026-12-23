@@ -1,7 +1,7 @@
-"""期 4 的 SQL 判据（P4-SPEC 2.4、6.3、7.2，WP-A）：engine/direct_select 的 recognize、tables_in。
+"""SQL 判据：engine/direct_select 的 recognize、tables_in。
 
 判据决定一个结果格能不能下钻到原表的格子。放过一条不是「一张表的直接选取」的 SQL，结果列装的可能是另一列的值，
-值恰好相等时界面就会指着错误的格子说「来自这里」——所以这里大半的用例是拒绝的写法，尤其是评审实测过的
+值恰好相等时界面就会指着错误的格子说「来自这里」——所以这里大半的用例是拒绝的写法，尤其是
 B7（`ESCAPE '\\'`、`AS [t']` 后面藏的 UNION ALL）。最后一组拿真的 SQLite 执行随机拼出的 SQL，核对「认可的
 每一列，值确实都来自它说的那一列」，不靠逐条想到的用例。
 
@@ -27,7 +27,7 @@ TABLES: dict[str, list[str]] = {
     "日客流": ["日期", "全日客流", "分区甲", "分区乙"],
     "时段客流": ["日期", "时段", "时段类别", "客流"],
     "时段客流_表内合计": ["日期", "合计项", "客流"],
-    # P4-SPEC 附录 B2：定义名是 Key，SQLite 对 `abc.key` 返回定义名
+    # 定义名是 Key，SQLite 对 `abc.key` 返回定义名
     "abc": ["Key", "v"],
 }
 DAILY = TABLES["日客流"]
@@ -55,7 +55,7 @@ def stored(sql: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 原型的 24 例（P4-SPEC 2.4、附录 B4）：期望照原型，改成 code 和 detail
+# 原型的 24 例：期望照原型，改成 code 和 detail
 # ---------------------------------------------------------------------------
 
 PROTOTYPE_REFUSED = [
@@ -120,7 +120,7 @@ def test_prototype_acceptances_in_the_stored_form(sql, result, expect):
 
 
 # ---------------------------------------------------------------------------
-# B7：多方言扫描看不见、SQLite 照样执行的集合运算（评审甲的 bs.py、br.py）
+# B7：多方言扫描看不见、SQLite 照样执行的集合运算
 # ---------------------------------------------------------------------------
 
 B7_COMPOUND = [
@@ -170,7 +170,7 @@ def test_b7_would_slip_through_the_multi_dialect_scan():
 
 
 # ---------------------------------------------------------------------------
-# 守卫读法的三个性质（P4-SPEC 2.4）：守卫以后改读法时这里先失败
+# 守卫读法的三个性质：守卫以后改读法时这里先失败
 # ---------------------------------------------------------------------------
 
 
@@ -224,7 +224,7 @@ def test_two_items_naming_the_same_column_are_ambiguous():
 
 
 def test_result_columns_follow_the_items_by_position():
-    """第 i 个结果列就是第 i 个选取项（P4-SPEC 2.4）。SQLite 对 `abc.key` 返回定义名 Key（附录 B2）。"""
+    """第 i 个结果列就是第 i 个选取项。SQLite 对 `abc.key` 返回定义名 Key（附录 B2）。"""
     out = ok("SELECT abc.key, ABC.V FROM abc", ["Key", "v"])
     assert out.columns == ["Key", "v"]
     out = ok('SELECT "分区乙", "日期", "分区甲" FROM "日客流"', ["分区乙", "日期", "分区甲"])
@@ -321,7 +321,7 @@ def test_vertical_tab_reads_as_whitespace():
 
 BOM = "\ufeff"
 
-#: 评审实测（bom.py、attacks.py）：守卫照样放行，SQLite 照样执行，前两条的全日客流一列里混着分区甲的值
+#: 回归样例：守卫照样放行，SQLite 照样执行，前两条的全日客流一列里混着分区甲的值
 BOM_HIDDEN = [
     (f'SELECT "日期", "全日客流" FROM "日客流" WHERE 1 {BOM}UNION ALL {BOM}SELECT "日期", "分区甲" {BOM}FROM "日客流"',
      "multi_table", "compound"),
@@ -552,7 +552,7 @@ def test_forbidden_words_are_the_spec_table():
 
 
 # ---------------------------------------------------------------------------
-# tables_in（P4-SPEC 2.4）
+# tables_in
 # ---------------------------------------------------------------------------
 
 
@@ -587,7 +587,7 @@ def test_tables_in_counts_strings_where_sqlite_reads_them_as_table_names():
 
 
 def test_tables_in_counts_a_string_right_after_in():
-    """SQLite 文法 `expr IN nm` 的 nm 可以是字符串：`日期 IN '单列表'` 读的是那张表（评审 attacks.py 的 in table string）。
+    """SQLite 文法 `expr IN nm` 的 nm 可以是字符串：`日期 IN '单列表'` 读的是那张表。
     括号里的字符串是值列表，不算。"""
     tables = {**TABLES, "单列": ["日期"]}
     assert tables_in("SELECT 日期, 全日客流 FROM 日客流 WHERE 日期 IN '单列'", tables) == ["日客流", "单列"]
@@ -596,7 +596,7 @@ def test_tables_in_counts_a_string_right_after_in():
 
 
 def test_tables_in_sees_tables_behind_bom_and_vertical_tab():
-    """「紧跟」按 SQLite 的分词算：记号开头的 U+FEFF、紧跟其他空白的竖制表符都是空白，不是记号（评审 bom.py、vt.py）。
+    """「紧跟」按 SQLite 的分词算：记号开头的 U+FEFF、紧跟其他空白的竖制表符都是空白，不是记号。
     读错了，紧跟在后面的合计表就漏掉，裁判拿不到「不要相加」的口径行。"""
     head = 'SELECT "日期", "全日客流" FROM "日客流" UNION ALL SELECT "日期", "客流" '
     expect = ["日客流", "时段客流_表内合计"]
@@ -635,7 +635,7 @@ def test_tables_in_keeps_fullwidth_space_inside_the_name():
 
 
 def test_module_imports_only_guard_names_and_the_contract():
-    """P4-SPEC 7.2：判据是纯函数，只许导入守卫、names 和 provenance_types（加标准库），不依赖证据层、接口层。"""
+    """判据是纯函数，只许导入守卫、names 和 provenance_types（加标准库），不依赖证据层、接口层。"""
     tree = ast.parse(Path(D.__file__).read_text(encoding="utf-8"))
     imported: set[str] = set()
     for node in ast.walk(tree):
@@ -819,7 +819,7 @@ def test_gaps_that_sqlite_reads_as_whitespace_read_the_same_here():
     - 认可的，值都来自它说的那一列；授权回调报出的表 tables_in 一张不漏；
     - 结果、列名、字节码都和用空格的那条相同（SQLite 把它当空白读）时，判据的结论和 tables_in 也必须相同。
     最后核对「SQLite 当空白的间隔」恰好是 U+FEFF、五个 ASCII 空白和空白后面的竖制表符：SQLite 升级改了读法，
-    这里先失败。评审的 U+FEFF、竖制表符两处都是这条能抓到的。"""
+    这里先失败。U+FEFF、竖制表符两处都是这条能抓到的。"""
     tables = {**_DB_TABLES, "单列": ["日期"]}
     conn, origin = _database(random.Random(5), tables)
     gaps = sorted({*_GAP_CHARS, *(" " + c for c in _GAP_CHARS), *(c + " " for c in _GAP_CHARS)})

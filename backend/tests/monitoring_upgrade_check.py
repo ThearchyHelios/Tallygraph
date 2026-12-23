@@ -1,4 +1,4 @@
-"""Opt-in compatibility drill for M06 and, optionally, the last version before M10.3."""
+"""Check upgrades from legacy monitoring and, optionally, reports with sealed claims."""
 from __future__ import annotations
 
 import contextlib
@@ -10,8 +10,11 @@ import sys
 from tests.appdb import fresh_postgres_database, is_postgres
 
 
-def test_m06_to_monitoring_v2_and_repeat_startup(tmp_path):
-    previous = Path(os.environ["MONITORING_M06_TREE"]).resolve()
+def test_legacy_reports_survive_upgrade_and_repeat_startup(tmp_path):
+    tree = os.getenv("MONITORING_LEGACY_TREE")
+    if not tree:
+        raise RuntimeError("Set MONITORING_LEGACY_TREE to the legacy checkout")
+    previous = Path(tree).resolve()
     assert not (previous / "backend/app/monitoring/fact_bundle.py").exists()
     _exercise_upgrade(tmp_path, previous, sealed=False)
 

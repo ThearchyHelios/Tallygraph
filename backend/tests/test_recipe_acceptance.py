@@ -1,6 +1,6 @@
-"""期 2 集成验收（WP-7，P2-SPEC 9.1 / 9.2 / 9.3）：真管线（default_pipeline）经接口走完整流程。
+"""配方导入集成验收：真管线（default_pipeline）经接口走完整流程。
 
-不用假 Pipeline：暂存、规则起草、回答问题、试运行、差异卡、确认项、提交全部是各工作包合并后的真代码，
+不用假 Pipeline：暂存、规则起草、回答问题、试运行、差异卡、确认项、提交全部使用生产实现，
 接口一律经 AsyncClient(transport=ASGITransport(app=app))。夹具全部合成、假名（tests/fixtures/xlsx）；
 不调用任何真实模型（这几组用例都走规则起草，用不到 AI）。
 
@@ -71,7 +71,7 @@ def store(monkeypatch, tmp_path):
 
 @pytest.fixture(autouse=True)
 def real_pipeline_no_model(monkeypatch):
-    """验收必须跑真管线：确认 recipe_imports.pipeline() 接的是各工作包的真函数（不是别的测试留下的假实现）。
+    """验收必须跑真管线：确认 recipe_imports.pipeline() 接的是实际执行函数（不是别的测试留下的假实现）。
 
     规则起草不完整的用例（c04、c05、c06）在 StagingOut 里会查 AI 可用性；这里把模型解析换成「不可用」的桩，
     测试里连模型对象都不建，更不会发请求。
@@ -95,7 +95,7 @@ async def client():
         yield c
 
 
-def unique(prefix: str = "wp7a") -> str:
+def unique(prefix: str = "recipe_accept") -> str:
     return f"{prefix}_{uuid.uuid4().hex[:10]}"
 
 
@@ -238,7 +238,7 @@ async def flow_trial(client, seed: int = SEED, name: str | None = None) -> dict[
     """
     raw, fn = flow_workbook(AUG, 31, seed=seed)
     staged = await stage(client, raw, fn, name)
-    # 期 3：q_mode（每期怎么更新）答「每期替换」，按参考配方比哈希（P3-SPEC 12.0、1.5）
+    # q_mode（每期怎么更新）答「每期替换」，按参考配方比哈希
     answers = {q["id"]: {"value": "register" if q["id"].startswith("q_relation")
                          else "replace" if q["id"] == "q_mode" else "null"}
                for q in staged["questions"]}

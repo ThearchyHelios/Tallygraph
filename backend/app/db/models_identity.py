@@ -28,7 +28,7 @@ class User(Base, TimestampMixin):
     display_name: Mapped[str] = mapped_column(String(100), default="")
     email: Mapped[str | None] = mapped_column(String(200), default=None)
     role: Mapped[str] = mapped_column(String(20), default="user")
-    # person 人；service 服务账号（next-round 04 A1）：管理员建，没有口令、不能登录，只持有访问密钥
+    # person 人；service 服务账号：管理员建，没有口令、不能登录，只持有访问密钥
     kind: Mapped[str] = mapped_column(String(20), default="person")
     # local 模式：hashlib.scrypt 的结果（含盐和参数）；OIDC 用户为空
     password_hash: Mapped[str | None] = mapped_column(Text, default=None)
@@ -100,7 +100,7 @@ class AuditEvent(Base):
 
 
 class AccessKey(Base):
-    """访问密钥（docs/design/next-round/04-对外集成与触达.md A1）：外部系统、个人脚本调接口用的不记名凭据。
+    """访问密钥：外部系统、个人脚本调接口用的不记名凭据。
 
     库里只存密钥的 sha256（key_hash）和明文开头那一截（prefix，「agl_」加随机串的前 8 位，界面上认是哪一把）：库被拷走
     也拿不到能用的密钥。到期必填（最长 365 天）；撤销、到期、拥有者停用之后，下一个请求就认不出来。拥有者可以是人（个人

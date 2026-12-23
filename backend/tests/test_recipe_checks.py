@@ -644,7 +644,7 @@ def test_r_sum_eq_nulls_unverifiable(tmp_path):
 
 
 def test_r_sum_eq_no_rows_is_unverifiable_not_passed(tmp_path):
-    """AU-1：表里一行都没有（只有表头）：一行都没核对过，不能判通过，也不能写「0 行全部成立」。"""
+    """表里一行都没有（只有表头）：一行都没核对过，不能判通过，也不能写「0 行全部成立」。"""
     def empty(rows):
         rows["日客流"].clear()
 
@@ -801,7 +801,7 @@ def _list_notes_from_db(tmp_path, hook):
 
 
 def test_list_total_placeholder_cell_gets_blank_template(tmp_path):
-    """合计行的 金额 格写了已声明的占位符：非空格照样生成合计格（P2-SPEC 4.4），值转成空值（4.5），
+    """合计行的 金额 格写了已声明的占位符：非空格照样生成合计格，值转成空值（4.5），
     T 判无法核对（blank）。说明要有对应的模板，不能记「没有对应的说明」把合法文件当配方问题拒收。"""
     def placeholder(items):
         items[0].value = None

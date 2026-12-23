@@ -1,16 +1,14 @@
-"""配方导入的契约（期 2，波次 0 由编排者提交；期 3 的改动见 P3-SPEC 9.2，同样由波次 0 提交；期 4 只给 OutsideText
-加了 hidden，见 P4-SPEC 7.1）：配方 JSON 的模型、
-执行结果和各模块之间传递的数据结构。
+"""配方导入的契约，包括配方 JSON 的模型、执行结果和各模块之间传递的数据结构。
 
-各工作包之间只通过这里的类型和 P2-SPEC.md、P3-SPEC.md 里写明的函数签名交互。这里**只有声明**，没有业务逻辑
+各模块通过这里的类型传递数据。这里**只有声明**，没有业务逻辑
 （prose_problems / render_prose / accumulate_blockers 三个小函数除外：静态校验、说明生成、AI 起草、累积计划
 几处共用，必须是同一份）。
 
-**哈希前向兼容**（P2-SPEC 2.3、P3-SPEC 9.6）：配方的新字段默认值一律等于「没有这个字段时的行为」，canonical 形式
+**哈希前向兼容**：配方的新字段默认值一律等于「没有这个字段时的行为」，canonical 形式
 去掉默认值，所以老配方的哈希和构建 id 不变；不改已有字段的默认值。执行结果、说明里的新字段也都有默认值：旧回执、
 旧清单里没有它们，读的一方按默认值处理。
 
-改这个文件要编排者拍板：字段的增删会同时影响执行器、核对、起草、接口和前端。
+字段的增删会同时影响执行器、核对、起草、接口和前端。
 
 配方 JSON 的封闭性靠结构本身保证：
 - 所有模型 extra="forbid"，没有正则字段，取值能枚举的一律 Literal；
@@ -19,7 +17,7 @@
 - 单位只能取自 recipe_parsers.UNITS（静态校验查）；
 - 没有任何字段能写年份、统计期的值：统计期只能从格子解析，解析不出来时由人录入、记在导入记录上。
 
-**键的格式**（执行器产出、确认项和差异卡消费，各包必须一致；P2-SPEC 第 7.5 节的 id 都按这张表拼）：
+**键的格式**（执行器产出，确认项和差异卡读取）：
 - 分段键 = 分段 id（Segment.id）；块键 = 块 id（Block.id）。两者都**在整份配方内唯一**（静态校验
   segment_id_duplicate / block_id_duplicate），所以不用带工作表前缀。
 - 工作表键 = **实际的工作表名**（与坐标「工作表!A1」里的一致）；只有 SheetsOut.matched / renamed 和确认项
@@ -40,10 +38,10 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 #: 配方格式版本。改结构就要升，静态校验只认这一个
 RECIPE_FORMAT = "agentlab-recipe/2"
-#: 配方执行器版本：进构建 id 和快照 id（table_versions.recipe_build_id / snapshot_id）。期 3 不升：没用新字段的配方，
-#: 执行器写出的库与期 2 逐字节相同（P3-SPEC 2.1），期 2 的构建照样复用
+#: 配方执行器版本：进构建 id 和快照 id（table_versions.recipe_build_id / snapshot_id）。保持版本不变：没用新字段的配方，
+#: 执行器写出的库与原格式逐字节相同，已有构建照样复用
 RECIPE_ENGINE_VER = "recipe/1"
-#: 按期累积的并集库的物化规则版本：进并集构建（TableBuild.engine_ver）、并集 id 和组合表哈希（P3-SPEC 2.1、2.6）
+#: 按期累积的并集库的物化规则版本：进并集构建（TableBuild.engine_ver）、并集 id 和组合表哈希
 UNION_VER = "union/1"
 
 # ==========================================================================
@@ -65,7 +63,7 @@ class SheetMatch(_M):
 class HiddenPolicy(_M):
     #: 认领区域里有隐藏行时：reject_if_any 拒收（默认）；include 照常导入；exclude 跳过（这些格记作 hidden_excluded）
     rows: Literal["reject_if_any", "include", "exclude"] = "reject_if_any"
-    #: 认领区域里有隐藏列时：reject_if_any（默认）或 include。期 2 不支持排除列（要排除请用 extra_columns=ignore）
+    #: 认领区域里有隐藏列时：reject_if_any（默认）或 include。不支持排除列（要排除请用 extra_columns=ignore）
     cols: Literal["reject_if_any", "include"] = "reject_if_any"
 
 
@@ -97,7 +95,7 @@ class Axis(_M):
     #: 年份来源：上下文 id（只写月日的表头靠它补年份，自带年份的也要落在统计期内）；None = 表头格必须自带年份
     year_from: Literal["统计期"] | None = "统计期"
     #: 断言：contiguous 逐日连续；covers_context 恰好覆盖统计期（不多、不少）。不重复是固定断言。
-    #: 少了任何一项都是放宽，要进确认清单（P2-SPEC 7.5 的 checks_relaxed）
+    #: 少了任何一项都是放宽，要进确认清单（checks_relaxed）
     checks: list[Literal["contiguous", "covers_context"]] = Field(
         default_factory=lambda: ["contiguous", "covers_context"])
 
@@ -231,12 +229,12 @@ class DerivedSegment(_M):
 Segment = Annotated[Union[MeasuresSegment, DimensionSegment, DerivedSegment], Field(discriminator="role")]
 
 
-# ---- 忽略规则（期 3，修复按钮 ⑥ 和框选写入，P3-SPEC 3.2、9.2）。都按文件里的文字认，不记坐标；锚点在某一期
+# ---- 忽略规则（修复按钮和框选写入）。都按文件里的文字认，不记坐标；锚点在某一期
 # 没出现，就什么也不忽略、也不报错。锚点文字含数字时静态校验报 period_literal（origin 不是 replay 时）。
 # 注意：Recipe.model_json_schema() 会进 AI 起草的提示词（recipe_ai._schema_text），类的 docstring 是 schema 的
 # description，所以 docstring 只写给读配方的人看的语义，实现细节写在注释里。
 #
-# 执行语义（WP-1 实现）：
+# 执行语义：
 # - IgnoreRow：轴行以下的行，标签 match_key 在集合里、又没有被分段认领的，归类为 ignored：标签格和轴列格的去向是
 #   ignored，不进分段，不报 row_unclaimed；行记进 Extraction.rows_excluded（reason=ignored_rows，anchor=命中的
 #   标签原文）。同一文字同时在本块某个分段的 expect 里是静态校验的 ignore_conflict。
@@ -282,13 +280,13 @@ class CrosstabBlock(_M):
     id: str = Field(min_length=1, max_length=32)
     layout: Literal["crosstab"]
     axis: Axis = Field(default_factory=Axis)
-    #: 标签列相对第一个轴格的列偏移。期 2 只支持紧挨着（-1），字段留作以后放宽
+    #: 标签列相对第一个轴格的列偏移。只支持紧挨着（-1），字段留作以后放宽
     label_offset: int = Field(default=-1, ge=-1, le=-1)
     values: CrossValues = Field(default_factory=CrossValues)
     segments: list[Segment] = Field(min_length=1, max_length=16)
-    #: 期 3：按行标签忽略的行（IgnoreRow）。默认空 = 期 2 的行为
+    #: 按行标签忽略的行（IgnoreRow）。默认空，保持原行为
     ignore_rows: list[IgnoreRow] = Field(default_factory=list, max_length=50)
-    #: 期 3：轴行最后一个日期右侧、按表头忽略的列（IgnoreColumn）。默认空 = 期 2 的行为
+    #: 轴行最后一个日期右侧、按表头忽略的列（IgnoreColumn）。默认空，保持原行为
     ignore_columns: list[IgnoreColumn] = Field(default_factory=list, max_length=50)
 
 
@@ -331,9 +329,9 @@ class ListRows(_M):
     blank_rows: Literal["stop", "skip"] = "stop"
     #: 合计行：到合计行为止，合计行按列求和核对
     total_row: TotalRow | None = None
-    #: 期 5：穿插在明细中间的小计行（Subtotals）。默认 None = 期 4 的行为（像小计的行照常是数据或起草失败）
+    #: 穿插在明细中间的小计行（Subtotals）。默认 None，保持原行为（像小计的行照常是数据或起草失败）
     subtotals: Subtotals | None = None
-    #: 期 5：人确认过这张列表没有小计行：以合计字样开头的行就是数据（「累计充值」这类键值清单），执行器不再报
+    #: 人确认过这张列表没有小计行：以合计字样开头的行就是数据（「累计充值」这类键值清单），执行器不再报
     #: subtotal_suspect，每期也就不用再勾那一项确认。和 subtotals 二选一（静态校验 subtotals_conflict）
     no_subtotals: bool = False
 
@@ -374,9 +372,9 @@ class ListBlock(_M):
     values: ListValues = Field(default_factory=ListValues)
     #: 数据区里的合并单元格：reject（默认）；fill 在合并范围内用左上格的值填充（只对 TEXT 列）
     merged_data: Literal["reject", "fill"] = "reject"
-    #: 期 3：按表头忽略的列（IgnoreColumn），只针对这些列；其余多出的列照 extra_columns。默认空 = 期 2 的行为
+    #: 按表头忽略的列（IgnoreColumn），只针对这些列；其余多出的列照 extra_columns。默认空，保持原行为
     ignore_columns: list[IgnoreColumn] = Field(default_factory=list, max_length=50)
-    #: 期 5：按期累积时每一行属于哪一期（ListPeriod）。默认 None = 期 4 的行为（列表只能每期替换）
+    #: 按期累积时每一行属于哪一期（ListPeriod）。默认 None，保持原行为（列表只能每期替换）
     period: ListPeriod | None = None
 
 
@@ -389,7 +387,7 @@ class SheetRecipe(_M):
     hidden: HiddenPolicy = Field(default_factory=HiddenPolicy)
     context: list[ContextSpec] = Field(default_factory=list, max_length=1)
     blocks: list[Block] = Field(min_length=1, max_length=8)
-    #: 期 3：按同一行的文字忽略导入区域之外的数字格（IgnoreOutside）。默认空 = 期 2 的行为
+    #: 按同一行的文字忽略导入区域之外的数字格（IgnoreOutside）。默认空，保持原行为
     ignore_outside: list[IgnoreOutside] = Field(default_factory=list, max_length=20)
 
 
@@ -447,7 +445,7 @@ Relation = Annotated[Union[SumEq, NotComparable, Dismissed], Field(discriminator
 
 class Recipe(_M):
     recipe_format: Literal["agentlab-recipe/2"]
-    #: replace 每期替换；accumulate 按期累积（期 3 起可用：静态校验按 accumulate_blockers 判资格，P3-SPEC 2.2）
+    #: replace 每期替换；accumulate 按期累积（静态校验按 accumulate_blockers 判资格）
     mode: Literal["replace", "accumulate"] = "replace"
     #: 配方没列到的、有内容的可见工作表：confirm 记进回执且需确认（默认）；reject 拒收
     other_visible_sheets: Literal["confirm", "reject"] = "confirm"
@@ -474,19 +472,19 @@ class Problem:
     #: 坐标「工作表!A1」，最多 20 个
     cells: list[str] = field(default_factory=list)
     #: 给 AI 修订看的版本：可以有坐标和标签文字，不能有数据格的数值。执行器产出的每个 code 都必须填
-    #: （WP-2 的契约测试逐个 code 断言非空）；万一为空，回灌时只发 code 和 cells，**绝不退回 message**
+    #: （逐个 code 校验为非空）；万一为空，回灌时只发 code 和 cells，**绝不退回 message**
     model_message: str = ""
     #: 修复按钮的种类，取值见 FIX_KINDS（执行器按 recipe_engine.PROBLEM_FIX 填；edit_members 只来自静态校验，
     #: rename_sheet 另有不是问题的触发：Extraction.sheets.renamed）。没有修复按钮时 None
     fix: str | None = None
-    #: 期 3：构造修复补丁要的参数，形状按 fix 的种类见 P3-SPEC 3.2（如 label_missing 的
+    #: 构造修复补丁要的参数，字段依 fix 的种类而定（如 label_missing 的
     #: {"segment": 分段 id, "labels": [原文…]}）。由执行器填写。**只含标签、表头、分段标题、锚点的原文和坐标，
     #: 不得含数据格的数值**（declare_placeholder 的 texts 是数据格里的占位符文字，不是数值，允许）。
     #: 没有修复按钮时 None
     fix_args: dict[str, Any] | None = None
 
 
-#: 修复按钮的种类（P3-SPEC 3.2 ①–⑨；期 5 加 declare_subtotals：列表中间像小计的行改作小计核对）。Problem.fix、
+#: 修复按钮的种类（declare_subtotals：列表中间像小计的行改作小计核对）。Problem.fix、
 #: FixProposal.kind、确认项 fix:<目标键> 的 kind 都取自这里
 FIX_KINDS = ("remove_label", "add_label", "edit_members", "rename_title", "declare_total", "ignore_cells",
              "declare_placeholder", "declare_hidden", "rename_sheet", "declare_subtotals", "declare_text_measure")
@@ -508,9 +506,9 @@ CheckStatus = Literal["passed", "mismatch", "unverifiable", "info"]
 
 @dataclass
 class CheckResult:
-    #: 稳定 id：K1… 合计核对、G1… 公式引用、T1… 列表合计（期 5 起也含列表中间的小计）、R1… 关系（沿用配方里的
-    #: id）、C1 统计期、C2 文件名、N1… 行数、P1… 主键、D1… 列表的日期落在统计期内（期 5，ListPeriod.column）；
-    #: 期 3 的并集整体核对 U1 行数、U2 主键、U3 统计期（物化时跑，都是结构类，P3-SPEC 2.7）。
+    #: 稳定 id：K1… 合计核对、G1… 公式引用、T1… 列表合计（含列表中间的小计）、R1… 关系（沿用配方里的
+    #: id）、C1 统计期、C2 文件名、N1… 行数、P1… 主键、D1… 列表的日期落在统计期内（ListPeriod.column）；
+    #: 的并集整体核对 U1 行数、U2 主键、U3 统计期（物化时跑，都是结构类）。
     #: F 编号留给系统发现的事实（Fact.id），两者不混用
     id: str
     kind: Literal["derived_sum", "formula_refs", "column_sum", "relation_sum_eq", "relation_not_comparable",
@@ -546,12 +544,12 @@ class Acceptance:
 
 @dataclass
 class ConfirmItem:
-    #: 稳定 id，见 P2-SPEC 第 7.5 节、P3-SPEC 9.5 的取值表
+    #: 差异项的稳定 id
     id: str
     label: str
     detail: str = ""
     required: bool = True
-    #: 界面按它分组（P3-SPEC 9.5）。期 3 新增 edit（fix:*、select:*、redraft_adopted）和 accumulate
+    #: 界面按它分组。包含 edit（fix:*、select:*、redraft_adopted）和 accumulate
     #: （period_replace、retire、mode_switch、accumulate_restart、accumulate_unit_risk）；默认值仍是 recipe
     source: Literal["recipe", "diff", "outside", "sheet", "context", "switch", "edit", "accumulate"] = "recipe"
 
@@ -629,7 +627,7 @@ class Grid:
 # 执行结果（执行器 → 核对、说明、差异、回执）
 # ==========================================================================
 
-#: 格子账的去处（每个非空格恰好一个）。期 3 新增 ignored：按配方的 ignore_rows / ignore_outside 忽略的格
+#: 格子账的去处（每个非空格恰好一个）。包含 ignored：按配方的 ignore_rows / ignore_outside 忽略的格
 #: （按表头忽略的列沿用 ignored_column）
 Role = Literal["value", "derived_value", "derived_label", "col_header", "row_label", "section_title",
                "context", "outside_text", "ignored_column", "hidden_excluded", "total_label", "total_value",
@@ -642,12 +640,9 @@ class RegionMark:
     role: Role
     #: A1 区域（「C5:AG7」或单格）
     ref: str
-    #: 期 3：块 id（Block.id）。区域外文字、统计期这类不属于任何块的为 None。框选的重放比对按它过滤出新块的区域，
+    #: 块 id（Block.id）。区域外文字、统计期这类不属于任何块的为 None。框选的重放比对按它过滤出新块的区域，
     #: 网格按块描边。执行器按 (role, block, 列段) 合矩形，不同块的格不合进同一个矩形。
     #: JSON（asdict）里一律带 block 键，None 也带：界面和 replay_compare 按键取，不判断有没有这个键。
-    #: 已知后果：期 2 的 test_recipe_imports.py 的 test_stage_first_does_not_create_the_source_and_keeps_the_raw
-    #: 逐字比 marks（不含 block），WP-0 合并后它会失败。那个文件归 WP-5（P3-SPEC 12.0），改法是期望值补
-    #: "block": None 或只比 sheet / role / ref。不要为了让它通过去掉这个字段或改默认值
     block: str | None = None
 
 
@@ -754,10 +749,10 @@ class OutsideText:
     kind: Literal["text", "text_digits"]
     #: 这格同时是统计期来源（带附加文字的统计期格，PeriodOut.annotated）
     period_source: bool = False
-    #: 期 4（P4-SPEC 7.1，WP-0）：这格所在的行或列是否被隐藏，执行器写入（_outside_text、统计期格附带的文字两处）。
-    #: True = 在隐藏行列里；False = 可见；None = 导入时没有记录（期 4 之前的清单没有这个键，
+    #: 这格所在的行或列是否被隐藏，执行器写入（_outside_text、统计期格附带的文字两处）。
+    #: True = 在隐藏行列里；False = 可见；None = 导入时没有记录（旧清单没有这个键，
     #: recipe_imports._known 读老清单时缺键就是 None，不用改读法）。
-    #: 裁判摘录只送 hidden is False 的项（P4-SPEC 3.2）：隐藏行里的内部备注不能多一条经裁判外发的通道，
+    #: 裁判摘录只送 hidden is False 的项：隐藏行里的内部备注不能多一条经裁判外发的通道，
     #: 不知道是否隐藏的（None）同样只计条数。差异卡、确认项只按坐标、文字、kind、period_source 比较，不看它
     hidden: bool | None = None
 
@@ -802,11 +797,11 @@ class SheetsOut:
     skipped_hidden: list[dict[str, str]] = field(default_factory=list)
 
 
-#: 排除的行的原因（P3-SPEC 第 8 节遗留项 4）：
+#: 排除的行的原因：
 #: hidden_excluded = hidden.rows=exclude 排除的隐藏行；blank_skipped = 列表 blank_rows=skip 跳过的空行；
 #: ignored_rows = 交叉表 ignore_rows 忽略的行；ignored_outside = ignore_outside 忽略了区域外数字格的行；
 #: after_stop = 列表停止之后没导入的文字行；total_not_kept = 参与核对、但不另存的合计行（交叉表 keep_as 为空的
-#: derived 段、列表 total_row.keep_as 为空的合计行）；期 5：subtotal = 列表中间的小计行（参与核对、不进数据，
+#: derived 段、列表 total_row.keep_as 为空的合计行）；subtotal = 列表中间的小计行（参与核对、不进数据，
 #: 另存与否都记在这里：它们都不在本表里）
 ExcludedReason = Literal["hidden_excluded", "blank_skipped", "ignored_rows", "ignored_outside", "after_stop",
                          "total_not_kept", "subtotal"]
@@ -825,7 +820,7 @@ class ExcludedRows:
     #: 这些行里被排除的非空格个数（与格子账同一口径）
     cells: int
     #: ignored_rows / ignored_outside：命中的锚点原文（标签或区域外文字）；after_stop 且是跳过空行的列表按「表下说明」
-    #: 收尾时（WP-8）：说明那一格的文字（去首尾空白），列表停在哪一行、因为什么由它看出；其余 None
+    #: 收尾时：说明那一格的文字（去首尾空白），列表停在哪一行、因为什么由它看出；其余 None
     anchor: str | None = None
     #: 所在块的 id；ignored_outside、hidden_excluded 这类按工作表算的为 None
     block: str | None = None
@@ -876,13 +871,11 @@ class Extraction:
     table_hashes: dict[str, str] = field(default_factory=dict)
     #: 各阶段耗时（秒）
     timings: dict[str, float] = field(default_factory=dict)
-    #: 期 3：排除的行（ExcludedRows）。只取本次试运行的 Extraction 写进导入清单的 receipt；复用的期 2 构建回执
+    #: 排除的行（ExcludedRows）。只取本次试运行的 Extraction 写进导入清单的 receipt；复用的旧版构建回执
     #: （TableBuild.report）里没有这个字段，读的一方按空列表处理。差异卡不把它加进 RECEIPT_KEYS：上一期没有这个
-    #: 字段时出 info「上一期未记录」，不当作空列表比较（P3-SPEC 第 8 节遗留项 4）。
-    #: 要显示它的地方有两处，WP-5 两处都要接上：①试运行回执 TrialOut.receipt——recipe_imports._RECEIPT_VIEW
-    #: 只抄白名单里的键，要把 "rows_excluded" 加进去，否则向导回执一律显示「这次导入未记录排除的行」（界面把缺这个
-    #: 键当作期 3 之前的回执）；②导入清单的 receipt。extraction_from_dict 读回时还要在 _EXTRACTION_PARTS 里把
-    #: 每项转回 ExcludedRows
+    #: 字段时出 info「上一期未记录」，不当作空列表比较。
+    #: TrialOut.receipt 的 _RECEIPT_VIEW 白名单与导入清单的 receipt 都要包含 rows_excluded。
+    #: extraction_from_dict 通过 _EXTRACTION_PARTS 将各项还原为 ExcludedRows。
     rows_excluded: list[ExcludedRows] = field(default_factory=list)
 
 
@@ -1006,8 +999,8 @@ class TableNote:
 
 @dataclass
 class NoteFragment:
-    """表说明里的一个片段（期 3）：build_notes 按片段族拼说明时顺带记下，build_union_notes 按 (key, subject)
-    逐期合并、取最弱（P3-SPEC 2.8）。只是多返回结构，渲染结果不变。"""
+    """表说明里的一个片段：build_notes 按片段族拼说明时顺带记下，build_union_notes 按 (key, subject)
+    逐期合并、取最弱。只是多返回结构，渲染结果不变。"""
 
     #: NOTE_TEXT 的键（片段族，如 sum_eq_passed、total_k_passed）
     key: str
@@ -1027,7 +1020,7 @@ class SchemaNotes:
     #: 表名 → 表的种类，只记 reported_total（原表写明的合计）。apply_notes 记进表结构，工具描述、db_schema 的
     #: 表清单、写作目录据此标出「不要彼此相加、不要与明细相加」（AU-5）
     kinds: dict[str, str] = field(default_factory=dict)
-    #: 期 3：表名 → 这张表说明的片段（NoteFragment），按拼接顺序。旧清单里没有，按空处理
+    #: 表名 → 这张表说明的片段（NoteFragment），按拼接顺序。旧清单里没有，按空处理
     fragments: dict[str, list[NoteFragment]] = field(default_factory=dict)
 
 
@@ -1079,13 +1072,13 @@ def prose_problems(template: str, *, known: dict[str, set[str]] | None = None) -
 
 #: 列表合计行另存成表时，合计项列的固定列名
 LIST_TOTAL_DIM = "合计项"
-#: 期 5：列表的小计行另存成表时，小计项列的固定列名
+#: 列表的小计行另存成表时，小计项列的固定列名
 LIST_SUBTOTAL_DIM = "小计项"
-#: 期 5：列表按期累积、由系统给每行加统计期时（ListPeriod.synthesize）的两列：本期统计期的第一天、最后一天，
+#: 列表按期累积、由系统给每行加统计期时（ListPeriod.synthesize）的两列：本期统计期的第一天、最后一天，
 #: 写法 YYYY-MM-DD（同 DATE 列，存 TEXT）
 LIST_PERIOD_START = "统计期起"
 LIST_PERIOD_END = "统计期止"
-#: 期 5：小计核对的键（核对编号 T、合计格 DerivedItem.segment）= 块 id 加这个后缀。块 id 在整份配方内唯一，
+#: 小计核对的键（核对编号 T、合计格 DerivedItem.segment）= 块 id 加这个后缀。块 id 在整份配方内唯一，
 #: 同一块的合计行用块 id 本身，两者不相混
 SUBTOTAL_KEY = "·小计"
 _SQL_TYPE = {"INTEGER": "INTEGER", "REAL": "REAL", "TEXT": "TEXT", "DATE": "TEXT"}
@@ -1166,7 +1159,7 @@ def derive_tables(recipe: Recipe) -> tuple[dict[str, list[ColumnOut]], list[Reci
                                   role="measure" if c.type in ("INTEGER", "REAL") else "text")
                         for c in block.columns]
                 if block.period is not None and block.period.synthesize:
-                    # 期 5：每行加上本期统计期的起止（role=period：没有格子来历，取值来自统计期）
+                    # 每行加上本期统计期的起止（role=period：没有格子来历，取值来自统计期）
                     cols += [ColumnOut(LIST_PERIOD_START, "TEXT", role="period"),
                              ColumnOut(LIST_PERIOD_END, "TEXT", role="period")]
                 put(block.table, cols, base)
@@ -1178,7 +1171,7 @@ def derive_tables(recipe: Recipe) -> tuple[dict[str, list[ColumnOut]], list[Reci
                     put(total.keep_as, tcols, f"{base}/rows/total_row")
                 sub = block.rows.subtotals
                 if sub is not None and sub.keep_as:
-                    # 期 5：小计另存：小计项（标签的规范写法）、按组小计时的分组列、各数字列
+                    # 小计另存：小计项（标签的规范写法）、按组小计时的分组列、各数字列
                     scols = [ColumnOut(LIST_SUBTOTAL_DIM, "TEXT", role="dim")]
                     if sub.scope == "group_column" and sub.group_column:
                         scols.append(ColumnOut(sub.group_column, "TEXT", role="dim"))
@@ -1188,7 +1181,7 @@ def derive_tables(recipe: Recipe) -> tuple[dict[str, list[ColumnOut]], list[Reci
 
 
 def list_period_columns(recipe: Recipe) -> dict[str, tuple[str, ...]]:
-    """期 5：列表写入的表 → 它按什么分期：("column", 日期列) 或 ("synthesize", 统计期起列, 统计期止列)。只列配了
+    """列表写入的表 → 它按什么分期：("column", 日期列) 或 ("synthesize", 统计期起列, 统计期止列)。只列配了
     ListBlock.period 的列表；累积计划的 U3、单期的 D 核对、说明里「按哪一列筛选」共用这一份。"""
     out: dict[str, tuple[str, ...]] = {}
     for sheet in recipe.sheets:
@@ -1202,13 +1195,13 @@ def list_period_columns(recipe: Recipe) -> dict[str, tuple[str, ...]]:
 
 
 # ==========================================================================
-# 期 3：按期累积的资格（静态校验、起草器、累积计划共用同一份，P3-SPEC 2.2）
+# 按期累积的资格（静态校验、起草器、累积计划共用同一份）
 # ==========================================================================
 
 
 def accumulate_blockers(recipe: Recipe) -> list[RecipeProblem]:
     """这份配方为什么不能按期累积；空列表 = 符合资格。不看 recipe.mode：静态校验只在 mode=accumulate 时报它们，
-    起草器在为空时才写 mode=accumulate，累积计划对每一期的配方都跑一遍（P3-SPEC 2.2、2.4）。
+    起草器在为空时才写 mode=accumulate，累积计划对每一期的配方都跑一遍。
 
     按期累积要求同时满足：
     1. 至少一个工作表配置了统计期上下文（SheetRecipe.context 非空），否则报 accumulate_needs_period（path=/mode）；
@@ -1216,7 +1209,7 @@ def accumulate_blockers(recipe: Recipe) -> list[RecipeProblem]:
        tables 里声明时指向第一个写入它的块），消息写明哪一条不满足：
        - 交叉表写入的（measures、dimension 段，或者 derived 段的 keep_as）：写入它的每个交叉表块，axis.checks 都含
          covers_context（日期恰好落在统计期内），并且这张表的 grain 含那个块的 axis.name；
-       - 期 5：列表写入的明细表：写入它的每个列表块都配了 period（按日期列核对，或加统计期起止两列），并且所在的
+       - 列表写入的明细表：写入它的每个列表块都配了 period（按日期列核对，或加统计期起止两列），并且所在的
          工作表配了统计期。列表的合计行、小计行另存的表不能累积：各期的合计项、小计项相同，主键分不开各期；
        - 同一张表不能既由交叉表又由列表写入。
     都成立时，各期的行按统计期分得开（统计期不重叠由累积计划保证；列表明细跨期重复的同一条记录由并集的主键核对
@@ -1296,8 +1289,7 @@ def accumulate_blockers(recipe: Recipe) -> list[RecipeProblem]:
 
 
 # ==========================================================================
-# 期 3：修复、框选、累积、并集的数据结构（P3-SPEC 9.2；JSON 形状见 9.4，dataclass 字段与 JSON 同名，
-# Selection.as_ 除外）。字段名由 test_recipe_contract.py 钉住，实现者不改名
+# 修复、框选、累积、并集的数据结构。除 Selection.as_ 外，dataclass 字段与 JSON 同名。
 # ==========================================================================
 
 
@@ -1306,7 +1298,7 @@ class FixOption:
     """修复提议的一个封闭选项。效果由服务端算：客户端只发 fix_id、value 和理由，不发补丁。"""
 
     #: 选项值（remove / add / update / dismiss / keep / check_only / ignore / no_data / not_applicable /
-    #: include / exclude / "<候选格>|keep" / "<候选格>|pick:<词>" / 新工作表名……，P3-SPEC 3.2）
+    #: include / exclude / "<候选格>|keep" / "<候选格>|pick:<词>" / 新工作表名……）
     value: str
     #: 给人看的一句话（「去掉标签「7-8」」）
     label: str
@@ -1320,7 +1312,7 @@ class FixOption:
 
 @dataclass
 class FixAnchor:
-    """提议对应哪一条问题（P3-SPEC 3.1）。staging_out 按它把 fix_ids 写到对应的问题上，界面只按 fix_ids 放按钮。"""
+    """提议对应哪一条问题。staging_out 按它把 fix_ids 写到对应的问题上，界面只按 fix_ids 放按钮。"""
 
     kind: Literal["problem", "recipe_problem", "sheet_renamed"]
     #: problem / recipe_problem：在传给 propose_fixes 的 problems / recipe_problems 列表里的下标；sheet_renamed 为 None
@@ -1340,13 +1332,13 @@ class FixProposal:
     title: str
     #: 网格上要标出的格（「工作表!A1」）
     cells: list[str]
-    #: 目标（{"segment", "labels"}、{"relation", "fact", "total", "parts"}……，P3-SPEC 3.2）
+    #: 目标（{"segment", "labels"}、{"relation", "fact", "total", "parts"}……）
     target: dict[str, Any]
     options: list[FixOption]
     anchor: FixAnchor
 
 
-#: 框选「选它是什么」的封闭取值（P3-SPEC 4.2）
+#: 框选「选它是什么」的封闭取值
 SELECTION_AS = ("list", "crosstab", "segment", "derived", "section_title", "ignore_rows", "ignore_columns",
                 "ignore_outside")
 #: 框选的 ref：不带工作表名的 A1 区域，列字母大写，行号从 1 起（界面按网格坐标生成，不会有 $ 和小写）
@@ -1372,7 +1364,7 @@ class Selection:
         """请求体里的 {"sheet", "ref", "as", "options"?} → Selection，同时把形状校验做完。
 
         **任何形状不对都只抛 ValueError**（不抛 KeyError、TypeError），消息是可以直接给人看的中文：接口层只要
-        ``except ValueError`` 就能映射成 422 edit_invalid（P3-SPEC 9.1），不会因为请求体写得怪而落到 500。
+        ``except ValueError`` 就能映射成 422 edit_invalid，不会因为请求体写得怪而落到 500。
         这里查的是「请求本身对不对」：body 是对象；sheet 是非空文字；ref 是不带工作表名的 A1 区域（大写列字母，
         「C5」或「C5:F8」）；as 是 SELECTION_AS 之一；options 缺省、为 null 或是对象。框和网格、配方的关系
         （超出网格、重叠、表头为空……）是 selection_edit 的事，报成 EditResult.problems，不在这里。"""
@@ -1425,17 +1417,15 @@ class EditResult:
     expected: dict[str, str | None] | None = None
     #: 框选：新增或替换的块 id（重放比对按它过滤 RegionMark）
     block: str | None = None
-    #: 只在服务端内部用：这次修改是否带破坏性变化（WP-2 按所选 FixOption.breaking 或换算结果填）。
-    #: **注意与 EditPreview JSON 的 breaking 不是同一个值**：预览里的 breaking 是「表名 → 人话列表」（WP-5 用
-    #: recipe_confirm.table_changes 拿修改后的配方对现行配方算，P3-SPEC 9.4），没有破坏性变化时是 {}。WP-5 组装
-    #: 预览时如果从 asdict(EditResult) 出发，必须总是用那份字典覆盖 breaking：漏了的话界面收到 false，
-    #: Object.entries(false) 是空数组，破坏性变化会不声不响地从预览里消失
+    #: 只在服务端内部用：这次修改是否带破坏性变化（按所选 FixOption.breaking 或换算结果填）。
+    #: EditPreview JSON 的 breaking 是表名到变更描述列表的映射，由 recipe_confirm.table_changes 比较新旧配方得到。
+    #: 组装预览时必须用该映射覆盖这里的布尔值，否则界面无法列出破坏性变化。没有变化时返回 {}。
     breaking: bool = False
 
 
 @dataclass
 class ReplayCompare:
-    """框选的期望区域与干跑后执行器认出的区域比对（P3-SPEC 4.5）。match=False 不阻止应用。"""
+    """框选的期望区域与干跑后执行器认出的区域比对。match=False 不阻止应用。"""
 
     expected: dict[str, str | None]
     actual: dict[str, str | None]
@@ -1446,13 +1436,13 @@ class ReplayCompare:
     window_rows: int | None = None
 
 
-#: 累积计划的 action（P3-SPEC 2.4）
+#: 累积计划的 action
 ACCUMULATE_ACTIONS = ("replace", "first", "append", "replace_period", "restart", "rejected")
 
 
 @dataclass
 class ChangeClass:
-    """classify_changes 的结果（P3-SPEC 2.5）。"""
+    """classify_changes 的结果。"""
 
     change: Literal["same", "compatible", "retire", "semantic"]
     #: [{"table", "column" | None}]
@@ -1469,7 +1459,7 @@ class ChangeClass:
 
 @dataclass
 class AccumulatePlan:
-    """累积计划（WP-4 plan_accumulate 产出，JSON 形状见 P3-SPEC 9.4，TrialOut.accumulate 原样给界面）。"""
+    """累积计划（plan_accumulate 产出，TrialOut.accumulate 原样给界面）。"""
 
     mode: str
     #: ACCUMULATE_ACTIONS 之一
@@ -1507,11 +1497,11 @@ class AccumulatePlan:
 
 @dataclass
 class PartInfo:
-    """当前快照里的一期（WP-5 组装，交给 plan_accumulate / materialize_union）。"""
+    """当前快照里的一期（组装后交给 plan_accumulate / materialize_union）。"""
 
     import_id: str
     seq: int
-    #: 统计期取自该期导入清单（内容寻址），再与 table_imports 的库列比对（P3-SPEC 2.3）
+    #: 统计期取自该期导入清单（内容寻址），再与 table_imports 的库列比对
     start: str
     end: str
     build_id: str
@@ -1545,7 +1535,7 @@ class UnionPart:
     #: 期望的库哈希：已有的期取 TableBuild，本期取试运行回执
     db_sha256: str
     manifest_db_sha256: str | None = None
-    #: 该期登记的表哈希（组合定义要用，P3-SPEC 2.6 第 6 步）
+    #: 该期登记的表哈希（组合定义要用）
     table_hashes: dict[str, str] = field(default_factory=dict)
 
 
@@ -1586,16 +1576,12 @@ class UnionNotePart:
 
 
 # ==========================================================================
-# 期 3：版本页（P3-SPEC 7.1）
+# 版本页
 # ==========================================================================
 
-#: 快照不能启用的原因（SnapshotOut.reason_code，P3-SPEC 7.1 的补充）。7.1 只给了人话 reason，而 available=false
-#: 同时覆盖「已回收」和「数据文件已丢失」，界面分不出该用哪句文案，只能去匹配服务端的原话；WP-5 和 WP-7 并行，
-#: 各写一套文字必然对不上。所以加一个机器可读的 code：
-#: - WP-5 列快照时 reason_code 取这几个值之一（能启用时为 None），reason 一律取 SNAPSHOT_NOT_ACTIVATABLE[code]，
-#:   不自己另写文字。几种同时成立时按字典顺序取第一个：已是当前版本 > 已回收 > 数据文件已丢失 > 含作废的导入；
-#: - WP-7 按 VERSIONS_TEXT.notActivatable[reason_code] 显示（键与这里相同），没有 reason_code 时退回显示 reason。
-#: 文字与附录 C 的 notActivatable 逐字相同，所以无论界面走哪条路，显示都一样。
+#: SnapshotOut.reason_code 区分「已回收」和「数据文件已丢失」等原因，避免界面按文案猜测。
+#: 能启用时为 None。几种情况同时成立时按字典顺序取第一个，reason 取 SNAPSHOT_NOT_ACTIVATABLE[code]。
+#: 界面按 VERSIONS_TEXT.notActivatable[reason_code] 显示，没有 reason_code 时退回显示 reason。
 #: 遮罩列丢失（mask_lost）不在这里：它不让快照变成不能启用，只是启用时要确认。哈希校验（snapshot_tampered）
 #: 只在启用时算，列表不算，所以也不在这里
 SnapshotReasonCode = Literal["current", "retired", "file_lost", "contains_revoked"]

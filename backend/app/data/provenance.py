@@ -1,16 +1,16 @@
-"""证据下钻（期 4「推断的来源」）的清单与格子：WP-B（P4-SPEC 2.2、2.5、2.7、3.2、7.3）。
+"""证据下钻的清单与格子。
 
 只做纯函数：输入是已经取回的查询快照、冻结的表结构快照，以及一个按内容哈希取工件的 loader（语义同
 artifact_store.load：取不到返回 None，哈希不符抛 ValueError）。不连库、不读原件、不看当前时间，所以：
-- 推断来源接口（WP-C）拿它算「这一格来自原表的哪一格」，回查数据文件、补当前状态都在接口那一侧；
-- 裁判摘录拿 judge_lines 生成来历行，同样的工件永远得到同样的字（摘录进断点指纹，P4-SPEC 0.2 补充 3）。
+- 推断来源接口拿它算「这一格来自原表的哪一格」，回查数据文件、补当前状态都在接口那一侧；
+- 裁判摘录拿 judge_lines 生成来历行，同样的工件永远得到同样的字（摘录进断点指纹）。
 
 **为什么一律沿内容哈希走**（0.2 补充 2）：查询快照 → 冻结的表结构快照（import_manifests、snapshot_manifest）→
 导入清单，每一跳都是内容寻址的工件，挂在封存范围内的表结构快照下面，改不了。数据库里的 manifest_artifact 列可以
 被改，这里一次都不读。
 
 **为什么宁可不下钻也不猜**（2.5）：面板上给出的格子是让人去原表对照的，指错了比不指更糟。所以凡是要「猜」的地方
-（锚格不在任何值区域里、同一块匹配到不止一条轴、期 2 的清单在一张工作表上有两块、常量列找不到分段标题……）一律判
+（锚格不在任何值区域里、同一块匹配到不止一条轴、旧版清单在一张工作表上有两块、常量列找不到分段标题……）一律判
 no_lineage，只给表级来历。
 
 不 import app.api、app.engine.judge、app.engine.direct_select（7.3）：SQL 判据由调用方算好传进来（tables），
@@ -66,13 +66,13 @@ __all__ = ["chain_artifacts", "resolve_chain", "version_view", "locate", "relate
 _VALUE_ROLES = frozenset({"value", "derived_value", "total_value"})
 #: 行标签一类的区域：行标签、交叉表合计行的标签（回执里是 derived_label）、列表合计行的标签
 _LABEL_ROLES = frozenset({"row_label", "derived_label", "total_label"})
-#: 区域 role → FromCell.role（P4-SPEC 2.5 第 3 步，写死）：derived_label、total_label 都是合计标签
+#: 区域 role → FromCell.role：derived_label、total_label 都是合计标签
 _FROM_LABEL = {"row_label": "row_label", "derived_label": "total_label", "total_label": "total_label"}
-#: 块内认领的去向（同 recipe_engine._BLOCK_ROLES）。期 2 的清单 regions 没有 block 键，算 S9 的区域时按它认块内区域
+#: 块内认领的去向（同 recipe_engine._BLOCK_ROLES）。旧版清单 regions 没有 block 键，算 S9 的区域时按它认块内区域
 _BLOCK_ROLES = frozenset({"value", "derived_value", "derived_label", "col_header", "row_label", "section_title",
                           "ignored_column", "hidden_excluded", "total_label", "total_value"})
 #: 交叉表的键列（本来就没有溯源段）：锚格回退到同一行第一个有溯源段的列。measure / value / text 不回退：
-#: 回退取到的是另一列的格子（P4-SPEC 2.5 第 1 步、评审甲 8）
+#: 回退取到的是另一列的格子
 _KEY_ROLES = frozenset({"axis", "dim", "derive", "const"})
 _VALUE_COLUMN_ROLES = frozenset({"measure", "value", "text"})
 #: K / G / T 的核对种类：格级状态只给它们
@@ -80,7 +80,7 @@ _TOTAL_KINDS = frozenset({"derived_sum", "formula_refs", "column_sum"})
 
 _MODE_LABEL = {"replace": "每期替换", "accumulate": "按期累积"}
 
-#: 裁判摘录的固定文字（P4-SPEC 3.2）。限定语写在小标题里，每块只写一次：JUDGE_RULES 第 1 条说「每个数都是系统
+#: 裁判摘录的固定文字。限定语写在小标题里，每块只写一次：JUDGE_RULES 第 1 条说「每个数都是系统
 #: 从证据里取出来的」，接受理由和区域外文字里的数不是，不写明的话裁判可能拿它们支持或否定结论句
 SOURCE_BROKEN = "来源：导入清单无法读取或与登记不一致，未列出来历"
 _ACCEPT_HEAD = "已接受（用户填写的理由，未经系统核对）："
@@ -121,7 +121,7 @@ def _fetch(load: Loader, aid: Any) -> tuple[dict[str, Any] | None, str | None]:
 def chain_artifacts(schema: dict[str, Any], load: Loader) -> set[str]:
     """表结构快照经哈希链列出的清单 id：import_manifests、snapshot_manifest、快照清单的 parts[].manifest_artifact。
 
-    给按需裁判的 loader 用（P4-SPEC 2.8.3）：这些 id 写在内容寻址、又在封存范围内的表结构快照里，属于封存链的延伸。
+    给按需裁判的 loader 用：这些 id 写在内容寻址、又在封存范围内的表结构快照里，属于封存链的延伸。
     **永不抛异常**：表结构快照不是对象（取回为 None）、快照清单取不回或哈希不符时，就当它列出的东西不在链上（快照
     清单本身也不算），只是少列。import_manifests 是表结构快照自己列出的，不用逐个取回就认。
     """
@@ -148,7 +148,7 @@ def chain_artifacts(schema: dict[str, Any], load: Loader) -> set[str]:
 
 
 # ==========================================================================
-# 清单链（P4-SPEC 2.2）
+# 清单链
 # ==========================================================================
 
 
@@ -180,7 +180,7 @@ def _union_rows(rows: Any) -> dict[str, list[int]] | None:
 
 
 def resolve_chain(query: dict[str, Any], schema: dict[str, Any], load: Loader) -> Chain | ChainProblem:
-    """查询快照 + 冻结的表结构快照 → 清单链（P4-SPEC 2.2）。
+    """查询快照 + 冻结的表结构快照 → 清单链。
 
     先取回表结构快照列出的全部清单（R5：任何一份取不回或哈希不符 → manifest_unreadable），再核对链是否自洽（R6：
     只看内容寻址的工件就能判的几项 → chain_mismatch）。要对照数据库、数据文件的（source_id、登记哈希，R13）由
@@ -253,7 +253,7 @@ def resolve_chain(query: dict[str, Any], schema: dict[str, Any], load: Loader) -
 
 
 # ==========================================================================
-# 数据版本（表级来历，P4-SPEC 2.8.1 的 version）
+# 数据版本（表级来历）
 # ==========================================================================
 
 
@@ -290,9 +290,9 @@ def _period(manifest: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def region_of(receipt: dict[str, Any]) -> str | None:
-    """S9（P4-SPEC 调整 9）：回执 regions 里块内各角色区域的外接矩形，按工作表，多张工作表用「、」连。
+    """S9：回执 regions 里块内各角色区域的外接矩形，按工作表，多张工作表用「、」连。
 
-    块内 = 区域带了 block（期 3 起的回执一律带 block 键，区域外文字、统计期为 None）；期 2 的回执没有 block 键，
+    块内 = 区域带了 block（带块标识的回执一律带 block 键，区域外文字、统计期为 None）；旧版回执没有 block 键，
     按块内认领的去向认。取不到为 None。
     """
     boxes: dict[str, list[int]] = {}
@@ -311,7 +311,7 @@ def region_of(receipt: dict[str, Any]) -> str | None:
 
 
 def excluded_rows_of(receipt: dict[str, Any]) -> int | None:
-    """S9：回执 rows_excluded 的行数之和；期 3 之前的回执没有这个键时为 None（「未记录」不等于 0）。"""
+    """S9：回执 rows_excluded 的行数之和；旧版回执没有这个键时为 None（「未记录」不等于 0）。"""
     if "rows_excluded" not in receipt:
         return None
     total = 0
@@ -405,13 +405,13 @@ def version_view(chain: Chain, *, tables: list[str]) -> VersionView:
 
 
 # ==========================================================================
-# 从 (表, 列, rowid) 找回格子（P4-SPEC 2.5）
+# 从 (表, 列, rowid) 找回格子
 # ==========================================================================
 
 
 @dataclass(frozen=True)
 class _Mark:
-    """回执里的一个区域标记，坐标已解析。keyed：回执里有没有 block 键（期 2 的清单没有）。"""
+    """回执里的一个区域标记，坐标已解析。keyed：回执里有没有 block 键（旧版清单没有）。"""
 
     sheet: str
     role: str
@@ -426,7 +426,7 @@ class _Mark:
         return self.r1 <= r <= self.r2 and self.c1 <= c <= self.c2
 
     def in_block(self, block: str) -> bool:
-        # 期 2 的清单没有 block 键：能走到这里，说明这张工作表上配方只有一块（_anchor_block），按工作表认
+        # 旧版清单没有 block 键：能走到这里，说明这张工作表上配方只有一块（_anchor_block），按工作表认
         return self.block == block if self.keyed else True
 
 
@@ -459,7 +459,7 @@ def _anchor_block(marks: list[_Mark], sheet: str, r: int, c: int, recipe: Recipe
                   receipt: dict[str, Any]) -> str | None:
     """锚格所在的块：包含锚格的值区域（value / derived_value / total_value）的 block。
 
-    期 2 生成的清单 regions 没有 block 键：同一工作表上配方恰好只有一块时认它，否则不认（不猜）。找不到包含锚格的
+    旧格式清单 regions 没有 block 键：同一工作表上配方恰好只有一块时认它，否则不认（不猜）。找不到包含锚格的
     值区域、或者落在两块的区域里，都返回 None。
     """
     hits = [m for m in marks if m.sheet == sheet and m.role in _VALUE_ROLES and m.has(r, c)]
@@ -542,12 +542,12 @@ def _part_of(chain: Chain, table: str, rowid: int) -> tuple[ChainPart, int] | Lo
 
 
 def locate(chain: Chain, *, table: str, column: str, rowid: int) -> Located | LocateProblem:
-    """(表, 列, 快照库的 rowid) → 原表的格子和附带的格（P4-SPEC 2.5）。
+    """(表, 列, 快照库的 rowid) → 原表的格子和附带的格。
 
     并集时 rowid 是并集 rowid，先换算成某一期的 rowid（_part_of）。之后全部用那一期导入清单的回执：溯源段给锚格，
     区域标记、轴行、标签原文、合计格给附带的格，配方（解析后的模型，规范形式会省掉缺省值）给分段标题和年份规则。
 
-    CellSource 的 pk、recheck、raw_purged 留给接口一侧（WP-C）回查后填；rowid 填调用方给的快照库 rowid（就是回查
+    CellSource 的 pk、recheck、raw_purged 留给接口一侧回查后填；rowid 填调用方给的快照库 rowid（就是回查
     得到的那一个）。
     """
     if not _is_int(rowid) or rowid < 1:
@@ -627,7 +627,7 @@ def _canonical(raw: Any, canonical: Any) -> CanonicalView | None:
 def _year(ctx: _Ctx, block: CrosstabBlock, form: Any) -> YearSource | None:
     """年份：交叉表的轴是文本日期（text / mixed）且配方 axis.year_from 有值时取自统计期，其余（日期格）为 None。
 
-    mixed：清单只记每块的 form，不记哪一格是日期格、哪一格是文本，逐格判断不了，照实标 mixed（评审甲 7③）。
+    mixed：清单只记每块的 form，不记哪一格是日期格、哪一格是文本，逐格判断不了，照实标 mixed。
     """
     if form not in ("text", "mixed") or not block.axis.year_from:
         return None
@@ -791,12 +791,12 @@ def _locate_list(ctx: _Ctx, block: ListBlock) -> Located | LocateProblem:
                               text=_str(item.get("label_raw")) if item is not None else None))
     canonical = _canonical(item.get("label_raw"), item.get("label")) if is_total and item is not None else None
     # 列表这一块按合并单元格的左上格填充时，执行器给填充格记的溯源是填充位置，不是值所在的左上格；清单里没有合并区
-    # 的信息，逐格判断不了，只能照实给出条件说明（评审甲 7②）
+    # 的信息，逐格判断不了，只能照实给出条件说明
     return _cell_source(ctx, cell, froms, year=None, canonical=canonical, merged_fill=block.merged_data == "fill")
 
 
 # ==========================================================================
-# 相关核对（P4-SPEC 2.7，静态部分）
+# 相关核对（静态检查）
 # ==========================================================================
 
 
@@ -804,7 +804,7 @@ def cell_status(check: dict[str, Any], coord: str, *, is_formula: bool, formula_
     """合计核对（K、G、T）在这一格上的结论。check 是清单里的 CheckResult（dict），coord 是「工作表!A1」。
 
     - G 只核对公式格，写死的数直接跳过（recipe_checks._check_g），而 plan_checks 只要段里有一个公式格就给整段编
-      G 号：所以这一格不是公式时为 not_formula，不能因为整段 G 通过就说「这一格一致」（评审甲 6）；
+      G 号：所以这一格不是公式时为 not_formula，不能因为整段 G 通过就说「这一格一致」；
     - passed：ok；
     - 无法核对（或不一致）：格在 cells 里 → unverifiable（不一致的那几格为 None：CellStatus 没有这个取值，已提交的
       导入里也不会出现，界面看本期结论）；不在里面、而 failed + unverifiable 没超过 cells 的条数（清单列全了）→ ok；
@@ -837,7 +837,7 @@ def _plan(cid: str, check: dict[str, Any], acceptances: dict[str, AcceptanceView
 
 
 def related_checks(chain: Chain, located: Located, *, table: str, column: str) -> list[RelatedCheckPlan]:
-    """这一格的相关核对（P4-SPEC 2.7）：只取格子所在那一期的导入清单的 checks。
+    """这一格的相关核对：只取格子所在那一期的导入清单的 checks。
 
     顺序：关系核对（清单里的顺序：sum_eq 是 table 等于这张表、被引用的列是 total 或 parts 之一的；not_comparable
     是 a 或 b 为这张表的，只作口径说明），再 K、G、T（被引用的格就是某个合计格时，列出那一段的），最后统计期 C1、C2
@@ -907,7 +907,7 @@ def _total_checks(recipe: Recipe, receipt: dict[str, Any], located: Located, by_
 
 
 # ==========================================================================
-# 裁判摘录的来历行（P4-SPEC 3.2）
+# 裁判摘录的来历行
 # ==========================================================================
 
 
@@ -1004,7 +1004,7 @@ class _Lines:
 
 
 def _fit(block: _Lines, limit: int) -> None:
-    """整块超过 limit 字时按固定顺序删（P4-SPEC 3.2），保证确定：
+    """整块超过 limit 字时按固定顺序删，保证确定：
     1. 来源的分期行，从最旧的期起（总述行保留）；2. 列的说明，从最后一列起；3. 已接受，从最旧的期起；
     4. 区域外文字，从最旧的期起；5. 表的说明截到剩余字数，末尾加「…」。删过任何一项，末尾加一行说明。"""
     while block.size() > limit:
@@ -1039,7 +1039,7 @@ def _fit(block: _Lines, limit: int) -> None:
 
 def judge_lines(query: dict[str, Any], schema: dict[str, Any] | None, load: Loader, *,
                 tables: list[str], hidden: set[str]) -> list[str]:
-    """裁判摘录里查询快照 SQL 之后、「列：」之前的来历行（P4-SPEC 3.2）。纯函数，loader 注入，同样的工件永远得到
+    """裁判摘录里查询快照 SQL 之后、「列：」之前的来历行。纯函数，loader 注入，同样的工件永远得到
     同样的行；不取数据库列、不取当前时间。
 
     - tables：调用方用 direct_select.tables_in 算好的 SQL 用到的表（这里与冻结表结构按 name_key 求交集）；

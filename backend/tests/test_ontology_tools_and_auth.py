@@ -1,4 +1,4 @@
-"""Wave 2-a 单元测试：ontology_neighbors、source_health 工具、跨源实体键值对齐 align_caliber_inputs 与受限用户授权/脱敏边界。"""
+"""ontology_neighbors、source_health 工具、跨源实体键值对齐 align_caliber_inputs 与受限用户授权/脱敏边界。"""
 from __future__ import annotations
 
 import uuid

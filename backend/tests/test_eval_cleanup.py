@@ -1,4 +1,4 @@
-"""评测的清理与工件回收（app/eval/cleanup.py、core/artifact_store.forget；细案 01 做法 16）。
+"""评测的清理与工件回收（app/eval/cleanup.py、core/artifact_store.forget）。
 
 - 保留规则：最近 N 次、钉住的基线、A/B 的另几臂，还没结束的不动；
 - 清掉的：逐题结果、明细工件、底下的运行（作答、算期望的）和它们的工件引用行；总表永久保留，cleaned_at 写明已清理；

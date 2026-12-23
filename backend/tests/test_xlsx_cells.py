@@ -92,7 +92,7 @@ def test_tabular_public_names_keep_old_aliases():
 
 
 @pytest.mark.parametrize("value,text", [
-    (dt.datetime(2026, 8, 1), "2026-08-01"),                 # 期 1 的 #23：零点日期不能写成「… 00:00:00」
+    (dt.datetime(2026, 8, 1), "2026-08-01"),                 # 旧版#23：零点日期不能写成「… 00:00:00」
     (dt.datetime(2026, 8, 1, 9, 30), "2026-08-01 09:30:00"),
     (dt.date(2026, 8, 1), "2026-08-01"),
     (dt.time(7, 5), "07:05:00"),

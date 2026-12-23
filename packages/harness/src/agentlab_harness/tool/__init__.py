@@ -400,7 +400,7 @@ async def execute_and_record_query(
         interactive_wait=ctx.interactive_permissions,
     )
 
-    # 阶段 1：短事务读取数据源元数据与目录版本号标量，立即归还应用库连接（严禁跨外部大库查询或跨 put_json 嵌套占池）
+    # 短事务读取数据源元数据与目录版本号标量，立即归还应用库连接（严禁跨外部大库查询或跨 put_json 嵌套占池）
     _, is_restr, _ = _tool_access()
     async with SessionLocal() as db:
         allowed_sids = await _allowed_tool_source_ids(db)
@@ -423,7 +423,7 @@ async def execute_and_record_query(
                 await db.commit()
         db.expunge(ds)
 
-    # 阶段 2：无应用库连接占用下执行外部数仓查询、血缘脱敏与 SHA-256 快照落盘
+    # 无应用库连接占用下执行外部数仓查询、血缘脱敏与 SHA-256 快照落盘
     qres = await run_query(ds, sql)
     mask_cols = get_masked_columns(ds.options)
     if mask_cols:
@@ -523,7 +523,7 @@ async def execute_and_record_query(
         meta={"alias": alias, "source": ds.name},
     )
 
-    # 阶段 3：短事务执行数据目录 7 类检查、假 0 覆盖探测与受管口径 AST 等价证明
+    # 短事务执行数据目录 7 类检查、假 0 覆盖探测与受管口径 AST 等价证明
     async with SessionLocal() as db:
         diag_report = await diagnose_sql(
             db,

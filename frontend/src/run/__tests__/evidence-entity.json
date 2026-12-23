@@ -1,5 +1,5 @@
 {
- "_comment": "可点击证据第三期（表名字段名、可疑实体、逐字引文、旧运行的猜测来源）的前端夹具。报告文档由后端 evidence.py 的 compose_doc 真跑生成（表结构快照被截断、检索快照走 loader），猜测由 guess_sources 真跑；片段接口的实体、引文步骤照 E3-node 任务包的形状拼。只用通用示例名。",
+ "_comment": "可点击证据（表名字段名、可疑实体、逐字引文、旧运行的猜测来源）的前端夹具。报告文档由后端 evidence.py 的 compose_doc 真跑生成（表结构快照被截断、检索快照走 loader），猜测由 guess_sources 真跑；片段接口的实体、引文步骤照 E3-node 任务包的形状拼。只用通用示例名。",
  "run_id": "run-evidence-entity",
  "doc_artifact": "d0ffbc76d1768785e338e14c845e98673dca4343c8d352ea138c87940b42dab0",
  "doc": {

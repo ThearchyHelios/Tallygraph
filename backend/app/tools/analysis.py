@@ -1,4 +1,4 @@
-"""分析的入口共用的运行期部分（docs/design/analysis-round/00-总方案.md §3.2、§3.4、§3.10）。
+"""分析的入口共用的运行期部分。
 
 两个入口——agent 分析工具（tools/builtin/analysis.py）、分析卡（engine/nodes/analysis.py）——和口径卡的可比性检查
 （engine/nodes/metrics.py）都经这里取阈值、拼算子要的运行期依赖、认遮罩列、把结论落成工件，算子只经 app.analysis.run
@@ -46,7 +46,7 @@ CALL_ERROR_HEAD = "分析调用有误，没有记成结论："
 #: agent 写的「这次在验证什么」最多留多少字（只在证据面板显示，不进正文）
 HYPOTHESIS_MAX = 300
 #: 一份分析算不了（status refused）时那条提醒的 code（运行日志）：两个入口同一个。复核信号按它认（engine/review.py 的
-#: WARN_CODES，第 2 波登记）
+#: WARN_CODES）
 REFUSED_CODE = "analysis_refused"
 
 

@@ -487,7 +487,7 @@ async def test_continuous_three_mode_seal_first_score_after_benchmark_dual_indus
             ),
         ]
 
-        # 3. PHASE A: SEAL FIRST (execute all 10 runs without touching _HIDDEN_EVAL_LABELS!)
+        # 3. Seal runs (execute all 10 runs without touching _HIDDEN_EVAL_LABELS!)
         sealed_index: list[tuple[str, str, str, dict[str, Any]]] = []
         async with SessionLocal() as s:
             for scen_key, inp in scenario_inputs.items():
@@ -510,7 +510,7 @@ async def test_continuous_three_mode_seal_first_score_after_benchmark_dual_indus
                     res = await execute_metric_diagnosis(s, req)
                     sealed_index.append((scen_key, prof_name, str(res["diagnosis_run_id"]), dict(bud_cfg)))
 
-        # 4. PHASE B: SCORE AFTER (read sealed artifacts from a FRESH DB session and evaluate against hidden labels!)
+        # 4. Score results (read sealed artifacts from a FRESH DB session and evaluate against hidden labels!)
         scorecard: dict[str, list[dict[str, Any]]] = {}
         from httpx import ASGITransport, AsyncClient
         from app.main import app

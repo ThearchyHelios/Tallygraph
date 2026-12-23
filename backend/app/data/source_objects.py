@@ -1,4 +1,4 @@
-"""数据源的对象索引、探查范围、表结构的物化与按需加入（docs/design/next-round/03-数据接入与目录维护.md A1、A2）。
+"""数据源的对象索引、探查范围、表结构的物化与按需加入。
 
 几千张表的库以前用不了：探查结构每个源最多取 200 个对象，按数据库列出的顺序截断，多出来的表目录、look、剖析、SQL 检查都
 看不到，还会被说成「表已不在」。现在分三层：
@@ -440,7 +440,7 @@ class RefreshStats:
     note: str | None = None
     #: 第一次建对象索引时从升级前的老缓存接进来几张（legacy_seed）
     adopted: int = 0
-    #: 这次新出现的、不在了（真删除）的对象名（结构变化按它记 table_added / table_removed，next-round 03 B1）；
+    #: 这次新出现的、不在了（真删除）的对象名（结构变化按它记 table_added / table_removed）；
     #: first_build：这个 schema 的对象索引是这一次才建起来的——全是新的，只建基线、不记「新出现的表」
     added_names: list[str] = field(default_factory=list)
     removed_names: list[str] = field(default_factory=list)

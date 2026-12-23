@@ -1,6 +1,6 @@
-"""配方执行器：列表（P2-SPEC 4.4、4.5、4.6 的列表部分、4.9 的流式路径）。
+"""配方执行器：列表。
 
-夹具是测试里现造的销售明细（地区甲/乙/丙、产品甲…，数字手写的假数），不依赖 WP-1 的夹具。
+夹具是测试里现造的销售明细（地区甲/乙/丙、产品甲…，数字手写的假数），不依赖公共交叉表夹具。
 """
 from __future__ import annotations
 
@@ -136,7 +136,7 @@ def test_text_column_dates_use_simple_import_writing(tmp_path):
     ex = run(sales_book(edit=stamp), data, db=db)
     assert ex.ok
     assert [d for (d,) in rows_of(db, "SELECT 日期 FROM 销售 ORDER BY rowid LIMIT 2")] == [
-        "2026-08-01", "2026-08-02 09:30:00"]          # 期 1 的 #23：零点日期不写成「… 00:00:00」
+        "2026-08-01", "2026-08-02 09:30:00"]          # 旧版#23：零点日期不写成「… 00:00:00」
 
 
 def test_single_integer_primary_key_is_not_a_rowid_alias(tmp_path):
@@ -306,7 +306,7 @@ def _two_tables(*, upper_title: bool, same_header: bool) -> tuple[tuple[bytes, s
 
 
 def test_block_without_title_below_a_titled_block_is_found():
-    # 下表没写 after_title：窗口从第 1 行起，第 1 行正是上表的标题。窗口里还没有候选表头时不截断（评审：曾报
+    # 下表没写 after_title：窗口从第 1 行起，第 1 行正是上表的标题。窗口里还没有候选表头时不截断（曾报
     # 「在第 1–0 行中没有找到表头」，这份合法的配方永远过不了）
     book, data = _two_tables(upper_title=True, same_header=False)
     ex = run(book, data)
@@ -376,7 +376,7 @@ def test_side_by_side_tables_split_by_blank_column():
     one["sheets"][0]["blocks"].pop()
     one["tables"].pop()
     p = problem(run(build(), one), "cell_unclaimed")       # 右边那张表的格在左表的数据行上，没有去处
-    # 期 3 起单格没有修复按钮（P3-SPEC 3.1：单格没有能泛化的锚点，只能改文件或框选）
+    # 单格没有修复按钮
     assert p.fix is None and p.fix_args is None
 
 
@@ -398,7 +398,7 @@ def test_rows_after_stop_need_confirmation():
 
 
 def test_header_without_data_rows_needs_confirmation():
-    """AU-1：只有表头、没有数据行：不拒收（本月可能确实没有记录），但出 confirm 类问题，表里 0 行。"""
+    """只有表头、没有数据行：不拒收（本月可能确实没有记录），但出 confirm 类问题，表里 0 行。"""
     def wipe(ws):
         for row in ws.iter_rows(min_row=4):
             for cell in row:
@@ -465,7 +465,7 @@ def test_blank_row_stop_and_skip():
 @pytest.mark.parametrize("stream", [False, True])
 def test_note_below_a_skipped_blank_row_is_outside_text_not_a_record(tmp_path, monkeypatch, stream):
     """跳过空行（blank_rows=skip）时，表下隔一个空行、只有首列一格文字的说明行（「注：……」）是表的下边界，不是数据行
-    （WP-8 修补）：照起草器 _compatible 的认法交给区域外，文字进回执；那个空行不算「数据中间的空行」，从计数和排除的
+    ：照起草器 _compatible 的认法交给区域外，文字进回执；那个空行不算「数据中间的空行」，从计数和排除的
     行里撤回。曾静默写进一条首列是「注：……」、其余全为空值的记录，回执里只多一行。"""
     def gap_and_note(ws):
         ws.insert_rows(6)                      # 数据中间一行空白（第 6 行）：明细到第 9 行
@@ -482,7 +482,7 @@ def test_note_below_a_skipped_blank_row_is_outside_text_not_a_record(tmp_path, m
     assert rows_of(db, "SELECT COUNT(*) FROM 销售 WHERE 产品 IS NULL") == [(0,)]
     assert [(o.cell, o.kind) for o in ex.outside_text if o.cell.endswith(("11", "12"))] == [
         (f"{SHEET}!A11", "text"), (f"{SHEET}!A12", "text")]
-    # 判成表的下边界也看得出来（WP-8 评审意见 4）：说明那一行和其下交给区域外的行（第 12 行的落款）记进排除的行
+    # 判成表的下边界也看得出来：说明那一行和其下交给区域外的行（第 12 行的落款）记进排除的行
     # after_stop，锚点是说明那格的文字、格数是本块列范围内的非空格；像说明的不出问题
     assert [(x.reason, x.rows, x.cells, x.anchor, x.block) for x in ex.rows_excluded] == [
         ("blank_skipped", [[6, 6]], 0, None, "列表1"),
@@ -518,7 +518,7 @@ def _seen(ex: Extraction) -> tuple[Any, ...]:
 def test_a_lone_first_column_row_that_does_not_read_like_a_note_must_be_confirmed(tmp_path, monkeypatch):
     """空行之后只有首列一格文字的行照旧当表的下边界（与起草器一致），但文字不像说明（不以「注」「说明」「备注」……开头）
     时，它也可能是表尾一条只填了首列的数据行：出 confirm 类的 rows_after_stop（消息写明第几行只有首列文字、已当作表下
-    说明、没有导入），并记进排除的行（WP-8 评审意见 4）。曾只出现在区域外文字里，确认项、排除的行都没有它。网格路径和
+    说明、没有导入），并记进排除的行。曾只出现在区域外文字里，确认项、排除的行都没有它。网格路径和
     流式路径结果逐项相同；下面再接一行只有首列的「地区戊」，一并记进排除的行。"""
     data = list_recipe(rows={"blank_rows": "skip"})
     book = sales_book(edit=_gap_and_lone(("A", "地区丁"), ("A", "地区戊")), total=False)

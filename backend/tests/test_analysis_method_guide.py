@@ -1,4 +1,4 @@
-"""平台内置的分析方法（tools/builtin/analysis.py 的 ANALYSIS_METHOD_PROMPT，第 2 波定稿，guide id analysis.method@2）。
+"""平台内置的分析方法（tools/builtin/analysis.py 的 ANALYSIS_METHOD_PROMPT，定稿，guide id analysis.method@2）。
 
 方法随代码升版、绑了任一个分析工具就注入 Agent 的 system（注入本身见 tests/test_analysis_tools.py）。这里守方法里该写清的几件事
 都在：按问题选基期、周序列的期次怎么写、先现象后拆解再下钻的顺序、写明在验证什么、拆了不集中也是结论、不作因果断言、阈值
