@@ -31,6 +31,7 @@ router = APIRouter(tags=["chat"])
 
 class TurnStartIn(BaseModel):
     conversation_id: str = Field(min_length=1)
+    choice_turn: str | None = Field(default=None, min_length=1, max_length=64)
     question: str = ""
     #: 这一问只查这几个数据源（id 或名字）。不给：新问不限，重试沿用这一轮的；空数组：不限
     datasource_ids: list[str] | None = None
@@ -114,6 +115,15 @@ async def read_definitions(payload: DefinitionReadIn, session: AsyncSession = De
     return {"items": await read(session, payload.datasource_ids, payload.refs)}
 
 
+@router.get("/api/chat/turns/{turn_id}/definitions")
+async def compare_choices(turn_id: str, session: AsyncSession = Depends(get_session),
+                          x_actor: str | None = Header(default=None)) -> JSONResponse:
+    from app.chat.definitions import pending
+
+    items = await pending(session, turn_id, actor_of(x_actor))
+    return JSONResponse({"items": items}, headers={"Cache-Control": "no-store"})
+
+
 @router.post("/api/chat/turns", status_code=202)
 async def start_turn(payload: TurnStartIn, session: AsyncSession = Depends(get_session),
                      x_actor: str | None = Header(default=None)) -> dict[str, Any]:
@@ -122,6 +132,8 @@ async def start_turn(payload: TurnStartIn, session: AsyncSession = Depends(get_s
 
     retry_of = None
     if payload.retry_of:
+        if payload.choice_turn:
+            raise HTTPException(422, "重试时不能更换口径。")
         conversation, retry_of = await turn_access(session, payload.retry_of)
         if conversation.id != payload.conversation_id:
             raise HTTPException(404, "该轮对话不属于这段对话")
@@ -139,6 +151,7 @@ async def start_turn(payload: TurnStartIn, session: AsyncSession = Depends(get_s
             max_steps=payload.max_steps,
             depth=payload.depth,
             auto_route=payload.auto_route,
+            choice_turn=payload.choice_turn,
         )
     except chat_job.TurnRefused as e:
         raise _refused(e) from e

@@ -103,3 +103,32 @@ async def read(session: AsyncSession, source_ids: Sequence[str], refs: Sequence[
     if len(set(refs)) != len(refs) or any(ref not in chosen for ref in refs):
         raise HTTPException(409, UNAVAILABLE)
     return [await chosen[ref].detail(session) for ref in refs]
+
+
+async def pending(session: AsyncSession, turn_id: str, actor: str | None) -> list[dict[str, Any]]:
+    """A user-editable transcript is not a source of binding information."""
+    from sqlalchemy import select
+
+    from app.api.conversations import turn_access
+    from app.chat.clarification import Subject
+    from app.db.models import ConversationTurn
+    from app.db.models_chat import ChatTurnJob
+
+    conversation, turn = await turn_access(session, turn_id)
+    job = await session.get(ChatTurnJob, turn.id)
+    latest = await session.scalar(select(ConversationTurn.id).filter_by(conversation_id=conversation.id)
+                                  .order_by(ConversationTurn.seq.desc()).limit(1))
+    if (conversation.kind != "chat" or conversation.archived or latest != turn.id or not job
+            or job.status != "succeeded" or job.actor != actor or not job.request.get("business")):
+        raise HTTPException(409, UNAVAILABLE)
+    subject = Subject.load(job.request["business"])
+    if (subject.selected or not 2 <= len(subject.candidates) <= 8
+            or len(subject.candidates) != len(subject.options)
+            or (subject.period.reason and not subject.published_choice)):
+        raise HTTPException(409, UNAVAILABLE)
+    scope = [s["id"] for s in job.request.get("scope") or []]
+    entries = {e.revision: e for e in await directory(session, scope)}
+    if any(rev not in entries for rev in subject.candidates):
+        raise HTTPException(409, UNAVAILABLE)
+    return [{**await entries[rev].detail(session), "option": label}
+            for rev, label in zip(subject.candidates, subject.options, strict=True)]

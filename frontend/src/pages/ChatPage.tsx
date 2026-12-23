@@ -14,7 +14,7 @@ import { createRunDecoder, decodeCopilot, exitLabels, type ExitLabelOf, type Run
 import { catalogPatchesOf } from '../run/catalogPatch'
 import { ChatTurnAttributionBar } from '../run/AttributionFunnelCard'
 import { LedgerTurn } from '../run/LedgerTurn'
-import { DefinitionGuide } from './ledger/DefinitionGuide'
+import { DefinitionChoices, DefinitionGuide } from './ledger/DefinitionGuide'
 import { sourceHandles } from '../canvas/nodeDefs'
 import { isComposing, PageHeader, Skeleton, Spinner, StatusBadge, TechDetails, toast } from '../components/ui'
 import { humanizeError } from '../lib/errors'
@@ -202,7 +202,7 @@ export function ChatPage() {
     : backend === 'down' ? '无法连接服务，暂时不能发送'
     : null
 
-  const send = async (text?: string) => {
+  const send = async (text?: string, choiceTurn?: string) => {
     const q = (text ?? draft).trim()
     if (!q || busy || blocked) return
     // 没有会话就先开一个。第一次进来的人不该先被要求"新建对话"
@@ -222,7 +222,7 @@ export function ChatPage() {
     }
     // 地址要跟上，否则内容已经在新对话里、地址栏还停在 /chat
     if (id !== currentId) navigate(`/chat/${id}`, { replace: true })
-    if (!ask(id, q, { scope })) return
+    if (!ask(id, q, { scope, choiceTurn })) return
     prefilledQueryRef.current = null
     setDraft('')
     setTip(null)
@@ -355,6 +355,13 @@ export function ChatPage() {
             ? asked.options.filter((x) => typeof x === 'string' && x.trim()) : []
           if (turn.asked && t.id === lastId && !trashed && options.length) {
             const changed = (turn.scope ?? []).map((x) => x.id).sort().join() !== scope.map((x) => x.id).sort().join()
+            if (!changed && asked && asked !== true && asked.compareDefinitions && turn.serverId) {
+              return (
+                <DefinitionChoices key={JSON.stringify([turn.serverId, options])} turnId={turn.serverId}
+                  options={options} disabled={!!busy || !!blocked || !!draft.trim()}
+                  choose={label => void send(label, turn.serverId ?? undefined)} />
+              )
+            }
             return (
               <div role="group" aria-label="确认统计条件" className="mt-2 flex flex-wrap items-center gap-2 text-xs">
                 {changed ? <span className="text-dim">数据范围已改变，请在新范围内重新提问。</span> : (

@@ -182,7 +182,7 @@ export interface TurnMeta {
   /** 这一问限定了只查哪些数据源 */
   scope?: ScopeSource[]
   /** 这一轮以助手反问收尾（answer 列里是助手问的那句话，不是答案）：刷新之后照样标「助手反问」，不当成没查库的回答 */
-  asked?: true | { question?: string; options?: string[] }
+  asked?: true | { question?: string; options?: string[]; compareDefinitions?: boolean }
   questionScope?: {
     start: string
     end: string
@@ -238,6 +238,8 @@ export interface ChatTurn {
   id: string
   /** 后端 conversation_turns 里的 id（也是服务端这一轮的任务 id）。发起请求还在路上时为 null */
   serverId: string | null
+  // A failed first POST has no server job to retry. Preserve the exact choice on resubmission.
+  selection?: Pick<ChatTurnStart, 'choice_turn'>
   question: string
   phase: Phase
   /** 一句话进度，给人看"现在到哪了" */
@@ -356,7 +358,7 @@ interface ChatState {
    * 发出去了返回 true。会话还在加载或加载失败、或者正忙时不发。
    * scope 不给就用这个会话眼下的范围
    */
-  ask: (conversationId: string, question: string, opts?: { scope?: ScopeSource[]; depth?: ChatDepth }) => boolean
+  ask: (conversationId: string, question: string, opts?: { scope?: ScopeSource[]; depth?: ChatDepth; choiceTurn?: string }) => boolean
   /** 只停这个会话自己正在跑的那一轮（服务端那一轮连同它的运行一起停） */
   stop: (conversationId: string) => void
   /** 审批完成后重新接上运行的实时流 */
@@ -963,6 +965,7 @@ export const useChat = create<ChatState>((set, get) => ({
 
     const id = newId()
     const scope = opts?.scope ?? get().scopes[conversationId] ?? []
+    const selection = opts?.choiceTurn ? { choice_turn: opts.choiceTurn } : undefined
     const depth = opts?.depth ?? get().depth
     set((s) => ({
       byConversation: {
@@ -970,7 +973,7 @@ export const useChat = create<ChatState>((set, get) => ({
         [conversationId]: [
           ...(s.byConversation[conversationId] ?? []),
           {
-            id, serverId: null, question, phase: 'planning',
+            id, serverId: null, question, selection, phase: 'planning',
             status: depth === 'fast' ? GROUNDING_TEXT : PHASE_TEXT.planning,
             thinking: '', ops: [], events: [], graph: null, explanation: '',
             run: null, output: null, error: '', startedAt: Date.now(),
@@ -985,6 +988,7 @@ export const useChat = create<ChatState>((set, get) => ({
     useConversations.getState().touch(conversationId, question)
     void launchTurn(flowOf(conversationId, id), {
       conversation_id: conversationId, question, depth,
+      ...selection,
       auto_route: depth === 'fast',
       ...(scope.length ? { datasource_ids: scope.map((d) => d.id) } : {}),
     })
@@ -1071,6 +1075,7 @@ export const useChat = create<ChatState>((set, get) => ({
       // 发起那一下就没到服务端（这一轮在库里不存在）：原样再问一次
       void launchTurn(flow, {
         conversation_id: conversationId, question: turn.question,
+        ...turn.selection,
         ...(nextDepth ? { depth: nextDepth } : {}),
         ...(scope?.length ? { datasource_ids: scope.map((d) => d.id) } : {}),
       })

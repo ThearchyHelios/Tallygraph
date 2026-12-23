@@ -70,9 +70,20 @@ def mentions(question: str, rows: Sequence[SemanticMetric]) -> list[SemanticMetr
 
 
 def _labels(rows: Sequence[SemanticMetric], sources: dict[str, str]) -> tuple[str, ...]:
-    labels = [row.name for row in rows]
+    from app.ledger.business_definition import safe_text
+
+    labels = [safe_text(row.name) or "独立指标" for row in rows]
     if len(set(labels)) < len(labels):
-        labels = [f"{r.name}（{sources[r.source_id]}，{r.unit or '未标单位'}）" for r in rows]
+        for i, row in enumerate(rows):
+            details = [safe_text(sources[row.source_id]), safe_text(row.unit) or "未标单位"]
+            labels[i] += "（" + "，".join(x for x in details if x) + "）"
+    return _distinct_labels(labels)
+
+
+def _distinct_labels(labels: Sequence[str]) -> tuple[str, ...]:
+    # Source and unit can also coincide. Preserve the server's exact revision order.
+    if len({_normalize(label) for label in labels}) != len(labels):
+        return tuple(f"{i}. {label}" for i, label in enumerate(labels, 1))
     return tuple(labels)
 
 
@@ -126,7 +137,7 @@ async def choose(session: AsyncSession, question: str, source_ids: Sequence[str]
     if len(hits) == 1:
         return confirmed(hits[0])
     labels = _labels(hits, sources)
-    if len(set(labels)) != len(labels) or len(labels) > 8:
+    if len(labels) > 8:
         return Choice(question="找到多份同名口径，请先限定数据范围或请维护者补充口径名称。")
     return Choice(question="有多种可用口径，请选择要查询的一种。", options=labels,
                   candidates=tuple((r.id, r.version) for r in hits), calendar_text=_calendar_text(question, hits))
@@ -257,20 +268,25 @@ async def shared_name(session: AsyncSession, question: str, source_ids: Sequence
     """Combine already authorized alternatives without asking a model to rank definitions."""
     if not published:
         return None
+    from app.ledger.business_definition import safe_text
+
     choice = await choose(session, question, source_ids)
     if choice.metric:
         row = choice.metric
-        local = [(row.name, (row.id, row.version))]
+        local = [(safe_text(row.name) or "指标", (row.id, row.version))]
     elif choice.candidates:
         local = list(zip(choice.options, choice.candidates, strict=True))
     elif choice.question and choice.question != UNAVAILABLE:
         return choice
+    elif len(published) > 1:
+        local = []
     else:
         return None
-    entries = [(option.label, option.revision) for option in published]
+    entries = [(safe_text(option.label) or "已发布口径", option.revision) for option in published]
     entries.extend((f"{label}（独立指标）", revision) for label, revision in local)
     labels, revisions = zip(*entries)
-    if len(entries) > 8 or len(set(labels)) != len(entries):
+    if len(entries) > 8 or len(set(revisions)) != len(entries):
         return Choice(question="有多份同名定义，请限定数据范围，或请维护者补充能区分的口径名称。")
-    return Choice(question="已发布口径和独立指标都匹配这次提问，统计范围可能不同。请选择要用的定义。",
-                  options=labels, candidates=revisions)
+    question = ("已发布口径和独立指标都匹配这次提问，统计范围可能不同。请选择要用的定义。"
+                if local else "有多份已发布口径符合提问，请核对统计范围后选择。")
+    return Choice(question=question, options=_distinct_labels(labels), candidates=revisions)

@@ -14,8 +14,9 @@ export function definitionLabel(d: DefinitionSummary) {
   return (d.kind === 'published' ? '已发布口径' : '独立指标') + (d.caption ? ' · ' + d.caption : '') + ' · 版本 ' + d.edition
 }
 
-export function DefinitionComparison({ items }: { items: BusinessDefinition[] }) {
+export function DefinitionComparison({ items, compact = false }: { items: BusinessDefinition[]; compact?: boolean }) {
   const [differences, setDifferences] = useState(false)
+  const [expanded, setExpanded] = useState(!compact)
   const comparing = items.length > 1
   const rows = fields.map(([key, label]) => {
     const values = items.map(d => Array.isArray(d[key]) ? d[key].join('、') : d[key])
@@ -34,10 +35,10 @@ export function DefinitionComparison({ items }: { items: BusinessDefinition[] })
               : '已填写的说明未显示差异，不能据此认定结果相同。'}</p>
             {missing && <p className="text-dim">缺少说明的项目需向维护者核对，不能视为两边相同。</p>}
           </div>
-          <label className="flex shrink-0 cursor-pointer items-center gap-1.5 text-dim">
+          {expanded && <label className="flex shrink-0 cursor-pointer items-center gap-1.5 text-dim">
             <input type="checkbox" checked={differences} onChange={e => setDifferences(e.target.checked)} />
             只看差异和缺项
-          </label>
+          </label>}
         </div>
       )}
       <table className="w-full table-fixed border-separate border-spacing-0 break-words rounded-lg border text-left"
@@ -47,14 +48,15 @@ export function DefinitionComparison({ items }: { items: BusinessDefinition[] })
             <th scope="col" className="w-[24%] bg-soft p-2 align-top font-medium text-dim sm:w-28">核对项目</th>
             {items.map(item => (
               <th scope="col" key={item.ref} className="border-l bg-soft p-2 align-top font-semibold">
-                {item.name}
+                {compact ? items.indexOf(item) === 0 ? '甲 · ' : '乙 · ' : null}{item.name}
                 <span className="mt-1 block text-2xs font-normal text-dim">{definitionLabel(item)}</span>
               </th>
             ))}
           </tr>
         </thead>
         <tbody>
-          {rows.filter(row => !comparing || !differences || row.changed || row.incomplete).map(row => (
+          {rows.filter(row => expanded ? !comparing || !differences || row.changed || row.incomplete
+            : ['inclusion', 'calculation', 'date_basis'].includes(row.key) || row.changed).map(row => (
             <tr key={row.key} className={clsx(row.changed && !row.incomplete && 'bg-accent-soft')}>
               <th scope="row" className="border-t p-2 align-top font-medium text-dim">
                 {row.label}
@@ -69,7 +71,73 @@ export function DefinitionComparison({ items }: { items: BusinessDefinition[] })
           ))}
         </tbody>
       </table>
+      {compact && <button className="mt-1.5 text-[var(--accent)] hover:underline" type="button"
+        aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+        {expanded ? '收起完整说明' : '查看完整说明'}
+      </button>}
     </section>
+  )
+}
+
+export function DefinitionChoices({ turnId, options, disabled, choose }: {
+  turnId: string; options: string[]; disabled: boolean; choose: (label: string) => void
+}) {
+  const [items, setItems] = useState<(BusinessDefinition & { option: string })[]>()
+  const [pair, setPair] = useState([0, 1])
+  const [failed, setFailed] = useState(false)
+  const [reload, setReload] = useState(0)
+  const expected = JSON.stringify(options)
+  useEffect(() => {
+    let active = true
+    setFailed(false)
+    businessDefinitions.choices(turnId).then(({ items }) => {
+      if (!active) return
+      if (items.length < 2 || JSON.stringify(items.map(d => d.option)) !== expected) setFailed(true)
+      else setItems(items)
+    }, () => { if (active) setFailed(true) })
+    return () => { active = false }
+  }, [turnId, expected, reload])
+  if (failed) return (
+    <div role="alert" className="my-2 flex flex-wrap items-center gap-2 text-xs">
+      无法确认这些口径仍然可用。请重新核对，或在当前范围重新提问。
+      <button type="button" className="btn btn-xs" onClick={() => setReload(i => i + 1)}>重新核对</button>
+    </div>
+  )
+  if (!items) return <div role="status" className="my-2 text-xs text-dim">正在核对口径和权限…</div>
+  const shown = pair.map(i => items[i])
+  return (
+    <div role="group" aria-label="确认统计条件" className="my-2 min-w-0 space-y-2 text-xs">
+      {items.length > 2 && (
+        <div className="grid grid-cols-2 gap-2">
+          {pair.map((current, side) => (
+            <label className="min-w-0 text-dim" key={side}>
+              {side ? '乙' : '甲'} · 从 {items.length} 项中选择对比
+              <select value={current} className="mt-1 block w-full rounded border bg-panel p-1 text-fg"
+                onChange={e => setPair(pair.map((v, i) => i === side ? Number(e.target.value) : v))}>
+                {items.map((d, i) => (
+                  <option key={d.ref} value={i} disabled={pair[1 - side] === i}>
+                    第 {i + 1} 项 · {d.option}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ))}
+        </div>
+      )}
+      <DefinitionComparison compact items={shown} />
+      <div className="grid grid-cols-2 gap-2">
+        {shown.map((item, i) => (
+          <button type="button" key={item.ref} data-definition-pick={pair[i]}
+            className="break-words rounded-md border px-3 py-2 text-left hover:bg-accent-soft disabled:opacity-50"
+            disabled={disabled} onClick={() => choose(item.option)}>
+            <span className="font-medium text-[var(--accent)]">
+              {i ? '选择乙' : '选择甲'}{items.length > 2 && `（第 ${pair[i] + 1} 项）`}
+            </span> · {item.option}
+          </button>
+        ))}
+      </div>
+      <p className="text-faint">选定后按原问题查询。若说明不足，请先向维护者确认。</p>
+    </div>
   )
 }
 

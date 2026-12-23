@@ -3,18 +3,22 @@ from uuid import uuid4
 
 from langchain_core.messages import AIMessage, ToolMessage
 import pytest
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from app.chat import job
+from app.core.artifact_store import load
 from app.data.semantic_metrics import create_metric
 from app.db.base import SessionLocal
-from app.db.models import Run
+from app.db.models import Artifact, ConversationTurn, Run
+from app.db.models_apps import AppGrant
 from app.db.models_metrics import SemanticMetric
 from app.providers import mock_model
 from tests import ledger_samples as S
 from tests.publication_samples import add_version, publish
 from tests.test_chat_clarification import _ask, _assert_asked
+from tests.test_chat_turns import _conversation, people  # noqa: F401
 from tests.test_ledger_nlchange import _auto_asset, cleanup_own_rows, client, engine_up  # noqa: F401
+from tests.test_ledger_nlchange import _grant_app, _no_internals, runs_total
 from tests.test_metric_promotion import sales_source  # noqa: F401
 
 
@@ -94,9 +98,13 @@ async def test_shared_alias_revalidates_version_before_execution(client, sales_s
             row = await db.scalar(select(SemanticMetric).where(SemanticMetric.id == metric.id))
             row.version += 1
             await db.commit()
+    before = await runs_total()
+    response = await client.get(f"/api/chat/turns/{first['id']}/definitions")
+    assert response.status_code == 409 and "items" not in response.json()
     stale = await _ask(client, cid, [sales_source], pick)
     await _assert_asked(stale)
     assert not stale["meta"]["asked"]["options"]
+    assert await runs_total() == before
 
 
 async def test_missing_grant_does_not_expose_an_alternative_or_offer_exploration(client, sales_source):
@@ -145,3 +153,132 @@ async def test_published_choice_uses_the_day_of_the_original_request(client, sal
         run = await db.get(Run, answer["run_id"])
         assert run.input == {"start": "2026-09-30", "end": "2026-10-01"}
         assert "15" in answer["answer"]
+
+
+async def definitions(client, first):
+    url = f"/api/chat/turns/{first['id']}/definitions"
+    response = await client.get(url)
+    assert response.status_code == 200, response.text
+    assert response.headers["cache-control"] == "no-store"
+    items = response.json()["items"]
+    assert [item["option"] for item in items] == first["meta"]["asked"]["options"]
+    assert len(items) == len({item["ref"] for item in items}) == 2
+    return items
+
+
+async def click(client, cid, scope, first, index):
+    return await client.post("/api/chat/turns", json={
+        "conversation_id": cid, "choice_turn": first["id"], "datasource_ids": scope, "depth": "fast",
+        "question": first["meta"]["asked"]["options"][index],
+    })
+
+
+async def test_comparison_uses_current_grants_and_server_order_across_reloads(people, sales_source):
+    builder, reader, other = people["bob"], people["uma"], people["ula"]
+    _, asset, metric = await prepare(builder, sales_source, "实收金额", "SUM(paid)")
+    grant = await _grant_app(asset["workflow_id"], 1, who="uma")
+    cid = await _conversation(reader)
+    first = await _ask(reader, cid, [sales_source], "2026年9月实收金额是多少？")
+    await _assert_asked(first)
+    before = await runs_total()
+    url = f"/api/chat/turns/{first['id']}/definitions"
+    items = await definitions(reader, first)
+    assert [item["kind"] for item in items] == ["published", "metric"]
+    assert items[0]["inclusion"] == "含撤销记录" and items[0]["date_basis"] == "按记账日"
+    assert items[1]["calculation"] == "求和" and items[1]["inclusion"] != items[0]["inclusion"]
+    _no_internals(items, workflow_id=asset["workflow_id"])
+    for private in (sales_source, metric.id, metric.key, "SUM(paid)", "valid = 1", "at_time", "activity"):
+        assert private not in str(items)
+    tampered = {**first["meta"], "scope": [], "asked": {
+        **first["meta"]["asked"], "options": list(reversed(first["meta"]["asked"]["options"]))}}
+    patched = await reader.patch(f"/api/conversations/{cid}/turns/{first['id']}", json={"meta": tampered})
+    assert patched.is_success, patched.text
+    assert await definitions(reader, first) == items
+    for response in [await other.get(url), await click(other, cid, [sales_source], first, 0)]:
+        assert response.status_code == 403 and "全量月报" not in response.text
+    async with SessionLocal() as session:
+        await session.execute(delete(AppGrant).where(AppGrant.app_id == grant))
+        await session.commit()
+    revoked = await reader.get(url)
+    assert revoked.status_code == 409 and "含撤销记录" not in revoked.text
+    refused = await click(reader, cid, [sales_source], first, 0)
+    if refused.status_code == 202:
+        tid = refused.json()["turn_id"]
+        await job.manager.wait(tid, timeout=30)
+        turn = (await reader.get(f"/api/chat/turns/{tid}")).json()["turn"]
+        assert not turn["run_id"] and not turn["meta"].get("queries")
+        assert "含撤销记录" not in turn["answer"]
+    else:
+        assert refused.status_code in (403, 409)
+    assert await runs_total() == before
+
+
+async def test_choice_requires_same_scope_and_latest_prompt_in_both_tabs(client, sales_source):
+    cid, _, _ = await prepare(client, sales_source, "签收件数", "COUNT(*)")
+    first = await _ask(client, cid, [sales_source], "2026年9月签收件数是多少？")
+    await _assert_asked(first)
+    await definitions(client, first)
+    before = await runs_total()
+    changed = await click(client, cid, [], first, 0)
+    assert changed.status_code == 409, changed.text
+    assert await runs_total() == before
+    current = await _ask(client, cid, [sales_source], "2026年10月签收件数是多少？")
+    await _assert_asked(current)
+    assert first["meta"]["asked"]["options"] == current["meta"]["asked"]["options"]
+    url = f"/api/chat/turns/{first['id']}/definitions"
+    assert (await client.get(url)).status_code == 409
+    outdated = await click(client, cid, [sales_source], first, 0)
+    assert outdated.status_code == 409 and await runs_total() == before
+    async with SessionLocal() as session:
+        ids = await session.scalars(select(ConversationTurn.id).where(ConversationTurn.conversation_id == cid))
+        assert set(ids) == {first["id"], current["id"]}
+    await definitions(client, current)
+
+
+@pytest.mark.parametrize("kind", ["metric", "published"])
+@pytest.mark.parametrize("calculation,expected", [("统计记录数", 4), ("去重计数", 2)])
+async def test_same_name_and_unit_choices_execute_the_numbered_definition(
+    client, sales_source, monkeypatch, kind, calculation, expected,
+):
+    name = "到访数量"
+    for expr in ("COUNT(*)", "COUNT(DISTINCT party)"):
+        if kind == "metric":
+            async with SessionLocal() as session:
+                await create_metric(session, dict(
+                    key="visits_" + uuid4().hex[:8], name=name, unit="次", source_id=sales_source,
+                    table_name="activity", date_column="at_time", sql_expression=expr))
+                await session.commit()
+        else:
+            graph = statement(name, expr, S.tool())
+            card = next(n for n in graph["nodes"] if n["id"] == "card")
+            card["data"]["config"]["metrics"][0]["unit"] = "次"
+            asset = await _auto_asset(graph=graph)
+            await publish(client, asset)
+
+    def decide(self, messages):
+        assert kind == "metric"
+        if any(isinstance(m, ToolMessage) for m in messages):
+            return AIMessage(content="已核对")
+        return AIMessage(content="", tool_calls=[dict(name="metric_query", id="q", args={"metric": "ignored"})])
+
+    monkeypatch.setattr(mock_model.MockChatModel, "_decide", decide)
+    cid = await _conversation(client)
+    first = await _ask(client, cid, [sales_source], "2026年9月到访数量合计多少？")
+    await _assert_asked(first)
+    items = await definitions(client, first)
+    for i, item in enumerate(items, 1):
+        assert item["kind"] == kind and item["name"] == name and item["unit"] == "次"
+        assert item["option"].startswith(f"{i}. ")
+    assert {item["calculation"] for item in items} == {"统计记录数", "去重计数"}
+    index = next(i for i, item in enumerate(items) if item["calculation"] == calculation)
+    selected = await click(client, cid, [sales_source], first, index)
+    assert selected.status_code == 202, selected.text
+    tid = selected.json()["turn_id"]
+    await job.manager.wait(tid, timeout=30)
+    turn = (await client.get(f"/api/chat/turns/{tid}")).json()["turn"]
+    assert turn["status"] == "done" and turn["run_id"], turn["answer"]
+    assert str(expected) in turn["answer"]
+    async with SessionLocal() as session:
+        shot, = (await session.scalars(select(Artifact.id).where(
+            Artifact.run_id == turn["run_id"], Artifact.kind == "query_snapshot"))).all()
+    assert load(shot)["rows"] == [[expected]]

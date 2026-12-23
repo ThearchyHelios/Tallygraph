@@ -554,6 +554,8 @@ class ChatTurnExecution(runtime.JobRun):
                 await self._job(request=self.request)
             driver.turn.path = "asked"
             driver.turn.asked = {"question": ops.question, "options": list(ops.options)}
+            if len(ops.candidates) > 1:
+                driver.turn.asked["compareDefinitions"] = True
             return True
         driver.question_scope = {}
         driver.published_ops = ops
@@ -612,6 +614,8 @@ class ChatTurnExecution(runtime.JobRun):
         if reason:
             driver.turn.path = "asked"
             driver.turn.asked = {"question": reason, "options": list(options)}
+            if len(subject.candidates) > 1 and not subject.period.reason and options == subject.options:
+                driver.turn.asked["compareDefinitions"] = True
             return True
         if choice.metric and subject.selected:
             driver.question_scope = metric_choice.bind(driver.question_scope, choice.metric)
@@ -1112,7 +1116,7 @@ async def hold_conversation(session: AsyncSession, conversation_id: str, *, touc
 async def start(session: AsyncSession, *, conversation: Any, question: str, datasource_ids: list[str] | None,
                 actor: str | None, mode: str | None = None, retry_of: Any = None,
                 max_steps: int | None = None, depth: str | None = None,
-                auto_route: bool = False) -> str:
+                auto_route: bool = False, choice_turn: str | None = None) -> str:
     """发起一轮（新问，或者对已有的一轮重试、重新运行、继续运行、接着收尾）。交回这一轮的 id（conversation_turns.id）。
 
     新问：建 conversation_turns 那一行（同 POST /api/conversations/{id}/turns）和任务。已有的一轮：上一次的结局归档进
@@ -1151,7 +1155,7 @@ async def start(session: AsyncSession, *, conversation: Any, question: str, data
     try:
         turn_id, stale_run = await _claim(session, conversation=conversation, question=question,
                                           datasource_ids=datasource_ids, actor=actor, mode=mode, retry_of=retry_of,
-                                          max_steps=max_steps, depth=depth, auto_route=auto_route)
+                                          max_steps=max_steps, depth=depth, auto_route=auto_route, choice_turn=choice_turn)
     except BaseException:
         await session.rollback()
         if continued:
@@ -1185,7 +1189,8 @@ async def start(session: AsyncSession, *, conversation: Any, question: str, data
 
 async def _claim(session: AsyncSession, *, conversation: Any, question: str, datasource_ids: list[str] | None,
                  actor: str | None, mode: str, retry_of: Any, max_steps: int | None,
-                 depth: str | None = None, auto_route: bool = False) -> tuple[str, str | None]:
+                 depth: str | None = None, auto_route: bool = False,
+                 choice_turn: str | None = None) -> tuple[str, str | None]:
     """在一个事务里核对、写轮次、排队、写这一次尝试的第一条事件，提交。交回 (这一轮的 id, 提交之后要取消的挂起旧运行)。"""
     from app.api.conversations import new_turn, turn_run_id
     from app.chat import turn as policy
@@ -1224,6 +1229,9 @@ async def _claim(session: AsyncSession, *, conversation: Any, question: str, dat
             same_scope = _same_scope(previous.request, scope)
             anchor = previous.request.get("anchor_ms") or now_ms
         amended = clarification.reply(prior, question, meaning.business_day(anchor))
+        if choice_turn and (prior_id != choice_turn or not same_scope or not prior or not amended
+                            or not amended.selected or question not in prior.get("options", [])):
+            raise TurnRefused(409, "上次询问已变化，请重新提问并核对口径。")
         if amended and not same_scope:
             amended = clarification.scope_changed(question)
         if amended:
