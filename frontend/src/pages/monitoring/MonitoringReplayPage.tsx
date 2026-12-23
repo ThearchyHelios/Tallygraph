@@ -201,7 +201,7 @@ export function MonitoringReplayPage() {
             {/* Replay KPI Strip */}
             <section className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-7">
               {[
-                { label: '检查总期数', val: replay.total_checks, color: 'var(--fg)' },
+                { label: '检查总期数', val: replay.total_checks, color: 'var(--text)' },
                 { label: '异常触发次数', val: replay.breach_count, color: 'var(--err)' },
                 { label: '连续异常区间', val: replay.consecutive_anomaly_spans.length, color: 'var(--err)' },
                 { label: '恢复次数', val: replay.recovery_count, color: 'var(--ok)' },
@@ -340,7 +340,7 @@ export function MonitoringReplayPage() {
                     value={compareDrop}
                     onChange={(e) => setCompareDrop(Number(e.target.value))}
                   />
-                  <label className="text-2xs text-dim">连续期数:</label>
+                  <label className="text-2xs text-dim">连续期数</label>
                   <input
                     type="number"
                     min={1}

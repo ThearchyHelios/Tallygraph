@@ -163,7 +163,7 @@ export function CheckSheetCard({
           </thead>
           <tbody className="divide-y">
             {checkSheet.periods.map((row) => {
-              const st = PERIOD_STATUS_LABEL[row.status] ?? { label: row.status, color: 'var(--dim)' }
+              const st = PERIOD_STATUS_LABEL[row.status] ?? { label: row.status, color: 'var(--text-dim)' }
               const hasNumDen = row.numerator != null || row.denominator != null
               return (
                 <tr key={`${row.role}-${row.period}`}>
@@ -202,7 +202,7 @@ export function CheckSheetCard({
                     style={{
                       color:
                         row.diff_vs_reference == null
-                          ? 'var(--dim)'
+                          ? 'var(--text-dim)'
                           : Math.abs(row.diff_vs_reference) <= checkSheet.tolerance
                             ? 'var(--ok)'
                             : 'var(--err)',
@@ -215,7 +215,7 @@ export function CheckSheetCard({
                     style={{
                       color:
                         row.diff_vs_independent == null
-                          ? 'var(--dim)'
+                          ? 'var(--text-dim)'
                           : Math.abs(row.diff_vs_independent) <= checkSheet.tolerance
                             ? 'var(--ok)'
                             : 'var(--err)',
@@ -610,7 +610,7 @@ export function BatchCheckSheetPanel({
                         style={{
                           color:
                             r.delta == null
-                              ? 'var(--dim)'
+                              ? 'var(--text-dim)'
                               : r.delta < 0
                                 ? 'var(--err)'
                                 : 'var(--ok)',

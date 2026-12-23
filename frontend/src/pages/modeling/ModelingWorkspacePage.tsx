@@ -1153,7 +1153,7 @@ export function ModelingWorkspacePage() {
                             ? 'var(--ok)'
                             : aiStatus === 'llm_failed_fallback'
                               ? 'var(--warn)'
-                              : 'var(--dim)'
+                              : 'var(--text-dim)'
                         const badgeLabel =
                           aiStatus === 'llm_validated'
                             ? `AI 已校验 (${String(aiAudit?.model || 'LLM')})`
@@ -1645,7 +1645,7 @@ export function ModelingWorkspacePage() {
                           新旧口径并排试算与独立参考答案核对
                         </h2>
                         <p className="text-2xs text-dim">
-                          系统严禁“自己算自己对账”：所有候选指标均与独立上传的报表参考答案或分子分母独立复算交叉核验，并逐项探查核心生产边界。
+                          系统使用单独上传的参考报表或独立复算的分子分母，逐项核对候选指标并检查边界情况。
                         </p>
                       </div>
                       <div className="flex items-center gap-2 text-xs">
@@ -1885,7 +1885,7 @@ export function ModelingWorkspacePage() {
                                         ? 'var(--err)'
                                         : ec.status === 'warning'
                                           ? 'var(--warn)'
-                                          : 'var(--dim)',
+                                          : 'var(--text-dim)',
                                   }}
                                 >
                                   {ec.status === 'passed' ? '✓' : ec.status === 'warning' ? '!' : ec.status === 'not_applicable' ? '·' : '✕'} {ec.label}
@@ -2358,7 +2358,7 @@ export function ModelingWorkspacePage() {
                         新版规范文档增量导入（三路 B / L / R 差异对比）
                       </h2>
                       <p className="text-2xs text-dim">
-                        自动识别“基线原版 (B)”、“客户已确认本地覆盖 (L)”与“新版文档 (R)”差异；本地已确认规则受到保护不会被静默覆盖，现有线上监控继续平稳运行。
+                        比较原版（B）、本地已确认的规则（L）和新版文档（R）。系统保留本地已确认的规则，当前监控继续使用已发布版本。
                       </p>
                     </div>
 
@@ -2475,7 +2475,7 @@ export function ModelingWorkspacePage() {
                                                 color: f.is_local_override_protected ? 'var(--err)' : 'var(--accent)',
                                               }}
                                             >
-                                              {f.is_local_override_protected ? '本地覆盖受保护(冲突)' : f.state}
+                                              {f.is_local_override_protected ? '本地覆盖受保护（冲突）' : f.state}
                                             </span>
                                           </td>
                                           <td className="py-2 pr-3 text-dim">{String(f.baseline_b ?? '—')}</td>

@@ -116,7 +116,7 @@ export function MonitoringBriefingPage() {
           </div>
           <h2 className="text-base font-semibold text-fg">尚未配置指标持续追踪任务</h2>
           <p className="mt-2 text-xs leading-relaxed text-dim">
-            您可以用自然语言描述监控需求（例如“每天早上八点检查所有发泡线的 TEEP，连续两天低于上周同日 3 个百分点自动分析原因”），
+            您可以用自然语言描述监控需求（例如「每天早上八点检查所有发泡线的 TEEP，连续两天低于上周同日 3 个百分点自动分析原因」），
             或一键加载隔离的双行业合成演示环境（制造业 TEEP 60 天 + 物流订单履约率 70 天），完整体验回放、异常检测、自主归因与周报闭环。
           </p>
           <div className="mt-5 flex flex-wrap justify-center gap-2.5">
@@ -143,7 +143,7 @@ export function MonitoringBriefingPage() {
           {/* Compact Operational Status Strip */}
           <section className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
             {[
-              { label: '已检查指标', val: counts.checked_metrics, sub: `共 ${counts.total_watches} 项追踪`, color: 'var(--fg)' },
+              { label: '已检查指标', val: counts.checked_metrics, sub: `共 ${counts.total_watches} 项追踪`, color: 'var(--text)' },
               { label: '运行正常', val: counts.normal_count, sub: '符合基准带', color: 'var(--ok)' },
               { label: '异常 / 预警', val: counts.anomaly_count, sub: '需重点关注', color: counts.anomaly_count > 0 ? 'var(--err)' : 'var(--text-dim)' },
               { label: '数据质量问题', val: counts.quality_issue_count, sub: '每个对象最近 30 期', color: counts.quality_issue_count > 0 ? 'var(--warn)' : 'var(--text-dim)' },

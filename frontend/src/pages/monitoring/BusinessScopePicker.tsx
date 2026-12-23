@@ -136,7 +136,7 @@ export function BusinessScopePicker({
     try {
       const parsed: unknown = JSON.parse(trimmed)
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        const msg = '高级范围必须是键值对象（例如 {"维度": "编码"}），不支持数组或纯文本'
+        const msg = '高级范围必须是 JSON 对象。请用维度字段作键、对象编码作值，不支持数组或纯文本。'
         emit(scope, explicitAllScope, monitoringTarget, msg)
         return
       }
@@ -304,7 +304,7 @@ export function BusinessScopePicker({
         <div className="mt-1 flex flex-col gap-2 border-t pt-2.5">
           <div className="flex items-center gap-1.5 font-medium text-fg">
             <Layers size={13} className="text-accent" />
-            2. 独立判断粒度（分开“整体汇总”与“逐对象跟踪”）
+            2. 独立判断粒度（整体汇总或逐对象跟踪）
           </div>
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
             {(
@@ -430,7 +430,7 @@ export function BusinessScopePicker({
                 placeholder="{}"
               />
               {jsonError && (
-                <div className="inline-flex items-center gap-1 text-2xs text-[var(--bad)]">
+                <div className="inline-flex items-center gap-1 text-2xs text-[var(--err)]">
                   <AlertTriangle size={12} />
                   {jsonError}
                 </div>

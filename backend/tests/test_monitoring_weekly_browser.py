@@ -16,7 +16,7 @@ from tests.test_observation_revisions import C, watch_case  # noqa: F401
 
 
 @pytest.mark.skipif(not os.getenv("AGENTLAB_WEEKLY_DIST"), reason="requires built frontend and Chrome")
-async def test_weekly_last_page_and_download(watch_case, tmp_path):
+async def test_weekly_last_page_and_download(watch_case, tmp_path, monkeypatch):
     from tests.test_monitoring_user_journeys import fill_weekly_history
     await watch_case.tick(C)
     first = await watch_case.incident()
@@ -25,6 +25,22 @@ async def test_weekly_last_page_and_download(watch_case, tmp_path):
     out = Path(os.getenv("AGENTLAB_WEEKLY_OUT", tmp_path))
     out.mkdir(parents=True, exist_ok=True)
     static = FastAPI()
+
+    @static.post("/test-only/outage/" + first.id)
+    async def interrupt_next_check():
+        from app.monitoring import worker
+        attempts = []
+
+        async def unavailable(*args, **kwargs):
+            attempts.append(kwargs["target_period"])
+            raise RuntimeError("scheduled check interrupted")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(worker, "execute_watch_check", unavailable)
+            for hour in range(8, 13):
+                await watch_case.tick("2026-12-02", hour)
+        assert attempts == [C, C, C]
+        return {"pending": C}
 
     @static.post("/test-only/next-day/" + first.id)
     async def publish_next_day():
