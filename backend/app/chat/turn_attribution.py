@@ -14,6 +14,7 @@ import uuid
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.chat.attribution_scope import UNAVAILABLE, Comparison, comparison
 import app.harness  # noqa: F401  确保 packages/harness 在 sys.path 中
 
 
@@ -165,21 +166,31 @@ async def _resolve_candidate_metric_for_turn(
     *,
     turn: Any,
     explicit_metric_key: str | None = None,
+    binding: Comparison | None = None,
+    checked: bool = False,
 ) -> Any | None:
-    """按显式指定 -> 轮次预命中指标 -> 问题文本匹配 -> 首个启用指标的优先级定位归因目标语义指标。"""
+    """优先使用本轮核实的口径，普通探索问题保留手动选择。"""
     from app.api.conversations import turn_meta
     from app.data.semantic_metrics import get_metric, list_metrics, MetricNotFound
 
+    if not checked:
+        binding = await comparison(session, turn)
+    if binding is not None:
+        item = binding.choose(explicit_metric_key)
+        if not item:
+            return None
+        explicit_metric_key = item["metric_key"]
     if explicit_metric_key and explicit_metric_key.strip():
         try:
-            return await get_metric(session, explicit_metric_key.strip())
+            row = await get_metric(session, explicit_metric_key.strip())
+            return row if row.status == "enabled" else None
         except MetricNotFound:
-            pass
+            return None
 
     meta = dict(turn_meta(turn) or {})
     grounding = meta.get("grounding") if isinstance(meta.get("grounding"), Mapping) else {}
     g_metrics = grounding.get("metrics") if isinstance(grounding, Mapping) else None
-    if isinstance(g_metrics, list):
+    if isinstance(g_metrics, list) and len(g_metrics) == 1:
         for gm in g_metrics:
             if isinstance(gm, Mapping) and gm.get("key"):
                 try:
@@ -209,8 +220,8 @@ async def _resolve_candidate_metric_for_turn(
             scored.append((score, m))
     if scored:
         scored.sort(key=lambda x: x[0], reverse=True)
-        return scored[0][1]
-    return all_metrics[0] if len(all_metrics) == 1 else None
+        return scored[0][1] if len(scored) == 1 or scored[0][0] > scored[1][0] else None
+    return None
 
 
 # 公开给决策适配层等外部模块使用的正式接口（保持旧下划线名称向后兼容）
@@ -251,7 +262,8 @@ async def inspect_turn_attribution_context(
         if fresh and fresh.get("attribution_tree"):
             saved_trees.append(fresh["attribution_tree"])
 
-    matched_metric = await _resolve_candidate_metric_for_turn(session, turn=turn)
+    binding = await comparison(session, turn)
+    matched_metric = await _resolve_candidate_metric_for_turn(session, turn=turn, binding=binding, checked=True)
     keys = await visible_metric_keys(session, viewer)
     if matched_metric and keys is not None and matched_metric.key not in keys:
         matched_metric = None
@@ -273,6 +285,10 @@ async def inspect_turn_attribution_context(
             dialect=m_ds.kind if m_ds is not None else None,
         )
 
+    if binding:
+        chosen = binding.choose(None)
+        detected_filters = (chosen or {}).get("metric_filters") or {}
+        detected_scope_label = "、".join(map(str, detected_filters.values()))
     anomaly_hint: dict[str, Any] | None = None
     if matched_metric is not None and not saved_trees:
         for _alias, snap in snaps:
@@ -348,6 +364,8 @@ async def inspect_turn_attribution_context(
             avail_metrics.append({"key": matched_metric.key, "name": matched_metric.name})
             seen_avail_keys.add(matched_metric.key)
         for m in all_m:
+            if binding is not None and binding.choose(m.key) is None:
+                continue
             if m.key in seen_avail_keys:
                 continue
             if keys is not None and m.key not in keys:
@@ -376,6 +394,7 @@ async def inspect_turn_attribution_context(
         "has_queries": len(ev_cat) > 0,
         "query_count": len(ev_cat),
         "has_forecast": has_forecast,
+        "comparison": binding.public() if binding else None,
         "candidate_metric": (
             {"key": matched_metric.key, "name": matched_metric.name}
             if matched_metric is not None
@@ -424,13 +443,16 @@ async def execute_turn_attribution(
     from app.db.models import DataSource
     from app.monitoring.diagnose import DiagnosisRequest, execute_metric_diagnosis
 
+    binding = await comparison(session, turn)
+    if binding and binding.reason:
+        raise ValueError(binding.reason)
     target_metric = await _resolve_candidate_metric_for_turn(
         session,
         turn=turn,
-        explicit_metric_key=metric_key,
+        explicit_metric_key=metric_key, binding=binding, checked=True,
     )
     if target_metric is None:
-        raise ValueError("当前轮次未命中可归因的启用态语义指标，请先在「口径」页创建指标或在提问中指明指标名称")
+        raise ValueError("请明确选择本次查询中可用的归因指标。")
 
     eff_principal = deps.current_principal() if deps.restricted() else (actor or deps.current_principal())
     turn_meta_cur = dict(turn_meta(turn) or {})
@@ -446,10 +468,22 @@ async def execute_turn_attribution(
         dialect=target_ds.kind if target_ds is not None else None,
     )
 
+    if binding:
+        if (base_period and base_period != binding.base) or (target_period and target_period != binding.target):
+            raise ValueError("比较日期与本次问数不一致，请重新提问。")
+        base_period, target_period = binding.base, binding.target
+        item = binding.choose(metric_key)
+        if not item:
+            raise ValueError(UNAVAILABLE)
+        eff_filters = dict(item.get("metric_filters") or {}) if use_turn_scope else {}
+        if filters and filters != eff_filters:
+            raise ValueError("归因对象与本次问数不一致，请重新提问。")
+
     diag = await execute_metric_diagnosis(
         session,
         DiagnosisRequest(
             metric_key=target_metric.key,
+            time_grain=binding.grain if binding else None,
             base_period=base_period,
             target_period=target_period,
             scope=eff_filters,

@@ -206,6 +206,7 @@ export interface TurnAttributionContextOut {
   has_queries: boolean
   query_count: number
   has_forecast?: boolean
+  comparison?: { base_period: string; target_period: string; grain: string; reason: string } | null
   candidate_metric: { key: string; name: string } | null
   detected_filters?: Record<string, unknown>
   detected_scope_label?: string

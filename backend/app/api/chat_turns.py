@@ -297,14 +297,22 @@ async def post_turn_attribute(
 
         owner = deps.current_principal().username or actor
 
+        from app.core.artifact_store import canonical_json, content_hash
+        from app.api.conversations import turn_run_id
+
+        original_run = turn_run_id(row)
+        selection = content_hash(canonical_json([owner, original_run, body.model_dump(mode="json")]))
+
         async def _run_attr(ctx: PlatformJobContext) -> dict[str, Any]:
-            ctx.progress("阶段 L0–L1：异动门禁校验与指标因子拆解…", progress_pct=25)
+            ctx.progress("正在检查变化幅度和指标构成…", progress_pct=25)
             async with SessionLocal() as bg_session:
                 bg_row = await bg_session.get(ConversationTurn, turn_id)
                 if bg_row is None:
                     raise ValueError("对话轮次不存在或已被删除")
+                if turn_run_id(bg_row) != original_run:
+                    raise ValueError("本次问数已经重新运行，请重新选择要分析的指标。")
                 ctx.check_cancelled()
-                ctx.progress("阶段 L2–L3：定位异动实体队列并执行跨源拓扑穿透…", progress_pct=60)
+                ctx.progress("核对相关业务对象和事件…", progress_pct=60)
                 res = await execute_turn_attribution(
                     bg_session,
                     turn=bg_row,
@@ -323,13 +331,13 @@ async def post_turn_attribute(
             attr_run_id = str((res or {}).get("attribution_run_id") or "") if isinstance(res, dict) else ""
             if attr_run_id:
                 ctx.progress(
-                    "四步漏斗异动归因与防篡改封存已完成",
+                    "已保存归因结果和证据",
                     progress_pct=98,
                     meta={"attribution_run_id": attr_run_id},
                 )
             return {
                 **(res if isinstance(res, dict) else {"result": res}),
-                "_phase": "四步漏斗异动归因与防篡改封存已完成",
+                "_phase": "已保存归因结果和证据",
             }
 
         job = platform_jobs.submit(
@@ -337,7 +345,7 @@ async def post_turn_attribute(
             title=f"问数据四步异动归因 · {body.metric_key or '自动识别'}",
             worker=_run_attr,
             owner=owner,
-            dedupe_key=f"turn_attribute:{turn_id}",
+            dedupe_key=f"turn_attribute:{turn_id}:{selection}",
             href=f"/chat/{conv.id}?turn={turn_id}&focus=attribution",
             initial_phase="已提交后台归因分析队列…",
             meta={"turn_id": turn_id, "conversation_id": conv.id, "metric_key": body.metric_key},

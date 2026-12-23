@@ -69,3 +69,9 @@ Verify that incidents with identical timestamps remain reachable across pages us
 Daily navigation presents My work, Ask, Metrics, Monitoring and Apps according to permissions. Builders and administrators can also reach specialist tools in Management. Existing links, shortcuts and commands remain valid. Switching to professional navigation expands the tools for this account in the current session.
 
 Review assignments, incidents, modeling confirmations and definition reviews in My work. Retry an unavailable section independently. Open the original page for the full queue beyond the recent items.
+
+## Investigating an answer
+
+Select a target when a turn includes several metrics. The server checks the sealed queries, current authorization and metric versions. The menu shows both comparison dates. Daily results compare the final day with the preceding day. Complete weeks or months compare the last period with its predecessor. Ask again for a complete period if the end is partial. Check the object filter as well.
+
+Unknown targets, changed periods and stale definitions stop the operation. Observation-only cards retain dates without unverified contribution claims. Ask for two measures, follow up for the next day and investigate the second measure. Check the target and dates against the selection.

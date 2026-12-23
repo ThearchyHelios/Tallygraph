@@ -221,8 +221,10 @@ async def resolve_report(session, *, run_id: str, principal, current=False, revi
         tree = report.get("attribution_tree")
         if isinstance(tree, dict) and report.get("evidence_status") == "observation_only":
             report["attribution_tree"] = {
-                **{k: tree.get(k) for k in ("metric_key", "used_unconfirmed_topology", "scope_filters",
+                **{k: tree.get(k) for k in ("metric_key", "alias", "used_unconfirmed_topology", "scope_filters",
                                            "attribution_run_id", "verdict", "summary_markdown")},
+                **{k: report.get(k) for k in ("metric_name", "unit", "base_period", "target_period",
+                                             "time_grain", "evidence_status")},
                 "stages": {"l0_gate": (tree.get("stages") or {}).get("l0_gate", {})},
                 "factor_decomposition": report["factor_decomposition"], "dimension_breakdowns": [],
             }

@@ -248,7 +248,7 @@ export function ChatTurnAttributionBar({
     try {
       const res = await api.chatTurns.attributionContext(turnId)
       setCtx(res)
-      setSelectedMetricKey((prev) => prev || res.candidate_metric?.key || res.available_metrics?.[0]?.key || '')
+      setSelectedMetricKey((prev) => res.available_metrics?.some(m => m.key === prev) ? prev : res.candidate_metric?.key || '')
       return res
     } catch {
       return null
@@ -262,7 +262,7 @@ export function ChatTurnAttributionBar({
       (res) => {
         if (!alive) return
         setCtx(res)
-        setSelectedMetricKey((prev) => prev || res.candidate_metric?.key || res.available_metrics?.[0]?.key || '')
+        setSelectedMetricKey((prev) => res.available_metrics?.some(m => m.key === prev) ? prev : res.candidate_metric?.key || '')
       },
       () => {},
     )
@@ -283,7 +283,7 @@ export function ChatTurnAttributionBar({
       const fresh = await loadContext()
       if (cancelled) return
       const latest = fresh?.attribution_trees?.[fresh.attribution_trees.length - 1]
-      const key = latest ? `${latest.alias}:${latest.used_unconfirmed_topology ? 'exp' : 'gov'}` : '__focus__'
+      const key = latest ? `${latest.metric_key}:${latest.used_unconfirmed_topology ? 'exp' : 'gov'}` : '__focus__'
       revealAttributionCard(key)
       onFocusedAttribution?.()
     })()
@@ -326,7 +326,7 @@ export function ChatTurnAttributionBar({
       }
 
       if (finalTree) {
-        const cardKey = `${finalTree.alias}:${finalTree.used_unconfirmed_topology ? 'exp' : 'gov'}`
+        const cardKey = `${finalTree.metric_key}:${finalTree.used_unconfirmed_topology ? 'exp' : 'gov'}`
         revealAttributionCard(cardKey)
         const runId = finalTree.attribution_run_id || res?.attribution_run_id
         const verdictText = formatVerdictLabel(finalTree.stages?.l0_gate?.verdict_code ?? finalTree.verdict)
@@ -439,6 +439,7 @@ export function ChatTurnAttributionBar({
     const key: ActionKey = allowProposed ? 'preview' : 'attribute'
     if (!turnId || runningMap[key]) return
     const targetMetric = overrideMetricKey || selectedMetricKey || ctx?.candidate_metric?.key
+    if (!targetMetric) return
     const effUseScope = opts.useTurnScopeOverride ?? useTurnScope
     const metricObj =
       ctx?.available_metrics?.find((m) => m.key === targetMetric)
@@ -459,6 +460,8 @@ export function ChatTurnAttributionBar({
     try {
       const job = await api.chatTurns.attributeBackground(turnId, {
         metric_key: targetMetric,
+        target_period: ctx?.comparison?.target_period || undefined,
+        base_period: ctx?.comparison?.base_period || undefined,
         allow_proposed: allowProposed,
         force_drill: Boolean(opts.forceDrill),
         use_turn_scope: effUseScope,
@@ -682,7 +685,7 @@ export function ChatTurnAttributionBar({
       {/* 3. 多级漏斗异动归因卡片（完成后自动滚动定位并展开完整正文） */}
       <div ref={attrResultRef} className="space-y-2">
         {trees.map((tree) => {
-          const cardKey = `${tree.alias}:${tree.used_unconfirmed_topology ? 'exp' : 'gov'}`
+          const cardKey = `${tree.metric_key}:${tree.used_unconfirmed_topology ? 'exp' : 'gov'}`
           const isHighlighted = highlightedKey === cardKey || highlightedKey === '__focus__'
           return (
             <AttributionFunnelCard
@@ -868,6 +871,7 @@ export function ChatTurnAttributionBar({
 
                 <div className={`space-y-1 ${builder && ctx.has_queries ? 'border-t pt-1.5' : ''}`}>
                   <div className="px-2 py-0.5 text-2xs font-semibold text-faint">深入归因与决策推演</div>
+                  {ctx.comparison?.reason && <p className="p-2 text-xs text-dim">{ctx.comparison.reason}</p>}
                   {availableMetrics.length > 0 && (
                     <div className="space-y-1.5 rounded bg-panel/60 px-2 py-1.5">
                       <div className="flex items-center justify-between gap-2">
@@ -875,20 +879,24 @@ export function ChatTurnAttributionBar({
                         <button
                           type="button"
                           className="btn btn-xs btn-primary"
-                          disabled={Boolean(runningMap.attribute)}
+                          disabled={Boolean(runningMap.attribute) || !selectedMetricKey}
                           onClick={() => void runAttribution(false)}
                           data-chat-run-attribution=""
                         >
                           <Network size={11} aria-hidden /> 开始
                         </button>
                       </div>
-                      {availableMetrics.length > 1 ? (
+                      {ctx.comparison?.target_period && (
+                        <p className="text-xs">对比 {ctx.comparison.base_period} → {ctx.comparison.target_period}</p>
+                      )}
+                      {availableMetrics.length > 1 || !ctx.candidate_metric ? (
                         <select
                           aria-label="选择归因口径指标"
                           className="field w-full text-2xs"
                           value={selectedMetricKey}
                           onChange={(e) => setSelectedMetricKey(e.target.value)}
                         >
+                          <option value="">请选择归因指标</option>
                           {availableMetrics.map((m) => (
                             <option key={m.key} value={m.key}>{m.name}（{m.key}）</option>
                           ))}
