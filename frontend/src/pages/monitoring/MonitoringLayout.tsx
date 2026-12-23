@@ -33,6 +33,7 @@ export function MonitoringLayout({
   onInitDemo,
   onResetDemo,
   onRefresh,
+  rechecking = false,
   children,
 }: {
   title: string
@@ -43,13 +44,15 @@ export function MonitoringLayout({
   onInitDemo?: () => void
   onResetDemo?: () => void
   onRefresh?: () => void
+  rechecking?: boolean
   children: ReactNode
 }) {
   const me = useAuth((s) => s.me)
   const isBuilder = !loginOn(me) || atLeast(me, 'builder')
 
   return (
-    <div className="flex h-full flex-col overflow-hidden bg-bg">
+    <div inert={rechecking} aria-busy={rechecking}
+      className={clsx('flex h-full flex-col overflow-hidden bg-bg', rechecking && 'invisible')}>
       {/* Top Header & Sub-Navigation */}
       <header className="shrink-0 border-b bg-panel">
         <div className="mx-auto flex max-w-[1360px] flex-wrap items-center justify-between gap-3 px-5 py-3">

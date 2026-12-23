@@ -169,6 +169,13 @@ try{
  const until=new Date(Date.now()+86400000)
  until.setMinutes(until.getMinutes()-until.getTimezoneOffset())
  await panel.locator('input[name=valid_until]').fill(until.toISOString().slice(0,16))
+ // The operator switches to a source document to confirm the capacity limit.
+ const revalidated=p.waitForResponse(r=>r.url()===scenarioUrl && r.request().method()==='GET')
+ await p.evaluate(()=>window.dispatchEvent(new Event('focus')))
+ assert((await revalidated).ok())
+ await panel.locator('input[name=owner]').waitFor()
+ assert.equal(await panel.locator('input[name=owner]').inputValue(),'合成主管')
+ assert.equal(await panel.locator('input[name=maximum]').inputValue(),mfg?'6':'16')
  const rule=await act("POST","/scenarios/control",()=>btn("保存可控量").click())
  assert.equal(rule.maximum,mfg?6:16)
  assert.equal(rule.verified_actor,true)

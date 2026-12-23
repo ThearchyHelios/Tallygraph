@@ -91,7 +91,7 @@ function VariableForm({ data, card, save }: { data: Workspace; card: Basis; save
   )
 }
 
-export function MonitoringScenarioPanel({ runId }: { runId: string }) {
+export function MonitoringScenarioPanel({ runId, rechecking }: { runId: string; rechecking: boolean }) {
   const url = `/monitoring/checks/${encodeURIComponent(runId)}/scenarios`
   const [params] = useSearchParams()
   const taskId = params.get('scenarioTask')
@@ -100,6 +100,7 @@ export function MonitoringScenarioPanel({ runId }: { runId: string }) {
   const [data, setData] = useState<Workspace>()
   const [error, setError] = useState('')
   const [reload, setReload] = useState(0)
+  const [validating, setValidating] = useState(false)
   const [history, setHistory] = useState<ScenarioSheet>()
   const [saving, setSaving] = useState(false)
   const pending = useRef<{ key: string; body: string } | null>(null)
@@ -114,14 +115,24 @@ export function MonitoringScenarioPanel({ runId }: { runId: string }) {
     setError(err instanceof ApiError ? err.message : '无法读取推演依据，请稍后重试。')
   }
   useEffect(() => {
+    if (rechecking) {
+      setValidating(true)
+      return
+    }
     const controller = new AbortController()
     setError('')
     setHistory(undefined)
     get<Workspace>(url, { signal: controller.signal })
       .then(result => { if (!controller.signal.aborted) setData(result) })
-      .catch(err => { if (!controller.signal.aborted) failed(err) })
+      .catch(err => {
+        if (!controller.signal.aborted) {
+          setData(undefined)
+          failed(err)
+        }
+      })
+      .finally(() => { if (!controller.signal.aborted) setValidating(false) })
     return () => controller.abort()
-  }, [url, reload])
+  }, [url, reload, rechecking])
   useEffect(() => {
     if (taskId !== null && data?.enabled) panel.current?.scrollIntoView({ block: 'start' })
   }, [taskId, data?.enabled])
@@ -151,7 +162,7 @@ export function MonitoringScenarioPanel({ runId }: { runId: string }) {
   // An old inbox link must never become a request to sign a newer revision.
   if (fromInbox && data.sheet?.decision?.approval_task_id !== taskId) {
     return (
-      <details ref={panel} open className="rounded-xl border bg-panel p-4 text-sm" data-testid="monitoring-scenarios">
+      <details hidden={validating} ref={panel} open className="rounded-xl border bg-panel p-4 text-sm" data-testid="monitoring-scenarios">
         <summary className="cursor-pointer font-semibold">情景对比</summary>
         <p role="alert" className="my-2">原待办已失效。请从待办箱打开当前申请，重新核对方案和决定理由。</p>
         <Link className="btn btn-sm" to="/apps?tab=inbox">返回待办箱</Link>
@@ -160,7 +171,7 @@ export function MonitoringScenarioPanel({ runId }: { runId: string }) {
   }
   const card = data.baseline
   return (
-    <details ref={panel} open={fromInbox} className="rounded-xl border bg-panel p-4 text-sm" data-testid="monitoring-scenarios">
+    <details hidden={validating} ref={panel} open={fromInbox} className="rounded-xl border bg-panel p-4 text-sm" data-testid="monitoring-scenarios">
       <summary className="cursor-pointer font-semibold">情景对比</summary>
       {warning}
       <fieldset className="mt-3 min-w-0 space-y-3" disabled={saving}>

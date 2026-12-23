@@ -40,13 +40,15 @@ try {
   await trace.screenshot({ path: join(out, 'evidence.png') })
   await night.press('Space')
   await trace.waitFor({ state: 'detached' })
-  const revised = await page.request.post(base + '/api/monitoring/checks/' + original + '/reevaluate', {
-    data: { reason: '合成重评' }, headers: { 'X-AgentLab-Request': '1' },
-  })
+  assert.equal(await page.getByRole('link', { name: '查看现场复核与案例' }).count(), 0)
+  await page.getByRole('button', { name: /证据抽屉/ }).click()
+  const post = page.waitForResponse(r => r.url().endsWith('/checks/' + original + '/reevaluate'))
+  await button('按原冻结规则重评（保留原件）').click()
+  const revised = await post
   assert(revised.ok(), String(revised.status()))
   const newRun = (await revised.json()).diagnosis_run_id
   assert.notEqual(original, newRun)
-  await open(newRun)
+  await page.waitForURL(base + '/monitoring/checks/' + newRun)
   await button('对照原检查').press('Enter')
   const comparison = byTest('revision-comparison')
   await comparison.waitFor()

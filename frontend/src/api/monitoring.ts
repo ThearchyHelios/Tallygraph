@@ -535,6 +535,7 @@ export interface DiagnosisReport {
   evidence_status?: string
   supersession?: { current: boolean; reason: string }
   verified_claims?: VerifiedClaim[]
+  cases_enabled?: boolean
   field_review?: {
     metric_recovered: boolean | null
     confirmed_reason?: { reason: string; actor: string; recorded_at: string; evidence_refs: string[] }

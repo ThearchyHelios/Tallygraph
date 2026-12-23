@@ -175,17 +175,37 @@ function Detail({ canBuild }: { canBuild: boolean }) {
   }, [adhocMetric])
 
   const sequence = useRef(0)
-  const loadDetail = useCallback(async () => {
+  const [rechecking, setRechecking] = useState(false)
+  const reviewBasis = useRef<string | null>(null)
+  const clearReview = useCallback((reference = '') => {
+    setReviewAction('confirm')
+    setEvidenceRefsInput(reference)
+    setReviewReason('')
+    setRootCauseNote('')
+    setImprovementAction('')
+    setDataIssueFlag(false)
+  }, [])
+  const loadDetail = useCallback(async (returning = false) => {
     const request = ++sequence.current
-    setReport(null)
-    setIncident(null)
-    setWatchObs([])
+    // A focus event often means the reviewer has just consulted another document.
+    // Hide and disable the existing form until identity and source have been checked.
+    setRechecking(returning)
+    if (!returning) {
+      setReport(null)
+      setIncident(null)
+      setWatchObs([])
+      setLoading(true)
+    }
     setEvidenceDrawerOpen(false)
     setSelectedEvidenceRef(null)
     setQaHistory([])
-    setLoading(true)
     setError(null)
     try {
+      if (returning) {
+        const identity = await useAuth.getState().load()
+        if (request !== sequence.current) return
+        if (!identity) throw new Error('暂时无法确认当前身份，请重试。')
+      }
       if (incidentId) {
         const inc = await monitoringApi.getIncident(incidentId)
         if (request !== sequence.current) return
@@ -199,8 +219,11 @@ function Detail({ canBuild }: { canBuild: boolean }) {
         setIncident(inc)
         setReport(rep)
         setWatchObs([...obs.items].reverse())
-        if (rep) {
-          setEvidenceRefsInput(previous => previous || `run:${rep.diagnosis_run_id}`)
+        const basis = JSON.stringify([inc.revision, rep?.diagnosis_run_id, rep?.report_revision])
+        if (basis !== reviewBasis.current) {
+          if (reviewBasis.current !== null) toast.warn('事件或证据已更新，请重新核对后再提交。')
+          clearReview(rep ? `run:${rep.diagnosis_run_id}` : '')
+          reviewBasis.current = basis
         }
       } else if (runId) {
         setIncident(null)
@@ -210,16 +233,26 @@ function Detail({ canBuild }: { canBuild: boolean }) {
         setWatchObs([])
       }
     } catch (e) {
-      if (request === sequence.current) setError(e instanceof Error ? e.message : '加载归因分析详情失败')
+      if (request !== sequence.current) return
+      setReport(null)
+      setIncident(null)
+      setWatchObs([])
+      setQuestion('')
+      reviewBasis.current = null
+      clearReview()
+      setError(e instanceof Error ? e.message : '加载归因分析详情失败')
     } finally {
-      if (request === sequence.current) setLoading(false)
+      if (request === sequence.current) {
+        setLoading(false)
+        setRechecking(false)
+      }
     }
-  }, [incidentId, runId])
+  }, [incidentId, runId, clearReview])
 
   useEffect(() => {
     if (isLanding) void loadLanding()
     else void loadDetail()
-    const refresh = () => { if (!isLanding) void loadDetail() }
+    const refresh = () => { if (!isLanding) void loadDetail(true) }
     const onRestore = (event: PageTransitionEvent) => { if (event.persisted) refresh() }
     window.addEventListener('focus', refresh)
     window.addEventListener('pageshow', onRestore)
@@ -346,6 +379,7 @@ function Detail({ canBuild }: { canBuild: boolean }) {
         evidence_refs: refs,
       })
       setIncident(updated)
+      reviewBasis.current = JSON.stringify([updated.revision, report?.diagnosis_run_id, report?.report_revision])
       setReviewReason('')
       setRootCauseNote('')
       setImprovementAction('')
@@ -706,6 +740,7 @@ function Detail({ canBuild }: { canBuild: boolean }) {
             ? `${incident.scope_label} · ${incident.first_period} ~ ${incident.latest_period}`
             : ''
       }
+      rechecking={rechecking}
       onRefresh={() => void loadDetail()}
       actions={
         <div className="flex flex-wrap items-center gap-2">
@@ -890,7 +925,7 @@ function Detail({ canBuild }: { canBuild: boolean }) {
                   </div>
                 </div>
 
-                <ClaimEvidence report={report} onLoss={loadDetail} />
+                {!rechecking && <ClaimEvidence report={report} onLoss={loadDetail} />}
 
                 {/* Four-Tier Explicit Cards */}
                 <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2">
@@ -1118,11 +1153,13 @@ function Detail({ canBuild }: { canBuild: boolean }) {
 
               {report.diagnosis_run_id && report.report_revision && report.evidence_status === 'verified' && report.supersession?.current && (
                 <>
-                  <Link className="text-xs text-accent hover:underline" to={`/monitoring/reviews?caseRun=${encodeURIComponent(report.diagnosis_run_id)}`}>
-                    查看现场复核与案例
-                  </Link>
-                  <InvestigationPanel key={report.diagnosis_run_id} runId={report.diagnosis_run_id} revision={report.report_revision} />
-                  {canBuild && <MonitoringScenarioPanel key={report.diagnosis_run_id} runId={report.diagnosis_run_id} />}
+                  {canBuild && report.cases_enabled && (
+                    <Link className="text-xs text-accent hover:underline" to={`/monitoring/reviews?caseRun=${encodeURIComponent(report.diagnosis_run_id)}`}>
+                      查看现场复核与案例
+                    </Link>
+                  )}
+                  <InvestigationPanel key={`investigation-${report.diagnosis_run_id}`} runId={report.diagnosis_run_id} revision={report.report_revision} />
+                  {canBuild && <MonitoringScenarioPanel key={`scenario-${report.diagnosis_run_id}`} runId={report.diagnosis_run_id} rechecking={rechecking} />}
                 </>
               )}
 
