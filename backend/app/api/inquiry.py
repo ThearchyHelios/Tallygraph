@@ -17,6 +17,7 @@ field 指明是哪一项（前后端约定的形状，不是 FastAPI 自己那�
 """
 from __future__ import annotations
 
+from dataclasses import asdict
 from typing import Any
 
 from fastapi import APIRouter, Header, HTTPException, Query, Request
@@ -59,10 +60,16 @@ async def ask_inquiry(
     actor = actor_of(x_actor)
     if background:
         from app.api import deps
+        from app.core.artifact_store import canonical_json, content_hash
         from app.core.bg_jobs import PlatformJobContext, platform_jobs
 
         owner = deps.current_principal().username or actor
         q_short = (parsed.question or "").strip()[:30]
+        dedupe_key = f"run_inquiry:{run_id}"
+        # 仍按运行号恢复进度。只允许本人重试同一个问题，其他人或同步质询占用时不回传任务。
+        request_hash = content_hash(canonical_json(asdict(parsed)))
+        if inquiry.inquiry_busy(run_id) and platform_jobs.find_active_by_dedupe(dedupe_key, owner=owner) is None:
+            raise CodedHTTPException(409, inquiry.BUSY, inquiry.INQUIRY_BUSY)
 
         async def _run_inquiry(ctx: PlatformJobContext) -> dict[str, Any]:
             ctx.progress("正在调度只读核查代理查询底表并组织证据回复…", progress_pct=30)
@@ -80,11 +87,15 @@ async def ask_inquiry(
             title=f"审批质询核查 · {q_short or parsed.unit}",
             worker=_run_inquiry,
             owner=owner,
-            dedupe_key=f"run_inquiry:{run_id}",
+            visibility="private",
+            dedupe_key=dedupe_key,
             href=f"/runs/{run_id}",
             initial_phase="已提交后台审批质询任务…",
-            meta={"run_id": run_id, "report": parsed.report, "unit": parsed.unit},
+            meta={"run_id": run_id, "report": parsed.report, "unit": parsed.unit, "request_hash": request_hash},
         )
+        # submit 可能复用同一运行里尚未结束的另一条质询，按解析后的全部提问字段核对。
+        if job["meta"].get("request_hash") != request_hash:
+            raise CodedHTTPException(409, inquiry.BUSY, inquiry.INQUIRY_BUSY)
         return JSONResponse(status_code=202, content=job)
 
     try:

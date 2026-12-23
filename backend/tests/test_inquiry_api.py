@@ -433,6 +433,47 @@ async def test_an_approval_that_lands_while_answering_leaves_no_record(monkeypat
     assert (await client.get(f"/api/runs/{paused.id}/inquiries")).json() == {"items": []}
 
 
+async def test_background_inquiry_reuses_only_an_identical_retry_from_the_same_reviewer(monkeypatch, shop, client):
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def hold():
+        entered.set()
+        await release.wait()
+
+    Models(monkeypatch, shop, before=hold)
+    paused = await pause(shop)
+    [approval] = await pending(paused.id)
+    doc = await report_doc(paused.id)
+    body = {"report": "write", "unit": unit_of(doc, EAST), "question": QUESTION, "approval_id": approval.id}
+    path = f"/api/runs/{paused.id}/inquiries"
+
+    async def submit(actor="reviewer-a", **changes):
+        return await client.post(f"{path}?background=true", json={**body, **changes}, headers={"X-Actor": actor})
+
+    first = await submit()
+    assert first.status_code == 202, first.text
+    job_id = first.json()["job_id"]
+    try:
+        assert first.json()["owner"] == "reviewer-a" and first.json()["visibility"] == "private"
+        await asyncio.wait_for(entered.wait(), 10)
+        retry = await submit(quote=" ")
+        assert retry.status_code == 202 and retry.json()["job_id"] == job_id
+        for change in [{"question": "华南为什么低？"}, {"unit": unit_of(doc, SOUTH)}, {"quote": "华东销售额"},
+                       {"report": "another"}, {"approval_id": "other-card"}, {"actor": "reviewer-b"}]:
+            conflict = await submit(**change)
+            assert conflict.status_code == 409 and conflict.json() == {
+                "detail": inquiry_mod.BUSY, "code": "inquiry_busy"}, (change, conflict.text)
+    finally:
+        release.set()
+        stream = await asyncio.wait_for(client.get(f"/api/jobs/{job_id}/events"), 15)
+
+    assert stream.status_code == 200 and "event: job.snapshot" in stream.text
+    job = (await client.get(f"/api/jobs/{job_id}")).json()
+    assert job["status"] == "succeeded" and job["result"]["recorded"] is True
+    [item] = (await client.get(path)).json()["items"]
+    assert item["question"] == QUESTION and item["actor"] == "reviewer-a" and item["unit"] == body["unit"]
+
+
 async def test_while_answering_approving_resuming_and_continuing_are_refused(monkeypatch, shop, client):
     entered, release = asyncio.Event(), asyncio.Event()
 
@@ -460,6 +501,9 @@ async def test_while_answering_approving_resuming_and_continuing_are_refused(mon
         second = await ask(client, paused.id, report="write", unit=None, question="华南为什么低？",
                            approval_id=approval.id)
         assert second.status_code == 409 and second.json()["code"] == "inquiry_busy"
+        background = await client.post(f"/api/runs/{paused.id}/inquiries?background=true",
+                                       json={"report": "write", "question": QUESTION, "approval_id": approval.id})
+        assert background.status_code == 409 and background.json()["code"] == "inquiry_busy"
         # 拒掉的批准不留痕迹：卡仍待审批，没记下签批人
         async with SessionLocal() as session:
             card = await session.get(Approval, approval.id)
