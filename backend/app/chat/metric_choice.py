@@ -89,8 +89,8 @@ def _calendar_text(question: str, hits: Sequence[SemanticMetric]) -> str:
     return text
 
 
-async def choose(session: AsyncSession, question: str, source_ids: Sequence[str],
-                 *, selected: tuple[str, int] | None = None) -> Choice:
+async def visible_metrics(session: AsyncSession, source_ids: Sequence[str], *, question: str = ""):
+    """Use the same active sources and grants for browsing and matching."""
     sources = dict((await session.execute(select(DataSource.id, DataSource.name)
                                          .where(DataSource.enabled.is_(True)))).all())
     if source_ids:
@@ -101,6 +101,12 @@ async def choose(session: AsyncSession, question: str, source_ids: Sequence[str]
     rows = await list_metrics(session)
     allowed = await authorized_metric_source_ids(session, deps.current_principal()) if deps.restricted() else set(sources)
     visible = [r for r in rows if r.source_id in sources and r.source_id in allowed and r.status == "enabled"]
+    return sources, explicit, rows, visible
+
+
+async def choose(session: AsyncSession, question: str, source_ids: Sequence[str],
+                 *, selected: tuple[str, int] | None = None) -> Choice:
+    sources, explicit, rows, visible = await visible_metrics(session, source_ids, question=question)
 
     def confirmed(row: SemanticMetric) -> Choice:
         return Choice(metric=row, explicit_source=sources[row.source_id] if row.source_id in explicit else "",

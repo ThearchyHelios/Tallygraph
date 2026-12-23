@@ -809,6 +809,22 @@ async def _auto_cards(session: Any) -> list[dict[str, Any]]:
     return out
 
 
+async def scoped_cards(session: Any, source_tools: set[str] | None) -> list[dict[str, Any]]:
+    """Limit each published measure to the sources selected for this question."""
+    cards = await _auto_cards(session)
+    if source_tools is None:
+        return cards
+    scoped = []
+    for card in cards:
+        dependencies = card.get("metric_source_tools", {})
+        metrics = [metric for metric in card["metrics"]
+                   if dependencies.get(str(metric["id"]))
+                   and dependencies[str(metric["id"])] <= source_tools]
+        if metrics:
+            scoped.append({**card, "metrics": metrics})
+    return scoped
+
+
 def _auto_hinted(ref: Mapping[str, Any], question_norm: str) -> bool:
     """这句话里点到了这个指标所在的工作流/口径/卡的名字（唯一提示用）。"""
     for phrase in (ref.get("workflow_name"), ref.get("caliber"), ref.get("card_title")):
@@ -1022,19 +1038,7 @@ async def auto_route(session: Any, *, question: str, purpose: str | None = None,
         return None
     purpose = str(purpose or querycore.DEFAULT_PURPOSE)
     permitted = _permitted(allowed)
-    cards = await _auto_cards(session)
-    if source_tools is not None:
-        # Scope applies before clarification as well as execution. Unrelated or removed
-        # databases must not hijack an otherwise exploratory question by metric name.
-        scoped = []
-        for card in cards:
-            dependencies = card.get("metric_source_tools", {})
-            metrics = [metric for metric in card["metrics"]
-                       if dependencies.get(str(metric["id"]))
-                       and dependencies[str(metric["id"])] <= source_tools]
-            if metrics:
-                scoped.append({**card, "metrics": metrics})
-        cards = scoped
+    cards = await scoped_cards(session, source_tools)
     if selected:
         cards = [{**card, "metrics": [metric]} for card in cards for metric in card["metrics"]
                  if PublishedOption.of(card, metric).revision == selected]

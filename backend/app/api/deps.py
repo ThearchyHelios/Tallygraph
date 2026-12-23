@@ -401,6 +401,7 @@ _CHAT_PREFIXES = ("/api/conversations", "/api/chat/turns")
 #: user 角色开了问数据时能用的其余接口：问数据的生成流、读当前助手模型、问数据页选数据源用的数据源名单
 #: （GET /api/datasources/names，只有名字、说明和种类，不含连接信息）
 _CHAT_ROUTES = frozenset({("POST", "/api/copilot/generate-stream"), ("GET", "/api/copilot/model"),
+                          ("POST", "/api/chat/definitions"),
                           ("GET", "/api/datasources/names")})
 
 run_scope = Depends(_run_scope)

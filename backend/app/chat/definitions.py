@@ -1,0 +1,105 @@
+"""Read business definitions through the same grants and revisions as a question."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Sequence
+
+from fastapi import HTTPException
+from pydantic import ValidationError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api import deps
+from app.apps import access, versions
+from app.chat.metric_choice import visible_metrics
+from app.core.artifact_store import canonical_json, content_hash
+from app.db.models_metrics import SemanticMetric
+from app.ledger import business_definition as business, descriptor, nlchange, semantic
+
+UNAVAILABLE = "可用口径已变化，请重新打开口径目录或重新提问。"
+
+
+@dataclass
+class Entry:
+    revision: tuple[str, int]
+    name: str
+    label: str
+    aliases: list[str]
+    unit: str
+    metric: SemanticMetric | None = None
+    published: tuple[str, str, str] | None = None
+
+    @property
+    def ref(self) -> str:
+        # Opaque selector, never an authorization token. Resolve it against live grants on every read.
+        return content_hash(canonical_json(self.revision))
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "ref": self.ref, "name": self.name, "caption": self.label,
+            "kind": "metric" if self.metric else "published", "unit": self.unit,
+            "aliases": list(dict.fromkeys(a for a in self.aliases if a and a != self.name)),
+            "edition": str(self.revision[1]),
+        }
+
+    async def detail(self, session: AsyncSession) -> dict[str, Any]:
+        if self.metric is not None:
+            data = await business.metric_definition(session, self.metric)
+        else:
+            assert self.published
+            workflow_id, card_id, measure = self.published
+            desc = await descriptor.caliber_descriptor(session, workflow_id, self.revision[1], card_id)
+            row = await versions.version_row(session, workflow_id, self.revision[1])
+            if desc is None or row is None:
+                raise HTTPException(409, UNAVAILABLE)
+            data = await business.published_definition(session, desc, row.graph, measure)
+        fields = ("definition", "calculation", "subject", "inclusion", "date_basis", "calendar", "grain",
+                  "source", "owner", "dimensions", "notes")
+        return {**self.summary(), **{key: data[key] for key in fields},
+                "unit": data["unit"] or self.unit, "edition": data["version"] or str(self.revision[1])}
+
+
+async def directory(session: AsyncSession, source_ids: Sequence[str]) -> list[Entry]:
+    """Read the authorized index only. Descriptions are loaded on demand, with no trial or query."""
+    clean = business.safe_text
+    sources, _, _, metrics = await visible_metrics(session, source_ids)
+    entries = []
+    for m in metrics:
+        if clean(m.name):
+            entries.append(Entry((m.id, m.version), clean(m.name), clean(sources[m.source_id]),
+                                 [clean(a) for a in m.aliases or []], clean(m.unit), metric=m))
+    allowed = await access.usable_calibers(session, deps.current_principal()) if deps.restricted() else None
+    if allowed is not None and not allowed:
+        return entries
+    tools = {f"db_query__{name}" for name in sources.values()} if source_ids else None
+    for card in await nlchange.scoped_cards(session, tools):
+        if allowed is not None and (card["workflow_id"], card["version"]) not in allowed:
+            continue
+        for item in card["metrics"]:
+            if not clean(item.get("name")):
+                continue
+            aliases = list(item.get("synonyms") or [])
+            if item.get("semantic") is not None:
+                try:
+                    model = semantic.QuerySemantics.model_validate(item["semantic"])
+                except ValidationError:
+                    continue
+                if not model.enabled:
+                    continue
+                aliases.extend(model.aliases)
+            published = nlchange.PublishedOption.of(card, item)
+            entries.append(Entry(
+                published.revision, clean(item["name"]), clean(card["caliber"]) or clean(card["workflow_name"]),
+                [clean(a) for a in aliases], clean(item.get("unit")),
+                published=(card["workflow_id"], card["card_id"], str(item["id"])),
+            ))
+    return entries
+
+
+async def read(session: AsyncSession, source_ids: Sequence[str], refs: Sequence[str]) -> list[dict[str, Any]]:
+    entries = await directory(session, source_ids)
+    if not refs:
+        return [e.summary() for e in sorted(entries, key=lambda e: (e.name, e.label, e.ref))]
+    chosen = {entry.ref: entry for entry in entries}
+    if len(set(refs)) != len(refs) or any(ref not in chosen for ref in refs):
+        raise HTTPException(409, UNAVAILABLE)
+    return [await chosen[ref].detail(session) for ref in refs]

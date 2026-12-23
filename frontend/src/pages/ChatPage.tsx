@@ -14,6 +14,7 @@ import { createRunDecoder, decodeCopilot, exitLabels, type ExitLabelOf, type Run
 import { catalogPatchesOf } from '../run/catalogPatch'
 import { ChatTurnAttributionBar } from '../run/AttributionFunnelCard'
 import { LedgerTurn } from '../run/LedgerTurn'
+import { DefinitionGuide } from './ledger/DefinitionGuide'
 import { sourceHandles } from '../canvas/nodeDefs'
 import { isComposing, PageHeader, Skeleton, Spinner, StatusBadge, TechDetails, toast } from '../components/ui'
 import { humanizeError } from '../lib/errors'
@@ -92,6 +93,7 @@ export function ChatPage() {
   const trashed = useConversations((s) => (currentId ? s.trash.find((c) => c.id === currentId) : undefined))
   const scopeKey = currentId ?? ''
   const scope = useChat((s) => s.scopes[scopeKey]) ?? NO_SCOPE
+  const definitionSources = useMemo(() => scope.map(s => s.id), [scope])
   const [draft, setDraft] = useState('')
   const [tip, setTip] = useState<string | null>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
@@ -271,6 +273,7 @@ export function ChatPage() {
     <div className="flex min-w-0 flex-wrap items-center gap-1">
       <DepthPicker depth={depth} onChange={setDepth} />
       {scopePicker}
+      <DefinitionGuide sourceIds={definitionSources} />
     </div>
   )
 

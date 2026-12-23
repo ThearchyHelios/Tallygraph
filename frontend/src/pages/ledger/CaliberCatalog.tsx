@@ -23,6 +23,7 @@ import {
   DecomposeJobBanner, MetricEditorModal, MetricSuggestModal, SemanticMetricCardsSection,
 } from './SemanticMetricStudio'
 import { TrialResult, TrialValidation } from './TrialResult'
+import { DefinitionGuide } from './DefinitionGuide'
 import type { FormSchema } from '../../typesApp'
 import type { CaliberDescriptor, CaliberTrialOut, CanonicalEntity } from '../../typesLedger'
 
@@ -264,6 +265,7 @@ export function CaliberCatalog() {
     <div className="flex h-full flex-col" data-caliber-catalog="">
       <PageHeader icon={<Layers size={14} />} title="口径" subtitle="建模发布的指标在原工作区维护，已被引用的独立指标需先核对变更影响"
                   actions={<div className="flex min-w-0 items-center gap-1 overflow-x-auto">
+                    <DefinitionGuide initial={query} />
                     {builder && (
                       <>
                         <button type="button" className="btn btn-xs btn-primary shrink-0" data-metric-create-btn=""

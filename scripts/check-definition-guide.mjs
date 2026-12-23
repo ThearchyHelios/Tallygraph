@@ -1,0 +1,73 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { chromium } from '../frontend/node_modules/playwright-core/index.mjs'
+import { resolveChrome } from './lib/env.mjs'
+
+const [port, out] = process.argv.slice(2)
+assert.match(port, /^\d+$/)
+const url = 'http://127.0.0.1:' + port
+const { password, name, unit, method, subject, sid } = JSON.parse(readFileSync(0, 'utf8'))
+const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN || resolveChrome(), headless: true })
+try {
+  const page = await browser.newPage({ serviceWorkers: 'block' })
+  const errors = []
+  page.on('pageerror', e => errors.push(e.message))
+  await page.route('**/*', r => r.request().url().startsWith(url + '/') ? r.continue() : r.abort())
+  page.setDefaultTimeout(10000)
+  await page.goto(url + '/chat')
+  await page.locator('#login-username').fill('reader')
+  await page.locator('#login-password').fill(password)
+  await page.getByRole('button', { name: '登录', exact: true }).click()
+  await page.locator('[data-scope-chip="' + sid + '"]').click()
+  const dialog = page.getByRole('dialog', { name: '查看与对比口径' })
+  const read = () => page.getByRole('button', { name: '查口径', exact: true }).click()
+  const button = name => dialog.getByRole('button', { name })
+  const editor = await page.request.get(url + '/api/semantic-metrics')
+  assert.equal(editor.status(), 403)
+  await read()
+  const input = dialog.getByRole('searchbox')
+  await input.fill('不存在的名称')
+  await dialog.getByText(/没有匹配的口径/).waitFor()
+  await input.fill('月度核对')
+  await button(/独立指标/).waitFor()
+  assert.equal(await dialog.locator('[aria-pressed]').count(), 2)
+  assert.doesNotMatch(await dialog.innerText(), /内部草案|eligible|biz_day|visitor|SELECT|COUNT\(/i)
+  await button(/独立指标/).click()
+  await button('查看说明').click()
+  const single = dialog.getByRole('table', { name: '口径详情' })
+  const summary = await single.innerText()
+  for (const word of [name, unit, method, subject, '业务发生日', '00:00', '仅计入目录确认的有效记录', '版本 1', '负责人', '未说明']) {
+    assert.ok(summary.includes(word), word + ' missing from ' + summary)
+  }
+  await page.screenshot({ path: join(out, 'definition.png') })
+  await button('返回目录').click()
+  await button(/已发布口径/).click()
+  await button('对比两项').click()
+  const compare = dialog.getByRole('table', { name: '口径逐项对比' })
+  const inclusion = compare.getByRole('row').filter({ hasText: '哪些记录计入' })
+  await inclusion.waitFor()
+  const values = await inclusion.getByRole('cell').allTextContents()
+  assert.deepEqual(values, ['仅计入目录确认的有效记录', '含撤销记录'])
+  await dialog.getByRole('checkbox').check()
+  assert.equal(await compare.getByText('计算方式', { exact: true }).count(), 0)
+  await inclusion.waitFor()
+  await page.screenshot({ path: join(out, 'compare.png') })
+  await page.keyboard.press('Escape')
+  await dialog.waitFor({ state: 'hidden' })
+  await page.reload()
+  await page.setViewportSize({ width: 390, height: 844 })
+  await read()
+  await button(/已发布口径/).click()
+  await button(/独立指标/).click()
+  await button('对比两项').click()
+  await inclusion.waitFor()
+  assert.deepEqual(await inclusion.getByRole('cell').allTextContents(), [...values].reverse())
+  assert.ok(await compare.evaluate(el => el.scrollWidth <= el.clientWidth + 2))
+  assert.ok(await dialog.evaluate(el => el.getBoundingClientRect().right <= innerWidth))
+  assert.doesNotMatch(await dialog.innerText(), /eligible|biz_day|visitor|SELECT|COUNT\(/i)
+  await page.screenshot({ path: join(out, 'mobile.png') })
+  assert.deepEqual(errors, [])
+} finally {
+  await browser.close()
+}

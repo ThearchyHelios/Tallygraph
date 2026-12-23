@@ -101,6 +101,19 @@ async def get_feedback_queue(
     return await list_feedback_queue(session, reason=reason, unhandled_only=unhandled_only, limit=limit, offset=offset)
 
 
+class DefinitionReadIn(BaseModel):
+    datasource_ids: list[str] = Field(default_factory=list)
+    refs: list[str] = Field(default_factory=list, max_length=8)
+
+
+@router.post("/api/chat/definitions")
+async def read_definitions(payload: DefinitionReadIn, session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
+    """Only the current reader's business descriptions, never editable metric payloads."""
+    from app.chat.definitions import read
+
+    return {"items": await read(session, payload.datasource_ids, payload.refs)}
+
+
 @router.post("/api/chat/turns", status_code=202)
 async def start_turn(payload: TurnStartIn, session: AsyncSession = Depends(get_session),
                      x_actor: str | None = Header(default=None)) -> dict[str, Any]:
