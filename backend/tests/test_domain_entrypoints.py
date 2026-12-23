@@ -45,4 +45,10 @@ def test_legacy_object_lookup_requests_a_binding_before_querying(entity):
               "metrics": [{"name": "本期支出", "id": "fees"}]}]
     answer = nlchange._legacy_clarification(cards, f"{entity}的本期支出", {("legacy", 1)})
     assert answer and answer.mode == nlchange.ROUTE_CLARIFY
+    assert not answer.options and not answer.request
+    bound = nlchange._legacy_clarification([{**cards[0], "card_id": "cost"}], f"{entity}的本期支出", {("legacy", 1)})
+    assert bound and bound.mode == nlchange.ROUTE_CLARIFY and not bound.request
+    assert len(bound.options) == 1 and "结算" in bound.options[0].label
+    refused = nlchange._legacy_clarification(cards, f"{entity}的本期支出", set())
+    assert refused and refused.mode == nlchange.ROUTE_REFUSED and not refused.options
     assert nlchange._legacy_clarification(cards, "本期支出的计算方法", None) is None

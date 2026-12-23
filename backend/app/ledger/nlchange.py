@@ -1110,7 +1110,9 @@ def _legacy_clarification(cards: Sequence[Mapping[str, Any]], text: str, permitt
     return Route(ROUTE_CLARIFY, "legacy_semantics_required",
                  "已找到相关旧口径：" + "、".join(names[:6]) +
                  "。这些口径尚未确认对象映射、日期归属或汇总范围，请先在口径工作台完成迁移；本次不会重新找表猜算。",
-                 options=tuple(PublishedOption.of(c, m) for c, m, w in allowed if w == best))
+                 # Old catalog entries can be described before their card has been bound.
+                 options=tuple(PublishedOption.of(c, m) for c, m, w in allowed
+                               if w == best and c.get("card_id") and m.get("id")))
 
 
 async def _semantic_route(session: Any, cards: Sequence[Mapping[str, Any]], text: str,
