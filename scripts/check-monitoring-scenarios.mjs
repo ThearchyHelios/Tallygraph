@@ -209,10 +209,13 @@ try{
  other.setDefaultTimeout(15000)
  other.on('pageerror',e=>errors.push(e.message))
  await other.route('**/*',r=>r.request().url().startsWith(site+'/')?r.continue():r.abort())
+ const loginAs=async name=>{
+   await other.locator('#login-username').fill(name)
+   await other.locator('#login-password').fill(pw)
+   await other.locator('[data-login-form] button[type="submit"]').click()
+ }
  await other.goto(site+'/')
- await other.locator('#login-username').fill("reviewer")
- await other.locator('#login-password').fill(pw)
- await other.locator('[data-login-form] button[type="submit"]').click()
+ await loginAs("reviewer")
  await other.locator('[data-approval-badge]').waitFor()
  assert.equal(await other.evaluate(()=>window.isSecureContext),false)
  const myCount=()=>other.evaluate(async ()=>(await (await fetch('/api/tasks/count')).json()).mine)
@@ -233,6 +236,26 @@ try{
  assert.equal(await otherPanel.evaluate(el=>el.open),true)
  assert.equal(await otherPanel.locator('input[name=maximum], input[name=high]').count(),0)
  assert.equal(new URL(other.url()).searchParams.get('scenarioTask'),receipt.approval_task_id)
+ if (!mfg) {
+   // The same browser can be shared at a shift change. Identity and task must
+   // be checked again when a saved approval link is opened after signing out.
+   const approval=other.url()
+   const reopenAs=async user=>{
+     await other.locator('[data-account]').click()
+     await other.locator('[data-logout]').click()
+     await other.locator('#login-username').waitFor()
+     await other.goto(approval)
+     await loginAs(user)
+     await other.waitForURL(approval)
+     await otherPanel.getByText(/决策凭证 · 修订 1/).waitFor()
+   }
+   await reopenAs('firstadmin')
+   assert.equal(await otherPanel.locator('textarea[name=note]').count(),0)
+   assert.equal(await myCount(),0)
+   await reopenAs('reviewer')
+   assert.equal(await myCount(),1)
+   console.log("saved link retained its task and rechecked both accounts after logout")
+ }
  await otherPanel.locator("textarea[name=note]").fill(mfg?"仅限当前数量、期限与责任范围的合成试验":"本期没有可用资源，暂不采纳")
  const sign=otherPanel.getByRole("button",{name:mfg?"批准本修订":"驳回本修订"})
  let originalKey
