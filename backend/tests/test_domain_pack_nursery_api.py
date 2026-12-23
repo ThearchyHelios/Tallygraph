@@ -98,3 +98,13 @@ async def test_renamed_site_split_overnight_and_revision(iso_env, broken_day):
     assert not (await api("POST", base + "/impact-preview", json={
         "selected_candidate_keys": [metric["candidate_key"]],
     }))["can_publish"]
+    rebuilt = await api("POST", base + "/analyze")
+    assert rebuilt["last_analysis_summary"]["selected_pack"]["version"] == 2
+    await api("POST", base + "/verify", json={})
+    fresh = await api("GET", base)
+    renewed = next(c for c in fresh["candidates"] if c["candidate_key"] == metric["candidate_key"])
+    assert renewed["verification_status"] == "verified", renewed["verification_report"]
+    republished = await api("POST", base + "/publish", json={
+        **publish, "expected_revision": fresh["revision"], "request_id": "nursery-v2",
+    })
+    assert republished["ok"] and republished["snapshot_version"] == 2
