@@ -304,7 +304,11 @@ async function open({ width = 1280, height = 900, state }) {
         state.bp = { ...(state.bp ?? BP), status: 'trialed', last_trial_run_id: 'run_trial' }
         return json({ run_id: 'run_trial', blueprint: state.bp, inputs: { period: '2026-W41' } })
       }
-      if (what === 'preview') return json(state.preview ?? PREVIEW)
+      if (what === 'preview') {
+        state.previewRequested = true
+        if (state.previewGate) await state.previewGate
+        return json(state.preview ?? PREVIEW)
+      }
       if (what === 'instantiate') {
         return json({ blueprint: state.bp ?? BP, app_spec: state.appSpec ?? { format: 'agentlab.app/1', name: '门店周报', pins: [], slots: {},
           entries: [], forms: {}, task_ui: {}, views: {}, pages: [], hooks: [], notify: [] }, problems: [] })
@@ -708,12 +712,23 @@ await section('试运行：横幅、输入、换一期再试、待办、出错',
   // 看板类：「换一期再试」的表单由服务端随预览给（ViewModel.trial.form，blueprints/trial.retry_form：看板类是按条件查看的
   // 条件表单），界面照它画、不自己从骨架里挑；填的期带进试运行
   const board = { bp: READY(), appSpec: BOARD_SPEC, preview: { ...PREVIEW, trial: { ...PREVIEW.trial, form: BOARD_SPEC.forms.start } } }
+  let releasePreview
+  board.previewGate = new Promise((resolve) => { releasePreview = resolve })
   const b = await open({ state: board })
   await b.page.goto(`${WEB}/blueprints/bp_week`)
   await b.page.locator('[data-bp-instantiate]').click()
   await b.page.waitForTimeout(300)
   await b.page.locator('[data-blueprint-trial]').click()
   await b.page.waitForURL(/\/trial\?run=run_trial/, { timeout: 5000 })
+  // 输入先到，预览表单还在路上。此时不能露出字段标识或按无表单提交。
+  try {
+    await b.page.locator('[data-trial="run_trial"]').waitFor({ timeout: 5000 })
+    check('等待预览时不展示输入字段标识，也不能换期重试',
+      await until(() => board.previewRequested) &&
+      await b.page.locator('[data-trial-inputs], [data-trial-retry]').count() === 0)
+  } finally {
+    releasePreview()
+  }
   const bBanner = b.page.locator('[data-trial-banner]')
   await bBanner.waitFor({ timeout: 5000 })
   check('横幅写服务端交回的这次输入（字段按表单写中文名）', (await bBanner.locator('[data-trial-inputs]').innerText()).includes('统计期：2026-W41'),

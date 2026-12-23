@@ -49,9 +49,11 @@ export function TrialSection({ blueprintId }: { blueprintId: string }) {
   const navigate = useNavigate()
   const runId = search.get('run') ?? bp?.last_trial_run_id ?? null
   const pageId = search.get('page') ?? undefined
-  const { data: model, error, reload } = useLoad(
+  const { data: preview, error, reload } = useLoad(
     () => (runId ? api.blueprints.preview(blueprintId, { run: runId, ...(pageId ? { page: pageId } : {}) }) : Promise.resolve(null)),
     [blueprintId, runId, pageId])
+  // 切换运行时上一份预览可能还在。只有当前运行的预览能确定是否需要表单。
+  const model = preview?.trial?.run_id === runId ? preview : null
   const { data: tasks, reload: reloadTasks } = useLoad(
     (signal) => (runId ? api.tasks.list({ run_id: runId, status: 'pending' }, { signal }) : Promise.resolve({ items: [] })),
     [runId])
@@ -78,8 +80,12 @@ export function TrialSection({ blueprintId }: { blueprintId: string }) {
 
   return (
     <div className="space-y-3" data-trial={runId}>
-      <TrialBanner blueprintId={blueprintId} runId={runId} model={model ?? null}
-                   onRetried={(id) => setSearch((prev) => { const next = new URLSearchParams(prev); next.set('run', id); next.delete('page'); return next })} />
+      {model ? (
+        <TrialBanner key={runId} blueprintId={blueprintId} runId={runId} model={model}
+                     onRetried={(id) => setSearch((prev) => { const next = new URLSearchParams(prev); next.set('run', id); next.delete('page'); return next })} />
+      ) : (
+        <p role="status" className="text-xs text-dim">{TRIAL_TEXT.banner}</p>
+      )}
       {failure && (
         <div role="alert" className="rounded-lg border px-3 py-2 text-xs leading-relaxed" data-trial-error=""
              style={{ borderColor: 'color-mix(in srgb, var(--err) 40%, var(--border))', background: 'color-mix(in srgb, var(--err) 6%, transparent)' }}>
@@ -131,7 +137,7 @@ export function TrialSection({ blueprintId }: { blueprintId: string }) {
 
 /** 顶部横幅：数据是真的、不是正式结果；这次的输入；换一期再试 */
 function TrialBanner({ blueprintId, runId, model, onRetried }: {
-  blueprintId: string; runId: string; model: ViewModel | null; onRetried: (runId: string) => void
+  blueprintId: string; runId: string; model: ViewModel; onRetried: (runId: string) => void
 }) {
   const entry = useBlueprint((s) => s.byId[blueprintId])
   const last = entry?.lastTrial?.run_id === runId ? entry.lastTrial : null
