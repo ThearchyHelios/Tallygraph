@@ -4,6 +4,7 @@ import { ApiError } from '../../api/http'
 import { caseApi, type Action, type CaseItem, type Decision, type Rating, type Suggestion } from '../../api/monitoringCases'
 import { Modal } from '../../components/ui'
 import { formatDateTime } from '../../lib/format'
+import { monitoringRequestKey } from './monitoringRequestKey'
 
 const operations = {
   review: '现场复核', submit: '提交审核', approve: '审核发布', reject: '驳回重改', revise: '修订方法',
@@ -36,7 +37,7 @@ function DecisionDialog({ action, close, save, reload, children }: {
     event.preventDefault()
     const form = new FormData(event.currentTarget)
     const serialized = JSON.stringify(Object.fromEntries(form))
-    if (serialized !== last.current.data) last.current = { data: serialized, key: crypto.randomUUID() }
+    if (serialized !== last.current.data) last.current = { data: serialized, key: monitoringRequestKey() }
     setPending(true)
     try {
       await save(form, last.current.key)

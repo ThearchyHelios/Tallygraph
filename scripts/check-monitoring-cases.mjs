@@ -9,23 +9,42 @@ const [port, out, actor, run] = process.argv.slice(2)
 const password = process.env.CASE_TEST_PASSWORD
 delete process.env.CASE_TEST_PASSWORD
 assert(/^\d+$/.test(port) && run && password)
-const base = 'http://127.0.0.1:' + port
-const headers = { 'X-AgentLab-Request': '1' }
-const browser = await chromium.launch({ executablePath: resolveChrome(), headless: true })
+// Exercise the HTTP intranet path. Chromium treats 127.0.0.1 as a secure
+// context even on HTTP, which masks APIs unavailable on a site hostname.
+const base = 'http://reviews.test:' + port
+const browser = await chromium.launch({
+  executablePath: resolveChrome(), headless: true,
+  args: ['--host-resolver-rules=MAP reviews.test 127.0.0.1', '--no-proxy-server'],
+})
 const errors = []
 const log = { browser: browser.version(), run }
+function request(page, path, method = 'GET', data) {
+  return page.evaluate(async ({ path, method, data }) => {
+    const response = await fetch(path, {
+      method, headers: { 'X-AgentLab-Request': '1', 'Content-Type': 'application/json' },
+      body: JSON.stringify(data),
+    })
+    return { status: response.status, body: await response.json() }
+  }, { path, method, data })
+}
 async function open(user) {
   const page = await browser.newPage({ viewport: { width: 1440, height: 990 }, serviceWorkers: 'block' })
   page.setDefaultTimeout(7000)
-  page.on('pageerror', e => errors.push(e.name))
+  page.on('pageerror', e => { errors.push(e.name); console.error(e.message) })
   await page.route('**/*', route => {
     if (route.request().url().startsWith(base + '/')) return route.continue()
     errors.push('outside')
     return route.abort()
   })
-  const login = await page.request.post(base + '/api/auth/login', { headers, data: { username: user, password } })
-  assert.equal(login.status(), 200)
-  await page.goto(base + '/monitoring/reviews')
+  await page.goto(base + '/monitoring')
+  await page.locator('#login-username').fill(user)
+  await page.locator('#login-password').fill(password)
+  await page.locator('[data-login-form] button[type="submit"]').click()
+  await page.waitForURL(base + '/monitoring')
+  await page.getByRole('navigation', { name: '智能监控子导航' }).getByRole('link', { name: '复核记录' }).click()
+  await page.waitForURL(base + '/monitoring/reviews')
+  assert.equal(await page.evaluate(() => window.isSecureContext), false)
+  log.intranetLogin = true
   return page
 }
 const button = (p, name) => p.getByRole('button', { name, exact: true })
@@ -100,11 +119,11 @@ try {
   await manager.getByText('审核记录').click()
   await manager.getByText(/确认来源和反例完整/).waitFor()
   await manager.getByRole('article').filter({ hasText: '已发布' }).screenshot({ path: join(out, 'approval.png') })
-  const next = await page.request.post(base + '/api/monitoring/checks?background=false', {
-    headers, data: { metric_key: draft.source.metric_key, scope: draft.source.scope, ...JSON.parse(process.env.CASE_TEST_INPUT) },
+  const next = await request(page, '/api/monitoring/checks?background=false', 'POST', {
+    metric_key: draft.source.metric_key, scope: draft.source.scope, ...JSON.parse(process.env.CASE_TEST_INPUT),
   })
-  assert.equal(next.status(), 200)
-  const target = (await next.json()).diagnosis_run_id
+  assert.equal(next.status, 200)
+  const target = next.body.diagnosis_run_id
   await page.goto(base + '/monitoring/checks/' + target)
   await page.getByRole('link', { name: '查看现场复核与案例' }).click()
   await page.getByText('本次核查可参考的方法').waitFor()
@@ -118,17 +137,17 @@ try {
   await manager.reload()
   await manager.getByText(/已撤回 · v4/).waitFor()
   log.publication = { target, revision: published.revision, harmfulRetired: true, authorCannotApprove: true }
-  const people = await (await manager.request.get(base + '/api/users')).json()
+  const people = (await request(manager, '/api/users')).body
   const owner = (people.items ?? people).find(u => u.username === actor)
   assert(owner)
-  const revoked = await manager.request.patch(base + '/api/users/' + owner.id, { headers, data: { role: 'user' } })
-  assert.equal(revoked.status(), 200)
+  const revoked = await request(manager, '/api/users/' + owner.id, 'PATCH', { role: 'user' })
+  assert.equal(revoked.status, 200)
   await button(page, '刷新案例').click()
   await card.waitFor({ state: 'detached' })
   await page.reload()
   await page.waitForLoadState('networkidle')
   assert.equal(await start.count(), 0)
-  assert.equal((await page.request.get(base + '/api/monitoring/cases')).status(), 403)
+  assert.equal((await request(page, '/api/monitoring/cases')).status, 403)
   log.revoked = true
   assert.deepEqual(errors, [])
   log.pageErrors = 0

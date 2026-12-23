@@ -4,6 +4,7 @@ import { ClipboardCheck, RefreshCw } from 'lucide-react'
 import { ApiError } from '../../api/http'
 import { caseApi, type AvailableSource, type CaseHint, type CaseMaterial, type CaseItem, type ReviewDetails, type ReviewQueue } from '../../api/monitoringCases'
 import { Decisions, Methods } from './CaseDecisions'
+import { monitoringRequestKey } from './monitoringRequestKey'
 import { Modal } from '../../components/ui'
 import { formatDateTime } from '../../lib/format'
 
@@ -99,7 +100,7 @@ function Review({ queue, onClose, onSaved, onStale }: {
         ? { ...selected.current, confirmed: true, metric_impact: form.get('metric_impact') } : null,
     }
     const body = JSON.stringify(data)
-    if (last.current.body !== body) last.current = { body, key: crypto.randomUUID() }
+    if (last.current.body !== body) last.current = { body, key: monitoringRequestKey() }
     setSaving(true)
     try {
       await caseApi.review(source.incident_id, data, last.current.key)
