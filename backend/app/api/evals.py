@@ -1370,8 +1370,9 @@ async def signals(days: int = 30, points: int = 6, session: AsyncSession = Depen
         since = until - span
         trend.append(_point(await compute_stats(session, since=since, until=until, principal=principal), since, until))
     since = now - span
+    # 与趋势里的 E3 共用左闭右开的统计窗口，计算趋势期间新到的问题留到下次刷新。
     questions = [q for q in await recent_questions(session, principal, limit=QUESTION_LIMIT)
-                 if q.at is None or q.at >= since]
+                 if q.at is None or since <= q.at < now]
     clusters = []
     for c in await cluster_questions(questions) if questions else []:
         if c.count < REPEAT_RUNS:

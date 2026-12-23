@@ -158,43 +158,80 @@ async def test_a_preview_touching_a_masked_column_is_refused(client, tmp_path):
         await drop_source(sid)
 
 
-async def _asked(question: str, n: int, *, origin: str = "chat") -> list[str]:
-    async with SessionLocal() as session:
-        conv = Conversation(kind="chat", title="虚构对话")
-        session.add(conv)
-        await session.flush()
-        ids = []
-        for i in range(n):
-            run = Run(workflow_name="问数据", status="succeeded", graph={}, input={"question": question},
-                      origin_kind=origin, run_class="exploratory")
-            session.add(run)
+@pytest.fixture
+async def asked():
+    conversations, runs = [], []
+
+    async def add(question: str, n: int, *, origin: str = "chat", at=None) -> list[str]:
+        async with SessionLocal() as session:
+            conv = Conversation(kind="chat", title="虚构对话", created_at=at or utcnow())
+            session.add(conv)
             await session.flush()
-            session.add(ConversationTurn(conversation_id=conv.id, seq=i, question=question, run_id=run.id,
-                                         status="done"))
-            ids.append(run.id)
+            conversations.append(conv.id)
+            ids = []
+            for i in range(n):
+                when = at or utcnow()
+                run = Run(workflow_name="问数据", status="succeeded", graph={}, input={"question": question},
+                          origin_kind=origin, run_class="exploratory", created_at=when)
+                session.add(run)
+                await session.flush()
+                session.add(ConversationTurn(conversation_id=conv.id, seq=i, question=question, run_id=run.id,
+                                             status="done", created_at=when))
+                ids.append(run.id)
+            await session.commit()
+            runs.extend(ids)
+            return ids
+
+    yield add
+    async with SessionLocal() as session:
+        await session.execute(delete(ConversationTurn).where(ConversationTurn.conversation_id.in_(conversations)))
+        await session.execute(delete(Conversation).where(Conversation.id.in_(conversations)))
+        await session.execute(delete(Run).where(Run.id.in_(runs)))
         await session.commit()
-        return ids
 
 
-async def test_signals_give_criteria_trend_and_repeated_question_clusters(client):
-    question = f"虚构门店 {uuid.uuid4().hex[:6]} 上周的销售额是多少？"
-    runs = await _asked(question, 3)
-    eval_question = f"虚构评测题 {uuid.uuid4().hex[:6]} 本月退款率？"
-    await _asked(eval_question, 3, origin="eval")
-    got = (await client.get("/api/evals/signals", params={"days": 30, "points": 3})).json()
+async def test_signals_give_criteria_trend_and_repeated_question_clusters(client, asked, monkeypatch):
+    from app.api import evals
+
+    # 问题按相似度而非字面聚类，随机店号不能隔离同一测试库里更早的销售问题。用独立的三个窗口。
+    now = utcnow() + timedelta(days=120)
+    monkeypatch.setattr(evals, "utcnow", lambda: now)
+    question = "虚构门店上周的销售额是多少？"
+    await asked(question, 2, at=now - timedelta(days=31))
+    runs = await asked(question, 3, at=now - timedelta(days=30))
+    eval_question = "虚构评测题本月退款率？"
+    await asked(eval_question, 3, origin="eval", at=now - timedelta(days=1))
+    # 本次统计开始时刻及之后的新问题不能进入已经截止的窗口。
+    await asked(question, 1, at=now)
+    await asked(question, 1, at=now + timedelta(seconds=1))
+    params = {"days": 30, "points": 3}
+    response = await client.get("/api/evals/signals", params=params)
+    assert response.status_code == 200, response.text
+    got = response.json()
     assert [c["band"] for c in got["criteria"]["e1"]] == ["route", "normalize", "reconcile"]
     assert got["criteria"]["e3"][0]["at_least"] == 0.2
     assert len(got["trend"]) == 3 and got["current"] == got["trend"][-1]
     assert got["trend"][0]["until"] <= got["trend"][1]["since"] or got["trend"][0]["until"] == got["trend"][1]["since"]
     assert got["current"]["e3"]["n"] >= 3 and got["current"]["e3"]["band"] in ("worth", "not_yet")
+    assert [point["e3"]["n"] for point in got["trend"]] == [0, 2, 3]
+    assert got["questions"] == got["current"]["e3"]["n"] == 3
+    assert got["current"]["e3"]["share"] == 1 and got["current"]["e3"]["band"] == "worth"
     mine = [c for c in got["clusters"] if c["representative"] == question]
     assert mine and mine[0]["count"] == 3 and mine[0]["run_id"] in runs, got["clusters"]
+    assert {m["run_id"] for m in mine[0]["members"]} == set(runs)
     assert not [c for c in got["clusters"] if c["representative"] == eval_question], "评测运行不进问题类"
     assert got["threshold"] == 3 and got["embedder"]
+    near = "虚构门店上周销售额是多少？"
+    [latest] = await asked(near, 1, at=now - timedelta(seconds=1))
+    updated = (await client.get("/api/evals/signals", params=params)).json()
+    [cluster] = updated["clusters"]
+    assert updated["questions"] == updated["current"]["e3"]["n"] == cluster["count"] == 4
+    assert cluster["run_id"] == latest and cluster["representative"] == near
+    assert {m["run_id"] for m in cluster["members"]} == {*runs, latest}
     assert (await client.get("/api/evals/signals", params={"days": 0})).status_code == 422
 
 
-async def test_one_visit_to_the_signals_tab_embeds_each_question_once(client, monkeypatch):
+async def test_one_visit_to_the_signals_tab_embeds_each_question_once(client, monkeypatch, asked):
     """「口径命中与重复度」页签一次打开：/signals 按窗口调 compute_stats（每个窗口都聚一次问题），页面另调 /ledger/stats——
     同一句问题原文不管在几个窗口、几个接口里出现，都只取一次向量；再打开一遍一次都不取（配了远程向量模型时每取一次都花钱）。
     两个接口同时到（页面是并行取的）也一样。"""
@@ -212,14 +249,14 @@ async def test_one_visit_to_the_signals_tab_embeds_each_question_once(client, mo
 
     monkeypatch.setattr(embeddings, "embed_texts", counting)
     mark = uuid.uuid4().hex[:6]
-    asked = [f"虚构门店 {mark} 第 {i} 问的销售额是多少？" for i in range(3)]
-    for question in asked:
-        await _asked(question, 3)
+    questions = [f"虚构门店 {mark} 第 {i} 问的销售额是多少？" for i in range(3)]
+    for question in questions:
+        await asked(question, 3)
     a, b = await asyncio.gather(client.get("/api/evals/signals", params={"days": 30, "points": 6}),
                                 client.get("/api/ledger/stats"))
     assert a.status_code == 200 and b.status_code == 200
     mine = {t: n for t, n in seen.items() if mark in t}
-    assert set(mine) == set(asked) and set(mine.values()) == {1}, mine
+    assert set(mine) == set(questions) and set(mine.values()) == {1}, mine
     assert sum(c["count"] for c in a.json()["clusters"] if mark in c["representative"]) >= 9, "聚类照旧：九次提问都在"
     seen.clear()
     await client.get("/api/evals/signals", params={"days": 30, "points": 6})
