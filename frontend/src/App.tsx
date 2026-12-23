@@ -33,6 +33,7 @@ const SettingsPage = lazy(() => import('./pages/SettingsPage').then((module) => 
 const SchedulesPage = lazy(() => import('./pages/schedules/SchedulesPage').then((module) => ({ default: module.SchedulesPage })))
 const EvalsPage = lazy(() => import('./pages/evals/EvalsPage').then((module) => ({ default: module.EvalsPage })))
 const CaliberCatalog = lazy(() => import('./pages/ledger/CaliberCatalog').then((module) => ({ default: module.CaliberCatalog })))
+const DefinitionDirectory = lazy(() => import('./pages/ledger/DefinitionGuide').then(m => ({ default: m.DefinitionDirectory })))
 const CaliberDrafts = lazy(() => import('./pages/ledger/CaliberDrafts').then((module) => ({ default: module.CaliberDrafts })))
 const DecisionsHome = lazy(() => import('./pages/decisions/DecisionsHome').then((module) => ({ default: module.DecisionsHome })))
 const DecisionsOverview = lazy(() => import('./pages/decisions/DecisionsOverview').then((module) => ({ default: module.DecisionsOverview })))
@@ -325,6 +326,7 @@ async function loadShellComponent(): Promise<{ default: ComponentType }> {
                 <Route path="/evals/:section" element={<EvalsPage />} />
                 <Route path="/evals/:section/:id" element={<EvalsPage />} />
                 <Route path="/ledger/calibers" element={<CaliberCatalog />} />
+                <Route path="/metrics" element={<DefinitionDirectory />} />
                 {/* 从业务文档起草口径：草稿只到定义为止，取数路径接一次真实运行 */}
                 <Route path="/ledger/drafts" element={<CaliberDrafts />} />
                 {/* 企业决策智能：统一入口、管理概览、路径 A 假设推演工作表、受管模型库与路径 B 决策详情 */}
@@ -400,6 +402,7 @@ async function loadShellComponent(): Promise<{ default: ComponentType }> {
     if (personalAppsOn(me) && pathname.startsWith('/blueprints/')) return null
     // 企业决策审批深链：普通审批人可从待办卡直达单笔决策的审批与证据视图
     if (pathname.startsWith('/decisions/')) return null
+    if (pathname === '/metrics' && (me?.user_can_chat || me?.can_review_definitions)) return null
     const ok = visiblePages(me).some((p) => pathname === p.to || pathname.startsWith(`${p.to}/`))
     return ok ? null : '/apps'
   }

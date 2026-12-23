@@ -39,3 +39,9 @@ Check direction, unit, magnitude, consecutive observations and recovery before s
 Start with a metric and explicitly confirm the scope. Both the form and the save operation check the version selected from the directory. Changing the schedule preserves the historical window, asymmetric thresholds, fixed bounds, notifications and diagnosis limits. Check the unit when changing rules. Empty required numbers and invalid schedules block saving.
 
 Replay the active and proposed versions over the same dates and objects in full mode. Drafts and saved versions are separate. If differences are unexpected, keep the active version and correct the draft.
+
+## Metric directory and task links
+
+Search by business name or alias in Metrics. Compare uses, exceptions, source, version and owner. Copy the current link to return to a selection or comparison. Bringing a metric to chat requires sending the question. Tracking requires setting a scope and rule. Submit feedback, review guidance or open the authorized source editor.
+
+Compare two namesakes, propose a change and switch to a reviewer. Opening a stale link should request a fresh selection. The previous definitions route is still available.

@@ -15,7 +15,7 @@ import { catalogPatchesOf } from '../run/catalogPatch'
 import { ChatTurnAttributionBar } from '../run/AttributionFunnelCard'
 import { LedgerTurn } from '../run/LedgerTurn'
 import { DefinitionChoices, DefinitionGuide, definitionLabel } from './ledger/DefinitionGuide'
-import type { BusinessDefinition } from '../api/businessDefinitions'
+import { businessDefinitions, type BusinessDefinition } from '../api/businessDefinitions'
 import { sourceHandles } from '../canvas/nodeDefs'
 import { isComposing, PageHeader, Skeleton, Spinner, StatusBadge, TechDetails, toast } from '../components/ui'
 import { humanizeError } from '../lib/errors'
@@ -126,14 +126,39 @@ export function ChatPage() {
     requestAnimationFrame(() => focusOnArrival(inputRef.current))
   }, [initialQuery, searchParams, setSearchParams])
 
+  const incomingDefinition = searchParams.get('definition')
+  useEffect(() => {
+    if (!incomingDefinition || conversationId || initialQuery) return
+    let active = true
+    setChosen(undefined)
+    businessDefinitions.describe(definitionSources, [incomingDefinition]).then(({items}) => {
+      if (!active) return
+      const item = items.find(d => d.ref === incomingDefinition)
+      if (!item) throw new Error()
+      setChosen(item)
+      setDraft(text => text.trim() || item.name)
+      setTip('已带入指定口径，请确认时间和范围后发送。')
+      requestAnimationFrame(() => focusOnArrival(inputRef.current))
+    }).catch(() => {
+      if (active) setTip('所选口径已变更或不可用，请在当前范围内重新选择。')
+    }).finally(() => {
+      if (!active) return
+      prefilledQueryRef.current = incomingDefinition
+      const next = new URLSearchParams(searchParams)
+      next.delete('definition')
+      setSearchParams(next, {replace: true})
+    })
+    return () => { active = false }
+  }, [incomingDefinition, initialQuery, conversationId, definitionSources, searchParams, setSearchParams])
+
   // /chat 不带 id：落到上次那个，没有就列表第一条。用 replace 而不是 push，
   // 否则按后退会回到这个空壳地址、又被弹回来，人就卡在这儿出不去了
   useEffect(() => {
-    if (conversationId || listLoading || !list.length || initialQuery || prefilledQueryRef.current) return
+    if (conversationId || listLoading || !list.length || initialQuery || incomingDefinition || prefilledQueryRef.current) return
     const last = lastVisited()
     const target = list.find((c) => c.id === last)?.id ?? list[0].id
     navigate(`/chat/${target}`, { replace: true })
-  }, [conversationId, listLoading, list, navigate, initialQuery])
+  }, [conversationId, listLoading, list, navigate, initialQuery, incomingDefinition])
 
   // 地址指着一个不存在的对话（被删了、链接过期了）。不能白屏，也不能一声不响
   // 地跳走——点开一个链接却到了别的地方，得让人知道为什么。

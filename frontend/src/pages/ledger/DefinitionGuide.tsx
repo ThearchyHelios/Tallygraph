@@ -1,9 +1,12 @@
 import { useEffect, useState } from 'react'
 import { BookOpen, Check, ChevronLeft, Search } from 'lucide-react'
+import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import clsx from 'clsx'
 import { businessDefinitions, type BusinessDefinition, type DefinitionSummary } from '../../api/businessDefinitions'
-import { DefinitionMaintenance } from './DefinitionMaintenance'
-import { Modal, Spinner } from '../../components/ui'
+import { DefinitionMaintenance, Impact } from './DefinitionMaintenance'
+import { Modal, PageHeader, Spinner } from '../../components/ui'
+import { useAtLeast, usePrincipal } from '../../store/auth'
+import { modelingMetricLink } from '../modeling/metricTarget'
 
 const fields = [
   ['inclusion', '哪些记录计入'], ['subject', '统计对象'], ['calculation', '计算方式'], ['unit', '单位'],
@@ -12,8 +15,42 @@ const fields = [
   ['example', '正例'], ['counterexample', '反例'], ['original_definition', '原有说明'], ['original_owner', '原有负责人'], ['source', '数据来源'], ['owner', '负责人'], ['notes', '使用说明'],
 ] as const
 
-export function definitionLabel(d: Pick<DefinitionSummary, 'kind' | 'caption' | 'edition' | 'revision_number'>) {
-  return (d.kind === 'published' ? '已发布口径' : '独立指标') + (d.caption ? ' · ' + d.caption : '') + ' · 版本 ' + d.edition + (d.revision_number ? ' · 修订 ' + d.revision_number : '')
+export function definitionLabel(d: Pick<DefinitionSummary, 'kind' | 'origin' | 'release_level' | 'caption' | 'edition' | 'revision_number'>) {
+  // Historical answers can lack ownership metadata. Do not infer that those metrics are independent.
+  const source = d.kind === 'published' ? '工作流已发布口径'
+    : d.origin === 'modeling' ? '建模发布的指标' : d.origin === 'independent' ? '独立指标' : '指标'
+  const level = d.release_level === 'governed' ? '受管发布' : d.release_level === 'published'
+    ? '普通发布' : d.release_level === 'unknown' ? '发布级别未记录' : ''
+  return [source, level, d.caption, '版本 ' + d.edition, d.revision_number && '修订 ' + d.revision_number]
+    .filter(Boolean).join(' · ')
+}
+
+function DefinitionActions({item, edit}: {item: BusinessDefinition; edit: () => void}) {
+  const management = useAtLeast('builder') ? item.management : undefined
+  return <section data-definition-actions="" className="space-y-2 rounded-lg border bg-panel p-3 text-xs leading-relaxed">
+    <div className="flex flex-wrap items-center gap-2">
+      <span className="mr-auto font-medium">
+        {item.can_publish_guidance ? '可审核和发布业务说明' : '可提出业务说明修改建议'}
+      </span>
+      <button className="btn btn-xs" type="button" onClick={edit}>维护口径</button>
+      {management && ('workspace_id' in management
+        ? <Link className="btn btn-xs" to={modelingMetricLink(management.workspace_id, {
+            key: management.metric_key, version: Number(item.edition),
+          })}>前往建模维护</Link>
+        : 'workflow_id' in management
+          ? <Link className="btn btn-xs" to={'/studio/' + encodeURIComponent(management.workflow_id)}>打开原工作流</Link>
+          : <Link className="btn btn-xs" to={'/ledger/calibers?' + new URLSearchParams({
+              metric: management.metric_id, version: item.edition,
+            })}>管理指标卡片</Link>)}
+      {item.can_monitor && <Link className="btn btn-xs" to={'/monitoring/watches?create=1&definition=' + encodeURIComponent(item.ref)}>
+        新建监控
+      </Link>}
+    </div>
+    {item.impact && <div className="text-dim"><Impact impact={item.impact}/></div>}
+    {management && 'workflow_id' in management && (
+      <p className="text-dim">原工作流打开的是编辑草稿。请核对当前发布版本，修改计算后需重新发布。</p>
+    )}
+  </section>
 }
 
 export function DefinitionComparison({ items, compact = false }: { items: BusinessDefinition[]; compact?: boolean }) {
@@ -145,8 +182,15 @@ export function DefinitionChoices({ turnId, options, disabled, choose }: {
 
 type UseDefinition = (item: BusinessDefinition) => void
 
-function GuideContents({ sourceIds, initial, onChoose }: {
-  sourceIds: string[]; initial: string; onChoose?: UseDefinition
+type DirectoryView = {
+  refs: string[]
+  editing: boolean
+  pending: boolean
+  open: (query: string, pending: boolean, refs: string[], editing: boolean) => void
+}
+
+function GuideContents({ sourceIds, initial, onChoose, page }: {
+  sourceIds: string[]; initial: string; onChoose?: UseDefinition; page?: DirectoryView
 }) {
   const [query, setQuery] = useState(initial)
   const [index, setIndex] = useState<DefinitionSummary[]>()
@@ -154,8 +198,9 @@ function GuideContents({ sourceIds, initial, onChoose }: {
   const [details, setDetails] = useState<BusinessDefinition[]>()
   const [failed, setFailed] = useState(false)
   const [reload, setReload] = useState(0)
-  const [editing, setEditing] = useState(false)
-  const [reading, setReading] = useState<string[]>()
+  const [editing, setEditing] = useState(page?.editing ?? false)
+  const [reading, setReading] = useState<string[] | undefined>(page?.refs.length ? page.refs : undefined)
+  const [pending, setPending] = useState(page?.pending ?? false)
 
   useEffect(() => {
     let active = true
@@ -176,11 +221,16 @@ function GuideContents({ sourceIds, initial, onChoose }: {
     return () => { active = false }
   }, [sourceIds, reading, reload])
 
-  const back = () => {
+  const open = (refs: string[], edit = false) => {
+    if (page) return page.open(query, pending, refs, edit)
     setDetails(undefined)
+    setEditing(edit)
+    setReading(refs.length ? refs : undefined)
+  }
+  const back = () => {
     setIndex(undefined)
-    setReading(undefined)
     setReload(n => n + 1)
+    open([])
   }
   if (failed) return (
     <div role="alert" className="space-y-3 py-4 text-sm">
@@ -190,17 +240,14 @@ function GuideContents({ sourceIds, initial, onChoose }: {
   )
   if (reading ? !details : !index) return <div className="flex items-center gap-2 p-5 text-sm" role="status"><Spinner size={14} />正在核对可用口径…</div>
   if (editing && details) return (
-    <DefinitionMaintenance sourceIds={sourceIds} initial={details[0]} onBack={ref => {
-      setEditing(false)
-      setDetails(undefined)
-      setReading([ref])
-    }} />
+    <DefinitionMaintenance sourceIds={sourceIds} initial={details[0]} onBack={ref => open([ref])} />
   )
   if (reading && details) return (
     <>
       <button className="btn btn-xs mb-3" type="button" onClick={back}><ChevronLeft size={13} />返回目录</button>
-      {details.length === 1 && <button className="btn btn-xs mb-3 ml-2" type="button"
-        onClick={() => setEditing(true)}>维护口径</button>}
+      {details.length === 1 && <div className="mb-3">
+        <DefinitionActions item={details[0]} edit={() => page ? open(reading, true) : setEditing(true)} />
+      </div>}
       <DefinitionComparison items={details} />
       {onChoose && (
         <div className="mt-3 space-y-2 text-xs">
@@ -221,7 +268,7 @@ function GuideContents({ sourceIds, initial, onChoose }: {
     </>
   )
   const needle = query.trim().normalize('NFKC').toLowerCase()
-  const shown = (index ?? []).filter(d => [d.name, d.caption, ...d.aliases].some(
+  const shown = (index ?? []).filter(d => (!pending || d.pending) && [d.name, d.caption, ...d.aliases].some(
     word => word.normalize('NFKC').toLowerCase().includes(needle)))
   return (
     <div className="space-y-3 text-xs">
@@ -233,18 +280,27 @@ function GuideContents({ sourceIds, initial, onChoose }: {
                  aria-label="搜索业务口径" placeholder="搜索名称、别名或来源" value={query} onChange={e => setQuery(e.target.value)} />
         </label>
         {selected.length > 0 && <button type="button" className="btn btn-xs" onClick={() => setSelected([])}>清除选择</button>}
-        <button type="button" className="btn btn-sm btn-primary" disabled={!selected.length} onClick={() => setReading(selected)}>
+        {page && <label className="flex items-center gap-1.5">
+          <input type="checkbox" checked={pending} onChange={e => {
+            setPending(e.target.checked)
+            setSelected([])
+          }} />
+          只看待审核（{index?.filter(d => d.pending).length}）
+        </label>}
+        <button type="button" className="btn btn-sm btn-primary" disabled={!selected.length} onClick={() => open(selected)}>
           {selected.length === 2 ? '对比两项' : '查看说明'}
         </button>
       </div>
       <div role="status" className="text-dim">找到 {shown.length} 项 · 已选 {selected.length} 项</div>
-      <div className="max-h-[49vh] divide-y overflow-y-auto rounded-lg border">
-        {!shown.length && <p className="p-4 text-center text-dim">{needle ? '没有匹配的口径，请换个名称或清空搜索。' : '当前范围没有可用的口径，请联系维护者确认授权。'}</p>}
+      <div className={clsx('divide-y overflow-y-auto rounded-lg border bg-panel', !page && 'max-h-[49vh]')}>
+        {!shown.length && <p className="p-4 text-center text-dim">{needle ? '没有匹配的口径，请换个名称或清空搜索。' :
+          pending ? '当前没有待审核的建议。' : '当前范围没有可用的口径，请联系维护者确认授权。'}</p>}
         {shown.map(d => {
           const active = selected.includes(d.ref)
           return (
-            <button type="button" key={d.ref} aria-pressed={active} disabled={!active && selected.length === 2}
-                    className={clsx('flex w-full items-center gap-3 p-3 text-left hover:bg-soft disabled:opacity-60', active && 'bg-accent-soft')}
+            <div key={d.ref} className="flex items-center">
+            <button type="button" aria-pressed={active} disabled={!active && selected.length === 2}
+                    className={clsx('flex min-w-0 flex-1 items-center gap-3 p-3 text-left hover:bg-soft disabled:opacity-60', active && 'bg-accent-soft')}
                     onClick={() => setSelected(current => active ? current.filter(x => x !== d.ref) : [...current, d.ref])}>
               <span className={clsx('flex size-4 shrink-0 items-center justify-center rounded border', active && 'text-[var(--accent)]')}>
                 {active && <Check size={12} aria-hidden />}
@@ -254,6 +310,10 @@ function GuideContents({ sourceIds, initial, onChoose }: {
                 <span className="mt-0.5 block text-dim">{definitionLabel(d)}{d.aliases.length > 0 && ' · 又称' + d.aliases.join('、')}</span>
               </span>
             </button>
+            {page && <button type="button" className="btn btn-xs mr-2 shrink-0" onClick={() => open([d.ref])}>
+              查看详情
+            </button>}
+            </div>
           )
         })}
       </div>
@@ -262,6 +322,39 @@ function GuideContents({ sourceIds, initial, onChoose }: {
 }
 
 const ALL_SOURCES: string[] = []
+
+/** Uses the same scoped read and maintenance calls as the question dialog, including on a deep link. */
+export function DefinitionDirectory() {
+  const [params, setParams] = useSearchParams()
+  const navigate = useNavigate()
+  const builder = useAtLeast('builder')
+  const principal = usePrincipal()
+  const refs = params.getAll('ref')
+  const view: DirectoryView = {
+    refs, editing: refs.length === 1 && params.get('action') === 'maintain', pending: params.get('pending') === '1',
+    open: (q, pending, selected, editing) => {
+      const next = new URLSearchParams()
+      if (q) next.set('q', q)
+      if (pending) next.set('pending', '1')
+      for (const ref of selected) next.append('ref', ref)
+      if (editing) next.set('action', 'maintain')
+      setParams(next, {replace: view.editing})
+    },
+  }
+  return <div className="flex h-full min-w-0 flex-col" data-definition-directory="">
+    <PageHeader icon={<BookOpen size={14} />} title="指标目录" subtitle="按当前权限查看可用指标和业务口径"
+      actions={builder && <Link className="btn btn-xs" to="/ledger/calibers">指标管理</Link>} />
+    <div className="min-h-0 flex-1 overflow-y-auto">
+      <div className="mx-auto max-w-4xl p-3 sm:p-5">
+        <GuideContents key={JSON.stringify([principal?.username, principal?.role, params.toString()])}
+          sourceIds={ALL_SOURCES} initial={params.get('q') ?? ''} page={view}
+          onChoose={builder || principal?.user_can_chat
+            ? item => navigate('/chat?definition=' + encodeURIComponent(item.ref)) : undefined} />
+      </div>
+    </div>
+  </div>
+}
+
 export function DefinitionGuide({ sourceIds = ALL_SOURCES, initial = '', onChoose }: {
   sourceIds?: string[]; initial?: string; onChoose?: UseDefinition
 }) {

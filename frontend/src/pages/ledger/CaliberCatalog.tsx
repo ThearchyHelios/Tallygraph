@@ -3,10 +3,10 @@
  *
  * 1. 语义指标卡片（SemanticMetric）：区分建模发布、已有引用与独立维护，直接绑定数据源、物理表、聚合 SQL 表达式、时间列与标准业务实体维度，
  *    保存后自动接入问数页「快速直查」与 metric_query 工具；支持在线试算与从数据目录 / 业务文档批量提取。
- * 2. 工作流受管口径（CaliberDescriptor）：固定工作流版本@口径卡，用于多步编排与正式出具对账。
+ * 2. 工作流口径卡（CaliberDescriptor）：固定工作流版本与口径卡，按实际发布级别显示出具能力。
  */
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { Check, ChevronDown, Layers, Network, Play, Plus, RefreshCw, Search, Sparkles, X, Zap } from 'lucide-react'
 import clsx from 'clsx'
 import { api } from '../../api/client'
@@ -23,7 +23,7 @@ import {
   DecomposeJobBanner, MetricEditorModal, MetricSuggestModal, SemanticMetricCardsSection,
 } from './SemanticMetricStudio'
 import { TrialResult, TrialValidation } from './TrialResult'
-import { DefinitionGuide } from './DefinitionGuide'
+import { DefinitionDirectory, DefinitionGuide } from './DefinitionGuide'
 import type { FormSchema } from '../../typesApp'
 import type { CaliberDescriptor, CaliberTrialOut, CanonicalEntity } from '../../typesLedger'
 
@@ -40,6 +40,58 @@ function defaultsOf(schema: FormSchema): Record<string, unknown> {
 }
 
 export function CaliberCatalog() {
+  const [params] = useSearchParams()
+  const builder = useAtLeast('builder')
+  if (!builder) return <DefinitionDirectory />
+  const id = params.get('metric')
+  if (id !== null) return <SelectedMetric key={params.toString()} id={id} edition={params.get('version')} />
+  return <ManagementCatalog />
+}
+
+function SelectedMetric({id, edition}: {id: string; edition: string | null}) {
+  const navigate = useNavigate()
+  const [metric, setMetric] = useState<SemanticMetric>()
+  const [entities, setEntities] = useState<CanonicalEntity[]>()
+  const [unavailable, setUnavailable] = useState(false)
+  const [editing, setEditing] = useState(false)
+  const done = () => navigate('/ledger/calibers', {replace: true})
+  useEffect(() => {
+    let active = true
+    async function load() {
+      if (!id || !edition) return setUnavailable(true)
+      const {metric: current} = await api.semanticMetrics.get(id)
+      if (!active) return
+      // The management endpoint accepts keys as well as IDs. Never fall back to a different target.
+      if (current.id !== id || String(current.version) !== edition || current.status !== 'enabled'
+        || current.owner_workspace_id || current.change_impact?.workspace_id) return setUnavailable(true)
+      const result = await api.ontology.listEntities()
+      if (active) {
+        setMetric(current)
+        setEntities(result.items)
+      }
+    }
+    load().catch(() => { if (active) setUnavailable(true) })
+    return () => { active = false }
+  }, [id, edition])
+  return <div className="flex h-full flex-col">
+    <PageHeader icon={<Layers size={14} />} title="管理指标卡片" actions={
+      <Link to="/metrics" className="btn btn-xs">返回指标目录</Link>} />
+    <div className="min-h-0 flex-1 overflow-y-auto p-4">
+      <div className="mx-auto max-w-5xl space-y-3">
+        {unavailable ? <Notice tone="warn">无法核对所选指标的版本、归属或权限。请返回指标目录重新选择。</Notice>
+          : metric && entities ? <>
+            <div className="text-xs text-dim">独立指标 · 版本 {metric.version} · 已启用</div>
+            <SemanticMetricCardsSection metrics={[metric]} entities={entities} query="" onReload={done}
+              onEdit={() => setEditing(true)} />
+            <MetricEditorModal open={editing} metric={metric} entities={entities}
+              onClose={() => setEditing(false)} onSaved={done} />
+          </> : <Skeleton rows={2} height={44} />}
+      </div>
+    </div>
+  </div>
+}
+
+function ManagementCatalog() {
   const builder = useAtLeast('builder')
   const [items, setItems] = useState<CaliberDescriptor[] | null>(null)
   const [metrics, setMetrics] = useState<SemanticMetric[]>([])
@@ -263,8 +315,9 @@ export function CaliberCatalog() {
 
   return (
     <div className="flex h-full flex-col" data-caliber-catalog="">
-      <PageHeader icon={<Layers size={14} />} title="口径" subtitle="建模发布的指标在原工作区维护，已被引用的独立指标需先核对变更影响"
+      <PageHeader icon={<Layers size={14} />} title="指标管理" subtitle="建模发布的指标在原工作区维护，已被引用的独立指标需先核对变更影响"
                   actions={<div className="flex min-w-0 items-center gap-1 overflow-x-auto">
+                    <Link to="/metrics" className="btn btn-xs shrink-0">指标目录</Link>
                     <DefinitionGuide initial={query} />
                     {builder && (
                       <>
@@ -296,7 +349,7 @@ export function CaliberCatalog() {
                       </>
                     )}
                     <Link to="/ledger/drafts" className={clsx('btn btn-xs shrink-0', !builder && 'btn-primary')} data-caliber-drafts-link=""
-                           title="从业务文档起草工作流受管口径；已经有答案的，在草稿里接一次运行">
+                           title="从业务文档起草工作流口径。已有答案时，可在草稿中关联一次运行。">
                       <Plus size={12} aria-hidden /> {LEDGER_UI.drafts.entry}
                     </Link>
                     <IconButton label="刷新" icon={<RefreshCw size={12} aria-hidden />} onClick={load} />
@@ -320,7 +373,7 @@ export function CaliberCatalog() {
                       className={clsx('rounded px-2.5 py-1 transition-colors',
                         filter === 'all' ? 'bg-accent-soft font-medium text-[var(--accent)]' : 'text-dim hover:text-fg')}
                       onClick={() => setFilter('all')}>
-                全部（{metrics.length + (items?.length ?? 0)}）
+                全部卡片（{metrics.length + (items?.length ?? 0)}）
               </button>
               <button type="button" aria-pressed={filter === 'metrics'} data-filter-metrics=""
                       className={clsx('rounded px-2.5 py-1 transition-colors',
@@ -332,7 +385,7 @@ export function CaliberCatalog() {
                       className={clsx('rounded px-2.5 py-1 transition-colors',
                         filter === 'calibers' ? 'bg-accent-soft font-medium text-[var(--accent)]' : 'text-dim hover:text-fg')}
                       onClick={() => setFilter('calibers')}>
-                工作流受管口径（{items?.length ?? 0}）
+                工作流口径卡（{items?.length ?? 0}）
               </button>
             </div>
             <label className="relative min-w-[240px] flex-1 sm:max-w-sm">
@@ -408,8 +461,8 @@ export function CaliberCatalog() {
             <EmptyState
               offline={false}
               icon={<Zap size={22} />}
-              title="还没有独立语义指标卡片"
-              body={query ? '换个关键词试试' : '点击右上角「新建指标卡片」或「从目录与文档提取」，保存后无需发布工作流即可在问数快速直查中直接命中'}
+              title="还没有匹配的指标卡片"
+              body={query ? '换个关键词试试' : '点击右上角「新建指标卡片」或「文档提取」。独立指标启用后，可以在指标目录中查看。'}
             />
           )}
 
@@ -425,7 +478,7 @@ export function CaliberCatalog() {
                 <div className="space-y-2">
                   {showMetrics && shownMetricsCount > 0 && (
                     <div className="px-0.5 pt-2 text-xs font-semibold text-dim">
-                      工作流受管口径（共 {shown.length} 项）
+                      工作流口径卡（共 {shown.length} 张）
                     </div>
                   )}
                   {shown.map((d) => {
