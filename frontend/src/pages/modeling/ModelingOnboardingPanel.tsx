@@ -5,7 +5,6 @@ import {
   ArrowRight,
   Calendar,
   CheckCircle2,
-  Clock,
   Database,
   Download,
   FileSpreadsheet,
@@ -13,7 +12,6 @@ import {
   LogOut,
   Plug,
   Plus,
-  RefreshCw,
   ShieldAlert,
   ShieldCheck,
   Upload,
@@ -37,23 +35,64 @@ import { formatDateTime } from '../../lib/format'
 
 type TabKey = 'import' | 'questions' | 'graph' | 'verify' | 'maintenance'
 
-// ---------------------------------------------------------------------------
-// 1. Guided 6-Step Progress Bar + Current Blocker Card + Save & Exit
-// ---------------------------------------------------------------------------
+function workspaceTask(detail: ModelingWorkspaceDetail, ob: ModelingOnboardingState): {
+  tab: TabKey; title: string; hint: string; action: string
+} {
+  const metrics = detail.candidates.filter(c => c.kind === 'metric' && !['deferred', 'rejected'].includes(c.status))
+  const pending = metrics.find(c => c.pending_revision)
+  if (pending) return {
+    tab: 'maintenance', title: '核对「' + pending.label + '」的改动', action: '查看修改',
+    hint: '检查计算范围和业务说明，保留或采纳每一项。确认前，在线使用的版本保持不变。',
+  }
+  const source = ob.blockers.find(b => b.step_key === 'data_source')
+  const documents = ob.blockers.find(b => b.step_key === 'documents')
+  if (source && (detail.can_view_technical || !documents)) return {
+    tab: 'import', title: detail.can_view_technical ? source.title : '等待搭建人员接入数据',
+    hint: source.fix_action, action: '查看数据',
+  }
+  if (documents) return {
+    tab: 'import', title: '说明指标怎么算', action: '添加资料',
+    hint: '可直接填写计算规则，再上传一份历史报表核对。' + (source ? '请搭建人员同时关联数据。' : ''),
+  }
+  const confirm = detail.questions.filter(q => q.status === 'open' && q.assigned_role !== 'tech_builder')
+  if (confirm.length) return {
+    tab: 'questions', title: '还有 ' + confirm.length + ' 项业务规则需要确认',
+    hint: confirm[0].title, action: '确认规则',
+  }
+  const technical = detail.questions.find(q => q.status === 'delegated' || q.status === 'open')
+  if (technical) return {
+    tab: 'questions', title: detail.can_view_technical ? '核对数据字段与业务规则' : '等待搭建人员核对',
+    hint: technical.title, action: '查看问题',
+  }
+  if (!metrics.length) return {
+    tab: 'import', title: '根据业务说明整理指标', action: '查看资料',
+    hint: '确认数据和说明齐全后，执行联合分析。名称不明确的字段由搭建人员核对。',
+  }
+  if (metrics.some(m => !['verified', 'verified_restricted'].includes(m.verification_status))) return {
+    tab: 'verify', title: '用独立台账核对结果', action: '核对数值',
+    hint: '检查相同期间和业务范围下的新旧数值，结果有差异时先核对原因。',
+  }
+  if (metrics.some(m => m.status !== 'published')) return {
+    tab: 'verify', title: detail.can_publish ? '确认使用范围和发布影响' : '请搭建人员审核发布',
+    hint: '确认哪些指标需要生效，检查对已有监控的影响。', action: '查看影响',
+  }
+  return {
+    tab: 'maintenance', title: '已发布，可以继续维护', action: '修改规范',
+    hint: '变更前先比较业务规则，试算通过后再确认影响。已发布的结果保留原版本。',
+  }
+}
 
 export function GuidedOnboardingBanner({
   detail,
   activeTab,
   onJumpTab,
   onSaveAndExit,
-  onRetryVerify,
   busy,
 }: {
   detail: ModelingWorkspaceDetail
   activeTab: TabKey
   onJumpTab: (tab: TabKey) => void
   onSaveAndExit: (note: string) => Promise<void>
-  onRetryVerify: () => Promise<void>
   busy: string | null
 }) {
   const ob: ModelingOnboardingState | undefined = detail.onboarding_state
@@ -65,6 +104,7 @@ export function GuidedOnboardingBanner({
   }, [detail.id, ob?.draft_checkpoint?.draft_note])
 
   if (!ob) return null
+  const task = workspaceTask(detail, ob)
 
   return (
     <section className="rounded-xl border bg-panel p-4 flex flex-col gap-3.5 text-xs">
@@ -125,151 +165,36 @@ export function GuidedOnboardingBanner({
         </div>
       </div>
 
-      {/* 6-Step Horizontal Onboarding Progress */}
-      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
-        {ob.steps.map((st) => {
-          const isDone = st.status === 'done'
-          const isBlocked = st.status === 'blocked'
-          const isCurrent = st.status === 'current'
-          const targetTab: TabKey =
-            st.key === 'data_source' || st.key === 'documents' || st.key === 'analyze'
-              ? 'import'
-              : st.key === 'confirm'
-                ? 'questions'
-                : 'verify'
-          return (
-            <button
-              key={st.key}
-              type="button"
-              onClick={() => onJumpTab(targetTab)}
-              className={clsx(
-                'flex flex-col items-start gap-1 rounded-lg border px-3 py-2 text-left transition-colors',
-                isBlocked
-                  ? 'border-[var(--err)]/45 bg-[var(--err)]/6'
-                  : isDone
-                    ? 'border-[var(--ok)]/35 bg-[var(--ok)]/6'
-                    : isCurrent
-                      ? 'border-[var(--accent)] bg-accent/8'
-                      : 'bg-elev/30 hover:bg-hover/40',
-              )}
-            >
-              <div className="flex w-full items-center justify-between gap-1">
-                <span className="font-semibold text-fg text-2xs">{st.label}</span>
-                {isDone ? (
-                  <CheckCircle2 size={13} className="shrink-0 text-[var(--ok)]" />
-                ) : isBlocked ? (
-                  <AlertTriangle size={13} className="shrink-0 text-[var(--err)]" />
-                ) : (
-                  <Clock size={13} className="shrink-0 text-dim" />
-                )}
-              </div>
-              <span className="line-clamp-2 text-[10px] text-dim">{st.summary}</span>
-            </button>
-          )
-        })}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-elev/50 px-3 py-2.5">
+        <div>
+          <h2 className="text-sm font-semibold text-fg">{task.title}</h2>
+          <p className="mt-1 text-dim">{task.hint}</p>
+        </div>
+        {activeTab !== task.tab && (
+          <button type="button" className="btn btn-sm btn-primary" onClick={() => onJumpTab(task.tab)}>
+            {task.action} <ArrowRight size={13} />
+          </button>
+        )}
       </div>
-
-      {/* Active Blockers & Actionable Remediation */}
-      {(ob.config_advisories?.length ?? 0) > 0 && (
-        <div className="space-y-1.5">
-          {ob.config_advisories!.map((adv) => (
-            <div
-              key={adv.code}
-              className="flex items-start gap-2 rounded-lg border px-3 py-2 text-2xs"
-              style={{
-                borderColor:
-                  adv.level === 'warning'
-                    ? 'color-mix(in srgb, var(--warn) 45%, var(--border))'
-                    : 'color-mix(in srgb, var(--accent) 35%, var(--border))',
-                background:
-                  adv.level === 'warning'
-                    ? 'color-mix(in srgb, var(--warn) 7%, var(--bg-panel))'
-                    : 'color-mix(in srgb, var(--accent) 5%, var(--bg-panel))',
-              }}
-            >
-              <AlertTriangle
-                size={13}
-                className={clsx('mt-0.5 shrink-0', adv.level === 'warning' ? 'text-[var(--warn)]' : 'text-accent')}
-              />
-              <div className="min-w-0">
-                <span className="font-semibold text-fg">{adv.title}：</span>
-                <span className="text-dim">{adv.message}</span>
-              </div>
-            </div>
-          ))}
-        </div>
-      )}
-      {ob.blockers.length > 0 ? (
-        <div
-          className="rounded-lg border px-3.5 py-2.5 space-y-2"
-          style={{
-            borderColor: 'color-mix(in srgb, var(--warn) 45%, var(--border))',
-            background: 'color-mix(in srgb, var(--warn) 7%, var(--bg-panel))',
-          }}
-        >
-          <div className="flex items-center gap-1.5 font-semibold text-[var(--warn)]">
-            <AlertTriangle size={14} />
-            <span>当前受阻项与修复指引（共 {ob.blockers.length} 项）</span>
-          </div>
-          <div className="space-y-1.5">
-            {ob.blockers.map((b) => (
-              <div
-                key={b.code}
-                className="flex flex-wrap items-center justify-between gap-2 rounded border bg-panel px-3 py-2 text-2xs"
-              >
-                <div className="min-w-0 space-y-0.5">
-                  <div className="font-semibold text-fg">{b.title}</div>
-                  <div className="text-dim">原因：{b.reason}</div>
-                  <div className="text-accent">如何修复：{b.fix_action}</div>
-                </div>
-                <div className="flex items-center gap-1.5 shrink-0">
-                  {b.can_retry && b.step_key === 'reconcile' && (
-                    <button
-                      type="button"
-                      className="btn btn-xs btn-primary"
-                      disabled={busy === 'verify'}
-                      onClick={() => void onRetryVerify()}
-                    >
-                      <RefreshCw size={11} />
-                      重试试算对账
-                    </button>
-                  )}
-                  {b.target_tab !== activeTab && (
-                    <button
-                      type="button"
-                      className="btn btn-xs"
-                      onClick={() => onJumpTab(b.target_tab)}
-                    >
-                      前往处理
-                      <ArrowRight size={11} />
-                    </button>
-                  )}
-                </div>
-              </div>
+      {(ob.config_advisories?.length || ob.blockers.length > 0) ? (
+        <details>
+          <summary className="cursor-pointer text-dim">查看全部待办与注意事项</summary>
+          <ul className="mt-2 space-y-2">
+            {ob.blockers.map(b => (
+              <li key={b.code} className="flex items-center justify-between gap-2">
+                <span><b>{b.title}</b>　{b.fix_action}</span>
+                {b.target_tab !== activeTab &&
+                  <button type="button" className="btn btn-xs" onClick={() => onJumpTab(b.target_tab)}>前往处理</button>}
+              </li>
             ))}
-          </div>
-        </div>
-      ) : (
-        <div
-          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3.5 py-2 text-2xs"
-          style={{
-            borderColor: 'color-mix(in srgb, var(--ok) 35%, var(--border))',
-            background: 'color-mix(in srgb, var(--ok) 6%, var(--bg-panel))',
-          }}
-        >
-          <span className="flex items-center gap-1.5 text-[var(--ok)] font-medium">
-            <CheckCircle2 size={14} />
-            {ob.current_step_key === 'ready'
-              ? '当前空间已完成数据接入、规则确认、独立对账与发布，可直接前往智能监控工作台追踪指标。'
-              : '前置规则与对账无阻断项，可预览发布影响并正式发布到线上。'}
-          </span>
-          {activeTab !== 'verify' && (
-            <button type="button" className="btn btn-xs btn-primary" onClick={() => onJumpTab('verify')}>
-              前往预览与发布 <ArrowRight size={11} />
-            </button>
-          )}
-        </div>
-      )}
+            {ob.config_advisories?.map(item => (
+              <li key={item.code} className="flex items-start gap-2">
+                <AlertTriangle size={13} /><span>{item.title}　{item.message}</span>
+              </li>
+            ))}
+          </ul>
+        </details>
+      ) : null}
     </section>
   )
 }
@@ -390,7 +315,7 @@ export function InlineDataSetupPanel({
     <section className="min-w-0 rounded-xl border bg-panel p-5 flex flex-col gap-4 text-xs">
       <header className="flex flex-wrap items-center justify-between gap-2">
         <h2 className="flex items-center gap-1.5 text-sm font-semibold text-fg">
-          <Database size={15} className="text-accent" />第一步：接入业务数据来源
+          <Database size={15} className="text-accent" />接入业务数据来源
         </h2>
         {ready && (
           <span className="inline-flex items-center gap-1 font-medium text-[var(--ok)]">
@@ -407,7 +332,7 @@ export function InlineDataSetupPanel({
         <p className="text-dim">
           {canConfigure
             ? '如果数据库已连接，请选用已有数据源。也可以导入表格或新建数据库连接。'
-            : '请联系搭建人员关联数据源。您可以先在第二步上传业务规范和参考核对表。'}
+            : '请联系搭建人员关联数据源。你可以先上传业务规范和参考报表。'}
         </p>
       )}
       {hasSources && (canConfigure || ready) && (
@@ -1450,7 +1375,8 @@ export function WorkspaceHubList({
     const cp = (w.last_analysis_summary?.draft_checkpoint ?? {}) as Record<string, unknown>
     const resumeTab = (['import', 'questions', 'graph', 'verify', 'maintenance'].includes(String(cp.last_active_tab || ''))
       ? String(cp.last_active_tab)
-      : 'import') as TabKey
+      : w.active_snapshot_version > 0 ? 'maintenance' : w.status === 'awaiting_confirmation' ? 'questions'
+      : w.status === 'verified' ? 'verify' : 'import') as TabKey
     return (
       <div key={w.id} className="rounded-xl border bg-elev/35 p-4 flex flex-col justify-between gap-3 text-xs">
         <div className="space-y-1.5">
@@ -1478,7 +1404,7 @@ export function WorkspaceHubList({
         </div>
         <div className="flex items-center justify-between border-t pt-2.5 text-2xs text-dim">
           <span>
-            r{w.revision} · 快照 v{w.active_snapshot_version}
+            {w.active_snapshot_version > 0 ? '已发布版本 ' + w.active_snapshot_version : '草稿'}
             {w.updated_at ? ` · ${formatDateTime(w.updated_at)}` : ''}
           </span>
           <button
@@ -1487,7 +1413,7 @@ export function WorkspaceHubList({
             onClick={() => onSelect(w.id, resumeTab)}
           >
             <FolderOpen size={12} />
-            继续建模
+            {resumeTab === 'maintenance' ? '维护已发布指标' : '继续建模'}
           </button>
         </div>
       </div>
@@ -1500,9 +1426,9 @@ export function WorkspaceHubList({
       <section className="rounded-xl border bg-panel p-6 flex flex-col gap-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 className="text-base font-semibold text-fg">正式业务建模空间（与演练空间严格隔离）</h2>
+            <h2 className="text-base font-semibold text-fg">业务指标工作区</h2>
             <p className="text-xs text-dim mt-0.5">
-              全新环境默认完全空白，不会自动注入演示业务对象。您可以新建空白空间导入业务数据与规范，或先下载纯合成样例包熟悉流程。
+              首次创建指标时，准备业务说明和一份可核对的报表。修改已发布的指标时，从指标卡片进入可直接定位。
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">

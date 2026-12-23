@@ -36,6 +36,7 @@ from app.domain_packs.registry import CALENDARS, DomainPack, guidance, options a
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.artifact_store import canonical_json, content_hash
 from app.data import entity_discovery, entity_docs
 from app.data.engine import QueryLimits, masked_columns, run_query
 from app.data.entities import list_entities
@@ -212,11 +213,28 @@ def _parse_markdown_table(text: str, title: str) -> list[dict[str, Any]]:
     return tables
 
 
+def revision_review_ref(c: ModelingCandidate) -> str:
+    """Bind an open comparison to its workspace, document, current edits and proposed values."""
+    return content_hash(canonical_json([c.workspace_id, c.id, c.revision, c.target_ref, c.payload]))
+
+
 def serialize_candidate(c: ModelingCandidate, *, include_technical: bool = True) -> dict[str, Any]:
     """Serialize candidate; hides raw SQL / table / column mapping from business-only (`user`) role!"""
     payload = dict(c.payload or {})
     if not include_technical:
         payload = {k: v for k, v in payload.items() if k not in ("technical", "ai_concept_mappings") and not k.startswith("_")}
+    pending = (c.payload or {}).get("_pending_v2_diff")
+    review = None
+    if isinstance(pending, Mapping) and any(f.get("state") != "missing" for f in pending.get("fields", [])):
+        review = {
+            "review_ref": revision_review_ref(c),
+            "title": pending.get("doc_title"),
+            "version": pending.get("version_label"),
+            "fields": [
+                {k: v for k, v in field.items() if include_technical or k != "baseline_b"}
+                for field in pending.get("fields", [])
+            ],
+        }
     vrep = dict(c.verification_report or {})
     if not include_technical and isinstance(vrep.get("drilldown"), dict):
         # Business users see summary & period comparisons, not raw unauthorized SQL snippets
@@ -232,6 +250,7 @@ def serialize_candidate(c: ModelingCandidate, *, include_technical: bool = True)
         "epistemic_type": c.epistemic_type,
         "applicable_scope": dict(c.applicable_scope or {}),
         "payload": payload,
+        "pending_revision": review,
         "has_local_overrides": bool(c.local_override_fields),
         "local_override_fields": list(c.local_override_fields or []),
         "provenance": list(c.provenance or []),
@@ -290,6 +309,7 @@ async def create_workspace(
     *,
     name: str,
     description: str = "",
+    save_description_as_spec: bool = False,
     domain_label: str = "",
     source_ids: Sequence[str] = (),
     owner: str = "",
@@ -337,8 +357,17 @@ async def create_workspace(
         progress_steps=[],
         last_analysis_summary={},
     )
+    if save_description_as_spec and not 1 <= len(ws.description) <= 60000:
+        raise MonitoringValidationError("业务规范需要 1 到 60000 个字", code="invalid_spec_length")
     session.add(ws)
-    await session.commit()
+    if save_description_as_spec:
+        # Use the existing document import transaction so a failed import cannot leave an empty workspace.
+        await session.flush()
+        await add_source_document(
+            session, workspace_id=ws.id, title=clean_name + "业务规范", raw_text=ws.description, actor=owner,
+        )
+    else:
+        await session.commit()
     await session.refresh(ws)
     return serialize_workspace_summary(ws)
 
@@ -552,6 +581,7 @@ async def compute_document_change_impact(
     *,
     changed_doc_title: str,
     changed_doc_role: str,
+    candidate_key: str | None = None,
 ) -> dict[str, Any]:
     """Explain exact impact on metrics, watches, and sealed historical results after document updates."""
     from app.db.models_monitoring import MetricIncident, MetricObservation, MetricWatch
@@ -563,7 +593,7 @@ async def compute_document_change_impact(
             )
         ).scalars().all()
     )
-    metric_cands = [c for c in cands if c.kind == "metric"]
+    metric_cands = [c for c in cands if c.kind == "metric" and (candidate_key is None or c.candidate_key == candidate_key)]
     live_keys = sorted({str(c.target_ref) for c in metric_cands if str(c.target_ref or "").strip()})
 
     watches: list[MetricWatch] = []
@@ -716,7 +746,7 @@ async def _build_onboarding_state(
             "title": "尚未接入或关联业务数据源",
             "reason": "当前空白工作区未绑定可读数据表，无法进行数据结构探查与独立试算。",
             "fix_action": ("请选择已有数据源、导入 Excel / CSV 或新建只读连接。" if include_technical
-                           else "请联系搭建人员关联数据源。您可以先在第二步上传业务资料。"),
+                           else "请联系搭建人员关联数据源。您可以先上传业务资料。"),
             "target_tab": "import",
             "can_retry": False,
         })
@@ -1011,11 +1041,22 @@ async def get_workspace_detail(
         snaps=snaps,
         include_technical=include_technical,
     )
+    items = [serialize_candidate(c, include_technical=include_technical) for c in cands]
+    pending_keys = [item["target_ref"] for item in items if item["pending_revision"] and item["target_ref"]]
+    if pending_keys and include_technical:
+        from app.data.metric_governance import metric_consumers
+        from app.db.models_metrics import SemanticMetric
+
+        rows = list(await session.scalars(select(SemanticMetric).where(SemanticMetric.key.in_(pending_keys))))
+        impacts = await metric_consumers(session, rows)
+        for item in items:
+            if item["pending_revision"] and item["target_ref"] in impacts:
+                item["pending_revision"]["impact"] = impacts[item["target_ref"]].summary()
     return {
         **serialize_workspace_summary(ws),
         "onboarding_state": onboarding_state,
         "documents": [serialize_source_doc(d) for d in docs],
-        "candidates": [serialize_candidate(c, include_technical=include_technical) for c in cands],
+        "candidates": items,
         "questions": [serialize_question(q) for q in questions],
         "open_question_count": sum(1 for q in questions if q.status == "open"),
         "snapshots": [
@@ -1148,6 +1189,7 @@ async def add_source_document(
     mime: str = "",
     kb_document_id: str | None = None,
     structured_tables: list[dict[str, Any]] | None = None,
+    candidate_key: str | None = None,
     actor: str = "",
 ) -> dict[str, Any]:
     """Attach a document or reference spreadsheet idempotently (repeat import NEVER duplicates)."""
@@ -1344,7 +1386,7 @@ async def add_source_document(
             mc.updated_at = utcnow()
 
     change_impact = await compute_document_change_impact(
-        session, workspace_id, changed_doc_title=doc.title, changed_doc_role=doc.doc_role,
+        session, workspace_id, changed_doc_title=doc.title, changed_doc_role=doc.doc_role, candidate_key=candidate_key,
     )
     if change_impact.get("has_existing_model"):
         await session.refresh(ws)
@@ -1837,8 +1879,8 @@ async def _run_modeling_llm_assist(
         "status": "offline_deterministic",
         "called": False,
         "is_real_llm": bool(model_meta.get("is_real_llm")),
-        "provider": str(model_meta.get("provider") or ""),
-        "model": str(model_meta.get("model") or ""),
+        "provider": str(model_meta.get("provider_name") or model_meta.get("provider") or ""),
+        "model": str(model_meta.get("model_name") or model_meta.get("model") or ""),
         "usage": meter.summary(),
         "latency_ms": 0,
         "fallback_reason": None,
@@ -1875,6 +1917,7 @@ async def _run_modeling_llm_assist(
         "\"options\": [{\"key\": str, \"label\": str, \"business_effect\": str}]}]}\n"
         "可额外提供 period_proposals 数组。每项包含 strategy 和 quote。strategy 仅允许 business_date、interval_start、"
         "interval_end 或 calendar_lookup。quote 须为包含统计动作的完整原文分句。排除否定、仅核对和跳过假期的日期。"
+        "只列出有原文依据的项目，理由用短句，缺少依据的字段对应数组留空。不要重复解释、推导或输出示例。"
         "注意：concept_mappings 中的 table 与 column 必须逐字来自提供的已授权表结构；quote 必须逐字摘自业务资料。"
     )
     user_prompt = (
@@ -2176,7 +2219,11 @@ async def _stage_workspace_analysis(
             sources.append(ds)
 
     # Check LLM availability honestly & invoke bounded structured modeling assist
-    chat_model, model_meta = await resolve_monitoring_llm(session, injected_model=injected_model)
+    # The result contains evidence, mappings and alternatives. A short narrative budget
+    # can truncate a valid proposal mid-object. Keep the timeout and strict JSON checks.
+    chat_model, model_meta = await resolve_monitoring_llm(
+        session, injected_model=injected_model, model_spec={"max_tokens": 2400},
+    )
     authorized_tables_map: dict[str, list[str]] = {}
     for src_item in sources:
         sprof = _detect_schema_profile(src_item)

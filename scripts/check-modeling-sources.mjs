@@ -89,10 +89,10 @@ try {
   await card.getByText(/amount_due/).first().waitFor()
   assert.match(await card.innerText(), /yf_shipments/)
   await button('收起表结构', card).click()
-  await page.getByRole('heading', { name: /第一步.*接入业务数据来源/ }).evaluate(el => el.scrollIntoView({ block: 'start' }))
+  await page.getByRole('heading', { name: '接入业务数据来源', exact: true }).evaluate(el => el.scrollIntoView({ block: 'start' }))
   await page.screenshot({ path: join(out, 'onboarding.png') })
   await button('继续下一步').click()
-  await page.getByRole('heading', { name: /第二步.*导入业务规范/ }).and(page.locator(':focus')).waitFor()
+  await page.getByRole('heading', { name: '导入业务规范与核对报表', exact: true }).and(page.locator(':focus')).waitFor()
 
   // A saved check must never enable a new draft. Even a valid draft loses
   // its check as soon as the target changes.

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import clsx from 'clsx'
 import {
   AlertTriangle,
@@ -35,7 +35,6 @@ import type {
   ModelingImpactPreview,
   ModelingMaintenanceScanResult,
   ModelingQuestion,
-  ModelingV2DiffResult,
   ModelingWorkspaceDetail,
   ModelingWorkspaceSummary,
 } from '../../api/modeling'
@@ -53,6 +52,7 @@ import {
   SamplePacksDrawer,
   WorkspaceHubList,
 } from './ModelingOnboardingPanel'
+import { RevisionReview } from './RevisionReview'
 import { ModelingRelationshipGraphView } from './ModelingRelationshipGraph'
 import { draftRule, initialRule, ModelingWatchRule } from './ModelingWatchRule'
 
@@ -61,9 +61,9 @@ type TabKey = 'import' | 'questions' | 'graph' | 'verify' | 'maintenance'
 const TABS: Array<{ key: TabKey; label: string; icon: typeof Upload }> = [
   { key: 'import', label: '1. 资料导入', icon: Upload },
   { key: 'questions', label: '2. 待我确认', icon: HelpCircle },
-  { key: 'graph', label: '3. 业务关系图', icon: Network },
+  { key: 'graph', label: '3. 业务关系图（可选）', icon: Network },
   { key: 'verify', label: '4. 试算与发布', icon: ShieldCheck },
-  { key: 'maintenance', label: '5. 日常维护', icon: GitCompare },
+  { key: 'maintenance', label: '日常维护', icon: GitCompare },
 ]
 
 const DOC_ROLE_LABEL: Record<string, string> = {
@@ -104,11 +104,17 @@ export function ModelingWorkspacePage() {
   const version = params.get('version')
   const target = useMemo(() => metric === null && version === null ? undefined
     : {metric: metric ?? '', version: version ?? ''}, [metric, version])
-  // Moving between two cards in one workspace must not carry over draft edits or selections.
-  return <WorkspaceScreen key={target && JSON.stringify([workspaceId || params.get('ws'), target])} target={target} />
+  const location = useLocation()
+  const user = usePrincipal()
+  const ws = workspaceId || params.get('ws')
+  const creating = !ws && !target && params.get('create') === '1'
+  const requirement = creating && typeof location.state?.requirement === 'string' ? location.state.requirement : ''
+  // Selections and unsaved text belong to a single workspace, user and metric.
+  const identity = [user?.username, user?.role, ws, target, creating && location.key]
+  return <WorkspaceScreen key={JSON.stringify(identity)} target={target} creating={creating} requirement={requirement} />
 }
 
-function WorkspaceScreen({target}: {target?: MetricTarget}) {
+function WorkspaceScreen({target, creating, requirement}: {target?: MetricTarget; creating: boolean; requirement: string}) {
   const { workspaceId: routeWsId } = useParams()
   const [searchParams, setSearchParams] = useSearchParams()
   const navigate = useNavigate()
@@ -139,10 +145,17 @@ function WorkspaceScreen({target}: {target?: MetricTarget}) {
   const [lastDocImpact, setLastDocImpact] = useState<ModelingDocumentChangeImpact | null>(null)
 
   // New workspace creator
-  const [showCreateWs, setShowCreateWs] = useState(false)
+  const [showCreateWs, setShowCreateWs] = useState(creating)
   const [newWsName, setNewWsName] = useState('')
   const [newWsDomain, setNewWsDomain] = useState('')
-  const [newWsDesc, setNewWsDesc] = useState('')
+  const [newWsDesc, setNewWsDesc] = useState(requirement)
+  const [saveSpec, setSaveSpec] = useState(false)
+  const includeSpec = saveSpec && !!newWsDesc.trim()
+  const closeCreator = () => {
+    if (creating) navigate('/modeling', {replace: true})
+    setShowCreateWs(false)
+    setSaveSpec(false)
+  }
   const [newWsSources, setNewWsSources] = useState<string[]>([])
 
   // Document ingestion form
@@ -188,6 +201,7 @@ function WorkspaceScreen({target}: {target?: MetricTarget}) {
   // Verification & Publish states
   const [tolerancePp, setTolerancePp] = useState('0.05')
   const [selectedPublishKeys, setSelectedPublishKeys] = useState<string[]>([])
+  const reviewedMetric = useRef('')
   const [impactPreview, setImpactPreview] = useState<ModelingImpactPreview | null>(null)
   const [watchMigrationMode, setWatchMigrationMode] = useState<'keep_old_pinned' | 'versioned_coexist' | 'migrate_selected'>('keep_old_pinned')
   const [selectedMigrateWatchIds, setSelectedMigrateWatchIds] = useState<string[]>([])
@@ -206,11 +220,10 @@ function WorkspaceScreen({target}: {target?: MetricTarget}) {
 
   // Daily maintenance: v2 spec diff & new objects/codes scan
   const [v2Title, setV2Title] = useState('')
-  const [v2Version, setV2Version] = useState('v2')
+  const [v2Version, setV2Version] = useState('')
   const [v2CandKey, setV2CandKey] = useState('')
   const [v2Text, setV2Text] = useState('')
-  const [v2Diff, setV2Diff] = useState<ModelingV2DiffResult | null>(null)
-  const [v2AcceptMap, setV2AcceptMap] = useState<Record<string, boolean>>({})
+  const [comparisonHint, setComparisonHint] = useState('')
   const [scanResult, setScanResult] = useState<ModelingMaintenanceScanResult | null>(null)
   const [rollbackReason, setRollbackReason] = useState('')
 
@@ -229,6 +242,7 @@ function WorkspaceScreen({target}: {target?: MetricTarget}) {
       const next = new URLSearchParams(searchParams)
       next.delete('metric')
       next.delete('version')
+      next.delete('create')
       if (!wsId) {
         next.delete('ws')
         next.delete('tab')
@@ -239,7 +253,6 @@ function WorkspaceScreen({target}: {target?: MetricTarget}) {
         if (tab) next.set('tab', tab)
       }
       setImpactPreview(null)
-      setV2Diff(null)
       setScanResult(null)
       setCreatedWatchId(null)
       if (routeWsId) {
@@ -303,26 +316,17 @@ function WorkspaceScreen({target}: {target?: MetricTarget}) {
             c.target_ref === target.metric))) {
         throw new Error('请回到指标卡片重新选择当前版本')
       }
-      setDetail((prevDetail) => {
-        const switched = prevDetail?.id !== res.id
-        if (switched) {
-          setCreatedWatchId(null)
-          setImpactPreview(null)
-          setV2Diff(null)
-          setScanResult(null)
-        }
-        const firstMetric = res.candidates.find(c =>
-          c.kind === 'metric' && (!target || c.candidate_key === res.target_candidate))
-        if (firstMetric) {
-          setWatchCandKey((prev) => (switched || !prev ? firstMetric.candidate_key : prev))
-          setV2CandKey((prev) => (switched || !prev ? firstMetric.candidate_key : prev))
-        } else if (switched) {
-          setWatchCandKey('')
-          setV2CandKey('')
-          setWatchName('')
-        }
-        return res
-      })
+      setDetail(res)
+      setImpactPreview(null)
+      setSelectedMigrateWatchIds([])
+      setWatchMigrationMode('keep_old_pinned')
+      const metrics = res.candidates.filter(c =>
+        c.kind === 'metric' && (!target || c.candidate_key === res.target_candidate))
+      const pending = metrics.find(c => c.pending_revision)
+      const published = metrics.filter(c => c.target_ref)
+      const choice = pending || (metrics.length === 1 ? metrics[0] : published.length === 1 ? published[0] : undefined)
+      setWatchCandKey(prev => metrics.some(c => c.candidate_key === prev) ? prev : metrics[0]?.candidate_key || '')
+      setV2CandKey(prev => metrics.some(c => c.candidate_key === prev) ? prev : choice?.candidate_key || '')
       // Pre-select publishable candidates cleanly (include verified/restricted factors & non-blocked entities/events)
       const publishable = res.candidates
         .filter(
@@ -333,7 +337,8 @@ function WorkspaceScreen({target}: {target?: MetricTarget}) {
             (!c.blocks_formal_alert || c.verification_status === 'verified_restricted'),
         )
         .map((c) => c.candidate_key)
-      setSelectedPublishKeys(publishable)
+      setSelectedPublishKeys(reviewedMetric.current
+        ? publishable.filter(key => key === reviewedMetric.current) : publishable)
       setLastDocImpact(res.onboarding_state?.last_document_change_impact ?? null)
       // Sync question defaults from server without clobbering active explicit user picks on the same revision
       syncQuestionChoices(res.questions, false)
@@ -360,6 +365,7 @@ function WorkspaceScreen({target}: {target?: MetricTarget}) {
       c.kind === 'metric' && (!target || c.candidate_key === detail?.target_candidate)),
     [detail, target],
   )
+  const revisionMetric = metricCandidates.find(m => m.candidate_key === v2CandKey)
   const publishedOrVerifiedMetric = useMemo(() => {
     const chosen = metricCandidates.find((c) => c.candidate_key === watchCandKey)
     return chosen ?? metricCandidates[0] ?? null
@@ -415,6 +421,7 @@ function WorkspaceScreen({target}: {target?: MetricTarget}) {
         name: newWsName.trim(),
         domain_label: newWsDomain.trim(),
         description: newWsDesc.trim(),
+        save_description_as_spec: includeSpec,
         source_ids: canSelectSource ? newWsSources : [],
       })
       toast.ok(`已创建业务建模空间「${created.name}」`)
@@ -423,7 +430,6 @@ function WorkspaceScreen({target}: {target?: MetricTarget}) {
       setNewWsDomain('')
       setNewWsDesc('')
       setNewWsSources([])
-      await loadWorkspaces()
       selectWorkspace(created.id, 'import')
     } catch (e) {
       toast.error(e)
@@ -588,11 +594,16 @@ function WorkspaceScreen({target}: {target?: MetricTarget}) {
       const res = await modelingApi.previewImpact(detail.id, selectedPublishKeys, {
         isolate_legacy_conflicts: useIsolate,
       }, target)
+      if (res.workspace_revision !== detail.revision) {
+        setImpactPreview(null)
+        toast.warn('工作区已更新，请刷新并重新核对试算结果。')
+        return
+      }
       setImpactPreview(res)
       if (!res.can_publish && res.blockers.length > 0) {
         toast.warn(`检测到 ${res.blockers.length} 项发布阻断，请先完成必要确认或核验`)
       } else {
-        toast.ok('影响范围评估完成，确认无误后可执行原子发布')
+        toast.ok('请核对影响范围，确认无误后发布')
       }
     } catch (e) {
       toast.error(e)
@@ -601,8 +612,11 @@ function WorkspaceScreen({target}: {target?: MetricTarget}) {
     }
   }
 
+  const previewReady = !!impactPreview?.can_publish && impactPreview.workspace_revision === detail?.revision &&
+    selectedPublishKeys.length === impactPreview.selected_candidates.length &&
+    impactPreview.selected_candidates.every(c => selectedPublishKeys.includes(c.candidate_key))
   const handlePublish = async () => {
-    if (!detail) return
+    if (!detail?.can_publish || !previewReady) return
     setBusy('publish')
     try {
       const reqId = `pub_${detail.id}_${detail.revision}_${Date.now()}`
@@ -615,7 +629,7 @@ function WorkspaceScreen({target}: {target?: MetricTarget}) {
         isolate_legacy_conflicts: isolateLegacyConflicts,
         reason: publishReason.trim() || '经业务确认与独立对账核验后发布',
       }, target)
-      toast.ok(`原子发布成功（快照 v${String(res.snapshot_version ?? '')}），已支持一键安全回退`)
+      toast.ok(`已发布（版本 v${String(res.snapshot_version ?? '')}），已支持一键安全回退`)
       setImpactPreview(null)
       setIsolateLegacyConflicts(false)
       if (target) navigate('/ledger/calibers', { replace: true })
@@ -654,28 +668,22 @@ function WorkspaceScreen({target}: {target?: MetricTarget}) {
   }
 
   const handleReimportV2 = async () => {
-    if (!detail || !v2Title.trim() || !v2Text.trim()) {
-      toast.warn('请填写新版规范标题与文档正文')
-      return
-    }
+    if (!detail || !revisionMetric || revisionMetric.pending_revision || !v2Text.trim()) return
     setBusy('v2-diff')
     try {
       const res = await modelingApi.reimportV2(detail.id, {
-        title: v2Title.trim(),
-        version_label: v2Version.trim() || 'v2',
+        title: v2Title.trim() || revisionMetric.label.slice(0, 230) + '修订说明',
+        version_label: v2Version.trim() || '修订稿 ' + (revisionMetric.revision + 1),
         raw_text: v2Text.trim(),
-        candidate_key: v2CandKey || undefined,
+        candidate_key: revisionMetric.candidate_key,
       }, target)
-      setV2Diff(res)
-      const defaults: Record<string, boolean> = {}
-      for (const item of res.diff_items) {
-        for (const f of item.fields) {
-          // By default auto-select clean updates, keep local overrides protected (unchecked)
-          defaults[`${item.candidate_key}::${f.field}`] = f.auto_acceptable
-        }
+      if (res.diff_items.some(item => item.fields.some(f => f.state !== 'missing'))) {
+        setV2Text('')
+        setComparisonHint('')
+      } else {
+        setComparisonHint('已保存资料，没有识别到可采纳的改动。请核对描述，计算方式有变化时请搭建人员确认。')
       }
-      setV2AcceptMap(defaults)
-      toast.ok('已完成新版规范三路（B/L/R）差异对比与影响评估；线上口径保持原状')
+      setImpactPreview(null)
       await loadDetail(detail.id)
     } catch (e) {
       toast.error(e)
@@ -684,24 +692,30 @@ function WorkspaceScreen({target}: {target?: MetricTarget}) {
     }
   }
 
-  const handleApplyV2Item = async (candidateKey: string, fields: ModelingV2DiffResult['diff_items'][number]['fields']) => {
-    if (!detail) return
-    const acceptFields: string[] = []
-    const rejectFields: string[] = []
-    for (const f of fields) {
-      if (f.state === 'unchanged') continue
-      if (v2AcceptMap[`${candidateKey}::${f.field}`]) acceptFields.push(f.field)
-      else rejectFields.push(f.field)
-    }
-    setBusy(`v2-apply-${candidateKey}`)
+  const handleApplyV2Item = async (accept: string[], reject: string[]) => {
+    if (!detail || !revisionMetric?.pending_revision) return
+    setBusy('v2-apply')
     try {
       await modelingApi.applyV2Diff(detail.id, {
-        candidate_key: candidateKey,
-        accept_fields: acceptFields,
-        reject_fields: rejectFields,
+        candidate_key: revisionMetric.candidate_key,
+        review_ref: revisionMetric.pending_revision.review_ref,
+        accept_fields: accept,
+        reject_fields: reject,
       }, target)
-      toast.ok(`已应用差异决议（采纳 ${acceptFields.length} 项，保留本地 ${rejectFields.length} 项），受影响指标已重置待复核试算`)
+      setImpactPreview(null)
+      if (accept.length) reviewedMetric.current = revisionMetric.candidate_key
+      setV2Title('')
+      setV2Version('')
+      setV2Text('')
+      setComparisonHint('')
       await loadDetail(detail.id)
+      if (accept.length) {
+        setWatchCandKey(revisionMetric.candidate_key)
+        setTab('verify')
+        toast.ok('已保存到草稿，请核对试算结果和发布影响')
+      } else {
+        toast.ok('已保留原值')
+      }
     } catch (e) {
       toast.error(e)
     } finally {
@@ -760,14 +774,14 @@ function WorkspaceScreen({target}: {target?: MetricTarget}) {
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
                 <h1 className="truncate text-base font-semibold tracking-tight text-fg">
-                  AI 业务建模与日常维护中心
+                  业务建模
                 </h1>
                 <span className="rounded-md border bg-elev px-2 py-0.5 text-2xs text-dim">
                   {ROLE_BADGE[detail?.caller_role ?? callerMeta.caller_role]}
                 </span>
               </div>
               <p className="truncate text-xs text-dim">
-                {target ? '从指标卡片核对本次变更' : '上传业务规范与报表 → AI 联合数据结构自动建模 → 业务确认与并排对账 → 发布生效与版本化维护'}
+                {target ? '从指标卡片核对本次变更' : '首次创建指标，或继续维护已有口径'}
               </p>
             </div>
           </div>
@@ -829,7 +843,7 @@ function WorkspaceScreen({target}: {target?: MetricTarget}) {
             <button
               type="button"
               className="btn btn-sm btn-primary"
-              onClick={() => setShowCreateWs((v) => !v)}
+              onClick={() => showCreateWs ? closeCreator() : setShowCreateWs(true)}
             >
               <Plus size={13} />
               新建建模空间
@@ -853,7 +867,7 @@ function WorkspaceScreen({target}: {target?: MetricTarget}) {
         {detail && (
           <div className="mx-auto flex max-w-[1360px] flex-wrap items-center justify-between gap-2 px-5">
             <nav aria-label="业务建模工作流步骤" className="flex flex-wrap items-center gap-1">
-              {TABS.filter(t => !target || t.key === 'maintenance' || t.key === 'verify').map((t) => {
+              {(target ? TABS.filter(t => t.key === 'maintenance' || t.key === 'verify').reverse() : TABS).map((t) => {
                 const Icon = t.icon
                 const active = activeTab === t.key
                 const badge = t.key === 'questions' ? detail.open_question_count ?? 0 : 0
@@ -881,22 +895,6 @@ function WorkspaceScreen({target}: {target?: MetricTarget}) {
               })}
             </nav>
 
-            {/* Reuse deep links to existing AgentLab capabilities */}
-            <div className="flex items-center gap-3 py-1 text-2xs text-dim">
-              <Link to="/monitoring" className="hover:text-accent hover:underline">
-                智能监控工作台 →
-              </Link>
-              {callerMeta.can_view_technical && (
-                <>
-                  <Link to="/ledger/calibers" className="hover:text-accent hover:underline">
-                    口径账本 →
-                  </Link>
-                  <Link to="/data/ontology" className="hover:text-accent hover:underline">
-                    业务本体与实体 →
-                  </Link>
-                </>
-              )}
-            </div>
           </div>
         )}
       </header>
@@ -914,14 +912,16 @@ function WorkspaceScreen({target}: {target?: MetricTarget}) {
           >
             <div className="flex items-center gap-2 text-fg">
               <ShieldCheck size={15} className="shrink-0 text-accent" />
-              <span>
-                <b>草稿隔离保护</b>：本中心中的所有解析、业务确认与试算结果均与线上运行配置严格隔离，未经确认对账与授权发布不会影响任何线上查询或监控任务。
-              </span>
+              <span>草稿和试算不影响线上查询和监控。核对无误后，由搭建人员确认发布。</span>
             </div>
             {detail && (
-              <span className="text-2xs text-dim tnum mono">
-                空间 ID: {detail.id} · r{detail.revision} · 已发布快照 v{detail.active_snapshot_version}
-              </span>
+              <details className="text-2xs text-dim">
+                <summary className="cursor-pointer">
+                  {detail.active_snapshot_version ? '已发布版本 ' + detail.active_snapshot_version : '尚未发布'}
+                  {detail.can_view_technical ? ' · 空间 ID' : ' · 详情'}
+                </summary>
+                <span className="break-all">工作区 {detail.id} · 草稿版本 {detail.revision}</span>
+              </details>
             )}
           </div>
 
@@ -932,40 +932,45 @@ function WorkspaceScreen({target}: {target?: MetricTarget}) {
           {showCreateWs && (
             <section className="rounded-xl border bg-panel p-5 flex flex-col gap-3">
               <div className="flex items-center justify-between">
-                <h2 className="text-sm font-semibold text-fg">新建正式业务建模空间（空白起点）</h2>
-                <button type="button" className="btn btn-xs btn-ghost" onClick={() => setShowCreateWs(false)}>
+                <h2 className="text-sm font-semibold text-fg">创建业务指标工作区</h2>
+                <button type="button" className="btn btn-xs btn-ghost" onClick={closeCreator}>
                   收起
                 </button>
               </div>
-              <div className="grid grid-cols-1 gap-3 md:grid-cols-3 text-xs">
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2 text-xs">
                 <div>
-                  <label className="mb-1 block text-2xs text-dim">业务空间名称 *</label>
+                  <label htmlFor="workspace-name" className="mb-1 block text-2xs text-dim">业务空间名称 *</label>
                   <input
                     className="field"
                     value={newWsName}
                     onChange={(e) => setNewWsName(e.target.value)}
-                    data-testid="workspace-name"
+                    id="workspace-name" data-testid="workspace-name"
                     placeholder="如 经营分析"
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-2xs text-dim">所属业务领域</label>
+                  <label htmlFor="workspace-domain" className="mb-1 block text-2xs text-dim">所属业务领域</label>
                   <input
                     className="field"
                     value={newWsDomain}
                     onChange={(e) => setNewWsDomain(e.target.value)}
-                    data-testid="workspace-domain"
+                    id="workspace-domain" data-testid="workspace-domain"
                     placeholder="填写所属部门或业务领域"
                   />
                 </div>
-                <div>
-                  <label className="mb-1 block text-2xs text-dim">业务说明</label>
-                  <input
+                <div className="md:col-span-2">
+                  <label className="mb-1 block text-2xs text-dim" htmlFor="business-description">业务说明</label>
+                  <textarea
+                    id="business-description" rows={3}
                     className="field"
                     value={newWsDesc}
-                    onChange={(e) => setNewWsDesc(e.target.value)}
-                    placeholder="简述需要梳理的业务指标与对象范围"
+                    onChange={e => { setNewWsDesc(e.target.value); if (!e.target.value.trim()) setSaveSpec(false) }}
+                    placeholder="说明统计对象、时间范围和计算规则"
                   />
+                  {!!newWsDesc.trim() && <label className="mt-2 flex items-center gap-2">
+                    <input type="checkbox" checked={saveSpec} onChange={e => setSaveSpec(e.target.checked)} />
+                    同时保存为业务规范
+                  </label>}
                 </div>
               </div>
               <div className="text-xs">
@@ -1009,7 +1014,7 @@ function WorkspaceScreen({target}: {target?: MetricTarget}) {
                 </div>
               </div>
               <div className="flex justify-end gap-2">
-                <button type="button" className="btn btn-sm btn-ghost" onClick={() => setShowCreateWs(false)}>
+                <button type="button" className="btn btn-sm btn-ghost" onClick={closeCreator}>
                   取消
                 </button>
                 <button
@@ -1018,7 +1023,7 @@ function WorkspaceScreen({target}: {target?: MetricTarget}) {
                   disabled={busy === 'create-ws' || loadingList}
                   onClick={() => void handleCreateWorkspace()}
                 >
-                  {busy === 'create-ws' ? '创建中…' : '创建空白建模空间'}
+                  {busy === 'create-ws' ? '创建中…' : includeSpec ? '创建并保存业务规范' : '创建空白建模空间'}
                 </button>
               </div>
             </section>
@@ -1034,7 +1039,7 @@ function WorkspaceScreen({target}: {target?: MetricTarget}) {
             <p role="alert" className="rounded-xl border bg-panel p-5 text-sm">
               无法继续维护该指标。请确认有构建权限，并从指标卡片重新选择当前版本。
             </p>
-          ) : !detail ? (
+          ) : creating ? null : !detail ? (
             <WorkspaceHubList
               workspaces={workspaces}
               onSelect={(wsId, tab) => selectWorkspace(wsId, tab)}
@@ -1056,7 +1061,6 @@ function WorkspaceScreen({target}: {target?: MetricTarget}) {
                 activeTab={activeTab}
                 onJumpTab={setTab}
                 onSaveAndExit={handleSaveAndExit}
-                onRetryVerify={handleVerify}
                 busy={busy}
               />}
 
@@ -1085,9 +1089,9 @@ function WorkspaceScreen({target}: {target?: MetricTarget}) {
                     <section className="rounded-xl border bg-panel p-5 flex flex-col gap-4">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div>
-                          <h2 ref={documentHeading} tabIndex={-1} className="text-sm font-semibold text-fg">第二步：导入业务规范与独立参考核对表</h2>
+                          <h2 ref={documentHeading} tabIndex={-1} className="text-sm font-semibold text-fg">导入业务规范与核对报表</h2>
                           <p className="text-2xs text-dim">
-                            支持同时导入 Word/Markdown 口径规范、Excel/CSV 独立参考答案与数据字典；相同内容重复上传会自动幂等去重。
+                            上传口径说明、独立核对报表或数据字典。相同内容和版本只保留一份。
                           </p>
                         </div>
                         <button
@@ -1222,7 +1226,7 @@ function WorkspaceScreen({target}: {target?: MetricTarget}) {
                   {/* Right Col: Analysis Progress & Mode Disclosure */}
                   <div className="flex flex-col gap-5">
                     <section className="rounded-xl border bg-panel p-5 flex flex-col gap-3">
-                      <h3 className="text-sm font-semibold text-fg">联合分析步骤与状态</h3>
+                      <h3 className="text-sm font-semibold text-fg">分析结果</h3>
                       {(() => {
                         const summary = detail.last_analysis_summary || {}
                         const aiAudit = summary.ai_audit as Record<string, unknown> | undefined
@@ -1237,7 +1241,7 @@ function WorkspaceScreen({target}: {target?: MetricTarget}) {
                               : 'var(--text-dim)'
                         const badgeLabel =
                           aiStatus === 'llm_validated'
-                            ? `AI 已校验 (${String(aiAudit?.model || 'LLM')})`
+                            ? `模型输出已检查 (${String(aiAudit?.model || 'LLM')})`
                             : aiStatus === 'llm_failed_fallback'
                               ? `模型降级 (${String(aiAudit?.fallback_reason || 'fallback')})`
                               : '离线确定性规则'
@@ -1265,11 +1269,12 @@ function WorkspaceScreen({target}: {target?: MetricTarget}) {
                         )
                       })()}
 
-                      <div className="space-y-2 text-xs">
-                        {(detail.progress_steps || []).length === 0 ? (
-                          <p className="text-2xs text-dim">点击「执行 AI 文档与数据联合分析」开始多文档冲突识别与数据结构探查。</p>
-                        ) : (
-                          detail.progress_steps.map((st) => (
+                      {!detail.progress_steps?.length ? (
+                        <p className="text-2xs text-dim">确认资料齐全后开始分析。若发现规则冲突或数据不明确，需要进一步确认。</p>
+                      ) : (
+                        <details className="space-y-2 text-xs">
+                          <summary className="cursor-pointer text-dim">查看分析过程</summary>
+                          {detail.progress_steps.map((st) => (
                             <div key={st.key} className="flex items-start gap-2.5 rounded-lg border bg-elev/40 p-2.5">
                               {st.status === 'done' || st.status === 'completed' ? (
                                 <CheckCircle2 size={14} className="mt-0.5 shrink-0 text-[var(--ok)]" />
@@ -1283,9 +1288,9 @@ function WorkspaceScreen({target}: {target?: MetricTarget}) {
                                 <div className="text-2xs text-dim">{st.detail || st.error || st.status}</div>
                               </div>
                             </div>
-                          ))
-                        )}
-                      </div>
+                          ))}
+                        </details>
+                      )}
 
                       <div className="mt-2 grid grid-cols-2 gap-2 border-t pt-3 text-center text-xs tnum">
                         <div className="rounded-lg bg-elev/50 p-2.5">
@@ -2117,16 +2122,16 @@ function WorkspaceScreen({target}: {target?: MetricTarget}) {
                   <section className="rounded-xl border bg-panel p-5 flex flex-col gap-4 text-xs">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div>
-                        <h2 className="text-sm font-semibold text-fg">影响范围预览与原子发布</h2>
+                        <h2 className="text-sm font-semibold text-fg">确认发布范围和影响</h2>
                         <p className="text-2xs text-dim">
-                          仅发布勾选且已确认核验的候选配置；发布前强制评估受影响监控任务，默认保护既有监控继续按原已确认口径运行。
+                          只发布已勾选且核验通过的内容。调整选择或重新试算后，请再次预览影响。现有监控默认沿用原口径。
                         </p>
                       </div>
                       <div className="flex items-center gap-2">
                         <button
                           type="button"
                           className="btn btn-sm"
-                          disabled={busy === 'impact' || selectedPublishKeys.length === 0}
+                          disabled={!!busy || selectedPublishKeys.length === 0}
                           onClick={() => void handlePreviewImpact()}
                         >
                           {busy === 'impact' ? '评估中…' : `预览发布影响 (${selectedPublishKeys.length})`}
@@ -2134,11 +2139,11 @@ function WorkspaceScreen({target}: {target?: MetricTarget}) {
                         <button
                           type="button"
                           className="btn btn-sm btn-primary"
-                          disabled={!detail.can_publish || busy === 'publish' || selectedPublishKeys.length === 0}
+                          disabled={!detail.can_publish || !!busy || !previewReady}
                           onClick={() => void handlePublish()}
                         >
                           <Layers size={13} />
-                          {busy === 'publish' ? '原子发布中…' : '确认并发布到线上'}
+                          {busy === 'publish' ? '发布中…' : '确认并发布到线上'}
                         </button>
                       </div>
                     </div>
@@ -2172,14 +2177,17 @@ function WorkspaceScreen({target}: {target?: MetricTarget}) {
                             <input
                               type="checkbox"
                               checked={checked}
-                              disabled={blocked}
-                              onChange={() =>
+                              disabled={blocked || !!busy}
+                              onChange={() => {
+                                setImpactPreview(null)
+                                setSelectedMigrateWatchIds([])
+                                setWatchMigrationMode('keep_old_pinned')
                                 setSelectedPublishKeys((prev) =>
                                   checked
                                     ? prev.filter((k) => k !== c.candidate_key)
                                     : [...prev, c.candidate_key],
                                 )
-                              }
+                              }}
                             />
                             <span>{c.label}</span>
                             <span className="text-[10px] text-faint">({CAND_KIND_LABEL[c.kind] ?? c.kind})</span>
@@ -2421,163 +2429,65 @@ function WorkspaceScreen({target}: {target?: MetricTarget}) {
               {/* ============================================================= */}
               {activeTab === 'maintenance' && (
                 <div className="flex flex-col gap-5">
-                  <DocumentChangeImpactBanner
-                    impact={lastDocImpact ?? detail.onboarding_state?.last_document_change_impact}
-                  />
-                  {/* A. V2 Revised Spec Incremental Import */}
                   <section className="rounded-xl border bg-panel p-5 flex flex-col gap-4 text-xs">
-                    <div>
-                      <h2 className="text-sm font-semibold text-fg">
-                        新版规范文档增量导入（三路 B / L / R 差异对比）
-                      </h2>
-                      <p className="text-2xs text-dim">
-                        比较原版（B）、本地已确认的规则（L）和新版文档（R）。系统保留本地已确认的规则，当前监控继续使用已发布版本。
-                      </p>
-                    </div>
-
-                    <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-                      <div>
-                        <label className="mb-1 block text-2xs text-dim">新版文档名称</label>
-                        <input
-                          className="field"
-                          value={v2Title}
-                          onChange={(e) => setV2Title(e.target.value)}
-                          placeholder="如：指标统计规范 v2（修订版）"
-                        />
-                      </div>
-                      <div>
-                        <label className="mb-1 block text-2xs text-dim">版本标签</label>
-                        <input
-                          className="field mono"
-                          value={v2Version}
-                          onChange={(e) => setV2Version(e.target.value)}
-                        />
-                      </div>
-                      <div>
-                        <label className="mb-1 block text-2xs text-dim" htmlFor="revision-metric">对比目标指标</label>
-                        <select
-                          className="field"
-                          id="revision-metric"
-                          value={v2CandKey}
-                          onChange={(e) => setV2CandKey(e.target.value)}
-                        >
-                          {metricCandidates.map((m) => (
-                            <option key={m.candidate_key} value={m.candidate_key}>
-                              {m.label}
-                            </option>
-                          ))}
+                    <h2 className="text-sm font-semibold text-fg">修改业务规范</h2>
+                    {!metricCandidates.length ? <p>请先在资料导入中准备要维护的指标。</p> : <>
+                      <label className="flex flex-wrap items-center gap-3">
+                        对比目标指标
+                        <select className="field max-w-sm" aria-label="对比目标指标"
+                          value={v2CandKey} disabled={!!target || !!busy}
+                          onChange={e => {
+                            setV2CandKey(e.target.value)
+                            setV2Title('')
+                            setV2Version('')
+                            setV2Text('')
+                            setComparisonHint('')
+                          }}>
+                          {!revisionMetric && <option value="">请选择要维护的指标</option>}
+                          {metricCandidates.map(c => <option value={c.candidate_key} key={c.candidate_key}>
+                            {c.label}{c.pending_revision ? ' · 待核对' : ''}
+                          </option>)}
                         </select>
-                      </div>
-                    </div>
-
-                    <textarea
-                      className="field min-h-[84px] text-xs"
-                      value={v2Text}
-                      onChange={(e) => setV2Text(e.target.value)}
-                      placeholder={guidance?.revision_example || '粘贴新版业务规范，说明涉及的指标、修改内容及适用范围。'}
-                    />
-
-                    <div className="flex justify-end">
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-primary"
-                        disabled={busy === 'v2-diff' || !v2Title.trim() || !v2Text.trim()}
-                        onClick={() => void handleReimportV2()}
-                      >
-                        <GitCompare size={13} />
-                        {busy === 'v2-diff' ? '对比分析中…' : '导入新版并执行三路差异分析'}
-                      </button>
-                    </div>
-
-                    {v2Diff && (
-                      <div className="space-y-3 rounded-xl border bg-elev/30 p-4">
-                        <div className="rounded-lg border border-[var(--ok)]/40 bg-panel px-3 py-2 text-2xs text-[var(--ok)]">
-                          {v2Diff.live_unchanged_notice}
-                        </div>
-
-                        {v2Diff.diff_items.map((item) => (
-                          <div key={item.candidate_key} className="rounded-lg border bg-panel p-3 space-y-2">
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <span className="font-semibold text-fg">
-                                {item.label}（本地保护冲突 {item.conflict_count} 项 · 可更新 {item.update_count} 项）
-                              </span>
-                              <button
-                                type="button"
-                                className="btn btn-xs btn-primary"
-                                disabled={busy === `v2-apply-${item.candidate_key}`}
-                                onClick={() => void handleApplyV2Item(item.candidate_key, item.fields)}
-                              >
-                                应用勾选差异到候选草稿
-                              </button>
-                            </div>
-                            <div className="overflow-x-auto">
-                              <table className="w-full text-left text-2xs">
-                                <thead>
-                                  <tr className="border-b text-faint">
-                                    <th className="py-1 pr-2">采纳新版</th>
-                                    <th className="py-1 pr-3">业务项</th>
-                                    <th className="py-1 pr-3">差异状态</th>
-                                    <th className="py-1 pr-3">原基线 (B)</th>
-                                    <th className="py-1 pr-3">客户本地确认 (L)</th>
-                                    <th className="py-1">新版建议 (R)</th>
-                                  </tr>
-                                </thead>
-                                <tbody className="divide-y">
-                                  {item.fields
-                                    .filter((f) => f.state !== 'unchanged')
-                                    .map((f) => {
-                                      const k = `${item.candidate_key}::${f.field}`
-                                      return (
-                                        <tr key={f.field}>
-                                          <td className="py-2 pr-2">
-                                            <input
-                                              type="checkbox"
-                                              checked={Boolean(v2AcceptMap[k])}
-                                              onChange={(e) =>
-                                                setV2AcceptMap((prev) => ({ ...prev, [k]: e.target.checked }))
-                                              }
-                                            />
-                                          </td>
-                                          <td className="py-2 pr-3 font-medium text-fg">{f.label}</td>
-                                          <td className="py-2 pr-3 whitespace-nowrap">
-                                            <span
-                                              className="rounded px-1.5 py-0.5 text-[10px] font-medium"
-                                              style={{
-                                                background: f.is_local_override_protected
-                                                  ? 'color-mix(in srgb, var(--err) 14%, transparent)'
-                                                  : 'color-mix(in srgb, var(--accent) 14%, transparent)',
-                                                color: f.is_local_override_protected ? 'var(--err)' : 'var(--accent)',
-                                              }}
-                                            >
-                                              {f.is_local_override_protected ? '本地覆盖受保护（冲突）' : f.state}
-                                            </span>
-                                          </td>
-                                          <td className="py-2 pr-3 text-dim">{String(f.baseline_b ?? '—')}</td>
-                                          <td className="py-2 pr-3 font-medium text-fg">{String(f.local_l ?? '—')}</td>
-                                          <td className="py-2 text-accent">{String(f.revised_r ?? '—')}</td>
-                                        </tr>
-                                      )
-                                    })}
-                                </tbody>
-                              </table>
-                            </div>
+                      </label>
+                      {revisionMetric?.pending_revision ? (
+                        <RevisionReview key={revisionMetric.pending_revision.review_ref}
+                          review={revisionMetric.pending_revision} technical={detail.can_view_technical}
+                          busy={!!busy} onConfirm={handleApplyV2Item} />
+                      ) : revisionMetric && <>
+                        <label className="space-y-2">
+                          <span>新版业务规范</span>
+                          <textarea className="field block w-full" rows={4} aria-label="新版业务规范"
+                            placeholder="粘贴新版说明，或填写需要调整的业务规则"
+                            value={v2Text} onChange={e => { setV2Text(e.target.value); setComparisonHint('') }} />
+                        </label>
+                        <p className="text-dim">
+                          使用「口径定义」开头可更新业务说明。修改说明不会自动改写公式。比较后只核对列出的变化，未识别的计算规则请交给搭建人员。
+                        </p>
+                        <details>
+                          <summary className="cursor-pointer text-dim">资料名称和版本</summary>
+                          <div className="mt-2 flex flex-wrap gap-2">
+                            <input className="field max-w-sm" aria-label="资料名称"
+                              value={v2Title} placeholder={revisionMetric.label + '修订说明'}
+                              onChange={e => setV2Title(e.target.value)} />
+                            <input className="field w-24" aria-label="资料版本" placeholder={'修订稿 ' + (revisionMetric.revision + 1)} value={v2Version}
+                              onChange={e => setV2Version(e.target.value)} />
                           </div>
-                        ))}
-
-                        <div className="text-2xs text-dim">
-                          受影响视图与监控：
-                          {v2Diff.impact_analysis.affected_watches.length > 0
-                            ? v2Diff.impact_analysis.affected_watches
-                                .map((w) => `${w.name}（继续按原口径运行）`)
-                                .join('、')
-                            : '当前无运行中监控受影响'}
+                        </details>
+                        <div>
+                          <button type="button" className="btn btn-sm btn-primary"
+                            disabled={!!busy || !v2Text.trim()} onClick={() => void handleReimportV2()}>
+                            {busy === 'v2-diff' ? '正在比较…' : '保存资料并比较修改'}
+                          </button>
+                          {comparisonHint && <p role="status" className="mt-2 text-dim">{comparisonHint}</p>}
                         </div>
-                      </div>
-                    )}
+                      </>}
+                    </>}
                   </section>
 
                   {!target && <>
-                  <section className="rounded-xl border bg-panel p-5 flex flex-col gap-3 text-xs">
+                  <details>
+                    <summary className="cursor-pointer text-xs">检查新增对象和未知编码</summary>
+                  <section className="mt-2 rounded-xl border bg-panel p-5 flex flex-col gap-3 text-xs">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div>
                         <h2 className="text-sm font-semibold text-fg">
@@ -2636,12 +2546,14 @@ function WorkspaceScreen({target}: {target?: MetricTarget}) {
                     )}
                   </section>
 
-                  {/* C. Publish Snapshots & Safe Rollback */}
+                  </details>
+                  <details>
+                    <summary className="cursor-pointer text-xs">版本记录与回退（{detail.snapshots.length}）</summary>
                   <section className="rounded-xl border bg-panel p-5 flex flex-col gap-3 text-xs">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <h2 className="flex items-center gap-1.5 text-sm font-semibold text-fg">
                         <History size={15} className="text-accent" />
-                        发布版本快照与一键安全回退 ({detail.snapshots.length})
+                        整个空间的发布记录与回退 ({detail.snapshots.length})
                       </h2>
                       <input
                         className="field w-72 h-8 text-xs"
@@ -2712,6 +2624,7 @@ function WorkspaceScreen({target}: {target?: MetricTarget}) {
                       </div>
                     )}
                   </section>
+                  </details>
                   </>}
                 </div>
               )}

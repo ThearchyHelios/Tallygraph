@@ -799,6 +799,8 @@ async def test_ai_modeling_invocation_validation_and_fallback_audit(
     audit_ok = det_ok["last_analysis_summary"]["ai_audit"]
     assert audit_ok["status"] == "llm_validated"
     assert audit_ok["called"] is True
+    assert audit_ok["provider"] == "controlled_stub" and audit_ok["model"] == "controlled-stub"
+    assert audit_ok["is_real_llm"] is False
     assert audit_ok["validated_counts"]["terms"] == 1
     assert audit_ok["validated_counts"]["mappings"] == 2
     assert audit_ok["rejected_counts"]["invalid_schema_mappings"] == 1

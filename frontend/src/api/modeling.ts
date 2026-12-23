@@ -124,6 +124,13 @@ export interface ModelingCandidate {
     applicable_scope?: Record<string, unknown>
   }
   target_ref: string
+  pending_revision?: {
+    review_ref: string
+    title: string
+    version: string
+    fields: ModelingV2DiffResult['diff_items'][number]['fields']
+    impact?: { watches: number; plans: number; metrics: number }
+  } | null
   blocks_formal_alert: boolean
   decision_reason: string
   decided_by: string | null
@@ -441,6 +448,7 @@ export interface ModelingV2DiffResult {
   live_unchanged_notice: string
   diff_items: Array<{
     candidate_key: string
+    review_ref: string | null
     label: string
     target_ref: string
     conflict_count: number
@@ -494,7 +502,7 @@ export const modelingApi = {
       can_publish: boolean
       can_view_technical: boolean
     }>('/modeling/workspaces'),
-  createWorkspace: (body: { name: string; description?: string; domain_label?: string; source_ids: string[] }) =>
+  createWorkspace: (body: { name: string; description?: string; save_description_as_spec?: boolean; domain_label?: string; source_ids: string[] }) =>
     post<ModelingWorkspaceSummary>('/modeling/workspaces', body),
   getWorkspace: (id: string, target?: MetricTarget) => get<ModelingWorkspaceDetail>(`/modeling/workspaces/${encodeURIComponent(id)}${metricQuery(target)}`),
   patchWorkspace: (
@@ -673,7 +681,7 @@ export const modelingApi = {
   ) => post<ModelingV2DiffResult>(`/modeling/workspaces/${encodeURIComponent(wsId)}/reimport-v2${metricQuery(target)}`, body),
   applyV2Diff: (
     wsId: string,
-    body: { candidate_key: string; accept_fields: string[]; reject_fields: string[] },
+    body: { candidate_key: string; accept_fields: string[]; reject_fields: string[]; review_ref: string },
     target?: MetricTarget,
   ) => post<Record<string, unknown>>(`/modeling/workspaces/${encodeURIComponent(wsId)}/v2-diff/apply${metricQuery(target)}`, body),
   scanMaintenance: (wsId: string, known_event_codes: string[] = []) =>

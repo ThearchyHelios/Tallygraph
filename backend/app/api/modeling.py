@@ -81,6 +81,7 @@ router = APIRouter(prefix="/api/modeling", tags=["modeling"], dependencies=[Depe
 class WorkspaceCreateIn(BaseModel):
     name: str = Field(min_length=1, max_length=200)
     description: str = ""
+    save_description_as_spec: bool = False
     domain_label: str = ""
     source_ids: list[str] = Field(default_factory=list)
 
@@ -170,6 +171,7 @@ class ReimportV2In(BaseModel):
 
 
 class V2DiffApplyIn(BaseModel):
+    review_ref: str | None = Field(default=None, min_length=1, max_length=128)
     candidate_key: str = Field(min_length=1)
     accept_fields: list[str] = Field(default_factory=list)
     reject_fields: list[str] = Field(default_factory=list)
@@ -249,6 +251,7 @@ async def api_create_modeling_workspace(
             session,
             name=payload.name,
             description=payload.description,
+            save_description_as_spec=payload.save_description_as_spec,
             domain_label=payload.domain_label,
             source_ids=payload.source_ids,
             owner=actor,
@@ -790,6 +793,8 @@ async def api_apply_v2_diff(
     target: str | None = Depends(_metric_target),
 ) -> dict[str, Any]:
     _check_target(target, [payload.candidate_key])
+    if not payload.review_ref:
+        raise CodedHTTPException(409, "请重新打开规范对比，核对最新内容后再确认。", "modeling_review_changed")
     principal = deps.current_principal()
     actor = deps.actor_of(x_actor) or principal.username or "modeling_user"
     try:
@@ -799,6 +804,7 @@ async def api_apply_v2_diff(
             candidate_key=payload.candidate_key,
             accept_fields=payload.accept_fields,
             reject_fields=payload.reject_fields,
+            review_ref=payload.review_ref,
             actor=actor,
         )
     except ValueError as exc:

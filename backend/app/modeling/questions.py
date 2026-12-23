@@ -109,6 +109,8 @@ async def _recompute_candidate_from_answered_questions(
     other still-answered question's rules, local_override_fields, and recompiled executable SQL!
     """
     payload = copy.deepcopy(dict(cand.payload or {}))
+    # A pending comparison is active work, never part of the old rules restored by a withdrawal.
+    pending = payload.pop("_pending_v2_diff", None)
     # Capture pristine pre-question base payload & scope on first question mutation
     if "_pre_question_base" not in payload:
         base_snap = {k: v for k, v in payload.items() if k != "_pre_question_base"}
@@ -116,7 +118,10 @@ async def _recompute_candidate_from_answered_questions(
         payload["_pre_question_scope"] = copy.deepcopy(dict(cand.applicable_scope or {}))
         payload["_pre_question_overrides"] = list(cand.local_override_fields or [])
 
+    payload["_pre_question_base"].pop("_pending_v2_diff", None)
     base_payload = copy.deepcopy(dict(payload["_pre_question_base"]))
+    if pending:
+        base_payload["_pending_v2_diff"] = pending
     if payload.get("requires_reanalysis"):
         base_payload["requires_reanalysis"] = True
     base_scope = copy.deepcopy(dict(payload.get("_pre_question_scope") or {}))
@@ -215,6 +220,10 @@ async def resolve_modeling_question(
     if act not in ("answer", "defer", "delegate", "reject", "withdraw"):
         raise MonitoringValidationError(f"不支持的问题处置动作「{act}」", code="invalid_question_action")
 
+    if q.category == "v2_diff" and q.status == "withdrawn":
+        raise MonitoringConflictError(
+            "这份规范已被新版替代，请重新核对最新内容。", code="modeling_review_changed", current_revision=q.revision,
+        )
     if q.revision != expected_revision:
         raise MonitoringConflictError(
             "该待确认问题已被其他人更新，请刷新后重试",
@@ -366,6 +375,21 @@ async def resolve_modeling_question(
             q.answered_at = now
             await session.flush()
             for c in affected_cands:
+                pending = (c.payload or {}).get("_pending_v2_diff")
+                if q.category == "v2_diff" and pending and any(
+                    p.get("doc_id") == pending.get("doc_id") for p in q.provenance or []
+                ):
+                    # Resolving the corresponding question and deciding in the comparison
+                    # are two views of the same field. Leave the other fields open for review.
+                    remaining = [f for f in pending["fields"] if f["field"] != (q.impact_summary or {}).get("field")]
+                    updated = dict(c.payload)
+                    if any(f.get("state") != "missing" for f in remaining):
+                        updated["_pending_v2_diff"] = {**pending, "fields": remaining}
+                    else:
+                        updated.pop("_pending_v2_diff", None)
+                    c.payload = updated
+                    if c.status == "published" and q.selected_option == "accept_v2":
+                        c.status = "confirmed"
                 unmapped = await _recompute_candidate_from_answered_questions(
                     session, workspace_id=workspace_id, cand=c, actor=actor, now=now
                 )

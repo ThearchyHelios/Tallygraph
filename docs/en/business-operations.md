@@ -89,3 +89,9 @@ Start with two timeouts of 45 seconds, recommend 70 seconds and override to 55. 
 Describe the intended time, threshold or duration in the existing watch editor. The service extracts literal values and asks the model to disambiguate. Select individual changes, review the units and values and save a new version. Opening the editor and requesting suggestions do not activate a watch or send notifications.
 
 Propose three changes and accept two. Reopen to confirm the third field, budget, recipients and scope remain intact. Truncation, ambiguity or stale revisions require manual review or a fresh attempt. Basic parsing for new watches is distinguished from model suggestions.
+
+## Starting a model and revising existing guidance
+
+Describe the need and choose available sources. Only an explicit selection saves the description as a specification. Start analysis when ready and review each proposal. Incomplete model responses or missing evidence require manual review. For existing metrics, compare the original, current and proposed values. Refreshing retains the pending comparison. Check the actual impact and verify again after edits.
+
+Creation defaults to `save_description_as_spec=false`. After `reimport-v2`, supply the current `diff_items[].review_ref` or `candidates[].pending_revision.review_ref` to `v2-diff/apply`. Missing references, replaced documents and stale revisions return 409. Reopen the comparison. Older previews cannot publish new edits and a revision cannot be accepted twice.

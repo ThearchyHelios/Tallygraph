@@ -42,9 +42,11 @@ from app.modeling.analyzer import (
     _upsert_candidate,
     _upsert_question,
     add_source_document,
+    revision_review_ref,
 )
+from app.modeling.transactions import reserve_workspace_write
 from app.modeling.verifier import verify_workspace_candidates
-from app.monitoring.store import MonitoringValidationError
+from app.monitoring.store import MonitoringConflictError, MonitoringValidationError
 
 _DIFF_FIELDS = (
     ("unit", "展示单位"),
@@ -145,12 +147,19 @@ async def import_revised_spec_and_diff(
         raw_text=raw_text,
         raw_bytes=raw_bytes,
         filename=filename,
+        candidate_key=candidate_key,
         actor=actor,
     )
     doc_dict = ing["document"]
     doc_row = await session.get(ModelingSourceDoc, doc_dict["id"])
     assert doc_row is not None
 
+    # Import commits the source document. Re-read the current candidate under the write reservation
+    # so a concurrent edit made while saving that document cannot be overwritten by an older payload.
+    await reserve_workspace_write(session, workspace_id)
+    targets = list(await session.scalars(selection_query.execution_options(populate_existing=True)))
+    if candidate_key is not None and not targets:
+        raise MonitoringConflictError("指标已经变化，请重新选择要核对的指标。", code="modeling_target_changed")
     selection = ((ws.last_analysis_summary or {}).get("business_settings") or {}).get("domain_pack", "auto")
     extracted_r = _extract_v2_rules_from_text(doc_row.raw_text, selection)
     if proposed_field_overrides:
@@ -159,6 +168,30 @@ async def import_revised_spec_and_diff(
     diff_items: list[dict[str, Any]] = []
     affected_metric_keys: set[str] = set()
     affected_candidate_keys: list[str] = []
+
+    old_doc_ids = {
+        pending["doc_id"] for cand in targets
+        if (pending := (cand.payload or {}).get("_pending_v2_diff")) and pending.get("doc_id")
+        and pending.get("doc_id") != doc_row.id
+    }
+    if old_doc_ids:
+        # A comparison can have a linked question. Replacing its source also retires
+        # the old answer controls, even when the new document has no recognized changes.
+        open_reviews = await session.scalars(select(ModelingQuestion).where(
+            ModelingQuestion.workspace_id == workspace_id, ModelingQuestion.category == "v2_diff",
+            ModelingQuestion.status.in_(("open", "delegated")),
+        ))
+        scope = {cand.candidate_key for cand in targets}
+        for q in open_reviews:
+            if scope.isdisjoint(q.blocks_candidate_keys or []):
+                continue
+            if any(p.get("doc_id") in old_doc_ids for p in q.provenance or []):
+                q.status = "withdrawn"
+                q.updated_at = utcnow()
+                q.revision = int(q.revision or 1) + 1
+                q.audit_log = [*(q.audit_log or []), {
+                    "action": "superseded", "document_id": doc_row.id, "actor": actor, "at": q.updated_at.isoformat(),
+                }]
 
     for cand in targets:
         live_p = dict(cand.payload or {})
@@ -198,7 +231,12 @@ async def import_revised_spec_and_diff(
                     "auto_acceptable": st in ("update", "new"),
                 })
 
-        if field_diffs:
+        actionable = any(field["state"] != "missing" for field in field_diffs)
+        if not actionable:
+            if live_p.pop("_pending_v2_diff", None):
+                cand.payload = live_p
+                cand.updated_at = utcnow()
+        else:
             affected_candidate_keys.append(cand.candidate_key)
             mk = str(cand.target_ref or cand.candidate_key)
             affected_metric_keys.add(mk)
@@ -220,7 +258,7 @@ async def import_revised_spec_and_diff(
                 await _upsert_question(
                     session,
                     workspace_id=workspace_id,
-                    question_key=f"v2_conflict:{cand.candidate_key}:{c0['field']}:{version_label}",
+                    question_key=f"v2_conflict:{cand.id}:{doc_row.id}:{c0['field']}",
                     category="v2_diff",
                     priority="high",
                     assigned_role="domain_owner",
@@ -263,6 +301,7 @@ async def import_revised_spec_and_diff(
         diff_items.append({
             "candidate_key": cand.candidate_key,
             "label": cand.label,
+            "review_ref": revision_review_ref(cand) if actionable else None,
             "target_ref": cand.target_ref,
             "fields": field_diffs,
             "conflict_count": sum(1 for f in field_diffs if f["state"] == "conflict"),
@@ -321,7 +360,7 @@ async def import_revised_spec_and_diff(
             "affected_metrics": sorted(affected_metric_keys),
             "affected_factors": affected_factors,
             "affected_watches": affected_watches,
-            "affected_dashboards_and_reports": ["经营简报", "经营分析周报"],
+            "affected_dashboards_and_reports": [],
             "reverified_only_affected": affected_candidate_keys,
         },
         "verification": reverify,
@@ -339,12 +378,14 @@ async def apply_v2_diff_decisions(
     candidate_key: str,
     accept_fields: Sequence[str] = (),
     reject_fields: Sequence[str] = (),
+    review_ref: str | None = None,
     actor: str = "modeling_user",
 ) -> dict[str, Any]:
     """Selectively accept/reject v2 diff fields while protecting unaccepted local overrides."""
+    await reserve_workspace_write(session, workspace_id)
     cand = (
         await session.execute(
-            select(ModelingCandidate).where(
+            select(ModelingCandidate).execution_options(populate_existing=True).where(
                 ModelingCandidate.workspace_id == workspace_id,
                 ModelingCandidate.kind == "metric",
                 ModelingCandidate.candidate_key == candidate_key,
@@ -355,12 +396,17 @@ async def apply_v2_diff_decisions(
         raise ValueError(f"找不到指标候选「{candidate_key}」")
 
     payload = copy.deepcopy(dict(cand.payload or {}))
+    if review_ref is not None and review_ref != revision_review_ref(cand):
+        raise MonitoringConflictError("规范或指标已经更新，请刷新并重新核对后再确认。", code="modeling_review_changed")
     pending = payload.get("_pending_v2_diff")
     if not isinstance(pending, Mapping):
         raise MonitoringValidationError("该候选不存在待处理的新版规范差异", code="no_pending_v2_diff")
 
     accept_set = set(accept_fields)
     reject_set = set(reject_fields)
+    known = {f.get("field") for f in pending.get("fields") or []}
+    if review_ref and (accept_set & reject_set or (accept_set | reject_set) - known or not (accept_set | reject_set)):
+        raise MonitoringValidationError("请重新核对要采纳或保留的内容。", code="invalid_review_decision")
     applied: list[str] = []
     rejected: list[str] = []
     overrides = list(cand.local_override_fields or [])
@@ -369,10 +415,15 @@ async def apply_v2_diff_decisions(
     for f in pending.get("fields") or []:
         fname = str(f.get("field") or "")
         if fname in accept_set:
+            if review_ref and payload.get(fname) != f.get("local_l"):
+                raise MonitoringConflictError("该字段已经修改，请重新导入规范并核对。", code="modeling_review_changed")
             if f.get("state") == "missing":
                 raise MonitoringValidationError(f"字段「{fname}」属于新版漏提取，禁止当作删除接受", code="missing_field_not_acceptable")
             payload[fname] = f.get("revised_r")
             applied.append(fname)
+        elif f.get("state") == "missing":
+            # A field omitted by the revised document is neither a deletion nor an explicit override.
+            continue
         elif fname in reject_set:
             # Mark rejected field as explicitly protected local override!
             if fname not in overrides:
@@ -392,9 +443,39 @@ async def apply_v2_diff_decisions(
     cand.decided_at = utcnow()
     cand.revision = int(cand.revision or 1) + 1
     cand.updated_at = utcnow()
+    # The publish endpoint checks the workspace revision. An older preview must not publish these edits.
+    ws = await session.get(ModelingWorkspace, workspace_id, populate_existing=True)
+    if ws is None:
+        raise ValueError("找不到要维护的工作区")
+    ws.revision = int(ws.revision or 1) + 1
+    ws.updated_at = utcnow()
 
     reverify_keys: list[str] = []
     unmapped_rules: list[str] = []
+    if rejected:
+        conflicts = await session.scalars(select(ModelingQuestion).where(
+            ModelingQuestion.workspace_id == workspace_id,
+            ModelingQuestion.category == "v2_diff",
+            ModelingQuestion.status.in_(("open", "delegated")),
+        ))
+        for q in conflicts:
+            if candidate_key not in (q.blocks_candidate_keys or []):
+                continue
+            field = (q.impact_summary or {}).get("field")
+            if field not in rejected or not any(p.get("doc_id") == pending.get("doc_id") for p in q.provenance or []):
+                continue
+            now = utcnow()
+            q.status, q.selected_option = "answered", "keep_local"
+            q.answered_at, q.answered_by = now, actor
+            q.answer_reason = "核对新版业务规范后保留原值"
+            q.audit_log = [*(q.audit_log or []), {
+                "action": "v2_diff_rejected", "field": field, "selected_option": q.selected_option,
+                "at": now.isoformat(), "actor": actor,
+            }]
+            q.revision = int(q.revision or 1) + 1
+            q.updated_at = now
+            reverify_keys.append(candidate_key)
+
     if applied:
         from app.modeling.compiler import apply_business_rules_to_candidate
 
@@ -403,9 +484,10 @@ async def apply_v2_diff_decisions(
         unmapped_rules = apply_business_rules_to_candidate(cand)
         cand.verification_status = "unverified"
         cand.blocks_formal_alert = True
-        if cand.status == "verified":
+        if cand.status in ("verified", "published"):
             cand.status = "confirmed"
-        reverify_keys.append(candidate_key)
+        if candidate_key not in reverify_keys:
+            reverify_keys.append(candidate_key)
 
         # Keep event-sourced ModelingQuestion answers & _pre_question_base synchronized so later withdraws never revert v2!
         now = utcnow()
@@ -419,6 +501,8 @@ async def apply_v2_diff_decisions(
         synced_fields: set[str] = set()
         for q in ws_qs:
             if candidate_key not in (q.blocks_candidate_keys or []):
+                continue
+            if q.category == "v2_diff" and not any(p.get("doc_id") == pending.get("doc_id") for p in q.provenance or []):
                 continue
             for fname in applied:
                 new_val = (cand.payload or {}).get(fname)
