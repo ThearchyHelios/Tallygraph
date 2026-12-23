@@ -8,6 +8,7 @@ from __future__ import annotations
 import copy
 
 import pytest
+from sqlalchemy import delete, select
 
 from app.api.deps import Principal
 from app.apps import lint as lint_mod
@@ -306,12 +307,24 @@ async def test_a_bad_shape_is_app_format():
 # --------------------------------------------------------------------------
 
 
-async def test_derive_a_dashboard_prefers_the_schedule():
+@pytest.fixture
+async def dashboard_schedules():
+    """Keep real commits visible across sessions without leaving due jobs for the scheduler."""
+    ids = []
+    yield ids
+    async with SessionLocal() as session:
+        await session.execute(delete(Schedule).where(Schedule.id.in_(ids)))
+        await session.commit()
+        assert not await session.scalar(select(Schedule.id).where(Schedule.id.in_(ids)).limit(1))
+
+
+async def test_derive_a_dashboard_prefers_the_schedule(dashboard_schedules):
     wf, info = await make_workflow(weekly())
     async with SessionLocal() as session:
         sch = Schedule(name="周一", workflow_id=wf, cron="0 9 * * 1", timezone="Asia/Shanghai", run_class="formal")
         session.add(sch)
         await session.commit()
+        dashboard_schedules.append(sch.id)
         spec = await derive_app(session, wf, 1)
     assert spec["format"] == "agentlab.app/1" and spec["pins"][0]["use"] == "view"
     assert spec["pins"][0]["graph_hash"] == info["hash"] and spec["pins"][0]["level"] == "governed"
@@ -359,7 +372,7 @@ async def test_derive_a_process_leaves_slots_empty(monkeypatch):
     assert {"app.slot_unbound", "app.reconciler_unbound"} <= codes(issues, "error")
 
 
-async def test_an_empty_dashboard_says_when_data_will_come():
+async def test_an_empty_dashboard_says_when_data_will_come(dashboard_schedules):
     """看板还没有封存运行：不是解析出错，写明还没有数据、什么时候会有（定时任务下次运行的时间，或者要等一次正式运行）。"""
     from datetime import datetime, timezone
 
@@ -374,6 +387,7 @@ async def test_an_empty_dashboard_says_when_data_will_come():
                           run_class="formal", enabled=False)
         session.add_all([on, paused])
         await session.commit()
+        dashboard_schedules.extend((on.id, paused.id))
         state = (await load_pins(session, base_spec(wf, info)))["main"]
         assert "定时任务「周一早上」下一次在 2026-10-19" in await _empty_text(session, state, f"schedule:{on.id}")
         assert "定时任务「停着的」已停用" in await _empty_text(session, state, f"schedule:{paused.id}")
