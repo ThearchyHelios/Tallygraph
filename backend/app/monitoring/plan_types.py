@@ -66,10 +66,12 @@ class Revision(StrictInput):
 
 class CreatePlan(StrictInput):
     metric_key: Key
+    definition_ref: Key | None = None
     draft: PlanDocument
 
 
 class EditPlan(Revision):
+    definition_ref: Key | None = None
     draft: PlanDocument
 
 

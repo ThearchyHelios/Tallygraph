@@ -129,3 +129,7 @@ Start with a dated metric in the directory. Describe the rule or fill it in dire
 ## Preserve rules-only monitoring when changing budgets
 
 Bulk previews flag watches that retain their model call limits. A positive recommendation cannot opt in a rules-only watch or one configured with a zero limit. Other selected fields can still change. Undo restores the original settings, including an absent schedule. Retail, subscriptions and support checks cover preview, save, undo and separation from the live version.
+
+## Choose an attribution plan for a selected metric
+
+Builders can inspect their matching plans, select one or start a separate draft. The directory reference pins identity and edition across navigation, suggestions, impact review and draft saves. Stale references require a fresh choice. The original request pre-fills the assistant and stays out of the URL. Saving does not execute, publish or bind a plan. Retail sales, active subscribers and support ratings cover multiple plans, no matching plans, stale or mismatched links and live-model regional breakdowns.

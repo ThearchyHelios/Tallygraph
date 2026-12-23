@@ -27,6 +27,7 @@ class Turn(StrictInput):
 
 class Interview(StrictInput):
     metric_key: Key
+    definition_ref: Key | None = None
     mode: Literal["extract", "create", "revise", "feedback"]
     draft: PlanDocument
     message: str = Field(default="", max_length=2000)
@@ -51,7 +52,7 @@ async def document(file: UploadFile):
 
 
 async def context(session, payload):
-    metric, source = await store.metric_source(session, payload.metric_key)
+    metric, source = await store.metric_source(session, payload.metric_key, definition_ref=payload.definition_ref)
     revision = None
     reviews = []
     if payload.mode == "feedback" and not payload.plan_id:

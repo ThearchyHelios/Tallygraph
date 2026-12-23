@@ -33,7 +33,7 @@ def available():
 
 
 def describe(m):
-    return dict(key=m.key, name=m.name, source_id=m.source_id, unit=m.unit, grain=m.default_time_grain,
+    return dict(key=m.key, edition=m.version, name=m.name, source_id=m.source_id, unit=m.unit, grain=m.default_time_grain,
                 description=m.description[:600], dimensions=[
                     {"key": d["key"], "label": d.get("label") or d["key"]}
                     for d in m.dimensions if d.get("key") and not d.get("contribution_only")])
@@ -49,19 +49,27 @@ async def catalog(session):
     return dict(metrics=metrics, watches=watches)
 
 
-async def metric_source(session, key):
+async def metric_source(session, key, *, definition_ref=None):
     owner()
+    selected = None
+    if definition_ref is not None:
+        # The definition directory itself loads plan references.
+        from app.monitoring.watch_definition import watch_definition
+
+        selected = await watch_definition(session, definition_ref, key=key)
     row = (await session.execute(available().where(SemanticMetric.key == key))).first()
     if not row:
         raise HTTPException(404, "指标不可用，请确认已启用且配置了日、周或月统计。")
+    if selected and row[0].version != selected["edition"]:
+        raise HTTPException(409, "指标口径已更新，请重新选择后再维护归因方案。")
     return row
 
 
-async def fetch(session, plan_id, expected=None):
+async def fetch(session, plan_id, expected=None, *, definition_ref=None):
     plan = await session.scalar(select(AttributionPlan).where(
         AttributionPlan.id == plan_id, AttributionPlan.owner == owner()).execution_options(populate_existing=True))
     if plan:
-        metric, source = await metric_source(session, plan.metric_key)
+        metric, source = await metric_source(session, plan.metric_key, definition_ref=definition_ref)
         if metric.id == plan.metric_id and source_access(source, deps.current_principal()) == plan.access:
             if expected is not None and plan.revision != expected:
                 raise conflict()

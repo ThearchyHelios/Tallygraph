@@ -37,7 +37,7 @@ async def list_plans(session: AsyncSession = Depends(get_session)):
 
 @router.post("", status_code=201)
 async def create(payload: CreatePlan, session: AsyncSession = Depends(get_session)):
-    metric, source = await store.metric_source(session, payload.metric_key)
+    metric, source = await store.metric_source(session, payload.metric_key, definition_ref=payload.definition_ref)
     plan = AttributionPlan(metric_key=metric.key, metric_id=metric.id, owner=store.owner(),
                            access=source_access(source, deps.current_principal()), draft=payload.draft.model_dump())
     session.add(plan)
@@ -54,7 +54,7 @@ async def read(plan_id: str, session: AsyncSession = Depends(get_session)):
 
 @router.put("/{plan_id}")
 async def edit(plan_id: str, payload: EditPlan, session: AsyncSession = Depends(get_session)):
-    plan, _ = await store.fetch(session, plan_id, payload.expected_revision)
+    plan, _ = await store.fetch(session, plan_id, payload.expected_revision, definition_ref=payload.definition_ref)
     await store.change(session, plan, payload.expected_revision, "edit", draft=payload.draft.model_dump())
     await session.commit()
     return await store.detail(session, plan_id)

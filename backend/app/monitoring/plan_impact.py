@@ -50,7 +50,9 @@ async def drift(session, plan, metric):
 
 
 async def impact(session, plan_id, request):
-    plan, metric = await store.fetch(session, plan_id, request.expected_revision)
+    plan, metric = await store.fetch(
+        session, plan_id, request.expected_revision, definition_ref=request.definition_ref,
+    )
     before = plan.draft
     if plan.active_version:
         before = (await session.get(PlanVersion, (plan_id, plan.active_version))).draft

@@ -29,6 +29,7 @@ export interface PlanDocument {
 }
 
 export interface PlanMetric {
+  edition: number
   key: string
   name: string
   unit: string
@@ -119,6 +120,7 @@ export interface PlanProposal {
 }
 
 export interface PlanRequest {
+  definition_ref?: string
   metric_key: string
   draft: PlanDocument
   plan_id?: string
@@ -149,9 +151,10 @@ export const plansApi = {
   catalog: () => get<PlanCatalog>(plansPath + '/catalog'),
   list: () => get<{ plans: AttributionPlan[] }>(plansPath),
   detail: (id: string) => get<AttributionPlan>(planPath(id)),
-  create: (metric_key: string, draft: PlanDocument) => post<AttributionPlan>(plansPath, { metric_key, draft }),
-  save: (id: string, expected_revision: number, draft: PlanDocument) =>
-    put<AttributionPlan>(planPath(id), { expected_revision, draft }),
+  create: (metric_key: string, draft: PlanDocument, definition_ref?: string) =>
+    post<AttributionPlan>(plansPath, { metric_key, draft, definition_ref }),
+  save: (id: string, expected_revision: number, draft: PlanDocument, definition_ref?: string) =>
+    put<AttributionPlan>(planPath(id), { expected_revision, draft, definition_ref }),
   trial: (plan: AttributionPlan, pairs: PlanPair[], scope: Record<string, unknown>, version?: number) =>
     post<AttributionPlan>(planPath(plan.id) + '/trial', { expected_revision: plan.revision, pairs, scope, version }),
   publish: (plan: AttributionPlan, reason: string) => post<AttributionPlan>(
@@ -160,8 +163,8 @@ export const plansApi = {
     planPath(plan.id) + '/rollback', { expected_revision: plan.revision, version, reason }),
   bind: (plan: AttributionPlan, watch_id: string, watch_version: number, version: number | null) =>
     post<AttributionPlan>(planPath(plan.id) + '/bind', { expected_revision: plan.revision, watch_id, watch_version, version }),
-  impact: (plan: AttributionPlan, draft: PlanDocument) => post<PlanImpact>(
-    planPath(plan.id) + '/impact', { expected_revision: plan.revision, draft }),
+  impact: (plan: AttributionPlan, draft: PlanDocument, definition_ref?: string) => post<PlanImpact>(
+    planPath(plan.id) + '/impact', { expected_revision: plan.revision, draft, definition_ref }),
   feedback: (plan: AttributionPlan, input: FeedbackInput) => post<AttributionPlan>(
     planPath(plan.id) + '/feedback', { expected_revision: plan.revision, ...input }),
   byReport: (runId: string) => get<{ plans: ReportPlan[] }>(plansPath + '/by-report/' + encodeURIComponent(runId)),

@@ -20,11 +20,12 @@ export function PlanChanges({ before, after, root, metrics }: {
 
 export type Work = (label: string, run: () => Promise<void>) => Promise<void>
 
-export function PlanAssistant({ plan, root, metrics, draft, apply, work, purpose = 'editor' }: {
+export function PlanAssistant({ plan, root, metrics, draft, apply, work, purpose = 'editor', requirement = '', definitionRef }: {
+  requirement?: string; definitionRef?: string
   plan?: AttributionPlan; root: PlanMetric; metrics: PlanMetric[]; draft: PlanDocument
   apply: (proposal: PlanDocument) => void; work: Work; purpose?: 'editor' | 'revision' | 'feedback'
 }) {
-  const [prompt, setPrompt] = useState('')
+  const [prompt, setPrompt] = useState(requirement)
   const [material, setMaterial] = useState({ name: '', text: '' })
   const [turns, setTurns] = useState<PlanTurn[]>([])
   const [last, setLast] = useState<{ output: PlanProposal; signature: string; impact?: PlanImpact }>()
@@ -62,9 +63,9 @@ export function PlanAssistant({ plan, root, metrics, draft, apply, work, purpose
       if (message.length > 2000) throw new Error('本次需求与答复较长，请分次提交，每次最多 2000 字。')
       checkDraft(draft)
       const result = await plansApi.assist({
-        metric_key: root.key, plan_id: plan?.id, draft, mode, message, document: material.text, history: turns,
+        definition_ref: definitionRef, metric_key: root.key, plan_id: plan?.id, draft, mode, message, document: material.text, history: turns,
       })
-      const impact = plan && result.proposal ? await plansApi.impact(plan, result.proposal) : undefined
+      const impact = plan && result.proposal ? await plansApi.impact(plan, result.proposal, definitionRef) : undefined
       setTurns([...turns, {role: 'user' as const, content: message},
         {role: 'assistant' as const, content: [result.reply, ...result.questions.map(q => q.question)].join('\n').slice(0, 2000)}].slice(-12))
       setLast({ output: result, signature, impact })
