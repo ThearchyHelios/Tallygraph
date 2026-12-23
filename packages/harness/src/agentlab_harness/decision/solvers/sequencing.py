@@ -17,7 +17,9 @@ from typing import Any
 
 from agentlab_harness.decision.schema import DecisionOption, EvidenceRef
 
-_SCALE = 10  # 0.1 小时整数刻度，确保换型时间与小数工时在 CP-SAT 中精确整数建模
+# 与工单、基线及甘特图的两位小数一致，避免缩短工时和换型或放宽硬截止。
+_SCALE = 100
+_WEIGHT_SCALE = 100
 
 
 def _parse_json_field(raw: Any) -> Any:
@@ -260,7 +262,9 @@ def _solve_cp_sat(
     durs = [max(1, int(round(j["duration_hours"] * _SCALE))) for j in jobs]
     dues = [max(0, int(round(j["due_hour"] * _SCALE))) for j in jobs]
     on_time_limits = dues.copy()
-    weights_int = [max(1, int(round(j["weight"] * 10))) if weighted else 10 for j in jobs]
+    weights_int = [
+        max(1, int(round(j["weight"] * _WEIGHT_SCALE))) if weighted else _WEIGHT_SCALE for j in jobs
+    ]
     families = [j["family"] for j in jobs]
 
     horizon = sum(durs) + n_jobs * max(setup_scaled, 1) + max(dues, default=0) + 10
@@ -469,8 +473,8 @@ def _solve_cp_sat(
         tasks=tasks,
         solver_status=status_name,
         optimality_gap_pct=gap_pct,
-        objective_value=round(obj_val / (_SCALE * 10.0), 4),
-        best_bound=round(max(0.0, bound_val) / (_SCALE * 10.0), 4),
+        objective_value=round(obj_val / (_SCALE * _WEIGHT_SCALE), 4),
+        best_bound=round(max(0.0, bound_val) / (_SCALE * _WEIGHT_SCALE), 4),
         total_changeover=total_changeover,
     )
     summary["feasible_cp"] = True

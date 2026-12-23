@@ -170,6 +170,33 @@ def _check_short_solve(monkeypatch, work_limit):
         previous[line] = task
 
 
+def test_fractional_job_and_setup_hours_match_the_original_deadlines():
+    from agentlab_harness.decision.solvers import sequencing
+
+    def solve(deadline, limit=0.25):
+        jobs, lines = sequencing._normalize_jobs_and_lines({"lines": ["L"], "jobs": [
+            {"job_id": "A", "duration_hours": 1.25, "due_hour": 1.25, "family": "A",
+             "hard_deadline_hour": 1.25},
+            {"job_id": "B", "duration_hours": 1, "due_hour": 2.25, "family": "B",
+             "hard_deadline_hour": deadline, "weight": 1.25, "is_vip": True},
+        ]})
+        return sequencing._solve_cp_sat(
+            jobs, lines, changeover_hours=0.25, weighted=True, max_tardiness_limit=limit,
+            vip_tardiness_limit=limit, time_limit_s=0.825,
+        )
+
+    accepted = solve(2.50)
+    assert accepted["solver_status"] == "OPTIMAL"
+    assert [(t["job_id"], t["start_hour"], t["end_hour"]) for t in accepted["tasks"]] == [
+        ("A", 0, 1.25), ("B", 1.50, 2.50),
+    ]
+    assert accepted["metrics"]["total_changeover_hours"] == 0.25
+    assert accepted["objective_value"] == accepted["best_bound"] == 0.3125
+    for refused in (solve(2.49), solve(2.50, limit=0.24)):
+        assert refused["solver_status"] == "INFEASIBLE"
+        assert not refused["tasks"]
+
+
 @pytest.fixture
 def search_settings(monkeypatch):
     from ortools.sat.python import cp_model
