@@ -69,3 +69,28 @@ async def test_equal_and_offset_contributions_and_unknown_coverage(watch_source)
     assert not any(x["group"] == a["group"] for x in rankings(facts))
     facts["delta"]["value"] = "0"
     assert not list(rankings(facts))
+
+
+@pytest.mark.asyncio
+async def test_new_gross_labels_keep_the_old_sealed_claim_catalog_readable(watch_source):
+    from app.monitoring.claim_policy import catalog, PREVIOUS_VERSION, VERSION
+    from app.monitoring.fact_bundle import resolve_facts
+
+    session, client, _, key = watch_source
+    report = await diagnosis(client, key)
+    assert report["claim_policy"] == VERSION
+    bundle = await resolve_facts(session, load(report["report_artifact"]), run_id=report["diagnosis_run_id"])
+    # Persisted fact keys are canonicalized, and the in-memory builder uses insertion order.
+    assert {c["claim_id"]: c for c in catalog(report, bundle)} == {
+        c["claim_id"]: c for c in report["verified_claims"]
+    }
+    for fact in bundle["facts"].values():
+        if fact["kind"] == "slice":
+            fact.update(basis="gross_output_before_unallocated_deduction", complete=False)
+    previous = catalog({**report, "claim_policy": PREVIOUS_VERSION}, bundle)
+    current = catalog(report, bundle)
+    night = next(c for c in previous if c["subject"] == "NIGHT")
+    assert night["template_key"] == "monitoring.claims.v1.contribution"
+    assert "扣减前产出" not in night["text"]
+    assert "扣减前产出" in next(c for c in current if c["subject"] == "NIGHT")["text"]
+    assert not any(c["claim_id"].startswith("ranking.dimension.") for c in previous + current)

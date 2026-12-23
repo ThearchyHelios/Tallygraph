@@ -9,7 +9,8 @@ from typing import Any
 from app.core.artifact_store import canonical_json, content_hash
 from app.monitoring.claims import _render_fact_card_markdown
 
-VERSION = "monitoring.claims.v1"
+PREVIOUS_VERSION = "monitoring.claims.v1"
+VERSION = "monitoring.claims.v2"
 UNITS = {"percent": "%", "pp": "个百分点", "number": ""}
 
 
@@ -72,12 +73,15 @@ def _claim(ctx, kind, cid, refs, text, **details):
         "claim_id": cid, "kind": kind, "run_id": run, "revision": revision,
         "scope": ctx["scope"], "base_period": ctx["base_period"], "target_period": ctx["target_period"],
         "fact_refs": refs, "evidence_refs": [f"{run}/{revision}/{k}" for k in refs],
-        "template_key": f"{VERSION}.{kind}", "text": text, **details,
+        "template_key": f"{ctx['claim_policy']}.{kind}", "text": text, **details,
     }
 
 
 def catalog(report: dict, bundle: dict) -> list[dict[str, Any]]:
-    ctx, facts = bundle["context"], bundle["facts"]
+    # Older sealed claims must still compare byte for byte with their v1 catalog.
+    policy = report.get("claim_policy", VERSION)
+    ctx = {**bundle["context"], "claim_policy": PREVIOUS_VERSION if policy == PREVIOUS_VERSION else VERSION}
+    facts = bundle["facts"]
     if not all(k in facts for k in ("base", "target", "delta")):
         return []
     change = facts["delta"]
@@ -105,8 +109,12 @@ def catalog(report: dict, bundle: dict) -> list[dict[str, Any]]:
             label = f["display_name"]
             if f["kind"] == "factor":
                 subject = f"构成因子「{label}」"
+            elif policy != PREVIOUS_VERSION and f["kind"] == "unallocated_deduction":
+                subject = f"未分摊扣减（不归入「{f['label']}」任何切片）"
             else:
                 subject = f"维度「{f['label']}」切片「{label}」"
+                if policy != PREVIOUS_VERSION and f.get("basis") == "gross_output_before_unallocated_deduction":
+                    subject += "（按扣减前产出）"
             suffix = "，部分抵消了总体变化" if f["offset"] else ""
             result.append(_claim(
                 ctx, "contribution", "contribution." + fid, [fid, f["group"] + ".residual", "delta"],
@@ -135,8 +143,9 @@ def _matching_id(row):
 
 def present(report, bundle):
     """Close the legacy and structured views over the same admissible statements."""
+    report["claim_policy"] = VERSION
     allowed = catalog(report, bundle)
-    report.update(verified_claims=allowed, claim_policy=VERSION)
+    report["verified_claims"] = allowed
     card, conclusions = report["fact_card"], report["conclusions"]
     card["event_coverage"] = bundle["facts"]["coverage"]["value"]
     if card["event_coverage"] != "events_no_hits":

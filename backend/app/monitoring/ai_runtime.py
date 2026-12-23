@@ -1120,17 +1120,32 @@ async def answer_diagnosis_followup(
         })
 
     # 1. Grounded frozen-evidence extraction matching the question intent (strictly same single-source facts!)
-    if any(k in q for k in ("夜班", "白班", "班次", "承运商", "维度", "切片", "下降最多", "贡献最大")):
+    if any(k in q for k in ("夜班", "白班", "班次", "承运商", "维度", "切片", "扣减", "下降最多", "贡献最大")):
         for bd in breakdowns:
             if bd.get("closure_verified") and bd.get("top_items"):
-                for item in bd["top_items"][:4]:
+                deduction = bd.get("unallocated_deduction")
+                unit_label = bd.get("contribution_unit") or ""
+                rows = list(bd["top_items"])
+                if bd.get("others"):
+                    rows.append(bd["others"])
+                for item in rows:
+                    detail = "单维度独立切面" if not deduction else "按扣减前产出"
+                    if item.get("base_value") is not None and item.get("target_value") is not None:
+                        detail = f"基期 {item['base_value']} → 目标期 {item['target_value']}（{detail}）"
                     frozen_points.append({
                         "origin": "frozen_evidence",
                         "kind": "dimension_slice",
                         "dimension": bd.get("dimension_label") or bd.get("dimension_key"),
                         "slice": item.get("slice"),
-                        "contribution": f"{float(item.get('contribution_display') or 0):+.2f} {bd.get('contribution_unit') or ''}".strip(),
-                        "detail": f"基期 {item.get('base_value')} → 目标期 {item.get('target_value')}（单维度独立切面）",
+                        "contribution": f"{float(item['contribution_display']):+.2f} {unit_label}".strip(),
+                        "detail": detail,
+                    })
+                if deduction:
+                    frozen_points.append({
+                        "origin": "frozen_evidence", "kind": "unallocated_deduction",
+                        "dimension": bd.get("dimension_label") or bd.get("dimension_key"),
+                        "contribution": f"{deduction['contribution_display']:+.2f} {unit_label}".strip(),
+                        "detail": deduction["note"],
                     })
 
     if wants_exclude_stop or wants_events or any(k in q for k in ("因子", "原因", "为什么", "结构")):
@@ -1318,9 +1333,14 @@ async def answer_diagnosis_followup(
         f"**基于已封存诊断证据（{metric_name} · {base_period} → {target_period}）**：",
         f"- 总体变化：{fact_card.get('anomaly_magnitude', '无')}；最大贡献：{fact_card.get('top_contributor', '无')}；集中对象：{fact_card.get('concentrated_object', '无')}。",
     ]
-    for fp in frozen_points[:6]:
-        if fp["kind"] == "dimension_slice":
+    # Never truncate a dimension before its remaining slices or unallocated deduction.
+    for index, fp in enumerate(frozen_points):
+        if fp["kind"] == "unallocated_deduction":
+            answer_lines.append(f"- [{fp['dimension']} · 未分摊扣减] {fp['detail']}")
+        elif fp["kind"] == "dimension_slice":
             answer_lines.append(f"- [{fp['dimension']}={fp['slice']}] 量化贡献 {fp['contribution']}（{fp['detail']}）")
+        elif index >= 6:
+            break
         elif fp["kind"] == "factor_contribution":
             answer_lines.append(f"- [构成因子 {fp['name']}] 贡献 {fp['contribution']}（{fp['detail']}）")
         elif fp["kind"] == "evidenced_association":

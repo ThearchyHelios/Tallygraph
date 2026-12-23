@@ -36,7 +36,8 @@ async function act(verb,end,action,allowFailure=false){
  await pause()
  return data
 }
-try{
+async function run(){
+ const adjusted=scene==='mfg_scrap8'
  const pw=crypto.randomUUID()
  const enableLogin=async()=>{
    const headers={'X-AgentLab-Request':'1'}
@@ -60,6 +61,7 @@ try{
     files[type]=dir+'/'+f.suggestedFilename()
     await f.saveAs(files[type])
  }
+ if(adjusted) assert.equal((await (await p.request.post(fixture+'/adjust-scrap')).json()).edited,2)
  await btn("收起").click()
  await btn('新建建模空间').click()
  await field(/如：产线效能/).fill(mfg?"产线 TEEP 合成复核 SITE_CANARY":"仓配履约率合成复核 SITE_CANARY")
@@ -82,7 +84,7 @@ try{
  }
  const choose=async (text,value)=>p.locator("label").filter({hasText:text}).locator('select').first().selectOption(value)
  await choose('异常事件关联窗口','0')
- if(scene==='mfg8') {
+ if(mfg) {
    const timing=p.locator("label").filter({hasText:"业务切日点"}).locator("select")
    await timing.first().selectOption("two_shift")
    await timing.last().selectOption("8")
@@ -116,7 +118,7 @@ try{
  console.log('published link',href)
  await link.click()
  const metric=mfg?'cand_mfg_shift_prod_rate':'cand_ops_daily_fact_rate'
- const [date1,date2,ref1,ref2,obj1,obj2,event]=mfg?['2026-11-23','2026-11-30','72.22','62.22','F01','L01','EQUIPMENT_STOP']:['2026-12-04','2026-12-11','90','80','EAST','WH01','LINEHAUL_OUTAGE']
+ const [date1,date2,ref1,ref2,obj1,obj2,event]=mfg?['2026-11-23','2026-11-30','72.22',adjusted?'60':'62.22','F01','L01','EQUIPMENT_STOP']:['2026-12-04','2026-12-11','90','80','EAST','WH01','LINEHAUL_OUTAGE']
  const tid=n=>p.getByTestId(n)
  async function entry(){
    await tid("check-metric-select").waitFor()
@@ -148,6 +150,30 @@ try{
  const id=ok.diagnosis_run_id
  const correctText=await p.locator("body").innerText()
  console.log('correct match',correctText.includes(event),correctText.includes(id.slice(0,10)))
+ if(mfg){
+   assert(correctText.includes('Σgood_racks − Σscrap_racks'))
+   assert(correctText.includes('无完整可比较的排名'))
+   assert(!correctText.includes('影响最大？'))
+   const value=adjusted?'-2.22':'0.00'
+   for(const view of ['dimension-chart','dimension-tree']){
+     const body=await tid(view).innerText()
+     for(const text of ['扣减前产出','-8.89','-1.11','未分摊扣减',value+' 个百分点'])assert(body.includes(text),view+' '+text)
+   }
+   const response=await act('POST','/ask',()=>btn(/如何核对各切片/).click())
+   assert(response.answer_markdown.includes('未分摊扣减'))
+   assert(response.answer_markdown.includes(value+' 个百分点'))
+   assert(!response.live_exploration_executed)
+   assert.equal(ok.check_sheet.period_delta.delta,adjusted?-12.22:-10)
+   await shot('deduction')
+   if(adjusted){
+     assert.equal(ok.reconciliation.target.numerator,"108")
+     assert.deepEqual(errors,[])
+     return
+   }
+ }else{
+   assert(correctText.includes('如何核对「vendor_id=JD」对本次下降的贡献？'))
+   assert.equal(await tid('dimension-chart').getByText('未分摊扣减').count(),0)
+ }
  if (!mfg) await enableLogin()
  const scenarioUrl=url+'/api/monitoring/checks/'+id+'/scenarios'
  await p.route(scenarioUrl,r=>r.fulfill({status:503,json:{detail:"合成中断"}}),{times:1})
@@ -364,7 +390,8 @@ try{
  assert.equal(await p.getByRole("region",{name:"决策凭证"}).count(),0)
  assert.deepEqual(errors,[])
  console.log("keyboard, retry, role separation, reload, intranet login, inbox, receipts and source revocation passed")
-}catch(e){
+}
+try{await run()}catch(e){
  console.error(String(e.stack).slice(0,620),errors)
  console.log('buttons',(await p.getByRole("button").allInnerTexts()).slice(-45))
  await shot("error")

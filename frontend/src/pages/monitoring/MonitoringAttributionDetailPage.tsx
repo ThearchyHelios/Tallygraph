@@ -443,13 +443,19 @@ function Detail({ canBuild }: { canBuild: boolean }) {
   const partialObservedEvents = (Array.isArray(l3.partial_observed_events) ? l3.partial_observed_events : []) as Array<Record<string, unknown>>
   const checkedEventWindows = (Array.isArray(l3.event_windows_checked) ? l3.event_windows_checked : []) as Array<Record<string, unknown>>
 
-  const quickQuestions = useMemo(() => {
-    const topSlice = activeBreakdown?.top_items?.[0]
-    const firstQ = topSlice
-      ? `为什么「${activeBreakdown.dimension_label}=${topSlice.slice}」影响最大？`
-      : '哪个业务维度切片影响最大？'
-    return [firstQ, ...GENERIC_QUICK_QUESTIONS]
-  }, [activeBreakdown])
+  // A chart is sorted by absolute size. Only the verified, signed ranking can name leaders.
+  const ranking = report?.verified_claims?.find(c =>
+    c.kind === 'ranking' && c.claim_id === `ranking.dimension.${breakdowns.indexOf(activeBreakdown)}`,
+  )
+  const deduction = activeBreakdown?.unallocated_deduction
+  const quickQuestions = [
+    ranking?.leaders?.length && activeBreakdown
+      ? `如何核对「${activeBreakdown.dimension_label}=${ranking.leaders.join('、')}」对本次${ranking.direction === 'up' ? '上升' : '下降'}的贡献？`
+      : deduction
+        ? '如何核对各切片的扣减前产出和未分摊扣减？'
+        : '各维度切片的贡献有哪些可核实的依据？',
+    ...GENERIC_QUICK_QUESTIONS,
+  ]
 
   const deltaUnit = useMemo(() => {
     if (!report) return ''
@@ -1258,38 +1264,51 @@ function Detail({ canBuild }: { canBuild: boolean }) {
                     </div>
                   )}
                   {activeBreakdown && activeBreakdown.top_items.length > 0 ? (
-                    <ContributionBarChart
-                      title={`L2 业务维度下钻 · ${activeBreakdown.dimension_label}`}
-                      closureVerified={activeBreakdown.closure_verified}
-                      nonAdditiveWarning
-                      items={[
-                        ...activeBreakdown.top_items.map((it) => {
-                          const rawDelta = (it as Record<string, unknown>).delta
-                          return {
-                            label: it.slice,
-                            sublabel:
-                              it.base_value != null && it.target_value != null
-                                ? `${it.base_value} → ${it.target_value}`
-                                : undefined,
-                            contribution: it.contribution_display ?? it.contribution,
-                            delta: typeof rawDelta === 'number' ? rawDelta : null,
-                            unit: activeBreakdown.contribution_unit || deltaUnit,
-                            share: it.share,
-                            rateEffect: it.rate_effect,
-                            mixEffect: it.mix_effect,
-                          }
-                        }),
-                        ...(activeBreakdown.others
-                          ? [
-                              {
-                                label: `${activeBreakdown.others.slice} (${activeBreakdown.others.count}项)`,
-                                contribution: activeBreakdown.others.contribution_display,
-                                unit: activeBreakdown.contribution_unit || deltaUnit,
-                              },
-                            ]
-                          : []),
-                      ]}
-                    />
+                    <div data-testid="dimension-chart">
+                      {deduction && (
+                        <p className="mb-2 text-xs leading-relaxed text-dim">
+                          切片按扣减前产出拆解。{deduction.note}
+                        </p>
+                      )}
+                      <ContributionBarChart
+                        title={`L2 业务维度下钻 · ${activeBreakdown.dimension_label}`}
+                        closureVerified={activeBreakdown.closure_verified}
+                        nonAdditiveWarning
+                        items={[
+                          ...activeBreakdown.top_items.map((it) => {
+                            const rawDelta = (it as Record<string, unknown>).delta
+                            return {
+                              label: it.slice,
+                              sublabel:
+                                it.base_value != null && it.target_value != null
+                                  ? `${it.base_value} → ${it.target_value}`
+                                  : undefined,
+                              contribution: it.contribution_display ?? it.contribution,
+                              delta: typeof rawDelta === 'number' ? rawDelta : null,
+                              unit: activeBreakdown.contribution_unit || deltaUnit,
+                              share: it.share,
+                              rateEffect: it.rate_effect,
+                              mixEffect: it.mix_effect,
+                            }
+                          }),
+                          ...(activeBreakdown.others
+                            ? [
+                                {
+                                  label: `${activeBreakdown.others.slice} (${activeBreakdown.others.count}项)`,
+                                  contribution: activeBreakdown.others.contribution_display,
+                                  unit: activeBreakdown.contribution_unit || deltaUnit,
+                                },
+                              ]
+                            : []),
+                          ...(deduction ? [{
+                            label: '未分摊扣减',
+                            sublabel: `${deduction.base_deduction} → ${deduction.target_deduction}`,
+                            contribution: deduction.contribution_display,
+                            unit: deduction.contribution_unit,
+                          }] : []),
+                        ]}
+                      />
+                    </div>
                   ) : (
                     <div className="rounded-xl border bg-panel p-4 text-xs text-dim">
                       <h4 className="font-semibold text-fg">L2 业务维度下钻</h4>
@@ -1379,10 +1398,20 @@ function Detail({ canBuild }: { canBuild: boolean }) {
                           {treeExpanded.l2 && (
                             <div className="mt-1.5 ml-4 space-y-1.5">
                               {breakdowns.map((bd) => (
-                                <div key={bd.dimension_key} className="rounded border bg-panel p-2">
-                                  <div className="text-2xs font-medium text-dim">维度：{bd.dimension_label}</div>
+                                <div key={bd.dimension_key} data-testid="dimension-tree" className="rounded border bg-panel p-2">
+                                  <div className="text-2xs font-medium text-dim">
+                                    维度：{bd.dimension_label}{bd.unallocated_deduction && ' · 按扣减前产出拆解'}
+                                  </div>
                                   <div className="mt-1 flex flex-wrap gap-1.5">
-                                    {bd.top_items.map((it) => {
+                                    {[
+                                      ...bd.top_items,
+                                      ...(bd.others ? [bd.others] : []),
+                                      ...(bd.unallocated_deduction ? [{
+                                        slice: '未分摊扣减',
+                                        contribution_display: bd.unallocated_deduction.contribution_display,
+                                        contribution: bd.unallocated_deduction.contribution_display,
+                                      }] : []),
+                                    ].map((it, index) => {
                                       const cVal = typeof it.contribution_display === 'number' && Number.isFinite(it.contribution_display)
                                         ? it.contribution_display
                                         : typeof it.contribution === 'number' && Number.isFinite(it.contribution)
@@ -1393,7 +1422,7 @@ function Detail({ canBuild }: { canBuild: boolean }) {
                                       const showVal = cVal ?? dVal
                                       return (
                                         <button
-                                          key={it.slice}
+                                          key={index}
                                           type="button"
                                           onClick={() => openEvidence()}
                                           className="rounded-md border bg-elev px-2 py-1 text-2xs tnum hover:border-[var(--accent)]"
@@ -1401,7 +1430,7 @@ function Detail({ canBuild }: { canBuild: boolean }) {
                                           {it.slice}:{' '}
                                           <b style={{ color: (showVal ?? 0) < 0 ? 'var(--err)' : 'var(--ok)' }}>
                                             {cVal != null
-                                              ? `${cVal > 0 ? '+' : ''}${cVal.toFixed(2)}`
+                                              ? `${cVal > 0 ? '+' : ''}${cVal.toFixed(2)} ${bd.contribution_unit || deltaUnit}`
                                               : dVal != null
                                                 ? `变化 ${dVal > 0 ? '+' : ''}${dVal.toFixed(2)}`
                                                 : '—'}

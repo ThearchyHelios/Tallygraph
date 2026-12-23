@@ -328,6 +328,8 @@ export interface IncidentTimelineEvent {
 }
 
 export interface VerifiedClaim {
+  leaders?: string[]
+  direction?: string
   claim_id: string
   text: string
   kind: string
@@ -629,6 +631,14 @@ export interface DiagnosisReport {
       rate_effect?: number | null
       mix_effect?: number | null
     }>
+    unallocated_deduction?: {
+      base_deduction: number
+      target_deduction: number
+      contribution_display: number
+      contribution_unit: string
+      allocated_to_slices: false
+      note: string
+    } | null
     others?: {
       slice: string
       count: number
