@@ -101,7 +101,7 @@ export function MonitoringReviewsPage() {
           ) : items.length === 0 ? (
             <div className="p-10 text-center text-xs text-dim">
               <ClipboardCheck size={20} className="mx-auto mb-2 text-faint" />
-              暂无人工复核记录。您可以在「异常中心 → 归因详情」中提交现场复核意见。
+              暂无人工复核记录。您可以在「待处理 → 详情」中提交现场复核意见。
             </div>
           ) : (
             <div className="divide-y">

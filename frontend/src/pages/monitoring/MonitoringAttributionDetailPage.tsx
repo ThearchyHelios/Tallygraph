@@ -790,7 +790,7 @@ function Detail({ canBuild }: { canBuild: boolean }) {
           )}
           <Link to="/monitoring/incidents" className="btn btn-sm btn-ghost">
             <ArrowLeft size={13} />
-            返回异常中心
+            返回待处理
           </Link>
         </div>
       }

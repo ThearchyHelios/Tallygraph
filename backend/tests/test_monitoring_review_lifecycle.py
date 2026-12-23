@@ -45,12 +45,46 @@ async def assert_status(client, incident_id: str, *, active: bool, review: bool)
     detail = (await client.get(f"{ROUTE}/incidents/{incident_id}")).json()
     expected = active, review, active or review
     assert (detail["is_active"], detail["needs_review"], detail["needs_followup"]) == expected
+    inbox = (await client.get(f"{ROUTE}/incidents?state=needs_followup")).json()
+    assert any(item["id"] == incident_id for item in inbox["items"]) == (active or review)
     async with base.SessionLocal() as db:
         status = await db.execute(select(
             incident_status.active_condition(), incident_status.review_condition(),
             incident_status.followup_condition(),
         ).where(MetricIncident.id == incident_id))
         assert tuple(status.one()) == expected
+
+
+async def test_followup_pages_use_last_seen_and_id_within_selected_filters(reviewed_source):
+    _, original, _ = reviewed_source
+    async with base.SessionLocal() as db:
+        # Increasing identifiers across dates and ties within a date expose dropped or duplicate rows.
+        for i, (days, state, severity) in enumerate((
+            (0, "closed", "high"),
+            (0, "detected", "warning"),
+            (1, "detected", "high"),
+            (2, "detected", "high"),
+            (2, "recovered", "high"),
+            (2, "retracted", "high"),
+            (2, "ongoing", "high"),
+            (3, "confirmed", "high"),
+        )):
+            db.add(MetricIncident(
+                id=f"page-{i}", episode_key=f"page-{i}", watch_id=original.watch_id,
+                watch_version=original.watch_version, metric_key=original.metric_key,
+                scope_hash=f"scope-{i}", scope_label="华东网点", state=state, severity=severity,
+                metric_recovered=state == "recovered", last_seen_at=original.last_seen_at - timedelta(days=days),
+            ))
+        await db.commit()
+    async with auth_env.client() as client:
+        params = {"state": "needs_followup", "scope_query": "网点", "severity": "high", "limit": 2}
+        for ids, more in ((["page-2", "page-6"], True), (["page-4", "page-3"], True), (["page-7"], False)):
+            listing = (await client.get(f"{ROUTE}/incidents", params=params)).json()
+            assert [item["id"] for item in listing["items"]] == ids
+            assert listing["has_more"] == more and bool(listing["next_cursor"]) == more
+            params["cursor"] = listing["next_cursor"]
+        params["cursor"] = "page-0"
+        assert not (await client.get(f"{ROUTE}/incidents", params=params)).json()["items"]
 
 
 @pytest.mark.parametrize("entry", ["case", "direct"])

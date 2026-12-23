@@ -57,3 +57,9 @@ Change just the time, save a new version and compare the summaries before replay
 Ask for two to six enabled, dated metrics with a common source and business calendar. For example, ask for total settled receipts and unique paying customers on December 20. Each retains its calculation, unit and version. Follow up with a specific date such as December 21. Both quick and deep modes require the same evidence.
 
 Check two payments from one person and an excluded transaction. Add valid payments and count one customer. Conflicting workflow names, incompatible calendars, uncertain filters, changed revisions or missing evidence require separate checks or renewed selection. Side-by-side values alone cannot establish causality.
+
+## Following up on incidents
+
+Start with pending incidents, adjust tracking in My watches or review business results in Overview. Diagnosis, plans, weekly reports and review history appear within those tasks. Recovered incidents can still need review. Completed items remain available in history.
+
+Verify that incidents with identical timestamps remain reachable across pages using the follow-up filter. Pagination follows the displayed time order. Completing follow-up preserves the original record and evidence.

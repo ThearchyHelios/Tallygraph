@@ -124,4 +124,20 @@ export async function checkWatchMaintenance({page, act, button, draft, url, out,
   assert.equal(await metric.inputValue(), '')
   assert(await save.isDisabled())
   assert.equal((await read()).latest_version, 2)
+
+  await page.goto(url + '/monitoring')
+  const nav = page.getByRole('navigation', {name: '智能监控子导航'})
+  await nav.getByRole('link', {name: '待处理', exact: true}).click()
+  assert.equal(await page.getByLabel('事件状态').inputValue(), 'needs_followup')
+  const picker = page.getByLabel('按指标筛选')
+  const pending = page.waitForResponse(r => {
+    const endpoint = new URL(r.url())
+    return endpoint.pathname === '/api/monitoring/incidents' &&
+      endpoint.searchParams.get('state') === 'needs_followup' && endpoint.searchParams.get('metric_key') === metric_key
+  })
+  await picker.selectOption(metric_key)
+  assert((await pending).ok())
+  assert(!(await picker.locator('option:checked').innerText()).includes(metric_key))
+  await nav.getByRole('link', {name: '我的监控', exact: true}).click()
+  await nav.getByRole('link', {name: '归因方案', exact: true}).waitFor()
 }

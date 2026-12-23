@@ -42,7 +42,37 @@ async function open(user) {
   await page.locator('#login-password').fill(password)
   await page.locator('[data-login-form] button[type="submit"]').click()
   await page.waitForURL(base + '/monitoring')
-  await page.getByRole('navigation', { name: '智能监控子导航' }).getByRole('link', { name: '复核记录' }).click()
+  const nav = page.getByRole('navigation', { name: '智能监控子导航' })
+  const link = name => nav.getByRole('link', { name, exact: true })
+  await link('分析周报').waitFor()
+  assert.deepEqual(await nav.getByRole('group', { name: '日常监控' }).getByRole('link').allTextContents(),
+    ['待处理', '我的监控', '经营概览'])
+  if (user === 'observer') {
+    await page.getByRole('heading', { name: '还没有监控' }).waitFor()
+    assert.equal(await page.getByRole('button', { name: /加载双行业合成演示/ }).count(), 0)
+  }
+  await link('我的监控').click()
+  await link('归因分析').waitFor()
+  assert.equal(await link('归因方案').count(), user === 'observer' ? 0 : 1)
+  await link('待处理').click()
+  const status = page.getByLabel('事件状态')
+  assert.equal(await status.inputValue(), 'needs_followup')
+  if (user === actor) {
+    await page.locator('tbody a[href^="/monitoring/incidents/"]').first().waitFor()
+    await page.screenshot({ path: join(out, 'followup.png') })
+  } else {
+    await page.getByText('当前筛选条件下没有匹配的异常事件。').waitFor()
+    const request = page.waitForResponse(r => {
+      const route = new URL(r.url())
+      return route.pathname === '/api/monitoring/incidents' && !route.searchParams.has('state')
+    })
+    await status.selectOption('')
+    const history = await request
+    assert(history.ok())
+    if (user === 'manager') await page.locator('tbody a[href^="/monitoring/incidents/"]').first().waitFor()
+    else assert.deepEqual((await history.json()).items, [])
+  }
+  await link('复核记录').click()
   await page.waitForURL(base + '/monitoring/reviews')
   assert.equal(await page.evaluate(() => window.isSecureContext), false)
   log.intranetLogin = true
@@ -62,6 +92,8 @@ async function consultNotes(page, target = '/api/monitoring/cases') {
   await (await rechecked).finished()
 }
 try {
+  const observer = await open('observer')
+  await observer.context().close()
   const page = await open(actor)
   const start = button(page, '新建复核')
   const dialog = page.getByRole('dialog', { name: '现场复核与案例草稿' })

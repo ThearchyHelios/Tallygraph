@@ -30,6 +30,7 @@ from app.db.models_monitoring import (
 from app.db.portable import insert_ignore
 from app.monitoring.incident_status import (
     active_condition,
+    followup_condition,
     is_active,
     needs_followup,
     needs_review,
@@ -806,7 +807,9 @@ async def list_incidents(
         stmt = stmt.where(MetricIncident.watch_id.in_(owned_wids))
     if watch_id:
         stmt = stmt.where(MetricIncident.watch_id == watch_id)
-    if state:
+    if state == "needs_followup":
+        stmt = stmt.where(followup_condition())
+    elif state:
         stmt = stmt.where(MetricIncident.state == state)
     if metric_key:
         stmt = stmt.where(MetricIncident.metric_key == metric_key)
@@ -826,7 +829,16 @@ async def list_incidents(
     if date_to:
         stmt = stmt.where(MetricIncident.first_period <= date_to.strip()[:10])
     if cursor:
-        stmt = stmt.where(MetricIncident.id < cursor)
+        # Resolve the existing ID cursor only in the caller's visible, filtered results.
+        anchor = await session.scalar(
+            stmt.with_only_columns(MetricIncident.last_seen_at).where(MetricIncident.id == cursor)
+        )
+        if anchor is None:
+            return {"items": [], "next_cursor": None, "has_more": False}
+        stmt = stmt.where(or_(
+            MetricIncident.last_seen_at < anchor,
+            (MetricIncident.last_seen_at == anchor) & (MetricIncident.id < cursor),
+        ))
     stmt = stmt.order_by(desc(MetricIncident.last_seen_at), desc(MetricIncident.id)).limit(max(1, min(limit, 200)) + 1)
     rows = list((await session.execute(stmt)).scalars().all())
     has_more = len(rows) > limit

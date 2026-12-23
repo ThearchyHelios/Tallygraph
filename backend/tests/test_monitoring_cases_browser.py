@@ -42,6 +42,7 @@ async def test_local_review_in_chromium(reviewed_source, tmp_path, monkeypatch):
     admin = await auth_env.turn_on_local("manager", password)
     try:
         await auth_env.make_user(actor, "builder", password)
+        await auth_env.make_user("observer", "user", password)
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             server = uvicorn.Server(uvicorn.Config(local, lifespan="off", access_log=False, log_level="error"))

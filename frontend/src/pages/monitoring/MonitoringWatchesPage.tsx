@@ -650,7 +650,7 @@ export function MonitoringWatchesPage() {
                       {busyAction === 'check' ? '检查中…' : '立即检查并归因'}
                     </button>
                     <span className="text-2xs text-faint">{detail.state !== 'active' ? '当前状态不发送外部通知。' :
-                      detail.active_version_detail?.notifications?.length ? '已配置通知渠道，实际送达取决于通知服务。' : '未配置外部通知渠道，请在异常中心查看。'}</span>
+                      detail.active_version_detail?.notifications?.length ? '已配置通知渠道，实际送达取决于通知服务。' : '未配置外部通知渠道，请在「待处理」中查看。'}</span>
                   </div>
                 )}
               </div>

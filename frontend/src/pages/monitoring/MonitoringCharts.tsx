@@ -114,6 +114,13 @@ const INC_STATE_MAP: Record<string, { label: string; color: string }> = {
   closed: { label: '已关闭', color: 'var(--text-faint)' },
 }
 
+export const resolutionLabels: Record<string, string> = {
+  unverified: '待现场确认',
+  confirmed: '已确认根因',
+  rejected: '解释已驳回',
+  inconclusive: '尚无结论',
+}
+
 export function IncidentStateBadge({ state }: { state?: string | null }) {
   const m = INC_STATE_MAP[String(state || 'detected')] ?? { label: String(state || ''), color: 'var(--text-dim)' }
   return (

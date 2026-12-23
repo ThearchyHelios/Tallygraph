@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react'
-import { NavLink } from 'react-router-dom'
+import { NavLink, useLocation } from 'react-router-dom'
 import clsx from 'clsx'
 import {
   Activity,
@@ -16,15 +16,50 @@ import {
 import { atLeast, loginOn, useAuth } from '../../store/auth'
 import { RuntimeSnapshotExport } from './RuntimeSnapshotExport'
 
-const SUB_TABS = [
-  { to: '/monitoring', end: true, label: '经营简报', icon: Activity },
-  { to: '/monitoring/watches', end: false, label: '指标跟踪', icon: Radar },
-  { to: '/monitoring/incidents', end: false, label: '异常中心', icon: AlertTriangle },
-  { to: '/monitoring/plans', end: false, label: '归因方案', icon: Network },
-  { to: '/monitoring/attribution', end: false, label: '归因分析', icon: GitBranch },
-  { to: '/monitoring/reviews', end: false, label: '复核记录', icon: ClipboardCheck },
-  { to: '/monitoring/reports', end: false, label: '分析周报', icon: FileBarChart2 },
+const PRIMARY = [
+  { to: '/monitoring/incidents', label: '待处理', icon: AlertTriangle },
+  { to: '/monitoring/watches', label: '我的监控', icon: Radar },
+  { to: '/monitoring', label: '经营概览', icon: Activity },
 ]
+const REVIEWS = { to: '/monitoring/reviews', label: '复核记录', icon: ClipboardCheck }
+const ANALYSIS = { to: '/monitoring/attribution', label: '归因分析', icon: GitBranch }
+const REPORTS = { to: '/monitoring/reports', label: '分析周报', icon: FileBarChart2 }
+const PLANS = { to: '/monitoring/plans', label: '归因方案', icon: Network }
+
+function MonitoringNavigation({ isBuilder }: { isBuilder: boolean }) {
+  const section = useLocation().pathname.split('/')[2]
+  const group = !section || section === 'reports' ? '/monitoring'
+    : ['watches', 'plans', 'maintenance'].includes(section) ? '/monitoring/watches'
+    : '/monitoring/incidents'
+  const links = group === '/monitoring' ? [REPORTS, REVIEWS]
+    : group === '/monitoring/watches' ? isBuilder ? [ANALYSIS, PLANS] : [ANALYSIS]
+    : [ANALYSIS, REVIEWS]
+
+  return (
+    <nav aria-label="智能监控子导航" className="mx-auto flex max-w-[1360px] flex-wrap items-center justify-between gap-x-3 px-5">
+      <div role="group" aria-label="日常监控" className="flex gap-1">
+        {PRIMARY.map(({to, icon: Icon, label}) => (
+          <NavLink key={to} to={to} end={to === '/monitoring'}
+            className={clsx('inline-flex items-center gap-1.5 whitespace-nowrap border-b-2 px-2 py-2 text-xs font-medium sm:px-3',
+              group === to ? 'border-[var(--accent)] text-fg' : 'border-transparent text-dim hover:text-fg')}>
+            <Icon size={13} />
+            {label}
+          </NavLink>
+        ))}
+      </div>
+      <div role="group" aria-label="相关工具" className="flex flex-wrap gap-1 py-1">
+        {links.map(({to, icon: Icon, label}) => (
+          <NavLink key={to} to={to} className={({isActive}) =>
+            clsx('inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs hover:bg-hover hover:text-fg',
+              isActive ? 'bg-elev text-fg' : 'text-dim')}>
+            <Icon size={12} />
+            {label}
+          </NavLink>
+        ))}
+      </div>
+    </nav>
+  )
+}
 
 export function MonitoringLayout({
   title,
@@ -50,7 +85,7 @@ export function MonitoringLayout({
   children: ReactNode
 }) {
   const me = useAuth((s) => s.me)
-  const isBuilder = !loginOn(me) || atLeast(me, 'builder')
+  const isBuilder = !!me && (me.mode === 'off' || me.verified) && atLeast(me, 'builder')
 
   return (
     <div inert={rechecking} aria-busy={rechecking}
@@ -125,31 +160,7 @@ export function MonitoringLayout({
           </div>
         </div>
 
-        {/* Sub-Nav Bar */}
-        <nav aria-label="智能监控子导航" className="mx-auto flex max-w-[1360px] gap-1 overflow-x-auto px-5">
-          {SUB_TABS.map((tab) => {
-            if (tab.to === '/monitoring/plans' && !isBuilder) return null
-            const Icon = tab.icon
-            return (
-              <NavLink
-                key={tab.to}
-                to={tab.to}
-                end={tab.end}
-                className={({ isActive }) =>
-                  clsx(
-                    'inline-flex shrink-0 items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-medium transition-colors',
-                    isActive
-                      ? 'border-[var(--accent)] text-fg'
-                      : 'border-transparent text-dim hover:text-fg',
-                  )
-                }
-              >
-                <Icon size={13} />
-                {tab.label}
-              </NavLink>
-            )
-          })}
-        </nav>
+        <MonitoringNavigation isBuilder={isBuilder} />
       </header>
 
       {/* Main Scrollable Content */}

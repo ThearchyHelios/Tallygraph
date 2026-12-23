@@ -1067,8 +1067,9 @@ export const monitoringApi = {
     scope_query?: string
     date_from?: string
     date_to?: string
+    cursor?: string
     limit?: number
-  }) => get<{ items: MonitoringIncident[]; has_more: boolean }>(`/monitoring/incidents${qs(params ?? {})}`),
+  }) => get<{ items: MonitoringIncident[]; has_more: boolean; next_cursor: string | null }>(`/monitoring/incidents${qs(params ?? {})}`),
   getIncident: (incidentId: string) =>
     get<MonitoringIncident>(`/monitoring/incidents/${encodeURIComponent(incidentId)}`),
   applyIncidentAction: (

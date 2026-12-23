@@ -1,28 +1,46 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { ArrowRight, Filter, Search } from 'lucide-react'
 import { monitoringApi } from '../../api/monitoring'
-import type { MonitoringIncident } from '../../api/monitoring'
+import type { MonitoringIncident, SemanticMetricSummary } from '../../api/monitoring'
 import { Spinner, toast } from '../../components/ui'
 import { formatDateTime } from '../../lib/format'
 import { MonitoringLayout } from './MonitoringLayout'
-import { IncidentStateBadge, SeverityBadge, TrustBadge } from './MonitoringCharts'
+import { IncidentStateBadge, resolutionLabels, SeverityBadge, TrustBadge } from './MonitoringCharts'
 
 export function MonitoringIncidentsPage() {
   const navigate = useNavigate()
   const [items, setItems] = useState<MonitoringIncident[]>([])
   const [loading, setLoading] = useState(true)
+  const [failed, setFailed] = useState(false)
+  const [metrics, setMetrics] = useState<SemanticMetricSummary[]>([])
+  const [cursor, setCursor] = useState<string | null>(null)
+  const current = useRef(0)
 
   // Filters
-  const [stateFilter, setStateFilter] = useState('')
+  const [stateFilter, setStateFilter] = useState('needs_followup')
   const [sevFilter, setSevFilter] = useState('')
   const [resFilter, setResFilter] = useState('')
   const [recFilter, setRecFilter] = useState<'' | 'true' | 'false'>('')
   const [metricFilter, setMetricFilter] = useState('')
   const [scopeQuery, setScopeQuery] = useState('')
 
-  const load = useCallback(async () => {
+  useEffect(() => {
+    let active = true
+    monitoringApi.listEnabledMetrics()
+      .then(res => { if (active) setMetrics(res.items) })
+      .catch(e => { if (active) toast.error(e) })
+    return () => { active = false }
+  }, [])
+
+  const load = useCallback(async (next?: string) => {
+    const request = ++current.current
     setLoading(true)
+    setFailed(false)
+    if (!next) {
+      setItems([])
+      setCursor(null)
+    }
     try {
       const res = await monitoringApi.listIncidents({
         state: stateFilter || undefined,
@@ -31,24 +49,30 @@ export function MonitoringIncidentsPage() {
         metric_recovered: recFilter === '' ? undefined : recFilter === 'true',
         metric_key: metricFilter.trim() || undefined,
         scope_query: scopeQuery.trim() || undefined,
-        limit: 100,
+        cursor: next,
+        limit: 50,
       })
-      setItems(res.items)
+      if (current.current !== request) return
+      setItems(prev => next ? Array.from(new Map([...prev, ...res.items].map(i => [i.id, i])).values()) : res.items)
+      setCursor(res.next_cursor)
     } catch (e) {
+      if (current.current !== request) return
+      if (!next) setFailed(true)
       toast.error(e)
     } finally {
-      setLoading(false)
+      if (current.current === request) setLoading(false)
     }
   }, [stateFilter, sevFilter, resFilter, recFilter, metricFilter, scopeQuery])
 
   useEffect(() => {
     void load()
+    return () => { ++current.current }
   }, [load])
 
   return (
     <MonitoringLayout
-      title="智能监控 · 异常中心"
-      subtitle="同一持续异常自动聚合为单一事件，完整追踪偏离、诊断、恢复与人工复核生命周期"
+      title={stateFilter === 'needs_followup' ? '待处理' : '异常记录'}
+      subtitle="待处理包括仍在持续的异常，以及指标已恢复但原因还需复核的事件。选择全部事件可查历史。"
       hasDemoData={items.some((i) => (i.watch_name ?? '').startsWith('[合成演示]'))}
       onRefresh={() => void load()}
     >
@@ -69,14 +93,20 @@ export function MonitoringIncidentsPage() {
                 placeholder="搜索业务对象或异常标题…"
               />
             </div>
-            <input
-              className="field h-7 w-40 mono text-xs"
+            <select
+              className="field h-7 w-40 text-xs"
+              aria-label="按指标筛选"
               value={metricFilter}
               onChange={(e) => setMetricFilter(e.target.value)}
-              placeholder="指标 key 过滤"
-            />
+            >
+              <option value="">全部指标</option>
+              {metrics.map(m => (
+                <option key={m.key} value={m.key}>{[m.name, m.unit, m.description].filter(Boolean).join(' · ')}</option>
+              ))}
+            </select>
             <select
               className="field h-7 w-28 text-xs"
+              aria-label="严重度"
               value={sevFilter}
               onChange={(e) => setSevFilter(e.target.value)}
             >
@@ -88,10 +118,12 @@ export function MonitoringIncidentsPage() {
             </select>
             <select
               className="field h-7 w-32 text-xs"
+              aria-label="事件状态"
               value={stateFilter}
               onChange={(e) => setStateFilter(e.target.value)}
             >
-              <option value="">全部生命周期</option>
+              <option value="needs_followup">待处理</option>
+              <option value="">全部事件</option>
               <option value="detected">首次发现</option>
               <option value="ongoing">持续异常</option>
               <option value="escalated">异常加剧</option>
@@ -105,16 +137,16 @@ export function MonitoringIncidentsPage() {
             </select>
             <select
               className="field h-7 w-28 text-xs"
+              aria-label="复核状态"
               value={resFilter}
               onChange={(e) => setResFilter(e.target.value)}
             >
-              <option value="">全部复核态</option>
-              <option value="unverified">待现场确认</option>
-              <option value="confirmed">已确认根因</option>
-              <option value="rejected">已驳回</option>
+              <option value="">全部复核状态</option>
+              {Object.entries(resolutionLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
             </select>
             <select
               className="field h-7 w-28 text-xs"
+              aria-label="是否恢复"
               value={recFilter}
               onChange={(e) => setRecFilter(e.target.value as '' | 'true' | 'false')}
             >
@@ -127,7 +159,12 @@ export function MonitoringIncidentsPage() {
 
         {/* Aggregated Incident Table */}
         <section className="overflow-hidden rounded-xl border bg-panel">
-          {loading ? (
+          {failed ? (
+            <div role="alert" className="p-8 text-center text-xs">
+              暂时无法核对异常记录。
+              <button type="button" className="btn btn-sm" onClick={() => void load()}>重试</button>
+            </div>
+          ) : loading && !items.length ? (
             <div className="flex h-48 items-center justify-center gap-2 text-xs text-dim">
               <Spinner size={14} />
               加载异常事件…
@@ -154,6 +191,7 @@ export function MonitoringIncidentsPage() {
                 <tbody className="divide-y">
                   {items.map((inc) => {
                     const fc = inc.summary_fact_card || {}
+                    const label = metrics.find(m => m.key === inc.metric_key)?.name || inc.watch_name || '历史监控'
                     return (
                       <tr key={inc.id} className="hover:bg-hover/40">
                         <td className="max-w-[260px] px-3 py-3">
@@ -167,8 +205,8 @@ export function MonitoringIncidentsPage() {
                               {inc.summary_title}
                             </Link>
                           </div>
-                          <div className="mt-0.5 truncate text-2xs text-dim" title={`${inc.metric_key} · ${inc.scope_label}`}>
-                            <span className="mono">{inc.metric_key}</span> · {inc.scope_label}
+                          <div className="mt-0.5 truncate text-2xs text-dim" title={`${label} · ${inc.scope_label}`}>
+                            {label} · {inc.scope_label}
                             {inc.last_seen_at && <span className="ml-1.5 text-faint">{formatDateTime(inc.last_seen_at)}</span>}
                           </div>
                         </td>
@@ -186,7 +224,7 @@ export function MonitoringIncidentsPage() {
                           {inc.peak_delta != null ? `${inc.peak_delta > 0 ? '+' : ''}${inc.peak_delta.toFixed(2)}` : '—'}
                         </td>
                         <td className="px-2.5 py-3 whitespace-nowrap text-2xs">
-                          <div className="mono text-fg">{inc.first_period.slice(5)} ~ {inc.latest_period.slice(5)}</div>
+                          <div className="text-fg">{inc.first_period} ~ {inc.latest_period}</div>
                           <div className="text-faint">连续 {inc.consecutive_periods} 期 · {inc.occurrence_count} 次</div>
                         </td>
                         <td className="max-w-[165px] px-2.5 py-3 text-2xs text-dim">
@@ -200,7 +238,7 @@ export function MonitoringIncidentsPage() {
                           <div className="flex flex-col items-start gap-1">
                             <IncidentStateBadge state={inc.state} />
                             <span className="text-[11px] text-faint">
-                              {inc.resolution_state === 'unverified' ? '待确认' : inc.resolution_state}
+                              {resolutionLabels[inc.resolution_state] ?? '待核实'}
                               {inc.metric_recovered ? ' · 已恢复' : ''}
                             </span>
                           </div>
@@ -220,6 +258,13 @@ export function MonitoringIncidentsPage() {
                   })}
                 </tbody>
               </table>
+              {cursor && (
+                <div className="border-t p-3 text-center">
+                  <button type="button" className="btn btn-sm" disabled={loading} onClick={() => void load(cursor)}>
+                    {loading ? '加载中…' : '查看更多事件'}
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </section>

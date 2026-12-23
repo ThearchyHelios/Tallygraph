@@ -17,6 +17,7 @@ import { MonitoringLayout } from './MonitoringLayout'
 import {
   GateBadge,
   IncidentStateBadge,
+  resolutionLabels,
   SeverityBadge,
   TrendComparisonChart,
   TrustBadge,
@@ -36,7 +37,7 @@ export function MonitoringBriefingPage() {
       const res = await monitoringApi.getBriefing()
       setData(res)
     } catch (e) {
-      setError(e instanceof Error ? e.message : '加载经营简报失败')
+      setError(e instanceof Error ? e.message : '加载经营概览失败')
     } finally {
       setLoading(false)
     }
@@ -76,7 +77,7 @@ export function MonitoringBriefingPage() {
 
   return (
     <MonitoringLayout
-      title="智能监控 · 经营简报"
+      title="经营概览"
       subtitle={
         data?.data_updated_at
           ? `数据最新核验于 ${formatDateTime(data.data_updated_at)} · 优先展示影响最大的异常与待复核事项`
@@ -90,14 +91,14 @@ export function MonitoringBriefingPage() {
       actions={
         <Link to="/monitoring/watches?create=1" className="btn btn-sm btn-primary">
           <Plus size={13} />
-          新建指标跟踪
+          新建监控
         </Link>
       }
     >
       {loading && !data ? (
         <div className="flex h-60 items-center justify-center gap-2 text-sm text-dim">
           <Spinner />
-          正在加载经营简报…
+          正在加载经营概览…
         </div>
       ) : error ? (
         <div className="rounded-xl border bg-panel p-6 text-center">
@@ -114,28 +115,16 @@ export function MonitoringBriefingPage() {
           >
             <Sparkles size={20} />
           </div>
-          <h2 className="text-base font-semibold text-fg">尚未配置指标持续追踪任务</h2>
+          <h2 className="text-base font-semibold text-fg">还没有监控</h2>
           <p className="mt-2 text-xs leading-relaxed text-dim">
-            选择已发布的指标，设置跟踪范围、对比基准和异常条件。也可以在隔离的合成演示环境中体验历史回放、异常核查与分析周报。
+            选择要关注的指标和范围，设定异常条件。先用历史数据验证，再决定是否启用。
           </p>
           <div className="mt-5 flex flex-wrap justify-center gap-2.5">
-            <button
-              type="button"
-              className="btn btn-primary"
-              disabled={demoBusy}
-              onClick={() => void handleInitDemo()}
-            >
-              <Sparkles size={14} />
-              {demoBusy ? '正在初始化合成演示…' : '一键加载双行业合成演示'}
-            </button>
-            <Link to="/monitoring/watches?create=1" className="btn">
+            <Link to="/monitoring/watches?create=1" className="btn btn-primary">
               <Plus size={14} />
-              自定义创建监控任务
+              创建第一条监控
             </Link>
           </div>
-          <p className="mt-3 text-2xs text-faint">
-            隔离演示数据均带有 [合成演示] 标识并默认静默观察，不会修改现有业务指标或发送任何外部通知。
-          </p>
         </div>
       ) : data && counts ? (
         <div className="flex flex-col gap-5">
@@ -187,10 +176,10 @@ export function MonitoringBriefingPage() {
                 <div className="flex items-center gap-2">
                   <AlertTriangle size={15} className="text-[var(--err)]" />
                   <h2 className="text-sm font-semibold text-fg">当前影响最大的异常事件</h2>
-                  <span className="text-2xs text-faint">跟踪中 {counts.open_incident_count} 项 · 待闭环 {counts.followup_count} 项 · 展示前 {data.top_incidents.length} 项</span>
+                  <span className="text-2xs text-faint">跟踪中 {counts.open_incident_count} 项 · 待处理 {counts.followup_count} 项 · 展示前 {data.top_incidents.length} 项</span>
                 </div>
                 <Link to="/monitoring/incidents" className="text-xs text-accent hover:underline">
-                  全部异常 →
+                  全部待处理 →
                 </Link>
               </div>
               <div className="divide-y">
@@ -290,7 +279,7 @@ export function MonitoringBriefingPage() {
                           <span>
                             根因复核：
                             <b className={rec.resolution_state === 'unverified' ? 'text-[var(--warn)]' : 'text-fg'}>
-                              {rec.resolution_state === 'unverified' ? '待现场确认' : rec.resolution_state}
+                              {resolutionLabels[rec.resolution_state] ?? '待核实'}
                             </b>
                           </span>
                         </div>
@@ -335,7 +324,7 @@ export function MonitoringBriefingPage() {
               <div className="mb-3 flex items-center justify-between">
                 <h2 className="text-sm font-semibold text-fg">关键指标趋势</h2>
                 <Link to="/monitoring/watches" className="text-xs text-accent hover:underline">
-                  管理全部跟踪任务 →
+                  管理我的监控 →
                 </Link>
               </div>
               <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
@@ -350,7 +339,6 @@ export function MonitoringBriefingPage() {
                           {tr.watch_name}
                         </Link>
                         <div className="mt-0.5 flex flex-wrap items-center gap-2 text-2xs text-dim tnum">
-                          <span className="mono">{tr.metric_key}</span>
                           <span className="inline-flex items-center gap-1">
                             <Clock size={11} />
                             最新 {tr.latest_period}
