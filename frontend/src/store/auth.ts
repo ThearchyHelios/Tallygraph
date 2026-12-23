@@ -9,7 +9,7 @@ import type { AuthMode, Principal, Role } from '../typesApp'
  *
  * 关登录（off，默认）时 /me 恒为 mode='off'、role='admin'：所有人等同管理员，和加这一层之前的界面一模一样。
  * 服务端没有这个接口（老服务端回 404 / 405）也按 off 算：新前端连老服务端，不能因为一个身份接口把整站拦在门外。
- * 网络失败不下结论（me 留空），外壳照旧走离线那一套，恢复后再取。
+ * 网络失败不下结论（me 留空），启动页独立重试，确认身份后再加载外壳。
  */
 export const OFF_PRINCIPAL: Principal = {
   mode: 'off', username: null, display_name: null, role: 'admin', groups: [], verified: false,
@@ -41,6 +41,9 @@ export const useAuth = create<AuthState>((set) => ({
     loading ??= (async (): Promise<Principal | null> => {
       try {
         const me = await api.auth.me({ timeoutMs: 15_000 })
+        // 空响应或缺少认证字段时无法判断访问权限。旧服务的兼容只处理下方明确的 404 / 405。
+        if (!me || (!loginOn(me) && me.mode !== 'off') || typeof me.verified !== 'boolean'
+          || !Object.hasOwn(RANK, me.role) || (me.mode === 'off' && me.role !== 'admin')) return null
         set({ me, ready: true, canBootstrap: false })
         return me
       } catch (e) {
@@ -71,13 +74,13 @@ export const useAuth = create<AuthState>((set) => ({
 
 const RANK: Record<Role, number> = { user: 1, builder: 2, admin: 3 }
 
-/** 开没开登录：明确是 local / oidc 才算；off 和没取到都算没开（界面照今天的样子） */
+/** 仅 local / oidc 表示启用登录。权限判断还需区分 off 和未知身份。 */
 export const loginOn = (me: Principal | null | undefined): boolean => me?.mode === 'local' || me?.mode === 'oidc'
 
 /** 至少是这个角色。关登录时所有人等同管理员 */
 export function atLeast(me: Principal | null | undefined, role: Role): boolean {
-  if (!loginOn(me)) return true
-  return RANK[me!.role] >= RANK[role]
+  if (me?.mode === 'off') return true
+  return !!me?.verified && loginOn(me) && RANK[me.role] >= RANK[role]
 }
 
 /** 开了登录、还没登录（/me 回了未认证的身份）：要去登录页 */

@@ -99,7 +99,8 @@ async function open(state) {
   const page = await ctx.newPage()
   page.errors = []
   page.on('pageerror', (e) => page.errors.push(e.message))
-  await page.route((url) => url.pathname.startsWith('/api/'), (route) => {
+  // 同一浏览器里的多个标签页共用会话。单个页面的故障注入优先于这里的正常响应。
+  await ctx.route((url) => url.pathname.startsWith('/api/'), (route) => {
     const r = route.request()
     const p = new URL(r.url()).pathname
     const headers = r.headers()
@@ -195,6 +196,74 @@ async function checkNav(page, name, expected) {
     links.map((link) => link.querySelector('span:not([aria-hidden])')?.innerText + ':' + link.getAttribute('href')))
   check('专业导航 · ' + name, actual.join(',') === expected.join(','), actual.join(','))
 }
+
+await section('身份服务临时失败：保留原页面，确认权限前不加载目录', async () => {
+  const state = { mode: 'local', who: 'user', reads: [], writes: [] }
+  const page = await open(state)
+  await page.route('**/api/auth/me', route => route.fulfill({ status: 503, json: { detail: '服务暂时不可用' } }))
+  await page.goto(`${WEB}/work`)
+  const retry = page.getByRole('button', { name: '立即重试' })
+  await retry.waitFor({ timeout: 10000 })
+  check('工作台显示身份重试入口，无管理菜单和跳过按钮', await page.getByRole('alert').filter({ hasText: '暂时无法确认登录状态' }).isVisible()
+    && !await nav(page).count() && !await page.getByRole('button', { name: '直接进入' }).count())
+  check('仅身份服务失败时不拉取业务数据', !state.reads.length && !state.writes.length, state.reads.join(','))
+  await page.unroute('**/api/auth/me')
+  await retry.click()
+  await page.locator('[data-work-page="personal"]').waitFor({ timeout: 15000 })
+  check('恢复后留在原工作台，能处理本人待办', new URL(page.url()).pathname === '/work'
+    && await page.locator('main a[href="/apps/inbox/task_x"]').waitFor({ timeout: 6000 }).then(() => true, () => false))
+  const personal = ['/api/tasks/count', '/api/jobs/summary', '/api/tasks', '/api/monitoring/briefing', '/api/modeling/workspaces']
+  check('重试仅请求一次身份', state.meHits === 1, String(state.meHits))
+  check('按使用者权限恢复，仅读取个人工作台资源', !await nav(page).locator('a[href="/manage"]').count()
+    && state.reads.every(p => personal.includes(p)), state.reads.join(','))
+})
+
+await section('身份服务无响应：等待真正的权限结果', async () => {
+  const state = { mode: 'local', who: null, reads: [], writes: [] }
+  const page = await open(state)
+  let release
+  const waiting = new Promise(resolve => { release = resolve })
+  await page.route('**/api/auth/me', async route => { await waiting; await route.fallback() })
+  await page.goto(`${WEB}/apps?tab=inbox`)
+  try {
+    await page.getByRole('button', { name: '重新加载页面' }).waitFor({ timeout: 8000 })
+    check('慢响应有恢复入口，未挂载外壳、目录或待办', !await nav(page).count() && !state.reads.length && !state.writes.length)
+  } finally {
+    release()
+  }
+  await page.locator('#login-username').waitFor({ timeout: 8000 })
+  check('迟到的未登录响应保留去向，未重复认人', new URL(page.url()).searchParams.get('next') === '/apps?tab=inbox'
+    && state.meHits === 1 && !state.reads.length)
+})
+
+await section('身份服务断线：登录入口自动恢复', async () => {
+  const state = { mode: 'local', who: null, reads: [], writes: [] }
+  const page = await open(state)
+  await page.route('**/api/auth/me', route => route.abort('connectionrefused'), { times: 1 })
+  await page.goto(`${WEB}/login?next=%2Fwork`)
+  await page.getByRole('button', { name: '立即重试' }).waitFor({ timeout: 8000 })
+  await page.locator('#login-username').waitFor({ timeout: 12000 })
+  check('自动恢复后给出登录表单，不加载任何业务列表', state.meHits === 1 && !state.reads.length && !state.writes.length
+    && new URL(page.url()).searchParams.get('next') === '/work', state.reads.join(','))
+})
+
+await section('身份服务兼容：仅无错误码的旧接口按关闭登录处理', async () => {
+  for (const status of [404, 405]) {
+    const page = await open({ mode: 'off', who: null, writes: [] })
+    await page.route('**/api/auth/me', route => route.fulfill({ status, json: { detail: '未提供身份接口' } }))
+    await page.goto(`${WEB}/apps`)
+    await page.locator('[data-auth-off]').waitFor({ timeout: 10000 })
+    check(`旧服务 ${status} 仍可进入本地工作区`, await nav(page).locator('a[href="/manage"]').isVisible())
+  }
+  for (const [status, json] of [[404, { code: 'missing_account' }], [200, {}]]) {
+    const state = { mode: 'local', who: 'user', reads: [], writes: [] }
+    const page = await open(state)
+    await page.route('**/api/auth/me', route => route.fulfill({ status, json }))
+    await page.goto(`${WEB}/manage`)
+    await page.getByRole('button', { name: '立即重试' }).waitFor({ timeout: 8000 })
+    check(`身份不明的响应 ${status} 不能进入管理页`, !await nav(page).count() && !state.reads.length && !state.writes.length)
+  }
+})
 
 await section('没登录：送到登录页，登录后回原处', async () => {
   const state = { mode: 'local', who: null, writes: [] }
@@ -298,6 +367,21 @@ await section('会话中途失效：401 整页跳登录', async () => {
   // 点一下触发一次取数；外壳的心跳可能先收到 401、整页已经跳走了，那时点不到也不要紧——要核对的是跳到了哪里
   await page.getByRole('tab', { name: '我发起的' }).click({ timeout: 3000 }).catch(() => {})
   check('任何接口回 401 都跳 /login，带上原处', await page.waitForURL(/\/login\?next=/, { timeout: 15000 }).then(() => true, () => false), page.url())
+})
+
+await section('多标签页退出：工作台下次请求时返回登录页', async () => {
+  const state = { mode: 'local', who: 'user', writes: [] }
+  const apps = await open(state)
+  const work = await apps.context().newPage()
+  await work.goto(`${WEB}/work`)
+  await work.locator('main a[href="/apps/inbox/task_x"]').waitFor({ timeout: 15000 })
+  await apps.goto(`${WEB}/apps`)
+  await nav(apps).locator('[data-account]').click()
+  await apps.locator('[data-logout]').click()
+  await apps.locator('#login-username').waitFor({ timeout: 10000 })
+  await work.bringToFront()
+  await work.locator('#login-username').waitFor({ timeout: 15000 })
+  check('其他标签页退出后收起工作台并保留返回地址', !await nav(work).count() && new URL(work.url()).searchParams.get('next') === '/work')
 })
 
 await section('搭建者：完整导航、账户菜单', async () => {

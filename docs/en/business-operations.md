@@ -169,3 +169,7 @@ Load older items in My watches. Switching filters clears stale details, and late
 After a multi-metric answer, choose the metric below the answer and confirm the two comparison dates. An observation-only result reports the two readings without claiming an anomaly verdict or verified causes. Readers can open the corresponding check within their permissions.
 
 The live-provider test `backend/tests/live_business_questions.py` uses isolated data and a real browser. It verifies a deep question, a fast follow-up, query evidence, selection of the second metric, refresh and access to the check. It requires a frontend build, browser and configured local model relay. The ordinary suite alone does not exercise this test.
+
+## Temporary identity service outages
+
+Until the account is known, the app offers waiting and retry while preserving the destination. Once the identity is confirmed, a catalog outage still permits retrying or continuing. The existing compatibility path remains for older servers explicitly lacking the identity endpoint. Reader and admin checks simulate identity errors, slow responses, recovery and sign-out from a second tab without speculative management requests.

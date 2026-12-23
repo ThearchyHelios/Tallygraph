@@ -2,7 +2,7 @@ import { useEffect, useRef } from 'react'
 import { create } from 'zustand'
 import { ApiError, api, onConnectivity } from '../api/client'
 import type { Approval, DataSource, Provider, Skill, ToolInfo, Workflow } from '../types'
-import { atLeast, useAuth } from './auth'
+import { atLeast, needsLogin, useAuth } from './auth'
 
 /**
  * 后端连没连上。
@@ -384,6 +384,9 @@ export const useCatalog = create<CatalogState>((set, get) => {
 // 任何一个请求的成败都是连接状态的证据：页面上的保存、加载失败于网络时立刻去
 // 确认一次，不必等下一拍心跳；断开期间任何请求成功了就算恢复
 onConnectivity((reachable) => {
+  // 认人期间的断线和恢复由启动页处理。此时自动重拉目录会在角色确认前发送业务请求。
+  const me = useAuth.getState().me
+  if (!me || needsLogin(me)) return
   const s = useCatalog.getState()
   if (reachable) {
     if (s.backend !== 'ok') markUpRef()

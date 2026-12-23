@@ -81,6 +81,8 @@ async function open({ theme = 'dark', state }) {
   await page.route((url) => url.pathname.startsWith('/api/'), (route) => {
     const r = route.request()
     const url = new URL(r.url())
+    // 这里验证确认身份后的目录离线或卡住。身份接口本身不可用时禁止进入外壳，由 check-auth 验证。
+    if (url.pathname === '/api/auth/me') return route.continue()
     if (state.offline) return route.abort('connectionrefused')
     // 后端连得上但不回：/health 照常，其余请求一直挂着
     if (state.hang && url.pathname !== '/api/health') return

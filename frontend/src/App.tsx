@@ -17,7 +17,6 @@ import type { useChat as UseChatHook } from './store/chat'
 import type { useConversations as UseConversationsHook } from './store/conversations'
 import type { isActivePhase as IsActivePhaseFn } from './run/trace'
 import type { Attention, FaviconDot } from './lib/notify'
-import type { Principal } from './typesApp'
 
 
 // 页面按需加载；外壳和导航始终可用，加载失败由现有错误边界提供恢复入口。
@@ -63,7 +62,7 @@ const BlueprintPage = lazy(() => import('./pages/blueprints/BlueprintPage').then
 const LoginPage = lazy(() => import('./pages/LoginPage').then((module) => ({ default: module.LoginPage })))
 const SharePage = lazy(() => import('./pages/apps/SharePage').then((module) => ({ default: module.SharePage })))
 
-/** 启动时认人（/auth/me）最多等多久再取目录 */
+/** 身份请求超过这个时间就显示恢复入口。确认身份后才加载目录。 */
 const AUTH_WAIT_MS = 2500
 
 /** 页面开始加载外壳的时刻（头一回取目录的卡住从这里算，见 useStalledChecks） */
@@ -78,7 +77,7 @@ let bootLoad = true
 const SHARE_PAGE = typeof window !== 'undefined' && window.location.pathname === '/s'
 
 export default function App() {
-  return <Suspense fallback={<PageLoading />}>{SHARE_PAGE ? <SharePage /> : <ShellGate />}</Suspense>
+  return SHARE_PAGE ? <Suspense fallback={<PageLoading />}><SharePage /></Suspense> : <ShellGate />
 }
 
 function PageLoading() {
@@ -93,47 +92,67 @@ function PageLoading() {
 function ShellGate() {
   const location = useLocation()
   const navigate = useNavigate()
-  const [shellReady, setShellReady] = useState(false)
+  const [status, setStatus] = useState<'loading' | 'slow' | 'failed' | 'login' | 'ready'>('loading')
+  const [attempt, setAttempt] = useState(0)
+  const retry = () => {
+    setStatus('loading')
+    setAttempt((n) => n + 1)
+  }
 
-  // 先认人（/auth/me）再进外壳取目录：使用者（开了登录的 user 角色）不取那几张表；开了登录还没登录的去登录页，什么都不取。
-  // 关登录时 /me 恒为 off，和以前一样直接取
+  // 身份服务可能单独不可用，等目录重连未必能等到。失败时独立重试，手动重试和网络恢复都无需等下一轮。
+  useEffect(() => {
+    if (status !== 'failed') return
+    const timer = window.setTimeout(retry, Math.min(30_000, 4000 * 2 ** attempt))
+    window.addEventListener('online', retry)
+    return () => {
+      window.clearTimeout(timer)
+      window.removeEventListener('online', retry)
+    }
+  }, [status, attempt])
+
   useEffect(() => {
     let cancelled = false
-    let unsubAuth: (() => void) | undefined
     void (async () => {
-      // 认人最多等 AUTH_WAIT_MS：服务端卡着不回时不能把目录也一起拖住（启动页的「比平时慢」要点得出是哪几张表）。
-      // 晚到的「还没登录」照样送去登录页（认人接口的 401 不整页跳，见 api/http）。load 同一时刻只发一个请求：
-      // 开发模式下这个 effect 执行两次，也只认一次人
       const { authMod, me, loading } = await resolveBootSession(AUTH_WAIT_MS)
       if (cancelled) return
-      unsubAuth = authMod.useAuth.subscribe((s) => {
-        if (s.ready && !authMod.needsLogin(s.me)) setShellReady(true)
-      })
-      if (authMod.useAuth.getState().ready && !authMod.needsLogin(authMod.useAuth.getState().me)) {
-        setShellReady(true)
+      if (me === undefined) setStatus('slow')
+      const who = me === undefined ? await loading : me
+      if (cancelled) return
+      if (!who) {
+        setStatus('failed')
         return
       }
-      const toLoginPage = (who: Principal | null) => {
-        if (!authMod.needsLogin(who)) return false
+      if (authMod.needsLogin(who)) {
+        setStatus('login')
         if (window.location.pathname !== '/login') navigate(authMod.loginUrl(), { replace: true })
-        return true
-      }
-      if (me === undefined) void loading.then(toLoginPage)
-      else if (toLoginPage(me)) return
-      setShellReady(true)
+      } else setStatus('ready')
     })()
-    return () => {
-      cancelled = true
-      unsubAuth?.()
-    }
-    // 只在启动时认一次；登录、退出都整页重新加载
+    return () => { cancelled = true }
+    // 只在启动和重试时认人。登录、退出都整页重新加载。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+  }, [attempt])
 
-  // 登录页不在外壳里：没登录时导航、目录、心跳都还没有
-  if (location.pathname === '/login') return <LoginPage />
-  if (!shellReady) return <PageLoading />
-  return <LazyWorkspaceShell />
+  if (status === 'slow' || status === 'failed') {
+    const slow = status === 'slow'
+    return <main className="flex h-full items-center justify-center overflow-auto bg-bg p-6" data-auth-check={status}>
+      <div className="max-w-sm space-y-3 text-center">
+        <h1 role={slow ? 'status' : 'alert'} className="text-base font-semibold text-fg">
+          {slow ? '确认登录状态比平时慢' : '暂时无法确认登录状态'}
+        </h1>
+        <p className="text-sm text-dim">{slow
+          ? '正在等待服务端确认你的访问权限。你可以继续等待或重新加载页面。'
+          : '请检查网络连接。系统会自动重试，确认权限后会继续打开原页面。'}</p>
+        <button type="button" className="btn btn-primary" onClick={slow ? () => window.location.reload() : retry}>
+          <RotateCw size={14} aria-hidden />{slow ? '重新加载页面' : '立即重试'}
+        </button>
+      </div>
+    </main>
+  }
+  if (status === 'loading') return <PageLoading />
+  // 将等待分片的边界放在门禁内，避免外壳挂起再恢复时重复触发身份请求。
+  return <Suspense fallback={<PageLoading />}>
+    {location.pathname === '/login' ? <LoginPage /> : status === 'ready' ? <LazyWorkspaceShell /> : <PageLoading />}
+  </Suspense>
 }
 
 interface WorkspaceDeps {
@@ -188,7 +207,7 @@ async function loadShellComponent(): Promise<{ default: ComponentType }> {
     import('./lib/terms'),
   ])
 
-  const { atLeast, authSettled, loginOn, loginUrl, needsLogin, prefsLocalOnly, principalName, useAuth } = authMod
+  const { atLeast, authSettled, loginOn, needsLogin, prefsLocalOnly, principalName, useAuth } = authMod
   const { ApiError, NETWORK_MESSAGE, api } = clientMod
   const { personalAppsOn } = sharedMod
   const { Logo } = logoMod
@@ -222,23 +241,12 @@ async function loadShellComponent(): Promise<{ default: ComponentType }> {
     const everOk = useCatalog((s) => s.lastOkAt != null)
     const allFailed = useCatalog((s) => s.checks.length > 0 && s.checks.every((c) => c.state === 'error'))
     const location = useLocation()
-    const navigate = useNavigate()
     const [offlineOk, setOfflineOk] = useState(false)
 
     useEffect(() => {
       void useCatalog.getState().refresh()
     }, [])
 
-    // 启动时没连上、没认出人：恢复后再认一次（catalog 自己会重拉它那几张表）
-    useOnReconnect(() => {
-      if (!useAuth.getState().ready) {
-        void useAuth.getState().load().then((who) => {
-          if (needsLogin(who) && window.location.pathname !== '/login') {
-            navigate(loginUrl(), { replace: true })
-          }
-        })
-      }
-    })
     // 连着时每 4 秒拉一次待审批和待办数，顺带当心跳；断开后的退避重试由 catalog 自己排。没登录时不拉
     const signedOut = useAuth((s) => needsLogin(s.me))
     useEffect(() => (signedOut ? undefined : useCatalog.getState().startHeartbeat()), [signedOut])
@@ -899,7 +907,7 @@ async function loadShellComponent(): Promise<{ default: ComponentType }> {
         if (checks.length) bootLoad = false
         return
       }
-      // 启动时先认人（最多等 AUTH_WAIT_MS）再取目录：头一回加载从启动算起，认人等掉的那段也算——人已经在启动页上
+      // 启动时先确认身份再取目录，头一回加载从启动算起，等待身份的时间也算在内。
       // 等了那么久，进来以后不能还说「在线」
       const wait = bootLoad ? Math.max(0, STALL_MS - (performance.now() - BOOT_AT)) : STALL_MS
       const t = setTimeout(() => setStalled(true), wait)
