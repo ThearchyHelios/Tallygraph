@@ -67,6 +67,7 @@ def _suggest(node):
     {"kind": "formula", "operands": ["net", "net"]},
     {"kind": "formula", "operands": ["net", "total"]},
     {"kind": "formula", "operands": ["net", "missing"]},
+    {"kind": "hypothesis", "threshold": 3},
     {"kind": "hypothesis", "threshold": "2"},
 ])
 def test_draft_never_binds_unknown_keys_or_cites_invented_material(node):
@@ -121,6 +122,34 @@ def test_revision_cannot_replace_steps_or_bypass_limits(patch):
 def test_revision_reply_must_not_claim_publication():
     with pytest.raises(ValueError):
         _revise({}, reply="我已发布新版。")
+
+
+def test_revision_description_is_built_from_applied_fields_even_when_model_claims_deletion():
+    prior = PlanDocument.model_validate({"title": "转化率异常", "nodes": [
+        {"id": "stage", "kind": "dimension", "label": "按渠道", "dimension": "channel"},
+        {"id": "check", "kind": "hypothesis", "label": "登录故障", "parent_id": "stage"},
+    ]})
+    catalog = [{"key": "rate", "unit": "%", "dimensions": [{"key": "channel"}]}]
+    raw = {"reply": "已移除登录故障假设。", "references": ["m1"], "proposal": {"edits": [
+        {"id": "check", "condition": "drop", "threshold": 2, "source": "m1"},
+    ]}}
+    materials = {"m1": "修改触发条件。"}
+    answer = _answer(json.dumps(raw), materials, catalog=catalog, previous=prior)
+    assert "移除" not in answer["reply"] and "下降至少 2 个百分点" in answer["reply"]
+    assert "登录故障" in answer["reply"] and answer["changes"]["removed"] == []
+    raw.update(reply="建议补充调查。", proposal={"remove": ["check"]})
+    answer = _answer(json.dumps(raw), materials, catalog=catalog, previous=prior)
+    assert "移除「登录故障」" in answer["reply"] and "补充" not in answer["reply"]
+    assert answer["changes"]["removed"] == ["check"]
+
+
+def test_revision_clarification_is_retained_when_there_is_no_patch():
+    raw = {"reply": "请确认需要调整哪个步骤。", "references": ["m1"],
+           "questions": [{"question": "请指定对象。", "options": ["区域", "渠道"]}], "proposal": None}
+    answer = _answer(json.dumps(raw), {"m1": "修改一下。"}, catalog=[{"key": "amount"}],
+                     previous=PlanDocument(title="业务复核"))
+    assert answer["reply"] == raw["reply"] and answer["questions"] == raw["questions"]
+    assert "changes" not in answer and answer["proposal"] is None
 
 
 def _review_data():

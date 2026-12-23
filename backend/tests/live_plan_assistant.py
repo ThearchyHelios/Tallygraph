@@ -123,8 +123,36 @@ async def test_revise_manual_threshold(live):
     step = result["proposal"]["nodes"][1]
     assert step["label"] == "请核查同期的活动记录"
     assert step["threshold"] == 5 and step["condition"] == "drop"
+    assert "下降至少 5 元" in result["reply"]
     assert step["countercheck"] == "与没有活动的同期记录对比"
     assert result["audit"]["changes"]["updated"] == ["step2"]
+
+
+@pytest.mark.parametrize("metric,dimension,scope,reason", [
+    (MEMBERS, "area", "按大区核对", "登录故障"),
+    (RETAIL, "channel", "按渠道核对", "促销商品缺货"),
+])
+async def test_revise_add_then_remove(live, metric, dimension, scope, reason):
+    draft = review_plan(dimension, scope)
+    ask = f"请在{scope}下面，加一个人工核查{reason}的假设，附带反例怎么核实，其他分析步骤都保留。"
+    first = await live("revise", metric, ask, draft=draft)
+    extended = first["proposal"]
+    assert len(extended["nodes"]) == 3
+    new = extended["nodes"][-1]
+    assert new["parent_id"] == "stage" and new["kind"] == "hypothesis"
+    assert new["countercheck"] and not new["evidence_key"] and new["source"] == ask
+    assert reason[-2:] in new["countercheck"] and "待确认" not in new["countercheck"]
+    assert reason in new["label"] + new["description"]
+    assert first["audit"]["changes"] == {
+        "added": [new["id"]], "updated": [], "fields": {}, "removed": [], "document": [],
+    }
+    second = await live("revise", metric, f"仅移除{reason}假设，保留其他步骤和名称。", draft=extended)
+    assert second["proposal"]["nodes"] == extended["nodes"][:2]
+    assert second["audit"]["changes"] == {
+        "added": [], "updated": [], "fields": {}, "removed": [new["id"]], "document": [],
+    }
+    assert f"新增「{new['label']}」" in first["reply"]
+    assert f"移除「{new['label']}」" in second["reply"]
 
 
 @pytest.mark.parametrize("metric,dimension,scope,label,decision,comment,keyword", [

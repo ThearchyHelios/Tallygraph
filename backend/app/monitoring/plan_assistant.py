@@ -95,14 +95,22 @@ hypothesis 是业务假设，investigation 是具体核实步骤。两者应给�
 reply 用一句简短中文说明方案。用户可见的说明、提问和名称只写业务名称，禁止出现内部英文键、材料编号或技术细节。"""
 _REVISE_PROMPT = """按用户最新要求和新版业务材料修订 draft，只提出局部修改建议。旧版未涉及的步骤和字段必须保留。
 reply 简要说明影响、证据缺口和需要重新验证的内容。不能声称操作已执行。无法确定时先提问，proposal 传 null。
-仅输出以下变更格式，禁止输出完整 nodes。示例只说明结构，按需替换，空列表可省略。
-"proposal":{"edits":[{"id":"n2","condition":"drop","threshold":3,"source":"m1"}],"add":[],"remove":[]}
-edits 是现有步骤局部修改。每项仅填原有 id、要修改的字段及引用的 source 材料编号。禁止修改 id 或 kind。
-增设步骤用 add，格式与原节点一致且必须有新的 id。仅在用户明确要求删除时，remove 填对应 id 数组。
+先区分用户要求的动作，再给出局部变更。禁止输出完整 nodes。以下是三种独立的格式，替换示范值，不要混用。
+一、如果要求移除或删除某个步骤，proposal 只能给出 remove 数组，值为要删除的原步骤 id。禁止用改条件代替删除。
+"proposal":{"remove":["n2"]}
+二、如果要求新增步骤或假设，只填 add，必须用新的 id，父级用之前的 id。
+"proposal":{"add":[{"id":"n3","parent_id":"n1","kind":"hypothesis","label":"需核实的业务假设","countercheck":"反例核实办法","source":"m1"}]}
+人工核实请省略 evidence_key 和 evidence_direction。用户要求反例时，请你直接设计具体的核查办法，
+在 countercheck 里明确指出如何找未出现该因素的对照对象，检查是否也有同样变化。不写“待确认”，不要反问用户如何核实。
+三、如果要求改现有步骤，只给 edits。每项仅填原有 id、要修改的字段及引用的 source 材料编号。禁止修改 id 或 kind。
+"proposal":{"edits":[{"id":"n2","condition":"drop","threshold":3,"source":"m1"}]}
+仅在明确同时要求多种动作时才可提供多个变更数组。
+如果用户让你按照文档调整规则，source 必须选载有新规则内容的 d 开头材料编号。不要拿“请按新规则修改”这一请求本身当作新规则的依据。
 只在用户明确要求更换方案名或目标时才提供 proposal.title、proposal.objective。
 维度来自当前指标，字段为 dimension，值为单个维度键。父级 parent_id 为空表示根。标签写为 label，调查说明写在 description，
 反例验证写在 countercheck。只从 catalog 选指标。假设若有独立证据请填 evidence_key、evidence_direction（rise/drop/any）。
 condition 为 always/drop/rise，threshold 是触发变化绝对值（当前指标单位，百分数用百分点），
+用户要求设置下降或上升条件时，必须同时给出 condition 与 threshold，下降用 drop，上升用 rise。只改数值无法启用触发。
 只有明确提及百分比相对变化才需要澄清。catalog 中 unit 是已确认单位，用户明确说下降若干元、分、人时直接以该绝对变化量修改，不换算成百分比，不追问。
 仔细对照每个步骤的业务名称，修改被点名的具体步骤。对子步骤的修改严禁改到父步骤或同级步骤。
 例如用户只要求改核对预约时段的条件，就只改名称含预约时段的核查步骤，其他维度和分组条件不要动。
@@ -266,6 +274,38 @@ def _changes(before: PlanDocument, after: PlanDocument) -> dict:
             "document": [k for k in ("title", "objective") if getattr(before, k) != getattr(after, k)]}
 
 
+def _revision_reply(before: PlanDocument, after: PlanDocument, changes: dict, catalog: list[dict]) -> str:
+    """Describe the validated diff. A model's narrative is never proof of a change."""
+    labels = {"title": "方案名称", "objective": "业务目标", "label": "名称", "parent_id": "上级步骤",
+              "metric_key": "关注指标", "operands": "构成指标", "operation": "计算方式", "dimension": "维度",
+              "evidence_key": "证据指标", "evidence_direction": "证据方向", "description": "业务说明",
+              "countercheck": "反例核对", "source": "业务依据"}
+    old = {n.id: n for n in before.nodes}
+    nodes = {n.id: n for n in after.nodes}
+    parts = [f"调整{labels[field]}" for field in changes["document"]]
+    parts.extend(f"移除「{old[key].label}」" for key in changes["removed"])
+    parts.extend(f"新增「{nodes[key].label}」" for key in changes["added"])
+    for key, fields in changes["fields"].items():
+        node = nodes[key]
+        details = [labels[k] for k in fields if k in labels and (k != "source" or len(fields) == 1)]
+        if {"threshold", "condition"}.intersection(fields):
+            focus = node
+            while focus.parent_id and not focus.metric_key:
+                focus = nodes[focus.parent_id]
+            metric = focus.metric_key or catalog[0]["key"]
+            unit = next(m.get("unit") or "" for m in catalog if m["key"] == metric)
+            unit = "个百分点" if unit == "%" else unit
+            direction = {"drop": "下降", "rise": "上升", "always": "无条件"}[node.condition]
+            amount = f"至少 {node.threshold:g} {unit}".rstrip() if node.threshold and node.condition != "always" else ""
+            details.append(f"触发条件为{direction}{amount}")
+        parts.append(f"调整「{old[key].label}」的" + "、".join(details))
+    if not parts:
+        return "未发现实际改动，当前方案可保持不变。"
+    summary = "，".join(parts[:4])
+    more = f"等 {len(parts)} 项变更" if len(parts) > 4 else ""
+    return f"建议{summary}{more}。请检查差异，采纳后重新试运行。"
+
+
 def _bindings(proposal: PlanDocument, root: str, catalog: list[dict], materials: dict[str, str],
               *, previous: PlanDocument | None = None) -> None:
     """Check model choices against the exact semantic catalog shown in this turn."""
@@ -302,6 +342,8 @@ def _bindings(proposal: PlanDocument, root: str, catalog: list[dict], materials:
                 raise ValueError("evidence metric requires an investigation or hypothesis")
             if (n.kind != "formula" and n.operands) or (n.kind != "dimension" and n.dimension):
                 raise ValueError("unrelated grouping or formula")
+            if n.condition == "always" and n.threshold:
+                raise ValueError("inactive threshold")
             if n.source not in materials:
                 raise ValueError("unknown source")
             n.source = materials[n.source]
@@ -324,6 +366,9 @@ def _answer(content: Any, materials: dict[str, str], *, catalog: list[dict] | No
     if proposal is not None:
         _bindings(proposal, catalog[0]["key"], catalog, materials, previous=previous)
     result = {**parsed.model_dump(exclude={"proposal"}), "proposal": proposal.model_dump() if proposal else None}
+    if previous and proposal:
+        result["changes"] = _changes(previous, proposal)
+        result["reply"] = _revision_reply(previous, proposal, result["changes"], catalog)
     for key in result["references"]:
         if key not in materials:
             raise ValueError("unknown citation")
@@ -396,8 +441,8 @@ async def assist(
                 decision: sum(row["decision"] == decision for row in context["feedback"])
                 for decision in ("confirmed", "rejected", "uncertain")
             }
-        if previous and result["proposal"]:
-            meta["changes"] = _changes(previous, PlanDocument.model_validate(result["proposal"]))
+        if "changes" in result:
+            meta["changes"] = result.pop("changes")
     except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
         raise ValueError("模型建议包含无法核实的引用或不支持的内容，草稿未变更。请补充说明后重试。") from None
     return {
