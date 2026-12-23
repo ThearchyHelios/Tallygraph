@@ -112,6 +112,23 @@ try {
     中断开始: '2026-11-30T17:00', 中断结束: '2026-11-30T18:00',
   })) await panel.getByLabel(name, { exact: true }).fill(value)
   if (password) {
+    // Looking up a shift record in another window must not discard an unsent
+    // draft when the same builder is still entitled to this exact report.
+    const draft = '切回排产记录后继续核对中断时段'
+    const question = panel.getByLabel('核查问题')
+    await question.fill(draft)
+    const checkURL = base + '/api/monitoring/checks/' + run
+    const revalidated = page.waitForResponse(r => r.request().method() === 'GET' && r.url() === checkURL)
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+    const response = await revalidated
+    assert.equal(response.status(), 200)
+    assert.equal((await response.json()).diagnosis_run_id, run)
+    await panel.getByText('已按要求停止').waitFor()
+    assert.equal(await page.locator('section[aria-label="调查记录"]').count(), 1)
+    assert.equal(await question.inputValue(), draft)
+    assert(await panel.getByLabel('补充时间记录').isChecked())
+    assert.equal(await panel.getByLabel('中断开始', { exact: true }).inputValue(), '2026-11-30T17:00')
+    log.refocus = { report: run, status: response.status(), draftRetained: true }
     const end = panel.getByLabel('中断结束', { exact: true })
     await end.fill('2026-11-30T16:30')
     await action('新建调查修订').click()
@@ -173,6 +190,7 @@ try {
   await panel.waitFor({ state: 'detached' })
   assert(!(await page.locator('body').innerText()).includes('中断均在计划活动时段之外'))
   assert(!(await page.locator('body').innerText()).includes('暂停到期后另起修订'))
+  assert(!(await page.locator('body').innerText()).includes('切回排产记录后继续核对中断时段'))
   assert.deepEqual(errors, [])
   writeFileSync(join(out, 'browser.json'), JSON.stringify(log, null, 2))
 } catch (e) {
