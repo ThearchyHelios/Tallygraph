@@ -25,7 +25,7 @@ export type Preview = {
   confirm: string
   items: (Target & {
     name: string; changed: boolean; before: Defaults; after: Defaults; scope: string
-    checks: number; active_version: number | null; notifications: number
+    checks: number; active_version: number | null; notifications: number; kept_model_budget?: boolean
   })[]
 }
 export const getWatchDefaults = () => get<WatchDefaults>(base + '/defaults')

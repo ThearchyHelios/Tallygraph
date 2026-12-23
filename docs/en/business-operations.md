@@ -125,3 +125,7 @@ Test withdrawal, resubmission, rejection, approval and execution using three acc
 ## Drafting a watch for a selected definition
 
 Start with a dated metric in the directory. Describe the rule or fill it in directly. Authorization and the selected revision are checked before and after generation and again when saving. A namesake cannot replace the chosen metric. Resolve missing time, object or threshold information. Review the name, unit and scope before saving.
+
+## Preserve rules-only monitoring when changing budgets
+
+Bulk previews flag watches that retain their model call limits. A positive recommendation cannot opt in a rules-only watch or one configured with a zero limit. Other selected fields can still change. Undo restores the original settings, including an absent schedule. Retail, subscriptions and support checks cover preview, save, undo and separation from the live version.

@@ -33,6 +33,7 @@ try {
   await panel.getByText(/已保存组织默认值/).waitFor()
   const drafts=panel.locator('section label:has(input[type=checkbox])').filter({hasText:/提醒/})
   assert.equal(await drafts.count(),2)
+  const protectedName=(await drafts.filter({hasText:/模型调用次数 0/}).innerText()).split(' · ')[0]
   const selectBoth=async()=>{
     for (const check of await drafts.locator('input').all()) await check.check()
   }
@@ -43,9 +44,13 @@ try {
   await review.waitFor()
   assert.equal((await review.innerText()).match(/45 → 70/g)?.length,2)
   await budget('batch').fill('55')
+  await panel.locator('[data-batch] input[name=max_llm_calls]').fill('4')
   assert.equal(await review.count(),0)
   await btn('预览草稿差异').click()
   assert.equal((await review.innerText()).match(/45 → 55/g)?.length,2)
+  assert.equal((await review.innerText()).match(/保留原有 AI 调用上限/g)?.length,1)
+  assert.equal((await review.innerText()).match(/模型调用次数 1 → 4/g)?.length,1)
+  assert.doesNotMatch(await review.innerText(),/模型调用次数 0 → 4/)
   await btn('确认保存草稿').scrollIntoViewIfNeeded()
   await shot('preview')
   await btn('确认保存草稿').click()
@@ -53,6 +58,7 @@ try {
   await page.reload()
   await drafts.first().waitFor()
   assert.equal((await panel.innerText()).match(/诊断秒数 55/g)?.length,2)
+  assert.match(await drafts.filter({hasText:protectedName}).innerText(),/模型调用次数 0/)
   await shot('saved')
   await panel.getByText('我的批量记录',{exact:true}).click()
   await btn('预览撤销').click()
@@ -62,6 +68,8 @@ try {
   await page.reload()
   await drafts.first().waitFor()
   assert.equal((await panel.innerText()).match(/诊断秒数 45/g)?.length,2)
+  assert.match(await drafts.filter({hasText:protectedName}).innerText(),/模型调用次数 0/)
+  assert.equal((await panel.innerText()).match(/模型调用次数 1\b/g)?.length,1)
   await page.setViewportSize({width:390,height:844})
   assert.ok(await panel.evaluate(el=>el.scrollWidth<=el.clientWidth+1))
   await shot('restored')

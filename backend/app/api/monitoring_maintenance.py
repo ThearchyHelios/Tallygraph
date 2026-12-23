@@ -15,6 +15,7 @@ from app.core.artifact_store import canonical_json, content_hash
 from app.db.base import get_session, utcnow
 from app.db.models import AuditEvent, Setting
 from app.db.models_monitoring import MetricWatch
+from app.monitoring.evaluator import opt_int
 from app.monitoring.store import get_watch_health, list_watches
 from app.monitoring.watch_access import visible_watch_ids
 from app.monitoring.watch_context import merge_watch_config
@@ -135,6 +136,16 @@ class Batch(Strict):
     confirm: str | None = None
 
 
+def _keep_model_budget(config: dict, patch: dict) -> bool:
+    # With no explicit mode the watch validator infers AI assistance from a
+    # positive limit. Raising a limit must never opt a rules-only watch in.
+    budget = config.get("budget") or {}
+    mode = budget.get("investigation_mode") or config.get("investigation_mode")
+    return bool(patch.get("max_llm_calls")) and (
+        str(mode).strip().lower() == "deterministic" or opt_int(budget, "max_llm_calls", 3) <= 0
+    )
+
+
 def revise(config: dict, patch: dict, *, replace: bool = False) -> dict:
     result = dict(config)
     for child, keys in (("schedule", ("cron",)), ("budget", FIELDS[2:])):
@@ -178,12 +189,24 @@ async def drafts(body: Batch, session: AsyncSession = Depends(get_session)):
         raise HTTPException(422, "请选择不同的监控。")
 
     staged, proposals = [], []
+    missing_sections = {}
+    if body.undo:
+        missing_sections = {i["id"]: i.get("missing_sections", []) for i in receipt.data["items"]}
     for wid, revision, changes in sorted(targets):
         watch = await session.get(MetricWatch, wid) if wid in ids else None
         if not watch or watch.state == "archived" or watch.revision != revision:
             raise HTTPException(409, STALE)
         original = watch.draft_config or {}
+        kept = not body.undo and _keep_model_budget(original, changes)
+        if kept:
+            changes = {k: v for k, v in changes.items() if k != "max_llm_calls"}
         proposed = revise(original, changes, replace=bool(body.undo))
+        if body.undo:
+            for section in missing_sections[wid]:
+                if section in {"schedule", "budget"} and not proposed.get(section):
+                    proposed.pop(section, None)
+        else:
+            missing_sections[wid] = [key for key in ("schedule", "budget") if key not in original]
         edits = await _saved_watch_edits(session, {"draft_config": proposed}, {})
         checked = await _preview_watch_config(session, merge_watch_config(proposed, edits))
         if not checked.get("valid"):
@@ -192,11 +215,12 @@ async def drafts(body: Batch, session: AsyncSession = Depends(get_session)):
         if changed:
             staged.append((watch, proposed))
         proposals.append(dict(id=wid, revision=revision, name=watch.name, changed=changed,
+                              kept_model_budget=kept,
                               before=selected_fields(original), after=selected_fields(proposed),
                               checks=checked["target_preview"]["estimated_checks_per_run"],
                               scope=checked["scope_label"], active_version=watch.active_version,
                               notifications=len(original.get("notifications") or [])))
-    digest = content_hash(canonical_json([principal.username, body.undo, body.defaults_revision, proposals]))
+    digest = content_hash(canonical_json([principal.username, body.undo, body.defaults_revision, settings, proposals]))
     if body.confirm is None:
         return dict(items=proposals, confirm=digest)
     if not staged or body.confirm != digest:
@@ -218,6 +242,8 @@ async def drafts(body: Batch, session: AsyncSession = Depends(get_session)):
             await session.rollback()
             raise HTTPException(409, STALE)
     entries = [{k: item[k] for k in ("id", "revision", "before", "after", "changed")} for item in proposals]
+    for item in entries:
+        item["missing_sections"] = missing_sections[item["id"]]
     await record(session, "watch.undo" if body.undo else "watch.drafts", "watch_batch", digest[:32],
                  data=dict(items=entries, undo=body.undo))
     await session.commit()

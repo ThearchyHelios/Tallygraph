@@ -172,6 +172,7 @@ export function MonitoringMaintenancePage() {
           {review.preview.items.map(i => <div key={i.id}>
             <b>{i.name}</b> · {i.scope} · 每轮约 {i.checks} 次检查 · 通知渠道 {i.notifications} 个
             <p className="mt-1 text-xs text-dim">{summary(i.after, i.before)}</p>
+            {i.kept_model_budget && <p className="mt-1 text-xs">保留原有 AI 调用上限，批量调整不会开启 AI。</p>}
           </div>)}
           <p>只保存草稿。逐条生成版本、回放并启用后，线上规则才会改变。若有人已修改草稿，整批停止。</p>
           <button className="btn btn-sm btn-primary" disabled={!changed} onClick={() => void act(async () => {
