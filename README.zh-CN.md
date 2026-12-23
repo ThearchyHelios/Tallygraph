@@ -34,6 +34,7 @@
 **数据**
 
 - 问数据：自然语言提问，系统建图、执行、复核并给出结论 → [问数据](docs/zh-CN/ask-data.md)
+- [指标、问数与监控的维护说明](docs/zh-CN/business-operations.md)
 - 数据源与表格导入：业务库只读接入，Excel / CSV 变成可以用 SQL 查的表，跨库合并 → [数据源](docs/zh-CN/data-sources.md)
 - 数据目录：粒度、业务主键、有效记录条件、码值、关联；起草、审阅、剖析、变化记录 → [数据目录](docs/zh-CN/data-catalog.md)
 - SQL 检查：按目录查出七类会算错数的写法 → [SQL 检查](docs/zh-CN/data-catalog.md#sql-检查)

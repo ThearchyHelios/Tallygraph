@@ -287,3 +287,49 @@ async def test_empty_pinned_context_is_not_replaced_by_later_publication(watch_s
         session, original_run_id=out["diagnosis_run_id"], use_current_policy=True)
     assert current["verification_context"]["calendar_ref"] == "new"
     assert current["verification_context"]["reconcile_spec"]["fact_table"] == MFG_RECONCILE_SPEC["fact_table"]
+
+
+async def test_partial_watch_edit_keeps_history_window_and_delivery_settings(watch_source):
+    _, client, _, key = watch_source
+    draft = (await client.post("watches", json={
+        "metric_key": key, "name": "履约下降提醒", "draft_config": {
+            "scope": {"factory_code": "F01", "line_code": "L01"},
+            "baseline": {"kind": "same_weekday_median", "lookback_weeks": 6, "min_points": 4},
+            "schedule": {"cron": "0 8 * * *", "on_data_update": True},
+            "budget": {"max_queries": 6, "max_seconds": 45, "max_llm_calls": 1},
+        },
+    })).json()
+    url = "watches/" + draft["id"]
+    changes = {"rule": {"drop_pp": 6}, "baseline": {"min_points": 5},
+               "schedule": {"cron": "0 9 * * *"}, "budget": {"max_seconds": 60}}
+    body = {"expected_revision": draft["revision"], "draft_config": changes}
+    updated = await client.patch(url, json=body)
+    assert updated.is_success, updated.text
+    assert (await client.patch(url, json=body)).status_code == 409
+    frozen = await client.post(url + "/versions", json={"expected_revision": updated.json()["revision"]})
+    assert frozen.is_success, frozen.text
+    reopened = (await client.get(url)).json()
+    for cfg in [updated.json()["draft_config"], frozen.json(), reopened["draft_config"]]:
+        assert cfg["baseline"] == {"kind": "same_weekday_median", "lookback_weeks": 6, "min_points": 5}
+        assert cfg["schedule"]["cron"] == "0 9 * * *" and cfg["schedule"]["on_data_update"]
+        assert cfg["budget"]["max_queries"] == 6 and cfg["budget"]["max_seconds"] == 60
+        assert cfg["budget"]["max_llm_calls"] == 1 and cfg["rule"]["drop_pp"] == 6
+    assert reopened["state"] == "draft" and not reopened["active_version"]
+
+
+def test_switching_comparison_does_not_reuse_old_lookback_or_replace_scope_with_a_union():
+    from app.monitoring.watch_context import merge_watch_config
+
+    saved = {"baseline": {"kind": "same_weekday_median", "lookback_weeks": 6},
+             "scope": {"region": "华东", "store": "虹桥"}, "notifications": ["notify_channel"]}
+    edits = {"baseline": {"kind": "previous_period"}, "scope": {"region": "华北"}, "notifications": []}
+    assert merge_watch_config(saved, edits) == edits
+
+
+def test_replacing_comparison_clears_obsolete_statistical_and_fixed_cutoffs_only():
+    from app.monitoring.watch_context import merge_watch_config
+
+    saved = {"rule": {"value": 70, "z_threshold": 1, "require_both_delta_and_z": True, "skip_weekends": True}}
+    assert merge_watch_config(saved, {"budget": {"max_queries": 2}})["rule"] == saved["rule"]
+    new = dict(direction="up", change_unit="abs", threshold_delta=10, consecutive=1, recover_periods=1)
+    assert merge_watch_config(saved, {"rule": new})["rule"] == dict(new, skip_weekends=True)

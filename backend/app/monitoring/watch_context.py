@@ -68,7 +68,8 @@ async def published_watch_context(session: AsyncSession, metric: SemanticMetric)
 
 
 _THRESHOLD_FIELDS = {
-    "op", "threshold", "lower", "upper", "recover_value",
+    "op", "threshold", "value", "lower", "upper", "recover_value",
+    "z_threshold", "require_both_delta_and_z",
     "drop_pct", "rise_pct", "recover_pct", "drop_pp", "rise_pp", "recover_pp",
     "threshold_delta", "recover_abs",
 }
@@ -98,6 +99,15 @@ def merge_watch_config(defaults: Mapping[str, Any], edits: Mapping[str, Any]) ->
         # A different metric starts its own source, scope and calendar policy.
         defaults = {k: v for k, v in defaults.items() if k in {"schedule", "budget", "notifications"}}
     merged = {**defaults, **edits}
+    # A local edit to a time or a limit must not silently restore the other
+    # fields to system defaults. Scope and recipients are replaced as a unit.
+    for name in ("baseline", "budget", "schedule"):
+        patch, current = edits.get(name), defaults.get(name)
+        if not patch or not isinstance(patch, Mapping) or not isinstance(current, Mapping):
+            continue
+        if name == "baseline" and "kind" in patch and patch["kind"] != current.get("kind"):
+            continue
+        merged[name] = {**current, **patch}
     if defaults.get("rule") or edits.get("rule"):
         merged["rule"] = _merge_rule(defaults.get("rule") or {}, edits.get("rule") or {})
     if defaults.get("calendar_tags"):

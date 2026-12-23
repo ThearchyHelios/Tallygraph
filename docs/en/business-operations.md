@@ -1,0 +1,11 @@
+# Maintaining metrics, questions and monitoring
+
+This guide tracks changes to business tasks, verification and recovery. Before confirming a change, check the object, period, rules, affected items and permissions.
+
+## Editing selected watch settings
+
+A partial update to minimum history preserves the comparison window. Changing the check time preserves the trigger on data updates. Changing the investigation timeout preserves query and model limits. A different comparison method starts without the old window. Scope and recipient lists replace the previous selection in full to avoid restoring removed entries.
+
+For example, six previous readings on the same weekday of 89%, 90%, 90%, 92%, 98% and 99% give a median of 91%. Adding two earlier readings of 99% and 100% raises the median to 95%. At an actual value of 87% the drop is 4 or 8 percentage points. A threshold edit alone must preserve the six-week window.
+
+Inspect both the saved draft and the newly created version. Saving a draft does not activate monitoring. Reload before editing after a version conflict. To restore an earlier configuration, roll back to a historical version, review plan bindings and notifications and then activate it.
