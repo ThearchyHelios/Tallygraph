@@ -21,6 +21,9 @@ class Subject:
     selected: tuple[str, int] | None = None
     options: tuple[str, ...] = ()
     candidates: tuple[tuple[str, int], ...] = ()
+    calendar_day: str = ""
+    # Only pending metric choices need the date replies replayed in the winning calendar.
+    calendar_edits: tuple[str, ...] | None = None
 
     def dump(self) -> dict[str, Any]:
         raw = asdict(self)
@@ -37,7 +40,9 @@ class Subject:
             date.fromisoformat(p["end"]) if p["end"] else None,
             p["grain"], p["reason"], tuple(p["options"])),
             tuple(raw["selected"]) if raw["selected"] else None,
-            tuple(raw["options"]), tuple((k, v) for k, v in raw["candidates"]))
+            tuple(raw["options"]), tuple((k, v) for k, v in raw["candidates"]),
+            calendar_day=raw.get("calendar_day") or "",
+            calendar_edits=tuple(raw["calendar_edits"]) if raw.get("calendar_edits") is not None else None)
 
     def amend(self, answer: str, today: date) -> Subject | None:
         """None starts afresh. Retain unanswered constraints, never a guessed choice."""
@@ -58,7 +63,7 @@ class Subject:
             return self
         if text not in labels and not period_reply(text):
             return None
-        edit = resolve_period(text, today)
+        edit = resolve_period(text, date.fromisoformat(self.calendar_day) if self.calendar_day else today)
         if not (edit.start or edit.end or edit.reason or edit.grain):
             return None
         before = self.period
@@ -78,7 +83,8 @@ class Subject:
             after = Period(start, end, grain)
         if not after.reason and after.start and after.end and not after.grain:
             after = grouping_conflict(self.question, after.start, after.end) or after
-        return replace(self, period=after)
+        edits = self.calendar_edits + (text,) if self.calendar_edits is not None else None
+        return replace(self, period=after, calendar_edits=edits)
 
 
 _ORDINAL = re.compile(r"(?:我?选(?:择)?)?第?([一二三四五六七八九十]|\d{1,2})(?:个|项|种|条)?")

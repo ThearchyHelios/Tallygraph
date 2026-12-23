@@ -2,12 +2,19 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import replace
 from datetime import date, datetime, timedelta
-from typing import Any
-from zoneinfo import ZoneInfo
+from typing import TYPE_CHECKING, Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from app.chat.period import Period, resolve_period
 from app.chat.router import classify_question_depth
+
+if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from app.chat.clarification import Subject
+    from app.chat.metric_choice import Choice
 
 OPTION = "question_scope"
 COMPILED = "compiled_question_metric"
@@ -16,8 +23,47 @@ GRAINS = {"total": "整个区间合计", "day": "按天", "week": "按周（周�
           "month": "按月", "quarter": "按季度", "year": "按年", "hour": "按小时"}
 
 
-def business_day(started_ms: int | None = None) -> date:
-    return (datetime.fromtimestamp(started_ms / 1000, ZONE) if started_ms else datetime.now(ZONE)).date()
+def business_day(started_ms: int | None = None, *, timezone: str = ZONE.key, cutoff_hour: int = 0) -> date:
+    """Interpret the request instant in local wall time, including DST gaps and folds."""
+    zone = ZoneInfo(timezone)
+    if not 0 <= cutoff_hour <= 23:
+        raise ValueError("业务切日小时无效")
+    local = datetime.fromtimestamp(started_ms / 1000, zone) if started_ms is not None else datetime.now(zone)
+    return local.date() - timedelta(days=int(local.hour < cutoff_hour))
+
+
+async def calendar_subject(
+    session: AsyncSession, subject: Subject, choice: Choice, anchor_ms: int | None, *, initial: bool,
+) -> Subject:
+    """Use the authorized metric's published calendar once. Keep retries and replies anchored."""
+    if subject.calendar_day or (not initial and subject.calendar_edits is None):
+        return subject
+    if not choice.metric or not choice.metric.date_column:
+        if not initial:
+            return subject
+        if choice.calendar_text:
+            subject = replace(subject, period=question_period(choice.calendar_text, business_day(anchor_ms)))
+        return replace(subject, calendar_edits=()) if choice.candidates else subject
+
+    from app.monitoring.watch_context import published_watch_context
+
+    try:
+        context = await published_watch_context(session, choice.metric)
+        day = business_day(anchor_ms) if not context else business_day(
+            anchor_ms, timezone=context.get("timezone", ZONE.key),
+            cutoff_hour=context.get("rule", {}).get("business_day_cutoff_hour", 0))
+    except (ZoneInfoNotFoundError, ValueError, TypeError):
+        return replace(subject, period=Period(reason="指标的业务时区或切日时间无效，请联系指标维护者核对。"))
+    period = question_period(choice.calendar_text or subject.question, day)
+    resolved = replace(subject, period=period, calendar_day=day.isoformat(), calendar_edits=None)
+    # If the user fixed a relative range before picking one of several metrics,
+    # the provisional dates used for the choices may belong to another time zone.
+    for edit in subject.calendar_edits or ():
+        amended = resolved.amend(edit, day)
+        if amended is None:
+            return replace(resolved, period=Period(reason="请按所选指标的业务日期重新确认统计范围。"))
+        resolved = amended
+    return resolved
 
 
 def question_period(question: str, today: date) -> Period:
