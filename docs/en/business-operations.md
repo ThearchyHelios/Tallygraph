@@ -133,3 +133,7 @@ Bulk previews flag watches that retain their model call limits. A positive recom
 ## Choose an attribution plan for a selected metric
 
 Builders can inspect their matching plans, select one or start a separate draft. The directory reference pins identity and edition across navigation, suggestions, impact review and draft saves. Stale references require a fresh choice. The original request pre-fills the assistant and stays out of the URL. Saving does not execute, publish or bind a plan. Retail sales, active subscribers and support ratings cover multiple plans, no matching plans, stale or mismatched links and live-model regional breakdowns.
+
+## Keep a new watch at zero model calls
+
+If a user sets the model limit to zero before applying an updated organization recommendation, the preview and the saved watch both retain zero. Retail, subscriptions and support checks inspect the persisted limit and schedule.

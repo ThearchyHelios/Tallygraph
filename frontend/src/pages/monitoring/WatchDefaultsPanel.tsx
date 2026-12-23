@@ -29,7 +29,8 @@ export function WatchDefaultsPanel({form, update}: {
   const before = settingsOf(form)
   const defaults = preview?.settings ?? {}
   // A ceiling on model usage never grants permission to switch on model use.
-  const keepDisabled = form.investigation_mode === 'deterministic' && !!defaults.max_llm_calls
+  const keepDisabled = (form.investigation_mode === 'deterministic' || form.max_llm_calls === 0) &&
+    !!defaults.max_llm_calls
   const after = {...before, ...defaults}
   if (keepDisabled) after.max_llm_calls = before.max_llm_calls
   const differs = (Object.keys(after) as (keyof Defaults)[]).some(k => before[k] !== after[k])
@@ -74,7 +75,7 @@ export function WatchDefaultsPanel({form, update}: {
     {preview && <div className="space-y-2 rounded-lg border p-3">
       <p>{!Object.keys(defaults).length ? '组织还没有设置默认值。'
         : differs ? summary(after, before) : '当前表单已符合适用的组织默认值。'}</p>
-      {keepDisabled && <p>已选择仅按规则核算，保留停用 AI 的设置。</p>}
+      {keepDisabled && <p>当前已停用 AI 调查，采用组织默认值也不会开启。</p>}
       {defaults.max_llm_calls === 0 && <p>采用该设置后，仅按规则核算，不调用 AI 进行异常调查。</p>}
       {differs && <>
         <p className="text-dim">只调整以上项目。监控范围、统计周期、异常规则与通知保持不变。</p>
