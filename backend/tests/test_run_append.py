@@ -592,19 +592,51 @@ async def test_the_runner_numbers_after_the_stored_events_when_last_seq_lags(fla
     assert (await verify_manifest(run.id))["ok"] is True
 
 
-async def test_runner_event_writes_never_lower_last_seq():
-    """runner 记事件时 last_seq 只往大里改。取号和提交的先后可以不一样：别处另开会话记的事件（run_manager.note）
-    和执行任务同时在写，号大的先提交、号小的后提交，以前后提交的那条把 last_seq 写回小的。"""
+async def test_runner_event_writes_never_lower_last_seq(monkeypatch):
+    """审批暂停后按库里的序号继续记事。让后取号的先提交，恢复后两条都应进入封存记录。"""
+    from app.engine import runner
+
+    paused = await _paused()
+    stored = (await _events(paused.id))[-1].seq
+    bus._seq.pop(paused.id, None)
+    stage = runner._stage
+
+    async def interleave(session, event, run=None):
+        if event.run_id == paused.id and event.data.get("message") == "先取号":
+            assert event.seq == stored + 1
+            await run_manager.note(paused.id, EventType.LOG, level="info", message="后取号")
+            assert (await _row(paused.id)).last_seq == stored + 2
+        await stage(session, event, run)
+
+    monkeypatch.setattr(runner, "_stage", interleave)
+    await run_manager.note(paused.id, EventType.LOG, level="info", message="先取号")
+    assert (await _row(paused.id)).last_seq == stored + 2
+    assert [(e.seq, e.data["message"]) for e in (await _events(paused.id))[-2:]] == [
+        (stored + 1, "先取号"), (stored + 2, "后取号")]
+
+    bus._seq.pop(paused.id, None)
+    await run_manager.resume(paused.id, {"approved": True})
+    await _until(paused.id, ("succeeded",), sealed=True)
+    assert (await _events(paused.id, "run.resumed"))[-1].seq == stored + 3
+    await _no_repeated_seq(paused.id)
+    assert (await verify_manifest(paused.id))["ok"] is True
+
+
+async def test_staging_with_a_loaded_run_keeps_the_newer_sequence():
+    """运行对象已加载时，另一个会话先提交了更大的序号，也不能用旧对象覆盖它。"""
     from app.engine.runner import _stage
 
     paused = await _paused()
-    early = run_manager._event(paused.id, EventType.LOG, data={"level": "info", "message": "先取号"})
-    late = run_manager._event(paused.id, EventType.LOG, data={"level": "info", "message": "后取号"})
-    for event in (late, early):
-        async with SessionLocal() as session:
-            await _stage(session, event)
-            await session.commit()
-    assert (await _row(paused.id)).last_seq == late.seq
+    stored = (await _events(paused.id))[-1].seq
+    bus.set_seq(paused.id, stored)
+    async with SessionLocal() as session:
+        run = await session.get(Run, paused.id)
+        early = run_manager._event(paused.id, EventType.LOG, data={"level": "info", "message": "先取号"})
+        await run_manager.note(paused.id, EventType.LOG, level="info", message="后取号")
+        await _stage(session, early, run)
+        await session.commit()
+    assert (await _row(paused.id)).last_seq == stored + 2
+    assert [e.seq for e in (await _events(paused.id))[-2:]] == [stored + 1, stored + 2]
 
 
 def _judged_args(run: Run) -> tuple:

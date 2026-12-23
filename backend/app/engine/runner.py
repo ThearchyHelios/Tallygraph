@@ -1805,20 +1805,20 @@ async def _claim(
 
 
 async def _stage(session: Any, event: RunEventModel, run: Run | None = None) -> None:
-    """把一条事件写进这个 session，随它一起提交。run 已经在 session 里时直接改它的 last_seq。
+    """把一条事件写进这个 session，随它一起提交。更新序号时以数据库中的值为准。
 
     落库的 id 用事件自己的：广播出去的、交回给调用方的和库里的是同一个 id，回头按 id 找得到。
     """
     session.add(RunEvent(id=event.id, run_id=event.run_id, seq=event.seq, type=str(event.type),
                          node_id=event.node_id, ts=event.ts, data=event.data))
+    # 取号和提交的顺序可能相反。即使已有运行对象，也要在写入时与库里的序号比较，
+    # 避免把另一个会话刚提交的较大序号覆盖掉。
+    latest = case((Run.last_seq > event.seq, Run.last_seq), else_=event.seq)
     if run is not None:
-        run.last_seq = event.seq
+        run.last_seq = latest
     else:
-        # 只往大里改：另开会话记的事件（note）和执行任务同时在写时，取号和提交的先后可以不一样，号小的后提交，
-        # 无条件写会把 last_seq 写小（后果见 _seq_floor）
         await session.execute(
-            update(Run).where(Run.id == event.run_id)
-            .values(last_seq=case((Run.last_seq > event.seq, Run.last_seq), else_=event.seq))
+            update(Run).where(Run.id == event.run_id).values(last_seq=latest)
             .execution_options(synchronize_session=False)
         )
 
