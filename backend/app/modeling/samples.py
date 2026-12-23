@@ -120,7 +120,9 @@ def _mfg_spec_docx() -> bytes:
             "2. 跨日夜班归属：夜班（20:00 至次日 08:00）统一归入开班日（shift_start_date），按 08:00 班次切日统计。",
             "3. 报废日期归属：报废按生产发生日（prod_date / occurrence_date）归属统计期，不得按次日登记日（reg_date）跨期扣减。",
             "4. 多行理论产能去重：同一产线同一班次若因换型或停机拆分为多条生产记录，应按「产线 × 业务日 × 班次」先取本班理论产能（theory_racks_shift）去重汇总，严禁直接累加全天理论产能列（full_day_theory_racks）。",
-            "5. 构成因子关系：TEEP = 计划达成因子（planned_racks / theory_racks_shift）× 执行效率因子（good_racks / planned_racks），统一通分闭合。",
+            "5. 构成因子关系：计划达成因子 = Σplanned_racks ÷ Σ按班次去重(theory_racks_shift)。"
+            "执行效率因子 = (Σgood_racks − Σscrap_racks) ÷ Σplanned_racks。"
+            "报废按工厂、产线和生产日扣减一次。TEEP = 计划达成因子 × 执行效率因子，先用未舍入的比值相乘，再换算为百分数。",
             "6. 异常事件时间窗：设备停机记录（mfg_line_events）按工厂与产线复合对象隔离，严格仅查目标异常当期（lag=0），仅作为排查线索，最终根因须现场核实。",
         ],
     )

@@ -49,6 +49,7 @@ from app.db.models_modeling import (
     ModelingWorkspace,
 )
 from app.modeling.questions import serialize_question
+from app.modeling.ratio_formulas import FACTOR_NAMES, FACTOR_SOURCE, PRIMARY_SOURCE, is_generated_ratio
 from app.modeling.verifier import verify_workspace_candidates
 from app.monitoring.ai_runtime import _extract_json_object, resolve_monitoring_llm
 from app.providers.usage import Meter, metering
@@ -2201,7 +2202,12 @@ async def run_workspace_analysis(
             )
         ]
 
-        from app.modeling.compiler import compile_executable_metric_from_rules, infer_semantic_blueprint, is_date_like_col
+        from app.modeling.compiler import (
+            apply_business_rules_to_candidate,
+            compile_executable_metric_from_rules,
+            infer_semantic_blueprint,
+            is_date_like_col,
+        )
 
         # Gather validated AI concept mappings + any explicitly confirmed workspace column role mappings!
         ai_concept_mappings_all: list[dict[str, Any]] = []
@@ -2457,7 +2463,7 @@ async def run_workspace_analysis(
                         "reconcile_spec": compiled["reconcile_spec"],
                         "semantic_blueprint": bp,
                     }
-                    await _upsert_candidate(
+                    primary = await _upsert_candidate(
                         session,
                         workspace_id=workspace_id,
                         kind="metric",
@@ -2465,15 +2471,18 @@ async def run_workspace_analysis(
                         label=m_lbl,
                         epistemic_type="math_identity",
                         payload={
-                            "business_summary": f"结合业务规范与数据结构自动起草：{bp['numerator_col']} / {bp['denominator_col']}（%）",
                             "unit": "%",
                             "default_time_grain": "day",
                             "technical": tech_obj,
                             "binding_issues": compiled["issues"],
                             "unmapped_rules": compiled["unmapped_rules"],
                         },
-                        provenance=[{"doc_title": "业务规范与数据结构联合起草", "version_label": "v1", "location": ftbl, "excerpt": f"{bp['numerator_col']} / {bp['denominator_col']}"}],
+                        provenance=[{"doc_title": PRIMARY_SOURCE, "version_label": "v1", "location": ftbl, "ratio_role": "primary"}],
                     )
+                    # Re-analysis preserves confirmed answers. The verifier derives descriptions
+                    # from the compiled plan once the entire factor family is available.
+                    if is_generated_ratio(primary):
+                        apply_business_rules_to_candidate(primary)
                     primary_metric_key = primary_metric_key or m_key
                     metric_keys_created.append(m_key)
 
@@ -2492,10 +2501,9 @@ async def run_workspace_analysis(
                         f2_comp = compile_executable_metric_from_rules(f2_bp, {"deduction_date_rule": "occurrence_date" if bp.get("deduction") else "", "capacity_dedup_rule": "pre_aggregate_by_grain"})
                         f1_key = f"{m_key[:38]}_f1"
                         f2_key = f"{m_key[:38]}_f2"
-                        f1_lbl = f"计划/前端达成因子 ({inter_col}/{bp['denominator_col']})"
-                        f2_lbl = f"执行/后端效率因子 ({bp['numerator_col']}/{inter_col})"
+                        f1_lbl, f2_lbl = FACTOR_NAMES
                         for fk, flbl, fcomp, fbp in ((f1_key, f1_lbl, f1_comp, f1_bp), (f2_key, f2_lbl, f2_comp, f2_bp)):
-                            await _upsert_candidate(
+                            child = await _upsert_candidate(
                                 session,
                                 workspace_id=workspace_id,
                                 kind="metric",
@@ -2503,7 +2511,6 @@ async def run_workspace_analysis(
                                 label=flbl,
                                 epistemic_type="math_identity",
                                 payload={
-                                    "business_summary": f"由数据表「{ftbl}」自动发现的构成因子指标：{fbp['numerator_col']} / {fbp['denominator_col']}（%）",
                                     "unit": "%",
                                     "default_time_grain": "day",
                                     "technical": {
@@ -2513,8 +2520,10 @@ async def run_workspace_analysis(
                                         "semantic_blueprint": fbp,
                                     },
                                 },
-                                provenance=[{"doc_title": "数据结构因子自动发现", "version_label": "schema", "location": ftbl, "excerpt": f"{fbp['numerator_col']} / {fbp['denominator_col']}"}],
+                                provenance=[{"doc_title": FACTOR_SOURCE, "version_label": "schema", "location": ftbl, "ratio_role": "factor"}],
                             )
+                            if is_generated_ratio(child):
+                                apply_business_rules_to_candidate(child)
                             metric_keys_created.append(fk)
                         await _upsert_candidate(
                             session,
@@ -2528,9 +2537,8 @@ async def run_workspace_analysis(
                                 "parent_metric_name": m_lbl,
                                 "factor_metric_keys": [f1_key, f2_key],
                                 "role": "multiplier",
-                                "business_summary": f"校验「{m_lbl}」= {f1_lbl} × {f2_lbl} 数学闭合关系",
                             },
-                            provenance=[{"doc_title": "数据结构因子自动发现", "version_label": "schema", "location": ftbl, "excerpt": f"{m_key} = {f1_key} * {f2_key}"}],
+                            provenance=[{"doc_title": FACTOR_SOURCE, "version_label": "schema", "location": ftbl, "ratio_role": "factor", "excerpt": f"{m_key} = {f1_key} * {f2_key}"}],
                         )
 
             # In blank customer workspaces (ZERO pre-existing entities!), also draft primary business entity & event binding!

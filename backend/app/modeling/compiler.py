@@ -829,7 +829,7 @@ def apply_business_rules_to_candidate(
         # Restore original pre-rule SQL if saved (clean undo when all rules withdrawn!)
         orig = tech.get("_original_technical")
         if isinstance(orig, Mapping):
-            for k in ("calc_mode", "sql_template", "sql_expression", "table_name", "date_column", "reconcile_spec"):
+            for k in ("calc_mode", "sql_template", "sql_expression", "table_name", "date_column", "reconcile_spec", "dimensions"):
                 if k in orig:
                     tech[k] = copy.deepcopy(orig[k])
             payload["technical"] = tech
@@ -842,7 +842,7 @@ def apply_business_rules_to_candidate(
     if "_original_technical" not in tech:
         tech["_original_technical"] = {
             k: copy.deepcopy(tech.get(k))
-            for k in ("calc_mode", "sql_template", "sql_expression", "table_name", "date_column", "reconcile_spec")
+            for k in ("calc_mode", "sql_template", "sql_expression", "table_name", "date_column", "reconcile_spec", "dimensions")
         }
 
     compiled = compile_executable_metric_from_rules(blueprint, active_rules)

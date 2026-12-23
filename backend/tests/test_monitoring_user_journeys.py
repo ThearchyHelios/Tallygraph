@@ -126,7 +126,6 @@ async def test_supervisor_export_counts_every_item(supervisor, watch_case, close
         assert f"**数据质量问题**：{missing} 条" in text
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="M10.3.4 gross/net formula mismatch")
 async def test_downloaded_operator_guide_uses_net_factor(supervisor):
     res = await supervisor.get("http://test/api/modeling/samples/mfg_teep_pack/download/spec_docx")
     res.raise_for_status()

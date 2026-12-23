@@ -30,6 +30,7 @@ from app.db.base import utcnow
 from app.db.models import DataSource
 from app.db.models_metrics import SemanticMetric
 from app.db.models_modeling import ModelingCandidate, ModelingSourceDoc, ModelingWorkspace
+from app.modeling.ratio_formulas import is_generated_ratio, refresh_generated_ratios
 from app.monitoring.quality import (
     DEFAULT_TOLERANCE_PP,
     ReconciliationSpec,
@@ -162,6 +163,11 @@ def compute_candidate_verification_hash(
             ]
         ),
     }
+    if is_generated_ratio(cand):
+        # Earlier verified drafts can carry a gross label for a net calculation.
+        # Ask for a fresh verification before publication. Never rewrite historical snapshots.
+        core["ratio_explanation_version"] = 1
+        core["business_summary"] = payload.get("business_summary")
     if source_binding is not None:
         core["workspace_source_binding"] = {
             "source_ids": list(source_binding.get("source_ids") or []),
@@ -902,6 +908,7 @@ async def verify_workspace_candidates(
     ref_rows = _extract_reference_answers(docs)
 
     target_set = set(candidate_keys) if candidate_keys else None
+    refresh_generated_ratios(cands, target_set)
     metric_cands_raw = [c for c in cands if c.kind == "metric"]
     # Order metric verification so factor PARENTS run BEFORE factor CHILDREN, letting children
     # inherit the parent metric's exact required verification matrix (dates, objects, caliber)!
