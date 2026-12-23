@@ -99,8 +99,9 @@ required = [
     *(f"modeling/requests/{industry}/{file}"
       for industry in ("retail", "subscriptions", "support")
       for file in ("request.png", "review.png", "execution.png", "recovery.png", "result.json")),
-    *(f"modeling/watch-list/{industry}/older-watch.png"
-      for industry in ("retail", "subscriptions", "support")),
+    *(f"modeling/watch-list/{industry}/{view}.png"
+      for industry in ("retail", "subscriptions", "support")
+      for view in ("older-watch", "no-metrics", "retry-metrics")),
     *(f"modeling/actions/{industry}/{file}"
       for industry in ("retail", "subscriptions", "support")
       for file in ("choose.png", "owner.png", "disable.png", "delete.png", "modeling.png",

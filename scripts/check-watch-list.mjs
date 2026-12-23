@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import {join} from 'node:path'
 import {chromium} from '../frontend/node_modules/playwright-core/index.mjs'
 import {resolveChrome} from './lib/env.mjs'
+import {checkWatchAccess} from './check-watch-access.mjs'
 
 const [port, out, scene, title] = process.argv.slice(2)
 assert.match(port, /^\d+$/)
@@ -87,6 +88,7 @@ try {
   await page.getByRole('heading', {name: updated, exact: true}).waitFor()
   assert.equal(await rows.count(), 53)
   assert.equal(await rows.filter({hasText: updated}).getAttribute('aria-pressed'), 'true')
+  await checkWatchAccess({browser, base, password, out, page, errors})
   assert.deepEqual(errors, [])
 } catch (e) {
   await page.screenshot({path: join(out, 'failure.png')})

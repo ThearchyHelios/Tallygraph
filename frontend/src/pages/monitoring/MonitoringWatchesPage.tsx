@@ -21,6 +21,7 @@ import { periodLabel, scheduleFor, watchExample } from './metricRules'
 import { buildDraftConfigFromForm, defaultsFor, hasSecondThreshold, isRange, watchForm, watchFormError, type WatchFormState } from './watchForm'
 import { getWatchDefinition, type WatchDefinition } from '../../api/watchDefinition'
 import { useAuth, atLeast, loginOn } from '../../store/auth'
+import { useWatchCatalog, WatchCatalogNotice } from './WatchCatalog'
 import { WatchSchedule } from './WatchSchedule'
 import { WatchAdjustmentPanel } from './WatchAdjustmentPanel'
 import { WatchDefaultsPanel } from './WatchDefaultsPanel'
@@ -30,7 +31,6 @@ import type {
   MonitoringWatch,
   MonitoringWatchVersion,
   NLWatchParseResult,
-  SemanticMetricSummary,
   WatchDraftFromCheckResult,
   WatchDraftPreviewResult,
   WatchHealth,
@@ -113,8 +113,11 @@ export function MonitoringWatchesPage() {
   const advanced = !loginOn(me) || atLeast(me, 'builder')
   const [searchParams, setSearchParams] = useSearchParams()
   const [watches, setWatches] = useState<MonitoringWatch[]>([])
-  const [availableMetrics, setMetrics] = useState<SemanticMetricSummary[]>([])
+  const {catalog, loadCatalog} = useWatchCatalog()
+  const availableMetrics = catalog.items
+  const catalogReady = catalog.status === 'ready' && availableMetrics.length > 0
   const [loading, setLoading] = useState(true)
+  const [listFailed, setListFailed] = useState(false)
   const [stateFilter, setStateFilter] = useState<string>('')
   const [selectedWatchId, setSelectedWatchId] = useState<string | null>(searchParams.get('watch'))
   const [nextCursor, setNextCursor] = useState<string | null>(null)
@@ -174,13 +177,10 @@ export function MonitoringWatchesPage() {
   const loadList = useCallback(async (cursor?: string) => {
     const sequence = ++listSequence.current
     setLoading(true)
+    setListFailed(false)
     try {
-      const [page, catalog] = await Promise.all([
-        monitoringApi.listWatches({state: activeFilter.current || undefined, cursor}),
-        cursor ? null : monitoringApi.listEnabledMetrics().catch(() => ({items: []})),
-      ])
+      const page = await monitoringApi.listWatches({state: activeFilter.current || undefined, cursor})
       if (sequence !== listSequence.current) return
-      if (catalog) setMetrics(catalog.items)
       setWatches(prev => cursor ? Array.from(new Map([...prev, ...page.items].map(w => [w.id, w])).values()) : page.items)
       setNextCursor(page.next_cursor ?? null)
       if (!cursor && !activeWatch.current && page.items.length) selectWatch(page.items[0].id)
@@ -188,11 +188,13 @@ export function MonitoringWatchesPage() {
     } catch (e) {
       if (sequence !== listSequence.current) return
       if (!cursor) {
+        setListFailed(true)
         selectWatch(null)
         setNextCursor(null)
         setWatches([])
+      } else {
+        toast.error(e)
       }
-      toast.error(e)
     } finally {
       if (sequence === listSequence.current) setLoading(false)
     }
@@ -301,10 +303,11 @@ export function MonitoringWatchesPage() {
           throw new Error('缺少问数中选择的口径或监控版本，请返回重新选择。')
         }
         const [watch, enabled, selected] = await Promise.all([
-          monitoringApi.getWatch(edit), monitoringApi.listEnabledMetrics(),
+          monitoringApi.getWatch(edit), loadCatalog(),
           fromQuestion ? getWatchDefinition(definitionRef) : undefined,
         ])
         if (sequence !== opening.current) return
+        if (enabled.status === 'failed') throw new Error('暂时无法加载监控指标，请稍后重新打开。')
         const metric = enabled.items.find(m => m.key === watch.metric_key)
         if (!metric || watch.id !== edit || watch.state === 'archived') throw new Error('这条监控暂时不可编辑，请重新选择。')
         if (selected) {
@@ -315,7 +318,6 @@ export function MonitoringWatchesPage() {
           }
           setSelection({...selected, ref: definitionRef})
         }
-        setMetrics(enabled.items)
         if (activeFilter.current && activeFilter.current !== watch.state) {
           activeFilter.current = ''
           setStateFilter('')
@@ -339,11 +341,11 @@ export function MonitoringWatchesPage() {
       } else if (ref !== null) {
         const item = await getWatchDefinition(ref)
         if (sequence !== opening.current) return
-        const available = await monitoringApi.listEnabledMetrics()
+        const available = await loadCatalog()
         if (sequence !== opening.current) return
+        if (available.status === 'failed') throw new Error('暂时无法加载监控指标，请稍后重新打开。')
         const metric = available.items.find(m => m.key === item.metric_key)
         if (!metric) throw new Error('该指标已不可用，请返回目录重新选择。')
-        setMetrics(available.items)
         setSelection({...item, ref})
         setForm({...defaultsFor(metric), name: item.name + ' 持续跟踪'})
         setCreateTab(requirement.trim() ? 'nl' : 'form')
@@ -353,7 +355,7 @@ export function MonitoringWatchesPage() {
     void openDraft().catch(e => {
       if (sequence === opening.current) setDirectoryError(e instanceof Error ? e.message : '暂时无法获取跟踪对象。')
     })
-  }, [location.state, searchParams, setSearchParams, resetEditor, setForm, loadList, selectWatch])
+  }, [location.state, searchParams, setSearchParams, resetEditor, setForm, loadList, selectWatch, loadCatalog])
 
   const openEditModal = (watch: MonitoringWatch) => {
     resetEditor()
@@ -551,6 +553,7 @@ export function MonitoringWatchesPage() {
       subtitle="查看检查到哪一期、异常条件和提醒状态。修改后先用历史数据验证，再切换生效。"
       hasDemoData={watches.some((w) => w.name.startsWith('[合成演示]'))}
       onRefresh={() => {
+        void loadCatalog()
         void loadList()
         if (activeWatch.current) void loadDetail(activeWatch.current)
       }}
@@ -562,6 +565,9 @@ export function MonitoringWatchesPage() {
       }
     >
       {directoryError && <p role="alert" className="mb-3 rounded-lg border p-3 text-sm text-warn">{directoryError}</p>}
+      {!createOpen && !catalogReady && catalog.status !== 'loading' && (
+        <div className="mb-3"><WatchCatalogNotice status={catalog.status} retry={() => void loadCatalog()} /></div>
+      )}
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-[360px_minmax(0,1fr)]">
         {/* Left Watch List */}
         <section className="flex flex-col gap-3">
@@ -594,9 +600,14 @@ export function MonitoringWatchesPage() {
                 <Spinner size={14} />
                 加载监控任务…
               </div>
+            ) : listFailed ? (
+              <div role="alert" className="flex flex-wrap items-center gap-2 p-4 text-xs">
+                暂时无法加载监控清单。
+                <button type="button" className="btn btn-sm" onClick={() => void loadList()}>重新加载清单</button>
+              </div>
             ) : watches.length === 0 ? (
               <div className="p-6 text-center text-xs text-dim">
-                {stateFilter ? '没有符合条件的监控。' : '暂无监控任务，点击右上角「新建指标跟踪」创建。'}
+                {stateFilter ? '没有符合条件的监控。' : catalogReady ? '暂无监控任务，点击右上角「新建指标跟踪」创建。' : '暂无监控任务。'}
               </div>
             ) : (
               watches.map((w) => (
@@ -682,7 +693,7 @@ export function MonitoringWatchesPage() {
                       </button>
                     )}
                     {detail.state !== 'archived' && (
-                      <button type="button" className="btn btn-sm" onClick={() => openEditModal(detail)}>
+                      <button type="button" className="btn btn-sm" disabled={!catalogReady} onClick={() => openEditModal(detail)}>
                         编辑配置
                       </button>
                     )}
@@ -989,7 +1000,9 @@ export function MonitoringWatchesPage() {
         onClose={closeEditor}
         title={editingWatch ? `编辑监控配置 · ${editingWatch.name}` : '新建指标持续跟踪任务'}
         width={720}
-        footer={
+        footer={!catalogReady ? (
+          <button type="button" className="btn btn-sm" onClick={closeEditor}>取消</button>
+        ) : (
           <>
             {error && (createTab === 'form' || nlResult) && <span role="alert" className="mr-auto text-xs text-warn">{error}</span>}
             <button type="button" className="btn btn-sm" onClick={closeEditor} disabled={saving}>
@@ -1013,8 +1026,9 @@ export function MonitoringWatchesPage() {
               {saving ? '保存中…' : '保存新版本并准备回放'}
             </button>
           </>
-        }
+        )}
       >
+        {!catalogReady ? <WatchCatalogNotice status={catalog.status} retry={() => void loadCatalog()} /> :
         <fieldset disabled={saving || nlBusy} className="flex min-w-0 flex-col gap-4">
           {editingWatch && (
             <WatchAdjustmentPanel key={editingWatch.id} watch={editingWatch} form={form}
@@ -1492,7 +1506,7 @@ export function MonitoringWatchesPage() {
               )}
             </div>
           )}
-        </fieldset>
+        </fieldset>}
       </Modal>
     </MonitoringLayout>
   )

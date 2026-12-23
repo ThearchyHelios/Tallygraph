@@ -39,7 +39,8 @@ export function BusinessScopePicker({
   onContextLoaded,
 }: Props) {
   const [ctx, setCtx] = useState<MetricMonitoringContext | null>(null)
-  const [loading, setLoading] = useState(false)
+  const [failed, setFailed] = useState(false)
+  const [retry, setRetry] = useState(0)
   const [search, setSearch] = useState('')
   const [showAdvanced, setShowAdvanced] = useState(false)
   const [rawJson, setRawJson] = useState(() => JSON.stringify(scope ?? {}, null, 0))
@@ -53,29 +54,28 @@ export function BusinessScopePicker({
   onContextLoadedRef.current = onContextLoaded
 
   useEffect(() => {
-    if (!metricKey) {
-      setCtx(null)
-      return
-    }
+    setCtx(null)
+    setFailed(false)
+    if (!metricKey) return
     let cancelled = false
-    setLoading(true)
     void monitoringApi
       .getMetricContext(metricKey)
       .then((res) => {
         if (cancelled) return
+        if (!res.ok || res.metric_key !== metricKey) {
+          setFailed(true)
+          return
+        }
         setCtx(res)
         onContextLoadedRef.current?.(res)
       })
       .catch(() => {
-        if (!cancelled) setCtx(null)
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false)
+        if (!cancelled) setFailed(true)
       })
     return () => {
       cancelled = true
     }
-  }, [metricKey])
+  }, [metricKey, retry])
 
   const hasScopeFilters = Object.keys(scope || {}).length > 0
   const dimList = useMemo(() => ctx?.dimensions ?? [], [ctx])
@@ -160,7 +160,7 @@ export function BusinessScopePicker({
 
   // Estimate matched object roster & budget preview
   const preview = useMemo(() => {
-    if (!ctx) return { count: 1, samples: ['整体汇总'], checksPerRun: 1 }
+    if (!ctx?.has_data || ctx.metric_key !== metricKey || jsonError || (!hasScopeFilters && !explicitAllScope)) return null
     if (monitoringTarget.mode === 'overall') {
       const lbl = hasScopeFilters
         ? Object.entries(scope)
@@ -170,10 +170,11 @@ export function BusinessScopePicker({
       return { count: 1, samples: [lbl], checksPerRun: 1 }
     }
     const splitKey = monitoringTarget.split_by[0]
+    if (!splitKey) return null
     const comp = ctx.composite_objects.filter((o) =>
       Object.entries(scope || {}).every(([k, v]) => !(k in o.scope) || o.scope[k] === String(v)),
     )
-    if (comp.length > 0 && splitKey && comp.some((o) => splitKey in o.scope)) {
+    if (comp.length > 0 && comp.some((o) => splitKey in o.scope)) {
       const c = comp.length
       return {
         count: c,
@@ -182,15 +183,24 @@ export function BusinessScopePicker({
       }
     }
     const dim = dimList.find((d) => d.key === splitKey)
-    const vals = dim?.values ?? []
-    const c = Math.max(vals.length, 0)
+    const vals = dim?.values.filter(v => !(splitKey in scope) || v.value === String(scope[splitKey])) ?? []
+    const c = vals.length
+    if (!c) return null
     return {
       count: c,
       samples: vals.slice(0, 8).map((v) => `${dim?.label ?? splitKey}=${v.label !== v.value ? `${v.label}(${v.value})` : v.value}`),
-      checksPerRun: monitoringTarget.mode === 'both' ? c + 1 : Math.max(c, 1),
+      checksPerRun: monitoringTarget.mode === 'both' ? c + 1 : c,
     }
-  }, [ctx, monitoringTarget, scope, hasScopeFilters, dimList])
+  }, [ctx, metricKey, monitoringTarget, scope, hasScopeFilters, explicitAllScope, dimList, jsonError])
 
+  if (!metricKey) return <p className="text-xs text-dim">请先选择指标再核对业务范围。</p>
+  if (failed) return (
+    <div role="alert" className="flex flex-wrap items-center gap-2 text-xs">
+      暂时无法核对业务对象，请重试。
+      <button type="button" className="btn btn-sm" onClick={() => setRetry(n => n + 1)}>重新加载业务对象</button>
+    </div>
+  )
+  if (!ctx || ctx.metric_key !== metricKey) return <div role="status" className="text-2xs text-dim">正在从已授权业务目录加载可选对象…</div>
   const qLow = search.trim().toLowerCase()
 
   return (
@@ -240,15 +250,13 @@ export function BusinessScopePicker({
         </div>
       )}
 
-      {loading && <div className="text-2xs text-dim">正在从已授权业务目录加载可选对象…</div>}
-
-      {!loading && ctx && !ctx.has_data && (
+      {!ctx.has_data && (
         <div className="rounded-md border border-dashed bg-panel px-3 py-2 text-2xs text-dim">
           {ctx.empty_hint ?? '当前指标暂无可用历史数据。'}
         </div>
       )}
 
-      {!loading && dimList.length > 0 && (
+      {dimList.length > 0 && (
         <div className="flex flex-col gap-2">
           {dimList.map((dim) => {
             const filteredVals = dim.values.filter((v) => {
@@ -389,7 +397,7 @@ export function BusinessScopePicker({
           )}
 
           {/* Live Roster & Budget Preview */}
-          <div className="rounded-md border bg-panel px-3 py-2 text-2xs">
+          {preview && <div className="rounded-md border bg-panel px-3 py-2 text-2xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="font-medium text-fg">
                 监控名单与成本预览：预计覆盖 <strong className="tnum text-accent">{preview.count}</strong> 个对象，每次检查执行{' '}
@@ -408,7 +416,7 @@ export function BusinessScopePicker({
                 )}
               </div>
             )}
-          </div>
+          </div>}
         </div>
       )}
 

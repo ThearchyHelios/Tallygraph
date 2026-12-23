@@ -36,6 +36,7 @@ async def test_watch_list_in_browser(iso_env, scene, monkeypatch):
     admin = await auth_env.turn_on_local(admin="editor", password=uuid4().hex)
     try:
         await auth_env.make_user("reader", "user", password=password)
+        await auth_env.make_user("observer", "user", password=password)
         monkeypatch.setenv("AGENTLAB_WATCH_LOGIN", password)
         await _run_browser(out, scene[0], scene[1], script="check-watch-list.mjs")
     finally:

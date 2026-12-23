@@ -173,3 +173,7 @@ The live-provider test `backend/tests/live_business_questions.py` uses isolated 
 ## Temporary identity service outages
 
 Until the account is known, the app offers waiting and retry while preserving the destination. Once the identity is confirmed, a catalog outage still permits retrying or continuing. The existing compatibility path remains for older servers explicitly lacking the identity endpoint. Reader and admin checks simulate identity errors, slow responses, recovery and sign-out from a second tab without speculative management requests.
+
+## When no eligible metric is available
+
+My watches distinguishes an empty catalog from an unconfirmed scope and a failed request. Check grants, open the directory or propose a modeling requirement. Watch, metric and business object requests can be retried separately. The scope estimate appears only after choosing the metric and confirming all or selected objects. Three industries cover accounts without access and recovery after temporary failures.
