@@ -10,6 +10,11 @@ import {
 } from 'lucide-react'
 import clsx from 'clsx'
 import { api } from '../api/client'
+import type { ChatFeedback } from '../api/chatTurns'
+import { addCorrection, FEEDBACK_REASONS } from '../lib/corrections'
+import { useAtLeast } from '../store/auth'
+import { rememberFeedback } from '../store/chat'
+import type { EvalSuite } from '../typesEval'
 import { ErrorNotice, Modal, Skeleton, Spinner, StatusBadge, toast } from '../components/ui'
 import { humanizeError } from '../lib/errors'
 import { explainRunError } from '../lib/explain'
@@ -136,6 +141,7 @@ export interface StreamTurn {
   statusCode?: string
   /** 服务端轮次 id（用于点赞、纠错与提炼评测接口） */
   serverTurnId?: string
+  feedback?: ChatFeedback
 }
 
 const ICONS: Record<StepKind, typeof Wrench> = {
@@ -544,7 +550,7 @@ function TurnCard({ turn, last, approvals, onOpenGraph, onFollowUp }: {
           {turn.output && (
             <Output output={turn.output} runClass={turn.runClass} broken={broken}
                     question={turn.question} onFollowUp={onFollowUp} runId={turn.outputRun ?? turn.runId}
-                    turnId={turn.serverTurnId ?? turn.id} steps={turn.steps} />
+                    turnId={turn.serverTurnId} feedback={turn.feedback} steps={turn.steps} />
           )}
 
           {turn.rawOutput && (
@@ -2298,20 +2304,14 @@ function unwrapArtifact(content: unknown): { table: Table | null; text: string; 
 // 成果
 // -------------------------------------------------------------------------
 
-const FEEDBACK_REASONS = [
-  { code: 'wrong_table', label: '选错表或列' },
-  { code: 'wrong_caliber', label: '业务口径不符' },
-  { code: 'missing_filter', label: '遗漏筛选条件' },
-  { code: 'data_issue', label: '数据异常' },
-] as const
-
-function Output({ output, runClass, broken, question, onFollowUp, runId, turnId, steps }: {
+function Output({ output, runClass, broken, question, onFollowUp, runId, turnId, feedback, steps }: {
   output: Record<string, any>; runClass?: string; broken?: boolean
   question?: string; onFollowUp?: (text: string) => void
   /** 这份成果出自哪次运行：带证据的字段点开片段时按它取证据链 */
   runId?: string
   /** 服务端轮次 id（用于点赞、纠错与经验提炼） */
   turnId?: string
+  feedback?: ChatFeedback
   /** 当前轮次的步骤（用于从查询结果表格辅助派生追问胶囊） */
   steps?: Step[]
 }) {
@@ -2338,28 +2338,26 @@ function Output({ output, runClass, broken, question, onFollowUp, runId, turnId,
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [output, steps, onFollowUp])
 
-  const [rating, setRating] = useState<'up' | 'down' | null>(null)
   const [feedbackOpen, setFeedbackOpen] = useState(false)
+  const [sending, setSending] = useState(false)
+  const canReview = useAtLeast('builder')
+  const rating = feedback?.rating
 
   if (!entries.length && !issuance) return null
 
   const handleThumbUp = async () => {
-    const next = rating === 'up' ? null : 'up'
-    setRating(next)
-    setFeedbackOpen(false)
-    if (next === 'up' && turnId) {
-      try {
-        await api.chatTurns.feedback(turnId, { rating: 'up', reason: 'good' })
-        toast.ok('已标记为准确')
-      } catch (e) {
-        toast.error(e)
-      }
+    if (!turnId || sending || rating === 'up') return
+    setSending(true)
+    try {
+      const res = await api.chatTurns.feedback(turnId, { rating: 'up', reason: 'good' })
+      rememberFeedback(turnId, res.feedback)
+      setFeedbackOpen(false)
+      toast.ok('已标记为准确')
+    } catch (e) {
+      toast.error(e)
+    } finally {
+      setSending(false)
     }
-  }
-
-  const handleThumbDown = () => {
-    setFeedbackOpen((v) => !v)
-    if (rating !== 'down') setRating('down')
   }
 
   return (
@@ -2397,7 +2395,7 @@ function Output({ output, runClass, broken, question, onFollowUp, runId, turnId,
             rating={rating}
             feedbackOpen={feedbackOpen}
             onThumbUp={() => void handleThumbUp()}
-            onThumbDown={handleThumbDown}
+            onThumbDown={() => { if (!sending) setFeedbackOpen((v) => !v) }}
           />
         )}
         <SelectionFollowUpBox
@@ -2424,15 +2422,20 @@ function Output({ output, runClass, broken, question, onFollowUp, runId, turnId,
           </div>
         </SelectionFollowUpBox>
       </div>
-      {feedbackOpen && (
-        <FeedbackPanel
-          turnId={turnId}
-          onClose={() => setFeedbackOpen(false)}
-          onSubmitted={() => {
-            setRating('down')
-            setFeedbackOpen(false)
-          }}
-        />
+      {feedback?.rating === 'down' && (
+        <div role="status" data-feedback-status="" className="text-2xs text-dim">
+          {feedback.saved_case_id && feedback.saved_suite_id ? (
+            <>
+              纠错已加入评测，正式口径未变。
+              {canReview && <Link className="underline" to={`/evals/suites/${encodeURIComponent(feedback.saved_suite_id)}?case=${encodeURIComponent(feedback.saved_case_id)}`}>查看题目</Link>}
+            </>
+          ) : '纠错已提交，等待复核。'}
+        </div>
+      )}
+      {feedbackOpen && turnId && (
+        <FeedbackPanel turnId={turnId} initial={feedback} canReview={canReview}
+                       onClose={() => setFeedbackOpen(false)}
+                       sending={sending} setSending={setSending} />
       )}
       {follow.length > 0 && onFollowUp && (
         <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
@@ -2534,55 +2537,58 @@ function SelectionFollowUpBox({ onPick, children }: { onPick?: (picked: string) 
   )
 }
 
-function FeedbackPanel({ turnId, onClose, onSubmitted }: {
-  turnId?: string
+function FeedbackPanel({ turnId, initial, canReview, onClose, sending, setSending }: {
+  turnId: string
+  initial?: ChatFeedback
+  canReview: boolean
   onClose: () => void
-  onSubmitted: () => void
+  sending: boolean
+  setSending: (busy: boolean) => void
 }) {
-  const [reason, setReason] = useState<string>(FEEDBACK_REASONS[0].code)
-  const [note, setNote] = useState('')
-  const [busy, setBusy] = useState<'submit' | 'distill' | null>(null)
+  const previous = initial?.rating === 'down' ? initial : null
+  const [reason, setReason] = useState<string>(previous?.reason || 'wrong_caliber')
+  const [note, setNote] = useState(previous?.note ?? '')
+  const [suites, setSuites] = useState<EvalSuite[] | null>(null)
+  const [suiteId, setSuiteId] = useState(previous?.saved_suite_id ?? '')
+  const [loadError, setLoadError] = useState<unknown>(null)
+  const [error, setError] = useState<unknown>(null)
+  const [retry, setRetry] = useState(0)
+  useEffect(() => {
+    if (!canReview) return
+    let active = true
+    setLoadError(null)
+    void api.evals.suites().then(({ suites }) => {
+      if (!active) return
+      const available = suites.filter((s) => !s.archived)
+      setSuites(available)
+      setSuiteId((id) => available.some((s) => s.id === id) ? id : '')
+    }).catch((e) => { if (active) setLoadError(e) })
+    return () => { active = false }
+  }, [canReview, retry])
 
-  const submit = async () => {
-    if (!turnId) {
-      toast.ok('已记录纠错反馈')
-      onSubmitted()
-      return
-    }
-    setBusy('submit')
+  const submit = async (target?: string) => {
+    setSending(true)
+    setError(null)
     try {
-      await api.chatTurns.feedback(turnId, {
-        rating: 'down',
-        reason,
-        note: note.trim(),
-      })
-      toast.ok('已记录纠错反馈')
-      onSubmitted()
+      const { feedback } = await api.chatTurns.feedback(turnId, { rating: 'down', reason, note: note.trim() })
+      rememberFeedback(turnId, feedback)
+      if (target) {
+        await addCorrection(turnId, feedback, target)
+        toast.ok('纠错已加入评测题集')
+      } else {
+        toast.ok('已提交纠错')
+      }
+      onClose()
     } catch (e) {
-      toast.error(e)
+      setError(e)
     } finally {
-      setBusy(null)
-    }
-  }
-
-  const distill = async () => {
-    if (!turnId) return
-    setBusy('distill')
-    try {
-      const cleanNote = note.trim() || undefined
-      const res = await api.chatTurns.distill(turnId, { note: cleanNote })
-      toast.ok(res?.message || res?.summary || '已提炼补丁并加入评测集')
-      onSubmitted()
-    } catch (e) {
-      toast.error(e)
-    } finally {
-      setBusy(null)
+      setSending(false)
     }
   }
 
   return (
-    <div className="fade-up rounded-lg border bg-bg p-2.5 text-2xs" data-feedback-panel="">
-      <div className="mb-1.5 font-medium text-fg">指出不准确之处（帮助修正目录口径与评测集）</div>
+    <fieldset disabled={sending} className="fade-up min-w-0 rounded-lg border bg-bg p-2.5 text-2xs" data-feedback-panel="">
+      <div className="mb-1.5 font-medium text-fg">指出不准确之处，交给搭建者复核</div>
       <div className="flex flex-wrap gap-1.5" role="radiogroup" aria-label="纠错原因">
         {FEEDBACK_REASONS.map((r) => {
           const active = reason === r.code
@@ -2612,37 +2618,37 @@ function FeedbackPanel({ turnId, onClose, onSubmitted }: {
           onChange={(e) => setNote(e.target.value)}
           placeholder="补充具体口径或期望结果（选填）…"
           aria-label="纠错补充说明"
+          maxLength={2000}
           className="field !h-7 text-xs"
         />
       </div>
+      {canReview && (
+        <div className="mt-2 space-y-1 text-dim">
+          <p>加入评测时，纠错说明会成为文字核对要点。原回答不会作为标准答案，正式口径不变。</p>
+          {!!loadError ? <ErrorNotice error={loadError} onRetry={() => setRetry((n) => n + 1)} />
+            : !suites ? <Spinner size={12} /> : !suites.length ? <Link className="underline" to="/evals">先创建评测题集</Link>
+            : <select className="field !h-7 text-xs" aria-label="选择评测题集" data-feedback-suite=""
+                      value={suiteId} onChange={(e) => setSuiteId(e.target.value)}>
+                <option value="">选择评测题集</option>
+                {suites.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+              </select>}
+        </div>
+      )}
+      {!!error && <ErrorNotice className="mt-2" error={error} />}
       <div className="mt-2 flex flex-wrap items-center justify-end gap-1.5">
-        <button type="button" className="btn btn-xs btn-ghost" disabled={busy != null} onClick={onClose}>
-          取消
-        </button>
-        {turnId && (
-          <button
-            type="button"
-            className="btn btn-xs"
-            disabled={busy != null}
-            onClick={() => void distill()}
-            data-feedback-distill=""
-          >
-            {busy === 'distill' ? <Spinner size={10} /> : null}
-            提炼补丁并加入评测
+        {sending && <Spinner size={12} />}
+        <button type="button" className="btn btn-xs btn-ghost" onClick={onClose}>取消</button>
+        {canReview && !!suites?.length && (
+          <button type="button" className="btn btn-xs" disabled={!suiteId}
+                  onClick={() => void submit(suiteId)} data-feedback-distill="">
+            提交纠错并加入评测
           </button>
         )}
-        <button
-          type="button"
-          className="btn btn-xs btn-primary"
-          disabled={busy != null}
-          onClick={() => void submit()}
-          data-feedback-submit=""
-        >
-          {busy === 'submit' ? <Spinner size={10} /> : null}
+        <button type="button" className="btn btn-xs btn-primary" onClick={() => void submit()} data-feedback-submit="">
           提交纠错
         </button>
       </div>
-    </div>
+    </fieldset>
   )
 }
 

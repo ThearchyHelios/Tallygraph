@@ -584,8 +584,21 @@ async def patch_turn(
     if not turn or turn.conversation_id != conversation_id:
         raise HTTPException(404, "该轮对话不存在，可能已被删除")
 
+    # 客户端回填时可能仍持有纠错前的元数据。反馈和入库回执只允许由专用接口写入。
+    if payload.meta is not None:
+        from app.chat.job import hold_turn
+
+        await hold_turn(session, turn_id)
+        await session.refresh(turn)
+        meta = {k: v for k, v in payload.meta.items() if k != "feedback"}
+        if isinstance(turn.meta, dict) and "feedback" in turn.meta:
+            meta["feedback"] = turn.meta["feedback"]
+        turn.meta = meta
+    if payload.review and isinstance(payload.review.get("meta"), dict):
+        payload.review["meta"].pop("feedback", None)
+
     for field in (
-        "question", "answer", "explanation", "graph", "run_id", "status", "error", "review", "meta",
+        "question", "answer", "explanation", "graph", "run_id", "status", "error", "review",
     ):
         value = getattr(payload, field)
         if value is not None:

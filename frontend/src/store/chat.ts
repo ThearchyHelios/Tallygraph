@@ -2,7 +2,7 @@ import { create } from 'zustand'
 import { ANALYSIS_TEXT, analysisMethodLabel, analysisToolOp } from '../lib/termsAnalysis'
 import { ApiError, api, streamRun } from '../api/client'
 import {
-  streamChatTurn, type ChatDepth, type ChatTurnEvent, type ChatTurnStart, type GroundingSummary,
+  streamChatTurn, type ChatFeedback, type ChatDepth, type ChatTurnEvent, type ChatTurnStart, type GroundingSummary,
 } from '../api/chatTurns'
 import type { CopilotOp, FixKind, RunFinal } from '../run/decode'
 import { copilotContext, copilotLook, decodeRun } from '../run/decode'
@@ -151,6 +151,7 @@ export type TurnCause =
  * 后端读出来时已经统一放进 meta，这里只认 meta。
  */
 export interface TurnMeta {
+  feedback?: ChatFeedback
   v: 1
   /** 当前这次尝试的运行。重试建图失败时是 null——run_id 列清不掉，得以这里为准 */
   runId?: string | null
@@ -1272,6 +1273,17 @@ async function resumeTurn(conversationId: string, turnId: string) {
     flow.patch(() => ({
       hydrated: undefined, phase: 'unknown', status: PHASE_TEXT.unknown, failure, error: lineOf(failure),
     }))
+  }
+}
+
+/** 只把服务端返回的纠错和入库回执写进问数缓存，切换页面时保留完整步骤。 */
+export function rememberFeedback(serverId: string, feedback: ChatFeedback) {
+  for (const [id, turns] of Object.entries(useChat.getState().byConversation)) {
+    const turn = turns.find((t) => t.serverId === serverId)
+    if (turn) {
+      patcher(useChat.setState, id, turn.id)((t) => ({ meta: { ...t.meta, v: 1, feedback } }))
+      return
+    }
   }
 }
 

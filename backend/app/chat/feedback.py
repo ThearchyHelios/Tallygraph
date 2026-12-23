@@ -142,6 +142,12 @@ async def save_turn_feedback(
 
     merged = dict(row.meta or {}) if isinstance(row.meta, dict) else {}
     existing_fb = merged.get("feedback") if isinstance(merged.get("feedback"), Mapping) else {}
+    # 对同一纠错重试时保留收件时间和原题号。原因或说明改变则开启一次独立复核。
+    if (existing_fb.get("rating"), existing_fb.get("reason"), existing_fb.get("note")) == (
+        clean_rating, clean_reason, clean_note
+    ) and existing_fb.get("submitted_at"):
+        await session.commit()
+        return {"ok": True, "turn_id": row.id, "feedback": dict(existing_fb)}
     now_iso = utcnow().isoformat()
     feedback_payload: dict[str, Any] = {
         "rating": clean_rating,
@@ -149,12 +155,8 @@ async def save_turn_feedback(
         "note": clean_note,
         "submitted_by": actor,
         "submitted_at": now_iso,
-        "distilled": bool(existing_fb.get("distilled")) if clean_rating == existing_fb.get("rating") else False,
+        "distilled": False,
     }
-    if existing_fb.get("distilled_at") and feedback_payload["distilled"]:
-        feedback_payload["distilled_at"] = existing_fb.get("distilled_at")
-    if existing_fb.get("saved_case_id") and feedback_payload["distilled"]:
-        feedback_payload["saved_case_id"] = existing_fb.get("saved_case_id")
 
     merged["feedback"] = feedback_payload
     merged["v"] = 1
@@ -262,8 +264,7 @@ def _infer_sql_from_graph(graph: Mapping[str, Any] | None) -> str:
     return ""
 
 
-async def _resolve_default_source(
-    session: AsyncSession,
+def _resolve_default_source(
     *,
     snapshots: list[dict[str, Any]],
     meta: Mapping[str, Any],
@@ -274,8 +275,8 @@ async def _resolve_default_source(
 
     grounding = meta.get("grounding") if isinstance(meta.get("grounding"), Mapping) else {}
     for m in (grounding.get("metrics") or []) if isinstance(grounding, Mapping) else []:
-        if isinstance(m, Mapping) and m.get("source_id"):
-            return str(m["source_id"]), str(m.get("source_name") or "")
+        if isinstance(m, Mapping) and (source := m.get("datasource_id") or m.get("source_id")):
+            return str(source), str(m.get("datasource_name") or m.get("source_name") or "")
 
     for s in (grounding.get("narrowed_sources") or []) if isinstance(grounding, Mapping) else []:
         if isinstance(s, Mapping) and s.get("id"):
@@ -285,11 +286,7 @@ async def _resolve_default_source(
         if isinstance(s, Mapping) and s.get("id"):
             return str(s["id"]), str(s.get("name") or "")
 
-    first_ds = (
-        await session.execute(select(DataSource).where(DataSource.enabled.is_(True)).order_by(DataSource.created_at).limit(1))
-    ).scalar_one_or_none()
-    if first_ds is not None:
-        return first_ds.id, first_ds.name
+    # 没有来源证据时不把问题悄悄绑定到另一个业务的数据源。
     return "", ""
 
 
@@ -312,13 +309,14 @@ def _build_eval_case_draft_payload(
 
     if is_bad_case:
         reason_zh = _REASON_LABELS.get(reason or "", "待修正")
-        point_text = _clean_summary_text(
-            effective_note or f"点踩原因：{reason_zh}；需核查选表、筛选条件与指标口径",
-            max_len=180,
-        )
+        from app.eval.cases import POINT_MAX
+
+        point_text = effective_note or f"点踩原因：{reason_zh}，需核查选表、筛选条件与指标口径"
+        # 用户的例外条件常在最后。保留完整说明，按题集每条要点的长度上限拆分。
+        points = [point_text[i:i + POINT_MAX] for i in range(0, len(point_text), POINT_MAX)]
         return {
             "kind": "ask",
-            "question": question[:2000],
+            "question": question,
             "datasource_ids": datasource_ids,
             "gold": None,
             "expectations": [
@@ -327,7 +325,7 @@ def _build_eval_case_draft_payload(
                     "kind": "text",
                     "label": "纠错期望备注",
                     "required": False,
-                    "points": [point_text],
+                    "points": [p for p in points if p.strip()],
                 }
             ],
             "tags": tags,
@@ -408,7 +406,7 @@ def _build_eval_case_draft_payload(
         if expectations:
             return {
                 "kind": "ask",
-                "question": question[:2000],
+                "question": question,
                 "datasource_ids": [primary_snap["source_id"]],
                 "gold": gold,
                 "expectations": expectations,
@@ -418,7 +416,7 @@ def _build_eval_case_draft_payload(
     fallback_point = _clean_summary_text(turn.answer or effective_note or question, max_len=180)
     return {
         "kind": "ask",
-        "question": question[:2000],
+        "question": question,
         "datasource_ids": datasource_ids,
         "gold": None,
         "expectations": [
@@ -434,106 +432,59 @@ def _build_eval_case_draft_payload(
     }
 
 
-async def _persist_distilled_case(
-    session: AsyncSession,
-    *,
-    suite_id: str,
-    draft_payload: dict[str, Any],
-    fallback_note: str,
-    actor: str | None,
-) -> dict[str, Any]:
-    from app.eval import gold as gold_rules
-    from app.eval.cases import CaseInvalid, case_fields, case_hash, normalize_case, resolve_case
+async def _prepare_distilled_case(
+    session: AsyncSession, suite_id: str, draft: dict[str, Any], actor: str | None,
+) -> tuple[dict[str, Any], dict[str, Any] | None, int]:
+    """与题集编辑器使用相同的校验和试算。试算期间不能占用纠错的写锁。"""
+    from app.api.evals import _gate, _trial, _trial_record, _validated
 
     suite = await session.get(EvalSuite, suite_id)
+    _require_active(suite)
+    fields = await _validated(session, suite, draft, trusted_gold=(draft.get("gold") or {}).get("kind") == "from_run")
+    outcome = await _trial(session, suite, fields, actor)
+    _gate(outcome)
+    return fields, _trial_record(outcome, actor), suite.version
+
+
+def _require_active(suite: EvalSuite | None) -> None:
     if suite is None:
         raise CodedHTTPException(404, "目标评测题集不存在，可能已被删除", "eval_suite_not_found")
     if suite.archived:
         raise CodedHTTPException(409, "目标评测题集已归档，无法写入新题目", "eval_suite_archived")
 
-    trusted = bool((draft_payload.get("gold") or {}).get("kind") == "from_run")
-    try:
-        fields = normalize_case(draft_payload, trusted_gold=trusted)
-        await resolve_case(session, fields, tz=suite.timezone)
-    except CaseInvalid:
-        # 若自动提取的 SQL 断言因表遮罩或语法受限未过校验，降级保存为带期望说明与 SQL 备注的文本回归题
-        sql_hint = str((draft_payload.get("gold") or {}).get("sql") or "").strip()
-        point_str = _clean_summary_text(
-            f"{fallback_note}（参考 SQL：{sql_hint}）" if sql_hint else fallback_note,
-            max_len=180,
-        )
-        degraded_body = {
-            "kind": "ask",
-            "question": draft_payload["question"],
-            "datasource_ids": draft_payload.get("datasource_ids") or [],
-            "gold": None,
-            "expectations": [{"id": "e1", "kind": "text", "label": "蒸馏期望备注", "points": [point_str]}],
-            "tags": draft_payload.get("tags") or ["distilled"],
-        }
-        fields = normalize_case(degraded_body)
-        await resolve_case(session, fields, tz=suite.timezone)
 
-    trial_record: dict[str, Any] | None = None
-    if fields.get("gold") is not None:
-        await session.commit()
-        ctx = gold_rules.Context(
-            as_of=utcnow(),
-            tz=suite.timezone,
-            actor=actor,
-            suite_id=suite.id,
-            suite_name=suite.name,
-            role="gold",
-            extra={"trial": True, "distilled": True},
-        )
-        outcome = await gold_rules.compute_gold({**fields, "id": None, "seq": None}, ctx)
-        if outcome.ok:
-            trial_record = {**outcome.summary(), "at": utcnow().isoformat(), "by": actor}
-        else:
-            # 试算未通过时保留问题与期望备注降级入库，不阻断坏案例/历史轮次沉淀
-            sql_hint = str((fields.get("gold") or {}).get("sql") or "").strip()
-            point_str = _clean_summary_text(
-                f"{fallback_note}（参考 SQL：{sql_hint}）" if sql_hint else fallback_note,
-                max_len=180,
-            )
-            fields = normalize_case(
-                {
-                    "kind": "ask",
-                    "question": draft_payload["question"],
-                    "datasource_ids": draft_payload.get("datasource_ids") or [],
-                    "gold": None,
-                    "expectations": [{"id": "e1", "kind": "text", "label": "蒸馏期望备注", "points": [point_str]}],
-                    "tags": draft_payload.get("tags") or ["distilled"],
-                }
-            )
-            await resolve_case(session, fields, tz=suite.timezone)
+async def _link_case(
+    session: AsyncSession, suite_id: str, prepared: tuple[dict[str, Any], dict[str, Any] | None, int],
+    feedback: dict[str, Any], actor: str | None,
+) -> dict[str, Any]:
+    """调用方已锁定本轮反馈。题目和原纠错的关联由同一事务提交。"""
+    from app.api.evals import _next_seq
+    from app.eval.cases import case_fields, case_hash
 
-    for _attempt in range(3):
-        top_seq = await session.scalar(select(func.max(EvalCase.seq)).where(EvalCase.suite_id == suite.id))
-        next_seq = int(top_seq or 0) + 1
-        row = EvalCase(
-            suite_id=suite.id,
-            seq=next_seq,
-            case_hash=case_hash(fields),
-            trial=trial_record,
-            created_by=actor,
-            **fields,
-        )
+    fields, trial, expected_version = prepared
+    suite = await session.get(EvalSuite, suite_id, populate_existing=True, with_for_update=True)
+    _require_active(suite)
+    if suite.version != expected_version:
+        raise CodedHTTPException(409, "题集已经修改，请刷新后重新确认", "eval_suite_changed")
+    case_id = feedback.get("saved_case_id")
+    row = await session.get(EvalCase, case_id) if case_id else None
+    if row is not None and row.suite_id != suite_id:
+        raise CodedHTTPException(409, "这条反馈已加入其他题集，请刷新后核对", "feedback_already_saved")
+    if row is None:
+        row = EvalCase(suite_id=suite_id, seq=await _next_seq(session, suite_id), case_hash=case_hash(fields),
+                       trial=trial, created_by=actor, **fields)
         session.add(row)
         try:
-            await session.commit()
-        except IntegrityError:
+            await session.flush()
+        except IntegrityError as exc:
             await session.rollback()
-            continue
-        await session.refresh(row)
-        return {
-            **case_fields(row),
-            "id": row.id,
-            "suite_id": row.suite_id,
-            "seq": row.seq,
-            "case_hash": row.case_hash,
-            "trial": row.trial,
-        }
-    raise CodedHTTPException(409, "题集正在并发写入，请稍后重试", "eval_case_conflict")
+            raise CodedHTTPException(409, "题集正在并发写入，请重试", "eval_case_conflict") from exc
+    feedback.update(saved_case_id=row.id, saved_suite_id=suite_id)
+    return {**case_fields(row), "case_hash": row.case_hash, "trial": row.trial}
+
+
+def _changed() -> CodedHTTPException:
+    return CodedHTTPException(409, "原问题或纠错说明已有变化，请刷新并重新核对", "feedback_changed")
 
 
 async def distill_turn_feedback(
@@ -542,6 +493,7 @@ async def distill_turn_feedback(
     turn: ConversationTurn,
     note: str | None = None,
     save_to_suite_id: str | None = None,
+    expected_submitted_at: str | None = None,
     actor: str | None = None,
 ) -> dict[str, Any]:
     """从单轮问数记录与用户反馈自动蒸馏结构化补丁草稿（指标公式、业务实体映射、回归评测题），可选一键入库题集。"""
@@ -553,6 +505,13 @@ async def distill_turn_feedback(
     rating = str(feedback_obj.get("rating") or "").strip().lower()
     reason = str(feedback_obj.get("reason") or "").strip().lower() or None
     effective_note = str(note if note is not None else (feedback_obj.get("note") or "")).strip()
+    if expected_submitted_at is not None and feedback_obj.get("submitted_at") != expected_submitted_at:
+        raise _changed()
+    if save_to_suite_id:
+        if rating not in FEEDBACK_RATINGS:
+            raise CodedHTTPException(422, "请先提交评价，再选择题集", "feedback_required")
+        if note is not None and effective_note != (feedback_obj.get("note") or ""):
+            raise _changed()
     is_bad_case = rating == "down"
 
     run_id = turn_run_id(turn)
@@ -560,7 +519,7 @@ async def distill_turn_feedback(
     primary_snap = snapshots[0] if snapshots else None
     sql_text = (primary_snap or {}).get("sql") or _infer_sql_from_graph(turn.graph)
     sql_clues = _extract_sql_clues(sql_text)
-    source_id, source_name = await _resolve_default_source(session, snapshots=snapshots, meta=meta)
+    source_id, source_name = _resolve_default_source(snapshots=snapshots, meta=meta)
 
     grounding = meta.get("grounding") if isinstance(meta.get("grounding"), Mapping) else {}
     grounded_metrics = grounding.get("metrics") if isinstance(grounding.get("metrics"), list) else []
@@ -580,7 +539,7 @@ async def distill_turn_feedback(
 
     metric_name = str(base_metric.get("name") or "").strip() or _clean_summary_text(turn.question or "蒸馏指标草稿", max_len=24)
     metric_key = str(base_metric.get("key") or "").strip() or _slug_key("metric", f"{base_table}_{metric_name}")
-    sql_expression = sql_clues["agg_expr"] or str(base_metric.get("sql_expression") or "COUNT(1)").strip()
+    sql_expression = sql_clues["agg_expr"] or str(base_metric.get("sql_expression") or "").strip()
     metric_patch = {
         "kind": "metric_patch",
         "title": f"指标口径草稿：{metric_name}",
@@ -596,7 +555,7 @@ async def distill_turn_feedback(
             "sql_template": sql_text if not sql_clues["agg_expr"] and sql_text else "",
             "date_column": sql_clues["date_column"] or str(base_metric.get("date_column") or ""),
             "filter_sql": merged_filter_sql,
-            "default_time_grain": "day",
+            "default_time_grain": base_metric.get("default_time_grain") or None,
             "status": "draft",
             "description": _clean_summary_text(
                 effective_note or f"源自问数蒸馏：{turn.question}",
@@ -657,42 +616,36 @@ async def distill_turn_feedback(
         "payload": eval_draft_payload,
     }
 
-    patches = [metric_patch, entity_patch, eval_case_draft]
+    # 没有公式或编码依据时，不凭空提议按天计数或从提问中猜出维值。
+    patches = []
+    if base_table and (sql_expression or sql_text):
+        patches.append(metric_patch)
+    if alias_term and target_code:
+        patches.append(entity_patch)
+    patches.append(eval_case_draft)
 
-    saved_case: dict[str, Any] | None = None
-    if save_to_suite_id:
-        fallback_point = effective_note or turn.answer or turn.question or "待补充期望断言"
-        saved_case = await _persist_distilled_case(
-            session,
-            suite_id=save_to_suite_id,
-            draft_payload=eval_draft_payload,
-            fallback_note=fallback_point,
-            actor=actor,
-        )
-
-    # 回写蒸馏处理标记到 ConversationTurn.meta['feedback']
+    prepared = await _prepare_distilled_case(session, save_to_suite_id, eval_draft_payload, actor) if save_to_suite_id else None
+    # 生成草稿或试算时原问题可能重跑，反馈也可能已修改。重新读取后只接受同一次提交。
+    original = (turn.question, turn.answer, run_id, feedback_obj.get("submitted_at"))
     await chat_job.hold_turn(session, turn.id)
     fresh_turn = await session.get(ConversationTurn, turn.id, populate_existing=True)
-    if fresh_turn is not None:
-        fresh_meta = dict(fresh_turn.meta or {}) if isinstance(fresh_turn.meta, dict) else {}
-        fb = dict(fresh_meta.get("feedback") or {}) if isinstance(fresh_meta.get("feedback"), Mapping) else {}
-        if effective_note and not fb.get("note"):
-            fb["note"] = effective_note
-        fb["distilled"] = True
-        fb["distilled_at"] = utcnow().isoformat()
-        fb["distilled_by"] = actor
-        if saved_case is not None:
-            fb["saved_case_id"] = saved_case["id"]
-            fb["saved_suite_id"] = save_to_suite_id
-        fresh_meta["feedback"] = fb
-        fresh_meta["v"] = 1
-        fresh_turn.meta = fresh_meta
-        await session.commit()
+    if fresh_turn is None:
+        raise CodedHTTPException(404, "该轮对话不存在，可能已被删除", "chat_turn_not_found")
+    fresh_meta = dict(fresh_turn.meta or {})
+    fb = dict(fresh_meta.get("feedback") or {})
+    if original != (fresh_turn.question, fresh_turn.answer, turn_run_id(fresh_turn), fb.get("submitted_at")):
+        raise _changed()
+    saved_case = None
+    if prepared is not None and save_to_suite_id:
+        saved_case = await _link_case(session, save_to_suite_id, prepared, fb, actor)
+    fb.update(distilled=True, distilled_at=utcnow().isoformat(), distilled_by=actor)
+    fresh_turn.meta = {**fresh_meta, "feedback": fb, "v": 1}
+    await session.commit()
 
     summary_msg = (
-        f"已提炼 {len(patches)} 项治理补丁草稿并写入评测集"
+        "已加入评测题集，正式口径未变"
         if saved_case is not None
-        else f"已提炼 {len(patches)} 项治理补丁草稿"
+        else f"已提炼 {len(patches)} 项草稿，本次未写入题集"
     )
     return {
         "ok": True,
@@ -701,12 +654,34 @@ async def distill_turn_feedback(
         "is_bad_case": is_bad_case,
         "sql": sql_text or None,
         "patches": patches,
-        "metric_patch": metric_patch["payload"],
-        "entity_patch": entity_patch["payload"],
+        "metric_patch": metric_patch["payload"] if metric_patch in patches else None,
+        "entity_patch": entity_patch["payload"] if entity_patch in patches else None,
         "eval_case_draft": eval_case_draft["payload"],
         "saved_case": saved_case,
         "saved_eval_case": saved_case,
     }
+
+
+async def reopen_feedback(session: AsyncSession, suite_id: str, case_id: str | None = None) -> None:
+    """随题目一起删除入库回执，保留原始纠错。调用者负责提交删除事务。"""
+    from app.chat import job as chat_job
+
+    fb = ConversationTurn.meta["feedback"]
+    query = select(ConversationTurn.id).where(fb["saved_suite_id"].as_string() == suite_id)
+    if case_id is not None:
+        query = query.where(fb["saved_case_id"].as_string() == case_id)
+    for turn_id in await session.scalars(query.order_by(ConversationTurn.id)):
+        await chat_job.hold_turn(session, turn_id)
+        turn = await session.get(ConversationTurn, turn_id, populate_existing=True)
+        if turn is None:
+            continue
+        meta = dict(turn.meta or {})
+        receipt = dict(meta.get("feedback") or {})
+        if receipt.get("saved_suite_id") != suite_id or (case_id and receipt.get("saved_case_id") != case_id):
+            continue
+        receipt.pop("saved_suite_id", None)
+        receipt.pop("saved_case_id", None)
+        turn.meta = {**meta, "feedback": receipt}
 
 
 async def list_feedback_queue(
@@ -715,33 +690,30 @@ async def list_feedback_queue(
     reason: str | None = None,
     unhandled_only: bool = True,
     limit: int = 50,
+    offset: int = 0,
 ) -> dict[str, Any]:
     """按提交时间倒序列出点踩（`rating == "down"`）的坏案例队列（搭建者及以上可见）。"""
     safe_limit = max(1, min(int(limit or 50), 200))
-    rows = (
-        await session.execute(
-            select(ConversationTurn, Conversation.title, Conversation.created_by)
-            .join(Conversation, Conversation.id == ConversationTurn.conversation_id)
-            .where(ConversationTurn.meta.is_not(None))
-            .order_by(ConversationTurn.updated_at.desc(), ConversationTurn.created_at.desc())
-            .limit(500)
-        )
-    ).all()
-
-    matched_items: list[dict[str, Any]] = []
+    # 先找待处理纠错，再截取列表。其他对话的更新不能将早先的反馈挤出队列。
+    # 只有确已保存且仍存在的题目才算入库。仅提炼、保存失败或删除原题均可继续处理。
+    fb_json = ConversationTurn.meta["feedback"]
+    filters = [Conversation.kind == "chat", fb_json["rating"].as_string() == "down"]
     clean_reason = str(reason or "").strip().lower()
+    if clean_reason:
+        filters.append(fb_json["reason"].as_string() == clean_reason)
+    if unhandled_only:
+        filters.append(~select(EvalCase.id).where(EvalCase.id == fb_json["saved_case_id"].as_string()).exists())
+    query = (select(ConversationTurn, Conversation.title, Conversation.created_by)
+             .join(Conversation, Conversation.id == ConversationTurn.conversation_id)
+             .where(*filters))
+    total = await session.scalar(select(func.count()).select_from(query.subquery()))
+    rows = (await session.execute(query.order_by(
+        func.coalesce(fb_json["submitted_at"].as_string(), "").desc(), ConversationTurn.updated_at.desc(),
+        ConversationTurn.id.desc()).offset(offset).limit(safe_limit))).all()
+    matched_items: list[dict[str, Any]] = []
     for turn, conv_title, conv_owner in rows:
-        meta = turn.meta if isinstance(turn.meta, Mapping) else {}
-        fb = meta.get("feedback")
-        if not isinstance(fb, Mapping):
-            continue
-        if str(fb.get("rating") or "").strip().lower() != "down":
-            continue
-        if unhandled_only and bool(fb.get("distilled")):
-            continue
-        fb_reason = str(fb.get("reason") or "").strip().lower() or None
-        if clean_reason and fb_reason != clean_reason:
-            continue
+        meta = turn.meta or {}
+        fb = meta["feedback"]
         submitted_at = str(fb.get("submitted_at") or (turn.updated_at.isoformat() if turn.updated_at else ""))
         matched_items.append(
             {
@@ -761,6 +733,4 @@ async def list_feedback_queue(
             }
         )
 
-    matched_items.sort(key=lambda item: item.get("submitted_at") or "", reverse=True)
-    sliced = matched_items[:safe_limit]
-    return {"items": sliced, "total": len(matched_items)}
+    return {"items": matched_items, "total": total}

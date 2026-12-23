@@ -220,7 +220,36 @@ export interface TurnAttributionContextOut {
 
 const turn = (id: string) => `/chat/turns/${encodeURIComponent(id)}`
 
+export interface ChatFeedback {
+  rating: 'up' | 'down'
+  reason?: string | null
+  note?: string
+  submitted_at: string
+  distilled?: boolean
+  saved_suite_id?: string
+  saved_case_id?: string
+}
+
+export interface PendingCorrection {
+  turn_id: string
+  question: string
+  answer: string
+  feedback: ChatFeedback
+}
+
+interface DistilledFeedback {
+  is_bad_case: boolean
+  eval_case_draft: { expectations: { points?: string[] }[] }
+  saved_case: { id: string; suite_id: string; seq: number } | null
+}
+
 export const chatTurns = {
+  feedback: (id: string, body: { rating: 'up' | 'down'; reason?: string; note?: string }) =>
+    post<{ feedback: ChatFeedback }>(`${turn(id)}/feedback`, body),
+  feedbackQueue: (offset: number, limit: number) =>
+    get<{ items: PendingCorrection[]; total: number }>(`/chat/turns/feedback-queue?unhandled_only=true&offset=${offset}&limit=${limit}`),
+  distill: (id: string, body: { expected_submitted_at: string; save_to_suite_id?: string }) =>
+    post<DistilledFeedback>(`${turn(id)}/distill`, body),
   start: (body: ChatTurnStart) => post<{ turn_id: string; turn: ConversationTurn | null }>('/chat/turns', body),
   get: (id: string) => get<{ id: string; conversation_id: string; job: ConversationTurn['job']; turn: ConversationTurn }>(turn(id)),
   cancel: (id: string) => post<{ ok: boolean }>(`${turn(id)}/cancel`, {}),

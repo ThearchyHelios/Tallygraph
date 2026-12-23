@@ -54,7 +54,8 @@ class TurnFeedbackIn(BaseModel):
 
 class TurnDistillIn(BaseModel):
     note: str | None = None
-    save_to_suite_id: str | None = None
+    save_to_suite_id: str | None = Field(default=None, min_length=1)
+    expected_submitted_at: str | None = Field(default=None, min_length=1)
 
 
 class TurnAttributeIn(BaseModel):
@@ -91,12 +92,13 @@ async def get_feedback_queue(
     reason: str | None = Query(default=None),
     unhandled_only: bool = Query(default=True),
     limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     from app.chat.feedback import list_feedback_queue
 
     ensure_role("builder")
-    return await list_feedback_queue(session, reason=reason, unhandled_only=unhandled_only, limit=limit)
+    return await list_feedback_queue(session, reason=reason, unhandled_only=unhandled_only, limit=limit, offset=offset)
 
 
 @router.post("/api/chat/turns", status_code=202)
@@ -210,14 +212,15 @@ async def post_turn_distill(
     from app.chat.feedback import distill_turn_feedback
 
     body = payload or TurnDistillIn()
-    if body.save_to_suite_id:
-        ensure_role("builder")
+    # 提炼结果含底表与表达式。使用者可以提交纠错，由搭建者审阅草稿及选择题集。
+    ensure_role("builder")
     _, row = await turn_access(session, turn_id)
     return await distill_turn_feedback(
         session,
         turn=row,
         note=body.note,
         save_to_suite_id=body.save_to_suite_id,
+        expected_submitted_at=body.expected_submitted_at,
         actor=actor_of(x_actor),
     )
 

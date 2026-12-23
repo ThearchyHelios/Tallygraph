@@ -1085,35 +1085,6 @@ export const api = {
   // 问数据的一轮（服务端执行整轮：发起、看、停、反馈纠错与经验提炼）
   chatTurns: {
     ...chatTurns,
-    feedback: async (
-      turnId: string,
-      body: { rating: 'up' | 'down'; verdict?: 'up' | 'down'; reason?: string; category?: string; note?: string; comment?: string },
-    ) => {
-      const id = encodeURIComponent(turnId)
-      try {
-        return await post<{ ok?: boolean; id?: string; [k: string]: any }>(`/chat-turns/${id}/feedback`, body)
-      } catch (e) {
-        if (e instanceof ApiError && e.status === 404) {
-          return post<{ ok?: boolean; id?: string; [k: string]: any }>(`/chat/turns/${id}/feedback`, body)
-        }
-        throw e
-      }
-    },
-    distill: async (turnId: string, body?: { reason?: string; note?: string; add_to_eval?: boolean }) => {
-      const id = encodeURIComponent(turnId)
-      try {
-        return await post<{ ok?: boolean; summary?: string; message?: string; patch?: any; eval_case_id?: string; [k: string]: any }>(
-          `/chat-turns/${id}/distill`, body ?? {},
-        )
-      } catch (e) {
-        if (e instanceof ApiError && e.status === 404) {
-          return post<{ ok?: boolean; summary?: string; message?: string; patch?: any; eval_case_id?: string; [k: string]: any }>(
-            `/chat/turns/${id}/distill`, body ?? {},
-          )
-        }
-        throw e
-      }
-    },
     pinToApp: async (turnId: string, body: { app_id?: string; title?: string; chart_mode?: string; run_id?: string }) => {
       const id = encodeURIComponent(turnId)
       try {

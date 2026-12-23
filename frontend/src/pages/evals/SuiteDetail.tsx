@@ -1,3 +1,4 @@
+import { CorrectionReview } from './CorrectionReview'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { Archive, ArrowLeft, Download, Gauge, Pencil, Play, Plus, Settings2, Trash2 } from 'lucide-react'
@@ -198,7 +199,10 @@ export function SuiteDetail({ id }: { id: string }) {
           <div className="min-h-0 flex-1 overflow-y-auto">
             <div role="tabpanel" id="eval-suite-panel-cases" aria-labelledby="eval-suite-tab-cases" hidden={tab !== 'cases'}
                  className="mx-auto max-w-6xl space-y-3 p-4">
-              <div className="flex justify-end">
+              <div className="flex flex-wrap justify-end gap-2">
+                <CorrectionReview key={suite.id} suite={suite} onSaved={(caseId) => {
+                  void load().then(() => setParams({ case: caseId }, { replace: true }))
+                }} />
                 <button type="button" className="btn btn-sm" onClick={() => setEditing('new')} disabled={suite.archived} data-eval-add-case="">
                   <Plus size={11} aria-hidden /> {T.suite.addCase}
                 </button>

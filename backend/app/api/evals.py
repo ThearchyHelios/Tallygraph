@@ -445,6 +445,9 @@ async def delete_suite(suite_id: str, session: AsyncSession = Depends(get_sessio
     if runs:
         raise CodedHTTPException(409, f"这个题集有 {runs} 次评测记录，不能删除（评测的总表要留着）。请改为归档",
                                  SUITE_HAS_RUNS)
+    from app.chat.feedback import reopen_feedback
+
+    await reopen_feedback(session, suite_id)
     await session.delete(suite)
     await session.commit()
     return Response(status_code=204)
@@ -580,7 +583,10 @@ async def update_case(suite_id: str, case_id: str, request: Request, session: As
 @router.delete("/suites/{suite_id}/cases/{case_id}", status_code=204)
 async def delete_case(suite_id: str, case_id: str, session: AsyncSession = Depends(get_session)) -> Response:
     """删一道题。已有的评测结果照留（按题目 id 和指纹记着，不随题目删）。"""
+    from app.chat.feedback import reopen_feedback
+
     row = await _case(session, suite_id, case_id)
+    await reopen_feedback(session, suite_id, case_id)
     await session.delete(row)
     await session.commit()
     return Response(status_code=204)

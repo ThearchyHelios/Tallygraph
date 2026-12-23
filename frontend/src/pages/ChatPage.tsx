@@ -588,6 +588,7 @@ function toStreamTurn(turn: ChatTurn): StreamTurn {
     && prevMemo.failure === turn.failure
     && prevMemo.errorText === turn.error
     && prevMemo.queries === turn.meta?.queries
+    && prevMemo.streamTurn.feedback === turn.meta?.feedback
     && prevMemo.serverId === turn.serverId
     && prevMemo.runId === turn.run?.id
     && prevMemo.runClass === turn.run?.run_class
@@ -623,7 +624,8 @@ function toStreamTurn(turn: ChatTurn): StreamTurn {
   const f = turn.failure
   const out: StreamTurn = {
     id: turn.id,
-    serverTurnId: turn.serverId ?? turn.id,
+    serverTurnId: turn.serverId ?? undefined,
+    feedback: turn.meta?.feedback,
     question: turn.question,
     // 取消、中断在流里按「结束了」画：它们不是故障，不该出红框；头部的徽标和
     // 状态词由 statusCode 说清，要做什么由下面的补救动作说清
