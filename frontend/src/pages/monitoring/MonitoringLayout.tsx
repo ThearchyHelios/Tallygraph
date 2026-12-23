@@ -7,6 +7,7 @@ import {
   ClipboardCheck,
   FileBarChart2,
   GitBranch,
+  Network,
   Radar,
   RefreshCw,
   Sparkles,
@@ -19,6 +20,7 @@ const SUB_TABS = [
   { to: '/monitoring', end: true, label: '经营简报', icon: Activity },
   { to: '/monitoring/watches', end: false, label: '指标跟踪', icon: Radar },
   { to: '/monitoring/incidents', end: false, label: '异常中心', icon: AlertTriangle },
+  { to: '/monitoring/plans', end: false, label: '归因方案', icon: Network },
   { to: '/monitoring/attribution', end: false, label: '归因分析', icon: GitBranch },
   { to: '/monitoring/reviews', end: false, label: '复核记录', icon: ClipboardCheck },
   { to: '/monitoring/reports', end: false, label: '分析周报', icon: FileBarChart2 },
@@ -126,6 +128,7 @@ export function MonitoringLayout({
         {/* Sub-Nav Bar */}
         <nav aria-label="智能监控子导航" className="mx-auto flex max-w-[1360px] gap-1 overflow-x-auto px-5">
           {SUB_TABS.map((tab) => {
+            if (tab.to === '/monitoring/plans' && !isBuilder) return null
             const Icon = tab.icon
             return (
               <NavLink

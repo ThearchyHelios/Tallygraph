@@ -1,0 +1,214 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { Link, Navigate, useNavigate, useParams } from 'react-router-dom'
+import { Plus, Save } from 'lucide-react'
+import { planPath, plansApi, plansPath } from '../../api/attributionPlans'
+import type { AttributionPlan, PlanCatalog, PlanDocument } from '../../api/attributionPlans'
+import { ApiError } from '../../api/http'
+import { Spinner, confirmDialog, toast } from '../../components/ui'
+import { canLeave, leavePass, useLeaveGuard } from '../../lib/leave'
+import { atLeast, useAuth } from '../../store/auth'
+import { MonitoringLayout } from './MonitoringLayout'
+import { PlanAssistant, type Work } from './plans/PlanAssistant'
+import { PlanEditor } from './plans/PlanEditor'
+import { metricLabel } from './plans/tree'
+
+const blank: PlanDocument = { title: '', objective: '', nodes: [] }
+const titleFor = (name: string) => (name + '变化分析').slice(0, 100)
+
+export function MonitoringPlansPage() {
+  const me = useAuth(s => s.me)
+  if (!me) return <Spinner />
+  if (!atLeast(me, 'builder')) return <Navigate to="/monitoring" replace />
+  return <PlanWorkspace key={JSON.stringify([me.mode, me.role, me.username, me.groups])}/>
+}
+
+function PlanWorkspace() {
+  const { planId } = useParams()
+  const navigate = useNavigate()
+  const [plans, setPlans] = useState<AttributionPlan[]>([])
+  const [catalog, setCatalog] = useState<PlanCatalog>()
+  const [plan, setPlan] = useState<AttributionPlan>()
+  const [metricKey, setMetricKey] = useState('')
+  const [draft, setDraft] = useState<PlanDocument>(blank)
+  const [busy, setBusy] = useState('')
+  const [error, setError] = useState('')
+  const [conflict, setConflict] = useState(false)
+  const [hidden, setHidden] = useState(document.hidden)
+  const [checking, setChecking] = useState(false)
+  const [resetKey, setResetKey] = useState(0)
+  const serial = useRef(0)
+  const justCreated = useRef('')
+  const dirty = JSON.stringify(plan?.draft ?? blank) !== JSON.stringify(draft)
+  const previousPlan = useRef(plan)
+  previousPlan.current = plan
+  useLeaveGuard(dirty, () => confirmDialog({
+    title: '放弃未保存的方案修改？', body: '离开后，本次编辑和当前对话将丢失。',
+    confirmLabel: '放弃修改', cancelLabel: '继续编辑', danger: true,
+  }))
+
+  const reset = useCallback((value?: AttributionPlan) => {
+    setPlan(value)
+    setMetricKey(value?.metric_key || '')
+    setDraft(value?.draft || blank)
+    setConflict(false)
+    setResetKey(key => key + 1)
+  }, [])
+
+  const refresh = useCallback(async (preserve: boolean) => {
+    const sequence = ++serial.current
+    setChecking(true)
+    setError('')
+    try {
+      const [options, list, current] = await Promise.all([
+        plansApi.catalog(), plansApi.list(), planId ? plansApi.detail(planId) : undefined,
+      ])
+      if (sequence !== serial.current) return
+      setCatalog(options)
+      setPlans(list.plans)
+      if (!preserve) reset(current)
+      else if (current) {
+        const changed = previousPlan.current?.revision !== current.revision
+        if (!changed) setPlan(current)
+        setConflict(changed)
+      }
+    } catch (e) {
+      if (sequence !== serial.current) return
+      if (!preserve || (e instanceof ApiError && [401, 403, 404].includes(e.status))) {
+        reset()
+        setCatalog(undefined)
+        setPlans([])
+      }
+      setError(e instanceof Error ? e.message : '暂时无法加载归因方案。')
+    } finally {
+      if (sequence === serial.current) setChecking(false)
+    }
+  }, [planId, reset])
+
+  useEffect(() => {
+    if (!planId || justCreated.current !== planId) {
+      reset()
+      void refresh(false)
+    }
+    justCreated.current = ''
+    const change = () => {
+      setHidden(document.hidden)
+      if (!document.hidden) void refresh(true)
+    }
+    document.addEventListener('visibilitychange', change)
+    return () => {
+      serial.current++
+      document.removeEventListener('visibilitychange', change)
+    }
+  }, [planId, refresh, reset])
+
+  const work: Work = async (label, run) => {
+    if (busy) return
+    setBusy(label)
+    setError('')
+    try {
+      await run()
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 409) setConflict(true)
+      if (e instanceof ApiError && [401, 403, 404].includes(e.status)) {
+        await refresh(true)
+      }
+      setError(e instanceof Error ? e.message : '操作未完成，请稍后重试。')
+    } finally {
+      setBusy('')
+    }
+  }
+
+  function sync(saved: AttributionPlan) {
+    setPlan(saved)
+    setDraft(saved.draft)
+    setPlans(previous => [saved, ...previous.filter(p => p.id !== saved.id)])
+    setConflict(false)
+  }
+
+  function save() {
+    void work('保存草稿', async () => {
+      if (!draft.title.trim() || draft.nodes.some(n => !n.label.trim())) throw new Error('请填写方案名称及各分析项名称。')
+      if (draft.nodes.some(n => n.operands?.some(key => !key))) throw new Error('请先选齐数学关系中的构成指标。')
+      const saved = plan ? await plansApi.save(plan.id, plan.revision, draft) : await plansApi.create(metricKey, draft)
+      sync(saved)
+      if (!plan) {
+        justCreated.current = saved.id
+        navigate(planPath(saved.id), leavePass({ replace: true }))
+      }
+      toast.ok('已保存方案草稿')
+    })
+  }
+
+  async function reload() {
+    if (dirty && !(await canLeave())) return
+    void refresh(false)
+  }
+
+  async function chooseMetric(key: string) {
+    if (metricKey && !(await confirmDialog({
+      title: '更换主指标？', body: '更换后将清空当前结构、对话和已上传材料。', confirmLabel: '更换指标',
+    }))) return
+    const next = catalog?.metrics.find(m => m.key === key)
+    setMetricKey(key)
+    setDraft({ ...blank, title: next ? titleFor(next.name) : '' })
+    setError('')
+  }
+
+  const root = catalog?.metrics.find(m => m.key === metricKey)
+  const metrics = root ? catalog!.metrics.filter(m => m.source_id === root.source_id && m.grain === root.grain) : []
+  return <MonitoringLayout title="归因方案" subtitle="定义业务指标变化时要计算的关系、比较的对象和核实的线索。"
+    rechecking={hidden} actions={<>
+      <select className="field w-52" aria-label="我的归因方案" data-testid="plan-select" disabled={!!busy || checking}
+        value={planId || ''} onChange={e => navigate(e.target.value ? planPath(e.target.value) : plansPath)}>
+        <option value="">新建归因方案</option>
+        {plans.map(p => <option key={p.id} value={p.id}>{p.draft.title} · {p.active_version ? '已发布' : '草稿'}</option>)}
+      </select>
+      {planId && <button type="button" className="btn" data-testid="plan-new" disabled={!!busy || checking}
+        onClick={() => navigate(plansPath)}><Plus size={14}/>新建方案</button>}
+      <button type="button" className="btn btn-primary" data-testid="plan-save" onClick={save}
+        disabled={!root || conflict || !dirty || !!busy || checking}><Save size={14}/>保存草稿</button>
+    </>}>
+    <div className="space-y-4 text-xs leading-relaxed">
+      {(checking || busy) && <div role="status" className="flex items-center gap-2 text-dim"><Spinner size={14}/>{busy || '读取方案'}…</div>}
+      {(error || conflict) && <div role="alert" className="flex flex-wrap items-center gap-2 rounded-lg border bg-panel p-3">
+        <p className="flex-1 text-warn">{conflict ? '其他窗口已更新此方案。您的修改仍在本页，重新加载会读取最新的草稿。' : error}</p>
+        <button type="button" className="btn btn-sm" disabled={!!busy || checking} onClick={reload}>重新加载</button>
+      </div>}
+      {catalog && !catalog.metrics.length && <section className="space-y-3 rounded-xl border bg-panel p-8 text-center">
+        <h2 className="text-sm font-medium">先准备一个业务指标</h2>
+        <p className="text-dim">选择已启用且配置了业务日期的日、周或月指标。可以先上传明细表和业务规范，试算后发布。</p>
+        <Link className="btn btn-primary" to="/modeling">前往建模</Link>
+      </section>}
+      {!!catalog?.metrics.length && (!planId || plan?.id === planId) &&
+        <fieldset className="min-w-0 space-y-4" disabled={!!busy || checking}>
+          <section className="grid items-start gap-3 rounded-xl border bg-panel p-4 md:grid-cols-[1fr_1fr_1.35fr]">
+            <label className="min-w-0">主指标
+              <select className="field mt-1" data-testid="plan-metric" disabled={!!plan}
+                value={metricKey} onChange={e => void chooseMetric(e.target.value)}>
+                <option value="">选择要分析的业务指标</option>
+                {catalog.metrics.map(m => <option key={m.key} value={m.key}>{metricLabel(m)}</option>)}
+              </select>
+            </label>
+            <label className="min-w-0">方案名称
+              <input className="field mt-1" data-testid="plan-title" disabled={!root} maxLength={100}
+                value={draft.title} onChange={e => setDraft({ ...draft, title: e.target.value })}/>
+            </label>
+            <label className="min-w-0">分析目标
+              <textarea className="field mt-1" data-testid="plan-objective" rows={2} disabled={!root} maxLength={2000}
+                placeholder="希望解释什么变化？" value={draft.objective} onChange={e => setDraft({ ...draft, objective: e.target.value })}/>
+            </label>
+            {root && <div className="flex flex-wrap items-center gap-2 md:col-span-3">
+              <span className="chip">{dirty ? '修改未保存' : '草稿已保存'}</span>
+              {plan?.active_version && <span className="chip text-ok">已发布 v{plan.active_version}</span>}
+              <span className="text-dim">可选用同一数据源、同一周期的 {metrics.length} 个指标。</span>
+              <button className="btn btn-sm btn-ghost ml-auto" type="button" onClick={reload}>重新加载</button>
+            </div>}
+          </section>
+          {root && <div key={resetKey + '-' + root.key} className="grid min-w-0 items-start gap-4 lg:grid-cols-[1fr_1.18fr_1fr]">
+            <PlanAssistant root={root} metrics={metrics} plan={plan} draft={draft} work={work} apply={setDraft}/>
+            <PlanEditor root={root} metrics={metrics} nodes={draft.nodes} update={nodes => setDraft({ ...draft, nodes })}/>
+          </div>}
+        </fieldset>}
+    </div>
+  </MonitoringLayout>
+}

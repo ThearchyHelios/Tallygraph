@@ -44,6 +44,7 @@ const MonitoringWatchesPage = lazy(() => import('./pages/monitoring/MonitoringWa
 const MonitoringReplayPage = lazy(() => import('./pages/monitoring/MonitoringReplayPage').then((module) => ({ default: module.MonitoringReplayPage })))
 const MonitoringIncidentsPage = lazy(() => import('./pages/monitoring/MonitoringIncidentsPage').then((module) => ({ default: module.MonitoringIncidentsPage })))
 const MonitoringAttributionDetailPage = lazy(() => import('./pages/monitoring/MonitoringAttributionDetailPage').then((module) => ({ default: module.MonitoringAttributionDetailPage })))
+const MonitoringPlansPage = lazy(() => import('./pages/monitoring/MonitoringPlansPage').then((module) => ({ default: module.MonitoringPlansPage })))
 const MonitoringReviewsPage = lazy(() => import('./pages/monitoring/MonitoringReviewsPage').then((module) => ({ default: module.MonitoringReviewsPage })))
 const MonitoringWeeklyReportPage = lazy(() => import('./pages/monitoring/MonitoringWeeklyReportPage').then((module) => ({ default: module.MonitoringWeeklyReportPage })))
 const ModelingWorkspacePage = lazy(() => import('./pages/modeling/ModelingWorkspacePage').then((module) => ({ default: module.ModelingWorkspacePage })))
@@ -350,6 +351,7 @@ async function loadShellComponent(): Promise<{ default: ComponentType }> {
                 <Route path="/monitoring/incidents/:incidentId" element={<MonitoringAttributionDetailPage />} />
                 <Route path="/monitoring/attribution" element={<MonitoringAttributionDetailPage />} />
                 <Route path="/monitoring/checks/:runId" element={<MonitoringAttributionDetailPage />} />
+                <Route path="/monitoring/plans/:planId?" element={<MonitoringPlansPage />} />
                 <Route path="/monitoring/reviews" element={<MonitoringReviewsPage />} />
                 <Route path="/monitoring/reports" element={<MonitoringWeeklyReportPage />} />
                 {/* AI 业务建模与日常维护中心 */}

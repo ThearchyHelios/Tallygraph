@@ -1,0 +1,96 @@
+import { get, post, put, request } from './http'
+
+export type NodeKind = 'formula' | 'dimension' | 'hypothesis' | 'investigation'
+export type Direction = 'drop' | 'rise'
+export type NodeOperation = 'sum' | 'difference' | 'product' | 'ratio'
+
+export interface PlanNode {
+  id: string
+  parent_id?: string
+  kind: NodeKind
+  label: string
+  description?: string
+  metric_key?: string
+  operation?: NodeOperation
+  operands?: string[]
+  dimension?: string
+  evidence_key?: string
+  evidence_direction?: 'any' | Direction
+  condition?: 'always' | Direction
+  threshold?: number
+  countercheck?: string
+  source?: string
+}
+
+export interface PlanDocument {
+  title: string
+  objective: string
+  nodes: PlanNode[]
+}
+
+export interface PlanMetric {
+  key: string
+  name: string
+  unit: string
+  grain: 'day' | 'week' | 'month'
+  source_id: string
+  dimensions: { key: string; label: string }[]
+  description: string
+}
+
+export interface PlanCatalog {
+  metrics: PlanMetric[]
+  watches: { id: string; name: string; metric_key: string; version: number; revision: number }[]
+}
+
+export interface AttributionPlan {
+  id: string
+  metric_key: string
+  metric_name: string
+  revision: number
+  active_version: number | null
+  draft: PlanDocument
+  issues: string[]
+  created_at: string
+  updated_at: string
+}
+
+export interface PlanTurn {
+  role: 'user' | 'assistant'
+  content: string
+}
+
+export interface PlanProposal {
+  reply: string
+  questions: { question: string; options: string[] }[]
+  proposal: PlanDocument | null
+  references: string[]
+  audit: { is_real_llm: boolean; model_name: string; provider_name: string }
+}
+
+export interface PlanRequest {
+  metric_key: string
+  draft: PlanDocument
+  plan_id?: string
+  mode: 'extract' | 'create' | 'revise' | 'feedback'
+  message: string
+  document: string
+  history: PlanTurn[]
+}
+
+export const plansPath = '/monitoring/plans'
+export const planPath = (id: string) => `${plansPath}/${encodeURIComponent(id)}`
+export const plansApi = {
+  catalog: () => get<PlanCatalog>(plansPath + '/catalog'),
+  list: () => get<{ plans: AttributionPlan[] }>(plansPath),
+  detail: (id: string) => get<AttributionPlan>(planPath(id)),
+  create: (metric_key: string, draft: PlanDocument) => post<AttributionPlan>(plansPath, { metric_key, draft }),
+  save: (id: string, expected_revision: number, draft: PlanDocument) =>
+    put<AttributionPlan>(planPath(id), { expected_revision, draft }),
+  assist: (request: PlanRequest) => post<PlanProposal>(plansPath + '/assist', request),
+  extract: (file: File) => {
+    const form = new FormData()
+    form.append('file', file)
+    return request<{ text: string }>(plansPath + '/document', { method: 'POST', body: form })
+  },
+}
