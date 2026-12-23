@@ -33,7 +33,8 @@ async function act(verb,end,action,allowFailure=false){
  const data=await res.json()
  console.log(res.request().method(),new URL(res.url()).pathname,res.status(),data.can_publish??'',data.open_question_count??'',data.snapshot_version??'')
  if(!res.ok()&&!allowFailure)throw Error(JSON.stringify(data).slice(0,250))
- await pause()
+ // Saving a scenario triggers a separate read. Its visible revision is checked by the caller.
+ if (!['/scenarios/control','/scenarios','/decisions'].includes(end)) await pause()
  return data
 }
 async function run(){
@@ -194,7 +195,13 @@ async function run(){
  const panel=tid('monitoring-scenarios')
  await panel.locator('summary').first().focus()
  await p.keyboard.press("Enter")
- const verifyText=async text=>assert((await panel.innerText()).includes(text), (await panel.innerText()).slice(0,500))
+ const verifyText=async (text,scope=panel)=>{
+   await scope.getByText(text).first().waitFor()
+   assert((await scope.innerText()).includes(text), '情景对比未显示「'+text+'」')
+ }
+ const waitForReceipt=(revision,state)=>panel.getByRole('heading',{
+   name:'决策凭证 · 修订 '+revision+' · '+state, exact:true,
+ }).waitFor()
  await verifyText(mfg?"62.22%":"80.00%")
  await panel.locator('input[name=maximum]').fill(mfg?'6':'16')
  await panel.locator('input[name=step]').fill("1")
@@ -213,6 +220,7 @@ async function run(){
  const rule=await act("POST","/scenarios/control",()=>btn("保存可控量").click())
  assert.equal(rule.maximum,mfg?6:16)
  assert.equal(rule.verified_actor,true)
+ await verifyText('合成主管')
  await p.reload()
  await panel.locator('summary').first().click()
  await verifyText('合成主管')
@@ -232,18 +240,35 @@ async function run(){
  assert.equal(sheet.result.goal.reachable,false)
  const output=panel.getByRole("region",{name:"条件试算结果"}).first()
  await output.waitFor()
- await verifyText("目标不可达")
- await verifyText("成本未知")
+ await verifyText("目标不可达",output)
+ await verifyText("成本未知",output)
  await output.scrollIntoViewIfNeeded()
  await shot("plans")
  writeFileSync(dir+"/sheet.json",JSON.stringify(sheet,null,2))
  await panel.locator("select[name=choice]").selectOption("high")
  await panel.locator("textarea[name=reason]").fill("在合成试验范围内验证上限，目标缺口单独保留")
- const receipt=await act("POST","/decisions",()=>btn("提交决定").click())
+ // Hold the read after a successful submission. The old form must not accept a second decision.
+ let release,receipt
+ const hold=new Promise(resolve=>{release=resolve})
+ await p.route(scenarioUrl,async route=>{await hold;await route.fallback()},{times:1})
+ try {
+   const submit=panel.getByRole('button',{name:'提交决定',exact:true})
+   const [decision]=await Promise.all([
+     act("POST","/decisions",()=>submit.click()),
+     p.waitForRequest(req=>req.url()===scenarioUrl&&req.method()==='GET'),
+   ])
+   receipt=decision
+   assert(await submit.isDisabled(),'已提交决定，刷新凭证期间仍可重复提交')
+   await panel.getByRole('status').filter({hasText:'正在更新情景对比…'}).waitFor()
+   assert.equal(await panel.getByRole('region',{name:'决策凭证'}).count(),0)
+ } finally {
+   release()
+ }
  assert.equal(receipt.state,"pending")
  assert.equal(receipt.actor,"firstadmin")
  assert.equal(receipt.can_review,false)
- await verifyText("等待独立审批")
+ await waitForReceipt(1,"等待独立审批")
+ assert.equal(await panel.getByRole("button",{name:"提交决定"}).count(),0)
  assert.equal(await panel.locator("textarea[name=note]").count(),0)
  await shot("pending")
  const other=await browser.newPage({viewport:{width:1500,height:1100}})
@@ -330,7 +355,7 @@ async function run(){
  const update=await act("POST","/scenarios",()=>btn("计算并保存方案修订").click())
  assert.equal(update.revision,2)
  assert.equal(update.result.options[2].feasible,false)
- await verifyText("不可行")
+ await verifyText("不可行",output)
  const declined=mfg?"baseline":"supplement"
  await panel.locator("select[name=choice]").selectOption(declined)
  await panel.locator("textarea[name=reason]").fill(mfg?"已超过上限，保留原状":"资源仍需补充核验，待新证据")
@@ -338,6 +363,7 @@ async function run(){
  assert.equal(final.choice,declined)
  assert.equal(final.state,"recorded")
  assert.equal(final.approval_task_id,null)
+ await waitForReceipt(2,"已记录")
  writeFileSync(dir+"/no-action.json",JSON.stringify(final,null,2))
  await btn("对照修订 1").click()
  await panel.getByText(/方案修订 1/).waitFor()
@@ -358,6 +384,7 @@ async function run(){
      await panel.locator("textarea[name=reason]").fill("按当前可回收数量重新申请，核对修订 "+revision)
      const requested=await act("POST","/decisions",()=>btn("提交决定").click())
      assert.equal(requested.state,"pending")
+     await waitForReceipt(revision,"等待独立审批")
      return requested
    }
    const first=await replace(3,"6","high")

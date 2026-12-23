@@ -100,9 +100,13 @@ export function MonitoringScenarioPanel({ runId, rechecking }: { runId: string; 
   const [data, setData] = useState<Workspace>()
   const [error, setError] = useState('')
   const [reload, setReload] = useState(0)
+  const [loaded, setLoaded] = useState(0)
   const [validating, setValidating] = useState(false)
   const [history, setHistory] = useState<ScenarioSheet>()
   const [saving, setSaving] = useState(false)
+  // POST 成功后仍是旧修订。等对应的刷新完成，才能再次提交决定或审批。
+  const refreshing = loaded !== reload
+  const busy = saving || refreshing
   const pending = useRef<{ key: string; body: string } | null>(null)
   const refresh = () => setReload(x => x + 1)
   const failed = (err: unknown) => {
@@ -130,7 +134,11 @@ export function MonitoringScenarioPanel({ runId, rechecking }: { runId: string; 
           failed(err)
         }
       })
-      .finally(() => { if (!controller.signal.aborted) setValidating(false) })
+      .finally(() => {
+        if (controller.signal.aborted) return
+        setLoaded(reload)
+        setValidating(false)
+      })
     return () => controller.abort()
   }, [url, reload, rechecking])
   useEffect(() => {
@@ -138,7 +146,7 @@ export function MonitoringScenarioPanel({ runId, rechecking }: { runId: string; 
   }, [taskId, data?.enabled])
 
   const save: Save = async (path, body) => {
-    if (saving) return
+    if (busy) return
     const serialized = JSON.stringify(body)
     const action = path + serialized
     if (pending.current?.body !== action) pending.current = { key: monitoringRequestKey(), body: action }
@@ -174,7 +182,8 @@ export function MonitoringScenarioPanel({ runId, rechecking }: { runId: string; 
     <details hidden={validating} ref={panel} open={fromInbox} className="rounded-xl border bg-panel p-4 text-sm" data-testid="monitoring-scenarios">
       <summary className="cursor-pointer font-semibold">情景对比</summary>
       {warning}
-      <fieldset className="mt-3 min-w-0 space-y-3" disabled={saving}>
+      {refreshing && <p role="status" className="mt-2 text-xs text-dim">正在更新情景对比…</p>}
+      <fieldset className="mt-3 min-w-0 space-y-3" disabled={busy} aria-busy={busy}>
         {!card ? <p className="text-dim">{data.gaps.join(' ')}</p> : (<>
           <p>{card.metric_key} v{card.metric_version} · 报告修订 {card.report_revision} · {card.target_period}</p>
           <p className="text-dim">{Object.entries(card.scope).map(([k,v]) => k + ' ' + String(v)).join(' · ') || '全部授权对象'}</p>
