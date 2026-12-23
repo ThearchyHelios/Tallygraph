@@ -1821,7 +1821,7 @@ async def _run_modeling_llm_assist(
     for d in spec_docs[:6]:
         excerpt = str(d.raw_text or "")[:2400]
         corpus_parts.append(excerpt)
-        doc_blocks.append(f"[文档标题: {d.title} | 版本: {d.version_label}]\n{excerpt}")
+        doc_blocks.append(f"【文档标题：{d.title}，版本：{d.version_label}】\n{excerpt}")
     full_corpus = "\n".join(corpus_parts)
     schema_brief = {str(t): list(cols)[:25] for t, cols in list(authorized_tables.items())[:15]}
 
@@ -2834,7 +2834,7 @@ async def run_workspace_analysis(
                 business_context="系统在事件表中发现多个候选分类字段，请确认哪一列代表事件类型。",
                 recommended_option=ev_opts[0]["key"],
                 options=ev_opts,
-                provenance=[{"doc_title": "事件表结构探查", "version_label": "schema", "location": ev_amb["table_name"], "excerpt": f"候选列: {[c['column'] for c in ev_amb['choices']]}"}],
+                provenance=[{"doc_title": "事件表结构探查", "version_label": "schema", "location": ev_amb["table_name"], "excerpt": "候选列：" + "、".join(c["column"] for c in ev_amb["choices"])}],
                 sample_comparison={"choices": ev_amb["choices"]},
                 impact_summary={"affected_candidates": [ev_amb["eb_key"]]},
                 blocks_candidate_keys=[ev_amb["eb_key"]],

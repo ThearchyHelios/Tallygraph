@@ -11,7 +11,7 @@ from app.modeling.compiler import apply_business_rules_to_candidate
 
 PRIMARY_SOURCE = "业务规范与数据结构联合起草"
 FACTOR_SOURCE = "数据结构因子自动发现"
-FACTOR_NAMES = ("计划/前端达成因子", "执行/后端效率因子")
+FACTOR_NAMES = ("计划达成因子", "执行效率因子")
 
 
 def _role(candidate: ModelingCandidate) -> str:
@@ -61,7 +61,7 @@ def ratio_explanation(blueprint: Mapping[str, Any], spec: Mapping[str, Any]) -> 
         notes.append(f"按{basis}归属扣减量，按 {scope} 汇总，每组扣减一次")
 
     if spec.get("denominator_dedup_column"):
-        denominator = f"Σ去重({spec['denominator_dedup_column']})"
+        denominator = f"Σ去重（{spec['denominator_dedup_column']}）"
         grain = " × ".join(spec["denominator_dedup_grain"])
         notes.append(f"分母按 {grain} 分组去重，每组取最大值后求和")
     else:

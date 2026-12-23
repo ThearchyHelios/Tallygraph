@@ -941,7 +941,7 @@ async def _run_preflight_checks(
             "label": "1. 数据库驱动检查",
             "status": "failed",
             "message": f"当前运行环境尚未安装 {drv_label} 驱动",
-            "fix_hint": "请安装后端数据库驱动扩展包（pip install 'agentlab-backend[db]'）并重启服务，或改用本地表格上传。",
+            "fix_hint": "请在服务端安装数据库驱动扩展包（pip install 'agentlab-backend[db]'）并重启服务，或改用本地表格上传。",
         })
         return _finish(
             ok=False,

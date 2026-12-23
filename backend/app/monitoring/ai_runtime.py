@@ -1403,7 +1403,7 @@ async def answer_diagnosis_followup(
         try:
             with metering(meter):
                 selected = await injected_model.ainvoke([
-                    SystemMessage(content='只选相关声明编号，返回 JSON 对象 {"selected_refs":["..."]}。'),
+                    SystemMessage(content='只从 choices 中选取相关声明编号，返回 JSON 对象 {"selected_refs":["<id>"]}。'),
                     HumanMessage(content=json.dumps({"question": q, "choices": list(choices)}, ensure_ascii=False)),
                 ])
             model_meta = {"provider_kind": "controlled_stub", "is_real_llm": False}

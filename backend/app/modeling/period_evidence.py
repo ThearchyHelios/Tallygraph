@@ -79,7 +79,7 @@ def period_question(
         if strategy not in strategies and not bound and strategy not in ("business_date", "calendar_lookup"):
             continue
         if specific and strategy == "business_date":
-            label = "确认来源日期按资料中的“" + "、".join(specific) + "”统计" if len(specific) == 1 else "沿用搭建者核定的来源日期"
+            label = f"确认来源日期按资料中的「{specific[0]}」统计" if len(specific) == 1 else "沿用搭建者核定的来源日期"
         options.append({"key": key, "label": label, "business_effect": effect if bound else effect + " 所需映射尚未完成，选择后会阻止发布。",
                         "rule_patch": {"cross_day_attribution": key}})
     if not interval and not has_cross_day:

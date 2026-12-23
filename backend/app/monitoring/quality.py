@@ -926,7 +926,7 @@ def inspect_sql_template_risks(
                 blocking=False,
                 issue_category="static_risk_hint",
                 message=(
-                    "检测到 SQL 模板在 SUM(...) 内部直接引用 {{period_days}}，"
+                    "检测到 SQL 模板在 SUM 函数中直接引用 {{period_days}}，"
                     "同一对象同一天存在多条记录时可能重复累加全天理论产能；建议先按唯一粒度预聚合。"
                 ),
             )
@@ -1022,7 +1022,7 @@ def inspect_sql_template_risks(
                 status="warn",
                 blocking=False,
                 issue_category="static_risk_hint",
-                message="百分比指标使用简单算术平均 AVG(...)，多班次或多对象汇总时可能偏离分子分母加权口径。",
+                message="百分比指标使用 AVG 函数计算算术平均值，多班次或多对象汇总时可能偏离分子分母加权口径。",
             )
         )
 

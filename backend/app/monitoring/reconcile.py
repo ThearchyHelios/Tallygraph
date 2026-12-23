@@ -1034,7 +1034,7 @@ async def reconcile_metric_periods(
                         issue_category="verified_calc_error",
                         period=calc.period,
                         message=(
-                            f"统计期 {calc.period} 实测同一对象存在多条明细行，且 SQL 模板在 SUM(...) 内直接乘以 "
+                            f"统计期 {calc.period} 实测同一对象存在多条明细行，且 SQL 模板在 SUM 函数中直接乘以 "
                             "{{period_days}}，已确认存在全天理论产能重复累加错误，硬阻断正式归因与自动告警。"
                         ),
                     )
@@ -1096,7 +1096,7 @@ async def reconcile_metric_periods(
                             issue_category="verified_calc_error",
                             period=calc.period,
                             message=(
-                                f"统计期 {calc.period} 双跑对账不一致：主指标「{metric.key}」={_round_dec(calc.value)}，"
+                                f"统计期 {calc.period} 对账不一致，主指标「{metric.key}」={_round_dec(calc.value)}，"
                                 f"对照指标「{reference_metric.key}」={_round_dec(ref_val)}，"
                                 f"差额 {_round_dec(diff_ref)} pp（容差 {tol} pp）。"
                             ),
@@ -1114,8 +1114,8 @@ async def reconcile_metric_periods(
                             issue_category="ok",
                             period=calc.period,
                             message=(
-                                f"统计期 {calc.period} 双跑一致（「{metric.key}」={_round_dec(calc.value)} "
-                                f"vs 「{reference_metric.key}」={_round_dec(ref_val)}）。"
+                                f"统计期 {calc.period} 对账一致，主指标「{metric.key}」={_round_dec(calc.value)}，"
+                                f"对照指标「{reference_metric.key}」={_round_dec(ref_val)}。"
                             ),
                         )
                     )
@@ -1211,7 +1211,7 @@ async def reconcile_metric_periods(
                 blocking=False,
                 issue_category="unverified_warning",
                 message=(
-                    "本次计算未提供独立分子分母复算、对照指标双跑或外部报表期望值；"
+                    "本次计算未提供独立分子分母复算、对照指标核验或外部报表期望值。"
                     "当前标记为「未独立复算（观测级）」，不可直接视为已验证可信口径用于自动告警。"
                 ),
             )
