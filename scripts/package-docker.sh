@@ -94,6 +94,7 @@ VERSION="${VERSION#[.-]}"
 VERSION="${VERSION:0:120}"
 [ -n "$VERSION" ] || { echo "版本号是空的，用 --version 指定"; exit 2; }
 
+python3 "$ROOT/scripts/check-engineering.py" --version-name "$VERSION"
 IMAGE="agentlab:$VERSION"
 NAME="agentlab-$VERSION-linux-$ARCH"
 

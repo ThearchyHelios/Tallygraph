@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 
@@ -70,6 +71,8 @@ def archive(bundle: Path, target: Path) -> str:
 def build(version: str, platform: str, out: Path):
     if not re.fullmatch("[A-Za-z0-9][A-Za-z0-9._-]{0,100}", version):
         raise ValueError("请使用全新 Docker 版本号。")
+    subprocess.run([sys.executable, str(ROOT / "scripts/check-engineering.py"),
+                    "--version-name", version], check=True)
     tag = "agentlab:" + version
     target = out / f"agentlab-{version}-{platform.replace('/', '-')}.tar"
     if out.exists() or out.is_symlink():
