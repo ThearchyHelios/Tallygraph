@@ -2,6 +2,9 @@
 
     python -m app.db copy-to-postgres <数据目录或 agentlab.db> [目标地址] [--checkpoint-url 地址] [--dry-run]
 
+正式切换可用 --strict --json。严格模式要求全新目标，核对所有字段和断点内容，遇到数据损失即中止。
+失败时保留原目录、弃用这次的临时目标库；两个库之间不做分布式事务。下述幂等补齐规则仅适用于默认模式。
+
 目标地址缺省取 AGENTLAB_DATABASE_URL；断点缺省进同一个库（AGENTLAB_CHECKPOINT_URL 或 --checkpoint-url 另给）。
 
 **先停服务。** 来源库旁边有 agentlab.db-wal（WAL 模式下还有连接开着，或者上次是强杀），或者目标库上有 application_name
@@ -40,7 +43,8 @@ import json
 import sqlite3
 import sys
 import tempfile
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager, closing, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -69,6 +73,7 @@ class TableResult:
     #: 目标整张表的行数（导入前、导入后）：比来源多出来的是目标上原有的
     target_before: int = 0
     target_after: int = 0
+    verified: int = 0
     refused: list[str] = field(default_factory=list)
 
     @property
@@ -88,18 +93,48 @@ class Report:
     #: 没导入的孤儿行，按表（见 settle_orphans）
     orphans: dict[str, int] = field(default_factory=dict)
     dry_run: bool = False
+    strict: bool = False
+    verified_checkpoints: int = 0
+
+    def summary(self) -> dict[str, Any]:
+        """Only counts and schema names. No connection strings, row values or exception details."""
+        return {
+            "ok": self.ok, "strict": self.strict, "dry_run": self.dry_run,
+            "tables": {t.name: {"source": t.source, "target": t.target_after, "verified": t.verified}
+                       for t in self.tables},
+            "rows": sum(t.source for t in self.tables),
+            "verified_rows": sum(t.verified for t in self.tables),
+            "checkpoints": self.checkpoints[0], "pending_writes": self.checkpoints[1],
+            "verified_checkpoints": self.verified_checkpoints,
+            "verified_pending_writes": self.checkpoints_target[1] if self.strict and self.ok else 0,
+            "orphans": sum(self.orphans.values()), "conversions": sum(self.fixed.values()),
+        }
 
     @property
     def ok(self) -> bool:
         if self.dry_run:
             return True
+        if self.strict:
+            from app.db.base import Base
+
+            if not self.tables or self.orphans or {t.name for t in self.tables} != set(Base.metadata.tables):
+                return False
+            tables_ok = all(
+                t.verified == t.source == t.target_after and not t.refused and not t.target_before for t in self.tables
+            )
+            return (tables_ok and self.checkpoints == self.checkpoints_target
+                    and self.verified_checkpoints == self.checkpoints[0])
         tables_ok = all(t.present_after == t.source and not t.refused for t in self.tables)
         return tables_ok and self.checkpoints_target[0] >= self.checkpoints[0] \
             and self.checkpoints_target[1] >= self.checkpoints[1]
 
 
 class CopyRefused(RuntimeError):
-    """导入前的检查没过（服务还开着、来源不对）：照实说明，什么都没写。"""
+    """导入前检查或导入中核对未通过。code 可安全放进 JSON 报告。"""
+
+    def __init__(self, message: str, *, code: str = "copy_refused") -> None:
+        super().__init__(message)
+        self.code = code
 
 
 # --------------------------------------------------------------------------
@@ -149,6 +184,59 @@ def snapshot(db: Path, into: Path) -> Path:
     return out
 
 
+def _require_source(db: Path, checkpoint: Path | None) -> None:
+    """Validate the original schema before create_all can turn an unrelated file into an empty app."""
+    from app.db import models  # noqa: F401
+    from app.db.base import Base
+
+    with closing(sqlite3.connect(db)) as src:
+        tables = {row[0] for row in src.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        if not {"workflows", "runs", "data_sources"} <= tables:
+            raise CopyRefused("来源不是完整的 AgentLab 应用库。", code="invalid_source")
+        if src.execute("PRAGMA quick_check").fetchone() != ("ok",):
+            raise CopyRefused("应用库完整性检查未通过。", code="invalid_source")
+        for name in tables:
+            if name.startswith("sqlite_"):
+                continue
+            table = Base.metadata.tables.get(name)
+            columns = {r[0] for r in src.execute("SELECT name FROM pragma_table_info(?)", (name,))}
+            if table is None or columns - set(table.columns.keys()):
+                raise CopyRefused("来源有当前版本不认识的表或列，请核对源版本。", code="unknown_schema")
+        # RunManager.resume uses the run id, including for old rows where thread_id is NULL.
+        waiting = {row[0] for row in src.execute("SELECT id FROM runs WHERE status='interrupted'")}
+
+    threads: set[str] = set()
+    if checkpoint:
+        with closing(sqlite3.connect(checkpoint)) as src:
+            if src.execute("PRAGMA quick_check").fetchone() != ("ok",):
+                raise CopyRefused("断点库完整性检查未通过。", code="invalid_checkpoints")
+            tables = {r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'")
+                      if not r[0].startswith("sqlite_")}
+            if tables and tables != {"checkpoints", "writes"}:
+                raise CopyRefused("断点库表结构不完整或无法识别。", code="invalid_checkpoints")
+            if tables:
+                threads = {r[0] for r in src.execute(
+                    "SELECT DISTINCT thread_id FROM checkpoints WHERE checkpoint_ns = ''")}
+    if waiting - threads:
+        raise CopyRefused("存在缺失断点的待恢复运行，请核对 checkpoints.db。", code="missing_checkpoint")
+
+
+async def _require_empty(target: Any, conninfo: str, target_url: str) -> None:
+    """Check both destinations before creating any tables, including when the source has no checkpoints."""
+    import psycopg
+
+    query = ("SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n "
+             "ON c.relnamespace = n.oid WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema' "
+             "AND c.relkind IN ('r','p','v','f','m','S'))")
+    async with target.connect() as conn:
+        if (await conn.execute(text(query))).scalar_one():
+            raise CopyRefused("严格迁移需要全新目标库，目标已有表、序列或视图。", code="target_not_empty")
+    if conninfo != libpq_conninfo(target_url):
+        async with await psycopg.AsyncConnection.connect(conninfo, application_name=COPY_APPLICATION_NAME) as conn:
+            if (await (await conn.execute(query)).fetchone())[0]:
+                raise CopyRefused("严格迁移需要全新断点库，目标已有表、序列或视图。", code="target_not_empty")
+
+
 def settle_orphans(path: Path, *, fixed: dict[str, int]) -> dict[str, int]:
     """快照上按模型的外键找孤儿行：外键列有值、指向的行却不在（SQLite 当时没强制外键：老版本、或者那时外键还没加上）。
     PostgreSQL 一律拒收，重跑也补不上，所以导入前在快照上（来源不动）先处理：
@@ -192,7 +280,7 @@ def settle_orphans(path: Path, *, fixed: dict[str, int]) -> dict[str, int]:
         engine.dispose()
 
 
-def upgrade_snapshot(path: Path) -> None:
+def upgrade_snapshot(path: Path, *, strict: bool = False) -> None:
     """在快照上跑一遍启动时的建表补列：老版本的库按当前的表结构读。"""
     from app.db import models  # noqa: F401
     from app.db.base import Base, _migrate
@@ -201,7 +289,13 @@ def upgrade_snapshot(path: Path) -> None:
     try:
         with engine.begin() as conn:
             Base.metadata.create_all(conn)
+            # A legacy index upgrade can deduplicate rows. A zero-loss cutover
+            # must refuse that snapshot, even if the post-upgrade counts agree.
+            if strict:
+                counts = {t: conn.scalar(select(func.count()).select_from(t)) for t in Base.metadata.tables.values()}
             _migrate(conn)
+            if strict and any(conn.scalar(select(func.count()).select_from(t)) < n for t, n in counts.items()):
+                raise CopyRefused("升级旧库会删减记录，严格迁移已停止。", code="row_loss")
     finally:
         engine.dispose()
 
@@ -218,8 +312,9 @@ def _is_json(column: Any) -> bool:
 class _Fixer:
     """SQLite 里存得进、PostgreSQL 不收的值，换掉并计数。"""
 
-    def __init__(self, fixed: dict[str, int]) -> None:
+    def __init__(self, fixed: dict[str, int], *, strict: bool = False) -> None:
         self.fixed = fixed
+        self.strict = strict
 
     def _count(self, what: str) -> None:
         self.fixed[what] = self.fixed.get(what, 0) + 1
@@ -231,6 +326,8 @@ class _Fixer:
             return self.json(value)
         kind = column.type
         if isinstance(kind, Boolean):
+            if self.strict and value not in (0, 1):
+                raise CopyRefused("布尔列存在无法无损转换的值。", code="lossy_conversion")
             return bool(value)
         if isinstance(kind, Integer):
             if isinstance(value, bool) or isinstance(value, int):
@@ -250,6 +347,8 @@ class _Fixer:
             self._count("文本列里的非文本值")
             value = str(value)
         if isinstance(value, str) and "\x00" in value:
+            if self.strict:
+                raise CopyRefused("来源文本含有 PostgreSQL 不支持的 NUL 字符。", code="lossy_conversion")
             self._count("文本里的 NUL 字符")
             value = value.replace("\x00", "")
         return value
@@ -273,7 +372,12 @@ class _Fixer:
 
         textual = raw if isinstance(raw, str) else json.dumps(raw)
         if "NaN" in textual or "Infinity" in textual or "\\u0000" in textual:
-            redone = pg_json_dumps(json.loads(textual))
+            original = json.loads(textual)
+            redone = pg_json_dumps(original)
+            if self.strict:
+                if json.loads(redone) != original:
+                    raise CopyRefused("来源 JSON 含有 NaN、Infinity 或 NUL。", code="lossy_conversion")
+                return textual
             if redone != textual:
                 self._count("JSON 里的 NaN / Infinity / NUL")
             return redone
@@ -321,24 +425,39 @@ async def _write_batch(target: Any, statement: Any, rows: list[dict[str, Any]], 
             refused.append(f"{ident}：{first_line(e)}")
 
 
-def _present(table: Any, keys: list[tuple[Any, ...]]) -> Any:
-    """目标上这些主键有几行。"""
+def _matching_keys(table: Any, keys: list[tuple[Any, ...]]) -> Any:
     from sqlalchemy import tuple_
 
     pk = _pk(table)
-    where = pk[0].in_([k[0] for k in keys]) if len(pk) == 1 else tuple_(*pk).in_(keys)
-    return select(func.count()).select_from(table).where(where)
+    return pk[0].in_([k[0] for k in keys]) if len(pk) == 1 else tuple_(*pk).in_(keys)
+
+
+def _present(table: Any, keys: list[tuple[Any, ...]]) -> Any:
+    return select(func.count()).select_from(table).where(_matching_keys(table, keys))
+
+
+async def _verify_rows(conn: Any, table: Any, payload: list[dict[str, Any]]) -> None:
+    """Compare by primary key. CAST preserves SQL NULL vs JSON null and original JSON field order."""
+    pk = _pk(table)
+    expected = {tuple(row[c.name] for c in pk): row for row in payload}
+    columns = [cast(c, Text()).label(c.name) if _is_json(c) else c for c in table.columns]
+    rows = await conn.execute(select(*columns).where(_matching_keys(table, list(expected))))
+    for row in rows.mappings():
+        if expected.pop(tuple(row[c.name] for c in pk), None) != dict(row):
+            raise CopyRefused(f"{table.name} 字段内容核对失败。", code="row_mismatch")
+    if expected:
+        raise CopyRefused(f"{table.name} 有记录未写入。", code="row_mismatch")
 
 
 async def copy_tables(snapshot_db: Path, target: Any, *, batch: int, dry_run: bool, report: Report,
-                      progress: Callable[[str], None]) -> None:
+                      progress: Callable[[str], None], transaction: Any = None) -> None:
     """按外键先后逐表、按主键分批：插入（目标上已有的不动），每批插完按主键数一遍目标上有了几行。"""
     from sqlalchemy import type_coerce
 
     from app.db import models  # noqa: F401
     from app.db.base import Base
 
-    fixer = _Fixer(report.fixed)
+    fixer = _Fixer(report.fixed, strict=report.strict)
     source = create_sync_engine(f"sqlite:///{snapshot_db}")
     try:
         with source.connect() as src:
@@ -350,34 +469,45 @@ async def copy_tables(snapshot_db: Path, target: Any, *, batch: int, dry_run: bo
                 result = TableResult(table.name, orphans=report.orphans.get(table.name, 0))
                 report.tables.append(result)
                 result.source = int(src.execute(select(func.count()).select_from(table)).scalar() or 0)
-                async with target.connect() as conn:
+                read = nullcontext(transaction) if transaction is not None else target.connect()
+                async with read as conn:
                     exists = await conn.run_sync(lambda sync, name=table.name: _has_table(sync, name))
                     result.target_before = await _count(conn, table) if exists else 0
                 columns = list(table.columns)
                 pk_at = [columns.index(c) for c in _pk(table)]
                 # JSON 列按原文取（type_coerce 成 Text：SQL 的 NULL 是 None，JSON 的 null 是 'null'），别的按列类型取
-                reads = [type_coerce(c, Text()).label(c.name) if _is_json(c) else c for c in columns]
+                # In strict mode bypass SQLite's int-to-bool conversion too, so invalid values cannot pass as true.
+                reads = [type_coerce(c, Text()).label(c.name)
+                         if _is_json(c) or (report.strict and isinstance(c.type, Boolean)) else c for c in columns]
                 statement = _insert(table, columns)
                 rows = src.execution_options(yield_per=batch).execute(select(*reads).order_by(*_pk(table)))
                 done = 0
                 for n, part in enumerate(rows.partitions(batch), 1):
                     keys = [tuple(row[i] for i in pk_at) for row in part]
-                    if exists:
+                    if exists and result.target_before:
                         async with target.connect() as conn:
                             result.present_before += int((await conn.execute(_present(table, keys))).scalar() or 0)
-                    if not dry_run:
+                    if not dry_run or report.strict:
                         payload = [{c.name: fixer.value(c, row[i]) for i, c in enumerate(columns)} for row in part]
-                        await _write_batch(target, statement, payload, table, result.refused)
-                        async with target.connect() as conn:
-                            result.present_after += int((await conn.execute(_present(table, keys))).scalar() or 0)
+                    if not dry_run:
+                        if transaction is not None:
+                            await transaction.execute(statement, payload)
+                            await _verify_rows(transaction, table, payload)
+                            result.verified += len(payload)
+                            result.present_after += len(payload)
+                        else:
+                            await _write_batch(target, statement, payload, table, result.refused)
+                            async with target.connect() as conn:
+                                result.present_after += int((await conn.execute(_present(table, keys))).scalar() or 0)
                     done += len(part)
                     if n % 20 == 0:
                         progress(f"  {table.name}：{done}/{result.source}")
                 if dry_run:
                     result.present_after, result.target_after = result.present_before, result.target_before
                     continue
-                await _reset_sequences(target, table, int(counters.get(table.name) or 0))
-                async with target.connect() as conn:
+                write = nullcontext(transaction) if transaction is not None else target.begin()
+                async with write as conn:
+                    await _reset_sequences(conn, table, int(counters.get(table.name) or 0))
                     result.target_after = await _count(conn, table)
     finally:
         source.dispose()
@@ -389,22 +519,21 @@ def _has_table(sync: Any, name: str) -> bool:
     return inspect(sync).has_table(name)
 
 
-async def _reset_sequences(target: Any, table: Any, floor: int = 0) -> None:
+async def _reset_sequences(conn: Any, table: Any, floor: int = 0) -> None:
     """自增主键的序列接到已用过的最大号后面：导入时写的是来源的主键值，序列自己没动过，不改的话下一条撞主键。
     已用过的取三者最大：目标表里的 MAX、SQLite 的 AUTOINCREMENT 计数器（floor）、序列现在的值（重跑时不往回拨）。"""
     for column in table.primary_key.columns:
         if column is not table.autoincrement_column:
             continue
-        async with target.begin() as conn:
-            name = (await conn.execute(text("SELECT pg_get_serial_sequence(:t, :c)"),
-                                       {"t": table.name, "c": column.name})).scalar()
-            if not name:
-                continue
-            top = int((await conn.execute(select(func.max(column)))).scalar() or 0)
-            last, called = (await conn.execute(text(f"SELECT last_value, is_called FROM {name}"))).one()
-            used = max(top, floor, int(last) if called else int(last) - 1)
-            await conn.execute(text("SELECT setval(:n, :v, :called)"),
-                               {"n": name, "v": max(used, 1), "called": used >= 1})
+        name = (await conn.execute(text("SELECT pg_get_serial_sequence(:t, :c)"),
+                                   {"t": table.name, "c": column.name})).scalar()
+        if not name:
+            continue
+        top = int((await conn.execute(select(func.max(column)))).scalar() or 0)
+        last, called = (await conn.execute(text(f"SELECT last_value, is_called FROM {name}"))).one()
+        used = max(top, floor, int(last) if called else int(last) - 1)
+        await conn.execute(text("SELECT setval(:n, :v, :called)"),
+                           {"n": name, "v": max(used, 1), "called": used >= 1})
 
 
 async def services_on(target: Any) -> int:
@@ -434,10 +563,19 @@ def _split_writes(writes: list[tuple[str, str, Any]]) -> dict[str, tuple[list[tu
     return out
 
 
-async def copy_checkpoints(snapshot_ckpt: Path, conninfo: str, *, dry_run: bool, report: Report,
+@asynccontextmanager
+async def _checkpoint_transaction(saver: Any) -> AsyncIterator[Any]:
+    """Put and verify checkpoint data on one connection so a failed verification rolls it back."""
+    from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+
+    async with saver.conn.connection() as conn, conn.transaction():
+        yield AsyncPostgresSaver(conn)
+
+
+async def copy_checkpoints(snapshot_ckpt: Path, saver: Any, *, dry_run: bool, report: Report,
                            progress: Callable[[str], None]) -> None:
     """逐条读出来源的断点（saver 的公开接口，含 pending writes），写进 PostgreSQL 的断点库，再按线程核对条数。"""
-    from app.engine.checkpoints import count, open_postgres_saver, open_sqlite_saver
+    from app.engine.checkpoints import count, open_sqlite_saver
 
     threads: set[str] = set()
     async with open_sqlite_saver(snapshot_ckpt) as src:
@@ -447,9 +585,16 @@ async def copy_checkpoints(snapshot_ckpt: Path, conninfo: str, *, dry_run: bool,
             writes += len(tup.pending_writes or ())
             threads.add(str(tup.config["configurable"]["thread_id"]))
         report.checkpoints, report.threads = (checkpoints, writes), len(threads)
+        if report.strict:
+            # Saver APIs only expose writes attached to a known checkpoint.
+            with closing(sqlite3.connect(snapshot_ckpt)) as db:
+                raw = db.execute("SELECT (SELECT count(*) FROM checkpoints), (SELECT count(*) FROM writes)").fetchone()
+            if raw != report.checkpoints:
+                raise CopyRefused("断点库含有未能读取的记录。", code="invalid_checkpoints")
         if dry_run:
             return
-        async with open_postgres_saver(conninfo, max_size=4, application_name=COPY_APPLICATION_NAME) as dst:
+        scope = _checkpoint_transaction(saver) if report.strict else nullcontext(saver)
+        async with scope as dst:
             done = 0
             async for tup in src.alist(None):
                 conf = tup.config["configurable"]
@@ -468,6 +613,16 @@ async def copy_checkpoints(snapshot_ckpt: Path, conninfo: str, *, dry_run: bool,
                 done += 1
                 if done % 500 == 0:
                     progress(f"  断点：{done}/{checkpoints}")
+            if report.strict:
+                # Read back after all inserts so shared versions and late writes are covered.
+                async for tup in src.alist(None):
+                    if await dst.aget_tuple(tup.config) != tup:
+                        raise CopyRefused("断点、父断点、元数据或待写内容核对失败。", code="checkpoint_mismatch")
+                    report.verified_checkpoints += 1
+                report.checkpoints_target = await count(dst)
+                if not report.ok:
+                    raise CopyRefused("应用库或断点库全量核对失败。", code="count_mismatch")
+                return
             target = [0, 0]
             for thread in sorted(threads):
                 c, w = await count(dst, thread)
@@ -491,10 +646,11 @@ def checkpoint_conninfo(target_url: str, *, checkpoint_url: str | None = None, d
 
 async def copy_to_postgres(source: str | Path, target_url: str, *, checkpoint_url: str | None = None,
                            direct_url: str | None = None, dry_run: bool = False, assume_stopped: bool = False,
-                           batch: int = DEFAULT_BATCH, work_dir: str | Path | None = None,
+                           strict: bool = False, batch: int = DEFAULT_BATCH, work_dir: str | Path | None = None,
                            progress: Callable[[str], None] = print) -> Report:
     """direct_url：目标库的直连地址（目标地址是 PgBouncer 时给；断点走它）。"""
     from app.db.base import create_schema, make_engine
+    from app.engine.checkpoints import open_postgres_saver
 
     target_url = normalize_database_url(target_url)
     conninfo = checkpoint_conninfo(target_url, checkpoint_url=checkpoint_url, direct_url=direct_url)
@@ -502,23 +658,37 @@ async def copy_to_postgres(source: str | Path, target_url: str, *, checkpoint_ur
     if (wal := source_in_use(db, ckpt)) and not assume_stopped:
         raise CopyRefused(f"{wal} 还在：服务看起来还开着这个库。先停服务再导入；确认服务已停（上次是强杀，留下了 "
                           "-wal）就加 --assume-stopped")
-    report = Report(dry_run=dry_run)
+    report = Report(dry_run=dry_run, strict=strict)
     target = make_engine(target_url, application_name=COPY_APPLICATION_NAME)
     try:
-        if not assume_stopped and (on := await services_on(target)):
+        if (strict or not assume_stopped) and (on := await services_on(target)):
             raise CopyRefused(f"目标库上已经有 {on} 条服务的连接（application_name=agentlab）：先停掉连着它的服务再导入")
         progress(f"来源：{db}{f'，断点 {ckpt}' if ckpt else '（没有断点库）'}")
         progress(f"目标：PostgreSQL {describe(target_url)}{'（只核对，不写）' if dry_run else ''}")
         with tempfile.TemporaryDirectory(prefix="agentlab-copy-", dir=work_dir) as tmp:
             snap = snapshot(db, Path(tmp))
-            upgrade_snapshot(snap)
+            ckpt_snap = snapshot(ckpt, Path(tmp)) if ckpt is not None else None
+            if strict:
+                _require_source(snap, ckpt_snap)
+                await _require_empty(target, conninfo, target_url)
+            upgrade_snapshot(snap, strict=strict)
             report.orphans = settle_orphans(snap, fixed=report.fixed)
+            if strict and (report.orphans or report.fixed):
+                raise CopyRefused("来源存在失去关联的记录，严格迁移已停止。", code="orphan_rows")
             if not dry_run:
                 await create_schema(target)
-            await copy_tables(snap, target, batch=batch, dry_run=dry_run, report=report, progress=progress)
-            if ckpt is not None:
-                ckpt_snap = snapshot(ckpt, Path(tmp))
-                await copy_checkpoints(ckpt_snap, conninfo, dry_run=dry_run, report=report, progress=progress)
+            # LangGraph setup() creates indexes CONCURRENTLY, which would wait for the
+            # application import transaction if opened after it on the same database.
+            destination = (open_postgres_saver(conninfo, max_size=4, application_name=COPY_APPLICATION_NAME)
+                           if ckpt_snap and not dry_run else nullcontext())
+            scope = target.begin() if strict and not dry_run else nullcontext()
+            async with destination as saver, scope as transaction:
+                await copy_tables(snap, target, batch=batch, dry_run=dry_run, report=report, progress=progress,
+                                  transaction=transaction)
+                if ckpt_snap:
+                    await copy_checkpoints(ckpt_snap, saver, dry_run=dry_run, report=report, progress=progress)
+                if strict and not report.ok:
+                    raise CopyRefused("应用库或断点库全量核对失败。", code="count_mismatch")
     finally:
         await target.dispose()
     return report
@@ -570,8 +740,6 @@ def render(report: Report) -> list[str]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    from app.core.config import settings
-
     parser = argparse.ArgumentParser(prog="python -m app.db copy-to-postgres",
                                      description="把 SQLite 数据目录里的应用库和断点导入 PostgreSQL（先停服务）。")
     parser.add_argument("source", help="数据目录，或者 agentlab.db 的路径（断点库 checkpoints.db 在同一个目录里找）")
@@ -581,12 +749,27 @@ def main(argv: list[str] | None = None) -> int:
                                              "AGENTLAB_DATABASE_URL 时用 AGENTLAB_DATABASE_DIRECT_URL")
     parser.add_argument("--dry-run", action="store_true", help="只核对：数来源和目标各有多少行，不建表、不写")
     parser.add_argument("--assume-stopped", action="store_true",
-                        help="不查服务停没停（来源旁边留着强杀后的 -wal 时用）")
+                        help="来源已停机、旁边留有 -wal 时用。严格模式仍检查目标服务连接")
     parser.add_argument("--batch", type=int, default=DEFAULT_BATCH, help=f"每批插入的行数，缺省 {DEFAULT_BATCH}")
     parser.add_argument("--work-dir", help="放快照的目录（要留出和两个库一样大的空间），缺省系统临时目录")
+    parser.add_argument("--strict", action="store_true", help="仅导入全新目标，逐行核对应用字段和断点内容")
+    parser.add_argument("--json", action="store_true", help="标准输出只给 JSON 摘要，省略地址、行值和异常详情")
     args = parser.parse_args(argv)
+
+    def failed(code: str) -> int:
+        print(json.dumps({"ok": False, "strict": args.strict, "dry_run": args.dry_run, "error": code}))
+        return 1 if code == "copy_failed" else 2
+
+    try:
+        from app.core.config import settings
+    except (ValueError, OSError):
+        if args.json:
+            return failed("invalid_config")
+        raise
     target = args.target or settings.database_url
     if not target:
+        if args.json:
+            return failed("missing_target")
         parser.error("没有目标地址：给第二个参数，或者设 AGENTLAB_DATABASE_URL")
     direct = args.direct_url or None
     if direct is None and settings.database_direct_url:
@@ -599,18 +782,27 @@ def main(argv: list[str] | None = None) -> int:
         report = asyncio.run(copy_to_postgres(
             args.source, target, checkpoint_url=args.checkpoint_url or settings.checkpoint_url or None, direct_url=direct,
             dry_run=args.dry_run, assume_stopped=args.assume_stopped, batch=max(args.batch, 1),
-            work_dir=args.work_dir))
+            work_dir=args.work_dir, strict=args.strict, progress=(lambda _: None) if args.json else print))
     except (CopyRefused, ValueError) as e:
+        if args.json:
+            return failed(e.code if isinstance(e, CopyRefused) else "copy_refused")
         print(f"没有导入：{e}", file=sys.stderr)
         return 2
     except Exception as e:  # noqa: BLE001 - 连不上、库报错：照实说一句，不甩一屏调用栈
+        if args.json:
+            return failed("copy_failed")
         from app.core.errors import first_line
 
         what = "核对" if args.dry_run else "导入"
         tail = "什么都没写" if args.dry_run else "已经写进目标库的行留着，处理好之后重新运行只补缺的"
+        if args.strict and not args.dry_run:
+            tail = "保留原目录，排查后换全新目标库重试"
         print(f"没有{what}完：{type(e).__name__}：{first_line(e) or '（没有说明）'}。{tail}", file=sys.stderr)
         return 1
-    for line in render(report):
-        print(line)
+    if args.json:
+        print(json.dumps(report.summary(), ensure_ascii=False))
+    else:
+        for line in render(report):
+            print(line)
     return 0 if report.ok else 1
 

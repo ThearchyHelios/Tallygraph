@@ -164,6 +164,21 @@ def test_the_source_must_be_an_sqlite_app_database(tmp_path):
         to_postgres.resolve_source(tmp_path)
 
 
+def test_strict_checks_source_schema_before_applying_upgrades(tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    path = tmp_path / "agentlab.db"
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("CREATE TABLE data_sources (id TEXT)")
+        with pytest.raises(CopyRefused, match="完整的 AgentLab"):
+            to_postgres._require_source(path, None)
+        conn.execute("CREATE TABLE workflows (id TEXT)")
+        conn.execute("CREATE TABLE runs (id TEXT, status TEXT, future_field TEXT)")
+        with pytest.raises(CopyRefused, match="不认识的表或列"):
+            to_postgres._require_source(path, None)
+
+
 async def test_a_source_still_open_is_refused_before_anything_is_written(tmp_path):
     import sqlite3
 
@@ -223,6 +238,12 @@ def test_values_sqlite_kept_but_postgresql_refuses_are_fixed_and_counted():
     assert fix.value(table.c.j, None) is None
     assert set(fixed) == {"整数列里的浮点写法", "整数列里的数字字符串", "文本列里的非文本值", "文本里的 NUL 字符",
                           "JSON 里的 NaN / Infinity / NUL"}
+    strict = to_postgres._Fixer({}, strict=True)
+    for column, value in ((table.c.s, "a\x00b"), (table.c.j, '{"lost": NaN}'), (table.c.j, '"a\\u0000b"')):
+        with pytest.raises(CopyRefused) as ex:
+            strict.value(column, value)
+        assert ex.value.code == "lossy_conversion"
+    assert strict.value(table.c.j, '{"note":"NaN"}') == '{"note":"NaN"}'
 
 
 # --------------------------------------------------------------------------
@@ -281,6 +302,158 @@ async def test_a_waiting_run_is_imported_and_finishes_on_postgresql(source_dir):
         assert seqs == sorted(set(seqs)) and seqs[-1] > made["last_seq"], "接着导入前的序号往下编"
         assert done["artifact"] == {"区域": "虚构", "数": 1}
         assert done["new_change_seq"] == 3, "序列接在 SQLite 的 AUTOINCREMENT 计数器后面，删过的号不复用（召回按它当游标）"
+
+
+def _modeling_and_monitoring(data: Path, run_id: str) -> None:
+    """Synthetic application records. No Oracle connection or operational credentials involved."""
+    from sqlalchemy import create_engine
+
+    from app.db import models  # noqa: F401
+    from app.db.base import Base, utcnow
+
+    encrypted = _run("from app.core.crypto import encrypt; import json; print(json.dumps("
+                     "{'value': encrypt('synthetic-only')}))", data_dir=data)["value"]
+    engine = create_engine(f"sqlite:///{data / 'agentlab.db'}")
+    t = Base.metadata.tables
+    try:
+        with engine.begin() as conn:
+            conn.execute(t["data_sources"].insert().values(
+                id="yf-source", name="yf", kind="oracle", host="yf.example.invalid", port=1521,
+                username="synthetic-reader", password=encrypted, database=None,
+                options={"service_name": "TEST", "schema": "YF"}, schema_cache={"订单": ["金额"]}))
+            conn.execute(t["modeling_workspaces"].insert().values(
+                id="ws", name="销售", status="published", source_ids=["yf-source"], active_snapshot_version=1))
+            conn.execute(t["modeling_publish_snapshots"].insert().values(
+                workspace_id="ws", snapshot_version=1, request_id="publish", status="committed",
+                applied_summary={"metrics": ["sales"]}))
+            conn.execute(t["metric_watches"].insert().values(id="watch", name="销售额", metric_key="sales"))
+            conn.execute(t["metric_schedule_periods"].insert().values(
+                watch_id="watch", version=1, period_end="2026-12-21", scope_hash="all", due_at=utcnow(),
+                kind="scheduled"))
+            conn.execute(t["monitoring_investigations"].insert().values(
+                run_id=run_id, actor_ref="actor", context={"watch": "watch"}, request_key="investigate",
+                digest="context", deadline=utcnow(), limits={"queries": 5}))
+            conn.execute(t["monitoring_case_revisions"].insert().values(
+                case_id="case", revision=1, state="approved", incident_id="incident", review_ref="review",
+                boundary="department", compatibility="compatible", source={}, content={"标题": "复核"},
+                actor="owner", actor_ref="actor", action="approve", valid_until=utcnow(), request_key="case",
+                request_digest="case-digest"))
+            conn.execute(t["monitoring_scenario_decisions"].insert().values(
+                scenario_id="scenario", run_id=run_id, revision=1, state="approved", choice="high", reason="审阅",
+                actor="owner", actor_ref="actor", seal="sealed", request_key="plan", request_digest="plan-digest"))
+    finally:
+        engine.dispose()
+
+
+@needs_pg
+def test_strict_cli_verifies_and_resumes_an_oracle_workspace(source_dir):
+    from tests.appdb import fresh_postgres_database
+
+    data, made = source_dir
+    _modeling_and_monitoring(data, made["run"])
+    (data / "agentlab.db-wal").touch()
+    with fresh_postgres_database("strict") as target:
+        env = {**os.environ, "AGENTLAB_DATA_DIR": str(data), "AGENTLAB_DATABASE_URL": target,
+               "AGENTLAB_DATABASE_DIRECT_URL": "", "AGENTLAB_CHECKPOINT_URL": "", "AGENTLAB_DISABLE_DOTENV": "1",
+               "PYTHONPATH": str(BACKEND)}
+        cmd = [sys.executable, "-m", "app.db", "copy-to-postgres", str(data),
+               "--strict", "--json", "--assume-stopped", "--batch", "2"]
+        result = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=90, cwd=data)
+        assert result.returncode == 0, (result.stdout, result.stderr[-500:])
+        summary = json.loads(result.stdout)
+        assert summary["ok"] and summary["strict"] and not summary["dry_run"]
+        assert summary["rows"] == summary["verified_rows"] > 0
+        assert summary["checkpoints"] == summary["verified_checkpoints"] > 0
+        assert summary["pending_writes"] == summary["verified_pending_writes"] > 0
+        assert summary["orphans"] == 0
+        for key in ("modeling_workspaces", "modeling_publish_snapshots", "metric_schedule_periods",
+                    "monitoring_investigations", "monitoring_case_revisions", "monitoring_scenario_decisions"):
+            assert summary["tables"][key] == {"source": 1, "target": 1, "verified": 1}
+        assert all(value not in result.stdout for value in ("yf.example.invalid", "enc::", "synthetic", target))
+        [(kind, db, password, options, cache, ids)] = _sql(target, """
+            SELECT d.kind, d.database, d.password, d.options, d.schema_cache, w.source_ids
+            FROM data_sources d JOIN modeling_workspaces w ON d.id = w.source_ids->>0 WHERE w.id='ws'""")
+        assert (kind, db, options, cache, ids) == (
+            "oracle", None, {"service_name": "TEST", "schema": "YF"}, {"订单": ["金额"]}, ["yf-source"])
+        assert password.startswith("enc::")
+        check = _run("import json, sys; from app.core.crypto import decrypt; "
+                     "print(json.dumps({'ok': decrypt(sys.argv[1]) == 'synthetic-only'}))",
+                     password, data_dir=data, database_url=target)
+        assert check["ok"]
+        assert _sql(target, "SELECT reason, seal FROM monitoring_scenario_decisions") == [("审阅", "sealed")]
+
+        # Strict mode must refuse a reused target, even when the keys and counts still agree.
+        _sql(target, "UPDATE modeling_workspaces SET name='被修改' RETURNING id")
+        retry = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=90, cwd=data)
+        assert retry.returncode != 0 and json.loads(retry.stdout)["error"] == "target_not_empty"
+        assert _sql(target, "SELECT name FROM modeling_workspaces") == [("被修改",)]
+
+        done = _run(RESUME, made["run"], made["source"], made["artifact"], data_dir=data, database_url=target)
+        assert done["status"] == "succeeded" and done["approvals"] == ["resolved"]
+        assert done["output"]["结果"] == "第二段" and done["artifact"] == {"区域": "虚构", "数": 1}
+        assert done["new_change_seq"] == 3
+
+
+@needs_pg
+async def test_strict_refuses_missing_checkpoint_before_creating_target(source_dir):
+    from tests.appdb import fresh_postgres_database
+
+    data, _ = source_dir
+    (data / "checkpoints.db").rename(data / "missing.db")
+    with fresh_postgres_database("missing") as target:
+        with pytest.raises(CopyRefused, match="缺失断点"):
+            await copy_to_postgres(data, target, strict=True)
+        assert _sql(target, "SELECT to_regclass('runs')") == [(None,)]
+
+
+@needs_pg
+async def test_strict_requires_an_empty_separate_checkpoint_store(source_dir):
+    import psycopg
+
+    from app.db.urls import libpq_conninfo
+    from tests.appdb import fresh_postgres_database
+
+    data, _ = source_dir
+    with fresh_postgres_database("app") as target, fresh_postgres_database("ck") as ckpt:
+        with psycopg.connect(libpq_conninfo(ckpt)) as conn:
+            conn.execute("CREATE TABLE existing AS SELECT 1 AS v")
+        with pytest.raises(CopyRefused, match="全新断点库"):
+            await copy_to_postgres(data, target, checkpoint_url=ckpt, strict=True)
+        assert _sql(target, "SELECT to_regclass('runs')") == [(None,)]
+        assert _sql(ckpt, "SELECT v FROM existing") == [(1,)]
+
+
+@needs_pg
+@pytest.mark.parametrize("corrupt", ["row", "checkpoint"])
+async def test_strict_rollback_when_keys_and_counts_match_but_content_differs(source_dir, monkeypatch, corrupt):
+    from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+
+    from tests.appdb import fresh_postgres_database
+
+    if corrupt == "row":
+        verify = to_postgres._verify_rows
+
+        async def changed(conn, table, payload):
+            if table.name == "runs":
+                await conn.execute(text("UPDATE runs SET workflow_name='损坏'"))
+            await verify(conn, table, payload)
+
+        monkeypatch.setattr(to_postgres, "_verify_rows", changed)
+    else:
+        read = AsyncPostgresSaver.aget_tuple
+
+        async def changed(self, config):
+            original = await read(self, config)
+            return original._replace(metadata={"changed": True}) if original is not None else None
+
+        monkeypatch.setattr(AsyncPostgresSaver, "aget_tuple", changed)
+
+    data, _ = source_dir
+    with fresh_postgres_database("tamper") as target:
+        with pytest.raises(CopyRefused, match="核对失败"):
+            await copy_to_postgres(data, target, strict=True)
+        assert _sql(target, "SELECT count(*) FROM runs") == [(0,)]
+        assert _sql(target, "SELECT count(*) FROM checkpoints") == [(0,)]
 
 
 @needs_pg
@@ -395,6 +568,9 @@ async def test_an_old_database_with_nulls_and_orphans_imports_cleanly(tmp_path):
     folder = tmp_path / "old"
     _legacy_source(folder)
     with fresh_postgres_database("legacy") as target:
+        with pytest.raises(CopyRefused, match="失去关联"):
+            await copy_to_postgres(folder, target, strict=True)
+        assert _sql(target, "SELECT to_regclass('runs')") == [(None,)]
         report = await copy_to_postgres(folder, target, progress=lambda _: None)
         lines = to_postgres.render(report)
         assert report.ok, "\n".join(lines)
