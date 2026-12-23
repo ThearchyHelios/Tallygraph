@@ -1,4 +1,4 @@
-"""在慢调用停住时通过独立 HTTP 请求修改建模输入，验证 SQLite 写锁和结果时效性。"""
+"""在慢调用停住时通过独立 HTTP 请求修改建模输入，验证两种应用库的写入和结果时效性。"""
 from __future__ import annotations
 
 import asyncio
@@ -13,19 +13,19 @@ from app.main import app
 from app.modeling import analyzer, verifier
 from tests.appdb import isolated_sqlite_app_db
 
-pytestmark = pytest.mark.sqlite_only
 SAMPLE = "/api/modeling/samples/mfg_teep_pack/download"
 
 
 @pytest.fixture
 async def workspaces(tmp_path: Path):
     async with isolated_sqlite_app_db(tmp_path):
-        # 保留实际 WAL 和多连接，仅缩短复现回归时等写锁的时间。
-        @event.listens_for(base.engine.sync_engine, "checkout")
-        def short_wait(conn, *_):
-            cur = conn.cursor()
-            cur.execute("PRAGMA busy_timeout=150")
-            cur.close()
+        if base.engine.dialect.name == "sqlite":
+            # 保留实际 WAL 和多连接，仅缩短复现回归时等写锁的时间。
+            @event.listens_for(base.engine.sync_engine, "checkout")
+            def short_wait(conn, *_):
+                cur = conn.cursor()
+                cur.execute("PRAGMA busy_timeout=150")
+                cur.close()
 
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             data = (await client.get(f"{SAMPLE}/data_xlsx")).raise_for_status().content
