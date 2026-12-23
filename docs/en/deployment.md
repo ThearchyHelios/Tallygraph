@@ -37,12 +37,14 @@ For installation, upgrades, backups, sandbox permissions, and common problems, s
 
 ### Where the app database goes
 
+For Docker Desktop on Windows, use the [PowerShell migration guide](../../deploy/WINDOWS.md) included in the standard linux/amd64 bundle.
+
 There are three ways to place the app database; choose one:
 
 | Option | How |
 |---|---|
-| SQLite (default) | Nothing to do |
-| Built-in PostgreSQL | For a new deployment, `./deploy.sh install --postgres` starts a PostgreSQL container alongside, with no externally exposed port and a password generated automatically in the data directory. For a deployment already on SQLite, `./deploy.sh migrate-to-postgres` stops the service, backs up, imports, and verifies; if any step fails, it falls back to SQLite |
+| Built-in PostgreSQL (standard bundle) | A new site with an empty directory, no existing app container and a bundled PostgreSQL image uses PostgreSQL by default. Existing SQLite sites stay on SQLite until you run `./deploy.sh migrate-to-postgres`. The script verifies the application and checkpoint stores before switching. |
+| SQLite | Use `./deploy.sh install --sqlite` for a new site. Packages built with `--no-postgres` default to SQLite unless configured with an external database. |
 | External PostgreSQL | Set `AGENTLAB_DATABASE_URL` in `agentlab.env` |
 
 - Built-in and external PostgreSQL are mutually exclusive.

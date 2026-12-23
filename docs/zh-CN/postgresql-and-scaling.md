@@ -6,7 +6,7 @@
 
 ## 什么时候换成 PostgreSQL
 
-缺省的应用库是数据目录里的 SQLite：单机、单进程，什么都不用装。要起多个工作进程，就得换成 PostgreSQL。
+标准 Docker 离线包在全新空目录默认使用内置 PostgreSQL。源码启动和试用仍可使用单进程 SQLite。旧站点要保留数据，需要明确执行迁移。Windows Docker Desktop 的操作步骤见 [Windows 部署与恢复](../../deploy/WINDOWS.md)。
 
 换过去的是应用库（工作流、运行、事件、审批、待办、数据目录、评测……）和执行断点。工件、上传表格的版本库、原件、附件、记录表、沙箱工作区和 `.secret_key` 仍是数据目录里的文件，所以 `AGENTLAB_DATA_DIR` 照样要设。
 
@@ -75,6 +75,8 @@ AGENTLAB_DATABASE_URL=postgresql+asyncpg://agentlab:<密码>@127.0.0.1:5432/agen
 ## 从 SQLite 搬过来
 
 `python -m app.db copy-to-postgres` 把数据目录里的 `agentlab.db` 和 `checkpoints.db` 导进 PostgreSQL。停在审批上的、中断了的运行，导过去之后照样能接着跑。
+
+离线部署脚本使用 `--strict`，要求目标库为空。它会检查源库完整性，并逐行核对应用字段、运行断点和待写入记录。迁移失败时先保留原库和失败现场，排查原因后换用全新目标。应用和断点分库时，两次提交相互独立。启动后可用 `python -m app.db.check_postgres` 检查两个库的表和读写权限。下面的手动命令不带严格选项，适用于需要补齐已有目标库的情况。
 
 ```bash
 # 1. 停服务（导入会检查：来源旁边还留着 agentlab.db-wal / checkpoints.db-wal，或者目标库上已经有服务连着，就拒绝）

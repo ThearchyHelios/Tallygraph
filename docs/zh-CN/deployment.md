@@ -37,12 +37,14 @@
 
 ### 应用库放哪里
 
+Windows Docker Desktop 请按标准 linux/amd64 离线包中的 [PowerShell 迁移说明](../../deploy/WINDOWS.md) 操作。
+
 应用库有三种放法，选一种：
 
 | 放法 | 怎么做 |
 |---|---|
-| SQLite（缺省） | 什么都不用做 |
-| 内置 PostgreSQL | 新部署用 `./deploy.sh install --postgres`：旁边再起一个 PostgreSQL 容器，端口不对外，密码自动生成在数据目录里。已经在用 SQLite 的，用 `./deploy.sh migrate-to-postgres`：停服务、备份、导入、核对，哪一步出错都退回 SQLite |
+| 内置 PostgreSQL（标准包） | 带 PostgreSQL 镜像的包在没有同名容器、数据目录全空的新站点默认启用内置库。原 SQLite 站点执行 `./deploy.sh migrate-to-postgres` 后，脚本会核对业务数据和断点，通过读写检查再切换。 |
+| SQLite | 新站点执行 `./deploy.sh install --sqlite`。打包时指定 `--no-postgres` 且未配置外接库时使用 SQLite。 |
 | 外接 PostgreSQL | 在 `agentlab.env` 里设 `AGENTLAB_DATABASE_URL` |
 
 - 内置和外接只能选一种。

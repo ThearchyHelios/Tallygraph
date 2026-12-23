@@ -4,13 +4,17 @@
 
 这个包在一台只装了 Docker Engine、不能联网的 Linux 机器上部署 AgentLab。
 不需要 docker compose，不需要 Python、Node，也不需要联网。
+Windows Docker Desktop 用户请先阅读标准 amd64 包的 `WINDOWS.md`。如果从 WSL 操作时无法确认原容器的
+`/data` 挂载，请停止操作，改用 PowerShell 的 `.\deploy.ps1 Migrate -FromContainer <原 SQLite 容器名>`。
+保留原容器，不要把 Docker 内部路径填进 `DATA_DIR`。
 
 ## 包里有什么
 
 | 文件 | 用途 |
 | --- | --- |
 | `image.tar` | Docker 镜像（`docker save` 导出），镜像名 `agentlab:__AGENTLAB_VERSION__` |
-| `postgres-image.tar` | 内置 PostgreSQL 的镜像（`install --postgres` 时用，见「用 PostgreSQL」）。包因此多约 160 MB，导入后在 docker 里占约 0.7 GB；只用 SQLite 或外接 PostgreSQL 时用不上，打包时用 `--no-postgres` 就没有这个文件 |
+| `postgres-image.tar` | 内置 PostgreSQL 的镜像，新站点默认使用。打包时指定 `--no-postgres` 可省略 |
+| `deploy.ps1`、`WINDOWS.md` | Windows Docker Desktop 的部署脚本和说明，仅随带有 PostgreSQL 的 amd64 包提供 |
 | `deploy.sh` | 一键部署脚本：安装、启动、停止、升级、卸载 |
 | `agentlab.env` | 配置：端口、监听地址、数据目录、模型 Key、代理、沙箱 |
 | `README.md` | 本说明 |
@@ -43,7 +47,11 @@ nano agentlab.env
 
 deploy.sh 依次：检查 docker 和架构 → 导入镜像（`docker load -i image.tar`，本机已有就跳过）→
 创建数据目录 → 启动容器（`--restart unless-stopped`，开机自动起来）→ 等健康检查通过 → 打印访问地址。
-库缺省是数据目录里的 SQLite；要用 PostgreSQL 的新部署把第 3 步换成 `./deploy.sh install --postgres`（见「用 PostgreSQL」）。
+
+**新站点**只在没有同名应用容器、数据目录为空、包内带有 `postgres-image.tar` 且没有配置外接库时默认启用内置 PostgreSQL。
+需要 SQLite 时执行 `./deploy.sh install --sqlite`。通过 `--no-postgres` 生成的包在新站点默认使用 SQLite。
+**旧站点**的 `install` 和 `upgrade` 都不会自动迁移 SQLite。要切换请先备份，再按下文运行 `./deploy.sh migrate-to-postgres`。
+独立试用包按其自带说明操作。
 
 ## 访问
 
@@ -59,11 +67,11 @@ deploy.sh 依次：检查 docker 和架构 → 导入镜像（`docker load -i im
 
 ## 数据和备份
 
-所有数据都在 `DATA_DIR`（默认是包目录下的 `data/`）：数据库 `agentlab.db`、执行断点 `checkpoints.db`、
-工件、上传文件、沙箱工作区，以及加密密钥 `.secret_key`。**要备份的就是这个目录**，
-丢了 `.secret_key`，存进去的 API Key 就解不开了。目录里的 `.agentlab-data` 是服务启动时建的标记，deploy.sh 改属主前按它
-（或 `agentlab.db`、`.secret_key`、`.postgres/state`）认出这是 AgentLab 的数据目录，别删。数据库放在 PostgreSQL 时（下面「用 PostgreSQL」）没有这两个库文件，
-另用 `pg_dump` 备份数据库。
+**使用 PostgreSQL 时，请同时备份数据库和整个数据目录。** 用 `pg_dump` 备份应用记录和执行断点。
+如果断点另设了数据库，也要备份那个库。SQLite 部署的应用库 `agentlab.db` 和断点库 `checkpoints.db` 在数据目录中。
+数据目录 `DATA_DIR`（默认是包目录下的 `data/`）还保存工件、上传文件、沙箱工作区和自动生成的加密密钥 `.secret_key`。
+丢失密钥后无法解密已保存的数据库密码和 API Key。通过环境变量指定密钥的部署也要单独保管原密钥。
+请保留服务启动时建立的 `.agentlab-data` 标记，deploy.sh 据此识别数据目录。
 
 `./deploy.sh upgrade` 换版本之前会自动备份一次库：SQLite 拷到数据目录的 `backups/sqlite/<时间>/`（SQLite 的备份接口，
 各自一致的一份：`agentlab.db`、`checkpoints.db`，和填报的记录表 `records/` 下的各个 `.db`，相对路径照旧），内置 PostgreSQL
@@ -106,12 +114,14 @@ sudo tar -czf ../agentlab-data-$(date +%Y%m%d).tar.gz data
 
 | | 怎么用 | 库在哪里 | 数据目录里 |
 | --- | --- | --- | --- |
-| SQLite（缺省） | `./deploy.sh` | 数据目录的 `agentlab.db`、`checkpoints.db` | 全部数据 |
-| 内置 PostgreSQL | 新部署 `./deploy.sh install --postgres`；已经在用 SQLite 的 `./deploy.sh migrate-to-postgres` | docker 数据卷 `<CONTAINER_NAME>-pgdata` | 工件、上传文件、`.secret_key`、库的密码 `.postgres/` 和备份 `backups/` |
+| 内置 PostgreSQL（标准包新站点默认） | 新部署 `./deploy.sh` 或 `./deploy.sh install --postgres`，从 SQLite 切换用 `./deploy.sh migrate-to-postgres` | docker 数据卷 `<CONTAINER_NAME>-pgdata` | 工件、上传文件、`.secret_key`、库的密码 `.postgres/` 和备份 `backups/` |
+| SQLite | `./deploy.sh install --sqlite` | 数据目录的 `agentlab.db`、`checkpoints.db` | 全部数据 |
 | 外接 PostgreSQL | `agentlab.env` 里设 `AGENTLAB_DATABASE_URL` | 你自己的 PostgreSQL | 工件、上传文件、`.secret_key` |
 
-内置和外接只能选一种：`agentlab.env` 里设了 `AGENTLAB_DATABASE_URL`（或 `AGENTLAB_CHECKPOINT_URL`）又加 `--postgres`，
-或者数据目录已经是内置的，deploy.sh 照实报错、不起任何容器。不管哪种，数据目录都照样要挂、要备份。
+内置和外接只能选一种。已使用内置 PostgreSQL 或配置外接库时，脚本会拒绝 `--sqlite`。
+选择外接库需要在 `agentlab.env` 中填写 `AGENTLAB_DATABASE_URL`。两种 PostgreSQL 部署都会在新应用容器通过健康检查后执行
+`python -m app.db.check_postgres`，验证应用库与断点库的表、权限及临时表读写。该检查不会连接业务数据源。
+若旧部署只设了 `AGENTLAB_CHECKPOINT_URL`，应用库仍用 SQLite，外接 PostgreSQL 只保存断点。请分别备份这两个库。
 
 ### 内置 PostgreSQL
 
@@ -177,24 +187,26 @@ docker run --rm --network agentlab-net -v "$(pwd)/data:/data" --user 10001:10001
 
 数据目录要换回同一时间的备份，工件、上传文件和库里的记录才对得上。
 
-**从 SQLite 切过来。** 正在用 SQLite 的部署运行 `./deploy.sh migrate-to-postgres`，它依次：
+**从 SQLite 切过来。** 先备份整个数据目录和原密钥，确认没有其他进程或容器写入该目录。
+若换用新包，先沿用原配置，把 `DATA_DIR` 指向旧目录的绝对路径，再执行 `./deploy.sh migrate-to-postgres`。
+切换期间保持停机，待命令成功后再恢复业务访问。
 
 1. 停服务；
 2. 备份 SQLite 库到 `backups/sqlite/<时间>/`；
 3. 起内置 PostgreSQL（第一次生成密码）；
-4. 用镜像里的 `python -m app.db copy-to-postgres` 先核对（`--dry-run`，只数行数）；
-5. 正式导入，逐表按主键核对、断点按条数核对（停在审批上的、中断了的运行导过去之后照样能接着跑）；
-6. 在数据目录里记下「已切到内置 PostgreSQL」，按内置库起服务、等健康检查通过。
+4. 执行 `copy-to-postgres --strict --dry-run`，检查来源完整性、表结构、关联记录和目标是否为空。
+5. 执行 `copy-to-postgres --strict`，逐行核对应用数据、断点内容和待写入记录。
+6. 启动新服务，待应用健康且应用库和断点库读写检查通过后，记录切换成功并删除旧应用容器。
 
-记下之前任何一步出错，都停在原地：服务按 SQLite 原样恢复（原来在跑就起回来），库的容器停掉，屏幕上是那一步的原话。
+导入或读写检查失败时，脚本会停下内置库，尝试恢复原容器及原先的运行状态。请执行 `./deploy.sh status` 确认。
 处理好之后重新运行就行，重复执行是安全的：已经切过的什么都不做；上次没切成、留在内置库里的半份数据先清空再导，
 不会和 SQLite 上后来改过的混在一起（`status` 里会写「上次 migrate-to-postgres 没切成」）。数据卷已经存在、又不是这个
 数据目录上次没切成留下的（比如以前卸载时留下的另一份库），它不会去清空，照实报错让你决定。
 
 切完之后 `agentlab.db`、`checkpoints.db` 原样留在数据目录里、不再使用，`backups/sqlite/` 里还有一份。**什么时候能删**：
 在 PostgreSQL 上用一段时间、做过一次完整备份（`pg_dump` 加数据目录）之后。删之前它们是回退的路：`./deploy.sh stop`、
-`sudo rm <数据目录>/.postgres/state`、`./deploy.sh install`，就回到切换那一刻的 SQLite（切换之后在 PostgreSQL 上新产生的东西
-不会带回来；库的容器停着不用，`docker rm -f agentlab-postgres` 可删）。
+`sudo mv <数据目录>/.postgres/state <数据目录>/.postgres/state.before-rollback`、`./deploy.sh install --sqlite`，
+就回到切换那一刻的 SQLite。此操作不会带回切换后在 PostgreSQL 上产生的数据，请先做完整备份并保留原库及状态文件。
 
 **首次在 Linux 上切换前的检查。** 第一次在一台机器上 `install --postgres` 或 `migrate-to-postgres` 之前，花几分钟看一遍
 （以缺省的 `./data` 为例，在包目录里执行）：
@@ -230,19 +242,20 @@ AGENTLAB_DATABASE_URL=postgresql+asyncpg://agentlab:<密码>@<数据库地址>:5
 一段列着这几项（地址、断点库、PgBouncer、工作进程、连接池、启动时等库），都注释着，要用的去掉行首的 `#`；它们和别的 `AGENTLAB_*`
 一样经 `--env-file` 原样进容器。
 
-已经在用 SQLite 的，先把数据导过去（同一个镜像里带着导入命令；`--dry-run` 只核对、不写）：
+已经在用 SQLite 的，先把数据导入全新空库。下例假定原来使用 `./data`，已将外接地址写入 `agentlab.env`。
 
 ```bash
 ./deploy.sh stop
 sudo tar -czf ../agentlab-data-$(date +%Y%m%d).tar.gz data        # 先备份
 docker run --rm --user 10001:10001 -v "$(pwd)/data:/data" --env-file agentlab.env --entrypoint python \
-  agentlab:<版本> -m app.db copy-to-postgres /data --dry-run
+  agentlab:<版本> -m app.db copy-to-postgres /data --strict --dry-run
 docker run --rm --user 10001:10001 -v "$(pwd)/data:/data" --env-file agentlab.env --entrypoint python \
-  agentlab:<版本> -m app.db copy-to-postgres /data
+  agentlab:<版本> -m app.db copy-to-postgres /data --strict
 ./deploy.sh install                                                # agentlab.env 里已经有 AGENTLAB_DATABASE_URL
 ```
 
-导入结束时逐表打印来源和目标的行数、断点的条数，对不上的列出来、退出码非零；重跑只补没有的行，不重复、不覆盖。
+每一步成功后再运行下一条命令。严格迁移会核对所有应用字段和断点内容，发现差异时停止。导入失败后保留源数据和失败库，
+排查原因后改用新的空目标库重试。
 导完 `data/agentlab.db` 可以留着当回退：把那一行删掉、重新部署就回到 SQLite（导入之后在 PostgreSQL 上新产生的东西不会回来）。
 外接的库 deploy.sh 不备份，自己用 `pg_dump` 备份。
 

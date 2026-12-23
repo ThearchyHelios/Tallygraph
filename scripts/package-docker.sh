@@ -20,12 +20,12 @@ usage() {
                      默认带上：目标机有 KVM 时，deploy.sh 会自动启用 microVM，而且不用联网。
   --no-postgres      不带内置 PostgreSQL 的镜像（postgres-image.tar，约 160 MB）。只用 SQLite 或外接 PostgreSQL 时用不上；
                      不带的包在目标机上 install --postgres 要先 docker pull 到同一个标签。默认带上，标签取 deploy.sh 里的
-                     POSTGRES_IMAGE（只在那一处定）。
+                     POSTGRES_IMAGE（只在那一处定）。不带 PostgreSQL 时也不打包 Windows 部署脚本和说明。
   --keep <数量>      在产物目录里最多保留最近几份同架构的离线包（默认取 AGENTLAB_KEEP_RELEASES，未设时为 3；传 0 不清理旧包）。
   -h, --help         显示这段说明。
 
 产物：<out>/agentlab-<版本>-linux-<arch>.tar，里面有 image.tar、postgres-image.tar、deploy.sh、agentlab.env、README.md、
-SHA256SUMS。
+SHA256SUMS。linux/amd64 带 PostgreSQL 时另含 Docker Desktop 的 deploy.ps1 和 WINDOWS.md。
 构建需要联网（拉基础镜像、装依赖、拉 microVM 的沙箱镜像）；部署不需要。镜像只留在本机，不会推到任何仓库。
 USAGE
 }
@@ -105,7 +105,11 @@ PG_IMAGE="$(sed -n 's/^POSTGRES_IMAGE="\([^"]*\)"$/\1/p' "$ROOT/deploy/deploy.sh
 command -v docker >/dev/null || { echo "缺少 docker"; exit 1; }
 docker version --format '{{.Server.Version}}' >/dev/null 2>&1 || { echo "连不上 docker 服务，先把 Docker 启动起来"; exit 1; }
 docker buildx version >/dev/null 2>&1 || { echo "缺少 docker buildx（Docker Desktop 自带；Linux 上装 docker-buildx-plugin）"; exit 1; }
-for f in deploy/deploy.sh deploy/agentlab.env deploy/README.md Dockerfile .dockerignore; do
+TEMPLATES=(deploy.sh README.md)
+if [ "$WITH_POSTGRES" = 1 ] && [ "$ARCH" = amd64 ]; then
+  TEMPLATES+=(deploy.ps1 WINDOWS.md)
+fi
+for f in "${TEMPLATES[@]/#/deploy/}" deploy/agentlab.env Dockerfile .dockerignore; do
   [ -f "$ROOT/$f" ] || { echo "缺少 $f"; exit 1; }
 done
 if command -v sha256sum >/dev/null 2>&1; then SHA=(sha256sum); else SHA=(shasum -a 256); fi
@@ -131,13 +135,16 @@ docker buildx build \
   -t "$IMAGE" \
   "$ROOT"
 
-GOT="$(docker image inspect -f '{{.Os}}/{{.Architecture}}' "$IMAGE")"
+inspect_platform() {
+  # containerd 能为同一个标签缓存多个平台。先问目标平台，再兼容不支持 --platform 的旧版 Docker。
+  docker image inspect --platform "$PLATFORM" -f '{{.Os}}/{{.Architecture}}' "$1" 2>/dev/null ||
+    docker image inspect -f '{{.Os}}/{{.Architecture}}' "$1"
+}
+GOT="$(inspect_platform "$IMAGE")"
 [ "$GOT" = "$PLATFORM" ] || { echo "构建出来的镜像是 ${GOT}，不是 $PLATFORM"; exit 1; }
 
 if [ "$WITH_POSTGRES" = 1 ]; then
-  # 本机没有、或者有的不是目标平台的（比如在 arm64 的机器上打 amd64 的包）就按目标平台拉。containerd 的镜像存储里一个标签
-  # 可以同时有几个平台，inspect 只报本机的那个，所以拉完不再按 inspect 核对：导出时 docker save --platform 取目标平台的
-  PG_GOT="$(docker image inspect -f '{{.Os}}/{{.Architecture}}' "$PG_IMAGE" 2>/dev/null || true)"
+  PG_GOT="$(inspect_platform "$PG_IMAGE" 2>/dev/null || true)"
   if [ "$PG_GOT" != "$PLATFORM" ]; then
     echo "==> 拉取 ${PG_IMAGE}（${PLATFORM}）"
     docker pull --platform "$PLATFORM" "$PG_IMAGE"
@@ -165,22 +172,20 @@ if [ "$WITH_POSTGRES" = 1 ]; then
   PAYLOAD+=(postgres-image.tar)
 fi
 
-fill() {
-  # 模板里的占位符换成这一次的版本和架构
-  sed -e "s|__AGENTLAB_VERSION__|$VERSION|g" -e "s|__AGENTLAB_ARCH__|$ARCH|g" "$1" > "$2"
-}
-fill "$ROOT/deploy/deploy.sh" "$STAGE/deploy.sh"
-fill "$ROOT/deploy/README.md" "$STAGE/README.md"
+for f in "${TEMPLATES[@]}"; do
+  sed -e "s|__AGENTLAB_VERSION__|$VERSION|g" -e "s|__AGENTLAB_ARCH__|$ARCH|g" \
+    -e "s|__AGENTLAB_PG_IMAGE__|$PG_IMAGE|g" "$ROOT/deploy/$f" > "$STAGE/$f"
+  if grep -q '__AGENTLAB_' "$STAGE/$f"; then
+    echo "$f 里还有没填上的占位符"; exit 1
+  fi
+  chmod 644 "$STAGE/$f"
+done
 cp "$ROOT/deploy/agentlab.env" "$STAGE/agentlab.env"
 chmod 755 "$STAGE/deploy.sh"
-chmod 644 "$STAGE/README.md"
 chmod 600 "$STAGE/agentlab.env"
 for f in "${PAYLOAD[@]}"; do chmod 644 "$STAGE/$f"; done
-if grep -q '__AGENTLAB_' "$STAGE/deploy.sh" "$STAGE/README.md"; then
-  echo "模板里还有没填上的占位符"; exit 1
-fi
 
-(cd "$STAGE" && "${SHA[@]}" "${PAYLOAD[@]}" deploy.sh agentlab.env README.md > SHA256SUMS)
+(cd "$STAGE" && "${SHA[@]}" "${PAYLOAD[@]}" "${TEMPLATES[@]}" agentlab.env > SHA256SUMS)
 chmod 644 "$STAGE/SHA256SUMS"
 
 # ---- 3. 打包 ----
@@ -235,3 +240,6 @@ echo "       tar -xf $NAME.tar && cd $NAME"
 echo "       nano agentlab.env      # 端口、监听地址、数据目录、模型 Key"
 echo "       ./deploy.sh"
 echo "  详细说明见包里的 README.md（仓库里是 deploy/README.md）"
+if [ "$WITH_POSTGRES" = 1 ] && [ "$ARCH" = amd64 ]; then
+  echo "  Windows Docker Desktop 用户请先阅读包里的 WINDOWS.md，在 PowerShell 中运行 deploy.ps1。"
+fi

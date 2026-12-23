@@ -6,7 +6,7 @@ This page covers switching the app database to PostgreSQL, importing data from S
 
 ## When to switch to PostgreSQL
 
-The default app database is SQLite in the data directory: one machine, one process, nothing to install. To run several worker processes, you need PostgreSQL.
+A standard offline Docker bundle uses built-in PostgreSQL for a new site in an empty directory. Source and trial installations can still run with single-process SQLite. Existing sites switch only through an explicit migration. See the [Windows Docker Desktop instructions](../../deploy/WINDOWS.md) for that platform.
 
 What moves to PostgreSQL is the app database (workflows, runs, events, approvals, tasks, data catalog, evaluations, and so on) and the execution checkpoints. Artifacts, the version databases of uploaded spreadsheets, original files, attachments, record tables, sandbox workspaces, and `.secret_key` remain files in the data directory, so you still need to set `AGENTLAB_DATA_DIR`.
 
@@ -75,6 +75,8 @@ When the service starts together with the database's container while the databas
 ## Move over from SQLite
 
 `python -m app.db copy-to-postgres` imports `agentlab.db` and `checkpoints.db` from the data directory into PostgreSQL. Runs paused at an approval, or interrupted, can still continue after the import.
+
+The offline deployment scripts use `--strict`, which requires an empty destination. They check source integrity and compare application rows, checkpoints and pending writes. After a failure, keep the source and failed target for diagnosis and retry with a fresh destination. Separate application and checkpoint databases commit independently. Run `python -m app.db.check_postgres` after startup to verify schema access and read/write operations for both stores. The manual commands below omit strict mode for incremental imports into an existing destination.
 
 ```bash
 # 1. Stop the service (the import checks this: if agentlab.db-wal / checkpoints.db-wal is still next to the source, or a service is already connected to the target database, it refuses)

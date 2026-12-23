@@ -6,6 +6,7 @@ docker 换成 tests/fake_docker.py（PATH 最前面），不碰本机的 docker�
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -13,6 +14,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -27,6 +29,7 @@ PG = f"{APP}-postgres"
 NET = f"{APP}-net"
 VOL = f"{APP}-pgdata"
 PG_IMAGE = "postgres:16.15"
+CHECK_PG = ["exec", APP, "python", "-m", "app.db.check_postgres"]
 
 pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="要 bash")
 
@@ -137,6 +140,8 @@ def deploy(tmp_path):
 
 
 @pytest.mark.parametrize("args", [["bogus"], ["start", "--postgres"], ["upgrade", "--postgres"], ["status", "--postgres"],
+                                  ["upgrade", "--sqlite"], ["install", "--postgres", "--sqlite"],
+                                  ["install", "--sqlite", "--postgres"],
                                   ["restart", "--all"],
                                   ["install", "--purge-image"], ["migrate-to-postgres", "-f"], ["status", "--tail", "3"]])
 def test_unknown_arguments_are_refused_before_doing_anything(deploy, args):
@@ -148,7 +153,7 @@ def test_unknown_arguments_are_refused_before_doing_anything(deploy, args):
 
 def test_help_lists_the_postgres_commands(deploy):
     out = deploy("--help")
-    for word in ("install [--postgres]", "migrate-to-postgres", "restart [--postgres]", "logs [-f] [--tail N] [--postgres]",
+    for word in ("install [--postgres | --sqlite]", "migrate-to-postgres", "restart [--postgres]", "logs [-f] [--tail N] [--postgres]",
                  "DEPLOY_<名字>"):
         assert word in out.stdout
 
@@ -207,13 +212,36 @@ def test_once_builtin_later_installs_keep_using_it_without_the_flag(deploy):
     assert (deploy.data / ".postgres" / "password").read_text() == secret, "密码沿用"
 
 
-def test_default_install_is_sqlite_and_touches_no_postgres(deploy):
-    deploy("install")
+def test_standard_package_defaults_to_postgres_only_on_a_new_site(deploy):
+    deploy()
+    assert deploy.mode() == "builtin"
+    app = deploy.containers()[APP]
+    assert app["env"]["AGENTLAB_REQUIRE_POSTGRES"] == "1"
+    assert CHECK_PG in deploy.calls()
+    out = deploy("install", "--sqlite", ok=False)
+    assert "不能用 --sqlite" in out.stderr
+    assert deploy.containers()[APP] == app
+    assert not any(c[0] == "stop" for c in deploy.calls())
+
+
+@pytest.mark.parametrize("case", ["explicit", "no-postgres", "legacy", "nonempty", "existing-container"])
+def test_sqlite_install_does_not_touch_postgres(deploy, case):
+    if case == "no-postgres":
+        (deploy.pkg / "postgres-image.tar").unlink()
+    elif case == "legacy":
+        make_sqlite_data(deploy.data)
+    elif case == "nonempty":
+        deploy.data.mkdir()
+        (deploy.data / ".agentlab-data").touch()
+    elif case == "existing-container":
+        deploy("install", "--sqlite")
+    deploy("install", *(["--sqlite"] if case == "explicit" else []))
     calls = deploy.calls()
     app_args = calls[index_of(calls, runs_named(APP))]
     assert not any("AGENTLAB_DATABASE_URL" in a for a in app_args) and "--network" not in app_args
     assert not any(a[:2] == ["network", "create"] for a in calls)
     assert PG not in deploy.containers()
+    assert CHECK_PG not in calls
     assert not (deploy.data / ".postgres").exists()
 
 
@@ -222,11 +250,13 @@ def test_builtin_and_external_are_mutually_exclusive(tmp_path):
     out = deploy("install", "--postgres", ok=False)
     assert out.returncode == 1 and "两种库只能选一种" in out.stderr and "AGENTLAB_DATABASE_URL" in out.stderr
     assert APP not in deploy.containers() and PG not in deploy.containers()
+    assert "不能用 --sqlite" in deploy("install", "--sqlite", ok=False).stderr
     out = deploy("migrate-to-postgres", ok=False)
     assert "外接 PostgreSQL" in out.stderr
     # 不加 --postgres：外接的照常用，不起内置的
     deploy("install")
     assert PG not in deploy.containers()
+    assert CHECK_PG in deploy.calls()
     assert "外接 PostgreSQL" in deploy("status").stdout
 
 
@@ -277,6 +307,18 @@ def test_direct_url_needs_the_external_url(tmp_path):
     assert "两种库只能选一种" in out.stderr, "和内置库一起：照互斥报"
 
 
+def test_existing_external_checkpoint_only_keeps_the_sqlite_application(tmp_path):
+    deploy = Deploy(tmp_path, env_lines=["AGENTLAB_CHECKPOINT_URL=postgresql://u:p@db.example:5432/ckpt"])
+    make_sqlite_data(deploy.data)
+    deploy("install")
+    assert PG not in deploy.containers()
+    assert CHECK_PG not in deploy.calls()
+    assert "AGENTLAB_REQUIRE_POSTGRES" not in deploy.containers()[APP]["env"]
+    assert "断点使用外接 PostgreSQL" in deploy("status").stdout
+    deploy("upgrade")
+    assert any(oneoff("python", "backup-sqlite")(a) for a in deploy.calls())
+
+
 def test_pgbouncer_switch_is_refused_for_the_builtin_database(tmp_path):
     deploy = Deploy(tmp_path, env_lines=["AGENTLAB_DB_PGBOUNCER=1"])
     out = deploy("install", "--postgres", ok=False)
@@ -294,10 +336,10 @@ def test_pgbouncer_switch_is_refused_for_the_builtin_database(tmp_path):
 
 def test_more_than_one_worker_needs_postgres(tmp_path):
     deploy = Deploy(tmp_path, env_lines=["AGENTLAB_WORKERS=4"])
-    out = deploy("install", ok=False)
+    out = deploy("install", "--sqlite", ok=False)
     assert "SQLite 只支持单进程" in out.stderr and "migrate-to-postgres" in out.stderr
     assert deploy.containers() == {}
-    deploy("install", "--postgres")
+    deploy("install")
     assert deploy.containers()[APP]["state"] == "running", "内置 PostgreSQL 时可以多进程"
 
 
@@ -395,7 +437,7 @@ def test_restart_by_default_leaves_the_database_alone(deploy):
 
 
 def test_restart_postgres_needs_the_builtin_database(deploy):
-    deploy("install")
+    deploy("install", "--sqlite")
     out = deploy("restart", "--postgres", ok=False)
     assert "没用内置 PostgreSQL" in out.stderr
     assert not any(a[:1] in (["stop"], ["restart"]) for a in deploy.calls()), "什么都没动"
@@ -412,7 +454,7 @@ def test_status_and_logs_show_the_database(deploy):
 
 
 def test_logs_postgres_without_builtin_says_so(deploy):
-    deploy("install")
+    deploy("install", "--sqlite")
     out = deploy("logs", "--postgres", ok=False)
     assert "没用内置 PostgreSQL" in out.stderr
 
@@ -432,7 +474,7 @@ def test_uninstall_removes_both_containers_and_the_network_but_keeps_the_volume(
 
 
 def test_uninstall_refuses_a_foreign_container_with_the_postgres_name(deploy):
-    deploy("install")
+    deploy("install", "--sqlite")
     state = deploy.state()
     state["images"]["redis:7"] = {"arch": host_arch(), "user": ""}
     state["containers"][PG] = {"image": "redis:7", "state": "running", "env": {}, "labels": {}, "mounts": {},
@@ -473,10 +515,11 @@ def test_upgrade_builtin_dumps_after_stopping_the_app_and_keeps_the_last_n(deplo
 
 
 def test_upgrade_sqlite_backs_up_the_database_files(deploy):
-    deploy("install")
+    deploy("install", "--sqlite")
     make_sqlite_data(deploy.pkg / "data")
     deploy("upgrade")
     calls = deploy.calls()
+    assert PG not in deploy.containers() and CHECK_PG not in calls
     assert index_of(calls, is_cmd("stop", APP)) < index_of(calls, oneoff("python", "backup-sqlite")) \
         < index_of(calls, runs_named(APP))
     (stamp,) = list((deploy.data / "backups" / "sqlite").iterdir())
@@ -537,14 +580,16 @@ def test_migrate_runs_the_steps_in_order_and_switches(deploy):
         index_of(calls, is_cmd("stop", APP)),
         index_of(calls, oneoff("python", "backup-sqlite")),
         index_of(calls, runs_named(PG)),
-        index_of(calls, lambda a: a[:2] == ["exec", PG] and "psql" in a),
-        index_of(calls, oneoff("python", "copy-to-postgres", "--dry-run")),
-        index_of(calls, lambda a: oneoff("python", "copy-to-postgres")(a) and "--dry-run" not in a),
-        index_of(calls, oneoff("python", "state", "builtin")),
+        index_of(calls, oneoff("python", "copy-to-postgres", "--strict", "--dry-run")),
+        index_of(calls, lambda a: oneoff("python", "copy-to-postgres", "--strict")(a) and "--dry-run" not in a),
         index_of(calls, runs_named(APP)),
+        calls.index(CHECK_PG),
+        index_of(calls, oneoff("python", "state", "builtin")),
+        calls.index(["rm", f"{APP}-previous"]),
     ]
     assert steps == sorted(steps), steps
-    copy = calls[steps[5]]
+    assert not any("psql" in a for a in calls), "第一次迁移只允许空库，无需清空"
+    copy = calls[steps[4]]
     assert f"postgresql+asyncpg://agentlab@{PG}:5432/agentlab" in copy and "--assume-stopped" in copy
     assert "PGPASSFILE=/data/.postgres/pgpass" in copy
     assert deploy.mode() == "builtin"
@@ -578,6 +623,7 @@ def test_a_failed_copy_leaves_the_sqlite_service_as_it_was_and_rerunning_works(d
         < index_of(calls, oneoff("python", "copy-to-postgres", "--dry-run"))
     psql = calls[index_of(calls, lambda a: a[:2] == ["exec", PG] and "psql" in a)]
     assert any("DROP DATABASE IF EXISTS" in a for a in psql)
+    assert not any("FORCE" in a for a in psql)
     assert deploy.mode() == "builtin"
 
 
@@ -621,6 +667,33 @@ def test_an_unhealthy_new_service_is_swapped_back_to_the_sqlite_one(deploy):
     assert containers[APP] == before and f"{APP}-previous" not in containers
     assert containers[PG]["state"] == "exited"
     assert deploy.mode() == "migrating", "记成 builtin 的改回来了"
+
+
+def test_migration_restores_sqlite_if_the_app_is_healthy_but_postgres_check_fails(deploy):
+    _sqlite_deployment(deploy)
+    before = deploy.containers()[APP]
+    docker = deploy.root / "bin" / "docker"
+    probe = " ".join(CHECK_PG)
+    docker.write_text(docker.read_text().replace("exec ", f'[ "$*" != "{probe}" ] || exit 1\nexec ', 1))
+    out = deploy("migrate-to-postgres", ok=False)
+    assert out.returncode != 0 and "断点库读写检查未通过" in out.stderr
+    assert not any(oneoff("python", "state", "builtin")(a) for a in deploy.calls())
+    assert deploy.mode() == "migrating"
+    assert deploy.containers()[APP] == before and f"{APP}-previous" not in deploy.containers()
+    assert deploy.containers()[PG]["state"] == "exited"
+    deploy("install")
+    assert "AGENTLAB_DATABASE_URL" not in deploy.containers()[APP]["env"], "重装仍用原来的 SQLite"
+
+
+@pytest.mark.parametrize("source", ["/run/desktop/mnt/host/wsl/unknown", ""])
+def test_migration_does_not_guess_wsl_data_path(deploy, source):
+    _sqlite_deployment(deploy)
+    state = deploy.state()
+    state["containers"][APP]["mounts"]["/data"] = source
+    deploy.state_file.write_text(json.dumps(state))
+    out = deploy("migrate-to-postgres", ok=False)
+    assert out.returncode != 0 and "deploy.ps1 Migrate -FromContainer" in out.stderr
+    assert not any(a[0] in {"stop", "run", "exec"} for a in deploy.calls())
 
 
 def test_migrate_without_an_app_container_removes_the_failed_one(deploy):
@@ -743,7 +816,7 @@ def test_uninstall_removes_only_its_own_network(tmp_path):
     assert NET not in a.state()["networks"]
     # 没标签、数据目录里也没记着的（比如这是个 SQLite 部署，同名网络是别人的）：不删
     b = Deploy(tmp_path / "b", name="agl-b", share=a)
-    b("install")
+    b("install", "--sqlite")
     state = b.state()
     state["networks"]["agl-b-net"] = {}
     b.state_file.write_text(json.dumps(state))
@@ -774,6 +847,83 @@ def test_package_script_takes_the_postgres_image_from_deploy_sh():
     out = subprocess.run(["sed", "-n", r's/^POSTGRES_IMAGE="\([^"]*\)"$/\1/p', str(REPO / "deploy" / "deploy.sh")],
                          capture_output=True, text=True, check=True)
     assert out.stdout.strip() == PG_IMAGE
+
+
+@pytest.mark.parametrize(("arch", "cache"), [
+    ("amd64", "multi"), ("amd64", "legacy"), ("arm64", "miss"), ("amd64", "no-postgres"),
+])
+def test_package_docker_offline_contents_and_platform_cache(tmp_path, arch, cache):
+    """真实打包、解读 tar 和校验清单。模拟多架构缓存、旧 Docker 和仅缓存其他平台的情形。"""
+    docker = tmp_path / "docker"
+    docker.write_text(r"""#!/bin/bash
+set -eu
+echo "$*" >> "$HOME/docker.log"
+case "$1 $2" in
+  "version "*|"buildx version"|"buildx build"|"pull --platform") ;;
+  "image inspect")
+    if [[ "$3" == --platform ]]; then
+      [[ "$4" == "$TARGET" && "$CACHE" != legacy ]] || exit 1
+      [[ "${!#}" != "$PG_IMAGE" || "$CACHE" != miss ]] || exit 1
+      echo "$TARGET"
+    elif [[ "${!#}" == "$PG_IMAGE" && "$CACHE" != legacy ]]; then
+      echo "$OTHER"
+    else
+      echo "$TARGET"
+    fi ;;
+  "save --help") if [[ "$CACHE" != legacy ]]; then echo --platform; fi ;;
+  "save "*)
+    shift
+    if [[ "$CACHE" != legacy ]]; then
+      [[ "$1" == --platform && "$2" == "$TARGET" ]] || exit 1
+      shift 2
+    fi
+    [[ "$1" == -o ]] || exit 1
+    printf '%s' "$3" > "$2" ;;
+  *) exit 2 ;;
+esac
+""")
+    docker.chmod(0o755)
+    target = f"linux/{arch}"
+    env = {"PATH": f"{tmp_path}:/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(tmp_path), "LANG": "C.UTF-8",
+           "TARGET": target, "OTHER": "linux/arm64" if arch == "amd64" else "linux/amd64",
+           "CACHE": cache, "PG_IMAGE": PG_IMAGE}
+    out_dir = tmp_path / "offline release"
+    args = ["bash", str(REPO / "scripts/package-docker.sh"), "--platform", target,
+            "--out", str(out_dir), "--version", VERSION, "--keep", "0"]
+    with_pg = cache != "no-postgres"
+    if not with_pg:
+        args.append("--no-postgres")
+    out = subprocess.run(args, env=env, capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0, out.stdout + out.stderr
+    calls = (tmp_path / "docker.log").read_text().splitlines()
+    inspections = [c for c in calls if c.startswith("image inspect ") and c.endswith(PG_IMAGE)]
+    if with_pg:
+        assert inspections[0].startswith(f"image inspect --platform {target} ")
+        assert len(inspections) == (1 if cache == "multi" else 2)
+    else:
+        assert not any(PG_IMAGE in c for c in calls)
+    pulls = [c for c in calls if c.startswith("pull ")]
+    assert pulls == ([f"pull --platform {target} {PG_IMAGE}"] if cache == "miss" else [])
+
+    base = f"agentlab-{VERSION}-linux-{arch}"
+    expected = {"deploy.sh", "agentlab.env", "README.md", "image.tar"}
+    if with_pg:
+        expected.add("postgres-image.tar")
+    windows = with_pg and arch == "amd64"
+    if windows:
+        expected.update({"deploy.ps1", "WINDOWS.md"})
+    with tarfile.open(out_dir / f"{base}.tar") as archive:
+        assert {f.name for f in archive if f.isfile()} == {f"{base}/{n}" for n in expected | {"SHA256SUMS"}}
+        files = {n: archive.extractfile(f"{base}/{n}").read() for n in expected}
+        sums = archive.extractfile(f"{base}/SHA256SUMS").read().decode().splitlines()
+    assert sorted(sums) == sorted(f"{hashlib.sha256(content).hexdigest()}  {n}" for n, content in files.items())
+    assert files["image.tar"].decode() == f"agentlab:{VERSION}"
+    if with_pg:
+        assert files["postgres-image.tar"].decode() == PG_IMAGE
+    if windows:
+        script = files["deploy.ps1"].decode()
+        assert all(value in script for value in (f"agentlab:{VERSION}", PG_IMAGE, target))
+        assert "__AGENTLAB_" not in script and b"__AGENTLAB_" not in files["WINDOWS.md"]
 
 
 def test_env_template_lists_the_postgres_settings_commented_out_with_the_defaults():

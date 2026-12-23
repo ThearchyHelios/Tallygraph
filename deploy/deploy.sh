@@ -21,19 +21,19 @@ usage() {
   cat <<USAGE
 用法：./deploy.sh [子命令] [选项]
 
-  install [--postgres]
+  install [--postgres | --sqlite]
                      部署（默认）：导入镜像、创建数据目录、启动容器，等健康检查通过后打印访问地址。
                      已经有同名容器的，先停掉再换成新的，数据保留。改了 agentlab.env 也用它让配置生效。
                      本机有 KVM 时会先试着启动一台 microVM，起得来才让代码在 microVM 里执行（见 agentlab.env）。
-                     --postgres：新部署用内置的 PostgreSQL（再起一个 PostgreSQL 容器，同一个 docker 网络、端口不对外；
-                     密码第一次自动生成，存在数据目录的 .postgres/ 里）。用过一次之后这个数据目录就一直是内置
-                     PostgreSQL，之后的 install / upgrade / start 不用再加。已经在用 SQLite 的，用 migrate-to-postgres。
+                     带 postgres-image.tar 的包在全新空目录默认用内置 PostgreSQL。--sqlite 可显式选择 SQLite。
+                     --postgres 显式选择内置 PostgreSQL，数据库端口不对外，密码保存在数据目录的 .postgres/ 里。
+                     现有 SQLite 部署保持原样，切换请用 migrate-to-postgres。外接库由 agentlab.env 配置。
   upgrade            用这个包里的镜像替换正在用的容器，数据保留。旧镜像留着，方便回退。换之前先自动备份库
                      （SQLite：数据目录的 backups/sqlite/；内置 PostgreSQL：pg_dump 到 backups/postgres/；各留最近
                      BACKUP_KEEP 份，缺省 5）。新版本启动时自动补表结构（迁移）和默认数据。
   migrate-to-postgres
-                     把正在用 SQLite 的部署切到内置 PostgreSQL：停服务 → 备份 → 起 PostgreSQL → 先核对再导入 → 记下
-                     「已切换」→ 起服务。哪一步出错都停在原地、仍用 SQLite。重复执行是安全的；SQLite 的库文件原样留着。
+                     将 SQLite 部署切到内置 PostgreSQL。停服务、备份、严格核对和导入，应用库和断点库通过读写检查后
+                     才记下切换。失败时恢复旧部署并保留 SQLite 库文件。
   start | stop       启动 / 停止。内置 PostgreSQL 时先起库、等它就绪再起服务；停的时候先停服务再停库。
   restart [--postgres]
                      重启服务（库停着的话先把库起来）。--postgres：内置 PostgreSQL 也一起重启（先停服务、再停库，
@@ -67,6 +67,7 @@ FOLLOW=""
 TAIL="200"
 PURGE_IMAGE=""
 WITH_POSTGRES=""
+WITH_SQLITE=""
 LOGS_POSTGRES=""
 RESTART_POSTGRES=""
 if [ $# -gt 0 ]; then
@@ -89,9 +90,10 @@ while [ $# -gt 0 ]; do
       TAIL="$2"; shift ;;
     --tail=*) [ "$CMD" = logs ] || bad_arg "$1"; TAIL="${1#--tail=}" ;;
     --purge-image) [ "$CMD" = uninstall ] || bad_arg "$1"; PURGE_IMAGE=1 ;;
+    --sqlite) [ "$CMD" = install ] && [ -z "$WITH_POSTGRES" ] || bad_arg "$1"; WITH_SQLITE=1 ;;
     --postgres)
       case "$CMD" in
-        install) WITH_POSTGRES=1 ;;
+        install) [ -z "$WITH_SQLITE" ] || bad_arg "$1"; WITH_POSTGRES=1 ;;
         logs) LOGS_POSTGRES=1 ;;
         restart) RESTART_POSTGRES=1 ;;
         *) bad_arg "$1" ;;
@@ -327,17 +329,18 @@ prepare_data() {
 
 # 已经有同名容器时：它得是 AgentLab 的，数据目录也得和配置的是同一个。
 # 升级解到新目录、DATA_DIR 还是相对路径，是最容易踩的坑：新容器会从一个空库开始，看着像数据丢了
+WINDOWS_HINT="使用 Windows Docker Desktop 时请参阅 WINDOWS.md，可从 PowerShell 用 .\deploy.ps1 Migrate -FromContainer 指定原 SQLite 容器。"
 check_existing() {
   container_exists "$CONTAINER_NAME" || return 0
   check_is_agentlab
   local old_src
   old_src="$(data_source_of "$CONTAINER_NAME")"
-  [ -n "$old_src" ] && [ "$old_src" != "$DATA_ABS" ] || return 0
+  [ "$old_src" != "$DATA_ABS" ] || return 0
   # 刚才为这次部署新建的空目录收回去，别留一个误导人的空 data
   [ -z "$DATA_CREATED" ] || rmdir "$DATA_ABS" 2>/dev/null || true
-  die "现有容器 ${CONTAINER_NAME} 用的数据目录是 ${old_src}，而 agentlab.env 配置的是 ${DATA_ABS}。
+  die "现有容器 ${CONTAINER_NAME} 用的数据目录是 ${old_src:-无法确认}，而 agentlab.env 配置的是 ${DATA_ABS}。
 直接换过去，新容器会从一个空库开始（旧数据还在原处，不会丢）。
-  - 要沿用原来的数据：把 agentlab.env 里的 DATA_DIR 改成 ${old_src} 再运行；
+  - 要沿用原来的数据，请核对原来的 DATA_DIR 和 /data 挂载。$WINDOWS_HINT
   - 确实要换新目录：先 ./deploy.sh uninstall，再 ./deploy.sh install。"
 }
 
@@ -548,14 +551,15 @@ deploy_container() {
   fi
 
   if [ -n "$had_old" ]; then
-    docker rm -f "$prev" >/dev/null 2>&1 || true
+    [ -n "$MIGRATE_DEPLOYING" ] || docker rm -f "$prev" >/dev/null 2>&1 || true
     say "停止现有容器 ${CONTAINER_NAME}（数据保留）"
-    docker stop "$CONTAINER_NAME" >/dev/null
-    docker rename "$CONTAINER_NAME" "$prev"
+    docker stop "$CONTAINER_NAME" >/dev/null || die "没能停止原容器 $CONTAINER_NAME"
+    docker rename "$CONTAINER_NAME" "$prev" || die "没能保留原容器 $CONTAINER_NAME"
   fi
 
   say "启动容器 ${CONTAINER_NAME}（${IMAGE}）"
   if ! run_container; then
+    [ -z "$MIGRATE_DEPLOYING" ] || die "新容器启动失败，准备回退"
     docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
     if [ -n "$had_old" ]; then
       docker rename "$prev" "$CONTAINER_NAME" && docker start "$CONTAINER_NAME" >/dev/null \
@@ -564,7 +568,11 @@ deploy_container() {
     die "容器启动失败，见上面 docker 的报错（端口被占、数据目录权限不对最常见）"
   fi
 
-  if wait_healthy "$CONTAINER_NAME"; then
+  if wait_healthy "$CONTAINER_NAME" && verify_app_database; then
+    # 保留旧容器和 migrating 标记，直到新应用实际读写了两个 PostgreSQL 存储。
+    if [ -n "$MIGRATE_DEPLOYING" ]; then
+      ops state --set builtin >/dev/null || die "没能在数据目录里记下「已切到内置 PostgreSQL」"
+    fi
     [ -z "$had_old" ] || docker rm "$prev" >/dev/null 2>&1 || true
     say "AgentLab $VERSION 已就绪，数据目录 $DATA_ABS"
     say "代码沙箱：$(sandbox_summary)"
@@ -573,7 +581,7 @@ deploy_container() {
   fi
 
   show_failure
-  if [ -n "$had_old" ]; then
+  if [ -n "$had_old" ] && [ -z "$MIGRATE_DEPLOYING" ]; then
     echo "原来的容器还留着，名字改成了 ${prev}。要回退：" >&2
     echo "  docker rm -f $CONTAINER_NAME && docker rename $prev $CONTAINER_NAME && docker start $CONTAINER_NAME" >&2
   fi
@@ -582,7 +590,7 @@ deploy_container() {
 
 
 # ---------------------------------------------------------------------------
-# 用的哪种库：sqlite（缺省）、builtin（内置 PostgreSQL，数据目录里记着）、external（agentlab.env 里设了
+# 用的哪种库：sqlite、builtin（内置 PostgreSQL，数据目录里记着）、external（agentlab.env 里设了
 # AGENTLAB_DATABASE_URL）。内置和外接互斥
 # ---------------------------------------------------------------------------
 PG_STATE_REL=".postgres/state"
@@ -689,9 +697,20 @@ ensure_volume() {
   docker volume create --label agentlab.role=pgdata --label "agentlab.deployment=$DEPLOY_ID" "$POSTGRES_VOLUME" >/dev/null
 }
 
+default_to_postgres() {
+  # 已有容器、旧目录和无法确认目录内容时都不能自动切换。包括隐藏文件和上次迁移留下的状态。
+  local contents
+  [ "$CMD" = install ] && [ -z "$WITH_SQLITE" ] && [ -f "$POSTGRES_IMAGE_TAR" ] || return 1
+  container_exists "$CONTAINER_NAME" && return 1
+  contents="$(ls -A "$DATA_ABS" 2>/dev/null)" && [ -z "$contents" ]
+}
+
 resolve_mode() {
   local stored
   stored="$(stored_mode)"
+  if [ -n "$WITH_SQLITE" ] && { [ "$stored" = builtin ] || [ -n "$EXTERNAL_DB" ]; }; then
+    die "不能用 --sqlite 覆盖已有的内置 PostgreSQL 部署或外接数据库配置。"
+  fi
   if [ -n "$EXTERNAL_DB" ]; then
     if [ "$stored" = builtin ] || [ -n "$WITH_POSTGRES" ]; then
       die "两种库只能选一种：agentlab.env 里设了 ${EXTERNAL_DB}（外接 PostgreSQL），这个数据目录又是内置 PostgreSQL$( \
@@ -699,7 +718,8 @@ resolve_mode() {
   - 用内置的：把 agentlab.env 里的 $EXTERNAL_DB 那一行删掉；
   - 用外接的：去掉 --postgres；数据目录已经是内置 PostgreSQL 的，先用 pg_dump 把内置库的数据导出来，换一个新的数据目录再部署"
     fi
-    MODE="external"
+    # 旧部署可能只设置了外接断点库，应用和备份仍用 SQLite。
+    if [ -n "$EXTERNAL_URL_SET" ]; then MODE="external"; else MODE="sqlite"; fi
   elif [ "$stored" = builtin ]; then
     MODE="builtin"
   elif [ -n "$WITH_POSTGRES" ]; then
@@ -708,16 +728,33 @@ resolve_mode() {
 PostgreSQL，运行 ./deploy.sh migrate-to-postgres"
     fi
     MODE="builtin"
+  elif default_to_postgres; then
+    MODE="builtin"
   else
     MODE="sqlite"
   fi
   check_db_settings
+  configure_database
+}
+
+configure_database() {
   DB_OPTS=()
   if [ "$MODE" = builtin ]; then
-    DB_OPTS=(--network "$DOCKER_NETWORK"
+    DB_OPTS=(--network "$DOCKER_NETWORK" -e AGENTLAB_REQUIRE_POSTGRES=1
       -e "AGENTLAB_DATABASE_URL=postgresql+asyncpg://$PG_USER@$POSTGRES_CONTAINER:5432/$PG_DB"
       -e "PGPASSFILE=$PG_PASSFILE")
+  elif [ "$MODE" = external ]; then
+    DB_OPTS=(-e AGENTLAB_REQUIRE_POSTGRES=1)
   fi
+}
+
+verify_app_database() {
+  [ "$MODE" != sqlite ] || return 0
+  say "检查 PostgreSQL 应用库和断点库的读写"
+  docker exec "$CONTAINER_NAME" python -m app.db.check_postgres || {
+    warn "PostgreSQL 应用库或断点库读写检查未通过"
+    return 1
+  }
 }
 
 # agentlab.env 里和库有关的几项是否和用的哪种库对得上（resolve_mode 定了 MODE 之后查；migrate-to-postgres 按切过去的内置库查）
@@ -749,7 +786,12 @@ mode_label() {
   case "$MODE" in
     builtin) echo "内置 PostgreSQL（容器 ${POSTGRES_CONTAINER}，数据卷 ${POSTGRES_VOLUME}）" ;;
     external) echo "外接 PostgreSQL（agentlab.env 里的 ${EXTERNAL_DB}）" ;;
-    *) echo "SQLite（数据目录里的 agentlab.db）" ;;
+    *)
+      if [ "$EXTERNAL_DB" = AGENTLAB_CHECKPOINT_URL ]; then
+        echo "SQLite（应用库 agentlab.db，断点使用外接 PostgreSQL）"
+      else
+        echo "SQLite（数据目录里的 agentlab.db）"
+      fi ;;
   esac
 }
 
@@ -993,8 +1035,8 @@ cmd_install() {
   ensure_image
   prepare_data
   check_existing
-  fix_data_owner
   resolve_mode
+  fix_data_owner
   say "应用库：$(mode_label)"
   PG_APPLY_IMAGE=1
   if [ "$MODE" = builtin ]; then
@@ -1099,7 +1141,7 @@ copy_to_pg() {
   # 逐表的结果里来源是空表的几十行不列（没什么可核对的），别的原样打出来；退出码照 copy-to-postgres 的（pipefail）
   docker run --rm --network "$DOCKER_NETWORK" -v "$DATA_ABS:/data" -e "PGPASSFILE=$PG_PASSFILE" \
     --entrypoint python "$IMAGE" -m app.db copy-to-postgres /data \
-    "postgresql+asyncpg://$PG_USER@$POSTGRES_CONTAINER:5432/$PG_DB" --assume-stopped --work-dir /data "$@" \
+    "postgresql+asyncpg://$PG_USER@$POSTGRES_CONTAINER:5432/$PG_DB" --strict --assume-stopped --work-dir /data "$@" \
     | grep -v '  空表$'
 }
 
@@ -1134,35 +1176,45 @@ cmd_migrate_to_postgres() {
     check_volume_is_ours strict
   fi
   if container_exists "$POSTGRES_CONTAINER"; then check_pg_is_ours; fi
+  container_exists "$CONTAINER_NAME-previous" && die "发现 $CONTAINER_NAME-previous，请先核对上次部署的回退容器。"
   fix_data_owner
   ensure_pg_image
+  decide_microvm
   PG_APPLY_IMAGE=1
   container_exists "$CONTAINER_NAME" && MIGRATE_HAD_APP=1
-  [ "$(container_state "$CONTAINER_NAME")" = running ] && MIGRATE_WAS_RUNNING=1
+  case "$(container_state "$CONTAINER_NAME")" in
+    running) MIGRATE_WAS_RUNNING=1 ;;
+    created|exited|missing) ;;
+    *) die "无法确认原服务可以停机迁移，请先检查容器状态。" ;;
+  esac
 
   say "1/6 停服务（导入要在服务停着时做）"
   stop_app
+  case "$(container_state "$CONTAINER_NAME")" in
+    created|exited|missing) ;;
+    *) die "未确认服务已停止，取消迁移。" ;;
+  esac
   say "2/6 备份 SQLite 库"
   backup_sqlite || migrate_rollback "SQLite 库备份失败"
   say "3/6 起内置 PostgreSQL"
   ( pg_secrets ) || migrate_rollback "没能生成内置 PostgreSQL 的密码"
   record_pg_state migrating || migrate_rollback "没能在数据目录里记下「开始切换」"
   ( start_pg ) || migrate_rollback "内置 PostgreSQL 没起来"
-  # 内置库里要是有东西，只能是上次没切成留下的半份（上面查过名字和数据卷），清空重来。清空之前再核对一遍：库容器、数据卷都是
-  # 这个部署的（start_pg 刚起的也一样）
+  # 初次迁移让严格预检确认目标为空。仅重试本部署未完成的迁移时重建库，遇到其他连接就停止。
   ( check_pg_is_ours && check_volume_is_ours strict ) || migrate_rollback "库的容器或数据卷认不出是这个部署的，没有清空"
-  docker exec "$POSTGRES_CONTAINER" psql -q -U "$PG_USER" -d postgres -v ON_ERROR_STOP=1 \
-    -c "DROP DATABASE IF EXISTS \"$PG_DB\" WITH (FORCE)" -c "CREATE DATABASE \"$PG_DB\" OWNER \"$PG_USER\"" >/dev/null \
-    || migrate_rollback "没能清空内置库里上次留下的数据"
-  say "4/6 先核对（只数行数，不写）"
+  if [ "$state" = migrating ]; then
+    docker exec "$POSTGRES_CONTAINER" psql -q -U "$PG_USER" -d postgres -v ON_ERROR_STOP=1 \
+      -c "DROP DATABASE IF EXISTS \"$PG_DB\"" -c "CREATE DATABASE \"$PG_DB\" OWNER \"$PG_USER\"" >/dev/null \
+      || migrate_rollback "没能清空内置库里上次留下的数据"
+  fi
+  say "4/6 严格预检来源和空目标库"
   copy_to_pg --dry-run || migrate_rollback "核对没过"
-  say "5/6 导入并逐表核对"
+  say "5/6 导入并逐行核对应用数据、断点和待写入记录"
   copy_to_pg || migrate_rollback "导入或核对没过"
   MIGRATE_DEPLOYING=1
-  ops state --set builtin >/dev/null || migrate_rollback "没能在数据目录里记下「已切到内置 PostgreSQL」"
-  say "6/6 按内置 PostgreSQL 起服务"
-  resolve_mode
-  decide_microvm
+  say "6/6 按内置 PostgreSQL 起服务并验证两个存储"
+  MODE=builtin
+  configure_database
   ( deploy_container ) || migrate_rollback "按内置 PostgreSQL 起的服务没通过健康检查"
   echo
   say "已切到内置 PostgreSQL。SQLite 的库文件（agentlab.db、checkpoints.db）原样留在 $DATA_ABS 里、不再使用，"
@@ -1175,13 +1227,14 @@ locate_data() {
   DATA_ABS=""
   if container_exists "$CONTAINER_NAME"; then
     DATA_ABS="$(data_source_of "$CONTAINER_NAME")"
+    [ -n "$DATA_ABS" ] && [ -d "$DATA_ABS" ] || die "无法在本机确认现有容器的 /data 挂载。$WINDOWS_HINT"
     OPS_IMAGE="$(docker inspect -f '{{.Config.Image}}' "$CONTAINER_NAME")"
   fi
   if [ -z "$DATA_ABS" ] && [ -d "$DATA_PATH" ]; then DATA_ABS="$(cd "$DATA_PATH" && pwd -P)"; fi
   MODE="sqlite"
   if [ -n "$DATA_ABS" ] && [ "$(stored_mode)" = builtin ]; then
     MODE="builtin"
-  elif [ -n "$EXTERNAL_DB" ]; then
+  elif [ -n "$EXTERNAL_URL_SET" ]; then
     MODE="external"
   fi
   # 内置库用着、或者切到一半：起停、卸载都要动库的容器，先核对名字（顺带拿到部署编号）

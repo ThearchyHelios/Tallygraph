@@ -82,7 +82,7 @@ conda env create -f environment.yml   # 首次：创建 agentlab 环境并安装
 - 不用 Docker：`./scripts/prod.sh` 构建前端，由后端一并托管页面，缺省一个进程，地址 http://127.0.0.1:8000 。
 - 离线环境：用 `./scripts/package-docker.sh` 打出 Docker 离线包，拷到只装了 Docker Engine 的机器上运行 `./deploy.sh`。
 
-详见[部署](docs/zh-CN/deployment.md)和 [deploy/README.md](deploy/README.md)。应用库缺省是 SQLite、单进程；要多进程，换成 PostgreSQL（见 [PostgreSQL 与多进程](docs/zh-CN/postgresql-and-scaling.md)）。升级前看[升级说明](docs/zh-CN/upgrade-notes.md)。
+标准 Docker 离线包的新站点默认使用 PostgreSQL。Windows Docker Desktop 用户请看 [Windows 部署与迁移](deploy/WINDOWS.md)。源码开发和试用仍可用单进程 SQLite。详见[部署](docs/zh-CN/deployment.md)、[离线部署说明](deploy/README.md)和 [PostgreSQL 与多进程](docs/zh-CN/postgresql-and-scaling.md)。升级前看[升级说明](docs/zh-CN/upgrade-notes.md)。
 
 ## 文档
 
