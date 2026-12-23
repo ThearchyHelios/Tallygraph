@@ -19,7 +19,8 @@ class TrialTests(unittest.TestCase):
         for name in trial.FILES:
             (self.folder / name).write_bytes(b"test")
         (self.folder / "BUILD.json").write_text(json.dumps(dict(
-            platform="linux/amd64", image="agentlab:preview", image_id="fixture", manifest_id="archive")))
+            platform="linux/amd64", image="agentlab:preview", image_id="fixture", manifest_id="archive",
+            version="preview", backend_fingerprint="test-build")))
         self.env = self.folder / "agentlab.env"
         self.example = Path(trial.__file__).with_name("agentlab.env.example").read_text()
         self.env.write_text(self.example)
@@ -43,6 +44,59 @@ class TrialTests(unittest.TestCase):
         with patch.object(trial, "docker") as command, self.assertRaises(ValueError):
             trial.Trial(self.folder)
         command.assert_not_called()
+
+    def test_optional_monitoring_flags_keep_legacy_install_state(self):
+        legacy = "INSTANCE=demo01\nHOST_PORT=18751\nDATA_CLASS=demo\nNETWORK=offline\nSCHEDULER=0\n"
+        self.env.write_text(legacy)
+        app = trial.Trial(self.folder)
+        old_config = dict(row.split("=") for row in legacy.splitlines())
+        self.assertEqual(app.cfg, old_config)
+        self.assertEqual(set(app.features.values()), {"0"})
+        app.state.write_text(json.dumps(dict(owner="f"*32, config=old_config, image="fixture")))
+        with patch.object(trial, "resource", return_value="f"*32):
+            app.owned()
+        self.env.write_text(legacy + "AGENTLAB_MONITORING_SCENARIOS=1\n")
+        with self.assertRaisesRegex(ValueError, "配置或版本"):
+            trial.Trial(self.folder).owned()
+        for bad in ("AGENTLAB_MONITORING_SCENARIOS=true", "AGENTLAB_MONITORING_CASES=2",
+                    "AGENTLAB_CASE_RETRIEVAL=1", "AGENTLAB_CASE_SUGGESTION_MODEL=1",
+                    "AGENTLAB_INVESTIGATION_MODEL=1", "AGENTLAB_MONITORING_INVESTIGATIONS=1\n"
+                    "AGENTLAB_MONITORING_INVESTIGATIONS=0"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.env.write_text(legacy + bad + "\n")
+                trial.config(self.env)
+
+    def test_opt_in_flags_reach_only_application_and_match_health_check(self):
+        features = {"AGENTLAB_MONITORING_INVESTIGATIONS": "1", "AGENTLAB_MONITORING_CASES": "1",
+                    "AGENTLAB_CASE_RETRIEVAL": "1", "AGENTLAB_MONITORING_SCENARIOS": "1"}
+        text = self.example
+        for key in features:
+            text = text.replace(key + "=0", key + "=1")
+        self.env.write_text(text)
+        app = trial.Trial(self.folder)
+        self.assertEqual(app.features, features)
+        with patch.object(trial, "docker") as command, patch.object(trial, "resource", return_value=""), \
+                patch.object(app, "load"), patch.object(app, "check"), patch.object(app, "assert_data_class"), \
+                patch.object(trial.socket, "socket"):
+            app.install("linux/amd64", False)
+        backend, relay = [c.args for c in command.call_args_list if c.args[0] == "run"]
+        for key in features:
+            self.assertIn(key + "=1", backend)
+            self.assertNotIn(key + "=1", relay)
+        self.assertIn("AGENTLAB_SCHEDULER=0", backend)
+        self.assertNotIn("AGENTLAB_INVESTIGATION_MODEL=1", backend)
+        self.assertNotIn("AGENTLAB_CASE_SUGGESTION_MODEL=1", backend)
+        mounts = [{"Destination": "/data", "RW": True, "Type": "volume", "Name": app.volume}]
+        with patch.object(app, "owned"), patch.object(app, "assert_data_class"), \
+                patch.object(trial, "resource", side_effect=[json.dumps(mounts), json.dumps({app.network: {}}), "true"]), \
+                patch.object(trial, "docker", return_value="127.0.0.1:18751") as command, \
+                patch.object(trial, "HTTPConnection") as http, patch("builtins.print"):
+            response = http.return_value.getresponse.return_value
+            response.status = 200
+            response.read.return_value = b'{"status":"ok","service":"agentlab"}'
+            app.check()
+        self.assertEqual(command.call_args.args[:2], ("exec", app.app))
+        self.assertEqual(json.loads(command.call_args.args[-1]), features)
 
     def test_rejects_conflicts_and_implicit_emulation(self):
         app = trial.Trial(self.folder)
@@ -69,6 +123,9 @@ class TrialTests(unittest.TestCase):
         backend, relay = [args for args in calls if args[0] == "run"]
         self.assertIn("AGENTLAB_SCHEDULER=0", backend)
         self.assertIn("AGENTLAB_DISABLE_DOTENV=1", backend)
+        self.assertEqual(set(app.features.values()), {"0"})
+        for key in app.features:
+            self.assertIn(key + "=0", backend)
         self.assertNotIn("-p", backend)
         self.assertIn("127.0.0.1:18751:8000", relay)
         self.assertNotIn("--mount", relay)

@@ -17,6 +17,9 @@ import time
 FILES = {"deploy.sh", "trial.py", "BUILD.json", "image.tar", "agentlab.env.example",
          "analyze-monitoring-snapshot.py", "README.md"}
 LABEL = "io.agentlab.trial"
+REQUIRED_SETTINGS = {"INSTANCE", "HOST_PORT", "DATA_CLASS", "NETWORK", "SCHEDULER"}
+FEATURES = ("AGENTLAB_MONITORING_INVESTIGATIONS", "AGENTLAB_MONITORING_CASES",
+            "AGENTLAB_CASE_RETRIEVAL", "AGENTLAB_MONITORING_SCENARIOS")
 # Docker CLI may otherwise copy the host's proxy settings into a new container.
 PROXY = [item for key in ("http_proxy", "https_proxy", "ftp_proxy", "all_proxy", "no_proxy")
          for name in (key, key.upper()) for item in ("-e", name + "=")]
@@ -45,6 +48,20 @@ async def main():
         await server.serve_forever()
 asyncio.run(main())
 """
+FEATURE_CHECK = """
+import json, os, sys
+from app.monitoring import case_search, cases, investigations, scenario_basis
+expected = json.loads(sys.argv[5])
+actual = {
+    "AGENTLAB_MONITORING_INVESTIGATIONS": investigations.enabled(),
+    "AGENTLAB_MONITORING_CASES": cases.enabled(),
+    "AGENTLAB_CASE_RETRIEVAL": case_search.enabled(),
+    "AGENTLAB_MONITORING_SCENARIOS": scenario_basis.enabled(),
+}
+assert {key: "1" if value else "0" for key, value in actual.items()} == expected
+assert all(os.environ.get(key) == value for key, value in expected.items())
+assert not any(os.getenv(key) == "1" for key in ("AGENTLAB_INVESTIGATION_MODEL", "AGENTLAB_CASE_SUGGESTION_MODEL"))
+"""
 CHECK = """
 from pathlib import Path
 import sqlite3, oracledb, psycopg, duckdb, pymysql, pandas, openpyxl, docx, os, sys
@@ -58,7 +75,7 @@ assert os.environ['AGENTLAB_BUILD'] == sys.argv[2] and source_fingerprint() == s
 assert not any(value for key, value in os.environ.items() if key.lower().endswith('_proxy'))
 if sys.argv[4] == 'offline':
     assert not any(line.split()[1] == '00000000' for line in Path('/proc/net/route').read_text().splitlines())
-"""
+""" + FEATURE_CHECK
 
 
 def verify(folder: Path) -> dict:
@@ -92,8 +109,13 @@ def config(path: Path) -> dict[str, str]:
         if key in values:
             raise ValueError("配置项重复。")
         values[key] = value
-    if (set(values) != {"INSTANCE", "HOST_PORT", "DATA_CLASS", "NETWORK", "SCHEDULER"}
-            or not re.fullmatch(r"[a-z][a-z0-9-]{1,30}", values["INSTANCE"])
+    if not REQUIRED_SETTINGS <= values.keys() <= REQUIRED_SETTINGS.union(FEATURES):
+        raise ValueError("缺少必要配置或包含未知项。请按随包模板填写。")
+    if any(values.get(key, "0") not in {"0", "1"} for key in FEATURES):
+        raise ValueError("监控功能开关只能填写 0 或 1。")
+    if values.get("AGENTLAB_CASE_RETRIEVAL") == "1" and values.get("AGENTLAB_MONITORING_CASES") != "1":
+        raise ValueError("案例检索需要先开启案例功能 AGENTLAB_MONITORING_CASES=1。")
+    if (not re.fullmatch(r"[a-z][a-z0-9-]{1,30}", values["INSTANCE"])
             or not re.fullmatch("[0-9]{4,5}", values["HOST_PORT"])
             or not 1024 <= int(values["HOST_PORT"]) <= 65535
             or values["NETWORK"] not in {"offline", "approved"}
@@ -132,6 +154,9 @@ class Trial:
         self.folder = folder
         self.state = folder / ".trial-state.json"
         self.cfg = config(folder / "agentlab.env")
+        # Older .trial-state.json files store exactly five keys. Compare them
+        # unchanged during upgrade and apply defaults only to the new container.
+        self.features = {key: self.cfg.get(key, "0") for key in FEATURES}
         self.app = "agentlab-trial-" + self.cfg["INSTANCE"]
         self.relay = self.app + "-local"
         self.volume = self.app + "-data"
@@ -209,7 +234,8 @@ class Trial:
         docker(*run, "--name", self.app, "--network", self.network, *([] if self.offline else publish),
                "--mount", f"type=volume,src={self.volume},dst=/data",
                "-e", "AGENTLAB_DISABLE_DOTENV=1", "-e", "AGENTLAB_WORKERS=1",
-               "-e", "AGENTLAB_SCHEDULER=" + self.cfg["SCHEDULER"], self.image)
+               "-e", "AGENTLAB_SCHEDULER=" + self.cfg["SCHEDULER"],
+               *(arg for key, value in self.features.items() for arg in ("-e", f"{key}={value}")), self.image)
         if self.offline:
             docker(*run, "--name", self.relay, "--network", "bridge", *publish,
                    "--read-only", "--init", "--tmpfs", "/data", "--no-healthcheck",
@@ -245,10 +271,11 @@ class Trial:
         else:
             raise RuntimeError("服务尚未就绪，请核对 Docker 资源和架构后重试 check。")
         docker("exec", self.app, "python", "-c", CHECK, self.cfg["SCHEDULER"],
-               self.build["version"], self.build["backend_fingerprint"], self.cfg["NETWORK"])
+               self.build["version"], self.build["backend_fingerprint"], self.cfg["NETWORK"], json.dumps(self.features))
         print(self.image, self.platform, f"http://127.0.0.1:{self.port}/")
         print("健康检查、前端、源码指纹、持久卷、数据库与文件驱动检查通过。")
         print("网络", self.cfg["NETWORK"], "调度", self.cfg["SCHEDULER"], "通知默认关闭。")
+        print("已启用监控功能", "、".join(key for key, value in self.features.items() if value == "1") or "无")
         print("驱动加载不能证明容器可访问现场数据库。请在数据源页另做获准的只读连接测试。")
 
     def stop(self):
