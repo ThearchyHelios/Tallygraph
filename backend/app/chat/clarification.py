@@ -1,0 +1,111 @@
+"""Resolve a short reply against just the preceding server-owned question.
+
+A choice refers to the displayed ordering and the exact metric revision. The
+caller checks permissions again before any use, including retries and reruns.
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, replace
+from datetime import date
+import re
+from typing import Any
+import unicodedata
+
+from app.chat.period import Period, grouping_conflict, period_reply, resolve_period
+
+
+@dataclass(frozen=True)
+class Subject:
+    question: str
+    period: Period
+    selected: tuple[str, int] | None = None
+    options: tuple[str, ...] = ()
+    candidates: tuple[tuple[str, int], ...] = ()
+
+    def dump(self) -> dict[str, Any]:
+        raw = asdict(self)
+        for key in ("start", "end"):
+            if value := raw["period"][key]:
+                raw["period"][key] = value.isoformat()
+        return raw
+
+    @classmethod
+    def load(cls, raw: dict[str, Any]) -> Subject:
+        p = raw["period"]
+        return cls(raw["question"], Period(
+            date.fromisoformat(p["start"]) if p["start"] else None,
+            date.fromisoformat(p["end"]) if p["end"] else None,
+            p["grain"], p["reason"], tuple(p["options"])),
+            tuple(raw["selected"]) if raw["selected"] else None,
+            tuple(raw["options"]), tuple((k, v) for k, v in raw["candidates"]))
+
+    def amend(self, answer: str, today: date) -> Subject | None:
+        """None starts afresh. Retain unanswered constraints, never a guessed choice."""
+        text = unicodedata.normalize("NFKC", answer).strip().rstrip("。?!").strip()
+        labels = self.period.options if self.period.reason else self.options
+        ordinal = _ORDINAL.fullmatch(text)
+        if ordinal:
+            number = ordinal[1]
+            index = int(number) if number.isdigit() else "零一二三四五六七八九十".index(number)
+            if not 1 <= index <= len(labels):
+                return self if labels else None
+            text = unicodedata.normalize("NFKC", labels[index - 1])
+        if self.candidates and not self.period.reason:
+            for label, candidate in zip(self.options, self.candidates):
+                if text == unicodedata.normalize("NFKC", label):
+                    return replace(self, selected=candidate, options=(), candidates=())
+        if (self.period.reason or self.options) and _UNSURE.fullmatch(text):
+            return self
+        if text not in labels and not period_reply(text):
+            return None
+        edit = resolve_period(text, today)
+        if not (edit.start or edit.end or edit.reason or edit.grain):
+            return None
+        before = self.period
+        start, end = edit.start, edit.end
+        if not start and not end:
+            start, end = before.start, before.end
+        elif start == end and (before.start is None) != (before.end is None):
+            start, end = before.start or start, before.end or end
+        if start and end and start > end:
+            return self
+        grain = edit.grain or before.grain
+        if edit.reason:
+            after = replace(edit, start=start, end=end, grain=grain)
+        elif before.reason and not (start and end):
+            after = replace(before, grain=grain, start=start, end=end)
+        else:
+            after = Period(start, end, grain)
+        if not after.reason and after.start and after.end and not after.grain:
+            after = grouping_conflict(self.question, after.start, after.end) or after
+        return replace(self, period=after)
+
+
+_ORDINAL = re.compile(r"(?:我?选(?:择)?)?第?([一二三四五六七八九十]|\d{1,2})(?:个|项|种|条)?")
+_UNSURE = re.compile(r"(?:随便|都可以|哪个都行|你决定|不知道|不确定|不清楚|都行|都要|嗯|好的?)")
+
+
+def reply(previous: dict[str, Any] | None, answer: str, today: date) -> Subject | None:
+    if previous:
+        amended = Subject.load(previous).amend(answer, today)
+        if amended:
+            return amended
+    if _ORDINAL.fullmatch(answer.strip().rstrip("。！？?!")) and "第" in answer:
+        return Subject(answer, Period(reason="没有可用的上次选项，请重新说明指标和时间范围。"))
+    return None
+
+
+def require_period(subject: Subject) -> Subject:
+    """Ask for missing information for a single known calendar metric."""
+    p = subject.period
+    if p.reason:
+        return subject
+    if not (p.start and p.end):
+        p = replace(p, reason="你想看哪段时间的数据？", options=("近7天", "上周", "本月至今"))
+    elif not p.grain and re.search(r"趋势|走势", subject.question):
+        p = replace(p, reason="你希望按什么时间粒度统计？", options=("按天", "按周", "按月"))
+    return replace(subject, period=p)
+
+
+def scope_changed(question: str) -> Subject:
+    return Subject(question, Period(reason="数据范围已改变，请在新范围内重新说明指标和时间。"))

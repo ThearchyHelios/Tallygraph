@@ -182,6 +182,14 @@ export interface TurnMeta {
   scope?: ScopeSource[]
   /** 这一轮以助手反问收尾（answer 列里是助手问的那句话，不是答案）：刷新之后照样标「助手反问」，不当成没查库的回答 */
   asked?: true | { question?: string; options?: string[] }
+  questionScope?: {
+    start: string
+    end: string
+    grain?: 'total' | 'hour' | 'day' | 'week' | 'month' | 'quarter' | 'year' | null
+    metric_name?: string
+    metric_version?: number
+    unit?: string
+  }
   /** 这一轮助手查看过的表（look 事件原样，look §2.5.8）：下一轮服务端据此写「上一轮查看过」，追问时直接点名查看 */
   looks?: LookEvent[]
   /**

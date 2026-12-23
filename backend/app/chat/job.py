@@ -52,7 +52,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.chat import log as turn_log
-from app.chat import record
+from app.chat import clarification, meaning, record
 from app.chat.drive import TurnDriver
 from app.core import job_runtime as runtime
 from app.db.base import SessionLocal, current_owner, utcnow
@@ -140,10 +140,12 @@ class ChatDriver(TurnDriver):
     def __init__(self, execution: ChatTurnExecution, *, question: str, datasource_ids: list[str]) -> None:
         super().__init__(question, datasource_ids=datasource_ids, on_phase=execution.on_phase)
         self.execution = execution
-        from app.chat import meaning
-
-        self.period = meaning.question_period(question, meaning.business_day(
-            (getattr(execution, "request", None) or {}).get("anchor_ms")))
+        request = getattr(execution, "request", None) or {}
+        state = request.get("business")
+        self.subject = clarification.Subject.load(state) if state else clarification.Subject(
+            question, meaning.question_period(question, meaning.business_day(request.get("anchor_ms"))))
+        self.question = self.subject.question
+        self.period = self.subject.period
         self.question_scope = meaning.bounds(self.period)
         self.published_ops: list[dict[str, Any]] | None = None
         self._thinking = ""
@@ -490,7 +492,8 @@ class ChatTurnExecution(runtime.JobRun):
         retry = self.mode in AUTO_RETRY_MODES
         graph = row.graph if policy.has_nodes(row.graph) else None
         if not self.request.get("follow"):
-            if self.mode in ("ask", "retry", "escalate") and await self._published(driver):
+            if (self.mode in ("ask", "retry", "escalate") and not self.request.get("business")
+                    and await self._published(driver)):
                 await self._conclude()
                 return
             if await self._needs_choice(driver):
@@ -508,7 +511,7 @@ class ChatTurnExecution(runtime.JobRun):
                 await self.save(graph=graph)
             await driver.drive(graph=graph, retry=False)
         elif self.mode in ("retry", "escalate"):
-            await driver.drive(instruction=str(self.request.get("instruction") or row.question),
+            await driver.drive(instruction=str(self.request.get("instruction") or driver.question),
                                base_graph=graph if self.request.get("base") else None)
         else:
             await driver.drive()
@@ -539,27 +542,44 @@ class ChatTurnExecution(runtime.JobRun):
         return True
 
     async def _needs_choice(self, driver: ChatDriver) -> bool:
+        from dataclasses import replace
         from app.chat import metric_choice
-        from app.db.base import SessionLocal
 
-        if driver.period.reason:
-            driver.turn.path = "asked"
-            driver.turn.asked = {"question": driver.period.reason, "options": list(driver.period.options)}
-            return True
-        if not driver.question_scope:
+        subject = driver.subject
+        p = subject.period
+        if not (p.reason or driver.question_scope or p.grain or subject.selected or subject.candidates):
             return False
         async with SessionLocal() as session:
-            choice = await metric_choice.choose(session, driver.question, driver.datasource_ids)
-        if choice.question:
+            choice = await metric_choice.choose(session, subject.question, driver.datasource_ids,
+                                                selected=subject.selected)
+        reason, options = choice.question, choice.options
+        if choice.metric:
+            if choice.metric.date_column:
+                subject = clarification.require_period(subject)
+                if subject.period.grain or "标准指标" in subject.question or subject.selected:
+                    subject = replace(subject, selected=(choice.metric.id, choice.metric.version))
+            elif driver.question_scope:
+                reason = "这个指标没有确认业务日期，请选择带日期口径的指标。"
+        if subject.candidates and set(subject.candidates) != set(choice.candidates):
+            reason, options = metric_choice.UNAVAILABLE, ()
+        if choice.candidates and options:
+            subject = replace(subject, options=options, candidates=choice.candidates)
+        if subject.period.reason and (not reason or options):
+            reason, options = subject.period.reason, subject.period.options
+        if options or (not reason and (subject.selected or driver.question_scope)):
+            self.request = {**self.request, "business": subject.dump()}
+            await self._job(request=self.request)
+        if reason:
             driver.turn.path = "asked"
-            driver.turn.asked = {"question": choice.question, "options": list(choice.options)}
+            driver.turn.asked = {"question": reason, "options": list(options)}
             return True
-        if choice.metric and (driver.period.grain or "标准指标" in driver.question):
-            if not choice.metric.date_column:
-                driver.turn.path = "asked"
-                driver.turn.asked = {"question": "这个指标没有确认业务日期，请选择带日期口径的指标。"}
-                return True
+        if choice.metric and subject.selected:
             driver.question_scope = metric_choice.bind(driver.question_scope, choice.metric)
+        if self.request.get("amended") and driver.question_scope:
+            period = driver.question_scope
+            grain = meaning.GRAINS.get(period["grain"], "")
+            driver.question += (f"（已确认：{period.get('metric_name', '')} "
+                                f"{period['start']} 至 {period['end']} {grain}）")
         return False
 
     async def _conclude(self) -> None:
@@ -1008,6 +1028,10 @@ async def _busy(session: AsyncSession, conversation_id: str, *, besides: str | N
     return any(stage != "waiting" for job_id, stage in rows if job_id != besides)
 
 
+def _same_scope(request: dict[str, Any], scope: list[dict[str, str]]) -> bool:
+    return {s["id"] for s in request.get("scope") or []} == {s.get("id") for s in scope}
+
+
 async def _scope(session: AsyncSession, ids: list[str] | None) -> list[dict[str, str]]:
     """限定的数据源 → [{id, name}]（名字跟着存：库删了之后，这一轮查的是谁还得说得出来）。认 id 和名字。"""
     from app.db.models import DataSource
@@ -1144,6 +1168,24 @@ async def _claim(session: AsyncSession, *, conversation: Any, question: str, dat
     if retry_of is None:
         scope = await _scope(session, datasource_ids)
         row = await new_turn(session, conversation, question)
+        # Only the immediately preceding server job can supply choices. A
+        # client-editable turn or a switch of actor/scope breaks the chain.
+        prior_id = await session.scalar(select(ConversationTurn.id).where(
+            ConversationTurn.conversation_id == conversation.id, ConversationTurn.seq < row.seq
+        ).order_by(ConversationTurn.seq.desc()).limit(1))
+        previous = await session.get(ChatTurnJob, prior_id) if prior_id else None
+        prior = None
+        anchor = now_ms
+        same_scope = True
+        if previous and previous.actor == actor and previous.status == "succeeded":
+            prior = previous.request.get("business")
+            same_scope = _same_scope(previous.request, scope)
+            anchor = previous.request.get("anchor_ms") or now_ms
+        amended = clarification.reply(prior, question, meaning.business_day(anchor))
+        if amended and not same_scope:
+            amended = clarification.scope_changed(question)
+        if amended:
+            request.update(business=amended.dump(), amended=True, anchor_ms=anchor)
         norm_depth = str(depth or "").strip().lower()
         if norm_depth == "auto" or (auto_route and norm_depth in ("", "fast")):
             clean_depth, route_reason = classify_question_depth(
@@ -1197,8 +1239,13 @@ async def _claim(session: AsyncSession, *, conversation: Any, question: str, dat
             request["depth"] = effective_depth
         if route_reason:
             request["route_reason"] = route_reason
-        scope = await _scope(session, datasource_ids) if datasource_ids is not None else list(meta.get("scope") or [])
+        saved = job.request if job and "scope" in job.request else meta
+        scope = await _scope(session, datasource_ids) if datasource_ids is not None else list(saved.get("scope") or [])
         request["scope"] = scope
+        if job and job.actor == actor and _same_scope(job.request, scope) and job.request.get("business"):
+            request.update(business=job.request["business"], amended=job.request.get("amended", False))
+        elif job and job.request.get("amended"):
+            request["business"] = clarification.scope_changed(row.question).dump()
         run_id = turn_run_id(row)
         run = await session.get(Run, run_id) if run_id else None
         attempts = list(meta.get("attempts") or [])

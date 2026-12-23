@@ -347,12 +347,46 @@ export function ChatPage() {
         renderTurnActions={(t) => {
           const turn = turns?.find((x) => x.id === t.id)
           if (!currentId || !turn) return null
+          const asked = turn.meta?.asked
+          const options = asked && asked !== true && Array.isArray(asked.options)
+            ? asked.options.filter((x) => typeof x === 'string' && x.trim()) : []
+          if (turn.asked && t.id === lastId && !trashed && options.length) {
+            const changed = (turn.scope ?? []).map((x) => x.id).sort().join() !== scope.map((x) => x.id).sort().join()
+            return (
+              <div role="group" aria-label="确认统计条件" className="mt-2 flex flex-wrap items-center gap-2 text-xs">
+                {changed ? <span className="text-dim">数据范围已改变，请在新范围内重新提问。</span> : (
+                  <>
+                    {options.map((option) => (
+                      <button type="button" key={option}
+                        className="max-w-full break-words rounded-md border px-3 py-1.5 text-left hover:bg-soft disabled:opacity-50"
+                        disabled={!!busy || !!blocked || !!draft.trim()} onClick={() => void send(option)}>
+                        {option}
+                      </button>
+                    ))}
+                    <span className="text-faint">也可以直接输入你的条件</span>
+                  </>
+                )}
+              </div>
+            )
+          }
+          const applied = turn.meta?.questionScope
+          const grouping = applied?.grain && ({
+            total: '整个区间合计', hour: '按小时', day: '按天', week: '按周（周一开始）',
+            month: '按月', quarter: '按季度', year: '按年',
+          })[applied.grain]
           // 轮次底部：口径账本的摘要和动作（交付了的轮次才有：封存后在后台比对，见 run/LedgerTurn），再是异动归因/事后核查与补救动作
           const doneWithRun = turn.phase === 'done' && !!turn.run?.id && !turn.asked
           const canAttr = doneWithRun && !!turn.serverId
           if (!doneWithRun && !hasRemedies(turn)) return null
           return (
             <>
+              {doneWithRun && applied && turn.meta?.queries ? (
+                <div aria-label="本次统计条件" className="my-2 flex flex-wrap gap-x-3 gap-y-1 text-xs text-dim">
+                  <span>{applied.start} 至 {applied.end}</span>
+                  {grouping && <span>{grouping}</span>}
+                  {applied.metric_name && <span>{applied.metric_name} · 版本 {applied.metric_version}</span>}
+                </div>
+              ) : null}
               {doneWithRun && <LedgerTurn runId={turn.run!.id} runClass={turn.run!.run_class} done readOnly={!!trashed} />}
               {canAttr && (
                 <ChatTurnAttributionBar
