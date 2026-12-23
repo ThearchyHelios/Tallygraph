@@ -30,7 +30,9 @@ const button = name => page.getByRole('button', {name, exact: typeof name === 's
 const tab = name => page.getByRole('navigation', {name: '业务建模工作流步骤'}).getByRole('button', {name}).click()
 const body = () => page.locator('body').innerText()
 async function act(method, suffix, action) {
-  const response = page.waitForResponse(r => r.request().method() === method && r.url().endsWith(suffix))
+  const inference = process.env.AGENTLAB_WATCH_LIVE_MODEL && /\/(suggest|parse-nl)$/.test(suffix)
+  const response = page.waitForResponse(r => r.request().method() === method && r.url().endsWith(suffix),
+    inference ? {timeout: 36000} : {})
   await action()
   const res = await response
   const data = await res.json()

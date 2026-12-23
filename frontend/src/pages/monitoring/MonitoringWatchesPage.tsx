@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Link, useNavigate, useSearchParams } from 'react-router-dom'
+import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import {
   Activity,
   Archive,
@@ -22,6 +22,7 @@ import { buildDraftConfigFromForm, defaultsFor, hasSecondThreshold, isRange, wat
 import { get } from '../../api/http'
 import { useAuth, atLeast, loginOn } from '../../store/auth'
 import { WatchSchedule } from './WatchSchedule'
+import { WatchAdjustmentPanel } from './WatchAdjustmentPanel'
 import { baselines, WatchSummary, conditionText } from './WatchSummary'
 import type {
   MonitoringObservation,
@@ -106,6 +107,7 @@ type DefinitionSelection = {metric_key: string; name: string; caption: string; e
 
 export function MonitoringWatchesPage() {
   const navigate = useNavigate()
+  const location = useLocation()
   const me = useAuth(s => s.me)
   const advanced = !loginOn(me) || atLeast(me, 'builder')
   const [searchParams, setSearchParams] = useSearchParams()
@@ -134,6 +136,7 @@ export function MonitoringWatchesPage() {
   const [nlPrompt, setNlPrompt] = useState('')
   const [nlResult, setNlResult] = useState<NLWatchParseResult | null>(null)
   const [nlBusy, setNlBusy] = useState(false)
+  const [adjusted, setAdjusted] = useState(false)
   const [form, setFormState] = useState<WatchFormState>(defaultsFor)
   const [saving, setSaving] = useState(false)
   const [editingWatch, setEditingWatch] = useState<MonitoringWatch | null>(null)
@@ -211,6 +214,7 @@ export function MonitoringWatchesPage() {
     setNlResult(null)
     setNlPrompt('')
     setNlBusy(false)
+    setAdjusted(false)
     setForm(defaultsFor())
     setCreateTab('nl')
   }, [setForm])
@@ -229,13 +233,30 @@ export function MonitoringWatchesPage() {
   useEffect(() => {
     const fromCheck = searchParams.get('from_check')
     const ref = searchParams.get('definition')
-    if (!fromCheck && searchParams.get('create') !== '1') return
+    const edit = searchParams.get('edit')
+    const create = searchParams.get('create') === '1'
+    if (!fromCheck && !create && edit === null) return
     const next = new URLSearchParams(searchParams)
-    for (const field of ['from_check', 'definition', 'create']) next.delete(field)
-    setSearchParams(next, { replace: true })
+    for (const field of ['from_check', 'definition', 'create', 'edit']) next.delete(field)
+    setSearchParams(next, { replace: true, state: null })
     resetEditor()
+    setCreateOpen(false)
+    if (typeof location.state?.requirement === 'string') setNlPrompt(location.state.requirement)
     const sequence = opening.current
     const openDraft = async () => {
+      if (edit !== null) {
+        if (!edit || create || fromCheck || ref !== null) throw new Error('请只选择一条现有监控进行编辑。')
+        const [watch, enabled] = await Promise.all([monitoringApi.getWatch(edit), monitoringApi.listEnabledMetrics()])
+        if (sequence !== opening.current) return
+        const metric = enabled.items.find(m => m.key === watch.metric_key)
+        if (!metric || watch.state === 'archived') throw new Error('这条监控暂时不可编辑，请重新选择。')
+        setSelectedWatchId(watch.id)
+        setEditingWatch(watch)
+        setForm(watchForm(watch, metric.unit, true))
+        setCreateTab('form')
+        setCreateOpen(true)
+        return
+      }
       if (fromCheck && ref !== null) throw new Error('请从检查单或已选口径中的一处发起跟踪。')
       if (fromCheck) {
         const res = await monitoringApi.getWatchDraftFromCheck(fromCheck)
@@ -258,7 +279,7 @@ export function MonitoringWatchesPage() {
     void openDraft().catch(e => {
       if (sequence === opening.current) setDirectoryError(e instanceof Error ? e.message : '暂时无法获取跟踪对象。')
     })
-  }, [searchParams, setSearchParams, resetEditor, setForm])
+  }, [location.state, searchParams, setSearchParams, resetEditor, setForm])
 
   const openEditModal = (watch: MonitoringWatch) => {
     resetEditor()
@@ -359,7 +380,7 @@ export function MonitoringWatchesPage() {
           const v = await monitoringApi.createWatchVersion(saved.id, {
             expected_revision: saved.revision,
             config: draft_config,
-            note: editingWatch ? '调整跟踪规则' : origin ? '从检查单建立跟踪' :
+            note: adjusted ? '核对 AI 建议后手动调整规则' : editingWatch ? '调整跟踪规则' : origin ? '从检查单建立跟踪' :
               nlResult ? '核对自然语言建议后建立跟踪' : '首次建立跟踪',
           })
           toast.ok(`已保存 v${v.version}，请回放核对后再切换。当前生效版本保持不变。`)
@@ -906,6 +927,11 @@ export function MonitoringWatchesPage() {
         }
       >
         <fieldset disabled={saving || nlBusy} className="flex min-w-0 flex-col gap-4">
+          {editingWatch && (
+            <WatchAdjustmentPanel key={editingWatch.id} watch={editingWatch} form={form}
+              requirement={nlPrompt} unit={selectedMetricObj?.unit ?? ''} onBusy={setNlBusy}
+              onApply={next => { setAdjusted(true); setForm(next) }} />
+          )}
           {!editingWatch && !origin && !selection && (
             <div className="flex gap-2 border-b pb-2">
               <button
@@ -940,6 +966,7 @@ export function MonitoringWatchesPage() {
               </label>
               <textarea
                 className="field min-h-20 text-xs"
+                aria-label="业务监控需求"
                 value={nlPrompt}
                 disabled={nlBusy || saving}
                 onChange={(e) => {

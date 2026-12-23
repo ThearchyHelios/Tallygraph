@@ -1010,13 +1010,19 @@ async def parse_nl_watch_draft(
 
     # Optional real LLM refinement (strictly bounded, never overwrites safety locks!)
     parser_source = "deterministic_parser"
-    chat_model, model_meta = await resolve_monitoring_llm(session, injected_model=injected_model)
+    # Some providers count intermediate reasoning toward the output ceiling.
+    # Leave room for the complete list, even on an ambiguous request.
+    chat_model, model_meta = await resolve_monitoring_llm(
+        session, model_spec={"max_tokens": 3072, "temperature": 0}, injected_model=injected_model,
+    )
     meter = Meter()
     if chat_model is not None:
         try:
             avail_brief = [{"key": m.key, "name": m.name, "unit": m.unit, "dims": [d.get("key") for d in (m.dimensions or []) if isinstance(d, Mapping)]} for m in enabled_metrics[:25]]
             sys_p = (
                 "将用户的自然语言指标监控需求整理为建议名称、描述和额外待确认歧义（不要开启通知或直接上线）。"
+                "名称不超过 40 字，描述不超过 100 字。最多提出三个关键问题，每个问题不超过 60 字。"
+                "只给出简短业务用语，不要展示技术标识或分析过程。"
                 "只返回 JSON：{\"name\": string, \"description\": string, \"extra_ambiguities\": [{\"field\": string, \"question\": string}]}"
             )
             with metering(meter):
@@ -1024,6 +1030,9 @@ async def parse_nl_watch_draft(
                     SystemMessage(content=sys_p),
                     HumanMessage(content=f"需求：{text}\n候选指标：{json.dumps(avail_brief, ensure_ascii=False)}"),
                 ])
+            if (getattr(resp, "response_metadata", None) or {}).get("finish_reason") == "length":
+                model_meta["fallback_reason"] = "truncated"
+                raise ValueError("模型返回的监控建议不完整。")
             llm_obj = _extract_json_object(getattr(resp, "content", resp))
             suggested_name = str(llm_obj.get("name") or "").strip()
             suggested_desc = str(llm_obj.get("description") or "").strip()
@@ -1035,6 +1044,7 @@ async def parse_nl_watch_draft(
                     })
             parser_source = "llm_assisted"
         except Exception:  # noqa: BLE001
+            model_meta.setdefault("fallback_reason", "unavailable_or_invalid")
             suggested_name = ""
             suggested_desc = ""
     else:

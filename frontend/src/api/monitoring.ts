@@ -17,6 +17,16 @@ export interface SemanticMetricSummary {
   dimensions?: Array<{ key: string; label?: string; column?: string; entity_key?: string }>
 }
 
+export type WatchAdjustment = { evidence: string } & (
+  { field: 'cron'; value: string } |
+  { field: 'threshold' | 'upper' | 'recover_threshold' | 'consecutive' | 'recover_periods'; value: number }
+)
+export interface WatchAdvice {
+  source: 'unavailable' | 'assisted'
+  unclear: boolean
+  changes: WatchAdjustment[]
+}
+
 export interface MonitoringWatchVersion {
   id: string
   watch_id: string
@@ -988,8 +998,8 @@ export const monitoringApi = {
     get<{ items: SemanticMetricSummary[]; total: number; restricted?: boolean }>('/monitoring/metrics'),
 
   // Watches
-  listWatches: (params?: { metric_key?: string; state?: string; limit?: number }) =>
-    get<{ items: MonitoringWatch[]; has_more: boolean }>(`/monitoring/watches${qs(params ?? {})}`),
+  listWatches: (params?: { metric_key?: string; state?: string; limit?: number; cursor?: string }) =>
+    get<{ items: MonitoringWatch[]; has_more: boolean; next_cursor?: string | null }>(`/monitoring/watches${qs(params ?? {})}`),
   getWatch: (watchId: string) => get<MonitoringWatch>(`/monitoring/watches/${encodeURIComponent(watchId)}`),
   getMetricContext: (metricKey: string, search?: string) =>
     get<MetricMonitoringContext>(
@@ -1001,6 +1011,9 @@ export const monitoringApi = {
     ),
   parseNLWatch: (prompt: string, preferred_metric_key?: string) =>
     post<NLWatchParseResult>('/monitoring/watches/parse-nl', { prompt, preferred_metric_key }),
+  suggestWatchChanges: (watch: MonitoringWatch, prompt: string) =>
+    post<WatchAdvice>(`/monitoring/watches/${encodeURIComponent(watch.id)}/suggest`,
+      { prompt, expected_revision: watch.revision }),
   getWatchDraftFromCheck: (runId: string) =>
     get<WatchDraftFromCheckResult>(`/monitoring/checks/${encodeURIComponent(runId)}/watch-draft`),
   previewWatchDraft: (config: Record<string, unknown>, fromCheckRunId?: string) =>

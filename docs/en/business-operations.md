@@ -83,3 +83,9 @@ Builders can review authorized watches and health in Management. Administrators 
 Select up to fifty drafts. Review previous and proposed values, scope and checks per run. The batch commits together without creating versions, starting schedules or sending notifications. A stale revision requires a fresh preview. Review the last ten batches and undo drafts without later changes. Create a version, replay and activate each watch separately.
 
 Start with two timeouts of 45 seconds, recommend 70 seconds and override to 55. Preview, save, reopen and undo. Both should return to 45 seconds. An intervening edit to one draft must block the entire batch.
+
+## Adopting individual watch suggestions
+
+Describe the intended time, threshold or duration in the existing watch editor. The service extracts literal values and asks the model to disambiguate. Select individual changes, review the units and values and save a new version. Opening the editor and requesting suggestions do not activate a watch or send notifications.
+
+Propose three changes and accept two. Reopen to confirm the third field, budget, recipients and scope remain intact. Truncation, ambiguity or stale revisions require manual review or a fresh attempt. Basic parsing for new watches is distinguished from model suggestions.

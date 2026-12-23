@@ -282,6 +282,11 @@ class WatchParseNLIn(BaseModel):
     preferred_metric_key: str | None = None
 
 
+class WatchAdjustmentIn(BaseModel):
+    prompt: str = Field(min_length=2, max_length=2000)
+    expected_revision: int = Field(ge=1)
+
+
 class FollowUpAskIn(BaseModel):
     question: str = Field(min_length=1, max_length=1000)
     allow_live_exploration: bool = False
@@ -978,6 +983,31 @@ async def api_get_watch(
     if deps.restricted() and detail.get("owner") != deps.current_principal().username:
         raise CodedHTTPException(403, "没有权限查看该监控任务", "watch_forbidden")
     return _watch_view(detail)
+
+
+@router.post("/watches/{watch_id}/suggest", dependencies=[Depends(_require_watch_access)])
+async def suggest_watch_adjustments(
+    watch_id: str, payload: WatchAdjustmentIn, session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    from app.db.models_metrics import SemanticMetric
+    from app.monitoring.watch_adjustment import suggest_adjustments
+
+    async def current_watch():
+        detail = await api_get_watch(watch_id, session)
+        if detail["revision"] != payload.expected_revision or "save_version" not in detail["allowed_actions"]:
+            raise CodedHTTPException(409, "监控已变更，请重新打开并核对当前规则。", "watch_changed")
+        return detail
+
+    detail = await current_watch()
+    unit = await session.scalar(select(SemanticMetric.unit).where(SemanticMetric.key == detail["metric_key"]))
+    config = detail.get("draft_config") or detail.get("latest_version_detail") or {}
+    # Release the read transaction while waiting for inference. Validate again before disclosing suggestions.
+    await session.rollback()
+    result = await suggest_adjustments(session, prompt=payload.prompt, config=config, unit=unit or "")
+    await session.rollback()
+    await _require_watch_access(watch_id, session)
+    await current_watch()
+    return result
 
 
 @router.patch("/watches/{watch_id}", dependencies=[Depends(_require_watch_access)])

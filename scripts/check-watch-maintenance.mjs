@@ -1,6 +1,7 @@
 // Browser checks use the same isolated workbook, watch and HTTP session as the modeling journey.
 import assert from 'node:assert/strict'
 import {join} from 'node:path'
+import {checkWatchAdjustment} from './check-watch-adjustment.mjs'
 
 export async function checkWatchMaintenance({page, act, button, draft, url, out, scene, id}) {
   const base = url + '/api/monitoring/watches'
@@ -115,10 +116,14 @@ export async function checkWatchMaintenance({page, act, button, draft, url, out,
   await button('设为全量范围').click()
   assert(await save.isEnabled())
 
-  // Offline parsing uses the deterministic fallback. No model or notification channel is configured.
+  // An unrecognized metric must remain unset, including when the optional live model is enabled.
   await button('自然语言起草').click()
   await page.locator('textarea').first().fill('每月对比尚未建立的观展人数，下降时提醒')
   const unknown = await act('POST', '/watches/parse-nl', () => button('AI 生成结构化草稿').click())
+  if (process.env.AGENTLAB_WATCH_LIVE_MODEL) {
+    assert.equal(unknown.parser_source, 'llm_assisted')
+    assert.equal(unknown.model_meta.model_name, process.env.AGENTLAB_WATCH_LIVE_MODEL)
+  }
   assert.equal(unknown.metric_key, '')
   await id('watch-confirm').waitFor()
   assert.equal(await metric.inputValue(), '')
@@ -140,4 +145,5 @@ export async function checkWatchMaintenance({page, act, button, draft, url, out,
   assert(!(await picker.locator('option:checked').innerText()).includes(metric_key))
   await nav.getByRole('link', {name: '我的监控', exact: true}).click()
   await nav.getByRole('link', {name: '归因方案', exact: true}).waitFor()
+  await checkWatchAdjustment({page, act, button, read, second, path, route, out, scene})
 }
