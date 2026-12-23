@@ -2,7 +2,7 @@ English | [Simplified Chinese](../zh-CN/monitoring-evidence.md)
 
 # Verify attribution from a monitoring check
 
-Read the [M06 through M10 validation record and limits](monitoring-validation.md).
+Read the [monitoring validation record and limits](monitoring-validation.md).
 
 In Monitoring, choose the metric, complete object scope and two reporting periods. Check the numerator, denominator, deductions, business calendar and independent calculation before inspecting the attribution. Reassessment creates a separate run under the chosen definition and preserves the original report. Without a stable source version, a reassessment reads currently available data and later backfills can change the result.
 
@@ -30,8 +30,8 @@ Refresh after any role, source grant or field policy change. Old links, chats, j
 
 After reassessment, choose **Compare original check** to view both runs' scopes, periods, readings and definitions. Comparison reloads the original under the current identity and stops if source access is unavailable. Invalid reports cannot support new watches, further investigations or adoption of an action. Reload after identity, role or group changes. Returning to the window also triggers verification.
 
-- An upgraded M06 database retains originals with a historical notice. Reassess under the original rules if the required verification inputs are complete.
-- Some early V2 development bundles lack a connection revision. Rerun the check if source ownership cannot be established. A changed upload batch leaves the older report view-only. Replacing the connection, revoking authorization, disabling the source or losing the watch execution identity prevents reuse.
+- After a database upgrade, reports that lack per-claim evidence retain their original content with a historical notice. Reassess under the original rules if the required verification inputs are complete.
+- Some V2 evidence bundles lack a connection revision. Rerun the check if source ownership cannot be established. A changed upload batch leaves the older report view-only. Replacing the connection, revoking authorization, disabling the source or losing the watch execution identity prevents reuse.
 - A watch version fixes its source and read scope. Changes to row rules, masking or connections block old-scope data in lists, weekly reports, reviews, jobs and observation history. Conflicting scopes across versions hide the entire watch. Create another under the new permissions.
 - [Investigations](investigations.md), [cases](monitoring-cases.md) and [scenarios](monitoring-scenarios.md) have separate switches. Disabling them retains revisions and review logs.
 
@@ -58,13 +58,13 @@ For a blind evaluation, split questions by customer, object family and time. Kee
 
 For browser regression, build the frontend and set `AGENTLAB_EVIDENCE_DIST` to its absolute output path. From `backend`, run `python -m pytest tests/test_monitoring_evidence_browser.py`. It checks minimal historical reports, individual rows, exact agreement between displayed and scored text, reassessment and clearing revoked data.
 
-## Rehearse an M06 trial upgrade
+## Rehearse a database upgrade and report reassessment
 
-Use test databases only. From the repository root, extract `git archive e01852fc backend packages` into a new temporary directory and set `MONITORING_M06_TREE` to its absolute path. From `backend` in the isolated environment above, run `python -m pytest tests/monitoring_upgrade_check.py -s`. With a local PostgreSQL 16 test image, also run `bash ../scripts/test-postgres.sh tests/monitoring_upgrade_check.py -s`.
+Use test databases only. From the repository root, extract `git archive 5c4b5cee backend packages` into a new temporary directory and set `MONITORING_LEGACY_TREE` to its absolute path. From `backend` in the isolated environment above, run `python -m pytest tests/monitoring_upgrade_check.py -s`. With a local PostgreSQL 16 test image, also run `bash ../scripts/test-postgres.sh tests/monitoring_upgrade_check.py -s`.
 
 The old program creates a synthetic database. The current program upgrades it and reassesses the report. A fresh process checks the ten additional tables, including schedule progress and per-object coverage, original contents, relationship between runs and report count. Before upgrading a real instance, test restoration to a separate target with database, artifact and configuration copies from the same point in time.
 
-To include sealed reports from just before M10.3, extract `git archive 16c79e70 backend packages` separately and set `MONITORING_V2_TREE` to that directory. The drills use separate temporary databases. The first keeps reports without per-claim evidence marked as historical. The second checks the original claims and report body verbatim. Both create a new run for reassessment.
+To include historical reports with sealed per-claim evidence, extract `git archive 51a99194 backend packages` separately and set `MONITORING_V2_TREE` to that directory. The drills use separate temporary databases. The first keeps reports without per-claim evidence marked as historical. The second checks the original claims and report body verbatim. Both create a new run for reassessment.
 
 ## Catch-up and incident follow-up
 

@@ -6,7 +6,7 @@ English | [Simplified Chinese](../zh-CN/decision-intelligence.md)
 
 ---
 
-## 1. Layered Architecture and Pure Kernel Boundary
+## Layered Architecture and Pure Kernel Boundary
 
 The decision subsystem follows a strict **Ports & Adapters (Dependency Inversion)** boundary so that `packages/harness/src/agentlab_harness/decision/` maintains **zero `app.*` imports**. It runs both inside the AgentLab platform and standalone in any external Python or FastAPI project:
 
@@ -35,7 +35,7 @@ The decision subsystem follows a strict **Ports & Adapters (Dependency Inversion
 +-------------------------------------------------------------------------+
 ```
 
-### 1.1 Six Dependency-Inversion Ports (`DecisionPorts`)
+### Six Dependency-Inversion Ports (`DecisionPorts`)
 
 Every host platform capability is injected through six `typing.Protocol` interfaces declared in [`ports.py`](../../packages/harness/src/agentlab_harness/decision/ports.py):
 
@@ -48,7 +48,7 @@ Every host platform capability is injected through six `typing.Protocol` interfa
 | `JobRunner` | Runs long-running governed evaluations asynchronously with progress | `PlatformJobRunner` | `AsyncioJobRunner` |
 | `ApprovalPort` | Dispatches human approval tasks, SHA-256 sealing, and experimental actions | `PlatformApprovalPort` | `LocalApprovalPort` |
 
-### 1.2 Core Architectural Guardrails
+### Core Architectural Guardrails
 
 1. **Separation of Computation and Reasoning**: Every arithmetic calculation, hard-constraint check, sensitivity sweep, and optimization step executes deterministically via the AST formula engine ([`executors/formula.py`](../../packages/harness/src/agentlab_harness/decision/executors/formula.py)) or registered Python solvers ([`solvers/registry.py`](../../packages/harness/src/agentlab_harness/decision/solvers/registry.py)). LLMs never fabricate numbers.
 2. **Strict Measured vs. Assumption Provenance**: Values grounded from queries or semantic metrics carry `provenance="measured"`, while AI suggestions or manual exploratory edits carry `provenance="assumption"`. Dimensional consistency checks reject cross-unit additions.
@@ -57,11 +57,11 @@ Every host platform capability is injected through six `typing.Protocol` interfa
 
 ---
 
-## 2. Unified Intake and Two Honest Paths
+## Unified Intake and Two Honest Paths
 
 Instead of forcing open-ended goals into rigid manufacturing templates or heavyweight approval flows, the system exposes **one unified intake** routing into **two honest execution paths**:
 
-### 2.1 Unified Intake and Problem-Shape Routing (`POST /api/decisions/intake`)
+### Unified Intake and Problem-Shape Routing (`POST /api/decisions/intake`)
 
 [`intake.py`](../../packages/harness/src/agentlab_harness/decision/intake.py) makes a **single LLM call** to classify `intent`, `problem_shape`, and published model matching:
 
@@ -74,7 +74,7 @@ Instead of forcing open-ended goals into rigid manufacturing templates or heavyw
 
 When no LLM is configured or a call fails, the intake uses **zero regex blocking** and defaults cleanly to `intent="open_goal"`, `problem_shape="compare_options"`.
 
-### 2.2 Path A: Domain-Agnostic Hypothesis Worksheet (Objectives & Constraints First)
+### Path A: Domain-Agnostic Hypothesis Worksheet (Objectives & Constraints First)
 
 Built for manufacturing, supply chain, service operations, and commercial decisions ([`explore.py`](../../packages/harness/src/agentlab_harness/decision/explore.py)):
 
@@ -85,7 +85,7 @@ Built for manufacturing, supply chain, service operations, and commercial decisi
 - **Background Modeling & Normalized Units**: Both worksheet creation and rebuild support `?background=true` via `/api/jobs` (`kind="decision_worksheet_build"`) with live progress surviving page navigation; English units (`days`, `hours`, `cny`, `ratio`, `pcs`, etc.) are normalized consistently, and rank-flip thresholds state both sides of the boundary plus a near-boundary sensitivity warning.
 - **Opt-In Uncertainty Simulation & Causal Evidence Grades**: Path A worksheets default to fast deterministic exploration while allowing opt-in **uncertainty simulation** (`POST /api/decisions/worksheets/{id}/simulate`, chunked NumPy vectorized sampling, sync cap 20,000 trials, background job cap 200,000 trials, fixed-seed reproducible, explicit parameter independence disclaimer, reporting win/breach probabilities and P10/P50/P90 quantiles). Every parameter and lever carries an explicit `evidence_grade` (`deterministic_formula` / `validated_causal` / `statistical_correlation` / `unverified_assumption`) surfacing non-blocking pilot advisories whenever decisive assumptions rely solely on statistical correlation. Builders can promote a ready non-template worksheet (carrying over objectives, hard constraints, and causal grades) via `POST /api/decisions/worksheets/{id}/promote` into a Path B `DecisionModel`.
 
-### 2.3 Extensible Plausibility Rule Packs (`decision.plausibility`)
+### Extensible Plausibility Rule Packs (`decision.plausibility`)
 
 [`plausibility.py`](../../packages/harness/src/agentlab_harness/decision/plausibility.py) automatically mounts four rule packs by physical dimension and objective type instead of a money-only check:
 
@@ -96,24 +96,24 @@ Built for manufacturing, supply chain, service operations, and commercial decisi
 
 Domain packs can register custom checks via `register_plausibility_rule(name, fn, pack="...")` without modifying the kernel. The dimensional checker also supports `throughput` (`count / duration`) natively for production line rates.
 
-### 2.4 Path B: Governed Decision Engine, Guardrails, and Closed-Loop Execution
+### Path B: Governed Decision Engine, Guardrails, and Closed-Loop Execution
 
 Built on the unified [`DecisionModel`](../../packages/harness/src/agentlab_harness/decision/model.py) ([`governed.py`](../../packages/harness/src/agentlab_harness/decision/governed.py), [`approval.py`](../../packages/harness/src/agentlab_harness/decision/approval.py), [`execution.py`](../../packages/harness/src/agentlab_harness/decision/execution.py), and [`calibration.py`](../../packages/harness/src/agentlab_harness/decision/calibration.py)):
 
-- **7-Stage Decision Lifecycle with Hard Governance Guardrails**: Framing -> Fact grounding & freshness TTL -> Model eligibility -> Deterministic solving & declared simulation -> Economic audit, L3 guardrail check, causal advisories, 6-item Pre-Flight check & SHA-256 sealing -> Inbox approval & Stage 6 write-back execution -> Stage 7 outcome recording, drift calibration & historical replay;
+- **7-Stage Decision Lifecycle with Hard Governance Guardrails**: Framing -> Fact grounding & freshness TTL -> Model eligibility -> Deterministic solving & declared simulation -> Economic audit, L3 guardrail check, causal advisories, 6-item Pre-Flight check & SHA-256 sealing -> Inbox approval & write-back execution -> Outcome recording, drift calibration & historical replay;
 - **Autonomy Ceiling & Separation of Duties (SoD)**: Models declare `max_autonomy` (all 10 built-in models default to `L2`), runtime caps over-privileged requests and enforces `l3_guardrails` (downgrading to `L2` on any unmet guardrail); approvals target `approver_groups` + `approval_policy` (`any` / `all`, falling back to admin group and never `"anyone"`), and self-approval is blocked with HTTP 403 (`decision_self_approval_forbidden`) whenever login is enabled;
 - **Model-Declared Monte Carlo**: Runs seeded stress simulation only when `DecisionModel.simulation.distributions` is declared (default 2,000 trials, sync cap 20,000, background job cap 200,000); executes 0 trials when undeclared;
-- **Stage 6 Double-Gate Write-Back & Reverse-Order Rollback**: Defaults to `execution_environment="ledger_only"` (audit-only `decision.record_only` receipt with no external side effects). Live external capability execution requires both `model.execution_environment == "live"` and server `AGENTLAB_DECISION_LIVE_WRITEBACK=1`, with TOCTOU checks, duplicate-execution blocking, and reverse-order compensation rollback;
-- **Stage 7 Calibration & Policy Replay**: Once a model accumulates `>= 5` outcome-recorded decisions, `GET /api/decision-models/{id}/performance` aggregates median metric drift and dual-source override rates, generating replayable calibration proposals that save as a draft version rather than mutating published models in place;
+- **Double-Gate Write-Back & Reverse-Order Rollback**: Defaults to `execution_environment="ledger_only"` (audit-only `decision.record_only` receipt with no external side effects). Live external capability execution requires both `model.execution_environment == "live"` and server `AGENTLAB_DECISION_LIVE_WRITEBACK=1`, with TOCTOU checks, duplicate-execution blocking, and reverse-order compensation rollback;
+- **Calibration & Policy Replay**: Once a model accumulates `>= 5` outcome-recorded decisions, `GET /api/decision-models/{id}/performance` aggregates median metric drift and dual-source override rates, generating replayable calibration proposals that save as a draft version rather than mutating published models in place;
 - **10 Built-In Models & Combinatorial Solver**: In addition to 9 general/manufacturing/procurement/commercial models, includes `mfg-job-sequencing` backed by OR-Tools CP-SAT ([`solvers/sequencing.py`](../../packages/harness/src/agentlab_harness/decision/solvers/sequencing.py)) for multi-job multi-line sequence-dependent scheduling with optimality proof / `optimality_gap_pct` and Gantt visualization. Unregistered combinatorial shapes continue to return `solver_available=false` honestly;
 - **Measured ARM64 Benchmarks (4-core `aarch64`)**: Vectorized Path A worksheet Monte Carlo finishes 10,000 trials in ~`61 ms`, 50,000 trials in ~`36 ms`, and the 200,000-trial background cap in ~`118 ms`; OR-Tools CP-SAT proves `OPTIMAL` (`0.0%` gap) on 10 jobs / 2 lines in ~`2.0 s`, and reduces weighted tardiness by 85.8% (`214.25 h` -> `30.5 h`) on 30 jobs / 3 lines within a 5 s solver budget;
 - **Executive Overview & Role View Switcher**: `GET /api/decisions/summary` and `/decisions/overview` provide role-focused view switching (`Executive Overview` / `Explore & Model` / `My Inbox`) strictly reusing existing owner isolation with no additional RBAC roles.
 
 ---
 
-## 3. API Contracts and Open Protocols
+## API Contracts and Open Protocols
 
-### 3.1 Core REST Endpoints
+### Core REST Endpoints
 
 All routes are mounted via `build_router(ports_factory)` from [`api.py`](../../packages/harness/src/agentlab_harness/decision/api.py) under `/api`:
 
@@ -138,13 +138,13 @@ All routes are mounted via `build_router(ports_factory)` from [`api.py`](../../p
 | Path B Governed | `POST /api/decisions` | Run governed evaluation (supports `?background=true` via `/api/jobs`, background MC cap 200k) |
 | Path B Governed | `GET /api/decisions`, `GET /api/decisions/{id}` | List or inspect decision records and evidence trail |
 | Path B Execution | `POST /api/decisions/{id}/submit-approval` | Create inbox approval task (`approver_groups` + SoD; override reason required when deviating) |
-| Path B Execution | `POST /api/decisions/{id}/execute` | Stage 6 write-back execution (double-gated; auto-triggered after L2 approval or L3 pass) |
-| Path B Execution | `POST /api/decisions/{id}/rollback` | Stage 6 reverse-order compensation rollback |
-| Path B Execution | `POST /api/decisions/{id}/outcome` | Stage 7 actual metrics recording and Decision Drift report |
+| Path B Execution | `POST /api/decisions/{id}/execute` | Write-back execution (double-gated; auto-triggered after L2 approval or L3 pass) |
+| Path B Execution | `POST /api/decisions/{id}/rollback` | Reverse-order compensation rollback |
+| Path B Execution | `POST /api/decisions/{id}/outcome` | Actual metrics recording and Decision Drift report |
 
 For one-version compatibility, `POST /api/harness/decisions` and `GET /api/harness/decisions/{decision_id}` remain as forwarding shims.
 
-### 3.2 MCP Tools, CLI, and SDK Support
+### MCP Tools, CLI, and SDK Support
 
 - **MCP Tool Set (7 tools)**:
   - Read-only tools (registered in `_HARNESS_READ_ONLY_MCP_TOOLS`): `harness_decision_intake`, `harness_get_decision`, `harness_get_worksheet`, `harness_evaluate_worksheet`;
@@ -154,7 +154,7 @@ For one-version compatibility, `POST /api/harness/decisions` and `GET /api/harne
 
 ---
 
-## 4. Embedding in External Projects (Standalone Mode)
+## Embedding in External Projects (Standalone Mode)
 
 External Python or FastAPI services can embed the decision kernel directly without AgentLab database models or `backend/app`:
 
@@ -172,11 +172,11 @@ To connect external databases, LLMs, or enterprise approval systems, override on
 
 ---
 
-## 5. Truthfulness Guardrails, Generic LP/MILP Optimization & Closed-Loop Review
+## Truthfulness Guardrails, Generic LP/MILP Optimization & Closed-Loop Review
 
 - **Fact Provenance & Example-Data Approval Gate**: Every fact records its source (`bound`, `turn`, `user_entered`, or `model_example`). Evaluations relying on unconfirmed example values on required inputs are forced to `L1` reference-only with a watermark banner, fail pre-flight check #5, and are rejected with `HTTP 409` (`decision_example_facts`) on `POST /api/decisions/{id}/submit-approval`.
 - **Ask-Data Turn Prefill, Metric Bindings & Table-Typed Inputs**: `POST /api/decisions/prefill-turn` maps measured Ask-Data snapshots into governed model facts (leaving unmapped required fields empty rather than filling examples); the Model Library provides a `metric://` binding editor; `value_type="table"` supports spreadsheet editing, CSV paste, and authorized DB table imports (`POST /api/decisions/table-sample`).
-- **Lexicographic CP-SAT & Data-Driven Distributions**: The multi-line job sequencing solver runs two-stage lexicographic CP-SAT (Stage 1 minimizes pure tardiness for an exact tardiness gap; Stage 2 preserves optimal tardiness while minimizing changeover and makespan) with WSPT/EDD warm-start hints under a shared time budget. Worksheet Monte Carlo prefers historical P10–P90 or forecast P10/P50/P90 intervals and badges each parameter's distribution source.
+- **Lexicographic CP-SAT & Data-Driven Distributions**: The multi-line job sequencing solver runs two-stage lexicographic CP-SAT (first minimize pure tardiness for an exact tardiness gap, then preserve optimal tardiness while minimizing changeover and makespan) with WSPT/EDD warm-start hints under a shared time budget. Worksheet Monte Carlo prefers historical P10–P90 or forecast P10/P50/P90 intervals and badges each parameter's distribution source.
 - **Automated Outcome Harvesting & Generic HTTP Writeback**: Models declare `default_review_days` (default 30) and `outcome_metric_bindings`; approved/executed decisions stamp `review_at` and automatically ingest actual metrics with evidence references via the scheduler tick or `POST /api/decisions/harvest-outcomes`. Live external HTTP writeback requires both `execution_environment="live"` on the model and `AGENTLAB_DECISION_LIVE_WRITEBACK=1` on the server, enforcing idempotency and reverse-order compensation rollback.
 - **Generic LP/MILP Optimization, Forecast Routing & Pilot Experiment Designer**:
   - Uncovered combinatorial problems (shift rostering, blending, allocation) can be drafted and solved deterministically via `POST /api/decisions/optimize` (OR-Tools GLOP / SCIP with 2,000-variable/constraint hard caps, dimensional checks, and dual shadow prices; `L1` reference by default, promotable after confirmation);

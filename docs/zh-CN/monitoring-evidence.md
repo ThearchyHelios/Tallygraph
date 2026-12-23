@@ -28,8 +28,8 @@
 
 重评后在详情选择「对照原检查」，可以同时看到两次运行的范围、期间、读数和口径。对照时会按当前身份重新读取原报告。当前来源无权访问时停止对照。失效报告不能用于创建跟踪、继续调查或采纳方案。切换身份、角色或用户组后重新加载页面，离开后切回窗口也会重验。
 
-- M06 历史库保留原件。业务页面显示历史提示，可按原规则发起重评。原来的核验条件不完整时重评会阻断。
-- 早期 V2 开发版事实包缺少连接版本，无法证明其所属来源时需重新检查。上传批次改变只保留旧版查看能力。换连接、撤销授权、停用来源或者原监控执行人失效时不能继续使用旧结果。
+- 旧数据库升级后仍保留原报告。业务页面显示历史提示，可按原规则发起重评。原来的核验条件不完整时重评会阻断。
+- 部分 V2 事实包缺少连接版本。无法确认所属来源时需重新检查。上传批次改变只保留旧版查看能力。换连接、撤销授权、停用来源或者原监控执行人失效时不能继续使用旧结果。
 - 新监控版本冻结来源和读取范围。行级规则、字段遮罩或连接改变后，不能再从列表、周报、复核、后台任务或观察历史获取旧范围的数据。版本间读取范围发生冲突时整条跟踪停止展示，避免历史记录跨越权限边界。需要按新的授权重新建立跟踪。
 - 新增的调查、案例与推演能力有独立开关。关闭后保留历史版本及审核日志。详见[受控调查](investigations.md)、[复核和经验](monitoring-cases.md)及[条件推演](monitoring-scenarios.md)。
 
@@ -56,11 +56,11 @@ python ../scripts/score-monitoring-projections.py "$work/fixtures/candidates.jso
 
 浏览器回归先构建前端，将 `AGENTLAB_EVIDENCE_DIST` 指向构建目录的绝对路径，运行 `python -m pytest tests/test_monitoring_evidence_browser.py`。覆盖旧版最小报告、逐条展开、正文与评分器逐字比对、重评和撤权清屏。
 
-## 从 M06 试用版演练升级
+## 演练旧库升级和报告重评
 
-仅使用测试库。在仓库根目录将 `git archive e01852fc backend packages` 解包到新的临时目录，设置 `MONITORING_M06_TREE` 为其绝对路径。在上述隔离测试环境的 backend 目录运行 `python -m pytest tests/monitoring_upgrade_check.py -s`。安装了本地 PostgreSQL 16 测试镜像时，另用 `bash ../scripts/test-postgres.sh tests/monitoring_upgrade_check.py -s`。该演练分别用旧程序新建合成库、用新程序升级并重评、在另一个进程重启复读。检查十张新增表（包括排期进度和逐对象应检记录）、原件内容、两次运行的对应关系和报告总数。真实实例的升级与回退需要同一时间点的库、工件、配置副本，先在独立目标恢复验证。
+仅使用测试库。在仓库根目录将 `git archive 5c4b5cee backend packages` 解包到新的临时目录，设置 `MONITORING_LEGACY_TREE` 为其绝对路径。在上述隔离测试环境的 backend 目录运行 `python -m pytest tests/monitoring_upgrade_check.py -s`。安装了本地 PostgreSQL 16 测试镜像时，另用 `bash ../scripts/test-postgres.sh tests/monitoring_upgrade_check.py -s`。该演练分别用旧程序新建合成库、用新程序升级并重评、在另一个进程重启复读。检查十张新增表（包括排期进度和逐对象应检记录）、原件内容、两次运行的对应关系和报告总数。真实实例的升级与回退需要同一时间点的库、工件、配置副本，先在独立目标恢复验证。
 
-如需同时演练 M10.3 之前的封存检查，将 `git archive 16c79e70 backend packages` 解包到另一个目录，并设置 `MONITORING_V2_TREE` 指向它。两项演练使用不同的临时库。首项要求缺少逐条证据的旧报告保持历史状态，第二项要求原版声明和正文保持不变。两种情况下，重评均另存新运行。
+如需同时检查已封存逐条证据的旧报告，将 `git archive 51a99194 backend packages` 解包到另一个目录，并设置 `MONITORING_V2_TREE` 指向它。两项演练使用不同的临时库。首项要求缺少逐条证据的旧报告保持历史状态，第二项要求原版声明和正文保持不变。两种情况下，重评均另存新运行。
 
 ## 补查与处置
 

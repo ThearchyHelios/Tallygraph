@@ -100,7 +100,7 @@ Development and trial installations can still use SQLite in a single process. Se
 | [Tools, MCP, and the Capability Registry](docs/en/tools.md) | Kinds of tools, approval levels, capability governance, limits on write capabilities, registered endpoints, network rules |
 | [Apps](docs/en/apps.md) | Creating apps, views and stamps, processes and tasks, writing to external systems, form submissions, personal apps, external integration |
 | [Full Harness & Embedding](docs/en/harness.md) | Embeddable `Harness` runtime, custom tools & hooks, OpenAI `/api/v1/*` gateway, MCP (`http` & `mcp-stdio`), A2A, outbound webhooks, Python/TS SDKs, CLI/TUI, starter examples |
-| [Enterprise Decision Intelligence Extension](docs/en/decision-intelligence.md) | Option A headless Decision Harness blueprint, `DecisionRequest`/`DecisionOutput` contracts, 7-stage Gate state machine, 4-tier vertical solver guide, role-oriented Decision UI spec, and P0–P2 roadmap |
+| [Enterprise Decision Intelligence Extension](docs/en/decision-intelligence.md) | Decision request and output contracts, solver integration, approval checks, and standalone deployment |
 | [Evaluation and the Caliber Ledger](docs/en/evaluation-and-ledger.md) | Test suites and ontology penetration presets, evaluation results, caliber labels per number, issuance by caliber, reconciliation, distilling, recall, metric ontology topology |
 | [Schedules, Event Triggers, and Notifications](docs/en/schedules.md) | Schedules, event triggers, notification channels and email, subscribable events |
 | **Deployment and operations** | |

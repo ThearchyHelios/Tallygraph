@@ -100,7 +100,7 @@ conda env create -f environment.yml   # 首次：创建 agentlab 环境并安装
 | [工具、MCP 与能力登记](docs/zh-CN/tools.md) | 工具种类、审批档位、能力治理、写入能力的限制、登记端点、网络规则 |
 | [应用](docs/zh-CN/apps.md) | 生成应用、视图与印章、流程与待办、写外部系统、填报登记、个人应用、对外集成 |
 | [Full Harness 与跨项目嵌入](docs/zh-CN/harness.md) | 嵌入式 `Harness` 运行时、自定义工具与 Hook、OpenAI `/api/v1/*` 网关、MCP（HTTP 与 `mcp-stdio`）、A2A、出站 Webhook、Python/TS SDK、CLI/TUI 与外部集成示例 |
-| [企业决策智能扩展架构](docs/zh-CN/decision-intelligence.md) | 方案 A 无头决策治理内核蓝图、`DecisionRequest`/`DecisionOutput` 契约、7 阶段 Gate 状态机、四阶垂直求解器规范、业务角色决策 UI 规范与 P0–P2 演进路线 |
+| [企业决策智能扩展架构](docs/zh-CN/decision-intelligence.md) | 决策请求与输出契约、求解器接入、审批校验与独立部署 |
 | [回归评测与口径账本](docs/zh-CN/evaluation-and-ledger.md) | 题集与本体穿透对照、评测结果、逐个数标口径、按口径出具、对账、沉淀、召回、指标本体拓扑 |
 | [定时任务、事件触发与通知](docs/zh-CN/schedules.md) | 定时任务、事件触发、通知渠道与邮件、可订阅的事件 |
 | **部署运维** | |

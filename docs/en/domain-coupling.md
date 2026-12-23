@@ -6,7 +6,7 @@ Run `python scripts/audit-domain-coupling.py --summary` for counts by area. Omit
 
 ## Initial findings
 
-At `ef04b685` on 2026-12-22 UTC, the scan flagged 51 modeling lines, 34 monitoring lines, 40 frontend lines, 127 other runtime lines, 219 demo lines and 2,144 test and tooling lines. Review them in order of potential business impact.
+At `2bef3fdc` on 2026-12-22 UTC, the scan flagged 51 modeling lines, 34 monitoring lines, 40 frontend lines, 127 other runtime lines, 219 demo lines and 2,144 test and tooling lines. Review them in order of potential business impact.
 
 | Area | What to inspect | Acceptance check |
 | --- | --- | --- |
