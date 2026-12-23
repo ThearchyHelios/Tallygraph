@@ -102,3 +102,59 @@ def test_starting_an_active_job_twice_does_not_orphan_the_first_task():
         assert not manager.running("one")
 
     asyncio.run(go())
+
+
+@pytest.mark.parametrize("outcome", ["success", "error", "cancelled"])
+async def test_settle_does_not_spin_before_a_completed_write_is_discarded(monkeypatch, outcome):
+    writer = job_runtime.SerialWriter()
+    done = asyncio.get_running_loop().create_future()
+    writer._writes.add(done)
+    done.add_done_callback(writer._writes.discard)
+    if outcome == "error":
+        done.set_exception(ValueError("write failed"))
+    elif outcome == "cancelled":
+        done.cancel()
+    else:
+        done.set_result(None)
+
+    # 取消与写入完成落在同一轮调度，discard 还未执行。空转时事件循环的超时也不会触发。
+    gather = asyncio.gather
+    seen = set()
+
+    def reject_repeated_wait(*tasks, **kwargs):
+        assert not seen.intersection(tasks), "重复等待已完成的写入会阻塞整个事件循环"
+        seen.update(tasks)
+        return gather(*tasks, **kwargs)
+
+    monkeypatch.setattr(asyncio, "gather", reject_repeated_wait)
+    await writer.settle()
+    assert not writer._writes
+
+
+async def test_settle_waits_for_new_writes_after_cancelling_the_caller():
+    writer = job_runtime.SerialWriter()
+    entered, release = asyncio.Event(), asyncio.Event()
+    later_started, finish = asyncio.Event(), asyncio.Event()
+    completed = []
+
+    async def write(session, started, gate, value):
+        started.set()
+        await gate.wait()
+        completed.append(value)
+
+    first = asyncio.create_task(writer(write, entered, release, 1))
+    await asyncio.wait_for(entered.wait(), 2)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    settling = asyncio.create_task(writer.settle())
+    second = asyncio.create_task(writer(write, later_started, finish, 2))
+    await asyncio.sleep(0)  # 让收尾任务取得首批写入，再提交下一笔
+    assert not settling.done() and not later_started.is_set()
+    release.set()
+    await asyncio.wait_for(later_started.wait(), 2)
+    assert completed == [1] and not settling.done()
+    finish.set()
+    await asyncio.wait_for(settling, 2)
+    assert completed == [1, 2] and not writer._writes
+    await second

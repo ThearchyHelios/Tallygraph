@@ -96,7 +96,11 @@ class SerialWriter:
     async def settle(self) -> None:
         """等手上的库写入都写完（停止、出错收尾之前）。"""
         while self._writes:
-            await asyncio.gather(*list(self._writes), return_exceptions=True)
+            writes = tuple(self._writes)
+            await asyncio.gather(*writes, return_exceptions=True)
+            # 全部已完成时 gather 可能同步返回，discard 回调还排在事件循环中。
+            # 只移除刚刚等完的写入，等待期间新提交的写入留到下一次。
+            self._writes.difference_update(writes)
 
 
 # ==========================================================================
