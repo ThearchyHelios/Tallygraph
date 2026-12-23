@@ -1,4 +1,5 @@
 import { get, patch, post, put, request } from './http'
+import type { DataSource } from '../types'
 import type { MonitoringTargetConfig, MonitoringWatch } from './monitoring'
 
 export interface ModelingProgressStep {
@@ -344,6 +345,8 @@ export interface ModelingSamplePack {
   }>
 }
 
+export type ModelingSourceOption = Pick<DataSource, 'id' | 'name' | 'kind' | 'enabled' | 'table_count' | 'origin' | 'introspect_job'>
+
 export interface DataSourcePreflightResult {
   ok: boolean
   kind: string
@@ -648,7 +651,7 @@ export const modelingApi = {
   seedDemoWorkspaces: () =>
     post<{ ok: boolean; teep_workspace_id: string; sla_workspace_id: string; message: string }>('/modeling/demo/seed', {}),
   listDatasources: () =>
-    get<Array<{ id: string; name: string; kind: string; enabled?: boolean; table_count?: number; origin?: string }>>('/datasources').catch(() => []),
+    get<ModelingSourceOption[]>('/datasources').catch(() => []),
   preflightDatasourceDraft: (body: {
     name?: string
     kind: string

@@ -12,6 +12,7 @@ import {
   FolderOpen,
   LogOut,
   Plug,
+  Plus,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
@@ -25,10 +26,12 @@ import type {
   ModelingBusinessSettings,
   ModelingDocumentChangeImpact,
   ModelingOnboardingState,
+  ModelingSourceOption,
   ModelingSamplePack,
   ModelingWorkspaceDetail,
 } from '../../api/modeling'
-import { toast } from '../../components/ui'
+import { confirmDialog, toast } from '../../components/ui'
+import { ConnectionReport, LinkedSourceCard } from './LinkedSourceCard'
 import { formatDateTime } from '../../lib/format'
 
 type TabKey = 'import' | 'questions' | 'graph' | 'verify' | 'maintenance'
@@ -42,7 +45,6 @@ export function GuidedOnboardingBanner({
   activeTab,
   onJumpTab,
   onSaveAndExit,
-  onRetryAnalyze,
   onRetryVerify,
   busy,
 }: {
@@ -50,7 +52,6 @@ export function GuidedOnboardingBanner({
   activeTab: TabKey
   onJumpTab: (tab: TabKey) => void
   onSaveAndExit: (note: string) => Promise<void>
-  onRetryAnalyze: () => Promise<void>
   onRetryVerify: () => Promise<void>
   busy: string | null
 }) {
@@ -232,17 +233,6 @@ export function GuidedOnboardingBanner({
                       重试试算对账
                     </button>
                   )}
-                  {b.can_retry && b.step_key === 'data_source' && (
-                    <button
-                      type="button"
-                      className="btn btn-xs"
-                      disabled={busy === 'analyze'}
-                      onClick={() => void onRetryAnalyze()}
-                    >
-                      <RefreshCw size={11} />
-                      重新探查
-                    </button>
-                  )}
                   {b.target_tab !== activeTab && (
                     <button
                       type="button"
@@ -380,32 +370,79 @@ export function SamplePacksDrawer({
 // 3. Inline Datasource File Import & 5-Stage Connection Preflight Panel
 // ---------------------------------------------------------------------------
 
-export function InlineDataSetupPanel({
-  detail,
-  datasources,
-  onDataUpdated,
-}: {
+type SourcePanelProps = {
   detail: ModelingWorkspaceDetail
-  datasources: Array<{ id: string; name: string; kind: string; table_count?: number; origin?: string }>
+  datasources: ModelingSourceOption[]
   onDataUpdated: () => Promise<void>
-}) {
-  const ob = detail.onboarding_state
-  const linked = ob?.linked_sources ?? []
-  const canConfigureDb = detail.can_view_technical
+}
 
-  const [mode, setMode] = useState<'excel' | 'database' | 'existing'>('excel')
+export function InlineDataSetupPanel({
+  detail, datasources, onDataUpdated, onContinue,
+}: SourcePanelProps & { onContinue: () => void }) {
+  const linked = detail.onboarding_state?.linked_sources ?? []
+  const canConfigure = detail.can_view_technical
+  const [adding, setAdding] = useState(false)
+  const hasSources = linked.length > 0
+  const ready = linked.some(source => source.ready)
+
+  return (
+    <section className="min-w-0 rounded-xl border bg-panel p-5 flex flex-col gap-4 text-xs">
+      <header className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="flex items-center gap-1.5 text-sm font-semibold text-fg">
+          <Database size={15} className="text-accent" />第一步：接入业务数据来源
+        </h2>
+        {ready && (
+          <span className="inline-flex items-center gap-1 font-medium text-[var(--ok)]">
+            <CheckCircle2 size={14} />已完成
+          </span>
+        )}
+      </header>
+      {linked.map(source => (
+        <LinkedSourceCard key={source.id} source={source} canConfigure={canConfigure}
+          recentJob={datasources.find(ds => ds.id === source.id)?.introspect_job}
+          onDataUpdated={onDataUpdated} />
+      ))}
+      {!hasSources && (
+        <p className="text-dim">
+          {canConfigure
+            ? '如果数据库已连接，请选用已有数据源。也可以导入表格或新建数据库连接。'
+            : '请联系搭建人员关联数据源。您可以先在第二步上传业务规范和参考核对表。'}
+        </p>
+      )}
+      {hasSources && (canConfigure || ready) && (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          {canConfigure && (
+            <button type="button" className="btn btn-sm btn-ghost" aria-expanded={adding} onClick={() => setAdding(!adding)}>
+              {adding ? <X size={13} /> : <Plus size={13} />}{adding ? '收起添加选项' : '添加其他数据源'}
+            </button>
+          )}
+          {ready && (
+            <button type="button" className="btn btn-sm btn-primary ml-auto" onClick={onContinue}>
+              继续下一步 <ArrowRight size={13} />
+            </button>
+          )}
+        </div>
+      )}
+      {canConfigure && (!hasSources || adding) && (
+        <AddSourceForm detail={detail} datasources={datasources} onDataUpdated={onDataUpdated}
+          onComplete={() => setAdding(false)} />
+      )}
+    </section>
+  )
+}
+
+function AddSourceForm({
+  detail, datasources, onDataUpdated, onComplete,
+}: SourcePanelProps & { onComplete: () => void }) {
+  const [mode, setMode] = useState<'excel' | 'database' | 'existing'>(datasources.length ? 'existing' : 'excel')
   const [uploadName, setUploadName] = useState('')
   const [uploadDesc, setUploadDesc] = useState('')
   const [uploadBusy, setUploadBusy] = useState(false)
-  const [uploadResult, setUploadResult] = useState<{
-    sourceName: string
-    tables: Array<{ name: string; rows: number }>
-  } | null>(null)
   const [uploadError, setUploadError] = useState<string | null>(null)
 
   // DB preflight draft state (builder only)
   const [dbName, setDbName] = useState('')
-  const [dbKind, setDbKind] = useState<'sqlite' | 'postgresql' | 'mysql' | 'oracle' | 'parquet'>('sqlite')
+  const [dbKind, setDbKind] = useState<'' | 'sqlite' | 'postgresql' | 'mysql' | 'oracle' | 'parquet'>('')
   const [dbHost, setDbHost] = useState('')
   const [dbPort, setDbPort] = useState('')
   const [dbDatabase, setDbDatabase] = useState('')
@@ -414,13 +451,47 @@ export function InlineDataSetupPanel({
   const [dbSchema, setDbSchema] = useState('')
   const [dbReadonly, setDbReadonly] = useState(true)
   const [preflightRes, setPreflightRes] = useState<DataSourcePreflightResult | null>(null)
-  const [dbBusy, setDbBusy] = useState(false)
-  const [recheckId, setRecheckId] = useState<string | null>(null)
+  const [dbBusy, setDbBusy] = useState<'check' | 'save' | null>(null)
   const [attachBusy, setAttachBusy] = useState(false)
+
+  const busy = !!dbBusy || uploadBusy || attachBusy
+  const isFile = dbKind === 'sqlite' || dbKind === 'parquet'
+  const connection = {
+    kind: dbKind,
+    database: dbDatabase.trim() || undefined,
+    readonly: dbReadonly,
+    ...(isFile ? {} : {
+      host: dbHost.trim() || undefined,
+      port: dbPort.trim() ? Number(dbPort) : undefined,
+      username: dbUser.trim() || undefined,
+      password: dbPassword || undefined,
+      options: dbSchema.trim() ? { schema: dbSchema.trim() } : {},
+    }),
+  }
+
+  const changeBinding = async (id: string, remove = false) => {
+    const ids = detail.source_ids ?? []
+    const source_ids = remove ? ids.filter(item => item !== id) : Array.from(new Set([...ids, id]))
+    await modelingApi.patchWorkspace(detail.id, { source_ids })
+    await onDataUpdated()
+    onComplete()
+  }
+
+  const attachCreated = async (source: { id: string; name: string }) => {
+    try {
+      await changeBinding(source.id)
+      toast.ok(`数据源「${source.name}」已关联到当前空间`)
+    } catch (error) {
+      // Creation and binding are separate writes. Recover via the saved entry.
+      await onDataUpdated()
+      setMode('existing')
+      toast.error(error)
+      toast.warn(`「${source.name}」已保存，请在「选用已有数据源」中确认关联状态。`)
+    }
+  }
 
   const handleUploadTableFile = async (file: File) => {
     setUploadError(null)
-    setUploadResult(null)
     const cleanSlug =
       uploadName
         .trim()
@@ -441,14 +512,8 @@ export function InlineDataSetupPanel({
         name: cleanSlug,
         description: uploadDesc.trim() || `由「${detail.name}」上传的业务表格数据源`,
       })
-      setUploadResult({ sourceName: res.source.name, tables: res.tables || [] })
-      if (canConfigureDb) {
-        const nextIds = Array.from(new Set([...(detail.source_ids || []), res.source.id]))
-        await modelingApi.patchWorkspace(detail.id, { source_ids: nextIds })
-      }
-      toast.ok(`表格数据源「${res.source.name}」导入成功（${(res.tables || []).length} 张表）并已关联至当前空间`)
       setUploadName('')
-      await onDataUpdated()
+      await attachCreated(res.source)
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e)
       setUploadError(msg)
@@ -459,27 +524,18 @@ export function InlineDataSetupPanel({
   }
 
   const handleRunPreflight = async () => {
-    setDbBusy(true)
+    setDbBusy('check')
     setPreflightRes(null)
     try {
       const res = await modelingApi.preflightDatasourceDraft({
-        name: dbName.trim() || 'draft_check',
-        kind: dbKind,
-        host: dbHost.trim() || undefined,
-        port: dbPort.trim() ? Number(dbPort) : undefined,
-        database: dbDatabase.trim() || undefined,
-        username: dbUser.trim() || undefined,
-        password: dbPassword || undefined,
-        options: dbSchema.trim() ? { schema: dbSchema.trim() } : {},
-        readonly: dbReadonly,
+        ...connection,
+        name: dbName.trim().toLowerCase() || 'draft_check',
       })
       setPreflightRes(res)
-      if (res.ok) toast.ok(res.summary)
-      else toast.warn(res.summary)
     } catch (e) {
       toast.error(e)
     } finally {
-      setDbBusy(false)
+      setDbBusy(null)
     }
   }
 
@@ -489,141 +545,59 @@ export function InlineDataSetupPanel({
       toast.warn('数据源英文标识需以小写字母开头，仅含小写字母、数字和下划线（如 mfg_erp_ro）')
       return
     }
-    setDbBusy(true)
+    setDbBusy('save')
     try {
       const created = await modelingApi.createDatasource({
+        ...connection,
         name: cleanName,
-        kind: dbKind,
-        host: dbHost.trim() || undefined,
-        port: dbPort.trim() ? Number(dbPort) : undefined,
-        database: dbDatabase.trim() || undefined,
-        username: dbUser.trim() || undefined,
-        password: dbPassword || undefined,
-        options: dbSchema.trim() ? { schema: dbSchema.trim() } : {},
-        readonly: dbReadonly,
-        description: `建模空间「${detail.name}」接入的只读数据源`,
+        description: `建模空间「${detail.name}」接入的数据源`,
       })
-      const nextIds = Array.from(new Set([...(detail.source_ids || []), created.id]))
-      await modelingApi.patchWorkspace(detail.id, { source_ids: nextIds })
-      toast.ok(`已保存数据源「${created.name}」、完成只读表结构探查并关联到当前空间`)
       setDbName('')
       setDbPassword('')
-      await onDataUpdated()
+      setPreflightRes(null)
+      await attachCreated(created)
     } catch (e) {
       toast.error(e)
     } finally {
-      setDbBusy(false)
+      setDbBusy(null)
     }
   }
 
-  const handleRecheckSaved = async (sourceId: string) => {
-    setRecheckId(sourceId)
-    try {
-      const res = await modelingApi.preflightDatasourceSaved(sourceId)
-      setPreflightRes(res)
-      if (res.ok) toast.ok(res.summary)
-      else toast.warn(res.summary)
-      await onDataUpdated()
-    } catch (e) {
-      toast.error(e)
-    } finally {
-      setRecheckId(null)
-    }
-  }
-
-  const handleToggleAttach = async (sourceId: string, currentlyLinked: boolean) => {
+  const toggleBinding = async (source: ModelingSourceOption, linked: boolean) => {
+    if (linked && !await confirmDialog({
+      title: `解除「${source.name}」与当前空间的关联？`,
+      body: '数据源会保留在数据源管理中。当前空间的核验结果将失效，发布前需要重新试算对账。',
+      confirmLabel: '解除关联',
+      danger: true,
+    })) return
     setAttachBusy(true)
     try {
-      const nextIds = currentlyLinked
-        ? (detail.source_ids || []).filter((x) => x !== sourceId)
-        : Array.from(new Set([...(detail.source_ids || []), sourceId]))
-      await modelingApi.patchWorkspace(detail.id, { source_ids: nextIds })
-      toast.ok(currentlyLinked ? '已取消该数据源与当前空间的关联' : '已关联数据源并同步表结构')
-      await onDataUpdated()
-    } catch (e) {
-      toast.error(e)
+      await changeBinding(source.id, linked)
+      toast.ok(linked ? '已解除关联' : `「${source.name}」已关联到当前空间`)
+    } catch (error) {
+      toast.error(error)
     } finally {
       setAttachBusy(false)
     }
   }
 
   return (
-    <section className="rounded-xl border bg-panel p-5 flex flex-col gap-4 text-xs">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h2 className="flex items-center gap-1.5 text-sm font-semibold text-fg">
-            <Database size={15} className="text-accent" />
-            第一步：接入业务数据来源（Excel / CSV 导入或只读数据库连接）
-          </h2>
-          <p className="text-2xs text-dim">
-            零 SQL 上手：上传多工作表 Excel/CSV 自动落库为只读数据表，或由搭建人员完成 5 项连接前置体检后关联。
-          </p>
-        </div>
-        <div className="flex items-center gap-1 rounded-lg border bg-elev/50 p-0.5 text-2xs">
-          <button
-            type="button"
-            className={clsx('rounded-md px-2.5 py-1', mode === 'excel' ? 'bg-accent text-white font-medium' : 'text-dim')}
-            onClick={() => setMode('excel')}
-          >
-            导入 Excel / CSV
+    <div className="min-w-0 space-y-3 border-t pt-3">
+      <div className="flex flex-wrap gap-1.5">
+        {([
+          ['existing', `选用已有数据源 (${datasources.length})`],
+          ['excel', '导入 Excel / CSV'],
+          ['database', '新建数据库连接'],
+        ] as const).map(([key, label]) => (
+          <button key={key} type="button" aria-pressed={mode === key} disabled={busy}
+            className={clsx('btn btn-xs', mode === key && 'btn-primary')} onClick={() => setMode(key)}>
+            {label}
           </button>
-          {canConfigureDb && (
-            <>
-              <button
-                type="button"
-                className={clsx('rounded-md px-2.5 py-1', mode === 'database' ? 'bg-accent text-white font-medium' : 'text-dim')}
-                onClick={() => setMode('database')}
-              >
-                配置与测试数据库
-              </button>
-              <button
-                type="button"
-                className={clsx('rounded-md px-2.5 py-1', mode === 'existing' ? 'bg-accent text-white font-medium' : 'text-dim')}
-                onClick={() => setMode('existing')}
-              >
-                选用已有数据源 ({datasources.length})
-              </button>
-            </>
-          )}
-        </div>
+        ))}
       </div>
 
-      {/* Linked Sources Summary */}
-      {linked.length > 0 && (
-        <div className="flex flex-wrap gap-2">
-          {linked.map((s) => (
-            <div key={s.id} className="flex items-center gap-2 rounded-lg border bg-elev/40 px-3 py-1.5 text-2xs">
-              <CheckCircle2
-                size={13}
-                className={s.table_count > 0 && s.last_check_ok !== false ? 'text-[var(--ok)]' : 'text-[var(--warn)]'}
-              />
-              <span className="font-semibold text-fg">{s.name}</span>
-              <span className="mono text-dim">{s.kind} · {s.table_count} 张表</span>
-              {s.readonly && <span className="rounded bg-panel border px-1 py-0.5 text-[10px] text-[var(--ok)]">只读</span>}
-              {canConfigureDb && (
-                <button
-                  type="button"
-                  className="btn btn-xs btn-ghost px-1.5"
-                  disabled={recheckId === s.id}
-                  onClick={() => void handleRecheckSaved(s.id)}
-                >
-                  <Plug size={11} />
-                  {recheckId === s.id ? '检测中…' : '连接体检'}
-                </button>
-              )}
-            </div>
-          ))}
-        </div>
-      )}
-
-      {/* Mode A: Excel / CSV Table Import */}
       {mode === 'excel' && (
         <div className="space-y-3">
-          {!canConfigureDb && (
-            <div className="rounded-lg border border-[var(--warn)]/40 bg-elev/35 px-3 py-2 text-2xs text-[var(--warn)]">
-              当前账号为业务人员：如需新建或变更底层数据源连接，请由授权搭建人员完成；您可直接上传下方的业务规范与独立参考核对表。
-            </div>
-          )}
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
               <label className="mb-1 block text-2xs text-dim">数据源英文标识（留空按文件名自动生成）</label>
@@ -649,7 +623,7 @@ export function InlineDataSetupPanel({
               <FileSpreadsheet size={16} className="text-accent" />
               <span>上传业务明细数据表（支持多工作表 `.xlsx` 或 `.csv`，自动建为只读可查询表）</span>
             </div>
-            <label className={clsx('btn btn-sm btn-primary cursor-pointer', !canConfigureDb && 'opacity-50 pointer-events-none')}>
+            <label className="btn btn-sm btn-primary cursor-pointer">
               <Upload size={13} />
               <span>{uploadBusy ? '正在导入建表…' : '导入数据文件 (.xlsx / .csv)'}</span>
               <input
@@ -657,7 +631,7 @@ export function InlineDataSetupPanel({
                 data-testid="upload-datasource-file"
                 className="hidden"
                 accept=".xlsx,.xlsm,.csv,.tsv"
-                disabled={uploadBusy || !canConfigureDb}
+                disabled={uploadBusy}
                 onChange={(e) => {
                   const f = e.target.files?.[0]
                   if (f) void handleUploadTableFile(f)
@@ -666,12 +640,6 @@ export function InlineDataSetupPanel({
               />
             </label>
           </div>
-          {uploadResult && (
-            <div className="rounded-lg border border-[var(--ok)]/40 bg-elev/30 px-3 py-2 text-2xs text-[var(--ok)]">
-              已导入数据源 <b>{uploadResult.sourceName}</b>：
-              {uploadResult.tables.map((t) => `${t.name}（${t.rows} 行）`).join('、')}
-            </div>
-          )}
           {uploadError && (
             <div className="rounded-lg border border-[var(--err)]/45 bg-[var(--err)]/8 px-3 py-2 text-2xs text-[var(--err)]">
               <b>导入失败：</b>{uploadError}（可修正表格后直接重新选择文件重试）
@@ -681,8 +649,8 @@ export function InlineDataSetupPanel({
       )}
 
       {/* Mode B: Database Connection Config & 5-Stage Preflight (Builder only) */}
-      {mode === 'database' && canConfigureDb && (
-        <div className="space-y-3">
+      {mode === 'database' && (
+        <fieldset className="min-w-0 space-y-3" disabled={!!dbBusy} onChange={() => setPreflightRes(null)}>
           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
             <div>
               <label className="mb-1 block text-2xs text-dim">数据源英文标识 *</label>
@@ -690,7 +658,16 @@ export function InlineDataSetupPanel({
             </div>
             <div>
               <label className="mb-1 block text-2xs text-dim">连接器类型</label>
-              <select className="field" value={dbKind} onChange={(e) => setDbKind(e.target.value as typeof dbKind)}>
+              <select className="field" aria-label="连接器类型" value={dbKind} onChange={(e) => {
+                setDbKind(e.target.value as typeof dbKind)
+                setDbDatabase('')
+                setDbPort('')
+                setDbHost('')
+                setDbSchema('')
+                setDbUser('')
+                setDbPassword('')
+              }}>
+                <option value="">请选择连接器类型</option>
                 <option value="sqlite">SQLite 本地只读库 (.db)</option>
                 <option value="postgresql">PostgreSQL 只读连接</option>
                 <option value="mysql">MySQL / MariaDB 只读连接</option>
@@ -698,18 +675,18 @@ export function InlineDataSetupPanel({
                 <option value="parquet">Parquet 本地数据文件</option>
               </select>
             </div>
-            <div>
-              <label className="mb-1 block text-2xs text-dim">
-                {dbKind === 'sqlite' || dbKind === 'parquet' ? '文件绝对路径 *' : dbKind === 'oracle' ? 'service_name / 数据库 *' : '数据库名 *'}
+            {dbKind && (
+              <label className="block text-2xs text-dim">
+                {isFile ? '文件绝对路径 *' : dbKind === 'oracle' ? 'Oracle 服务名（service_name）*' : '数据库名 *'}
+                <input
+                  className="field mono mt-1"
+                  value={dbDatabase}
+                  onChange={(e) => setDbDatabase(e.target.value)}
+                  placeholder={dbKind === 'sqlite' ? '/path/to/readonly.db' : dbKind === 'parquet' ? '/path/to/data.parquet' : dbKind === 'oracle' ? 'ORCLPDB1' : 'analytics'}
+                />
               </label>
-              <input
-                className="field mono"
-                value={dbDatabase}
-                onChange={(e) => setDbDatabase(e.target.value)}
-                placeholder={dbKind === 'sqlite' ? '/path/to/readonly.db' : dbKind === 'oracle' ? 'ORCLPDB1' : 'analytics'}
-              />
-            </div>
-            {dbKind !== 'sqlite' && dbKind !== 'parquet' && (
+            )}
+            {dbKind && !isFile && (
               <>
                 <div>
                   <label className="mb-1 block text-2xs text-dim">主机地址 (Host) *</label>
@@ -740,104 +717,40 @@ export function InlineDataSetupPanel({
               <span>强制只读模式（推荐，拦截所有写操作与多语句）</span>
             </label>
             <div className="flex items-center gap-2">
-              <button type="button" className="btn btn-sm" disabled={dbBusy} onClick={() => void handleRunPreflight()}>
+              <button type="button" className="btn btn-sm" disabled={!!dbBusy || !dbKind} onClick={() => void handleRunPreflight()}>
                 <Plug size={13} />
-                {dbBusy ? '正在体检…' : '运行 5 项连接与权限测试'}
+                {dbBusy === 'check' ? '正在体检…' : '运行 5 项连接与权限测试'}
               </button>
               <button
                 type="button"
                 className="btn btn-sm btn-primary"
-                disabled={dbBusy || !preflightRes?.ok}
+                disabled={!!dbBusy || !preflightRes?.ok}
                 onClick={() => void handleSaveAndAttachDb()}
               >
-                保存并关联到当前空间
+                {dbBusy === 'save' ? '正在保存…' : '保存并关联到当前空间'}
               </button>
             </div>
           </div>
-        </div>
+          {preflightRes && <ConnectionReport result={preflightRes} />}
+        </fieldset>
       )}
 
-      {/* Mode C: Attach existing datasources */}
-      {mode === 'existing' && canConfigureDb && (
+      {mode === 'existing' && (
         <div className="flex flex-wrap gap-2">
-          {datasources.length === 0 ? (
-            <span className="text-2xs text-dim">当前环境尚无已保存数据源，可切换到「导入 Excel / CSV」或「配置与测试数据库」。</span>
-          ) : (
-            datasources.map((ds) => {
-              const isLinked = (detail.source_ids || []).includes(ds.id)
-              return (
-                <button
-                  key={ds.id}
-                  type="button"
-                  disabled={attachBusy}
-                  onClick={() => void handleToggleAttach(ds.id, isLinked)}
-                  className={clsx(
-                    'inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-2xs',
-                    isLinked ? 'border-[var(--accent)] bg-accent/10 text-fg font-medium' : 'bg-elev/40 text-dim hover:text-fg',
-                  )}
-                >
-                  <Database size={12} />
-                  <span>{ds.name}</span>
-                  <span className="mono text-[10px]">({ds.kind})</span>
-                  {isLinked && <CheckCircle2 size={12} className="text-accent" />}
-                </button>
-              )
-            })
-          )}
+          {datasources.length === 0 && <span className="text-dim">暂无已保存的数据源。</span>}
+          {datasources.map(ds => {
+            const linked = (detail.source_ids ?? []).includes(ds.id)
+            return (
+              <button key={ds.id} type="button" disabled={busy || (!ds.enabled && !linked)}
+                onClick={() => void toggleBinding(ds, linked)} className="btn btn-sm">
+                <Database size={12} /> {ds.name} · {ds.kind}
+                <span className="text-dim">{linked ? '解除关联' : ds.enabled ? '关联' : '已停用'}</span>
+              </button>
+            )
+          })}
         </div>
       )}
-
-      {/* Structured 5-Stage Preflight Result Card */}
-      {preflightRes && (
-        <div
-          className="rounded-lg border p-3.5 space-y-2 text-2xs"
-          style={{
-            borderColor: preflightRes.ok
-              ? 'color-mix(in srgb, var(--ok) 40%, var(--border))'
-              : 'color-mix(in srgb, var(--err) 45%, var(--border))',
-            background: preflightRes.ok
-              ? 'color-mix(in srgb, var(--ok) 6%, var(--bg-panel))'
-              : 'color-mix(in srgb, var(--err) 6%, var(--bg-panel))',
-          }}
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className={clsx('font-semibold', preflightRes.ok ? 'text-[var(--ok)]' : 'text-[var(--err)]')}>
-              {preflightRes.summary}
-            </span>
-            <span className="mono text-[10px] text-dim">
-              分类：{preflightRes.error_category} · {preflightRes.elapsed_ms}ms
-            </span>
-          </div>
-          <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-5">
-            {preflightRes.checks.map((ck) => (
-              <div key={ck.key} className="rounded border bg-panel px-2.5 py-1.5 space-y-0.5">
-                <div className="flex items-center justify-between gap-1 font-medium text-fg">
-                  <span>{ck.label}</span>
-                  <span
-                    className="text-[10px]"
-                    style={{
-                      color:
-                        ck.status === 'passed'
-                          ? 'var(--ok)'
-                          : ck.status === 'failed'
-                            ? 'var(--err)'
-                            : 'var(--warn)',
-                    }}
-                  >
-                    {ck.status === 'passed' ? '通过' : ck.status === 'failed' ? '失败' : '提醒'}
-                  </span>
-                </div>
-                <div className="text-[10px] text-dim">{ck.message}</div>
-                {ck.fix_hint && <div className="text-[10px] text-accent">修复：{ck.fix_hint}</div>}
-              </div>
-            ))}
-          </div>
-          {!preflightRes.ok && preflightRes.next_action && (
-            <div className="text-fg">下一步建议：{preflightRes.next_action}</div>
-          )}
-        </div>
-      )}
-    </section>
+    </div>
   )
 }
 

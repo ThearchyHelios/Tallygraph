@@ -29,6 +29,7 @@ import {
 import { modelingApi } from '../../api/modeling'
 import type {
   ModelingCandidate,
+  ModelingSourceOption,
   ModelingDocumentChangeImpact,
   ModelingImpactPreview,
   ModelingMaintenanceScanResult,
@@ -112,9 +113,24 @@ export function ModelingWorkspacePage() {
     can_view_technical: boolean
   }>({ caller_role: 'business_user', can_publish: false, can_view_technical: false })
   const [detail, setDetail] = useState<ModelingWorkspaceDetail | null>(null)
-  const [datasources, setDatasources] = useState<
-    Array<{ id: string; name: string; kind: string; table_count?: number; origin?: string }>
-  >([])
+  const [datasources, setDatasources] = useState<ModelingSourceOption[]>([])
+  const documentHeading = useRef<HTMLHeadingElement>(null)
+  const sourceRefresh = useRef(0)
+  const refreshSources = useCallback(async () => {
+    // Preserve the open schema browser, local draft and each source's own report.
+    const requestId = ++sourceRefresh.current
+    try {
+      const [ws, sources, list] = await Promise.all([
+        modelingApi.getWorkspace(activeWsId), modelingApi.listDatasources(), modelingApi.listWorkspaces(),
+      ])
+      if (requestId !== sourceRefresh.current) return
+      setDetail(current => current?.id === ws.id && current.revision <= ws.revision ? ws : current)
+      setDatasources(sources)
+      setWorkspaces(list.items)
+    } catch (error) {
+      toast.error(error)
+    }
+  }, [activeWsId])
   const [loadingList, setLoadingList] = useState(true)
   const [loadingDetail, setLoadingDetail] = useState(false)
   const [busy, setBusy] = useState<string | null>(null)
@@ -309,6 +325,7 @@ export function ModelingWorkspacePage() {
   }, [loadWorkspaces])
 
   useEffect(() => {
+    sourceRefresh.current++
     if (activeWsId) void loadDetail(activeWsId)
     else setDetail(null)
   }, [activeWsId, loadDetail])
@@ -924,6 +941,7 @@ export function ModelingWorkspacePage() {
                           <input
                             type="checkbox"
                             checked={checked}
+                            disabled={!ds.enabled}
                             onChange={() =>
                               setNewWsSources((prev) =>
                                 checked ? prev.filter((x) => x !== ds.id) : [...prev, ds.id],
@@ -931,7 +949,7 @@ export function ModelingWorkspacePage() {
                             }
                           />
                           <Database size={11} />
-                          <span>{ds.name}</span>
+                          <span>{ds.name} · {ds.kind === 'oracle' ? 'Oracle' : ds.kind}{!ds.enabled && ' · 已停用'}</span>
                         </label>
                       )
                     })
@@ -978,7 +996,6 @@ export function ModelingWorkspacePage() {
                 activeTab={activeTab}
                 onJumpTab={setTab}
                 onSaveAndExit={handleSaveAndExit}
-                onRetryAnalyze={handleAnalyze}
                 onRetryVerify={handleVerify}
                 busy={busy}
               />
@@ -991,11 +1008,13 @@ export function ModelingWorkspacePage() {
                   {/* Left 2 cols: Inline Data Source Setup + Upload / Paste & Document List */}
                   <div className="lg:col-span-2 flex flex-col gap-5">
                     <InlineDataSetupPanel
+                      key={detail.id}
                       detail={detail}
                       datasources={datasources}
-                      onDataUpdated={async () => {
-                        await loadWorkspaces()
-                        await loadDetail(detail.id)
+                      onDataUpdated={refreshSources}
+                      onContinue={() => {
+                        documentHeading.current?.focus({ preventScroll: true })
+                        documentHeading.current?.scrollIntoView({ block: 'center' })
                       }}
                     />
 
@@ -1006,7 +1025,7 @@ export function ModelingWorkspacePage() {
                     <section className="rounded-xl border bg-panel p-5 flex flex-col gap-4">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div>
-                          <h2 className="text-sm font-semibold text-fg">第二步：导入业务规范与独立参考核对表</h2>
+                          <h2 ref={documentHeading} tabIndex={-1} className="text-sm font-semibold text-fg">第二步：导入业务规范与独立参考核对表</h2>
                           <p className="text-2xs text-dim">
                             支持同时导入 Word/Markdown 口径规范、Excel/CSV 独立参考答案与数据字典；相同内容重复上传会自动幂等去重。
                           </p>
