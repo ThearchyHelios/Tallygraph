@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 import copy
+import math
 import re
 from typing import Any
 
@@ -2127,6 +2128,28 @@ async def rollback_publish_snapshot(
     }
 
 
+def _check_draft_rule(rule: Mapping[str, Any], percent: bool) -> None:
+    """Reject explicit invalid user input before the monitoring policy applies legacy defaults."""
+    if "direction" in rule and rule["direction"] not in ("up", "down", "both"):
+        raise MonitoringValidationError("请选择上升、下降或双向变化。", code="invalid_rule_direction")
+    if "change_unit" in rule and rule["change_unit"] not in ("pp", "pct", "abs"):
+        raise MonitoringValidationError("请明确变化单位。", code="invalid_change_unit")
+    if not percent and (rule.get("change_unit") == "pp" or any(k in rule for k in ("drop_pp", "rise_pp", "recover_pp"))):
+        raise MonitoringValidationError("只有百分数指标才可按百分点比较。", code="invalid_change_unit")
+    for key in ("consecutive", "recover_periods"):
+        if key in rule and not re.fullmatch(r"(?:[1-9]|[12][0-9]|30)", str(rule[key])):
+            raise MonitoringValidationError("连续异常和恢复期数都应填写 1 至 30 的整数。", code="invalid_period_count")
+    for key in ("threshold_delta", "drop_pp", "rise_pp", "drop_pct", "rise_pct", "recover_abs", "recover_pp", "recover_pct"):
+        if key not in rule:
+            continue
+        try:
+            value = float(str(rule[key]))
+        except (TypeError, ValueError, OverflowError):
+            value = math.nan
+        if not math.isfinite(value) or value < 0 or (value == 0 and not key.startswith("recover_")):
+            raise MonitoringValidationError("变化阈值须为正数，恢复阈值须为非负数。", code="invalid_watch_threshold")
+
+
 async def create_watch_draft_from_modeling(
     session: AsyncSession,
     *,
@@ -2208,7 +2231,9 @@ async def create_watch_draft_from_modeling(
 
     percent = "%" in str((cand.payload or {}).get("unit") or "")
     grain = (cand.payload or {}).get("default_time_grain") or "day"
-    merged_rule = dict(rule or {
+    if rule is not None:
+        _check_draft_rule(rule, percent)
+    merged_rule = dict(rule if rule is not None else {
         "direction": "down", "consecutive": 2, "recover_periods": 2,
         **({"change_unit": "pp", "drop_pp": 3.0, "recover_pp": 1.0} if percent else
            {"change_unit": "abs", "threshold_delta": 3.0, "recover_abs": 1.0}),

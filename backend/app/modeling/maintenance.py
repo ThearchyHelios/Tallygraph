@@ -123,6 +123,18 @@ async def import_revised_spec_and_diff(
     if ws is None:
         raise ValueError(f"找不到建模工作区「{workspace_id}」")
 
+    selection_query = select(ModelingCandidate).where(
+        ModelingCandidate.workspace_id == workspace_id,
+        ModelingCandidate.kind == "metric",
+    )
+    if candidate_key is not None:
+        selection_query = selection_query.where(ModelingCandidate.candidate_key == candidate_key)
+    targets = list(await session.scalars(selection_query))
+    if candidate_key is not None and not targets:
+        raise MonitoringValidationError(
+            "未找到要调整的指标，请重新选择后再导入。", code="modeling_target_changed",
+        )
+
     ing = await add_source_document(
         session,
         workspace_id=workspace_id,
@@ -143,20 +155,6 @@ async def import_revised_spec_and_diff(
     extracted_r = _extract_v2_rules_from_text(doc_row.raw_text, selection)
     if proposed_field_overrides:
         extracted_r.update(dict(proposed_field_overrides))
-
-    metric_cands = list(
-        (
-            await session.execute(
-                select(ModelingCandidate).where(
-                    ModelingCandidate.workspace_id == workspace_id,
-                    ModelingCandidate.kind == "metric",
-                )
-            )
-        ).scalars().all()
-    )
-    targets = [c for c in metric_cands if not candidate_key or c.candidate_key == candidate_key]
-    if not targets and metric_cands:
-        targets = [metric_cands[0]]
 
     diff_items: list[dict[str, Any]] = []
     affected_metric_keys: set[str] = set()

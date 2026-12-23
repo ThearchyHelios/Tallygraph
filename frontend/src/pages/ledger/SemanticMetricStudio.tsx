@@ -25,6 +25,7 @@ import type {
 } from '../../api/semanticMetrics'
 import { confirmDialog, CopyButton, Field, Modal, Notice, Spinner, toast } from '../../components/ui'
 import { useAtLeast } from '../../store/auth'
+import { modelingMetricLink } from '../modeling/metricTarget'
 import { useDatasources } from '../../store/catalog'
 import type { CanonicalEntity } from '../../typesLedger'
 import type { KbDocument } from '../../types'
@@ -1741,7 +1742,7 @@ export function SemanticMetricCardsSection({
               </button>
               <div className="flex shrink-0 items-center gap-1">
                 {builder && workspace && (
-                  <Link to={`/modeling?ws=${encodeURIComponent(workspace)}`} className="btn btn-xs btn-ghost">
+                  <Link to={modelingMetricLink(workspace, m)} className="btn btn-xs btn-ghost">
                     前往建模维护
                   </Link>
                 )}

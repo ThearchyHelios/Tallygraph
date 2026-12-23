@@ -29,7 +29,7 @@ export function changeUnit(rule: Record<string, unknown>, unit?: string) {
   return unit?.includes('%') ? 'pp' : 'abs'
 }
 
-export function comparisonThreshold(config: MonitoringWatchVersion, unit: string, value: number) {
+export function comparisonThreshold(config: Pick<MonitoringWatchVersion, 'baseline' | 'rule'>, unit: string, value: number) {
   const kind = changeUnit(config.rule, unit)
   if (config.baseline.kind === 'fixed_threshold') {
     return { label: unit || '指标单位', rule: { threshold: value } }

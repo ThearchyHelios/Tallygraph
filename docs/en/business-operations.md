@@ -27,3 +27,9 @@ Enter an incorrect second expectation and check that publication is blocked with
 A signed-in, verified business owner can review guidance for authorized metrics when chat is disabled. This does not enable AI suggestions, chat, formula edits or any additional data grants. Personal access keys and ordinary users do not inherit review rights.
 
 Check with a designated owner, an ordinary user and a user whose access has been revoked. The server rechecks the role and data access on submission, including from an open page.
+
+## Opening the original model and tracking a metric
+
+Builders can follow a published metric to the owning workspace and a single matching candidate. Missing, ambiguous or stale targets require a fresh selection. Start in the workspace for multi-metric edits. Verify the selection and inspect its impact before publishing.
+
+Check direction, unit, magnitude, consecutive observations and recovery before saving a watch. Test a three percentage point fall in retail, four extra support cases and an eight percent change in either direction for subscriptions. Invalid numbers must stay in the form. Review the draft in monitoring before activation.

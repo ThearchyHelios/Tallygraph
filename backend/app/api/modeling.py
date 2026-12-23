@@ -21,6 +21,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api import deps
 from app.api.coded import CodedHTTPException
 from app.data import entity_docs
+from app.data.metric_governance import metric_workspaces
+from app.db.models_metrics import SemanticMetric
 from app.db.base import get_session, utcnow
 from app.db.models_modeling import ModelingCandidate, ModelingWorkspace
 from app.semantics.measures import MetricGrain, MetricKind
@@ -317,10 +319,55 @@ async def api_patch_modeling_workspace(
     return detail
 
 
+def _target_conflict() -> CodedHTTPException:
+    return CodedHTTPException(409, "指标版本、归属或维护目标已变化，请回到指标卡片重新选择。", "modeling_target_changed")
+
+
+async def _metric_target(
+    workspace_id: str,
+    session: AsyncSession = Depends(get_session),
+    metric: str | None = None,
+    version: int | None = None,
+) -> str | None:
+    """Resolve a card link against the current publication on every targeted operation."""
+    if metric is None and version is None:
+        return None
+    if resolve_modeling_role(deps.current_principal()) != "builder":
+        raise CodedHTTPException(403, "请由有构建权限的人员从指标卡片维护。", "modeling_target_forbidden")
+    if not metric or not version:
+        raise _target_conflict()
+    row = await session.scalar(select(SemanticMetric).where(
+        SemanticMetric.key == metric, SemanticMetric.version == version, SemanticMetric.status == "enabled",
+    ))
+    workspace = await session.get(ModelingWorkspace, workspace_id)
+    if row is None or not workspace or row.source_id not in (workspace.source_ids or []):
+        raise _target_conflict()
+    owner = (await metric_workspaces(session, [row]))[metric]
+    if owner != workspace_id:
+        raise _target_conflict()
+    candidates = list(await session.scalars(select(ModelingCandidate).where(
+        ModelingCandidate.workspace_id == workspace_id, ModelingCandidate.kind == "metric",
+        ModelingCandidate.target_ref == metric,
+    ).limit(2)))
+    if len(candidates) != 1:
+        raise _target_conflict()
+    candidate = candidates[0]
+    source = (candidate.payload.get("technical") or {}).get("source_id") or candidate.payload.get("source_id")
+    if source and source != row.source_id:
+        raise _target_conflict()
+    return candidate.candidate_key
+
+
+def _check_target(target: str | None, keys: list[str] | None) -> None:
+    if target is not None and keys != [target]:
+        raise _target_conflict()
+
+
 @router.get("/workspaces/{workspace_id}")
 async def api_get_modeling_workspace(
     workspace_id: str,
     session: AsyncSession = Depends(get_session),
+    target: str | None = Depends(_metric_target),
 ) -> dict[str, Any]:
     principal = deps.current_principal()
     role = resolve_modeling_role(principal)
@@ -331,6 +378,8 @@ async def api_get_modeling_workspace(
     detail["caller_role"] = role
     detail["can_publish"] = include_tech
     detail["can_view_technical"] = include_tech
+    if target is not None:
+        detail["target_candidate"] = target
     return detail
 
 
@@ -461,7 +510,9 @@ async def api_verify_modeling_workspace(
     workspace_id: str,
     payload: VerifyCandidatesIn,
     session: AsyncSession = Depends(get_session),
+    target: str | None = Depends(_metric_target),
 ) -> dict[str, Any]:
+    _check_target(target, payload.candidate_keys)
     try:
         return await verify_workspace_candidates(
             session,
@@ -579,7 +630,9 @@ async def api_preview_modeling_impact(
     workspace_id: str,
     payload: ImpactPreviewIn,
     session: AsyncSession = Depends(get_session),
+    target: str | None = Depends(_metric_target),
 ) -> dict[str, Any]:
+    _check_target(target, payload.selected_candidate_keys)
     try:
         return await preview_publish_impact(
             session,
@@ -599,7 +652,9 @@ async def api_publish_modeling_workspace(
     payload: PublishIn,
     session: AsyncSession = Depends(get_session),
     x_actor: str | None = Header(default=None),
+    target: str | None = Depends(_metric_target),
 ) -> dict[str, Any]:
+    _check_target(target, payload.selected_candidate_keys)
     principal = deps.current_principal()
     actor = deps.actor_of(x_actor) or principal.username or "modeling_builder"
     try:
@@ -663,7 +718,9 @@ async def api_create_watch_draft_from_modeling(
     payload: WatchDraftFromModelingIn,
     session: AsyncSession = Depends(get_session),
     x_actor: str | None = Header(default=None),
+    target: str | None = Depends(_metric_target),
 ) -> dict[str, Any]:
+    _check_target(target, [payload.candidate_key])
     principal = deps.current_principal()
     actor = deps.actor_of(x_actor) or principal.username or "modeling_user"
     try:
@@ -700,7 +757,9 @@ async def api_reimport_v2_spec(
     payload: ReimportV2In,
     session: AsyncSession = Depends(get_session),
     x_actor: str | None = Header(default=None),
+    target: str | None = Depends(_metric_target),
 ) -> dict[str, Any]:
+    _check_target(target, [payload.candidate_key] if payload.candidate_key else None)
     principal = deps.current_principal()
     actor = deps.actor_of(x_actor) or principal.username or "modeling_user"
     try:
@@ -728,7 +787,9 @@ async def api_apply_v2_diff(
     payload: V2DiffApplyIn,
     session: AsyncSession = Depends(get_session),
     x_actor: str | None = Header(default=None),
+    target: str | None = Depends(_metric_target),
 ) -> dict[str, Any]:
+    _check_target(target, [payload.candidate_key])
     principal = deps.current_principal()
     actor = deps.actor_of(x_actor) or principal.username or "modeling_user"
     try:

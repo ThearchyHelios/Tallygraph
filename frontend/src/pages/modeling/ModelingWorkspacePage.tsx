@@ -28,6 +28,7 @@ import {
 } from 'lucide-react'
 import { modelingApi } from '../../api/modeling'
 import type {
+  MetricTarget,
   ModelingCandidate,
   ModelingSourceOption,
   ModelingDocumentChangeImpact,
@@ -53,6 +54,7 @@ import {
   WorkspaceHubList,
 } from './ModelingOnboardingPanel'
 import { ModelingRelationshipGraphView } from './ModelingRelationshipGraph'
+import { draftRule, initialRule, ModelingWatchRule } from './ModelingWatchRule'
 
 type TabKey = 'import' | 'questions' | 'graph' | 'verify' | 'maintenance'
 
@@ -96,11 +98,22 @@ const DEFAULT_TARGET: MonitoringTargetConfig = {
 }
 
 export function ModelingWorkspacePage() {
+  const {workspaceId} = useParams()
+  const [params] = useSearchParams()
+  const metric = params.get('metric')
+  const version = params.get('version')
+  const target = useMemo(() => metric === null && version === null ? undefined
+    : {metric: metric ?? '', version: version ?? ''}, [metric, version])
+  // Moving between two cards in one workspace must not carry over draft edits or selections.
+  return <WorkspaceScreen key={target && JSON.stringify([workspaceId || params.get('ws'), target])} target={target} />
+}
+
+function WorkspaceScreen({target}: {target?: MetricTarget}) {
   const { workspaceId: routeWsId } = useParams()
   const [searchParams, setSearchParams] = useSearchParams()
   const navigate = useNavigate()
 
-  const activeTab = (['import', 'questions', 'graph', 'verify', 'maintenance'].includes(
+  const activeTab = target ? (searchParams.get('tab') === 'verify' ? 'verify' : 'maintenance') : (['import', 'questions', 'graph', 'verify', 'maintenance'].includes(
     searchParams.get('tab') || '',
   )
     ? searchParams.get('tab')
@@ -188,8 +201,7 @@ export function ModelingWorkspacePage() {
   const [watchExplicitAll, setWatchExplicitAll] = useState(false)
   const [watchTarget, setWatchTarget] = useState<MonitoringTargetConfig>(DEFAULT_TARGET)
   const [watchScopeError, setWatchScopeError] = useState<string | null>(null)
-  const [watchThreshold, setWatchThreshold] = useState('3')
-  const [watchConsecutive, setWatchConsecutive] = useState('2')
+  const [watchRule, setWatchRule] = useState(() => initialRule(''))
   const [createdWatchId, setCreatedWatchId] = useState<string | null>(null)
 
   // Daily maintenance: v2 spec diff & new objects/codes scan
@@ -215,6 +227,8 @@ export function ModelingWorkspacePage() {
   const selectWorkspace = useCallback(
     (wsId: string, tab?: TabKey) => {
       const next = new URLSearchParams(searchParams)
+      next.delete('metric')
+      next.delete('version')
       if (!wsId) {
         next.delete('ws')
         next.delete('tab')
@@ -283,7 +297,12 @@ export function ModelingWorkspacePage() {
     }
     setLoadingDetail(true)
     try {
-      const res = await modelingApi.getWorkspace(wsId)
+      const res = await modelingApi.getWorkspace(wsId, target)
+      if (target && (!res.can_publish || !res.target_candidate ||
+          !res.candidates.some(c => c.kind === 'metric' && c.candidate_key === res.target_candidate &&
+            c.target_ref === target.metric))) {
+        throw new Error('请回到指标卡片重新选择当前版本')
+      }
       setDetail((prevDetail) => {
         const switched = prevDetail?.id !== res.id
         if (switched) {
@@ -292,7 +311,8 @@ export function ModelingWorkspacePage() {
           setV2Diff(null)
           setScanResult(null)
         }
-        const firstMetric = res.candidates.find((c) => c.kind === 'metric')
+        const firstMetric = res.candidates.find(c =>
+          c.kind === 'metric' && (!target || c.candidate_key === res.target_candidate))
         if (firstMetric) {
           setWatchCandKey((prev) => (switched || !prev ? firstMetric.candidate_key : prev))
           setV2CandKey((prev) => (switched || !prev ? firstMetric.candidate_key : prev))
@@ -307,6 +327,7 @@ export function ModelingWorkspacePage() {
       const publishable = res.candidates
         .filter(
           (c) =>
+            (!target || c.candidate_key === res.target_candidate) &&
             c.status !== 'rejected' &&
             c.status !== 'deferred' &&
             (!c.blocks_formal_alert || c.verification_status === 'verified_restricted'),
@@ -317,11 +338,12 @@ export function ModelingWorkspacePage() {
       // Sync question defaults from server without clobbering active explicit user picks on the same revision
       syncQuestionChoices(res.questions, false)
     } catch (e) {
+      if (target) setDetail(null)
       toast.error(e)
     } finally {
       setLoadingDetail(false)
     }
-  }, [syncQuestionChoices])
+  }, [syncQuestionChoices, target])
 
   useEffect(() => {
     void loadWorkspaces()
@@ -334,18 +356,20 @@ export function ModelingWorkspacePage() {
   }, [activeWsId, loadDetail])
 
   const metricCandidates = useMemo(
-    () => (detail?.candidates ?? []).filter((c) => c.kind === 'metric'),
-    [detail],
+    () => (detail?.candidates ?? []).filter(c =>
+      c.kind === 'metric' && (!target || c.candidate_key === detail?.target_candidate)),
+    [detail, target],
   )
   const publishedOrVerifiedMetric = useMemo(() => {
     const chosen = metricCandidates.find((c) => c.candidate_key === watchCandKey)
     return chosen ?? metricCandidates[0] ?? null
   }, [metricCandidates, watchCandKey])
   const watchUnit = String(publishedOrVerifiedMetric?.payload.unit ?? '')
-  const watchPercent = watchUnit.includes('%')
+  const watchGrain = String(publishedOrVerifiedMetric?.payload.default_time_grain || 'day')
+  const comparison = draftRule(watchRule, watchUnit, watchGrain)
   const guidance = detail?.onboarding_state?.domain_options?.guidance
   const watchBlock = !publishedOrVerifiedMetric?.target_ref ? '发布指标后可生成监控草稿'
-    : watchScopeError || (!watchExplicitAll && !Object.keys(watchScope).length ? '请选择业务对象或确认全量范围'
+    : comparison.error || watchScopeError || (!watchExplicitAll && !Object.keys(watchScope).length ? '请选择业务对象或确认全量范围'
       : watchTarget.mode !== 'overall' && !watchTarget.split_by.length ? '请选择逐个跟踪的对象维度' : '')
 
   useEffect(() => {
@@ -354,8 +378,7 @@ export function ModelingWorkspacePage() {
     setWatchExplicitAll(false)
     setWatchTarget(DEFAULT_TARGET)
     setWatchScopeError(null)
-    setWatchThreshold('3')
-    setWatchConsecutive('2')
+    setWatchRule(initialRule(watchUnit))
     setCreatedWatchId(null)
   }, [detail?.id, publishedOrVerifiedMetric?.candidate_key, publishedOrVerifiedMetric?.label, watchUnit])
 
@@ -546,7 +569,8 @@ export function ModelingWorkspacePage() {
     try {
       await modelingApi.verifyWorkspace(detail.id, {
         tolerance_pp: tolVal,
-      })
+        candidate_keys: target && detail.target_candidate ? [detail.target_candidate] : undefined,
+      }, target)
       toast.ok('候选指标试算已完成，请检查核对结果和适用的边界条件')
       await loadDetail(detail.id)
     } catch (e) {
@@ -563,7 +587,7 @@ export function ModelingWorkspacePage() {
       const useIsolate = overrideIsolateLegacy ?? isolateLegacyConflicts
       const res = await modelingApi.previewImpact(detail.id, selectedPublishKeys, {
         isolate_legacy_conflicts: useIsolate,
-      })
+      }, target)
       setImpactPreview(res)
       if (!res.can_publish && res.blockers.length > 0) {
         toast.warn(`检测到 ${res.blockers.length} 项发布阻断，请先完成必要确认或核验`)
@@ -590,11 +614,12 @@ export function ModelingWorkspacePage() {
         selected_watch_ids: selectedMigrateWatchIds,
         isolate_legacy_conflicts: isolateLegacyConflicts,
         reason: publishReason.trim() || '经业务确认与独立对账核验后发布',
-      })
+      }, target)
       toast.ok(`原子发布成功（快照 v${String(res.snapshot_version ?? '')}），已支持一键安全回退`)
       setImpactPreview(null)
       setIsolateLegacyConflicts(false)
-      await loadDetail(detail.id)
+      if (target) navigate('/ledger/calibers', { replace: true })
+      else await loadDetail(detail.id)
     } catch (e) {
       toast.error(e)
     } finally {
@@ -616,17 +641,9 @@ export function ModelingWorkspacePage() {
         scope: watchScope,
         explicit_all_scope: watchExplicitAll,
         monitoring_target: watchTarget,
-        baseline: ['week', 'month'].includes(String(publishedOrVerifiedMetric.payload.default_time_grain))
-          ? { kind: 'previous_period' } : undefined,
-        rule: {
-          direction: 'down',
-          ...(watchPercent
-            ? { drop_pp: Math.abs(Number(watchThreshold) || 3), change_unit: 'pp', recover_pp: 1 }
-            : { threshold_delta: Math.abs(Number(watchThreshold) || 3), change_unit: 'abs', recover_abs: 1 }),
-          consecutive: Math.max(1, Number(watchConsecutive) || 2),
-          recover_periods: 2,
-        },
-      })
+        baseline: comparison.baseline,
+        rule: comparison.rule,
+      }, target)
       setCreatedWatchId(res.watch.id)
       toast.ok('已生成静默观察监控草稿（未自动启用生产调度或通知），可前往历史回放验证')
     } catch (e) {
@@ -648,7 +665,7 @@ export function ModelingWorkspacePage() {
         version_label: v2Version.trim() || 'v2',
         raw_text: v2Text.trim(),
         candidate_key: v2CandKey || undefined,
-      })
+      }, target)
       setV2Diff(res)
       const defaults: Record<string, boolean> = {}
       for (const item of res.diff_items) {
@@ -682,7 +699,7 @@ export function ModelingWorkspacePage() {
         candidate_key: candidateKey,
         accept_fields: acceptFields,
         reject_fields: rejectFields,
-      })
+      }, target)
       toast.ok(`已应用差异决议（采纳 ${acceptFields.length} 项，保留本地 ${rejectFields.length} 项），受影响指标已重置待复核试算`)
       await loadDetail(detail.id)
     } catch (e) {
@@ -750,12 +767,16 @@ export function ModelingWorkspacePage() {
                 </span>
               </div>
               <p className="truncate text-xs text-dim">
-                上传业务规范与报表 → AI 联合数据结构自动建模 → 业务确认与并排对账 → 发布生效与版本化维护
+                {target ? '从指标卡片核对本次变更' : '上传业务规范与报表 → AI 联合数据结构自动建模 → 业务确认与并排对账 → 发布生效与版本化维护'}
               </p>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {target ? <>
+              <Link className="btn btn-sm" to="/ledger/calibers">返回指标卡片</Link>
+              {detail && <Link className="btn btn-sm" to={'/modeling?ws=' + encodeURIComponent(detail.id)}>打开整个空间</Link>}
+            </> : <>
             {/* Workspace Selector (Formal vs Rehearsal separated) */}
             {workspaces.length > 0 && (
               <select
@@ -813,6 +834,7 @@ export function ModelingWorkspacePage() {
               <Plus size={13} />
               新建建模空间
             </button>
+            </>}
             <button
               type="button"
               className="btn btn-sm btn-ghost"
@@ -831,7 +853,7 @@ export function ModelingWorkspacePage() {
         {detail && (
           <div className="mx-auto flex max-w-[1360px] flex-wrap items-center justify-between gap-2 px-5">
             <nav aria-label="业务建模工作流步骤" className="flex flex-wrap items-center gap-1">
-              {TABS.map((t) => {
+              {TABS.filter(t => !target || t.key === 'maintenance' || t.key === 'verify').map((t) => {
                 const Icon = t.icon
                 const active = activeTab === t.key
                 const badge = t.key === 'questions' ? detail.open_question_count ?? 0 : 0
@@ -848,7 +870,7 @@ export function ModelingWorkspacePage() {
                     )}
                   >
                     <Icon size={13} className={active ? 'text-accent' : undefined} />
-                    <span>{t.label}</span>
+                    <span>{target ? (t.key === 'maintenance' ? '修改规范' : '试算与发布') : t.label}</span>
                     {badge > 0 && (
                       <span className="rounded-full bg-[var(--warn)] px-1.5 py-0.5 text-[10px] font-semibold text-white tnum">
                         {badge}
@@ -1008,6 +1030,10 @@ export function ModelingWorkspacePage() {
               <Spinner />
               正在加载业务建模空间…
             </div>
+          ) : target && (!detail || !builder) ? (
+            <p role="alert" className="rounded-xl border bg-panel p-5 text-sm">
+              无法继续维护该指标。请确认有构建权限，并从指标卡片重新选择当前版本。
+            </p>
           ) : !detail ? (
             <WorkspaceHubList
               workspaces={workspaces}
@@ -1020,15 +1046,19 @@ export function ModelingWorkspacePage() {
             />
           ) : (
             <>
-              {/* Guided 6-Step Progress Bar, Blocker Remediation & Save/Exit */}
-              <GuidedOnboardingBanner
+              {target ? (
+                <section className="rounded-xl border bg-panel p-4 text-sm">
+                  <h2 className="font-semibold">{metricCandidates[0]?.label} · 版本 {target.version}</h2>
+                  <p className="mt-1 text-xs text-dim">本次仅维护这项指标。调整共享规则、关联指标或回退整个版本时，请打开整个空间。</p>
+                </section>
+              ) : <GuidedOnboardingBanner
                 detail={detail}
                 activeTab={activeTab}
                 onJumpTab={setTab}
                 onSaveAndExit={handleSaveAndExit}
                 onRetryVerify={handleVerify}
                 busy={busy}
-              />
+              />}
 
               {/* ============================================================= */}
               {/* TAB 1: Data Connection, Multi-Doc Import & Joint Discovery    */}
@@ -1713,7 +1743,7 @@ export function ModelingWorkspacePage() {
                           onClick={() => void handleVerify()}
                         >
                           <Play size={13} />
-                          {busy === 'verify' ? '试算核对中…' : '执行全量试算与对账'}
+                          {busy === 'verify' ? '试算核对中…' : target ? '试算并核对该指标' : '执行全量试算与对账'}
                         </button>
                       </div>
                     </div>
@@ -1735,10 +1765,12 @@ export function ModelingWorkspacePage() {
                           </div>
                         </div>
                         <div className="flex items-center gap-2 shrink-0">
-                          <button type="button" className="btn btn-xs" onClick={() => setTab('questions')}>
+                          {target ? <Link className="btn btn-xs" to={'/modeling?tab=questions&ws=' + encodeURIComponent(detail.id)}>
+                            回到工作区调整规则
+                          </Link> : <button type="button" className="btn btn-xs" onClick={() => setTab('questions')}>
                             <RotateCcw size={11} />
                             返回调整规则 / 撤回误选
-                          </button>
+                          </button>}
                           <button
                             type="button"
                             className="btn btn-xs btn-primary"
@@ -2120,7 +2152,7 @@ export function ModelingWorkspacePage() {
 
                     {/* Candidate Checklist */}
                     <div className="flex flex-wrap gap-2">
-                      {detail.candidates.map((c) => {
+                      {(target ? metricCandidates : detail.candidates).map((c) => {
                         const checked = selectedPublishKeys.includes(c.candidate_key)
                         const blocked =
                           (c.blocks_formal_alert && c.verification_status !== 'verified_restricted') ||
@@ -2234,7 +2266,7 @@ export function ModelingWorkspacePage() {
                               ))}
                             </div>
                           )}
-                        {!impactPreview.can_publish &&
+                        {!target && !impactPreview.can_publish &&
                           impactPreview.can_publish_primary_without_factors &&
                           (impactPreview.suggested_candidate_keys_without_failed_factors?.length ?? 0) > 0 && (
                             <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--warn)]/45 bg-panel px-3 py-2 text-2xs">
@@ -2322,11 +2354,12 @@ export function ModelingWorkspacePage() {
                         </div>
                       </div>
 
-                      <div className="grid grid-cols-1 gap-3 md:grid-cols-4">
+                      <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                         <div>
-                          <label className="mb-1 block text-2xs text-dim">选择业务指标</label>
+                          <label className="mb-1 block text-2xs text-dim" htmlFor="watch-metric">选择业务指标</label>
                           <select
                             className="field"
+                            id="watch-metric"
                             value={publishedOrVerifiedMetric.candidate_key}
                             onChange={(e) => setWatchCandKey(e.target.value)}
                           >
@@ -2345,23 +2378,10 @@ export function ModelingWorkspacePage() {
                             onChange={(e) => setWatchName(e.target.value)}
                           />
                         </div>
-                        <div>
-                          <label className="mb-1 block text-2xs text-dim">下降阈值（{watchPercent ? '个百分点' : watchUnit || '指标单位'}）</label>
-                          <input
-                            className="field mono"
-                            value={watchThreshold}
-                            onChange={(e) => setWatchThreshold(e.target.value)}
-                          />
-                        </div>
-                        <div>
-                          <label className="mb-1 block text-2xs text-dim">连续异常期数</label>
-                          <input
-                            className="field mono"
-                            value={watchConsecutive}
-                            onChange={(e) => setWatchConsecutive(e.target.value)}
-                          />
-                        </div>
                       </div>
+
+                      <ModelingWatchRule value={watchRule} onChange={setWatchRule}
+                        unit={watchUnit} label={comparison.label} grain={watchGrain} />
 
                       <BusinessScopePicker
                         key={publishedOrVerifiedMetric.candidate_key}
@@ -2434,9 +2454,10 @@ export function ModelingWorkspacePage() {
                         />
                       </div>
                       <div>
-                        <label className="mb-1 block text-2xs text-dim">对比目标指标</label>
+                        <label className="mb-1 block text-2xs text-dim" htmlFor="revision-metric">对比目标指标</label>
                         <select
                           className="field"
+                          id="revision-metric"
                           value={v2CandKey}
                           onChange={(e) => setV2CandKey(e.target.value)}
                         >
@@ -2555,7 +2576,7 @@ export function ModelingWorkspacePage() {
                     )}
                   </section>
 
-                  {/* B. New Business Objects & Unknown Event Codes Discovery */}
+                  {!target && <>
                   <section className="rounded-xl border bg-panel p-5 flex flex-col gap-3 text-xs">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div>
@@ -2691,6 +2712,7 @@ export function ModelingWorkspacePage() {
                       </div>
                     )}
                   </section>
+                  </>}
                 </div>
               )}
             </>

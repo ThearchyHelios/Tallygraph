@@ -53,6 +53,7 @@ export AGENTLAB_SCHEDULER=0 AGENTLAB_DISABLE_DOTENV=1
 cd backend
 "$PY" -m pytest -o addopts= -v --tb=short -rs --junitxml="$reports/junit.xml" \
   tests/test_modeling_sources_browser.py tests/test_domain_ui_browser.py \
+  tests/test_modeling_metric_target.py::test_card_to_model_and_watch_in_browser \
   tests/test_definition_guide.py::test_reader_compares_definitions_in_browser \
   tests/test_investigations_browser.py tests/test_monitoring_*_browser.py
 
@@ -78,7 +79,7 @@ required = [
     "modeling/support/result.json",
     *(f"modeling/{industry}/{view}.png"
       for industry in ("retail", "subscriptions", "support")
-      for view in ("definition", "compare", "mobile")),
+      for view in ("definition", "compare", "mobile", "modeling-watch")),
     "weekly/weekly.md",
     "weekly/retry.png",
     "weekly/continued.png",

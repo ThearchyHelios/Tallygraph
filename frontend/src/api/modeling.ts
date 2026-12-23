@@ -383,6 +383,7 @@ export interface DataSourcePreflightResult {
 }
 
 export interface ModelingWorkspaceDetail extends ModelingWorkspaceSummary {
+  target_candidate?: string
   caller_role: 'business_user' | 'domain_owner' | 'builder'
   can_publish: boolean
   can_view_technical: boolean
@@ -479,6 +480,12 @@ export interface ModelingMaintenanceScanResult {
   suppressed_rejected_keys: string[]
 }
 
+export type MetricTarget = { metric: string; version: string }
+
+function metricQuery(target?: MetricTarget) {
+  return target ? '?' + new URLSearchParams(target).toString() : ''
+}
+
 export const modelingApi = {
   listWorkspaces: () =>
     get<{
@@ -489,7 +496,7 @@ export const modelingApi = {
     }>('/modeling/workspaces'),
   createWorkspace: (body: { name: string; description?: string; domain_label?: string; source_ids: string[] }) =>
     post<ModelingWorkspaceSummary>('/modeling/workspaces', body),
-  getWorkspace: (id: string) => get<ModelingWorkspaceDetail>(`/modeling/workspaces/${encodeURIComponent(id)}`),
+  getWorkspace: (id: string, target?: MetricTarget) => get<ModelingWorkspaceDetail>(`/modeling/workspaces/${encodeURIComponent(id)}${metricQuery(target)}`),
   patchWorkspace: (
     wsId: string,
     body: {
@@ -570,7 +577,8 @@ export const modelingApi = {
   verifyWorkspace: (
     wsId: string,
     body?: { candidate_keys?: string[]; sample_periods?: string[]; scope?: Record<string, unknown>; tolerance_pp?: number },
-  ) => post<Record<string, unknown>>(`/modeling/workspaces/${encodeURIComponent(wsId)}/verify`, body ?? {}),
+    target?: MetricTarget,
+  ) => post<Record<string, unknown>>(`/modeling/workspaces/${encodeURIComponent(wsId)}/verify${metricQuery(target)}`, body ?? {}),
   resolveQuestion: (
     wsId: string,
     questionId: string,
@@ -611,8 +619,9 @@ export const modelingApi = {
       explicit_shared_target_keys?: string[]
       isolate_legacy_conflicts?: boolean
     },
+    target?: MetricTarget,
   ) =>
-    post<ModelingImpactPreview>(`/modeling/workspaces/${encodeURIComponent(wsId)}/impact-preview`, {
+    post<ModelingImpactPreview>(`/modeling/workspaces/${encodeURIComponent(wsId)}/impact-preview${metricQuery(target)}`, {
       selected_candidate_keys,
       ...opts,
     }),
@@ -630,7 +639,8 @@ export const modelingApi = {
       isolate_legacy_conflicts?: boolean
       reason?: string
     },
-  ) => post<Record<string, unknown>>(`/modeling/workspaces/${encodeURIComponent(wsId)}/publish`, body),
+    target?: MetricTarget,
+  ) => post<Record<string, unknown>>(`/modeling/workspaces/${encodeURIComponent(wsId)}/publish${metricQuery(target)}`, body),
   rollbackSnapshot: (
     wsId: string,
     body: { expected_revision: number; target_snapshot_version: number; request_id?: string; reason?: string },
@@ -647,7 +657,8 @@ export const modelingApi = {
       baseline?: Record<string, unknown>
       schedule?: Record<string, unknown>
     },
-  ) => post<{ ok: boolean; watch: MonitoringWatch; auto_activated: boolean; notifications_enabled: boolean }>(`/modeling/workspaces/${encodeURIComponent(wsId)}/watch-draft`, body),
+    target?: MetricTarget,
+  ) => post<{ ok: boolean; watch: MonitoringWatch; auto_activated: boolean; notifications_enabled: boolean }>(`/modeling/workspaces/${encodeURIComponent(wsId)}/watch-draft${metricQuery(target)}`, body),
   reimportV2: (
     wsId: string,
     body: {
@@ -658,11 +669,13 @@ export const modelingApi = {
       candidate_key?: string
       proposed_field_overrides?: Record<string, unknown>
     },
-  ) => post<ModelingV2DiffResult>(`/modeling/workspaces/${encodeURIComponent(wsId)}/reimport-v2`, body),
+    target?: MetricTarget,
+  ) => post<ModelingV2DiffResult>(`/modeling/workspaces/${encodeURIComponent(wsId)}/reimport-v2${metricQuery(target)}`, body),
   applyV2Diff: (
     wsId: string,
     body: { candidate_key: string; accept_fields: string[]; reject_fields: string[] },
-  ) => post<Record<string, unknown>>(`/modeling/workspaces/${encodeURIComponent(wsId)}/v2-diff/apply`, body),
+    target?: MetricTarget,
+  ) => post<Record<string, unknown>>(`/modeling/workspaces/${encodeURIComponent(wsId)}/v2-diff/apply${metricQuery(target)}`, body),
   scanMaintenance: (wsId: string, known_event_codes: string[] = []) =>
     post<ModelingMaintenanceScanResult>(`/modeling/workspaces/${encodeURIComponent(wsId)}/maintenance/scan`, {
       known_event_codes,

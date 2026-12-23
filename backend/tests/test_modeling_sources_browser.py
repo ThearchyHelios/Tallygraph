@@ -21,7 +21,7 @@ from app.web import mount_web
 from tests.appdb import isolated_sqlite_app_db
 
 
-async def _run_browser(out, source_id, draft):
+async def _run_browser(out, source_id, draft, *, script="check-modeling-sources.mjs"):
     root = Path(__file__).resolve().parents[2]
     static = FastAPI()
     mount_web(static, Path(os.environ["AGENTLAB_MODELING_DIST"]).resolve())
@@ -39,7 +39,7 @@ async def _run_browser(out, source_id, draft):
                 assert not task.done()
                 await asyncio.sleep(0.05)
             check = await asyncio.create_subprocess_exec(
-                "node", str(root / "scripts/check-modeling-sources.mjs"), str(sock.getsockname()[1]),
+                "node", str(root / "scripts" / script), str(sock.getsockname()[1]),
                 str(out), source_id, str(draft), cwd=root,
             )
             try:
