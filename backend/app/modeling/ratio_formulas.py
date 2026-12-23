@@ -7,11 +7,12 @@ from typing import Any
 
 from app.db.models_modeling import ModelingCandidate
 from app.modeling.compiler import apply_business_rules_to_candidate
+from app.modeling.period_evidence import OPTIONS as PERIOD_OPTIONS
 
 
 PRIMARY_SOURCE = "业务规范与数据结构联合起草"
 FACTOR_SOURCE = "数据结构因子自动发现"
-FACTOR_NAMES = ("计划达成因子", "执行效率因子")
+FACTOR_NAMES = ("中间量与分母之比", "分子与中间量之比")
 
 
 def _role(candidate: ModelingCandidate) -> str:
@@ -50,8 +51,8 @@ def ratio_explanation(blueprint: Mapping[str, Any], spec: Mapping[str, Any]) -> 
         calendar = period["calendar"]
         notes = [f"按日历 {calendar['table']}.{calendar['period']} 归期"]
     else:
-        assignment = {"interval_start": "开班日", "interval_end": "交班日"}.get(strategy, "业务日")
-        notes = [f"按{assignment} {period['column']} 归期"]
+        assignment = PERIOD_OPTIONS[strategy][1] if strategy in ("interval_start", "interval_end") else "按业务日"
+        notes = [f"{assignment} {period['column']} 归期"]
     if spec.get("deduction_table"):
         deduction = blueprint.get("deduction") or blueprint["available_deduction"]
         numerator = f"({numerator} − Σ{deduction['amount_col']})"

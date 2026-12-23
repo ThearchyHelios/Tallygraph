@@ -154,6 +154,18 @@ try {
   assert.equal(await page.getByLabel('变化单位').inputValue(), retail ? 'pp' : 'abs')
   assert.equal(await page.getByLabel('调度 Cron').inputValue(), cron)
   assert.equal(await page.getByLabel('对比基准模型').inputValue(), retail ? 'same_weekday_prev_week' : 'previous_period')
+  if (retail) {
+    await page.goto(url + '/ledger/drafts')
+    const form = page.locator('[data-draft-start]')
+    const filters = form.locator('[data-draft-fixed-filters]')
+    await filters.waitFor()
+    assert.match(await form.innerText(), /数据源（AI 起草时必选）/)
+    assert.doesNotMatch(await form.innerText() + await filters.getAttribute('placeholder'),
+      /工厂|产线|班次|FOAM01|line_code|attribute_group|OEE|TEEP/i)
+    await filters.fill("region_code = 'EAST'")
+    assert.equal(await filters.inputValue(), "region_code = 'EAST'")
+    await form.screenshot({path: join(out, 'draft.png')})
+  }
   assert.deepEqual(errors, [])
   writeFileSync(join(out, 'result.json'), JSON.stringify({scene, kind, expected, status: report.status, errors}))
 } catch (err) {

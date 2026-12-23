@@ -180,6 +180,8 @@ async def test_published_effective_formula_matches_workbook_check_and_weekly(iso
     assert first["target_value"] == pytest.approx(100 * 144 / 180, abs=0.01)
     assert second["target_value"] == pytest.approx(100 * (116 - (8 if extra_scrap else 4)) / 144, abs=0.01)
     assert second["base_value"] == pytest.approx(100 * (134 - 4) / 152, abs=0.01)
+    assert first["metric_name"].startswith("中间量与分母之比")
+    assert second["metric_name"].startswith("分子与中间量之比")
     assert second["metric_name"] == items[KEY + "_f2"]["label"]
     assert "scrap_racks" in second["metric_name"]
     assert (
@@ -241,6 +243,7 @@ async def test_additive_no_adjustment_has_no_implicit_deduction_or_dedup(iso_env
         item = items[key + suffix]
         for text in (item["label"], item["payload"]["business_summary"]):
             assert "扣减" not in text and "去重" not in text
+            assert "计划达成" not in text and "执行效率" not in text
     assert "pkg_delivered_ok" in items[key + "_f2"]["label"]
     assert "pkg_shipped_ok" in items[key + "_f2"]["label"]
 

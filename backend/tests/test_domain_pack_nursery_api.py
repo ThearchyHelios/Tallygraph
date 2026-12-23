@@ -74,6 +74,9 @@ async def test_renamed_site_split_overnight_and_revision(iso_env, broken_day):
     detail = await api("GET", base)
     metric = next(c for c in detail["candidates"] if c["kind"] == "metric")
     assert metric["label"] == "种苗萌芽率"
+    summary = metric["payload"]["business_summary"]
+    assert "按完整区间结束日 emerged 归期" in summary
+    assert "交班" not in summary and "开班" not in summary
     publish = {
         "expected_revision": detail["revision"], "selected_candidate_keys": [metric["candidate_key"]],
         "request_id": "nursery-v1",

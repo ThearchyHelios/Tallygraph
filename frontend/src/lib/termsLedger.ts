@@ -283,14 +283,14 @@ export const LEDGER_UI = {
     noDocuments: '知识库里还没有已完成的文档',
     noDocumentsBody: '先在知识页上传业务文档，切块完成后再来起草',
     documentMeta: (collection: string, chunks: number) => `${collection} · ${formatNumber(chunks)} 段`,
-    datasource: '数据源（必选）',
+    datasource: '数据源（AI 起草时必选）',
     datasourceHint: '取数 SQL 对照这个库的真实表和列写，先探查过表结构才能起草',
     guidance: '起草要求（可选）',
     guidancePlaceholder: '例如：只整理和月度结算有关的指标',
     fixedFilters: '固定条件（可选）',
-    fixedFiltersHint: '每次运行都不变的条件写死在 SQL 里，不变成入口字段：工厂、产线、属性组这类编码都放这里。'
-      + '入口只留时间范围，最多再一个业务维度',
-    fixedFiltersPlaceholder: "例如：line_code = 'FOAM01'、attribute_group = 'OEE'",
+    fixedFiltersHint: '每次试算都使用相同条件时，在这里填写字段名和固定值。生成的查询会保留这些条件。'
+      + '运行时可选时间范围和最多一个业务维度。',
+    fixedFiltersPlaceholder: "例如：region_code = 'EAST'",
     submit: '开始起草',
     submitting: '正在发起…',
     needDoc: '请至少选一份文档',
