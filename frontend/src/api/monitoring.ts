@@ -120,7 +120,13 @@ export interface MonitoringObservation {
   observed_at: string | null
 }
 
-export interface WatchHealth {
+interface FollowupCounts {
+  open_incident_count: number
+  pending_review_count: number
+  followup_count: number
+}
+
+export interface WatchHealth extends FollowupCounts {
   watch_id: string
   name: string
   state: string
@@ -159,7 +165,6 @@ export interface WatchHealth {
   by_gate_status: Record<string, number>
   by_diagnosis_status: Record<string, number>
   by_trust_level: Record<string, number>
-  open_incident_count: number
 }
 
 export interface ReplayDayDetail {
@@ -366,6 +371,9 @@ export interface ClaimTrace {
 }
 
 export interface MonitoringIncident {
+  is_active: boolean
+  needs_review: boolean
+  needs_followup: boolean
   verified_claims?: VerifiedClaim[]
   next_step?: string | null
   id: string
@@ -709,7 +717,7 @@ export interface MonitoringBriefing {
   generated_at: string
   data_updated_at: string | null
   has_demo_data: boolean
-  summary_counts: {
+  summary_counts: FollowupCounts & {
     total_watches: number
     active_watches: number
     shadow_watches: number
@@ -717,7 +725,6 @@ export interface MonitoringBriefing {
     normal_count: number
     anomaly_count: number
     quality_issue_count: number
-    pending_review_count: number
     recovered_count: number
   }
   top_incidents: MonitoringIncident[]
@@ -824,6 +831,7 @@ export interface ReviewRecord {
 }
 
 export interface WeeklyReport {
+  summary_counts: FollowupCounts
   generated_at: string
   window_days: number
   period_from: string

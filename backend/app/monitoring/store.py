@@ -13,7 +13,7 @@ import hashlib
 import json
 from typing import Any
 
-from sqlalchemy import delete, desc, func, select, update
+from sqlalchemy import case, delete, desc, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.monitoring.watch_access import BOUNDARY, freeze_access
@@ -30,6 +30,7 @@ from app.db.models_monitoring import (
     MonitoringRequest,
     WATCH_STATES,
 )
+from app.monitoring.incident_status import active_condition, followup_condition, review_condition
 from app.db.portable import insert_ignore
 from app.monitoring.diagnose import authorize_diagnosis_access, resolve_diagnosis_scope
 from app.monitoring.evaluator import opt_float, opt_int
@@ -1383,20 +1384,13 @@ async def get_watch_health(session: AsyncSession, watch_id: str) -> dict[str, An
         by_diag[diagnosis] = by_diag.get(diagnosis, 0) + count
         by_trust[trust] = by_trust.get(trust, 0) + count
 
-    active_inc_cnt = int(
-        (
-            await session.execute(
-                select(func.count())
-                .select_from(MetricIncident)
-                .where(
-                    MetricIncident.watch_id == watch_id,
-                    MetricIncident.watch_version == active_ver_num,
-                    MetricIncident.state.not_in(("closed", "recovered", "rejected", "retracted")),
-                )
-            )
-        ).scalar()
-        or 0
-    )
+    active_inc_cnt, review_cnt, followup_cnt = (await session.execute(
+        select(*(func.count(case((condition(), 1))) for condition in (
+            active_condition, review_condition, followup_condition,
+        ))).where(
+            MetricIncident.watch_id == watch_id, MetricIncident.watch_version == active_ver_num,
+        )
+    )).one()
 
     ver_row = None
     definition_drifted = False
@@ -1454,6 +1448,8 @@ async def get_watch_health(session: AsyncSession, watch_id: str) -> dict[str, An
         "by_diagnosis_status": by_diag,
         "by_trust_level": by_trust,
         "open_incident_count": active_inc_cnt,
+        "pending_review_count": review_cnt,
+        "followup_count": followup_cnt,
     }
 
 

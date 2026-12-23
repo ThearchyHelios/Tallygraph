@@ -352,6 +352,16 @@ export function MonitoringWeeklyReportPage() {
                     <div className="mt-1 text-lg font-semibold text-[var(--err)]">{report.unresolved_items.length}</div>
                   </div>
                 </div>
+                <p className="mt-2 text-xs text-dim">
+                  待闭环事项中，{report.summary_counts.open_incident_count} 条仍在跟踪，{report.summary_counts.pending_review_count} 条待复核。同一事件可同时符合两项。
+                </p>
+                {report.recurring_issues.length > 0 && (
+                  <div className="space-y-1 border-t pt-3 text-xs">
+                    <ReportRows label="恢复后再次触发" rows={report.recurring_issues}>{(row, index) => (
+                      <div key={index}>{String(row.watch_name)} · {String(row.scope_label)} · 共 {String(row.incident_count)} 段</div>
+                    )}</ReportRows>
+                  </div>
+                )}
                 {report.unresolved_items.length > 0 && (
                   <div className="space-y-2 border-t pt-3 text-xs">
                     <ReportRows label="待闭环事项" rows={report.unresolved_items}>{item => (

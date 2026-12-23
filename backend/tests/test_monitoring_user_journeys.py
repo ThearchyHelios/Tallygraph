@@ -114,6 +114,8 @@ async def test_supervisor_export_counts_every_item(supervisor, watch_case, close
     assert (await read(supervisor, f"watches/{first.watch_id}/health"))["open_incident_count"] == 1
     weekly = await read(supervisor, "reports/weekly")
     assert len(weekly["core_anomalies"]) == closed + 1
+    assert not weekly["recurring_issues"]  # independent objects do not constitute recurrences
+    assert weekly["summary_counts"] == {"open_incident_count": 1, "pending_review_count": 0, "followup_count": 1}
     assert len(weekly["data_quality_issues"]) == missing
     assert weekly["overall_changes"][0]["quality_blocked_count"] == missing
     assert [item["incident_id"] for item in weekly["unresolved_items"]] == [first.id]

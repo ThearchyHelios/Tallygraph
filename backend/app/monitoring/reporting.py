@@ -21,8 +21,8 @@ from app.db.models_monitoring import (
 )
 from app.monitoring.projection import excerpt, project_incident, visible_report
 from app.monitoring.watch_access import visible_watch_ids
-from app.monitoring.episodes import OPEN_INCIDENT_STATES, serialize_incident
-from app.monitoring.incident_status import followup_condition, needs_followup
+from app.monitoring.episodes import serialize_incident
+from app.monitoring.incident_status import followup_condition, is_active, needs_followup, needs_review
 
 _SEV_RANK = {"critical": 4, "high": 3, "warning": 2, "info": 1}
 _QUALITY_ISSUES = ("data_quality_blocked", "missing_data", "delayed_data", "source_unavailable", "permission_revoked")
@@ -74,10 +74,41 @@ def _current_incidents(watch_ids: list[str]):
     )
 
 
-def _active_incident(inc: MetricIncident) -> bool:
-    # Keep the same lifecycle boundary as episodes.find_open_incident.
-    # Confirming the cause neither recovers the metric nor closes the episode.
-    return inc.state in OPEN_INCIDENT_STATES or (inc.state == "confirmed" and not inc.metric_recovered)
+def _followup_counts(items):
+    return {
+        "open_incident_count": sum(is_active(row) for row in items),
+        "pending_review_count": sum(needs_review(row) for row in items),
+        "followup_count": len(items),
+    }
+
+
+def _recurrences(rows, subjects, watches):
+    """Only count another trigger after a recovery in the same effective series.
+
+    A manual close cannot establish a recovery. Automatic reopening may reuse
+    the same incident ID. Neither event counts nor streak length can tell us this.
+    """
+    runs, occurrences = Counter(), Counter()
+    recovered = set()
+    for obs in reversed(rows):
+        key = (obs.watch_id, obs.version, obs.scope_hash, (obs.rule_eval or {}).get("direction"))
+        if key not in subjects:
+            continue
+        if obs.gate_status == "recovered" and runs[key]:
+            recovered.add(key)
+        elif obs.gate_status == "breached":
+            occurrences[key] += 1
+            if not runs[key] or key in recovered:
+                runs[key] += 1
+                recovered.discard(key)
+    return [
+        {
+            "watch_id": key[0], "watch_name": watches[key[0]].name, "watch_version": key[1],
+            "metric_key": watches[key[0]].metric_key, "scope_label": subjects[key], "direction": key[3],
+            "incident_count": count, "total_occurrences": occurrences[key],
+        }
+        for key, count in runs.items() if count > 1
+    ]
 
 
 def _priority(obs: MetricObservation) -> tuple[str, int]:
@@ -115,7 +146,7 @@ async def build_monitoring_briefing(
                 "normal_count": 0,
                 "anomaly_count": 0,
                 "quality_issue_count": 0,
-                "pending_review_count": 0,
+                **_followup_counts([]),
                 "recovered_count": 0,
             },
             "top_incidents": [],
@@ -167,17 +198,14 @@ async def build_monitoring_briefing(
     # Count per subject and period, independently of the 12-card preview.
     quality_issue_total = sum(o.gate_status in _QUALITY_ISSUES for o in obs_rows)
 
-    open_or_pending = [
-        i
-        for i in inc_rows
-        if _active_incident(i) or (i.state == "recovered" and i.resolution_state == "unverified")
-    ]
-    pending_review_cnt = sum(1 for i in inc_rows if i.resolution_state == "unverified" and i.state != "closed")
+    open_or_pending = [i for i in inc_rows if needs_followup(i)]
+    counts = _followup_counts(open_or_pending)
+    pending_review_cnt = counts["pending_review_count"]
     recovered_list = [i for i in inc_rows if i.metric_recovered]
 
     # Sort top incidents by business impact: open before recovered, severity desc, abs(peak_delta) desc
     def _impact_key(inc: MetricIncident) -> tuple[int, int, float, str]:
-        is_open = int(_active_incident(inc))
+        is_open = int(is_active(inc))
         sev = _SEV_RANK.get(inc.severity, 1)
         mag = abs(float(inc.peak_delta or inc.latest_delta or 0.0))
         return (is_open, sev, mag, inc.latest_period or "")
@@ -275,7 +303,7 @@ async def build_monitoring_briefing(
             "normal_count": normal_cnt,
             "anomaly_count": anomaly_cnt,
             "quality_issue_count": quality_issue_total,
-            "pending_review_count": pending_review_cnt,
+            **counts,
             "recovered_count": len(recovered_list),
         },
         "top_incidents": top_incidents_out,
@@ -480,6 +508,7 @@ async def build_weekly_report(
             "window_days": eff_days,
             "period_from": period_from,
             "period_to": period_to,
+            "summary_counts": _followup_counts([]),
             "overall_changes": [],
             "core_anomalies": [],
             "standalone_checks": standalone_checks,
@@ -578,7 +607,8 @@ async def build_weekly_report(
     # 2. Core anomalies, impact factors, recurring, recovered & unresolved
     core_anomalies: list[dict[str, Any]] = []
     factor_counter: Counter[str] = Counter()
-    watch_inc_counter: Counter[str] = Counter()
+    subjects = {}
+    followups = []
     recovered_incidents: list[dict[str, Any]] = []
     unresolved_items: list[dict[str, Any]] = []
 
@@ -592,7 +622,8 @@ async def build_weekly_report(
         fc = dict((linked_rep or {}).get("fact_card") or {})
         linked_cs = dict(linked_rep.get("check_sheet") or {}) if isinstance(linked_rep, dict) else {}
         if in_window:
-            watch_inc_counter[inc.watch_id] += 1
+            if inc.state != "rejected":
+                subjects[(inc.watch_id, inc.watch_version, inc.scope_hash, inc.direction)] = inc.scope_label
         top_c = str(fc.get("top_contributor") or "").strip()
         if in_window and top_c and "无" not in top_c:
             factor_counter[top_c] += 1
@@ -621,6 +652,9 @@ async def build_weekly_report(
             "state": inc.state,
             "resolution_state": inc.resolution_state,
             "metric_recovered": bool(inc.metric_recovered),
+            "needs_review": needs_review(inc),
+            "is_active": is_active(inc),
+            "needs_followup": bool(outstanding),
             "first_period": inc.first_period,
             "latest_period": inc.latest_period,
             "base_value": _r2(linked_rep.get("base_value")) if isinstance(linked_rep, dict) else None,
@@ -650,25 +684,14 @@ async def build_weekly_report(
                 recovered_incidents.append(entry)
         if outstanding:
             unresolved_items.append(entry)
+            followups.append(inc)
 
     incident_run_ids = {a["latest_diagnosis_run_id"] for a in core_anomalies}
     standalone_checks = [sc for sc in standalone_checks if sc["run_id"] not in incident_run_ids]
 
     top_impact_factors = [{"factor": k, "incident_count": v} for k, v in factor_counter.most_common(6)]
-    # Episode occurrence_count spans its entire lifetime. Count only effective
-    # breach observations in the requested period for the recurrence summary.
-    occurrences = Counter(o.watch_id for o in obs_rows if o.breached)
-    recurring_issues = [
-        {
-            "watch_id": wid,
-            "watch_name": watch_by_id[wid].name if wid in watch_by_id else wid,
-            "metric_key": watch_by_id[wid].metric_key if wid in watch_by_id else "",
-            "incident_count": cnt,
-            "total_occurrences": occurrences[wid],
-        }
-        for wid, cnt in watch_inc_counter.items()
-        if cnt >= 2 or occurrences[wid] >= 3
-    ]
+    recurring_issues = _recurrences(obs_rows, subjects, watch_by_id)
+    counts = _followup_counts(followups)
 
     # 3. Data quality issues
     data_quality_issues = [
@@ -736,6 +759,7 @@ async def build_weekly_report(
         f"# AgentLab 经营分析周报（{period_from} ~ {period_to}）",
         f"- **生成时间**：{now.strftime('%Y-%m-%d %H:%M UTC')}",
         f"- {scope_note}",
+        f"- **尚在跟踪的异常**：{counts['open_incident_count']} 条 ｜ 待闭环事项 {counts['followup_count']} 条，**其中待复核**：{counts['pending_review_count']} 条（可与跟踪中的异常重叠）",
         f"- **覆盖监控任务**：{len(watches)} 项 ｜ **本周期异常事件**：{len(core_anomalies)} 条 ｜ **已恢复**：{len(recovered_incidents)} 条 ｜ **待闭环/未复核**：{len(unresolved_items)} 条 ｜ **数据质量问题**：{len(data_quality_issues)} 条",
         "",
         "## 1. 本周期整体指标变化",
@@ -786,13 +810,16 @@ async def build_weekly_report(
     md_lines.append("\n## 3. 反复发生的问题")
     if recurring_issues:
         for r in recurring_issues:
-            md_lines.append(f"- **{r['watch_name']}**（`{r['metric_key']}`）：累计事件 {r['incident_count']} 次、持续/复发期次 {r['total_occurrences']} 次。")
+            md_lines.append(f"- **{r['watch_name']}**（{r['scope_label']} · `{r['metric_key']}`）：恢复后再次触发，共 {r['incident_count']} 段、触发 {r['total_occurrences']} 期。")
     else:
         md_lines.append("- 本周期未识别到高频反复异常。")
 
     md_lines.append("\n## 4. 已恢复异常与尚未解决事项")
     md_lines.append(f"- **已恢复异常**：{len(recovered_incidents)} 项" + (f"（{', '.join(r['summary_title'] for r in recovered_incidents)}）" if recovered_incidents else "。"))
-    md_lines.append(f"- **尚未解决/待复核事项**：{len(unresolved_items)} 项" + (f"（{', '.join(u['summary_title'] for u in unresolved_items)}）" if unresolved_items else "。"))
+    md_lines.append(f"- **尚未解决/待复核事项**：{len(unresolved_items)} 项")
+    for item in unresolved_items:
+        status = "已恢复，待复核" if item["metric_recovered"] else "尚未恢复"
+        md_lines.append(f"  - {item['summary_title']}（{status}，复核 `{item['resolution_state']}`，详情 `{item['link']}`）")
 
     md_lines.append("\n## 5. 数据质量问题汇总")
     if data_quality_issues:
@@ -825,6 +852,7 @@ async def build_weekly_report(
         "window_days": eff_days,
         "period_from": period_from,
         "period_to": period_to,
+        "summary_counts": counts,
         "overall_changes": overall_changes,
         "core_anomalies": core_anomalies,
         "standalone_checks": standalone_checks,

@@ -146,9 +146,9 @@ export function MonitoringBriefingPage() {
               { label: '已检查指标', val: counts.checked_metrics, sub: `共 ${counts.total_watches} 项追踪`, color: 'var(--fg)' },
               { label: '运行正常', val: counts.normal_count, sub: '符合基准带', color: 'var(--ok)' },
               { label: '异常 / 预警', val: counts.anomaly_count, sub: '需重点关注', color: counts.anomaly_count > 0 ? 'var(--err)' : 'var(--text-dim)' },
-              { label: '数据质量问题', val: counts.quality_issue_count, sub: '已自动阻断误报', color: counts.quality_issue_count > 0 ? 'var(--warn)' : 'var(--text-dim)' },
-              { label: '待人工复核', val: counts.pending_review_count, sub: '等待现场确认', color: counts.pending_review_count > 0 ? 'var(--warn)' : 'var(--ok)' },
-              { label: '近期已恢复', val: counts.recovered_count, sub: '指标回到恢复带', color: 'var(--ok)' },
+              { label: '数据质量问题', val: counts.quality_issue_count, sub: '每个对象最近 30 期', color: counts.quality_issue_count > 0 ? 'var(--warn)' : 'var(--text-dim)' },
+              { label: '待人工复核', val: counts.pending_review_count, sub: `待闭环共 ${counts.followup_count} 项`, color: counts.pending_review_count > 0 ? 'var(--warn)' : 'var(--ok)' },
+              { label: '当前版本已恢复', val: counts.recovered_count, sub: '指标回到恢复带', color: 'var(--ok)' },
             ].map((item) => (
               <div key={item.label} className="rounded-xl border bg-panel px-4 py-3">
                 <div className="text-2xs text-dim">{item.label}</div>
@@ -188,7 +188,7 @@ export function MonitoringBriefingPage() {
                 <div className="flex items-center gap-2">
                   <AlertTriangle size={15} className="text-[var(--err)]" />
                   <h2 className="text-sm font-semibold text-fg">当前影响最大的异常事件</h2>
-                  <span className="text-2xs text-faint">按严重度与偏离幅度排序</span>
+                  <span className="text-2xs text-faint">跟踪中 {counts.open_incident_count} 项 · 待闭环 {counts.followup_count} 项 · 展示前 {data.top_incidents.length} 项</span>
                 </div>
                 <Link to="/monitoring/incidents" className="text-xs text-accent hover:underline">
                   全部异常 →
@@ -211,6 +211,9 @@ export function MonitoringBriefingPage() {
                           <div className="flex flex-wrap items-center gap-1.5">
                             <SeverityBadge severity={inc.severity} />
                             <IncidentStateBadge state={inc.state} />
+                            {inc.needs_review && (
+                              <span className="text-2xs text-dim">{inc.resolution_state === 'rejected' ? '解释已驳回，待复核' : '待复核'}</span>
+                            )}
                             <TrustBadge level={inc.trust_level} compact />
                             <span className="text-2xs text-faint tnum">
                               {inc.first_period} ~ {inc.latest_period} · 持续 {inc.occurrence_count} 期
@@ -258,7 +261,7 @@ export function MonitoringBriefingPage() {
                 <div className="flex items-center justify-between border-b px-4 py-3">
                   <div className="flex items-center gap-2">
                     <CheckCircle2 size={15} className="text-[var(--ok)]" />
-                    <h2 className="text-sm font-semibold text-fg">上次异常的恢复进展</h2>
+                    <h2 className="text-sm font-semibold text-fg">恢复进展（展示 {data.recovery_progress.length} / {counts.recovered_count}）</h2>
                   </div>
                 </div>
                 <div className="divide-y">
@@ -296,12 +299,12 @@ export function MonitoringBriefingPage() {
                 <div className="flex items-center justify-between border-b px-4 py-3">
                   <div className="flex items-center gap-2">
                     <ShieldAlert size={15} className="text-[var(--warn)]" />
-                    <h2 className="text-sm font-semibold text-fg">数据质量阻断与缺口</h2>
+                    <h2 className="text-sm font-semibold text-fg">数据质量阻断与缺口（展示 {Math.min(data.quality_alerts.length, 5)} / {counts.quality_issue_count}）</h2>
                   </div>
                 </div>
                 <div className="divide-y">
                   {data.quality_alerts.length === 0 ? (
-                    <div className="p-5 text-center text-xs text-faint">近期所有检查均通过数据质量核验</div>
+                    <div className="p-5 text-center text-xs text-faint">当前统计范围内没有质量阻断记录</div>
                   ) : (
                     data.quality_alerts.slice(0, 5).map((qa) => (
                       <div key={qa.observation_id} className="px-4 py-3">

@@ -29,7 +29,6 @@ from app.db.models_monitoring import (
 )
 from app.db.portable import insert_ignore
 from app.monitoring.incident_status import (
-    OPEN_INCIDENT_STATES as OPEN_INCIDENT_STATES,
     active_condition,
     is_active,
     needs_followup,

@@ -968,8 +968,10 @@ export function MonitoringWatchesPage() {
                           <dd className="text-fg">{health.total_observations} 条</dd>
                           <dt className="text-faint">数据质量阻断</dt>
                           <dd className="text-fg">{health.quality_blocked_count} 条</dd>
-                          <dt className="text-faint">未关闭异常事件</dt>
+                          <dt className="text-faint">尚在跟踪的异常</dt>
                           <dd className="text-fg">{health.open_incident_count} 条</dd>
+                          <dt className="text-faint">待闭环事项</dt>
+                          <dd className="text-fg">{health.followup_count} 条，其中待复核 {health.pending_review_count} 条</dd>
                           <dt className="text-faint">口径指纹漂移</dt>
                           <dd className={health.definition_drifted ? 'text-[var(--err)] font-medium' : 'text-[var(--ok)]'}>
                             {health.definition_drifted ? '已漂移（须重新核准版本）' : '一致（无漂移）'}
