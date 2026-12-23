@@ -92,3 +92,9 @@ LOGISTICS = {
         "deduction_terms": ["退货"],
     },
 }
+
+# Legacy and localized labels for the same ordinary working calendar category.
+REGULAR_CALENDAR_TAGS = frozenset({
+    "", "normal", "regular", "workday", "production", "工作日", "正常", "正常工作日",
+    "正常生产", "正常营业", "正常发货", "正常运营", "正常开馆", "正常交易",
+})

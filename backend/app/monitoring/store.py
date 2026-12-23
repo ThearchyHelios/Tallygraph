@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.monitoring.watch_access import BOUNDARY, freeze_access
 from app.data.entities import list_entities
 from app.data.semantic_metrics import MetricNotFound, get_metric
+from app.semantics.windows import period_lag, settled_cron
 from app.db.base import new_id, utcnow
 from app.db.models import DataSource
 from app.db.models_monitoring import (
@@ -569,7 +570,18 @@ async def create_watch(
     """Create a new MetricWatch in `draft` state (never auto-activated)."""
     cfg = dict(draft_config or {})
     cfg.setdefault("metric_key", metric_key)
-    cfg.setdefault("grain", "day")
+    if not all(k in cfg for k in ("grain", "rule")):
+        try:
+            metric = await get_metric(session, metric_key)
+        except MetricNotFound:
+            raise MonitoringValidationError("找不到指定指标。", code="metric_not_found") from None
+        cfg.setdefault("grain", metric.default_time_grain or "day")
+        if "%" not in (metric.unit or ""):
+            cfg.setdefault("rule", {"direction": "down", "change_unit": "abs", "threshold_delta": 3.0,
+                                    "consecutive": 2, "recover_abs": 1.0, "recover_periods": 2})
+    if cfg["grain"] != "day":
+        cfg.setdefault("schedule", {"cron": settled_cron(cfg["grain"]), "on_data_update": False})
+        cfg.setdefault("baseline", {"kind": "previous_period"})
     cfg.setdefault("timezone", "Asia/Shanghai")
     cfg.setdefault("scope", {})
     cfg.setdefault("baseline", {"kind": "same_weekday_median", "lookback_weeks": 8, "min_points": 4})
@@ -1489,6 +1501,9 @@ async def build_watch_draft_from_check_run(
     except ValueError:
         pass
 
+    if grain in ("week", "month"):
+        lag = max(1, period_lag(bp, tp, grain)) if bp and tp else 1
+        baseline_cfg = {"kind": "previous_period", "lag_periods": lag}
     delta_v = report.get("delta")
     direction = "up" if (isinstance(delta_v, (int, float)) and float(delta_v) > 0) else "down"
     change_unit = "pp" if "%" in unit else "abs"
@@ -1570,7 +1585,7 @@ async def build_watch_draft_from_check_run(
             "max_llm_calls": 3,
             "investigation_mode": "ai_assisted",
         },
-        "schedule": {"cron": "0 8 * * *", "on_data_update": True},
+        "schedule": {"cron": settled_cron(grain), "on_data_update": True},
         "notifications": [],
         "require_verified_trust": bool(vctx.get("require_verified_trust", False)),
     }

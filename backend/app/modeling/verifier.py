@@ -1299,7 +1299,7 @@ async def evaluate_workspace_candidates(
                                 "numerator": _r2(float(rec.base.numerator)) if rec.base.numerator is not None else None,
                                 "denominator": _r2(float(rec.base.denominator)) if rec.base.denominator is not None else None,
                                 "zero_denominator": b_zden,
-                                "source": "独立分子分母复算",
+                                "source": "独立明细复算" if payload.get("metric_kind") else "独立分子分母复算",
                                 "trust_level": rec.trust_level,
                                 "blocked": bool(b_blockers) and not b_zden,
                                 "blockers": b_blockers,
@@ -1310,7 +1310,7 @@ async def evaluate_workspace_candidates(
                                 "numerator": _r2(float(rec.target.numerator)) if rec.target.numerator is not None else None,
                                 "denominator": _r2(float(rec.target.denominator)) if rec.target.denominator is not None else None,
                                 "zero_denominator": t_zden,
-                                "source": "独立分子分母复算",
+                                "source": "独立明细复算" if payload.get("metric_kind") else "独立分子分母复算",
                                 "trust_level": rec.trust_level,
                                 "blocked": bool(t_blockers) and not t_zden,
                                 "blockers": t_blockers,
@@ -1408,7 +1408,17 @@ async def evaluate_workspace_candidates(
                 diff_vs_live = _r2(cand_v - live_v) if (cand_v is not None and live_v is not None) else None
 
                 msg = ""
-                if cand_v is None:
+                if payload.get("metric_kind") and r_grain != default_grain:
+                    row_status = "failed"
+                    msg = "参考报表的统计粒度与当前度量不一致"
+                elif payload.get("metric_kind") and any(
+                    (entry.get("unit_hint") and entry["unit_hint"] != metric_unit)
+                    or (entry.get("had_percent_sign") and metric_unit != "%")
+                    for entry in items
+                ):
+                    row_status = "failed"
+                    msg = "参考报表单位与当前度量不一致"
+                elif cand_v is None:
                     row_status = "missing_data"
                     msg = "该统计期与对象在数据源中无试算结果（数据缺失或 SQL 过滤无返回）"
                 elif (

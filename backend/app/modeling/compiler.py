@@ -425,7 +425,7 @@ def infer_semantic_blueprint(
         return None
 
     denom_is_capacity_ceiling = bool(
-        any(tok in primary_denom.lower() for tok in (*ceiling_tokens, *_DAY_QUALIFIERS))
+        any(tok in primary_denom.lower() for tok in ceiling_tokens)
         or primary_denom in ai_roles["denominator_capacity"]
         or (spec_wants_theory and (primary_denom in non_inter_spec_den or primary_denom in theory_cols or explicit.get("denominator_is_capacity_ceiling")))
     )

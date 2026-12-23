@@ -35,6 +35,7 @@ from app.data.semantic_metrics import confirmed_metric_links
 from app.db.models_metrics import SemanticMetric
 from app.semantics.periods import PeriodAssignment
 from app.semantics.measures import Measure
+from app.semantics.windows import calendar_category
 
 DEFAULT_TOLERANCE_PP = Decimal("0.01")
 _ISO_DATE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})$")
@@ -1298,14 +1299,8 @@ def evaluate_period_comparability(
                 )
 
     if calendar_tags:
-        def category(label: str | None) -> str:
-            value = (label or "").strip().casefold()
-            if value in {"", "workday", "production", "工作日"} or value.startswith("正常"):
-                return "normal"
-            return value
-
-        b_tag = category(calendar_tags.get(base_period))
-        t_tag = category(calendar_tags.get(target_period))
+        b_tag = calendar_category(calendar_tags.get(base_period))
+        t_tag = calendar_category(calendar_tags.get(target_period))
         if b_tag != t_tag:
             checks.append(
                 DataQualityCheck(

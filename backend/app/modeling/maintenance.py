@@ -50,9 +50,9 @@ _DIFF_FIELDS = (
     ("unit", "展示单位"),
     ("default_time_grain", "默认统计粒度"),
     ("business_summary", "业务口径说明"),
-    ("cross_day_attribution", "跨日班次归属规则"),
-    ("deduction_date_rule", "报废/扣减日期归属规则"),
-    ("capacity_dedup_rule", "多行产能去重规则"),
+    ("cross_day_attribution", "跨日区间归属规则"),
+    ("deduction_date_rule", "调整项日期归属规则"),
+    ("capacity_dedup_rule", "多行分母汇总规则"),
     ("threshold_hint", "建议异常阈值"),
 )
 
@@ -65,22 +65,30 @@ def _extract_v2_rules_from_text(text: str, selection: Any = "auto") -> dict[str,
     from app.domain_packs.registry import select_pack
     from app.modeling.period_evidence import OPTIONS, affirmative_clauses, evidence
 
-    strategies = {e["strategy"] for e in evidence(text, select_pack(selection, text=text))}
+    pack = select_pack(selection, text=text)
+    strategies = {e["strategy"] for e in evidence(text, pack)}
     if len(strategies) == 1:
         out["cross_day_attribution"] = OPTIONS[strategies.pop()][0]
-    positive = " ".join(affirmative_clauses(text))
-
-    # Deduction date rule
-    if any(k in positive for k in ("按登记日", "按录入日", "登记日期")):
-        out["deduction_date_rule"] = "registration_date"
-    elif any(k in positive for k in ("按生产发生日", "按发生日", "严格按发生日")):
-        out["deduction_date_rule"] = "occurrence_date"
-
-    # Capacity dedup rule
-    if any(k in positive for k in ("按自然日去重", "按天去重")):
-        out["capacity_dedup_rule"] = "distinct_day_capacity"
-    elif any(k in positive for k in ("按班次预聚合", "预聚合", "本班理论产能")):
-        out["capacity_dedup_rule"] = "pre_aggregate_by_grain"
+    # A date or deduplication phrase alone does not identify its operand.
+    adjustments = (*pack.terms("deduction_terms"), "调整项", "冲销")
+    bases = (*pack.terms("denominator_terms"), *pack.terms("ceiling_terms"), "上限")
+    dates, aggregations = set(), set()
+    for clause in affirmative_clauses(text):
+        low = clause.lower()
+        if any(k in low for k in adjustments):
+            if any(k in low for k in pack.terms("registration_terms") if k != "不限日期"):
+                dates.add("registration_date")
+            if any(k in low for k in pack.terms("occurrence_terms")):
+                dates.add("occurrence_date")
+        if any(k in low for k in bases):
+            if any(k in low for k in ("按自然日去重", "按天去重", "每日只计一次")):
+                aggregations.add("distinct_day_capacity")
+            if "预聚合" in low:
+                aggregations.add("pre_aggregate_by_grain")
+    if len(dates) == 1:
+        out["deduction_date_rule"] = dates.pop()
+    if len(aggregations) == 1:
+        out["capacity_dedup_rule"] = aggregations.pop()
 
     # Threshold / summary updates
     m_th = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*(?:个百分点|pp)", text, re.IGNORECASE)
@@ -162,6 +170,10 @@ async def import_revised_spec_and_diff(
         field_diffs: list[dict[str, Any]] = []
 
         for fkey, flabel in _DIFF_FIELDS:
+            if live_p.get("metric_kind", "ratio") != "ratio" and fkey in {
+                "capacity_dedup_rule", "deduction_date_rule", "cross_day_attribution",
+            }:
+                continue
             r_val = extracted_r[fkey] if fkey in extracted_r else _MISSING
             l_val = live_p[fkey] if fkey in live_p else _MISSING
             b_val = base_p[fkey] if (baseline_known and fkey in base_p) else _MISSING

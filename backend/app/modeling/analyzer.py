@@ -983,6 +983,23 @@ async def get_workspace_detail(
         ).scalars().all()
     )
 
+    # Keep historical drafts and published baselines in storage. After a
+    # measure change, only the current family and its questions belong to the
+    # guided workflow. Explicitly selecting a retired key still fails preview.
+    roles = (ws.last_analysis_summary or {}).get("confirmed_column_roles") or {}
+    selected_kind = roles.get("metric_kind", "ratio")
+    retired = {
+        c.candidate_key for c in cands
+        if (c.payload or {}).get("requires_reanalysis")
+        and (
+            (c.kind == "metric" and (c.payload or {}).get("metric_kind", "ratio") != selected_kind)
+            or (c.kind == "factor_link" and selected_kind != "ratio")
+        )
+    }
+    if retired:
+        cands = [c for c in cands if c.candidate_key not in retired]
+        questions = [q for q in questions if not q.blocks_candidate_keys or not set(q.blocks_candidate_keys) <= retired]
+
     # Build business relationship graph & guided onboarding state cleanly!
     graph = _build_business_relationship_graph(cands)
     onboarding_state = await _build_onboarding_state(
@@ -2235,6 +2252,14 @@ async def _stage_workspace_analysis(
         # previously published ratio on this source cannot override their kind.
         if saved_col_roles.get("metric_kind", "ratio") != "ratio":
             src_metrics = []
+        elif src_metrics:
+            # Published observation measures never supply the starting
+            # formula for a newly selected ratio on the same source.
+            observation_keys = {
+                c.target_ref for c in await workspace_candidates(session, workspace_id)
+                if c.kind == "metric" and (c.baseline_payload or {}).get("metric_kind") in KIND_LABELS
+            }
+            src_metrics = [m for m in src_metrics if m.key not in observation_keys]
         probe_findings["existing_metrics_count"] = len(src_metrics)
         all_ents = await list_entities(session)
         src_ents = [
@@ -2498,7 +2523,7 @@ async def _stage_workspace_analysis(
                     m_lbl = f"{ws.domain_label or ftbl} 核心指标"
                     if measure:
                         m_key = f"cand_{ftbl.lower()[:32]}_{measure.kind}"
-                        m_lbl = f"{ws.domain_label or ftbl} {KIND_LABELS[measure.kind]}"
+                        m_lbl = f"{ws.domain_label or ws.name} {KIND_LABELS[measure.kind]}"
                     else:
                         m_lbl = domain.metric_label(spec_txt, m_lbl)
                     tech_obj = {
@@ -2910,6 +2935,9 @@ async def _stage_workspace_analysis(
     grouping = period_question(grouping_evidence, domain, root_blueprint,
                                bool(probe_findings["has_cross_day_timestamps"]))
     if metric_keys_created and grouping:
+        if root_blueprint.get("measure"):
+            # A confirmation from a different measure must not suppress this question.
+            grouping["question_key"] += f":{primary_metric_key}"
         if root_tech.get("origin_live_id") and grouping["question_key"] == "confirm_grouping_date":
             # Confirming the governed date alone must not replace an existing metric formula.
             for option in grouping["options"]:

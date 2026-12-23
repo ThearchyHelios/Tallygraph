@@ -25,6 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.data.entities import create_entity, get_entity, list_entities, update_entity
 from app.data.semantic_metrics import MetricNotFound, create_metric, get_metric, update_metric
+from app.semantics.windows import settled_cron
 from app.db.base import new_id, utcnow
 from app.db.models import DataSource
 from app.db.models_metrics import SemanticMetric
@@ -2167,7 +2168,13 @@ async def create_watch_draft_from_modeling(
     skip_weekends = eff_cal_ref == "workdays_mon_fri" or {"sat", "sun"}.issubset({d.lower() for d in eff_nwd})
     eff_cal_tags = {dt_s: "non_working_day" for dt_s in eff_nw_dates}
 
-    merged_rule = dict(rule or {"direction": "down", "change_unit": "pp", "drop_pp": 3.0, "consecutive": 2, "recover_pp": 1.0, "recover_periods": 2})
+    percent = "%" in str((cand.payload or {}).get("unit") or "")
+    grain = (cand.payload or {}).get("default_time_grain") or "day"
+    merged_rule = dict(rule or {
+        "direction": "down", "consecutive": 2, "recover_periods": 2,
+        **({"change_unit": "pp", "drop_pp": 3.0, "recover_pp": 1.0} if percent else
+           {"change_unit": "abs", "threshold_delta": 3.0, "recover_abs": 1.0}),
+    })
     merged_rule.setdefault("skip_weekends", skip_weekends)
     merged_rule.setdefault("non_working_days", eff_nwd)
     merged_rule.setdefault("non_working_dates", eff_nw_dates)
@@ -2176,7 +2183,7 @@ async def create_watch_draft_from_modeling(
     merged_rule.setdefault("shift_mode", eff_shift)
 
     default_fire_hour = eff_cutoff if eff_cutoff > 0 else 8
-    merged_sched = dict(schedule or {"cron": f"0 {default_fire_hour} * * *", "on_data_update": False})
+    merged_sched = dict(schedule or {"cron": settled_cron(grain, default_fire_hour), "on_data_update": False})
     merged_sched.setdefault("timezone", eff_tz)
 
     draft_cfg: dict[str, Any] = {
@@ -2188,7 +2195,7 @@ async def create_watch_draft_from_modeling(
         "scope": eff_scope,
         "explicit_all_scope": explicit_all_scope,
         "monitoring_target": dict(monitoring_target or {"mode": "overall", "split_by": []}),
-        "baseline": dict(baseline or {"kind": "same_weekday_prev_week"}),
+        "baseline": dict(baseline or {"kind": "same_weekday_prev_week" if grain == "day" else "previous_period"}),
         "rule": merged_rule,
         "budget": {"max_queries": 12, "max_depth": 2, "max_hops": 1, "max_seconds": 60, "max_llm_calls": 3, "investigation_mode": "ai_assisted"},
         "schedule": merged_sched,

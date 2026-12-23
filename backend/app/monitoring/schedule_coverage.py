@@ -37,6 +37,8 @@ DETAIL_LIMIT = 30
 def settled_period(ver: MetricWatchVersion, at: datetime) -> tuple[str, list[str]]:
     """The previous *business* day may precede a weekend or planned closure."""
     local = at.astimezone(ZoneInfo(ver.timezone or "Asia/Shanghai")).date()
+    if ver.grain == "week":
+        return (local - timedelta(days=local.weekday() + 7)).isoformat(), []
     if ver.grain == "month":
         return (local.replace(day=1) - timedelta(days=1)).strftime("%Y-%m"), []
     policy = extract_full_calendar_policy(
@@ -58,6 +60,8 @@ def next_slot(ver: MetricWatchVersion, due_at: datetime, now: datetime) -> datet
     local = due_at.astimezone(tz)
     if ver.grain == "month":
         tomorrow = (local.date().replace(day=1) + timedelta(days=32)).replace(day=1)
+    elif ver.grain == "week":
+        tomorrow = local.date() + timedelta(days=7 - local.weekday())
     else:
         tomorrow = local.date() + timedelta(days=1)
     end = datetime.combine(tomorrow, datetime.min.time(), tz).astimezone(timezone.utc) - timedelta(seconds=1)

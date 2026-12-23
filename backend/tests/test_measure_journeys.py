@@ -125,11 +125,57 @@ async def test_role_changes_and_business_rules(iso_env):
     first, = [c for c in detail["candidates"] if c["kind"] == "metric"]
     assert first["verification_status"] == "verified", first["verification_report"]
     detail = await api(client, "PUT", base + "/field-mappings", json=fields("distinct_count", "人"))
-    old = next(c for c in detail["candidates"] if c["id"] == first["id"])
-    assert old["verification_status"] == "unverified"
-    new = next(c for c in detail["candidates"] if c["kind"] == "metric" and c["id"] != first["id"])
+    new, = [c for c in detail["candidates"] if c["kind"] == "metric"]
+    assert new["id"] != first["id"]
     assert new["verification_status"] == "verified", new["verification_report"]
     preview = await api(client, "POST", base + "/impact-preview", json={
-        "selected_candidate_keys": [old["candidate_key"]],
+        "selected_candidate_keys": [first["candidate_key"]],
     })
     assert not preview["can_publish"]
+
+
+@pytest.mark.parametrize("kind,unit,expected", [
+    ("sum", "元", [48, 40]),
+    ("count", "次", [3, 4]),
+    ("distinct_count", "人", [2, 3]),
+    ("average", "分钟", [16, 10]),
+    ("weighted_average", "元", [236 / 12, 424 / 50]),
+    ("last", "件", [38, 21]),
+    ("growth", "%", [300, -20]),
+])
+async def test_recompute_without_reference(iso_env, kind, unit, expected):
+    _, client, _ = iso_env
+    path = await workspace(client, "月报")
+    detail = await api(client, "PUT", path + "/field-mappings", json=fields(kind, unit))
+    metric, = [c for c in detail["candidates"] if c["kind"] == "metric"]
+    report = metric["verification_report"]
+    assert metric["verification_status"] == "verified", report
+    assert [item["reference_value"] for item in report["comparisons"]] == pytest.approx(expected, abs=0.005)
+
+
+async def test_weekly_activity_and_rebind_published_measure(iso_env):
+    _, client, _ = iso_env
+    path = await workspace(client, "周活跃用户")
+    params = {**fields("distinct_count", "人"), "metric_grain": "week"}
+    info = await api(client, "PUT", path + "/field-mappings", json=params)
+    metric, = [c for c in info["candidates"] if c["kind"] == "metric"]
+    key = metric["candidate_key"]
+    await api(client, "POST", path + "/publish", json={
+        "expected_revision": info["revision"], "selected_candidate_keys": [key], "request_id": "week-active",
+    })
+    request = {
+        "metric_key": key, "mode": "diagnose", "scope": {},
+        "base_period": "2026-03-30", "target_period": "2026-04-27", "investigation_mode": "deterministic",
+    }
+    detail = await api(client, "PUT", path + "/field-mappings", json=fields("sum", "元"))
+    changed, = [c for c in detail["candidates"] if c["kind"] == "metric"]
+    assert changed["candidate_key"] != key
+    # The retired draft must not alter the published definition or force an
+    # aggregate of per-branch distinct counts (m1 occurs in both branches).
+    report = await api(client, "POST", "/api/monitoring/checks?background=false", json=request)
+    assert report["trust_level"] == "verified_trusted", report["summary_markdown"]
+    assert [report["base_value"], report["target_value"]] == [2, 3]
+    ratio = {**fields("growth", "%"), "metric_kind": "ratio"}
+    updated = await api(client, "PUT", path + "/field-mappings", json=ratio)
+    replacement, = [c for c in updated["candidates"] if c["kind"] == "metric"]
+    assert "measure" not in replacement["payload"]["technical"]["reconcile_spec"]

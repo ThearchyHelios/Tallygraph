@@ -30,6 +30,8 @@ from statistics import median
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
+from app.semantics.windows import calendar_category, history_start, period_days
+
 MAD_NORMAL_SCALE = 1.4826
 
 SUPPORTED_BASELINE_KINDS = frozenset({
@@ -310,12 +312,14 @@ def _check_data_delay(
     latest_data_period: str | None,
     timezone_name: str,
     settlement_lag_hours: float | None,
+    grain: str = "day",
 ) -> tuple[bool, str | None]:
     """Detect whether settled data for `target_period` is overdue beyond `settlement_lag_hours`."""
     if settlement_lag_hours is None or as_of_dt is None:
         return False, None
-    t_date = _parse_iso_date(target_period)
-    if t_date is None:
+    try:
+        t_date = period_days(target_period, grain)[1]
+    except ValueError:
         return False, None
     tz = ZoneInfo(timezone_name)
     # Period ends at local midnight of (t_date + 1 day)
@@ -396,6 +400,7 @@ def evaluate_observation_point(
             as_of_dt=as_of_dt,
             latest_data_period=latest_data_period,
             timezone_name=timezone_name,
+            grain=grain,
             settlement_lag_hours=float(lag_h) if lag_h is not None else None,
         )
         g_status = "delayed_data" if is_delayed else "missing_data"
@@ -433,7 +438,7 @@ def evaluate_observation_point(
         if p.period < target_period
         and p.value is not None
         and not p.quality_blocked
-        and (not target_calendar_tag or not p.calendar_tag or p.calendar_tag == target_calendar_tag)
+        and (calendar_category(p.calendar_tag) == calendar_category(target_calendar_tag))
     ]
     prior.sort(key=lambda p: p.period)
 
@@ -458,8 +463,15 @@ def evaluate_observation_point(
     elif b_kind in ("previous_period", "period_over_period"):
         lag = max(1, _opt_int(b_cfg, "lag_periods", 1))
         min_req = lag
-        if len(prior) >= lag:
+        if grain in ("month", "week"):
+            first, _ = period_days(target_period, grain)
+            want_p = history_start(first, grain, 0, lag).isoformat()
+            if grain == "month":
+                want_p = want_p[:7]
+            actual_base_pt = next((p for p in prior if p.period == want_p), None)
+        elif len(prior) >= lag:
             actual_base_pt = prior[-lag]
+        if actual_base_pt is not None:
             expected_val = float(actual_base_pt.value)
             hist_used = 1
 
@@ -480,6 +492,13 @@ def evaluate_observation_point(
             lag_n = max(1, int(lag_periods))
             if len(prior) >= lag_n:
                 actual_base_pt = prior[-lag_n]
+                expected_val = float(actual_base_pt.value)
+                hist_used = 1
+        elif grain == "month":
+            first, _ = period_days(target_period, grain)
+            want_p = first.replace(year=first.year - 1).isoformat()[:7]
+            actual_base_pt = next((p for p in prior if p.period == want_p), None)
+            if actual_base_pt is not None:
                 expected_val = float(actual_base_pt.value)
                 hist_used = 1
         elif t_date is not None:

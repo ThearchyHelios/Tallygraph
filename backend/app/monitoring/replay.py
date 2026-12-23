@@ -13,7 +13,7 @@ as live monitoring (`worker.py`):
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from datetime import date, timedelta
+from datetime import timedelta
 from typing import Any
 
 from sqlalchemy import select
@@ -26,25 +26,13 @@ from app.db.models import DataSource
 from app.db.models_monitoring import MetricWatch, MetricWatchVersion
 from app.monitoring.diagnose import authorize_diagnosis_access, resolve_diagnosis_scope
 from app.monitoring.evaluator import evaluate_watch_period, opt_int
+from app.semantics.windows import history_start, period_days, replay_periods
 from app.monitoring.policy import SeriesPoint
 from app.monitoring.subjects import (
     extract_monitoring_target,
     fetch_grouped_metric_series,
     resolve_monitoring_subjects,
 )
-
-
-def _iter_dates(start_iso: str, end_iso: str) -> list[str]:
-    s = date.fromisoformat(start_iso[:10])
-    e = date.fromisoformat(end_iso[:10])
-    if e < s:
-        return []
-    out: list[str] = []
-    cur = s
-    while cur <= e:
-        out.append(cur.isoformat())
-        cur += timedelta(days=1)
-    return out
 
 
 async def fetch_metric_series(
@@ -72,9 +60,11 @@ async def fetch_metric_series(
         group_by_date=True,
         time_grain=grain,
         filters=dict(scope) or None,
-        limit=500,
+        limit=1000,
     )
     res = await run_query(source, sql, limits=QueryLimits(timeout_seconds=20, max_rows=500))
+    if res.truncated:
+        raise ValueError("历史数据超过查询上限，请分段回放。")
     cal_map = dict(calendar_tags or {})
     pts: list[SeriesPoint] = []
     for row in res.rows or []:
@@ -136,7 +126,7 @@ async def _replay_single_subject(
             has_active_incident=in_episode,
             same_rule_signature=True,
             run_reconciliation=eff_reconcile,
-            as_of_local_date=(date.fromisoformat(period[:10]) + timedelta(days=1)) if len(period) >= 10 else None,
+            as_of_local_date=period_days(period, eval_ver.grain)[1] + timedelta(days=1),
         )
         ev = p_eval.eval_res
 
@@ -306,8 +296,9 @@ async def run_watch_replay(
     if str(b_cfg.get("kind") or "") == "yoy_same_period":
         lookback_days = max(lookback_days, 380)
 
-    s_date = date.fromisoformat(start_period[:10])
-    e_date = date.fromisoformat(end_period[:10])
+    grain = eval_ver.grain or "day"
+    s_date, _ = period_days(start_period, grain)
+    _, e_date = period_days(end_period, grain)
     if e_date < s_date:
         raise ValueError("回放结束日期不能早于开始日期")
 
@@ -321,7 +312,10 @@ async def run_watch_replay(
         raw_scope=eval_ver.scope or {},
         strict=False,
     )
-    warmup_from = (s_date - timedelta(days=lookback_days)).isoformat()
+    warmup_from = history_start(s_date, grain, lookback_days, max(
+        opt_int(b_cfg, "lookback_periods", 14), opt_int(b_cfg, "lag_periods", 1),
+    ) + 1).isoformat()
+    eval_periods = replay_periods(s_date, e_date, grain)
 
     # 1. Overall-only path (100% backward compatible)
     if mon_mode == "overall":
@@ -331,15 +325,10 @@ async def run_watch_replay(
             scope=eff_scope,
             grain=eval_ver.grain or "day",
             date_from=warmup_from,
-            date_to=end_period[:10],
+            date_to=e_date.isoformat(),
             entities=all_entities,
             calendar_tags=eval_ver.calendar_tags or {},
         )
-        if (eval_ver.grain or "day") == "day":
-            eval_periods = _iter_dates(start_period, end_period)
-        else:
-            eval_periods = [p.period for p in raw_series if start_period <= p.period <= end_period]
-
         single = await _replay_single_subject(
             session,
             eval_ver=eval_ver,
@@ -391,7 +380,7 @@ async def run_watch_replay(
         target_cfg=target_cfg,
         entities=all_entities,
         date_from=warmup_from,
-        date_to=end_period[:10],
+        date_to=e_date.isoformat(),
         principal=principal,
     )
     split_dims = subj_info["split_dims"]
@@ -403,7 +392,7 @@ async def run_watch_replay(
             split_dims=split_dims,
             grain=eval_ver.grain or "day",
             date_from=warmup_from,
-            date_to=end_period[:10],
+            date_to=e_date.isoformat(),
             entities=all_entities,
             calendar_tags=eval_ver.calendar_tags or {},
         )
@@ -418,21 +407,10 @@ async def run_watch_replay(
             scope=eff_scope,
             grain=eval_ver.grain or "day",
             date_from=warmup_from,
-            date_to=end_period[:10],
+            date_to=e_date.isoformat(),
             entities=all_entities,
             calendar_tags=eval_ver.calendar_tags or {},
         )
-
-    if (eval_ver.grain or "day") == "day":
-        eval_periods = _iter_dates(start_period, end_period)
-    else:
-        all_p = {
-            pt.period
-            for pts in [*grouped_series.values(), overall_series]
-            for pt in pts
-            if start_period <= pt.period <= end_period
-        }
-        eval_periods = sorted(all_p)
 
     overall_res: dict[str, Any] | None = None
     by_subject: list[dict[str, Any]] = []
@@ -485,17 +463,16 @@ async def run_watch_replay(
 
     # Aggregate summary metrics across objects (using overall_res daily_details for chart default when `both`,
     # or top breached object's daily_details when `per_object`)
-    all_trig_dates = sorted({dt for s in by_subject for dt in s["triggered_dates"]})
-    all_recov_dates = sorted({dt for s in by_subject for dt in s["recovery_dates"]})
-    total_checks = sum(s["total_checks"] for s in by_subject) + (overall_res["total_checks"] if overall_res else 0)
-    total_breaches = sum(s["breach_count"] for s in by_subject)
-    total_insuff = sum(s["insufficient_data_count"] for s in by_subject)
-    total_missing = sum(s["missing_data_count"] for s in by_subject)
-    total_qblocked = sum(s["data_quality_blocked_count"] for s in by_subject)
-    total_recov = sum(s["recovery_count"] for s in by_subject)
-    total_est_diag = sum(s["estimated_diagnosis_jobs"] for s in by_subject) + (
-        overall_res["estimated_diagnosis_jobs"] if overall_res else 0
-    )
+    evaluated = [*by_subject, *([overall_res] if overall_res else [])]
+    all_trig_dates = sorted({dt for s in evaluated for dt in s["triggered_dates"]})
+    all_recov_dates = sorted({dt for s in evaluated for dt in s["recovery_dates"]})
+    total_checks = sum(s["total_checks"] for s in evaluated)
+    total_breaches = sum(s["breach_count"] for s in evaluated)
+    total_insuff = sum(s["insufficient_data_count"] for s in evaluated)
+    total_missing = sum(s["missing_data_count"] for s in evaluated)
+    total_qblocked = sum(s["data_quality_blocked_count"] for s in evaluated)
+    total_recov = sum(s["recovery_count"] for s in evaluated)
+    total_est_diag = sum(s["estimated_diagnosis_jobs"] for s in evaluated)
 
     primary_daily = (
         overall_res["daily_details"]
@@ -541,7 +518,7 @@ async def run_watch_replay(
         "recovery_dates": all_recov_dates,
         "consecutive_anomaly_spans": [
             {**sp, "scope_label": s["scope_label"], "scope": s["scope"]}
-            for s in by_subject
+            for s in evaluated
             for sp in s["consecutive_anomaly_spans"]
         ],
         "insufficient_data_count": total_insuff,

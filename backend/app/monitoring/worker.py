@@ -63,6 +63,7 @@ from app.monitoring.evaluator import (
 from app.monitoring.notifications import evaluate_and_dispatch_notification
 from app.monitoring.observation_history import checkpoint_cascade, later_periods, lock_watch, publish_observation
 from app.monitoring.policy import SeriesPoint
+from app.semantics.windows import history_start, period_days
 from app.monitoring.quality import _canonical_sha256, snapshot_metric_definition
 from app.monitoring.replay import fetch_metric_series
 from app.monitoring.schedule_coverage import ScheduleClaim, check_claim, due_watches, run_claim
@@ -161,6 +162,8 @@ def _default_settled_period(grain: str, tz_name: str, now: datetime) -> str:
         first_this = local_now.date().replace(day=1)
         last_prev = first_this - timedelta(days=1)
         return f"{last_prev.year:04d}-{last_prev.month:02d}"
+    if grain == "week":
+        return (local_now.date() - timedelta(days=local_now.weekday() + 7)).isoformat()
     return yesterday.isoformat()
 
 
@@ -386,8 +389,12 @@ async def execute_watch_check(
     )
     if str(b_cfg.get("kind") or "") == "yoy_same_period":
         lookback_days = max(lookback_days, 380)
-    t_date = date.fromisoformat(eff_period[:10])
-    from_iso = (t_date - timedelta(days=lookback_days)).isoformat()
+    t_date, settled_end = period_days(eff_period, ver.grain)
+    start = history_start(t_date, ver.grain, lookback_days, max(
+        opt_int(b_cfg, "lookback_periods", 14), opt_int(b_cfg, "lag_periods", 1),
+    ) + 1)
+    from_iso = start.isoformat()
+    lookback_days = (t_date - start).days
 
     # Multi-subject dispatch (`per_object` | `both`) via ONE batched grouped SQL query!
     if _subject_override is None and target_cfg["mode"] in ("per_object", "both"):
@@ -400,7 +407,7 @@ async def execute_watch_check(
                 target_cfg=target_cfg,
                 entities=all_entities,
                 date_from=from_iso,
-                date_to=eff_period[:10],
+                date_to=settled_end.isoformat(),
                 principal=eff_principal,
             )
             split_dims = subj_info["split_dims"]
@@ -412,7 +419,7 @@ async def execute_watch_check(
                     split_dims=split_dims,
                     grain=ver.grain or "day",
                     date_from=from_iso,
-                    date_to=eff_period[:10],
+                    date_to=settled_end.isoformat(),
                     entities=all_entities,
                     calendar_tags=ver.calendar_tags or {},
                 )
@@ -427,7 +434,7 @@ async def execute_watch_check(
                     scope=eff_scope,
                     grain=ver.grain or "day",
                     date_from=from_iso,
-                    date_to=eff_period[:10],
+                    date_to=settled_end.isoformat(),
                     entities=all_entities,
                     calendar_tags=ver.calendar_tags or {},
                 )
@@ -552,7 +559,7 @@ async def execute_watch_check(
                 scope=active_scope,
                 grain=ver.grain or "day",
                 date_from=from_iso,
-                date_to=eff_period[:10],
+                date_to=settled_end.isoformat(),
                 entities=all_entities,
                 calendar_tags=ver.calendar_tags or {},
             )
@@ -853,7 +860,7 @@ async def execute_watch_check(
             for period in page:
                 cursor = period
                 if not streak_changed:
-                    day = date.fromisoformat(period[:10])
+                    day = period_days(period, ver.grain)[0]
                     if day > through:
                         break
                     if baseline_kind == "same_weekday_prev_week" and (day - t_date).days != 7:
@@ -881,7 +888,7 @@ async def execute_watch_check(
                 streak_changed = not casc.get("deduplicated")
                 if streak_changed:
                     downstream_reevaluated.append(period)
-            if len(page) < 32 or (not streak_changed and date.fromisoformat(cursor[:10]) > through):
+            if len(page) < 32 or (not streak_changed and period_days(cursor, ver.grain)[0] > through):
                 break
 
         await session.execute(delete(MetricCascadeProgress).where(
@@ -1123,7 +1130,7 @@ async def process_claimed_observation(
     watchdog = asyncio.timeout(hard_limit)
     try:
         eff_principal = await _resolve_watch_principal(session, ver, explicit_principal=principal)
-        t_date = date.fromisoformat(obs.period_end[:10])
+        t_date = period_days(obs.period_end, ver.grain)[1]
         _ver_rc = ver.rule_config or {}
         _frozen_ev_pol = (
             dict(_ver_rc["_frozen_event_policy"])
