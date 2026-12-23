@@ -39,8 +39,11 @@ class Request(BaseModel):
     datasource_ids: list[str] = Field(default_factory=list)
     trial: Trial | None = None
     ref: str = Field(max_length=64)
-    action: Literal["state", "preview", "publish", "submit", "withdraw", "reject"]
+    action: Literal["state", "suggest", "preview", "publish", "submit", "withdraw", "reject"]
     changes: dict[str, str] = Field(default_factory=dict, max_length=8)
+    message: str = Field(default="", max_length=4000)
+    suggestion_id: str = Field(default="", max_length=32)
+    adopted: list[str] = Field(default_factory=list, max_length=8)
     reason: str = Field(default="", max_length=500)
     receipt: str = Field(default="", max_length=64)
     proposal_id: str = Field(default="", max_length=32)
@@ -86,7 +89,7 @@ def _public(event: AuditEvent, actor: str | None) -> dict:
     return dict(id=event.id, action=event.action.split(".")[-1], actor=event.actor, verified=event.verified,
                 at=event.at, mine=event.actor == actor,
                 **{k: event.data[k] for k in ("changes", "reason", "delta", "proposal_id", "restore_id", "number",
-                                             "edition") if k in event.data})
+                                             "edition", "ai") if k in event.data})
 
 
 async def awaiting_review(session: AsyncSession, entries: list[Entry]) -> set[str]:
@@ -202,6 +205,9 @@ async def _decide(session: AsyncSession, req: Request, actor: str | None) -> dic
     principal = deps.current_principal()
     editor = resolve_modeling_role(principal) in {"domain_owner", "builder"}
     entry = await _resolve(session, req)
+    if req.action == "suggest":
+        from app.chat.definition_suggestions import recommend
+        return await recommend(session, entry, req.datasource_ids, actor, req.message)
     if req.action in {"publish", "reject"} and not editor:
         raise HTTPException(403, "请由业务负责人审核发布。")
     if req.action not in {"state", "preview"}:
@@ -233,7 +239,7 @@ async def _decide(session: AsyncSession, req: Request, actor: str | None) -> dic
     if req.restore_id or proposal:
         if not editor or req.action == "submit":
             raise HTTPException(403, "请由业务负责人审核。")
-        if requested or (req.restore_id and proposal):
+        if requested or req.suggestion_id or req.adopted or (req.restore_id and proposal):
             raise HTTPException(422, "审核或撤销时不能同时修改其他内容。")
         if proposal:
             requested, reason = proposal.data["changes"], proposal.data["reason"]
@@ -248,23 +254,32 @@ async def _decide(session: AsyncSession, req: Request, actor: str | None) -> dic
 
     rules = {k: v for k, v in requested.items() if k in RULES}
     after, delta = _changes(entry, current, {k: v for k, v in requested.items() if k not in RULES})
+    if proposal:
+        provenance = {"ai": proposal.data["ai"]} if "ai" in proposal.data else {}
+    else:
+        from app.chat.definition_suggestions import evidence
+        provenance = await evidence(session, entry.ref, actor, req.suggestion_id, req.adopted,
+                                    {**{k: v["after"] for k, v in delta.items()}, **rules})
     trial = await _trial(session, entry, req, rules, delta)
     if not delta:
         raise HTTPException(422, "没有实际变化，请先修改内容。")
     review = dict(base=entry.ref, native_ref=entry.native_ref, edition=current["edition"],
                   reason=_prose(reason), changes={k: v["after"] for k, v in delta.items()},
                   before=entry.overrides, after=after, delta=delta, impact=await _impact(session, entry),
-                  proposal_id=req.proposal_id, restore_id=req.restore_id, **trial)
+                  proposal_id=req.proposal_id, restore_id=req.restore_id, **trial, **provenance)
     receipt = content_hash(canonical_json([actor, principal.user_id, editor, review]))
     if req.action == "preview":
-        return dict(receipt=receipt, delta=delta, reason=review["reason"], impact=review["impact"], trial=trial.get("trial"))
+        return dict(receipt=receipt, delta=delta, reason=review["reason"], impact=review["impact"],
+                    trial=trial.get("trial"), **provenance)
     if req.receipt != receipt:
         raise HTTPException(409, STALE)
-    if req.action == "submit" and any(
-        p.actor == actor and p.data["changes"] == review["changes"] and p.data["reason"] == review["reason"]
-        for p in pending.values()
-    ):
-        return {"ref": entry.ref}
+    if req.action == "submit":
+        for item in pending.values():
+            if (item.actor == actor and item.data["base"] == entry.ref
+                    and item.data["changes"] == review["changes"] and item.data["reason"] == review["reason"]):
+                if item.data.get("ai") != review.get("ai"):
+                    raise HTTPException(409, "相同建议已有不同的修改依据，请先撤回旧建议。")
+                return {"ref": entry.ref}
     if req.action == "publish":
         if rules:
             updated = await metric_maintenance.apply(

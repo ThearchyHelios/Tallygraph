@@ -16,6 +16,16 @@ The interface is in Simplified Chinese. The calendar and reply rules recognize C
 
 If a definition has no business date, ask for the value without a period. For example, a member register may only support counting members across the registered records. The answer states that no date filter was applied. To ask about yesterday or a monthly trend, select a definition with a business date.
 
+## Maintain an existing definition
+
+Choose one item in **Look up definitions** or the definition catalog. Open **View details**, then **Maintain definition**. Check the name, source, version and included records. Quick lookup and deep analysis share the catalog.
+
+- **Explain how to use the number.** For example, a support team might count closed tickets and exclude reopened tickets. Verify the rule first. Editing the purpose, use cases, owner or examples changes the guidance people read and compare. Naming an owner grants no permissions.
+- **Ask AI for suggestions.** Describe your changes and generate suggestions. The configured model receives existing business information, permitted choices and your wording. Omit sensitive information. Check the quoted evidence and accept individual suggestions. Revise your request if asked for clarification. The system retains suggestions and supporting quotes and marks edits made after acceptance. Manual editing remains available without a model.
+- **Submit or review.** Explain the reason and check the preview. Readers can submit and withdraw proposals. Members of the `domain_owner` or `caliber_owner` groups and builders can review, return or publish guidance within their scope. Look for pending reviews in the catalog.
+- **Change a calculation.** Builders can select a verified population or another aggregation on the same field of an eligible independent metric. Enter the expected result from an independent ledger and the period if applicable. Compare the old and new results, difference and dependencies. A match verifies only the sample tested. Use the original publishing tools for workflows, managed models and complex formulas.
+- **Trace and undo.** Expand the history to inspect the author, timestamp, reason, changes and evidence. Enter a reason, preview the reversal and confirm. Check the ledger again for calculation changes. Undo creates a new revision and preserves historical answers. Reopen the definition if the same field, data rules or permissions have changed.
+
 ## Confirm the reporting criteria
 
 If several definitions match after you send a question, the assistant may ask you to choose before it queries the data. Select **View full details** to review options A and B. With more than two matches, use the menus to change the pair. **Choose A** or **Choose B** sends your choice immediately and continues the original question. If the buttons are disabled, check for an unsent draft or another selection in the question box. You may still need to specify dates or grouping.

@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react'
 import { ChevronLeft } from 'lucide-react'
 import {
-  guidance, maintain, ruleFields, type Trial, type TrialResult, type BusinessDefinition, type Changes, type Decision, type Draft,
+  guidance, maintain, type Suggestion, ruleFields, type Trial, type TrialResult, type BusinessDefinition, type Changes, type Decision, type Draft,
   type Edits, type Maintenance, type Preview,
 } from '../../api/businessDefinitions'
 import { ApiError } from '../../api/http'
+import { DefinitionAssistant, AssistanceEvidence } from './DefinitionAssistant'
 import { Spinner } from '../../components/ui'
 
 const names: Edits = {...guidance, ...ruleFields}
@@ -50,6 +51,10 @@ export function DefinitionMaintenance({initial, sourceIds, onBack}: {
   const [ref, setRef] = useState(initial.ref)
   const [state, setState] = useState<Maintenance>()
   const [edits, setEdits] = useState<Edits>({})
+  const [message, setMessage] = useState('')
+  const [suggestion, receive] = useState<Suggestion>()
+  const [previous, setPrevious] = useState<Record<string, string | undefined>>({})
+  const adopted = Object.keys(previous)
   const [trial, setTrial] = useState<Trial>({expected_value: ''})
   const [reason, setReason] = useState('')
   const [review, setReview] = useState<{draft: Draft; result: Preview}>()
@@ -65,7 +70,7 @@ export function DefinitionMaintenance({initial, sourceIds, onBack}: {
     return () => { active = false }
   }, [sourceIds, ref, reload])
 
-  async function perform(action: string, draft: Draft, message = '') {
+  async function perform(action: string, draft: Draft, success = '') {
     setBusy(true)
     setError('')
     setNotice('')
@@ -79,9 +84,12 @@ export function DefinitionMaintenance({initial, sourceIds, onBack}: {
         setReload(i => i + 1)
         setReview(undefined)
         setEdits({})
+        setMessage('')
+        receive(undefined)
+        setPrevious({})
         setTrial({expected_value: ''})
         setReason('')
-        setNotice(message)
+        setNotice(success)
       }
     } catch (e) { setError(feedback(e)) }
     finally { setBusy(false) }
@@ -95,6 +103,21 @@ export function DefinitionMaintenance({initial, sourceIds, onBack}: {
     const next = {...edits, [key]: value}
     if (state?.options[key]?.some(o => o.value === value && o.current)) delete next[key]
     setEdits(next)
+  }
+  const adopt = (key: string) => {
+    if (!suggestion) return
+    setPrevious({...previous, [key]: edits[key]})
+    update(key, suggestion.changes[key])
+  }
+  const discard = () => {
+    const next = {...edits}
+    for (const [key, old] of Object.entries(previous)) {
+      if (old === undefined) delete next[key]
+      else next[key] = old
+    }
+    setEdits(next)
+    setPrevious({})
+    receive(undefined)
   }
   return <section className="min-w-0 space-y-3 break-words text-xs leading-relaxed" data-maintenance="">
     <div className="flex flex-wrap items-center gap-2">
@@ -115,6 +138,7 @@ export function DefinitionMaintenance({initial, sourceIds, onBack}: {
         {review ? <div className="space-y-3" data-review="">
           <h4 className="font-semibold">{review.draft.restore_id ? '核对撤销内容' : '核对修改内容'}</h4>
           <Difference delta={review.result.delta}/>
+          <AssistanceEvidence source={review.result.ai}/>
           <p>修改原因 · {review.result.reason}</p>
           <Impact impact={review.result.impact}/>
           {review.result.trial ? <TrialEvidence trial={review.result.trial}/> :
@@ -132,6 +156,7 @@ export function DefinitionMaintenance({initial, sourceIds, onBack}: {
           {state.pending.map(d => <div key={d.id} className="space-y-2 rounded border p-3" data-proposal="">
             <h4 className="font-medium">待审核 · {author(d)} · {d.reason}</h4>
             {d.delta && <Difference delta={d.delta}/>}
+            <AssistanceEvidence source={d.ai}/>
             <div className="flex flex-wrap gap-2">
               {d.mine && <button type="button" className="btn btn-xs" onClick={() => perform('withdraw', {proposal_id: d.id}, '建议已撤回')}>撤回建议</button>}
               {state.can_publish && <>
@@ -140,6 +165,8 @@ export function DefinitionMaintenance({initial, sourceIds, onBack}: {
               </>}
             </div>
           </div>)}
+          <DefinitionAssistant state={state} sourceIds={sourceIds} suggestion={suggestion} message={message} setMessage={setMessage}
+            receive={receive} adopted={adopted} adopt={adopt} discard={discard} setBusy={setBusy}/>
           <p className="font-semibold">{state.can_publish ? '维护业务说明' : '提出修改建议'}</p>
           <div className="grid gap-3 sm:grid-cols-2">
             {(Object.keys(guidance) as (keyof typeof guidance)[]).map(k => (
@@ -183,7 +210,8 @@ export function DefinitionMaintenance({initial, sourceIds, onBack}: {
           </label>
           <div className="flex flex-wrap gap-2">
             <button type="button" className="btn btn-primary btn-sm" disabled={!reason.trim()}
-              onClick={() => perform('preview', {changes: edits, reason, trial: changingRules ? trial : undefined})}>{changingRules ? '试算并预览' : '预览修改'}</button>
+              onClick={() => perform('preview', {changes: edits, reason, trial: changingRules ? trial : undefined,
+                ...(adopted.length ? {adopted, suggestion_id: suggestion?.suggestion_id} : {})})}>{changingRules ? '试算并预览' : '预览修改'}</button>
             {state.restore_id && <button type="button" className="btn btn-sm" disabled={!reason.trim()}
               onClick={() => undo(state.restore_id)}>预览撤销上次发布</button>}
           </div>
@@ -192,6 +220,7 @@ export function DefinitionMaintenance({initial, sourceIds, onBack}: {
             {state.history.map(d => <details key={d.id} className="py-1.5">
               <summary className="cursor-pointer">{actions[d.action]}{d.number && '修订 ' + d.number}{d.restore_id && '（撤销）'} · {author(d)} · {new Date(d.at).toLocaleString()} · {d.reason}</summary>
               {d.delta && <Difference delta={d.delta}/>}
+            <AssistanceEvidence source={d.ai}/>
               {d.blocked && <p>{d.blocked}</p>}
               {d.trial && <TrialEvidence trial={d.trial}/>}
               {d.can_restore && d.id !== state.restore_id && (

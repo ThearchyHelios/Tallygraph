@@ -50,7 +50,16 @@ export const ruleFields: Edits = { population: '统计范围', aggregation: '汇
 export type Options = Record<string, {value: string; label: string; current: boolean}[]>
 export type Trial = {date_from?: string; date_to?: string; expected_value: string}
 export type TrialResult = Trial & {previous_value: string | number; new_value: string | number}
+export type Suggestion = {
+  suggestion_id: string; changes: Edits; reasons: Edits; citations: Edits; questions: string[]
+  audit: {model_name: string; is_real_llm: boolean}
+}
+export type Attribution = {
+  suggestion_id: string; model_name: string
+  fields: Record<string, {citation: string; reason: string; revised: boolean}>
+}
 export type Decision = {
+  ai?: Attribution
   trial?: TrialResult
   id: string; action: 'publish' | 'withdraw' | 'submit' | 'reject'
   at: string; actor: string | null; verified: boolean; mine: boolean; blocked?: string; can_restore?: boolean; number?: number; edition?: string
@@ -61,12 +70,14 @@ export type Maintenance = {
   current: BusinessDefinition; can_publish: boolean; pending: Decision[]; history: Decision[]; restore_id: string
 }
 export type Preview = {
+  ai?: Attribution
   trial?: TrialResult
   receipt: string; delta: Changes; reason: string
   impact: {scope: string; watches?: number; plans?: number; metrics?: number; pinned?: number;
     answers?: number; exports?: number; schedules?: number; apps?: number; truncated?: boolean}
 }
 export type Draft = {
+  message?: string; suggestion_id?: string; adopted?: string[]
   trial?: Trial; changes?: Edits; reason?: string; proposal_id?: string; restore_id?: string; receipt?: string
 }
 export function maintain<T>(ref: string, datasource_ids: string[], action: string, draft: Draft = {}) {
