@@ -28,7 +28,7 @@ from app.db.models import DataSource
 from app.engine import masking
 from app.main import app
 from tests.test_verify_agent import Script, q
-from tests.test_verify_agent_masking import ask, clean_spend  # noqa: F401 - clean_spend 是自动用上的夹具
+from tests.test_verify_agent_masking import ask, verification_run  # noqa: F401 - verification_run 是自动用上的夹具
 
 MASKED_WORD = "已遮罩"
 #: people.profile 是复合类型（tel、addr），people2.pj 是 JSON（tel、addr），sales 是订单：设了遮罩的是 profile、pj、buyer_phone

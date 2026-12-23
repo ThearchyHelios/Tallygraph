@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import uuid
+from contextlib import aclosing
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -24,12 +25,13 @@ from app.core.events import EventType
 from app.data import introspect
 from app.data.engine import engines
 from app.db.base import SessionLocal
-from app.db.models import DataSource, Setting
+from app.db.models import Artifact, DataSource, Run, Setting
 from app.engine import masking, spend
 from app.engine.verify_agent import run_verify_agent
 from app.main import app
 from app.tools.datasource import build_datasource_tools
 from app.tools.registry import ToolContext, Versions
+from tests.fakes import auth_env
 from tests.test_verify_agent import SPEC, Script, q
 
 MASKED = "已遮罩"
@@ -50,12 +52,24 @@ VALUE_SCHEMA = {"type": "object", "properties": {"value": {"type": "number", "de
                 "required": ["value"]}
 
 
+# Queries register their snapshots against a run. The artifact API requires
+# a readable parent run even when authentication is disabled.
+_RUN_ID = uuid.uuid4().hex
+
+
 @pytest.fixture(autouse=True)
-async def clean_spend():
+async def verification_run():
     async with SessionLocal() as session:
         await session.execute(delete(Setting).where(Setting.key.in_([spend.SPEND_KEY, "verify"])))
+        session.add(Run(id=_RUN_ID, workflow_name="订单核查", status="running", started_by="reviewer"))
         await session.commit()
-    yield
+    try:
+        yield
+    finally:
+        async with SessionLocal() as session:
+            await session.execute(delete(Artifact).where(Artifact.run_id == _RUN_ID))
+            await session.execute(delete(Run).where(Run.id == _RUN_ID))
+            await session.commit()
 
 
 async def _source(tmp_path, options: dict | None, script: str = SALES) -> tuple[str, int]:
@@ -101,7 +115,7 @@ async def ask(name: str, **kwargs):
     """按剧本跑一次核查 agent（剧本由各个测试先用 Script 装好），交回结果和发出的事件。"""
     events: list[tuple] = []
     out = await run_verify_agent(spec=SPEC, system="核对一个数。", task="查一下。", sources=[name],
-                                 output_schema=VALUE_SCHEMA, data_versions=Versions.CURRENT, run_id="run-mask",
+                                 output_schema=VALUE_SCHEMA, data_versions=Versions.CURRENT, run_id=_RUN_ID,
                                  node_id="check", emit=lambda kind, **data: events.append((kind, data)), **kwargs)
     return out, events
 
@@ -113,6 +127,38 @@ def _clean(text: str) -> bool:
 def _cells(snapshot: dict, column: str) -> list:
     i = snapshot["columns"].index(column)
     return [row[i] for row in snapshot["rows"]]
+
+
+async def test_only_the_run_reader_can_reopen_the_masked_query(monkeypatch, masked_shop):
+    sql = "SELECT buyer_phone AS contact, amount FROM sales ORDER BY id"
+    Script(monkeypatch, [q(masked_shop, sql, "check")],
+           {"value": {"alias": "Q1", "row": 0, "column": "amount"}, "rationale": "核对订单金额。"})
+    out, _ = await ask(masked_shop)
+    assert out.error is None and out.result["value"] == 1200
+    [query] = out.queries
+    path = f"/api/artifacts/{query['artifact']}"
+    await auth_env.reset()
+    try:
+        async with aclosing(await auth_env.turn_on_local()) as admin:
+            await auth_env.make_user("reviewer", "user")
+            await auth_env.make_user("unrelated", "user")
+            async with aclosing(await auth_env.login("reviewer")) as reader:
+                response = await reader.get(path)
+                assert response.status_code == 200 and _clean(response.text)
+                assert _cells(response.json()["content"], "contact") == [MASKED] * 4
+                assert _cells(response.json()["content"], "amount") == [1200, 300, 900, 400]
+            async with aclosing(await auth_env.login("unrelated")) as other:
+                denied = await other.get(path)
+                assert denied.status_code == 403 and _clean(denied.text)
+            # A surviving registration must not turn into a standalone artifact.
+            async with SessionLocal() as session:
+                assert await session.get(Artifact, (query["artifact"], _RUN_ID))
+                await session.execute(delete(Run).where(Run.id == _RUN_ID))
+                await session.commit()
+            orphan = await admin.get(path)
+            assert orphan.status_code == 403 and _clean(orphan.text)
+    finally:
+        await auth_env.reset()
 
 
 @pytest.mark.parametrize("sql, masked", [
