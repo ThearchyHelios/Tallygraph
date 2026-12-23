@@ -55,6 +55,8 @@ class Settings(BaseSettings):
     # 单机单进程。设成 postgresql+asyncpg://用户:密码@主机:端口/库名（postgresql:// 也认）时整个应用库用 PostgreSQL，
     # LangGraph 的断点也放进同一个库；checkpoint_url 另给就放那里。数据目录照旧要有：工件、上传表格、沙箱等仍是文件
     database_url: str = ""
+    # PostgreSQL 专用部署启动时必须有应用库地址，避免缺失配置后写入遗留的 SQLite 文件。
+    require_postgres: bool = False
     checkpoint_url: str = ""
     # 直连地址（可选，写法同 database_url）：普通查询走 database_url（可以是 PgBouncer），依赖会话状态的连接走这里——进程间通知的
     # LISTEN 那一条、跨进程锁（会话级咨询锁）、断点库（预备语句、建表时的会话锁）。不设就全用 database_url

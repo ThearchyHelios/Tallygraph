@@ -79,15 +79,15 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     from app import cluster
     from app.cluster import guard, mutex
     from app.data.engine import sqlite_dqs_self_check
+    from app.db.base import check_database_mode, check_pgbouncer, wait_for_database
 
+    check_database_mode()
     sqlite_dqs_self_check()  # 写错的双引号列名必须报错；做不到就记日志并让启动失败
     settings.ensure_dirs()
     # SQLite 只支持单进程：同一个数据目录已经有一个进程在用（uvicorn --workers、两个服务指着同一个目录）就拒绝启动、照实说
     # （app/cluster/guard.py）。PostgreSQL 可以多进程，什么都不做
     guard.acquire()
     # PgBouncer 事务模式（AGENTLAB_DB_PGBOUNCER=1）要另给直连地址，没给就拒绝启动（db/base.check_pgbouncer）
-    from app.db.base import check_pgbouncer, wait_for_database
-
     check_pgbouncer()
     # 库还没起来（和 PostgreSQL 容器一起起、库还在初始化）时先按退避等它：下面的版本检查就要连库，不等的话一上来就崩
     await wait_for_database()

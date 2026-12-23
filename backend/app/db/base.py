@@ -864,7 +864,21 @@ async def wait_for_database(target: AsyncEngine | None = None, *, timeout: float
         delay = min(delay * 2, 5.0)
 
 
+def check_database_mode() -> None:
+    """仅约束应用启动，允许独立工具离线检查或迁移 SQLite 快照。"""
+    if settings.db_dialect == "postgresql":
+        return
+    from app.ops import read_state
+
+    if settings.require_postgres or read_state(settings.data_dir) == "builtin":
+        raise RuntimeError(
+            "此部署要求使用 PostgreSQL。请恢复 AGENTLAB_DATABASE_URL 并检查数据库容器，"
+            "已停止启动以免写入旧 SQLite 数据。"
+        )
+
+
 async def init_db() -> None:
+    check_database_mode()
     logger.info("应用库：%s", describe_database())
     # 库还没起来（和 PostgreSQL 容器一起起）时先等它；建表、补列、补索引在库里的咨询锁里做，几个工作进程同时启动只做一次
     await wait_for_database()
