@@ -13,6 +13,7 @@
 //   - 搭建者：导航包含所有业务入口（「评测」对搭建者及以上角色可见），账户菜单写搭建者；
 //   - 关登录：/login 直接回首页；导航底部是署名入口，没有账户菜单；应用首页挂「未开启登录」的说明；
 //   - 管理员允许使用者问数据时（D-c）：问数据页只取数据源的名字（/api/datasources/names），不取完整列表和表结构；
+//   - 建模页在进入和刷新时等工作区权限确认，只向获准的搭建者展示数据源列表；
 //   - 使用者的设置页只剩偏好设置（主题）和通知，换主题只存本机、不写服务端（D-s）；
 //   - 管理员的「使用者可以建个人应用」开关（认人接口的 user_personal_apps）：关着时使用者
 //     没有「新建应用」、新建页写明管理员还没开放、进不了蓝图页；开着时有「新建应用」（建的是个人应用），自己的个人应用单列
@@ -326,6 +327,58 @@ await section('使用者问数据（管理员开了）：只取数据源的名�
     state.reads.filter((x) => /workflows|tools|providers|skills/.test(x)).join(','))
   check('没有未捕获的运行时错误', page.errors.length === 0, page.errors[0] ?? '')
 })
+
+for (const who of ['user', 'builder']) {
+  await section(`建模空间按权限读取数据源（${who}）`, async () => {
+    const page = await open({ mode: 'local', who, writes: [] })
+    // 外壳启动时会预载搭建者的目录。先等启动结束，再单独观察建模页发出的请求。
+    await page.goto(`${WEB}/apps`)
+    await nav(page).waitFor()
+    await page.waitForLoadState('networkidle')
+    let sourceReads = 0
+    await page.route('**/api/datasources', (route) => {
+      sourceReads++
+      if (who === 'user') return route.fulfill({ status: 403, json: { detail: '没有权限' } })
+      return route.fulfill({ json: [{ id: 'support', name: 'support_cases', kind: 'sqlite', enabled: true }] })
+    })
+    const source = page.getByRole('checkbox', { name: /support_cases/ })
+    const notice = page.getByText(/请搭建人员关联数据源/)
+    const create = page.getByRole('button', { name: '创建空白建模空间', exact: true })
+    let permissions
+    await page.route('**/api/modeling/workspaces', async (route) => {
+      const allowed = await permissions
+      await route.fulfill({ json: { items: [], caller_role: allowed ? 'builder' : 'business_user',
+        can_publish: allowed, can_view_technical: allowed } })
+    })
+    const actions = who === 'user' ? ['进入', '刷新'] : ['进入', '刷新', '重新授权']
+    for (const action of actions) {
+      const start = sourceReads
+      const allowed = action !== '刷新' && who === 'builder'
+      // 刷新时让服务端收回建模权限，登录身份仍是上次读到的搭建者。
+      let release
+      permissions = new Promise((resolve) => { release = resolve })
+      const requested = page.waitForRequest('**/api/modeling/workspaces', { timeout: 6000 })
+      if (action === '进入') {
+        await nav(page).locator('a[href="/modeling"]').click()
+        await page.getByRole('button', { name: '新建建模空间', exact: true }).click()
+      } else await page.getByRole('button', { name: '刷新', exact: true }).click()
+      await requested
+      check(`${action}时权限未确认，不请求数据源、不保留选项、不提交`,
+        sourceReads === start && !await source.count() && await create.isDisabled())
+      release(allowed)
+      await (allowed ? source : notice).waitFor({ timeout: 6000 })
+      if (allowed) {
+        check(`${action}后不沿用以前选中的数据源`, !await source.isChecked())
+        await source.check()
+        check('获准搭建者能选择已保存的数据源', sourceReads === start + 1 && await source.isChecked())
+      } else {
+        check(`${action}后无技术权限，只允许创建空白空间`,
+          sourceReads === start && !await source.count() && await create.isEnabled())
+      }
+    }
+    check('没有未捕获的运行时错误', page.errors.length === 0, page.errors[0] ?? '')
+  })
+}
 
 await section('使用者的设置页：只剩偏好设置和通知，换主题只存本机', async () => {
   const state = { mode: 'local', who: 'user', writes: [], reads: [] }

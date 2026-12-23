@@ -41,6 +41,7 @@ import type {
 import type { MonitoringTargetConfig } from '../../api/monitoring'
 import { Spinner, toast } from '../../components/ui'
 import { formatDateTime } from '../../lib/format'
+import { atLeast, usePrincipal } from '../../store/auth'
 import { BusinessScopePicker } from '../monitoring/BusinessScopePicker'
 import {
   BuilderFieldMappingCard,
@@ -113,24 +114,11 @@ export function ModelingWorkspacePage() {
     can_view_technical: boolean
   }>({ caller_role: 'business_user', can_publish: false, can_view_technical: false })
   const [detail, setDetail] = useState<ModelingWorkspaceDetail | null>(null)
-  const [datasources, setDatasources] = useState<ModelingSourceOption[]>([])
+  const principal = usePrincipal()
+  const builder = !!principal && (principal.mode === 'off' || (principal.verified && atLeast(principal, 'builder')))
+  const [datasources, setDatasources] = useState<ModelingSourceOption[] | null>(null)
   const documentHeading = useRef<HTMLHeadingElement>(null)
   const sourceRefresh = useRef(0)
-  const refreshSources = useCallback(async () => {
-    // Preserve the open schema browser, local draft and each source's own report.
-    const requestId = ++sourceRefresh.current
-    try {
-      const [ws, sources, list] = await Promise.all([
-        modelingApi.getWorkspace(activeWsId), modelingApi.listDatasources(), modelingApi.listWorkspaces(),
-      ])
-      if (requestId !== sourceRefresh.current) return
-      setDetail(current => current?.id === ws.id && current.revision <= ws.revision ? ws : current)
-      setDatasources(sources)
-      setWorkspaces(list.items)
-    } catch (error) {
-      toast.error(error)
-    }
-  }, [activeWsId])
   const [loadingList, setLoadingList] = useState(true)
   const [loadingDetail, setLoadingDetail] = useState(false)
   const [busy, setBusy] = useState<string | null>(null)
@@ -250,26 +238,43 @@ export function ModelingWorkspacePage() {
     [navigate, routeWsId, searchParams, setSearchParams],
   )
 
-  const loadWorkspaces = useCallback(async () => {
-    setLoadingList(true)
+  const loadWorkspaces = useCallback(async (refreshId?: string) => {
+    // 接入数据后仅刷新当前空间和列表，保留正在编辑的连接草稿和展开的表结构。
+    const requestId = ++sourceRefresh.current
+    if (!refreshId) setLoadingList(true)
     try {
-      const [wsRes, dsList] = await Promise.all([
+      const [list, ws] = await Promise.all([
         modelingApi.listWorkspaces(),
-        modelingApi.listDatasources(),
+        refreshId ? modelingApi.getWorkspace(refreshId) : null,
       ])
-      setWorkspaces(wsRes.items)
+      if (requestId !== sourceRefresh.current) return
+      // 以本次返回的权限为准。权限尚未确认或已收回时，不能沿用上一次的搭建者权限。
+      const canRead = builder && list.can_view_technical && (!ws || ws.can_view_technical)
+      const sources = canRead ? await modelingApi.listDatasources().catch((error) => {
+        if (requestId === sourceRefresh.current) toast.error(error)
+        return null
+      }) : null
+      if (requestId !== sourceRefresh.current) return
+      if (ws) setDetail(current => current?.id === ws.id && current.revision <= ws.revision ? ws : current)
+      setWorkspaces(list.items)
       setCallerMeta({
-        caller_role: wsRes.caller_role,
-        can_publish: wsRes.can_publish,
-        can_view_technical: wsRes.can_view_technical,
+        caller_role: list.caller_role,
+        can_publish: builder && list.can_publish,
+        can_view_technical: canRead,
       })
-      setDatasources(dsList)
-    } catch (e) {
-      toast.error(e)
+      setDatasources(sources)
+      setNewWsSources(selected => selected.filter(id => sources?.some(ds => ds.id === id && ds.enabled)))
+    } catch (error) {
+      if (requestId !== sourceRefresh.current) return
+      setDatasources(null)
+      setNewWsSources([])
+      toast.error(error)
     } finally {
-      setLoadingList(false)
+      if (requestId === sourceRefresh.current) setLoadingList(false)
     }
-  }, [])
+  }, [builder])
+  const refreshSources = useCallback(() => loadWorkspaces(activeWsId), [activeWsId, loadWorkspaces])
+  const canSelectSource = builder && callerMeta.can_view_technical && !loadingList && !!datasources
 
   const loadDetail = useCallback(async (wsId: string) => {
     if (!wsId) {
@@ -320,10 +325,10 @@ export function ModelingWorkspacePage() {
 
   useEffect(() => {
     void loadWorkspaces()
+    return () => { sourceRefresh.current++ }
   }, [loadWorkspaces])
 
   useEffect(() => {
-    sourceRefresh.current++
     if (activeWsId) void loadDetail(activeWsId)
     else setDetail(null)
   }, [activeWsId, loadDetail])
@@ -387,7 +392,7 @@ export function ModelingWorkspacePage() {
         name: newWsName.trim(),
         domain_label: newWsDomain.trim(),
         description: newWsDesc.trim(),
-        source_ids: newWsSources,
+        source_ids: canSelectSource ? newWsSources : [],
       })
       toast.ok(`已创建业务建模空间「${created.name}」`)
       setShowCreateWs(false)
@@ -942,10 +947,16 @@ export function ModelingWorkspacePage() {
                 </div>
               </div>
               <div className="text-xs">
-                <div className="mb-1.5 text-2xs text-dim">关联已授权数据源（可选；也可先建空白空间，进入后再导入 Excel/CSV 或配置只读数据库）</div>
+                {canSelectSource && <div className="mb-1.5 text-2xs text-dim">关联已授权数据源（可选）</div>}
                 <div className="flex flex-wrap gap-2">
-                  {datasources.length === 0 ? (
-                    <span className="text-2xs text-faint">当前暂无已保存数据源，可直接创建空白空间后在第一步导入表格或配置只读连接。</span>
+                  {loadingList ? (
+                    <span className="text-2xs text-dim">正在确认空间权限…</span>
+                  ) : !builder || !callerMeta.can_view_technical ? (
+                    <span className="text-2xs text-dim">可先创建空白空间并上传业务规范，再请搭建人员关联数据源。</span>
+                  ) : !datasources ? (
+                    <span className="text-2xs text-dim">数据源列表加载失败，请刷新后重试。</span>
+                  ) : datasources.length === 0 ? (
+                    <span className="text-2xs text-faint">暂无已保存的数据源。创建空白空间后，可导入表格或配置只读连接。</span>
                   ) : (
                     datasources.map((ds) => {
                       const checked = newWsSources.includes(ds.id)
@@ -982,7 +993,7 @@ export function ModelingWorkspacePage() {
                 <button
                   type="button"
                   className="btn btn-sm btn-primary"
-                  disabled={busy === 'create-ws'}
+                  disabled={busy === 'create-ws' || loadingList}
                   onClick={() => void handleCreateWorkspace()}
                 >
                   {busy === 'create-ws' ? '创建中…' : '创建空白建模空间'}
@@ -1029,7 +1040,7 @@ export function ModelingWorkspacePage() {
                     <InlineDataSetupPanel
                       key={detail.id}
                       detail={detail}
-                      datasources={datasources}
+                      datasources={datasources ?? []}
                       onDataUpdated={refreshSources}
                       onContinue={() => {
                         documentHeading.current?.focus({ preventScroll: true })

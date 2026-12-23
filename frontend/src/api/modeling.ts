@@ -670,7 +670,7 @@ export const modelingApi = {
   seedDemoWorkspaces: () =>
     post<{ ok: boolean; teep_workspace_id: string; sla_workspace_id: string; message: string }>('/modeling/demo/seed', {}),
   listDatasources: () =>
-    get<ModelingSourceOption[]>('/datasources').catch(() => []),
+    get<ModelingSourceOption[]>('/datasources'),
   preflightDatasourceDraft: (body: {
     name?: string
     kind: string
