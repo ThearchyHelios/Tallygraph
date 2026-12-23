@@ -17,6 +17,7 @@ import {
 } from 'lucide-react'
 import clsx from 'clsx'
 import { monitoringApi } from '../../api/monitoring'
+import { changeUnit, periodLabel, scheduleFor, watchExample } from './metricRules'
 import type {
   MonitoringObservation,
   MonitoringTargetConfig,
@@ -171,13 +172,25 @@ const DEFAULT_FORM: WatchFormState = {
   max_llm_calls: 3,
 }
 
-function readThresholds(rule: Record<string, unknown>, baseline: Record<string, unknown>) {
-  if (baseline.kind === 'fixed_threshold') {
-    return { threshold: Number(rule.threshold ?? 3), recover_threshold: Number(rule.recover_value ?? 1) }
+function defaultsFor(metric?: SemanticMetricSummary): WatchFormState {
+  const grain = metric?.default_time_grain || 'day'
+  return {
+    ...DEFAULT_FORM, metric_key: metric?.key || '', grain,
+    change_unit: changeUnit({}, metric?.unit),
+    baseline_kind: ['week', 'month'].includes(grain) ? 'previous_period' : 'same_weekday_prev_week',
+    cron: scheduleFor(grain),
   }
-  const unit = String(rule.change_unit ?? 'pp')
+}
+
+function readThresholds(rule: Record<string, unknown>, baseline: Record<string, unknown>, metricUnit?: string):
+  Pick<WatchFormState, 'change_unit' | 'threshold' | 'recover_threshold'> {
+  const unit = changeUnit(rule, metricUnit)
+  if (baseline.kind === 'fixed_threshold') {
+    return { change_unit: unit, threshold: Number(rule.threshold ?? 3), recover_threshold: Number(rule.recover_value ?? 1) }
+  }
   const primary = rule.direction === 'up' ? 'rise' : 'drop'
   return {
+    change_unit: unit,
     threshold: Number(rule[`${primary}_${unit}`] ?? rule.threshold_delta ?? 3),
     recover_threshold: Number(rule[`recover_${unit}`] ?? rule.recover_abs ?? 1),
   }
@@ -386,8 +399,7 @@ export function MonitoringWatchesPage() {
             on_data_update: Boolean(sched.on_data_update),
             baseline_kind: String(base.kind ?? 'same_weekday_prev_week'),
             direction: (String(rule.direction ?? 'down') as 'down' | 'up' | 'both'),
-            change_unit: (String(rule.change_unit ?? 'pp') as 'pp' | 'pct' | 'abs'),
-            ...readThresholds(rule, base),
+            ...readThresholds(rule, base, metrics.find(m => m.key === res.metric_key)?.unit),
             consecutive: Number(rule.consecutive ?? 2),
             recover_periods: Number(rule.recover_periods ?? 2),
             event_window_lag_periods: rule.event_window_lag_periods != null ? String(rule.event_window_lag_periods) : '',
@@ -413,14 +425,14 @@ export function MonitoringWatchesPage() {
       next.delete('create')
       setSearchParams(next, { replace: true })
     }
-  }, [searchParams, setSearchParams])
+  }, [searchParams, setSearchParams, metrics])
 
   const openCreateModal = () => {
     setEditingWatch(null)
     setNlResult(null)
     setFromCheckDraft(null)
     setDraftPreview(null)
-    setForm({ ...DEFAULT_FORM, metric_key: metrics[0]?.key ?? '' })
+    setForm(defaultsFor(metrics[0]))
     setCreateTab('nl')
     setCreateOpen(true)
   }
@@ -483,8 +495,7 @@ export function MonitoringWatchesPage() {
       on_data_update: Boolean(sched.on_data_update),
       baseline_kind: String(base.kind ?? 'same_weekday_prev_week'),
       direction: (String(rule.direction ?? 'down') as 'down' | 'up' | 'both'),
-      change_unit: (String(rule.change_unit ?? 'pp') as 'pp' | 'pct' | 'abs'),
-      ...readThresholds(rule, base),
+      ...readThresholds(rule, base, metrics.find(m => m.key === w.metric_key)?.unit),
       consecutive: Number(rule.consecutive ?? 2),
       recover_periods: Number(rule.recover_periods ?? 2),
       event_window_lag_periods: rule.event_window_lag_periods != null ? String(rule.event_window_lag_periods) : '',
@@ -534,8 +545,7 @@ export function MonitoringWatchesPage() {
         on_data_update: Boolean(sched.on_data_update),
         baseline_kind: String(base.kind ?? 'same_weekday_prev_week'),
         direction: (String(rule.direction ?? 'down') as 'down' | 'up' | 'both'),
-        change_unit: (String(rule.change_unit ?? 'pp') as 'pp' | 'pct' | 'abs'),
-        ...readThresholds(rule, base),
+        ...readThresholds(rule, base, metrics.find(m => m.key === res.metric_key)?.unit),
         consecutive: Number(rule.consecutive ?? 2),
         recover_periods: Number(rule.recover_periods ?? 2),
         event_window_lag_periods: rule.event_window_lag_periods != null ? String(rule.event_window_lag_periods) : '',
@@ -884,13 +894,13 @@ export function MonitoringWatchesPage() {
                 {/* Manual Check Bar */}
                 {detail.latest_version > 0 && detail.state !== 'archived' && (
                   <div className="mt-3 flex flex-wrap items-center gap-2 rounded-lg border bg-elev/60 px-3 py-2 text-xs">
-                    <span className="text-dim">手动立即检查（指定日期）：</span>
+                    <span className="text-dim">手动检查周期（{periodLabel((detail.active_version_detail ?? detail.latest_version_detail)?.grain)}）</span>
                     <input
                       type="text"
                       className="field h-7 w-36 text-xs mono"
                       value={checkPeriod}
                       onChange={(e) => setCheckPeriod(e.target.value)}
-                      placeholder="YYYY-MM-DD"
+                      placeholder={periodLabel((detail.active_version_detail ?? detail.latest_version_detail)?.grain)}
                     />
                     <button
                       type="button"
@@ -1211,12 +1221,12 @@ export function MonitoringWatchesPage() {
                 className="field min-h-20 text-xs"
                 value={nlPrompt}
                 onChange={(e) => setNlPrompt(e.target.value)}
-                placeholder="例如：每天早上 8 点逐条检查已授权业务对象的核心指标，连续两天低于上周同日 3 个百分点时自动分析原因。"
+                placeholder={selectedMetricObj ? watchExample(selectedMetricObj) : '说明检查周期、指标、业务范围和触发条件，可从下方模板开始。'}
               />
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap gap-1.5">
                   {metrics.slice(0, 2).map((m) => {
-                    const ex = `每天早上八点逐个检查所有对象的「${m.name}」，连续两天低于上周同日 3 个百分点时自动分析原因。`
+                    const ex = watchExample(m)
                     return (
                       <button
                         key={m.key}
@@ -1313,17 +1323,20 @@ export function MonitoringWatchesPage() {
               </div>
               <div>
                 <label className="mb-1 block text-2xs font-medium text-dim">
-                  受管语义指标 *{selectedMetricObj ? ` · 单位 ${selectedMetricObj.unit || '无'}` : ''}
+                  受管语义指标 *{selectedMetricObj ? ` · 单位 ${selectedMetricObj.unit || '无'} · ${form.grain === 'month' ? '按月' : form.grain === 'week' ? '按周' : '按日'}` : ''}
                 </label>
                 <select
                   className="field"
+                  aria-label="监控指标"
                   value={form.metric_key}
                   onChange={(e) => {
                     setFromCheckDraft(null)
                     setNlResult(null)
+                    const defaults = defaultsFor(metrics.find(m => m.key === e.target.value))
                     setForm({
-                      ...DEFAULT_FORM, metric_key: e.target.value, name: form.name,
-                      cron: form.cron, on_data_update: form.on_data_update,
+                      ...defaults, name: form.name, description: form.description,
+                      cron: form.cron === scheduleFor(form.grain) ? defaults.cron : form.cron,
+                      timezone: form.timezone, on_data_update: form.on_data_update,
                     })
                   }}
                 >
@@ -1357,26 +1370,30 @@ export function MonitoringWatchesPage() {
                 <label className="mb-1 block text-2xs font-medium text-dim">对比基准模型</label>
                 <select
                   className="field"
+                  aria-label="对比基准模型"
                   value={form.baseline_kind}
                   onChange={(e) => setForm({ ...form, baseline_kind: e.target.value })}
                 >
-                  {BASELINE_OPTIONS.map((o) => (
-                    <option key={o.value} value={o.value}>
+                  {BASELINE_OPTIONS.filter(o =>
+                    form.grain === 'day' || !o.value.startsWith('same_weekday') || o.value === form.baseline_kind,
+                  ).map((o) => (
+                    <option key={o.value} value={o.value === 'period_over_period' && form.baseline_kind === 'previous_period' ? 'previous_period' : o.value}>
                       {o.label}
                     </option>
                   ))}
                 </select>
               </div>
               <div>
-                <label className="mb-1 block text-2xs font-medium text-dim">调度 Cron（Asia/Shanghai）</label>
+                <label className="mb-1 block text-2xs font-medium text-dim">调度 Cron（{form.timezone}）</label>
                 <input
                   className="field mono"
+                  aria-label="调度 Cron"
                   value={form.cron}
                   onChange={(e) => setForm({ ...form, cron: e.target.value })}
                 />
               </div>
               <div>
-                <label className="mb-1 block text-2xs font-medium text-dim">方向 & 变化单位（严禁混用 pp/pct）</label>
+                <label className="mb-1 block text-2xs font-medium text-dim">异常方向与变化单位</label>
                 <div className="flex gap-2">
                   <select
                     className="field flex-1"
@@ -1389,12 +1406,13 @@ export function MonitoringWatchesPage() {
                   </select>
                   <select
                     className="field flex-1"
+                    aria-label="变化单位"
                     value={form.change_unit}
                     onChange={(e) => setForm({ ...form, change_unit: e.target.value as WatchFormState['change_unit'] })}
                   >
-                    <option value="pp">个百分点 (pp)</option>
+                    {(selectedMetricObj?.unit?.includes('%') || form.change_unit === 'pp') && <option value="pp">个百分点 (pp)</option>}
                     <option value="pct">相对百分比 (%)</option>
-                    <option value="abs">绝对数值 (abs)</option>
+                    <option value="abs">绝对数值（{selectedMetricObj?.unit || '指标单位'}）</option>
                   </select>
                 </div>
               </div>

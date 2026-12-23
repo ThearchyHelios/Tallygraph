@@ -88,7 +88,7 @@ const ROLE_BADGE: Record<string, string> = {
 }
 
 const DEFAULT_TARGET: MonitoringTargetConfig = {
-  mode: 'per_object',
+  mode: 'overall',
   split_by: [],
   include_parent_dims: true,
   new_object_policy: 'auto_include_authorized',
@@ -197,10 +197,10 @@ export function ModelingWorkspacePage() {
   const [watchCandKey, setWatchCandKey] = useState('')
   const [watchName, setWatchName] = useState('')
   const [watchScope, setWatchScope] = useState<Record<string, unknown>>({})
-  const [watchExplicitAll, setWatchExplicitAll] = useState(true)
+  const [watchExplicitAll, setWatchExplicitAll] = useState(false)
   const [watchTarget, setWatchTarget] = useState<MonitoringTargetConfig>(DEFAULT_TARGET)
   const [watchScopeError, setWatchScopeError] = useState<string | null>(null)
-  const [watchThreshold, setWatchThreshold] = useState('-3')
+  const [watchThreshold, setWatchThreshold] = useState('3')
   const [watchConsecutive, setWatchConsecutive] = useState('2')
   const [createdWatchId, setCreatedWatchId] = useState<string | null>(null)
 
@@ -286,13 +286,11 @@ export function ModelingWorkspacePage() {
           setImpactPreview(null)
           setV2Diff(null)
           setScanResult(null)
-          setWatchScope({})
         }
         const firstMetric = res.candidates.find((c) => c.kind === 'metric')
         if (firstMetric) {
           setWatchCandKey((prev) => (switched || !prev ? firstMetric.candidate_key : prev))
           setV2CandKey((prev) => (switched || !prev ? firstMetric.candidate_key : prev))
-          setWatchName((prev) => (switched || !prev ? `${firstMetric.label}持续监控（逐对象）` : prev))
         } else if (switched) {
           setWatchCandKey('')
           setV2CandKey('')
@@ -338,6 +336,23 @@ export function ModelingWorkspacePage() {
     const chosen = metricCandidates.find((c) => c.candidate_key === watchCandKey)
     return chosen ?? metricCandidates[0] ?? null
   }, [metricCandidates, watchCandKey])
+  const watchUnit = String(publishedOrVerifiedMetric?.payload.unit ?? '')
+  const watchPercent = watchUnit.includes('%')
+  const guidance = detail?.onboarding_state?.domain_options?.guidance
+  const watchBlock = !publishedOrVerifiedMetric?.target_ref ? '发布指标后可生成监控草稿'
+    : watchScopeError || (!watchExplicitAll && !Object.keys(watchScope).length ? '请选择业务对象或确认全量范围'
+      : watchTarget.mode !== 'overall' && !watchTarget.split_by.length ? '请选择逐个跟踪的对象维度' : '')
+
+  useEffect(() => {
+    setWatchName(publishedOrVerifiedMetric ? `${publishedOrVerifiedMetric.label}持续监控` : '')
+    setWatchScope({})
+    setWatchExplicitAll(false)
+    setWatchTarget(DEFAULT_TARGET)
+    setWatchScopeError(null)
+    setWatchThreshold('3')
+    setWatchConsecutive('2')
+    setCreatedWatchId(null)
+  }, [detail?.id, publishedOrVerifiedMetric?.candidate_key, publishedOrVerifiedMetric?.label, watchUnit])
 
   const filteredQuestions = useMemo(() => {
     const qs = detail?.questions ?? []
@@ -527,7 +542,7 @@ export function ModelingWorkspacePage() {
       await modelingApi.verifyWorkspace(detail.id, {
         tolerance_pp: tolVal,
       })
-      toast.ok('已完成候选指标并排试算、独立核对与 9 项边界场景检验')
+      toast.ok('候选指标试算已完成，请检查核对结果和适用的边界条件')
       await loadDetail(detail.id)
     } catch (e) {
       toast.error(e)
@@ -584,8 +599,8 @@ export function ModelingWorkspacePage() {
 
   const handleCreateWatchDraft = async () => {
     if (!detail || !publishedOrVerifiedMetric) return
-    if (watchScopeError) {
-      toast.warn(`范围配置存在错误：${watchScopeError}`)
+    if (watchBlock) {
+      toast.warn(watchBlock)
       return
     }
     setBusy('watch-draft')
@@ -596,12 +611,14 @@ export function ModelingWorkspacePage() {
         scope: watchScope,
         explicit_all_scope: watchExplicitAll,
         monitoring_target: watchTarget,
+        baseline: ['week', 'month'].includes(String(publishedOrVerifiedMetric.payload.default_time_grain))
+          ? { kind: 'previous_period' } : undefined,
         rule: {
           direction: 'down',
-          drop_pp: Math.abs(Number(watchThreshold) || 3),
-          change_unit: 'pp',
+          ...(watchPercent
+            ? { drop_pp: Math.abs(Number(watchThreshold) || 3), change_unit: 'pp', recover_pp: 1 }
+            : { threshold_delta: Math.abs(Number(watchThreshold) || 3), change_unit: 'abs', recover_abs: 1 }),
           consecutive: Math.max(1, Number(watchConsecutive) || 2),
-          recover_pp: 1.0,
           recover_periods: 2,
         },
       })
@@ -900,7 +917,8 @@ export function ModelingWorkspacePage() {
                     className="field"
                     value={newWsName}
                     onChange={(e) => setNewWsName(e.target.value)}
-                    placeholder="如：产线效能 TEEP 建模 / 订单履约准时率建模"
+                    data-testid="workspace-name"
+                    placeholder="如 经营分析"
                   />
                 </div>
                 <div>
@@ -909,7 +927,8 @@ export function ModelingWorkspacePage() {
                     className="field"
                     value={newWsDomain}
                     onChange={(e) => setNewWsDomain(e.target.value)}
-                    placeholder="如：制造产线 / 供应链履约 / 经营财务"
+                    data-testid="workspace-domain"
+                    placeholder="填写所属部门或业务领域"
                   />
                 </div>
                 <div>
@@ -1105,7 +1124,7 @@ export function ModelingWorkspacePage() {
                           className="field min-h-[96px] text-xs"
                           value={docText}
                           onChange={(e) => setDocText(e.target.value)}
-                          placeholder="示例：当同一天存在多班次或多工单记录时，按日统计指标应先去重理论基准再汇总；跨日录入的报废数量应归属生产日或录入日……"
+                          placeholder={guidance?.spec_example || '请说明要分析什么、如何计算、按哪个日期统计，以及哪些记录需要排除。'}
                         />
                         <div className="flex justify-end">
                           <button
@@ -1479,7 +1498,7 @@ export function ModelingWorkspacePage() {
                                       className="field text-xs"
                                       value={qReason[q.id] || ''}
                                       onChange={(e) => setQReason((prev) => ({ ...prev, [q.id]: e.target.value }))}
-                                      placeholder="如：经生产部与财务口径例会确认"
+                                      placeholder="请填写确认依据或不采纳的理由"
                                     />
                                   </div>
                                 </div>
@@ -1666,7 +1685,7 @@ export function ModelingWorkspacePage() {
                           新旧口径并排试算与独立参考答案核对
                         </h2>
                         <p className="text-2xs text-dim">
-                          系统使用单独上传的参考报表或独立复算的分子分母，逐项核对候选指标并检查边界情况。
+                          系统使用单独上传的参考报表或独立复算结果，逐项核对候选指标并检查边界情况。
                         </p>
                       </div>
                       <div className="flex items-center gap-2 text-xs">
@@ -1886,7 +1905,7 @@ export function ModelingWorkspacePage() {
                             <p className="text-2xs text-dim">点击右上角「执行全量试算与对账」运行并排验证。</p>
                           )}
 
-                          {/* 9 Edge Checks */}
+                          {/* Applicable validation checks */}
                           {edges.length > 0 && (
                             <div className="flex flex-wrap gap-1.5 pt-1">
                               {edges.map((ec) => (
@@ -1919,7 +1938,7 @@ export function ModelingWorkspacePage() {
                           {drillRows.length > 0 && (
                             <details className="rounded-lg border bg-panel p-2.5 text-2xs">
                               <summary className="cursor-pointer font-medium text-fg">
-                                展开下钻核对明细（按对象 / 班次等细粒度拆解，共 {drillRows.length} 行）
+                                展开各对象核对明细（共 {drillRows.length} 行）
                               </summary>
                               <div className="mt-2 overflow-x-auto">
                                 <table className="w-full text-left tnum">
@@ -2266,7 +2285,7 @@ export function ModelingWorkspacePage() {
                             {detail.onboarding_state?.business_settings && (
                               <span className="ml-1.5 text-accent">
                                 （自动继承本空间配置：{detail.onboarding_state.business_settings.timezone} ·{' '}
-                                {detail.onboarding_state.business_settings.calendar_ref} · 切日{' '}
+                                {detail.onboarding_state.domain_options?.calendars[detail.onboarding_state.business_settings.calendar_ref] ?? detail.onboarding_state.business_settings.calendar_ref} · 切日{' '}
                                 {String(detail.onboarding_state.business_settings.business_day_cutoff_hour ?? 0).padStart(2, '0')}:00）
                               </span>
                             )}
@@ -2286,7 +2305,7 @@ export function ModelingWorkspacePage() {
                               to={`/monitoring/watches/${createdWatchId}/replay`}
                               className="btn btn-sm btn-primary"
                             >
-                              前往 60 天历史回放验证 →
+                              前往历史回放验证 →
                             </Link>
                           )}
                         </div>
@@ -2316,7 +2335,7 @@ export function ModelingWorkspacePage() {
                           />
                         </div>
                         <div>
-                          <label className="mb-1 block text-2xs text-dim">波动阈值（百分点）</label>
+                          <label className="mb-1 block text-2xs text-dim">下降阈值（{watchPercent ? '个百分点' : watchUnit || '指标单位'}）</label>
                           <input
                             className="field mono"
                             value={watchThreshold}
@@ -2324,7 +2343,7 @@ export function ModelingWorkspacePage() {
                           />
                         </div>
                         <div>
-                          <label className="mb-1 block text-2xs text-dim">连续异常天数</label>
+                          <label className="mb-1 block text-2xs text-dim">连续异常期数</label>
                           <input
                             className="field mono"
                             value={watchConsecutive}
@@ -2334,6 +2353,7 @@ export function ModelingWorkspacePage() {
                       </div>
 
                       <BusinessScopePicker
+                        key={publishedOrVerifiedMetric.candidate_key}
                         metricKey={publishedOrVerifiedMetric.target_ref}
                         scope={watchScope}
                         explicitAllScope={watchExplicitAll}
@@ -2348,11 +2368,12 @@ export function ModelingWorkspacePage() {
                         }}
                       />
 
-                      <div className="flex justify-end">
+                      <div className="flex items-center justify-end gap-2">
+                        {watchBlock && <span className="text-2xs text-dim">{watchBlock}</span>}
                         <button
                           type="button"
                           className="btn btn-sm btn-primary"
-                          disabled={busy === 'watch-draft' || Boolean(watchScopeError)}
+                          disabled={busy === 'watch-draft' || Boolean(watchBlock)}
                           onClick={() => void handleCreateWatchDraft()}
                         >
                           <GitBranch size={13} />
@@ -2421,7 +2442,7 @@ export function ModelingWorkspacePage() {
                       className="field min-h-[84px] text-xs"
                       value={v2Text}
                       onChange={(e) => setV2Text(e.target.value)}
-                      placeholder="粘贴新版业务规范变更正文，例如：新版要求计划外停机超 30 分钟单独归类，跨日延迟补录统一归属原业务日……"
+                      placeholder={guidance?.revision_example || '粘贴新版业务规范，说明涉及的指标、修改内容及适用范围。'}
                     />
 
                     <div className="flex justify-end">
@@ -2531,7 +2552,7 @@ export function ModelingWorkspacePage() {
                           新增业务对象与未知事件编码持续发现
                         </h2>
                         <p className="text-2xs text-dim">
-                          自动识别新上线产线/仓库/区域及业务日志中首次出现的异常编码；您此前已明确驳回的编码不会重复打扰。
+                          自动识别新增业务对象和日志中首次出现的事件编码。已明确驳回的编码不会再次提示。
                         </p>
                       </div>
                       <button

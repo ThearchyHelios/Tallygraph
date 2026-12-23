@@ -534,6 +534,7 @@ def infer_semantic_blueprint(
         "denominator_day_col": explicit.get("denominator_day_column") or denom_day_col,
         "calendar": calendar,
         "ratio_policy": explicit.get("ratio_policy", "unbounded"),
+        "metric_grain": explicit.get("metric_grain", "day"),
         "denominator_is_capacity_ceiling": denom_is_capacity_ceiling,
         "intermediate_col": intermediate_col,
         "deduction": ded_info if use_deduction else None,

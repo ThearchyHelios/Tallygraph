@@ -16,7 +16,7 @@ export function TrustBadge({ level, compact = false }: { level?: string | null; 
           background: 'color-mix(in srgb, var(--ok) 14%, transparent)',
           color: 'var(--ok)',
         }}
-        title="已通过独立分子/分母核算校验"
+        title="已通过独立核验"
       >
         <ShieldCheck size={11} aria-hidden />
         {compact ? '已核验' : '独立核验可信'}
@@ -160,7 +160,7 @@ export interface TrendPoint {
 
 export function TrendComparisonChart({
   points,
-  unit = '%',
+  unit = '',
   height = 190,
   compact = false,
   title,
@@ -180,13 +180,13 @@ export function TrendComparisonChart({
       if (p.value != null && Number.isFinite(p.value)) nums.push(p.value)
       if (p.expected != null && Number.isFinite(p.expected)) nums.push(p.expected)
     }
-    if (!nums.length) return { minVal: 0, maxVal: 100, validCount: 0 }
+    if (!nums.length) return { minVal: 0, maxVal: 1, validCount: 0 }
     const lo = Math.min(...nums)
     const hi = Math.max(...nums)
-    const pad = Math.max(2, (hi - lo) * 0.18)
+    const pad = (hi - lo || Math.abs(hi) || 1) * 0.18
     return {
-      minVal: Math.floor((lo - pad) * 10) / 10,
-      maxVal: Math.ceil((hi + pad) * 10) / 10,
+      minVal: lo - pad,
+      maxVal: hi + pad,
       validCount: nums.length,
     }
   }, [points])
@@ -201,13 +201,16 @@ export function TrendComparisonChart({
 
   const W = 680
   const H = height
-  const padL = compact ? 38 : 46
-  const padR = 16
+  const span = maxVal - minVal || 1
+  const yTicks = [0, 0.25, 0.5, 0.75, 1].map((t) => minVal + t * span)
+  const decimals = Math.max(0, Math.min(8, Math.ceil(-Math.log10(span / 4)) + 1))
+  const labels = yTicks.map(v => Number(v.toFixed(decimals)).toString() + (unit === '%' ? '%' : ''))
+  const padL = Math.max(compact ? 38 : 46, ...labels.map(l => l.length * 7 + 8))
+  const padR = 28
   const padT = 14
   const padB = compact ? 22 : 28
   const innerW = W - padL - padR
   const innerH = H - padT - padB
-  const span = Math.max(0.1, maxVal - minVal)
 
   const xOf = (i: number) =>
     points.length === 1 ? padL + innerW / 2 : padL + (i / (points.length - 1)) * innerW
@@ -232,7 +235,6 @@ export function TrendComparisonChart({
   const actualSegs = buildSegments((p) => p.value)
   const expectedSegs = buildSegments((p) => p.expected)
 
-  const yTicks = [0, 0.25, 0.5, 0.75, 1].map((t) => minVal + t * span)
   const xStep = Math.max(1, Math.ceil(points.length / (compact ? 4 : 7)))
   const hovered = hoverIdx != null ? points[hoverIdx] : null
 
@@ -244,7 +246,7 @@ export function TrendComparisonChart({
             {title && <span className="font-medium text-fg">{title}</span>}
             <span className="inline-flex items-center gap-1.5">
               <span className="inline-block h-0.5 w-4 rounded bg-[var(--accent)]" />
-              实际值
+              实际值{unit ? `（${unit}）` : ''}
             </span>
             <span className="inline-flex items-center gap-1.5">
               <span className="inline-block h-0 w-4 border-t-2 border-dashed border-[var(--text-faint)]" />
@@ -322,8 +324,7 @@ export function TrendComparisonChart({
                   fontSize={compact ? 9.5 : 10.5}
                   className="tnum"
                 >
-                  {v.toFixed(0)}
-                  {unit === '%' ? '%' : ''}
+                  {labels[i]}
                 </text>
               </g>
             ))}
@@ -434,7 +435,7 @@ export function TrendComparisonChart({
                       fontSize={compact ? 9.5 : 10.5}
                       className="tnum"
                     >
-                      {p.period.slice(5)}
+                      {p.period.length === 10 ? p.period.slice(5) : p.period}
                     </text>
                   )}
                   <rect

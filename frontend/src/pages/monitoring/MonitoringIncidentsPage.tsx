@@ -66,7 +66,7 @@ export function MonitoringIncidentsPage() {
                 className="field h-7 pl-8 text-xs"
                 value={scopeQuery}
                 onChange={(e) => setScopeQuery(e.target.value)}
-                placeholder="搜索工厂、产线、仓库或标题…"
+                placeholder="搜索业务对象或异常标题…"
               />
             </div>
             <input

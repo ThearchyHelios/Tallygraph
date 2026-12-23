@@ -25,6 +25,7 @@ import { ClaimEvidence } from './ClaimEvidence'
 import { InvestigationPanel } from './InvestigationPanel'
 import { MonitoringScenarioPanel } from './MonitoringScenarioPanel'
 import { monitoringApi } from '../../api/monitoring'
+import { periodLabel } from './metricRules'
 import type {
   DiagnosisReport,
   FollowUpAnswer,
@@ -62,13 +63,6 @@ const REVIEW_ACTIONS = {
   reopen: '重新打开异常',
   close: '直接关闭事件',
 } as const
-
-const GENERIC_QUICK_QUESTIONS = [
-  '其他同类对象是否存在相同问题？',
-  '排除停机或外部中断因素后还有什么原因？',
-  '最近三个月是否反复发生？',
-  '哪些结论还需要现场确认？',
-]
 
 const SAMPLE_PROVENANCE_META_KEYS = new Set([
   'full_object_scope',
@@ -288,7 +282,7 @@ function Detail({ canBuild }: { canBuild: boolean }) {
       return
     }
     if (!adhocBase.trim() || !adhocTarget.trim()) {
-      const msg = '请填写对比基期与目标期（系统会自动依据可用数据填充建议日期）'
+      const msg = '请填写对比基期与目标期（系统会依据可用数据填充建议周期）'
       setAdhocFormError(msg)
       toast.warn(msg)
       return
@@ -377,7 +371,7 @@ function Detail({ canBuild }: { canBuild: boolean }) {
       .map((s) => s.trim())
       .filter(Boolean)
     if (reviewAction === 'confirm' && refs.length === 0) {
-      toast.warn('确认异常根因必须提供至少一条可追溯证据引用（例如 run:xxx 或工单号）')
+      toast.warn('确认原因时请提供至少一条可核实的证据引用，例如原始单据编号')
       return
     }
     setReviewBusy(true)
@@ -453,8 +447,12 @@ function Detail({ canBuild }: { canBuild: boolean }) {
       ? `如何核对「${activeBreakdown.dimension_label}=${ranking.leaders.join('、')}」对本次${ranking.direction === 'up' ? '上升' : '下降'}的贡献？`
       : deduction
         ? '如何核对各切片的扣减前产出和未分摊扣减？'
-        : '各维度切片的贡献有哪些可核实的依据？',
-    ...GENERIC_QUICK_QUESTIONS,
+        : activeBreakdown ? '各维度切片的贡献有哪些可核实的依据？' : '两期指标是如何复算和核对的？',
+    ...(checkedEventWindows.length || enrichedEvents.length || partialObservedEvents.length
+      ? ['哪些事件与本次变化有关？还有什么证据缺口？'] : []),
+    ...(activeBreakdown ? ['其他同类对象是否存在相同问题？'] : []),
+    '最近三个月是否反复发生？',
+    '哪些结论还需要业务人员确认？',
   ]
 
   const deltaUnit = useMemo(() => {
@@ -466,6 +464,24 @@ function Detail({ canBuild }: { canBuild: boolean }) {
   // Landing View (/monitoring/attribution)
   // ---------------------------------------------------------------------------
   if (isLanding) {
+    const metric = enabledMetrics.find(m => m.key === adhocMetric)
+    const periodFormat = periodLabel(metric?.default_time_grain)
+    const changeMetric = (key: string) => {
+      setAdhocMetric(key)
+      setAdhocScope({})
+      setAdhocExplicitAll(false)
+      setAdhocScopeError(null)
+      setAdhocMetricCtx(null)
+      setAdhocBase('')
+      setAdhocTarget('')
+      setAdhocBaseRef('')
+      setAdhocTargetRef('')
+      setAdhocRefSource('')
+      setAdhocTolerance('0.05')
+      setAdhocFormError(null)
+    }
+    const referenceHint = metric?.unit?.includes('%') ? '可选，支持 95 或 95%'
+      : metric?.unit ? '可选，单位为' + metric.unit : '可选，填写数值'
     return (
       <MonitoringLayout
         title="智能监控 · 指标检查与归因单"
@@ -479,7 +495,7 @@ function Detail({ canBuild }: { canBuild: boolean }) {
               <div>
                 <h2 className="text-sm font-semibold text-fg">发起指标检查与归因单</h2>
                 <p className="mt-0.5 text-2xs text-dim">
-                  支持单对象两期深度核对与归因，或一次核对多条产线/仓库与多个日期；可附带外部参考值与容差，参考值缺失时明确标注观测级分析边界。
+                  比较同一对象的两个统计期，或一次核对多个对象和期间。可选填外部参考值与容差。
                 </p>
               </div>
               <div className="flex items-center gap-1 rounded-lg border bg-elev/50 p-0.5 text-2xs">
@@ -503,7 +519,7 @@ function Detail({ canBuild }: { canBuild: boolean }) {
                     landingTab === 'batch' ? 'bg-accent text-white' : 'text-dim hover:text-fg',
                   )}
                 >
-                  多对象多日批量检查单
+                  多对象多期批量检查单
                 </button>
               </div>
             </div>
@@ -517,11 +533,7 @@ function Detail({ canBuild }: { canBuild: boolean }) {
                       data-testid="check-metric-select"
                       className="field"
                       value={adhocMetric}
-                      onChange={(e) => {
-                        setAdhocMetric(e.target.value)
-                        setAdhocScope({})
-                        setAdhocScopeError(null)
-                      }}
+                      onChange={(e) => changeMetric(e.target.value)}
                     >
                       {enabledMetrics.length === 0 ? (
                         <option value="">暂无已启用指标（请先在业务建模中心发布）</option>
@@ -538,6 +550,7 @@ function Detail({ canBuild }: { canBuild: boolean }) {
                   <div>
                     <label className="mb-1 block text-2xs text-dim">2. 选择检查对象范围</label>
                     <BusinessScopePicker
+                      key={adhocMetric}
                       metricKey={adhocMetric}
                       scope={adhocScope}
                       explicitAllScope={adhocExplicitAll}
@@ -566,7 +579,7 @@ function Detail({ canBuild }: { canBuild: boolean }) {
                         className="field mono"
                         value={adhocBase}
                         onChange={(e) => setAdhocBase(e.target.value)}
-                        placeholder="YYYY-MM-DD"
+                        placeholder={periodFormat}
                       />
                     </div>
                     <div>
@@ -576,7 +589,7 @@ function Detail({ canBuild }: { canBuild: boolean }) {
                         className="field mono"
                         value={adhocTarget}
                         onChange={(e) => setAdhocTarget(e.target.value)}
-                        placeholder="YYYY-MM-DD"
+                        placeholder={periodFormat}
                       />
                     </div>
                   </div>
@@ -597,7 +610,7 @@ function Detail({ canBuild }: { canBuild: boolean }) {
                             setAdhocBaseRef(e.target.value)
                             setAdhocFormError(null)
                           }}
-                          placeholder="留空可选（百分比支持 95 或 95%）"
+                          placeholder={referenceHint}
                         />
                       </div>
                       <div>
@@ -610,7 +623,7 @@ function Detail({ canBuild }: { canBuild: boolean }) {
                             setAdhocTargetRef(e.target.value)
                             setAdhocFormError(null)
                           }}
-                          placeholder="留空可选（百分比支持 95 或 95%）"
+                          placeholder={referenceHint}
                         />
                       </div>
                       <div>
@@ -619,7 +632,7 @@ function Detail({ canBuild }: { canBuild: boolean }) {
                           className="field h-7 text-xs"
                           value={adhocRefSource}
                           onChange={(e) => setAdhocRefSource(e.target.value)}
-                          placeholder="如 客户 BI 独立日报"
+                          placeholder="如 客户 BI 独立报表"
                         />
                       </div>
                       <div>
@@ -689,15 +702,10 @@ function Detail({ canBuild }: { canBuild: boolean }) {
               </div>
             ) : (
               <BatchCheckSheetPanel
+                key={adhocMetric}
                 enabledMetrics={enabledMetrics}
                 metricKey={adhocMetric}
-                onMetricChange={(mk) => {
-                  setAdhocMetric(mk)
-                  void monitoringApi
-                    .getMetricContext(mk)
-                    .then(setAdhocMetricCtx)
-                    .catch(() => setAdhocMetricCtx(null))
-                }}
+                onMetricChange={changeMetric}
                 metricContext={adhocMetricCtx}
               />
             )}
@@ -897,7 +905,7 @@ function Detail({ canBuild }: { canBuild: boolean }) {
                     expected: o.expected_value,
                     gate_status: o.gate_status,
                   }))}
-                  unit={report?.unit || '%'}
+                  unit={report?.unit ?? ''}
                   height={165}
                 />
               </div>
@@ -1200,7 +1208,7 @@ function Detail({ canBuild }: { canBuild: boolean }) {
                     已按可信计算门禁阻断量化归因（未展示因子拆解或维度贡献）
                   </div>
                   <p className="text-dim">
-                    请先根据上方「指标自行核对检查单」列出的失败原因排查数据缺失、零分母、口经过期或参考超差问题后再发起归因分析。
+                    请先根据上方检查单核对数据完整性、口径版本和参考差值，处理阻断原因后再发起归因分析。
                   </p>
                 </section>
               ) : (
@@ -2035,7 +2043,7 @@ function Detail({ canBuild }: { canBuild: boolean }) {
                           className="field"
                           value={rootCauseNote}
                           onChange={(e) => setRootCauseNote(e.target.value)}
-                          placeholder="如：记录现场核实的具体设备、调度或作业原因"
+                          placeholder="记录已核实的原因、适用范围和依据"
                         />
                       </div>
                       <div>
@@ -2053,7 +2061,7 @@ function Detail({ canBuild }: { canBuild: boolean }) {
                           className="field mono"
                           value={evidenceRefsInput}
                           onChange={(e) => setEvidenceRefsInput(e.target.value)}
-                          placeholder="如：run:xxx 或现场工单/单据编号"
+                          placeholder="如原始单据编号或核验记录编号"
                         />
                       </div>
                       <div className="flex justify-end">
@@ -2169,7 +2177,7 @@ function Detail({ canBuild }: { canBuild: boolean }) {
 
               {report.reconciliation && (
                 <div className="rounded-lg border bg-elev/40 p-3.5">
-                  <h3 className="font-semibold text-fg">分子分母独立复算明细</h3>
+                  <h3 className="font-semibold text-fg">独立复算明细</h3>
                   <pre className="mono mt-2 max-h-60 overflow-auto rounded bg-panel p-2.5 text-[11px] text-dim border">
                     {JSON.stringify(
                       {

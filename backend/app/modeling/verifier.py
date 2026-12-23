@@ -433,12 +433,14 @@ async def _eval_metric_grouped_matrix(
     )
     if not contribution_only:
         try:
+            first, _ = _parse_period_span(clean_periods[0], grain)
+            _, last = _parse_period_span(clean_periods[-1], grain)
             sql, _ = compile_metric_sql(
                 metric_def,
                 source=source,
                 entities=entities,
-                date_from=clean_periods[0],
-                date_to=clean_periods[-1],
+                date_from=first.isoformat() if first else clean_periods[0],
+                date_to=last.isoformat() if last else clean_periods[-1],
                 group_by_date=True,
                 time_grain=grain,
                 group_by=g_dims or None,
@@ -505,7 +507,7 @@ async def _eval_metric_grouped_matrix(
                     dedup_extra = [
                         _format_col_ref(source, spec.fact_table, f"f.{c}")
                         for c in spec.denominator_dedup_grain
-                        if c != spec.period_column and c not in dim_phys_cols
+                        if (grain != "day" or c != spec.period_column) and c not in dim_phys_cols
                     ]
                     inner_grp = ", ".join([p_bkt, *q_gcols, *dedup_extra])
                     g_aliases = [f"_g{i}" for i in range(len(q_gcols))]

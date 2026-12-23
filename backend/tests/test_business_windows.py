@@ -91,3 +91,33 @@ def test_missing_month_and_yoy_do_not_pick_an_unrelated_observation():
     assert prev.gate_status == "insufficient_history"
     yoy = evaluate_observation_point(**args, baseline_config={"kind": "yoy_same_period"})
     assert yoy.expected_value == 15 and yoy.actual_base_period == "2025-05"
+
+
+@pytest.mark.parametrize("grain,start,end,expected", [
+    ("month", "2026-04", "2026-05", [400, 80]),
+    ("week", "2026-04-27", "2026-05-25", [128.57, 18.18]),
+])
+async def test_ratio_of_totals_over_complete_period(iso_env, grain, start, end, expected):
+    _, client, _ = iso_env
+    path = await workspace(client, "网点目标达成率")
+    roles = dict(fields("ratio", "%"), metric_grain=grain, denominator_column="weight_qty",
+                 denominator_is_capacity_ceiling=False, ratio_policy="unbounded")
+    refs = [{"period": p, "expected_value": v} for p, v in zip([start, end], expected)]
+    await api(client, "POST", path + "/documents", json={
+        "title": "独立对比", "doc_role": "reference_answer", "raw_text": "试算核对",
+        "structured_tables": [{"sheet": "汇总", "columns": list(refs[0]), "rows": refs}],
+    })
+    detail = await api(client, "PUT", path + "/field-mappings", json=roles)
+    metric, = [c for c in detail["candidates"] if c["kind"] == "metric"]
+    assert metric["verification_status"] == "verified", str(metric["verification_report"])[:1500]
+    key = metric["candidate_key"]
+    await api(client, "POST", path + "/publish", json={
+        "expected_revision": detail["revision"], "selected_candidate_keys": [key],
+        "request_id": "retail-" + grain,
+    })
+    result = await api(client, "POST", "/api/monitoring/checks?background=false", json={
+        "metric_key": key, "mode": "diagnose", "scope": {}, "base_period": start,
+        "target_period": end, "investigation_mode": "deterministic",
+    })
+    assert [result["base_value"], result["target_value"]] == pytest.approx(expected, abs=0.005)
+    assert result["trust_level"] == "verified_trusted"

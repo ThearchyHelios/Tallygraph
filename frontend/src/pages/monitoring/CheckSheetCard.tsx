@@ -155,7 +155,7 @@ export function CheckSheetCard({
               <th className="py-2 pr-3 font-medium">对比期次</th>
               <th className="py-2 pr-3 font-medium">主指标值</th>
               <th className="py-2 pr-3 font-medium">外部参考值</th>
-              <th className="py-2 pr-3 font-medium">独立复算（分子 / 分母）</th>
+              <th className="py-2 pr-3 font-medium">独立复算</th>
               <th className="py-2 pr-3 font-medium">与参考差值</th>
               <th className="py-2 pr-3 font-medium">与复算差值</th>
               <th className="py-2 font-medium">核对结论与失败原因</th>
@@ -164,7 +164,7 @@ export function CheckSheetCard({
           <tbody className="divide-y">
             {checkSheet.periods.map((row) => {
               const st = PERIOD_STATUS_LABEL[row.status] ?? { label: row.status, color: 'var(--text-dim)' }
-              const hasNumDen = row.numerator != null || row.denominator != null
+              const hasNumDen = row.numerator != null && row.denominator != null
               return (
                 <tr key={`${row.role}-${row.period}`}>
                   <td className="py-2.5 pr-3 whitespace-nowrap">
@@ -340,7 +340,7 @@ export function BatchCheckSheetPanel({
   metricContext: MetricMonitoringContext | null
 }) {
   const [splitDim, setSplitDim] = useState<string>(AUTO_SPLIT_SENTINEL)
-  const [pairsText, setPairsText] = useState('')
+  const [pairsText, setPairsText] = useState<string | null>(null)
   const [tolerance, setTolerance] = useState('0.05')
   const [formError, setFormError] = useState<string | null>(null)
   const [mode, setMode] = useState<'check' | 'diagnose'>('check')
@@ -389,7 +389,10 @@ export function BatchCheckSheetPanel({
     return ''
   })()
 
-  const effectivePairsText = pairsText || suggestedPairs
+  const effectivePairsText = pairsText ?? suggestedPairs
+  const selected = enabledMetrics.find(m => m.key === metricKey)
+  const periodFormat = selected?.default_time_grain === 'month' ? 'YYYY-MM' : 'YYYY-MM-DD'
+  const pairExample = periodFormat + ' -> ' + periodFormat
 
   const handleRunBatch = async () => {
     setFormError(null)
@@ -417,13 +420,13 @@ export function BatchCheckSheetPanel({
       parsedPairs.push({ base_period: parts[0], target_period: parts[1] })
     })
     if (badLines.length > 0) {
-      const msg = `对比日期行格式无法解析：${badLines.slice(0, 3).join('、')}（每行须为「YYYY-MM-DD -> YYYY-MM-DD」）。`
+      const msg = `对比期格式无法解析。${badLines.slice(0, 3).join('、')}（每行须为「${pairExample}」）。`
       setFormError(msg)
       toast.warn(msg)
       return
     }
     if (parsedPairs.length === 0) {
-      const msg = '请至少填写一组对比日期（每行格式：YYYY-MM-DD -> YYYY-MM-DD）'
+      const msg = '请至少填写一组对比期（' + pairExample + '）'
       setFormError(msg)
       toast.warn(msg)
       return
@@ -474,7 +477,7 @@ export function BatchCheckSheetPanel({
           </select>
         </div>
         <div>
-          <label className="mb-1 block text-2xs text-dim">逐对象拆分维度（多线/多仓独立核对）</label>
+          <label className="mb-1 block text-2xs text-dim">逐对象拆分维度</label>
           <select
             data-testid="batch-split-dim-select"
             className="field"
@@ -494,19 +497,19 @@ export function BatchCheckSheetPanel({
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
         <div className="sm:col-span-2">
           <label className="mb-1 block text-2xs text-dim">
-            多期对比列表（每行一组「基期 -&gt; 本期」，支持多日批量核对）
+            多期对比列表（每行一组「基期 -&gt; 本期」{selected?.default_time_grain === 'week' && '，填写每周周一的日期'}）
           </label>
           <textarea
             data-testid="batch-period-pairs-input"
             className="field mono min-h-[72px] text-xs"
             value={effectivePairsText}
             onChange={(e) => setPairsText(e.target.value)}
-            placeholder={'YYYY-MM-DD -> YYYY-MM-DD'}
+            placeholder={pairExample}
           />
         </div>
         <div className="flex flex-col gap-2">
           <div>
-            <label className="mb-1 block text-2xs text-dim">核对容差（个百分点/单位）</label>
+            <label className="mb-1 block text-2xs text-dim">核对容差（{selected?.unit?.includes('%') ? '个百分点' : selected?.unit || '指标单位'}）</label>
             <input
               className="field mono"
               value={tolerance}
@@ -549,7 +552,7 @@ export function BatchCheckSheetPanel({
           onClick={() => void handleRunBatch()}
         >
           <Layers size={13} />
-          {busy ? '正在批量核对多对象多日…' : '执行多对象多日检查单'}
+          {busy ? '正在核对多个对象和周期…' : '执行多对象多期检查单'}
         </button>
       </div>
 

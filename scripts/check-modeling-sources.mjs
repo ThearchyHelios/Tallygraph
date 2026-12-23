@@ -41,7 +41,7 @@ async function clickFor(control, path, method = 'POST') {
 
 async function create(name, withSource) {
   await button('新建建模空间').click()
-  await page.getByPlaceholder(/产线效能 TEEP 建模/).fill(name)
+  await page.getByTestId('workspace-name').fill(name)
   if (withSource) await page.getByRole('checkbox', { name: /yf/ }).check()
   const workspace = await clickFor(button('创建空白建模空间'), workspaces)
   assert.deepEqual(workspace.source_ids, withSource ? [sourceId] : [])

@@ -32,6 +32,7 @@ import type {
 } from '../../api/modeling'
 import { confirmDialog, toast } from '../../components/ui'
 import { ConnectionReport, LinkedSourceCard } from './LinkedSourceCard'
+import { calculations, MetricMappingControls, readMapping } from './MetricMappingControls'
 import { formatDateTime } from '../../lib/format'
 
 type TabKey = 'import' | 'questions' | 'graph' | 'verify' | 'maintenance'
@@ -605,7 +606,8 @@ function AddSourceForm({
                 className="field mono"
                 value={uploadName}
                 onChange={(e) => setUploadName(e.target.value)}
-                placeholder="如 mfg_teep_trial 或 logistics_sla_trial"
+                data-testid="upload-source-name"
+                placeholder="如 daily_records"
               />
             </div>
             <div>
@@ -614,7 +616,7 @@ function AddSourceForm({
                 className="field"
                 value={uploadDesc}
                 onChange={(e) => setUploadDesc(e.target.value)}
-                placeholder="如：产线 35 天合成产量、报废与停机日志"
+                placeholder="说明数据范围、统计周期及来源"
               />
             </div>
           </div>
@@ -821,15 +823,15 @@ export function BusinessCalendarSettingsCard({
   const customPack = typeof init?.domain_pack === 'object' ? init.domain_pack : undefined
   const [packId, setPackId] = useState(typeof init?.domain_pack === 'string' ? init.domain_pack : customPack?.id || 'auto')
   const [calendarRef, setCalendarRef] = useState(init?.calendar_ref || 'standard_daily')
-  const [shiftMode, setShiftMode] = useState<ModelingBusinessSettings['shift_mode']>(init?.shift_mode || 'two_shift')
+  const [shiftMode, setShiftMode] = useState<ModelingBusinessSettings['shift_mode']>(init?.shift_mode || 'none')
   const [cutoffHour, setCutoffHour] = useState(String(init?.business_day_cutoff_hour ?? 0))
   const [nonWorkDays, setNonWorkDays] = useState<string[]>(init?.non_working_days || [])
   const [nonWorkDatesText, setNonWorkDatesText] = useState((init?.non_working_dates || []).join(', '))
-  const [eventLag, setEventLag] = useState(
-    init?.event_window_lag_periods === null || init?.event_window_lag_periods === undefined
-      ? '0'
-      : String(init.event_window_lag_periods),
-  )
+  const [eventLag, setEventLag] = useState(String(init?.event_window_lag_periods ?? ''))
+  const activePack = domainOptions?.packs.find(p => p.id === (packId === 'auto' ? 'generic' : packId))
+  const guidance = activePack?.guidance ?? domainOptions?.guidance
+  const calendars = activePack?.calendars ?? domainOptions?.calendars ?? {}
+  const hasEvents = detail.candidates.some(c => c.kind === 'event_binding') || init?.event_window_lag_periods != null
   const [storedTz, setStoredTz] = useState(init?.stored_timezone || '')
   const [tsKind, setTsKind] = useState<ModelingBusinessSettings['timestamp_kind']>(init?.timestamp_kind || 'auto')
   const [saving, setSaving] = useState(false)
@@ -840,15 +842,11 @@ export function BusinessCalendarSettingsCard({
     setTz(s.timezone || 'Asia/Shanghai')
     setPackId(typeof s.domain_pack === 'string' ? s.domain_pack : s.domain_pack?.id || 'auto')
     setCalendarRef(s.calendar_ref || 'standard_daily')
-    setShiftMode(s.shift_mode || 'two_shift')
+    setShiftMode(s.shift_mode || 'none')
     setCutoffHour(String(s.business_day_cutoff_hour ?? 0))
     setNonWorkDays(s.non_working_days || [])
     setNonWorkDatesText((s.non_working_dates || []).join(', '))
-    setEventLag(
-      s.event_window_lag_periods === null || s.event_window_lag_periods === undefined
-        ? '0'
-        : String(s.event_window_lag_periods),
-    )
+    setEventLag(String(s.event_window_lag_periods ?? ''))
     setStoredTz(s.stored_timezone || '')
     setTsKind(s.timestamp_kind || 'auto')
   }, [detail.id, detail.revision, detail.onboarding_state?.business_settings])
@@ -876,7 +874,7 @@ export function BusinessCalendarSettingsCard({
       }
       const next = await modelingApi.patchWorkspace(detail.id, { business_settings: payload })
       onSaved(next)
-      toast.ok('已保存业务时区、日历、班次切日与事件时间窗规则（刷新后保留）')
+      toast.ok('已保存业务时间设置')
     } catch (e) {
       toast.error(e)
     } finally {
@@ -890,10 +888,10 @@ export function BusinessCalendarSettingsCard({
         <div>
           <h3 className="flex items-center gap-1.5 text-sm font-semibold text-fg">
             <Calendar size={15} className="text-accent" />
-            业务时区、运营日历、班次切日与事件关联窗口
+            业务时间与运营日历
           </h3>
           <p className="text-2xs text-dim">
-            业务人员可直接确认运营时区、班次与事件回溯范围，系统会自动同步至事件取证规则并在发布时冻结生效。
+            确认业务日从几点开始，以及哪些日期可以跳过。统计日期映射请在字段映射中单独设置。
           </p>
         </div>
         <button type="button" className="btn btn-xs btn-primary" disabled={saving} onClick={() => void handleSave()}>
@@ -905,8 +903,8 @@ export function BusinessCalendarSettingsCard({
       {detail.can_view_technical && domainOptions && (
         <div className="flex flex-wrap items-center gap-2 border-t pt-3">
           <label className="flex items-center gap-2">
-            <span className="text-2xs text-dim">行业包</span>
-            <select className="field" value={packId} onChange={e => setPackId(e.target.value)}>
+            <span className="shrink-0 text-2xs text-dim">行业包</span>
+            <select data-testid="business-pack" className="field" value={packId} onChange={e => setPackId(e.target.value)}>
               <option value="auto">自动识别</option>
               {[...domainOptions.packs, ...(customPack ? [customPack] : [])].map(p => (
                 <option key={p.id} value={p.id}>{p.title} v{p.version}</option>
@@ -914,9 +912,23 @@ export function BusinessCalendarSettingsCard({
             </select>
           </label>
           <span className="text-2xs text-dim">
-            上次分析使用{detail.onboarding_state?.selected_pack?.title ?? '的行业包待确认'}。变更后需重新分析和核验。
+            {detail.onboarding_state?.selected_pack?.title && `上次分析使用${detail.onboarding_state.selected_pack.title}。`}变更后需重新分析和核验。
           </span>
         </div>
+      )}
+      {(!!guidance?.validation_hints?.length || !!guidance?.investigation_hints?.length) && (
+        <details data-testid="pack-hints" className="rounded-lg border bg-elev/30 px-3 py-2">
+          <summary className="cursor-pointer font-medium">查看行业包建议（仅供参考）</summary>
+          {[
+            { name: '核验', entries: guidance.validation_hints },
+            { name: '调查', entries: guidance.investigation_hints },
+          ].map(group => !!group.entries?.length && (
+            <div className="mt-2" key={group.name}>
+              <strong>{group.name}</strong>
+              <ul className="list-disc pl-5">{group.entries.map((hint, i) => <li key={i}>{hint}</li>)}</ul>
+            </div>
+          ))}
+        </details>
       )}
       <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
         <label className="flex flex-col gap-1">
@@ -931,48 +943,60 @@ export function BusinessCalendarSettingsCard({
         </label>
         <label className="flex flex-col gap-1">
           <span className="text-2xs text-dim">业务运营日历</span>
-          <select className="field" value={calendarRef} onChange={(e) => setCalendarRef(e.target.value)}>
-            {Object.entries(domainOptions?.calendars ?? { [calendarRef]: calendarRef }).map(([key, label]) => (
+          <select data-testid="business-calendar" className="field" value={calendarRef} onChange={(e) => setCalendarRef(e.target.value)}>
+            {!Object.hasOwn(calendars, calendarRef) && (
+              <option value={calendarRef}>沿用已保存日历（{domainOptions?.calendars[calendarRef] ?? calendarRef}）</option>
+            )}
+            {Object.entries(calendars).map(([key, label]) => (
               <option key={key} value={key}>{label}</option>
             ))}
           </select>
         </label>
         <label className="flex flex-col gap-1">
-          <span className="text-2xs text-dim">运营时段与业务切日点</span>
-          <div className="flex gap-1.5">
-            <select
-              className="field flex-1"
-              value={shiftMode}
-              onChange={(e) => setShiftMode(e.target.value as ModelingBusinessSettings['shift_mode'])}
-            >
-              <option value="single_shift">每日一段</option>
-              <option value="two_shift">每日两段</option>
-              <option value="three_shift">每日三段</option>
-              <option value="continuous_24h">24h 连续</option>
-            </select>
-            <select className="field w-24" value={cutoffHour} onChange={(e) => setCutoffHour(e.target.value)}>
-              <option value="0">00:00</option>
-              <option value="6">06:00</option>
-              <option value="7">07:00</option>
-              <option value="8">08:00</option>
-              <option value="9">09:00</option>
-            </select>
-          </div>
-        </label>
-        <label className="flex flex-col gap-1">
-          <span className="text-2xs text-dim">异常事件关联窗口</span>
-          <select className="field" value={eventLag} onChange={(e) => setEventLag(e.target.value)}>
-            <option value="0">严格当期（lag=0，仅查目标异常期）</option>
-            <option value="1">当期及前 1 期（lag=1，覆盖前一日提前征兆）</option>
-            <option value="2">当期及前 2 期（lag=2）</option>
+          <span className="text-2xs text-dim">业务切日点</span>
+          <select data-testid="business-cutoff" className="field" value={cutoffHour} onChange={(e) => setCutoffHour(e.target.value)}>
+            {Array.from({ length: 24 }, (_, hour) => (
+              <option key={hour} value={hour}>{String(hour).padStart(2, '0')}:00</option>
+            ))}
           </select>
         </label>
+        <label className="flex flex-col gap-1">
+          <span className="text-2xs text-dim">每日运营时段（可选）</span>
+          <select
+            className="field"
+            data-testid="business-intervals"
+            value={shiftMode}
+            onChange={(e) => setShiftMode(e.target.value as ModelingBusinessSettings['shift_mode'])}
+          >
+            <option value="none">不划分时段</option>
+            <option value="single_shift">每日一段</option>
+            <option value="two_shift">每日两段</option>
+            <option value="three_shift">每日三段</option>
+            <option value="continuous_24h">24 小时连续</option>
+            {init?.shift_mode === 'custom' && <option value="custom">保留自定义时段</option>}
+          </select>
+        </label>
+        {hasEvents && <label className="flex flex-col gap-1">
+          <span className="text-2xs text-dim">异常事件关联窗口</span>
+          <select className="field" value={eventLag} onChange={(e) => setEventLag(e.target.value)}>
+            <option value="">按各事件已确认的规则</option>
+            <option value="0">仅查异常当期</option>
+            {Array.from({ length: 12 }, (_, i) => (
+              <option key={i + 1} value={i + 1}>当期及前 {i + 1} 期</option>
+            ))}
+          </select>
+        </label>}
       </div>
 
       <div className="flex flex-wrap items-center justify-between gap-3 border-t pt-2.5 text-2xs">
         <div className="flex flex-wrap items-center gap-3 text-dim">
           <span>允许跳过的非运营日：</span>
           {[
+            { k: 'Mon', l: '周一' },
+            { k: 'Tue', l: '周二' },
+            { k: 'Wed', l: '周三' },
+            { k: 'Thu', l: '周四' },
+            { k: 'Fri', l: '周五' },
             { k: 'Sat', l: '周六' },
             { k: 'Sun', l: '周日' },
           ].map((d) => {
@@ -1045,6 +1069,10 @@ export function BuilderFieldMappingCard({
     (q) => q.question_key === 'schema_field_mapping_required' && q.status === 'open',
   )
   const savedRoles = (detail.last_analysis_summary?.confirmed_column_roles ?? {}) as Record<string, unknown>
+  const guidance = detail.onboarding_state?.domain_options?.guidance
+  const [mapping, setMapping] = useState(() => readMapping(savedRoles))
+  const calculation = calculations[mapping.kind]
+  const ratio = mapping.kind === 'ratio'
 
   const [expanded, setExpanded] = useState(needsMapping)
   const [factTable, setFactTable] = useState(String(savedRoles.fact_table_name ?? tableNames[0] ?? ''))
@@ -1080,6 +1108,7 @@ export function BuilderFieldMappingCard({
 
   useEffect(() => {
     const sr = (detail.last_analysis_summary?.confirmed_column_roles ?? {}) as Record<string, unknown>
+    setMapping(readMapping(sr))
     const tNames = Object.keys(detail.onboarding_state?.available_schema_tables ?? {})
     setFactTable(String(sr.fact_table_name ?? (tNames[0] || '')))
     setDateCol(String(sr.date_column ?? ''))
@@ -1122,6 +1151,14 @@ export function BuilderFieldMappingCard({
   const evCols = eventTable && schemaTables[eventTable] ? schemaTables[eventTable] : Array.from(new Set(Object.values(schemaTables).flat()))
 
   const handleSave = async () => {
+    if (!calculation.unit && !mapping.unit.trim()) {
+      toast.warn('请先填写指标单位')
+      return
+    }
+    if (!ratio && (!factTable || !dateCol || !objCol || !numCol || (calculation.second && !denCol))) {
+      toast.warn('请选择事实表、统计日期、业务对象和所选方法需要的字段')
+      return
+    }
     setSaving(true)
     try {
       const eventParentMap: Record<string, string> = {}
@@ -1129,11 +1166,15 @@ export function BuilderFieldMappingCard({
         eventParentMap[parentObjCol.trim()] = evParentCol.trim()
       }
       const next = await modelingApi.saveFieldMappings(detail.id, {
+        metric_kind: mapping.kind,
+        metric_grain: mapping.grain,
+        metric_unit: calculation.unit ? undefined : mapping.unit.trim(),
+        ratio_policy: ratio ? mapping.policy : undefined,
         fact_table_name: factTable.trim() || undefined,
         date_column: dateCol.trim() || undefined,
-        start_ts_column: startCol || undefined,
-        end_ts_column: endCol || undefined,
-        denominator_day_column: dailyCol || undefined,
+        start_ts_column: ratio && startCol || undefined,
+        end_ts_column: ratio && endCol || undefined,
+        denominator_day_column: ratio && dailyCol || undefined,
         calendar_table: calendarTable || undefined,
         calendar_date_column: calendarTable ? calendarDay : undefined,
         calendar_period_column: calendarTable ? calendarPeriod : undefined,
@@ -1141,8 +1182,8 @@ export function BuilderFieldMappingCard({
           ? Object.fromEntries(scopeKeys.filter(key => calendarScope[key]).map(key => [key, calendarScope[key]]))
           : undefined,
         numerator_column: numCol.trim() || undefined,
-        denominator_column: denCol.trim() || undefined,
-        intermediate_column: interCol.trim() || undefined,
+        denominator_column: calculation.second && denCol.trim() || undefined,
+        intermediate_column: ratio && interCol.trim() || undefined,
         parent_object_column: parentObjCol.trim() || undefined,
         object_column: objCol.trim() || undefined,
         subgrain_column: subCol.trim() || undefined,
@@ -1151,7 +1192,7 @@ export function BuilderFieldMappingCard({
         event_entity_column: evObjCol.trim() || undefined,
         event_type_column: evTypeCol.trim() || undefined,
         event_parent_columns: Object.keys(eventParentMap).length > 0 ? eventParentMap : undefined,
-        denominator_is_capacity_ceiling: capCeiling,
+        denominator_is_capacity_ceiling: ratio ? capCeiling : undefined,
         reanalyze: true,
       })
       onMapped(next)
@@ -1210,10 +1251,10 @@ export function BuilderFieldMappingCard({
         <div>
           <h3 className="flex items-center gap-1.5 text-sm font-semibold text-fg">
             <Wrench size={14} className="text-accent" />
-            字段角色、复合对象与事件列映射（搭建者专用 · 适配任意改名/匿名表结构）
+            指标计算与字段映射（搭建者）
           </h3>
           <p className="text-2xs text-dim mt-0.5">
-            当业务表采用自定义或匿名字段名时，直接通过下拉框指定统计日期、分子、分母、上级复合对象、核心对象与事件列，无需手写 SQL。
+            选择统计方法，然后指定数据来源、日期和对象。保存后请重新核对结果再发布。
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -1236,6 +1277,17 @@ export function BuilderFieldMappingCard({
 
       {expanded && (
         <div className="space-y-4 pt-1">
+          <MetricMappingControls value={mapping} onChange={next => {
+            if (next.kind !== mapping.kind) {
+              setDenCol('')
+              setInterCol('')
+              setDailyCol('')
+              setCapCeiling(false)
+              setStartCol('')
+              setEndCol('')
+            }
+            setMapping(next)
+          }} />
           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
             <label className="flex flex-col gap-1">
               <span className="text-2xs text-dim">主指标事实表</span>
@@ -1243,7 +1295,24 @@ export function BuilderFieldMappingCard({
                 data-testid="map-fact-table"
                 className="field mono text-xs"
                 value={factTable}
-                onChange={(e) => setFactTable(e.target.value)}
+                onChange={(e) => {
+                  setFactTable(e.target.value)
+                  setNumCol('')
+                  setDenCol('')
+                  setDateCol('')
+                  setStartCol('')
+                  setEndCol('')
+                  setDailyCol('')
+                  setCapCeiling(false)
+                  setInterCol('')
+                  setParentObjCol('')
+                  setObjCol('')
+                  setSubCol('')
+                  setCalendarTable('')
+                  setCalendarScope({})
+                  setCalendarDay('')
+                  setCalendarPeriod('')
+                }}
               >
                 <option value="">（自动识别）</option>
                 {tableNames.map((t) => (
@@ -1254,21 +1323,23 @@ export function BuilderFieldMappingCard({
               </select>
             </label>
             {renderColSelect('统计日期列 *', dateCol, setDateCol, factCols, '如 biz_dt / stat_date', 'map-date-col')}
-            {renderColSelect('区间起始时间', startCol, setStartCol, factCols, '选填', 'map-start-col')}
-            {renderColSelect('区间结束时间', endCol, setEndCol, factCols, '选填', 'map-end-col')}
-            {renderColSelect('整日分母列', dailyCol, setDailyCol, factCols, '按日去重时使用', 'map-day-denominator')}
-            {renderColSelect('分子列（产出/达成）*', numCol, setNumCol, factCols, '达成数量', 'map-num-col')}
-            {renderColSelect('分母列（总量/产能）*', denCol, setDenCol, factCols, '总量', 'map-den-col')}
-            {renderColSelect('中间因子列（可选）', interCol, setInterCol, factCols, '用于因子分解', 'map-inter-col')}
+            {renderColSelect(calculation.value + ' *', numCol, setNumCol, factCols, '请选择', 'map-num-col')}
+            {calculation.second && renderColSelect(calculation.second + ' *', denCol, setDenCol, factCols, '请选择', 'map-den-col')}
             {renderColSelect('上级对象列', parentObjCol, setParentObjCol, factCols, '可选上级标识', 'map-parent-obj-col')}
-            {renderColSelect('核心监控对象列*', objCol, setObjCol, factCols, '对象标识', 'map-obj-col')}
-            {renderColSelect('下钻子粒度列', subCol, setSubCol, factCols, '明细层级', 'map-sub-col')}
+            {renderColSelect((guidance?.dimension_label || '业务对象') + '标识列 *', objCol, setObjCol, factCols, '对象标识', 'map-obj-col')}
+            {renderColSelect((guidance?.subgrain_label || '明细层级') + '列', subCol, setSubCol, factCols, '明细层级', 'map-sub-col')}
+            {ratio && <>
+              {renderColSelect('中间因子列（可选）', interCol, setInterCol, factCols, '用于因子分解', 'map-inter-col')}
+              {renderColSelect('区间起始时间', startCol, setStartCol, factCols, '选填', 'map-start-col')}
+              {renderColSelect('区间结束时间', endCol, setEndCol, factCols, '选填', 'map-end-col')}
+              {renderColSelect('整日分母列', dailyCol, setDailyCol, factCols, '按日去重时使用', 'map-day-denominator')}
+            </>}
           </div>
 
-          <label className="inline-flex items-center gap-2 text-2xs text-dim">
+          {ratio && <label className="inline-flex items-center gap-2 text-2xs text-dim">
             <input type="checkbox" checked={capCeiling} onChange={(e) => setCapCeiling(e.target.checked)} />
-            <span>分母为同粒度重复出现的上限列（拆行时按 MAX 去重，不重复累加）</span>
-          </label>
+            <span>同一对象在同一天、同一明细层级的多行记录共享同一分母，只计一次</span>
+          </label>}
 
           <div className="space-y-2 border-t pt-3">
             <p className="text-2xs font-medium text-fg">统计日期映射</p>
@@ -1310,7 +1381,13 @@ export function BuilderFieldMappingCard({
                   data-testid="map-event-table"
                   className="field mono text-xs"
                   value={eventTable}
-                  onChange={(e) => setEventTable(e.target.value)}
+                  onChange={(e) => {
+                    setEventTable(e.target.value)
+                    setEvTsCol('')
+                    setEvObjCol('')
+                    setEvTypeCol('')
+                    setEvParentCol('')
+                  }}
                 >
                   <option value="">（自动识别 / 无事件表）</option>
                   {tableNames.map((t) => (
@@ -1320,10 +1397,12 @@ export function BuilderFieldMappingCard({
                   ))}
                 </select>
               </label>
-              {renderColSelect('事件时间列', evTsCol, setEvTsCol, evCols, '如 log_ts / event_time', 'map-ev-ts-col')}
-              {renderColSelect('事件上级归属列', evParentCol, setEvParentCol, evCols, '可选上级标识', 'map-ev-parent-col')}
-              {renderColSelect('事件对象列', evObjCol, setEvObjCol, evCols, '对象标识', 'map-ev-obj-col')}
-              {renderColSelect('事件类型/原因列', evTypeCol, setEvTypeCol, evCols, '如 issue_cat / event_type', 'map-ev-type-col')}
+              {eventTable && <>
+                {renderColSelect('事件时间列', evTsCol, setEvTsCol, evCols, '如 log_ts / event_time', 'map-ev-ts-col')}
+                {renderColSelect('事件上级归属列', evParentCol, setEvParentCol, evCols, '可选上级标识', 'map-ev-parent-col')}
+                {renderColSelect('事件对象列', evObjCol, setEvObjCol, evCols, '对象标识', 'map-ev-obj-col')}
+                {renderColSelect('事件类型/原因列', evTypeCol, setEvTypeCol, evCols, '如 issue_cat / event_type', 'map-ev-type-col')}
+              </>}
             </div>
           </div>
         </div>

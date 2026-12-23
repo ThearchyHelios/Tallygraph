@@ -64,32 +64,40 @@ async function run(){
  if(adjusted) assert.equal((await (await p.request.post(fixture+'/adjust-scrap')).json()).edited,2)
  await btn("收起").click()
  await btn('新建建模空间').click()
- await field(/如：产线效能/).fill(mfg?"产线 TEEP 合成复核 SITE_CANARY":"仓配履约率合成复核 SITE_CANARY")
- await field(/如：制造产线/).fill(mfg?"离散制造":"供应链物流")
+ await p.getByTestId("workspace-name").fill(mfg?"产线 TEEP 合成复核 SITE_CANARY":"仓配履约率合成复核 SITE_CANARY")
+ await p.getByTestId("workspace-domain").fill(mfg?"离散制造":"供应链物流")
  const w=await act('POST','/modeling/workspaces',()=>btn('创建空白建模空间').click())
  const ws="/workspaces/"+w.id
  console.log('workspace',w.id)
- await field(/如 mfg_teep_trial/).fill("trial_a")
+ await p.getByTestId("upload-source-name").fill("trial_a")
  await act("PATCH",ws,()=>p.getByTestId("upload-datasource-file").setInputFiles(files.data_xlsx))
  for(const [f,role] of [['spec_docx','business_spec'],...(mfg?[['conflict_md','supplement']]:[]),['reference_xlsx','reference_answer']]){
     await p.locator('select').filter({has:p.locator('option[value="reference_answer"]')}).selectOption(role)
     await act("POST","/documents/upload",()=>p.getByTestId('upload-modeling-doc').setInputFiles(files[f]))
  }
+ await tab(/2. 待我确认/)
+ await p.getByTestId('business-pack').selectOption(mfg?'manufacturing':'logistics')
+ await p.getByTestId('business-calendar').selectOption(mfg?'factory_2shift':'logistics_7d')
+ if (mfg) {
+   await p.getByTestId('business-intervals').selectOption('two_shift')
+   await p.getByTestId('business-cutoff').selectOption('8')
+ }
+ await act('PATCH',ws,()=>btn("保存日历与事件规则").click())
+ await tab(/1. 资料导入/)
  await act('POST','/analyze',()=>btn('执行 AI 文档与数据联合分析').click())
  await tab(/2. 待我确认/)
- if(!mfg){
-   if(await btn('展开配置字段映射').isVisible())await btn('展开配置字段映射').click()
+ if(await btn('展开配置字段映射').isVisible())await btn('展开配置字段映射').click()
+ await p.getByTestId('map-ratio-policy').selectOption('share')
+ if(mfg){
+   await p.getByTestId("map-fact-table").selectOption('mfg_shift_prod')
+   await p.getByTestId("map-den-col").selectOption('theory_racks_shift')
+   await p.getByLabel(/多行记录共享同一分母/).check()
+ }else{
    for(const [k,v] of Object.entries({'fact-table':'ops_daily_fact','date-col':'biz_dt','num-col':'pkg_delivered_ok','den-col':'pkg_total','inter-col':'pkg_shipped_ok','parent-obj-col':'hub_zone','obj-col':'depot_id','sub-col':'vendor_id','event-table':'ops_incident_log','ev-ts-col':'log_ts','ev-parent-col':'hub_zone','ev-obj-col':'depot_id','ev-type-col':'issue_cat'}))await p.getByTestId('map-'+k).selectOption(v)
-   await act('PUT','/field-mappings',()=>p.getByTestId("save-field-mappings-btn").click())
  }
+ await act('PUT','/field-mappings',()=>p.getByTestId("save-field-mappings-btn").click())
  const choose=async (text,value)=>p.locator("label").filter({hasText:text}).locator('select').first().selectOption(value)
  await choose('异常事件关联窗口','0')
- if(mfg) {
-   const timing=p.locator("label").filter({hasText:"业务切日点"}).locator("select")
-   await timing.first().selectOption("two_shift")
-   await timing.last().selectOption("8")
- }
- await choose('业务运营日历',mfg?'factory_2shift':'logistics_7d')
  await act('PATCH',ws,()=>btn("保存日历与事件规则").click())
  await shot('settings')
  if(mfg&&await p.locator('label').filter({hasText:'仅关联异常当日'}).count())await p.locator('label').filter({hasText:'仅关联异常当日'}).first().click()

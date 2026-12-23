@@ -2613,7 +2613,7 @@ async def _stage_workspace_analysis(
                                 epistemic_type="math_identity",
                                 payload={
                                     "unit": "%",
-                                    "default_time_grain": "day",
+                                    "default_time_grain": bp.get("metric_grain", "day"),
                                     "technical": {
                                         "key": fk,
                                         "source_id": primary_ds.id,
@@ -3656,6 +3656,8 @@ async def save_workspace_field_mappings(
 
     summary = dict(ws.last_analysis_summary or {})
     kind = column_roles.get("metric_kind", "ratio")
+    if kind == "ratio" and column_roles.get("metric_grain") in ("week", "month"):
+        clean_roles["metric_grain"] = column_roles["metric_grain"]
     if kind != "ratio":
         clean_roles.update(metric_kind=kind, metric_grain=column_roles.get("metric_grain") or "day",
                            metric_unit=str(column_roles.get("metric_unit") or "").strip())

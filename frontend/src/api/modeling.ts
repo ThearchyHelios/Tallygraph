@@ -240,7 +240,22 @@ interface DomainPackMetadata {
   id: string
   title: string
   version: number
+  calendars?: Record<string, string>
+  guidance?: DomainGuidance
 }
+
+interface DomainGuidance {
+  dimension_label?: string
+  subgrain_label?: string
+  spec_example?: string
+  revision_example?: string
+  investigation_hints?: string[]
+  validation_hints?: string[]
+}
+
+export type MetricKind = 'ratio' | 'sum' | 'count' | 'distinct_count' | 'average' | 'weighted_average' | 'last' | 'growth'
+export type MetricGrain = 'day' | 'week' | 'month'
+export type RatioPolicy = 'share' | 'unbounded'
 
 export interface ModelingBusinessSettings {
   domain_pack?: string | DomainPackMetadata
@@ -249,7 +264,7 @@ export interface ModelingBusinessSettings {
   timestamp_kind: 'auto' | 'explicit_offset' | 'naive_with_stored_tz' | 'date_only' | 'require_offset_or_stored_tz'
   business_day_cutoff_hour: number
   calendar_ref: string
-  shift_mode: 'single_shift' | 'two_shift' | 'three_shift' | 'continuous_24h' | 'custom'
+  shift_mode: 'none' | 'single_shift' | 'two_shift' | 'three_shift' | 'continuous_24h' | 'custom'
   non_working_days: string[]
   non_working_dates?: string[]
   event_window_lag_periods: number | null
@@ -295,7 +310,7 @@ export interface ModelingOnboardingState {
     title: string
     message: string
   }>
-  domain_options?: { packs: DomainPackMetadata[]; calendars: Record<string, string> }
+  domain_options?: { packs: DomainPackMetadata[]; calendars: Record<string, string>; guidance?: DomainGuidance }
   selected_pack?: DomainPackMetadata | null
   business_settings: ModelingBusinessSettings
   draft_checkpoint: {
@@ -523,6 +538,10 @@ export const modelingApi = {
   saveFieldMappings: (
     wsId: string,
     body: {
+      metric_kind?: MetricKind
+      metric_unit?: string
+      metric_grain?: MetricGrain
+      ratio_policy?: RatioPolicy
       fact_table_name?: string
       start_ts_column?: string
       end_ts_column?: string

@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useParams, useSearchParams } from 'react-router-dom'
 import { AlertTriangle, ArrowLeft, GitCompare, Play, ShieldCheck } from 'lucide-react'
 import { monitoringApi } from '../../api/monitoring'
-import type { MonitoringWatch, WatchReplayResult } from '../../api/monitoring'
+import type { MonitoringWatch, MonitoringWatchVersion, WatchReplayResult } from '../../api/monitoring'
+import { comparisonThreshold, periodLabel } from './metricRules'
 import { Spinner, toast } from '../../components/ui'
 import { MonitoringLayout } from './MonitoringLayout'
 import { GateBadge, TrendComparisonChart, TrustBadge, WatchStateBadge } from './MonitoringCharts'
@@ -11,8 +12,15 @@ export function MonitoringReplayPage() {
   const { watchId } = useParams<{ watchId: string }>()
   const [searchParams] = useSearchParams()
   const initVer = searchParams.get('version') ? Number(searchParams.get('version')) : null
+  return <WatchReplay key={`${watchId}-${initVer}`} watchId={watchId} initVer={initVer} />
+}
 
+function WatchReplay({ watchId, initVer }: { watchId?: string; initVer: number | null }) {
   const [watch, setWatch] = useState<MonitoringWatch | null>(null)
+  const [versions, setVersions] = useState<MonitoringWatchVersion[]>([])
+  const [unit, setUnit] = useState('')
+  const [grain, setGrain] = useState('')
+  const autoRan = useRef(false)
   const [version, setVersion] = useState<number | null>(initVer)
   const [startPeriod, setStartPeriod] = useState('')
   const [endPeriod, setEndPeriod] = useState('')
@@ -30,18 +38,25 @@ export function MonitoringReplayPage() {
   const [compareConsec, setCompareConsec] = useState<number>(1)
   const [compareReplay, setCompareReplay] = useState<WatchReplayResult | null>(null)
   const [comparing, setComparing] = useState(false)
+  const config = versions.find(v => v.version === version)
+  const periodHint = periodLabel(config?.grain || grain)
+  const comparison = config && comparisonThreshold(config, unit || replay?.daily_details[0]?.unit || '', compareDrop)
 
   const loadWatch = useCallback(async () => {
     if (!watchId) return
     try {
-      const [w, ctx] = await Promise.all([
+      const [w, ctx, history] = await Promise.all([
         monitoringApi.getWatch(watchId),
         monitoringApi.getWatchContext(watchId).catch(() => null),
+        monitoringApi.listWatchVersions(watchId).catch(() => null),
       ])
       setWatch(w)
+      setVersions(history?.items ?? [w.active_version_detail, w.latest_version_detail].filter((v): v is MonitoringWatchVersion => !!v))
       const v = initVer ?? w.active_version ?? w.latest_version
       if (v) setVersion(v)
       if (ctx) {
+        setGrain(ctx.default_time_grain)
+        setUnit(ctx.unit)
         setHasData(ctx.has_data)
         setEmptyHint(ctx.empty_hint)
         if (ctx.date_range.suggested_replay_start) setStartPeriod(ctx.date_range.suggested_replay_start)
@@ -58,6 +73,8 @@ export function MonitoringReplayPage() {
 
   const runPrimary = useCallback(async () => {
     if (!watchId || !startPeriod || !endPeriod) return
+    setReplay(null)
+    setCompareReplay(null)
     setRunning(true)
     try {
       const res = await monitoringApi.replayWatch(watchId, {
@@ -77,14 +94,22 @@ export function MonitoringReplayPage() {
   }, [watchId, version, startPeriod, endPeriod, fastPreview])
 
   useEffect(() => {
-    if (watch && version && startPeriod && endPeriod && !replay && !running) {
+    if (watch && version && startPeriod && endPeriod && !autoRan.current) {
+      autoRan.current = true
       void runPrimary()
     }
-  }, [watch, version, startPeriod, endPeriod, replay, running, runPrimary])
+  }, [watch, version, startPeriod, endPeriod, runPrimary])
+
+  const invalidate = () => {
+    autoRan.current = true
+    setReplay(null)
+    setCompareReplay(null)
+  }
 
   const runCompare = async () => {
-    if (!watchId) return
+    if (!watchId || !comparison || !replay) return
     setComparing(true)
+    setCompareReplay(null)
     try {
       const res = await monitoringApi.replayWatch(watchId, {
         version,
@@ -93,7 +118,7 @@ export function MonitoringReplayPage() {
         run_reconciliation: !fastPreview,
         fast_preview: fastPreview,
         override_rule: {
-          drop_pp: compareDrop,
+          ...comparison.rule,
           consecutive: compareConsec,
         },
       })
@@ -121,10 +146,11 @@ export function MonitoringReplayPage() {
       <div className="flex flex-col gap-5">
         {/* Replay Controls */}
         <section className="rounded-xl border bg-panel p-4">
-          <div className="flex flex-wrap items-end gap-3 text-xs">
+          <fieldset disabled={running || comparing} onChange={invalidate} className="flex flex-wrap items-end gap-3 text-xs">
             <div>
-              <label className="mb-1 block text-2xs text-dim">回放起始日期</label>
+              <label className="mb-1 block text-2xs text-dim">起始周期（{periodHint}）</label>
               <input
+                aria-label="回放起始周期"
                 type="text"
                 className="field h-8 w-36 mono"
                 value={startPeriod}
@@ -132,8 +158,9 @@ export function MonitoringReplayPage() {
               />
             </div>
             <div>
-              <label className="mb-1 block text-2xs text-dim">回放结束日期</label>
+              <label className="mb-1 block text-2xs text-dim">结束周期（{periodHint}）</label>
               <input
+                aria-label="回放结束周期"
                 type="text"
                 className="field h-8 w-36 mono"
                 value={endPeriod}
@@ -161,14 +188,14 @@ export function MonitoringReplayPage() {
             <button
               type="button"
               className="btn btn-sm btn-primary h-8"
-              disabled={running}
+              disabled={running || !watch || !startPeriod || !endPeriod}
               onClick={() => void runPrimary()}
             >
               <Play size={13} />
               {running ? '正在执行历史回放…' : '运行历史回放'}
             </button>
             {watch && <WatchStateBadge state={watch.state} />}
-          </div>
+          </fieldset>
 
           {/* Unverified fast-preview warning */}
           {replay?.unverified_warning && (
@@ -194,7 +221,7 @@ export function MonitoringReplayPage() {
         ) : running && !replay ? (
           <div className="flex h-60 items-center justify-center gap-2 text-sm text-dim">
             <Spinner />
-            正在逐日模拟历史数据并执行数据质量核验…
+            正在逐期模拟历史数据并执行数据质量核验…
           </div>
         ) : replay ? (
           <>
@@ -232,7 +259,7 @@ export function MonitoringReplayPage() {
                   发现 {replay.masked_by_overall_anomalies.length} 次被整体汇总值掩盖的单对象异常
                 </div>
                 <p className="mt-1 text-dim">
-                  以下日期整体汇总指标未超阈值，但逐对象独立监控精准捕获了局部恶化：
+                  以下周期整体指标未超阈值，部分对象已触发异常
                 </p>
                 <div className="mt-2 flex flex-wrap gap-2">
                   {replay.masked_by_overall_anomalies.slice(0, 8).map((m, i) => (
@@ -317,7 +344,7 @@ export function MonitoringReplayPage() {
                   expected: d.expected_value,
                   gate_status: d.gate_status,
                 }))}
-                unit={activeDaily[0]?.unit || '%'}
+                unit={activeDaily[0]?.unit || unit}
                 height={230}
               />
             </section>
@@ -325,15 +352,17 @@ export function MonitoringReplayPage() {
             })()}
 
             {/* Interactive What-If Rule Comparison */}
+            {comparison && (
             <section className="rounded-xl border bg-panel p-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-center gap-2">
                   <GitCompare size={15} className="text-accent" />
                   <h3 className="text-sm font-semibold text-fg">阈值调优与规则对比回放（What-If 模拟）</h3>
                 </div>
-                <div className="flex flex-wrap items-center gap-2 text-xs">
-                  <label className="text-2xs text-dim">对比方案阈值 (pp):</label>
+                <fieldset disabled={comparing} onChange={() => setCompareReplay(null)} className="flex flex-wrap items-center gap-2 text-xs">
+                  <label className="text-2xs text-dim">对比方案阈值（{comparison.label}）</label>
                   <input
+                    aria-label="对比方案阈值"
                     type="number"
                     step="0.5"
                     className="field h-7 w-20 tnum"
@@ -357,7 +386,7 @@ export function MonitoringReplayPage() {
                   >
                     {comparing ? '回放中…' : '对比回放'}
                   </button>
-                </div>
+                </fieldset>
               </div>
 
               {compareReplay && (
@@ -371,12 +400,12 @@ export function MonitoringReplayPage() {
                       <span>质量阻断 <b>{replay.data_quality_blocked_count}</b> 期</span>
                     </div>
                     <div className="mt-1 mono text-[11px] text-faint">
-                      触发日：{replay.triggered_dates.join(', ') || '无'}
+                      触发周期：{replay.triggered_dates.join(', ') || '无'}
                     </div>
                   </div>
                   <div className="rounded-lg border bg-elev/40 p-3" style={{ borderColor: 'color-mix(in srgb, var(--accent) 40%, var(--border))' }}>
                     <div className="font-semibold text-accent">
-                      方案 B（模拟阈值 {compareDrop} pp · 连续 {compareConsec} 期）
+                      方案 B（模拟阈值 {compareDrop} {comparison.label} · 连续 {compareConsec} 期）
                     </div>
                     <div className="mt-1.5 flex flex-wrap gap-3 text-2xs text-dim">
                       <span>触发 <b className="text-[var(--err)]">{compareReplay.breach_count}</b> 次</span>
@@ -385,12 +414,13 @@ export function MonitoringReplayPage() {
                       <span>质量阻断 <b>{compareReplay.data_quality_blocked_count}</b> 期</span>
                     </div>
                     <div className="mt-1 mono text-[11px] text-faint">
-                      触发日：{compareReplay.triggered_dates.join(', ') || '无'}
+                      触发周期：{compareReplay.triggered_dates.join(', ') || '无'}
                     </div>
                   </div>
                 </div>
               )}
             </section>
+            )}
 
             {/* Historical Events & Quality Block Details Table */}
             <section className="rounded-xl border bg-panel p-4">
@@ -399,7 +429,7 @@ export function MonitoringReplayPage() {
                 <table className="w-full border-collapse text-left text-xs tnum">
                   <thead className="sticky top-0 bg-panel">
                     <tr className="border-b text-2xs text-faint">
-                      <th className="py-2 pr-3 font-medium">日期</th>
+                      <th className="py-2 pr-3 font-medium">周期</th>
                       <th className="py-2 pr-3 font-medium">实际值</th>
                       <th className="py-2 pr-3 font-medium">基准值（对比期）</th>
                       <th className="py-2 pr-3 font-medium">偏离</th>

@@ -116,8 +116,7 @@ export function MonitoringBriefingPage() {
           </div>
           <h2 className="text-base font-semibold text-fg">尚未配置指标持续追踪任务</h2>
           <p className="mt-2 text-xs leading-relaxed text-dim">
-            您可以用自然语言描述监控需求（例如「每天早上八点检查所有发泡线的 TEEP，连续两天低于上周同日 3 个百分点自动分析原因」），
-            或一键加载隔离的双行业合成演示环境（制造业 TEEP 60 天 + 物流订单履约率 70 天），完整体验回放、异常检测、自主归因与周报闭环。
+            选择已发布的指标，设置跟踪范围、对比基准和异常条件。也可以在隔离的合成演示环境中体验历史回放、异常核查与分析周报。
           </p>
           <div className="mt-5 flex flex-wrap justify-center gap-2.5">
             <button
