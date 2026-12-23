@@ -139,3 +139,14 @@ REGULAR_CALENDAR_TAGS = frozenset({
     "", "normal", "regular", "workday", "production", "工作日", "正常", "正常工作日",
     "正常生产", "正常营业", "正常发货", "正常运营", "正常开馆", "正常交易",
 })
+
+# Recognize previously supported qualifiers even without a selected pack.
+# These phrases may prompt a clarification. They never bind an object or a formula.
+SCOPE_NOUNS = frozenset({
+    "产线", "生产线", "线", "仓库", "仓", "门店", "店铺", "车间", "工厂", "厂区", "区域", "大区", "部门",
+    "渠道", "承运商", "设备", "机台", "对象", "业务对象", "团队", "网点", "服务台", "分部", "院区",
+})
+SCOPE_ALL = ("全厂", "全仓", "全区")
+SCOPE_EACH = ("逐线", "逐仓", "逐店")
+SCOPE_TOTAL = ("工厂汇总", "区域汇总")
+EVENT_ALIASES = ("停机", "延迟", "工单")

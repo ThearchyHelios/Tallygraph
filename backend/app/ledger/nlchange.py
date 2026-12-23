@@ -1049,12 +1049,17 @@ def _legacy_clarification(cards: Sequence[Mapping[str, Any]], text: str, permitt
 
     if any(word in text for word in _AUTO_ANALYSIS_WORDS):
         return None
-    if not re.search(r"昨天|昨日|今天|前天|上个月|本月|工厂|产线|(?<!\d)\d{3,}(?!\d)", text):
-        return None
     hits = [(card, metric, score(text, str(metric.get("name") or ""), metric.get("synonyms") or []))
             for card in cards for metric in card["metrics"] if not metric.get("semantic")]
     hits = [(card, metric, weight) for card, metric, weight in hits if weight]
     if not hits:
+        return None
+    # Recognize a qualified metric request without a hard-coded industry noun.
+    dated_or_numbered = re.search(r"昨天|昨日|今天|前天|上个月|本月|上周|本周|(?<!\d)\d{3,}(?!\d)", text)
+    if not dated_or_numbered and not any(
+        re.search(r"[\w-]{2,}的\s*" + re.escape(term), text, re.IGNORECASE)
+        for _, metric, _ in hits for term in _auto_metric_terms(metric)
+    ):
         return None
     # A request to change the business definition is not a fixed-metric lookup.
     conditions, unclear = match_conditions(text, ignore=_metric_mentions([m for _, m, _ in hits]))

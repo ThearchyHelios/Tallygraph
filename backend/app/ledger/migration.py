@@ -58,7 +58,7 @@ def audit(graph: dict, *, workflow_id: str, version: int, sources: set[str]) -> 
                 if (metric.get("contract") or {}).get("shape", "scalar") == "scalar":
                     if problem := scalar_problem(sql):
                         add("scalar_unproven", f"取数 {query.node_id}：{problem}")
-            if "%" in str(metric.get("unit", "")) or "OEE" in str(metric.get("name", "")).upper():
+            if "%" in str(metric.get("unit", "")):
                 note = "比率需核对分子、分母与权重，不能通过 SUM、平均值或截取首行机械修复"
             else:
                 note = "先确认业务粒度，再选择求和、去重计数或常量取数；缺数据与真实零值分开处理"

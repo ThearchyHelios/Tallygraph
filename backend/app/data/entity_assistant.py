@@ -126,7 +126,7 @@ INSPECT_TOOL_PROMPT: dict[str, Any] = {
             "properties": {
                 "keyword": {
                     "type": "string",
-                    "description": "检索关键词（如「产线」「line」「仓库」「region」）；留空则返回各数据源表概览与口径入参清单。",
+                    "description": "检索关键词（如「团队」「team」「区域」「region」）；留空则返回各数据源表概览与口径入参清单。",
                 },
                 "source_name": {
                     "type": "string",

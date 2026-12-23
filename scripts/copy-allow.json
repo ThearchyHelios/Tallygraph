@@ -38,12 +38,6 @@
       "reason": "注入的 CSS 规则，::after 的 content 必须用 CSS 引号；界面上显示的只是「引用」两个字"
     },
     {
-      "file": "frontend/src/pages/ChatPage.tsx",
-      "text": "5 家供应商",
-      "rule": "供应商",
-      "reason": "按用户数据源描述里的业务词（采购、供应商）造的示例问法，这里的「供应商」是采购供应商，不是模型接入"
-    },
-    {
       "file": "backend/app/notify/core.py",
       "text": "钉钉",
       "rule": "钉",

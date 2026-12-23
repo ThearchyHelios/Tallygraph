@@ -1753,32 +1753,15 @@ function isSystemTable(full: string): boolean {
     || /(^|_)(log|logs|history|tmp|temp|test|bak|job|jobs|queue|seq|lock)(_|\d|$)/.test(low)
 }
 
-/** 数据源描述里的业务词 → 一句像样的问题。只认得出的才造，认不出就退回表名 */
-const DOMAIN_QUESTIONS: [RegExp, string][] = [
-  [/生产|产线|MES|产量/i, '上周各产线的产量是多少'],
-  [/采购|供应商/, '本月采购金额最高的 5 家供应商'],
-  [/物料|库存|BOM/i, '库存最多的 10 种物料'],
-  [/设备|IOT|停机/i, '最近 7 天停机次数最多的设备'],
-  [/财务|凭证|科目/, '本月凭证金额按科目汇总'],
-  [/订单|销售/, '各地区的订单金额排名'],
-  [/商品|产品/, '销量最高的 5 个商品'],
-  [/用户|会员|客户/, '最近 7 天新增了多少用户'],
-  [/出勤|考勤|人员/, '本周各部门的出勤率'],
-]
-
-/** 没写描述的库：挑一张像业务实体的表，而不是字母序第一张 */
-const ENTITY = /^(users?|members?|customers?|orders?|products?|merchants?|shops?|stores?|accounts?|messages?|vouchers?|regions?|employees?)$/i
-
+/** 只使用可见的来源和表名，避免推断指标、日期或业务维度。 */
 function suggestFrom(sources: Source[]): string[] {
   const perSource = sources.map((s) => {
-    const desc = String(s.description ?? '')
-    const byDomain = DOMAIN_QUESTIONS.filter(([re]) => re.test(desc)).map(([, q]) => `${s.name}：${q}`)
-    if (byDomain.length) return byDomain.slice(0, 2)
-    const tables = (s.tables ?? []).filter((t) => !isSystemTable(t))
-    const table = tables.find((t) => ENTITY.test(t.split('.').pop() ?? t)) ?? tables[0]
-    return table
-      ? [`${s.name} 的 ${table.split('.').pop()} 表一共多少条？最近一条是什么时候`]
-      : [`${s.name} 里有哪些业务数据？数据量最大的是哪张表`]
+    const table = s.tables?.find((t) => !isSystemTable(t))
+    if (!table) return [`${s.name}：有哪些可用的业务数据？`]
+    return [
+      `${s.name}：${table} 表一共有多少条记录？`,
+      `${s.name}：${table} 表有哪些适合分组统计的字段？`,
+    ]
   })
   // 各个库轮流取，别让第一个库把四个位置占满
   const out: string[] = []
@@ -1801,7 +1784,7 @@ interface SourcesState { state: 'loading' | 'ready' | 'error'; list: Source[] }
 
 /**
  * 数据源列表读 catalog 里那一份：编排页挑工具、助手栏读的也是它，数据页增删改了会 reload，
- * 这里的范围选择跟着变。表名只用来给没写描述的库造例句，按列表里的库各取一次，取不到也无所谓
+ * 这里的范围选择跟着变。表名只用来为有权限的用户生成例句，按列表里的库各取一次，取不到也无所谓
  */
 function useDataSources(): SourcesState {
   // 列表是全站共用的那份；旧了（半分钟以上）进页面时后台重取，别的标签页、别人刚加的库
@@ -1809,7 +1792,7 @@ function useDataSources(): SourcesState {
   const { key: routeKey } = useLocation()
   const { list, state: listState } = useDatasources({ refreshKey: routeKey })
   const [tables, setTables] = useState<Record<string, string[]>>({})
-  // 开了登录的使用者（D-c）只拿得到数据源的名字和说明，表结构接口只给搭建者：例句按名字和说明造，不去取表名
+  // 开了登录的使用者（D-c）只拿得到数据源的名字和说明，表结构接口只给搭建者：例句只使用数据源名称，不去取表名
   const builder = useAtLeast('builder')
   useEffect(() => {
     if (!builder) return

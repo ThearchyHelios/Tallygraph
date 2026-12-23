@@ -45,6 +45,7 @@ from app.monitoring.claims import (
 )
 from app.providers.factory import ModelSpec, ProviderNotConfigured, build_chat_model, resolve_provider
 from app.providers.usage import Meter, metering
+from app.domain_packs.manifests import EVENT_ALIASES, SCOPE_ALL, SCOPE_EACH, SCOPE_NOUNS, SCOPE_TOTAL
 from app.semantics.windows import history_start, period_days, settled_cron
 
 INVESTIGATION_MODES = frozenset({"deterministic", "ai_assisted", "autonomous"})
@@ -746,10 +747,7 @@ async def parse_nl_watch_draft(
 
         # Reject unrecognized qualifiers rather than silently expanding the scope.
         # Legacy nouns here are parser compatibility only, never inferred bindings.
-        generic_nouns = {
-            "产线", "生产线", "线", "仓库", "仓", "门店", "店铺", "车间",
-            "工厂", "厂区", "区域", "大区", "部门", "渠道", "承运商", "设备", "机台", "对象", "业务对象",
-        }
+        generic_nouns = set(SCOPE_NOUNS)
         generic_nouns.update(
             name for d in dims_catalog
             for name in (d.get("label"), d.get("entity_label"), *(d.get("entity_aliases") or []))
@@ -759,10 +757,11 @@ async def parse_nl_watch_draft(
         generic_stem_stop = {
             "已授权", "授权", "可用", "有效", "活跃", "在产", "全部", "所有", "各个", "各条", "每个", "每条",
             "逐个", "逐条", "检查", "监控", "追踪", "跟踪", "查看", "分析", "每天", "每日", "每周", "每月",
-            "定期", "自动", "全厂", "全仓", "全区",
+            "定期", "自动", *SCOPE_ALL,
         }
+        all_prefixes = "|".join(map(re.escape, SCOPE_ALL))
         group_pat = re.compile(
-            r"(?:(?:逐条|逐个|分别|独立|每天|每日|每周|每月|定期|自动|检查|监控|追踪|跟踪|查看|分析|所有|全部|各条|每条|各个|每个|全厂|全仓|全区)\s*)+"
+            rf"(?:(?:逐条|逐个|分别|独立|每天|每日|每周|每月|定期|自动|检查|监控|追踪|跟踪|查看|分析|所有|全部|各条|每条|各个|每个|{all_prefixes})\s*)+"
             r"([\u4e00-\u9fff]{1,8}?)"
             rf"({group_nouns})"
             r"(?=[\s的，,。；;、]|$|[A-Za-z0-9])"
@@ -848,9 +847,9 @@ async def parse_nl_watch_draft(
                 })
 
         # Detect "all objects" / per-object phrasing generically via dimension labels & CanonicalEntity aliases!
-        all_phrase = any(k in text for k in ("所有", "全部", "各条", "各个", "每条", "每个", "全厂", "全仓"))
-        explicit_per_obj = any(k in text for k in ("逐条", "逐个", "逐线", "逐仓", "分别", "独立跟踪", "每条", "每个", "各条", "各个"))
-        explicit_overall = any(k in text for k in ("整体汇总", "仅看汇总", "只看整体", "工厂汇总", "总计口径"))
+        all_phrase = any(k in text for k in ("所有", "全部", "各条", "各个", "每条", "每个", *SCOPE_ALL))
+        explicit_per_obj = any(k in text for k in ("逐条", "逐个", *SCOPE_EACH, "分别", "独立跟踪", "每条", "每个", "各条", "各个"))
+        explicit_overall = any(k in text for k in ("整体汇总", "仅看汇总", "只看整体", *SCOPE_TOTAL, "总计口径"))
         mentioned_split_dim: str | None = None
         for dinfo in reversed(dims_catalog):
             dk = str(dinfo["key"])
@@ -1157,10 +1156,12 @@ async def answer_diagnosis_followup(
         if not exclusion or not label:
             return False
         token = r"(?<![A-Za-z0-9_-])" + re.escape(label) + r"(?![A-Za-z0-9_-])"
-        end = r"(?=$|[」”，。！？、,?!\s]|之后|之外|还有|事件|后)"
-        return bool(re.search(r"(?:排除|除了)\s*[「“]?" + token + end + "|" + token + r"[」”]?之外", q, re.I))
+        return bool(re.search(
+            rf"(?:排除|除了)\s*[「“]?{token}(?=$|[」”，。！？、,?!\s]|之后|之外|还有|事件|后)"
+            rf"|{token}[」”]?之外", q, re.I,
+        ))
 
-    wants_events = any(k in q for k in ("事件", "停机", "延迟", "异常记录", "工单", "线索", "证据", "来源", "追溯", "窗口"))
+    wants_events = any(k in q for k in ("事件", *EVENT_ALIASES, "异常记录", "线索", "证据", "来源", "追溯", "窗口"))
     wants_check_sheet = any(k in q for k in ("核对", "参考", "复算", "容差", "可信", "观测级", "阻断", "失败", "舍入", "检查单"))
 
     if check_sheet and (wants_check_sheet or check_sheet.get("observation_only") or not check_sheet.get("attribution_allowed", True)):

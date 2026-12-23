@@ -2353,13 +2353,13 @@ SUGGEST_SYSTEM_PROMPT = """你是 AgentLab 的「语义指标建模专家」。�
 3. 标有「[遮罩列]」的敏感列严禁出现在 sql_expression、sql_template、filter_sql 或 dimensions 中。
 4. 支持两种计算模式（calc_mode）：
    - 单表模式（"calc_mode": "expression"，默认优先使用）：指标可由单张物理表聚合得到时使用。sql_expression 写单表聚合表达式（如 SUM(net_visitors)、ROUND(SUM(qualified_qty) * 100.0 / NULLIF(SUM(total_qty), 0), 2)），严禁写完整 SELECT 或子查询；sql_template 置空串 ""。注意文档提示的存储陷阱（如某比率列已存为百分数 99.65 时，切勿再乘 100 或重复除 100）。
-   - 多表 / 参数化模板模式（"calc_mode": "sql_template"）：当口径依赖跨表 JOIN、WITH CTE 预聚合、兜底系数（如 COALESCE(cf.conv_factor, 0.5)）或动态统计周期天数（如 TEEP 自然日历秒数 = {{period_days}} * 86400 * COUNT(DISTINCT s.line_code)）时使用！
+   - 多表 / 参数化模板模式（"calc_mode": "sql_template"）：仅在口径需要跨表关联、预聚合或动态统计周期天数 {{period_days}} 时使用。先按业务键分别汇总各表，验证关联基数，避免多行重复累计。缺失值、换算系数和上下限须有文档依据。
      · sql_template 写单条只读 SELECT 或 WITH ... SELECT 语句，不含分号与 SQL 注释；
      · 仅允许使用以下安全槽位：{{select_dims}}（放在 SELECT 开头用于动态展开分组列）、{{and_where}}（放在 WHERE 1=1 之后承接日期与维度筛选）、{{where}}、{{group_by}}、{{order_by}}、{{period_days}}、{{date_from}}、{{date_to}}、{{limit}}；
-     · 多表模板下，date_column 与 dimensions[].column 必须带主表别名前缀（如 "s.stat_date"、"s.line_code"），table_name 填主事实表名；若表旁标注了「SQL 全名：<schema.table>」，在 sql_template 的 FROM / JOIN 中务必使用该带 schema 前缀的全名；
+     · 多表模板下，date_column 与 dimensions[].column 必须带主表别名前缀（如 "s.stat_date"、"s.group_id"），table_name 填主事实表名；若表旁标注了「SQL 全名：<schema.table>」，在 sql_template 的 FROM / JOIN 中务必使用该带 schema 前缀的全名；
      · 严格遵循目标数据源方言语法：例如当方言为 oracle 时，严禁写 LIMIT（行数限制由系统自动套外层 ROWNUM）、严禁写 CAST(... AS TEXT)（转字符用 TO_CHAR、转数值用 TO_NUMBER）、表或子查询别名不要写 AS（写 FROM tbl t），排序统一交由 {{order_by}} 槽位展开（自动带 DESC NULLS LAST）。
 5. 同表异构记录、多粒度与字典驱动表隔离准则：若主事实表混存多种业务类型、汇总层级、科目/指标代码或由关联配置字典表区分字段含义的分组记录，严禁不加过滤直接跨类混算！必须在 filter_sql（单表模式）或模板 WHERE 中使用主表真实存储的精确码值限定目标分类或层级，并将核心下钻维度列完整放入 dimensions。
-6. 若数据目录注明某度量列为「存量（stock，不可跨期直接求和）」，优先使用 AVG(...) 或在 description 中明确标注「存量指标，多日查询请开启按日分组查看趋势」。
+6. 若数据目录注明某度量列为「存量（stock，不可跨期直接求和）」，仅在文档明确指定时计算平均值。需要期末数时按对象取期内最后一条有效快照，无法确定唯一值或缺少汇总规则时不生成该指标。
 7. 若物理列旁标注了「已绑定标准实体：<entity_key>」，在对应 dimension 的 entity_key 字段填入该实体键。
 8. 避免与「已存在的指标标识」重复；提取文档或目录中最核心的 4～16 个业务指标（单表与多表复杂指标均可覆盖）。
 
@@ -2381,18 +2381,18 @@ SUGGEST_SYSTEM_PROMPT = """你是 AgentLab 的「语义指标建模专家」。�
 
 多表 / 参数化 SQL 模板指标示例：
 {
-  "key": "oee_multi_table",
-  "name": "设备综合效率 OEE（跨表精算）",
-  "aliases": ["OEE", "综合效率"],
-  "description": "联合班次日报、不合格品记录与折算系数表精算 OEE；含判异红线说明",
+  "key": "goal_attainment",
+  "name": "目标达成率",
+  "aliases": ["达成率"],
+  "description": "按组和统计日对齐实际量与目标量，汇总后相除。示例假定两表键完整匹配，允许超额完成。",
   "unit": "%",
   "calc_mode": "sql_template",
-  "table_name": "mes_shift_daily",
+  "table_name": "activity",
   "sql_expression": "",
-  "sql_template": "WITH cf AS (SELECT prod_code, AVG(conv_factor) AS conv_factor FROM dim_carrier_factor GROUP BY prod_code), sc AS (SELECT line_code, stat_date, SUM(scrap_qty) AS bad_qty FROM fact_scrap_record GROUP BY line_code, stat_date) SELECT {{select_dims}} ROUND(SUM(s.good_qty * COALESCE(cf.conv_factor, 0.5)) * 100.0 / NULLIF(SUM(s.good_qty + COALESCE(sc.bad_qty, 0)), 0), 2) AS oee_multi_table FROM mes_shift_daily s LEFT JOIN cf ON cf.prod_code = s.prod_code LEFT JOIN sc ON sc.line_code = s.line_code AND sc.stat_date = s.stat_date WHERE 1=1 {{and_where}} {{group_by}} {{order_by}}",
+  "sql_template": "WITH actual AS (SELECT group_id, stat_date, SUM(amount) AS done FROM activity GROUP BY group_id, stat_date), plan_totals AS (SELECT group_id, stat_date, SUM(goal) AS planned FROM goals GROUP BY group_id, stat_date) SELECT {{select_dims}} ROUND(SUM(s.done) * 100.0 / NULLIF(SUM(p.planned), 0), 2) AS goal_attainment FROM actual s JOIN plan_totals p ON p.group_id = s.group_id AND p.stat_date = s.stat_date WHERE 1=1 {{and_where}} {{group_by}} {{order_by}}",
   "date_column": "s.stat_date",
   "filter_sql": "",
-  "dimensions": [{"key": "line_code", "label": "产线", "column": "s.line_code", "entity_key": ""}]
+  "dimensions": [{"key": "group_id", "label": "业务组", "column": "s.group_id", "entity_key": ""}]
 }
 """
 

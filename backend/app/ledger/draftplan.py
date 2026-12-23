@@ -44,7 +44,7 @@ MIN_TABLES_CHARS = 8000
 #: 取数 SQL 的长度上限（字符）。再长的查询不是草稿该承载的
 MAX_SQL_CHARS = 20000
 #: 这一版提示词的版本（改了 _SYSTEM 就 +1）。写进草稿的提示记录，历史结果才知道是按哪一版起草的。
-PROMPT_VERSION = 2
+PROMPT_VERSION = 3
 
 #: 入口字段能写的类型（apps/spec.FORM_TYPES 的子集；日期用 string + description 说清）
 ENTRY_TYPES = ("string", "number", "integer", "boolean")
@@ -81,22 +81,22 @@ _SYSTEM = """你是业务口径与取数模板的起草助手。读给定的业�
 7. **一次尽量多交几组。** 每组是能共用同一条 SQL 的指标，最多 6 条；不同粒度、不同表、不同时间字段的指标不要硬凑
    进同一组。文档里其余的指标不要硬凑，把名称写进 uncovered（字符串数组），下一轮再起草。human 里会列出「已经起草
    过的指标」：这些不要重复起草，剩下的未起草指标都写进 uncovered。
-8. **单值的粒度必须对齐。** 每组最终查询必须恰好返回一行。可在子查询按班次聚合，但最外层按文档定义汇总；
+8. **单值的粒度必须对齐。** 每组最终查询必须恰好返回一行。可在子查询按明细层级聚合，但最外层按文档定义汇总；
    不得直接返回明细或分组行后取第 0 行，也不得用 LIMIT/ROWNUM 隐藏多行。比率不能直接相加，加权规则不得自行更换。
 9. 写不下时宁可少写几组、把剩下的写进 uncovered，**也不要让 JSON 半截断掉**。
-10. **同一实体只做一个入口。** 例如 factory_code / plant_code 都指工厂时共用参数；车间 workshop_code 是另一实体，不能混同。
+10. **同一实体只做一个入口。** 同一对象在不同表有不同编码时共用一个参数。不同层级的对象分开绑定。
     同一实体跨表的编码差异在 sql 里用 JOIN 或子查询映射，
     不要让填参数的人重复填等价编码。
-11. **按对象定义的指标必须提供对象参数。** 产线/工厂不是同一实体，不得把工厂编号直接当产线主键。
+11. **按对象定义的指标必须提供对象参数。** 不得将上级编号直接用作下级对象主键。
     不可跨对象汇总的指标，其对象参数必须必填，不能用空值扩大到全库。
 12. 只有文档明确允许跨对象汇总的维度才可选；缺少规则时列入未决问题，不自动取消过滤。
 13. **入口最多 4 个**，时间范围占两个。再多就把不常变的条件写死在 sql 里（见第 14 条）。
-14. **不常变的条件写进 sql，不做入口**：固定筛选段里给出的取值（工厂、产线、属性组、状态）直接写成常量。
+14. **不常变的条件写进 sql，不做入口**：固定筛选段里给出的取值（组织、对象、属性组、状态）直接写成常量。
 15. 每条指标补 semantic 草稿：{version:1, enabled:false, aliases:[], grain:"输出粒度",
     aggregation:"原文的汇总与缺失规则", time:null, entities:[]}。只有材料给全时才补 time
     {start:"入口开始字段",end:"入口结束字段",timezone:"业务时区",basis:"calendar_day 或 production_day",
      periods:["day"],description:"归属规则"}；日指标 periods=["day"]，月指标=["month"]，两者算法一致且文档允许才同时填。
-    和 entities:[{field:"入口字段",label:"工厂或产线",members:[{value:"已验证编号",label:"名称",aliases:[]}]}]。
+    和 entities:[{field:"入口字段",label:"业务对象名称",members:[{value:"已验证编号",label:"名称",aliases:[]}]}]。
     没有实体字典就 members 不填、entities 留空，列出待补项；不能编造编号，不得把 enabled 写为 true。
 
 输出格式：
@@ -307,7 +307,7 @@ async def plan(session: Any, *, docs: list[dict], chunks: dict[str, dict], guida
     """一次模型调用，返回 {entry_fields, sql, metrics, open_questions, model_id, doc_truncated,
     catalog_truncated, truncated, visible_chunk_ids, prompt_version, parse_version}（未校验）。
 
-    covered 是前几轮已经起草过的指标名，写进提示词让模型不要重复；fixed 是「每次都不变的条件」（工厂、产线、
+    covered 是前几轮已经起草过的指标名，写进提示词让模型不要重复；fixed 是「每次都不变的条件」（组织、对象、
     属性组），提示词要求它写死在 sql 里、不做成入口字段。调用方按 uncovered 续跑，直到 covered 不再增长。
     截断情况与 visible_chunk_ids 说的是同一份材料：**实际进了这次提示的**那几段，被 fit_material 丢掉的段落不在里面，
     引用它也核不上。fitted 是调用方先算好的材料（fit_material 的返回值），给了就用它，不给这里自己算。

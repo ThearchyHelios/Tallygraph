@@ -34,7 +34,7 @@ const TEMPLATE_SLOT_CHIPS: { token: string; tip: string }[] = [
   { token: '{{where}}', tip: '完整 WHERE 子句占位符（无过滤条件时自动省去 WHERE）' },
   { token: '{{group_by}}', tip: '按所选时间粒度与维度动态生成 GROUP BY 子句' },
   { token: '{{order_by}}', tip: '动态生成趋势升序或指标降序 ORDER BY 子句' },
-  { token: '{{period_days}}', tip: '动态统计周期自然天数（如 TEEP 日历秒数 = {{period_days}} * 86400）' },
+  { token: '{{period_days}}', tip: '统计周期内的自然日天数，可用于计算日均值' },
   { token: '{{date_from}}', tip: '查询起始日期字面量（未传时为 NULL）' },
   { token: '{{date_to}}', tip: '查询结束日期字面量（未传时为 NULL）' },
 ]
@@ -287,13 +287,14 @@ export function MetricEditorModal({
   }
 
   const fillTemplateSkeleton = () => {
-    const anchor = tableName || tables[0] || 'fact_table'
-    const metricAlias = key.trim() || 'metric_value'
-    const sampleDate = columns[0]?.name || 'stat_date'
+    const anchor = tableName.trim()
+    if (!anchor) {
+      toast.warn('请先选择要统计的主事实表')
+      return
+    }
     setSqlTemplate(
-      `WITH aux AS (\n  SELECT id, AVG(coeff) AS coeff\n  FROM ${tables[1] || anchor}\n  GROUP BY id\n)\nSELECT\n  {{select_dims}}\n  ROUND(SUM(s.${columns[1]?.name || 'amount'}) * 1.0, 2) AS ${metricAlias}\nFROM ${anchor} s\nWHERE 1=1 {{and_where}}\n{{group_by}}\n{{order_by}}`,
+      `SELECT\n  {{select_dims}}\n  COUNT(*) AS ${key.trim() || 'draft_metric'}\nFROM ${anchor} s\n{{where}}\n{{group_by}}\n{{order_by}}`,
     )
-    if (!dateColumn) setDateColumn(`s.${sampleDate}`)
   }
 
   const buildPayload = (): SemanticMetricInput => ({
@@ -421,11 +422,11 @@ export function MetricEditorModal({
         <div className="grid gap-3 sm:grid-cols-2">
           <Field label="指标中文名称" required>
             <input className="field w-full" value={name} onChange={(e) => setName(e.target.value)}
-                   placeholder="例如：设备综合效率 OEE（跨表精算）" />
+                   placeholder="如 有效记录数" />
           </Field>
           <Field label="唯一英文标识" required hint="小写字母、数字与下划线，供问数工具调用">
             <input className="field mono w-full" value={key} onChange={(e) => setKey(e.target.value)}
-                   placeholder="例如：oee_multi_table" />
+                   placeholder="如 valid_record_count" />
           </Field>
         </div>
 
@@ -467,7 +468,7 @@ export function MetricEditorModal({
         {!isTemplate ? (
           <Field label="聚合 SQL 表达式" required hint="单表聚合表达式（禁止嵌套查询），点击下方列名可快速填入 SUM(列名)">
             <input className="field mono w-full" value={sqlExpression} onChange={(e) => setSqlExpression(e.target.value)}
-                   placeholder="例如：SUM(paid_amount) 或 ROUND(SUM(good_qty) * 100.0 / NULLIF(SUM(total_qty), 0), 2)" />
+                   placeholder="如 COUNT(*) 或 COUNT(DISTINCT record_id)" />
             {columns.length > 0 && (
               <div className="mt-1.5 flex max-h-20 flex-wrap gap-1 overflow-y-auto">
                 {columns.map((c) => (
@@ -486,7 +487,7 @@ export function MetricEditorModal({
           <Field
             label="多表 / 参数化只读 SQL 模板"
             required
-            hint="支持跨表 JOIN、WITH CTE 预聚合、COALESCE 兜底系数与动态周期天数槽位；保存时自动执行双形态语法与表列安全校验"
+            hint="下方示例先对关联表的记录编号去重，再统计匹配的主表记录数。请按实际表结构替换表名、列名和指标标识。"
           >
             <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1.5">
               <div className="flex flex-wrap gap-1">
@@ -503,7 +504,7 @@ export function MetricEditorModal({
                 ))}
               </div>
               <button type="button" className="btn btn-xs btn-ghost" onClick={fillTemplateSkeleton}>
-                填入跨表模板骨架
+                填入主表计数模板
               </button>
             </div>
             <textarea
@@ -513,7 +514,7 @@ export function MetricEditorModal({
               className="field mono w-full resize-y py-2 text-xs leading-relaxed"
               value={sqlTemplate}
               onChange={(e) => setSqlTemplate(e.target.value)}
-              placeholder={'WITH cf AS (\n  SELECT prod_code, AVG(conv_factor) AS conv_factor FROM dim_carrier_factor GROUP BY prod_code\n)\nSELECT\n  {{select_dims}}\n  ROUND(SUM(s.good_qty * COALESCE(cf.conv_factor, 0.5)) * 100.0 / NULLIF(SUM(s.total_qty), 0), 2) AS oee_val\nFROM mes_shift_daily s\nLEFT JOIN cf ON cf.prod_code = s.prod_code\nWHERE 1=1 {{and_where}}\n{{group_by}}\n{{order_by}}'}
+              placeholder={'SELECT\n  {{select_dims}}\n  COUNT(*) AS valid_record_count\nFROM fact_records s\nJOIN (SELECT DISTINCT record_id FROM related_records) r ON r.record_id = s.record_id\n{{where}}\n{{group_by}}\n{{order_by}}'}
             />
           </Field>
         )}
@@ -546,20 +547,20 @@ export function MetricEditorModal({
         </div>
 
         <div className="grid gap-3 sm:grid-cols-2">
-          <Field label="口语别名（顿号或逗号分隔）" hint="帮助问数快速直查毫秒级命中，如：OEE、综合效率">
+          <Field label="口语别名（顿号或逗号分隔）" hint="填写业务人员提问时常用的指标名称">
             <input className="field w-full" value={aliasesText} onChange={(e) => setAliasesText(e.target.value)}
-                   placeholder="例如：OEE、设备综合效率、跨表OEE" />
+                   placeholder="如 有效条数、有效记录总数" />
           </Field>
-          <Field label="业务口径说明与判异提示" hint="统计范围、兜底系数、物理红线等说明">
+          <Field label="业务口径说明与判异提示" hint="说明统计范围、缺失值处理和异常条件">
             <input className="field w-full" value={description} onChange={(e) => setDescription(e.target.value)}
-                   placeholder="例如：无模具系数时按 0.5 兜底；超过 200% 视为异常数据" />
+                   placeholder="如 排除已删除记录，同一编号只计一次" />
           </Field>
         </div>
 
         <div className="space-y-1.5 rounded-md border bg-elev p-2.5">
           <div className="flex items-center justify-between">
             <span className="text-xs font-medium text-dim">
-              可下钻与筛选维度（{isTemplate ? '多表模式请带主表别名前缀，如 s.line_code' : '可选绑定标准业务实体自动转码'}）
+              可下钻与筛选维度（{isTemplate ? '多表模式请带主表别名前缀，如 s.region_code' : '可选绑定标准业务实体自动转码'}）
             </span>
             <button type="button" className="btn btn-xs"
                     onClick={() => setDimensions((d) => [
@@ -575,9 +576,9 @@ export function MetricEditorModal({
             <div className="space-y-1.5">
               {dimensions.map((dim, idx) => (
                 <div key={idx} className="grid grid-cols-12 items-center gap-1.5">
-                  <input className="field mono col-span-3 text-xs" placeholder="维度键（如 line_code）" value={dim.key}
+                  <input className="field mono col-span-3 text-xs" placeholder="维度键（如 region_code）" value={dim.key}
                          onChange={(e) => setDimensions((ds) => ds.map((x, i) => (i === idx ? { ...x, key: e.target.value } : x)))} />
-                  <input className="field col-span-3 text-xs" placeholder="中文名（如 产线）" value={dim.label}
+                  <input className="field col-span-3 text-xs" placeholder="中文名（如 区域）" value={dim.label}
                          onChange={(e) => setDimensions((ds) => ds.map((x, i) => (i === idx ? { ...x, label: e.target.value } : x)))} />
                   {!isTemplate && columns.length > 0 ? (
                     <select className="field mono col-span-3 text-xs" value={dim.column}
@@ -588,7 +589,7 @@ export function MetricEditorModal({
                       ))}
                     </select>
                   ) : (
-                    <input className="field mono col-span-3 text-xs" placeholder={isTemplate ? 's.line_code' : '物理列名'} value={dim.column}
+                    <input className="field mono col-span-3 text-xs" placeholder={isTemplate ? 's.region_code' : '物理列名'} value={dim.column}
                            onChange={(e) => setDimensions((ds) => ds.map((x, i) => (i === idx ? { ...x, column: e.target.value } : x)))} />
                   )}
                   <select className="field col-span-2 text-xs" value={dim.entity_key ?? ''}
@@ -1259,7 +1260,7 @@ export function MetricSuggestModal({
               </Field>
               <Field label="补充拆解要求（可选）">
                 <input className="field w-full" value={note} onChange={(e) => setNote(e.target.value)}
-                       placeholder="例如：重点拆解 OEE 与 TEEP 跨表精算公式及产线维度" />
+                       placeholder="如 核对有效记录数的去重规则和区域分组" />
               </Field>
             </div>
 
@@ -1295,7 +1296,7 @@ export function MetricSuggestModal({
                     className="field w-full text-xs"
                     value={docTitle}
                     onChange={(e) => setDocTitle(e.target.value)}
-                    placeholder="文档标题（可选，留空时自动取首行标题，如：TEEP / OEE 及相关指标公式总表）"
+                    placeholder="文档标题（如 统计范围与指标定义，留空时使用正文首行标题）"
                   />
                   <textarea
                     rows={7}
@@ -1392,7 +1393,7 @@ export function MetricSuggestModal({
                     <input type="checkbox" className="mt-0.5" checked={scopes.includes('entities')} onChange={() => toggleScope('entities')} />
                     <div>
                       <div className="font-medium text-fg">3. 标准业务实体与编码映射</div>
-                      <div className="text-2xs text-faint">识别产线、车间、区域等共用维度实体及物理列绑定</div>
+                      <div className="text-2xs text-faint">识别区域、部门等共用维度及其对应的数据列</div>
                     </div>
                   </label>
                   {(docMode === 'paste' || docMode === 'upload') && (
@@ -1400,7 +1401,7 @@ export function MetricSuggestModal({
                       <input type="checkbox" className="mt-0.5" checked={saveToKb} onChange={(e) => setSaveToKb(e.target.checked)} />
                       <div>
                         <div className="font-medium text-fg">4. 同步归档至知识库</div>
-                        <div className="text-2xs text-faint">保留文档中的判异阈值、物理红线与缺源说明，供问数分析时检索引用</div>
+                        <div className="text-2xs text-faint">保留文档中的异常阈值、业务限制与缺失数据说明，供问数分析时检索引用</div>
                       </div>
                     </label>
                   )}

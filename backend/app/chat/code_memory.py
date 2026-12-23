@@ -1,8 +1,6 @@
 """问数已验证编码映射与编码规律复用引擎（0 次模型调用，跨轮次与跨会话防重复排查）。
 
-解决典型痛点：用户第一次问「10500002 的 TEEP」时模型已查明 `10500002` 是产线代码 `LN10500002`
-（位于 `vi_ike_iot_kpi_info.object_id` / `vi_ike_iot_dn_productionline.line_code`），
-但下次再问 `10500002` 或同类新编号 `10500009` 时又从零开始 `db_schema` + `LIKE` 摸排。
+已证实的编号映射可以帮助用户后续查询同类业务对象，不将历史命中视为当前事实。
 
 三层确定性能力：
 1. **代码型编号识别与去前缀匹配**：自动识别问题中的业务编码 Token（排除日期与小整数），支持 `10500002` ↔ `LN10500002` 双向去前缀匹配；
@@ -30,7 +28,7 @@ _COMPACT_DATE_RE = re.compile(r"^(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d
 _PREFIX_STRIP_RE = re.compile(r"^([A-Za-z]{1,4}[-_]?)([A-Za-z0-9]{4,24})$")
 _DATE_COL_HINTS = ("date", "time", "day", "month", "year", "dt", "ts", "period", "created", "updated")
 _GENERIC_IGNORE_TOKENS = frozenset({
-    "teep", "oee", "otif", "kpi", "erp", "mes", "wms", "crm", "sql", "csv", "json", "http", "https",
+    "sql", "csv", "json", "http", "https",
     "today", "yesterday", "week", "month", "year", "null", "true", "false", "select", "where", "from",
 })
 

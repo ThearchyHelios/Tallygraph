@@ -4,7 +4,7 @@
 1. 知识库归档与判异红线留存（KB Document + guardrail_notes）：自动将粘贴或上传的口径总表存入知识库，保留物理红线、异常阈值与「暂无数据源」说明供问数检索。
 2. 字段目录补丁（catalog_patches）：提取表中文名、粒度、业务日期列、有效过滤条件，以及列级符号映射（如 EXT_VAL_01 → 计划开班时长）、单位、流量或存量角色、存储陷阱备注；经 catalog.plan_patch 严格核验，并在内存里即时注入下一阶段！
 3. 单表与多表参数化指标口径（metric_candidates）：结合最新字段符号映射，同时提取单表聚合表达式（calc_mode="expression"）与跨表 JOIN / CTE / 动态周期天数参数化模板（calc_mode="sql_template"），逐条通过 AST 与只读守卫预编译核验。
-4. 标准业务实体与物理列编码映射（entity_changes）：提取产线、车间、模具、不良代码等共用维度实体及表列绑定，经 entity_patch.plan_entity_patch 核验。
+4. 标准业务实体与物理列编码映射（entity_changes）：提取业务对象与分组等共用维度实体及表列绑定，经 entity_patch.plan_entity_patch 核验。
 """
 from __future__ import annotations
 
@@ -116,16 +116,16 @@ CATALOG_DECOMPOSE_SYSTEM_PROMPT = """你是 AgentLab 的「数据目录与字段
 4. 同表异构、多粒度或字典驱动字段拆解准则：凡文档或【关联字典配置表与低基数分类列实探】给出了编码对照、层级说明或通用列映射的，务必完整提取分类列的 `codes`、度量列的 `label`/`unit`/`measure`/`meaning` 以及表级 `dedup` 或 `guardrail_notes` 防混算红线！
 """
 
-ENTITY_DECOMPOSE_SYSTEM_PROMPT = """你是 AgentLab 的「标准业务实体拆解专家」。请结合数据源物理表结构（含最新字段说明）与业务口径文档，识别多张表或业务提问中共用的核心维度实体（如产线、车间、机台、产品型号、不良原因、区域等），输出增量操作 JSON。
+ENTITY_DECOMPOSE_SYSTEM_PROMPT = """你是 AgentLab 的「标准业务实体拆解专家」。请结合数据源物理表结构（含最新字段说明）与业务口径文档，识别多张表或业务提问中共用的核心维度实体（如组织、业务对象、服务类别、区域等），输出增量操作 JSON。
 
 硬性纪律：
 1. 只输出一个合法 JSON 对象，格式为 {"operations": [...]}，不要输出任何额外解释文字。
 2. 表名、列名、数据源名必须 100% 逐字存在于输入材料中，严禁编造；纯自增流水主键或纯度量数值列不要建为业务实体；标有「[遮罩列]」的敏感列严禁绑定或提取成员。
 3. 若没有明确可建的标准业务实体，返回 {"operations": []}。
 4. operations 支持以下结构（新建实体时请先输出一条 upsert_entity，再输出其 upsert_binding / upsert_member / upsert_relation / upsert_event_binding）：
-   - {"op": "upsert_entity", "entity_key": "小写英文下划线标识，如 production_line", "label": "产线", "description": "制造产线标准维度", "aliases": ["生产线", "线体"], "reason": "依据"}
-   - {"op": "upsert_binding", "entity_key": "production_line", "entity_label": "产线", "source_name": "数据源名称", "table_name": "物理表名", "column_name": "物理列名", "note": "产线编码列", "reason": "依据"}
-   - {"op": "upsert_member", "entity_key": "production_line", "entity_label": "产线", "value": "L1", "label": "一号产线", "aliases": ["1线"], "source_codes": {"数据源名称": "L1"}, "reason": "依据"}
+   - {"op": "upsert_entity", "entity_key": "小写英文下划线标识，如 service_team", "label": "团队", "description": "负责提供服务的团队", "aliases": ["服务组"], "reason": "依据"}
+   - {"op": "upsert_binding", "entity_key": "service_team", "entity_label": "团队", "source_name": "数据源名称", "table_name": "物理表名", "column_name": "物理列名", "note": "团队编码列", "reason": "依据"}
+   - {"op": "upsert_member", "entity_key": "service_team", "entity_label": "团队", "value": "T1", "label": "一号团队", "aliases": ["一组"], "source_codes": {"数据源名称": "T1"}, "reason": "依据"}
    - {"op": "upsert_relation", "entity_key": "store", "entity_label": "门店", "relation_type": "supplied_by", "target_entity_key": "warehouse", "target_entity_label": "履约仓", "cardinality": "N:1", "join_source_name": "数据源名称", "join_table": "桥接物理表名", "from_column": "源实体列", "to_column": "目标实体列", "reason": "依据"}
    - {"op": "upsert_event_binding", "entity_key": "store", "entity_label": "门店", "name": "门店异常事件流", "source_name": "数据源名称", "table_name": "事件物理表名", "entity_column": "关联实体列", "timestamp_column": "事件时间列", "event_type_column": "事件类型列", "severity_column": "等级列（可空串）", "detail_columns": ["非遮罩详情列"], "reason": "依据"}
 """

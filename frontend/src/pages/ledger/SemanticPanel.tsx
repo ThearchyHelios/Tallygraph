@@ -290,8 +290,8 @@ export function QuerySemanticEditor({ draft, metric, onSaved }: {
     <fieldset disabled={busy} className="mt-3 space-y-3">
       <p className="text-faint">这里定义常用问法、日期和对象如何对应已验证的取数参数。汇总规则应与取数实现一致；改动后须重新验证和发布。</p>
       <label className="block">常用叫法（逗号分隔）<AliasesInput className="field w-full" values={value.aliases} onChange={aliases => patch({ aliases })} /></label>
-      <label className="block">输出粒度<input className="field w-full" placeholder="例如：指定产线、指定生产日的单值" value={value.grain} onChange={e => patch({ grain: e.target.value })} /></label>
-      <label className="block">汇总与缺失规则<textarea className="field w-full" placeholder="例如：按实际开班时长加权；缺失值处理按原文定义" value={value.aggregation} onChange={e => patch({ aggregation: e.target.value })} /></label>
+      <label className="block">输出粒度<input className="field w-full" placeholder="如 每个区域每月一个汇总值" value={value.grain} onChange={e => patch({ grain: e.target.value })} /></label>
+      <label className="block">汇总与缺失规则<textarea className="field w-full" placeholder="如 按记录编号去重计数，忽略空编号" value={value.aggregation} onChange={e => patch({ aggregation: e.target.value })} /></label>
       <label className="block"><input type="checkbox" checked={value.time != null} onChange={e => patch({ time: e.target.checked
         ? { start: '', end: '', timezone: 'Asia/Shanghai', basis: 'calendar_day', periods: ['day'], description: '' } : null })} /> 按日期查询</label>
       {value.time && <div className="space-y-2 rounded border p-2">
@@ -299,7 +299,7 @@ export function QuerySemanticEditor({ draft, metric, onSaved }: {
         {selectField('结束（不含）', value.time.end, end => patch({ time: { ...value.time!, end } }))}
         <label className="block">业务时区<input className="field ml-1" value={value.time.timezone} onChange={e => patch({ time: { ...value.time!, timezone: e.target.value } })} /></label>
         <label className="block">日期归属<select className="field ml-1" value={value.time.basis} onChange={e => patch({ time: { ...value.time!, basis: e.target.value as 'calendar_day' | 'production_day' } })}>
-          <option value="calendar_day">自然日</option><option value="production_day">生产日（按已实现的班次规则）</option>
+          <option value="calendar_day">自然日</option><option value="production_day">业务日（按已配置的日期归属规则）</option>
         </select></label>
         <div>支持的查询周期：{(['day', 'month'] as const).map(period => <label key={period} className="ml-2">
           <input type="checkbox" checked={(value.time!.periods ?? ['day']).includes(period)}
@@ -312,14 +312,14 @@ export function QuerySemanticEditor({ draft, metric, onSaved }: {
       {value.entities.map((entity, index) => {
         const edit = (change: Partial<typeof entity>) => patch({ entities: value.entities.map((e, i) => i === index ? { ...e, ...change } : e) })
         return <div key={index} className="space-y-2 rounded border p-2">
-          <label>对象类型 <input className="field" placeholder="工厂 / 产线" value={entity.label} onChange={e => edit({ label: e.target.value })} /></label>{' '}
+          <label>对象类型 <input className="field" placeholder="如 区域、部门" value={entity.label} onChange={e => edit({ label: e.target.value })} /></label>{' '}
           {selectField('绑定参数', entity.field, field => edit({ field }))}{' '}
           <label>标准实体桥 <select className="field ml-1" value={entity.entity_key ?? ''}
             onChange={e => edit({ entity_key: e.target.value || null })} data-semantic-entity-key={index}>
             <option value="">未关联统一实体</option>
             {canonicalEntities.map(ce => <option key={ce.key} value={ce.key}>{ce.label}（{ce.key}）</option>)}
           </select></label>
-          <p className="text-faint">只填写已核实的对象。工厂编号不能当作产线编号。</p>
+          <p className="text-faint">请确认每个对象的编号与所选参数一致，避免混用不同类型的编号。</p>
           {entity.members.map((member, n) => <div key={n} className="flex flex-wrap gap-1">
             {(['value', 'label'] as const).map(key => <input key={key} className="field" aria-label={`${entity.label} ${key}`}
               placeholder={{ value: '参数值', label: '对象名称' }[key]} value={member[key]}
@@ -486,7 +486,7 @@ export function ContinuationPanel({ draft, sources, onOpened }: {
         </div>
       )}
       <label className="block">补充说明<textarea className="field mt-1 w-full" value={guidance} disabled={busy}
-        maxLength={2000} placeholder="例如：OEE 基础数据在 ANALYTICS.v_shift_kpi，不合格数在 ANALYTICS.v_scrap_record"
+        maxLength={2000} placeholder="如 主记录在 fact_records，关联明细在 related_records，两表通过 record_id 关联"
         onChange={e => setGuidance(e.target.value)} /></label>
       <button type="button" className="btn btn-primary btn-sm"
         disabled={busy || (subsetMode && pickedMissing.length === 0) || (canSwitchSource && !pickedSource)}
