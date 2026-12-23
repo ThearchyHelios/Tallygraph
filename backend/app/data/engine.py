@@ -1730,6 +1730,19 @@ class RowCollector:
         return True
 
 
+def _stream_statement(statement: str, kind: str):
+    """让 text() 原样送出引号内的冒号，保留代码中的绑定参数和类型转换。"""
+    if ":" in statement:
+        # text() 不区分引号，会把小时后缀 ':00' 当作名为 00 的参数。
+        # 仅在驱动编译前使用 SQLAlchemy 的冒号转义，审批和快照仍记录原语句。
+        statement = "".join(
+            re.sub(r"(?<![:\w]):(?=[\w$]+(?![:\w$]))", r"\\:", token.text)
+            if token.kind in ("string", "ident") else token.text
+            for token in guard._tokens(statement, guard._reading(kind))
+        )
+    return text(statement)
+
+
 async def run_query(
     source: Any, sql: str, *, limits: QueryLimits | None = None, principal: Any | None = None
 ) -> QueryResult:
@@ -1787,7 +1800,7 @@ async def run_query(
                 await conn.exec_driver_sql(stmt)
                 if _TEMP_RECORDS_VIEW_RE.search(stmt):
                     created_temp_records_view = True
-            cursor = await conn.stream(text(statement))
+            cursor = await conn.stream(_stream_statement(statement, kind))
             try:
                 columns = list(cursor.keys())
                 collected = RowCollector(limits)

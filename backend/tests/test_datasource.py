@@ -113,6 +113,30 @@ async def test_readonly_guard_applies_on_real_connection(source):
     assert (await run_query(source, "SELECT COUNT(*) FROM orders")).rows[0][0] == 100
 
 
+async def test_time_suffixes_and_named_values_are_literals_in_streamed_queries(source):
+    sql = """SELECT '2026-12-20 09' || ':00' AS hour, ':region' AS ":code", '10:03:20' AS stamp,
+                    'it''s :open' AS note, '::date' AS cast_label"""
+    result = await run_query(source, sql)
+    assert result.columns == ["hour", ":code", "stamp", "note", "cast_label"]
+    assert result.rows == [["2026-12-20 09:00", ":region", "10:03:20", "it's :open", "::date"]]
+    assert result.sql == sql
+
+
+@pytest.mark.parametrize("dialect, expression", [
+    ("sqlite", "':00'"),
+    ("postgres", "TO_CHAR(stamp::timestamp, 'YYYY-MM-DD HH24') || ':00'"),
+    ("oracle", "TO_CHAR(stamp, 'YYYY-MM-DD HH24') || ':00'"),
+    ("mysql", "DATE_FORMAT(stamp, '%Y-%m-%d %H:00')"),
+])
+def test_hour_labels_do_not_change_driver_bindings(dialect, expression):
+    from app.data.engine import _stream_statement
+
+    sql = f"SELECT {expression} AS period FROM facts WHERE stamp >= :start_date"
+    compiled = _stream_statement(sql, dialect).compile()
+    assert str(compiled) == sql
+    assert compiled.params == {"start_date": None}
+
+
 async def test_result_set_is_capped(source):
     """一条 SELECT * 不该把内存和模型上下文一起打爆。"""
     result = await run_query(source, "SELECT * FROM orders", limits=QueryLimits(max_rows=10))

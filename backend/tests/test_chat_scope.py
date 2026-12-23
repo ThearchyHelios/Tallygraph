@@ -40,12 +40,23 @@ def test_date_is_checked_against_the_referenced_catalog_table():
 @pytest.mark.parametrize("phrase,grain,expected", [
     ("一共多少", "total", [[4400]]),
     ("每天分别是多少", "day", [["2026-11-09", 2000], ["2026-11-10", 2400]]),
+    ("每小时分别是多少", "hour", [["2026-11-09 09:00", 2000],
+                               ["2026-11-10 10:00", 1500], ["2026-11-10 23:00", 900]]),
 ])
 async def test_wrong_model_arguments_and_prose_cannot_override_a_confirmed_window(
     client, tmp_path, monkeypatch, phrase, grain, expected,
 ):
     fx = await _create_park_fixture(tmp_path)
     try:
+        if grain == "hour":
+            import sqlite3
+            from contextlib import closing
+
+            path, = tmp_path.glob("park_demo_*.db")
+            with closing(sqlite3.connect(path)) as db, db:
+                db.executemany("UPDATE park_traffic_daily SET stat_date = stat_date || ? WHERE id = ?",
+                               [(stamp, n) for n, stamp in enumerate(
+                                   [" 09:01:00", " 09:59:59", " 10:00:00", " 23:59:59", " 10:03:32"], 1)])
         metric = await client.post("/api/semantic-metrics", json={
             "key": "valid_visits", "name": "有效到访量", "source_id": fx["id"], "unit": "人次",
             "table_name": "park_traffic_daily", "sql_expression": "SUM(net_visitors)",
@@ -81,6 +92,9 @@ async def test_wrong_model_arguments_and_prose_cannot_override_a_confirmed_windo
                 Artifact.run_id == turn.run_id, Artifact.kind == "query_snapshot"))).all()
             actual = load(shot.id)
             assert actual["rows"] == expected
+            if grain == "hour":
+                assert all(row[0] in turn.answer for row in expected)
+                assert "23:00" in turn.answer
             assert actual[meaning.OPTION]["metric_id"] == metric.json()["metric"]["id"]
             assert "2026-11-11" in actual["sql"]
             assert "上月" not in turn.answer and "9999" not in turn.answer
