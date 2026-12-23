@@ -704,6 +704,41 @@ def test_list_formulas(tmp_path):
     assert codes(run((full, fn))) == {"formula_full_calc"}
 
 
+def test_empty_inline_formula_cache_is_distinct_from_a_missing_cache(tmp_path, monkeypatch):
+    from tests.fixtures.xlsx import patch_parts, save
+
+    wb = Workbook()
+    wb.active.title = SHEET
+    wb.active.append(["备注", "数量"])
+    wb.active.append(["placeholder", 7])
+    wb.calculation.fullCalcOnLoad = False
+    raw = save(wb)
+    part = "xl/worksheets/sheet1.xml"
+    data = {
+        "recipe_format": "agentlab-recipe/2",
+        "sheets": [{"id": "s1", "match": {"name": SHEET}, "blocks": [{
+            "id": "明细", "layout": "list", "table": "记录",
+            "columns": [{"header": name, "name": name, "type": kind}
+                        for name, kind in [("备注", "TEXT"), ("数量", "INTEGER")]],
+        }]}],
+        "tables": [{"name": "记录"}],
+    }
+
+    def book(cache):
+        return (patch_parts(raw, {part: lambda xml: xml.replace(
+            "<is><t>placeholder</t></is>", '<f>""</f>' + cache)}), "出库.xlsx")
+
+    cached = book("<is><t/></is>")
+    grid = run(cached, data, db=str(tmp_path / "grid.db"))
+    assert grid.ok and grid.formula_cells_accepted == 1
+    monkeypatch.setattr(xlsx_cells, "GRID_MAX_CELLS", 1)
+    db = str(tmp_path / "stream.db")
+    streamed = run(cached, data, db=db)
+    assert replace(streamed, timings={}) == replace(grid, timings={})
+    assert rows_of(db, "SELECT 备注, 数量 FROM 记录") == [(None, 7)]
+    assert codes(run(book(""), data)) == {"formula_uncached"}
+
+
 def test_canonical_text_and_canonicalized(tmp_path):
     def writing(ws):
         ws["A4"] = "地区甲 "                     # 首尾空白：as_text 已去掉，不算规范化

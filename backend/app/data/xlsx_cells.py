@@ -202,7 +202,8 @@ def _stream_list(ws: Any, formulas: bool, min_row: int, max_row: int, min_col: i
                     and inline[0].tag == text_tag and len(inline[0]) == 0
                     and element.get("r") and element.get("s") is None):
                 _, self.col_counter = coordinate_to_tuple(element.get("r"))
-                value = inline[0].text
+                # Text.content 把 <t/> 还原成空串。公式的空文本缓存和完全没有缓存含义不同。
+                value = inline[0].text or ""
             else:
                 value = super().parse_cell(element)["value"]
             formula = None
