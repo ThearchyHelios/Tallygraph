@@ -117,7 +117,8 @@ async def test_extract_conversation_context_inherits_recent_turns_and_grounding_
     assert "那按品类拆一下" not in ctx_text
 
 
-async def test_turn_feedback_flywheel_distill_patches_and_promote_to_eval_suite():
+@pytest.mark.parametrize("prefix", ["/api/chat-turns", "/api/chat/turns"])
+async def test_turn_feedback_flywheel_distill_patches_and_promote_to_eval_suite(prefix):
     conv_id = f"conv-fb-{uuid.uuid4().hex[:8]}"
     turn_id = f"turn-fb-{uuid.uuid4().hex[:8]}"
     run_id = f"run-fb-{uuid.uuid4().hex[:8]}"
@@ -177,7 +178,7 @@ async def test_turn_feedback_flywheel_distill_patches_and_promote_to_eval_suite(
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         # 1. 提交点踩反馈
         fb_resp = await client.post(
-            f"/api/chat-turns/{turn_id}/feedback",
+            f"{prefix}/{turn_id}/feedback",
             json={
                 "rating": "down",
                 "reason": "missing_filter",
@@ -191,14 +192,14 @@ async def test_turn_feedback_flywheel_distill_patches_and_promote_to_eval_suite(
         assert fb_data["distilled"] is False
 
         # 2. 坏案例队列能查出该条待处理反馈
-        q_resp = await client.get("/api/chat-turns/feedback-queue?unhandled_only=true")
+        q_resp = await client.get(f"{prefix}/feedback-queue?unhandled_only=true")
         assert q_resp.status_code == 200, q_resp.text
         q_items = q_resp.json()["items"]
         assert any(item["turn_id"] == turn_id for item in q_items)
 
         # 3. 触发自进化蒸馏并一键写入目标 EvalSuite
         distill_resp = await client.post(
-            f"/api/chat-turns/{turn_id}/distill",
+            f"{prefix}/{turn_id}/distill",
             json={"save_to_suite_id": suite_id},
         )
         assert distill_resp.status_code == 200, distill_resp.text
@@ -211,7 +212,7 @@ async def test_turn_feedback_flywheel_distill_patches_and_promote_to_eval_suite(
         saved_case_id = distilled["saved_eval_case"]["id"]
 
         # 4. 蒸馏后 unhandled_only 队列中不再重复出现
-        q_after = await client.get("/api/chat-turns/feedback-queue?unhandled_only=true")
+        q_after = await client.get(f"{prefix}/feedback-queue?unhandled_only=true")
         assert not any(item["turn_id"] == turn_id for item in q_after.json()["items"])
 
     async with SessionLocal() as session:

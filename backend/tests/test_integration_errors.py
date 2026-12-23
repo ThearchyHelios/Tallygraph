@@ -149,6 +149,19 @@ async def test_docs_stay_open_when_login_is_off():
             assert (await c.get(path)).status_code == 200, path
 
 
+async def test_generated_clients_can_address_both_feedback_route_families():
+    async with client() as c:
+        paths = (await c.get("/openapi.json")).json()["paths"]
+    identifiers = [
+        operation["operationId"] for methods in paths.values() for operation in methods.values()
+        if isinstance(operation, dict) and "operationId" in operation
+    ]
+    for suffix, method in [("feedback-queue", "get"), ("{turn_id}/feedback", "post"), ("{turn_id}/distill", "post")]:
+        for prefix in ("/api/chat-turns", "/api/chat/turns"):
+            operation_id = paths[f"{prefix}/{suffix}"][method]["operationId"]
+            assert identifiers.count(operation_id) == 1, operation_id
+
+
 async def test_docs_need_a_builder_once_login_is_on():
     await auth_env.turn_on_local()
     await auth_env.make_user("uma", "user")

@@ -83,7 +83,9 @@ def _refused(e: Any) -> HTTPException:
     return HTTPException(e.status_code, e.message)
 
 
-@router.get("/api/chat-turns/feedback-queue")
+# FastAPI 为路径中的斜杠和连字符生成相同的下划线。保留 /chat/turns 的原标识，
+# 给另一组路径指定独立标识，避免生成客户端时同名操作相互覆盖。
+@router.get("/api/chat-turns/feedback-queue", operation_id="list_chat_turn_feedback_queue")
 @router.get("/api/chat/turns/feedback-queue")
 async def get_feedback_queue(
     reason: str | None = Query(default=None),
@@ -174,7 +176,7 @@ async def cancel_turn(turn_id: str, session: AsyncSession = Depends(get_session)
     return {"ok": True}
 
 
-@router.post("/api/chat-turns/{turn_id}/feedback")
+@router.post("/api/chat-turns/{turn_id}/feedback", operation_id="submit_chat_turn_feedback")
 @router.post("/api/chat/turns/{turn_id}/feedback")
 async def post_turn_feedback(
     turn_id: str,
@@ -196,7 +198,7 @@ async def post_turn_feedback(
     )
 
 
-@router.post("/api/chat-turns/{turn_id}/distill")
+@router.post("/api/chat-turns/{turn_id}/distill", operation_id="distill_chat_turn_feedback")
 @router.post("/api/chat/turns/{turn_id}/distill")
 async def post_turn_distill(
     turn_id: str,
