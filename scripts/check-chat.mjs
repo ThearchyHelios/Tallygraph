@@ -716,6 +716,8 @@ function runRecord(id) {
   return { status: 200, json: { id, status: 'interrupted', run_class: 'exploratory', output: {}, usage: {} } }
 }
 
+const BUILD_ERROR_DETAIL = "2 validation errors for GraphSpec\nnodes.1.type\n  Input should be 'input', 'output', 'llm' [type=literal_error]"
+
 /**
  * 助手生成过程的剧本（服务端 api/copilot.answer_ops 交出的那一串操作），按问法挑。开流之前就被拒的给 {status, json}。
  * 画布助手经 /copilot/generate-stream 收它；问数据的一轮由伪造的服务端（fakeTurns）照它跑
@@ -732,8 +734,7 @@ function copilotScript(b) {
     const ops = [
       { op: 'heartbeat', phase: 'planning', elapsed_ms: 400 },
       { op: 'error', message: '模型返回的工作流结构有误：第 2 个节点的类型「sql」不存在',
-        hint: '请重试，或把需求描述得更具体',
-        detail: "2 validation errors for GraphSpec\nnodes.1.type\n  Input should be 'input', 'output', 'llm' [type=literal_error]" },
+        hint: '请重试，或把需求描述得更具体', detail: BUILD_ERROR_DETAIL },
     ]
     return { ops }
   }
@@ -2361,22 +2362,34 @@ for (const theme of THEMES) {
   await section('build', '建流程就失败：说人话、原文收进技术细节、给补救', async () => {
     const { page, ctx, errors } = await open(theme)
     await goto(page, 'c0buildj')
-    await send(page, '一个建流程就失败的问题')
-    check('说出发生了什么', await shows(page, '模型返回的工作流结构有误'))
-    check('说出怎么办', await shows(page, '请重试，或把需求描述得更具体'))
-    const card = await page.locator('[data-turn]').last().innerText()
-    check('原始异常不直接摆出来', !card.includes('validation errors'), card.split('\n').slice(0, 5).join(' / '))
-    check('原文在「技术细节」里', await page.locator('[data-turn] details', { hasText: '技术细节' }).count() > 0)
+    const question = '一个建流程就失败的问题'
+    await send(page, question)
+    // op:error 会先把同一句话写进过程，收到 end 后才有这轮的错误卡和补救按钮。
+    const turn = page.locator('[data-turn]').filter({ has: page.getByText(question, { exact: true }) })
+    const alert = turn.locator('[data-turn-error]')
+    await alert.waitFor({ timeout: 6000 })
+    check('说出发生了什么', await shows(alert, '模型返回的工作流结构有误'))
+    check('说出怎么办', await shows(alert, '请重试，或把需求描述得更具体'))
+    const card = await turn.innerText()
+    const details = alert.locator('details', { hasText: '技术细节' })
+    const raw = details.locator('pre')
+    check('原始异常不直接摆出来', !card.includes('validation errors') && !await raw.isVisible(),
+      card.split('\n').slice(0, 5).join(' / '))
+    await details.locator('summary').click({ timeout: 3000 })
+    check('展开「技术细节」能看到完整原文', await raw.isVisible() && await raw.textContent() === BUILD_ERROR_DETAIL)
+    await details.locator('summary').click()
     const remedy = page.locator('[data-remedy="failed"]')
+    await remedy.waitFor({ timeout: 6000 })
     check('没有运行就没有「继续运行」', !(await remedy.getByRole('button', { name: '继续运行' }).count()))
-    check('给「重试本轮」', await remedy.getByRole('button', { name: '重试本轮' }).count() === 1)
+    const retry = remedy.getByRole('button', { name: '重试本轮' })
+    check('给「重试本轮」', await retry.count() === 1 && await retry.isVisible() && await retry.isEnabled())
     await remedy.getByRole('button', { name: '换个说法' }).click()
     const box = page.getByRole('textbox', { name: '向数据提问' })
-    await page.waitForTimeout(150)
+    await box.and(page.locator(':focus')).waitFor({ timeout: 3000 })
     const filled = await box.inputValue()
-    const focused = await box.evaluate((el) => el === document.activeElement)
-    check('「换个说法」把原问题填回输入框并聚焦', filled === '一个建流程就失败的问题' && focused,
-      `${filled} · ${focused ? '已聚焦' : '没聚焦'}`)
+    const atEnd = await box.evaluate((el) => el === document.activeElement
+      && el.selectionStart === el.value.length && el.selectionEnd === el.value.length)
+    check('「换个说法」把原问题填回输入框并聚焦到末尾', filled === question && atEnd, filled)
     await page.screenshot({ path: `${SHOTS}/build-failed-${theme}.png` })
     check('没有运行时报错', errors.length === 0, errors[0] ?? '')
     await ctx.close()
