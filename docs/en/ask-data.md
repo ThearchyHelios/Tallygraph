@@ -18,8 +18,8 @@ The calendar and reply rules currently recognize Chinese expressions. See the [C
 
 Suppose your team defines active members as distinct members. Ask for recent active members by day or by week. Give the last two complete calendar weeks as the date range, then select weekly grouping. Request a total for the whole range to count distinct members again. Adding weekly counts would count anyone active in both weeks twice.
 
-- **Dates** use the Shanghai time zone and include both endpoints. Weeks start on Monday. The last seven days include today, while the last seven complete days end yesterday. The current month ends on the day of the question.
-- **Definitions** come from enabled metrics available within your authorized scope. If a shared alias refers to either all tickets or resolved tickets, check the names before selecting. You can reply by position. A request for clarification runs no query.
+- **Dates** use the metric’s published time zone and business day cutoff. The default is midnight in Shanghai. With a 6 am cutoff, a request at 5 am for today uses the preceding calendar date. Both endpoints are included. Weeks start on Monday. The last seven days include today, while the last seven complete days end yesterday. The current month ends on the day of the question.
+- **Definitions** come from enabled metrics available within your authorized scope. If a shared alias refers to either all tickets or resolved tickets, check the names before selecting. You can reply by position. A request for clarification runs no query. If a published definition and an independent metric both match, check the report name and source. The former uses the pinned version with its declared time zone, entities and supported periods. The latter uses the selected metric card.
 - **Filters** work best with registered business names. If an exclusion is unclear, specify which members to include. A directory listing two regions may be incomplete.
 - **Follow-ups** can amend the grouping or date range of the immediately preceding question. You can refresh before replying. Restate the question if you switch accounts or data sources. A changed, disabled or revoked metric requires a fresh check.
 - **Verification** starts with the displayed dates, grouping and metric version. Click a number to inspect its source. Missing periods remain gaps. Values from other dates cannot fill an empty interval.
@@ -68,6 +68,8 @@ After a run ends, rules scan the event stream first, and a model review runs onl
 ## Calibers in an answer
 
 A caliber is the agreed definition of how a metric is fetched and computed. It lives in a caliber card, with a name and a version. After an answer is sealed, the system compares every number in it with the published calibers in the background and labels each number with a caliber; each turn gets a one-line summary. When the whole answer is equivalent to a governed caliber, the system automatically starts a formal run by that caliber. Numbers in analysis conclusions (shares, changes, fluctuation ranges) are derived from query results, so they aren't compared with calibers, get no caliber label, and aren't counted in the summary line. See [Evaluation and the Caliber Ledger](evaluation-and-ledger.md#caliber-ledger).
+
+To report a wrong answer, submit a correction under the answer. Include the records to count, the reporting period and a reference value. For example, “Count only settled payments for the East region in September. The ledger total is 35.” A pending review means the question and note were saved. A builder can review the correction and add it to an evaluation suite. The original answer shows the receipt. Deleting the case reopens review. Reporting a problem leaves the live definition unchanged and never makes the rejected answer the reference value.
 
 ## From an answer to a workflow or an app
 

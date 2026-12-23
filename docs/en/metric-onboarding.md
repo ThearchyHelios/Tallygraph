@@ -41,6 +41,12 @@ A week runs Monday through Sunday and uses the Monday date as its key. A month u
 
 ## Update and review a definition
 
+Check the owner and dependencies on the metric card. Edit a modeled metric in its original workspace, verify it again and check which watches and attribution plans a publication or rollback would affect. For a shared independent metric, choose the review and edit action. Supply the ledger value for the same scope and the start and end dates when applicable. Compare the previous and proposed results before confirming. If the definition or its dependencies change, refresh and repeat the check.
+
+When promoting a metric, compare its preview with the generated form using the same dates and region. The form includes both dates. Check a record late on the last day and one at midnight the next day. The new definition records the source revision at promotion. Recheck published versions when the source changes.
+
+Preview external imports and inspect the reasons for skipped items. Check the effective date column, filters, numerator and denominator. Resolve cross-table inputs, conflicting dates and unknown aggregations at the source. Verify each imported metric separately.
+
 - **A rule has changed.** Identify whether the change affects which objects count, how dates fall into periods, deduplication, adjustments or ratio bounds. Compare versions, reanalyze the data, recalculate and preview the impact. Check the version linked to each existing watch. Publishing a new definition does not automatically move every watch to it.
 - **The source data may be wrong.** Open the check and compare the original query, independent reference and recalculation from detail rows. After correcting the source, run a reassessment and retain the link between the two runs.
 - **You need to explain a change.** First verify that the components reproduce the total in both periods. Then examine objects, events and comparison periods. Timing alone can suggest a line of inquiry. The business owner still needs to verify cause and scope. Leave the question open if event records or historical data are missing.

@@ -174,6 +174,11 @@ To connect external databases, LLMs, or enterprise approval systems, override on
 
 ## Truthfulness Guardrails, Generic LP/MILP Optimization & Closed-Loop Review
 
+Choose whether to recalculate a fact or reuse an issued statement. Builders can configure the following references. Business users should check the statement, period, filters and evidence time.
+
+- `metric://receipts?version=2&date_from=2026-09-01&date_to=2026-09-30&region=east` recalculates an enabled metric. The optional version must match the current revision. Filters must refer to declared dimensions.
+- `caliber://workflow_id?version=2&run_id=run_id&card=card_id&metric=receipts` reuses a sealed formal result. Replace the placeholders with actual identifiers. Omitting the version selects the current publication. Without a run identifier, provide all statement inputs, such as `date_from`, `date_to` and `region`. The latest eligible run with those exact inputs supplies the figure. The evidence timestamp records its completion. An ambiguous, invalid or inaccessible value stays unresolved.
+
 - **Fact Provenance & Example-Data Approval Gate**: Every fact records its source (`bound`, `turn`, `user_entered`, or `model_example`). Evaluations relying on unconfirmed example values on required inputs are forced to `L1` reference-only with a watermark banner, fail pre-flight check #5, and are rejected with `HTTP 409` (`decision_example_facts`) on `POST /api/decisions/{id}/submit-approval`.
 - **Ask-Data Turn Prefill, Metric Bindings & Table-Typed Inputs**: `POST /api/decisions/prefill-turn` maps measured Ask-Data snapshots into governed model facts (leaving unmapped required fields empty rather than filling examples); the Model Library provides a `metric://` binding editor; `value_type="table"` supports spreadsheet editing, CSV paste, and authorized DB table imports (`POST /api/decisions/table-sample`).
 - **Lexicographic CP-SAT & Data-Driven Distributions**: The multi-line job sequencing solver runs two-stage lexicographic CP-SAT (first minimize pure tardiness for an exact tardiness gap, then preserve optimal tardiness while minimizing changeover and makespan) with WSPT/EDD warm-start hints under a shared time budget. Worksheet Monte Carlo prefers historical P10–P90 or forecast P10/P50/P90 intervals and badges each parameter's distribution source.

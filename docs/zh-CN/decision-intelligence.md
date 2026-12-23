@@ -174,6 +174,11 @@ app.include_router(build_router(lambda: ports), prefix="/api")
 
 ## 事实核查、运筹优化与结果复核
 
+绑定实测值时，先确定要重新计算还是沿用已出具的报表。搭建者可用以下两种引用，使用者只需核对报表名称、期间、筛选范围和取证时间。
+
+- `metric://receipts?version=2&date_from=2026-09-01&date_to=2026-09-30&region=east` 按当前启用的指标重新计算。版本号可省略，填入时必须和当前版本一致。区域等筛选项须为这张指标卡已声明的维度。
+- `caliber://workflow_id?version=2&run_id=run_id&card=card_id&metric=receipts` 沿用已封存的正式结果。将占位标识换成实际编号。省略版本时使用当前发布版。没有运行编号时，需提供完整报表参数，例如 `date_from`、`date_to` 和 `region`，使用这些参数下最近一次符合条件的结果。证据时间取自运行完成时刻。同名指标无法唯一确定、质量检查未通过或无权查看时，先核对绑定，不会改用其他数字。
+
 - **诚实数据边界与示例值门禁**：每项输入均显式标记来源（`bound` 已绑定指标 / `turn` 问数实测带入 / `user_entered` 人工填报 / `model_example` 模型示例值）。若必填输入仍含模型示例值，评估结果强制降级为仅供参考（`L1`）并展示水印横幅，发布前自检第 5 项标红，`POST /api/decisions/{id}/submit-approval` 返回 `HTTP 409`（`decision_example_facts`）严禁进入审批。
 - **问数预填、口径绑定与表格型输入**：支持 `POST /api/decisions/prefill-turn` 将问数轮次实测结果直接映射至受管模型（映射不上的必填项留空待补充）；模型库提供 `metric://` 下拉绑定；支持 `value_type="table"` 表格型输入（如工单排程），支持数据表导入（`POST /api/decisions/table-sample`）、CSV 粘贴与表格逐行编辑。
 - **两层字典序 CP-SAT 与数据驱动不确定性分布**：多工单多产线排程求解器采用两层字典序 CP-SAT（第 1 层最小化纯延误并给出延误理论下界差距，第 2 层保持延误最优并最小化换型与总完工时间），支持 WSPT/EDD 启发式热启动与共享总时间预算；工作表蒙特卡洛优先使用历史 P10–P90 或区间预测 P10/P50/P90 分布，并显式标示各参数分布来源。
