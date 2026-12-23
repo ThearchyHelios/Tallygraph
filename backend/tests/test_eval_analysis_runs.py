@@ -83,9 +83,23 @@ def rendered(sql: str) -> str:
 # --------------------------------------------------------------------------
 
 
-async def test_the_gold_runs_the_platform_analysis_on_the_probe_snapshot(source):
+@pytest.mark.parametrize("before_ms, after_ms", [(7, 7), (7, 12)], ids=["shared-snapshot", "distinct-snapshots"])
+async def test_the_gold_runs_the_platform_analysis_on_the_probe_snapshot(source, monkeypatch, before_ms, after_ms):
     import sqlite3
 
+    from app.db.models import Artifact
+    from app.tools import datasource
+
+    # 查询照常执行，只固定记录到快照里的整数毫秒数，覆盖同耗时去重和不同耗时分别存储。
+    run_query = datasource.run_query
+    elapsed_ms = before_ms
+
+    async def timed_query(*args, **kwargs):
+        result = await run_query(*args, **kwargs)
+        result.elapsed_ms = elapsed_ms
+        return result
+
+    monkeypatch.setattr(datasource, "run_query", timed_query)
     case = case_of(ORDERS, source["id"])
     before = await gold.compute_gold(case, ctx())
     assert before.ok, before.reason
@@ -104,9 +118,22 @@ async def test_the_gold_runs_the_platform_analysis_on_the_probe_snapshot(source)
         direct = db.execute(rendered(ORDERS["gold"]["sql"])).fetchall()
     assert orders["value"] == direct[24][1] and len(direct) == 25
 
-    # 作答后再算一次：快照的工件（记着查询用时）、现查时刻都不同，期望照样对得上
+    # 作答后必须重新运行。即使复用了相同内容的工件，两次分析也各自保留证据引用。
+    elapsed_ms = after_ms
     after = await gold.compute_gold(case, ctx(role="gold_after"))
-    assert after.sets[0].snapshot != before.sets[0].snapshot
+    assert after.ok, after.reason
+    first, second = before.sets[0], after.sets[0]
+    assert first.run_id != second.run_id
+    if after_ms == before_ms:
+        assert second.snapshot == first.snapshot
+    else:
+        assert second.snapshot != first.snapshot
+    async with SessionLocal() as session:
+        for probe, elapsed in [(first, before_ms), (second, after_ms)]:
+            ref = await session.get(Artifact, (probe.snapshot, probe.run_id))
+            assert ref is not None and ref.kind == "query_snapshot" and ref.node_id == gold.QUERY_NODE
+            assert probe.values["band"]["result"]["inputs"][0]["artifact"] == probe.snapshot
+            assert artifact_store.load(probe.snapshot)["elapsed_ms"] == elapsed
     assert gold.settle(before, after).status == "ok"
 
 
