@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from 'react'
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import {
   AlertCircle, ArrowRight, BookOpen, Check, ChevronDown, ChevronRight, CloudOff, Database, History, Layers, LayoutGrid, ListTree,
@@ -34,6 +34,15 @@ import { lastVisited, useConversations } from '../store/conversations'
 import {
   ConversationList, purgeConversation, restoreConversation, RUNNING_NO_DELETE, stillRunning,
 } from './ConversationList'
+
+/** 页面和会话列表可能晚到。用户已经在操作浮层或其他控件时，保留那里的键盘焦点。 */
+function focusOnArrival(input: HTMLTextAreaElement | null) {
+  if (!input) return
+  const active = document.activeElement
+  if (active && active !== document.body && active !== input) return
+  input.focus()
+  input.setSelectionRange(input.value.length, input.value.length)
+}
 
 /**
  * 对话式入口。
@@ -108,12 +117,7 @@ export function ChatPage() {
     const next = new URLSearchParams(searchParams)
     next.delete('q')
     setSearchParams(next, { replace: true })
-    requestAnimationFrame(() => {
-      const el = inputRef.current
-      if (!el) return
-      el.focus()
-      el.setSelectionRange(el.value.length, el.value.length)
-    })
+    requestAnimationFrame(() => focusOnArrival(inputRef.current))
   }, [initialQuery, searchParams, setSearchParams])
 
   // /chat 不带 id：落到上次那个，没有就列表第一条。用 replace 而不是 push，
@@ -1397,6 +1401,7 @@ function ChatHero({ sources, usable, scope, onScope, picker, inputRef, draft, se
   const suggestions = useMemo(() => suggestFrom(usable), [usable])
   const recent = useMemo(() => recentQuestions(byConversation), [byConversation])
   const none = sources.state === 'ready' && !list.length
+  useLayoutEffect(() => { focusOnArrival(inputRef.current) }, [inputRef])
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
@@ -1427,7 +1432,6 @@ function ChatHero({ sources, usable, scope, onScope, picker, inputRef, draft, se
           inputRef={inputRef}
           size="hero"
           rows={3}
-          autoFocus
           value={draft}
           onChange={setDraft}
           onSubmit={onSend}

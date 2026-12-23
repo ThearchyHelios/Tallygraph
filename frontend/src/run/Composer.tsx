@@ -292,7 +292,7 @@ export function Composer({ hero, onFocusChange }: {
  */
 export function PromptBox({
   value, onChange, onSubmit, onStop, busy = false, blocked, placeholder, label,
-  rows = 2, size = 'dock', inputRef, leading, onFocusChange, stopLabel = '停止', autoFocus,
+  rows = 2, size = 'dock', inputRef, leading, onFocusChange, stopLabel = '停止',
 }: {
   value: string
   onChange: (value: string) => void
@@ -312,7 +312,6 @@ export function PromptBox({
   leading?: ReactNode
   onFocusChange?: (focused: boolean) => void
   stopLabel?: string
-  autoFocus?: boolean
 }) {
   const [focused, setFocused] = useState(false)
   const ready = !!value.trim() && !blocked
@@ -336,7 +335,6 @@ export function PromptBox({
         rows={rows}
         value={value}
         placeholder={placeholder}
-        autoFocus={autoFocus}
         onChange={(e) => onChange(e.target.value)}
         onFocus={() => { setFocused(true); onFocusChange?.(true) }}
         onBlur={() => { setFocused(false); onFocusChange?.(false) }}

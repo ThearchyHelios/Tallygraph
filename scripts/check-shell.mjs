@@ -240,6 +240,42 @@ await section('导航', '=== 导航 ===', async () => {
 })
 
 // ---------------------------------------------------------------------------
+await section('服务端连接焦点', '\n=== 问数据首屏迟到时保留服务端连接浮层的焦点 ===', async () => {
+  const { ctx, page } = await open({ state: { approvals: [], writes: [] } })
+  // 先让人打开浮层，之后才交回空会话列表，触发底部输入框换成首屏大输入框。
+  let release
+  const pending = new Promise((resolve) => { release = resolve })
+  const chatList = (url) => url.pathname === '/api/conversations' && url.searchParams.get('kind') === 'chat'
+  await page.route(chatList, async (route) => {
+    await pending
+    await route.fulfill({ json: [] })
+  })
+  const request = page.waitForRequest((req) => chatList(new URL(req.url())))
+  const telemetry = nav(page).locator('[data-telemetry]')
+  const panel = page.getByRole('dialog', { name: '服务端连接' })
+  const question = page.getByRole('textbox', { name: '向数据提问' })
+  const hero = page.getByRole('heading', { name: '问你的数据' })
+  try {
+    await page.goto(`${WEB}/chat`)
+    await request
+    await telemetry.click()
+    await panel.waitFor()
+    check('空会话首屏尚未出现，焦点在服务端连接浮层内',
+      !(await hero.count()) && await panel.evaluate((el) => el.contains(document.activeElement)))
+  } finally {
+    release()
+  }
+  await hero.waitFor()
+  check('首屏问题框挂载后焦点仍在浮层内', await panel.evaluate((el) => el.contains(document.activeElement)))
+  await page.keyboard.press('Escape')
+  check('Esc 关闭浮层并将焦点还给原按钮',
+    await panel.waitFor({ state: 'detached', timeout: 3000 }).then(() => true, () => false)
+    && await telemetry.evaluate((el) => el === document.activeElement))
+  await page.reload({ waitUntil: 'networkidle' })
+  check('正常打开空会话仍可直接输入问题', await question.evaluate((el) => el === document.activeElement))
+  await ctx.close()
+})
+
 await section('待审批徽标', '\n=== 待审批徽标 ===', async () => {
   for (const theme of ['dark', 'light']) {
     const state = { approvals: PENDING, offline: false, writes: [] }
