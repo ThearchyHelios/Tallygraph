@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+from contextlib import aclosing
 import re
 
 import pytest
@@ -66,6 +67,27 @@ async def test_every_route_not_in_the_table_is_forbidden_for_keys(monkeypatch):
     assert checked > 200, "真遍历到了全部接口"
     stale = set(keys.KEY_ROUTES) - seen
     assert not stale, f"KEY_ROUTES 里有对不上路由的行：{stale}"
+
+
+async def test_plan_documents_and_interviews_require_a_builder_session():
+    base = "/api/monitoring/plans"
+    await auth_env.make_user("operator", "user")
+    await auth_env.make_user("author", "builder")
+    _, secret = await auth_env.make_key(await auth_env.make_service(), scopes=keys.SCOPES)
+    files = {"file": ("guide.txt", "按月统计活跃会员，排除体验账号。".encode(), "text/plain")}
+    for client in (auth_env.keyed(secret), await auth_env.login("operator")):
+        async with aclosing(client):
+            for path, kwargs in (("/document", {"files": files}), ("/assist", {"json": {}})):
+                result = await client.post(base + path, **kwargs)
+                assert result.status_code == 403
+                if "authorization" in client.headers:
+                    assert result.json()["code"] == "key_route_forbidden"
+
+    async with aclosing(await auth_env.login("author")) as author:
+        result = await author.post(base + "/document", files=files)
+        assert result.status_code == 200
+        assert result.json()["text"] == "按月统计活跃会员，排除体验账号。"
+        assert result.headers["cache-control"] == "no-store"
 
 
 async def test_routes_in_the_table_need_their_scope():

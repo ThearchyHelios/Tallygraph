@@ -20,7 +20,9 @@ def no_store(response: Response):
 
 router = APIRouter(prefix="/api/monitoring/plans", tags=["monitoring"], dependencies=[Depends(no_store)])
 
-router.include_router(plan_assistance.router)
+# The access-key gate matches the original route template, including the plans prefix.
+router.add_api_route("/document", plan_assistance.document, methods=["POST"])
+router.add_api_route("/assist", plan_assistance.interview, methods=["POST"])
 
 
 @router.get("/catalog")

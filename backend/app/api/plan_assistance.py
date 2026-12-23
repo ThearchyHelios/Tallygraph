@@ -5,7 +5,7 @@ import asyncio
 from pathlib import Path
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, UploadFile
+from fastapi import Depends, HTTPException, UploadFile
 from pydantic import Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -18,8 +18,6 @@ from app.monitoring.plan_assistant import assist
 from app.monitoring.plan_feedback import trusted_reviews
 from app.monitoring.plan_types import Key, PlanDocument, StrictInput
 from app.monitoring.watch_access import source_access
-
-router = APIRouter()
 
 
 class Turn(StrictInput):
@@ -37,7 +35,6 @@ class Interview(StrictInput):
     plan_id: str | None = Field(default=None, max_length=32)
 
 
-@router.post("/document")
 async def document(file: UploadFile):
     store.owner()
     filename = Path(file.filename or "").name
@@ -74,7 +71,6 @@ async def context(session, payload):
     return (metric.id, revision, source_access(source, deps.current_principal()), store.describe(metric), candidates, reviews)
 
 
-@router.post("/assist")
 async def interview(payload: Interview, session: AsyncSession = Depends(get_session)):
     before = await context(session, payload)
     await session.rollback()
