@@ -442,11 +442,13 @@ class RunManager:
         snapshot = await app.aget_state(config)
         waiting = list(getattr(snapshot, "interrupts", None) or [])
 
+        confirmed = {}
         if not waiting and not getattr(snapshot, "next", None):
-            # 没有断点可续。多半是重启时被标成 interrupted 的 queued 运行。
-            raise ValueError(
-                "这次运行没有可恢复的断点，可能在服务重启前尚未开始执行。请重新发起运行。"
-            )
+            targets, confirmed = await _checkpoint_progress(app, snapshot)
+            if not targets:
+                raise ValueError(
+                    "这次运行没有可恢复的断点，可能在服务重启前尚未开始执行。请重新发起运行。"
+                )
         if stale := await _stale_replay(run_id, spec, snapshot):
             raise ValueError(
                 f"这次运行停在「{stale}」时系统已升级，断点格式不再兼容，继续会让「{stale}」中"
@@ -570,7 +572,7 @@ class RunManager:
         else:
             command = Command(resume=answers)
         await self._emit(run_id, EventType.RUN_RESUMED, data=(
-            {"message": "服务重启时中断的运行，从断点继续运行", "actor": actor} if command is None
+            {"message": "服务重启时中断的运行，从断点继续运行", "actor": actor, **confirmed} if command is None
             else {"response": _safe(response), "actor": actor}
         ))
         self._tasks[run_id] = asyncio.create_task(
@@ -656,6 +658,9 @@ class RunManager:
             # 停在审批上、批了之后才失败的节点（动作确认之后结果未知、工具批准之后执行出错）：LangGraph 的 next 里
             # 没有它（答复的写入挂在它身上），可断点完好，从断点驱动会重新执行它、审批的答复取自断点
             pending = [str(t.name) for t in getattr(snapshot, "tasks", None) or () if getattr(t, "error", None)]
+        confirmed = {}
+        if not pending and observed == "interrupted":
+            pending, confirmed = await _checkpoint_progress(app, snapshot)
         if not pending:
             raise ValueError(
                 "这次运行没有可继续的断点，可能在执行第一个节点前就已中断。请重新发起运行。"
@@ -684,6 +689,7 @@ class RunManager:
             run_id, EventType.RUN_RESUMED,
             data={
                 "from": pending,
+                **confirmed,
                 # 说清楚"哪些没重来"——否则用户看到时间线又动起来，
                 # 分不清这次是接着跑还是整张图又跑了一遍
                 "message": f"从「{labels.get(pending[0], pending[0])}」继续运行"
@@ -1726,6 +1732,34 @@ async def _approval_default(*, run_class: str) -> str:
 
     async with SessionLocal() as session:
         return tool_approval_default(await run_defaults(session))
+
+
+async def _checkpoint_progress(app: Any, snapshot: Any) -> tuple[list[str], dict[str, list[str]]]:
+    """服务可能停在任务结果落库、下一步断点尚未写入的间隙。
+
+    此时 aget_state 已把有结果的任务从 next 移除。只有同一份断点里完成的任务确实写了
+    下游节点的触发信号，才允许引擎按原线程接回。让引擎自己合并已存结果，避免重跑上一步。
+    """
+    tasks = getattr(snapshot, "tasks", None)
+    if not tasks:
+        return [], {}
+    completed = []
+    for task in tasks:
+        trail = task.result.get("trail") if isinstance(task.result, dict) else None
+        if task.error or task.interrupts or not isinstance(trail, list) or not trail:
+            return [], {}
+        if not isinstance(trail[-1], dict) or trail[-1].get("node_id") != task.name:
+            return [], {}
+        # 关停时 node.finished 可能来不及记录。只在恢复回执里说明核实到的完成项，保留原始事件。
+        if not trail[-1].get("outcome"):
+            completed.append(task.name)
+    saved = await app.checkpointer.aget_tuple(snapshot.config)
+    if not saved:
+        return [], {}
+    task_ids = {t.id for t in tasks}
+    channels = {channel for task_id, channel, _ in saved.pending_writes or () if task_id in task_ids}
+    targets = [name for name, node in app.nodes.items() if channels.intersection(node.triggers)]
+    return targets, {"checkpoint_completed": completed} if completed else {}
 
 
 def _replayed(snapshot: Any) -> set[str]:

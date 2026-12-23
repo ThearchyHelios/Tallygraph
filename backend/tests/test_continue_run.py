@@ -18,7 +18,7 @@ import asyncio
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from app.db.base import SessionLocal
+from app.db.base import SessionLocal, new_id
 from app.db.models import Run, RunEvent
 from app.engine.runner import run_manager
 from app.engine.schema import GraphSpec, topology_of
@@ -108,6 +108,60 @@ async def _node_starts(run_id: str) -> list[str]:
             RunEvent.__table__.select().where(RunEvent.run_id == run_id)
         )).mappings())
     return [r["node_id"] for r in rows if r["type"] == "node.started" and r["node_id"]]
+
+
+async def _interrupted_after_writes(node_id: str) -> str:
+    """从真实运行复制服务重启时可能留下的最后一份断点，任务结果已落库，下一份断点尚未写入。"""
+    graph = graph_with(condition=FIXED)
+    source = await _run_until_done(graph)
+    saver = run_manager.checkpointer
+    history = [entry async for entry in saver.alist({"configurable": {"thread_id": source}})]
+    saved = next(entry for entry in history if any(
+        channel == "nodes" and node_id in result for _, channel, result in entry.pending_writes or ()
+    ))
+    run_id = new_id()
+    config = await saver.aput(
+        {"configurable": {"thread_id": run_id, "checkpoint_ns": ""}},
+        saved.checkpoint, saved.metadata, saved.checkpoint["channel_versions"],
+    )
+    writes = {}
+    for task_id, channel, value in saved.pending_writes:
+        writes.setdefault(task_id, []).append((channel, value))
+    for task_id, task_writes in writes.items():
+        await saver.aput_writes(config, task_writes, task_id)
+    async with SessionLocal() as session:
+        session.add(Run(id=run_id, thread_id=run_id, status="interrupted", graph=graph, input={"question": "随便"}))
+        await session.commit()
+    return run_id
+
+
+@pytest.mark.parametrize("endpoint", ["resume", "continue"])
+@pytest.mark.parametrize(("last", "remaining"), [("prep", ["lp", "out"]), ("lp", ["out"])])
+async def test_restart_between_task_result_and_next_checkpoint(client, endpoint, last, remaining):
+    run_id = await _interrupted_after_writes(last)
+    body = {"response": None} if endpoint == "resume" else {}
+    response = await client.post(f"/api/runs/{run_id}/{endpoint}", json=body)
+    assert response.status_code == 200, response.text
+    assert await _wait(run_id, ("succeeded", "failed")) == "succeeded"
+    assert await _node_starts(run_id) == remaining
+    events = (await client.get(f"/api/runs/{run_id}/events")).json()
+    receipts = [event["data"] for event in events if event["type"] == "run.resumed"]
+    assert len(receipts) == 1 and receipts[0]["checkpoint_completed"] == [last]
+    assert not any(event["type"] == "node.finished" and event["node_id"] == last for event in events)
+    async with SessionLocal() as session:
+        run = await session.get(Run, run_id)
+        assert run.output == {"结果": "备好了"}
+        assert run.manifest_hash
+
+
+@pytest.mark.parametrize("endpoint", ["resume", "continue"])
+async def test_restart_after_terminal_writes_does_not_run_again(client, endpoint):
+    run_id = await _interrupted_after_writes("out")
+    body = {"response": None} if endpoint == "resume" else {}
+    response = await client.post(f"/api/runs/{run_id}/{endpoint}", json=body)
+    assert response.status_code == 409
+    assert "断点" in response.json()["detail"]
+    assert await _node_starts(run_id) == []
 
 
 def test_topology_ignores_config_but_not_structure():

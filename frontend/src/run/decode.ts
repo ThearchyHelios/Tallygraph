@@ -283,6 +283,12 @@ export interface Ending {
   drive: NodeState
 }
 
+/** 断点回执只确认写完的节点。未列出的步骤继续按原事件展示。 */
+export function checkpointCompleted(event: RunEvent): string[] {
+  const ids = event.type === 'run.resumed' && event.data?.checkpoint_completed
+  return Array.isArray(ids) ? ids.filter((id): id is string => typeof id === 'string') : []
+}
+
 /**
  * 这条事件是不是一个结局；不是就返回 null。
  *
@@ -2001,6 +2007,13 @@ export function createRunDecoder(opts?: DecodeOptions): RunDecoder {
       case 'run.resumed': {
         const resumed = type === 'run.resumed' || !!d.resumed
         if (type === 'run.resumed') resumedActor = d.actor
+        for (const id of checkpointCompleted(event)) {
+          const step = nodeSteps.get(id)
+          if (step?.status !== 'suspended') continue
+          step.status = 'done'
+          const last = execOf(id)
+          if (last?.status === 'suspended') last.status = 'done'
+        }
         // 恢复一次会紧挨着发两条：run.resumed 和 run.started(resumed=true)。
         // 说两遍"继续运行"会让人以为恢复了两次。
         //

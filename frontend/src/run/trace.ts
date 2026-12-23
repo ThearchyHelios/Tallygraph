@@ -1,5 +1,5 @@
 import type { RunEvent, RunStatus } from '../types'
-import { endingOf, nextPhase, type Ending } from './decode'
+import { checkpointCompleted, endingOf, nextPhase, type Ending } from './decode'
 import { applyDerived, type GraphLike } from './derive'
 
 /**
@@ -36,6 +36,8 @@ export interface Segment {
   kind: 'run' | 'wait' | 'retry' | 'dispatch' | 'member'
   /** 开着时是 running / waiting；闭合后是这一段的结局 */
   status: NodeState
+  /** 关停时只看到了挂起，恢复时才从断点知道这一段已完成。 */
+  confirmedAt?: number
   /** 循环第几轮（从 1 数）；成员段、调度段是协作的第几轮 */
   iteration?: number
   agent?: string
@@ -492,6 +494,15 @@ export function foldEvent(t: Trace, ev: RunEvent): Trace {
     case 'run.started':
     case 'run.resumed': {
       if (type === 'run.resumed') {
+        for (const id of checkpointCompleted(ev)) {
+          const prev = next.nodes[id]
+          if (prev?.state !== 'suspended') continue
+          const index = prev.segments.findLastIndex((s) => s.kind === 'run')
+          if (index < 0 || prev.segments[index].status !== 'suspended') continue
+          const n = node(id)
+          patchSeg(n, index, { status: 'done', confirmedAt: at })
+          n.state = 'done'
+        }
         // 人已经答过了：等人的那段闭合，等待节点回到"在跑"。紧接着 LangGraph 会
         // 对它重发 node.started——那是同一次执行接着走，这里先把段接上，
         // 那条重放进来时看到开着的段就不会再算一次
@@ -1017,7 +1028,7 @@ export function project(t: Trace, at: number): Projection {
           state = 'running'
           elapsedMs = at - s.start
         } else {
-          state = stateAfter(s)
+          state = s.confirmedAt != null && at < s.confirmedAt ? 'suspended' : stateAfter(s)
           elapsedMs = s.end - s.start
         }
       }

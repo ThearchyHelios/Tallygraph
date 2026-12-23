@@ -306,6 +306,35 @@ await section('分支落空', async () => {
   check('循环跑完所有节点都走到了', !Object.values(loop.nodes).some((n) => n.state === 'unreached'))
 })
 
+await section('服务重启后从断点确认已完成的节点', async () => {
+  const ev = (seq, type, node_id, data = {}) => ({ seq, type, node_id, ts: 2000 + seq, data })
+  const stopped = [
+    ev(1, 'run.started', null, { nodes: 3 }),
+    ev(2, 'node.started', 'prepare'), ev(3, 'node.started', 'other'),
+    ev(4, 'log', null, { level: 'warn', code: 'server_shutdown' }),
+  ]
+  const resumed = [...stopped,
+    ev(5, 'run.resumed', null, { checkpoint_completed: ['prepare', 'unknown'] }),
+    ev(6, 'run.started', null, { resumed: true }), ev(7, 'node.started', 'result'),
+  ]
+  const before = run(stopped)
+  const after = run(resumed)
+  check('回执只确认已写入的节点，原有执行次数和时间段不变',
+    after.nodes.prepare.state === 'done' && after.nodes.prepare.count === 1
+    && after.nodes.prepare.segments.length === 1
+    && after.nodes.prepare.segments[0].end === before.nodes.prepare.segments[0].end)
+  check('没有回执的仍挂起，不新增未知节点', after.nodes.other.state === 'suspended' && !after.nodes.unknown)
+  check('回放到恢复前仍显示挂起，恢复后才计入完成',
+    project(after, 2004500).nodes.prepare.state === 'suspended' && project(after, 2005500).nodesDone === 1)
+  const steps = flat(decode.decodeRun(resumed))
+  const step = steps.find((s) => s.kind === 'node' && s.nodeId === 'prepare')
+  check('时间线与航迹一致，完成状态只落到已确认的执行',
+    step?.status === 'done' && step.execs.at(-1).status === 'done'
+    && steps.find((s) => s.kind === 'node' && s.nodeId === 'other')?.status === 'suspended')
+  check('旧记录没有回执时不推定已完成',
+    run([...stopped, ev(5, 'run.resumed', null)]).nodes.prepare.state === 'suspended')
+})
+
 await section('终态清扫', async () => {
   const ev = (seq, type, node_id, data = {}) => ({ seq, type, node_id, ts: 2000 + seq, data })
   const team = [
