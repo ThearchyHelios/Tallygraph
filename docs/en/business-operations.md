@@ -45,3 +45,9 @@ Replay the active and proposed versions over the same dates and objects in full 
 Search by business name or alias in Metrics. Compare uses, exceptions, source, version and owner. Copy the current link to return to a selection or comparison. Bringing a metric to chat requires sending the question. Tracking requires setting a scope and rule. Submit feedback, review guidance or open the authorized source editor.
 
 Compare two namesakes, propose a change and switch to a reviewer. Opening a stale link should request a fresh selection. The previous definitions route is still available.
+
+## Reviewing everyday settings
+
+Watch details explain the scope, baseline, trigger, recovery, schedule and notifications. Active checks and external delivery are shown separately. Choose a daily, weekly or monthly schedule. Expand advanced controls for custom expressions and diagnosis limits.
+
+Change just the time, save a new version and compare the summaries before replay. With scheduled checks off, data updates may still trigger checks. Disabling both leaves only manual checks.

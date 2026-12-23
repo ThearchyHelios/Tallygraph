@@ -20,6 +20,9 @@ import { monitoringApi } from '../../api/monitoring'
 import { periodLabel, scheduleFor, watchExample } from './metricRules'
 import { buildDraftConfigFromForm, defaultsFor, hasSecondThreshold, isRange, watchForm, watchFormError, type WatchFormState } from './watchForm'
 import { get } from '../../api/http'
+import { useAuth, atLeast, loginOn } from '../../store/auth'
+import { WatchSchedule } from './WatchSchedule'
+import { baselines, WatchSummary, conditionText } from './WatchSummary'
 import type {
   MonitoringObservation,
   MonitoringWatch,
@@ -93,26 +96,18 @@ function ScheduleCoverage({ coverage, busy, onRetry }: {
   )
 }
 
-const BASELINE_OPTIONS = [
-  { value: 'same_weekday_prev_week', label: '上周同日比较（lag=7）' },
-  { value: 'same_weekday_median', label: '历史同星期中位数（抗噪）' },
-  { value: 'period_over_period', label: '环比上期变化' },
-  { value: 'rolling_median_mad', label: '滚动中位数（历史规则）' },
-  { value: 'rolling_baseline', label: '滚动中位数 + MAD 稳健基准' },
-  { value: 'yoy_same_period', label: '同比去年同期' },
-  { value: 'fixed_threshold', label: '固定绝对阈值' },
-]
-
 const INV_MODES = [
-  { value: 'deterministic', label: 'Deterministic（纯确定性 · 0 模型调用）' },
-  { value: 'ai_assisted', label: 'AI Assisted（确定性核算 + AI 证据解读）' },
-  { value: 'autonomous', label: 'Autonomous（受控预算 AI 自主规划调查）' },
+  { value: 'deterministic', label: '仅按规则核算' },
+  { value: 'ai_assisted', label: '按规则核算，由 AI 解读证据' },
+  { value: 'autonomous', label: '允许 AI 在限额内规划调查' },
 ]
 
 type DefinitionSelection = {metric_key: string; name: string; caption: string; edition: number; ref: string}
 
 export function MonitoringWatchesPage() {
   const navigate = useNavigate()
+  const me = useAuth(s => s.me)
+  const advanced = !loginOn(me) || atLeast(me, 'builder')
   const [searchParams, setSearchParams] = useSearchParams()
   const [watches, setWatches] = useState<MonitoringWatch[]>([])
   const [metrics, setMetrics] = useState<SemanticMetricSummary[]>([])
@@ -310,6 +305,7 @@ export function MonitoringWatchesPage() {
     }
   }
 
+  const metricFor = (w: MonitoringWatch) => metrics.find(m => m.key === (w.active_version_detail?.metric_key ?? w.metric_key))
   const selectedMetricObj = metrics.find(m => m.key === form.metric_key)
   const pending = (nlResult?.ambiguities ?? []).filter(a => !['metric_key', 'scope'].includes(a.field))
   const needsConfirmation = !!nlResult && (!selectedMetricObj || pending.some((_, i) => !confirmed.includes(i)) || !confirmed.includes(-1))
@@ -448,8 +444,8 @@ export function MonitoringWatchesPage() {
 
   return (
     <MonitoringLayout
-      title="智能监控 · 指标跟踪管理"
-      subtitle="版本化配置管理 · 支持自然语言起草、表单配置、历史回放验证、静默观察与版本回退"
+      title="我的监控"
+      subtitle="查看检查到哪一期、异常条件和提醒状态。修改后先用历史数据验证，再切换生效。"
       hasDemoData={watches.some((w) => w.name.startsWith('[合成演示]'))}
       onRefresh={() => void loadList()}
       actions={
@@ -511,9 +507,9 @@ export function MonitoringWatchesPage() {
                     <WatchStateBadge state={w.state} />
                   </div>
                   <div className="mt-1 flex flex-wrap items-center gap-2 text-2xs text-dim">
-                    <span className="mono">{w.metric_key}</span>
+                    <span>{metricFor(w)?.name || (advanced ? w.metric_key : '指标暂不可用')}</span>
                     <span>v{w.active_version ?? w.latest_version}</span>
-                    {w.watermark_period && <span className="tnum">水位 {w.watermark_period}</span>}
+                    {w.watermark_period && <span className="tnum">已检查至 {w.watermark_period}</span>}
                   </div>
                 </button>
               ))
@@ -547,7 +543,7 @@ export function MonitoringWatchesPage() {
                           }}
                         >
                           <Activity size={11} />
-                          {health.definition_drifted ? '口径已漂移'
+                          {health.definition_drifted ? '口径已改，需复核'
                             : health.schedule_coverage?.pending_due_at || health.schedule_coverage?.missing_records
                               ? coverageState[health.schedule_coverage.state]
                               : health.healthy ? '运行健康' : '存在异常'}
@@ -556,9 +552,9 @@ export function MonitoringWatchesPage() {
                     </div>
                     <p className="mt-1 text-xs text-dim">{detail.description || '未填写说明'}</p>
                     <div className="mt-2 flex flex-wrap items-center gap-3 text-2xs text-faint tnum">
-                      <span>指标：<b className="mono text-fg">{detail.metric_key}</b></span>
-                      <span>生效版本：v{detail.active_version ?? '未激活'} / 最新 v{detail.latest_version}</span>
-                      <span>最新水位：{detail.watermark_period ?? '尚无'}</span>
+                      <span>指标 <b className="text-fg">{metricFor(detail)?.name || (advanced ? detail.metric_key : '暂不可用')}</b></span>
+                      <span>生效版本 {detail.active_version ? 'v' + detail.active_version : '未启用'} / 最新 v{detail.latest_version}</span>
+                      <span>已检查至 {detail.watermark_period ?? '尚无'}</span>
                       {detail.next_check_at && <span>下次计划：{formatDateTime(detail.next_check_at)}</span>}
                     </div>
                   </div>
@@ -663,7 +659,7 @@ export function MonitoringWatchesPage() {
               <div className="flex gap-1 border-b px-5">
                 {[
                   { k: 'overview', l: '生效规则与健康状态' },
-                  { k: 'versions', l: `不可变版本历史 (${versions.length})` },
+                  { k: 'versions', l: `版本记录 (${versions.length})` },
                   { k: 'observations', l: `历史观察记录 (${observations.length})` },
                 ].map((t) => (
                   <button
@@ -684,39 +680,11 @@ export function MonitoringWatchesPage() {
               <div className="p-5">
                 {detailTab === 'overview' && (
                   <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-                    <div className="rounded-lg border bg-elev/40 p-3.5 text-xs">
-                      <h3 className="font-semibold text-fg">当前规则与预算快照</h3>
-                      <dl className="mt-2.5 grid grid-cols-[96px_minmax(0,1fr)] gap-y-1.5 text-2xs">
-                        <dt className="text-faint">作用范围</dt>
-                        <dd className="mono break-all text-fg">
-                          {JSON.stringify((detail.active_version_detail ?? detail.latest_version_detail)?.scope ?? detail.draft_config?.scope ?? {})}
-                        </dd>
-                        <dt className="text-faint">基准模型</dt>
-                        <dd className="mono break-all text-fg">
-                          {JSON.stringify((detail.active_version_detail ?? detail.latest_version_detail)?.baseline ?? detail.draft_config?.baseline ?? {})}
-                        </dd>
-                        <dt className="text-faint">触发规则</dt>
-                        <dd className="mono break-all text-fg">
-                          {JSON.stringify((detail.active_version_detail ?? detail.latest_version_detail)?.rule ?? detail.draft_config?.rule ?? {})}
-                        </dd>
-                        <dt className="text-faint">调查模式与预算</dt>
-                        <dd className="mono break-all text-fg">
-                          {JSON.stringify((detail.active_version_detail ?? detail.latest_version_detail)?.budget ?? detail.draft_config?.budget ?? {})}
-                        </dd>
-                        <dt className="text-faint">调度计划</dt>
-                        <dd className="mono break-all text-fg">
-                          {JSON.stringify((detail.active_version_detail ?? detail.latest_version_detail)?.schedule ?? detail.draft_config?.schedule ?? {})}
-                        </dd>
-                        <dt className="text-faint">独立核验要求</dt>
-                        <dd className="text-fg">
-                          {(detail.active_version_detail ?? detail.latest_version_detail)?.require_verified_trust ? '强制要求独立复算可信' : '允许观测级记录'}
-                        </dd>
-                      </dl>
-                    </div>
+                    <WatchSummary watch={detail} metric={metricFor(detail)} advanced={advanced} />
 
                     {health && (
                       <div className="rounded-lg border bg-elev/40 p-3.5 text-xs">
-                        <h3 className="font-semibold text-fg">监控运行健康指标</h3>
+                        <h3 className="font-semibold text-fg">检查进展</h3>
                         <dl className="mt-2.5 grid grid-cols-[120px_1fr] gap-y-1.5 text-2xs tnum">
                           <dt className="text-faint">累计有效观察</dt>
                           <dd className="text-fg">{health.total_observations} 条</dd>
@@ -724,16 +692,20 @@ export function MonitoringWatchesPage() {
                           <dd className="text-fg">{health.quality_blocked_count} 条</dd>
                           <dt className="text-faint">尚在跟踪的异常</dt>
                           <dd className="text-fg">{health.open_incident_count} 条</dd>
-                          <dt className="text-faint">待闭环事项</dt>
+                          <dt className="text-faint">待处理事项</dt>
                           <dd className="text-fg">{health.followup_count} 条，其中待复核 {health.pending_review_count} 条</dd>
-                          <dt className="text-faint">口径指纹漂移</dt>
+                          <dt className="text-faint">口径变更</dt>
                           <dd className={health.definition_drifted ? 'text-[var(--err)] font-medium' : 'text-[var(--ok)]'}>
-                            {health.definition_drifted ? '已漂移（须重新核准版本）' : '一致（无漂移）'}
+                            {health.definition_drifted ? '有变更，请复核新版本' : '无变更'}
                           </dd>
                           <dt className="text-faint">判定分布</dt>
-                          <dd className="mono text-dim">{JSON.stringify(health.by_gate_status)}</dd>
+                          <dd className="flex flex-wrap gap-2 text-dim">{Object.keys(health.by_gate_status).length ?
+                            Object.entries(health.by_gate_status).map(([label, count]) =>
+                              <span key={label}><GateBadge status={label} /> {count} 条</span>) : '暂无记录'}</dd>
                           <dt className="text-faint">可信度分布</dt>
-                          <dd className="mono text-dim">{JSON.stringify(health.by_trust_level)}</dd>
+                          <dd className="flex flex-wrap gap-2 text-dim">{Object.keys(health.by_trust_level).length ?
+                            Object.entries(health.by_trust_level).map(([label, count]) =>
+                              <span key={label}><TrustBadge level={label} compact /> {count} 条</span>) : '暂无记录'}</dd>
                         </dl>
                         {health.schedule_coverage && (
                           <ScheduleCoverage
@@ -750,7 +722,7 @@ export function MonitoringWatchesPage() {
                 {detailTab === 'versions' && (
                   <div className="flex flex-col gap-2.5">
                     {versions.length === 0 ? (
-                      <div className="py-8 text-center text-xs text-faint">尚未冻结任何不可变版本</div>
+                      <div className="py-8 text-center text-xs text-faint">尚未保存过配置版本</div>
                     ) : (
                       versions.map((v) => (
                         <div key={v.id} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border bg-elev/40 px-4 py-3 text-xs">
@@ -771,7 +743,11 @@ export function MonitoringWatchesPage() {
                             </div>
                             <p className="mt-1 text-2xs text-dim">{v.note || '无版本备注'}</p>
                             <div className="mt-1 mono text-[11px] text-faint">
-                              口径指纹 {v.definition_hash.slice(0, 12)} · 规则 {JSON.stringify(v.rule)}
+                              {conditionText(watchForm({...detail, draft_config: {...v}}, metricFor(detail)?.unit), metricFor(detail)?.unit ?? '')}
+                              {advanced && <details className="mt-1">
+                                <summary className="cursor-pointer">查看规则原文</summary>
+                                <p>口径指纹 {v.definition_hash.slice(0, 12)} · 规则 {JSON.stringify(v.rule)}</p>
+                              </details>}
                             </div>
                           </div>
                           <div className="flex items-center gap-2">
@@ -924,7 +900,7 @@ export function MonitoringWatchesPage() {
               onClick={() => void handleSaveWatch(true)}
             >
               <Save size={13} />
-              {saving ? '保存中…' : '保存不可变版本（准备回放）'}
+              {saving ? '保存中…' : '保存新版本并准备回放'}
             </button>
           </>
         }
@@ -1074,7 +1050,7 @@ export function MonitoringWatchesPage() {
               </div>
               <div>
                 <label className="mb-1 block text-2xs font-medium text-dim">
-                  受管语义指标 *{selectedMetricObj ? ` · 单位 ${selectedMetricObj.unit || '无'} · ${form.grain === 'month' ? '按月' : form.grain === 'week' ? '按周' : '按日'}` : ''}
+                  跟踪指标 *{selectedMetricObj ? ` · 单位 ${selectedMetricObj.unit || '无'} · ${form.grain === 'month' ? '按月' : form.grain === 'week' ? '按周' : '按日'}` : ''}
                 </label>
                 <select
                   className="field"
@@ -1095,7 +1071,7 @@ export function MonitoringWatchesPage() {
                   <option value="">请选择指标…</option>
                   {metrics.map((m) => (
                     <option key={m.key} value={m.key}>
-                      {m.name} ({m.key})
+                      {m.name}{m.unit && ' · ' + m.unit}{advanced ? ' (' + m.key + ')' : m.description ? ' · ' + m.description : ''}
                     </option>
                   ))}
                 </select>
@@ -1108,7 +1084,7 @@ export function MonitoringWatchesPage() {
                   scope={form.scope}
                   explicitAllScope={form.explicitAllScope}
                   monitoringTarget={form.monitoringTarget}
-                  allowAdvancedJson={true}
+                  allowAdvancedJson={advanced}
                   onChange={({ scope, explicitAllScope, monitoringTarget, scopeError }) =>
                     setForm((prev) => ({
                       ...prev,
@@ -1121,7 +1097,7 @@ export function MonitoringWatchesPage() {
                 />
               </div>
               <div>
-                <label className="mb-1 block text-2xs font-medium text-dim">对比基准模型</label>
+                <label className="mb-1 block text-2xs font-medium text-dim">与什么比较</label>
                 <select
                   className="field"
                   aria-label="对比基准模型"
@@ -1133,7 +1109,7 @@ export function MonitoringWatchesPage() {
                       direction: fixed && form.direction === 'both' ? 'down' : form.direction})
                   }}
                 >
-                  {BASELINE_OPTIONS.filter(o => o.value !== 'rolling_median_mad' || form.baseline_kind === o.value).filter(o =>
+                  {baselines.filter(o => o.value !== 'rolling_median_mad' || form.baseline_kind === o.value).filter(o =>
                     form.grain === 'day' || !o.value.startsWith('same_weekday') || o.value === form.baseline_kind,
                   ).map((o) => (
                     <option key={o.value} value={o.value === 'period_over_period' && form.baseline_kind === 'previous_period' ? 'previous_period' : o.value}>
@@ -1141,15 +1117,6 @@ export function MonitoringWatchesPage() {
                     </option>
                   ))}
                 </select>
-              </div>
-              <div>
-                <label className="mb-1 block text-2xs font-medium text-dim">调度 Cron（{form.timezone}）</label>
-                <input
-                  className="field mono"
-                  aria-label="调度 Cron"
-                  value={form.cron}
-                  onChange={(e) => setForm({ ...form, cron: e.target.value })}
-                />
               </div>
               <div>
                 {form.baseline_kind === 'fixed_threshold' ? <label className="block text-2xs font-medium text-dim">
@@ -1245,8 +1212,21 @@ export function MonitoringWatchesPage() {
                   />
                 </div>
               </div>
+              <WatchSchedule form={form} update={setForm} />
+              <details className="sm:col-span-2 rounded-lg border p-3" data-testid="watch-advanced">
+              <summary className="cursor-pointer font-medium">高级设置 · 调查、核验和资源限额</summary>
+              <div className="mt-3 grid gap-3 sm:grid-cols-2">
               <div>
-                <label className="mb-1 block text-2xs font-medium text-dim">AI 自主调查模式</label>
+                <label className="mb-1 block text-2xs font-medium text-dim">调度 Cron（{form.timezone}）</label>
+                <input
+                  className="field mono"
+                  aria-label="调度 Cron"
+                  value={form.cron}
+                  onChange={(e) => setForm({ ...form, cron: e.target.value, frequency: undefined })}
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-2xs font-medium text-dim">异常调查方式</label>
                 <select
                   className="field"
                   value={form.investigation_mode}
@@ -1322,15 +1302,12 @@ export function MonitoringWatchesPage() {
                     />
                     强制要求独立复算可信
                   </label>
-                  <label className="inline-flex items-center gap-2 text-xs text-fg">
-                    <input
-                      type="checkbox"
-                      checked={form.on_data_update}
-                      onChange={(e) => setForm({ ...form, on_data_update: e.target.checked })}
-                    />
-                    数据更新/补传事件自动触发检查
-                  </label>
                 </div>
+              </div>
+              </div>
+              </details>
+              <div className="sm:col-span-2 flex flex-wrap items-center justify-between gap-2">
+                <p className="text-dim">保存后仍需选择生效版本。外部提醒需另行核对。</p>
                 <button
                   type="button"
                   className="btn btn-xs"
@@ -1338,7 +1315,7 @@ export function MonitoringWatchesPage() {
                   disabled={previewBusy || saving || !!error}
                   onClick={() => void checkDraft(draftConfig())}
                 >
-                  {previewBusy ? '预览中…' : '预览受影响对象与触发计划'}
+                  {previewBusy ? '预览中…' : '预览检查范围和时间'}
                 </button>
               </div>
               {draftPreview && (
@@ -1350,7 +1327,7 @@ export function MonitoringWatchesPage() {
                     <span className={clsx('font-semibold', draftPreview.valid ? 'text-[var(--ok)]' : 'text-[var(--err)]')}>
                       {draftPreview.valid ? '配置校验通过 · 受影响对象预览' : `配置存在 ${draftPreview.issues.length} 项阻断问题`}
                     </span>
-                    <span className="text-faint">外部通知默认关闭（静默观察）</span>
+                    <span className="text-faint">预览不发送外部提醒</span>
                   </div>
                   {draftPreview.has_reconcile_spec != null && (
                     <div className="flex flex-wrap gap-3 text-2xs text-dim" data-testid="watch-rule-origin">

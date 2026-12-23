@@ -1,4 +1,5 @@
 import type { MonitoringTargetConfig, MonitoringWatch, SemanticMetricSummary } from '../../api/monitoring'
+import { freqProblem, type Freq } from '../../lib/freq'
 import { changeUnit, scheduleFor } from './metricRules'
 
 type Config = Record<string, unknown>
@@ -14,6 +15,7 @@ export type WatchFormState = {
   scopeError: string | null
   monitoringTarget: MonitoringTargetConfig
   cron: string
+  frequency?: Freq
   on_data_update: boolean
   baseline_kind: string
   direction: 'down' | 'up' | 'both'
@@ -133,7 +135,10 @@ function revisedRule(f: WatchFormState, previous: Config) {
       if (primary) rule.lower = f.threshold
       if (secondary) rule.upper = f.upper
     } else {
-      if (primary) rule.threshold = f.threshold
+      if (primary) {
+        if (rule.value != null && rule.threshold == null) rule.value = f.threshold
+        else rule.threshold = f.threshold
+      }
       if (recovery && f.recover_threshold !== '') rule.recover_value = f.recover_threshold
     }
   } else {
@@ -180,6 +185,10 @@ export function watchFormError(f: WatchFormState): string {
   if (!Object.keys(f.scope).length && !f.explicitAllScope) return '请选择业务对象，或点击「设为全量范围」。'
   if (f.monitoringTarget.mode !== 'overall' && !f.monitoringTarget.split_by.length) return '请选择要逐个检查的对象类型。'
   if (!['day', 'week', 'month'].includes(f.grain)) return '请选择支持按日、周或月跟踪的指标。'
+  if (f.frequency) {
+    const problem = freqProblem(f.frequency)
+    if (problem) return problem
+  }
   if (f.cron && !f.cron.trim()) return '请填写有效的检查时间。'
   const fixed = f.baseline_kind === 'fixed_threshold'
   const toleratesEmpty = !comparisonChanged(f) && f.original?.form.threshold === '' && record(f.original.config.rule).z_threshold != null
