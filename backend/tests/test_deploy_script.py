@@ -140,6 +140,7 @@ def deploy(tmp_path):
 
 
 @pytest.mark.parametrize("args", [["bogus"], ["start", "--postgres"], ["upgrade", "--postgres"], ["status", "--postgres"],
+                                  ["backup"], ["restore"], ["verify-backup"], ["backup", "a", "b"],
                                   ["upgrade", "--sqlite"], ["install", "--postgres", "--sqlite"],
                                   ["install", "--sqlite", "--postgres"],
                                   ["restart", "--all"],
@@ -156,6 +157,28 @@ def test_help_lists_the_postgres_commands(deploy):
     for word in ("install [--postgres | --sqlite]", "migrate-to-postgres", "restart [--postgres]", "logs [-f] [--tail N] [--postgres]",
                  "DEPLOY_<名字>"):
         assert word in out.stdout
+
+
+def test_site_backup_refuses_existing_and_nested_destinations_before_stopping(deploy):
+    deploy("install")
+    link = deploy.root / "alias"
+    link.symlink_to(deploy.data, target_is_directory=True)
+    for path in (deploy.pkg, link / "backup"):
+        out = deploy("backup", str(path), ok=False)
+        assert out.returncode and ("必须是全新" in out.stderr or "不能互相包含" in out.stderr)
+        assert not any(a[0] == "stop" for a in deploy.calls())
+        assert not (deploy.data / "backup").exists()
+
+
+def test_site_backup_failure_resumes_the_app_and_never_marks_the_copy_complete(deploy):
+    deploy("install")
+    target = deploy.root / "备份 with spaces"
+    out = deploy("backup", str(target), ok=False, FAKE_PGDUMP_FAIL="1")
+    assert out.returncode and "synthetic backup failure" in out.stderr
+    assert not (target / "manifest.json").exists()
+    calls = deploy.calls()
+    assert index_of(calls, is_cmd("stop", APP)) < index_of(calls, is_cmd("start", APP))
+    assert all(c["state"] == "running" for c in deploy.containers().values())
 
 
 # --------------------------------------------------------------------------

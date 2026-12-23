@@ -199,6 +199,8 @@ def run_oneoff(state: dict, opts: dict, image: str, command: list[str]) -> int:
         return 0
     if entry == "chown":
         return 0
+    if entry == "pg_dump" and os.environ.get("FAKE_PGDUMP_FAIL"):
+        fail("pg_dump: synthetic backup failure")
     if entry == "mkdir":
         for a in command:
             if not a.startswith("-"):
@@ -266,6 +268,14 @@ def main(argv: list[str]) -> int:
         return 0
 
     if cmd == "container" and args[:1] == ["inspect"]:
+        if args[1:2] == ["-f"] and args[-1] in state["containers"]:
+            if args[2] == "{{.Id}}":
+                print(args[-1])
+                return 0
+            if args[2] == "{{.HostConfig.AutoRemove}}":
+                print("false")
+                return 0
+            unknown(argv)
         return 0 if args[1] in state["containers"] else 1
 
     if cmd == "inspect":

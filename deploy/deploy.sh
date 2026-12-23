@@ -34,6 +34,9 @@ usage() {
   migrate-to-postgres
                      将 SQLite 部署切到内置 PostgreSQL。停服务、备份、严格核对和导入，应用库和断点库通过读写检查后
                      才记下切换。失败时恢复旧部署并保留 SQLite 库文件。
+  backup <新目录>    备份内置 PostgreSQL 和数据目录，短暂停止应用并自动重启。
+  verify-backup <目录>  检查整站备份的文件校验和与数据库归档目录。
+  restore <备份目录>  恢复到新站点，需指定未使用的容器名、端口和不存在的 DATA_DIR。
   start | stop       启动 / 停止。内置 PostgreSQL 时先起库、等它就绪再起服务；停的时候先停服务再停库。
   restart [--postgres]
                      重启服务（库停着的话先把库起来）。--postgres：内置 PostgreSQL 也一起重启（先停服务、再停库，
@@ -62,6 +65,7 @@ bad_arg() { printf '认不出的参数：%s\n\n' "$1" >&2; usage >&2; exit 2; }
 # ---------------------------------------------------------------------------
 # 参数：先认完再干活，认不出的直接报错
 # ---------------------------------------------------------------------------
+BACKUP_PATH=""
 CMD="install"
 FOLLOW=""
 TAIL="200"
@@ -78,6 +82,9 @@ if [ $# -gt 0 ]; then
   esac
 fi
 case "$CMD" in
+  backup|verify-backup|restore)
+    [ "$#" = 1 ] && [ -n "$1" ] && [[ "$1" != -* ]] || bad_arg "$CMD 需要一个目录参数"
+    BACKUP_PATH="$1"; shift ;;
   install|upgrade|migrate-to-postgres|start|stop|restart|status|logs|uninstall) ;;
   *) printf '认不出的子命令：%s\n\n' "$CMD" >&2; usage >&2; exit 2 ;;
 esac
@@ -1441,7 +1448,149 @@ cmd_uninstall() {
   fi
 }
 
+# 独立的整站备份。升级前的自动备份只备数据库，不能拿来恢复整个站点。
+site_init() {
+  check_docker; check_arch; read_env; ensure_image; ensure_pg_image
+  case "$BACKUP_PATH" in ''|*:*|*$'\n'*) die "请指定不含冒号和换行的本地备份目录" ;; esac
+}
+
+# 新目录的父目录须存在。/data 与 /backup 在容器里是两个别名，宿主上还要排除嵌套。
+site_new_path() {
+  local path="$1" other="$2" parent
+  [ ! -e "$path" ] && [ ! -L "$path" ] || die "目标目录必须是全新的：$path"
+  parent="$(cd -P -- "$(dirname -- "$path")" && pwd -P)" || die "请先创建目标目录的上级目录"
+  SITE_NEW="${parent%/}/$(basename -- "$path")"
+  case "$SITE_NEW:$other" in *$'\n'*) die "目录名不能含换行" ;; esac
+  case "$SITE_NEW" in *:*) die "目录名不能含冒号" ;; esac
+  case "$SITE_NEW/" in "$other/"*) die "数据目录和备份目录不能互相包含" ;; esac
+  case "$other/" in "$SITE_NEW/"*) die "数据目录和备份目录不能互相包含" ;; esac
+}
+
+# 从实际运行的容器获得应用配置摘要。只保留摘要，恢复时允许改变路径、实例名和端口。
+site_profile() {
+  local code='import hashlib, json, os, sys
+from pathlib import Path
+env = {k.upper(): v for k, v in os.environ.items() if k.upper().startswith("AGENTLAB_") and v}
+if env.pop("AGENTLAB_DATABASE_URL", "") != sys.argv[1] or env.get("AGENTLAB_CHECKPOINT_URL") or env.get("AGENTLAB_DATABASE_DIRECT_URL"):
+    sys.exit("Expected the managed PostgreSQL database for both stores")
+if env.get("AGENTLAB_DATA_DIR") != "/data":
+    sys.exit("Unexpected application directory")
+if sys.argv[1] and not env.get("AGENTLAB_SECRET_KEY"):
+    key = Path("/data/.secret_key")
+    if key.is_symlink() or not key.is_file() or not key.read_bytes().strip():
+        sys.exit("Missing original application key")
+for key in ("AGENTLAB_REQUIRE_POSTGRES", "AGENTLAB_BUILD", "AGENTLAB_MICROVM_IMAGE", "AGENTLAB_WEB_DIST"):
+    env.pop(key, None)
+print(json.dumps({"version": 1, "settings": hashlib.sha256(json.dumps(env, sort_keys=True).encode()).hexdigest()}))'
+  if [ -n "${1:-}" ]; then
+    docker exec "$1" python -c "$code" "postgresql+asyncpg://$PG_USER@$POSTGRES_CONTAINER:5432/$PG_DB"
+  else
+    docker run --rm --network none --env-file "$ENV_FILE" --entrypoint python "$IMAGE" -c "$code" ""
+  fi
+}
+
+site_verify() {
+  [ -d "$BACKUP_PATH" ] && [ ! -L "$BACKUP_PATH" ] || die "备份目录无效"
+  BACKUP_PATH="$(cd -P -- "$BACKUP_PATH" && pwd -P)"
+  case "$BACKUP_PATH" in *:*) die "备份路径不能含冒号" ;; esac
+  local mount=(--rm --network none --user 0:0 -v "$BACKUP_PATH:/backup:ro")
+  docker run "${mount[@]}" --entrypoint python "$IMAGE" -m app.db.site_bundle verify >/dev/null \
+    || die "文件或数据库备份校验未通过"
+  docker run "${mount[@]}" --entrypoint pg_restore "$POSTGRES_IMAGE" --list /backup/agentlab.dump >/dev/null \
+    || die "无法读取 PostgreSQL 备份目录"
+  [ -f "$BACKUP_PATH/runtime.json" ] || die "缺少应用配置摘要"
+  say "数据库归档目录、文件清单和校验和均已验证"
+}
+
+cmd_verify_backup() {
+  site_init
+  site_verify
+}
+
+cmd_backup() (
+  site_init; require_container; locate_data
+  [ "$MODE" = builtin ] && [ -z "$EXTERNAL_DB" ] || die "整站备份仅适用于内置 PostgreSQL"
+  check_pg_is_ours; check_volume_is_ours strict
+  [ "$(container_state "$CONTAINER_NAME")" = running ] || die "请先启动应用并确认站点正常"
+  verify_app_database || die "应用库或断点库不可用"
+  local profile
+  # EXIT 在函数局部变量释放后执行，容器 ID 要保留在这个子 shell 中。
+  id="$(docker container inspect -f '{{.Id}}' "$CONTAINER_NAME")"
+  [ "$(docker container inspect -f '{{.HostConfig.AutoRemove}}' "$id")" = false ] || die "不能停用自动删除的容器"
+  profile="$(site_profile "$id")" || die "无法确认运行中的应用配置或密钥"
+  site_new_path "$BACKUP_PATH" "$DATA_ABS"
+  BACKUP_PATH="$SITE_NEW"
+  umask 077
+  mkdir "$BACKUP_PATH"
+  printf '%s\n' "$profile" > "$BACKUP_PATH/runtime.json"
+  say "暂停应用，备份内置 PostgreSQL 和整个文件目录"
+  trap 'docker start "$id" >/dev/null || warn "未能重启应用，请检查容器状态"' EXIT
+  docker stop -t 90 "$id" >/dev/null
+  [ "$(container_state "$id")" = exited ] || die "无法确认应用已经停止"
+  docker run --rm --network "$DOCKER_NETWORK" --user "$(image_user)" -v "$DATA_ABS:/data:ro" \
+    -e "PGPASSFILE=$PG_PASSFILE" --entrypoint pg_dump "$POSTGRES_IMAGE" \
+    -h "$POSTGRES_CONTAINER" -U "$PG_USER" -d "$PG_DB" -w -Fc --no-owner > "$BACKUP_PATH/agentlab.dump"
+  docker run --rm --network none --user 0:0 -v "$DATA_ABS:/data:ro" -v "$BACKUP_PATH:/backup" \
+    --entrypoint sh "$IMAGE" -ec 'python -m app.db.site_bundle pack && chown --reference=/backup /backup/data.tar /backup/manifest.json'
+  site_verify
+  docker start "$id" >/dev/null
+  trap - EXIT
+  wait_healthy "$id" && verify_app_database || die "备份已验证，但应用重启未通过检查"
+  say "整站备份已完成：${BACKUP_PATH}。请妥善保管备份和原 agentlab.env"
+)
+
+cmd_restore() (
+  site_init
+  [ -z "$EXTERNAL_DB" ] || die "请使用全新的内置 PostgreSQL 部署配置"
+  MODE=builtin; check_db_settings; configure_database
+  site_verify
+  local dest profile
+  profile="$(site_profile)" || die "无法核对应用配置"
+  [ -n "$profile" ] && [ "$profile" = "$(cat "$BACKUP_PATH/runtime.json")" ] \
+    || die "请沿用原 agentlab.env 中的应用设置和外部密钥，可另设部署名、数据目录和端口"
+  site_new_path "$DATA_PATH" "$BACKUP_PATH"
+  dest="$SITE_NEW"
+  if container_exists "$CONTAINER_NAME" || container_exists "$CONTAINER_NAME-previous" || container_exists "$POSTGRES_CONTAINER" || volume_exists "$POSTGRES_VOLUME" \
+      || docker network inspect "$DOCKER_NETWORK" >/dev/null 2>&1; then
+    die "恢复需要新的应用名、数据库容器名、数据卷和网络，现有资源不会覆盖"
+  fi
+  port_in_use "$HOST_PORT" && die "端口 $HOST_PORT 已被占用"
+  # 临时目录与最终目录同级。数据库导入完成前不发布任何文件，包括可能遗留的 SQLite 库。
+  DATA_ABS="$(mktemp -d "$(dirname -- "$dest")/.agentlab-restore.XXXXXXXX")"
+  say "恢复到临时目录 ${DATA_ABS}，核对通过后再启用"
+  docker run --rm --network none --user 0:0 -v "$BACKUP_PATH:/backup:ro" -v "$DATA_ABS:/data" \
+    --entrypoint sh "$IMAGE" -ec 'python -m app.db.site_bundle unpack && chmod 0711 /data'
+  pg_secrets
+  record_pg_state builtin || die "无法写入内置 PostgreSQL 部署标记"
+  docker volume create --label agentlab.role=pgdata --label "agentlab.deployment=$DEPLOY_ID" "$POSTGRES_VOLUME" >/dev/null
+  [ "$(volume_label "$POSTGRES_VOLUME" agentlab.deployment)" = "$DEPLOY_ID" ] || die "数据卷已被占用"
+  # 使用无网络、无应用客户端的临时库导入，只保留新数据卷。只读挂载密码文件。
+  temp_pg="$(docker run -d --rm --network none --stop-timeout 90 \
+    -e "POSTGRES_USER=$PG_USER" -e "POSTGRES_DB=$PG_DB" -e POSTGRES_PASSWORD_FILE=/run/agentlab/password \
+    -v "$POSTGRES_VOLUME:/var/lib/postgresql/data" -v "$DATA_ABS/.postgres/password:/run/agentlab/password:ro" \
+    --health-cmd "pg_isready -h 127.0.0.1 -U $PG_USER -d $PG_DB" --health-interval 3s --health-start-period 60s \
+    "$POSTGRES_IMAGE")"
+  trap 'docker stop "$temp_pg" >/dev/null || warn "请检查临时库容器状态"' EXIT
+  wait_healthy "$temp_pg" || die "临时 PostgreSQL 未就绪，保留临时目录和新数据卷供排查"
+  docker exec -i "$temp_pg" pg_restore -w -U "$PG_USER" -d "$PG_DB" --exit-on-error --single-transaction \
+    --no-owner --no-privileges < "$BACKUP_PATH/agentlab.dump" || die "数据库恢复失败，没有启用新站点"
+  docker stop "$temp_pg" >/dev/null
+  trap - EXIT
+  [ ! -e "$dest" ] && [ ! -L "$dest" ] || die "恢复目标已被占用"
+  mv -n "$DATA_ABS" "$dest"
+  [ ! -d "$DATA_ABS" ] || die "恢复目标已被占用，未替换已有目录"
+  DATA_ABS="$dest"
+  [ "$(state_value id)" = "$DEPLOY_ID" ] && [ "$(stored_state)" = builtin ] || die "恢复后的部署标记不正确"
+  container_exists "$CONTAINER_NAME" && die "应用容器名已被占用"
+  start_pg
+  decide_microvm
+  deploy_container
+)
+
 case "$CMD" in
+  backup) cmd_backup ;;
+  verify-backup) cmd_verify_backup ;;
+  restore) cmd_restore ;;
   install) cmd_install ;;
   upgrade) cmd_upgrade ;;
   migrate-to-postgres) cmd_migrate_to_postgres ;;

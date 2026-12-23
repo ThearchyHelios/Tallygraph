@@ -84,7 +84,7 @@ Docker Desktop 显示的路径可能与 WSL 的路径不同，脚本会通过容
 
 **停写并另做备份。** 等运行中的分析结束，停止其他写入进程。下面以 SQLite 站点为例，把 `old_data`
 改为刚填入的 `DATA_DIR`。备份目录应位于数据目录和两个包目录之外。单独保管密钥及备份。
-已用 PostgreSQL 的站点还需按下文的[内置 PostgreSQL](#内置-postgresql)说明在数据库仍运行时执行 `pg_dump`。
+已使用内置 PostgreSQL 的站点，请改用下文的[整站备份和恢复](#整站备份和恢复)。
 
 ```bash
 old_data=/home/alice/agentlab_data
@@ -106,7 +106,7 @@ cp ./agentlab.env "$backup/agentlab.env"
 
 ## 访问
 
-浏览器打开 deploy.sh 最后打印的地址，默认 `http://<这台机器的 IP>:8000`。
+浏览器打开 deploy.sh 最后打印的地址，标准包默认 `http://127.0.0.1:8080`，升级时沿用原配置的端口。
 端口改 `HOST_PORT`；只给本机用的话把 `BIND_ADDR` 改成 `127.0.0.1`。
 
 第一次打开就能用：内置的演示模型不需要 API Key，编排链路能完整走一遍。接入真实模型有两种方式：
@@ -116,11 +116,46 @@ cp ./agentlab.env "$backup/agentlab.env"
 
 注意：环境变量只在第一次启动（库里还没有任何模型接入）时导入，之后要改 Key 请到界面里改。
 
+## 整站备份和恢复
+
+内置 PostgreSQL 站点在运行中执行下列命令。备份期间会暂停应用，检查结束后自动重启。先结束正在进行的分析并停止其他写入者。
+备份目录必须在应用数据目录之外，使用全新的目录名，父目录须已存在。
+
+```bash
+backup="$HOME/agentlab-site-$(date +%Y%m%d-%H%M%S)"
+./deploy.sh backup "$backup"
+./deploy.sh verify-backup "$backup"
+```
+
+请整目录保管 `agentlab.dump`、`data.tar`、`manifest.json` 和 `runtime.json`。另外安全保存 `agentlab.env`。
+备份可能含有密钥和业务数据。校验能发现文件损坏，不能证明文件来源，请只从可信备份恢复。
+
+**恢复到全新站点。** 先停掉原服务，避免定时任务重复执行。另解压一份包并复制原来的 `agentlab.env`，
+保留原有应用设置和外部密钥，修改部署名称、数据目录和端口。示例如下。
+
+```ini
+CONTAINER_NAME=agentlab-restored
+DATA_DIR=~/agentlab_restored
+HOST_PORT=18081
+BIND_ADDR=127.0.0.1
+```
+
+如果手动配置了 `POSTGRES_CONTAINER`、`POSTGRES_VOLUME`、`DOCKER_NETWORK`，也需改为未占用的名称，
+或注释掉这三项，让脚本按新容器名生成。不要预先创建数据目录。在新包目录执行恢复并查看状态。
+
+```bash
+./deploy.sh restore "$backup"
+./deploy.sh status
+```
+
+脚本先校验配置摘要和备份，再向独立的新卷导入数据库，导入成功后才启用恢复目录。若恢复失败，保留原站点，
+核对终端提示的临时目录和新卷。恢复演练通过后，核对建模空间、附件、数据源和历史答复，再决定使用哪个站点。
+
 ## 数据和备份
 
 **使用 PostgreSQL 时，请同时备份数据库和整个数据目录。** 用 `pg_dump` 备份应用记录和执行断点。
 如果断点另设了数据库，也要备份那个库。SQLite 部署的应用库 `agentlab.db` 和断点库 `checkpoints.db` 在数据目录中。
-数据目录 `DATA_DIR`（默认是包目录下的 `data/`）还保存工件、上传文件、沙箱工作区和自动生成的加密密钥 `.secret_key`。
+数据目录 `DATA_DIR`（模板默认 `~/agentlab_data`）还保存工件、上传文件、沙箱工作区和自动生成的加密密钥 `.secret_key`。
 丢失密钥后无法解密已保存的数据库密码和 API Key。通过环境变量指定密钥的部署也要单独保管原密钥。
 请保留服务启动时建立的 `.agentlab-data` 标记，deploy.sh 据此识别数据目录。
 
@@ -132,7 +167,7 @@ cp ./agentlab.env "$backup/agentlab.env"
 这只是升级的保险，不代替下面的整目录备份：上传的原件和上传表格的各版本库、工件库、表单附件、知识库、沙箱工作区、加密密钥
 `.secret_key` 都不在里面（用内置 PostgreSQL 时记录表也不在 `pg_dump` 里，它们是数据目录里的文件）。
 
-用 SQLite 的部署要从 `backups/sqlite/` 恢复（以缺省的 `./data` 为例，`<时间>` 换成目录名）：
+用 SQLite 的部署要从 `backups/sqlite/` 恢复（以配置为 `./data` 的站点为例，`<时间>` 换成目录名）：
 
 ```bash
 ./deploy.sh stop
@@ -149,7 +184,7 @@ sudo cp -rp data/backups/sqlite/<时间>/records/. data/records/           # 记
 不放心就直接写绝对路径。
 
 deploy.sh 会把数据目录的属主改成容器里的用户（uid 10001），所以备份、删除要用 sudo。
-停下来备份最稳妥（以默认的 `./data` 为例，在包目录里执行）：
+停下来备份最稳妥（以配置为 `./data` 的站点为例，在包目录里执行）：
 
 ```bash
 ./deploy.sh stop
@@ -260,7 +295,7 @@ docker run --rm --network agentlab-net -v "$(pwd)/data:/data" --user 10001:10001
 就回到切换那一刻的 SQLite。此操作不会带回切换后在 PostgreSQL 上产生的数据，请先做完整备份并保留原库及状态文件。
 
 **首次在 Linux 上切换前的检查。** 第一次在一台机器上 `install --postgres` 或 `migrate-to-postgres` 之前，花几分钟看一遍
-（以缺省的 `./data` 为例，在包目录里执行）：
+（以配置为 `./data` 的站点为例，在包目录里执行）：
 
 - **docker 版本**：`docker version --format '{{.Server.Version}}'`，要 20.10 以上（健康检查、自建网络、`--stop-timeout` 都要用）；
   运行 deploy.sh 的用户在 `docker` 组里（`id -nG` 里有 docker），否则整条命令前加 sudo。
