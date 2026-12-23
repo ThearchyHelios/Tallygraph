@@ -26,6 +26,7 @@ class Choice:
     question: str = ""
     options: tuple[str, ...] = ()
     candidates: tuple[tuple[str, int], ...] = ()
+    explicit_source: str = ""
 
 
 UNAVAILABLE = "当前范围内没有可用的已授权指标，请检查数据范围或联系指标维护者。"
@@ -86,9 +87,13 @@ async def choose(session: AsyncSession, question: str, source_ids: Sequence[str]
     rows = await list_metrics(session)
     allowed = await authorized_metric_source_ids(session, deps.current_principal()) if deps.restricted() else set(sources)
     visible = [r for r in rows if r.source_id in sources and r.source_id in allowed and r.status == "enabled"]
+
+    def confirmed(row: SemanticMetric) -> Choice:
+        return Choice(metric=row, explicit_source=sources[row.source_id] if row.source_id in explicit else "")
+
     if selected:
         match = next((r for r in visible if (r.id, r.version) == selected), None)
-        return Choice(metric=match) if match else Choice(question=UNAVAILABLE)
+        return confirmed(match) if match else Choice(question=UNAVAILABLE)
     # Determine the full business name first. A disabled or out-of-scope
     # longer name must never fall back to a visible substring.
     named = mentions(question, rows)
@@ -98,7 +103,7 @@ async def choose(session: AsyncSession, question: str, source_ids: Sequence[str]
             return Choice(question=UNAVAILABLE)
         return Choice()
     if len(hits) == 1:
-        return Choice(metric=hits[0])
+        return confirmed(hits[0])
     labels = _labels(hits, sources)
     if len(set(labels)) != len(labels) or len(labels) > 8:
         return Choice(question="找到多份同名口径，请先限定数据范围或请维护者补充口径名称。")
@@ -125,11 +130,11 @@ def unrequested_filter(filters: dict[str, Any], question: str) -> bool:
     return False
 
 
-def _remainder(question: str, metric: SemanticMetric) -> str:
+def _remainder(question: str, metric: SemanticMetric, source_name: str = "") -> str:
     from app.chat.period import without_period
 
     text = _normalize(question)
-    for term in sorted([metric.name, metric.key, *(metric.aliases or ())], key=len, reverse=True):
+    for term in sorted([metric.name, metric.key, *(metric.aliases or ()), source_name], key=len, reverse=True):
         for match in reversed(list(_occurrences(text, term))):
             text = text[:match.start()] + "\ufffc" + text[match.end():]
     return without_period(text).replace("\ufffc", " ")
@@ -139,32 +144,62 @@ def bare_lookup(question: str, metric: SemanticMetric) -> bool:
     return not re.sub(r"请|帮我|查一下|查询|查|看看|看|呢|的|[\s,.。?!~至到-]", "", _remainder(question, metric))
 
 
-async def segment(session: AsyncSession, question: str, metric: SemanticMetric) -> tuple[dict[str, str], str]:
+# The original question survives date and grain edits. Remove the wording of
+# those choices even after the user has resolved them on another page load.
+_REQUEST_WORDS = re.compile(
+    r"按(?:我有权限的|已授权的|确认的|已发布的)?(?:标准指标|标准口径|指标口径)|"
+    r"最?近几[天日周月]|最近|近期|这段时间|这阵子|截至|截止|开始|以来|从|(?<= )内|整(?:个区间|天|周|月|季|年)|"
+    r"只统计|仅统计|只算|只要|仅看|只看|仅限|筛选|范围|有效记录|帮我|帮忙|麻烦|一下|请问|查询|看看|告诉我|"
+    r"一共|总计|合计|总共|统计|累计|汇总|分别|多少|总数|总额|全部|趋势|走势|还是|或者|"
+    r"各(?:是|有)|和单位|仅|只|请|查|看|为|有|是|的|呢|[\s,.。?!:()、~至到-]"
+)
+_COUNT_ONCE = re.compile(
+    r"(?:把|将)?同[一1](?:个|位|家)?(?P<subject>[\u4e00-\u9fff]{2,12}?)在同[一1](?P<period>小时|天|日|周|月|季度?|年)"
+    r"内?的?(?:(?:多次|重复)(?:活动|记录|出现|操作))?只(?:算|计|统计)[一1]次"
+)
+
+
+def _count_matches(match: re.Match[str], metric: SemanticMetric, grain: str) -> bool:
+    """Only remove a restatement of the registered subject and distinct count."""
+    from app.chat.period import _GRAINS
+
+    if grain != _GRAINS[match["period"]] or getattr(metric, "calc_mode", "expression") != "expression":
+        return False
+    if not any(name.endswith((match["subject"] + "数", match["subject"] + "总数"))
+               for name in (metric.name, *(metric.aliases or ()))):
+        return False
+    return bool(re.fullmatch(r"\s*COUNT\s*\(\s*DISTINCT\s+[\w.]+\s*\)\s*", metric.sql_expression or "", re.I))
+
+
+async def segment(session: AsyncSession, question: str, metric: SemanticMetric, *,
+                  source_name: str = "", grain: str = "") -> tuple[dict[str, str], str]:
     """Resolve exact business member names, never guesses made from an example value.
 
     A list of known members is not necessarily exhaustive, so a negative filter
     cannot be turned into an inclusion list of the remaining values.
     """
+    from app.chat.period import _TOKEN, _WITHOUT_YEAR, _normalize as normalize_period
     from app.data.entities import confirmed_bindings, list_entities
     from app.data.names import name_key
 
-    text = _remainder(question, metric)
-    if re.search(r"不(?:包含|包括|含|计算|计入|算|看)|排除|剔除|扣除|除了|以外", text):
+    text = _remainder(question, metric, source_name)
+    if source_name:
+        text = re.sub(r"来自|使用|数据源", " ", text)
+    if not _TOKEN.search(normalize_period(question)):
+        text = _WITHOUT_YEAR.sub(" ", text, count=1).replace(" 份", " ")
+    unit = _normalize(getattr(metric, "unit", "") or "")
+    if unit:
+        text = text.replace("多少" + unit, "多少")
+        if unit == "元":
+            text = text.replace("多少钱", "多少")
+    text = _COUNT_ONCE.sub(lambda m: " " if _count_matches(m, metric, grain) else m[0], text)
+    if re.search(r"不(?:包含|包括|含|计算|计入|算|看)|排除|剔除|扣除|扣掉|除了|以外", text):
         return {}, "这个指标还无法确认排除后的范围，请用要保留的具体业务对象重新提问。"
     dims = [dim for dim in metric.dimensions or [] if not dim.get("contribution_only")]
     issue = "无法确认筛选范围，请使用已确认的业务对象名称，并在问题里写明指标和时间。"
-    if not dims:
-        if re.search(r"(?:仅看|只看|仅限|只统计)(?!有效记录|合计|总计|\s*$)\s*[^\s,。?!]", text):
-            return {}, issue
-        # A short modifier attached directly to the metric is a potential
-        # missing dimension, e.g. a branch name absent from the dictionary.
-        prefix = re.match(r"^\s*([\u4e00-\u9fff]{2,8})(?:的)?\s+(?:有|是|多少|合计|总计|一共|总共|$)", text)
-        if prefix and not re.search(r"请|查|看|帮|统计|合计|总计|上周|最近|近期|截止|截至|每|过去|全部|有效|汇总", prefix[1]):
-            return {}, issue
-        return {}, ""
 
     # Only members bound to this exact source, table and column are usable.
-    entities = await list_entities(session)
+    entities = await list_entities(session) if dims else []
     matches = []
     for dim in dims:
         for entity in entities:
@@ -195,9 +230,6 @@ async def segment(session: AsyncSession, question: str, metric: SemanticMetric) 
     # disappear when an otherwise valid metric would return a global total.
     for dim in dims:
         text = text.replace(_normalize(dim.get("label") or dim["key"]), "")
-    residue = re.sub(r"只统计|仅统计|仅看|只看|仅限|筛选|范围|有效记录|帮我|请问|查询|查一下|看看|"
-                     r"一共|总计|合计|总共|统计|累计|汇总|分别|多少|总数|总额|全部|仅|只|请|查|看|为|有|是|的|呢|"
-                     r"[\s,.。?!:()、~至到-]", "", text)
-    if residue:
+    if _REQUEST_WORDS.sub("", text):
         return {}, issue
     return selected, ""

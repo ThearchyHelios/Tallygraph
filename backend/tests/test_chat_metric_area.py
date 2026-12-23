@@ -16,12 +16,17 @@ from tests.test_direct_ask_and_metrics import _create_park_fixture, _engine_life
 async def area(client, tmp_path, monkeypatch):
     fx = await _create_park_fixture(tmp_path)
     try:
-        for key, title, status in [("visits", "到访量", "enabled"), ("net_visits", "净到访量", "disabled")]:
+        for key, title, status in [
+            ("visits", "到访量", "enabled"), ("net_visits", "净到访量", "disabled"),
+            ("admissions", "入园人次", "enabled"),
+        ]:
             result = await client.post("/api/semantic-metrics", json={
                 "key": key, "name": title, "source_id": fx["id"], "table_name": "park_traffic_daily",
                 "sql_expression": "SUM(net_visitors)", "date_column": "stat_date", "unit": "人次",
                 "filter_sql": "status = 1", "status": status,
-                "dimensions": [{"key": "area", "label": "区域", "column": "zone_code", "entity_key": fx["entity_key"]}],
+                "dimensions": [] if key == "admissions" else [
+                    {"key": "area", "label": "区域", "column": "zone_code", "entity_key": fx["entity_key"]},
+                ],
             })
             assert result.status_code == 201, result.text
 
@@ -84,3 +89,63 @@ async def test_a_named_segment_is_not_dropped_when_the_metric_has_no_dimensions(
         assert issue and not filters
     for question in ("上周实收金额一共多少", "请帮我查上周实收金额合计", "最近七天不含今天的实收金额是多少"):
         assert await metric_choice.segment(None, question, metric) == ({}, "")
+
+
+@pytest.mark.parametrize("request_text", [
+    "请问上周华东入园人次合计多少？", "请查上周华东的入园人次一共有多少？",
+    "上周入园人次（华东）是多少？", "上周入园人次多少？只算华东",
+    "上周入园人次多少？只要华东的", "上周仅统计A01的入园人次有多少？",
+    "上周入园人次是多少，扣掉团体票", "上周入园人次合计多少？只统计有效记录里的华东",
+])
+async def test_unknown_segment_anywhere_in_the_question_stops_before_query(area, request_text):
+    turn = await area(request_text)
+    assert not turn.run_id and turn.meta["asked"] and not turn.meta.get("queries")
+    assert "范围" in turn.answer
+
+
+async def test_explicit_source_and_standard_wording_leave_only_real_segment_conditions(area):
+    first = await area("请按我有权限的标准指标查询2026年11月9日至10日的入园人次，告诉我合计和单位。")
+    assert first.meta["queries"] == 1 and "4,400" in first.answer
+    async with SessionLocal() as session:
+        from app.db.models import DataSource
+        from app.db.models_metrics import SemanticMetric
+
+        metric = await session.scalar(select(SemanticMetric).where(SemanticMetric.key == "admissions"))
+        source = await session.get(DataSource, metric.source_id)
+        name = source.name
+    ok = await area(f"请查{name}的2026年11月9日至10日入园人次一共多少？")
+    assert ok.meta["queries"] == 1 and "4,400" in ok.answer
+    blocked = await area(f"请查{name}的2026年11月9日至10日华东入园人次一共多少？")
+    assert not blocked.run_id and blocked.meta["asked"] and not blocked.meta.get("queries")
+
+
+async def test_deduplication_wording_cannot_hide_a_segment_or_change_the_registered_aggregation():
+    from types import SimpleNamespace
+
+    metric = SimpleNamespace(name="活跃用户数", key="users", aliases=[], dimensions=[],
+                             sql_expression="COUNT(DISTINCT user_id)")
+    question = "上周每天活跃用户数是多少？请把同一个用户在同一天的多次活动只算一次，只看有效记录。"
+    assert await metric_choice.segment(None, question, metric, grain="day") == ({}, "")
+    for changed in ("华东" + question, question + "只看华东", question.replace("同一天", "同一周"),
+                    question.replace("同一个用户", "同一个企业")):
+        assert (await metric_choice.segment(None, changed, metric, grain="day"))[1]
+    metric.sql_expression = "COUNT(*)"
+    assert (await metric_choice.segment(None, question, metric, grain="day"))[1]
+
+
+@pytest.mark.parametrize("period", ["11月份", "上半年", "Q4", "最近几天"])
+async def test_resolving_a_date_does_not_turn_original_time_words_into_unknown_filters(area, period):
+    pending = await area(f"麻烦统计一下{period}入园人次一共多少人次？")
+    assert not pending.run_id and pending.meta["asked"]["options"]
+    result = await area("2026-11-09 至 2026-11-10")
+    assert result.meta["queries"] == 1 and "4,400" in result.answer
+
+
+async def test_polite_phrasing_and_matching_units_do_not_hide_unknown_filters():
+    from types import SimpleNamespace
+
+    metric = SimpleNamespace(name="实收金额", key="receipts", aliases=[], dimensions=[], unit="元")
+    for question in ("请问上周实收金额一共有多少钱？", "请帮忙查最近七天内实收金额合计多少元？"):
+        assert await metric_choice.segment(None, question, metric) == ({}, "")
+        assert (await metric_choice.segment(None, question.replace("实收金额", "华东实收金额"), metric))[1]
+    assert (await metric_choice.segment(None, "上周实收金额多少美元？", metric))[1]

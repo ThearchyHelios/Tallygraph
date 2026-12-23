@@ -563,7 +563,8 @@ class ChatTurnExecution(runtime.JobRun):
             elif not has_context:
                 return False
             if choice.metric and subject.period.grain and not subject.period.reason:
-                filters, error = await metric_choice.segment(session, subject.question, choice.metric)
+                filters, error = await metric_choice.segment(
+                    session, subject.question, choice.metric, source_name=choice.explicit_source, grain=subject.period.grain)
                 if error:
                     choice = metric_choice.Choice(question=error)
         reason, options = choice.question, choice.options
