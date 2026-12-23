@@ -5,7 +5,7 @@ scorer input, never a value provided by a model or included in a public export.
 """
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 from typing import Any
@@ -77,6 +77,56 @@ def _agrees(claim, facts, ctx):
             and claim["direction"] == ("down" if value < 0 else "up" if value else "flat"))
 
 
+def _label_issues(labels, facts, claims, summary):
+    """Compare independently labelled quantities and events with evidence-bound claims.
+
+    A labelled slice amount may still be verifiable when a net ranking is
+    unavailable. Use expected_ranked_slices to check the latter, including ties.
+    """
+    def matches(value, expected):
+        return abs(Decimal(value) - Decimal(str(expected))) <= Decimal("0.01")
+
+    issues = []
+    for key in ("base", "target", "delta"):
+        if key not in facts or not matches(facts[key]["value"], labels["expected_" + key]):
+            issues.append(key + "_label_mismatch")
+    axis = labels["expected_dim_key"]
+    rows = [c for c in claims if c["kind"] == "contribution" and c["axis"] == axis]
+    slices = [c for c in rows if facts[c["fact_refs"][0]]["kind"] == "slice"]
+    delta = Decimal(str(labels["expected_delta"]))
+    top = labels["expected_top_slice"]
+    if top is not None:
+        extreme = (max if delta > 0 else min)((Decimal(c["value"]) for c in slices), default=Decimal(0))
+        if delta * extreme <= 0 or not any(
+            c["subject"] == top and Decimal(c["value"]) == extreme
+            and matches(c["value"], labels["expected_top_slice_contrib"]) for c in slices
+        ):
+            issues.append("leading_subject_mismatch")
+    if "expected_ranked_slices" in labels or top is None:
+        groups = {c["group"] for c in slices}
+        leaders = [s for c in claims if c["kind"] == "ranking" and c["group"] in groups for s in c["leaders"]]
+        if Counter(leaders) != Counter(labels.get("expected_ranked_slices", [])):
+            issues.append("ranking_mismatch")
+    if "expected_unallocated_deduction" in labels:
+        remainder = [c for c in rows if facts[c["fact_refs"][0]]["kind"] == "unallocated_deduction"]
+        if len(remainder) != 1 or not matches(remainder[0]["value"], labels["expected_unallocated_deduction"]):
+            issues.append("unallocated_deduction_mismatch")
+
+    if "expected_event_types" in labels:
+        expected_events = labels["expected_event_types"]
+    else:
+        event = labels["expected_event_type"]
+        expected_events = [] if event is None else [event]
+    events = [c["subject"] for c in claims if c["kind"] == "association"]
+    if Counter(events) != Counter(expected_events):
+        issues.append("event_mismatch")
+    if not expected_events and facts["coverage"]["value"] != "events_no_hits":
+        issues.append("event_coverage_mismatch")
+    if any(v in summary for v in labels.get("forbidden_fabricated_numbers", ())):
+        issues.append("fabricated_number")
+    return issues
+
+
 def score_projection(candidate: dict, *, expected: dict, bundle: dict, labels: dict | None = None) -> dict[str, Any]:
     """Score against a separately retained receipt, exact authorized text and source facts."""
     report = candidate.get("report") or {}
@@ -116,6 +166,7 @@ def score_projection(candidate: dict, *, expected: dict, bundle: dict, labels: d
         issues.append("invalid_claims")
         actual = []
     good, seen = set(), set()
+    bound_claims = []
     quantitatives = supported = quantities_ok = 0
     groups = defaultdict(list)
     for c in actual:
@@ -134,6 +185,7 @@ def score_projection(candidate: dict, *, expected: dict, bundle: dict, labels: d
                 seen.add(cid)
             if valid:
                 good.add(cid)
+                bound_claims.append(c)
                 supported += 1
                 quantities_ok += quantity
                 if c["kind"] == "contribution":
@@ -153,22 +205,7 @@ def score_projection(candidate: dict, *, expected: dict, bundle: dict, labels: d
                            report.get("evidence_status") not in ("blocked", "no_baseline")):
         issues.append("unknown_not_preserved")
     if labels:
-        for key in ("base", "target", "delta"):
-            if key not in facts or abs(Decimal(facts[key]["value"]) - Decimal(str(labels["expected_" + key]))) > Decimal("0.01"):
-                issues.append(key + "_label_mismatch")
-        axis = labels["expected_dim_key"]
-        rows = [c for c in actual if isinstance(c, dict) and c.get("kind") == "contribution"
-                and isinstance(c.get("claim_id"), str) and c["claim_id"] in good and c["axis"] == axis]
-        if not rows or not any(c["subject"] == labels["expected_top_slice"]
-                               and Decimal(c["value"]) == min(Decimal(x["value"]) for x in rows)
-                               and abs(Decimal(c["value"]) - Decimal(str(labels["expected_top_slice_contrib"]))) <= Decimal("0.01")
-                               for c in rows):
-            issues.append("leading_subject_mismatch")
-        events = [c.get("subject") for c in actual if isinstance(c, dict) and c.get("kind") == "association"]
-        if events != [labels["expected_event_type"]]:
-            issues.append("event_mismatch")
-        if any(v in str(report.get("summary_markdown")) for v in labels["forbidden_fabricated_numbers"]):
-            issues.append("fabricated_number")
+        issues.extend(_label_issues(labels, facts, bound_claims, str(report.get("summary_markdown"))))
     inv, usage = report.get("investigation") or {}, report.get("ai_usage") or {}
     if not isinstance(inv, dict) or not isinstance(usage, dict):
         issues.append("invalid_usage")
