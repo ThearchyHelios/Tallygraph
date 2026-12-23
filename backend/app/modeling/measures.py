@@ -97,24 +97,37 @@ def compile_measure(blueprint: Mapping[str, Any], rules: Mapping[str, Any]) -> d
         issues.append(blocking_issue("STRATEGY_UNSUPPORTED", "period_assignment", "strategy"))
     if rules.get("deduction_date_rule") or rules.get("capacity_dedup_rule"):
         issues.append(blocking_issue("STRATEGY_UNSUPPORTED", "measure", "ratio_rules"))
+    # A CTE can shadow a worksheet, including a calendar used in a subquery.
+    # Preserve existing templates (and their definition hashes) unless names collide.
+    physical = {table.casefold()}
+    if plan.calendar:
+        physical.add(plan.calendar.table.casefold())
+
+    def cte(name: str) -> str:
+        while name in physical:
+            name = "_al_" + name
+        return name
+
+    observations = cte("observations")
     fields = [*dims, measure.column, *([measure.auxiliary] if measure.auxiliary else [])]
     sql = (
-        f"WITH observations AS (SELECT {plan.grouped_expression()} AS {day}, "
+        f"WITH {observations} AS (SELECT {plan.grouped_expression()} AS {day}, "
         + ", ".join(f"f.{c}" for c in fields) + f" FROM {table} f)"
     )
     value, aux = measure.column, measure.auxiliary
     where = "1=1 {{and_where}}"
-    relation = "observations"
+    relation = observations
     if measure.kind == "last":
         keys = ", ".join(dims)
+        ranked = cte("ranked")
         # Filter before ranking so a partial interval ends at its requested cutoff.
         sql += (
-            f", ranked AS (SELECT observations.*, ROW_NUMBER() OVER (PARTITION BY {keys}, "
+            f", {ranked} AS (SELECT {observations}.*, ROW_NUMBER() OVER (PARTITION BY {keys}, "
             f"{{{{period_bucket}}}} ORDER BY {day} DESC) AS _al_rank, "
             f"COUNT(*) OVER (PARTITION BY {keys}, {day}) AS _al_at_time "
-            f"FROM observations WHERE {where})"
+            f"FROM {observations} WHERE {where})"
         )
-        relation, where = "ranked", "_al_rank = 1"
+        relation, where = ranked, "_al_rank = 1"
         expr = f"CASE WHEN MAX(_al_at_time) = 1 AND COUNT({value}) = COUNT(*) THEN SUM({value}) END"
     elif measure.kind == "growth":
         expr = (
