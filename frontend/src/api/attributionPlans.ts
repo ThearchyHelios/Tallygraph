@@ -50,9 +50,43 @@ export interface AttributionPlan {
   revision: number
   active_version: number | null
   draft: PlanDocument
+  runs: PlanRun[]
   issues: string[]
   created_at: string
   updated_at: string
+}
+
+export type RunStatus = 'passed' | 'blocked'
+export type ResultStatus = 'verified' | 'blocked' | 'pending' | 'skipped'
+
+export interface PlanPair {
+  base_period: string
+  target_period: string
+}
+
+export interface PairResult extends PlanPair {
+  status: RunStatus
+  base_value: number | null
+  target_value: number | null
+  unit: string
+  issues: string[]
+  results: { id: string; label: string; kind: NodeKind; status: ResultStatus; summary: string; details?: string[] }[]
+  evidence?: Record<string, {
+    name: string; unit: string; base_value: number; target_value: number; version: number; trust_level: string
+  }>
+}
+
+export interface PlanRun {
+  id: string
+  version: number | null
+  current: boolean
+  status: RunStatus
+  pairs: PairResult[]
+  scope: Record<string, unknown>
+  draft: PlanDocument
+  watch_id: string
+  diagnosis_run_id?: string | null
+  created_at: string
 }
 
 export interface PlanTurn {
@@ -87,6 +121,8 @@ export const plansApi = {
   create: (metric_key: string, draft: PlanDocument) => post<AttributionPlan>(plansPath, { metric_key, draft }),
   save: (id: string, expected_revision: number, draft: PlanDocument) =>
     put<AttributionPlan>(planPath(id), { expected_revision, draft }),
+  trial: (plan: AttributionPlan, pairs: PlanPair[], scope: Record<string, unknown>, version?: number) =>
+    post<AttributionPlan>(planPath(plan.id) + '/trial', { expected_revision: plan.revision, pairs, scope, version }),
   assist: (request: PlanRequest) => post<PlanProposal>(plansPath + '/assist', request),
   extract: (file: File) => {
     const form = new FormData()

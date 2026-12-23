@@ -103,8 +103,11 @@ async def all_plans(session):
 
 
 async def detail(session, plan_id):
+    from app.monitoring.plan_execution import history
+
     plan, metric = await fetch(session, plan_id)
     result = summary(plan, metric)
+    result["runs"] = await history(session, plan, metric)
     result["issues"] = await validate_plan(session, metric_key=metric.key, draft=plan.draft,
                                            principal=deps.current_principal())
     return result

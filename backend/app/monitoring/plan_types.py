@@ -71,3 +71,20 @@ class CreatePlan(StrictInput):
 
 class EditPlan(Revision):
     draft: PlanDocument
+
+
+class PeriodPair(StrictInput):
+    base_period: str = Field(pattern=r"^\d{4}-\d{2}(-\d{2})?$")
+    target_period: str = Field(pattern=r"^\d{4}-\d{2}(-\d{2})?$")
+
+
+class Trial(Revision):
+    pairs: list[PeriodPair] = Field(min_length=1, max_length=5)
+    scope: dict[Key, Annotated[str, StringConstraints(min_length=1, max_length=512)] | int | float] = Field(
+        default_factory=dict, max_length=16)
+
+    @model_validator(mode="after")
+    def distinct_pairs(self):
+        if len({(p.base_period, p.target_period) for p in self.pairs}) != len(self.pairs):
+            raise ValueError("请移除重复的对比期间。")
+        return self

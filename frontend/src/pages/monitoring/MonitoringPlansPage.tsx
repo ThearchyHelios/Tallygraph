@@ -9,9 +9,11 @@ import { canLeave, leavePass, useLeaveGuard } from '../../lib/leave'
 import { atLeast, useAuth } from '../../store/auth'
 import { MonitoringLayout } from './MonitoringLayout'
 import { PlanAssistant, type Work } from './plans/PlanAssistant'
+import { PlanHistory, PlanTrial } from './plans/PlanRuns'
 import { PlanEditor } from './plans/PlanEditor'
 import { metricLabel } from './plans/tree'
 
+const tabs = { editor: '编辑方案', trial: '试运行', history: '历史记录' }
 const blank: PlanDocument = { title: '', objective: '', nodes: [] }
 const titleFor = (name: string) => (name + '变化分析').slice(0, 100)
 
@@ -25,6 +27,7 @@ export function MonitoringPlansPage() {
 function PlanWorkspace() {
   const { planId } = useParams()
   const navigate = useNavigate()
+  const [tab, setTab] = useState<keyof typeof tabs>('editor')
   const [plans, setPlans] = useState<AttributionPlan[]>([])
   const [catalog, setCatalog] = useState<PlanCatalog>()
   const [plan, setPlan] = useState<AttributionPlan>()
@@ -51,6 +54,7 @@ function PlanWorkspace() {
     setMetricKey(value?.metric_key || '')
     setDraft(value?.draft || blank)
     setConflict(false)
+    setTab('editor')
     setResetKey(key => key + 1)
   }, [])
 
@@ -156,6 +160,7 @@ function PlanWorkspace() {
 
   const root = catalog?.metrics.find(m => m.key === metricKey)
   const metrics = root ? catalog!.metrics.filter(m => m.source_id === root.source_id && m.grain === root.grain) : []
+  const controls = plan && root ? { plan, root, metrics, sync, work, disabled: dirty || conflict } : null
   return <MonitoringLayout title="归因方案" subtitle="定义业务指标变化时要计算的关系、比较的对象和核实的线索。"
     rechecking={hidden} actions={<>
       <select className="field w-52" aria-label="我的归因方案" data-testid="plan-select" disabled={!!busy || checking}
@@ -204,10 +209,24 @@ function PlanWorkspace() {
               <button className="btn btn-sm btn-ghost ml-auto" type="button" onClick={reload}>重新加载</button>
             </div>}
           </section>
-          {root && <div key={resetKey + '-' + root.key} className="grid min-w-0 items-start gap-4 lg:grid-cols-[1fr_1.18fr_1fr]">
-            <PlanAssistant root={root} metrics={metrics} plan={plan} draft={draft} work={work} apply={setDraft}/>
-            <PlanEditor root={root} metrics={metrics} nodes={draft.nodes} update={nodes => setDraft({ ...draft, nodes })}/>
+          {root && <div className="flex flex-wrap items-center gap-2">
+            {(Object.keys(tabs) as Array<keyof typeof tabs>).map(key =>
+              <button type="button" key={key} className={'btn ' + (tab === key ? 'border-accent bg-accent-soft text-accent' : '')}
+                aria-pressed={tab === key} data-testid={'plan-tab-' + key} disabled={key !== 'editor' && !plan}
+                onClick={() => setTab(key)}>{tabs[key]}</button>)}
+            {dirty && <span className="text-dim">保存草稿后可试运行。</span>}
           </div>}
+          {!!plan?.issues?.length && !dirty && <aside role="alert" className="space-y-1 rounded-lg border bg-panel p-3 text-warn">
+            {plan.issues.map((issue, i) => <p key={i}>{issue}</p>)}
+          </aside>}
+          {root && <div hidden={tab !== 'editor'} key={resetKey + '-' + root.key}>
+            <div className="grid min-w-0 items-start gap-4 lg:grid-cols-[1fr_1.18fr_1fr]">
+              <PlanAssistant root={root} metrics={metrics} plan={plan} draft={draft} work={work} apply={setDraft}/>
+              <PlanEditor root={root} metrics={metrics} nodes={draft.nodes} update={nodes => setDraft({ ...draft, nodes })}/>
+            </div>
+          </div>}
+          {controls && tab === 'trial' && <PlanTrial {...controls}/>}
+          {controls && tab === 'history' && <PlanHistory {...controls}/>}
         </fieldset>}
     </div>
   </MonitoringLayout>

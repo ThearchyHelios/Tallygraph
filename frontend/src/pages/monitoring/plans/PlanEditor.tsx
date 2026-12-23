@@ -146,22 +146,24 @@ function NodeRules({ node, nodes, root, metrics, change }: Omit<EditorProps, 'up
 }) {
   const selected = focus(node, nodes, root, metrics)
   const inherited = focus({ ...node, metric_key: '' }, nodes, root, metrics)
+  const parent = nodes.find(n => n.id === node.parent_id)
+  const allowed = [inherited?.key, ...(parent?.kind === 'formula' ? parent.operands || [] : []), parent?.evidence_key]
   const relation = node.kind === 'hypothesis' || node.kind === 'investigation'
   const op = node.operation || 'sum'
   const operands = [...(node.operands || [])]
   while (operands.length < 2) operands.push('')
   const more = op === 'sum' || op === 'product'
-  function metricOptions(current?: string) {
+  function metricOptions(current?: string, options = metrics) {
     return <>
-      {current && !metrics.some(m => m.key === current) && <option value={current}>原指标不可用</option>}
-      {metrics.map(m => <option key={m.key} value={m.key}>{metricLabel(m)}</option>)}
+      {current && !options.some(m => m.key === current) && <option value={current}>原指标不可用</option>}
+      {options.map(m => <option key={m.key} value={m.key}>{metricLabel(m)}</option>)}
     </>
   }
   return <>
     <label className="block">分析指标
       <select className="field mt-1" data-testid="plan-node-metric" value={node.metric_key || ''}
         onChange={e => change({ metric_key: e.target.value, dimension: '' })}>
-        <option value="">沿用上级 · {inherited?.name || '待核对'}</option>{metricOptions(node.metric_key)}
+        <option value="">沿用上级 · {inherited?.name || '待核对'}</option>{metricOptions(node.metric_key, metrics.filter(m => allowed.includes(m.key)))}
       </select>
     </label>
     {node.kind === 'dimension' && <label className="block">比较维度
@@ -187,7 +189,7 @@ function NodeRules({ node, nodes, root, metrics, change }: Omit<EditorProps, 'up
           op === 'difference' ? (i ? '减去' : '起始值') : '构成指标 ' + (i + 1)}
           <select className="field mt-1" data-testid={'plan-node-operand-' + i} value={key}
             onChange={e => change({ operands: operands.map((v, index) => index === i ? e.target.value : v) })}>
-            <option value="">请选择指标</option>{metricOptions(key)}
+            <option value="">请选择指标</option>{metricOptions(key, metrics.filter(m => m.key !== selected?.key))}
           </select>
         </label>
         {operands.length > 2 && <button type="button" className="btn" aria-label={'移除构成指标 ' + (i + 1)}
@@ -205,7 +207,7 @@ function NodeRules({ node, nodes, root, metrics, change }: Omit<EditorProps, 'up
       <label className="block">证据指标
         <select className="field mt-1" data-testid="plan-node-evidence" value={node.evidence_key || ''}
           onChange={e => change({ evidence_key: e.target.value, evidence_direction: 'any' })}>
-          <option value="">由业务人员核实</option>{metricOptions(node.evidence_key)}
+          <option value="">由业务人员核实</option>{metricOptions(node.evidence_key, metrics.filter(m => node.kind !== 'hypothesis' || m.key !== selected?.key))}
         </select>
       </label>
       {node.evidence_key && <label className="block">预期的证据变化
