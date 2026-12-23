@@ -282,3 +282,39 @@ def test_text_midnight_bounds_can_exclude_date_rows_or_include_tomorrow():
     sql = summary(f"stat_date >= '{START} 00:00:00' AND stat_date < '2026-01-05 00:00:00'")
     assert period_mismatch(sql, dialect="sqlite", date_column=None, start=START, end=END,
                            grain="total", schema_cache=_schema("TEXT"))
+
+
+JOINED = (
+    "WITH totals AS (SELECT stat_date, item, SUM(amount) AS qty FROM adjustments GROUP BY stat_date, item) "
+    "SELECT DATE(f.stat_date) AS period, SUM(f.amount + COALESCE(t.qty, 0)) AS revenue "
+    "FROM sales f LEFT JOIN totals t ON t.item = f.item AND t.stat_date = f.stat_date "
+    "WHERE f.stat_date >= '2025-12-29' AND f.stat_date < '2026-01-05' GROUP BY DATE(f.stat_date)"
+)
+
+
+def template_issue(sql, column="f.stat_date"):
+    return period_mismatch(sql, dialect="sqlite", date_column=column, start=START, end=END, grain="day",
+                           schema_cache={}, registered_template=True)
+
+
+def test_only_a_compiled_metric_can_join_adjustments_on_the_business_day():
+    assert check(JOINED, "day", column="f.stat_date")
+    assert template_issue(JOINED, column="stat_date")
+    assert template_issue(JOINED, column="t.stat_date")
+    assert not template_issue(JOINED)
+
+
+@pytest.mark.parametrize(("original", "change"), [
+    ("WHERE f.stat_date", "WHERE t.stat_date"),
+    ("AND f.stat_date <", "AND t.stat_date <"),
+    ("AND f.stat_date < '2026-01-05'", ""),
+    ("GROUP BY DATE(f.stat_date)", "GROUP BY DATE(t.stat_date)"),
+    ("SELECT DATE(f.stat_date)", "SELECT DATE(t.stat_date)"),
+    ("GROUP BY DATE(f.stat_date)", "GROUP BY SUBSTR(f.stat_date, 1, 7)"),
+    ("FROM adjustments", "FROM adjustments WHERE stat_date <= '2026-01-01'"),
+    ("t.item = f.item", "t.item = f.item AND f.stat_date < '2026-01-03'"),
+    ("WHERE f.stat_date", "WHERE EXISTS (SELECT 1 FROM holidays) AND f.stat_date"),
+    ("GROUP BY DATE(f.stat_date)", "GROUP BY DATE(f.stat_date) LIMIT 3"),
+])
+def test_compiled_template_must_prove_the_same_range_and_grouping(original, change):
+    assert template_issue(JOINED.replace(original, change))

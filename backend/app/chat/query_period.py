@@ -1,4 +1,4 @@
-"""问数直写 SQL 的日期与粒度核对。只接受能从单层 SELECT 证明的时间条件，不执行 SQL。"""
+"""核对问数的日期与粒度。直写 SQL 限单表单层，登记模板另核对主表和关联条件。"""
 from __future__ import annotations
 
 import re
@@ -277,15 +277,50 @@ def sqlite_day_query(sql: str, query: exp.Expression | None, column: str | None,
     return sql
 
 
+def _template_scope(query: exp.Select, source: exp.Table, column: str) -> str:
+    """登记指标可以关联维表或预聚合明细。时间筛选和分桶必须都落在最外层事实表。"""
+    owner, _, field = column.rpartition(".")
+    alias = name_key(source.alias_or_name)
+    if not owner or name_key(owner) != alias or not field:
+        return "跨表指标请在业务日期列中明确指定主表别名。"
+    with_clause = query.args.get("with_")
+    if len(list(query.find_all(exp.Select))) != 1 + len(query.ctes):
+        return _COMPLEX
+    if with_clause:
+        if with_clause.args.get("recursive") or len(list(query.find_all(exp.With))) != 1:
+            return _COMPLEX
+        for cte in with_clause.expressions:
+            inner = cte.this
+            if (name_key(cte.alias_or_name) == name_key(source.name) or not isinstance(inner, exp.Select)
+                    or inner.args.get("limit") or sql_semantics._window_like(inner) or sql_semantics._now_based(inner)):
+                return "指标模板的关联数据不能另外限定统计期或截取部分记录。"
+    for join in query.args.get("joins") or []:
+        if not isinstance(join.this, exp.Table) or name_key(join.this.alias_or_name) == alias:
+            return _COMPLEX
+        for cond in _conjuncts(join.args.get("on")):
+            # 允许逐日等值关联，例如调整表.交易日 = 主表.交易日。
+            if isinstance(cond, exp.EQ) and all(isinstance(x, exp.Column) for x in (cond.this, cond.expression)):
+                continue
+            if (sql_semantics._window_like(cond) or sql_semantics._now_based(cond)
+                    or any(name_key(c.name) == field for c in cond.find_all(exp.Column))):
+                return "指标模板的关联条件不能额外限制统计期。"
+    for part in [*query.expressions, query.args.get("where"), query.args.get("group")]:
+        if part and any(name_key(c.name) == field and name_key(c.table) != alias for c in part.find_all(exp.Column)):
+            return "日期筛选和统计分组必须使用指标登记的主表业务日期列。"
+    return ""
+
+
 def _check(query: exp.Select, read: str, column: str, start: date | None, end: date | None, grain: str | None,
-           schema_cache: Mapping | None) -> str:
+           schema_cache: Mapping | None, *, registered_template: bool) -> str:
     source = query.args.get("from_")
     if (not source or not isinstance(source.this, exp.Table) or not isinstance(source.this.this, exp.Identifier)
-            or query.args.get("joins") or query.find(exp.TableSample)
-            or query.find(exp.With, exp.Subquery, exp.Window, exp.Having, exp.Offset, exp.Qualify)
-            or len(list(query.find_all(exp.Select))) != 1):
+            or query.find(exp.TableSample, exp.Subquery, exp.Window, exp.Having, exp.Offset, exp.Qualify, exp.SetOperation)):
         return _COMPLEX
-    if any(c.table and name_key(c.table) != name_key(source.this.alias_or_name) for c in query.find_all(exp.Column)):
+    if registered_template and (query.args.get("joins") or query.args.get("with_")):
+        if problem := _template_scope(query, source.this, column):
+            return problem
+    elif (query.args.get("joins") or query.find(exp.With) or len(list(query.find_all(exp.Select))) != 1
+          or any(c.table and name_key(c.table) != name_key(source.this.alias_or_name) for c in query.find_all(exp.Column))):
         return _COMPLEX
     table, _, column = column.rpartition(".")
     if table and table.rsplit(".", 1)[-1] not in {name_key(source.this.name), name_key(source.this.alias_or_name)}:
@@ -310,7 +345,8 @@ def _check(query: exp.Select, read: str, column: str, start: date | None, end: d
 
 
 def period_mismatch(sql: str, *, dialect: str, date_column: str | None, start: str | None,
-                    end: str | None, grain: str | None, schema_cache: Mapping | None = None) -> str:
+                    end: str | None, grain: str | None, schema_cache: Mapping | None = None,
+                    registered_template: bool = False) -> str:
     """对照问题的闭区间和时间分组。空串表示匹配，其他返回值是给调用方的修正说明。"""
     if not (start or end or grain):
         return ""
@@ -329,6 +365,6 @@ def period_mismatch(sql: str, *, dialect: str, date_column: str | None, start: s
         if first and last and first > last:
             return "日期范围无效，起始日不能晚于结束日。"
         column = name_key((date_column or "").strip())
-        return _check(query, read, column, first, last, grain, schema_cache)
+        return _check(query, read, column, first, last, grain, schema_cache, registered_template=registered_template)
     except (ValueError, sqlglot.errors.SqlglotError, RecursionError):
         return "无法解析日期条件，请检查日期和 SQL 写法，使用 YYYY-MM-DD 的起止日期。"

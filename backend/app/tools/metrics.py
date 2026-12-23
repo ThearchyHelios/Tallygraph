@@ -188,7 +188,7 @@ async def run_metric_query(
             # compiled SELECT before attesting to the requested interval.
             from app.chat.query_period import period_mismatch
 
-            issue = period_mismatch(sql, dialect=ds.kind, date_column=row.date_column,
+            issue = period_mismatch(sql, dialect=ds.kind, date_column=row.date_column, registered_template=True,
                                     schema_cache=ds.schema_cache or {},
                                     start=scope["start"], end=scope["end"], grain=scope["grain"])
             if issue:
