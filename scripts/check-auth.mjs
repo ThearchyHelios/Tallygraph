@@ -8,7 +8,7 @@
 //     建好即登录、回到原处；已有账号的人可以展开登录表单；
 //   - 会话中途失效：任何接口回 401 都整页跳登录页，带上原处；
 //   - 非 GET 请求都带 X-AgentLab-Request 头（服务端开登录时据此防跨站）；
-//   - 使用者（user 角色）：导航只给应用、监控、建模和设置，未开放的编排地址送回应用首页，⌥ 数字切不到看不见的页；没有署名框，
+//   - 使用者（user 角色）按权限显示工作台、问数据、指标、监控与应用，未开放的编排地址送回应用首页，⌥ 数字切不到看不见的页；没有署名框，
 //     账户菜单写显示名、角色、退出登录；待办卡写「以登录身份处理」；
 //   - 搭建者：导航包含所有业务入口（「评测」对搭建者及以上角色可见），账户菜单写搭建者；
 //   - 关登录：/login 直接回首页；导航底部是署名入口，没有账户菜单；应用首页挂「未开启登录」的说明；
@@ -140,6 +140,11 @@ async function open(state) {
       return route.fulfill({ status: 401, json: { detail: '请先登录', code: 'auth_required', mode: state.mode } })
     }
     // 模拟登录没有真实会话。外壳轮询也必须使用同一身份，否则真实服务的 401 会触发反复跳转。
+    // 个人工作台与账户使用同一模拟会话，避免把两项读取发给没有该浏览器会话的宿主服务。
+    if (p === '/api/monitoring/briefing') return route.fulfill({
+      json: { summary_counts: { total_watches: 0, open_incident_count: 0, pending_review_count: 0 }, top_incidents: [] },
+    })
+    if (p === '/api/modeling/workspaces') return route.fulfill({ json: { items: [], total: 0 } })
     if (p === '/api/jobs') return route.fulfill({ json: { count: 0, active_count: 0, jobs: [] } })
     if (p === '/api/jobs/summary') {
       if (state.legacyJobs) return route.fulfill({ status: 404, json: { detail: '无聚合接口' } })
@@ -212,6 +217,9 @@ await section('身份服务临时失败：保留原页面，确认权限前不�
   await page.locator('[data-work-page="personal"]').waitFor({ timeout: 15000 })
   check('恢复后留在原工作台，能处理本人待办', new URL(page.url()).pathname === '/work'
     && await page.locator('main a[href="/apps/inbox/task_x"]').waitFor({ timeout: 6000 }).then(() => true, () => false))
+  await page.getByText('还没有跟踪任务。可先新建监控，核对规则后再启用。', {exact:true}).waitFor()
+  check('重试后显示本人的监控和工作区状态', state.reads.includes('/api/monitoring/briefing')
+    && state.reads.includes('/api/modeling/workspaces'))
   const personal = ['/api/tasks/count', '/api/jobs/summary', '/api/tasks', '/api/monitoring/briefing', '/api/modeling/workspaces']
   check('重试仅请求一次身份', state.meHits === 1, String(state.meHits))
   check('按使用者权限恢复，仅读取个人工作台资源', !await nav(page).locator('a[href="/manage"]').count()
