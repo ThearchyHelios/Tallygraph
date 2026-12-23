@@ -245,3 +245,26 @@ async def segment(session: AsyncSession, question: str, metric: SemanticMetric, 
     if _REQUEST_WORDS.sub("", text):
         return {}, issue
     return selected, ""
+
+
+async def shared_name(session: AsyncSession, question: str, source_ids: Sequence[str], published: Sequence[Any]) -> Choice | None:
+    """Combine already authorized alternatives without asking a model to rank definitions."""
+    if not published:
+        return None
+    choice = await choose(session, question, source_ids)
+    if choice.metric:
+        row = choice.metric
+        local = [(row.name, (row.id, row.version))]
+    elif choice.candidates:
+        local = list(zip(choice.options, choice.candidates, strict=True))
+    elif choice.question and choice.question != UNAVAILABLE:
+        return choice
+    else:
+        return None
+    entries = [(option.label, option.revision) for option in published]
+    entries.extend((f"{label}（独立指标）", revision) for label, revision in local)
+    labels, revisions = zip(*entries)
+    if len(entries) > 8 or len(set(labels)) != len(entries):
+        return Choice(question="有多份同名定义，请限定数据范围，或请维护者补充能区分的口径名称。")
+    return Choice(question="已发布口径和独立指标都匹配这次提问，统计范围可能不同。请选择要用的定义。",
+                  options=labels, candidates=revisions)

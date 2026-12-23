@@ -25,6 +25,14 @@ class Subject:
     # Only pending metric choices need the date replies replayed in the winning calendar.
     calendar_edits: tuple[str, ...] | None = None
 
+    @property
+    def published_choice(self) -> bool:
+        return any(key.startswith("published:") for key, _ in self.candidates)
+
+    @property
+    def published_selected(self) -> bool:
+        return bool(self.selected and self.selected[0].startswith("published:"))
+
     def dump(self) -> dict[str, Any]:
         raw = asdict(self)
         for key in ("start", "end"):
@@ -47,7 +55,7 @@ class Subject:
     def amend(self, answer: str, today: date) -> Subject | None:
         """None starts afresh. Retain unanswered constraints, never a guessed choice."""
         text = unicodedata.normalize("NFKC", answer).strip().rstrip("。?!").strip()
-        labels = self.period.options if self.period.reason else self.options
+        labels = self.period.options if self.period.reason and not self.published_choice else self.options
         ordinal = _ORDINAL.fullmatch(text)
         if ordinal:
             number = ordinal[1]
@@ -55,12 +63,19 @@ class Subject:
             if not 1 <= index <= len(labels):
                 return self if labels else None
             text = unicodedata.normalize("NFKC", labels[index - 1])
-        if self.candidates and not self.period.reason:
+        if self.candidates and (not self.period.reason or self.published_choice):
             for label, candidate in zip(self.options, self.candidates):
                 if text == unicodedata.normalize("NFKC", label):
                     return replace(self, selected=candidate, options=(), candidates=())
         if (self.period.reason or self.options) and _UNSURE.fullmatch(text):
             return self
+        if self.published_choice:
+            return self if period_reply(text) else None
+        if self.published_selected:
+            # A published card binds its own dates. Never silently reuse the old window.
+            if period_reply(text):
+                return Subject(answer, Period(reason="请在同一句话中说明已发布口径名称和新的日期。"))
+            return None
         if text not in labels and not period_reply(text):
             return None
         edit = resolve_period(text, date.fromisoformat(self.calendar_day) if self.calendar_day else today)

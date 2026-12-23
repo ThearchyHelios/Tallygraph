@@ -42,10 +42,11 @@ Agent 路径**：那条路会去翻底表，等于拿着一句高置信的问法
 """
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 from typing import Any
 
 from app.ledger import bindings, changes
@@ -502,6 +503,19 @@ def _strip_claims(raw: Mapping[str, Any]) -> list[str]:
 
 
 @dataclass(frozen=True)
+class PublishedOption:
+    """Server-owned identity for an authorized, source-scoped question."""
+    label: str
+    revision: tuple[str, int]
+
+    @classmethod
+    def of(cls, card: Mapping[str, Any], metric: Mapping[str, Any]) -> PublishedOption:
+        key = json.dumps([card["workflow_id"], card["card_id"], metric["id"]])
+        label = f"{metric.get('name') or '指标'}（{card['caliber'] or card['workflow_name']}，已发布）"
+        return cls(label, ("published:" + key, card["version"]))
+
+
+@dataclass(frozen=True)
 class Route:
     """一条请求该走哪条路：querycore（直接进固定执行）/ clarify（先澄清）/ explore（进探索）/ refused（命中但没授权）。
 
@@ -513,6 +527,9 @@ class Route:
     reason: str
     request: dict[str, Any] = field(default_factory=dict)
     clarifications: tuple[Clarification, ...] = ()
+
+    # Identities stay on the server, including when a route is serialized.
+    options: tuple[PublishedOption, ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
         return {"mode": self.mode, "code": self.code, "reason": self.reason,
@@ -970,7 +987,8 @@ def _permitted(allowed: Any) -> set[tuple[str, int]] | None:
 
 
 async def auto_route(session: Any, *, question: str, purpose: str | None = None,
-                     allowed: Any = None, source_tools: set[str] | None = None) -> Route | None:
+                     allowed: Any = None, source_tools: set[str] | None = None,
+                     selected: tuple[str, int] | None = None, at: datetime | None = None) -> Route | None:
     """普通问数先匹配已发布的问数定义，再兼容没有语义元数据的旧口径。
 
     声明了 semantic 的指标：按业务时区、支持周期与显式对象词典绑定参数，完整匹配才执行；已命中但含糊的请求
@@ -1006,7 +1024,12 @@ async def auto_route(session: Any, *, question: str, purpose: str | None = None,
             if metrics:
                 scoped.append({**card, "metrics": metrics})
         cards = scoped
-    semantic_route = await _semantic_route(session, cards, text, permitted, purpose)
+    if selected:
+        cards = [{**card, "metrics": [metric]} for card in cards for metric in card["metrics"]
+                 if PublishedOption.of(card, metric).revision == selected]
+        if not cards:
+            return None
+    semantic_route = await _semantic_route(session, cards, text, permitted, purpose, at=at)
     if semantic_route is not None:
         return semantic_route
     hints = [item for card in cards for item in (card["workflow_name"], card["caliber"], card["card_title"])]
@@ -1036,6 +1059,7 @@ async def auto_route(session: Any, *, question: str, purpose: str | None = None,
         return _legacy_clarification(cards, text, permitted)
     return Route(ROUTE_EXECUTE, ROUTE_AUTO,
                  f"自动命中固定口径「{chosen['caliber'] or chosen['card_title']}」的指标，直接按固定口径执行，不重复解析/规划",
+                 options=(PublishedOption.of(chosen, chosen["metric"]),),
                  request={"workflow_id": chosen["workflow_id"], "card_id": chosen["card_id"],
                           "metric_ids": [chosen["metric_id"]], "inputs": inputs,
                           "version": chosen["version"], "purpose": purpose})
@@ -1074,11 +1098,12 @@ def _legacy_clarification(cards: Sequence[Mapping[str, Any]], text: str, permitt
                               for c, m, w in allowed if w == best))
     return Route(ROUTE_CLARIFY, "legacy_semantics_required",
                  "已找到相关旧口径：" + "、".join(names[:6]) +
-                 "。这些口径尚未确认对象映射、日期归属或汇总范围，请先在口径工作台完成迁移；本次不会重新找表猜算。")
+                 "。这些口径尚未确认对象映射、日期归属或汇总范围，请先在口径工作台完成迁移；本次不会重新找表猜算。",
+                 options=tuple(PublishedOption.of(c, m) for c, m, w in allowed if w == best))
 
 
 async def _semantic_route(session: Any, cards: Sequence[Mapping[str, Any]], text: str,
-                          permitted: set | None, purpose: str) -> Route | None:
+                          permitted: set | None, purpose: str, *, at: datetime | None = None) -> Route | None:
     """Semantic bindings precede the legacy exact-name path. A known but incomplete request
     asks for clarification rather than re-discovering the database with an Agent.
     Only explicitly authored bindings consume entity identifiers and relative dates.
@@ -1115,17 +1140,21 @@ async def _semantic_route(session: Any, cards: Sequence[Mapping[str, Any]], text
     hinted = [h for h in allowed if _auto_hinted(h, _normalize(text))]
     if hinted:
         allowed = hinted
+    def clarify(reason: str) -> Route:
+        return Route(ROUTE_CLARIFY, ROUTE_AMBIGUOUS, reason,
+                     options=tuple(PublishedOption.of(h, h["metric"]) for h in allowed))
+
     if len(allowed) != 1:
         names = list(dict.fromkeys(str(h["metric"].get("name") or "指标") for h in allowed))
-        return Route(ROUTE_CLARIFY, ROUTE_AMBIGUOUS, "有多种指标口径，请指定要查询的一种：" + "、".join(names[:8]))
+        return clarify("有多种指标口径，请指定要查询的一种：" + "、".join(names[:8]))
     chosen = allowed[0]
     try:
         model = semantic.QuerySemantics.model_validate(chosen["metric"]["semantic"])
     except ValidationError:
-        return Route(ROUTE_CLARIFY, ROUTE_AMBIGUOUS, "这份指标的问数定义尚不完整，请先由维护者确认")
+        return clarify("这份指标的问数定义尚不完整，请先由维护者确认")
     if not model.enabled:
-        return Route(ROUTE_CLARIFY, ROUTE_AMBIGUOUS, "已找到这份指标，但对象、时间和汇总规则尚未确认，暂不能自动取数")
-    values, remaining, problems = semantic.bind(text, model)
+        return clarify("已找到这份指标，但对象、时间和汇总规则尚未确认，暂不能自动取数")
+    values, remaining, problems = semantic.bind(text, model, at=at)
     hints = [chosen["workflow_name"], chosen["caliber"], chosen["card_title"]]
     remainder = _auto_remainder(remaining, hints, remove_dates=False)
     terms = [*_auto_metric_terms(chosen["metric"]), *model.aliases]
@@ -1136,20 +1165,21 @@ async def _semantic_route(session: Any, cards: Sequence[Mapping[str, Any]], text
             return None
         problems.append("还有未确认的查询条件，请明确对象、日期和指标口径")
     if problems:
-        return Route(ROUTE_CLARIFY, ROUTE_AMBIGUOUS, "；".join(dict.fromkeys(problems)))
+        return clarify("；".join(dict.fromkeys(problems)))
     try:
         pinned = await derive.read_pinned(session, chosen["workflow_id"], chosen["version"], chosen["card_id"])
         selected = derive.select_pinned(pinned, metric_ids=[chosen["metric_id"]])
     except derive.NotDerivable:
-        return Route(ROUTE_CLARIFY, ROUTE_AMBIGUOUS, "已找到指标，但它的取数依赖尚未就绪，请先修复该口径")
+        return clarify("已找到指标，但它的取数依赖尚未就绪，请先修复该口径")
     fields = list(selected.entry_fields)
     declared = {f["name"] for f in fields}
     if set(values) - declared:
-        return Route(ROUTE_CLARIFY, ROUTE_AMBIGUOUS, "指标的对象或日期映射没有接入取数参数，请先修复口径")
+        return clarify("指标的对象或日期映射没有接入取数参数，请先修复口径")
     values = params.resolve(fields, values)
     if params.check_nodes(selected.fetches, fields=fields, values=values) or validate_form(input_schema(fields), values):
-        return Route(ROUTE_CLARIFY, ROUTE_AMBIGUOUS, "这份指标还有必填参数未提供，请补齐后查询")
+        return clarify("这份指标还有必填参数未提供，请补齐后查询")
     return Route(ROUTE_EXECUTE, ROUTE_AUTO, "已按确认的对象、时间和指标口径匹配，直接执行固定查询",
+                 options=(PublishedOption.of(chosen, chosen["metric"]),),
                  request={"workflow_id": chosen["workflow_id"], "card_id": chosen["card_id"],
                           "version": chosen["version"], "metric_ids": [chosen["metric_id"]],
                           "inputs": values, "purpose": purpose})

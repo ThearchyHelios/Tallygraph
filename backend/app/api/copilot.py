@@ -10,7 +10,11 @@ import re
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Literal
+from datetime import datetime, timezone
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from app.chat.metric_choice import Choice
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse
@@ -2286,6 +2290,19 @@ async def _fixed_request_ops(payload: GenerateIn):
 
 
 async def _auto_route_ops(payload: GenerateIn) -> list[dict[str, Any]] | None:
+    from app.chat.metric_choice import Choice
+
+    result = await _auto_answer(payload)
+    if isinstance(result, Choice):
+        return [{"op": "reply", "text": " ".join([result.question, *result.options]),
+                 "route": {"mode": "clarify", "code": "shared_metric_name"}}]
+    return result
+
+
+async def _auto_answer(
+    payload: GenerateIn, *, selected: tuple[str, int] | None = None,
+    pending: tuple[tuple[str, int], ...] = (), anchor_ms: int | None = None,
+) -> list[dict[str, Any]] | Choice | None:
     """普通问数（intent=answer）的**保守默认路由**：高置信确定的请求直接按固定口径执行，未经模型。
 
     搭建者及以上匹配之后直接进程内固定执行；普通 user 先过**资产授权**这道闸（app/apps/access.usable_calibers：授权给它
@@ -2305,12 +2322,22 @@ async def _auto_route_ops(payload: GenerateIn) -> list[dict[str, Any]] | None:
         selected_sources = await _sources(session, payload.datasource_ids)
         allowed_tools = {f"db_query__{source.name}" for source in selected_sources}
         allowed = await _allowed_calibers(session, principal)
-        routed = await nlchange.auto_route(session, question=_question_of(payload) or payload.instruction,
-                                           allowed=allowed, source_tools=allowed_tools if payload.datasource_ids else None)
+        from app.chat import metric_choice
+
+        question = _question_of(payload) or payload.instruction
+        at = datetime.fromtimestamp(anchor_ms / 1000, timezone.utc) if anchor_ms is not None else None
+        routed = await nlchange.auto_route(session, question=question, allowed=allowed, selected=selected, at=at,
+                                           source_tools=allowed_tools if payload.datasource_ids else None)
         if routed is None:
-            return None
+            return metric_choice.Choice(question=metric_choice.UNAVAILABLE) if selected or pending else None
         if routed.mode == nlchange.ROUTE_REFUSED:
             return _not_permitted_ops(routed.code)
+        if not selected:
+            conflict = await metric_choice.shared_name(session, question, payload.datasource_ids or (), routed.options)
+            if pending and (not conflict or set(conflict.candidates) != set(pending)):
+                return metric_choice.Choice(question="可用口径已变化，请重新提问并选择。")
+            if conflict:
+                return conflict
         if routed.mode == nlchange.ROUTE_CLARIFY:
             return [{"op": "reply", "text": routed.reason, "route": {"mode": routed.mode, "code": routed.code}}]
         request = {key: value for key, value in routed.request.items() if key != "purpose"}

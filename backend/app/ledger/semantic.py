@@ -115,13 +115,13 @@ def mention(text: str, phrase: str) -> bool:
     return bool(re.search(left + re.escape(phrase) + right, text, re.I))
 
 
-def bind(text: str, semantic: QuerySemantics) -> tuple[dict, str, list[str]]:
+def bind(text: str, semantic: QuerySemantics, *, at: datetime | None = None) -> tuple[dict, str, list[str]]:
     """Consume only recognized dates and explicitly registered entity values. Leave every other word."""
     values: dict = {}
     problems: list[str] = []
     remaining = text
     if semantic.time:
-        dates, remaining = interval(remaining, semantic.time)
+        dates, remaining = interval(remaining, semantic.time, at=at)
         if dates is None:
             periods = "、".join({"day": "单日", "month": "整月"}[p] for p in semantic.time.periods)
             problems.append(f"这份指标支持{periods}查询，请提供相应日期；其他周期需选择匹配口径")

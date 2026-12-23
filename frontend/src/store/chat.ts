@@ -909,11 +909,16 @@ export const useChat = create<ChatState>((set, get) => ({
         const known = new Set(mem.map((t) => t.serverId).filter(Boolean))
         const extra = restored.filter((t) => !known.has(t.serverId))
         // 数据源范围接着上一问的：回来追问的多半还是那个库。输入框旁写着范围，不是暗中沿用
-        const lastScope = restored[restored.length - 1]?.scope
+        const last = restored[restored.length - 1]
+        const lastScope = last?.scope
+        // An unanswered clarification resumes in the mode that produced it. A background
+        // fetch for a different conversation must never change the active composer.
+        const resumeChoice = !mem.length && last?.asked && useConversations.getState().currentId === conversationId
         return {
           byConversation: { ...s.byConversation, [conversationId]: mem.length ? [...extra, ...mem] : restored },
           loadState: { ...s.loadState, [conversationId]: 'ready' },
           loadError: { ...s.loadError, [conversationId]: undefined },
+          ...(resumeChoice && last.depth ? { depth: last.depth } : {}),
           ...(lastScope && !(conversationId in s.scopes) ? { scopes: { ...s.scopes, [conversationId]: lastScope } } : {}),
         }
       })

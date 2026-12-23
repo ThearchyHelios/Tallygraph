@@ -494,7 +494,9 @@ class ChatTurnExecution(runtime.JobRun):
         retry = self.mode in AUTO_RETRY_MODES
         graph = row.graph if policy.has_nodes(row.graph) else None
         if not self.request.get("follow"):
-            if (self.mode in ("ask", "retry", "escalate") and not self.request.get("business")
+            if (self.mode in ("ask", "retry", "escalate")
+                    and (not self.request.get("business") or driver.subject.published_choice
+                         or driver.subject.published_selected)
                     and await self._published(driver)):
                 await self._conclude()
                 return
@@ -523,7 +525,10 @@ class ChatTurnExecution(runtime.JobRun):
         """Use the approved implementation in either mode, including refusals."""
         from fastapi import HTTPException
 
-        from app.api.copilot import GenerateIn, _auto_route_ops
+        from dataclasses import replace
+
+        from app.api.copilot import GenerateIn, _auto_answer
+        from app.chat.metric_choice import Choice
 
         # Fixed definitions match only the business question, never retry
         # instructions, previous graphs or a generated calendar hint.
@@ -531,13 +536,25 @@ class ChatTurnExecution(runtime.JobRun):
                              conversation_id=self.conversation_id, turn_id=self.turn_id,
                              datasource_ids=driver.datasource_ids or None)
         try:
-            ops = await _auto_route_ops(payload)
+            subject = driver.subject
+            ops = await _auto_answer(
+                payload, selected=subject.selected, pending=subject.candidates,
+                anchor_ms=self.request.get("anchor_ms") if subject.published_selected else None,
+            )
         except HTTPException as exc:
             driver.refusal = exc
             driver.turn.path = "build_failed"
             return True
         if ops is None:
             return False
+        if isinstance(ops, Choice):
+            if ops.options:
+                pending = replace(driver.subject, options=ops.options, candidates=ops.candidates, calendar_edits=())
+                self.request = {**self.request, "business": pending.dump()}
+                await self._job(request=self.request)
+            driver.turn.path = "asked"
+            driver.turn.asked = {"question": ops.question, "options": list(ops.options)}
+            return True
         driver.question_scope = {}
         driver.published_ops = ops
         await ChatDriver.drive(driver)
