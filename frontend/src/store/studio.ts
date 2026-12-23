@@ -7,7 +7,8 @@ import { connectMergeInput, isQueryNode } from '../canvas/mergeInputs'
 import { connectAnalysisInput } from '../canvas/analysisItems'
 import { contentSig, isMissingEndpoint, normalizeUpgrade } from '../canvas/issues'
 import { NODE_DEFS, sourceHandles } from '../canvas/nodeDefs'
-import { toast } from '../components/ui'
+import { confirmDialog, toast } from '../components/ui'
+import { registerLeaveGuard } from '../lib/leave'
 import { humanizeError } from '../lib/errors'
 import { formatShortcut } from '../lib/keys'
 import { CATALOG_PATCH_TEXT, LOOK_TEXT, UPGRADE_TEXT, publishedLevelOf } from '../lib/terms'
@@ -2621,6 +2622,77 @@ export const useStudio = create<StudioState>((set, get) => {
   },
   }
 })
+
+// 守卫随画布状态初始化。直接打开问数据时，工作流选择器和编排页可能都还没有加载。
+/**
+ * 有未保存的改动时，换图之前问一句。全局有撤销，但撤销栈属于这张图——换走就没了。
+ * 返回 true 表示可以换。
+ */
+export async function confirmDiscard(): Promise<boolean> {
+  const { dirty, workflow } = useStudio.getState()
+  if (!dirty) return true
+  return confirmDialog({
+    // 可能是在别的页上问的（记录页打开另一张工作流）：说出是哪一张的改动
+    title: workflow ? `放弃「${workflow.name}」未保存的改动？` : '放弃画布上未保存的改动？',
+    consequences: ['切换后，这些修改和撤销记录都将丢失', `如需保留，请先取消，回到画布按 ${formatShortcut('Mod+S')} 保存`],
+    confirmLabel: '放弃并切换',
+    danger: true,
+  })
+}
+
+/**
+ * 守卫里人已经说了「放弃并切换」的那一跳。地址落到那儿之后编排页的 URL→画布不再问
+ * 第二遍：takeDiscarded(pathname) 取一次就清掉。
+ *
+ * 先建再跳的（canLeave('/studio/') 问过，建完 navigate(`/studio/${新 id}`, leavePass())）
+ * 问的时候还没有新 id，记下的只是 '/studio/'：它认接下来打开的任何一张。只认完全相同的
+ * 路径的话，照着这个写法做反而要问两遍——第二遍点取消，刚建的那张就成了孤儿
+ */
+const ANY_WORKFLOW = '/studio/'
+let discardedFor: string | null = null
+export function takeDiscarded(pathname: string): boolean {
+  const hit = discardedFor === pathname || (discardedFor === ANY_WORKFLOW && pathname.startsWith(ANY_WORKFLOW))
+  if (hit) discardedFor = null
+  return hit
+}
+
+/**
+ * 画布有没保存的改动时，换到另一张工作流先问——在地址跳之前问。以前是编排页的 URL→画布
+ * 事后才问：浏览器后退、⌘K、记录页的「在画布中打开」已经把地址换成了那一张，取消时再
+ * replace 回来，从记录页过来的连 ?run= 也丢了。
+ *
+ * 跟着 dirty 登记在模块级，不是编排页挂着时才登记：画布在 store 里，离开编排页它也还在，
+ * 从别的页打开另一张工作流一样会把它换掉。去别的页不拦（只认 /studio/<别的 id>）；关页、
+ * 刷新由 lib/leave 让浏览器问一句。要先建东西再跳的（从问数据页建一张再打开），先
+ * canLeave('/studio/') 问过、跳的时候带 leavePass()，整条路只问这一遍（见 takeDiscarded）
+ */
+const discardGuard = (): (() => void) => registerLeaveGuard({
+  blocks: (next) => {
+    const id = useStudio.getState().workflow?.id
+    return next != null && next.pathname.startsWith('/studio/') && next.pathname !== `/studio/${id}`
+  },
+  confirm: async (next) => {
+    const ok = await confirmDiscard()
+    // 这一问说了取消，就别让上一问记下的还作数
+    discardedFor = ok && next ? next.pathname : null
+    return ok
+  },
+})
+let unguard: (() => void) | null = null
+const stopWatching = useStudio.subscribe((s) => {
+  if (s.dirty === (unguard != null)) return
+  if (s.dirty) {
+    unguard = discardGuard()
+  } else {
+    unguard?.()
+    unguard = null
+    discardedFor = null
+  }
+})
+// 热更新换上这个模块时画布可能已经带着没存的改动：订阅要等下一次变化才登记，先补上
+if (useStudio.getState().dirty) unguard = discardGuard()
+// 热更新换掉这个模块时撤掉旧的那道：两道守卫会把同一句问两遍
+import.meta.hot?.dispose(() => { stopWatching(); unguard?.() })
 
 // 开发期把 store 挂到 window 上，好让 playwright 直接读状态做断言——
 // 界面上看不出"事件收全了没有"，只能问 store。生产构建里去掉。

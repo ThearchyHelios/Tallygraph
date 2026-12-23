@@ -3517,6 +3517,11 @@ for (const theme of THEMES) {
     await ask.getByRole('button', { name: '取消' }).click().catch(() => {})
     await page.waitForTimeout(300)
     check('说了取消：不建，留在问数据页', creates.length === 0 && new URL(page.url()).pathname.startsWith('/chat'))
+    const preserved = await page.evaluate(() => {
+      const { dirty, workflow } = window.__studio.getState()
+      return dirty && workflow?.id === 'wf-dirty'
+    })
+    check('取消后画布仍保留原工作流和未保存标记', preserved)
     await openBtn.click()
     await ask.waitFor({ timeout: 3000 }).catch(() => {})
     await ask.getByRole('button', { name: '放弃并切换' }).click().catch(() => {})
