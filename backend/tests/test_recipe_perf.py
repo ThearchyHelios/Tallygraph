@@ -194,8 +194,9 @@ def judge(record_property, name: str, value: float, target: float | None, unit: 
         return row
     ratio = value / target
     verdict = "通过" if ratio <= 1 else ("待优化" if ratio <= FAIL_FACTOR else "不通过")
-    row = {"item": name, "value": round(value, 2), "target": round(target, 2), "unit": unit,
-           "ratio": round(ratio, 2), "verdict": verdict}
+    # 显示时才取舍小数位。验收断言、判词和留存的实测必须基于同一个原始比值。
+    row = {"item": name, "value": value, "target": target, "unit": unit,
+           "ratio": ratio, "verdict": verdict}
     RESULTS.append(row)
     record_property(name, json.dumps(row, ensure_ascii=False))
     print(f"\n[perf] {name}: {value:.2f} {unit}（目标 {target:.2f} {unit}，{ratio:.2f} 倍）{verdict}")
@@ -206,6 +207,18 @@ def assert_all(rows: list[dict[str, Any]]) -> None:
     bad = [r for r in rows if r["ratio"] > FAIL_FACTOR]
     assert not bad, "超过目标 1.5 倍：" + "；".join(
         f"{r['item']} {r['value']} {r['unit']}（目标 {r['target']}，{r['ratio']} 倍）" for r in bad)
+
+
+def test_upload_performance_boundary_preserves_unrounded_measurements(monkeypatch):
+    monkeypatch.setattr(f"{__name__}.RESULTS", [])
+    def measure(seconds):
+        return judge(lambda *_: None, "上传新一期", seconds, 25.0)
+
+    assert_all([measure(25.0), measure(37.5)])
+    over = measure(37.501)
+    assert over["verdict"] == "不通过"
+    with pytest.raises(AssertionError, match="37.501"):
+        assert_all([over])
 
 
 async def _timed(coro) -> tuple[Any, float]:
@@ -336,8 +349,8 @@ def teardown_module(_module) -> None:
     if RESULTS:
         print("\n[perf] 汇总：")
         for row in RESULTS:
-            target = f"目标 {row['target']} {row['unit']}，{row['ratio']} 倍" if row["target"] is not None else "无目标"
-            print(f"[perf]   {row['item']}: {row['value']} {row['unit']}（{target}，{row['verdict']}）")
+            target = f"目标 {row['target']} {row['unit']}，{row['ratio']:.2f} 倍" if row["target"] is not None else "无目标"
+            print(f"[perf]   {row['item']}: {row['value']:.3f} {row['unit']}（{target}，{row['verdict']}）")
 
 
 # --------------------------------------------------------------------------
