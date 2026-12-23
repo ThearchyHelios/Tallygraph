@@ -126,6 +126,27 @@ try {
   assert(!log.transient.includes('中断均在计划活动时段之外'))
   await action('刷新调查').click()
   await panel.getByText(/中断均在计划活动时段之外/).waitFor()
+  if (password) {
+    // Choose a short deadline via the public API; the scheduler is deliberately off.
+    const setup = await page.request.post(list, {
+      headers: { 'X-AgentLab-Request': '1', 'Idempotency-Key': 'short-manual' },
+      data: { expected_revision: 1, manual: true, previous_id: next.id, budget: { max_seconds: 2 } },
+    })
+    assert.equal(setup.status(), 202)
+    const short = await setup.json()
+    await action('刷新调查').click()
+    await send('暂停调查', '/actions')
+    await panel.getByText('已到调查截止时间').waitFor()
+    log.expired = await panel.innerText()
+    assert(!log.expired.includes('继续调查'))
+    await panel.getByLabel('逐步执行').check()
+    await panel.getByLabel('核查问题').fill('暂停到期后另起修订')
+    const renewed = await send('新建调查修订', '/investigations')
+    assert.equal(renewed.previous_id, short.id)
+    assert.equal(renewed.usage.source_requests, 0)
+    await send('停止调查', '/actions')
+    await panel.getByText('已按要求停止').waitFor()
+  }
   const disabled = await page.request.post(base + '/test-only/revoke')
   assert(disabled.ok())
   const refused = page.waitForResponse(r => r.url() === list && r.status() === 403)
@@ -133,6 +154,7 @@ try {
   log.revoked = (await refused).status()
   await panel.waitFor({ state: 'detached' })
   assert(!(await page.locator('body').innerText()).includes('中断均在计划活动时段之外'))
+  assert(!(await page.locator('body').innerText()).includes('暂停到期后另起修订'))
   assert.deepEqual(errors, [])
   writeFileSync(join(out, 'browser.json'), JSON.stringify(log, null, 2))
 } catch (e) {

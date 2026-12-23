@@ -30,6 +30,7 @@ from app.monitoring.projection import resolve_report
 from app.monitoring.quality import _canonical_sha256 as fingerprint
 
 TERMINAL = {"completed", "failed", "limited", "cancelled"}
+ACTIVE = ("queued", "paused", "running")
 POLICY = "investigation.v1"
 LEASE = timedelta(seconds=30)
 
@@ -100,6 +101,16 @@ async def authorized(db, job, principal, *, current=True):
     return report, bundle
 
 
+async def expire_if_due(db, jid, now):
+    """Seal a timeout and free its slot together, including when scheduling is off."""
+    result = await db.execute(update(Job).where(
+        Job.id == jid, Job.deadline <= now, Job.state.in_(ACTIVE),
+    ).values(state="limited", stop_reason="budget_timeout", revision=Job.revision+1,
+             token=None, expires=None))
+    if result.rowcount:
+        await db.execute(delete(Slot).where(Slot.investigation_id == jid))
+
+
 async def create(db, principal, run, body: Start, key):
     if not enabled():
         raise unavailable()
@@ -122,6 +133,11 @@ async def create(db, principal, run, body: Start, key):
             raise conflict()
         await authorized(db, previous, principal)
         return previous, False
+    # GET is read-only. Reconcile the actor's slot on the next write without
+    # depending on the scheduler or making the actor cancel a timed-out job.
+    occupying = await db.scalar(select(Slot.investigation_id).where(Slot.slot == slot))
+    if occupying:
+        await expire_if_due(db, occupying, utcnow())
     if body.previous_id is not None:
         prior = await db.get(Job, body.previous_id)
         await authorized(db, prior, principal)
@@ -171,10 +187,12 @@ async def view(db, job, principal):
     records = await steps(db, job.id)
     outputs = {s.tool: s.output for s in records}
     available = {"queued": ["pause", "cancel"], "running": ["pause", "cancel"], "paused": ["resume", "cancel"]}
-    actions = list(available.get(job.state, []))
-    if job.context["manual"] and job.state == "queued":
+    expired = job.state in ACTIVE and job.deadline <= utcnow()
+    state = "limited" if expired else job.state
+    actions = list(available.get(state, []))
+    if job.context["manual"] and state == "queued":
         actions.append("advance")
-    if not report["supersession"]["current"] or job.deadline <= utcnow():
+    if not report["supersession"]["current"]:
         actions = [x for x in actions if x == "cancel"]
     meter = Meter(job.id, job.token or "")
     usage, attempts = await meter.snapshot()
@@ -183,10 +201,10 @@ async def view(db, job, principal):
     if "recommend_methods" in outputs and report["supersession"]["current"]:
         suggestions = await methods(db, job, principal)
         await authorized(db, job, principal)
-    return {"id": job.id, "status_url": f"/api/monitoring/investigations/{job.id}", "run_id": job.run_id, "revision": job.revision, "state": job.state, "mode": job.mode,
+    return {"id": job.id, "status_url": f"/api/monitoring/investigations/{job.id}", "run_id": job.run_id, "revision": job.revision, "state": state, "mode": job.mode,
             "question": job.context["question"], "previous_id": job.context["previous_id"], "manual": job.context["manual"],
             "budget": job.limits, "usage": usage, "attempts": attempts,
-            "deadline": job.deadline, "stop_reason": job.stop_reason,
+            "deadline": job.deadline, "stop_reason": "budget_timeout" if expired else job.stop_reason,
             "current": report["supersession"]["current"], "allowed_actions": actions,
             "comparison": job.context["comparison"], "method_suggestions": suggestions,
             "steps": [{"ordinal": s.ordinal, "tool": s.tool, "output": s.output, "at": s.sealed_at} for s in records],
@@ -207,7 +225,7 @@ async def act(db, job, principal, item: Action, key):
             or (item.action == "pause" and job.state == "paused")
             or (item.action == "resume" and job.state != "paused")
             or (item.action == "advance" and (not job.context["manual"] or job.state != "queued"))
-            or (item.action != "cancel" and job.deadline <= utcnow())):
+            or job.deadline <= utcnow()):
         raise conflict()
     # Claim a manual step in the same revision as its receipt. A delayed callback must
     # never pick up a later queue entry after the user has paused and resumed.
@@ -418,12 +436,9 @@ async def recover():
         return []
     now = utcnow()
     async with base.SessionLocal() as db:
-        expired = list(await db.scalars(select(Job.id).where(Job.deadline <= now, Job.state.in_(("queued", "paused"))).limit(32)))
+        expired = list(await db.scalars(select(Job.id).where(Job.deadline <= now, Job.state.in_(ACTIVE)).limit(32)))
         for jid in expired:
-            result = await db.execute(update(Job).where(Job.id == jid, Job.state.in_(("queued","paused"))).values(
-                state="limited", stop_reason="budget_timeout", revision=Job.revision+1))
-            if result.rowcount:
-                await db.execute(delete(Slot).where(Slot.investigation_id == jid))
+            await expire_if_due(db, jid, now)
         await db.commit()
         # Exclude queued manual jobs before LIMIT. They wait for a person, potentially for many ticks.
         candidates = select(Job.id).where(claimable(now, recovering=True)).order_by(Job.created_at, Job.id).limit(32)

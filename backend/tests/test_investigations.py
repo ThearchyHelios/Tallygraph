@@ -102,6 +102,29 @@ async def test_manual_dispatch_receipt_claims_only_the_requested_step(watch_sour
 
 
 @pytest.mark.asyncio
+async def test_deadline_allows_new_revision_without_scheduler(watch_source):
+    import asyncio
+
+    _, client, _, key = watch_source
+    run = (await diagnosis(client, key))["diagnosis_run_id"]
+    first = (await start(client, run, budget={"max_seconds": 1})).json()
+    paused = (await action(client, first, "pause", "p")).json()
+    assert paused["state"] == "paused"
+    assert (await start(client, run, "premature", previous_id=first["id"])).status_code == 409
+    await asyncio.sleep(1.05)
+    expired = (await client.get(f"checks/{run}/investigations")).json()["item"]
+    assert expired["state"] == "limited" and expired["stop_reason"] == "budget_timeout"
+    assert not expired["allowed_actions"]
+    assert (await action(client, paused, "resume", "late")).status_code == 409
+    next_job = await start(client, run, "renew", previous_id=first["id"])
+    assert next_job.status_code == 202 and next_job.json()["previous_id"] == first["id"]
+    assert (await start(client, run, "duplicate", previous_id=first["id"])).status_code == 409
+    original = (await client.get(f"investigations/{first['id']}")).json()
+    assert original["stop_reason"] == "budget_timeout" and not original["steps"]
+    assert original["usage"]["source_requests"] == 0
+
+
+@pytest.mark.asyncio
 async def test_reclaimed_lease_refuses_late_worker_and_edited_input(watch_source):
     _, client, _, key = watch_source
     run = (await diagnosis(client, key))["diagnosis_run_id"]
