@@ -35,9 +35,18 @@ For installation, upgrades, backups, sandbox permissions, and common problems, s
 - `deploy.sh` recognizes the data directory by its `.agentlab-data` marker file (or by `agentlab.db` or `.secret_key`); don't delete it.
 - The schema and default data are filled in automatically at startup.
 
-### Where the app database goes
+### Upgrading an existing site in WSL
 
-For Docker Desktop on Windows, use the [PowerShell migration guide](../../deploy/WINDOWS.md) included in the standard linux/amd64 bundle.
+Use the standard Linux bundle in the original WSL distribution with Docker Desktop integration enabled for Linux containers. Run all commands in that WSL terminal.
+
+1. Check `docker context show` and `docker ps -a` to confirm the original container is visible. Keep the old bundle, image, container and data directory in place. This workflow requires one directory bind mount at `/data` with no nested mounts.
+2. Extract the new tar into a separate directory on the Linux filesystem. Run `sha256sum -c SHA256SUMS` there before copying the previous `agentlab.env`. Preserve the original container name, port, encryption key and any effective `DEPLOY_*` overrides.
+3. Set `DATA_DIR` to the original **absolute Linux path in WSL**, such as `/home/alice/agentlab_data`. Resolve an old relative path against the old bundle directory. Avoid Windows paths, the container's `/data` and Docker Desktop's internal paths. When the paths differ, the script compares read-only mounts inside a container. If it cannot confirm they refer to the same directory, check the WSL distribution, context and configuration. Keep the original container for this check.
+4. Schedule downtime, stop other writers and take an independent backup outside both bundle directories and the data directory. For SQLite, run `./deploy.sh stop` before backing up the entire data directory and configuration. With PostgreSQL, also take a database dump while the database is available.
+5. From the new bundle, run **one** command. Use `./deploy.sh migrate-to-postgres` to move an existing SQLite site to built-in PostgreSQL. Use `./deploy.sh upgrade` to keep the current database. Check `./deploy.sh status` afterward. A failed migration can leave a previously stopped SQLite container stopped. Confirm the original deployment was restored before running `./deploy.sh start`.
+6. Reopen an existing workspace, check answers and attachments, read an uploaded table, save a change and verify it after a restart. Test access to any external Oracle database separately over the required VPN.
+
+### Where the app database goes
 
 There are three ways to place the app database; choose one:
 
@@ -62,12 +71,12 @@ For details on the three options, see the PostgreSQL section of deploy/README.md
 
 ## The data directory
 
-All data lives in the data directory (`data/` by default):
+The data directory (`data/` by default) holds files for every deployment. SQLite deployments also keep their databases here.
 
 | Path | Contents |
 |---|---|
-| `agentlab.db` | Application data (the app database) |
-| `checkpoints.db` | Execution checkpoints |
+| `agentlab.db` | SQLite application database |
+| `checkpoints.db` | SQLite execution checkpoints |
 | `artifacts/` | Artifact store |
 | `workspace/` | Sandbox files |
 | `uploads/` | Uploaded files |
@@ -75,7 +84,7 @@ All data lives in the data directory (`data/` by default):
 | `files/` | Form attachments |
 | `.secret_key` | Encryption key |
 
-- Deleting `data/` restores factory settings.
+- Keep the entire directory, including keys and the built-in database's `.postgres/` configuration.
 - When the app database uses PostgreSQL, `agentlab.db` and `checkpoints.db` are no longer used, and the application data and checkpoints live in PostgreSQL; everything else stays in `data/`, so you still need the data directory and still need to back it up.
 - For sharing one data directory across several machines, see [Multiple machines](postgresql-and-scaling.md#multiple-machines).
 

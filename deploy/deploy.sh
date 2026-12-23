@@ -314,11 +314,16 @@ ensure_image() {
 # 数据目录
 # ---------------------------------------------------------------------------
 prepare_data() {
-  DATA_CREATED=""
-  [ -d "$DATA_PATH" ] || DATA_CREATED=1
-  mkdir -p "$DATA_PATH" 2>/dev/null \
-    || die "无法创建数据目录 ${DATA_PATH}。权限不够的话用 sudo 运行，或者把 DATA_DIR 改到有写权限的位置"
-  DATA_ABS="$(cd "$DATA_PATH" && pwd -P)"
+  if [ ! -d "$DATA_PATH" ]; then
+    if [ "$CMD" != install ] || container_exists "$CONTAINER_NAME"; then
+      if [ "$CMD" = migrate-to-postgres ] && ! container_exists "$CONTAINER_NAME"; then
+        die "找不到 SQLite 数据目录 ${DATA_PATH}。$DATA_HINT 仅全新站点使用 ./deploy.sh install --postgres。"
+      fi
+      die "找不到原数据目录 ${DATA_PATH}。$DATA_HINT"
+    fi
+    mkdir -p "$DATA_PATH" 2>/dev/null || die "无法创建数据目录 ${DATA_PATH}，请检查权限"
+  fi
+  DATA_ABS="$(cd "$DATA_PATH" && pwd -P)" || die "无法进入数据目录 ${DATA_PATH}。$DATA_HINT"
   case "$DATA_ABS" in
     /|/bin|/boot|/dev|/etc|/home|/lib|/opt|/proc|/root|/sbin|/srv|/sys|/usr|/var)
       die "DATA_DIR 不能是系统目录：$DATA_ABS" ;;
@@ -327,21 +332,53 @@ prepare_data() {
   say "数据目录：${DATA_ABS}${TILDE_NOTE:-}"
 }
 
-# 已经有同名容器时：它得是 AgentLab 的，数据目录也得和配置的是同一个。
-# 升级解到新目录、DATA_DIR 还是相对路径，是最容易踩的坑：新容器会从一个空库开始，看着像数据丢了
-WINDOWS_HINT="使用 Windows Docker Desktop 时请参阅 WINDOWS.md，可从 PowerShell 用 .\deploy.ps1 Migrate -FromContainer 指定原 SQLite 容器。"
+DATA_HINT="请在原来的 Linux 或 WSL 发行版中检查 Docker 上下文、CONTAINER_NAME 和 DATA_DIR，使用原来的 Linux 路径。请保留旧容器和数据，不要填 Docker 内部路径。"
+
+# WSL 的绑定源可能显示成 Docker 虚拟机里的路径。让同一个 Linux 内核
+# 比较原挂载与候选挂载的设备号和 inode，不靠路径前缀、文件名或内容猜测。
+# 用原容器的镜像 ID，离线、停机及旧版应用都能检查，无需宿主机 Python。
+same_mount() {
+  local name="$1" original="$2" candidate="$3" id image quoted
+  local ids
+  ids="$(docker inspect -f '{{.Id}} {{.Image}}' "$name")" || return 1
+  read -r id image <<<"$ids"
+  [ -n "$id" ] && [ -n "$image" ] || return 1
+  # 密码文件也需要比较时，使用应用镜像里的 Python，不依赖 PostgreSQL 镜像。
+  if [ "$name" = "$POSTGRES_CONTAINER" ]; then image="${OPS_IMAGE:-$IMAGE}"; fi
+  quoted="${candidate//\"/\"\"}"
+  docker run --rm --pull never --network none --read-only --volumes-from "$id:ro" \
+    --mount "type=bind,\"source=$quoted\",target=/agentlab-candidate,readonly" \
+    --entrypoint python "$image" -I -B -S -c '
+import os, sys
+old, new = sys.argv[1], "/agentlab-candidate"
+try:
+    readonly = all(os.statvfs(p).f_flag & os.ST_RDONLY for p in (old, new))
+    expected = os.path.isdir if old == "/data" else os.path.isfile
+    ok = readonly and expected(old) and os.path.samefile(old, new)
+except OSError:
+    ok = False
+sys.exit(0 if ok else 1)
+' "$original"
+}
+
+# 原挂载信息仅用于确认身份，后续读写始终使用已核对的宿主机 DATA_ABS。
 check_existing() {
   container_exists "$CONTAINER_NAME" || return 0
   check_is_agentlab
-  local old_src
-  old_src="$(data_source_of "$CONTAINER_NAME")"
+  local mounts entry old_src=""
+  mounts="$(docker inspect -f '{{range .Mounts}}{{println .Destination .Type .Source}}{{end}}' "$CONTAINER_NAME")" \
+    || die "无法读取原容器挂载。$DATA_HINT"
+  while IFS= read -r entry; do
+    case "$entry" in
+      "/data bind /"*) old_src="${entry#/data bind }" ;;
+      /data/*|"/data "*) die "原容器的 /data 必须是单个目录绑定挂载，且不含子挂载。$DATA_HINT" ;;
+    esac
+  done <<<"$mounts"
+  [ -n "$old_src" ] || die "无法确认原容器的 /data 挂载。$DATA_HINT"
   [ "$old_src" != "$DATA_ABS" ] || return 0
-  # 刚才为这次部署新建的空目录收回去，别留一个误导人的空 data
-  [ -z "$DATA_CREATED" ] || rmdir "$DATA_ABS" 2>/dev/null || true
-  die "现有容器 ${CONTAINER_NAME} 用的数据目录是 ${old_src:-无法确认}，而 agentlab.env 配置的是 ${DATA_ABS}。
-直接换过去，新容器会从一个空库开始（旧数据还在原处，不会丢）。
-  - 要沿用原来的数据，请核对原来的 DATA_DIR 和 /data 挂载。$WINDOWS_HINT
-  - 确实要换新目录：先 ./deploy.sh uninstall，再 ./deploy.sh install。"
+  same_mount "$CONTAINER_NAME" /data "$DATA_ABS" \
+    || die "无法确认原容器 /data 和 DATA_DIR=$DATA_ABS 是同一目录，已停止操作。$DATA_HINT"
+  say "原容器 /data 与 $DATA_ABS 已通过只读同目录检查"
 }
 
 fix_data_owner() {
@@ -450,10 +487,6 @@ print(d.get("selected_because") or d.get("backend") or "未知")
 container_exists() { docker container inspect "$1" >/dev/null 2>&1; }
 
 container_state() { docker inspect -f '{{.State.Status}}' "$1" 2>/dev/null || echo missing; }
-
-data_source_of() {
-  docker inspect -f '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}' "$1" 2>/dev/null || true
-}
 
 require_container() {
   container_exists "$CONTAINER_NAME" || die "没有名为 $CONTAINER_NAME 的容器。还没部署的话运行 ./deploy.sh install"
@@ -604,18 +637,24 @@ DB_OPTS=()
 stored_state() {
   local file="$DATA_ABS/$PG_STATE_REL" dir="$DATA_ABS/.postgres" line
   if [ -r "$file" ]; then
-    line="$(grep '^mode=' "$file" 2>/dev/null | head -n 1 || true)"
-    case "${line#mode=}" in builtin|migrating) echo "${line#mode=}" ;; *) echo sqlite ;; esac
+    line="$(grep '^mode=' "$file")" || die "数据目录的数据库状态不可读，请核对 $file"
+    line="${line#mode=}"
   elif [ -e "$file" ] || { [ -e "$dir" ] && [ ! -x "$dir" ]; } || [ ! -x "$DATA_ABS" ]; then
-    ops state | tail -n 1
+    line="$(ops state --get mode)" || die "无法确认数据库状态，请检查目录权限和挂载"
   else
-    echo sqlite
+    line=sqlite
   fi
+  case "$line" in
+    builtin|migrating|sqlite) echo "$line" ;;
+    *) die "无法识别数据库状态，请核对 $file" ;;
+  esac
 }
 
 # 实际用的：只有 builtin 算内置，migrating 还是 SQLite
 stored_mode() {
-  case "$(stored_state)" in builtin) echo builtin ;; *) echo sqlite ;; esac
+  local state
+  state="$(stored_state)" || return 1
+  case "$state" in builtin) echo builtin ;; *) echo sqlite ;; esac
 }
 
 volume_exists() { docker volume inspect "$1" >/dev/null 2>&1; }
@@ -860,7 +899,8 @@ pg_is_ours() {
     PG_NOT_OURS="它不是 deploy.sh 起的内置 PostgreSQL"
   elif [ -n "$dep" ] && [ "$dep" != "$DEPLOY_ID" ]; then
     PG_NOT_OURS="它是另一个部署的内置 PostgreSQL（部署编号 ${dep}，这个数据目录是 ${DEPLOY_ID:-还没有}）"
-  elif [ -z "$dep" ] && [ "$pw" != "$DATA_ABS/.postgres/password" ]; then
+  elif [ -z "$dep" ] && [ "$pw" != "$DATA_ABS/.postgres/password" ] && \
+       { [ -z "$pw" ] || ! same_mount "$POSTGRES_CONTAINER" /run/agentlab/password "$DATA_ABS/.postgres/password"; }; then
     PG_NOT_OURS="它挂的密码文件是 ${pw:-（没有）}，不是这个数据目录（${DATA_ABS}）的，是另一个部署的内置 PostgreSQL"
   elif [ "$vol" != "$POSTGRES_VOLUME" ]; then
     PG_NOT_OURS="它挂的数据卷是 ${vol:-（没有）}，不是 agentlab.env 里的 $POSTGRES_VOLUME"
@@ -960,6 +1000,7 @@ start_pg() {
 # 一个起不来的库容器不该在后台一直重启），下次 start_pg 起它时恢复
 stop_pg() {
   container_exists "$POSTGRES_CONTAINER" || return 0
+  check_pg_is_ours
   [ "${1:-}" != --no-restart ] || docker update --restart=no "$POSTGRES_CONTAINER" >/dev/null 2>&1 || true
   case "$(container_state "$POSTGRES_CONTAINER")" in
     running|restarting) ;;
@@ -1000,7 +1041,7 @@ backup_sqlite() {
   # 容器里看到的是 /data/…，换成宿主机上的路径
   case "$out" in
     /data/*) say "备份好了：${out/#\/data/$DATA_ABS}" ;;
-    *) say "$out" ;;
+    *) warn "没有取得 SQLite 备份目录，拒绝继续"; return 1 ;;
   esac
 }
 
@@ -1041,7 +1082,9 @@ cmd_install() {
   PG_APPLY_IMAGE=1
   if [ "$MODE" = builtin ]; then
     ensure_pg_image
-    if [ "$(stored_mode)" != builtin ]; then
+    local current
+    current="$(stored_mode)" || die "无法确认原数据库，取消安装"
+    if [ "$current" != builtin ]; then
       # 新部署：数据卷要是已经有了，里面的库是按别的密码初始化的（多半是以前 uninstall 留下的），连不上，也不该拿来用
       volume_exists "$POSTGRES_VOLUME" && die "docker 数据卷 $POSTGRES_VOLUME 已经存在，不是这个数据目录建的（多半是以前卸载时留下的
 内置 PostgreSQL 的数据）。
@@ -1221,25 +1264,30 @@ cmd_migrate_to_postgres() {
   echo "    另有一份备份在 backups/sqlite/。用一段时间确认没问题后再删（见 README「用 PostgreSQL」）"
 }
 
-# start / stop / restart / status / logs / uninstall：数据目录看容器实际挂的，没有容器再看配置
+# 日常管理也核对原挂载。Docker 虚拟机中的 Source 不一定能从 WSL 访问。
 # 这几个只管容器，不改配置：模式照数据目录里记的认，agentlab.env 和它冲突（内置的又设了外接地址）也不在这里拦，留给 install
 locate_data() {
   DATA_ABS=""
+  if [ -d "$DATA_PATH" ]; then
+    DATA_ABS="$(cd "$DATA_PATH" && pwd -P)" || die "无法进入数据目录。$DATA_HINT"
+  fi
   if container_exists "$CONTAINER_NAME"; then
-    DATA_ABS="$(data_source_of "$CONTAINER_NAME")"
-    [ -n "$DATA_ABS" ] && [ -d "$DATA_ABS" ] || die "无法在本机确认现有容器的 /data 挂载。$WINDOWS_HINT"
+    [ -n "$DATA_ABS" ] || die "找不到原数据目录 ${DATA_PATH}。$DATA_HINT"
+    check_existing
     OPS_IMAGE="$(docker inspect -f '{{.Config.Image}}' "$CONTAINER_NAME")"
   fi
-  if [ -z "$DATA_ABS" ] && [ -d "$DATA_PATH" ]; then DATA_ABS="$(cd "$DATA_PATH" && pwd -P)"; fi
+  local saved=sqlite
+  if [ -n "$DATA_ABS" ]; then saved="$(stored_state)" || die "无法确认原数据库"; fi
   MODE="sqlite"
-  if [ -n "$DATA_ABS" ] && [ "$(stored_mode)" = builtin ]; then
+  if [ "$saved" = builtin ]; then
     MODE="builtin"
   elif [ -n "$EXTERNAL_URL_SET" ]; then
     MODE="external"
   fi
   # 内置库用着、或者切到一半：起停、卸载都要动库的容器，先核对名字（顺带拿到部署编号）
-  if [ -n "$DATA_ABS" ]; then
-    case "$(stored_state)" in builtin|migrating) check_pg_names ;; esac
+  case "$saved" in builtin|migrating) check_pg_names ;; esac
+  if [ "$MODE" = builtin ] && [ "$CMD" != uninstall ] && container_exists "$POSTGRES_CONTAINER"; then
+    check_pg_is_ours
   fi
 }
 
@@ -1300,7 +1348,7 @@ cmd_status() {
   # 停着的容器，健康检查结果是停之前的，不显示免得误导
   [ "$state" != running ] || health="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$CONTAINER_NAME")"
   image="$(docker inspect -f '{{.Config.Image}}' "$CONTAINER_NAME")"
-  src="$(data_source_of "$CONTAINER_NAME")"
+  src="$DATA_ABS"
   echo "容器      $CONTAINER_NAME"
   echo "状态      $state${health:+（健康检查：${health}）}"
   echo "镜像      $image"
@@ -1330,6 +1378,8 @@ cmd_logs() {
   if [ -n "$LOGS_POSTGRES" ]; then
     target="$POSTGRES_CONTAINER"
     container_exists "$target" || die "没有名为 $target 的容器：这个部署没用内置 PostgreSQL"
+    locate_data
+    check_pg_is_ours
   else
     require_container
   fi

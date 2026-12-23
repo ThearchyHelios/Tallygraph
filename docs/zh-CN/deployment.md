@@ -35,9 +35,18 @@
 - `deploy.sh` 靠数据目录里的 `.agentlab-data` 标记文件（或 `agentlab.db`、`.secret_key`）认数据目录，别删。
 - 表结构和默认数据在启动时自动补齐。
 
-### 应用库放哪里
+### WSL 旧站点升级
 
-Windows Docker Desktop 请按标准 linux/amd64 离线包中的 [PowerShell 迁移说明](../../deploy/WINDOWS.md) 操作。
+请在原先的 WSL 发行版中使用标准 Linux 离线包，确认 Docker Desktop 正在运行 Linux 容器，并启用了该发行版的集成。全部命令在这个 WSL 终端中执行，完整示例见[包内说明](../../deploy/README.md#wsl-旧站点升级)。
+
+1. 用 `docker context show` 和 `docker ps -a` 确认可以看到原应用容器，保留旧包、镜像、容器和数据目录。这套流程要求 `/data` 为单个目录绑定挂载，且不含子挂载。
+2. 把新包解到 Linux 文件系统中的独立目录。先在新目录运行 `sha256sum -c SHA256SUMS`，再复制原 `agentlab.env`。保留原容器名、端口、密钥及实际生效的 `DEPLOY_*` 覆盖项。
+3. `DATA_DIR` 使用原数据目录**在 WSL 里的 Linux 绝对路径**，例如 `/home/alice/agentlab_data`。原相对路径按旧包目录解析。不要填 Windows 路径、容器内的 `/data` 或 Docker Desktop 内部路径。路径显示不同时，脚本会通过容器内只读挂载确认是否为同一目录。无法确认时，请核对 WSL 发行版、上下文和配置，保留原容器用于核对。
+4. 安排停机，停止其他写入，在新旧包和数据目录之外独立备份。SQLite 站点先执行 `./deploy.sh stop`，再完整备份原数据目录和配置。已有 PostgreSQL 的站点还要在数据库可用时执行 `pg_dump`。
+5. 在新包目录选择一条命令。原 SQLite 站点要切换到内置 PostgreSQL 时执行 `./deploy.sh migrate-to-postgres`。只升级版本、保持原数据库时执行 `./deploy.sh upgrade`。完成后运行 `./deploy.sh status`。迁移前已手动停机的，失败回退后原应用可能仍处于停止状态，请确认已恢复旧部署后再执行 `./deploy.sh start`。
+6. 重开原建模空间，核对答复、附件、上传表格，完成一次保存并在重启后复查。访问外部 Oracle 需要 VPN 时，在现场连接 VPN 后单独验证。
+
+### 应用库放哪里
 
 应用库有三种放法，选一种：
 
@@ -62,12 +71,12 @@ Windows Docker Desktop 请按标准 linux/amd64 离线包中的 [PowerShell 迁�
 
 ## 数据目录
 
-全部数据都在数据目录（默认 `data/`）里：
+所有部署都在数据目录（默认 `data/`）保存文件。使用 SQLite 时，数据库也保存在这里。
 
 | 路径 | 内容 |
 |---|---|
-| `agentlab.db` | 业务数据（应用库） |
-| `checkpoints.db` | 执行断点 |
+| `agentlab.db` | SQLite 应用库 |
+| `checkpoints.db` | SQLite 执行断点 |
 | `artifacts/` | 工件库 |
 | `workspace/` | 沙箱文件 |
 | `uploads/` | 上传文件 |
@@ -75,7 +84,7 @@ Windows Docker Desktop 请按标准 linux/amd64 离线包中的 [PowerShell 迁�
 | `files/` | 表单附件 |
 | `.secret_key` | 加密密钥 |
 
-- 删除 `data/` 就恢复出厂设置。
+- 请保留整个目录，包括密钥和内置库的 `.postgres/` 配置。
 - 应用库用 PostgreSQL 时，不再用 `agentlab.db`、`checkpoints.db`，业务数据和断点都在 PostgreSQL 里；其余照旧在 `data/`，数据目录照样要有、要备份。
 - 几台机器共享一份数据目录时的要求，见[多台机器](postgresql-and-scaling.md#多台机器)。
 

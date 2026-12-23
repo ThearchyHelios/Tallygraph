@@ -6,9 +6,9 @@
 
 ## 什么时候换成 PostgreSQL
 
-标准 Docker 离线包在全新空目录默认使用内置 PostgreSQL。源码启动和试用仍可使用单进程 SQLite。旧站点要保留数据，需要明确执行迁移。Windows Docker Desktop 的操作步骤见 [Windows 部署与恢复](../../deploy/WINDOWS.md)。
+标准 Docker 离线包在全新空目录默认使用内置 PostgreSQL。源码启动和试用仍可使用单进程 SQLite。旧站点仅在显式迁移后切换。Windows Docker Desktop 用户在原来的 WSL 发行版中执行 `./deploy.sh`，详见 [WSL 旧站点升级](deployment.md#wsl-旧站点升级)。
 
-换过去的是应用库（工作流、运行、事件、审批、待办、数据目录、评测……）和执行断点。工件、上传表格的版本库、原件、附件、记录表、沙箱工作区和 `.secret_key` 仍是数据目录里的文件，所以 `AGENTLAB_DATA_DIR` 照样要设。
+PostgreSQL 保存应用库（工作流、运行、事件、审批、待办、数据目录、评测等）和执行断点。工件、上传表格的版本库、原件、附件、记录表、沙箱工作区和 `.secret_key` 仍保存在数据目录中。离线包的 `agentlab.env` 请保留原来的 `DATA_DIR`。源码部署使用 `AGENTLAB_DATA_DIR`。
 
 ## 用 PostgreSQL
 
@@ -64,19 +64,19 @@ AGENTLAB_DATABASE_URL=postgresql+asyncpg://agentlab:<密码>@127.0.0.1:5432/agen
 
 ## 和库一起起
 
-- **部署**：离线包的 `./deploy.sh install --postgres` 带一个内置 PostgreSQL；`migrate-to-postgres` 把 SQLite 的部署切过去（见 [deploy/README.md](../../deploy/README.md) 的「用 PostgreSQL」）。
+- **部署**时，全新标准站点运行 `./deploy.sh`。原 SQLite 站点要迁移时，先保留原容器、配置并独立备份整个数据目录，再在新包目录执行 `./deploy.sh migrate-to-postgres`。只运行 `./deploy.sh upgrade` 会保留原数据库。
 - **开发**：`./scripts/dev.sh --postgres` 起（已经有就复用）一个本地的 `postgres:16` 容器 `agentlab-dev-postgres`：
   - 只开在 `127.0.0.1:55432`，数据在 docker 数据卷 `agentlab-dev-pgdata`；
   - 密码第一次自动生成在 `data/.postgres-dev/`，后端按 `PGPASSFILE` 读；后端的 `AGENTLAB_DATABASE_URL` 指向这个容器；
   - Ctrl-C 只停前后端，库的容器留着下次复用；
   - 容器名、端口、数据卷、镜像用 `AGENTLAB_DEV_PG_CONTAINER`、`AGENTLAB_DEV_PG_PORT`、`AGENTLAB_DEV_PG_VOLUME`、`AGENTLAB_DEV_PG_IMAGE` 改（环境变量，或写在 `.env` 里，环境变量优先）。
-- 不加 `--postgres` 就和原来一样：SQLite，不用 docker。
+- 开发脚本 `./scripts/dev.sh` 不加 `--postgres` 时默认使用 SQLite，无需 Docker。
 
 ## 从 SQLite 搬过来
 
 `python -m app.db copy-to-postgres` 把数据目录里的 `agentlab.db` 和 `checkpoints.db` 导进 PostgreSQL。停在审批上的、中断了的运行，导过去之后照样能接着跑。
 
-离线部署脚本使用 `--strict`，要求目标库为空。它会检查源库完整性，并逐行核对应用字段、运行断点和待写入记录。迁移失败时先保留原库和失败现场，排查原因后换用全新目标。应用和断点分库时，两次提交相互独立。启动后可用 `python -m app.db.check_postgres` 检查两个库的表和读写权限。下面的手动命令不带严格选项，适用于需要补齐已有目标库的情况。
+离线包的 `./deploy.sh migrate-to-postgres` 使用 `--strict`，要求目标库为空。它会检查源库完整性，并逐行核对应用字段、运行断点和待写入记录。迁移失败时先保留原库和失败现场。排查后重试时，脚本仅在核实目标库属于本次未完成的迁移后才会重建它。应用和断点分库时，两次提交相互独立。启动后脚本自动运行 `python -m app.db.check_postgres`，确认两个库的表和读写权限后才切换。下面的手动命令不带严格选项，适用于需要补齐已有目标库的情况。
 
 ```bash
 # 1. 停服务（导入会检查：来源旁边还留着 agentlab.db-wal / checkpoints.db-wal，或者目标库上已经有服务连着，就拒绝）

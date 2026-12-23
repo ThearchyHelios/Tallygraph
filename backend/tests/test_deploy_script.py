@@ -692,8 +692,81 @@ def test_migration_does_not_guess_wsl_data_path(deploy, source):
     state["containers"][APP]["mounts"]["/data"] = source
     deploy.state_file.write_text(json.dumps(state))
     out = deploy("migrate-to-postgres", ok=False)
-    assert out.returncode != 0 and "deploy.ps1 Migrate -FromContainer" in out.stderr
-    assert not any(a[0] in {"stop", "run", "exec"} for a in deploy.calls())
+    assert out.returncode != 0 and "DATA_DIR" in out.stderr
+    assert not any(a[0] in {"stop", "exec", "rm", "rename"} for a in deploy.calls())
+    assert all("--volumes-from" in a and "--read-only" in a for a in deploy.calls() if a[0] == "run")
+    assert deploy.containers()[APP]["state"] == "running"
+
+
+def _rewrite_mount(deploy: Deploy, path: Path, *, container=APP, dest="/data"):
+    state = deploy.state()
+    state["containers"][container]["mounts"][dest] = str(path)
+    deploy.state_file.write_text(json.dumps(state))
+
+
+def test_wsl_same_directory_allows_migration_and_stopped_site_operations(deploy):
+    _sqlite_deployment(deploy)
+    alias = deploy.root / "docker-desktop-bind-mounts" / "Ubuntu-24.04" / "opaque-id"
+    alias.parent.mkdir(parents=True)
+    alias.symlink_to(deploy.data, target_is_directory=True)
+    _rewrite_mount(deploy, alias)
+    deploy("migrate-to-postgres")
+    calls = deploy.calls()
+    assert index_of(calls, lambda a: "--volumes-from" in a) < index_of(calls, is_cmd("stop", APP))
+    assert deploy.mode() == "builtin" and deploy.containers()[APP]["mounts"]["/data"] == str(deploy.data)
+    _rewrite_mount(deploy, alias)
+    deploy("stop")
+    status = deploy("status").stdout
+    assert str(deploy.data) in status and str(alias) not in status and "内置 PostgreSQL" in status
+    deploy("start")
+    deploy("restart", "--postgres")
+    deploy("logs", "--postgres")
+    deploy("upgrade")
+    assert list((deploy.data / "backups/postgres").glob("*.dump"))
+
+
+def test_wsl_copy_with_identical_contents_is_refused_by_all_mutating_commands(deploy):
+    _sqlite_deployment(deploy)
+    copy = deploy.root / '副本, "same files"'
+    shutil.copytree(deploy.data, copy)
+    before = deploy.containers()
+    for command in ("install", "upgrade", "migrate-to-postgres", "stop", "restart", "uninstall"):
+        out = deploy(command, ok=False, DEPLOY_DATA_DIR=str(copy))
+        assert out.returncode and "同一目录" in out.stderr, command
+        assert all(a[0] not in {"stop", "rm", "rename", "exec", "update", "restart"} for a in deploy.calls())
+        assert deploy.containers() == before
+    assert not (copy / ".postgres").exists()
+    missing = deploy.root / "missing" / "data"
+    out = deploy("migrate-to-postgres", ok=False, DEPLOY_DATA_DIR=str(missing))
+    assert "找不到原数据目录" in out.stderr and not missing.parent.exists()
+
+
+def test_wsl_rejects_nested_data_mount_and_unknown_database_mode(deploy):
+    _sqlite_deployment(deploy)
+    before = deploy.state()
+    _rewrite_mount(deploy, deploy.root, dest="/data/uploads")
+    assert "子挂载" in deploy("migrate-to-postgres", ok=False).stderr
+    deploy.state_file.write_text(json.dumps(before))
+    (deploy.data / ".postgres").mkdir()
+    (deploy.data / ".postgres/state").write_text("mode=corrupt\n")
+    for cmd in ["status", "upgrade", "migrate-to-postgres"]:
+        assert "无法识别数据库状态" in deploy(cmd, ok=False).stderr
+        assert deploy.containers()[APP]["state"] == "running"
+
+
+def test_wsl_legacy_password_bind_requires_the_same_file(deploy):
+    deploy("install", "--postgres")
+    state = deploy.state()
+    del state["containers"][PG]["labels"]["agentlab.deployment"]
+    deploy.state_file.write_text(json.dumps(state))
+    alias = deploy.root / "desktop-password"
+    alias.symlink_to(deploy.data / ".postgres/password")
+    _rewrite_mount(deploy, alias, container=PG, dest="/run/agentlab/password")
+    deploy("restart", "--postgres")
+    alias.unlink()
+    shutil.copyfile(deploy.data / ".postgres/password", alias)
+    assert "不是这个数据目录" in deploy("stop", ok=False).stderr
+    assert not any(a[0] == "stop" for a in deploy.calls())
 
 
 def test_migrate_without_an_app_container_removes_the_failed_one(deploy):
@@ -909,21 +982,20 @@ esac
     expected = {"deploy.sh", "agentlab.env", "README.md", "image.tar"}
     if with_pg:
         expected.add("postgres-image.tar")
-    windows = with_pg and arch == "amd64"
-    if windows:
-        expected.update({"deploy.ps1", "WINDOWS.md"})
     with tarfile.open(out_dir / f"{base}.tar") as archive:
         assert {f.name for f in archive if f.isfile()} == {f"{base}/{n}" for n in expected | {"SHA256SUMS"}}
+        assert archive.getmember(f"{base}/deploy.sh").mode == 0o755
         files = {n: archive.extractfile(f"{base}/{n}").read() for n in expected}
         sums = archive.extractfile(f"{base}/SHA256SUMS").read().decode().splitlines()
     assert sorted(sums) == sorted(f"{hashlib.sha256(content).hexdigest()}  {n}" for n, content in files.items())
     assert files["image.tar"].decode() == f"agentlab:{VERSION}"
     if with_pg:
         assert files["postgres-image.tar"].decode() == PG_IMAGE
-    if windows:
-        script = files["deploy.ps1"].decode()
-        assert all(value in script for value in (f"agentlab:{VERSION}", PG_IMAGE, target))
-        assert "__AGENTLAB_" not in script and b"__AGENTLAB_" not in files["WINDOWS.md"]
+    script = files["deploy.sh"].decode()
+    assert all(value in script for value in (f'VERSION="{VERSION}"', f'IMAGE_ARCH="{arch}"', PG_IMAGE))
+    readme = files["README.md"].decode()
+    assert "__AGENTLAB_" not in script + readme
+    assert all(value in readme for value in ("WSL", "DATA_DIR", "./deploy.sh migrate-to-postgres", base))
 
 
 def test_env_template_lists_the_postgres_settings_commented_out_with_the_defaults():

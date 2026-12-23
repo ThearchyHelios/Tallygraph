@@ -20,12 +20,12 @@ usage() {
                      默认带上：目标机有 KVM 时，deploy.sh 会自动启用 microVM，而且不用联网。
   --no-postgres      不带内置 PostgreSQL 的镜像（postgres-image.tar，约 160 MB）。只用 SQLite 或外接 PostgreSQL 时用不上；
                      不带的包在目标机上 install --postgres 要先 docker pull 到同一个标签。默认带上，标签取 deploy.sh 里的
-                     POSTGRES_IMAGE（只在那一处定）。不带 PostgreSQL 时也不打包 Windows 部署脚本和说明。
+                     POSTGRES_IMAGE（只在那一处定）。
   --keep <数量>      在产物目录里最多保留最近几份同架构的离线包（默认取 AGENTLAB_KEEP_RELEASES，未设时为 3；传 0 不清理旧包）。
   -h, --help         显示这段说明。
 
 产物：<out>/agentlab-<版本>-linux-<arch>.tar，里面有 image.tar、postgres-image.tar、deploy.sh、agentlab.env、README.md、
-SHA256SUMS。linux/amd64 带 PostgreSQL 时另含 Docker Desktop 的 deploy.ps1 和 WINDOWS.md。
+SHA256SUMS。Windows Docker Desktop 用户也在 WSL 里运行同一份 deploy.sh。
 构建需要联网（拉基础镜像、装依赖、拉 microVM 的沙箱镜像）；部署不需要。镜像只留在本机，不会推到任何仓库。
 USAGE
 }
@@ -106,9 +106,6 @@ command -v docker >/dev/null || { echo "缺少 docker"; exit 1; }
 docker version --format '{{.Server.Version}}' >/dev/null 2>&1 || { echo "连不上 docker 服务，先把 Docker 启动起来"; exit 1; }
 docker buildx version >/dev/null 2>&1 || { echo "缺少 docker buildx（Docker Desktop 自带；Linux 上装 docker-buildx-plugin）"; exit 1; }
 TEMPLATES=(deploy.sh README.md)
-if [ "$WITH_POSTGRES" = 1 ] && [ "$ARCH" = amd64 ]; then
-  TEMPLATES+=(deploy.ps1 WINDOWS.md)
-fi
 for f in "${TEMPLATES[@]/#/deploy/}" deploy/agentlab.env Dockerfile .dockerignore; do
   [ -f "$ROOT/$f" ] || { echo "缺少 $f"; exit 1; }
 done
@@ -173,8 +170,7 @@ if [ "$WITH_POSTGRES" = 1 ]; then
 fi
 
 for f in "${TEMPLATES[@]}"; do
-  sed -e "s|__AGENTLAB_VERSION__|$VERSION|g" -e "s|__AGENTLAB_ARCH__|$ARCH|g" \
-    -e "s|__AGENTLAB_PG_IMAGE__|$PG_IMAGE|g" "$ROOT/deploy/$f" > "$STAGE/$f"
+  sed -e "s|__AGENTLAB_VERSION__|$VERSION|g" -e "s|__AGENTLAB_ARCH__|$ARCH|g" "$ROOT/deploy/$f" > "$STAGE/$f"
   if grep -q '__AGENTLAB_' "$STAGE/$f"; then
     echo "$f 里还有没填上的占位符"; exit 1
   fi
@@ -235,11 +231,10 @@ echo "  镜像 $IMAGE 留在本机（没有推送到任何仓库），${MICROVM_
 echo
 echo "下一步："
 echo "  1. 把 $NAME.tar 拷到目标机（scp、U 盘都行）"
-echo "  2. 在目标机上："
+echo "  2. 在 Linux 或 Windows 的 WSL 终端解包并校验"
 echo "       tar -xf $NAME.tar && cd $NAME"
+echo "       sha256sum -c SHA256SUMS"
+echo "  3. 新站点可直接配置安装。升级旧站点请先阅读 README.md，沿用原配置、容器名和数据目录。"
 echo "       nano agentlab.env      # 端口、监听地址、数据目录、模型 Key"
 echo "       ./deploy.sh"
 echo "  详细说明见包里的 README.md（仓库里是 deploy/README.md）"
-if [ "$WITH_POSTGRES" = 1 ] && [ "$ARCH" = amd64 ]; then
-  echo "  Windows Docker Desktop 用户请先阅读包里的 WINDOWS.md，在 PowerShell 中运行 deploy.ps1。"
-fi

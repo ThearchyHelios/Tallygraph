@@ -6,9 +6,9 @@ This page covers switching the app database to PostgreSQL, importing data from S
 
 ## When to switch to PostgreSQL
 
-A standard offline Docker bundle uses built-in PostgreSQL for a new site in an empty directory. Source and trial installations can still run with single-process SQLite. Existing sites switch only through an explicit migration. See the [Windows Docker Desktop instructions](../../deploy/WINDOWS.md) for that platform.
+A standard offline Docker bundle uses built-in PostgreSQL for a new site in an empty directory. Source and trial installations can still run with single-process SQLite. Existing sites switch only through an explicit migration. On Windows with Docker Desktop, run `./deploy.sh` from the original WSL distribution and follow the [WSL upgrade steps](deployment.md#upgrading-an-existing-site-in-wsl).
 
-What moves to PostgreSQL is the app database (workflows, runs, events, approvals, tasks, data catalog, evaluations, and so on) and the execution checkpoints. Artifacts, the version databases of uploaded spreadsheets, original files, attachments, record tables, sandbox workspaces, and `.secret_key` remain files in the data directory, so you still need to set `AGENTLAB_DATA_DIR`.
+PostgreSQL stores the app database (workflows, runs, events, approvals, tasks, data catalog, evaluations, and so on) and execution checkpoints. Artifacts, the version databases of uploaded spreadsheets, original files, attachments, record tables, sandbox workspaces, and `.secret_key` remain in the data directory. Keep the original `DATA_DIR` in the offline bundle's `agentlab.env`. Source installations use `AGENTLAB_DATA_DIR`.
 
 ## Use PostgreSQL
 
@@ -64,19 +64,19 @@ When the service starts together with the database's container while the databas
 
 ## Start together with the database
 
-- **Deployment**: the offline bundle's `./deploy.sh install --postgres` comes with a built-in PostgreSQL; `migrate-to-postgres` switches an SQLite deployment over (see the PostgreSQL section of [deploy/README.md](../../deploy/README.md), written in Chinese).
+- **Deployment**. Run `./deploy.sh` for a fresh standard installation. To migrate an existing SQLite site, keep the original container and configuration, back up the data directory separately, then run `./deploy.sh migrate-to-postgres` from the new bundle. A regular `./deploy.sh upgrade` keeps the current database.
 - **Development**: `./scripts/dev.sh --postgres` starts (or reuses, if it already exists) a local `postgres:16` container named `agentlab-dev-postgres`:
   - it listens only on `127.0.0.1:55432`, with its data in the docker volume `agentlab-dev-pgdata`;
   - the password is generated automatically the first time in `data/.postgres-dev/` and read by the backend via `PGPASSFILE`; the backend's `AGENTLAB_DATABASE_URL` points at this container;
   - Ctrl-C stops only the frontend and backend, and the database container is kept for reuse next time;
   - change the container name, port, volume, and image with `AGENTLAB_DEV_PG_CONTAINER`, `AGENTLAB_DEV_PG_PORT`, `AGENTLAB_DEV_PG_VOLUME`, and `AGENTLAB_DEV_PG_IMAGE` (as environment variables or in `.env`, with environment variables taking precedence).
-- Without `--postgres`, everything is as before: SQLite, no docker.
+- Running `./scripts/dev.sh` without `--postgres` uses SQLite by default and needs no Docker.
 
 ## Move over from SQLite
 
 `python -m app.db copy-to-postgres` imports `agentlab.db` and `checkpoints.db` from the data directory into PostgreSQL. Runs paused at an approval, or interrupted, can still continue after the import.
 
-The offline deployment scripts use `--strict`, which requires an empty destination. They check source integrity and compare application rows, checkpoints and pending writes. After a failure, keep the source and failed target for diagnosis and retry with a fresh destination. Separate application and checkpoint databases commit independently. Run `python -m app.db.check_postgres` after startup to verify schema access and read/write operations for both stores. The manual commands below omit strict mode for incremental imports into an existing destination.
+The offline bundle's `./deploy.sh migrate-to-postgres` uses `--strict`, which requires an empty destination. It checks source integrity and compares application rows, checkpoints and pending writes. After a failure, keep the source and failed target for diagnosis. On retry, the script recreates the destination database only after confirming that it belongs to this unfinished migration. Separate application and checkpoint databases commit independently. The script runs `python -m app.db.check_postgres` after startup to verify schema access and read/write operations for both stores before completing the switch. The manual commands below omit strict mode for incremental imports into an existing destination.
 
 ```bash
 # 1. Stop the service (the import checks this: if agentlab.db-wal / checkpoints.db-wal is still next to the source, or a service is already connected to the target database, it refuses)

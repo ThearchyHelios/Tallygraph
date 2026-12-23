@@ -4,9 +4,8 @@
 
 这个包在一台只装了 Docker Engine、不能联网的 Linux 机器上部署 AgentLab。
 不需要 docker compose，不需要 Python、Node，也不需要联网。
-Windows Docker Desktop 用户请先阅读标准 amd64 包的 `WINDOWS.md`。如果从 WSL 操作时无法确认原容器的
-`/data` 挂载，请停止操作，改用 PowerShell 的 `.\deploy.ps1 Migrate -FromContainer <原 SQLite 容器名>`。
-保留原容器，不要把 Docker 内部路径填进 `DATA_DIR`。
+Windows Docker Desktop 用户请在 WSL 的 Linux 终端使用同一份 `./deploy.sh`。
+已有数据的用户请先读 [WSL 旧站点升级](#wsl-旧站点升级)。
 
 ## 包里有什么
 
@@ -14,7 +13,6 @@ Windows Docker Desktop 用户请先阅读标准 amd64 包的 `WINDOWS.md`。如�
 | --- | --- |
 | `image.tar` | Docker 镜像（`docker save` 导出），镜像名 `agentlab:__AGENTLAB_VERSION__` |
 | `postgres-image.tar` | 内置 PostgreSQL 的镜像，新站点默认使用。打包时指定 `--no-postgres` 可省略 |
-| `deploy.ps1`、`WINDOWS.md` | Windows Docker Desktop 的部署脚本和说明，仅随带有 PostgreSQL 的 amd64 包提供 |
 | `deploy.sh` | 一键部署脚本：安装、启动、停止、升级、卸载 |
 | `agentlab.env` | 配置：端口、监听地址、数据目录、模型 Key、代理、沙箱 |
 | `README.md` | 本说明 |
@@ -31,12 +29,13 @@ Windows Docker Desktop 用户请先阅读标准 amd64 包的 `WINDOWS.md`。如�
 - 可选：宿主机支持 KVM（有 `/dev/kvm`）时，代码会在 microVM 里执行，隔离最强，见下面的「代码沙箱」；
 - 当前用户能用 docker（在 `docker` 组里），或者用 `sudo` 运行 deploy.sh。
 
-## 三步部署
+## 新站点部署
 
 ```bash
 # 1. 解包
 tar -xf agentlab-__AGENTLAB_VERSION__-linux-__AGENTLAB_ARCH__.tar
 cd agentlab-__AGENTLAB_VERSION__-linux-__AGENTLAB_ARCH__
+sha256sum -c SHA256SUMS
 
 # 2. 按需修改配置（端口、监听地址、数据目录、模型 Key……每一项都有注释）
 nano agentlab.env
@@ -52,6 +51,58 @@ deploy.sh 依次：检查 docker 和架构 → 导入镜像（`docker load -i im
 需要 SQLite 时执行 `./deploy.sh install --sqlite`。通过 `--no-postgres` 生成的包在新站点默认使用 SQLite。
 **旧站点**的 `install` 和 `upgrade` 都不会自动迁移 SQLite。要切换请先备份，再按下文运行 `./deploy.sh migrate-to-postgres`。
 独立试用包按其自带说明操作。
+
+## WSL 旧站点升级
+
+适用于用标准 Linux 离线包部署在 Windows Docker Desktop 的站点。打开原来的 WSL 发行版，确认 Docker Desktop
+正在运行 Linux 容器，且已为该发行版启用集成。以下命令都在这个 WSL 终端执行。每一步成功后再继续。
+
+**先核对原部署。** 运行 `docker context show` 和 `docker ps -a`，确认能看到原应用容器。
+保留旧包、旧镜像、原容器和原目录。先不要卸载、改容器名或手动新建同名容器。
+原容器的 `/data` 应为单个目录绑定挂载，里面不能有其他子挂载。命名卷或多个挂载的站点请先核对原部署方式。
+如果原应用使用了 `DEPLOY_*` 覆盖项，请核对实际生效的容器名、数据目录和端口。
+确认有足够空间存放独立备份、迁移快照、PostgreSQL 镜像和数据卷。
+
+**将新包解到独立目录。** 下面以新 tar 放在 WSL 家目录中、旧包在 `~/agentlab-old` 为例。
+请把 `old_package` 改为现场旧包目录。先校验原始包，再复制配置。
+
+```bash
+old_package="$HOME/agentlab-old"
+release="$(mktemp -d "$HOME/agentlab-release.XXXXXX")"
+tar -xf "$HOME/agentlab-__AGENTLAB_VERSION__-linux-__AGENTLAB_ARCH__.tar" -C "$release"
+cd "$release/agentlab-__AGENTLAB_VERSION__-linux-__AGENTLAB_ARCH__"
+sha256sum -c SHA256SUMS
+cp "$old_package/agentlab.env" ./agentlab.env
+nano agentlab.env
+```
+
+保留原来的 `CONTAINER_NAME`、端口、模型和密钥设置。用 Linux 换行保存。将 `DATA_DIR` 填成**原数据目录在 WSL
+里的 Linux 绝对路径**，例如 `/home/alice/agentlab_data`。原来写 `./data` 的，按旧包目录解析。
+不要填 Windows 盘符、`\\wsl.localhost\...`、容器内的 `/data` 或 Docker Desktop 内部路径。
+Docker Desktop 显示的路径可能与 WSL 的路径不同，脚本会通过容器内只读挂载核对是否为同一目录。
+若不能确认，脚本拒绝替换。请复查发行版、Docker 上下文、原容器及 `DATA_DIR`，保留现场，勿删除容器绕过核对。
+
+**停写并另做备份。** 等运行中的分析结束，停止其他写入进程。下面以 SQLite 站点为例，把 `old_data`
+改为刚填入的 `DATA_DIR`。备份目录应位于数据目录和两个包目录之外。单独保管密钥及备份。
+已用 PostgreSQL 的站点还需按下文的[内置 PostgreSQL](#内置-postgresql)说明在数据库仍运行时执行 `pg_dump`。
+
+```bash
+old_data=/home/alice/agentlab_data
+./deploy.sh status
+./deploy.sh stop
+backup="$(mktemp -d "$HOME/agentlab-backup.XXXXXX")"
+sudo tar -C "$old_data" -czf "$backup/data.tar.gz" .
+sudo tar -tzf "$backup/data.tar.gz" >/dev/null
+cp ./agentlab.env "$backup/agentlab.env"
+```
+
+**选择一种操作。** 原 SQLite 站点要切换到内置 PostgreSQL 时，在新包目录直接执行
+`./deploy.sh migrate-to-postgres`。只升级版本、保留当前数据库时执行 `./deploy.sh upgrade`。
+若迁移失败，先查 `./deploy.sh status`。上面已手动停机，回退后原容器可能仍处于停止状态。
+确认已恢复原 SQLite 容器后再用 `./deploy.sh start` 恢复服务。
+
+成功后执行 `./deploy.sh status`，核对应用库、容器、挂载目录和端口。重新打开原建模空间，核对历史答复、资料和上传表格，
+完成一次保存并重启复查。业务 Oracle 数据源仍需在现场接通 VPN 后单独验证连接、表名和字段。
 
 ## 访问
 

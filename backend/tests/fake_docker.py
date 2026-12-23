@@ -29,11 +29,12 @@ STATE = Path(os.environ.get("FAKE_DOCKER_STATE", "fake-docker-state.json"))
 LOG = Path(os.environ.get("FAKE_DOCKER_LOG", "fake-docker-calls.jsonl"))
 
 VALUE_OPTS = {
+    "--volumes-from", "--mount", "--pull",
     "--name", "--label", "--restart", "--network", "-e", "--env", "-v", "--volume", "-p", "--publish", "--env-file",
     "--entrypoint", "--user", "-u", "--health-cmd", "--health-interval", "--health-timeout", "--health-retries",
     "--health-start-period", "--stop-timeout", "--log-opt", "--security-opt", "--device", "--group-add", "--tmpfs",
 }
-FLAG_OPTS = {"-d", "--detach", "--rm", "-i", "-t", "-it"}
+FLAG_OPTS = {"-d", "--detach", "--rm", "-i", "-t", "-it", "--read-only"}
 
 
 def host_arch() -> str:
@@ -81,6 +82,9 @@ def container_health(c: dict) -> str:
 
 
 def fmt_container(c: dict, fmt: str) -> str:
+    if fmt == "{{range .Mounts}}{{println .Destination .Type .Source}}{{end}}":
+        return "\n".join(f"{dst} {'bind' if src.startswith('/') else 'volume'} {src}"
+                         for dst, src in c["mounts"].items())
     if fmt == "{{.State.Status}}":
         return c["state"]
     if fmt == "{{.State.Running}}":
@@ -157,6 +161,19 @@ def to_host(arg: str, data: str | None) -> str:
 def run_oneoff(state: dict, opts: dict, image: str, command: list[str]) -> int:
     data = opts["mounts"].get("/data")
     entry = opts.get("--entrypoint")
+    if entry == "python" and "--volumes-from" in opts:
+        import csv
+
+        previous, mode = opts["--volumes-from"].rsplit(":", 1)
+        assert mode == "ro" and opts["--pull"] == "never" and opts["--network"] == "none"
+        assert "--read-only" in opts["flags"] and "os.path.samefile" in command[-2]
+        kind, source, dest, access = next(csv.reader([opts["--mount"]]))
+        assert (kind, dest, access) == ("type=bind", "target=/agentlab-candidate", "readonly")
+        old = state["containers"][previous]["mounts"][command[-1]]
+        try:
+            return int(not os.path.samefile(old, source.removeprefix("source=")))
+        except OSError:
+            return 1
     if entry == "python" and command[:2] == ["-m", "app.ops"]:
         sys.path.insert(0, str(BACKEND))
         from app import ops
@@ -164,6 +181,14 @@ def run_oneoff(state: dict, opts: dict, image: str, command: list[str]) -> int:
         rest = [to_host(a, data) for a in command[2:]]
         if rest and rest[0] in ("postgres-secrets", "state", "backup-sqlite", "backup-dir") and "--data" not in rest:
             rest[1:1] = ["--data", data or "/data"]
+        if rest and rest[0] == "backup-sqlite":
+            from contextlib import redirect_stdout
+            from io import StringIO
+
+            with redirect_stdout(StringIO()) as stdout:
+                result = ops.main(rest)
+            print(stdout.getvalue().replace(str(data), "/data", 1), end="")
+            return result
         return ops.main(rest)
     if entry == "python" and command[:3] == ["-m", "app.db", "copy-to-postgres"]:
         which = "dry" if "--dry-run" in command else "real"
@@ -250,6 +275,9 @@ def main(argv: list[str]) -> int:
         c = state["containers"].get(name)
         if c is None:
             fail(f"Error: No such object: {name}")
+        if fmt == "{{.Id}} {{.Image}}":
+            print(name, c["image"])
+            return 0
         try:
             print(fmt_container(c, fmt))
         except KeyError:

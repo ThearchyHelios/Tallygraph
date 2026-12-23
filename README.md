@@ -82,7 +82,9 @@ Open http://localhost:5273 . You can try everything without an API key: the buil
 - Without Docker: `./scripts/prod.sh` builds the frontend and has the backend serve the pages too; one process by default, at http://127.0.0.1:8000 .
 - Offline environments: build a Docker offline bundle with `./scripts/package-docker.sh`, copy it to a machine that has only Docker Engine, and run `./deploy.sh`.
 
-New sites in the standard offline Docker bundle use PostgreSQL by default. For Windows Docker Desktop, see the [Windows deployment and migration guide](deploy/WINDOWS.md) (in Chinese). Development and trial installations can still use SQLite in a single process. See [Deployment](docs/en/deployment.md), [offline installation](deploy/README.md), [PostgreSQL and Scaling](docs/en/postgresql-and-scaling.md) and the [Upgrade Notes](docs/en/upgrade-notes.md).
+New sites in the standard offline Docker bundle use PostgreSQL by default. On Windows, run `./deploy.sh` in WSL with Docker Desktop. For an existing site, follow the [WSL upgrade steps](docs/en/deployment.md#upgrading-an-existing-site-in-wsl) to keep your original configuration and data. SQLite sites switch only when you explicitly run `./deploy.sh migrate-to-postgres`.
+
+Development and trial installations can still use SQLite in a single process. See [Deployment](docs/en/deployment.md), [offline installation](deploy/README.md), [PostgreSQL and Scaling](docs/en/postgresql-and-scaling.md) and the [Upgrade Notes](docs/en/upgrade-notes.md).
 
 ## Documentation
 
