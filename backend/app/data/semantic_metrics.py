@@ -982,7 +982,8 @@ async def update_published_metric(
 
 
 async def preview_metric_change(
-    session: AsyncSession, metric_id: str, payload: Mapping[str, Any], trial: Mapping[str, Any]
+    session: AsyncSession, metric_id: str, payload: Mapping[str, Any], trial: Mapping[str, Any],
+    *, include_unused: bool = False,
 ) -> dict[str, Any]:
     from app.data.metric_governance import metric_consumers, review_change
 
@@ -990,7 +991,7 @@ async def preview_metric_change(
     impact = (await metric_consumers(session, [row]))[row.key]
     impact.require_independent()
     _, fields = await _normalize_metric_payload(session, payload, existing=row)
-    return await review_change(session, row, fields, payload, trial, impact)
+    return await review_change(session, row, fields, payload, trial, impact, include_unused=include_unused)
 
 
 async def update_metric(
@@ -1000,6 +1001,7 @@ async def update_metric(
     *,
     actor: str | None = None,
     confirmation: Mapping[str, Any] | None = None,
+    include_unused: bool = False,
 ) -> tuple[SemanticMetric, DataSource]:
     from app.data.metric_governance import metric_consumers, review_change
 
@@ -1015,7 +1017,9 @@ async def update_metric(
         await _write_metric(session, row, {"links": fields["links"]}, actor)
         return row, ds
     if confirmation is not None:
-        review = await review_change(session, row, fields, payload, confirmation, impact)
+        review = await review_change(
+            session, row, fields, payload, confirmation, impact, include_unused=include_unused,
+        )
         current = (await metric_consumers(session, [row]))[row.key]
         if current != impact or confirmation.get("review_id") != review["review_id"]:
             raise MetricConflict("口径、试算结果或使用情况已变化，请重新核对并确认影响。")

@@ -121,11 +121,11 @@ def _number(value: Any) -> Decimal:
 
 async def review_change(
     session: AsyncSession, row: SemanticMetric, fields: Mapping[str, Any], payload: Mapping[str, Any],
-    trial: Mapping[str, Any], impact: MetricConsumers,
+    trial: Mapping[str, Any], impact: MetricConsumers, *, include_unused: bool = False,
 ) -> dict[str, Any]:
     """Recompute both values on save. A receipt only identifies exactly what was reviewed."""
     impact.require_independent()
-    if not impact.in_use or payload.get("expected_version") != row.version:
+    if (not impact.in_use and not include_unused) or payload.get("expected_version") != row.version:
         raise MetricConflict("指标版本或使用情况有变化，请刷新后重新核对。")
     if (fields["key"] != row.key or fields["source_id"] != row.source_id
             or fields["status"] != "enabled" or fields["owner_workspace_id"] != row.owner_workspace_id):

@@ -12,7 +12,9 @@ from app.api import deps
 from app.auth import audit
 from app.chat.definitions import Entry, UNAVAILABLE, directory
 from app.core.artifact_store import canonical_json, content_hash
+from app.data import metric_maintenance
 from app.data.metric_governance import metric_consumers
+from app.data.semantic_metrics import MetricConflict, MetricInvalid
 from app.db.models import AuditEvent, Workflow
 from app.db.models_metrics import SemanticMetric
 from app.ledger import uses
@@ -20,13 +22,22 @@ from app.ledger.business_definition import safe_text
 from app.modeling.publisher import resolve_modeling_role
 
 FIELDS = ("definition", "owner", "inclusions", "exclusions", "example", "counterexample")
+RULES = {"population", "aggregation"}
 STALE = "口径、建议或影响范围已变化，请重新打开核对。"
 KIND = "business_definition"
+
+
+class Trial(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+    date_from: str | None = Field(default=None, max_length=10)
+    date_to: str | None = Field(default=None, max_length=10)
+    expected_value: str | float | int
 
 
 class Request(BaseModel):
     model_config = ConfigDict(extra="forbid")
     datasource_ids: list[str] = Field(default_factory=list)
+    trial: Trial | None = None
     ref: str = Field(max_length=64)
     action: Literal["state", "preview", "publish", "submit", "withdraw", "reject"]
     changes: dict[str, str] = Field(default_factory=dict, max_length=8)
@@ -98,6 +109,7 @@ async def _events(session: AsyncSession, entry: Entry, actor: str | None, editor
     rows = await session.scalars(select(AuditEvent).filter_by(subject_kind=KIND, subject_id=entry.subject_id)
                                  .order_by(AuditEvent.at.desc(), AuditEvent.id.desc()))
     history, pending, closed, superseded = [], {}, set(), set()
+    context = None
     for event in rows:
         data = event.data
         if deps.restricted() and data["native_ref"] != entry.native_ref:
@@ -110,8 +122,16 @@ async def _events(session: AsyncSession, entry: Entry, actor: str | None, editor
             pending[event.id] = event
         item = _public(event, actor)
         if event.action == "definition.publish":
+            if "trial" in data and not deps.restricted():
+                item["trial"] = data["trial"]
             item["can_restore"] = (editor and data["native_ref"] == entry.native_ref
+                                   and ("trial" not in data or not deps.restricted())
                                    and superseded.isdisjoint(data["delta"]))
+            if item["can_restore"] and "trial" in data:
+                if context is None:
+                    context = await metric_maintenance.rule_context(session, entry.metric)
+                if context != data["rule_context"]:
+                    item.update(can_restore=False, blocked="计算依据已变化，请先核对数据目录，不能直接撤销。")
             superseded.update(data["delta"])
         history.append(item)
     return history, pending
@@ -139,7 +159,46 @@ def _changes(entry: Entry, current: dict, requested: dict[str, str]) -> tuple[di
     return after, delta
 
 
+async def _trial(session: AsyncSession, entry: Entry, req: Request, rules: dict, delta: dict) -> dict:
+    if not rules:
+        if req.trial:
+            raise HTTPException(422, "业务说明无需试算，请重新核对修改内容。")
+        return {}
+    if deps.restricted():
+        raise HTTPException(403, "计算变更需要指标维护权限。")
+    if not entry.metric or req.action == "submit":
+        raise HTTPException(422, "仅支持直接维护已核实的独立指标。")
+    if not req.trial or isinstance(req.trial.expected_value, bool):
+        raise HTTPException(422, "请先填写独立业务台账中的核对值。")
+    context = await metric_maintenance.rule_context(session, entry.metric)
+    choices = await metric_maintenance.options(session, entry.metric)
+    inverse = {}
+    for key, value in rules.items():
+        options = choices.get(key, [])
+        old = next((o for o in options if o["current"]), None)
+        new = next((o for o in options if o["value"] == value and not o["current"]), None)
+        if not old or not new:
+            raise HTTPException(409, "此规则已生效或不再可用，请重新核对。")
+        delta[key] = {"before": old["label"], "after": new["label"]}
+        inverse[key] = old["value"]
+    values = req.trial.model_dump()
+    result = await metric_maintenance.preview(session, entry.metric, rules, values)
+    return dict(rule_context=context, inverse=inverse, review_id=result["review_id"],
+                trial={**values, "previous_value": result["previous_value"], "new_value": result["new_value"]})
+
+
 async def handle(session: AsyncSession, req: Request, actor: str | None) -> dict:
+    try:
+        return await _decide(session, req, actor)
+    except MetricConflict:
+        raise HTTPException(409, STALE) from None
+    except MetricInvalid as exc:
+        # Lower layers can include physical table/column names. Only show known trial diagnostics.
+        message = exc.message if exc.field == "expected_value" else "无法试算，请核对日期范围、数据和指标设置。"
+        raise HTTPException(422, message) from None
+
+
+async def _decide(session: AsyncSession, req: Request, actor: str | None) -> dict:
     principal = deps.current_principal()
     editor = resolve_modeling_role(principal) in {"domain_owner", "builder"}
     entry = await _resolve(session, req)
@@ -150,9 +209,12 @@ async def handle(session: AsyncSession, req: Request, actor: str | None) -> dict
     history, pending = await _events(session, entry, actor, editor)
     current = await entry.detail(session)
     if req.action == "state":
-        return dict(current=current, can_publish=editor, history=history,
-                    pending=[_public(p, actor) for p in pending.values()],
-                    restore_id=entry.publication.id if entry.publication and editor else "")
+        options = await metric_maintenance.options(session, entry.metric) if entry.metric else {}
+        restore = next((d["id"] for d in history if d.get("can_restore") and entry.publication
+                        and d["id"] == entry.publication.id), "")
+        return dict(current=current, can_publish=editor, history=history, options=options,
+                    dated=bool(entry.metric and entry.metric.date_column),
+                    pending=[_public(p, actor) for p in pending.values()], restore_id=restore)
     proposal = pending.get(req.proposal_id)
     if req.proposal_id and not proposal:
         raise HTTPException(409, STALE)
@@ -179,18 +241,23 @@ async def handle(session: AsyncSession, req: Request, actor: str | None) -> dict
             target = next((d for d in history if d["id"] == req.restore_id and d.get("can_restore")), None)
             if not target:
                 raise HTTPException(409, STALE)
-            requested = {key: v["before"] for key, v in target["delta"].items()}
+            requested = {key: v["before"] for key, v in target["delta"].items() if key in FIELDS}
+            if "trial" in target:
+                event = await session.get(AuditEvent, target["id"])
+                requested.update(event.data["inverse"])
 
-    after, delta = _changes(entry, current, requested)
+    rules = {k: v for k, v in requested.items() if k in RULES}
+    after, delta = _changes(entry, current, {k: v for k, v in requested.items() if k not in RULES})
+    trial = await _trial(session, entry, req, rules, delta)
     if not delta:
         raise HTTPException(422, "没有实际变化，请先修改内容。")
     review = dict(base=entry.ref, native_ref=entry.native_ref, edition=current["edition"],
                   reason=_prose(reason), changes={k: v["after"] for k, v in delta.items()},
                   before=entry.overrides, after=after, delta=delta, impact=await _impact(session, entry),
-                  proposal_id=req.proposal_id, restore_id=req.restore_id)
+                  proposal_id=req.proposal_id, restore_id=req.restore_id, **trial)
     receipt = content_hash(canonical_json([actor, principal.user_id, editor, review]))
     if req.action == "preview":
-        return dict(receipt=receipt, delta=delta, reason=review["reason"], impact=review["impact"])
+        return dict(receipt=receipt, delta=delta, reason=review["reason"], impact=review["impact"], trial=trial.get("trial"))
     if req.receipt != receipt:
         raise HTTPException(409, STALE)
     if req.action == "submit" and any(
@@ -199,6 +266,12 @@ async def handle(session: AsyncSession, req: Request, actor: str | None) -> dict
     ):
         return {"ref": entry.ref}
     if req.action == "publish":
+        if rules:
+            updated = await metric_maintenance.apply(
+                session, entry.metric, rules, {**req.trial.model_dump(), "review_id": trial["review_id"]}, actor=actor,
+            )
+            entry.revision = (updated.id, updated.version)
+            review.update(native_ref=entry.native_ref, edition=str(updated.version))
         review["number"] = 1 + max((e.get("number", 0) for e in history), default=0)
     await audit.record(session, "definition." + req.action, KIND, entry.subject_id, actor=actor, data=review)
     await session.flush()

@@ -1,13 +1,13 @@
 import { useEffect, useState } from 'react'
 import { ChevronLeft } from 'lucide-react'
 import {
-  guidance, maintain, type BusinessDefinition, type Changes, type Decision, type Draft,
+  guidance, maintain, ruleFields, type Trial, type TrialResult, type BusinessDefinition, type Changes, type Decision, type Draft,
   type Edits, type Maintenance, type Preview,
 } from '../../api/businessDefinitions'
 import { ApiError } from '../../api/http'
 import { Spinner } from '../../components/ui'
 
-const names: Edits = guidance
+const names: Edits = {...guidance, ...ruleFields}
 const actions = {publish: '发布', submit: '提交建议', withdraw: '撤回', reject: '退回'}
 const input = 'mt-1 block w-full rounded border bg-panel px-2.5 py-2 text-fg'
 const author = (d: Decision) => (d.actor || '未署名') + (d.verified ? '' : '（未认证）')
@@ -28,6 +28,16 @@ function Difference({delta}: {delta: Changes}) {
   </dl>
 }
 
+function TrialEvidence({trial}: {trial: TrialResult}) {
+  const difference = Number(trial.new_value) - Number(trial.previous_value)
+  const change = difference.toLocaleString('zh-CN', {maximumSignificantDigits: 15, signDisplay: 'exceptZero'})
+  return <div data-trial="" className="space-y-1 rounded bg-accent-soft p-3">
+    <p className="font-medium">试算与台账一致 · {trial.date_from ? trial.date_from + ' 至 ' + trial.date_to : '不限定日期'}</p>
+    <p>原值 {trial.previous_value} · 新值 {trial.new_value} · 差额 {change} · 台账 {trial.expected_value}</p>
+    <p>核对只覆盖上述样本。发布后新查询会使用新规则，历史回答保留原值。</p>
+  </div>
+}
+
 function Impact({impact}: Pick<Preview, 'impact'>) {
   if (impact.scope === 'metric') return <p>关联监测 {impact.watches} 项、归因方案 {impact.plans} 项、其他指标 {impact.metrics} 项，另有 {impact.pinned} 处固定版本引用。</p>
   if (impact.scope === 'workflow') return <p>所在工作流版本共关联 {impact.answers} 次回答、{impact.exports} 次导出、{impact.schedules} 个定时任务、{impact.apps} 个应用。统计范围包含同版本的其他口径。{impact.truncated && '仅显示部分记录。'}</p>
@@ -40,6 +50,7 @@ export function DefinitionMaintenance({initial, sourceIds, onBack}: {
   const [ref, setRef] = useState(initial.ref)
   const [state, setState] = useState<Maintenance>()
   const [edits, setEdits] = useState<Edits>({})
+  const [trial, setTrial] = useState<Trial>({expected_value: ''})
   const [reason, setReason] = useState('')
   const [review, setReview] = useState<{draft: Draft; result: Preview}>()
   const [busy, setBusy] = useState(false)
@@ -68,6 +79,7 @@ export function DefinitionMaintenance({initial, sourceIds, onBack}: {
         setReload(i => i + 1)
         setReview(undefined)
         setEdits({})
+        setTrial({expected_value: ''})
         setReason('')
         setNotice(message)
       }
@@ -75,6 +87,15 @@ export function DefinitionMaintenance({initial, sourceIds, onBack}: {
     finally { setBusy(false) }
   }
   const current = state?.current
+  const rules = Object.keys(state?.options ?? {})
+  const changingRules = rules.some(key => key in edits)
+  const undo = (id: string) => perform('preview', {restore_id: id, reason,
+    trial: state?.history.find(d => d.id === id)?.trial ? trial : undefined})
+  const update = (key: string, value: string) => {
+    const next = {...edits, [key]: value}
+    if (state?.options[key]?.some(o => o.value === value && o.current)) delete next[key]
+    setEdits(next)
+  }
   return <section className="min-w-0 space-y-3 break-words text-xs leading-relaxed" data-maintenance="">
     <div className="flex flex-wrap items-center gap-2">
       <button className="btn btn-xs" type="button" disabled={busy} onClick={() => onBack(ref)}>
@@ -96,7 +117,8 @@ export function DefinitionMaintenance({initial, sourceIds, onBack}: {
           <Difference delta={review.result.delta}/>
           <p>修改原因 · {review.result.reason}</p>
           <Impact impact={review.result.impact}/>
-          <p>本次只改业务说明，不改变取数结果，也不会重写历史回答。{!state.can_publish && '须由负责人审核后才会生效。'}</p>
+          {review.result.trial ? <TrialEvidence trial={review.result.trial}/> :
+            <p>本次只改业务说明，不改变取数结果，也不会重写历史回答。{!state.can_publish && '须由负责人审核后才会生效。'}</p>}
           <div className="flex gap-2">
             <button className="btn btn-sm" type="button" onClick={() => {setReview(undefined); setError('')}}>返回编辑</button>
             <button className="btn btn-sm btn-primary" type="button"
@@ -123,28 +145,58 @@ export function DefinitionMaintenance({initial, sourceIds, onBack}: {
             {(Object.keys(guidance) as (keyof typeof guidance)[]).map(k => (
               <label key={k}>{guidance[k]}
                 <textarea aria-label={guidance[k]} className={input} rows={2} maxLength={k === 'owner' ? 80 : 500}
-                  value={edits[k] ?? current[k] ?? ''} onChange={e => setEdits({...edits, [k]: e.target.value})}/>
+                  value={edits[k] ?? current[k] ?? ''} onChange={e => update(k, e.target.value)}/>
               </label>
             ))}
           </div>
           <p className="text-dim">清空已补充的说明可恢复原文。请勿填写个人信息、密钥或技术表达式。</p>
+          {!!rules.length ? <div className="space-y-2 rounded border p-3">
+            <h4 className="font-medium">调整计算规则</h4>
+            <p className="text-dim">修改规则会改变后续取数，请同步核对上面的用途和示例。沿用当前规则时无需填写台账。</p>
+            <div className="grid gap-2 sm:grid-cols-2">
+              {rules.map(k => {
+                const options = state.options[k]
+                return <label key={k}>{names[k]}
+                  <select className={input} aria-label={names[k]} value={edits[k] ?? options.find(o => o.current)?.value}
+                    onChange={e => update(k, e.target.value)}>
+                    {options.map(o => <option key={o.value} value={o.value}>{o.label}{o.current && '（当前）'}</option>)}
+                  </select>
+                </label>
+              })}
+            </div>
+            {(changingRules || state.history.some(d => d.can_restore && d.trial)) && <>
+              <p>修改或撤销计算规则前，请从独立业务台账填写目标规则下的数值。核对不一致不能发布。</p>
+              <div className="grid gap-2 sm:grid-cols-3">
+                {state.dated && <>
+                  <label>核对开始日期<input className={input} type="date" value={trial.date_from ?? ''}
+                    onChange={e => setTrial({...trial, date_from: e.target.value})}/></label>
+                  <label>核对结束日期<input className={input} type="date" value={trial.date_to ?? ''}
+                    onChange={e => setTrial({...trial, date_to: e.target.value})}/></label>
+                </>}
+                <label>台账核对值<input className={input} inputMode="decimal" value={trial.expected_value}
+                  onChange={e => setTrial({...trial, expected_value: e.target.value})}/></label>
+              </div>
+            </>}
+          </div> : <p className="text-dim">此处仅支持说明维护。要改取数规则，请联系指标维护者或从原建模、工作流发布入口核对。</p>}
           <label className="block">修改、退回或撤销原因
             <input className={input} value={reason} maxLength={500} onChange={e => setReason(e.target.value)}/>
           </label>
           <div className="flex flex-wrap gap-2">
             <button type="button" className="btn btn-primary btn-sm" disabled={!reason.trim()}
-              onClick={() => perform('preview', {changes: edits, reason})}>预览修改</button>
+              onClick={() => perform('preview', {changes: edits, reason, trial: changingRules ? trial : undefined})}>{changingRules ? '试算并预览' : '预览修改'}</button>
             {state.restore_id && <button type="button" className="btn btn-sm" disabled={!reason.trim()}
-              onClick={() => perform('preview', {restore_id: state.restore_id, reason})}>预览撤销上次发布</button>}
+              onClick={() => undo(state.restore_id)}>预览撤销上次发布</button>}
           </div>
           <div data-history="" className="divide-y">
             <h4 className="py-1 font-medium">变更记录 · {state.history.length}</h4>
             {state.history.map(d => <details key={d.id} className="py-1.5">
               <summary className="cursor-pointer">{actions[d.action]}{d.number && '修订 ' + d.number}{d.restore_id && '（撤销）'} · {author(d)} · {new Date(d.at).toLocaleString()} · {d.reason}</summary>
               {d.delta && <Difference delta={d.delta}/>}
+              {d.blocked && <p>{d.blocked}</p>}
+              {d.trial && <TrialEvidence trial={d.trial}/>}
               {d.can_restore && d.id !== state.restore_id && (
                 <button type="button" className="btn btn-xs mt-2" disabled={!reason.trim()}
-                  onClick={() => perform('preview', {restore_id: d.id, reason})}>
+                  onClick={() => undo(d.id)}>
                   仅撤销修订 {d.number} · 先在上方填写原因
                 </button>
               )}
