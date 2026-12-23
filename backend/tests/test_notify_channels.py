@@ -15,10 +15,11 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 
 from app.db.base import SessionLocal
-from app.db.models import App, AppVersion, NotifyChannel, NotifyDelivery, Run, Setting
+from app.db.models import App, AppVersion, NotifyChannel, NotifyDelivery, Run
 from app.engine.runner import run_manager
 from app.notify import core, service
 from tests.fixtures.names import letters
+from tests.fixtures.notification_settings import notification_settings
 
 URL = "https://hooks.example.com/agentlab/inbox-7f3a9c2e1b"
 
@@ -137,7 +138,13 @@ def node(nid, ntype, **config):
     return {"id": nid, "type": ntype, "position": {"x": 0, "y": 0}, "data": {"label": nid, "config": config}}
 
 
-async def test_task_opened_is_pushed_to_the_app_subscription_without_numbers(received):
+@pytest.fixture
+async def inbox_links():
+    async with notification_settings(address="https://agentlab.example"):
+        yield
+
+
+async def test_task_opened_is_pushed_to_the_app_subscription_without_numbers(received, inbox_links):
     async with SessionLocal() as session:
         channel = NotifyChannel(name="财务群", format="generic", url=core_encrypt(URL), events=[])
         session.add(channel)
@@ -146,9 +153,6 @@ async def test_task_opened_is_pushed_to_the_app_subscription_without_numbers(rec
         await session.flush()
         session.add(AppVersion(app_id=app.id, version=1, spec_hash="h" * 64, bindings={},
                                spec={"notify": [{"channel": channel.id, "events": ["task.opened"]}]}))
-        setting = await session.get(Setting, "notify")
-        if setting is None:
-            session.add(Setting(key="notify", value={"public_base_url": "https://agentlab.example"}))
         await session.commit()
         app_id, channel_id = app.id, channel.id
     graph = {"nodes": [node("start", "input", fields=[{"name": "amount"}]),

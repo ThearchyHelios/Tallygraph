@@ -9,20 +9,17 @@ from __future__ import annotations
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import delete
 
 from app.api.settings import NOTIFY_GROUP, notify_settings, notify_values
 from app.db.base import SessionLocal
-from app.db.models import Setting
 from app.main import app
+from tests.fixtures.notification_settings import notification_settings
 
 
 @pytest.fixture(autouse=True)
 async def clean():
-    async with SessionLocal() as session:
-        await session.execute(delete(Setting).where(Setting.key.in_([NOTIFY_GROUP, "run"])))
-        await session.commit()
-    yield
+    async with notification_settings(clear_run=True):
+        yield
 
 
 def client() -> AsyncClient:
