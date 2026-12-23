@@ -12,6 +12,7 @@ from app.main import app
 from app.web import mount_web
 from tests.live_plan_api import add_model
 from tests.test_attribution_plans import prepare
+from tests.test_plan_worker import watch
 from tests.test_modeling_onboarding import iso_env  # noqa: F401
 
 
@@ -23,6 +24,7 @@ from tests.test_modeling_onboarding import iso_env  # noqa: F401
 async def test_plan_browser(iso_env, scene, title, kind, unit, tmp_path):
     session, client, _ = iso_env
     key, _ = await prepare(client, title, kind, unit)
+    monitor = await watch(client, key, direction="up" if scene == "subscription" else "down")
     await add_model(session)
     root = Path(__file__).resolve().parents[2]
     out = Path(os.getenv("AGENTLAB_PLAN_UI_OUT", tmp_path)) / scene
@@ -46,6 +48,7 @@ async def test_plan_browser(iso_env, scene, title, kind, unit, tmp_path):
                     await asyncio.sleep(0.05)
                 check = await asyncio.create_subprocess_exec(
                     "node", str(root / "scripts/check-plans.mjs"), str(sock.getsockname()[1]), str(out), scene, key,
+                    monitor["id"],
                     cwd=root,
                 )
                 try:

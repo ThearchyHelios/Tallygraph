@@ -4,7 +4,7 @@ import {writeFileSync} from 'node:fs'
 import {chromium} from '../frontend/node_modules/playwright-core/index.mjs'
 import {resolveChrome} from './lib/env.mjs'
 
-const [port, out, scene, key] = process.argv.slice(2)
+const [port, out, scene, key, watchId] = process.argv.slice(2)
 assert(/^\d+$/.test(port) && ['retail', 'subscription', 'support'].includes(scene))
 const base = 'http://127.0.0.1:' + port
 const browser = await chromium.launch({executablePath: resolveChrome(), headless: true})
@@ -15,7 +15,14 @@ const errors = []
 const log = {scene, models: []}
 page.on('pageerror', e => errors.push(e.message))
 const at = name => page.getByTestId('plan-' + name)
-const screenshot = name => page.screenshot({path: join(out, name + '.png'), fullPage: true})
+async function screenshot(name) {
+  // Dismiss transient save notifications before capturing the underlying page.
+  if (name !== 'failure') {
+    const close = page.getByRole('button', {name: '关闭提示', exact: true})
+    for (let i = 0; i < 5 && await close.count(); i++) await close.first().click({timeout: 600}).catch(() => {})
+  }
+  await page.screenshot({path: join(out, name + '.png'), fullPage: true})
+}
 async function act(button, suffix, method = 'POST') {
   const response = page.waitForResponse(r => r.request().method() === method && r.url().endsWith(suffix), {timeout: 150000})
   await at(button).click()
@@ -91,6 +98,9 @@ try {
   await at('tab-history').click()
   assert.equal(await at('history-version').inputValue(), '1')
   await at('run-' + run.id).click()
+  await at('watch').selectOption(watchId)
+  const linked = await act('bind', '/bind')
+  assert.deepEqual(linked.bindings, [{watch_id: watchId, watch_version: 1, version: 1}])
   await screenshot('history')
   await at('tab-maintenance').click()
   const unit = {retail: '元', subscription: '人', support: '分'}[scene]
@@ -157,6 +167,38 @@ try {
   assert(evidence.details.some(d => d.includes(change.countercheck)))
   assert((await at('run-result').innerText()).includes(change.countercheck))
   await screenshot('reviewed-trial')
+  // Execute an ordinary watch. No report or result is injected into the page.
+  const checked = await page.request.post(base + '/api/monitoring/watches/' + watchId + '/check', {
+    data: {target_period: '2026-05', run_diagnosis_inline: true}, timeout: 120000,
+  })
+  assert(checked.ok(), (await checked.text()).slice(0, 250))
+  const report = await checked.json()
+  assert.equal(report.diagnosis_report.status, 'completed')
+  await page.goto(base + '/monitoring/checks/' + report.diagnosis_run_id)
+  const link = page.getByTestId('report-plan-' + saved.id)
+  await link.waitFor()
+  assert((await link.innerText()).includes('v1') && (await link.innerText()).includes('执行通过'))
+  await screenshot('report')
+  await link.click()
+  await at('monitor-report').waitFor()
+  assert((await at('monitor-report').getAttribute('href')).endsWith(report.diagnosis_run_id))
+  assert((await at('run-result').innerText()).includes('v1'))
+  await screenshot('pinned')
+  await at('history-version').selectOption('1')
+  await at('rollback-1').click()
+  await page.getByRole('dialog').getByRole('textbox').fill('按原活动核查流程执行')
+  const response = page.waitForResponse(r => r.request().method() === 'POST' && r.url().endsWith('/rollback'))
+  await page.getByRole('button', {name: '确认回滚'}).click()
+  const restored = await (await response).json()
+  assert.equal(restored.active_version, 3)
+  assert.deepEqual(restored.draft, released.draft)
+  assert.deepEqual(restored.bindings, linked.bindings)
+  assert.deepEqual(restored.versions.slice(1), v2.versions)
+  log.versions = restored.versions.map(v => v.version)
+  log.runs = restored.runs.map(r => ({version: r.version, status: r.status, watch: Boolean(r.watch_id),
+    base: r.pairs[0].base_value, target: r.pairs[0].target_value}))
+  log.originalVersion = restored.runs.find(r => r.diagnosis_run_id === report.diagnosis_run_id).version
+  await screenshot('rollback')
   assert.deepEqual(errors, [])
   writeFileSync(join(out, 'result.json'), JSON.stringify({...log, steps: edited.draft.nodes.length}))
 } catch (e) {
