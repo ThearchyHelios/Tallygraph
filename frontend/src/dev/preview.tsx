@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { useAuth } from '../store/auth'
 import type { JSX } from 'react'
 import { createRoot } from 'react-dom/client'
 import { BrowserRouter } from 'react-router-dom'
@@ -667,6 +668,8 @@ function Preview() {
 
 // 预览引用了 store（审批卡要用），别人改 store 时 HMR 会把这个入口重新执行一遍，
 // 同一个容器上再 createRoot 会报错
+// 独立预览不经过应用外壳，证据操作同样需要当前服务确认角色。
+void useAuth.getState().load()
 const w = window as any
 w.__previewRoot ??= createRoot(document.getElementById('root')!)
 w.__previewRoot.render(

@@ -777,6 +777,8 @@ function Harness() {
   )
 }
 
+// 与正常启动共用身份读取。未知角色不能加载管理目录或申请模型复核。
+void useAuth.getState().load()
 ;(window as any).__ui = {
   toast, confirmDialog, promptDialog, useCatalog, useAuth, ApiError, api, streamCopilot,
   mountDatasources: (n: number) => setDatasourceConsumers(n),
