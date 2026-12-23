@@ -7,6 +7,7 @@ from app.db.base import get_session
 from app.db.models_plans import AttributionPlan
 from app.monitoring import plan_store as store
 from app.monitoring.plan_execution import trial
+from app.monitoring.plan_feedback import Feedback, record
 from app.monitoring.plan_impact import impact
 from app.monitoring.plan_types import Binding, CreatePlan, EditPlan, Publish, Rollback, Trial
 from app.monitoring.plan_versions import bind, release_plan, report_plans
@@ -85,3 +86,8 @@ async def linked(run_id: str, session: AsyncSession = Depends(get_session)):
 @router.post("/{plan_id}/impact")
 async def preview(plan_id: str, payload: EditPlan, session: AsyncSession = Depends(get_session)):
     return await impact(session, plan_id, payload)
+
+
+@router.post("/{plan_id}/feedback")
+async def give_feedback(plan_id: str, payload: Feedback, session: AsyncSession = Depends(get_session)):
+    return await record(session, plan_id, payload)

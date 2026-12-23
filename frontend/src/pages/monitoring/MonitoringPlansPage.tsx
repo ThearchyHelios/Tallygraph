@@ -10,11 +10,12 @@ import { atLeast, useAuth } from '../../store/auth'
 import { MonitoringLayout } from './MonitoringLayout'
 import { PlanAssistant, type Work } from './plans/PlanAssistant'
 import { PlanHistory, PlanTrial } from './plans/PlanRuns'
+import { PlanFeedbackPanel } from './plans/PlanFeedback'
 import { PlanMaintenance } from './plans/PlanMaintenance'
 import { PlanEditor } from './plans/PlanEditor'
 import { checkDraft, metricLabel } from './plans/tree'
 
-const tabs = { editor: '编辑方案', trial: '试运行', history: '历史与发布', maintenance: '调整与影响' }
+const tabs = { editor: '编辑方案', trial: '试运行', history: '历史与发布', maintenance: '调整与影响', feedback: '核实与反馈' }
 const blank: PlanDocument = { title: '', objective: '', nodes: [] }
 const titleFor = (name: string) => (name + '变化分析').slice(0, 100)
 
@@ -31,6 +32,7 @@ function PlanWorkspace() {
   const [params] = useSearchParams()
   const reportRun = params.get('run') || undefined
   const [tab, setTab] = useState<keyof typeof tabs>('editor')
+  const [review, setReview] = useState({ runId: '', nodeId: '' })
   const [plans, setPlans] = useState<AttributionPlan[]>([])
   const [catalog, setCatalog] = useState<PlanCatalog>()
   const [plan, setPlan] = useState<AttributionPlan>()
@@ -47,10 +49,16 @@ function PlanWorkspace() {
   const dirty = JSON.stringify(plan?.draft ?? blank) !== JSON.stringify(draft)
   const previousPlan = useRef(plan)
   previousPlan.current = plan
-  useLeaveGuard(dirty || !!busy, async () => !busy && confirmDialog({
-    title: '放弃未保存的方案修改？', body: '离开后，本次编辑和当前对话将丢失。',
-    confirmLabel: '放弃修改', cancelLabel: '继续编辑', danger: true,
-  }), { blocks: (next, current) => !next || next.pathname !== current.pathname || next.search !== current.search })
+  useLeaveGuard(dirty || !!busy, async () => {
+    if (busy) {
+      toast.info('正在' + busy + '，请稍候。')
+      return false
+    }
+    return confirmDialog({
+      title: '放弃未保存的方案修改？', body: '离开后，本次编辑和当前对话将丢失。',
+      confirmLabel: '放弃修改', cancelLabel: '继续编辑', danger: true,
+    })
+  }, { blocks: (next, current) => !next || next.pathname !== current.pathname || next.search !== current.search })
 
   const reset = useCallback((value?: AttributionPlan) => {
     setPlan(value)
@@ -58,6 +66,7 @@ function PlanWorkspace() {
     setDraft(value?.draft || blank)
     setConflict(false)
     setTab(reportRun && value ? 'history' : 'editor')
+    setReview({ runId: reportRun || '', nodeId: '' })
     setResetKey(key => key + 1)
   }, [reportRun])
 
@@ -115,7 +124,7 @@ function PlanWorkspace() {
     try {
       await run()
     } catch (e) {
-      if (e instanceof ApiError && e.status === 409) setConflict(true)
+      if (e instanceof ApiError && e.status === 409) await refresh(true)
       if (e instanceof ApiError && [401, 403, 404].includes(e.status)) {
         await refresh(true)
       }
@@ -125,7 +134,13 @@ function PlanWorkspace() {
     }
   }
 
+  function selectRun(runId: string, nodeId = '') {
+    setReview({ runId, nodeId })
+    if (nodeId) setTab('feedback')
+  }
+
   function sync(saved: AttributionPlan) {
+    if (saved.runs[0]?.id !== plan?.runs[0]?.id) selectRun(saved.runs[0]?.id || '')
     setPlan(saved)
     setDraft(saved.draft)
     setPlans(previous => [saved, ...previous.filter(p => p.id !== saved.id)])
@@ -168,9 +183,11 @@ function PlanWorkspace() {
 
   const root = catalog?.metrics.find(m => m.key === metricKey)
   const metrics = root ? catalog!.metrics.filter(m => m.source_id === root.source_id && m.grain === root.grain) : []
-  const controls = plan && root ? { plan, root, metrics, sync, work, disabled: dirty || conflict, watches: catalog?.watches || [] } : null
+  const controls = plan && root ? {
+    plan, root, metrics, sync, work, disabled: dirty || conflict, watches: catalog?.watches || [], review, selectRun,
+  } : null
   return <MonitoringLayout title="归因方案" subtitle="定义业务指标变化时要计算的关系、比较的对象和核实的线索。"
-    rechecking={hidden || checking} actions={<>
+    rechecking={hidden || (checking && !!catalog)} actions={<>
       <select className="field w-52" aria-label="我的归因方案" data-testid="plan-select" disabled={!!busy || checking}
         value={planId || ''} onChange={e => navigate(e.target.value ? planPath(e.target.value) : plansPath)}>
         <option value="">新建归因方案</option>
@@ -182,8 +199,8 @@ function PlanWorkspace() {
         disabled={!root || conflict || !dirty || !!busy || checking}><Save size={14}/>保存草稿</button>
     </>}>
     <div className="space-y-4 text-xs leading-relaxed">
-      {(checking || busy) && <div role="status" className="flex items-center gap-2 text-dim"><Spinner size={14}/>{busy || '读取方案'}…</div>}
-      {(error || conflict) && <div role="alert" className="flex flex-wrap items-center gap-2 rounded-lg border bg-panel p-3">
+      {(checking || busy) && <div role="status" className="sticky top-0 z-10 flex items-center gap-2 bg-bg py-1 text-dim"><Spinner size={14}/>{busy || '读取方案'}…</div>}
+      {(error || conflict) && <div role="alert" className="sticky top-0 z-10 flex flex-wrap items-center gap-2 rounded-lg border bg-panel p-3">
         <p className="flex-1 text-warn">{conflict ? '其他窗口已更新此方案。您的修改仍在本页，重新加载会读取最新的草稿。' : error}</p>
         <button type="button" className="btn btn-sm" disabled={!!busy || checking} onClick={reload}>重新加载</button>
       </div>}
@@ -193,7 +210,7 @@ function PlanWorkspace() {
         <Link className="btn btn-primary" to="/modeling">前往建模</Link>
       </section>}
       {!!catalog?.metrics.length && (!planId || plan?.id === planId) &&
-        <fieldset className="min-w-0 space-y-4" disabled={!!busy || checking}>
+        <fieldset className="min-w-0 space-y-4" disabled={!!busy || checking || conflict}>
           <section className="grid items-start gap-3 rounded-xl border bg-panel p-4 md:grid-cols-[1fr_1fr_1.35fr]">
             <label className="min-w-0">主指标
               <select className="field mt-1" data-testid="plan-metric" disabled={!!plan}
@@ -224,7 +241,13 @@ function PlanWorkspace() {
                 onClick={() => setTab(key)}>{tabs[key]}</button>)}
             {dirty && <span className="text-dim">保存草稿后可试运行。</span>}
           </div>}
+          {!!plan?.active_issues?.length && <aside className="space-y-1 rounded-lg border bg-panel p-3">
+            <b>已发布方案 v{plan.active_version} 需要复核</b>
+            {plan.active_issues.map((issue, i) => <p key={i} className="text-warn">{issue}</p>)}
+            <p className="text-dim">当前草稿会单独检查。请按新口径试运行，确认后重新发布并调整监控关联。</p>
+          </aside>}
           {!!plan?.issues?.length && !dirty && <aside role="alert" className="space-y-1 rounded-lg border bg-panel p-3 text-warn">
+            <b>当前草稿需要调整</b>
             {plan.issues.map((issue, i) => <p key={i}>{issue}</p>)}
           </aside>}
           {root && <div hidden={tab !== 'editor'} key={resetKey + '-' + root.key}>
@@ -236,8 +259,11 @@ function PlanWorkspace() {
           {controls && <div hidden={tab !== 'maintenance'} key={'maintain-' + resetKey}>
             <PlanMaintenance {...controls} draft={draft} apply={accept}/>
           </div>}
+          {controls && <div hidden={tab !== 'feedback'} key={'feedback-' + resetKey}>
+            <PlanFeedbackPanel {...controls} draft={draft} apply={accept}/>
+          </div>}
           {controls && tab === 'trial' && <PlanTrial {...controls}/>}
-          {controls && tab === 'history' && <PlanHistory {...controls} initialRun={reportRun}/>}
+          {controls && tab === 'history' && <PlanHistory {...controls}/>}
         </fieldset>}
     </div>
   </MonitoringLayout>

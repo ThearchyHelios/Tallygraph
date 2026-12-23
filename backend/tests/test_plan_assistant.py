@@ -4,7 +4,7 @@ import json
 import pytest
 from pydantic import ValidationError
 
-from app.monitoring.plan_assistant import _answer, _catalog, _materials, assist
+from app.monitoring.plan_assistant import _answer, _catalog, _materials, _reviews, assist
 from app.monitoring.plan_types import PlanDocument
 from tests.appdb import isolated_sqlite_app_db
 
@@ -115,3 +115,65 @@ def test_revision_cannot_replace_steps_or_bypass_limits(patch):
 def test_revision_reply_must_not_claim_publication():
     with pytest.raises(ValueError):
         _revise({}, reply="我已发布新版。")
+
+
+def _review_data():
+    prior = PlanDocument.model_validate({"title": "调查排队时长", "nodes": [
+        {"id": "a", "label": "疑似接待不足", "kind": "hypothesis"},
+        {"id": "b", "label": "核查排班", "kind": "investigation", "parent_id": "a"},
+    ]})
+    comment = {"node_id": "a", "label": "疑似接待不足", "comment": "现场接待人员并未减少。",
+               "decision": "rejected", "actor": "private", "run_id": "hidden", "version": 2}
+    return prior, comment
+
+
+def test_feedback_preserves_long_comments_but_excludes_private_and_stale_fields():
+    prior, comment = _review_data()
+    comment["comment"] *= 100
+    materials = {}
+    reviews = _reviews(prior, [comment, {**comment, "label": "步骤已变更"}], materials)
+    assert reviews == [{"node_id": "a", "decision": "rejected", "version": 2, "sources": list(materials)}]
+    assert "".join(materials.values()) == comment["comment"]
+    assert max(map(len, materials.values())) <= 400
+    for missing in [[], [{**comment, "comment": ""}], [{**comment, "node_id": "old"}]]:
+        with pytest.raises(ValueError, match="具体复核意见"):
+            _reviews(prior, missing, {})
+
+
+@pytest.mark.parametrize("change", [
+    {"id": "b"}, {"source": "m1"}, {"name": "其他"}, {"label": "其他"},
+    {"threshold": 5}, {"description": ""}, {"evidence_key": "total"}, {"condition": "drop"},
+])
+def test_feedback_must_match_node_and_only_change_narrative_fields(change):
+    prior, comment = _review_data()
+    materials = {"m1": "请按复核修改。"}
+    reviews = _reviews(prior, [comment], materials)
+    edit = {"id": "a", "source": "f1", "countercheck": "核查其他时段。", **change}
+    raw = {"reply": "建议补充核查", "references": ["f1", "m1"], "proposal": {"edits": [edit]}}
+    with pytest.raises(ValueError):
+        _answer(json.dumps(raw), materials, catalog=[{"key": "total"}], previous=prior, reviews=reviews)
+
+
+@pytest.mark.parametrize("override", [
+    {"remove": ["b"]}, {"title": "更换标题"}, {"objective": "调整目标"},
+    {"add": [{"id": "c", "kind": "hypothesis", "label": "新增假设"}]},
+])
+def test_feedback_cannot_delete_add_or_change_objective(override):
+    prior, comment = _review_data()
+    materials = {}
+    reviews = _reviews(prior, [comment], materials)
+    edit = {"id": "a", "source": "f1", "countercheck": "与其他时段对照。"}
+    raw = {"reply": "建议复查", "references": ["f1"], "proposal": {"edits": [edit], **override}}
+    with pytest.raises(ValueError):
+        _answer(json.dumps(raw), materials, catalog=[{"key": "total"}], previous=prior, reviews=reviews)
+
+
+def test_conflicting_reviews_cannot_be_silently_resolved_by_model():
+    prior, comment = _review_data()
+    materials = {}
+    reviews = _reviews(prior, [comment, {**comment, "decision": "confirmed", "comment": "确实无人接待。"}],
+                       materials)
+    edit = {"id": "a", "source": "f1", "description": "核实后续排班。"}
+    raw = {"reply": "建议补充", "references": ["f1"], "proposal": {"edits": [edit]}}
+    with pytest.raises(ValueError, match="conflicting review"):
+        _answer(json.dumps(raw), materials, catalog=[{"key": "total"}], previous=prior, reviews=reviews)

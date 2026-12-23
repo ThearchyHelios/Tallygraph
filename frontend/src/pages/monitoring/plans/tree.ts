@@ -73,5 +73,6 @@ export function changes(before: PlanDocument, after: PlanDocument, root: PlanMet
 
 export function checkDraft(draft: PlanDocument) {
   if (!draft.title.trim() || draft.nodes.some(n => !n.label.trim())) throw new Error('请填写方案名称及各分析项名称。')
+  if (draft.nodes.some(n => n.threshold != null && (n.threshold < 0 || !Number.isFinite(n.threshold)))) throw new Error('请填写不小于零的变化量。')
   if (draft.nodes.some(n => n.operands?.some(key => !key))) throw new Error('请先选齐数学关系中的构成指标。')
 }

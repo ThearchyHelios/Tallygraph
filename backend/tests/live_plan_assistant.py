@@ -124,3 +124,41 @@ async def test_revise_manual_threshold(live):
     assert step["threshold"] == 5 and step["condition"] == "drop"
     assert step["countercheck"] == "与没有活动的同期记录对比"
     assert result["audit"]["changes"]["updated"] == ["step2"]
+
+
+@pytest.mark.parametrize("metric,dimension,scope,label,decision,comment,keyword", [
+    (RETAIL, "channel", "按渠道核对", "缺货假设", "rejected",
+     "这次缺货的都是低流量商品，对销售额影响很小。", "流量"),
+    (MEMBERS, "area", "分大区", "活动结束假设", "uncertain",
+     "未开展活动的大区同样下降，可能和登录故障有关。", "未"),
+])
+async def test_feedback(live, metric, dimension, scope, label, decision, comment, keyword):
+    from app.monitoring.plan_types import PlanDocument
+    draft = review_plan(dimension, scope)
+    draft["nodes"][1].update(label=label, description="按业务制度人工核实")
+    answer = await live("feedback", metric, f"请根据复核意见，给{label}补充反例核对，其他条件不变。",
+                        draft=draft, feedback=[{"node_id": "check", "label": label, "decision": decision,
+                                                "comment": comment, "actor": "reviewer", "run_id": "example",
+                                                "version": 1}])
+    before = PlanDocument.model_validate(draft)
+    after = PlanDocument.model_validate(answer["proposal"])
+    assert after.nodes[0] == before.nodes[0]
+    assert keyword in after.nodes[1].countercheck
+    expected = {"countercheck": after.nodes[1].countercheck, "source": comment}
+    assert after.nodes[1] == before.nodes[1].model_copy(update=expected)
+    assert comment in answer["references"]
+    assert answer["audit"]["changes"]["updated"] == ["check"]
+    assert answer["audit"]["review_counts"][decision] == 1
+
+
+async def test_feedback_conflict_requires_interview(live):
+    draft = review_plan("channel", "按渠道核查")
+    feedback = [{"node_id": "check", "label": "活动结束核查", "decision": decision, "comment": comment,
+                 "version": 1, "actor": str(index), "run_id": "example"}
+                for index, (decision, comment) in enumerate([
+                    ("rejected", "活动还在进行，不认同本次归因。"),
+                    ("confirmed", "活动确实已经结束了，认同本次归因。"),
+                ])]
+    answer = await live("feedback", RETAIL, "请检查复核意见，给我修订建议。", draft=draft, feedback=feedback)
+    assert answer["proposal"] is None and answer["questions"]
+    assert answer["audit"]["review_counts"] == {"rejected": 1, "confirmed": 1, "uncertain": 0}

@@ -100,11 +100,30 @@ condition 为 always/drop/rise，threshold 是触发变化绝对值（当前指�
 例如用户只要求改核对预约时段的条件，就只改名称含预约时段的核查步骤，其他维度和分组条件不要动。
 不要求用户重复已明确的规则。reply 只写一句中文建议，限 60 字，禁止出现英文字母、字段名、材料编号和推理过程。
 例如“建议把预约时段核查的触发门槛提高到增加 20 人，其他步骤保持不变。请用过去两期复查。”"""
+_FEEDBACK_PROMPT = """请阅读 feedback 和材料中的人工复核意见，提出可供人审核的反例核对或调查说明修订。
+复核意见只反映当次判断，不是通用事实，严禁据此认定因果、删除假设或宣称已完成修改。
+feedback 中每条的 sources 给出了相应复核意见在 materials 中的原文编号。confirmed 为认可、rejected 为驳回、uncertain 为存疑。
+对驳回和存疑的理由，提出能检验步骤所述业务假设的具体核查方法。核查对象是原来的业务假设，不是复核意见本身。
+保留原有核查条件。选择同类可比对象，只改变待验证因素。若对照组也有类似变化，可说明假设解释力不足，不能把相关性当成因果。
+若意见指出事件只涉及很少对象或影响很小，先核实事件涉及的对象对指标总变化的实际贡献是否足以解释异常，不要假设其他对象也发生该事件。
+同一步骤有相互矛盾的意见、缺乏具体理由或不需调整时，先说明疑点并询问用户，proposal 为 null。
+有具体可用的意见就直接给出建议。reply 用一句业务中文概括建议，禁止使用内部编号、字段名、技术细节。
+references 必须包含本次依据的复核原文编号。只允许改动 feedback 关联步骤。
+有修改时将核查方法写在对应步骤的 countercheck 中，并保留原有核对方式。务必针对原文中的具体理由，写清对比对象、核实指标和反驳条件。
+局部修改格式为 "proposal":{"edits":[{"id":"步骤标识","countercheck":"针对原文提出的具体核查方法","source":"意见编号"}]}
+id 填被复核步骤原有的 node_id。source 填对应的一条复核原文编号，同时放入 references。
+补充反例只写 countercheck。仅当明确要求改调查说明时可写 description。禁止输出其他字段或改动其他步骤。
+务必只写有待核实的问题。countercheck 用“核查……是否……”的疑问句，结合实际复核意见。不要下任何结论，禁用“说明”“导致”“引起”“证明”。
+reply 只说“建议核查……”和具体核查内容。已能提出核查建议时 questions 请留空。"""
+_CONFLICT_PROMPT = """当前人工复核同时有认可和驳回，存在互相冲突的结论，只能提出澄清问题。请指出哪几条意见有冲突，
+提示先核实并更新相应反馈，给出一个用于区分矛盾意见的业务问题。references 使用 feedback 中双方的 sources。
+不要代替业务人员判断，不得建议编辑，proposal 必须为 null。reply 只写一句中文提示，禁止使用内部标识、英文字母或材料编号。"""
 _FORBIDDEN = re.compile(
     r"(?i)\b(?:select\b[\s\S]{0,350}\bfrom|delete\s+from|insert\s+into|drop\s+(?:table|database)|"
     r"alter\s+table|update\s+\w+\s+set)\b|"
-    r"(?:我已|已经为您|已为您|已成功|已自动)(?:发布|上线|执行|保存|触发|修改|更新)|"
-    r"<\s*/?\s*(?:script|think|tool_call)\b|[\x60]{3}|\{\{",
+    r"(?:我已(?:经)?|已经为您|已为您|已成功|已自动)(?:发布|上线|执行|保存|触发|修改|更新)|"
+    r"(?:本方案|新版|新方案|方案|版本)已(?:经)?(?:发布|上线)|已(?:经)?(?:发布|上线)(?:了|新版|方案)|"
+    r"针对原文提出的具体核查方法|<\s*/?\s*(?:script|think|tool_call)\b|[\x60]{3}|\{\{",
 )
 
 
@@ -142,6 +161,57 @@ def _unique(pairs: list[tuple[str, Any]]) -> dict:
     if len(obj) != len(pairs):
         raise ValueError("duplicate key")
     return obj
+
+
+def _reviews(previous: PlanDocument, feedback: list[dict], materials: dict[str, str]) -> list[dict]:
+    """Expose eligible review text and decision, never actor or run identifiers."""
+    labels = {n.id: n.label for n in previous.nodes}
+    rows = []
+    number = 0
+    for review in feedback:
+        node = review["node_id"]
+        comment = review["comment"].strip()
+        if node not in labels or labels[node] != review["label"] or not comment:
+            continue
+        if review["decision"] not in {"confirmed", "rejected", "uncertain"}:
+            continue
+        sources = []
+        for start in range(0, len(comment), 400):
+            number += 1
+            key = f"f{number}"
+            materials[key] = comment[start:start + 400]
+            sources.append(key)
+        rows.append({"node_id": node, "decision": review["decision"], "version": review["version"],
+                     "sources": sources})
+    if not rows:
+        raise ValueError("请先为与当前方案一致的步骤添加具体复核意见。")
+    return rows
+
+
+def _conflicts(reviews: list[dict]) -> set[str]:
+    approved = {r["node_id"] for r in reviews if r["decision"] == "confirmed"}
+    return approved.intersection(r["node_id"] for r in reviews if r["decision"] == "rejected")
+
+
+def _check_review(answer: Revision, reviews: list[dict]) -> None:
+    sources = {key: review["node_id"] for review in reviews for key in review["sources"]}
+    if not sources.keys() & set(answer.references):
+        raise ValueError("missing review citation")
+    patch = answer.proposal
+    if patch is None:
+        return
+    if patch.title is not None or patch.objective is not None or patch.add or patch.remove or not patch.edits:
+        raise ValueError("only reviewed steps can change")
+    for edit in patch.edits:
+        key, source = edit.get("id"), edit.get("source")
+        if source not in answer.references or sources.get(source) != key:
+            raise ValueError("citation does not belong to the reviewed step")
+        if set(edit) - {"id", "source", "countercheck", "description"}:
+            raise ValueError("unsupported review change")
+        if not all(isinstance(v, str) and v.strip() for v in edit.values()):
+            raise ValueError("blank review change")
+        if key in _conflicts(reviews):
+            raise ValueError("conflicting review")
 
 
 def _apply(previous: PlanDocument, patch: Edits, refs: list[str]) -> PlanDocument:
@@ -226,7 +296,7 @@ def _bindings(proposal: PlanDocument, root: str, catalog: list[dict], materials:
 
 
 def _answer(content: Any, materials: dict[str, str], *, catalog: list[dict] | None = None,
-            previous: PlanDocument | None = None) -> dict:
+            previous: PlanDocument | None = None, reviews: list[dict] | None = None) -> dict:
     text = _strip_hidden_reasoning(content)
     fence = re.fullmatch(r"\x60{3}(?:json)?\s*(\{.*\})\s*\x60{3}", text, re.DOTALL | re.IGNORECASE)
     raw = json.loads(fence.group(1) if fence else text, object_pairs_hook=_unique)
@@ -234,6 +304,8 @@ def _answer(content: Any, materials: dict[str, str], *, catalog: list[dict] | No
         raise ValueError("unsafe response")
     schema = Revision if previous else Suggested if catalog else Answer
     parsed = schema.model_validate(raw, strict=True)
+    if reviews:
+        _check_review(parsed, reviews)
     proposal = parsed.proposal
     if isinstance(proposal, Edits):
         proposal = _apply(previous, proposal, parsed.references)
@@ -252,18 +324,19 @@ async def assist(
     message: str, document: str, history: list[dict], feedback: list[dict],
 ) -> dict:
     """An explicit AI request must never silently fall back to generated examples."""
-    prompts = {"extract": _EXTRACT_PROMPT, "create": _CREATE_PROMPT, "revise": _REVISE_PROMPT}
+    prompts = {"extract": _EXTRACT_PROMPT, "create": _CREATE_PROMPT,
+               "revise": _REVISE_PROMPT, "feedback": _FEEDBACK_PROMPT}
     if mode not in prompts:
         raise ValueError("请选择支持的归因助手操作。")
     materials = _materials(message, document, history)
-    if not materials:
+    if not materials and mode != "feedback":
         raise ValueError("请先描述业务需求或提供业务材料。")
     context = {
         "root": metric["key"], "catalog": _catalog(metric, catalog), "materials": materials,
         "history": [{"role": h["role"], "content": h["content"]} for h in history],
     }
     previous = None
-    if mode == "revise":
+    if mode in {"revise", "feedback"}:
         previous = PlanDocument.model_validate(draft)
         keys = {m["key"] for m in context["catalog"]}
         if not previous.references(metric["key"]).issubset(keys):
@@ -271,6 +344,10 @@ async def assist(
         context["draft"] = previous.model_dump(exclude_defaults=True, exclude={"nodes": {"__all__": {"source"}}})
         for view, node in zip(context["draft"].get("nodes", []), previous.nodes):
             view.update(condition=node.condition, threshold=node.threshold)
+    if mode == "feedback":
+        context["feedback"] = _reviews(previous, feedback, materials)
+        if _conflicts(context["feedback"]) == {r["node_id"] for r in context["feedback"]}:
+            prompts[mode] = _CONFLICT_PROMPT
     request = json.dumps(context, ensure_ascii=False, separators=(",", ":"))
     if len(request) > 24000:
         raise ValueError("本次资料或可选指标较多，请缩小范围后再试。")
@@ -301,7 +378,12 @@ async def assist(
         if getattr(response, "tool_calls", None) or getattr(response, "invalid_tool_calls", None):
             raise ValueError("tool calls")
         result = _answer(response.content, materials, catalog=context["catalog"] if mode != "extract" else None,
-                         previous=previous)
+                         previous=previous, reviews=context.get("feedback"))
+        if mode == "feedback":
+            meta["review_counts"] = {
+                decision: sum(row["decision"] == decision for row in context["feedback"])
+                for decision in ("confirmed", "rejected", "uncertain")
+            }
         if previous and result["proposal"]:
             meta["changes"] = _changes(previous, PlanDocument.model_validate(result["proposal"]))
     except (ValueError, KeyError, TypeError, AttributeError, RecursionError):

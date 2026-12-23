@@ -22,7 +22,7 @@ export type Work = (label: string, run: () => Promise<void>) => Promise<void>
 
 export function PlanAssistant({ plan, root, metrics, draft, apply, work, purpose = 'editor' }: {
   plan?: AttributionPlan; root: PlanMetric; metrics: PlanMetric[]; draft: PlanDocument
-  apply: (proposal: PlanDocument) => void; work: Work; purpose?: 'editor' | 'revision'
+  apply: (proposal: PlanDocument) => void; work: Work; purpose?: 'editor' | 'revision' | 'feedback'
 }) {
   const [prompt, setPrompt] = useState('')
   const [material, setMaterial] = useState({ name: '', text: '' })
@@ -31,10 +31,15 @@ export function PlanAssistant({ plan, root, metrics, draft, apply, work, purpose
   const [answers, setAnswers] = useState<string[]>([])
   const output = last?.output
   const revision = purpose === 'revision'
-  const revise = revision || draft.nodes.length > 0
-  const heading = revision ? 'AI 协助调整' : 'AI 归因助手'
-  const prefix = revision ? 'plan-revision-' : 'plan-'
-  const signature = JSON.stringify([plan?.revision, draft])
+  const feedback = purpose === 'feedback'
+  const revise = revision || feedback || draft.nodes.length > 0
+  const heading = feedback ? 'AI 复盘反馈' : revision ? 'AI 协助调整' : 'AI 归因助手'
+  const prefix = purpose === 'editor' ? 'plan-' : 'plan-' + purpose + '-'
+  const mode = feedback ? 'feedback' : revise ? 'revise' : 'create'
+  const actionLabel = feedback ? '根据反馈建议调整' : revise ? '生成修改建议' : '生成方案草稿'
+  const actionId = feedback ? 'plan-feedback-suggest' : revision ? 'plan-revise' : 'plan-generate'
+  const acceptId = purpose === 'editor' ? 'plan-apply' : 'plan-accept-' + purpose
+  const signature = JSON.stringify([plan?.revision, draft, metrics])
   const stale = last && (last.signature !== signature || !!prompt.trim() || answers.some(value => value?.trim()))
 
   function attach(file: File) {
@@ -48,8 +53,10 @@ export function PlanAssistant({ plan, root, metrics, draft, apply, work, purpose
 
   function ask(mode: PlanRequest['mode']) {
     const replies = answers.map((answer, i) => answer?.trim() && [output?.questions[i]?.question, answer.trim()].join(' ')).filter(Boolean)
-    const message = [prompt.trim(), ...replies].filter(Boolean).join('\n') || draft.objective.trim() ||
-      (material.text ? '请按业务文档梳理归因要求。' : '')
+    const message = [prompt.trim(), ...replies].filter(Boolean).join('\n') ||
+      (feedback ? '请根据已经提交的业务反馈，建议如何改进当前方案。保留仍有效的分析项。' : draft.objective.trim()) ||
+      (material.text ? '请按业务文档梳理归因要求。' : '') ||
+      (output && !output.proposal ? turns.findLast(turn => turn.role === 'user')?.content : '')
     void work(mode === 'extract' ? '理解业务需求' : '生成方案建议', async () => {
       if (!message) throw new Error('请先描述业务需求，或上传一份业务规范。')
       if (message.length > 2000) throw new Error('本次需求与答复较长，请分次提交，每次最多 2000 字。')
@@ -68,7 +75,8 @@ export function PlanAssistant({ plan, root, metrics, draft, apply, work, purpose
 
   return <section aria-label={heading} className="min-w-0 space-y-3 rounded-xl border bg-panel p-4">
     <h2 className="flex items-center gap-2 text-sm font-semibold"><Sparkles className="text-accent" size={15}/>{heading}</h2>
-    <p className="text-dim">{revision ? '描述需要调整的步骤，或上传新版业务规范。核对修改建议与监控影响后再采纳。' :
+    <p className="text-dim">{feedback ? '根据同名原步骤的业务反馈，建议补充核实方法或反证线索。可先采纳，再到编辑页继续调整规则。' :
+      revision ? '描述需要调整的步骤，或上传新版业务规范。核对修改建议与监控影响后再采纳。' :
       '描述要分析的变化和日常排查经验，或上传文档。也可以直接手工编辑归因结构。'}</p>
     {turns.length > 0 && <details className="text-dim">
       <summary className="cursor-pointer">本次对话（保留最近 {turns.length / 2} 轮）</summary>
@@ -102,10 +110,10 @@ export function PlanAssistant({ plan, root, metrics, draft, apply, work, purpose
     </div>}
     <label className="block">{turns.length || revise ? '补充要求' : '业务需求'}
       <textarea className="field mt-1" data-testid={prefix + 'prompt'} rows={4} maxLength={2000}
-        placeholder={revise ? '希望调整哪些分析项或核查条件？' : '当指标下降时，需要按哪些对象比较？平时会检查哪些记录？'}
+        placeholder={feedback ? '选填，说明需要重点复盘的反馈' : revise ? '希望调整哪些分析项或核查条件？' : '当指标下降时，需要按哪些对象比较？平时会检查哪些记录？'}
         value={prompt} onChange={e => setPrompt(e.target.value)} />
     </label>
-    <div className="space-y-1.5">
+    {!feedback && <div className="space-y-1.5">
       <label className="btn btn-sm relative focus-within:ring-2 focus-within:ring-accent">
         <Paperclip size={12}/>上传业务文档
         <input type="file" className="absolute inset-0 w-full cursor-pointer opacity-0" data-testid={prefix + 'document'}
@@ -123,29 +131,29 @@ export function PlanAssistant({ plan, root, metrics, draft, apply, work, purpose
           setMaterial({ name: '', text: '' }); setLast(undefined); setAnswers([])
         }}><X size={12}/></button>
       </div>}
-    </div>
+    </div>}
     <div className="flex flex-wrap gap-2">
-      <button type="button" className="btn" data-testid={prefix + 'ask'} onClick={() => ask('extract')}>梳理需求</button>
-      <button type="button" className="btn btn-primary" data-testid={revision ? 'plan-revise' : 'plan-generate'}
-        onClick={() => ask(revise ? 'revise' : 'create')}>
-        {revise ? '生成修改建议' : '生成方案草稿'}
+      {!feedback && <button type="button" className="btn" data-testid={prefix + 'ask'} onClick={() => ask('extract')}>梳理需求</button>}
+      <button type="button" className="btn btn-primary" data-testid={actionId}
+        disabled={feedback && !plan?.feedback.length} onClick={() => ask(mode)}>
+        {actionLabel}
       </button>
     </div>
-    {revise && <p className="text-dim">采纳后仅更新本页草稿，正式版和监控关联保持不变。</p>}
+    {revise && <p className="text-dim">采纳后可继续在编辑页补充要求，下一次建议会基于本页最新草稿。正式版和监控关联保持不变。</p>}
     {output?.proposal && <div className="space-y-2 rounded-lg bg-accent-soft p-2.5">
       <p className="font-medium">待确认的修改</p>
       <PlanChanges before={draft} after={output.proposal} root={root} metrics={metrics}/>
       {!stale && last?.impact && plan && <ImpactSummary impact={last.impact} version={plan.active_version}/>}
       {stale && <p className="text-warn">草稿、版本或要求有变化，请重新生成建议。</p>}
       <div className="flex flex-wrap gap-2">
-        <button type="button" className="btn btn-primary" disabled={stale} data-testid={revision ? 'plan-accept-revision' : 'plan-apply'} onClick={() => {
+        <button type="button" className="btn btn-primary" disabled={stale} data-testid={acceptId} onClick={() => {
           if (output.proposal && !stale) apply(output.proposal)
           setLast(undefined); setAnswers([])
         }}>采纳到草稿</button>
         <button type="button" className="btn" onClick={() => { setLast(undefined); setAnswers([]) }}>放弃建议</button>
       </div>
     </div>}
-    <p className="text-2xs text-dim">请求建议时会将对话、文档、草稿与可用指标说明发给配置的模型。对话仅在当前页面保留，建议需采纳后手动保存。</p>
+    <p className="text-2xs text-dim">请求建议时会将对话、{feedback ? '业务反馈' : '文档'}、草稿与可用指标说明发给配置的模型。对话仅在当前页面保留，建议需采纳后手动保存。</p>
     {!!turns.length && <button type="button" className="btn btn-sm btn-ghost" onClick={() => {
       setTurns([]); setAnswers([]); setLast(undefined); setPrompt(''); setMaterial({name:'', text:''})
     }}>清空对话与材料</button>}

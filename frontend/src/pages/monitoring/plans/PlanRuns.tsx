@@ -18,6 +18,8 @@ export type PlanControls = {
   metrics: PlanMetric[]
   work: Work
   sync: (value: AttributionPlan) => void
+  review: { runId: string; nodeId: string }
+  selectRun: (runId: string, nodeId?: string) => void
   disabled: boolean
 }
 
@@ -31,7 +33,7 @@ export function runName(run: PlanRun) {
   return run.watch_id ? '监控执行 v' + run.version : run.version ? '正式执行 v' + run.version : '草稿试运行'
 }
 
-export function RunSummary({ run, root }: { run: PlanRun; root: PlanMetric }) {
+function RunSummary({ run, root, selectRun }: Pick<PlanControls, 'root' | 'selectRun'> & { run: PlanRun }) {
   const scope = Object.entries(run.scope).map(([key, value]) => {
     const label = root.dimensions.find(d => d.key === key)?.label || key
     return label + ' · ' + String(value)
@@ -65,6 +67,9 @@ export function RunSummary({ run, root }: { run: PlanRun; root: PlanMetric }) {
             <span className={clsx('chip', {verified: 'text-ok', blocked: 'text-err', pending: 'text-warn', skipped: 'text-dim'}[result.status])}>{statusLabels[result.status]}</span>
             <b className="break-words">{result.label}</b>
             <span className="text-2xs text-dim">{kindNames[result.kind]}</span>
+            {run.status === 'passed' && (result.status === 'pending' || result.status === 'verified') &&
+              <button type="button" className="btn btn-xs ml-auto" data-testid={`plan-review-${pairIndex}-${result.id}`}
+                onClick={() => selectRun(run.id, result.id)}>核实并反馈</button>}
           </div>
           {row?.node.description && <p className="break-words text-dim">{row.node.description}</p>}
           <p className="break-words">{result.summary}</p>
@@ -89,16 +94,29 @@ export function RunSummary({ run, root }: { run: PlanRun; root: PlanMetric }) {
 const emptyPair = { base_period: '', target_period: '' }
 export function PlanTrial(controls: PlanControls) {
   const { plan, root, work, sync, disabled } = controls
-  const [pairs, setPairs] = useState<PlanPair[]>([emptyPair])
-  const [scope, setScope] = useState<Record<string, unknown>>({})
+  const recent = plan.runs.find(r => !r.version)
+  const [pairs, setPairs] = useState<PlanPair[]>(() => recent?.pairs.map(({ base_period, target_period }) =>
+    ({ base_period, target_period })) || [emptyPair])
+  const [scope, setScope] = useState<Record<string, unknown>>(recent?.scope || {})
   const [suggested, setSuggested] = useState<PlanPair>()
   const [version, setVersion] = useState('')
-  const last = plan.runs.find(r => (version ? r.version === Number(version) : r.current && !r.version))
+  const last = version ? plan.runs.find(r => r.version === Number(version) && !r.watch_id) : recent
+  const pending = last && (last.pairs.length !== pairs.length ||
+    pairs.some((p, i) => p.base_period.trim() !== last.pairs[i].base_period || p.target_period.trim() !== last.pairs[i].target_period) ||
+    Object.keys(scope).length !== Object.keys(last.scope).length ||
+    Object.entries(scope).some(([key, value]) => String(last.scope[key]) !== String(value)))
   const change = (idx: number, values: Partial<PlanPair>) => setPairs(current =>
     current.map((p, i) => i === idx ? { ...p, ...values } : p))
   function trial() {
     void work('核对历史数据', async () => {
       if (pairs.some(p => !p.base_period.trim() || !p.target_period.trim())) throw new Error('请填写基期和目标期。')
+      const period = root.grain === 'month' ? /^\d{4}-\d{2}$/ : /^\d{4}-\d{2}-\d{2}$/
+      if (pairs.some(p => !period.test(p.base_period.trim()) || !period.test(p.target_period.trim()))) {
+        throw new Error('请按 ' + periodLabel(root.grain) + ' 填写基期和目标期。')
+      }
+      if (new Set(pairs.map(p => [p.base_period.trim(), p.target_period.trim()].join('/'))).size !== pairs.length) {
+        throw new Error('请移除重复的对比期间。')
+      }
       const value = await plansApi.trial(plan, pairs, scope, version ? Number(version) : undefined)
       sync(value)
     })
@@ -146,16 +164,16 @@ export function PlanTrial(controls: PlanControls) {
           </button>
         </div>
       </section>
-      {!version && <Release {...controls} trial={last}/>}
+      {pending && <p className="text-warn">范围或期间已调整，现有结果来自上次运行。请按新选择重新执行。</p>}
+      {!version && <Release {...controls} trial={recent} disabled={disabled || pending === true}/>}
     </div>
-    {last ? <RunSummary run={last} root={root}/> :
+    {last ? <RunSummary run={last} root={root} selectRun={controls.selectRun}/> :
       <p className="rounded-xl border border-dashed p-10 text-center text-dim">试运行后，这里会展示两期读数、核对结果和需要人工确认的事项。</p>}
   </div>
 }
 
-export function PlanHistory(controls: PlanControls & { initialRun?: string }) {
-  const { plan, root, initialRun } = controls
-  const [selected, setSelected] = useState(initialRun || '')
+export function PlanHistory(controls: PlanControls) {
+  const { plan, root, review: { runId: selected }, selectRun } = controls
   const run = selected ? plan.runs.find(r => r.id === selected) : plan.runs[0]
   return <div className="grid min-w-0 items-start gap-4 lg:grid-cols-[minmax(0,0.7fr)_minmax(0,1.3fr)]">
     <div className="min-w-0 space-y-4">
@@ -164,7 +182,7 @@ export function PlanHistory(controls: PlanControls & { initialRun?: string }) {
         {!plan.runs.length && <p className="text-dim">试运行后可回看当时的分析结构和证据。</p>}
         {plan.runs.map(r => <button type="button" key={r.id} data-testid={'plan-run-' + r.id}
           className={clsx('block w-full rounded-lg border p-3 text-left', run?.id === r.id ? 'border-accent bg-accent-soft' : 'hover:bg-hover')}
-          aria-pressed={run?.id === r.id} onClick={() => setSelected(r.id)}>
+          aria-pressed={run?.id === r.id} onClick={() => selectRun(r.id)}>
           <span className="flex justify-between gap-2"><b>{runName(r)}</b><span>{r.status === 'passed' ? '执行通过' : '已阻断'}</span></span>
           <span className="tnum mt-1 block">{r.pairs[0]?.base_period} → {r.pairs[0]?.target_period} · 共 {r.pairs.length} 组</span>
           <span className="text-2xs text-dim">{formatDateTime(r.created_at)}</span>
@@ -173,6 +191,6 @@ export function PlanHistory(controls: PlanControls & { initialRun?: string }) {
       <Versions {...controls}/>
     </div>
     {selected && !run && <p className="text-warn">未找到对应的运行记录，请核对访问权限或选择其他记录。</p>}
-    {run && <RunSummary run={run} root={root}/>}
+    {run && <RunSummary run={run} root={root} selectRun={selectRun}/>}
   </div>
 }

@@ -104,6 +104,7 @@ async def all_plans(session):
 
 async def detail(session, plan_id):
     from app.monitoring.plan_execution import history
+    from app.monitoring.plan_feedback import history as feedback_history
     from app.monitoring.plan_impact import drift
     from app.monitoring.plan_versions import versions
 
@@ -112,6 +113,7 @@ async def detail(session, plan_id):
     result.update(await versions(session, plan_id))
     result["active_issues"] = await drift(session, plan, metric)
     result["runs"] = await history(session, plan, metric)
+    result["feedback"] = await feedback_history(session, plan_id)
     result["issues"] = await validate_plan(session, metric_key=metric.key, draft=plan.draft,
                                            principal=deps.current_principal())
     return result

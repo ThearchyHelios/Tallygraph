@@ -15,6 +15,7 @@ from app.db.models_metrics import SemanticMetric
 from app.memory.parsing import extract
 from app.monitoring import plan_store as store
 from app.monitoring.plan_assistant import assist
+from app.monitoring.plan_feedback import trusted_reviews
 from app.monitoring.plan_types import Key, PlanDocument, StrictInput
 from app.monitoring.watch_access import source_access
 
@@ -28,7 +29,7 @@ class Turn(StrictInput):
 
 class Interview(StrictInput):
     metric_key: Key
-    mode: Literal["extract", "create", "revise"]
+    mode: Literal["extract", "create", "revise", "feedback"]
     draft: PlanDocument
     message: str = Field(default="", max_length=2000)
     document: str = Field(default="", max_length=12000)
@@ -55,17 +56,22 @@ async def document(file: UploadFile):
 async def context(session, payload):
     metric, source = await store.metric_source(session, payload.metric_key)
     revision = None
+    reviews = []
+    if payload.mode == "feedback" and not payload.plan_id:
+        raise HTTPException(422, "请选择已保存的方案并记录反馈。")
     if payload.plan_id:
         plan, _ = await store.fetch(session, payload.plan_id)
         if plan.metric_id != metric.id:
             raise HTTPException(422, "请使用当前方案的指标。")
         revision = plan.revision
+        if payload.mode == "feedback":
+            reviews = await trusted_reviews(session, plan, metric, payload.draft.model_dump())
     rows = await session.execute(store.available().where(
         SemanticMetric.source_id == metric.source_id,
         SemanticMetric.default_time_grain == metric.default_time_grain,
     ).order_by(SemanticMetric.key))
     candidates = [store.describe(m) for m, _ in rows]
-    return (metric.id, revision, source_access(source, deps.current_principal()), store.describe(metric), candidates)
+    return (metric.id, revision, source_access(source, deps.current_principal()), store.describe(metric), candidates, reviews)
 
 
 @router.post("/assist")
@@ -75,7 +81,7 @@ async def interview(payload: Interview, session: AsyncSession = Depends(get_sess
     try:
         answer = await assist(session, mode=payload.mode, metric=before[3], catalog=before[4],
                               draft=payload.draft.model_dump(), message=payload.message,
-                              document=payload.document, history=[h.model_dump() for h in payload.history], feedback=[])
+                              document=payload.document, history=[h.model_dump() for h in payload.history], feedback=before[5])
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from None
     except RuntimeError as exc:

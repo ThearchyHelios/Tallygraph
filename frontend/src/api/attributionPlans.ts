@@ -53,9 +53,23 @@ export interface AttributionPlan {
   versions: { version: number; draft: PlanDocument; reason: string; created_at: string }[]
   bindings: { watch_id: string; watch_version: number; version: number }[]
   runs: PlanRun[]
+  feedback: PlanFeedback[]
+  active_issues?: string[]
   issues: string[]
   created_at: string
   updated_at: string
+}
+
+export interface FeedbackInput {
+  run_id: string
+  node_id: string
+  decision: 'confirmed' | 'rejected' | 'uncertain'
+  comment: string
+}
+
+export interface PlanFeedback extends FeedbackInput {
+  created_at: string
+  actor: string
 }
 
 export type RunStatus = 'passed' | 'blocked'
@@ -148,6 +162,8 @@ export const plansApi = {
     post<AttributionPlan>(planPath(plan.id) + '/bind', { expected_revision: plan.revision, watch_id, watch_version, version }),
   impact: (plan: AttributionPlan, draft: PlanDocument) => post<PlanImpact>(
     planPath(plan.id) + '/impact', { expected_revision: plan.revision, draft }),
+  feedback: (plan: AttributionPlan, input: FeedbackInput) => post<AttributionPlan>(
+    planPath(plan.id) + '/feedback', { expected_revision: plan.revision, ...input }),
   byReport: (runId: string) => get<{ plans: ReportPlan[] }>(plansPath + '/by-report/' + encodeURIComponent(runId)),
   assist: (request: PlanRequest) => post<PlanProposal>(plansPath + '/assist', request),
   extract: (file: File) => {

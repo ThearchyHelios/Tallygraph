@@ -10,7 +10,8 @@ import type { PlanControls } from './PlanRuns'
 export function Release({ plan, trial, disabled, root, metrics, work, sync }: PlanControls & { trial?: PlanRun }) {
   const [reason, setReason] = useState('')
   const active = plan.versions.find(v => v.version === plan.active_version)
-  const ready = !disabled && trial?.current && trial.status === 'passed' && !plan.issues.length
+  const ran = trial?.pairs.some(pair => pair.results.some(r => r.status === 'verified' || r.status === 'pending'))
+  const ready = !disabled && trial?.current && trial.status === 'passed' && ran && !plan.issues.length
   function publish() {
     void work('发布方案', async () => {
       const value = await plansApi.publish(plan, reason.trim())
@@ -25,6 +26,11 @@ export function Release({ plan, trial, disabled, root, metrics, work, sync }: Pl
       <summary className="mb-2 cursor-pointer">对比正式版本 v{active.version}</summary>
       <PlanChanges before={active.draft} after={plan.draft} root={root} metrics={metrics}/>
     </details>}
+    {trial && !trial.current && <p className="text-warn">最近一次草稿试运行与当前方案或口径不一致。请重新试运行，不能使用更早的结果发布。</p>}
+    {trial?.current && trial.status === 'blocked' && <p className="text-warn">最近一次草稿试运行有阻断项，请解决后再试运行。</p>}
+    {trial?.current && trial.status === 'passed' && !ran && <p className="text-warn">
+      全部期间都没有触发分析步骤。请补充满足条件的期间后重新试运行，当前不能发布。
+    </p>}
     <p className="text-dim">{ready ? '发布后可在「历史与发布」中关联监控。原有的监控版本不会自动切换。' :
       '请先保存草稿，解决阻断项并完成一次通过的草稿试运行。'}</p>
     <label className="block">发布说明
@@ -47,7 +53,7 @@ export function Versions({ plan, root, metrics, work, sync, watches, disabled }:
   async function rollback() {
     const reason = await promptDialog({
       title: `按 v${target!.version} 回滚？`, label: '回滚说明',
-      body: '回滚会创建一个新的正式版本，原来的运行记录将保留。请在回滚后核对草稿和监控关联。',
+      body: '回滚会替换已保存的草稿并创建新的正式版本。历史记录和监控关联保持不变。',
       validate: value => value.trim().length > 300 ? '说明不能超过 300 字。' : null,
       confirmLabel: '确认回滚',
     })
@@ -96,6 +102,8 @@ export function Versions({ plan, root, metrics, work, sync, watches, disabled }:
       {plan.bindings.map(binding => <div key={binding.watch_id} className="flex flex-wrap items-center gap-1.5 rounded-lg border p-2">
         <span className="min-w-0 flex-1 break-words">
           {available.find(w => w.id === binding.watch_id)?.name || '已有监控'} v{binding.watch_version} → 方案 v{binding.version}
+          {available.find(w => w.id === binding.watch_id)?.version !== binding.watch_version &&
+            <span className="block text-warn">监控版本已变化或暂不可用，请重新核对关联。</span>}
         </span>
         <button type="button" className="btn btn-xs" disabled={disabled}
           onClick={() => bind(binding.watch_id, binding.watch_version, null)}>解除关联</button>
