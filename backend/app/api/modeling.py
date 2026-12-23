@@ -9,11 +9,13 @@ Strict Role Separation (reusing AgentLab `deps.current_principal()`):
 """
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Response, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
@@ -47,10 +49,25 @@ from app.modeling.publisher import (
     rollback_publish_snapshot,
 )
 from app.modeling.questions import resolve_modeling_question
+from app.modeling.transactions import sqlite_busy
 from app.modeling.verifier import verify_workspace_candidates
 from app.monitoring.store import MonitoringConflictError, MonitoringValidationError
 
-router = APIRouter(prefix="/api/modeling", tags=["modeling"])
+
+async def _modeling_errors() -> AsyncIterator[None]:
+    try:
+        yield
+    except MonitoringConflictError as exc:
+        raise CodedHTTPException(409, str(exc), exc.code, extra={"current_revision": exc.current_revision}) from None
+    except OperationalError as exc:
+        if not sqlite_busy(exc):
+            raise
+        raise CodedHTTPException(
+            503, "建模应用库正在处理其他写入。请稍后刷新，确认保存状态后重试。", "modeling_database_busy",
+        ) from None
+
+
+router = APIRouter(prefix="/api/modeling", tags=["modeling"], dependencies=[Depends(_modeling_errors)])
 
 
 # ---------------------------------------------------------------------------

@@ -50,7 +50,8 @@ from app.db.models_modeling import (
 )
 from app.modeling.questions import serialize_question
 from app.modeling.ratio_formulas import FACTOR_NAMES, FACTOR_SOURCE, PRIMARY_SOURCE, is_generated_ratio
-from app.modeling.verifier import verify_workspace_candidates
+from app.modeling.transactions import staged_calculation
+from app.modeling.verifier import evaluate_workspace_candidates, workspace_candidates
 from app.monitoring.ai_runtime import _extract_json_object, resolve_monitoring_llm
 from app.providers.usage import Meter, metering
 from app.monitoring.store import MonitoringValidationError
@@ -1377,7 +1378,10 @@ async def _upsert_candidate(
     target_ref: str = "",
 ) -> ModelingCandidate:
     """Idempotently create or update an isolated ModelingCandidate (respecting local_override_fields!)."""
-    existing = (
+    existing = next((
+        c for c in session.new if isinstance(c, ModelingCandidate) and c.workspace_id == workspace_id
+        and c.kind == kind and c.candidate_key == candidate_key
+    ), None) or (
         await session.execute(
             select(ModelingCandidate).where(
                 ModelingCandidate.workspace_id == workspace_id,
@@ -1407,7 +1411,6 @@ async def _upsert_candidate(
             revision=1,
         )
         session.add(cand)
-        await session.flush()
         return cand
 
     # Preserve customer local overrides!
@@ -1435,7 +1438,6 @@ async def _upsert_candidate(
     if existing.status == "proposed" and status == "conflict":
         existing.status = "conflict"
     existing.updated_at = now
-    await session.flush()
     return existing
 
 
@@ -1457,7 +1459,10 @@ async def _upsert_question(
     blocks_candidate_keys: Sequence[str],
 ) -> ModelingQuestion:
     """Idempotently upsert a ModelingQuestion; never clobbers already answered/rejected decisions!"""
-    existing = (
+    existing = next((
+        q for q in session.new if isinstance(q, ModelingQuestion) and q.workspace_id == workspace_id
+        and q.question_key == question_key
+    ), None) or (
         await session.execute(
             select(ModelingQuestion).where(
                 ModelingQuestion.workspace_id == workspace_id,
@@ -1479,7 +1484,6 @@ async def _upsert_question(
         existing.impact_summary = dict(impact_summary)
         existing.blocks_candidate_keys = list(blocks_candidate_keys)
         existing.updated_at = utcnow()
-        await session.flush()
         return existing
 
     q = ModelingQuestion(
@@ -1501,7 +1505,6 @@ async def _upsert_question(
         revision=1,
     )
     session.add(q)
-    await session.flush()
     return q
 
 
@@ -2081,6 +2084,25 @@ async def run_workspace_analysis(
     llm_timeout_seconds: float = 15.0,
 ) -> dict[str, Any]:
     """Run multi-document + authorized DB joint analysis, conflict detection & initial verification."""
+    async with staged_calculation(session, workspace_id):
+        await _stage_workspace_analysis(
+            session, workspace_id, principal=principal, actor=actor, injected_model=injected_model,
+            llm_timeout_seconds=llm_timeout_seconds,
+        )
+    detail = await get_workspace_detail(session, workspace_id, include_technical=True)
+    assert detail is not None
+    return detail
+
+
+async def _stage_workspace_analysis(
+    session: AsyncSession,
+    workspace_id: str,
+    *,
+    principal: Any = None,
+    actor: str = "modeling_user",
+    injected_model: Any = None,
+    llm_timeout_seconds: float = 15.0,
+) -> None:
     ws = await session.get(ModelingWorkspace, workspace_id)
     if ws is None:
         raise ValueError(f"找不到建模工作区「{workspace_id}」")
@@ -2597,16 +2619,10 @@ async def run_workspace_analysis(
                 entity_keys_created.append(ent_key)
                 # Bind ALL synthesized metrics' object dimension to this entity!
                 if metric_keys_created:
-                    syn_ms = list(
-                        (
-                            await session.execute(
-                                select(ModelingCandidate).where(
-                                    ModelingCandidate.workspace_id == workspace_id,
-                                    ModelingCandidate.candidate_key.in_(metric_keys_created),
-                                )
-                            )
-                        ).scalars().all()
-                    )
+                    syn_ms = [
+                        c for c in await workspace_candidates(session, workspace_id)
+                        if c.candidate_key in metric_keys_created
+                    ]
                     for pm in syn_ms:
                         pm_p = copy.deepcopy(dict(pm.payload or {}))
                         pm_dims = list((pm_p.get("technical") or {}).get("dimensions") or [])
@@ -2843,10 +2859,10 @@ async def run_workspace_analysis(
 
     # For imported, custom SQL do not pretend that an unsupported change
     # has been applied. Keeping the governed definition is an explicit choice.
-    root_metric = (await session.scalars(select(ModelingCandidate).where(
-        ModelingCandidate.workspace_id == workspace_id, ModelingCandidate.kind == "metric",
-        ModelingCandidate.candidate_key == primary_metric_key,
-    ))).first() if primary_metric_key else None
+    candidates = await workspace_candidates(session, workspace_id)
+    root_metric = next((
+        c for c in candidates if c.kind == "metric" and c.candidate_key == primary_metric_key
+    ), None) if primary_metric_key else None
     root_tech = ((root_metric.payload or {}).get("technical") or {}) if root_metric else {}
     root_blueprint = root_tech.get("semantic_blueprint") or {}
     keep_existing = not root_blueprint and bool(root_tech.get("origin_live_id"))
@@ -2969,16 +2985,7 @@ async def run_workspace_analysis(
 
     # Axis 4: Single-grain vs multi-object rollup closure for factor decomposition
     ev_factor_doc = _find_line_evidence(docs, domain.terms("factor_terms"))
-    factor_cands = list(
-        (
-            await session.execute(
-                select(ModelingCandidate).where(
-                    ModelingCandidate.workspace_id == workspace_id,
-                    ModelingCandidate.kind == "factor_link",
-                )
-            )
-        ).scalars().all()
-    )
+    factor_cands = [c for c in candidates if c.kind == "factor_link"]
     if metric_keys_created and (factor_cands or ev_factor_doc):
         fk_keys = [fc.candidate_key for fc in factor_cands] or affected_metrics
         await _upsert_question(
@@ -3019,16 +3026,7 @@ async def run_workspace_analysis(
 
     # Axis 5: Event association window & field verification boundary
     ev_event_doc = _find_line_evidence(docs, ("停机", "排产", "事件", "承运", "中断", "工单", "安灯", "现场核实"))
-    eb_cands = list(
-        (
-            await session.execute(
-                select(ModelingCandidate).where(
-                    ModelingCandidate.workspace_id == workspace_id,
-                    ModelingCandidate.kind == "event_binding",
-                )
-            )
-        ).scalars().all()
-    )
+    eb_cands = [c for c in candidates if c.kind == "event_binding"]
     if metric_keys_created and (eb_cands or ev_event_doc):
         eb_keys = [e.candidate_key for e in eb_cands]
         cur_bs_for_q = normalize_business_settings((ws.last_analysis_summary or {}).get("business_settings"))
@@ -3060,15 +3058,7 @@ async def run_workspace_analysis(
     # Merge validated LLM schema concept mappings & conflict questions (strictly post-validation, ZERO SQL execution!)
     if ai_status == "llm_validated":
         if primary_metric_key and llm_validated.get("metric_proposals"):
-            pm_ai = (
-                await session.execute(
-                    select(ModelingCandidate).where(
-                        ModelingCandidate.workspace_id == workspace_id,
-                        ModelingCandidate.kind == "metric",
-                        ModelingCandidate.candidate_key == primary_metric_key,
-                    )
-                )
-            ).scalar_one_or_none()
+            pm_ai = root_metric
             if pm_ai is not None:
                 prop0 = llm_validated["metric_proposals"][0]
                 p_ai = copy.deepcopy(dict(pm_ai.payload or {}))
@@ -3128,7 +3118,7 @@ async def run_workspace_analysis(
     })
 
     # Step 4: Automatic initial trial verification on isolated candidates
-    ver_res = await verify_workspace_candidates(session, workspace_id)
+    ver_res = await evaluate_workspace_candidates(session, workspace_id)
     steps.append({
         "key": "verify_candidates",
         "label": "执行候选口径并排试算与边界检查",
@@ -3173,11 +3163,6 @@ async def run_workspace_analysis(
     }
     ws.revision = int(ws.revision or 1) + 1
     ws.updated_at = utcnow()
-    await session.commit()
-
-    detail = await get_workspace_detail(session, workspace_id, include_technical=True)
-    assert detail is not None
-    return detail
 
 
 async def update_workspace_settings(

@@ -30,6 +30,7 @@ from app.db.base import utcnow
 from app.db.models import DataSource
 from app.db.models_metrics import SemanticMetric
 from app.db.models_modeling import ModelingCandidate, ModelingSourceDoc, ModelingWorkspace
+from app.modeling.transactions import staged_calculation
 from app.modeling.ratio_formulas import is_generated_ratio, refresh_generated_ratios
 from app.monitoring.quality import (
     DEFAULT_TOLERANCE_PP,
@@ -876,6 +877,15 @@ async def _run_edge_case_probes(
     return checks
 
 
+async def workspace_candidates(session: AsyncSession, workspace_id: str) -> list[ModelingCandidate]:
+    """Include not-yet-flushed candidates from the current joint analysis."""
+    rows = list(await session.scalars(select(ModelingCandidate).where(
+        ModelingCandidate.workspace_id == workspace_id
+    )))
+    rows.extend(c for c in session.new if isinstance(c, ModelingCandidate) and c.workspace_id == workspace_id)
+    return rows
+
+
 async def verify_workspace_candidates(
     session: AsyncSession,
     workspace_id: str,
@@ -886,6 +896,23 @@ async def verify_workspace_candidates(
     tolerance_pp: float = 0.05,
 ) -> dict[str, Any]:
     """Run side-by-side trial calculation & independent reconciliation for workspace candidates."""
+    async with staged_calculation(session, workspace_id):
+        return await evaluate_workspace_candidates(
+            session, workspace_id, candidate_keys=candidate_keys, sample_periods=sample_periods,
+            scope=scope, tolerance_pp=tolerance_pp,
+        )
+
+
+async def evaluate_workspace_candidates(
+    session: AsyncSession,
+    workspace_id: str,
+    *,
+    candidate_keys: Sequence[str] | None = None,
+    sample_periods: Sequence[str] | None = None,
+    scope: Mapping[str, Any] | None = None,
+    tolerance_pp: float = 0.05,
+) -> dict[str, Any]:
+    """Stage trial results for the caller to commit together with the rest of the calculation."""
     ws = await session.get(ModelingWorkspace, workspace_id)
     if ws is None:
         raise ValueError(f"找不到建模工作区「{workspace_id}」")
@@ -897,13 +924,7 @@ async def verify_workspace_candidates(
             )
         ).scalars().all()
     )
-    cands = list(
-        (
-            await session.execute(
-                select(ModelingCandidate).where(ModelingCandidate.workspace_id == workspace_id)
-            )
-        ).scalars().all()
-    )
+    cands = await workspace_candidates(session, workspace_id)
     all_entities = await list_entities(session)
     ref_rows = _extract_reference_answers(docs)
 
@@ -2379,7 +2400,6 @@ async def verify_workspace_candidates(
             }
         eb_c.updated_at = utcnow()
 
-    await session.commit()
     return {
         "ok": True,
         "workspace_id": workspace_id,
