@@ -588,13 +588,14 @@ function SegmentBody({ panelId, doc, artifact, runId, runClass, seg, unit, block
         // 接口没给查询步骤（取不到、老后端、正在取）：只说文档目录里记着的那次查询，不画假的行。
         // 解析不了的单元格引用（行越界、没有这一列、受管没声明 cells）接口本来就不给链，上面已经说了原因，
         // 再摆一块「这一次没取到」就像是接口出了错
-        <QueryFallback entry={entry} alias={cite?.alias} where={locatorText(cite?.locator)}
+        <QueryFallback entry={entry} alias={cite?.alias} reader={maskedForMe}
+                       where={locatorText(maskedForMe ? { row: cite?.locator?.row } : cite?.locator)}
                        pending={pending}
                        failed={chainFailed} />
       )}
 
       {queries.map((q, i) => (
-        <QueryPart key={`${q.artifact ?? ''}-${i}`} id={queryId(i)} step={q} seal={seal} masked={masked}
+        <QueryPart key={`${q.artifact ?? ''}-${i}`} id={queryId(i)} step={q} seal={seal} masked={masked} reader={maskedForMe}
                    pick={whatifOpen && whatifMetric && q.artifact && !q.merged_into && pickable.has(q.artifact)
                      ? {
                        excluded: whatif.excluded(q.artifact),
@@ -652,7 +653,7 @@ function SegmentBody({ panelId, doc, artifact, runId, runClass, seg, unit, block
         // 用户拍板：界面上写明遮罩的边界。放在最后，读完证据再看到这句。对开了登录的使用者遮罩是边界（原值不给），
         // 对搭建者、管理员和未开启登录时只减少暴露——同一句话不能对两种人都说
         <p className="border-t pt-2 text-2xs leading-relaxed text-faint" data-ev-mask-note={maskedForMe ? 'user' : ''}>
-          {maskedForMe ? EVIDENCE_TEXT.maskNoteUser(masked) : EVIDENCE_TEXT.maskNote(masked)}
+          {maskedForMe ? EVIDENCE_TEXT.maskNoteUser([`共 ${masked.length} 列`]) : EVIDENCE_TEXT.maskNote(masked)}
         </p>
       )}
     </>
@@ -1868,8 +1869,8 @@ function maskedSource(inp: EvidenceInput): { tone: SourceTone; text: string; rea
  * 复验哈希），复用工件查看。被遮罩的列在表里写「已遮罩」。查询快照哈希对不上时用失败色写出来：
  * 这时候这些行不能当证据，比「有出处」重要得多
  */
-function QueryPart({ id, step, seal, masked, pick }: {
-  id: string; step: EvidenceStep; seal?: EvidenceSeal; masked: string[]
+function QueryPart({ id, step, seal, masked, pick, reader }: {
+  id: string; step: EvidenceStep; seal?: EvidenceSeal; masked: string[]; reader: boolean
   /**
    * 推演时：结果窗口每行前面加勾选框，勾掉的行在推演里视为不存在。usable 说哪几行这个指标用得到（别的行不让勾），
    * summary 是画在表格底下的推演结果
@@ -1881,6 +1882,8 @@ function QueryPart({ id, step, seal, masked, pick }: {
   const host = useEvidenceHost()
   const win = useMemo(() => queryWindow(step), [step])
   const [open, setOpen] = useState(false)
+  const [technical, setTechnical] = useState(false)
+  const plain = reader && !technical
   const scroller = useRef<HTMLDivElement>(null)
   const alias = step.alias ?? ''
   const hidden = [...new Set([...masked, ...(Array.isArray(step.masked) ? step.masked.map(String) : [])])]
@@ -1889,10 +1892,16 @@ function QueryPart({ id, step, seal, masked, pick }: {
   // 完整快照只在这一步自己画得出行、复核也都过了时给：快照不在封存范围里（接口一行不给，工件 id 照样带着）、
   // 哈希对不上时，按钮一点就绕过证据接口把整份快照打开，还挂着「哈希已校验」
   const snapshot = !!step.artifact && step.sealed !== false && step.hash_ok !== false && !bad.length && win.rows.length > 0
+  // 只改窗口里的显示名。遮罩、高亮都先按原列名定位，完整快照仍用原遮罩名单。
+  const columns = useMemo(() => plain ? win.columns.map((_, i) => `第 ${i + 1} 列`) : win.columns, [plain, win])
+  const shown = (names: string[]) => plain ? columns.filter((_, i) => names.includes(win.columns[i])) : names
+  const cells = plain ? win.cells?.flatMap(([row, col]) => shown([col]).map((name): [number, string] => [row, name])) : win.cells
+  const first = cells?.length === 1 ? cells[0] : null
+  const row = first && win.index?.[first[0]]
   // 知道每一行在快照里是第几行时，最前面加一列行号：窗口不连续（被引用的行隔得远）也看得出跳过了哪几行
   const table = useMemo(() => (win.index
-    ? { columns: [ROW_NO, ...win.columns], rows: win.rows.map((r, i) => [win.index![i] + 1, ...r]), truncated: false }
-    : { columns: win.columns, rows: win.rows, truncated: false }), [win])
+    ? { columns: [ROW_NO, ...columns], rows: win.rows.map((r, i) => [win.index![i] + 1, ...r]), truncated: false }
+    : { columns, rows: win.rows, truncated: false }), [win, columns])
   // 被引用的格可能在右边几列：窄栏里表格横向滚到它，不让人以为没高亮
   useLayoutEffect(() => {
     const box = scroller.current
@@ -1903,7 +1912,7 @@ function QueryPart({ id, step, seal, masked, pick }: {
     if (left < inner.scrollLeft || left + cell.offsetWidth > inner.scrollLeft + inner.clientWidth) {
       inner.scrollLeft = Math.max(0, left - 8)
     }
-  }, [win])
+  }, [win, plain])
   return (
     // 从输入标签跳过来时描一下边（flashOnce 设 data-flash）：静态描边，减少动效时照样看得见
     <div id={id} data-ev-query={step.artifact ?? ''} data-ev-query-alias={alias}
@@ -1913,7 +1922,7 @@ function QueryPart({ id, step, seal, masked, pick }: {
         <span tabIndex={-1} data-ev-query-head=""
               className="min-w-0 flex-1 truncate rounded-sm text-2xs font-medium text-faint focus:outline-none focus-visible:outline focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[color:var(--accent)]">
           {EVIDENCE_TEXT.query(alias)}
-          {step.tool && <span className="mono ml-1.5 font-normal">{step.tool}</span>}
+          {!plain && step.tool && <span className="mono ml-1.5 font-normal">{step.tool}</span>}
           {step.merge && <span className="ml-1.5 font-normal">{NODE_TYPE_LABEL.merge}</span>}
           {step.merged_into && (
             <span className="ml-1.5 font-normal" data-ev-merged-into={step.merged_into}>
@@ -1927,11 +1936,15 @@ function QueryPart({ id, step, seal, masked, pick }: {
           )}
         </span>
         {host.onNode && <NodeChip id={step.node_id} />}
-        {step.sql && (
+        {reader && (step.tool || step.sql || columns.length > 0 || !!step.catalog?.length || !!step.checks?.length) && (
+          <button type="button" className="btn btn-xs btn-ghost" aria-expanded={technical}
+                  onClick={() => setTechnical(!technical)}>{plain ? '查看技术明细' : '收起技术明细'}</button>
+        )}
+        {!plain && step.sql && (
           <CopyChip label={step.merge ? MERGE_TEXT.copySql : EVIDENCE_TEXT.copySql} text={() => step.sql ?? ''} />
         )}
       </div>
-      {!!step.catalog?.length && (
+      {!plain && !!step.catalog?.length && (
         // SQL 检查对照的是哪一版数据目录（查询当时冻结进表结构快照的那份）：事后目录改了、升了版本，看得出这次按的是哪一版
         <div className="mb-1 text-2xs text-faint [overflow-wrap:anywhere]" data-ev-catalog=""
              title={RUN_SQL_CHECK_TEXT.catalogHint}>
@@ -1939,8 +1952,8 @@ function QueryPart({ id, step, seal, masked, pick }: {
         </div>
       )}
       {step.merge && <MergeInputs merge={step.merge} />}
-      {step.sql && step.merge && <div className="mb-0.5 text-2xs text-faint">{MERGE_TEXT.sql}</div>}
-      {step.sql && (
+      {!plain && step.sql && step.merge && <div className="mb-0.5 text-2xs text-faint">{MERGE_TEXT.sql}</div>}
+      {!plain && step.sql && (
         <pre className="mono mb-1.5 max-h-28 overflow-auto whitespace-pre-wrap rounded bg-bg px-1.5 py-1 text-2xs leading-relaxed text-dim [overflow-wrap:anywhere]"
              data-ev-sql="">
           {step.sql}
@@ -1950,7 +1963,8 @@ function QueryPart({ id, step, seal, masked, pick }: {
         // 这次查询对照数据目录查出的问题：说明、涉及的表和列、SQL 片段。没查出问题时接口不给这个键
         <div className="mb-1.5" data-ev-sql-checks="">
           <div className="mb-0.5 text-2xs text-faint">{SQL_CHECK_TEXT.title}</div>
-          <SqlCheckList checks={step.checks} />
+          {plain ? <p style={{ color: 'var(--st-waiting)' }}>查询检查发现问题，请展开技术明细核对。</p>
+            : <SqlCheckList checks={step.checks} />}
         </div>
       )}
       {Array.isArray(step.no_data) && step.no_data.length > 0 && (
@@ -1986,14 +2000,17 @@ function QueryPart({ id, step, seal, masked, pick }: {
       )}
       {win.columns.length > 0 && win.rows.length > 0 && (
         <div ref={scroller} className={clsx(bad.length > 0 && 'mt-1.5')}>
+          {plain && first && row != null && (
+            <p className="mb-1 text-2xs text-dim">引用位置为第 {formatNumber(row + 1)} 行{first[1]}。</p>
+          )}
           {pick && win.index
             ? <WhatIfRows win={win} hidden={hidden} excluded={pick.excluded} onToggle={pick.onToggle} usable={pick.usable}
                           summary={pick.summary} busy={pick.busy} />
             : (
               <ResultTable table={table} full title={EVIDENCE_TEXT.query(alias)}
-                           highlight={win.marks.length || win.cells?.length ? { rows: win.marks, cols: win.cols, cells: win.cells } : undefined}
-                           masked={hidden}
-                           autoChart={!win.windowed} />
+                           highlight={win.marks.length || win.cells?.length ? { rows: win.marks, cols: shown(win.cols), cells } : undefined}
+                           masked={shown(hidden)}
+                           autoChart={!plain && !win.windowed} />
             )}
         </div>
       )}
@@ -2195,14 +2212,14 @@ function HealthPart({ chain, entry, alias, seal, pending, failed }: {
 }
 
 /** 接口没给查询步骤时：文档目录里记着的那次查询（编号、工具、行数），并照实说行没取到 */
-function QueryFallback({ entry, alias, where, pending, failed }: {
-  entry?: Record<string, any>; alias?: string; where: string; pending: boolean; failed: string
+function QueryFallback({ entry, alias, where, pending, failed, reader }: {
+  entry?: Record<string, any>; alias?: string; where: string; pending: boolean; failed: string; reader: boolean
 }) {
   const rows = typeof entry?.rows === 'number' ? `${formatNumber(entry.rows)} 行` : ''
   return (
     <Part title={EVIDENCE_TEXT.query(alias ?? entry?.alias ?? '')} data-ev-query-missing={pending ? 'loading' : 'missing'}>
       <p className="mono text-2xs text-dim [overflow-wrap:anywhere]">
-        {[entry?.tool ?? entry?.source, rows, where].filter(Boolean).join(' · ') || NONE}
+        {(reader ? [where, rows && `共 ${rows}`] : [entry?.tool ?? entry?.source, rows, where]).filter(Boolean).join(' · ') || NONE}
       </p>
       <p className="mt-1 text-2xs text-faint">
         {pending ? EVIDENCE_TEXT.queryPending : failed === EVIDENCE_TEXT.chainMissing ? EVIDENCE_TEXT.queryMissing : failed || EVIDENCE_TEXT.queryMissing}

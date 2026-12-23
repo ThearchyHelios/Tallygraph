@@ -6,10 +6,10 @@ import { Spinner, StatusBadge, toast } from '../components/ui'
 import { errorMessage } from '../lib/errors'
 import { LEDGER_TEXT } from '../lib/terms'
 import { LEDGER_UI, caliberName, ledgerMethod } from '../lib/termsLedger'
-import { useAtLeast } from '../store/auth'
+import { useAtLeast, useLoginOn } from '../store/auth'
 import { useLedger, useRunLedger, type LedgerSlot } from '../store/ledger'
 import type {
-  LedgerBinding, LedgerIssueAction, LedgerIssued, LedgerLabel, LedgerRecallMarks, LedgerReconcileAction, LedgerRelated, RunLedger,
+  LedgerBinding, LedgerDiffItem, LedgerIssueAction, LedgerIssued, LedgerLabel, LedgerRecallMarks, LedgerReconcileAction, LedgerRelated, RunLedger,
   SegmentLedger,
 } from '../typesLedger'
 import { ReconcileDialog, ReconcileResults } from './LedgerReconcile'
@@ -262,17 +262,58 @@ export function reconcileActionFor(data: RunLedger | undefined, queries: string[
     && queries.includes(a.query))
 }
 
+// a 是本次取数，b 是已发布口径。只有一边明确为空才能说明方向，不能从字段名推测业务含义。
+function readerDiff({ aspect, a, b, text }: LedgerDiffItem): string {
+  const hasA = typeof a === 'string' && !!a.trim()
+  const hasB = typeof b === 'string' && !!b.trim()
+  switch (aspect) {
+    case 'filter':
+      if (hasA && b === null) return '本次多了筛选条件，已发布口径没有这项限制。'
+      if (hasB && a === null) return '已发布口径多了筛选条件，本次没有这项限制。'
+      return hasA && hasB ? '两边的筛选条件不同。' : ''
+    case 'time':
+      if (hasA && b === null) return '仅本次按时间筛选。'
+      if (hasB && a === null) return '仅已发布口径按时间筛选。'
+      return hasA && hasB ? '两边依据的时间字段不同。' : ''
+    case 'time_range': return '两边统计的时间范围不同。'
+    case 'group_by': return '两边的分组或去重方式不同。'
+    case 'aggregate': return '两边的计算方式不同。'
+    case 'tables': return '两边取数的数据表不同。'
+    case 'join': return '两边关联数据的方式不同。'
+    case 'projection': return text ?? ''
+    default: return ''
+  }
+}
+
+function useReader() {
+  const builder = useAtLeast('builder')
+  return useLoginOn() && !builder
+}
+
 /** 差在哪：explain_sql_diff 的条目（SQL 片段服务端已按遮罩换过）；兜底说明另写一句 */
 export function DiffList({ related }: { related?: LedgerRelated }) {
+  const reader = useReader()
   const items = (related?.diff?.items ?? []).filter((i) => i.text)
   if (!items.length && !related?.diff?.fallback) {
     return <p className="text-2xs text-faint">{related?.reason || LEDGER_UI.step.noDiff}</p>
   }
-  return (
+  const detail = (
     <ul className="list-disc space-y-0.5 pl-4" data-ledger-diff="">
       {items.map((i, n) => <li key={n}>{i.text}</li>)}
       {related?.diff?.fallback && !items.length && <li className="text-faint">{LEDGER_UI.step.fallback}</li>}
     </ul>
+  )
+  if (!reader) return detail
+  const reasons = items.map(readerDiff)
+  return (
+    <>
+      {[...new Set(reasons.filter(Boolean))].map((reason) => <p key={reason}>{reason}</p>)}
+      {(related?.diff?.fallback || reasons.includes('')) && <p>未能归纳全部差异，无法确认两边的取数是否一致。</p>}
+      <details className="mt-1">
+        <summary className="cursor-pointer text-dim">查看差异明细</summary>
+        {detail}
+      </details>
+    </>
   )
 }
 
@@ -300,6 +341,7 @@ export function LedgerPart({ runId, runClass, report, segId, segText, segLedger,
 }) {
   const on = ledgerEnabled(runId, runClass)
   const slot = useRunLedger(runId, on)
+  const reader = useReader()
   const [dialog, setDialog] = useState<{ action: LedgerReconcileAction; related?: LedgerRelated } | null>(null)
   if (!on || !runId) return null
   const data = slot?.data
@@ -343,7 +385,9 @@ export function LedgerPart({ runId, runClass, report, segId, segText, segLedger,
             <span className="text-faint">{LEDGER_UI.step.params}</span>
             <BindingList binding={label.binding} />
           </div>
-          {label.column && <p className="text-2xs text-faint">{LEDGER_UI.step.column(label.column)}</p>}
+          {label.column && (reader
+            ? <details className="text-2xs text-dim"><summary className="cursor-pointer">查看对应列名</summary>{LEDGER_UI.step.column(label.column)}</details>
+            : <p className="text-2xs text-faint">{LEDGER_UI.step.column(label.column)}</p>)}
           {issue && <IssueControl runId={runId} action={issue} slot={slot} readOnly={readOnly} />}
           {data && issue && <IssuedList data={{ ...data, issued: (data.issued ?? []).filter((i) =>
             i.workflow_id === issue.workflow_id && i.version === issue.version) }} />}

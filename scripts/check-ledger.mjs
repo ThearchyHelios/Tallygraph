@@ -580,6 +580,65 @@ await section('使用者看到的入口照服务端的动作：不能出具的�
   const selected = await box.innerText()
   check('助手选用时仍提示确认意图', selected.includes('助手选用') && selected.includes('请确认')
     && !selected.includes('等价已证明') && !await box.locator('[data-ledger-issue]').count(), selected)
+
+  // 通过实际登录态的问数据页点开单元格，覆盖片段尚未返回、结果窗口就绪和展开技术细节三种状态。
+  Object.assign(EV, JSON.parse(readFileSync(new URL('../frontend/src/run/__tests__/evidence-query.json', import.meta.url), 'utf8')))
+  const detail = EV.segments.s65
+  const query = detail.chain[0]
+  query.tool = EV.doc.catalog.Q3.tool = 'metric_query'
+  // 多列、非首行窗口，遮罩列仍跟随原始列名。用合成哨兵确保显示层不会漏出被遮罩的值。
+  query.rows[0][3] = 'MASK-SENTINEL'
+  const filter = { aspect: 'filter', a: 'eligible = 1', b: null, text: '这次只保留 eligible = 1 的行，口径没有这个条件' }
+  const related = (items, fallback = false) => ({ kind: 'related', query: query.artifact,
+    related: [{ ...WEEKLY, diff: { items, fallback, text_diff: [] } }] })
+  Object.assign(LED, ledgerOf(RUN_U, { actions: [], labels: {
+    s65: related([filter]),
+    s67: related([{ ...filter, a: null, b: 'eligible = 1', text: '口径只保留 eligible = 1 的行' }]),
+    s33: related([{ ...filter, a: null, b: null, text: '条件未能判定' }], true),
+  } }))
+  let release
+  const pending = new Promise((resolve) => { release = resolve })
+  await page.route(`**/api/runs/${RUN_U}/evidence/segments/**`, async (route) => {
+    const key = new URL(route.request().url()).pathname.split('/').pop()
+    if (key === 's65') await pending
+    return route.fulfill({ json: EV.segments[key] })
+  })
+  await page.reload({ waitUntil: 'domcontentloaded' })
+  await box.waitFor()
+  const panel = page.locator('[data-evidence-panel]')
+  const clickNumber = async (id) => page.locator(`[data-evidence-doc] [data-seg="${id}"]`).first().click()
+  await clickNumber('s65')
+  try {
+    const loading = await panel.locator('[data-ev-query-missing="loading"]').innerText()
+    check('查询尚未取回时只写已知的行位置', loading.includes('第 6 行') && !/metric_query|amount/.test(loading), loading)
+  } finally { release() }
+  const result = panel.locator('[data-ev-query]')
+  await result.locator('tbody').waitFor()
+  const plain = await panel.innerText()
+  check('按筛选方向说明本次增加的限制，保留尚未证明等价的提示', plain.includes('本次多了筛选条件')
+    && plain.includes('尚未证明取数等价') && !/eligible|metric_query|amount|phone|order_id|SELECT/.test(plain), plain)
+  check('普通读者可以按原行号和列序号找到引用值', plain.includes('第 6 行第 3 列')
+    && (await result.locator('thead').innerText()).includes('第 3 列')
+    && (await result.locator('[data-highlight="cell"]').innerText()).replace(/,/g, '') === '1288', plain)
+  check('普通读者的表格维持逐行遮罩', await result.locator('td[data-masked]').count() === 5
+    && plain.includes('原值不对使用者开放') && !plain.includes('MASK-SENTINEL'), plain)
+  await panel.locator('[data-ledger-where] summary').click()
+  await result.getByRole('button', { name: '查看技术明细' }).click()
+  const technical = await panel.innerText()
+  check('主动展开可核对原筛选和原列，仍只看到已授权的证据', technical.includes(filter.text)
+    && technical.includes('SELECT order_id') && technical.includes('metric_query')
+    && await result.locator('td[data-masked]').count() === 5 && !technical.includes('MASK-SENTINEL')
+    && !await panel.locator('[data-whatif-toggle], [data-ev-judge-ask]').count(), technical)
+  await page.keyboard.press('Escape')
+  await clickNumber('s67')
+  await result.locator('tbody').waitFor()
+  const reversed = await panel.innerText()
+  check('换一个数字后按相反方向解释已发布口径的限制', reversed.includes('已发布口径多了筛选条件')
+    && reversed.includes('第 6 行第 2 列') && !reversed.includes('eligible'), reversed)
+  await page.keyboard.press('Escape')
+  await clickNumber('s33')
+  const unclear = await panelPart(page).innerText()
+  check('依据不足时不推断哪边增加了筛选', unclear.includes('未能归纳') && !unclear.includes('多了筛选条件'), unclear)
   check('没有运行时报错', errors.length === 0, errors.join(' | '))
 })
 
