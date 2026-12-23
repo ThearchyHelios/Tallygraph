@@ -667,9 +667,14 @@ async def _build_onboarding_state(
             continue
         tmap = (ds.schema_cache or {}).get("tables") or {}
         t_cnt = len(tmap) if isinstance(tmap, Mapping) else 0
-        if ds.enabled and t_cnt > 0:
-            has_ready_source = True
         lc = ds.last_check if isinstance(ds.last_check, Mapping) else {}
+        cache = ds.schema_cache or {}
+        schema_stale = bool(cache.get("failed")) or (
+            (ds.origin or "manual") == "manual" and "schema" in cache
+            and (cache.get("schema") or "") != ((ds.options or {}).get("schema") or "")
+        )
+        ready = bool(ds.enabled and t_cnt and not schema_stale and lc.get("ok") is not False)
+        has_ready_source |= ready
         linked_sources.append({
             "id": ds.id,
             "name": ds.name,
@@ -678,6 +683,10 @@ async def _build_onboarding_state(
             "enabled": bool(ds.enabled),
             "readonly": bool(ds.readonly),
             "table_count": t_cnt,
+            "ready": ready,
+            "schema_stale": schema_stale,
+            "schema_synced_at": ds.schema_synced_at.isoformat() if ds.schema_synced_at else None,
+            "last_checked_at": lc.get("at"),
             "last_check_ok": lc.get("ok"),
             "last_error": lc.get("error") if include_technical else (None if lc.get("ok") is not False else "数据源连接异常，请联系搭建人员核查"),
         })
@@ -704,19 +713,33 @@ async def _build_onboarding_state(
             "code": "no_datasource_linked",
             "title": "尚未接入或关联业务数据源",
             "reason": "当前空白工作区未绑定可读数据表，无法进行数据结构探查与独立试算。",
-            "fix_action": "请在本页上传本地 Excel/CSV 表格，或由搭建人员测试并关联只读数据库连接。",
+            "fix_action": ("请选择已有数据源、导入 Excel / CSV 或新建只读连接。" if include_technical
+                           else "请联系搭建人员关联数据源。您可以先在第二步上传业务资料。"),
             "target_tab": "import",
             "can_retry": False,
         })
     elif not has_ready_source:
+        enabled = [source for source in linked_sources if source["enabled"]]
+        if not enabled:
+            code = "datasource_disabled"
+            reason = "已关联的数据源均已停用"
+            action = "请在数据源管理中启用连接，或添加其他数据源。"
+        elif all(source["last_check_ok"] is False for source in enabled):
+            code = "datasource_check_failed"
+            reason = "最近一次连接体检未通过"
+            action = "请查看数据源卡片的错误信息，修复后点击「重新体检」。"
+        else:
+            code = "datasource_schema_empty"
+            reason = "缺少与当前配置匹配的可用表结构"
+            action = "请在数据源卡片点击「同步表结构」，如仍无可用表，请核对探查范围和账号权限。"
         blockers.append({
             "step_key": "data_source",
-            "code": "datasource_schema_empty",
-            "title": "关联数据源尚未探查到可用表结构",
-            "reason": "已关联的数据源当前表数量为 0 或未启用，无法识别业务字段。",
-            "fix_action": "请点击「连接与权限测试」排查权限或 Schema 设置，或改用本地 Excel/CSV 导入。",
+            "code": code,
+            "title": "关联数据源尚未就绪",
+            "reason": reason,
+            "fix_action": action if include_technical else "请联系搭建人员检查连接与表结构。",
             "target_tab": "import",
-            "can_retry": True,
+            "can_retry": False,
         })
 
     if not has_docs:

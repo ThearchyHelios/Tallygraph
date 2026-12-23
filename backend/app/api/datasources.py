@@ -1116,9 +1116,10 @@ async def _run_preflight_checks(
     # Stage 5: Bounded read-only schema preview (tables & views)
     sample_tables: list[str] = []
     available_schemas: list[str] = []
+    cached_tables = (saved.schema_cache or {}).get("tables") if saved is not None and cached else None
     try:
-        if saved is not None and isinstance(saved.schema_cache, dict) and (saved.schema_cache.get("tables") or {}):
-            tmap = saved.schema_cache.get("tables") or {}
+        if cached_tables:
+            tmap = cached_tables
             sample_tables = sorted(str(t) for t in tmap.keys())
             available_schemas = list(saved.schema_cache.get("available_schemas") or [])
         else:
@@ -1192,18 +1193,26 @@ async def _run_preflight_checks(
             available_schemas=available_schemas,
         )
 
+    if cached_tables:
+        listing = f"上次同步记录了 {t_count} 张表或视图"
+        next_action = ("如需获取最新结构，请点击「同步表结构」。" if not is_upload_or_rec
+                       else "表结构随当前数据版本提供。")
+    else:
+        listing = f"本次预览发现 {t_count} 张表或视图"
+        next_action = ("请点击「同步表结构」将字段信息载入建模空间。" if cached
+                       else "可以保存并关联至业务建模空间。")
     checks.append({
         "key": "schema_preview",
-        "label": "5. 只读表结构探查",
+        "label": "5. 已同步的表结构" if cached_tables else "5. 只读表结构预览",
         "status": "passed",
-        "message": f"已探查到 {t_count} 张可读表/视图（示例：{', '.join(sample_tables[:5])}）",
+        "message": f"{listing}（{', '.join(sample_tables[:5])}）",
         "fix_hint": "",
     })
     return _finish(
         ok=True,
         error_category="none",
-        summary=f"全部 5 项前置检查通过：已就绪并探查到 {t_count} 张可读表/视图。",
-        next_action="可以保存并关联至业务建模空间，开始上传规范文档与参考核对表。",
+        summary=f"连接体检通过，{listing}。",
+        next_action=next_action,
         table_count=t_count,
         sample_tables=sample_tables[:15],
         available_schemas=available_schemas,
@@ -1227,7 +1236,12 @@ async def preflight_draft_source(
         options=dict(payload.options or {}),
         readonly=payload.readonly,
     )
-    return await _run_preflight_checks(session, draft, cached=False, saved=saved)
+    result = await _run_preflight_checks(session, draft, cached=False, saved=saved)
+    if saved is None and payload.kind in SUPPORTED_KINDS:
+        health.remember_draft(_connection(draft), health.record(
+            result["ok"], result["elapsed_ms"], result["summary"],
+        ))
+    return result
 
 
 @router.post("/{source_id}/preflight")

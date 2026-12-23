@@ -318,6 +318,10 @@ export interface ModelingOnboardingState {
     enabled: boolean
     readonly: boolean
     table_count: number
+    ready: boolean
+    schema_stale: boolean
+    schema_synced_at: string | null
+    last_checked_at: string | null
     last_check_ok: boolean | null
     last_error: string | null
   }>

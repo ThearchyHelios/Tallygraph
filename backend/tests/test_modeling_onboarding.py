@@ -817,3 +817,48 @@ async def test_onboarding_role_boundaries_business_user_vs_builder(
     assert (
         await client.post("/api/modeling/demo/seed")
     ).status_code == 403
+
+
+async def test_saved_connection_health_and_synced_structure_are_separate(iso_env):
+    session, client, tmp_path = iso_env
+    db = tmp_path / "sales.db"
+    _make_sqlite_db(db)
+    config = {"name": "sales", "kind": "sqlite", "database": str(db), "readonly": True}
+    assert (await client.post("/api/datasources/preflight", json=config)).json()["ok"]
+    source = (await client.post("/api/datasources", json=config)).raise_for_status().json()
+    assert source["last_check_ok"] and source["last_checked_at"]
+    ds_id = source["id"]
+    created = (await client.post("/api/modeling/workspaces", json={
+        "name": "营业日报", "source_ids": [ds_id],
+    })).raise_for_status().json()
+    path = f"/api/modeling/workspaces/{created['id']}"
+
+    async def state():
+        body = (await client.get(path)).raise_for_status().json()["onboarding_state"]
+        return body["linked_sources"][0], body["steps"][0]["status"]
+
+    probe = (await client.post(f"/api/datasources/{ds_id}/preflight")).raise_for_status().json()
+    assert probe["ok"] and "预览" in probe["summary"] and "同步表结构" in probe["next_action"]
+    linked, status = await state()
+    assert status == "blocked" and not linked["ready"] and not linked["schema_synced_at"]
+    assert linked["last_check_ok"] and linked["last_checked_at"]
+
+    # Reusing the saved source loads its schema. Later checks must label cached counts.
+    (await client.patch(path, json={"source_ids": [ds_id]})).raise_for_status()
+    linked, status = await state()
+    assert status == "done" and linked["ready"] and linked["schema_synced_at"]
+    checked = (await client.post(f"/api/datasources/{ds_id}/preflight")).raise_for_status().json()
+    assert checked["ok"] and "上次同步" in checked["summary"]
+    assert "保存并关联" not in checked["next_action"]
+
+    row = await session.get(DataSource, ds_id)
+    row.last_check = {"ok": False, "error": "连接超时"}
+    await session.commit()
+    linked, status = await state()
+    assert status == "blocked" and not linked["ready"] and linked["table_count"] == 1
+    assert linked["last_error"] == "连接超时"
+    row.last_check = None
+    row.enabled = False
+    await session.commit()
+    linked, status = await state()
+    assert status == "blocked" and not linked["enabled"] and not linked["ready"]
