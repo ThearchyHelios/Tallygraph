@@ -2594,12 +2594,17 @@ async def _stage_workspace_analysis(
                         },
                     )
                     m_key = f"cand_{re.sub(r'[^a-z0-9_]+', '_', ftbl.lower())}_rate"[:48]
-                    m_lbl = f"{ws.domain_label or ftbl} 核心指标"
                     if measure:
                         m_key = f"cand_{ftbl.lower()[:32]}_{measure.kind}"
                         m_lbl = f"{ws.domain_label or ws.name} {KIND_LABELS[measure.kind]}"
                     else:
-                        m_lbl = domain.metric_label(spec_txt, m_lbl)
+                        # A physical sheet name can be private and is not a business label.
+                        default_label = f"{ws.domain_label} 核心指标" if ws.domain_label else ws.name
+                        m_lbl = domain.metric_label(spec_txt, default_label)
+                        # A word shared by two industries is not evidence for renaming
+                        # an explicitly named ratio to another industry's metric.
+                        if selection == "auto" and not ws.domain_label and ws.name in spec_txt and m_lbl not in spec_txt:
+                            m_lbl = ws.name
                     tech_obj = {
                         "key": m_key,
                         "source_id": primary_ds.id,

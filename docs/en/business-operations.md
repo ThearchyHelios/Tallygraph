@@ -141,3 +141,7 @@ If a user sets the model limit to zero before applying an updated organization r
 ## Load monitoring health for a page at a time
 
 The overview and individual details share health calculations. Each authorized page loads effective versions, incidents, definition changes and schedule coverage. Missing records come first, with up to thirty schedule details per watch. Replays and superseded observations are excluded from current counts. Isolated SQLite samples used thirteen reads for both one and fifty watches. This does not imply constant latency or authorization cost in production.
+
+## Business names for current and older spreadsheets
+
+New ratios use business labels instead of exposing physical table names. An older generated table label hidden by the directory can use a safe workspace name only with matching publication, workspace, source, table and target evidence. This display change leaves the stored metric, version and monitoring snapshots intact. Ambiguous evidence is rejected and identical labels still require source selection.

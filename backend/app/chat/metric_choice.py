@@ -18,6 +18,7 @@ from app.api import deps
 from app.data.semantic_metrics import authorized_metric_source_ids, list_metrics
 from app.db.models import DataSource
 from app.db.models_metrics import SemanticMetric
+from app.db.models_modeling import ModelingCandidate, ModelingWorkspace
 
 
 @dataclass(frozen=True)
@@ -106,6 +107,42 @@ def _calendar_text(question: str, hits: Sequence[SemanticMetric]) -> str:
     return text
 
 
+async def _with_workspace_names(session: AsyncSession, rows: list[SemanticMetric], allowed: set[str]) -> list[SemanticMetric]:
+    """Recover only the old, generated sheet-name label of a proven workspace publication."""
+    from app.ledger.business_definition import safe_text
+
+    legacy = {m.key: m for m in rows if m.source_id in allowed and m.owner_workspace_id and m.table_name
+              and m.name == f"{m.table_name} 核心指标" and not safe_text(m.name)}
+    if not legacy:
+        return rows
+    query = (select(ModelingWorkspace.id, ModelingWorkspace.name, ModelingWorkspace.source_ids,
+                    ModelingCandidate.target_ref, ModelingCandidate.baseline_payload)
+             .join(ModelingCandidate, ModelingWorkspace.id == ModelingCandidate.workspace_id)
+             .where(ModelingWorkspace.active_snapshot_version > 0,
+                    ModelingWorkspace.id.in_({m.owner_workspace_id for m in legacy.values()}),
+                    ModelingCandidate.kind == "metric", ModelingCandidate.target_ref.in_(legacy)))
+    names: dict[str, str] = {}
+    for owner, title, source_ids, key, baseline in await session.execute(query):
+        m = legacy[key]
+        if owner != m.owner_workspace_id or m.source_id not in (source_ids or []):
+            continue
+        tech = (baseline or {}).get("technical") or {}
+        if tech.get("source_id") != m.source_id or tech.get("table_name") != m.table_name:
+            continue
+        names[key] = safe_text(title, raw=m.table_name) if key not in names else ""
+
+    def display(m: SemanticMetric) -> SemanticMetric:
+        if not names.get(m.key):
+            return m
+        # Keep the identity map and stored name intact. In particular, a read must not
+        # change the metric's version, monitor fingerprints or published snapshots.
+        return SemanticMetric(name=names[m.key], **{
+            col.key: getattr(m, col.key) for col in SemanticMetric.__table__.columns if col.key != "name"
+        })
+
+    return [display(m) for m in rows]
+
+
 async def visible_metrics(session: AsyncSession, source_ids: Sequence[str], *, question: str = ""):
     """Use the same active sources and grants for browsing and matching."""
     sources = dict((await session.execute(select(DataSource.id, DataSource.name)
@@ -117,6 +154,7 @@ async def visible_metrics(session: AsyncSession, source_ids: Sequence[str], *, q
         sources = {k: v for k, v in sources.items() if k in explicit}
     rows = await list_metrics(session)
     allowed = await authorized_metric_source_ids(session, deps.current_principal()) if deps.restricted() else set(sources)
+    rows = await _with_workspace_names(session, rows, allowed)
     visible = [r for r in rows if r.source_id in sources and r.source_id in allowed and r.status == "enabled"]
     return sources, explicit, rows, visible
 
