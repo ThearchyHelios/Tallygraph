@@ -9,8 +9,8 @@
 import { ANALYSIS_MODES, ANALYSIS_TEXT, analysisMethodLabel, isAnalysisOp, type AnalysisOp } from '../lib/termsAnalysis'
 import type { AnalysisItem } from '../types'
 
-/** 一格参数的写法：列名、几列（顿号、逗号分隔）、期次的值（可以写 {{ }}）、整数、两种下拉、几对 */
-export type ParamKind = 'column' | 'columns' | 'value' | 'int' | 'basis' | 'grain' | 'pairs'
+/** 列名、列名列表、步骤值列表、模板值、整数、下拉和成对分组 */
+export type ParamKind = 'column' | 'columns' | 'steps' | 'value' | 'int' | 'basis' | 'grain' | 'window' | 'pairs'
 
 export interface ParamSpec {
   key: string
@@ -28,12 +28,13 @@ const PERIODS: ParamSpec[] = [col('period'), val('base'), val('target')]
  * 每种分析（算子 + 模式）摆哪几格，按这个先后。总数核对（headline）、下钻（parent）、两份查询另有自己的一块，不在这里。
  * label（度量的叫法）放在最后：留空用列名或数据目录里的名字
  */
-export function paramSpecs(op: AnalysisOp, mode?: string | null): ParamSpec[] {
+export function paramSpecs(op: AnalysisOp, mode?: string | null, two = false): ParamSpec[] {
+  const periods = two ? [] : PERIODS
   switch (op) {
     case 'decompose':
-      if (mode === 'ratio') return [cols('by'), ...PERIODS, col('numerator'), col('denominator'), val('label')]
-      if (mode === 'factor') return [...PERIODS, col('product'), cols('factors'), val('label')]
-      return [cols('by'), ...PERIODS, col('measure'), val('label')]
+      if (mode === 'ratio') return [cols('by'), ...periods, col('numerator'), col('denominator'), val('label')]
+      if (mode === 'factor') return [...periods, col('product'), cols('factors'), val('label')]
+      return [cols('by'), ...periods, col('measure'), val('label')]
     case 'baseline':
       return [col('period'), col('measure'), val('target'), { key: 'basis', kind: 'basis' }, { key: 'grain', kind: 'grain' },
         { key: 'lag', kind: 'int' }, val('label')]
@@ -46,31 +47,39 @@ export function paramSpecs(op: AnalysisOp, mode?: string | null): ParamSpec[] {
         val('label')]
     }
     case 'comparable':
-      return [...PERIODS, col('measure'), { key: 'grain', kind: 'grain' }]
+      return [...periods, col('measure'), { key: 'grain', kind: 'grain' }]
     case 'reconcile':
-      return [cols('by'), cols('target_by'), col('measure'), col('target_measure'), val('unit_factor'), val('label')]
+      return [cols('by'), ...(two ? [cols('target_by')] : []), col('measure'), col('target_measure'), val('unit_factor'), val('label')]
     case 'cochange':
-      return [col('period'), col('target_period'), col('measure'), col('driver_measure'), val('target'),
+      return [col('period'), ...(two ? [col('target_period')] : []), col('measure'), col('driver_measure'), val('target'),
         { key: 'basis', kind: 'basis' }, { key: 'grain', kind: 'grain' }, { key: 'lag', kind: 'int' }, val('label')]
+    case 'rca':
+      return [cols('dimensions'), ...periods, col('measure'), ...(two ? [] : [col('base_measure')]), col('target_measure'), val('label')]
+    case 'cohort':
+      return [col('cohort'), col('age'), col('active_period'), col('users'), col('revenue'), { key: 'grain', kind: 'grain' }, val('label')]
+    case 'funnel':
+      return [col('step'), col('measure'), { key: 'steps', kind: 'steps' }, col('segment'), val('label')]
+    case 'forecast':
+      if (mode === 'pacing') return [col('period'), col('measure'), val('target_value'), val('actual_value'), val('as_of'),
+        { key: 'window', kind: 'window' }, val('weekend_weight'), val('label')]
+      return [col('period'), col('measure'), { key: 'horizon', kind: 'int' }, { key: 'grain', kind: 'grain' },
+        { key: 'season_length', kind: 'int' }, val('label')]
   }
 }
 
-/** 这种分析能不能写成两份查询（DecomposeArgs、ComparableArgs、ReconcileArgs、CochangeArgs 有 base_query / target_query） */
+/** 能写成两份查询的分析，工具参数里有 base_query / target_query */
 export const allowsTwoQueries = (op: AnalysisOp): boolean =>
-  op === 'decompose' || op === 'comparable' || op === 'reconcile' || op === 'cochange'
-/** 有总数核对（headline）的：可加、比率的变化拆解 */
-export const allowsHeadline = (op: AnalysisOp, mode?: string | null): boolean =>
-  op === 'decompose' && mode !== 'factor'
+  op === 'decompose' || op === 'comparable' || op === 'reconcile' || op === 'cochange' || op === 'rca'
 /** 能下钻（parent）的：可加、比率的变化拆解（乘积拆解不按维度拆） */
-export const allowsParent = allowsHeadline
-
-/** 两份查询时期次三格不写（两份各自只有一期） */
-export const TWO_QUERY_SKIP = new Set(['period', 'base', 'target'])
+export const allowsParent = (op: AnalysisOp, mode?: string | null): boolean =>
+  op === 'decompose' && mode !== 'factor'
+export const allowsHeadline = (op: AnalysisOp, mode?: string | null): boolean =>
+  op === 'rca' || allowsParent(op, mode)
 
 /** 这种分析会写到的全部参数键：换分析方法、模式时，这几样以外的参数去掉（服务端按多写的参数报错） */
-export function paramKeys(op: AnalysisOp, mode?: string | null): Set<string> {
-  const keys = new Set(paramSpecs(op, mode).map((p) => p.key))
-  if (allowsTwoQueries(op)) { keys.add('base_query'); keys.add('target_query') }
+export function paramKeys(op: AnalysisOp, mode?: string | null, two = false): Set<string> {
+  const keys = new Set(paramSpecs(op, mode, two).map((p) => p.key))
+  if (two) { keys.add('base_query'); keys.add('target_query') }
   if (allowsHeadline(op, mode)) keys.add('headline')
   if (allowsParent(op, mode)) keys.add('parent')
   return keys
@@ -84,7 +93,7 @@ export function splitList(text: string): string[] {
 /** 配置里的一格 → 格子里的字 */
 export function paramText(kind: ParamKind, value: unknown): string {
   if (value == null) return ''
-  if (kind === 'columns') return Array.isArray(value) ? value.map(String).join('、') : String(value)
+  if (kind === 'columns' || kind === 'steps') return Array.isArray(value) ? value.map(String).join('、') : String(value)
   if (kind === 'pairs') {
     return Array.isArray(value)
       ? value.map((p) => (Array.isArray(p) ? p.map(String).join('、') : String(p))).join('\n')
@@ -98,6 +107,7 @@ export function paramValue(kind: ParamKind, text: string): unknown {
   const t = text.trim()
   if (!t) return undefined
   if (kind === 'columns') return splitList(t)
+  if (kind === 'steps') return t.split(/[、,，]+/).map((s) => s.trim()).filter(Boolean)
   if (kind === 'pairs') return t.split('\n').map((line) => splitList(line)).filter((p) => p.length)
   // 整数格写了不是整数的字照原样交给服务端校验（它会说清该写什么），不在这里悄悄丢掉
   if (kind === 'int') return /^-?\d+$/.test(t) ? Number(t) : t
@@ -106,7 +116,17 @@ export function paramValue(kind: ParamKind, text: string): unknown {
 
 /** 配置里的 items → 一项一项（不是对象的项原样留着，服务端会报「格式有误」） */
 export function itemsOf(value: unknown): AnalysisItem[] {
-  return Array.isArray(value) ? value.map((v) => (v && typeof v === 'object' ? v as AnalysisItem : {})) : []
+  if (!Array.isArray(value)) return []
+  return value.map((v) => {
+    if (!v || typeof v !== 'object') return {}
+    // 旧卡的兼容列名按算子实际取值顺序显示。编辑时只写标准键，避免修改后旧值再生效。
+    const alias = v.op === 'cohort' ? 'measure' : v.op === 'funnel' ? 'users' : null
+    if (!alias || v.params?.[alias] == null) return v as AnalysisItem
+    const key = alias === 'measure' ? 'users' : 'measure'
+    const params = { ...v.params, [key]: v.params[key] ?? v.params[alias] }
+    delete params[alias]
+    return { ...v, params }
+  })
 }
 
 /** 标识的写法（服务端 schema.ANALYSIS_ITEM_ID）：下游按 nodes.<卡>.results.<标识> 取判定 */
@@ -130,10 +150,26 @@ export function withMode(item: AnalysisItem, mode: string): AnalysisItem {
   return isAnalysisOp(item.op) ? withParams({ ...item, mode }, item.op, mode) : { ...item, mode }
 }
 
+export function withTwoQueries(item: AnalysisItem, on: boolean): AnalysisItem {
+  if (!isAnalysisOp(item.op) || !allowsTwoQueries(item.op)) return item
+  const params = { ...item.params }
+  const from = on ? undefined : typeof params.base_query === 'string' ? params.base_query : ''
+  if (on) {
+    params.base_query = item.from ?? ''
+    params.target_query = ''
+  } else {
+    delete params.base_query
+    delete params.target_query
+  }
+  return withParams({ ...item, from, params }, item.op, item.mode)
+}
+
 function withParams(item: AnalysisItem, op: AnalysisOp, mode: string | null | undefined): AnalysisItem {
-  const keep = paramKeys(op, mode)
+  const two = allowsTwoQueries(op) && (item.params?.base_query != null || item.params?.target_query != null)
+  const keep = paramKeys(op, mode, two)
   const params = Object.fromEntries(Object.entries(item.params ?? {}).filter(([k]) => keep.has(k)))
   const next: AnalysisItem = { ...item, params }
+  if (!two && !next.from && typeof item.params?.base_query === 'string') next.from = item.params.base_query
   if (!ANALYSIS_MODES[op]) delete next.mode
   return next
 }

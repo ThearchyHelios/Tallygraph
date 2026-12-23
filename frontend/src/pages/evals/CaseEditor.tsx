@@ -7,7 +7,7 @@ import { Field, Modal, Notice, Spinner, toast, useRadioGroup } from '../../compo
 import { errorMessage } from '../../lib/errors'
 import { formatDateTime, formatTime, shortId } from '../../lib/format'
 import { EVAL_TEXT } from '../../lib/termsEval'
-import { ANALYSIS_TEXT, isAnalysisOp } from '../../lib/termsAnalysis'
+import { ANALYSIS_MODES, ANALYSIS_TEXT, isAnalysisOp } from '../../lib/termsAnalysis'
 import { paramSpecs, paramText, paramValue, type ParamSpec } from '../../canvas/analysisItems'
 import { useCatalog } from '../../store/catalog'
 import type { Run } from '../../types'
@@ -513,10 +513,8 @@ function SqlPart({ suiteId: _suiteId, sourceId, setSourceId, sql, setSql, previe
 
 const A = EVAL_TEXT.analysis
 /** 判定期望能用的分析（贡献恒为变化拆解）、各自的模式（同服务端 contract.MODES） */
-const VERDICT_OPS: EvalAnalysisOp[] = ['baseline', 'trend', 'differ', 'comparable']
-const OP_MODES: Partial<Record<EvalAnalysisOp, EvalAnalysisMode[]>> = {
-  decompose: ['additive', 'ratio', 'factor'], differ: ['rate', 'mean', 'rows'],
-}
+const VERDICT_OPS: EvalAnalysisOp[] = ['baseline', 'trend', 'differ', 'comparable', 'reconcile', 'cochange']
+const OP_MODES = ANALYSIS_MODES as Partial<Record<EvalAnalysisOp, readonly EvalAnalysisMode[]>>
 /**
  * 每种分析（模式）在表单里填哪几个参数：和分析卡的一项同一份（canvas/analysisItems.paramSpecs），不另抄。
  * 那张表里本来就没有评测期望不许写的几样——输入（query）、总数核对（headline）、下钻（parent）、两份查询
@@ -534,7 +532,7 @@ function keepParams(e: EvalExpectation): EvalExpectation {
 
 /**
  * 在预览的结果上定一个分析期望：贡献（变化拆解：选模式、按哪几列拆、期次、度量……，期望点名前几段）或判定（波动基线、
- * 趋势判断、差异检验、可比性检查）。只填做哪种分析、按哪几列；主要来源、判定由服务端在期望 SQL 的结果上按平台的分析方法算，
+ * 趋势判断、差异检验、可比性检查、跨源对账、伴随异动）。只填做哪种分析、按哪几列。主要来源、判定由服务端在期望 SQL 的结果上按平台的分析方法算，
  * 试算时写出来（界面不判）。列从预览结果里选；基期、本期、对照组是期次列、分组列里的值，可以写时间变量
  */
 function AnalysisPick({ columns, main, setMain }: {
@@ -593,7 +591,7 @@ function AnalysisPick({ columns, main, setMain }: {
             </Field>
           )}
           {fieldsOf(current).map((f) => (
-            <ParamInput key={`${current.op}:${current.mode}:${f.key}`} spec={f} columns={columns}
+            <ParamInput key={`${current.op}:${current.mode}:${f.key}`} spec={f} columns={columns} op={current.op}
                         value={(current.params ?? {})[f.key]} onChange={(v) => setParam(f.key, v)} />
           ))}
           {fieldsOf(current).some((f) => f.key === 'base') && (
@@ -605,12 +603,13 @@ function AnalysisPick({ columns, main, setMain }: {
   )
 }
 
-function ParamInput({ spec, columns, value, onChange }: {
-  spec: ParamSpec; columns: string[]; value: unknown; onChange: (v: unknown) => void
+function ParamInput({ spec, columns, value, op, onChange }: {
+  spec: ParamSpec; columns: string[]; value: unknown; op?: EvalAnalysisOp | null; onChange: (v: unknown) => void
 }) {
   const key = spec.key
   const id = `eval-analysis-param-${key}`
-  const label = A.param[key] ?? key
+  const driverLag = op === 'cochange' && key === 'lag'
+  const label = driverLag ? ANALYSIS_TEXT.node.driverLag : A.param[key] ?? key
   const text = paramText(spec.kind, value)
   if (spec.kind === 'columns') {
     const picked = Array.isArray(value) ? value.map(String) : []
@@ -663,10 +662,10 @@ function ParamInput({ spec, columns, value, onChange }: {
   }
   // 期次、对照组、叫法可以写 {{ schedule.* }} 这类时间变量；整数的格子写了不是整数的字照原样交给服务端校验
   return (
-    <Field label={label} htmlFor={id}>
+    <Field label={label} htmlFor={id} hint={driverLag ? ANALYSIS_TEXT.node.driverLagHint : undefined}>
       <input id={id} className={clsx('field', spec.kind === 'int' && 'tnum w-24')} value={text}
              inputMode={spec.kind === 'int' ? 'numeric' : undefined}
-             placeholder={ANALYSIS_TEXT.node.paramPlaceholder[key]}
+             placeholder={driverLag ? '0' : ANALYSIS_TEXT.node.paramPlaceholder[key]}
              data-eval-analysis-param={key}
              onChange={(e) => onChange(paramValue(spec.kind, e.target.value))} />
     </Field>

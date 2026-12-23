@@ -92,8 +92,9 @@ export type EvalExpectationKind = 'scalar' | 'table' | 'set' | 'none' | 'ask' | 
 
 /** 分析期望用的分析方法（服务端 app/analysis/contract.OPS） */
 export type EvalAnalysisOp = 'decompose' | 'baseline' | 'trend' | 'differ' | 'comparable' | 'reconcile' | 'cochange'
-/** 分析方法的模式（contract.MODES）：变化拆解 additive / ratio / factor，差异检验 rate / mean / rows */
-export type EvalAnalysisMode = 'additive' | 'ratio' | 'factor' | 'rate' | 'mean' | 'rows'
+  | 'rca' | 'cohort' | 'funnel' | 'forecast'
+/** 分析方法的模式（contract.MODES） */
+export type EvalAnalysisMode = 'additive' | 'ratio' | 'factor' | 'rate' | 'mean' | 'rows' | 'forecast' | 'pacing'
 /**
  * 判定类（服务端 app/eval/judgements.JUDGEMENTS）：期望和答案里的分析结论都按它比。贡献：source 主要来源、dispersed 分散、
  * flat 基本持平、mix 结构变化为主、rate 各段自身的变化为主、mixed 两方面都有影响；判定：normal 常规波动、anomaly 超出常规波动、

@@ -3200,8 +3200,8 @@ await section('分析卡：叫法和服务端契约一字不差（算子、模�
   })
   const same = (a, b) => JSON.stringify(Object.entries(a).sort()) === JSON.stringify(Object.entries(b).sort())
   const diff = (a, b) => Object.keys({ ...a, ...b }).filter((k) => a[k] !== b[k]).map((k) => `${k}：${a[k]} ≠ ${b[k]}`).join('；')
-  check('从 contract.py 读出了 OP_LABELS、MODE_LABELS、LABELS、RANGES', Object.keys(dict('OP_LABELS')).length === 7
-    && Object.keys(dict('MODE_LABELS')).length === 6 && Object.keys(dict('LABELS')).length >= 17 && Object.keys(ranges).length >= 17)
+  check('从 contract.py 读出了 OP_LABELS、MODE_LABELS、LABELS、RANGES', Object.keys(dict('OP_LABELS')).length === 11
+    && Object.keys(dict('MODE_LABELS')).length === 8 && Object.keys(dict('LABELS')).length >= 17 && Object.keys(ranges).length >= 17)
   check('算子的叫法和 OP_LABELS 一字不差', same(t.op, dict('OP_LABELS')), diff(t.op, dict('OP_LABELS')))
   check('模式的叫法和 MODE_LABELS 一字不差', same(t.mode, dict('MODE_LABELS')), diff(t.mode, dict('MODE_LABELS')))
   check('阈值的叫法和 LABELS 一字不差、键的先后同 DEFAULTS', same(t.setting, dict('LABELS'))
@@ -3244,7 +3244,7 @@ await section('分析卡：节点库认得、卡片摘要、检查器按方法�
     && (await items.nth(0).locator('[data-sub="id"] input').inputValue()) === 'wow'
     && (await items.nth(1).locator('[data-sub="id"] input').inputValue()) === 'where')
   const ops = await items.nth(0).locator('[data-sub="op"] option:not([disabled])').allInnerTexts()
-  check('分析方法下拉是五个算子的叫法', ops.join('、') === '变化拆解、波动基线、趋势判断、差异检验、可比性检查', ops.join('、'))
+  check('分析方法下拉与运行时支持的算子一致', ops.join('、') === '变化拆解、波动基线、趋势判断、差异检验、可比性检查、跨源对账、伴随异动、多维根因、队列留存、转化漏斗、预测与流速', ops.join('、'))
   check('波动基线没有模式；变化拆解有模式（可加 / 比率 / 乘积）', await items.nth(0).locator('[data-sub="mode"]').count() === 0
     && (await items.nth(1).locator('[data-sub="mode"] option:not([disabled])').allInnerTexts()).join('、') === '可加、比率、乘积')
   const from = await items.nth(1).locator('[data-sub="from"] option:not([disabled])').evaluateAll((els) => els.map((e) => e.value))
@@ -3277,6 +3277,32 @@ await section('分析卡：节点库认得、卡片摘要、检查器按方法�
   const trend = (await cfg()).items[0]
   check('换成趋势判断：留下期次列、度量列、叫法，输入不动', trend.op === 'trend' && trend.from === 'weekly'
     && Object.keys(trend.params).sort().join(',') === 'label,measure,period', JSON.stringify(trend))
+  const first = items.nth(0)
+  const choose = (op) => first.locator('[data-sub="op"] select').selectOption(op)
+  await choose('rca')
+  const dims = first.locator('[data-sub="params.dimensions"] input')
+  await dims.pressSequentially('region,channel')
+  await dims.blur()
+  check('逐字输入两个维度，分隔符保留到下一列输入完成', JSON.stringify((await cfg()).items[0].params.dimensions) === '["region","channel"]')
+  await first.locator('[data-analysis-two]').check()
+  check('多维根因支持双查询和总数核对，不提供下钻', await first.locator('[data-sub="params.headline"]').count() === 1
+    && await first.locator('[data-sub="params.parent"], [data-sub="params.period"]').count() === 0)
+  await choose('cohort')
+  check('切换为队列留存后保留原输入，删除双查询配置', (await cfg()).items[0].from === 'weekly'
+    && await first.locator('[data-sub="params.cohort"], [data-sub="params.users"], [data-sub="params.revenue"]').count() === 3)
+  await choose('funnel')
+  const steps = first.locator('[data-sub="params.steps"] input')
+  await steps.pressSequentially('View page,Sign up,Pay')
+  await steps.blur()
+  check('漏斗步骤保留业务顺序和步骤名称中的空格', JSON.stringify((await cfg()).items[0].params.steps) === '["View page","Sign up","Pay"]')
+  await choose('forecast')
+  await first.locator('[data-sub="params.horizon"] input').fill('6')
+  check('预测期数存成整数', (await cfg()).items[0].params.horizon === 6)
+  await first.locator('[data-sub="mode"] select').selectOption('pacing')
+  await first.locator('[data-sub="params.window"] select').selectOption('quarter')
+  const pacing = (await cfg()).items[0]
+  check('目标流速按季度配置，不保留区间预测期数', pacing.params.window === 'quarter' && !('horizon' in pacing.params))
+  await choose('trend')
   // 两份查询：基期、本期各选一个查询节点，期次三格不写
   await items.nth(1).locator('[data-analysis-two]').check()
   await page.waitForTimeout(150)

@@ -53,7 +53,7 @@ GOLD_REF = "期望 SQL"
 #: 贡献期望最多点名前几段
 TOP_N_MAX = 10
 #: 期望里不写的参数：输入就是期望 SQL 这一份快照，没有两份快照、总数、下钻
-_NOT_IN_EXPECTATION = frozenset({"query", "base_query", "target_query", "headline", "parent"})
+_NOT_IN_EXPECTATION = frozenset({"query", "base_query", "target_query", "target_by", "target_period", "headline", "parent"})
 #: 期望 SQL 只返回两期时，这几种分析可以不写基期、本期
 _TWO_PERIODS = frozenset({"decompose", "differ", "comparable"})
 
@@ -304,7 +304,7 @@ def expected(exp: Mapping[str, Any], result: Mapping[str, Any]) -> dict[str, Any
 
 def steady(value: Any) -> Any:
     """比较用的期望值：分析结论里随运行当天（params.today）、现查时刻（probes[*].at）、输入快照的工件（inputs[*].artifact，
-    快照里记着查询用时，同一份数据每次查出来工件也不同）变的几项去掉。别的期望原样。作答前后两次期望（gold._fingerprint）、
+    快照包含查询用时，同一份数据的用时不同会生成不同工件）变的几项去掉。别的期望原样。作答前后两次期望（gold._fingerprint）、
     和上一次比的「数据变了」（runner.gold_key）都按它比。"""
     if not (isinstance(value, Mapping) and value.get("kind") in ANALYSIS_KINDS and isinstance(value.get("result"), Mapping)):
         return value

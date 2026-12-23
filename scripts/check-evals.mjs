@@ -787,6 +787,15 @@ await section('分析期望：加题选做哪种分析、试算写判定，编�
       top_n: 1, required: true }) && !hasHumanValue(trialBody?.expectations), JSON.stringify(trialBody?.expectations))
   await shot(page, 'case-analysis')
   await page.locator('[data-eval-analysis-kind="verdict"]').click()
+  const verdictOps = page.locator('[data-eval-analysis-op]')
+  check('判定方法与可评分范围一致', (await verdictOps.locator('option').allTextContents()).join('、')
+    === '波动基线、趋势判断、差异检验、可比性检查、跨源对账、伴随异动')
+  await verdictOps.selectOption('reconcile')
+  check('单份查询对账共用维度，选择对侧度量', await page.locator('[data-eval-analysis-param="target_by"]').count() === 0
+    && await page.locator('[data-eval-analysis-param="target_measure"]').count() === 1)
+  await verdictOps.selectOption('cochange')
+  check('单份查询伴随异动共用期次，选择驱动度量', await page.locator('[data-eval-analysis-param="target_period"]').count() === 0
+    && await page.locator('[data-eval-analysis-param="driver_measure"]').count() === 1)
   await page.locator('[data-eval-analysis-op]').selectOption('differ')
   check('判定选差异检验：要选模式（比率、均值、逐行明细）', await page.locator('[data-eval-analysis-mode] option').count() === 3)
   await page.locator('[data-eval-analysis-op]').selectOption('baseline')

@@ -16,8 +16,8 @@ import { INPUT_FIELD_TEXT, JUDGE_FIELD_LABEL, JUDGE_ON_UNSUPPORTED_HINT, JUDGE_O
 import { TemplateText } from './TemplateText'
 import { MERGE_ALIAS, isQueryNode, mergeAlias } from './mergeInputs'
 import {
-  ITEM_ID, TWO_QUERY_SKIP, allowsHeadline, allowsParent, allowsTwoQueries, itemsOf, nextItemId, paramSpecs, paramText,
-  paramValue, withMode, withOp, type ParamSpec,
+  ITEM_ID, allowsHeadline, allowsParent, allowsTwoQueries, itemsOf, nextItemId, paramSpecs, paramText,
+  paramValue, withMode, withOp, withTwoQueries, type ParamSpec,
 } from './analysisItems'
 import {
   ANALYSIS_MODES, ANALYSIS_MODE_LABEL, ANALYSIS_OPS, ANALYSIS_OP_LABEL, ANALYSIS_SETTING_KEYS, ANALYSIS_SETTING_LABEL,
@@ -312,6 +312,23 @@ function MergeInputList({ nodeId, value, issues, onChange }: {
 
 const AT = ANALYSIS_TEXT.node
 
+/** 分隔符也是输入过程的一部分。保持正在输入的原文，失焦后再用标准格式显示。 */
+function AnalysisListInput({ id, text, placeholder, multiline, onChange }: {
+  id: string; text: string; placeholder?: string; multiline?: boolean; onChange: (value: string) => void
+}) {
+  const [draft, setDraft] = useState<string | null>(null)
+  const props = {
+    id, placeholder, className: 'field mono text-xs', spellCheck: false, value: draft ?? text,
+    onChange: (event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+      const value = event.target.value
+      setDraft(value)
+      onChange(value)
+    },
+    onBlur: () => setDraft(null),
+  }
+  return multiline ? <textarea {...props} rows={2} /> : <input {...props} />
+}
+
 /** 选一个上游查询节点。已经选了、后来删掉或挪到下游的节点照样列出来并说明，好让人看见并改掉 */
 function QueryPick({ id, value, options, onChange }: {
   id: string; value: string; options: { value: string; label: string }[]; onChange: (v: string) => void
@@ -356,6 +373,8 @@ function AnalysisItemList({ nodeId, value, issues, onChange }: {
         const modes = op ? ANALYSIS_MODES[op] : undefined
         const params = (item.params && typeof item.params === 'object' ? item.params : {}) as Record<string, any>
         const two = !!op && allowsTwoQueries(op) && ('base_query' in params || 'target_query' in params)
+        const [twoQueries, baseQuery, targetQuery] = op === 'reconcile' ? AT.reconcileQueries : op === 'cochange'
+          ? AT.cochangeQueries : [AT.twoQueries, AT.baseQuery, AT.targetQuery]
         const id = String(item.id ?? '')
         const dup = !!id && items.some((other, j) => j !== i && String(other.id ?? '') === id)
         const local = !id || !ITEM_ID.test(id) ? AT.idInvalid : dup ? AT.idDuplicate(id) : ''
@@ -364,12 +383,13 @@ function AnalysisItemList({ nodeId, value, issues, onChange }: {
         const parent = params.parent && typeof params.parent === 'object' ? params.parent as { of?: string; key?: unknown } : null
         const field = (spec: ParamSpec) => {
           const fid = `${uid}-${i}-p-${spec.key}`
-          const label = AT.param[spec.key] ?? spec.key
+          const driverLag = op === 'cochange' && spec.key === 'lag'
+          const label = driverLag ? AT.driverLag : AT.param[spec.key] ?? spec.key
           const text = paramText(spec.kind, params[spec.key])
           const set = (t: string) => setParam(i, spec.key, paramValue(spec.kind, t))
           let control
-          if (spec.kind === 'basis' || spec.kind === 'grain') {
-            const opts = spec.kind === 'basis' ? AT.basis : AT.grain
+          if (spec.kind === 'basis' || spec.kind === 'grain' || spec.kind === 'window') {
+            const opts = AT[spec.kind]
             control = (
               <select id={fid} className="field text-xs" value={text} onChange={(e) => set(e.target.value)}>
                 {Object.entries(opts).filter(([k]) => !(spec.kind === 'basis' && k === 'change')).map(([k, v]) => (
@@ -378,9 +398,9 @@ function AnalysisItemList({ nodeId, value, issues, onChange }: {
                 {text && !(text in opts) && <option value={text} disabled>{text}</option>}
               </select>
             )
-          } else if (spec.kind === 'pairs') {
-            control = <textarea id={fid} className="field mono text-xs" rows={2} value={text} spellCheck={false}
-                                placeholder="华东、华南" onChange={(e) => set(e.target.value)} />
+          } else if (spec.kind === 'pairs' || spec.kind === 'columns' || spec.kind === 'steps') {
+            control = <AnalysisListInput id={fid} text={text} multiline={spec.kind === 'pairs'} onChange={set}
+                                         placeholder={spec.kind === 'pairs' ? '华东、华南' : AT.paramPlaceholder[spec.key]} />
           } else if (spec.kind === 'value') {
             // 期次、对照组、叫法可以按运行输入写 {{ }}（执行时先渲染再分析）
             control = <TemplateText id={fid} multiline={false} nodeId={nodeId} className="text-xs" value={text}
@@ -388,9 +408,10 @@ function AnalysisItemList({ nodeId, value, issues, onChange }: {
           } else {
             control = <input id={fid} className="field mono text-xs" value={text} spellCheck={false}
                              inputMode={spec.kind === 'int' ? 'numeric' : undefined}
-                             placeholder={AT.paramPlaceholder[spec.key]} onChange={(e) => set(e.target.value)} />
+                             placeholder={driverLag ? '0' : AT.paramPlaceholder[spec.key]} onChange={(e) => set(e.target.value)} />
           }
-          const hint = spec.kind === 'columns' ? AT.listHint : spec.kind === 'pairs' ? AT.pairsHint : AT.paramHint[spec.key]
+          const hint = driverLag ? AT.driverLagHint : AT.paramHint[spec.key] ??
+            (spec.kind === 'columns' ? AT.listHint : spec.kind === 'pairs' ? AT.pairsHint : undefined)
           return (
             <div key={spec.key} className="min-w-0">
               <Sub label={label} htmlFor={fid} sub={`params.${spec.key}`}>
@@ -401,28 +422,11 @@ function AnalysisItemList({ nodeId, value, issues, onChange }: {
             </div>
           )
         }
-        const skipTwoPeriods = two && op !== 'cochange'
-        const specs = op ? paramSpecs(op, item.mode).filter((p) => !(skipTwoPeriods && TWO_QUERY_SKIP.has(p.key))) : []
+        const specs = op ? paramSpecs(op, item.mode, two) : []
         const headline = params.headline && typeof params.headline === 'object' ? params.headline as Record<string, string> : null
         const setHeadline = (side: 'base' | 'target', t: string) => {
           const next = { base: headline?.base ?? '', target: headline?.target ?? '', [side]: t.trim() }
           setParam(i, 'headline', next.base || next.target ? next : undefined)
-        }
-        const toggleTwo = (on: boolean) => {
-          const next = { ...params }
-          if (on) {
-            next.base_query = item.from ?? ''
-            next.target_query = ''
-            if (op !== 'cochange') {
-              for (const k of TWO_QUERY_SKIP) delete next[k]
-            }
-            update(i, { ...item, from: undefined, params: next })
-          } else {
-            const from = typeof next.base_query === 'string' ? next.base_query : ''
-            delete next.base_query
-            delete next.target_query
-            update(i, { ...item, from, params: next })
-          }
         }
         // 落在某一格下面的问题在那一格下面说，其余的（格式不对、多写了这种分析没有的参数……）放在这一项的最后
         const placed = ['id', 'op', 'mode', 'hypothesis', ...(two ? ['params.base_query', 'params.target_query'] : ['from']),
@@ -473,14 +477,14 @@ function AnalysisItemList({ nodeId, value, issues, onChange }: {
             {two ? (
               <div className="grid grid-cols-2 gap-1.5">
                 <div className="min-w-0">
-                  <Sub label={AT.baseQuery} htmlFor={`${uid}-${i}-bq`} sub="params.base_query">
+                  <Sub label={baseQuery} htmlFor={`${uid}-${i}-bq`} sub="params.base_query">
                     <QueryPick id={`${uid}-${i}-bq`} value={String(params.base_query ?? '')} options={options}
                                onChange={(v) => setParam(i, 'base_query', v)} />
                   </Sub>
                   {lines('params.base_query')}
                 </div>
                 <div className="min-w-0">
-                  <Sub label={AT.targetQuery} htmlFor={`${uid}-${i}-tq`} sub="params.target_query">
+                  <Sub label={targetQuery} htmlFor={`${uid}-${i}-tq`} sub="params.target_query">
                     <QueryPick id={`${uid}-${i}-tq`} value={String(params.target_query ?? '')} options={options}
                                onChange={(v) => setParam(i, 'target_query', v)} />
                   </Sub>
@@ -498,8 +502,8 @@ function AnalysisItemList({ nodeId, value, issues, onChange }: {
             )}
             {op && allowsTwoQueries(op) && (
               <label className="flex items-center gap-1.5 text-2xs text-dim">
-                <input type="checkbox" checked={two} onChange={(e) => toggleTwo(e.target.checked)} data-analysis-two="" />
-                {AT.twoQueries}
+                <input type="checkbox" checked={two} onChange={(e) => update(i, withTwoQueries(item, e.target.checked))} data-analysis-two="" />
+                {twoQueries}
               </label>
             )}
             {!options.length && <div className="text-2xs leading-snug text-faint">{AT.noUpstream}</div>}
@@ -539,9 +543,8 @@ function AnalysisItemList({ nodeId, value, issues, onChange }: {
                   </Sub>
                   {parent && (
                     <Sub label={AT.parentKey} htmlFor={`${uid}-${i}-pk`}>
-                      <input id={`${uid}-${i}-pk`} className="field mono text-xs" spellCheck={false} placeholder="华东"
-                             value={paramText('columns', parent.key)}
-                             onChange={(e) => setParam(i, 'parent', { of: parent.of, key: paramValue('columns', e.target.value) ?? [] })} />
+                      <AnalysisListInput id={`${uid}-${i}-pk`} placeholder="华东" text={paramText('columns', parent.key)}
+                                         onChange={(v) => setParam(i, 'parent', { of: parent.of, key: paramValue('columns', v) ?? [] })} />
                     </Sub>
                   )}
                 </div>

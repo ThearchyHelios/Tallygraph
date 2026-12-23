@@ -14,24 +14,28 @@
 import { formatNumber } from './format'
 
 /** 算子（contract.OPS），按契约的先后 */
-export const ANALYSIS_OPS = ['decompose', 'baseline', 'trend', 'differ', 'comparable', 'reconcile', 'cochange'] as const
+export const ANALYSIS_OPS = ['decompose', 'baseline', 'trend', 'differ', 'comparable', 'reconcile', 'cochange',
+  'rca', 'cohort', 'funnel', 'forecast'] as const
 export type AnalysisOp = (typeof ANALYSIS_OPS)[number]
 
 /** 算子的叫法：contract.OP_LABELS */
 export const ANALYSIS_OP_LABEL: Record<AnalysisOp, string> = {
   decompose: '变化拆解', baseline: '波动基线', trend: '趋势判断', differ: '差异检验', comparable: '可比性检查',
   reconcile: '跨源对账', cochange: '伴随异动',
+  rca: '多维根因', cohort: '队列留存', funnel: '转化漏斗', forecast: '预测与流速',
 }
 
 /** 模式的叫法：contract.MODE_LABELS（比率拆解和比率比较都叫「比率」） */
 export const ANALYSIS_MODE_LABEL: Record<string, string> = {
   additive: '可加', ratio: '比率', factor: '乘积', rate: '比率', mean: '均值', rows: '逐行明细',
+  forecast: '区间预测', pacing: '目标流速',
 }
 
 /** 有模式的算子和它们的模式：contract.MODES。其余算子没有模式 */
 export const ANALYSIS_MODES: Partial<Record<AnalysisOp, readonly string[]>> = {
   decompose: ['additive', 'ratio', 'factor'],
   differ: ['rate', 'mean', 'rows'],
+  forecast: ['forecast', 'pacing'],
 }
 
 export const isAnalysisOp = (op: unknown): op is AnalysisOp => typeof op === 'string' && (ANALYSIS_OPS as readonly string[]).includes(op)
@@ -147,7 +151,7 @@ export const ANALYSIS_TEXT = {
   artifactHint: '分析结论：判定、方法、计算、输入和复算所需的一切',
   // ---- 分析卡：节点库、检查器、卡片 ----
   node: {
-    description: '对上游查询节点的结果固定做几项确定性分析：变化拆解、波动基线、趋势判断、差异检验、可比性检查。判定由平台按设置的阈值算出，报告可引用、可查看出处',
+    description: '对上游查询结果做变化拆解、趋势判断、跨源对账、队列留存、转化漏斗或预测等分析。判定由平台计算，可在报告中引用并查看出处',
     itemsHint: '每一项做一种分析：选分析方法、要分析的上游查询节点，再按方法填列名和期次。判定语由系统按平台的方法写好，报告引用它，不另写判断',
     overridesHint: '只对这张卡生效，写进工作流、随版本固定；未覆盖的项跟随「设置 → 偏好设置 → 分析」。Agent 的分析工具没有阈值覆盖',
     addItem: '添加分析项',
@@ -169,6 +173,10 @@ export const ANALYSIS_TEXT = {
     twoQueries: '基期、本期是两份查询',
     baseQuery: '基期查询',
     targetQuery: '本期查询',
+    reconcileQueries: ['两侧账目分开查询', '主侧查询', '对账侧查询'],
+    cochangeQueries: ['两个指标分开查询', '主指标查询', '驱动指标查询'],
+    driverLag: '驱动指标领先期数',
+    driverLagHint: '留空或填 0 表示同期，填 1 表示驱动指标早一期',
     hypothesis: '在验证什么',
     hypothesisHint: '一句话，只在证据面板显示，不进报告正文',
     hypothesisPlaceholder: '下降是不是集中在某个地区',
@@ -192,22 +200,39 @@ export const ANALYSIS_TEXT = {
       pairs: '只比这几对', reference: '对照组', mean: '均值列', sd: '标准差列', sum: '合计列', sumsq: '平方和列', n: '样本数列',
       value: '值列', target_by: '对侧维度列', target_measure: '对侧度量列', unit_factor: '单位换算系数',
       target_period: '驱动期次列', driver_measure: '驱动度量列',
+      dimensions: '候选维度列', base_measure: '基期度量列', cohort: '队列起始期次列', age: '期差列', active_period: '活跃期次列',
+      users: '活跃人数列', revenue: '活跃金额列', step: '步骤列', steps: '步骤顺序', segment: '分组列',
+      horizon: '预测期数', season_length: '季节周期长度', target_value: '目标值', actual_value: '累计完成值',
+      as_of: '截至日期', window: '考核周期', weekend_weight: '休息日权重',
     } as Record<string, string>,
     paramPlaceholder: {
       by: 'region', period: 'week', base: '2026-W41', target: '2026-W42', measure: 'gmv', numerator: 'refunds',
       denominator: 'orders', product: 'gmv', factors: 'orders、aov', label: '销售额', lag: '1', reference: '华东',
       mean: 'avg_amount', sd: 'sd_amount', sum: 'sum_amount', sumsq: 'sumsq_amount', n: 'orders', value: 'amount',
-      target_by: 'workcenter_code', target_measure: 'mirror_qty', unit_factor: '1', target_period: 'shift_date',
-      driver_measure: 'downtime_min',
+      target_by: '地区编码', target_measure: '结算金额', unit_factor: '1', target_period: '统计期', driver_measure: '访问量',
+      dimensions: '区域、渠道', base_measure: '上期金额', cohort: '注册月', age: '注册后月数', active_period: '活跃月',
+      users: '活跃人数', revenue: '续费金额', step: '环节', steps: '访问、注册、付费', segment: '渠道',
+      horizon: '3', season_length: '12', target_value: '10000', actual_value: '3500', as_of: '2026-04-15', weekend_weight: '0.5',
     } as Record<string, string>,
     paramHint: {
       label: '系统写判定语时用；不写数字、百分号和单位，留空则用列名或数据目录中的名称',
       target: '留空取最后一期',
       lag: '日缺省 7（和上周同一天比），周、月缺省 1；同比写 52（周）或 12（月）',
       reference: '其余各组各和它比；留空则各组与其余各组合计比',
+      dimensions: '选 2 到 10 列，用顿号或逗号分隔',
+      base_measure: '两期数值分列时，填基期和对侧度量列，期次留空',
+      age: '从 0 起算，和活跃期次列任选一项',
+      users: '活跃人数、活跃金额至少填一项',
+      steps: '按业务顺序填步骤值，用顿号或逗号分隔，留空按查询顺序',
+      horizon: '填 1 到 12，留空预测 3 期',
+      season_length: '填 2 到 52，留空按期次粒度推断',
+      actual_value: '留空按日度序列汇总',
+      as_of: '按年-月-日填写，留空采用最后一天',
+      weekend_weight: '相对工作日的权重，留空按历史数据估算',
     } as Record<string, string>,
     basis: { '': '和比较期比的变化率（缺省）', change: '和比较期比的变化率', level: '值本身（存量、比率用）' } as Record<string, string>,
     grain: { '': '按期次的写法推断', day: '日', week: '周', month: '月', quarter: '季度' } as Record<string, string>,
+    window: { '': '按月（默认）', month: '月', quarter: '季度' } as Record<string, string>,
     /** differ 均值模式：给均值、标准差、样本数，或合计、平方和、样本数 */
     meanShape: { sd: '均值、标准差、样本数', sumsq: '合计、平方和、样本数' } as Record<string, string>,
     // ---- 阈值覆盖 ----

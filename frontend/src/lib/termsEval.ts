@@ -265,7 +265,7 @@ export const EVAL_TEXT = {
     analysisLabel: '或者定分析期望',
     analysisHint: '在这条 SQL 的结果上按平台的分析方法算一次：期望的主要来源、判定都由算子算出来，不靠人填；阈值按评测时的分析设置，和作答用同一份',
     analysisKind: {
-      contribution: '贡献：变化从哪来', verdict: '判定：算不算异常、有没有趋势、差异站不站得住、能不能比',
+      contribution: '贡献：变化从哪来', verdict: '判定：异常、趋势、差异、可比性、对账或伴随异动',
     } as Record<'contribution' | 'verdict', string>,
     analysisOp: '分析方法',
     analysisMode: '模式',
