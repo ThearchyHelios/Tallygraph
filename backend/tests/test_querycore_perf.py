@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import math
@@ -32,7 +33,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from app.db.base import SessionLocal
-from app.db.models import Run
+from app.db.models import Run, Workflow
 from app.engine.runner import run_manager
 from app.ledger import querycore
 from app.main import app
@@ -99,17 +100,30 @@ def clipping_graph() -> dict[str, Any]:
         S.node("out", "output", fields=[{"name": "报告", "value": "{{ nodes.sales }}"}]))
 
 
-async def make_asset(tmp_path, client, build) -> dict[str, Any]:
+async def _unpublish(workflow_id: str) -> None:
+    # 即使源已删除，发布指针仍会让下一个问数用户命中这份销售额口径。
+    async with SessionLocal() as session:
+        workflow = await session.get(Workflow, workflow_id)
+        workflow.published_version = None
+        await session.commit()
+
+
+@contextlib.asynccontextmanager
+async def published_asset(tmp_path, client, build):
     """建一份已发布的合成口径：临时 SQLite 库（合成店铺库）+ 已发布版本 + 发布清单。数据只写临时目录。
 
     build() 在数据源定下来**之后**才调用：图里的工具名带着这一次的源名。"""
     path = tmp_path / f"perf_{uuid.uuid4().hex[:6]}.db"
     S.build_shop(path)
-    S.CURRENT["source"] = f"perf_{uuid.uuid4().hex[:8]}"
-    source_id = await S.set_source(path)
-    made = await make_workflow(graph=build())
-    await publish(client, made)
-    return {**made, "source_id": source_id}
+    async with contextlib.AsyncExitStack() as cleanup:
+        cleanup.callback(S.CURRENT.__setitem__, "source", S.CURRENT["source"])
+        S.CURRENT["source"] = f"perf_{uuid.uuid4().hex[:8]}"
+        source_id = await S.set_source(path)
+        cleanup.push_async_callback(drop_source, source_id)
+        made = await make_workflow(graph=build())
+        cleanup.push_async_callback(_unpublish, made["workflow_id"])
+        await publish(client, made)
+        yield {**made, "source_id": source_id}
 
 
 @pytest.fixture(autouse=True)
@@ -128,9 +142,29 @@ async def client():
 @pytest.fixture
 async def asset(tmp_path, client):
     """这份文件大部分用例用的那份口径（7 条指标、3 条取数）。"""
-    made = await make_asset(tmp_path, client, perf_graph)
-    yield made
-    await drop_source(made["source_id"])
+    async with published_asset(tmp_path, client, perf_graph) as made:
+        yield made
+
+
+async def test_an_interrupted_benchmark_leaves_existing_query_routes_intact(tmp_path, client):
+    from app.ledger.nlchange import _auto_cards
+
+    async def routes():
+        async with SessionLocal() as session:
+            return {c["workflow_id"] for c in await _auto_cards(session)}
+
+    before = await routes()
+    previous = S.CURRENT["source"]
+    async with published_asset(tmp_path, client, perf_graph) as outer:
+        existing = before | {outer["workflow_id"]}
+        assert await routes() == existing
+        with pytest.raises(RuntimeError, match="中断"):
+            async with published_asset(tmp_path, client, clipping_graph) as inner:
+                assert await routes() == existing | {inner["workflow_id"]}
+                raise RuntimeError("中断")
+        assert await routes() == existing
+    assert await routes() == before
+    assert S.CURRENT["source"] == previous
 
 
 async def execute_once(asset: dict, *, trace: str | None = None, timeout_s: float | None = None,
@@ -332,11 +366,8 @@ async def test_a_timeout_stays_running_and_never_fills_in_what_it_could_not_meas
 
 async def test_the_truncated_count_matches_the_queries_that_were_clipped(tmp_path, client):
     """交回几条、被截几条，数得出来：结果被截短时台账标它、测量里也数到它。"""
-    made = await make_asset(tmp_path, client, clipping_graph)
-    try:
+    async with published_asset(tmp_path, client, clipping_graph) as made:
         outcome = await execute_once(made, metric_ids=["gmv"])
-    finally:
-        await drop_source(made["source_id"])
     assert outcome.ok, outcome.problems
     [query] = outcome.as_dict()["queries"]
     assert query["truncated"] is True and query["row_count"] == 1

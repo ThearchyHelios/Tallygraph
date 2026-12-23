@@ -307,7 +307,7 @@ async def test_a_model_that_keeps_its_graph_still_runs_with_a_warning(client, mo
     assert [i["level"] for i in final["issues"] if i["code"] == ANALYSIS_TOOLS_MISSING] == ["warning"]
 
 
-async def test_a_retry_reads_the_original_question(client, monkeypatch):  # noqa: F811
+async def test_a_retry_reads_the_original_question(unpublished_workspace, client, monkeypatch):  # noqa: F811
     """重来时 instruction 是带着原因的那段话（里面有「原因」两个字）：按原问题判，原问题不是分析类就不提。"""
     seen: list[str] = []
     _use(monkeypatch, _scripted(_ops(["db_query__shop", "db_schema__shop"]), [], seen))
@@ -483,13 +483,15 @@ async def test_switched_on_bound_analysis_tools_are_fine(monkeypatch):
     assert final["next"] == "run"
 
 
-async def test_other_turns_go_the_same_either_way(monkeypatch):
+async def test_other_turns_go_the_same_either_way(unpublished_workspace, monkeypatch):
     """没碰分析工具的一轮（不是分析类问题、图里没绑分析工具）：开、关两臂交出的操作逐条一样，差的只是给助手看的那几段。"""
     runs = {}
     for flag in (True, False):
         seen: list[list[tuple[str, str]]] = []
         _use(monkeypatch, _recording(_ops(["db_query__shop", "db_schema__shop"]), [], seen))
-        runs[flag] = (await _ops_of("上周销售额是多少", analysis_tools=flag), seen[0])
+        ops = await _ops_of("上周销售额是多少", analysis_tools=flag)
+        assert seen, "没有匹配的已发布口径时应进入普通问数"
+        runs[flag] = (ops, seen[0])
     assert runs[True][0] == runs[False][0]
     (_, system_on), (_, human_on) = runs[True][1]
     (_, system_off), (_, human_off) = runs[False][1]
