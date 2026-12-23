@@ -338,6 +338,8 @@ class Driver(TurnDriver):
             options[OPTION] = self.question_scope
             if self.question_scope.get("metric_id"):
                 options["metric_question"] = self.question
+            elif self.question_scope.get("grain"):
+                options["catalog_question"] = self.question
         return {"actor": self.ctx.actor, "options": options, "origin_kind": "eval",
                 "origin": origin, "workflow_name": run_name(self.ctx.suite_name, self.ctx.case_seq)}
 
@@ -369,12 +371,19 @@ class Driver(TurnDriver):
 
             async with SessionLocal() as session:
                 choice = await metric_choice.choose(session, self.question, self.datasource_ids)
+                filters = {}
+                if choice.metric and self.period.grain:
+                    filters, problem = await metric_choice.segment(session, self.question, choice.metric)
+                    if problem:
+                        choice = metric_choice.Choice(question=problem)
             if choice.question:
                 self.turn.path = "asked"
                 self.turn.asked = {"question": choice.question, "options": list(choice.options)}
                 return self.turn
             if choice.metric and (self.period.grain or "标准指标" in self.question):
                 self.question_scope = metric_choice.bind(self.question_scope, choice.metric)
+                if filters:
+                    self.question_scope["metric_filters"] = filters
         if eff_depth == "fast" and graph is None and run_id is None:
             from app.chat.direct import DirectChatDriver
 

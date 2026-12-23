@@ -293,3 +293,9 @@ def period_reply(question: str) -> bool:
     text = _GROUP.sub("", _TOKEN.sub("", text))
     return not re.sub(r"那就|那|请|帮我|改为|改成|换成|换到|只看|看看|看|还是|重新|"
                       r"统计|算一下|整个区间合计|合计|总计|汇总|截至|从|到|至|呢|吧|的|按|[~—–-]", "", text)
+
+
+def without_period(question: str) -> str:
+    """Keep potential business qualifiers, removing dates and grouping expressions."""
+    text = _normalize(question)
+    return _GROUP.sub(" ", _TOKEN.sub(" ", text))

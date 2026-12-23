@@ -502,7 +502,7 @@ class ChatTurnExecution(runtime.JobRun):
                 await self._conclude()
                 return
             if driver.question_scope:
-                public = {k: v for k, v in driver.question_scope.items() if k not in ("metric_key", "metric_id")}
+                public = {k: v for k, v in driver.question_scope.items() if k not in ("metric_key", "metric_id", "metric_filters")}
                 await self.save(meta={"questionScope": public})
         if self.request.get("follow") and job.run_id:
             # 接着等这次运行（继续运行、接着收尾、服务重启后接手）：自动重来的规矩照这一轮原来的方式
@@ -549,11 +549,23 @@ class ChatTurnExecution(runtime.JobRun):
 
         subject = driver.subject
         p = subject.period
-        if not (p.reason or driver.question_scope or p.grain or subject.selected or subject.candidates):
+        has_context = p.reason or driver.question_scope or p.grain or subject.selected or subject.candidates
+        if not has_context and len(subject.question) > 80:
             return False
+        filters = {}
         async with SessionLocal() as session:
             choice = await metric_choice.choose(session, subject.question, driver.datasource_ids,
                                                 selected=subject.selected)
+            if choice.metric and choice.metric.date_column and not p.grain and metric_choice.bare_lookup(
+                    subject.question, choice.metric):
+                subject = replace(subject, period=replace(p, grain="total"))
+                driver.question_scope = meaning.bounds(subject.period)
+            elif not has_context:
+                return False
+            if choice.metric and subject.period.grain and not subject.period.reason:
+                filters, error = await metric_choice.segment(session, subject.question, choice.metric)
+                if error:
+                    choice = metric_choice.Choice(question=error)
         reason, options = choice.question, choice.options
         if choice.metric:
             if choice.metric.date_column:
@@ -577,6 +589,8 @@ class ChatTurnExecution(runtime.JobRun):
             return True
         if choice.metric and subject.selected:
             driver.question_scope = metric_choice.bind(driver.question_scope, choice.metric)
+            if filters:
+                driver.question_scope["metric_filters"] = filters
         if self.request.get("amended") and driver.question_scope:
             period = driver.question_scope
             grain = meaning.GRAINS.get(period["grain"], "")

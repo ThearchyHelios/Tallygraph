@@ -1256,7 +1256,9 @@ def period_answer(scope: Mapping[str, Any], catalog: dict[str, Any], masks: dict
         return unverified
     label = re.sub(r"[^\w \-（）()·]", "", actual["metric_name"]) or "指标"
     unit = re.sub(r"[^\w%‰/]", "", (actual.get("unit") or "").replace("％", "%"))
-    header = f"{label}（{start} 至 {end}，{GRAINS[grain]}）"
+    qualifiers = "、".join(re.sub(r"[^\w ·（）()-]", "", term)
+                          for term in (scope.get("metric_filters") or {}).values())
+    header = f"{qualifiers}{label}（{start} 至 {end}，{GRAINS[grain]}）"
     if (snap.get("masked_whole") or snap.get("masked_cells")
             or any(c.lower() in info.masked_lower for c in info.columns)):
         return header + "结果受权限保护。"

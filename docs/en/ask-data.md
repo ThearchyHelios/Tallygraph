@@ -7,12 +7,24 @@ This page covers the Ask Data page and Copilot: what happens after you ask a que
 ## Ask a question
 
 1. Open the Ask Data page and ask in natural language.
-2. The system connects to data sources on its own, generates a workflow, runs it, and gives a conclusion.
+2. If the assistant asks for clarification, select an option or supply the missing details before it queries the data.
 3. When the answer contains numbers, it goes out through a report-writer node, and each segment opens to its provenance (see [Evidence and Issuance](evidence.md)).
 
 Conversations are saved and can be shared by link.
 
-Without a real model, the built-in Mock provider still runs the whole pipeline, but it writes no citation markers, so every number in the report is marked "No evidence". To get clickable provenance, connect a real model under Settings → Model Access (see [Configuration](configuration.md#model-access)).
+## Confirm the reporting criteria
+
+The calendar and reply rules currently recognize Chinese expressions. See the [Chinese guide](../zh-CN/ask-data.md) for phrases you can use directly.
+
+Suppose your team defines active members as distinct members. Ask for recent active members by day or by week. Give the last two complete calendar weeks as the date range, then select weekly grouping. Request a total for the whole range to count distinct members again. Adding weekly counts would count anyone active in both weeks twice.
+
+- **Dates** use the Shanghai time zone and include both endpoints. Weeks start on Monday. The last seven days include today, while the last seven complete days end yesterday. The current month ends on the day of the question.
+- **Definitions** come from enabled metrics available within your authorized scope. If a shared alias refers to either all tickets or resolved tickets, check the names before selecting. You can reply by position. A request for clarification runs no query.
+- **Filters** work best with registered business names. If an exclusion is unclear, specify which members to include. A directory listing two regions may be incomplete.
+- **Follow-ups** can amend the grouping or date range of the immediately preceding question. You can refresh before replying. Restate the question if you switch accounts or data sources. A changed, disabled or revoked metric requires a fresh check.
+- **Verification** starts with the displayed dates, grouping and metric version. Click a number to inspect its source. Missing periods remain gaps. Values from other dates cannot fill an empty interval.
+
+These rules cover single-window questions. For fiscal calendars, cross-period comparisons, multiple dimensions and attribution, supply the business dates and comparison basis explicitly. See [Configuration](configuration.md#model-access) for model setup.
 
 ## What happens in a turn
 

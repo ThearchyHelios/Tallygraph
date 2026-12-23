@@ -150,7 +150,10 @@ async def run_metric_query(
             row.id != scope["metric_id"] or row.version != scope["metric_version"]
         ):
             return "查询失败：指标口径已变更，请重新确认。"
-        if scope and scope.get("metric_id") and filters:
+        if scope and scope.get("metric_id") and scope.get("grain"):
+            if dict(filters or {}) != dict(scope.get("metric_filters") or {}):
+                return "查询失败：实际筛选条件与已确认的业务范围不一致。"
+        elif scope and scope.get("metric_id") and filters:
             from app.chat.metric_choice import unrequested_filter
 
             if unrequested_filter(filters, ctx.run_options.get("metric_question", "")):
