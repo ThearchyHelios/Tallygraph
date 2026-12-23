@@ -20,6 +20,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import date, datetime, timedelta, timezone
 import logging
+import time
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -62,6 +63,7 @@ from app.monitoring.evaluator import (
 )
 from app.monitoring.notifications import evaluate_and_dispatch_notification
 from app.monitoring.observation_history import checkpoint_cascade, later_periods, lock_watch, publish_observation
+from app.monitoring.plan_worker import save_watch_plans, stage_watch_plans
 from app.monitoring.policy import SeriesPoint
 from app.semantics.windows import history_start, period_days
 from app.monitoring.quality import _canonical_sha256, snapshot_metric_definition
@@ -95,7 +97,9 @@ async def _resolve_watch_principal(session: AsyncSession, ver: MetricWatchVersio
     from app.auth.sessions import groups_of
     from app.db.models_identity import User
 
-    urow = (await session.execute(select(User).where(User.username == ref))).scalar_one_or_none()
+    urow = (await session.execute(
+        select(User).where(User.username == ref).execution_options(populate_existing=True)
+    )).scalar_one_or_none()
     if urow is None or getattr(urow, "disabled", False):
         raise PermissionError(f"监控执行主体「{ref}」不存在或已停用")
     grps = await groups_of(session, urow.id)
@@ -1185,7 +1189,10 @@ async def process_claimed_observation(
             },
         )
         async with watchdog:
+            started_at = time.monotonic()
             diagnosis_report = await execute_metric_diagnosis(session, diag_req)
+            plan_runs = await stage_watch_plans(session, watch=watch, version=ver, observation=obs,
+                                               principal=eff_principal, report=diagnosis_report, started=started_at)
     except Exception as exc:  # noqa: BLE001 - retryable with exponential backoff
         err_now = now or utcnow()
         await session.rollback()
@@ -1231,6 +1238,7 @@ async def process_claimed_observation(
     obs.last_error = None
     obs.updated_at = utcnow()
 
+    await save_watch_plans(session, plan_runs, watch=watch, principal=eff_principal)
     inc = await incident_for_observation(session, obs)
     notify_dec = None
     if inc is not None and inc.latest_observation_id == obs.id and inc.state not in ("closed", "rejected"):

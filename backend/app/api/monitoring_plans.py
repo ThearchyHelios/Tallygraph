@@ -7,7 +7,8 @@ from app.db.base import get_session
 from app.db.models_plans import AttributionPlan
 from app.monitoring import plan_store as store
 from app.monitoring.plan_execution import trial
-from app.monitoring.plan_types import CreatePlan, EditPlan, Trial
+from app.monitoring.plan_types import Binding, CreatePlan, EditPlan, Publish, Rollback, Trial
+from app.monitoring.plan_versions import bind, release_plan, report_plans
 from app.monitoring.watch_access import source_access
 
 
@@ -58,3 +59,23 @@ async def edit(plan_id: str, payload: EditPlan, session: AsyncSession = Depends(
 @router.post("/{plan_id}/trial")
 async def run_trial(plan_id: str, payload: Trial, session: AsyncSession = Depends(get_session)):
     return await trial(session, plan_id, payload)
+
+
+@router.post("/{plan_id}/publish")
+async def publish(plan_id: str, payload: Publish, session: AsyncSession = Depends(get_session)):
+    return await release_plan(session, plan_id, payload)
+
+
+@router.post("/{plan_id}/rollback")
+async def rollback(plan_id: str, payload: Rollback, session: AsyncSession = Depends(get_session)):
+    return await release_plan(session, plan_id, payload, rollback=True)
+
+
+@router.post("/{plan_id}/bind")
+async def associate(plan_id: str, payload: Binding, session: AsyncSession = Depends(get_session)):
+    return await bind(session, plan_id, payload)
+
+
+@router.get("/by-report/{run_id}")
+async def linked(run_id: str, session: AsyncSession = Depends(get_session)):
+    return await report_plans(session, run_id)

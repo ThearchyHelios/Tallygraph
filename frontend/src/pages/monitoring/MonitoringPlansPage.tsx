@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Link, Navigate, useNavigate, useParams } from 'react-router-dom'
+import { Link, Navigate, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { Plus, Save } from 'lucide-react'
 import { planPath, plansApi, plansPath } from '../../api/attributionPlans'
 import type { AttributionPlan, PlanCatalog, PlanDocument } from '../../api/attributionPlans'
@@ -13,7 +13,7 @@ import { PlanHistory, PlanTrial } from './plans/PlanRuns'
 import { PlanEditor } from './plans/PlanEditor'
 import { metricLabel } from './plans/tree'
 
-const tabs = { editor: '编辑方案', trial: '试运行', history: '历史记录' }
+const tabs = { editor: '编辑方案', trial: '试运行', history: '历史与发布' }
 const blank: PlanDocument = { title: '', objective: '', nodes: [] }
 const titleFor = (name: string) => (name + '变化分析').slice(0, 100)
 
@@ -27,6 +27,8 @@ export function MonitoringPlansPage() {
 function PlanWorkspace() {
   const { planId } = useParams()
   const navigate = useNavigate()
+  const [params] = useSearchParams()
+  const reportRun = params.get('run') || undefined
   const [tab, setTab] = useState<keyof typeof tabs>('editor')
   const [plans, setPlans] = useState<AttributionPlan[]>([])
   const [catalog, setCatalog] = useState<PlanCatalog>()
@@ -54,9 +56,9 @@ function PlanWorkspace() {
     setMetricKey(value?.metric_key || '')
     setDraft(value?.draft || blank)
     setConflict(false)
-    setTab('editor')
+    setTab(reportRun && value ? 'history' : 'editor')
     setResetKey(key => key + 1)
-  }, [])
+  }, [reportRun])
 
   const refresh = useCallback(async (preserve: boolean) => {
     const sequence = ++serial.current
@@ -160,7 +162,7 @@ function PlanWorkspace() {
 
   const root = catalog?.metrics.find(m => m.key === metricKey)
   const metrics = root ? catalog!.metrics.filter(m => m.source_id === root.source_id && m.grain === root.grain) : []
-  const controls = plan && root ? { plan, root, metrics, sync, work, disabled: dirty || conflict } : null
+  const controls = plan && root ? { plan, root, metrics, sync, work, disabled: dirty || conflict, watches: catalog?.watches || [] } : null
   return <MonitoringLayout title="归因方案" subtitle="定义业务指标变化时要计算的关系、比较的对象和核实的线索。"
     rechecking={hidden} actions={<>
       <select className="field w-52" aria-label="我的归因方案" data-testid="plan-select" disabled={!!busy || checking}
@@ -226,7 +228,7 @@ function PlanWorkspace() {
             </div>
           </div>}
           {controls && tab === 'trial' && <PlanTrial {...controls}/>}
-          {controls && tab === 'history' && <PlanHistory {...controls}/>}
+          {controls && tab === 'history' && <PlanHistory {...controls} initialRun={reportRun}/>}
         </fieldset>}
     </div>
   </MonitoringLayout>

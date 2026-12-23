@@ -39,7 +39,7 @@ async def fingerprints(session, metric, draft):
     return bindings
 
 
-async def execute(session, *, metric, draft, pairs, scope, report=None):
+async def execute(session, *, metric, draft, pairs, scope, report=None, ledger=None):
     results = []
     for pair in pairs:
         remaining = 150
@@ -54,7 +54,7 @@ async def execute(session, *, metric, draft, pairs, scope, report=None):
         with source_request_guard(admit):
             results.append(await evaluate_plan(
                 session, metric_key=metric.key, draft=draft, scope=scope, principal=deps.current_principal(),
-                report=report, **pair))
+                report=report, ledger=ledger, **pair))
     return results
 
 
@@ -84,6 +84,9 @@ async def trial(session, plan_id, payload):
     expected = payload.expected_revision
     plan, metric = await store.fetch(session, plan_id, expected)
     draft = plan.draft
+    if payload.version:
+        from app.monitoring.plan_versions import verified_version
+        draft = (await verified_version(session, plan, metric, payload.version)).draft
     before = await fingerprints(session, metric, draft)
     _, source = await store.metric_source(session, metric.key)
     try:
@@ -103,6 +106,6 @@ async def trial(session, plan_id, payload):
     if before != await fingerprints(session, metric, draft):
         raise store.conflict()
     await store.change(session, plan, expected, "trial")
-    session.add(make_run(plan, None, draft, before, scope, results))
+    session.add(make_run(plan, payload.version, draft, before, scope, results))
     await session.commit()
     return await store.detail(session, plan_id)

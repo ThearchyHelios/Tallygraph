@@ -1,16 +1,19 @@
 import { useState } from 'react'
+import { Link } from 'react-router-dom'
 import clsx from 'clsx'
 import { History, Play, Plus, Trash2 } from 'lucide-react'
-import type { AttributionPlan, PlanMetric, PlanPair, PlanRun, ResultStatus } from '../../../api/attributionPlans'
+import type { AttributionPlan, PlanCatalog, PlanMetric, PlanPair, PlanRun, ResultStatus } from '../../../api/attributionPlans'
 import { plansApi } from '../../../api/attributionPlans'
 import { formatDateTime } from '../../../lib/format'
 import { BusinessScopePicker } from '../BusinessScopePicker'
 import { periodLabel } from '../metricRules'
 import { kindNames, ordered } from './tree'
+import { Release, Versions } from './PlanVersions'
 import type { Work } from './PlanAssistant'
 
 export type PlanControls = {
   plan: AttributionPlan
+  watches: PlanCatalog['watches']
   root: PlanMetric
   metrics: PlanMetric[]
   work: Work
@@ -41,6 +44,8 @@ export function RunSummary({ run, root }: { run: PlanRun; root: PlanMetric }) {
       <span className="chip">{runName(run)}</span>
       <span className="ml-auto text-dim">{formatDateTime(run.created_at)}</span>
     </header>
+    {run.diagnosis_run_id && <Link className="btn btn-sm" data-testid="plan-monitor-report"
+      to={'/monitoring/checks/' + encodeURIComponent(run.diagnosis_run_id)}>打开原监控归因单</Link>}
     <p className="break-words text-dim">{scope.length ? scope.join('，') : '全部已授权对象'}</p>
     {run.draft.objective && <p className="break-words">{run.draft.objective}</p>}
     {run.pairs.map((pair, pairIndex) => <article key={pairIndex} className="space-y-3 border-t pt-3">
@@ -82,7 +87,8 @@ export function RunSummary({ run, root }: { run: PlanRun; root: PlanMetric }) {
 }
 
 const emptyPair = { base_period: '', target_period: '' }
-export function PlanTrial({ plan, root, work, sync, disabled }: PlanControls) {
+export function PlanTrial(controls: PlanControls) {
+  const { plan, root, work, sync, disabled } = controls
   const [pairs, setPairs] = useState<PlanPair[]>([emptyPair])
   const [scope, setScope] = useState<Record<string, unknown>>({})
   const [suggested, setSuggested] = useState<PlanPair>()
@@ -102,6 +108,12 @@ export function PlanTrial({ plan, root, work, sync, disabled }: PlanControls) {
       <section className="space-y-3 rounded-xl border bg-panel p-4">
         <h2 className="text-sm font-semibold">历史试运行</h2>
         <p className="text-dim">按当前可用数据逐组复核。执行通过后，业务假设仍需人工核实。此操作不会发送通知。</p>
+        {!!plan.versions.length && <label className="block">执行版本
+          <select className="field mt-1" data-testid="plan-version" value={version} onChange={e => setVersion(e.target.value)}>
+            <option value="">当前草稿</option>
+            {plan.versions.map(v => <option key={v.version} value={v.version}>v{v.version} · {v.draft.title}</option>)}
+          </select>
+        </label>}
         <BusinessScopePicker metricKey={root.key} scope={scope} explicitAllScope={!Object.keys(scope).length}
           showTargetMode={false} onChange={value => setScope(value.scope)}
           onContextLoaded={ctx => {
@@ -134,15 +146,17 @@ export function PlanTrial({ plan, root, work, sync, disabled }: PlanControls) {
           </button>
         </div>
       </section>
+      {!version && <Release {...controls} trial={last}/>}
     </div>
     {last ? <RunSummary run={last} root={root}/> :
       <p className="rounded-xl border border-dashed p-10 text-center text-dim">试运行后，这里会展示两期读数、核对结果和需要人工确认的事项。</p>}
   </div>
 }
 
-export function PlanHistory({ plan, root, initialRun }: PlanControls & { initialRun?: string }) {
+export function PlanHistory(controls: PlanControls & { initialRun?: string }) {
+  const { plan, root, initialRun } = controls
   const [selected, setSelected] = useState(initialRun || '')
-  const run = plan.runs.find(r => r.id === selected) || plan.runs[0]
+  const run = selected ? plan.runs.find(r => r.id === selected) : plan.runs[0]
   return <div className="grid min-w-0 items-start gap-4 lg:grid-cols-[minmax(0,0.7fr)_minmax(0,1.3fr)]">
     <div className="min-w-0 space-y-4">
       <section className="space-y-2 rounded-xl border bg-panel p-4">
@@ -156,7 +170,9 @@ export function PlanHistory({ plan, root, initialRun }: PlanControls & { initial
           <span className="text-2xs text-dim">{formatDateTime(r.created_at)}</span>
         </button>)}
       </section>
+      <Versions {...controls}/>
     </div>
+    {selected && !run && <p className="text-warn">未找到对应的运行记录，请核对访问权限或选择其他记录。</p>}
     {run && <RunSummary run={run} root={root}/>}
   </div>
 }

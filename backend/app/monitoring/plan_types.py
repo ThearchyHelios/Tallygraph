@@ -79,6 +79,7 @@ class PeriodPair(StrictInput):
 
 
 class Trial(Revision):
+    version: int | None = Field(default=None, strict=True, ge=1)
     pairs: list[PeriodPair] = Field(min_length=1, max_length=5)
     scope: dict[Key, Annotated[str, StringConstraints(min_length=1, max_length=512)] | int | float] = Field(
         default_factory=dict, max_length=16)
@@ -88,3 +89,17 @@ class Trial(Revision):
         if len({(p.base_period, p.target_period) for p in self.pairs}) != len(self.pairs):
             raise ValueError("请移除重复的对比期间。")
         return self
+
+
+class Publish(Revision):
+    reason: str = Field(min_length=1, max_length=300)
+
+
+class Rollback(Publish):
+    version: int = Field(strict=True, ge=1)
+
+
+class Binding(Revision):
+    watch_id: Key
+    watch_version: int = Field(strict=True, ge=1)
+    version: int | None = Field(strict=True, ge=1)

@@ -22,6 +22,7 @@ import {
 } from 'lucide-react'
 import { atLeast, loginOn, useAuth } from '../../store/auth'
 import { ClaimEvidence } from './ClaimEvidence'
+import { ReportPlans } from './plans/ReportPlans'
 import { InvestigationPanel } from './InvestigationPanel'
 import { MonitoringScenarioPanel } from './MonitoringScenarioPanel'
 import { monitoringApi } from '../../api/monitoring'
@@ -921,6 +922,8 @@ function Detail({ canBuild }: { canBuild: boolean }) {
                   onOpenEvidence={() => openEvidence(report.evidence_refs[0])}
                 />
               )}
+
+              {canBuild && !rechecking && <ReportPlans key={report.diagnosis_run_id} runId={report.diagnosis_run_id}/>}
 
               {/* B. AI Analysis Summary + 4-Tier Epistemic Conclusions */}
               <section className="rounded-xl border bg-panel p-5">

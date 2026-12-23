@@ -23,6 +23,7 @@ from app.data.request_budget import SourceRequestLimitExceeded
 from app.data.semantic_metrics import _normalize_metric_payload, compile_metric_sql, confirmed_metric_links
 from app.db.models import DataSource
 from app.db.models_metrics import SemanticMetric
+from app.monitoring.budget import DiagnosisLedger
 from app.monitoring.diagnose import authorize_diagnosis_access
 from app.monitoring.drilldown import check_factor_links_applicable_scope
 from app.monitoring.plan_math import PlanIssue, Reading, check_formula, closes, formula_result, number
@@ -160,12 +161,13 @@ def _test(delta, direction: str, threshold: float = 0) -> bool:
 
 class _Execution:
     """The read cache is local to one period pair, one principal and one scope."""
-    def __init__(self, session, bound: _Bound, periods, scope, entities):
+    def __init__(self, session, bound: _Bound, periods, scope, entities, ledger):
         self.session = session
         self.plan = bound
         self.periods = periods
         self.scope = scope
         self.entities = entities
+        self.ledger = ledger
         self.values: dict[str, Reading] = {}
         self.contexts: dict[str, dict] = {}
         self.evidence: dict[str, dict] = {}
@@ -182,13 +184,23 @@ class _Execution:
                     or context.get("rule", {}).get("business_day_cutoff_hour", 0)
                     != root.get("rule", {}).get("business_day_cutoff_hour", 0)):
                 raise PlanIssue(f"「{metric.name}」的时区或切日时间与主指标不同，请先统一统计期间。")
-        result = await reconcile_metric_periods(
-            self.session, metric=metric, source=self.plan.source, scope=self.scope,
-            base_period=self.periods[0], target_period=self.periods[1],
-            time_grain=self.plan.grain, entities=self.entities,
-            timezone_name=context.get("timezone") or "Asia/Shanghai",
-            reconcile_spec=context.get("reconcile_spec"), calendar_tags=context.get("calendar_tags"),
-        )
+        # The watch's outer ledger.run already guards every source dispatch
+        # and the deadline. Only real reconciliation is prerequisite work.
+        reconcile_stage = self.ledger if context.get("reconcile_spec") else None
+        if reconcile_stage:
+            previous = reconcile_stage.stage
+            reconcile_stage.enter_stage("reconciliation")
+        try:
+            result = await reconcile_metric_periods(
+                self.session, metric=metric, source=self.plan.source, scope=self.scope,
+                base_period=self.periods[0], target_period=self.periods[1],
+                time_grain=self.plan.grain, entities=self.entities,
+                timezone_name=context.get("timezone") or "Asia/Shanghai",
+                reconcile_spec=context.get("reconcile_spec"), calendar_tags=context.get("calendar_tags"),
+            )
+        finally:
+            if reconcile_stage:
+                reconcile_stage.stage = previous
         if result.blocks_attribution:
             if any(b.code == "no_data" for b in result.blockers):
                 raise PlanIssue(f"「{metric.name}」缺少有效的基期或目标期数据，请检查日期、对象及分母。")
@@ -338,7 +350,7 @@ def _failure(exc):
 
 async def evaluate_plan(
     session: AsyncSession, *, metric_key: str, draft: dict, base_period: str, target_period: str,
-    scope: dict, principal, report: dict | None = None,
+    scope: dict, principal, report: dict | None = None, ledger: DiagnosisLedger | None = None,
 ) -> dict:
     """Replay one historical pair or execute one watch-bound version, without mutations."""
     periods = (base_period, target_period)
@@ -358,7 +370,7 @@ async def evaluate_plan(
             raise PlanIssue("请按指标周期填写先后有序的两期，周统计需填周一，月统计需填年月。") from None
         entities = await list_entities(session)
         await _check_scope(bound, scope, entities)
-        execution = _Execution(session, bound, periods, scope, entities)
+        execution = _Execution(session, bound, periods, scope, entities, ledger)
         root = await execution.read(metric_key)
         if report is not None:
             _match_report(report, bound.root, root, periods, scope, execution.evidence[metric_key]["definition_hash"])

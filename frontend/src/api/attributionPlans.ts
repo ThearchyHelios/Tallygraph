@@ -50,6 +50,8 @@ export interface AttributionPlan {
   revision: number
   active_version: number | null
   draft: PlanDocument
+  versions: { version: number; draft: PlanDocument; reason: string; created_at: string }[]
+  bindings: { watch_id: string; watch_version: number; version: number }[]
   runs: PlanRun[]
   issues: string[]
   created_at: string
@@ -112,6 +114,14 @@ export interface PlanRequest {
   history: PlanTurn[]
 }
 
+export interface ReportPlan {
+  id: string
+  title: string
+  version: number
+  run_id: string
+  status: RunStatus
+}
+
 export const plansPath = '/monitoring/plans'
 export const planPath = (id: string) => `${plansPath}/${encodeURIComponent(id)}`
 export const plansApi = {
@@ -123,6 +133,13 @@ export const plansApi = {
     put<AttributionPlan>(planPath(id), { expected_revision, draft }),
   trial: (plan: AttributionPlan, pairs: PlanPair[], scope: Record<string, unknown>, version?: number) =>
     post<AttributionPlan>(planPath(plan.id) + '/trial', { expected_revision: plan.revision, pairs, scope, version }),
+  publish: (plan: AttributionPlan, reason: string) => post<AttributionPlan>(
+    planPath(plan.id) + '/publish', { expected_revision: plan.revision, reason }),
+  rollback: (plan: AttributionPlan, version: number, reason: string) => post<AttributionPlan>(
+    planPath(plan.id) + '/rollback', { expected_revision: plan.revision, version, reason }),
+  bind: (plan: AttributionPlan, watch_id: string, watch_version: number, version: number | null) =>
+    post<AttributionPlan>(planPath(plan.id) + '/bind', { expected_revision: plan.revision, watch_id, watch_version, version }),
+  byReport: (runId: string) => get<{ plans: ReportPlan[] }>(plansPath + '/by-report/' + encodeURIComponent(runId)),
   assist: (request: PlanRequest) => post<PlanProposal>(plansPath + '/assist', request),
   extract: (file: File) => {
     const form = new FormData()
