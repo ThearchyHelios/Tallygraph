@@ -254,8 +254,19 @@ await section('页面骨架：页头、标签、地址', async () => {
     await old.close()
     const data = await open('/data')
     const dtabs = await data.page.locator('main [role="tab"]').allInnerTexts()
-    check('/data 有「数据库」「表格」两个标签', dtabs.join('|') === '数据库|表格', dtabs.join(' / '))
+    check('/data 依次列出「数据库」「表格」「业务本体」', dtabs.join('|') === '数据库|表格|业务本体', dtabs.join(' / '))
     check('/data 落到 /data/databases', data.page.url().endsWith('/data/databases'), data.page.url())
+    for (const [key, label] of [['ontology', '业务本体'], ['tables', '表格'], ['databases', '数据库']]) {
+      const tab = data.page.getByRole('tablist', { name: '数据', exact: true }).getByRole('tab', { name: label, exact: true })
+      await tab.click()
+      const panel = data.page.getByRole('tabpanel', { name: label, exact: true })
+      check(`切到「${label}」后地址、选中标签和面板一致`, await until(async () =>
+        new URL(data.page.url()).pathname === `/data/${key}` && await tab.getAttribute('aria-selected') === 'true'
+        && await panel.isVisible() && await panel.getAttribute('id') === await tab.getAttribute('aria-controls')), data.page.url())
+      if (key === 'ontology') check('业务本体面板展示图谱和新建实体入口', await panel.locator('[data-catalog-entities-view]').isVisible()
+        && await panel.locator('[data-entity-new]').isVisible())
+    }
+    check('切换数据标签没有运行时报错', data.errors.length === 0, data.errors[0] ?? '')
     await data.close()
   }
 })
@@ -2422,6 +2433,16 @@ await section('数据 · 表格：按配方导入', async () => {
   const recipeSrc = recipeSource('check-manage-recipe', 'zz_recipe_card')
   const aiSrc = recipeSource('check-manage-ai', 'zz_ai_offer', { import_mode: 'simple', open_staging: { id: 'stg-ai', kind: 'switch', status: 'drafting', created_at: ago(60_000) } })
   const aiOffSrc = recipeSource('check-manage-ai-off', 'zz_ai_unavailable', { import_mode: 'simple', open_staging: { id: 'stg-ai-off', kind: 'switch', status: 'drafting', created_at: ago(60_000) } })
+  // AI 起草先返回任务，配方和用量随该任务的完成事件到达。
+  const draftJobs = new Map()
+  const draftJob = (id, { result, error }) => {
+    const job = { job_id: id, kind: 'table_draft_ai', title: '表格配方 AI 起草', status: 'queued',
+      dedupe_key: 'table_draft_ai:stg-ai', href: '/data/tables', phase: '排队中', progress_pct: 5,
+      done_items: 0, total_items: 0, meta: { staging_id: 'stg-ai' }, created_at: ago(0) }
+    draftJobs.set(id, { ...job, status: error ? 'failed' : 'succeeded', phase: error || '已完成',
+      error, result, progress_pct: error ? 25 : 100, finished_at: ago(0) })
+    return json(job, 202)
+  }
   const PREVIEW = { text: '## 工作表「客流汇总」 已用区域 B2:AG30，非空格 771\n合并：B2:AG2、B3:AG3\n数字（只有类型）：\n  C5:AG7 整数', chars: 66, sha256: 'f'.repeat(64), model: '检查脚本模型', provider: '检查脚本接入' }
   const { page, sent, natives, errors, close } = await open('/data/tables', {
     recordForms: true,
@@ -2432,6 +2453,13 @@ await section('数据 · 表格：按配方导入', async () => {
       [/^POST \/datasources\/imports\/stage$/, take('stage')],
       [/^GET \/datasources\/imports\/[^/]+\/draft-ai\/preview$/, take('preview')],
       [/^POST \/datasources\/imports\/[^/]+\/draft-ai$/, take('draftAi')],
+      [/^GET \/jobs\/check-draft-[^/]+\/events$/, (route, { url }) => {
+        const job = draftJobs.get(url.pathname.split('/').at(-2))
+        if (!job) return json({ detail: '找不到起草任务' }, 404)(route)
+        const type = job.error ? 'job.failed' : 'job.completed'
+        const event = { seq: 1, type, data: { job, error: job.error } }
+        return route.fulfill({ contentType: 'text/event-stream', body: `event: ${type}\ndata: ${JSON.stringify(event)}\n\n` })
+      }],
       [/^GET \/datasources\/imports\/[^/]+$/, take('get')],
       [/^POST \/datasources\/imports\/[^/]+\/answers$/, take('answers')],
       [/^PUT \/datasources\/imports\/[^/]+\/recipe$/, take('recipe')],
@@ -2810,8 +2838,8 @@ await section('数据 · 表格：按配方导入', async () => {
   await page.waitForTimeout(250)
   check('……点「取消」不发 POST', count('/draft-ai$') === 0 && await consent.count() === 0)
   replies.preview.push(json(PREVIEW))
-  replies.draftAi.push((route) => json({ ...aiStaging(), recipe: FLOW_RECIPE, recipe_origin: 'ai',
-    ai_draft: { draft: { recipe: FLOW_RECIPE, complete: true, origin: 'ai' }, usage: [], attempts: 2, total_tokens: 4300, cost_usd: 0.012, error: null } })(route))
+  replies.draftAi.push(draftJob('check-draft-success', { result: { ...aiStaging(), recipe: FLOW_RECIPE, recipe_origin: 'ai',
+    ai_draft: { draft: { recipe: FLOW_RECIPE, complete: true, origin: 'ai' }, usage: [], attempts: 2, total_tokens: 4300, cost_usd: 0.012, error: null } } }))
   await offer.getByRole('button').click()
   await consent.waitFor({ timeout: 4000 }).catch(() => {})
   await dialog(page).getByRole('button', { name: '同意并发送' }).click()
@@ -2821,7 +2849,17 @@ await section('数据 · 表格：按配方导入', async () => {
         ai1?.body?.consent === true && ai1?.body?.preview_sha256 === PREVIEW.sha256, JSON.stringify(ai1?.body ?? {}))
   const usage = page.locator('[data-ai-usage]')
   await usage.waitFor({ timeout: 4000 }).catch(() => {})
+  check('同意后提交后台任务并订阅返回的任务编号', ai1?.url.endsWith('/draft-ai?background=true')
+        && count('^GET /jobs/check-draft-success/events$') > 0, ai1?.url)
   check('……成功后显示用了多少 token', (await usage.innerText().catch(() => '')).includes('4,300 token'))
+  replies.preview.push(json(PREVIEW))
+  const changed = '要发送的内容或接收它的模型与查看时不同（原件、设置或助手的模型有变化），请重新查看后再同意'
+  replies.draftAi.push(draftJob('check-draft-stale', { error: changed }))
+  await offer.getByRole('button').click()
+  await dialog(page).getByRole('button', { name: '同意并发送' }).click()
+  check('后台任务因预览过期失败后，显示重看提示并可以再次预览', await until(async () =>
+    (await page.locator('[data-ai-error]').innerText().catch(() => '')).trim() === changed
+    && await offer.getByRole('button').isEnabled()))
   replies.preview.push(json(PREVIEW))
   // 没有工作配方（recipe: null）时服务端的下一步是「粘贴一份完整的配方」：界面照写原话，不再另补「请在配方面板中填写」
   replies.draftAi.push(coded(502, 'ai_failed', 'AI 未能起草出合法的配方。可以重试，或在配方面板中粘贴一份完整的配方'))
