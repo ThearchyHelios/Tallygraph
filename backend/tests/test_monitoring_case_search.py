@@ -121,6 +121,43 @@ async def test_source_correction_blocks_publication_and_recall(draft_case):
     assert (await act(admin, published, "retire")).status_code in (404, 409)
 
 
+@pytest.mark.parametrize("action", ["resolve", "close"])
+async def test_closing_incident_preserves_review_until_reopened(draft_case, action):
+    case, admin, author, _, draft = draft_case
+    incident = await case.incident()
+    path = ROUTE + f"/incidents/{incident.id}/actions"
+    closed = await author.post(path, json={
+        "expected_revision": incident.revision, "action": action, "reason": "处置完成，已交接",
+    })
+    assert closed.is_success and closed.json()["state"] == "closed"
+    queue = await get_cases(author)
+    assert not queue["sources"]
+    assert queue["items"] == [draft]
+    await approve(admin, author, draft)
+    next_run = await later_run(author, draft["source"])
+    assert (await recall(author, next_run)).json()["items"]
+    reopened = await author.post(path, json={
+        "expected_revision": closed.json()["revision"], "action": "reopen", "reason": "原依据更正",
+    })
+    assert reopened.is_success
+    assert not (await get_cases(author))["items"]
+    assert not (await recall(admin, next_run)).json()["items"]
+
+
+@pytest.mark.parametrize("action", ["resolve", "close"])
+async def test_data_issue_on_closure_stops_method_reuse(draft_case, action):
+    case, admin, author, _, draft = draft_case
+    await approve(admin, author, draft)
+    incident = await case.incident()
+    closed = await author.post(ROUTE + f"/incidents/{incident.id}/actions", json={
+        "expected_revision": incident.revision, "action": action, "reason": "发现口径有误",
+        "data_issue_flag": True,
+    })
+    assert closed.is_success
+    assert not (await get_cases(author))["items"]
+    assert not (await recall(admin, await later_run(author, draft["source"]))).json()["items"]
+
+
 async def test_review_reopened_and_impostor_do_not_reuse_method(draft_case):
     case, admin, author, _, draft = draft_case
     await approve(admin, author, draft)

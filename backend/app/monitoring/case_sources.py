@@ -137,10 +137,12 @@ async def check_dependency(session: AsyncSession, case: CaseRevision, principal:
     if (not event or event.incident_id != inc.id or event.diagnosis_run_id != source["run_id"]
             or event.observation_id != source["observation_id"]):
         raise invisible()
-    superseded = await session.scalar(select(MetricIncidentEvent.id).where(
+    # Resolving the incident closes the work, but leaves the original field
+    # verdict intact. Either way of closing can also flag an invalid source.
+    later = await session.execute(select(MetricIncidentEvent.action, MetricIncidentEvent.meta).where(
         MetricIncidentEvent.incident_id == inc.id, MetricIncidentEvent.id != event.id,
         MetricIncidentEvent.created_at >= event.created_at,
-        MetricIncidentEvent.action.in_(("confirm", "reject", "reopen", "resolve", "ack")),
-    ).limit(1))
-    if superseded:
+        MetricIncidentEvent.action.in_(("confirm", "reject", "reopen", "resolve", "close", "ack")),
+    ))
+    if any(action not in ("resolve", "close") or meta.get("data_issue_flag") for action, meta in later):
         raise conflict()

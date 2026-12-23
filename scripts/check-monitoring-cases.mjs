@@ -97,6 +97,22 @@ try {
   assert.equal(await card.getByRole('link', { name: /原报告/ }).getAttribute('href'), '/monitoring/checks/' + run)
   await card.screenshot({ path: join(out, 'draft.png') })
   log.retried = log.keyboard = log.persisted = true
+  // Close the incident through the ordinary review record before submitting
+  // the method. Completion of the work does not retract the field finding.
+  await page.locator('a[href="/monitoring/incidents/' + draft.source.incident_id + '"]').first().click()
+  // The previous page has a filter with the same value while the new route loads.
+  await button(page, '提交人工复核意见').waitFor()
+  await page.locator('select').filter({ has: page.locator('option[value="resolve"]') }).selectOption('resolve')
+  await page.getByPlaceholder(/现场已核对原始单据与事件记录/).fill('已完成处置，保留复核依据')
+  const closed = page.waitForResponse(r => r.url().endsWith('/incidents/' + draft.source.incident_id + '/actions'))
+  await button(page, '提交人工复核意见').click()
+  const closedResponse = await closed
+  assert.equal(closedResponse.request().postDataJSON().action, 'resolve')
+  assert.equal((await closedResponse.json()).state, 'closed')
+  await page.getByRole('navigation', { name: '智能监控子导航' }).getByRole('link', { name: '复核记录' }).click()
+  await card.waitFor()
+  assert(await start.isDisabled())
+  log.preservedOnClosure = true
   const decide = async (p, action, reason) => {
     await button(p, action).click()
     const decision = p.getByRole('dialog')
