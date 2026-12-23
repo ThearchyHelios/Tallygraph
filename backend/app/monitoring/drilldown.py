@@ -813,11 +813,14 @@ async def _ratio_drilldown_via_spec(
     ded_by_p_slice: dict[tuple[str, str], Fraction] = {}
     unallocated_ded_by_period: dict[str, Fraction] | None = None
     if spec.deduction_table and spec.deduction_period_column and spec.deduction_amount_sql:
-        ded_dim_col = (
-            spec.deduction_scope_columns.get(dim_key)
-            or (spec.sub_grain_column if dim_key in ("shift", spec.sub_grain_column) else None)
-            or fact_dim_col
-        )
+        # A supplied mapping defines which loss dimensions can be attributed.
+        # Older specs without one share the fact table's column names.
+        if spec.deduction_scope_columns:
+            ded_dim_col = spec.deduction_scope_columns.get(dim_key) or spec.deduction_scope_columns.get(fact_dim_col)
+        else:
+            ded_dim_col = (
+                spec.sub_grain_column if dim_key in ("shift", spec.sub_grain_column) else None
+            ) or fact_dim_col
         q_ded = _format_table_ref(source, spec.deduction_table)
         q_dp = _format_col_ref(source, spec.deduction_table, f"b.{spec.deduction_period_column}")
         dp_bucket = _date_bucket_expr(q_dp, grain, source.kind, temporal_kind="text")
@@ -834,21 +837,24 @@ async def _ratio_drilldown_via_spec(
             join_cf = f" LEFT JOIN {q_cf} cf ON {q_cfk} = {q_bfk}"
 
         slice_ded_ok = False
-        try:
-            _validate_column_identifier(ded_dim_col, field="drilldown.ded_dim_col")
-            q_ddim = _format_col_ref(source, spec.deduction_table, f"b.{ded_dim_col}")
-            d_sql = (
-                f"SELECT {dp_bucket} AS _p, {q_ddim} AS _slice, COALESCE({spec.deduction_amount_sql}, 0) AS _ded "
-                f"FROM {q_ded} b{join_cf} WHERE {' AND '.join(ded_where)} GROUP BY {dp_bucket}, {q_ddim}"
-            )
-            checked_d = guard_check(d_sql, readonly=True, dialect=source.kind, source_name=source.name)
-            d_res = await run_query(source, checked_d, limits=QueryLimits(timeout_seconds=15, max_rows=300))
-            for dr in d_res.rows or []:
-                if dr and dr[0] is not None and dr[1] is not None and dr[2] is not None:
-                    ded_by_p_slice[(str(dr[0]).strip(), str(dr[1]).strip())] = Fraction(str(dr[2]))
-            slice_ded_ok = True
-        except Exception:  # noqa: BLE001
-            slice_ded_ok = False
+        if ded_dim_col:
+            try:
+                _validate_column_identifier(ded_dim_col, field="drilldown.ded_dim_col")
+                q_ddim = _format_col_ref(source, spec.deduction_table, f"b.{ded_dim_col}")
+                d_sql = (
+                    f"SELECT {dp_bucket} AS _p, {q_ddim} AS _slice, COALESCE({spec.deduction_amount_sql}, 0) AS _ded "
+                    f"FROM {q_ded} b{join_cf} WHERE {' AND '.join(ded_where)} GROUP BY {dp_bucket}, {q_ddim}"
+                )
+                checked_d = guard_check(d_sql, readonly=True, dialect=source.kind, source_name=source.name)
+                d_res = await run_query(source, checked_d, limits=QueryLimits(timeout_seconds=15, max_rows=300))
+                ded_by_p_slice = {
+                    (str(dr[0]).strip(), str(dr[1]).strip()): Fraction(str(dr[2]))
+                    for dr in d_res.rows or []
+                    if dr and dr[0] is not None and dr[1] is not None and dr[2] is not None
+                }
+                slice_ded_ok = True
+            except Exception:  # noqa: BLE001
+                slice_ded_ok = False
 
         if not slice_ded_ok:
             # Exact algebraic decomposition when deduction table is recorded at parent grain (e.g. daily line scrap
@@ -937,7 +943,7 @@ async def _ratio_drilldown_via_spec(
             "contribution_unit": contrib_unit,
             "allocated_to_slices": False,
             "note": (
-                f"扣减/报废项按父层日级汇总记录，缺少「{dim_label}」归属列，未强行分摊到单个切片；"
+                f"当前口径无法按「{dim_label}」确认扣减归属，扣减量按父层汇总，未分摊到单个切片。"
                 f"两期扣减分别为 {float(ded_b):g} 与 {float(ded_t):g}，对总变化的净影响为 {_r2(unalloc_ded_contrib):+.2f} {contrib_unit}。"
             ),
         }
