@@ -600,7 +600,18 @@ await section('3. 问数据：点击 [[h:H1]] 打开源健康核查证据链，�
     },
   }
 
+  const escalatedAnswer = '跨源核查发现结算库仍未同步，请先核对数据时效。'
   const { page, calls } = await openPage('/chat/conv-ont', async (method, p) => {
+    if (method === 'GET' && p === '/jobs') return { json: { jobs: [] } }
+    if (method === 'GET' && p === `/chat/turns/${savedTurn.id}/attribution-context`) {
+      // 有查询和复核告警，但没有匹配到可自动归因的指标。
+      return { json: {
+        turn_id: savedTurn.id, run_id: savedTurn.run_id, has_queries: true, query_count: 1,
+        candidate_metric: null, available_metrics: [], anomaly_hint: null, suggest_attribution: false,
+        attribution_trees: [], decisions: [], audits: [], solidified_workflow: null,
+        pending_topology: { entity_candidates: 0, metric_links: 0, total: 0 },
+      } }
+    }
     if (method === 'GET' && p === '/conversations') {
       return {
         json: [{
@@ -685,15 +696,21 @@ await section('3. 问数据：点击 [[h:H1]] 打开源健康核查证据链，�
       }
     }
     if (method === 'POST' && p === '/chat/turns') {
+      const job = { status: 'running', stage: 'build', mode: 'escalate', attempt: 1, attempt_seq: 4,
+        last_seq: 4, run_id: null, error: null }
       return {
-        json: {
-          turn: { ...clone(savedTurn), status: 'running' },
-          job: { id: 'job-esc-1', turn_id: 'turn-ont-1', status: 'running', phase: 'planning', attempt_seq: 1 },
-        },
+        status: 202,
+        json: { turn_id: savedTurn.id, turn: { ...clone(savedTurn), status: 'running', job } },
       }
     }
     if (method === 'GET' && p === '/chat/turns/turn-ont-1/stream') {
-      return { json: [] }
+      const turn = { ...savedTurn, answer: escalatedAnswer, review: null, meta: {}, run_id: null, graph: null }
+      const events = [
+        { seq: 4, type: 'turn.attempt', ts: Date.now() / 1000, data: { mode: 'escalate' } },
+        { seq: 5, type: 'end', ts: Date.now() / 1000, data: { outcome: 'done', turn } },
+        { type: 'stream.end', status: 'succeeded', data: { status: 'succeeded' } },
+      ]
+      return { contentType: 'text/event-stream', body: events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join('') }
     }
     return null
   })
@@ -733,6 +750,10 @@ await section('3. 问数据：点击 [[h:H1]] 打开源健康核查证据链，�
       && turnCall?.body?.mode === 'escalate',
     JSON.stringify(turnCall?.body),
   )
+  check('沿原轮次订阅这次排查的事件并显示返回的答复',
+    await until(() => page.getByText(escalatedAnswer, { exact: true }).isVisible())
+      && calls.some((c) => c.method === 'GET' && c.path === `/chat/turns/${savedTurn.id}/stream`
+        && new URLSearchParams(c.search).get('after') === '3'))
 })
 
 // ================================================================ 4 设置页：问数异常自动跨源排查偏好
