@@ -534,8 +534,7 @@ async def test_masks_follow_the_latest_settings_table_by_table(client, make_sour
 
 
 class InFlight:
-    """记下同一时刻最多有几条查询在业务库上、每个执行者（一张表在一个执行者里做完）同时最多几条。每条稍等一下，让同时
-    剖析的几张表真能叠在一起。"""
+    """记录整个剖析任务和每个执行者发往业务库的查询并发峰值。"""
 
     def __init__(self, real) -> None:
         self.real = real
@@ -550,7 +549,6 @@ class InFlight:
         self.most = max(self.most, self.now)
         self.most_per_runner = max(self.most_per_runner, self.by_runner[me])
         try:
-            await asyncio.sleep(0.005)
             return await self.real(source, sql, limits=limits)
         finally:
             self.now -= 1
@@ -592,9 +590,19 @@ async def _waiting(hold: Hold, n: int) -> None:
 async def test_queries_in_flight_never_exceed_the_tables_side_by_side(client, make_source, scenic_db, monkeypatch,
                                                                       width):
     sid = await make_source(scenic_db, options=_on(table_concurrency=width), draft=["visits", "orders"])
-    flight = InFlight(data_engine.run_query)
+    # 各张表启动前要分别重读设置。让首批查询都到达业务库边界再放行，
+    # 避免前一张表已经查完、后一张表还在读设置时低估可用并发。
+    hold = Hold(data_engine.run_query)
+    flight = InFlight(hold)
     monkeypatch.setattr(data_engine, "run_query", flight)
-    job = await _profile(client, sid, ["visits", "orders", "channels", "members", "gates"])
+    response = await _start(client, sid, ["visits", "orders", "channels", "members", "gates"])
+    assert response.status_code == 202, response.text
+    try:
+        await _waiting(hold, width)
+        assert hold.waiting == width
+    finally:
+        hold.release.set()
+    job = await _finished(client, sid, response.json()["job"]["id"])
     assert job["status"] == "succeeded" and job["settings"]["table_concurrency"] == width
     assert flight.most == width, "同一时刻对业务库的查询最多同时剖析的表数那么多条"
     assert flight.most_per_runner == 1, "每张表的查询仍一条一条发"
