@@ -983,7 +983,7 @@ MAIL_TEST_NO_ADDRESS = "mail_test_no_address"
 def _hidden_groups() -> tuple[str, ...]:
     from app.auth import SETTING_KEY as AUTH_KEY
 
-    return (AUTH_KEY,)
+    return (AUTH_KEY, "watch_preferences")
 
 
 def _mail_public(stored: Any) -> dict[str, Any]:

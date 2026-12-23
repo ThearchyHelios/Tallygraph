@@ -75,3 +75,11 @@ Review assignments, incidents, modeling confirmations and definition reviews in 
 Select a target when a turn includes several metrics. The server checks the sealed queries, current authorization and metric versions. The menu shows both comparison dates. Daily results compare the final day with the preceding day. Complete weeks or months compare the last period with its predecessor. Ask again for a complete period if the end is partial. Check the object filter as well.
 
 Unknown targets, changed periods and stale definitions stop the operation. Observation-only cards retain dates without unverified contribution claims. Ask for two measures, follow up for the next day and investigate the second measure. Check the target and dates against the selection.
+
+## Organization settings, health and batch edits
+
+Builders can review authorized watches and health in Management. Administrators preview and save recommended check times, time zone, query count, timeout and model call limits. Opt in to those settings and override individual values. Unselected settings remain intact. Filters apply to the loaded pages of twenty watches each.
+
+Select up to fifty drafts. Review previous and proposed values, scope and checks per run. The batch commits together without creating versions, starting schedules or sending notifications. A stale revision requires a fresh preview. Review the last ten batches and undo drafts without later changes. Create a version, replay and activate each watch separately.
+
+Start with two timeouts of 45 seconds, recommend 70 seconds and override to 55. Preview, save, reopen and undo. Both should return to 45 seconds. An intervening edit to one draft must block the entire batch.

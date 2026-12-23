@@ -116,7 +116,7 @@ function Management({admin}: {admin: boolean}) {
       ['/ledger/calibers', '指标管理'], ['/ledger/drafts', '口径草稿'],
     ]} />
     <Tools title="监控与分析" icon={BellRing} links={[
-      ['/monitoring/watches', '管理监控'], ['/monitoring/plans', '归因方案'],
+      ['/monitoring/watches', '管理监控'], ['/monitoring/maintenance', '批量维护监控'], ['/monitoring/plans', '归因方案'],
       ['/monitoring/reviews', '复核记录'], ['/decisions', '决策'],
     ]} />
     <Tools title="发布与运行" icon={Workflow} links={[

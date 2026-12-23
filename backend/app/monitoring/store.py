@@ -685,7 +685,11 @@ async def list_watches(
     if owner:
         stmt = stmt.where(MetricWatch.owner == owner)
     if cursor:
-        stmt = stmt.where(MetricWatch.id < cursor)
+        anchor = await session.scalar(stmt.with_only_columns(MetricWatch.created_at).where(MetricWatch.id == cursor))
+        if anchor is None:
+            return {"items": [], "next_cursor": None, "has_more": False}
+        stmt = stmt.where((MetricWatch.created_at < anchor) |
+                          ((MetricWatch.created_at == anchor) & (MetricWatch.id < cursor)))
     stmt = stmt.order_by(desc(MetricWatch.created_at), desc(MetricWatch.id)).limit(max(1, min(limit, 200)) + 1)
     rows = list((await session.execute(stmt)).scalars().all())
     has_more = len(rows) > limit

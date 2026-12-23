@@ -38,7 +38,7 @@ from app.api import semantic_metrics as semantic_metrics_api
 # 指标可信核对与单次自主归因：独立于问数据轮次的显式主体检查与归因接口
 from app.api import monitoring as monitoring_api
 from app.api import monitoring_cases, monitoring_plans
-from app.api import monitoring_investigations
+from app.api import monitoring_investigations, monitoring_maintenance
 from app.api import monitoring_scenarios
 # AI 业务建模与日常维护中心：多文档联合理解、业务确认队列、独立对账发布与三路差异维护
 from app.api import modeling as modeling_api
@@ -511,6 +511,7 @@ for router, guard in (
     (semantic_metrics_api.router, _BUILDER),
     # 指标可信核对与单次自主归因：接口内部按显式主体与数据源授权核验
     (monitoring_api.router, _USER),
+    (monitoring_maintenance.router, _USER),
     (monitoring_cases.router, _BUILDER),
     (monitoring_plans.router, _BUILDER),
     (monitoring_investigations.router, _BUILDER),

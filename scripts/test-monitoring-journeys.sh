@@ -54,6 +54,7 @@ cd backend
 "$PY" -m pytest -o addopts= -v --tb=short -rs --junitxml="$reports/junit.xml" \
   tests/test_modeling_sources_browser.py tests/test_domain_ui_browser.py \
   tests/test_modeling_metric_target.py::test_card_to_model_and_watch_in_browser \
+  tests/test_watch_maintenance.py::test_watch_maintenance_browser \
   tests/test_work_page_browser.py::test_role_work_page_in_browser \
   tests/test_metric_directory_browser.py::test_metric_directory_in_browser \
   tests/test_definition_guide.py::test_reader_compares_definitions_in_browser \
@@ -88,6 +89,9 @@ required = [
     *(f"modeling/work/{industry}/{file}"
       for industry in ("retail", "subscriptions", "support")
       for file in ("daily.png", "professional.png", "management.png", "partial.png", "result.json")),
+    *(f"modeling/maintenance/{industry}/{file}"
+      for industry in ("retail", "subscriptions", "support")
+      for file in ("preview.png", "saved.png", "restored.png", "result.json")),
     "weekly/weekly.md",
     "weekly/retry.png",
     "weekly/continued.png",

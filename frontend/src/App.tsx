@@ -42,6 +42,7 @@ const WorksheetView = lazy(() => import('./pages/decisions/WorksheetView').then(
 const DecisionDetail = lazy(() => import('./pages/decisions/DecisionDetail').then((module) => ({ default: module.DecisionDetail })))
 const ModelLibrary = lazy(() => import('./pages/decisions/ModelLibrary').then((module) => ({ default: module.ModelLibrary })))
 const MonitoringBriefingPage = lazy(() => import('./pages/monitoring/MonitoringBriefingPage').then((module) => ({ default: module.MonitoringBriefingPage })))
+const MonitoringMaintenancePage = lazy(() => import('./pages/monitoring/MonitoringMaintenancePage').then(m => ({ default: m.MonitoringMaintenancePage })))
 const MonitoringWatchesPage = lazy(() => import('./pages/monitoring/MonitoringWatchesPage').then((module) => ({ default: module.MonitoringWatchesPage })))
 const MonitoringReplayPage = lazy(() => import('./pages/monitoring/MonitoringReplayPage').then((module) => ({ default: module.MonitoringReplayPage })))
 const MonitoringIncidentsPage = lazy(() => import('./pages/monitoring/MonitoringIncidentsPage').then((module) => ({ default: module.MonitoringIncidentsPage })))
@@ -341,6 +342,7 @@ async function loadShellComponent(): Promise<{ default: ComponentType }> {
                 <Route path="/decisions/:decisionId" element={<DecisionDetail />} />
                 {/* 智能监控：经营简报、指标跟踪、历史回放、异常中心、归因分析详情、复核记录与分析周报 */}
                 <Route path="/monitoring" element={<MonitoringBriefingPage />} />
+                <Route path="/monitoring/maintenance" element={<MonitoringMaintenancePage />} />
                 <Route path="/monitoring/watches" element={<MonitoringWatchesPage />} />
                 <Route path="/monitoring/watches/:watchId/replay" element={<MonitoringReplayPage />} />
                 <Route path="/monitoring/incidents" element={<MonitoringIncidentsPage />} />
