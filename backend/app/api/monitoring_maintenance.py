@@ -16,7 +16,7 @@ from app.db.base import get_session, utcnow
 from app.db.models import AuditEvent, Setting
 from app.db.models_monitoring import MetricWatch
 from app.monitoring.evaluator import opt_int
-from app.monitoring.store import get_watch_health, list_watches
+from app.monitoring.store import get_watches_health, list_watches
 from app.monitoring.watch_access import visible_watch_ids
 from app.monitoring.watch_context import merge_watch_config
 from app.scheduler import cron
@@ -97,9 +97,12 @@ async def overview(cursor: str | None = None, limit: int = Query(20, ge=1, le=50
     deps.ensure_role("builder")
     ids = await visible_watch_ids(session, deps.current_principal())
     data = await list_watches(session, visible_ids=ids, cursor=cursor, limit=limit)
+    statuses = await get_watches_health(session, [watch["id"] for watch in data["items"]])
     items = []
     for watch in data["items"]:
-        health = await get_watch_health(session, watch["id"])
+        health = statuses.get(watch["id"])
+        if health is None:
+            raise HTTPException(409, STALE)
         items.append({
             **{key: watch[key] for key in ("id", "name", "owner", "state", "revision", "active_version",
                                             "latest_version", "last_checked_at")},

@@ -13,7 +13,7 @@ import hashlib
 import json
 from typing import Any
 
-from sqlalchemy import case, delete, desc, func, select, update
+from sqlalchemy import case, delete, desc, func, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.monitoring.watch_access import BOUNDARY, freeze_access
@@ -22,6 +22,7 @@ from app.data.semantic_metrics import MetricNotFound, get_metric
 from app.semantics.windows import period_lag, settled_cron
 from app.db.base import new_id, utcnow
 from app.db.models import DataSource
+from app.db.models_metrics import SemanticMetric
 from app.db.models_monitoring import (
     MetricIncident,
     MetricObservation,
@@ -1377,19 +1378,71 @@ async def list_watch_observations(
 
 async def get_watch_health(session: AsyncSession, watch_id: str) -> dict[str, Any]:
     """Compute operational health summary for a watch (drift, quality pass rate, pending/failed jobs, active incidents)."""
-    watch = await session.get(MetricWatch, watch_id)
-    if watch is None:
+    results = await get_watches_health(session, [watch_id])
+    if watch_id not in results:
         raise ValueError(f"找不到监控任务「{watch_id}」")
+    return results[watch_id]
 
-    active_ver_num = watch.active_version or watch.latest_version
+
+async def get_watches_health(session: AsyncSession, watch_ids: Sequence[str]) -> dict[str, dict[str, Any]]:
+    """Read only the selected page, using active versions even when a newer draft exists."""
+    from app.monitoring.schedule_coverage import schedule_health_many
+
+    if not watch_ids:
+        return {}
+    watches = list(await session.scalars(select(MetricWatch).where(MetricWatch.id.in_(watch_ids))))
+    selected = [(w.id, w.active_version or w.latest_version) for w in watches]
     obs = MetricObservation
-    dimensions = (obs.gate_status, obs.diagnosis_status, obs.trust_level)
-    counts = (await session.execute(
-        select(*dimensions, func.count()).where(
-            obs.watch_id == watch_id, obs.version == active_ver_num,
-            obs.is_replay.is_(False), obs.is_superseded.is_(False),
-        ).group_by(*dimensions)
-    )).all()
+    dimensions = (obs.watch_id, obs.gate_status, obs.diagnosis_status, obs.trust_level)
+    by_watch: dict[str, list] = {}
+    for wid, *counts in await session.execute(select(*dimensions, func.count()).where(
+        tuple_(obs.watch_id, obs.version).in_(selected),
+        obs.is_replay.is_(False), obs.is_superseded.is_(False),
+    ).group_by(*dimensions)):
+        by_watch.setdefault(wid, []).append(counts)
+    incident = MetricIncident
+    incidents = {row[0]: row[1:] for row in await session.execute(
+        select(incident.watch_id, *(func.count(case((condition(), 1))) for condition in (
+            active_condition, review_condition, followup_condition,
+        ))).where(tuple_(incident.watch_id, incident.watch_version).in_(selected)).group_by(incident.watch_id)
+    )}
+    version = MetricWatchVersion
+    versions = {v.watch_id: v for v in await session.scalars(select(version).where(
+        tuple_(version.watch_id, version.version).in_([(wid, n) for wid, n in selected if n])))}
+    drifted = await _drifted_watches(session, versions)
+    coverage = await schedule_health_many(session, watches, versions)
+    return {
+        w.id: _health_summary(w, by_watch.get(w.id, []), incidents.get(w.id, (0, 0, 0)),
+                              w.id in drifted, coverage[w.id])
+        for w in watches
+    }
+
+
+async def _drifted_watches(session: AsyncSession, versions: dict[str, MetricWatchVersion]) -> set[str]:
+    if not versions:
+        return set()
+    # The version stores the canonical metric key. A missing metric cannot be
+    # substituted with a similarly named one. Reuse each timezone-specific snapshot.
+    keys = {v.metric_key for v in versions.values()}
+    metrics = {m.key: m for m in await session.scalars(select(SemanticMetric).where(SemanticMetric.key.in_(keys)))}
+    entities = await list_entities(session)
+    hashes: dict[tuple[str, str], str | None] = {}
+    drifted = set()
+    for wid, ver in versions.items():
+        key = (ver.metric_key, ver.timezone)
+        if key not in hashes:
+            try:
+                snapshot = snapshot_metric_definition(metrics[ver.metric_key], entities=entities, timezone_name=ver.timezone)
+                hashes[key] = snapshot.definition_hash
+            except Exception:  # A missing or no longer interpretable definition only affects this metric.
+                hashes[key] = None
+        if hashes[key] != ver.definition_hash:
+            drifted.add(wid)
+    return drifted
+
+
+def _health_summary(watch: MetricWatch, counts: list, incidents: tuple, definition_drifted: bool,
+                    coverage: dict[str, Any]) -> dict[str, Any]:
     total = 0
     by_gate: dict[str, int] = {}
     by_diag: dict[str, int] = {}
@@ -1400,34 +1453,7 @@ async def get_watch_health(session: AsyncSession, watch_id: str) -> dict[str, An
         by_diag[diagnosis] = by_diag.get(diagnosis, 0) + count
         by_trust[trust] = by_trust.get(trust, 0) + count
 
-    active_inc_cnt, review_cnt, followup_cnt = (await session.execute(
-        select(*(func.count(case((condition(), 1))) for condition in (
-            active_condition, review_condition, followup_condition,
-        ))).where(
-            MetricIncident.watch_id == watch_id, MetricIncident.watch_version == active_ver_num,
-        )
-    )).one()
-
-    ver_row = None
-    definition_drifted = False
-    if active_ver_num:
-        ver_row = (
-            await session.execute(
-                select(MetricWatchVersion).where(
-                    MetricWatchVersion.watch_id == watch_id,
-                    MetricWatchVersion.version == active_ver_num,
-                )
-            )
-        ).scalar_one_or_none()
-        if ver_row is not None:
-            try:
-                metric = await get_metric(session, ver_row.metric_key)
-                all_entities = await list_entities(session)
-                cur_snap = snapshot_metric_definition(metric, entities=all_entities, timezone_name=ver_row.timezone)
-                definition_drifted = cur_snap.definition_hash != ver_row.definition_hash
-            except Exception:  # noqa: BLE001
-                definition_drifted = True
-
+    active_inc_cnt, review_cnt, followup_cnt = incidents
     quality_blocked_cnt = (
         by_gate.get("data_quality_blocked", 0)
         + by_gate.get("missing_data", 0)
@@ -1435,9 +1461,6 @@ async def get_watch_health(session: AsyncSession, watch_id: str) -> dict[str, An
         + by_gate.get("source_unavailable", 0)
         + by_gate.get("permission_revoked", 0)
     )
-    from app.monitoring.schedule_coverage import schedule_health
-
-    coverage = await schedule_health(session, watch, ver_row)
     healthy = (
         not definition_drifted
         and not watch.last_error

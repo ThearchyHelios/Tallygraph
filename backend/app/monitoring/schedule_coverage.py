@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import and_, case, func, or_, select, update
+from sqlalchemy import and_, case, func, or_, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
@@ -239,11 +239,62 @@ async def run_claim(claim: ScheduleClaim, due_at: datetime, execute_check) -> No
 
 
 async def schedule_health(session: AsyncSession, watch: MetricWatch, ver: MetricWatchVersion | None) -> dict[str, Any]:
-    """Reconcile every recorded object slot against its current effective observation."""
+    return (await schedule_health_many(session, [watch], {watch.id: ver} if ver else {}))[watch.id]
+
+
+async def schedule_health_many(
+    session: AsyncSession, watches: list[MetricWatch], versions: dict[str, MetricWatchVersion],
+) -> dict[str, dict[str, Any]]:
+    """Reconcile the selected versions, retaining a separate detail limit per watch."""
+    selected = [(w.id, versions[w.id].version) for w in watches if w.id in versions]
+    if not selected:
+        return {w.id: _coverage(w, None, None, None, []) for w in watches}
+    progress = {p.watch_id: p for p in await session.scalars(select(Progress).where(
+        tuple_(Progress.watch_id, Progress.version).in_(selected)))}
+    records = (
+        select(Period, Observation.gate_status).select_from(Period)
+        .outerjoin(Observation, and_(
+            Observation.watch_id == Period.watch_id, Observation.version == Period.version,
+            Observation.scope_hash == Period.scope_hash, Observation.period_end == Period.period_end,
+            Observation.is_replay.is_(False), Observation.is_superseded.is_(False),
+        ))
+        .where(tuple_(Period.watch_id, Period.version).in_(selected))
+    )
+    # Calendar exclusions are per day. Checked rows are per (day, subject).
+    missing = and_(Period.kind != "skipped", Observation.id.is_(None))
+    stats = {row[0]: row[1:] for row in await session.execute(records.with_only_columns(
+        Period.watch_id, func.count(), func.count(case((Period.kind == "skipped", 1))),
+        func.count(case((missing, 1))),
+        func.count(func.distinct(case((Period.kind == "gap_backfill", Period.period_end)))),
+        func.max(case((Period.kind != "skipped", Period.period_end))),
+    ).group_by(Period.watch_id))}
+    # Keep missing records first and calculate the original check time only
+    # for records that will actually be displayed.
+    ranked = records.add_columns(func.row_number().over(
+        partition_by=Period.watch_id,
+        order_by=(case((missing, 0), else_=1), Period.period_end.desc(), Period.scope_hash),
+    ).label("position")).subquery()
+    slot = aliased(Period, ranked)
+    prior = aliased(Observation)
+    first_observed = select(func.min(prior.observed_at)).where(
+        prior.watch_id == slot.watch_id, prior.version == slot.version,
+        prior.period_end == slot.period_end, prior.scope_hash == slot.scope_hash,
+        prior.is_replay.is_(False),
+    ).correlate(slot).scalar_subquery()
+    details = select(slot, ranked.c.gate_status, func.coalesce(slot.checked_at, first_observed)).where(
+        ranked.c.position <= DETAIL_LIMIT).order_by(slot.watch_id, ranked.c.position)
+    grouped: dict[str, list] = {}
+    for row in await session.execute(details):
+        grouped.setdefault(row[0].watch_id, []).append(row)
+    return {
+        w.id: _coverage(w, versions.get(w.id), progress.get(w.id), stats.get(w.id), grouped.get(w.id, []))
+        for w in watches
+    }
+
+
+def _coverage(watch: MetricWatch, ver: MetricWatchVersion | None, progress: Progress | None,
+              stats: tuple | None, rows: list) -> dict[str, Any]:
     version = ver.version if ver else None
-    progress = await session.get(Progress, watch.id)
-    if progress and progress.version != version:
-        progress = None
     due = watch.next_check_at
     # A scheduler driven by an external clock supplies its own as-of instant.
     now = utcnow() if settings.scheduler or not progress else progress.as_of
@@ -254,33 +305,7 @@ async def schedule_health(session: AsyncSession, watch: MetricWatch, ver: Metric
             pending_from, _ = settled_period(ver, due)
         except ValueError:
             pass  # The error state below still exposes the invalid calendar and due time.
-    records = (
-        select(Period, Observation.gate_status).select_from(Period)
-        .outerjoin(Observation, and_(
-            Observation.watch_id == Period.watch_id, Observation.version == Period.version,
-            Observation.scope_hash == Period.scope_hash, Observation.period_end == Period.period_end,
-            Observation.is_replay.is_(False), Observation.is_superseded.is_(False),
-        ))
-        .where(Period.watch_id == watch.id, Period.version == version)
-    )
-    # Calendar exclusions are per day. Checked rows are per (day, subject).
-    missing = and_(Period.kind != "skipped", Observation.id.is_(None))
-    stats = (await session.execute(records.with_only_columns(
-        func.count(), func.count(case((Period.kind == "skipped", 1))),
-        func.count(case((missing, 1))),
-        func.count(func.distinct(case((Period.kind == "gap_backfill", Period.period_end)))),
-        func.max(case((Period.kind != "skipped", Period.period_end))),
-    ))).one()
-    total, skipped, gaps, backfilled, last_period = stats
-    prior = aliased(Observation)
-    first_observed = select(func.min(prior.observed_at)).where(
-        prior.watch_id == Period.watch_id, prior.version == Period.version,
-        prior.period_end == Period.period_end, prior.scope_hash == Period.scope_hash,
-        prior.is_replay.is_(False),
-    ).correlate(Period).scalar_subquery()
-    rows = (await session.execute(records.add_columns(func.coalesce(Period.checked_at, first_observed)).order_by(
-        case((missing, 0), else_=1), Period.period_end.desc(), Period.scope_hash,
-    ).limit(DETAIL_LIMIT))).all()
+    total, skipped, gaps, backfilled, last_period = stats or (0, 0, 0, 0, None)
     error = progress.error if progress and pending else ""
     retry_available = bool(error and progress and progress.attempts >= MAX_FAILURES)
     if watch.state not in ("active", "shadow"):

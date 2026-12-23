@@ -137,3 +137,7 @@ Builders can inspect their matching plans, select one or start a separate draft.
 ## Keep a new watch at zero model calls
 
 If a user sets the model limit to zero before applying an updated organization recommendation, the preview and the saved watch both retain zero. Retail, subscriptions and support checks inspect the persisted limit and schedule.
+
+## Load monitoring health for a page at a time
+
+The overview and individual details share health calculations. Each authorized page loads effective versions, incidents, definition changes and schedule coverage. Missing records come first, with up to thirty schedule details per watch. Replays and superseded observations are excluded from current counts. Isolated SQLite samples used thirteen reads for both one and fifty watches. This does not imply constant latency or authorization cost in production.
