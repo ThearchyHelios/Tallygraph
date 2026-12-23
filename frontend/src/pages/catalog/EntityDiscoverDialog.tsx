@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { FileText, Sparkles, Upload, X } from 'lucide-react'
 import { api } from '../../api/client'
 import type { DataSourceName, KbDocument } from '../../types'
@@ -35,7 +35,8 @@ export function EntityDiscoverDialog({
   const [error, setError] = useState<unknown>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
 
-  useEffect(() => {
+  // 弹窗关闭后组件仍挂载。首帧就要显示本次入口的范围，避免短暂显示空选或上次的跨源选择。
+  useLayoutEffect(() => {
     if (!open) return
     const initialSources =
       defaultSourceId && enabledSources.some((s) => s.id === defaultSourceId)
@@ -46,6 +47,10 @@ export function EntityDiscoverDialog({
     setAttachments([])
     setNote('')
     setError(null)
+  }, [open, sources, defaultSourceId])
+
+  useEffect(() => {
+    if (!open) return
     let cancelled = false
     void (async () => {
       const [docsRes, colsRes, fmtRes] = await Promise.allSettled([

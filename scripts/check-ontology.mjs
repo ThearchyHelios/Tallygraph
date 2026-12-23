@@ -1253,14 +1253,22 @@ await section('6. 标准业务实体：扫描发现候选实体（勾选存入�
   )
 
   // 1) 打开扫描发现候选实体弹窗：验证默认仅勾选当前数据源 ds-mes，再手动勾选 ds-erp 发起跨源扫描
-  await page.locator('[data-entity-discover-open]').click()
-  await page.locator('[data-entity-discover-dialog]').waitFor({ state: 'visible' })
-  check(
-    '扫描发现弹窗默认仅勾选当前入口数据源 ds-mes，不混入其他未选数据源',
-    (await page.locator('[data-discover-source="ds-mes"]').isChecked())
-      && !(await page.locator('[data-discover-source="ds-erp"]').isChecked()),
-  )
-  await page.locator('[data-discover-source="ds-erp"]').check()
+  const discovery = page.locator('[data-entity-discover-dialog]')
+  const mesSource = discovery.locator('[data-discover-source="ds-mes"]')
+  const erpSource = discovery.locator('[data-discover-source="ds-erp"]')
+  const openDiscovery = async (label) => {
+    await page.locator('[data-entity-discover-open]').click()
+    await discovery.waitFor({ state: 'visible' })
+    const mes = await mesSource.isChecked()
+    const erp = await erpSource.isChecked()
+    check(label, mes && !erp, JSON.stringify({ 'ds-mes': mes, 'ds-erp': erp }))
+  }
+  await openDiscovery('扫描发现弹窗默认仅勾选当前入口数据源 ds-mes，不混入其他未选数据源')
+  await erpSource.check()
+  await page.keyboard.press('Escape')
+  await discovery.waitFor({ state: 'hidden' })
+  await openDiscovery('重新打开扫描弹窗只勾选 ds-mes，清除上次手动勾选的 ds-erp')
+  await erpSource.check()
 
   await page.locator('[data-discover-doc-save-kb]').check()
   check('勾选「同时存入知识库供后续复用」后显示目标集合选择框', await page.locator('[data-discover-doc-collection]').isVisible())
