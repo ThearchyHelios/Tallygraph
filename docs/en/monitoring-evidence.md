@@ -62,10 +62,23 @@ For browser regression, build the frontend and set `AGENTLAB_EVIDENCE_DIST` to i
 
 Use test databases only. From the repository root, extract `git archive e01852fc backend packages` into a new temporary directory and set `MONITORING_M06_TREE` to its absolute path. From `backend` in the isolated environment above, run `python -m pytest tests/monitoring_upgrade_check.py -s`. With a local PostgreSQL 16 test image, also run `bash ../scripts/test-postgres.sh tests/monitoring_upgrade_check.py -s`.
 
-The old program creates a synthetic database. The current program upgrades it and reassesses the report. A fresh process checks the eight additional tables, original contents, relationship between runs and report count. Before upgrading a real instance, test restoration to a separate target with database, artifact and configuration copies from the same point in time.
+The old program creates a synthetic database. The current program upgrades it and reassesses the report. A fresh process checks the ten additional tables, including schedule progress and per-object coverage, original contents, relationship between runs and report count. Before upgrading a real instance, test restoration to a separate target with database, artifact and configuration copies from the same point in time.
+
+To include sealed reports from just before M10.3, extract `git archive 16c79e70 backend packages` separately and set `MONITORING_V2_TREE` to that directory. The drills use separate temporary databases. The first keeps reports without per-claim evidence marked as historical. The second checks the original claims and report body verbatim. Both create a new run for reassessment.
+
+## Catch-up and incident follow-up
+
+- Open a watch overview to inspect its version, period, object, scheduled time, first observation and calendar exclusions. The preview lists gaps first and shows up to 30 records. Each tick processes up to 14 scheduled checks starting at the oldest outstanding one. Historical catch-up does not resend external alerts.
+- After three interruptions, check the source and configuration and choose the retry button for the original period. The next tick resumes there. An intentional pause or version change ends the previous schedule. Upgrades resume at the stored next check. Earlier lost schedules cannot be inferred.
+- The first threshold crossing can precede the trigger period. The creation time records when the system opened the incident. A later event alone cannot explain an earlier change. The original evidence window still applies. Incomplete observation chains leave the onset unknown.
+- Rejecting an explanation keeps the incident under review. Review can continue after recovery. Closure and correction have separate audit events. Active incidents and pending reviews can overlap. Follow-up counts each incident once. Recurrence requires an effective recovery between triggers for the same version, object and direction.
+- A daily deduction with an explicit parent-only mapping stays separate from gross shift output even if a shift column exists. Empty or omitted mappings retain the legacy same-name fallback. Incomplete, truncated or unallocated breakdowns do not support a net ranking.
 
 ## Weekly reporting window
 
 **Last seven periods** uses the latest seven distinct recorded periods for continuous watches. Missing data remains a quality issue. Earlier readings do not fill the gaps. The comparison average uses valid readings for the same object in the preceding seven periods. One-off checks use their recorded completion time over the last seven days. The report retains unresolved incidents across periods, including confirmed incidents awaiting recovery.
 
 For a fixed window, supply both dates, as in `GET /api/monitoring/reports/weekly?start_period=2026-11-23&end_period=2026-11-30`. The range includes both endpoints, allows up to 90 days and overrides `days`. One-off checks use their target dates. Watch incidents use their latest period and current review state. After switching watch versions, only observations from the current version count. Append `&format=markdown` to download the same window.
+
+
+The page shows 20 rows at a time from the same authorized report. Totals and Markdown cover the entire window. The briefing previews ten follow-ups. Quality counts cover the last 30 periods per object in the briefing, the current version in watch health and the selected window in weekly reports. Align those windows before comparing totals.
