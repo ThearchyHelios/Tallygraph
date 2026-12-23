@@ -96,7 +96,8 @@ export function TaskCard(props: TaskCardProps) {
     return (
       <section className="space-y-3 p-4 text-sm">
         <p>请先核对固定的方案修订、数量上限、适用期限和假设，再提交审批意见。</p>
-        <Link className="btn btn-sm btn-primary" to={'/monitoring/checks/' + encodeURIComponent(task.run_id)}>
+        <Link className="btn btn-sm btn-primary"
+          to={`/monitoring/checks/${encodeURIComponent(task.run_id)}?scenarioTask=${encodeURIComponent(task.id)}`}>
           前往情景对比
         </Link>
       </section>

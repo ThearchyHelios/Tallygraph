@@ -11,6 +11,7 @@ export type Receipt = {
   state: string
   reason: string
   receipt_hash: string
+  approval_task_id: string | null
   current: boolean
   can_review: boolean
   reviewed_by?: string

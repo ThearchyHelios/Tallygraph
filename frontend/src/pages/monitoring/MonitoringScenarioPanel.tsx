@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { Link, useSearchParams } from 'react-router-dom'
 import { CompareForm, Comparison, type ScenarioSheet } from './ScenarioCompare'
 import { DecisionPanel } from './ScenarioDecision'
 import { monitoringRequestKey } from './monitoringRequestKey'
@@ -92,6 +93,10 @@ function VariableForm({ data, card, save }: { data: Workspace; card: Basis; save
 
 export function MonitoringScenarioPanel({ runId }: { runId: string }) {
   const url = `/monitoring/checks/${encodeURIComponent(runId)}/scenarios`
+  const [params] = useSearchParams()
+  const taskId = params.get('scenarioTask')
+  const fromInbox = taskId !== null
+  const panel = useRef<HTMLDetailsElement>(null)
   const [data, setData] = useState<Workspace>()
   const [error, setError] = useState('')
   const [reload, setReload] = useState(0)
@@ -117,6 +122,9 @@ export function MonitoringScenarioPanel({ runId }: { runId: string }) {
       .catch(err => { if (!controller.signal.aborted) failed(err) })
     return () => controller.abort()
   }, [url, reload])
+  useEffect(() => {
+    if (taskId !== null && data?.enabled) panel.current?.scrollIntoView({ block: 'start' })
+  }, [taskId, data?.enabled])
 
   const save: Save = async (path, body) => {
     if (saving) return
@@ -140,9 +148,19 @@ export function MonitoringScenarioPanel({ runId }: { runId: string }) {
   }
   const warning = error && <p role="alert">{error} <button className="btn btn-sm" onClick={refresh}>刷新重试</button></p>
   if (!data?.enabled) return warning || null
+  // An old inbox link must never become a request to sign a newer revision.
+  if (fromInbox && data.sheet?.decision?.approval_task_id !== taskId) {
+    return (
+      <details ref={panel} open className="rounded-xl border bg-panel p-4 text-sm" data-testid="monitoring-scenarios">
+        <summary className="cursor-pointer font-semibold">情景对比</summary>
+        <p role="alert" className="my-2">原待办已失效。请从待办箱打开当前申请，重新核对方案和决定理由。</p>
+        <Link className="btn btn-sm" to="/apps?tab=inbox">返回待办箱</Link>
+      </details>
+    )
+  }
   const card = data.baseline
   return (
-    <details className="rounded-xl border bg-panel p-4 text-sm" data-testid="monitoring-scenarios">
+    <details ref={panel} open={fromInbox} className="rounded-xl border bg-panel p-4 text-sm" data-testid="monitoring-scenarios">
       <summary className="cursor-pointer font-semibold">情景对比</summary>
       {warning}
       <fieldset className="mt-3 min-w-0 space-y-3" disabled={saving}>
@@ -151,8 +169,8 @@ export function MonitoringScenarioPanel({ runId }: { runId: string }) {
           <p className="text-dim">{Object.entries(card.scope).map(([k,v]) => k + ' ' + String(v)).join(' · ') || '全部授权对象'}</p>
           <p className="tabular-nums">零干预复算　{card.numerator} ÷ {card.denominator} × 100 = <strong>{card.display}%</strong></p>
           <p className="text-xs text-dim">分母固定，仅作条件试算。原检查不变，尚未证明可以挽回的数量。</p>
-          <VariableForm key={data.control_revision} data={data} card={card} save={save} />
-          {data.control && !data.control.expired && <CompareForm key={'comparison'+data.control.id}
+          <VariableForm key={data.control_revision} data={fromInbox ? { ...data, can_configure: false } : data} card={card} save={save} />
+          {!fromInbox && data.control && !data.control.expired && <CompareForm key={'comparison'+data.control.id}
             submit={input => void save('', {
               ...source(card), prior_revision: data.sheet?.revision ?? 0, control_id: data.control!.id,
               valid_until: data.control!.valid_until, ...input,
@@ -170,6 +188,7 @@ export function MonitoringScenarioPanel({ runId }: { runId: string }) {
         {history && <Comparison sheet={history} />}
         {history && <DecisionPanel sheet={history} />}
         <button className="btn btn-sm btn-ghost" onClick={refresh}>刷新推演依据</button>
+        {fromInbox && <Link className="btn btn-sm" to="/apps?tab=inbox">返回待办箱</Link>}
       </fieldset>
     </details>
   )
