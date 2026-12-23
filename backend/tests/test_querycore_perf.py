@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import hashlib
 import json
 import math
@@ -318,8 +317,17 @@ async def test_a_timeout_stays_running_and_never_fills_in_what_it_could_not_meas
     assert counts["executed_sql"] is None and counts["llm_calls"] is None
     assert counts["returned_queries"] is None and counts["truncated_queries"] is None
     assert ids["run_id"] == outcome.run_id and len(ids["query_ids"]) == QUERIES
+    # 零等待时集群可能还在分配名额。用交回的 id 跟到真实取数，再确认原任务正常收尾。
     row = await run_row(outcome.run_id)
-    assert row is not None and row.status == "running", "超时那一刻运行还在跑"
+    assert row is not None and row.status in {"queued", "running"}
+    for _ in range(200):
+        if row.status != "queued":
+            break
+        await asyncio.sleep(0.01)
+        row = await run_row(outcome.run_id)
+    assert row.status == "running", "超时返回后原任务仍要进入执行"
+    await run_manager.wait_idle(outcome.run_id, timeout=10)
+    assert (await run_row(outcome.run_id)).status == "succeeded"
 
 
 async def test_the_truncated_count_matches_the_queries_that_were_clipped(tmp_path, client):
@@ -369,22 +377,25 @@ async def test_queue_never_takes_the_place_of_waiting_on_a_person(asset, monkeyp
     limit_slots(monkeypatch, 1)
     from app.cluster import slots
 
-    hog = slots.hold("perf-hog", "chat")
-    await hog.__aenter__()
-
-    async def release() -> None:
-        await asyncio.sleep(0.3)
-        await hog.__aexit__(None, None, None)
-
-    releaser = asyncio.create_task(release())
-    try:
-        outcome = await execute_once(asset, trace="perf-queue")
-    finally:
-        # 用例中途出错也要把名额放掉：占着唯一的名额会拖住后面每一个用例
-        if not releaser.done():
-            releaser.cancel()
-            with contextlib.suppress(Exception):
-                await hog.__aexit__(None, None, None)
+    async with slots.hold("perf-hog", "chat"):
+        query = asyncio.create_task(execute_once(asset, trace="perf-queue"))
+        try:
+            # 定位口径、解析参数和创建运行都在入队之前，不能占用要测量的 300 毫秒。
+            for _ in range(400):
+                classes = (await slots.snapshot())["classes"]
+                if any(counts["waiting"] for counts in classes.values()):
+                    break
+                assert not query.done(), "名额仍被占用，查询却已结束"
+                await asyncio.sleep(0.01)
+            else:
+                pytest.fail("未观察到查询进入并发队列")
+            await asyncio.sleep(0.3)
+            assert not query.done(), "排队期间不能越过并发限制"
+        except BaseException:
+            query.cancel()
+            await asyncio.gather(query, return_exceptions=True)
+            raise
+    outcome = await query
 
     assert outcome.ok, outcome.problems
     phases = outcome.as_dict()["measurement"]["phases"]
