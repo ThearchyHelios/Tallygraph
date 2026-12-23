@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
+import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { ArrowRight, Filter, Search } from 'lucide-react'
 import { monitoringApi } from '../../api/monitoring'
 import type { MonitoringIncident, SemanticMetricSummary } from '../../api/monitoring'
@@ -10,6 +10,9 @@ import { IncidentStateBadge, resolutionLabels, SeverityBadge, TrustBadge } from 
 
 export function MonitoringIncidentsPage() {
   const navigate = useNavigate()
+  const [params] = useSearchParams()
+  const watchId = params.get('watch_id')
+  const [watchName, setWatchName] = useState('')
   const [items, setItems] = useState<MonitoringIncident[]>([])
   const [loading, setLoading] = useState(true)
   const [failed, setFailed] = useState(false)
@@ -33,6 +36,16 @@ export function MonitoringIncidentsPage() {
     return () => { active = false }
   }, [])
 
+  useEffect(() => {
+    setWatchName('')
+    if (!watchId) return
+    let active = true
+    monitoringApi.getWatch(watchId)
+      .then(watch => { if (active) setWatchName(watch.name) })
+      .catch(() => { if (active) setWatchName('监控已不可用或无权查看') })
+    return () => { active = false }
+  }, [watchId])
+
   const load = useCallback(async (next?: string) => {
     const request = ++current.current
     setLoading(true)
@@ -42,7 +55,12 @@ export function MonitoringIncidentsPage() {
       setCursor(null)
     }
     try {
+      if (watchId !== null && !watchId.trim()) {
+        setFailed(true)
+        return
+      }
       const res = await monitoringApi.listIncidents({
+        watch_id: watchId ?? undefined,
         state: stateFilter || undefined,
         severity: sevFilter || undefined,
         resolution_state: resFilter || undefined,
@@ -62,7 +80,7 @@ export function MonitoringIncidentsPage() {
     } finally {
       if (current.current === request) setLoading(false)
     }
-  }, [stateFilter, sevFilter, resFilter, recFilter, metricFilter, scopeQuery])
+  }, [watchId, stateFilter, sevFilter, resFilter, recFilter, metricFilter, scopeQuery])
 
   useEffect(() => {
     void load()
@@ -79,6 +97,12 @@ export function MonitoringIncidentsPage() {
       <div className="flex flex-col gap-4">
         {/* Filter Bar */}
         <section className="rounded-xl border bg-panel p-3.5">
+          {watchId !== null && (
+            <div className="mb-3 flex flex-wrap items-center gap-3 border-b pb-3 text-xs">
+              <span>仅查看一条监控　<b>{watchName || (watchId ? '正在核对…' : '链接不完整')}</b></span>
+              <Link className="text-accent hover:underline" to="/monitoring/incidents">查看全部监控</Link>
+            </div>
+          )}
           <div className="flex flex-wrap items-center gap-2.5 text-xs">
             <span className="inline-flex items-center gap-1 text-2xs font-medium text-dim">
               <Filter size={12} />

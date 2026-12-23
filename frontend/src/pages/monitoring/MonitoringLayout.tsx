@@ -11,6 +11,7 @@ import {
   Radar,
   RefreshCw,
   Sparkles,
+  SlidersHorizontal,
   Trash2,
 } from 'lucide-react'
 import { atLeast, loginOn, useAuth } from '../../store/auth'
@@ -25,6 +26,7 @@ const REVIEWS = { to: '/monitoring/reviews', label: '复核记录', icon: Clipbo
 const ANALYSIS = { to: '/monitoring/attribution', label: '归因分析', icon: GitBranch }
 const REPORTS = { to: '/monitoring/reports', label: '分析周报', icon: FileBarChart2 }
 const PLANS = { to: '/monitoring/plans', label: '归因方案', icon: Network }
+const MAINTENANCE = { to: '/monitoring/maintenance', label: '批量维护', icon: SlidersHorizontal }
 
 function MonitoringNavigation({ isBuilder }: { isBuilder: boolean }) {
   const section = useLocation().pathname.split('/')[2]
@@ -32,7 +34,7 @@ function MonitoringNavigation({ isBuilder }: { isBuilder: boolean }) {
     : ['watches', 'plans', 'maintenance'].includes(section) ? '/monitoring/watches'
     : '/monitoring/incidents'
   const links = group === '/monitoring' ? [REPORTS, REVIEWS]
-    : group === '/monitoring/watches' ? isBuilder ? [ANALYSIS, PLANS] : [ANALYSIS]
+    : group === '/monitoring/watches' ? isBuilder ? [ANALYSIS, PLANS, MAINTENANCE] : [ANALYSIS]
     : [ANALYSIS, REVIEWS]
 
   return (

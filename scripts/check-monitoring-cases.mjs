@@ -54,7 +54,23 @@ async function open(user) {
   await link('我的监控').click()
   await link('归因分析').waitFor()
   assert.equal(await link('归因方案').count(), user === 'observer' ? 0 : 1)
-  await link('待处理').click()
+  assert.equal(await link('批量维护').count(), user === 'observer' ? 0 : 1)
+  if (user === actor) {
+    await link('批量维护').click()
+    const target = page.locator('[data-maintenance]').getByRole('link', {name: '待处理', exact: true}).first()
+    const watchId = new URL(await target.getAttribute('href'), base).searchParams.get('watch_id')
+    assert(watchId)
+    const filtered = page.waitForResponse(r => {
+      const endpoint = new URL(r.url())
+      return endpoint.pathname === '/api/monitoring/incidents' && endpoint.searchParams.get('watch_id') === watchId
+    })
+    await target.click()
+    const incidents = (await (await filtered).json()).items
+    assert(incidents.length && incidents.every(i => i.watch_id === watchId && i.needs_followup))
+    await page.getByText(incidents[0].watch_name, {exact: true}).first().waitFor()
+    await page.getByRole('link', {name: '查看全部监控'}).click()
+    await page.waitForURL(base + '/monitoring/incidents')
+  } else await link('待处理').click()
   const status = page.getByLabel('事件状态')
   assert.equal(await status.inputValue(), 'needs_followup')
   if (user === actor) {
