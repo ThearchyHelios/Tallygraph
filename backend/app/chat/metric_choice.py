@@ -107,7 +107,7 @@ def _calendar_text(question: str, hits: Sequence[SemanticMetric]) -> str:
     return text
 
 
-async def _with_workspace_names(session: AsyncSession, rows: list[SemanticMetric], allowed: set[str]) -> list[SemanticMetric]:
+async def with_workspace_names(session: AsyncSession, rows: list[SemanticMetric], allowed: set[str]) -> list[SemanticMetric]:
     """Recover only the old, generated sheet-name label of a proven workspace publication."""
     from app.ledger.business_definition import safe_text
 
@@ -154,7 +154,7 @@ async def visible_metrics(session: AsyncSession, source_ids: Sequence[str], *, q
         sources = {k: v for k, v in sources.items() if k in explicit}
     rows = await list_metrics(session)
     allowed = await authorized_metric_source_ids(session, deps.current_principal()) if deps.restricted() else set(sources)
-    rows = await _with_workspace_names(session, rows, allowed)
+    rows = await with_workspace_names(session, rows, allowed)
     visible = [r for r in rows if r.source_id in sources and r.source_id in allowed and r.status == "enabled"]
     return sources, explicit, rows, visible
 

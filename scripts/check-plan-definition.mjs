@@ -5,7 +5,7 @@ import {chromium} from '../frontend/node_modules/playwright-core/index.mjs'
 import {resolveChrome} from './lib/env.mjs'
 
 const [port, out, scene, selection] = process.argv.slice(2)
-const {ref, key, otherKey, otherRef, plans, outsider} = JSON.parse(selection)
+const {ref, key, otherKey, otherRef, plans, outsider, legacyKey, legacyRef} = JSON.parse(selection)
 const origin = 'http://127.0.0.1:' + port
 const path = '/monitoring/plans'
 const target = '?definition=' + encodeURIComponent(ref)
@@ -17,6 +17,15 @@ const requirement = {
 const browser = await chromium.launch({executablePath: resolveChrome(), headless: true})
 const page = await browser.newPage({serviceWorkers: 'block', viewport: {width: 1440, height: 920}})
 const control = name => page.getByTestId('plan-' + name)
+const option = async value => control('metric').locator('option').evaluateAll(
+  (options, key) => options.find(item => item.value === key)?.textContent.split(' · ')[0], value)
+async function assertSelectedName(value) {
+  const heading = await page.getByRole('region', {name: '指定指标的归因方案'}).getByRole('heading').textContent()
+  const name = heading.split(' · ')[0]
+  assert(name && !name.includes('rows_table') && !name.includes('sales_log'))
+  assert.equal(await option(value), name)
+  return name
+}
 const writes = []
 const errors = []
 const reads = []
@@ -41,10 +50,18 @@ try {
   }
   assert(!reads.includes('/api' + path + '/' + outsider))
 
+  await page.goto(origin + path + '?definition=' + encodeURIComponent(legacyRef))
+  await control('prompt').waitFor()
+  assert.equal(await control('metric').inputValue(), legacyKey)
+  assert.equal(await assertSelectedName(legacyKey), '门店销售达成率')
+  assert.equal(await control('title').inputValue(), '门店销售达成率变化分析')
+  assert(await control('metric').isDisabled())
+  await shot('legacy')
   await page.goto(origin + path + other)
   await control('prompt').waitFor()
   assert.equal(await control('metric').inputValue(), otherKey)
   assert(await control('metric').isDisabled())
+  const otherName = await assertSelectedName(otherKey)
   assert.equal(await control('choice').count(), 0)
   assert.equal(await control('prompt').inputValue(), '')
   assert.deepEqual(writes, [])
@@ -63,6 +80,8 @@ try {
   await control('prompt').waitFor()
   assert.equal(await control('metric').inputValue(), key)
   assert(await control('metric').isDisabled())
+  const expected = await assertSelectedName(key)
+  assert.notEqual(expected, otherName)
   assert.equal(await control('prompt').inputValue(), requirement)
   assert.equal(await control('objective').inputValue(), '每月复核变化最大的区域')
   assert((await control('title').inputValue()).endsWith('按地区'))
@@ -112,6 +131,19 @@ try {
   assert.equal(response.request().postDataJSON().definition_ref, ref)
   assert(!plans.includes(saved.id) && !saved.active_version && !saved.runs.length)
   await page.waitForURL(origin + path + '/' + saved.id)
+  await control('metric').waitFor()
+  assert.equal(await control('metric').inputValue(), key)
+  assert.equal(await option(key), expected)
+  assert.equal(await option(otherKey), otherName)
+  assert.equal(await control('prompt').inputValue(), '')
+  await page.goto(origin + path)
+  await control('metric').waitFor()
+  assert.equal(await control('metric').inputValue(), '')
+  assert.equal(await option(key), expected)
+  assert.equal(await option(otherKey), otherName)
+  assert.equal(await control('title').inputValue(), '')
+  assert.equal(await control('prompt').count(), 0)
+  assert.equal(await option(legacyKey), '门店销售达成率')
   assert.deepEqual(writes.filter(url => !url.endsWith('/assist')), ['/api' + path])
   assert.deepEqual(errors, [])
 } catch (e) {

@@ -5,6 +5,7 @@ from fastapi import HTTPException
 from sqlalchemy import select, update
 
 from app.api import deps
+from app.chat.metric_choice import with_workspace_names
 from app.db.base import utcnow
 from app.db.models import DataSource
 from app.db.models_metrics import SemanticMetric
@@ -39,9 +40,17 @@ def describe(m):
                     for d in m.dimensions if d.get("key") and not d.get("contribution_only")])
 
 
+async def display_metrics(session, authorized):
+    """Resolve names only for the builder's already-authorized metrics, outside plan execution."""
+    rows = list({m.key: m for m in authorized}.values())
+    metrics = await with_workspace_names(session, rows, {m.source_id for m in rows})
+    return {m.key: m for m in metrics}
+
+
 async def catalog(session):
     owner()
-    metrics = [describe(m) for m, _ in await session.execute(available().order_by(SemanticMetric.name))]
+    rows = await session.scalars(available().order_by(SemanticMetric.name))
+    metrics = [describe(m) for m in (await display_metrics(session, rows)).values()]
     ids = await visible_watch_ids(session, deps.current_principal())
     watches = [dict(id=w.id, name=w.name, metric_key=w.metric_key, version=w.active_version or w.latest_version,
                     revision=w.revision) for w in await session.scalars(select(MetricWatch).where(
@@ -106,8 +115,10 @@ async def all_plans(session):
              .join(AttributionPlan, AttributionPlan.metric_id == SemanticMetric.id)
              .where(AttributionPlan.owner == owner(), AttributionPlan.metric_key == SemanticMetric.key)
              .order_by(AttributionPlan.updated_at.desc()))
-    return [summary(p, m) for m, s, p in await session.execute(query)
+    rows = [(m, p) for m, s, p in await session.execute(query)
             if p.access == source_access(s, deps.current_principal())]
+    display = await display_metrics(session, (m for m, _ in rows))
+    return [summary(p, display[m.key]) for m, p in rows]
 
 
 async def detail(session, plan_id):
@@ -117,7 +128,8 @@ async def detail(session, plan_id):
     from app.monitoring.plan_versions import versions
 
     plan, metric = await fetch(session, plan_id)
-    result = summary(plan, metric)
+    display = await display_metrics(session, [metric])
+    result = summary(plan, display[metric.key])
     result.update(await versions(session, plan_id))
     result["active_issues"] = await drift(session, plan, metric)
     result["runs"] = await history(session, plan, metric)

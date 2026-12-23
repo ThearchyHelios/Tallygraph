@@ -7,11 +7,13 @@ import pytest
 from sqlalchemy import select
 
 from app.api import deps
+from app.api.plan_assistance import Interview, context
 from app.chat.definitions import directory
 from app.db.models_metrics import SemanticMetric
 from app.db.models_plans import AttributionPlan
 from tests.test_attribution_plans import PATH, api, prepare
 from tests.test_measure_journeys import fields
+from tests.test_modeling_business_names import publish_ratio
 from tests.test_modeling_onboarding import iso_env  # noqa: F401
 from tests.test_modeling_sources_browser import _run_browser
 
@@ -77,10 +79,43 @@ async def test_plan_selection_is_checked_before_edit_assist_and_create(iso_env, 
     assert remaining["id"] == first["id"] and remaining["revision"] == 2
 
 
+async def _legacy_ratio(env):
+    db, _, _ = env
+    metric = await publish_ratio(env, "门店销售达成率", "sales_log")
+    metric.name = "sales_log 核心指标"
+    await db.commit()
+    entry, = [e for e in await directory(db, []) if e.metric and e.metric.key == metric.key]
+    assert entry.name == "门店销售达成率"
+    return metric, entry.ref
+
+
+async def test_catalog_and_plan_names_match_the_published_definition(iso_env, monkeypatch):
+    db, client, _ = iso_env
+    metric, ref = await _legacy_ratio(iso_env)
+    with monkeypatch.context() as patch:
+        patch.setattr(deps, "current_principal", lambda: deps.Principal(username="reader", mode="local", role="user"))
+        assert (await client.get(PATH + "/catalog")).status_code == 403
+    selected = await api(client, "GET", "/api/monitoring/metrics/definition", params={"ref": ref})
+    catalog = await api(client, "GET", PATH + "/catalog")
+    option, = catalog["metrics"]
+    assert option["name"] == selected["name"] and option["edition"] == metric.version
+    body = {"metric_key": metric.key, "definition_ref": ref, "draft": {"title": "按门店比较达成率"}}
+    prompt = Interview(**body, mode="create", message="仅按门店比较达成率。")
+    _, _, _, root, choices, _ = await context(db, prompt)
+    assert root == option and choices == [option]
+    plan = await api(client, "POST", PATH, json=body)
+    listed, = (await api(client, "GET", PATH))["plans"]
+    detail = await api(client, "GET", PATH + "/" + plan["id"])
+    assert plan["metric_name"] == listed["metric_name"] == detail["metric_name"] == selected["name"]
+    await db.refresh(metric)
+    assert metric.name == "sales_log 核心指标"
+
+
 async def open_plan_in_browser(env, scene, title, kind, unit):
     db, client, tmp = env
     key, ref, draft = await _metric(env, title, kind, unit)
     other_key, other_ref = await _unrelated_definition(env, key)
+    legacy, legacy_ref = await _legacy_ratio(env)
     created = []
     for suffix in ("按地区", "按业务渠道"):
         body = {"metric_key": key, "draft": {**draft, "title": title + suffix}}
@@ -93,6 +128,7 @@ async def open_plan_in_browser(env, scene, title, kind, unit):
     out = Path(os.getenv("AGENTLAB_MODELING_OUT", tmp)) / "plans" / scene
     out.mkdir(parents=True, exist_ok=True)
     data = {"key": key, "ref": ref, "otherKey": other_key, "otherRef": other_ref,
+            "legacyKey": legacy.key, "legacyRef": legacy_ref,
             "plans": [p["id"] for p in created], "outsider": outsider.id}
     await _run_browser(out, scene, json.dumps(data), script="check-plan-definition.mjs")
     current = (await api(client, "GET", PATH))["plans"]

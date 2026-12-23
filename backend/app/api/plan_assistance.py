@@ -64,12 +64,17 @@ async def context(session, payload):
         revision = plan.revision
         if payload.mode == "feedback":
             reviews = await trusted_reviews(session, plan, metric, payload.draft.model_dump())
-    rows = await session.execute(store.available().where(
+    selected = (metric.id, metric.version)
+    rows = await session.scalars(store.available().where(
         SemanticMetric.source_id == metric.source_id,
         SemanticMetric.default_time_grain == metric.default_time_grain,
     ).order_by(SemanticMetric.key))
-    candidates = [store.describe(m) for m, _ in rows]
-    return (metric.id, revision, source_access(source, deps.current_principal()), store.describe(metric), candidates, reviews)
+    display = await store.display_metrics(session, rows)
+    root = display.get(payload.metric_key)
+    if not root or (root.id, root.version) != selected:
+        raise store.conflict()
+    candidates = [store.describe(m) for m in display.values()]
+    return (metric.id, revision, source_access(source, deps.current_principal()), store.describe(root), candidates, reviews)
 
 
 async def interview(payload: Interview, session: AsyncSession = Depends(get_session)):

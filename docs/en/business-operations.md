@@ -177,3 +177,7 @@ Until the account is known, the app offers waiting and retry while preserving th
 ## When no eligible metric is available
 
 My watches distinguishes an empty catalog from an unconfirmed scope and a failed request. Check grants, open the directory or propose a modeling requirement. Watch, metric and business object requests can be retried separately. The scope estimate appears only after choosing the metric and confirming all or selected objects. Three industries cover accounts without access and recovery after temporary failures.
+
+## Use the same historical metric name in attribution
+
+Plan lists, details and assistant inputs share the directory's display name for authorized metrics with matching publication evidence. Identity and edition still govern selection and execution. A live check on an older spreadsheet proposed a store breakdown without saving a draft.
