@@ -35,7 +35,7 @@ from app.engine.runner import run_manager, verify_manifest
 from app.engine.schema import NodeType
 from app.main import app
 from app.providers.mock_model import MockChatModel
-from tests.fixtures.dual_check_shop import WEEK, Blind, add_source, build
+from tests.fixtures.dual_check_shop import Blind, add_source, build, week
 from tests.fixtures.sources import drop_source
 from tests.test_challenge_node import (  # noqa: F401 - engine_up、shop 是夹具，按名字引入
     NET,
@@ -275,13 +275,13 @@ async def test_a_slow_review_no_longer_aborts_the_run(monkeypatch, shop):
 
 #: 一条查询算出五个指标（按支付日、排除退款）：销售额 330.0、订单数 3、付款客户数 2、最大单笔 200.0、最小单笔 30.0
 FIVE_SQL = (f"SELECT SUM(amount) AS gmv, COUNT(*) AS orders, COUNT(DISTINCT customer_id) AS buyers, "
-            f"MAX(amount) AS top, MIN(amount) AS low FROM orders WHERE status <> 'refunded' AND paid_date {WEEK}")
+            f"MAX(amount) AS top, MIN(amount) AS low FROM orders WHERE status <> 'refunded' AND {week('paid_date')}")
 NAMES = {"gmv": "销售额", "orders": "订单数", "buyers": "付款客户数", "top": "最大单笔", "low": "最小单笔"}
 AGGS = {"gmv": "SUM(amount)", "orders": "COUNT(*)", "buyers": "COUNT(DISTINCT customer_id)", "top": "MAX(amount)",
         "low": "MIN(amount)"}
 METRICS = [{"id": mid, "name": name, "expression": f"cell(nodes.fetch, 0, '{mid}')"} for mid, name in NAMES.items()]
 #: 盲算各自写一条只算这一个数的 SQL：和原流程的结果一致
-PLANS = {name: (f"SELECT {AGGS[mid]} AS blind_v FROM orders WHERE status <> 'refunded' AND paid_date {WEEK}", "blind_v")
+PLANS = {name: (f"SELECT {AGGS[mid]} AS blind_v FROM orders WHERE status <> 'refunded' AND {week('paid_date')}", "blind_v")
          for mid, name in NAMES.items()}
 #: 没来得及开始的盲算（默认 600 秒的一段）：指标的原因、出具缺口
 LATE_BLIND = "本次运行即将达到 600 秒的时长上限，为保证运行按时完成，未进行盲算"
@@ -423,7 +423,7 @@ async def test_resuming_after_the_review_replays_the_blind_checks(monkeypatch, o
     """销售额两路不一致、挂起等审核人裁决；后 3 项没来得及。审批恢复后节点从头重放：盲算取 checkpoint 里的，不再执行，
     没来得及的 3 项照旧——不看恢复后这一段还剩多少时间。"""
     plans = dict(PLANS)
-    plans["销售额"] = (f"SELECT SUM(amount) AS blind_v FROM orders WHERE paid_date {WEEK}", "blind_v")   # 没排除退款：380.0
+    plans["销售额"] = (f"SELECT SUM(amount) AS blind_v FROM orders WHERE {week('paid_date')}", "blind_v")   # 没排除退款：380.0
     blind = Blind(monkeypatch, orders, plans)
     ticker = Ticker(monkeypatch, verify_agent, step=260)
     row = await dual_run(dual_graph(orders))

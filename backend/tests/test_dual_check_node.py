@@ -44,16 +44,16 @@ from tests.fixtures.dual_check_shop import (
     BY_REGION,
     DEFINITION,
     RIGHT,
-    WEEK,
     WITH_REFUNDS,
     Blind,
     add_source,
     build,
+    week,
 )
 from tests.fixtures.sources import drop_source
 
 #: 和 RIGHT 等价、写法不同（别名、列名都换了），值也是 330.0：报告的写作目录里若混进了盲算的查询，认得出来
-BLIND_TOTAL = f"SELECT SUM(o.amount) AS blind_total FROM orders o WHERE o.status <> 'refunded' AND o.paid_date {WEEK}"
+BLIND_TOTAL = f"SELECT SUM(o.amount) AS blind_total FROM orders o WHERE o.status <> 'refunded' AND {week('o.paid_date')}"
 GMV = {"id": "gmv", "name": "销售额", "unit": "元", "decimals": 1, "format": "thousands",
        "expression": "cell(nodes.fetch, 0, 'gmv')"}
 
@@ -231,7 +231,7 @@ async def test_the_blind_agent_is_not_told_which_date_column_the_original_groupe
     """原流程按下单日分组、口径卡取其中一天：盲算只知道是哪一天，按哪一列归属要它自己按口径说明判断。告诉它
     「order_date 为 2026-09-02」，它照着算出同一个数，下单日和支付日的陷阱就漏过去了。"""
     name, _ = shop
-    by_day = (f"SELECT order_date, SUM(amount) AS gmv FROM orders WHERE status <> 'refunded' AND order_date {WEEK} "
+    by_day = (f"SELECT order_date, SUM(amount) AS gmv FROM orders WHERE status <> 'refunded' AND {week('order_date')} "
               "GROUP BY order_date ORDER BY order_date")
     blind = Blind(monkeypatch, name, {"销售额": (RIGHT, "gmv")})
     run = await start(graph(name, by_day))
@@ -246,7 +246,7 @@ async def test_column_names_carrying_a_choice_are_not_given_as_hints(monkeypatch
     已支付）不给：「gmv_by_order_date」等于告诉它按下单日归属。看不出取舍的（total）照给。"""
     name, _ = shop
     wide = (f"SELECT SUM(amount) AS gmv_by_order_date, COUNT(*) AS paid_orders, SUM(amount) AS total FROM orders "
-            f"WHERE status <> 'refunded' AND order_date {WEEK}")
+            f"WHERE status <> 'refunded' AND {week('order_date')}")
     aov = {"id": "aov", "name": "客单价", "unit": "元", "decimals": 2, "format": "plain",
            "expression": "(cell(nodes.fetch, 0, 'gmv_by_order_date') + cell(nodes.fetch, 0, 'total')) "
                          "/ cell(nodes.fetch, 0, 'paid_orders')"}
@@ -775,8 +775,8 @@ async def test_a_rejected_filter_is_not_written_back_along_with_another_metric(m
     async with SessionLocal() as session:
         await catalog.write_entry(session, source_id, "orders", {
             "valid_filter": catalog.make_item("status <> 'refunded'", "human", "rejected")}, if_version=0, actor="数据组")
-    original = f"SELECT SUM(amount) AS gmv, SUM(amount) AS total FROM orders WHERE paid_date {WEEK}"
-    no_test = f"SELECT SUM(amount) AS total FROM orders WHERE is_test = 0 AND paid_date {WEEK}"
+    original = f"SELECT SUM(amount) AS gmv, SUM(amount) AS total FROM orders WHERE {week('paid_date')}"
+    no_test = f"SELECT SUM(amount) AS total FROM orders WHERE is_test = 0 AND {week('paid_date')}"
     total = {**GMV, "id": "total", "name": "订单金额", "expression": "cell(nodes.fetch, 0, 'total')"}
     Blind(monkeypatch, name, {"销售额": (RIGHT, "gmv"), "订单金额": (no_test, "total")})
     run = await start(graph(name, original, metrics=[GMV, total], dual={"definitions": {}}))
@@ -839,7 +839,7 @@ async def assert_written_as_said(said: dict, wrote: dict, source_id: str) -> Non
 
 #: 两个指标取自同一条查询的两列，都是按下单日筛的：盲算按支付日算，两个指标都只差时间列，落到 orders 的业务日期上
 TWO_BY_ORDER_DATE = (f"SELECT SUM(amount) AS gmv, SUM(amount) AS total FROM orders "
-                     f"WHERE status <> 'refunded' AND order_date {WEEK}")
+                     f"WHERE status <> 'refunded' AND {week('order_date')}")
 TOTAL = {**GMV, "id": "total", "name": "订单金额", "expression": "cell(nodes.fetch, 0, 'total')"}
 
 
@@ -853,7 +853,7 @@ async def test_the_card_preview_is_what_the_decision_writes(monkeypatch, shop, c
     """图级：两个指标都只差时间列、落到数据目录的同一项上。审批卡按当前的选择预告的（摘要里各自的预告、对照工件里
     合起来的预告），和裁决后真写进目录的逐字一致：写的值一样，不写的原因一句不差"""
     name, source_id = shop
-    right_total = f"SELECT SUM(amount) AS total FROM orders WHERE status <> 'refunded' AND paid_date {WEEK}"
+    right_total = f"SELECT SUM(amount) AS total FROM orders WHERE status <> 'refunded' AND {week('paid_date')}"
     Blind(monkeypatch, name, {"销售额": (RIGHT, "gmv"), "订单金额": (right_total, "total")})
     run = await start(graph(name, TWO_BY_ORDER_DATE, metrics=[GMV, TOTAL], dual={"definitions": {}}))
     assert run.status == "interrupted", run.error
@@ -920,7 +920,7 @@ async def test_equivalent_sql_with_different_values_points_at_the_data(monkeypat
 async def test_a_multi_column_query_is_compared_on_its_own_column(monkeypatch, shop, client):
     """原流程一条查询算了好几列，口径卡取其中一列：差异只比这一列是怎么算的，不混进「选出的列」这类差别。"""
     name, source_id = shop
-    wide = f"SELECT SUM(amount) AS gmv, COUNT(*) AS n FROM orders WHERE status <> 'refunded' AND order_date {WEEK}"
+    wide = f"SELECT SUM(amount) AS gmv, COUNT(*) AS n FROM orders WHERE status <> 'refunded' AND {week('order_date')}"
     Blind(monkeypatch, name, {"销售额": (RIGHT, "gmv")})
     run = await start(graph(name, wide))
     payload = (await pending(run.id)).payload
@@ -937,7 +937,7 @@ async def test_a_multi_column_query_is_compared_on_its_own_column(monkeypatch, s
 async def test_a_grouped_query_is_compared_on_the_row_it_was_taken_from(monkeypatch, shop, client):
     """原流程按地区分组、取华东那一行：收窄成「华东这一组」再比，差异里不出现分组、地区条件这类和这一格无关的差别。"""
     name, source_id = shop
-    by_region = (f"SELECT region, SUM(amount) AS gmv FROM orders WHERE status <> 'refunded' AND order_date {WEEK} "
+    by_region = (f"SELECT region, SUM(amount) AS gmv FROM orders WHERE status <> 'refunded' AND {week('order_date')} "
                  "GROUP BY region ORDER BY region")
     east_paid = RIGHT.replace("WHERE ", "WHERE region = '华东' AND ")
     east = {**GMV, "id": "east", "name": "华东销售额"}
@@ -954,7 +954,7 @@ async def test_a_having_clause_is_dropped_when_narrowing_to_one_row(monkeypatch,
     """原流程分组后另有 HAVING：取的这一行既然在结果里，它所在的组就满足 HAVING，对这一格是噪声。收窄时连 HAVING
     一起去掉，差异只剩真正的那一处（时间列），写得进目录。"""
     name, source_id = shop
-    by_region = (f"SELECT region, SUM(amount) AS gmv FROM orders WHERE status <> 'refunded' AND order_date {WEEK} "
+    by_region = (f"SELECT region, SUM(amount) AS gmv FROM orders WHERE status <> 'refunded' AND {week('order_date')} "
                  "GROUP BY region HAVING SUM(amount) > 10 ORDER BY region")
     east_paid = RIGHT.replace("WHERE ", "WHERE region = '华东' AND ")
     east = {**GMV, "id": "east", "name": "华东销售额"}
@@ -976,7 +976,7 @@ async def test_a_condition_on_a_grouped_column_is_not_written(monkeypatch, shop,
     db.execute("INSERT INTO orders VALUES (6, '华东', 105, 40.0, 'paid', '2026-09-03', '2026-09-03', 'online', 1)")
     db.commit()
     db.close()
-    by_flag = (f"SELECT is_test, SUM(amount) AS gmv FROM orders WHERE status <> 'refunded' AND paid_date {WEEK} "
+    by_flag = (f"SELECT is_test, SUM(amount) AS gmv FROM orders WHERE status <> 'refunded' AND {week('paid_date')} "
                "GROUP BY is_test ORDER BY is_test")
     Blind(monkeypatch, name, {"销售额": (RIGHT, "gmv")})
     run = await start(graph(name, by_flag, dual={"definitions": {}}))
@@ -1009,9 +1009,9 @@ async def test_two_differing_inputs_do_not_write_the_catalog(monkeypatch, shop, 
     """一个指标的两个输入都对不上：审核人选的是整个指标哪边对，拆不出是哪一处，不写目录。"""
     name, source_id = shop
     share = (f"SELECT SUM(CASE WHEN region = '华东' THEN amount ELSE 0 END) AS east, SUM(amount) AS total FROM orders "
-             f"WHERE status <> 'refunded' AND order_date {WEEK}")
+             f"WHERE status <> 'refunded' AND {week('order_date')}")
     east_paid = (f"SELECT SUM(CASE WHEN region = '华东' THEN amount ELSE 0 END) AS east FROM orders "
-                 f"WHERE status <> 'refunded' AND paid_date {WEEK}")
+                 f"WHERE status <> 'refunded' AND {week('paid_date')}")
     ratio = {"id": "east_share", "name": "华东占比", "unit": "", "decimals": 3, "format": "plain",
              "expression": "cell(nodes.fetch, 0, 'east') / cell(nodes.fetch, 0, 'total')"}
     blind = Blind(monkeypatch, name, {"华东占比|输入1": (east_paid, "east"), "华东占比|输入2": (RIGHT, "gmv")})
@@ -1027,7 +1027,7 @@ async def test_two_differing_inputs_do_not_write_the_catalog(monkeypatch, shop, 
 
 async def test_only_the_configured_metrics_are_checked(monkeypatch, shop):
     name, _ = shop
-    wide = f"SELECT SUM(amount) AS gmv, COUNT(*) AS n FROM orders WHERE status <> 'refunded' AND paid_date {WEEK}"
+    wide = f"SELECT SUM(amount) AS gmv, COUNT(*) AS n FROM orders WHERE status <> 'refunded' AND {week('paid_date')}"
     count = {"id": "orders", "name": "订单数", "unit": "单", "decimals": 0, "expression": "cell(nodes.fetch, 0, 'n')"}
     blind = Blind(monkeypatch, name, {"销售额": (RIGHT, "gmv"), "订单数": (BUYERS, "buyers")})
     run = await start(graph(name, wide, metrics=[GMV, count], dual={"metrics": ["gmv"]}))
@@ -1040,8 +1040,8 @@ async def test_only_the_configured_metrics_are_checked(monkeypatch, shop):
 async def test_a_zero_original_compares_by_absolute_error_and_has_no_delta_pct(monkeypatch, shop):
     name, _ = shop
     voids = {"id": "voids", "name": "作废单数", "unit": "单", "decimals": 0, "expression": "cell(nodes.fetch, 0, 'n')"}
-    none_void = f"SELECT COUNT(*) AS n FROM orders WHERE status = 'void' AND paid_date {WEEK}"
-    refunded = f"SELECT COUNT(*) AS n FROM orders WHERE status = 'refunded' AND paid_date {WEEK}"
+    none_void = f"SELECT COUNT(*) AS n FROM orders WHERE status = 'void' AND {week('paid_date')}"
+    refunded = f"SELECT COUNT(*) AS n FROM orders WHERE status = 'refunded' AND {week('paid_date')}"
     Blind(monkeypatch, name, {"作废单数": (refunded, "n")})
     run = await start(graph(name, none_void, metrics=[voids], dual={"definitions": {}}))
     [item] = (await pending(run.id)).payload["summary"]
@@ -1081,7 +1081,7 @@ async def test_a_blind_cell_on_a_masked_column_is_not_used(monkeypatch, masked_s
     north = {**GMV, "id": "north", "name": "华北销售额", "expression": "cell(nodes.fetch, 1, 'gmv')"}
     east_by_order = BY_ORDER_DATE.replace("WHERE ", "WHERE region = '华东' AND ")
     north_masked = (f"SELECT SUM(amount) + 0.25 AS secret_gmv FROM orders WHERE status <> 'refunded' "
-                    f"AND paid_date {WEEK} AND region = '华北'")
+                    f"AND {week('paid_date')} AND region = '华北'")
     Blind(monkeypatch, name, {"华东销售额": (east_by_order, "gmv"), "华北销售额": (north_masked, "secret_gmv")})
     run = await start(graph(name, BY_REGION, metrics=[east, north], dual={"definitions": {}}))
     assert run.status == "interrupted", run.error
@@ -1104,7 +1104,7 @@ async def test_a_renamed_masked_column_in_the_blind_query_is_masked_before_the_b
     时遮了哪一列；没碰遮罩列的那一列（销售额）照常取值、照常比对。"""
     name, _ = masked_shop
     east = {**GMV, "id": "east", "name": "华东销售额", "expression": "cell(nodes.fetch, 0, 'gmv')"}
-    renamed = (f"SELECT region AS 区域, SUM(amount) AS gmv FROM orders WHERE status <> 'refunded' AND paid_date {WEEK} "
+    renamed = (f"SELECT region AS 区域, SUM(amount) AS gmv FROM orders WHERE status <> 'refunded' AND {week('paid_date')} "
                "GROUP BY region ORDER BY region")
     Blind(monkeypatch, name, {"华东销售额": (renamed, "gmv")})
     run = await start(graph(name, BY_REGION, metrics=[east], dual={"definitions": {}}))
@@ -1144,7 +1144,7 @@ async def test_a_metric_filtered_by_a_masked_column_inside_its_sum_is_still_blin
     值全部来自金额，原 SQL 和盲算的查询都不遮，照常比对。"""
     name, _ = masked_shop
     east = (f"SELECT SUM(CASE WHEN region = '华东' THEN amount ELSE 0 END) AS gmv FROM orders "
-            f"WHERE status <> 'refunded' AND paid_date {WEEK}")
+            f"WHERE status <> 'refunded' AND {week('paid_date')}")
     blind = Blind(monkeypatch, name, {"销售额": (east, "gmv")})
     run = await start(graph(name, east))
     out = dual_output(run, await events(run.id))
@@ -1190,7 +1190,7 @@ async def test_a_renamed_masked_group_column_is_not_narrowed_either(monkeypatch,
     是分组键用到的列，一样不拿这一行的分组值补等值条件，「华东」不进审批卡、对照工件、产出和事件，照整条比。"""
     name, _ = masked_shop
     renamed = (f"SELECT region AS area, SUM(amount) AS gmv FROM orders WHERE status <> 'refunded' "
-               f"AND paid_date {WEEK} GROUP BY region ORDER BY region")
+               f"AND {week('paid_date')} GROUP BY region ORDER BY region")
     first = {**GMV, "id": "first", "name": "首组销售额", "expression": "cell(nodes.fetch, 0, 'gmv')"}
     blind = Blind(monkeypatch, name, {"首组销售额": (BY_ORDER_DATE, "gmv")})
     run = await start(graph(name, renamed, metrics=[first], dual={"definitions": {}}))
@@ -1209,7 +1209,7 @@ async def test_a_renamed_masked_group_column_is_not_narrowed_either(monkeypatch,
 
 
 #: 外层按 area 分组、取每组的销售额
-_BY_AREA = f"SELECT area, SUM(amount) AS gmv FROM {{}} WHERE status <> 'refunded' AND paid_date {WEEK} GROUP BY area ORDER BY area"
+_BY_AREA = f"SELECT area, SUM(amount) AS gmv FROM {{}} WHERE status <> 'refunded' AND {week('paid_date')} GROUP BY area ORDER BY area"
 #: 遮罩列在子查询、WITH 里改了名（直接起别名、套函数、写在列名表里、隔了两层），外层再按新名字分组：外层的分组键 area
 #: 看不出取自遮罩列 region
 RENAMED_INSIDE = {
@@ -1278,7 +1278,7 @@ async def test_a_with_clause_that_does_not_touch_masked_columns_is_still_narrowe
     说明说得出这个条件。认改了名的遮罩列是按 SQL 追到底的，不是见到子查询、WITH 就一律不收窄。"""
     name, _ = masked_shop
     by_channel = (f"WITH t AS (SELECT channel, amount, status, paid_date FROM orders) SELECT channel, SUM(amount) AS gmv "
-                  f"FROM t WHERE status <> 'refunded' AND paid_date {WEEK} GROUP BY channel ORDER BY channel")
+                  f"FROM t WHERE status <> 'refunded' AND {week('paid_date')} GROUP BY channel ORDER BY channel")
     first = {**GMV, "id": "first", "name": "首组销售额", "expression": "cell(nodes.fetch, 0, 'gmv')"}
     blind = Blind(monkeypatch, name, {"首组销售额": (RIGHT, "gmv")})
     run = await start(graph(name, by_channel, metrics=[first], dual={"definitions": {}}))
@@ -1609,7 +1609,7 @@ async def test_a_blind_cell_without_data_is_not_agreed(monkeypatch, shop):
     """盲算交回的格子落在 no_data 的列上（它查了一段表里没有数据的区间）：不判一致，按无法复算记。"""
     name, _ = shop
     buyers = {"id": "orders", "name": "订单数", "unit": "单", "expression": "cell(nodes.fetch, 0, 'orders')"}
-    original = f"SELECT COUNT(*) AS orders FROM orders WHERE status <> 'refunded' AND paid_date {WEEK}"
+    original = f"SELECT COUNT(*) AS orders FROM orders WHERE status <> 'refunded' AND {week('paid_date')}"
     Blind(monkeypatch, name, {"订单数": (NO_ORDERS.replace("AS orders", "AS n"), "n")})
     run = await start(graph(name, original, metrics=[buyers], dual={"definitions": {"orders": "已支付订单数"}}))
     assert run.status == "succeeded", run.error

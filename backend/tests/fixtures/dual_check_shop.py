@@ -35,21 +35,27 @@ ROWS = [
     (4, "华南", 103, 80.0, "paid", "2026-09-07", "2026-09-08", "online", 0),
     (5, "华北", 102, 30.0, "paid", "2026-09-05", "2026-09-05", "offline", 0),
 ]
-WEEK = "BETWEEN '2026-09-01' AND '2026-09-07'"
+
+
+def week(column: str) -> str:
+    # 日期列可能带有时分秒。取到次日零点之前，让评测期望和复算都覆盖完整的最后一天。
+    return f"{column} >= '2026-09-01' AND {column} < '2026-09-08'"
+
+
 #: 口径说明要的写法：按支付日、排除退款
-RIGHT = f"SELECT SUM(amount) AS gmv FROM orders WHERE status <> 'refunded' AND paid_date {WEEK}"
+RIGHT = f"SELECT SUM(amount) AS gmv FROM orders WHERE status <> 'refunded' AND {week('paid_date')}"
 #: 只错在时间列：按下单日
-BY_ORDER_DATE = f"SELECT SUM(amount) AS gmv FROM orders WHERE status <> 'refunded' AND order_date {WEEK}"
+BY_ORDER_DATE = f"SELECT SUM(amount) AS gmv FROM orders WHERE status <> 'refunded' AND {week('order_date')}"
 #: 只错在没排除退款
-WITH_REFUNDS = f"SELECT SUM(amount) AS gmv FROM orders WHERE paid_date {WEEK}"
+WITH_REFUNDS = f"SELECT SUM(amount) AS gmv FROM orders WHERE {week('paid_date')}"
 #: 两处都错
-BOTH_WRONG = f"SELECT SUM(amount) AS gmv FROM orders WHERE order_date {WEEK}"
+BOTH_WRONG = f"SELECT SUM(amount) AS gmv FROM orders WHERE {week('order_date')}"
 #: 付款客户数：按行计数 / 去重计数
-BUYERS = f"SELECT COUNT(customer_id) AS buyers FROM orders WHERE status <> 'refunded' AND paid_date {WEEK}"
+BUYERS = f"SELECT COUNT(customer_id) AS buyers FROM orders WHERE status <> 'refunded' AND {week('paid_date')}"
 BUYERS_DISTINCT = (f"SELECT COUNT(DISTINCT customer_id) AS buyers FROM orders "
-                   f"WHERE status <> 'refunded' AND paid_date {WEEK}")
+                   f"WHERE status <> 'refunded' AND {week('paid_date')}")
 #: 按地区分组：华东一行是 300.0（1、2 号单）
-BY_REGION = (f"SELECT region, SUM(amount) AS gmv FROM orders WHERE status <> 'refunded' AND paid_date {WEEK} "
+BY_REGION = (f"SELECT region, SUM(amount) AS gmv FROM orders WHERE status <> 'refunded' AND {week('paid_date')} "
              "GROUP BY region ORDER BY region")
 DEFINITION = "已支付订单的金额合计：按支付日期（paid_date）归属到当周，不含退款"
 

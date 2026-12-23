@@ -37,10 +37,10 @@ from tests.fixtures.dual_check_shop import (
     BUYERS_DISTINCT,
     BY_ORDER_DATE,
     RIGHT,
-    WEEK,
     WITH_REFUNDS,
     add_source,
     build,
+    week,
 )
 from tests.fixtures.sources import drop_source
 
@@ -57,8 +57,8 @@ SCHEMA = {"tables": {
 }}
 #: 不带时间条件、只排除退款：和 RIGHT 只差「按不按时间筛」
 NO_TIME = "SELECT SUM(amount) AS gmv FROM orders WHERE status <> 'refunded'"
-COUNT_WEEK = f"SELECT COUNT(*) AS n FROM orders WHERE paid_date {WEEK}"
-SUM_WEEK = f"SELECT SUM(amount) AS gmv FROM orders WHERE paid_date {WEEK}"
+COUNT_WEEK = f"SELECT COUNT(*) AS n FROM orders WHERE {week('paid_date')}"
+SUM_WEEK = f"SELECT SUM(amount) AS gmv FROM orders WHERE {week('paid_date')}"
 
 
 def candidate(original: str, blind: str, choice: str, *, metric: str = "销售额", source: str = "shop",
@@ -179,7 +179,7 @@ def test_table_names_are_dropped_from_the_recorded_filter():
 
 #: 订单关联客户；盲算另多一个比较两张表的列的条件
 JOINED = (f"SELECT SUM(o.amount) AS gmv FROM orders o JOIN customers c ON o.customer_id = c.id "
-          f"WHERE o.paid_date {WEEK}")
+          f"WHERE {week('o.paid_date')}")
 
 
 def test_a_condition_across_two_tables_is_not_recorded():
@@ -236,7 +236,7 @@ def test_equivalent_sql_or_fallback_or_other_aspects_are_not_recorded():
     assert "不只是去不去重" in derive(joined, SCHEMA)[1]
 
     # 同一列上的时间范围不同：差异说明说成 time_range（「原流程对 paid_date 的条件是 …，盲算是 …」），不是换了时间列，不写
-    ranged = candidate(RIGHT, RIGHT.replace("'2026-09-07'", "'2026-09-06'"), "b")
+    ranged = candidate(RIGHT, RIGHT.replace("'2026-09-08'", "'2026-09-07'"), "b")
     assert ranged["diff"]["fallback"] is False and [i["aspect"] for i in ranged["diff"]["items"]] == ["time_range"]
     assert "两边差在时间范围" in derive(ranged, SCHEMA)[1]
     # 同一列上换了筛选的值：两边都有条件（filter 两边都有），不是一边多出来的有效记录条件，不写
@@ -247,7 +247,7 @@ def test_equivalent_sql_or_fallback_or_other_aspects_are_not_recorded():
 
     # 只差一个方面、可那个方面对不上目录里的三项（关联方式）：不写，原因说清差在哪
     left = (f"SELECT SUM(o.amount) AS gmv FROM orders o LEFT JOIN customers c ON c.id = o.customer_id "
-            f"WHERE o.paid_date {WEEK}")
+            f"WHERE {week('o.paid_date')}")
     joins = candidate(left, left.replace("LEFT JOIN", "JOIN"), "b")
     assert joins["diff"]["fallback"] is False and [i["aspect"] for i in joins["diff"]["items"]] == ["join"]
     fact, why = derive(joins, SCHEMA)
@@ -551,7 +551,7 @@ async def test_an_inferred_condition_both_sides_use_is_extended(shop):
     """目录里推断的「is_test = 0」两边都按它筛了，盲算另外排除了退款：合起来写，原有的条件不丢。"""
     name, source_id = shop
     await seed(source_id, {"valid_filter": catalog.make_item("is_test = 0", "llm")})
-    base = f"SELECT SUM(amount) AS gmv FROM orders WHERE is_test = 0 AND paid_date {WEEK}"
+    base = f"SELECT SUM(amount) AS gmv FROM orders WHERE is_test = 0 AND {week('paid_date')}"
     out = await record_choices([candidate(base, extra("status <> 'refunded'", base), "b", source=name)],
                                run_id="run-1", node_title="复核", actor=None)
     assert out["written"] == [{"source": name, "table": "orders", "item": "valid_filter",
@@ -564,7 +564,7 @@ async def test_an_inferred_condition_both_sides_use_is_extended(shop):
 async def test_a_confirmed_condition_is_not_extended(shop):
     name, source_id = shop
     await seed(source_id, {"valid_filter": catalog.make_item("is_test = 0", "human", "confirmed")})
-    base = f"SELECT SUM(amount) AS gmv FROM orders WHERE is_test = 0 AND paid_date {WEEK}"
+    base = f"SELECT SUM(amount) AS gmv FROM orders WHERE is_test = 0 AND {week('paid_date')}"
     out = await record_choices([candidate(base, extra("status <> 'refunded'", base), "b", source=name)],
                                run_id="run-1", node_title="复核", actor=None)
     assert out["written"] == []
@@ -853,7 +853,7 @@ def test_the_preview_reads_the_catalog_as_it_is():
     assert said["b"]["write"] is False and "已有人工确认过的说法「order_date」" in said["b"]["reason"]
 
     inferred = {"orders": {"valid_filter": catalog.make_item("is_test = 0", "llm")}}
-    base = f"SELECT SUM(amount) AS gmv FROM orders WHERE is_test = 0 AND paid_date {WEEK}"
+    base = f"SELECT SUM(amount) AS gmv FROM orders WHERE is_test = 0 AND {week('paid_date')}"
     said = preview(candidate(base, extra("status <> 'refunded'", base), "a"), SCHEMA, inferred)
     assert said["b"]["write"] is True and said["b"]["value"] == "is_test = 0 AND status <> 'refunded'"
 
@@ -979,7 +979,7 @@ async def test_the_joint_preview_is_what_gets_written(shop, choices):
 
     name, source_id = shop
     await seed(source_id, {"valid_filter": catalog.make_item("is_test = 0", "llm")})
-    base = f"SELECT SUM(amount) AS gmv FROM orders WHERE is_test = 0 AND paid_date {WEEK}"
+    base = f"SELECT SUM(amount) AS gmv FROM orders WHERE is_test = 0 AND {week('paid_date')}"
     picked = [{**candidate(base, extra("status <> 'refunded'", base), "a", metric="销售额", source=name),
                "metric_id": "gmv"},
               {**candidate(base, extra("channel <> 'test'", base), "a", metric="订单金额", source=name),

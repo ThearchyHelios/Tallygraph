@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
@@ -47,8 +48,8 @@ async def source(tmp_path):
     await drop_source(sid)
 
 
-def sql_case(source_id: str, sql: str, *expectations: dict, seq: int = 1) -> dict:
-    fields = cases.normalize_case({"question": "上周的销售额是多少？", "gold": {"kind": "sql", "datasource_id": source_id,
+def sql_case(source_id: str, sql: str, *expectations: dict, seq: int = 1, question: str = "上周的销售额是多少？") -> dict:
+    fields = cases.normalize_case({"question": question, "gold": {"kind": "sql", "datasource_id": source_id,
                                    "sql": sql}, "expectations": list(expectations)})
     return {**fields, "id": None, "seq": seq}
 
@@ -65,6 +66,29 @@ async def run_of(run_id: str) -> Run:
 # --------------------------------------------------------------------------
 # SQL 探针
 # --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("basis, sql, expected", [
+    pytest.param("支付日", shop.RIGHT, 341.0, id="paid-date"),
+    pytest.param("下单日", shop.BY_ORDER_DATE, 338.0, id="order-date"),
+])
+async def test_shop_gold_includes_the_whole_last_day_but_not_next_midnight(source, basis, sql, expected):
+    # SQLite 的 DATE 列也能包含时分秒。按支付日只加 11，按下单日加 11 和 17，退款始终不计。
+    late = "2026-09-07 23:59:59.999"
+    midnight = "2026-09-08 00:00:00"
+    with closing(sqlite3.connect(source["path"])) as db, db:
+        db.executemany("INSERT INTO orders (amount, status, order_date, paid_date) VALUES (?, ?, ?, ?)", [
+            (11, "paid", late, late), (17, "paid", late, midnight),
+            (29, "paid", midnight, midnight), (31, "refunded", late, late),
+        ])
+    case = sql_case(source["id"], sql, {"kind": "scalar", "column": "gmv"},
+                    question=f"2026-09-01 至 2026-09-07 按{basis}统计、不含退款的销售额是多少？")
+    outcome = await gold.compute_gold(case, ctx())
+    assert outcome.ok, outcome.reason
+    [found] = outcome.sets
+    assert found.values["e1"]["value"] == expected
+    snapshot = artifact_store.load(found.snapshot)
+    assert snapshot["sql"] == sql and snapshot["rows"] == [[expected]]
 
 
 async def test_the_sql_probe_renders_variables_and_reads_the_sealed_snapshot(source):
