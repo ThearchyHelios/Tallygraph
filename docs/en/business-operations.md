@@ -155,3 +155,7 @@ The selected definition, metric edition and watch revision are checked at handof
 Describe a change such as assigning a metric owner or checking a metric every morning, or use the business actions menu. Common phrases can suggest editing a definition, creating a metric, creating or changing a watch, designing an attribution plan or filing one of three requests. Switch actions, return to the input or send only a question when the suggestion is wrong. Plan design requires builder access. Choose among similarly named definitions and select the specific watch to change.
 
 The original wording travels in navigation state, outside the URL. Disable and delete requests prefill the reason. Restore first lists eligible records and carries the reason into the chosen record. Reasons over five hundred characters must be shortened. Navigation does not send a question, apply model changes, submit a request or activate monitoring. Checks across three industries cover eight actions, narrow screens, live suggestions and role-based restoration.
+
+## Preserve published rules while revising a model
+
+Confirming or verifying a draft keeps the previous publication available when checking a new watch. Pending rules do not take effect early. Missing publication evidence or a source or table mismatch prevents draft reuse. Checks reproduced the missing rules across three industries and verified confirmed, verified and replaced drafts separately.

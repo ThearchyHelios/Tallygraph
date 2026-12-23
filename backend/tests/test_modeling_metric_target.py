@@ -11,6 +11,7 @@ from app.auth import remember_settings
 from app.db.models_metrics import SemanticMetric
 from app.db.models_modeling import ModelingCandidate
 from app.db.models_monitoring import MetricWatch
+from app.monitoring.watch_context import published_watch_context
 from tests.fakes import auth_env
 from tests.test_measure_journeys import api, fields, workspace
 from tests.test_modeling_onboarding import iso_env  # noqa: F401
@@ -170,6 +171,40 @@ async def test_reopen_and_apply_only_the_reviewed_document(iso_env):
     assert current["pending_revision"] is None
     duplicate = await client.post(path + "/v2-diff/apply", params=target, json=request)
     assert duplicate.status_code == 409
+
+
+@pytest.mark.parametrize("scene", SCENES)
+async def test_unpublished_revision_preserves_the_previous_watch_rules(iso_env, scene):
+    db, client, _ = iso_env
+    path, key, target = await published(iso_env, scene)
+    metric = (await db.scalars(select(SemanticMetric))).one()
+    before = await published_watch_context(db, metric)
+    assert before["reconcile_spec"]["fact_table"] == metric.table_name
+    comparison = await api(client, "POST", path + "/reimport-v2", params=target, json={
+        "candidate_key": key, "title": "新版说明", "raw_text": "口径定义为业务月报中完成复核的全部记录。",
+    })
+    await api(client, "POST", path + "/v2-diff/apply", params=target, json={
+        "candidate_key": key, "accept_fields": ["business_summary"],
+        "review_ref": comparison["diff_items"][0]["review_ref"],
+    })
+    candidate = await db.scalar(select(ModelingCandidate).where(ModelingCandidate.target_ref == metric.key)
+                                .execution_options(populate_existing=True))
+    assert candidate.status != "published"
+    assert await published_watch_context(db, metric) == before
+    # Even a locally verified edit must not replace the calculation before publication.
+    candidate.status = "verified"
+    candidate.payload = {**candidate.payload, "technical": {
+        **candidate.payload["technical"], "reconcile_spec": {"fact_table": "unpublished"},
+    }}
+    await db.commit()
+    assert await published_watch_context(db, metric) == before
+    baseline = candidate.baseline_payload
+    candidate.baseline_payload = {**baseline, "technical": {**baseline["technical"], "source_id": "unrelated"}}
+    await db.commit()
+    assert not await published_watch_context(db, metric)
+    candidate.baseline_payload = {}
+    await db.commit()
+    assert not await published_watch_context(db, metric)
 
 
 async def test_optional_business_spec_is_one_explicit_creation(iso_env):

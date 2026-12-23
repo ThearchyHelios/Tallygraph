@@ -38,15 +38,21 @@ async def published_watch_context(session: AsyncSession, metric: SemanticMetric)
         select(ModelingCandidate).where(
             ModelingCandidate.workspace_id == workspace,
             ModelingCandidate.kind == "metric", ModelingCandidate.target_ref == metric.key,
-            ModelingCandidate.status == "published",
-        ).order_by(ModelingCandidate.updated_at.desc(), ModelingCandidate.id.desc()).limit(1)
+            ModelingCandidate.status.in_(("published", "confirmed", "verified")),
+        ).order_by((ModelingCandidate.status == "published").desc(),
+                   ModelingCandidate.updated_at.desc(), ModelingCandidate.id.desc()).limit(1)
     )
     if candidate is None:
         return {}
-    payload = candidate.baseline_payload or candidate.payload or {}
+    # Accepting an edit changes the candidate's status before the published
+    # metric changes. Only its previous publication may feed a new watch.
+    pending = candidate.status != "published"
+    payload = candidate.baseline_payload or ({} if pending else candidate.payload or {})
     technical = payload.get("technical") or {}
     source = technical.get("source_id") or payload.get("source_id")
     if source and source != metric.source_id:
+        return {}
+    if pending and (not source or technical.get("table_name") != metric.table_name):
         return {}
     spec = technical.get("reconcile_spec") or {}
     snap = await session.scalar(
@@ -56,6 +62,8 @@ async def published_watch_context(session: AsyncSession, metric: SemanticMetric)
             ModelingPublishSnapshot.action == "publish",
         ).order_by(ModelingPublishSnapshot.snapshot_version.desc()).limit(1)
     )
+    if pending and snap is None:
+        return {}
     settings = (snap.applied_summary or {}).get("effective_business_settings") if snap else None
     if settings is None:
         # Backwards compatibility with publications preceding calendar snapshots.
