@@ -1,6 +1,7 @@
 """Select immutable built-ins or a workspace-local, data-only vocabulary."""
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass
 import re
 from typing import Any, Mapping
@@ -27,7 +28,7 @@ def validate_selection(value: Any) -> str | dict[str, Any]:
     if isinstance(value, str) and (value == "auto" or value in _BUILTINS):
         return value
     if not isinstance(value, dict) or set(value) - {
-        "id", "version", "title", "keywords", "metric_names", "period_terms", "roles", "period_prompt"
+        "id", "version", "title", "keywords", "metric_names", "period_terms", "roles", "period_prompt", "guidance"
     }:
         raise ValueError("行业包格式无法识别或包含不支持的操作")
     key = _label(value.get("id"))
@@ -39,6 +40,20 @@ def validate_selection(value: Any) -> str | dict[str, Any]:
                keywords=_terms(value.get("keywords", [])))
     if "period_prompt" in value:
         out["period_prompt"] = _label(value["period_prompt"])
+    if "guidance" in value:
+        hints = value["guidance"]
+        if not isinstance(hints, dict) or set(hints) - GENERIC["guidance"].keys():
+            raise ValueError("行业引导含未知或不可配置的字段")
+        clean = {}
+        for field, content in hints.items():
+            if field in ("validation_hints", "investigation_hints", "event_terms"):
+                limit = 32 if field == "event_terms" else 6
+                if not isinstance(content, list) or len(content) > limit:
+                    raise ValueError(f"行业引导列表最多包含 {limit} 项")
+                clean[field] = list(dict.fromkeys(_label(entry) for entry in content))
+            else:
+                clean[field] = _label(content)
+        out["guidance"] = clean
     names = value.get("metric_names", {})
     if not isinstance(names, dict) or len(names) > 32:
         raise ValueError("指标名称映射无效")
@@ -80,5 +95,24 @@ def select_pack(selection: Any = "auto", *, text: str = "", schema: str = "") ->
     return DomainPack(GENERIC)
 
 
-def options() -> dict[str, Any]:
-    return {"packs": [DomainPack(p).metadata() for p in _BUILTINS.values()], "calendars": CALENDARS.copy()}
+def guidance(selection: Any = "auto") -> dict[str, Any]:
+    """Advisory copy only. A schema match never activates an industry's business assumptions.
+
+    Do not put these strings into a query, a model prompt, or a runtime verdict. A
+    workspace's custom vocabulary stays local and cannot change calendar execution.
+    """
+    pack = select_pack(selection)
+    guide = deepcopy({**GENERIC["guidance"], **pack.data.get("guidance", {})})
+    guide["event_terms"] = list(dict.fromkeys([*GENERIC["guidance"]["event_terms"], *guide["event_terms"]]))
+    calendars = {**GENERIC["calendars"], **pack.data.get("calendars", {})}
+    return {**pack.metadata(), **guide, "calendars": calendars}
+
+
+def options(selection: Any = "auto") -> dict[str, Any]:
+    """Offer built-in choices without leaking another workspace's custom guide."""
+    packs = []
+    for key, pack in _BUILTINS.items():
+        item = guidance(key)
+        packs.append({**DomainPack(pack).metadata(), "calendars": item["calendars"], "guidance": item})
+    selected = guidance(selection)
+    return {"packs": packs, "calendars": selected["calendars"], "guidance": selected}

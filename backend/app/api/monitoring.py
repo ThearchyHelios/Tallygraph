@@ -571,7 +571,7 @@ async def create_batch_monitoring_check(
             raise CodedHTTPException(
                 422,
                 f"当前自动枚举对象数量超过单次解析上限（已解析 {len(subs)} 个且存在截断）。"
-                "为防止静默漏检，本次已拒绝执行；请先按上级维度（如工厂/大区）缩小范围后分批检查。",
+                "为防止静默漏检，本次已拒绝执行；请先按上级维度缩小范围后分批检查。",
                 "batch_objects_truncated",
                 field="monitoring_target",
             )
@@ -605,7 +605,7 @@ async def create_batch_monitoring_check(
             422,
             f"单次批量检查最多支持 {max_batch_cells} 个对象×周期组合（当前共 {requested_objects} 个对象 × "
             f"{requested_period_pairs} 组周期 = {total_cells} 格，超出上限）。为避免静默漏检，本次已拒绝执行；"
-            f"请按每批最多 {max_objs_per_batch} 个对象拆分为 {suggested_batches} 批，或按上级维度（如工厂/大区）筛选后分批核对。",
+            f"请按每批最多 {max_objs_per_batch} 个对象拆分为 {suggested_batches} 批，或按上级维度筛选后分批核对。",
             "batch_limit_exceeded",
         )
 

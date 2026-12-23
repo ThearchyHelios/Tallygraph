@@ -32,7 +32,7 @@ from sqlalchemy import desc, select
 from app.modeling.measures import validate_measure_roles
 from app.semantics.measures import KIND_LABELS, Measure
 from app.modeling.period_evidence import OPTIONS, affirmative_clauses, period_question, proposals
-from app.domain_packs.registry import CALENDARS, DomainPack, options as pack_options, select_pack, validate_selection
+from app.domain_packs.registry import CALENDARS, DomainPack, guidance, options as pack_options, select_pack, validate_selection
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -364,7 +364,7 @@ _DEFAULT_BUSINESS_SETTINGS: dict[str, Any] = {
     "business_day_cutoff_hour": 0,
     "calendar_ref": "standard_daily",
     "domain_pack": "auto",
-    "shift_mode": "two_shift",
+    "shift_mode": "none",
     "non_working_days": [],
     "non_working_dates": [],
     "event_window_lag_periods": None,
@@ -373,7 +373,7 @@ _VALID_TIMESTAMP_KINDS = frozenset({
     "auto", "explicit_offset", "naive_with_stored_tz", "date_only", "require_offset_or_stored_tz",
 })
 _VALID_CALENDAR_REFS = frozenset(CALENDARS)
-_VALID_SHIFT_MODES = frozenset({"single_shift", "two_shift", "three_shift", "continuous_24h", "custom"})
+_VALID_SHIFT_MODES = frozenset({"none", "single_shift", "two_shift", "three_shift", "continuous_24h", "custom"})
 _VALID_WEEKDAYS = frozenset({"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"})
 _WEEKDAY_ORDER = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 _LAG_TO_OPTION_KEY: dict[int, str] = {
@@ -437,7 +437,7 @@ def _event_window_question_options() -> list[dict[str, Any]]:
         {
             "key": "prev_2_periods_with_onsite_check",
             "label": "关联同统计期及前 2 期事件（lag=2），全部标注「有记录线索，待现场核实」",
-            "business_effect": "覆盖跨 2 个周期的提前征兆（如前两日设备检修或上游晚点），仍严格受限于 [target-2, target] 半开边界",
+            "business_effect": "检查本期和前两个统计期的事件，不纳入后续发生的记录。",
             "rule_patch": {
                 "event_window_lag_periods": 2,
                 "require_onsite_confirmation": True,
@@ -494,7 +494,7 @@ def normalize_business_settings(raw: Mapping[str, Any] | None, *, base: Mapping[
         if cal == "workdays_mon_fri" and "non_working_days" not in raw and not merged.get("non_working_days"):
             merged["non_working_days"] = ["Sat", "Sun"]
     if raw.get("shift_mode") is not None:
-        sm = str(raw.get("shift_mode") or "two_shift").strip().lower()
+        sm = str(raw.get("shift_mode") or "none").strip().lower()
         if sm not in _VALID_SHIFT_MODES:
             raise MonitoringValidationError(
                 f"不支持的班次模式「{sm}」，可选：{', '.join(sorted(_VALID_SHIFT_MODES))}",
@@ -759,7 +759,7 @@ async def _build_onboarding_state(
             "step_key": "documents",
             "code": "missing_business_spec",
             "title": "建议补充业务规范文档",
-            "reason": "当前仅上传了参考报表，缺少文字规范时难以自动识别跨日班次、扣减期或事件窗口规则。",
+            "reason": "当前仅上传了参考报表，缺少文字规范时难以自动识别跨日区间、调整项归属期或事件窗口规则。",
             "fix_action": "请上传或粘贴业务规范说明后执行联合分析。",
             "target_tab": "import",
             "can_retry": False,
@@ -874,7 +874,7 @@ async def _build_onboarding_state(
             break
 
     config_advisories: list[dict[str, Any]] = []
-    shift_mode = str(biz_settings.get("shift_mode") or "two_shift").strip().lower()
+    shift_mode = str(biz_settings.get("shift_mode") or "none").strip().lower()
     if shift_mode in ("two_shift", "three_shift") and metric_cands:
         has_shift_dim = any(
             any(
@@ -914,7 +914,7 @@ async def _build_onboarding_state(
         "steps": steps,
         "blockers": blockers,
         "config_advisories": config_advisories,
-        "domain_options": pack_options(),
+        "domain_options": pack_options(biz_settings.get("domain_pack", "auto")),
         "selected_pack": summary.get("selected_pack"),
         "business_settings": biz_settings,
         "draft_checkpoint": checkpoint,
@@ -1606,8 +1606,7 @@ def _detect_schema_profile(ds: DataSource, domain: DomainPack | None = None) -> 
 
 
 _EVENT_SCOPE_EXCLUSION_TOKENS = (
-    "factory", "plant", "region", "area", "site", "warehouse", "store", "shop", "workshop",
-    "line", "shift", "carrier", "channel", "dept", "team", "org", "tenant", "country", "city", "zone",
+    "region", "area", "site", "channel", "dept", "team", "org", "tenant", "country", "city", "zone",
 )
 _EVENT_NON_TYPE_TOKENS = (
     "time", "date", "_ts", "_at", "duration", "minutes", "mins", "seconds", "hours",
@@ -1629,6 +1628,7 @@ async def _classify_event_table_columns(
     ecols: Sequence[str],
     obj_col: str,
     fact_dim_cols: Sequence[str],
+    domain: DomainPack,
 ) -> dict[str, Any]:
     """Semantically classify event table columns — NEVER misclassifying scope dims (`factory_code`/`region_code`) as event_type!"""
     ecols_list = [str(c) for c in ecols if str(c).strip()]
@@ -1636,7 +1636,7 @@ async def _classify_event_table_columns(
     fact_dim_low = {str(c).lower() for c in fact_dim_cols}
 
     e_obj_col = ecols_low.get(obj_col.lower()) or next(
-        (c for c in ecols_list if any(k in c.lower() for k in ("line", "warehouse", "object", "store", "equip", "entity"))),
+        (c for c in ecols_list if any(k in c.lower() for k in domain.terms("event_object"))),
         None,
     )
     e_ts_col = next(
@@ -1663,7 +1663,8 @@ async def _classify_event_table_columns(
         cl = col.lower()
         if cl in excluded_for_type or cl.endswith("_id") or cl.startswith("id_"):
             return True
-        if any(tok in cl for tok in _EVENT_SCOPE_EXCLUSION_TOKENS):
+        if any(tok in cl for tok in (*_EVENT_SCOPE_EXCLUSION_TOKENS, *domain.terms("event_object"),
+                                    *domain.terms("parent_alias"), *domain.terms("subgrain"))):
             return True
         if any(tok in cl for tok in _EVENT_NON_TYPE_TOKENS):
             return True
@@ -1736,9 +1737,9 @@ async def _classify_event_table_columns(
             break
 
     # Detect composite object / parent scope columns shared between fact table dims and event table
-    _SUBGRAIN_TOKENS = ("shift", "carrier", "channel", "slot", "batch")
+    subgrain_tokens = domain.terms("subgrain")
     _PARENT_SEMANTIC_GROUPS = (
-        ("factory", "plant", "site", "mill", "fab", "workshop", "shop"),
+        domain.terms("parent_alias"),
         ("region", "area", "zone", "district", "territory"),
         ("country", "nation", "market"),
         ("org", "tenant", "company", "bu", "branch", "dept", "division"),
@@ -1771,11 +1772,11 @@ async def _classify_event_table_columns(
                         break
         if matched_ecol and matched_ecol.lower() not in used_core:
             scope_columns[fdim] = matched_ecol
-            is_subgrain = any(tok in fl for tok in _SUBGRAIN_TOKENS)
+            is_subgrain = any(tok in fl for tok in subgrain_tokens)
             if not is_subgrain and (f_idx < obj_idx or any(tok in fl for grp in _PARENT_SEMANTIC_GROUPS for tok in grp)):
                 parent_scope_columns[fdim] = matched_ecol
 
-    detail_priority = ("summary", "desc", "detail", "message", "note", "remark", "duration", "end_time", "shift", "carrier", "channel")
+    detail_priority = ("summary", "desc", "detail", "message", "note", "remark", "duration", "end_time", *subgrain_tokens)
     detail_cols: list[str] = []
     for tok in detail_priority:
         for c in ecols_list:
@@ -2180,8 +2181,10 @@ async def _stage_workspace_analysis(
     from app.modeling.compiler import _spec_corpus
 
     spec_txt = _spec_corpus(docs)
+    selection = normalize_business_settings((ws.last_analysis_summary or {}).get("business_settings"))["domain_pack"]
+    guide = guidance(selection)
     domain = select_pack(
-        normalize_business_settings((ws.last_analysis_summary or {}).get("business_settings"))["domain_pack"],
+        selection,
         text=f"{ws.domain_label or ''} {spec_txt}",
         schema=" ".join(c for cols in authorized_tables_map.values() for c in cols),
     )
@@ -2482,18 +2485,18 @@ async def _stage_workspace_analysis(
                     c
                     for c in fcols
                     if c.lower() != date_col.lower()
-                    and any(suf in c.lower() for suf in ("_code", "_id", "shift", "carrier", "warehouse", "line", "factory", "region", "store"))
-                    and not any(mt in c.lower() for mt in ("_racks", "_qty", "_count", "_amt", "theory", "planned", "good_", "scrap", "orders", "capacity"))
+                    and any(suf in c.lower() for suf in (*domain.terms("dimension"), *domain.terms("subgrain")))
+                    and not any(mt in c.lower() for mt in ("_qty", "_count", "_amt", *domain.terms("ceiling"), *domain.terms("intermediate")))
                     and c.lower() != "id"
                 ]
             )
-            # Probe multi-row per day & cross-day timestamps generically
-            if date_col and code_cols:
-                obj_col = (
-                    str(saved_col_roles["object_column"])
-                    if saved_col_roles.get("object_column") in fcols
-                    else next((c for c in code_cols if any(k in c.lower() for k in ("line", "warehouse", "store", "object", "equip"))), code_cols[0])
-                )
+            # Both probes and entity creation must use the same object.
+            object_cols = (bp_preview or {}).get("object_join_cols") or [
+                c for c in code_cols if not any(k in c.lower() for k in domain.terms("subgrain"))
+            ]
+            object_col = saved_col_roles.get("object_column")
+            obj_col = object_col if object_col in fcols else (object_cols or code_cols or [""])[-1]
+            if date_col and obj_col:
                 try:
                     q_mr = f"SELECT MAX(cnt) FROM (SELECT {obj_col}, {date_col}, COUNT(*) AS cnt FROM {ftbl} GROUP BY {obj_col}, {date_col}) t"
                     r_mr = await run_query(primary_ds, q_mr, limits=QueryLimits(timeout_seconds=8, max_rows=5))
@@ -2640,17 +2643,11 @@ async def _stage_workspace_analysis(
                         )
 
             # In blank customer workspaces (ZERO pre-existing entities!), also draft primary business entity & event binding!
-            if not src_ents and code_cols:
-                obj_col = (
-                    str(saved_col_roles["object_column"])
-                    if saved_col_roles.get("object_column") in fcols
-                    else next(
-                        (c for c in code_cols if any(k in c.lower() for k in ("line", "warehouse", "store", "object", "equip"))),
-                        code_cols[-1],
-                    )
-                )
+            if not src_ents and obj_col:
                 ent_key = f"ent_{re.sub(r'[^a-z0-9_]+', '_', obj_col.lower())}"[:48]
-                ent_lbl = "产线" if "line" in obj_col.lower() else ("仓库" if "warehouse" in obj_col.lower() else f"业务对象 ({obj_col})")
+                ent_lbl = guide["dimension_label"]
+                if guide["id"] == "generic":
+                    ent_lbl += f" ({obj_col})"
                 init_members: list[dict[str, Any]] = []
                 try:
                     rm = await run_query(
@@ -2717,6 +2714,7 @@ async def _stage_workspace_analysis(
                         ecols=ecols,
                         obj_col=obj_col,
                         fact_dim_cols=code_cols,
+                        domain=domain,
                     )
                     ecols_set = set(ecols)
                     e_obj_col = (
@@ -2980,7 +2978,11 @@ async def _stage_workspace_analysis(
     # Axis 2: Deduction / Scrap date attribution conflict (occurrence date vs registration date)
     ev_ded_prod = _find_line_evidence(docs, domain.terms("occurrence_terms"))
     ev_ded_reg = _find_line_evidence(docs, domain.terms("registration_terms"))
-    if not root_blueprint.get("measure") and metric_keys_created and ((ev_ded_prod and ev_ded_reg) or (probe_findings["has_deduction_table"] and (ev_ded_prod or ev_ded_reg))):
+    has_adjustment = (root_blueprint.get("deduction") or root_blueprint.get("available_deduction")
+                      or probe_findings["has_deduction_table"] or keep_existing)
+    needs_adjustment_date = ((ev_ded_prod and ev_ded_reg)
+                             or (probe_findings["has_deduction_table"] and (ev_ded_prod or ev_ded_reg)))
+    if has_adjustment and needs_adjustment_date and not root_blueprint.get("measure") and metric_keys_created:
         prov = [*ev_ded_prod[:2], *ev_ded_reg[:2]]
         await _upsert_question(
             session,
@@ -3022,7 +3024,7 @@ async def _stage_workspace_analysis(
 
     # Axis 3: Multi-row per entity-day denominator deduplication
     ev_cap_dedup = _find_line_evidence(docs, domain.terms("dedup_terms"))
-    ev_cap_sum = _find_line_evidence(docs, ("直接求和", "逐行累加", "每行按全天", "原口径"))
+    ev_cap_sum = _find_line_evidence(docs, ("直接求和", "逐行累加", "每行按全天", "对所有明细行求和"))
     if not root_blueprint.get("measure") and metric_keys_created and ((ev_cap_dedup and ev_cap_sum) or (probe_findings["has_multi_row_per_day"] and (ev_cap_dedup or ev_cap_sum))):
         prov = [*ev_cap_dedup[:2], *ev_cap_sum[:2]]
         await _upsert_question(
@@ -3089,7 +3091,7 @@ async def _stage_workspace_analysis(
                 },
                 {
                     "key": "single_object_only",
-                    "label": "仅在单对象/单班次粒度启用乘积因子拆解",
+                    "label": "仅在单一对象和明细层级启用乘积因子拆解",
                     "business_effect": "多对象汇总层级仅做维度切分，不套用跨对象乘积公式",
                     "rule_patch": {"applicable_scope": {"rollup_closure_verified": False, "valid_grains": ["single_object"]}},
                 },
@@ -3104,7 +3106,7 @@ async def _stage_workspace_analysis(
         questions_created.append("factor_rollup_closure_scope")
 
     # Axis 5: Event association window & field verification boundary
-    ev_event_doc = _find_line_evidence(docs, ("停机", "排产", "事件", "承运", "中断", "工单", "安灯", "现场核实"))
+    ev_event_doc = _find_line_evidence(docs, guide["event_terms"])
     eb_cands = [c for c in candidates if c.kind == "event_binding"]
     if metric_keys_created and (eb_cands or ev_event_doc):
         eb_keys = [e.candidate_key for e in eb_cands]
@@ -3118,7 +3120,7 @@ async def _stage_workspace_analysis(
             category="event_mapping",
             priority="medium",
             assigned_role="business_owner",
-            title="业务异常事件（如排产调减、停机或承运中断）关联至对象时的时间窗口与现场核实边界如何设定？",
+            title=guide["event_prompt"],
             business_context=(
                 "系统可将业务事件按对象标识与异常发生时间窗口关联作为证据线索，但无法仅凭数据库记录证明因果关系。"
                 "请确认有效关联时间窗口（支持当期 0 期、前 1 期或前 2 期），并明确哪些事件仍需现场责任人复核确认。"
@@ -3669,6 +3671,25 @@ async def save_workspace_field_mappings(
     ws.last_analysis_summary = summary
     ws.revision = int(ws.revision or 1) + 1
     ws.updated_at = utcnow()
+
+    # A pending event-type suggestion must not override the builder's explicit field choice.
+    event_table = clean_roles.get("event_table_name")
+    event_type = clean_roles.get("event_type_column")
+    if event_table and event_type:
+        pending = await session.scalar(select(ModelingQuestion).where(
+            ModelingQuestion.workspace_id == workspace_id,
+            ModelingQuestion.question_key == f"event_type_col_{event_table}",
+            ModelingQuestion.status.in_(("open", "delegated", "deferred")),
+        ))
+        if pending:
+            pending.status = "answered"
+            pending.selected_option = next(
+                (o["key"] for o in pending.options if o["key"] == f"col_{event_type}"),
+                "confirmed_field_mapping",
+            )
+            pending.answer_reason = f"已在字段映射中指定事件类型列 {event_type}"
+            pending.answered_by, pending.answered_at = actor, utcnow()
+            pending.revision += 1
 
     # Mark any prior `schema_field_mapping_required` question as answered cleanly
     map_qs = list(

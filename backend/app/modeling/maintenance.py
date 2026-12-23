@@ -685,18 +685,8 @@ async def scan_maintenance_drift(
                     if ckey in rejected_keys:
                         suppressed_rejected.append(ckey)
                         continue
-                    # Suggest business category heuristically without claiming root cause
-                    low_c = code_s.lower()
-                    if any(k in low_c for k in ("stop", "fault", "down", "clamp", "sensor", "break")):
-                        suggested_cat = "设备/设施异常停机类"
-                    elif any(k in low_c for k in ("sched", "plan", "shift")):
-                        suggested_cat = "排产/计划调整类"
-                    elif any(k in low_c for k in ("carrier", "outage", "delay", "customs", "transit")):
-                        suggested_cat = "履约/物流异常类"
-                    elif any(k in low_c for k in ("routine", "calibrat", "check", "inspect")):
-                        suggested_cat = "例行点检/背景事件类"
-                    else:
-                        suggested_cat = "未分类业务事件（待业务确认）"
+                    # Unknown identifiers are opaque until a business owner confirms their meaning.
+                    suggested_cat = "未分类业务事件（待业务确认）"
 
                     await _upsert_candidate(
                         session,

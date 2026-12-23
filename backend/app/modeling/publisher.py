@@ -2164,7 +2164,7 @@ async def create_watch_draft_from_modeling(
     eff_nwd = list(ws_bs.get("non_working_days") or [])
     eff_nw_dates = list(ws_bs.get("non_working_dates") or [])
     eff_cutoff = int(ws_bs.get("business_day_cutoff_hour") or 0)
-    eff_shift = str(ws_bs.get("shift_mode") or "two_shift")
+    eff_shift = str(ws_bs.get("shift_mode") or "none")
     skip_weekends = eff_cal_ref == "workdays_mon_fri" or {"sat", "sun"}.issubset({d.lower() for d in eff_nwd})
     eff_cal_tags = {dt_s: "non_working_day" for dt_s in eff_nw_dates}
 

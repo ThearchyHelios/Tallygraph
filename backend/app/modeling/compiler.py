@@ -30,10 +30,10 @@ _SAFE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 _DAY_QUALIFIERS = ("full_day", "day_", "daily", "total_day", "24h")
 _MEASURE_EXCLUSION_TOKENS = (
-    "_racks", "_qty", "_count", "_cnt", "_amount", "_amt", "_minutes", "_mins", "_hours", "_hrs",
+    "_qty", "_count", "_cnt", "_amount", "_amt", "_minutes", "_mins", "_hours", "_hrs",
     "_seconds", "_rate", "_ratio", "_pct", "_price", "_cost", "_value", "theory", "theoretical",
-    "planned", "plan_", "good_", "scrap", "orders", "units", "delivered", "dispatched", "output",
-    "capacity", "cap_", "budget", "target_", "duration", "downtime", "runtime", "volume", "weight",
+    "planned", "plan_", "units", "output",
+    "capacity", "cap_", "budget", "target_", "duration", "runtime", "volume", "weight",
     "revenue", "profit", "max_", "min_", "quota", "limit", "ceiling", "accepted", "pass_",
 )
 
@@ -310,6 +310,7 @@ def infer_semantic_blueprint(
                 or c in (explicit.get("parent_object_column"), explicit.get("object_column"), explicit.get("subgrain_column"))
             )
             and not _is_measure_like_col(c)
+            and not any(t in c.lower() for t in pack.terms("measure_tokens"))
             and c.lower() not in ("id", "is_valid", "status")
         ]
         # Preserve explicitly specified parent_object / object / subgrain columns in strict hierarchy order!
