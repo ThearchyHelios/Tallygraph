@@ -33,6 +33,12 @@ export function runName(run: PlanRun) {
   return run.watch_id ? '监控执行 v' + run.version : run.version ? '正式执行 v' + run.version : '草稿试运行'
 }
 
+// Earlier runs only included counterchecks for hypotheses and investigations.
+// Render each saved instruction once, including when a condition was not met.
+export function runDetails(details: string[] = [], countercheck?: string) {
+  return countercheck ? details.filter(line => line !== '人工排查反例　' + countercheck) : details
+}
+
 function RunSummary({ run, root, selectRun }: Pick<PlanControls, 'root' | 'selectRun'> & { run: PlanRun }) {
   const scope = Object.entries(run.scope).map(([key, value]) => {
     const label = root.dimensions.find(d => d.key === key)?.label || key
@@ -62,6 +68,8 @@ function RunSummary({ run, root, selectRun }: Pick<PlanControls, 'root' | 'selec
       {pair.issues.map((v, i) => <p className="break-words text-err" key={i}>{v}</p>)}
       {pair.results.map(result => {
         const row = rows.find(r => r.node.id === result.id)
+        const check = row?.node.countercheck
+        const details = runDetails(result.details, check)
         return <div className="space-y-1.5 border-l-2 pl-3" key={result.id} style={{marginLeft: ((row?.depth || 1) - 1) * 14}}>
           <div className="flex flex-wrap items-center gap-1.5">
             <span className={clsx('chip', {verified: 'text-ok', blocked: 'text-err', pending: 'text-warn', skipped: 'text-dim'}[result.status])}>{statusLabels[result.status]}</span>
@@ -73,8 +81,11 @@ function RunSummary({ run, root, selectRun }: Pick<PlanControls, 'root' | 'selec
           </div>
           {row?.node.description && <p className="break-words text-dim">{row.node.description}</p>}
           <p className="break-words">{result.summary}</p>
-          {!!result.details?.length && <ul className="space-y-1 rounded-lg bg-elev p-2 text-dim">
-            {result.details.map((detail, i) => <li key={i} className="tnum break-words">{detail}</li>)}
+          {check && <p className="whitespace-pre-wrap break-words text-dim" data-testid={`plan-run-countercheck-${pairIndex}-${result.id}`}>
+            反例核对　{check}
+          </p>}
+          {!!details.length && <ul className="space-y-1 rounded-lg bg-elev p-2 text-dim">
+            {details.map((detail, i) => <li key={i} className="tnum break-words">{detail}</li>)}
           </ul>}
         </div>
       })}

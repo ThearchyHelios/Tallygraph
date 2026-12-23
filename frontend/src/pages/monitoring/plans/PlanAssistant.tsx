@@ -75,7 +75,7 @@ export function PlanAssistant({ plan, root, metrics, draft, apply, work, purpose
 
   return <section aria-label={heading} className="min-w-0 space-y-3 rounded-xl border bg-panel p-4">
     <h2 className="flex items-center gap-2 text-sm font-semibold"><Sparkles className="text-accent" size={15}/>{heading}</h2>
-    <p className="text-dim">{feedback ? '根据同名原步骤的业务反馈，建议补充核实方法或反证线索。可先采纳，再到编辑页继续调整规则。' :
+    <p className="text-dim">{feedback ? '仅参考分析项、上级步骤和指标口径都与当前草稿一致的反馈。采纳后可在编辑页继续调整规则。' :
       revision ? '描述需要调整的步骤，或上传新版业务规范。核对修改建议与监控影响后再采纳。' :
       '描述要分析的变化和日常排查经验，或上传文档。也可以直接手工编辑归因结构。'}</p>
     {turns.length > 0 && <details className="text-dim">

@@ -127,3 +127,19 @@ def test_equation_needs_both_endpoints_not_just_matching_delta():
         formula_result("sum", read("收入", 100, 95), [read("现金", 50, 40), read("在线", 50, 45)])
     with pytest.raises(PlanIssue, match="分母为零"):
         formula_result("ratio", read("达成率", 30, 100, "%"), [read("实际", 30, 50), read("目标", 0, 50)])
+
+
+async def test_formula_and_reused_dimension_have_separate_review_instructions(iso_env):
+    session, client, _ = iso_env
+    total, count, average = await retail(session, client)
+    result = await run(session, total, [
+        dict(id="sales", kind="formula", label="收入", operation="product", operands=[count, average],
+             countercheck="核对撤单是否被重复统计"),
+        dict(id="one", kind="dimension", label="区域调价", dimension="region", countercheck="检查同期未调价区域"),
+        dict(id="two", kind="dimension", label="活动影响", dimension="region", countercheck="查看未办活动的区域"),
+    ])
+    assert result["status"] == "passed"
+    sales, one, two = result["results"]
+    assert "撤单" in sales["details"][-1]
+    assert "未调价" in one["details"][-1] and "未调价" not in str(two["details"])
+    assert "未办活动" in two["details"][-1] and "未办活动" not in str(one["details"])

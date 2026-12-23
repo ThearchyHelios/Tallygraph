@@ -3,7 +3,7 @@ import { plansApi, type FeedbackInput, type PlanDocument, type PlanRun } from '.
 import { toast } from '../../../components/ui'
 import { formatDateTime } from '../../../lib/format'
 import { PlanAssistant } from './PlanAssistant'
-import { type PlanControls, runName } from './PlanRuns'
+import { type PlanControls, runDetails, runName } from './PlanRuns'
 import { kindNames, ordered } from './tree'
 
 const decisions = { confirmed: '核实相符', rejected: '核实不符', uncertain: '仍不确定' }
@@ -75,7 +75,7 @@ export function PlanFeedbackPanel({ plan, draft, apply, root, metrics, sync, wor
               return result && <div key={i} className="space-y-1">
                 <p className="font-medium">{pair.base_period} → {pair.target_period}</p>
                 <p>{result.summary}</p>
-                {result.details?.map((text, j) => <p key={j} className="text-dim">{text}</p>)}
+                {runDetails(result.details, node.countercheck).map((text, j) => <p key={j} className="text-dim">{text}</p>)}
               </div>
             })}
             {node.countercheck && <p className="text-dim">反证线索　{node.countercheck}</p>}

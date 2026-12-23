@@ -287,8 +287,6 @@ class _Execution:
                 self.groupings[group] = await self.groups(focus, node.dimension)
             return self.groupings[group]
         details = []
-        if node.countercheck:
-            details.append(f"人工排查反例　{node.countercheck}")
         if not node.evidence_key:
             return {"status": "pending", "summary": "尚未绑定证据指标，需要业务人员补充核实。",
                     "details": details, "signal": "unknown"}
@@ -388,6 +386,9 @@ async def evaluate_plan(
                 except Exception as exc:
                     result = {"status": "blocked", "summary": _failure(exc)}
                     out["issues"].append(f"「{node.label}」{result['summary']}")
+            if node.countercheck and result["status"] in ("verified", "pending"):
+                # Reused dimension readings must not inherit another step's review note.
+                result = {**result, "details": [*result.get("details", []), f"人工排查反例　{node.countercheck}"]}
             statuses[node.id] = result["status"]
             out["results"].append(dict(id=node.id, label=node.label, kind=node.kind,
                                        metric_key=focus, parent_id=node.parent_id, **result))

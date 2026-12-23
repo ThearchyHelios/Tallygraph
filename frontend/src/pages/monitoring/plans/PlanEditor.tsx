@@ -216,11 +216,12 @@ function NodeRules({ node, nodes, root, metrics, change }: Omit<EditorProps, 'up
           {Object.entries(directions).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
         </select>
       </label>}
-      <label className="block">什么情况能反驳这一判断？
-        <textarea rows={2} maxLength={400} className="field mt-1" data-testid="plan-node-countercheck"
-          value={node.countercheck || ''} onChange={e => change({ countercheck: e.target.value })}/>
-      </label>
     </>}
+    <label className="block">什么情况能反驳这一判断？
+      <textarea rows={2} maxLength={400} className="field mt-1" data-testid="plan-node-countercheck"
+        placeholder="写下需要额外核对的例外情况或对照证据"
+        value={node.countercheck || ''} onChange={e => change({ countercheck: e.target.value })}/>
+    </label>
     <div className="flex gap-2">
       <label className="min-w-0 flex-1">执行条件
         <select className="field mt-1" data-testid="plan-node-condition" value={node.condition || 'always'}
