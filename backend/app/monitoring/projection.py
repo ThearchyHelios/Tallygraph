@@ -235,7 +235,12 @@ async def resolve_report(session, *, run_id: str, principal, current=False, revi
 
 
 async def authorized_report(session, *, run_id: str, principal, current: bool = False, revision=None) -> dict[str, Any]:
+    from app.monitoring import cases
+
     report, _ = await resolve_report(session, run_id=run_id, principal=principal, current=current, revision=revision)
+    # Capabilities follow the current reader, never the stored report or the
+    # identity of the worker that generated the inline diagnosis.
+    report["cases_enabled"] = cases.enabled() and not restricted(principal)
     return report
 
 

@@ -76,7 +76,9 @@ async def test_business_reader_gets_the_same_technical_redaction_as_watch_histor
         await auth_env.reset()
 
 
-async def test_inline_diagnosis_keeps_its_envelope_and_uses_the_authorized_body(watch_case, tmp_path, monkeypatch):
+@pytest.mark.parametrize("cases_enabled", [False, True])
+async def test_inline_diagnosis_keeps_its_envelope_and_uses_the_authorized_body(watch_case, tmp_path, monkeypatch, cases_enabled):
+    monkeypatch.setenv("AGENTLAB_MONITORING_CASES", "1" if cases_enabled else "0")
     jobs = PlatformJobManager(storage_dir=tmp_path / "inline-jobs")
     monkeypatch.setattr(bg_jobs, "platform_jobs", jobs)
     monkeypatch.setattr(monitoring, "platform_jobs", jobs)
@@ -92,3 +94,4 @@ async def test_inline_diagnosis_keeps_its_envelope_and_uses_the_authorized_body(
         rid = result["diagnosis_run_id"]
         current = await client.get("/api/monitoring/checks/" + rid)
         assert current.is_success and result["diagnosis_report"] == current.json()
+        assert current.json()["cases_enabled"] is cases_enabled

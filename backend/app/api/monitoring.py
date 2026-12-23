@@ -731,11 +731,7 @@ async def get_monitoring_check(
     session: AsyncSession = Depends(get_session),
 ):
     result = await authorized_report(session, run_id=run_id, principal=deps.current_principal(), revision=revision)
-    from app.monitoring import cases
-
-    view = _sanitize_legacy_lift_on_read(result)
-    view["cases_enabled"] = cases.enabled() and not deps.restricted()
-    return JSONResponse(view, headers={"Cache-Control": "no-store"})
+    return JSONResponse(_sanitize_legacy_lift_on_read(result), headers={"Cache-Control": "no-store"})
 
 
 @router.get("/checks/{run_id}/claims/{claim_id}")
