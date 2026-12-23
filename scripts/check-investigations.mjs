@@ -60,17 +60,11 @@ try {
   const dispatch = await send('执行下一步', '/actions')
   assert.equal(dispatch.state, 'running')
   assert(!dispatch.allowed_actions.includes('advance'))
-  if (password) {
-    // The worker has committed before the panel's next scheduled poll.
-    const url = base + '/api/monitoring/investigations/' + id
-    let done = false
-    for (let i = 0; i < 50; i++) {
-      const view = await (await page.request.get(url)).json()
-      if (view.state === 'queued' && view.steps?.length === 1) { done = true; break }
-      await page.waitForTimeout(30)
-    }
-    assert(done)
-  } else await panel.getByText(/来源请求 1 \/ 4/).waitFor()
+  // A completed worker can be one revision ahead of the rendered controls.
+  // Wait for the recorded step and the panel's manual queued state before acting.
+  await panel.locator('li').first().waitFor()
+  await panel.getByText(/来源请求 1 \/ 4/).waitFor()
+  await action('执行下一步').waitFor()
   await send('暂停调查', '/actions')
   await page.reload()
   await panel.getByText(/已暂停/).waitFor()
@@ -94,6 +88,7 @@ try {
   await send('继续调查', '/actions')
   await send('执行下一步', '/actions')
   await panel.locator('li').nth(1).waitFor()
+  await action('执行下一步').waitFor()
   await panel.scrollIntoViewIfNeeded()
   await panel.screenshot({ path: join(out, 'timeline.png') })
   await send('停止调查', '/actions')

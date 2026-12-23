@@ -52,7 +52,6 @@
 """
 from __future__ import annotations
 
-import asyncio
 import copy
 import logging
 import re
@@ -498,13 +497,13 @@ async def trial_caliber(workflow_id: str, version: int, node_id: str, payload: T
                 "node_id": node_id, "card": pinned.node_id},
         options={READ_ONLY_OPTION: True},
         started_by=principal.username)
-    row = await _wait_trial_run(run.id, timeout=30.0)
+    row = await _wait_trial_run(run.id, timeout=TRIAL_TIMEOUT_S)
 
-    out: dict[str, Any] = {"run_id": run.id, "status": row.status if row is not None else "unknown",
+    out: dict[str, Any] = {"run_id": run.id, "status": _trial_status(row) if row is not None else "unknown",
                            "output": None,
                            "error": row.error if row is not None else None, "metrics": [],
                            "queries": []}
-    if row is not None and row.status == "succeeded":
+    if out["status"] == "succeeded":
         out["metrics"] = await _trial_metrics(run.id)
         out["queries"] = await _trial_queries(run.id)
     out["validation"] = await _trial_validation(run.id, str(out["status"]), out["metrics"])
@@ -517,49 +516,10 @@ async def trial_caliber(workflow_id: str, version: int, node_id: str, payload: T
 
 
 async def _wait_trial_run(run_id: str, *, timeout: float = 30.0) -> Run | None:
-    """通过 EventBus 订阅等待试运行到达终态，并在结束时只读一次数据库（消除 300 次轮询查询）。"""
-    from app.core.bus import bus
-    from app.core.events import EventType
+    """运行终态事件先于证据清单落库。等当次执行收尾，超时也不取消后台任务。"""
     from app.engine.runner import run_manager
 
-    terminal_events = {
-        str(EventType.RUN_FINISHED),
-        str(EventType.RUN_FAILED),
-        str(EventType.RUN_CANCELLED),
-        str(EventType.RUN_INTERRUPTED),
-    }
-
-    async def _watch_bus() -> None:
-        stream = bus.subscribe(run_id)
-        try:
-            async for event in stream:
-                if str(event.type) in terminal_events:
-                    return
-        finally:
-            await stream.aclose()
-
-    watcher = asyncio.create_task(_watch_bus())
-    await asyncio.sleep(0)
-    try:
-        if run_manager.is_active(run_id):
-            idle_task = asyncio.create_task(run_manager.wait_idle(run_id, timeout=timeout))
-            try:
-                await asyncio.wait_for(
-                    asyncio.wait({watcher, idle_task}, return_when=asyncio.FIRST_COMPLETED),
-                    timeout=timeout,
-                )
-            finally:
-                if not idle_task.done():
-                    idle_task.cancel()
-    except TimeoutError:
-        pass
-    finally:
-        if not watcher.done():
-            watcher.cancel()
-            try:
-                await watcher
-            except (asyncio.CancelledError, Exception):
-                pass
+    await run_manager.wait_idle(run_id, timeout=timeout)
     async with SessionLocal() as poll:
         return await poll.get(Run, run_id)
 
@@ -780,14 +740,20 @@ DRAFT_DISMISS_ACTION = "ledger.docdraft.dismiss"
 DRAFT_SUBJECT_KIND = "ledger_draft"
 
 
-#: 试跑最多等多久（秒）和轮询间隔：和 trial_caliber 的 300 × 0.1 一致
+#: 试跑最多等待的秒数，包含封存
 TRIAL_TIMEOUT_S = 30
-TRIAL_POLL_S = 0.1
 #: 试跑结果集最多给几个查询、每个查询前几行：一次试跑只取数不写报告，主要就是验证这几条 SQL
 TRIAL_QUERY_LIMIT = 5
 TRIAL_QUERY_ROWS = 20
-#: 运行到这里就是终态了（interrupted 归到 failed，接口契约只有三种状态）
-TERMINAL_RUN_STATUSES = ("succeeded", "failed", "cancelled", "interrupted")
+
+
+def _trial_status(run: Run) -> str:
+    """试跑超时或草稿轮询恰逢本地运行封存时，暂不展示成功或生成验证记录。"""
+    from app.engine.runner import run_manager
+
+    if run.status == "succeeded" and not run.manifest_hash and run_manager.is_active(run.id):
+        return "running"
+    return run.status
 
 
 def _run_status(status: Any) -> str:
@@ -827,7 +793,7 @@ async def _trial_view(session: AsyncSession, trial: dict[str, Any], *, version: 
     if trial.get("run_id") and run is None:
         return {**trial, "status": "stale", "error": "试运行记录已不存在，请重新试运行"}
     if run is not None:
-        return {**trial, "status": _run_status(run.status), "error": str(run.error or "")}
+        return {**trial, "status": _run_status(_trial_status(run)), "error": str(run.error or "")}
     return trial
 
 
@@ -1148,7 +1114,7 @@ async def _run_trial(*, draft_id: str, workflow_id: str, graph: dict[str, Any], 
     试跑只关心数对不对，不该为了一次试跑多花一次模型调用、也不该因为没有可用模型就判这份口径不行。
 
     不复用 trial_caliber：那里要求「已发布」，草稿本来就没发布。来源记 caliber_trial；起来之后先写一次 run_id，
-    页面这时就能去看运行；轮询到终态或者等满 TRIAL_TIMEOUT_S，没跑完就照实答 running。
+    页面这时就能去看运行；等执行收尾或者等满 TRIAL_TIMEOUT_S，没跑完就照实答 running。
     """
     from app.engine.runner import run_manager
     from app.ledger.derive import NotDerivable, caliber_probe, load_pinned
@@ -1203,7 +1169,7 @@ async def _run_trial(*, draft_id: str, workflow_id: str, graph: dict[str, Any], 
         return await failed("failed", f"试运行没有发起：{e}")
     await _save_trial(draft_id, {**binding, "run_id": run.id, "status": "running", "error": ""})
     row = await _wait_trial_run(run.id, timeout=float(TRIAL_TIMEOUT_S))
-    status = _run_status(row.status if row is not None else "running")
+    status = _run_status(_trial_status(row) if row is not None else "running")
     error = str(row.error or "") if row is not None and status == "failed" else ""
     return {**binding, "run_id": run.id, "status": status, "error": error}
 
@@ -2030,7 +1996,7 @@ async def get_draft_trial(draft_id: str, session: AsyncSession = Depends(get_ses
         return {"run_id": run_id, "status": _run_status(trial.get("status")), "metrics": [], "queries": [],
                 "validation": {**await _trial_validation("", _run_status(trial.get("status")), []), **brief},
                 "error": str(trial.get("error") or "")}
-    status = _run_status(run.status)
+    status = _run_status(_trial_status(run))
     metrics = await _trial_metrics(run.id) if status == "succeeded" else []
     queries = await _trial_queries(run.id) if status == "succeeded" else []
     return {**trial, "run_id": run.id, "status": status, "metrics": metrics, "queries": queries,

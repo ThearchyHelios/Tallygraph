@@ -4,6 +4,8 @@
 """
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 from httpx import ASGITransport, AsyncClient
 
@@ -194,3 +196,47 @@ async def test_trial_queries_mask_the_configured_columns_and_never_return_sql(cl
     assert body.get("output") is None
     assert query["total_rows"] == 3 and query["truncated"] is False
     assert "sql" not in query
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+async def test_trial_waits_for_evidence_after_execution_success(client, monkeypatch, timeout):
+    # 在终态已提交、清单尚未提交的确切位置暂停，不依靠机器负载触发竞态。
+    started, release = asyncio.Event(), asyncio.Event()
+    seal, wait_idle = run_manager._seal, run_manager.wait_idle
+
+    async def delayed_seal(run_id):
+        started.set()
+        await release.wait()
+        await seal(run_id)
+
+    async def expire_during_seal(run_id, **kwargs):
+        await started.wait()
+        await wait_idle(run_id, timeout=0)
+
+    monkeypatch.setattr(run_manager, "_seal", delayed_seal)
+    if timeout:
+        monkeypatch.setattr(run_manager, "wait_idle", expire_during_seal)
+    wf = await S.publish()
+    request = asyncio.create_task(client.post(
+        f"/api/ledger/calibers/{wf}/1/card/trial",
+        json={"inputs": {"start": "2026-09-01", "end": "2026-09-08"}},
+    ))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=10)
+        if timeout:
+            pending = (await asyncio.wait_for(request, timeout=5)).json()
+            assert pending["status"] == "running"
+            assert pending["metrics"] == [] and pending["queries"] == []
+        else:
+            done, _ = await asyncio.wait({request}, timeout=0.2)
+            assert not done
+    finally:
+        release.set()
+    body = (await request).json()
+    await wait_idle(body["run_id"])
+    async with SessionLocal() as session:
+        run = await session.get(Run, body["run_id"])
+        assert run.status == "succeeded" and run.manifest_hash
+    if not timeout:
+        assert body["status"] == "succeeded"
+        assert float(body["metrics"][0]["value"]) == body["queries"][0]["rows"][0][0] == 170.5
