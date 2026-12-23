@@ -58,8 +58,8 @@ export const PAGES: PageDef[] = [
 ]
 
 /**
- * 这个人看得到哪几页。开了登录的使用者（user 角色）只有「应用」和「设置」（个人那几项），管理员开了「使用者可以问数据」
- * 时加上问数据（Q2）；搭建者以上和关登录时全部都在
+ * 使用者可以进入应用、监控、建模和个人设置。管理员允许提问时增加问数据入口。
+ * 搭建者、管理员和关闭登录的实例显示完整导航。各页面按权限决定可用操作。
  */
 export function visiblePages(me: Principal | null | undefined): PageDef[] {
   if (!loginOn(me) || atLeast(me, 'builder')) return PAGES

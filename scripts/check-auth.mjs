@@ -8,9 +8,9 @@
 //     建好即登录、回到原处；已有账号的人可以展开登录表单；
 //   - 会话中途失效：任何接口回 401 都整页跳登录页，带上原处；
 //   - 非 GET 请求都带 X-AgentLab-Request 头（服务端开登录时据此防跨站）；
-//   - 使用者（user 角色）：导航只有「应用」和「设置」，别的地址送回应用首页，⌥ 数字切不到看不见的页；没有署名框，
+//   - 使用者（user 角色）：导航只给应用、监控、建模和设置，未开放的编排地址送回应用首页，⌥ 数字切不到看不见的页；没有署名框，
 //     账户菜单写显示名、角色、退出登录；待办卡写「以登录身份处理」；
-//   - 搭建者：导航十一项都在（「评测」对搭建者及以上角色可见），账户菜单写搭建者；
+//   - 搭建者：导航包含所有业务入口（「评测」对搭建者及以上角色可见），账户菜单写搭建者；
 //   - 关登录：/login 直接回首页；导航底部是署名入口，没有账户菜单；应用首页挂「未开启登录」的说明；
 //   - 管理员允许使用者问数据时（D-c）：问数据页只取数据源的名字（/api/datasources/names），不取完整列表和表结构；
 //   - 使用者的设置页只剩偏好设置（主题）和通知，换主题只存本机、不写服务端（D-s）；
@@ -164,7 +164,16 @@ async function open(state) {
 }
 
 const nav = (page) => page.locator('nav[aria-label="主导航"]')
-const navLabels = (page) => nav(page).locator('li > a[aria-keyshortcuts] > span:not([aria-hidden])').allInnerTexts()
+// 独立列出每个角色的入口与去向，能抓到数量相同但角色或链接配错的页面。
+const userNav = ['应用:/apps', '监控:/monitoring', '建模:/modeling', '设置:/settings']
+const fullNav = ['问数据:/chat', '编排:/studio', '应用:/apps', '记录:/runs', '数据:/data', '工具:/tools',
+  '知识:/knowledge', '定时任务:/schedules', '评测:/evals', '口径:/ledger/calibers', '决策:/decisions',
+  '监控:/monitoring', '建模:/modeling', '设置:/settings']
+async function checkNav(page, name, expected) {
+  const actual = await nav(page).locator('li > a[aria-keyshortcuts]').evaluateAll((links) =>
+    links.map((link) => link.querySelector('span:not([aria-hidden])')?.innerText + ':' + link.getAttribute('href')))
+  check(name, actual.join(',') === expected.join(','), actual.join(','))
+}
 
 await section('没登录：送到登录页，登录后回原处', async () => {
   const state = { mode: 'local', who: null, writes: [] }
@@ -224,12 +233,12 @@ await section('新部署：登录页建第一个管理员，建好即登录、�
   check('没有未捕获的运行时错误', page.errors.length === 0, page.errors[0] ?? '')
 })
 
-await section('使用者：导航只有应用和设置、账户菜单、没有署名框', async () => {
+await section('使用者：业务导航、账户菜单、没有署名框', async () => {
   const state = { mode: 'local', who: 'user', writes: [] }
   const page = await open(state)
   await page.goto(`${WEB}/apps`)
   await nav(page).waitFor({ timeout: 15000 })
-  check('导航只有「应用」「设置」', (await navLabels(page)).join(',') === '应用,设置', (await navLabels(page)).join(','))
+  await checkNav(page, '使用者只有应用、监控、建模和设置', userNav)
   check('没有署名入口', (await nav(page).locator('a[href="/settings/prefs"]').count()) === 0)
   check('没有「未开启登录」的说明', (await page.locator('[data-auth-off]').count()) === 0)
   await nav(page).locator('[data-account]').click()
@@ -265,13 +274,12 @@ await section('会话中途失效：401 整页跳登录', async () => {
   check('任何接口回 401 都跳 /login，带上原处', await page.waitForURL(/\/login\?next=/, { timeout: 15000 }).then(() => true, () => false), page.url())
 })
 
-await section('搭建者：导航十一项、账户菜单', async () => {
+await section('搭建者：完整导航、账户菜单', async () => {
   const state = { mode: 'local', who: 'builder', writes: [] }
   const page = await open(state)
   await page.goto(`${WEB}/apps`)
   await nav(page).waitFor({ timeout: 15000 })
-  check('导航十一项都在（含搭建者以上可见的「评测」）', (await navLabels(page)).length === 11 && (await navLabels(page)).includes('评测'),
-    (await navLabels(page)).join(','))
+  await checkNav(page, '搭建者有完整导航，含评测、口径和决策', fullNav)
   await nav(page).locator('[data-account]').click()
   check('账户菜单写搭建者', (await page.locator('[data-account-role]').innerText()) === '搭建者')
 })
@@ -296,7 +304,7 @@ await section('关登录：登录页回首页、署名入口、说明行', async
   await page.goto(`${WEB}/login`)
   check('/login 回首页', await page.waitForURL(/\/chat/, { timeout: 15000 }).then(() => true, () => false), page.url())
   await nav(page).waitFor({ timeout: 8000 })
-  check('导航十一项', (await navLabels(page)).length === 11)
+  await checkNav(page, '关闭登录时有完整导航', fullNav)
   check('底部是署名入口', (await nav(page).locator('a[href="/settings/prefs"]').count()) === 1)
   check('没有账户菜单', (await nav(page).locator('[data-account]').count()) === 0)
   await page.goto(`${WEB}/apps`)
@@ -309,7 +317,7 @@ await section('使用者问数据（管理员开了）：只取数据源的名�
   const page = await open(state)
   await page.goto(`${WEB}/chat`)
   await nav(page).waitFor({ timeout: 15000 })
-  check('导航有「问数据」', (await navLabels(page)).includes('问数据'), (await navLabels(page)).join(','))
+  await checkNav(page, '开放问数据后只增加问数据入口', ['问数据:/chat', ...userNav])
   await page.waitForTimeout(1200)
   check('取了数据源的名字', state.reads.includes('/api/datasources/names'), state.reads.filter((x) => x.includes('datasources')).join(','))
   check('没取完整的数据源列表和表结构', !state.reads.some((x) => x === '/api/datasources' || /^\/api\/datasources\/[^/]+\/schema/.test(x)),
