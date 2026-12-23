@@ -1,6 +1,25 @@
 English | [Simplified Chinese](../zh-CN/monitoring-validation.md)
 
-# Local acceptance results for M06.3 through M10.2
+# Local acceptance results for M06.3 through M10.3
+
+## M10.3 watch continuity and operator acceptance
+
+At archived revision `16c79e70`, four controls passed and the four counterexamples failed. The regression tests now require all paths to pass on isolated synthetic data.
+
+| Workflow | Observed result |
+|---|---|
+| Resume after downtime | Default scheduling resumed at the earliest outstanding period. Consecutive counts for November 29 to December 1 were 1, 2 and 3. Retrying kept a single incident. Checks also covered a missed first period, more than 14 periods, holidays, pauses, version changes, concurrent claims, source outages and retry. |
+| Reject an explanation | The supervisor opened the incident from the report, rejected the explanation and found the same incident the next day. Follow-up counted it once. Review could continue after recovery. Closure and source correction remained separate. |
+| Browse and export | Boundary checks covered 199, 200 and 201 incidents and 19, 20 and 21 quality issues with distinct object labels. Page 11 retained the outstanding incident. Markdown included 201 incidents, 200 recoveries, one outstanding item and 21 quality issues with distinct object labels. |
+| Recalculate the displayed metric | With scrap of four in both periods, net output was 130 and 112. Target scrap of eight gave 108 and a drop from 72.22% to 60%. Gross shift contributions totaled -10 percentage points. Unallocated daily deductions contributed -2.22 points. The check, chart, tree and follow-up kept them separate. Logistics retained its verified leader. |
+| Check timing and priorities | The decline began on November 29. An event on November 30, the trigger day, could not explain the earlier decline on its own. After the mandatory measurement check, a controlled planner could change priorities within an identical tool set. No live model was used. |
+| Reopen prior reports | SQLite and PostgreSQL 16 each upgraded synthetic databases created at `e01852fc` and `16c79e70` to 118 application tables. After restarting, the original and reassessment remained separately readable. |
+
+Run `scripts/test-monitoring-journeys.sh` at the repository root after installing the locked workspace frontend dependencies, `backend/requirements.lock` and Chrome. Override `PYTHON`, `CHROME_BIN` and `AGENTLAB_JOURNEYS_OUT` as needed. The script checks types, builds the frontend and runs browser tests. Skips, missing evidence and browser errors fail the check. The printed directory contains screenshots, downloads and JUnit results.
+
+Local results covered 571 SQLite and shared tests, 579 PostgreSQL tests, ten multi-process tests, eight Chrome tests and 16 trial script tests. Both database runs selected the same 581 cases. Each covered the other run's environment-specific skips. After correcting per-object details, the SQLite and shared suites, 69 targeted PostgreSQL cases and the browser suite were rerun. The browser used production assets on loopback, test identities and synthetic data. Fixtures seeded large histories and controlled the scheduler clock. Remote CI, repackaging and customer deployments were outside this run. See [coverage and follow-up](monitoring-evidence.md).
+
+## Previous development run
 
 This record covers the 2026-12-22 UTC development run at `ad0e830e`, starting from handoff `75a3fe81`. It used isolated synthetic data and ended with recorded decisions and approvals. No production implementation, customer updates or outbound notifications took place.
 

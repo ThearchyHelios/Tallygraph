@@ -37,6 +37,8 @@ Ask an independent reviewer to prepare the labels in the scoring environment. An
 
 From `backend`, run `python app/monitoring/case_evaluation.py pairs.json labels.json`. Scoring considers up to three delivered hypotheses with current supporting evidence. Historical suggestions alone earn no credit. Review incorrect first choices, omissions, extra choices, preserved uncertainty, source requests and review times. Unknown and unlabeled items appear separately. Small samples support manual review only. Keep files containing local run IDs within the approved environment. Retest with `python -m pytest tests/test_monitoring_case_pairs.py -o addopts= -q`.
 
+Pair outcomes first compare a hit in the top three, then first-choice correctness, recalled causes and fewer wrong candidates. A correct first choice ranks above abstention, which ranks above an incorrect first choice. Each pair retains changes by axis. `legacy_changes` keeps the previous aggregate. Unknown labels compare preservation of uncertainty. Unlabelled pairs remain unscored.
+
 ## Publish, withdraw and collect feedback
 
 - Sign in and expand evidence and scope under **Review history**. Check the metric, document location, conditions, counterexample and expected impact. Add a rationale and submit. Unresolved reviews and drafts created with sign-in disabled cannot be published.
