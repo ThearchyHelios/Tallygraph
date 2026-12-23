@@ -146,13 +146,11 @@ await section('导航', '=== 导航 ===', async () => {
   const box = await nav(page).boundingBox()
   check('导航宽 64px（w-16）', Math.round(box.width) === 64, `${box.width}`)
   const labels = await nav(page).locator('li > a[aria-keyshortcuts] > span:not([aria-hidden])').allInnerTexts()
-  // 定时任务是后加的，排在设置前面；设置留在最底下，快捷键还是 ⌥7（定时任务用 ⌥8）。应用（⌥9）排在编排后面。
-  // 评测（next-round 评测-D8，搭建者以上）也排在设置前面，用最后一个空着的 ⌥0
-  check('导航十一项：问数据、编排、应用、记录、数据、工具、知识、定时任务、评测、口径、设置',
-    labels.join(',') === '问数据,编排,应用,记录,数据,工具,知识,定时任务,评测,口径,设置', labels.join(','))
+  const pages = ['问数据', '编排', '应用', '记录', '数据', '工具', '知识', '定时任务', '评测', '口径', '决策', '监控', '建模', '设置']
+  check('主导航完整列出所有页面，设置仍在最后', labels.join(',') === pages.join(','), labels.join(','))
   const keys = await nav(page).locator('li > a[aria-keyshortcuts]').evaluateAll((els) => els.map((el) => el.getAttribute('aria-keyshortcuts')))
-  check('原有快捷键都没动：问数据 ⌥1、编排 ⌥2、记录 ⌥3 … 设置 ⌥7、定时任务 ⌥8；应用是 ⌥9、评测是 ⌥0；口径是 ⌥L',
-    keys.join(',') === 'Alt+1,Alt+2,Alt+9,Alt+3,Alt+4,Alt+5,Alt+6,Alt+8,Alt+0,Alt+L,Alt+7', keys.join(','))
+  check('保留原有快捷键，决策、监控、建模分别用 ⌥D、⌥M、⌥B',
+    keys.join(',') === 'Alt+1,Alt+2,Alt+9,Alt+3,Alt+4,Alt+5,Alt+6,Alt+8,Alt+0,Alt+L,Alt+D,Alt+M,Alt+B,Alt+7', keys.join(','))
   const fontSize = await nav(page).locator('li > a[aria-keyshortcuts] > span:not([aria-hidden])').first()
     .evaluate((el) => getComputedStyle(el).fontSize)
   check('导航标签 11px', fontSize === '11px', fontSize)
@@ -195,13 +193,17 @@ await section('导航', '=== 导航 ===', async () => {
   for (const end = Date.now() + 3000; !(await lit()).startsWith('数据') && Date.now() < end;) await page.waitForTimeout(100)
   check('数据页点亮「数据」', (await lit()).startsWith('数据'), await lit())
 
-  // 矮窗口：导航按高度收紧，最底下的遥测点和署名不能被切掉（十一个导航项：700、600、520、480 四种高度各量一遍）
+  // 矮窗口：导航按高度收紧，最底下的遥测点和署名不能被切掉
   const bottomFits = () => page.evaluate(() => {
     const n = document.querySelector('nav[aria-label="主导航"]')
     const t = document.querySelector('[data-telemetry]').getBoundingClientRect()
-    return { ok: n.scrollHeight <= innerHeight && t.bottom <= innerHeight, tel: Math.round(t.bottom), vh: innerHeight }
+    const links = [...n.querySelectorAll('li > a[aria-keyshortcuts]')]
+    const rows = links.map((el) => el.getBoundingClientRect())
+    const min = Math.min(...rows.map((r) => r.height))
+    const distinct = rows.every((r, i) => !i || r.top >= rows[i-1].bottom)
+    return { ok: min >= 24 && distinct && n.scrollHeight <= innerHeight && t.bottom <= innerHeight, min, tel: Math.round(t.bottom), vh: innerHeight }
   })
-  for (const h of [700, 600, 520, 480]) {
+  for (const h of [920, 861, 800, 721, 700, 661, 621, 600, 581, 541, 520, 480]) {
     await page.setViewportSize({ width: 1280, height: h })
     await page.waitForTimeout(150)
     const fit = await bottomFits()
@@ -308,7 +310,7 @@ await section('404', '\n=== 404 ===', async () => {
   check('标题是「页面不存在 — AgentLab」', (await page.title()) === '页面不存在 — AgentLab', await page.title())
   check('给了 ⌘K 入口', await page.getByRole('button', { name: /搜索页面/ }).isVisible())
   await page.getByRole('button', { name: /搜索页面/ }).click()
-  check('404 上点搜索打开命令面板', await page.getByRole('dialog', { name: '命令面板' }).isVisible())
+  check('404 上点搜索打开命令面板', await page.getByRole('dialog', { name: '命令面板' }).waitFor({ state: 'visible', timeout: 5000 }).then(() => true, () => false))
   await page.keyboard.press('Escape')
   await page.getByRole('link', { name: '回到问数据' }).click()
   check('「回到问数据」回首页', await page.waitForURL(/\/chat/, { timeout: 5000 }).then(() => true, () => false), page.url())

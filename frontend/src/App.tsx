@@ -539,7 +539,7 @@ async function loadShellComponent(): Promise<{ default: ComponentType }> {
       <Link
         to="/"
         aria-label={live ? 'AgentLab 首页（有运行正在进行）' : 'AgentLab 首页'}
-        className="group relative mx-auto mb-2 mt-3 flex h-10 w-10 shrink-0 items-center justify-center rounded-lg outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-[var(--accent)] [@media(max-height:860px)]:mb-1 [@media(max-height:860px)]:mt-2 [@media(min-height:601px)_and_(max-height:860px)]:h-8 [@media(min-height:541px)_and_(max-height:600px)]:h-7 [@media(max-height:540px)]:my-1 [@media(max-height:540px)]:h-6"
+        className="group relative mx-auto mb-2 mt-3 flex h-10 w-10 shrink-0 items-center justify-center rounded-lg outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-[var(--accent)] [@media(max-height:860px)]:mb-1 [@media(max-height:860px)]:mt-1 [@media(min-height:601px)_and_(max-height:860px)]:h-8 [@media(min-height:541px)_and_(max-height:600px)]:h-7 [@media(max-height:540px)]:my-1 [@media(max-height:540px)]:h-6"
       >
         <Logo size={22} live={live} className="text-accent" title="" />
         <Tip>
@@ -552,9 +552,7 @@ async function loadShellComponent(): Promise<{ default: ComponentType }> {
 
   function Nav({ stalled }: { stalled: CatalogCheck[] }) {
     const pages = usePages()
-    // 11 项导航在中等高度用 36px，在 ≤520px 用 28px；最矮档图标和文字紧排，logo 同步收紧。
-    // 保留所有入口，且不在 nav 上加 overflow，以免裁掉侧向提示和遥测浮层。
-    // 增加入口后检查 700、600、520、480px：遥测和底部 padding 都必须留在视口内。
+    // 导航项按可用高度均分收缩，底部任务和遥测始终留在视口内。提示和浮层向侧面展开。
     return (
       <nav aria-label="主导航" className="relative z-30 flex w-16 shrink-0 flex-col border-r bg-panel">
         <Suspense fallback={<BrandLink live={false} />}>
@@ -562,16 +560,15 @@ async function loadShellComponent(): Promise<{ default: ComponentType }> {
         </Suspense>
         <div aria-hidden className="mx-4 mb-2 h-px shrink-0 bg-hairline [@media(max-height:860px)]:mb-1" />
 
-        <ul className="flex flex-col gap-0.5">
+        <ul className="flex min-h-0 flex-col [@media(min-height:900px)]:gap-0.5">
           {pages.map((p) => (
-            <li key={p.to} className="relative px-1">
+            <li key={p.to} className="relative h-12 min-h-0 px-1">
               <NavLink
                 to={p.to}
                 aria-keyshortcuts={ariaShortcut(p.shortcut)}
                 className={({ isActive }) => clsx(
-                  'group relative flex h-11 w-full flex-col items-center justify-center gap-1 rounded-md text-2xs leading-none outline-none',
-                  // 四档互斥高度媒体查询，确保 13 项导航 + 底部后台任务与遥测托盘在 920 / 720 / 620 / 540 / 480px 视口均不溢出
-                  '[@media(min-height:721px)_and_(max-height:920px)]:h-9 [@media(min-height:621px)_and_(max-height:720px)]:h-8 [@media(min-height:541px)_and_(max-height:620px)]:h-7 [@media(min-height:541px)_and_(max-height:620px)]:gap-0 [@media(max-height:540px)]:h-6 [@media(max-height:540px)]:gap-0',
+                  'group relative flex h-full w-full flex-col items-center justify-center gap-1 rounded-md text-2xs leading-none outline-none',
+                  '[@media(max-height:660px)]:gap-0',
                   'transition-colors focus-visible:ring-2 focus-visible:ring-[var(--accent)]',
                   isActive ? 'bg-hover font-medium text-fg' : 'text-dim hover:bg-hover hover:text-fg',
                 )}
@@ -581,7 +578,7 @@ async function loadShellComponent(): Promise<{ default: ComponentType }> {
                     {/* 选中态三条通道：左缘竖条、图标变强调色、底色——只靠淡灰底根本认不出在哪一页 */}
                     {isActive && <span aria-hidden className="absolute -left-1 bottom-2 top-2 w-0.5 rounded-r bg-accent" />}
                     <p.icon size={17} strokeWidth={isActive ? 2 : 1.75} className={isActive ? 'text-accent' : undefined} />
-                    <span className="[@media(max-height:540px)]:hidden">{p.label}</span>
+                    <span className="[@media(max-height:580px)]:sr-only">{p.label}</span>
                     <Tip>
                       <span className="font-medium">{p.label}</span>
                       <span className="text-faint">{p.hint}</span>
@@ -597,7 +594,7 @@ async function loadShellComponent(): Promise<{ default: ComponentType }> {
           ))}
         </ul>
 
-        <div className="mt-auto flex flex-col items-center gap-1.5 pb-2 pt-2 [@media(max-height:860px)]:gap-1 [@media(max-height:860px)]:pb-1 [@media(max-height:860px)]:pt-1.5 [@media(max-height:540px)]:gap-0.5 [@media(max-height:540px)]:py-1">
+        <div className="mt-auto flex shrink-0 flex-col items-center gap-1.5 pb-2 pt-2 [@media(max-height:860px)]:gap-1 [@media(max-height:860px)]:pb-1 [@media(max-height:860px)]:pt-1 [@media(max-height:540px)]:gap-0.5 [@media(max-height:540px)]:py-1">
           <div className="flex items-center gap-0.5">
             <NotifyToggle />
             <ThemeToggle />
@@ -616,8 +613,7 @@ async function loadShellComponent(): Promise<{ default: ComponentType }> {
 
   /** 导航项右上角的徽标：图标右上角外侧，外圈一道面板底色的描边把它从图标上抠开 */
   const BADGE_CLASS = clsx(
-    'group/badge absolute left-[calc(50%+7px)] top-[3px] z-10 flex h-4 min-w-4 items-center justify-center rounded-full px-1',
-    '[@media(max-height:760px)]:top-0',
+    'group/badge absolute left-[calc(50%+9px)] top-0 z-10 flex h-4 min-w-4 items-center justify-center rounded-full px-1',
     'bg-warn-solid text-[10px] font-semibold leading-none text-on-warn tnum ring-2 ring-[var(--bg-panel)]',
     'outline-none focus-visible:ring-[var(--accent)]',
   )
