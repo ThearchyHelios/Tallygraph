@@ -4,8 +4,8 @@
 工件交进来（Sources），结果原样交回给点开证据面板的人，运行记录和报告一个字都不动。
 
 口径卡怎么算的，这里就怎么算：同一条原式、同一个求值器（expressions.eval_expression），取整用口径卡的同一个函数
-（metrics.round_metric，只取整浮点），渲染走 evidence.render_metric。重算前先把每个输入当时的值还原出来，卡上记着的
-就用卡上的：
+（metrics.round_metric，浮点与 Decimal 按十进制四舍五入），渲染走 evidence.render_metric。
+重算前先把每个输入当时的值还原出来，卡上记着的就用卡上的：
 
 - 标量输入（数、文本、布尔、空值）：卡上记的 value 就是当时代进去的值。cell() 取的格、agent 的单格字段和数组里的
   一个元素也是标量，它们落在查询快照的哪一行记在 locator 里：排除了那一行，这个输入就当缺失，指标标「排除后无法计算」
@@ -1219,7 +1219,7 @@ class _Bind(ast.NodeTransformer):
 
 
 def _evaluate(plan: _Plan, values: dict[str, Any]) -> tuple[Any, str | None]:
-    """按原式求值，报错的说法和口径卡一致。取整和口径卡共用 metrics.round_metric（只取整浮点）。"""
+    """按原式求值，报错的说法和口径卡一致。取整和口径卡共用 metrics.round_metric。"""
     names = {path: _PLACEHOLDER.format(i) for i, path in enumerate(plan.tops)}
     bound = ast.fix_missing_locations(_Bind(names).visit(copy.deepcopy(plan.tree)))
     ctx = {names[p]: values.get(p) for p in plan.tops}

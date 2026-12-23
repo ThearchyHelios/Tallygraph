@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
+from contextlib import closing
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -943,8 +944,7 @@ TRICKY = [(2.675, 2), (0.125, 2), (-1.5, 0), (1234.5, -1), (-1250.0, -2), (0.000
 
 
 async def test_rounding_matches_the_card_for_tricky_values(monkeypatch):
-    """取整和口径卡逐个对上：二进制里落在半中间的数、负数、负的小数位（取整到十位、百位）。run_metrics 的取整规则哪天
-    改了（比如换成四舍五入），这里会对不上。"""
+    """重算逐项核对口径卡的中点、负数、负的小数位（取整到十位、百位）。"""
     import random
 
     rng = random.Random(20261005)
@@ -960,3 +960,31 @@ async def test_rounding_matches_the_card_for_tricky_values(monkeypatch):
     again = await faithful(row.id)
     assert len(again) == len(pairs)
     assert [(m, s) for _, m, s, new, old in again if s != "ok" or new != old] == []
+
+
+async def test_whatif_rounds_card_values_and_preserves_explicit_formula_rounding(client, monkeypatch, shop):
+    """修改交易金额后，推演和报告按卡片精度四舍五入。显式写了 round 的公式先按公式取整。"""
+    with closing(sqlite3.connect(shop)) as db:
+        db.executemany("UPDATE orders SET amount=? WHERE id=?", [(2.675, 1), (-1250.0, 2)])
+        db.commit()
+    amount = "cell(nodes.fetch, 0, 'amount')"
+    refund = "cell(nodes.fetch, 1, 'amount')"
+    row = await run_graph(monkeypatch, query_graph(metrics=[
+        {"id": "price", "name": "单价", "unit": "元", "decimals": 2, "format": "plain", "expression": amount},
+        {"id": "refund", "name": "退款", "unit": "元", "decimals": -2, "format": "plain", "expression": refund},
+        {"id": "custom", "name": "自定义单价", "unit": "元", "decimals": 2, "format": "plain",
+         "expression": f"round({amount}, 2)"},
+    ]), text="单价 [[m:price]]，退款 [[m:refund]]，自定义单价 [[m:custom]]。")
+    before = await footprint(row.id)
+    body = await whatif(client, row.id, {"card": "card", "overrides": {"inputs": {amount: 0.125, refund: -1450.0}}})
+    assert body["seal"] == {"sealed": True, "ok": True}
+    assert [(m["id"], m["status"], m["old"], m["new"], m["delta"], m["rendered_delta"]) for m in body["metrics"]] == [
+        ("price", "ok", 2.68, 0.13, -2.55, "-2.55元"),
+        ("refund", "ok", -1300, -1500, -200, "-200元"),
+        ("custom", "ok", 2.67, 0.12, -2.55, "-2.55元"),
+    ]
+    assert [(s["metric"], s["rendered_old"], s["rendered_new"]) for s in body["segments"]] == [
+        ("price", "2.68元", "0.13元"), ("refund", "-1300元", "-1500元"), ("custom", "2.67元", "0.12元")]
+    baseline = await whatif(client, row.id, {"card": "card"})
+    assert [m["new"] for m in baseline["metrics"]] == [2.68, -1300, 2.67]
+    assert await footprint(row.id) == before

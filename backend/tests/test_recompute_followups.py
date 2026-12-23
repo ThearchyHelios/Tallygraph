@@ -1,4 +1,4 @@
-"""数字推演的几处补测（打磨）：
+"""数字推演的取整、下标依赖和行排除：
 
 - 取整只有一个函数：推演重算（engine/recompute.py）用的就是口径卡（engine/nodes/metrics.py）那一个，口径卡的取整
   规则哪天改了，推演跟着变，不会一边改了、另一边还按旧的算
@@ -9,6 +9,8 @@
 夹具沿用 test_recompute 的虚构快照和卡。只导入夹具，不导入它的测试函数：导进来的 test_* 会在这里再收集一遍。
 """
 from __future__ import annotations
+
+from decimal import Decimal
 
 import pytest
 
@@ -27,14 +29,20 @@ def test_the_whatif_rounds_with_the_cards_own_function():
 
 
 @pytest.mark.parametrize("value, decimals, rounded", [
-    # 二进制里落在半中间的数照 Python 的 round：口径卡当时就是这么算的
-    (2.675, 2, 2.67),
-    (0.125, 2, 0.12),
+    # 十进制正好在中点时向远离零的方向取整，两侧的数仍取最近值。
+    (2.675, 2, 2.68),
+    (0.125, 2, 0.13),
+    (-0.125, 2, -0.13),
+    (Decimal("2.674999999999999999"), 2, 2.67),
+    (Decimal("2.675"), 2, 2.68),
+    (Decimal("2.675000000000000001"), 2, 2.68),
     # 负的小数位：取整到十位、百位
     (1234.5, -1, 1230.0),
-    (-1250.0, -2, -1200.0),
-    # 只取整浮点：整数、文本、空值原样
+    (-1250.0, -2, -1300.0),
+    (Decimal("1250"), -2, 1300.0),
+    # 整数、布尔、文本、空值原样
     (7, 2, 7),
+    (True, 0, True),
     ("3.14159", 2, "3.14159"),
     (None, 2, None),
     # 没写小数位、小数位不是整数（老卡上的怪值）：不取整
@@ -42,9 +50,24 @@ def test_the_whatif_rounds_with_the_cards_own_function():
     (1.25, True, 1.25),
     (1.25, 1.0, 1.25),
 ])
-def test_round_metric_rounds_only_floats_by_an_integer_number_of_places(value, decimals, rounded):
+def test_round_metric_uses_decimal_half_up_for_floats_and_decimals(value, decimals, rounded):
     got = metrics_node.round_metric(value, decimals)
     assert got == rounded and type(got) is type(rounded)
+
+
+@pytest.mark.parametrize("value, decimals, recorded", [
+    (2.675, 2, 2.67),
+    (0.125, 2, 0.12),
+    (-1250.0, -2, -1200.0),
+])
+def test_opening_an_older_card_keeps_its_recorded_rounding(value, decimals, recorded):
+    """只打开推演面板时，按 Python round 取整的旧卡仍展示出具时的值。"""
+    path = "vars.kpi.amount"
+    card = lone("amount", path, str(value), recorded, [scalar(path, value)], decimals=decimals, unit="元")
+    [result] = whatif(card, Changes(), sources())["metrics"]
+    assert result["status"] == "unchanged" and result["changed"] is False
+    assert result["old"] == result["new"] == recorded
+    assert result["rendered_new"] == card["metrics"][0]["rendered"]
 
 
 # --------------------------------------------------------------------------
