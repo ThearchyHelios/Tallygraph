@@ -11,6 +11,7 @@
 // 往画布 store 里注入节点走的是 dev 构建挂在 window.__studio 上的那一份。
 // 跑之前前端得起着（./scripts/dev.sh），默认连 5273。对别的实例（比如一份沙箱拷贝）跑时
 // 带上地址：AGENTLAB_WEB=http://localhost:<前端端口> node scripts/check-guards.mjs
+import { professionalNavigation } from './lib/navigation.mjs'
 import { chromium } from '../frontend/node_modules/playwright-core/index.mjs'
 import { resolveChrome } from './lib/env.mjs'
 
@@ -106,8 +107,13 @@ await section('错误边界：渲染真出错时只坏这一页', async () => {
   check('role=alert 只包标题和说明，不含按钮和技术细节', (await page.locator('[data-error-scope="page"]').getAttribute('role')) === null
     && await alertBox.count() === 1 && (await alertBox.innerText()).includes('页面发生错误')
     && await alertBox.locator('button, details').count() === 0)
-  const after = await page.locator('body').innerText()
-  check('导航栏还在', after.includes('问数据') && after.includes('编排'))
+  const nav = page.getByRole('navigation', { name: '主导航', exact: true })
+  check('页面出错时日常导航仍可见', await nav.locator('a[href="/work"]').isVisible()
+    && await nav.locator('a[href="/chat"]').isVisible())
+  await professionalNavigation(page)
+  const after = await nav.innerText()
+  check('导航栏还在', after.includes('问数据') && after.includes('编排')
+    && await nav.locator('a[href="/chat"]').isVisible() && await nav.locator('a[href="/studio"]').isVisible())
   await page.evaluate(() => {
     const s = window.__studio.getState()
     window.__studio.setState({ nodes: s.nodes.filter((n) => n.id !== 'broken' && n.id !== 'ghost') })
