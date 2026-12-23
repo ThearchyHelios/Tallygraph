@@ -141,11 +141,12 @@ async def test_full_harness_high_volume_205_tables_120_calibers_and_30_concurren
     from app.data.semantic_interchange import export_semantic_interchange, import_semantic_interchange
     from app.data.semantic_metrics import create_metric
     from app.db.base import SessionLocal, init_db
-    from app.db.models import CatalogNote, DataSource, Run, Workflow
+    from app.db.models import CatalogNote, DataSource, Workflow
     from app.engine import governance
     from app.engine.masking import mask_query_result
     from app.engine.runner import run_manager
     from app.engine.schema import GraphSpec
+    from tests.harness_runs import assert_sealed_success
 
     await init_db()
     wh_path = tmp_path / "heavy_dw.sqlite"
@@ -422,16 +423,7 @@ async def test_full_harness_high_volume_205_tables_120_calibers_and_30_concurren
             graph=wf_row.graph,
             input_payload={"note": "scale-28-nodes"},
         )
-        final_status = None
-        for _ in range(400):
-            async with SessionLocal() as db:
-                r = await db.get(Run, started.id)
-                if r and r.status in ("succeeded", "failed", "cancelled"):
-                    final_status = r.status
-                    assert r.manifest_hash
-                    break
-            await asyncio.sleep(0.05)
-        assert final_status == "succeeded"
+        await assert_sealed_success(started.id, timeout=20)
     finally:
         await run_manager.shutdown()
 

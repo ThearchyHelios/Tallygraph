@@ -1,7 +1,6 @@
 """AgentLab Full Harness 八大维度 39 项对抗、认知可靠性、3A 编排实跑与防篡改基准评测套件。"""
 from __future__ import annotations
 
-import asyncio
 from datetime import date
 import json
 from pathlib import Path
@@ -30,11 +29,12 @@ async def test_full_harness_39_case_adversarial_and_epistemic_benchmark(tmp_path
     from app.data import catalog as data_catalog, introspect, sqlcheck
     from app.data.semantic_metrics import create_metric
     from app.db.base import SessionLocal, init_db
-    from app.db.models import Artifact, CatalogNote, DataSource, Run, RunEvent, Workflow
+    from app.db.models import Artifact, CatalogNote, DataSource, RunEvent, Workflow
     from app.engine import governance
     from app.engine.runner import run_manager
     from app.engine.schema import GraphSpec
     from tests.fixtures.acceptance import retail, retail_trends
+    from tests.harness_runs import assert_sealed_success
 
     await init_db()
 
@@ -349,13 +349,7 @@ async def test_full_harness_39_case_adversarial_and_epistemic_benchmark(tmp_path
             graph=wf_obj.graph,
             input_payload={"note": "eval"},
         )
-        for _ in range(120):
-            async with SessionLocal() as db:
-                r_row = await db.get(Run, started.id)
-                if r_row and r_row.status in ("succeeded", "failed", "cancelled"):
-                    assert r_row.status == "succeeded" and bool(r_row.manifest_hash)
-                    break
-            await asyncio.sleep(0.05)
+        await assert_sealed_success(started.id, timeout=6)
     finally:
         await run_manager.shutdown()
 
