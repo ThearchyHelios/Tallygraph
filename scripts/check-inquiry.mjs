@@ -70,7 +70,7 @@ const answerFor = (body, extra = {}) => ({
 
 /**
  * 开一个预览用例。列表按运行答夹具里的问答（state.lists 可改），提问按 state.reply 答（{status, json} 或按请求体算的函数；
- * state.gate 是个没兑现的 Promise 时先挂着，测「回答期间」；state.listGate 同样挂着列表）。审批列表按 state.approvals
+ * 成功时先回任务，等 state.gate 放行后通过事件流交回答案，测「回答期间」；state.listGate 同样挂着列表）。审批列表按 state.approvals
  * （运行 → 审批数组）答，没有的答 404，state.approvalsGate 同样先挂着；设置按 state.settings 答；state.docs、state.snaps
  * 盖过夹具里的文档、快照；运行的工件列表答夹具里的 run_artifacts（探索运行）。setup 在打开页面之前改 state（进入时就要
  * 取的列表、设置得先备好）；ws 接管运行的事件流。记下列表、提问、取快照、取工件、取审批列表的请求和拦下的写请求
@@ -79,7 +79,8 @@ async function open(syn, { width = 1100, height = 900, theme = 'dark', setup, ws
   const ctx = await browser.newContext({ viewport: { width, height }, colorScheme: theme, timezoneId: 'Asia/Shanghai' })
   ctx.setDefaultTimeout(6000)
   const page = await ctx.newPage()
-  const hits = { lists: [], asks: [], snapshots: [], artifacts: [], segments: [], approvals: [], writes: [], responds: [], tasks: [], other: [] }
+  const hits = { lists: [], asks: [], subscriptions: [], snapshots: [], artifacts: [], segments: [], approvals: [], writes: [], responds: [], tasks: [], other: [] }
+  const jobs = new Map()
   const state = {
     lists: { [RUNS.approve]: fx.items, [RUNS.formal]: fx.items, [RUNS.explore]: fx.explore_items },
     reply: (body) => ({ status: 200, json: answerFor(body) }),
@@ -103,10 +104,29 @@ async function open(syn, { width = 1100, height = 900, theme = 'dark', setup, ws
     const inq = path.match(/^\/api\/runs\/([^/]+)\/inquiries$/)
     if (inq && method === 'POST') {
       const body = JSON.parse(req.postData() ?? '{}')
-      hits.asks.push({ run: decodeURIComponent(inq[1]), body })
-      if (state.gate) await state.gate
+      const run = decodeURIComponent(inq[1])
+      hits.asks.push({ run, body, background: url.searchParams.get('background') })
       const out = typeof state.reply === 'function' ? state.reply(body) : state.reply
-      return route.fulfill({ status: out.status, json: out.json })
+      if (out.status !== 200) {
+        if (state.gate) await state.gate
+        return route.fulfill({ status: out.status, json: out.json })
+      }
+      const job = { job_id: `check-inquiry-${hits.asks.length}`, kind: 'run_inquiry', title: '审批质询核查',
+        status: 'queued', dedupe_key: `run_inquiry:${run}`, href: `/runs/${run}`, phase: '排队中', progress_pct: 5,
+        done_items: 0, total_items: 0, meta: { run_id: run, report: body.report, unit: body.unit }, created_at: new Date().toISOString() }
+      jobs.set(job.job_id, { job, result: out.json, gate: state.gate })
+      return route.fulfill({ status: 202, json: job })
+    }
+    const stream = path.match(/^\/api\/jobs\/(check-inquiry-\d+)\/events$/)
+    if (stream && method === 'GET') {
+      const pending = jobs.get(stream[1])
+      if (!pending) return route.fulfill({ status: 404, json: { detail: '质询任务不存在' } })
+      hits.subscriptions.push(stream[1])
+      if (pending.gate) await pending.gate
+      const job = { ...pending.job, status: 'succeeded', progress_pct: 100, phase: '已完成',
+        result: pending.result, finished_at: new Date().toISOString() }
+      const event = { seq: 1, type: 'job.completed', data: { job } }
+      return route.fulfill({ contentType: 'text/event-stream', body: `event: job.completed\ndata: ${JSON.stringify(event)}\n\n` })
     }
     // 审批卡的内容在待办卡里（应用平台 X4）：批准、驳回走 /api/tasks/{id}/respond。预览给合成审批带上了待办
     // （task-<审批 id>，frontend/src/dev/taskOf.ts），这里只记下请求体、回一条凑齐了的待办，不算「写请求」
@@ -491,6 +511,8 @@ await section('提问：请求体按约定；回答期间批准 / 驳回不可�
   state.gate = new Promise((r) => { release = r })
   await page.locator('[data-inquiry-submit]').click()
   await page.locator('[data-inquiry-pending]').waitFor()
+  check('质询发到后台，页面订阅这次任务的回答', await until(() => hits.subscriptions.includes('check-inquiry-1'))
+    && hits.asks[0]?.background === 'true', JSON.stringify(hits.subscriptions))
   check('请求体：report、unit、question、approval_id，没划选就不带 quote', JSON.stringify(hits.asks.map((a) => a.body))
     === JSON.stringify([{ report: 'write', unit: 'u1', question: '这里的销售额包含线上订单吗？', approval_id: fx.approval_id }])
     && hits.asks[0].run === RUNS.approve, JSON.stringify(hits.asks))
