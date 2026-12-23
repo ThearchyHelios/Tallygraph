@@ -162,6 +162,9 @@ async def metric_definition(session: AsyncSession, metric: SemanticMetric) -> di
                date_basis=_date(notes, day), owner=safe_text(getattr(metric, "business_owner", "")))
     if out["grain"]:
         out["notes"].append("这是默认统计粒度，提问时可以指定其他粒度。")
+    if not day:
+        out["date_basis"] = "未指定业务日期"
+        out["notes"].append("查询时不限定日期，不能按日、周或月筛选或分组。")
     context = {}
     if day:
         try:

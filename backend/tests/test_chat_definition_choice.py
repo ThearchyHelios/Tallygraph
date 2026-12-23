@@ -282,3 +282,85 @@ async def test_same_name_and_unit_choices_execute_the_numbered_definition(
         shot, = (await session.scalars(select(Artifact.id).where(
             Artifact.run_id == turn["run_id"], Artifact.kind == "query_snapshot"))).all()
     assert load(shot)["rows"] == [[expected]]
+
+
+async def directory_by_kind(client, sid):
+    response = await client.post("/api/chat/definitions", json={"datasource_ids": [sid]})
+    assert response.status_code == 200, response.text
+    return {item["kind"]: item["ref"] for item in response.json()["items"]}
+
+
+@pytest.mark.parametrize("labels", [("实收金额", "实收金额！"), ("到账", "到账。"), ("首次转化", "第一项")])
+def test_verbatim_choice_precedes_punctuation_and_ordinal_parsing(labels):
+    from datetime import date
+    from app.chat.clarification import Subject
+    from app.chat.period import Period
+
+    candidates = (("first", 1), ("second", 2))
+    previous = Subject("问数", Period(), options=labels, candidates=candidates)
+    for label, candidate in zip(labels, candidates, strict=True):
+        assert previous.amend(label, date(2026, 9, 1)).selected == candidate
+
+
+@pytest.mark.parametrize("kind,amount", [("published", 895), ("metric", 95)])
+async def test_start_from_comparison_respects_exact_definition_and_new_dates(
+    client, sales_source, monkeypatch, kind, amount,
+):
+    cid, asset, metric = await prepare(client, sales_source, "实收金额", "SUM(paid)", alias="到账金额")
+    refs = await directory_by_kind(client, sales_source)
+    await _assert_asked(await _ask(client, cid, [], "2026年10月实收金额是多少？"))
+
+    def decide(self, messages):
+        assert kind == "metric"
+        if any(isinstance(m, ToolMessage) for m in messages):
+            return AIMessage(content="已核对")
+        return AIMessage(content="", tool_calls=[dict(name="metric_query", id="q", args={"metric": metric.key})])
+
+    monkeypatch.setattr(mock_model.MockChatModel, "_decide", decide)
+    question = "2026年9月到账金额是多少？"
+    body = dict(conversation_id=cid, datasource_ids=[sales_source], depth="fast", definition_ref=refs[kind],
+                question=question)
+    response = await client.post("/api/chat/turns", json=body)
+    assert response.status_code == 202, response.text
+    tid = response.json()["turn_id"]
+    await job.manager.wait(tid, timeout=30)
+    first = (await client.get(f"/api/chat/turns/{tid}")).json()["turn"]
+    assert first["status"] == "done" and first["run_id"], first
+    assert (await client.post("/api/chat/turns", json={**body, "retry_of": tid})).status_code == 422
+    retried = await _ask(client, cid, [sales_source], question, retry_of=tid)
+    assert retried["run_id"] != first["run_id"]
+    for turn in [first, retried]:
+        chosen = turn["meta"]["chosenDefinition"]
+        assert (chosen["kind"], chosen["edition"], chosen["name"]) == (kind, "1", "实收金额")
+        _no_internals(chosen, workflow_id=asset["workflow_id"])
+        assert str(amount) in turn["answer"]
+        async with SessionLocal() as session:
+            snapshot = await session.scalar(select(Artifact.id).filter_by(run_id=turn["run_id"], kind="query_snapshot"))
+        assert snapshot and load(snapshot)["rows"] == [[amount]]
+
+
+async def test_explicit_definition_cannot_fall_back_to_another_lookup(client, sales_source):
+    cid, asset, metric = await prepare(client, sales_source, "退件数", "COUNT(*)")
+    refs = await directory_by_kind(client, sales_source)
+    async with SessionLocal() as session:
+        await create_metric(session, dict(key="returns_" + uuid4().hex[:8], name="当场退件数", source_id=sales_source,
+                                          table_name="activity", date_column="at_time", sql_expression="COUNT(*)"))
+        await session.commit()
+    before = await runs_total()
+    for ref in refs.values():
+        body = dict(conversation_id=cid, datasource_ids=[sales_source], definition_ref=ref,
+                    question="2026年9月退件数是多少？")
+        for changes in ({"question": "2026年9月当场退件数是多少？"}, {"question": "退件数和当场退件数"},
+                        {"choice_turn": "unrelated"}, {"question": "2026年9月销售额"}):
+            assert (await client.post("/api/chat/turns", json={**body, **changes})).status_code == 422
+        for changes in ({"datasource_ids": ["unknown"]}, {"definition_ref": "absent"}):
+            assert (await client.post("/api/chat/turns", json={**body, **changes})).status_code == 409
+    await publish(client, await add_version(asset, asset["graph"], version=2))
+    async with SessionLocal() as session:
+        (await session.get(SemanticMetric, metric.id)).version += 1
+        await session.commit()
+    for ref in refs.values():
+        assert (await client.post("/api/chat/turns", json={**body, "definition_ref": ref})).status_code == 409
+    async with SessionLocal() as session:
+        assert not await session.scalar(select(ConversationTurn.id).filter_by(conversation_id=cid))
+    assert await runs_total() == before

@@ -1258,7 +1258,9 @@ def period_answer(scope: Mapping[str, Any], catalog: dict[str, Any], masks: dict
     unit = re.sub(r"[^\w%‰/]", "", (actual.get("unit") or "").replace("％", "%"))
     qualifiers = "、".join(re.sub(r"[^\w ·（）()-]", "", term)
                           for term in (scope.get("metric_filters") or {}).values())
-    header = f"{qualifiers}{label}（{start} 至 {end}，{GRAINS[grain]}）"
+    undated = scope.get("undated") and scope.get("metric_id") and parts == 1 and start is None and end is None
+    window = "未限定日期" if undated else f"{start} 至 {end}，{GRAINS[grain]}"
+    header = f"{qualifiers}{label}（{window}）"
     if (snap.get("masked_whole") or snap.get("masked_cells")
             or any(c.lower() in info.masked_lower for c in info.columns)):
         return header + "结果受权限保护。"
@@ -1272,7 +1274,10 @@ def period_answer(scope: Mapping[str, Any], catalog: dict[str, Any], masks: dict
 
     # COUNT、COALESCE 可能在整段没有源记录的情况下返回 0。只使用当前列、
     # 当前窗口的缺口，不把底表名、物理列名或未经遮罩的诊断原文带进答案。
-    first, last = date.fromisoformat(start), date.fromisoformat(end)
+    first = date.fromisoformat(start) if start else None
+    last = date.fromisoformat(end) if end else None
+    if not (first and last) and (not undated or snap.get("no_data")):
+        return header + "无法确认数据覆盖范围。"
     gaps: list[tuple[date, date]] = []
     for gap in snap.get("no_data") or []:
         if not isinstance(gap, Mapping):
@@ -1288,7 +1293,7 @@ def period_answer(scope: Mapping[str, Any], catalog: dict[str, Any], masks: dict
             return header + "无法确认数据覆盖范围。"
         if left <= right:
             gaps.append((left, right))
-    if (first, last) in gaps:
+    if not undated and (first, last) in gaps:
         return header + "暂无数据。"
     if parts == 1 and gaps:
         return header + "部分日期暂无数据，无法确认整个区间的合计。"

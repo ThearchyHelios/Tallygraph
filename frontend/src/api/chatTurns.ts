@@ -79,6 +79,7 @@ export interface GroundingSummary {
 export interface ChatTurnStart {
   conversation_id: string
   choice_turn?: string
+  definition_ref?: string
   question?: string
   /** 只查这几个数据源。新问不给是不限；重试不给沿用这一轮的，空数组是不限 */
   datasource_ids?: string[]

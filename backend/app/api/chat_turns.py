@@ -32,6 +32,7 @@ router = APIRouter(tags=["chat"])
 class TurnStartIn(BaseModel):
     conversation_id: str = Field(min_length=1)
     choice_turn: str | None = Field(default=None, min_length=1, max_length=64)
+    definition_ref: str | None = Field(default=None, min_length=1, max_length=128)
     question: str = ""
     #: 这一问只查这几个数据源（id 或名字）。不给：新问不限，重试沿用这一轮的；空数组：不限
     datasource_ids: list[str] | None = None
@@ -130,9 +131,11 @@ async def start_turn(payload: TurnStartIn, session: AsyncSession = Depends(get_s
     from app.api.conversations import _get, turn_access, turn_out
     from app.chat import job as chat_job
 
+    if payload.choice_turn and payload.definition_ref:
+        raise HTTPException(422, "请只选择一份口径。")
     retry_of = None
     if payload.retry_of:
-        if payload.choice_turn:
+        if payload.choice_turn or payload.definition_ref:
             raise HTTPException(422, "重试时不能更换口径。")
         conversation, retry_of = await turn_access(session, payload.retry_of)
         if conversation.id != payload.conversation_id:
@@ -152,6 +155,7 @@ async def start_turn(payload: TurnStartIn, session: AsyncSession = Depends(get_s
             depth=payload.depth,
             auto_route=payload.auto_route,
             choice_turn=payload.choice_turn,
+            definition_ref=payload.definition_ref,
         )
     except chat_job.TurnRefused as e:
         raise _refused(e) from e

@@ -49,17 +49,22 @@ def _occurrences(text: str, term: str):
     yield from re.finditer(pattern, text)
 
 
-def mentions(question: str, rows: Sequence[SemanticMetric]) -> list[SemanticMetric]:
+def named_groups(question: str, names: Sequence[tuple[str, Sequence[str]]]) -> list[set[str]]:
+    """Keep all definitions of each explicit business term, ignoring shorter nested aliases."""
     text = _normalize(question)
     spans: dict[tuple[int, int], set[str]] = {}
-    for row in rows:
-        for term in [row.name, row.key, *(row.aliases or [])]:
+    for key, terms in names:
+        for term in terms:
             for match in _occurrences(text, term):
-                spans.setdefault(match.span(), set()).add(row.id)
+                spans.setdefault(match.span(), set()).add(key)
+    return [ids for (i, j), ids in spans.items()
+            if not any(a <= i and b >= j and b - a > j - i for a, b in spans)]
+
+
+def mentions(question: str, rows: Sequence[SemanticMetric]) -> list[SemanticMetric]:
     # A longer explicit name owns a nested alias. Distinct metric names in a
     # multi-measure request must not be collapsed into a single chosen metric.
-    groups = [ids for (i, j), ids in spans.items()
-              if not any(a <= i and b >= j and b - a > j - i for a, b in spans)]
+    groups = named_groups(question, [(r.id, [r.name, r.key, *(r.aliases or [])]) for r in rows])
     if not groups:
         return []
     shared = set.intersection(*groups)
@@ -288,5 +293,5 @@ async def shared_name(session: AsyncSession, question: str, source_ids: Sequence
     if len(entries) > 8 or len(set(revisions)) != len(entries):
         return Choice(question="有多份同名定义，请限定数据范围，或请维护者补充能区分的口径名称。")
     question = ("已发布口径和独立指标都匹配这次提问，统计范围可能不同。请选择要用的定义。"
-                if local else "有多份已发布口径符合提问，请核对统计范围后选择。")
+                if local else "有多种已发布口径符合提问，请核对统计范围后选择。")
     return Choice(question=question, options=_distinct_labels(labels), candidates=revisions)

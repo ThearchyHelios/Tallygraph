@@ -589,6 +589,14 @@ class ChatTurnExecution(runtime.JobRun):
                 driver.question_scope = meaning.bounds(subject.period)
             elif not has_context:
                 return False
+            if choice.metric and subject.selected and not choice.metric.date_column:
+                # A register or balance need not have a time axis. Never silently drop a requested date.
+                if p.start or p.end or p.reason or p.grain not in (None, "", "total"):
+                    driver.turn.path = "asked"
+                    driver.turn.asked = {"question": "这个指标没有确认业务日期，请选择带日期口径的指标。", "options": []}
+                    return True
+                subject = replace(subject, period=replace(p, grain="total"))
+                driver.question_scope = {"start": None, "end": None, "grain": "total", "undated": True}
             if choice.metric and subject.period.grain and not subject.period.reason:
                 filters, error = await metric_choice.segment(
                     session, subject.question, choice.metric, source_name=choice.explicit_source, grain=subject.period.grain)
@@ -600,7 +608,7 @@ class ChatTurnExecution(runtime.JobRun):
                 subject = clarification.require_period(subject)
                 if subject.period.grain or "标准指标" in subject.question or subject.selected:
                     subject = replace(subject, selected=(choice.metric.id, choice.metric.version))
-            elif driver.question_scope:
+            elif driver.question_scope and not driver.question_scope.get("undated"):
                 reason = "这个指标没有确认业务日期，请选择带日期口径的指标。"
         if subject.candidates and set(subject.candidates) != set(choice.candidates):
             reason, options = metric_choice.UNAVAILABLE, ()
@@ -623,9 +631,9 @@ class ChatTurnExecution(runtime.JobRun):
                 driver.question_scope["metric_filters"] = filters
         if self.request.get("amended") and driver.question_scope:
             period = driver.question_scope
-            grain = meaning.GRAINS.get(period["grain"], "")
-            driver.question += (f"（已确认：{period.get('metric_name', '')} "
-                                f"{period['start']} 至 {period['end']} {grain}）")
+            window = "未限定日期" if period.get("undated") else (
+                f"{period['start']} 至 {period['end']} {meaning.GRAINS.get(period['grain'], '')}")
+            driver.question += f"（已确认：{period.get('metric_name', '')} {window}）"
         return False
 
     async def _conclude(self) -> None:
@@ -1116,7 +1124,7 @@ async def hold_conversation(session: AsyncSession, conversation_id: str, *, touc
 async def start(session: AsyncSession, *, conversation: Any, question: str, datasource_ids: list[str] | None,
                 actor: str | None, mode: str | None = None, retry_of: Any = None,
                 max_steps: int | None = None, depth: str | None = None,
-                auto_route: bool = False, choice_turn: str | None = None) -> str:
+                auto_route: bool = False, choice_turn: str | None = None, definition_ref: str | None = None) -> str:
     """发起一轮（新问，或者对已有的一轮重试、重新运行、继续运行、接着收尾）。交回这一轮的 id（conversation_turns.id）。
 
     新问：建 conversation_turns 那一行（同 POST /api/conversations/{id}/turns）和任务。已有的一轮：上一次的结局归档进
@@ -1155,7 +1163,8 @@ async def start(session: AsyncSession, *, conversation: Any, question: str, data
     try:
         turn_id, stale_run = await _claim(session, conversation=conversation, question=question,
                                           datasource_ids=datasource_ids, actor=actor, mode=mode, retry_of=retry_of,
-                                          max_steps=max_steps, depth=depth, auto_route=auto_route, choice_turn=choice_turn)
+                                          max_steps=max_steps, depth=depth, auto_route=auto_route,
+                                          choice_turn=choice_turn, definition_ref=definition_ref)
     except BaseException:
         await session.rollback()
         if continued:
@@ -1190,7 +1199,7 @@ async def start(session: AsyncSession, *, conversation: Any, question: str, data
 async def _claim(session: AsyncSession, *, conversation: Any, question: str, datasource_ids: list[str] | None,
                  actor: str | None, mode: str, retry_of: Any, max_steps: int | None,
                  depth: str | None = None, auto_route: bool = False,
-                 choice_turn: str | None = None) -> tuple[str, str | None]:
+                 choice_turn: str | None = None, definition_ref: str | None = None) -> tuple[str, str | None]:
     """在一个事务里核对、写轮次、排队、写这一次尝试的第一条事件，提交。交回 (这一轮的 id, 提交之后要取消的挂起旧运行)。"""
     from app.api.conversations import new_turn, turn_run_id
     from app.chat import turn as policy
@@ -1228,14 +1237,36 @@ async def _claim(session: AsyncSession, *, conversation: Any, question: str, dat
             prior = previous.request.get("business")
             same_scope = _same_scope(previous.request, scope)
             anchor = previous.request.get("anchor_ms") or now_ms
-        amended = clarification.reply(prior, question, meaning.business_day(anchor))
+        entry = None
+        if definition_ref:
+            from app.chat.definitions import select_for_question
+
+            entry = await select_for_question(session, [s["id"] for s in scope], definition_ref, question)
+            # Explicitly starting a new lookup must not inherit the preceding turn's date or answers.
+            anchor = now_ms
+            amended = clarification.Subject(question, meaning.question_period(question, meaning.business_day(anchor)),
+                                             selected=entry.revision, calendar_edits=())
+        else:
+            amended = clarification.reply(prior, question, meaning.business_day(anchor))
         if choice_turn and (prior_id != choice_turn or not same_scope or not prior or not amended
                             or not amended.selected or question not in prior.get("options", [])):
             raise TurnRefused(409, "上次询问已变化，请重新提问并核对口径。")
-        if amended and not same_scope:
+        if amended and not same_scope and not definition_ref:
             amended = clarification.scope_changed(question)
         if amended:
             request.update(business=amended.dump(), amended=True, anchor_ms=anchor)
+            if amended.selected:
+                if entry is None and prior and prior.get("candidates"):
+                    from app.chat.definitions import directory
+
+                    entries = await directory(session, [s["id"] for s in scope])
+                    entry = next((e for e in entries if e.revision == amended.selected), None)
+                if entry is not None:
+                    detail = await entry.detail(session)
+                    request["definition"] = {k: detail[k] for k in (
+                        "kind", "name", "caption", "edition", "calculation", "inclusion")}
+                elif prior and previous and previous.request.get("definition"):
+                    request["definition"] = previous.request["definition"]
         norm_depth = str(depth or "").strip().lower()
         if norm_depth == "auto" or (auto_route and norm_depth in ("", "fast")):
             clean_depth, route_reason = classify_question_depth(
@@ -1247,6 +1278,7 @@ async def _claim(session: AsyncSession, *, conversation: Any, question: str, dat
             clean_depth = norm_depth if norm_depth in ("fast", "deep") else None
         row.meta = {
             "v": 1,
+            **({"chosenDefinition": request["definition"]} if request.get("definition") else {}),
             **({"scope": scope} if scope else {}),
             **({"depth": clean_depth} if clean_depth else {}),
             **({"route_reason": route_reason, "auto_routed": True} if route_reason else {}),
@@ -1294,6 +1326,8 @@ async def _claim(session: AsyncSession, *, conversation: Any, question: str, dat
         request["scope"] = scope
         if job and job.actor == actor and _same_scope(job.request, scope) and job.request.get("business"):
             request.update(business=job.request["business"], amended=job.request.get("amended", False))
+            if job.request.get("definition"):
+                request["definition"] = job.request["definition"]
         elif job and job.request.get("amended"):
             request["business"] = clarification.scope_changed(row.question).dump()
         run_id = turn_run_id(row)
@@ -1351,6 +1385,7 @@ async def _claim(session: AsyncSession, *, conversation: Any, question: str, dat
                     )
             usage = record.retire_run(meta.get("usage"))
             new_meta = {"v": 1, "attempts": attempts or None, "scope": scope or None, "usage": usage or None,
+                        "chosenDefinition": request.get("definition"),
                         "depth": effective_depth, "route_reason": route_reason,
                         "auto_routed": True if route_reason else None, "runId": None, "at": now_ms}
             if mode == "run":

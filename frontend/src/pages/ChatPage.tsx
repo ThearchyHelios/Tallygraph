@@ -14,7 +14,8 @@ import { createRunDecoder, decodeCopilot, exitLabels, type ExitLabelOf, type Run
 import { catalogPatchesOf } from '../run/catalogPatch'
 import { ChatTurnAttributionBar } from '../run/AttributionFunnelCard'
 import { LedgerTurn } from '../run/LedgerTurn'
-import { DefinitionChoices, DefinitionGuide } from './ledger/DefinitionGuide'
+import { DefinitionChoices, DefinitionGuide, definitionLabel } from './ledger/DefinitionGuide'
+import type { BusinessDefinition } from '../api/businessDefinitions'
 import { sourceHandles } from '../canvas/nodeDefs'
 import { isComposing, PageHeader, Skeleton, Spinner, StatusBadge, TechDetails, toast } from '../components/ui'
 import { humanizeError } from '../lib/errors'
@@ -94,6 +95,7 @@ export function ChatPage() {
   const scopeKey = currentId ?? ''
   const scope = useChat((s) => s.scopes[scopeKey]) ?? NO_SCOPE
   const definitionSources = useMemo(() => scope.map(s => s.id), [scope])
+  const [chosen, setChosen] = useState<BusinessDefinition>()
   const [draft, setDraft] = useState('')
   const [tip, setTip] = useState<string | null>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
@@ -106,6 +108,7 @@ export function ChatPage() {
   // URL → store。这是 currentId 唯一的写入口，别处一律靠导航
   useEffect(() => {
     select(conversationId ?? null)
+    setChosen(undefined)
     if (conversationId) prefilledQueryRef.current = null
   }, [conversationId, select])
 
@@ -114,6 +117,7 @@ export function ChatPage() {
   useEffect(() => {
     if (!initialQuery || prefilledQueryRef.current === initialQuery) return
     prefilledQueryRef.current = initialQuery
+    setChosen(undefined)
     setDraft(initialQuery)
     setTip('已带入来自企业决策的诊断问题，直接发送即可启动查数与异动归因')
     const next = new URLSearchParams(searchParams)
@@ -205,6 +209,11 @@ export function ChatPage() {
   const send = async (text?: string, choiceTurn?: string) => {
     const q = (text ?? draft).trim()
     if (!q || busy || blocked) return
+    if (chosen && ![chosen.name, ...chosen.aliases].some(term =>
+      q.normalize('NFKC').toLowerCase().includes(term.normalize('NFKC').toLowerCase()))) {
+      toast.info('请在问题中写明已选的指标名称，或先取消口径选择。')
+      return
+    }
     // 没有会话就先开一个。第一次进来的人不该先被要求"新建对话"
     let id = currentId
     if (!id) {
@@ -222,14 +231,16 @@ export function ChatPage() {
     }
     // 地址要跟上，否则内容已经在新对话里、地址栏还停在 /chat
     if (id !== currentId) navigate(`/chat/${id}`, { replace: true })
-    if (!ask(id, q, { scope, choiceTurn })) return
+    if (!ask(id, q, { scope, choiceTurn, definitionRef: chosen?.ref })) return
     prefilledQueryRef.current = null
+    setChosen(undefined)
     setDraft('')
     setTip(null)
   }
 
   /** 「换个说法」：原问题填回来，光标放到末尾，让人改而不是重打 */
   const rephrase = (question: string) => {
+    setChosen(undefined)
     setDraft(question)
     setTip('换个说法：写明要查询的数据库、时间范围和指标，更容易一次查询准确')
     requestAnimationFrame(() => {
@@ -241,6 +252,7 @@ export function ChatPage() {
   }
 
   const pick = (q: string) => {
+    setChosen(undefined)
     setDraft(q)
     requestAnimationFrame(() => inputRef.current?.focus())
   }
@@ -273,7 +285,18 @@ export function ChatPage() {
     <div className="flex min-w-0 flex-wrap items-center gap-1">
       <DepthPicker depth={depth} onChange={setDepth} />
       {scopePicker}
-      <DefinitionGuide sourceIds={definitionSources} />
+      <DefinitionGuide sourceIds={definitionSources} onChoose={busy || blocked ? undefined : item => {
+        setChosen(item)
+        setDraft(text => text.trim() ? text : item.name)
+        setTip(null)
+        requestAnimationFrame(() => inputRef.current?.focus())
+      }} />
+      {chosen && (
+        <div className="flex min-w-0 basis-full flex-wrap items-center gap-1 rounded bg-accent-soft px-2 py-1 text-xs" data-chosen-definition="">
+          <span className="min-w-0 break-words">本次指定 · {chosen.name} · {definitionLabel(chosen)}</span>
+          <button className="btn btn-xs" type="button" onClick={() => setChosen(undefined)}>取消选择</button>
+        </div>
+      )}
     </div>
   )
 
@@ -358,7 +381,7 @@ export function ChatPage() {
             if (!changed && asked && asked !== true && asked.compareDefinitions && turn.serverId) {
               return (
                 <DefinitionChoices key={JSON.stringify([turn.serverId, options])} turnId={turn.serverId}
-                  options={options} disabled={!!busy || !!blocked || !!draft.trim()}
+                  options={options} disabled={!!busy || !!blocked || !!draft.trim() || !!chosen}
                   choose={label => void send(label, turn.serverId ?? undefined)} />
               )
             }
@@ -369,7 +392,7 @@ export function ChatPage() {
                     {options.map((option) => (
                       <button type="button" key={option}
                         className="max-w-full break-words rounded-md border px-3 py-1.5 text-left hover:bg-soft disabled:opacity-50"
-                        disabled={!!busy || !!blocked || !!draft.trim()} onClick={() => void send(option)}>
+                        disabled={!!busy || !!blocked || !!draft.trim() || !!chosen} onClick={() => void send(option)}>
                         {option}
                       </button>
                     ))}
@@ -380,6 +403,7 @@ export function ChatPage() {
             )
           }
           const applied = turn.meta?.questionScope
+          const selected = turn.meta?.chosenDefinition
           const grouping = applied?.grain && ({
             total: '整个区间合计', hour: '按小时', day: '按天', week: '按周（周一开始）',
             month: '按月', quarter: '按季度', year: '按年',
@@ -390,16 +414,21 @@ export function ChatPage() {
           if (!doneWithRun && !hasRemedies(turn)) return null
           return (
             <>
-              {doneWithRun && applied && turn.meta?.queries ? (
+              {doneWithRun && (selected || applied) && turn.meta?.queries ? (
                 <div aria-label="本次统计条件" data-answer-scope="" className="my-2 flex flex-wrap gap-x-3 gap-y-1 text-xs text-dim">
                   <span className="font-medium text-fg">本次计算</span>
-                  {applied.metric_name && (
+                  {selected ? (
+                    <span data-answer-metric="">
+                      {selected.name} · {definitionLabel(selected)}
+                      {[selected.calculation, selected.inclusion].filter(Boolean).map(s => <span key={s}> · {s}</span>)}
+                    </span>
+                  ) : applied?.metric_name && (
                     <span data-answer-metric="">
                       独立指标「{applied.metric_name}」{applied.metric_version != null && ` · 版本 ${applied.metric_version}`}
                     </span>
                   )}
-                  <span>{applied.start} 至 {applied.end}</span>
-                  {grouping && <span>{grouping}</span>}
+                  {applied?.start && applied.end && <span>{applied.start} 至 {applied.end}</span>}
+                  {applied?.undated ? <span>未限定日期</span> : grouping && <span>{grouping}</span>}
                 </div>
               ) : null}
               {doneWithRun && <LedgerTurn runId={turn.run!.id} runClass={turn.run!.run_class} done readOnly={!!trashed} />}

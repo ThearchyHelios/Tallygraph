@@ -18,7 +18,7 @@ import uvicorn
 from app.auth import remember_settings
 from app.chat.definitions import read
 from app.data import catalog
-from app.db.models import Run
+from app.db.models import Run, Workflow
 from app.db.models_apps import App, AppGrant, AppVersion
 from app.db.models_metrics import SemanticMetric
 from app.main import app
@@ -67,6 +67,9 @@ async def prepare_guide(iso_env, scene):
         assert result.status_code == 201, result.text
     graph = statement(title, expr, "db_query__" + industry, table="facts", column="biz_day", alias="月度核对")
     asset = await make_workflow(graph=graph)
+    workflow = await session.get(Workflow, asset["workflow_id"])
+    workflow.name = title + "全量月报"
+    await session.commit()
     await publish(client, asset)
     aid = uuid4().hex
     session.add(App(id=aid, name="月度核对", published_version=1, created_by="editor"))

@@ -82,6 +82,10 @@ def bounds(period: Period) -> dict[str, Any]:
 def instruction(scope: Mapping[str, Any]) -> str:
     if not scope:
         return ""
+    if scope.get("undated"):
+        return (f"\n只用 metric_query 查询已选指标 {scope['metric_key']}，该指标未指定业务日期。"
+                "不传日期、不按日期分组，按已确认的条件汇总，不能改用其他指标或增加筛选条件。"
+                "只根据查询结果回答，使用业务名称。")
     start, end, grain = scope["start"], scope["end"], scope["grain"]
     next_day = date.fromisoformat(end) + timedelta(days=1)
     group = "按问题中的业务维度统计"

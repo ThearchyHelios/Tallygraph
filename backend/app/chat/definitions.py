@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
 from app.apps import access, versions
-from app.chat.metric_choice import visible_metrics
+from app.chat.metric_choice import named_groups, visible_metrics
 from app.core.artifact_store import canonical_json, content_hash
 from app.db.models_metrics import SemanticMetric
 from app.ledger import business_definition as business, descriptor, nlchange, semantic
@@ -103,6 +103,17 @@ async def read(session: AsyncSession, source_ids: Sequence[str], refs: Sequence[
     if len(set(refs)) != len(refs) or any(ref not in chosen for ref in refs):
         raise HTTPException(409, UNAVAILABLE)
     return [await chosen[ref].detail(session) for ref in refs]
+
+
+async def select_for_question(session: AsyncSession, source_ids: Sequence[str], ref: str, question: str) -> Entry:
+    """A comparison can settle a name collision, never replace the metric the user actually asks for."""
+    entries = {e.ref: e for e in await directory(session, source_ids)}
+    if ref not in entries:
+        raise HTTPException(409, UNAVAILABLE)
+    groups = named_groups(question, [(key, [e.name, *e.aliases]) for key, e in entries.items()])
+    if not groups or any(ref not in group for group in groups):
+        raise HTTPException(422, "请只询问已选的指标，或取消选择后重新提问。")
+    return entries[ref]
 
 
 async def pending(session: AsyncSession, turn_id: str, actor: str | None) -> list[dict[str, Any]]:

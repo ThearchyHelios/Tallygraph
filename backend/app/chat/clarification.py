@@ -54,6 +54,10 @@ class Subject:
 
     def amend(self, answer: str, today: date) -> Subject | None:
         """None starts afresh. Retain unanswered constraints, never a guessed choice."""
+        # A verbatim button label may itself be an ordinal or end with punctuation.
+        # Interpret conversational shorthand only after checking that exact identity.
+        if self.candidates and (not self.period.reason or self.published_choice) and answer in self.options:
+            return replace(self, selected=self.candidates[self.options.index(answer)], options=(), candidates=())
         text = unicodedata.normalize("NFKC", answer).strip().rstrip("。?!").strip()
         labels = self.period.options if self.period.reason and not self.published_choice else self.options
         ordinal = _ORDINAL.fullmatch(text)

@@ -10,7 +10,7 @@ const fields = [
   ['definition', '业务说明与用途'], ['source', '数据来源'], ['owner', '负责人'], ['notes', '使用说明'],
 ] as const
 
-export function definitionLabel(d: DefinitionSummary) {
+export function definitionLabel(d: Pick<DefinitionSummary, 'kind' | 'caption' | 'edition'>) {
   return (d.kind === 'published' ? '已发布口径' : '独立指标') + (d.caption ? ' · ' + d.caption : '') + ' · 版本 ' + d.edition
 }
 
@@ -141,7 +141,11 @@ export function DefinitionChoices({ turnId, options, disabled, choose }: {
   )
 }
 
-function GuideContents({ sourceIds, initial }: { sourceIds: string[]; initial: string }) {
+type UseDefinition = (item: BusinessDefinition) => void
+
+function GuideContents({ sourceIds, initial, onChoose }: {
+  sourceIds: string[]; initial: string; onChoose?: UseDefinition
+}) {
   const [query, setQuery] = useState(initial)
   const [index, setIndex] = useState<DefinitionSummary[]>()
   const [selected, setSelected] = useState<string[]>([])
@@ -186,6 +190,22 @@ function GuideContents({ sourceIds, initial }: { sourceIds: string[]; initial: s
     <>
       <button className="btn btn-xs mb-3" type="button" onClick={back}><ChevronLeft size={13} />返回目录</button>
       <DefinitionComparison items={details} />
+      {onChoose && (
+        <div className="mt-3 space-y-2 text-xs">
+          <p className="text-dim">选好后回到提问框，写明时间和要查的内容。发送前可以取消选择。</p>
+          <div className={clsx('grid gap-2', details.length > 1 && 'grid-cols-2')}>
+            {details.map((item, i) => (
+              <button key={item.ref} type="button" data-use-definition={item.kind}
+                      className="rounded-lg border p-2 text-left hover:bg-accent-soft" onClick={() => onChoose(item)}>
+                <span className="font-medium text-[var(--accent)]">
+                  {details.length === 1 ? '用这份口径提问' : i ? '用右侧口径提问' : '用左侧口径提问'}
+                </span>
+                <span className="mt-1 block break-words">{item.name} · {definitionLabel(item)}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
     </>
   )
   const needle = query.trim().normalize('NFKC').toLowerCase()
@@ -230,7 +250,9 @@ function GuideContents({ sourceIds, initial }: { sourceIds: string[]; initial: s
 }
 
 const ALL_SOURCES: string[] = []
-export function DefinitionGuide({ sourceIds = ALL_SOURCES, initial = '' }: { sourceIds?: string[]; initial?: string }) {
+export function DefinitionGuide({ sourceIds = ALL_SOURCES, initial = '', onChoose }: {
+  sourceIds?: string[]; initial?: string; onChoose?: UseDefinition
+}) {
   const [open, setOpen] = useState(false)
   return (
     <>
@@ -238,7 +260,8 @@ export function DefinitionGuide({ sourceIds = ALL_SOURCES, initial = '' }: { sou
         <BookOpen size={13} aria-hidden />查口径
       </button>
       <Modal open={open} onClose={() => setOpen(false)} title="查看与对比口径" width={760}>
-        {open && <GuideContents key={JSON.stringify(sourceIds)} sourceIds={sourceIds} initial={initial} />}
+        {open && <GuideContents key={JSON.stringify(sourceIds)} sourceIds={sourceIds} initial={initial}
+          onChoose={onChoose && (item => { setOpen(false); onChoose(item) })} />}
       </Modal>
     </>
   )
