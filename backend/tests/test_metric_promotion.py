@@ -188,3 +188,34 @@ def test_card_dialects_keep_input_slots_and_exclude_contribution_only_filters(ki
     assert "input.person" not in sql
     with pytest.raises(MetricInvalid, match="重名"):
         to_caliber_card_spec({**spec, "dimensions": [dict(key="date_to", column="area")]})
+
+
+@pytest.mark.parametrize("name,expr,expected", [
+    ("门店实收金额", "SUM(paid)", 95),
+    ("已办结工单", "COUNT(*)", 3),
+    ("活跃订阅人数", "COUNT(DISTINCT party)", 2),
+])
+async def test_ask_for_a_month_after_publication_uses_the_inclusive_form(client, sales_source, name, expr, expected):
+    from tests.test_chat_clarification import _ask, _assert_asked
+    from app.db.models import Run
+
+    key = "measure_" + uuid.uuid4().hex[:8]
+    async with SessionLocal() as session:
+        row, _ = await create_metric(session, dict(
+            key=key, name=name, source_id=sales_source, table_name="activity", sql_expression=expr,
+            date_column="at_time", filter_sql="valid = 1",
+            dimensions=[dict(key="region", label="区域", column="area")]))
+        await session.commit()
+    draft = (await client.post(f"/api/semantic-metrics/{row.id}/promote-caliber")).json()["caliber_draft"]
+    asset = await _auto_asset(graph=draft["graph_draft"])
+    await publish(client, asset)
+    cid = (await client.post("/api/conversations", json={"kind": "chat", "title": name})).json()["id"]
+    first = await _ask(client, cid, [sales_source], f"2026年9月{name}是多少？")
+    await _assert_asked(first)
+    answer = await _ask(client, cid, [sales_source], "第一个")
+    assert answer["run_id"], answer["answer"]
+    async with SessionLocal() as session:
+        run = await session.get(Run, answer["run_id"])
+        assert run.origin["service"] == "querycore"
+        assert run.input["date_from"] == "2026-09-01" and run.input["date_to"] == "2026-09-30"
+        assert str(expected) in answer["answer"]

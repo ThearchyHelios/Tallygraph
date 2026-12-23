@@ -46,7 +46,7 @@ import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from app.ledger import bindings, changes
@@ -953,10 +953,21 @@ def _auto_inputs(selected: Any, text: str) -> dict[str, Any] | None:
     if _auto_date_spans(text) and interval is None:
         return None                          # 原话写了多处或非法日期：绝不静默退回缺省日期执行
     if interval is not None:
-        start_field, end_field = _auto_interval_fields(fields)
-        if start_field is None or end_field is None:
-            return None                      # 有明确日期，却没有能配对的开始/结束字段：不猜
-        inferred[start_field], inferred[end_field] = interval
+        origin = selected.card_config.get("semantic_metric_source")
+        if isinstance(origin, Mapping) and origin.get("date_bounds") == "inclusive":
+            # The generated form accepts the last business date. Its query already
+            # advances to the next midnight, including for timestamp-backed days.
+            start_field, end_field = origin.get("date_from"), origin.get("date_to")
+            declared = {f["name"] for f in fields if f.get("format") == "date"}
+            if start_field == end_field or not {start_field, end_field} <= declared:
+                return None
+            last = date.fromisoformat(interval[1]) - timedelta(days=1)
+            inferred[start_field], inferred[end_field] = interval[0], last.isoformat()
+        else:
+            start_field, end_field = _auto_interval_fields(fields)
+            if start_field is None or end_field is None:
+                return None
+            inferred[start_field], inferred[end_field] = interval
     values = params.resolve(fields, inferred)
     if params.check_nodes(selected.fetches, fields=fields, values=values,
                           where="自动路由的入口声明的字段"):
