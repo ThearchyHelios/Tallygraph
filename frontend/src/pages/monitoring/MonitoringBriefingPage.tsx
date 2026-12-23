@@ -197,7 +197,7 @@ export function MonitoringBriefingPage() {
               <div className="divide-y">
                 {data.top_incidents.length === 0 ? (
                   <div className="p-8 text-center text-xs text-dim">
-                    当前没有待处理的异常事件，各项已追踪指标运行平稳。
+                    当前没有待处理的异常事件。请结合最新读数与质量提示判断指标状态。
                   </div>
                 ) : (
                   data.top_incidents.map((inc) => {

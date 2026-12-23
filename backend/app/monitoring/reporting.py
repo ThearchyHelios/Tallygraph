@@ -72,6 +72,12 @@ def _current_incidents(watch_ids: list[str]):
     )
 
 
+def _active_incident(inc: MetricIncident) -> bool:
+    # Keep the same lifecycle boundary as episodes.find_open_incident.
+    # Confirming the cause neither recovers the metric nor closes the episode.
+    return inc.state in OPEN_INCIDENT_STATES or (inc.state == "confirmed" and not inc.metric_recovered)
+
+
 def _priority(obs: MetricObservation) -> tuple[str, int]:
     # A normal sibling must never hide another subject's breach on the same date.
     priority = {"breached": 4, "warning": 3, "recovered": 1, "normal": 1}
@@ -165,14 +171,14 @@ async def build_monitoring_briefing(
     open_or_pending = [
         i
         for i in inc_rows
-        if i.state in OPEN_INCIDENT_STATES or (i.state == "recovered" and i.resolution_state == "unverified")
+        if _active_incident(i) or (i.state == "recovered" and i.resolution_state == "unverified")
     ]
     pending_review_cnt = sum(1 for i in inc_rows if i.resolution_state == "unverified" and i.state != "closed")
     recovered_list = [i for i in inc_rows if i.metric_recovered]
 
     # Sort top incidents by business impact: open before recovered, severity desc, abs(peak_delta) desc
     def _impact_key(inc: MetricIncident) -> tuple[int, int, float, str]:
-        is_open = 1 if inc.state in OPEN_INCIDENT_STATES else 0
+        is_open = int(_active_incident(inc))
         sev = _SEV_RANK.get(inc.severity, 1)
         mag = abs(float(inc.peak_delta or inc.latest_delta or 0.0))
         return (is_open, sev, mag, inc.latest_period or "")
@@ -607,7 +613,7 @@ async def build_weekly_report(
         if inc.metric_recovered:
             recovered_incidents.append(entry)
         if w and inc.watch_version == (w.active_version or w.latest_version) and (
-            inc.state in OPEN_INCIDENT_STATES or (inc.resolution_state == "unverified" and inc.state != "closed")
+            _active_incident(inc) or (inc.resolution_state == "unverified" and inc.state != "closed")
         ):
             unresolved_items.append(entry)
 
@@ -725,7 +731,13 @@ async def build_weekly_report(
             f"核查并修复 {len(data_quality_issues)} 条数据缺失/不完整周期阻断记录，确保监控基线连续可信。"
         )
     if not next_period_focus:
-        next_period_focus.append("各项已追踪指标运行平稳，建议保持当前静默观察或定期回放校验阈值灵敏度。")
+        latest_by_subject = {(o.watch_id, o.scope_hash): o for o in reversed(obs_rows)}
+        if not overall_changes:
+            next_period_focus.append("尚无有效的监控观察记录，请先核对数据到达和检查进度。")
+        elif any(o.gate_status in ("warning", "breached") for o in latest_by_subject.values()):
+            next_period_focus.append("仍有指标处于预警或异常区间，请跟踪后续读数并核实是否恢复。")
+        else:
+            next_period_focus.append("本周期没有新增的跟进建议，请继续核对后续读数。")
 
     # Render clean exportable Markdown report
     md_lines: list[str] = [

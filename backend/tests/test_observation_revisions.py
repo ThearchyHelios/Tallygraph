@@ -215,3 +215,34 @@ async def test_simultaneous_correction_preserves_human_evidence_and_removes_open
         assert not (await get_watch_health(s, case.watch))["open_incident_count"]
         assert not (await build_monitoring_briefing(s))["summary_counts"]["pending_review_count"]
         assert not (await build_weekly_report(s))["core_anomalies"]
+
+
+@pytest.mark.asyncio
+async def test_confirmed_cause_still_needs_recovery_on_all_surfaces(watch_case):
+    await watch_case.tick(C)
+    incident = await watch_case.incident()
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test/api/monitoring/") as client:
+        result = await client.post(f"incidents/{incident.id}/actions", json={
+            "expected_revision": incident.revision, "action": "confirm", "reason": "已核实，仍未恢复",
+            "root_cause_note": "现场记录已核对", "evidence_refs": [f"run:{incident.latest_diagnosis_run_id}"],
+        })
+        assert result.is_success, result.text
+        assert result.json()["resolution_state"] == "confirmed" and not result.json()["metric_recovered"]
+        assert (await client.get(f"watches/{watch_case.watch}/health")).json()["open_incident_count"] == 1
+        brief = (await client.get("briefing")).json()
+        assert brief["summary_counts"]["pending_review_count"] == 0
+        assert [item["id"] for item in brief["top_incidents"]] == [incident.id]
+        report = (await client.get("reports/weekly")).json()
+        assert [item["incident_id"] for item in report["unresolved_items"]] == [incident.id]
+        assert not report["recovered_incidents"]
+        exported = (await client.get("reports/weekly?format=markdown")).text
+        assert "运行平稳" not in exported and "仍在持续" in exported
+
+        closed = await client.post(f"incidents/{incident.id}/actions", json={
+            "expected_revision": result.json()["revision"], "action": "close", "reason": "结束跟踪",
+        })
+        assert closed.is_success, closed.text
+        assert not (await client.get("briefing")).json()["top_incidents"]
+        report = (await client.get("reports/weekly")).json()
+        assert not report["unresolved_items"] and not report["recovered_incidents"]
+        assert "运行平稳" not in report["markdown"]
