@@ -3585,6 +3585,8 @@ async def save_workspace_field_mappings(
                 dims_clean.append(dcs)
         if dims_clean:
             clean_roles["dimension_columns"] = dims_clean
+    if column_roles.get("ratio_policy") in ("unbounded", "share"):
+        clean_roles["ratio_policy"] = column_roles["ratio_policy"]
     if "denominator_is_capacity_ceiling" in column_roles:
         clean_roles["denominator_is_capacity_ceiling"] = bool(column_roles["denominator_is_capacity_ceiling"])
 

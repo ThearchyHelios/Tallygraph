@@ -1404,6 +1404,11 @@ async def evaluate_workspace_candidates(
                 ):
                     row_status = "failed"
                     msg = f"单位/百分比格式不一致：指标单位为 %（试算 {cand_v}），但参考值 {ref_item.get('raw_value_str')} 疑似为小数比例"
+                elif (bounds := (reconcile_spec_raw or {}).get("physical_bounds")) and not (
+                    bounds[0] <= cand_v <= bounds[1]
+                ):
+                    row_status = "failed"
+                    msg = f"试算值 {cand_v} 超出指标定义的取值范围 {bounds}，请核对指标类型与原始数据。"
                 elif ref_v is not None and abs(cand_v - ref_v) <= tolerance_pp:
                     row_status = "verified"
                 else:

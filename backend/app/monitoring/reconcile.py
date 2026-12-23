@@ -412,7 +412,7 @@ async def _probe_reconciliation_spec_for_period(
                     period=period,
                     message=(
                         f"统计期 {period} 在去重粒度（{', '.join(spec.denominator_dedup_grain)}）内发现 {conf_cnt} 组相互冲突的"
-                        f"分母上限值「{spec.denominator_dedup_column}」（同一班次/粒度存在不同理论产能），已硬阻断归因。"
+                        f"分母上限值「{spec.denominator_dedup_column}」（相同粒度的上限不一致），已硬阻断归因。"
                     ),
                     details={"conflicting_grains": conf_cnt, "column": spec.denominator_dedup_column},
                 )
@@ -898,7 +898,7 @@ async def reconcile_metric_periods(
                     blocking=True,
                     issue_category="insufficient_data",
                     period=calc.period,
-                    message=f"{label}（{calc.period}）未查询到有效指标值（可能缺数、未报工或分母为零）。",
+                    message=f"{label}（{calc.period}）未查询到有效指标值（可能缺数、尚未登记或分母为零）。",
                 )
             )
             missing_items.append({"period": calc.period, "kind": "metric_value_missing", "metric_key": metric.key})
@@ -907,10 +907,6 @@ async def reconcile_metric_periods(
     eff_bounds = physical_bounds
     if eff_bounds is None and spec_obj is not None:
         eff_bounds = spec_obj.physical_bounds
-    if eff_bounds is None:
-        m_low = f"{metric.key} {metric.name}".lower()
-        if "%" in snap.unit and any(k in m_low for k in ("teep", "利用率", "良率", "合格率", "履约率", "rate", "ratio", "yield", "sla")):
-            eff_bounds = (0.0, 100.0)
     if eff_bounds is not None:
         lo_b, hi_b = Decimal(str(eff_bounds[0])), Decimal(str(eff_bounds[1]))
         for label, calc in (("基期", base_calc), ("目标期", target_calc)):
@@ -1016,30 +1012,6 @@ async def reconcile_metric_periods(
     # 5b. Escalate static SQL template risks into hard `verified_calc_error` blockers when
     # corroborated by actual multi-row entity data or cross-period auxiliary records!
     risk_codes = {c.code for c in static_sql_risks}
-    if "template_row_multiplied_period_cap" in risk_codes and str(base_period).strip() != str(target_period).strip():
-        for calc in (base_calc, target_calc):
-            tele = period_telemetry.get(calc.period)
-            multi_row = bool(tele and tele.get("has_multi_row_per_entity"))
-            if tele is None:
-                multi_row = await _probe_metric_table_multi_row(
-                    metric, source, period=calc.period, grain=eff_grain, scope=eff_scope
-                )
-            if multi_row:
-                checks.append(
-                    DataQualityCheck(
-                        code="verified_row_multiplied_period_cap",
-                        category="caliber_definition",
-                        status="fail",
-                        blocking=True,
-                        issue_category="verified_calc_error",
-                        period=calc.period,
-                        message=(
-                            f"统计期 {calc.period} 实测同一对象存在多条明细行，且 SQL 模板在 SUM 函数中直接乘以 "
-                            "{{period_days}}，已确认存在全天理论产能重复累加错误，硬阻断正式归因与自动告警。"
-                        ),
-                    )
-                )
-
     if "template_unscoped_aux_cte" in risk_codes and str(base_period).strip() != str(target_period).strip():
         for calc in (base_calc, target_calc):
             tele = period_telemetry.get(calc.period)
@@ -1053,7 +1025,7 @@ async def reconcile_metric_periods(
                         issue_category="verified_calc_error",
                         period=calc.period,
                         message=(
-                            f"统计期 {calc.period} 实测存在跨期扣减/报废记录或多行关联放大，且辅助汇总 CTE 缺少日期约束，"
+                            f"统计期 {calc.period} 实测存在跨期调整记录或多行关联放大，且辅助汇总 CTE 缺少日期约束，"
                             "已确认存在跨期数据混入/重复扣减错误，硬阻断正式归因与自动告警。"
                         ),
                     )
@@ -1189,6 +1161,34 @@ async def reconcile_metric_periods(
                     )
                 )
         has_expected_verification = exp_aligned == 2
+
+    # Only a period-dependent denominator that lacks independent confirmation
+    # needs this additional guard. An additive fee per row is legitimate.
+    if "template_row_multiplied_period_cap" in risk_codes and not (
+        has_spec_verification or has_ref_verification or has_expected_verification
+    ) and base_period != target_period:
+        for calc in (base_calc, target_calc):
+            tele = period_telemetry.get(calc.period)
+            multi_row = bool(tele and tele.get("has_multi_row_per_entity"))
+            if tele is None:
+                multi_row = await _probe_metric_table_multi_row(
+                    metric, source, period=calc.period, grain=eff_grain, scope=eff_scope
+                )
+            if multi_row:
+                checks.append(
+                    DataQualityCheck(
+                        code="verified_row_multiplied_period_cap",
+                        category="caliber_definition",
+                        status="fail",
+                        blocking=True,
+                        issue_category="verified_calc_error",
+                        period=calc.period,
+                        message=(
+                            f"统计期 {calc.period} 实测同一对象存在多条明细行，且 SQL 模板在 SUM 函数中直接乘以 "
+                            "{{period_days}}，周期分母存在重复累计风险。请独立核对后再进行归因。"
+                        ),
+                    )
+                )
 
     # 8. Trust Grading & Blocking Rollup
     independently_verified = bool(

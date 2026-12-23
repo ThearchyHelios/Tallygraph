@@ -70,8 +70,7 @@ async def retail(client, amount, **options):
     return detail, metric, published, check
 
 
-@pytest.mark.parametrize("amount", [84, pytest.param(120, marks=pytest.mark.xfail(
-    strict=True, raises=AssertionError, reason="M10.4.1 发布后达成率错误地受占比边界限制"))])
+@pytest.mark.parametrize("amount", [84, 120])
 async def test_retail_ratio(iso_env, amount):
     _, metric, _, check = await retail(iso_env[1], amount)
     assert metric["verification_status"] == "verified"
@@ -80,7 +79,6 @@ async def test_retail_ratio(iso_env, amount):
     assert report["status"] == "completed" and report["trust_level"] == "verified_trusted"
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="M10.4.1 正常营业标签不应制造期间差异")
 async def test_calendar_labels(iso_env):
     _, _, _, check = await retail(iso_env[1], 84)
     for tag in ("正常生产", "正常营业", "正常发货"):
@@ -88,3 +86,41 @@ async def test_calendar_labels(iso_env):
         assert report["status"] == "completed", tag
     holiday = await check(calendar_tags={"2026-04-08": "holiday"})
     assert holiday["status"] == "blocked_by_data_quality"
+
+
+async def test_declared_share_blocks_invalid_sale_even_with_matching_reference(iso_env):
+    _, metric, response, _ = await retail(iso_env[1], 120, ratio_policy="share")
+    assert metric["verification_status"] == "failed"
+    assert response.status_code == 422 and response.json()["code"] == "publish_blocked"
+
+
+async def test_leasing_fees_remain_additive(scratch_source, tmp_path):
+    import sqlite3
+    from app.data.semantic_metrics import create_metric
+    from app.db.base import SessionLocal
+    from app.db.models import DataSource
+    from app.monitoring.reconcile import reconcile_metric_periods
+
+    path = tmp_path / "rental.db"
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE rental(biz_date TEXT, store TEXT, daily_fee REAL)")
+        db.executemany("INSERT INTO rental VALUES (?, 'A', ?)", [
+            ("2026-04-08", 300), ("2026-04-08", 250), ("2026-04-15", 305), ("2026-04-15", 270),
+        ])
+    sid = await scratch_source("leasing", path, schema=True)
+    async with SessionLocal() as session:
+        ds = await session.get(DataSource, sid)
+        for i, factor in enumerate(("", " * {{period_days}}")):
+            metric, _ = await create_metric(session, {
+                "key": f"fees_{i}", "name": "门店租金", "unit": "元", "source_id": sid,
+                "table_name": "rental", "date_column": "s.biz_date", "calc_mode": "sql_template",
+                "sql_template": "SELECT {{select_dims}} SUM(s.daily_fee" + factor +
+                                ") AS value FROM rental s WHERE 1=1 {{and_where}} {{group_by}} {{order_by}}",
+                "dimensions": [{"key": "store", "label": "门店", "column": "s.store"}],
+            })
+            report = await reconcile_metric_periods(
+                session, metric=metric, source=ds, scope={"store": "A"}, base_period="2026-04-08",
+                target_period="2026-04-15", expected_values={"base": 550, "target": 575},
+            )
+            assert report.trust_level == "verified_trusted"
+            assert not any("period_cap" in c.code for c in report.checks)

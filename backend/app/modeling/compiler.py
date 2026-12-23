@@ -527,6 +527,7 @@ def infer_semantic_blueprint(
         "denominator_shift_col": denom_shift_col,
         "denominator_day_col": explicit.get("denominator_day_column") or denom_day_col,
         "calendar": calendar,
+        "ratio_policy": explicit.get("ratio_policy", "unbounded"),
         "denominator_is_capacity_ceiling": denom_is_capacity_ceiling,
         "intermediate_col": intermediate_col,
         "deduction": ded_info if use_deduction else None,
@@ -643,7 +644,8 @@ def compile_executable_metric_from_rules(
         "numerator_sql": f"SUM(f.{num_col})",
         "denominator_sql": rec_denom_sql,
         "scale": "percent",
-        "physical_bounds": [0.0, 100.0],
+        # Stored pre-policy blueprints previously compiled as bounded shares.
+        "physical_bounds": None if blueprint.get("ratio_policy") == "unbounded" else [0.0, 100.0],
     }
     if sub_col:
         reconcile_spec["sub_grain_column"] = sub_col

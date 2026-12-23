@@ -204,6 +204,7 @@ class FieldMappingsIn(BaseModel):
     event_timestamp_column: str = ""
     event_type_column: str = ""
     event_parent_columns: dict[str, str] = Field(default_factory=dict)
+    ratio_policy: Literal["unbounded", "share"] | None = None
     denominator_is_capacity_ceiling: bool | None = None
     reanalyze: bool = True
 

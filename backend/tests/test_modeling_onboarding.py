@@ -46,9 +46,7 @@ DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.docu
 @pytest.fixture
 async def iso_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Per-test isolated SQLite app DB + isolated upload/raw storage directory."""
-    data_dir = tmp_path / "data_store"
-    (data_dir / "uploads").mkdir(parents=True, exist_ok=True)
-    monkeypatch.setattr(settings, "data_dir", data_dir)
+    # The DB fixture owns the data directory and must restore the session engine.
     monkeypatch.setenv("AGENTLAB_DISABLE_DOTENV", "1")
     async with isolated_sqlite_app_db(tmp_path) as session:
         async with AsyncClient(

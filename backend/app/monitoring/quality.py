@@ -39,10 +39,6 @@ DEFAULT_TOLERANCE_PP = Decimal("0.01")
 _ISO_DATE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})$")
 _ISO_MONTH_RE = re.compile(r"^(\d{4})-(\d{2})$")
 _PERIOD_DAYS_SLOT_RE = re.compile(r"\{\{\s*period_days\s*\}\}", re.IGNORECASE)
-_SUM_PERIOD_DAYS_RE = re.compile(
-    r"\bSUM\s*\([^)]*\{\{\s*period_days\s*\}\}[^)]*\)",
-    re.IGNORECASE | re.DOTALL,
-)
 _AVG_CALL_RE = re.compile(r"\bAVG\s*\(", re.IGNORECASE)
 
 IssueCategory = Literal[
@@ -917,27 +913,12 @@ def inspect_sql_template_risks(
         return []
     findings: list[DataQualityCheck] = []
 
-    if _SUM_PERIOD_DAYS_RE.search(tpl):
-        findings.append(
-            DataQualityCheck(
-                code="template_row_multiplied_period_cap",
-                category="caliber_definition",
-                status="warn",
-                blocking=False,
-                issue_category="static_risk_hint",
-                message=(
-                    "检测到 SQL 模板在 SUM 函数中直接引用 {{period_days}}，"
-                    "同一对象同一天存在多条记录时可能重复累加全天理论产能；建议先按唯一粒度预聚合。"
-                ),
-            )
-        )
-
     probe = re.sub(r"\{\{\s*select_dims\s*\}\}\s*,?", "", tpl, flags=re.IGNORECASE)
     probe = re.sub(r"(?:\bAND\s+)?\{\{\s*and_where\s*\}\}", "", probe, flags=re.IGNORECASE)
     probe = re.sub(r"(?:\bWHERE\s+)?\{\{\s*where\s*\}\}", "", probe, flags=re.IGNORECASE)
     probe = re.sub(r"(?:\bGROUP\s+BY\s+)?\{\{\s*group_by\s*\}\}", "", probe, flags=re.IGNORECASE)
     probe = re.sub(r"(?:\bORDER\s+BY\s+)?\{\{\s*order_by\s*\}\}", "", probe, flags=re.IGNORECASE)
-    probe = _PERIOD_DAYS_SLOT_RE.sub("1", probe)
+    probe = _PERIOD_DAYS_SLOT_RE.sub("_al_period_days_slot", probe)
     probe = re.sub(r"\{\{\s*(?:date_from|date_to)\s*\}\}", "'2026-01-01'", probe, flags=re.IGNORECASE)
     probe = re.sub(r"\{\{\s*limit\s*\}\}", "100", probe, flags=re.IGNORECASE)
     read_d = "postgres" if dialect in ("postgres", "postgresql") else (dialect or "sqlite")
@@ -950,6 +931,17 @@ def inspect_sql_template_risks(
             tree = None
 
     if tree is not None:
+        if _PERIOD_DAYS_SLOT_RE.search(tpl) and any(
+            col.name == "_al_period_days_slot"
+            for div in tree.find_all(exp.Div)
+            for agg in div.expression.find_all(exp.Sum)
+            for col in agg.find_all(exp.Column)
+        ):
+            findings.append(DataQualityCheck(
+                code="template_row_multiplied_period_cap", category="caliber_definition", status="warn",
+                blocking=False, issue_category="static_risk_hint",
+                message="分母在逐行求和中引用周期天数，请核对数值是否可按行累加。",
+            ))
         grouped_ctes: set[str] = set()
         date_tokens = ("date", "day", "rq", "sj", "time", "period", "dt", "month", "week", "_ts", "timestamp")
         for cte in tree.find_all(exp.CTE):
@@ -1022,7 +1014,7 @@ def inspect_sql_template_risks(
                 status="warn",
                 blocking=False,
                 issue_category="static_risk_hint",
-                message="百分比指标使用 AVG 函数计算算术平均值，多班次或多对象汇总时可能偏离分子分母加权口径。",
+                message="百分比指标使用 AVG 函数计算算术平均值，不同分组或对象汇总时可能偏离分子分母加权口径。",
             )
         )
 
@@ -1302,12 +1294,15 @@ def evaluate_period_comparability(
                 )
 
     if calendar_tags:
-        _normal_tags = {"normal", "workday", "production", "正常", "正常生产", "工作日"}
-        b_raw = str(calendar_tags.get(base_period) or "").strip()
-        t_raw = str(calendar_tags.get(target_period) or "").strip()
-        b_tag = b_raw or ("normal" if t_raw and t_raw.lower() not in _normal_tags else "")
-        t_tag = t_raw or ("normal" if b_raw and b_raw.lower() not in _normal_tags else "")
-        if b_tag and t_tag and b_tag.lower() != t_tag.lower():
+        def category(label: str | None) -> str:
+            value = (label or "").strip().casefold()
+            if value in {"", "workday", "production", "工作日"} or value.startswith("正常"):
+                return "normal"
+            return value
+
+        b_tag = category(calendar_tags.get(base_period))
+        t_tag = category(calendar_tags.get(target_period))
+        if b_tag != t_tag:
             checks.append(
                 DataQualityCheck(
                     code="calendar_incomparable",
@@ -1315,7 +1310,7 @@ def evaluate_period_comparability(
                     status="fail",
                     blocking=True,
                     issue_category="comparability_conflict",
-                    message=f"两期生产日历属性不同（基期「{b_tag}」vs 目标期「{t_tag}」），不可直接归因。",
+                    message=f"两期运营日历属性不同（基期「{b_tag}」vs 目标期「{t_tag}」），不可直接归因。",
                     details={"base_calendar": b_tag, "target_calendar": t_tag},
                 )
             )
