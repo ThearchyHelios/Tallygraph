@@ -1558,21 +1558,56 @@ await section('q-tolerant', '接口缺字段、取不到：降级显示，不白
   await bad.ctx.close()
 })
 
-await section('pinned', '没有 _evidence 的旧回答：和 Markdown.tsx 改动前逐字一样', async () => {
-  // markdown-pinned.json 里的 html 是改动前（HEAD 840574a）的 Markdown.tsx 渲染的。重新生成：把
-  // `git show <旧提交>:frontend/src/run/Markdown.tsx` 临时放进 src/run/，另起一个页面逐个渲染
-  // samples、取 outerHTML 写回 html 字段，然后删掉临时文件。唯一有意的改动列在 intended 里
+await section('pinned', '没有 _evidence 的旧回答保留原文、排版、表格和行内标记', async () => {
   const pinned = JSON.parse(readFileSync(`${root}frontend/src/run/__tests__/markdown-pinned.json`, 'utf8'))
+  // 只在副本上还原表格外层的滚动容器和复制按钮位置。保留整张 table、按钮本身和所有其他块逐字比对。
   const now = await page.evaluate(() => Object.fromEntries([...document.querySelectorAll('#md-pinned [data-pin]')]
-    .map((el) => [el.dataset.pin, el.firstElementChild?.outerHTML ?? ''])))
+    .map((el) => {
+      const id = el.dataset.pin
+      const root = el.firstElementChild.cloneNode(true)
+      const table = root.querySelector('table')
+      const scroll = table?.parentElement
+      const frame = scroll?.parentElement
+      const copy = frame?.querySelector('button[aria-label="复制为 CSV"]')
+      if (scroll?.className !== 'overflow-x-auto' || scroll.childNodes.length !== 1 || !copy
+          || frame.className !== 'group/table relative min-w-0 overflow-hidden rounded-lg border') {
+        return [id, { error: '表格滚动容器或复制按钮异常' }]
+      }
+      const toolbar = frame.querySelector(':scope > [data-result-toolbar]')
+      const chart = frame.querySelector('[data-smart-chart]')
+      const bars = id.startsWith('syntax')
+      if (id === 'marks') {
+        if (toolbar || chart || !copy.classList.contains('z-[1]')) return [id, { error: '带标记的表格出现了额外图表或按钮层级错误' }]
+        copy.classList.remove('z-[1]')
+      } else {
+        const modes = [...(toolbar?.querySelectorAll('[data-result-view]') ?? [])]
+        const selected = modes.filter((b) => b.getAttribute('aria-pressed') === 'true')
+        if (toolbar !== frame.firstElementChild || !toolbar?.contains(copy)
+            || modes.map((b) => b.dataset.resultView).join() !== 'table,bar,line,pie,combo,pivot'
+            || selected.length !== 1 || selected[0].dataset.resultView !== (bars ? 'bar' : 'table')
+            || (bars ? chart?.dataset.smartChart !== 'bar' : !!chart)) return [id, { error: '表格工具栏、默认视图或图表不符' }]
+        if (bars) {
+          if (chart.parentElement.className !== 'border-b' || chart.parentElement.childNodes.length !== 1
+              || [...chart.querySelectorAll('[data-chart-bar]')].map((b) => b.dataset.chartBar).join() !== '华东,华南,华北') {
+            return [id, { error: '柱状图未按表格中的区域展示' }]
+          }
+          chart.parentElement.remove()
+        }
+        copy.className += ' absolute right-1 top-1 opacity-0 group-hover/table:opacity-100 focus-visible:opacity-100'
+        toolbar.replaceWith(copy)
+      }
+      frame.className = 'group/table relative overflow-x-auto rounded-lg border'
+      scroll.replaceWith(table)
+      return [id, { html: root.outerHTML }]
+    })))
   for (const sample of pinned.samples) {
     let before = sample.html
     for (const d of pinned.intended) before = before.split(d.from).join(d.to)
-    const cur = now[sample.id] ?? ''
+    const cur = now[sample.id]?.html ?? ''
     let at = 0
     while (at < before.length && before[at] === cur[at]) at++
-    check(`「${sample.id}」和改动前逐字一样（只差列表缩进 ml-4 → pl-4）`, !!cur && cur === before,
-      cur === before ? '' : `第 ${at} 个字起不同：改动前「${before.slice(at, at + 60)}」现在「${cur.slice(at, at + 60)}」`)
+    check(`「${sample.id}」工具栏与数据相符，原文和表格逐字一致`, !!cur && cur === before,
+      now[sample.id]?.error ?? (cur === before ? '' : `第 ${at} 个字起不同：原文「${before.slice(at, at + 60)}」现在「${cur.slice(at, at + 60)}」`))
   }
   // ml-4 → pl-4：量一下列表项的位置和宽度，把类名换回 ml-4 再量一遍，必须一样
   const moved = await page.evaluate(() => {
@@ -1594,6 +1629,46 @@ await section('pinned', '没有 _evidence 的旧回答：和 Markdown.tsx 改动
   })
   check('列表缩进 pl-4 和以前的 ml-4 看起来一样：每个列表项的位置、宽度都没变', moved.lists >= 6 && !moved.moved.length,
     `${moved.lists} 个列表 ${moved.moved.join(' ; ')}`)
+
+  const sample = page.locator('#md-pinned [data-pin="syntax"]')
+  const table = sample.locator('table')
+  const original = await table.innerHTML()
+  await sample.locator('[data-result-view="table"]').click()
+  check('从柱状图切到表格，编号的前导零、空单元格和字段顺序保留', await table.isVisible()
+    && await sample.locator('[data-smart-chart]').count() === 0 && await table.innerHTML() === original)
+  // 捕获传给浏览器的内容，避免改写用户的系统剪贴板。
+  await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', {
+    configurable: true, value: { writeText: async (text) => { window.__evidenceCsv = text } },
+  }))
+  try {
+    await sample.getByRole('button', { name: '复制为 CSV' }).click()
+    const csv = await page.evaluate(() => window.__evidenceCsv)
+    check('复制 CSV 正确转义千分位，保留前导零并补齐空单元格',
+      csv === '区域,销售额,订单编号\n华东,"18,230.5",0012\n华南,"12,004.0",0034\n华北,"9,876",', csv)
+  } finally {
+    await page.evaluate(() => { delete navigator.clipboard; delete window.__evidenceCsv })
+  }
+
+  const narrow = page.locator('#md-pinned [data-legacy-wide]')
+  const last = narrow.locator('tbody tr:last-child td:last-child')
+  await narrow.locator('tbody tr:last-child').scrollIntoViewIfNeeded()
+  const wideTable = await narrow.evaluate((el) => {
+    const port = el.querySelector('table').parentElement
+    const end = el.querySelector('tbody tr:last-child td:last-child')
+    const before = end.getBoundingClientRect().right > port.getBoundingClientRect().right
+    port.scrollLeft = port.scrollWidth
+    const cell = end.getBoundingClientRect()
+    return el.clientWidth === 320 && el.scrollWidth <= el.clientWidth && port.scrollLeft > 0 && before
+      && cell.right <= port.getBoundingClientRect().right + 1
+      && end.contains(document.elementFromPoint(cell.x + cell.width / 2, cell.y + cell.height / 2))
+  })
+  check('320px 窄栏只在表内横向滚动，末行最右列可达', wideTable && await narrow.locator('tbody tr').count() === 60
+    && await last.innerText() === 'REF_000000000000000060')
+  if (SHOTS) {
+    const box = await narrow.boundingBox()
+    await page.screenshot({ path: `${SHOTS}/legacy-wide.png`,
+      clip: { x: box.x, y: box.y + box.height - 220, width: box.width, height: 220 } })
+  }
 })
 
 await section('studio', '报告撰写节点：画布认得、检查器能配（REQ-A-3）', async () => {

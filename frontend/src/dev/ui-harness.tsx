@@ -499,17 +499,22 @@ function EvidenceOnly() {
             </div>
           ))}
         </div>
-        {/*
-          没有 _evidence 的旧回答：同一批文字用现在的 Markdown 渲染，check-evidence 拿它和
-          Markdown.tsx 改动前（HEAD）渲染出来的 outerHTML（markdown-pinned.json）逐字比对
-        */}
+        {/* 旧回答的原始 HTML 存在 markdown-pinned.json。表格工具栏、滚动和复制由 check-evidence 单独验收。 */}
         <div id="md-pinned" className="rounded-lg border p-3">
-          <div className="mb-1 text-2xs text-faint">旧回答的 Markdown：和改动前逐字比对</div>
+          <div className="mb-1 text-2xs text-faint">旧回答的正文、排版与表格</div>
           {(mdPinned.samples as { id: string; text: string; dense: boolean; marks?: any[] }[]).map((p) => (
             <div key={p.id} data-pin={p.id} className="border-t py-2 first:border-t-0">
               <Markdown text={p.text} dense={p.dense} marks={p.marks} />
             </div>
           ))}
+          <div data-legacy-wide="" className="w-[320px] max-w-full">
+            <Markdown dense text={[
+              '| 订单编号 | 来源编号 | 关联编号 |',
+              '|---|---|---|',
+              ...Array.from({ length: 60 }, (_, i) =>
+                `| ORDER_0000000000000000${i + 1} | SOURCE_0000000000000000${i + 1} | REF_0000000000000000${i + 1} |`),
+            ].join('\n')} />
+          </div>
         </div>
       </div>
     </div>

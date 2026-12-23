@@ -1,5 +1,5 @@
 {
- "_comment": "Markdown.tsx 改动之前（HEAD 840574a）对同一批文字渲染出来的 outerHTML，check-evidence 拿它比对现在的渲染：没有 _evidence 的旧回答必须和以前一样。只用通用名。唯一有意的改动是列表缩进 ml-4 → pl-4（见 intended），看起来一样，检查脚本另外量了位置。重新生成见 check-evidence 的 pinned 一节注释。",
+ "_comment": "旧版 Markdown 的原始 outerHTML。check-evidence 逐字比对正文、表格、代码块、标记和复制按钮，单独检查列表缩进、图表工具栏与表格滚动。保留原始样本用于兼容性检查。",
  "intended": [
   {
    "from": "ml-4 marker:text-faint",
