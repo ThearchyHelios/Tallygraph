@@ -56,7 +56,7 @@ def test_the_card_entry_teaches_the_analysis_card():
     assert {v.strip(" '") for v in branch.split(",")} <= set(contract.VERDICTS["baseline"])
 
 
-def test_the_agent_entry_names_the_five_analysis_tools():
+def test_the_agent_entry_names_the_analysis_tools():
     agent = _section("- agent：", "\n- supervisor")
     assert all(name in agent for name in TOOLS)
     for words in ("分析方法", "注入", "不要写阈值", "只绑给同时绑了", "db_query__", "不能放进 tool 节点"):
@@ -121,6 +121,36 @@ def test_the_answer_request_has_an_analysis_shape():
     assert "analysis_claims " in shape and "不要关" in shape
 
 
+def test_analysis_table_examples_are_real_citations_and_respect_cell_access():
+    from app.analysis.testing import fake_result
+    from app.engine.evidence import compose_doc, resolve_ref, verify_doc, writer_catalog
+    from app.engine.nodes.report import _analysis_table_guide, _repair_request
+    from tests.test_analysis_evidence import catalog_of
+
+    result = fake_result()
+    result["table"]["formats"] = {"share": "pct"}
+    store, catalog = catalog_of(result=result, item=None, call_id="call-test")
+    request = GenerateIn(instruction="请分析各渠道转化漏斗", intent="answer")
+    for ontology in (True, False):
+        human = _user_message(request, patch=False, ontology_tools=ontology)
+        assert "[[table:A1]]" in human and "[[v:A1.r0.列名]]" in human
+    guide = writer_catalog(catalog, loader=store.load).text
+    assert "单格用 [[v:A1.r0.share]]" in guide
+    table_guide = _analysis_table_guide(catalog, True)
+    assert "[[a:A1]]\n\n[[table:A1]]" in table_guide
+    assert _analysis_table_guide(catalog, False) == ""
+    assert _analysis_table_guide({"A1": {**catalog["A1"], "rows": 0}}, True) == ""
+    assert _analysis_table_guide({"A1": {**catalog["A1"], "result": {"status": "refused", "phrase": "无法计算"}}}, True) == ""
+    report = compose_doc("[[a:A1]]\n\n[[table:A1]]\n\n华东占 [[v:A1.r0.share]]。", catalog, loader=store.load)
+    assert "61.9%" in report["markdown"] and verify_doc(report, catalog, loader=store.load)["ok"]
+    assert resolve_ref("a:A1.r0.share", catalog, loader=store.load)["status"] == "unresolved"
+    bad = compose_doc("华东占 61.9%，[[a:A1.r0.share]]。", catalog, loader=store.load)
+    assert len(bad["violations"]) >= 2
+    assert table_guide in _repair_request(bad["violations"], table_guide=table_guide)
+    restricted = writer_catalog(catalog, loader=store.load, cells_allowed=False).text
+    assert "单格用 [[v:A1.r0.share]]" not in restricted
+
+
 def test_the_question_for_the_self_check():
     """自查按用户原本的问题判意图：问数据有原问题时用它（重来时 instruction 是带着原因的那段话），没给用 instruction；
     画布上用户说的是流程，不判。"""
@@ -179,6 +209,25 @@ async def test_an_analysis_question_without_analysis_tools_is_returned_once():
     assert not [i for i in await checker.issues() if i["code"] == ANALYSIS_TOOLS_MISSING]
     [warning] = checker.analysis_gaps(level="warning")
     assert (warning["level"], warning["code"]) == ("warning", ANALYSIS_TOOLS_MISSING)
+
+
+@pytest.mark.parametrize("question, op", [
+    ("对续约金额做多维根因分析", "rca"),
+    ("按注册月看付费用户留存", "cohort"),
+    ("分析投保转化漏斗", "funnel"),
+    ("预测下周门诊量", "forecast"),
+    ("按当前速度季度末能达标吗", "forecast"),
+])
+def test_specialized_questions_get_a_repair_hint_only_when_analysis_is_available(question, op):
+    def gaps(*, tools=(), enabled=True):
+        graph = _graph(tools=("db_query__shop", "db_schema__shop", *tools))
+        return GraphChecker(GraphApplier(*graph), question=question, analysis_tools=enabled).analysis_gaps()
+
+    [issue] = gaps()
+    name = contract.TOOL_NAMES[op]
+    assert issue["code"] == ANALYSIS_TOOLS_MISSING and name in issue["for_model"]
+    assert gaps(tools=[name]) == []
+    assert gaps(enabled=False) == []
 
 
 @pytest.mark.parametrize("question, graph", [
@@ -275,7 +324,7 @@ async def test_a_retry_reads_the_original_question(client, monkeypatch):  # noqa
 
 
 def test_the_catalog_and_the_manual_leave_analysis_out_when_switched_off():
-    """关掉分析工具的那一臂：工具清单里没有五个分析工具，节点手册里一处都不提分析卡、分析工具、analysis_ 开头的配置键和
+    """关掉分析工具的那一臂：工具清单里没有分析工具，节点手册里一处都不提分析卡、分析工具、analysis_ 开头的配置键和
     标记——助手不知道有这回事，也不会被教着去用。开着时一字不差（node_reference() 就是 NODE_REFERENCE）。"""
     assert all(f"- {name}（" in _tool_catalog([]) for name in TOOLS)
     off = _tool_catalog([], analysis_tools=False)
@@ -447,7 +496,9 @@ async def test_other_turns_go_the_same_either_way(monkeypatch):
     assert human_on.replace(ANALYSIS_SHAPE_PROMPT, "") == human_off and system_on != system_off
 
 
-async def test_the_turn_driver_passes_the_switch_through(monkeypatch):
+@pytest.mark.parametrize("analysis_tools", [True, False])
+@pytest.mark.parametrize("ontology_tools", [True, False])
+async def test_the_turn_driver_passes_the_switch_through(monkeypatch, analysis_tools, ontology_tools):
     import app.api.copilot as copilot
     from app.chat.drive import TurnDriver
 
@@ -458,8 +509,10 @@ async def test_the_turn_driver_passes_the_switch_through(monkeypatch):
         yield {"op": "reply", "text": "上一轮已经查过了。"}
 
     monkeypatch.setattr(copilot, "answer_ops", fake_ops)
-    assert TurnDriver("上周销售额为什么下降", datasource_ids=[]).analysis_tools is True
-    driver = TurnDriver("上周销售额为什么下降", datasource_ids=[], analysis_tools=False)
+    default = TurnDriver("上周销售额为什么下降", datasource_ids=[])
+    assert default.analysis_tools is True and default.ontology_tools is True
+    driver = TurnDriver("上周销售额为什么下降", datasource_ids=[], analysis_tools=analysis_tools, ontology_tools=ontology_tools)
     ops, refused = await driver._generate("上周销售额为什么下降", None)
     assert refused is None and ops == [{"op": "reply", "text": "上一轮已经查过了。"}]
-    assert calls == [{"question": "上周销售额为什么下降", "catalog_view": None, "analysis_tools": False}]
+    assert calls == [{"question": "上周销售额为什么下降", "catalog_view": None,
+                      "analysis_tools": analysis_tools, "ontology_tools": ontology_tools}]

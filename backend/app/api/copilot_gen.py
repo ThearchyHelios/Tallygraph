@@ -32,6 +32,7 @@ from contextlib import aclosing
 from dataclasses import dataclass, field
 from typing import Any
 
+from app.analysis.contract import TOOL_NAMES
 from app.engine.schema import NodeType
 from app.look.base import LOOK_LIMIT, REPAIR_LOOK_LIMIT, Applied, Applier, Checker, LookBudget
 from app.look.service import LookService
@@ -846,7 +847,6 @@ class GraphChecker:
         说的是「查库的 Agent 要绑分析工具」，别的结构由助手按节点手册定。level 给 warning 时是收尾那一步的提醒。"""
         if self.intent is None:
             return []
-        from app.analysis.contract import TOOL_NAMES
         from app.tools.datasource import QUERY_PREFIX
 
         bound = set(TOOL_NAMES.values())
@@ -873,17 +873,20 @@ class GraphChecker:
                  "for_model": analysis_gaps_fix(asked=asked, nid=nid)}]
 
 
+# 节点手册、问数和修正共用。先检查可比性、基线和趋势，其他方法沿用契约的顺序。
+_FIRST_CHECKS = ("comparable", "baseline", "trend")
+ANALYSIS_TOOL_NAMES = "、".join(TOOL_NAMES[op] for op in dict.fromkeys((*_FIRST_CHECKS, *TOOL_NAMES)))
+
+
 def analysis_gaps_fix(*, asked: str = "问题问的是变化从哪来（「把上周销售额的变化拆开」）", nid: str = "查库的 agent",
                       names: str | None = None) -> str:
     """「分析类问题、查库的 Agent 没绑分析工具」交回模型的那一句（analysis_gaps 的 for_model）。缺省的一套只是拿去算
     提示词指纹（app/eval/runner.py 的 prompt_fingerprint）：改了这句话，评测比两次时就标「提示词变了」。"""
     if names is None:
-        from app.analysis.contract import TOOL_NAMES
-
-        names = "、".join(TOOL_NAMES[op] for op in ANALYSIS_TOOL_ORDER)
+        names = ANALYSIS_TOOL_NAMES
     return (f"{asked}。按「分析类问题」的形状改：给查库的 agent「{nid}」的 tools 加上 {names}"
             "（db_query__、db_schema__ 照留），平台会把分析方法注入它的 system，prompt 里写清要回答的问题、"
-            "比哪两期就行；report 的 instructions 让它按分析结论写、判断直接引用判定语。问的其实不是原因、"
+            "分析范围和期次就行；report 的 instructions 让它按分析结论写、判断直接引用判定语。问的其实不是原因、"
             "异常、趋势这类、确实用不上分析的，不改这一处，在 done 的 explanation 里说一句为什么")
 
 
@@ -891,8 +894,6 @@ def analysis_gaps_fix(*, asked: str = "问题问的是变化从哪来（「把�
 COVERAGE_BUDGET_S = 8.0
 #: 分析类问题、查库的 Agent 没绑分析工具（GraphChecker.analysis_gaps）那条问题的 code
 ANALYSIS_TOOLS_MISSING = "analysis_tools_missing"
-#: 自查让助手绑分析工具时列出的先后：先定现象（可比性、基线、趋势），再拆、再检验、跨源对账与伴随异动（同分析方法 tools/builtin/analysis.py）
-ANALYSIS_TOOL_ORDER = ("comparable", "baseline", "trend", "decompose", "differ", "reconcile", "cochange")
 
 
 async def _probe_source(row: Any) -> Any:

@@ -4421,6 +4421,11 @@ def _analysis_prompt(entry: dict[str, Any], catalog: dict[str, Any], snaps: _Sna
     lines.append(f"  结果表（共 {len(rows)} 段）：列 {named}")
     plain = snaps.plain(entry.get("artifact"), snapshot)
     formats = snapshot.get("formats") if isinstance(snapshot.get("formats"), dict) else {}
+    # 引用示例要用本表真实的编号、列名。优先示范有显示格式的列，避免写作者抄写百分数。
+    example = next((c for c in columns if c in formats and re.fullmatch(r"\w+", c)), None)
+    if example and rows:
+        lines.append(f"  要列出各段，单独一行写 [[table:{alias}]]。单格用 [[v:{alias}.r0.{example}]]，"
+                     "系统会换算并显示数值，正文不要抄数字或另加百分号。")
     for r in range(min(top, len(rows))):
         cells = []
         for c in columns:

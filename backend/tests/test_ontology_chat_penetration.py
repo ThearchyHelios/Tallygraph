@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import date
+from types import SimpleNamespace
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -130,6 +131,24 @@ def test_copilot_prompt_contracts_for_ontology_and_analysis_off_switch():
         assert tool_name not in ref_off
     assert "analysis_" not in ref_off
     assert "[[a:" not in ref_off
+
+
+@pytest.mark.parametrize("analysis_tools", [True, False])
+@pytest.mark.parametrize("ontology_tools", [True, False])
+def test_chat_user_tools_follow_both_switches(analysis_tools, ontology_tools):
+    flags = {"analysis_tools": analysis_tools, "ontology_tools": ontology_tools}
+    system = copilot._graph_system([], None, "", SimpleNamespace(kinds={}), chat_user=True, **flags)
+    request = copilot.GenerateIn(instruction="请预测未来三周销量", intent="answer")
+    human = copilot._user_message(request, patch=False, **flags)
+    for name in analysis_contract.TOOL_NAMES.values():
+        assert (f"- {name}（" in system) is analysis_tools
+        assert (name in human) is analysis_tools
+    for name in ("ontology_neighbors", "source_health"):
+        assert (name in system) is ontology_tools
+        assert (name in human) is (analysis_tools and ontology_tools)
+    assert "caliber_query" in system and "caliber_query" in human
+    if not ontology_tools:
+        assert "沿本体穿透" not in system and "[[h:" not in system
 
 
 async def test_anomaly_escalation_prompt_default_and_auto_single_rerun_cap(tmp_path, scratch_source):

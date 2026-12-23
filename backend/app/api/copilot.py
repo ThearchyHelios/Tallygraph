@@ -18,12 +18,13 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.analysis import contract as analysis_contract
 from app.api import copilot_context
 from app.core.coded import DATASOURCE_SCOPE_EMPTY, CodedHTTPException
 from app.core.json_extract import COPILOT_SETTING_KEY, _extract_json
 # 读流、解析、落地搬到了生成过程（copilot_gen），这里留着老名字：测试和别处照旧从这里取
 from app.api.copilot_gen import (  # noqa: F401
-    AppApplier, AppChecker, CopilotIncomplete, Generation, GraphApplier, GraphChecker, _apply_op, _iter_ops,
+    ANALYSIS_TOOL_NAMES, AppApplier, AppChecker, CopilotIncomplete, Generation, GraphApplier, GraphChecker, _apply_op, _iter_ops,
     _member_key, _NODE_TYPES, _parse_op_line, merge_node_config,
 )
 # 起别名：本文件底下有个叫 explain 的接口，generate 里又有个局部变量叫 raw，同名会互相盖掉
@@ -143,6 +144,23 @@ async def _look_service(session: AsyncSession, payload: GenerateIn, sources: lis
                                               session=session, actor=actor, caliber=caliber, ontology=ontology)
 
 
+def _analysis_card_methods() -> str:
+    methods = []
+    for op in analysis_contract.OPS:
+        name = analysis_contract.OP_LABELS[op]
+        if modes := analysis_contract.MODES.get(op):
+            name += "，mode 选 " + " / ".join(f"{m} {analysis_contract.MODE_LABELS[m]}" for m in modes)
+        methods.append(f"{op}（{name}）")
+    return "、".join(methods)
+
+
+_ONTOLOGY_AGENT_GUIDE = """\
+  涉及已发布口径异常或跨源排查时一并绑上 ontology_neighbors、source_health 和 caliber_query。先验数据源健康与
+  跨源对账，发现断更或缺口即早停，通过后再拆维度或沿本体穿透。跨源穿透以 caliber_query（在 inputs 中传对侧编码或标准实体键自动对齐实体编码）
+  为主路径。搭建者在 look 看到已确认的跨源标准实体桥时，可在对齐粒度后额外绑 1 跳关联源的 db_query__<关联源> 核查主数据或明细。
+  绑了任一个分析或本体工具，平台就把分析方法（含三段式穿透与健康检查规则）注入 agent 的 system。"""
+
+
 NODE_REFERENCE = """\
 可用节点类型（type 字段）：
 - input：入口。config.fields = [{name, required, default, description}]
@@ -159,14 +177,11 @@ NODE_REFERENCE = """\
   加标识符引号：MySQL / MariaDB 用反引号（AS `月份`），PostgreSQL、Oracle、SQLite 用双引号（AS "月份"），不要用
   单引号（那是字符串）。只给最外层 SELECT 的结果列起别名，WHERE、JOIN、GROUP BY 里照旧写原列名；Oracle 旧版本
   的标识符最长 30 字节，别名不超过 10 个字
-  **问题问的是为什么、怎么变了、哪里拖累、谁贡献最大、是否异常、波动、趋势、是不是真的更高这类分析问题时**，查库的 agent
-  除了 db_query__ / db_schema__ 再绑上分析工具（analysis_comparable、analysis_baseline、analysis_trend、
-  analysis_decompose、analysis_differ、analysis_reconcile、analysis_cochange），涉及已发布口径异常或跨源排查时一并绑上
-  ontology_neighbors、source_health 和 caliber_query：变化从哪来、算不算异常、是不是持续在变、差异站不站得住、跨源对账是否
-  背离、上游指标是否伴随异动由平台按固定的方法和阈值算，判定语由系统写好，报告引用它；agent 只决定算什么（先验数据源健康与
-  跨源对账、发现断更或缺口即早停，通过后再拆维度或沿本体穿透）。跨源穿透以 caliber_query（在 inputs 中传对侧编码或标准实体键自动对齐实体编码）
-  为主路径；搭建者在 look 看到已确认的跨源标准实体桥时，可在对齐粒度后额外绑 1 跳关联源的 db_query__<关联源> 核查主数据或明细。
-  绑了任一个分析或本体工具，平台就把分析方法（含三段式穿透与健康检查规则）注入 agent 的 system，prompt 里不用再教方法，也不要写阈值。分析工具只分析这个
+  **问题问的是为什么、怎么变了、哪里拖累、谁对变化贡献最大、是否异常、波动、趋势、是不是真的更高、多维根因、
+  队列留存、转化漏斗、区间预测或目标达成进度这类分析问题时**，查库的 agent
+  除了 db_query__ / db_schema__ 再绑上分析工具（<analysis_tools>）。agent 只决定算什么，平台按固定方法和阈值算，报告引用系统写好的判定语。
+<ontology_agent_guide>
+  prompt 里不用再教方法，也不要写阈值。分析工具只分析这个
   agent 自己查过的结果，所以只绑给同时绑了 db_query__ 或 caliber_query 的 agent；不能放进 tool 节点（模板里每次都要做的
   固定分析用 analysis 分析卡）
   **默认不要写 max_steps、budget_tokens、budget_usd**。平台用的是护栏而不是固定步数：
@@ -250,14 +265,16 @@ NODE_REFERENCE = """\
 - analysis：分析卡。对上游查询节点的结果固定做几项确定性分析，和口径卡平级：用于模板里每次都要做的分析（周报的异动：
   这周的变化在不在常规波动范围内、主要来自哪个地区）。问数据里要看了数才知道拆哪个维度的不用它，给查库的 agent 绑分析工具。
   config: {items:[{id, op, mode, from, params, hypothesis}], overrides, assign_to}
-  · op：decompose（变化拆解，mode 选 additive 可加 / ratio 比率 / factor 乘积）、baseline（波动基线）、trend（趋势）、
-    differ（差异检验，mode 选 rate / mean / rows）、comparable（可比性检查）、reconcile（跨源对账）、cochange（伴随异动）；hypothesis 一句话写这一项在验证什么
+  · op：<analysis_methods>。hypothesis 一句话写这一项在验证什么
   · from 是要分析的上游查询节点 id：只能是调用 db_query__ 的 tool 节点或 merge 节点，而且连在分析卡之前；agent 不能当
     输入（它可能查了好几次）。基期、本期是两份查询时不写 from，在 params 里写 base_query、target_query 两个节点 id
   · params 和同名分析工具的参数一样（period、measure、by、base、target、headline……，不写 query），可以用 {{ input.x }}
     按运行输入选期次；headline 的两格写成「节点id.r行号.列名」（行号从 0 数，如 weekly.r0.销售额）；下钻的 parent 写
     {"of": 前面一项的 id, "key": [那一段的维度值]}。params 里不写阈值：阈值来自设置，模板要固定阈值时写在 overrides
     （键同设置里分析一组的键，如 k_warn、main_share）
+  · rca 写 dimensions（2 到 10 列）和可加的 measure，按期次或两份查询对比，贡献不等于因果。cohort 写 cohort、age 或
+    active_period、users 或 revenue。funnel 写 step、measure，steps 列表按业务顺序写步骤值，可按 segment 分组。
+    forecast 写 period、measure 和预测期数 horizon，pacing 模式写目标 target_value 和日度完成量，不能把预测说成实绩
   · 产出 nodes.<id>.results.<项 id> = {status, verdict, direction, values, phrase}：下游 branch 可以按判定分支，如
     nodes.check.results.wow.verdict in ['outside_band', 'far_outside_band'] 时转人工。报告引用它的结论（见 report 里分析
     结论的写法）；不要把结果交给口径卡：口径卡读分析卡的结果追不到原始数据。一项算不了（历史不够、本期没过完）不让卡
@@ -416,7 +433,8 @@ skip_if。这些字段按受限的 Python 表达式求值，变量直接写路�
     只能一直绕下去，发布检查会报错
   · 驳回不是故障：「失败重试」「出错时继续」不管驳回，不要为了驳回之后接着走去配它们
 - 一个节点连出多条普通边 = 并行执行，多条边汇入同一节点 = 等待汇聚
-"""
+""".replace("<analysis_tools>", ANALYSIS_TOOL_NAMES).replace("<analysis_methods>", _analysis_card_methods()).replace(
+    "<ontology_agent_guide>", _ONTOLOGY_AGENT_GUIDE)
 
 #: 节点手册里只讲分析能力的几段：(从这一行起, 到这一行之前)。评测「关掉分析工具」那一臂（answer_ops 的 analysis_tools 为假）
 #: 不给这几段——agent 段里「分析类问题绑分析工具」那一条、分析卡一整条、搭图规则第 7 条：助手不知道有分析工具和分析卡，
@@ -445,8 +463,7 @@ _ANALYSIS_PROMPT_CUTS = (
 
 
 _ONTOLOGY_PROMPT_EDITS = (
-    ("，涉及已发布口径异常或跨源排查时一并绑上\n  ontology_neighbors、source_health 和 caliber_query", ""),
-    ("绑了任一个分析或本体工具，平台就把分析方法（含三段式穿透与健康检查规则）注入 agent 的 system，", "绑了任一个分析工具，平台就把分析方法注入 agent 的 system，"),
+    (_ONTOLOGY_AGENT_GUIDE, "  绑了任一个分析工具，平台就把分析方法注入 agent 的 system。"),
     ("；数据源健康探查（source_health）编成 H1、H2…，用 [[h:H1]] 渲染健康判定语、句末挂 [[see:H1]] 作数据断更或\n    缺口的依据", ""),
 )
 
@@ -499,26 +516,32 @@ def _question_of(payload: GenerateIn) -> str | None:
 
 #: 问数据的包装里「分析类问题」那一条形状：问原因、来源、异常、趋势、差异的，判定由平台的分析工具算、系统写
 #: 判定语，报告引用它。问题意图另由自查按 app/analysis/intent 的词表再核一遍：分析类问题而查库的 agent 没绑分析工具时交回改一轮
-ANALYSIS_SHAPE_PROMPT = (
-    "- 问的是为什么、怎么变了、哪里拖累、谁贡献最大、是否异常、正常吗、波动、趋势、是不是真的更高、指标为什么越界或两套账对不上这类分析问题时，搭 "
-    "input → agent → report → output：agent 绑 db_query__、db_schema__、分析工具（analysis_comparable、"
-    "analysis_baseline、analysis_trend、analysis_decompose、analysis_differ、analysis_reconcile、analysis_cochange）以及 "
+_ANALYSIS_SHAPE = (
+    "- 问的是为什么、怎么变了、哪里拖累、谁对变化贡献最大、是否异常、正常吗、波动、趋势、是不是真的更高、指标为什么越界、两套账对不上、"
+    "多维根因、队列留存、转化漏斗、区间预测或目标达成进度这类分析问题时，搭 "
+    f"input → agent → report → output：agent 绑 db_query__、db_schema__、分析工具（{ANALYSIS_TOOL_NAMES}）"
+)
+_ANALYSIS_TABLE_GUIDE = (
+    "需要展示分析明细时，让报告单独一行引用结果表 [[table:A1]]（编号按实际目录），单格写 [[v:A1.r0.列名]]，"
+    "不要手填数字或百分比。"
+)
+ANALYSIS_SHAPE_PROMPT = _ANALYSIS_SHAPE + (
+    "以及 "
     "ontology_neighbors、source_health、caliber_query（跨源穿透优先走 caliber_query 在 inputs 中自动对齐实体编码，搭建者有已确认跨源标准实体桥时可辅以 1 跳关联源 db_query__），"
-    "prompt 里写清要回答的问题、比哪两期（问题没说就比上一个整期），不用教分析方法（平台会注入三段式穿透与健康检查规则）、不写阈值；"
+    "prompt 里写清要回答的问题，需要比较时说明比哪两期（问题没说就比上一个整期），不用教分析方法（平台会注入三段式穿透与健康检查规则）、不写阈值；"
     "report 的 instructions 写「回答：{{ input.question }}。按分析结论写（含数据源健康结论），判断直接引用判定语（[[a:]] / [[h:]]）；"
     "没有分析结论的判断不下，伴随异动只写统计共变、原因没有依据的写成待核实的推测」（可以附上 {{ nodes.agent的id.text }} 当分析思路）："
-    "数引用 agent 查过的单元格，判定引用它做过的分析或源健康结论。analysis_claims 用默认，不要关\n"
+    "数引用 agent 查过的单元格，判定引用它做过的分析或源健康结论。"
+    f"{_ANALYSIS_TABLE_GUIDE}analysis_claims 用默认，不要关\n"
 )
 
 
-ANALYSIS_SHAPE_NO_ONTOLOGY_PROMPT = (
-    "- 问的是为什么、怎么变了、哪里拖累、谁贡献最大、是否异常、正常吗、波动、趋势、是不是真的更高、指标为什么越界或两套账对不上这类分析问题时，搭 "
-    "input → agent → report → output：agent 绑 db_query__、db_schema__、分析工具（analysis_comparable、"
-    "analysis_baseline、analysis_trend、analysis_decompose、analysis_differ、analysis_reconcile、analysis_cochange），"
-    "prompt 里写清要回答的问题、比哪两期（问题没说就比上一个整期），不用教分析方法、不写阈值；"
+ANALYSIS_SHAPE_NO_ONTOLOGY_PROMPT = _ANALYSIS_SHAPE + (
+    "，prompt 里写清要回答的问题，需要比较时说明比哪两期（问题没说就比上一个整期），不用教分析方法、不写阈值；"
     "report 的 instructions 写「回答：{{ input.question }}。按分析结论写，判断直接引用判定语（[[a:]]）；"
     "没有分析结论的判断不下，伴随异动只写统计共变、原因没有依据的写成待核实的推测」（可以附上 {{ nodes.agent的id.text }} 当分析思路）："
-    "数引用 agent 查过的单元格，判定引用它做过的分析结论。analysis_claims 用默认，不要关\n"
+    "数引用 agent 查过的单元格，判定引用它做过的分析结论。"
+    f"{_ANALYSIS_TABLE_GUIDE}analysis_claims 用默认，不要关\n"
 )
 
 

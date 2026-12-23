@@ -56,6 +56,12 @@ POSITIVE = [
     ("线上和线下的转化率差异显著吗", "differ"),
     ("两组的客单价有没有明显差别", "differ"),
     ("这个差距是不是偶然", "differ"),
+    ("请为本周退货做多维根因分析", "rca"),
+    ("请分析新客的队列留存", "cohort"),
+    ("按注册月看付费用户留存", "cohort"),
+    ("从申请到签约的转化漏斗", "funnel"),
+    ("请预测未来三周销量", "forecast"),
+    ("按目前的进度月底能完成签约目标吗", "pacing"),
     # 英文
     ("Why did sales drop last week?", "why"),
     ("What drove the decline in online orders?", "source"),
@@ -96,6 +102,11 @@ NEGATIVE = [
     "口径有什么变化",
     "按地区拆分订单",
     "导出上周的销售明细",
+    "列出预测表中的字段",
+    "上月的销量预测值是多少",
+    "本季的销售目标是多少",
+    "转化漏斗的口径定义是什么",
+    "留存字段叫什么",
     "",
     "   ",
     "How many orders did we get last week?",
@@ -119,7 +130,7 @@ def test_other_questions_are_left_alone(question):
 
 
 def test_the_lexicon_is_versioned_and_every_kind_has_a_label():
-    assert INTENT_VERSION == 2
+    assert INTENT_VERSION == 3
     assert {kind for _, kind in POSITIVE} == set(KINDS)
     found = analysis_intent("上周销售额为什么下降了")
     assert isinstance(found, Intent) and found.version == INTENT_VERSION and found.label == "原因"

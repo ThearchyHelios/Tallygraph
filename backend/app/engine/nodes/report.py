@@ -688,15 +688,34 @@ def _named(violations: list[dict[str, Any]], limit: int = 3) -> str:
     return "、".join(f"「{n}」" for n in names)
 
 
-def _repair_request(violations: list[dict[str, Any]], failed_rule: str | None = None) -> str:
+def _analysis_table_guide(catalog: dict[str, Any], cells: bool) -> str:
+    """给写作者可直接套用的本次结果表写法。只提示可引用、有判定和明细的结论。"""
+    examples = []
+    for alias, entry in catalog.items():
+        if entry.get("kind") != LEDGER_KIND or not (cells or analysis_card(entry)):
+            continue
+        result = entry.get("result") or {}
+        if result.get("status") != "ok" or not result.get("phrase") or not entry.get("rows"):
+            continue
+        examples.append(f"[[a:{alias}]]\n\n[[table:{alias}]]")
+        if len(examples) == 3:
+            break
+    if not examples:
+        return ""
+    return ("\n本次分析已有系统计算的判定和明细。要展示各项数值时，优先直接使用下面对应的两行标记，"
+            "第一行生成判定，第二行生成整张表。不要另写 Markdown 表格、转抄数字或重复列出百分比。\n"
+            + "\n\n".join(examples) + "\n")
+
+
+def _repair_request(violations: list[dict[str, Any]], failed_rule: str | None = None, table_guide: str = "") -> str:
     return (
         "你写的报告没有通过系统核对，问题如下：\n"
         f"{describe_violations(violations)}\n\n"
-        "请重写整篇报告：所有数字都用引用标记写，只引用证据目录里有的指标和输入；"
+        "请重写整篇报告：所有数字都用引用标记写，只引用证据目录里允许引用的内容。"
         + (f"{failed_rule}" if failed_rule else "")
         # 判断词没挂对分析结论、原因没有依据：怎么改在上面每一条里写了，这里再说一句总的
         + (said.ANALYSIS_REPAIR_PROMPT if any(v.get("code") in ANALYSIS for v in violations) else "")
-        + "不要解释改了什么，只输出新的报告正文。"
+        + table_guide + "不要解释改了什么，只输出新的报告正文。"
     )
 
 
@@ -706,7 +725,7 @@ def run_today() -> date:
 
 
 def _messages(ctx: NodeContext, state: GraphState, writer: WriterCatalog, claims: str = "off",
-              failed: str | None = None, analysis: str | None = None) -> list[BaseMessage]:
+              failed: str | None = None, analysis: str | None = None, table_guide: str = "") -> list[BaseMessage]:
     """analysis 是这次要核分析说法时（check / strict）拼在写作规则后面的那一段（analysis_claims.rules_prompt：目录里有
     分析结论和没有时各一种说法），不核时为 None、写作规则和以前一字不差。"""
     system = ctx.render_str(ctx.cfg("system", ""), state)
@@ -728,7 +747,7 @@ def _messages(ctx: NodeContext, state: GraphState, writer: WriterCatalog, claims
         SystemMessage(content="\n\n".join(p for p in (system, ROLE) if p)),
         HumanMessage(content=(
             f"{instructions}\n\n{writer.text}\n\n" + (f"{failed}\n\n" if failed else "") + f"{rules}\n\n"
-            "只输出报告正文（Markdown），不要写撰写说明。"
+            f"{table_guide}只输出报告正文（Markdown），不要写撰写说明。"
         )),
     ]
 
@@ -1019,9 +1038,10 @@ async def run_report(state: GraphState, ctx: NodeContext) -> dict[str, Any]:
                  message=f"上游有 {len(failed)} 次数据查询失败" + ("，一次成功的都没有" if not any_query else "")
                          + "：已告诉写作模型照实说没有查到，不为它们写引用",
                  failed=len(failed), any_query=any_query)
+    table_guide = _analysis_table_guide(catalog, cells)
     messages = _messages(ctx, state, writer, claims,
                          _failed_section(failed, any_query=any_query) if failed else None,
-                         said.rules_prompt(catalog) if analysis in said.MODES else None)
+                         said.rules_prompt(catalog) if analysis in said.MODES else None, table_guide)
     started = time.perf_counter()
     spent: list[dict[str, Any]] = []
     nudged = False
@@ -1094,7 +1114,7 @@ async def run_report(state: GraphState, ctx: NodeContext) -> dict[str, Any]:
         ctx.emit(EventType.LOG, level="warn", code="report_repair", count=len(blocking), attempt=repairs,
                  message=f"报告有 {len(blocking)} 处未通过核对（{_named(blocking)}），"
                          f"已要求模型重写（第 {repairs} 次）")
-        messages = [*messages, response, HumanMessage(content=_repair_request(blocking, failed_rule))]
+        messages = [*messages, response, HumanMessage(content=_repair_request(blocking, failed_rule, table_guide))]
         response, raw = await draft(messages)
         doc = await compose(raw)
 
