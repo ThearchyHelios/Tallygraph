@@ -3361,15 +3361,24 @@ await section('数据 · 表格：修复按钮', async () => {
   const goneMsg = '这条修复建议对应的内容已不在当前的配方里：配方在提出建议之后又被改过。请重新查看问题和修复建议'
   replies.preview.push((route, { body }) => json(editPreview({ ok: false, summary: [], recipe_sha256_after: null, dry_run: null, seq: body.seq,
     problems: [{ code: 'edit_not_applicable', category: 'recipe', cells: [], message: goneMsg }] }))(route))
-  replies.get.push((route) => json(base({ trial: rejected, draft_problems: FIX_PROBLEMS, fixes: allFixes }))(route))
-  const gets1 = count(/^GET \/datasources\/imports\/stg-fix$/)
-  await panel.locator('[data-fix-option="not_applicable"] input').check()
-  await until(async () => count(/^GET \/datasources\/imports\/stg-fix$/) === gets1 + 1, 4000)
-  await page.waitForTimeout(200)
+  const remaining = FIX_PROBLEMS.filter((problem) => problem.code !== 'value_not_number')
+  replies.get.push(json(base({ trial: { ...rejected, problems: remaining }, draft_problems: remaining, fixes: [FX.remove, FX.ignore] })))
+  const beforeGone = sent.length
+  const previousSeq = last(/edits\/preview$/)?.body?.seq
+  // 失效响应会立即卸载单选框。真实点击后核对所选项发出的请求和刷新结果，避免再向已卸载的输入框查询选中状态。
+  await panel.locator('[data-fix-option="not_applicable"] input').click()
+  const side = page.locator('[data-wizard-side]')
+  const refreshed = await until(async () => await panel.count() === 0
+    && await side.locator('[data-problem="label_missing"] [data-fix="remove_label"]').isVisible()
+    && await side.locator('[data-problem="value_not_number"]').count() === 0, 4000)
+  const [previewGone, reloadGone, ...extras] = sent.slice(beforeGone).filter((r) => r.key.includes('/datasources/imports/'))
+  check('切换到「不适用」发出对应的修复预览', previewGone?.key === 'POST /datasources/imports/stg-fix/edits/preview'
+    && previewGone.body?.fix?.id === FX.placeholder.id && previewGone.body.fix.option === 'not_applicable'
+    && previewGone.body.seq === previousSeq + 1, JSON.stringify(previewGone?.body))
   const goneNotice = await page.locator('[data-wizard-notice]').innerText().catch(() => '')
   check('……ok=false 的原因是 edit_not_applicable：面板关闭、暂存区重新获取，提示问题已变化并附服务端原话',
-        await panel.count() === 0 && count(/^GET \/datasources\/imports\/stg-fix$/) === gets1 + 1
-        && goneNotice.includes('问题已变化') && goneNotice.includes('已不在当前的配方里'), goneNotice)
+        refreshed && reloadGone?.key === 'GET /datasources/imports/stg-fix' && extras.length === 0
+        && goneNotice.includes('问题已变化') && goneNotice.includes(goneMsg), goneNotice)
 
   // ---- 确认清单：修复的确认项在「修改」组
   replies.trial.push((route) => json(base({ status: 'trialed', fixes: [], edits: [fixEdit()], trial: flowTrial('passed', {
