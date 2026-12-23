@@ -28,6 +28,7 @@ from app.engine.runner import run_manager
 from app.ledger import match as ledger_match
 from app.ledger import recall
 from app.main import app
+from app.notify import service as notify
 from tests import ledger_samples as S
 
 #: v2：已支付和已退款的都算（召回要算出差值的那种改法）
@@ -51,6 +52,8 @@ async def engine_up(tmp_path):
     await ledger_match.drain()
     await recall.drain()
     await run_manager.shutdown()
+    # 召回待办另起通知任务。关事件循环前等它归还数据库连接，避免取消仍在执行的会话清理。
+    await notify.drain()
 
 
 @pytest.fixture
@@ -486,7 +489,6 @@ async def test_reissue_and_acknowledge(client, monkeypatch):
 async def test_recall_notification_has_no_numbers(monkeypatch):
     from app.core.crypto import encrypt
     from app.db.models import NotifyChannel
-    from app.notify import service
 
     sent: list[dict] = []
 
@@ -508,7 +510,7 @@ async def test_recall_notification_has_no_numbers(monkeypatch):
         await answer(monkeypatch)
         await publish_v2(wf)
         await run_recall(wf)
-        await service.drain()
+        await notify.drain()
     finally:
         async with SessionLocal() as session:
             await session.delete(await session.get(NotifyChannel, channel_id))
@@ -530,7 +532,6 @@ async def test_recall_message_counts_answers_by_kind(monkeypatch):
     from app.core.crypto import encrypt
     from app.db.models import NotifyChannel
     from app.engine.launch import launch_run
-    from app.notify import service
 
     sent: list[dict] = []
 
@@ -557,7 +558,7 @@ async def test_recall_message_counts_answers_by_kind(monkeypatch):
         assert (await S.wait(formal.id)).status == "succeeded"
         await publish_v2(wf)
         await run_recall(wf)
-        await service.drain()
+        await notify.drain()
     finally:
         async with SessionLocal() as session:
             await session.delete(await session.get(NotifyChannel, channel_id))
@@ -575,7 +576,6 @@ async def test_recall_pushes_the_shared_channel_once_per_recall_run(monkeypatch)
     待办箱）；订阅了 task.opened 的全局渠道也不再按每条待办各推一次。每个主人自己的个人渠道各收他那一条。"""
     from app.core.crypto import encrypt
     from app.db.models import NotifyChannel, User
-    from app.notify import service
 
     sent: list[dict] = []
 
@@ -612,7 +612,7 @@ async def test_recall_pushes_the_shared_channel_once_per_recall_run(monkeypatch)
     try:
         await publish_v2(wf)
         [done] = await run_recall(wf)
-        await service.drain()
+        await notify.drain()
     finally:
         async with SessionLocal() as session:
             for channel_id in made:
