@@ -19,7 +19,7 @@
 //     没有「新建应用」、新建页写明管理员还没开放、进不了蓝图页；开着时有「新建应用」（建的是个人应用），自己的个人应用单列
 //     一组「我的应用」，能进自己的蓝图页。
 //
-// 身份接口在浏览器层答掉（/api/auth/**），按 state 切登录方式和角色；其余 GET 放行（外壳要它），写请求拦下记在探针里。
+// 浏览器按 state 模拟身份和页面读取，未模拟的 GET 放行，写请求记在探针里。
 // 编排者的完整关口另起一套开着 local 登录的服务跑真接口。
 //
 //   node scripts/check-auth.mjs
@@ -137,6 +137,12 @@ async function open(state) {
     if (state.mode !== 'off' && (!state.who || state.expire)) {
       return route.fulfill({ status: 401, json: { detail: '请先登录', code: 'auth_required', mode: state.mode } })
     }
+    // 模拟登录没有真实会话。外壳轮询也必须使用同一身份，否则真实服务的 401 会触发反复跳转。
+    if (p === '/api/jobs') return route.fulfill({ json: { count: 0, active_count: 0, jobs: [] } })
+    if (p === '/api/jobs/summary') {
+      if (state.legacyJobs) return route.fulfill({ status: 404, json: { detail: '无聚合接口' } })
+      return route.fulfill({ json: { count: 0, active_count: 0, items: [] } })
+    }
     if (p === '/api/apps') {
       return route.fulfill({ json: { items: state.apps ?? [], can_create: { shared: state.who !== 'user', personal: !!state.personal } } })
     }
@@ -154,11 +160,17 @@ async function open(state) {
         : route.fulfill({ status: 403, json: { detail: '没有权限' } })
     }
     if (p === '/api/conversations') return route.fulfill({ json: [] })
-    if (p === '/api/settings' && state.who === 'user') return route.fulfill({ status: 403, json: { detail: '没有权限' } })
+    if (p === '/api/settings') {
+      if (state.who === 'user') return route.fulfill({ status: 403, json: { detail: '没有权限' } })
+      return route.fulfill({ json: {} })
+    }
     // 使用者碰不到这些：服务端回 403
     if (state.who === 'user' && /^\/api\/(workflows|approvals|runs|tools|providers|skills|kb|datasources)/.test(p)) {
       return route.fulfill({ status: 403, json: { detail: '没有权限' } })
     }
+    // 管理员和搭建者启动时会加载目录。仅模拟这些列表，保留上面普通账号的拒绝响应。
+    if (['/api/workflows', '/api/approvals', '/api/datasources', '/api/kb/collections',
+      '/api/providers', '/api/skills', '/api/tools'].includes(p)) return route.fulfill({ json: [] })
     return route.continue()
   })
   return page
@@ -235,11 +247,16 @@ await section('新部署：登录页建第一个管理员，建好即登录、�
 })
 
 await section('使用者：业务导航、账户菜单、没有署名框', async () => {
-  const state = { mode: 'local', who: 'user', writes: [] }
+  const state = { mode: 'local', who: 'user', writes: [], legacyJobs: true }
   const page = await open(state)
+  const polling = ['/api/jobs/summary', '/api/jobs'].map(path =>
+    page.waitForResponse(r => new URL(r.url()).pathname === path, { timeout: 15000 }).catch(() => null))
   await page.goto(`${WEB}/apps`)
   await nav(page).waitFor({ timeout: 15000 })
   await checkNav(page, '使用者只有应用、监控、建模和设置', userNav)
+  const jobStatus = (await Promise.all(polling)).map(response => response?.status() ?? 0)
+  check('旧服务没有摘要时读取后台任务列表，仍停留在应用页',
+    jobStatus.join(',') === '404,200' && new URL(page.url()).pathname === '/apps', jobStatus.join(','))
   check('没有署名入口', (await nav(page).locator('a[href="/settings/prefs"]').count()) === 0)
   check('没有「未开启登录」的说明', (await page.locator('[data-auth-off]').count()) === 0)
   await nav(page).locator('[data-account]').click()
@@ -278,8 +295,11 @@ await section('会话中途失效：401 整页跳登录', async () => {
 await section('搭建者：完整导航、账户菜单', async () => {
   const state = { mode: 'local', who: 'builder', writes: [] }
   const page = await open(state)
+  const summary = page.waitForResponse(r => new URL(r.url()).pathname === '/api/jobs/summary').catch(() => null)
   await page.goto(`${WEB}/apps`)
   await nav(page).waitFor({ timeout: 15000 })
+  check('搭建者读取任务摘要后仍停留在应用页',
+    (await summary)?.status() === 200 && new URL(page.url()).pathname === '/apps')
   await checkNav(page, '搭建者有完整导航，含评测、口径和决策', fullNav)
   await nav(page).locator('[data-account]').click()
   check('账户菜单写搭建者', (await page.locator('[data-account-role]').innerText()) === '搭建者')
