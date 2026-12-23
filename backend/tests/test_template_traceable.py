@@ -12,10 +12,9 @@ import sqlite3
 
 import pytest
 from langchain_core.messages import AIMessage
-from sqlalchemy import select
 
 from app.db.base import SessionLocal
-from app.db.models import DataSource, Run
+from app.db.models import Run
 from app.engine.runner import run_manager
 from app.engine.schema import GraphSpec, validate_graph
 from app.seed import TEMPLATES
@@ -104,7 +103,7 @@ async def engine_up():
 
 
 @pytest.fixture
-async def shop(tmp_path):
+async def shop(tmp_path, scratch_source):
     path = tmp_path / "shop.db"
     db = sqlite3.connect(path)
     db.executescript("CREATE TABLE orders (id INTEGER PRIMARY KEY, week TEXT, amount REAL, refunded INTEGER);")
@@ -113,14 +112,8 @@ async def shop(tmp_path):
     db.executemany("INSERT INTO orders VALUES (?, ?, ?, ?)", rows)
     db.commit()
     db.close()
-    async with SessionLocal() as session:
-        existing = (await session.execute(select(DataSource).where(DataSource.name == "shop"))).scalar_one_or_none()
-        if existing is None:
-            session.add(DataSource(name="shop", kind="sqlite", database=str(path), readonly=True, enabled=True))
-        else:
-            existing.database, existing.kind, existing.enabled = str(path), "sqlite", True
-        await session.commit()
-    yield
+    # 同名旧源可能仍有连接指向另一份订单库，沿用统一的创建与清理逻辑。
+    await scratch_source("shop", path)
 
 
 async def test_template_runs_end_to_end_and_issues_formally(engine_up, shop, monkeypatch):
