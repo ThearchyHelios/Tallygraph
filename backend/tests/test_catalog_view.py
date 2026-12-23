@@ -13,6 +13,7 @@ import asyncio
 import re
 import sqlite3
 import uuid
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -238,8 +239,58 @@ async def test_a_run_reads_its_view_from_options_and_the_freeze_says_so(shop):
         frozen = content["catalog"]["orders"]["notes"]
         assert "grain" not in frozen and frozen["label"]["value"] == "门店订单"
         assert meta["catalog_view"] == {"mode": "live", "statuses": "reviewed"}
+
+        snapshot = await _snapshot_view(shop)
+        content, meta = await _frozen({"catalog_view": snapshot.as_option()}, shop)
+        assert content["catalog"]["orders"]["notes"] == SNAPSHOT_NOTES
+        assert meta["catalog_view"] == snapshot.as_option()
     finally:
         await run_manager.shutdown()
+
+
+async def test_concurrent_queries_share_only_the_same_schema_and_catalog_view(shop, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from app.core import artifact_store
+    from app.tools.datasource import _store_schema
+    from app.tools.registry import ToolContext
+
+    save = AsyncMock(wraps=artifact_store.put_json)
+    monkeypatch.setattr(artifact_store, "put_json", save)
+    run_id = uuid.uuid4().hex
+    reviewed = VIEWS["reviewed"]
+    notes = await catalog_view.read(reviewed, shop)
+
+    async def freeze(view, entries):
+        ctx = ToolContext(run_id=run_id, node_id="orders", catalog_view=view)
+        return await _store_schema(shop, ctx, catalog=entries)
+
+    first, concurrent = await asyncio.gather(freeze(reviewed, notes), freeze(reviewed.as_option(), notes))
+    assert first and first == concurrent == await freeze(reviewed, notes)
+    assert save.await_count == 1
+    assert "grain" not in artifact_store.load(first)["catalog"]["orders"]["notes"]
+
+    # 同一目录版本下，全部记录和仅已核实记录必须冻结各自的内容。
+    live = await freeze(None, await catalog_view.read(None, shop))
+    assert live and live != first
+    assert "grain" in artifact_store.load(live)["catalog"]["orders"]["notes"]
+
+
+async def test_schema_refresh_with_the_same_table_count_invalidates_the_run_cache(shop):
+    from app.core.artifact_store import load
+    from app.tools.datasource import _store_schema
+    from app.tools.registry import ToolContext
+
+    ctx = ToolContext(run_id=uuid.uuid4().hex, node_id="orders")
+    first = await _store_schema(shop, ctx)
+    with closing(sqlite3.connect(shop.database)) as db:
+        db.execute("ALTER TABLE orders ADD COLUMN channel TEXT")
+        db.commit()
+    shop.schema_cache = await introspect(shop)
+    second = await _store_schema(shop, ctx)
+    assert first and second and first != second
+    assert "channel" not in {c["name"] for c in load(first)["tables"]["orders"]["columns"]}
+    assert "channel" in {c["name"] for c in load(second)["tables"]["orders"]["columns"]}
 
 
 def test_of_run_reads_the_run_options():

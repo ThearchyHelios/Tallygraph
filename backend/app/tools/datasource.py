@@ -874,7 +874,8 @@ async def _store_schema(source: Any, ctx: ToolContext, *,
     from app.data.catalog_view import CatalogView, describe
     from app.engine.evidence import SCHEMA_SNAPSHOT
 
-    view = describe(CatalogView.parse(getattr(ctx, "catalog_view", None)))
+    # 缓存按不可变的视图区分。写入工件时再转成可序列化的说明。
+    view = CatalogView.parse(getattr(ctx, "catalog_view", None))
     run_id = ctx.run_id or ""
     cat_fp = tuple(sorted((str(k), int(getattr(v, "version", 0) or 0)) for k, v in (catalog or {}).items()))
     coalesce_key = (
@@ -882,7 +883,7 @@ async def _store_schema(source: Any, ctx: ToolContext, *,
         str(getattr(source, "id", "") or source.name),
         str(getattr(source, "snapshot_id", "") or ""),
         len(tables),
-        cache.get("inspected_at"),
+        cache.get("synced_at"),
         cat_fp,
         view,
     )
@@ -904,8 +905,8 @@ async def _store_schema(source: Any, ctx: ToolContext, *,
         if frozen := data_catalog.frozen_catalog(catalog or {}, tables):
             content[CATALOG_SNAPSHOT_KEY] = frozen
             meta["catalog_tables"] = len(frozen)
-        if view is not None:
-            meta["catalog_view"] = view
+        if (description := describe(view)) is not None:
+            meta["catalog_view"] = description
         try:
             art_id = await put_json(content, kind=SCHEMA_SNAPSHOT, run_id=run_id, node_id=ctx.node_id or "",
                                     meta=meta)

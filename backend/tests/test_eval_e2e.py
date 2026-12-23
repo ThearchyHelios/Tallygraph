@@ -54,6 +54,43 @@ async def _results(run_id: str) -> list[EvalResult]:
                                            .order_by(EvalResult.seq))).scalars())
 
 
+async def test_reviewed_catalog_comparison_keeps_the_original_answers_after_confirmation(client, monkeypatch, source):
+    from app.data.catalog import make_item
+
+    es.use_copilot(monkeypatch, es.Copilot(source["name"]))
+    es.use_report(monkeypatch)
+    # 支付日期规则还未确认，只有当前目录会展示给助手。
+    proposed = make_item(es.NOTES["business_date"]["value"], "llm")
+    await es.set_notes(source["id"], {**es.NOTES, "business_date": proposed})
+    suite = await client.post("/api/evals/suites", json={"name": "门店收入周报核验"})
+    assert suite.status_code == 201, suite.text
+    url = f"/api/evals/suites/{suite.json()['id']}"
+    saved = await client.post(f"{url}/cases", json=es.paid_case(source["id"]))
+    assert saved.status_code == 201, saved.text
+    assert saved.json()["trial"]["sets"][0]["values"]["e1"]["value"] == 330.0
+    started = await client.post(f"{url}/evaluations", json={"preset": "catalog_reviewed", "variant": {"repeats": 1}})
+    assert started.status_code == 202, started.text
+    pair_id = started.json()["pair_id"]
+    await es.wait_eval(pair_id)
+
+    # 补确认后回看这次评测，逐题得分和证据仍应反映当时的目录。
+    await es.set_notes(source["id"], es.NOTES)
+    pair = (await client.get(f"/api/evals/pairs/{pair_id}")).json()
+    assert len(pair["table"]["pairs"]) == 3
+    expected = {"当前目录": ("pass", 330.0, shop.RIGHT),
+                "只用已核实和已确认的项": ("fail", 310.0, shop.BY_ORDER_DATE),
+                "关目录": ("fail", 310.0, shop.BY_ORDER_DATE)}
+    assert {run["arm"] for run in pair["evaluations"]} == set(expected)
+    for run in pair["evaluations"]:
+        assert run["status"] == "succeeded"
+        results = f"/api/evals/evaluations/{run['id']}/results"
+        [row] = (await client.get(results)).json()["results"]
+        assert row["path"] == "ran" and row["question"] == es.QUESTION
+        detail = (await client.get(f"{results}/{row['id']}")).json()
+        [query] = detail["details"]["answer"]["queries"]
+        assert (row["verdict"], row["scores"][0]["got"], query["sql"]) == expected[run["arm"]]
+
+
 async def test_catalog_contribution_pair_end_to_end(client, monkeypatch, source):
     es.use_copilot(monkeypatch, es.Copilot(source["name"]))
     es.use_report(monkeypatch)
