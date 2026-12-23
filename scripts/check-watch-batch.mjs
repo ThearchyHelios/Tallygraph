@@ -27,6 +27,7 @@ try {
   await page.getByRole('link',{name:'批量维护监控',exact:true}).click()
   await panel.locator('summary').first().click()
   await budget('defaults').fill('70')
+  await panel.locator('[data-defaults] input[name=time]').fill('09:30')
   await btn('预览组织设置').click()
   await btn('确认保存默认值').click()
   await panel.getByText(/已保存组织默认值/).waitFor()
@@ -64,6 +65,7 @@ try {
   await page.setViewportSize({width:390,height:844})
   assert.ok(await panel.evaluate(el=>el.scrollWidth<=el.clientWidth+1))
   await shot('restored')
+  await checkNewWatchDefaults()
   assert.deepEqual(errors,[])
   writeFileSync(join(out,'result.json'),JSON.stringify({scene,name,drafts:2,initial:45,defaults:70,changed:55,restored:45}))
 } catch (e) {
@@ -72,4 +74,65 @@ try {
   throw e
 } finally {
   await browser.close()
+}
+
+async function checkNewWatchDefaults() {
+  const user = await browser.newPage({serviceWorkers: 'block', viewport: {width: 1280, height: 900}})
+  user.setDefaultTimeout(10000)
+  user.on('pageerror', e => errors.push(e.message))
+  await user.route('**/*', r => r.request().url().startsWith(url + '/') ? r.continue() : r.abort())
+  const action = name => user.getByRole('button', {name, exact: true})
+  try {
+    await user.goto(url + '/monitoring/watches')
+    await user.locator('#login-username').fill('reader')
+    await user.locator('#login-password').fill(password)
+    await action('登录').click()
+    await action('新建指标跟踪').click()
+    await action('结构化表单配置').click()
+    await user.getByLabel('监控指标').selectOption('eligible_total')
+    await user.getByPlaceholder('请输入业务监控名称').fill(name + '自选提醒')
+    await action('设为全量范围').click()
+    await user.getByLabel('连续期数', {exact: true}).fill('4')
+    const cron = user.getByLabel('调度 Cron')
+    const original = await cron.inputValue()
+    assert.notEqual(original, '30 9 * * *')
+    await action('预览组织默认值').click()
+    const apply = action('确认填入组织默认值')
+    await user.getByText(/诊断秒数 60 → 70/).waitFor()
+    assert.equal(await cron.inputValue(), original)
+    // A concurrent edit in another role requires a fresh confirmation.
+    await panel.locator('[data-defaults] summary').click()
+    await budget('defaults').fill('65')
+    await btn('预览组织设置').click()
+    await btn('确认保存默认值').click()
+    await panel.getByText(/已保存组织默认值/).waitFor()
+    await apply.click()
+    await user.getByText(/组织默认值已更新/).waitFor()
+    assert.equal(await cron.inputValue(), original)
+    await user.getByText(/诊断秒数 60 → 65/).waitFor()
+    await user.screenshot({path: join(out, 'defaults.png')})
+    await apply.click()
+    await user.getByText(/已将默认值填入当前表单/).waitFor()
+    assert.equal(await cron.inputValue(), '30 9 * * *')
+    assert.equal(await user.getByLabel('连续期数', {exact: true}).inputValue(), '4')
+    const list = await user.request.get(url + '/api/monitoring/watches')
+    assert.deepEqual((await list.json()).items, [])
+    const saved = user.waitForResponse(r => r.url().endsWith('/api/monitoring/watches') && r.request().method() === 'POST')
+    await action('仅存草稿').click()
+    const draft = await (await saved).json()
+    assert.equal(draft.state, 'draft')
+    assert.equal(draft.draft_config.schedule.cron, '30 9 * * *')
+    assert.equal(draft.draft_config.budget.max_seconds, 65)
+    assert.equal(draft.draft_config.budget.max_queries, 12)
+    assert.equal(draft.draft_config.rule.consecutive, 4)
+    assert.deepEqual(draft.draft_config.notifications, [])
+    await action('编辑配置').click()
+    await user.getByRole('region', {name: '调整已有监控'}).waitFor()
+    assert.equal(await action('预览组织默认值').count(), 0)
+  } catch (e) {
+    await user.screenshot({path: join(out, 'reader-failure.png')})
+    throw e
+  } finally {
+    await user.context().close()
+  }
 }

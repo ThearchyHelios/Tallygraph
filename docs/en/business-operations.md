@@ -99,3 +99,7 @@ Creation defaults to `save_description_as_spec=false`. After `reimport-v2`, supp
 ## Following up on a single watch
 
 Use the follow-up count in batch maintenance to open the queue for one watch. Filters and pagination retain the selection. Clear it to return to all authorized records. Check available watches again if a link expires or permissions change.
+
+## Adopting recommended settings for a new watch
+
+Preview the organization defaults in a new watch and explicitly accept the changes. If the administrator updates them in the meantime, review again. Local edits remain possible. A higher call limit cannot enable AI when deterministic checks are selected. Existing watches keep their own settings.

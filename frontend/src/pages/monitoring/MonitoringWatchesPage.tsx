@@ -23,6 +23,7 @@ import { get } from '../../api/http'
 import { useAuth, atLeast, loginOn } from '../../store/auth'
 import { WatchSchedule } from './WatchSchedule'
 import { WatchAdjustmentPanel } from './WatchAdjustmentPanel'
+import { WatchDefaultsPanel } from './WatchDefaultsPanel'
 import { baselines, WatchSummary, conditionText } from './WatchSummary'
 import type {
   MonitoringObservation,
@@ -1239,6 +1240,9 @@ export function MonitoringWatchesPage() {
                   />
                 </div>
               </div>
+              {!editingWatch && selectedMetricObj && (
+                <WatchDefaultsPanel key={form.metric_key} form={form} update={setForm} />
+              )}
               <WatchSchedule form={form} update={setForm} />
               <details className="sm:col-span-2 rounded-lg border p-3" data-testid="watch-advanced">
               <summary className="cursor-pointer font-medium">高级设置 · 调查、核验和资源限额</summary>

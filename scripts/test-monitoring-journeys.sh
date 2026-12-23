@@ -91,7 +91,7 @@ required = [
       for file in ("daily.png", "professional.png", "management.png", "partial.png", "result.json")),
     *(f"modeling/maintenance/{industry}/{file}"
       for industry in ("retail", "subscriptions", "support")
-      for file in ("preview.png", "saved.png", "restored.png", "result.json")),
+      for file in ("preview.png", "saved.png", "restored.png", "defaults.png", "result.json")),
     "weekly/weekly.md",
     "weekly/retry.png",
     "weekly/continued.png",
