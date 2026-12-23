@@ -13,6 +13,7 @@ from agentlab_harness.decision.model import OptionDef, Parameter, Worksheet, Wor
 from agentlab_harness.decision.schema import DecisionOption, DecisionOutput, MethodUsed
 from agentlab_sdk import AsyncHarnessClient
 from app.main import app
+from app.notify import service as notify
 
 
 def test_preflight_items_4_and_5_actually_fail_when_evidence_or_example_facts_missing() -> None:
@@ -169,8 +170,12 @@ async def test_summary_high_risk_assumptions_nonzero_and_example_facts_blocked_4
         assert all(c["passed"] for c in real_out["preflight_checks"]), real_out["preflight_checks"]
         assert any(e["source"].startswith("turn://turn_real_inputs#") for e in real_out["evidence_refs"])
 
-        r_ok = await sdk._client.post(
-            f"/api/decisions/{real_out['decision_id']}/submit-approval",
-            json={"option_id": "OPT-2"},
-        )
-        assert r_ok.status_code == 200, r_ok.text
+        try:
+            r_ok = await sdk._client.post(
+                f"/api/decisions/{real_out['decision_id']}/submit-approval",
+                json={"option_id": "OPT-2"},
+            )
+            assert r_ok.status_code == 200, r_ok.text
+        finally:
+            # 送审会异步通知审批人，退出嵌入式应用前让通知归还连接。
+            await notify.drain()
