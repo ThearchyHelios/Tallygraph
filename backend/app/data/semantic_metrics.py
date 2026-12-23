@@ -65,6 +65,7 @@ ALLOWED_TEMPLATE_SLOTS = frozenset(
         "date_from",
         "date_to",
         "period_days",
+        "period_bucket",
         "limit",
     }
 )
@@ -83,6 +84,7 @@ _GROUP_BY_SLOT_RE = re.compile(r"(?:\bGROUP\s+BY\s+)?\{\{\s*group_by\s*\}\}", re
 _ORDER_BY_SLOT_RE = re.compile(r"(?:\bORDER\s+BY\s+)?\{\{\s*order_by\s*\}\}", re.IGNORECASE)
 _DATE_FROM_SLOT_RE = re.compile(r"\{\{\s*date_from\s*\}\}", re.IGNORECASE)
 _DATE_TO_SLOT_RE = re.compile(r"\{\{\s*date_to\s*\}\}", re.IGNORECASE)
+_PERIOD_BUCKET_SLOT_RE = re.compile(r"\{\{\s*period_bucket\s*\}\}", re.IGNORECASE)
 _PERIOD_DAYS_SLOT_RE = re.compile(r"\{\{\s*period_days\s*\}\}", re.IGNORECASE)
 _LIMIT_SLOT_RE = re.compile(r"\{\{\s*limit\s*\}\}", re.IGNORECASE)
 _TRAILING_LIMIT_RE = re.compile(r"\s+\bLIMIT\s+(\d+)\s*$", re.IGNORECASE)
@@ -1785,6 +1787,9 @@ def compile_metric_sql(
         compiled = _ORDER_BY_SLOT_RE.sub(lambda _: order_by_repl, compiled)
         compiled = _DATE_FROM_SLOT_RE.sub(lambda _: date_from_repl, compiled)
         compiled = _DATE_TO_SLOT_RE.sub(lambda _: date_to_repl, compiled)
+        # Snapshot windows use the same bucket as the requested result. An
+        # ungrouped range has one cutoff per object across the whole range.
+        compiled = _PERIOD_BUCKET_SLOT_RE.sub(lambda _: group_exprs[0] if group_by_date else "NULL", compiled)
         compiled = _PERIOD_DAYS_SLOT_RE.sub(lambda _: period_days_sql, compiled)
         compiled = _LIMIT_SLOT_RE.sub(lambda _: limit_repl, compiled)
         compiled = re.sub(r"[ \t]+\n", "\n", compiled).strip()

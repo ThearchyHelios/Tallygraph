@@ -29,6 +29,8 @@ from typing import Any
 
 from sqlalchemy import desc, select
 
+from app.modeling.measures import validate_measure_roles
+from app.semantics.measures import KIND_LABELS, Measure
 from app.modeling.period_evidence import OPTIONS, affirmative_clauses, period_question, proposals
 from app.domain_packs.registry import CALENDARS, DomainPack, options as pack_options, select_pack, validate_selection
 from sqlalchemy.exc import IntegrityError
@@ -2229,6 +2231,10 @@ async def _stage_workspace_analysis(
             for m in await list_metrics(session, source_id=primary_ds.id)
             if getattr(m, "owner_workspace_id", None) in (None, "", workspace_id)
         ]
+        # Explicit observation measures are regenerated from saved roles. A
+        # previously published ratio on this source cannot override their kind.
+        if saved_col_roles.get("metric_kind", "ratio") != "ratio":
+            src_metrics = []
         probe_findings["existing_metrics_count"] = len(src_metrics)
         all_ents = await list_entities(session)
         src_ents = [
@@ -2479,9 +2485,10 @@ async def _stage_workspace_analysis(
                     explicit_column_roles={**saved_col_roles, "date_column": date_col},
                 )
                 if bp is not None:
+                    measure = Measure.from_dict(bp["measure"]) if bp.get("measure") else None
                     compiled = compile_executable_metric_from_rules(
                         bp,
-                        {
+                        {} if measure else {
                             "cross_day_attribution": "business_date",
                             "deduction_date_rule": "occurrence_date" if bp.get("deduction") else "",
                             "capacity_dedup_rule": "pre_aggregate_by_grain",
@@ -2489,7 +2496,11 @@ async def _stage_workspace_analysis(
                     )
                     m_key = f"cand_{re.sub(r'[^a-z0-9_]+', '_', ftbl.lower())}_rate"[:48]
                     m_lbl = f"{ws.domain_label or ftbl} 核心指标"
-                    m_lbl = domain.metric_label(spec_txt, m_lbl)
+                    if measure:
+                        m_key = f"cand_{ftbl.lower()[:32]}_{measure.kind}"
+                        m_lbl = f"{ws.domain_label or ftbl} {KIND_LABELS[measure.kind]}"
+                    else:
+                        m_lbl = domain.metric_label(spec_txt, m_lbl)
                     tech_obj = {
                         "key": m_key,
                         "source_id": primary_ds.id,
@@ -2510,17 +2521,20 @@ async def _stage_workspace_analysis(
                         label=m_lbl,
                         epistemic_type="math_identity",
                         payload={
-                            "unit": "%",
-                            "default_time_grain": "day",
+                            "unit": bp.get("metric_unit", "%"),
+                            "default_time_grain": bp.get("metric_grain", "day"),
+                            **({"business_summary": measure.summary, "metric_kind": measure.kind} if measure else {}),
                             "technical": tech_obj,
                             "binding_issues": compiled["issues"],
                             "unmapped_rules": compiled["unmapped_rules"],
                         },
-                        provenance=[{"doc_title": PRIMARY_SOURCE, "version_label": "v1", "location": ftbl, "ratio_role": "primary"}],
+                        provenance=[{"doc_title": "已确认度量映射" if measure else PRIMARY_SOURCE,
+                                     "version_label": "v1", "location": ftbl,
+                                     "ratio_role": "" if measure else "primary"}],
                     )
                     # Re-analysis preserves confirmed answers. The verifier derives descriptions
                     # from the compiled plan once the entire factor family is available.
-                    if is_generated_ratio(primary):
+                    if measure or is_generated_ratio(primary):
                         apply_business_rules_to_candidate(primary)
                     primary_metric_key = primary_metric_key or m_key
                     metric_keys_created.append(m_key)
@@ -2918,7 +2932,7 @@ async def _stage_workspace_analysis(
     # Axis 2: Deduction / Scrap date attribution conflict (occurrence date vs registration date)
     ev_ded_prod = _find_line_evidence(docs, domain.terms("occurrence_terms"))
     ev_ded_reg = _find_line_evidence(docs, domain.terms("registration_terms"))
-    if metric_keys_created and ((ev_ded_prod and ev_ded_reg) or (probe_findings["has_deduction_table"] and (ev_ded_prod or ev_ded_reg))):
+    if not root_blueprint.get("measure") and metric_keys_created and ((ev_ded_prod and ev_ded_reg) or (probe_findings["has_deduction_table"] and (ev_ded_prod or ev_ded_reg))):
         prov = [*ev_ded_prod[:2], *ev_ded_reg[:2]]
         await _upsert_question(
             session,
@@ -2961,7 +2975,7 @@ async def _stage_workspace_analysis(
     # Axis 3: Multi-row per entity-day denominator deduplication
     ev_cap_dedup = _find_line_evidence(docs, domain.terms("dedup_terms"))
     ev_cap_sum = _find_line_evidence(docs, ("直接求和", "逐行累加", "每行按全天", "原口径"))
-    if metric_keys_created and ((ev_cap_dedup and ev_cap_sum) or (probe_findings["has_multi_row_per_day"] and (ev_cap_dedup or ev_cap_sum))):
+    if not root_blueprint.get("measure") and metric_keys_created and ((ev_cap_dedup and ev_cap_sum) or (probe_findings["has_multi_row_per_day"] and (ev_cap_dedup or ev_cap_sum))):
         prov = [*ev_cap_dedup[:2], *ev_cap_sum[:2]]
         await _upsert_question(
             session,
@@ -3003,7 +3017,7 @@ async def _stage_workspace_analysis(
     # Axis 4: Single-grain vs multi-object rollup closure for factor decomposition
     ev_factor_doc = _find_line_evidence(docs, domain.terms("factor_terms"))
     factor_cands = [c for c in candidates if c.kind == "factor_link"]
-    if metric_keys_created and (factor_cands or ev_factor_doc):
+    if not root_blueprint.get("measure") and metric_keys_created and (factor_cands or ev_factor_doc):
         fk_keys = [fc.candidate_key for fc in factor_cands] or affected_metrics
         await _upsert_question(
             session,
@@ -3591,6 +3605,16 @@ async def save_workspace_field_mappings(
         clean_roles["denominator_is_capacity_ceiling"] = bool(column_roles["denominator_is_capacity_ceiling"])
 
     summary = dict(ws.last_analysis_summary or {})
+    kind = column_roles.get("metric_kind", "ratio")
+    if kind != "ratio":
+        clean_roles.update(metric_kind=kind, metric_grain=column_roles.get("metric_grain") or "day",
+                           metric_unit=str(column_roles.get("metric_unit") or "").strip())
+        primary = await session.get(DataSource, str(ws.source_ids[0])) if ws.source_ids else None
+        tables = _detect_schema_profile(primary)["tables"] if primary and primary.enabled else {}
+        try:
+            validate_measure_roles(clean_roles, tables)
+        except ValueError as exc:
+            raise MonitoringValidationError(str(exc), code="invalid_measure_mapping") from None
     if clean_roles != summary.get("confirmed_column_roles", {}):
         await _invalidate_role_dependent_metrics(session, workspace_id)
     summary["confirmed_column_roles"] = clean_roles

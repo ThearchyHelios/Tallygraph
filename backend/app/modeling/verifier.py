@@ -36,6 +36,7 @@ from app.monitoring.quality import (
     DEFAULT_TOLERANCE_PP,
     ReconciliationSpec,
     inspect_sql_template_risks,
+    _parse_period_span,
 )
 from app.monitoring.reconcile import reconcile_metric_periods
 from app.semantics.periods import invalid_assignment_day
@@ -621,9 +622,12 @@ async def _eval_metric_def_for_periods(
     """Execute a candidate or live metric definition safely in read-only mode (WITHOUT mutating semantic_metrics)."""
     if not periods:
         return {"ok": False, "error": "缺少试算日期范围", "by_period": {}, "rows": []}
-    date_from = min(periods)
-    date_to = max(periods)
+    grain = str(metric_def.get("default_time_grain") or "day")
     try:
+        first, _ = _parse_period_span(min(periods), grain)
+        _, last = _parse_period_span(max(periods), grain)
+        date_from = first.isoformat() if first else min(periods)
+        date_to = last.isoformat() if last else max(periods)
         sql, _ = compile_metric_sql(
             metric_def,
             source=source,
@@ -740,6 +744,18 @@ async def _run_edge_case_probes(
     tpl = str(metric_def.get("sql_template") or "")
     expr = str(metric_def.get("sql_expression") or "")
     unit = str(metric_def.get("unit") or "")
+
+    if reconcile_spec and reconcile_spec.get("measure"):
+        # Raw values, counts and snapshots don't have a percentage denominator.
+        # Validate only the bound measure and its optional calendar.
+        measure = reconcile_spec["measure"]
+        ok = bool(unit.strip()) and (measure["kind"] != "growth" or unit == "%")
+        checks.append({"code": "unit_conflict", "label": "度量单位",
+                       "status": "passed" if ok else "failed",
+                       "detail": f"使用单位「{unit}」" if ok else "请核对度量单位"})
+        if (reconcile_spec.get("period_assignment") or {}).get("strategy") == "calendar_lookup":
+            checks.append(await _check_interval_boundaries(source, reconcile_spec, periods))
+        return checks
 
     # 1 & 2. SQL template duplicate denominator & cross-period deduction static+live risk
     risks = inspect_sql_template_risks(

@@ -594,7 +594,9 @@ async def run_dimension_drilldowns(
             )
             continue
 
-        if is_ratio_like:
+        measure = reconcile_spec.measure if reconcile_spec else None
+        non_additive = measure and measure["kind"] not in ("sum", "count", "last")
+        if is_ratio_like or non_additive:
             readings = [
                 {
                     "slice": k,
@@ -611,11 +613,11 @@ async def run_dimension_drilldowns(
                     "dimension_key": d_key,
                     "dimension_label": d_label,
                     "cross_dimension_additive": False,
-                    "status": "stopped_at_parent_missing_denominator",
+                    "status": "non_additive" if non_additive else "stopped_at_parent_missing_denominator",
                     "closure_verified": False,
                     "top_items": readings[:3],
                     "others": None,
-                    "note": (
+                    "note": f"「{d_label}」各组读数需按原口径重新汇总，不能相加计算贡献。" if non_additive else (
                         f"维度「{d_label}」缺少可分配的分子分母权重，仅展示各切片自身读数变化，"
                         "不强行按比率直接相加贡献（停在可验证父层）。"
                     ),

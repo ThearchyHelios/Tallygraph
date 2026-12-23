@@ -265,6 +265,11 @@ def infer_semantic_blueprint(
             calendar = {"table": explicit["calendar_table"], "source_day": explicit["calendar_date_column"],
                         "period": explicit["calendar_period_column"], "scope": scope}
 
+    if explicit.get("metric_kind", "ratio") != "ratio":
+        from app.modeling.measures import measure_blueprint
+
+        return measure_blueprint(explicit, source_id, ftbl, fcols, calendar)
+
     # Pre-identify spec-mentioned & AI-mapped measure columns so renamed measures (e.g. `max_by_team`)
     # are NEVER mistakenly classified into `dim_cols`!
     pre_spec_measures = {
@@ -546,6 +551,11 @@ def compile_executable_metric_from_rules(
     - `deduction_date_rule`: `occurrence_date` | `registration_date`
     - `capacity_dedup_rule`: `pre_aggregate_by_grain` | `distinct_day_capacity` | `naive_row_sum`
     """
+    if blueprint.get("measure"):
+        from app.modeling.measures import compile_measure
+
+        return compile_measure(blueprint, rules)
+
     ftbl = _safe_ident(str(blueprint["fact_table"]))
     date_col = _safe_ident(str(blueprint["date_column"]))
     start_ts = _safe_ident(str(blueprint["start_ts_column"])) if blueprint.get("start_ts_column") else None

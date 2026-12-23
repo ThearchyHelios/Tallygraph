@@ -23,6 +23,7 @@ from app.api.coded import CodedHTTPException
 from app.data import entity_docs
 from app.db.base import get_session, utcnow
 from app.db.models_modeling import ModelingCandidate, ModelingWorkspace
+from app.semantics.measures import MetricGrain, MetricKind
 from app.modeling.analyzer import (
     add_source_document,
     create_workspace,
@@ -183,6 +184,9 @@ class WorkspacePatchIn(BaseModel):
 
 
 class FieldMappingsIn(BaseModel):
+    metric_kind: MetricKind = "ratio"
+    metric_unit: str = Field(default="", max_length=32)
+    metric_grain: MetricGrain = "day"
     fact_table_name: str = ""
     start_ts_column: str = ""
     end_ts_column: str = ""

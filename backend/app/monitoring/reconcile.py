@@ -300,7 +300,7 @@ async def _probe_reconciliation_spec_for_period(
                 )
             )
 
-        if unique_grain < total_rows:
+        if unique_grain < total_rows and not spec.measure:
             dup_cnt = total_rows - unique_grain
             if spec.allow_split_rows_in_grain and (spec.split_row_key_columns or spec.denominator_dedup_column):
                 split_dup_detected = False
@@ -652,6 +652,15 @@ async def _probe_reconciliation_spec_for_period(
                 deduction_val = _to_decimal(amt_rows[0][0]) if amt_rows else Decimal("0")
                 calc.deduction = deduction_val
 
+    if spec.measure:
+        from app.monitoring.measure_probe import probe_measure
+        await probe_measure(
+            source, spec, table_sql=unaliased, period_sql=q_pcol, where_sql=where_sql,
+            calc=calc, checks=checks, run=_run_readonly_probe,
+        )
+        telemetry["independent_computed"] = calc.independent_value is not None
+        return telemetry
+
     # 6) Independent numerator & denominator SQL calculation
     if spec.numerator_sql and spec.denominator_sql:
         m_join = ""
@@ -903,6 +912,7 @@ async def reconcile_metric_periods(
             )
             missing_items.append({"period": calc.period, "kind": "metric_value_missing", "metric_key": metric.key})
 
+    difference_unit = "个百分点" if "%" in snap.unit else snap.unit
     # 4. Physical bounds check
     eff_bounds = physical_bounds
     if eff_bounds is None and spec_obj is not None:
@@ -983,8 +993,8 @@ async def reconcile_metric_periods(
                             issue_category="verified_calc_error",
                             period=calc.period,
                             message=(
-                                f"统计期 {calc.period} 系统计算值 {_round_dec(calc.value)} 与独立分子分母复算值 "
-                                f"{_round_dec(calc.independent_value)} 偏差 {_round_dec(diff_pp)} 个百分点"
+                                f"统计期 {calc.period} 系统计算值 {_round_dec(calc.value)} 与独立复算值 "
+                                f"{_round_dec(calc.independent_value)} 偏差 {_round_dec(diff_pp)} {difference_unit}"
                                 f"（容差 {tol}），已阻止归因。"
                             ),
                             details=discrepancies[-1],
@@ -1002,8 +1012,8 @@ async def reconcile_metric_periods(
                             issue_category="ok",
                             period=calc.period,
                             message=(
-                                f"统计期 {calc.period} 独立分子分母复算一致（系统 {_round_dec(calc.value)} vs "
-                                f"复算 {_round_dec(calc.independent_value)}，差额 {_round_dec(diff_pp)} pp）。"
+                                f"统计期 {calc.period} 独立复算一致（系统 {_round_dec(calc.value)} vs "
+                                f"复算 {_round_dec(calc.independent_value)}，差额 {_round_dec(diff_pp)} {difference_unit}）。"
                             ),
                         )
                     )
@@ -1070,7 +1080,7 @@ async def reconcile_metric_periods(
                             message=(
                                 f"统计期 {calc.period} 对账不一致，主指标「{metric.key}」={_round_dec(calc.value)}，"
                                 f"对照指标「{reference_metric.key}」={_round_dec(ref_val)}，"
-                                f"差额 {_round_dec(diff_ref)} pp（容差 {tol} pp）。"
+                                f"差额 {_round_dec(diff_ref)} {difference_unit}（容差 {tol} {difference_unit}）。"
                             ),
                             details=discrepancies[-1],
                         )
@@ -1137,7 +1147,7 @@ async def reconcile_metric_periods(
                         period=calc.period,
                         message=(
                             f"统计期 {calc.period} 系统值 {_round_dec(calc.value)} 与外部期望值 {_round_dec(ev)} "
-                            f"相差 {_round_dec(diff_e)} pp（容差 {tol} pp），主指标未对齐已停在检查阶段。"
+                            f"相差 {_round_dec(diff_e)} {difference_unit}（容差 {tol} {difference_unit}），主指标未对齐已停在检查阶段。"
                         ),
                         details=discrepancies[-1],
                     )
@@ -1156,7 +1166,7 @@ async def reconcile_metric_periods(
                         period=calc.period,
                         message=(
                             f"统计期 {calc.period} 已与外部期望值对齐（系统 {_round_dec(calc.value)} vs "
-                            f"期望 {_round_dec(ev)}，差额 {_round_dec(diff_e)} pp）。"
+                            f"期望 {_round_dec(ev)}，差额 {_round_dec(diff_e)} {difference_unit}）。"
                         ),
                     )
                 )
@@ -1211,7 +1221,7 @@ async def reconcile_metric_periods(
                 blocking=False,
                 issue_category="unverified_warning",
                 message=(
-                    "本次计算未提供独立分子分母复算、对照指标核验或外部报表期望值。"
+                    "本次计算未提供独立复算、对照指标核验或外部报表期望值。"
                     "当前标记为「未独立复算（观测级）」，不可直接视为已验证可信口径用于自动告警。"
                 ),
             )

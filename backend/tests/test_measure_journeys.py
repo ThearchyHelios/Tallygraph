@@ -1,0 +1,135 @@
+"""Author, publish and reopen cross-industry measures via public API, with independent totals."""
+from io import BytesIO
+
+from openpyxl import Workbook
+import pytest
+
+from tests.test_modeling_onboarding import XLSX_MIME, iso_env  # noqa: F401
+
+# Multiple days, distinct customers with repeat visits and same branch code under two parents.
+ROWS = [
+    ("2026-04-01", "A", "X", "m1", 10, 3),
+    ("2026-04-02", "A", "X", "m1", 14, 1),
+    ("2026-04-03", "B", "X", "m2", 24, 8),
+    ("2026-05-01", "A", "X", "m1", 7, 8),
+    ("2026-05-03", "A", "X", "m2", 17, 8),
+    ("2026-05-01", "B", "X", "m3", 12, 12),
+    ("2026-05-31", "B", "X", "m1", 4, 22),
+]
+
+
+async def api(client, method, path, **kwargs):
+    response = await client.request(method, path, **kwargs)
+    assert response.is_success, response.text[:1200]
+    return response.json()
+
+
+async def workspace(client, label, rows=ROWS):
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "rows_table"
+    sheet.append(["biz_date", "region", "branch", "visitor", "amount", "weight_qty"])
+    for row in rows:
+        sheet.append(row)
+    data = BytesIO()
+    book.save(data)
+    source = await api(client, "POST", "/api/datasources/upload", data={"name": "branch_data"},
+                       files={"file": ("branch.xlsx", data.getvalue(), XLSX_MIME)})
+    ws = await api(client, "POST", "/api/modeling/workspaces", json={"name": label})
+    base = "/api/modeling/workspaces/" + ws["id"]
+    await api(client, "PATCH", base, json={"source_ids": [source["source"]["id"]],
+                                            "business_settings": {"domain_pack": "generic"}})
+    await api(client, "POST", base + "/documents", json={"title": label, "raw_text": label + "按业务日统计。"})
+    return base
+
+
+def fields(kind, unit):
+    roles = dict(fact_table_name="rows_table", date_column="biz_date", parent_object_column="region",
+                 object_column="branch", numerator_column="visitor" if "count" in kind else "amount",
+                 metric_kind=kind, metric_grain="month", metric_unit=unit)
+    if kind in ("weighted_average", "growth"):
+        roles["denominator_column"] = "weight_qty"
+    return roles
+
+
+@pytest.mark.parametrize("label,kind,unit,expected", [
+    ("门店营业额", "sum", "元", [48, 40]),
+    ("服务记录数", "count", "次", [3, 4]),
+    ("月活用户", "distinct_count", "人", [2, 3]),
+    ("配送用时", "average", "分钟", [16, 10]),
+    ("成交均价", "weighted_average", "元", [236 / 12, 424 / 50]),
+    ("期末库存", "last", "件", [38, 21]),
+    ("营收同比增长率", "growth", "%", [300, -20]),
+])
+async def test_measure_journey(iso_env, label, kind, unit, expected):
+    _, client, _ = iso_env
+    base = await workspace(client, label)
+    refs = [{"period": p, "expected_value": val} for p, val in zip(("2026-04", "2026-05"), expected)]
+    await api(client, "POST", base + "/documents", json={
+        "title": "独立月报", "doc_role": "reference_answer", "raw_text": "台账核对",
+        "structured_tables": [{"sheet": "月报", "columns": list(refs[0]), "rows": refs}],
+    })
+    detail = await api(client, "PUT", base + "/field-mappings", json=fields(kind, unit))
+    assert not [q["title"] for q in detail["questions"] if q["status"] == "open"]
+    await api(client, "POST", base + "/verify", json={})
+    detail = await api(client, "GET", base)
+    metric, = [c for c in detail["candidates"] if c["kind"] == "metric"]
+    assert metric["verification_status"] == "verified", str(metric["verification_report"])[:1450]
+    key = metric["candidate_key"]
+    await api(client, "POST", base + "/publish", json={
+        "expected_revision": detail["revision"], "selected_candidate_keys": [key],
+        "request_id": "measure-" + kind,
+    })
+    report = await api(client, "POST", "/api/monitoring/checks?background=false", json={
+        "metric_key": key, "mode": "diagnose", "scope": {},
+        "base_period": "2026-04", "target_period": "2026-05", "investigation_mode": "deterministic",
+    })
+    assert report["status"] == "completed", report["summary_markdown"][:1300]
+    assert report["trust_level"] == "verified_trusted", report["summary_markdown"][:1300]
+    assert [report["base_value"], report["target_value"]] == pytest.approx(expected, abs=0.005)
+    opened = await api(client, "GET", "/api/monitoring/checks/" + report["diagnosis_run_id"])
+    assert opened["target_value"] == report["target_value"]
+
+
+@pytest.mark.parametrize("kind,unit,rows", [
+    ("weighted_average", "元", [*ROWS, ("2026-04-05", "A", "X", "m4", 3, -1)]),
+    ("last", "件", [*ROWS, ("2026-05-31", "B", "X", "m3", 3, 1)]),
+    ("growth", "%", [(*row[:-1], 0 if row[0].startswith("2026-05") else row[-1]) for row in ROWS]),
+])
+async def test_invalid_inputs_do_not_publish(iso_env, kind, unit, rows):
+    _, client, _ = iso_env
+    base = await workspace(client, kind, rows)
+    await api(client, "PUT", base + "/field-mappings", json=fields(kind, unit))
+    await api(client, "POST", base + "/verify", json={"sample_periods": ["2026-04", "2026-05"]})
+    detail = await api(client, "GET", base)
+    metric, = [c for c in detail["candidates"] if c["kind"] == "metric"]
+    assert metric["verification_status"] != "verified"
+    response = await client.post(base + "/publish", json={
+        "expected_revision": detail["revision"], "selected_candidate_keys": [metric["candidate_key"]],
+        "request_id": "invalid-" + kind,
+    })
+    assert response.status_code == 422 and response.json()["code"] == "publish_blocked"
+
+
+async def test_role_changes_and_business_rules(iso_env):
+    _, client, _ = iso_env
+    base = await workspace(client, "市场订单量")
+    params = fields("count", "笔")
+    for rejected in ({"metric_kind": "custom"}, {"metric_kind": "weighted_average"},
+                     {"denominator_day_column": "weight_qty"}, {"numerator_column": "biz_date"}):
+        response = await client.put(base + "/field-mappings", json={**params, **rejected})
+        assert response.status_code == 422
+    await api(client, "PUT", base + "/field-mappings", json=params)
+    await api(client, "POST", base + "/verify", json={})
+    detail = await api(client, "GET", base)
+    first, = [c for c in detail["candidates"] if c["kind"] == "metric"]
+    assert first["verification_status"] == "verified", first["verification_report"]
+    detail = await api(client, "PUT", base + "/field-mappings", json=fields("distinct_count", "人"))
+    old = next(c for c in detail["candidates"] if c["id"] == first["id"])
+    assert old["verification_status"] == "unverified"
+    new = next(c for c in detail["candidates"] if c["kind"] == "metric" and c["id"] != first["id"])
+    assert new["verification_status"] == "verified", new["verification_report"]
+    preview = await api(client, "POST", base + "/impact-preview", json={
+        "selected_candidate_keys": [old["candidate_key"]],
+    })
+    assert not preview["can_publish"]

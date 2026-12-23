@@ -17,7 +17,7 @@ Data quality grading hierarchy:
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import hashlib
@@ -34,6 +34,7 @@ from sqlglot import exp
 from app.data.semantic_metrics import confirmed_metric_links
 from app.db.models_metrics import SemanticMetric
 from app.semantics.periods import PeriodAssignment
+from app.semantics.measures import Measure
 
 DEFAULT_TOLERANCE_PP = Decimal("0.01")
 _ISO_DATE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})$")
@@ -397,6 +398,7 @@ class ReconciliationSpec:
     physical_bounds: tuple[float, float] | None = (0.0, 100.0)
     percentage_only: bool = False
     period_assignment: PeriodAssignment | None = None
+    measure: dict[str, Any] | None = None
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any]) -> "ReconciliationSpec":
@@ -449,6 +451,7 @@ class ReconciliationSpec:
             ],
             scale=str(raw.get("scale") or "percent"),  # type: ignore[arg-type]
             physical_bounds=parsed_bounds,
+            measure=asdict(Measure.from_dict(raw["measure"])) if raw.get("measure") is not None else None,
             percentage_only=bool(raw.get("percentage_only", False)),
             period_assignment=(PeriodAssignment.from_dict(raw["period_assignment"])
                                if raw.get("period_assignment") is not None else None),
@@ -487,6 +490,7 @@ class ReconciliationSpec:
             "scale": self.scale,
             "physical_bounds": list(self.physical_bounds) if self.physical_bounds is not None else None,
             "percentage_only": bool(self.percentage_only),
+            **({"measure": self.measure} if self.measure else {}),
         }
 
 

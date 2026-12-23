@@ -1363,6 +1363,12 @@ async def run_autonomous_attribution(
         b_idx = max(0, t_idx - 1)
         comparison_mode = "dod_fallback" if eff_grain == "day" else "prev_period"
     eff_base, base_val = period_vals[b_idx]
+    # Metric SQL expects ISO calendar dates even when the series uses month
+    # buckets. Include the full final bucket for every drill-down query.
+    first_day, _ = _period_date_bounds(min(eff_base, eff_target), eff_grain)
+    _, last_day = _period_date_bounds(max(eff_base, eff_target), eff_grain)
+    window_start = first_day.isoformat() if first_day else min(eff_base, eff_target)
+    window_end = last_day.isoformat() if last_day else max(eff_base, eff_target)
 
     agg_kind = infer_aggregation_type(root_metric.sql_expression)
     pref_basis = "level" if agg_kind == "ratio" else "change"
@@ -1490,8 +1496,8 @@ async def run_autonomous_attribution(
                         cm,
                         source=cm_ds,
                         entities=all_ents,
-                        date_from=min(eff_base, eff_target),
-                        date_to=max(eff_base, eff_target),
+                        date_from=window_start,
+                        date_to=window_end,
                         group_by_date=True,
                         time_grain=eff_grain,
                         filters=cm_filters or None,
@@ -1707,8 +1713,8 @@ async def run_autonomous_attribution(
                     m_item,
                     source=m_ds,
                     entities=all_ents,
-                    date_from=min(eff_base, eff_target),
-                    date_to=max(eff_base, eff_target),
+                    date_from=window_start,
+                    date_to=window_end,
                     group_by_date=True,
                     time_grain=eff_grain,
                     filters=m_filters or None,
@@ -2183,8 +2189,8 @@ async def run_autonomous_attribution(
                 focal_metric,
                 source=focal_ds,
                 entities=all_ents,
-                date_from=min(eff_base, eff_target),
-                date_to=max(eff_base, eff_target),
+                date_from=window_start,
+                date_to=window_end,
                 group_by_date=True,
                 time_grain=eff_grain,
                 group_by=tpl_group_dims,
