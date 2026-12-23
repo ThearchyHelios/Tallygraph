@@ -183,5 +183,8 @@ async def pending(session: AsyncSession, turn_id: str, actor: str | None) -> lis
     entries = {e.revision: e for e in await directory(session, scope)}
     if any(rev not in entries for rev in subject.candidates):
         raise HTTPException(409, UNAVAILABLE)
+    refs = job.request.get("choice_refs", {})
+    if any(refs.get(entries[rev].native_ref, entries[rev].ref) != entries[rev].ref for rev in subject.candidates):
+        raise HTTPException(409, UNAVAILABLE)
     return [{**await entries[rev].detail(session), "option": label}
             for rev, label in zip(subject.candidates, subject.options, strict=True)]

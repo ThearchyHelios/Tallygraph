@@ -97,22 +97,28 @@ async def awaiting_review(session: AsyncSession, entries: list[Entry]) -> set[st
         return set()
     principal = deps.current_principal()
     query = select(AuditEvent.id, AuditEvent.action, AuditEvent.data["proposal_id"].as_string(),
-                   AuditEvent.data["base"].as_string()).where(
+                   AuditEvent.subject_id, AuditEvent.data["native_ref"].as_string()).where(
         AuditEvent.subject_kind == KIND, AuditEvent.subject_id.in_([e.subject_id for e in entries]),
         AuditEvent.action.in_(["definition.submit", "definition.publish", "definition.withdraw", "definition.reject"]),
     )
     if resolve_modeling_role(principal) == "business_user":
         query = query.where((AuditEvent.action != "definition.submit") | (AuditEvent.actor == principal.username))
     rows = (await session.execute(query)).all()
-    closed = {pid for _, _, pid, _ in rows if pid}
-    return {base for eid, action, _, base in rows if action == "definition.submit" and eid not in closed}
+    closed = {pid for _, _, pid, _, _ in rows if pid}
+    index = {entry.subject_id: entry for entry in entries}
+    return {index[key].ref for eid, action, _, key, native in rows if action == "definition.submit"
+            and eid not in closed and (not deps.restricted() or index[key].native_ref == native)}
 
 
 async def _events(session: AsyncSession, entry: Entry, actor: str | None, editor: bool) -> tuple[list, dict]:
     rows = await session.scalars(select(AuditEvent).filter_by(subject_kind=KIND, subject_id=entry.subject_id)
                                  .order_by(AuditEvent.at.desc(), AuditEvent.id.desc()))
     history, pending, closed, superseded = [], {}, set(), set()
-    context = None
+    # Follow the exact parent chain. Undo pairs cancel out for earlier changes.
+    # Never cross a revision made outside this maintenance workflow.
+    cursor, context = entry.ref, None
+    reverted: set[str] = set()
+    later_fields: set[str] = set()
     for event in rows:
         data = event.data
         if deps.restricted() and data["native_ref"] != entry.native_ref:
@@ -121,21 +127,32 @@ async def _events(session: AsyncSession, entry: Entry, actor: str | None, editor
             continue
         if data.get("proposal_id"):
             closed.add(data["proposal_id"])
-        if event.action == "definition.submit" and event.id not in closed and data["base"] == entry.ref:
+        if event.action == "definition.submit" and event.id not in closed:
             pending[event.id] = event
         item = _public(event, actor)
         if event.action == "definition.publish":
             if "trial" in data and not deps.restricted():
                 item["trial"] = data["trial"]
-            item["can_restore"] = (editor and data["native_ref"] == entry.native_ref
+            revision = (entry.revision[0], int(data["edition"]))
+            linked = cursor == content_hash(canonical_json([revision, event.id]))
+            cursor = data["base"] if linked else None
+            active = event.id not in reverted
+            item["can_restore"] = (editor and linked and active
                                    and ("trial" not in data or not deps.restricted())
-                                   and superseded.isdisjoint(data["delta"]))
+                                   and (not data.get("restore_id") or later_fields.isdisjoint(data["delta"]))
+                                   and superseded.isdisjoint(data["delta"])
+                                   and RULES.isdisjoint(superseded)
+                                   and ("trial" not in data or not superseded - {"owner"}))
             if item["can_restore"] and "trial" in data:
                 if context is None:
                     context = await metric_maintenance.rule_context(session, entry.metric)
                 if context != data["rule_context"]:
                     item.update(can_restore=False, blocked="计算依据已变化，请先核对数据目录，不能直接撤销。")
-            superseded.update(data["delta"])
+            later_fields.update(data["delta"])
+            if active and data.get("restore_id"):
+                reverted.add(data["restore_id"])
+            elif active:
+                superseded.update(data["delta"])
         history.append(item)
     return history, pending
 
@@ -148,7 +165,9 @@ def _changes(entry: Entry, current: dict, requested: dict[str, str]) -> tuple[di
             raise HTTPException(422, "只能编辑业务说明，无法在此改写统计规则。")
         old = current.get(key, "")
         original = current.get("original_" + key, old if key not in after else "")
-        new = _prose(raw, 80 if key == "owner" else 500) if raw.strip() else original
+        # Returning to an already approved source description must work even
+        # when it predates the current input length limit.
+        new = original if not raw.strip() or raw == original else _prose(raw, 80 if key == "owner" else 500)
         if new == old:
             continue
         if new == original:
@@ -220,7 +239,7 @@ async def _decide(session: AsyncSession, req: Request, actor: str | None) -> dic
                         and d["id"] == entry.publication.id), "")
         return dict(current=current, can_publish=editor, history=history, options=options,
                     dated=bool(entry.metric and entry.metric.date_column),
-                    pending=[_public(p, actor) for p in pending.values()], restore_id=restore)
+                    pending=[dict(**_public(p, actor), stale=p.data["base"] != entry.ref) for p in pending.values()], restore_id=restore)
     proposal = pending.get(req.proposal_id)
     if req.proposal_id and not proposal:
         raise HTTPException(409, STALE)
@@ -242,6 +261,8 @@ async def _decide(session: AsyncSession, req: Request, actor: str | None) -> dic
         if requested or req.suggestion_id or req.adopted or (req.restore_id and proposal):
             raise HTTPException(422, "审核或撤销时不能同时修改其他内容。")
         if proposal:
+            if proposal.data["base"] != entry.ref:
+                raise HTTPException(409, STALE)
             requested, reason = proposal.data["changes"], proposal.data["reason"]
         else:
             target = next((d for d in history if d["id"] == req.restore_id and d.get("can_restore")), None)
@@ -253,7 +274,13 @@ async def _decide(session: AsyncSession, req: Request, actor: str | None) -> dic
                 requested.update(event.data["inverse"])
 
     rules = {k: v for k, v in requested.items() if k in RULES}
-    after, delta = _changes(entry, current, {k: v for k, v in requested.items() if k not in RULES})
+    notes = {k: v for k, v in requested.items() if k not in RULES}
+    if rules and not req.restore_id:
+        # Do not silently transplant usage restrictions onto a new calculation.
+        for field in entry.overrides:
+            if field != "owner":
+                notes.setdefault(field, "")
+    after, delta = _changes(entry, current, notes)
     if proposal:
         provenance = {"ai": proposal.data["ai"]} if "ai" in proposal.data else {}
     else:

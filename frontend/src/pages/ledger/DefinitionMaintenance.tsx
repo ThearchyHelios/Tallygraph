@@ -157,10 +157,11 @@ export function DefinitionMaintenance({initial, sourceIds, onBack}: {
             <h4 className="font-medium">待审核 · {author(d)} · {d.reason}</h4>
             {d.delta && <Difference delta={d.delta}/>}
             <AssistanceEvidence source={d.ai}/>
+            {d.stale && <p>提交后口径已更新，旧建议不能直接发布。请撤回或退回，按当前口径重新提交。</p>}
             <div className="flex flex-wrap gap-2">
               {d.mine && <button type="button" className="btn btn-xs" onClick={() => perform('withdraw', {proposal_id: d.id}, '建议已撤回')}>撤回建议</button>}
               {state.can_publish && <>
-                <button className="btn btn-xs" type="button" onClick={() => perform('preview', {proposal_id: d.id})}>审核建议</button>
+                {!d.stale && <button className="btn btn-xs" type="button" onClick={() => perform('preview', {proposal_id: d.id})}>审核建议</button>}
                 <button className="btn btn-xs" type="button" disabled={!reason.trim()} onClick={() => perform('reject', {proposal_id: d.id, reason}, '建议已退回')}>按下方原因退回</button>
               </>}
             </div>
@@ -192,6 +193,7 @@ export function DefinitionMaintenance({initial, sourceIds, onBack}: {
               })}
             </div>
             {(changingRules || state.history.some(d => d.can_restore && d.trial)) && <>
+              {changingRules && <p>未重新填写的场景、示例和补充用途将随旧规则归档，负责人保留。请核对原始说明是否仍适用。</p>}
               <p>修改或撤销计算规则前，请从独立业务台账填写目标规则下的数值。核对不一致不能发布。</p>
               <div className="grid gap-2 sm:grid-cols-3">
                 {state.dated && <>
@@ -226,7 +228,7 @@ export function DefinitionMaintenance({initial, sourceIds, onBack}: {
               {d.can_restore && d.id !== state.restore_id && (
                 <button type="button" className="btn btn-xs mt-2" disabled={!reason.trim()}
                   onClick={() => undo(d.id)}>
-                  仅撤销修订 {d.number} · 先在上方填写原因
+                  预览撤销修订 {d.number} · 先在上方填写原因
                 </button>
               )}
             </details>)}

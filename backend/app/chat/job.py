@@ -521,6 +521,16 @@ class ChatTurnExecution(runtime.JobRun):
             await driver.drive()
         await self._conclude()
 
+    async def _remember_choices(self, driver: ChatDriver, subject: Any) -> None:
+        from app.chat.definitions import directory
+
+        self.request = {**self.request, "business": subject.dump()}
+        if len(subject.candidates) > 1:
+            async with SessionLocal() as session:
+                entries = await directory(session, driver.datasource_ids)
+                self.request["choice_refs"] = {e.native_ref: e.ref for e in entries if e.revision in subject.candidates}
+        await self._job(request=self.request)
+
     async def _published(self, driver: ChatDriver) -> bool:
         """Use the approved implementation in either mode, including refusals."""
         from fastapi import HTTPException
@@ -550,8 +560,7 @@ class ChatTurnExecution(runtime.JobRun):
         if isinstance(ops, Choice):
             if ops.options:
                 pending = replace(driver.subject, options=ops.options, candidates=ops.candidates, calendar_edits=())
-                self.request = {**self.request, "business": pending.dump()}
-                await self._job(request=self.request)
+                await self._remember_choices(driver, pending)
             driver.turn.path = "asked"
             driver.turn.asked = {"question": ops.question, "options": list(ops.options)}
             if len(ops.candidates) > 1:
@@ -617,8 +626,7 @@ class ChatTurnExecution(runtime.JobRun):
         if subject.period.reason and (not reason or options):
             reason, options = subject.period.reason, subject.period.options
         if options or (not reason and (subject.selected or driver.question_scope)):
-            self.request = {**self.request, "business": subject.dump()}
-            await self._job(request=self.request)
+            await self._remember_choices(driver, subject)
         if reason:
             driver.turn.path = "asked"
             driver.turn.asked = {"question": reason, "options": list(options)}
@@ -1261,6 +1269,10 @@ async def _claim(session: AsyncSession, *, conversation: Any, question: str, dat
 
                     entries = await directory(session, [s["id"] for s in scope])
                     entry = next((e for e in entries if e.revision == amended.selected), None)
+                    if entry and previous and previous.request.get("choice_refs", {}).get(
+                        entry.native_ref, entry.ref
+                    ) != entry.ref:
+                        raise TurnRefused(409, "所选口径的说明已更新，请重新核对后提问。")
                 if entry is not None:
                     detail = await entry.detail(session)
                     request["definition"] = {k: detail[k] for k in (

@@ -62,7 +62,7 @@ export type Decision = {
   ai?: Attribution
   trial?: TrialResult
   id: string; action: 'publish' | 'withdraw' | 'submit' | 'reject'
-  at: string; actor: string | null; verified: boolean; mine: boolean; blocked?: string; can_restore?: boolean; number?: number; edition?: string
+  at: string; actor: string | null; verified: boolean; mine: boolean; stale?: boolean; blocked?: string; can_restore?: boolean; number?: number; edition?: string
   reason: string; delta?: Changes; proposal_id?: string; restore_id?: string
 }
 export type Maintenance = {
