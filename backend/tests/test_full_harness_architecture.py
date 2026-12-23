@@ -110,6 +110,58 @@ async def test_workspace_init_and_sync_osi_metrics(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_workspace_sync_restores_each_catalog_without_touching_namesake_workflows(tmp_path: Path) -> None:
+    """多个来源各有同名表，工作流也允许同名。回导工作区应按来源恢复目录，保留本地编排。"""
+    import app.harness  # noqa: F401
+    from agentlab_harness.config import export_workspace_from_db, init_workspace, sync_workspace_to_db
+    from sqlalchemy import select
+
+    from app.db.models import CatalogNote, DataSource, Workflow
+    from tests.appdb import isolated_sqlite_app_db
+
+    root = tmp_path / "reporting"
+    init_workspace(root)
+    async with isolated_sqlite_app_db(tmp_path) as db:
+        notes = []
+        flows = []
+        for channel in ("online", "store"):
+            path = tmp_path / f"{channel}.sqlite"
+            _create_retail_sqlite(path)
+            source = DataSource(name=channel, kind="sqlite", database=str(path), readonly=True)
+            graph = {"nodes": [{"id": channel, "type": "input"}], "edges": []}
+            flow = Workflow(name="订单周报", description=channel, graph=graph)
+            db.add_all([source, flow])
+            await db.flush()
+            flows.append(flow)
+            notes.append(CatalogNote(source_id=source.id, table_name="retail_orders",
+                                     notes={"grain": {"value": channel, "status": "confirmed", "source": "human"}}))
+        db.add_all(notes)
+        await db.commit()
+        expected_notes = {note.source_id: note.notes for note in notes}
+        expected_flows = {flow.id: (flow.description, flow.graph) for flow in flows}
+        files = await export_workspace_from_db(db, start_dir=root)
+        assert len(files["catalog_files"]) == len(files["workflow_files"]) == 2
+        for note in notes:
+            await db.delete(note)
+        await db.commit()
+
+        extra = {"name": "退款日报", "graph": {"nodes": [{"id": "refund", "type": "input"}], "edges": []}}
+        (root / ".agentlab/workflows/refunds.json").write_text(json.dumps(extra), encoding="utf-8")
+        synced = await sync_workspace_to_db(db, start_dir=root)
+        assert synced["synced_catalog_tables"] == 2
+        assert len(synced["synced_workflows"]) == 1 and synced["synced_workflows"][0].startswith("退款日报 (")
+        again = await sync_workspace_to_db(db, start_dir=root)
+        assert again["synced_workflows"] == []
+        db.expire_all()
+        restored = (await db.scalars(select(CatalogNote).where(CatalogNote.table_name == "retail_orders"))).all()
+        assert {note.source_id: note.notes for note in restored} == expected_notes
+        originals = (await db.scalars(select(Workflow).where(Workflow.name == "订单周报"))).all()
+        assert {flow.id: (flow.description, flow.graph) for flow in originals} == expected_flows
+        [created] = (await db.scalars(select(Workflow).where(Workflow.name == "退款日报"))).all()
+        assert created.graph == extra["graph"]
+
+
+@pytest.mark.asyncio
 async def test_epistemic_lsp_sqlcheck_caliber_proof_and_citation_gate(tmp_path: Path) -> None:
     import app.harness  # noqa: F401
     from agentlab_harness.config import HarnessConfig

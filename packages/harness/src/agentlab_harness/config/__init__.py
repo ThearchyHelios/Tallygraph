@@ -279,10 +279,9 @@ async def sync_workspace_to_db(
             if not isinstance(raw_wf, dict) or not isinstance(raw_wf.get("graph"), dict):
                 continue
             wf_name = str(raw_wf.get("name") or file_path.stem).strip()
-            existing_wf = (
-                await db_session.execute(select(Workflow).where(Workflow.name == wf_name))
-            ).scalar_one_or_none()
-            if existing_wf is None:
+            # 工作流允许同名。同步只补缺失的名称，不选择或覆盖其中任何一份本地编排。
+            name_taken = select(Workflow.id).where(Workflow.name == wf_name).exists()
+            if not await db_session.scalar(select(name_taken)):
                 wf = Workflow(
                     name=wf_name,
                     description=str(raw_wf.get("description") or f"从工作区 {file_path.name} 同步"),
