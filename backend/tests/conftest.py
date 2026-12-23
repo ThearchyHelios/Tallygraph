@@ -153,6 +153,17 @@ def unpublished_workspace():
 
 
 @pytest.fixture
+def isolated_connection_drafts():
+    """先试连接再保存需要共享结果。仅在同一用例中保留进程内的草稿记录。"""
+    from unittest.mock import patch
+
+    from app.capabilities import check_state
+
+    with patch.dict(check_state._drafts, clear=True):
+        yield
+
+
+@pytest.fixture
 async def temporary_app_grants():
     """登记本例新建的应用，结束时收回其授权，避免「所有人」影响后续账号的可见列表。"""
     from sqlalchemy import delete
