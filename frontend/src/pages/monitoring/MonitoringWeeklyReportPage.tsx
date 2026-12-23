@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { Check, Copy, Download, ExternalLink, FileText, ShieldAlert } from 'lucide-react'
 import { monitoringApi } from '../../api/monitoring'
@@ -15,23 +15,33 @@ export function MonitoringWeeklyReportPage() {
   const [loading, setLoading] = useState(true)
   const [copied, setCopied] = useState(false)
 
+  const sequence = useRef(0)
   const load = useCallback(async () => {
+    const current = ++sequence.current
+    setReport(null)
+    setCopied(false)
     setLoading(true)
     try {
       const res = await monitoringApi.getWeeklyReport({
         days,
         metric_key: metricKey.trim() || undefined,
       })
-      setReport(res)
+      if (sequence.current === current) setReport(res)
     } catch (e) {
-      toast.error(e)
+      if (sequence.current === current) toast.error(e)
     } finally {
-      setLoading(false)
+      if (sequence.current === current) setLoading(false)
     }
   }, [days, metricKey])
 
   useEffect(() => {
     void load()
+    const refresh = () => void load()
+    window.addEventListener('focus', refresh)
+    return () => {
+      sequence.current++
+      window.removeEventListener('focus', refresh)
+    }
   }, [load])
 
   const handleCopyMd = async () => {
@@ -114,6 +124,9 @@ export function MonitoringWeeklyReportPage() {
           {report && (
             <span className="ml-auto text-2xs text-faint">生成于 {formatDateTime(report.generated_at)}</span>
           )}
+          <p className="w-full text-2xs text-dim">
+            持续监控按最近 {days} 个统计期汇总，单次检查按近 {days} 天的封存时间列出。待闭环事项包含前期遗留。
+          </p>
         </section>
 
         {loading && !report ? (
@@ -362,7 +375,9 @@ export function MonitoringWeeklyReportPage() {
               </section>
             </div>
           </div>
-        ) : null}
+        ) : (
+          <p role="alert" className="text-sm">无法获取当前周报，请刷新重试。</p>
+        )}
       </div>
     </MonitoringLayout>
   )

@@ -25,6 +25,7 @@ Endpoints:
 """
 from __future__ import annotations
 
+from datetime import date
 from decimal import Decimal
 from typing import Any, Literal
 
@@ -1700,14 +1701,22 @@ async def api_reevaluate_check_report(
 async def api_weekly_report(
     days: int = Query(default=7, ge=1, le=90),
     metric_key: str | None = Query(default=None),
+    start_period: date | None = Query(default=None),
+    end_period: date | None = Query(default=None),
     format: Literal["json", "markdown"] = Query(default="json"),
     session: AsyncSession = Depends(get_session),
 ) -> Any:
+    window = None
+    if start_period is not None or end_period is not None:
+        if not start_period or not end_period or not 0 <= (end_period - start_period).days < 90:
+            raise HTTPException(422, "请提供完整且顺序正确的统计起止日期，最多 90 天。")
+        window = (start_period, end_period)
     principal = deps.current_principal()
     owner_filter = principal.username if deps.restricted() else None
     rep = await build_weekly_report(
         session,
         days=days,
+        window=window,
         metric_key=metric_key,
         owner_filter=owner_filter,
         principal=principal,

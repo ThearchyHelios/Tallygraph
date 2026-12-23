@@ -246,3 +246,43 @@ async def test_confirmed_cause_still_needs_recovery_on_all_surfaces(watch_case):
         report = (await client.get("reports/weekly")).json()
         assert not report["unresolved_items"] and not report["recovered_incidents"]
         assert "运行平稳" not in report["markdown"]
+
+
+@pytest.mark.asyncio
+async def test_weekly_counts_and_comparison_use_distinct_business_windows(watch_case):
+    await watch_case.tick(C)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test/api/monitoring/") as client:
+        async def record(day):
+            out = await client.post(f"watches/{watch_case.watch}/check", json={"target_period": day})
+            assert out.is_success, out.text
+            return out.json()["status"]
+
+        assert await record("2026-11-01") == "missing_data"
+        report = (await client.get("reports/weekly?days=1")).json()
+        assert report["period_from"] == report["period_to"] == B
+        row, = report["overall_changes"]
+        assert row["observations_count"] == 1 and row["quality_blocked_count"] == 0
+        assert row["breach_count"] == 1 and row["period_avg"] == row["latest_value"]
+        assert row["prior_period_avg"] == round((await watch_case.rows(A))[-1].metric_value, 2)
+        assert report["data_quality_issues"] == []
+        assert "2026-11-01" not in (await client.get("reports/weekly?days=1&format=markdown")).text
+        assert "2026-11-01" in (await client.get("reports/weekly?days=14&format=markdown")).text
+
+        # A missing latest period must not silently borrow a measurement or breach from the prior window.
+        assert await record("2027-02-01") == "missing_data"
+        report = (await client.get("reports/weekly?days=1")).json()
+        row, = report["overall_changes"]
+        assert row["period_avg"] is None and row["prior_period_avg"] is not None
+        assert row["breach_count"] == 0 and row["quality_blocked_count"] == 1
+        assert not report["core_anomalies"] and len(report["unresolved_items"]) == 1
+
+        # Explicit historical dates must not be ignored or borrow from the latest window.
+        route = f"reports/weekly?start_period={B}"
+        assert (await client.get(route)).status_code == 422
+        assert (await client.get(route + f"&end_period={A}")).status_code == 422
+        past = (await client.get(route + f"&end_period={B}")).json()
+        assert past["period_from"] == past["period_to"] == B
+        assert past["overall_changes"][0]["breach_count"] == 1 and not past["data_quality_issues"]
+        assert len(past["core_anomalies"]) == 1 and len(past["standalone_checks"]) == 1
+        absent = (await client.get(f"reports/weekly?start_period={A}&end_period={A}")).json()
+        assert not absent["core_anomalies"] and not absent["standalone_checks"]

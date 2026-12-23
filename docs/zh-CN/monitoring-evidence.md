@@ -59,3 +59,9 @@ python ../scripts/score-monitoring-projections.py "$work/fixtures/candidates.jso
 ## 从 M06 试用版演练升级
 
 仅使用测试库。在仓库根目录将 `git archive e01852fc backend packages` 解包到新的临时目录，设置 `MONITORING_M06_TREE` 为其绝对路径。在上述隔离测试环境的 backend 目录运行 `python -m pytest tests/monitoring_upgrade_check.py -s`。安装了本地 PostgreSQL 16 测试镜像时，另用 `bash ../scripts/test-postgres.sh tests/monitoring_upgrade_check.py -s`。该演练分别用旧程序新建合成库、用新程序升级并重评、在另一个进程重启复读。检查八张新增表、原件内容、两次运行的对应关系和报告总数。真实实例的升级与回退需要同一时间点的库、工件、配置副本，先在独立目标恢复验证。
+
+## 周报的统计范围
+
+选择「近 7 期」时，持续监控按有记录的最近七个不同统计期汇总。缺数保留为质量问题，不用更早的读数填空。对比均值取前七期同一对象的有效读数。单次检查按近七天的封存时间列出。跨期未闭环的异常仍会提示，现场确认后尚未恢复的异常也会保留。已恢复和已确认是两个独立状态。
+
+通过接口复查指定区间时，同时传入 `start_period` 和 `end_period`，如 `GET /api/monitoring/reports/weekly?start_period=2026-11-23&end_period=2026-11-30`。两端日期都包含，最多 90 天，此时忽略 `days`。单次检查按目标日期筛选，持续监控的事件按最近统计期归入区间，复核状态为当前状态。切换跟踪版本后，有效观察只统计当前版本。追加 `&format=markdown` 可下载相同范围的报告。

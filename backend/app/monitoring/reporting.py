@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import desc, func, select
@@ -32,7 +32,7 @@ def _r2(v: float | None) -> float | None:
     return round(float(v), 2) if v is not None else None
 
 
-def _current_observations(watch_ids: list[str], periods: int):
+def _current_observations(watch_ids: list[str], periods: int, *, through: str | None = None):
     # Bound each series separately. A high-volume watch or per-object series
     # must not push the latest results of other watches out of the briefing.
     obs = MetricObservation
@@ -47,6 +47,7 @@ def _current_observations(watch_ids: list[str], periods: int):
             obs.watch_id.in_(watch_ids),
             obs.version == func.coalesce(MetricWatch.active_version, MetricWatch.latest_version),
             obs.is_replay.is_(False),
+            obs.period_end <= through if through else True,
             obs.is_superseded.is_(False),
         )
         .subquery()
@@ -351,6 +352,7 @@ async def build_weekly_report(
     session: AsyncSession,
     *,
     days: int = 7,
+    window: tuple[date, date] | None = None,
     metric_key: str | None = None,
     owner_filter: str | None = None,
     principal: Any = None,
@@ -361,7 +363,11 @@ async def build_weekly_report(
 
     now = utcnow()
     eff_days = max(1, min(int(days or 7), 90))
+    if window:
+        eff_days = (window[1] - window[0]).days + 1
     since_dt = now - timedelta(days=eff_days)
+    period_from = (window[0] if window else since_dt.date()).isoformat()
+    period_to = (window[1] if window else now.date()).isoformat()
 
     w_stmt = select(MetricWatch).where(MetricWatch.state != "archived")
     if metric_key:
@@ -380,7 +386,7 @@ async def build_weekly_report(
     # Key ownership is filtered before taking the 30 visible standalone reports.
     stmt = (select(Artifact.run_id, func.max(Artifact.created_at).label("last_at"))
             .join(Run, Run.id == Artifact.run_id)
-            .where(Artifact.kind == "diagnosis_report", Artifact.created_at >= since_dt,
+            .where(Artifact.kind == "diagnosis_report", Artifact.created_at >= since_dt if not window else True,
                    ~select(MetricObservation.id).where(MetricObservation.diagnosis_run_id == Artifact.run_id).exists())
             .group_by(Artifact.run_id).order_by(desc("last_at"), Artifact.run_id))
     single_checks = []
@@ -390,6 +396,8 @@ async def build_weekly_report(
         for rid, created in page:
             rep = await visible_report(session, rid, principal)
             if not rep or (metric_key and rep.get("metric_key") != metric_key):
+                continue
+            if window and not period_from <= str(rep.get("target_period") or "") <= period_to:
                 continue
             single_checks.append((rid, {**rep, "_created_at": created}))
             if len(single_checks) == 30:
@@ -449,7 +457,7 @@ async def build_weekly_report(
             empty_md = "# 经营分析周报\n\n当前周期内暂无已配置的指标监控任务或单次检查归因记录。"
         else:
             md_s = [
-                f"# AgentLab 经营分析周报（{since_dt.date().isoformat()} ~ {now.date().isoformat()}）",
+                f"# AgentLab 经营分析周报（{period_from} ~ {period_to}）",
                 f"- **生成时间**：{now.strftime('%Y-%m-%d %H:%M UTC')}",
                 f"- **已封存单次检查与归因单**：{len(standalone_checks)} 条（当前尚未配置持续监控任务）",
                 "",
@@ -469,8 +477,8 @@ async def build_weekly_report(
         return {
             "generated_at": now.isoformat(),
             "window_days": eff_days,
-            "period_from": since_dt.date().isoformat(),
-            "period_to": now.date().isoformat(),
+            "period_from": period_from,
+            "period_to": period_to,
             "overall_changes": [],
             "core_anomalies": [],
             "standalone_checks": standalone_checks,
@@ -484,12 +492,17 @@ async def build_weekly_report(
             "markdown": empty_md,
         }
 
-    obs_rows = list(await session.scalars(_current_observations(watch_ids, max(30, 2 * eff_days))))
+    # Use the same distinct business periods for the heading, counters and
+    # averages. Missing values must not pull an older measurement into either window.
+    history = list(await session.scalars(_current_observations(
+        watch_ids, 2 * eff_days, through=period_to if window else None,
+    )))
     # Weekly history retains genuine recoveries and reviews across version
     # switches. A correction with zero valid breaches is never a recovery.
     inc_rows = list(await session.scalars(
         select(MetricIncident)
         .where(MetricIncident.watch_id.in_(watch_ids), MetricIncident.state != "retracted")
+        .where(MetricIncident.latest_period.between(period_from, period_to) if window else True)
         .order_by(desc(MetricIncident.last_seen_at))
         .limit(200)
     ))
@@ -497,14 +510,27 @@ async def build_weekly_report(
         session, metric_key=metric_key, owner_filter=owner_filter, principal=principal, limit=100,
     ))["items"]
 
-    # Determine effective report calendar window from real observations
-    all_periods = sorted({o.period_end for o in obs_rows if o.period_end})
-    if all_periods:
-        period_to = all_periods[-1]
-        period_from = all_periods[max(0, len(all_periods) - eff_days)]
+    periods = sorted({o.period_end for o in history if o.period_end})
+    if not periods:
+        # An activated revision may not have observations yet. Older incidents
+        # and their recoveries still belong to their original reporting periods.
+        periods = sorted({inc.latest_period for inc in inc_rows if inc.latest_period})
+    if window:
+        prior_from = date.fromordinal(max(1, window[0].toordinal() - eff_days)).isoformat()
+        prior_periods = {p for p in periods if prior_from <= p < period_from}
+        current_periods = {p for p in periods if period_from <= p <= period_to}
+        scope_note = "持续监控按指定统计期汇总，单次检查按目标期列出。复核状态为当前状态。"
     else:
-        period_from = since_dt.date().isoformat()
-        period_to = now.date().isoformat()
+        current_periods = set(periods[-eff_days:])
+        prior_periods = set(periods[-2 * eff_days:-eff_days])
+        if current_periods:
+            period_from, period_to = min(current_periods), max(current_periods)
+        scope_note = f"持续监控按最近 {eff_days} 个统计期汇总。单次检查按近 {eff_days} 天的封存时间列出，待闭环事项包含前期遗留。"
+    obs_rows = [o for o in history if o.period_end in current_periods]
+    prior_values: dict[tuple[str, str], list[float]] = {}
+    for o in history:
+        if o.period_end in prior_periods and o.metric_value is not None:
+            prior_values.setdefault((o.watch_id, o.scope_hash), []).append(float(o.metric_value))
 
     # 1. Overall changes per watch
     obs_by_watch: dict[str, list[MetricObservation]] = {}
@@ -521,8 +547,8 @@ async def build_weekly_report(
             float(o.metric_value) for o in w_obs
             if o.scope_hash == latest_o.scope_hash and o.metric_value is not None
         ]
-        recent_slice = valid_vals[-eff_days:]
-        prior_slice = valid_vals[-(eff_days * 2) : -eff_days] if len(valid_vals) > eff_days else []
+        recent_slice = valid_vals
+        prior_slice = prior_values.get((w.id, latest_o.scope_hash), [])
         avg_recent = (sum(recent_slice) / len(recent_slice)) if recent_slice else None
         avg_prior = (sum(prior_slice) / len(prior_slice)) if prior_slice else None
         overall_changes.append({
@@ -554,12 +580,19 @@ async def build_weekly_report(
 
     for inc in inc_rows:
         w = watch_by_id.get(inc.watch_id)
+        in_window = period_from <= inc.latest_period <= period_to
+        outstanding = w and inc.watch_version == (w.active_version or w.latest_version) and (
+            _active_incident(inc) or (inc.resolution_state == "unverified" and inc.state != "closed")
+        )
+        if not in_window and not outstanding:
+            continue
         linked_rep = await visible_report(session, inc.latest_diagnosis_run_id, principal)
         fc = dict((linked_rep or {}).get("fact_card") or {})
         linked_cs = dict(linked_rep.get("check_sheet") or {}) if isinstance(linked_rep, dict) else {}
-        watch_inc_counter[inc.watch_id] += 1
+        if in_window:
+            watch_inc_counter[inc.watch_id] += 1
         top_c = str(fc.get("top_contributor") or "").strip()
-        if top_c and "无" not in top_c:
+        if in_window and top_c and "无" not in top_c:
             factor_counter[top_c] += 1
         clues = [c for c in (fc.get("related_event_clues") or []) if isinstance(c, dict)]
         clue_summaries: list[str] = []
@@ -609,12 +642,11 @@ async def build_weekly_report(
             "incomplete_event_evidence_count": len(incomp_ev),
             "link": f"/monitoring/incidents/{inc.id}",
         }
-        core_anomalies.append(entry)
-        if inc.metric_recovered:
-            recovered_incidents.append(entry)
-        if w and inc.watch_version == (w.active_version or w.latest_version) and (
-            _active_incident(inc) or (inc.resolution_state == "unverified" and inc.state != "closed")
-        ):
+        if in_window:
+            core_anomalies.append(entry)
+            if inc.metric_recovered:
+                recovered_incidents.append(entry)
+        if outstanding:
             unresolved_items.append(entry)
 
     # Also include authorized standalone single-shot checks not already referenced by an incident!
@@ -669,16 +701,19 @@ async def build_weekly_report(
         })
 
     top_impact_factors = [{"factor": k, "incident_count": v} for k, v in factor_counter.most_common(6)]
+    # Episode occurrence_count spans its entire lifetime. Count only effective
+    # breach observations in the requested period for the recurrence summary.
+    occurrences = Counter(o.watch_id for o in obs_rows if o.breached)
     recurring_issues = [
         {
             "watch_id": wid,
             "watch_name": watch_by_id[wid].name if wid in watch_by_id else wid,
             "metric_key": watch_by_id[wid].metric_key if wid in watch_by_id else "",
             "incident_count": cnt,
-            "total_occurrences": sum(i.occurrence_count for i in inc_rows if i.watch_id == wid),
+            "total_occurrences": occurrences[wid],
         }
         for wid, cnt in watch_inc_counter.items()
-        if cnt >= 2 or sum(i.occurrence_count for i in inc_rows if i.watch_id == wid) >= 3
+        if cnt >= 2 or occurrences[wid] >= 3
     ]
 
     # 3. Data quality issues
@@ -698,6 +733,7 @@ async def build_weekly_report(
     ][:20]
 
     # 4. Improvement tracking from structured human reviews
+    tracked_ids = {item["incident_id"] for item in core_anomalies + unresolved_items}
     improvement_tracking = [
         {
             "incident_id": r["incident_id"],
@@ -713,7 +749,9 @@ async def build_weekly_report(
             "link": f"/monitoring/incidents/{r['incident_id']}",
         }
         for r in review_rows
-        if r["improvement_action"] or r["root_cause_note"] or r["data_issue_flag"] or r["action"] in ("confirm", "reject")
+        if r["incident_id"] in tracked_ids and (
+            r["improvement_action"] or r["root_cause_note"] or r["data_issue_flag"] or r["action"] in ("confirm", "reject")
+        )
     ][:15]
 
     # 5. Next period focus suggestions
@@ -743,6 +781,7 @@ async def build_weekly_report(
     md_lines: list[str] = [
         f"# AgentLab 经营分析周报（{period_from} ~ {period_to}）",
         f"- **生成时间**：{now.strftime('%Y-%m-%d %H:%M UTC')}",
+        f"- {scope_note}",
         f"- **覆盖监控任务**：{len(watches)} 项 ｜ **本周期异常事件**：{len(core_anomalies)} 条 ｜ **已恢复**：{len(recovered_incidents)} 条 ｜ **待闭环/未复核**：{len(unresolved_items)} 条 ｜ **数据质量问题**：{len(data_quality_issues)} 条",
         "",
         "## 1. 本周期整体指标变化",
@@ -805,8 +844,10 @@ async def build_weekly_report(
     if data_quality_issues:
         for dq in data_quality_issues[:10]:
             md_lines.append(f"- `{dq['period']}` **{dq['watch_name']}** [`{dq['gate_status']}`]：{dq['reason']}")
+    elif obs_rows:
+        md_lines.append("- 本周期有效观察中没有数据质量阻断记录。")
     else:
-        md_lines.append("- 本周期所有检查均通过数据质量门禁。")
+        md_lines.append("- 本周期没有可供判断的有效观察记录。")
 
     md_lines.append("\n## 6. 改善措施与人工复核跟踪")
     if improvement_tracking:
