@@ -41,12 +41,17 @@ def instruction(scope: Mapping[str, Any]) -> str:
     group = "按问题中的业务维度统计"
     if grain:
         group = "group_by_date=false，不得拆日" if grain == "total" else f"group_by_date=true，time_grain={grain}"
+    metric_rule = ""
+    if scope.get("metric_key"):
+        metric_rule = (f"只用 metric_query 的指标 {scope['metric_key']}，不要改用自写查询、其他指标或知识库。"
+                       "沿用该口径的聚合、去重、单位和有效条件，不能自行增加过滤条件。")
     return (
         f"\n本次已确定的业务问题限定在 {start} 至 {end}（含首尾），{GRAINS.get(grain, group)}。"
         f"指标查询 date_from={start}、date_to={end}，{group}。"
         f"直接查询必须取业务日期 >= '{start}' 且 < '{next_day}'。"
         "只回答指定范围和粒度，优先级高于默认的补查建议。禁止额外查询其他时间、用最近有数日期替代、"
-        "自行按日拆分或增加比较。各期去重和比率要按指定粒度重新计算。没有数据时如实说明。"
+        "擅自改变分组或增加比较。各期去重和比率要按指定粒度重新计算。没有数据时如实说明。"
+        f"{metric_rule}"
         "使用业务名称回答，避免表名、字段或代码。"
     )
 
@@ -54,9 +59,13 @@ def instruction(scope: Mapping[str, Any]) -> str:
 def metric_parameters(scope: Mapping[str, Any]) -> dict[str, Any]:
     grain = scope["grain"]
     params = dict(date_from=scope["start"], date_to=scope["end"])
+    if scope.get("metric_key"):
+        params.update(metric=scope["metric_key"])
     if grain:
         params.update(group_by_date=grain != "total", group_by=[], time_grain=None if grain == "total" else grain,
                       compare_mode="none")
+        if grain != "total":
+            params.update(limit=1000)
     return params
 
 
@@ -67,6 +76,8 @@ def sql_mismatch(sql: str, source: Any, entries: Mapping[str, Any], scope: Mappi
     from app.data.names import name_key
     from app.data.sqlcheck import dialect_of
 
+    if scope.get("metric_id"):
+        return "已指定标准指标，请使用指标工具。"
     column = None
     query = coverage._parse(sql, dialect_of(source.kind))
     source_clause = query.args.get("from_") if query is not None else None

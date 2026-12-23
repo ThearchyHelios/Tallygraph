@@ -145,6 +145,7 @@ class ChatDriver(TurnDriver):
         self.period = meaning.question_period(question, meaning.business_day(
             (getattr(execution, "request", None) or {}).get("anchor_ms")))
         self.question_scope = meaning.bounds(self.period)
+        self.published_ops: list[dict[str, Any]] | None = None
         self._thinking = ""
         self._thinking_at = time.monotonic()
         #: 最近一次落库的心跳的阶段：同一阶段接着的心跳不落库（on_op）
@@ -193,6 +194,28 @@ class ChatDriver(TurnDriver):
         self._thinking_at = time.monotonic()
 
     async def _generate(self, instruction: str, base_graph: dict[str, Any] | None) -> tuple[list[dict[str, Any]], str | None]:
+        if self.published_ops is not None:
+            ops, self.published_ops = self.published_ops, None
+            for op in ops:
+                await self.on_op(op)
+            return ops, None
+        if self.question_scope.get("metric_id") and self.question_scope.get("grain"):
+            # A generated workflow can omit its report entirely. A confirmed
+            # single-metric lookup keeps the cited report and the deep review.
+            from app.api.deps import restricted
+            from app.chat.direct import build_direct_graph
+            from app.chat.grounding import ground_question
+            from app.db.base import SessionLocal
+
+            async with SessionLocal() as session:
+                bundle = await ground_question(session, self.question, datasource_ids=self.datasource_ids,
+                                               history_text="", restricted=restricted())
+            graph = build_direct_graph(bundle=bundle, metric_only=True)
+            agent = next(node for node in graph["nodes"] if node["type"] == "agent")
+            agent["data"]["label"] = "核对指标口径"
+            final = {"op": "final", "graph": graph, "autorun": True, "explanation": "按已确认的指标及日期取数并复核"}
+            await self.on_op(final)
+            return [final], None
         self._beat_phase = None   # 每一次生成从头算：第一拍心跳照落（页面按它画「规划」那一行）
         try:
             return await super()._generate(instruction, base_graph)
@@ -227,7 +250,8 @@ class ChatDriver(TurnDriver):
         from app.engine.launch import LaunchRefused
         from app.chat.optimization import prepare
 
-        graph = prepare(graph, self.question)
+        if not self.question_scope.get("metric_id"):
+            graph = prepare(graph, self.question)
 
         args: dict[str, Any] = {"graph": graph, "actor": self.execution.actor, "origin_kind": "chat",
                                 "origin": {"conversation_id": self.execution.conversation_id,
@@ -247,6 +271,8 @@ class ChatDriver(TurnDriver):
 
         if self.question_scope:
             args["options"] = {**(args.get("options") or {}), OPTION: self.question_scope}
+            if self.question_scope.get("metric_id"):
+                args["options"]["metric_question"] = self.question
         return args
 
     async def _launch(self, graph: dict[str, Any], payload: dict[str, Any] | None = None) -> str | None:
@@ -464,13 +490,15 @@ class ChatTurnExecution(runtime.JobRun):
         retry = self.mode in AUTO_RETRY_MODES
         graph = row.graph if policy.has_nodes(row.graph) else None
         if not self.request.get("follow"):
-            if driver.period.reason:
-                driver.turn.path = "asked"
-                driver.turn.asked = {"question": driver.period.reason, "options": list(driver.period.options)}
+            if self.mode in ("ask", "retry", "escalate") and await self._published(driver):
+                await self._conclude()
+                return
+            if await self._needs_choice(driver):
                 await self._conclude()
                 return
             if driver.question_scope:
-                await self.save(meta={"questionScope": driver.question_scope})
+                public = {k: v for k, v in driver.question_scope.items() if k not in ("metric_key", "metric_id")}
+                await self.save(meta={"questionScope": public})
         if self.request.get("follow") and job.run_id:
             # 接着等这次运行（继续运行、接着收尾、服务重启后接手）：自动重来的规矩照这一轮原来的方式
             await driver.drive(run_id=job.run_id, retry=retry)
@@ -485,6 +513,54 @@ class ChatTurnExecution(runtime.JobRun):
         else:
             await driver.drive()
         await self._conclude()
+
+    async def _published(self, driver: ChatDriver) -> bool:
+        """Use the approved implementation in either mode, including refusals."""
+        from fastapi import HTTPException
+
+        from app.api.copilot import GenerateIn, _auto_route_ops
+
+        # Fixed definitions match only the business question, never retry
+        # instructions, previous graphs or a generated calendar hint.
+        payload = GenerateIn(instruction=driver.question, question=driver.question, intent="answer",
+                             conversation_id=self.conversation_id, turn_id=self.turn_id,
+                             datasource_ids=driver.datasource_ids or None)
+        try:
+            ops = await _auto_route_ops(payload)
+        except HTTPException as exc:
+            driver.refusal = exc
+            driver.turn.path = "build_failed"
+            return True
+        if ops is None:
+            return False
+        driver.question_scope = {}
+        driver.published_ops = ops
+        await ChatDriver.drive(driver)
+        return True
+
+    async def _needs_choice(self, driver: ChatDriver) -> bool:
+        from app.chat import metric_choice
+        from app.db.base import SessionLocal
+
+        if driver.period.reason:
+            driver.turn.path = "asked"
+            driver.turn.asked = {"question": driver.period.reason, "options": list(driver.period.options)}
+            return True
+        if not driver.question_scope:
+            return False
+        async with SessionLocal() as session:
+            choice = await metric_choice.choose(session, driver.question, driver.datasource_ids)
+        if choice.question:
+            driver.turn.path = "asked"
+            driver.turn.asked = {"question": choice.question, "options": list(choice.options)}
+            return True
+        if choice.metric and (driver.period.grain or "标准指标" in driver.question):
+            if not choice.metric.date_column:
+                driver.turn.path = "asked"
+                driver.turn.asked = {"question": "这个指标没有确认业务日期，请选择带日期口径的指标。"}
+                return True
+            driver.question_scope = metric_choice.bind(driver.question_scope, choice.metric)
+        return False
 
     async def _conclude(self) -> None:
         """按这一轮的结局写那一行、发 end、任务记成功。"""

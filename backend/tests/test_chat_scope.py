@@ -57,7 +57,7 @@ async def test_wrong_model_arguments_and_prose_cannot_override_a_confirmed_windo
             if any(isinstance(m, ToolMessage) for m in messages):
                 return AIMessage(content="上月按年合计 9999，另有 3 笔尚未入账。")
             return AIMessage(content="", tool_calls=[dict(name="metric_query", id="wrong-date",
-                args=dict(metric="valid_visits", date_from="2026-01-01", date_to="2026-01-31",
+                args=dict(metric="wrong_metric", limit=1, date_from="2026-01-01", date_to="2026-01-31",
                           group_by_date=grain == "total", time_grain="month"))])
 
         monkeypatch.setattr(mock_model.MockChatModel, "_decide", decide)
@@ -72,7 +72,11 @@ async def test_wrong_model_arguments_and_prose_cannot_override_a_confirmed_windo
             run = await session.get(Run, turn.run_id)
             assert run.status == "succeeded"
             scope = dict(start="2026-11-09", end="2026-11-10", grain=grain)
-            assert turn.meta["questionScope"] == run.options[meaning.OPTION] == scope
+            public = {**scope, "metric_version": 1, "metric_name": "有效到访量", "unit": "人次"}
+            assert turn.meta["questionScope"] == public
+            assert run.options[meaning.OPTION] == {
+                **public, "metric_id": metric.json()["metric"]["id"], "metric_key": "valid_visits",
+            }
             shot, = (await session.scalars(select(Artifact).where(
                 Artifact.run_id == turn.run_id, Artifact.kind == "query_snapshot"))).all()
             actual = load(shot.id)
@@ -106,5 +110,80 @@ async def test_missing_sql_bounds_never_create_evidence_or_publish_the_model_gue
             assert not turn.meta.get("queries")
             assert not await session.scalar(select(Artifact.id).where(
                 Artifact.run_id == turn.run_id, Artifact.kind == "query_snapshot"))
+    finally:
+        await drop_source(fx["id"])
+
+
+def test_metric_aliases_respect_nested_names_and_complete_ascii_tokens():
+    from app.chat.metric_choice import mentions, unrequested_filter
+
+    net = SimpleNamespace(id="net", name="净收入", key="net", aliases=["收入", "ARPU"])
+    gross = SimpleNamespace(id="gross", name="含税收入", key="gross", aliases=["收入"])
+    rows = [gross, net]
+    assert mentions("上月收入多少？", rows) == rows
+    assert mentions("净收入一共多少", rows) == [net]
+    assert mentions("ARPU的值", rows) == [net]
+    assert not mentions("internet不是ARPU_new", rows)
+    assert not mentions("含税收入和净收入", rows)
+    assert unrequested_filter({"city": "杭州"}, "上月收入一共多少？")
+    assert unrequested_filter({"area": "W1"}, "W11 收入")
+    assert not unrequested_filter({"city": ["杭州", "苏州"]}, "杭州和苏州的收入")
+
+
+async def test_hidden_metrics_and_outdated_revisions_cannot_be_selected(client, tmp_path, monkeypatch):
+    from app.chat import metric_choice
+    from app.api import deps
+    from app.db.models_metrics import SemanticMetric
+
+    fx = await _create_park_fixture(tmp_path)
+    try:
+        for key, name in [("opted", "受邀参与人数"), ("joined", "已到场人数")]:
+            response = await client.post("/api/semantic-metrics", json={
+                "key": key, "name": name, "aliases": ["参与人数"], "source_id": fx["id"], "unit": "人",
+                "table_name": "park_traffic_daily", "sql_expression": "SUM(net_visitors)",
+                "date_column": "stat_date",
+            })
+            assert response.status_code == 201
+        async with SessionLocal() as session:
+            rows = (await session.scalars(select(SemanticMetric).where(SemanticMetric.source_id == fx['id']))).all()
+            choice = await metric_choice.choose(session, "参与人数", [])
+            assert set(choice.options) == {r.name for r in rows}
+            assert choice.metric is None and len(choice.candidates) == 2
+            row = rows[0]
+            key = (row.id, row.version)
+            assert (await metric_choice.choose(session, "参与人数", [], selected=key)).metric == row
+            assert (await metric_choice.choose(session, "参与人数", ["other"], selected=key)).metric is None
+            assert (await metric_choice.choose(session, "参与人数", [], selected=(row.id, 42))).metric is None
+
+            async def denied(*args):
+                return set()
+
+            monkeypatch.setattr(deps, "restricted", lambda: True)
+            monkeypatch.setattr(metric_choice, "authorized_metric_source_ids", denied)
+            for selected in [None, key]:
+                result = await metric_choice.choose(session, "参与人数", [], selected=selected)
+                assert result.question == metric_choice.UNAVAILABLE and not result.options and not result.metric
+    finally:
+        await drop_source(fx["id"])
+
+
+async def test_metric_template_must_apply_the_window_and_cannot_truncate_a_series(client, tmp_path):
+    from app.tools.metrics import run_metric_query
+    from app.tools.registry import ToolContext
+
+    fx = await _create_park_fixture(tmp_path)
+    try:
+        reply = await client.post("/api/semantic-metrics", json={
+            "key": "visits", "name": "参与人次", "source_id": fx["id"], "unit": "人次",
+            "table_name": "park_traffic_daily", "date_column": "stat_date",
+            "calc_mode": "sql_template", "sql_expression": "SUM(net_visitors)",
+            "sql_template": "SELECT {{select_dims}} SUM(net_visitors) AS visits FROM park_traffic_daily {{group_by}}",
+        })
+        assert reply.is_success, reply.text
+        scope = dict(start="2026-11-09", end="2026-11-10", grain="total")
+        ctx = ToolContext(run_options={meaning.OPTION: scope})
+        assert "无法验证指标模板" in await run_metric_query(ctx, "visits")
+        scope.update(start="2025-01-01", grain="hour")
+        assert "时间分组过多" in await run_metric_query(ctx, "visits", limit=1)
     finally:
         await drop_source(fx["id"])

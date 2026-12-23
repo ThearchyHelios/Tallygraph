@@ -1217,46 +1217,136 @@ def period_answer(scope: Mapping[str, Any], catalog: dict[str, Any], masks: dict
     Keep values as cell markers through the normal masking, binding and sealing path.
     Separate business groups and multi-measure analyses still use the report writer.
     """
+    from datetime import date, timedelta
+
     from app.chat.meaning import GRAINS, OPTION
+    from app.chat.query_period import period_count
+    from app.engine import cell_format
+    from app.engine.evidence import RenderError, render_cell
 
     if not scope.get("grain"):
         return None
+    unverified = "无法核对指定指标与查询结果，暂时无法给出数值。" if scope.get("metric_id") else None
     queries = _load_query_infos(catalog, masks)
-    if len(queries) != 1:
-        return None
-    info, = queries.values()
+    if len({info.artifact for info in queries.values()}) != 1:
+        return unverified
+    info = next(iter(queries.values()))
     snap = load_artifact(info.artifact)
     actual = snap.get(OPTION) or {}
     if not actual.get("metric_id") or any(actual.get(k) != v for k, v in scope.items()):
-        return None
+        return unverified
     start, end, grain = scope["start"], scope["end"], scope["grain"]
     parts = 1 if grain == "total" else 2
     if len(info.columns) != parts:
-        return None
+        return unverified
     label = re.sub(r"[^\w \-（）()·]", "", actual["metric_name"]) or "指标"
-    unit = re.sub(r"[^\w%‰/]", "", actual.get("unit", ""))
+    unit = re.sub(r"[^\w%‰/]", "", (actual.get("unit") or "").replace("％", "%"))
     header = f"{label}（{start} 至 {end}，{GRAINS[grain]}）"
+    if (snap.get("masked_whole") or snap.get("masked_cells")
+            or any(c.lower() in info.masked_lower for c in info.columns)):
+        return header + "结果受权限保护。"
     if info.truncated or (parts == 1 and len(info.rows) > 1):
         return header + "未能获取完整结果，请缩小范围后重试。"
     if not info.rows or not any(row and row[-1] is not None for row in info.rows):
         return header + "暂无数据。"
-    if (snap.get("masked_whole") or snap.get("masked_cells")
-            or any(c.lower() in info.masked_lower for c in info.columns)):
-        return header + "结果受权限保护。"
     column = info.columns[-1]
     if not re.fullmatch(r"[\w\u4e00-\u9fff]+", column):
-        return None
+        return unverified
+
+    # COUNT、COALESCE 可能在整段没有源记录的情况下返回 0。只使用当前列、
+    # 当前窗口的缺口，不把底表名、物理列名或未经遮罩的诊断原文带进答案。
+    first, last = date.fromisoformat(start), date.fromisoformat(end)
+    gaps: list[tuple[date, date]] = []
+    for gap in snap.get("no_data") or []:
+        if not isinstance(gap, Mapping):
+            continue
+        columns = gap.get("columns") or []
+        if columns and column.casefold() not in {str(c).strip().casefold() for c in columns}:
+            continue
+        try:
+            lo, hi = gap.get("window") or (start, end)
+            left = max(first, date.fromisoformat(lo or start))
+            right = min(last, date.fromisoformat(hi or end))
+        except (TypeError, ValueError):
+            return header + "无法确认数据覆盖范围。"
+        if left <= right:
+            gaps.append((left, right))
+    if (first, last) in gaps:
+        return header + "暂无数据。"
+    if parts == 1 and gaps:
+        return header + "部分日期暂无数据，无法确认整个区间的合计。"
+
+    # 只根据实际 SQL 的计算表达式确认百分比刻度，预存列不能按值的大小推断。
+    conversion = ""
+    if unit == "%":
+        tree = cell_format._parse_any(info.sql)
+        scaled = cell_format._sql_percent_scale(column, tree, cell_format._collect_ctes(tree)) if tree else None
+        if scaled is False:
+            conversion, unit = "|pct", ""
+        elif scaled is None:
+            unit = "（百分比刻度未确认，展示原值）"
 
     def value(index: int) -> str:
         if info.rows[index][-1] is None:
             return "暂无数据"
-        return f"[[v:{info.alias}.r{index}.{column}]] {unit}".rstrip()
+        ref = f"{info.alias}.r{index}.{column}"
+        if conversion:
+            try:
+                render_cell(info.rows[index][-1], "pct", kind=info.kinds[-1])
+            except RenderError:  # 极小的非零比率不能按 |pct 舍入成零。
+                return f"[[v:{ref}]]（原始比率）"
+        suffix = unit if unit in ("%", "‰") or unit.startswith("（") else f" {unit}".rstrip()
+        return f"[[v:{ref}{conversion}]]{suffix}"
 
     if parts == 1:
         return f"{header}为 {value(0)}。"
+
+    def bucket(day: date) -> date:
+        if grain == "week":
+            return day - timedelta(days=day.weekday())
+        if grain in ("year", "quarter", "month"):
+            size = {"year": 12, "quarter": 3, "month": 1}[grain]
+            return day.replace(month=day.month - (day.month - 1) % size, day=1)
+        return day
+
     lines = [header, "", "| 期间起点 | " + label + " |", "| --- | ---: |"]
+    seen = set()
     for i, row in enumerate(info.rows):
-        if len(row) != 2 or not re.fullmatch(r"\d{4}(?:-(?:\d{2}|Q[1-4]))?(?:-\d{2})?(?:[ T]\d{2}:00(?::00)?)?", str(row[0])):
-            return None
-        lines.append(f"| {row[0]} | {value(i)} |")
+        if len(row) != 2:
+            return unverified
+        axis = str(row[0])
+        day, hour = axis, None
+        if grain == "year":
+            day = axis + "-01-01"
+        elif grain == "quarter":
+            quarter = re.fullmatch(r"(\d{4})-Q([1-4])", axis)
+            if not quarter:
+                return unverified
+            day = f"{quarter[1]}-{int(quarter[2]) * 3 - 2:02d}-01"
+        elif grain == "month":
+            day = axis + "-01"
+        elif grain == "hour":
+            stamp = re.fullmatch(r"(\d{4}-\d{2}-\d{2})[ T]([01]\d|2[0-3]):00(?::00)?", axis)
+            if not stamp:
+                return unverified
+            day, hour = stamp.groups()
+        try:
+            when = date.fromisoformat(day)
+        except ValueError:
+            return unverified
+        key = (when, hour)
+        if day != when.isoformat() or key in seen or when != bucket(when) or not bucket(first) <= when <= bucket(last):
+            return unverified
+        seen.add(key)
+        missing = any(bucket(lo) <= when <= bucket(hi) for lo, hi in gaps)
+        if missing:
+            shown = "暂无数据" if grain in ("hour", "day") else "数据不完整"
+        else:
+            shown = value(i)
+        # 年份单独出现时不能让裸数字绑定把它当作指标引用，渲染成「2,026」。
+        if grain in ("year", "quarter"):
+            axis = axis[:4] + "年" + axis[5:]
+        lines.append(f"| {axis} | {shown} |")
+    if len(seen) < period_count(first, last, grain):
+        lines.extend(["", "部分时段未返回记录，未按零补齐。"])
     return "\n".join(lines)

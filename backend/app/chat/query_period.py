@@ -159,7 +159,7 @@ def _group_key(expr: exp.Expression, outputs: list[exp.Expression], column: str)
     return expr
 
 
-def _period_count(start: date, end: date, grain: str) -> int:
+def period_count(start: date, end: date, grain: str) -> int:
     """包括起止日所在的不完整周/月，周一为每周第一天。"""
     days = (end - start).days + 1
     if grain == "hour":
@@ -205,7 +205,7 @@ def _grouping(query: exp.Select, column: str, read: str, start: date | None, end
         return tip
     limit = query.args.get("limit")
     if limit:
-        needed = _period_count(start, end, grain) if start and end else 2
+        needed = period_count(start, end, grain) if start and end else 2
         if not limit.expression or not limit.expression.is_int or int(limit.expression.this) < needed:
             return "请返回整个范围内的各期数据，行数限制可能截断查询结果。"
     return ""

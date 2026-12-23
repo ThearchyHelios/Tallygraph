@@ -358,3 +358,24 @@ async def test_changed_source_cannot_be_implemented_as_the_old_definition(client
     res = await client.post(f"/api/ledger/drafts/{draft_id}/implement",
                             json={"selected": [item["id"]], "datasource_id": "unused"})
     assert res.status_code == 409 and "原文已更新" in res.text
+
+
+@pytest.mark.parametrize("depth", ["fast", "deep"])
+async def test_chat_entry_uses_published_question_semantics_before_exploration(oee_asset, client, depth):
+    from app.chat import job
+    from app.db.models import ConversationTurn
+
+    conversation = (await client.post("/api/conversations", json={"kind": "chat", "title": "已发布定义"})).json()
+    result = await client.post("/api/chat/turns", json={
+        "conversation_id": conversation["id"], "depth": depth, "question": "给我昨天 P100 的 OEE",
+    })
+    assert result.status_code == 202, result.text
+    tid = result.json()["turn_id"]
+    await job.manager.wait(tid, timeout=30)
+    async with SessionLocal() as session:
+        turn = await session.get(ConversationTurn, tid)
+        assert turn.status == "done" and turn.run_id, turn.error
+        run = await session.get(Run, turn.run_id)
+        assert run.origin["service"] == "querycore"
+        assert run.input == {"start": "2026-11-09", "end": "2026-11-10", "plant": "P100"}
+        assert "40" in turn.answer

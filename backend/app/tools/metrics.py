@@ -123,6 +123,13 @@ async def run_metric_query(
         if scope.get("grain"):
             group_by_date, time_grain = params["group_by_date"], params["time_grain"]
             group_by, compare_mode = params["group_by"], params["compare_mode"]
+            limit = params.get("limit", limit)
+            if group_by_date:
+                from app.chat.query_period import period_count
+                from datetime import date
+
+                if period_count(date.fromisoformat(date_from), date.fromisoformat(date_to), time_grain) > limit:
+                    return "查询失败：时间分组过多，请缩短查询范围或改用更粗的统计粒度。"
     async with SessionLocal() as session:
         from app.auth.chat_policy import restricted_actor
 
@@ -134,11 +141,20 @@ async def run_metric_query(
             permitted_source_ids = None
 
         try:
-            row = await get_metric(session, metric)
+            row = await get_metric(session, scope["metric_id"] if scope and scope.get("metric_id") else metric)
         except MetricNotFound as exc:
             return f"查询失败：{exc}"
         if permitted_source_ids is not None and row.source_id not in permitted_source_ids:
             return f"查询失败：没有权限访问语义指标「{metric}」（未获得对应应用或数据源授权）"
+        if scope and scope.get("metric_id") and (
+            row.id != scope["metric_id"] or row.version != scope["metric_version"]
+        ):
+            return "查询失败：指标口径已变更，请重新确认。"
+        if scope and scope.get("metric_id") and filters:
+            from app.chat.metric_choice import unrequested_filter
+
+            if unrequested_filter(filters, ctx.run_options.get("metric_question", "")):
+                return "查询失败：请勿添加用户没有指定的筛选条件。需要按业务名称筛选时请使用用户原话。"
         if row.status != "enabled":
             return f"查询失败：指标「{row.name}（{row.key}）」当前状态为 {row.status}，未启用"
         ds = await session.get(DataSource, row.source_id)
@@ -164,6 +180,16 @@ async def run_metric_query(
         except MetricInvalid as exc:
             return f"查询失败：{exc}"
 
+        if scope and row.calc_mode == "sql_template":
+            # A template can ignore the injected dates or group slots. Validate its
+            # compiled SELECT before attesting to the requested interval.
+            from app.chat.query_period import period_mismatch
+
+            issue = period_mismatch(sql, dialect=ds.kind, date_column=row.date_column,
+                                    start=scope["start"], end=scope["end"], grain=scope["grain"])
+            if issue:
+                return f"查询失败：无法验证指标模板的业务范围。{issue}"
+
         sub_ctx = ctx
         if sub_ctx.data_versions is Versions.UNSET and not sub_ctx.run_id:
             # 工具试用等非运行上下文默认读当前版本
@@ -171,6 +197,7 @@ async def run_metric_query(
         if scope:
             sub_ctx = replace(sub_ctx, extra={**sub_ctx.extra, meaning.COMPILED: {
                 "metric_id": row.id, "metric_name": row.name, "unit": row.unit or "",
+                "metric_version": row.version, "metric_key": row.key,
             }})
 
         query_tool_name = f"{QUERY_PREFIX}{ds.name}"

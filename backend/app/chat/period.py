@@ -152,7 +152,8 @@ def resolve_period(question: str, today: date) -> Period:
     if len(groups) == 1 and _TOTAL.search(text) and re.search(r"还是|或者|只要(?:一个)?总|只看总", text):
         groups.append("total")
     # 「各门店合计」「按地区统计总额」也会有合计字样，不能要求只有一行。
-    other_groups = re.search(r"各(?!自)|每个|每家|每条|按|分维度", _GROUP.sub("", text))
+    rest_text = re.sub(r"按(?:我有权限的|已授权的|确认的|已发布的)?(?:标准指标|标准口径|指标口径)", "", _GROUP.sub("", text))
+    other_groups = re.search(r"各(?!自)|每个|每家|每条|按(?!时|期|约|需|揭)|分维度", rest_text)
     grain = groups[0] if len(groups) == 1 and not other_groups else None
 
     def resolved(start: date | None = None, end: date | None = None) -> Period:

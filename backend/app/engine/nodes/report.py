@@ -731,7 +731,18 @@ def _messages(ctx: NodeContext, state: GraphState, writer: WriterCatalog, claims
     system = ctx.render_str(ctx.cfg("system", ""), state)
     instructions = ctx.render_str(ctx.cfg("instructions", ""), state).strip() \
         or "根据下面的证据写一份简洁的报告，先总后分。"
-    rules = f"{MARKER_RULES}\n{SEE_AND_CODE_RULES}\n{UNIT_RULE}\n{period_rule(run_today())}"
+    from app.chat.meaning import GRAINS, run_scope
+
+    scope = run_scope(ctx.run)
+    if scope.get("start") and scope.get("end"):
+        # 跨时区运行、次日重试时，问数已经按提问时的业务日期确定了起止日。
+        grain = GRAINS.get(scope.get("grain"), "按问题指定的维度统计")
+        dates = (f"只回答本轮确认的 {scope['start']} 至 {scope['end']}（含首尾），{grain}。"
+                 "相对日期以这个区间为准。区间内数据缺失或只覆盖部分日期时，请说明缺口，"
+                 "不要补零、推算完整区间的数值或改用最近有数据的日期。")
+    else:
+        dates = period_rule(run_today())
+    rules = f"{MARKER_RULES}\n{SEE_AND_CODE_RULES}\n{UNIT_RULE}\n{dates}"
     if analysis:
         rules = f"{rules}\n{analysis}"
     if writer.guarded:

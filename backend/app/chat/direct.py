@@ -77,6 +77,7 @@ def build_direct_graph(
     *,
     bundle: GroundingBundle,
     has_metrics: bool = True,
+    metric_only: bool = False,
 ) -> dict[str, Any]:
     """构建快速直查专用的确定性四节点执行图（input -> agent -> fast_report -> output，报告步 0 次模型调用）。"""
     from app.tools.registry import get_spec
@@ -90,7 +91,9 @@ def build_direct_graph(
         tools.append(METRIC_QUERY)
     candidate_count = max(len(sources), len(bundle.candidate_sources or []))
     has_fed_tool = False
-    if candidate_count >= 2:
+    from app.api.deps import restricted
+
+    if candidate_count >= 2 and not restricted():
         try:
             has_fed_tool = get_spec("db_federated_query") is not None
         except Exception:  # noqa: BLE001
@@ -100,6 +103,8 @@ def build_direct_graph(
     if has_fed_tool and "db_federated_query" not in tools:
         tools.append("db_federated_query")
     tools.extend(["calculator", "kb_search"])
+    if metric_only:
+        tools = [METRIC_QUERY]
 
     base_sys = DIRECT_SYSTEM_PROMPT.format(
         time_banner=_shanghai_time_banner(),
@@ -283,7 +288,8 @@ class DirectChatDriver(ChatDriver):
             self.grounding_summary = bundle.ui_summary
 
             # 2. 构建确定性直查图（含零延迟证据核验）并落库、推送预命中事件
-            direct_graph = build_direct_graph(bundle=bundle, has_metrics=bundle.has_enabled_metrics)
+            direct_graph = build_direct_graph(bundle=bundle, has_metrics=bundle.has_enabled_metrics,
+                                              metric_only=bool(self.question_scope.get("metric_id")))
             if instruction and instruction.strip() and instruction.strip() != self.question.strip():
                 # 用户点「重试本轮」且仍保持快速直查时，把重试提示附进用户 prompt
                 agent_node = next((n for n in direct_graph["nodes"] if n.get("type") == "agent"), None)
