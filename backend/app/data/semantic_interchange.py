@@ -24,6 +24,7 @@ from app.data.semantic_metrics import (
     TIME_GRAINS,
     MetricConflict,
     MetricInvalid,
+    _normalize_metric_payload,
     compile_metric_sql,
     create_metric,
     infer_aggregation_type,
@@ -42,7 +43,7 @@ INTERCHANGE_FORMATS = ("osi", "metricflow", "metricflow_yaml", "yaml")
 _DBT_REF_RE = re.compile(r"ref\(\s*['\"]([^'\"]+)['\"]\s*\)", re.IGNORECASE)
 _DBT_SOURCE_RE = re.compile(r"source\(\s*['\"][^'\"]+['\"]\s*,\s*['\"]([^'\"]+)['\"]\s*\)", re.IGNORECASE)
 _MF_DIM_JINJA_RE = re.compile(
-    r"\{\{\s*(?:Dimension|TimeDimension|Entity)\(\s*['\"]([^'\"]+)['\"](?:\s*,[^)]*)?\)\s*\}\}",
+    r"\{\{\s*(?:Dimension|TimeDimension|Entity)\(\s*['\"]([^'\"]+)['\"]\s*\)\s*\}\}",
     re.IGNORECASE,
 )
 _AGG_TO_METRICFLOW: dict[str, str] = {
@@ -80,36 +81,66 @@ def _extract_measure_expr(sql_expression: str) -> str:
     return clean or "1"
 
 
-def _clean_metricflow_filter(raw_filter: Any) -> str:
+def _conjunction(parts: Sequence[str]) -> str:
+    terms = [term for term in parts if term]
+    if len(terms) <= 1:
+        return terms[0] if terms else ""
+    return " AND ".join(f"({term})" for term in terms)
+
+
+def _clean_metricflow_filter(raw_filter: Any, model: Mapping[str, Any] | None = None) -> str:
     if raw_filter is None:
         return ""
     if isinstance(raw_filter, list):
-        parts = [_clean_metricflow_filter(item) for item in raw_filter]
-        return " AND ".join(p for p in parts if p)
+        parts = [_clean_metricflow_filter(item, model) for item in raw_filter]
+        if not all(parts):
+            raise MetricInvalid("筛选条件缺少有效的表达式", field="filter")
+        return _conjunction(parts)
     if isinstance(raw_filter, Mapping):
-        where_filters = raw_filter.get("where_filters")
-        if isinstance(where_filters, list):
-            parts = [
-                _clean_metricflow_filter(w.get("where_sql_template") if isinstance(w, Mapping) else w)
-                for w in where_filters
-            ]
-            return " AND ".join(p for p in parts if p)
-        if "where_sql_template" in raw_filter:
-            return _clean_metricflow_filter(raw_filter.get("where_sql_template"))
-        return ""
-
-    text = str(raw_filter).strip()
-    if not text:
-        return ""
+        if set(raw_filter) == {"where_filters"} and isinstance(raw_filter["where_filters"], list):
+            return _clean_metricflow_filter(raw_filter["where_filters"], model)
+        if (set(raw_filter) == {"where_sql_template"} and isinstance(raw_filter["where_sql_template"], str)
+                and raw_filter["where_sql_template"].strip()):
+            return _clean_metricflow_filter(raw_filter["where_sql_template"], model)
+        raise MetricInvalid("筛选条件格式无法准确转换，请核对条件表达式", field="filter")
+    if not isinstance(raw_filter, str):
+        raise MetricInvalid("筛选条件需要明确的表达式", field="filter")
 
     def _repl(match: re.Match[str]) -> str:
-        raw_ref = match.group(1).strip()
-        if "__" in raw_ref:
-            return raw_ref.split("__", 1)[1].strip()
-        return raw_ref
+        name = match[1].strip().split("__", 1)[-1].strip()
+        fields = [d for group in ("dimensions", "entities") for d in (model or {}).get(group) or []
+                  if isinstance(d, Mapping) and d.get("name") == name]
+        if len(fields) > 1:
+            raise MetricInvalid(f"筛选字段「{name}」存在多个定义", field="filter")
+        column = str(fields[0].get("expr") or name).strip() if fields else name
+        if not column.isidentifier():
+            raise MetricInvalid(f"无法确定筛选字段「{name}」的来源列", field="filter")
+        return column
 
-    cleaned = _MF_DIM_JINJA_RE.sub(_repl, text)
-    return re.sub(r"\s+", " ", cleaned).strip()
+    cleaned = _MF_DIM_JINJA_RE.sub(_repl, raw_filter.strip())
+    if "{{" in cleaned or "}}" in cleaned:
+        raise MetricInvalid("筛选模板包含无法准确转换的参数", field="filter")
+    return cleaned
+
+
+def _derived_formula(expression: str, aliases: Mapping[str, str]) -> str:
+    """Resolve only parsed operands, never names inside literals or other measures."""
+    import sqlglot
+    from sqlglot import exp
+
+    try:
+        tree = sqlglot.parse_one(expression)
+        columns = list(tree.find_all(exp.Column))
+        if {col.name for col in columns} != aliases.keys() or any(col.table for col in columns):
+            raise MetricInvalid("派生指标的度量与表达式不匹配", field="measure")
+        # Integer amounts and counts must yield the same quotient as a ratio measure.
+        for division in tree.find_all(exp.Div):
+            division.set("this", exp.Mul(this=exp.Paren(this=division.this), expression=exp.Literal.number("1.0")))
+            division.set("expression", exp.Nullif(this=division.expression, expression=exp.Literal.number(0)))
+        operands = {key: exp.Paren(this=sqlglot.parse_one(sql)) for key, sql in aliases.items()}
+        return tree.transform(lambda node: operands[node.name].copy() if isinstance(node, exp.Column) else node).sql()
+    except sqlglot.errors.SqlglotError as exc:
+        raise MetricInvalid("派生指标表达式无法解析", field="measure") from exc
 
 
 def _measure_to_sql(measure: Mapping[str, Any]) -> str:
@@ -138,11 +169,12 @@ def _measure_to_sql(measure: Mapping[str, Any]) -> str:
 
 def _resolve_measure_expression(
     kind: str, params: Mapping[str, Any], index: Mapping[str, tuple[Mapping[str, Any], Mapping[str, Any]]],
-    duplicates: set[str], explicit: str, default_model: Mapping[str, Any],
-) -> tuple[str, Mapping[str, Any], str]:
-    """Only translate calculations that can be represented on one source table."""
+    duplicates: set[str], explicit: str,
+) -> tuple[str, Mapping[str, Any], str, str]:
+    """Only combine measures on the same physical table and the same business clock."""
     selected: Mapping[str, Any] | None = None
     extra_filter = ""
+    dates: set[str] = set()
 
     def measure(ref: Any) -> str:
         nonlocal selected, extra_filter
@@ -153,25 +185,36 @@ def _resolve_measure_expression(
         if selected is not None and selected is not model:
             raise MetricInvalid("跨表计算需提供明确的关联与计算规则", field="measure")
         selected = model
-        if isinstance(ref, Mapping) and ref.get("filter"):
-            if kind != "simple":
-                raise MetricInvalid("复合指标的局部筛选无法转为全局条件", field="filter")
-            extra_filter = _clean_metricflow_filter(ref["filter"])
-        if explicit:
-            return explicit
+        defaults = model.get("defaults") if isinstance(model.get("defaults"), Mapping) else {}
+        date_key = str(obj.get("agg_time_dimension") or defaults.get("agg_time_dimension") or "").strip()
+        if not date_key:
+            available = [str(d["name"]).strip() for d in model.get("dimensions") or []
+                         if isinstance(d, Mapping) and d.get("name") and str(d.get("type")).lower() == "time"]
+            if len(available) == 1:
+                date_key = available[0]
+        dates.add(date_key)
+        if len(dates) > 1:
+            raise MetricInvalid("复合指标各度量的统计日期不一致，请核对后再导入", field="date_column")
+        if isinstance(ref, Mapping):
+            if set(ref) - {"name", "alias", "filter"}:
+                raise MetricInvalid(f"度量「{name}」包含不支持的引用参数", field="measure")
+            if "filter" in ref:
+                if kind != "simple":
+                    raise MetricInvalid("复合指标的局部筛选无法转为全局条件", field="filter")
+                extra_filter = _clean_metricflow_filter(ref["filter"], model)
         if obj.get("non_additive_dimension") or obj.get("agg_params") or obj.get("filter"):
             raise MetricInvalid(f"度量「{name}」包含无法直接转换的计算条件", field="measure")
-        return _measure_to_sql(obj)
+        return explicit or _measure_to_sql(obj)
 
+    accepted = {"simple": {"measure"}, "ratio": {"numerator", "denominator"}, "derived": {"measures", "expr"}}
+    if kind not in accepted or params.keys() - accepted[kind]:
+        raise MetricInvalid(f"指标类型「{kind}」或其计算参数无法准确转换", field="type")
     if kind == "simple":
         expr = measure(params.get("measure"))
-    elif explicit:
-        # Round trips include the original expression and physical source metadata.
-        expr = explicit
     elif kind == "ratio":
         num, den = measure(params.get("numerator")), measure(params.get("denominator"))
-        expr = f"({num}) * 1.0 / NULLIF(({den}), 0)"
-    elif kind == "derived":
+        expr = explicit or f"({num}) * 1.0 / NULLIF(({den}), 0)"
+    else:
         expr = str(params.get("expr") or "").strip()
         refs = params.get("measures")
         if not expr or not isinstance(refs, list) or not refs:
@@ -183,15 +226,9 @@ def _resolve_measure_expression(
             if not alias or alias in aliases:
                 raise MetricInvalid("派生指标的度量别名缺失或重复", field="measure")
             aliases[alias] = measure(ref)
-        # Substitute in one pass to avoid replacing a previously inserted column.
-        tokens = re.compile(r"\b(?:" + "|".join(map(re.escape, aliases)) + r")\b")
-        if set(tokens.findall(expr)) != set(aliases):
-            raise MetricInvalid("派生指标的度量与表达式不匹配", field="measure")
-        expr = tokens.sub(lambda match: f"({aliases[match.group()]})", expr)
-    else:
-        raise MetricInvalid(f"指标类型「{kind}」无法准确转换，请提供明确的计算定义", field="type")
-    return expr, selected if selected is not None else default_model, extra_filter
-
+        expr = explicit or _derived_formula(expr, aliases)
+    assert selected is not None
+    return expr, selected, extra_filter, dates.pop()
 
 
 def _caliber_dates(ds: DataSource, table: str, column: str) -> str:
@@ -790,6 +827,11 @@ def _extract_candidate_metric_defs(
                             "entity_key": str(d.get("entity_key") or ""),
                         }
                     )
+            try:
+                osi_filter = _clean_metricflow_filter(m.get("filter", m.get("filter_sql")))
+            except MetricInvalid as exc:
+                items.append({"key": key, "_error": str(exc)})
+                continue
             grain = str(m.get("default_time_grain") or "day").strip().lower()
             if grain not in TIME_GRAINS:
                 items.append({"key": key, "_error": f"无法转换统计粒度「{grain}」"})
@@ -806,7 +848,7 @@ def _extract_candidate_metric_defs(
                     "sql_expression": str(m.get("expression") or m.get("sql_expression") or "").strip(),
                     "sql_template": str(m.get("sql_template") or "").strip(),
                     "date_column": str(m.get("time_dimension") or m.get("date_column") or sm.get("primary_time_dimension") or "").strip(),
-                    "filter_sql": _clean_metricflow_filter(m.get("filter") or m.get("filter_sql")),
+                    "filter_sql": osi_filter,
                     "dimensions": dims_out,
                     "links": [dict(lk) for lk in (m.get("links") or []) if isinstance(lk, Mapping)],
                     "default_time_grain": grain,
@@ -833,12 +875,12 @@ def _extract_candidate_metric_defs(
                     duplicate_measures.add(name)
                 measure_index[name] = (ms, sm)
 
-    def _model_metadata(sm: Mapping[str, Any]) -> tuple[str, str, str, list[dict[str, str]], list[Any]]:
+    def _model_metadata(
+        sm: Mapping[str, Any], agg_time: str,
+    ) -> tuple[str, str, str, list[dict[str, str]], list[Any]]:
         tbl = _parse_table_from_model_ref(sm)
-        defaults = sm.get("defaults") if isinstance(sm.get("defaults"), Mapping) else {}
-        agg_time = str(defaults.get("agg_time_dimension") or "").strip()
         date_col = ""
-        grain = "day"
+        grain = "none"
         cat_dims: list[dict[str, str]] = []
 
         entity_by_expr: dict[str, str] = {}
@@ -856,11 +898,15 @@ def _extract_candidate_metric_defs(
             d_name = str(d["name"]).strip()
             d_expr = str(d.get("expr") or d_name).strip()
             if d_type == "time":
-                if not date_col or d_name == agg_time:
-                    date_col = d_expr
-                    tp = d.get("type_params") if isinstance(d.get("type_params"), Mapping) else {}
-                    raw_g = str(tp.get("time_granularity") or "day").strip().lower()
-                    grain = raw_g
+                if agg_time and d_name != agg_time:
+                    continue
+                if date_col:
+                    raise MetricInvalid("有多个统计日期，请明确指定唯一的时间维度", field="date_column")
+                date_col = d_expr
+                tp = d.get("type_params") if isinstance(d.get("type_params"), Mapping) else {}
+                grain = str(tp.get("time_granularity") or "day").strip().lower()
+                if not date_col or grain not in TIME_GRAINS or grain == "none":
+                    raise MetricInvalid(f"时间维度「{d_name}」无有效的时间列或粒度", field="date_column")
             else:
                 d_meta = d.get("meta") if isinstance(d.get("meta"), Mapping) else {}
                 ent_key = str(d_meta.get("entity_key") or entity_by_expr.get(d_expr.lower()) or "").strip()
@@ -874,7 +920,7 @@ def _extract_candidate_metric_defs(
                 )
 
         if not date_col and agg_time:
-            date_col = agg_time
+            raise MetricInvalid(f"找不到声明的时间维度「{agg_time}」", field="date_column")
         sm_meta = sm.get("meta") if isinstance(sm.get("meta"), Mapping) else {}
         hints = [sm_meta.get("source_id"), sm_meta.get("source_name")]
         return tbl, date_col, grain, cat_dims, hints
@@ -912,24 +958,29 @@ def _extract_candidate_metric_defs(
         m_meta = m.get("meta") if isinstance(m.get("meta"), Mapping) else {}
 
         try:
-            sql_expr, primary_sm, extra_filter = _resolve_measure_expression(
+            sql_expr, primary_sm, extra_filter, agg_time = _resolve_measure_expression(
                 m_type, tp, measure_index, duplicate_measures, str(m_meta.get("sql_expression") or "").strip(),
-                models_list[0] if models_list else {},
             )
+            tbl, sm_date_col, sm_grain, sm_dims, sm_hints = _model_metadata(primary_sm, agg_time)
+            top_filter = _clean_metricflow_filter(m.get("filter"), primary_sm)
         except MetricInvalid as exc:
             items.append({"key": key, "_error": str(exc)})
             continue
 
-        tbl, sm_date_col, sm_grain, sm_dims, sm_hints = _model_metadata(primary_sm)
         table_name = str(m_meta.get("table_name") or tbl).strip()
-        date_column = str(m_meta.get("date_column") or sm_date_col).strip()
+        date_column = str(m_meta.get("date_column", sm_date_col) or "").strip()
+        # Native round trips can carry several clocks for a shared physical table.
+        # A bare metadata hint must not replace a declared measure time dimension.
+        native = m_meta.get("sql_expression") and m_meta.get("source_id") and m_meta.get("table_name")
+        if date_column != sm_date_col and not native:
+            items.append({"key": key, "_error": "指标日期与度量来源的时间维度不一致"})
+            continue
         grain = str(m_meta.get("default_time_grain") or sm_grain or "day").strip().lower()
         if grain not in TIME_GRAINS:
             items.append({"key": key, "_error": f"无法转换统计粒度「{grain}」"})
             continue
 
-        top_filter = _clean_metricflow_filter(m.get("filter"))
-        merged_filter = " AND ".join(f for f in (top_filter, extra_filter) if f)
+        merged_filter = _conjunction([top_filter, extra_filter])
 
         items.append(
             {
@@ -1005,16 +1056,22 @@ async def import_semantic_interchange(
                 "status": status if status in ("enabled", "draft", "disabled") else "enabled",
                 "source": "human",
             }
+            existing = existing_by_key.get(key)
+            if existing is not None and not overwrite:
+                skipped.append({"key": key, "reason": f"指标标识「{key}」已存在，未开启覆盖选项"})
+                continue
             if dry_run:
-                created.append({**payload, "source_name": ds.name})
+                if existing is not None:
+                    from app.data.metric_governance import metric_consumers
+
+                    (await metric_consumers(session, [existing]))[existing.key].require_unused()
+                _, checked = await _normalize_metric_payload(session, payload, existing=existing)
+                target = updated if existing is not None else created
+                target.append({**checked, "source_name": ds.name})
                 continue
 
-            existing = existing_by_key.get(key)
             async with session.begin_nested():
                 if existing is not None:
-                    if not overwrite:
-                        skipped.append({"key": key, "reason": f"指标标识「{key}」已存在，未开启覆盖选项"})
-                        continue
                     row, resolved_ds = await update_metric(session, existing.id, payload, actor=actor)
                     updated.append(metric_to_dict(row, source_name=resolved_ds.name))
                 else:
