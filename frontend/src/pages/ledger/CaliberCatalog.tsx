@@ -1,7 +1,7 @@
 /**
  * 口径与指标目录（/ledger/calibers）：
  *
- * 1. 独立语义指标卡片（SemanticMetric）：即存即生效，直接绑定数据源、物理表、聚合 SQL 表达式、时间列与标准业务实体维度，
+ * 1. 语义指标卡片（SemanticMetric）：区分建模发布、已有引用与独立维护，直接绑定数据源、物理表、聚合 SQL 表达式、时间列与标准业务实体维度，
  *    保存后自动接入问数页「快速直查」与 metric_query 工具；支持在线试算与从数据目录 / 业务文档批量提取。
  * 2. 工作流受管口径（CaliberDescriptor）：固定工作流版本@口径卡，用于多步编排与正式出具对账。
  */
@@ -86,6 +86,8 @@ export function CaliberCatalog() {
       closureErr?: number | null
     }[] = []
     for (const m of metrics) {
+      // Governed cards review links alongside the definition in their own editor.
+      if (m.owner_workspace_id || m.change_impact?.workspace_id || m.change_impact?.plans || m.change_impact?.watches) continue
       for (const lk of m.links ?? []) {
         if (lk.status === 'proposed' && lk.id) {
           out.push({
@@ -135,7 +137,9 @@ export function CaliberCatalog() {
   const handleReviewMetricLink = async (metricId: string, linkId: string, status: 'confirmed' | 'rejected') => {
     setBusy(`link:${linkId}`)
     try {
-      await api.semanticMetrics.reviewLink(metricId, { link_id: linkId, status })
+      await api.semanticMetrics.reviewLink(metricId, {
+        link_id: linkId, status, expected_version: metrics.find((m) => m.id === metricId)?.version,
+      })
       loadMetrics()
       toast.ok(status === 'confirmed' ? '已确认指标关系，现可参与问数据异动因子拆解与伴随波动归因' : '已驳回该候选指标关系')
     } catch (e) {
@@ -258,7 +262,7 @@ export function CaliberCatalog() {
 
   return (
     <div className="flex h-full flex-col" data-caliber-catalog="">
-      <PageHeader icon={<Layers size={14} />} title="口径" subtitle="独立语义指标卡片（即存即生效）与工作流受管口径目录"
+      <PageHeader icon={<Layers size={14} />} title="口径" subtitle="建模发布的指标在原工作区维护，已被引用的独立指标需先核对变更影响"
                   actions={<div className="flex min-w-0 items-center gap-1 overflow-x-auto">
                     {builder && (
                       <>
@@ -320,7 +324,7 @@ export function CaliberCatalog() {
                       className={clsx('rounded px-2.5 py-1 transition-colors',
                         filter === 'metrics' ? 'bg-accent-soft font-medium text-[var(--accent)]' : 'text-dim hover:text-fg')}
                       onClick={() => setFilter('metrics')}>
-                指标卡片 · 即存即用（{metrics.length}）
+                指标卡片（{metrics.length}）
               </button>
               <button type="button" aria-pressed={filter === 'calibers'} data-filter-calibers=""
                       className={clsx('rounded px-2.5 py-1 transition-colors',

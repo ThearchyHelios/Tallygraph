@@ -25,7 +25,7 @@ from typing import Any
 import sqlglot
 from langchain_core.messages import HumanMessage, SystemMessage
 from sqlglot import exp
-from sqlalchemy import or_, select
+from sqlalchemy import delete, or_, select, update
 from sqlalchemy.dialects import oracle as oracle_dialect
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -958,37 +958,100 @@ async def create_metric(
     return row, ds
 
 
+async def _write_metric(
+    session: AsyncSession, row: SemanticMetric, fields: Mapping[str, Any], actor: str | None
+) -> None:
+    result = await session.execute(
+        update(SemanticMetric).where(SemanticMetric.id == row.id, SemanticMetric.version == row.version)
+        .values(**fields, version=row.version + 1, updated_by=actor)
+        .execution_options(synchronize_session=False)
+    )
+    if result.rowcount != 1:
+        raise MetricConflict("该指标已被其他人修改，请刷新后重试", field="version")
+    await session.refresh(row)
+
+
+async def update_published_metric(
+    session: AsyncSession, row: SemanticMetric, payload: Mapping[str, Any], *, actor: str | None = None
+) -> None:
+    """Only for the publisher after workspace authorization, impact checks and snapshot validation."""
+    _, fields = await _normalize_metric_payload(session, payload, existing=row)
+    if fields["key"] != row.key:
+        raise MetricConflict("发布不能变更现有指标的标识。", field="key")
+    await _write_metric(session, row, fields, actor)
+
+
+async def preview_metric_change(
+    session: AsyncSession, metric_id: str, payload: Mapping[str, Any], trial: Mapping[str, Any]
+) -> dict[str, Any]:
+    from app.data.metric_governance import metric_consumers, review_change
+
+    row = await get_metric(session, metric_id)
+    impact = (await metric_consumers(session, [row]))[row.key]
+    impact.require_independent()
+    _, fields = await _normalize_metric_payload(session, payload, existing=row)
+    return await review_change(session, row, fields, payload, trial, impact)
+
+
 async def update_metric(
     session: AsyncSession,
     metric_id: str,
     payload: Mapping[str, Any],
     *,
     actor: str | None = None,
+    confirmation: Mapping[str, Any] | None = None,
 ) -> tuple[SemanticMetric, DataSource]:
+    from app.data.metric_governance import metric_consumers, review_change
+
     row = await get_metric(session, metric_id)
     expected_version = payload.get("expected_version")
     if expected_version is not None and int(expected_version) != int(row.version or 1):
         raise MetricConflict("该指标已被其他人修改，请刷新后重试", field="version")
+    impact = (await metric_consumers(session, [row]))[row.key]
+    impact.require_independent()
     ds, fields = await _normalize_metric_payload(session, payload, existing=row)
+    if confirmation is None and "links" in payload and payload.keys() <= {"links", "expected_version"}:
+        impact.require_link_edit()
+        await _write_metric(session, row, {"links": fields["links"]}, actor)
+        return row, ds
+    if confirmation is not None:
+        review = await review_change(session, row, fields, payload, confirmation, impact)
+        current = (await metric_consumers(session, [row]))[row.key]
+        if current != impact or confirmation.get("review_id") != review["review_id"]:
+            raise MetricConflict("口径、试算结果或使用情况已变化，请重新核对并确认影响。")
+    else:
+        impact.require_unused()
     if fields["key"] != row.key:
         dup = (
             await session.execute(select(SemanticMetric).where(SemanticMetric.key == fields["key"], SemanticMetric.id != row.id))
         ).scalar_one_or_none()
         if dup is not None:
             raise MetricConflict(f"指标标识「{fields['key']}」已被其他指标占用", field="key")
-    for k, v in fields.items():
-        setattr(row, k, v)
-    row.version = int(row.version or 1) + 1
-    row.updated_by = actor
-    await session.flush()
+    await _write_metric(session, row, fields, actor)
     return row, ds
 
 
 async def delete_metric(session: AsyncSession, metric_id: str) -> SemanticMetric:
+    from app.data.metric_governance import metric_consumers
+
     row = await get_metric(session, metric_id)
-    await session.delete(row)
-    await session.flush()
+    (await metric_consumers(session, [row]))[row.key].require_unused()
+    result = await session.execute(
+        delete(SemanticMetric).where(SemanticMetric.id == row.id, SemanticMetric.version == row.version)
+    )
+    if result.rowcount != 1:
+        raise MetricConflict("该指标已被其他人修改，请刷新后重试", field="version")
     return row
+
+
+async def save_metric_links(
+    session: AsyncSession, row: SemanticMetric, links: list[dict[str, Any]], actor: str | None
+) -> None:
+    from app.data.metric_governance import metric_consumers
+
+    await _validate_metric_factor_acyclic(session, row.key, links)
+    (await metric_consumers(session, [row]))[row.key].require_link_edit()
+    await _write_metric(session, row, {"links": links}, actor)
 
 
 async def review_metric_link(
@@ -1021,11 +1084,7 @@ async def review_metric_link(
             break
     if not found:
         raise MetricNotFound(f"指标「{row.name}」中不存在关系项「{link_id}」")
-    await _validate_metric_factor_acyclic(session, row.key, items)
-    row.links = items
-    row.version = int(row.version or 1) + 1
-    row.updated_by = actor
-    await session.flush()
+    await save_metric_links(session, row, items, actor)
     return row
 
 

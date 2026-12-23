@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.coded import CodedHTTPException
 from app.api.deps import actor_of
 from app.data import entity_docs
+from app.data.metric_governance import metric_consumers
 from app.data.semantic_decompose import (
     DECOMPOSE_BUSY_CODE,
     DECOMPOSE_FINISHED_CODE,
@@ -51,6 +52,7 @@ from app.data.semantic_metrics import (
     list_metrics,
     metric_to_dict,
     preview_metric,
+    preview_metric_change,
     review_metric_link,
     suggest_metrics_from_source,
     update_metric,
@@ -108,6 +110,24 @@ class MetricUpdateIn(BaseModel):
     status: str | None = None
     decision_role: Literal["outcome_kpi", "control_lever", "observability"] | None = None
     expected_version: int | None = None
+
+
+class ChangeReference(BaseModel):
+    date_from: str | None = None
+    date_to: str | None = None
+    expected_value: str | float
+
+
+class ChangePreviewIn(ChangeReference):
+    definition: MetricUpdateIn
+
+
+class ChangeConfirmation(ChangeReference):
+    review_id: str = Field(min_length=1)
+
+
+class MetricSaveIn(MetricUpdateIn):
+    confirmation: ChangeConfirmation | None = None
 
 
 class MetricBatchCreateIn(BaseModel):
@@ -192,8 +212,10 @@ async def api_list_metrics(
 ) -> dict[str, Any]:
     rows = await list_metrics(session, source_id=source_id, status=status, q=q)
     src_names = await _source_names_map(session, {r.source_id for r in rows if r.source_id})
+    usage = await metric_consumers(session, rows)
     return {
-        "items": [metric_to_dict(r, source_name=src_names.get(r.source_id, "")) for r in rows],
+        "items": [{**metric_to_dict(r, source_name=src_names.get(r.source_id, "")),
+                   "change_impact": usage[r.key].summary()} for r in rows],
         "total": len(rows),
     }
 
@@ -383,7 +405,9 @@ async def api_get_metric(metric_id: str, session: AsyncSession = Depends(get_ses
     except Exception as exc:  # noqa: BLE001
         raise _raise_metric_error(exc) from exc
     src_names = await _source_names_map(session, {row.source_id} if row.source_id else set())
-    return {"metric": metric_to_dict(row, source_name=src_names.get(row.source_id, ""))}
+    impact = (await metric_consumers(session, [row]))[row.key]
+    return {"metric": {**metric_to_dict(row, source_name=src_names.get(row.source_id, "")),
+                       "change_impact": impact.summary()}}
 
 
 @router.post("", status_code=201)
@@ -423,16 +447,32 @@ async def api_batch_create_metrics(
     return {"created": created, "skipped": skipped}
 
 
+@router.post("/{metric_id}/change-preview")
+async def api_preview_metric_change(
+    metric_id: str, payload: ChangePreviewIn, session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    try:
+        return await preview_metric_change(
+            session, metric_id, payload.definition.model_dump(exclude_none=True),
+            payload.model_dump(exclude={"definition"}),
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise _raise_metric_error(exc) from exc
+
+
 @router.put("/{metric_id}")
 async def api_update_metric(
     metric_id: str,
-    payload: MetricUpdateIn,
+    payload: MetricSaveIn,
     session: AsyncSession = Depends(get_session),
     x_actor: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    data = {k: v for k, v in payload.model_dump().items() if v is not None}
+    data = payload.model_dump(exclude_none=True, exclude={"confirmation"})
     try:
-        row, ds = await update_metric(session, metric_id, data, actor=actor_of(x_actor))
+        row, ds = await update_metric(
+            session, metric_id, data, actor=actor_of(x_actor),
+            confirmation=payload.confirmation.model_dump() if payload.confirmation else None,
+        )
         await session.commit()
         await session.refresh(row)
     except Exception as exc:  # noqa: BLE001
@@ -475,7 +515,9 @@ async def api_review_metric_link(
         await session.rollback()
         raise _raise_metric_error(exc) from exc
     src_names = await _source_names_map(session, {row.source_id} if row.source_id else set())
-    return {"metric": metric_to_dict(row, source_name=src_names.get(row.source_id, ""))}
+    impact = (await metric_consumers(session, [row]))[row.key]
+    return {"metric": {**metric_to_dict(row, source_name=src_names.get(row.source_id, "")),
+                       "change_impact": impact.summary()}}
 
 
 @router.post("/{metric_id}/promote-caliber")

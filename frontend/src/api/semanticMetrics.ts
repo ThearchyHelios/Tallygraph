@@ -37,8 +37,23 @@ export interface SemanticMetricLink {
   }
 }
 
+interface ChangeImpact {
+  workspace_id: string | null
+  watches: number
+  plans: number
+  metrics: number
+}
+
+interface ChangeReference {
+  date_from?: string
+  date_to?: string
+  expected_value: string
+}
+
 export interface SemanticMetric {
   id: string
+  owner_workspace_id?: string | null
+  change_impact?: ChangeImpact
   key: string
   name: string
   aliases: string[]
@@ -262,7 +277,11 @@ export const semanticMetrics = {
     post<{ metric: SemanticMetric }>('/semantic-metrics', body),
   batchCreate: (items: SemanticMetricInput[]) =>
     post<{ created: SemanticMetric[]; skipped: { key: string; reason: string }[] }>('/semantic-metrics/batch', { items }),
-  update: (id: string, body: Partial<SemanticMetricInput>) =>
+  previewChange: (id: string, body: ChangeReference & { definition: SemanticMetricInput }) =>
+    post<{ review_id: string; previous_value: number; new_value: number; change_impact: ChangeImpact }>(
+      `/semantic-metrics/${encodeURIComponent(id)}/change-preview`, body,
+    ),
+  update: (id: string, body: Partial<SemanticMetricInput> & { confirmation?: ChangeReference & { review_id: string } }) =>
     put<{ metric: SemanticMetric }>(`/semantic-metrics/${encodeURIComponent(id)}`, body),
   remove: (id: string) =>
     del(`/semantic-metrics/${encodeURIComponent(id)}`),

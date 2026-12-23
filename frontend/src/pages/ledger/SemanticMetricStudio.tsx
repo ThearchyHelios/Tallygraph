@@ -7,6 +7,7 @@
  * 3. 语义指标卡片列表与在线试算面板（SemanticMetricCardsSection）。
  */
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { Link } from 'react-router-dom'
 import {
   AlertTriangle, Check, CheckCircle2, ChevronDown, Clock, Code2, Database, Edit3,
   FileText, Layers, Play, Plus, Power, RotateCcw, ShieldAlert, Sparkles, Tag, Trash2, Upload, X, Zap,
@@ -126,6 +127,11 @@ interface TableColumnMeta {
   label?: string
 }
 
+function hasConsumers(metric: SemanticMetric | null) {
+  const usage = metric?.change_impact
+  return Boolean(usage && (usage.watches || usage.plans || usage.metrics))
+}
+
 export function MetricEditorModal({
   open,
   metric,
@@ -163,11 +169,22 @@ export function MetricEditorModal({
   const [saving, setSaving] = useState(false)
   const [previewing, setPreviewing] = useState(false)
   const [preview, setPreview] = useState<SemanticMetricPreviewOut | null>(null)
+  const [dateFrom, setDateFrom] = useState('')
+  const [dateTo, setDateTo] = useState('')
+  const [reference, setReference] = useState('')
+  const [linkDecisions, setLinkDecisions] = useState<Record<string, string>>({})
+  const needsReview = hasConsumers(metric)
+  const dated = Boolean(metric?.date_column || dateColumn.trim())
+  const missingReference = needsReview && (!reference.trim() || (dated && (!dateFrom || !dateTo || dateFrom > dateTo)))
   const tplRef = useRef<HTMLTextAreaElement | null>(null)
 
   useEffect(() => {
     if (!open) return
     setPreview(null)
+    setDateFrom('')
+    setDateTo('')
+    setReference('')
+    setLinkDecisions({})
     if (metric) {
       setName(metric.name)
       setKey(metric.key)
@@ -320,6 +337,10 @@ export function MetricEditorModal({
         entity_key: (d.entity_key || '').trim(),
       })),
     ...(metric ? { expected_version: metric.version } : {}),
+    ...(needsReview ? {
+      status: 'enabled',
+      links: metric?.links?.map((lk) => lk.id && linkDecisions[lk.id] ? { ...lk, status: linkDecisions[lk.id] } : lk),
+    } : {}),
   })
 
   const canRunOrSave = Boolean(
@@ -350,7 +371,30 @@ export function MetricEditorModal({
     try {
       const payload = buildPayload()
       if (metric) {
-        await api.semanticMetrics.update(metric.id, payload)
+        if (needsReview) {
+          const trial = {
+            expected_value: reference.trim(),
+            ...(dated ? { date_from: dateFrom, date_to: dateTo } : {}),
+          }
+          const review = await api.semanticMetrics.previewChange(metric.id, { definition: payload, ...trial })
+          const usage = review.change_impact
+          const ok = await confirmDialog({
+            title: `确认变更「${metric.name}」的口径？`,
+            body: `${dated ? dateFrom + ' 至 ' + dateTo : '全部记录'}，原口径 ${review.previous_value} ${metric.unit}，新口径 ${review.new_value} ${payload.unit}，与台账一致。`,
+            consequences: [
+              `涉及 ${usage.watches} 个监控、${usage.plans} 个归因方案、${usage.metrics} 个指标。`,
+              '保存后新口径立即生效。原监控可能因口径变动暂停，需重新核准。归因方案需重新试算并发布。',
+            ],
+            confirmLabel: '确认影响并保存',
+            danger: true,
+          })
+          if (!ok) return
+          await api.semanticMetrics.update(metric.id, {
+            ...payload, confirmation: { ...trial, review_id: review.review_id },
+          })
+        } else {
+          await api.semanticMetrics.update(metric.id, payload)
+        }
         toast.ok(`已更新指标「${payload.name}」`)
       } else {
         await api.semanticMetrics.create(payload)
@@ -380,15 +424,43 @@ export function MetricEditorModal({
           <div className="flex items-center gap-2">
             <button type="button" className="btn btn-sm btn-ghost" onClick={onClose}>取消</button>
             <button type="button" className="btn btn-sm btn-primary"
-                    disabled={saving || !name.trim() || !key.trim() || !canRunOrSave}
+                    disabled={saving || !name.trim() || !key.trim() || !canRunOrSave || missingReference}
                     onClick={() => void save()} data-metric-editor-save="">
-              {saving ? <Spinner size={12} /> : <Check size={12} aria-hidden />} 保存并启用
+              {saving ? <Spinner size={12} /> : <Check size={12} aria-hidden />} {needsReview ? '核对并查看影响' : '保存并启用'}
             </button>
           </div>
         </div>
       }
     >
       <div className="max-h-[72vh] space-y-3 overflow-y-auto pr-1">
+        {needsReview && (
+          <div className="space-y-2 rounded-md border bg-elev p-3 text-xs">
+            <p>此指标已有引用。请按新口径填写独立业务台账中的数值，核对一致后再确认影响。</p>
+            <div className="grid gap-2 sm:grid-cols-3">
+              {dated && <>
+                <Field label="核对开始日期" required>
+                  <input className="field w-full" type="date" value={dateFrom} onChange={(e) => setDateFrom(e.target.value)} />
+                </Field>
+                <Field label="核对结束日期" required>
+                  <input className="field w-full" type="date" min={dateFrom} value={dateTo} onChange={(e) => setDateTo(e.target.value)} />
+                </Field>
+              </>}
+              <Field label={`台账核对值${unit ? '（' + unit + '）' : ''}`} required>
+                <input className="field w-full" inputMode="decimal" value={reference} onChange={(e) => setReference(e.target.value)} />
+              </Field>
+            </div>
+            {metric?.links?.filter((lk) => lk.id && lk.status === 'proposed').map((lk) => (
+              <Field key={lk.id} label={`候选关系 · ${lk.target_metric_key}`}>
+                <select className="field" value={linkDecisions[lk.id!] ?? ''}
+                        onChange={(e) => setLinkDecisions({ ...linkDecisions, [lk.id!]: e.target.value })}>
+                  <option value="">暂不处理</option>
+                  <option value="confirmed">确认</option>
+                  <option value="rejected">驳回</option>
+                </select>
+              </Field>
+            ))}
+          </div>
+        )}
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-elev px-3 py-2">
           <span className="text-xs font-medium text-dim">指标计算模式</span>
           <div role="group" aria-label="计算模式" className="inline-flex rounded-md border bg-panel p-0.5 text-xs">
@@ -425,14 +497,14 @@ export function MetricEditorModal({
                    placeholder="如 有效记录数" />
           </Field>
           <Field label="唯一英文标识" required hint="小写字母、数字与下划线，供问数工具调用">
-            <input className="field mono w-full" value={key} onChange={(e) => setKey(e.target.value)}
+            <input className="field mono w-full" disabled={needsReview} value={key} onChange={(e) => setKey(e.target.value)}
                    placeholder="如 valid_record_count" />
           </Field>
         </div>
 
         <div className="grid gap-3 sm:grid-cols-3">
           <Field label="所属数据源" required>
-            <select className="field w-full" value={sourceId} onChange={(e) => { setSourceId(e.target.value); setTableName('') }}>
+            <select className="field w-full" disabled={needsReview} value={sourceId} onChange={(e) => { setSourceId(e.target.value); setTableName('') }}>
               <option value="">请选择数据源</option>
               {sources.map((s) => (
                 <option key={s.id} value={s.id}>{s.name}</option>
@@ -538,7 +610,7 @@ export function MetricEditorModal({
                    placeholder={isTemplate ? '例如：s.is_deleted = 0' : '例如：status = 1 AND is_deleted = 0'} />
           </Field>
           <Field label="默认时间粒度">
-            <select className="field w-full" value={defaultTimeGrain} onChange={(e) => setDefaultTimeGrain(e.target.value)}>
+            <select className="field w-full" disabled={needsReview} value={defaultTimeGrain} onChange={(e) => setDefaultTimeGrain(e.target.value)}>
               <option value="day">按日（day）</option>
               <option value="month">按月（month）</option>
               <option value="hour">按小时（hour）</option>
@@ -1626,7 +1698,7 @@ export function SemanticMetricCardsSection({
       <div className="flex items-center justify-between px-0.5 text-xs font-semibold text-dim">
         <span className="inline-flex items-center gap-1.5">
           <Zap size={13} className="text-[var(--accent)]" aria-hidden />
-          独立语义指标卡片（即存即生效 · 共 {shown.length} 项）
+          语义指标卡片（共 {shown.length} 项）
         </span>
         <span className="text-2xs font-normal text-faint">支持单表聚合与多表参数化 SQL 模板，自动接入问数快速直查</span>
       </div>
@@ -1634,6 +1706,8 @@ export function SemanticMetricCardsSection({
         const expanded = openKey === m.id
         const preview = previews[m.id]
         const enabled = m.status === 'enabled'
+        const workspace = m.change_impact?.workspace_id || m.owner_workspace_id
+        const referenced = hasConsumers(m)
         const isTemplate = m.calc_mode === 'sql_template'
         return (
           <section key={m.id} className="overflow-hidden rounded-lg border bg-panel" data-semantic-metric={m.key}>
@@ -1652,7 +1726,7 @@ export function SemanticMetricCardsSection({
                     'rounded border px-1.5 py-0.5 text-2xs',
                     enabled ? 'border-[var(--accent)]/40 bg-accent-soft text-[var(--accent)]' : 'text-faint',
                   )}>
-                    {enabled ? '即存即用' : '已停用'}
+                    {!enabled ? '已停用' : workspace ? '建模发布' : referenced ? '已被引用' : '即存即用'}
                   </span>
                 </div>
                 <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-2xs text-faint">
@@ -1666,7 +1740,17 @@ export function SemanticMetricCardsSection({
                 </div>
               </button>
               <div className="flex shrink-0 items-center gap-1">
-                {builder && (
+                {builder && workspace && (
+                  <Link to={`/modeling?ws=${encodeURIComponent(workspace)}`} className="btn btn-xs btn-ghost">
+                    前往建模维护
+                  </Link>
+                )}
+                {builder && !workspace && referenced && (
+                  <button type="button" className="btn btn-xs btn-ghost" onClick={() => onEdit(m)}>
+                    <Edit3 size={11} aria-hidden /> 核对并修改
+                  </button>
+                )}
+                {builder && !workspace && !referenced && (
                   <>
                     <button type="button" className="btn btn-xs btn-ghost"
                             title={enabled ? '停用该指标' : '启用该指标'}
@@ -1750,7 +1834,7 @@ export function SemanticMetricCardsSection({
                               </span>
                             )}
                           </div>
-                          {builder && lk.id && st === 'proposed' && (
+                          {builder && !workspace && !referenced && lk.id && st === 'proposed' && (
                             <div className="flex items-center gap-1">
                               <button
                                 type="button"

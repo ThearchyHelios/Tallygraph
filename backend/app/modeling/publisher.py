@@ -24,7 +24,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.data.entities import create_entity, get_entity, list_entities, update_entity
-from app.data.semantic_metrics import MetricNotFound, create_metric, get_metric, update_metric
+from app.data.metric_governance import metric_consumers
+from app.data.semantic_metrics import MetricNotFound, create_metric, get_metric, update_published_metric
 from app.semantics.windows import settled_cron
 from app.db.base import new_id, utcnow
 from app.db.models import DataSource
@@ -712,11 +713,21 @@ async def preview_publish_impact(
     # Find ALL watches & open incidents affected by touched metrics!
     affected_watches: list[dict[str, Any]] = []
     affected_incidents_count = 0
+    pinned_metrics: list[str] = []
+    plan_ids: set[str] = set()
+    dependent_ids: set[str] = set()
     if metric_keys_touched:
+        live = list(await session.scalars(select(SemanticMetric).where(SemanticMetric.key.in_(metric_keys_touched))))
+        consumers = await metric_consumers(session, live)
+        for key, usage in consumers.items():
+            plan_ids.update(usage.plans)
+            dependent_ids.update(usage.metrics)
+            if usage.plans or usage.metrics:
+                pinned_metrics.append(key)
         w_rows = list(
             (
                 await session.execute(
-                    select(MetricWatch).where(MetricWatch.metric_key.in_(metric_keys_touched))
+                    select(MetricWatch).where(MetricWatch.metric_key.in_(metric_keys_touched), MetricWatch.state != "archived")
                 )
             ).scalars().all()
         )
@@ -728,9 +739,13 @@ async def preview_publish_impact(
                 "state": w.state,
                 "active_version": w.active_version,
                 "revision": w.revision,
-                "drift_risk": w.state in ("shadow", "active"),
+                "drift_risk": w.state in ("shadow", "active", "paused"),
                 "protection_note": "发布新口径前该监控继续按原核准定义运行；若不勾选迁移则保持旧版不受影响，勾选迁移将为其生成新不可变版本。",
             })
+        # The draft may already point elsewhere while the active watch still pins this key.
+        for key, usage in consumers.items():
+            if usage.watches.keys() - {w.id for w in w_rows if w.metric_key == key} and key not in pinned_metrics:
+                pinned_metrics.append(key)
         inc_rows = list(
             (
                 await session.execute(
@@ -792,9 +807,12 @@ async def preview_publish_impact(
             },
         },
         "affected_metrics": sorted(metric_keys_touched),
+        "pinned_metric_keys": sorted(pinned_metrics),
         "affected_watches": affected_watches,
         "affected_incidents_count": affected_incidents_count,
         "affected_surfaces": [
+            *([f"{len(plan_ids)} 个归因方案将继续使用原口径"] if plan_ids else []),
+            *([f"{len(dependent_ids)} 个关联指标将继续使用原口径"] if dependent_ids else []),
             *([f"{len(affected_watches)} 个持续监控任务"] if affected_watches else []),
             *([f"{affected_incidents_count} 条历史异常记录（历史证据永久不可篡改）"] if affected_incidents_count else []),
             "经营简报与分析周报（仅按所选切换生效）",
@@ -1627,6 +1645,7 @@ async def publish_workspace_candidates(
                 metric_active_watches = [w for w in active_watches if w["metric_key"] == planned_mkey]
                 must_coexist = existing_m is not None and (
                     watch_migration_mode == "versioned_coexist"
+                    or planned_mkey in impact["pinned_metric_keys"]
                     or (def_changed and bool(metric_active_watches))
                     or (bool(versioned_metric_suffix.strip()) and bool(metric_active_watches))
                 )
@@ -1676,13 +1695,13 @@ async def publish_workspace_candidates(
                 else:
                     eff_mkey = planned_mkey
                     prev_live["metrics"][eff_mkey] = _snapshot_live_metric(existing_m)
-                    upd_m, _ = await update_metric(session, existing_m.id, m_payload, actor=actor)
+                    await update_published_metric(session, existing_m, m_payload, actor=actor)
                     prev_live["updated_metrics_meta"][eff_mkey] = {
                         "id": existing_m.id,
                         "key": eff_mkey,
-                        "owner_workspace_id": getattr(upd_m, "owner_workspace_id", None),
+                        "owner_workspace_id": getattr(existing_m, "owner_workspace_id", None),
                         "version_before": int(prev_live["metrics"][eff_mkey]["version"]),
-                        "version_after": int(upd_m.version or 1),
+                        "version_after": int(existing_m.version or 1),
                         "shared_upgrade": mp_plan.get("action") == "update_shared",
                     }
                     applied["metrics_updated"].append(eff_mkey)
@@ -1953,6 +1972,25 @@ async def rollback_publish_snapshot(
                 current_revision=ws.revision,
             )
 
+    # A use created after publication is outside this snapshot's rollback. Only
+    # dependencies restored together in this transaction can be removed safely.
+    created = set(prev_live.get("created_metric_keys") or [])
+    changed = created | set(prev_live.get("metrics") or {})
+    if changed:
+        live_rows = list(await session.scalars(select(SemanticMetric).where(SemanticMetric.key.in_(changed))))
+        reverting = {m.id for m in live_rows}
+        migrated = (target_snap.applied_summary or {}).get("watches_migrated") or []
+        untouched = set((target_snap.applied_summary or {}).get("watches_untouched") or [])
+        for key, usage in (await metric_consumers(session, live_rows)).items():
+            restored = {item["watch_id"] for item in migrated if item.get("previous_version") and item.get("metric_key") == key}
+            if key not in created:
+                restored.update(untouched)
+            if usage.plans or usage.watches.keys() - restored or usage.metrics.keys() - reverting:
+                raise MonitoringConflictError(
+                    f"指标「{key}」仍被监控、归因方案或其他指标引用，请先迁移引用再回退。",
+                    code="rollback_metric_in_use", current_revision=ws.revision,
+                )
+
     restored_metrics: list[str] = []
     disabled_metrics: list[str] = []
     restored_entities: list[str] = []
@@ -1964,9 +2002,9 @@ async def rollback_publish_snapshot(
             live_m = await get_metric(session, mkey)
         except MetricNotFound:
             continue
-        await update_metric(
+        await update_published_metric(
             session,
-            live_m.id,
+            live_m,
             {k: v for k, v in snap_m.items() if k != "version"},
             actor=actor,
         )
@@ -1976,7 +2014,7 @@ async def rollback_publish_snapshot(
     for mkey in prev_live.get("created_metric_keys") or []:
         try:
             live_m = await get_metric(session, mkey)
-            await update_metric(session, live_m.id, {"status": "disabled"}, actor=actor)
+            await update_published_metric(session, live_m, {"status": "disabled"}, actor=actor)
             disabled_metrics.append(mkey)
         except MetricNotFound:
             continue

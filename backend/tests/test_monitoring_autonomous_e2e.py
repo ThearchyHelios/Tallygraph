@@ -32,7 +32,7 @@ from sqlalchemy import delete, select, update
 
 from app.api import deps
 from app.data.entities import create_entity
-from app.data.semantic_metrics import create_metric, get_metric, update_metric
+from app.data.semantic_metrics import MetricConflict, MetricInvalid, create_metric, get_metric, preview_metric_change, update_metric
 from app.db.base import SessionLocal, new_id, utcnow
 from app.db.models_metrics import SemanticMetric
 from app.db.models_monitoring import (
@@ -906,7 +906,18 @@ async def test_autonomous_auth_revocation_definition_drift_notifications_and_tee
 
             # 4) Definition drift auto-pause: modify metric description/filter -> watch pauses cleanly!
             m_row = await get_metric(session, fx["teep_key"])
-            await update_metric(session, m_row.id, {"filter_sql": "1 = 1"})
+            change = {"filter_sql": "1 = 1", "expected_version": m_row.version}
+            with pytest.raises(MetricConflict):
+                await update_metric(session, m_row.id, change)
+            # Approve the new definition against the independent daily ledger.
+            # The existing watch is still pinned to its previously approved version.
+            trial = {"date_from": scen.drop_days[0], "date_to": scen.drop_days[0], "expected_value": "63"}
+            with pytest.raises(MetricInvalid, match="业务台账不一致"):
+                await preview_metric_change(session, m_row.id, change, trial)
+            change["filter_sql"] = "s.factory_code = 'F01' AND s.line_code = 'L01'"
+            review = await preview_metric_change(session, m_row.id, change, trial)
+            assert review["change_impact"]["watches"] == 1
+            await update_metric(session, m_row.id, change, confirmation={**trial, "review_id": review["review_id"]})
             r_drift = await execute_watch_check(session, watch_id=wid, target_period=scen.drop_days[1])
             assert r_drift["ok"] is False
             assert r_drift["status"] == "paused_definition_drifted"

@@ -21,13 +21,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.artifact_store import canonical_json, content_hash
 from app.data import entities, introspect, ontology_probe
 from app.data.engine import masked_columns
+from app.data.metric_governance import metric_consumers
 from app.data.semantic_metrics import (
     METRIC_FACTOR_ROLES,
+    MetricConflict,
     MetricInvalid,
     _validate_metric_factor_acyclic,
     metric_to_dict,
     normalize_metric_key,
     normalize_metric_link,
+    save_metric_links,
 )
 from app.db.base import new_id, utcnow
 from app.db.models import DataSource, Workflow, WorkflowVersion
@@ -1348,10 +1351,12 @@ async def plan_entity_patch(
         if change is not None:
             plan.changes.append(change)
 
+    usage = await metric_consumers(session, [env.metrics_by_key[key] for key in working_metrics])
     for mkey, mlinks in list(working_metrics.items()):
         try:
+            usage[mkey].require_link_edit()
             await _validate_metric_factor_acyclic(session, mkey, mlinks)
-        except MetricInvalid as exc:
+        except (MetricInvalid, MetricConflict) as exc:
             plan.problems.append(exc.message)
             plan.changes = [c for c in plan.changes if not (c.op == "upsert_metric_link" and c.entity_key == mkey)]
             working_metrics.pop(mkey, None)
@@ -1406,10 +1411,12 @@ async def apply_entity_patch(
         if change is not None:
             changes.append(change)
 
+    usage = await metric_consumers(session, [env.metrics_by_key[key] for key in working_metrics])
     for mkey, mlinks in list(working_metrics.items()):
         try:
+            usage[mkey].require_link_edit()
             await _validate_metric_factor_acyclic(session, mkey, mlinks)
-        except MetricInvalid as exc:
+        except (MetricInvalid, MetricConflict) as exc:
             problems.append(exc.message)
             changes = [c for c in changes if not (c.op == "upsert_metric_link" and c.entity_key == mkey)]
             working_metrics.pop(mkey, None)
@@ -1484,10 +1491,10 @@ async def apply_entity_patch(
         mrow = env.metrics_by_key.get(mkey)
         if mlinks is None or mrow is None:
             continue
-        mrow.links = mlinks
-        mrow.version = int(mrow.version or 1) + 1
-        mrow.updated_by = actor
-        await session.flush()
+        try:
+            await save_metric_links(session, mrow, mlinks, actor)
+        except MetricConflict as exc:
+            raise entities.EntityConflict(exc.message, field="operations") from exc
         ds = env.sources_by_norm.get(str(mrow.source_id or "").lower())
         saved_metrics.append(metric_to_dict(mrow, source_name=ds.name if ds else ""))
 
