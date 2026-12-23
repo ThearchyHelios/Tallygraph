@@ -145,7 +145,8 @@ async def test_polite_phrasing_and_matching_units_do_not_hide_unknown_filters():
     from types import SimpleNamespace
 
     metric = SimpleNamespace(name="实收金额", key="receipts", aliases=[], dimensions=[], unit="元")
-    for question in ("请问上周实收金额一共有多少钱？", "请帮忙查最近七天内实收金额合计多少元？"):
+    for question in ("请问上周实收金额一共有多少钱？", "请帮忙查最近七天内实收金额合计多少元？",
+                     "2026年11月份实收金额合计多少元？"):
         assert await metric_choice.segment(None, question, metric) == ({}, "")
         assert (await metric_choice.segment(None, question.replace("实收金额", "华东实收金额"), metric))[1]
     assert (await metric_choice.segment(None, "上周实收金额多少美元？", metric))[1]

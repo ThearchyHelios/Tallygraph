@@ -27,6 +27,7 @@ class Choice:
     options: tuple[str, ...] = ()
     candidates: tuple[tuple[str, int], ...] = ()
     explicit_source: str = ""
+    calendar_text: str = ""
 
 
 UNAVAILABLE = "当前范围内没有可用的已授权指标，请检查数据范围或联系指标维护者。"
@@ -75,6 +76,19 @@ def _labels(rows: Sequence[SemanticMetric], sources: dict[str, str]) -> tuple[st
     return tuple(labels)
 
 
+def _calendar_text(question: str, hits: Sequence[SemanticMetric]) -> str:
+    """Keep a date from consuming the beginning of an authorized metric or shared alias."""
+    text = _normalize(question)
+    starts = {match.start() for row in hits for term in (row.name, row.key, *(row.aliases or ()))
+              for match in _occurrences(text, term)
+              if text[:match.start()].rstrip().endswith(("周", "星期", "周日", "星期日", "月"))}
+    if not starts:
+        return ""
+    for i in sorted(starts, reverse=True):
+        text = text[:i] + "\ufffc" + text[i:]
+    return text
+
+
 async def choose(session: AsyncSession, question: str, source_ids: Sequence[str],
                  *, selected: tuple[str, int] | None = None) -> Choice:
     sources = dict((await session.execute(select(DataSource.id, DataSource.name)
@@ -89,7 +103,8 @@ async def choose(session: AsyncSession, question: str, source_ids: Sequence[str]
     visible = [r for r in rows if r.source_id in sources and r.source_id in allowed and r.status == "enabled"]
 
     def confirmed(row: SemanticMetric) -> Choice:
-        return Choice(metric=row, explicit_source=sources[row.source_id] if row.source_id in explicit else "")
+        return Choice(metric=row, explicit_source=sources[row.source_id] if row.source_id in explicit else "",
+                      calendar_text=_calendar_text(question, [row]))
 
     if selected:
         match = next((r for r in visible if (r.id, r.version) == selected), None)
@@ -108,7 +123,7 @@ async def choose(session: AsyncSession, question: str, source_ids: Sequence[str]
     if len(set(labels)) != len(labels) or len(labels) > 8:
         return Choice(question="找到多份同名口径，请先限定数据范围或请维护者补充口径名称。")
     return Choice(question="有多种可用口径，请选择要查询的一种。", options=labels,
-                  candidates=tuple((r.id, r.version) for r in hits))
+                  candidates=tuple((r.id, r.version) for r in hits), calendar_text=_calendar_text(question, hits))
 
 
 def bind(scope: dict[str, Any], metric: SemanticMetric) -> dict[str, Any]:
@@ -178,15 +193,12 @@ async def segment(session: AsyncSession, question: str, metric: SemanticMetric, 
     A list of known members is not necessarily exhaustive, so a negative filter
     cannot be turned into an inclusion list of the remaining values.
     """
-    from app.chat.period import _TOKEN, _WITHOUT_YEAR, _normalize as normalize_period
     from app.data.entities import confirmed_bindings, list_entities
     from app.data.names import name_key
 
     text = _remainder(question, metric, source_name)
     if source_name:
         text = re.sub(r"来自|使用|数据源", " ", text)
-    if not _TOKEN.search(normalize_period(question)):
-        text = _WITHOUT_YEAR.sub(" ", text, count=1).replace(" 份", " ")
     unit = _normalize(getattr(metric, "unit", "") or "")
     if unit:
         text = text.replace("多少" + unit, "多少")

@@ -31,7 +31,7 @@ async def park_chat(client, tmp_path, monkeypatch):
             ("west_visits", _WEST, "status = 1 AND zone_code = 'Z_WEST_04'"),
         ]:
             response = await client.post("/api/semantic-metrics", json={
-                "key": key, "name": name, "aliases": ["客流"], "unit": "人次",
+                "key": key, "name": name, "aliases": ["客流", "一线到访量", "二次进园人次"], "unit": "人次",
                 "source_id": fx["id"], "table_name": "park_traffic_daily",
                 "sql_expression": "SUM(net_visitors)", "date_column": "stat_date", "filter_sql": condition,
             })
@@ -124,6 +124,26 @@ async def test_metric_option_then_daily_followup_queries_the_chosen_definition(c
     daily = await _ask(client, cid, [source], "按天看")
     await _assert_answer(client, daily, metrics[name], "day")
     assert total["run_id"] != daily["run_id"]
+
+
+@pytest.mark.parametrize("alias", ["一线到访量", "二次进园人次"])
+async def test_metric_name_keeps_its_initial_character_through_a_choice(client, park_chat, monkeypatch, alias):
+    from datetime import date
+
+    monkeypatch.setattr(meaning, "business_day", lambda *_: date(2026, 11, 18))
+    cid, source, metrics = park_chat
+    pending = await _ask(client, cid, [source], f"上周{alias}每天有多少？")
+    await _assert_asked(pending)
+    assert set(pending["meta"]["asked"]["options"]) == set(metrics)
+    selected = await _ask(client, cid, [source], _WEST)
+    assert selected["meta"]["queries"] == 1 and selected["meta"]["evidence"]
+    scope = selected["meta"]["questionScope"]
+    assert (scope["start"], scope["end"], scope["grain"]) == ("2026-11-09", "2026-11-15", "day")
+    assert all(str(row[1]) in selected["answer"].replace(",", "") for row in _DAILY[_WEST])
+    sunday = await _ask(client, cid, [source], "那上周日呢？")
+    scope = sunday["meta"]["questionScope"]
+    assert scope["start"] == scope["end"] == "2026-11-15"
+    assert scope["metric_name"] == _WEST
 
 
 @pytest.mark.parametrize("action", ["select", "followup", "retry"])

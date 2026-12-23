@@ -556,6 +556,15 @@ class ChatTurnExecution(runtime.JobRun):
         async with SessionLocal() as session:
             choice = await metric_choice.choose(session, subject.question, driver.datasource_ids,
                                                 selected=subject.selected)
+            if choice.calendar_text and not self.request.get("business"):
+                # Keep the metric boundary even while a shared name awaits a choice.
+                # An edit or retry already has the dates confirmed in the original turn.
+                p = meaning.question_period(choice.calendar_text, meaning.business_day(self.request.get("anchor_ms")))
+                subject = replace(subject, period=p)
+                driver.subject = subject
+                driver.period = p
+                driver.question_scope = meaning.bounds(p)
+                has_context = p.reason or driver.question_scope or p.grain
             if choice.metric and choice.metric.date_column and not p.grain and metric_choice.bare_lookup(
                     subject.question, choice.metric):
                 subject = replace(subject, period=replace(p, grain="total"))

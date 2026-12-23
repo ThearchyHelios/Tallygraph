@@ -58,7 +58,7 @@ _TOKEN = re.compile(
     r"(?P<complete>完整的?)?(?P<natural>自然)?(?P<unit>天|日|周(?!期)|星期|月))"
     r"|(?P<day>今天|今日|昨天|昨日|前天|前日)"
     r"|(?P<week>(?:上上|上|本|这)个?(?:自然)?(?:周|星期))"
-    r"(?!期)(?P<weekday>一(?!共|整周)|[二三四五六天末]|日(?!均|趋势|走势))?"
+    r"(?!期)(?P<weekday>一(?!共|整周)|[二三四五六天末]|日(?!均|趋势|走势|活(?!动)))?"
     rf"|(?P<relative>上上|上|本|这)个?(?:自然)?(?P<kind>月|季度?)(?:(?P<relative_day>{_NUMBER})[日号])?"
     r"|(?P<year>(?<!\d)\d{4}年|今年|本年|去年|上年|前年)"
     rf"(?:(?P<month>{_NUMBER})月(?:(?P<dom>{_NUMBER})[日号])?|第?(?P<quarter>{_NUMBER})季度?|(?P<half>[上下])半年)?"
@@ -166,7 +166,9 @@ def _label(start: date, end: date) -> str:
 
 
 def _normalize(question: str) -> str:
-    text = re.sub(r"\s+", "", unicodedata.normalize("NFKC", question))
+    # 保留数字结尾的业务名称和年份之间的词界，避免「门店123 2026年」变成一个整数。
+    text = re.sub(r"(?<=\d)\s+(?=\d{4}\s*(?:年|[-/]))", ",", unicodedata.normalize("NFKC", question))
+    text = re.sub(r"\s+", "", text)
     text = re.sub("[—–]+", "-", text)
     text = re.sub(r"(?<!\d)(\d{4})年?[-/]?(?=[QqHh]\d)", r"\1年", text)
     text = re.sub(r"(?<![\da-zA-Z_])[Qq](\d+)(?:季度?)?", r"第\1季度", text)
@@ -297,5 +299,8 @@ def period_reply(question: str) -> bool:
 
 def without_period(question: str) -> str:
     """Keep potential business qualifiers, removing dates and grouping expressions."""
-    text = _normalize(question)
+    text = _normalize(question).replace("月份", "月")
+    if not _TOKEN.search(text):
+        # 澄清得到年份后，仍要从最初的问题中识别并保留其他业务限定。
+        text = _WITHOUT_YEAR.sub(" ", text, count=1)
     return _GROUP.sub(" ", _TOKEN.sub(" ", text))
