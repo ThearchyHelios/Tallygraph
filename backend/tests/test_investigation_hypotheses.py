@@ -38,7 +38,7 @@ def test_untrusted_planner_cannot_set_scope_tools_or_causality():
         {"category": "structure", "tool": "drill_dimension"},
         {"category": "structure", "tool": "execute"},
     ])
-    assert plan == ["verify_metric", "drill_dimension", "inspect_events"]
+    assert plan == ["verify_metric", "inspect_events", "drill_dimension"]
     competing = hypotheses({"parent": "p", "unit": "x"}, {"inspect_counter_examples": {
         "opposition": ["同类日也发生相同事件"], "support": [], "gaps": []}})
     assert len(competing) >= 3

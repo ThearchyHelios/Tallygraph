@@ -94,8 +94,18 @@ def planner_order(suggestions) -> list[str]:
     """Constrain the planner to known competing predictions. Never accept a scope or an answer."""
     if not isinstance(suggestions, list):
         return []
-    return [tool for category, (_, _, _, tools) in PREDICTIONS.items() for tool in tools if
-            any(item == {"category": category, "tool": tool} for item in suggestions[:16])]
+    order = []
+    for item in suggestions[:16]:
+        if not isinstance(item, dict) or item.keys() != {"category", "tool"}:
+            continue
+        category, tool = item["category"], item["tool"]
+        if not isinstance(category, str) or category not in PREDICTIONS:
+            continue
+        if tool in PREDICTIONS[category][3] and tool not in order:
+            order.append(tool)
+    # The independent reading stays mandatory. The remaining valid choices
+    # have an order, even when two plans select exactly the same set of tools.
+    return sorted(order, key=lambda tool: tool != "verify_metric")
 
 
 def hypotheses(scope, outputs):

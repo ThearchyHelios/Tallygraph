@@ -251,7 +251,8 @@ async def test_late_result_cannot_seal_after_pause(watch_source, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_controlled_planner_cannot_bypass_evidence(watch_source, monkeypatch):
+@pytest.mark.parametrize("events_first", [True, False])
+async def test_controlled_planner_cannot_bypass_evidence(watch_source, monkeypatch, events_first):
     from types import SimpleNamespace
     from app.monitoring import ai_runtime
 
@@ -259,10 +260,17 @@ async def test_controlled_planner_cannot_bypass_evidence(watch_source, monkeypat
     run = (await diagnosis(client, key))["diagnosis_run_id"]
     calls = []
 
+    choices = [{"category": "event", "tool": "inspect_events"},
+               {"category": "structure", "tool": "verify_factors"}]
+    if not events_first:
+        choices.reverse()
+
     class Planner:
         async def ainvoke(self, args):
             calls.append(args)
-            return SimpleNamespace(content='[{"category":"event","tool":"inspect_events"},{"tool":"free_sql","category":"data"}]')
+            return SimpleNamespace(content=json.dumps([
+                {"tool": "free_sql", "category": "data"}, choices[0], choices[0], choices[1],
+            ]))
 
     async def resolve(*args, **kw):
         return Planner(), {}
@@ -272,7 +280,9 @@ async def test_controlled_planner_cannot_bypass_evidence(watch_source, monkeypat
     job = (await start(client, run, manual=False, mode="autonomous", budget={"max_llm_calls":1})).json()
     result = (await client.get(f"investigations/{job['id']}")).json()
     assert len(calls) == result["usage"]["llm_calls"] == 1
-    assert [r["tool"] for r in result["steps"]][:3] == ["verify_metric", "plan", "inspect_events"]
+    tools = [r["tool"] for r in result["steps"]]
+    assert tools[:4] == ["verify_metric", "plan", *[r["tool"] for r in choices]]
+    assert len(tools) == len(set(tools))
     assert "free_sql" not in str(result)
     assert "factory_code" not in str(calls)
 

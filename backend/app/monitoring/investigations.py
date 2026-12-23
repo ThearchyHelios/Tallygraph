@@ -296,7 +296,7 @@ def next_tool(job, history, historical=()):
     from app.monitoring.case_search import enabled as retrieval_enabled
     if retrieval_enabled() and "recommend_methods" not in done:
         return "recommend_methods"
-    preferred = done.get("plan", {}).get("suggested", [])
+    preferred = [t for t in done.get("plan", {}).get("suggested", []) if t in job.context["checklist"]]
     authorized = [h for h in historical if h in job.context["checklist"]]
     order = list(dict.fromkeys([*authorized, *preferred, *job.context["checklist"]]))
     for tool in order:
@@ -313,7 +313,7 @@ async def plan(model, available):
     from langchain_core.messages import HumanMessage, SystemMessage
     try:
         response = await model.ainvoke([
-            SystemMessage(content="仅返回由 category 和 tool 字符串组成的 JSON 数组。先核对数据，再检查结构和事件。仅使用给出的类别和工具。"),
+            SystemMessage(content="仅返回由 category 和 tool 字符串组成的 JSON 数组。已先核对指标。按核查优先级排列后续步骤，仅使用给出的类别和工具。"),
             HumanMessage(content=json.dumps({"tools": {k: list(v[3]) for k, v in PREDICTIONS.items()},
                                              "available": available})),
         ])
