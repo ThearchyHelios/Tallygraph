@@ -4,6 +4,24 @@ English | [Simplified Chinese](../zh-CN/monitoring-validation.md)
 
 This record covers the 2026-12-22 UTC development run at `ad0e830e`, starting from handoff `75a3fe81`. It used isolated synthetic data and ended with recorded decisions and approvals. No production implementation, customer updates or outbound notifications took place.
 
+## Independent user acceptance on 2026-12-23
+
+Testing started at `951d1aee` using fresh local instances, named accounts and synthetic data. The [two Linux packages](../../deploy/trial/RELEASES.md) were built from `018a7ecc` and installed separately. The December 22 development record follows below.
+
+|Stage|User journey and outcome|Commits|
+|---|---|---|
+|M06|Turning on login before modeling exposed missing request headers. Spreadsheet import returned 403. The first administrator can now import the workbook, specification and reference answers, verify the model, publish it and set up a watch. The trial installer accepts four optional switches and leaves them off by default.| `392fdd94`, `d2bfe7f9` |
+|M06.6|Two nurseries used identical tray names across leap day. Their independent readings went from 82 to 75 and 58 to 51. February 30 now blocks publication. The revised pack passed fresh verification and published as v2.| `914f0214`, `048c0f34` |
+|M07|Confirmed incidents awaiting recovery used to disappear. Each industry retained one unresolved incident. A seven-period report excluded an earlier missing day. Checks covered explicit dates, delayed filter responses, Markdown downloads and consistent job and detail views.| `2a0c48c7`, `a13de08f`, `48223de2` |
+|M08|Investigators can pause immediately, correct invalid evidence times in place and create a revision after expiry with the scheduler off. Access revocation clears the investigation.| `57897441`, `075702b1`, `0c878ce3` |
+|M09|Reviewers can save over intranet HTTP and retain drafts after routine closure or a tab change. A data issue stops recommendations. A second person approved a method and a later reviewer withdrew it.| `0153a5c5`, `6e53112b`, `a8c4d116` |
+|M10|Intranet approval works. An obsolete task can no longer display the signing controls for a replacement revision. Manufacturing approved a proposal and logistics rejected one. Later decisions recorded no action and a request for evidence.| `2b42e4be`, `fdef5387`, `5bd03833` |
+|Across stages|Returning to the report rechecks identity and access, keeps investigation and scenario inputs for the same revision, and clears content after access loss. Reassessment was launched from the evidence drawer and compared to the original.| `28d4bd7f`, `b5ddec5a`, `549a5fb5` |
+
+SQLite and common backend tests passed 659 cases with nine environment skips. PostgreSQL 16 passed 480 with six browser skips. The production build, six Chrome tests, ten multiprocess tests and 16 packaging checks passed. Suites overlap. Ten synthetic reports yielded 30/30 correct quantitative bindings and 50/50 supported assertions. There were no applicable unknown questions.
+
+Both installation runs started with empty volumes. Separate role tests used isolated instances. Some prepared metrics or scheduler incidents in fixtures. Focus and visibility events simulated returning to a headless tab. No customer systems were connected. Model quality, production concurrency, costs and business returns remain unverified. One manufacturing diagnosis reached its budget. The earlier worker startup timeout did not recur and its cause remains unknown.
+
 ## Business checks and results
 
 | Stage | What the run established | Reference |
