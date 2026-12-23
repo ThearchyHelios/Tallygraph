@@ -63,7 +63,9 @@ def fields(kind, unit):
 ])
 async def test_measure_journey(iso_env, label, kind, unit, expected):
     _, client, _ = iso_env
-    base = await workspace(client, label)
+    # 月报归档时源表里已有后五个月。它们不能成为五月的历史样本。
+    later = [(f"2026-{m:02}-01", "A", "X", "m1", 70, 1) for m in range(6, 11)]
+    base = await workspace(client, label, [*ROWS, *later] if kind == "sum" else ROWS)
     refs = [{"period": p, "expected_value": val} for p, val in zip(("2026-04", "2026-05"), expected)]
     await api(client, "POST", base + "/documents", json={
         "title": "独立月报", "doc_role": "reference_answer", "raw_text": "台账核对",
@@ -87,6 +89,8 @@ async def test_measure_journey(iso_env, label, kind, unit, expected):
     assert report["status"] == "completed", report["summary_markdown"][:1300]
     assert report["trust_level"] == "verified_trusted", report["summary_markdown"][:1300]
     assert [report["base_value"], report["target_value"]] == pytest.approx(expected, abs=0.005)
+    assert report["l0_baseline_status"] == "insufficient_history"
+    assert report["comparison_kind"] == "designated_comparison"
     opened = await api(client, "GET", "/api/monitoring/checks/" + report["diagnosis_run_id"])
     assert opened["target_value"] == report["target_value"]
     assert opened["check_sheet"]["unit"] == unit
@@ -95,7 +99,7 @@ async def test_measure_journey(iso_env, label, kind, unit, expected):
     for result in (report, opened):
         presentation = dumps([result["summary_markdown"], result["conclusions"], result["fact_card"],
                               result["check_sheet"], result["dimension_breakdowns"]], ensure_ascii=False)
-        for term in ("分子", "分母", "停机", "产能", "未报工", "承运商"):
+        for term in ("分子", "分母", "停机", "产能", "未报工", "承运商", "4–8 周"):
             assert term not in presentation
         if unit != "%":
             assert "个百分点" not in presentation

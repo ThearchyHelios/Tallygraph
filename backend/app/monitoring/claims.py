@@ -583,7 +583,7 @@ def _build_four_tier_conclusions(
                 "code": "insufficient_history",
                 "evidence_status": "pending_verification",
                 "claim": "历史有效周期不足（少于 7 期），当前仅对比指定的两期数据，异常检测模型未判断此次变化属于「正常」还是「异常」。",
-                "action": "建议补充至少 4–8 周完整历史数据以建立稳健基线与季节性参考。",
+                "action": "请按指标的统计周期补齐历史数据，确认截至目标期至少有 7 个有效期次，再检查基线。",
             }
         )
 

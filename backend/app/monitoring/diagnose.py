@@ -54,6 +54,7 @@ from app.monitoring.quality import (
     DEFAULT_TOLERANCE_PP,
     ReconciliationReport,
     ReconciliationSpec,
+    _parse_period_span,
     snapshot_metric_definition,
 )
 from app.monitoring.reconcile import reconcile_metric_periods
@@ -587,11 +588,18 @@ async def execute_metric_diagnosis(
             else ("forced_comparison" if req.force_drill else "baseline_gated")
         )
 
+        # Older reports may be opened after subsequent periods have arrived.
+        # Count history through the target only. Reverse comparisons still
+        # need the explicitly requested later base in the evidence series.
+        _, cutoff = _parse_period_span(req.target_period or "", eff_grain)
+        _, base_end = _parse_period_span(req.base_period or "", eff_grain)
+        evidence_end = max(cutoff, base_end) if cutoff and base_end else cutoff
         if req.base_period and req.target_period:
             probe_sql, _ = compile_metric_sql(
                 metric,
                 source=source,
                 entities=all_entities,
+                date_to=cutoff.isoformat() if cutoff else None,
                 group_by_date=True,
                 time_grain=eff_grain,
                 filters=eff_scope or None,
@@ -614,6 +622,7 @@ async def execute_metric_diagnosis(
             metric_key=metric.key,
             target_period=req.target_period,
             base_period=req.base_period,
+            date_to=evidence_end.isoformat() if evidence_end else None,
             time_grain=eff_grain,
             max_object_hops=max(0, min(int(req.max_object_hops), 3, budget.max_hops if ledger.enabled else 3)),
             on_stage=ledger.enter_stage,

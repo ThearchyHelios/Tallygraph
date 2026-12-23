@@ -469,7 +469,7 @@ async def validate_watch_config(
     if not isinstance(spec, Mapping) or not spec.get("fact_table"):
         warnings.append({
             "code": "no_reconcile_spec",
-            "message": "未配置独立分子分母复算规范（reconcile_spec），运行时将标记为「未独立复算（观测级）」。",
+            "message": "未配置独立复算规则，运行时将标记为「未独立复算（观测级）」。",
         })
 
     snap = snapshot_metric_definition(metric, entities=all_entities, timezone_name=tz_name)
