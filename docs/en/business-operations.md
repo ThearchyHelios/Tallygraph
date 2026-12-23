@@ -181,3 +181,7 @@ My watches distinguishes an empty catalog from an unconfirmed scope and a failed
 ## Use the same historical metric name in attribution
 
 Plan lists, details and assistant inputs share the directory's display name for authorized metrics with matching publication evidence. Identity and edition still govern selection and execution. A live check on an older spreadsheet proposed a store breakdown without saving a draft.
+
+## Read changes on the check sheet
+
+Equal readings show no change. Nonzero changes below the display precision show direction and an upper bound. Direction alone no longer implies a favorable or unfavorable result. The sheet shows scope, readings and limitations first. Expand the details for the full run identifier, manifest fingerprint and analysis mode. Retail and support checks exercise equal readings, while subscription revenue increases by eighteen.

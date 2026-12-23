@@ -818,7 +818,7 @@ function Detail({ canBuild }: { canBuild: boolean }) {
       ) : (
         <div className="flex flex-col gap-5">
           {/* A. Anomaly Overview Card */}
-          <section className="rounded-xl border bg-panel p-5">
+          <section data-testid="comparison-overview" className="rounded-xl border bg-panel p-5">
             <div className="flex flex-wrap items-start justify-between gap-4">
               <div>
                 <div className="flex flex-wrap items-center gap-2">
@@ -861,10 +861,12 @@ function Detail({ canBuild }: { canBuild: boolean }) {
                   {report?.delta != null && (
                     <span
                       className="text-base font-semibold"
-                      style={{ color: report.delta < 0 ? 'var(--err)' : 'var(--ok)' }}
+                      data-testid="comparison-delta"
                     >
-                      {report.delta > 0 ? '↑ +' : '↓ '}
-                      {report.delta.toFixed(2)} {deltaUnit}
+                      {report.delta === 0 ? '持平' : <>
+                        {report.delta > 0 ? '上升 ' : '下降 '}
+                        {Math.abs(report.delta) < 0.01 ? '不足 0.01' : Math.abs(report.delta).toFixed(2)} {deltaUnit}
+                      </>}
                     </span>
                   )}
                   {report?.base_value != null && (
@@ -880,18 +882,13 @@ function Detail({ canBuild }: { canBuild: boolean }) {
                   <div>
                     范围：<b className="text-fg">{report.scope_label}</b>
                   </div>
-                  <div className="mono">
-                    Run: {report.diagnosis_run_id.slice(0, 10)} · Manifest: {report.manifest_hash.slice(0, 10)}
-                  </div>
-                  <div>
-                    摘要模式：
-                    <span className="mono text-fg">{report.narrative_mode}</span>
-                    {report.investigation?.investigation_mode && (
-                      <span className="ml-2">
-                        调查模式：<b className="mono text-fg">{report.investigation.investigation_mode}</b>
-                      </span>
-                    )}
-                  </div>
+                  <details className="max-w-full break-all">
+                    <summary className="cursor-pointer">查看核对编号与分析方式</summary>
+                    <div>运行编号 · {report.diagnosis_run_id}</div>
+                    {report.manifest_hash && <div>证据清单指纹 · {report.manifest_hash}</div>}
+                    <div>摘要模式 · {report.narrative_mode}</div>
+                    {report.investigation?.investigation_mode && <div>调查模式 · {report.investigation.investigation_mode}</div>}
+                  </details>
                 </div>
               )}
             </div>

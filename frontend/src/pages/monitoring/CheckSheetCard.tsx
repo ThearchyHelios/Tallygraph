@@ -30,7 +30,7 @@ const SHEET_STATUS_META: Record<
     bg: 'color-mix(in srgb, var(--ok) 14%, transparent)',
   },
   observation_only: {
-    label: '观测级分析边界（未核准 / 缺外部参考）',
+    label: '仅供观察，尚未独立核验',
     color: 'var(--warn)',
     bg: 'color-mix(in srgb, var(--warn) 14%, transparent)',
   },
@@ -141,9 +141,10 @@ export function CheckSheetCard({
             className="font-semibold"
             style={{ color: checkSheet.observation_only ? 'var(--warn)' : 'var(--accent)' }}
           >
-            {checkSheet.observation_only ? '观测级分析边界提示：' : '独立复算核验说明：'}
+            {checkSheet.observation_only ? '使用限制 · ' : '核对依据 · '}
           </span>
-          <span className="text-fg">{checkSheet.observation_boundary_note}</span>
+          <span className="text-fg">{checkSheet.observation_boundary_note
+            .replace(/^观测级分析边界：/, '').replace('（observation_only）', '')}</span>
         </div>
       )}
 
