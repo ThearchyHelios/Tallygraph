@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { CompareForm, Comparison, type ScenarioSheet } from './ScenarioCompare'
 import { DecisionPanel } from './ScenarioDecision'
+import { monitoringRequestKey } from './monitoringRequestKey'
 import { useCatalog } from '../../store/catalog'
 import { ApiError, get, request } from '../../api/http'
 
@@ -121,7 +122,7 @@ export function MonitoringScenarioPanel({ runId }: { runId: string }) {
     if (saving) return
     const serialized = JSON.stringify(body)
     const action = path + serialized
-    if (pending.current?.body !== action) pending.current = { key: crypto.randomUUID(), body: action }
+    if (pending.current?.body !== action) pending.current = { key: monitoringRequestKey(), body: action }
     setSaving(true)
     setError('')
     try {

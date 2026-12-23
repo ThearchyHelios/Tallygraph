@@ -11,11 +11,14 @@ assert(/^[a-f0-9]{32}$/.test(process.env.SCENARIO_FIXTURE ?? ''))
 const fixture=url+'/test-only/'+process.env.SCENARIO_FIXTURE
 const guard=await fetch(fixture,{redirect:'error'})
 assert.deepEqual(await guard.json(),{fixture:'monitoring-scenarios',scene})
-const browser=await chromium.launch({executablePath:process.env.CHROME_BIN||'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',headless:true})
+// Chrome exposes more APIs on http://127.0.0.1 than on an HTTP intranet host.
+const site='http://scenarios.test:'+port
+const browser=await chromium.launch({args:['--host-resolver-rules=MAP scenarios.test 127.0.0.1','--no-proxy-server'],executablePath:process.env.CHROME_BIN||'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',headless:true})
 const p=await browser.newPage({viewport:{width:1500,height:1100},acceptDownloads:true})
 p.setDefaultTimeout(13000)
 await p.route('**/*',r=>r.request().url().startsWith(url+'/')?r.continue():r.abort())
-p.on('pageerror',e=>console.log("page error",e.message))
+const errors=[]
+p.on('pageerror',e=>errors.push(e.message))
 const btn=name=>p.getByRole('button',{name,exact:typeof name==="string"}).first(),field=s=>p.getByPlaceholder(s),tab=name=>p.getByRole('navigation',{name:"业务建模工作流步骤"}).getByRole("button",{name}).click()
 const pause=()=>p.waitForTimeout(340)
 const shot=async key=>{
@@ -23,16 +26,29 @@ const shot=async key=>{
   writeFileSync(dir+'/'+key+'.txt',await p.locator('body').innerText())
 }
 async function act(verb,end,action,allowFailure=false){
- const r=p.waitForResponse(res=>res.url().includes('/api/')&&res.url().endsWith(end)&&res.request().method()===verb,{timeout:120000})
+ const r=p.waitForResponse(res=>(res.url().includes('/api/')&&res.url().endsWith(end)&&res.request().method()===verb)||
+    (verb==='PATCH'&&res.url().endsWith('/datasources/upload')&&!res.ok()),{timeout:120000})
  await action()
  const res=await r
  const data=await res.json()
- console.log(verb,end,res.status(),data.can_publish??'',data.open_question_count??'',data.snapshot_version??'')
+ console.log(res.request().method(),new URL(res.url()).pathname,res.status(),data.can_publish??'',data.open_question_count??'',data.snapshot_version??'')
  if(!res.ok()&&!allowFailure)throw Error(JSON.stringify(data).slice(0,250))
  await pause()
  return data
 }
 try{
+ const pw=crypto.randomUUID()
+ const enableLogin=async()=>{
+   const headers={'X-AgentLab-Request':'1'}
+   const admin=p.request
+   // Bootstrap two real local accounts only after the test-only fixture check.
+   const login=await admin.put(url+'/api/auth/settings',{headers,data:{mode:'local',bootstrap:{username:'firstadmin',password:pw}}})
+   assert.equal(login.status(),200, 'enable temp local auth: '+login.status())
+   const created=await admin.post(url+'/api/users',{headers,data:{username:"reviewer",role:"admin",password:pw}})
+   assert.equal(created.status(),201,'create temporary reviewer: '+created.status())
+ }
+ // Test authenticated modeling from day one and enabling login on an existing check.
+ if (mfg) await enableLogin()
  await p.goto(url+'/modeling')
  await btn('样例与空白说明').click()
  const files={}
@@ -132,17 +148,11 @@ try{
  const id=ok.diagnosis_run_id
  const correctText=await p.locator("body").innerText()
  console.log('correct match',correctText.includes(event),correctText.includes(id.slice(0,10)))
- const pw=crypto.randomUUID()
- const headers={'X-AgentLab-Request':'1'}
- const admin=p.request
- // Bootstrap two real local accounts only after the test-only fixture check.
- const login=await admin.put(url+'/api/auth/settings',{headers,data:{mode:'local',bootstrap:{username:'firstadmin',password:pw}}})
- assert.equal(login.status(),200, 'enable temp local auth: '+login.status())
- const created=await admin.post(url+'/api/users',{headers,data:{username:"reviewer",role:"admin",password:pw}})
- assert.equal(created.status(),201,'create temporary reviewer: '+created.status())
+ if (!mfg) await enableLogin()
  const scenarioUrl=url+'/api/monitoring/checks/'+id+'/scenarios'
  await p.route(scenarioUrl,r=>r.fulfill({status:503,json:{detail:"合成中断"}}),{times:1})
- await p.goto(url+'/monitoring/checks/'+id)
+ assert.equal(p.url(),url+'/monitoring/checks/'+id)
+ await p.reload()
  await btn("刷新重试").click()
  const read=await (await p.request.get(url+"/api/monitoring/checks/"+id)).json()
  assert.equal(read.reconciliation.target.numerator,mfg?"112":"160")
@@ -197,20 +207,43 @@ try{
  await shot("pending")
  const other=await browser.newPage({viewport:{width:1500,height:1100}})
  other.setDefaultTimeout(15000)
- await other.route('**/*',r=>r.request().url().startsWith(url+'/')?r.continue():r.abort())
- const session=await other.request.post(url+'/api/auth/login',{headers,data:{username:"reviewer",password:pw}})
- assert.equal(session.status(),200)
- const count=await (await other.request.get(url+'/api/tasks/count')).json()
- console.log("reviewer inbox",count.mine)
- assert.equal(count.mine,1)
- await other.goto(url+'/apps/inbox/'+receipt.approval_task_id)
- await other.getByRole("link",{name:"前往情景对比"}).click()
+ other.on('pageerror',e=>errors.push(e.message))
+ await other.route('**/*',r=>r.request().url().startsWith(site+'/')?r.continue():r.abort())
+ await other.goto(site+'/')
+ await other.locator('#login-username').fill("reviewer")
+ await other.locator('#login-password').fill(pw)
+ await other.locator('[data-login-form] button[type="submit"]').click()
+ await other.locator('[data-approval-badge]').waitFor()
+ assert.equal(await other.evaluate(()=>window.isSecureContext),false)
+ const myCount=()=>other.evaluate(async ()=>(await (await fetch('/api/tasks/count')).json()).mine)
+ assert.equal(await myCount(),1)
+ if (mfg) {
+   await other.locator('[data-approval-badge]').click()
+   await other.locator('[data-task-id="'+receipt.approval_task_id+'"]').click()
+ } else {
+   await other.locator('a[href="/apps"]').first().click()
+   await other.locator('[data-inbox-task="'+receipt.approval_task_id+'"]').click()
+ }
+ const goToScenario=other.getByRole("link",{name:"前往情景对比"})
+ await goToScenario.waitFor()
+ writeFileSync(dir+"/reviewer-before.txt",await other.locator('body').innerText())
+ await goToScenario.click()
  const otherPanel=other.getByTestId('monitoring-scenarios')
  await otherPanel.locator('summary').first().click()
  await otherPanel.locator("textarea[name=note]").fill(mfg?"仅限当前数量、期限与责任范围的合成试验":"本期没有可用资源，暂不采纳")
+ const sign=otherPanel.getByRole("button",{name:mfg?"批准本修订":"驳回本修订"})
+ let originalKey
+ await other.route('**/actions',async route=>{
+   originalKey=route.request().headers()['idempotency-key']
+   await route.fulfill({status:503,json:{detail:"审批暂时中断"}})
+ },{times:1})
+ await sign.click()
+ await otherPanel.getByRole('alert').waitFor()
+ assert(originalKey)
  const finish=other.waitForResponse(res=>res.url().endsWith('/actions')&&res.request().method()==='POST')
- await otherPanel.getByRole("button",{name:mfg?"批准本修订":"驳回本修订"}).click()
+ await sign.click()
  const resolved=await finish
+ assert.equal(resolved.request().headers()['idempotency-key'],originalKey)
  const reviewed=await resolved.json()
  assert.equal(resolved.status(),200,JSON.stringify(reviewed).slice(0,180))
  assert.equal(reviewed.id,receipt.id)
@@ -221,8 +254,7 @@ try{
  await otherPanel.getByText(yes).waitFor()
  await otherPanel.getByRole("region",{name:"决策凭证"}).scrollIntoViewIfNeeded()
  await other.screenshot({path:dir+"/review.png"})
- const gone=await (await other.request.get(url+'/api/tasks/count')).json()
- assert.equal(gone.mine,0)
+ assert.equal(await myCount(),0)
  await other.close()
  writeFileSync(dir+"/receipt.json",JSON.stringify(reviewed,null,2))
  console.log("reviewed",reviewed.id,reviewed.state,reviewed.revision)
@@ -257,9 +289,10 @@ try{
  assert.equal((await refreshed).status(),403)
  await panel.waitFor({state:"detached"})
  assert.equal(await p.getByRole("region",{name:"决策凭证"}).count(),0)
- console.log("keyboard, retry, role separation, reload, receipts and source revocation passed")
+ assert.deepEqual(errors,[])
+ console.log("keyboard, retry, role separation, reload, intranet login, inbox, receipts and source revocation passed")
 }catch(e){
- console.error(String(e.stack).slice(0,620))
+ console.error(String(e.stack).slice(0,620),errors)
  console.log('buttons',(await p.getByRole("button").allInnerTexts()).slice(-45))
  await shot("error")
  process.exitCode=1
