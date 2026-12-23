@@ -28,7 +28,8 @@ function request(page, path, method = 'GET', data) {
   }, { path, method, data })
 }
 async function open(user) {
-  const page = await browser.newPage({ viewport: { width: 1440, height: 990 }, serviceWorkers: 'block' })
+  const context = await browser.newContext({ viewport: { width: 1440, height: 990 }, serviceWorkers: 'block' })
+  const page = await context.newPage()
   page.setDefaultTimeout(7000)
   page.on('pageerror', e => { errors.push(e.name); console.error(e.message) })
   await page.route('**/*', route => {
@@ -48,6 +49,18 @@ async function open(user) {
   return page
 }
 const button = (p, name) => p.getByRole('button', { name, exact: true })
+async function consultNotes(page, target = '/api/monitoring/cases') {
+  const rechecked = page.waitForResponse(r => r.url().endsWith(target))
+  const notes = await page.context().newPage()
+  await notes.bringToFront()
+  const hidden = await page.evaluate(() => document.hidden)
+  await notes.close()
+  await page.bringToFront()
+  // Some headless builds leave all tabs visible. Use the browser's event handler there.
+  if (!hidden) await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+  log.realTabOcclusion = hidden
+  await (await rechecked).finished()
+}
 try {
   const page = await open(actor)
   const start = button(page, '新建复核')
@@ -75,6 +88,11 @@ try {
   })) await dialog.locator('textarea[name="' + key + '"]').fill(text)
   const expires = new Date(Date.now() + 10 * 86400000).toISOString().slice(0, 16)
   await dialog.locator('input[name="expires"]').fill(expires)
+  await consultNotes(page)
+  await dialog.waitFor()
+  assert.equal(await dialog.locator('textarea[name="basis"]').inputValue(), '现场核对排程变更和对象构成，仍缺对照记录')
+  assert(await dialog.getByLabel(/已核实第 2 行 · 比较对象占比与分母/).isChecked())
+  log.draftPreserved = true
   await page.route('**/incidents/*/cases', route => route.fulfill({ status: 503 }), { times: 1 })
   await button(dialog, '保存复核并生成草稿').click()
   await dialog.getByText(/保存失败/).waitFor()
@@ -117,6 +135,9 @@ try {
     await button(p, action).click()
     const decision = p.getByRole('dialog')
     await decision.getByLabel('操作依据').fill(reason)
+    await consultNotes(p)
+    await decision.waitFor()
+    assert.equal(await decision.getByLabel('操作依据').inputValue(), reason)
     const waiting = p.waitForResponse(r => r.url().includes('/cases/') && r.request().method() === 'POST')
     await button(decision, '确认' + action).click()
     const result = await waiting
@@ -145,21 +166,25 @@ try {
   await page.getByText('本次核查可参考的方法').waitFor()
   await page.getByText(/统计期不同，必须重新取得本期证据/).waitFor()
   await page.getByRole('region', { name: '本次核查可参考的方法' }).screenshot({ path: join(out, 'suggestion.png') })
+  await button(manager, '修订方法').click()
+  await manager.getByRole('dialog').getByLabel('操作依据').fill('未完成的修订意见')
   const feedback = await decide(page, '导致错误方向', '对照期取值不具代表性')
   assert.equal(feedback.state, 'retired')
   await page.reload()
   await page.getByText(/暂无符合当前范围和截止时间的方法/).waitFor()
   assert.equal(await button(page, '导致错误方向').count(), 0)
-  await manager.reload()
+  await consultNotes(manager)
   await manager.getByText(/已撤回 · v4/).waitFor()
+  assert.equal(await manager.locator('#case-decision').count(), 0)
+  log.staleRevisionCleared = true
   log.publication = { target, revision: published.revision, harmfulRetired: true, authorCannotApprove: true }
   const people = (await request(manager, '/api/users')).body
   const owner = (people.items ?? people).find(u => u.username === actor)
   assert(owner)
   const revoked = await request(manager, '/api/users/' + owner.id, 'PATCH', { role: 'user' })
   assert.equal(revoked.status, 200)
-  await button(page, '刷新案例').click()
-  await card.waitFor({ state: 'detached' })
+  await consultNotes(page, '/api/auth/me')
+  await page.locator('article').filter({ hasText: '对象构成变化' }).waitFor({ state: 'detached' })
   await page.reload()
   await page.waitForLoadState('networkidle')
   assert.equal(await start.count(), 0)

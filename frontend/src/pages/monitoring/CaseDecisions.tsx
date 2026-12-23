@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { Link } from 'react-router-dom'
 import { ApiError } from '../../api/http'
 import { caseApi, type Action, type CaseItem, type Decision, type Rating, type Suggestion } from '../../api/monitoringCases'
@@ -107,25 +107,16 @@ export function Decisions({ item, history, actions, reload }: {
   </div>
 }
 
-export function Methods({ run, reload }: { run: string; reload: Reload }) {
-  const [items, setItems] = useState<Suggestion[]>()
-  const [failed, setFailed] = useState(false)
+export function Methods({ run, items, reload }: { run: string; items: Suggestion[] | null; reload: Reload }) {
   const [feedback, setFeedback] = useState<{ item: Suggestion; rating: Rating }>()
-  useEffect(() => {
-    const controller = new AbortController()
-    caseApi.recommendations(run, controller.signal).then(data => {
-      if (!controller.signal.aborted) setItems(data.items)
-    }).catch(() => { if (!controller.signal.aborted) setFailed(true) })
-    return () => controller.abort()
-  }, [run])
+  const current = items?.find(i => i.case_id === feedback?.item.case_id && i.revision === feedback.item.revision)
   const title = '本次核查可参考的方法'
   return <section aria-label={title} className="space-y-3 rounded-lg border bg-bg p-3 text-xs leading-5">
     <div className="flex flex-wrap items-center justify-between gap-2">
       <h3 className="font-semibold">{title}</h3>
       <Link to="/monitoring/reviews" className="text-accent hover:underline">返回全部复核</Link>
     </div>
-    {failed ? <p role="alert">无法加载核查建议，请确认授权后刷新案例。</p>
-      : !items ? <p role="status">正在核对有效方法…</p>
+    {!items ? <p role="alert">无法加载核查建议，请确认授权后刷新案例。</p>
       : !items.length && <p className="text-dim">暂无符合当前范围和截止时间的方法。</p>}
     {items?.map(item => <div key={item.case_id} className="space-y-2">
       <p><strong>{item.kind === 'historical_counterexample' ? '历史反例' : '历史方法'} · v{item.revision}</strong>　{item.method}</p>
@@ -142,9 +133,9 @@ export function Methods({ run, reload }: { run: string; reload: Reload }) {
           <button key={rating} className="btn btn-sm" type="button" onClick={() => setFeedback({ item, rating })}>{operations[rating]}</button>)}
       </div>
     </div>)}
-    {feedback && <DecisionDialog action={feedback.rating} close={() => setFeedback(undefined)} reload={reload}
-      save={(form, key) => caseApi.feedback(feedback.item, run, feedback.rating, String(form.get('decision')), key)}>
-      <p>{feedback.item.method}</p>
+    {feedback && current && <DecisionDialog action={feedback.rating} close={() => setFeedback(undefined)} reload={reload}
+      save={(form, key) => caseApi.feedback(current, run, feedback.rating, String(form.get('decision')), key)}>
+      <p>{current.method}</p>
     </DecisionDialog>}
   </section>
 }

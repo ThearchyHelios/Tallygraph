@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { ClipboardCheck, Flag } from 'lucide-react'
 import { monitoringApi } from '../../api/monitoring'
@@ -25,25 +25,36 @@ export function MonitoringReviewsPage() {
   const [loading, setLoading] = useState(true)
   const [actionFilter, setActionFilter] = useState('')
   const [dataIssueOnly, setDataIssueOnly] = useState(false)
+  const requestId = useRef(0)
 
   const load = useCallback(async () => {
+    const sequence = ++requestId.current
     setLoading(true)
+    setItems([])
     try {
       const res = await monitoringApi.listReviews({
         action: actionFilter || undefined,
         data_issue_only: dataIssueOnly || undefined,
         limit: 100,
       })
-      setItems(res.items)
+      if (sequence === requestId.current) setItems(res.items)
     } catch (e) {
-      toast.error(e)
+      if (sequence === requestId.current) toast.error(e)
     } finally {
-      setLoading(false)
+      if (sequence === requestId.current) setLoading(false)
     }
   }, [actionFilter, dataIssueOnly])
 
   useEffect(() => {
     void load()
+    const refresh = () => {
+      if (document.hidden) {
+        requestId.current++
+        setItems([])
+      } else void load()
+    }
+    document.addEventListener('visibilitychange', refresh)
+    return () => { requestId.current++; document.removeEventListener('visibilitychange', refresh) }
   }, [load])
 
   return (
@@ -55,7 +66,7 @@ export function MonitoringReviewsPage() {
     >
       <div className="flex flex-col gap-4">
         {me && (me.mode === 'off' || me.verified) && atLeast(me, 'builder') && (
-          <CaseReviewPanel key={`${me.mode}:${me.username}`} onSaved={() => void load()} />
+          <CaseReviewPanel key={JSON.stringify([me.mode, me.username, me.role, me.groups])} onSaved={() => void load()} />
         )}
         <section className="flex flex-wrap items-center gap-3 rounded-xl border bg-panel p-3.5 text-xs">
           <select

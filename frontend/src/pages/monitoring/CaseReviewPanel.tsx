@@ -2,7 +2,8 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { ClipboardCheck, RefreshCw } from 'lucide-react'
 import { ApiError } from '../../api/http'
-import { caseApi, type AvailableSource, type CaseHint, type CaseMaterial, type CaseItem, type ReviewDetails, type ReviewQueue } from '../../api/monitoringCases'
+import { caseApi, type AvailableSource, type CaseHint, type CaseMaterial, type CaseItem, type ReviewDetails, type ReviewQueue, type Suggestion } from '../../api/monitoringCases'
+import { useAuth } from '../../store/auth'
 import { Decisions, Methods } from './CaseDecisions'
 import { monitoringRequestKey } from './monitoringRequestKey'
 import { Modal } from '../../components/ui'
@@ -75,10 +76,10 @@ function Material({ source, onCitation }: { source: AvailableSource; onCitation:
   </details>
 }
 
-function Review({ queue, onClose, onSaved, onStale }: {
+function Review({ queue, source, setSource, onClose, onSaved, onStale }: {
+  source: AvailableSource; setSource: (source: AvailableSource) => void
   queue: ReviewQueue; onClose: () => void; onSaved: () => void; onStale: () => void
 }) {
-  const [source, setSource] = useState(queue.sources[0])
   const [error, setError] = useState('')
   const [saving, setSaving] = useState(false)
   const selected = useRef<Citation | null>(null)
@@ -178,47 +179,77 @@ export function CaseReviewPanel({ onSaved }: { onSaved: () => void }) {
   const [search] = useSearchParams()
   const run = search.get('caseRun')
   const [queue, setQueue] = useState<ReviewQueue>()
-  const [opened, setOpened] = useState(false)
+  const [source, setSource] = useState<AvailableSource>()
+  const [methods, setMethods] = useState<Suggestion[] | null>(null)
+  const [checking, setChecking] = useState(false)
   const [message, setMessage] = useState('')
   const active = useRef<AbortController | null>(null)
-  const reload = useCallback(async (note = '') => {
+  const reload = useCallback(async (note = '', revalidate = false) => {
     active.current?.abort()
     const controller = new AbortController()
     active.current = controller
-    setOpened(false)
-    setQueue(undefined)
+    // Preserve in-memory edits while the reviewer consults another tab. Never
+    // display them again until both identity and source have been rechecked.
+    setChecking(revalidate)
+    if (!revalidate) {
+      setSource(undefined)
+      setQueue(undefined)
+    }
     setMessage(note)
     try {
+      if (revalidate && !await useAuth.getState().load()) throw new Error()
+      if (controller.signal.aborted) return
       const data = await caseApi.queue(controller.signal)
-      if (!controller.signal.aborted) setQueue(data)
+      const suggestions = data.enabled && run
+        ? await caseApi.recommendations(run, controller.signal).catch(() => null)
+        : null
+      if (controller.signal.aborted) return
+      setMethods(suggestions?.items ?? null)
+      setQueue(data)
+      setSource(previous => previous && data.sources.find(s => s.incident_id === previous.incident_id
+        && s.expected_revision === previous.expected_revision && s.run_id === previous.run_id
+        && s.report_revision === previous.report_revision))
     } catch (err) {
-      if (controller.signal.aborted || (err instanceof ApiError && err.status === 404)) return
+      if (controller.signal.aborted) return
+      setSource(undefined)
+      setQueue(undefined)
+      setMethods(null)
+      if (err instanceof ApiError && err.status === 404) return
       setMessage('无法读取案例，请检查当前授权或连接后刷新。')
+    } finally {
+      if (!controller.signal.aborted) setChecking(false)
     }
-  }, [])
+  }, [run])
   useEffect(() => {
     void reload()
-    const refresh = () => { if (!document.hidden) void reload() }
+    const refresh = () => {
+      if (document.hidden) {
+        active.current?.abort()
+        setChecking(true)
+      } else void reload('', true)
+    }
     document.addEventListener('visibilitychange', refresh)
     return () => { active.current?.abort(); document.removeEventListener('visibilitychange', refresh) }
   }, [reload])
   if (!queue?.enabled && !message) return null
   const sources = queue?.sources.filter(s => !run || s.run_id === run) ?? []
-  return <section className="space-y-3 rounded-xl border bg-panel p-4">
+  return <section hidden={checking} className="space-y-3 rounded-xl border bg-panel p-4">
     <div className="flex flex-wrap items-center gap-2">
       <h2 className="mr-auto text-sm font-semibold">现场案例</h2>
       <button type="button" className="btn btn-sm" onClick={() => void reload()}><RefreshCw size={14} /> 刷新案例</button>
       {queue?.enabled && <button type="button" className="btn btn-sm btn-primary" disabled={!sources.length}
-        onClick={() => setOpened(true)}><ClipboardCheck size={14} /> 新建复核</button>}
+        onClick={() => setSource(sources[0])}><ClipboardCheck size={14} /> 新建复核</button>}
     </div>
     {message && <p role="status" className="text-xs">{message}</p>}
     {queue?.enabled && <>
       <p className="text-xs leading-5 text-dim">
         {sources.length ? '复核当前有证据的异常。草稿须经独立审核，历史经验只能用来建议核查方法。' : '暂无可复核的有效异常，请核对报告修订与当前授权。'}
       </p>
-      {run && <Methods key={run} run={run} reload={reload} />}
-      {queue.items.map(item => <CaseCard key={item.case_id} item={item} queue={queue} reload={reload} />)}
-      {opened && !!sources.length && <Review queue={{ ...queue, sources }} onClose={() => setOpened(false)}
+      {run && <Methods key={run} run={run} items={methods} reload={reload} />}
+      {queue.items.map(item => <CaseCard key={[item.case_id, item.revision, ...queue.actions[item.case_id]].join(':')}
+        item={item} queue={queue} reload={reload} />)}
+      {source && sources.includes(source) && <Review queue={{ ...queue, sources }} source={source} setSource={setSource}
+        onClose={() => setSource(undefined)}
         onSaved={() => { onSaved(); void reload('已保存复核及案例草稿。') }}
         onStale={() => void reload('权限或报告修订已变更，请重新选择。')} />}
     </>}
