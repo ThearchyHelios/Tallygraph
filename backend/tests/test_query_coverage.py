@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import uuid
+from types import SimpleNamespace
 
 import pytest
 
@@ -194,8 +195,6 @@ def test_zero_columns():
 async def test_the_weekly_report_shape_on_mysql(monkeypatch):
     """部署上那张周报的形状（MySQL）：一条查询用标量子查询一次取几列，上周、上上周按运行当天现算；到访表只有最新一天，
     列存成 VARCHAR 'YYYYMMDD'。界由库算出来是 DATE 类型：MySQL 把文本列转成日期再比，照常判。两段区间各记一条。"""
-    from types import SimpleNamespace
-
     last = ("event_date >= DATE_SUB(CURRENT_DATE, INTERVAL (WEEKDAY(CURRENT_DATE) + 7) DAY) "
             "AND event_date < DATE_SUB(CURRENT_DATE, INTERVAL WEEKDAY(CURRENT_DATE) DAY)")
     before = ("event_date >= DATE_SUB(CURRENT_DATE, INTERVAL (WEEKDAY(CURRENT_DATE) + 14) DAY) "
@@ -234,10 +233,17 @@ async def test_the_weekly_report_shape_on_mysql(monkeypatch):
     assert all(t.startswith("SELECT ") for t in seen)
 
 
-async def test_a_live_range_is_kept_for_a_while(monkeypatch):
-    """现查到的范围在进程里记几分钟：一张图里几个取数节点、助手自查几轮查同一张表，不再每次全表 MIN / MAX。"""
-    from types import SimpleNamespace
+@pytest.fixture
+def probe_clock(monkeypatch):
+    # 保留生产用的有序缓存行为，只替换本模块的时钟，不影响异步查询时限。
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(coverage, "_LIVE", type(coverage._LIVE)())
+    monkeypatch.setattr(coverage, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    return clock
 
+
+async def test_a_live_range_is_kept_for_a_while(monkeypatch, probe_clock):
+    """现查到的范围在进程里记几分钟：一张图里几个取数节点、助手自查几轮查同一张表，不再每次全表 MIN / MAX。"""
     seen: list[str] = []
 
     async def probe(source, text):
@@ -245,44 +251,75 @@ async def test_a_live_range_is_kept_for_a_while(monkeypatch):
         return ["20200101", "20200101"], ["text", "text"]
 
     monkeypatch.setattr(coverage, "_probe", probe)
-    monkeypatch.setattr(coverage, "_LIVE", {})
     source = SimpleNamespace(name=f"plant_{uuid.uuid4().hex[:6]}", kind="sqlite", schema_cache=None, id="s1")
     payload = {"columns": ["n"], "rows": [[0]], "row_count": 1, "column_types": {"n": "number"}}
     sql = "SELECT COUNT(*) AS n FROM gate_events WHERE event_date >= '20261012'"
-    for _ in range(2):
-        assert len(await coverage.result_gaps(source, sql, payload)) == 1
+    for now in (0, coverage.LIVE_TTL_S - 1):
+        probe_clock.now = now
+        [gap] = await coverage.result_gaps(source, sql, payload)
+        assert gap["basis"] == "live" and gap["data_range"] == ["2020-01-01", "2020-01-01"]
     assert sum("MIN(" in t for t in seen) == 1
+    # 缓存命中不续期。到期重查，零有效期下每次都要探查。
+    probe_clock.now = coverage.LIVE_TTL_S
     monkeypatch.setattr(coverage, "LIVE_TTL_S", 0.0)
-    coverage._LIVE.clear()
-    await coverage.result_gaps(source, sql, payload)
-    await coverage.result_gaps(source, sql, payload)
+    for _ in range(2):
+        [gap] = await coverage.result_gaps(source, sql, payload)
+        assert gap["basis"] == "live"
     assert sum("MIN(" in t for t in seen) == 3, "过期了就重新现查"
 
 
-async def test_a_failed_probe_is_not_retried_for_a_while(monkeypatch):
+async def test_a_failed_probe_is_not_retried_for_a_while(monkeypatch, probe_clock):
     """现查没成功（大表全表 MIN / MAX 超时）也记几分钟：期间同一张表直接退回剖析，不再每次白等探查的时限。"""
-    from types import SimpleNamespace
-
     seen: list[str] = []
 
     async def probe(source, text):
         seen.append(text)
-        return None
+        if len(seen) == 1:
+            return None
+        return ["20261001", "20261002"], ["text", "text"]
 
     async def facts(table):
         return {"at": "2026-10-01T03:00:00+00:00", "date_ranges": [{"column": "event_date", "min": "20260930",
                                                                      "max": "20260930"}]}
 
     monkeypatch.setattr(coverage, "_probe", probe)
-    monkeypatch.setattr(coverage, "_LIVE", {})
     source = SimpleNamespace(name=f"plant_{uuid.uuid4().hex[:6]}", kind="sqlite", schema_cache=None, id="s-failed")
     payload = {"columns": ["n"], "rows": [[0]], "row_count": 1, "column_types": {"n": "number"}}
     sql = "SELECT COUNT(*) AS n FROM gate_events WHERE event_date >= '20261012'"
-    for _ in range(3):
+    for now in (0, 1, coverage.LIVE_TTL_S - 1):
+        probe_clock.now = now
         [gap] = await coverage.result_gaps(source, sql, payload, facts=facts)
-        assert gap["basis"] == "profile"
+        assert gap["basis"] == "profile" and gap["basis_at"] == "2026-10-01"
     assert sum("MIN(" in t for t in seen) == 1, "失败的现查也记着，期间不再白等"
-    monkeypatch.setattr(coverage, "LIVE_TTL_S", 0.0)
-    coverage._LIVE.clear()
-    await coverage.result_gaps(source, sql, payload, facts=facts)
+    probe_clock.now = coverage.LIVE_TTL_S
+    [gap] = await coverage.result_gaps(source, sql, payload, facts=facts)
+    assert gap["basis"] == "live" and gap["data_range"] == ["2026-10-01", "2026-10-02"]
     assert sum("MIN(" in t for t in seen) == 2, "过期了就重新现查"
+
+
+async def test_repeated_queries_keep_the_recent_range_and_warn_after_eviction(plant, monkeypatch, probe_clock):
+    """在到访、支付、浏览三张表间切换，缓存只容两项时，最近查询过的范围仍可复用。"""
+    name, _ = plant
+    monkeypatch.setattr(coverage, "_LIVE_MAX", 2)
+    real_probe = coverage._probe
+    probes = []
+
+    async def probe(source, sql):
+        if "MIN(" in sql:
+            probes.append(sql)
+        return await real_probe(source, sql)
+
+    monkeypatch.setattr(coverage, "_probe", probe)
+    visits = "SELECT COUNT(*) AS n FROM gate_events WHERE event_date >= '20990101'"
+    payments = "SELECT COUNT(*) AS n FROM iso_events WHERE paid_on >= '2099-01-01'"
+    views = "SELECT COUNT(*) AS n FROM daily_pv WHERE day >= '2099-01-01'"
+    for query in (visits, payments, visits, views, visits, payments):
+        events = []
+        result = await _query(name, query, events)
+        assert result["rows"] == [[0]]
+        [gap] = result["no_data"]
+        assert gap["basis"] == "live" and gap["table"] in query
+        assert artifact_store.load(result["artifact"])["no_data"] == [gap]
+        assert [data["no_data"] for _, data in events if data.get("code") == "query_no_data"] == [[gap]]
+    assert len(probes) == 4
+    assert all(table in sql for table, sql in zip(("gate_events", "iso_events", "daily_pv", "iso_events"), probes))

@@ -203,11 +203,18 @@ class _Result:
     def fetchmany(self, n: int) -> list[list[Any]]:
         return self._rows[:n]
 
-    def __aiter__(self):
-        async def gen():
-            for row in self._rows:
-                yield row
-        return gen()
+
+class _Cursor(_Result):
+    def __init__(self, log: list[str]) -> None:
+        super().__init__([[1]])
+        self.log = log
+
+    async def __aiter__(self):
+        for row in self._rows:
+            yield row
+
+    async def close(self) -> None:
+        self.log.append("cursor.close")
 
 
 class _FakeConn:
@@ -229,7 +236,7 @@ class _FakeConn:
         self.log.append(f"call_timeout={getattr(self.driver, 'call_timeout', None)}")
         if self.fail:
             raise self.fail
-        return _Result([[1]])
+        return _Cursor(self.log)
 
     async def get_raw_connection(self):
         return types.SimpleNamespace(driver_connection=self.driver)
@@ -274,6 +281,7 @@ async def test_postgres_gets_a_statement_timeout_for_this_transaction_only(monke
     await run_query(_remote("postgres"), "SELECT 1", limits=QueryLimits(timeout_seconds=5))
     assert 4900 <= _budget(fake.log[0], "SET LOCAL statement_timeout = ") <= 5000, fake.log
     assert fake.log[1] == "SELECT 1", fake.log
+    assert fake.log.count("cursor.close") == 1
     # SET LOCAL 随事务回滚作废，不用也不该再发一条恢复
     assert not [s for s in fake.log[2:] if s.startswith("SET")]
 
@@ -292,14 +300,16 @@ async def test_mysql_gets_max_execution_time_and_it_is_put_back(monkeypatch):
     assert 4900 <= _budget(fake.log[0], "SET SESSION max_execution_time = ") <= 5000, fake.log
     assert "SELECT 1" in fake.log
     # 会话级设置跟着连接回池子：用完恢复成服务器的缺省，探查结构这类长操作不受它牵连
-    assert fake.log[-1] == "SET SESSION max_execution_time = DEFAULT"
+    assert fake.log.count("cursor.close") == 1
+    assert fake.log[-2:] == ["cursor.close", "SET SESSION max_execution_time = DEFAULT"]
 
 
 async def test_mariadb_uses_its_own_variable_in_seconds(monkeypatch):
     fake = _fake(monkeypatch, mariadb=True)
     await run_query(_remote("mysql"), "SELECT 1", limits=QueryLimits(timeout_seconds=5))
     assert 4900 <= _budget(fake.log[0], "SET SESSION max_statement_time = ", 1000) <= 5000, fake.log
-    assert fake.log[-1] == "SET SESSION max_statement_time = DEFAULT"
+    assert fake.log.count("cursor.close") == 1
+    assert fake.log[-2:] == ["cursor.close", "SET SESSION max_statement_time = DEFAULT"]
 
 
 async def test_oracle_gets_a_call_timeout_and_it_is_put_back(monkeypatch):
@@ -307,7 +317,30 @@ async def test_oracle_gets_a_call_timeout_and_it_is_put_back(monkeypatch):
     await run_query(_remote("oracle"), "SELECT 1 FROM DUAL", limits=QueryLimits(timeout_seconds=5))
     sent = next(_budget(s, "call_timeout=") for s in fake.log if s.startswith("call_timeout="))
     assert 4900 <= sent <= 5000, fake.log
+    assert fake.log.count("cursor.close") == 1
     assert fake.driver.call_timeout == 0, "call_timeout 跟着连接回池子，探查结构时也会被它掐"
+
+
+@pytest.mark.parametrize("read_error", [False, True], ids=["truncated", "read_error"])
+async def test_stream_closes_before_restoring_the_session_on_early_exit(monkeypatch, read_error):
+    async def rows(self):
+        yield [1]
+        if read_error:
+            raise RuntimeError("读取中断")
+        yield [2]
+        pytest.fail("超过行数限制还在读取")
+
+    monkeypatch.setattr(_Cursor, "__aiter__", rows)
+    fake = _fake(monkeypatch)
+    query = run_query(_remote("mysql"), "SELECT 1 UNION ALL SELECT 2", limits=QueryLimits(max_rows=1))
+    if read_error:
+        with pytest.raises(RuntimeError, match="读取中断"):
+            await query
+    else:
+        result = await query
+        assert result.rows == [[1]] and result.truncated
+    assert fake.log.count("cursor.close") == 1
+    assert fake.log[-2:] == ["cursor.close", "SET SESSION max_execution_time = DEFAULT"]
 
 
 @pytest.mark.parametrize("kind, driver_error", [
