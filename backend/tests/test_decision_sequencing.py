@@ -122,6 +122,42 @@ async def test_sequencing_30_jobs_3_lines_reports_gap_and_is_reproducible(tmp_pa
     assert by_id["OPT-1"].projected_metrics["weighted_tardiness_hours"] <= by_id["OPT-3"].projected_metrics["weighted_tardiness_hours"]
 
 
+def test_short_solve_reaches_a_valid_schedule_with_limited_search_work(monkeypatch):
+    """用确定性工作量重现短时限下的 CPU 竞争。仍由真正的求解器检查约束、计算下界。"""
+    from ortools.sat.python import cp_model
+    from agentlab_harness.decision.solvers import sequencing
+
+    solve = cp_model.CpSolver.Solve
+
+    def bounded(self, model):
+        self.parameters.max_deterministic_time = 0.15
+        return solve(self, model)
+
+    monkeypatch.setattr(cp_model.CpSolver, "Solve", bounded)
+    jobs_json, lines_json = _build_30_jobs_fixture()
+    jobs, lines = sequencing._normalize_jobs_and_lines({"jobs_json": jobs_json, "lines_json": lines_json})
+    result = sequencing._solve_cp_sat(
+        jobs, lines, changeover_hours=1.0, weighted=True, max_tardiness_limit=40,
+        vip_tardiness_limit=15, seed=7, time_limit_s=0.825,
+    )
+    assert result["solver_status"] == "OPTIMAL"
+    assert result["objective_value"] == result["best_bound"] == result["optimality_gap_pct"] == 0
+    by_id = {j["job_id"]: j for j in jobs}
+    assert sorted(t["job_id"] for t in result["tasks"]) == sorted(by_id)
+    previous = {}
+    for task in result["tasks"]:
+        job = by_id[task["job_id"]]
+        line = task["line"]
+        assert line in job["eligible_lines"]
+        assert task["end_hour"] - task["start_hour"] == job["duration_hours"]
+        assert task["end_hour"] <= job["due_hour"]
+        if line in previous:
+            last = previous[line]
+            setup = 1 if last["family"] != job["family"] else 0
+            assert task["start_hour"] >= last["end_hour"] + setup
+        previous[line] = task
+
+
 @pytest.mark.asyncio
 async def test_sequencing_hard_deadline_and_policy_veto_never_recommends_infeasible(tmp_path):
     """违反单工单硬截止期或交期红线的排程绝不被推荐，全不可行时如实 REFUSED。"""

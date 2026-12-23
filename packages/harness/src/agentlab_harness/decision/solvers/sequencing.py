@@ -357,7 +357,11 @@ def _solve_cp_sat(
     solver = cp_model.CpSolver()
     solver.parameters.max_time_in_seconds = layer1_budget
     solver.parameters.random_seed = int(seed)
-    solver.parameters.num_search_workers = 1  # 单线程确定性求解，确保同种子结果 100% 稳定
+    solver.parameters.num_search_workers = 1
+    # 换型回路包含成对的布尔变量。短时限下逐个试探它们会在检查热启动解之前
+    # 耗完预算。保留约束、预处理和最优性证明，只跳过这项可选的预处理。
+    if layer1_budget <= 1.0:
+        solver.parameters.cp_model_probing_level = 0
 
     status = solver.Solve(model)
     status_name = solver.StatusName(status)
@@ -403,6 +407,7 @@ def _solve_cp_sat(
         model.Minimize(setup_obj * 5 + makespan)
         solver2 = cp_model.CpSolver()
         solver2.parameters.max_time_in_seconds = rem_budget
+        solver2.parameters.cp_model_probing_level = 0  # 换型优化最多只有 0.6 秒
         solver2.parameters.random_seed = int(seed)
         solver2.parameters.num_search_workers = 1
         st2 = solver2.Solve(model)
