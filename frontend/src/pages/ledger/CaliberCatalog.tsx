@@ -24,6 +24,7 @@ import {
 } from './SemanticMetricStudio'
 import { TrialResult, TrialValidation } from './TrialResult'
 import { DefinitionDirectory, DefinitionGuide } from './DefinitionGuide'
+import { DefinitionRequests } from './DefinitionRequests'
 import type { FormSchema } from '../../typesApp'
 import type { CaliberDescriptor, CaliberTrialOut, CanonicalEntity } from '../../typesLedger'
 
@@ -43,6 +44,7 @@ export function CaliberCatalog() {
   const [params] = useSearchParams()
   const builder = useAtLeast('builder')
   if (!builder) return <DefinitionDirectory />
+  if (params.has('request')) return <DefinitionRequests execute />
   const id = params.get('metric')
   if (id !== null) return <SelectedMetric key={params.toString()} id={id} edition={params.get('version')} />
   return <ManagementCatalog />

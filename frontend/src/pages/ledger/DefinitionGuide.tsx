@@ -4,6 +4,7 @@ import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import clsx from 'clsx'
 import { businessDefinitions, type BusinessDefinition, type DefinitionSummary } from '../../api/businessDefinitions'
 import { DefinitionMaintenance, Impact } from './DefinitionMaintenance'
+import { DefinitionRequests, NewRequest } from './DefinitionRequests'
 import { Modal, PageHeader, Spinner } from '../../components/ui'
 import { useAtLeast, usePrincipal } from '../../store/auth'
 import { modelingMetricLink } from '../modeling/metricTarget'
@@ -33,6 +34,7 @@ function DefinitionActions({item, edit}: {item: BusinessDefinition; edit: () => 
         {item.can_publish_guidance ? '可审核和发布业务说明' : '可提出业务说明修改建议'}
       </span>
       <button className="btn btn-xs" type="button" onClick={edit}>维护口径</button>
+      <Link className="btn btn-xs" to={'/metrics?action=request&ref=' + encodeURIComponent(item.ref)}>申请停用或删除</Link>
       {management && ('workspace_id' in management
         ? <Link className="btn btn-xs" to={modelingMetricLink(management.workspace_id, {
             key: management.metric_key, version: Number(item.edition),
@@ -185,6 +187,7 @@ type UseDefinition = (item: BusinessDefinition) => void
 type DirectoryView = {
   refs: string[]
   editing: boolean
+  request?: 'disable' | 'delete'
   pending: boolean
   open: (query: string, pending: boolean, refs: string[], editing: boolean) => void
 }
@@ -242,6 +245,11 @@ function GuideContents({ sourceIds, initial, onChoose, page }: {
   if (editing && details) return (
     <DefinitionMaintenance sourceIds={sourceIds} initial={details[0]} onBack={ref => open([ref])} />
   )
+  if (page?.request && details?.length === 1) return <>
+    <button className="btn btn-xs mb-3" type="button" onClick={() => open([details[0].ref])}>返回口径说明</button>
+    <NewRequest target={details[0].ref} operation={page.request} />
+    <DefinitionComparison items={details} />
+  </>
   if (reading && details) return (
     <>
       <button className="btn btn-xs mb-3" type="button" onClick={back}><ChevronLeft size={13} />返回目录</button>
@@ -330,8 +338,12 @@ export function DefinitionDirectory() {
   const builder = useAtLeast('builder')
   const principal = usePrincipal()
   const refs = params.getAll('ref')
+  if (params.has('request') || params.get('requests') === '1'
+    || (params.get('action') === 'request' && params.get('operation') === 'restore')) return <DefinitionRequests />
   const view: DirectoryView = {
     refs, editing: refs.length === 1 && params.get('action') === 'maintain', pending: params.get('pending') === '1',
+    request: refs.length === 1 && params.get('action') === 'request'
+      ? (params.get('operation') === 'delete' ? 'delete' : 'disable') : undefined,
     open: (q, pending, selected, editing) => {
       const next = new URLSearchParams()
       if (q) next.set('q', q)
@@ -343,7 +355,10 @@ export function DefinitionDirectory() {
   }
   return <div className="flex h-full min-w-0 flex-col" data-definition-directory="">
     <PageHeader icon={<BookOpen size={14} />} title="指标目录" subtitle="按当前权限查看可用指标和业务口径"
-      actions={builder && <Link className="btn btn-xs" to="/ledger/calibers">指标管理</Link>} />
+      actions={<>
+        <Link className="btn btn-xs" to="/metrics?requests=1">申请记录</Link>
+        {builder && <Link className="btn btn-xs" to="/ledger/calibers">指标管理</Link>}
+      </>} />
     <div className="min-h-0 flex-1 overflow-y-auto">
       <div className="mx-auto max-w-4xl p-3 sm:p-5">
         <GuideContents key={JSON.stringify([principal?.username, principal?.role, params.toString()])}

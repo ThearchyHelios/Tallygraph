@@ -115,3 +115,9 @@ Ask why membership changed on December 21. Verify the distinct count and the pro
 Review and execution have separate audit records. Recheck roles, grants, version, consumers and the preceding decision on each action. Preview submission, review and execution. Changed inputs require a fresh preview. Applicants may withdraw before execution. Business owners can review. Only builders and administrators can execute in management.
 
 Resolve live dependencies on independent metrics first. Manage modeled and workflow metrics through their owning assets. Prefer deactivation. Restore from the executed deactivation request after checking the version. Deletion cannot be undone from a request. Accounts with overlapping roles must still confirm each operation separately.
+
+## Following requests in My work
+
+From a metric, request deactivation or deletion. Explain why, review impact and track progress. Reviewers open requests from My work and may reject or approve. A builder follows an approved independent metric request to management for a final check and execution. Restoration requires a new review from the original request. Modeled and workflow changes must be verified at the source. External changes are not automatically marked executed.
+
+Test withdrawal, resubmission, rejection, approval and execution using three accounts. Verify deactivation removes the directory entry and restoration exposes a new version. Separately test irreversible removal in an isolated environment.

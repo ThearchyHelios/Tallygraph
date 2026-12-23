@@ -5,6 +5,7 @@ import {
   SlidersHorizontal, Workflow, type LucideIcon,
 } from 'lucide-react'
 import { businessDefinitions } from '../api/businessDefinitions'
+import { definitionRequests, operations, statusLabels } from '../api/definitionRequests'
 import { modelingApi } from '../api/modeling'
 import { monitoringApi } from '../api/monitoring'
 import { tasks } from '../api/tasks'
@@ -50,6 +51,18 @@ async function guidance(): Promise<Queue> {
     rows: pending.map(i => ({
       to: '/metrics?pending=1&action=maintain&ref=' + encodeURIComponent(i.ref), title: i.name,
       detail: [i.caption, '版本 ' + i.edition, i.revision_number && '修订 ' + i.revision_number].filter(Boolean).join(' · '),
+    })),
+  }
+}
+
+async function requests(): Promise<Queue> {
+  const {items} = await definitionRequests.list()
+  const pending = items.filter(i => i.status === 'submit' || i.status === 'approve')
+  return {
+    summary: pending.length ? pending.length + ' 项申请待审核或处理' : '暂无待处理的申请。可在全部申请里查看结果或申请恢复。',
+    rows: pending.map(i => ({
+      to: '/metrics?request=' + encodeURIComponent(i.id), title: operations[i.operation] + ' · ' + i.name,
+      detail: [i.caption, '版本 ' + i.edition, i.stale ? '原口径已变化' : statusLabels[i.status]].filter(Boolean).join(' · '),
     })),
   }
 }
@@ -154,6 +167,7 @@ export function WorkPage({management = false}: {management?: boolean}) {
           {!management && <WorkList title="监控异常" icon={BellRing} to="/monitoring/incidents" load={incidents} />}
           {directory && <WorkList title="口径建议" icon={FileCheck2} to="/metrics?pending=1" load={guidance} />}
           <WorkList title="建模核对" icon={ClipboardList} to="/modeling" load={confirmations} />
+          {directory && <WorkList title="指标变更申请" icon={FileCheck2} to="/metrics?requests=1" load={requests} />}
         </div>
       </div>
     </div>
