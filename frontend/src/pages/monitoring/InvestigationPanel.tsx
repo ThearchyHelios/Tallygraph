@@ -16,6 +16,7 @@ type Item = {
   next_checks: string[]
   current: boolean
   deadline: string
+  comparison: { as_of_utc: string; anomaly_window: { start: string; end: string } | null }
   budget: { max_queries: number; max_source_requests: number; max_tools: number; max_llm_calls: number }
   usage: { source_requests: number; pending_source_requests: number; tool_calls: number; llm_calls: number; pending_llm_calls: number; late_results: number }
   allowed_actions: Action[]
@@ -73,12 +74,14 @@ function Investigation({ runId, revision }: { runId: string; revision: number })
   const [question, setQuestion] = useState('')
   const [cap, setCap] = useState(4)
   const [supplement, setSupplement] = useState(false)
+  const [formError, setFormError] = useState('')
   const sequence = useRef(0)
   const retry = useRef<{ hash: string; key: string } | null>(null)
 
   const fail = useCallback((e: unknown) => {
     setJob(null)
     setConflict(false)
+    setFormError('')
     if (e instanceof ApiError && [401, 403, 404].includes(e.status)) {
       setVisible(false)
       setError('')
@@ -131,6 +134,7 @@ function Investigation({ runId, revision }: { runId: string; revision: number })
     const serial = ++sequence.current
     setBusy(true)
     setConflict(false)
+    setFormError('')
     try {
       const result = await post<Item>(path, data, retry.current.key)
       if (serial !== sequence.current) return
@@ -146,7 +150,9 @@ function Investigation({ runId, revision }: { runId: string; revision: number })
       }
     } catch (e) {
       if (serial !== sequence.current) return
-      if (e instanceof ApiError && e.status === 409) {
+      if (!action && e instanceof ApiError && e.status === 422) {
+        setFormError('请核对调查范围、来源上限及补充记录的起止时间。')
+      } else if (e instanceof ApiError && e.status === 409) {
         setConflict(true)
         await refresh()
       } else fail(e)
@@ -207,14 +213,24 @@ function Investigation({ runId, revision }: { runId: string; revision: number })
       {job.method_suggestions.map(s => <p key={s.case_id}>历史核查方法 · {s.method}。适用条件为{s.conditions}。反例为{s.counterexample}</p>)}
       {!!job.method_suggestions.length && <Link className="text-accent" to={'/monitoring/reviews?caseRun=' + encodeURIComponent(runId)}>复核历史方法</Link>}
     </>}
-    {!waiting && !error && job?.current !== false && <form className="space-y-3" onSubmit={e => {
+    {!waiting && !error && job?.current !== false && <form className="space-y-3" onChange={() => setFormError('')} onSubmit={e => {
       e.preventDefault()
       if (!supplement) return void mutate()
       const fields = new FormData(e.currentTarget)
-      const iso = (field: string) => new Date(String(fields.get(field))).toISOString()
+      const time = (field: string) => new Date(String(fields.get(field)))
+      const start = time('active_from'), end = time('active_to')
+      const interruption = time('interrupted_from'), recovery = time('interrupted_to')
+      const recorded = time('recorded_at')
+      if ([start, end, interruption, recovery, recorded].some(d => !Number.isFinite(d.getTime()))) {
+        return setFormError('请填写有效的本地日期和时间。')
+      }
+      if (end <= start) return setFormError('计划结束须晚于计划开始。')
+      if (recovery <= interruption) return setFormError('中断结束须晚于中断开始。')
+      if (recorded < recovery) return setFormError('记录时间不能早于中断结束。')
       void mutate(undefined, {
-        kind: 'activity', recorded_at: iso('recorded_at'), activity: [{ start: iso('active_from'), end: iso('active_to') }],
-        disruptions: [{ start: iso('interrupted_from'), end: iso('interrupted_to') }],
+        kind: 'activity', recorded_at: recorded.toISOString(),
+        activity: [{ start: start.toISOString(), end: end.toISOString() }],
+        disruptions: [{ start: interruption.toISOString(), end: recovery.toISOString() }],
       })
     }}>
       <div className="flex flex-wrap items-center gap-3">
@@ -227,12 +243,17 @@ function Investigation({ runId, revision }: { runId: string; revision: number })
         <label><input type="checkbox" checked={supplement} onChange={e => setSupplement(e.target.checked)} /> 补充时间记录</label>
       </div>
       {supplement && <fieldset className="grid gap-2 md:grid-cols-2">
-        <legend>按本地时区输入原始记录，晚于原检查截止时间的资料将被排除。</legend>
+        <legend>按本地时区（{Intl.DateTimeFormat().resolvedOptions().timeZone}）输入原始记录，晚于原检查截止时间的资料将被排除。</legend>
+        {job?.comparison && <p className="md:col-span-2 text-dim">
+          原检查截止于 {new Date(job.comparison.as_of_utc).toLocaleString()}。
+          {job.comparison.anomaly_window && <>目标业务时段为 {new Date(job.comparison.anomaly_window.start).toLocaleString()} 至 {new Date(job.comparison.anomaly_window.end).toLocaleString()}。</>}
+        </p>}
         {Object.entries({ recorded_at: '记录时间', active_from: '计划开始', active_to: '计划结束', interrupted_from: '中断开始', interrupted_to: '中断结束' })
           .map(([key, name]) => <label key={key}>{name} <input required className="field" type="datetime-local" name={key} /></label>)}
       </fieldset>}
       <label className="flex gap-2 items-center">核查问题<input className="field flex-1" maxLength={400} value={question}
         placeholder="选填，保留供人工接管" onChange={e => setQuestion(e.target.value)} /></label>
+      {formError && <p role="alert" className="text-[var(--warn)]">{formError}</p>}
       <button type="submit" className="btn btn-primary btn-xs" disabled={busy}>{job ? '新建调查修订' : '发起调查'}</button>
     </form>}
   </section>

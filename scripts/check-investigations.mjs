@@ -88,17 +88,37 @@ try {
   assert(log.stopped.includes('反证') && log.stopped.includes('支持') && log.stopped.includes('待补'))
   await panel.getByLabel('逐步执行').uncheck()
   await panel.getByLabel('补充时间记录').check()
+  const list = base + '/api/monitoring/checks/' + run + '/investigations'
   for (const [name, value] of Object.entries({
     记录时间: '2026-11-30T20:00', 计划开始: '2026-11-30T15:00', 计划结束: '2026-11-30T16:00',
     中断开始: '2026-11-30T17:00', 中断结束: '2026-11-30T18:00',
   })) await panel.getByLabel(name, { exact: true }).fill(value)
+  if (password) {
+    const end = panel.getByLabel('中断结束', { exact: true })
+    await end.fill('2026-11-30T16:30')
+    await action('新建调查修订').click()
+    await panel.getByRole('alert').waitFor()
+    log.invalidInterval = await panel.innerText()
+    assert(log.invalidInterval.includes('已按要求停止'))
+    assert(log.invalidInterval.includes('中断结束须晚于中断开始'))
+    assert(log.invalidInterval.includes('Asia/Shanghai') && log.invalidInterval.includes('目标业务时段'))
+    assert.equal(await panel.getByLabel('计划结束', { exact: true }).inputValue(), '2026-11-30T16:00')
+    await end.fill('2026-11-30T18:00')
+    await panel.getByLabel('记录时间', { exact: true }).fill('2026-11-30T17:30')
+    await action('新建调查修订').click()
+    await panel.getByText('记录时间不能早于中断结束。').waitFor()
+    await panel.getByLabel('记录时间', { exact: true }).fill('2026-11-30T20:00')
+    await page.route(list, r => r.fulfill({ status: 422, json: { detail: 'test_only_validation' } }), { times: 1 })
+    await action('新建调查修订').click()
+    await panel.getByText(/请核对调查范围/).waitFor()
+    assert.equal(await end.inputValue(), '2026-11-30T18:00')
+  }
   const next = await send('新建调查修订', '/investigations')
   assert.equal(next.previous_id, id)
   await panel.getByText(/核查受限|已完成/).first().waitFor()
   log.newRevision = await panel.innerText()
   assert(log.newRevision.includes('中断均在计划活动时段之外'))
   assert(!/factor\.\d|dimension\.\d|base、target/.test(log.newRevision))
-  const list = base + '/api/monitoring/checks/' + run + '/investigations'
   await page.route(list, r => r.fulfill({ status: 503, json: { detail: 'test_only_unavailable' } }), { times: 1 })
   await action('刷新调查').click()
   await panel.getByRole('alert').waitFor()
