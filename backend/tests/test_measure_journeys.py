@@ -89,6 +89,24 @@ async def test_measure_journey(iso_env, label, kind, unit, expected):
     assert [report["base_value"], report["target_value"]] == pytest.approx(expected, abs=0.005)
     opened = await api(client, "GET", "/api/monitoring/checks/" + report["diagnosis_run_id"])
     assert opened["target_value"] == report["target_value"]
+    assert opened["check_sheet"]["unit"] == unit
+    assert opened["check_sheet"]["delta_unit"] == ("个百分点" if unit == "%" else unit)
+    from json import dumps
+    for result in (report, opened):
+        presentation = dumps([result["summary_markdown"], result["conclusions"], result["fact_card"],
+                              result["check_sheet"], result["dimension_breakdowns"]], ensure_ascii=False)
+        for term in ("分子", "分母", "停机", "产能", "未报工", "承运商"):
+            assert term not in presentation
+        if unit != "%":
+            assert "个百分点" not in presentation
+    qa = await api(client, "POST", f"/api/monitoring/checks/{report['diagnosis_run_id']}/ask", json={
+        "question": "检查单、复算结果和各维度贡献分别是多少？",
+    })
+    if unit != "%":
+        assert "个百分点" not in qa["answer_markdown"] and unit in qa["answer_markdown"]
+    if kind in ("count","sum"):
+        assert any(p["kind"] == "dimension_slice" and p["contribution"].endswith(unit)
+                   for p in qa["frozen_evidence"])
 
 
 @pytest.mark.parametrize("kind,unit,rows", [

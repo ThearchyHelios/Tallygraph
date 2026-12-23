@@ -506,11 +506,7 @@ async def run_dimension_drilldowns(
             and reconcile_spec.numerator_sql
             and reconcile_spec.denominator_sql
         ):
-            spec_dim_col = (
-                reconcile_spec.scope_columns.get(d_key)
-                or (reconcile_spec.sub_grain_column if d_key in ("shift", reconcile_spec.sub_grain_column) else None)
-                or bare_col
-            )
+            spec_dim_col = reconcile_spec.scope_columns.get(d_key) or bare_col
             bd = await _ratio_drilldown_via_spec(
                 source=source,
                 spec=reconcile_spec,
@@ -539,9 +535,11 @@ async def run_dimension_drilldowns(
                 time_grain=time_grain,
                 group_by=[d_key],
                 filters=scope or None,
-                limit=200,
+                limit=201,
             )
             res = await run_query(source, sql, limits=QueryLimits(timeout_seconds=15, max_rows=200))
+            if res.truncated:
+                raise ValueError("分组结果超过上限，无法核对完整贡献。")
         except Exception:  # noqa: BLE001
             breakdowns.append(
                 {
@@ -659,6 +657,7 @@ async def run_dimension_drilldowns(
                 "cross_dimension_additive": False,
                 "status": "closed" if closed else "unclosed_stopped_at_parent",
                 "closure_verified": closed,
+                "contribution_unit": str(getattr(metric, "unit", "") or ""),
                 "parent_delta": _r4(parent_delta),
                 "top_items": top_3,
                 "others": (
@@ -725,7 +724,11 @@ async def _ratio_drilldown_via_spec(
         q_dcap = _format_col_ref(source, spec.fact_table, f"f.{spec.denominator_dedup_column}")
         dedup_grain_low = {str(c).strip().lower() for c in spec.denominator_dedup_grain}
         dim_in_dedup_grain = fact_dim_col.strip().lower() in dedup_grain_low
-        dedup_cols_clean = [c for c in spec.denominator_dedup_grain if c != spec.period_column and c != fact_dim_col]
+        # A weekly or monthly bucket contains multiple independent daily bases.
+        dedup_cols_clean = [
+            c for c in spec.denominator_dedup_grain
+            if c != fact_dim_col and (grain != "day" or c != spec.period_column)
+        ]
         extra_grp = [
             _format_col_ref(source, spec.fact_table, f"f.{c}")
             for c in dedup_cols_clean
@@ -762,6 +765,8 @@ async def _ratio_drilldown_via_spec(
             checked_d = guard_check(den_sql, readonly=True, dialect=source.kind, source_name=source.name)
             res_n = await run_query(source, checked_n, limits=QueryLimits(timeout_seconds=15, max_rows=300))
             res_d = await run_query(source, checked_d, limits=QueryLimits(timeout_seconds=15, max_rows=500))
+            if res_n.truncated or res_d.truncated:
+                return None
         except Exception:  # noqa: BLE001
             return None
         den_map: dict[tuple[str, str], Any] = {}
@@ -808,6 +813,8 @@ async def _ratio_drilldown_via_spec(
         try:
             checked = guard_check(sql, readonly=True, dialect=source.kind, source_name=source.name)
             res = await run_query(source, checked, limits=QueryLimits(timeout_seconds=15, max_rows=300))
+            if res.truncated:
+                return None
         except Exception:  # noqa: BLE001
             return None
         fact_rows_nd = list(res.rows or [])
@@ -820,9 +827,7 @@ async def _ratio_drilldown_via_spec(
         if spec.deduction_scope_columns:
             ded_dim_col = spec.deduction_scope_columns.get(dim_key) or spec.deduction_scope_columns.get(fact_dim_col)
         else:
-            ded_dim_col = (
-                spec.sub_grain_column if dim_key in ("shift", spec.sub_grain_column) else None
-            ) or fact_dim_col
+            ded_dim_col = fact_dim_col
         q_ded = _format_table_ref(source, spec.deduction_table)
         q_dp = _format_col_ref(source, spec.deduction_table, f"b.{spec.deduction_period_column}")
         dp_bucket = _date_bucket_expr(q_dp, grain, source.kind, temporal_kind="text")
@@ -849,6 +854,8 @@ async def _ratio_drilldown_via_spec(
                 )
                 checked_d = guard_check(d_sql, readonly=True, dialect=source.kind, source_name=source.name)
                 d_res = await run_query(source, checked_d, limits=QueryLimits(timeout_seconds=15, max_rows=300))
+                if d_res.truncated:
+                    return None
                 ded_by_p_slice = {
                     (str(dr[0]).strip(), str(dr[1]).strip()): Fraction(str(dr[2]))
                     for dr in d_res.rows or []
@@ -869,6 +876,8 @@ async def _ratio_drilldown_via_spec(
                 )
                 checked_pd = guard_check(p_ded_sql, readonly=True, dialect=source.kind, source_name=source.name)
                 pd_res = await run_query(source, checked_pd, limits=QueryLimits(timeout_seconds=15, max_rows=50))
+                if pd_res.truncated:
+                    return None
                 unallocated_ded_by_period = {base_period: Fraction(0), target_period: Fraction(0)}
                 for dr in pd_res.rows or []:
                     if dr and dr[0] is not None and dr[1] is not None:
@@ -1013,7 +1022,7 @@ async def _ratio_drilldown_via_spec(
         ),
         "note": (
             (
-                f"按「{dim_label}」对扣减前产出执行对称比率拆解，并将父层未分摊扣减项独立列示，合计与父层变化精确闭合；不同维度为独立切面，禁止跨维相加。"
+                f"按「{dim_label}」对扣减前分子执行对称比率拆解，并将父层未分摊扣减项独立列示，合计与父层变化精确闭合；不同维度为独立切面，禁止跨维相加。"
                 if unalloc_ded_info
                 else f"按「{dim_label}」对称比率拆解（结构效应 + 自身效应）与父层变化闭合；不同维度为独立切面，禁止跨维相加。"
             )

@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 from app.monitoring.claims import normalize_event_enrichment
+from app.semantics.windows import calendar_category, history_start, period_days, replay_periods
 
 
 class Interval(BaseModel):
@@ -76,7 +77,7 @@ def countercheck(material: Material | None, cutoff: datetime, window: dict, *, b
         out["opposition"].append("补充记录中的中断均在计划活动时段之外，与影响当期活动的预测相悖。")
     else:
         out["support"].append(f"补充材料显示中断与计划重叠 {out['overlap_minutes']:g} 分钟，记录仍待核实。")
-        out["gaps"].append("缺少经核准的单位转换和生产或履约速率，无法给出损失上界。")
+        out["gaps"].append("缺少经核准的单位换算和单位时间影响量，无法给出损失上界。")
     return out
 
 
@@ -126,13 +127,16 @@ def hypotheses(scope, outputs):
 
 
 def comparison_design(ctx, report=None, facts=None):
+    grain = ctx["time_grain"]
     window = None
-    if ctx["time_grain"] == "day":
+    if grain in ("day", "week", "month"):
         zone = ZoneInfo(ctx["timezone"] or "UTC")
         rule = ((report or {}).get("verification_context") or {}).get("calendar_rule") or {}
-        start = datetime.fromisoformat(ctx["target_period"]).replace(
-            tzinfo=zone, hour=int(rule.get("business_day_cutoff_hour") or 0))
-        window = {"start": start.isoformat(), "end": (start+timedelta(days=1)).isoformat()}
+        first, last = period_days(ctx["target_period"], grain)
+        cutoff = datetime.min.time().replace(hour=int(rule.get("business_day_cutoff_hour") or 0))
+        start = datetime.combine(first, cutoff, tzinfo=zone)
+        end = datetime.combine(last + timedelta(days=1), cutoff, tzinfo=zone)
+        window = {"start": start.isoformat(), "end": end.isoformat()}
     observed = [
         {"ref": ref, "rule_version": row["rule_version"], "period": row["period"],
          "lag_periods": row["window"].get("lag_periods")}
@@ -141,7 +145,9 @@ def comparison_design(ctx, report=None, facts=None):
     return {
         "anomaly_window": window, "event_windows": observed,
         "scope": ctx["scope"], "grain": ctx["time_grain"], "as_of_utc": ctx["as_of_utc"],
-        "matching": ["same_object", "same_weekday"], "history_days": 28, "minimum_sample": 2,
+        "matching": ["same_object", "same_weekday" if grain == "day" else "same_grain"],
+        **({"history_days": 28} if grain == "day" else {"history_periods": 4}),
+        "minimum_sample": 2,
         "exclusions": ["baseline", "target", "future", "missing", "calendar_exception"],
         "base": ctx["base_period"], "target": ctx["target_period"], "exploratory": True,
     }
@@ -163,7 +169,7 @@ def counter_evidence(report, facts, ctx, material=None):
             sample["lift"] = observed["lift"]
             background |= observed["lift"] <= 1
         samples.append(sample)
-    if ctx.get("time_grain") != "day":
+    if ctx.get("time_grain") not in ("day", "week", "month"):
         return findings(gaps=["当前粒度缺少经确认的时段对照设计。"], controls=samples)
     window = comparison_design(ctx, report, facts)["anomaly_window"]
     out = countercheck(material, cutoff, window, background=background)
@@ -216,8 +222,6 @@ def sealed_findings(tool, facts, *, dimensions=()):
 
 async def reread(report, ctx, *, controls=False):
     """Inspect the original scope only. Do not leave an app DB transaction open over the read."""
-    from datetime import date
-
     from app.api.deps import current_principal
     from app.data.engine import QueryLimits, run_query
     from app.data.entities import list_entities
@@ -228,16 +232,22 @@ async def reread(report, ctx, *, controls=False):
 
     start, target = ctx["base_period"], ctx["target_period"]
     design = comparison_design(ctx, report)
+    grain = ctx["time_grain"]
     if controls:
-        if ctx["time_grain"] != "day":
-            return findings(gaps=["仅为日粒度配置了同星期历史检查。"])
-        end = date.fromisoformat(target)
-        selected = {(end - timedelta(days=i)).isoformat() for i in range(7, design["history_days"] + 1, 7)}
+        first, _ = period_days(target, grain)
+        if grain == "day":
+            selected = {(first - timedelta(days=i)).isoformat() for i in range(7, design["history_days"] + 1, 7)}
+        else:
+            oldest = history_start(first, grain, 0, design["history_periods"])
+            selected = set(replay_periods(oldest, first - timedelta(days=1), grain))
         tags = (report.get("verification_context") or {}).get("calendar_tags") or {}
-        selected -= {start, target, *tags.keys()}
+        selected = {key for key in selected if key not in (start, target)
+                    and calendar_category(tags.get(key)) == calendar_category(tags.get(target))}
         if not selected:
-            return findings(gaps=["可比历史日均不适用。"], sample_size=0)
+            return findings(gaps=["可比历史期均不适用。"], sample_size=0)
         start, target = min(selected), max(selected)
+    first_day, _ = period_days(start, grain)
+    _, last_day = period_days(target, grain)
     async with base.SessionLocal() as db:
         metric = await get_metric(db, ctx["metric_key"])
         source = await db.get(DataSource, metric.source_id)
@@ -245,7 +255,7 @@ async def reread(report, ctx, *, controls=False):
                 or metric.version != ctx["metric_version"]):
             raise ValueError("stale_input")
         sql, _ = compile_metric_sql(metric, source=source, entities=await list_entities(db),
-            date_from=start, date_to=target, group_by_date=True, time_grain=ctx["time_grain"],
+            date_from=first_day.isoformat(), date_to=last_day.isoformat(), group_by_date=True, time_grain=grain,
             filters=ctx["scope"] or None, limit=501)
         db.expunge(source)
     result = await run_query(source, sql, limits=QueryLimits(timeout_seconds=15, max_rows=501))
@@ -257,11 +267,11 @@ async def reread(report, ctx, *, controls=False):
         sample = [rows[d] for d in matches]
         out = findings(sample_size=len(sample), design=design, matched_periods=matches)
         if len(sample) < design["minimum_sample"]:
-            out["gaps"].append("同一对象的可比日不足，不推断变化是否异常。")
+            out["gaps"].append("同一对象的可比统计期不足，不推断变化是否异常。")
         else:
             out["reference_range"] = [str(min(sample)), str(max(sample))]
             if min(sample) <= Decimal(str(report["target_value"])) <= max(sample):
-                out["opposition"].append("目标值落在可比历史日范围内，仍需排除日常波动。")
+                out["opposition"].append("目标值落在可比历史期范围内，仍需排除日常波动。")
         return out
     if start not in rows or target not in rows or start >= target:
         return findings(gaps=["没有完整的两期数据。"], stop="source_blocked")

@@ -133,13 +133,22 @@ def test_w3_data_quality_probes_and_governed_report_zero_uncited_numbers() -> No
         metric_key="teep",
         unit="%",
         sql_template="... / NULLIF(1 * 43200 * COUNT(DISTINCT k.object_id), 0)",
+        physical_bounds=(0.0, 100.0),
     )
     codes = {w["code"] for w in warns}
     assert "ratio_over_100" in codes
     assert "scale_regime_shift" in codes
     assert "zero_periods_present" in codes
     over = next(w for w in warns if w["code"] == "ratio_over_100")
-    assert "43200" in over["message"]
+    assert over["peak_value"] == 121.43
+    assert "43200" not in over["message"] and "100%" in over["message"]
+    # A SQL constant, business name and display unit alone cannot establish a bound.
+    for label in ("门店目标达成率", "服务 SLA", "TEEP"):
+        warnings = inspect_series_data_quality(
+            [("2026-01-01", -10), ("2026-01-02", 120)],
+            metric_name=label, metric_key="rate", unit="%", sql_template="SUM(x) / 43200",
+        )
+        assert not warnings
 
     # 验证合规报告草稿：带统计范围、星期几、单位、完整度提示与质量告警，且 0 裸数字违规（tier == formal）
     ctx = HarnessToolContext(

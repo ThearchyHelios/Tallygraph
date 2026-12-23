@@ -1207,6 +1207,7 @@ async def run_autonomous_attribution(
     restricted: bool = False,
     on_stage: Callable[[str], None] | None = None,
     factor_queries: dict[tuple[str, str, str], dict[str, float]] | None = None,
+    physical_bounds: tuple[float, float] | None = None,
 ) -> dict[str, Any]:
     """执行 L0→L3 确定性四步漏斗异动归因并封存 `ATn` 归因证据树。"""
     from agentlab_harness.attribution.diagnostics import (
@@ -1335,8 +1336,7 @@ async def run_autonomous_attribution(
         metric_name=root_metric.name or root_metric.key,
         metric_key=root_metric.key,
         unit=str(getattr(root_metric, "unit", "") or ""),
-        sql_expression=str(getattr(root_metric, "sql_expression", "") or ""),
-        sql_template=str(getattr(root_metric, "sql_template", "") or ""),
+        physical_bounds=physical_bounds,
     )
     # 若存在超 100% 峰值日期，记下其在 Q1 中的行号以便合规报告直接引用 [[v:Q1.r...]]
     period_to_row_idx = {p: idx for idx, (p, _) in enumerate(period_vals)}

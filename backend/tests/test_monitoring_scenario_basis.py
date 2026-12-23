@@ -62,6 +62,9 @@ async def test_summary_and_altered_periods_cannot_become_actuals(watch_source, s
     assert baseline(report, None)[0] is None
     for path, value in (
         (("evidence_status",), "observation_only"),
+        (("verification_context", "reconcile_spec", "physical_bounds"), None),
+        (("verification_context", "reconcile_spec", "physical_bounds"), [-100, 100]),
+        (("verification_context", "reconcile_spec", "measure"), {"kind": "growth"}),
         (("reconciliation", "target", "unit"), "hours"),
         (("reconciliation", "target", "period"), "wrong"),
         (("reconciliation", "target", "independent_value"), None),

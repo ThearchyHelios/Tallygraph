@@ -618,6 +618,7 @@ async def execute_metric_diagnosis(
             max_object_hops=max(0, min(int(req.max_object_hops), 3, budget.max_hops if ledger.enabled else 3)),
             on_stage=ledger.enter_stage,
             factor_queries=factor_queries,
+            physical_bounds=spec_obj.physical_bounds if spec_obj else None,
             force_drill=effective_force_drill,
             filters=eff_scope or None,
             allowed_source_ids=permitted_source_ids,
@@ -845,6 +846,8 @@ async def execute_metric_diagnosis(
                 allowed_numbers=allowed_nums,
                 allowed_periods=allowed_periods,
                 allowed_evidence_refs=allowed_refs,
+                dimension_labels=[str(d.get("dimension_label") or d.get("dimension_key") or "")
+                                  for d in dimension_breakdowns],
                 closure_verified=bool(factor_decomp.get("closure_verified")) if factor_decomp.get("performed") else None,
             )
             approved, relation_errors, structured_out = project_proposal(

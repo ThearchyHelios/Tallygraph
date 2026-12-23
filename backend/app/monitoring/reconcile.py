@@ -574,7 +574,7 @@ async def _probe_reconciliation_spec_for_period(
                     issue_category="insufficient_data",
                     period=period,
                     message=(
-                        f"扣减/报废表「{spec.deduction_table}」未声明时间归属列（deduction_period_column），"
+                        f"扣减表「{spec.deduction_table}」未声明时间归属列（deduction_period_column），"
                         "无法保证跨期隔离，禁止通过平均分摊修补。"
                     ),
                     details={"deduction_table": spec.deduction_table},
@@ -597,7 +597,7 @@ async def _probe_reconciliation_spec_for_period(
                         issue_category="insufficient_data",
                         period=period,
                         message=(
-                            f"扣减/报废表「{spec.deduction_table}」在当前范围内存在 {null_loss_cnt} 条缺少业务日期的记录，"
+                            f"扣减表「{spec.deduction_table}」在当前范围内存在 {null_loss_cnt} 条缺少业务日期的记录，"
                             "返回 missing_loss_scope，不通过平均分摊修补。"
                         ),
                         details={"null_period_rows": null_loss_cnt, "deduction_table": spec.deduction_table},

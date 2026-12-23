@@ -408,6 +408,7 @@ def inspect_series_data_quality(
     unit: str = "",
     sql_expression: str = "",
     sql_template: str = "",
+    physical_bounds: tuple[float, float] | None = None,
 ) -> list[dict[str, Any]]:
     """零额外 SQL 扫描时间序列数据质量与口径异常，防止脏口径静默污染归因结论。"""
     if not period_vals:
@@ -417,48 +418,31 @@ def inspect_series_data_quality(
     if not vals:
         return []
 
-    m_low = f"{metric_key} {metric_name}".lower()
-    is_pct_like = (
-        "%" in str(unit or "")
-        or any(tok in m_low for tok in ("率", "占比", "比例", "teep", "oee", "rate", "ratio", "pct", "yield"))
-    )
-    max_v = max(vals)
-    min_v = min(vals)
-
-    # 1. 百分比/比率指标突破物理上界（> 100）或出现负值
-    if is_pct_like and max_v > 1.5:
-        over_100 = [(p, v) for p, v in period_vals if v > 100.0]
-        if over_100:
-            peak_p, peak_v = max(over_100, key=lambda x: x[1])
-            raw_sql = f"{sql_expression or ''} {sql_template or ''}"
-            hint = (
-                "（检测到口径公式含 `43200` 秒单班 12 小时分母，跨班次累加可能导致日度值突破 100%，请核实是否应为 86400 秒或按班次分组）"
-                if "43200" in raw_sql
-                else "（请核查分子/分母口径定义或源表重复累加）"
-            )
-            warnings.append(
-                {
-                    "code": "ratio_over_100",
-                    "severity": "warn",
-                    "count": len(over_100),
-                    "peak_period": peak_p,
-                    "peak_value": round(peak_v, 4),
-                    "message": (
-                        f"历史序列中共有 {len(over_100)} 期超出 100% 物理上限"
-                        f"（峰值 {peak_p} 取值 {peak_v:.2f}）{hint}"
-                    ),
-                }
-            )
-        neg = [(p, v) for p, v in period_vals if v < 0.0]
-        if neg:
-            warnings.append(
-                {
-                    "code": "ratio_negative",
-                    "severity": "warn",
-                    "count": len(neg),
-                    "message": f"历史序列中共有 {len(neg)} 期出现负值（最低 {min_v:.2f}），请核实源数据异常。",
-                }
-            )
+    # A unit, a SQL constant or a name cannot prove an upper bound. The
+    # caller passes the same verified rule used by the two-period check.
+    if physical_bounds is not None:
+        lo, hi = physical_bounds
+        over = [(p, v) for p, v in period_vals if math.isfinite(v) and v > hi]
+        if over:
+            peak_p, peak_v = max(over, key=lambda x: x[1])
+            warnings.append({
+                "code": "ratio_over_100" if hi == 100 and unit == "%" else "above_metric_bound",
+                "severity": "warn",
+                "count": len(over),
+                "peak_period": peak_p,
+                "peak_value": round(peak_v, 4),
+                "message": f"历史序列中有 {len(over)} 期超出指标约定上限 {hi:g}{unit}"
+                           f"（峰值 {peak_p} 取值 {peak_v:.2f}{unit}），请核对业务口径和源数据。",
+            })
+        under = [v for v in vals if v < lo]
+        if under:
+            warnings.append({
+                "code": "ratio_negative" if lo == 0 and unit == "%" else "below_metric_bound",
+                "severity": "warn",
+                "count": len(under),
+                "message": f"历史序列中有 {len(under)} 期低于指标约定下限 {lo:g}{unit}"
+                           f"（最低 {min(under):.2f}{unit}），请核对业务口径和源数据。",
+            })
 
     # 2. 历史量纲断层（如 0–1 小数口径突然切为 0–100 百分数口径）
     pos_pts = [(p, v) for p, v in period_vals if v > 0]
@@ -486,12 +470,12 @@ def inspect_series_data_quality(
                     "message": (
                         f"序列在 {shift_period} 前后出现约 {ratio_jump:.0f} 倍量纲跳变"
                         f"（早期中位数 {med_early:.2f} → 近期中位数 {med_recent:.2f}），"
-                        "疑似底表或口径曾切换 0–1 / 0–100 标度，跨期对比时仅宜取近期同标度窗口。"
+                        "请核实两期计量单位、数据覆盖范围和业务条件是否一致。"
                     ),
                 }
             )
 
-    # 3. 近期零值停产/缺数提醒
+    # 3. 近期零值提醒
     recent_60 = period_vals[-60:]
     zero_days = [p for p, v in recent_60 if abs(v) <= 1e-12]
     if len(zero_days) >= 2:
@@ -501,7 +485,7 @@ def inspect_series_data_quality(
                 "code": "zero_periods_present",
                 "severity": "info",
                 "count": len(zero_days),
-                "message": f"近 60 期中存在 {len(zero_days)} 期零值（如 {sample_z}，可能为节假日停产或未报工），已由稳健中位数基线自动抵抗其拉偏。",
+                "message": f"近 60 期中存在 {len(zero_days)} 期零值（如 {sample_z}），请核查零值是实际读数还是数据缺失。",
             }
         )
 

@@ -18,7 +18,7 @@ Implements:
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from datetime import date, timedelta
+from datetime import timedelta
 import json
 import re
 from typing import Any, Literal
@@ -45,6 +45,7 @@ from app.monitoring.claims import (
 )
 from app.providers.factory import ModelSpec, ProviderNotConfigured, build_chat_model, resolve_provider
 from app.providers.usage import Meter, metering
+from app.semantics.windows import history_start, period_days, settled_cron
 
 INVESTIGATION_MODES = frozenset({"deterministic", "ai_assisted", "autonomous"})
 
@@ -370,6 +371,8 @@ async def generate_ai_assisted_narrative(
         allowed_numbers=allowed_nums,
         allowed_periods=allowed_periods,
         allowed_evidence_refs=allowed_evidence_refs,
+        dimension_labels=[str(d.get("dimension_label") or d.get("dimension_key") or "")
+                          for d in dimension_breakdowns],
         closure_verified=bool(factor_decomp.get("closure_verified")) if factor_decomp.get("performed") else None,
         require_metric_name=True,
     )
@@ -408,6 +411,9 @@ def _parse_zh_or_digit(tok: str) -> float | None:
         pass
     if t in _ZH_NUMS:
         return float(_ZH_NUMS[t])
+    if re.fullmatch(r"[二三]?十[一二三四五六七八九]?", t):
+        tens, ones = t.split("十")
+        return float(_ZH_NUMS.get(tens, 1) * 10 + _ZH_NUMS.get(ones, 0))
     return None
 
 
@@ -457,7 +463,7 @@ async def parse_nl_watch_draft(
                 score += 100 + len(mk)
             if mn and mn in lower_text:
                 score += 90 + len(mn)
-            # Match key tokens like "teep", "oee", "履约率", "sla"
+            # Match tokens from authorized names and keys.
             for tok in re.split(r"[\s_/（）()·-]+", f"{mk} {mn}"):
                 if len(tok) >= 2 and tok in lower_text:
                     score += 20 + len(tok)
@@ -481,34 +487,52 @@ async def parse_nl_watch_draft(
         })
 
     # 2. Schedule & grain parsing
-    grain = "day"
+    declared = str(matched_metric.default_time_grain or "day") if matched_metric else "day"
+    grain = declared if declared in ("day", "week", "month") else "day"
     if any(k in text for k in ("每周", "周度", "按周")):
         grain = "week"
     elif any(k in text for k in ("每月", "月度", "按月")):
         grain = "month"
+    elif any(k in text for k in ("每天", "每日", "按日", "按天")):
+        grain = "day"
+    if declared not in ("day", "week", "month"):
+        ambiguities.append({
+            "field": "grain", "blocking": True,
+            "question": f"指标默认粒度为「{declared}」，请先确认是否支持按日、周或月监控。",
+        })
 
-    hour = 8
-    minute = 0
-    m_time = re.search(r"(?:早上|上午|每天|每日|凌晨|下午|晚上)?\s*([一二两三四五六七八九十\d]{1,2})\s*(?:点|:|：)\s*(\d{1,2})?", text)
-    if m_time:
-        h_val = _parse_zh_or_digit(m_time.group(1))
-        if h_val is not None:
-            hour = int(h_val)
-            if any(k in text[: m_time.start() + 4] for k in ("下午", "晚上")) and hour < 12:
-                hour += 12
-            hour = max(0, min(23, hour))
-        if m_time.group(2):
-            minute = max(0, min(59, int(m_time.group(2))))
-    else:
+    # Parse the recurrence first so 每周三10点 and 每月2日9点 are unambiguous.
+    weekday = re.search(r"每周\s*([一二三四五六日天])", text) if grain == "week" else None
+    month_day = re.search(r"每月\s*(\d{1,2}|[一二两三四五六七八九十]{1,3})\s*[日号]", text) if grain == "month" else None
+    recurrence = weekday or month_day
+    clock_text = text[:recurrence.start()] + " " + text[recurrence.end():] if recurrence else text
+    m_time = re.search(r"(早上|上午|凌晨|下午|晚上)?\s*([一二两三四五六七八九十\d]{1,2})\s*(?:点|:|：)\s*(\d{1,2})?", clock_text)
+    hour = int(_parse_zh_or_digit(m_time.group(2)) or 0) if m_time else 8
+    if m_time and m_time.group(1) in ("下午", "晚上") and hour < 12:
+        hour += 12
+    minute = int(m_time.group(3) or 0) if m_time else 0
+    if hour > 23 or minute > 59:
+        raise ValueError("监控时刻不合法，请使用 00:00 到 23:59。")
+    cron_expr = settled_cron(grain, hour, minute)
+    when = {"day": "每天", "week": "每周一", "month": "每月 1 日"}[grain]
+    if weekday:
+        dow = weekday.group(1)
+        number = "日一二三四五六".index(dow.replace("天", "日"))
+        cron_expr, when = f"{minute} {hour} * * {number}", f"每周{dow}"
+    elif month_day:
+        day = int(_parse_zh_or_digit(month_day.group(1)) or 0)
+        if not 1 <= day <= 31:
+            raise ValueError("每月监控日期需要在 1 到 31 日之间。")
+        cron_expr, when = f"{minute} {hour} {day} * *", f"每月 {day} 日"
+    if not m_time or (grain != "day" and not recurrence):
         ambiguities.append({
             "field": "schedule.cron",
-            "question": "需求未明确具体每日检查时刻，暂默认每天 08:00（Asia/Shanghai），请确认是否调整。",
-            "default_applied": "0 8 * * *",
+            "question": f"检查时间暂定为{when} {hour:02d}:{minute:02d}（Asia/Shanghai），请确认。",
+            "default_applied": cron_expr,
         })
-    cron_expr = f"{minute} {hour} * * *" if grain == "day" else (f"{minute} {hour} * * 1" if grain == "week" else f"{minute} {hour} 1 * *")
 
     # 3. Baseline comparison kind
-    baseline_cfg: dict[str, Any] = {"kind": "same_weekday_prev_week"}
+    baseline_cfg: dict[str, Any] = {"kind": "same_weekday_prev_week" if grain == "day" else "previous_period"}
     if any(k in text for k in ("上周同日", "上周同期", "上周同星期", "周同比")):
         baseline_cfg = {"kind": "same_weekday_prev_week"}
     elif any(k in text for k in ("历史同星期", "近几周同星期", "同星期中位数")):
@@ -526,21 +550,33 @@ async def parse_nl_watch_draft(
 
     # 4. Direction, threshold & explicit pp vs pct check
     direction = "down"
-    if any(k in text for k in ("高于", "上升", "超过", "上涨", "大于")) and not any(k in text for k in ("低于", "下降", "下跌", "小于")):
+    if any(k in text for k in ("高于", "上升", "超过", "上涨", "大于", "增加", "增长")) and not any(k in text for k in ("低于", "下降", "下跌", "小于", "减少", "降低")):
         direction = "up"
     elif any(k in text for k in ("波动", "偏离", "上下")):
         direction = "both"
 
-    change_unit = "pp" if (matched_metric and "%" in str(matched_metric.unit or "")) else "abs"
+    metric_unit = str(matched_metric.unit or "").strip() if matched_metric else ""
+    change_unit = "pp" if "%" in metric_unit else "abs"
     threshold_val: float | None = None
     m_pp = re.search(r"([一二两三四五六七八九十\d]+(?:\.\d+)?)\s*(?:个百分点|百分点|个点|pp)", text, re.IGNORECASE)
     m_pct = re.search(r"([一二两三四五六七八九十\d]+(?:\.\d+)?)\s*(?:%|百分比)", text)
-    if m_pp:
+    if m_pp and metric_unit and "%" not in metric_unit:
+        ambiguities.append({
+            "field": "rule.change_unit", "blocking": True,
+            "question": f"该指标按「{metric_unit}」计量，请改用该单位或明确相对变化百分比，不能使用百分点。",
+        })
+    elif m_pp:
         threshold_val = _parse_zh_or_digit(m_pp.group(1))
         change_unit = "pp"
     elif m_pct:
         threshold_val = _parse_zh_or_digit(m_pct.group(1))
-        if baseline_cfg["kind"] != "fixed_threshold":
+        if baseline_cfg["kind"] == "fixed_threshold" and metric_unit and "%" not in metric_unit:
+            ambiguities.append({
+                "field": "rule.change_unit", "blocking": True,
+                "question": f"固定阈值请使用「{metric_unit}」，如需按百分比告警，请指定对比基准。",
+            })
+            threshold_val = None
+        elif baseline_cfg["kind"] != "fixed_threshold":
             # Explicit ambiguity warning when % metric uses "%" in comparison text!
             if matched_metric and "%" in str(matched_metric.unit or ""):
                 change_unit = "pct"
@@ -551,6 +587,17 @@ async def parse_nl_watch_draft(
                 })
             else:
                 change_unit = "pct"
+
+    elif metric_unit and change_unit == "abs":
+        # Anchor to a comparison phrase. A count in an object code, clock or
+        # consecutive-period qualifier must never become a monetary threshold.
+        m_abs = re.search(
+            r"(?:低于|小于|高于|大于|下降|减少|下跌|降低|上升|增加|上涨|增长|偏离|波动|低|高)"
+            r"\s*(?:超过|至少|达|了)?\s*([一二两三四五六七八九十\d]+(?:\.\d+)?)\s*" + re.escape(metric_unit),
+            text,
+        )
+        if m_abs:
+            threshold_val = _parse_zh_or_digit(m_abs.group(1))
 
     if threshold_val is None:
         threshold_val = 3.0
@@ -655,11 +702,7 @@ async def parse_nl_watch_draft(
                 scope[dk] = hits
 
         # Detect explicit-looking alphanumeric object codes in prompt that matched NO authorized object
-        # (exclude metric keys/names, common units/words like TEEP/OEE/SLA/pp/day/am/pm)
-        ignore_ascii = {
-            "TEEP", "OEE", "SLA", "KPI", "PP", "PCT", "ROI", "GMV", "CTR", "CVR",
-            "UTC", "AM", "PM", "AI", "SQL", "JSON", "CSV", "MD", "API",
-        }
+        ignore_ascii = set()
         if matched_metric:
             for tk in re.split(r"[^A-Za-z0-9]+", f"{matched_metric.key} {matched_metric.name}"):
                 if tk:
@@ -701,14 +744,18 @@ async def parse_nl_watch_draft(
                     ],
                 })
 
-        # Generic business group / line-type / warehouse-type scope parsing!
-        # Prevents unmatched group qualifiers (e.g. "所有焊装线", "所有测试装配线", "所有冷链仓") from
-        # silently expanding to all authorized objects when ZERO members belong to that group, and filters
-        # to ONLY the matching subset when multiple groups coexist in the authorized catalog!
+        # Reject unrecognized qualifiers rather than silently expanding the scope.
+        # Legacy nouns here are parser compatibility only, never inferred bindings.
         generic_nouns = {
             "产线", "生产线", "线", "仓库", "仓", "门店", "店铺", "车间",
             "工厂", "厂区", "区域", "大区", "部门", "渠道", "承运商", "设备", "机台", "对象", "业务对象",
         }
+        generic_nouns.update(
+            name for d in dims_catalog
+            for name in (d.get("label"), d.get("entity_label"), *(d.get("entity_aliases") or []))
+            if name and re.fullmatch(r"[\u4e00-\u9fff]{1,16}", str(name))
+        )
+        group_nouns = "|".join(map(re.escape, sorted(generic_nouns, key=len, reverse=True)))
         generic_stem_stop = {
             "已授权", "授权", "可用", "有效", "活跃", "在产", "全部", "所有", "各个", "各条", "每个", "每条",
             "逐个", "逐条", "检查", "监控", "追踪", "跟踪", "查看", "分析", "每天", "每日", "每周", "每月",
@@ -717,7 +764,7 @@ async def parse_nl_watch_draft(
         group_pat = re.compile(
             r"(?:(?:逐条|逐个|分别|独立|每天|每日|每周|每月|定期|自动|检查|监控|追踪|跟踪|查看|分析|所有|全部|各条|每条|各个|每个|全厂|全仓|全区)\s*)+"
             r"([\u4e00-\u9fff]{1,8}?)"
-            r"(生产线|产线|仓库|门店|店铺|车间|工厂|区域|大区|部门|渠道|承运商|设备|机台|线|仓)"
+            rf"({group_nouns})"
             r"(?=[\s的，,。；;、]|$|[A-Za-z0-9])"
         )
         extracted_groups: list[tuple[str, str]] = []  # (full_phrase, stem)
@@ -927,12 +974,6 @@ async def parse_nl_watch_draft(
             }
 
     # 7. Recovery & investigation mode defaults
-    ambiguities.append({
-        "field": "rule.recover_periods",
-        "question": "未指定异常恢复阈值与持续恢复期数，暂默认回到基准 1.0 范围内并连续 2 期判定恢复，请确认。",
-        "default_applied": {"recover_pp": 1.0, "recover_periods": 2},
-    })
-
     inv_mode = "autonomous" if any(k in text for k in ("自主调查", "自动深入", "重点检查", "自动分析原因")) else "ai_assisted"
 
     rule_cfg: dict[str, Any] = {
@@ -960,6 +1001,13 @@ async def parse_nl_watch_draft(
     else:
         rule_cfg["threshold_delta"] = threshold_val
         rule_cfg["recover_abs"] = min(1.0, threshold_val * 0.35)
+
+    recovery = {k: v for k, v in rule_cfg.items() if k.startswith("recover_")}
+    ambiguities.append({
+        "field": "rule.recover_periods",
+        "question": "未指定恢复阈值与期数，请确认当前监控规则中的恢复条件。",
+        "default_applied": recovery,
+    })
 
     # Optional real LLM refinement (strictly bounded, never overwrites safety locks!)
     parser_source = "deterministic_parser"
@@ -1090,10 +1138,28 @@ async def answer_diagnosis_followup(
     live_findings: list[dict[str, Any]] = []
     live_queries_executed = 0
 
-    wants_peers = any(k in q for k in ("其他产线", "其他仓库", "其他对象", "同类", "横向", "对比其他", "peer"))
+    scope_labels = [
+        part.partition("=")[0].strip()
+        for part in re.split(r"[；;·]", str(report.get("scope_label") or ""))
+        if "=" in part
+    ]
+    wants_peers = any(k in q for k in ("其他对象", "同类", "横向", "对比其他", "peer")) or any(
+        token and "其他" + token in q for token in [*scope_labels, *scope]
+    )
     wants_recurrence = any(k in q for k in ("三个月", "90天", "反复", "历史是否", "频次", "多次发生", "近三月"))
     wants_pending = any(k in q for k in ("现场确认", "待核实", "不确定", "下一步", "核查"))
-    wants_exclude_stop = any(k in q for k in ("排除停机", "除了停机", "非停机", "停机之外"))
+    exclusion = any(k in q for k in ("排除", "除了", "之外"))
+
+    def excluded(event: Mapping[str, Any]) -> bool:
+        # A type must be explicitly named. Never translate a natural-language
+        # phrase into a partial code match (e.g. a substring inside a longer code).
+        label = str(event.get("event_type") or "").strip()
+        if not exclusion or not label:
+            return False
+        token = r"(?<![A-Za-z0-9_-])" + re.escape(label) + r"(?![A-Za-z0-9_-])"
+        end = r"(?=$|[」”，。！？、,?!\s]|之后|之外|还有|事件|后)"
+        return bool(re.search(r"(?:排除|除了)\s*[「“]?" + token + end + "|" + token + r"[」”]?之外", q, re.I))
+
     wants_events = any(k in q for k in ("事件", "停机", "延迟", "异常记录", "工单", "线索", "证据", "来源", "追溯", "窗口"))
     wants_check_sheet = any(k in q for k in ("核对", "参考", "复算", "容差", "可信", "观测级", "阻断", "失败", "舍入", "检查单"))
 
@@ -1120,16 +1186,21 @@ async def answer_diagnosis_followup(
         })
 
     # 1. Grounded frozen-evidence extraction matching the question intent (strictly same single-source facts!)
-    if any(k in q for k in ("夜班", "白班", "班次", "承运商", "维度", "切片", "扣减", "下降最多", "贡献最大")):
+    mentions_dimension = any(
+        token and token in q for bd in breakdowns
+        for token in (str(bd.get("dimension_label") or ""), str(bd.get("dimension_key") or ""),
+                      *(str(i.get("slice") or "") for i in bd.get("top_items") or []))
+    )
+    if mentions_dimension or any(k in q for k in ("维度", "切片", "扣减", "下降最多", "贡献", "按对象")):
         for bd in breakdowns:
             if bd.get("closure_verified") and bd.get("top_items"):
                 deduction = bd.get("unallocated_deduction")
-                unit_label = bd.get("contribution_unit") or ""
+                unit_label = bd.get("contribution_unit") or ("个百分点" if "%" in unit else unit)
                 rows = list(bd["top_items"])
                 if bd.get("others"):
                     rows.append(bd["others"])
                 for item in rows:
-                    detail = "单维度独立切面" if not deduction else "按扣减前产出"
+                    detail = "单维度独立切面" if not deduction else "按扣减前分子"
                     if item.get("base_value") is not None and item.get("target_value") is not None:
                         detail = f"基期 {item['base_value']} → 目标期 {item['target_value']}（{detail}）"
                     frozen_points.append({
@@ -1148,7 +1219,7 @@ async def answer_diagnosis_followup(
                         "detail": deduction["note"],
                     })
 
-    if wants_exclude_stop or wants_events or any(k in q for k in ("因子", "原因", "为什么", "结构")):
+    if exclusion or wants_events or any(k in q for k in ("因子", "原因", "为什么", "结构")):
         for f in factor_decomp.get("factors") or []:
             frozen_points.append({
                 "origin": "frozen_evidence",
@@ -1158,7 +1229,7 @@ async def answer_diagnosis_followup(
                 "detail": f"{f.get('base_value')} → {f.get('target_value')}（占比 {round(float(f.get('share') or 0)*100, 1)}%）",
             })
         for ev in conclusions.get("evidenced_associations") or []:
-            if wants_exclude_stop and "STOP" in str(ev.get("event_type") or "").upper():
+            if excluded(ev):
                 continue
             frozen_points.append({
                 "origin": "frozen_evidence",
@@ -1176,7 +1247,7 @@ async def answer_diagnosis_followup(
             })
 
         for po in fact_card.get("partial_observed_events") or []:
-            if not isinstance(po, Mapping):
+            if not isinstance(po, Mapping) or excluded(po):
                 continue
             sr0 = (po.get("sample_rows") or [{}])[0] if po.get("sample_rows") else {}
             frozen_points.append({
@@ -1233,6 +1304,8 @@ async def answer_diagnosis_followup(
                     require_explicit_when_auth_on=False,
                 )
                 all_ents = await list_entities(session)
+                grain = str(report.get("time_grain") or "day")
+                first_day, last_day = period_days(target_period, grain)
 
                 # Live exploration A: Peer comparison on target_period (relaxing finest object key while keeping parent scope locked!)
                 if (wants_peers and target_period and
@@ -1249,8 +1322,9 @@ async def answer_diagnosis_followup(
                             metric,
                             source=source,
                             entities=all_ents,
-                            date_from=target_period[:10],
-                            date_to=target_period[:10],
+                            date_from=first_day.isoformat(),
+                            date_to=last_day.isoformat(),
+                            time_grain=grain,
                             group_by=[peer_dim],
                             filters=relaxed_scope or None,
                             limit=20,
@@ -1272,18 +1346,25 @@ async def answer_diagnosis_followup(
                             "note": "此结果为基于当前实时数据库的横向探索，独立于已封存的历史正式诊断。",
                         })
 
-                # Live exploration B: 90-day historical recurrence scan on same scope
-                if wants_recurrence and target_period and len(target_period) >= 10:
-                    td = date.fromisoformat(target_period[:10])
-                    start_90 = (td - timedelta(days=89)).isoformat()
+                # Live exploration B: compare only complete, prior periods.
+                # Including the target itself would always manufacture a recurrence.
+                if wants_recurrence and target_period:
+                    window_end = first_day - timedelta(days=1)
+                    window_start = first_day - timedelta(days=90)
+                    if grain == "week":
+                        window_start = history_start(first_day, grain, 0, 12)
+                    elif grain == "month":
+                        window_start = history_start(first_day, grain, 0, 3)
+                        if "90天" in q and (first_day - window_start).days > 90:
+                            window_start = history_start(first_day, grain, 0, 2)
                     sql_90, _ = compile_metric_sql(
                         metric,
                         source=source,
                         entities=all_ents,
-                        date_from=start_90,
-                        date_to=target_period[:10],
+                        date_from=window_start.isoformat(),
+                        date_to=window_end.isoformat(),
                         group_by_date=True,
-                        time_grain=str(report.get("time_grain") or "day"),
+                        time_grain=grain,
                         filters=scope or None,
                         limit=120,
                     )
@@ -1292,20 +1373,21 @@ async def answer_diagnosis_followup(
                     pts = [(str(r[0]), float(r[-1])) for r in (res_90.rows or []) if r and r[0] is not None and r[-1] is not None]
                     base_v = float(report["base_value"]) if report.get("base_value") is not None else None
                     delta_v = float(report["delta"]) if report.get("delta") is not None else None
-                    thresh_drop = max(3.0, abs(delta_v) * 0.5) if delta_v is not None else 3.0
+                    threshold = abs(delta_v or 0) / 2
                     similar_days = [
                         {"period": p, "value": _r2(v)}
                         for p, v in pts
-                        if base_v is not None and ((delta_v or -1) < 0 and v <= base_v - thresh_drop or (delta_v or 1) > 0 and v >= base_v + thresh_drop)
+                        if base_v is not None and delta_v and (v - base_v) * delta_v > 0 and abs(v - base_v) >= threshold
                     ]
                     live_findings.append({
                         "origin": "live_exploration",
                         "kind": "recurrence_90d_scan",
-                        "window": f"{start_90} ~ {target_period}",
+                        "window": f"{window_start} ~ {window_end}",
+                        "comparison": "以基期值为准，偏离方向与本次一致且幅度至少为本次变化的一半",
                         "total_periods_scanned": len(pts),
                         "similar_anomaly_days": similar_days[:20],
                         "similar_count": len(similar_days),
-                        "note": "此结果为近 90 天历史只读探索，独立于已封存的历史正式诊断。",
+                        "note": "此结果仅比较目标期之前的完整统计期，独立于已封存诊断。",
                     })
         except Exception as exc:  # noqa: BLE001
             live_findings.append({
@@ -1333,6 +1415,8 @@ async def answer_diagnosis_followup(
         f"**基于已封存诊断证据（{metric_name} · {base_period} → {target_period}）**：",
         f"- 总体变化：{fact_card.get('anomaly_magnitude', '无')}；最大贡献：{fact_card.get('top_contributor', '无')}；集中对象：{fact_card.get('concentrated_object', '无')}。",
     ]
+    if exclusion:
+        answer_lines.append("- 仅过滤问题中明确点名的事件类型。过滤不代表排除其实际影响，也未重新估算本期指标。")
     # Never truncate a dimension before its remaining slices or unallocated deduction.
     for index, fp in enumerate(frozen_points):
         if fp["kind"] == "unallocated_deduction":
@@ -1373,11 +1457,11 @@ async def answer_diagnosis_followup(
         for lf in live_findings:
             if lf["kind"] == "peer_comparison":
                 peer_str = "、".join(f"{p['object']}={p['value']}{unit}" for p in (lf.get("peers") or [])[:8])
-                answer_lines.append(f"- 同日横向对比（{lf['period']}，按 {lf['dimension']}）：{peer_str or '无同级对象数据'}。")
+                answer_lines.append(f"- 同期横向对比（{lf['period']}，按 {lf['dimension']}）：{peer_str or '无同级对象数据'}。")
             elif lf["kind"] == "recurrence_90d_scan":
                 days_str = "、".join(f"{d['period']}({d['value']}{unit})" for d in (lf.get("similar_anomaly_days") or [])[:8])
                 answer_lines.append(
-                    f"- 近 90 天扫描（{lf['window']}，共 {lf['total_periods_scanned']} 期）："
+                    f"- 历史扫描（{lf['window']}，有读数的完整统计期共 {lf['total_periods_scanned']} 期，{lf['comparison']}）："
                     f"共发现 {lf['similar_count']} 期出现同向大幅偏离（{days_str or '无其他相似偏离'}）。"
                 )
             else:

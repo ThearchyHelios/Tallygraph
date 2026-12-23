@@ -33,22 +33,22 @@ from app.monitoring.quality import (
 _NEXT_ACTION_BY_CODE: dict[str, str] = {
     "no_data": "请核查该统计期与对象范围内原始数据是否尚未入库，或放宽对象范围重试。",
     "unsettled_period": "当前统计期尚未结算完整，请待数据结算完成后重新检查，或选择已结算历史期。",
-    "incomplete_period": "当前统计期缺少必要班次/子粒度记录（如缺班或数据迟到），请补齐明细后重试。",
-    "zero_denominator": "分母为 0（如计划停产或无有效排班/无订单），该期不支持比率计算与因子拆解。",
-    "reconciliation_mismatch": "主指标结果与外部参考或独立分子分母复算超差，请返回业务建模核对公式与字段映射。",
+    "incomplete_period": "当前统计期缺少应有的明细，请核查记录是否完整或延迟到达。",
+    "zero_denominator": "分母为 0，请核对原始记录与计算规则。该期无法计算比率。",
+    "reconciliation_mismatch": "主指标结果与外部参考或独立复算超差，请返回业务建模核对公式与字段映射。",
     "dual_run_mismatch": "主指标与对照指标存在超差，请核查两套口径的过滤条件与统计粒度。",
     "duplicate_grain_rows": "同一业务对象同统计期存在重复明细行，请核查源表去重键或拆分规则。",
-    "conflicting_grain_capacity": "同对象同统计期多行记录的产能上限不一致，请核查排产或基础资料。",
-    "verified_row_multiplied_period_cap": "检测到多行重复累加全天理论产能（已证实计算错误），请修正公式为先按对象/日去重分母。",
-    "verified_cross_period_loss_contamination": "检测到扣减/报废子查询缺少日期范围约束导致跨期混入，请补充日期过滤条件。",
+    "conflicting_grain_capacity": "同一对象的重复记录中，约定只计一次的分母数值不一致，请核对来源与汇总层级。",
+    "verified_row_multiplied_period_cap": "请核实同一对象多条明细的计量方式，检查按统计期折算时有无重复计入。",
+    "verified_cross_period_loss_contamination": "扣减项缺少统计日期约束，请核查各期范围并补充过滤条件。",
     "join_fanout_detected": "多表关联引发明细行膨胀，请先在子查询按统计粒度聚合再关联。",
-    "physical_out_of_bounds": "计算结果超出合理物理边界（如 <0% 或 >100%），请核查分子分母与扣减项口径。",
+    "physical_out_of_bounds": "计算结果超出指标约定的取值范围，请核对业务定义、计算公式与原始数据。",
     "caliber_changed": "对比两期口径定义指纹已发生变化，请改用相同版本口径重新计算或通过重评对比。",
-    "calendar_incomparable": "对比两期处于不同运营日历类型（如计划停产/换型/节假日与正常工作日），不可直接同比归因。",
+    "calendar_incomparable": "请核对两期的运营日历标记，选择可以比较的期间后重试。",
     "same_period": "基期与目标期相同，请选择两个不同统计期进行对比。",
     "missing_numerator_or_denominator": "分子或分母为空值，无法完成比率复算，请核查明细数据完整性。",
     "missing_master_data": "关联主数据缺失必要字段，请补全主数据映射后重试。",
-    "missing_loss_scope": "扣减/报废明细缺少对应对象归属键，无法安全按对象扣减。",
+    "missing_loss_scope": "扣减明细缺少对应对象归属键，无法安全按对象扣减。",
     "blocked_by_unverified_trust": "当前策略要求独立核验通过（require_verified_trust=true），请提供外部参考或配置独立复算口径。",
     "unrecoverable_verification_context": "原封存报告未保留可重放的独立复算规则快照，按原规则重评无法恢复历史核验条件；请显式选择「按当前已发布规则重评」或重新提交完整复算规则。",
 }
@@ -276,7 +276,7 @@ def build_diagnosis_check_sheet(
             "code": "blocked_by_unverified_trust",
             "period": None,
             "category": "unverified_warning",
-            "message": "当前策略要求独立核验通过（verified_trusted），但未提供外部参考且缺少独立分子分母复算依据，已按安全边界阻断归因。",
+            "message": "当前检查要求独立核验通过。由于没有外部参考且缺少独立复算依据，已暂停归因。",
             "next_action": _NEXT_ACTION_BY_CODE["blocked_by_unverified_trust"],
         })
     if unrecoverable_verification_note:
@@ -324,12 +324,12 @@ def build_diagnosis_check_sheet(
     observation_boundary_note: str | None = None
     if observation_only:
         observation_boundary_note = (
-            "当前未提供外部参考值且该指标尚未配置/通过独立分子分母复算口径，本次结果处于「观测级分析边界（observation_only）」："
+            "观测级分析边界：当前未提供外部参考值且独立复算尚未通过，仅可用于观测（observation_only）。"
             "仅用于趋势观察与初步排查，不得直接作为正式告警或经营结算依据。如需升级为已核验口径，请补充外部参考答案或完善业务建模独立复算规则。"
         )
     elif sheet_status == "verified" and not has_ext_ref:
         observation_boundary_note = (
-            "本次已通过独立分子分母复算核验（未额外填写外部参考日报）；如需对照客户 BI/人工日报，可在上方填写外部参考值一并比对。"
+            "本次已通过独立复算核验。需要对照外部报表时，可填写参考值一并比对。"
         )
 
     b_v = base_row["primary_value_raw"]
@@ -384,7 +384,7 @@ def build_diagnosis_check_sheet(
         "failure_reasons": failure_reasons,
         "warnings": warning_items,
         "perspectives_separation_note": (
-            "构成因子拆解（L1 乘法闭合）与业务维度下钻（L2 单维度切面）属于彼此独立的分析视角，"
+            "构成因子拆解与业务维度下钻属于彼此独立的分析视角，"
             "严禁将因子贡献与维度贡献、或不同维度切面之间的贡献直接相加。"
         ),
     }

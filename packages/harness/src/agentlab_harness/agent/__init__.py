@@ -373,7 +373,7 @@ def _render_governed_attribution_draft(tree: dict[str, Any], ctx: HarnessToolCon
         lines.append("- **口径与数据质量提示**：")
         for dq in dq_list[:3]:
             code = str(dq.get("code") or "")
-            if code == "ratio_over_100":
+            if code in ("ratio_over_100", "above_metric_bound"):
                 pk_p = str(dq.get("peak_period") or "")
                 pk_r = dq.get("peak_row_index")
                 pk_cite = (
@@ -382,17 +382,17 @@ def _render_governed_attribution_draft(tree: dict[str, Any], ctx: HarnessToolCon
                     else (f"（峰值出现在 {pk_p}）" if pk_p else "")
                 )
                 lines.append(
-                    f"  - 历史序列存在突破百分制上限的异常期次{pk_cite}，建议核查分子分母口径或单班/全天时长分母定义。"
+                    f"  - 历史读数超出指标约定上限{pk_cite}，请核对业务口径与原始记录。"
                 )
             elif code == "scale_regime_shift":
                 sp = str(dq.get("shift_period") or "")
                 lines.append(
-                    f"  - 历史序列在 {sp or '中途'} 前后发生显著量纲跳变（疑似小数口径与百分数口径切换），跨期对比应限定同标度窗口。"
+                    f"  - 历史序列在 {sp or '中途'} 前后发生显著量纲跳变，请核对计量单位与统计范围。"
                 )
             elif code == "zero_periods_present":
-                lines.append("  - 近期历史序列包含零值期次（可能为节假日停产或未报工），已由稳健中位数基线自动抵抗拉偏。")
-            elif code == "ratio_negative":
-                lines.append("  - 历史序列存在负值记录，建议核查源表异常数据。")
+                lines.append("  - 近期历史序列包含零值期次，请核对实际读数和数据完整性。")
+            elif code in ("ratio_negative", "below_metric_bound"):
+                lines.append("  - 历史读数低于指标约定下限，请核对业务口径与原始记录。")
 
     a0_cite = f"[[a:{a0}]]" if (a0 and a0 in ctx.evidence_catalog) else ""
     if verdict == "normal_fluctuation":

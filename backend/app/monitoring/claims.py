@@ -31,7 +31,20 @@ _ISO_DATE_RE = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
 _EVIDENCE_REF_RE = re.compile(r"\b([QA]\d+)\b")
 _NUMBER_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_.-])([+-]?\d+(?:\.\d+)?)\s*(%|个百分点|pp|倍|x|分钟|小时|单|条|个)?")
 _CLOSURE_CLAIM_RE = re.compile(r"(?:闭合验证通过|贡献完全闭合|完全闭合|100%\s*闭合)")
-_CROSS_DIM_SUM_RE = re.compile(r"(?:(?:班次|维度|承运商|产线).{0,12}(?:与|和|加).{0,12}(?:维度|班次|产线|因子).{0,12}(?:合计|相加|总计))")
+
+
+def _cross_axis_sum(text: str, dimension_labels: Sequence[str]) -> bool:
+    # Audit both catalog labels and generic axis descriptions. Compare actual
+    # terms, not text fragments inferred from metric keys.
+    if not dimension_labels and re.search(
+        r"[^。；，\s]{1,16}(?:与|和|、|加上)[^。；，\s]{1,16}贡献(?:合计|相加|总计)", text,
+    ):
+        return True
+    terms = {"维度", "因子", *(s.strip() for s in dimension_labels if s.strip())}
+    names = "|".join(map(re.escape, sorted(terms, key=len, reverse=True)))
+    return bool(re.search(
+        rf"(?:{names}).{{0,12}}(?:与|和|加|、).{{0,12}}(?:{names}).{{0,12}}(?:合计|相加|总计)", text,
+    ))
 
 
 def _r2(val: float | Decimal | None) -> float | None:
@@ -183,6 +196,7 @@ def validate_narrative_claims(
     allowed_evidence_refs: Sequence[str] | None = None,
     closure_verified: bool | None = None,
     require_metric_name: bool = False,
+    dimension_labels: Sequence[str] = (),
 ) -> list[dict[str, str]]:
     """Deterministic anti-hallucination, numeric-fidelity & anti-causal-overclaim validator."""
     text = str(narrative or "").strip()
@@ -274,6 +288,8 @@ def validate_narrative_claims(
         for m in _NUMBER_TOKEN_RE.finditer(scrubbed):
             raw_num = m.group(1)
             unit_tok = (m.group(2) or "").strip()
+            if not unit_tok and unit and scrubbed[m.end():].startswith(unit):
+                unit_tok = unit
             # Only audit numbers accompanied by business units OR decimals (avoid flagging benign prose counts like "两/2项")
             if not unit_tok and "." not in raw_num and abs(float(raw_num)) < 5:
                 continue
@@ -312,7 +328,7 @@ def validate_narrative_claims(
                 "message": "构成因子拆解未通过闭合校验，摘要禁止宣称贡献完全闭合。",
             }
         )
-    if _CROSS_DIM_SUM_RE.search(text):
+    if _cross_axis_sum(text, dimension_labels):
         violations.append(
             {
                 "code": "cross_dimension_additive_error",
@@ -389,65 +405,14 @@ _PROVENANCE_META_KEYS = frozenset({
     "require_onsite_confirmation",
 })
 
-_LOGISTICS_DOMAIN_TOKENS = (
-    "warehouse", "carrier", "delivery", "fulfill", "sla", "shipment", "dispatch",
-    "order_sla", "on_time", "logistics", "仓", "履约", "运单", "承运", "签收", "发运", "配送", "物流",
-)
-_MFG_DOMAIN_TOKENS = (
-    "teep", "oee", "scrap", "equipment", "workshop", "foaming", "shift_code", "line_code",
-    "产线", "班次", "报废", "设备", "发泡", "停机", "工厂", "车间",
-)
-
-
-def _infer_domain_wording(
-    metric: SemanticMetric,
-    tree: Mapping[str, Any] | None,
-    dimension_breakdowns: Sequence[Mapping[str, Any]],
-) -> dict[str, str]:
-    """Select domain-appropriate or strictly neutral operational wording without hardcoding manufacturing copy."""
-    parts: list[str] = [
-        str(getattr(metric, "key", "") or ""),
-        str(getattr(metric, "name", "") or ""),
-        str(getattr(metric, "description", "") or ""),
-    ]
-    for d in getattr(metric, "dimensions", None) or []:
-        if isinstance(d, Mapping):
-            parts.append(str(d.get("key") or ""))
-            parts.append(str(d.get("label") or ""))
-            parts.append(str(d.get("entity_key") or ""))
-    for bd in dimension_breakdowns or ():
-        parts.append(str(bd.get("dimension_key") or ""))
-        parts.append(str(bd.get("dimension_label") or ""))
-    if isinstance(tree, Mapping):
-        l2 = (tree.get("stages") or {}).get("l2_entities") or {}
-        parts.append(str(l2.get("entity_key") or ""))
-        parts.append(str(l2.get("entity_label") or ""))
-        parts.append(str(tree.get("scope_label") or ""))
-    hay = " ".join(parts).lower()
-
-    if any(tok in hay for tok in _LOGISTICS_DOMAIN_TOKENS):
-        return {
-            "domain": "logistics",
-            "no_event_parenthetical": "无记录不等于现场无发运延迟、运力波动或异常拦截",
-            "no_event_action": "请结合仓库发运记录、承运商调度日志与异常运单核实变化原因。",
-            "onsite_action": "请仓库/履约负责人核对原始运单与作业日志后记录人工复核意见。",
-            "fallback_action": "请业务负责人核对原始运单与作业记录后补充复核结论。",
-        }
-    if any(tok in hay for tok in _MFG_DOMAIN_TOKENS):
-        return {
-            "domain": "manufacturing",
-            "no_event_parenthetical": "无记录不等于现场无停机、排产调整或设备异常",
-            "no_event_action": "请结合现场排产变更单、调班记录与设备维修工单核实变化原因。",
-            "onsite_action": "请产线/计划负责人核对原始工单与排产单后记录人工复核意见。",
-            "fallback_action": "请现场核对原始工单与生产记录确认原因。",
-        }
-    return {
-        "domain": "general",
-        "no_event_parenthetical": "无记录不等于现场无业务异常或人工调整",
-        "no_event_action": "请结合原始业务单据、操作日志与变更记录核实变化原因。",
-        "onsite_action": "请业务负责人核对原始业务记录后填写人工复核意见。",
-        "fallback_action": "请核对原始业务单据与操作日志确认原因。",
-    }
+# These unbound reports may come from any workspace. Only the evidence in
+# the report, never metric names, may identify business records or roles.
+_REVIEW_ACTIONS = {
+    "no_event_parenthetical": "仍需核实记录覆盖范围和其他可能的原因",
+    "no_event_action": "请结合原始业务记录、操作日志与变更记录核实变化原因。",
+    "onsite_action": "请业务负责人核对原始业务记录后填写人工复核意见。",
+    "fallback_action": "请核对原始业务记录与操作日志确认原因。",
+}
 
 
 def _build_four_tier_conclusions(
@@ -468,7 +433,6 @@ def _build_four_tier_conclusions(
     evidenced_associations: list[dict[str, Any]] = []
     pending_verification: list[dict[str, Any]] = []
 
-    domain_copy = _infer_domain_wording(metric, tree, dimension_breakdowns)
     stages = (tree or {}).get("stages") or {}
     l0 = stages.get("l0_gate") or {}
     l3 = stages.get("l3_topology_events") or {}
@@ -553,8 +517,8 @@ def _build_four_tier_conclusions(
             }
             if b_ded is not None or t_ded is not None:
                 nd_claim = (
-                    f"分子分母独立复算明细：扣减前产出由 {b_gross:g} 变至 {t_gross:g}，"
-                    f"两期扣减/报废项分别为 {(b_ded or 0):g} 与 {(t_ded or 0):g}"
+                    f"分子分母独立复算明细：扣减前分子由 {b_gross:g} 变至 {t_gross:g}，"
+                    f"两期扣减项分别为 {(b_ded or 0):g} 与 {(t_ded or 0):g}"
                     f"（净分子 {b_net:g} → {t_net:g}），分母两期分别为 {b_den:g} 与 {t_den:g}。"
                 )
             else:
@@ -673,7 +637,7 @@ def _build_four_tier_conclusions(
                 "applicable_scope": factor_decomp.get("applicable_scope"),
                 "claim": str(factor_decomp["note"]),
                 "action": (
-                    "主指标监控与数值核算仍正常有效；如需在当前对象启用因子拆解，请先核实该对象对应中间因子分母/数据完整性后重新核验并发布。"
+                    "如需在当前对象启用因子拆解，请先核实数据完整性及公式适用范围，再重新核验并发布。"
                     if is_factor_uncomputable
                     else "如存在经证明的乘积或加总分解等式，请在语义指标库中登记并人工确认构成因子关系。"
                 ),
@@ -773,7 +737,7 @@ def _build_four_tier_conclusions(
                     "dimension_key": bd.get("dimension_key"),
                     "evidence_status": "pending_verification",
                     "claim": str(bd["note"]),
-                    "action": f"如需按「{bd.get('dimension_label')}」精确量化贡献，请补充该维度对应的分子与分母归属字段。",
+                    "action": f"请核查「{bd.get('dimension_label')}」的明细、汇总规则及可用的贡献计算方法。",
                 }
             )
 
@@ -1090,6 +1054,13 @@ def _build_four_tier_conclusions(
             pass
         else:
             win_clause = ""
+            # Identify the selected scope using only visible catalog labels.
+            labels = [
+                str(d["label"]) for d in (getattr(metric, "dimensions", None) or [])
+                if isinstance(d, Mapping) and d.get("label") and not restricted
+                and reconciliation and d.get("key") in reconciliation.scope
+            ]
+            scope_intro = f"请按已选的{'、'.join(labels)}范围核对记录。" if labels else ""
             if event_windows_checked:
                 w0 = event_windows_checked[0]
                 if w0.get("start_period") and w0.get("end_period"):
@@ -1105,9 +1076,9 @@ def _build_four_tier_conclusions(
                     "evidence_status": "pending_verification",
                     "claim": (
                         f"当前{win_clause}未命中已确认的关联事件记录或上游驱动证据"
-                        f"（{domain_copy['no_event_parenthetical']}）。"
+                        f"（{_REVIEW_ACTIONS['no_event_parenthetical']}）。"
                     ),
-                    "action": domain_copy["no_event_action"],
+                    "action": scope_intro + _REVIEW_ACTIONS["no_event_action"],
                 }
             )
     elif evidenced_associations:
@@ -1118,7 +1089,7 @@ def _build_four_tier_conclusions(
                 "status_label": "待现场确认",
                 "evidence_status": "pending_verification",
                 "claim": "以上关联事件和量化定位仅提供统计与记录线索，尚未经现场责任人确认具体业务根因。",
-                "action": domain_copy["onsite_action"],
+                "action": _REVIEW_ACTIONS["onsite_action"],
             }
         )
 
@@ -1152,7 +1123,7 @@ def _build_four_tier_conclusions(
     next_action = (
         pending_verification[0]["action"]
         if pending_verification
-        else domain_copy["fallback_action"]
+        else _REVIEW_ACTIONS["fallback_action"]
     )
     excluded_hypotheses = [
         {"event_type": p.get("event_type"), "reason": p.get("reason")}
@@ -1180,7 +1151,7 @@ def _build_four_tier_conclusions(
         "event_completeness_issues": event_completeness_issues,
         "partial_observed_events": partial_observed_events,
         "factor_scope_status": str(factor_decomp.get("status") or ""),
-        "domain_family": domain_copy["domain"],
+        "domain_family": "general",
         "alternative_views_note": (
             "构成因子拆解与业务维度下钻属于不同分析视角，严禁跨视角或跨维度相加。"
             if (factor_decomp.get("closure_verified") and any(b.get("closure_verified") for b in dimension_breakdowns))

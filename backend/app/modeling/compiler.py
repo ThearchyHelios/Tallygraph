@@ -638,6 +638,8 @@ def compile_executable_metric_from_rules(
     dimensions = []
     for d in blueprint.get("dimensions") or []:
         dim = dict(d)
+        if sub_col and dim.get("column") == sub_col:
+            dim["subgrain"] = True
         if dim.get("column") in dim_cols and dim["column"] not in reportable:
             dim["contribution_only"] = True
         dimensions.append(dim)

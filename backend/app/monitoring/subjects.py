@@ -37,28 +37,12 @@ from app.monitoring.quality import _canonical_sha256
 
 MONITOR_MODES = frozenset({"overall", "per_object", "both"})
 NEW_OBJECT_POLICIES = frozenset({"auto_include_authorized", "require_approval"})
-_SUBGRAIN_DIM_TOKENS = (
-    "shift",
-    "carrier",
-    "channel",
-    "order_type",
-    "product",
-    "sku",
-    "grade",
-    "defect",
-    "reason",
-    "班次",
-    "承运",
-    "渠道",
-    "品类",
-    "类型",
-)
 
 
-def _is_subgrain_dim(dim_key: str, dim_col: str = "") -> bool:
-    dk = str(dim_key or "").strip().lower()
-    dc = str(dim_col or "").strip().lower()
-    return any(tok in dk or tok in dc for tok in _SUBGRAIN_DIM_TOKENS)
+def _is_subgrain_dim(dim: Mapping[str, Any]) -> bool:
+    # Declared roles, never words in a database identifier, determine identity.
+    # A previously unmarked dimension conservatively remains a parent.
+    return dim.get("subgrain") is True or dim.get("contribution_only") is True
 
 
 def parent_dims_for_metric(metric: SemanticMetric, target_dim: str) -> list[str]:
@@ -71,8 +55,7 @@ def parent_dims_for_metric(metric: SemanticMetric, target_dim: str) -> list[str]
     out: list[str] = []
     for d in dims[:t_idx]:
         dk = str(d["key"]).strip()
-        dc = str(d.get("column") or dk).rsplit(".", 1)[-1].strip()
-        if dk and not _is_subgrain_dim(dk, dc):
+        if dk and not _is_subgrain_dim(d):
             out.append(dk)
     return out
 
@@ -110,12 +93,15 @@ async def resolve_canonical_object_scope(
 
     masked = {name_key(c) for c in masked_columns(getattr(source, "options", None))}
     dim_col_by_key: dict[str, str] = {}
+    detail_dims: set[str] = set()
     for d in metric.dimensions or []:
         if isinstance(d, Mapping) and str(d.get("key") or "").strip():
             dk = str(d["key"]).strip()
             dc = str(d.get("column") or dk).rsplit(".", 1)[-1].strip()
             if name_key(dc) not in masked:
                 dim_col_by_key[dk] = dc
+                if _is_subgrain_dim(d):
+                    detail_dims.add(dk)
 
     dim_keys_order: list[str] = [
         str(d.get("key") or "").strip()
@@ -150,7 +136,7 @@ async def resolve_canonical_object_scope(
                         pks
                         and pks not in scalar_scope
                         and pks in dim_col_by_key
-                        and not _is_subgrain_dim(pks, dim_col_by_key[pks])
+                        and pks not in detail_dims
                         and (max_pinned_idx < 0 or (pks in dim_keys_order and dim_keys_order.index(pks) < max_pinned_idx))
                         and pks not in candidate_parents
                     ):

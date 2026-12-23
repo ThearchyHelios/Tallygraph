@@ -206,6 +206,7 @@ def normalize_dimension(
         "column": col,
         "entity_key": entity_key,
         **({"contribution_only": True} if raw.get("contribution_only") is True else {}),
+        **({"subgrain": True} if raw.get("subgrain") is True else {}),
     }
 
 

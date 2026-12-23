@@ -75,8 +75,15 @@ def baseline(report: dict, bundle: dict | None) -> tuple[dict | None, list[str]]
         return None, ["来源修订已变更或缺少逐项证据，请重新检查。"]
     if not bundle or report.get("evidence_status") != "verified":
         return None, ["缺少核验通过的证据卡，摘要或观察值无法直接推演。"]
-    if not (report.get("verification_context") or {}).get("reconcile_spec"):
+    spec = (report.get("verification_context") or {}).get("reconcile_spec")
+    if not isinstance(spec, dict) or not spec:
         return None, ["缺少封存的计件复算规则，请补齐受管映射。"]
+    # Today’s integer readings alone cannot establish a share. A sales target
+    # ratio might be below 100% today and over 100% tomorrow. Old signed cards
+    # omitted bounds only under the original 0..100 contract.
+    if (spec.get("measure") or spec.get("scale", "percent") != "percent"
+            or spec.get("physical_bounds", [0, 100]) not in ([0, 100], (0, 100))):
+        return None, ["当前推演仅适用于总量固定、按整数计数且范围限定在 0% 至 100% 的占比。"]
     ctx, fact = bundle["context"], bundle["facts"].get("target", {})
     rec = report.get("reconciliation") or {}
     target, definition = rec.get("target") or {}, rec.get("definition_snapshot") or {}
