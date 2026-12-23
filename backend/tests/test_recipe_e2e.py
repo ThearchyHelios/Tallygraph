@@ -326,6 +326,40 @@ async def test_step01_02_first_import_matches_the_reference_recipe_and_9_1(clien
     assert [c["name"] for c in s["columns"] if c["pk"]] == ["日期"]
 
 
+async def test_reusable_notes_require_references_instead_of_literal_hours(client):
+    """配方说明误写本期的合计标签，试运行被拦下。改用列引用后，预览和保存的说明一致。"""
+    raw, filename = flow_workbook(AUG, 31, seed=SEED)
+    response = await stage(client, unique(), raw, filename)
+    assert response.status_code == 201, response.text
+    staged = response.json()
+    sid = staged["id"]
+    response = await client.post(f"{API}/imports/{sid}/answers", json={"answers": answer_all(staged["questions"])})
+    assert response.status_code == 200, response.text
+    draft = response.json()["recipe"]
+    index = next(i for i, table in enumerate(draft["tables"]) if table["name"] == "时段客流")
+    draft["tables"][index]["note"] = "18-22 时合计不要相加"
+    response = await client.put(f"{API}/imports/{sid}/recipe", json={"recipe": draft})
+    assert response.status_code == 200, response.text
+    [problem] = response.json()["recipe_problems"]
+    assert problem["code"] == "note_numbers" and problem["path"] == f"/tables/{index}/note"
+    response = await trial(client, sid)
+    assert response.status_code == 409 and response.json()["code"] == "recipe_invalid", response.text
+
+    draft["tables"][index]["note"] = "请勿将{列:时段}的明细重复计入合计"
+    response = await client.put(f"{API}/imports/{sid}/recipe", json={"recipe": draft})
+    assert response.status_code == 200 and response.json()["recipe_problems"] == [], response.text
+    response = await trial(client, sid)
+    assert response.status_code == 200, response.text
+    tried = response.json()
+    assert tried["trial"]["status"] == "passed", tried["trial"]["problems"]
+    comment = tried["trial"]["notes"]["时段客流"]["comment"]
+    assert "请勿将时段的明细重复计入合计" in comment and "18-22" not in comment
+    response = await commit(client, tried, signed_by="验收员甲")
+    assert response.status_code == 201, response.text
+    saved = await schema(client, response.json()["source"]["id"], "时段客流")
+    assert saved["comment"] == comment
+
+
 # ==========================================================================
 # 第 3 步：运行固定版本
 # ==========================================================================

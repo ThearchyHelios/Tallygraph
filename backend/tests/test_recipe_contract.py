@@ -170,6 +170,8 @@ def test_closed_language_rejects_open_fields(mutate):
     ("粒度：每个{列:日期}。{列:全日客流} 等于 {列:分区甲} 与 {列:分区乙} 之和（导入时已逐日核对）", True),
     ("单位：{单位:万元}", True), ("单位：万元", False), ("{列:3号门客流} 与 {列:指标2} 不能相加", True),
     ("18-22 时合计不要相加", False), ("见 C5 格", False), ("格式 YYYY-MM-DD，年份按统计期补全", True),
+    ("仅统计 09:30 后的交易", False), ("2026年开始按新口径", False), ("晚间 １８–２２ 时只看合计", False),
+    ("只汇总{列:时段}对应的记录", True), ("增长三成", False),
 ])
 def test_prose_problems(text, ok):
     assert (T.prose_problems(text) == []) is ok

@@ -1040,7 +1040,8 @@ TOKEN_KINDS = ("列", "表", "单位")
 def prose_problems(template: str, *, known: dict[str, set[str]] | None = None) -> list[str]:
     """说明散文的检查：遮盖结构化引用（列名、表名、单位）之后，不许抽出数字，也不许出现单元格坐标。
 
-    数字用出具校验同一套规则抽（app.engine.issuance.extract_numbers，app.engine.evidence 里的同名函数就是它）。
+    用出具校验的 extract_numbers 识别数量（含中文数字）。说明会随配方跨期复用，报告里允许直接写的
+    日期、时段等也不能把数字写死在这里。
     单位、列名由系统按结构渲染，检查时遮盖：「单位：万元」抽出「万」、「3号门客流」抽出 3，都不是说明在报数。
 
     **遮盖的前提是引用真的指向结构化的名字。** 给了 known（{"列": 列名集合, "表": 表名集合, "单位": 单位集合}，
@@ -1061,7 +1062,10 @@ def prose_problems(template: str, *, known: dict[str, set[str]] | None = None) -
         return " " * len(m.group(0))
 
     masked = _TOKEN.sub(_mask, template)
-    out += [f"说明中含有数字「{t.raw}」" for t in extract_numbers(masked)]
+    numbers = extract_numbers(masked)
+    out += [f"说明中含有数字「{t.raw}」" for t in numbers]
+    if not numbers and (literal := re.search(r"\d+", masked)):
+        out.append(f"说明中含有数字「{literal.group()}」。配方会跨期复用，请用表名或列名引用，不要写死日期或时段")
     out += [f"说明中含有单元格坐标「{m.group(0)}」" for m in _COORD.finditer(masked)]
     return out
 
