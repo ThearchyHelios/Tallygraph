@@ -161,6 +161,97 @@ async def test_workspace_sync_restores_each_catalog_without_touching_namesake_wo
         assert created.graph == extra["graph"]
 
 
+@pytest.mark.parametrize(("table", "title"), [
+    ("orders", "本期实收金额"), ("tickets", "本期处理工单"), ("subscriptions", "本期订阅收入"),
+])
+async def test_archive_report_does_not_warn_about_a_live_metric(
+    tmp_path: Path, table: str, title: str,
+) -> None:
+    """历史台账、当前台账和漏筛的当前台账应给出三种不同的口径说明。"""
+    import app.harness  # noqa: F401
+    from agentlab_harness.config import HarnessConfig
+    from agentlab_harness.tool import HarnessToolContext, execute_and_record_query
+    from app.data.semantic_metrics import create_metric
+    from app.db.models import DataSource
+    from tests.appdb import isolated_sqlite_app_db
+
+    path = tmp_path / "reports.sqlite"
+    with sqlite3.connect(path) as conn:
+        conn.executescript(f"""
+            CREATE TABLE {table} (amount INTEGER, valid INTEGER);
+            INSERT INTO {table} VALUES (53, 1), (800, 0);
+            CREATE TABLE {table}_archive (amount INTEGER, valid INTEGER);
+            INSERT INTO {table}_archive VALUES (35, 1);
+        """)
+    conn.close()
+    async with isolated_sqlite_app_db(tmp_path) as db:
+        source = DataSource(name=table, kind="sqlite", database=str(path), readonly=True)
+        db.add(source)
+        await db.flush()
+        await create_metric(db, {
+            "key": "live_total", "name": title, "source_id": source.id,
+            "table_name": table, "sql_expression": "SUM(amount)", "filter_sql": "valid = 1",
+        })
+        await db.commit()
+        ctx = HarnessToolContext(
+            session_id=uuid.uuid4().hex, turn_id="review", run_id=uuid.uuid4().hex,
+            mode="governed", config=HarnessConfig(permissions={"datasource_read": "allow"}),
+        )
+        cases = [
+            (f"SELECT SUM(amount) FROM {table}_archive", 35, "ad_hoc_reasoning"),
+            (f"WITH past AS (SELECT * FROM {table}) SELECT SUM(amount) FROM {table}_archive",
+             35, "ad_hoc_reasoning"),
+            (f"WITH {table} AS (SELECT * FROM {table}_archive) SELECT SUM(amount) FROM {table}",
+             35, "ad_hoc_reasoning"),
+            (f"SELECT SUM(amount) FROM {table}", 853, "related_caliber"),
+            (f'WITH p AS (SELECT amount FROM "{table.upper()}" WHERE valid = 1) SELECT SUM(amount) FROM p',
+             53, "equivalent_proven"),
+        ]
+        for sql, expected, status in cases:
+            _, snapshot, report = await execute_and_record_query(ctx, datasource_name=table, sql=sql)
+            assert snapshot["rows"] == [[expected]]
+            proof = report.caliber_proof
+            assert proof is not None and proof.status == status
+            assert proof.metric_key == (None if status == "ad_hoc_reasoning" else "live_total")
+            assert any(d.code == "caliber.related_divergence" for d in report.diagnostics) == (
+                status == "related_caliber"
+            )
+
+
+async def test_direct_caliber_must_be_live_and_belong_to_the_report_source(tmp_path: Path) -> None:
+    import app.harness  # noqa: F401
+    from agentlab_harness.diagnostics import diagnose_sql
+    from app.db.models import DataSource
+    from app.db.models_metrics import SemanticMetric
+    from tests.appdb import isolated_sqlite_app_db
+
+    async with isolated_sqlite_app_db(tmp_path) as db:
+        source = DataSource(name="华东", kind="sqlite")
+        other = DataSource(name="华西", kind="sqlite")
+        db.add_all([source, other])
+        await db.flush()
+        metric = SemanticMetric(
+            key="revenue", name="华东实收", source_id=source.id, table_name="orders",
+            sql_expression="SUM(amount)",
+        )
+        db.add(metric)
+        await db.flush()
+
+        async def status(ds: DataSource) -> str:
+            report = await diagnose_sql(
+                db, alias="总额", source=ds, sql="SELECT SUM(amount) FROM orders",
+                direct_metric_key=metric.key,
+            )
+            assert report.caliber_proof is not None
+            return report.caliber_proof.status
+
+        assert await status(source) == "caliber_direct"
+        assert await status(other) == "ad_hoc_reasoning"
+        metric.status = "disabled"
+        await db.flush()
+        assert await status(source) == "ad_hoc_reasoning"
+
+
 @pytest.mark.asyncio
 async def test_epistemic_lsp_sqlcheck_caliber_proof_and_citation_gate(tmp_path: Path) -> None:
     import app.harness  # noqa: F401

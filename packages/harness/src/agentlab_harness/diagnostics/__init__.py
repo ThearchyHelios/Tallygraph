@@ -127,15 +127,19 @@ async def prove_caliber_equivalence(
     direct_metric_key: str | None = None,
 ) -> CaliberProof:
     """将一条查询 SQL 与同源启用态 `SemanticMetric` 做形式化等价证明或差异拆解。"""
+    from app.data.names import name_key
     from app.data.semantic_metrics import compile_metric_sql
     from app.data.sql_semantics import explain_sql_diff, facets
     from app.db.models import DataSource
     from app.db.models_metrics import SemanticMetric
 
+    stmt = select(SemanticMetric).where(SemanticMetric.status == "enabled")
+    if source_id:
+        stmt = stmt.where(SemanticMetric.source_id == source_id)
     if direct_metric_key:
         m = (
             await db_session.execute(
-                select(SemanticMetric).where(SemanticMetric.key == direct_metric_key)
+                stmt.where(SemanticMetric.key == direct_metric_key)
             )
         ).scalar_one_or_none()
         if m is not None:
@@ -146,19 +150,28 @@ async def prove_caliber_equivalence(
                 summary=f"直接选用受管语义指标「{m.name}」（`{m.key}`）标准口径执行",
             )
 
-    stmt = select(SemanticMetric).where(SemanticMetric.status == "enabled")
-    if source_id:
-        stmt = stmt.where(SemanticMetric.source_id == source_id)
-    metrics = list((await db_session.execute(stmt.order_by(SemanticMetric.key))).scalars())
-    if not metrics:
+    # 先读轻量索引。模板可能从多张表取数，要等编译后再核对。
+    index = (await db_session.execute(stmt.with_only_columns(
+        SemanticMetric.id, SemanticMetric.table_name, SemanticMetric.calc_mode,
+    ))).all()
+    if not index:
         return CaliberProof(status="ad_hoc_reasoning", summary="当前数据源暂无已发布的语义指标口径可比对")
 
     dialect = str(source_kind or "sqlite").lower()
-    try:
-        q_facets = facets(sql, dialect=dialect)
-        q_tables = {str(t).lower() for t in (getattr(q_facets, "tables", None) or [])}
-    except Exception:  # noqa: BLE001
-        q_tables = set()
+    q_tables = {t.key for t in facets(sql, dialect=dialect).tables}
+    if not q_tables:
+        return CaliberProof(status="ad_hoc_reasoning", summary="本次独立推理：无法确认本次查询使用的物理表")
+    short_names = {key.rsplit(".", 1)[-1] for key in q_tables}
+    candidates = {
+        mid for mid, table, mode in index
+        if mode != "expression" or not table or name_key(table.strip().rsplit(".", 1)[-1]) in short_names
+    }
+    if not candidates:
+        return CaliberProof(status="ad_hoc_reasoning", summary="本次独立推理：未命中同表已发布口径")
+    # 避免大批同表指标超出数据库的绑定参数上限。
+    if len(candidates) < min(len(index), 900):
+        stmt = stmt.where(SemanticMetric.id.in_(candidates))
+    metrics = (await db_session.execute(stmt.order_by(SemanticMetric.key))).scalars()
 
     best_related: CaliberProof | None = None
     best_diff_count = 10**6
@@ -168,9 +181,7 @@ async def prove_caliber_equivalence(
         source_obj = DataSource(id=source_id or "tmp", name="tmp", kind=str(source_kind or "sqlite"))
 
     for m in metrics:
-        m_table = str(m.table_name or "").strip().lower()
-        # 大规模语义库加速（100+ 口径 / 200+ 表）：单表指标若物理底表根本未出现在本次查询表集合中，不可能语义等价，直接跳过重型 AST qualify！
-        if m_table and q_tables and m_table not in q_tables and m_table not in sql.lower():
+        if m.id not in candidates:
             continue
 
         try:
@@ -182,14 +193,20 @@ async def prove_caliber_equivalence(
         if not target_sql:
             continue
 
-        # 仅抽取本次查询与目标口径涉及的表子集喂给 sqlglot qualify，避免在 200+ 表 / 4500+ 列全量 schema 上重复归一化
+        # 只有实际读取的表才能证明相关。别名、常量、未引用的 CTE 和名字相似的历史表均不算。
+        target_tables = {t.key for t in facets(target_sql, dialect=dialect).tables}
+        if not q_tables.intersection(target_tables):
+            continue
+
+        # 只向等价证明传递两边实际使用的表结构。
         scoped_schema = schema_cache
-        if isinstance(schema_cache, dict) and isinstance(schema_cache.get("tables"), dict) and q_tables:
-            wanted_lower = set(q_tables) | ({m_table} if m_table else set())
+        if isinstance(schema_cache, dict) and isinstance(schema_cache.get("tables"), dict):
+            wanted = q_tables | target_tables
+            wanted |= {key.rsplit(".", 1)[-1] for key in wanted}
             sub_tables = {
                 t_k: t_v
                 for t_k, t_v in schema_cache["tables"].items()
-                if t_k.lower() in wanted_lower
+                if name_key(t_k) in wanted
             }
             if sub_tables:
                 scoped_schema = {**schema_cache, "tables": sub_tables}
@@ -215,8 +232,7 @@ async def prove_caliber_equivalence(
                 summary=f"等价已证明：SQL 与受管口径「{m.name}」（`{m.key}`）语义完全等价",
             )
 
-        m_table = str(m.table_name or "").lower()
-        if m_table and (not q_tables or m_table in q_tables or m_table in sql.lower()):
+        if len(diff.items or []) < best_diff_count:
             diff_items = [
                 {
                     "aspect": str(it.aspect),
@@ -226,18 +242,15 @@ async def prove_caliber_equivalence(
                 }
                 for it in (diff.items or [])[:6]
             ]
-            if len(diff.items or []) < best_diff_count:
-                best_diff_count = len(diff.items or [])
-                best_related = CaliberProof(
-                    status="related_caliber",
-                    metric_key=m.key,
-                    metric_name=m.name,
-                    compiled_sql=target_sql,
-                    diffs=diff_items,
-                    summary=(
-                        f"相关口径：访问了与「{m.name}」（`{m.key}`）相同的物理表，但存在 {len(diff.items or [])} 处语义差异"
-                    ),
-                )
+            best_diff_count = len(diff.items or [])
+            best_related = CaliberProof(
+                status="related_caliber",
+                metric_key=m.key,
+                metric_name=m.name,
+                compiled_sql=target_sql,
+                diffs=diff_items,
+                summary=f"相关口径：访问了与「{m.name}」（`{m.key}`）相同的物理表，但存在 {best_diff_count} 处语义差异",
+            )
 
     if best_related is not None:
         return best_related
@@ -268,7 +281,7 @@ async def diagnose_sql(
     # 1. 数据目录 7 类 SQL 语义检查（按数据源表结构指纹 + 目录版本号缓存 SqlChecker，百表大库命中仅 0.02ms）
     if dcfg.sql_check and source_name:
         try:
-            from app.db.models import CatalogNote
+            from app.db.models import CatalogNote, DataSource
 
             cat_ver_rows = (
                 (
@@ -290,7 +303,11 @@ async def diagnose_sql(
             )
             checker = _SQL_CHECKER_CACHE.get(checker_key)
             if checker is None and checker_key[4]:
-                checkers = await sqlcheck.load_checkers_by_name(db_session, [source_name])
+                # 当前会话已读到启用的数据源，避免再按名字读取整份表结构。
+                if isinstance(source, DataSource) and source in db_session and source.enabled:
+                    checkers = await sqlcheck.load_checkers(db_session, [source])
+                else:
+                    checkers = await sqlcheck.load_checkers_by_name(db_session, [source_name])
                 checker = checkers.get(source_name)
                 if checker is not None:
                     _SQL_CHECKER_CACHE[checker_key] = checker
