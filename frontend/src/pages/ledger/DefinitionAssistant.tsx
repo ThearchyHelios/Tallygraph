@@ -12,7 +12,7 @@ export function AssistanceEvidence({source}: {source?: Attribution}) {
   return <div className="space-y-1 rounded bg-soft p-2" data-assistance-evidence="">
     <p className="font-medium">AI 辅助 · {source.model_name}</p>
     {Object.entries(source.fields).map(([key, item]) => <div key={key}>
-      <span>{names[key]}{item.revised && '（采纳后人工调整）'} · 原话“{item.citation}”</span>
+      <span>{names[key]}{item.revised && '（采纳后人工调整）'} · 原话「{item.citation}」</span>
       <p className="text-dim">{item.reason}</p>
     </div>)}
   </div>
@@ -72,7 +72,7 @@ export function DefinitionAssistant({state, sourceIds, suggestion, receive, adop
           </button>
           <p className="font-medium">{names[key]} · {before || '未填写'} → {after}</p>
           <p>{suggestion.reasons[key]}</p>
-          <p className="text-dim">原话“{suggestion.citations[key]}”</p>
+          <p className="text-dim">原话「{suggestion.citations[key]}」</p>
         </div>
       })}
       {!!adopted.length && <p>已填入下方表单。请继续核对、填写原因并预览。</p>}

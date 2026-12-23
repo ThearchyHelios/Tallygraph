@@ -195,3 +195,39 @@ async def test_no_tool_use_no_stub_and_no_provider_error_leaks(monkeypatch):
         with pytest.raises(RuntimeError) as exc:
             await assistant.suggest(session, **args)
         assert "internal" not in str(exc.value)
+
+
+@pytest.mark.parametrize("opening,left,right,field", [
+    ("退款的不要算。", "按当天退款剔除", "等七天后再剔除", "exclusions"),
+    ("", "曾经重开过就排除", "只排除月末没有解决的", "definition"),
+    ("", "首次付费算活跃", "连续付费三个月才算", "clarify"),
+])
+async def test_clarify_the_actual_business_decision_without_pretending_to_support_it(
+    monkeypatch, opening, left, right, field,
+):
+    session, _ = _provider(monkeypatch, dict(changes=[], questions=[field]))
+    message = f"{opening}{left}，还是{right}？还没想好。"
+    result = await assistant.suggest(session, current={}, options={}, message=message)
+    assert not result["changes"] and not result["citations"]
+    assert left in result["questions"][0] and right in result["questions"][0]
+    assert "不会改变计算结果" in result["questions"][-1]
+
+
+@pytest.mark.parametrize("field,value", [
+    ("exclusions", "满七天才剔除"),
+    ("definition", "只计每月末最后一次状态"),
+    ("inclusions", "连续三个自然月续费"),
+])
+async def test_never_offer_a_description_in_place_of_an_explicit_calculation(monkeypatch, field, value):
+    text = "实际取数改为" + value
+    session, _ = _provider(monkeypatch, dict(changes=[_edit(field, value, text)], questions=[]))
+    result = await assistant.suggest(session, current={}, options=_options("population", "valid", "all"), message=text)
+    assert not result["changes"] and not result["citations"]
+    assert "不支持" in result["questions"][0] and "不会改变取数" in result["questions"][0]
+
+
+async def test_all_rows_with_an_extra_exclusion_cannot_turn_into_unfiltered_data(monkeypatch):
+    text = "实际统计范围改为全部记录，但排除未核对记录"
+    session, _ = _provider(monkeypatch, dict(changes=[_edit("population", "all", "全部记录")], questions=[]))
+    result = await assistant.suggest(session, current={}, options=_options("population", "valid", "all"), message=text)
+    assert not result["changes"] and result["questions"]

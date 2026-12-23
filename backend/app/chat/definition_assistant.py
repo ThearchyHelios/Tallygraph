@@ -38,7 +38,8 @@ current 是已有说明和已核实事实，options 是允许调整的计算规�
 文本字段仅限 definition 定义或用途、inclusions 包含范围说明、exclusions 排除范围说明、
 owner 业务负责人、example 正例、counterexample 反例。value 必须逐字摘自 citation，保留语义完整的内容，
 不要包含修改指令，不改写、不猜测、不从 current 复制。负责人最多80字，其余最多500字。
-只有明确改变实际取数或计算时，才可从 options 中选择 population 统计范围、aggregation 汇总方式。
+若用户要改变实际统计结果，不能用文字说明代替规则。新的自定义筛选条件、时间判断或额外限制不在选项中时，
+仅返回 {"changes":[],"questions":["unsupported"]}。只有明确改变实际取数或计算时，才可从 options 中选择 population 统计范围、aggregation 汇总方式。
 value 必须原样使用该选项的 value。不要把修改说明、举例当作修改计算，也不要用说明代替计算调整。
 名称、单位、日期依据等事实不可编辑。只要求保持某项不变时忽略这一项，继续处理其他明确要求。
 若要求保持原样、存在歧义、不同说法冲突、缺少新值或不确定意图，changes 必须为空，
@@ -56,14 +57,14 @@ _TEXT = {
 _FACTS = {"name", "calculation", "subject", "inclusion", "date_basis", "grain", "unit", "calendar"}
 _RULES = {
     "population": {
-        "valid": r"有效|排除无效|剔除无效",
-        "all": r"全部|所有|全量|都(?:算|计入|统计)|包含无效",
+        "valid": re.compile(r"有效|排除无效|剔除无效"),
+        "all": re.compile(r"全部|所有|全量|都(?:算|计入|统计)|包含无效"),
     },
     "aggregation": {
-        "sum": r"求和|合计|加总|总和|累加|相加",
-        "average": r"平均|均值",
-        "count": r"非空|不去重|逐条|每条(?:记录)?都(?:算|计)",
-        "distinct_count": r"(?<!不)去重|只(?:算|计|统计)(?:一|1)次",
+        "sum": re.compile(r"求和|合计|加总|总和|累加|相加"),
+        "average": re.compile(r"平均|均值"),
+        "count": re.compile(r"非空|不去重|逐条|每条(?:记录)?都(?:算|计)"),
+        "distinct_count": re.compile(r"(?<!不)去重|只(?:算|计|统计)(?:一|1)次"),
     },
 }
 _RULE_LABEL = {"population": "统计范围", "aggregation": "汇总方式"}
@@ -83,12 +84,23 @@ _UNSAFE = re.compile(
 _AMBIGUOUS = re.compile(r"还是|二选一|要么|不确定|没想好|待确认|尚未决定|没定好|未决定")
 _CLAUSE = re.compile(r"[，。！？；,!?\n]")
 _TARGET = re.compile(r"(?:调整|切换|改|换|变更)(?:成|为|到|至)")
+_COMPUTATION = re.compile(r"实际(?:取数|计算|统计)|(?:取数|统计|计算)(?:逻辑|规则|算法|方式)|统计范围|汇总方式")
+_DOCUMENTATION = re.compile(r"业务说明|用途|举例|正例|反例|文字|文案|范围说明|规则说明|说明(?:改成|改为|写为)")
+_QUALIFIED = re.compile(r"(?:但|除外|剔除|排除|仅限|只限|需要满足|且|并且|前提是|其中不算|同时满足)")
 _NEGATED = re.compile(r"先别|不要|不用|无需|不想|不能|暂不|先不|禁止|不应|不该|保持不变|别改")
 
 
 def _plain(text: Any) -> str:
     clean = safe_text(text)
     return "" if _UNSAFE.search(clean) else clean
+
+
+def _requires_rule(message: str) -> bool:
+    for clause in _CLAUSE.split(message):
+        match = _COMPUTATION.search(clause)
+        if match and not _DOCUMENTATION.search(clause) and not _NEGATED.search(clause[:match.start()]):
+            return True
+    return False
 
 
 def _supported(edit: _Edit, message: str) -> bool:
@@ -107,10 +119,12 @@ def _supported(edit: _Edit, message: str) -> bool:
                     (right[:1].isdigit() and edit.value[-1].isdigit()))
     if re.search(r"(?:加权|滚动|移动)平均|中位数|(?:说明|用途|正例|反例|举例)(?:改为|是|写成|写为)", clause):
         return False
+    if edit.field == "population" and edit.value == "all" and _QUALIFIED.search(message):
+        return False
     cues = _RULES[edit.field]
     targets = [_TARGET.split(part)[-1] for part in _CLAUSE.split(message)]
-    matches = {key for key, cue in cues.items() if any(re.search(cue, part) for part in targets)}
-    return matches == {edit.value} and bool(re.search(cues[edit.value], edit.citation))
+    matches = {key for key, cue in cues.items() if any(cue.search(part) for part in targets)}
+    return matches == {edit.value} and bool(cues[edit.value].search(edit.citation))
 
 
 def _choices(options: dict[str, list[dict]]) -> dict[str, list[dict]]:
@@ -128,7 +142,21 @@ def _choices(options: dict[str, list[dict]]) -> dict[str, list[dict]]:
     return choices
 
 
-def _ask(fields: list[str], choices: dict[str, list[dict]]) -> dict:
+def _alternatives(message: str) -> str:
+    """Use the user's own alternatives, never manufacture candidate rules or drop a qualifier."""
+    if message.count("还是") != 1:
+        return ""
+    for sentence in re.split(r"[。！？；!?\n]", message):
+        left, separator, right = sentence.partition("还是")
+        if not separator:
+            continue
+        left, right = left.strip(" ，,"), right.strip(" ，,")
+        if left and right and len(sentence) <= 180:
+            return f"你想采用「{left}」还是「{right}」？"
+    return ""
+
+
+def _ask(fields: list[str], choices: dict[str, list[dict]], message: str = "") -> dict:
     questions = []
     for field in dict.fromkeys(fields or ["clarify"]):
         if field in _TEXT:
@@ -137,13 +165,21 @@ def _ask(fields: list[str], choices: dict[str, list[dict]]) -> dict:
             labels = "，还是".join(row["label"] for row in choices[field])
             question = f"{_RULE_LABEL[field]}要选{labels}？"
         elif field in _RULES or field == "unsupported":
-            question = "当前口径不支持这样修改。你希望调整哪项业务说明，或改用哪条可选规则？"
+            question = "当前口径不支持这样修改。补充说明不会改变取数结果。如需调整实际计算，请联系维护者核对规则。"
         elif field == "clarify":
             question = "你希望修改哪项内容？请说明新的业务表述或希望采用的统计规则。"
         else:
             raise ValueError
         if question not in questions:
             questions.append(question)
+    contrast = _alternatives(message)
+    if contrast:
+        unavailable = "unsupported" in fields or any(k in _RULES and k not in choices for k in fields)
+        if len(set(fields)) <= 1 and not unavailable:
+            questions = []
+        questions.insert(0, contrast)
+        if not fields or set(fields) - {"owner", "example", "counterexample"}:
+            questions.append("请说明只补充业务说明，还是要改变实际取数。补充文字不会改变计算结果。")
     return dict(changes={}, reasons={}, citations={}, questions=questions)
 
 
@@ -152,8 +188,14 @@ def _answer(content: Any, message: str, current: dict, choices: dict[str, list[d
     fence = re.fullmatch(r"\x60{3}(?:json)?\s*(\{.*\})\s*\x60{3}", text, re.DOTALL | re.I)
     raw = json.loads(fence.group(1) if fence else text, object_pairs_hook=_unique)
     proposal = _Proposal.model_validate(raw)
+    # An explicit request to change a number must never degrade into a text-only proposal,
+    # including a plausible but unrelated partial change.
+    if (_requires_rule(message) and not _AMBIGUOUS.search(message)
+            and not any(edit.field in choices for edit in proposal.changes)
+            and not any(field in choices for field in proposal.questions)):
+        return _ask(["unsupported"], choices, message)
     if proposal.questions or not proposal.changes or _AMBIGUOUS.search(message):
-        return _ask(proposal.questions or [edit.field for edit in proposal.changes], choices)
+        return _ask(proposal.questions or [edit.field for edit in proposal.changes], choices, message)
 
     changes, reasons, citations = {}, {}, {}
     for edit in proposal.changes:
@@ -174,7 +216,7 @@ def _answer(content: Any, message: str, current: dict, choices: dict[str, list[d
             if not row or row["current"] or not _supported(edit, message):
                 return _ask([field], choices)
             old = next(r["label"] for r in choices[field] if r["current"])
-            reason = f"{_RULE_LABEL[field]}从“{old}”改为“{row['label']}”。{_EFFECT[value]}。请试算并核对结果变化。"
+            reason = f"{_RULE_LABEL[field]}从「{old}」改为「{row['label']}」。{_EFFECT[value]}。请试算并核对结果变化。"
         else:
             raise ValueError
         changes[field], reasons[field], citations[field] = value, reason, citation
