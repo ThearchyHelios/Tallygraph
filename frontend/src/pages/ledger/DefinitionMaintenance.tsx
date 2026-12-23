@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { useLocation } from 'react-router-dom'
 import { ChevronLeft } from 'lucide-react'
 import {
   guidance, maintain, type Suggestion, ruleFields, type Trial, type TrialResult, type BusinessDefinition, type Changes, type Decision, type Draft,
@@ -60,7 +61,9 @@ export function DefinitionMaintenance({initial, sourceIds, onBack}: {
   const canSuggest = useAtLeast('builder') || principal?.user_can_chat
   const [state, setState] = useState<Maintenance>()
   const [edits, setEdits] = useState<Edits>({})
-  const [message, setMessage] = useState('')
+  const {state: incoming} = useLocation()
+  const [message, setMessage] = useState(() => incoming?.definitionRef === initial.ref &&
+    typeof incoming?.requirement === 'string' ? incoming.requirement : '')
   const [suggestion, receive] = useState<Suggestion>()
   const [previous, setPrevious] = useState<Record<string, string | undefined>>({})
   const adopted = Object.keys(previous)

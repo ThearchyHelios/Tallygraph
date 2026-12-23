@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from 'react'
+import { ChatTasks, proposeTask, type TaskPrompt } from './ChatTasks'
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import {
   AlertCircle, ArrowRight, BookOpen, Check, ChevronDown, ChevronRight, CloudOff, Database, History, Layers, LayoutGrid, ListTree,
@@ -96,6 +97,8 @@ export function ChatPage() {
   const scope = useChat((s) => s.scopes[scopeKey]) ?? NO_SCOPE
   const definitionSources = useMemo(() => scope.map(s => s.id), [scope])
   const [chosen, setChosen] = useState<BusinessDefinition>()
+  const [taskPrompt, setTaskPrompt] = useState<TaskPrompt>()
+  useEffect(() => { setTaskPrompt(undefined) }, [conversationId])
   const [draft, setDraft] = useState('')
   const [tip, setTip] = useState<string | null>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
@@ -231,9 +234,14 @@ export function ChatPage() {
     : backend === 'down' ? '无法连接服务，暂时不能发送'
     : null
 
-  const send = async (text?: string, choiceTurn?: string) => {
+  const send = async (text?: string, choiceTurn?: string, questionOnly = false) => {
     const q = (text ?? draft).trim()
     if (!q || busy || blocked) return
+    const task = !questionOnly && !choiceTurn && proposeTask(q)
+    if (task) {
+      setTaskPrompt({task, text: q})
+      return
+    }
     if (chosen && ![chosen.name, ...chosen.aliases].some(term =>
       q.normalize('NFKC').toLowerCase().includes(term.normalize('NFKC').toLowerCase()))) {
       toast.info('请在问题中写明已选的指标名称，或先取消口径选择。')
@@ -310,6 +318,13 @@ export function ChatPage() {
     <div className="flex min-w-0 flex-wrap items-center gap-1">
       <DepthPicker depth={depth} onChange={setDepth} />
       {scopePicker}
+      <button type="button" disabled={!!busy || !!blocked} className="btn btn-xs" data-business-actions=""
+        onClick={() => setTaskPrompt({text: draft.trim()})}>办业务</button>
+      {taskPrompt && <ChatTasks prompt={taskPrompt} chosen={chosen} sources={definitionSources}
+        close={() => setTaskPrompt(undefined)} ask={() => {
+          setTaskPrompt(undefined)
+          void send(taskPrompt.text, undefined, true)
+        }} />}
       <DefinitionGuide sourceIds={definitionSources} onChoose={busy || blocked ? undefined : item => {
         setChosen(item)
         setDraft(text => text.trim() ? text : item.name)

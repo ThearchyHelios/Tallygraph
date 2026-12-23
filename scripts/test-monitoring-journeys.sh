@@ -56,6 +56,7 @@ cd backend
   tests/test_modeling_metric_target.py::test_card_to_model_and_watch_in_browser \
   tests/test_watch_maintenance.py::test_watch_maintenance_browser \
   tests/test_definition_requests_browser.py::test_business_request_in_browser \
+  tests/test_chat_actions_browser.py::test_chat_task_handoff \
   tests/test_plan_definition.py::test_plan_entry_choice_in_browser \
   tests/test_work_page_browser.py::test_role_work_page_in_browser \
   tests/test_metric_directory_browser.py::test_metric_directory_in_browser \
@@ -87,7 +88,7 @@ required = [
       for view in ("definition", "compare", "mobile", "modeling-watch")),
     *(f"modeling/directory/{industry}/{file}"
       for industry in ("retail", "subscriptions", "support")
-      for file in ("directory.png", "assessment.png", "review.png", "source.png", "watch.png", "result.json")),
+      for file in ("directory.png", "assessment.png", "review.png", "source.png", "watch.png", "watch-draft.png", "result.json")),
     *(f"modeling/work/{industry}/{file}"
       for industry in ("retail", "subscriptions", "support")
       for file in ("daily.png", "professional.png", "management.png", "partial.png", "result.json")),
@@ -97,6 +98,10 @@ required = [
     *(f"modeling/requests/{industry}/{file}"
       for industry in ("retail", "subscriptions", "support")
       for file in ("request.png", "review.png", "execution.png", "recovery.png", "result.json")),
+    *(f"modeling/actions/{industry}/{file}"
+      for industry in ("retail", "subscriptions", "support")
+      for file in ("choose.png", "owner.png", "disable.png", "delete.png", "modeling.png",
+                   "watch.png", "adjust.png", "plan.png", "result.json")),
     *(f"modeling/plans/{industry}/{view}.png"
       for industry in ("retail", "subscription", "support")
       for view in ("choices", "edit")),

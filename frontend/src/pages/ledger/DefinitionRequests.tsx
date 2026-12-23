@@ -30,8 +30,11 @@ function RequestForm({target, operation, record, execute, refresh}: {
   const navigate = useNavigate()
   const location = useLocation()
   const [intent, setIntent] = useState<Operation>(operation ?? 'disable')
-  const [reason, setReason] = useState(() => target && typeof location.state?.requirement === 'string'
-    ? location.state.requirement.slice(0, 500) as string : '')
+  const linked = (target && location.state?.definitionRef === target) ||
+    (record?.can_restore && record.id === location.state?.restoreId && !execute)
+  const [reason, setReason] = useState(() => linked && typeof location.state?.requirement === 'string'
+    ? location.state.requirement as string : '')
+  const missingReason = !reason.trim() || reason.length > 500
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [review, setReview] = useState<{draft: RequestAction; assessment: AssessmentPreview}>()
@@ -62,6 +65,7 @@ function RequestForm({target, operation, record, execute, refresh}: {
     <span>{target ? '申请原因' : record?.can_restore ? '恢复原因' : '驳回原因'}</span>
     <textarea className="block min-h-16 w-full rounded-md border bg-panel p-2" maxLength={500}
       value={reason} onChange={e => setReason(e.target.value)} />
+    {reason.length > 500 && <span role="alert">原话超过 500 个字符，请精简原因后再提交。</span>}
   </label>
   return <fieldset disabled={busy} className="min-w-0 space-y-3 text-xs leading-relaxed">
     {error && <p role="alert" className="text-[var(--err)]">{error}</p>}
@@ -89,7 +93,7 @@ function RequestForm({target, operation, record, execute, refresh}: {
       </div>
       <p>{effect[intent]}</p>
       {input}
-      <button type="button" disabled={!reason.trim()} className="btn btn-sm btn-primary"
+      <button type="button" disabled={missingReason} className="btn btn-sm btn-primary"
         onClick={() => void check({action: 'submit', operation: intent, ref: target, reason})}>预览申请</button>
     </> : record && (execute ? can('execute') ?
       <button type="button" className="btn btn-sm btn-primary" onClick={() =>
@@ -99,14 +103,14 @@ function RequestForm({target, operation, record, execute, refresh}: {
       <div className="flex flex-wrap gap-2">
         {can('approve') && <button type="button" className="btn btn-sm btn-primary"
           onClick={() => void check({action: 'approve', request_id: record.id})}>核对并通过申请</button>}
-        {can('reject') && <button type="button" className="btn btn-sm" disabled={!reason.trim()}
+        {can('reject') && <button type="button" className="btn btn-sm" disabled={missingReason}
           onClick={() => void check({action: 'reject', request_id: record.id, reason})}>驳回申请</button>}
         {can('withdraw') && <button type="button" className="btn btn-sm"
           onClick={() => void check({action: 'withdraw', request_id: record.id})}>撤回申请</button>}
         {can('execute') && <Link className="btn btn-sm btn-primary" to={'/ledger/calibers?request=' + encodeURIComponent(record.id)}>
           前往指标管理确认执行
         </Link>}
-        {record.can_restore && <button className="btn btn-sm btn-primary" type="button" disabled={!reason.trim()}
+        {record.can_restore && <button className="btn btn-sm btn-primary" type="button" disabled={missingReason}
           onClick={() => void check({action: 'submit', operation: 'restore', restore_of: record.id, reason})}>申请恢复</button>}
       </div>
     </>)}
@@ -123,22 +127,30 @@ export function NewRequest({target, operation}: {target: string; operation: Oper
 
 function RequestList() {
   const {data, error, reload} = useLoad(definitionRequests.list, [])
+  const {state} = useLocation()
+  const [params] = useSearchParams()
+  const restore = params.get('operation') === 'restore'
   const [open, setOpen] = useState(false)
   if (error) return <Retry retry={reload} />
   if (!data) return <Spinner size={14} />
-  const items = data.items.filter(r => !open || r.status === 'submit' || r.status === 'approve')
+  const items = data.items.filter(r => restore ? r.can_restore : !open || r.status === 'submit' || r.status === 'approve')
   return <>
-    <label className="mb-3 flex items-center gap-2"><input type="checkbox" checked={open}
-      onChange={e => setOpen(e.target.checked)} />只看待处理申请</label>
+    {restore ? <div className="mb-3 space-y-2">
+      <p>请核对名称、来源和版本，选择要恢复的原停用记录。</p>
+      {typeof state?.requirement === 'string' && <p className="break-words">{state.requirement}</p>}
+      <Link className="btn btn-xs" to={queue}>查看全部申请</Link>
+    </div> : <label className="mb-3 flex items-center gap-2"><input type="checkbox" checked={open}
+      onChange={e => setOpen(e.target.checked)} />只看待处理申请</label>}
     {items.length ? <ul className="divide-y rounded-lg border bg-panel">
       {items.map(r => <li key={r.id}>
-        <Link to={url(r.id)} className="block space-y-1 break-words p-3 hover:bg-hover">
+        <Link to={url(r.id)} state={restore ? {restoreId: r.id, requirement: state?.requirement} : undefined}
+          className="block space-y-1 break-words p-3 hover:bg-hover">
           <span className="block font-medium">{operations[r.operation]} · {r.name} · {r.caption} · 版本 {r.edition}</span>
           <span className="block">{statusLabels[r.status]}{r.stale ? ' · 原口径已变化' : r.can_restore ? ' · 可申请恢复' : ''}</span>
           <span className="block text-dim">{r.mine ? '我提交的' : r.actor || '未署名'} · {formatDateTime(r.at)} · {r.reason}</span>
         </Link>
       </li>)}
-    </ul> : <p>当前没有可查看的申请。</p>}
+    </ul> : <p>{restore ? '当前没有可恢复的停用记录。已删除或已变更的版本无法从这里恢复。' : '当前没有可查看的申请。'}</p>}
   </>
 }
 
