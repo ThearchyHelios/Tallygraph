@@ -1226,6 +1226,21 @@ def period_answer(scope: Mapping[str, Any], catalog: dict[str, Any], masks: dict
 
     if not scope.get("grain"):
         return None
+    if scope.get("metrics") and not scope.get("metric_id"):
+        unavailable = "有指标未取得相同统计条件下的完整证据，请逐项核对后重试。"
+        groups = {m["metric_id"]: {} for m in scope["metrics"]}
+        for alias, info in _load_query_infos(catalog, masks).items():
+            actual = load_artifact(info.artifact).get(OPTION) or {}
+            if actual.get("metric_id") not in groups:
+                return unavailable
+            groups[actual["metric_id"]][alias] = catalog[alias]
+        results = []
+        for item in scope["metrics"]:
+            answer = period_answer({**scope, **item}, groups[item["metric_id"]], masks)
+            if not answer or answer.startswith("无法核对指定指标"):
+                return unavailable
+            results.append(answer)
+        return "\n\n".join(results)
     unverified = "无法核对指定指标与查询结果，暂时无法给出数值。" if scope.get("metric_id") else None
     queries = _load_query_infos(catalog, masks)
     if len({info.artifact for info in queries.values()}) != 1:

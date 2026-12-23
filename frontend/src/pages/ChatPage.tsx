@@ -452,6 +452,9 @@ export function ChatPage() {
                       独立指标「{applied.metric_name}」{applied.metric_version != null && ` · 版本 ${applied.metric_version}`}
                     </span>
                   )}
+                  {applied?.metrics?.map((m, i) =>
+                    <span data-answer-metric="" key={i}>{m.metric_name} · 版本 {m.metric_version} {m.unit}</span>
+                  )}
                   {applied?.start && applied.end && <span>{applied.start} 至 {applied.end}</span>}
                   {applied?.undated ? <span>未限定日期</span> : grouping && <span>{grouping}</span>}
                 </div>

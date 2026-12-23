@@ -118,6 +118,9 @@ async def run_metric_query(
 
     scope = ctx.run_options.get(meaning.OPTION)
     if scope:
+        scope = meaning.member_scope(scope, metric)
+        if scope is None:
+            return "查询失败：只能查询本次已确认的指标。"
         params = meaning.metric_parameters(scope)
         date_from, date_to = params["date_from"], params["date_to"]
         if scope.get("grain"):

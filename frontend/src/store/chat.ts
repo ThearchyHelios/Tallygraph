@@ -192,6 +192,7 @@ export interface TurnMeta {
     grain?: 'total' | 'hour' | 'day' | 'week' | 'month' | 'quarter' | 'year' | null
     metric_name?: string
     metric_version?: number
+    metrics?: {metric_name: string; metric_version: number; unit: string}[]
     unit?: string
   }
   /** 这一轮助手查看过的表（look 事件原样，look §2.5.8）：下一轮服务端据此写「上一轮查看过」，追问时直接点名查看 */

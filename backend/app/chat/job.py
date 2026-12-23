@@ -201,7 +201,7 @@ class ChatDriver(TurnDriver):
             for op in ops:
                 await self.on_op(op)
             return ops, None
-        if self.question_scope.get("metric_id") and self.question_scope.get("grain"):
+        if meaning.bound(self.question_scope) and self.question_scope.get("grain"):
             # A generated workflow can omit its report entirely. A confirmed
             # single-metric lookup keeps the cited report and the deep review.
             from app.api.deps import restricted
@@ -212,7 +212,7 @@ class ChatDriver(TurnDriver):
             async with SessionLocal() as session:
                 bundle = await ground_question(session, self.question, datasource_ids=self.datasource_ids,
                                                history_text="", restricted=restricted())
-            graph = build_direct_graph(bundle=bundle, metric_only=True)
+            graph = build_direct_graph(bundle=bundle, metric_only=True, scope=self.question_scope)
             agent = next(node for node in graph["nodes"] if node["type"] == "agent")
             agent["data"]["label"] = "核对指标口径"
             final = {"op": "final", "graph": graph, "autorun": True, "explanation": "按已确认的指标及日期取数并复核"}
@@ -252,7 +252,7 @@ class ChatDriver(TurnDriver):
         from app.engine.launch import LaunchRefused
         from app.chat.optimization import prepare
 
-        if not self.question_scope.get("metric_id"):
+        if not meaning.bound(self.question_scope):
             graph = prepare(graph, self.question)
 
         args: dict[str, Any] = {"graph": graph, "actor": self.execution.actor, "origin_kind": "chat",
@@ -273,7 +273,7 @@ class ChatDriver(TurnDriver):
 
         if self.question_scope:
             args["options"] = {**(args.get("options") or {}), OPTION: self.question_scope}
-            if self.question_scope.get("metric_id"):
+            if meaning.bound(self.question_scope):
                 args["options"]["metric_question"] = self.subject.question
             elif self.question_scope.get("grain"):
                 args["options"]["catalog_question"] = self.subject.question
@@ -505,6 +505,9 @@ class ChatTurnExecution(runtime.JobRun):
                 return
             if driver.question_scope:
                 public = {k: v for k, v in driver.question_scope.items() if k not in ("metric_key", "metric_id", "metric_filters")}
+                if "metrics" in public:
+                    public["metrics"] = [{k: item[k] for k in ("metric_name", "metric_version", "unit")}
+                                         for item in public["metrics"]]
                 await self.save(meta={"questionScope": public})
         if self.request.get("follow") and job.run_id:
             # 接着等这次运行（继续运行、接着收尾、服务重启后接手）：自动重来的规矩照这一轮原来的方式
@@ -578,12 +581,25 @@ class ChatTurnExecution(runtime.JobRun):
         subject = driver.subject
         p = subject.period
         has_context = p.reason or driver.question_scope or p.grain or subject.selected or subject.candidates
-        if not has_context and len(subject.question) > 80:
-            return False
         filters = {}
         async with SessionLocal() as session:
             choice = await metric_choice.choose(session, subject.question, driver.datasource_ids,
                                                 selected=subject.selected)
+            if choice.multiple or subject.members:
+                from app.chat.metric_set import resolve
+
+                subject, scope, error = await resolve(session, subject, driver.datasource_ids,
+                                                      self.request.get("anchor_ms"))
+                if error:
+                    options = subject.period.options if error == subject.period.reason else ()
+                    if options:
+                        await self._remember_choices(driver, subject)
+                    driver.turn.path = "asked"
+                    driver.turn.asked = {"question": error, "options": list(options)}
+                    return True
+                driver.subject, driver.question_scope, driver.period = subject, scope, subject.period
+                await self._remember_choices(driver, subject)
+                return False
             subject = await meaning.calendar_subject(
                 session, subject, choice, self.request.get("anchor_ms"), initial=not self.request.get("business"))
             if subject is not driver.subject:

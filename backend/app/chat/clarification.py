@@ -22,6 +22,7 @@ class Subject:
     options: tuple[str, ...] = ()
     candidates: tuple[tuple[str, int], ...] = ()
     calendar_day: str = ""
+    members: tuple[tuple[str, int], ...] = ()
     # Only pending metric choices need the date replies replayed in the winning calendar.
     calendar_edits: tuple[str, ...] | None = None
 
@@ -49,6 +50,7 @@ class Subject:
             p["grain"], p["reason"], tuple(p["options"])),
             tuple(raw["selected"]) if raw["selected"] else None,
             tuple(raw["options"]), tuple((k, v) for k, v in raw["candidates"]),
+            members=tuple((k, v) for k, v in raw.get("members", ())),
             calendar_day=raw.get("calendar_day") or "",
             calendar_edits=tuple(raw["calendar_edits"]) if raw.get("calendar_edits") is not None else None)
 

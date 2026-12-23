@@ -331,12 +331,12 @@ class Driver(TurnDriver):
             "role": "answer", "arm": self.ctx.arm, "repeat": self.ctx.repeat, "attempt": self.turn.attempts,
             **({"depth": "fast"} if self._effective_depth == "fast" else {})}.items()
             if v is not None}
-        from app.chat.meaning import OPTION
+        from app.chat.meaning import OPTION, bound
 
         options = _options(self.ctx.view, self.ctx.analysis)
         if self.question_scope:
             options[OPTION] = self.question_scope
-            if self.question_scope.get("metric_id"):
+            if bound(self.question_scope):
                 options["metric_question"] = self.question
             elif self.question_scope.get("grain"):
                 options["catalog_question"] = self.question
@@ -372,6 +372,14 @@ class Driver(TurnDriver):
             async with SessionLocal() as session:
                 choice = await metric_choice.choose(session, self.question, self.datasource_ids)
                 filters = {}
+                if choice.multiple:
+                    from app.chat.clarification import Subject
+                    from app.chat.metric_set import resolve
+
+                    subject, self.question_scope, problem = await resolve(
+                        session, Subject(self.question, self.period), self.datasource_ids, None)
+                    if problem:
+                        choice = metric_choice.Choice(question=problem, options=subject.period.options)
                 if choice.metric and self.period.grain:
                     filters, problem = await metric_choice.segment(session, self.question, choice.metric)
                     if problem:
@@ -384,6 +392,16 @@ class Driver(TurnDriver):
                 self.question_scope = metric_choice.bind(self.question_scope, choice.metric)
                 if filters:
                     self.question_scope["metric_filters"] = filters
+        if eff_depth == "deep" and self.question_scope.get("metrics") and graph is None and run_id is None:
+            from app.api.deps import restricted
+            from app.chat.direct import build_direct_graph
+            from app.chat.grounding import ground_question
+            from app.db.base import SessionLocal
+
+            async with SessionLocal() as session:
+                bundle = await ground_question(session, self.question, datasource_ids=self.datasource_ids,
+                                               history_text=hist_text, restricted=restricted())
+            graph = self.prepare_graph(build_direct_graph(bundle=bundle, metric_only=True, scope=self.question_scope))
         if eff_depth == "fast" and graph is None and run_id is None:
             from app.chat.direct import DirectChatDriver
 

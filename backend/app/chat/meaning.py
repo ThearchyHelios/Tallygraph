@@ -92,7 +92,10 @@ def instruction(scope: Mapping[str, Any]) -> str:
     if grain:
         group = "group_by_date=false，不得拆日" if grain == "total" else f"group_by_date=true，time_grain={grain}"
     metric_rule = ""
-    if scope.get("metric_key"):
+    if scope.get("metrics"):
+        keys = "、".join(m["metric_key"] for m in scope["metrics"])
+        metric_rule = f"分别调用 metric_query，每项调用一次，指标标识依次为 {keys}。不要遗漏指标或添加条件。"
+    elif scope.get("metric_key"):
         metric_rule = (f"只用 metric_query 的指标 {scope['metric_key']}，不要改用自写查询、其他指标或知识库。"
                        "沿用该口径的聚合、去重、单位和有效条件，不能自行增加过滤条件。")
     return (
@@ -105,6 +108,19 @@ def instruction(scope: Mapping[str, Any]) -> str:
         "只陈述本次查询可证明的结果。不要推断数据缺失的原因、样本代表性、数值高低或变化原因。"
         "使用业务名称回答，避免表名、字段或代码。"
     )
+
+
+def bound(scope: Mapping[str, Any]) -> bool:
+    return bool(scope.get("metric_id") or scope.get("metrics"))
+
+
+def member_scope(scope: Mapping[str, Any], key: str) -> dict[str, Any] | None:
+    if not scope.get("metrics"):
+        return dict(scope)
+    for item in scope["metrics"]:
+        if item["metric_key"] == key:
+            return {**scope, **item}
+    return None
 
 
 def metric_parameters(scope: Mapping[str, Any]) -> dict[str, Any]:
@@ -130,7 +146,7 @@ def checked_sql(sql: str, source: Any, entries: Mapping[str, Any], scope: Mappin
     from app.data.names import name_key
     from app.data.sqlcheck import dialect_of
 
-    if scope.get("metric_id"):
+    if bound(scope):
         return sql, "已指定标准指标，请使用指标工具。"
     column = None
     query = coverage._parse(sql, dialect_of(source.kind))

@@ -18,6 +18,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.chat.drive import Turn
+from app.chat import meaning
 from app.chat.grounding import GroundingBundle, ground_question
 from app.chat.job import ChatDriver, ChatTurnExecution
 from app.tools.datasource import QUERY_PREFIX, SCHEMA_PREFIX
@@ -78,6 +79,7 @@ def build_direct_graph(
     bundle: GroundingBundle,
     has_metrics: bool = True,
     metric_only: bool = False,
+    scope: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """构建快速直查专用的确定性四节点执行图（input -> agent -> fast_report -> output，报告步 0 次模型调用）。"""
     from app.tools.registry import get_spec
@@ -115,6 +117,8 @@ def build_direct_graph(
     else:
         full_sys = base_sys
 
+    if scope and scope.get("metrics"):
+        full_sys += _escape_template_braces(meaning.instruction(scope))
     user_prompt = (
         "{% if input.history %}【前序对话参考】\n{{ input.history }}\n\n{% endif %}"
         "【当前问题】\n{{ input.question }}"
@@ -289,7 +293,7 @@ class DirectChatDriver(ChatDriver):
 
             # 2. 构建确定性直查图（含零延迟证据核验）并落库、推送预命中事件
             direct_graph = build_direct_graph(bundle=bundle, has_metrics=bundle.has_enabled_metrics,
-                                              metric_only=bool(self.question_scope.get("metric_id")))
+                                              metric_only=meaning.bound(self.question_scope), scope=self.question_scope)
             if instruction and instruction.strip() and instruction.strip() != self.question.strip():
                 # 用户点「重试本轮」且仍保持快速直查时，把重试提示附进用户 prompt
                 agent_node = next((n for n in direct_graph["nodes"] if n.get("type") == "agent"), None)

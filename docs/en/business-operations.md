@@ -51,3 +51,9 @@ Compare two namesakes, propose a change and switch to a reviewer. Opening a stal
 Watch details explain the scope, baseline, trigger, recovery, schedule and notifications. Active checks and external delivery are shown separately. Choose a daily, weekly or monthly schedule. Expand advanced controls for custom expressions and diagnosis limits.
 
 Change just the time, save a new version and compare the summaries before replay. With scheduled checks off, data updates may still trigger checks. Disabling both leaves only manual checks.
+
+## Asking for several measures together
+
+Ask for two to six enabled, dated metrics with a common source and business calendar. For example, ask for total settled receipts and unique paying customers on December 20. Each retains its calculation, unit and version. Follow up with a specific date such as December 21. Both quick and deep modes require the same evidence.
+
+Check two payments from one person and an excluded transaction. Add valid payments and count one customer. Conflicting workflow names, incompatible calendars, uncertain filters, changed revisions or missing evidence require separate checks or renewed selection. Side-by-side values alone cannot establish causality.

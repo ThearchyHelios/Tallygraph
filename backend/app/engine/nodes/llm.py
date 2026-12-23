@@ -860,7 +860,11 @@ async def run_agent(state: GraphState, ctx: NodeContext) -> dict[str, Any]:
             call_id = call.get("id") or f"{ctx.node.id}-{step}-{name}"
             if question_scope and name == "metric_query" and isinstance(args, dict):
                 # Bind before approval, replay, diagnostics and execution see the call.
-                args = {**args, **meaning.metric_parameters(question_scope)}
+                assigned = meaning.member_scope(question_scope, args.get("metric", ""))
+                if assigned is None:
+                    messages.append(ToolMessage(content="请按本次确认的指标标识分别查询。", tool_call_id=call_id))
+                    continue
+                args = {**args, **meaning.metric_parameters(assigned)}
 
             if name not in tool_map:
                 messages.append(

@@ -28,6 +28,7 @@ class Choice:
     candidates: tuple[tuple[str, int], ...] = ()
     explicit_source: str = ""
     calendar_text: str = ""
+    multiple: bool = False
 
 
 UNAVAILABLE = "当前范围内没有可用的已授权指标，请检查数据范围或联系指标维护者。"
@@ -57,7 +58,7 @@ def named_groups(question: str, names: Sequence[tuple[str, Sequence[str]]]) -> l
         for term in terms:
             for match in _occurrences(text, term):
                 spans.setdefault(match.span(), set()).add(key)
-    return [ids for (i, j), ids in spans.items()
+    return [ids for (i, j), ids in sorted(spans.items())
             if not any(a <= i and b >= j and b - a > j - i for a, b in spans)]
 
 
@@ -133,6 +134,9 @@ async def choose(session: AsyncSession, question: str, source_ids: Sequence[str]
         return confirmed(match) if match else Choice(question=UNAVAILABLE)
     # Determine the full business name first. A disabled or out-of-scope
     # longer name must never fall back to a visible substring.
+    groups = named_groups(question, [(r.id, [r.name, r.key, *(r.aliases or [])]) for r in rows])
+    if len(groups) > 1 and not set.intersection(*groups):
+        return Choice(multiple=True)
     named = mentions(question, rows)
     hits = [row for row in named if row in visible]
     if not hits:
@@ -276,6 +280,8 @@ async def shared_name(session: AsyncSession, question: str, source_ids: Sequence
     from app.ledger.business_definition import safe_text
 
     choice = await choose(session, question, source_ids)
+    if choice.multiple:
+        return Choice(question="问题还涉及其他指标，请分开询问已发布口径和其他指标。")
     if choice.metric:
         row = choice.metric
         local = [(safe_text(row.name) or "指标", (row.id, row.version))]
