@@ -2,6 +2,14 @@ English | [Simplified Chinese](../zh-CN/monitoring-validation.md)
 
 # Local acceptance results for M06.3 through M10.3
 
+## Saved connections and concurrent modeling
+
+Select a saved source when creating a workspace or attach it from an empty workspace. Step one displays the linked sources. Builders can check a connection, synchronize the schema and inspect the resulting columns. Adding another source opens a separate form. Only SQLite and Parquet require file paths.
+
+`scripts/test-monitoring-journeys.sh` checks the saved Oracle connection and the new draft independently in Chrome. It follows the schema job to completion, reloads the workspace, checks tables and columns and moves to step two. A local test engine supplies synthetic business tables. This run does not cover networking, credentials, driver compatibility or grants on a live Oracle server. The results directory includes `modeling/onboarding.png` and `modeling/synced.png`.
+
+All nine concurrency cases in `test_modeling_slow_io.py` passed on both SQLite and PostgreSQL 18. Edits in another workspace can complete during model calls, relationship discovery and trial calculations. Changes to the same workspace invalidate outdated results. If a recalculation conflicts after an answer is saved, the UI asks the operator to run the trial again. `test_modeling_sqlite_contention.py` also covers temporary and persistent writer contention, upload deduplication and answer revision conflicts on SQLite. See [PostgreSQL and scaling](postgresql-and-scaling.md) for deployment options.
+
 ## M10.3 watch continuity and operator acceptance
 
 At archived revision `16c79e70`, four controls passed and the four counterexamples failed. The regression tests now require all paths to pass on isolated synthetic data.

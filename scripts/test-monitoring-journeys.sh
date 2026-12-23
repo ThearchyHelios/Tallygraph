@@ -40,6 +40,7 @@ echo "监控浏览器验收目录 $run"
 )
 [[ -s "$dist/index.html" ]] || { echo "本次构建缺少 $dist/index.html" >&2; exit 1; }
 
+export AGENTLAB_MODELING_DIST="$dist" AGENTLAB_MODELING_OUT="$reports/modeling"
 export AGENTLAB_WEEKLY_DIST="$dist" AGENTLAB_WEEKLY_OUT="$reports/weekly"
 export AGENTLAB_INVESTIGATION_DIST="$dist" AGENTLAB_INVESTIGATION_OUT="$reports/investigations"
 export AGENTLAB_SCENARIO_DIST="$dist" AGENTLAB_SCENARIO_OUT="$reports/scenarios"
@@ -51,7 +52,7 @@ unset PYTEST_ADDOPTS AGENTLAB_TEST_DATABASE_URL
 export AGENTLAB_SCHEDULER=0 AGENTLAB_DISABLE_DOTENV=1
 cd backend
 "$PY" -m pytest -o addopts= -v --tb=short -rs --junitxml="$reports/junit.xml" \
-  tests/test_investigations_browser.py tests/test_monitoring_*_browser.py
+  tests/test_modeling_sources_browser.py tests/test_investigations_browser.py tests/test_monitoring_*_browser.py
 
 # pytest 默认将跳过视为成功。再验证本次运行各关键路径的输出，防止改名、删除或少收集一个参数组仍然通过。
 "$PY" - "$reports" <<'PY'
@@ -67,6 +68,9 @@ skipped = [test.get("name") for test in tests if test.find("skipped") is not Non
 if skipped:
     raise SystemExit(f"监控浏览器验收存在跳过项 {skipped}")
 required = [
+    "modeling/modeling.json",
+    "modeling/onboarding.png",
+    "modeling/synced.png",
     "weekly/weekly.md",
     "weekly/retry.png",
     "weekly/continued.png",
