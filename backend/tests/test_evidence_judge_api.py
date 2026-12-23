@@ -174,16 +174,35 @@ async def save_setting(key: str, value) -> None:
 # --------------------------------------------------------------------------
 
 
-async def test_an_on_demand_verdict_lands_after_the_seal_and_the_seal_still_holds(client, monkeypatch):
+@pytest.mark.parametrize("background", [False, True], ids=["direct", "background"])
+async def test_an_on_demand_verdict_lands_after_the_seal_and_the_seal_still_holds(client, monkeypatch, background):
     models = Models(monkeypatch, verdicts={"新客": "contradicted"})
     row = await finish(weekly(claims="judge"))
     assert row.status == "succeeded" and models.judges == [], "探索运行节点里不判"
     doc = doc_of(row)
     ids = unit_ids(doc)
 
-    res = await judge(client, row.id, [ids[CAUSAL]])
-    assert res.status_code == 200, res.text
-    body = res.json()
+    if background:
+        res = await client.post(f"/api/runs/{row.id}/evidence/judge?background=true",
+                                json={"report": "write", "units": [ids[CAUSAL]]})
+        assert res.status_code == 202, res.text
+        job = res.json()
+        assert job["kind"] == "evidence_judge" and job["result"] is None
+        assert job["meta"] == {"run_id": row.id, "report": "write", "units": [ids[CAUSAL]]}
+        stream = await asyncio.wait_for(client.get(f"/api/jobs/{job['job_id']}/events?after_seq=0"), timeout=10)
+        assert stream.status_code == 200 and stream.headers["content-type"].startswith("text/event-stream")
+        assert stream.text.startswith("event: job.snapshot")
+        # 若订阅前已完成，首帧快照就含结果。否则读取 job.completed 里的任务。
+        frames = [json.loads(line.removeprefix("data: ")) for line in stream.text.splitlines() if line.startswith("data: ")]
+        terminal = frames[-1].get("data", frames[-1])["job"]
+        assert terminal["job_id"] == job["job_id"] and terminal["status"] == "succeeded"
+        body = terminal["result"]
+        graph = (await client.get(f"/api/runs/{row.id}/evidence")).json()
+        assert graph["reports"][0]["post_seal_verdicts"] == body["verdicts"]
+    else:
+        res = await judge(client, row.id, [ids[CAUSAL]])
+        assert res.status_code == 200, res.text
+        body = res.json()
     verdict = body["verdicts"][ids[CAUSAL]]
     assert verdict["status"] == "contradicted" and verdict["post_seal"] is True and verdict["judge"] == PRICED
     assert verdict["rationale"] and body["judged"] == [ids[CAUSAL]] and body["reused"] == []

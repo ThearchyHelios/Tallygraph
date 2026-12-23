@@ -70,7 +70,7 @@ async function section(key, name, fn) {
 const browser = await chromium.launch({ executablePath: CHROME })
 
 /**
- * 按需裁判的伪造答复：evidence.judged 的载荷形状（NOTES-A4 §8、E4-node 的 POST …/evidence/judge）。
+ * 按需裁判的任务结果：判定保留 evidence.judged 的载荷形状，提交时先回任务单，订阅后才给判定。
  * 夹具里按句子备好了答复的用夹具的；别的句子给一条「有依据」。正式运行回 409
  */
 function judgeReply(set, body) {
@@ -99,6 +99,7 @@ function judgeReply(set, body) {
 async function routed(page, { judge = null, segPatch = null, prov = null, graph = null } = {}) {
   const hits = []
   const judged = new Set()
+  const judgeJobs = new Map()
   await page.route((u) => new URL(u).pathname.startsWith('/api/'), async (r) => {
     const req = r.request()
     const url = new URL(req.url())
@@ -106,11 +107,32 @@ async function routed(page, { judge = null, segPatch = null, prov = null, graph 
     if (jset && req.method() === 'POST' && /\/evidence\/judge$/.test(url.pathname)) {
       const body = req.postDataJSON()
       hits.push(`judge:${jset.run_id}:${(body?.units ?? []).join(',')}:${body?.report ?? ''}`)
+      if (url.searchParams.get('background') !== 'true') {
+        return r.fulfill({ status: 422, json: { detail: '浏览器应提交后台证据评审' } })
+      }
       const reply = judge ? judge(jset, body) : judgeReply(jset, body)
-      if (reply.status == null || reply.status < 300) for (const u of body?.units ?? []) judged.add(`${jset.run_id}:${u}`)
-      return r.fulfill({ status: reply.status ?? 200, json: reply.json })
+      if (reply.status >= 300) return r.fulfill({ status: reply.status, json: reply.json })
+      const report = body.report ?? 'write'
+      const job = {
+        job_id: `ev-judge-${judgeJobs.size + 1}`, kind: 'evidence_judge', title: '报告结论按需评审',
+        status: 'queued', phase: '已提交后台证据评审', progress_pct: 5, done_items: 0, total_items: body.units.length,
+        meta: { run_id: jset.run_id, report, units: body.units }, href: `/runs/${jset.run_id}`,
+        dedupe_key: `evidence_judge:${jset.run_id}:${report}`, created_at: new Date().toISOString(), result: null,
+      }
+      judgeJobs.set(job.job_id, { job, result: reply.json })
+      return r.fulfill({ status: 202, json: job })
     }
     if (req.method() !== 'GET') return r.abort()
+    const events = url.pathname.match(/^\/api\/jobs\/(ev-judge-\d+)\/events$/)
+    if (events && judgeJobs.has(events[1])) {
+      const { job, result } = judgeJobs.get(events[1])
+      const done = { ...job, status: 'succeeded', phase: '评审完成', progress_pct: 100,
+        done_items: job.total_items, finished_at: new Date().toISOString(), result }
+      const event = { type: 'job.completed', seq: 1, job_id: job.job_id, ts: done.finished_at, data: { job: done } }
+      for (const unit of job.meta.units) judged.add(`${job.meta.run_id}:${unit}`)
+      return r.fulfill({ contentType: 'text/event-stream',
+        body: `event: job.snapshot\ndata: ${JSON.stringify({ job })}\n\nevent: job.completed\ndata: ${JSON.stringify(event)}\n\n` })
+    }
     // 口径账本（next-round 02）：证据正文、面板会按运行取一次。各节的夹具都不比对（只有「口径账本」那一节另给答复），
     // 免得落到真服务端、按夹具的假运行答 404
     const lm = url.pathname.match(/^\/api\/runs\/([^/]+)\/ledger$/)
@@ -2413,8 +2435,25 @@ await section('j-panel', '面板里「模型的解释」、「请模型判断这
   await pg.waitForSelector('[data-evidence-panel] [data-ev-judge-ask]')
   check('探索运行、还没判过：有「请模型判断本句」', (await p.locator('[data-ev-judge-ask]').innerText()).includes('请模型判断本句'))
   check('……还没判过：没有模型徽标（还没有模型判过）', await p.locator('[data-ev-judge-badge]').count() === 0)
-  await p.locator('[data-ev-judge-ask]').click()
-  await pg.waitForSelector('[data-evidence-panel] [data-ev-judge="unsupported"]').catch(() => {})
+  // 挡住首个作业的事件流，确认收到 202 并不等于已判定。
+  const events = /\/api\/jobs\/ev-judge-1\/events\?after_seq=0$/
+  let release
+  const pending = new Promise((resolve) => { release = resolve })
+  await pg.route(events, async (route) => { await pending; await route.fallback() }, { times: 1 })
+  try {
+    const [accepted] = await Promise.all([
+      pg.waitForResponse((res) => res.url().endsWith('/evidence/judge?background=true') && res.request().method() === 'POST'),
+      pg.waitForRequest(events),
+      p.locator('[data-ev-judge-ask]').click(),
+    ])
+    check('评审排队时订阅对应的事件流，禁用重复提交并保留未裁判状态', accepted.status() === 202
+      && await p.locator('[data-ev-judge-ask][disabled][aria-busy="true"]').count() === 1
+      && await badge(pg, JX, x.bad).getAttribute('data-ev-verdict') === 'unjudged'
+      && await p.locator('[data-ev-post-seal]').count() === 0)
+  } finally {
+    release()
+  }
+  await pg.waitForSelector('[data-evidence-panel] [data-ev-judge="unsupported"]')
   const sent = r.hits.filter((h) => h.startsWith(`judge:${fxj.explore.run_id}:`))
   check('请求体带着句子和报告节点', sent.length === 1 && sent[0].endsWith(`:${x.bad}:write`), sent.join(' | '))
   check('判完：写「封存后追加」', (await p.locator('[data-ev-post-seal]').innerText().catch(() => '')).trim() === '封存后追加')
