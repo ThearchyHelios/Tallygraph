@@ -209,7 +209,10 @@ async def _probe_reconciliation_spec_for_period(
         # bucket. Check unassignable rows within the same authorized scope.
         probe_where, invalid = where_sql, "1=0"
         assignment = spec.period_assignment
-        if assignment and assignment.identity:
+        if assignment and assignment.strategy == "business_date":
+            invalid = invalid_assignment_day(q_pcol, source.kind)
+            probe_where = " AND ".join([f"({fact_where[0]} OR ({invalid}))", *fact_where[1:]])
+        elif assignment and assignment.identity:
             endpoint = _format_col_ref(source, spec.fact_table, assignment.column)
             origin = _format_col_ref(source, spec.fact_table, spec.period_column)
             invalid = invalid_assignment_day(origin, source.kind)
@@ -231,9 +234,12 @@ async def _probe_reconciliation_spec_for_period(
         null_grain_rows = int(rows[0][1] or 0) if rows else 0
         if rows and int(rows[0][2] or 0):
             checks.append(DataQualityCheck(
-                code="calendar_mapping_conflict" if assignment and assignment.calendar else "interval_time_conflict", category="granularity", status="fail", blocking=True,
+                code=("invalid_business_date" if assignment.strategy == "business_date" else
+                      "calendar_mapping_conflict" if assignment.calendar else "interval_time_conflict"),
+                category="granularity", status="fail", blocking=True,
                 issue_category="insufficient_data", period=period,
-                message=("来源日期缺少唯一有效的日历映射，请核对日期与范围。" if assignment and assignment.calendar
+                message=("当前范围内存在缺失或无效的统计日期，请修正后重新核对。" if assignment.strategy == "business_date"
+                         else "来源日期缺少唯一有效的日历映射，请核对日期与范围。" if assignment.calendar
                          else f"核验 {period} 时发现当前对象有区间时间缺失、无效或与业务日期冲突，请核对归期依据。"),
                 details={"invalid_rows": int(rows[0][2])},
             ))
@@ -372,7 +378,7 @@ async def _probe_reconciliation_spec_for_period(
                         details={"total_rows": total_rows, "unique_grain_count": unique_grain, "duplicate_rows": dup_cnt},
                     )
                 )
-        else:
+        elif unique_grain == total_rows:
             checks.append(
                 DataQualityCheck(
                     code="grain_unique",

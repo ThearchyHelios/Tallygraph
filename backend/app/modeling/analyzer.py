@@ -2252,14 +2252,34 @@ async def _stage_workspace_analysis(
         # previously published ratio on this source cannot override their kind.
         if saved_col_roles.get("metric_kind", "ratio") != "ratio":
             src_metrics = []
-        elif src_metrics:
-            # Published observation measures never supply the starting
-            # formula for a newly selected ratio on the same source.
-            observation_keys = {
-                c.target_ref for c in await workspace_candidates(session, workspace_id)
-                if c.kind == "metric" and (c.baseline_payload or {}).get("metric_kind") in KIND_LABELS
-            }
-            src_metrics = [m for m in src_metrics if m.key not in observation_keys]
+        else:
+            # Recompile metrics authored here from their saved bindings. Importing
+            # their live SQL would discard the reconciliation plan after a binding
+            # change (including the selected range for percentages).
+            generated_keys = set()
+            for candidate in await workspace_candidates(session, workspace_id):
+                if candidate.kind != "metric":
+                    continue
+                baseline = candidate.baseline_payload or candidate.payload or {}
+                tech = baseline.get("technical") or {}
+                blueprint = tech.get("semantic_blueprint") or {}
+                # Existing workspaces predate ratio_policy. Preserve a declared
+                # share only for the same source and formula, never by name.
+                if ("ratio_policy" not in saved_col_roles
+                        and blueprint.get("source_id") == primary_ds.id
+                        and blueprint.get("fact_table") == (prof.get("fact_table") or (None,))[0]
+                        and (tech.get("reconcile_spec") or {}).get("physical_bounds") == [0, 100]
+                        and all(not saved_col_roles.get(role) or saved_col_roles[role] == blueprint.get(col)
+                                for role, col in (("numerator_column", "numerator_col"),
+                                                  ("denominator_column", "denominator_col")))
+                        and not any(v.get("ratio_role") == "factor" for v in candidate.provenance or [])):
+                    saved_col_roles["ratio_policy"] = "share"
+                if not candidate.target_ref:
+                    continue
+                if (baseline.get("metric_kind") in KIND_LABELS or
+                        (tech.get("semantic_blueprint") and not tech.get("origin_live_id"))):
+                    generated_keys.add(candidate.target_ref)
+            src_metrics = [m for m in src_metrics if m.key not in generated_keys]
         probe_findings["existing_metrics_count"] = len(src_metrics)
         all_ents = await list_entities(session)
         src_ents = [
@@ -3195,7 +3215,7 @@ async def _stage_workspace_analysis(
         "ai_status": ai_status,
         "ai_audit": ai_audit,
         "extracted_terms": list(llm_validated.get("terms") or []),
-        "confirmed_column_roles": dict(prev_summ.get("confirmed_column_roles") or {}),
+        "confirmed_column_roles": saved_col_roles if primary_ds else dict(prev_summ.get("confirmed_column_roles") or {}),
         "business_settings": normalize_business_settings(prev_summ.get("business_settings")),
         "draft_checkpoint": dict(prev_summ.get("draft_checkpoint") or {}),
         "last_document_change_impact": prev_summ.get("last_document_change_impact"),

@@ -5,9 +5,8 @@ Guarantees:
   or independent numerator/denominator recomputation) on the EXACT SAME input snapshot.
 - Supports drilldown from Total -> Day -> Object -> Sub-grain (e.g. Shift / Carrier).
 - Strictly distinguishes `unverified`, `verified`, `failed`, and `not_applicable`; NEVER self-verifies!
-- Checks all 9 edge cases: duplicate rows, cross-period deduction, missing sub-grain, zero denominator,
-  parameter/cycle shift, cross-day boundary, unit conflict, same-name objects across parents, and
-  multi-object rollup closure (restricting `applicable_scope` when single-grain holds but rollup fails!).
+- Applies checks for the configured measure, grouping, calendar and scope to the original rows
+  even when an independent workbook is present. Only reports probes that actually ran.
 - Critical metrics with `verification_status="failed"` get `blocks_formal_alert=True`.
 """
 from __future__ import annotations
@@ -34,11 +33,12 @@ from app.modeling.transactions import staged_calculation
 from app.modeling.ratio_formulas import is_generated_ratio, refresh_generated_ratios
 from app.monitoring.quality import (
     DEFAULT_TOLERANCE_PP,
+    PeriodCalculation,
     ReconciliationSpec,
     inspect_sql_template_risks,
     _parse_period_span,
 )
-from app.monitoring.reconcile import reconcile_metric_periods
+from app.monitoring.reconcile import _probe_reconciliation_spec_for_period, reconcile_metric_periods
 from app.semantics.periods import invalid_assignment_day
 
 
@@ -165,6 +165,9 @@ def compute_candidate_verification_hash(
             ]
         ),
     }
+    if tech.get("reconcile_spec"):
+        # Do not reuse reference-only approvals from before the raw data checks.
+        core["detail_validation_version"] = 1
     if is_generated_ratio(cand):
         # Earlier verified drafts can carry a gross label for a net calculation.
         # Ask for a fresh verification before publication. Never rewrite historical snapshots.
@@ -669,6 +672,20 @@ async def _check_interval_boundaries(
         return {**out, "detail": "缺少时间归属规则。"}
     origin = _format_col_ref(source, spec.fact_table, spec.period_column)
     invalid_origin = invalid_assignment_day(origin, source.kind)
+    if plan.strategy == "business_date":
+        out.update(code="business_date", label="统计日期有效性")
+        try:
+            table = _format_table_ref(source, spec.fact_table)
+            where = f" WHERE ({spec.valid_filter_sql})" if spec.valid_filter_sql else ""
+            sql = f"SELECT COUNT(*), SUM(CASE WHEN {invalid_origin} THEN 1 ELSE 0 END) FROM {table}{where}"
+            result = await run_query(source, check(sql, readonly=True, dialect=source.kind, source_name=source.name),
+                                     limits=QueryLimits(timeout_seconds=12, max_rows=1))
+            n, conflicts = (int(x or 0) for x in result.rows[0])
+        except Exception:
+            return {**out, "detail": "无法检查统计日期，请核对日期字段映射。"}
+        return {**out, "status": "failed" if conflicts or not n else "passed",
+                "row_count": n, "conflicts": conflicts,
+                "detail": (f"共核对 {n} 行，其中 {conflicts} 行日期缺失或无效。" if n else "没有可核对的日期。")}
     if plan.calendar:
         from datetime import date
         from app.monitoring.reconcile import fact_period_source
@@ -731,6 +748,28 @@ async def _check_interval_boundaries(
     }
 
 
+async def _probe_reference_details(
+    source: DataSource, spec: ReconciliationSpec, *, period: str, grain: str, scope: Mapping[str, str],
+) -> dict[str, Any]:
+    """Check one referenced bucket, without creating a second comparison period or reading any other source."""
+    calc = PeriodCalculation(period=period)
+    checks = []
+    if not set(scope).issubset(spec.scope_columns):
+        return {"value": None, "codes": ["scope_unmapped"], "blockers": ["无法按参考报表的对象范围核对明细。"]}
+    try:
+        await _probe_reconciliation_spec_for_period(
+            source, spec, period=period, grain=grain, scope=scope, calc=calc, checks=checks, missing_items=[],
+        )
+    except Exception:
+        return {"value": None, "codes": ["probe_failed"], "blockers": ["明细复算失败，请检查数据来源和字段映射。"]}
+    failures = [c for c in checks if c.blocking and c.status == "fail"]
+    return {
+        "value": _r2(float(calc.independent_value)) if calc.independent_value is not None else None,
+        "codes": [c.code for c in failures],
+        "blockers": [c.message for c in failures],
+    }
+
+
 async def _run_edge_case_probes(
     *,
     source: DataSource,
@@ -739,132 +778,35 @@ async def _run_edge_case_probes(
     periods: Sequence[str],
     entities: Sequence[Any],
 ) -> list[dict[str, Any]]:
-    """Probe the 9 edge cases mandated by §4.3 without hardcoding any customer/table names."""
+    """Supplement scoped row-level reconciliation only where the bindings apply."""
     checks: list[dict[str, Any]] = []
-    tpl = str(metric_def.get("sql_template") or "")
-    expr = str(metric_def.get("sql_expression") or "")
-    unit = str(metric_def.get("unit") or "")
-
-    if reconcile_spec and reconcile_spec.get("measure"):
-        # Raw values, counts and snapshots don't have a percentage denominator.
-        # Validate only the bound measure and its optional calendar.
-        measure = reconcile_spec["measure"]
-        ok = bool(unit.strip()) and (measure["kind"] != "growth" or unit == "%")
+    sql = str(metric_def.get("sql_template") or metric_def.get("sql_expression") or "")
+    unit = str(metric_def.get("unit") or "").strip()
+    spec = ReconciliationSpec.from_mapping(reconcile_spec) if reconcile_spec else None
+    if spec and spec.period_assignment and spec.period_column:
+        checks.append(await _check_interval_boundaries(source, reconcile_spec, periods))
+    if spec and spec.measure:
+        ok = bool(unit) and (spec.measure["kind"] != "growth" or unit == "%")
         checks.append({"code": "unit_conflict", "label": "度量单位",
                        "status": "passed" if ok else "failed",
                        "detail": f"使用单位「{unit}」" if ok else "请核对度量单位"})
-        if (reconcile_spec.get("period_assignment") or {}).get("strategy") == "calendar_lookup":
-            checks.append(await _check_interval_boundaries(source, reconcile_spec, periods))
-        return checks
-
-    # 1 & 2. SQL template duplicate denominator & cross-period deduction static+live risk
-    risks = inspect_sql_template_risks(
-        tpl or expr,
-        date_column=str(metric_def.get("date_column") or ""),
-        dialect=source.kind,
-        unit=unit,
-    )
-    risk_codes = {r.code for r in risks}
-    checks.append({
-        "code": "duplicate_production_rows",
-        "label": "同日多行防重复累计分母",
-        "status": "failed" if "denominator_full_period_fanout" in risk_codes else "passed",
-        "detail": "检测到分母可能按明细行重复累计全天产能" if "denominator_full_period_fanout" in risk_codes else "已按粒度预聚合，无同日拆行分母重复累计风险",
-    })
-    checks.append({
-        "code": "cross_period_deduction",
-        "label": "跨期扣减/报废时间范围隔离",
-        "status": "failed" if "unscoped_cte_deduction" in risk_codes else "passed",
-        "detail": "检测到扣减子查询缺少日期约束，可能混入跨期数据" if "unscoped_cte_deduction" in risk_codes else "扣减项已带统计期与对象粒度对齐约束",
-    })
-
-    # 3. Missing sub-grain / zero denominator / parameter shift / cross-day boundary via reconcile_spec
-    if isinstance(reconcile_spec, Mapping) and reconcile_spec.get("fact_table"):
-        ftbl = str(reconcile_spec["fact_table"])
-        pcol = str(reconcile_spec.get("period_column") or "")
-        sub_col = str(reconcile_spec.get("sub_grain_column") or "")
-        exp_subs = list(reconcile_spec.get("expected_sub_grains") or [])
-        pos_cols = list(reconcile_spec.get("fact_required_positive_columns") or [])
-        valid_f = str(reconcile_spec.get("valid_filter_sql") or "").strip()
-        w_parts = [f"({valid_f})"] if valid_f else ["1=1"]
-        if periods and pcol:
-            p_in = ", ".join(f"'{p}'" for p in periods[:10])
-            w_parts.append(f"{pcol} IN ({p_in})")
-        w_sql = " AND ".join(w_parts)
-
-        # Missing sub-grain check
-        if sub_col and exp_subs:
-            try:
-                q_sub = f"SELECT {pcol}, COUNT(DISTINCT {sub_col}) FROM {ftbl} WHERE {w_sql} GROUP BY {pcol}"
-                r_sub = await run_query(source, q_sub, limits=QueryLimits(timeout_seconds=8, max_rows=50))
-                incomplete = [str(r[0]) for r in (r_sub.rows or []) if int(r[1] or 0) < len(exp_subs)]
-                checks.append({
-                    "code": "missing_sub_grain",
-                    "label": "明细层级缺失检测",
-                    "status": "warning" if incomplete else "passed",
-                    "detail": f"检测到 {len(incomplete)} 期缺少完整子粒度（{', '.join(incomplete[:3])}），运行时将自动阻断错误归因" if incomplete else "试算期内子粒度齐全",
-                })
-            except Exception:  # noqa: BLE001
-                checks.append({"code": "missing_sub_grain", "label": "明细层级缺失检测", "status": "not_applicable", "detail": "无需子粒度探查"})
-        else:
-            checks.append({"code": "missing_sub_grain", "label": "明细层级缺失检测", "status": "not_applicable", "detail": "未声明子粒度要求"})
-
-        # Zero denominator / positive parameter check
-        zero_found = False
-        param_varies = False
-        if pos_cols:
-            c0 = pos_cols[0]
-            try:
-                q_p = f"SELECT SUM(CASE WHEN {c0} IS NULL OR {c0} <= 0 THEN 1 ELSE 0 END), COUNT(DISTINCT {c0}) FROM {ftbl} WHERE {w_sql}"
-                r_p = await run_query(source, q_p, limits=QueryLimits(timeout_seconds=8, max_rows=5))
-                if r_p.rows and r_p.rows[0]:
-                    zero_found = int(r_p.rows[0][0] or 0) > 0
-                    param_varies = int(r_p.rows[0][1] or 0) > 1
-            except Exception:  # noqa: BLE001
-                pass
-        checks.append({
-            "code": "zero_denominator",
-            "label": "零分母与空值保护",
-            "status": "warning" if zero_found else ("passed" if "NULLIF(" in (tpl + expr).upper() else "warning"),
-            "detail": "发现分母/关键参数 <= 0 的记录，公式已启用 NULLIF 保护" if zero_found else "公式包含 NULLIF 零分母保护，试算期无零分母异常",
-        })
-        checks.append({
-            "code": "parameter_shift",
-            "label": "节拍/系数变化适应性",
-            "status": "warning" if param_varies else "passed",
-            "detail": "检测到多组不同节拍/系数参数，聚合时须使用分子分母通分口径" if param_varies else "试算期内关键计算参数保持一致",
-        })
-
-        # Include interval boundaries *outside* the reference spreadsheet. A
-        # pair of equal adjacent tail quantities can otherwise mask a bad day.
-        assigned = ReconciliationSpec.from_mapping(reconcile_spec).period_assignment
-        if assigned and assigned.strategy in ("interval_start", "interval_end", "calendar_lookup"):
-            checks.append(await _check_interval_boundaries(source, reconcile_spec, periods))
-        else:
-            checks.append({"code": "cross_day_boundary", "label": "跨日边界检查",
-                           "status": "not_applicable", "detail": "按已绑定的业务日期分组，不重算区间归属。"})
     else:
-        for code, lbl in (
-            ("missing_sub_grain", "明细层级缺失检测"),
-            ("zero_denominator", "零分母与空值保护"),
-            ("parameter_shift", "节拍/系数变化适应性"),
-            ("cross_day_boundary", "跨日归属检查"),
+        for risk in inspect_sql_template_risks(
+            sql, date_column=str(metric_def.get("date_column") or ""), dialect=source.kind, unit=unit,
         ):
-            checks.append({"code": code, "label": lbl, "status": "not_applicable", "detail": "未提供底层明细对账规范，待技术补充后执行明细级检查"})
+            checks.append({"code": risk.code, "label": "汇总公式检查",
+                           "status": "warning", "detail": risk.message})
+        # Unit semantics come from the declared scale. A literal multiplier
+        # inside an arbitrary expression may just be a unit conversion.
+        unit_conflict = bool(spec and spec.denominator_sql and (("%" in unit) != (spec.scale == "percent")))
+        checks.append({
+            "code": "unit_conflict", "label": "单位与倍率一致性",
+            "status": "failed" if unit_conflict else "passed",
+            "detail": "指标单位与公式倍率存在冲突，请核对单位口径" if unit_conflict else f"展示单位「{unit or '无'}」",
+        })
 
-    # 7. Unit conflict check
-    has_pct_mul = "* 100" in (tpl + expr) or "*100" in (tpl + expr)
-    unit_conflict = ("%" in unit and not has_pct_mul and bool(tpl or expr)) or ("%" not in unit and has_pct_mul)
-    checks.append({
-        "code": "unit_conflict",
-        "label": "单位与倍率一致性",
-        "status": "failed" if unit_conflict else "passed",
-        "detail": "指标单位声明与公式是否乘 100 存在冲突，请核对单位口径" if unit_conflict else f"展示单位「{unit or '无'}」与计算倍率一致",
-    })
-
-    # 8. Same-name objects across multiple parent dimensions
+    # Only inspect names where the candidate actually has parent and child dimensions.
     dims = [d for d in (metric_def.get("dimensions") or []) if isinstance(d, Mapping) and d.get("key")]
-    same_name_found = False
     if len(dims) >= 2:
         try:
             d0, d1 = str(dims[0]["key"]), str(dims[1]["key"])
@@ -881,14 +823,14 @@ async def _run_edge_case_probes(
                 if r and len(r) >= 2 and r[0] is not None and r[1] is not None:
                     by_child.setdefault(str(r[1]), set()).add(str(r[0]))
             same_name_found = any(len(ps) > 1 for ps in by_child.values())
-        except Exception:  # noqa: BLE001
-            pass
-    checks.append({
-        "code": "same_name_objects",
-        "label": "跨上级同名对象消歧",
-        "status": "warning" if same_name_found else "passed",
-        "detail": "检测到不同上级下存在同名对象编码，监控与下钻将强制使用复合主键防止串用" if same_name_found else "对象编码在当前范围内唯一",
-    })
+        except Exception:
+            return checks
+        checks.append({
+            "code": "same_name_objects", "label": "跨上级同名对象消歧",
+            "status": "warning" if same_name_found else "passed",
+            "detail": ("抽查到不同上级下有同名对象，请同时核对上级和对象编码。"
+                       if same_name_found else "抽查范围内未发现跨上级同名对象。"),
+        })
 
     return checks
 
@@ -1062,7 +1004,7 @@ async def evaluate_workspace_candidates(
         try:
             live_metric = await get_metric(session, live_key)
             cand_live_ds = await session.get(DataSource, live_metric.source_id)
-            if cand_live_ds is not None and cand_live_ds.enabled:
+            if cand_live_ds is not None and cand_live_ds.enabled and live_metric.source_id in linked_source_ids:
                 live_ds = cand_live_ds
                 live_def = {
                     "key": live_metric.key,
@@ -1214,6 +1156,17 @@ async def evaluate_workspace_candidates(
             if probe_periods:
                 scope_periods_map[tuple(sorted(norm_eff.items()))] = set(probe_periods)
 
+        # Legacy definitions without row bindings retain their workbook-only path.
+        # Generated metrics must keep their plan, even after a technical edit.
+        raw = reconcile_spec_raw or {}
+        can_probe = bool(raw.get("fact_table") and raw.get("period_column") and (
+            raw.get("measure") or (raw.get("numerator_sql") and raw.get("denominator_sql"))
+        ))
+        generated = bool(payload.get("metric_kind") or (
+            tech.get("semantic_blueprint") and not tech.get("origin_live_id")
+        ))
+        detail_spec = ReconciliationSpec.from_mapping(raw) if has_any_required_refs and can_probe else None
+
         # Evaluate Candidate & Live ONCE per distinct scope tuple (strictly isolated per object/scope!)
         cand_eval_by_scope: dict[tuple[tuple[str, str], ...], dict[str, Any]] = {}
         live_eval_by_scope: dict[tuple[tuple[str, str], ...], dict[str, Any]] = {}
@@ -1247,6 +1200,12 @@ async def evaluate_workspace_candidates(
                 )
             else:
                 live_eval_by_scope[sc_tup] = {"ok": False, "by_period": {}}
+
+            if detail_spec and ce.get("ok"):
+                for period in p_list:
+                    indep_by_scope_period[(sc_tup, period)] = await _probe_reference_details(
+                        source, detail_spec, period=period, grain=default_grain, scope=sc_dict,
+                    )
 
             # Independent recomputation fallback when no reference_answer exists for this candidate
             # Uses a real transient SemanticMetric (never added to session) so compile_metric_sql succeeds cleanly!
@@ -1407,20 +1366,31 @@ async def evaluate_workspace_candidates(
                 diff_vs_ref = _r2(cand_v - ref_v) if (cand_v is not None and ref_v is not None) else None
                 diff_vs_live = _r2(cand_v - live_v) if (cand_v is not None and live_v is not None) else None
 
+                detail = indep_by_scope_period.get((sc_tup, p)) or {}
+                independent_v = detail.get("value")
                 msg = ""
-                if payload.get("metric_kind") and r_grain != default_grain:
+                if generated and not detail_spec:
+                    row_status = "failed"
+                    msg = "缺少独立明细复算所需的字段，请重新确认映射。"
+                elif (generated or detail_spec) and r_grain != default_grain:
                     row_status = "failed"
                     msg = "参考报表的统计粒度与当前度量不一致"
-                elif payload.get("metric_kind") and any(
+                elif (generated or detail_spec) and any(
                     (entry.get("unit_hint") and entry["unit_hint"] != metric_unit)
                     or (entry.get("had_percent_sign") and metric_unit != "%")
                     for entry in items
                 ):
                     row_status = "failed"
                     msg = "参考报表单位与当前度量不一致"
+                elif detail.get("blockers") and detail.get("codes") != ["no_data"]:
+                    row_status = "failed"
+                    msg = "；".join(detail["blockers"])
                 elif cand_v is None:
                     row_status = "missing_data"
-                    msg = "该统计期与对象在数据源中无试算结果（数据缺失或 SQL 过滤无返回）"
+                    msg = "该统计期与对象在数据源中无试算结果"
+                elif detail_spec and independent_v is None:
+                    row_status = "failed"
+                    msg = "明细复算无有效结果，请检查原始数据和字段映射。"
                 elif (
                     metric_unit == "%"
                     and not ref_item.get("had_percent_sign")
@@ -1435,6 +1405,12 @@ async def evaluate_workspace_candidates(
                 ):
                     row_status = "failed"
                     msg = f"试算值 {cand_v} 超出指标定义的取值范围 {bounds}，请核对指标类型与原始数据。"
+                elif independent_v is not None and (
+                    abs(cand_v - independent_v) > tolerance_pp or
+                    (ref_v is not None and abs(ref_v - independent_v) > tolerance_pp)
+                ):
+                    row_status = "failed"
+                    msg = f"明细复算值 {independent_v} 与试算值 {cand_v} 或参考值 {ref_v} 的偏差超过容差 ±{tolerance_pp}"
                 elif ref_v is not None and abs(cand_v - ref_v) <= tolerance_pp:
                     row_status = "verified"
                 else:
@@ -1450,6 +1426,8 @@ async def evaluate_workspace_candidates(
                     "candidate_value": cand_v,
                     "reference_value": ref_v,
                     "reference_source": ref_src,
+                    "independent_value": independent_v,
+                    "blocking_codes": detail.get("codes", []),
                     "doc_title": ref_item["doc_title"],
                     "sheet": ref_item["sheet"],
                     "row_number": ref_item["row_number"],
@@ -1615,7 +1593,7 @@ async def evaluate_workspace_candidates(
             if dd_eval.get("ok"):
                 drilldown_rows = dd_eval["rows"][:60]
 
-        # 6. Edge-case probes (all 9 gates + unmapped business rule gate!)
+        # 6. Checks for applicable bindings and unmapped business rules.
         edge_checks = await _run_edge_case_probes(
             source=source,
             metric_def=metric_def,
