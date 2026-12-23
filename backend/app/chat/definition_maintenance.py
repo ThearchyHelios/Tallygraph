@@ -13,7 +13,7 @@ from app.auth import audit
 from app.chat.definitions import Entry, UNAVAILABLE, directory
 from app.core.artifact_store import canonical_json, content_hash
 from app.data import metric_maintenance
-from app.data.metric_governance import metric_consumers
+from app.data.metric_governance import MetricConsumers, metric_consumers
 from app.data.semantic_metrics import MetricConflict, MetricInvalid
 from app.db.models import AuditEvent, Workflow
 from app.db.models_metrics import SemanticMetric
@@ -65,25 +65,29 @@ async def _resolve(session: AsyncSession, req: Request) -> Entry:
     raise HTTPException(409, UNAVAILABLE)
 
 
-async def _lock(session: AsyncSession, entry: Entry, req: Request) -> Entry:
+async def lock_asset(session: AsyncSession, entry: Entry) -> None:
     # SQLite ignores FOR UPDATE. A no-op write also serializes decisions there,
     # without bumping the underlying metric or workflow version/timestamp.
     model, key = ((SemanticMetric, entry.metric.id) if entry.metric is not None
                   else (Workflow, entry.published[0]))
     await session.execute(update(model).where(model.id == key).values(updated_at=model.updated_at))
     session.expire_all()
+
+
+async def _lock(session: AsyncSession, entry: Entry, req: Request) -> Entry:
+    await lock_asset(session, entry)
     return await _resolve(session, req)
 
 
-async def _impact(session: AsyncSession, entry: Entry) -> dict:
+async def _impact(session: AsyncSession, entry: Entry, *, usage: MetricConsumers | None = None) -> dict:
     if deps.restricted():
         return {"scope": "restricted"}
     if entry.metric:
-        refs = (await metric_consumers(session, [entry.metric]))[entry.metric.key]
+        refs = usage or (await metric_consumers(session, [entry.metric]))[entry.metric.key]
         return dict(scope="metric", watches=len(refs.watches), plans=len(refs.plans),
                     metrics=len(refs.metrics), pinned=len(refs.pinned_versions))
-    usage = await uses.version_usage(session, entry.published[0], entry.revision[1])
-    return dict(scope="workflow", **{k: usage[k] for k in ("answers", "exports", "schedules", "apps", "truncated")})
+    counts = await uses.version_usage(session, entry.published[0], entry.revision[1])
+    return dict(scope="workflow", **{k: counts[k] for k in ("answers", "exports", "schedules", "apps", "truncated")})
 
 
 def _public(event: AuditEvent, actor: str | None) -> dict:

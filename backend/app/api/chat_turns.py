@@ -23,7 +23,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.coded import CodedHTTPException
-from app.chat import definition_maintenance
+from app.chat import definition_maintenance, definition_requests
 from app.api.deps import actor_of, ensure_role
 from app.db.base import get_session
 
@@ -121,6 +121,12 @@ async def read_definitions(payload: DefinitionReadIn, session: AsyncSession = De
 async def maintain_definition(payload: definition_maintenance.Request, session: AsyncSession = Depends(get_session),
                               x_actor: str | None = Header(default=None)) -> dict[str, Any]:
     return await definition_maintenance.handle(session, payload, actor_of(x_actor))
+
+
+@router.post("/api/chat/definitions/requests")
+async def definition_request(payload: definition_requests.Request, session: AsyncSession = Depends(get_session),
+                             x_actor: str | None = Header(default=None)) -> dict[str, Any]:
+    return await definition_requests.handle(session, payload, actor_of(x_actor))
 
 
 @router.get("/api/chat/turns/{turn_id}/definitions")

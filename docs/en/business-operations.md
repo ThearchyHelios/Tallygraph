@@ -109,3 +109,9 @@ Preview the organization defaults in a new watch and explicitly accept the chang
 The composer starts in automatic mode. Choose quick or deep analysis explicitly to override routing. Deep analysis can use additional time and model calls. Permissions and evidence checks apply in every mode.
 
 Ask why membership changed on December 21. Verify the distinct count and the proposed comparison with the preceding day. Start diagnosis with the investigation action. Clarify missing dates or ambiguous scope first. Compare the actual execution mode and statistics under each selection.
+
+## Requesting deactivation, deletion or restoration
+
+Review and execution have separate audit records. Recheck roles, grants, version, consumers and the preceding decision on each action. Preview submission, review and execution. Changed inputs require a fresh preview. Applicants may withdraw before execution. Business owners can review. Only builders and administrators can execute in management.
+
+Resolve live dependencies on independent metrics first. Manage modeled and workflow metrics through their owning assets. Prefer deactivation. Restore from the executed deactivation request after checking the version. Deletion cannot be undone from a request. Accounts with overlapping roles must still confirm each operation separately.
