@@ -1500,6 +1500,28 @@ def _wrap_compare_mode_sql(
     return _apply_row_limit(outer, safe_limit, kind, force_if_missing=has_groups)
 
 
+def _dimension_entities(
+    source: DataSource, table_name: str, calc_mode: str,
+    dimensions: Sequence[Mapping[str, Any]], entities: Sequence[Any],
+) -> dict[str, Any]:
+    """维度优先取指定实体，其次按已确认的物理绑定查找。"""
+    by_key = {str(ent.key).lower(): ent for ent in entities}
+    by_col: dict[str, Any] = {}
+    for ent in entities:
+        for binding in confirmed_bindings(ent, source_name=source.name):
+            table = name_key(str(binding.get("table_name") or "").rsplit(".", 1)[-1])
+            if not table_name or table == name_key(table_name.rsplit(".", 1)[-1]) or calc_mode == "sql_template":
+                by_col.setdefault(name_key(str(binding.get("column_name") or "")), ent)
+    resolved = {}
+    for dim in dimensions:
+        col = name_key(str(dim.get("column") or ""))
+        resolved[dim.get("key")] = (
+            by_key.get(str(dim.get("entity_key") or "").lower())
+            or by_col.get(col) or by_col.get(col.rsplit(".", 1)[-1])
+        )
+    return resolved
+
+
 def compile_metric_sql(
     metric: Mapping[str, Any] | SemanticMetric,
     *,
@@ -1554,17 +1576,7 @@ def compile_metric_sql(
             if s and s not in dim_lookup:
                 dim_lookup[s] = d
 
-    # 构建实体索引（key -> CanonicalEntity，以及 col -> CanonicalEntity）
-    entity_by_key: dict[str, Any] = {}
-    entity_by_col: dict[str, Any] = {}
-    for ent in entities or []:
-        entity_by_key[str(ent.key).lower()] = ent
-        for b in confirmed_bindings(ent):
-            if name_key(str(b.get("source_name") or "")) == name_key(source.name):
-                b_tbl = name_key(str(b.get("table_name") or "").rsplit(".", 1)[-1])
-                c_key = name_key(str(b.get("column_name") or ""))
-                if not table_name or b_tbl == name_key(table_name.rsplit(".", 1)[-1]) or calc_mode == "sql_template":
-                    entity_by_col.setdefault(c_key, ent)
+    dimension_entities = _dimension_entities(source, table_name, calc_mode, dims, entities or [])
 
     dim_selects: list[str] = []
     group_exprs: list[str] = []
@@ -1674,12 +1686,7 @@ def compile_metric_sql(
         if matched_dim.get("contribution_only"):
             raise MetricInvalid("此维度缺少同粒度分母或扣减，无法按该维度筛选净指标。", field="filters")
         col_name = str(matched_dim["column"])
-        bare_col_key = name_key(col_name.rsplit(".", 1)[-1])
-        ent = (
-            entity_by_key.get(str(matched_dim.get("entity_key") or "").lower())
-            or entity_by_col.get(name_key(col_name))
-            or entity_by_col.get(bare_col_key)
-        )
+        ent = dimension_entities.get(matched_dim.get("key"))
         values_list = list(raw_fv) if isinstance(raw_fv, (list, tuple, set)) else [raw_fv]
         resolved_vals: list[Any] = []
         for v in values_list:
@@ -1928,6 +1935,7 @@ async def preview_metric(
         filters=filters,
         compare_mode=compare_mode,
         limit=limit,
+        include_text_timestamps=True,
     )
     started = time.perf_counter()
     result = await run_query(ds, sql, limits=QueryLimits(timeout_seconds=15, max_rows=max(1, min(int(limit or 50), 200))))
@@ -2614,6 +2622,7 @@ def to_caliber_card_spec(metric: SemanticMetric | Mapping[str, Any]) -> dict[str
     else:
         raw = {
             "id": getattr(metric, "id", ""),
+            "version": getattr(metric, "version", 1),
             "key": getattr(metric, "key", ""),
             "name": getattr(metric, "name", ""),
             "aliases": list(getattr(metric, "aliases", None) or []),
@@ -2653,20 +2662,29 @@ def to_caliber_card_spec(metric: SemanticMetric | Mapping[str, Any]) -> dict[str
             d_key = str(d.get("key") or "").strip().lower() or f"dim_{idx + 1}"
             d_label = str(d.get("label") or d_key).strip() or d_key
             d_ent = str(d.get("entity_key") or "").strip().lower()
-            dims.append({"key": d_key, "label": d_label, "column": d_col, "entity_key": d_ent})
+            dims.append({**d, "key": d_key, "label": d_label, "column": d_col, "entity_key": d_ent})
 
+    origin = {
+        "id": str(raw.get("id") or key), "key": key, "version": int(raw.get("version") or 1),
+        "source_id": source_id,
+    }
     entry_fields: list[dict[str, Any]] = []
-    if date_column or calc_mode == "sql_template":
-        entry_fields.extend(
-            [
-                {"name": "date_from", "type": "date", "required": False, "default": "", "description": "起始业务日期"},
-                {"name": "date_to", "type": "date", "required": False, "default": "", "description": "结束业务日期"},
-            ]
-        )
+    if date_column:
+        origin.update(date_from="date_from", date_to="date_to", date_bounds="inclusive")
+        for field, label in (("date_from", "起始日期（含）"), ("date_to", "结束日期（含）")):
+            entry_fields.append({
+                "name": field, "type": "string", "format": "date", "required": True,
+                "label": label, "description": label,
+            })
     for d in dims:
+        if d.get("contribution_only"):
+            continue
+        if any(f["name"] == d["key"] for f in entry_fields):
+            raise MetricInvalid(f"维度「{d['label']}」与其他入口参数重名，请先修改维度标识", field="dimensions")
         entry_fields.append(
             {
                 "name": d["key"],
+                "label": d["label"],
                 "type": "string",
                 "required": False,
                 "default": "",
@@ -2684,12 +2702,14 @@ def to_caliber_card_spec(metric: SemanticMetric | Mapping[str, Any]) -> dict[str
         "unit": unit,
         "description": description,
         "expression": f"cell(nodes.fetch, 0, {key!r})",
+        "synonyms": aliases,
         "contract": dict(contract),
     }
 
     return {
         "kind": "caliber_card_spec",
         "bridge_source": "semantic_metric",
+        "semantic_metric_source": dict(origin),
         "id": str(raw.get("id") or key),
         "metric_id": key,
         "key": key,
@@ -2716,7 +2736,8 @@ def to_caliber_card_spec(metric: SemanticMetric | Mapping[str, Any]) -> dict[str
         "metrics": [metric_item],
         "card": {
             "caliber": name,
-            "caliber_version": "v1",
+            "caliber_version": f"v{origin['version']}",
+            "semantic_metric_source": dict(origin),
             "metrics": [dict(metric_item)],
         },
     }

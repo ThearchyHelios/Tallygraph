@@ -194,26 +194,144 @@ def _resolve_measure_expression(
 
 
 
+def _caliber_dates(ds: DataSource, table: str, column: str) -> str:
+    """业务日期两端均包含，使用次日零点作上界，兼容文本存储的时间戳。"""
+    from app.data.semantic_metrics import _column_temporal_kind, _format_col_ref
+
+    col = _format_col_ref(ds, table, column)
+    start, end = "'{{ input.date_from }}'", "'{{ input.date_to }}'"
+    kind = ds.kind.lower()
+    if kind == "sqlite":
+        after = f"DATE({end}, '+1 day')"
+    elif kind in {"mysql", "mariadb", "starrocks", "doris"}:
+        after = f"DATE_ADD({end}, INTERVAL 1 DAY)"
+    elif kind in {"postgresql", "postgres", "oracle"}:
+        after = f"DATE {end} + 1"
+        if _column_temporal_kind(ds, table, column) == "text":
+            after = f"TO_CHAR({after}, 'YYYY-MM-DD')"
+        else:
+            start = f"DATE {start}"
+    else:
+        raise MetricInvalid("当前数据源暂不支持按业务日期创建受管口径", field="date_column")
+    return f"{col} >= {start} AND {col} < {after}"
+
+
+def _caliber_template(ds: DataSource, spec: Mapping[str, Any], *, filtered: bool) -> str:
+    """把计算中使用的日期也绑定到表单，防止编译时退回空日期或数据实际覆盖天数。"""
+    from app.data.semantic_metrics import _SLOT_TOKEN_RE
+
+    template = spec["sql_template"]
+    slots = {s.lower() for s in _SLOT_TOKEN_RE.findall(template)}
+    outer = not slots and spec["sql_expression"] and not spec["sql_expression"].startswith("[多表模板]")
+    if filtered and not outer and not slots.intersection({"where", "and_where"}):
+        raise MetricInvalid("模板没有可承接筛选条件的位置，无法保留日期、维度或固定条件", field="sql_template")
+    if not slots.intersection({"date_from", "date_to", "period_days"}):
+        return template
+    if not spec["date_column"]:
+        raise MetricInvalid("模板使用了日期参数，请先指定业务日期列", field="date_column")
+    first, last = "'{{ input.date_from }}'", "'{{ input.date_to }}'"
+    if ds.kind == "sqlite":
+        days = f"CAST(JULIANDAY({last}) - JULIANDAY({first}) AS INTEGER) + 1"
+    elif ds.kind in {"postgres", "postgresql", "oracle"}:
+        days = f"DATE {last} - DATE {first} + 1"
+    else:
+        days = f"DATEDIFF({last}, {first}) + 1"
+    replacements = {"date_from": first, "date_to": last, "period_days": f"({days})"}
+    return _SLOT_TOKEN_RE.sub(lambda m: replacements.get(m[1].lower(), m[0]), template)
+
+
+def _caliber_dimension_value(
+    ds: DataSource, table: str, dim: Mapping[str, Any], entity: Any, value: str,
+) -> str:
+    """固化已确认的成员映射，只写入当前源的编码，避免发布后依赖可变的实体目录。"""
+    from app.data.entities import confirmed_bindings, translate_entity_value
+    from app.data.names import name_key
+    from app.data.semantic_metrics import _sql_literal
+
+    if entity is None or not entity.members:
+        return value
+    column = name_key(dim["column"].split(".")[-1])
+    bindings = confirmed_bindings(entity, source_name=ds.name, table_name=table)
+    if not any(name_key(b["column_name"]) == column and b.get("source_id") in (None, "", ds.id) for b in bindings):
+        raise MetricInvalid(f"请先确认维度「{dim['label']}」与业务对象的来源绑定", field="dimensions")
+    codes: dict[str, str] = {}
+    for member in entity.members:
+        translated = translate_entity_value({"members": [member]}, member.get("value"), to_source=ds.name)
+        if not translated:
+            raise MetricInvalid(f"维度「{dim['label']}」存在未确认的业务编码", field="dimensions")
+        target = translated["target_value"]
+        for term in [target, translated["canonical"], translated["label"], *member.get("aliases", [])]:
+            token = term.strip().lower()
+            if "{{" in token or "}}" in token or codes.setdefault(token, target) != target:
+                raise MetricInvalid(f"维度「{dim['label']}」的成员名称无法唯一映射，请核对别名", field="dimensions")
+    cases = " ".join(
+        f"WHEN {_sql_literal(term, ds.kind)} THEN {_sql_literal(code, ds.kind)}" for term, code in codes.items()
+    )
+    return f"CASE LOWER(TRIM({value})) {cases} ELSE {value} END"
+
+
+def _caliber_sql(ds: DataSource, spec: dict[str, Any], entities: Sequence[Any]) -> str:
+    """只增加表单谓词，沿用指标编译器的表达式、模板插槽、物理列和源方言。"""
+    import sqlglot
+
+    from app.data.semantic_metrics import _dimension_entities, _format_col_ref
+    from app.data.sqlcheck import dialect_of
+    from app.ledger import params
+    from app.ledger.semantic_sql import scalar_problem
+
+    table = spec["table_name"]
+    predicates = [f"({spec['filter_sql']})"] if spec["filter_sql"] else []
+    if spec["date_column"]:
+        predicates.append(_caliber_dates(ds, table, spec["date_column"]))
+    by_dim = _dimension_entities(ds, table, spec["calc_mode"], spec["dimensions"], entities)
+    for dim in spec["dimensions"]:
+        if dim.get("contribution_only"):
+            continue
+        col = _format_col_ref(ds, table, dim["column"])
+        value = "'{{ input." + dim["key"] + " }}'"
+        blank = "IS NULL" if ds.kind == "oracle" else "= ''"
+        if ds.kind in {"postgresql", "postgres"}:
+            col = f"CAST({col} AS TEXT)"
+        resolved = _caliber_dimension_value(ds, table, dim, by_dim.get(dim["key"]), value)
+        predicates.append(f"({value} {blank} OR {col} = {resolved})")
+
+    definition = {**spec, "filter_sql": " AND ".join(predicates)}
+    if spec["calc_mode"] == "sql_template":
+        definition["sql_template"] = _caliber_template(ds, spec, filtered=bool(predicates))
+    sql, _ = compile_metric_sql(definition, source=ds)
+    dialect = dialect_of(ds.kind) or ds.kind
+    try:
+        bindings = params.slots_of(sql, dialect=dialect)
+    except params.ParameterRefused as exc:
+        raise MetricInvalid(str(exc), field="sql_template") from exc
+    if ({slot.field for slot in bindings} != {f["name"] for f in spec["entry_fields"]}
+            or any(slot.context != "quoted" for slot in bindings)):
+        raise MetricInvalid("入口参数无法完整用于取数，请核对日期和维度筛选", field="sql_template")
+    try:
+        tree = sqlglot.parse_one(sql, read=dialect)
+    except sqlglot.errors.SqlglotError as exc:
+        raise MetricInvalid("受管口径无法解析取数规则，请核对指标定义", field="sql_template") from exc
+    if problem := scalar_problem(tree.sql()):
+        raise MetricInvalid(problem, field="sql_template")
+    if [expr.alias_or_name for expr in tree.expressions].count(spec["key"]) != 1:
+        raise MetricInvalid("查询结果缺少唯一的指标同名列，无法确定口径取值", field="sql_template")
+    return sql
+
+
 async def promote_metric_to_caliber(
     session: AsyncSession,
     row: SemanticMetric,
 ) -> dict[str, Any]:
     """将 `SemanticMetric` 晋升转换为标准口径卡规范、工作流 `metrics` 节点载荷与可执行工作流图草稿。"""
     ds = await session.get(DataSource, row.source_id) if row.source_id else None
-    source_name = ds.name if ds is not None else ""
+    if ds is None or not ds.enabled:
+        raise MetricInvalid("请先启用指标所用的数据源，再创建受管口径", field="source_id")
+    if row.status != "enabled":
+        raise MetricInvalid("请先确认并启用指标，再创建受管口径", field="status")
+    source_name = ds.name
     spec = to_caliber_card_spec(row)
-
-    compiled_sql = ""
-    if ds is not None:
-        entities = await list_entities(session)
-        try:
-            compiled_sql, _ = compile_metric_sql(row, source=ds, entities=entities, limit=1)
-        except MetricInvalid:
-            compiled_sql = row.sql_template or f"SELECT ({row.sql_expression}) AS {row.key} FROM {row.table_name}"
-    else:
-        compiled_sql = row.sql_template or f"SELECT ({row.sql_expression}) AS {row.key} FROM {row.table_name}"
-
-    fetch_tool = f"{QUERY_PREFIX}{source_name}" if source_name else "db_query"
+    compiled_sql = _caliber_sql(ds, spec, await list_entities(session))
+    fetch_tool = f"{QUERY_PREFIX}{source_name}"
     metrics_node = {
         "id": "caliber",
         "type": "metrics",
@@ -255,7 +373,7 @@ async def promote_metric_to_caliber(
                     {
                         "name": row.key,
                         "label": row.name,
-                        "value": f"{{{{ nodes.caliber.metrics.{row.key}.value }}}}",
+                        "value": "{{ nodes.caliber.metrics[0].value }}",
                     }
                 ],
                 "metrics_from": ["caliber"],
