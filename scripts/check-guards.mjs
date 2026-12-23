@@ -67,11 +67,15 @@ await section('问数据页：输入法组字时的回车', async () => {
   await page.waitForTimeout(400)
   check('Safari 式 keyCode=229 的回车不发送', writes.length === 0, writes.join(', '))
   check('草稿还在输入框里', (await box.inputValue()) === '帮我查一下本周')
-  const sent = page.waitForRequest((r) => r.method() !== 'GET' && r.url().includes('/api/'), { timeout: 8000 })
-    .then(() => true, () => false)
+  // 请求发出时路由探针还可能没来得及登记，等实际拦截后再核对请求。
+  const intercepted = page.waitForEvent('requestfailed', {
+    predicate: (r) => r.method() === 'POST' && /^\/api\/(conversations|chat\/turns)$/.test(new URL(r.url()).pathname),
+    timeout: 8000,
+  })
   await fire({ key: 'Enter' })
-  await sent
-  check('普通回车照常发送（请求被探针拦下）', writes.length > 0, writes.join(', '))
+  const request = await intercepted
+  check('普通回车照常发送（请求被探针拦下）', writes.length === 1
+    && writes[0] === 'POST ' + new URL(request.url()).pathname, writes.join(', '))
 })
 
 await section('画布：未知节点类型不再白屏', async () => {
@@ -167,13 +171,17 @@ await section('全局快捷键：不抢输入框', async () => {
     { bubbles: true, cancelable: true, key: 'k', code: 'KeyK', isComposing: true, ...mod })), mod)
   await page.waitForTimeout(300)
   check('输入法组字时的 ⌘K 不开命令面板', (await page.getByRole('dialog', { name: '命令面板' }).count()) === 0)
+  const original = await draft.elementHandle()
+  const question = await draft.inputValue()
+  await draft.evaluate((el) => el.setSelectionRange(1, 3))
   await draft.press(process.platform === 'darwin' ? 'Meta+KeyK' : 'Control+KeyK')
   check('⌘K 在输入框里照样能开命令面板', await page.getByRole('dialog', { name: '命令面板' }).waitFor({ timeout: 3000 })
     .then(() => true, () => false))
   await page.keyboard.press('Escape')
-  await page.waitForTimeout(200)
-  check('Esc 关掉面板，草稿还在、焦点回到输入框',
-    (await draft.inputValue()).startsWith('本月出勤率') && await draft.evaluate((el) => el === document.activeElement))
+  await page.getByRole('dialog', { name: '命令面板' }).waitFor({ state: 'hidden', timeout: 3000 })
+  check('Esc 关掉面板，草稿还在、焦点回到输入框', question.startsWith('本月出勤率')
+    && (await draft.inputValue()) === question && await original.evaluate((el) => el === document.activeElement))
+  check('关闭命令面板后保留问题框选区', await original.evaluate((el) => el.selectionStart === 1 && el.selectionEnd === 3))
 })
 
 await section('未知地址不是白板', async () => {

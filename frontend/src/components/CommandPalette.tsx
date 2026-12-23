@@ -99,6 +99,7 @@ export function CommandPalette() {
 }
 
 function PaletteView() {
+  const { pathname } = useLocation()
   const navigate = useNavigate()
   const [query, setQuery] = useState('')
   const [active, setActive] = useState(0)
@@ -170,7 +171,9 @@ function PaletteView() {
       setPendingDecisions(pend.slice(0, 4))
     }, () => {})
     const conv = useConversations.getState()
-    if (!conv.list.length && !conv.loading) void conv.load()
+    // 问数据页的会话列表自行加载。空列表也可能是有效结果，重新置为 loading 会卸载问题框，
+    // 使关闭面板后无法还原焦点和光标位置。
+    if (!pathname.startsWith('/chat') && !conv.list.length && !conv.loading) void conv.load()
     return () => { alive = false }
     // 只在打开的那一刻取一次
   }, [])
