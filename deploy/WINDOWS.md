@@ -29,3 +29,23 @@ docker inspect --format '{{json .Mounts}}' agentlab
 - 现场连接 Cisco Secure Client 后，单独检查原 Oracle 连接和字段同步。业务源仍在 Oracle。PostgreSQL 保存 AgentLab 自己的记录和运行断点。数据库自检无法验证 VPN 或 Oracle 权限。
 - 仅全新部署才执行 `.\deploy.ps1 Install`。已经有数据时先执行 Migrate。其他操作有 `Start`、`Stop`、`Restart`、`Check`。
 - 验收失败需要回到原版时执行 `.\deploy.ps1 Rollback`。这会停下新站点，启动保留的旧容器。切换后在 PostgreSQL 新增或修改的记录仅保存在新卷中，无法自动合并到旧版。两套服务不要同时写入。
+
+## 备份、恢复和下一次升级
+
+在原离线包的目录中执行下列命令。备份过程会短暂停止应用，数据库保持运行，完成后默认恢复服务。选择一个新的本地目录，不要放进旧站点的数据目录。
+
+```powershell
+.\deploy.ps1 Backup -BackupDir 'D:\AgentLabBackups\site-01'
+.\deploy.ps1 VerifyBackup -BackupDir 'D:\AgentLabBackups\site-01'
+```
+
+请整目录保管 `agentlab.dump`、`data.tar`、`manifest.json`、`runtime.json`。其中含有业务数据、工作区和可能的本地加密密钥。限制访问权限，不要通过聊天或邮件发送。若原来使用了 `-EnvFile`，需另外安全保存原文件，恢复时提供相同文件。仅从可信来源恢复，校验和用来发现损坏和混用。
+
+恢复演练或升级前，确认旧服务已停止，避免两边重复执行计划任务。升级时也可以在原包执行 Backup 时加 `-LeaveStopped`，成功后应用和库将保持停止。使用目标版本的离线包进入解压目录，在新的实例名下恢复。恢复不会覆盖原站点。
+
+```powershell
+.\deploy.ps1 Restore -BackupDir 'D:\AgentLabBackups\site-01' -Instance agentlab-restored -Port 18081
+.\deploy.ps1 Check -Instance agentlab-restored
+```
+
+恢复后用同样的建模流程验收。若要改回原 PostgreSQL 实例，先 Stop 新实例，再从原包 Start 原实例。单独还原的站点没有关联旧 SQLite 容器，不能执行 Rollback。

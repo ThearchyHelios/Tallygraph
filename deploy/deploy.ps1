@@ -2,12 +2,14 @@
 # Offline Windows Docker Desktop deployment. The app and checkpoints both use PostgreSQL.
 [CmdletBinding()]
 param(
-    [Parameter(Position=0)][ValidateSet('CheckPackage','Install','Migrate','Check','Start','Stop','Restart','Rollback')]
+    [Parameter(Position=0)][ValidateSet('CheckPackage','Install','Migrate','Check','Start','Stop','Restart','Rollback','Backup','VerifyBackup','Restore')]
     [string]$Action = 'CheckPackage',
     [ValidatePattern('^[a-z][a-z0-9-]{1,38}$')][string]$Instance = 'agentlab-pg',
     [ValidateRange(1024,65535)][int]$Port = 18080,
     [ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9_.-]*$')][string]$FromContainer,
-    [string]$EnvFile
+    [string]$EnvFile,
+    [string]$BackupDir,
+    [switch]$LeaveStopped
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -26,6 +28,9 @@ $DbEnv = @('-e', "AGENTLAB_DATABASE_URL=postgresql+asyncpg://agentlab@${Db}:5432
 $Run = @('run','--pull','never','--platform',$Platform)
 $Once = $Run + @('--rm')
 $Config = @()
+$EnvHash = 'none'
+$Public = '^AGENTLAB_(AUTH_MODE|SCHEDULER|MONITORING_CASES|CASE_RETRIEVAL|SANDBOX_BACKEND|WORKERS|DB_(STARTUP_TIMEOUT|POOL_SIZE|MAX_OVERFLOW|POOL_TIMEOUT|POOL_RECYCLE))=[A-Za-z0-9_-]+$'
+$Carry = @()
 $OldId = 'none'
 $OldPolicy = 'no'
 $OldSource = ''
@@ -163,6 +168,7 @@ function Read-Settings {
             $specified[$key] = $Matches[2]
         }
         $script:Config += @('--env-file',$path)
+        $script:EnvHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash
     }
     if ($Action -ne 'Migrate') { return }
     if (-not $FromContainer) { throw 'Migrate needs -FromContainer with the old AgentLab container name.' }
@@ -188,8 +194,8 @@ function Read-Settings {
         if ($key -in @('AGENTLAB_SECRET_KEY','AGENTLAB_AUTH_MODE') -and $specified.ContainsKey($key) -and
             $specified[$key] -cne $value) { throw "Use the original value of $key." }
         if ($specified.ContainsKey($key) -or $key -match '^AGENTLAB_(DATA_DIR|WEB_DIST|BUILD|MICROVM_IMAGE|PORT|HOST)$') { continue }
-        if ($key -match '^AGENTLAB_(AUTH_MODE|SCHEDULER|MONITORING_[A-Z_]+|CASE_RETRIEVAL|SANDBOX_BACKEND|WORKERS|DB_(STARTUP_TIMEOUT|POOL_SIZE|MAX_OVERFLOW|POOL_TIMEOUT|POOL_RECYCLE))$' -and
-            $value -match '^[A-Za-z0-9_-]+$') {
+        if ($entry -cmatch $Public) {
+            $script:Carry += $entry
             $script:Config += @('-e',$entry)
         } else {
             throw "Provide your original runtime setting $key with -EnvFile. Do not post the value."
@@ -199,6 +205,75 @@ function Read-Settings {
         throw 'Keep the key from the original data directory. Remove AGENTLAB_SECRET_KEY from -EnvFile.'
     }
     Confirm-ExclusiveSource
+}
+
+function Get-BackupMount([switch]$Create) {
+    if (-not $BackupDir) { throw 'Specify -BackupDir with a dedicated local directory.' }
+    if ($Create) {
+        if (Test-Path -LiteralPath $BackupDir) { throw 'Choose a new backup directory.' }
+        $null = New-Item -ItemType Directory -Path $BackupDir
+    }
+    $path = (Resolve-Path -LiteralPath $BackupDir).ProviderPath
+    if ($path.Contains(',') -or -not (Test-Path -LiteralPath $path -PathType Container)) {
+        throw 'Choose a directory without commas.'
+    }
+    $mount = "type=bind,source=$path,target=/backup"
+    if (-not $Create) { $mount += ',readonly' }
+    return @('--mount',$mount)
+}
+
+function Invoke-PgTool([string[]]$MountArgs, [string[]]$ToolArgs) {
+    Invoke-Engine ($Once + @('--user','0','--network',$Network,'-v',"${Auth}:/run/agentlab-db:ro",
+        '-e','PGPASSFILE=/run/agentlab-db/.postgres/pgpass') + $MountArgs +
+        @($PgImage,$ToolArgs[0],'-h',$Db,'-U','agentlab','-d','agentlab','-w') +
+        $ToolArgs[1..($ToolArgs.Length-1)]) | Out-Null
+}
+
+function Confirm-Backup {
+    $mount = Get-BackupMount
+    $offline = $Once + @('--user','0','--network','none') + $mount
+    Invoke-Engine ($offline + @($Image,'python','-m','app.db.site_bundle','verify')) | Out-Null
+    Invoke-Engine ($offline + @($PgImage,'pg_restore','--list','/backup/agentlab.dump')) | Out-Null
+    $profile = Get-Content -Raw -LiteralPath (Join-Path $BackupDir 'runtime.json') -Encoding UTF8 | ConvertFrom-Json
+    if ($profile.env -notmatch '^(none|[A-Fa-f0-9]{64})$') { throw 'Invalid runtime profile.' }
+    foreach ($entry in $profile.flags) {
+        if ($entry -cnotmatch $Public) { throw 'Invalid setting in backup.' }
+        if ($Action -eq 'Restore') {
+            $script:Carry += $entry
+            $script:Config += @('-e',$entry)
+        }
+    }
+    if ($Action -eq 'Restore' -and $profile.env -ne $EnvHash) {
+        throw 'Use the same -EnvFile as the source deployment, including the original external key.'
+    }
+    Write-Host 'Verified dump catalog, runtime profile, manifest and file checksums.'
+}
+
+function Save-Site {
+    $app = Get-ContainerInfo $Instance
+    if (-not $app.State.Running) { throw 'Start and check the site before backup.' }
+    Confirm-Ready
+    $labels = $app.Config.Labels
+    $flags = @($labels.'agentlab.pg.flags' -split ',' | Where-Object { $_ })
+    $profile = @{env=$labels.'agentlab.pg.envhash'; flags=$flags} | ConvertTo-Json -Compress
+    $mount = Get-BackupMount -Create
+    [IO.File]::WriteAllText((Convert-Path -LiteralPath $BackupDir) + '/runtime.json',$profile)
+    $success = $false
+    try {
+        Invoke-Engine @('stop','-t','90',$Instance) | Out-Null
+        Invoke-PgTool $mount @('pg_dump','-Fc','--no-owner','--file=/backup/agentlab.dump')
+        Invoke-Engine ($Once + @('--network','none','--user','0','-v',"${Data}:/data:ro") +
+            $mount + @($Image,'python','-m','app.db.site_bundle','pack')) | Out-Null
+        Confirm-Backup
+        $success = $true
+    } finally {
+        if ($success -and $LeaveStopped) {
+            Invoke-Engine @('stop','-t','90',$Db) | Out-Null
+        } else {
+            Invoke-Engine @('start',$Instance) | Out-Null
+            Confirm-Ready
+        }
+    }
 }
 
 function New-Site {
@@ -213,6 +288,7 @@ function New-Site {
         if ($existing -contains $vol) { throw "Existing volume $vol. Choose a new -Instance." }
     }
     Import-Images
+    if ($Action -eq 'Restore') { Confirm-Backup }
     if ($Action -eq 'Migrate') {
         Invoke-Engine ($Once + @('--network','none','--user','0','--volumes-from',"${OldId}:ro") +
             $Config + @($Image,'python','-m','app.db.site_storage','preflight','--host',$Db)) | Out-Null
@@ -248,6 +324,12 @@ function New-Site {
                 $receipt.rows -ne $receipt.verified_rows -or $receipt.checkpoints -ne $receipt.verified_checkpoints -or
                 $receipt.pending_writes -ne $receipt.verified_pending_writes) { throw 'Migration verification failed.' }
             Write-Host "Verified $($receipt.rows) rows, $($receipt.checkpoints) checkpoints, $($receipt.pending_writes) pending writes."
+        } elseif ($Action -eq 'Restore') {
+            $backup = Get-BackupMount
+            Invoke-Engine ($Once + @('--network','none','--user','0','-v',"${Data}:/data") +
+                $backup + @($Image,'python','-m','app.db.site_bundle','unpack')) | Out-Null
+            Invoke-PgTool $backup @('pg_restore','--exit-on-error','--single-transaction',
+                '--no-owner','--no-privileges','/backup/agentlab.dump')
         } else {
             Invoke-Engine ($preparation + @($Image,'python','-m','app.db.site_storage','install','--host',$Db)) | Out-Null
         }
@@ -257,6 +339,7 @@ function New-Site {
         Invoke-Engine ($Run + @('-d','--name',$Instance,'--network',$Network,'--label',$Label,
             '--label','agentlab.pg.role=app','--label',"agentlab.pg.previous=$OldId",
             '--label',"agentlab.pg.previous-policy=$OldPolicy",
+            '--label',"agentlab.pg.envhash=$EnvHash",'--label',"agentlab.pg.flags=$($Carry -join ',')",
             '-p',"127.0.0.1:${Port}:8000") + $mount + $Config + $DbEnv + @($Image)) | Out-Null
         $madeApp = $true
         Confirm-Ready
@@ -275,6 +358,9 @@ if ((Invoke-Engine @('version','--format','{{.Server.Os}}')) -ne 'linux') { thro
 switch ($Action) {
     'Install'  { New-Site }
     'Migrate'  { New-Site }
+    'Restore'  { New-Site }
+    'Backup'   { Confirm-Owned; Save-Site }
+    'VerifyBackup' { Import-Images; Confirm-Backup }
     'Check'    { Confirm-Owned; Confirm-Ready }
     'Start'    { Confirm-Owned; Start-Site }
     'Stop'     { Confirm-Owned; Stop-Site }
