@@ -24,3 +24,16 @@ def test_comparison_requires_complete_dates_and_exact_metric(grain, start, end, 
         assert not binding.reason
     else:
         assert binding.reason and binding.choose("count") is None
+
+
+@pytest.mark.parametrize("name", ["会员人数", "活动变化率", "问题工单量"])
+async def test_cause_preserves_names_and_filters(name):
+    from types import SimpleNamespace
+    from app.chat import metric_choice
+
+    metric = SimpleNamespace(name=name, aliases=[], key="example", unit="", dimensions=[])
+    choice = metric_choice.Choice(metric=metric)
+    text = metric_choice.investigation_lookup(f"2026年12月21日{name}为什么会变化？", choice)
+    assert text and await metric_choice.segment(None, text, metric) == ({}, "")
+    area = metric_choice.investigation_lookup(f"2026年12月21日北区{name}为什么下降？", choice)
+    assert (await metric_choice.segment(None, area, metric))[1]

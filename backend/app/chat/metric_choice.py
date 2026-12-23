@@ -181,6 +181,22 @@ def _remainder(question: str, metric: SemanticMetric, source_name: str = "") -> 
     return without_period(text).replace("\ufffc", " ")
 
 
+def investigation_lookup(question: str, choice: Choice) -> str | None:
+    """Remove causal wording only after protecting the named measure and its dates."""
+    from app.chat.turn_attribution import has_attribution_intent
+
+    if not choice.metric:
+        return None
+    extra = _remainder(question, choice.metric, choice.explicit_source)
+    if not has_attribution_intent(extra) and "为何" not in extra:
+        return None
+    return re.sub(
+        r"为什么会?|为何会?|怎么回事|主要原因|什么原因|原因|根因|归因|导致|分析|排查|解释|下钻|异动|"
+        r"突然|暴跌|突增|激增|下滑|下跌|下降|减少|上涨|上升|增加|变化|波动|变动|出现|发生|了(?=[?。!]|$)",
+        " ", extra,
+    )
+
+
 def bare_lookup(question: str, metric: SemanticMetric) -> bool:
     return not re.sub(r"请|帮我|查一下|查询|查|看看|看|呢|的|[\s,.。?!~至到-]", "", _remainder(question, metric))
 

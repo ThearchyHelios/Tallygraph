@@ -33,7 +33,7 @@ def business_day(started_ms: int | None = None, *, timezone: str = ZONE.key, cut
 
 
 async def calendar_subject(
-    session: AsyncSession, subject: Subject, choice: Choice, anchor_ms: int | None, *, initial: bool,
+    session: AsyncSession, subject: Subject, choice: Choice, anchor_ms: int | None, *, initial: bool, investigation: bool = False,
 ) -> Subject:
     """Use the authorized metric's published calendar once. Keep retries and replies anchored."""
     if subject.calendar_day or (not initial and subject.calendar_edits is None):
@@ -54,7 +54,8 @@ async def calendar_subject(
             cutoff_hour=context.get("rule", {}).get("business_day_cutoff_hour", 0))
     except (ZoneInfoNotFoundError, ValueError, TypeError):
         return replace(subject, period=Period(reason="指标的业务时区或切日时间无效，请联系指标维护者核对。"))
-    period = question_period(choice.calendar_text or subject.question, day)
+    lookup = resolve_period if investigation else question_period
+    period = lookup(choice.calendar_text or subject.question, day)
     resolved = replace(subject, period=period, calendar_day=day.isoformat(), calendar_edits=None)
     # If the user fixed a relative range before picking one of several metrics,
     # the provisional dates used for the choices may belong to another time zone.

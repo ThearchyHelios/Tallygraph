@@ -351,9 +351,8 @@ interface ChatState {
    */
   scopes: Record<string, ScopeSource[]>
   setScope: (key: string, scope: ScopeSource[]) => void
-  /** 默认问数模式：快速直查（fast）或深度分析（deep） */
-  depth: ChatDepth
-  setDepth: (depth: ChatDepth) => void
+  depth: ChatDepth | 'auto'
+  setDepth: (depth: ChatDepth | 'auto') => void
 
   turnsOf: (conversationId: string | null) => ChatTurn[]
   /** force：已经取回来过也再取一次（重连后、点重试时） */
@@ -884,7 +883,7 @@ export const useChat = create<ChatState>((set, get) => ({
   loadState: {},
   loadError: {},
   scopes: {},
-  depth: 'fast',
+  depth: 'auto',
 
   setScope: (key, scope) => set((s) => ({ scopes: { ...s.scopes, [key]: scope } })),
   setDepth: (depth) => set({ depth }),
@@ -973,7 +972,8 @@ export const useChat = create<ChatState>((set, get) => ({
     const scope = opts?.scope ?? get().scopes[conversationId] ?? []
     const selection = opts?.choiceTurn ? { choice_turn: opts.choiceTurn }
       : opts?.definitionRef ? { definition_ref: opts.definitionRef } : undefined
-    const depth = opts?.depth ?? get().depth
+    const preference = opts?.depth ?? get().depth
+    const depth = preference === 'auto' ? 'fast' : preference
     set((s) => ({
       byConversation: {
         ...s.byConversation,
@@ -996,7 +996,7 @@ export const useChat = create<ChatState>((set, get) => ({
     void launchTurn(flowOf(conversationId, id), {
       conversation_id: conversationId, question, depth,
       ...selection,
-      auto_route: depth === 'fast',
+      auto_route: preference === 'auto',
       ...(scope.length ? { datasource_ids: scope.map((d) => d.id) } : {}),
     })
     return true

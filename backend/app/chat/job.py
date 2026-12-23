@@ -600,8 +600,9 @@ class ChatTurnExecution(runtime.JobRun):
                 driver.subject, driver.question_scope, driver.period = subject, scope, subject.period
                 await self._remember_choices(driver, subject)
                 return False
+            investigation = metric_choice.investigation_lookup(subject.question, choice)
             subject = await meaning.calendar_subject(
-                session, subject, choice, self.request.get("anchor_ms"), initial=not self.request.get("business"))
+                session, subject, choice, self.request.get("anchor_ms"), initial=not self.request.get("business"), investigation=bool(investigation))
             if subject is not driver.subject:
                 p = subject.period
                 driver.subject = subject
@@ -612,8 +613,19 @@ class ChatTurnExecution(runtime.JobRun):
                     subject.question, choice.metric):
                 subject = replace(subject, period=replace(p, grain="total"))
                 driver.question_scope = meaning.bounds(subject.period)
-            elif not has_context:
-                return False
+            elif investigation and choice.metric and choice.metric.date_column:
+                if not p.grain and not p.reason:
+                    subject = replace(subject, period=replace(p, grain="total"))
+                    driver.question_scope = meaning.bounds(subject.period)
+            elif not has_context and not choice.question:
+                if not choice.metric:
+                    return False
+                # A date-free named measure in a complex analysis still requires a confirmed definition.
+                from app.chat.router import classify_question_depth
+                if classify_question_depth(subject.question, requested_depth="auto")[0] == "deep":
+                    choice = metric_choice.Choice(question="请先指定指标和统计日期核对数值，再从结果继续分析。")
+                else:
+                    return False
             if choice.metric and subject.selected and not choice.metric.date_column:
                 # A register or balance need not have a time axis. Never silently drop a requested date.
                 if p.start or p.end or p.reason or p.grain not in (None, "", "total"):
@@ -624,7 +636,8 @@ class ChatTurnExecution(runtime.JobRun):
                 driver.question_scope = {"start": None, "end": None, "grain": "total", "undated": True}
             if choice.metric and subject.period.grain and not subject.period.reason:
                 filters, error = await metric_choice.segment(
-                    session, subject.question, choice.metric, source_name=choice.explicit_source, grain=subject.period.grain)
+                    session, investigation or subject.question, choice.metric, source_name=choice.explicit_source,
+                    grain=subject.period.grain)
                 if error:
                     choice = metric_choice.Choice(question=error)
         reason, options = choice.question, choice.options

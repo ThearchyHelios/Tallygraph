@@ -20,6 +20,7 @@ import app.harness  # noqa: F401  确保 packages/harness 在 sys.path 中
 
 _ATTRIBUTION_INTENT_TOKENS = (
     "为什么",
+    "为何",
     "原因",
     "归因",
     "异动",

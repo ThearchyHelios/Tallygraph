@@ -103,3 +103,9 @@ Use the follow-up count in batch maintenance to open the queue for one watch. Fi
 ## Adopting recommended settings for a new watch
 
 Preview the organization defaults in a new watch and explicitly accept the changes. If the administrator updates them in the meantime, review again. Local edits remain possible. A higher call limit cannot enable AI when deterministic checks are selected. Existing watches keep their own settings.
+
+## Automatic analysis mode
+
+The composer starts in automatic mode. Choose quick or deep analysis explicitly to override routing. Deep analysis can use additional time and model calls. Permissions and evidence checks apply in every mode.
+
+Ask why membership changed on December 21. Verify the distinct count and the proposed comparison with the preceding day. Start diagnosis with the investigation action. Clarify missing dates or ambiguous scope first. Compare the actual execution mode and statistics under each selection.

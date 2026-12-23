@@ -640,6 +640,12 @@ export function ChatTurnAttributionBar({
         </div>
       )}
 
+      {!readOnly && !showHintBanner && ctx.suggest_attribution && ctx.candidate_metric && ctx.comparison?.target_period &&
+        <div className="flex flex-wrap items-center gap-2 rounded border bg-panel p-2 text-xs">
+          <span>已核对指标。要解释变化，还需比较 {ctx.comparison.base_period} 与 {ctx.comparison.target_period}。</span>
+          <button type="button" className="btn btn-xs btn-primary" disabled={Boolean(runningMap.attribute)}
+            onClick={() => void runAttribution(false, ctx.candidate_metric?.key)} data-diagnose-answer="">排查变化原因</button>
+        </div>}
       {/* 2.5 运行中的归因内联进度卡片（点「开始」后原地可见进度，完成后自动切换为完整归因报告卡片） */}
       {activeAttrRun && activeAttrKey && (
         <div

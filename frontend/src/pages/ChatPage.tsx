@@ -1521,9 +1521,9 @@ function ChatHero({ sources, usable, scope, onScope, picker, inputRef, draft, se
           </div>
           <h2 className="text-xl font-semibold">问你的数据</h2>
           <p className="mt-1 text-xs text-faint">
-            {depth === 'fast'
-              ? '默认快速直查：毫秒级匹配标准指标、业务实体与数据目录，直连数据源快速返回结论；复杂归因可随时切换深度分析'
-              : '深度分析模式：自动搭建多步工作流、撰写带逐段证据的分析报告并进行结果复核'}
+            {depth === 'auto' ? '直接提问，复杂的分析会自动使用深度模式。也可以核对指标或安排监控。'
+              : depth === 'fast' ? '本次优先直接取数。需要进一步分析时，可以从答案切换到深度分析。'
+                : '复核分析步骤与数据证据，可能需要更多时间和模型调用。'}
           </p>
         </div>
 
@@ -1619,30 +1619,17 @@ const scopeText = (scope: ScopeSource[]) => !scope.length ? '全部数据源'
   : scope.length <= 2 ? `只查 ${scope.map((s) => s.name).join('、')}`
   : `只查 ${scope.length} 个库`
 
-function DepthPicker({ depth, onChange }: { depth: ChatDepth; onChange: (depth: ChatDepth) => void }) {
-  return (
-    <div role="group" aria-label="问数模式"
-         className="inline-flex shrink-0 items-center rounded-md border bg-panel p-0.5 text-2xs">
-      <button type="button" data-chat-depth="fast" aria-pressed={depth === 'fast'}
-              title="快速直查：毫秒级匹配标准指标、业务实体与数据目录，单轮直连数据源返回结论"
-              className={clsx(
-                'inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors',
-                depth === 'fast' ? 'bg-accent-soft font-medium text-[var(--accent)]' : 'text-faint hover:text-dim',
-              )}
-              onClick={() => onChange('fast')}>
-        <Zap size={10} aria-hidden /> 快速直查
-      </button>
-      <button type="button" data-chat-depth="deep" aria-pressed={depth === 'deep'}
-              title="深度分析：自动搭建多步工作流、撰写带证据的分析报告并进行结果复核"
-              className={clsx(
-                'inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors',
-                depth === 'deep' ? 'bg-accent-soft font-medium text-[var(--accent)]' : 'text-faint hover:text-dim',
-              )}
-              onClick={() => onChange('deep')}>
-        <Layers size={10} aria-hidden /> 深度分析
-      </button>
-    </div>
-  )
+type Preference = ChatDepth | 'auto'
+function DepthPicker({ depth, onChange }: { depth: Preference; onChange: (depth: Preference) => void }) {
+  return <label className="inline-flex items-center gap-1 rounded-md border bg-panel px-2 py-1 text-2xs text-dim">
+    <Settings2 size={12} aria-hidden/>
+    <select className="bg-panel text-fg" aria-label="问数模式" data-chat-depth={depth}
+      value={depth} onChange={event => onChange(event.currentTarget.value as Preference)}>
+      <option value="auto">自动判断</option>
+      <option value="fast">快速直查</option>
+      <option value="deep">深度分析</option>
+    </select>
+  </label>
 }
 
 function GroundingStrip({ grounding, depth }: { grounding: GroundingSummary; depth?: ChatDepth }) {
