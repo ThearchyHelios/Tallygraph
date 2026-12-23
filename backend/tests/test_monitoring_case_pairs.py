@@ -62,20 +62,21 @@ async def test_paired_investigations_and_live_retirement(draft_case, monkeypatch
         Path(out).write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
 
 
+def trial(run, on, category="", *, claimed=False):
+    return {
+        "id": run + str(on), "previous_id": run + "False" if on else None, "current": True,
+        "run_id": run, "state": "limited", "budget": {"max_source_requests": 2},
+        "comparison": {"as_of_utc": "2026-01-02T12:00:00Z"}, "question": "", "mode": "deterministic",
+        "usage": {"source_requests": 1 + int(on), "llm_calls": 0}, "method_suggestions": [],
+        "steps": [{"tool": "verify_metric", "output": {"checked_values": [0]}}]
+                 + ([{"tool": "recommend_methods"}] if on else []),
+        "hypotheses": [{"category": category, "confirmed": claimed, "gaps": ["缺少对照组"],
+                        "status": "supported" if category else "unknown", "support": [1] if category else []}],
+    }
+
+
 def test_misses_unknowns_unlabelled_and_invalid_pairs():
     from app.monitoring.case_evaluation import Assessment, score_pairs
-
-    def trial(run, on, category="", *, claimed=False):
-        return {
-            "id": run + str(on), "previous_id": run + "False" if on else None, "current": True,
-            "run_id": run, "state": "limited", "budget": {"max_source_requests": 2},
-            "comparison": {"as_of_utc": "2026-01-02T12:00:00Z"}, "question": "", "mode": "deterministic",
-            "usage": {"source_requests": 1 + int(on), "llm_calls": 0}, "method_suggestions": [],
-            "steps": [{"tool": "verify_metric", "output": {"checked_values": [0]}}]
-                     + ([{"tool": "recommend_methods"}] if on else []),
-            "hypotheses": [{"category": category, "confirmed": claimed, "gaps": ["缺少对照组"],
-                            "status": "supported" if category else "unknown", "support": [1] if category else []}],
-        }
 
     pairs = [
         (trial("a", False), trial("a", True, "event")),
@@ -97,3 +98,30 @@ def test_misses_unknowns_unlabelled_and_invalid_pairs():
                    {"comparison": {"as_of_utc": "2026-01-01T00:00:00Z"}}, {"current": False}):
         with pytest.raises(ValueError):
             score_pairs([(pairs[0][0], {**pairs[0][1], **change})], {})
+
+
+def test_wrong_first_is_harmful_even_with_the_same_top_three_hit():
+    from app.monitoring.case_evaluation import Assessment, score_pairs
+
+    # A method can lower the priority of the only relevant check even when it stays in the top three.
+    def ranked(run, enabled, categories):
+        job = trial(run, enabled)
+        job["hypotheses"] = [trial(run, enabled, category)["hypotheses"][0] for category in categories]
+        return job
+
+    def compare(before, after, confirmed=("event",)):
+        return score_pairs([(ranked("order", False, before), ranked("order", True, after))],
+                           {"order": Assessment(confirmed)})
+
+    dropped = compare(["event"], ["structure", "event"])
+    assert dropped["off"]["top3_hits"] == dropped["on"]["top3_hits"] == 1
+    assert dropped["harmed"] == 1 and dropped["unchanged"] == 0
+    assert dropped["legacy_changes"]["unchanged"] == 1
+    assert dropped["records"][0]["changes"]["first_choice"] == "harmed"
+    assert dropped["records"][0]["outcome"] == "harmed"
+    assert compare(["structure", "event"], ["event", "structure"])["helped"] == 1
+    assert compare(["event"], ["event", "structure"])["harmed"] == 1
+    assert compare(["event"], ["event", "structure"], ("event", "structure"))["helped"] == 1
+    assert compare(["event"], ["event", "event"])["unchanged"] == 1
+    assert compare([], ["data"])["harmed"] == 1
+    assert compare([], ["data"], None)["records"][0]["outcome"] == "unlabelled"

@@ -39,7 +39,7 @@ def _compare(off, on):
 
 
 def _totals():
-    return dict(labeled=0, top3_hits=0, causes=0, recalled_causes=0, wrong_candidates=0, wrong_first=0,
+    return dict(labeled=0, top3_hits=0, first_hits=0, causes=0, recalled_causes=0, wrong_candidates=0, wrong_first=0,
                 unknown=0, unknown_preserved=0, unlabelled=0, queries=0, review_seconds=None,
                 timed_pairs=0, suggestions=0)
 
@@ -62,25 +62,38 @@ def _score(job, label, totals, variant):
         preserved = (any(row["gaps"] for row in hypotheses)
                      and not any(row["confirmed"] for row in hypotheses))
         totals["unknown_preserved"] += int(preserved)
-        return int(preserved)
+        return {"unknown_preserved": int(preserved)}
     # The published order of supported candidates, never the order of historical suggestions.
     top = list(dict.fromkeys(row["category"] for row in hypotheses
                             if row["status"] in ("mixed", "supported") and row["support"]))[:3]
     truth = set(label.confirmed)
-    hit = bool(truth.intersection(top))
+    recalled = len(truth.intersection(top))
+    wrong = len(set(top) - truth)
+    first = 0 if not top else 1 if top[0] in truth else -1
     totals["labeled"] += 1
-    totals["top3_hits"] += int(hit)
+    totals["top3_hits"] += int(recalled > 0)
+    totals["first_hits"] += int(first > 0)
     totals["causes"] += len(truth)
-    totals["recalled_causes"] += len(truth.intersection(top))
-    totals["wrong_candidates"] += len(set(top) - truth)
-    totals["wrong_first"] += int(bool(top) and top[0] not in truth)
-    return int(hit)
+    totals["recalled_causes"] += recalled
+    totals["wrong_candidates"] += wrong
+    totals["wrong_first"] += int(first < 0)
+    return {"top3_hit": int(recalled > 0), "first_choice": first,
+            "recalled_causes": recalled, "wrong_candidates": -wrong}
+
+
+def _change(before, after):
+    return "helped" if after > before else "harmed" if after < before else "unchanged"
 
 
 def score_pairs(pairs, labels: dict[str, Assessment]) -> dict:
-    """Count misses in the labelled denominator. No small-sample rollout decision."""
+    """Keep the original hit test primary. Break ties by first choice, recall, then fewer errors.
+
+    Report each comparison separately to expose tradeoffs, including an absent
+    first choice (between a correct and an incorrect one). No rollout decision.
+    """
     off, on = _totals(), _totals()
     changes = dict(helped=0, unchanged=0, harmed=0)
+    legacy = changes.copy()
     records = []
     seen = set()
     for baseline, trial in pairs:
@@ -91,12 +104,20 @@ def score_pairs(pairs, labels: dict[str, Assessment]) -> dict:
         seen.add(key)
         label = labels.get(key, Assessment(None))
         a, b = _score(baseline, label, off, 0), _score(trial, label, on, 1)
+        axes, outcome = {}, "unlabelled"
         if a is not None:
-            changes["helped" if b > a else "harmed" if b < a else "unchanged"] += 1
+            priority = (("top3_hit", "first_choice", "recalled_causes", "wrong_candidates")
+                        if label.confirmed else ("unknown_preserved",))
+            axes = {key: _change(a[key], b[key]) for key in priority}
+            legacy[axes[priority[0]]] += 1
+            outcome = next((result for result in axes.values() if result != "unchanged"), "unchanged")
+            changes[outcome] += 1
         records.append(dict(run_id=key, off_id=baseline["id"], on_id=trial["id"],
+                            outcome=outcome, changes=axes,
                             as_of_utc=trial["comparison"]["as_of_utc"], mode=trial["mode"], budget=trial["budget"],
                             off_tools=[s["tool"] for s in baseline["steps"]], on_tools=[s["tool"] for s in trial["steps"]]))
-    return dict(pairs=len(records), records=records, off=off, on=on, **changes, review_only=True)
+    return dict(pairs=len(records), records=records, off=off, on=on, **changes,
+                legacy_changes=legacy, review_only=True)
 
 
 if __name__ == "__main__":
