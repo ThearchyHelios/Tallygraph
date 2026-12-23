@@ -229,6 +229,47 @@ def test_iter_rows_gives_only_nonempty_cells_in_column_order():
     assert all(cells for _, cells in rows)
 
 
+@pytest.mark.parametrize("make_book", [_mixed_book, _shared_formula_book])
+@pytest.mark.parametrize("window", [(1, 6, 1, 5), (3, 5, 2, 4)])
+def test_streamed_list_preserves_values_formula_text_and_coordinates(make_book, window, monkeypatch):
+    raw = make_book()
+    scan = xlsx_scan.scan(raw)
+    r1, r2, c1, c2 = window
+
+    def read():
+        return list(xlsx_cells.iter_rows(raw, scan, "表甲", min_row=r1, max_row=r2, min_col=c1, max_col=c2))
+
+    reference = read()
+    assert reference
+    monkeypatch.setattr(xlsx_cells, "GRID_MAX_CELLS", 1)
+    assert read() == reference
+    import openpyxl
+    if openpyxl.__version__ == "3.1.5":
+        monkeypatch.setattr(xlsx_cells.Workbooks, "formulas", lambda _: pytest.fail("不应再次解压公式工作表"))
+        assert read() == reference
+
+
+def test_list_reader_keeps_rich_text_spaces_and_implicit_cell_positions(monkeypatch):
+    wb = Workbook()
+    wb.active.append(["  分区  ", "order", "明细", False, 0, "    "])
+    wb.active.append(["含样式", 2, 3])
+    wb.active["A2"].number_format = "@"
+    def mix_runs(t):
+        assert ' r="B1"' in t and "<t>order</t>" in t
+        return t.replace(' r="B1"', '').replace("<t>order</t>", "<r><t>ord</t></r><r><t>er</t></r>")
+
+    raw = _patch(_save(wb), "xl/worksheets/sheet1.xml", mix_runs)
+    scan = xlsx_scan.scan(raw)
+
+    def read():
+        return list(xlsx_cells.iter_rows(raw, scan, wb.active.title, min_row=1, max_row=2, min_col=1, max_col=6))
+
+    reference = read()
+    assert [g.value for _, g in reference[0][1]] == ["  分区  ", "order", "明细", False, 0]
+    monkeypatch.setattr(xlsx_cells, "GRID_MAX_CELLS", 1)
+    assert read() == reference
+
+
 def test_grid_too_large_and_max_rows(monkeypatch):
     wb = Workbook()
     ws = wb.active

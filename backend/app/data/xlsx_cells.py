@@ -5,9 +5,9 @@
 不是同一张表（XML 行号乱序、重复的行 openpyxl 会静默跳过），整份拒收，不猜。所以「非空」的口径必须和
 xlsx_scan 一字不差：值不是 None、也不是只含空白的文本，或者是公式格（哪怕没有缓存值）；0 和 False 不算空。
 
-**值和公式各读一份。** 值来自 data_only 的工作簿（用户要的是数），公式原文只有 data_only=False 才拿得到。
-工作表有公式（SheetScan.formulas > 0）时再开一份 data_only=False 的只读工作簿，两份按行同步迭代：两个生成器
-解析的是同一段 XML，行与行一一对应。openpyxl 只读模式会把共享公式展开成各格自己的写法（B5 的
+**值和公式都保留。** 大列表从同一个格子取缓存值和公式，避免把整张表再解压、解析一遍。
+普通网格和兼容路径在有公式时分别打开值和公式工作簿，按行同步迭代。两条路径均由
+openpyxl 把共享公式展开成各格自己的写法（B5 的
 `<f t="shared" si="0"/>` 读成 `=SUM(B1:B4)`），合计公式的引用核对靠的就是这一点。
 
 **边界用扫描算出来的。** `<dimension>` 是写文件的程序自己填的，可能陈旧或者干脆没有：先 reset_dimensions，
@@ -129,8 +129,7 @@ def sheet_rows(books: Workbooks, sheet: SheetScan, *, min_row: int, max_row: int
                max_col: int) -> Iterator[tuple[int, list[tuple[int, GridCell]]]]:
     """按行流式读一个矩形：每行给 (行号, [(列号, 格)…])，只给非空格、按列升序；整行为空的不给。
 
-    值和公式两份工作簿按行同步迭代（zip）：openpyxl 只读模式按行号补齐缺的行，两边解析同一段 XML，
-    行数和每行的宽度都一样。文件内容写坏了（见 _READ_ERRORS）抛 UnsupportedTable，日志只记异常类型。
+    文件内容写坏了（见 _READ_ERRORS）抛 UnsupportedTable，日志只记异常类型。
     """
     try:
         if csv_grid.is_csv_sheet(sheet):
@@ -152,6 +151,13 @@ def _sheet_rows(books: Workbooks, sheet: SheetScan, *, min_row: int, max_row: in
         return
     ws = tabular.worksheet_for(books.values(), sheet)
     ws.reset_dimensions()          # 不信 <dimension>：边界用扫描算出来的
+    if sheet.nonempty > GRID_MAX_CELLS:
+        import openpyxl
+
+        # 仅在锁定版本上使用内部解析接口。其他版本继续走下面的公开迭代器。
+        if openpyxl.__version__ == "3.1.5":
+            yield from _stream_list(ws, sheet.formulas > 0, min_row, max_row, min_col, max_col)
+            return
     values = ws.iter_rows(min_row=min_row, max_row=max_row, min_col=min_col, max_col=max_col, values_only=True)
     formulas: Iterator[Any] | None = None
     if sheet.formulas > 0:
@@ -178,6 +184,52 @@ def _sheet_rows(books: Workbooks, sheet: SheetScan, *, min_row: int, max_row: in
         if out:
             yield row, out
         row += 1
+
+
+def _stream_list(ws: Any, formulas: bool, min_row: int, max_row: int, min_col: int,
+                 max_col: int) -> Iterator[tuple[int, list[tuple[int, GridCell]]]]:
+    """在只读解析器还持有格子的 XML 时同时取值和公式。保留独立扫描和后续逐行对账。"""
+    from openpyxl.utils.cell import coordinate_to_tuple
+    from openpyxl.worksheet._reader import FORMULA_TAG, INLINE_STRING, SHEET_MAIN_NS, WorkSheetParser
+
+    text_tag = f"{{{SHEET_MAIN_NS}}}t"
+
+    class ListParser(WorkSheetParser):
+        def parse_cell(self, element):
+            # 仅单段纯文本可省去创建富文本对象。样式、混排、拼音标注等都交回原解析器。
+            inline = element.find(INLINE_STRING) if element.get("t") == "inlineStr" else None
+            if (inline is not None and len(inline) == 1 and not inline.attrib
+                    and inline[0].tag == text_tag and len(inline[0]) == 0
+                    and element.get("r") and element.get("s") is None):
+                _, self.col_counter = coordinate_to_tuple(element.get("r"))
+                value = inline[0].text
+            else:
+                value = super().parse_cell(element)["value"]
+            formula = None
+            if formulas and element.find(FORMULA_TAG) is not None:
+                formula = _formula_text(self.parse_formula(element))
+            return self.col_counter, GridCell(value, formula)
+
+    book = ws.parent
+    with ws._get_source() as source:
+        parser = ListParser(source, ws._shared_strings, data_only=True, epoch=book.epoch,
+                            date_formats=book._date_formats, timedelta_formats=book._timedelta_formats)
+        next_row = min_row
+        for row, cells in parser.parse():
+            if row > max_row:
+                break
+            if row < next_row:
+                continue
+            next_row = row + 1
+            # 同只读工作表：按列号取最后一格，升序返回。重复行列由独立扫描的格子数核对。
+            out = []
+            for col, cell in sorted(dict(cells).items()):
+                if min_col <= col <= max_col:
+                    v = cell.value
+                    if cell.formula is not None or (v is not None and (type(v) is not str or v.strip())):
+                        out.append((col, cell))
+            if out:
+                yield row, out
 
 
 def iter_rows(raw: bytes, scan: WorkbookScan, sheet: str, *, min_row: int, max_row: int,
