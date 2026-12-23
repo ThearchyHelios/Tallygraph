@@ -506,3 +506,30 @@ async def test_requests_after_invalidate_check_again(tmp_path, cache, hashing):
     hashing.gate.set()
     await asyncio.gather(before, after)
     assert len(hashing.calls) == 2
+
+async def test_overlapping_invalidated_checks_do_not_start_a_third_read(tmp_path, cache, hashing, monkeypatch):
+    """失效前后的两次读取同时完成，先前的请求重试时应复用刚完成的核对。"""
+    path = _db(tmp_path / "same-turn.db")
+    view = _snapshot(path, sid="same-turn", snap="a" * 64, expected=_sha(path))
+    verify = engine_mod._verify_snapshot
+    both = asyncio.Event()
+    first_done = asyncio.Event()
+
+    async def aligned(*args):
+        result = await verify(*args)
+        if not first_done.is_set():
+            first_done.set()
+            await both.wait()
+        else:
+            both.set()
+            await asyncio.sleep(0)
+        return result
+
+    monkeypatch.setattr(engine_mod, "_verify_snapshot", aligned)
+    before = asyncio.create_task(cache.get(view))
+    await asyncio.wait_for(first_done.wait(), timeout=5)
+    await cache.invalidate("same-turn")
+    old, new = await asyncio.wait_for(asyncio.gather(before, cache.get(view)), timeout=10)
+    assert old is new and await _total(new) == 120
+    assert len(hashing.calls) == 2
+    assert cache._verifying == {}

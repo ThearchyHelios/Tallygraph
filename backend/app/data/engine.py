@@ -1350,8 +1350,8 @@ class EngineCache:
 
         合并的范围带上文件路径和登记的哈希：键相同而这两样不同的（不该出现，但不赌）
         各核各的，绝不拿别人的结论放行。核对本身包成任务、等的时候加 shield：某个
-        请求被取消，不连累别人在等的那一次。核对结束就移除——成功之后到 engine
-        装进缓存之间若恰好来了新请求，它会再核对一次；多算一次，不会少算。
+        请求被取消，不连累别人在等的那一次。核对结果由第一个恢复执行的请求取走，避免
+        任务刚结束、请求尚未恢复时，失效前的请求重试又去读一遍文件。
         """
         token = (key, str(source.database or ""), str(expected).strip().lower())
         loop = asyncio.get_running_loop()
@@ -1359,8 +1359,14 @@ class EngineCache:
         if pending is None or pending.get_loop() is not loop:
             pending = loop.create_task(_verify_snapshot(source, expected))
             self._verifying[token] = pending
-            pending.add_done_callback(lambda done: self._settle_verify(token, done))
-        return await asyncio.shield(pending)
+        try:
+            return await asyncio.shield(pending)
+        finally:
+            if pending.done():
+                self._settle_verify(token, pending)
+            else:
+                # 等待者被取消，文件读取仍在继续。即使没有其他等待者也要回收登记。
+                pending.add_done_callback(lambda done: self._settle_verify(token, done))
 
     def _settle_verify(self, token: tuple[str, str, str], done: asyncio.Future[Fingerprint]) -> None:
         # 只移除自己：失效后可能已经有新的一次登记在同一个位置上
