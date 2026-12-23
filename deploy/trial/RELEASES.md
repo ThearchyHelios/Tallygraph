@@ -4,9 +4,9 @@
 
 | 功能 | 原始提交 | 同一源码的当前提交 | 重打包目录 |
 | --- | --- | --- | --- |
-| 登录、调查与情景对比 | `018a7ecc` | `c5c5b054` | `release/investigation-scenarios-018a7ecc` |
-| 物流升级演练的候选版本 | `914f0214` | `13cd801a` | 无 |
-| 离线建模与监控 | `e01852fc` | `5c4b5cee` | `release/offline-monitoring-e01852fc` |
+| 登录、调查与情景对比 | `018a7ecc` | `9495db6d` | `release/investigation-scenarios-018a7ecc` |
+| 物流升级演练的候选版本 | `914f0214` | `6e79b2f8` | 无 |
+| 离线建模与监控 | `e01852fc` | `53c3846c` | `release/offline-monitoring-e01852fc` |
 
 重打包副本只更新归档名、解压目录、包内说明和校验清单。使用副本时，请按目录内的 `REPACK.md` 和对应架构的 `.sha256` 校验。镜像内容未变，原包的安装和业务验收结果只适用于当时的构建。
 

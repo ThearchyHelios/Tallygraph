@@ -6,7 +6,7 @@ Business users can start with the [six-row example for monthly active users](met
 
 ## Scope and control data
 
-At `dc1a7d93`, a tester uploaded store sales, a specification and a daily report to an isolated application database. They chose the general business workflow, confirmed the mappings, ran a trial, published and requested a diagnosis. The change from 77% to 84% passed. With a target reading of 120%, the trial and publication still passed, but diagnosis rejected the value for exceeding 100%. A separate test kept 84% and labeled only the baseline. The system accepted "normal production" but rejected "normal operations" and "normal shipping". Controls covered a calendar for composite objects in a library collection, nursery data spanning leap day and invalid dates.
+At `f21cdace`, a tester uploaded store sales, a specification and a daily report to an isolated application database. They chose the general business workflow, confirmed the mappings, ran a trial, published and requested a diagnosis. The change from 77% to 84% passed. With a target reading of 120%, the trial and publication still passed, but diagnosis rejected the value for exceeding 100%. A separate test kept 84% and labeled only the baseline. The system accepted "normal production" but rejected "normal operations" and "normal shipping". Controls covered a calendar for composite objects in a library collection, nursery data spanning leap day and invalid dates.
 
 Run the following command from `backend`. Two tests were expected to fail at the older revision. All controls must now pass.
 
@@ -66,7 +66,7 @@ The example fixed condition in the definition editor now uses a region. The impo
 
 Even when an independent reference sheet agrees with a trial, the system checks source rows by period and scope. Conflicting appointment totals, negative weights, invalid dates, duplicate snapshots and formulas inconsistent with detail rows all block publication. Each object is checked within its authorized scope. Old drafts require fresh verification before republication. Published definitions and past diagnoses remain available.
 
-All 187 SQLite regression tests passed. Another 13 verification checks passed on PostgreSQL 18. An upgrade test exposed a lost upper bound when reanalyzing a workspace. Bounds now carry over for the original source, table and calculation columns. All 33 retests passed, including a check of reanalysis using a synthetic database from `dc1a7d93`.
+All 187 SQLite regression tests passed. Another 13 verification checks passed on PostgreSQL 18. An upgrade test exposed a lost upper bound when reanalyzing a workspace. Bounds now carry over for the original source, table and calculation columns. All 33 retests passed, including a check of reanalysis using a synthetic database from `f21cdace`.
 
 ## Investigate anomalies from the business interface
 
@@ -106,7 +106,7 @@ The manufacturing investigation test waits for the relevant step and the next-st
 
 ## Upgrade an older database and reproduce the checks
 
-The [upgrade test](../../backend/tests/test_domain_upgrade.py) extracts `dc1a7d93` from local Git history. In a separate process the older software creates a logistics workspace, publishes, produces a diagnosis and sets up a watch. The current software opens the database and then starts a second time. The published snapshot, rules, queries, report body, verification claims and sealed fingerprints remain identical. Reassessment creates a separate run linked to the original. In read-only replay of the old watch, on-time delivery fell from 95% to 75%. An invalid 125% was still blocked and no notifications were sent. Reanalysis kept the original upper bound.
+The [upgrade test](../../backend/tests/test_domain_upgrade.py) extracts `f21cdace` from local Git history. In a separate process the older software creates a logistics workspace, publishes, produces a diagnosis and sets up a watch. The current software opens the database and then starts a second time. The published snapshot, rules, queries, report body, verification claims and sealed fingerprints remain identical. Reassessment creates a separate run linked to the original. In read-only replay of the old watch, on-time delivery fell from 95% to 75%. An invalid 125% was still blocked and no notifications were sent. Reanalysis kept the original upper bound.
 
 Run these commands from the repository root with the locked backend dependencies, both local Python packages and frontend dependencies installed. The upgrade test requires the older commit locally. The browser script checks types and builds production assets, and requires local Chrome. For PostgreSQL, set `AGENTLAB_TEST_DATABASE_URL` to an administrative connection on a dedicated test instance that allows temporary database creation. Fixtures clean up their own databases.
 
@@ -115,14 +115,14 @@ AGENTLAB_TEST_DATABASE_URL='' python scripts/test-domain-acceptance.py --workers
 AGENTLAB_TEST_DATABASE_URL="${TEST_PG_ADMIN_URL:?}" python scripts/test-domain-acceptance.py --workers 6
 PYTHON=python bash scripts/test-monitoring-journeys.sh
 node scripts/check-copy.mjs
-git diff --check dc1a7d93..HEAD
+git diff --check f21cdace..HEAD
 ```
 
 The acceptance script prints the JUnit path. Only the PostgreSQL run may skip SQLite lock-contention tests. Browser outputs include screenshots and result files. Missing history, omitted critical modules and unexpected skips fail the combined run. When the upgrade test runs alone, missing history marks that test as skipped.
 
 ### Application database and browser results
 
-The checks used application code from `576f50d1`. Both database runs exercised the upgrade. The results cover the modules described here and represent a subset of the repository's tests.
+The checks used application code from `7be267ce`. Both database runs exercised the upgrade. The results cover the modules described here and represent a subset of the repository's tests.
 
 | Check | Result |
 | --- | --- |

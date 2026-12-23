@@ -60,11 +60,11 @@ For browser regression, build the frontend and set `AGENTLAB_EVIDENCE_DIST` to i
 
 ## Rehearse a database upgrade and report reassessment
 
-Use test databases only. From the repository root, extract `git archive 5c4b5cee backend packages` into a new temporary directory and set `MONITORING_LEGACY_TREE` to its absolute path. From `backend` in the isolated environment above, run `python -m pytest tests/monitoring_upgrade_check.py -s`. With a local PostgreSQL 16 test image, also run `bash ../scripts/test-postgres.sh tests/monitoring_upgrade_check.py -s`.
+Use test databases only. From the repository root, extract `git archive 53c3846c backend packages` into a new temporary directory and set `MONITORING_LEGACY_TREE` to its absolute path. From `backend` in the isolated environment above, run `python -m pytest tests/monitoring_upgrade_check.py -s`. With a local PostgreSQL 16 test image, also run `bash ../scripts/test-postgres.sh tests/monitoring_upgrade_check.py -s`.
 
 The old program creates a synthetic database. The current program upgrades it and reassesses the report. A fresh process checks the ten additional tables, including schedule progress and per-object coverage, original contents, relationship between runs and report count. Before upgrading a real instance, test restoration to a separate target with database, artifact and configuration copies from the same point in time.
 
-To include historical reports with sealed per-claim evidence, extract `git archive 51a99194 backend packages` separately and set `MONITORING_V2_TREE` to that directory. The drills use separate temporary databases. The first keeps reports without per-claim evidence marked as historical. The second checks the original claims and report body verbatim. Both create a new run for reassessment.
+To include historical reports with sealed per-claim evidence, extract `git archive 3ed89644 backend packages` separately and set `MONITORING_V2_TREE` to that directory. The drills use separate temporary databases. The first keeps reports without per-claim evidence marked as historical. The second checks the original claims and report body verbatim. Both create a new run for reassessment.
 
 ## Catch-up and incident follow-up
 

@@ -15,7 +15,7 @@ import pytest
 
 from tests.appdb import fresh_postgres_database, is_postgres
 
-BASELINE = "dc1a7d93bb844e8d7f88172855141bb97c20c736"
+BASELINE = "f21cdaceac695ce3a714302580539fbe5460a831"
 
 
 def test_legacy_publication_diagnosis_and_pinned_watch_survive(tmp_path):

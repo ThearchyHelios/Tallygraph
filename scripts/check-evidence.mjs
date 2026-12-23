@@ -1559,7 +1559,7 @@ await section('q-tolerant', '接口缺字段、取不到：降级显示，不白
 })
 
 await section('pinned', '没有 _evidence 的旧回答：和 Markdown.tsx 改动前逐字一样', async () => {
-  // markdown-pinned.json 里的 html 是改动前（HEAD b418c0d）的 Markdown.tsx 渲染的。重新生成：把
+  // markdown-pinned.json 里的 html 是改动前（HEAD 840574a）的 Markdown.tsx 渲染的。重新生成：把
   // `git show <旧提交>:frontend/src/run/Markdown.tsx` 临时放进 src/run/，另起一个页面逐个渲染
   // samples、取 outerHTML 写回 html 字段，然后删掉临时文件。唯一有意的改动列在 intended 里
   const pinned = JSON.parse(readFileSync(`${root}frontend/src/run/__tests__/markdown-pinned.json`, 'utf8'))
