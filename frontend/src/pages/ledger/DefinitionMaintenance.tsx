@@ -30,16 +30,22 @@ function Difference({delta}: {delta: Changes}) {
 }
 
 function TrialEvidence({trial}: {trial: TrialResult}) {
-  const difference = Number(trial.new_value) - Number(trial.previous_value)
-  const change = difference.toLocaleString('zh-CN', {maximumSignificantDigits: 15, signDisplay: 'exceptZero'})
   return <div data-trial="" className="space-y-1 rounded bg-accent-soft p-3">
-    <p className="font-medium">试算与台账一致 · {trial.date_from ? trial.date_from + ' 至 ' + trial.date_to : '不限定日期'}</p>
-    <p>原值 {trial.previous_value} · 新值 {trial.new_value} · 差额 {change} · 台账 {trial.expected_value}</p>
+    {[trial, ...trial.samples ?? []].map((row, i) => <LedgerRow key={i} trial={row}/>)}
     <p>核对只覆盖上述样本。发布后新查询会使用新规则，历史回答保留原值。</p>
   </div>
 }
 
-function Impact({impact}: Pick<Preview, 'impact'>) {
+function LedgerRow({trial}: {trial: TrialResult}) {
+  const difference = Number(trial.new_value) - Number(trial.previous_value)
+  const change = difference.toLocaleString('zh-CN', {maximumSignificantDigits: 15, signDisplay: 'exceptZero'})
+  return <div className="space-y-1 py-1">
+    <p className="font-medium">试算与台账一致 · {trial.date_from ? trial.date_from + ' 至 ' + trial.date_to : '不限定日期'}</p>
+    <p>原值 {trial.previous_value} · 新值 {trial.new_value} · 差额 {change} · 台账 {trial.expected_value}</p>
+  </div>
+}
+
+export function Impact({impact}: Pick<Preview, 'impact'>) {
   if (impact.scope === 'metric') return <p>关联监测 {impact.watches} 项、归因方案 {impact.plans} 项、其他指标 {impact.metrics} 项，另有 {impact.pinned} 处固定版本引用。</p>
   if (impact.scope === 'workflow') return <p>所在工作流版本共关联 {impact.answers} 次回答、{impact.exports} 次导出、{impact.schedules} 个定时任务、{impact.apps} 个应用。统计范围包含同版本的其他口径。{impact.truncated && '仅显示部分记录。'}</p>
   return <p>你的权限仅可核对这份口径，其他关联资产的使用情况请联系维护者。</p>
@@ -56,6 +62,7 @@ export function DefinitionMaintenance({initial, sourceIds, onBack}: {
   const [previous, setPrevious] = useState<Record<string, string | undefined>>({})
   const adopted = Object.keys(previous)
   const [trial, setTrial] = useState<Trial>({expected_value: ''})
+  const [samples, setSamples] = useState<Trial[]>([])
   const [reason, setReason] = useState('')
   const [review, setReview] = useState<{draft: Draft; result: Preview}>()
   const [busy, setBusy] = useState(false)
@@ -88,6 +95,7 @@ export function DefinitionMaintenance({initial, sourceIds, onBack}: {
         receive(undefined)
         setPrevious({})
         setTrial({expected_value: ''})
+        setSamples([])
         setReason('')
         setNotice(success)
       }
@@ -97,8 +105,10 @@ export function DefinitionMaintenance({initial, sourceIds, onBack}: {
   const current = state?.current
   const rules = Object.keys(state?.options ?? {})
   const changingRules = rules.some(key => key in edits)
+  const prior = state?.history.find(d => d.trial?.date_from)?.trial
+  const checks = {trial, ...(samples.length ? {samples} : {})}
   const undo = (id: string) => perform('preview', {restore_id: id, reason,
-    trial: state?.history.find(d => d.id === id)?.trial ? trial : undefined})
+    ...(state?.history.find(d => d.id === id)?.trial ? checks : {})})
   const update = (key: string, value: string) => {
     const next = {...edits, [key]: value}
     if (state?.options[key]?.some(o => o.value === value && o.current)) delete next[key]
@@ -195,16 +205,32 @@ export function DefinitionMaintenance({initial, sourceIds, onBack}: {
             {(changingRules || state.history.some(d => d.can_restore && d.trial)) && <>
               {changingRules && <p>未重新填写的场景、示例和补充用途将随旧规则归档，负责人保留。请核对原始说明是否仍适用。</p>}
               <p>修改或撤销计算规则前，请从独立业务台账填写目标规则下的数值。核对不一致不能发布。</p>
-              <div className="grid gap-2 sm:grid-cols-3">
+              {[trial, ...samples].map((row, index) => {
+                const edit = (changes: Partial<Trial>) => index === 0 ? setTrial({...trial, ...changes}) :
+                  setSamples(prev => prev.map((v, i) => i === index - 1 ? {...v, ...changes} : v))
+                return <div key={index} data-ledger-row="" className="grid gap-2 sm:grid-cols-3">
                 {state.dated && <>
-                  <label>核对开始日期<input className={input} type="date" value={trial.date_from ?? ''}
-                    onChange={e => setTrial({...trial, date_from: e.target.value})}/></label>
-                  <label>核对结束日期<input className={input} type="date" value={trial.date_to ?? ''}
-                    onChange={e => setTrial({...trial, date_to: e.target.value})}/></label>
+                  <label>核对开始日期<input className={input} type="date" value={row.date_from ?? ''}
+                    onChange={e => edit({date_from: e.target.value})}/></label>
+                  <label>核对结束日期<input className={input} type="date" value={row.date_to ?? ''}
+                    onChange={e => edit({date_to: e.target.value})}/></label>
                 </>}
-                <label>台账核对值<input className={input} inputMode="decimal" value={trial.expected_value}
-                  onChange={e => setTrial({...trial, expected_value: e.target.value})}/></label>
-              </div>
+                <label>台账核对值<input className={input} inputMode="decimal" value={row.expected_value}
+                  onChange={e => edit({expected_value: e.target.value})}/></label>
+                {index > 0 && <button className="btn btn-xs" type="button"
+                  onClick={() => setSamples(samples.filter((_, i) => i !== index - 1))}>移除第 {index + 1} 份台账</button>}
+              </div>})}
+              {state.dated && <div className="flex flex-wrap gap-2">
+                <button type="button" className="btn btn-xs" disabled={samples.length >= 11}
+                  onClick={() => setSamples([...samples, {expected_value: ''}])}>添加核对期间</button>
+                {prior && !samples.length && !trial.date_from && !trial.date_to && !trial.expected_value &&
+                  <button type="button" className="btn btn-xs" onClick={() => {
+                    const [first, ...rest] = [prior, ...prior.samples ?? []].map(({date_from, date_to}) =>
+                      ({date_from, date_to, expected_value: ''}))
+                    setTrial(first)
+                    setSamples(rest)
+                  }}>沿用上次核对日期</button>}
+              </div>}
             </>}
           </div> : <p className="text-dim">此处仅支持说明维护。要改取数规则，请联系指标维护者或从原建模、工作流发布入口核对。</p>}
           <label className="block">修改、退回或撤销原因
@@ -212,7 +238,7 @@ export function DefinitionMaintenance({initial, sourceIds, onBack}: {
           </label>
           <div className="flex flex-wrap gap-2">
             <button type="button" className="btn btn-primary btn-sm" disabled={!reason.trim()}
-              onClick={() => perform('preview', {changes: edits, reason, trial: changingRules ? trial : undefined,
+              onClick={() => perform('preview', {changes: edits, reason, ...(changingRules ? checks : {}),
                 ...(adopted.length ? {adopted, suggestion_id: suggestion?.suggestion_id} : {})})}>{changingRules ? '试算并预览' : '预览修改'}</button>
             {state.restore_id && <button type="button" className="btn btn-sm" disabled={!reason.trim()}
               onClick={() => undo(state.restore_id)}>预览撤销上次发布</button>}

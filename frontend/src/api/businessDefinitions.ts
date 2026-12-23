@@ -55,7 +55,8 @@ export type Changes = Record<string, {before: string; after: string}>
 export const ruleFields: Edits = { population: '统计范围', aggregation: '汇总方式' }
 export type Options = Record<string, {value: string; label: string; current: boolean}[]>
 export type Trial = {date_from?: string; date_to?: string; expected_value: string}
-export type TrialResult = Trial & {previous_value: string | number; new_value: string | number}
+type LedgerResult = Trial & {previous_value: string | number; new_value: string | number}
+export type TrialResult = LedgerResult & {samples?: LedgerResult[]}
 export type Suggestion = {
   suggestion_id: string; changes: Edits; reasons: Edits; citations: Edits; questions: string[]
   audit: {model_name: string; is_real_llm: boolean}
@@ -84,7 +85,7 @@ export type Preview = {
 }
 export type Draft = {
   message?: string; suggestion_id?: string; adopted?: string[]
-  trial?: Trial; changes?: Edits; reason?: string; proposal_id?: string; restore_id?: string; receipt?: string
+  trial?: Trial; samples?: Trial[]; changes?: Edits; reason?: string; proposal_id?: string; restore_id?: string; receipt?: string
 }
 export function maintain<T>(ref: string, datasource_ids: string[], action: string, draft: Draft = {}) {
   return post<T>('/chat/definitions/maintenance', {ref, datasource_ids, action, ...draft})

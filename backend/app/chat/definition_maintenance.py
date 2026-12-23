@@ -38,6 +38,7 @@ class Request(BaseModel):
     model_config = ConfigDict(extra="forbid")
     datasource_ids: list[str] = Field(default_factory=list)
     trial: Trial | None = None
+    samples: list[Trial] = Field(default_factory=list, max_length=11)
     ref: str = Field(max_length=64)
     action: Literal["state", "suggest", "preview", "publish", "submit", "withdraw", "reject"]
     changes: dict[str, str] = Field(default_factory=dict, max_length=8)
@@ -183,7 +184,7 @@ def _changes(entry: Entry, current: dict, requested: dict[str, str]) -> tuple[di
 
 async def _trial(session: AsyncSession, entry: Entry, req: Request, rules: dict, delta: dict) -> dict:
     if not rules:
-        if req.trial:
+        if req.trial or req.samples:
             raise HTTPException(422, "业务说明无需试算，请重新核对修改内容。")
         return {}
     if deps.restricted():
@@ -203,10 +204,29 @@ async def _trial(session: AsyncSession, entry: Entry, req: Request, rules: dict,
             raise HTTPException(409, "此规则已生效或不再可用，请重新核对。")
         delta[key] = {"before": old["label"], "after": new["label"]}
         inverse[key] = old["value"]
-    values = req.trial.model_dump()
-    result = await metric_maintenance.preview(session, entry.metric, rules, values)
-    return dict(rule_context=context, inverse=inverse, review_id=result["review_id"],
-                trial={**values, "previous_value": result["previous_value"], "new_value": result["new_value"]})
+    periods = [req.trial, *req.samples]
+    windows = {(t.date_from, t.date_to) for t in periods}
+    if len(windows) != len(periods) or (req.samples and not entry.metric.date_column):
+        raise HTTPException(422, "请勿重复核对同一期间，无业务日期的指标只核对一次。")
+    evidence, receipts = [], []
+    for index, sample in enumerate(periods, 1):
+        values = sample.model_dump()
+        try:
+            result = await metric_maintenance.preview(session, entry.metric, rules, values)
+        except MetricInvalid as exc:
+            if not req.samples:
+                raise
+            message = exc.message if exc.field == "expected_value" else "请核对日期范围和数据。"
+            raise HTTPException(422, f"第 {index} 份台账核对失败。{message}") from None
+        receipts.append(result["review_id"])
+        evidence.append({**values, "previous_value": result["previous_value"], "new_value": result["new_value"]})
+    primary = evidence[0]
+    if req.samples:
+        primary["samples"] = evidence[1:]
+    # The existing metric update validates the primary receipt again. The outer
+    # receipt covers every sample, including its dependencies and source version.
+    return dict(rule_context=context, inverse=inverse, review_id=receipts[0], trial=primary,
+                **({"sample_receipts": receipts[1:]} if req.samples else {}))
 
 
 async def handle(session: AsyncSession, req: Request, actor: str | None) -> dict:

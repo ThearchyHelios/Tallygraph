@@ -15,3 +15,9 @@ Inspect both the saved draft and the newly created version. Saving a draft does 
 The directory and new question records distinguish independently maintained metrics, modeling publications and workflow measures. A release can be published or governed. Legacy releases may have an unknown level. Equal names do not imply equivalent rules. A workflow card can supply several measures to the authorized directory.
 
 Readers see authorized descriptions. Recheck scope before sharing. Maintainers can inspect authorized destinations and usage. Select a report and an independent metric with the same name in turn. Retry each question and verify its source, edition and number evidence.
+
+## Checking multiple periods before changing a calculation
+
+When editing an independent metric, add another period after the first ledger sample. A dated metric accepts up to twelve distinct date ranges. An undated metric uses one overall value. Dates can be reused, but enter fresh expectations from an independent source. Guidance-only changes require no calculation.
+
+Enter an incorrect second expectation and check that publication is blocked with the failing sample identified. Correct it and compare old, new and expected values for every range. Confirmation reruns all samples. Changed periods, dependencies or source data may require another review. Reversals also require values for the restored rule. Existing single-period records remain readable.
