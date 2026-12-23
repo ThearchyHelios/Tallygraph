@@ -163,3 +163,9 @@ Confirming or verifying a draft keeps the previous publication available when ch
 ## Find older watches and retain the selected record
 
 Load older items in My watches. Switching filters clears stale details, and late responses cannot replace a more recent selection. Retail, subscriptions and support each exercise fifty-three accessible watches created at the same instant and an inaccessible one. Checks cover empty results, editing across pages and the selected row after a save.
+
+## Separate checked numbers from unverified explanations
+
+After a multi-metric answer, choose the metric below the answer and confirm the two comparison dates. An observation-only result reports the two readings without claiming an anomaly verdict or verified causes. Readers can open the corresponding check within their permissions.
+
+The live-provider test `backend/tests/live_business_questions.py` uses isolated data and a real browser. It verifies a deep question, a fast follow-up, query evidence, selection of the second metric, refresh and access to the check. It requires a frontend build, browser and configured local model relay. The ordinary suite alone does not exercise this test.

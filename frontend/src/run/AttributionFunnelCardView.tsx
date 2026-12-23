@@ -77,6 +77,22 @@ export function AttributionFunnelCard({
     if (highlighted) setReportOpen(true)
   }, [highlighted])
 
+  if (tree.evidence_status === 'observation_only') {
+    return <section className="w-full min-w-0 space-y-2 break-words rounded-md border bg-elev p-3 text-xs"
+      data-attribution-funnel-card={tree.alias} data-attribution-highlighted={highlighted ? 'true' : undefined}
+      data-observation-only="">
+      <h3 className="flex flex-wrap items-center gap-2 font-semibold">
+        两期对比 · {tree.metric_name}
+        <span className="rounded bg-soft px-1.5 py-0.5 text-dim">仅供观察</span>
+      </h3>
+      {tree.summary_markdown ? <Markdown text={tree.summary_markdown} dense /> :
+        <p>对比 {tree.base_period} 与 {tree.target_period}，目前缺少独立核验。</p>}
+      <p>现有依据不足以确认这次变化是否异常，也无法确认原因。</p>
+      {tree.attribution_run_id && <Link className="btn btn-xs" data-attribution-open-run=""
+        to={'/monitoring/checks/' + encodeURIComponent(tree.attribution_run_id)}>查看检查依据</Link>}
+    </section>
+  }
+
   const l0 = (tree.stages?.l0_gate ?? {}) as Record<string, unknown>
   const l1 = (tree.stages?.l1_factors ?? {}) as Record<string, unknown>
   const l2 = (tree.stages?.l2_entities ?? {}) as Record<string, unknown>
@@ -118,7 +134,7 @@ export function AttributionFunnelCard({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1.5 font-semibold text-fg">
           <Network size={14} className="text-[var(--accent)]" aria-hidden />
-          <span>多级漏斗异动归因结果（{tree.metric_name || tree.metric_key}）</span>
+          <span>变化原因分析（{tree.metric_name || tree.metric_key}）</span>
           {highlighted && (
             <span className="rounded-full bg-accent-soft/30 px-1.5 py-0.5 text-2xs font-medium text-[var(--accent)]">
               刚刚完成
@@ -160,12 +176,12 @@ export function AttributionFunnelCard({
           )}
           {tree.attribution_run_id && (
             <Link
-              to={`/runs/${tree.attribution_run_id}`}
+              to={canOpenDecision ? '/runs/' + tree.attribution_run_id : '/monitoring/checks/' + tree.attribution_run_id}
               className="inline-flex items-center gap-1 rounded border bg-panel px-1.5 py-0.5 font-medium text-fg hover:bg-hover"
-              title="前往记录页核验 SHA-256 证据清单并导出离线可验真报告"
+              title={canOpenDecision ? '前往记录页核验证据清单并导出报告' : '查看本次检查的依据和适用范围'}
               data-attribution-open-run=""
             >
-              打开可验证报告与导出 <ExternalLink size={10} aria-hidden />
+              {canOpenDecision ? '打开可验证报告与导出' : '查看检查依据'} <ExternalLink size={10} aria-hidden />
             </Link>
           )}
           {canOpenDecision && (

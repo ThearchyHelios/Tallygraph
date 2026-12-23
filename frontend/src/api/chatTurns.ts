@@ -135,6 +135,7 @@ export interface TurnAttributionQualityWarning {
 }
 
 export interface TurnAttributionTreeItem {
+  evidence_status?: string
   alias: string
   artifact?: string
   attribution_run_id?: string

@@ -329,6 +329,10 @@ export function ChatTurnAttributionBar({
         const cardKey = `${finalTree.metric_key}:${finalTree.used_unconfirmed_topology ? 'exp' : 'gov'}`
         revealAttributionCard(cardKey)
         const runId = finalTree.attribution_run_id || res?.attribution_run_id
+        if (finalTree.evidence_status === 'observation_only') {
+          toast.info('已更新两期对比。缺少独立核验，结果仅供观察。')
+          return
+        }
         const verdictText = formatVerdictLabel(finalTree.stages?.l0_gate?.verdict_code ?? finalTree.verdict)
         const prefix = opts.allowProposed
           ? '临时试探归因已完成'
@@ -339,8 +343,8 @@ export function ChatTurnAttributionBar({
           ...(runId
             ? {
                 action: {
-                  label: '打开可验证报告',
-                  onClick: () => navigate(`/runs/${runId}`),
+                  label: builder ? '打开可验证报告' : '查看检查依据',
+                  onClick: () => navigate((builder ? '/runs/' : '/monitoring/checks/') + encodeURIComponent(runId)),
                 },
               }
             : {}),
@@ -349,7 +353,7 @@ export function ChatTurnAttributionBar({
         toast.ok('异动归因已完成，已更新本轮结果')
       }
     },
-    [loadContext, navigate, revealAttributionCard],
+    [builder, loadContext, navigate, revealAttributionCard],
   )
 
   useAttachPlatformJob<{
@@ -449,7 +453,7 @@ export function ChatTurnAttributionBar({
 
     setMenuOpen(false)
     setTaskRunning(key, {
-      message: opts.forceDrill ? '正在忽略门禁强制下钻拆因…' : '正在执行多级漏斗异动归因…',
+      message: opts.forceDrill ? '正在忽略门禁强制下钻拆因…' : '正在排查变化原因…',
       progressPct: 10,
       metricLabel,
       scopeLabel: scopeText,
@@ -469,7 +473,7 @@ export function ChatTurnAttributionBar({
       setTaskRunning(key, {
         jobId: job.job_id,
         progressPct: job.progress_pct,
-        message: job.phase || '正在执行多级漏斗异动归因…',
+        message: job.phase || '正在排查变化原因…',
         metricLabel,
         scopeLabel: scopeText,
       })
@@ -609,7 +613,60 @@ export function ChatTurnAttributionBar({
   const activeAttrRun = runningMap.attribute ?? runningMap.preview ?? null
   const activeAttrKey: ActionKey | null = runningMap.attribute ? 'attribute' : runningMap.preview ? 'preview' : null
 
-  if (!trees.length && !audits.length && !decisions.length && !showHintBanner && !showToolkitBar) return null
+  if (!trees.length && !audits.length && !decisions.length && !showHintBanner && !showToolkitBar && (readOnly || !ctx.comparison?.reason)) return null
+
+  const chooseInline = Boolean(ctx.comparison?.target_period && availableMetrics.length > 1)
+  const showMenu = (builder && ctx.has_queries) || (!chooseInline && availableMetrics.length > 0)
+  const controls = availableMetrics.length > 0 && (
+    <div className="min-w-0 space-y-1.5 rounded border bg-panel/60 px-2 py-1.5 text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="font-medium text-fg">排查变化原因</span>
+        <button
+          type="button"
+          className="btn btn-xs btn-primary"
+          disabled={Boolean(runningMap.attribute) || !selectedMetricKey}
+          onClick={() => void runAttribution(false)}
+          data-chat-run-attribution=""
+        >
+          <Network size={11} aria-hidden /> 开始排查
+        </button>
+      </div>
+      {ctx.comparison?.target_period && (
+        <p className="text-xs">对比 {ctx.comparison.base_period} → {ctx.comparison.target_period}</p>
+      )}
+      {availableMetrics.length > 1 || !ctx.candidate_metric ? (
+        <select
+          aria-label="选择归因口径指标"
+          className="field w-full text-2xs"
+          value={selectedMetricKey}
+          onChange={(e) => setSelectedMetricKey(e.target.value)}
+        >
+          <option value="">请选择归因指标</option>
+          {availableMetrics.map((m) => (
+            <option key={m.key} value={m.key}>
+              {m.name}{availableMetrics.some(x => x.name === m.name && x.key !== m.key) ? '（' + m.key + '）' : ''}
+            </option>
+          ))}
+        </select>
+      ) : (
+        <div className="text-2xs text-dim">目标口径：{availableMetrics[0].name}</div>
+      )}
+      {detectedScope && (
+        <label className="flex cursor-pointer items-start gap-1.5 text-2xs text-dim" data-chat-attribution-scope-toggle="">
+          <input
+            type="checkbox"
+            className="mt-0.5"
+            checked={useTurnScope}
+            onChange={(e) => setUseTurnScope(e.target.checked)}
+          />
+          <span>
+            限定当前对象：<strong className="text-fg">{detectedScope}</strong>
+            （取消则按全量口径）
+          </span>
+        </label>
+      )}
+    </div>
+  )
 
   return (
     <div className="w-full basis-full space-y-2" data-chat-turn-attribution={turnId}>
@@ -646,6 +703,8 @@ export function ChatTurnAttributionBar({
           <button type="button" className="btn btn-xs btn-primary" disabled={Boolean(runningMap.attribute)}
             onClick={() => void runAttribution(false, ctx.candidate_metric?.key)} data-diagnose-answer="">排查变化原因</button>
         </div>}
+      {!readOnly && chooseInline && controls}
+      {!readOnly && ctx.comparison?.reason && <p className="p-2 text-xs text-dim">{ctx.comparison.reason}</p>}
       {/* 2.5 运行中的归因内联进度卡片（点「开始」后原地可见进度，完成后自动切换为完整归因报告卡片） */}
       {activeAttrRun && activeAttrKey && (
         <div
@@ -656,7 +715,7 @@ export function ChatTurnAttributionBar({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-1.5 font-medium text-fg">
               <Spinner size={13} />
-              <span>正在执行多级漏斗异动归因{activeAttrRun.metricLabel ? `（${activeAttrRun.metricLabel}）` : ''}</span>
+              <span>正在排查变化原因{activeAttrRun.metricLabel ? `（${activeAttrRun.metricLabel}）` : ''}</span>
               {activeAttrRun.scopeLabel && (
                 <span className="rounded border bg-panel px-1.5 py-0.5 text-2xs font-normal text-dim">
                   范围：{activeAttrRun.scopeLabel}
@@ -801,7 +860,7 @@ export function ChatTurnAttributionBar({
           ) : null}
 
           {/* 收纳式「核验与延伸」下拉面板：将术语操作组织为清晰的场景菜单 */}
-          <div className="relative" ref={menuRef}>
+          {showMenu && <div className="relative max-sm:w-full" ref={menuRef}>
             <button
               type="button"
               className="btn btn-xs btn-ghost"
@@ -818,7 +877,7 @@ export function ChatTurnAttributionBar({
             {menuOpen && (
               <div
                 role="menu"
-                className="absolute bottom-full left-0 z-30 mb-1.5 w-72 rounded-md border bg-elev p-1.5 text-xs shadow-lg"
+                className="absolute bottom-full left-0 z-30 mb-1.5 max-h-[60dvh] w-72 overflow-y-auto max-sm:w-full rounded-md border bg-elev p-1.5 text-xs shadow-lg"
                 data-chat-turn-toolkit-menu=""
               >
                 {builder && ctx.has_queries && (
@@ -876,56 +935,8 @@ export function ChatTurnAttributionBar({
                 )}
 
                 <div className={`space-y-1 ${builder && ctx.has_queries ? 'border-t pt-1.5' : ''}`}>
-                  <div className="px-2 py-0.5 text-2xs font-semibold text-faint">深入归因与决策推演</div>
-                  {ctx.comparison?.reason && <p className="p-2 text-xs text-dim">{ctx.comparison.reason}</p>}
-                  {availableMetrics.length > 0 && (
-                    <div className="space-y-1.5 rounded bg-panel/60 px-2 py-1.5">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-medium text-fg">异动归因下钻</span>
-                        <button
-                          type="button"
-                          className="btn btn-xs btn-primary"
-                          disabled={Boolean(runningMap.attribute) || !selectedMetricKey}
-                          onClick={() => void runAttribution(false)}
-                          data-chat-run-attribution=""
-                        >
-                          <Network size={11} aria-hidden /> 开始
-                        </button>
-                      </div>
-                      {ctx.comparison?.target_period && (
-                        <p className="text-xs">对比 {ctx.comparison.base_period} → {ctx.comparison.target_period}</p>
-                      )}
-                      {availableMetrics.length > 1 || !ctx.candidate_metric ? (
-                        <select
-                          aria-label="选择归因口径指标"
-                          className="field w-full text-2xs"
-                          value={selectedMetricKey}
-                          onChange={(e) => setSelectedMetricKey(e.target.value)}
-                        >
-                          <option value="">请选择归因指标</option>
-                          {availableMetrics.map((m) => (
-                            <option key={m.key} value={m.key}>{m.name}（{m.key}）</option>
-                          ))}
-                        </select>
-                      ) : (
-                        <div className="text-2xs text-dim">目标口径：{availableMetrics[0].name}</div>
-                      )}
-                      {detectedScope && (
-                        <label className="flex cursor-pointer items-start gap-1.5 text-2xs text-dim" data-chat-attribution-scope-toggle="">
-                          <input
-                            type="checkbox"
-                            className="mt-0.5"
-                            checked={useTurnScope}
-                            onChange={(e) => setUseTurnScope(e.target.checked)}
-                          />
-                          <span>
-                            限定当前对象：<strong className="text-fg">{detectedScope}</strong>
-                            （取消则按全量口径）
-                          </span>
-                        </label>
-                      )}
-                    </div>
-                  )}
+                  <div className="px-2 py-0.5 text-2xs font-semibold text-faint">{builder ? '核验与复用' : '选择要分析的指标'}</div>
+                  {!chooseInline && controls}
 
                   {builder && ctx.has_queries && (
                     <button
@@ -946,7 +957,7 @@ export function ChatTurnAttributionBar({
                 </div>
               </div>
             )}
-          </div>
+          </div>}
         </div>
       )}
 
