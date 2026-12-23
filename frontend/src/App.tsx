@@ -59,16 +59,6 @@ const NewAppStart = lazy(() => import('./pages/blueprints/NewAppStart').then((mo
 const BlueprintPage = lazy(() => import('./pages/blueprints/BlueprintPage').then((module) => ({ default: module.BlueprintPage })))
 const LoginPage = lazy(() => import('./pages/LoginPage').then((module) => ({ default: module.LoginPage })))
 const SharePage = lazy(() => import('./pages/apps/SharePage').then((module) => ({ default: module.SharePage })))
-const LazyShellOverlays = lazy(() => import('./components/CommandPalette').then((m) => ({
-  default: function Overlays() {
-    return (
-      <>
-        <m.CommandPalette />
-        <m.ShortcutHelp />
-      </>
-    )
-  },
-})))
 
 /** 启动时认人（/auth/me）最多等多久再取目录 */
 const AUTH_WAIT_MS = 2500
@@ -186,7 +176,8 @@ async function loadShellComponent(): Promise<{ default: ComponentType }> {
     import('./api/client'),
     import('./pages/blueprints/shared'),
     import('./components/Logo'),
-    import('./components/shellCommands'),
+    // 注册键盘快捷键时搜索框也要能立即挂载，首次打开期间输入的字不能落到旧页面。
+    import('./components/CommandPalette'),
     import('./lib/theme'),
     import('./lib/notify'),
     import('./lib/leave'),
@@ -199,8 +190,8 @@ async function loadShellComponent(): Promise<{ default: ComponentType }> {
   const { personalAppsOn } = sharedMod
   const { Logo } = logoMod
   const {
-    PAGES, flushThemePref, openShortcutHelp, toggleCommandPalette, toggleNotify,
-    toggleTheme, usePages, useShellOverlay, useTheme, visiblePages, waitedFor,
+    CommandPalette, ShortcutHelp, PAGES, flushThemePref, openShortcutHelp, toggleCommandPalette, toggleNotify,
+    toggleTheme, usePages, useTheme, visiblePages, waitedFor,
   } = shellCommandsMod
   const { applyTheme, normalizeTheme } = themeMod
   const { composeTitle, flagAttention, notifyInBackground, notifySupported, paintFavicon, useSignals } = notifyMod
@@ -385,25 +376,12 @@ async function loadShellComponent(): Promise<{ default: ComponentType }> {
           </div>
         </main>
 
-        <ShellOverlays />
+        <CommandPalette />
+        <ShortcutHelp />
         <ShellKeys />
         <Suspense fallback={null}><LazyShellSignals /></Suspense>
         <LeaveBlocker />
       </div>
-    )
-  }
-
-  function ShellOverlays() {
-    const open = useShellOverlay()
-    const [everOpened, setEverOpened] = useState(false)
-    useEffect(() => {
-      if (open) setEverOpened(true)
-    }, [open])
-    if (!open && !everOpened) return null
-    return (
-      <Suspense fallback={null}>
-        <LazyShellOverlays />
-      </Suspense>
     )
   }
 

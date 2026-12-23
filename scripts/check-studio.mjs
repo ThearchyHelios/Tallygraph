@@ -2097,6 +2097,20 @@ await section('有未保存改动时换工作流：换页之前问，只问一�
   const ask = page.getByRole('dialog').filter({ hasText: '未保存的改动' })
   const here = () => new URL(page.url()).pathname
   const wfId = () => S(page, () => window.__studio.getState().workflow?.id)
+  // 快捷键后立即输入，不能等搜索框出现再输，否则会漏掉首次加载时丢字、回车打开默认待办。
+  const openTeam = async () => {
+    await page.keyboard.press(`${MOD}+k`)
+    await page.keyboard.type(FAKES['st-team'].name)
+    const target = await page.evaluate(() => {
+      const field = document.querySelector('[data-command-palette] input[role=combobox]')
+      const selected = document.querySelector('[data-command-palette] [aria-selected=true]')
+      return { focused: field === document.activeElement, query: field?.value, id: selected?.dataset.command }
+    })
+    check('快捷键后立即输入完整工作流名，回车前已选中目标工作流',
+      target.focused && target.query === FAKES['st-team'].name && target.id === 'wf:st-team',
+      JSON.stringify(target))
+    await page.keyboard.press('Enter')
+  }
   const pick = async (name) => {
     await page.locator('button[title^="切换、新建"]').click()
     await page.waitForTimeout(250)
@@ -2138,11 +2152,7 @@ await section('有未保存改动时换工作流：换页之前问，只问一�
   await page.waitForTimeout(500)
   check('去别的页不问', await ask.count() === 0 && here() === '/runs', here())
   // 从别的页打开另一张工作流（⌘K）：同样先问，取消就留在记录页，地址不先跳
-  await page.keyboard.press(`${MOD}+k`)
-  await page.waitForTimeout(300)
-  await page.keyboard.type('__studio_check_team__')
-  await page.waitForTimeout(300)
-  await page.keyboard.press('Enter')
+  await openTeam()
   await ask.waitFor({ timeout: 3000 }).catch(() => {})
   check('从别的页打开另一张：跳之前先问', await ask.count() === 1 && here() === '/runs', here())
   await ask.getByRole('button', { name: '取消' }).click({ timeout: 2000 }).catch(() => {})
@@ -2187,11 +2197,7 @@ await section('有未保存改动时换工作流：换页之前问，只问一�
   await scribble()
   await page.waitForTimeout(150)
   await toRuns()
-  await page.keyboard.press(`${MOD}+k`)
-  await page.waitForTimeout(300)
-  await page.keyboard.type('__studio_check_team__')
-  await page.waitForTimeout(300)
-  await page.keyboard.press('Enter')
+  await openTeam()
   await ask.waitFor({ timeout: 3000 }).catch(() => {})
   check('⌘K 从记录页打开：问的时候还在记录页', await ask.count() === 1 && here() === '/runs', here())
   await ask.getByRole('button', { name: '放弃并切换' }).click({ timeout: 2000 }).catch(() => {})

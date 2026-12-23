@@ -83,7 +83,6 @@ export const closeCommandPalette = () => useShell.setState({ palette: false })
 export const toggleCommandPalette = () => useShell.setState((s) => ({ palette: !s.palette, help: false }))
 export const openShortcutHelp = () => useShell.setState({ help: true, palette: false })
 export const closeShortcutHelp = () => useShell.setState({ help: false })
-export const useShellOverlay = () => useShell((s) => s.palette || s.help)
 
 // -------------------------------------------------------------------------
 // 命令：导航和面板共用

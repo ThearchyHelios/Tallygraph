@@ -13,7 +13,6 @@ import { hasPendingApproval, useCatalog } from '../store/catalog'
 import { atLeast, useAuth } from '../store/auth'
 import { useBackgroundTasks } from '../store/backgroundTasks'
 import { useConversations } from '../store/conversations'
-import { createWorkflow } from '../canvas/WorkflowPicker'
 import { Kbd, Modal, StatusBadge, isComposing } from './ui'
 import { Logo } from './Logo'
 import { isMac } from '../lib/keys'
@@ -34,6 +33,7 @@ export * from './shellCommands'
 /** 先问离开，再问名字、建工作流 */
 async function newWorkflow(navigate: NavigateFunction): Promise<void> {
   if (!(await canLeave())) return
+  const { createWorkflow } = await import('../canvas/WorkflowPicker')
   await createWorkflow((to, opts) => navigate(to, leavePass(opts)), () => useCatalog.getState().refresh())
 }
 
@@ -125,7 +125,6 @@ function PaletteView() {
   const [opener] = useState(() => (document.activeElement instanceof HTMLElement ? document.activeElement : null))
 
   useEffect(() => {
-    inputRef.current?.focus()
     return () => {
       // 焦点还给打开前的那个元素；选中的命令已经把焦点带去别处（跳了页、开了弹窗）就不抢。
       // 别的模态框开着时也不还：焦点该在它里面，还给 opener 就落到了它外面
@@ -406,6 +405,7 @@ function PaletteView() {
           <Search size={16} className="shrink-0 text-faint" aria-hidden />
           <input
             ref={inputRef}
+            autoFocus
             role="combobox"
             aria-expanded="true"
             aria-controls={listId}
