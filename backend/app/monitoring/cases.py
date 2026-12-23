@@ -135,9 +135,11 @@ async def queue(session, principal):
         try:
             inc, source = await resolve_source(session, incident_id, principal)
         except HTTPException:
-            continue
-        if inc.state != "closed":
-            sources.append({**source, "title": inc.summary_title, "expected_revision": inc.revision})
+            # Previously reviewed diagnoses have independent evidence checks.
+            pass
+        else:
+            if inc.state not in ("closed", "rejected"):
+                sources.append({**source, "title": inc.summary_title, "expected_revision": inc.revision})
         cases = await session.scalars(latest().where(CaseRevision.incident_id == incident_id))
         for case in cases:
             try:
@@ -182,7 +184,7 @@ async def create_draft(session, principal, incident_id, payload, key):
     prior, request = await receipt(session, principal, source["boundary"], "review", incident_id, key, payload)
     if prior:
         return project(prior)
-    if inc.revision != payload.expected_revision or inc.state == "closed":
+    if inc.revision != payload.expected_revision or inc.state in ("closed", "rejected"):
         raise conflict()
     reasons = dictionary()
     if ((not payload.reason_codes and payload.verdict not in ("uncertain", "invalid_data"))

@@ -661,6 +661,7 @@ def _column_ddl(dialect: Any, table: str, column: str, ddl: str) -> str:
 def _migrate(conn) -> None:  # pragma: no cover - 同步回调
     """给老库补列、补索引。已有的列和索引按 inspector 认（两种库同一套），再跑一遍什么都不做。"""
     from sqlalchemy import inspect, text
+    from app.db.incident_review_upgrade import restore_rejected_incidents
 
     dialect = conn.dialect
     literals = _BOOL_LITERALS.get(dialect.name, _BOOL_LITERALS["postgresql"])
@@ -690,6 +691,7 @@ def _migrate(conn) -> None:  # pragma: no cover - 同步回调
         conn.execute(text(f"CREATE UNIQUE INDEX {name} ON {table} ({', '.join(wanted)})"
                           + (f" WHERE {where.format(**literals)}" if where else "")))
     _backfill_not_null(conn, columns)
+    restore_rejected_incidents(conn, columns)
 
 
 #: 存量库里 run_events 撞了号、这一次没建唯一索引时记下的结果（settings 表里；cluster: 开头的不是用户设置，api/settings 不列）

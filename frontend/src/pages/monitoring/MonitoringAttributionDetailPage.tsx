@@ -54,6 +54,15 @@ import {
   TrustBadge,
 } from './MonitoringCharts'
 
+const REVIEW_ACTIONS = {
+  confirm: '确认分析结论（须附证据）',
+  reject: '驳回错误解释',
+  ack: '受理 / 标记复核中',
+  resolve: '处置完成并关闭',
+  reopen: '重新打开异常',
+  close: '直接关闭事件',
+} as const
+
 const GENERIC_QUICK_QUESTIONS = [
   '其他同类对象是否存在相同问题？',
   '排除停机或外部中断因素后还有什么原因？',
@@ -144,7 +153,10 @@ function Detail({ canBuild }: { canBuild: boolean }) {
   const [qaHistory, setQaHistory] = useState<FollowUpAnswer[]>([])
 
   // Structured Human Review Form state
-  const [reviewAction, setReviewAction] = useState<'confirm' | 'reject' | 'ack' | 'resolve' | 'reopen' | 'close'>('confirm')
+  const [selectedReview, setReviewAction] = useState<keyof typeof REVIEW_ACTIONS>('confirm')
+  const reviewOptions = (Object.keys(REVIEW_ACTIONS) as Array<keyof typeof REVIEW_ACTIONS>)
+    .filter(action => incident?.allowed_actions.includes(action))
+  const reviewAction = reviewOptions.includes(selectedReview) ? selectedReview : reviewOptions[0]
   const [reviewReason, setReviewReason] = useState('')
   const [rootCauseNote, setRootCauseNote] = useState('')
   const [improvementAction, setImprovementAction] = useState('')
@@ -222,6 +234,7 @@ function Detail({ canBuild }: { canBuild: boolean }) {
         const basis = JSON.stringify([inc.revision, rep?.diagnosis_run_id, rep?.report_revision])
         if (basis !== reviewBasis.current) {
           if (reviewBasis.current !== null) toast.warn('事件或证据已更新，请重新核对后再提交。')
+          setReviewAction('confirm')
           clearReview(rep ? `run:${rep.diagnosis_run_id}` : '')
           reviewBasis.current = basis
         }
@@ -358,7 +371,7 @@ function Detail({ canBuild }: { canBuild: boolean }) {
   }
 
   const handleSubmitReview = async () => {
-    if (!incident) return
+    if (!incident || !reviewAction) return
     const refs = evidenceRefsInput
       .split(/[\n,，]+/)
       .map((s) => s.trim())
@@ -379,6 +392,7 @@ function Detail({ canBuild }: { canBuild: boolean }) {
         evidence_refs: refs,
       })
       setIncident(updated)
+      setReviewAction('confirm')
       reviewBasis.current = JSON.stringify([updated.revision, report?.diagnosis_run_id, report?.report_revision])
       setReviewReason('')
       setRootCauseNote('')
@@ -1935,22 +1949,25 @@ function Detail({ canBuild }: { canBuild: boolean }) {
                       <p className="mt-3 rounded-lg border bg-elev p-3 text-xs leading-relaxed text-dim" role="status">
                         数据更正后，该事件已无有效异常日。历史证据和复核记录保留，当前无需处置。
                       </p>
+                    ) : !reviewAction ? (
+                      <p className="mt-3 text-xs text-dim">历史记录仅供追溯，请在当前事件中继续复核。</p>
                     ) : (
                     <div className="mt-3 grid grid-cols-1 gap-2.5 text-xs">
+                      {(reviewAction === 'reject' || incident.resolution_state === 'rejected') && (
+                        <p role="status" className="text-dim">驳回仅否定本次解释。指标恢复由后续读数判定，结案需单独操作。</p>
+                      )}
                       <div className="grid grid-cols-2 gap-2">
                         <div>
                           <label className="mb-1 block text-2xs text-dim">复核动作</label>
                           <select
                             className="field"
+                            aria-label="复核动作"
                             value={reviewAction}
                             onChange={(e) => setReviewAction(e.target.value as typeof reviewAction)}
                           >
-                            <option value="confirm">确认分析结论（须附证据）</option>
-                            <option value="reject">驳回错误解释</option>
-                            <option value="ack">受理 / 标记复核中</option>
-                            <option value="resolve">处置完成并关闭</option>
-                            <option value="reopen">重新打开异常</option>
-                            <option value="close">直接关闭事件</option>
+                            {reviewOptions.map(action => (
+                              <option key={action} value={action}>{REVIEW_ACTIONS[action]}</option>
+                            ))}
                           </select>
                         </div>
                         <div className="flex items-end pb-1">

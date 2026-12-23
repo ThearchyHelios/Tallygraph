@@ -16,7 +16,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import and_, desc, or_, select, update
+from sqlalchemy import desc, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.base import new_id, utcnow
@@ -28,10 +28,15 @@ from app.db.models_monitoring import (
     MetricWatchVersion,
 )
 from app.db.portable import insert_ignore
+from app.monitoring.incident_status import (
+    OPEN_INCIDENT_STATES as OPEN_INCIDENT_STATES,
+    active_condition,
+    is_active,
+    needs_followup,
+    needs_review,
+)
 from app.monitoring.policy import RuleEvalResult
 from app.monitoring.store import MonitoringConflictError, MonitoringValidationError
-
-OPEN_INCIDENT_STATES = ("detected", "ongoing", "escalated", "pending_review", "reopened")
 
 
 def _severity_rank(sev: str) -> int:
@@ -39,12 +44,12 @@ def _severity_rank(sev: str) -> int:
 
 
 def allowed_actions_for_incident(inc: MetricIncident) -> list[str]:
-    if inc.state == "retracted":
+    if inc.state in ("retracted", "rejected"):
         return []
     if inc.state == "closed":
         return ["reopen"]
-    acts = ["ack", "confirm", "reject", "close"]
-    if inc.state in ("recovered", "confirmed", "rejected"):
+    acts = ["ack", "confirm", "reject", "resolve", "close"]
+    if inc.state in ("recovered", "confirmed") or inc.resolution_state in ("confirmed", "rejected", "inconclusive"):
         acts.append("reopen")
     return acts
 
@@ -85,6 +90,9 @@ def serialize_incident(
         "state": inc.state,
         "resolution_state": inc.resolution_state,
         "metric_recovered": bool(inc.metric_recovered),
+        "is_active": is_active(inc),
+        "needs_review": needs_review(inc),
+        "needs_followup": needs_followup(inc),
         "recovered_at": inc.recovered_at.isoformat() if inc.recovered_at else None,
         "severity": inc.severity,
         "first_observation_id": inc.first_observation_id,
@@ -167,13 +175,7 @@ async def find_open_incident(
                 MetricIncident.watch_version == version,
                 MetricIncident.scope_hash == scope_hash,
                 MetricIncident.direction == direction,
-                or_(
-                    MetricIncident.state.in_(OPEN_INCIDENT_STATES),
-                    and_(
-                        MetricIncident.state == "confirmed",
-                        MetricIncident.metric_recovered.is_(False),
-                    ),
-                ),
+                active_condition(),
             )
             .order_by(desc(MetricIncident.last_seen_at))
             .limit(1)
@@ -626,6 +628,16 @@ async def apply_incident_action(
     act = str(action or "").strip().lower()
     if act not in ("ack", "confirm", "reject", "resolve", "reopen", "close"):
         raise MonitoringValidationError(f"不支持的事件操作「{act}」", code="invalid_incident_action")
+    if inc.revision != expected_revision:
+        raise MonitoringConflictError(
+            "异常事件已被其他操作更新，请刷新修订号后重试",
+            code="revision_conflict",
+            current_revision=inc.revision,
+        )
+    if inc.state == "rejected":
+        raise MonitoringValidationError("旧版驳回记录仅供查阅，请在当前事件中复核。", code="historical_incident")
+    if inc.state == "closed" and act != "reopen":
+        raise MonitoringValidationError("该事件已关闭，继续复核前请先重开。", code="incident_closed")
 
     ev_refs = [str(r).strip() for r in (evidence_refs or []) if str(r).strip()]
     if act == "confirm" and not ev_refs:
@@ -649,7 +661,10 @@ async def apply_incident_action(
         new_state = "confirmed" if not inc.metric_recovered else "recovered"
     elif act == "reject":
         new_resolution = "rejected"
-        new_state = "rejected"
+        # A disproved explanation neither ends the episode nor reverses a recovery.
+        new_state = "recovered" if inc.metric_recovered else (
+            "escalated" if old_state == "escalated" else "pending_review"
+        )
     elif act == "resolve":
         if new_resolution == "unverified":
             new_resolution = "inconclusive"
@@ -659,7 +674,24 @@ async def apply_incident_action(
         new_state = "closed"
         closed_at = utcnow()
     elif act == "reopen":
-        new_state = "reopened"
+        if old_state == "closed" and not inc.metric_recovered:
+            # Serialize with the worker publishing the next reading in this scope.
+            await session.execute(
+                update(MetricWatch).where(MetricWatch.id == inc.watch_id)
+                .values(updated_at=MetricWatch.updated_at)
+                .execution_options(synchronize_session=False)
+            )
+            other = await find_open_incident(
+                session, watch_id=inc.watch_id, version=inc.watch_version,
+                scope_hash=inc.scope_hash, direction=inc.direction,
+            )
+            if other is not None and other.id != incident_id:
+                raise MonitoringConflictError(
+                    "同一对象已出现新的待跟踪异常，请在当前事件中复核。",
+                    code="incident_already_active", current_revision=inc.revision,
+                )
+        new_state = "recovered" if inc.metric_recovered else "reopened"
+        new_resolution = "unverified"
         closed_at = None
 
     inv_sum = dict(inc.investigation_summary or {})

@@ -54,8 +54,7 @@ async def test_resume_preserves_streak(supervisor, watch_case, outage):
     assert (inc.first_period, inc.latest_period) == (B, C)
 
 
-@pytest.mark.parametrize("reject", [False, pytest.param(True, marks=pytest.mark.xfail(
-    strict=True, raises=AssertionError, reason="M10.3.2 rejected explanation"))])
+@pytest.mark.parametrize("reject", [False, True])
 async def test_review_does_not_split_continuous_breach(supervisor, watch_case, monkeypatch, reject):
     monkeypatch.setenv("AGENTLAB_MONITORING_CASES", "1")
     await watch_case.tick(C)

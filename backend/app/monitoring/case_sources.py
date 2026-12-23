@@ -59,9 +59,13 @@ def timing(report):
 
 
 async def resolve_source(session: AsyncSession, incident_id: str, principal: deps.Principal,
-                         *, execution_principal=None) -> tuple[MetricIncident, dict[str, Any]]:
+                         *, execution_principal=None,
+                         review_run_id: str | None = None) -> tuple[MetricIncident, dict[str, Any]]:
     """Freeze only server-derived references. A label is never a boundary or object key."""
     identity(principal)
+    # New reviews target the latest diagnosis. A saved review remains tied to
+    # the exact evidence the reviewer saw, even if the breach continues.
+    diagnosis = MetricIncident.latest_diagnosis_run_id if review_run_id is None else review_run_id
     query = (
         select(MetricIncident, MetricWatchVersion, MetricObservation, SemanticMetric)
         .join(MetricWatch, MetricIncident.watch_id == MetricWatch.id)
@@ -74,7 +78,7 @@ async def resolve_source(session: AsyncSession, incident_id: str, principal: dep
         .where(
             MetricIncident.id == incident_id, MetricIncident.state != "retracted",
             MetricIncidentEvent.action == "diagnosed",
-            MetricIncidentEvent.diagnosis_run_id == MetricIncident.latest_diagnosis_run_id,
+            MetricIncidentEvent.diagnosis_run_id == diagnosis,
             MetricWatch.active_version == MetricIncident.watch_version,
             MetricWatchVersion.version == MetricIncident.watch_version,
             MetricWatchVersion.metric_key == MetricIncident.metric_key,
@@ -84,7 +88,7 @@ async def resolve_source(session: AsyncSession, incident_id: str, principal: dep
             SemanticMetric.status == "enabled", MetricObservation.watch_id == MetricWatch.id,
             MetricObservation.version == MetricWatchVersion.version, MetricObservation.is_replay.is_(False),
             MetricObservation.is_superseded.is_(False), MetricObservation.scope_hash == MetricIncident.scope_hash,
-            MetricObservation.diagnosis_run_id == MetricIncident.latest_diagnosis_run_id,
+            MetricObservation.diagnosis_run_id == diagnosis,
             MetricObservation.diagnosis_status == "completed",
         ).execution_options(populate_existing=True)
     )
@@ -130,7 +134,9 @@ async def resolve_source(session: AsyncSession, incident_id: str, principal: dep
 
 async def check_dependency(session: AsyncSession, case: CaseRevision, principal: deps.Principal,
                            *, execution_principal=None) -> None:
-    inc, source = await resolve_source(session, case.incident_id, principal, execution_principal=execution_principal)
+    inc, source = await resolve_source(session, case.incident_id, principal,
+                                       review_run_id=case.source.get("run_id"),
+                                       execution_principal=execution_principal)
     if source != case.source:
         raise conflict()
     event = await session.get(MetricIncidentEvent, case.review_ref, populate_existing=True)
