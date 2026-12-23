@@ -1729,6 +1729,7 @@ class _ListRun:
         self.ignore_keys = {k for rule in block.ignore_columns if (k := match_key(rule.header))}
         total = block.rows.total_row
         self.total_idx = next((i for i, c in enumerate(self.cols) if total and c.name == total.label_column), None)
+        self.total_key = match_key(total.pick) if total else ""
         # 穿插的小计行（ListRows.subtotals）。sub_first：上一行小计（或表头）之后第一行明细的 rowid；按组小计
         # 时 run_first / run_value 是紧挨在上面、分组列取值相同的那一段明细的首个 rowid 和取值。sub_rows：小计所在的
         # 行 → 它管的明细的 rowid（合计行的公式引用了小计格时，按它换算回明细）
@@ -1750,7 +1751,7 @@ class _ListRun:
         self.suspects: list[int] = []
         self.suspect_word: str | None = None
         self.watch_suspects = block.rows.subtotals is None and not block.rows.no_subtotals
-        #: 上一行普通明细在哪些文字、日期列（列序号，不含标签所在的首列）上有值；还没有明细时是空集
+        #: 上一行普通明细在哪些文字、日期列（工作表列号，不含标签所在的首列）上有值；还没有明细时是空集
         self.prev_filled: frozenset[int] = frozenset()
         #: 等着下一行明细确认的候选：(行号, 合计字样, 上一行明细有值、这一行空着的列)
         self.pending: list[tuple[int, str, frozenset[int]]] = []
@@ -1982,11 +1983,17 @@ class _ListRun:
         self.located = True
         self.state = "data"
         self.last_row = hb
+        # 表头确定后，每行复用列映射、主键、报错位置和识别小计所需的文字/日期列。
+        self.plan = [(col, self.colmap[i], col.name in self.grain, f"{self.where}的列「{col.name}」")
+                     for i, col in enumerate(self.cols)]
+        self._grain_c = next((c for col, c, pk, _ in self.plan if pk), self.c1)
+        self.context_columns = frozenset(c for col, c, _, _ in self.plan
+                                         if c != self.c1 and col.type in ("TEXT", "DATE"))
         # 数据行的固定列段：映射列是 value、忽略的列是 ignored_column，按列相邻合段（区域标记用，_row_spans）
         bid = self.block.id
         layout: list[Span] = []
-        for c in range(self.c1, self.c2 + 1):
-            role = "ignored_column" if c in self.ignored else "value"
+        self.data_claims = {c: "ignored_column" if c in self.ignored else "value" for c in range(self.c1, self.c2 + 1)}
+        for c, role in self.data_claims.items():
             if layout and layout[-1][2] == role:
                 layout[-1] = (layout[-1][0], c, role, bid)
             else:
@@ -1994,7 +2001,7 @@ class _ListRun:
         self.layout_data = layout
         self.layout_hidden: list[Span] = [(self.c1, self.c2, "hidden_excluded", bid)]
         self.sink.sources.append(f"{sh.sr.id}/{self.block.id}")
-        self.merges = _MergeSweep(sh.merges, self.c1, self.c2)
+        self.merges = _MergeSweep(sh.merges, self.c1, self.c2) if sh.merges else None
         sh.order.append((t, self.block.id))
         buffered, self.buffer = self.buffer, []
         for r, cells in buffered:
@@ -2098,9 +2105,13 @@ class _ListRun:
         if self.done:
             self.emit(r, cells, {}, False)
             return
-        block, eng = self.block, self.eng
+        block = self.block
         gap = r - (self.last_row + 1)
-        inb = {c: cell for c, cell in cells if self.c1 <= c <= self.c2}
+        # 网格和流式读取都按列升序，整行都在块内时不用逐格筛选。
+        if cells and self.c1 <= cells[0][0] and cells[-1][0] <= self.c2:
+            inb = dict(cells)
+        else:
+            inb = {c: cell for c, cell in cells if self.c1 <= c <= self.c2}
         if inb and self.ignored and all(c in self.ignored for c in inb):
             # 只有忽略的列有字（表下紧跟的「注：以上为初步统计」写在备注列）：这一行没有一格要导入，按空行处理，
             # 格子交给区域外（文字进回执、数字照常报）。当成数据行会凭空写进一条全是空值的记录
@@ -2139,8 +2150,7 @@ class _ListRun:
                 return
         if self.total_idx is not None:
             label = inb.get(self.colmap.get(self.total_idx, -1))
-            pick = match_key(block.rows.total_row.pick)  # type: ignore[union-attr]
-            if label is not None and match_key(_text(label.value)).startswith(pick):
+            if label is not None and match_key(_text(label.value)).startswith(self.total_key):
                 if self.watch_suspects:
                     self._settle_suspects(None)
                 self._total_row(r, inb, cells, label)
@@ -2164,14 +2174,15 @@ class _ListRun:
         为什么这么严（复核反例）：只有「标签列 + 数字列」的键值清单（「累计收入 300」「汇总调整 5」），「其余文字列
         为空」自然成立，什么也说明不了；放在最后、后面没有明细的行也不是「夹在中间」。报错了就是每期都要勾的
         确认项，按配方导入一期的无人值守运行会被它挡住。"""
-        filled = frozenset(i for i, col in enumerate(self.cols)
-                           if col.type in ("TEXT", "DATE") and (c := self.colmap.get(i)) is not None
-                           and c != self.c1 and c in inb)
-        word = self._suspect_word(inb) if self.prev_filled else None
+        filled = (self.context_columns if len(inb) == len(self.data_claims)
+                  else self.context_columns.intersection(inb))
+        # 其余文字或日期列有值时肯定是明细，免去首列的规范化和合计字样匹配。
+        word = self._suspect_word(inb) if self.prev_filled and not filled else None
         if word is not None:
             self.pending.append((r, word, self.prev_filled))
             return
-        self._settle_suspects(filled)
+        if self.pending:
+            self._settle_suspects(filled)
         self.prev_filled = filled
 
     def _settle_suspects(self, filled: frozenset[int] | None) -> None:
@@ -2220,16 +2231,6 @@ class _ListRun:
                               fix_args={"block": self.block.id, "label_column": label, "pick": word,
                                         "rows": list(self.suspects), "cells": cells[:CELLS_MAX]})
 
-    def _plan(self) -> list[tuple[Any, int, bool, str]]:
-        """每列的（列定义、所在列号、是不是主键、位置说明）：定下表头之后算一次，逐行复用。"""
-        plan = self.__dict__.get("_plan_cache")
-        if plan is None:
-            plan = [(col, self.colmap[i], col.name in self.grain, f"{self.where}的列「{col.name}」")
-                    for i, col in enumerate(self.cols)]
-            self.__dict__["_plan_cache"] = plan
-            self._grain_c = next((c for col, c, pk, _ in plan if pk), self.c1)
-        return plan
-
     def _merges_at(self, r: int, inb: dict[int, GridCell]) -> dict[int, GridCell | None]:
         """这一行碰到的合并区：不能填充的记问题（合并区里的空格不再另报为空）；fill 时给 TEXT 列返回要填的值
         （列号 → 左上格）。返回值里值为 _MERGED 的列是「已按合并单元格报过、按空值处理」。"""
@@ -2264,7 +2265,7 @@ class _ListRun:
         values: list[Any] = []
         lineage: list[tuple[str, int, int]] = []
         failed = False
-        for col, c, is_pk, where in self._plan():
+        for col, c, is_pk, where in self.plan:
             cell = inb.get(c)
             if cell is None and c in fills:
                 if fills[c] is _MERGED:
@@ -2281,14 +2282,16 @@ class _ListRun:
             lineage.append((col.name, r, c))
         if self.synth:
             values += [_PERIOD_START, _PERIOD_END]
-        ignored = self.ignored
-        claims = {c: ("ignored_column" if c in ignored else "value") for c in inb}
+        # 只认领非空格，整行填满时可以直接复用表头确定的映射。emit 只读这份映射。
+        claims = self.data_claims if len(inb) == len(self.data_claims) else {c: self.data_claims[c] for c in inb}
         self.sh.layout(r, self.layout_data)
         self.data_rows += 1
         if not failed:
             rowid = self.sink.add(values, sheet=name, at=(r, self._grain_c), cells=lineage)
             if rowid is not None:
-                self.row_rowid[r] = rowid
+                # 仅合计和小计的公式引用需要从原表行号反查 rowid，逐列溯源由 sink 独立维护。
+                if self.total_idx is not None or self.sub_idx is not None:
+                    self.row_rowid[r] = rowid
                 if self.rowid_first is None:
                     self.rowid_first = rowid
                 self.rowid_last = rowid
@@ -2705,6 +2708,13 @@ class _Engine:
         if sh.recon is not None:
             sh.recon.feed(r, len(cells))
         layout = sh.layouts.pop(r, None) if sh.layouts else None
+        # 流式路径只有一个列表块，单段 value 布局只来自 _record，其认领是本行非空格的子集。
+        # 全部认领且没有隐藏行列时，按实有格数记账，按固定列段着色（包括空格），不用逐格重建同一段。
+        if (isinstance(blocks, str) and data_row and layout and len(layout) == 1 and layout[0][2] == "value"
+                and len(claims) == len(cells) and not sh.scan.hidden_rows and not sh.scan.hidden_cols and not sh.stopped):
+            sh.roles["value"] += len(cells)
+            sh.regions.feed_spans(r, layout)
+            return
         unclaimed: list[int] = []
         hidden_excluded = 0
         for c, cell in cells:
@@ -3023,6 +3033,8 @@ class _Engine:
 
     def _hashes(self) -> dict[str, str]:
         out: dict[str, str] = {}
+        # SQLite 行元组与列表编码成相同的 JSON 数组，整次读取复用同一编码器。
+        encode_row = json.JSONEncoder(ensure_ascii=False, separators=(",", ":")).encode
         conn = _open_sqlite(self.db_path, readonly=True)  # type: ignore[arg-type]
         try:
             for name, cs in self.cols.items():
@@ -3032,7 +3044,7 @@ class _Engine:
                        f"ORDER BY {', '.join(_q(x) for x in order)}")
                 h = hashlib.sha256()
                 for row in conn.execute(sql):
-                    h.update(json.dumps(list(row), ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+                    h.update(encode_row(row).encode("utf-8"))
                     h.update(b"\n")
                 out[name] = h.hexdigest()
         finally:

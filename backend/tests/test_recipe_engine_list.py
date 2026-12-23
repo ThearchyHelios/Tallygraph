@@ -6,10 +6,13 @@ from __future__ import annotations
 
 import copy
 import datetime as dt
+import hashlib
 import io
+import json
 import os
 import sqlite3
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -766,6 +769,71 @@ def test_stream_path_matches_grid_path(tmp_path, monkeypatch):
     assert stream.ledger == grid.ledger and stream.lineage == grid.lineage
     assert stream.derived == grid.derived and stream.regions == grid.regions
     assert stream.outside_text == grid.outside_text
+
+
+def test_streamed_details_preserve_sparse_cells_subtotal_evidence_and_hash(tmp_path, monkeypatch):
+    """表头窗口以后的稠密、稀疏行交错，跨批次写入也要保留每一条明细的坐标和取值。"""
+    def edit(ws):
+        ws["A205"], ws["B205"] = "小计调整", None   # 日期有值，仍是普通明细
+        ws["A212"], ws["B212"], ws["C212"] = "小 计", None, None
+        # 上一行只填了产品，下一行只填了日期，缺的列不同
+        ws["C225"] = None
+        ws["A226"], ws["B226"], ws["C226"] = "累计", None, None
+        ws["B227"] = None
+        ws["B232"], ws["E248"] = '产品"甲"\n乙', None
+
+    book = sales_book(255, edit=edit, total=False, title=None)
+    data = list_recipe(rows={})
+    data["tables"] = [{"name": "销售"}]
+    grid = run(book, data, db=str(tmp_path / "grid.db"))
+    monkeypatch.setattr(xlsx_cells, "GRID_MAX_CELLS", 50)
+    monkeypatch.setattr(recipe_engine, "WRITE_BATCH", 17)
+    db = str(tmp_path / "stream.db")
+    stream = run(book, data, db=db)
+    assert stream.ok and replace(stream, timings={}) == replace(grid, timings={})
+    assert problem(stream, "subtotal_suspect").cells == [f"{SHEET}!A212"]
+    assert stream.ledger[0].roles == {"col_header": 5, "value": 255 * 5 - 8}
+    assert stream.ledger[0].unclaimed == 0
+    assert [(m.role, m.ref) for m in stream.regions] == [("col_header", "A3:E3"), ("value", "A4:E258")]
+    assert stream.lineage["销售"] == {
+        name: [[1, SHEET, f"{col}4", 255, "down"]]
+        for name, col in zip(("地区", "产品", "日期", "销量", "金额"), "ABCDE")
+    }
+    rows = rows_of(db, "SELECT * FROM 销售 ORDER BY 地区, 产品, 日期, 销量, 金额")
+    assert len(rows) == 255 and any(row[1] == '产品"甲"\n乙' for row in rows)
+    payload = "".join(json.dumps(list(row), ensure_ascii=False, separators=(",", ":")) + "\n" for row in rows)
+    assert stream.table_hashes == {"销售": hashlib.sha256(payload.encode()).hexdigest()}
+
+
+@pytest.mark.parametrize("case", ["outside", "hidden", "ignored"])
+def test_streamed_details_account_for_cells_outside_the_value_region(tmp_path, monkeypatch, case):
+    def edit(ws):
+        if case == "hidden":
+            ws.row_dimensions[8].hidden = True
+            ws.column_dimensions["D"].hidden = True
+        else:
+            if case == "ignored":
+                ws["F3"] = "备注"
+            ws["F8"] = "附注"
+
+    book = sales_book(10, edit=edit, total=False)
+    data = list_recipe(rows={}, extra_columns="ignore")
+    grid = run(book, data, db=str(tmp_path / "grid.db"))
+    monkeypatch.setattr(xlsx_cells, "GRID_MAX_CELLS", 10)
+    db = str(tmp_path / "stream.db")
+    stream = run(book, data, db=db)
+    assert replace(stream, timings={}) == replace(grid, timings={})
+    if case == "outside":
+        assert problem(stream, "cell_unclaimed").cells == [f"{SHEET}!F8"]
+        assert stream.ledger[0].unclaimed == 1
+    elif case == "hidden":
+        assert codes(stream) == {"hidden_rows", "hidden_cols"}
+        assert stream.hidden[SHEET]["rows"] == [8] and stream.hidden[SHEET]["cols"] == ["D"]
+    else:
+        assert stream.ok and stream.ledger[0].roles["ignored_column"] == 2
+        assert stream.ignored_columns == {"列表1": ["备注"]}
+        return
+    assert not stream.ok and not os.path.exists(db)
 
 
 def test_stream_path_layout_limits(monkeypatch):
