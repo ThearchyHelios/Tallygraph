@@ -50,11 +50,11 @@ from app.db.models_modeling import (
 )
 from app.modeling.questions import serialize_question
 from app.modeling.ratio_formulas import FACTOR_NAMES, FACTOR_SOURCE, PRIMARY_SOURCE, is_generated_ratio
-from app.modeling.transactions import staged_calculation
+from app.modeling.transactions import reserve_workspace_write, staged_calculation
 from app.modeling.verifier import evaluate_workspace_candidates, workspace_candidates
 from app.monitoring.ai_runtime import _extract_json_object, resolve_monitoring_llm
 from app.providers.usage import Meter, metering
-from app.monitoring.store import MonitoringValidationError
+from app.monitoring.store import MonitoringConflictError, MonitoringValidationError
 
 _PROMPT_INJECTION_PATTERNS = (
     re.compile(r"(?:ignore\s+previous|system\s*prompt|drop\s+table|delete\s+from|exec\s*\(|__import__|api[_-]?key)", re.IGNORECASE),
@@ -1117,6 +1117,22 @@ async def add_source_document(
     if role not in ("business_spec", "reference_answer", "data_dictionary", "supplement"):
         raise MonitoringValidationError(f"不支持的资料类型「{role}」", code="invalid_doc_role")
 
+    ver_lbl = (version_label or "v1").strip()[:32]
+
+    def matching_document(content_hash: str):
+        return select(ModelingSourceDoc).where(
+            ModelingSourceDoc.workspace_id == workspace_id,
+            ModelingSourceDoc.content_hash == content_hash,
+            ModelingSourceDoc.version_label == ver_lbl,
+        )
+
+    # A retry of the same file must not create a second attachment.
+    if raw_bytes is not None:
+        c_hash = hashlib.sha256(f"{role}:".encode("utf-8") + raw_bytes).hexdigest()
+        existing = await session.scalar(matching_document(c_hash))
+        if existing is not None:
+            return {"ok": True, "deduplicated": True, "document": serialize_source_doc(existing)}
+
     text = str(raw_text or "")
     tables: list[dict[str, Any]] = list(structured_tables or [])
     attachment_id: str | None = None
@@ -1244,25 +1260,18 @@ async def add_source_document(
 
     import json as _json
 
-    if raw_bytes is not None:
-        c_hash = hashlib.sha256(f"{role}:".encode("utf-8") + raw_bytes).hexdigest()
-    else:
+    if raw_bytes is None:
         c_hash = _sha256_text(f"{role}:{text}:{_json.dumps(tables, sort_keys=True, default=str)}")
-    ver_lbl = (version_label or "v1").strip()[:32]
     grp_key = (doc_group_key or re.sub(r"[^a-zA-Z0-9_\u4e00-\u9fff]+", "_", (title or filename or "doc").strip()).lower())[:120]
 
-    # Idempotent dedupe check
-    existing = (
-        await session.execute(
-            select(ModelingSourceDoc).where(
-                ModelingSourceDoc.workspace_id == workspace_id,
-                ModelingSourceDoc.content_hash == c_hash,
-                ModelingSourceDoc.version_label == ver_lbl,
-            )
-        )
-    ).scalar_one_or_none()
+    # Attachment parsing/storage uses its own connection. Only reserve the writer
+    # afterwards, then re-check for another upload that completed in the meantime.
+    await reserve_workspace_write(session, workspace_id)
+    existing = await session.scalar(matching_document(c_hash))
     if existing is not None:
-        return {"ok": True, "deduplicated": True, "document": serialize_source_doc(existing)}
+        result = serialize_source_doc(existing)
+        await session.commit()
+        return {"ok": True, "deduplicated": True, "document": result}
 
     doc = ModelingSourceDoc(
         id=new_id(),
@@ -1281,53 +1290,38 @@ async def add_source_document(
         parse_status="parsed",
         created_by=actor,
     )
+    if role == "reference_answer":
+        old_metrics = await session.scalars(select(ModelingCandidate).where(
+            ModelingCandidate.workspace_id == workspace_id,
+            ModelingCandidate.kind == "metric",
+            ModelingCandidate.verification_status.in_(("verified", "verified_restricted")),
+        ))
+        for mc in old_metrics:
+            mc.verification_status = "unverified"
+            mc.blocks_formal_alert = True
+            mc.updated_at = utcnow()
+
+    change_impact = await compute_document_change_impact(
+        session, workspace_id, changed_doc_title=doc.title, changed_doc_role=doc.doc_role,
+    )
+    if change_impact.get("has_existing_model"):
+        await session.refresh(ws)
+        ws.last_analysis_summary = {
+            **(ws.last_analysis_summary or {}), "last_document_change_impact": change_impact,
+        }
+        ws.updated_at = utcnow()
+    # Never report a failed upload after committing only half of its effects.
     session.add(doc)
-    # Adding/updating a reference_answer invalidates existing metric verifications so stale passes can never slip through!
-    if role in ("reference_answer", "business_spec", "supplement"):
-        old_metrics = (
-            await session.execute(
-                select(ModelingCandidate).where(
-                    ModelingCandidate.workspace_id == workspace_id,
-                    ModelingCandidate.kind == "metric",
-                )
-            )
-        ).scalars().all()
-        if role == "reference_answer":
-            for mc in old_metrics:
-                if mc.verification_status == "verified":
-                    mc.verification_status = "unverified"
-                    mc.blocks_formal_alert = True
-                    mc.updated_at = utcnow()
     try:
         await session.commit()
     except IntegrityError:
         await session.rollback()
-        existing = (
-            await session.execute(
-                select(ModelingSourceDoc).where(
-                    ModelingSourceDoc.workspace_id == workspace_id,
-                    ModelingSourceDoc.content_hash == c_hash,
-                    ModelingSourceDoc.version_label == ver_lbl,
-                )
-            )
-        ).scalar_one()
+        existing = await session.scalar(matching_document(c_hash))
+        if existing is None:
+            raise
         return {"ok": True, "deduplicated": True, "document": serialize_source_doc(existing)}
 
     await session.refresh(doc)
-    change_impact = await compute_document_change_impact(
-        session,
-        workspace_id,
-        changed_doc_title=doc.title,
-        changed_doc_role=doc.doc_role,
-    )
-    if change_impact.get("has_existing_model"):
-        ws_upd = await session.get(ModelingWorkspace, workspace_id)
-        if ws_upd is not None:
-            summ = dict(ws_upd.last_analysis_summary or {})
-            summ["last_document_change_impact"] = change_impact
-            ws_upd.last_analysis_summary = summ
-            ws_upd.updated_at = utcnow()
-            await session.commit()
     return {
         "ok": True,
         "deduplicated": False,
@@ -3181,7 +3175,8 @@ async def update_workspace_settings(
     if ws is None:
         raise ValueError(f"找不到建模工作区「{workspace_id}」")
 
-    summ = dict(ws.last_analysis_summary or {})
+    previous_revision = ws.revision
+    probed: dict[str, dict[str, Any]] = {}
     if source_ids is not None:
         if not is_builder:
             raise PermissionError("变更工作区关联的底层数据源需要授权搭建者（builder）或管理员权限")
@@ -3213,13 +3208,28 @@ async def update_workspace_settings(
                 try:
                     from app.data import introspect as introspect_mod
 
-                    ds.schema_cache = await introspect_mod.introspect(ds)
-                    ds.schema_synced_at = utcnow()
+                    probed[sid_s] = await introspect_mod.introspect(ds)
                 except Exception:  # noqa: BLE001
                     pass
             if sid_s not in clean_sids:
                 clean_sids.append(sid_s)
                 ds_by_id[sid_s] = ds
+
+    # No application writes until ALL external schema probes have finished.
+    await reserve_workspace_write(session, workspace_id)
+    await session.refresh(ws)
+    if source_ids is not None and ws.revision != previous_revision:
+        raise MonitoringConflictError("探查期间建模空间已更新，请刷新后重新选择数据源。", code="modeling_inputs_changed")
+    summ = dict(ws.last_analysis_summary or {})
+    if source_ids is not None:
+        for sid_s, cache in probed.items():
+            ds = ds_by_id[sid_s]
+            previous_update = ds.updated_at
+            await session.refresh(ds)
+            if ds.updated_at != previous_update:
+                raise MonitoringConflictError("数据源配置已更新，请刷新后重新关联。", code="modeling_inputs_changed")
+            ds.schema_cache = cache
+            ds.schema_synced_at = utcnow()
         old_sids = [str(s).strip() for s in (ws.source_ids or []) if str(s).strip()]
         ws.source_ids = clean_sids
 

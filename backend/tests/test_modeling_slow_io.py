@@ -120,3 +120,30 @@ async def test_edit_during_slow_modeling(workspaces, monkeypatch, stage, change)
         assert any(c["kind"] == "metric" for c in detail["candidates"])
     for field in ("source_ids", "revision", "candidates", "questions", "documents", "last_analysis_summary"):
         assert saved[field] == committed[field]
+
+
+async def test_answer_is_saved_even_if_recalculation_is_superseded(workspaces, monkeypatch):
+    client, current, _ = workspaces
+    analysis = (await client.post(f"{current}/analyze")).raise_for_status().json()
+    q = next(q for q in analysis["questions"] if q["question_key"] == "cross_day_shift_attribution")
+    answer = {"action": "answer", "expected_revision": q["revision"], "selected_option": q["recommended_option"]}
+    path = f"{current}/questions/{q['id']}/resolve"
+    # Change the input after the decision is durable, while recalculation is still in flight.
+    evaluate = verifier.evaluate_workspace_candidates
+
+    async def change_input(*args, **kwargs):
+        result = await evaluate(*args, **kwargs)
+        changed = await client.patch(current, json={"source_ids": []})
+        assert changed.status_code == 200, changed.text
+        return result
+
+    monkeypatch.setattr(verifier, "evaluate_workspace_candidates", change_input)
+    result = await client.post(path, json=answer)
+    assert result.status_code == 200, result.text
+    assert result.json()["verification_notice"]
+    assert result.json()["reverified_candidates"] == []
+    assert result.json()["question"]["status"] == "answered"
+    assert (await client.post(path, json=answer)).status_code == 409
+    detail = (await client.get(current)).raise_for_status().json()
+    assert detail["source_ids"] == []
+    assert all(c["verification_status"] == "unverified" for c in detail["candidates"] if c["kind"] == "metric")

@@ -16,11 +16,13 @@ import copy
 from typing import Any
 
 from sqlalchemy import select, update
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.base import utcnow
 from app.db.models_modeling import ModelingCandidate, ModelingQuestion, ModelingWorkspace
 from app.modeling.compiler import apply_business_rules_to_candidate
+from app.modeling.transactions import reserve_workspace_write, sqlite_busy
 from app.modeling.verifier import verify_workspace_candidates
 from app.monitoring.store import MonitoringConflictError, MonitoringValidationError
 
@@ -204,7 +206,8 @@ async def resolve_modeling_question(
     reason: str = "",
 ) -> dict[str, Any]:
     """Process a business user's decision on a confirmation card, update affected candidates & re-verify."""
-    q = await session.get(ModelingQuestion, question_id)
+    await reserve_workspace_write(session, workspace_id)
+    q = await session.get(ModelingQuestion, question_id, populate_existing=True)
     if q is None or q.workspace_id != workspace_id:
         raise ValueError(f"找不到待确认问题「{question_id}」")
 
@@ -404,12 +407,18 @@ async def resolve_modeling_question(
 
     # Trigger scoped re-verification ONLY on affected candidates!
     reverify_result: dict[str, Any] | None = None
+    verification_notice = None
     if reverify_keys:
-        reverify_result = await verify_workspace_candidates(
-            session,
-            workspace_id,
-            candidate_keys=reverify_keys,
-        )
+        try:
+            reverify_result = await verify_workspace_candidates(
+                session, workspace_id, candidate_keys=reverify_keys,
+            )
+        except (MonitoringConflictError, OperationalError) as exc:
+            if isinstance(exc, OperationalError) and not sqlite_busy(exc):
+                raise
+            # The decision is already durable. Never ask the user to submit it twice.
+            verification_notice = "确认操作已保存。重算时其他修改正在写入或资料已更新，请重新执行试算对账。"
+            reverify_keys = []
 
     await session.refresh(q)
     return {
@@ -419,4 +428,5 @@ async def resolve_modeling_question(
         "delegated_note": delegated_note,
         "reverified_candidates": reverify_keys,
         "verification": reverify_result,
+        "verification_notice": verification_notice,
     }

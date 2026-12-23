@@ -474,7 +474,9 @@ export function ModelingWorkspacePage() {
         custom_answer: action === 'answer' && custom ? custom : undefined,
         reason,
       })
-      if (res.delegated_to_tech) {
+      if (res.verification_notice) {
+        toast.warn(res.verification_notice)
+      } else if (res.delegated_to_tech) {
         toast.info(res.delegated_note || '已安全转交技术搭建人员核对映射实现')
       } else if (action === 'withdraw') {
         toast.ok('已撤回确认，问题重新回到「待我确认」')

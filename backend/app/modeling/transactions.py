@@ -65,7 +65,7 @@ async def _input_versions(session: AsyncSession, workspace_id: str) -> tuple:
             model.workspace_id == workspace_id
         ).order_by(model.id))).all())
     sources = (await session.execute(select(
-        DataSource.id, DataSource.enabled, DataSource.schema_synced_at, DataSource.current_snapshot_id,
+        DataSource.id, DataSource.updated_at, DataSource.schema_synced_at, DataSource.current_snapshot_id,
     ).where(DataSource.id.in_(ws.source_ids or [])).order_by(DataSource.id))).all()
     return ws, *versions, sources
 

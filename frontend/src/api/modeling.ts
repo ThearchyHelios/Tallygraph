@@ -562,6 +562,7 @@ export const modelingApi = {
       delegated_to_tech: boolean
       delegated_note: string | null
       reverified_candidates: string[]
+      verification_notice?: string | null
     }>(`/modeling/workspaces/${encodeURIComponent(wsId)}/questions/${encodeURIComponent(questionId)}/resolve`, body),
   patchCandidate: (
     wsId: string,
