@@ -52,7 +52,9 @@ unset PYTEST_ADDOPTS AGENTLAB_TEST_DATABASE_URL
 export AGENTLAB_SCHEDULER=0 AGENTLAB_DISABLE_DOTENV=1
 cd backend
 "$PY" -m pytest -o addopts= -v --tb=short -rs --junitxml="$reports/junit.xml" \
-  tests/test_modeling_sources_browser.py tests/test_domain_ui_browser.py tests/test_investigations_browser.py tests/test_monitoring_*_browser.py
+  tests/test_modeling_sources_browser.py tests/test_domain_ui_browser.py \
+  tests/test_definition_guide.py::test_reader_compares_definitions_in_browser \
+  tests/test_investigations_browser.py tests/test_monitoring_*_browser.py
 
 # pytest 默认将跳过视为成功。再验证本次运行各关键路径的输出，防止改名、删除或少收集一个参数组仍然通过。
 "$PY" - "$reports" <<'PY'
@@ -74,6 +76,9 @@ required = [
     "modeling/retail/result.json",
     "modeling/subscriptions/result.json",
     "modeling/support/result.json",
+    *(f"modeling/{industry}/{view}.png"
+      for industry in ("retail", "subscriptions", "support")
+      for view in ("definition", "compare", "mobile")),
     "weekly/weekly.md",
     "weekly/retry.png",
     "weekly/continued.png",
