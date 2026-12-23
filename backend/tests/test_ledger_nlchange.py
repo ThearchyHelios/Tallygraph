@@ -47,7 +47,7 @@ _MADE: dict[str, list[str]] = {"workflows": [], "sources": [], "apps": []}
 
 
 @pytest.fixture(autouse=True)
-async def cleanup_own_rows():
+async def cleanup_own_rows(unpublished_workspace):
     yield
     async with SessionLocal() as session:
         ids = list(_MADE["workflows"])

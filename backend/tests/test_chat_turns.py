@@ -37,7 +37,7 @@ QUESTION = es.QUESTION
 
 
 @pytest.fixture(autouse=True)
-async def engine_up():
+async def engine_up(unpublished_workspace):
     await run_manager.setup()
     yield
     await chat_job.shutdown()

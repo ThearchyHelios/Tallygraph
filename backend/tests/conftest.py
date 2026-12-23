@@ -136,6 +136,22 @@ def pytest_collection_modifyitems(config, items) -> None:
             item.add_marker(skip)
 
 
+@pytest.fixture(scope="module")
+def unpublished_workspace():
+    """通用问答场景没有可自动匹配的已发布口径。隔离同一进程中早先用例留下的发布指针。"""
+    from tests import appdb
+
+    saved = appdb.query("SELECT id, published_version FROM workflows WHERE published_version IS NOT NULL")
+    if saved:
+        appdb.execute("UPDATE workflows SET published_version = NULL WHERE published_version IS NOT NULL")
+    try:
+        yield
+    finally:
+        if saved:
+            appdb.execute(*[("UPDATE workflows SET published_version = ? WHERE id = ?", (version, wid))
+                            for wid, version in saved])
+
+
 @pytest.fixture
 async def scratch_source():
     """测试里建的 SQLite 数据源：source_id = await scratch_source("shop", 库文件路径, options={...})。同名的旧源先删掉（连同

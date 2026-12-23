@@ -179,7 +179,7 @@ def test_the_page_says_the_server_is_retrying_an_empty_generation():
     assert re.search(r"d\.kind === 'empty' \? CHAT_RETRY_TEXT\.empty", branch.group(1)), branch.group(1)
 
 
-async def test_answer_ops_says_to_retry_an_empty_generation(client, monkeypatch):
+async def test_answer_ops_says_to_retry_an_empty_generation(unpublished_workspace, client, monkeypatch):
     """生成过程一个操作都没给（deepseek 偶发只出思考）：error 操作带机读码 copilot_empty、原因、next=retry。"""
     import json
 
@@ -208,7 +208,7 @@ async def test_answer_ops_says_to_retry_an_empty_generation(client, monkeypatch)
     assert err["diagnostics"]["nudged"] is True and model.calls == 2, err
 
 
-async def test_the_eval_driver_retries_an_empty_generation_once(monkeypatch):
+async def test_the_eval_driver_retries_an_empty_generation_once(unpublished_workspace, monkeypatch):
     """评测的作答（app/eval/answer.Driver）走同一个决定：第一次一个操作都没给就带着原因重来一次，原因照实记在 retries；
     重来还不行才照实报建图失败（助手调用失败），不再试第三次。每一次生成里起草时已经当场纠正过一次（copilot_gen
     FORMAT_NUDGE_PROMPT），所以一次生成算两次调用。"""
