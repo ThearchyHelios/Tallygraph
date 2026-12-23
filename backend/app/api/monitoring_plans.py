@@ -2,7 +2,7 @@
 from fastapi import APIRouter, Depends, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api import deps
+from app.api import deps, plan_assistance
 from app.db.base import get_session
 from app.db.models_plans import AttributionPlan
 from app.monitoring import plan_store as store
@@ -15,6 +15,8 @@ def no_store(response: Response):
 
 
 router = APIRouter(prefix="/api/monitoring/plans", tags=["monitoring"], dependencies=[Depends(no_store)])
+
+router.include_router(plan_assistance.router)
 
 
 @router.get("/catalog")

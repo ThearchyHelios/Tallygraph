@@ -1914,7 +1914,11 @@ async def _run_modeling_llm_assist(
             str(part.get("text") if isinstance(part, Mapping) else part) for part in raw_content
         )
     raw_str = str(raw_content or "").strip()
-    parsed = _extract_json_object(raw_str)
+    try:
+        parsed = _extract_json_object(raw_str)
+    except (ValueError, RecursionError):
+        # A partial model answer must not escape as a workspace lookup error.
+        parsed = None
     if not isinstance(parsed, dict) or not parsed:
         base_audit["status"] = "llm_failed_fallback"
         base_audit["fallback_reason"] = "invalid_json_output"
