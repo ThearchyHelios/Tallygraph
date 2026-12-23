@@ -6,14 +6,15 @@ from typing import Any, Sequence
 
 from fastapi import HTTPException
 from pydantic import ValidationError
-from sqlalchemy import func, select
+from sqlalchemy import func, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
 from app.apps import access, versions
 from app.chat.metric_choice import named_groups, visible_metrics
 from app.core.artifact_store import canonical_json, content_hash
-from app.db.models import AuditEvent
+from app.data.metric_governance import metric_workspaces
+from app.db.models import AuditEvent, WorkflowVersion
 from app.db.models_metrics import SemanticMetric
 from app.ledger import business_definition as business, descriptor, nlchange, semantic
 
@@ -51,18 +52,22 @@ class Entry:
             return content_hash(canonical_json([self.revision, self.publication.id]))
         return self.native_ref
 
-    def summary(self) -> dict[str, Any]:
+    def summary(self, workspace_id: str | None, level: str | None) -> dict[str, Any]:
         return {
             "ref": self.ref, "name": self.name, "caption": self.label,
             "kind": "metric" if self.metric else "published", "unit": self.unit,
+            "origin": "workflow" if self.published else "modeling" if workspace_id else "independent",
+            "release_level": (level if level in {"published", "governed"} else "unknown") if self.published else None,
             "aliases": list(dict.fromkeys(a for a in self.aliases if a and a != self.name)),
             "edition": str(self.revision[1]),
             "revision_number": self.publication.data["number"] if self.publication else 0,
         }
 
-    async def detail(self, session: AsyncSession) -> dict[str, Any]:
+    async def detail(self, session: AsyncSession, *, with_actions: bool = False) -> dict[str, Any]:
+        workspace_id = level = None
         if self.metric is not None:
             data = await business.metric_definition(session, self.metric)
+            workspace_id = (await metric_workspaces(session, [self.metric]))[self.metric.key]
         else:
             assert self.published
             workflow_id, card_id, measure = self.published
@@ -70,13 +75,32 @@ class Entry:
             row = await versions.version_row(session, workflow_id, self.revision[1])
             if desc is None or row is None:
                 raise HTTPException(409, UNAVAILABLE)
+            level = row.level
             data = await business.published_definition(session, desc, row.graph, measure)
         fields = ("definition", "calculation", "subject", "inclusion", "date_basis", "calendar", "grain",
                   "source", "owner", "dimensions", "notes")
-        return {**self.summary(), **{key: data[key] for key in fields},
-                **{f"original_{k}": data[k] for k in ("definition", "owner") if k in self.overrides},
-                **self.overrides,
-                "unit": data["unit"] or self.unit, "edition": data["version"] or str(self.revision[1])}
+        detail = {**self.summary(workspace_id, level), **{key: data[key] for key in fields},
+                  **{f"original_{k}": data[k] for k in ("definition", "owner") if k in self.overrides},
+                  **self.overrides,
+                  "unit": data["unit"] or self.unit, "edition": data["version"] or str(self.revision[1])}
+        if with_actions:
+            from app.chat.definition_maintenance import _impact
+            from app.modeling.publisher import resolve_modeling_role
+
+            # Only the directory needs maintenance destinations. Keep them out of prompts,
+            # historical answers, and every response to a reader or business reviewer.
+            role = resolve_modeling_role(deps.current_principal())
+            detail["can_publish_guidance"] = role in {"domain_owner", "builder"}
+            detail["can_monitor"] = bool(self.metric and self.metric.date_column and data["date_basis"])
+            detail["impact"] = await _impact(session, self)
+            if role == "builder":
+                if self.published:
+                    detail["management"] = {"workflow_id": self.published[0]}
+                elif workspace_id:
+                    detail["management"] = {"workspace_id": workspace_id, "metric_key": self.metric.key}
+                else:
+                    detail["management"] = {"metric_id": self.metric.id}
+        return detail
 
 
 async def _attach(session: AsyncSession, entries: list[Entry]) -> list[Entry]:
@@ -139,12 +163,24 @@ async def read(session: AsyncSession, source_ids: Sequence[str], refs: Sequence[
     if not refs:
         from app.chat.definition_maintenance import awaiting_review
         pending_refs = await awaiting_review(session, entries)
-        return [{**e.summary(), "pending": e.ref in pending_refs}
-                for e in sorted(entries, key=lambda e: (e.name, e.label, e.ref))]
+        owners = await metric_workspaces(session, [e.metric for e in entries if e.metric])
+        versions_in_scope = {(e.published[0], e.revision[1]) for e in entries if e.published}
+        levels = {}
+        if versions_in_scope:
+            v = WorkflowVersion
+            levels = {(wid, number): level for wid, number, level in await session.execute(
+                select(v.workflow_id, v.version, v.level).where(tuple_(v.workflow_id, v.version).in_(versions_in_scope))
+            )}
+        result = []
+        for entry in sorted(entries, key=lambda e: (e.name, e.label, e.ref)):
+            workspace_id = owners[entry.metric.key] if entry.metric else None
+            level = levels.get((entry.published[0], entry.revision[1])) if entry.published else None
+            result.append({**entry.summary(workspace_id, level), "pending": entry.ref in pending_refs})
+        return result
     chosen = {entry.ref: entry for entry in entries}
     if len(set(refs)) != len(refs) or any(ref not in chosen for ref in refs):
         raise HTTPException(409, UNAVAILABLE)
-    return [await chosen[ref].detail(session) for ref in refs]
+    return [await chosen[ref].detail(session, with_actions=True) for ref in refs]
 
 
 async def select_for_question(session: AsyncSession, source_ids: Sequence[str], ref: str, question: str) -> Entry:

@@ -331,6 +331,7 @@ async def test_start_from_comparison_respects_exact_definition_and_new_dates(
     assert retried["run_id"] != first["run_id"]
     for turn in [first, retried]:
         chosen = turn["meta"]["chosenDefinition"]
+        assert chosen["origin"] == ("workflow" if kind == "published" else "independent")
         assert (chosen["kind"], chosen["edition"], chosen["name"]) == (kind, "1", "实收金额")
         _no_internals(chosen, workflow_id=asset["workflow_id"])
         assert str(amount) in turn["answer"]

@@ -1276,7 +1276,8 @@ async def _claim(session: AsyncSession, *, conversation: Any, question: str, dat
                 if entry is not None:
                     detail = await entry.detail(session)
                     request["definition"] = {k: detail[k] for k in (
-                        "kind", "name", "caption", "edition", "calculation", "inclusion", "revision_number")}
+                        "kind", "name", "caption", "edition", "calculation", "inclusion", "revision_number",
+                        "origin", "release_level")}
                 elif prior and previous and previous.request.get("definition"):
                     request["definition"] = previous.request["definition"]
         norm_depth = str(depth or "").strip().lower()

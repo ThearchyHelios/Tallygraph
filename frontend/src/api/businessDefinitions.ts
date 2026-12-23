@@ -3,6 +3,8 @@ import { get, post } from './http'
 export type DefinitionSummary = {
   ref: string
   kind: 'published' | 'metric'
+  origin?: 'independent' | 'modeling' | 'workflow'
+  release_level?: 'published' | 'governed' | 'unknown' | null
   name: string
   caption: string
   aliases: string[]
@@ -13,6 +15,10 @@ export type DefinitionSummary = {
 }
 
 export type BusinessDefinition = DefinitionSummary & {
+  can_publish_guidance?: boolean
+  can_monitor?: boolean
+  impact?: Preview['impact']
+  management?: {metric_id: string} | {workspace_id: string; metric_key: string} | {workflow_id: string}
   original_definition?: string
   original_owner?: string
   inclusions?: string

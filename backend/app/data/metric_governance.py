@@ -55,13 +55,11 @@ class MetricConsumers:
             self.require_unused()
 
 
-async def metric_consumers(
+async def metric_workspaces(
     session: AsyncSession, rows: Sequence[SemanticMetric]
-) -> dict[str, MetricConsumers]:
-    """Find current dependants in batches, including drafts and still-pinned older releases."""
-    impact = {row.key: MetricConsumers(row.owner_workspace_id) for row in rows}
-    if not impact:
-        return impact
+) -> dict[str, str | None]:
+    """Resolve ownership without loading any monitoring, plan or dependency records."""
+    owners = {row.key: row.owner_workspace_id for row in rows}
     # Older, shared publications may lack ownership, but the published target is still live.
     sources = {row.key: row.source_id for row in rows if not row.owner_workspace_id}
     if sources:
@@ -72,9 +70,19 @@ async def metric_consumers(
         for candidate in await session.scalars(published):
             payload = candidate.baseline_payload or candidate.payload or {}
             source = (payload.get("technical") or {}).get("source_id") or payload.get("source_id")
-            cur = impact[candidate.target_ref]
-            if not cur.workspace_id and (not source or source == sources[candidate.target_ref]):
-                cur.workspace_id = candidate.workspace_id
+            if not owners[candidate.target_ref] and (not source or source == sources[candidate.target_ref]):
+                owners[candidate.target_ref] = candidate.workspace_id
+    return owners
+
+
+async def metric_consumers(
+    session: AsyncSession, rows: Sequence[SemanticMetric]
+) -> dict[str, MetricConsumers]:
+    """Find current dependants in batches, including drafts and still-pinned older releases."""
+    owners = await metric_workspaces(session, rows)
+    impact = {key: MetricConsumers(workspace) for key, workspace in owners.items()}
+    if not impact:
+        return impact
 
     watch, version = MetricWatch, MetricWatchVersion
     watches = select(watch.id, watch.revision, watch.metric_key, version.metric_key).outerjoin(

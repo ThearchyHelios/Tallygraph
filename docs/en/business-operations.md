@@ -9,3 +9,9 @@ A partial update to minimum history preserves the comparison window. Changing th
 For example, six previous readings on the same weekday of 89%, 90%, 90%, 92%, 98% and 99% give a median of 91%. Adding two earlier readings of 99% and 100% raises the median to 95%. At an actual value of 87% the drop is 4 or 8 percentage points. A threshold edit alone must preserve the six-week window.
 
 Inspect both the saved draft and the newly created version. Saving a draft does not activate monitoring. Reload before editing after a version conflict. To restore an earlier configuration, roll back to a historical version, review plan bindings and notifications and then activate it.
+
+## Identifying the source of a metric
+
+The directory and new question records distinguish independently maintained metrics, modeling publications and workflow measures. A release can be published or governed. Legacy releases may have an unknown level. Equal names do not imply equivalent rules. A workflow card can supply several measures to the authorized directory.
+
+Readers see authorized descriptions. Recheck scope before sharing. Maintainers can inspect authorized destinations and usage. Select a report and an independent metric with the same name in turn. Retry each question and verify its source, edition and number evidence.
