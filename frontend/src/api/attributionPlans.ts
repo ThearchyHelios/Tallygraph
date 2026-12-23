@@ -114,6 +114,13 @@ export interface PlanRequest {
   history: PlanTurn[]
 }
 
+export interface PlanImpact {
+  changes: string[]
+  issues: string[]
+  metrics: string[]
+  watches: { name: string; watch_id: string; watch_version: number; version: number }[]
+}
+
 export interface ReportPlan {
   id: string
   title: string
@@ -139,6 +146,8 @@ export const plansApi = {
     planPath(plan.id) + '/rollback', { expected_revision: plan.revision, version, reason }),
   bind: (plan: AttributionPlan, watch_id: string, watch_version: number, version: number | null) =>
     post<AttributionPlan>(planPath(plan.id) + '/bind', { expected_revision: plan.revision, watch_id, watch_version, version }),
+  impact: (plan: AttributionPlan, draft: PlanDocument) => post<PlanImpact>(
+    planPath(plan.id) + '/impact', { expected_revision: plan.revision, draft }),
   byReport: (runId: string) => get<{ plans: ReportPlan[] }>(plansPath + '/by-report/' + encodeURIComponent(runId)),
   assist: (request: PlanRequest) => post<PlanProposal>(plansPath + '/assist', request),
   extract: (file: File) => {

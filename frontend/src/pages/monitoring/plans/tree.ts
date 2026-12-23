@@ -70,3 +70,8 @@ export function changes(before: PlanDocument, after: PlanDocument, root: PlanMet
   return [...new Set([...a.keys(), ...b.keys()])].filter(id => a.get(id) !== b.get(id))
     .map(id => ({ id, before: a.get(id), after: b.get(id) }))
 }
+
+export function checkDraft(draft: PlanDocument) {
+  if (!draft.title.trim() || draft.nodes.some(n => !n.label.trim())) throw new Error('请填写方案名称及各分析项名称。')
+  if (draft.nodes.some(n => n.operands?.some(key => !key))) throw new Error('请先选齐数学关系中的构成指标。')
+}

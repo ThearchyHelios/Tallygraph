@@ -28,7 +28,7 @@ class Turn(StrictInput):
 
 class Interview(StrictInput):
     metric_key: Key
-    mode: Literal["extract", "create"]
+    mode: Literal["extract", "create", "revise"]
     draft: PlanDocument
     message: str = Field(default="", max_length=2000)
     document: str = Field(default="", max_length=12000)

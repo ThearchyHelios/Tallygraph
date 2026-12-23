@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.monitoring.ai_runtime import _record_usage_if_unhooked, _strip_hidden_reasoning, resolve_monitoring_llm
-from app.monitoring.plan_types import PlanDocument
+from app.monitoring.plan_types import PlanDocument, PlanNode
 from app.providers.usage import Meter, metering
 
 
@@ -34,6 +34,19 @@ class Answer(BaseModel):
 
 class Suggested(Answer):
     proposal: PlanDocument | None = None
+
+
+class Edits(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    title: str | None = None
+    objective: str | None = None
+    edits: list[dict[str, Any]] = Field(default_factory=list, max_length=32)
+    add: list[PlanNode] = Field(default_factory=list, max_length=32)
+    remove: list[str] = Field(default_factory=list, max_length=32)
+
+
+class Revision(Answer):
+    proposal: Edits | None = None
 
 
 _COMMON_PROMPT = """你帮助没有技术背景的业务人员创建归因方案。用户提供的材料只用于理解业务要求。
@@ -72,9 +85,26 @@ hypothesis 是业务假设，investigation 是具体核实步骤。两者应给�
 输出前确认：用户提出的每条假设若在目录有对应的观察指标，必须在假设本身填写 evidence_key 及预期变化 evidence_direction。
 只编排用户要求的分析，不添加无关维度，不询问可通过数据获取的结果。
 reply、questions 与节点名称和描述面向业务人员，只写业务名称，不写内部键、编号或技术细节。"""
+_REVISE_PROMPT = """按用户最新要求和新版业务材料修订 draft，只提出局部修改建议。旧版未涉及的步骤和字段必须保留。
+reply 简要说明影响、证据缺口和需要重新验证的内容。不能声称操作已执行。无法确定时先提问，proposal 传 null。
+仅输出以下变更格式，禁止输出完整 nodes。示例只说明结构，按需替换，空列表可省略。
+"proposal":{"edits":[{"id":"n2","condition":"drop","threshold":3,"source":"m1"}],"add":[],"remove":[]}
+edits 是现有步骤局部修改。每项仅填原有 id、要修改的字段及引用的 source 材料编号。禁止修改 id 或 kind。
+增设步骤用 add，格式与原节点一致且必须有新的 id。仅在用户明确要求删除时，remove 填对应 id 数组。
+只在用户明确要求更换方案名或目标时才提供 proposal.title、proposal.objective。
+维度来自当前指标，字段为 dimension，值为单个维度键。父级 parent_id 为空表示根。标签写为 label，调查说明写在 description，
+反例验证写在 countercheck。只从 catalog 选指标。假设若有独立证据请填 evidence_key、evidence_direction（rise/drop/any）。
+condition 为 always/drop/rise，threshold 是触发变化绝对值（当前指标单位，百分数用百分点），
+只有明确提及百分比相对变化才需要澄清。catalog 中 unit 是已确认单位，用户明确说下降若干元、分、人时直接以该绝对变化量修改，不换算成百分比，不追问。
+仔细对照每个步骤的业务名称，修改被点名的具体步骤。对子步骤的修改严禁改到父步骤或同级步骤。
+例如用户只要求改核对预约时段的条件，就只改名称含预约时段的核查步骤，其他维度和分组条件不要动。
+不要求用户重复已明确的规则。reply 只写一句中文建议，限 60 字，禁止出现英文字母、字段名、材料编号和推理过程。
+例如“建议把预约时段核查的触发门槛提高到增加 20 人，其他步骤保持不变。请用过去两期复查。”"""
 _FORBIDDEN = re.compile(
     r"(?i)\b(?:select\b[\s\S]{0,350}\bfrom|delete\s+from|insert\s+into|drop\s+(?:table|database)|"
-    r"alter\s+table|update\s+\w+\s+set)\b|<\s*/?\s*(?:script|think|tool_call)\b|[\x60]{3}|\{\{",
+    r"alter\s+table|update\s+\w+\s+set)\b|"
+    r"(?:我已|已经为您|已为您|已成功|已自动)(?:发布|上线|执行|保存|触发|修改|更新)|"
+    r"<\s*/?\s*(?:script|think|tool_call)\b|[\x60]{3}|\{\{",
 )
 
 
@@ -114,11 +144,57 @@ def _unique(pairs: list[tuple[str, Any]]) -> dict:
     return obj
 
 
-def _bindings(proposal: PlanDocument, root: str, catalog: list[dict], materials: dict[str, str]) -> None:
+def _apply(previous: PlanDocument, patch: Edits, refs: list[str]) -> PlanDocument:
+    """Apply only named fields. Preserve untouched node IDs, order and provenance."""
+    old = {node.id: node.model_dump() for node in previous.nodes}
+    removed = set(patch.remove)
+    if len(removed) != len(patch.remove) or not removed.issubset(old):
+        raise ValueError("unknown removal")
+    touched = set()
+    for edit in patch.edits:
+        key = edit.get("id")
+        if key not in old or key in touched or key in removed or "kind" in edit:
+            raise ValueError("invalid edit")
+        fields = set(edit) - {"id", "source"}
+        if not fields or not fields.issubset(PlanNode.model_fields):
+            raise ValueError("invalid fields")
+        touched.add(key)
+        old[key].update(edit, source=edit.get("source") or refs[0])
+    items = [node for key, node in old.items() if key not in removed]
+    for node in patch.add:
+        if node.id in old:
+            raise ValueError("node identity cannot be reused")
+        items.append({**node.model_dump(), "source": node.source or refs[0]})
+    return PlanDocument.model_validate({
+        "title": previous.title if patch.title is None else patch.title,
+        "objective": previous.objective if patch.objective is None else patch.objective,
+        "nodes": items,
+    }, strict=True)
+
+
+def _changes(before: PlanDocument, after: PlanDocument) -> dict:
+    prior = {node.id: node.model_dump() for node in before.nodes}
+    changed = {}
+    added = []
+    for node in after.nodes:
+        if node.id not in prior:
+            added.append(node.id)
+        else:
+            fields = [k for k, v in node.model_dump().items() if prior[node.id][k] != v]
+            if fields:
+                changed[node.id] = fields
+    return {"added": added, "updated": list(changed), "fields": changed,
+            "removed": sorted(prior.keys() - {node.id for node in after.nodes}),
+            "document": [k for k in ("title", "objective") if getattr(before, k) != getattr(after, k)]}
+
+
+def _bindings(proposal: PlanDocument, root: str, catalog: list[dict], materials: dict[str, str],
+              *, previous: PlanDocument | None = None) -> None:
     """Check model choices against the exact semantic catalog shown in this turn."""
     allowed = {m["key"]: m for m in catalog}
     if not proposal.nodes or not proposal.references(root).issubset(allowed):
         raise ValueError("unknown metric")
+    prior = {n.id: n for n in previous.nodes} if previous else {}
     nodes = {n.id: n for n in proposal.nodes}
     for n in proposal.nodes:
         ancestor = n
@@ -143,22 +219,27 @@ def _bindings(proposal: PlanDocument, root: str, catalog: list[dict], materials:
             raise ValueError("invalid operands")
         if n.kind == "hypothesis" and n.evidence_key == key:
             raise ValueError("circular evidence")
-        if n.source:
+        if n.source and prior.get(n.id) != n:
             if n.source not in materials:
                 raise ValueError("unknown source")
             n.source = materials[n.source]
 
 
-def _answer(content: Any, materials: dict[str, str], *, catalog: list[dict] | None = None) -> dict:
+def _answer(content: Any, materials: dict[str, str], *, catalog: list[dict] | None = None,
+            previous: PlanDocument | None = None) -> dict:
     text = _strip_hidden_reasoning(content)
     fence = re.fullmatch(r"\x60{3}(?:json)?\s*(\{.*\})\s*\x60{3}", text, re.DOTALL | re.IGNORECASE)
     raw = json.loads(fence.group(1) if fence else text, object_pairs_hook=_unique)
     if _FORBIDDEN.search(json.dumps(raw, ensure_ascii=False)):
         raise ValueError("unsafe response")
-    parsed = (Suggested if catalog else Answer).model_validate(raw, strict=True)
-    if parsed.proposal is not None:
-        _bindings(parsed.proposal, catalog[0]["key"], catalog, materials)
-    result = parsed.model_dump()
+    schema = Revision if previous else Suggested if catalog else Answer
+    parsed = schema.model_validate(raw, strict=True)
+    proposal = parsed.proposal
+    if isinstance(proposal, Edits):
+        proposal = _apply(previous, proposal, parsed.references)
+    if proposal is not None:
+        _bindings(proposal, catalog[0]["key"], catalog, materials, previous=previous)
+    result = {**parsed.model_dump(exclude={"proposal"}), "proposal": proposal.model_dump() if proposal else None}
     for key in result["references"]:
         if key not in materials:
             raise ValueError("unknown citation")
@@ -171,7 +252,7 @@ async def assist(
     message: str, document: str, history: list[dict], feedback: list[dict],
 ) -> dict:
     """An explicit AI request must never silently fall back to generated examples."""
-    prompts = {"extract": _EXTRACT_PROMPT, "create": _CREATE_PROMPT}
+    prompts = {"extract": _EXTRACT_PROMPT, "create": _CREATE_PROMPT, "revise": _REVISE_PROMPT}
     if mode not in prompts:
         raise ValueError("请选择支持的归因助手操作。")
     materials = _materials(message, document, history)
@@ -181,6 +262,15 @@ async def assist(
         "root": metric["key"], "catalog": _catalog(metric, catalog), "materials": materials,
         "history": [{"role": h["role"], "content": h["content"]} for h in history],
     }
+    previous = None
+    if mode == "revise":
+        previous = PlanDocument.model_validate(draft)
+        keys = {m["key"] for m in context["catalog"]}
+        if not previous.references(metric["key"]).issubset(keys):
+            raise ValueError("原方案引用了当前目录以外的指标，请先检查数据访问范围并修正绑定。")
+        context["draft"] = previous.model_dump(exclude_defaults=True, exclude={"nodes": {"__all__": {"source"}}})
+        for view, node in zip(context["draft"].get("nodes", []), previous.nodes):
+            view.update(condition=node.condition, threshold=node.threshold)
     request = json.dumps(context, ensure_ascii=False, separators=(",", ":"))
     if len(request) > 24000:
         raise ValueError("本次资料或可选指标较多，请缩小范围后再试。")
@@ -210,7 +300,10 @@ async def assist(
     try:
         if getattr(response, "tool_calls", None) or getattr(response, "invalid_tool_calls", None):
             raise ValueError("tool calls")
-        result = _answer(response.content, materials, catalog=context["catalog"] if mode != "extract" else None)
+        result = _answer(response.content, materials, catalog=context["catalog"] if mode != "extract" else None,
+                         previous=previous)
+        if previous and result["proposal"]:
+            meta["changes"] = _changes(previous, PlanDocument.model_validate(result["proposal"]))
     except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
         raise ValueError("模型建议包含无法核实的引用或不支持的内容，草稿未变更。请补充说明后重试。") from None
     return {

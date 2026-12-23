@@ -10,10 +10,11 @@ import { atLeast, useAuth } from '../../store/auth'
 import { MonitoringLayout } from './MonitoringLayout'
 import { PlanAssistant, type Work } from './plans/PlanAssistant'
 import { PlanHistory, PlanTrial } from './plans/PlanRuns'
+import { PlanMaintenance } from './plans/PlanMaintenance'
 import { PlanEditor } from './plans/PlanEditor'
-import { metricLabel } from './plans/tree'
+import { checkDraft, metricLabel } from './plans/tree'
 
-const tabs = { editor: '编辑方案', trial: '试运行', history: '历史与发布' }
+const tabs = { editor: '编辑方案', trial: '试运行', history: '历史与发布', maintenance: '调整与影响' }
 const blank: PlanDocument = { title: '', objective: '', nodes: [] }
 const titleFor = (name: string) => (name + '变化分析').slice(0, 100)
 
@@ -46,10 +47,10 @@ function PlanWorkspace() {
   const dirty = JSON.stringify(plan?.draft ?? blank) !== JSON.stringify(draft)
   const previousPlan = useRef(plan)
   previousPlan.current = plan
-  useLeaveGuard(dirty, () => confirmDialog({
+  useLeaveGuard(dirty || !!busy, async () => !busy && confirmDialog({
     title: '放弃未保存的方案修改？', body: '离开后，本次编辑和当前对话将丢失。',
     confirmLabel: '放弃修改', cancelLabel: '继续编辑', danger: true,
-  }))
+  }), { blocks: (next, current) => !next || next.pathname !== current.pathname || next.search !== current.search })
 
   const reset = useCallback((value?: AttributionPlan) => {
     setPlan(value)
@@ -133,8 +134,7 @@ function PlanWorkspace() {
 
   function save() {
     void work('保存草稿', async () => {
-      if (!draft.title.trim() || draft.nodes.some(n => !n.label.trim())) throw new Error('请填写方案名称及各分析项名称。')
-      if (draft.nodes.some(n => n.operands?.some(key => !key))) throw new Error('请先选齐数学关系中的构成指标。')
+      checkDraft(draft)
       const saved = plan ? await plansApi.save(plan.id, plan.revision, draft) : await plansApi.create(metricKey, draft)
       sync(saved)
       if (!plan) {
@@ -160,11 +160,17 @@ function PlanWorkspace() {
     setError('')
   }
 
+  function accept(proposal: PlanDocument) {
+    setDraft(proposal)
+    setTab('editor')
+    toast.ok('已采纳到本页草稿，请核对后保存')
+  }
+
   const root = catalog?.metrics.find(m => m.key === metricKey)
   const metrics = root ? catalog!.metrics.filter(m => m.source_id === root.source_id && m.grain === root.grain) : []
   const controls = plan && root ? { plan, root, metrics, sync, work, disabled: dirty || conflict, watches: catalog?.watches || [] } : null
   return <MonitoringLayout title="归因方案" subtitle="定义业务指标变化时要计算的关系、比较的对象和核实的线索。"
-    rechecking={hidden} actions={<>
+    rechecking={hidden || checking} actions={<>
       <select className="field w-52" aria-label="我的归因方案" data-testid="plan-select" disabled={!!busy || checking}
         value={planId || ''} onChange={e => navigate(e.target.value ? planPath(e.target.value) : plansPath)}>
         <option value="">新建归因方案</option>
@@ -223,9 +229,12 @@ function PlanWorkspace() {
           </aside>}
           {root && <div hidden={tab !== 'editor'} key={resetKey + '-' + root.key}>
             <div className="grid min-w-0 items-start gap-4 lg:grid-cols-[1fr_1.18fr_1fr]">
-              <PlanAssistant root={root} metrics={metrics} plan={plan} draft={draft} work={work} apply={setDraft}/>
+              <PlanAssistant root={root} metrics={metrics} plan={plan} draft={draft} work={work} apply={accept}/>
               <PlanEditor root={root} metrics={metrics} nodes={draft.nodes} update={nodes => setDraft({ ...draft, nodes })}/>
             </div>
+          </div>}
+          {controls && <div hidden={tab !== 'maintenance'} key={'maintain-' + resetKey}>
+            <PlanMaintenance {...controls} draft={draft} apply={accept}/>
           </div>}
           {controls && tab === 'trial' && <PlanTrial {...controls}/>}
           {controls && tab === 'history' && <PlanHistory {...controls} initialRun={reportRun}/>}

@@ -5,6 +5,7 @@ import pytest
 from pydantic import ValidationError
 
 from app.monitoring.plan_assistant import _answer, _catalog, _materials, assist
+from app.monitoring.plan_types import PlanDocument
 from tests.appdb import isolated_sqlite_app_db
 
 
@@ -72,3 +73,45 @@ def test_draft_never_binds_unknown_keys_or_cites_invented_material(node):
 def test_draft_uses_business_quote_selected_from_source():
     result = _suggest({"kind": "dimension", "dimension": "channel", "source": "m1"})
     assert result["proposal"]["nodes"][0]["source"] == "按渠道核算销售额。"
+
+
+def _revise(patch, **overrides):
+    prior = PlanDocument.model_validate({"title": "核对满意度", "nodes": [
+        {"id": "a", "label": "按渠道", "kind": "dimension", "dimension": "channel", "source": "原制度"},
+        {"id": "b", "label": "核查排班", "kind": "investigation", "parent_id": "a", "source": "最初的要求"},
+    ]})
+    raw = {"reply": "建议核实排班", "references": ["m1"], "proposal": patch, **overrides}
+    answer = _answer(json.dumps(raw), {"m1": "仅将排班条件改成下降三分。"},
+                     catalog=[{"key": "rating", "dimensions": [{"key": "channel"}]}], previous=prior)
+    return prior, PlanDocument.model_validate(answer["proposal"])
+
+
+def test_revision_preserves_unedited_siblings_fields_and_existing_citations():
+    prior, after = _revise({"edits": [{"id": "b", "condition": "drop", "threshold": 3, "source": "m1"}]})
+    assert after.nodes[0] == prior.nodes[0]
+    assert prior.nodes[1].source == "最初的要求"
+    assert after.nodes[1] == prior.nodes[1].model_copy(update={
+        "condition": "drop", "threshold": 3, "source": "仅将排班条件改成下降三分。",
+    })
+
+
+@pytest.mark.parametrize("patch", [
+    {"remove": ["a"]}, {"remove": ["missing"]}, {"remove": ["b", "b"]}, {"remove": ["a", "b"]},
+    {"remove": ["b"], "add": [{"id": "b", "label": "偷换步骤", "kind": "hypothesis"}]},
+    {"remove": ["b"], "edits": [{"id": "b", "threshold": 2}]},
+    {"edits": [{"id": "a", "label": "甲"}, {"id": "a", "label": "乙"}]},
+    {"edits": [{"id": "x", "label": "冒名"}]},
+    {"edits": [{"id": "b", "kind": "formula"}]},
+    {"edits": [{"id": "a", "dimension": "unknown"}]},
+    {"edits": [{"id": "b", "metric_key": "hidden"}]},
+    {"edits": [{"id": "b", "label": "新名", "source": "新规第十二条"}]},
+    {"edits": [{"id": "b", "published": True}]}, {"active_version": 3}, {"nodes": []},
+])
+def test_revision_cannot_replace_steps_or_bypass_limits(patch):
+    with pytest.raises(ValueError):
+        _revise(patch)
+
+
+def test_revision_reply_must_not_claim_publication():
+    with pytest.raises(ValueError):
+        _revise({}, reply="我已发布新版。")

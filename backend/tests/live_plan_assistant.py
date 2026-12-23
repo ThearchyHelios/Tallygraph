@@ -84,3 +84,43 @@ async def test_create_evidenced_math_without_technical_inputs(live):
                set(n["operands"]) == {"transactions", "mean_order"} for n in nodes)
     assert any(n["kind"] == "hypothesis" and n["evidence_key"] == "cancelled"
                and n["evidence_direction"] == "rise" and n["countercheck"] for n in nodes)
+
+
+def review_plan(dimension, label):
+    return {"title": "业务复核", "objective": "找出异动对象", "nodes": [
+        {"id": "stage", "kind": "dimension", "label": label, "dimension": dimension, "source": "已确认的原始范围"},
+        {"id": "check", "kind": "hypothesis", "label": "活动结束核查", "parent_id": "stage",
+         "description": "人工核对活动日历", "condition": "drop", "threshold": 1, "source": "旧版手册"},
+    ]}
+
+
+@pytest.mark.parametrize("metric,dimension,label,amount,unit", [
+    (RETAIL, "channel", "按渠道核对", 350, "元"),
+    (MEMBERS, "area", "按大区核对", 16, "人"),
+])
+async def test_revise(live, metric, dimension, label, amount, unit):
+    from app.monitoring.plan_types import PlanDocument
+    draft = review_plan(dimension, label)
+    document = f"新版规则规定，活动结束核查只在{metric['name']}下降至少{amount}{unit}时触发。"
+    answer = await live("revise", metric, "请按新版规则只调整活动结束核查的阈值，其他不变。",
+                        document=document, draft=draft)
+    assert answer["proposal"]
+    before = PlanDocument.model_validate(draft)
+    after = PlanDocument.model_validate(answer["proposal"])
+    assert after.nodes[0] == before.nodes[0]
+    assert after.nodes[1].source == document
+    assert after.nodes[1] == before.nodes[1].model_copy(update={"source": document, "threshold": amount})
+    assert answer["audit"]["changes"]["updated"] == ["check"]
+
+
+async def test_revise_manual_threshold(live):
+    draft = review_plan("channel", "渠道拆分")
+    draft["nodes"][1] = {"id": "step2", "kind": "investigation", "label": "请核查同期的活动记录",
+                         "parent_id": "stage", "countercheck": "与没有活动的同期记录对比"}
+    result = await live("revise", RETAIL, "仅把人工检查活动记录的触发条件改为下降 5 元时，保留其他步骤和名称。",
+                        draft=draft)
+    step = result["proposal"]["nodes"][1]
+    assert step["label"] == "请核查同期的活动记录"
+    assert step["threshold"] == 5 and step["condition"] == "drop"
+    assert step["countercheck"] == "与没有活动的同期记录对比"
+    assert result["audit"]["changes"]["updated"] == ["step2"]

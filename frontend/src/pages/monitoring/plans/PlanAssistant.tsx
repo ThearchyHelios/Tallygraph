@@ -1,8 +1,9 @@
 import { useState } from 'react'
 import { Paperclip, Sparkles, X } from 'lucide-react'
 import { plansApi } from '../../../api/attributionPlans'
-import type { AttributionPlan, PlanDocument, PlanMetric, PlanProposal, PlanRequest, PlanTurn } from '../../../api/attributionPlans'
-import { changes } from './tree'
+import type { AttributionPlan, PlanDocument, PlanImpact, PlanMetric, PlanProposal, PlanRequest, PlanTurn } from '../../../api/attributionPlans'
+import { ImpactSummary } from './PlanImpact'
+import { changes, checkDraft } from './tree'
 
 export function PlanChanges({ before, after, root, metrics }: {
   before: PlanDocument; after: PlanDocument; root: PlanMetric; metrics: PlanMetric[]
@@ -19,18 +20,22 @@ export function PlanChanges({ before, after, root, metrics }: {
 
 export type Work = (label: string, run: () => Promise<void>) => Promise<void>
 
-export function PlanAssistant({ plan, root, metrics, draft, apply, work }: {
+export function PlanAssistant({ plan, root, metrics, draft, apply, work, purpose = 'editor' }: {
   plan?: AttributionPlan; root: PlanMetric; metrics: PlanMetric[]; draft: PlanDocument
-  apply: (proposal: PlanDocument) => void; work: Work
+  apply: (proposal: PlanDocument) => void; work: Work; purpose?: 'editor' | 'revision'
 }) {
   const [prompt, setPrompt] = useState('')
   const [material, setMaterial] = useState({ name: '', text: '' })
   const [turns, setTurns] = useState<PlanTurn[]>([])
-  const [last, setLast] = useState<{ output: PlanProposal; draft: string }>()
+  const [last, setLast] = useState<{ output: PlanProposal; signature: string; impact?: PlanImpact }>()
   const [answers, setAnswers] = useState<string[]>([])
   const output = last?.output
-  const stale = last && last.draft !== JSON.stringify(draft)
-  const revise = draft.nodes.length > 0
+  const revision = purpose === 'revision'
+  const revise = revision || draft.nodes.length > 0
+  const heading = revision ? 'AI 协助调整' : 'AI 归因助手'
+  const prefix = revision ? 'plan-revision-' : 'plan-'
+  const signature = JSON.stringify([plan?.revision, draft])
+  const stale = last && (last.signature !== signature || !!prompt.trim() || answers.some(value => value?.trim()))
 
   function attach(file: File) {
     void work('读取文档', async () => {
@@ -48,21 +53,23 @@ export function PlanAssistant({ plan, root, metrics, draft, apply, work }: {
     void work(mode === 'extract' ? '理解业务需求' : '生成方案建议', async () => {
       if (!message) throw new Error('请先描述业务需求，或上传一份业务规范。')
       if (message.length > 2000) throw new Error('本次需求与答复较长，请分次提交，每次最多 2000 字。')
-      if (!draft.title.trim()) throw new Error('请填写方案名称。')
+      checkDraft(draft)
       const result = await plansApi.assist({
         metric_key: root.key, plan_id: plan?.id, draft, mode, message, document: material.text, history: turns,
       })
+      const impact = plan && result.proposal ? await plansApi.impact(plan, result.proposal) : undefined
       setTurns([...turns, {role: 'user' as const, content: message},
         {role: 'assistant' as const, content: [result.reply, ...result.questions.map(q => q.question)].join('\n').slice(0, 2000)}].slice(-12))
-      setLast({ output: result, draft: JSON.stringify(draft) })
+      setLast({ output: result, signature, impact })
       setAnswers([])
       setPrompt('')
     })
   }
 
-  return <section aria-label="AI 归因助手" className="min-w-0 space-y-3 rounded-xl border bg-panel p-4">
-    <h2 className="flex items-center gap-2 text-sm font-semibold"><Sparkles className="text-accent" size={15}/>AI 归因助手</h2>
-    <p className="text-dim">描述要分析的变化和日常排查经验，或上传文档。也可以直接手工编辑归因结构。</p>
+  return <section aria-label={heading} className="min-w-0 space-y-3 rounded-xl border bg-panel p-4">
+    <h2 className="flex items-center gap-2 text-sm font-semibold"><Sparkles className="text-accent" size={15}/>{heading}</h2>
+    <p className="text-dim">{revision ? '描述需要调整的步骤，或上传新版业务规范。核对修改建议与监控影响后再采纳。' :
+      '描述要分析的变化和日常排查经验，或上传文档。也可以直接手工编辑归因结构。'}</p>
     {turns.length > 0 && <details className="text-dim">
       <summary className="cursor-pointer">本次对话（保留最近 {turns.length / 2} 轮）</summary>
       {turns.map((turn, i) => <p key={i} className="mt-2 whitespace-pre-wrap break-words">
@@ -83,32 +90,32 @@ export function PlanAssistant({ plan, root, metrics, draft, apply, work }: {
           return copy
         })
         return <div key={index} className="space-y-1">
-          <label htmlFor={'plan-question-' + index}>{question.question}</label>
+          <label htmlFor={prefix + 'question-' + index}>{question.question}</label>
           <div className="flex flex-wrap gap-1">
             {question.options.map((option, i) => <button type="button" className="btn btn-sm whitespace-normal text-left"
               key={i} onClick={() => answer(option)}>{option}</button>)}
           </div>
           <input className="field" value={answers[index] || ''} maxLength={500} placeholder="选择或直接填写"
-            id={'plan-question-' + index} data-testid={'plan-answer-' + index} onChange={e => answer(e.target.value)}/>
+            id={prefix + 'question-' + index} data-testid={prefix + 'answer-' + index} onChange={e => answer(e.target.value)}/>
         </div>
       })}
     </div>}
     <label className="block">{turns.length || revise ? '补充要求' : '业务需求'}
-      <textarea className="field mt-1" data-testid="plan-prompt" rows={4} maxLength={2000}
+      <textarea className="field mt-1" data-testid={prefix + 'prompt'} rows={4} maxLength={2000}
         placeholder={revise ? '希望调整哪些分析项或核查条件？' : '当指标下降时，需要按哪些对象比较？平时会检查哪些记录？'}
         value={prompt} onChange={e => setPrompt(e.target.value)} />
     </label>
     <div className="space-y-1.5">
       <label className="btn btn-sm relative focus-within:ring-2 focus-within:ring-accent">
         <Paperclip size={12}/>上传业务文档
-        <input type="file" className="absolute inset-0 w-full cursor-pointer opacity-0" data-testid="plan-document"
+        <input type="file" className="absolute inset-0 w-full cursor-pointer opacity-0" data-testid={prefix + 'document'}
           accept=".txt,.md,.docx" onChange={e => {
             const file = e.target.files?.[0]
             e.target.value = ''
             if (file) attach(file)
           }}/>
       </label>
-      <span className="ml-2 text-2xs text-dim">TXT、MD、DOCX</span>
+      <span className="ml-2 text-2xs text-dim">TXT、MD、DOCX · 3 MB 以内，最多 12000 字</span>
       {material.text && <div className="flex items-start justify-between gap-1 text-dim">
         <details className="min-w-0 break-words"><summary className="cursor-pointer">{material.name} · {material.text.length} 字</summary>
           <p className="max-h-40 overflow-auto whitespace-pre-wrap">{material.text}</p></details>
@@ -118,18 +125,20 @@ export function PlanAssistant({ plan, root, metrics, draft, apply, work }: {
       </div>}
     </div>
     <div className="flex flex-wrap gap-2">
-      <button type="button" className="btn" data-testid="plan-ask" onClick={() => ask('extract')}>梳理需求</button>
-      <button type="button" className="btn btn-primary" data-testid="plan-generate" onClick={() => ask('create')}>
-        {revise ? '生成新草稿' : '生成方案草稿'}
+      <button type="button" className="btn" data-testid={prefix + 'ask'} onClick={() => ask('extract')}>梳理需求</button>
+      <button type="button" className="btn btn-primary" data-testid={revision ? 'plan-revise' : 'plan-generate'}
+        onClick={() => ask(revise ? 'revise' : 'create')}>
+        {revise ? '生成修改建议' : '生成方案草稿'}
       </button>
     </div>
-    {revise && <p className="text-dim">生成的新方案需核对差异，采纳后才会替换当前草稿。</p>}
+    {revise && <p className="text-dim">采纳后仅更新本页草稿，正式版和监控关联保持不变。</p>}
     {output?.proposal && <div className="space-y-2 rounded-lg bg-accent-soft p-2.5">
       <p className="font-medium">待确认的修改</p>
       <PlanChanges before={draft} after={output.proposal} root={root} metrics={metrics}/>
-      {stale && <p className="text-warn">当前草稿已修改，请重新生成建议。</p>}
+      {!stale && last?.impact && plan && <ImpactSummary impact={last.impact} version={plan.active_version}/>}
+      {stale && <p className="text-warn">草稿、版本或要求有变化，请重新生成建议。</p>}
       <div className="flex flex-wrap gap-2">
-        <button type="button" className="btn btn-primary" disabled={stale} data-testid="plan-apply" onClick={() => {
+        <button type="button" className="btn btn-primary" disabled={stale} data-testid={revision ? 'plan-accept-revision' : 'plan-apply'} onClick={() => {
           if (output.proposal && !stale) apply(output.proposal)
           setLast(undefined); setAnswers([])
         }}>采纳到草稿</button>

@@ -23,8 +23,7 @@ from tests.test_modeling_onboarding import iso_env  # noqa: F401
 async def test_plan_browser(iso_env, scene, title, kind, unit, tmp_path):
     session, client, _ = iso_env
     key, _ = await prepare(client, title, kind, unit)
-    if scene == "retail":
-        await add_model(session)
+    await add_model(session)
     root = Path(__file__).resolve().parents[2]
     out = Path(os.getenv("AGENTLAB_PLAN_UI_OUT", tmp_path)) / scene
     out.mkdir(parents=True, exist_ok=True)
