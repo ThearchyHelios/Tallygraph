@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app.core.config import settings
 from app.db.base import SessionLocal, utcnow
@@ -26,6 +27,7 @@ from app.db.models_monitoring import (
 from app.db.portable import insert_ignore
 from app.monitoring.evaluator import extract_full_calendar_policy, is_explicitly_skipped_period
 from app.monitoring.store import _compute_next_check_at
+from app.monitoring.subjects import canonical_scope_hash, extract_monitoring_target, format_scope_label
 
 MAX_PERIODS = 14
 MAX_FAILURES = 3
@@ -164,7 +166,9 @@ async def check_claim(session: AsyncSession, watch_id: str) -> None:
         raise ValueError("监控排期已被其他调度进程接管")
 
 
-def coverage_records(result: dict[str, Any], period: str, skipped: list[str], kind: str) -> list[dict[str, Any]]:
+def coverage_records(
+    ver: MetricWatchVersion, result: dict[str, Any], period: str, skipped: list[str], kind: str,
+) -> list[dict[str, Any]]:
     records = [
         dict(period_end=day, scope_hash="", scope_label="", checked_at=None, kind="skipped", reason="业务日历休息日")
         for day in skipped
@@ -173,6 +177,19 @@ def coverage_records(result: dict[str, Any], period: str, skipped: list[str], ki
     if result.get("overall_result"):
         subjects.append(result["overall_result"])
     if "subject_results" not in result:
+        # A disconnected source publishes one temporary parent observation.
+        # Per-object recovery retires that placeholder, so reconcile against
+        # the frozen object roster even before the source becomes readable.
+        target = extract_monitoring_target(rule_config=ver.rule_config)
+        if result.get("status") in ("source_unavailable", "permission_revoked") and target["object_snapshot"]:
+            for item in target["object_snapshot"]:
+                scope = {**ver.scope, **item}
+                records.append(dict(
+                    period_end=period, scope_hash=canonical_scope_hash(scope), scope_label=format_scope_label(scope),
+                    checked_at=None, kind=kind, reason="",
+                ))
+            if target["mode"] == "per_object":
+                return records
         subjects.append(result)
     for subject in subjects:
         obs = subject.get("observation")
@@ -183,7 +200,7 @@ def coverage_records(result: dict[str, Any], period: str, skipped: list[str], ki
             scope_label=subject.get("scope_label") or " / ".join(str(x) for x in obs["scope"].values()) or "整体",
             checked_at=datetime.fromisoformat(obs["observed_at"]), kind=kind, reason="",
         ))
-    if not result.get("subject_results") and "subject_results" in result or result.get("subjects_truncated"):
+    if not subjects or result.get("subjects_truncated"):
         records.append(dict(
             period_end=period, scope_hash="", scope_label="", checked_at=None, kind="incomplete",
             reason="对象超过监控上限，请调整范围" if result.get("subjects_truncated") else "没有可检查的业务对象",
@@ -210,7 +227,7 @@ async def run_claim(claim: ScheduleClaim, due_at: datetime, execute_check) -> No
             )
         if result.get("status") == "paused_definition_drifted":
             return
-        records = coverage_records(result, period, skipped, kind)
+        records = coverage_records(ver, result, period, skipped, kind)
         finished = upcoming > claim.now or index + 1 == MAX_PERIODS
         if not await claim.advance(due_at, upcoming, records, finished=finished) or finished:
             return
@@ -251,17 +268,24 @@ async def schedule_health(session: AsyncSession, watch: MetricWatch, ver: Metric
         func.max(case((Period.kind != "skipped", Period.period_end))),
     ))).one()
     total, skipped, gaps, backfilled, last_period = stats
-    rows = (await session.execute(records.order_by(
+    prior = aliased(Observation)
+    first_observed = select(func.min(prior.observed_at)).where(
+        prior.watch_id == Period.watch_id, prior.version == Period.version,
+        prior.period_end == Period.period_end, prior.scope_hash == Period.scope_hash,
+        prior.is_replay.is_(False),
+    ).correlate(Period).scalar_subquery()
+    rows = (await session.execute(records.add_columns(func.coalesce(Period.checked_at, first_observed)).order_by(
         case((missing, 0), else_=1), Period.period_end.desc(), Period.scope_hash,
     ).limit(DETAIL_LIMIT))).all()
     error = progress.error if progress and pending else ""
+    retry_available = bool(error and progress and progress.attempts >= MAX_FAILURES)
     if watch.state not in ("active", "shadow"):
         state = "paused" if watch.state == "paused" else "disabled"
     elif not due:
         state = "disabled"
     elif error:
         state = "failed"
-        error += "，请核查配置后重新启用" if progress.attempts >= MAX_FAILURES else "，稍后自动重试"
+        error += "，已停止自动重试。请核查来源后从原业务期重新补查" if retry_available else "，稍后自动重试"
     elif pending:
         state = "checking" if progress and progress.token and progress.lease_until > now else "pending"
     elif gaps:
@@ -272,15 +296,15 @@ async def schedule_health(session: AsyncSession, watch: MetricWatch, ver: Metric
         state = "complete"
     return {
         "state": state, "version": version, "last_period": last_period, "pending_from": pending_from,
-        "pending_due_at": due.isoformat() if pending and due else None, "error": error,
+        "pending_due_at": due.isoformat() if pending and due else None, "error": error, "retry_available": retry_available,
         "backfilled_periods": backfilled, "skipped_periods": skipped,
         "total_records": total, "missing_records": gaps,
         "items": [
             {
                 "period": rec.period_end, "scope_hash": rec.scope_hash, "scope_label": rec.scope_label,
-                "due_at": rec.due_at.isoformat(), "checked_at": rec.checked_at.isoformat() if rec.checked_at else None,
+                "due_at": rec.due_at.isoformat(), "checked_at": checked_at.isoformat() if checked_at else None,
                 "kind": rec.kind, "gate_status": gate,
                 "reason": rec.reason or ("缺少有效观察" if not gate else ""),
-            } for rec, gate in rows
+            } for rec, gate, checked_at in rows
         ],
     }

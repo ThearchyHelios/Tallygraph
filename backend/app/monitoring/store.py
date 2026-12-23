@@ -1249,6 +1249,17 @@ async def transition_watch_state(
         # Pausing or switching version terminates this schedule and invalidates
         # stale workers. The immutable per-object coverage ledger is retained.
         await session.execute(delete(MetricScheduleProgress).where(MetricScheduleProgress.watch_id == watch_id))
+    elif watch.state == t_state:
+        # Reconfirming the same state and version explicitly retries a stopped
+        # schedule. Leave its original due time and any live worker untouched.
+        from app.monitoring.schedule_coverage import MAX_FAILURES
+
+        await session.execute(update(MetricScheduleProgress).where(
+            MetricScheduleProgress.watch_id == watch_id,
+            MetricScheduleProgress.version == eff_ver_num,
+            MetricScheduleProgress.attempts >= MAX_FAILURES,
+            MetricScheduleProgress.token == "",
+        ).values(attempts=0, lease_until=None, error=""))
     if _defer_commit:
         await session.flush()
     else:

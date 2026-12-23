@@ -135,6 +135,7 @@ export interface WatchHealth {
     last_period: string | null
     pending_from: string | null
     pending_due_at: string | null
+    retry_available: boolean
     backfilled_periods: number
     skipped_periods: number
     missing_records: number

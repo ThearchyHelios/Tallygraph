@@ -238,4 +238,76 @@ async def test_bounded_failures_leave_explicit_unresolved_period(watch_case, mon
     report = await health(case)
     coverage = report["schedule_coverage"]
     assert not report["healthy"] and coverage["state"] == "failed"
-    assert coverage["pending_from"] == B and "重新启用" in coverage["error"]
+    assert coverage["pending_from"] == B and "重新补查" in coverage["error"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("per_object", [False, True])
+async def test_retry_exhausted_schedule_preserves_due_date_and_subjects(watch_case, monkeypatch, per_object):
+    case = watch_case
+    if per_object:
+        await variant(case, B, scope={"factory_code": "F01"},
+                      monitoring_target={"mode": "per_object", "split_by": ["line_code"], "include_parent_dims": True})
+    else:
+        add_third_low_period(case)
+    first_period, restore_day = ("2026-11-29", C) if per_object else (B, D)
+    attempts = []
+
+    async def broken(*args, **kwargs):
+        attempts.append(kwargs["target_period"])
+        raise RuntimeError("temporary execution error")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(worker, "execute_watch_check", broken)
+        for hour in range(8, 13):
+            await case.tick(restore_day, hour)
+    assert attempts == [first_period] * 3
+    before = await health(case)
+    assert before["schedule_coverage"]["pending_from"] == first_period
+    assert before["schedule_coverage"]["retry_available"]
+    assert not await case.tick(restore_day, 13)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test/api/monitoring/") as client:
+        watch = (await client.get(f"watches/{case.watch}")).json()
+        payload = {"expected_revision": watch["revision"], "version": watch["active_version"],
+                   "state": watch["state"], "reason": f"从 {first_period} 重新补查"}
+        response = await client.post(f"watches/{case.watch}/state", json=payload)
+        assert response.is_success, response.text
+        stale = await client.post(f"watches/{case.watch}/state", json=payload)
+        assert stale.status_code == 409
+    queued = await health(case)
+    assert not queued["healthy"] and not queued["schedule_coverage"]["retry_available"]
+    assert queued["next_check_at"] == before["next_check_at"]
+    assert queued["schedule_coverage"]["pending_from"] == first_period
+    assert f"watch:{case.watch}" in await case.tick(restore_day, 14)
+    assert not await case.tick(restore_day, 15)
+    report = await health(case)
+    coverage = report["schedule_coverage"]
+    assert coverage["state"] == "complete" and coverage["backfilled_periods"] == 1
+    assert len([row for row in coverage["items"] if row["period"] == first_period]) == (3 if per_object else 1)
+    assert report["open_incident_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_reconnecting_source_reconciles_every_missing_object(watch_case):
+    from app.db.models import DataSource
+    from app.monitoring.store import get_watch_health
+
+    case = watch_case
+    await variant(case, B, scope={"factory_code": "F01"},
+                  monitoring_target={"mode": "per_object", "split_by": ["line_code"], "include_parent_dims": True})
+    async with SessionLocal() as session:
+        (await session.get(DataSource, case.source)).enabled = False
+        await session.commit()
+    await case.tick(B)
+    async with SessionLocal() as session:
+        down = await get_watch_health(session, case.watch)
+        assert not down["healthy"]
+        assert down["schedule_coverage"]["missing_records"] == 3
+        (await session.get(DataSource, case.source)).enabled = True
+        await session.commit()
+    await case.tick(B, 9, period="2026-11-29")
+    restored = await health(case)
+    assert restored["healthy"] and restored["quality_blocked_count"] == 0
+    coverage = restored["schedule_coverage"]
+    assert coverage["missing_records"] == 0 and coverage["total_records"] == 3
+    assert all(item["gate_status"] and item["checked_at"] for item in coverage["items"])

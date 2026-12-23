@@ -39,7 +39,11 @@ const coverageState = {
   pending: '有待补查周期', checking: '正在检查', failed: '排期检查中断', incomplete: '存在未查对象',
 }
 
-function ScheduleCoverage({ coverage }: { coverage: NonNullable<WatchHealth['schedule_coverage']> }) {
+function ScheduleCoverage({ coverage, busy, onRetry }: {
+  coverage: NonNullable<WatchHealth['schedule_coverage']>
+  busy: boolean
+  onRetry: () => void
+}) {
   return (
     <div className="mt-3 border-t pt-2 text-2xs">
       <div className="flex flex-wrap gap-2 text-dim">
@@ -54,6 +58,11 @@ function ScheduleCoverage({ coverage }: { coverage: NonNullable<WatchHealth['sch
           最早未完成{coverage.pending_from && `业务期 ${coverage.pending_from}`} · 原计划 {formatDateTime(coverage.pending_due_at)}
           {coverage.error && ` · ${coverage.error}`}
         </p>
+      )}
+      {coverage.retry_available && (
+        <button className="btn btn-xs btn-primary mt-2" type="button" onClick={onRetry} disabled={busy}>
+          从 {coverage.pending_from ?? '原排期'} 重新补查
+        </button>
       )}
       {coverage.items.length > 0 && (
         <details className="mt-2">
@@ -637,7 +646,9 @@ export function MonitoringWatchesPage() {
         version: explicitVersion ?? w.active_version ?? (w.latest_version || undefined),
         reason,
       })
-      toast.ok(`监控状态已切换为「${targetState}」${explicitVersion ? `（生效版本 v${explicitVersion}）` : ''}`)
+      toast.ok(targetState === w.state && !explicitVersion
+        ? '已保留原排期，下次调度将从未完成期开始补查'
+        : `监控状态已切换为「${targetState}」${explicitVersion ? `（生效版本 v${explicitVersion}）` : ''}`)
       await loadList()
       await loadDetail(w.id)
     } catch (e) {
@@ -968,7 +979,13 @@ export function MonitoringWatchesPage() {
                           <dt className="text-faint">可信度分布</dt>
                           <dd className="mono text-dim">{JSON.stringify(health.by_trust_level)}</dd>
                         </dl>
-                        {health.schedule_coverage && <ScheduleCoverage coverage={health.schedule_coverage} />}
+                        {health.schedule_coverage && (
+                          <ScheduleCoverage
+                            coverage={health.schedule_coverage}
+                            busy={!!busyAction}
+                            onRetry={() => void handleStateTransition(detail, detail.state, `从 ${health.schedule_coverage?.pending_from ?? '原排期'} 重新补查`)}
+                          />
+                        )}
                       </div>
                     )}
                   </div>
