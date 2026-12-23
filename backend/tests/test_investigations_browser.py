@@ -30,8 +30,6 @@ async def browser_actor(request, watch_source):
     admin = await auth_env.turn_on_local("manager", uuid4().hex)
     try:
         await auth_env.make_user("investigator", "builder", password)
-        login = await client.post("http://test/api/auth/login", json={"username": "investigator", "password": password})
-        assert login.status_code == 200
         yield client, source, key, password
     finally:
         await admin.aclose()
@@ -43,7 +41,8 @@ async def browser_actor(request, watch_source):
 async def test_chromium_investigation(browser_actor, tmp_path, monkeypatch):
     monkeypatch.setenv("AGENTLAB_MONITORING_INVESTIGATIONS", "1")
     client, source, key, password = browser_actor
-    run = (await diagnosis(client, key))["diagnosis_run_id"]
+    # The named builder starts at the public check form with just the metric.
+    entry = key if password else (await diagnosis(client, key))["diagnosis_run_id"]
     root = Path(__file__).resolve().parents[2]
     out = Path(os.getenv("AGENTLAB_INVESTIGATION_OUT", tmp_path))
     if password:
@@ -74,7 +73,7 @@ async def test_chromium_investigation(browser_actor, tmp_path, monkeypatch):
                 assert not task.done()
                 await asyncio.sleep(0.05)
             check = await asyncio.create_subprocess_exec(
-                "node", str(root / "scripts/check-investigations.mjs"), str(sock.getsockname()[1]), str(out), run,
+                "node", str(root / "scripts/check-investigations.mjs"), str(sock.getsockname()[1]), str(out), entry,
                 cwd=root, env={**os.environ, "INVESTIGATION_TEST_PASSWORD": password})
             try:
                 assert await asyncio.wait_for(check.wait(), timeout=90) == 0

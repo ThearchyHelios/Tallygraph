@@ -4,14 +4,14 @@ import { join } from 'node:path'
 import { chromium } from '../frontend/node_modules/playwright-core/index.mjs'
 import { resolveChrome } from './lib/env.mjs'
 
-const [port, out, run] = process.argv.slice(2)
+const [port, out, entry] = process.argv.slice(2)
 const password = process.env.INVESTIGATION_TEST_PASSWORD
 delete process.env.INVESTIGATION_TEST_PASSWORD
-assert(/^\d+$/.test(port) && run)
+assert(/^\d+$/.test(port) && entry)
 const base = 'http://127.0.0.1:' + port
 const browser = await chromium.launch({ executablePath: resolveChrome(), headless: true })
 const errors = []
-const log = { browser: browser.version(), run }
+const log = { browser: browser.version() }
 const page = await browser.newPage({ viewport: { width: 1440, height: 960 }, serviceWorkers: 'block', timezoneId: 'Asia/Shanghai' })
 page.setDefaultTimeout(10000)
 page.on('pageerror', e => errors.push(e.name))
@@ -30,12 +30,30 @@ async function send(name, suffix) {
   return response.json()
 }
 try {
-  await page.goto(base + '/monitoring/checks/' + run)
+  let run = entry
+  await page.goto(base + (password ? '/monitoring/attribution' : '/monitoring/checks/' + run))
   if (password) {
     await page.locator('#login-username').fill('investigator')
     await page.locator('#login-password').fill(password)
     await page.locator('[data-login-form] button').click()
+    const metric = page.getByTestId('check-metric-select')
+    await metric.selectOption(entry)
+    await page.getByRole('button', { name: /F01/ }).first().click()
+    await page.getByRole('button', { name: /L01/ }).first().click()
+    for (const [field, value] of Object.entries({
+      'base-period': '2026-11-23', 'target-period': '2026-11-30', 'base-ref': '72.22', 'target-ref': '62.22',
+    })) await page.getByTestId('check-' + field).fill(value)
+    const created = page.waitForResponse(r => r.request().method() === 'POST' && r.url().endsWith('/checks?background=false'))
+    await page.getByTestId('run-single-check-btn').click()
+    const report = await (await created).json()
+    assert.equal(report.metric_key, entry)
+    assert.equal(report.check_sheet?.status, 'verified')
+    assert.deepEqual(report.scope, { factory_code: 'F01', line_code: 'L01' })
+    run = report.diagnosis_run_id
+    log.check = { scope: report.scope, status: report.check_sheet.status, metric: report.metric_key }
+    await page.waitForURL(base + '/monitoring/checks/' + run)
   }
+  log.run = run
   await panel.getByLabel('逐步执行').check()
   const item = await send('发起调查', '/investigations')
   const id = item.id
