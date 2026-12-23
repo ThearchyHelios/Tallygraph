@@ -159,3 +159,7 @@ The original wording travels in navigation state, outside the URL. Disable and d
 ## Preserve published rules while revising a model
 
 Confirming or verifying a draft keeps the previous publication available when checking a new watch. Pending rules do not take effect early. Missing publication evidence or a source or table mismatch prevents draft reuse. Checks reproduced the missing rules across three industries and verified confirmed, verified and replaced drafts separately.
+
+## Find older watches and retain the selected record
+
+Load older items in My watches. Switching filters clears stale details, and late responses cannot replace a more recent selection. Retail, subscriptions and support each exercise fifty-three accessible watches created at the same instant and an inaccessible one. Checks cover empty results, editing across pages and the selected row after a save.

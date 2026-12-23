@@ -117,6 +117,11 @@ export function MonitoringWatchesPage() {
   const [loading, setLoading] = useState(true)
   const [stateFilter, setStateFilter] = useState<string>('')
   const [selectedWatchId, setSelectedWatchId] = useState<string | null>(searchParams.get('watch'))
+  const [nextCursor, setNextCursor] = useState<string | null>(null)
+  const activeWatch = useRef(selectedWatchId)
+  const listSequence = useRef(0)
+  const detailSequence = useRef(0)
+  const activeFilter = useRef('')
 
   // Inspector state for selected watch
   const [detail, setDetail] = useState<MonitoringWatch | null>(null)
@@ -156,26 +161,56 @@ export function MonitoringWatchesPage() {
     setFormState(value)
   }, [])
 
-  const loadList = useCallback(async () => {
+  const selectWatch = useCallback((id: string | null) => {
+    if (activeWatch.current === id) return
+    activeWatch.current = id
+    ++detailSequence.current
+    setSelectedWatchId(id)
+    setDetail(null)
+    setDetailTab('overview')
+    setCheckPeriod('')
+  }, [])
+
+  const loadList = useCallback(async (cursor?: string) => {
+    const sequence = ++listSequence.current
     setLoading(true)
     try {
-      const [wRes, mRes] = await Promise.all([
-        monitoringApi.listWatches(stateFilter ? { state: stateFilter } : undefined),
-        monitoringApi.listEnabledMetrics().catch(() => ({ items: [], total: 0 })),
+      const [page, catalog] = await Promise.all([
+        monitoringApi.listWatches({state: activeFilter.current || undefined, cursor}),
+        cursor ? null : monitoringApi.listEnabledMetrics().catch(() => ({items: []})),
       ])
-      setWatches(wRes.items)
-      setMetrics(mRes.items)
-      if (!selectedWatchId && wRes.items.length > 0) {
-        setSelectedWatchId(wRes.items[0].id)
-      }
+      if (sequence !== listSequence.current) return
+      if (catalog) setMetrics(catalog.items)
+      setWatches(prev => cursor ? Array.from(new Map([...prev, ...page.items].map(w => [w.id, w])).values()) : page.items)
+      setNextCursor(page.next_cursor ?? null)
+      if (!cursor && !activeWatch.current && page.items.length) selectWatch(page.items[0].id)
+      if (!cursor && !page.items.length) selectWatch(null)
     } catch (e) {
+      if (sequence !== listSequence.current) return
+      if (!cursor) {
+        selectWatch(null)
+        setNextCursor(null)
+        setWatches([])
+      }
       toast.error(e)
     } finally {
-      setLoading(false)
+      if (sequence === listSequence.current) setLoading(false)
     }
-  }, [stateFilter, selectedWatchId])
+  }, [selectWatch])
+
+  const changeFilter = (state: string) => {
+    if (state === activeFilter.current) return
+    activeFilter.current = state
+    setStateFilter(state)
+    selectWatch(null)
+    setWatches([])
+    setNextCursor(null)
+    void loadList()
+  }
 
   const loadDetail = useCallback(async (wid: string) => {
+    if (wid !== activeWatch.current) return
+    const sequence = ++detailSequence.current
     try {
       const [d, v, o, h, ctx] = await Promise.all([
         monitoringApi.getWatch(wid),
@@ -184,7 +219,13 @@ export function MonitoringWatchesPage() {
         monitoringApi.getWatchHealth(wid),
         monitoringApi.getWatchContext(wid).catch(() => null),
       ])
+      if (sequence !== detailSequence.current) return
+      if (activeFilter.current && d.state !== activeFilter.current) {
+        selectWatch(null)
+        return
+      }
       setDetail(d)
+      setWatches(rows => rows.map(row => row.id === d.id ? d : row))
       setVersions(v.items)
       setObservations(o.items)
       setHealth(h)
@@ -196,12 +237,15 @@ export function MonitoringWatchesPage() {
         setCheckPeriod('')
       }
     } catch (e) {
+      if (sequence !== detailSequence.current) return
+      selectWatch(null)
       toast.error(e)
     }
-  }, [])
+  }, [selectWatch])
 
   useEffect(() => {
     void loadList()
+    return () => { ++listSequence.current; ++detailSequence.current }
   }, [loadList])
 
   useEffect(() => {
@@ -272,7 +316,12 @@ export function MonitoringWatchesPage() {
           setSelection({...selected, ref: definitionRef})
         }
         setMetrics(enabled.items)
-        setSelectedWatchId(watch.id)
+        if (activeFilter.current && activeFilter.current !== watch.state) {
+          activeFilter.current = ''
+          setStateFilter('')
+          void loadList()
+        }
+        selectWatch(watch.id)
         setEditingWatch(watch)
         setForm(watchForm(watch, metric.unit, true))
         setCreateTab('form')
@@ -304,7 +353,7 @@ export function MonitoringWatchesPage() {
     void openDraft().catch(e => {
       if (sequence === opening.current) setDirectoryError(e instanceof Error ? e.message : '暂时无法获取跟踪对象。')
     })
-  }, [location.state, searchParams, setSearchParams, resetEditor, setForm])
+  }, [location.state, searchParams, setSearchParams, resetEditor, setForm, loadList, selectWatch])
 
   const openEditModal = (watch: MonitoringWatch) => {
     resetEditor()
@@ -418,9 +467,15 @@ export function MonitoringWatchesPage() {
         }
       } else toast.ok('草稿已保存，未切换生效版本。')
       setCreateOpen(false)
-      setSelectedWatchId(saved.id)
+      const outsideFilter = activeFilter.current && activeFilter.current !== saved.state
+      if (outsideFilter) {
+        activeFilter.current = ''
+        setStateFilter('')
+      }
+      selectWatch(saved.id)
       setDetailTab('overview')
-      await loadList()
+      // Updating a loaded row must not move an older watch off the user's page.
+      if (outsideFilter || !watches.some(w => w.id === saved.id)) await loadList()
       await loadDetail(saved.id)
     } catch (e) {
       toast.error(e)
@@ -495,7 +550,10 @@ export function MonitoringWatchesPage() {
       title="我的监控"
       subtitle="查看检查到哪一期、异常条件和提醒状态。修改后先用历史数据验证，再切换生效。"
       hasDemoData={watches.some((w) => w.name.startsWith('[合成演示]'))}
-      onRefresh={() => void loadList()}
+      onRefresh={() => {
+        void loadList()
+        if (activeWatch.current) void loadDetail(activeWatch.current)
+      }}
       actions={
         <button type="button" className="btn btn-sm btn-primary" onClick={openCreateModal}>
           <Plus size={13} />
@@ -522,14 +580,15 @@ export function MonitoringWatchesPage() {
                   'rounded-md px-2.5 py-1 text-2xs font-medium transition-colors',
                   stateFilter === f.k ? 'bg-accent text-white' : 'border bg-panel text-dim hover:text-fg',
                 )}
-                onClick={() => setStateFilter(f.k)}
+                onClick={() => changeFilter(f.k)}
               >
                 {f.l}
               </button>
             ))}
           </div>
 
-          <div className="rounded-xl border bg-panel divide-y">
+          <div role="region" aria-label="监控清单"
+            className="max-h-[40dvh] divide-y overflow-y-auto rounded-xl border bg-panel lg:max-h-[calc(100dvh-15rem)]">
             {loading && !watches.length ? (
               <div className="flex items-center justify-center gap-2 p-8 text-xs text-dim">
                 <Spinner size={14} />
@@ -537,14 +596,15 @@ export function MonitoringWatchesPage() {
               </div>
             ) : watches.length === 0 ? (
               <div className="p-6 text-center text-xs text-dim">
-                暂无监控任务，点击右上角「新建指标跟踪」创建。
+                {stateFilter ? '没有符合条件的监控。' : '暂无监控任务，点击右上角「新建指标跟踪」创建。'}
               </div>
             ) : (
               watches.map((w) => (
                 <button
                   key={w.id}
                   type="button"
-                  onClick={() => setSelectedWatchId(w.id)}
+                  aria-pressed={selectedWatchId === w.id}
+                  onClick={() => selectWatch(w.id)}
                   className={clsx(
                     'block w-full px-4 py-3 text-left transition-colors',
                     selectedWatchId === w.id ? 'bg-hover/80' : 'hover:bg-hover/40',
@@ -562,12 +622,14 @@ export function MonitoringWatchesPage() {
                 </button>
               ))
             )}
+            {nextCursor && <button type="button" className="btn btn-sm w-full" disabled={loading}
+              onClick={() => void loadList(nextCursor)}>{loading ? '加载中…' : '加载更多监控'}</button>}
           </div>
         </section>
 
         {/* Right Detail Inspector */}
         <section className="min-w-0">
-          {!detail ? (
+          {!detail || detail.id !== selectedWatchId ? (
             <div className="flex h-64 items-center justify-center rounded-xl border bg-panel text-xs text-faint">
               请选择左侧监控任务查看配置、健康状态、历史版本与观察记录
             </div>
