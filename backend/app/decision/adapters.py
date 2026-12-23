@@ -165,9 +165,9 @@ class PlatformFactSource:
         principal: Any = None,
     ) -> GroundingPayload:
         from app.api import deps
-        from app.core.artifact_store import load as load_artifact
+        from app.decision.caliber import issued_metric
         from app.data.engine import QueryLimits, masked_columns, run_query
-        from app.data.entities import get_entity_by_key
+        from app.data.entities import get_entity_by_key, list_entities
         from app.data.guard import check as check_sql_guard
         from app.data.semantic_metrics import (
             authorized_metric_source_ids,
@@ -175,7 +175,7 @@ class PlatformFactSource:
             get_metric,
         )
         from app.db.base import SessionLocal
-        from app.db.models import Artifact, DataSource, Run, Workflow
+        from app.db.models import DataSource
 
         now_iso = as_of_iso or utc_iso()
         out = GroundingPayload()
@@ -296,63 +296,24 @@ class PlatformFactSource:
                     metric_id = (qs.get("metric", [None])[0] or "").strip() or None
                     fact_key = explicit_fact_key or (qs.get("fact", [None])[0]) or metric_id or wf_id
                     if not wf_id:
+                        out.unresolved_refs.append({"ref": uri, "reason": "缺少口径工作流标识"})
                         continue
                     try:
-                        wf = await db.get(Workflow, wf_id)
-                        if wf is None or wf.published_version is None:
-                            out.unresolved_refs.append({"ref": uri, "reason": f"受管口径工作流 `{wf_id}` 不存在或尚未发布"})
-                            continue
-                        if restricted and not await deps.can_read_workflow(eff_principal, wf.id):
-                            out.unresolved_refs.append({"ref": uri, "reason": f"当前账号无权读取受管口径工作流 `{wf.name}`"})
-                            continue
-                        run_row = (
-                            await db.execute(
-                                select(Run)
-                                .where(Run.workflow_id == wf.id, Run.status == "succeeded")
-                                .order_by(Run.finished_at.desc(), Run.created_at.desc())
-                                .limit(1)
-                            )
-                        ).scalar_one_or_none()
-                        if run_row is None:
-                            out.unresolved_refs.append({"ref": uri, "reason": f"受管口径工作流「{wf.name}」尚无成功运行快照"})
-                            continue
-                        arts = list(
-                            (
-                                await db.execute(
-                                    select(Artifact).where(Artifact.run_id == run_row.id).order_by(Artifact.created_at.desc())
-                                )
-                            ).scalars()
-                        )
-                        found_val: Any = None
-                        found_art_id: str | None = None
-                        found_label = metric_id or wf.name
-                        for art in arts:
-                            payload = load_artifact(art.id)
-                            if not isinstance(payload, dict):
-                                continue
-                            metrics_map = payload.get("metrics")
-                            if isinstance(metrics_map, dict) and metrics_map:
-                                pick_key = metric_id if (metric_id and metric_id in metrics_map) else next(iter(metrics_map.keys()))
-                                entry = metrics_map.get(pick_key)
-                                raw_v = entry.get("value") if isinstance(entry, dict) else entry
-                                if raw_v is not None:
-                                    found_val = _coerce_scalar(raw_v)
-                                    found_art_id = art.id
-                                    found_label = str(
-                                        (entry.get("label") or entry.get("name") or pick_key) if isinstance(entry, dict) else pick_key
-                                    )
-                                    break
-                        if found_val is None:
-                            out.unresolved_refs.append({"ref": uri, "reason": f"受管口径工作流「{wf.name}」最新运行未产出可提取指标值"})
-                            continue
+                        wf, run_row, metric, found_art_id = await issued_metric(
+                            db, eff_principal, wf_id, parsed.query, now_iso)
+                        found_val = _coerce_scalar(metric["value"])
+                        if isinstance(found_val, float) and not math.isfinite(found_val):
+                            raise ValueError("指标值必须是有限值")
+                        found_label = str(metric.get("name") or metric["id"])
+                        issued_at = utc_iso(run_row.finished_at)
                         out.facts[fact_key] = found_val
-                        out.fact_timestamps[fact_key] = now_iso
+                        out.fact_timestamps[fact_key] = issued_at
                         out.evidence_refs.append(
                             {
                                 "claim": f"受管口径工作流「{wf.name}」指标「{found_label}」正式值 = {found_val}（映射至事实 `{fact_key}`）",
                                 "source": uri,
-                                "snapshot_time": now_iso,
-                                "formula_or_query": f"workflow={wf.id} v{wf.published_version} run={run_row.id}",
+                                "snapshot_time": issued_at,
+                                "formula_or_query": f"workflow={wf.id} v{run_row.version} run={run_row.id}",
                                 "artifact_sha256": found_art_id,
                                 "causal_grade": "deterministic_formula",
                             }
@@ -379,6 +340,15 @@ class PlatformFactSource:
                         if ds is None or not getattr(ds, "enabled", True):
                             out.unresolved_refs.append({"ref": uri, "reason": f"指标 `{metric_key}` 关联数据源不存在或已停用"})
                             continue
+                        params = parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True)
+                        if any(len(v) != 1 or not v[0].strip() for v in params.values()):
+                            raise ValueError("指标参数为空或重复")
+                        if "version" in params and params["version"][0] != str(metric.version):
+                            raise ValueError("该指标版本已变更，请重新确认口径")
+                        if date_from and date_to and date_from > date_to:
+                            raise ValueError("开始日期晚于结束日期")
+                        selectors = {"date_from", "date_to", "fact", "version"}
+                        filters = {k: v[0] for k, v in params.items() if k not in selectors}
                         compiled_sql, _ = compile_metric_sql(
                             metric,
                             source=ds,
@@ -386,7 +356,9 @@ class PlatformFactSource:
                             date_to=date_to,
                             group_by=[],
                             group_by_date=False,
-                            filters={},
+                            filters=filters,
+                            entities=await list_entities(db) if filters else (),
+                            include_text_timestamps=True,
                             limit=5,
                         )
                         safe_sql = check_sql_guard(str(compiled_sql), readonly=True, source_name=ds.name, dialect=ds.kind or "sqlite")
@@ -402,17 +374,16 @@ class PlatformFactSource:
                                 else {k: (None if str(k).lower() in ds_masked else v) for k, v in r.items()}
                                 for r in rows
                             ]
-                        val = None
-                        if rows:
-                            first = rows[0]
-                            if isinstance(first, dict):
-                                val = next((v for v in first.values() if v is not None), None)
-                            elif isinstance(first, (list, tuple)) and first:
-                                val = first[0]
+                        if qres.truncated or len(rows) != 1 or len(cols) != 1:
+                            raise ValueError("决策事实需要唯一且完整的指标值")
+                        first = rows[0]
+                        val = first.get(cols[0]) if isinstance(first, dict) else first[0]
                         if val is None:
                             out.unresolved_refs.append({"ref": uri, "reason": f"语义指标 `{metric_key}` 查询返回空值"})
                             continue
                         coerced = _coerce_scalar(val)
+                        if isinstance(coerced, (list, dict)) or (isinstance(coerced, float) and not math.isfinite(coerced)):
+                            raise ValueError("指标无法作为单个有效值使用")
                         out.facts[fact_key] = coerced
                         out.fact_timestamps[fact_key] = now_iso
                         out.evidence_refs.append(
@@ -421,7 +392,7 @@ class PlatformFactSource:
                                 "source": uri,
                                 "snapshot_time": now_iso,
                                 "formula_or_query": safe_sql,
-                                "artifact_sha256": _hash_payload({"metric": metric_key, "sql": safe_sql, "columns": cols, "rows": rows[:5]}),
+                                "artifact_sha256": _hash_payload({"metric": metric_key, "version": metric.version, "sql": safe_sql, "columns": cols, "rows": rows[:5]}),
                                 "causal_grade": "deterministic_formula",
                             }
                         )
