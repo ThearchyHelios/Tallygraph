@@ -19,13 +19,16 @@ from app.api import deps
 from app.data.engine import QueryLimits, masked_columns, run_query
 from app.data.entities import list_entities
 from app.data.names import name_key
-from app.data.semantic_metrics import compile_metric_sql
+from app.data.request_budget import SourceRequestLimitExceeded
+from app.data.semantic_metrics import _normalize_metric_payload, compile_metric_sql, confirmed_metric_links
 from app.db.models import DataSource
 from app.db.models_metrics import SemanticMetric
 from app.monitoring.diagnose import authorize_diagnosis_access
+from app.monitoring.drilldown import check_factor_links_applicable_scope
 from app.monitoring.plan_math import PlanIssue, Reading, check_formula, closes, formula_result, number
 from app.monitoring.plan_types import PlanDocument, PlanNode
 from app.monitoring.reconcile import reconcile_metric_periods
+from app.monitoring.subjects import parent_dims_for_metric, resolve_canonical_object_scope
 from app.monitoring.watch_context import published_watch_context
 from app.semantics.windows import period_days
 
@@ -54,16 +57,21 @@ def _steps(document: PlanDocument, root: str, metrics, masked):
     if not document.nodes:
         raise PlanIssue("请添加至少一个分析步骤。")
     resolved = {}
+    focuses = {"": {root}}
     ancestry = {}
     pending = list(document.nodes)
     while pending:
         node = next(n for n in pending if not n.parent_id or n.parent_id in resolved)
         pending.remove(node)
         key = node.metric_key or resolved.get(node.parent_id, root)
+        if key not in focuses[node.parent_id]:
+            raise PlanIssue(f"「{node.label}」请沿用上级指标，或选择上级的构成项或证据指标。")
         focus = metrics[key]
+        focuses[node.id] = {key}
         ancestors = ancestry.get(node.parent_id, set())
         if node.kind == "formula":
             check_formula(node.operation, focus, [metrics[k] for k in node.operands])
+            focuses[node.id].update(node.operands)
             if ancestors.intersection(node.operands) or key in ancestors:
                 raise PlanIssue(f"「{node.label}」的公式循环引用了上级指标。")
         elif node.kind == "dimension":
@@ -74,6 +82,8 @@ def _steps(document: PlanDocument, root: str, metrics, masked):
                 raise PlanIssue(f"「{node.label}」选择的维度已被遮罩，请更换维度。")
         elif node.kind == "hypothesis" and key == node.evidence_key:
             raise PlanIssue("不能用指标本身作为原因的证据，请另选证据指标或保留人工核实。")
+        elif node.evidence_key:
+            focuses[node.id].add(node.evidence_key)
         resolved[node.id] = key
         ancestry[node.id] = (ancestors | {key}) if node.kind == "formula" else ancestors
         yield node, key
@@ -103,6 +113,14 @@ async def _bind(session, metric_key, draft, principal):
         raise PlanIssue("请选择按日、周或月统计的主指标。")
     masked = {name_key(c) for c in masked_columns(source.options)}
     steps = list(_steps(document, metric_key, metrics, masked))
+    # Re-check actual definitions (including inactive conditional paths) with
+    # the same catalog and column policy as the metric editor. Never dispatch a
+    # source query just to check a branch whose trigger did not fire.
+    for metric in metrics.values():
+        try:
+            await _normalize_metric_payload(session, {"links": []}, existing=metric)
+        except (LookupError, ValueError):
+            raise PlanIssue(f"「{metric.name}」的来源字段已变化、不可用或已被遮罩，请重新核对指标。") from None
     return _Bound(root, source, metrics, steps)
 
 
@@ -151,14 +169,19 @@ class _Execution:
         self.values: dict[str, Reading] = {}
         self.contexts: dict[str, dict] = {}
         self.evidence: dict[str, dict] = {}
+        self.groupings: dict[tuple[str, str], dict] = {}
 
     async def read(self, key: str) -> Reading:
         if key in self.values:
             return self.values[key]
         metric = self.plan.metrics[key]
         context = self.contexts[key] = await published_watch_context(self.session, metric)
-        if any(not _dimension(metric, dim) for dim in self.scope):
-            raise PlanIssue(f"「{metric.name}」不支持当前对象范围，无法与主指标一起核对。")
+        if key != self.plan.root.key:
+            root = self.contexts[self.plan.root.key]
+            if (context.get("timezone", "Asia/Shanghai") != root.get("timezone", "Asia/Shanghai")
+                    or context.get("rule", {}).get("business_day_cutoff_hour", 0)
+                    != root.get("rule", {}).get("business_day_cutoff_hour", 0)):
+                raise PlanIssue(f"「{metric.name}」的时区或切日时间与主指标不同，请先统一统计期间。")
         result = await reconcile_metric_periods(
             self.session, metric=metric, source=self.plan.source, scope=self.scope,
             base_period=self.periods[0], target_period=self.periods[1],
@@ -182,12 +205,15 @@ class _Execution:
         if dimension in self.scope:
             raise PlanIssue("该维度已固定为单一对象，请改用其他维度或扩大检查范围。")
         metric = self.plan.metrics[reading.key]
+        # Preserve composite identity. A member code can recur under multiple parents.
+        parents = parent_dims_for_metric(metric, dimension)
+        group_keys = [k for k in parents if k not in self.scope] + [dimension]
         grouped = []
         for period in self.periods:
             first, last = period_days(period, self.plan.grain)
             sql, _ = compile_metric_sql(
                 metric, source=self.plan.source, entities=self.entities, filters=self.scope,
-                group_by_date=True, time_grain=self.plan.grain, group_by=[dimension],
+                group_by_date=True, time_grain=self.plan.grain, group_by=group_keys,
                 date_from=first.isoformat(), date_to=last.isoformat(), limit=_MAX_GROUPS + 1,
             )
             rows = await run_query(self.plan.source, sql, limits=QueryLimits(timeout_seconds=12, max_rows=_MAX_GROUPS))
@@ -195,12 +221,13 @@ class _Execution:
                 raise PlanIssue("分组过多，无法核对完整结果。请缩小检查范围。")
             by_member = {}
             for row in rows.rows:
-                if len(row) != 3 or str(row[0]) != period or row[1] is None or not str(row[1]).strip():
+                if (len(row) != len(group_keys) + 2 or str(row[0]) != period
+                        or any(x is None or not str(x).strip() for x in row[1:-1])):
                     raise PlanIssue("期间或分组标识缺失，请检查业务维度。")
-                member = str(row[1])
+                member = tuple(map(str, row[1:-1]))
                 if member in by_member:
                     raise PlanIssue("同一对象在同一期有多个分组结果，请检查统计层级。")
-                by_member[member] = number(row[2])
+                by_member[member] = number(row[-1])
             if not by_member:
                 raise PlanIssue("没有可核对的分组明细。")
             grouped.append(by_member)
@@ -215,8 +242,8 @@ class _Execution:
         for member in sorted(base.keys() | target.keys()):
             a, b = base.get(member), target.get(member)
             delta = float(b - a) if a is not None and b is not None else None
-            items.append({"member": member, "base_value": float(a) if a is not None else None,
-                          "target_value": float(b) if b is not None else None,
+            items.append({"member": " / ".join(member), "scope": {**self.scope, **dict(zip(group_keys, member))},
+                          "base_value": float(a) if a is not None else None, "target_value": float(b) if b is not None else None,
                           "delta": delta, "contribution": delta if closed else None})
         items.sort(key=lambda item: abs(item["delta"] or 0), reverse=True)
 
@@ -237,9 +264,16 @@ class _Execution:
         if not _test(focus.delta, node.condition, node.threshold):
             return {"status": "skipped", "summary": f"「{focus.name}」变化 {focus.delta:+g} {focus.delta_unit}，未达到触发条件。"}
         if node.kind == "formula":
+            links = [link for link in confirmed_metric_links(self.plan.metrics[key], kind="factor")
+                     if link.get("target_metric_key") in node.operands]
+            if links and not check_factor_links_applicable_scope(links, self.scope)[0]:
+                raise PlanIssue("当前对象超出了构成指标的已核验范围，请重新选择。")
             return formula_result(node.operation, focus, [await self.read(k) for k in node.operands])
         if node.kind == "dimension":
-            return await self.groups(focus, node.dimension)
+            group = key, node.dimension
+            if group not in self.groupings:
+                self.groupings[group] = await self.groups(focus, node.dimension)
+            return self.groupings[group]
         details = []
         if node.countercheck:
             details.append(f"人工排查反例　{node.countercheck}")
@@ -256,14 +290,35 @@ class _Execution:
                 "evidence_key": node.evidence_key, "details": details}
 
 
-def _match_report(report, root, reading, periods, scope):
+async def _check_scope(bound, scope, entities):
+    if not scope:
+        return
+    if not isinstance(scope, dict) or any(not isinstance(v, (str, int, float)) or not str(v).strip()
+                                          for v in scope.values()):
+        raise PlanIssue("请给每个筛选项选择一个有效业务对象。")
+    for key in scope:
+        root_dim = _dimension(bound.root, key)
+        for metric in bound.metrics.values():
+            dim = _dimension(metric, key)
+            if (not root_dim or not dim or dim.get("contribution_only")
+                    or (dim.get("entity_key") or "") != (root_dim.get("entity_key") or "")):
+                raise PlanIssue(f"「{metric.name}」无法使用同一业务对象筛选，请核对各指标的范围。")
+    if any(set(parent_dims_for_metric(bound.root, key)) - scope.keys() for key in scope):
+        _, ambiguous = await resolve_canonical_object_scope(
+            metric=bound.root, source=bound.source, scope=scope, entities=entities)
+        if ambiguous:
+            raise PlanIssue("同名对象位于多个上级范围，请补充上级对象后再检查。")
+
+
+def _match_report(report, root, reading, periods, scope, definition):
     """The watch evidence describes one pair, scope and revision, rounded to 4 places."""
     if (report.get("status") != "completed" or str(report.get("trust_level", "")).startswith("blocked")
-            or report.get("metric_key") != root.key or report.get("scope", {}) != scope
+            or report.get("metric_key") != root.key or report.get("scope") != scope
             or report.get("base_period") != periods[0] or report.get("target_period") != periods[1]
-            or report.get("time_grain", root.default_time_grain) != root.default_time_grain
-            or report.get("metric_version", root.version) != root.version
-            or report.get("unit", root.unit) != root.unit):
+            or report.get("time_grain") != root.default_time_grain
+            or report.get("metric_version") != root.version
+            or report.get("definition_hash") != definition
+            or report.get("unit") != root.unit):
         raise PlanIssue("监控报告与本次指标、范围、版本或期间不符，请重新核对。")
     for observed, field in [(reading.base, "base_value"), (reading.target, "target_value")]:
         if abs(observed - number(report.get(field))) > Decimal("0.00005001"):
@@ -271,6 +326,8 @@ def _match_report(report, root, reading, periods, scope):
 
 
 def _failure(exc):
+    if isinstance(exc, SourceRequestLimitExceeded):
+        return "本次核对已达到查询预算，请缩小检查范围或减少分析步骤。"
     if isinstance(exc, PlanIssue):
         return str(exc)
     if isinstance(exc, PermissionError):
@@ -294,14 +351,17 @@ async def evaluate_plan(
         out["unit"] = bound.root.unit
         try:
             first, second = (period_days(p, bound.grain)[0] for p in periods)
-            if first >= second:
+            length = 7 if bound.grain == "month" else 10
+            if first >= second or any(d.isoformat()[:length] != p for d, p in zip((first, second), periods)):
                 raise ValueError
         except (ValueError, TypeError, OverflowError):
             raise PlanIssue("请按指标周期填写先后有序的两期，周统计需填周一，月统计需填年月。") from None
-        execution = _Execution(session, bound, periods, scope, await list_entities(session))
+        entities = await list_entities(session)
+        await _check_scope(bound, scope, entities)
+        execution = _Execution(session, bound, periods, scope, entities)
         root = await execution.read(metric_key)
         if report is not None:
-            _match_report(report, bound.root, root, periods, scope)
+            _match_report(report, bound.root, root, periods, scope, execution.evidence[metric_key]["definition_hash"])
         out.update(base_value=float(root.base), target_value=float(root.target), evidence=execution.evidence,
                    trust_level=execution.evidence[metric_key]["trust_level"])
         statuses = {}
@@ -311,6 +371,8 @@ async def evaluate_plan(
             else:
                 try:
                     result = await execution.step(node, focus)
+                except SourceRequestLimitExceeded:
+                    raise
                 except Exception as exc:
                     result = {"status": "blocked", "summary": _failure(exc)}
                     out["issues"].append(f"「{node.label}」{result['summary']}")

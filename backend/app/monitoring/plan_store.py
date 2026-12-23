@@ -10,6 +10,7 @@ from app.db.models import DataSource
 from app.db.models_metrics import SemanticMetric
 from app.db.models_monitoring import MetricWatch
 from app.db.models_plans import AttributionPlan, PlanRevision
+from app.monitoring.plan_engine import validate_plan
 from app.monitoring.watch_access import source_access, visible_watch_ids
 
 
@@ -103,4 +104,7 @@ async def all_plans(session):
 
 async def detail(session, plan_id):
     plan, metric = await fetch(session, plan_id)
-    return summary(plan, metric)
+    result = summary(plan, metric)
+    result["issues"] = await validate_plan(session, metric_key=metric.key, draft=plan.draft,
+                                           principal=deps.current_principal())
+    return result
