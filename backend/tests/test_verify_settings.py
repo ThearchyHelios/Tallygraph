@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 
 from app.api.settings import (
     VERIFY_DEFAULTS,
@@ -29,11 +29,20 @@ from app.main import app
 
 @pytest.fixture(autouse=True)
 async def clean():
+    # 其他复算测试会沿同一条链查裁判模型。恢复原设置，避免引用已拆除的临时接入。
+    keys = Setting.key.in_([VERIFY_GROUP, spend.SPEND_KEY, "judge", "copilot"])
     async with SessionLocal() as session:
-        await session.execute(delete(Setting).where(Setting.key.in_(
-            [VERIFY_GROUP, spend.SPEND_KEY, "judge", "copilot"])))
+        original = (await session.execute(select(Setting.__table__).where(keys))).mappings().all()
+        await session.execute(delete(Setting).where(keys))
         await session.commit()
-    yield
+    try:
+        yield
+    finally:
+        async with SessionLocal() as session:
+            await session.execute(delete(Setting).where(keys))
+            if original:
+                await session.execute(Setting.__table__.insert(), [dict(row) for row in original])
+            await session.commit()
 
 
 def client() -> AsyncClient:
