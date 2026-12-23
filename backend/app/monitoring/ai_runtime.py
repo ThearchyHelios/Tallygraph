@@ -453,6 +453,19 @@ async def parse_nl_watch_draft(
     matched_metric = None
     if preferred_metric_key:
         matched_metric = next((m for m in enabled_metrics if m.key == preferred_metric_key), None)
+        if matched_metric is None:
+            raise ValueError("已选指标不可用，请重新核对口径。")
+        if any(
+            m.key != matched_metric.key and m.name and m.name != matched_metric.name
+            and m.name.lower() in lower_text and m.name.lower() not in (matched_metric.name or "").lower()
+            for m in enabled_metrics
+        ):
+            ambiguities.append({
+                "field": "selected_metric",
+                "question": f"描述里出现了其他指标。请确认只跟踪已选的「{matched_metric.name}」，或返回目录重新选择。",
+            })
+        # A directory selection is authoritative. Only pass that metric to the assistant.
+        enabled_metrics = [matched_metric]
     if matched_metric is None:
         # Score by exact key or name substring match
         scored: list[tuple[int, Any]] = []
@@ -483,7 +496,7 @@ async def parse_nl_watch_draft(
     if matched_metric is None:
         ambiguities.append({
             "field": "metric_key",
-            "question": "未能在受管语义指标库中唯一匹配目标指标，请在表单中手动选择 metric_key。",
+            "question": "未能确定要跟踪的指标，请在表单中选择。",
             "options": [{"label": f"{m.name} ({m.key})", "value": m.key} for m in enabled_metrics[:8]],
         })
 

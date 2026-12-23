@@ -121,3 +121,7 @@ Resolve live dependencies on independent metrics first. Manage modeled and workf
 From a metric, request deactivation or deletion. Explain why, review impact and track progress. Reviewers open requests from My work and may reject or approve. A builder follows an approved independent metric request to management for a final check and execution. Restoration requires a new review from the original request. Modeled and workflow changes must be verified at the source. External changes are not automatically marked executed.
 
 Test withdrawal, resubmission, rejection, approval and execution using three accounts. Verify deactivation removes the directory entry and restoration exposes a new version. Separately test irreversible removal in an isolated environment.
+
+## Drafting a watch for a selected definition
+
+Start with a dated metric in the directory. Describe the rule or fill it in directly. Authorization and the selected revision are checked before and after generation and again when saving. A namesake cannot replace the chosen metric. Resolve missing time, object or threshold information. Review the name, unit and scope before saving.

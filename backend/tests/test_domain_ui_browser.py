@@ -3,7 +3,6 @@ import asyncio
 import os
 from pathlib import Path
 import socket
-from urllib.parse import urlsplit
 
 from fastapi import FastAPI
 from openpyxl import Workbook
@@ -13,6 +12,7 @@ import uvicorn
 from app.main import app
 from app.web import mount_web
 from tests.appdb import isolated_sqlite_app_db
+from tests.watch_browser_provider import configure_watch_provider
 
 
 def workbook(path, title, rows):
@@ -67,18 +67,7 @@ async def test_domain_workspace(scene, tmp_path):
     model = os.getenv("AGENTLAB_WATCH_LIVE_MODEL")
     async with isolated_sqlite_app_db(tmp_path) as session, asyncio.timeout(180 if model else 120):
         if model:
-            from app.core.crypto import encrypt
-            from app.db.models import Provider
-
-            endpoint = Path(os.environ["AGENTLAB_WATCH_LIVE_ENDPOINT_FILE"]).read_text().strip()
-            target = urlsplit(endpoint)
-            if target.scheme != "http" or target.hostname not in ("localhost", "127.0.0.1", "::1"):
-                raise ValueError("The watch browser test expects an isolated loopback provider.")
-            session.add(Provider(
-                name="watch-assistant", kind="openai_compatible", default_model=model,
-                base_url=endpoint, api_key=encrypt("local"), enabled=True,
-            ))
-            await session.commit()
+            await configure_watch_provider(session, model)
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             server = uvicorn.Server(uvicorn.Config(local, lifespan="off", access_log=False, log_level="error"))

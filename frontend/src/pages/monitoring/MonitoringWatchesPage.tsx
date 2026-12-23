@@ -19,7 +19,7 @@ import clsx from 'clsx'
 import { monitoringApi } from '../../api/monitoring'
 import { periodLabel, scheduleFor, watchExample } from './metricRules'
 import { buildDraftConfigFromForm, defaultsFor, hasSecondThreshold, isRange, watchForm, watchFormError, type WatchFormState } from './watchForm'
-import { get } from '../../api/http'
+import { getWatchDefinition, type WatchDefinition } from '../../api/watchDefinition'
 import { useAuth, atLeast, loginOn } from '../../store/auth'
 import { WatchSchedule } from './WatchSchedule'
 import { WatchAdjustmentPanel } from './WatchAdjustmentPanel'
@@ -104,7 +104,7 @@ const INV_MODES = [
   { value: 'autonomous', label: '允许 AI 在限额内规划调查' },
 ]
 
-type DefinitionSelection = {metric_key: string; name: string; caption: string; edition: number; ref: string}
+type DefinitionSelection = WatchDefinition & {ref: string}
 
 export function MonitoringWatchesPage() {
   const navigate = useNavigate()
@@ -242,7 +242,8 @@ export function MonitoringWatchesPage() {
     setSearchParams(next, { replace: true, state: null })
     resetEditor()
     setCreateOpen(false)
-    if (typeof location.state?.requirement === 'string') setNlPrompt(location.state.requirement)
+    const requirement = typeof location.state?.requirement === 'string' ? location.state.requirement : ''
+    setNlPrompt(requirement)
     const sequence = opening.current
     const openDraft = async () => {
       if (edit !== null) {
@@ -266,14 +267,16 @@ export function MonitoringWatchesPage() {
         setForm(watchForm(res, res.unit))
         setCreateTab('form')
       } else if (ref !== null) {
-        const item = await get<DefinitionSelection>('/monitoring/metrics/definition?ref=' + encodeURIComponent(ref))
+        const item = await getWatchDefinition(ref)
         if (sequence !== opening.current) return
-        const metric = (await monitoringApi.listEnabledMetrics()).items.find(m => m.key === item.metric_key)
+        const available = await monitoringApi.listEnabledMetrics()
         if (sequence !== opening.current) return
+        const metric = available.items.find(m => m.key === item.metric_key)
         if (!metric) throw new Error('该指标已不可用，请返回目录重新选择。')
+        setMetrics(available.items)
         setSelection({...item, ref})
         setForm({...defaultsFor(metric), name: item.name + ' 持续跟踪'})
-        setCreateTab('form')
+        setCreateTab(requirement.trim() ? 'nl' : 'form')
       }
       setCreateOpen(true)
     }
@@ -295,10 +298,10 @@ export function MonitoringWatchesPage() {
     const sequence = ++opening.current
     setNlBusy(true)
     try {
-      const res = await monitoringApi.parseNLWatch(nlPrompt.trim(), selection?.metric_key)
+      const res = await monitoringApi.parseNLWatch(nlPrompt.trim(), selection?.metric_key, selection?.ref)
       if (sequence !== opening.current) return
-      const ambiguous = res.ambiguities.some(a => a.field === 'metric_key')
-      if (selection && (ambiguous || res.metric_key !== selection.metric_key)) {
+      const ambiguous = !selection && res.ambiguities.some(a => a.field === 'metric_key')
+      if (selection && res.metric_key !== selection.metric_key) {
         toast.warn('所选口径无法匹配，请回目录重新核对。')
         return
       }
@@ -329,8 +332,9 @@ export function MonitoringWatchesPage() {
 
   const metricFor = (w: MonitoringWatch) => metrics.find(m => m.key === (w.active_version_detail?.metric_key ?? w.metric_key))
   const selectedMetricObj = metrics.find(m => m.key === form.metric_key)
-  const pending = (nlResult?.ambiguities ?? []).filter(a => !['metric_key', 'scope'].includes(a.field))
-  const needsConfirmation = !!nlResult && (!selectedMetricObj || pending.some((_, i) => !confirmed.includes(i)) || !confirmed.includes(-1))
+  const pending = (nlResult?.ambiguities ?? []).filter(a => a.field !== 'scope' && (selection || a.field !== 'metric_key'))
+  const needsConfirmation = (createTab === 'nl' && !nlResult) ||
+    (!!nlResult && (!selectedMetricObj || pending.some((_, i) => !confirmed.includes(i)) || !confirmed.includes(-1)))
   const error = watchFormError(form) || (!selectedMetricObj ? '该指标不可用，请重新选择。' : '')
   const draftConfig = () => ({
     ...buildDraftConfigFromForm(form),
@@ -933,7 +937,7 @@ export function MonitoringWatchesPage() {
               requirement={nlPrompt} unit={selectedMetricObj?.unit ?? ''} onBusy={setNlBusy}
               onApply={next => { setAdjusted(true); setForm(next) }} />
           )}
-          {!editingWatch && !origin && !selection && (
+          {!editingWatch && !origin && (
             <div className="flex gap-2 border-b pb-2">
               <button
                 type="button"
@@ -960,10 +964,11 @@ export function MonitoringWatchesPage() {
             </div>
           )}
 
-          {createTab === 'nl' && !editingWatch && !origin && !selection && (
+          {selection && <p className="text-xs">已从口径目录选择 {selection.name} · {selection.caption} · 版本 {selection.edition}。请确认跟踪范围和规则。</p>}
+          {createTab === 'nl' && !editingWatch && !origin && (
             <div className="flex flex-col gap-3 rounded-lg border bg-elev/50 p-3.5">
               <label className="text-xs font-medium text-fg">
-                描述您的业务监控需求（AI 将转换为结构化草稿，不会自动启用监控或开启通知）：
+                描述业务监控需求。重新起草会替换表单内容，不会自动启用监控或通知。
               </label>
               <textarea
                 className="field min-h-20 text-xs"
@@ -981,7 +986,7 @@ export function MonitoringWatchesPage() {
               />
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap gap-1.5">
-                  {metrics.slice(0, 2).map((m) => {
+                  {(selection ? metrics.filter(m => m.key === selection.metric_key) : metrics.slice(0, 2)).map((m) => {
                     const ex = watchExample(m)
                     return (
                       <button
@@ -992,7 +997,7 @@ export function MonitoringWatchesPage() {
                         onClick={() => {
                           setNlPrompt(ex)
                           setNlResult(null)
-                          setForm(defaultsFor())
+                          setForm(defaultsFor(selection ? m : undefined))
                         }}
                       >
                         快速模板：{m.name}
@@ -1032,9 +1037,8 @@ export function MonitoringWatchesPage() {
             </div>
           )}
 
-          {selection && <p className="text-xs">已从口径目录选择 {selection.name} · {selection.caption} · 版本 {selection.edition}。请确认跟踪范围和规则。</p>}
           {nlResult && <div data-testid="watch-confirm" className="space-y-2 rounded-lg border bg-panel p-3 text-xs">
-            {nlResult.ambiguities.filter(a => ['scope', 'metric_key'].includes(a.field)).map((a, i) =>
+            {nlResult.ambiguities.filter(a => a.field === 'scope' || (!selection && a.field === 'metric_key')).map((a, i) =>
               <p className="text-warn" key={i}>{a.question}</p>)}
             {selectedMetricObj && <>
               <p>请先调整下方规则，再逐项确认。修改后需要重新核对。</p>

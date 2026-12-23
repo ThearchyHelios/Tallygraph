@@ -1009,8 +1009,8 @@ export const monitoringApi = {
     get<MetricMonitoringContext>(
       `/monitoring/watches/${encodeURIComponent(watchId)}/context${qs({ search })}`,
     ),
-  parseNLWatch: (prompt: string, preferred_metric_key?: string) =>
-    post<NLWatchParseResult>('/monitoring/watches/parse-nl', { prompt, preferred_metric_key }),
+  parseNLWatch: (prompt: string, preferred_metric_key?: string, definition_ref?: string) =>
+    post<NLWatchParseResult>('/monitoring/watches/parse-nl', { prompt, preferred_metric_key, definition_ref }),
   suggestWatchChanges: (watch: MonitoringWatch, prompt: string) =>
     post<WatchAdvice>(`/monitoring/watches/${encodeURIComponent(watch.id)}/suggest`,
       { prompt, expected_revision: watch.revision }),

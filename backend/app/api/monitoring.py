@@ -280,6 +280,7 @@ class IncidentActionIn(BaseModel):
 class WatchParseNLIn(BaseModel):
     prompt: str = Field(min_length=2, max_length=2000)
     preferred_metric_key: str | None = None
+    definition_ref: str | None = Field(default=None, min_length=1, max_length=300)
 
 
 class WatchAdjustmentIn(BaseModel):
@@ -1584,15 +1585,23 @@ async def api_parse_nl_watch(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     principal = deps.current_principal()
+    metric = payload.preferred_metric_key
+    if payload.definition_ref:
+        selection = await watch_definition(session, payload.definition_ref, key=metric)
+        metric = selection["metric_key"]
     try:
-        return await parse_nl_watch_draft(
+        proposal = await parse_nl_watch_draft(
             session,
             prompt=payload.prompt,
-            preferred_metric_key=payload.preferred_metric_key,
+            preferred_metric_key=metric,
             principal=principal,
         )
     except ValueError as exc:
         raise CodedHTTPException(422, str(exc), "nl_parse_invalid") from None
+    if payload.definition_ref:
+        await session.rollback()
+        await watch_definition(session, payload.definition_ref, key=proposal["metric_key"])
+    return proposal
 
 
 async def _load_authorized_diagnosis_report(

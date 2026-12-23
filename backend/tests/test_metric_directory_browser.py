@@ -14,6 +14,7 @@ from tests.test_definition_guide import CASES, prepare_guide
 from tests.test_metric_directory import _assign
 from tests.test_modeling_onboarding import iso_env  # noqa: F401
 from tests.test_modeling_sources_browser import _run_browser
+from tests.watch_browser_provider import configure_watch_provider
 
 
 @pytest.mark.skipif(not os.getenv("AGENTLAB_MODELING_DIST"), reason="requires built frontend and local Chrome")
@@ -21,6 +22,8 @@ from tests.test_modeling_sources_browser import _run_browser
 async def test_metric_directory_in_browser(iso_env, scene, monkeypatch):
     session, _, tmp = iso_env
     sid, _ = await prepare_guide(iso_env, scene)
+    if model := os.getenv("AGENTLAB_WATCH_LIVE_MODEL"):
+        await configure_watch_provider(session, model)
     industry, name, *_ = scene
     if industry != "retail":
         await _assign(session, sid, legacy=industry == "support")

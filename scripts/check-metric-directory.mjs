@@ -125,9 +125,48 @@ try {
   await dialog.getByText(/已从口径目录选择/).waitFor()
   assert.ok((await dialog.innerText()).includes(name))
   await picture(reader, 'watch')
+  const metric = dialog.getByLabel('监控指标')
+  assert(await metric.isDisabled())
+  const selected = await metric.inputValue()
+  assert.equal(selected, 'eligible_total')
+  await button(dialog, '自然语言起草').click()
+  assert.equal(await dialog.getByRole('button', {name: /快速模板/}).count(), 1)
+  const message = '每天上午九点检查，连续两期比上周同日下降 10% 时提醒。'
+  await dialog.getByLabel('业务监控需求').fill(message)
+  const model = process.env.AGENTLAB_WATCH_LIVE_MODEL
+  const parsing = reader.waitForResponse(r => r.url().endsWith('/watches/parse-nl'), model ? {timeout: 36000} : {})
+  await button(dialog, 'AI 生成结构化草稿').click()
+  const response = await parsing
+  assert(response.ok())
+  assert.deepEqual(response.request().postDataJSON(), {
+    prompt: message, preferred_metric_key: selected, definition_ref: currentRef,
+  })
+  const draft = await response.json()
+  assert.equal(draft.metric_key, selected)
+  if (model) {
+    assert.equal(draft.model_meta.provider_kind, 'real')
+    assert.equal(draft.model_meta.model_name, model)
+    assert.equal(draft.model_meta.is_real_llm, true)
+    assert.equal(draft.parser_source, 'llm_assisted')
+  }
+  assert.equal(await metric.inputValue(), selected)
+  assert(await metric.isDisabled())
+  assert.equal(await dialog.getByLabel('调度 Cron').inputValue(), '0 9 * * *')
+  assert.equal(await dialog.getByLabel('连续期数', {exact: true}).inputValue(), '2')
+  await button(dialog, '设为全量范围').click()
+  assert(await button(dialog, '仅存草稿').isDisabled())
+  const checking = reader.waitForResponse(r => r.url().endsWith('/watches/preview-draft'))
+  await dialog.getByTestId('preview-watch-draft-btn').click()
+  const preview = await checking
+  assert.equal(preview.request().postDataJSON().config.definition_ref, currentRef)
+  assert.equal((await preview.json()).valid, true)
+  for (const box of await dialog.getByTestId('watch-confirm').getByRole('checkbox').all()) await box.check()
+  assert(await button(dialog, '仅存草稿').isEnabled())
+  await picture(reader, 'watch-draft')
   assert.deepEqual(errors, [])
   writeFileSync(join(out, 'result.json'), JSON.stringify({
     scene, name, identity, owner, compared: true, staleRejected: true, chatSelected: true, watchSelected: true,
+    watch: {parser: draft.parser_source, model: draft.model_meta.model_name, sameDefinition: true},
   }))
 } finally {
   await browser.close()
