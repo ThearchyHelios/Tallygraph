@@ -12,24 +12,41 @@ export async function checkWatchAdjustment({page, act, button, read, second, pat
   }[scene]
   const prompt = phrase + '，改为上午九点半检查，连续三期才提醒。'
   const before = await read()
+  const index = await page.request.post(new URL('/api/chat/definitions', route).href, {
+    headers: {'X-AgentLab-Request': '1'}, data: {datasource_ids: []},
+  })
+  assert(index.ok())
+  const definitions = (await index.json()).items.filter(d => d.kind === 'metric')
+  assert.equal(definitions.length, 1)
+  const linked = {definitionRef: definitions[0].ref, watchRevision: before.revision}
   const writes = []
   const record = r => {
     if (r.method() !== 'GET' && r.url().includes('/api/monitoring/watches')) writes.push(r.url())
   }
   page.on('request', record)
   // Pass only ephemeral React Router state. No text belongs in a shared URL.
-  async function enter(query) {
-    await page.evaluate(({url, requirement}) => {
-      const state = {usr: {requirement}, key: crypto.randomUUID(), idx: history.state.idx + 1}
+  async function enter(query, handoff = {}) {
+    await page.evaluate(({url, usr}) => {
+      const state = {usr, key: crypto.randomUUID(), idx: history.state.idx + 1}
       history.pushState(state, '', url)
       dispatchEvent(new PopStateEvent('popstate', {state}))
-    }, {url: route + query, requirement: prompt})
+    }, {url: route + query, usr: {requirement: prompt, ...handoff}})
     await page.waitForURL(route)
   }
   await enter('?create=1')
   assert.equal(await page.getByLabel('业务监控需求').inputValue(), prompt)
   await button('取消').click()
-  await enter('?edit=' + before.id)
+  await enter('?edit=' + before.id, {definitionRef: linked.definitionRef})
+  await page.getByText(/缺少问数中选择的口径或监控版本/).waitFor()
+  assert.equal(await page.getByRole('dialog').count(), 0)
+  await enter('?edit=' + before.id, {...linked, watchRevision: before.revision + 1})
+  await page.getByText(/监控已变更，请返回问数/).waitFor()
+  assert.equal(await page.getByRole('dialog').count(), 0)
+  await enter('?edit=' + before.id, {...linked, definitionRef: 'unavailable'})
+  await page.getByText(/所选口径已变更或无法用于跟踪/).waitFor()
+  assert.equal(await page.getByRole('dialog').count(), 0)
+  await enter('?edit=' + before.id, linked)
+  await page.getByText(/已核对问数选择的口径/).waitFor()
   const panel = page.getByRole('region', {name: '调整已有监控'})
   assert.equal(await panel.getByRole('textbox').inputValue(), prompt)
   assert.deepEqual(writes, [])

@@ -286,6 +286,7 @@ class WatchParseNLIn(BaseModel):
 class WatchAdjustmentIn(BaseModel):
     prompt: str = Field(min_length=2, max_length=2000)
     expected_revision: int = Field(ge=1)
+    definition_ref: str | None = Field(default=None, min_length=1, max_length=300)
 
 
 class FollowUpAskIn(BaseModel):
@@ -997,6 +998,11 @@ async def suggest_watch_adjustments(
         detail = await api_get_watch(watch_id, session)
         if detail["revision"] != payload.expected_revision or "save_version" not in detail["allowed_actions"]:
             raise CodedHTTPException(409, "监控已变更，请重新打开并核对当前规则。", "watch_changed")
+        if payload.definition_ref:
+            choice = await watch_definition(session, payload.definition_ref, key=detail["metric_key"])
+            version = detail.get("latest_version_detail")
+            if version and version["metric_version"] != choice["edition"]:
+                raise CodedHTTPException(409, "口径版本与监控不一致，请重新核对。", "watch_definition_changed")
         return detail
 
     detail = await current_watch()
@@ -1018,13 +1024,15 @@ async def api_patch_watch_draft(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     try:
+        linked = payload.draft_config is not None and "definition_ref" in payload.draft_config
+        key = (await api_get_watch(watch_id, session))["metric_key"] if linked else None
         updated = await update_watch_draft(
             session,
             watch_id=watch_id,
             expected_revision=payload.expected_revision,
             name=payload.name,
             description=payload.description,
-            draft_config=await _watch_config(session, payload.draft_config) if payload.draft_config is not None else None,
+            draft_config=await _watch_config(session, payload.draft_config, key=key) if payload.draft_config is not None else None,
             principal=deps.current_principal(),
         )
         return _watch_view(updated)
@@ -1040,7 +1048,8 @@ async def _saved_watch_edits(
     session: AsyncSession, detail: dict[str, Any], config: dict[str, Any] | None,
 ) -> dict[str, Any]:
     existing = detail.get("draft_config") or {}
-    edits = await _watch_config(session, config)
+    key = detail["metric_key"] if config and "definition_ref" in config else None
+    edits = await _watch_config(session, config, key=key)
     if origin := existing.get("_check_origin"):
         return await _watch_config(session, merge_watch_config(existing, edits), run_id=origin)
     return edits

@@ -31,11 +31,12 @@ function applyChecked(form: WatchFormState, changes: WatchAdjustment[]) {
   return updated
 }
 
-export function WatchAdjustmentPanel({watch, form, unit, requirement, onBusy, onApply}: {
+export function WatchAdjustmentPanel({watch, form, unit, requirement, definitionRef, onBusy, onApply}: {
   watch: MonitoringWatch
   form: WatchFormState
   unit: string
   requirement: string
+  definitionRef?: string
   onBusy: (busy: boolean) => void
   onApply: (draft: WatchFormState) => void
 }) {
@@ -65,7 +66,7 @@ export function WatchAdjustmentPanel({watch, form, unit, requirement, onBusy, on
     setStatus('正在核对原话和现有规则…')
     onBusy(true)
     try {
-      const result = await monitoringApi.suggestWatchChanges(watch, prompt.trim())
+      const result = await monitoringApi.suggestWatchChanges(watch, prompt.trim(), definitionRef)
       if (active.current) {
         setResponse({base: form, advice: result})
         setStatus('')

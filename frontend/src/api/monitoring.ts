@@ -1011,9 +1011,9 @@ export const monitoringApi = {
     ),
   parseNLWatch: (prompt: string, preferred_metric_key?: string, definition_ref?: string) =>
     post<NLWatchParseResult>('/monitoring/watches/parse-nl', { prompt, preferred_metric_key, definition_ref }),
-  suggestWatchChanges: (watch: MonitoringWatch, prompt: string) =>
+  suggestWatchChanges: (watch: MonitoringWatch, prompt: string, definition_ref?: string) =>
     post<WatchAdvice>(`/monitoring/watches/${encodeURIComponent(watch.id)}/suggest`,
-      { prompt, expected_revision: watch.revision }),
+      { prompt, expected_revision: watch.revision, definition_ref }),
   getWatchDraftFromCheck: (runId: string) =>
     get<WatchDraftFromCheckResult>(`/monitoring/checks/${encodeURIComponent(runId)}/watch-draft`),
   previewWatchDraft: (config: Record<string, unknown>, fromCheckRunId?: string) =>

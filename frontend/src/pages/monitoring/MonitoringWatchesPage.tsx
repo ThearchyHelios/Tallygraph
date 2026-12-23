@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import {
   Activity,
@@ -113,7 +113,7 @@ export function MonitoringWatchesPage() {
   const advanced = !loginOn(me) || atLeast(me, 'builder')
   const [searchParams, setSearchParams] = useSearchParams()
   const [watches, setWatches] = useState<MonitoringWatch[]>([])
-  const [metrics, setMetrics] = useState<SemanticMetricSummary[]>([])
+  const [availableMetrics, setMetrics] = useState<SemanticMetricSummary[]>([])
   const [loading, setLoading] = useState(true)
   const [stateFilter, setStateFilter] = useState<string>('')
   const [selectedWatchId, setSelectedWatchId] = useState<string | null>(searchParams.get('watch'))
@@ -130,6 +130,8 @@ export function MonitoringWatchesPage() {
   // Create / Edit Modal state
   const [createOpen, setCreateOpen] = useState(false)
   const [selection, setSelection] = useState<DefinitionSelection | null>(null)
+  const metrics = useMemo(() => selection ? availableMetrics.map(m => m.key === selection.metric_key
+    ? {...m, name: selection.name, description: selection.caption} : m) : availableMetrics, [availableMetrics, selection])
   const [confirmed, setConfirmed] = useState<number[]>([])
   const [directoryError, setDirectoryError] = useState('')
   const opening = useRef(0)
@@ -243,15 +245,33 @@ export function MonitoringWatchesPage() {
     resetEditor()
     setCreateOpen(false)
     const requirement = typeof location.state?.requirement === 'string' ? location.state.requirement : ''
+    const definitionRef = location.state?.definitionRef
+    const requestedRevision = location.state?.watchRevision
     setNlPrompt(requirement)
     const sequence = opening.current
     const openDraft = async () => {
       if (edit !== null) {
         if (!edit || create || fromCheck || ref !== null) throw new Error('请只选择一条现有监控进行编辑。')
-        const [watch, enabled] = await Promise.all([monitoringApi.getWatch(edit), monitoringApi.listEnabledMetrics()])
+        const fromQuestion = !!requirement || definitionRef !== undefined || requestedRevision !== undefined
+        if (fromQuestion && (typeof definitionRef !== 'string' || !definitionRef || !Number.isSafeInteger(requestedRevision))) {
+          throw new Error('缺少问数中选择的口径或监控版本，请返回重新选择。')
+        }
+        const [watch, enabled, selected] = await Promise.all([
+          monitoringApi.getWatch(edit), monitoringApi.listEnabledMetrics(),
+          fromQuestion ? getWatchDefinition(definitionRef) : undefined,
+        ])
         if (sequence !== opening.current) return
         const metric = enabled.items.find(m => m.key === watch.metric_key)
-        if (!metric || watch.state === 'archived') throw new Error('这条监控暂时不可编辑，请重新选择。')
+        if (!metric || watch.id !== edit || watch.state === 'archived') throw new Error('这条监控暂时不可编辑，请重新选择。')
+        if (selected) {
+          if (watch.revision !== requestedRevision) throw new Error('监控已变更，请返回问数重新选择并核对。')
+          if (selected.metric_key !== watch.metric_key || (watch.latest_version_detail &&
+            watch.latest_version_detail.metric_version !== selected.edition)) {
+            throw new Error('问数选择的口径与这条监控不一致，请重新核对。')
+          }
+          setSelection({...selected, ref: definitionRef})
+        }
+        setMetrics(enabled.items)
         setSelectedWatchId(watch.id)
         setEditingWatch(watch)
         setForm(watchForm(watch, metric.unit, true))
@@ -259,6 +279,7 @@ export function MonitoringWatchesPage() {
         setCreateOpen(true)
         return
       }
+      if (definitionRef !== undefined && ref !== definitionRef) throw new Error('问数选择的口径与当前链接不一致，请重新核对。')
       if (fromCheck && ref !== null) throw new Error('请从检查单或已选口径中的一处发起跟踪。')
       if (fromCheck) {
         const res = await monitoringApi.getWatchDraftFromCheck(fromCheck)
@@ -315,6 +336,7 @@ export function MonitoringWatchesPage() {
         return
       }
       const next = watchForm(res, metric.unit)
+      if (selection) next.name = selection.name + ' 持续跟踪'
       if (res.ambiguities.some(a => a.field === 'scope') || ('scope_valid' in res && res.scope_valid === false)) {
         next.scope = {}
         next.monitoringTarget = defaultsFor().monitoringTarget
@@ -934,7 +956,7 @@ export function MonitoringWatchesPage() {
         <fieldset disabled={saving || nlBusy} className="flex min-w-0 flex-col gap-4">
           {editingWatch && (
             <WatchAdjustmentPanel key={editingWatch.id} watch={editingWatch} form={form}
-              requirement={nlPrompt} unit={selectedMetricObj?.unit ?? ''} onBusy={setNlBusy}
+              requirement={nlPrompt} definitionRef={selection?.ref} unit={selectedMetricObj?.unit ?? ''} onBusy={setNlBusy}
               onApply={next => { setAdjusted(true); setForm(next) }} />
           )}
           {!editingWatch && !origin && (
@@ -964,7 +986,7 @@ export function MonitoringWatchesPage() {
             </div>
           )}
 
-          {selection && <p className="text-xs">已从口径目录选择 {selection.name} · {selection.caption} · 版本 {selection.edition}。请确认跟踪范围和规则。</p>}
+          {selection && <p className="text-xs">{editingWatch ? '已核对问数选择的口径' : '已从口径目录选择'} {selection.name} · {selection.caption} · 版本 {selection.edition}。请确认跟踪范围和规则。</p>}
           {createTab === 'nl' && !editingWatch && !origin && (
             <div className="flex flex-col gap-3 rounded-lg border bg-elev/50 p-3.5">
               <label className="text-xs font-medium text-fg">

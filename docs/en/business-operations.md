@@ -145,3 +145,7 @@ The overview and individual details share health calculations. Each authorized p
 ## Business names for current and older spreadsheets
 
 New ratios use business labels instead of exposing physical table names. An older generated table label hidden by the directory can use a safe workspace name only with matching publication, workspace, source, table and target evidence. This display change leaves the stored metric, version and monitoring snapshots intact. Ambiguous evidence is rejected and identical labels still require source selection.
+
+## Open an existing watch from a question
+
+The selected definition, metric edition and watch revision are checked at handoff. After a concurrent edit, select the watch again. The assistant rechecks access and versions before returning a suggestion. Three industries exercised the live model along with checks for mismatched selection, revoked access and a definition update during inference.

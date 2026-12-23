@@ -5,12 +5,14 @@ import json
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import delete
+from sqlalchemy import delete, update
 
 from app.db.models_apps import AppGrant
+from app.db.models_metrics import SemanticMetric
 from app.monitoring import watch_adjustment as adjustments
 from app.monitoring.ai_runtime import parse_nl_watch_draft
-from tests.test_definition_guide import CASES, prepare_guide
+from tests.test_chat_metric_set import setup_metrics
+from tests.test_definition_guide import CASES
 from tests.test_definition_maintenance import _team
 from tests.test_modeling_onboarding import iso_env  # noqa: F401
 
@@ -89,7 +91,7 @@ async def test_bad_model_output_never_changes_configuration(response):
 @pytest.mark.parametrize("scene", CASES, ids=lambda scene: scene[0])
 async def test_business_user_can_review_only_own_current_watch_without_writing(iso_env, scene, monkeypatch):
     session, _, _ = iso_env
-    await prepare_guide(iso_env, scene)
+    sid, _, _ = await setup_metrics(iso_env, scene)
     model = Model(json.dumps({"selected": [0], "unclear": False}))
 
     async def resolve(*args, **kwargs):
@@ -108,8 +110,25 @@ async def test_business_user_can_review_only_own_current_watch_without_writing(i
         watch = result.json()
         path = "/api/monitoring/watches/" + watch["id"]
         before = (await reader.get(path)).json()
-        request = {"expected_revision": watch["revision"], "prompt": "改为上午9点检查，其他不变"}
+        async def current_refs():
+            entries = (await reader.post("/api/chat/definitions", json={"datasource_ids": [sid]})).json()
+            refs = {}
+            for item in entries["items"]:
+                if item["kind"] == "metric":
+                    info = await reader.get("/api/monitoring/metrics/definition?ref=" + item["ref"])
+                    refs[info.json()["metric_key"]] = item["ref"]
+            return refs
+
+        refs = await current_refs()
+        request = {"expected_revision": watch["revision"], "prompt": "改为上午9点检查，其他不变",
+                   "definition_ref": refs["eligible_total"]}
         assert (await other.post(path + "/suggest", json=request)).status_code == 403
+        mismatch = dict(request, definition_ref=refs["other_total"])
+        assert (await reader.post(path + "/suggest", json=mismatch)).status_code == 409
+        wrong = dict(config, metric_key="other_total", definition_ref=refs["other_total"])
+        patch = dict(expected_revision=watch["revision"], draft_config=wrong)
+        assert (await reader.patch(path, json=patch)).status_code == 409
+        assert (await reader.post(path + "/validate", json={"config": wrong})).status_code == 409
         stale = dict(request, expected_revision=watch["revision"] + 1)
         assert (await reader.post(path + "/suggest", json=stale)).status_code == 409
         assert model.calls == 0
@@ -119,6 +138,17 @@ async def test_business_user_can_review_only_own_current_watch_without_writing(i
         assert answer.json()["model_meta"]["is_real_llm"] is False
         assert (await reader.get(path)).json() == before
         assert model.calls == 1
+
+        async def publish_during_inference(*args):
+            await session.execute(update(SemanticMetric).where(SemanticMetric.key == "eligible_total")
+                                  .values(version=SemanticMetric.version + 1))
+            await session.commit()
+            return SimpleNamespace(content=model.response)
+
+        model.ainvoke = publish_during_inference
+        assert (await reader.post(path + "/suggest", json=request)).status_code == 409
+        request["definition_ref"] = (await current_refs())["eligible_total"]
+        assert request["definition_ref"] != refs["eligible_total"]
 
         async def revoke_during_inference(*args):
             await session.execute(delete(AppGrant).where(AppGrant.principal == "reader"))
