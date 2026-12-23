@@ -78,11 +78,7 @@ async def test_review_does_not_split_continuous_breach(supervisor, watch_case, m
         assert not weekly["recurring_issues"]
 
 
-@pytest.mark.parametrize("closed,missing", [(198, 19), (199, 20), pytest.param(200, 21, marks=pytest.mark.xfail(
-    strict=True, raises=AssertionError, reason="M10.3.3 truncated totals"))])
-async def test_supervisor_export_counts_every_item(supervisor, watch_case, closed, missing):
-    await watch_case.tick(C)
-    first = await watch_case.incident()
+async def fill_weekly_history(first, closed, missing):
     now = utcnow()
     # Seed the high-volume history only. Use the authorized endpoints for every read.
     async with SessionLocal() as session:
@@ -92,7 +88,7 @@ async def test_supervisor_export_counts_every_item(supervisor, watch_case, close
                 metric_key=first.metric_key, scope_hash=f"sc{i}", scope_label=f"line{i}",
                 state="closed", resolution_state="confirmed", metric_recovered=True,
                 summary_title=f"已结束{i}", first_period=B, latest_period=B,
-                last_seen_at=now + timedelta(seconds=i+1),
+                last_seen_at=now + timedelta(seconds=i + 1),
             ))
         for i in range(missing):
             session.add(MetricObservation(
@@ -100,8 +96,25 @@ async def test_supervisor_export_counts_every_item(supervisor, watch_case, close
                 period_start=B, period_end=B, input_digest=f"input{i}", gate_status="missing_data",
             ))
         await session.commit()
+
+
+@pytest.mark.parametrize("closed,missing", [(198, 19), (199, 20), (200, 21)])
+async def test_supervisor_export_counts_every_item(supervisor, watch_case, closed, missing):
+    await watch_case.tick(C)
+    first = await watch_case.incident()
+    confirm = await supervisor.post(f"incidents/{first.id}/actions", json={
+        "expected_revision": first.revision, "action": "confirm", "reason": "现场已核对，指标尚未恢复",
+        "evidence_refs": ["工单-213"],
+    })
+    assert confirm.is_success and confirm.json()["resolution_state"] == "confirmed"
+    await fill_weekly_history(first, closed, missing)
+    brief = await read(supervisor, "briefing")
+    assert brief["summary_counts"]["quality_issue_count"] == missing
+    assert brief["summary_counts"]["recovered_count"] == closed
     assert (await read(supervisor, f"watches/{first.watch_id}/health"))["open_incident_count"] == 1
     weekly = await read(supervisor, "reports/weekly")
+    assert len(weekly["core_anomalies"]) == closed + 1
+    assert len(weekly["data_quality_issues"]) == missing
     assert weekly["overall_changes"][0]["quality_blocked_count"] == missing
     assert [item["incident_id"] for item in weekly["unresolved_items"]] == [first.id]
     export = await supervisor.get("reports/weekly?format=markdown")

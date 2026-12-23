@@ -9,7 +9,7 @@ from collections import Counter
 from datetime import date, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import desc, func, select
+from sqlalchemy import and_, desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.base import utcnow
@@ -22,6 +22,7 @@ from app.db.models_monitoring import (
 from app.monitoring.projection import excerpt, project_incident, visible_report
 from app.monitoring.watch_access import visible_watch_ids
 from app.monitoring.episodes import OPEN_INCIDENT_STATES, serialize_incident
+from app.monitoring.incident_status import followup_condition, needs_followup
 
 _SEV_RANK = {"critical": 4, "high": 3, "warning": 2, "info": 1}
 _QUALITY_ISSUES = ("data_quality_blocked", "missing_data", "delayed_data", "source_unavailable", "permission_revoked")
@@ -157,17 +158,14 @@ async def build_monitoring_briefing(
 
     normal_cnt = 0
     anomaly_cnt = 0
-    quality_cnt = 0
     for wid, obs in latest_by_watch.items():
-        if obs.gate_status in _QUALITY_ISSUES:
-            quality_cnt += 1
-        elif obs.gate_status in ("breached", "warning"):
+        if obs.gate_status in ("breached", "warning"):
             anomaly_cnt += 1
         elif obs.gate_status in ("normal", "recovered"):
             normal_cnt += 1
 
-    # Also count recent quality-blocked observations if latest day was clean
-    quality_issue_total = max(quality_cnt, len({(qa["watch_id"], qa["period"]) for qa in quality_alerts}))
+    # Count per subject and period, independently of the 12-card preview.
+    quality_issue_total = sum(o.gate_status in _QUALITY_ISSUES for o in obs_rows)
 
     open_or_pending = [
         i
@@ -261,7 +259,7 @@ async def build_monitoring_briefing(
     if pending_review_cnt > 0:
         summary_parts.append(f"共有 {pending_review_cnt} 条异常事件尚待业务负责人人工复核与现场确认。")
     if recovery_progress:
-        summary_parts.append(f"近期已有 {len(recovery_progress)} 条异常事件指标回到恢复区间（其中未完成现场根因闭环的仍保留待复核标记）。")
+        summary_parts.append(f"当前版本已有 {len(recovered_list)} 条异常事件指标回到恢复区间（其中未完成现场根因闭环的仍保留待复核标记）。")
 
     has_demo = any(w.name.startswith("[合成演示]") for w in watches)
 
@@ -297,6 +295,7 @@ async def list_review_records(
     owner_filter: str | None = None,
     principal: Any = None,
     limit: int = 100,
+    included_incidents=None,
 ) -> dict[str, Any]:
     """List structured human review & feedback records across all incidents."""
     stmt = (
@@ -304,9 +303,13 @@ async def list_review_records(
         .join(MetricIncident, MetricIncident.id == MetricIncidentEvent.incident_id)
         .join(MetricWatch, MetricWatch.id == MetricIncident.watch_id)
         .where(MetricIncidentEvent.action.in_(_HUMAN_REVIEW_ACTIONS))
-        .order_by(desc(MetricIncidentEvent.created_at))
-        .limit(max(1, min(limit, 200)))
+        .order_by(desc(MetricIncidentEvent.created_at), MetricIncidentEvent.id)
     )
+    if included_incidents is None:
+        stmt = stmt.limit(max(1, min(limit, 200)))
+    else:
+        # Weekly history must be narrowed to the authorized range before selecting reviews.
+        stmt = stmt.where(MetricIncident.id.in_(included_incidents))
     if owner_filter:
         stmt = stmt.where(MetricWatch.owner == owner_filter)
     if principal is not None:
@@ -348,6 +351,54 @@ async def list_review_records(
     return {"items": items, "total": len(items)}
 
 
+def _weekly_check(rid, rep_d):
+    fc_s = dict(rep_d.get("fact_card") or {})
+    cs_s = dict(rep_d.get("check_sheet") or {})
+    clues_s = [
+        c for c in ((rep_d.get("conclusions") or {}).get("evidenced_associations") or [])
+        if isinstance(c, dict) and c.get("kind") == "enriched_event"
+    ]
+    clue_txts = [
+        " · ".join(
+            p
+            for p in (
+                str(c.get("event_type") or ""),
+                f"对象 {c['full_object_label']}" if c.get("full_object_label") else "",
+                f"期次 {c['business_period']}" if c.get("business_period") else "",
+                f"标识 {c['source_record_id'] or c.get('trace_ref')}" if (c.get("source_record_id") or c.get("trace_ref")) else "",
+                f"规则 {c['rule_version']}" if c.get("rule_version") else "",
+            )
+            if p
+        )
+        for c in clues_s
+    ]
+    return {
+        "run_id": rid,
+        **excerpt(rep_d),
+        "metric_key": str(rep_d.get("metric_key") or ""),
+        "metric_name": str(rep_d.get("metric_name") or rep_d.get("metric_key") or ""),
+        "scope_label": str(rep_d.get("scope_label") or "全量口径"),
+        "base_period": str(rep_d.get("base_period") or ""),
+        "target_period": str(rep_d.get("target_period") or ""),
+        "base_value": _r2(rep_d.get("base_value")),
+        "target_value": _r2(rep_d.get("target_value")),
+        "delta": _r2(rep_d.get("delta")),
+        "unit": str(rep_d.get("unit") or ""),
+        "status": str(rep_d.get("status") or ""),
+        "verdict": str(rep_d.get("verdict") or ""),
+        "trust_level": str(rep_d.get("trust_level") or "unverified_observational"),
+        "check_sheet_status": str(cs_s.get("status") or fc_s.get("check_sheet_status") or ""),
+        "observation_only": bool(cs_s.get("observation_only", False)),
+        "top_contributor": str(fc_s.get("top_contributor") or "待核查"),
+        "concentrated_object": str(fc_s.get("concentrated_object") or "待核查"),
+        "event_clues_count": len(clues_s),
+        "event_clues_summary": clue_txts,
+        "failure_reasons": [str(fr.get("message") or "") for fr in (cs_s.get("failure_reasons") or []) if isinstance(fr, dict)],
+        "created_at": rep_d["_created_at"].isoformat() if rep_d.get("_created_at") else None,
+        "link": f"/monitoring/checks/{rid}",
+    }
+
+
 async def build_weekly_report(
     session: AsyncSession,
     *,
@@ -383,15 +434,14 @@ async def build_weekly_report(
     # Collect authorized standalone diagnosis/check runs (single-shot check sheets) so the weekly report
     # stays 100% consistent with individual check runs even before watches are created!
     standalone_checks: list[dict[str, Any]] = []
-    # Key ownership is filtered before taking the 30 visible standalone reports.
+    # Project a page at a time. Do not retain the full source artifacts or cap the total.
     stmt = (select(Artifact.run_id, func.max(Artifact.created_at).label("last_at"))
             .join(Run, Run.id == Artifact.run_id)
             .where(Artifact.kind == "diagnosis_report", Artifact.created_at >= since_dt if not window else True,
                    ~select(MetricObservation.id).where(MetricObservation.diagnosis_run_id == Artifact.run_id).exists())
             .group_by(Artifact.run_id).order_by(desc("last_at"), Artifact.run_id))
-    single_checks = []
     offset = 0
-    while len(single_checks) < 30:
+    while True:
         page = (await session.execute(stmt.offset(offset).limit(40))).all()
         for rid, created in page:
             rep = await visible_report(session, rid, principal)
@@ -399,60 +449,11 @@ async def build_weekly_report(
                 continue
             if window and not period_from <= str(rep.get("target_period") or "") <= period_to:
                 continue
-            single_checks.append((rid, {**rep, "_created_at": created}))
-            if len(single_checks) == 30:
-                break
+            standalone_checks.append(_weekly_check(rid, {**rep, "_created_at": created}))
         if len(page) < 40:
             break
         offset += len(page)
     if not watch_ids:
-        for rid, rep_d in single_checks:
-            fc_s = dict(rep_d.get("fact_card") or {})
-            cs_s = dict(rep_d.get("check_sheet") or {})
-            clues_s = [
-                c for c in ((rep_d.get("conclusions") or {}).get("evidenced_associations") or [])
-                if isinstance(c, dict) and c.get("kind") == "enriched_event"
-            ]
-            clue_txts = [
-                " · ".join(
-                    p
-                    for p in (
-                        str(c.get("event_type") or ""),
-                        f"对象 {c['full_object_label']}" if c.get("full_object_label") else "",
-                        f"期次 {c['business_period']}" if c.get("business_period") else "",
-                        f"标识 {c['source_record_id'] or c.get('trace_ref')}" if (c.get("source_record_id") or c.get("trace_ref")) else "",
-                        f"规则 {c['rule_version']}" if c.get("rule_version") else "",
-                    )
-                    if p
-                )
-                for c in clues_s[:3]
-            ]
-            standalone_checks.append({
-                "run_id": rid,
-                **excerpt(rep_d),
-                "metric_key": str(rep_d.get("metric_key") or ""),
-                "metric_name": str(rep_d.get("metric_name") or rep_d.get("metric_key") or ""),
-                "scope_label": str(rep_d.get("scope_label") or "全量口径"),
-                "base_period": str(rep_d.get("base_period") or ""),
-                "target_period": str(rep_d.get("target_period") or ""),
-                "base_value": _r2(rep_d.get("base_value")),
-                "target_value": _r2(rep_d.get("target_value")),
-                "delta": _r2(rep_d.get("delta")),
-                "unit": str(rep_d.get("unit") or ""),
-                "status": str(rep_d.get("status") or ""),
-                "verdict": str(rep_d.get("verdict") or ""),
-                "trust_level": str(rep_d.get("trust_level") or "unverified_observational"),
-                "check_sheet_status": str(cs_s.get("status") or fc_s.get("check_sheet_status") or ""),
-                "observation_only": bool(cs_s.get("observation_only", False)),
-                "top_contributor": str(fc_s.get("top_contributor") or "待核查"),
-                "concentrated_object": str(fc_s.get("concentrated_object") or "待核查"),
-                "event_clues_count": len(clues_s),
-                "event_clues_summary": clue_txts,
-                "failure_reasons": [str(fr.get("message") or "") for fr in (cs_s.get("failure_reasons") or []) if isinstance(fr, dict)],
-                "created_at": rep_d["_created_at"].isoformat() if rep_d.get("_created_at") else None,
-                "link": f"/monitoring/checks/{rid}",
-            })
-
         if not standalone_checks:
             empty_md = "# 经营分析周报\n\n当前周期内暂无已配置的指标监控任务或单次检查归因记录。"
         else:
@@ -463,7 +464,7 @@ async def build_weekly_report(
                 "",
                 "## 1. 单次检查与归因单汇总",
             ]
-            for sc in standalone_checks[:15]:
+            for sc in standalone_checks:
                 obs_tag = " [观测级边界]" if sc["observation_only"] else ""
                 ev_s = f"，关联线索（非因果）：{'；'.join(sc['event_clues_summary'])}" if sc["event_clues_summary"] else ""
                 md_s.append(
@@ -499,22 +500,12 @@ async def build_weekly_report(
     )))
     # Weekly history retains genuine recoveries and reviews across version
     # switches. A correction with zero valid breaches is never a recovery.
-    inc_rows = list(await session.scalars(
-        select(MetricIncident)
-        .where(MetricIncident.watch_id.in_(watch_ids), MetricIncident.state != "retracted")
-        .where(MetricIncident.latest_period.between(period_from, period_to) if window else True)
-        .order_by(desc(MetricIncident.last_seen_at))
-        .limit(200)
-    ))
-    review_rows = (await list_review_records(
-        session, metric_key=metric_key, owner_filter=owner_filter, principal=principal, limit=100,
-    ))["items"]
-
+    visible = (MetricIncident.watch_id.in_(watch_ids), MetricIncident.state != "retracted")
     periods = sorted({o.period_end for o in history if o.period_end})
-    if not periods:
-        # An activated revision may not have observations yet. Older incidents
-        # and their recoveries still belong to their original reporting periods.
-        periods = sorted({inc.latest_period for inc in inc_rows if inc.latest_period})
+    if not periods and not window:
+        latest = (select(MetricIncident.latest_period).where(*visible).distinct()
+                  .order_by(desc(MetricIncident.latest_period)).limit(eff_days))
+        periods = sorted(await session.scalars(latest))
     if window:
         prior_from = date.fromordinal(max(1, window[0].toordinal() - eff_days)).isoformat()
         prior_periods = {p for p in periods if prior_from <= p < period_from}
@@ -526,6 +517,19 @@ async def build_weekly_report(
         if current_periods:
             period_from, period_to = min(current_periods), max(current_periods)
         scope_note = f"持续监控按最近 {eff_days} 个统计期汇总。单次检查按近 {eff_days} 天的封存时间列出，待闭环事项包含前期遗留。"
+    # Explicit historical exports are confined to those dates. Rolling reports
+    # additionally carry unresolved work from the effective watch version.
+    span = MetricIncident.latest_period.between(period_from, period_to)
+    if not window:
+        current = MetricIncident.watch_version == func.coalesce(MetricWatch.active_version, MetricWatch.latest_version)
+        span = or_(span, and_(current, followup_condition()))
+    scope = (select(MetricIncident).join(MetricWatch, MetricWatch.id == MetricIncident.watch_id)
+             .where(*visible, span))
+    inc_rows = await session.scalars(scope.order_by(desc(MetricIncident.last_seen_at), MetricIncident.id))
+    review_rows = (await list_review_records(
+        session, included_incidents=scope.with_only_columns(MetricIncident.id),
+        metric_key=metric_key, owner_filter=owner_filter, principal=principal,
+    ))["items"]
     obs_rows = [o for o in history if o.period_end in current_periods]
     prior_values: dict[tuple[str, str], list[float]] = {}
     for o in history:
@@ -581,9 +585,7 @@ async def build_weekly_report(
     for inc in inc_rows:
         w = watch_by_id.get(inc.watch_id)
         in_window = period_from <= inc.latest_period <= period_to
-        outstanding = w and inc.watch_version == (w.active_version or w.latest_version) and (
-            _active_incident(inc) or (inc.resolution_state == "unverified" and inc.state != "closed")
-        )
+        outstanding = w and inc.watch_version == (w.active_version or w.latest_version) and needs_followup(inc)
         if not in_window and not outstanding:
             continue
         linked_rep = await visible_report(session, inc.latest_diagnosis_run_id, principal)
@@ -649,56 +651,8 @@ async def build_weekly_report(
         if outstanding:
             unresolved_items.append(entry)
 
-    # Also include authorized standalone single-shot checks not already referenced by an incident!
-    incident_run_ids = {str(a.get("latest_diagnosis_run_id") or "") for a in core_anomalies if a.get("latest_diagnosis_run_id")}
-    for rid, rep_d in single_checks:
-        if rid in incident_run_ids:
-            continue
-        fc_s = dict(rep_d.get("fact_card") or {})
-        cs_s = dict(rep_d.get("check_sheet") or {})
-        clues_s = [
-            c for c in ((rep_d.get("conclusions") or {}).get("evidenced_associations") or [])
-            if isinstance(c, dict) and c.get("kind") == "enriched_event"
-        ]
-        clue_txts = [
-            " · ".join(
-                p
-                for p in (
-                    str(c.get("event_type") or ""),
-                    f"对象 {c['full_object_label']}" if c.get("full_object_label") else "",
-                    f"期次 {c['business_period']}" if c.get("business_period") else "",
-                    f"标识 {c['source_record_id'] or c.get('trace_ref')}" if (c.get("source_record_id") or c.get("trace_ref")) else "",
-                    f"规则 {c['rule_version']}" if c.get("rule_version") else "",
-                )
-                if p
-            )
-            for c in clues_s[:3]
-        ]
-        standalone_checks.append({
-            "run_id": rid,
-            **excerpt(rep_d),
-            "metric_key": str(rep_d.get("metric_key") or ""),
-            "metric_name": str(rep_d.get("metric_name") or rep_d.get("metric_key") or ""),
-            "scope_label": str(rep_d.get("scope_label") or "全量口径"),
-            "base_period": str(rep_d.get("base_period") or ""),
-            "target_period": str(rep_d.get("target_period") or ""),
-            "base_value": _r2(rep_d.get("base_value")),
-            "target_value": _r2(rep_d.get("target_value")),
-            "delta": _r2(rep_d.get("delta")),
-            "unit": str(rep_d.get("unit") or ""),
-            "status": str(rep_d.get("status") or ""),
-            "verdict": str(rep_d.get("verdict") or ""),
-            "trust_level": str(rep_d.get("trust_level") or "unverified_observational"),
-            "check_sheet_status": str(cs_s.get("status") or fc_s.get("check_sheet_status") or ""),
-            "observation_only": bool(cs_s.get("observation_only", False)),
-            "top_contributor": str(fc_s.get("top_contributor") or "待核查"),
-            "concentrated_object": str(fc_s.get("concentrated_object") or "待核查"),
-            "event_clues_count": len(clues_s),
-            "event_clues_summary": clue_txts,
-            "failure_reasons": [str(fr.get("message") or "") for fr in (cs_s.get("failure_reasons") or []) if isinstance(fr, dict)],
-            "created_at": rep_d["_created_at"].isoformat() if rep_d.get("_created_at") else None,
-            "link": f"/monitoring/checks/{rid}",
-        })
+    incident_run_ids = {a["latest_diagnosis_run_id"] for a in core_anomalies}
+    standalone_checks = [sc for sc in standalone_checks if sc["run_id"] not in incident_run_ids]
 
     top_impact_factors = [{"factor": k, "incident_count": v} for k, v in factor_counter.most_common(6)]
     # Episode occurrence_count spans its entire lifetime. Count only effective
@@ -730,7 +684,7 @@ async def build_weekly_report(
         }
         for o in obs_rows
         if o.gate_status in _QUALITY_ISSUES
-    ][:20]
+    ]
 
     # 4. Improvement tracking from structured human reviews
     tracked_ids = {item["incident_id"] for item in core_anomalies + unresolved_items}
@@ -752,7 +706,7 @@ async def build_weekly_report(
         if r["incident_id"] in tracked_ids and (
             r["improvement_action"] or r["root_cause_note"] or r["data_issue_flag"] or r["action"] in ("confirm", "reject")
         )
-    ][:15]
+    ]
 
     # 5. Next period focus suggestions
     next_period_focus: list[str] = []
@@ -800,7 +754,7 @@ async def build_weekly_report(
 
     md_lines.append("\n## 2. 核心异常与主要影响因素")
     if core_anomalies:
-        for item in core_anomalies[:10]:
+        for item in core_anomalies:
             ev_txt = (
                 f"，关联线索（非因果）：{'；'.join(item['event_clues_summary'])}"
                 if item.get("event_clues_summary")
@@ -820,7 +774,7 @@ async def build_weekly_report(
 
     if standalone_checks:
         md_lines.append("\n## 2.5 单次检查与归因单汇总")
-        for sc in standalone_checks[:10]:
+        for sc in standalone_checks:
             obs_tag = " [观测级边界]" if sc["observation_only"] else ""
             ev_s = f"，关联线索（非因果）：{'；'.join(sc['event_clues_summary'])}" if sc["event_clues_summary"] else ""
             md_lines.append(
@@ -837,12 +791,12 @@ async def build_weekly_report(
         md_lines.append("- 本周期未识别到高频反复异常。")
 
     md_lines.append("\n## 4. 已恢复异常与尚未解决事项")
-    md_lines.append(f"- **已恢复异常**：{len(recovered_incidents)} 项" + (f"（{', '.join(r['summary_title'] for r in recovered_incidents[:5])}）" if recovered_incidents else "。"))
-    md_lines.append(f"- **尚未解决/待复核事项**：{len(unresolved_items)} 项" + (f"（{', '.join(u['summary_title'] for u in unresolved_items[:5])}）" if unresolved_items else "。"))
+    md_lines.append(f"- **已恢复异常**：{len(recovered_incidents)} 项" + (f"（{', '.join(r['summary_title'] for r in recovered_incidents)}）" if recovered_incidents else "。"))
+    md_lines.append(f"- **尚未解决/待复核事项**：{len(unresolved_items)} 项" + (f"（{', '.join(u['summary_title'] for u in unresolved_items)}）" if unresolved_items else "。"))
 
     md_lines.append("\n## 5. 数据质量问题汇总")
     if data_quality_issues:
-        for dq in data_quality_issues[:10]:
+        for dq in data_quality_issues:
             md_lines.append(f"- `{dq['period']}` **{dq['watch_name']}** [`{dq['gate_status']}`]：{dq['reason']}")
     elif obs_rows:
         md_lines.append("- 本周期有效观察中没有数据质量阻断记录。")
@@ -851,7 +805,7 @@ async def build_weekly_report(
 
     md_lines.append("\n## 6. 改善措施与人工复核跟踪")
     if improvement_tracking:
-        for imp in improvement_tracking[:10]:
+        for imp in improvement_tracking:
             md_lines.append(
                 f"- **{imp['watch_name']}**（{imp['actor']} · `{imp['action']}`）："
                 f"现场原因={imp['root_cause_note'] or '未填'}；改善措施={imp['improvement_action'] or '未填'}；"

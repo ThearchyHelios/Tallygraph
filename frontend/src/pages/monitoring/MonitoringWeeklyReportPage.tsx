@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { Link } from 'react-router-dom'
 import { Check, Copy, Download, ExternalLink, FileText, ShieldAlert } from 'lucide-react'
 import { monitoringApi } from '../../api/monitoring'
@@ -7,6 +7,34 @@ import { Spinner, toast } from '../../components/ui'
 import { formatDateTime } from '../../lib/format'
 import { MonitoringLayout } from './MonitoringLayout'
 import { GateBadge, IncidentStateBadge, SeverityBadge } from './MonitoringCharts'
+
+// Page the same authorized snapshot used for the totals and the Markdown.
+function ReportRows<T>({ label, rows, children }: {
+  label: string
+  rows: T[]
+  children: (row: T, index: number) => ReactNode
+}) {
+  const [page, setPage] = useState(0)
+  const size = 20
+  const start = Math.min(page * size, Math.floor(Math.max(0, rows.length - 1) / size) * size)
+  const end = Math.min(rows.length, start + size)
+  return (
+    <>
+      <div className="flex flex-wrap items-center gap-2 text-xs text-dim">
+        <span aria-live="polite">{label}共 {rows.length} 条{rows.length > size && ` · 显示 ${start + 1}–${end}`}</span>
+        {rows.length > size && (
+          <>
+            <button type="button" className="btn btn-xs" aria-label={label + '上一页'}
+              disabled={!start} onClick={() => setPage(start / size - 1)}>上一页</button>
+            <button type="button" className="btn btn-xs" aria-label={label + '下一页'}
+              disabled={end >= rows.length} onClick={() => setPage(start / size + 1)}>下一页</button>
+          </>
+        )}
+      </div>
+      {rows.slice(start, end).map((row, index) => children(row, start + index))}
+    </>
+  )
+}
 
 export function MonitoringWeeklyReportPage() {
   const [days, setDays] = useState(14)
@@ -194,7 +222,7 @@ export function MonitoringWeeklyReportPage() {
                 <p className="text-xs text-dim">本周期未发生触发异常事件。</p>
               ) : (
                 <div className="space-y-2.5">
-                  {report.core_anomalies.map((a) => (
+                  <ReportRows label="本周期异常事件" rows={report.core_anomalies}>{(a) => (
                     <div
                       key={String(a.incident_id)}
                       className="flex flex-wrap items-center justify-between gap-3 rounded-lg border bg-elev/40 px-4 py-3 text-xs"
@@ -232,7 +260,7 @@ export function MonitoringWeeklyReportPage() {
                         <ExternalLink size={12} />
                       </Link>
                     </div>
-                  ))}
+                  )}</ReportRows>
                 </div>
               )}
             </section>
@@ -241,10 +269,10 @@ export function MonitoringWeeklyReportPage() {
             {(report.standalone_checks?.length ?? 0) > 0 && (
               <section className="rounded-xl border bg-panel p-5">
                 <h2 className="mb-3 text-sm font-semibold text-fg">
-                  单次检查与归因单汇总（共 {report.standalone_checks!.length} 条 · 与归因详情及证据抽屉同源一致）
+                  单次检查与归因单汇总
                 </h2>
                 <div className="space-y-2.5">
-                  {report.standalone_checks!.map((sc) => (
+                  <ReportRows label="单次检查" rows={report.standalone_checks!}>{(sc) => (
                     <div
                       key={sc.run_id}
                       className="flex flex-wrap items-center justify-between gap-3 rounded-lg border bg-elev/40 px-4 py-3 text-xs"
@@ -301,7 +329,7 @@ export function MonitoringWeeklyReportPage() {
                         <ExternalLink size={12} />
                       </Link>
                     </div>
-                  ))}
+                  )}</ReportRows>
                 </div>
               </section>
             )}
@@ -324,21 +352,30 @@ export function MonitoringWeeklyReportPage() {
                     <div className="mt-1 text-lg font-semibold text-[var(--err)]">{report.unresolved_items.length}</div>
                   </div>
                 </div>
+                {report.unresolved_items.length > 0 && (
+                  <div className="space-y-2 border-t pt-3 text-xs">
+                    <ReportRows label="待闭环事项" rows={report.unresolved_items}>{item => (
+                      <Link key={String(item.incident_id)} to={String(item.link)} className="block hover:text-accent">
+                        {String(item.summary_title)} · {item.metric_recovered ? '已恢复，待复核' : '尚未恢复'}
+                      </Link>
+                    )}</ReportRows>
+                  </div>
+                )}
                 {report.improvement_tracking.length > 0 && (
                   <div className="pt-2">
                     <h3 className="text-xs font-semibold text-fg">改善措施与人工复核跟踪</h3>
-                    <ul className="mt-2 space-y-1.5 text-2xs text-dim">
-                      {report.improvement_tracking.map((imp, idx) => (
-                        <li key={idx} className="rounded border bg-elev/40 px-3 py-2">
+                    <div className="mt-2 space-y-1.5 text-2xs text-dim">
+                      <ReportRows label="改善与复核" rows={report.improvement_tracking}>{(imp, idx) => (
+                        <div key={idx} className="rounded border bg-elev/40 px-3 py-2">
                           <Link to={String(imp.link)} className="font-semibold text-fg hover:text-accent">
                             {String(imp.watch_name)}
                           </Link>
                           <span className="ml-2 text-faint">({String(imp.actor)} · {String(imp.action)})</span>
                           {Boolean(imp.root_cause_note) && <div className="mt-0.5 text-fg">原因：{String(imp.root_cause_note)}</div>}
                           {Boolean(imp.improvement_action) && <div className="mt-0.5 text-accent">措施：{String(imp.improvement_action)}</div>}
-                        </li>
-                      ))}
-                    </ul>
+                        </div>
+                      )}</ReportRows>
+                    </div>
                   </div>
                 )}
               </section>
@@ -349,10 +386,10 @@ export function MonitoringWeeklyReportPage() {
                   4. 数据质量问题与下一周期关注建议
                 </h2>
                 {report.data_quality_issues.length === 0 ? (
-                  <p className="text-xs text-dim">本周期无数据缺失或质量阻断。</p>
+                  <p className="text-xs text-dim">{report.overall_changes.length ? '本周期有效观察中没有质量阻断记录。' : '本周期尚无有效观察。'}</p>
                 ) : (
-                  <div className="max-h-44 space-y-1.5 overflow-y-auto text-2xs">
-                    {report.data_quality_issues.map((dq, idx) => (
+                  <div className="space-y-1.5 text-2xs">
+                    <ReportRows label="数据质量问题" rows={report.data_quality_issues}>{(dq, idx) => (
                       <div key={idx} className="flex items-start justify-between gap-2 rounded border bg-elev/40 px-3 py-2">
                         <div>
                           <span className="mono font-medium text-fg">{String(dq.period)}</span> · {String(dq.watch_name)}
@@ -360,7 +397,7 @@ export function MonitoringWeeklyReportPage() {
                         </div>
                         <GateBadge status={String(dq.gate_status)} />
                       </div>
-                    ))}
+                    )}</ReportRows>
                   </div>
                 )}
 
