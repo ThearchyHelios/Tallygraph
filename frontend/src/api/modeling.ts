@@ -1,5 +1,4 @@
-import { get, patch, post, put } from './http'
-import { localActor } from '../lib/actor'
+import { get, patch, post, put, request } from './http'
 import type { MonitoringTargetConfig, MonitoringWatch } from './monitoring'
 
 export interface ModelingProgressStep {
@@ -507,18 +506,10 @@ export const modelingApi = {
     fd.append('doc_role', opts.doc_role ?? 'business_spec')
     fd.append('version_label', opts.version_label ?? 'v1')
     if (opts.doc_group_key) fd.append('doc_group_key', opts.doc_group_key)
-    const actor = localActor()
-    const res = await fetch(`/api/modeling/workspaces/${encodeURIComponent(wsId)}/documents/upload`, {
+    return request(`/modeling/workspaces/${encodeURIComponent(wsId)}/documents/upload`, {
       method: 'POST',
-      headers: actor ? { 'X-Actor': encodeURIComponent(actor) } : {},
       body: fd,
-      credentials: 'same-origin',
     })
-    if (!res.ok) {
-      const txt = await res.text()
-      throw new Error(txt || `上传资料失败 (${res.status})`)
-    }
-    return res.json() as Promise<{ ok: boolean; deduplicated: boolean; document: ModelingSourceDoc; change_impact?: ModelingDocumentChangeImpact }>
   },
   analyzeWorkspace: (wsId: string) =>
     post<ModelingWorkspaceDetail>(`/modeling/workspaces/${encodeURIComponent(wsId)}/analyze`, {}),
@@ -687,21 +678,6 @@ export const modelingApi = {
     fd.append('name', opts.name)
     fd.append('description', opts.description || '')
     fd.append('mixed', opts.mixed || 'reject')
-    const res = await fetch('/api/datasources/upload', {
-      method: 'POST',
-      body: fd,
-      credentials: 'same-origin',
-    })
-    if (!res.ok) {
-      let msg = `导入表格数据源失败 (${res.status})`
-      try {
-        const j = (await res.json()) as { detail?: string }
-        if (j?.detail) msg = j.detail
-      } catch {
-        // fallback text
-      }
-      throw new Error(msg)
-    }
-    return res.json() as Promise<{ source: { id: string; name: string; kind: string; table_count?: number }; tables: Array<{ name: string; rows: number }>; warnings: string[] }>
+    return request('/datasources/upload', { method: 'POST', body: fd })
   },
 }
