@@ -131,6 +131,12 @@ Describe the need and choose available sources. Only an explicit selection saves
 
 Creation defaults to `save_description_as_spec=false`. After `reimport-v2`, supply the current `diff_items[].review_ref` or `candidates[].pending_revision.review_ref` to `v2-diff/apply`. Missing references, replaced documents and stale revisions return 409. Reopen the comparison. Older previews cannot publish new edits and a revision cannot be accepted twice.
 
+### Verify readings after switching a data source
+
+After an administrator updates a manual data source connection, refresh the preview and check it against the new ledger. A request already in progress still reads the source it started with. Its result may arrive later and cannot confirm the switch. New requests check the connection settings, including file location and read-only mode. Pinned workbook versions still use their registered snapshots.
+
+Change the database while previewing the old orders. Test both connection orders. The earlier request should show the original three orders totaling 600.50 yuan. Repeated refreshed previews should show the forty orders totaling 4,820 yuan in the new database.
+
 ### Business names for current and older spreadsheets
 
 New ratios use business labels instead of exposing physical table names. An older generated table label hidden by the directory can use a safe workspace name only with matching publication, workspace, source, table and target evidence. This display change leaves the stored metric, version and monitoring snapshots intact. Ambiguous evidence is rejected and identical labels still require source selection.

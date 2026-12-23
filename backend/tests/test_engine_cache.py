@@ -244,6 +244,33 @@ async def test_matching_hash_opens(tmp_path, cache):
     assert await _total(engine) == 120
 
 
+async def test_read_only_change_never_reuses_the_writable_pool(tmp_path, cache, disposed):
+    path = _db(tmp_path / "change.db")
+    writer = await cache.get(_source(path, sid="s1", readonly=False))
+    view = _source(path, sid="s1", readonly=True)
+    reader = await cache.get(view)
+    assert reader is not writer and id(writer) in disposed
+    assert await _total(reader) == 120
+    async with reader.begin() as conn:
+        with pytest.raises(OperationalError, match="readonly"):
+            await conn.execute(text("DELETE FROM 时段客流"))
+    view.options = {engine_mod.QUERY_TIMEOUT_OPTION: 4, "schema": "main"}
+    assert await cache.get(view) is reader
+    assert await _total(reader) == 120
+
+
+@pytest.mark.parametrize("expected", [None, "0" * 64])
+async def test_cached_snapshot_requires_the_requested_registration(tmp_path, cache, expected):
+    path = _db(tmp_path / "registration.db")
+    original = _snapshot(path, sid="s1", snap="a" * 64)
+    changed = _snapshot(path, sid="s1", snap="a" * 64, expected=expected)
+    assert await _total(await cache.get(original)) == 120
+    assert cache.pinned(original) is not None and cache.pinned(changed) is None
+    with pytest.raises(SnapshotTampered):
+        await cache.get(changed)
+    assert await _total(await cache.get(original)) == 120
+
+
 async def test_hash_mismatch_is_refused_and_not_cached(tmp_path, cache):
     path = _db(tmp_path / "tampered.db")
     view = _snapshot(path, sid="s1", snap="a" * 64, expected="0" * 64)

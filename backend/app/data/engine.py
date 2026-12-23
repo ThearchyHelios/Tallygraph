@@ -1231,6 +1231,30 @@ def _guard_pool(engine: AsyncEngine, pin: _Pin, key: str) -> None:
     event.listen(engine.sync_engine, "checkout", check)
 
 
+def _pool_config(source: Any) -> str:
+    # 同一数据源的旧请求可能晚于修改请求才取连接。只按 id 清缓存仍会被它重新填回。
+    # 直接比较创建连接所用的配置，不为了命中缓存解密口令或物化 Parquet 文件。
+    from app.capabilities.check_state import fingerprint
+
+    options = {
+        k: v for k, v in (source.options or {}).items()
+        if k not in _NON_DRIVER_OPTIONS or k == "parquet_table"
+    }
+    return fingerprint(
+        source.kind, source.database, source.readonly, options,
+        getattr(source, "host", None), getattr(source, "port", None),
+        getattr(source, "username", None), getattr(source, "password", None),
+        bool(getattr(source, "immutable", False)),
+        str(getattr(source, "expected_sha256", None) or "").strip().lower(),
+    )
+
+
+@dataclass(frozen=True)
+class _CachedEngine:
+    engine: AsyncEngine
+    config: str
+
+
 class EngineCache:
     """按数据源（和版本快照）缓存 engine。连接池的建立不便宜，不该每次查询都重来一遍。
 
@@ -1247,7 +1271,7 @@ class EngineCache:
     """
 
     def __init__(self, max_engines: int | None = None) -> None:
-        self._engines: OrderedDict[str, AsyncEngine] = OrderedDict()
+        self._engines: OrderedDict[str, _CachedEngine] = OrderedDict()
         #: 快照引擎核对过的文件，键和 _engines 相同。手工源没有
         self._pins: dict[str, _Pin] = {}
         self._lock = asyncio.Lock()
@@ -1259,28 +1283,30 @@ class EngineCache:
         #: 每个数据源的失效世代：get() 在锁外核对快照期间若赶上 invalidate()，进锁后看到世代变了就重来，绝不把旧连接装回缓存
         self._epochs: dict[str, int] = {}
 
-    def _hit(self, key: str, doomed: list[AsyncEngine]) -> AsyncEngine | None:
+    def _hit(self, key: str, config: str, doomed: list[AsyncEngine]) -> AsyncEngine | None:
         """缓存里还可信的 engine。快照文件和核对时的指纹对不上的，摘出来放进 doomed 交给调用方关掉。"""
-        engine = self._engines.get(key)
-        if engine is None:
+        entry = self._engines.get(key)
+        if entry is None:
             return None
         pin = self._pins.get(key)
-        if pin is not None and not pin.holds():
-            if not pin.stale:
+        same_config = entry.config == config
+        if not same_config or (pin is not None and not pin.holds()):
+            if same_config and pin is not None and not pin.stale:
                 logger.warning("快照文件在核对之后发生了变化，重新核对：key=%s path=%s", key, pin.path)
             del self._engines[key]
             self._pins.pop(key, None)
-            doomed.append(engine)
+            doomed.append(entry.engine)
             return None
         self._engines.move_to_end(key)
-        return engine
+        return entry.engine
 
     async def get(self, source: Any) -> AsyncEngine:
         key = cache_key(source)
+        config = _pool_config(source)
         sid = _source_of(key)
         doomed: list[AsyncEngine] = []
         try:
-            cached = self._hit(key, doomed)
+            cached = self._hit(key, config, doomed)
             if cached is not None:
                 return cached
             expected = str(getattr(source, "expected_sha256", None) or "").strip()
@@ -1294,7 +1320,7 @@ class EngineCache:
                     # 在锁外核对：哈希一个大文件要几秒，不能让别的数据源都排在它后面
                     fingerprint = await self._verify_once(key, source, expected)
                 async with self._lock:
-                    cached = self._hit(key, doomed)
+                    cached = self._hit(key, config, doomed)
                     if cached is not None:
                         return cached
                     if self._epochs.get(sid, 0) != epoch:
@@ -1319,12 +1345,12 @@ class EngineCache:
                         pin = _Pin(str(source.database or ""), fingerprint)
                         _guard_pool(engine, pin, key)
                         self._pins[key] = pin
-                    self._engines[key] = engine
+                    self._engines[key] = _CachedEngine(engine, config)
                     limit = max(1, self._max if self._max is not None else MAX_ENGINES)
                     while len(self._engines) > limit:
                         old_key, old = self._engines.popitem(last=False)
                         self._pins.pop(old_key, None)
-                        doomed.append(old)
+                        doomed.append(old.engine)
                     return engine
         finally:
             for old in doomed:
@@ -1339,8 +1365,12 @@ class EngineCache:
         调用方要在 `await get(source)` 返回之后**同步**调它，中间不能有 await：否则这个键可能已经被 LRU 挤掉，
         或者被别的请求摘掉重核。只读不改：已经标成不可信（stale）的也照样返回那份指纹，调用方比对时自然对不上。
         """
-        pin = self._pins.get(cache_key(source))
-        return pin.fingerprint if pin is not None else None
+        key = cache_key(source)
+        pin = self._pins.get(key)
+        entry = self._engines.get(key)
+        if not pin or not entry or entry.config != _pool_config(source):
+            return None
+        return pin.fingerprint
 
     async def _verify_once(self, key: str, source: Any, expected: str) -> Fingerprint:
         """核对快照哈希；同一个键已经有一次在核对，就等那一次的结果。
@@ -1386,7 +1416,7 @@ class EngineCache:
             for token in [t for t in self._verifying if _source_of(t[0]) == sid]:
                 del self._verifying[token]
             keys = [key for key in list(self._engines) if _source_of(key) == sid]
-            doomed = [self._engines.pop(key) for key in keys]
+            doomed = [self._engines.pop(key).engine for key in keys]
             for key in keys:
                 self._pins.pop(key, None)
         for engine in doomed:
@@ -1395,7 +1425,7 @@ class EngineCache:
     async def close(self) -> None:
         async with self._lock:
             self._verifying.clear()
-            doomed = list(self._engines.values())
+            doomed = [entry.engine for entry in self._engines.values()]
             self._engines.clear()
             self._pins.clear()
             self._epochs.clear()
