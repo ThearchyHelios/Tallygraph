@@ -152,6 +152,10 @@ async def _build_messages(state: GraphState, ctx: NodeContext, tools: list[BaseT
         system_parts.append(skill_text)
     if guide := guides_text(tools):
         system_parts.append(guide)
+    from app.chat import meaning
+
+    if scope := meaning.run_scope(ctx.run):
+        system_parts.append(meaning.instruction(scope))
     if system_parts:
         messages.append(SystemMessage(content="\n\n".join(system_parts)))
 
@@ -531,6 +535,9 @@ async def run_agent(state: GraphState, ctx: NodeContext) -> dict[str, Any]:
     model = bind_tools_safely(base_model, tools, parallel=parallel_tools)
 
     messages = await _build_messages(state, ctx, tools)
+    from app.chat import meaning
+
+    question_scope = meaning.run_scope(ctx.run)
     # 护栏（engine/guards.py）。None 是升级前发起的运行：默认 12 步、没有别的护栏，和以前一样
     guard = _guard(ctx, model_id)
     # 证据台账、工具结果前的编号、cite_fields：升级前发起的运行一样都不加（见 evidence.ledger_enabled）
@@ -581,6 +588,9 @@ async def run_agent(state: GraphState, ctx: NodeContext) -> dict[str, Any]:
 
         def emit(self, event_type: EventType | str, **data: Any) -> None:
             if event_type == EventType.LLM_TOKEN:
+                if question_scope:
+                    # The sealed answer can differ from provisional prose, even for the same number.
+                    return
                 if txt := self._renderer.feed(str(data.get("delta") or "")):
                     self._ctx.emit(EventType.LLM_TOKEN, delta=txt)
                 return
@@ -599,7 +609,7 @@ async def run_agent(state: GraphState, ctx: NodeContext) -> dict[str, Any]:
     @task
     async def llm_step(step: int, payload: list[BaseMessage]) -> BaseMessage:
         started = time.perf_counter()
-        if inline_evidence and any(e.get("kind") == "query" for e in entries):
+        if inline_evidence and (question_scope or any(e.get("kind") == "query" for e in entries)):
             proxy = _InlineStreamProxy(ctx, _live_catalog())
             response = await _invoke_streaming(model, payload, proxy, model_id)  # type: ignore[arg-type]
             proxy.flush()
@@ -613,7 +623,7 @@ async def run_agent(state: GraphState, ctx: NodeContext) -> dict[str, Any]:
         # 用 base_model 而不是上面那个绑过工具的 model：收尾轮必须在**结构上**
         # 发不出工具调用，靠提示词说"别调工具"是约束不住的
         started = time.perf_counter()
-        if inline_evidence and any(e.get("kind") == "query" for e in entries):
+        if inline_evidence and (question_scope or any(e.get("kind") == "query" for e in entries)):
             proxy = _InlineStreamProxy(ctx, _live_catalog())
             response = await _invoke_streaming(base_model, payload, proxy, model_id)  # type: ignore[arg-type]
             proxy.flush()
@@ -848,6 +858,9 @@ async def run_agent(state: GraphState, ctx: NodeContext) -> dict[str, Any]:
             name = call.get("name", "")
             args = call.get("args", {}) or {}
             call_id = call.get("id") or f"{ctx.node.id}-{step}-{name}"
+            if question_scope and name == "metric_query" and isinstance(args, dict):
+                # Bind before approval, replay, diagnostics and execution see the call.
+                args = {**args, **meaning.metric_parameters(question_scope)}
 
             if name not in tool_map:
                 messages.append(

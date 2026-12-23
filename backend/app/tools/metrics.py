@@ -112,6 +112,17 @@ async def run_metric_query(
     compare_mode: str = "none",
     limit: int = 200,
 ) -> str:
+    from dataclasses import replace
+
+    from app.chat import meaning
+
+    scope = ctx.run_options.get(meaning.OPTION)
+    if scope:
+        params = meaning.metric_parameters(scope)
+        date_from, date_to = params["date_from"], params["date_to"]
+        if scope.get("grain"):
+            group_by_date, time_grain = params["group_by_date"], params["time_grain"]
+            group_by, compare_mode = params["group_by"], params["compare_mode"]
     async with SessionLocal() as session:
         from app.auth.chat_policy import restricted_actor
 
@@ -140,6 +151,7 @@ async def run_metric_query(
                 row,
                 source=ds,
                 entities=entities,
+                include_text_timestamps=bool(scope),
                 date_from=date_from,
                 date_to=date_to,
                 group_by_date=group_by_date,
@@ -155,9 +167,11 @@ async def run_metric_query(
         sub_ctx = ctx
         if sub_ctx.data_versions is Versions.UNSET and not sub_ctx.run_id:
             # 工具试用等非运行上下文默认读当前版本
-            from dataclasses import replace
-
             sub_ctx = replace(ctx, data_versions=Versions.CURRENT)
+        if scope:
+            sub_ctx = replace(sub_ctx, extra={**sub_ctx.extra, meaning.COMPILED: {
+                "metric_id": row.id, "metric_name": row.name, "unit": row.unit or "",
+            }})
 
         query_tool_name = f"{QUERY_PREFIX}{ds.name}"
         built = await build_tools([query_tool_name], sub_ctx, session=session)
@@ -220,7 +234,7 @@ async def run_metric_query(
         is_empty_or_null = is_empty_metric_result(rows_data, has_groups=has_groups) or all_metric_null
         cache = ds.schema_cache if isinstance(ds.schema_cache, Mapping) else {}
         tables_map = (cache.get("tables") or {}) if isinstance(cache, Mapping) else {}
-        if not is_user_restricted and is_empty_or_null and isinstance(tables_map, Mapping) and row.table_name:
+        if not scope and not is_user_restricted and is_empty_or_null and isinstance(tables_map, Mapping) and row.table_name:
             resolved_tbl = catalog.resolve_table_name(cache, row.table_name) or row.table_name
             masked_set = {name_key(c) for c in masked_columns(ds.options)}
             entries = await catalog.read_catalog(session, ds.id)
@@ -251,7 +265,7 @@ async def run_metric_query(
                     "若需排查分类口径或维度映射，请在单轮内并行联查核实。"
                 )
 
-        if is_empty_or_null and row.date_column:
+        if not scope and is_empty_or_null and row.date_column:
             latest_date = await probe_latest_metric_date(
                 ds,
                 table_name=row.table_name,

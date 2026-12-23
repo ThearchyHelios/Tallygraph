@@ -552,6 +552,11 @@ async def test_fast_direct_ask_clickable_evidence_shorthand_autolink_and_mask_gu
     fx = await _create_park_fixture(tmp_path)
     try:
         sql_tool_name = f"db_query__{fx['name']}"
+        from datetime import date
+        from app.chat import meaning
+
+        # The two days in the question are the two days in the source fixture.
+        monkeypatch.setattr(meaning, "business_day", lambda *_: date(2026, 11, 10))
 
         def _decide_with_mixed_citations(self, messages):
             if any(isinstance(m, ToolMessage) for m in messages):
@@ -578,6 +583,7 @@ async def test_fast_direct_ask_clickable_evidence_shorthand_autolink_and_mask_gu
                             "sql": (
                                 "SELECT stat_date, zone_code, net_visitors, crowd_density, secret_phone "
                                 "FROM park_traffic_daily WHERE zone_code = 'Z_WEST_04' AND status = 1 "
+                                "AND stat_date >= '2026-11-09' AND stat_date < '2026-11-11' "
                                 "ORDER BY stat_date ASC"
                             )
                         },
@@ -611,6 +617,7 @@ async def test_fast_direct_ask_clickable_evidence_shorthand_autolink_and_mask_gu
 
         assert turn_row is not None and turn_row.status == "done"
         ans = turn_row.answer or ""
+        assert run_row.options[meaning.OPTION] == {"start": "2026-11-09", "end": "2026-11-10", "grain": None}
         assert "[[v:" not in ans and "⟦?" not in ans, f"不应泄露原始标记或未解析占位符: {ans}"
         assert "13800001111" not in ans and "13800003333" not in ans, "遮罩列严禁泄露真实手机号"
         assert "已遮罩" in ans

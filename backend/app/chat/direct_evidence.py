@@ -1209,3 +1209,54 @@ def normalize_and_bind_fast_citations(
     if not qinfos:
         return step3
     return _auto_bind_bare_numbers(step3, catalog, qinfos, loader=loader)
+
+
+def period_answer(scope: Mapping[str, Any], catalog: dict[str, Any], masks: dict[str, Any]) -> str | None:
+    """Render the confirmed single metric and its time coordinates directly from evidence.
+
+    Keep values as cell markers through the normal masking, binding and sealing path.
+    Separate business groups and multi-measure analyses still use the report writer.
+    """
+    from app.chat.meaning import GRAINS, OPTION
+
+    if not scope.get("grain"):
+        return None
+    queries = _load_query_infos(catalog, masks)
+    if len(queries) != 1:
+        return None
+    info, = queries.values()
+    snap = load_artifact(info.artifact)
+    actual = snap.get(OPTION) or {}
+    if not actual.get("metric_id") or any(actual.get(k) != v for k, v in scope.items()):
+        return None
+    start, end, grain = scope["start"], scope["end"], scope["grain"]
+    parts = 1 if grain == "total" else 2
+    if len(info.columns) != parts:
+        return None
+    label = re.sub(r"[^\w \-（）()·]", "", actual["metric_name"]) or "指标"
+    unit = re.sub(r"[^\w%‰/]", "", actual.get("unit", ""))
+    header = f"{label}（{start} 至 {end}，{GRAINS[grain]}）"
+    if info.truncated or (parts == 1 and len(info.rows) > 1):
+        return header + "未能获取完整结果，请缩小范围后重试。"
+    if not info.rows or not any(row and row[-1] is not None for row in info.rows):
+        return header + "暂无数据。"
+    if (snap.get("masked_whole") or snap.get("masked_cells")
+            or any(c.lower() in info.masked_lower for c in info.columns)):
+        return header + "结果受权限保护。"
+    column = info.columns[-1]
+    if not re.fullmatch(r"[\w\u4e00-\u9fff]+", column):
+        return None
+
+    def value(index: int) -> str:
+        if info.rows[index][-1] is None:
+            return "暂无数据"
+        return f"[[v:{info.alias}.r{index}.{column}]] {unit}".rstrip()
+
+    if parts == 1:
+        return f"{header}为 {value(0)}。"
+    lines = [header, "", "| 期间起点 | " + label + " |", "| --- | ---: |"]
+    for i, row in enumerate(info.rows):
+        if len(row) != 2 or not re.fullmatch(r"\d{4}(?:-(?:\d{2}|Q[1-4]))?(?:-\d{2})?(?:[ T]\d{2}:00(?::00)?)?", str(row[0])):
+            return None
+        lines.append(f"| {row[0]} | {value(i)} |")
+    return "\n".join(lines)

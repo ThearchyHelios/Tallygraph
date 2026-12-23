@@ -140,6 +140,11 @@ class ChatDriver(TurnDriver):
     def __init__(self, execution: ChatTurnExecution, *, question: str, datasource_ids: list[str]) -> None:
         super().__init__(question, datasource_ids=datasource_ids, on_phase=execution.on_phase)
         self.execution = execution
+        from app.chat import meaning
+
+        self.period = meaning.question_period(question, meaning.business_day(
+            (getattr(execution, "request", None) or {}).get("anchor_ms")))
+        self.question_scope = meaning.bounds(self.period)
         self._thinking = ""
         self._thinking_at = time.monotonic()
         #: 最近一次落库的心跳的阶段：同一阶段接着的心跳不落库（on_op）
@@ -151,7 +156,9 @@ class ChatDriver(TurnDriver):
 
     def generate_in(self, instruction: str, base_graph: dict[str, Any] | None) -> Any:
         from app.api.copilot import GenerateIn
+        from app.chat import meaning
 
+        instruction += meaning.instruction(self.question_scope)
         return GenerateIn(instruction=instruction, base_graph=base_graph, intent="answer",
                           conversation_id=self.execution.conversation_id, turn_id=self.execution.turn_id,
                           datasource_ids=self.datasource_ids or None, question=self.question)
@@ -233,6 +240,13 @@ class ChatDriver(TurnDriver):
                     session, graph, self.execution.actor)
             except ChatRunRefused as e:
                 raise LaunchRefused(403, str(e)) from e
+        return self.scoped_args(args)
+
+    def scoped_args(self, args: dict[str, Any]) -> dict[str, Any]:
+        from app.chat.meaning import OPTION
+
+        if self.question_scope:
+            args["options"] = {**(args.get("options") or {}), OPTION: self.question_scope}
         return args
 
     async def _launch(self, graph: dict[str, Any], payload: dict[str, Any] | None = None) -> str | None:
@@ -449,6 +463,14 @@ class ChatTurnExecution(runtime.JobRun):
         driver.turn.attempts = int(job.attempt or 0)
         retry = self.mode in AUTO_RETRY_MODES
         graph = row.graph if policy.has_nodes(row.graph) else None
+        if not self.request.get("follow"):
+            if driver.period.reason:
+                driver.turn.path = "asked"
+                driver.turn.asked = {"question": driver.period.reason, "options": list(driver.period.options)}
+                await self._conclude()
+                return
+            if driver.question_scope:
+                await self.save(meta={"questionScope": driver.question_scope})
         if self.request.get("follow") and job.run_id:
             # 接着等这次运行（继续运行、接着收尾、服务重启后接手）：自动重来的规矩照这一轮原来的方式
             await driver.drive(run_id=job.run_id, retry=retry)
@@ -727,8 +749,8 @@ def _timing(request: Mapping[str, Any]) -> dict[str, Any]:
     return {"ms": max(0, end - int(started))}
 
 
-async def _queries(run_id: str | None) -> int | None:
-    """这次运行查了几次库（db_query / metric_query / caliber_query 的每一次调用，同页面的 countQueries）。"""
+async def _queries(run_id: str | None, *, verified: bool = False) -> int | None:
+    """限定范围的问数只统计已有查询快照的调用，旧记录沿用调用次数。"""
     from app.core.events import EventType
     from app.db.models import RunEvent
 
@@ -736,7 +758,10 @@ async def _queries(run_id: str | None) -> int | None:
         return None
     async with SessionLocal() as session:
         rows = (await session.execute(select(RunEvent.data).where(
-            RunEvent.run_id == run_id, RunEvent.type == EventType.TOOL_START))).scalars().all()
+            RunEvent.run_id == run_id, RunEvent.type == (EventType.TOOL_END if verified else EventType.TOOL_START)
+        ))).scalars().all()
+    if verified:
+        return sum(1 for d in rows if isinstance(d, dict) and d.get("query_artifact"))
     return sum(
         1
         for d in rows
@@ -829,7 +854,8 @@ async def _settled(driver: ChatDriver, execution: ChatTurnExecution
     usage: list[tuple[Any, ...]] = [("set", "run", record.usage_total(run.usage) or {})] if run is not None else []
     run_id = run.id if run is not None else execution.run_id
     meta.update(runId=run_id, runClass=getattr(run, "run_class", None) or execution.run_class,
-                runStatus=getattr(run, "status", None), queries=await _queries(run_id))
+                runStatus=getattr(run, "status", None),
+                queries=await _queries(run_id, verified=bool(driver.question_scope)))
     if path == "run_failed":
         refused = driver.launch_refused
         if refused is not None:
@@ -1033,7 +1059,7 @@ async def _claim(session: AsyncSession, *, conversation: Any, question: str, dat
     if mode != "resume" and await _busy(session, conversation.id, besides=besides):
         raise TurnRefused(409, BUSY, TURN_BUSY)
     now_ms = int(time.time() * 1000)
-    request: dict[str, Any] = {"started_ms": now_ms}
+    request: dict[str, Any] = {"started_ms": now_ms, "anchor_ms": now_ms}
     if auto_route:
         request["auto_route"] = True
     stale_run: str | None = None
@@ -1074,6 +1100,8 @@ async def _claim(session: AsyncSession, *, conversation: Any, question: str, dat
         if row is None:
             raise TurnRefused(404, "该轮对话不存在，可能已被删除")
         job = await session.get(ChatTurnJob, row.id, populate_existing=True)
+        if job and job.request:
+            request["anchor_ms"] = job.request.get("anchor_ms") or job.request.get("started_ms") or now_ms
         if job is not None and job.status in runtime.ACTIVE:
             raise TurnRefused(409, BUSY, TURN_BUSY)
         meta = dict(row.meta or {}) if isinstance(row.meta, dict) else {}

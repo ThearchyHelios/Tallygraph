@@ -261,6 +261,10 @@ class Driver(TurnDriver):
             if history is not None
             else (ctx.history if ctx.history is not None else ((case_map or {}).get("history") if case_map else None))
         )
+        from app.chat import meaning
+
+        self.period = meaning.question_period(self.question, meaning.business_day())
+        self.question_scope = meaning.bounds(self.period)
         self._effective_depth: str = "deep"
         self._history_text: str = format_eval_history(self.history)
         self._resolved_db_options = False
@@ -304,7 +308,9 @@ class Driver(TurnDriver):
         eff_instruction = instruction
         if self._history_text and instruction == self.question:
             eff_instruction = f"【前序对话参考】\n{self._history_text}\n\n【当前问题】\n{instruction}"
-        return super().generate_in(eff_instruction, base_graph)
+        from app.chat import meaning
+
+        return super().generate_in(eff_instruction + meaning.instruction(self.question_scope), base_graph)
 
     async def run_input(self, session: Any, graph: dict[str, Any]) -> dict[str, Any]:
         from app.chat import turn as policy
@@ -325,7 +331,12 @@ class Driver(TurnDriver):
             "role": "answer", "arm": self.ctx.arm, "repeat": self.ctx.repeat, "attempt": self.turn.attempts,
             **({"depth": "fast"} if self._effective_depth == "fast" else {})}.items()
             if v is not None}
-        return {"actor": self.ctx.actor, "options": _options(self.ctx.view, self.ctx.analysis), "origin_kind": "eval",
+        from app.chat.meaning import OPTION
+
+        options = _options(self.ctx.view, self.ctx.analysis)
+        if self.question_scope:
+            options[OPTION] = self.question_scope
+        return {"actor": self.ctx.actor, "options": options, "origin_kind": "eval",
                 "origin": origin, "workflow_name": run_name(self.ctx.suite_name, self.ctx.case_seq)}
 
     async def on_interrupted(self, run_id: str, row: Any) -> Any | None:
@@ -346,6 +357,10 @@ class Driver(TurnDriver):
         base_graph: dict[str, Any] | None = None,
     ) -> Turn:
         eff_depth, hist_text = await self._resolve_eval_options()
+        if not run_id and self.period.reason:
+            self.turn.path = "asked"
+            self.turn.asked = {"question": self.period.reason, "options": list(self.period.options)}
+            return self.turn
         if eff_depth == "fast" and graph is None and run_id is None:
             from app.chat.direct import DirectChatDriver
 

@@ -660,6 +660,13 @@ def _make_query_tool(source: Any, ctx: ToolContext, *, fixed: bool = False,
     async def _run(sql: str, limit: int | None = None) -> str:
         if gone := _vanished(source, fixed):
             return f"{DATA_UNAVAILABLE}{gone}"
+        from app.chat import meaning
+
+        scope = ctx.run_options.get(meaning.OPTION)
+        compiled = ctx.extra.get(meaning.COMPILED)
+        if scope and not compiled:
+            if issue := meaning.sql_mismatch(sql, source, catalog or {}, scope):
+                return f"SQL 被拒绝：{issue} {meaning.instruction(scope)}"
         if force_readonly and not source.readonly:
             # 只读源由 run_query 自己按只读检查（原因照旧说「数据源是只读的」）；可写源在这里先按只读判一遍。
             # 先过一遍和 run_query 相同的检查：多条语句、结构变更这类问题照原来的说法交回
@@ -758,6 +765,8 @@ def _make_query_tool(source: Any, ctx: ToolContext, *, fixed: bool = False,
             # 以及（K04，ledger/bindings）绑定材料：这条 SQL 是哪份受控绑定的哪一次展开（业务值 + 绑定指纹），
             # 只在实际语句正好是它展开出来的时候才有；没有绑定的取数照旧不写这一项
             extra: dict[str, Any] = {}
+            if scope:
+                extra[meaning.OPTION] = {**scope, **(compiled or {})}
             if mask:
                 extra["mask_columns"] = mask
             if masked_now is not None:

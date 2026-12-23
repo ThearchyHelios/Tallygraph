@@ -823,7 +823,8 @@ async def _store(doc: dict[str, Any], ctx: NodeContext) -> str | None:
 async def _run_fast_inline_report(state: GraphState, ctx: NodeContext, on_violation: str) -> dict[str, Any]:
     """快速直查专用零模型直通证据封装：0 次 LLM 调用、< 10ms 纯内存组装 report_doc 与封存事件。"""
     from app.api.evidence import withheld_metrics
-    from app.chat.direct_evidence import collect_fast_allow_numbers, normalize_and_bind_fast_citations
+    from app.chat.direct_evidence import collect_fast_allow_numbers, normalize_and_bind_fast_citations, period_answer
+    from app.chat.meaning import run_scope
     from app.engine.evidence import iter_segments
 
     started = time.perf_counter()
@@ -858,13 +859,16 @@ async def _run_fast_inline_report(state: GraphState, ctx: NodeContext, on_violat
             upd["vars"] = {var_name: text_val}
         return upd
 
-    if not evidence_on or not raw_answer:
+    scope = run_scope(ctx.run)
+    if not evidence_on or (not raw_answer and not scope):
         return _plain_pass(shown_fallback)
 
     spec = ctx.run.spec
     upstream = {**state, "nodes": {k: v for k, v in (state.get("nodes") or {}).items() if k != ctx.node.id}}
     catalog = report_catalog(upstream, spec, ctx.node)  # type: ignore[arg-type]
     if not any(entry.get("kind") == "query" for entry in catalog.values()):
+        if scope:
+            return _plain_pass("没有取得符合指定日期和统计方式的证据，暂时无法给出数值。请确认指标或调整查询范围。")
         return _plain_pass(shown_fallback)
 
     withheld = await withheld_metrics(catalog, nodes=state.get("nodes") or {}, ledger=state.get("evidence") or [])
@@ -872,6 +876,8 @@ async def _run_fast_inline_report(state: GraphState, ctx: NodeContext, on_violat
     masked = _MaskedCells(catalog)
     query_masks = await masked.all_query_masks()
 
+    if scope:
+        raw_answer = period_answer(scope, catalog, query_masks) or raw_answer
     prepared = normalize_and_bind_fast_citations(_unfenced(raw_answer), catalog, masked_columns=query_masks)
     entities = report_entities(spec, ctx.node) == "link"
     allow = report_allowance(spec, ctx.node)

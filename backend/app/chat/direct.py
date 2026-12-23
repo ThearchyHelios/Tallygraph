@@ -219,7 +219,7 @@ class DirectChatDriver(ChatDriver):
                 )
             except ChatRunRefused as e:
                 raise LaunchRefused(403, str(e)) from e
-        return args
+        return self.scoped_args(args)
 
     async def drive(
         self,

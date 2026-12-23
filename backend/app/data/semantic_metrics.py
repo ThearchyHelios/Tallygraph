@@ -1513,6 +1513,7 @@ def compile_metric_sql(
     filters: Mapping[str, Any] | None = None,
     compare_mode: str = "none",
     limit: int = 200,
+    include_text_timestamps: bool = False,
 ) -> tuple[str, list[dict[str, Any]]]:
     """把语义指标卡片（单表表达式或多表参数化 SQL 模板）与动态查询条件编译为单条确定性只读 SELECT 语句。
 
@@ -1654,7 +1655,8 @@ def compile_metric_sql(
         where_parts.append(f"{q_date} >= {_format_date_bound_sql(d_from, kind=kind, temporal_kind=date_temporal_kind)}")
     if d_to:
         q_date = _format_col_ref(source, table_name, date_col)
-        if _ISO_DATE_RE.match(d_to) and date_temporal_kind in ("datetime", "datetime_text"):
+        if _ISO_DATE_RE.match(d_to) and (date_temporal_kind in ("datetime", "datetime_text")
+                                         or (include_text_timestamps and date_temporal_kind == "text")):
             next_day = (date.fromisoformat(d_to) + timedelta(days=1)).isoformat()
             where_parts.append(f"{q_date} < {_format_date_bound_sql(next_day, kind=kind, temporal_kind=date_temporal_kind)}")
         else:
