@@ -47,6 +47,7 @@ from app.monitoring.check_sheet import sanitize_report_for_restricted
 from app.monitoring.claims import normalize_event_enrichment
 from app.monitoring.projection import authorized_report, claim_details, project_incident
 from app.monitoring.watch_access import visible_watch, visible_watch_ids
+from app.monitoring.watch_definition import watch_definition
 from app.monitoring.demo import init_isolated_demo_env, reset_isolated_demo_env
 from app.monitoring.diagnose import (
     DiagnosisRequest,
@@ -826,6 +827,8 @@ async def _watch_config(
 ) -> dict[str, Any]:
     cfg = dict(config or {})
     cfg.pop("_check_origin", None)
+    if "definition_ref" in cfg:
+        await watch_definition(session, cfg.pop("definition_ref"), key=key or cfg.get("metric_key") or "")
     if deps.restricted():
         cfg.pop("reconcile_spec", None)
     if key and cfg.get("metric_key", key) != key:
@@ -1763,6 +1766,11 @@ def _sanitize_legacy_lift_on_read(report: dict[str, Any]) -> dict[str, Any]:
         if changed:
             out["conclusions"] = {**conc, "evidenced_associations": new_assocs}
     return out
+
+
+@router.get("/metrics/definition")
+async def api_watch_definition(ref: str, session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
+    return await watch_definition(session, ref)
 
 
 @router.get("/metrics")

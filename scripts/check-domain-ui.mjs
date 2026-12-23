@@ -4,6 +4,7 @@ import {join} from 'node:path'
 import {writeFileSync} from 'node:fs'
 import {chromium} from '../frontend/node_modules/playwright-core/index.mjs'
 import {resolveChrome} from './lib/env.mjs'
+import {checkWatchMaintenance} from './check-watch-maintenance.mjs'
 
 const [port, out, scene] = process.argv.slice(2)
 assert(/^\d+$/.test(port) && ['retail', 'subscriptions', 'support'].includes(scene))
@@ -166,6 +167,7 @@ try {
     assert.equal(await filters.inputValue(), "region_code = 'EAST'")
     await form.screenshot({path: join(out, 'draft.png')})
   }
+  await checkWatchMaintenance({page, act, button, draft, url, out, scene, id})
   assert.deepEqual(errors, [])
   writeFileSync(join(out, 'result.json'), JSON.stringify({scene, kind, expected, status: report.status, errors}))
 } catch (err) {

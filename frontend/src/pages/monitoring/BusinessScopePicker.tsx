@@ -10,6 +10,7 @@ interface Props {
   monitoringTarget?: MonitoringTargetConfig
   showTargetMode?: boolean
   allowAdvancedJson?: boolean
+  requireExplicitAll?: boolean
   onChange: (next: {
     scope: Record<string, unknown>
     explicitAllScope: boolean
@@ -33,6 +34,7 @@ export function BusinessScopePicker({
   monitoringTarget = DEFAULT_TARGET,
   showTargetMode = true,
   allowAdvancedJson = false,
+  requireExplicitAll = false,
   onChange,
   onContextLoaded,
 }: Props) {
@@ -119,7 +121,7 @@ export function BusinessScopePicker({
     if (mode === 'overall') {
       nextSplit = []
     }
-    emit(scope, hasScopeFilters ? false : explicitAllScope || mode !== 'overall', {
+    emit(scope, hasScopeFilters ? false : explicitAllScope || (!requireExplicitAll && mode !== 'overall'), {
       ...monitoringTarget,
       mode,
       split_by: nextSplit,

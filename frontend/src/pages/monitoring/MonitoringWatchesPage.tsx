@@ -17,10 +17,11 @@ import {
 } from 'lucide-react'
 import clsx from 'clsx'
 import { monitoringApi } from '../../api/monitoring'
-import { changeUnit, periodLabel, scheduleFor, watchExample } from './metricRules'
+import { periodLabel, scheduleFor, watchExample } from './metricRules'
+import { buildDraftConfigFromForm, defaultsFor, hasSecondThreshold, isRange, watchForm, watchFormError, type WatchFormState } from './watchForm'
+import { get } from '../../api/http'
 import type {
   MonitoringObservation,
-  MonitoringTargetConfig,
   MonitoringWatch,
   MonitoringWatchVersion,
   NLWatchParseResult,
@@ -96,6 +97,7 @@ const BASELINE_OPTIONS = [
   { value: 'same_weekday_prev_week', label: '上周同日比较（lag=7）' },
   { value: 'same_weekday_median', label: '历史同星期中位数（抗噪）' },
   { value: 'period_over_period', label: '环比上期变化' },
+  { value: 'rolling_median_mad', label: '滚动中位数（历史规则）' },
   { value: 'rolling_baseline', label: '滚动中位数 + MAD 稳健基准' },
   { value: 'yoy_same_period', label: '同比去年同期' },
   { value: 'fixed_threshold', label: '固定绝对阈值' },
@@ -107,159 +109,7 @@ const INV_MODES = [
   { value: 'autonomous', label: 'Autonomous（受控预算 AI 自主规划调查）' },
 ]
 
-interface WatchFormState {
-  name: string
-  description: string
-  metric_key: string
-  grain: string
-  timezone: string
-  scope: Record<string, unknown>
-  explicitAllScope: boolean
-  scopeError: string | null
-  monitoringTarget: MonitoringTargetConfig
-  cron: string
-  on_data_update: boolean
-  baseline_kind: string
-  direction: 'down' | 'up' | 'both'
-  change_unit: 'pp' | 'pct' | 'abs'
-  threshold: number
-  consecutive: number
-  recover_threshold: number
-  recover_periods: number
-  event_window_lag_periods: string
-  require_verified_trust: boolean
-  investigation_mode: 'deterministic' | 'ai_assisted' | 'autonomous'
-  max_queries: number
-  max_source_requests: number | ''
-  max_depth: number
-  max_hops: number
-  max_seconds: number
-  max_llm_calls: number
-}
-
-const DEFAULT_FORM: WatchFormState = {
-  name: '',
-  description: '',
-  metric_key: '',
-  grain: 'day',
-  timezone: 'Asia/Shanghai',
-  scope: {},
-  explicitAllScope: false,
-  scopeError: null,
-  monitoringTarget: {
-    mode: 'overall',
-    split_by: [],
-    include_parent_dims: true,
-    new_object_policy: 'auto_include_authorized',
-  },
-  cron: '0 8 * * *',
-  on_data_update: false,
-  baseline_kind: 'same_weekday_prev_week',
-  direction: 'down',
-  change_unit: 'pp',
-  threshold: 3.0,
-  consecutive: 2,
-  recover_threshold: 1.0,
-  recover_periods: 2,
-  event_window_lag_periods: '',
-  require_verified_trust: false,
-  investigation_mode: 'ai_assisted',
-  max_queries: 12,
-  max_source_requests: '',
-  max_depth: 2,
-  max_hops: 1,
-  max_seconds: 60,
-  max_llm_calls: 3,
-}
-
-function defaultsFor(metric?: SemanticMetricSummary): WatchFormState {
-  const grain = metric?.default_time_grain || 'day'
-  return {
-    ...DEFAULT_FORM, metric_key: metric?.key || '', grain,
-    change_unit: changeUnit({}, metric?.unit),
-    baseline_kind: ['week', 'month'].includes(grain) ? 'previous_period' : 'same_weekday_prev_week',
-    cron: scheduleFor(grain),
-  }
-}
-
-function readThresholds(rule: Record<string, unknown>, baseline: Record<string, unknown>, metricUnit?: string):
-  Pick<WatchFormState, 'change_unit' | 'threshold' | 'recover_threshold'> {
-  const unit = changeUnit(rule, metricUnit)
-  if (baseline.kind === 'fixed_threshold') {
-    return { change_unit: unit, threshold: Number(rule.threshold ?? 3), recover_threshold: Number(rule.recover_value ?? 1) }
-  }
-  const primary = rule.direction === 'up' ? 'rise' : 'drop'
-  return {
-    change_unit: unit,
-    threshold: Number(rule[`${primary}_${unit}`] ?? rule.threshold_delta ?? 3),
-    recover_threshold: Number(rule[`recover_${unit}`] ?? rule.recover_abs ?? 1),
-  }
-}
-
-function buildDraftConfigFromForm(f: WatchFormState): Record<string, unknown> {
-  const scope: Record<string, unknown> = { ...(f.scope || {}) }
-  const rule: Record<string, unknown> = {
-    direction: f.direction,
-    change_unit: f.change_unit,
-    consecutive: f.consecutive,
-    recover_periods: f.recover_periods,
-    event_window_lag_periods: null,
-  }
-  if (f.event_window_lag_periods.trim() !== '') {
-    const parsedLag = Number(f.event_window_lag_periods.trim())
-    if (Number.isInteger(parsedLag) && parsedLag >= 0 && parsedLag <= 14) {
-      rule.event_window_lag_periods = parsedLag
-    }
-  }
-  if (f.baseline_kind === 'fixed_threshold') {
-    rule.op = f.direction === 'up' ? 'gt' : 'lt'
-    rule.threshold = f.threshold
-    rule.recover_value = f.recover_threshold
-  } else if (f.change_unit === 'pct') {
-    if (f.direction !== 'up') rule.drop_pct = f.threshold
-    if (f.direction !== 'down') rule.rise_pct = f.threshold
-    rule.recover_pct = f.recover_threshold
-  } else if (f.change_unit === 'pp') {
-    if (f.direction !== 'up') rule.drop_pp = f.threshold
-    if (f.direction !== 'down') rule.rise_pp = f.threshold
-    rule.recover_pp = f.recover_threshold
-  } else {
-    rule.threshold_delta = f.threshold
-    rule.recover_abs = f.recover_threshold
-  }
-
-  const baseline: Record<string, unknown> = { kind: f.baseline_kind }
-  if (f.baseline_kind === 'same_weekday_median') {
-    baseline.lookback_weeks = 8
-    baseline.min_points = 4
-  } else if (f.baseline_kind === 'rolling_baseline') {
-    baseline.lookback_periods = 14
-    baseline.min_points = 7
-  }
-
-  return {
-    metric_key: f.metric_key,
-    grain: f.grain,
-    timezone: f.timezone,
-    scope,
-    explicit_all_scope: f.explicitAllScope,
-    monitoring_target: f.monitoringTarget,
-    baseline,
-    rule,
-    budget: {
-      max_queries: f.max_queries,
-      max_source_requests: f.max_source_requests === '' ? null : f.max_source_requests,
-      max_depth: f.max_depth,
-      max_hops: f.max_hops,
-      max_seconds: f.max_seconds,
-      max_llm_calls: f.investigation_mode === 'deterministic' ? 0 : f.max_llm_calls,
-      investigation_mode: f.investigation_mode,
-    },
-    schedule: { cron: f.cron, on_data_update: f.on_data_update },
-    notifications: [],
-    require_verified_trust: f.require_verified_trust,
-  }
-}
+type DefinitionSelection = {metric_key: string; name: string; caption: string; edition: number; ref: string}
 
 export function MonitoringWatchesPage() {
   const navigate = useNavigate()
@@ -280,12 +130,16 @@ export function MonitoringWatchesPage() {
   const [busyAction, setBusyAction] = useState<string | null>(null)
 
   // Create / Edit Modal state
-  const [createOpen, setCreateOpen] = useState(searchParams.get('create') === '1')
+  const [createOpen, setCreateOpen] = useState(false)
+  const [selection, setSelection] = useState<DefinitionSelection | null>(null)
+  const [confirmed, setConfirmed] = useState<number[]>([])
+  const [directoryError, setDirectoryError] = useState('')
+  const opening = useRef(0)
   const [createTab, setCreateTab] = useState<'nl' | 'form'>('nl')
   const [nlPrompt, setNlPrompt] = useState('')
   const [nlResult, setNlResult] = useState<NLWatchParseResult | null>(null)
   const [nlBusy, setNlBusy] = useState(false)
-  const [form, setFormState] = useState<WatchFormState>(DEFAULT_FORM)
+  const [form, setFormState] = useState<WatchFormState>(defaultsFor)
   const [saving, setSaving] = useState(false)
   const [editingWatch, setEditingWatch] = useState<MonitoringWatch | null>(null)
   const [fromCheckDraft, setFromCheckDraft] = useState<WatchDraftFromCheckResult | null>(null)
@@ -297,6 +151,7 @@ export function MonitoringWatchesPage() {
     previewSequence.current += 1
     setPreviewBusy(false)
     setDraftPreview(null)
+    setConfirmed([])
     setFormState(value)
   }, [])
 
@@ -352,289 +207,177 @@ export function MonitoringWatchesPage() {
     if (selectedWatchId) void loadDetail(selectedWatchId)
   }, [selectedWatchId, loadDetail])
 
-  useEffect(() => {
-    const fromCheck = searchParams.get('from_check')
-    if (fromCheck) {
-      const next = new URLSearchParams(searchParams)
-      next.delete('from_check')
-      setSearchParams(next, { replace: true })
-      void monitoringApi
-        .getWatchDraftFromCheck(fromCheck)
-        .then((res) => {
-          const dc = res.draft_config || {}
-          const rule = (dc.rule ?? {}) as Record<string, unknown>
-          const base = (dc.baseline ?? {}) as Record<string, unknown>
-          const bud = (dc.budget ?? {}) as Record<string, unknown>
-          const sched = (dc.schedule ?? {}) as Record<string, unknown>
-          const sc = (dc.scope && typeof dc.scope === 'object' && !Array.isArray(dc.scope) ? dc.scope : {}) as Record<string, unknown>
-          const tgt = (dc.monitoring_target || {
-            mode: 'overall',
-            split_by: [],
-            include_parent_dims: true,
-            new_object_policy: 'auto_include_authorized',
-          }) as MonitoringTargetConfig
-          setEditingWatch(null)
-          setNlResult(null)
-          setFromCheckDraft(res)
-          setDraftPreview(
-            res.validation
-              ? {
-                  ...res.validation,
-                  target_preview: res.target_preview ?? undefined,
-                  next_check_at_preview: res.next_check_at_preview ?? null,
-                }
-              : null,
-          )
-          setFormState({
-            name: res.name,
-            description: res.description,
-            metric_key: res.metric_key,
-            grain: String(dc.grain ?? 'day'),
-            timezone: String(dc.timezone ?? 'Asia/Shanghai'),
-            scope: sc,
-            explicitAllScope: Object.keys(sc).length === 0,
-            scopeError: null,
-            monitoringTarget: tgt,
-            cron: String(sched.cron ?? '0 8 * * *'),
-            on_data_update: Boolean(sched.on_data_update),
-            baseline_kind: String(base.kind ?? 'same_weekday_prev_week'),
-            direction: (String(rule.direction ?? 'down') as 'down' | 'up' | 'both'),
-            ...readThresholds(rule, base, metrics.find(m => m.key === res.metric_key)?.unit),
-            consecutive: Number(rule.consecutive ?? 2),
-            recover_periods: Number(rule.recover_periods ?? 2),
-            event_window_lag_periods: rule.event_window_lag_periods != null ? String(rule.event_window_lag_periods) : '',
-            require_verified_trust: Boolean(dc.require_verified_trust),
-            investigation_mode: (String(bud.investigation_mode ?? 'ai_assisted') as WatchFormState['investigation_mode']),
-            max_queries: Number(bud.max_queries ?? 12),
-            max_source_requests: bud.max_source_requests == null ? '' : Number(bud.max_source_requests),
-            max_depth: bud.max_depth != null ? Number(bud.max_depth) : 2,
-            max_hops: bud.max_hops != null ? Number(bud.max_hops) : 1,
-            max_seconds: bud.max_seconds != null ? Number(bud.max_seconds) : 60,
-            max_llm_calls: bud.max_llm_calls != null ? Number(bud.max_llm_calls) : 3,
-          })
-          setCreateTab('form')
-          setCreateOpen(true)
-          toast.ok('已从检查单带入范围、基准、时间窗与预算草稿，请核对并预览受影响对象后再保存')
-        })
-        .catch((e) => toast.error(e))
-      return
-    }
-    if (searchParams.get('create') === '1') {
-      setCreateOpen(true)
-      const next = new URLSearchParams(searchParams)
-      next.delete('create')
-      setSearchParams(next, { replace: true })
-    }
-  }, [searchParams, setSearchParams, metrics])
+  const resetEditor = useCallback(() => {
+    opening.current++
+    setDirectoryError('')
+    setSelection(null)
+    setEditingWatch(null)
+    setFromCheckDraft(null)
+    setNlResult(null)
+    setNlPrompt('')
+    setNlBusy(false)
+    setForm(defaultsFor())
+    setCreateTab('nl')
+  }, [setForm])
 
   const openCreateModal = () => {
-    setEditingWatch(null)
-    setNlResult(null)
-    setFromCheckDraft(null)
-    setDraftPreview(null)
-    setForm(defaultsFor(metrics[0]))
-    setCreateTab('nl')
+    resetEditor()
     setCreateOpen(true)
   }
 
-  const handlePreviewDraft = async () => {
-    if (!form.metric_key.trim()) {
-      toast.warn('请先选择受管语义指标')
-      return
-    }
-    const sequence = ++previewSequence.current
-    setPreviewBusy(true)
-    setDraftPreview(null)
-    try {
-      const config = buildDraftConfigFromForm(form)
-      const res = editingWatch
-        ? await monitoringApi.validateWatch(editingWatch.id, config)
-        : await monitoringApi.previewWatchDraft(config, origin)
-      if (sequence !== previewSequence.current) return
-      setDraftPreview(res)
-      if (!res.valid && res.issues.length > 0) {
-        toast.warn(`配置存在 ${res.issues.length} 项阻断问题，请按提示调整`)
-      } else {
-        toast.ok(`预览完成：预计命中 ${res.target_preview?.object_count ?? 1} 个对象，每次检查 ${res.target_preview?.estimated_checks_per_run ?? 1} 项`)
-      }
-    } catch (e) {
-      if (sequence === previewSequence.current) toast.error(e)
-    } finally {
-      if (sequence === previewSequence.current) setPreviewBusy(false)
-    }
+  const closeEditor = () => {
+    if (saving) return
+    opening.current++
+    setCreateOpen(false)
   }
 
-  const openEditModal = (w: MonitoringWatch) => {
-    const cfg = (w.draft_config && Object.keys(w.draft_config).length ? w.draft_config : w.latest_version_detail ?? {}) as Record<string, unknown>
-    const rule = (cfg.rule ?? {}) as Record<string, unknown>
-    const base = (cfg.baseline ?? {}) as Record<string, unknown>
-    const bud = (cfg.budget ?? {}) as Record<string, unknown>
-    const sched = (cfg.schedule ?? {}) as Record<string, unknown>
-    const cfgScope = (cfg.scope && typeof cfg.scope === 'object' && !Array.isArray(cfg.scope) ? cfg.scope : {}) as Record<string, unknown>
-    const cfgTarget = ((cfg.monitoring_target ?? rule.monitoring_target) || {
-      mode: 'overall',
-      split_by: [],
-      include_parent_dims: true,
-      new_object_policy: 'auto_include_authorized',
-    }) as MonitoringTargetConfig
-    setEditingWatch(w)
-    setNlResult(null)
-    setFromCheckDraft(null)
-    setDraftPreview(null)
-    setForm({
-      name: w.name,
-      description: w.description,
-      metric_key: w.metric_key,
-      grain: String(cfg.grain ?? 'day'),
-      timezone: String(cfg.timezone ?? 'Asia/Shanghai'),
-      scope: cfgScope,
-      explicitAllScope: Object.keys(cfgScope).length === 0,
-      scopeError: null,
-      monitoringTarget: cfgTarget,
-      cron: String(sched.cron ?? '0 8 * * *'),
-      on_data_update: Boolean(sched.on_data_update),
-      baseline_kind: String(base.kind ?? 'same_weekday_prev_week'),
-      direction: (String(rule.direction ?? 'down') as 'down' | 'up' | 'both'),
-      ...readThresholds(rule, base, metrics.find(m => m.key === w.metric_key)?.unit),
-      consecutive: Number(rule.consecutive ?? 2),
-      recover_periods: Number(rule.recover_periods ?? 2),
-      event_window_lag_periods: rule.event_window_lag_periods != null ? String(rule.event_window_lag_periods) : '',
-      require_verified_trust: Boolean(cfg.require_verified_trust),
-      investigation_mode: (String(bud.investigation_mode ?? 'ai_assisted') as WatchFormState['investigation_mode']),
-      max_queries: Number(bud.max_queries ?? 12),
-      max_source_requests: bud.max_source_requests == null ? '' : Number(bud.max_source_requests),
-      max_depth: bud.max_depth != null ? Number(bud.max_depth) : 2,
-      max_hops: bud.max_hops != null ? Number(bud.max_hops) : 1,
-      max_seconds: bud.max_seconds != null ? Number(bud.max_seconds) : 60,
-      max_llm_calls: bud.max_llm_calls != null ? Number(bud.max_llm_calls) : 3,
+  useEffect(() => {
+    const fromCheck = searchParams.get('from_check')
+    const ref = searchParams.get('definition')
+    if (!fromCheck && searchParams.get('create') !== '1') return
+    const next = new URLSearchParams(searchParams)
+    for (const field of ['from_check', 'definition', 'create']) next.delete(field)
+    setSearchParams(next, { replace: true })
+    resetEditor()
+    const sequence = opening.current
+    const openDraft = async () => {
+      if (fromCheck && ref !== null) throw new Error('请从检查单或已选口径中的一处发起跟踪。')
+      if (fromCheck) {
+        const res = await monitoringApi.getWatchDraftFromCheck(fromCheck)
+        if (sequence !== opening.current) return
+        setFromCheckDraft(res)
+        setForm(watchForm(res, res.unit))
+        setCreateTab('form')
+      } else if (ref !== null) {
+        const item = await get<DefinitionSelection>('/monitoring/metrics/definition?ref=' + encodeURIComponent(ref))
+        if (sequence !== opening.current) return
+        const metric = (await monitoringApi.listEnabledMetrics()).items.find(m => m.key === item.metric_key)
+        if (sequence !== opening.current) return
+        if (!metric) throw new Error('该指标已不可用，请返回目录重新选择。')
+        setSelection({...item, ref})
+        setForm({...defaultsFor(metric), name: item.name + ' 持续跟踪'})
+        setCreateTab('form')
+      }
+      setCreateOpen(true)
+    }
+    void openDraft().catch(e => {
+      if (sequence === opening.current) setDirectoryError(e instanceof Error ? e.message : '暂时无法获取跟踪对象。')
     })
+  }, [searchParams, setSearchParams, resetEditor, setForm])
+
+  const openEditModal = (watch: MonitoringWatch) => {
+    resetEditor()
+    setEditingWatch(watch)
+    setForm(watchForm(watch, metrics.find(m => m.key === watch.metric_key)?.unit, true))
     setCreateTab('form')
     setCreateOpen(true)
   }
 
   const handleParseNL = async () => {
     if (!nlPrompt.trim()) return
+    const sequence = ++opening.current
     setNlBusy(true)
     try {
-      const res = await monitoringApi.parseNLWatch(nlPrompt.trim())
+      const res = await monitoringApi.parseNLWatch(nlPrompt.trim(), selection?.metric_key)
+      if (sequence !== opening.current) return
+      const ambiguous = res.ambiguities.some(a => a.field === 'metric_key')
+      if (selection && (ambiguous || res.metric_key !== selection.metric_key)) {
+        toast.warn('所选口径无法匹配，请回目录重新核对。')
+        return
+      }
       setNlResult(res)
       setFromCheckDraft(null)
-      const dc = res.draft_config || {}
-      const rule = (dc.rule ?? {}) as Record<string, unknown>
-      const base = (dc.baseline ?? {}) as Record<string, unknown>
-      const bud = (dc.budget ?? {}) as Record<string, unknown>
-      const sched = (dc.schedule ?? {}) as Record<string, unknown>
-      const parsedScope = (dc.scope && typeof dc.scope === 'object' && !Array.isArray(dc.scope) ? dc.scope : {}) as Record<string, unknown>
-      const parsedTarget = (dc.monitoring_target || {
-        mode: 'overall',
-        split_by: [],
-        include_parent_dims: true,
-        new_object_policy: 'auto_include_authorized',
-      }) as MonitoringTargetConfig
-      setForm({
-        name: res.name,
-        description: res.description,
-        metric_key: res.metric_key || metrics[0]?.key || '',
-        grain: String(dc.grain ?? 'day'),
-        timezone: String(dc.timezone ?? 'Asia/Shanghai'),
-        scope: parsedScope,
-        explicitAllScope: Object.keys(parsedScope).length === 0 && Boolean((res as unknown as Record<string, unknown>).scope_valid !== false),
-        scopeError: (res as unknown as Record<string, unknown>).scope_valid === false ? '检测到未解析或存在歧义的业务对象编码，请核对业务范围后再保存' : null,
-        monitoringTarget: parsedTarget,
-        cron: String(sched.cron ?? '0 8 * * *'),
-        on_data_update: Boolean(sched.on_data_update),
-        baseline_kind: String(base.kind ?? 'same_weekday_prev_week'),
-        direction: (String(rule.direction ?? 'down') as 'down' | 'up' | 'both'),
-        ...readThresholds(rule, base, metrics.find(m => m.key === res.metric_key)?.unit),
-        consecutive: Number(rule.consecutive ?? 2),
-        recover_periods: Number(rule.recover_periods ?? 2),
-        event_window_lag_periods: rule.event_window_lag_periods != null ? String(rule.event_window_lag_periods) : '',
-        require_verified_trust: Boolean(dc.require_verified_trust),
-        investigation_mode: (String(bud.investigation_mode ?? 'ai_assisted') as WatchFormState['investigation_mode']),
-        max_queries: Number(bud.max_queries ?? 12),
-        max_source_requests: bud.max_source_requests == null ? '' : Number(bud.max_source_requests),
-        max_depth: bud.max_depth != null ? Number(bud.max_depth) : 2,
-        max_hops: bud.max_hops != null ? Number(bud.max_hops) : 1,
-        max_seconds: bud.max_seconds != null ? Number(bud.max_seconds) : 60,
-        max_llm_calls: bud.max_llm_calls != null ? Number(bud.max_llm_calls) : 3,
-      })
-      toast.ok('已将自然语言转换为结构化配置草稿，请核对待确认项后再保存')
+      const metric = metrics.find(m => m.key === res.metric_key)
+      if (!metric || ambiguous) {
+        // A tied parser result may already contain the first candidate's settings.
+        // Discard all of them, including the name, split dimensions and calendar.
+        setForm(defaultsFor())
+        return
+      }
+      const next = watchForm(res, metric.unit)
+      if (res.ambiguities.some(a => a.field === 'scope') || ('scope_valid' in res && res.scope_valid === false)) {
+        next.scope = {}
+        next.monitoringTarget = defaultsFor().monitoringTarget
+      }
+      if (res.ambiguities.some(a => a.field === 'rule.threshold' || (a.field === 'rule.change_unit' && 'blocking' in a && a.blocking))) {
+        next.threshold = ''
+      }
+      setForm(next)
     } catch (e) {
-      toast.error(e)
+      if (sequence === opening.current) toast.error(e)
     } finally {
-      setNlBusy(false)
+      if (sequence === opening.current) setNlBusy(false)
+    }
+  }
+
+  const selectedMetricObj = metrics.find(m => m.key === form.metric_key)
+  const pending = (nlResult?.ambiguities ?? []).filter(a => !['metric_key', 'scope'].includes(a.field))
+  const needsConfirmation = !!nlResult && (!selectedMetricObj || pending.some((_, i) => !confirmed.includes(i)) || !confirmed.includes(-1))
+  const error = watchFormError(form) || (!selectedMetricObj ? '该指标不可用，请重新选择。' : '')
+  const draftConfig = () => ({
+    ...buildDraftConfigFromForm(form),
+    ...(selection && {definition_ref: selection.ref}),
+  })
+
+  const checkDraft = async (config: Record<string, unknown>) => {
+    if (error) {
+      toast.warn(error)
+      return false
+    }
+    const sequence = ++previewSequence.current
+    setPreviewBusy(true)
+    setDraftPreview(null)
+    try {
+      const res = editingWatch
+        ? await monitoringApi.validateWatch(editingWatch.id, config)
+        : await monitoringApi.previewWatchDraft(config, origin)
+      if (sequence !== previewSequence.current) return false
+      setDraftPreview(res)
+      if (!res.valid) toast.warn(res.issues[0]?.message || '请先处理阻止保存的问题。')
+      return res.valid
+    } catch (e) {
+      if (sequence === previewSequence.current) toast.error(e)
+      return false
+    } finally {
+      if (sequence === previewSequence.current) setPreviewBusy(false)
     }
   }
 
   const handleSaveWatch = async (saveImmutableVersion: boolean) => {
-    if (!form.name.trim() || !form.metric_key.trim()) {
-      toast.warn('请填写监控名称并选择目标语义指标')
-      return
-    }
-    if (form.scopeError) {
-      toast.warn(form.scopeError)
-      return
-    }
-    if (!editingWatch && Object.keys(form.scope || {}).length === 0 && !form.explicitAllScope) {
-      toast.warn('请先选择具体业务对象，或主动勾选「设为全量范围」以防止误建全量监控')
-      return
-    }
-    if (form.monitoringTarget.mode !== 'overall' && form.monitoringTarget.split_by.length === 0) {
-      toast.warn('启用逐对象或并行监控时请选择对象拆分维度')
+    if (needsConfirmation || saving || nlBusy) return
+    if (!form.name.trim() || form.name.trim().length > 200) {
+      toast.warn('请填写 1 至 200 字的监控名称。')
       return
     }
     setSaving(true)
     try {
-      const draftCfg = buildDraftConfigFromForm(form)
-      if (editingWatch) {
-        const patched = await monitoringApi.patchWatch(editingWatch.id, {
-          expected_revision: editingWatch.revision,
-          name: form.name.trim(),
-          description: form.description.trim(),
-          draft_config: draftCfg,
-        })
-        if (saveImmutableVersion) {
-          const v = await monitoringApi.createWatchVersion(patched.id, {
-            expected_revision: patched.revision,
-            config: draftCfg,
-            note: '表单编辑更新版本',
+      // Validate before either write. A failed version check must not create a stray watch.
+      const draft_config = draftConfig()
+      if (!await checkDraft(draft_config)) return
+      const info = {name: form.name.trim(), description: form.description.trim(), draft_config}
+      const saved = editingWatch
+        ? await monitoringApi.patchWatch(editingWatch.id, {...info, expected_revision: editingWatch.revision})
+        : await monitoringApi.createWatch({...info, metric_key: form.metric_key, from_check_run_id: origin})
+      if (saveImmutableVersion) {
+        try {
+          const v = await monitoringApi.createWatchVersion(saved.id, {
+            expected_revision: saved.revision,
+            config: draft_config,
+            note: editingWatch ? '调整跟踪规则' : origin ? '从检查单建立跟踪' :
+              nlResult ? '核对自然语言建议后建立跟踪' : '首次建立跟踪',
           })
-          toast.ok(`已保存新不可变版本 v${v.version}（历史版本完整保留）`)
-        } else {
-          toast.ok('已更新监控草稿')
+          toast.ok(`已保存 v${v.version}，请回放核对后再切换。当前生效版本保持不变。`)
+        } catch (e) {
+          // Creating the draft succeeded. A retry should resume that draft.
+          toast.warn('草稿已保存，未生成新版本，请重新打开核对。')
+          toast.error(e)
         }
-        setCreateOpen(false)
-        await loadList()
-        await loadDetail(patched.id)
-      } else {
-        const created = await monitoringApi.createWatch({
-          name: form.name.trim(),
-          metric_key: form.metric_key.trim(),
-          description: form.description.trim(),
-          draft_config: draftCfg,
-          from_check_run_id: origin,
-        })
-        if (saveImmutableVersion) {
-          const v = await monitoringApi.createWatchVersion(created.id, {
-            expected_revision: created.revision,
-            config: draftCfg,
-            note: origin
-              ? `由检查单 ${origin.slice(0, 10)} 建立并冻结 v1`
-              : nlResult
-                ? '由自然语言起草并人工核对后保存 v1'
-                : '初始配置版本 v1',
-          })
-          toast.ok(`监控已创建并冻结版本 v${v.version}（仍处于草稿态，可先执行历史回放）`)
-        } else {
-          toast.ok('监控草稿已创建（未自动启用，未开启外部通知）')
-        }
-        setFromCheckDraft(null)
-        setDraftPreview(null)
-        setCreateOpen(false)
-        setSelectedWatchId(created.id)
-        await loadList()
-        await loadDetail(created.id)
-      }
+      } else toast.ok('草稿已保存，未切换生效版本。')
+      setCreateOpen(false)
+      setSelectedWatchId(saved.id)
+      setDetailTab('overview')
+      await loadList()
+      await loadDetail(saved.id)
     } catch (e) {
       toast.error(e)
     } finally {
@@ -702,7 +445,6 @@ export function MonitoringWatchesPage() {
     }
   }
 
-  const selectedMetricObj = metrics.find((m) => m.key === form.metric_key)
 
   return (
     <MonitoringLayout
@@ -717,6 +459,7 @@ export function MonitoringWatchesPage() {
         </button>
       }
     >
+      {directoryError && <p role="alert" className="mb-3 rounded-lg border p-3 text-sm text-warn">{directoryError}</p>}
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-[360px_minmax(0,1fr)]">
         {/* Left Watch List */}
         <section className="flex flex-col gap-3">
@@ -826,10 +569,10 @@ export function MonitoringWatchesPage() {
                       <button
                         type="button"
                         className="btn btn-sm btn-primary"
-                        onClick={() => navigate(`/monitoring/watches/${detail.id}/replay`)}
+                        onClick={() => navigate(`/monitoring/watches/${detail.id}/replay?version=${detail.latest_version}`)}
                       >
                         <History size={13} />
-                        历史回放验证
+                        历史回放验证 v{detail.latest_version}{detail.active_version && detail.active_version !== detail.latest_version ? '（未生效）' : ''}
                       </button>
                     )}
                     {detail.state !== 'archived' && (
@@ -910,7 +653,8 @@ export function MonitoringWatchesPage() {
                     >
                       {busyAction === 'check' ? '检查中…' : '立即检查并归因'}
                     </button>
-                    <span className="text-2xs text-faint">静默观察状态下不会发送任何外部通知</span>
+                    <span className="text-2xs text-faint">{detail.state !== 'active' ? '当前状态不发送外部通知。' :
+                      detail.active_version_detail?.notifications?.length ? '已配置通知渠道，实际送达取决于通知服务。' : '未配置外部通知渠道，请在异常中心查看。'}</span>
                   </div>
                 )}
               </div>
@@ -1156,18 +900,19 @@ export function MonitoringWatchesPage() {
       {/* Create / Edit Watch Modal with NL + Form Tabs */}
       <Modal
         open={createOpen}
-        onClose={() => setCreateOpen(false)}
+        onClose={closeEditor}
         title={editingWatch ? `编辑监控配置 · ${editingWatch.name}` : '新建指标持续跟踪任务'}
         width={720}
         footer={
           <>
-            <button type="button" className="btn btn-sm" onClick={() => setCreateOpen(false)}>
+            {error && (createTab === 'form' || nlResult) && <span role="alert" className="mr-auto text-xs text-warn">{error}</span>}
+            <button type="button" className="btn btn-sm" onClick={closeEditor} disabled={saving}>
               取消
             </button>
             <button
               type="button"
               className="btn btn-sm"
-              disabled={saving}
+              disabled={saving || previewBusy || nlBusy || needsConfirmation || !!error || !form.name.trim()}
               onClick={() => void handleSaveWatch(false)}
             >
               仅存草稿
@@ -1175,7 +920,7 @@ export function MonitoringWatchesPage() {
             <button
               type="button"
               className="btn btn-sm btn-primary"
-              disabled={saving}
+              disabled={saving || previewBusy || nlBusy || needsConfirmation || !!error || !form.name.trim()}
               onClick={() => void handleSaveWatch(true)}
             >
               <Save size={13} />
@@ -1184,8 +929,8 @@ export function MonitoringWatchesPage() {
           </>
         }
       >
-        <div className="flex flex-col gap-4">
-          {!editingWatch && (
+        <fieldset disabled={saving || nlBusy} className="flex min-w-0 flex-col gap-4">
+          {!editingWatch && !origin && !selection && (
             <div className="flex gap-2 border-b pb-2">
               <button
                 type="button"
@@ -1212,7 +957,7 @@ export function MonitoringWatchesPage() {
             </div>
           )}
 
-          {createTab === 'nl' && !editingWatch && (
+          {createTab === 'nl' && !editingWatch && !origin && !selection && (
             <div className="flex flex-col gap-3 rounded-lg border bg-elev/50 p-3.5">
               <label className="text-xs font-medium text-fg">
                 描述您的业务监控需求（AI 将转换为结构化草稿，不会自动启用监控或开启通知）：
@@ -1220,7 +965,14 @@ export function MonitoringWatchesPage() {
               <textarea
                 className="field min-h-20 text-xs"
                 value={nlPrompt}
-                onChange={(e) => setNlPrompt(e.target.value)}
+                disabled={nlBusy || saving}
+                onChange={(e) => {
+                  setNlPrompt(e.target.value)
+                  if (nlResult) {
+                    setNlResult(null)
+                    setForm(defaultsFor(selectedMetricObj && selection ? selectedMetricObj : undefined))
+                  }
+                }}
                 placeholder={selectedMetricObj ? watchExample(selectedMetricObj) : '说明检查周期、指标、业务范围和触发条件，可从下方模板开始。'}
               />
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1232,7 +984,12 @@ export function MonitoringWatchesPage() {
                         key={m.key}
                         type="button"
                         className="rounded-full border bg-panel px-2.5 py-1 text-[11px] text-dim hover:border-[var(--accent)] hover:text-fg"
-                        onClick={() => setNlPrompt(ex)}
+                        disabled={nlBusy || saving}
+                        onClick={() => {
+                          setNlPrompt(ex)
+                          setNlResult(null)
+                          setForm(defaultsFor())
+                        }}
                       >
                         快速模板：{m.name}
                       </button>
@@ -1242,7 +999,7 @@ export function MonitoringWatchesPage() {
                 <button
                   type="button"
                   className="btn btn-sm btn-primary"
-                  disabled={nlBusy}
+                  disabled={nlBusy || saving}
                   onClick={() => void handleParseNL()}
                 >
                   <Sparkles size={13} />
@@ -1255,7 +1012,7 @@ export function MonitoringWatchesPage() {
                   <div className="flex items-center justify-between">
                     <span className="inline-flex items-center gap-1 font-semibold text-[var(--ok)]">
                       <CheckCircle2 size={13} />
-                      已生成配置草稿（下方表单已自动填充，可随时修改）
+                      {form.metric_key ? '请核对草稿和待确认项。' : '无法确定指标，请手动选择后填写规则。'}
                     </span>
                     <button
                       type="button"
@@ -1265,30 +1022,24 @@ export function MonitoringWatchesPage() {
                       切到表单精细调整 →
                     </button>
                   </div>
-                  {nlResult.ambiguities.length > 0 && (
-                    <div
-                      className="rounded-md border px-3 py-2 text-2xs"
-                      style={{
-                        background: 'color-mix(in srgb, var(--warn) 10%, transparent)',
-                        borderColor: 'color-mix(in srgb, var(--warn) 30%, var(--border))',
-                      }}
-                    >
-                      <div className="font-semibold text-[var(--warn)]">检测到 {nlResult.ambiguities.length} 项待确认事项：</div>
-                      <ul className="mt-1 list-disc pl-4 space-y-1 text-fg">
-                        {nlResult.ambiguities.map((a, idx) => (
-                          <li key={idx}>
-                            <span className="mono text-dim">[{a.field}]</span> {a.question}
-                          </li>
-                        ))}
-                      </ul>
-                    </div>
-                  )}
                   <p className="text-2xs text-faint">{nlResult.safety_notice}</p>
                 </div>
               )}
             </div>
           )}
 
+          {selection && <p className="text-xs">已从口径目录选择 {selection.name} · {selection.caption} · 版本 {selection.edition}。请确认跟踪范围和规则。</p>}
+          {nlResult && <div data-testid="watch-confirm" className="space-y-2 rounded-lg border bg-panel p-3 text-xs">
+            {nlResult.ambiguities.filter(a => ['scope', 'metric_key'].includes(a.field)).map((a, i) =>
+              <p className="text-warn" key={i}>{a.question}</p>)}
+            {selectedMetricObj && <>
+              <p>请先调整下方规则，再逐项确认。修改后需要重新核对。</p>
+              {[null, ...pending].map((a, i) => <label key={i} className="flex items-start gap-2">
+                <input type="checkbox" checked={confirmed.includes(i - 1)}
+                  onChange={e => setConfirmed(e.target.checked ? [...confirmed, i - 1] : confirmed.filter(k => k !== i - 1))} />
+                <span>{a ? a.question : '确认跟踪指标为「' + selectedMetricObj.name + '」，已核对范围与检查规则。'}</span>
+              </label>)}</>}
+          </div>}
           {/* Source check provenance banner when created from a check sheet */}
           {fromCheckDraft && !editingWatch && (
             <div
@@ -1328,13 +1079,14 @@ export function MonitoringWatchesPage() {
                 <select
                   className="field"
                   aria-label="监控指标"
+                  disabled={!!editingWatch || !!selection || !!origin}
                   value={form.metric_key}
                   onChange={(e) => {
                     setFromCheckDraft(null)
-                    setNlResult(null)
                     const defaults = defaultsFor(metrics.find(m => m.key === e.target.value))
                     setForm({
-                      ...defaults, name: form.name, description: form.description,
+                      ...defaults, name: nlResult ? (metrics.find(m => m.key === defaults.metric_key)?.name || '') + ' 持续跟踪' : form.name,
+                      description: form.description,
                       cron: form.cron === scheduleFor(form.grain) ? defaults.cron : form.cron,
                       timezone: form.timezone, on_data_update: form.on_data_update,
                     })
@@ -1350,6 +1102,8 @@ export function MonitoringWatchesPage() {
               </div>
               <div className="sm:col-span-2">
                 <BusinessScopePicker
+                  key={form.metric_key}
+                  requireExplicitAll
                   metricKey={form.metric_key}
                   scope={form.scope}
                   explicitAllScope={form.explicitAllScope}
@@ -1372,9 +1126,14 @@ export function MonitoringWatchesPage() {
                   className="field"
                   aria-label="对比基准模型"
                   value={form.baseline_kind}
-                  onChange={(e) => setForm({ ...form, baseline_kind: e.target.value })}
+                  onChange={(e) => {
+                    const fixed = e.target.value === 'fixed_threshold'
+                    setForm({...form, baseline_kind: e.target.value,
+                      op: fixed ? (form.direction === 'up' ? 'gt' : 'lt') : form.op,
+                      direction: fixed && form.direction === 'both' ? 'down' : form.direction})
+                  }}
                 >
-                  {BASELINE_OPTIONS.filter(o =>
+                  {BASELINE_OPTIONS.filter(o => o.value !== 'rolling_median_mad' || form.baseline_kind === o.value).filter(o =>
                     form.grain === 'day' || !o.value.startsWith('same_weekday') || o.value === form.baseline_kind,
                   ).map((o) => (
                     <option key={o.value} value={o.value === 'period_over_period' && form.baseline_kind === 'previous_period' ? 'previous_period' : o.value}>
@@ -1393,10 +1152,23 @@ export function MonitoringWatchesPage() {
                 />
               </div>
               <div>
+                {form.baseline_kind === 'fixed_threshold' ? <label className="block text-2xs font-medium text-dim">
+                  固定阈值条件（{selectedMetricObj?.unit || '指标单位'}）
+                  <select className="field mt-1" aria-label="固定阈值条件" value={form.op}
+                    onChange={e => {
+                      const op = e.target.value
+                      setForm({...form, op, direction: op.startsWith('l') ? 'down' : op.startsWith('g') ? 'up' : 'both'})
+                    }}>
+                    <option value="lt">低于</option><option value="lte">低于或等于</option>
+                    <option value="gt">高于</option><option value="gte">高于或等于</option>
+                    <option value="between">区间以内（含边界）</option><option value="outside">区间以外（不含边界）</option>
+                  </select>
+                </label> : <>
                 <label className="mb-1 block text-2xs font-medium text-dim">异常方向与变化单位</label>
                 <div className="flex gap-2">
                   <select
                     className="field flex-1"
+                    aria-label="异常方向"
                     value={form.direction}
                     onChange={(e) => setForm({ ...form, direction: e.target.value as WatchFormState['direction'] })}
                   >
@@ -1414,19 +1186,27 @@ export function MonitoringWatchesPage() {
                     <option value="pct">相对百分比 (%)</option>
                     <option value="abs">绝对数值（{selectedMetricObj?.unit || '指标单位'}）</option>
                   </select>
-                </div>
+                </div></>}
               </div>
               <div className="grid grid-cols-2 gap-2">
                 <div>
-                  <label className="mb-1 block text-2xs font-medium text-dim">异常阈值</label>
+                  <label className="mb-1 block text-2xs font-medium text-dim">{isRange(form) ? '下限' : hasSecondThreshold(form) ? '下降阈值' : '异常阈值'}</label>
                   <input
                     type="number"
                     step="0.1"
                     className="field tnum"
+                    aria-label={isRange(form) ? '下限' : hasSecondThreshold(form) ? '下降阈值' : '异常阈值'}
+                    placeholder={form.original?.form.threshold === '' ? '沿用评分条件' : '请填写阈值'}
                     value={form.threshold}
-                    onChange={(e) => setForm({ ...form, threshold: Number(e.target.value) })}
+                    onChange={(e) => setForm({ ...form, threshold: e.target.value === '' ? '' : Number(e.target.value) })}
                   />
                 </div>
+                {hasSecondThreshold(form) && <label className="text-2xs font-medium text-dim">
+                  {isRange(form) ? '上限' : '上升阈值'}
+                  <input type="number" step="any" className="field tnum mt-1"
+                    value={form.upper}
+                    onChange={e => setForm({...form, upper: e.target.value === '' ? '' : Number(e.target.value)})} />
+                </label>}
                 <div>
                   <label className="mb-1 block text-2xs font-medium text-dim">连续期数</label>
                   <input
@@ -1434,22 +1214,25 @@ export function MonitoringWatchesPage() {
                     min={1}
                     max={30}
                     className="field tnum"
+                    aria-label="连续期数"
                     value={form.consecutive}
-                    onChange={(e) => setForm({ ...form, consecutive: Number(e.target.value) })}
+                    onChange={(e) => setForm({ ...form, consecutive: e.target.value === '' ? '' : Number(e.target.value) })}
                   />
                 </div>
               </div>
               <div className="grid grid-cols-2 gap-2">
-                <div>
+                {!isRange(form) && <div>
                   <label className="mb-1 block text-2xs font-medium text-dim">恢复阈值</label>
                   <input
                     type="number"
                     step="0.1"
                     className="field tnum"
+                    aria-label="恢复阈值"
+                    placeholder="沿用原恢复规则"
                     value={form.recover_threshold}
-                    onChange={(e) => setForm({ ...form, recover_threshold: Number(e.target.value) })}
+                    onChange={(e) => setForm({ ...form, recover_threshold: e.target.value === '' ? '' : Number(e.target.value) })}
                   />
-                </div>
+                </div>}
                 <div>
                   <label className="mb-1 block text-2xs font-medium text-dim">持续恢复期数</label>
                   <input
@@ -1458,7 +1241,7 @@ export function MonitoringWatchesPage() {
                     max={30}
                     className="field tnum"
                     value={form.recover_periods}
-                    onChange={(e) => setForm({ ...form, recover_periods: Number(e.target.value) })}
+                    onChange={(e) => setForm({ ...form, recover_periods: e.target.value === '' ? '' : Number(e.target.value) })}
                   />
                 </div>
               </div>
@@ -1506,23 +1289,23 @@ export function MonitoringWatchesPage() {
                 </label>
                 <div>
                   <label className="mb-1 block text-2xs text-dim">归因查询上限</label>
-                  <input type="number" min={1} className="field tnum" value={form.max_queries} onChange={(e) => setForm({ ...form, max_queries: Number(e.target.value) })} />
+                  <input type="number" min={1} className="field tnum" value={form.max_queries} onChange={(e) => setForm({ ...form, max_queries: e.target.value === '' ? '' : Number(e.target.value) })} />
                 </div>
                 <div>
                   <label className="mb-1 block text-2xs text-dim">最大调查深度</label>
-                  <input type="number" min={0} className="field tnum" value={form.max_depth} onChange={(e) => setForm({ ...form, max_depth: Number(e.target.value) })} />
+                  <input type="number" min={0} className="field tnum" value={form.max_depth} onChange={(e) => setForm({ ...form, max_depth: e.target.value === '' ? '' : Number(e.target.value) })} />
                 </div>
                 <div>
                   <label className="mb-1 block text-2xs text-dim">最多跨对象层数</label>
-                  <input type="number" min={0} max={3} className="field tnum" value={form.max_hops} onChange={(e) => setForm({ ...form, max_hops: Number(e.target.value) })} />
+                  <input type="number" min={0} max={3} className="field tnum" value={form.max_hops} onChange={(e) => setForm({ ...form, max_hops: e.target.value === '' ? '' : Number(e.target.value) })} />
                 </div>
                 <div>
                   <label className="mb-1 block text-2xs text-dim">诊断时限（秒）</label>
-                  <input type="number" min={5} max={300} className="field tnum" value={form.max_seconds} onChange={(e) => setForm({ ...form, max_seconds: Number(e.target.value) })} />
+                  <input type="number" min={5} max={300} className="field tnum" value={form.max_seconds} onChange={(e) => setForm({ ...form, max_seconds: e.target.value === '' ? '' : Number(e.target.value) })} />
                 </div>
                 <div>
                   <label className="mb-1 block text-2xs text-dim">模型调用上限</label>
-                  <input type="number" min={0} className="field tnum" value={form.max_llm_calls} onChange={(e) => setForm({ ...form, max_llm_calls: Number(e.target.value) })} />
+                  <input type="number" min={0} className="field tnum" value={form.max_llm_calls} onChange={(e) => setForm({ ...form, max_llm_calls: e.target.value === '' ? '' : Number(e.target.value) })} />
                 </div>
               </div>
               <p className="sm:col-span-2 text-2xs leading-relaxed text-dim">
@@ -1552,8 +1335,8 @@ export function MonitoringWatchesPage() {
                   type="button"
                   className="btn btn-xs"
                   data-testid="preview-watch-draft-btn"
-                  disabled={previewBusy}
-                  onClick={() => void handlePreviewDraft()}
+                  disabled={previewBusy || saving || !!error}
+                  onClick={() => void checkDraft(draftConfig())}
                 >
                   {previewBusy ? '预览中…' : '预览受影响对象与触发计划'}
                 </button>
@@ -1613,7 +1396,7 @@ export function MonitoringWatchesPage() {
               )}
             </div>
           )}
-        </div>
+        </fieldset>
       </Modal>
     </MonitoringLayout>
   )

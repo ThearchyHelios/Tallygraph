@@ -34,13 +34,17 @@ function WatchReplay({ watchId, initVer }: { watchId?: string; initVer: number |
   const [running, setRunning] = useState(false)
 
   // What-If Rule B comparison state
-  const [compareDrop, setCompareDrop] = useState<number>(5.0)
-  const [compareConsec, setCompareConsec] = useState<number>(1)
+  const [previous, setPrevious] = useState<WatchReplayResult | null>(null)
+  const [compareDrop, setCompareDrop] = useState<number | ''>(5.0)
+  const [compareConsec, setCompareConsec] = useState<number | ''>(1)
   const [compareReplay, setCompareReplay] = useState<WatchReplayResult | null>(null)
   const [comparing, setComparing] = useState(false)
   const config = versions.find(v => v.version === version)
   const periodHint = periodLabel(config?.grain || grain)
-  const comparison = config && comparisonThreshold(config, unit || replay?.daily_details[0]?.unit || '', compareDrop)
+  const comparison = config && !['between', 'outside'].includes(String(config.rule.op)) &&
+    comparisonThreshold(config, unit || replay?.daily_details[0]?.unit || '', Number(compareDrop))
+  const canCompare = !!comparison && Number.isFinite(compareDrop) && (config?.baseline.kind === 'fixed_threshold' || Number(compareDrop) > 0)
+    && Number.isInteger(compareConsec) && Number(compareConsec) >= 1 && Number(compareConsec) <= 14
 
   const loadWatch = useCallback(async () => {
     if (!watchId) return
@@ -52,7 +56,7 @@ function WatchReplay({ watchId, initVer }: { watchId?: string; initVer: number |
       ])
       setWatch(w)
       setVersions(history?.items ?? [w.active_version_detail, w.latest_version_detail].filter((v): v is MonitoringWatchVersion => !!v))
-      const v = initVer ?? w.active_version ?? w.latest_version
+      const v = initVer ?? w.latest_version
       if (v) setVersion(v)
       if (ctx) {
         setGrain(ctx.default_time_grain)
@@ -72,8 +76,9 @@ function WatchReplay({ watchId, initVer }: { watchId?: string; initVer: number |
   }, [loadWatch])
 
   const runPrimary = useCallback(async () => {
-    if (!watchId || !startPeriod || !endPeriod) return
+    if (!watchId || !config || !startPeriod || !endPeriod) return
     setReplay(null)
+    setPrevious(null)
     setCompareReplay(null)
     setRunning(true)
     try {
@@ -84,6 +89,7 @@ function WatchReplay({ watchId, initVer }: { watchId?: string; initVer: number |
         run_reconciliation: !fastPreview,
         fast_preview: fastPreview,
       })
+      if (res.version !== version) throw new Error('回放版本不一致，请重新核对。')
       setReplay(res)
       setSelectedSubjectHash('__primary__')
     } catch (e) {
@@ -91,7 +97,7 @@ function WatchReplay({ watchId, initVer }: { watchId?: string; initVer: number |
     } finally {
       setRunning(false)
     }
-  }, [watchId, version, startPeriod, endPeriod, fastPreview])
+  }, [watchId, version, config, startPeriod, endPeriod, fastPreview])
 
   useEffect(() => {
     if (watch && version && startPeriod && endPeriod && !autoRan.current) {
@@ -103,11 +109,33 @@ function WatchReplay({ watchId, initVer }: { watchId?: string; initVer: number |
   const invalidate = () => {
     autoRan.current = true
     setReplay(null)
+    setPrevious(null)
     setCompareReplay(null)
   }
 
+  const active = watch?.active_version_detail
+  const comparable = active && config && active.grain === config.grain && active.metric_key === config.metric_key &&
+    active.definition_hash === config.definition_hash && active.scope_hash === config.scope_hash
+  const runPrevious = async () => {
+    if (!watchId || !comparable || !active || !replay || comparing) return
+    setComparing(true)
+    setPrevious(null)
+    try {
+      const original = await monitoringApi.replayWatch(watchId, {
+        version: active.version, start_period: replay.start_period, end_period: replay.end_period,
+        run_reconciliation: !fastPreview, fast_preview: fastPreview,
+      })
+      if (original.version !== active.version || replay.version !== version) throw new Error('版本已变化，请重新回放。')
+      setPrevious(original)
+    } catch (e) {
+      toast.error(e)
+    } finally {
+      setComparing(false)
+    }
+  }
+
   const runCompare = async () => {
-    if (!watchId || !comparison || !replay) return
+    if (!watchId || !canCompare || !comparison || !replay || comparing) return
     setComparing(true)
     setCompareReplay(null)
     try {
@@ -119,7 +147,7 @@ function WatchReplay({ watchId, initVer }: { watchId?: string; initVer: number |
         fast_preview: fastPreview,
         override_rule: {
           ...comparison.rule,
-          consecutive: compareConsec,
+          consecutive: Number(compareConsec),
         },
       })
       setCompareReplay(res)
@@ -172,6 +200,7 @@ function WatchReplay({ watchId, initVer }: { watchId?: string; initVer: number |
               <input
                 type="number"
                 min={1}
+                aria-label="配置版本"
                 className="field h-8 w-20 tnum"
                 value={version ?? ''}
                 onChange={(e) => setVersion(Number(e.target.value) || null)}
@@ -188,7 +217,7 @@ function WatchReplay({ watchId, initVer }: { watchId?: string; initVer: number |
             <button
               type="button"
               className="btn btn-sm btn-primary h-8"
-              disabled={running || !watch || !startPeriod || !endPeriod}
+              disabled={running || !watch || !config || !startPeriod || !endPeriod}
               onClick={() => void runPrimary()}
             >
               <Play size={13} />
@@ -196,6 +225,27 @@ function WatchReplay({ watchId, initVer }: { watchId?: string; initVer: number |
             </button>
             {watch && <WatchStateBadge state={watch.state} />}
           </fieldset>
+
+          {watch && !config && <p className="mt-2 text-xs text-warn">请选择已保存的配置版本。</p>}
+          {config && <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
+            <strong>本次回放 v{version}</strong>
+            <span>最新保存 v{watch?.latest_version} · {active ? '载入时生效 v' + active.version : '尚未启用'}</span>
+            {active && active.version !== version && (comparable
+              ? <button type="button" className="btn btn-sm" data-testid="compare-existing"
+                  disabled={running || comparing || !replay} onClick={() => void runPrevious()}>
+                  与生效版本 v{active.version} 同期对比
+                </button>
+              : <span className="text-warn">指标、范围或统计周期不同，请分别核对。</span>)}
+          </div>}
+          {previous && replay && <div data-testid="version-results" className="mt-3 space-y-2 text-xs">
+            {[previous, replay].map(row => <p key={row.version}>
+              <b>v{row.version}</b> · {row.start_period} 至 {row.end_period} · 检查 {row.total_checks} 次 · 触发 {row.breach_count} 次 ·
+              恢复 {row.recovery_count} 次 · 质量阻断 {row.data_quality_blocked_count} 次 ·
+              数据缺失或不足 {row.missing_data_count + row.insufficient_data_count} 次 ·
+              触发周期 {row.triggered_dates.join('、') || '无'}
+            </p>)}
+            <p className="text-dim">两次回放分别读取当前可用数据。缺失、阻断和对象变化可能影响结果。</p>
+          </div>}
 
           {/* Unverified fast-preview warning */}
           {replay?.unverified_warning && (
@@ -367,7 +417,7 @@ function WatchReplay({ watchId, initVer }: { watchId?: string; initVer: number |
                     step="0.5"
                     className="field h-7 w-20 tnum"
                     value={compareDrop}
-                    onChange={(e) => setCompareDrop(Number(e.target.value))}
+                    onChange={(e) => setCompareDrop(e.target.value === '' ? '' : Number(e.target.value))}
                   />
                   <label className="text-2xs text-dim">连续期数</label>
                   <input
@@ -376,12 +426,12 @@ function WatchReplay({ watchId, initVer }: { watchId?: string; initVer: number |
                     max={14}
                     className="field h-7 w-16 tnum"
                     value={compareConsec}
-                    onChange={(e) => setCompareConsec(Number(e.target.value))}
+                    onChange={(e) => setCompareConsec(e.target.value === '' ? '' : Number(e.target.value))}
                   />
                   <button
                     type="button"
                     className="btn btn-xs btn-primary"
-                    disabled={comparing}
+                    disabled={comparing || !canCompare}
                     onClick={() => void runCompare()}
                   >
                     {comparing ? '回放中…' : '对比回放'}

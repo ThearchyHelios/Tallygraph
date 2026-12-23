@@ -33,3 +33,9 @@ Check with a designated owner, an ordinary user and a user whose access has been
 Builders can follow a published metric to the owning workspace and a single matching candidate. Missing, ambiguous or stale targets require a fresh selection. Start in the workspace for multi-metric edits. Verify the selection and inspect its impact before publishing.
 
 Check direction, unit, magnitude, consecutive observations and recovery before saving a watch. Test a three percentage point fall in retail, four extra support cases and an eight percent change in either direction for subscriptions. Invalid numbers must stay in the form. Review the draft in monitoring before activation.
+
+## Preserving watch settings and comparing versions
+
+Start with a metric and explicitly confirm the scope. Both the form and the save operation check the version selected from the directory. Changing the schedule preserves the historical window, asymmetric thresholds, fixed bounds, notifications and diagnosis limits. Check the unit when changing rules. Empty required numbers and invalid schedules block saving.
+
+Replay the active and proposed versions over the same dates and objects in full mode. Drafts and saved versions are separate. If differences are unexpected, keep the active version and correct the draft.
