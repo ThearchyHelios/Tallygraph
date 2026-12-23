@@ -2,7 +2,7 @@
  * 口径账本的界面文案：证据正文里数字上的
  * 小标记、证据面板的「口径」一步、问数据轮次底部的摘要和动作、口径对账、可沉淀的问题、设置里的口径账本一组。
  *
- * 叫法：来自口径（受管 / 已发布）· 等价已证明 / 助手选用、相关口径、这次的推理、口径对账、可沉淀的问题；出具档位沿用
+ * 叫法：来自口径（受管 / 已发布）· 等价已证明 / 助手选用、相关口径、未匹配、口径对账、可沉淀的问题；出具档位沿用
  * 「完整出具 / 降档出具 / 不予出具」（服务端给 tier_text）；版本写「固定版本」。标签四种、认法两种、级别两种的叫法在
  * terms.ts 的 LEDGER_TEXT（时间线那一行同一套），这里不重写。规矩同 terms.ts 开头的术语表。
  */
@@ -11,6 +11,9 @@ import { formatNumber } from './format'
 /** 口径的写法：「周销售」v3（受管） */
 export const caliberName = (name: string | null | undefined, version: number | null | undefined, level?: string) =>
   `「${name || '未命名'}」${version != null ? `v${version}` : ''}${level ? `（${level}）` : ''}`
+
+export const ledgerMethod = (how?: string) =>
+  how === 'independent' || how === 'composed' ? how : 'unknown'
 
 export const LEDGER_UI = {
   // ---- 证据正文：来自口径的数字上的小标记 ----
@@ -34,10 +37,11 @@ export const LEDGER_UI = {
     masked: '已遮罩',
     column: (c: string) => `对应口径里的列「${c}」`,
     how: {
-      independent: '这次 Agent 独立写的 SQL 被证明和这份口径的取数等价',
-      composed: '助手按问法选用了这份口径，取数照那一版生成；这份口径答的是不是这个问题，要由人确认',
+      independent: '本次取数与这份已发布口径的取数已证明等价。',
+      composed: '助手选用了这一版口径。它是否符合提问意图，仍要由人确认。',
+      unknown: '这条记录没有说明如何匹配到这份口径。',
     },
-    relatedSub: '这个数是这次的推理，下面这份已发布口径和它相关',
+    relatedSub: '这个数与下列已发布口径相关，尚未证明取数等价',
     where: '差在哪',
     noDiff: '没有归纳出具体差异',
     fallback: '两条 SQL 的结构对不上，未能归纳成具体差异，请对照原文',
@@ -159,7 +163,7 @@ export const LEDGER_UI = {
   turn: {
     pending: '正在比对口径…',
     timeout: '比对口径还没有结果',
-    /** 一行摘要：几个数来自哪份口径、几个是这次的推理、几个没有比对 */
+    /** 主报告里每种比对结果单独计数，相关口径不能计作等价。 */
     summary: (parts: { caliber: number; calibers: string[]; reasoning: number; related: number; unknown: number;
       external?: number; derived?: number; assessed?: number }) => {
       const out: string[] = []
@@ -170,15 +174,18 @@ export const LEDGER_UI = {
       if (parts.external) out.push(`${formatNumber(parts.external)} 个数是外部常量`)
       if (parts.derived) out.push(`${formatNumber(parts.derived)} 个数是规则派生`)
       if (parts.assessed) out.push(`${formatNumber(parts.assessed)} 个数是评估值`)
-      const reasoning = parts.reasoning + parts.related
-      if (reasoning) {
-        out.push(`${formatNumber(reasoning)} 个数是这次的推理${parts.related ? `（其中 ${formatNumber(parts.related)} 个有相关口径）` : ''}`)
-      }
+      if (parts.related) out.push(`${formatNumber(parts.related)} 个数有相关口径，尚未证明等价`)
+      if (parts.reasoning) out.push(`${formatNumber(parts.reasoning)} 个数未匹配到已发布口径`)
       if (parts.unknown) out.push(`${formatNumber(parts.unknown)} 个数没有比对`)
       return out.join('，')
     },
-    whole: (caliber: string, how: string) => `整题等价于口径${caliber} · ${how}`,
-    label: '口径',
+    whole: (caliber: string, method: ReturnType<typeof ledgerMethod>, how: string) =>
+      method === 'independent' ? `整题等价于口径${caliber} · ${how}`
+        : method === 'composed' ? `整题由${how}口径${caliber}，请确认它符合提问意图。`
+        : `整题匹配口径${caliber} · ${how}`,
+    partial: '未证明整份答案与同一份已发布口径等价。',
+    label: '与已发布工作流比对',
+    separate: '为保留原答案和数字出处，比对结果单独记录，不代表已正式出具。',
   },
 
   // ---- 工作流列表页：可沉淀的问题 ----

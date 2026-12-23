@@ -160,7 +160,7 @@ await section('比对还没出结果：正在比对口径、按退避再取、�
 
 // ---------------------------------------------------------------- 三种情况
 
-await section('「口径」一步的三种情况：来自口径、相关口径、这次的推理', async () => {
+await section('「口径」一步的三种情况：来自口径、相关口径、未匹配', async () => {
   const { page, errors } = await open('/ui-harness.html?evidence=1', { reply: evidenceReply(() => ledgerOf(RUN, { retro: true })) })
   await page.waitForSelector('#evidence-wide [data-ev-caliber-of="s6"]', { timeout: 10000 })
   await openSeg(page, 's6')
@@ -174,10 +174,12 @@ await section('「口径」一步的三种情况：来自口径、相关口径�
   const related = await panelPart(page).innerText()
   check('相关口径：差在哪 + 看差多少', related.includes('相关口径「订单口径」v1（已发布）') && related.includes('口径只保留状态为已支付的行')
     && await page.locator('[data-evidence-panel] [data-ledger-reconcile-open]').count() === 1, related)
-  check('……这个数本身是这次的推理（照实说）', related.includes('这个数是这次的推理'), related)
+  check('相关口径不能当作已证明等价', related.includes('尚未证明取数等价') && !related.includes('等价已证明'), related)
   await openSeg(page, 's12')
   await page.locator('[data-evidence-panel] [data-ev-ledger="reasoning"]').waitFor({ timeout: 5000 })
-  check('这次的推理：没有相关的已发布口径', (await panelPart(page).innerText()).includes('没有相关的已发布口径'))
+  const unmatched = await panelPart(page).innerText()
+  check('未匹配工作流的数字也能保留出处', unmatched.includes('没有相关的已发布口径')
+    && !unmatched.includes('这次的推理') && !unmatched.includes('等价已证明'), unmatched)
   check('没有运行时报错', errors.length === 0, errors.join(' | '))
 })
 
@@ -529,6 +531,55 @@ await section('使用者看到的入口照服务端的动作：不能出具的�
   await group.locator('summary').click()
   check('展开后仍可分别核对两份取数', await group.locator('[data-ledger-turn-reconcile]').count() === 2
     && await group.locator('[data-ledger-turn-reconcile]').last().isVisible())
+  // 一次独立指标取数可以有完整的数字出处，却没有已发布工作流与它等价。
+  delete EV.output._issuance
+  turn.meta.queries = 1
+  turn.meta.questionScope = { start: '2026-09-07', end: '2026-09-13', grain: 'week', metric_name: '活跃会员数', metric_version: 7 }
+  Object.assign(LED, ledgerOf(RUN_U, { labels: {
+    s6: { kind: 'reasoning' }, s10: { kind: 'reasoning' }, s12: { kind: 'related' }, s23: { kind: 'unknown' },
+  }, whole: { equivalent: false }, actions: [], issued: [] }))
+  await page.reload({ waitUntil: 'domcontentloaded' })
+  await box.waitFor()
+  const scope = await page.locator('[data-answer-scope]').innerText()
+  check('按实际计算的指标、版本、区间和粒度展示', scope.includes('本次计算') && scope.includes('独立指标「活跃会员数」')
+    && scope.includes('版本 7') && scope.includes('2026-09-07 至 2026-09-13') && scope.includes('按周'), scope)
+  const tally = await page.locator('[data-evidence-tally]').innerText()
+  check('数字出处单独计数，不作等价判断', tally.includes('数字出处') && tally.includes('有出处')
+    && !tally.includes('等价已证明'), tally)
+  const unmatched = await box.innerText()
+  check('与已发布工作流的比对区分相关、未匹配和没有比对', unmatched.includes('已发布工作流比对')
+    && unmatched.includes('2 个数未匹配到已发布口径') && unmatched.includes('1 个数有相关口径，尚未证明等价')
+    && unmatched.includes('1 个数没有比对') && !unmatched.includes('这次的推理') && !unmatched.includes('等价已证明'), unmatched)
+  check('说明比对结果为何单独记录', unmatched.includes('原答案和数字出处') && unmatched.includes('不代表已正式出具')
+    && !await box.locator('[data-ledger-issue]').count(), unmatched)
+  turn.meta.queries = 0
+  Object.assign(LED, ledgerOf(RUN_U, { labels: { s6: { ...WHOLE_LABELS.s6, how: undefined } },
+    whole: { ...WHOLE, how: undefined }, actions: [], issued: [] }))
+  await page.reload({ waitUntil: 'domcontentloaded' })
+  await box.waitFor()
+  check('没有实际取数时不宣称使用了某个版本', await page.locator('[data-answer-metric]').count() === 0)
+  const historical = await box.innerText()
+  check('旧记录没有比对方式时不写等价已证明', historical.includes('比对方式未记录')
+    && !historical.includes('等价已证明') && !historical.includes('助手选用'), historical)
+  turn.meta.queries = 1
+  delete turn.meta.questionScope
+  turn.meta.grounding = { metrics: [{ id: 'candidate', key: 'candidate', name: '候选指标', unit: '人' }] }
+  Object.assign(LED, ledgerOf(RUN_U, { labels: CELL_LABELS, whole: CELL_WHOLE, actions: [], issued: [] }))
+  await page.reload({ waitUntil: 'domcontentloaded' })
+  await box.waitFor()
+  const mixed = await box.innerText()
+  check('预命中的候选指标不作为已应用口径', (await page.locator('[data-grounding-metric="candidate"]').innerText()).includes('候选指标')
+    && await page.locator('[data-answer-metric]').count() === 0)
+  check('个别数字匹配不会把整份答案标成等价', mixed.includes('1 个数来自口径「周报口径」v2')
+    && mixed.includes('1 个数有相关口径，尚未证明等价') && mixed.includes('未证明整份答案')
+    && !await box.locator('[data-ledger-whole], [data-ledger-issue]').count(), mixed)
+  Object.assign(LED, ledgerOf(RUN_U, { labels: { s6: { ...WHOLE_LABELS.s6, how: 'composed' } },
+    whole: { ...WHOLE, how: 'composed' }, actions: [], issued: [] }))
+  await page.reload({ waitUntil: 'domcontentloaded' })
+  await box.waitFor()
+  const selected = await box.innerText()
+  check('助手选用时仍提示确认意图', selected.includes('助手选用') && selected.includes('请确认')
+    && !selected.includes('等价已证明') && !await box.locator('[data-ledger-issue]').count(), selected)
   check('没有运行时报错', errors.length === 0, errors.join(' | '))
 })
 

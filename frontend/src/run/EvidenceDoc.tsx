@@ -29,7 +29,7 @@ import type {
 import { EvidencePanel, type PanelMode, type PanelView } from './EvidencePanel'
 import { askAbout, type InquiryAccess } from './Inquiry'
 import { caliberOf, ledgerEnabled } from './LedgerStep'
-import { LEDGER_UI } from '../lib/termsLedger'
+import { LEDGER_UI, ledgerMethod } from '../lib/termsLedger'
 import { useRunLedger } from '../store/ledger'
 import type { LedgerLabel } from '../typesLedger'
 import { BlockView, Markdown, StyledSlice, inlineStyles, numericColumns, type InlineStyles } from './Markdown'
@@ -916,6 +916,7 @@ export function EvidenceTally({ counts, onNext, onList, tier }: {
   const numbers = evidenceTally(counts.cited, counts.total, counts.other)
   return (
     <div className="mb-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-2xs" data-evidence-tally="">
+      {numbers && <span className="font-medium text-dim" title={EVIDENCE_TEXT.numericSourcesHint}>{EVIDENCE_TEXT.numericSources}</span>}
       {numbers && (
         <span className="tnum" data-evidence-tally-numbers=""
               style={{ color: counts.none || counts.other ? 'var(--st-waiting)' : !tier || tier === 'formal' ? 'var(--st-done)' : 'var(--text-dim)' }}>
@@ -1075,7 +1076,7 @@ function caliberMarksOf(labels: Record<string, LedgerLabel> | undefined): Calibe
   const out: CaliberMarks = new Map()
   for (const [id, label] of Object.entries(labels)) {
     if (label.kind !== 'caliber') continue
-    const how = LEDGER_TEXT.how[label.how === 'composed' ? 'composed' : 'independent']
+    const how = LEDGER_TEXT.how[ledgerMethod(label.how)]
     const caliber = caliberOf(label)
     const level = label.level_text || (label.level ? (LEDGER_TEXT.level as Record<string, string>)[label.level] ?? '' : '')
     out.set(id, { text: level || LEDGER_TEXT.kind.caliber, level: label.level ?? '', title: LEDGER_UI.mark.title(caliber, how),

@@ -4593,7 +4593,8 @@ await section('ledger', '口径账本：来自口径的数字挂小标记（受�
 
   await openSeg(p, 's12', '[data-ev-ledger="reasoning"]')
   const reasoning = await part().innerText().catch(() => '')
-  check('这次的推理：写「没有相关的已发布口径」', reasoning.includes('这次的推理') && reasoning.includes('没有相关的已发布口径'), reasoning)
+  check('没有相关工作流时仅说明口径未匹配', reasoning.includes('未匹配') && reasoning.includes('没有相关的已发布口径')
+    && !reasoning.includes('这次的推理') && !reasoning.includes('等价已证明'), reasoning)
 
   await openSeg(p, 's23', '[data-ev-ledger="unknown"]')
   const unknown = await part().innerText().catch(() => '')

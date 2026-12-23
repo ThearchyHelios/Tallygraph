@@ -5,7 +5,7 @@ import { ApiError, api } from '../api/client'
 import { Spinner, StatusBadge, toast } from '../components/ui'
 import { errorMessage } from '../lib/errors'
 import { LEDGER_TEXT } from '../lib/terms'
-import { LEDGER_UI, caliberName } from '../lib/termsLedger'
+import { LEDGER_UI, caliberName, ledgerMethod } from '../lib/termsLedger'
 import { useAtLeast } from '../store/auth'
 import { useLedger, useRunLedger, type LedgerSlot } from '../store/ledger'
 import type {
@@ -17,7 +17,7 @@ import { ReconcileDialog, ReconcileResults } from './LedgerReconcile'
 /**
  * 口径账本在证据里的那一部分：
  * - 证据面板出处链最上面的「口径」一步（LedgerPart）：来自口径——「X」v3（受管）· 参数 · 怎么认的（等价已证明 / 助手选用）
- *   · 按口径正式出具；相关口径——差在哪 + 看差多少（口径对账：核对参数 → 发起 → 三个数各自点得开）；这次的推理——
+ *   · 按口径正式出具；相关口径——差在哪 + 看差多少（口径对账：核对参数 → 发起 → 三个数各自点得开）；未匹配——
  *   写「没有相关的已发布口径」；没比对的写原因。比对还没出结果时写「正在比对口径」，store/ledger 按退避轮询，
  *   等满了还没结论照实说、给「再取一次」；
  * - 按口径正式出具那一项（IssueControl）和出具过的正式运行（IssuedList）：问数据的轮次摘要用同一份；
@@ -160,6 +160,7 @@ export function LedgerFootnote({ data }: { data: RunLedger }) {
   return (
     <p className="mt-1 text-2xs text-faint" data-ledger-footnote="">
       {[data.note || LEDGER_TEXT.sub, data.retro ? data.retro_note || LEDGER_TEXT.retro : ''].filter(Boolean).join(' · ')}
+      {'。'}{LEDGER_UI.turn.separate}
     </p>
   )
 }
@@ -328,7 +329,7 @@ export function LedgerPart({ runId, runClass, report, segId, segText, segLedger,
     ? (data.actions ?? []).find((a): a is LedgerIssueAction => a.kind === 'issue' && a.workflow_id === label.workflow_id
       && a.version === label.version)
     : undefined
-  const how = label.how === 'composed' ? 'composed' : 'independent'
+  const how = ledgerMethod(label.how)
   return (
     <Section title={LEDGER_UI.step.title} data-ev-ledger={label.kind}>
       {label.kind === 'caliber' && (

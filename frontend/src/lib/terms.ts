@@ -285,6 +285,8 @@ export const MASKED_CELL_TEXT = {
 
 /** 证据面板和证据条的文案 */
 export const EVIDENCE_TEXT = {
+  numericSources: '数字出处',
+  numericSourcesHint: '统计能追溯到来源的数字。引用来源不代表取数已与发布的工作流核对一致。',
   allCited: (n: number) => `${formatNumber(n)} 个数字都有出处`,
   locateNext: '定位下一处',
   /** 读屏摘要末尾的操作说明 */
@@ -4677,9 +4679,9 @@ export const LEDGER_TEXT = {
   retro: '按现在的口径回看',
   /** 从问数据固化出的口径发布之后，对来源运行补比的那一次（服务端 trigger=certified） */
   certified: '按之后发布的口径回看',
-  /** 标签的四种、认法的两种（证据面板、轮次摘要用同一套） */
-  kind: { caliber: '来自口径', related: '相关口径', reasoning: '这次的推理', unknown: '没有比对' },
-  how: { independent: '等价已证明', composed: '助手选用' },
+  /** 证据面板、轮次摘要使用同一套比对标签。缺少比对方式不能推定等价已证明。 */
+  kind: { caliber: '来自口径', related: '相关口径', reasoning: '未匹配', unknown: '没有比对' },
+  how: { independent: '等价已证明', composed: '助手选用', unknown: '比对方式未记录' },
   level: { governed: '受管', published: '已发布' },
   /**
    * 问数据的助手选用已发布口径（use_caliber，服务端 ledger/compose.py 按那一版生成取数节点和口径卡）：过程里照实写一行。

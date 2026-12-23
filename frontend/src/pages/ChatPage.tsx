@@ -384,10 +384,15 @@ export function ChatPage() {
           return (
             <>
               {doneWithRun && applied && turn.meta?.queries ? (
-                <div aria-label="本次统计条件" className="my-2 flex flex-wrap gap-x-3 gap-y-1 text-xs text-dim">
+                <div aria-label="本次统计条件" data-answer-scope="" className="my-2 flex flex-wrap gap-x-3 gap-y-1 text-xs text-dim">
+                  <span className="font-medium text-fg">本次计算</span>
+                  {applied.metric_name && (
+                    <span data-answer-metric="">
+                      独立指标「{applied.metric_name}」{applied.metric_version != null && ` · 版本 ${applied.metric_version}`}
+                    </span>
+                  )}
                   <span>{applied.start} 至 {applied.end}</span>
                   {grouping && <span>{grouping}</span>}
-                  {applied.metric_name && <span>{applied.metric_name} · 版本 {applied.metric_version}</span>}
                 </div>
               ) : null}
               {doneWithRun && <LedgerTurn runId={turn.run!.id} runClass={turn.run!.run_class} done readOnly={!!trashed} />}
