@@ -494,6 +494,42 @@ async def test_leases_use_the_database_clock_not_the_local_wall_clock(monkeypatc
             service._lease_conn = None
 
 
+@pytest.mark.skipif(app_settings.db_dialect != "postgresql", reason="需要两条能同时写入的 PostgreSQL 连接")
+async def test_the_first_ledger_insert_cannot_be_read_without_a_lock(monkeypatch):
+    """两个进程首次使用同一本账。一个未命中，另一个在它准备读余额时建账并用完额度。"""
+    from app.engine import spend
+
+    book = spend.Ledger(f"test_spend_{new_id()[:8]}")
+    original = spend._locked
+    first = True
+    # 分别代表两个进程，各自持有本地互斥锁，靠真实数据库串行记账。
+    monkeypatch.setattr(spend, "_lock", lambda key: asyncio.Lock())
+
+    async def interleave(session, key):
+        nonlocal first
+        if not first:
+            return await original(session, key)
+        first = False
+        execute = session.execute
+
+        async def insert_after_miss(statement, *args, **kwargs):
+            result = await execute(statement, *args, **kwargs)
+            assert result.rowcount == 0
+            assert await book.charge(0.5, limit=1, priced=True)
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(session, "execute", insert_after_miss)
+            row = await original(session, key)
+        assert await book.charge(0.5, limit=1, priced=True)
+        return row
+
+    monkeypatch.setattr(spend, "_locked", interleave)
+    assert await book.charge(0.5, limit=1, priced=True) is None
+    daily = await book.daily()
+    assert daily["calls"] == 2 and daily["usd"] == 1
+
+
 async def test_the_daily_cap_is_not_overrun_by_concurrent_charges():
     from app.engine.spend import Ledger
 

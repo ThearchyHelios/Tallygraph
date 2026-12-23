@@ -51,8 +51,14 @@ async def _locked(session: Any, key: str) -> Any:
     """占住设置表里 key 这一行再读它（见模块说明「多进程」）：没有这一行交回 None。updated_at 不动。"""
     from sqlalchemy import update
 
-    await session.execute(update(Setting).where(Setting.key == key).values(updated_at=Setting.updated_at)
-                          .execution_options(synchronize_session=False))
+    locked = await session.execute(
+        update(Setting).where(Setting.key == key).values(updated_at=Setting.updated_at)
+        .execution_options(synchronize_session=False)
+    )
+    # 首次记账时可能还没有这一行。此时未持有行锁，下一条 SELECT 即使看到了别的进程
+    # 刚插入的余额也不能据此写回。让 charge 尝试插入，冲突时在新事务里重新加锁。
+    if locked.rowcount == 0:
+        return None
     return await session.get(Setting, key, populate_existing=True)
 
 
