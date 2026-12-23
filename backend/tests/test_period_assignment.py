@@ -11,6 +11,25 @@ from app.modeling.compiler import compile_executable_metric_from_rules
 from app.monitoring.quality import ReconciliationSpec
 
 
+async def test_malformed_dates_are_flagged_without_aborting_the_probe():
+    from sqlalchemy import text
+
+    from app.db.base import SessionLocal
+    from app.semantics.periods import invalid_assignment_day
+
+    async with SessionLocal() as session:
+        dialect = session.get_bind().dialect.name
+        invalid = invalid_assignment_day("stamp", dialect)
+        failed = await session.execute(text(f"""
+            WITH samples(stamp, bad) AS (VALUES
+                ('2028-02-29 02:30', FALSE), ('2028-02-29T23:59:01', FALSE), ('2000-02-29', FALSE),
+                ('1900-02-29', TRUE), ('2027-02-29', TRUE), ('2028-04-31', TRUE), ('2028-14-01', TRUE),
+                ('2028-02-29 broken', TRUE), ('2028-02-29 26:17', TRUE), ('2028-2-9', TRUE), (NULL, TRUE))
+            SELECT stamp FROM samples WHERE ({invalid}) <> bad
+        """))
+        assert failed.all() == []
+
+
 def blueprint():
     return {
         "fact_table": "records", "date_column": "bucket",
@@ -96,6 +115,20 @@ async def test_boundary_verification_and_runtime_both_block_missing_or_conflicti
     out = await _check_interval_boundaries(source, spec, ["2027-01-30"])
     assert out["status"] == "passed", out
     assert out["split_date_count"] == out["outside_reference_periods"] == 1
+    end_spec = compile_executable_metric_from_rules(blueprint(), {"cross_day_attribution": "shift_end_date"})["reconcile_spec"]
+    for bad in ("2027-02-29 07:00", "2027-02-01 broken", "2027/02/01 07:00"):
+        # A bad segment can be masked by MAX() or move the interval out of both
+        # chosen dates. The independent check must still notice it in this scope.
+        with sqlite3.connect(db) as conn:
+            conn.execute("UPDATE records SET closed=? WHERE qty=13", (bad,))
+        out = await _check_interval_boundaries(source, end_spec, ["2027-02-01"])
+        assert out["status"] == "failed" and out["conflicts"] == 1, out
+        checks = []
+        await _probe_reconciliation_spec_for_period(
+            source, ReconciliationSpec.from_mapping(end_spec), period="2027-02-01", grain="day", scope={},
+            calc=PeriodCalculation("2027-02-01"), checks=checks, missing_items=[],
+        )
+        assert any(c.code == "interval_time_conflict" and c.blocking for c in checks)
     for stamp in (None, "", "2027-02-01 01:00"):
         with sqlite3.connect(db) as conn:
             conn.execute("UPDATE records SET opened=? WHERE qty=42", (stamp,))

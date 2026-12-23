@@ -17,6 +17,35 @@ def _ident(col: str) -> None:
         raise ValueError("Invalid period binding")
 
 
+def invalid_assignment_day(column: str, dialect: str, *, date_only: bool = False) -> str:
+    """Check an already quoted day binding before MIN/MAX can hide a corrupt segment."""
+    stamp = f"CAST({column} AS TEXT)"
+    day = f"SUBSTR({stamp}, 1, 10)"
+    if dialect == "sqlite":
+        # Older SQLite versions echo dates like February 30 unless a modifier
+        # forces conversion through the Julian day representation.
+        canonical = f"DATE({day}, '+0 days')"
+    elif dialect in ("postgres", "postgresql"):
+        # Casting a malformed value directly would abort the whole read on
+        # PostgreSQL. Build a valid month first, then compare the resulting day.
+        shape = (r"^[0-9]{4}-(0[1-9]|1[0-2])-[0-9]{2}"
+                 r"([ T]([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9]([.][0-9]+)?)?(Z|[+-][0-9]{2}(:?[0-9]{2})?)?)?$")
+        year = f"SUBSTR({stamp}, 1, 4)"
+        canonical = (
+            f"CASE WHEN {stamp} ~ '{shape}' AND {year} <> '0000' THEN TO_CHAR("
+            f"MAKE_DATE(CAST({year} AS INT), CAST(SUBSTR({stamp}, 6, 2) AS INT), 1) "
+            f"+ (CAST(SUBSTR({stamp}, 9, 2) AS INT) - 1), 'YYYY-MM-DD') END"
+        )
+    else:
+        canonical = f"CAST(CAST({day} AS DATE) AS TEXT)"
+    invalid = [f"{column} IS NULL", f"{day} < '0001-01-01'", f"COALESCE({canonical}, '') <> {day}"]
+    if date_only:
+        invalid.append(f"LENGTH({stamp}) <> 10")
+    elif dialect == "sqlite":
+        invalid.append(f"TIME({stamp}) IS NULL")
+    return "(" + " OR ".join(invalid) + ")"
+
+
 @dataclass(frozen=True)
 class CalendarBinding:
     table: str

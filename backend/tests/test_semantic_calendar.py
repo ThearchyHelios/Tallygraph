@@ -38,8 +38,10 @@ async def test_scoped_calendar_and_missing_or_duplicate_keys(tmp_path):
         assert set(conn.execute(f"SELECT {assigned}, area, SUM(qty) FROM {fact} r GROUP BY 1,2")) == expected
     report = await _check_interval_boundaries(source, spec.to_dict(), ["2026-12-30"])
     assert report["status"] == "passed" and report["row_count"] == 3, report
-    for mutation in ["INSERT INTO dates SELECT * FROM dates WHERE site='A'", "DELETE FROM dates WHERE site='A'"]:
+    for mutation in ["UPDATE dates SET assigned_day='2027-02-29' WHERE site='A'",
+                     "INSERT INTO dates SELECT * FROM dates WHERE site='A'", "DELETE FROM dates WHERE site='A'"]:
         with sqlite3.connect(db) as conn:
+            conn.execute("UPDATE dates SET assigned_day='2027-01-01' WHERE site='A'")
             conn.execute(mutation)
         report = await _check_interval_boundaries(source, spec.to_dict(), ["2026-12-30"])
         assert report["status"] == "failed" and report["conflicts"] == 2, report
@@ -48,6 +50,11 @@ async def test_scoped_calendar_and_missing_or_duplicate_keys(tmp_path):
             source, spec, period="2027-01-01", grain="day", scope={"area": "A"},
             calc=PeriodCalculation("2027-01-01"), checks=checks, missing_items=[])
         assert any(c.code == "calendar_mapping_conflict" and c.blocking for c in checks)
+        unaffected = []
+        await _probe_reconciliation_spec_for_period(
+            source, spec, period="2026-12-30", grain="day", scope={"area": "B"},
+            calc=PeriodCalculation("2026-12-30"), checks=unaffected, missing_items=[])
+        assert not any(c.code == "calendar_mapping_conflict" for c in unaffected)
 
 
 @pytest.mark.parametrize("binding", [{"period": "x.invalid"}, {"scope": {"absent": "site"}}, {"source_day": "assigned_day"}])

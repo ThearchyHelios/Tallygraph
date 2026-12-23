@@ -36,6 +36,7 @@ from app.monitoring.quality import (
     inspect_sql_template_risks,
 )
 from app.monitoring.reconcile import reconcile_metric_periods
+from app.semantics.periods import invalid_assignment_day
 
 
 def _r2(val: float | None) -> float | None:
@@ -655,6 +656,8 @@ async def _check_interval_boundaries(
     plan = spec.period_assignment
     if not plan:
         return {**out, "detail": "缺少时间归属规则。"}
+    origin = _format_col_ref(source, spec.fact_table, spec.period_column)
+    invalid_origin = invalid_assignment_day(origin, source.kind)
     if plan.calendar:
         from datetime import date
         from app.monitoring.reconcile import fact_period_source
@@ -663,7 +666,8 @@ async def _check_interval_boundaries(
         try:
             fact, assigned = fact_period_source(source, spec)
             where = f" WHERE ({spec.valid_filter_sql})" if spec.valid_filter_sql else ""
-            sql = (f"SELECT {assigned}, COUNT(*) FROM {fact} r{where} GROUP BY {assigned}")
+            mapped = f"CASE WHEN {invalid_origin} THEN NULL ELSE {assigned} END"
+            sql = f"SELECT {mapped}, COUNT(*) FROM {fact} r{where} GROUP BY {mapped}"
             result = await run_query(source, check(sql, readonly=True, dialect=source.kind, source_name=source.name),
                                      limits=QueryLimits(timeout_seconds=12, max_rows=10000))
             if getattr(result, "truncated", False):
@@ -684,7 +688,7 @@ async def _check_interval_boundaries(
     table = _format_table_ref(source, spec.fact_table)
     fields = [_format_col_ref(source, spec.fact_table, c) for c in plan.identity]
     endpoint = _format_col_ref(source, spec.fact_table, plan.column)
-    origin = _format_col_ref(source, spec.fact_table, spec.period_column)
+    invalid_endpoint = invalid_assignment_day(endpoint, source.kind)
     group = ", ".join(fields)
     where = f" WHERE ({spec.valid_filter_sql})" if spec.valid_filter_sql else ""
     start_check = " OR first_day <> source_day" if plan.strategy == "interval_start" else ""
@@ -697,7 +701,7 @@ async def _check_interval_boundaries(
         f"FROM (SELECT SUBSTR(CAST({origin} AS TEXT), 1, 10) AS source_day, "
         f"MIN(SUBSTR(CAST({endpoint} AS TEXT), 1, 10)) AS first_day, "
         f"MAX(SUBSTR(CAST({endpoint} AS TEXT), 1, 10)) AS last_day, "
-        f"SUM(CASE WHEN {endpoint} IS NULL OR LENGTH(CAST({endpoint} AS TEXT)) < 10 THEN 1 ELSE 0 END) "
+        f"SUM(CASE WHEN {invalid_origin} OR {invalid_endpoint} THEN 1 ELSE 0 END) "
         f"AS missing FROM {table}{where} GROUP BY {group}) boundaries"
     )
     try:
@@ -710,7 +714,7 @@ async def _check_interval_boundaries(
         **out, "status": "failed" if conflicts or not n else "passed",
         "interval_count": n, "split_date_count": split, "outside_reference_periods": outside,
         "conflicts": conflicts,
-        "detail": (f"有 {conflicts} 个区间缺少时间或与来源业务日冲突，请确认日期与区间标识。"
+        "detail": (f"有 {conflicts} 个区间的时间缺失、无效或与来源业务日冲突，请确认日期与区间标识。"
                    if conflicts else f"核对了 {n} 个区间，其中 {split} 个区间的明细跨日，{outside} 个不在试算日期内。"
                    if n else "没有可核对的区间。"),
     }

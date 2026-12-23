@@ -64,6 +64,7 @@ from app.monitoring.quality import (
     reconcile_ratio_values,
     snapshot_metric_definition,
 )
+from app.semantics.periods import invalid_assignment_day
 
 __all__ = [
     "DEFAULT_TOLERANCE_PP",
@@ -204,26 +205,21 @@ async def _probe_reconciliation_spec_for_period(
             _validate_column_identifier(gc, field="reconcile_spec.grain_columns", allow_qualified=True)
         q_grain = [_format_col_ref(source, spec.fact_table, gc) for gc in spec.grain_columns]
         null_cond = " OR ".join(f"{c} IS NULL" for c in q_grain)
-        # The date aggregate ignores NULLs. Inspect all endpoints, including
-        # wholly unassigned intervals in the requested source bucket. Never
-        # use the source date to silently assign such records to the metric.
+        # A corrupt date can move an entire interval out of the requested
+        # bucket. Check unassignable rows within the same authorized scope.
         probe_where, invalid = where_sql, "1=0"
         assignment = spec.period_assignment
         if assignment and assignment.identity:
             endpoint = _format_col_ref(source, spec.fact_table, assignment.column)
             origin = _format_col_ref(source, spec.fact_table, spec.period_column)
-            original_bucket = _date_bucket_expr(origin, grain, source.kind, temporal_kind="text")
-            invalid = f"{endpoint} IS NULL OR LENGTH(CAST({endpoint} AS TEXT)) < 10 OR {q_pcol} IS NULL"
+            invalid = invalid_assignment_day(origin, source.kind)
+            if assignment.calendar:
+                invalid += " OR " + invalid_assignment_day(q_pcol, source.kind, date_only=True)
+            else:
+                invalid += " OR " + invalid_assignment_day(endpoint, source.kind)
             if assignment.strategy == "interval_start":
                 invalid += f" OR {q_pcol} <> SUBSTR(CAST({origin} AS TEXT), 1, 10)"
-            if assignment.calendar:
-                # Missing assignments have no reliable target bucket. Fail closed for that scope.
-                invalid += f" OR LENGTH(CAST({q_pcol} AS TEXT)) <> 10"
-                probe_where = " AND ".join([f"({fact_where[0]} OR ({invalid}))", *fact_where[1:]])
-            else:
-                probe_where = " AND ".join([
-                    f"({fact_where[0]} OR ({original_bucket} = {p_lit} AND ({invalid})))", *fact_where[1:],
-                ])
+            probe_where = " AND ".join([f"({fact_where[0]} OR ({invalid}))", *fact_where[1:]])
         dup_sql = (
             f"SELECT COUNT(*) AS total_rows, "
             f"SUM(CASE WHEN {null_cond} THEN 1 ELSE 0 END) AS null_grain_rows, "
@@ -238,7 +234,7 @@ async def _probe_reconciliation_spec_for_period(
                 code="calendar_mapping_conflict" if assignment and assignment.calendar else "interval_time_conflict", category="granularity", status="fail", blocking=True,
                 issue_category="insufficient_data", period=period,
                 message=("来源日期缺少唯一有效的日历映射，请核对日期与范围。" if assignment and assignment.calendar
-                         else f"统计期 {period} 有区间时间缺失或与业务日期冲突，请核对归期依据。"),
+                         else f"核验 {period} 时发现当前对象有区间时间缺失、无效或与业务日期冲突，请核对归期依据。"),
                 details={"invalid_rows": int(rows[0][2])},
             ))
             return telemetry
