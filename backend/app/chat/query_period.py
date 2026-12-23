@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from datetime import date
 from functools import lru_cache
 
@@ -82,12 +83,30 @@ def _datetime_column(column: str) -> bool:
     return bool(words and words[-1] in {"time", "datetime", "timestamp", "ts", "at"}) or column.endswith(("时间", "时刻"))
 
 
+def _date_only(table: exp.Table, column: str, read: str, schema_cache: Mapping | None) -> bool:
+    """有源上下文时，只有这张表的纯 DATE 可以不换算直接按日比较、分组。"""
+    if schema_cache is None:
+        # 无数据源的语法检查仅能排除明显含时刻的列名。执行入口一律传入实际结构或空字典。
+        return not _datetime_column(column)
+    # SQLite DATE 声明没有强制约束，Oracle DATE 本身带时刻。
+    if read in ("sqlite", "oracle"):
+        return False
+    qualified = name_key(".".join(part.name for part in table.parts))
+    tables = schema_cache.get("tables") or {}
+    matches = [info for name, info in tables.items() if name_key(name) == qualified or (
+        len(table.parts) == 1 and name_key(name.rsplit(".", 1)[-1]) == qualified)]
+    if len(matches) != 1:
+        return False
+    cols = [c for c in matches[0].get("columns") or [] if name_key(c.get("name")) == column]
+    return len(cols) == 1 and str(cols[0].get("type")).strip().lower() == "date"
+
+
 def _bucket(expr: exp.Expression, column: str, read: str) -> str | None:
     expr = _unparen(expr)
     if {name_key(c.name) for c in expr.find_all(exp.Column)} != {column}:
         return None
     if isinstance(expr, exp.Column):
-        return None if _datetime_column(column) else "day"
+        return "day"
     return _buckets(read).get(_shape(expr))
 
 
@@ -113,7 +132,8 @@ def _bound(expr: exp.Expression, read: str, op: str) -> date | None:
     return date.fromisoformat(text)
 
 
-def _window(query: exp.Select, column: str, read: str, start: date | None, end: date | None) -> str:
+def _window(query: exp.Select, column: str, read: str, start: date | None, end: date | None, *,
+            date_only: bool, sqlite_text: bool) -> str:
     """每个日期谓词都必须成立。OR、NOT、移动日期、额外收窄日期的条件均不能充当边界。"""
     where = query.args.get("where")
     lower = upper = None
@@ -132,7 +152,10 @@ def _window(query: exp.Select, column: str, read: str, start: date | None, end: 
             bound = _bound(value, read, op)
             if bound is None or op not in ("=", ">=", "<=", "<"):
                 return "请使用 YYYY-MM-DD 的固定日期边界。" + hint
-            if op in ("=", "<=") and bare and _datetime_column(column):
+            if (sqlite_text and isinstance(value, exp.Literal) and len(value.this) > 10
+                    and op in (">=", "<")):
+                return "文本日期请使用不带时刻的 YYYY-MM-DD 边界，避免漏取纯日期或多取次日。" + hint
+            if op in ("=", "<=") and bare and not date_only:
                 return "时间戳请用 >= 起始日且 < 结束日的次日，避免遗漏末日数据。" + hint
             if op in ("=", ">="):
                 if start and bound != start:
@@ -172,7 +195,8 @@ def period_count(start: date, end: date, grain: str) -> int:
     return ((end.year - start.year) * (12 // step) + (end.month - 1) // step - (start.month - 1) // step + 1)
 
 
-def _grouping(query: exp.Select, column: str, read: str, start: date | None, end: date | None, grain: str) -> str:
+def _grouping(query: exp.Select, column: str, read: str, start: date | None, end: date | None, grain: str,
+              *, date_only: bool) -> str:
     if grain != "total" and grain not in _LABELS:
         return "无法识别要求的时间粒度。"
     # MAX(业务日期) 只能说明更新到哪天，不能充当用户要查的汇总值。
@@ -194,6 +218,8 @@ def _grouping(query: exp.Select, column: str, read: str, start: date | None, end
     key = _group_key(group.expressions[0], query.expressions, column)
     if key is None:
         return tip
+    if not date_only and isinstance(_unparen(key), exp.Column):
+        return "日期列可能含有时刻，请先提取日历日期，不能直接按原值分组。" + tip
     actual = _bucket(key, column, read)
     if actual == "calendar_week" and grain == "week":
         if not (start and end and start.year == end.year):
@@ -211,7 +237,48 @@ def _grouping(query: exp.Select, column: str, read: str, start: date | None, end
     return ""
 
 
-def _check(query: exp.Select, read: str, column: str, start: date | None, end: date | None, grain: str | None) -> str:
+def _time_names(query: exp.Select) -> set[str]:
+    return {name_key(c.name) for part in [*query.expressions, query.args.get("where")] if part
+            for c in part.find_all(exp.Column) if sql_semantics._timeish_name(c.name) or name_key(c.name) == "d"}
+
+
+def sqlite_day_query(sql: str, query: exp.Expression | None, column: str | None, grain: str | None) -> str:
+    """仅包裹已认定业务日期的裸列，保留其他条件、聚合、列别名和原始 SQL 写法。候选仍须整体复核。"""
+    if not isinstance(query, exp.Select) or (column is not None and not isinstance(column, str)):
+        return sql
+    names = {name_key(column.rsplit(".", 1)[-1])} if column else _time_names(query)
+    if len(names) != 1:
+        return sql
+    edits: dict[tuple[int, int], str] = {}
+
+    def wrap(node: exp.Expression, *, keep_label: bool = False) -> None:
+        if not isinstance(node, exp.Column) or name_key(node.name) not in names:
+            return
+        start, end = node.parts[0].meta.get("start"), node.parts[-1].meta.get("end")
+        if start is None or end is None:
+            return
+        text = f"SUBSTR({sql[start:end + 1]}, 1, 10)"
+        if keep_label:
+            text += " AS " + node.parts[-1].sql(dialect="sqlite")
+        edits[start, end + 1] = text
+
+    where = query.args.get("where")
+    for condition in _conjuncts(where.this if where else None):
+        parsed = coverage._condition(condition)
+        if parsed and any(op in ("=", "<=") for op, _ in parsed[2]):
+            wrap(_unparen(parsed[1]))
+    group = query.args.get("group")
+    if grain == "day" and group and len(group.expressions) == 1:
+        wrap(_unparen(group.expressions[0]))
+        for item in query.expressions:
+            wrap(item.unalias(), keep_label=isinstance(item, exp.Column))
+    for (start, stop), replacement in sorted(edits.items(), reverse=True):
+        sql = sql[:start] + replacement + sql[stop:]
+    return sql
+
+
+def _check(query: exp.Select, read: str, column: str, start: date | None, end: date | None, grain: str | None,
+           schema_cache: Mapping | None) -> str:
     source = query.args.get("from_")
     if (not source or not isinstance(source.this, exp.Table) or not isinstance(source.this.this, exp.Identifier)
             or query.args.get("joins") or query.find(exp.TableSample)
@@ -225,24 +292,25 @@ def _check(query: exp.Select, read: str, column: str, start: date | None, end: d
         return "业务日期列与查询表不符，请使用指定表的日期列。"
     if not column:
         # 没有目录定义时不凭第一条谓词选列。别名只看定义，避免把 GROUP BY period 当成另一列。
-        names = {name_key(c.name) for part in [*query.expressions, query.args.get("where")] if part
-                 for c in part.find_all(exp.Column) if sql_semantics._timeish_name(c.name) or name_key(c.name) == "d"}
+        names = _time_names(query)
         if len(names) != 1 and (start or end or grain not in (None, "total")):
             return "无法确定唯一的业务日期列，请明确使用同一列筛选和分组。"
         column = next(iter(names), "")
+    date_only = _date_only(source.this, column, read, schema_cache)
     if start or end:
-        if problem := _window(query, column, read, start, end):
+        if problem := _window(query, column, read, start, end, date_only=date_only,
+                              sqlite_text=read == "sqlite" and schema_cache is not None):
             return problem
         for item in query.expressions:
             conditional_time = any(name_key(c.name) == column for cond in item.find_all(exp.If, exp.Filter, exp.Case)
                                    for c in cond.find_all(exp.Column))
             if conditional_time or sql_semantics._window_like(item) or sql_semantics._now_based(item):
                 return "聚合表达式不能另设日期条件，请只在 WHERE 使用指定日期范围。"
-    return _grouping(query, column, read, start, end, grain) if grain else ""
+    return _grouping(query, column, read, start, end, grain, date_only=date_only) if grain else ""
 
 
 def period_mismatch(sql: str, *, dialect: str, date_column: str | None, start: str | None,
-                    end: str | None, grain: str | None) -> str:
+                    end: str | None, grain: str | None, schema_cache: Mapping | None = None) -> str:
     """对照问题的闭区间和时间分组。空串表示匹配，其他返回值是给调用方的修正说明。"""
     if not (start or end or grain):
         return ""
@@ -261,6 +329,6 @@ def period_mismatch(sql: str, *, dialect: str, date_column: str | None, start: s
         if first and last and first > last:
             return "日期范围无效，起始日不能晚于结束日。"
         column = name_key((date_column or "").strip())
-        return _check(query, read, column, first, last, grain)
+        return _check(query, read, column, first, last, grain, schema_cache)
     except (ValueError, sqlglot.errors.SqlglotError, RecursionError):
         return "无法解析日期条件，请检查日期和 SQL 写法，使用 YYYY-MM-DD 的起止日期。"

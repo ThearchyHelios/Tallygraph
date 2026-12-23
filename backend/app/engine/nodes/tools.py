@@ -213,6 +213,11 @@ async def run_tool(state: GraphState, ctx: NodeContext) -> dict[str, Any]:
     # 审批通过后节点会整个重放、再算一遍要不要问人，所以这里只能取决于 name 和 args。
     # 节点没配时取全局设置（「危险工具默认需要人工确认」），见 NodeContext.approval_mode
     tool = await _dynamic_tool(name, ctx)
+    if material is None and binding_material is None:
+        from app.chat import meaning
+
+        if meaning.run_scope(ctx.run):
+            args = meaning.normalize_query_args(tool, args)
     approval = ctx.approval_mode()
     policy = ("ask" if approval == "always" else "safe" if approval == "never"
               else call_policy(tool, name, args, ctx.run.tool_trust))

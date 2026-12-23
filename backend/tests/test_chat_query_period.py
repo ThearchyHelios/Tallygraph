@@ -189,3 +189,96 @@ def test_measures_do_not_change_the_time_grain(measure):
 def test_bucket_count_includes_partial_periods_without_inventing_a_new_week(key, grain, count):
     assert check(series(key) + f" LIMIT {count}", grain) == ""
     assert check(series(key) + f" LIMIT {count - 1}", grain)
+
+
+def _schema(dtype):
+    return {"tables": {
+        "other": {"columns": [{"name": "stat_date", "type": "DATE"}]},
+        "sales": {"columns": [{"name": "stat_date", "type": dtype}]},
+    }}
+
+
+@pytest.mark.parametrize("dialect, dtype", [
+    ("sqlite", "TEXT"), ("sqlite", "DATE"), ("sqlite", "DATETIME"), ("oracle", "DATE"),
+    ("postgresql", "timestamp without time zone"), ("postgresql", "TEXT"), ("mysql", "DATETIME"),
+    ("mysql", ""), ("doris", "DATETIMEV2"), ("starrocks", "VARCHAR"),
+])
+def test_unconfirmed_or_timestamp_columns_must_not_drop_the_last_day_or_split_a_day(dialect, dtype):
+    def validate(sql, grain="total"):
+        return period_mismatch(sql, dialect=dialect, date_column="stat_date", start=START,
+                               end=END, grain=grain, schema_cache=_schema(dtype))
+
+    assert validate(summary(f"stat_date BETWEEN '{START}' AND '{END}'"))
+    assert validate(summary(f"'{START}' <= stat_date AND '{END}' >= stat_date"))
+    assert validate(series("stat_date", "period"), "day")
+    assert not validate(summary(WHERE))
+    assert not validate(series(_date_bucket_expr("stat_date", "day", dialect)), "day")
+
+
+def test_only_confirmed_date_of_the_actual_table_is_enough_for_closed_bounds_and_bare_grouping():
+    sql = series("stat_date", "period", f"stat_date BETWEEN '{START}' AND '{END}'")
+    kwargs = dict(dialect="postgresql", date_column=None, start=START, end=END, grain="day")
+    assert not period_mismatch(sql, **kwargs, schema_cache=_schema("DATE"))
+    assert period_mismatch(sql, **kwargs, schema_cache={})
+    assert period_mismatch(sql, **kwargs, schema_cache=_schema("timestamp"))
+    assert period_mismatch(sql.replace("sales", "archive.sales"), **kwargs, schema_cache=_schema("DATE"))
+    ambiguous = {"tables": {"east.sales": _schema("DATE")["tables"]["sales"],
+                            "west.sales": _schema("TEXT")["tables"]["sales"]}}
+    assert period_mismatch(sql, **kwargs, schema_cache=ambiguous)
+    assert not period_mismatch(sql.replace("sales", "east.sales"), **kwargs, schema_cache=ambiguous)
+
+
+@pytest.mark.parametrize("group", ["1", "period", 's."STAT_DATE"'])
+def test_sqlite_normalization_before_approval_matches_the_actual_days_and_preserves_other_conditions(group):
+    from types import SimpleNamespace
+
+    from app.chat import meaning
+
+    source = SimpleNamespace(kind="sqlite", schema_cache=_schema("TEXT"))
+    scope = dict(start=START, end=END, grain="day")
+    sql = (f'SELECT s."STAT_DATE" AS period, SUM(amount) FROM sales AS s '
+           f"WHERE s.stat_date BETWEEN '{START}' AND '{END}' AND zone = '东' GROUP BY {group} ORDER BY 1")
+    tool = SimpleNamespace(metadata={"normalize_sql": lambda text: meaning.checked_sql(text, source, {}, scope)[0]})
+    original = {"sql": sql, "limit": 50}
+    assert meaning.sql_mismatch(sql, source, {}, scope)
+    approved = meaning.normalize_query_args(tool, original)
+    assert approved["limit"] == 50 and approved["sql"] != sql and original["sql"] == sql
+    assert not meaning.sql_mismatch(approved["sql"], source, {}, scope)
+    assert meaning.normalize_query_args(tool, approved) == approved
+    assert meaning.normalize_query_args(None, original) == original
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.execute("CREATE TABLE sales(stat_date TEXT, amount INT, zone TEXT)")
+        conn.executemany("INSERT INTO sales VALUES (?,?,?)", [
+            ("2025-12-28 23:59:59", 999, "东"), (START, 30, "东"), (START + " 13:15:00", 40, "东"),
+            (END + "T23:59:59.999", 70, "东"), (END, 999, "西"), ("2026-01-05", 999, "东"),
+        ])
+        assert conn.execute(sql).fetchall() == [(START, 30), (START + " 13:15:00", 40)]
+        result = conn.execute(approved["sql"])
+        assert result.description[0][0] == "period"
+        assert result.fetchall() == [(START, 70), (END, 70)]
+    finally:
+        conn.close()
+
+
+def test_normalizing_a_single_day_preserves_labels_and_never_fixes_wrong_bounds_or_a_different_metric():
+    from types import SimpleNamespace
+
+    from app.chat import meaning
+
+    source = SimpleNamespace(kind="sqlite", schema_cache={})
+    scope = dict(start=END, end=END, grain="day")
+    sql = f"SELECT stat_date, SUM(amount) FROM sales WHERE stat_date = '{END}' GROUP BY 1"
+    actual, issue = meaning.checked_sql(sql, source, {}, scope)
+    assert not issue and " AS stat_date" in actual and not meaning.sql_mismatch(actual, source, {}, scope)
+    for bad in [sql.replace(END, START), sql.replace("= ", "> "), sql.replace("GROUP BY 1", "GROUP BY 2"),
+                sql.replace(END, END + " 00:00:00"), sql.replace(" GROUP", " OR zone='东' GROUP")]:
+        candidate, issue = meaning.checked_sql(bad, source, {}, scope)
+        assert candidate == bad and issue
+    assert meaning.checked_sql(sql, source, {}, {**scope, "metric_id": "net"})[1]
+
+
+def test_text_midnight_bounds_can_exclude_date_rows_or_include_tomorrow():
+    sql = summary(f"stat_date >= '{START} 00:00:00' AND stat_date < '2026-01-05 00:00:00'")
+    assert period_mismatch(sql, dialect="sqlite", date_column=None, start=START, end=END,
+                           grain="total", schema_cache=_schema("TEXT"))

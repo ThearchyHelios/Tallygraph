@@ -186,6 +186,7 @@ async def run_metric_query(
             from app.chat.query_period import period_mismatch
 
             issue = period_mismatch(sql, dialect=ds.kind, date_column=row.date_column,
+                                    schema_cache=ds.schema_cache or {},
                                     start=scope["start"], end=scope["end"], grain=scope["grain"])
             if issue:
                 return f"查询失败：无法验证指标模板的业务范围。{issue}"

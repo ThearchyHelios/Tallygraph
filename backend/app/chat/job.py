@@ -274,7 +274,9 @@ class ChatDriver(TurnDriver):
         if self.question_scope:
             args["options"] = {**(args.get("options") or {}), OPTION: self.question_scope}
             if self.question_scope.get("metric_id"):
-                args["options"]["metric_question"] = self.question
+                args["options"]["metric_question"] = self.subject.question
+            elif self.question_scope.get("grain"):
+                args["options"]["catalog_question"] = self.subject.question
         return args
 
     async def _launch(self, graph: dict[str, Any], payload: dict[str, Any] | None = None) -> str | None:

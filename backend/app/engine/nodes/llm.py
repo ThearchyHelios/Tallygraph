@@ -886,6 +886,8 @@ async def run_agent(state: GraphState, ctx: NodeContext) -> dict[str, Any]:
                     await once(ctx, EventType.LOG, level="warn",
                                message=f"工具 {name}：{fix_note}", code="tool_args_fixed")
 
+            if question_scope and isinstance(args, dict):
+                args = meaning.normalize_query_args(tool_map[name], args)
             if guard and (again := guard.repeat(name, args)) is not None:
                 # 同样的调用已经成功跑过：不再执行（也就不用再审批），把上次的结果交还给它
                 await once(ctx, EventType.LOG, level="info", code="tool_repeat",

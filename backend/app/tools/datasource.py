@@ -664,9 +664,14 @@ def _make_query_tool(source: Any, ctx: ToolContext, *, fixed: bool = False,
 
         scope = ctx.run_options.get(meaning.OPTION)
         compiled = ctx.extra.get(meaning.COMPILED)
+        measure = {}
         if scope and not compiled:
             if issue := meaning.sql_mismatch(sql, source, catalog or {}, scope):
                 return f"SQL 被拒绝：{issue} {meaning.instruction(scope)}"
+            measure, issue = meaning.catalog_sum(sql, source, catalog or {}, scope,
+                                                 ctx.run_options.get("catalog_question", ""))
+            if issue:
+                return f"SQL 被拒绝：{issue}"
         if force_readonly and not source.readonly:
             # 只读源由 run_query 自己按只读检查（原因照旧说「数据源是只读的」）；可写源在这里先按只读判一遍。
             # 先过一遍和 run_query 相同的检查：多条语句、结构变更这类问题照原来的说法交回
@@ -767,6 +772,8 @@ def _make_query_tool(source: Any, ctx: ToolContext, *, fixed: bool = False,
             extra: dict[str, Any] = {}
             if scope:
                 extra[meaning.OPTION] = {**scope, **(compiled or {})}
+                if measure:
+                    extra["catalog_sum"] = measure
             if mask:
                 extra["mask_columns"] = mask
             if masked_now is not None:
@@ -801,6 +808,14 @@ def _make_query_tool(source: Any, ctx: ToolContext, *, fixed: bool = False,
             pass
         return json.dumps(payload, ensure_ascii=False, default=str)
 
+    def normalize_sql(sql: str) -> str:
+        from app.chat import meaning
+
+        scope = ctx.run_options.get(meaning.OPTION)
+        if scope and not ctx.extra.get(meaning.COMPILED):
+            return meaning.checked_sql(sql, source, catalog or {}, scope)[0]
+        return sql
+
     return StructuredTool(
         name=f"{QUERY_PREFIX}{source.name}",
         description=_query_description(source, readonly=True if force_readonly else None),
@@ -811,7 +826,7 @@ def _make_query_tool(source: Any, ctx: ToolContext, *, fixed: bool = False,
         # force_readonly 的工具写不了，没有要人批的调用
         metadata={"dangerous_if": (lambda args: False) if force_readonly
                   else (lambda args: is_dangerous_call(source, str(args.get("sql") or ""))),
-                  "timeout_s": seconds},
+                  "timeout_s": seconds, "normalize_sql": normalize_sql},
     )
 
 

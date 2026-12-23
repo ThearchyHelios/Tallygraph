@@ -52,6 +52,7 @@ def instruction(scope: Mapping[str, Any]) -> str:
         "只回答指定范围和粒度，优先级高于默认的补查建议。禁止额外查询其他时间、用最近有数日期替代、"
         "擅自改变分组或增加比较。各期去重和比率要按指定粒度重新计算。没有数据时如实说明。"
         f"{metric_rule}"
+        "只陈述本次查询可证明的结果。不要推断数据缺失的原因、样本代表性、数值高低或变化原因。"
         "使用业务名称回答，避免表名、字段或代码。"
     )
 
@@ -69,15 +70,16 @@ def metric_parameters(scope: Mapping[str, Any]) -> dict[str, Any]:
     return params
 
 
-def sql_mismatch(sql: str, source: Any, entries: Mapping[str, Any], scope: Mapping[str, Any]) -> str:
-    """Use the actual table's frozen catalog, never a date inferred from unrelated history."""
-    from app.chat.query_period import period_mismatch
+def checked_sql(sql: str, source: Any, entries: Mapping[str, Any], scope: Mapping[str, Any], *,
+                normalize: bool = True) -> tuple[str, str]:
+    """审批前可规范化 SQLite 日条件。执行时按原文及冻结的目录、表结构严格复核。"""
+    from app.chat.query_period import period_mismatch, sqlite_day_query
     from app.data import catalog, coverage
     from app.data.names import name_key
     from app.data.sqlcheck import dialect_of
 
     if scope.get("metric_id"):
-        return "已指定标准指标，请使用指标工具。"
+        return sql, "已指定标准指标，请使用指标工具。"
     column = None
     query = coverage._parse(sql, dialect_of(source.kind))
     source_clause = query.args.get("from_") if query is not None else None
@@ -86,16 +88,94 @@ def sql_mismatch(sql: str, source: Any, entries: Mapping[str, Any], scope: Mappi
         names = {name_key(table.name), name_key(".".join(part.name for part in getattr(table, "parts", [])))}
         matched = [entry for key, entry in entries.items() if name_key(key) in names]
         if len(matched) > 1:
-            return "请明确所查业务表的名称。"
+            return sql, "请明确所查业务表的名称。"
         if matched:
             notes = catalog.visible_notes(matched[0].notes)
             value = (notes.get("business_date") or {}).get("value")
             column = value.get("column") if isinstance(value, Mapping) else value
-    return period_mismatch(sql, dialect=source.kind, date_column=column, start=scope["start"],
-                           end=scope["end"], grain=scope["grain"])
+
+    def check(statement: str) -> str:
+        return period_mismatch(statement, dialect=source.kind, date_column=column, start=scope["start"],
+                               end=scope["end"], grain=scope["grain"], schema_cache=getattr(source, "schema_cache", None) or {})
+
+    issue = check(sql)
+    if issue and normalize and source.kind.lower() == "sqlite":
+        candidate = sqlite_day_query(sql, query, column, scope["grain"])
+        if candidate != sql and not check(candidate):
+            return candidate, ""
+    return sql, issue
+
+
+def sql_mismatch(sql: str, source: Any, entries: Mapping[str, Any], scope: Mapping[str, Any]) -> str:
+    """执行端只接受已经核对好的 SQL，不得改写已审批或受控绑定的语句。"""
+    return checked_sql(sql, source, entries, scope, normalize=False)[1]
+
+
+def normalize_query_args(tool: Any, args: dict[str, Any]) -> dict[str, Any]:
+    """工具提供日期规范化时，审批、重放、事件和执行共用这一份参数；不要改写绑定或参数化模板。"""
+    normalize = (getattr(tool, "metadata", None) or {}).get("normalize_sql")
+    if callable(normalize) and isinstance(args.get("sql"), str):
+        return {**args, "sql": normalize(args["sql"])}
+    return args
 
 
 def run_scope(run: Any) -> dict[str, Any]:
     from app.engine.runner import RUN_OPTIONS_KEY
 
     return ((getattr(run, "extra", None) or {}).get(RUN_OPTIONS_KEY) or {}).get(OPTION) or {}
+
+
+def catalog_sum(sql: str, source: Any, entries: Mapping[str, Any], scope: Mapping[str, Any],
+                question: str) -> tuple[dict[str, Any], str]:
+    """Find one explicitly named additive column, independently of generated aliases.
+
+    A raw lookup has no metric revision. Only expose the column's confirmed
+    business label when its actual aggregate is identifiable in this SELECT.
+    """
+    from sqlglot import exp
+    from app.data import catalog, coverage, sql_semantics
+    from app.data.names import name_key
+    from app.data.sqlcheck import _conjuncts, dialect_of
+
+    if not scope.get("grain") or not question or not entries:
+        return {}, ""
+    dialect = dialect_of(source.kind)
+    query = coverage._parse(sql, dialect)
+    if not isinstance(query, exp.Select) or not query.args.get("from_"):
+        return {}, ""
+    table = query.args["from_"].this
+    names = {name_key(table.name), name_key(".".join(part.name for part in table.parts))}
+    found = [entry for key, entry in entries.items() if name_key(key) in names]
+    if len(found) != 1:
+        return {}, ""
+    notes = catalog.restrict_notes(found[0].notes, {"confirmed", "verified"})
+    columns = {name_key(k): v for k, v in (notes.get("columns") or {}).items()}
+    measures = []
+    axis = []
+    for i, item in enumerate(query.expressions):
+        expr = item.unalias()
+        if not expr.find(exp.AggFunc):
+            axis.append(i)
+        if not isinstance(expr, exp.Sum) or not isinstance(expr.this, exp.Column):
+            continue
+        meta = columns.get(name_key(expr.this.name), {})
+        label = (meta.get("label") or {}).get("value")
+        if isinstance(label, str) and label and label in question:
+            measures.append((i, label, (meta.get("unit") or {}).get("value")))
+    valid = (notes.get("valid_filter") or {}).get("value")
+    if isinstance(valid, str) and valid and "有效记录" in question and "无效记录" not in question:
+        required = coverage._parse(f"SELECT 1 WHERE {valid}", dialect)
+
+        def predicates(tree):
+            where = tree.args.get("where") if tree is not None else None
+            return {sql_semantics._fingerprint(node.transform(
+                lambda c: exp.column(name_key(c.name)) if isinstance(c, exp.Column) else c
+            )) for node in _conjuncts(where.this if where else None)}
+
+        wanted = predicates(required)
+        if not wanted or not wanted <= predicates(query):
+            return {}, "请在筛选条件中完整应用目录已确认的有效记录条件。"
+    if len(measures) != 1 or len(axis) != int(scope["grain"] != "total"):
+        return {}, ""
+    index, label, unit = measures[0]
+    return {"label": label, "unit": unit or "", "indices": [*axis, index]}, ""

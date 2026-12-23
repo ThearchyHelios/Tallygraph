@@ -187,3 +187,43 @@ async def test_metric_template_must_apply_the_window_and_cannot_truncate_a_serie
         assert "时间分组过多" in await run_metric_query(ctx, "visits", limit=1)
     finally:
         await drop_source(fx["id"])
+
+
+async def test_text_day_is_normalized_before_the_approval_policy_and_sealed_unchanged(client, tmp_path, monkeypatch):
+    from app.engine.nodes import llm
+
+    fx = await _create_park_fixture(tmp_path)
+    tool_name = "db_query__" + fx["name"]
+    raw = ("SELECT SUM(net_visitors) AS n FROM park_traffic_daily "
+           "WHERE status = 1 AND stat_date = '2026-11-10'")
+    seen = []
+    policy = llm._policy
+
+    def capture(ctx, tool, args, granted):
+        if tool.name == tool_name:
+            seen.append(args["sql"])
+        return policy(ctx, tool, args, granted)
+
+    def decide(self, messages):
+        if any(isinstance(m, ToolMessage) for m in messages):
+            return AIMessage(content="2026-11-10 有效到访总计为 2400 人。")
+        return AIMessage(content="", tool_calls=[dict(name=tool_name, id="visits", args=dict(sql=raw))])
+
+    monkeypatch.setattr(llm, "_policy", capture)
+    monkeypatch.setattr(mock_model.MockChatModel, "_decide", decide)
+    try:
+        conv = (await client.post("/api/conversations", json={"kind": "chat", "title": "按业务日查到访"})).json()
+        req = dict(conversation_id=conv["id"], datasource_ids=[fx["id"]], depth="fast",
+                   question="2026年11月10日有效到访一共多少？")
+        tid = (await client.post("/api/chat/turns", json=req)).json()["turn_id"]
+        await job.manager.wait(tid, timeout=30)
+        async with SessionLocal() as session:
+            turn = await session.get(ConversationTurn, tid)
+            assert turn.meta["queries"] == 1
+            shot = load((await session.scalars(select(Artifact.id).where(
+                Artifact.run_id == turn.run_id, Artifact.kind == "query_snapshot"))).one())
+            assert seen == [raw.replace("stat_date", "SUBSTR(stat_date, 1, 10)")]
+            assert shot["sql"] == seen[0] and shot["rows"] == [[2400]]
+            assert (await client.get(f"/api/runs/{turn.run_id}/verify")).json()["ok"]
+    finally:
+        await drop_source(fx["id"])

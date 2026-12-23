@@ -123,3 +123,35 @@ def test_writer_uses_fixed_interval_without_consulting_the_servers_current_week(
     assert "2026-12-21" not in prompt and "可以接着给出" not in prompt
     options.clear()
     assert "上周是 2026-12-21 至 2026-12-27" in report._messages(ctx, {}, writer)[-1].content
+
+
+@pytest.mark.parametrize(("predicate", "accepted"), [
+    ("eligible = 1", True), ("f.eligible = 1", True),
+    ("eligible = 0", False), ("eligible = 1 OR eligible = 0", False), ("1=1", False),
+])
+def test_only_the_confirmed_effective_filter_and_named_sum_are_reported(monkeypatch, predicate, accepted):
+    from app.data.catalog import make_item
+
+    scope = dict(start="2026-12-28", end="2027-01-03", grain="day")
+    source = SimpleNamespace(kind="sqlite")
+    entries = {"facts": SimpleNamespace(notes={
+        "columns": {"amount": {"label": make_item("实收金额", "human"), "unit": make_item("元", "human")}},
+        "valid_filter": make_item("eligible = 1", "human"),
+    })}
+    sql = ("SELECT SUBSTR(biz_day,1,10) AS d, COUNT(*) AS n, SUM(amount) AS revenue "
+           f"FROM facts f WHERE ({predicate}) AND biz_day >= '2026-12-28' AND biz_day < '2027-01-04' GROUP BY d")
+    assert not meaning.sql_mismatch(sql, source, entries, scope)
+    result, error = meaning.catalog_sum(sql, source, entries, scope, "每天的实收金额各是多少？只看有效记录")
+    if not accepted:
+        assert error and not result
+        return
+    assert not error and result == {"label": "实收金额", "unit": "元", "indices": [0, 2]}
+    assert meaning.catalog_sum(sql, source, entries, scope, "每天到账笔数多少？") == ({}, "")
+    snap = {"columns": ["d", "n", "revenue"], "rows": [["2027-01-03", 2, 58]], "sql": sql,
+            meaning.OPTION: scope, "catalog_sum": result}
+    monkeypatch.setattr(direct, "load_artifact", lambda _: snap)
+    catalog = {"Q1": {"kind": "query", "artifact": "shot", "columns": snap["columns"]}}
+    raw = direct.period_answer(scope, catalog, {})
+    assert "实收金额" in raw and "[[v:Q1.r0.revenue]] 元" in raw and ".n]]" not in raw
+    snap["masked_whole"] = True
+    assert "结果受权限保护" in direct.period_answer(scope, catalog, {})

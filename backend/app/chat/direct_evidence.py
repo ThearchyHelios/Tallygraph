@@ -1233,8 +1233,23 @@ def period_answer(scope: Mapping[str, Any], catalog: dict[str, Any], masks: dict
     info = next(iter(queries.values()))
     snap = load_artifact(info.artifact)
     actual = snap.get(OPTION) or {}
-    if not actual.get("metric_id") or any(actual.get(k) != v for k, v in scope.items()):
+    if any(actual.get(k) != v for k, v in scope.items()):
         return unverified
+    if not actual.get("metric_id"):
+        from dataclasses import replace
+
+        measure = snap.get("catalog_sum") or {}
+        indices = measure.get("indices")
+        if not indices or not measure.get("label"):
+            return None
+        unverified = "无法核对指定统计条件与查询结果，暂时无法给出数值。"
+        if any(not isinstance(i, int) or i < 0 or i >= len(info.columns) for i in indices) or any(
+            len(row) != len(info.columns) for row in info.rows
+        ):
+            return unverified
+        info = replace(info, columns=[info.columns[i] for i in indices], kinds=[info.kinds[i] for i in indices],
+                       rows=[[row[i] for i in indices] for row in info.rows])
+        actual = {"metric_name": measure["label"], "unit": measure.get("unit")}
     start, end, grain = scope["start"], scope["end"], scope["grain"]
     parts = 1 if grain == "total" else 2
     if len(info.columns) != parts:
