@@ -20,8 +20,7 @@
 - 依据标记本身留在原文里：句子照旧挂着这条依据（see、cites），只是不显示
 - 不含依据的括号、没有依据的文档一个字不动：内容哈希和改动之前一样
 - 流式渲染分块输出拼起来仍然等于整篇渲染
-- 已知限制：依据写在「依据」「见」「取自」「来源」这类引出语后面时，引出语悬空（「依据。」「（来源）」）。渲染时去不掉，
-  靠核查 agent 的提示词避免，模型不照做时核查 agent 记一条日志（test_verify_rationale_rules）
+- 依据前的引出语在分句末尾会悬空（「依据。」「（来源）」）。清掉明确的引出语，保留「结论的依据」「用户意见」等正文
 
 数字、表名、地名都是虚构的。
 """
@@ -261,11 +260,25 @@ def test_bold_still_wraps_the_number_after_the_bracket_is_dropped(catalog):
     assert render("销售额 **[[v:Q1.r0.销售额]]**（[[see:Q1]]）2 月", catalog) == "销售额 **4,919.5** 2 月"
 
 
-@pytest.mark.xfail(strict=True, reason="已知限制：粗体把括号包在里面时，补的空格落在收尾的星号前面（「**4,919.5 **2 月」）。"
-                                       "前端的行内 Markdown 照样认这对星号，组装出的文档去掉了包着标记的星号，读者看到的一样；"
-                                       "挪到星号外面得先知道这对星号从哪开始，流式渲染的一块里不一定有")
 def test_the_space_lands_outside_a_bold_that_wraps_the_bracket(catalog):
     assert render("销售额 **[[v:Q1.r0.销售额]]（[[see:Q1]]）**2 月", catalog) == "销售额 **4,919.5** 2 月"
+
+
+@pytest.mark.parametrize("delimiter", ["**", "__"])
+def test_bold_can_start_many_chunks_before_the_see_and_end_before_the_next_bold(catalog, delimiter):
+    prefix = "分区统计" * 50
+    raw = f"{delimiter}{prefix}[[v:Q1.r0.销售额]]（来源：[[see:Q1]]）{delimiter}{delimiter}[[v:Q1.r0.订单数]]{delimiter} 笔"
+    shown = f"{delimiter}{prefix}4,919.5{delimiter} {delimiter}212{delimiter} 笔"
+    assert render(raw, catalog) == shown
+    streamed = _stream(catalog, raw, [1] * len(raw))
+    assert "".join(streamed) == shown
+    assert "".join(streamed[:100]).startswith(delimiter + "分区统计")
+    doc = compose(raw, catalog)
+    assert doc["markdown"] == prefix + "4,919.5 212 笔"
+    [unit] = [u for _, u in iter_units(doc)]
+    assert [seg["text"] for seg in unit["segments"] if seg.get("strong") and seg.get("ref")] == ["4,919.5", "212"]
+    assert [s["alias"] for s in unit["see"]] == ["Q1"]
+    assert verify_doc(doc, catalog, loader=LOADER)["violations"] == []
 
 
 # --------------------------------------------------------------------------
@@ -462,20 +475,54 @@ def test_punctuation_the_writer_put_there_is_kept(catalog, raw, shown):
 _DANGLING = re.compile(r"(?:依据|见|取自|来源|出处)[：:]?[ \t]*(?:[。，、；）)！？,;]|$)")
 
 
-@pytest.mark.xfail(strict=True, reason="已知限制：依据写在引出语后面时，渲染后引出语悬空。引出语在依据前面，渲染时要去掉"
-                                       "它，流式渲染得先攒住每个可能是引出语的字；目前靠核查 agent 的提示词避免这种写法，模型"
-                                       "不照做时记一条日志（verify_agent._LEAD_IN_SEE）")
-@pytest.mark.parametrize("raw", [
-    "结果见：[[see:Q1]]。",
-    "依据 [[see:Q1]]。",
-    "数据取自 [[see:Q1]]。",
-    "结果取自 [[see:Q1]]，完整未截断。",
-    "按支付日统计（见 [[see:Q1]]）。",
-    "按支付日统计（来源：[[see:Q1]]）。",
-    "按状态拆开（status 取值见 [[see:Q1]]）。",
+@pytest.mark.parametrize(("raw", "shown"), [
+    ("结果见：[[see:Q1]]。", "结果。"),
+    ("依据 [[see:Q1]]。", ""),
+    ("数据取自 [[see:Q1]]。", "数据。"),
+    ("结果取自 [[see:Q1]]，完整未截断。", "结果，完整未截断。"),
+    ("按支付日统计（见 [[see:Q1]]）。", "按支付日统计。"),
+    ("按支付日统计（来源：[[see:Q1]]）。", "按支付日统计。"),
+    ("按状态拆开（status 取值见 [[see:Q1]]）。", "按状态拆开（status 取值）。"),
 ])
-def test_see_after_a_lead_in_word_leaves_it_dangling(catalog, raw):
+def test_see_does_not_leave_a_dangling_lead_in(catalog, raw, shown):
     assert not _DANGLING.search(render(raw, catalog)), render(raw, catalog)
+    assert render(raw, catalog) == shown
+    assert "".join(_stream(catalog, raw, [1] * len(raw))) == shown
+    for cut in range(1, len(raw)):
+        assert "".join(_stream(catalog, raw, [cut])) == shown
+    doc = compose(raw, catalog)
+    assert doc["markdown"] == shown
+    [unit] = [u for _, u in iter_units(doc)]
+    assert [s["alias"] for s in unit["see"]] == ["Q1"] and unit["cites"] == ["Q1"]
+    assert verify_doc(doc, catalog, loader=LOADER)["violations"] == []
+
+
+@pytest.mark.parametrize(("raw", "shown"), [
+    ("这是结论的依据 [[see:Q1]]。", "这是结论的依据。"),
+    ("核实数据来源 [[see:Q1]]。", "核实数据来源。"),
+    ("保留用户意见 [[see:Q1]]。当前可见 [[see:Q1]]。", "保留用户意见。当前可见。"),
+    ("审批前不可见 [[see:Q1]]。", "审批前不可见。"),
+    ("不可取自 [[see:Q1]]。不得取自 [[see:Q1]]。", "不可取自。不得取自。"),
+    ("依据最新数据 [[see:Q1]]，详见正文 [[see:Q1]]。", "依据最新数据，详见正文。"),
+    ("依据[[see:Q1]]原始记录核对。", "依据原始记录核对。"),
+    ("来源：销售台账。结果见：附录。", "来源：销售台账。结果见：附录。"),
+    ("本周收入（出处 ： [[see:Q1]] [[see:m:gmv]]）。", "本周收入。"),
+    ("合计 [[v:Q1.r0.销售额]]，依据 [[see:Q1]]。口径一致（来源：[[see:Q1]]）。", "合计 4,919.5。口径一致。"),
+])
+def test_only_dangling_lead_ins_are_removed(catalog, raw, shown):
+    assert render(raw, catalog) == shown
+    assert compose(raw, catalog)["markdown"] == shown
+    assert "".join(_stream(catalog, raw, [1] * len(raw))) == shown
+
+
+def test_dropping_a_source_label_does_not_hide_an_unresolved_reference(catalog):
+    raw = "按支付日统计（来源：[[see:Q9]]）。"
+    doc = compose(raw, catalog)
+    assert doc["source"] == raw and doc["markdown"] == "按支付日统计。"
+    [unit] = [u for _, u in iter_units(doc)]
+    assert unit["see"][0]["status"] == "unresolved" and unit["cites"] == []
+    for result in (doc, verify_doc(doc, catalog, loader=LOADER)):
+        assert [(v["code"], v["ref"]) for v in result["violations"]] == [("unresolved_ref", "Q9")]
 
 
 @pytest.mark.parametrize("raw", [

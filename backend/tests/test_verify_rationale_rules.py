@@ -9,7 +9,7 @@
 - 交回的理由是空的、只有标点，或者只是一个占位词（字面的 placeholder、N/A）：当作没给理由，不把占位词当理由展示。
   按渲染出来的正文判：只写了依据的（[[see:Q1]]、「（[[see:Q1]]）」）显示出来是空的，占位词后面挂着依据的显示出来只剩
   占位词，都算没给。理由就是结果本身时（审批质询，结构里只有理由一项），「无」「none」是回答，不算占位
-- 依据写在「依据」「见」「取自」这类引出语后面（渲染时去不掉，引出语悬空）：记一条日志，验收时查得到
+- 依据写在「依据」「见」「取自」等引出语后面时，正文只清掉明确的引出语，日志保留原文中的写法
 
 模型一律是 MockChatModel 剧本，数据源是现造的 SQLite 文件，数字都是虚构的。
 """
@@ -221,14 +221,17 @@ async def test_a_placeholder_answer_still_counts_as_none(monkeypatch, shop, said
 # --------------------------------------------------------------------------
 
 async def test_see_after_a_lead_in_word_is_logged(monkeypatch, shop, caplog):
-    """「依据 [[see:Q1]]。」「（来源：[[see:Q1]]）」渲染后引出语悬空，渲染时去不掉（见 test_evidence_see_brackets 的已知
-    限制）：记一条日志，写明是哪几处，验收时查得到。只记标记和引出语，不记数。"""
+    """渲染会清掉独立的引出语。日志仍从模型原文记录标记和引出语，不记数。"""
     name, _ = shop
     said = "合计 [[v:Q1.r0.total]]，依据 [[see:Q1]]。口径一致（来源：[[see:Q1]]）。"
     Script(monkeypatch, [q(name, VALID_SUM, "c1")], {**FOUND, "rationale": said})
     with caplog.at_level(logging.WARNING, logger="app.engine.verify_agent"):
         out = await run(name, node_id="chal", run_id="run-1")
     assert out.rationale is not None, "照常交回"
+    assert out.result["rationale"] == out.rationale["markdown"] == "合计 230。口径一致。"
+    assert out.rationale["source"] == said
+    assert [[s["alias"] for s in unit["see"]] for _, unit in iter_units(out.rationale)] == [["Q1"], ["Q1"]]
+    assert out.rationale["violations"] == []
     [record] = [r for r in caplog.records if "引出语" in r.getMessage()]
     message = record.getMessage()
     assert "依据 [[see:Q1]]" in message and "来源：[[see:Q1]]" in message and "run-1" in message

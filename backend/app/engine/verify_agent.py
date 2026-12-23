@@ -700,9 +700,7 @@ _PLACEHOLDERS = frozenset({"placeholder", "todo", "tbd", "na", "null", "nil", "r
 #: 说「没有」的词：理由是另一个结果的说明时（双盲复算的数、反方审稿的结论），它等于没给理由；理由就是结果本身时（审批
 #: 质询，结构里只有理由一项）它可能就是回答——问「有没有测试账号」，答「无。」
 _NOTHING = frozenset({"none", "无", "暂无"})
-#: 依据写在引出语后面（「依据 [[see:Q1]]。」「结果见：[[see:Q1]]」「（来源：[[see:Q1]]）」）：依据渲染后不显示，引出语悬在
-#: 那里（「依据。」），渲染时去不掉（evidence._see_cuts 只收拾依据周围的空白、括号和标点）。交结果的提示要求写在句末，
-#: 模型不照做时记一条日志，验收时查得到
+#: 提示要求把依据写在句末。渲染器会清理明确的引出语，仍从原文记录可能的误用，便于核查模型的输出。
 _LEAD_IN_SEE = re.compile(r"(?:依据|见|取自|来源|出处)[ \t\u3000]*[：:]?[ \t\u3000]*\[\[[ \t]*see[ \t]*:[^\[\]\n]*\]\]")
 
 
@@ -1094,7 +1092,7 @@ async def _verify(state: _State, *, spec: ModelSpec, system: str, task: str, sou
     if isinstance(rationale, str) and rationale.strip():
         doc = compose_doc(rationale, build_catalog(nodes={}, ledger=ledger), node_id=owner, run_id=run_id or None)
         if hits := _LEAD_IN_SEE.findall(rationale):
-            logger.warning("核查 agent 的理由里依据写在了引出语后面，渲染后引出语会悬空（运行 %s，节点 %s）：%s",
+            logger.warning("核查 agent 的理由里疑似在引出语后写了依据，请将依据置于句末（运行 %s，节点 %s）：%s",
                            run_id or "-", owner, "、".join(hits[:5]))
         # 按渲染出来的判：只写了依据的、占位词后面挂着依据的，原文里有字，显示出来没有理由。结构里只有理由一项（审批
         # 质询）时理由就是回答，「无」是一个回答

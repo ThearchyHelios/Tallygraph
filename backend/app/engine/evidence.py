@@ -2367,6 +2367,58 @@ _SOLID = re.compile("[^" + _VOID + "]+")
 #: 粗体、斜体的星号，粗体的两个下划线，删除线的两个波浪线：前端按 Markdown 渲染，不显示（组装文档时包着标记的粗体
 #: 也去掉了星号）。删除线画出来的字照样挨着后面的字读
 _EMPHASIS = re.compile(r"\*+|__+|~~+")
+#: 只收拾直接引出依据、依据后又到分句末尾的短语。前面连着正文的「依据、来源、见」常是正文的一部分
+#: （「这是结论的依据」「用户意见」），只认独立的标签和几个明确的搭配。
+_SEE_SUBJECTS = {"结果见": "结果", "取值见": "取值", "数据取自": "数据", "结果取自": "结果"}
+_SEE_LEADS = (*_SEE_SUBJECTS, "详见", "参见", "取自", "见", "依据", "来源", "出处")
+_LEAD_PREFIXES = sorted({s[:n] for s in _SEE_LEADS for n in range(1, len(s) + 1)}, key=len, reverse=True)
+_LEAD_IN = re.compile(
+    r"(?P<lead>" + "|".join(_SEE_LEADS) + r")[" + _BLANK + r"]*(?:[：:][" + _BLANK + r"]*)?"
+    r"(?P<refs>" + _SEE_MARK + r"(?:[" + _BLANK + r"]*" + _SEE_MARK + r")*)"
+    r"(?P<tail>[" + _BLANK + r"]*(?:[，、；,;。！？!?]|(?=[" + re.escape("".join(sorted(_CLOSE))) + r"\n]|\Z)))")
+
+
+def _tidy_lead_ins(text: str, prev: str) -> str:
+    """留下原始标记，供句子挂依据。先去掉引出语，空括号和相邻的标点接着交给 _voids 和 _see_cuts。"""
+    def replace(m: re.Match[str]) -> str:
+        i = m.start()
+        while i and text[i - 1] in _BLANK:
+            i -= 1
+        before = text[i - 1] if i else prev
+        subject = _SEE_SUBJECTS.get(m["lead"], "")
+        start = before in ("", "\n") or before in _ENDING
+        if not subject and not (start or before in _SEP or before in _OPEN):
+            return m[0]
+        # 只有「依据 [[see:Q1]]。」的一句，句号也不显示。
+        return subject + m["refs"] + ("" if start and not subject else m["tail"])
+
+    return _LEAD_IN.sub(replace, text)
+
+
+_BOLD_TOKENS = re.compile(MARKER_RE.pattern + r"|\*\*|__|\n")
+
+
+def _bold_closers(text: str, opened: set[str] | None) -> set[int]:
+    """收尾的粗体分隔符的位置。标记里的下划线不计；分块渲染时只需记住本行还没闭合的分隔符。"""
+    if opened is None:
+        opened = set()
+    ends: set[int] = set()
+    if "**" not in text and "__" not in text:
+        if "\n" in text:
+            opened.clear()
+        return ends
+    for token in _BOLD_TOKENS.finditer(text):
+        if token["kind"]:
+            continue
+        mark = token[0]
+        if mark == "\n":
+            opened.clear()
+        elif mark in opened:
+            opened.remove(mark)
+            ends.add(token.start())
+        else:
+            opened.add(mark)
+    return ends
 
 
 def _rendered_unit(marker: dict[str, Any], catalog: dict[str, Any], snaps: _Snapshots,
@@ -2378,7 +2430,8 @@ def _rendered_unit(marker: dict[str, Any], catalog: dict[str, Any], snaps: _Snap
     return tail.group(1) if tail and len(tail.group(1)) <= _UNIT_MAX else ""
 
 
-def _tidy(text: str, catalog: dict[str, Any], snaps: _Snapshots, cells_allowed: bool, prev: str = "") -> str:
+def _tidy(text: str, catalog: dict[str, Any], snaps: _Snapshots, cells_allowed: bool, prev: str = "",
+          opened: set[str] | None = None) -> str:
     """渲染前收拾两处排版，数和引用都不动：
 
     - 数字标记后面重复写的单位去掉。[[m:visits]] 渲染出来已经带单位（12,345人次），写作者常常
@@ -2391,6 +2444,9 @@ def _tidy(text: str, catalog: dict[str, Any], snaps: _Snapshots, cells_allowed: 
 
     prev 是这段文字前面那个字（流式渲染分块时用），判断空白是不是在行首。
     """
+    if "see" in text:
+        text = _tidy_lead_ins(text, prev)
+    closers = _bold_closers(text, opened)
     cuts: list[tuple[int, int]] = []
     for marker in parse_markers(text):
         if marker["kind"] not in _UNIT_KINDS:
@@ -2410,7 +2466,7 @@ def _tidy(text: str, catalog: dict[str, Any], snaps: _Snapshots, cells_allowed: 
         masked, see = _voids(text)
         for group in _VOID_GROUP.finditer(masked):
             see += _see_cuts(text, masked, group.start(), group.end(), prev)
-        spaces = _glue(text, masked, see, prev)
+        spaces = _glue(text, masked, see, prev, closers)
     if not cuts and not see and not spaces:
         return text
     # 几处要去掉的字可能重叠、相接（依据前面的空白、它和括号之间的标点）：按并集去掉，要补空格的那一片换成一个空格；
@@ -2527,7 +2583,7 @@ def _blank_cut(text: str, start: int, end: int, prev: str) -> list[tuple[int, in
     return []
 
 
-def _glue(text: str, masked: str, see: list[tuple[int, int]], prev: str) -> set[int]:
+def _glue(text: str, masked: str, see: list[tuple[int, int]], prev: str, closers: set[int]) -> set[int]:
     """依据渲染成空、它周围的字（see）去掉之后，两边真正挨上的两个看得见的字会读成一串的（_STICKY）：返回要补空格的
     位置，_tidy 在那里补一个（位置上的字是要去掉的就换成空格，不是就插在它前面）。
     「[[v:Q1.r0.销售额]]（[[see:Q1]]）2 月」去掉括号读成「4,919.52 月」，「[[v:Q1.r0.销售额]][[see:Q1]][[v:Q1.r0.订单数]]
@@ -2540,10 +2596,8 @@ def _glue(text: str, masked: str, see: list[tuple[int, int]], prev: str) -> set[
     （「212,[[see:Q1]],[[see:m:gmv]],5」→「212, 5」）；挨上的是写作者留着的空白的，不补。右边挨上的是紧贴着下文的
     半角逗号的（「1,200（[[see:Q1]]）,900」读成「1,200,900」），空格补在逗号后面，和上面那种读起来一样。
 
-    空格补在这一片头一个去掉的字那里；依据两边本来什么都没有、没有去掉的字的，补在头一个依据前面。粗体收尾的星号
-    在它左边，粗体照样成对。粗体把依据、括号包在里面时（「**[[v:…]]（[[see:Q1]]）**2 月」）它落在收尾的星号前面：
-    前端的行内 Markdown 照样认这对星号，组装文档时包着标记的星号也去掉了，读者看到的一样。要挪到星号外面得先知道
-    这对星号从哪开始，流式渲染的一块里不一定有。
+    空格补在这一片头一个去掉的字那里，没有去掉的字就补在头一个依据前面。粗体把依据、括号包在里面时
+    （「**[[v:…]]（[[see:Q1]]）**2 月」）补在收尾的星号后面；下文开头的星号留在空格右边。
 
     越过的这些字（空白、括号、分隔标点、依据、星号、下划线、波浪线）流式渲染都攒到后面的字来了才放（_TRAILING_SEE）：
     一片总落在同一块里，往左越出这一块就是 prev（它不会是这些字），分块渲染和整篇渲染判得一样。"""
@@ -2582,7 +2636,10 @@ def _glue(text: str, masked: str, see: list[tuple[int, int]], prev: str) -> set[
             continue
         if _shows_word(text, q):
             first = cut.find(b"\x01", run.start(), q)
-            spaces.add(first if first != -1 else run.start())
+            pos = first if first != -1 else run.start()
+            if closers:
+                pos = next((i + 2 for i in range(pos, q) if i in closers), pos)
+            spaces.add(pos)
         elif text[q:q + 1] == ",":
             # 右边是写作者紧贴着下文写的半角逗号（「1,200（[[see:Q1]]）,900」）：去掉之后读成「1,200,900」，空格照半角
             # 逗号的排版习惯补在它后面（同「212,[[see:Q1]],5」→「212, 5」）。下文包着粗体的越过星号看。逗号、星号都是
@@ -2664,10 +2721,10 @@ def _normalize_already_pct_markers(text: str, catalog: dict[str, Any], snaps: _S
 
 
 def _render(text: str, catalog: dict[str, Any], snaps: _Snapshots, cells_allowed: bool, prev: str = "",
-            before: str = "") -> str:
+            before: str = "", opened: set[str] | None = None) -> str:
     """before：这段文字前面已经渲染出来的正文（流式渲染分块时用），字段标记要看前面刚写过的表名（_short_column）。"""
     text = _normalize_already_pct_markers(
-        _tidy(_expand_tables(text, catalog, snaps, cells_allowed, prev), catalog, snaps, cells_allowed, prev),
+        _tidy(_expand_tables(text, catalog, snaps, cells_allowed, prev), catalog, snaps, cells_allowed, prev, opened),
         catalog, snaps, cells_allowed,
     )
     out: list[str] = []
@@ -2732,6 +2789,11 @@ def _safe_cut(text: str, has_unit: Callable[[dict[str, Any]], bool] | None = Non
             s = text.rfind("[[", 0, trail.start())
             inside = MARKER_RE.match(text, s, held) if s != -1 else None
             held = inside.end() if inside and inside.end() > trail.start() else trail.start()
+        # 「（来」「源：」「[[see:Q1]]」「）」可能分四次到。保留完整或只到了一半的引出语。
+        for prefix in _LEAD_PREFIXES:
+            if text.endswith(prefix, 0, held):
+                held -= len(prefix)
+                break
         numeric = [m for m in MARKER_RE.finditer(text, 0, held) if m.group("kind") in _UNIT_KINDS
                    and (has_unit is None or has_unit(parse_markers(m.group(0))[0]))]
         if numeric and len(text[numeric[-1].end():held]) < UNIT_LOOKAHEAD \
@@ -2764,6 +2826,7 @@ class StreamRenderer:
         self.snaps = _Snapshots(loader)
         self.pending = ""
         self.prev = ""
+        self.open_bold: set[str] = set()
         #: 已经放出去的正文的末尾一截：字段标记要看前面刚写过的表名（_short_column）
         self.shown = ""
 
@@ -2773,7 +2836,7 @@ class StreamRenderer:
     def _release(self, ready: str) -> str:
         if not ready:
             return ""
-        out = _render(ready, self.catalog, self.snaps, self.cells_allowed, self.prev, self.shown)
+        out = _render(ready, self.catalog, self.snaps, self.cells_allowed, self.prev, self.shown, self.open_bold)
         self.prev = ready[-1]
         self.shown = (self.shown + out)[-SHORT_LOOKBACK:]
         return out
