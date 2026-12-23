@@ -405,6 +405,13 @@ async def assist(
         context["feedback"] = _reviews(previous, feedback, materials)
         if _conflicts(context["feedback"]) == {r["node_id"] for r in context["feedback"]}:
             prompts[mode] = _CONFLICT_PROMPT
+    if history and message:
+        # Keep an unanswered question in history from looking like the last turn.
+        context["latest_user_turn"] = {"role": "user", "content": message}
+        prompts[mode] += (
+            "\n最后一轮用户答复是 latest_user_turn，对应材料 m 开头的编号。"
+            "优先使用这次答复，不再询问已解决的问题。可以人工核实的假设无需事先确定影响方向。"
+        )
     request = json.dumps(context, ensure_ascii=False, separators=(",", ":"))
     if len(request) > 24000:
         raise ValueError("本次资料或可选指标较多，请缩小范围后再试。")

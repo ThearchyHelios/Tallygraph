@@ -47,8 +47,57 @@ async def test_live_dialog_and_explicit_save(iso_env):
         {"role": "assistant", "content": "活跃如何确认？需要核查什么情况？"},
     ], message="使用已经发布的月活口径。先按区域拆分，再把活动结束列为人工核查的假设。")
     assert not (await api(client, "GET", PATH))["plans"]
+    if result["proposal"] is None:
+        # The interview may need to clarify whether an event has a known direction.
+        questions = result["questions"]
+        assert questions and any("活动" in q["question"] for q in questions), result
+        result = await ask(client, metric_key=key, mode="create", draft=draft, history=[
+            {"role": "user", "content": "使用已经发布的月活口径。先按区域拆分，再把活动结束列为人工核查的假设。"},
+            {"role": "assistant", "content": "\n".join(q["question"] for q in questions)},
+        ], message="活动结束可能使月活下降，尚无独立证据，先保留为人工核查的假设。请生成方案。")
+        assert not (await api(client, "GET", PATH))["plans"]
     proposal = result["proposal"]
+    assert proposal, result
     assert any(n["kind"] == "dimension" and n["dimension"] == "region" for n in proposal["nodes"])
     assert any(n["kind"] == "hypothesis" and n["countercheck"] for n in proposal["nodes"])
     saved = await api(client, "POST", PATH, json={"metric_key": key, "draft": proposal})
     assert saved["draft"] == proposal and saved["active_version"] is None
+
+
+async def test_live_workbook_formula_to_published_evidence(iso_env):
+    from tests.test_plan_engine import retail
+    from tests.test_plan_trials import action, GOOD
+
+    session, client, _ = iso_env
+    total, count, average = await retail(session, client)
+    await add_model(session)
+    reply = await ask(client, metric_key=total, mode="create", draft={"title": "门店营业额月度复盘"},
+                      message="用支付单量乘平均交易金额拆解门店营业额的变化。只需要这一个乘法拆解步骤。")
+    proposal = reply["proposal"]
+    formula, = proposal["nodes"]
+    assert formula["kind"] == "formula" and formula["operation"] == "product"
+    assert set(formula["operands"]) == {count, average}
+    start = await api(client, "POST", PATH, json={"metric_key": total, "draft": proposal})
+    assert not start["issues"]
+    path = PATH + "/" + start["id"]
+    trial = await action(client, path, start, "trial", pairs=[GOOD])
+    result, = trial["runs"][0]["pairs"][0]["results"]
+    assert result["status"] == "verified"
+    assert sorted(c["contribution"] for c in result["contributions"]) == [-21, 13]
+    released = await action(client, path, trial, "publish", reason="支付单量与平均交易金额合计解释下降 8 元")
+    assert released["versions"][0]["draft"] == proposal
+
+
+async def test_live_answer_to_a_prior_direction_question(iso_env):
+    session, client, _ = iso_env
+    key, _ = await prepare(client)
+    await add_model(session)
+    answer = "活动结束可能使月活下降，尚无独立证据，先保留为人工核查的假设。请生成方案。"
+    result = await ask(client, metric_key=key, mode="create",
+                      draft={"title": "用户增长变化分析", "objective": "找到下降的区域", "nodes": []},
+                      history=[{"role": "user", "content": "使用已经发布的月活口径。先按区域拆分，再把活动结束列为人工核查的假设。"},
+                               {"role": "assistant", "content": "活动结束对月活的影响预期是上升、下降还是不确定？"}],
+                      message=answer)
+    assert result["proposal"] and not any("影响预期" in q["question"] for q in result["questions"])
+    assert any(n["kind"] == "hypothesis" and not n["evidence_key"] for n in result["proposal"]["nodes"])
+    assert not (await api(client, "GET", PATH))["plans"]
