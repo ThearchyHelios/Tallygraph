@@ -20,6 +20,7 @@ from app.db.models_monitoring import (
     MetricWatch,
 )
 from app.monitoring.projection import excerpt, project_incident, visible_report
+from app.monitoring.subjects import format_scope_label
 from app.monitoring.watch_access import visible_watch_ids
 from app.monitoring.episodes import serialize_incident
 from app.monitoring.incident_timing import incident_timing
@@ -32,6 +33,24 @@ _HUMAN_REVIEW_ACTIONS = ("ack", "confirm", "reject", "resolve", "reopen", "close
 
 def _r2(v: float | None) -> float | None:
     return round(float(v), 2) if v is not None else None
+
+
+def _reading(value, unit=""):
+    return f"{value}{unit}" if value is not None else "缺失"
+
+
+def _quality_detail(observation):
+    reason = observation.last_error or "；".join((observation.rule_eval or {}).get("reasons") or [])
+    fallback = {
+        "missing_data": "该对象在本期没有可用读数",
+        "delayed_data": "本期数据尚未到齐",
+        "source_unavailable": "数据来源暂不可用",
+        "permission_revoked": "来源权限已变更",
+    }
+    return {
+        "scope_label": format_scope_label(observation.scope_payload),
+        "reason": reason or fallback.get(observation.gate_status, "未通过数据质量核验"),
+    }
 
 
 def _current_observations(watch_ids: list[str], periods: int, *, through: str | None = None):
@@ -182,7 +201,7 @@ async def build_monitoring_briefing(
                 "gate_status": o.gate_status,
                 "quality_status": o.quality_status,
                 "trust_level": o.trust_level,
-                "reason": o.last_error or "; ".join((o.rule_eval or {}).get("reasons") or []),
+                **_quality_detail(o),
             })
 
     # Fetch incidents for visible watches
@@ -239,6 +258,7 @@ async def build_monitoring_briefing(
             "metric_key": w.metric_key,
             "state": w.state,
             "scope": dict(latest_o.scope_payload or {}),
+            "scope_label": format_scope_label(latest_o.scope_payload),
             "unit": latest_o.unit or "",
             "latest_period": latest_o.period_end,
             "latest_value": _r2(latest_o.metric_value),
@@ -498,7 +518,7 @@ async def build_weekly_report(
                 ev_s = f"，关联线索（非因果）：{'；'.join(sc['event_clues_summary'])}" if sc["event_clues_summary"] else ""
                 md_s.append(
                     f"- **{sc['metric_name']}（{sc['scope_label']}）** {sc['base_period']} → {sc['target_period']}："
-                    f"`{sc['base_value']}{sc['unit']}` → `{sc['target_value']}{sc['unit']}`（变化 `{sc['delta']}`，"
+                    f"`{_reading(sc['base_value'], sc['unit'])}` → `{_reading(sc['target_value'], sc['unit'])}`（变化 `{_reading(sc['delta'])}`，"
                     f"可信态 `{sc['trust_level']}`{obs_tag}，最大贡献：{sc['top_contributor']}{ev_s}，详情：`{sc['link']}`）"
                 )
             md_s.append("\n*说明：周报全部指标数据均来自已封存确定性核算记录；未完成人工现场确认的关联线索不等同于确定因果关系。*")
@@ -590,6 +610,7 @@ async def build_weekly_report(
             "watch_name": w.name,
             "metric_key": w.metric_key,
             "scope": dict(latest_o.scope_payload or {}),
+            "scope_label": format_scope_label(latest_o.scope_payload),
             "unit": latest_o.unit or "",
             "observations_count": len(w_obs),
             "latest_period": latest_o.period_end,
@@ -706,7 +727,7 @@ async def build_weekly_report(
             "period": o.period_end,
             "gate_status": o.gate_status,
             "trust_level": o.trust_level,
-            "reason": o.last_error or "; ".join((o.rule_eval or {}).get("reasons") or []),
+            **_quality_detail(o),
         }
         for o in obs_rows
         if o.gate_status in _QUALITY_ISSUES
@@ -772,9 +793,9 @@ async def build_weekly_report(
         md_lines.append("|---|---|---|---:|---:|---:|---:|---:|")
         for row in overall_changes:
             md_lines.append(
-                f"| {row['watch_name']} | `{row['metric_key']}` | {row['latest_period']} | "
-                f"{row['latest_value']}{row['unit']} | {row['latest_expected']}{row['unit']} | "
-                f"{row['latest_delta']} | {row['breach_count']} | {row['quality_blocked_count']} |"
+                f"| {row['watch_name']}（{row['scope_label']}） | `{row['metric_key']}` | {row['latest_period']} | "
+                f"{_reading(row['latest_value'], row['unit'])} | {_reading(row['latest_expected'], row['unit'])} | "
+                f"{_reading(row['latest_delta'])} | {row['breach_count']} | {row['quality_blocked_count']} |"
             )
     else:
         md_lines.append("- 本周期尚无已落库观察记录。")
@@ -793,7 +814,7 @@ async def build_weekly_report(
             )
             md_lines.append(
                 f"- **[{item['severity'].upper()}] {item['summary_title']}**（{item['first_period']} ~ {item['latest_period']}，"
-                f"峰值偏离 `{item['peak_delta']}`，最大贡献：{item['top_contributor']}，集中对象：{item['concentrated_object']}{ev_txt}，"
+                f"峰值偏离 `{_reading(item['peak_delta'])}`，最大贡献：{item['top_contributor']}，集中对象：{item['concentrated_object']}{ev_txt}，"
                 f"状态：`{item['state']}` / 复核：`{item['resolution_state']}`，详情：`{item['link']}`）"
             )
             timing = item.get("incident_timing")
@@ -812,7 +833,7 @@ async def build_weekly_report(
             ev_s = f"，关联线索（非因果）：{'；'.join(sc['event_clues_summary'])}" if sc["event_clues_summary"] else ""
             md_lines.append(
                 f"- **{sc['metric_name']}（{sc['scope_label']}）** {sc['base_period']} → {sc['target_period']}："
-                f"`{sc['base_value']}{sc['unit']}` → `{sc['target_value']}{sc['unit']}`（变化 `{sc['delta']}`，"
+                f"`{_reading(sc['base_value'], sc['unit'])}` → `{_reading(sc['target_value'], sc['unit'])}`（变化 `{_reading(sc['delta'])}`，"
                 f"可信态 `{sc['trust_level']}`{obs_tag}，最大贡献：{sc['top_contributor']}{ev_s}，详情：`{sc['link']}`）"
             )
 
@@ -833,7 +854,7 @@ async def build_weekly_report(
     md_lines.append("\n## 5. 数据质量问题汇总")
     if data_quality_issues:
         for dq in data_quality_issues:
-            md_lines.append(f"- `{dq['period']}` **{dq['watch_name']}** [`{dq['gate_status']}`]：{dq['reason']}")
+            md_lines.append(f"- `{dq['period']}` **{dq['watch_name']}**（{dq['scope_label']}） [`{dq['gate_status']}`]：{dq['reason']}")
     elif obs_rows:
         md_lines.append("- 本周期有效观察中没有数据质量阻断记录。")
     else:

@@ -44,11 +44,12 @@ async def test_weekly_last_page_and_download(watch_case, tmp_path, monkeypatch):
 
     @static.post("/test-only/next-day/" + first.id)
     async def publish_next_day():
-        from tests.test_monitoring_review_lifecycle import next_day
+        from tests.test_watch_gap_coverage import add_third_low_period
         async with SessionLocal() as session:
             before = await session.get(MetricIncident, first.id)
         assert before.resolution_state == "rejected" and before.latest_period == first.latest_period
-        await next_day(watch_case, 1, normal=False)
+        add_third_low_period(watch_case)
+        await watch_case.tick("2026-12-02", 14)
         async with SessionLocal() as session:
             after = await session.get(MetricIncident, first.id)
         assert after.latest_period == C

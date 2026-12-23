@@ -190,7 +190,7 @@ export function MonitoringWeeklyReportPage() {
                       {report.overall_changes.map((r, i) => (
                         <tr key={i}>
                           <td className="py-2.5 pr-3 font-medium text-fg">
-                            {String(r.watch_name)}
+                            {String(r.watch_name)} · {String(r.scope_label)}
                             <span className="ml-1.5 mono text-2xs text-faint">{String(r.metric_key)}</span>
                           </td>
                           <td className="py-2.5 pr-3 mono">{String(r.latest_period)}</td>
@@ -408,7 +408,7 @@ export function MonitoringWeeklyReportPage() {
                     <ReportRows label="数据质量问题" rows={report.data_quality_issues}>{(dq, idx) => (
                       <div key={idx} className="flex items-start justify-between gap-2 rounded border bg-elev/40 px-3 py-2">
                         <div>
-                          <span className="mono font-medium text-fg">{String(dq.period)}</span> · {String(dq.watch_name)}
+                          <span className="mono font-medium text-fg">{String(dq.period)}</span> · {String(dq.watch_name)} · {String(dq.scope_label)}
                           <p className="mt-0.5 text-dim">{String(dq.reason)}</p>
                         </div>
                         <GateBadge status={String(dq.gate_status)} />

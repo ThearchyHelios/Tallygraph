@@ -321,7 +321,7 @@ export function MonitoringBriefingPage() {
                             <GateBadge status={qa.gate_status} />
                           </div>
                         </div>
-                        <p className="mt-1 text-2xs leading-relaxed text-dim">{qa.reason}</p>
+                        <p className="mt-1 text-2xs leading-relaxed text-dim">{qa.scope_label} · {qa.reason}</p>
                       </div>
                     ))
                   )}

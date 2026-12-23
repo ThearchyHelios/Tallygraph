@@ -117,11 +117,16 @@ async def test_supervisor_export_counts_every_item(supervisor, watch_case, close
     assert not weekly["recurring_issues"]  # independent objects do not constitute recurrences
     assert weekly["summary_counts"] == {"open_incident_count": 1, "pending_review_count": 0, "followup_count": 1}
     assert len(weekly["data_quality_issues"]) == missing
+    assert {row["scope_label"] for row in weekly["data_quality_issues"]} == {f"line={i}" for i in range(missing)}
+    assert all(row["reason"] and row["scope_label"] for row in brief["quality_alerts"])
     assert weekly["overall_changes"][0]["quality_blocked_count"] == missing
     assert [item["incident_id"] for item in weekly["unresolved_items"]] == [first.id]
     export = await supervisor.get("reports/weekly?format=markdown")
     assert export.is_success
     for text in [weekly["markdown"], export.text]:
+        assert "None" not in text
+        for i in range(missing):
+            assert f"（line={i}）" in text
         assert f"**本周期异常事件**：{closed + 1} 条" in text
         assert f"**已恢复**：{closed} 条" in text
         assert "**待闭环/未复核**：1 条" in text

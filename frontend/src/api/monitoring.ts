@@ -769,6 +769,7 @@ export interface MonitoringBriefing {
     summary_title: string
   }>
   quality_alerts: Array<{
+    scope_label: string
     observation_id: string
     watch_id: string
     watch_name: string

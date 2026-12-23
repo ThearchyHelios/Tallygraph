@@ -24,6 +24,8 @@ try {
   await page.getByText(/显示 201–201/).waitFor()
   await button('数据质量问题下一页').click()
   await page.getByText(/数据质量问题共 21 条 · 显示 21–21/).waitFor()
+  await page.getByText(/修订复算 · line=\d+/).first().waitFor()
+  await page.getByText('该对象在本期没有可用读数').first().waitFor()
   const pending = page.getByRole('link', {name: /尚未恢复/})
   assert.equal(await pending.getAttribute('href'), '/monitoring/incidents/' + id)
   await page.screenshot({path: out + '/weekly.png', fullPage: true})
@@ -35,6 +37,8 @@ try {
   for (const text of ['**本周期异常事件**：201', '**待闭环/未复核**：1', '**数据质量问题**：21', id]) {
     assert(md.includes(text), text)
   }
+  assert.equal(new Set(md.match(/（line=\d+）/g)).size, 21)
+  assert(!md.includes('None'))
   await pending.click()
   await page.waitForURL(origin + '/monitoring/incidents/' + id)
   const timing = page.getByTestId('incident-timing')
