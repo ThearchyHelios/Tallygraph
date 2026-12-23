@@ -726,7 +726,7 @@ async function startDraft(page, { select = null, model = false, note = '' } = {}
     await page.locator('[data-catalog-draft]').first().click()
   }
   await draftBox(page).waitFor()
-  if (model) await draftBox(page).locator('[data-draft-model] input').check()
+  await draftBox(page).locator('[data-draft-model] input').setChecked(model)
   if (note) await draftBox(page).locator('[data-draft-note] textarea').fill(note)
   await page.locator('[data-draft-start]').click()
   return until(async () => (await draftPhase(page)) === 'running')
@@ -1006,9 +1006,14 @@ await section('数据目录 · 起草：设置与开始', async () => {
   check('起草范围默认是「已选的 3 张表」', await draftBox(page).locator('[data-draft-scope="selected"] input').isChecked()
         && (await draftBox(page).locator('[data-draft-scope="selected"]').innerText()).includes('已选的 3 张表'))
   check('……说明只发送表结构、不发送数据', (await draftBox(page).locator('[data-draft-model]').innerText()).includes('不发送数据'))
+  const useModel = draftBox(page).locator('[data-draft-model] input')
+  check('从已选表打开起草：默认勾选用模型，显示起草要求和补充说明', await useModel.isChecked()
+        && await draftBox(page).locator('[data-draft-guidance] textarea').isVisible()
+        && await draftBox(page).locator('[data-draft-note] textarea').isVisible())
+  await useModel.uncheck()
   check('没勾「用模型起草」：不显示起草要求和补充说明（只对模型有用）',
     await draftBox(page).locator('[data-draft-guidance], [data-draft-note]').count() === 0)
-  await draftBox(page).locator('[data-draft-model] input').check()
+  await useModel.check()
   const guidance = draftBox(page).locator('[data-draft-guidance] textarea')
   const note = draftBox(page).locator('[data-draft-note] textarea')
   check('勾上以后：起草要求显示数据源现在存的那一份，可以改', await guidance.inputValue().catch(() => '') === S1_GUIDANCE
@@ -1213,11 +1218,18 @@ await section('数据目录 · 起草：停止、后台继续与再打开', asyn
   await draftBox(page).waitFor()
   check('上一次停止了：设置阶段写明上一次的结果，可以点开看', (await draftText(page, '[data-draft-last]')).includes('已停止')
         && await draftBox(page).locator('[data-draft-last-open]').count() === 1, await draftText(page, '[data-draft-last]'))
+  const useModel = draftBox(page).locator('[data-draft-model] input')
+  check('从页头重新起草：默认勾选用模型', await useModel.isChecked())
+  await draftBox(page).locator('[data-draft-guidance] textarea').fill(GUIDANCE2)
+  await draftBox(page).locator('[data-draft-note] textarea').fill(DRAFT_NOTE)
+  await useModel.uncheck()
   await page.locator('[data-draft-start]').click()
   await until(async () => (await draftPhase(page)) === 'running')
   const job3 = state.jobs.at(-1)
   check('不用模型：请求的用模型为假，逐表不写段进度', lastBody(sent, /draft-jobs$/)?.use_model === false
         && await draftBox(page).locator('[data-draft-task-parts]').count() === 0)
+  check('……取消用模型后不保存起草要求，也不提交补充说明', count(sent, /^PUT .*catalog\/guidance$/) === 0
+        && !('note' in lastBody(sent, /draft-jobs$/)))
   await page.keyboard.press('Escape')
   check('按 Esc 关掉对话框也不停任务', await until(async () => (await draftBox(page).count()) === 0)
         && count(sent, new RegExp(`^POST .*draft-jobs/${job3.id}/cancel$`)) === 0)
@@ -1752,7 +1764,8 @@ await section('数据目录 · 起草：表结构里已经没有的表', async (
       && await tip.locator('[data-catalog-redraft]').count() === 1, await tipText())
   tOf('channels').missing = true
   // 起草另一张表：每张表起草完页面就重取清单；正在看的这张不在任务里，详情不重新载入
-  check('起草另一张表（不用模型）', await startDraft(page, { select: ['gates'] }))
+  check('起草另一张表（不用模型）', await startDraft(page, { select: ['gates'] })
+        && lastBody(sent, /draft-jobs$/)?.use_model === false)
   const job = state.jobs.at(-1)
   settle(state, job, 'gates', { added: 1 })
   finishJob(job)
