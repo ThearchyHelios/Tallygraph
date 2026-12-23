@@ -7,6 +7,7 @@ import {
 import { ApiError } from '../../api/http'
 import { DefinitionAssistant, AssistanceEvidence } from './DefinitionAssistant'
 import { Spinner } from '../../components/ui'
+import { useAtLeast, usePrincipal } from '../../store/auth'
 
 const names: Edits = {...guidance, ...ruleFields}
 const actions = {publish: '发布', submit: '提交建议', withdraw: '撤回', reject: '退回'}
@@ -55,6 +56,8 @@ export function DefinitionMaintenance({initial, sourceIds, onBack}: {
   initial: BusinessDefinition; sourceIds: string[]; onBack: (ref: string) => void
 }) {
   const [ref, setRef] = useState(initial.ref)
+  const principal = usePrincipal()
+  const canSuggest = useAtLeast('builder') || principal?.user_can_chat
   const [state, setState] = useState<Maintenance>()
   const [edits, setEdits] = useState<Edits>({})
   const [message, setMessage] = useState('')
@@ -176,8 +179,8 @@ export function DefinitionMaintenance({initial, sourceIds, onBack}: {
               </>}
             </div>
           </div>)}
-          <DefinitionAssistant state={state} sourceIds={sourceIds} suggestion={suggestion} message={message} setMessage={setMessage}
-            receive={receive} adopted={adopted} adopt={adopt} discard={discard} setBusy={setBusy}/>
+          {canSuggest && <DefinitionAssistant state={state} sourceIds={sourceIds} suggestion={suggestion} message={message} setMessage={setMessage}
+            receive={receive} adopted={adopted} adopt={adopt} discard={discard} setBusy={setBusy}/>}
           <p className="font-semibold">{state.can_publish ? '维护业务说明' : '提出修改建议'}</p>
           <div className="grid gap-3 sm:grid-cols-2">
             {(Object.keys(guidance) as (keyof typeof guidance)[]).map(k => (

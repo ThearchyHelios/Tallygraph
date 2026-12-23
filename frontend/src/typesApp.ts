@@ -21,6 +21,7 @@ export interface Principal {
   verified: boolean
   /** 开登录后 user 角色能不能问数据（Q2，管理员开关） */
   user_can_chat?: boolean
+  can_review_definitions?: boolean
   /**
    * 管理员开没开「使用者可以建个人应用」（设置 apps.user_personal_apps）。使用者读不到
    * 设置，开关随认人、登录接口一起给（服务端 api/auth.principal_full）；老服务端不给时按关

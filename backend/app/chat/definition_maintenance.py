@@ -243,6 +243,9 @@ async def handle(session: AsyncSession, req: Request, actor: str | None) -> dict
 async def _decide(session: AsyncSession, req: Request, actor: str | None) -> dict:
     principal = deps.current_principal()
     editor = resolve_modeling_role(principal) in {"domain_owner", "builder"}
+    if (deps.restricted() and not deps.user_can_chat()
+            and (req.action == "suggest" or req.suggestion_id or req.adopted)):
+        raise HTTPException(403, "当前未开放问数助手，可以人工审核和维护业务说明。")
     entry = await _resolve(session, req)
     if req.action == "suggest":
         from app.chat.definition_suggestions import recommend

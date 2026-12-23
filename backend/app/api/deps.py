@@ -381,6 +381,15 @@ async def _evidence_scope(conn: HTTPConnection) -> None:
         raise _forbidden()
 
 
+def independent_reviewer(principal: Principal) -> bool:
+    """A named business reviewer may maintain guidance within existing data grants."""
+    if not principal.verified or principal.via != "session" or principal.role != "user":
+        return False
+    from app.modeling.publisher import resolve_modeling_role
+
+    return resolve_modeling_role(principal) == "domain_owner"
+
+
 async def _chat_scope(conn: HTTPConnection) -> None:
     """问数据和助手（对话、生成）：builder 及以上；user 角色要管理员开了问数据（Q2），而且只给问数据用得到的那几个接口。
     对话按人隔离（只看得到、只改得动自己建的）在 api/conversations.py 里按对话判（ensure_conversation_access）。"""
@@ -390,6 +399,9 @@ async def _chat_scope(conn: HTTPConnection) -> None:
     ensure_role("user")
     path = conn.url.path.rstrip("/")
     method = conn.scope.get("method", "GET")
+    if (method == "POST" and path in {"/api/chat/definitions", "/api/chat/definitions/maintenance"}
+            and independent_reviewer(principal)):
+        return
     if user_can_chat() and (path.startswith(_CHAT_PREFIXES) or (method, path) in _CHAT_ROUTES):
         return
     raise CodedHTTPException(403, "没有权限：问数据和助手需要搭建者及以上的角色，或由管理员为使用者开启问数据",

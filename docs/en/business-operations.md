@@ -21,3 +21,9 @@ Readers see authorized descriptions. Recheck scope before sharing. Maintainers c
 When editing an independent metric, add another period after the first ledger sample. A dated metric accepts up to twelve distinct date ranges. An undated metric uses one overall value. Dates can be reused, but enter fresh expectations from an independent source. Guidance-only changes require no calculation.
 
 Enter an incorrect second expectation and check that publication is blocked with the failing sample identified. Correct it and compare old, new and expected values for every range. Confirmation reruns all samples. Changed periods, dependencies or source data may require another review. Reversals also require values for the restored rule. Existing single-period records remain readable.
+
+## Reviewing guidance without chat access
+
+A signed-in, verified business owner can review guidance for authorized metrics when chat is disabled. This does not enable AI suggestions, chat, formula edits or any additional data grants. Personal access keys and ordinary users do not inherit review rights.
+
+Check with a designated owner, an ordinary user and a user whose access has been revoked. The server rechecks the role and data access on submission, including from an open page.
