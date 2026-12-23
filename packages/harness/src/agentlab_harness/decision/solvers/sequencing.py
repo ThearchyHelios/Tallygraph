@@ -259,6 +259,7 @@ def _solve_cp_sat(
 
     durs = [max(1, int(round(j["duration_hours"] * _SCALE))) for j in jobs]
     dues = [max(0, int(round(j["due_hour"] * _SCALE))) for j in jobs]
+    on_time_limits = dues.copy()
     weights_int = [max(1, int(round(j["weight"] * 10))) if weighted else 10 for j in jobs]
     families = [j["family"] for j in jobs]
 
@@ -277,6 +278,7 @@ def _solve_cp_sat(
         if enforce_hard_deadlines and jobs[j]["hard_deadline_hour"] is not None:
             dl_scaled = int(round(float(jobs[j]["hard_deadline_hour"]) * _SCALE))
             model.Add(job_ends[j] <= dl_scaled)
+            on_time_limits[j] = min(dues[j], dl_scaled)
         if max_tardiness_limit is not None:
             model.Add(tardiness[j] <= int(round(max(0.0, max_tardiness_limit) * _SCALE)))
 
@@ -358,10 +360,17 @@ def _solve_cp_sat(
     solver.parameters.max_time_in_seconds = layer1_budget
     solver.parameters.random_seed = int(seed)
     solver.parameters.num_search_workers = 1
-    # 换型回路包含成对的布尔变量。短时限下逐个试探它们会在检查热启动解之前
-    # 耗完预算。保留约束、预处理和最优性证明，只跳过这项可选的预处理。
+    # 短时限下逐个试探换型回路的布尔变量可能在检查热启动解前耗完预算。
     if layer1_budget <= 1.0:
         solver.parameters.cp_model_probing_level = 0
+        # 延误非负。提示若能按时完成全部工单，线性松弛无法进一步提升零下界。
+        # 让 CP-SAT 直接核验分配、换型和截止期。第二层仍独立优化换型和完工时间。
+        if enforce_hard_deadlines and len(greedy) == n_jobs and all(
+            (j, line) in pres and start + durs[j] <= on_time_limits[j]
+            for j, (line, start) in greedy.items()
+        ):
+            solver.parameters.cp_model_presolve = False
+            solver.parameters.linearization_level = 0
 
     status = solver.Solve(model)
     status_name = solver.StatusName(status)

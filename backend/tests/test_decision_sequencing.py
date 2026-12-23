@@ -124,14 +124,25 @@ async def test_sequencing_30_jobs_3_lines_reports_gap_and_is_reproducible(tmp_pa
 
 def test_short_solve_reaches_a_valid_schedule_with_limited_search_work(monkeypatch):
     """用确定性工作量重现短时限下的 CPU 竞争。仍由真正的求解器检查约束、计算下界。"""
+    _check_short_solve(monkeypatch, 0.15)
+
+
+def test_prove_zero_tardiness_even_when_search_work_is_scarce(monkeypatch):
+    _check_short_solve(monkeypatch, 0.01)
+
+
+def _check_short_solve(monkeypatch, work_limit):
     from ortools.sat.python import cp_model
     from agentlab_harness.decision.solvers import sequencing
 
     solve = cp_model.CpSolver.Solve
+    proofs = []
 
     def bounded(self, model):
-        self.parameters.max_deterministic_time = 0.15
-        return solve(self, model)
+        self.parameters.max_deterministic_time = work_limit
+        status = solve(self, model)
+        proofs.append((status, self.ObjectiveValue(), self.BestObjectiveBound()))
+        return status
 
     monkeypatch.setattr(cp_model.CpSolver, "Solve", bounded)
     jobs_json, lines_json = _build_30_jobs_fixture()
@@ -140,6 +151,7 @@ def test_short_solve_reaches_a_valid_schedule_with_limited_search_work(monkeypat
         jobs, lines, changeover_hours=1.0, weighted=True, max_tardiness_limit=40,
         vip_tardiness_limit=15, seed=7, time_limit_s=0.825,
     )
+    assert proofs[0] == (cp_model.OPTIMAL, 0, 0)
     assert result["solver_status"] == "OPTIMAL"
     assert result["objective_value"] == result["best_bound"] == result["optimality_gap_pct"] == 0
     by_id = {j["job_id"]: j for j in jobs}
@@ -156,6 +168,71 @@ def test_short_solve_reaches_a_valid_schedule_with_limited_search_work(monkeypat
             setup = 1 if last["family"] != job["family"] else 0
             assert task["start_hour"] >= last["end_hour"] + setup
         previous[line] = task
+
+
+@pytest.fixture
+def search_settings(monkeypatch):
+    from ortools.sat.python import cp_model
+
+    solve = cp_model.CpSolver.Solve
+    default = cp_model.CpSolver().parameters
+    settings = []
+
+    def observe(self, model):
+        settings.append((self.parameters.cp_model_presolve, self.parameters.linearization_level))
+        return solve(self, model)
+
+    monkeypatch.setattr(cp_model.CpSolver, "Solve", observe)
+    return settings, (default.cp_model_presolve, default.linearization_level)
+
+
+def test_setup_optimization_preserves_tardiness_bounds_and_is_repeatable(search_settings):
+    from agentlab_harness.decision.solvers import sequencing
+
+    settings, normal = search_settings
+    jobs, lines = sequencing._normalize_jobs_and_lines({"lines": ["L"], "jobs": [
+        {"job_id": str(i), "duration_hours": 1, "due_hour": 5 + i, "family": family}
+        for i, family in enumerate("ABA")
+    ]})
+    # The greedy A-B-A order meets every due date but has an avoidable setup.
+    schedules = []
+    for seconds in (0.825, 0.825, 2.0):
+        settings.clear()
+        result = sequencing._solve_cp_sat(
+            jobs, lines, changeover_hours=1, weighted=True, max_tardiness_limit=0,
+            vip_tardiness_limit=0, seed=7, time_limit_s=seconds,
+        )
+        assert settings == [(False, 0) if seconds < 1 else normal, normal]
+        assert result["solver_status"] == "OPTIMAL"
+        assert result["objective_value"] == result["best_bound"] == result["optimality_gap_pct"] == 0
+        assert result["metrics"]["total_changeover_hours"] == 1 and result["metrics"]["makespan_hours"] == 4
+        schedules.append(result["tasks"])
+    assert schedules[0] == schedules[1]
+
+
+@pytest.mark.parametrize("due,deadline,overall,vip,feasible", [
+    (1, 5, 2, 2, True), (1, 5, 1.9, 2, False), (1, 5, 2, 1.9, False), (8, 2, 2, 2, False),
+])
+def test_late_hint_keeps_regular_search_and_all_constraints(search_settings, due, deadline, overall, vip, feasible):
+    from agentlab_harness.decision.solvers import sequencing
+
+    settings, normal = search_settings
+    jobs, lines = sequencing._normalize_jobs_and_lines({"lines": ["L"], "jobs": [{
+        "job_id": "A", "duration_hours": 3, "due_hour": due, "weight": 2.5,
+        "is_vip": True, "hard_deadline_hour": deadline,
+    }]})
+    result = sequencing._solve_cp_sat(
+        jobs, lines, changeover_hours=1, weighted=True, max_tardiness_limit=overall,
+        vip_tardiness_limit=vip, seed=7, time_limit_s=0.825,
+    )
+    assert settings[0] == normal
+    assert result["feasible_cp"] is feasible
+    if feasible:
+        assert result["solver_status"] == "OPTIMAL"
+        assert result["objective_value"] == result["best_bound"] == 5 and result["optimality_gap_pct"] == 0
+    else:
+        assert result["solver_status"] == "INFEASIBLE" and not result["tasks"]
+        assert result["objective_value"] is result["best_bound"] is result["optimality_gap_pct"] is None
 
 
 @pytest.mark.asyncio
