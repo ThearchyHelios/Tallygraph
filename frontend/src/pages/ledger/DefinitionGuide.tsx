@@ -2,16 +2,18 @@ import { useEffect, useState } from 'react'
 import { BookOpen, Check, ChevronLeft, Search } from 'lucide-react'
 import clsx from 'clsx'
 import { businessDefinitions, type BusinessDefinition, type DefinitionSummary } from '../../api/businessDefinitions'
+import { DefinitionMaintenance } from './DefinitionMaintenance'
 import { Modal, Spinner } from '../../components/ui'
 
 const fields = [
   ['inclusion', '哪些记录计入'], ['subject', '统计对象'], ['calculation', '计算方式'], ['unit', '单位'],
   ['date_basis', '日期依据'], ['calendar', '提问日期与切日'], ['grain', '统计粒度'], ['dimensions', '可按什么细分'],
-  ['definition', '业务说明与用途'], ['source', '数据来源'], ['owner', '负责人'], ['notes', '使用说明'],
+  ['definition', '业务说明与用途'], ['inclusions', '适用场景'], ['exclusions', '不适用场景'],
+  ['example', '正例'], ['counterexample', '反例'], ['original_definition', '原有说明'], ['original_owner', '原有负责人'], ['source', '数据来源'], ['owner', '负责人'], ['notes', '使用说明'],
 ] as const
 
-export function definitionLabel(d: Pick<DefinitionSummary, 'kind' | 'caption' | 'edition'>) {
-  return (d.kind === 'published' ? '已发布口径' : '独立指标') + (d.caption ? ' · ' + d.caption : '') + ' · 版本 ' + d.edition
+export function definitionLabel(d: Pick<DefinitionSummary, 'kind' | 'caption' | 'edition' | 'revision_number'>) {
+  return (d.kind === 'published' ? '已发布口径' : '独立指标') + (d.caption ? ' · ' + d.caption : '') + ' · 版本 ' + d.edition + (d.revision_number ? ' · 修订 ' + d.revision_number : '')
 }
 
 export function DefinitionComparison({ items, compact = false }: { items: BusinessDefinition[]; compact?: boolean }) {
@@ -22,7 +24,7 @@ export function DefinitionComparison({ items, compact = false }: { items: Busine
     const values = items.map(d => Array.isArray(d[key]) ? d[key].join('、') : d[key])
     const changed = comparing && new Set(values).size > 1
     return { key, label, values, changed, incomplete: values.some(v => !v) }
-  }).filter(row => row.key !== 'notes' || row.values.some(Boolean))
+  }).filter(row => !['inclusions','exclusions','example','counterexample','original_definition','original_owner','notes'].includes(row.key) || row.values.some(Boolean))
   const changes = rows.filter(r => r.changed && !r.incomplete)
   const missing = rows.some(r => r.incomplete && r.key !== 'notes')
   return (
@@ -152,6 +154,7 @@ function GuideContents({ sourceIds, initial, onChoose }: {
   const [details, setDetails] = useState<BusinessDefinition[]>()
   const [failed, setFailed] = useState(false)
   const [reload, setReload] = useState(0)
+  const [editing, setEditing] = useState(false)
   const [reading, setReading] = useState<string[]>()
 
   useEffect(() => {
@@ -186,9 +189,18 @@ function GuideContents({ sourceIds, initial, onChoose }: {
     </div>
   )
   if (reading ? !details : !index) return <div className="flex items-center gap-2 p-5 text-sm" role="status"><Spinner size={14} />正在核对可用口径…</div>
+  if (editing && details) return (
+    <DefinitionMaintenance sourceIds={sourceIds} initial={details[0]} onBack={ref => {
+      setEditing(false)
+      setDetails(undefined)
+      setReading([ref])
+    }} />
+  )
   if (reading && details) return (
     <>
       <button className="btn btn-xs mb-3" type="button" onClick={back}><ChevronLeft size={13} />返回目录</button>
+      {details.length === 1 && <button className="btn btn-xs mb-3 ml-2" type="button"
+        onClick={() => setEditing(true)}>维护口径</button>}
       <DefinitionComparison items={details} />
       {onChoose && (
         <div className="mt-3 space-y-2 text-xs">
@@ -238,7 +250,7 @@ function GuideContents({ sourceIds, initial, onChoose }: {
                 {active && <Check size={12} aria-hidden />}
               </span>
               <span className="min-w-0 break-words">
-                <span className="block font-medium">{d.name}{d.unit && '（' + d.unit + '）'}</span>
+                <span className="block font-medium">{d.pending && <span className="mr-2 text-[var(--accent)]">待审核</span>}{d.name}{d.unit && '（' + d.unit + '）'}</span>
                 <span className="mt-0.5 block text-dim">{definitionLabel(d)}{d.aliases.length > 0 && ' · 又称' + d.aliases.join('、')}</span>
               </span>
             </button>

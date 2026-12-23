@@ -402,6 +402,7 @@ _CHAT_PREFIXES = ("/api/conversations", "/api/chat/turns")
 #: （GET /api/datasources/names，只有名字、说明和种类，不含连接信息）
 _CHAT_ROUTES = frozenset({("POST", "/api/copilot/generate-stream"), ("GET", "/api/copilot/model"),
                           ("POST", "/api/chat/definitions"),
+                          ("POST", "/api/chat/definitions/maintenance"),
                           ("GET", "/api/datasources/names")})
 
 run_scope = Depends(_run_scope)

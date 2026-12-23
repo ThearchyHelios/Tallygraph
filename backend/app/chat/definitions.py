@@ -6,12 +6,14 @@ from typing import Any, Sequence
 
 from fastapi import HTTPException
 from pydantic import ValidationError
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
 from app.apps import access, versions
 from app.chat.metric_choice import named_groups, visible_metrics
 from app.core.artifact_store import canonical_json, content_hash
+from app.db.models import AuditEvent
 from app.db.models_metrics import SemanticMetric
 from app.ledger import business_definition as business, descriptor, nlchange, semantic
 
@@ -28,10 +30,26 @@ class Entry:
     metric: SemanticMetric | None = None
     published: tuple[str, str, str] | None = None
 
+    publication: AuditEvent | None = None
+
+    @property
+    def subject_id(self) -> str:
+        return content_hash(canonical_json(["business_definition", self.revision[0]]))
+
+    @property
+    def native_ref(self) -> str:
+        return content_hash(canonical_json(self.revision))
+
+    @property
+    def overrides(self) -> dict[str, str]:
+        return self.publication.data["after"] if self.publication else {}
+
     @property
     def ref(self) -> str:
         # Opaque selector, never an authorization token. Resolve it against live grants on every read.
-        return content_hash(canonical_json(self.revision))
+        if self.publication:
+            return content_hash(canonical_json([self.revision, self.publication.id]))
+        return self.native_ref
 
     def summary(self) -> dict[str, Any]:
         return {
@@ -39,6 +57,7 @@ class Entry:
             "kind": "metric" if self.metric else "published", "unit": self.unit,
             "aliases": list(dict.fromkeys(a for a in self.aliases if a and a != self.name)),
             "edition": str(self.revision[1]),
+            "revision_number": self.publication.data["number"] if self.publication else 0,
         }
 
     async def detail(self, session: AsyncSession) -> dict[str, Any]:
@@ -55,7 +74,27 @@ class Entry:
         fields = ("definition", "calculation", "subject", "inclusion", "date_basis", "calendar", "grain",
                   "source", "owner", "dimensions", "notes")
         return {**self.summary(), **{key: data[key] for key in fields},
+                **{f"original_{k}": data[k] for k in ("definition", "owner") if k in self.overrides},
+                **self.overrides,
                 "unit": data["unit"] or self.unit, "edition": data["version"] or str(self.revision[1])}
+
+
+async def _attach(session: AsyncSession, entries: list[Entry]) -> list[Entry]:
+    # Only the head applies. An external change to the underlying revision requires fresh review.
+    if not entries:
+        return entries
+    events = AuditEvent
+    by_id = {e.subject_id: e for e in entries}
+    heads = select(events.id, func.row_number().over(
+        partition_by=events.subject_id, order_by=(events.at.desc(), events.id.desc())
+    ).label("pos")).where(events.subject_kind == "business_definition",
+                         events.action == "definition.publish", events.subject_id.in_(by_id)).subquery()
+    rows = await session.scalars(select(events).join(heads, events.id == heads.c.id).where(heads.c.pos == 1))
+    for event in rows:
+        entry = by_id[event.subject_id]
+        if event.data["native_ref"] == entry.native_ref:
+            entry.publication = event
+    return entries
 
 
 async def directory(session: AsyncSession, source_ids: Sequence[str]) -> list[Entry]:
@@ -69,7 +108,7 @@ async def directory(session: AsyncSession, source_ids: Sequence[str]) -> list[En
                                  [clean(a) for a in m.aliases or []], clean(m.unit), metric=m))
     allowed = await access.usable_calibers(session, deps.current_principal()) if deps.restricted() else None
     if allowed is not None and not allowed:
-        return entries
+        return await _attach(session, entries)
     tools = {f"db_query__{name}" for name in sources.values()} if source_ids else None
     for card in await nlchange.scoped_cards(session, tools):
         if allowed is not None and (card["workflow_id"], card["version"]) not in allowed:
@@ -92,13 +131,16 @@ async def directory(session: AsyncSession, source_ids: Sequence[str]) -> list[En
                 [clean(a) for a in aliases], clean(item.get("unit")),
                 published=(card["workflow_id"], card["card_id"], str(item["id"])),
             ))
-    return entries
+    return await _attach(session, entries)
 
 
 async def read(session: AsyncSession, source_ids: Sequence[str], refs: Sequence[str]) -> list[dict[str, Any]]:
     entries = await directory(session, source_ids)
     if not refs:
-        return [e.summary() for e in sorted(entries, key=lambda e: (e.name, e.label, e.ref))]
+        from app.chat.definition_maintenance import awaiting_review
+        pending_refs = await awaiting_review(session, entries)
+        return [{**e.summary(), "pending": e.ref in pending_refs}
+                for e in sorted(entries, key=lambda e: (e.name, e.label, e.ref))]
     chosen = {entry.ref: entry for entry in entries}
     if len(set(refs)) != len(refs) or any(ref not in chosen for ref in refs):
         raise HTTPException(409, UNAVAILABLE)

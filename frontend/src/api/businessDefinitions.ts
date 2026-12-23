@@ -8,9 +8,17 @@ export type DefinitionSummary = {
   aliases: string[]
   unit: string
   edition: string
+  revision_number?: number
+  pending?: boolean
 }
 
 export type BusinessDefinition = DefinitionSummary & {
+  original_definition?: string
+  original_owner?: string
+  inclusions?: string
+  exclusions?: string
+  example?: string
+  counterexample?: string
   definition: string
   calculation: string
   subject: string
@@ -30,4 +38,30 @@ export const businessDefinitions = {
   index: (datasource_ids: string[]) => post<{ items: DefinitionSummary[] }>('/chat/definitions', { datasource_ids }),
   describe: (datasource_ids: string[], refs: string[]) =>
     post<{ items: BusinessDefinition[] }>('/chat/definitions', { datasource_ids, refs }),
+}
+
+export const guidance = {
+  definition: '业务用途', owner: '业务负责人', inclusions: '适用场景', exclusions: '不适用场景',
+  example: '正例', counterexample: '反例',
+}
+export type Edits = Record<string, string>
+export type Changes = Record<string, {before: string; after: string}>
+export type Decision = {
+  id: string; action: 'publish' | 'withdraw' | 'submit' | 'reject'
+  at: string; actor: string | null; verified: boolean; mine: boolean; can_restore?: boolean; number?: number; edition?: string
+  reason: string; delta?: Changes; proposal_id?: string; restore_id?: string
+}
+export type Maintenance = {
+  current: BusinessDefinition; can_publish: boolean; pending: Decision[]; history: Decision[]; restore_id: string
+}
+export type Preview = {
+  receipt: string; delta: Changes; reason: string
+  impact: {scope: string; watches?: number; plans?: number; metrics?: number; pinned?: number;
+    answers?: number; exports?: number; schedules?: number; apps?: number; truncated?: boolean}
+}
+export type Draft = {
+  changes?: Edits; reason?: string; proposal_id?: string; restore_id?: string; receipt?: string
+}
+export function maintain<T>(ref: string, datasource_ids: string[], action: string, draft: Draft = {}) {
+  return post<T>('/chat/definitions/maintenance', {ref, datasource_ids, action, ...draft})
 }
