@@ -38,8 +38,7 @@ def another_low_day(case):
         ])
 
 
-@pytest.mark.parametrize("outage", [False, pytest.param(True, marks=pytest.mark.xfail(
-    strict=True, raises=AssertionError, reason="M10.3.1 missed check"))])
+@pytest.mark.parametrize("outage", [False, True])
 async def test_resume_preserves_streak(supervisor, watch_case, outage):
     another_low_day(watch_case)
     if not outage:

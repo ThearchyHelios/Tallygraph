@@ -129,6 +129,28 @@ export interface WatchHealth {
   next_check_at: string | null
   last_checked_at: string | null
   healthy: boolean
+  schedule_coverage?: {
+    state: 'complete' | 'waiting' | 'paused' | 'disabled' | 'pending' | 'checking' | 'failed' | 'incomplete'
+    version: number | null
+    last_period: string | null
+    pending_from: string | null
+    pending_due_at: string | null
+    backfilled_periods: number
+    skipped_periods: number
+    missing_records: number
+    total_records: number
+    error: string
+    items: Array<{
+      period: string
+      scope_hash: string
+      scope_label: string
+      due_at: string
+      checked_at: string | null
+      kind: 'scheduled' | 'gap_backfill' | 'skipped' | 'incomplete'
+      gate_status: string | null
+      reason: string
+    }>
+  }
   definition_drifted: boolean
   last_error: string | null
   total_observations: number

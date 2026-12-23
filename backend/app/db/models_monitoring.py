@@ -129,6 +129,36 @@ class MetricWatch(Base, TimestampMixin):
     last_error: Mapped[str | None] = mapped_column(Text, default=None)
 
 
+class MetricScheduleProgress(Base):
+    """当前排期的短租约与最近一次检查进度，旧任务沿用原 next_check_at 起点。"""
+
+    __tablename__ = "metric_schedule_progress"
+
+    watch_id: Mapped[str] = mapped_column(ForeignKey("metric_watches.id", ondelete="CASCADE"), primary_key=True)
+    version: Mapped[int] = mapped_column(Integer)
+    token: Mapped[str] = mapped_column(String(32), default="")
+    lease_until: Mapped[datetime | None] = mapped_column(UTCDateTime, default=None)
+    as_of: Mapped[datetime] = mapped_column(UTCDateTime)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    error: Mapped[str] = mapped_column(Text, default="")
+
+
+class MetricSchedulePeriod(Base):
+    """应检账本。按版本、业务期和对象保留原始排期，读数修订不覆盖首次检查时间。"""
+
+    __tablename__ = "metric_schedule_periods"
+
+    watch_id: Mapped[str] = mapped_column(ForeignKey("metric_watches.id", ondelete="CASCADE"), primary_key=True)
+    version: Mapped[int] = mapped_column(Integer, primary_key=True)
+    period_end: Mapped[str] = mapped_column(String(32), primary_key=True)
+    scope_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    scope_label: Mapped[str] = mapped_column(Text, default="")
+    due_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    checked_at: Mapped[datetime | None] = mapped_column(UTCDateTime, default=None)
+    kind: Mapped[str] = mapped_column(String(24))  # scheduled | gap_backfill | skipped | incomplete
+    reason: Mapped[str] = mapped_column(Text, default="")
+
+
 class MetricWatchVersion(Base):
     """不可变监控配置版本：冻结指标口径指纹、作用域、规则、预算、执行主体引用与通知策略。"""
 

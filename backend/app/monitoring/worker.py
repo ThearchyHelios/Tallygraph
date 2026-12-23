@@ -65,7 +65,8 @@ from app.monitoring.observation_history import checkpoint_cascade, later_periods
 from app.monitoring.policy import SeriesPoint
 from app.monitoring.quality import _canonical_sha256, snapshot_metric_definition
 from app.monitoring.replay import fetch_metric_series
-from app.monitoring.store import _compute_next_check_at, serialize_observation
+from app.monitoring.schedule_coverage import ScheduleClaim, check_claim, due_watches, run_claim
+from app.monitoring.store import serialize_observation
 from app.monitoring.subjects import (
     SubjectSpec,
     extract_monitoring_target,
@@ -196,6 +197,7 @@ async def _record_blocked_gate_observation(
         gate_status=gate_status,
     )
     await lock_watch(session, watch)
+    await check_claim(session, watch.id)
     revision = await publish_observation(
         session, watch, now=now, error=clean_err,
         id=new_id(),
@@ -320,6 +322,8 @@ async def execute_watch_check(
     all_entities = await list_entities(session)
     cur_snap = snapshot_metric_definition(metric, entities=all_entities, timezone_name=ver.timezone)
     if cur_snap.definition_hash != ver.definition_hash:
+        await lock_watch(session, watch)
+        await check_claim(session, watch.id)
         watch.state = "paused"
         watch.next_check_at = None
         watch.last_error = (
@@ -447,6 +451,7 @@ async def execute_watch_check(
         # Per-object only watches have no such aggregate slot on success.
         if not any(subject.is_overall for subject in subj_info["subjects"]):
             await lock_watch(session, watch)
+            await check_claim(session, watch.id)
             await session.execute(
                 update(MetricObservation)
                 .where(
@@ -522,6 +527,7 @@ async def execute_watch_check(
             "version": ver.version,
             "period": eff_period,
             "subject_count": len(subject_results),
+            "subjects_truncated": subj_info["truncated"],
             "overall_result": overall_result,
             "subject_results": subject_results,
             "triggered_subjects": triggered_subjects,
@@ -590,8 +596,13 @@ async def execute_watch_check(
     )
     prev_obs = await session.scalar(previous_stmt)
 
-    # Optional bounded gap backfill when requested (rebuilds accurate streak after scheduler outage/pause)
-    should_backfill = (backfill_missing_periods or bool(r_cfg.get("auto_backfill_gaps", False))) and _cascade_depth == 0
+    # Scheduled runs follow actual due fires. Never infer extra dates across
+    # pauses / version switches from a previous observation.
+    should_backfill = (
+        "metric_schedule_claim" not in session.info
+        and (backfill_missing_periods or bool(r_cfg.get("auto_backfill_gaps", False)))
+        and _cascade_depth == 0
+    )
     if should_backfill and prev_obs is not None:
         cal_policy = extract_full_calendar_policy(r_cfg, b_cfg, calendar_ref=ver.calendar_ref)
         inter = iter_intermediate_periods(prev_obs.period_end, eff_period, ver.grain or "day")
@@ -714,6 +725,7 @@ async def execute_watch_check(
     # transaction and reject an obsolete predecessor rather than merging
     # streaks computed against different revisions.
     await lock_watch(session, watch)
+    await check_claim(session, watch.id)
     current_prev = await session.scalar(previous_stmt)
     if (current_prev.id if current_prev else None) != (prev_obs.id if prev_obs else None):
         await session.rollback()
@@ -808,7 +820,7 @@ async def execute_watch_check(
             eval_res=eval_res,
             actor=actor_label,
         )
-        if incident is not None:
+        if incident is not None and trigger_kind != "gap_backfill":
             notify_decision = await evaluate_and_dispatch_notification(
                 session,
                 watch=watch,
@@ -1222,7 +1234,7 @@ async def process_claimed_observation(
             diagnosis_report=diagnosis_report,
             actor="monitoring_worker",
         )
-        if obs.diagnosis_status == "completed":
+        if obs.diagnosis_status == "completed" and obs.trigger_kind != "gap_backfill":
             notify_dec = await evaluate_and_dispatch_notification(
                 session,
                 watch=watch,
@@ -1252,23 +1264,6 @@ async def process_claimed_observation(
 # ---------------------------------------------------------------------------
 
 
-async def _claim_due_watch(watch_id: str, claimed_at: datetime, upcoming: datetime | None) -> bool:
-    """Atomic CAS schedule advance on `metric_watches.next_check_at` (multi-process safe)."""
-    async with SessionLocal() as session:
-        res = await session.execute(
-            update(MetricWatch)
-            .where(
-                MetricWatch.id == watch_id,
-                MetricWatch.state.in_(("shadow", "active")),
-                MetricWatch.next_check_at == claimed_at,
-            )
-            .values(next_check_at=upcoming, updated_at=MetricWatch.updated_at)
-            .execution_options(synchronize_session=False)
-        )
-        await session.commit()
-        return res.rowcount == 1
-
-
 async def monitoring_scheduler_tick(now: datetime | None = None) -> list[str]:
     """One scheduler tick for continuous metric watches (plugged into `app.scheduler.loop.process_due`).
 
@@ -1281,61 +1276,20 @@ async def monitoring_scheduler_tick(now: datetime | None = None) -> list[str]:
 
     # 1. Cron-scheduled watches
     async with SessionLocal() as session:
-        due_watches = (
-            await session.execute(
-                select(MetricWatch.id, MetricWatch.next_check_at, MetricWatch.active_version)
-                .where(
-                    MetricWatch.state.in_(("shadow", "active")),
-                    MetricWatch.next_check_at.is_not(None),
-                    MetricWatch.next_check_at <= ref_now,
-                )
-                .order_by(MetricWatch.next_check_at.asc())
-                .limit(25)
-            )
-        ).all()
-
-    for wid, claimed_at, active_ver in due_watches:
+        due = (await session.execute(due_watches(ref_now))).all()
+    for wid, version, revision, due_at in due:
+        claim = ScheduleClaim(wid, version, revision, new_id(), ref_now)
         try:
-            async with SessionLocal() as session:
-                ver = (
-                    await session.execute(
-                        select(MetricWatchVersion).where(
-                            MetricWatchVersion.watch_id == wid,
-                            MetricWatchVersion.version == active_ver,
-                        )
-                    )
-                ).scalar_one_or_none()
-                upcoming = (
-                    _compute_next_check_at(
-                        ver.schedule_config,
-                        ver.timezone,
-                        now=ref_now,
-                        rule_config=ver.rule_config,
-                        baseline_config=ver.baseline_config,
-                        calendar_ref=ver.calendar_ref or "",
-                        calendar_tags=ver.calendar_tags or {},
-                    )
-                    if ver is not None
-                    else None
-                )
-            if not await _claim_due_watch(wid, claimed_at, upcoming):
+            if not await claim.acquire(due_at):
                 continue
-            async with SessionLocal() as session:
-                await asyncio.wait_for(
-                    execute_watch_check(
-                        session,
-                        watch_id=wid,
-                        _expected_version=active_ver,
-                        trigger_kind="scheduled",
-                        trigger_ref=f"cron:{claimed_at.isoformat()}",
-                        as_of_dt=ref_now,
-                        run_diagnosis_inline=False,  # Decoupled: picked up immediately by claim step below
-                    ),
-                    timeout=45.0,
-                )
-                handled.append(f"watch:{wid}")
+            await asyncio.wait_for(run_claim(claim, due_at, execute_watch_check), timeout=45.0)
+            handled.append(f"watch:{wid}")
         except Exception:  # noqa: BLE001 - single watch error never halts scheduler loop
             logger.exception("指标监控任务 %s 定时检查失败", wid)
+            try:
+                await claim.fail()
+            except Exception:  # noqa: BLE001 - an expired lease will allow takeover
+                logger.exception("指标监控任务 %s 保存调度中断状态失败", wid)
 
     # 2. Consume a bounded page of matching data changes for active watch versions.
     handled.extend(await consume_data_events(ref_now, execute_watch_check))

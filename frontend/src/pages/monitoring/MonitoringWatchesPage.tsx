@@ -34,6 +34,54 @@ import { MonitoringLayout } from './MonitoringLayout'
 import { GateBadge, TrustBadge, WatchStateBadge } from './MonitoringCharts'
 import { BusinessScopePicker } from './BusinessScopePicker'
 
+const coverageState = {
+  complete: '排期已查完', waiting: '等待首次调度', paused: '已暂停排期', disabled: '未设定时检查',
+  pending: '有待补查周期', checking: '正在检查', failed: '排期检查中断', incomplete: '存在未查对象',
+}
+
+function ScheduleCoverage({ coverage }: { coverage: NonNullable<WatchHealth['schedule_coverage']> }) {
+  return (
+    <div className="mt-3 border-t pt-2 text-2xs">
+      <div className="flex flex-wrap gap-2 text-dim">
+        <b className="text-fg">{coverageState[coverage.state]}</b>
+        {coverage.last_period && <span>最近检查期 {coverage.last_period}</span>}
+        <span>补查 {coverage.backfilled_periods} 期</span>
+        <span>日历跳过 {coverage.skipped_periods} 期</span>
+        {coverage.missing_records > 0 && <span className="text-[var(--err)]">缺少有效观察 {coverage.missing_records} 条</span>}
+      </div>
+      {coverage.pending_due_at && (
+        <p className="mt-1 text-[var(--err)]">
+          最早未完成{coverage.pending_from && `业务期 ${coverage.pending_from}`} · 原计划 {formatDateTime(coverage.pending_due_at)}
+          {coverage.error && ` · ${coverage.error}`}
+        </p>
+      )}
+      {coverage.items.length > 0 && (
+        <details className="mt-2">
+          <summary className="cursor-pointer text-dim">
+            v{coverage.version} 应检明细（优先展示缺口，显示 {coverage.items.length} / {coverage.total_records} 条）
+          </summary>
+          <div className="mt-1 max-h-64 divide-y overflow-auto">
+            {coverage.items.map(item => (
+              <div key={item.period + item.scope_hash} className="py-1.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <b>{item.period}</b>
+                  <span>{item.scope_label}</span>
+                  {item.kind === 'gap_backfill' && <span className="text-dim">事后补查</span>}
+                  {item.gate_status && <GateBadge status={item.gate_status} />}
+                  {item.reason && <span className={item.kind === 'skipped' ? 'text-dim' : 'text-[var(--err)]'}>{item.reason}</span>}
+                </div>
+                {item.checked_at && (
+                  <div className="text-faint">原计划 {formatDateTime(item.due_at)} · 首次观察 {formatDateTime(item.checked_at)}</div>
+                )}
+              </div>
+            ))}
+          </div>
+        </details>
+      )}
+    </div>
+  )
+}
+
 const BASELINE_OPTIONS = [
   { value: 'same_weekday_prev_week', label: '上周同日比较（lag=7）' },
   { value: 'same_weekday_median', label: '历史同星期中位数（抗噪）' },
@@ -735,7 +783,10 @@ export function MonitoringWatchesPage() {
                           }}
                         >
                           <Activity size={11} />
-                          {health.healthy ? '运行健康' : health.definition_drifted ? '口径已漂移' : '存在异常'}
+                          {health.definition_drifted ? '口径已漂移'
+                            : health.schedule_coverage?.pending_due_at || health.schedule_coverage?.missing_records
+                              ? coverageState[health.schedule_coverage.state]
+                              : health.healthy ? '运行健康' : '存在异常'}
                         </span>
                       )}
                     </div>
@@ -903,9 +954,9 @@ export function MonitoringWatchesPage() {
                         <h3 className="font-semibold text-fg">监控运行健康指标</h3>
                         <dl className="mt-2.5 grid grid-cols-[120px_1fr] gap-y-1.5 text-2xs tnum">
                           <dt className="text-faint">累计有效观察</dt>
-                          <dd className="text-fg">{health.total_observations} 期</dd>
+                          <dd className="text-fg">{health.total_observations} 条</dd>
                           <dt className="text-faint">数据质量阻断</dt>
-                          <dd className="text-fg">{health.quality_blocked_count} 期</dd>
+                          <dd className="text-fg">{health.quality_blocked_count} 条</dd>
                           <dt className="text-faint">未关闭异常事件</dt>
                           <dd className="text-fg">{health.open_incident_count} 条</dd>
                           <dt className="text-faint">口径指纹漂移</dt>
@@ -917,6 +968,7 @@ export function MonitoringWatchesPage() {
                           <dt className="text-faint">可信度分布</dt>
                           <dd className="mono text-dim">{JSON.stringify(health.by_trust_level)}</dd>
                         </dl>
+                        {health.schedule_coverage && <ScheduleCoverage coverage={health.schedule_coverage} />}
                       </div>
                     )}
                   </div>
@@ -1013,7 +1065,13 @@ export function MonitoringWatchesPage() {
                         <tbody className="divide-y">
                           {observations.map((o) => (
                             <tr key={o.id} className="hover:bg-hover/40">
-                              <td className="py-2 pr-3 mono">{o.period_end}</td>
+                              <td className="py-2 pr-3 mono">
+                                {o.period_end}
+                                <div className="text-2xs text-faint">{Object.values(o.scope).join(' / ')}</div>
+                                {o.trigger_kind === 'gap_backfill' && (
+                                  <div className="text-2xs text-dim">事后补查 {o.observed_at && formatDateTime(o.observed_at)}</div>
+                                )}
+                              </td>
                               <td className="py-2 pr-3 font-medium">
                                 {o.metric_value != null ? `${o.metric_value.toFixed(2)}${o.unit}` : '缺失'}
                               </td>

@@ -13,7 +13,7 @@ import hashlib
 import json
 from typing import Any
 
-from sqlalchemy import desc, func, select, update
+from sqlalchemy import delete, desc, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.monitoring.watch_access import BOUNDARY, freeze_access
@@ -24,6 +24,7 @@ from app.db.models import DataSource
 from app.db.models_monitoring import (
     MetricIncident,
     MetricObservation,
+    MetricScheduleProgress,
     MetricWatch,
     MetricWatchVersion,
     MonitoringRequest,
@@ -329,7 +330,7 @@ def _compute_next_check_at(
         or (cal_pol["skip_calendar_tags"] and calendar_tags)
     )
     cursor = now or utcnow()
-    for _ in range(35):
+    for _ in range(400):
         cand = sched_cron.next_fire(spec, zone, cursor)
         if cand is None:
             return None
@@ -348,8 +349,9 @@ def _compute_next_check_at(
             calendar_ref=cal_pol["calendar_ref"],
         ):
             return cand
-        cursor = cand
-    return sched_cron.next_fire(spec, zone, now or utcnow())
+        # Skip the entire excluded date even for per-minute schedules.
+        cursor = datetime.combine(local_dt.date() + timedelta(days=1), datetime.min.time(), zone) - timedelta(seconds=1)
+    raise MonitoringValidationError("排期与业务日历没有可用的检查日", code="invalid_schedule")
 
 
 async def validate_watch_config(
@@ -1216,6 +1218,12 @@ async def transition_watch_state(
         eff_ver_num = watch.active_version
         next_check = None
 
+    continuing = (
+        watch.state in ("active", "shadow") and t_state in ("active", "shadow")
+        and watch.active_version == eff_ver_num
+    )
+    if continuing:
+        next_check = watch.next_check_at
     res = await session.execute(
         update(MetricWatch)
         .where(MetricWatch.id == watch_id, MetricWatch.revision == expected_revision)
@@ -1237,6 +1245,10 @@ async def transition_watch_state(
             code="revision_conflict",
             current_revision=fresh.revision if fresh else None,
         )
+    if not continuing:
+        # Pausing or switching version terminates this schedule and invalidates
+        # stale workers. The immutable per-object coverage ledger is retained.
+        await session.execute(delete(MetricScheduleProgress).where(MetricScheduleProgress.watch_id == watch_id))
     if _defer_commit:
         await session.flush()
     else:
@@ -1342,30 +1354,23 @@ async def get_watch_health(session: AsyncSession, watch_id: str) -> dict[str, An
         raise ValueError(f"找不到监控任务「{watch_id}」")
 
     active_ver_num = watch.active_version or watch.latest_version
-    obs_rows = list(
-        (
-            await session.execute(
-                select(MetricObservation)
-                .where(
-                    MetricObservation.watch_id == watch_id,
-                    MetricObservation.version == active_ver_num,
-                    MetricObservation.is_replay.is_(False),
-                    MetricObservation.is_superseded.is_(False),
-                )
-                .order_by(desc(MetricObservation.period_end))
-                .limit(200)
-            )
-        ).scalars().all()
-    )
-
-    total = len(obs_rows)
+    obs = MetricObservation
+    dimensions = (obs.gate_status, obs.diagnosis_status, obs.trust_level)
+    counts = (await session.execute(
+        select(*dimensions, func.count()).where(
+            obs.watch_id == watch_id, obs.version == active_ver_num,
+            obs.is_replay.is_(False), obs.is_superseded.is_(False),
+        ).group_by(*dimensions)
+    )).all()
+    total = 0
     by_gate: dict[str, int] = {}
     by_diag: dict[str, int] = {}
     by_trust: dict[str, int] = {}
-    for o in obs_rows:
-        by_gate[o.gate_status] = by_gate.get(o.gate_status, 0) + 1
-        by_diag[o.diagnosis_status] = by_diag.get(o.diagnosis_status, 0) + 1
-        by_trust[o.trust_level] = by_trust.get(o.trust_level, 0) + 1
+    for gate, diagnosis, trust, count in counts:
+        total += count
+        by_gate[gate] = by_gate.get(gate, 0) + count
+        by_diag[diagnosis] = by_diag.get(diagnosis, 0) + count
+        by_trust[trust] = by_trust.get(trust, 0) + count
 
     active_inc_cnt = int(
         (
@@ -1382,6 +1387,7 @@ async def get_watch_health(session: AsyncSession, watch_id: str) -> dict[str, An
         or 0
     )
 
+    ver_row = None
     definition_drifted = False
     if active_ver_num:
         ver_row = (
@@ -1408,12 +1414,15 @@ async def get_watch_health(session: AsyncSession, watch_id: str) -> dict[str, An
         + by_gate.get("source_unavailable", 0)
         + by_gate.get("permission_revoked", 0)
     )
+    from app.monitoring.schedule_coverage import schedule_health
+
+    coverage = await schedule_health(session, watch, ver_row)
     healthy = (
         not definition_drifted
         and not watch.last_error
         and by_diag.get("failed", 0) == 0
-        and by_gate.get("permission_revoked", 0) == 0
-        and by_gate.get("source_unavailable", 0) == 0
+        and quality_blocked_cnt == 0
+        and coverage["state"] not in ("pending", "checking", "incomplete", "failed")
     )
 
     return {
@@ -1425,6 +1434,7 @@ async def get_watch_health(session: AsyncSession, watch_id: str) -> dict[str, An
         "next_check_at": watch.next_check_at.isoformat() if watch.next_check_at else None,
         "last_checked_at": watch.last_checked_at.isoformat() if watch.last_checked_at else None,
         "healthy": healthy,
+        "schedule_coverage": coverage,
         "definition_drifted": definition_drifted,
         "last_error": watch.last_error,
         "total_observations": total,
