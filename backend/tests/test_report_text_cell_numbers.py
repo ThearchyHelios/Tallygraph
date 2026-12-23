@@ -71,3 +71,24 @@ def test_numbers_and_numbers_with_units_in_text_cells_are_not_names(catalog):
 def test_numeric_cells_are_unaffected(catalog):
     # 产量格的 1520 是数值格：照抄成裸数字照样违规
     assert _uncited(compose_doc("冲压5线的产量是 1520。", catalog)) == ["1520"]
+
+
+@pytest.mark.parametrize("heading", [
+    "实收金额（2025-12-01 至 2026-02-28，按月）",
+    "截至 2025-12-31 的实收金额",
+])
+def test_month_labels_do_not_split_reporting_dates_or_hide_unverified_amounts(heading):
+    snap = {**SNAP, "columns": ["期间", "实收金额"], "column_types": {"期间": "text", "实收金额": "number"},
+            "rows": [["2025-12", 87], ["2026-01", 35], ["2026-02", 47]], "source": "payments",
+            "sql": "SELECT period, amount FROM payments"}
+    ledger = [{"kind": "query", "node_id": "fetch", "exec": 1, "artifact": _store(snap), "via": "b" * 64,
+               "call_id": "call_1", "tool": "db_query__payments", "source": "payments",
+               "columns": snap["columns"], "rows": 3, "truncated": False}]
+    catalog = build_catalog(nodes={}, ledger=ledger, inputs={})
+    text = heading + "\n\n2025-12 实收 [[v:Q1.r0.实收金额]] 元。[[see:Q1]]"
+    doc = compose_doc(text, catalog)
+    assert _uncited(doc) == []
+    assert verify_doc(doc, catalog)["ok"]
+    unverified = compose_doc(text + "\n\n净变动 -01 和 -28，金额 35 元。", catalog)
+    assert _uncited(unverified) == ["-01", "-28", "35"]
+    assert _uncited(verify_doc(unverified, catalog)) == ["-01", "-28", "35"]

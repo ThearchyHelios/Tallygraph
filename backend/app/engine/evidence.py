@@ -3651,6 +3651,9 @@ def _name_masks(markdown: str, catalog: dict[str, Any], snaps: _Snapshots) -> li
     out: list[tuple[int, int]] = []
     runs = set(re.findall(r"\d+", markdown))
     for name in _text_names(catalog, snaps) if runs else ():
+        # 月份标签交给出具校验的日期规则。遮掉 2025-12 会把 2025-12-01 截成裸数 -01。
+        if re.fullmatch(r"(?:19|20)\d{2}-(?:0[1-9]|1[0-2])", name):
+            continue
         # 名字一字不差地出现、前后不紧挨着数字，名字里的每一串数字在正文里就是完整的一串：先按它挡掉大多数名字
         if not all(r in runs for r in re.findall(r"\d+", name)):
             continue
