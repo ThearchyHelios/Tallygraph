@@ -428,8 +428,8 @@ def e2e_graph():
     )
 
 
-async def finished_run(workflow_id: str, inputs: dict) -> str:
-    run = await run_manager.start(graph=e2e_graph(), input_payload=inputs, workflow_id=workflow_id,
+async def finished_run(workflow_id: str, inputs: dict, *, graph=None) -> str:
+    run = await run_manager.start(graph=graph or e2e_graph(), input_payload=inputs, workflow_id=workflow_id,
                                   workflow_name="区域周报")
     for _ in range(400):
         await asyncio.sleep(0.05)
@@ -552,3 +552,33 @@ async def test_cards_inside_a_subworkflow_restore_inputs_from_their_own_layer(cl
     [rows] = regions["inputs"]
     assert (rows["base_artifact"], rows["target_artifact"]) == (cell["base_artifact"], cell["target_artifact"])
     assert rows["base_artifact"] != rows["target_artifact"]
+
+
+async def test_comparing_runs_explains_an_inherited_batch_limit(client, engine_up):
+    """批处理的上限改变时，业务人员在两次已封存的区域周报间能查到指标变化原因。"""
+    workflow = await new_workflow()
+    graph = chain(
+        node("start", "input", "开始"),
+        node("batch", "loop", "汇总区域", mode="parallel_map", items=["东", "西", "南"]),
+        node("card", "metrics", "覆盖范围", metrics=[
+            {"id": "regions", "name": "覆盖区域数", "unit": "个", "expression": "nodes.batch.count"}]),
+        node("out", "output", "成果", fields=[{"name": "指标", "value": "{{ nodes.card.text }}"}]),
+    )
+    graph["edges"][1]["sourceHandle"] = "done"
+    graph["defaults"] = {"max_items": 2}
+    first = await finished_run(workflow, {}, graph=graph)
+    graph["defaults"] = {"max_items": 3}
+    second = await finished_run(workflow, {}, graph=graph)
+    body = await get(client, f"/api/runs/{second}/compare?base={first}")
+    [metric] = body["metrics"]
+    assert (metric["base"], metric["target"]) == (2, 3)
+    assert metric["classification"] == "sql_changed"
+    assert metric["reasons"] == ["上游节点「汇总区域」跟随的工作流默认设置（最多处理项数）有变化"]
+    # 该节点自定上限后，修改默认值不应再把它列为变化来源。
+    graph["nodes"][1]["data"]["config"]["max_items"] = 2
+    third = await finished_run(workflow, {}, graph=graph)
+    graph["defaults"]["max_items"] = 1
+    fourth = await finished_run(workflow, {}, graph=graph)
+    body = await get(client, f"/api/runs/{fourth}/compare?base={third}")
+    [metric] = body["metrics"]
+    assert (metric["classification"], metric["base"], metric["target"]) == ("unchanged", 2, 2)

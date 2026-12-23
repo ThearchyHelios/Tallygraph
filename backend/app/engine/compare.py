@@ -109,6 +109,8 @@ _MODEL_KEYS = frozenset({"provider", "model", "temperature", "max_tokens", "thin
 #: 设置改了这一项，没自行设置它的这类节点交出的值可能跟着变；不读它的不受影响（结论句裁判只有报告节点读）。读了也
 #: 不影响交出的值的见 _QUIET_DEFAULTS。合并查询、双盲复算、反方审稿不经 cfg 读配置。执行器新读了一项要在这里登记，
 #: tests/test_compare_engine.py 按各类节点的执行器（连同它用到的函数）的源码逐类核对
+_PARALLEL_MAP_KEYS = frozenset({"items", "max_items", "concurrency", "on_item_error", "results_var",
+                                "expression", "map_expression", "template", "map_template", "mapper"})
 _CFG_KEYS: dict[str, frozenset[str]] = {
     "input": frozenset({"fields"}),
     # 出具契约按报告节点同一套参数重建证据目录：后三项读的是报告节点上的，报告节点没写同样回退到默认设置。成果节点
@@ -127,7 +129,7 @@ _CFG_KEYS: dict[str, frozenset[str]] = {
     "code": frozenset({"code", "evidence_role", "language", "timeout", "memory_mb", "network", "isolation", "files",
                        "fail_fast", "approval", "assign_to"}),
     "branch": frozenset({"cases", "mode"}),
-    "loop": frozenset({"mode", "max_iterations", "item_var", "items", "condition"}),
+    "loop": frozenset({"mode", "item_var"}),
     "human": frozenset({"mode", "title", "message", "schema", "context", "draft", "stop_on_reject", "assign_to",
                         "assignee", "policy", "due", "on_timeout", "form", "form_from"}),
     "validate": frozenset({"schema", "source", "max_retries", "repair_with_llm", "fail_fast", "assign_to"}),
@@ -138,8 +140,9 @@ _CFG_KEYS: dict[str, frozenset[str]] = {
                              "on_violation", "evidence_from", "metrics_from", "emit_message", "assign_to",
                              "analysis_claims", "analysis_scope", "ask_data_optimization", "reuse_answer_from"},
 }
-#: 只在调模型时才读的（_calls_model）：条件分支让模型分类、结构校验让模型修复（默认开着）、知识检索用模型重排
+#: 按循环方式或是否调模型（_calls_model）才读的配置项。条件分支让模型分类、结构校验让模型修复（默认开着）、知识检索用模型重排
 _CFG_KEYS_IF: dict[str, frozenset[str]] = {
+    "loop": _PARALLEL_MAP_KEYS | {"max_iterations", "condition"},
     "branch": frozenset({"input", "instruction", "provider", "model", "max_tokens"}),
     "validate": frozenset({"provider", "model", "max_tokens"}),
     "retrieve": _MODEL_KEYS,
@@ -696,6 +699,26 @@ def _reads(node: dict[str, Any], defaults: dict[str, Any]) -> frozenset[str]:
     设置，调模型的才读模型那几项。"""
     kind = str(node.get("type"))
     keys = _CFG_KEYS.get(kind, frozenset())
+    if kind == "loop":
+        # 与 run_loop 及 _run_parallel_map 保持一致，避免把批处理选项归到普通循环。
+        config = _config(node)
+
+        def cfg(key: str, fallback: Any = None) -> Any:
+            value = config.get(key)
+            return defaults.get(key, fallback) if _unset(value) else value
+
+        mode = cfg("mode", "foreach")
+        if mode != "parallel_map":
+            return keys | {"max_iterations", "items" if mode == "foreach" else "condition"}
+        keys |= _PARALLEL_MAP_KEYS
+        # expression / template 优先于各自的别名，有映射表达式时不用模板。
+        for key in ("expression", "template"):
+            if not _unset(config.get(key)) or key in defaults:
+                keys -= {"map_" + key}
+        expression = cfg("expression", cfg("map_expression"))
+        if isinstance(expression, str) and expression.strip():
+            keys -= {"template", "map_template"}
+        return keys
     if kind in _CFG_KEYS_IF and _calls_model(kind, node, defaults):
         keys = keys | _CFG_KEYS_IF[kind]
     return keys

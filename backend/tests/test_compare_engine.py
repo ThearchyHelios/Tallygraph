@@ -1162,6 +1162,21 @@ def _settings_read(runner):
     return read, unknown, seen
 
 
+def test_loop_defaults_follow_the_active_mode_and_mapping_precedence():
+    def reads(config, **defaults):
+        return compare._reads(node("batch", "loop", "区域汇总", **config), defaults)
+
+    assert reads({}) == {"mode", "item_var", "items", "max_iterations"}
+    assert reads({"mode": "while"}, mode="parallel_map") == {"mode", "item_var", "condition", "max_iterations"}
+    batch = reads({}, mode="parallel_map")
+    assert {"concurrency", "max_items", "items", "results_var", "on_item_error", "mapper"} <= batch
+    assert not batch & {"condition", "max_iterations"}
+    assert reads({"mode": "parallel_map", "expression": "item * 2"}) == batch - {
+        "map_expression", "template", "map_template"}
+    assert reads({}, mode="parallel_map", map_expression="item") == batch - {"template", "map_template"}
+    assert reads({"template": "{{ item }}"}, mode="parallel_map") == batch - {"map_template"}
+
+
 def test_every_setting_a_node_reads_is_known_to_the_comparison():
     """节点运行时按 NodeContext.cfg 读配置，节点上没写就回退到图级默认设置。对比按「哪类节点读哪几项」把默认设置的
     变化落到节点上（compare._CFG_KEYS）：执行器新读了一项、这里没登记，默认设置改了这一项就会被漏掉；登记了不读的，

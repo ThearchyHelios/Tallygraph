@@ -93,7 +93,9 @@ _FIELD_BY_TYPE: dict[str, dict[str, str]] = {
     "input": {"fields": "输入字段"},
     "agent": {"prompt": "任务"},
     "branch": {"mode": "判断方式", "input": "待分类内容"},
-    "loop": {"mode": "循环方式"},
+    "loop": {"mode": "循环方式", "max_items": "最多处理项数", "concurrency": "并发数",
+             "on_item_error": "单项出错处理", "results_var": "结果变量名", "mapper": "映射函数",
+             "map_expression": "映射表达式", "map_template": "映射模板"},
     "subgraph": {"input": "传入参数"},
     "memory": {"action": "操作", "scope": "作用域", "query": "检索内容", "limit": "返回条数",
                "content": "记住的内容", "kind": "记忆类型", "importance": "重要程度"},
@@ -157,7 +159,7 @@ CHOICE_LABEL: dict[str, dict[str, str]] = {
 }
 _MODE_LABEL: dict[str, dict[str, str]] = {
     "branch": {"expression": "表达式判断", "llm": "让模型分类"},
-    "loop": {"foreach": "遍历列表", "while": "条件成立时重复"},
+    "loop": {"foreach": "遍历列表", "while": "条件成立时重复", "parallel_map": "并发批处理"},
     "transform": {"template": "文本模板", "expression": "表达式", "json": "JSON 模板"},
     "human": {"approve": "批准 / 驳回", "input": "补充输入", "edit": "编辑草稿"},
 }
