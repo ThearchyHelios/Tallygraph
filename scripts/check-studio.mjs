@@ -73,8 +73,7 @@ const GRAPH = {
 }
 const V1 = { nodes: GRAPH.nodes.slice(0, 3).concat([GRAPH.nodes[6]]), edges: [edge('start', 'lookup'), edge('lookup', 'gate'), edge('gate', 'done', 'fast')] }
 
-// 查库的 agent 和带成员的协作团队：助手改节点时工具不能被悄悄改没（NI-1），提示词点名的
-// 工具没绑定要能定位到工具那一栏（NI-2）。全是通用示例名
+// 查库的 agent 和带成员的协作团队。助手改节点时应保留已绑工具，缺少工具时能定位到绑定栏。
 const QUERY_TOOLS = ['db_query__shop', 'db_schema__shop']
 const TEAM_GRAPH = {
   nodes: [
@@ -1832,9 +1831,18 @@ await section('正式运行期间画布只读：调色板、粘贴、复制、�
   await ctx.close()
 })
 
-// ================================================================ 6d
-await section('提示词点名的工具没绑定：问题面板定位到工具那一栏，一键绑定（NI-2）；团队用完轮数（NI-5）', async () => {
-  const { ctx, page, errors } = await open({ path: '/studio/st-lint' })
+await section('提示词点名的工具没绑定时可定位和绑定，团队可设置用完轮数时的处理方式', async () => {
+  // 图中的 shop 是虚构的数据源。数据源工具由前端从数据源列表生成，不依赖运行检查的机器已接入任何库。
+  const { ctx, page, errors, state } = await open({ path: '/studio/st-lint', before: async (pg) => {
+    await pg.route(/\/api\/datasources(\?.*)?$/, (route) => {
+      if (route.request().method() !== 'GET') return route.fallback()
+      return route.fulfill({ json: [
+        { id: 'src-shop', name: 'shop', kind: 'sqlite', enabled: true, readonly: true, tools: QUERY_TOOLS },
+        { id: 'src-archive', name: 'archive', kind: 'sqlite', enabled: false, readonly: true,
+          tools: ['db_query__archive', 'db_schema__archive'] },
+      ] })
+    })
+  } })
   await page.waitForFunction(() => window.__studio.getState().analysis === 'ok', null, { timeout: 8000 })
   const lint = await S(page, () => window.__studio.getState().issues
     .filter((i) => /要求用「/.test(i.message)).map((i) => ({ node: i.node_id, field: i.field, msg: i.message.slice(0, 30) })))
@@ -1876,14 +1884,27 @@ await section('提示词点名的工具没绑定：问题面板定位到工具�
   await page.waitForFunction(() => !window.__studio.getState().issues.some((i) => /要求用「/.test(i.message)), null, { timeout: 6000 }).catch(() => {})
   check('绑好之后这两条问题消失', !(await S(page, () => window.__studio.getState().issues.some((i) => /要求用「/.test(i.message)))))
 
-  // 数据源的查询工具要能在选择器里挑到：不然「把它加进工具里」这句话做不到
-  await member.locator('button:has-text("添加")').click({ timeout: 2000 }).catch(() => {})
-  await page.waitForTimeout(300)
-  const pick = await member.innerText({ timeout: 2000 }).catch(() => '')
-  check('工具选择器列出数据源的 db_query__ / db_schema__ 工具', /db_query__/.test(pick) && /db_schema__/.test(pick))
-  await member.locator('button:has-text("收起")').click({ timeout: 2000 }).catch(() => {})
+  // 检查可点击的选项和实际保存内容，避免把已绑定的芯片或提示词误认成选项。
+  const picker = member.locator('[data-sub="tools"]')
+  await picker.getByRole('button', { name: '添加工具', exact: true }).click()
+  const options = picker.locator('button:has(input[type="checkbox"])')
+  await options.filter({ hasText: 'db_query__shop' }).waitFor({ timeout: 5000 })
+  const available = await options.filter({ hasText: /^db_(query|schema)__/ }).allInnerTexts()
+  check('工具选择器列出启用数据源的查询和表结构工具，排除停用源',
+    available.length === QUERY_TOOLS.length && QUERY_TOOLS.every((name) => available.some((text) => text.split('\n')[0] === name)),
+    available.join('、'))
+  for (const name of QUERY_TOOLS) await options.filter({ hasText: name }).click()
+  await picker.getByRole('button', { name: '收起', exact: true }).click()
+  const [saved] = await Promise.all([
+    page.waitForResponse((r) => r.request().method() === 'PATCH' && r.url().endsWith('/api/workflows/st-lint')),
+    page.keyboard.press(`${MOD}+s`),
+  ])
+  const savedAgents = state.patches.at(-1)?.graph?.nodes?.find((n) => n.id === 'team')?.data.config.agents
+  check('保存后成员保留原有工具和新选的查询、表结构工具，其他成员不变',
+    saved.ok() && JSON.stringify(savedAgents?.[1]?.tools) === JSON.stringify(['python_exec', ...QUERY_TOOLS])
+      && JSON.stringify(savedAgents?.[0]?.tools) === JSON.stringify(['db_query__shop']), JSON.stringify(savedAgents))
 
-  // NI-5：协作团队用完轮数时怎么收场
+  // 协作团队用完轮数时怎么收场
   await S(page, () => window.__studio.getState().select('team'))
   await page.waitForTimeout(300)
   const ex = page.locator('[data-field="on_exhausted"]')
