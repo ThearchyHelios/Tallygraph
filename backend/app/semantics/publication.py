@@ -124,8 +124,8 @@ def _calendar_identity(context: Mapping[str, Any]) -> tuple:
     rule = context.get("rule") or {}
     zone = context.get("timezone", ZONE.key)
     cutoff = rule.get("business_day_cutoff_hour", 0)
-    calendar = context.get("calendar_ref", "standard_daily")
-    shift = rule.get("shift_mode", "none")
+    calendar = context.get("calendar_ref") or "standard_daily"
+    shift = rule.get("shift_mode") or "none"
     if calendar not in CALENDARS or shift not in VALID_SHIFT_MODES:
         raise ValueError("业务日历或班次无效")
     business_day(0, timezone=zone, cutoff_hour=cutoff)
@@ -138,15 +138,22 @@ def _calendar_identity(context: Mapping[str, Any]) -> tuple:
     )
 
 
+def check_calendars(contexts: Sequence[Mapping[str, Any]]) -> None:
+    try:
+        calendars = {_calendar_identity(context) for context in contexts}
+    except (ValueError, TypeError, OverflowError, ZoneInfoNotFoundError) as exc:
+        raise CalendarIssue("指标的业务日历、时区或切日时间无效，请联系指标维护者核对。") from exc
+    if len(calendars) > 1:
+        raise CalendarIssue("指标的时区、切日或业务日历不一致，请先核对工作日、例外日期和班次。")
+
+
 async def comparable_contexts(
     session: AsyncSession, metrics: Sequence[SemanticMetric],
 ) -> dict[str, dict[str, Any]]:
     """Require the same published calendar before any component dispatches a query."""
     try:
         contexts = await published_contexts(session, metrics)
-        calendars = {_calendar_identity(context) for context in contexts.values()}
-    except (ValueError, TypeError, OverflowError, ZoneInfoNotFoundError) as exc:
+    except (ValueError, TypeError, OverflowError) as exc:
         raise CalendarIssue("指标的业务日历、时区或切日时间无效，请联系指标维护者核对。") from exc
-    if len(calendars) > 1:
-        raise CalendarIssue("指标的时区、切日或业务日历不一致，请先核对工作日、例外日期和班次。")
+    check_calendars(list(contexts.values()))
     return contexts

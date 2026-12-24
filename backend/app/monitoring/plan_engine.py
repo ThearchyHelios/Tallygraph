@@ -10,7 +10,6 @@ from decimal import Decimal
 import logging
 
 from pydantic import ValidationError
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 import sqlglot
 from sqlglot import exp
@@ -24,12 +23,12 @@ from app.data.semantic_metrics import _normalize_metric_payload, compile_metric_
 from app.db.models import DataSource
 from app.db.models_metrics import SemanticMetric
 from app.monitoring.budget import DiagnosisLedger
-from app.monitoring.diagnose import authorize_diagnosis_access
 from app.monitoring.drilldown import check_factor_links_applicable_scope
 from app.monitoring.plan_math import PlanIssue, Reading, check_formula, closes, formula_result, number
 from app.monitoring.plan_types import PlanDocument, PlanNode
 from app.monitoring.reconcile import reconcile_metric_periods
 from app.monitoring.subjects import parent_dims_for_metric, resolve_canonical_object_scope
+from app.semantics.execution import MetricUnavailable, SourceUnavailable, execution_access, live_metrics
 from app.semantics.publication import CalendarIssue, comparable_contexts
 from app.semantics.windows import period_days
 
@@ -97,17 +96,16 @@ async def _bind(session, metric_key, draft, principal):
     except ValidationError:
         raise PlanIssue("请检查分析步骤的名称、层级、条件和引用。") from None
     keys = document.references(metric_key)
-    metrics = {m.key: m for m in await session.scalars(
-        select(SemanticMetric).where(SemanticMetric.key.in_(keys)).execution_options(populate_existing=True)
-    )}
-    root = metrics.get(metric_key)
-    if root is None:
-        raise PlanIssue("未找到主指标，请重新选择。")
-    await authorize_diagnosis_access(session, metric=root, principal=principal)
-    source = await session.get(DataSource, root.source_id, populate_existing=True)
-    if not source or not source.enabled:
-        raise PlanIssue("当前数据源不可用，请检查连接。")
-    if any(k not in metrics or metrics[k].status != "enabled" or metrics[k].source_id != root.source_id for k in keys):
+    _, _, allowed = await execution_access(session, principal, require_explicit=True)
+    try:
+        bindings = await live_metrics(session, keys, permitted_source_ids=allowed)
+    except SourceUnavailable as exc:
+        raise PlanIssue("当前数据源不可用，请检查连接。") from exc
+    except MetricUnavailable as exc:
+        raise PlanIssue("指标已停用、不可访问或与主指标不属于同一数据源，请重新选择。") from exc
+    metrics = {key: item.metric for key, item in bindings.items()}
+    root, source = metrics[metric_key], bindings[metric_key].source
+    if any(m.source_id != root.source_id for m in metrics.values()):
         raise PlanIssue("指标已停用、不可访问或与主指标不属于同一数据源，请重新选择。")
     if any(not m.date_column or m.default_time_grain != root.default_time_grain for m in metrics.values()):
         raise PlanIssue("各指标需指定业务日期，并与主指标的统计周期一致。")

@@ -52,8 +52,11 @@ def has_attribution_intent(question: str) -> bool:
 async def count_pending_topology(session: AsyncSession) -> dict[str, int]:
     """统计全局尚未人工确认（`status == 'proposed'`）的对象关系/事件流绑定与语义指标因子/驱动边数量。"""
     from app.data.entities import list_entities
-    from app.data.semantic_metrics import list_metrics
+    from app.api import deps
+    from app.db.models_metrics import SemanticMetric
 
+    if deps.restricted():
+        return {"entity_candidates": 0, "metric_links": 0, "total": 0}
     ent_rows = await list_entities(session)
     entity_candidates = 0
     for ent in ent_rows:
@@ -64,10 +67,10 @@ async def count_pending_topology(session: AsyncSession) -> dict[str, int]:
             if isinstance(eb, Mapping) and eb.get("status") == "proposed":
                 entity_candidates += 1
 
-    m_rows = await list_metrics(session, status="enabled")
+    links = await session.scalars(select(SemanticMetric.links).filter_by(status="enabled"))
     metric_links = 0
-    for m in m_rows:
-        for lk in getattr(m, "links", None) or []:
+    for items in links:
+        for lk in items or []:
             if isinstance(lk, Mapping) and lk.get("status") == "proposed":
                 metric_links += 1
 
@@ -172,7 +175,7 @@ async def _resolve_candidate_metric_for_turn(
 ) -> Any | None:
     """优先使用本轮核实的口径，普通探索问题保留手动选择。"""
     from app.api.conversations import turn_meta
-    from app.data.semantic_metrics import get_metric, list_metrics, MetricNotFound
+    from app.semantics.metric_access import active_metrics
 
     if not checked:
         binding = await comparison(session, turn)
@@ -180,13 +183,11 @@ async def _resolve_candidate_metric_for_turn(
         item = binding.choose(explicit_metric_key)
         if not item:
             return None
-        explicit_metric_key = item["metric_key"]
+        current = binding.bindings.get(item["metric_key"])
+        return current.metric if current else None
     if explicit_metric_key and explicit_metric_key.strip():
-        try:
-            row = await get_metric(session, explicit_metric_key.strip())
-            return row if row.status == "enabled" else None
-        except MetricNotFound:
-            return None
+        _, _, rows = await active_metrics(session, keys=[explicit_metric_key.strip()])
+        return rows[0] if rows else None
 
     meta = dict(turn_meta(turn) or {})
     grounding = meta.get("grounding") if isinstance(meta.get("grounding"), Mapping) else {}
@@ -194,12 +195,11 @@ async def _resolve_candidate_metric_for_turn(
     if isinstance(g_metrics, list) and len(g_metrics) == 1:
         for gm in g_metrics:
             if isinstance(gm, Mapping) and gm.get("key"):
-                try:
-                    return await get_metric(session, str(gm["key"]))
-                except MetricNotFound:
-                    continue
+                _, _, rows = await active_metrics(session, keys=[str(gm["key"])])
+                if rows:
+                    return rows[0]
 
-    all_metrics = await list_metrics(session, status="enabled")
+    _, _, all_metrics = await active_metrics(session)
     q_low = str(getattr(turn, "question", "") or "").lower()
     # 结合本轮查询涉及的物理表对候选口径打分，避免问题提到「月报」却盲目命中审计日志操作次数
     ev_cat, _ = await _collect_turn_query_evidence(session, turn=turn)
@@ -247,7 +247,7 @@ async def inspect_turn_attribution_context(
     pending_top = await count_pending_topology(session)
 
     from app.api import deps
-    from app.monitoring.projection import visible_metric_keys, visible_report
+    from app.monitoring.projection import visible_report
 
     viewer = deps.current_principal()
     saved_trees: list[dict[str, Any]] = []
@@ -265,9 +265,6 @@ async def inspect_turn_attribution_context(
 
     binding = await comparison(session, turn)
     matched_metric = await _resolve_candidate_metric_for_turn(session, turn=turn, binding=binding, checked=True)
-    keys = await visible_metric_keys(session, viewer)
-    if matched_metric and keys is not None and matched_metric.key not in keys:
-        matched_metric = None
     detected_filters: dict[str, Any] = {}
     detected_scope_label = ""
     if matched_metric is not None:
@@ -354,29 +351,16 @@ async def inspect_turn_attribution_context(
             )
 
     from app.chat.router import is_decision_intent
-    from app.data.semantic_metrics import list_metrics
+    from app.semantics.metric_access import active_metrics
 
-    avail_metrics: list[dict[str, str]] = []
-    seen_avail_keys: set[str] = set()
-    try:
-        all_m = await list_metrics(session, status="enabled")
-        # 优先置顶本轮命中的候选指标，防止被 20 条上限截断导致前端下拉显示错位
-        if matched_metric is not None:
-            avail_metrics.append({"key": matched_metric.key, "name": matched_metric.name})
-            seen_avail_keys.add(matched_metric.key)
-        for m in all_m:
-            if binding is not None and binding.choose(m.key) is None:
-                continue
-            if m.key in seen_avail_keys:
-                continue
-            if keys is not None and m.key not in keys:
-                continue
-            avail_metrics.append({"key": m.key, "name": m.name})
-            seen_avail_keys.add(m.key)
-            if len(avail_metrics) >= 20:
-                break
-    except Exception:  # noqa: BLE001
-        pass
+    if binding is not None:
+        all_m = [b.metric for b in binding.bindings.values()] if not binding.reason else []
+    else:
+        _, _, all_m = await active_metrics(session)
+    # Keep the selected metric first even in a large catalog.
+    ordered = ([matched_metric] if matched_metric is not None else []) + all_m
+    names = {m.key: m.name for m in ordered}
+    avail_metrics = [{"key": key, "name": name} for key, name in list(names.items())[:20]]
 
     q_text = str(getattr(turn, "question", "") or "")
     a_text = str(getattr(turn, "answer", "") or "")

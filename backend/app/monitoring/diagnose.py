@@ -27,7 +27,6 @@ from app.data.semantic_metrics import (
     compile_metric_sql,
     get_metric,
 )
-from app.db.models import DataSource
 from app.db.models_metrics import SemanticMetric
 from app.monitoring.budget import DiagnosisLedger, InvestigationBudget
 from app.monitoring.check_sheet import build_diagnosis_check_sheet
@@ -41,7 +40,8 @@ from app.monitoring.claims import (
     validate_narrative_claims,
 )
 from app.monitoring.narrative import project_proposal
-from app.semantics.publication import published_context as published_watch_context
+from app.semantics.execution import execution_access, live_metrics, require_source
+from app.semantics.publication import check_calendars, published_context as published_watch_context
 from app.monitoring.ai_runtime import generate_ai_assisted_narrative, resolve_monitoring_llm
 from app.providers.usage import Meter
 from app.monitoring.drilldown import (
@@ -128,39 +128,10 @@ async def authorize_diagnosis_access(
     require_explicit_when_auth_on: bool = True,
 ) -> tuple[str, bool, set[str] | None]:
     """Enforce explicit-principal authorization on the root metric and derive permitted source IDs."""
-    from app.api.deps import Principal, auth_mode
-    from app.auth.chat_policy import actor_name, restricted_actor
-
-    mode = auth_mode()
-    if mode != "off":
-        if require_explicit_when_auth_on and principal is None:
-            raise PermissionError("后台诊断必须显式提供已授权的执行主体，禁止使用缺省管理员上下文")
-        is_rest = await restricted_actor(session, principal)
-        if is_rest:
-            permitted = await authorized_metric_source_ids(session, principal)
-            if metric.source_id not in permitted:
-                raise PermissionError(f"没有权限对语义指标「{metric.key}」执行检查或归因分析")
-            who = actor_name(principal) or "restricted_user"
-            return who, True, permitted
-        who = (
-            principal.username
-            if isinstance(principal, Principal) and principal.username
-            else (actor_name(principal) or "authenticated_user")
-        )
-        return who, False, None
-
-    if isinstance(principal, Principal) and principal.mode != "off" and not principal.at_least("builder"):
-        permitted = await authorized_metric_source_ids(session, principal)
-        if metric.source_id not in permitted:
-            raise PermissionError(f"没有权限对语义指标「{metric.key}」执行检查或归因分析")
-        return principal.username or "restricted_user", True, permitted
-
-    who = (
-        principal.username
-        if isinstance(principal, Principal) and principal.username
-        else (str(principal).strip() if isinstance(principal, str) and principal.strip() else "monitoring_user")
-    )
-    return who, False, None
+    access = await execution_access(session, principal, require_explicit=require_explicit_when_auth_on,
+                                    source_grants=authorized_metric_source_ids)
+    require_source(metric, access[2])
+    return access
 
 
 async def execute_metric_diagnosis(
@@ -185,21 +156,19 @@ async def execute_metric_diagnosis(
     if inv_mode not in ("deterministic", "ai_assisted", "autonomous") or budget.max_llm_calls == 0:
         inv_mode = "deterministic"
 
-    try:
-        metric = await get_metric(session, req.metric_key)
-    except MetricNotFound as exc:
-        raise ValueError(f"找不到受管语义指标「{req.metric_key}」") from exc
-
-    source = await session.get(DataSource, metric.source_id)
-    if source is None or not source.enabled:
-        raise ValueError(f"指标「{metric.key}」关联的数据源不存在或未启用")
-
-    actor_label, is_restricted, permitted_source_ids = await authorize_diagnosis_access(
-        session,
-        metric=metric,
-        principal=req.principal,
-        require_explicit_when_auth_on=(req.origin_kind != "chat_turn"),
+    actor_label, is_restricted, permitted_source_ids = await execution_access(
+        session, req.principal, require_explicit=req.origin_kind != "chat_turn",
+        source_grants=authorized_metric_source_ids,
     )
+    keys = [req.metric_key]
+    if req.reference_metric_key:
+        keys.append(req.reference_metric_key)
+    bindings = await live_metrics(session, keys, permitted_source_ids=permitted_source_ids)
+    root = bindings[req.metric_key]
+    metric, source = root.metric, root.source
+    reference = bindings.get(req.reference_metric_key)
+    ref_metric = reference.metric if reference else None
+    ref_source = reference.source if reference else None
 
     eff_scope, scope_label = resolve_diagnosis_scope(
         metric,
@@ -216,7 +185,8 @@ async def execute_metric_diagnosis(
     published = (
         await published_watch_context(session, metric)
         if req.frozen_calendar is None
-        else {"calendar_ref": req.frozen_calendar.get("calendar_ref"), "rule": req.frozen_calendar.get("rule")}
+        else {"calendar_ref": req.frozen_calendar.get("calendar_ref"), "rule": req.frozen_calendar.get("rule"),
+              "timezone": req.timezone}
     )
     calendar_tags = req.calendar_tags if req.calendar_tags is not None else published.get("calendar_tags")
     spec_obj: ReconciliationSpec | None = None
@@ -231,16 +201,8 @@ async def execute_metric_diagnosis(
         spec_obj = ReconciliationSpec.from_mapping(published["reconcile_spec"])
         reconcile_spec_source = "published_model"
 
-    ref_metric: SemanticMetric | None = None
-    ref_source: DataSource | None = None
-    if req.reference_metric_key:
-        try:
-            ref_metric = await get_metric(session, req.reference_metric_key)
-        except MetricNotFound as exc:
-            raise ValueError(f"找不到对照语义指标「{req.reference_metric_key}」") from exc
-        if permitted_source_ids is not None and ref_metric.source_id not in permitted_source_ids:
-            raise PermissionError(f"没有权限读取对照指标「{ref_metric.key}」所属数据源")
-        ref_source = await session.get(DataSource, ref_metric.source_id)
+    if ref_metric:
+        check_calendars([published, await published_watch_context(session, ref_metric)])
 
     cfg, _, _ = load_config()
     eff_mode = "explore" if req.allow_proposed else "governed"

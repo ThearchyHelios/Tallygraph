@@ -25,16 +25,14 @@ from app.data.entities import list_entities
 from app.data.names import name_key
 from app.data.semantic_metrics import (
     MetricInvalid,
-    MetricNotFound,
     authorized_metric_source_ids,
     compile_metric_sql,
     find_companion_lookup_tables,
-    get_metric,
     is_empty_metric_result,
     probe_latest_metric_date,
 )
 from app.db.base import SessionLocal
-from app.db.models import DataSource
+from app.semantics.execution import bind_scope, execution_access, live_metrics
 from app.tools.datasource import QUERY_PREFIX
 from app.tools.registry import ToolContext, ToolGuide, Versions, build_tools, register
 
@@ -116,10 +114,10 @@ async def run_metric_query(
 
     from app.chat import meaning
 
-    scope = ctx.run_options.get(meaning.OPTION)
+    requested = scope = ctx.run_options.get(meaning.OPTION)
     if scope:
         scope = meaning.member_scope(scope, metric)
-        if scope is None:
+        if scope is None or scope.get("metric_key") and metric != scope["metric_key"]:
             return "查询失败：只能查询本次已确认的指标。"
         params = meaning.metric_parameters(scope)
         date_from, date_to = params["date_from"], params["date_to"]
@@ -134,25 +132,21 @@ async def run_metric_query(
                 if period_count(date.fromisoformat(date_from), date.fromisoformat(date_to), time_grain) > limit:
                     return "查询失败：时间分组过多，请缩短查询范围或改用更粗的统计粒度。"
     async with SessionLocal() as session:
-        from app.auth.chat_policy import restricted_actor
-
         actor = deps.current_principal() if deps.restricted() else ctx.started_by
-        is_user_restricted = deps.restricted() or bool(await restricted_actor(session, actor))
-        if is_user_restricted:
-            permitted_source_ids = await authorized_metric_source_ids(session, actor)
-        else:
-            permitted_source_ids = None
-
         try:
-            row = await get_metric(session, scope["metric_id"] if scope and scope.get("metric_id") else metric)
-        except MetricNotFound as exc:
+            _, is_user_restricted, permitted_source_ids = await execution_access(
+                session, actor, require_explicit=False, source_grants=authorized_metric_source_ids,
+            )
+            if requested and meaning.bound(requested):
+                group = await bind_scope(session, requested, permitted_source_ids=permitted_source_ids)
+                binding = group[metric]
+            else:
+                group = await live_metrics(session, [metric], permitted_source_ids=permitted_source_ids,
+                                           allow_identifier=True)
+                binding = next(iter(group.values()))
+        except (PermissionError, ValueError) as exc:
             return f"查询失败：{exc}"
-        if permitted_source_ids is not None and row.source_id not in permitted_source_ids:
-            return f"查询失败：没有权限访问语义指标「{metric}」（未获得对应应用或数据源授权）"
-        if scope and scope.get("metric_id") and (
-            row.id != scope["metric_id"] or row.version != scope["metric_version"]
-        ):
-            return "查询失败：指标口径已变更，请重新确认。"
+        row, ds = binding.metric, binding.source
         if scope and scope.get("metric_id") and scope.get("grain"):
             if dict(filters or {}) != dict(scope.get("metric_filters") or {}):
                 return "查询失败：实际筛选条件与已确认的业务范围不一致。"
@@ -161,12 +155,6 @@ async def run_metric_query(
 
             if unrequested_filter(filters, ctx.run_options.get("metric_question", "")):
                 return "查询失败：请勿添加用户没有指定的筛选条件。需要按业务名称筛选时请使用用户原话。"
-        if row.status != "enabled":
-            return f"查询失败：指标「{row.name}（{row.key}）」当前状态为 {row.status}，未启用"
-        ds = await session.get(DataSource, row.source_id)
-        if ds is None or not ds.enabled:
-            return f"查询失败：指标「{row.name}」关联的数据源不可用或已停用"
-
         entities = await list_entities(session)
         try:
             sql, alignments = compile_metric_sql(

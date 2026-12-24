@@ -1,7 +1,7 @@
 """Keep diagnosis tied to the question's actual query records and current grants."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 from typing import Any
 
@@ -13,6 +13,7 @@ from app.chat.meaning import OPTION, bound
 from app.db.models import Run
 from app.db.models_chat import ChatTurnJob
 from app.engine.evidence_reader import read_sealed
+from app.semantics.execution import MetricBinding, bind_scope, execution_access
 
 UNAVAILABLE = "原口径、授权或查询证据已变化，请重新问数后再分析。"
 
@@ -24,6 +25,7 @@ class Comparison:
     base: str = ""
     target: str = ""
     reason: str = ""
+    bindings: dict[str, MetricBinding] = field(default_factory=dict, repr=False, compare=False)
 
     def choose(self, key: str | None) -> dict | None:
         if self.reason:
@@ -55,8 +57,6 @@ def periods(scope: dict) -> Comparison:
 
 async def comparison(session: AsyncSession, turn: Any) -> Comparison | None:
     from app.core.artifact_store import load
-    from app.semantics.metric_access import active_metrics
-    from app.semantics.publication import CalendarIssue, comparable_contexts
 
     if not getattr(turn, "id", None):
         return None
@@ -85,17 +85,12 @@ async def comparison(session: AsyncSession, turn: Any) -> Comparison | None:
     record = await read_sealed(run_id)
     if not record.trusted:
         return Comparison(reason=UNAVAILABLE)
-    expected = {item["metric_key"]: item for item in scope.get("metrics") or (scope,)}
-    _, _, metrics = await active_metrics(session, keys=expected.keys())
-    current = {m.key: m for m in metrics}
     try:
-        await comparable_contexts(session, metrics)
-    except CalendarIssue:
+        _, _, allowed = await execution_access(session, deps.current_principal(), require_explicit=True)
+        bindings = await bind_scope(session, scope, permitted_source_ids=allowed)
+    except (ValueError, PermissionError):
         return Comparison(reason=UNAVAILABLE)
-    for key, item in expected.items():
-        row = current.get(key)
-        if not row or (row.id, row.version) != (item["metric_id"], item["metric_version"]):
-            return Comparison(reason=UNAVAILABLE)
+    expected = {item["metric_key"]: item for item in scope.get("metrics") or (scope,)}
     seen = set()
     for query in record.query_records:
         snapshot = load(query["artifact"])
@@ -104,4 +99,4 @@ async def comparison(session: AsyncSession, turn: Any) -> Comparison | None:
         if key not in expected or actual != {**scope, **expected[key]} or snapshot.get("truncated"):
             return Comparison(reason=UNAVAILABLE)
         seen.add(key)
-    return periods(scope) if seen == set(expected) else Comparison(reason=UNAVAILABLE)
+    return replace(periods(scope), bindings=bindings) if seen == set(expected) else Comparison(reason=UNAVAILABLE)

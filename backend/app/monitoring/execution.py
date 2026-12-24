@@ -5,17 +5,17 @@ from dataclasses import dataclass
 from datetime import date
 from typing import Any
 
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.data.entities import list_entities
 from app.db.models import DataSource
 from app.db.models_metrics import SemanticMetric
 from app.db.models_monitoring import MetricWatchVersion
-from app.monitoring.diagnose import authorize_diagnosis_access, resolve_diagnosis_scope
+from app.monitoring.diagnose import resolve_diagnosis_scope
 from app.monitoring.evaluator import opt_int
 from app.monitoring.quality import snapshot_metric_definition
 from app.monitoring.watch_access import connection_matches, matches
+from app.semantics.execution import MetricUnavailable, SourceUnavailable, execution_access, live_metrics
 from app.semantics.windows import history_start
 
 
@@ -48,16 +48,15 @@ def matches_definition(metric, snapshot, version) -> bool:
 
 async def bind_watch(session: AsyncSession, version: MetricWatchVersion, principal: Any,
                      *, require_actor: bool = False) -> BoundWatch:
-    # A display name or an id that happens to match a deleted key is not a substitute.
-    metric = await session.scalar(select(SemanticMetric).where(
-        SemanticMetric.key == version.metric_key).execution_options(populate_existing=True))
-    if metric is None:
-        raise WatchBindingConflict("原指标已不存在，请选择仍在使用的口径并保存新版本。")
-    actor, _, _ = await authorize_diagnosis_access(
-        session, metric=metric, principal=principal, require_explicit_when_auth_on=require_actor)
-    source = await session.get(DataSource, metric.source_id, populate_existing=True)
-    if (source is None or not source.enabled or source.id != version.source_id
-            or not connection_matches(version.rule_config, source)):
+    actor, _, allowed = await execution_access(session, principal, require_explicit=require_actor)
+    try:
+        binding = (await live_metrics(session, [version.metric_key], permitted_source_ids=allowed))[version.metric_key]
+    except SourceUnavailable as exc:
+        raise SourceChanged("原数据来源不可用或连接已变更，请重新核对数据来源。") from exc
+    except MetricUnavailable as exc:
+        raise WatchBindingConflict("原指标已不存在或停用，请选择仍在使用的口径并保存新版本。") from exc
+    source, metric = binding.source, binding.metric
+    if source.id != version.source_id or not connection_matches(version.rule_config, source):
         raise SourceChanged("原数据来源不可用或连接已变更，请重新核对数据来源。")
     if not matches(version.rule_config, source, principal):
         raise PermissionError("来源的读取范围已变更，请重新核准监控版本。")
