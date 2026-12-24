@@ -126,6 +126,8 @@ def candidate(bound: Bound, path: Tables | Workflow, needs: list[Json], source: 
     inputs = {}
     if q.implementation and q.implementation != path.key:
         error = "请求已固定其他实现。"
+    elif q.source_ids and not set(source.get("vector", {})) <= set(q.source_ids):
+        error = "该路径需要使用已选范围以外的数据源，未获准读取。"
     elif isinstance(path, Workflow):
         try:
             require(not q.as_of, "unsupported_as_of", "固定工作流不支持指定知识时点。")

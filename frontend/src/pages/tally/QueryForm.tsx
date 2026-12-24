@@ -28,11 +28,12 @@ export function QueryForm({ releases, seed, onDone, onPlan }: {
   const [plan, setPlan] = useState<Plan>()
   const [key, setKey] = useState('')
   const [partial, allow] = useState(false)
+  const [reviewed, confirm] = useState(false)
   const job = useJob()
   const ref = query.reference
   const refChoice = ref?.kind === 'actual' ? (ref.previous ? 'previous' : 'actual') : ref?.approved_id ? 'id-' + ref.approved_id : 'none'
   const setQuery = (update: Partial<Query>) => {
-    setPlan(undefined); allow(false); job.clear()
+    setPlan(undefined); allow(false); confirm(false); job.clear()
     set({ ...query, ...update })
   }
   const active = !release.paused && release.active
@@ -76,7 +77,7 @@ export function QueryForm({ releases, seed, onDone, onPlan }: {
         <Field label="已发布指标">
           <select name="release" className="field" value={release.release_id} onChange={e => {
             const r = releases.find(item => item.release_id === e.target.value)
-            if (r) { set(initial(r)); setPlan(undefined); job.clear(); allow(false) }
+            if (r) { set(initial(r)); setPlan(undefined); job.clear(); allow(false); confirm(false) }
           }}>{releases.map(r => <option key={r.release_id} value={r.release_id}>{r.name} · {r.binding_key} v{r.version}</option>)}</select>
         </Field>
         <div className="tg-dates">
@@ -172,9 +173,14 @@ export function QueryForm({ releases, seed, onDone, onPlan }: {
         </details>
         {plan?.status === 'partial' && <label className="tg-warn"><input name="partial" type="checkbox" checked={partial}
           onChange={e => allow(e.target.checked)} /> 接受仅交付当前可用的结果</label>}
+        {plan && query.question && <label className="tg-pick">
+          <input type="checkbox" required name="confirmed" checked={reviewed} onChange={e => confirm(e.target.checked)} />
+          已核对原问题中的范围、筛选、期间和参照，以当前计划为准
+        </label>}
         {!active && <p className="tg-warn">当前发布已暂停或被其他版本替代。</p>}
         <ErrorLine message={job.error} />
-        <button type="submit" className="btn btn-primary" disabled={!active || plan?.status === 'blocked' || plan?.status === 'partial' && !partial}>
+        <button type="submit" className="btn btn-primary" disabled={!active || plan?.status === 'blocked' ||
+          plan?.status === 'partial' && !partial || Boolean(plan && query.question && !reviewed)}>
           {plan ? <ArrowRight size={15} aria-hidden /> : <ListChecks size={15} aria-hidden />}
           {job.busy ? '正在处理…' : plan ? '执行查询' : '预览计划'}
         </button>

@@ -153,6 +153,7 @@ class AnalysisOptions(Contract):
 
 class Request(AnalysisOptions):
     release_id: Member
+    source_ids: list[Member] = Field(default_factory=list, max_length=80)
     period: Period
     reference: Reference | None = None
     filters: list[Constraint] = Field(default_factory=list, max_length=32)

@@ -10,6 +10,7 @@ import { History } from './History'
 import { Modeling } from './Modeling'
 import { Inbox } from './Report'
 import { Watches } from './Watch'
+import { Ask } from './Ask'
 import './tally.css'
 
 function Welcome({ catalog, onDone }: { catalog: Catalog; onDone: (value: Result) => void }) {
@@ -60,7 +61,7 @@ export default function TallyPage() {
     { to: 'inbox', title: '报告交付', icon: Mail },
     ...(data?.builder ? [{ to: 'models', title: '建模与发布', icon: Layers }] : []),
   ]
-  const active = section === 'records' ? 'history' : section || ''
+  const active = section === 'records' ? 'history' : section === 'ask' ? '' : section || ''
   useEffect(() => { scroll.current?.scrollTo(0, 0) }, [location.pathname])
   const releases = data?.releases.filter(r => r.uses.includes('explore')) ?? []
   const chosen = params.get('release')
@@ -82,11 +83,16 @@ export default function TallyPage() {
         {data && section === 'records' && record.data && <ResultView key={record.data.id} result={record.data}
           builder={data.builder} onDone={done} onRefresh={reload} />}
         {data && section === 'history' && <History onDone={done} refresh={epoch} />}
+        {data && section === 'ask' && (releases.length ?
+          <Ask key={location.key} releases={releases} onDone={done} /> : <Welcome catalog={data} onDone={done} />)}
         {data && section === 'inbox' && <Inbox refresh={epoch} reload={reload} />}
         {data && section === 'watches' && <Watches key={id} uid={id} refresh={epoch} reload={reload} />}
         {data?.builder && section === 'models' && <Modeling catalog={data} refresh={epoch} reload={reload} />}
         {data && !section && (!from || record.data) && (releases.length > 0 ?
-          <QueryForm key={from || chosen || releases[0].release_id} releases={releases} seed={seed} onDone={done} />
+          <div className="tg-stack">
+            <Link to="/tally/ask" className="tg-link">用业务问题匹配口径、日期和维度 <ArrowRight size={14} aria-hidden /></Link>
+            <QueryForm key={from || chosen || releases[0].release_id} releases={releases} seed={seed} onDone={done} />
+          </div>
           : <Welcome catalog={data} onDone={done} />)}
       </div>
     </div>

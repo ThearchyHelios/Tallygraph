@@ -43,6 +43,7 @@ export type Options = {
 export type Query = Options & {
   release_id: string; period: Period; reference: { kind: string; period?: Period; previous?: boolean; approved_id?: string } | null
   filters: Filter[]; implementation?: string | null; question?: string; row_budget?: number; query_budget?: number; as_of?: string | null
+  source_ids?: string[]
 }
 export type Plan = {
   plan_id: string; status: 'blocked' | 'partial' | 'ready'; choices: Data[]; selected: string | null

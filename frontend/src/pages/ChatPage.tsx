@@ -267,6 +267,10 @@ export function ChatPage() {
     <div className="flex min-w-0 flex-wrap items-center gap-1">
       <DepthPicker depth={depth} onChange={setDepth} />
       {scopePicker}
+      {draft.trim() && !busy && <Link className="btn btn-xs btn-ghost" to="/tally/ask"
+        state={{ question: draft, scope: scope.map(({ id, name }) => ({ id, name })) }}>
+        <ListTree size={13} aria-hidden /> 按批准口径分析
+      </Link>}
     </div>
   )
 

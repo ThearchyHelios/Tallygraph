@@ -18,7 +18,9 @@ from app.db.models_tally import (
 from app.tally.contracts import (
     FORMAT, AnalysisOptions, Contract, Json, Label, Member, Operation, Refusal, Request, require,
 )
-from app.tally.host import actions, example, followup, governance, investigation, monitor, records, reports, service, versions
+from app.tally.host import (
+    actions, example, followup, governance, investigation, monitor, questions, records, reports, service, versions,
+)
 from app.tally.host.access import Release, audience, authorize, definition, descriptor, event, identity, manager
 from app.tally.tae.search import selection
 from app.tally.tsm.binding import Definition
@@ -214,6 +216,11 @@ async def factory(s: Session, p: Actor) -> Json:
         s.add(event(p, rel.row.id, "example_factory"))
         await s.commit()
         return descriptor(rel, p)
+
+
+@router.post("/resolve")
+async def resolve_question(body: questions.Question, s: Session, p: Actor) -> Json:
+    return await questions.resolve(s, p, body)
 
 
 @router.post("/plan")
