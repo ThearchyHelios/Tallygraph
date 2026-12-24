@@ -67,7 +67,9 @@ export function WatchHistory({form, context, update}: {
   </div>
 }
 
-export function WatchReview({form, name, unit}: {form: WatchFormState; name: string; unit: string}) {
+export function WatchReview({form, name, unit, inheritedRange}: {
+  form: WatchFormState; name: string; unit: string; inheritedRange?: string
+}) {
   const target = form.monitoringTarget.mode === 'overall' ? '看整体'
     : form.monitoringTarget.mode === 'both' ? '看整体并逐个检查' : '逐个检查'
   const when = form.cron ? scheduleText(form.cron) + (form.on_data_update ? '及数据更新时' : '')
@@ -83,8 +85,8 @@ export function WatchReview({form, name, unit}: {form: WatchFormState; name: str
   const condition = !criterion || form.consecutive === '' ? '待补充异常条件'
     : compare + '连续 ' + form.consecutive + ' 期' + criterion + '时标记异常'
   return <div className="sm:col-span-2 rounded-lg border border-accent/25 bg-accent/5 p-3 leading-relaxed" data-testid="watch-review">
-    <b>{name}</b> · {range} · {list
-      ? (form.monitoringTarget.mode === 'both' ? '看整体，另' : '') + list : target}
+    <b>{name}</b> · {inheritedRange ?? <>{range} · {list
+      ? (form.monitoringTarget.mode === 'both' ? '看整体，另' : '') + list : target}</>}
     <p>{when}检查。{condition}。</p>
     <p>{form.notifications.length ? '启用前需核对 ' + form.notifications.length + ' 个外部渠道。' : '仅在系统内查看异常。'}</p>
     <p className="text-dim">保存不会自动启用。请先回放，再决定是否正式启用。</p>

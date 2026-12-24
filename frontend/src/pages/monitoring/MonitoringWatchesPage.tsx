@@ -26,6 +26,7 @@ import { useAuth, atLeast, loginOn } from '../../store/auth'
 import { useWatchCatalog, WatchCatalogNotice } from './WatchCatalog'
 import { WatchSchedule } from './WatchSchedule'
 import { WatchHistory, WatchQuestion, WatchReview } from './WatchGuide'
+import { QuestionObjects } from '../WatchQuestionAction'
 import { WatchRecipients } from './WatchRecipients'
 import { WatchRosterDialog } from './WatchRosterDialog'
 import { WatchAdjustmentPanel } from './WatchAdjustmentPanel'
@@ -38,6 +39,7 @@ import type {
   NLWatchParseResult,
   WatchDraftFromCheckResult,
   WatchDraftPreviewResult,
+  WatchQuestionDraft,
   WatchHealth,
 } from '../../api/monitoring'
 import { Modal, Spinner, toast } from '../../components/ui'
@@ -163,6 +165,9 @@ export function MonitoringWatchesPage() {
   const [saving, setSaving] = useState(false)
   const [editingWatch, setEditingWatch] = useState<MonitoringWatch | null>(null)
   const [fromCheckDraft, setFromCheckDraft] = useState<WatchDraftFromCheckResult | null>(null)
+  const [question, setQuestion] = useState<WatchQuestionDraft>()
+  const [selectedObjects, setSelectedObjects] = useState<string[]>([])
+  const [confirmAll, setConfirmAll] = useState(false)
   const [draftPreview, setDraftPreview] = useState<WatchDraftPreviewResult | null>(null)
   const [history, setHistory] = useState<MetricMonitoringContext | null>(null)
   const [rosterOpen, setRosterOpen] = useState(false)
@@ -284,6 +289,9 @@ export function MonitoringWatchesPage() {
     setSelection(null)
     setEditingWatch(null)
     setFromCheckDraft(null)
+    setQuestion(undefined)
+    setSelectedObjects([])
+    setConfirmAll(false)
     setNlResult(null)
     setNlPrompt('')
     setNlBusy(false)
@@ -308,12 +316,13 @@ export function MonitoringWatchesPage() {
 
   useEffect(() => {
     const fromCheck = searchParams.get('from_check')
+    const turn = searchParams.get('question')
     const ref = searchParams.get('definition')
     const edit = searchParams.get('edit')
     const create = searchParams.get('create') === '1'
-    if (!fromCheck && !create && edit === null) return
+    if (!fromCheck && !create && edit === null && turn === null) return
     const next = new URLSearchParams(searchParams)
-    for (const field of ['from_check', 'definition', 'create', 'edit']) next.delete(field)
+    for (const field of ['from_check', 'definition', 'create', 'edit', 'question']) next.delete(field)
     setSearchParams(next, { replace: true, state: null })
     resetEditor()
     setCreateOpen(false)
@@ -324,6 +333,22 @@ export function MonitoringWatchesPage() {
     if (requirement.trim()) setCreateTab('nl')
     const sequence = opening.current
     const openDraft = async () => {
+      if (turn !== null) {
+        if (!turn || fromCheck || ref !== null || edit !== null || definitionRef !== undefined) {
+          throw new Error('请从一条已核对的问数结果建立监控。')
+        }
+        const [offer, enabled] = await Promise.all([monitoringApi.getWatchDraftFromQuestion(turn), loadCatalog()])
+        if (sequence !== opening.current) return
+        const metric = enabled.items.find(m => m.key === offer.metric_key)
+        if (!metric || offer.turn_id !== turn) throw new Error('原问数指标已不可用，请返回重新提问。')
+        setQuestion(offer)
+        setSelection(offer)
+        setForm({...defaultsFor({...metric, default_time_grain: offer.grain}),
+          name: [...offer.filters, offer.name, '持续跟踪'].join(' ').slice(0, 200), timezone: offer.timezone})
+        setCreateTab('form')
+        setCreateOpen(true)
+        return
+      }
       if (edit !== null) {
         if (!edit || create || fromCheck || ref !== null) throw new Error('请只选择一条现有监控进行编辑。')
         const fromQuestion = !!requirement || definitionRef !== undefined || requestedRevision !== undefined
@@ -436,13 +461,26 @@ export function MonitoringWatchesPage() {
   const pending = (nlResult?.ambiguities ?? []).filter(a => a.field !== 'scope' && (selection || a.field !== 'metric_key'))
   const needsConfirmation = (createTab === 'nl' && !nlResult) ||
     (!!nlResult && (!selectedMetricObj || pending.some((_, i) => !confirmed.includes(i)) || !confirmed.includes(-1)))
-  const error = watchFormError(form) || (!selectedMetricObj ? '该指标不可用，请重新选择。' : '')
+  const needsAll = !!question && !question.filters.length && !question.objects.length
+  const inheritedRange = question && [
+    ...question.filters, question.objects.length ? '逐个检查已选的 ' + selectedObjects.length + ' 个对象'
+      : needsAll ? (confirmAll ? '全部已授权对象' : '范围待确认') : '按原范围汇总',
+  ].join(' · ')
+  const error = (question && question.timezone !== form.timezone && '请沿用问数指标的业务时区 ' + question.timezone) ||
+    (question?.objects.length && !selectedObjects.length && '请勾选要检查的对象。') ||
+    (needsAll && !confirmAll && '请确认跟踪全部已授权对象。') ||
+    watchFormError(form, !!question) || (!selectedMetricObj ? '该指标不可用，请重新选择。' : '')
   const managedByOthers = !advanced && form.notifications.length > 0
-  const draftConfig = () => ({
-    ...buildDraftConfigFromForm(form),
-    ...(selection && {definition_ref: selection.ref}),
-    ...(managedByOthers && {notifications: undefined}),
-  })
+  const draftConfig = () => {
+    const config = buildDraftConfigFromForm(form)
+    if (question) {
+      // Only server-issued choices travel back. Never copy display names into the filters.
+      for (const k of ['scope', 'monitoring_target', 'explicit_all_scope']) delete config[k]
+      config.from_question = {turn_id: question.turn_id, objects: selectedObjects, confirm_all: confirmAll}
+    }
+    return {...config, ...(selection && {definition_ref: selection.ref}),
+      ...(managedByOthers && {notifications: undefined})}
+  }
 
   const checkDraft = async (config: Record<string, unknown>, showRoster = false) => {
     if (error) {
@@ -501,7 +539,7 @@ export function MonitoringWatchesPage() {
         try {
           const previous = form.original?.form.notifications ?? []
           const changed = JSON.stringify(previous) !== JSON.stringify(form.notifications)
-          const note = adjusted ? '核对 AI 建议后手动调整规则' : editingWatch ? '调整跟踪规则' : origin ? '从检查单建立跟踪' :
+          const note = question ? '沿用已核对的问数结果建立跟踪' : adjusted ? '核对 AI 建议后手动调整规则' : editingWatch ? '调整跟踪规则' : origin ? '从检查单建立跟踪' :
             nlResult ? '核对自然语言建议后建立跟踪' : '首次建立跟踪'
           const recipients = changed ? '，调整提醒渠道（' + previous.length + ' 个 → ' + form.notifications.length + ' 个）' : ''
           const roster = form.roster ? '，核对跟踪名单（共 ' + form.roster.objects.length + ' 个）' : ''
@@ -1128,7 +1166,7 @@ export function MonitoringWatchesPage() {
               requirement={nlPrompt} definitionRef={selection?.ref} unit={selectedMetricObj?.unit ?? ''} onBusy={setNlBusy}
               onApply={next => { setAdjusted(true); setForm(next) }} />
           )}
-          {!editingWatch && !origin && (
+          {!editingWatch && !origin && !question && (
             <div className="flex gap-2 border-b pb-2">
               <button
                 type="button"
@@ -1155,8 +1193,8 @@ export function MonitoringWatchesPage() {
             </div>
           )}
 
-          {selection && <p className="text-xs">{editingWatch ? '已核对问数选择的口径' : '已从口径目录选择'} {selection.name} · {selection.caption} · 版本 {selection.edition}。请确认跟踪范围和规则。</p>}
-          {createTab === 'nl' && !editingWatch && !origin && (
+          {selection && !question && <p className="text-xs">{editingWatch ? '已核对问数选择的口径' : '已从口径目录选择'} {selection.name} · {selection.caption} · 版本 {selection.edition}。请确认跟踪范围和规则。</p>}
+          {createTab === 'nl' && !editingWatch && !origin && !question && (
             <div className="flex flex-col gap-3 rounded-lg border bg-elev/50 p-3.5">
               <label className="text-xs font-medium text-fg">
                 描述业务监控需求。重新起草会替换表单内容，不会自动启用监控或通知。
@@ -1307,6 +1345,9 @@ export function MonitoringWatchesPage() {
               </WatchQuestion>
               <WatchQuestion number={2} title="要看哪些业务对象？">
                 <div className="sm:col-span-2">
+                  {question ? <QuestionObjects draft={question} selected={selectedObjects} confirmAll={confirmAll}
+                    update={(refs, all) => { setSelectedObjects(refs); setConfirmAll(all); setForm(form) }}
+                    open={id => { closeEditor(); setSearchParams({watch: id}, {replace: true}) }} /> :
                   <BusinessScopePicker
                     onContextLoaded={context => {
                       setHistory(context)
@@ -1333,7 +1374,7 @@ export function MonitoringWatchesPage() {
                         scopeError,
                       }))
                     }
-                  />
+                  />}
                 </div>
                 {usesRoster(form) && <div className="sm:col-span-2 flex flex-wrap items-center gap-2">
                   <button type="button" className="btn btn-sm" disabled={!!error || previewBusy || saving}
@@ -1566,7 +1607,8 @@ export function MonitoringWatchesPage() {
               </div>
               </div>
               </details>
-              {selectedMetricObj && <WatchReview form={form} name={selectedMetricObj.name} unit={selectedMetricObj.unit} />}
+              {selectedMetricObj && <WatchReview form={form} name={selectedMetricObj.name} unit={selectedMetricObj.unit}
+                inheritedRange={inheritedRange} />}
               <div className="sm:col-span-2 flex flex-wrap items-center justify-end gap-2">
                 <button
                   type="button"

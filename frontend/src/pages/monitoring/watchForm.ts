@@ -210,11 +210,11 @@ export function usesRoster(f: WatchFormState) {
     f.monitoringTarget.split_by.some(key => !(key in f.scope))
 }
 
-export function watchFormError(f: WatchFormState): string {
+export function watchFormError(f: WatchFormState, inheritedScope = false): string {
   if (!f.metric_key) return '请选择要跟踪的指标。'
   if (f.pendingRemoval) return '请先确认或取消移除提醒渠道。'
   if (f.scopeError) return f.scopeError
-  if (!Object.keys(f.scope).length && !f.explicitAllScope) return '请选择业务对象，或点击「设为全量范围」。'
+  if (!inheritedScope && !Object.keys(f.scope).length && !f.explicitAllScope) return '请选择业务对象，或点击「设为全量范围」。'
   if (f.monitoringTarget.mode !== 'overall' && !f.monitoringTarget.split_by.length) return '请选择要逐个检查的对象类型。'
   if (!['day', 'week', 'month'].includes(f.grain)) return '请选择支持按日、周或月跟踪的指标。'
   if (f.frequency) {

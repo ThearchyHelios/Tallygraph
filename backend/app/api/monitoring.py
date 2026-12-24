@@ -768,7 +768,7 @@ def _watch_view(value: Any) -> Any:
         return [_watch_view(v) for v in value]
     if not isinstance(value, dict):
         return value
-    hidden = {"_check_origin", "_source_access"}
+    hidden = {"_check_origin", "_source_access", "_question_origin"}
     if deps.restricted():
         hidden.update(("reconcile_spec", "event_policy", "event_policy_meta", "sql", "sql_template",
                        "sql_expression", "filter_sql", "valid_filter_sql", "dependency_payload",
@@ -838,7 +838,7 @@ async def _authorized_check_for_watch(
 
 async def _watch_config(
     session: AsyncSession, config: dict[str, Any] | None, *, run_id: str | None = None, key: str | None = None,
-    existing: dict[str, Any] | None = None,
+    existing: dict[str, Any] | None = None, first_version: bool = False,
 ) -> dict[str, Any]:
     from app.notify.monitoring import selected
 
@@ -854,6 +854,16 @@ async def _watch_config(
             if channels != [] and not await selected(session, channels):
                 raise CodedHTTPException(422, "通知渠道未授权或已变更，请重新选择。", "invalid_notification_channel")
     cfg.pop("_check_origin", None)
+    cfg.pop("_question_origin", None)
+    cfg.pop("question_labels", None)
+    origin = (existing or {}).get("_question_origin") if first_version else None
+    if "from_question" in cfg or origin:
+        from app.monitoring.watch_question import apply_selection
+
+        if run_id or existing is not None and not origin:
+            raise CodedHTTPException(409, "请只从本次问数结果创建新监控。", "watch_question_changed")
+        cfg = await apply_selection(session, cfg, key=key, selection=cfg.pop("from_question", origin),
+                                    existing=existing)
     if "definition_ref" in cfg:
         await watch_definition(session, cfg.pop("definition_ref"), key=key or cfg.get("metric_key") or "")
     if deps.restricted():
@@ -865,6 +875,14 @@ async def _watch_config(
         cfg = from_check(report, cfg)
         cfg["_check_origin"] = run_id
     return cfg
+
+
+@router.get("/questions/{turn_id}/watch-draft")
+async def api_watch_draft_from_question(turn_id: str, session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
+    """Load a verified selection and links to existing watches without starting a new watch."""
+    from app.monitoring.watch_question import draft
+
+    return await draft(session, turn_id)
 
 
 @router.get("/checks/{run_id}/watch-draft")
@@ -1045,9 +1063,10 @@ async def api_patch_watch_draft(
 ) -> dict[str, Any]:
     try:
         config = payload.draft_config
-        detail = await get_watch_detail(session, watch_id) if config and {"definition_ref", "notifications"} & config.keys() else None
+        detail = await get_watch_detail(session, watch_id) if config else None
         key = detail["metric_key"] if detail and "definition_ref" in config else None
-        draft = await _watch_config(session, config, key=key, existing=(detail or {}).get("draft_config")) if config else config
+        draft = await _watch_config(session, config, key=key, existing=(detail or {}).get("draft_config"),
+                                    first_version=not (detail or {}).get("latest_version")) if config else config
         updated = await update_watch_draft(
             session,
             watch_id=watch_id,
@@ -1071,7 +1090,8 @@ async def _saved_watch_edits(
 ) -> dict[str, Any]:
     existing = detail.get("draft_config") or {}
     key = detail["metric_key"] if config and "definition_ref" in config else None
-    edits = await _watch_config(session, config, key=key, existing=existing)
+    edits = await _watch_config(session, config, key=key, existing=existing,
+                                first_version=not detail.get("latest_version"))
     if origin := existing.get("_check_origin"):
         return await _watch_config(session, merge_watch_config(existing, edits), run_id=origin, existing=existing)
     return edits

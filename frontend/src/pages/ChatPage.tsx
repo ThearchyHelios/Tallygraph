@@ -1,3 +1,4 @@
+import { WatchQuestionAction } from './WatchQuestionAction'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from 'react'
 import { ChatTasks, needsTaskReview, proposeTask, type TaskPrompt } from './ChatTasks'
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
@@ -480,6 +481,9 @@ export function ChatPage() {
                 </div>
               )}
               {doneWithRun && <LedgerTurn runId={turn.run!.id} runClass={turn.run!.run_class} done readOnly={!!trashed} />}
+              {doneWithRun && turn.serverId && !trashed && turn.meta?.questionScope?.metric_name && (
+                <WatchQuestionAction turnId={turn.serverId} />
+              )}
               {canAttr && (
                 <ChatTurnAttributionBar
                   turnId={turn.serverId}

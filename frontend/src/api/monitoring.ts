@@ -1,4 +1,17 @@
 import { actorHeader, del, get, patch, post, request, type RequestOptions } from './http'
+import type { WatchDefinition } from './watchDefinition'
+
+export type WatchQuestionDraft = WatchDefinition & {
+  ref: string
+  turn_id: string
+  grain: 'day' | 'week' | 'month'
+  timezone: string
+  start: string
+  end: string
+  filters: string[]
+  objects: Array<{ref: string; label: string}>
+  watches: Array<Pick<MonitoringWatch, 'id' | 'name' | 'state'>>
+}
 
 // ---------------------------------------------------------------------------
 // Shared Types (aligned with backend/app/api/monitoring.py)
@@ -1064,6 +1077,8 @@ export const monitoringApi = {
       { prompt, expected_revision: watch.revision, definition_ref }),
   getWatchDraftFromCheck: (runId: string) =>
     get<WatchDraftFromCheckResult>(`/monitoring/checks/${encodeURIComponent(runId)}/watch-draft`),
+  getWatchDraftFromQuestion: (turnId: string) =>
+    get<WatchQuestionDraft>(`/monitoring/questions/${encodeURIComponent(turnId)}/watch-draft`),
   previewWatchDraft: (config: Record<string, unknown>, fromCheckRunId?: string) =>
     post<WatchDraftPreviewResult>('/monitoring/watches/preview-draft', { config, from_check_run_id: fromCheckRunId }),
   createWatch: (body: {

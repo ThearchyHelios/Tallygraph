@@ -51,7 +51,12 @@ export function WatchSummary({watch, metric, advanced}: {
   const unit = metric?.unit ?? ''
   const period = f.grain === 'month' ? '月' : f.grain === 'week' ? '周' : '日'
   const dimension = (key: string) => metric?.dimensions?.find(d => d.key === key)?.label || key
-  const scope = Object.entries(f.scope).map(([key, val]) => dimension(key) + ' ' + String(val)).join('、')
+  const labels = Array.isArray(watch.draft_config.question_labels) ? watch.draft_config.question_labels : []
+  const describe = ([key, value]: [string, unknown]) => {
+    const item = labels.find(row => row?.dimension === key && row.value === value)
+    return typeof item?.name === 'string' ? item.name : dimension(key) + ' ' + String(value)
+  }
+  const scope = Object.entries(f.scope).map(describe).join('、')
   const mode = f.monitoringTarget.mode
   const across = mode === 'overall' ? '整体检查' : (mode === 'both' ? '整体并逐个检查' : '逐个检查') + f.monitoringTarget.split_by.map(dimension).join('、')
   const roster = usesRoster(f) ? '（仅限名单内对象）' : ''
@@ -63,7 +68,7 @@ export function WatchSummary({watch, metric, advanced}: {
     f.baseline_kind === 'fixed_threshold' ? recoverOps[f.op] + ' ' + f.recover_threshold + unit :
     shift + '回到 ' + f.recover_threshold + units(f, unit) + ' 以内'
   const sections = [
-    ['跟踪范围', (scope || '全部已授权对象') + ' · ' + across + roster],
+    ['跟踪范围', (scope || (usesRoster(f) && mode === 'per_object' ? '已确认名单' : '全部已授权对象')) + ' · ' + across + roster],
     ['检查安排', scheduleText(f.cron) + (f.cron ? '（' + f.timezone + '）' : '') + (f.on_data_update ? '，数据更新时也检查' : '')],
     ['比较依据', '按' + period + '统计 · ' + baselineText(f)],
     ['发现异常', '连续 ' + f.consecutive + ' 期' + conditionText(f, unit)],
@@ -83,7 +88,7 @@ export function WatchSummary({watch, metric, advanced}: {
           <summary className="cursor-pointer">已确认的跟踪名单 · {f.monitoringTarget.object_snapshot.length} 个对象</summary>
           <ul className="mt-2 max-h-48 space-y-1 overflow-y-auto text-dim">
             {f.monitoringTarget.object_snapshot.map((obj, i) => <li className="break-words" key={i}>
-              {Object.entries(obj).map(([key, value]) => dimension(key) + ' ' + value).join(' · ')}
+              {Object.entries(obj).map(describe).join(' · ')}
             </li>)}
           </ul>
           <p className="mt-2 text-dim">如需纳入新对象或移除已有对象，请在编辑配置时核对跟踪名单。</p>
