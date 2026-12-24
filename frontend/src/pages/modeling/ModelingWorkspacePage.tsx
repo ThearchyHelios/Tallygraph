@@ -52,7 +52,8 @@ import {
   SamplePacksDrawer,
   WorkspaceHubList,
 } from './ModelingOnboardingPanel'
-import { RevisionReview } from './RevisionReview'
+import { CurrentSettings, DraftChanges, PublicationPolicy, RevisionReview, TrialChanges } from './RevisionReview'
+import { WatchStateBadge } from '../monitoring/MonitoringCharts'
 import { ModelingRelationshipGraphView } from './ModelingRelationshipGraph'
 import { draftRule, initialRule, ModelingWatchRule } from './ModelingWatchRule'
 
@@ -612,7 +613,9 @@ function WorkspaceScreen({target, creating, requirement}: {target?: MetricTarget
     }
   }
 
-  const previewReady = !!impactPreview?.can_publish && impactPreview.workspace_revision === detail?.revision &&
+  const canMigrate = watchMigrationMode !== 'migrate_selected' || (selectedMigrateWatchIds.length > 0 &&
+    selectedMigrateWatchIds.every(id => impactPreview?.affected_watches.some(w => w.watch_id === id)))
+  const previewReady = canMigrate && !!impactPreview?.can_publish && impactPreview.workspace_revision === detail?.revision &&
     selectedPublishKeys.length === impactPreview.selected_candidates.length &&
     impactPreview.selected_candidates.every(c => selectedPublishKeys.includes(c.candidate_key))
   const handlePublish = async () => {
@@ -625,7 +628,7 @@ function WorkspaceScreen({target, creating, requirement}: {target?: MetricTarget
         selected_candidate_keys: selectedPublishKeys,
         request_id: reqId,
         watch_migration_mode: watchMigrationMode,
-        selected_watch_ids: selectedMigrateWatchIds,
+        selected_watch_ids: watchMigrationMode === 'migrate_selected' ? selectedMigrateWatchIds : [],
         isolate_legacy_conflicts: isolateLegacyConflicts,
         reason: publishReason.trim() || '经业务确认与独立对账核验后发布',
       }, target)
@@ -901,7 +904,7 @@ function WorkspaceScreen({target, creating, requirement}: {target?: MetricTarget
 
       {/* Main Content */}
       <main className="flex-1 overflow-y-auto">
-        <div className="mx-auto flex max-w-[1360px] flex-col gap-5 p-5">
+        <div className="mx-auto flex max-w-[1360px] flex-col gap-5 p-3 sm:p-5">
           {/* Draft Isolation Notice */}
           <div
             className="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-4 py-2.5 text-xs"
@@ -1723,6 +1726,7 @@ function WorkspaceScreen({target, creating, requirement}: {target?: MetricTarget
               {/* ============================================================= */}
               {activeTab === 'verify' && (
                 <div className="flex flex-col gap-5">
+                  {metricCandidates.map(metric => <DraftChanges key={metric.id} metric={metric} />)}
                   {/* Side-by-Side Trial Reconciliation */}
                   <section className="rounded-xl border bg-panel p-5 flex flex-col gap-4">
                     <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1734,7 +1738,7 @@ function WorkspaceScreen({target, creating, requirement}: {target?: MetricTarget
                           系统使用单独上传的参考报表或独立复算结果，逐项核对候选指标并检查边界情况。
                         </p>
                       </div>
-                      <div className="flex items-center gap-2 text-xs">
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
                         <label className="text-2xs text-dim">容差 (±)</label>
                         <input
                           className="field mono w-20 h-8 text-xs"
@@ -1837,9 +1841,10 @@ function WorkspaceScreen({target, creating, requirement}: {target?: MetricTarget
                           )}
 
                           {vr.self_verification_forbidden_note && (
-                            <p className="rounded border border-[var(--warn)]/40 bg-panel px-3 py-1.5 text-2xs text-[var(--warn)]">
-                              {vr.self_verification_forbidden_note}
-                            </p>
+                            <details className="text-2xs text-dim">
+                              <summary className="cursor-pointer">核验需要哪些独立依据</summary>
+                              <p className="mt-1">{vr.self_verification_forbidden_note}</p>
+                            </details>
                           )}
 
                           {Array.isArray(mc.payload.unmapped_rules) && mc.payload.unmapped_rules.length > 0 && (
@@ -1877,6 +1882,7 @@ function WorkspaceScreen({target, creating, requirement}: {target?: MetricTarget
                             </div>
                           )}
 
+                          {comps.length > 0 && <TrialChanges rows={comps} />}
                           {comps.length > 0 ? (
                             <div className="overflow-x-auto">
                               <table className="w-full text-left text-xs tnum">
@@ -1886,8 +1892,9 @@ function WorkspaceScreen({target, creating, requirement}: {target?: MetricTarget
                                     <th className="py-1.5 pr-3">核对对象 / 范围</th>
                                     <th className="py-1.5 pr-3">线上旧口径</th>
                                     <th className="py-1.5 pr-3">候选新口径</th>
+                                    <th className="py-1.5 pr-3">较旧口径变化</th>
                                     <th className="py-1.5 pr-3">独立参考 / 独立复算</th>
-                                    <th className="py-1.5 pr-3">偏差</th>
+                                    <th className="py-1.5 pr-3">与参考值偏差</th>
                                     <th className="py-1.5">核验结论</th>
                                   </tr>
                                 </thead>
@@ -1902,10 +1909,15 @@ function WorkspaceScreen({target, creating, requirement}: {target?: MetricTarget
                                         )}
                                       </td>
                                       <td className="py-2 pr-3 text-dim">
-                                        {row.live_value != null ? row.live_value.toFixed(2) : '无旧口径'}
+                                        {row.live_value != null ? row.live_value.toFixed(2) : '无可比值'}
                                       </td>
                                       <td className="py-2 pr-3 font-semibold text-fg">
                                         {row.candidate_value != null ? row.candidate_value.toFixed(2) : '—'}
+                                      </td>
+                                      <td className="py-2 pr-3" data-trial-change="">
+                                        {row.diff_vs_live != null && row.live_value != null && row.candidate_value != null
+                                          ? `${row.diff_vs_live > 0 ? '+' : ''}${row.diff_vs_live.toFixed(2)}`
+                                          : '—'}
                                       </td>
                                       <td className="py-2 pr-3 text-accent">
                                         {row.reference_value != null
@@ -2199,13 +2211,18 @@ function WorkspaceScreen({target, creating, requirement}: {target?: MetricTarget
                     {/* Migration Policy */}
                     <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                       <div>
-                        <label className="mb-1 block text-2xs text-dim">已有运行中监控任务处理策略</label>
+                        <label htmlFor="migration-mode" className="mb-1 block text-2xs text-dim">已有监控如何处理</label>
                         <select
                           className="field text-xs"
+                          id="migration-mode"
                           value={watchMigrationMode}
-                          onChange={(e) => setWatchMigrationMode(e.target.value as typeof watchMigrationMode)}
+                          disabled={!!busy}
+                          onChange={(e) => {
+                            setSelectedMigrateWatchIds([])
+                            setWatchMigrationMode(e.target.value as typeof watchMigrationMode)
+                          }}
                         >
-                          <option value="keep_old_pinned">保留已有监控继续按原确认口径运行（推荐，零打扰）</option>
+                          <option value="keep_old_pinned">保留已有监控的版本绑定</option>
                           <option value="versioned_coexist">新旧口径并行共存（生成新版独立指标）</option>
                           <option value="migrate_selected">仅将勾选的既有监控升级到新版本</option>
                         </select>
@@ -2232,10 +2249,14 @@ function WorkspaceScreen({target, creating, requirement}: {target?: MetricTarget
                             涉及指标 {impactPreview.affected_metrics.length} 个 · 关联监控 {impactPreview.affected_watches.length} 个 · 历史异常 {impactPreview.affected_incidents_count} 条
                           </span>
                         </div>
+                        {impactPreview.change_policy && <PublicationPolicy policy={impactPreview.change_policy} />}
+                        {!canMigrate && <p className="text-warn" role="alert">
+                          {impactPreview.affected_watches.length ? '请选择要升级的监控，或保留原版本绑定。' : '没有可升级的监控，请选择保留原版本绑定。'}
+                        </p>}
                         {impactPreview.blockers.length > 0 && (
                           <ul className="space-y-1 text-[var(--err)]">
                             {impactPreview.blockers.map((b, i) => (
-                              <li key={i}>• [{b.code}] {b.message}</li>
+                              <li key={i}>• {b.message}</li>
                             ))}
                           </ul>
                         )}
@@ -2266,13 +2287,16 @@ function WorkspaceScreen({target, creating, requirement}: {target?: MetricTarget
                         )}
                         {impactPreview.planned_targets?.metrics &&
                           Object.keys(impactPreview.planned_targets.metrics).length > 0 && (
-                            <div className="flex flex-wrap gap-1.5 pt-0.5">
-                              {Object.entries(impactPreview.planned_targets.metrics).map(([ck, plan]) => (
-                                <span key={ck} className="rounded border bg-panel px-2 py-0.5 mono text-[10px] text-dim">
-                                  {plan.target_key} ({plan.action === 'create_isolated' ? '独立隔离新建' : plan.action === 'update_own' ? '更新本空间' : plan.action === 'update_shared' ? '显式共享升级' : '新建'})
-                                </span>
-                              ))}
-                            </div>
+                            <details>
+                              <summary className="cursor-pointer text-dim">查看发布目标标识</summary>
+                              <div className="flex flex-wrap gap-1.5 pt-0.5">
+                                {Object.entries(impactPreview.planned_targets.metrics).map(([ck, plan]) => (
+                                  <span key={ck} className="rounded border bg-panel px-2 py-0.5 mono text-[10px] text-dim">
+                                    {plan.target_key} ({plan.action === 'create_isolated' ? '独立隔离新建' : plan.action === 'update_own' ? '更新本空间' : plan.action === 'update_shared' ? '显式共享升级' : '新建'})
+                                  </span>
+                                ))}
+                              </div>
+                            </details>
                           )}
                         {!target && !impactPreview.can_publish &&
                           impactPreview.can_publish_primary_without_factors &&
@@ -2299,10 +2323,11 @@ function WorkspaceScreen({target, creating, requirement}: {target?: MetricTarget
                           <div className="space-y-1 pt-1">
                             <div className="font-medium text-fg">受影响监控任务清单：</div>
                             {impactPreview.affected_watches.map((w) => (
-                              <label key={w.watch_id} className="flex items-center gap-2 text-dim">
+                              <label key={w.watch_id} className="flex flex-wrap items-center gap-2 text-dim">
                                 {watchMigrationMode === 'migrate_selected' && (
                                   <input
                                     type="checkbox"
+                                    disabled={!!busy}
                                     checked={selectedMigrateWatchIds.includes(w.watch_id)}
                                     onChange={(e) =>
                                       setSelectedMigrateWatchIds((prev) =>
@@ -2314,7 +2339,8 @@ function WorkspaceScreen({target, creating, requirement}: {target?: MetricTarget
                                   />
                                 )}
                                 <span className="font-medium text-fg">{w.name}</span>
-                                <span>({w.state}) — {w.protection_note}</span>
+                                <WatchStateBadge state={w.state} />
+                                <span>{w.protection_note}</span>
                               </label>
                             ))}
                           </div>
@@ -2434,7 +2460,7 @@ function WorkspaceScreen({target, creating, requirement}: {target?: MetricTarget
                     {!metricCandidates.length ? <p>请先在资料导入中准备要维护的指标。</p> : <>
                       <label className="flex flex-wrap items-center gap-3">
                         对比目标指标
-                        <select className="field max-w-sm" aria-label="对比目标指标"
+                        <select className="field min-w-0 max-w-sm" aria-label="对比目标指标"
                           value={v2CandKey} disabled={!!target || !!busy}
                           onChange={e => {
                             setV2CandKey(e.target.value)
@@ -2449,6 +2475,8 @@ function WorkspaceScreen({target, creating, requirement}: {target?: MetricTarget
                           </option>)}
                         </select>
                       </label>
+                      {revisionMetric && !revisionMetric.pending_revision && (revisionMetric.draft_changes?.length
+                        ? <DraftChanges metric={revisionMetric} /> : <CurrentSettings metric={revisionMetric} />)}
                       {revisionMetric?.pending_revision ? (
                         <RevisionReview key={revisionMetric.pending_revision.review_ref}
                           review={revisionMetric.pending_revision} technical={detail.can_view_technical}

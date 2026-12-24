@@ -124,6 +124,7 @@ export interface ModelingCandidate {
     applicable_scope?: Record<string, unknown>
   }
   target_ref: string
+  draft_changes?: Array<{field: string; label: string; previous?: unknown; draft: unknown}> | null
   pending_revision?: {
     review_ref: string
     title: string
@@ -404,6 +405,7 @@ export interface ModelingWorkspaceDetail extends ModelingWorkspaceSummary {
 }
 
 export interface ModelingImpactPreview {
+  change_policy?: { kinds: string[]; title: string; consequence: string; actions: string[]; recalculates: boolean }
   ok: boolean
   workspace_id: string
   workspace_revision: number

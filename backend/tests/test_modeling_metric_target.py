@@ -169,6 +169,9 @@ async def test_reopen_and_apply_only_the_reviewed_document(iso_env):
     current = await read()
     assert current["payload"]["business_summary"] == second_text
     assert current["pending_revision"] is None
+    summary, = [f for f in current["draft_changes"] if f["field"] == "business_summary"]
+    assert summary["draft"] == second_text and summary["previous"] != second_text
+    assert (await read())["draft_changes"] == current["draft_changes"]
     duplicate = await client.post(path + "/v2-diff/apply", params=target, json=request)
     assert duplicate.status_code == 409
 
@@ -190,6 +193,10 @@ async def test_unpublished_revision_preserves_the_previous_watch_rules(iso_env, 
     candidate = await db.scalar(select(ModelingCandidate).where(ModelingCandidate.target_ref == metric.key)
                                 .execution_options(populate_existing=True))
     assert candidate.status != "published"
+    from app.modeling.analyzer import serialize_candidate
+    reader_changes = serialize_candidate(candidate, include_technical=False)["draft_changes"]
+    assert any(f["field"] == "business_summary" for f in reader_changes)
+    assert all("previous" not in f and "technical" not in f for f in reader_changes)
     assert await published_watch_context(db, metric) == before
     # Even a locally verified edit must not replace the calculation before publication.
     candidate.status = "verified"

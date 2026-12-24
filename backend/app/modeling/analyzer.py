@@ -54,6 +54,7 @@ from app.db.models_modeling import (
 )
 from app.modeling.questions import serialize_question
 from app.modeling.ratio_formulas import FACTOR_NAMES, FACTOR_SOURCE, PRIMARY_SOURCE, is_generated_ratio
+from app.modeling.revision_fields import draft_changes
 from app.modeling.transactions import reserve_workspace_write, staged_calculation
 from app.modeling.verifier import evaluate_workspace_candidates, workspace_candidates
 from app.monitoring.ai_runtime import _extract_json_object, resolve_monitoring_llm
@@ -252,6 +253,8 @@ def serialize_candidate(c: ModelingCandidate, *, include_technical: bool = True)
         "applicable_scope": dict(c.applicable_scope or {}),
         "payload": payload,
         "pending_revision": review,
+        "draft_changes": draft_changes(c.baseline_payload, payload, include_previous=include_technical)
+        if c.kind == "metric" and c.target_ref and c.baseline_payload else None,
         "has_local_overrides": bool(c.local_override_fields),
         "local_override_fields": list(c.local_override_fields or []),
         "provenance": list(c.provenance or []),

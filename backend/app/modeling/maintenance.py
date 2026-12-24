@@ -44,19 +44,10 @@ from app.modeling.analyzer import (
     add_source_document,
     revision_review_ref,
 )
+from app.modeling.revision_fields import revision_fields
 from app.modeling.transactions import reserve_workspace_write
 from app.modeling.verifier import verify_workspace_candidates
 from app.monitoring.store import MonitoringConflictError, MonitoringValidationError
-
-_DIFF_FIELDS = (
-    ("unit", "展示单位"),
-    ("default_time_grain", "默认统计粒度"),
-    ("business_summary", "业务口径说明"),
-    ("cross_day_attribution", "跨日区间归属规则"),
-    ("deduction_date_rule", "调整项日期归属规则"),
-    ("capacity_dedup_rule", "多行分母汇总规则"),
-    ("threshold_hint", "建议异常阈值"),
-)
 
 
 def _extract_v2_rules_from_text(text: str, selection: Any = "auto") -> dict[str, Any]:
@@ -200,11 +191,7 @@ async def import_revised_spec_and_diff(
         local_overrides = set(cand.local_override_fields or [])
         field_diffs: list[dict[str, Any]] = []
 
-        for fkey, flabel in _DIFF_FIELDS:
-            if live_p.get("metric_kind", "ratio") != "ratio" and fkey in {
-                "capacity_dedup_rule", "deduction_date_rule", "cross_day_attribution",
-            }:
-                continue
+        for fkey, flabel in revision_fields(live_p):
             r_val = extracted_r[fkey] if fkey in extracted_r else _MISSING
             l_val = live_p[fkey] if fkey in live_p else _MISSING
             b_val = base_p[fkey] if (baseline_known and fkey in base_p) else _MISSING

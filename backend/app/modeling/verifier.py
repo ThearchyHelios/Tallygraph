@@ -1726,7 +1726,7 @@ async def evaluate_workspace_candidates(
                 "coverage_pct": round(verified_row_count * 100.0 / required_count, 2) if required_count else 0.0,
             },
             "applicable_scope": child_app_scope or None,
-            "self_verification_forbidden_note": "系统禁止以候选口径自身输出自证正确，仅当全部必验对象与统计期通过独立参考报表或独立分子分母复算且无冲突/缺失/超差/未映射规则时才标为已验证。",
+            "self_verification_forbidden_note": "试算结果不能作为自己的参考值。所有必验对象和统计期须通过独立报表或明细复算核对。参考值冲突、数据缺失、偏差超出容差或规则未落实时，不能通过核验。",
             "comparisons": comparisons,
             "drilldown": {
                 "dimensions": dim_keys[:3],
