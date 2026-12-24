@@ -69,4 +69,6 @@ def shift(day: date, at: datetime, cal: Calendar) -> str:
     begin, end = cut(day, cal).astimezone(UTC), cut(day + timedelta(days=1), cal).astimezone(UTC)
     require(starts and all(begin <= t < end for t, _ in starts) and len({s for s, _ in starts}) == len(starts),
             "calendar_overlap", "班次与当日例外切日冲突。")
-    return max(pair for pair in starts if pair[0] <= at)[1]
+    valid = [pair for pair in starts if pair[0] <= at]
+    require(valid, "shift_gap", "事件发生时没有已开始的有效班次。")
+    return max(valid)[1]

@@ -16,14 +16,14 @@ MATERIALS = {
     "C09": ["主体和窗口", "批准假设", "独立取证动作"],
     "C10": ["两套口径", "输入共同域", "交叉求值授权"],
 }
-GROUPED = {"C02", "C05", "C06", "C08"}
+GROUPED = {"C02", "C03", "C05", "C06", "C08"}
 
 
 def requirements(model: ModelRevision, options: AnalysisOptions, comparing: bool) -> list[Json]:
     ops = {"C01", *options.operations}
     if comparing:
         ops.add("C04")
-    if options.groups:
+    if options.groups or ops.intersection(GROUPED):
         ops.add("C02")
     if {"C05", "C06", "C07", "C08"} & ops:
         ops.add("C04")

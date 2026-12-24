@@ -14,8 +14,10 @@ from app.engine.issuance import decide_tier
 from ..contracts import AnalysisOptions, Json, Refusal, Request, digest, exact, number, require
 from ..tae.analysis import METHODS, analyze
 from ..tae.requirements import requirements
-from ..tse import aggregate, facts, planning, reader
+from ..tse import aggregate, facts, planning, reader, rollup
 from ..tsm.binding import Tables
+from ..tsm.capabilities import restriction
+from ..tsm.model import ModelRevision
 from . import actions, governance, native, records
 from .access import Release, authorize, current_sources, identity
 
@@ -37,8 +39,9 @@ def options_of(q: Request) -> AnalysisOptions:
 
 
 def check_enabled(r: Release, operations: set[str]) -> None:
-    require(not operations.intersection(r.head.disabled), "operation_disabled",
-            "所需操作已暂停。历史结果仍可按原权限阅读。", status=409)
+    for op in sorted(operations):
+        if reason := restriction(r.d.model, op, r.head.disabled):
+            raise Refusal("operation_disabled", reason, status=409)
 
 
 async def prepare(s: AsyncSession, p: Principal, q: Request, *, purpose: str = "explore",
@@ -48,7 +51,9 @@ async def prepare(s: AsyncSession, p: Principal, q: Request, *, purpose: str = "
     require(not q.as_of or q.as_of <= utcnow(), "future_cutoff", "不能使用未来的知识时点。")
     bound = planning.bind(d, q, purpose)
     needs = requirements(d.model, q, q.reference is not None)
-    check_enabled(rel, {n["operation"] for n in needs})
+    # A disabled reference must not be fetched or projected in the preview.
+    # All other capabilities are judged separately on each candidate path.
+    check_enabled(rel, {"C01", "C04"} if q.reference else {"C01"})
     meta = {}
     for impl in d.binding.implementations:
         try:
@@ -74,18 +79,52 @@ def reference_of(rel: Release, target: Json, approval: Json | None) -> Json | No
             "parent": {"value": exact(number(approval["value"]))}, "scope": target["scope"], "release": rel.row.id}
 
 
-def _read_tables(planned: Planned, path: Tables, raw: dict[str, list[Json]]) -> tuple[Json, Json]:
+def _read_tables(planned: Planned, path: Tables, raw: dict[str, list[Json]]) -> tuple[Json, Json, Json | None]:
     b, choice = planned.bound, planned.choice
     d, q = b.definition, b.request
-    blocks = {k: facts.materialize(d.model, k, link, raw[k], d.binding.calendar,
-                                    as_of=q.as_of, windows=b.windows, filters=q.filters, groups=choice["groups"])
-              for k, link in path.facts.items()}
-    endpoints, materials = {}, {}
+    endpoints, materials, reference_issue = {}, {}, None
     for side, window in b.windows.items():
-        rows = {k: v[side] for k, v in blocks.items()}
-        endpoints[side] = aggregate.aggregate(d.model, rows, window, choice["groups"])
-        materials[side] = {"facts": rows, "clock": window}
-    return endpoints, materials
+        def collect(groups: list[str]) -> Json:
+            return {k: facts.materialize(d.model, k, link, raw[k], d.binding.calendar,
+                                         as_of=q.as_of, windows={side: window}, filters=q.filters, groups=groups)[side]
+                    for k, link in path.facts.items()}
+
+        try:
+            groups, mapping_issue = choice["groups"], None
+            try:
+                rows = collect(groups)
+            except Refusal as exc:
+                if not groups or exc.code not in {"unknown_member", "reserved_member", "ambiguous_member",
+                                                 "member_label_conflict", "shift_gap", "calendar_overlap"}:
+                    raise
+                # Retry only the in-memory projection. All scope restrictions and
+                # source receipts stay fixed. A failed filter is never dropped.
+                groups, mapping_issue = [], exc.wire()
+                rows = collect(groups)
+            point = aggregate.aggregate(d.model, rows, window, groups)
+            if mapping_issue:
+                point["partition_issue"] = mapping_issue
+            endpoints[side] = point
+            materials[side] = {"facts": rows, "clock": window, "groups": groups, "mapping_issue": mapping_issue}
+        except Refusal as exc:
+            if side != "reference":
+                raise
+            reference_issue = exc.wire()
+    return endpoints, materials, reference_issue
+
+
+def calculate(m: ModelRevision, options: AnalysisOptions, target: Json, reference: Json | None, *,
+              disabled: list[str], reference_issue: Json | None = None, replay=analyze) -> Json:
+    proofs = {}
+    if "C03" in options.operations + options.preferred and not restriction(m, "C03", disabled):
+        for point in (target, reference):
+            if point and point["kind"] == "actual" and point["groups"] == options.groups:
+                try:
+                    proofs[point["id"]] = rollup.prove(m, point)
+                except Refusal as exc:
+                    proofs[point["id"]] = {"issue": exc.wire()}
+    return replay(m, options, target, reference, disabled=tuple(disabled),
+                  reference_issue=reference_issue, rollups=proofs)
 
 
 def _scope(planned: Planned) -> str:
@@ -94,16 +133,20 @@ def _scope(planned: Planned) -> str:
                    {sid: v["domain"] for sid, v in choice["source"]["vector"].items()}])
 
 
-def store_analysis(s: AsyncSession, p: Principal, planned: Planned, dispatch: actions.Dispatch,
-                   points: dict[str, Json], *, run_id: str | None, origin: Json | None = None) -> TallyRecord:
+async def store_analysis(s: AsyncSession, p: Principal, planned: Planned, dispatch: actions.Dispatch,
+                         points: dict[str, Json], *, reference_issue: Json | None,
+                         run_id: str | None, origin: Json | None = None) -> TallyRecord:
     q, rel = planned.bound.request, planned.release
     target = points["target"]
     ref = points.get("reference") or reference_of(rel, target, planned.bound.approval)
-    result = analyze(rel.d.model, options_of(q), target, ref)
+    disabled = planned.plan["context"]["disabled"]
+    result = await asyncio.to_thread(calculate, rel.d.model, options_of(q), target, ref,
+                                     disabled=disabled, reference_issue=reference_issue)
     tier = decide_tier(missing_required=result["missing"], missing_expected=[
         c["operation"] for c in result["checks"] if c["state"] != "satisfied"
         and c["operation"] in q.preferred], unmatched=[], strict=True)
     body = {"plan": planned.plan, "request": q.wire(), "analysis": result, "origin": origin or {},
+            "reference_issue": reference_issue, "disabled": disabled,
             "endpoints": {k: v["id"] for k, v in points.items()}, "approval": planned.bound.approval, "tier": tier}
     return actions.seal(s, p, rel, dispatch.row, kind="analysis", body=body,
                         parents=[v["id"] for v in points.values()], run_id=run_id)
@@ -125,11 +168,12 @@ async def execute(s: AsyncSession, p: Principal, q: Request, *, plan_id: str, ke
     action = await actions.reserve(s, p, rel, kind=kind, purpose=purpose, key=key, intent=intent, vector=vector,
                                    budget={"queries": choice["queries"], "rows": q.row_budget, "timeout_s": q.timeout_s})
     async with actions.dispatch(s, p, action) as work:
+        reference_issue = None
         if isinstance(selected, Tables):
             raw, receipts = await reader.read(s, selected.facts, vector, p, periods=planned.bound.periods.values(),
                                               row_budget=q.row_budget, timeout=q.timeout_s, action=action.id,
                                               attempt=action.attempt)
-            endpoints, materials = await asyncio.to_thread(_read_tables, planned, selected, raw)
+            endpoints, materials, reference_issue = await asyncio.to_thread(_read_tables, planned, selected, raw)
             cost = {"queries": len(receipts), "rows": sum(r["row_count"] for r in receipts)}
         else:
             endpoints, receipts = await native.execute(s, planned.bound, selected, choice, p, action.id,
@@ -142,6 +186,9 @@ async def execute(s: AsyncSession, p: Principal, q: Request, *, plan_id: str, ke
         current = await authorize(s, p, q.release_id, purpose=purpose)
         require(current.head.generation == planned.plan["context"]["generation"], "approval_changed",
                 "执行期间启用配置已改变，未提交本次观测。", status=409)
+        if kind == "supplement":
+            require(endpoints.keys() == origin["observations"].keys(), "different_endpoints",
+                    "同版补证必须保留原始端点，不能增加或替换参照。")
         for side, ep in endpoints.items():
             if kind == "supplement":
                 original = await records.original(s, origin["observations"][side])
@@ -164,7 +211,8 @@ async def execute(s: AsyncSession, p: Principal, q: Request, *, plan_id: str, ke
                 body.update(workflow=wf, receipts=wf["queries"])
             actions.seal(s, p, rel, action, kind="observation", body=body, parents=[], uid=uid,
                          material=materials.get(side), run_id=run_id)
-        result = store_analysis(s, p, planned, work, endpoints, run_id=run_id, origin=origin)
+        result = await store_analysis(s, p, planned, work, endpoints, reference_issue=reference_issue,
+                                      run_id=run_id, origin=origin)
         work.finish(result, **cost)
     return result.id
 
@@ -189,7 +237,9 @@ async def verify(s: AsyncSession, p: Principal, uid: str, *, active_run: str | N
         else:
             original = await records.materials(s, record)
             rebuilt = await asyncio.to_thread(aggregate.aggregate, rel.d.model, original["facts"],
-                                               original["clock"], point["groups"])
+                                               original["clock"], original.get("groups", point["groups"]))
+            if original.get("mapping_issue"):
+                rebuilt["partition_issue"] = original["mapping_issue"]
             require(all(point.get(k) == v for k, v in rebuilt.items()), "state_mismatch", "有效事实与封存状态不符。")
         verified.append({"id": record.id, "coordinate": point["coordinate"], "verified": True})
     if row.kind == "analysis":
@@ -198,8 +248,9 @@ async def verify(s: AsyncSession, p: Principal, uid: str, *, active_run: str | N
         require(replay, "method_unavailable", "历史方法未安装，只能查看原件。")
         points = {side: graph[k].body["endpoint"] for side, k in data["endpoints"].items()}
         ref = points.get("reference") or reference_of(rel, points["target"], data["approval"])
-        replayed = await asyncio.to_thread(replay, rel.d.model, AnalysisOptions.model_validate(result["options"]),
-                                           points["target"], ref)
+        replayed = await asyncio.to_thread(calculate, rel.d.model, AnalysisOptions.model_validate(result["options"]),
+                                           points["target"], ref, disabled=data.get("disabled", []),
+                                           reference_issue=data.get("reference_issue"), replay=replay)
         require(replayed == result, "analysis_mismatch", "逐项重算与封存分析不一致。")
     return {"id": uid, "verified": True, "endpoints": verified, "edition": data.get("analysis", {}).get("edition"),
             "scope": "sealed_effective_facts", "notices": await records.notices(s, graph)}

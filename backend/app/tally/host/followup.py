@@ -1,6 +1,8 @@
 """Reuse exact endpoints. A supplement never queries today's binding for yesterday's point."""
 from __future__ import annotations
 
+import asyncio
+
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import Principal
@@ -8,7 +10,6 @@ from app.db.models_tally import TallyRecord
 from app.engine.issuance import decide_tier
 
 from ..contracts import AnalysisOptions, Contract, Json, Member, Reference, Request, digest, require
-from ..tae.analysis import analyze
 from ..tae.requirements import requirements
 from ..tse.planning import bind
 from . import actions, records, service
@@ -70,13 +71,15 @@ async def reanalyze(s: AsyncSession, p: Principal, q: Reuse, key: str) -> str:
     action = await actions.reserve(s, p, rel, kind="reanalyze", purpose="explore", key=key,
                                    intent=intent, vector={}, budget={"queries": 0})
     async with actions.dispatch(s, p, action) as work:
-        result = analyze(rel.d.model, q.options, point, reference)
+        result = await asyncio.to_thread(service.calculate, rel.d.model, q.options, point, reference,
+                                         disabled=rel.head.disabled)
         ids = {"target": target.id, **({"reference": reference_id} if reference_id else {})}
         tier = decide_tier(missing_required=result["missing"], missing_expected=[
             c["operation"] for c in result["checks"] if c["state"] == "violated" and c["operation"] in q.options.preferred
         ], unmatched=[], strict=True)
         row = actions.seal(s, p, rel, action, kind="analysis", parents=list(ids.values()), body={
             "analysis": result, "endpoints": ids, "approval": approval, "tier": tier, "request": request,
+            "disabled": rel.head.disabled,
             "origin": {"kind": "reanalyze", "anchor": anchor.id}})
         work.finish(row, queries=0)
     return row.id

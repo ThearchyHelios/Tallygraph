@@ -14,6 +14,7 @@ from app.db.models_tally import TallyEvent, TallyHead, TallyRelease
 from ..contracts import Json, Refusal, digest, require
 from ..tse.reader import domain
 from ..tsm.binding import Definition
+from ..tsm.capabilities import restriction
 
 
 def identity(p: Principal) -> str:
@@ -98,7 +99,7 @@ def descriptor(release: Release, p: Principal) -> Json:
             "format": m.format, "digits": m.digits, "output": m.output, "basis": m.basis,
             "dimensions": {k: dim.wire() for k, dim in m.dimensions.items()},
             "calendar": b.calendar.wire(), "created_at": row.created_at.isoformat(), "uses": b.uses,
-            "operations": [op for op in m.policy.allowed if op not in head.disabled],
+            "operations": [op for op in m.policy.allowed if not restriction(m, op, head.disabled)],
             "references": {k: {"kind": r.kind, "label": r.label, "period": r.period.wire()}
                            for k, r in b.references.items()},
             "hypotheses": {k: {"label": h.label, "subject": h.subject, "alternative": h.alternative,

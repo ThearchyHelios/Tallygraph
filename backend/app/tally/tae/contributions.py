@@ -50,9 +50,13 @@ def validate_partition(m: ModelRevision, ep: Json, needed: tuple[str, ...]) -> d
 def account(model: ModelRevision, base: Json, target: Json, rows: list[Json], method: str, *,
             epsilon: Fraction = ZERO) -> Json:
     delta = (number(target["parent"]["value"]) - number(base["parent"]["value"])) * delta_scale(model)
-    total = sum((number(row["net"]) for row in rows), ZERO)
+    nets = [number(row["net"]) for row in rows]
+    positive = sum((v for v in nets if v > 0), ZERO)
+    negative = sum((v for v in nets if v < 0), ZERO)
+    total = positive + negative
     require(total + epsilon == delta, "not_conserved", "贡献合计与原报差额无法核对。")
     return {"method": method, "unit": delta_unit(model), "rows": rows, "delta": exact(delta),
+            "positive": exact(positive), "negative": exact(negative), "offset": exact(min(positive, -negative)),
             "total": exact(total), "unassigned": "0", "model_error": "0", "numeric_error": exact(epsilon),
             "check": "verified", "parents": [digest(base["parent"]), digest(target["parent"])]}
 
@@ -90,6 +94,9 @@ def contributions(model: ModelRevision, base: Json, target: Json, *, ratio: bool
             item["amounts"] = [exact(v) for v in segment]
             segments.append(segment)
         else:
+            for row in (b, t):
+                if row:
+                    verify_cell(model, row)
             v0, v1 = (value(row, model.output) if row else ZERO for row in (b, t))
             item.update(base=exact(v0), target=exact(v1), net=exact((v1 - v0) * scale))
         items.append(item)

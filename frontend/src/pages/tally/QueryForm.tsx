@@ -48,14 +48,15 @@ export function QueryForm({ releases, seed, onDone, onPlan }: {
   const updateFilter = (i: number, value: Partial<FilterSpec>) =>
     setQuery({ filters: query.filters.map((f, j) => i === j ? { ...f, ...value } : f) })
   function selectReference(value: string) {
-    if (value === 'none') setQuery({ reference: null, operations: [] })
+    const independent = query.operations.filter(c => ['C01', 'C02', 'C03'].includes(c))
+    if (value === 'none') setQuery({ reference: null, operations: independent })
     else if (value === 'previous') setQuery({ reference: { kind: 'actual', previous: true } })
     else if (value === 'actual') setQuery({ reference: { kind: 'actual',
       period: { start: offset(query.period.start, -7), end: offset(query.period.end, -7) } } })
     else {
       const id = value.slice(3)
       const approved = release.references[id]
-      setQuery({ reference: { kind: approved.kind, approved_id: id }, operations: [] })
+      setQuery({ reference: { kind: approved.kind, approved_id: id }, operations: independent })
     }
   }
   const submit = () => job.run(async () => {
@@ -106,10 +107,20 @@ export function QueryForm({ releases, seed, onDone, onPlan }: {
             <legend>分组维度</legend>
             {Object.entries(release.dimensions).map(([k, d]) => <label key={k}>
               <input name="group" type="checkbox" value={k} checked={query.groups.includes(k)}
-                onChange={e => setQuery({ groups: e.target.checked ? [...query.groups, k] : query.groups.filter(g => g !== k) })} />
+                onChange={e => {
+                  const groups = e.target.checked ? [...query.groups, k] : query.groups.filter(g => g !== k)
+                  setQuery({ groups, operations: groups.length ? query.operations : query.operations.filter(c => c !== 'C03') })
+                }} />
               {d.label}
             </label>)}
           </fieldset>
+          {query.groups.length > 0 && release.operations.includes('C03') && !release.scalar &&
+            <label className="tg-pick">
+              <input name="rollup" type="checkbox" checked={query.operations.includes('C03')}
+                onChange={e => setQuery({ operations: e.target.checked ? [...query.operations, 'C03'] :
+                  query.operations.filter(c => c !== 'C03') })} />
+              合并分组状态，核对总体
+            </label>}
           <div className="tg-tight">
             {query.filters.map((f, i) => <div key={i} className="tg-filter">
               <select className="field" name="filter" aria-label="筛选维度" value={f.dimension} onChange={e => updateFilter(i, { dimension: e.target.value })}>

@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Callable
 
 from ..contracts import AnalysisOptions, Json, Refusal, condition, digest, exact, number, require
+from ..tsm.capabilities import restriction
 from ..tsm.evaluation import delta_scale, delta_unit
 from ..tsm.model import ModelRevision
 from .contributions import contributions
@@ -52,27 +53,43 @@ def claim(kind: str, scope: str, basis: list[str], payload: Json, *, limit: str 
     return {"id": digest(material), **material, "status": "verified"}
 
 
-def analyze(m: ModelRevision, options: AnalysisOptions, target: Json, reference: Json | None) -> Json:
-    needs = requirements(m, options, reference is not None)
+def analyze(m: ModelRevision, options: AnalysisOptions, target: Json, reference: Json | None, *,
+            disabled: tuple[str, ...] = (), reference_issue: Json | None = None,
+            rollups: dict[str, Json] | None = None) -> Json:
+    needs = requirements(m, options, reference is not None or reference_issue is not None)
     operations = [n["operation"] for n in needs]
     checks, views, claims, failures = [], {}, [], {}
     comparison = None
-    claims.append(claim("C01", target["scope"], [target["id"]],
-                        {"value": target["parent"]["value"], "unit": m.unit, "window": target["window"]}))
+    actual = [target, reference] if reference and reference["kind"] == "actual" else [target]
     table = None
     for op in operations:
         issue = None
         try:
-            require(op in m.policy.allowed, "policy_disabled", "该发布未批准此操作。")
+            if reason := restriction(m, op, disabled):
+                raise Refusal("policy_disabled", reason)
+            if op == "C01":
+                claims.append(claim("C01", target["scope"], [target["id"]],
+                                    {"value": target["parent"]["value"], "unit": m.unit, "window": target["window"]}))
             if op == "C02":
-                require(target["groups"] == options.groups and bool(options.groups) and target["cells"]
-                        and (not reference or reference["kind"] != "actual"
-                             or reference["groups"] == options.groups and reference["cells"]),
-                        "no_cells", target.get("partition_issue", {}).get("message", "缺少所需粒度的完整分组。"))
+                for point in actual:
+                    issue_data = point.get("partition_issue", {})
+                    require(options.groups and point["groups"] == options.groups and point["cells"],
+                            issue_data.get("code", "no_cells"), issue_data.get("message", "缺少所需粒度的完整分组。"))
+                claims.append(claim(op, target["scope"], [p["id"] for p in actual],
+                                    {"groups": options.groups, "counts": [len(p["cells"]) for p in actual]},
+                                    limit="分组展示不证明各组数值可以直接相加。"))
             if op == "C03":
-                require(target["parent"].get("states") and all(s.state != "latest" for s in m.measures.values()),
-                        "no_rollup", "未保留可合法汇总的状态。")
+                require("C02" not in failures and rollups, "no_rollup", "缺少所需分区或可合并状态。")
+                for point in actual:
+                    proof = rollups.get(point["id"], {})
+                    problem = proof.get("issue", {})
+                    require(proof.get("parent") == digest(point["parent"]) and proof.get("groups") == options.groups,
+                            problem.get("code", "no_rollup"), problem.get("message", "未还原所选总体。"))
+                claims.append(claim(op, target["scope"], [p["id"] for p in actual], {"rollups": rollups},
+                                    limit="同一业务窗内合并基础状态，父值独立取自相同的有效事实。"))
             if op == "C04":
+                if reference_issue:
+                    raise Refusal(reference_issue["code"], reference_issue["message"])
                 comparison = compare(m, target, reference)
                 claims.append(claim("C04", comparison["id"], [target["id"], reference["id"]], comparison))
             if op in {"C05", "C06", "C07", "C08"}:
@@ -93,7 +110,7 @@ def analyze(m: ModelRevision, options: AnalysisOptions, target: Json, reference:
                     if table is None:
                         table = contributions(m, reference, target, ratio=ratio)
                     if op == "C08":
-                        result = search(m, table, options.search)
+                        result = search(m, table, options.search, base=reference, target=target)
                     else:
                         result = table
                 if op != "C08":

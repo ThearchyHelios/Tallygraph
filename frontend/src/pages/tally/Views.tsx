@@ -71,6 +71,7 @@ export function Breakdown({ view, r }: { view: Data; r: Release }) {
       })}
     </Table>
     {rows.length > size && <button className="tg-link" onClick={() => expand(size + 100)}>查看更多（共 {rows.length} 项）</button>}
+    {view.offset != null && <p className="tg-meta">正向合计 {change(view.positive, view.unit)} · 负向合计 {change(view.negative, view.unit)} · 相互抵消 {fmt(view.offset, view.unit)}</p>}
     <p className="tg-meta">按原始精度核对 · 合计 {change(view.total, view.unit)} · 未分配 {fmt(view.unassigned)} · 数值残差 {view.numeric_error}</p>
     <Raw title="核对方法、原始分量与引用" data={view} />
   </div>
@@ -107,7 +108,8 @@ function Joint({ view, result }: { view: Data; result: Result }) {
             {item.labels.join(' · ')}</label>
         </th>
         <td>{item.support.join(' → ')}</td>
-        <td>{change(item.local.delta)} <small>{metric(item.local.base, r)} → {metric(item.local.target, r)}</small></td>
+        <td>{change(item.local.delta)} <small>{metric(item.local.base, r)} → {metric(item.local.target, r)}</small>
+          {item.local.issues?.map((why: string) => <small key={why}>{why}</small>)}</td>
         <td><b>{change(item.global)}</b></td>
       </tr>)}
     </Table>
@@ -115,7 +117,7 @@ function Joint({ view, result }: { view: Data; result: Result }) {
   </div>
 }
 
-export function StateTable({ point, r }: { point: Point; r: Release }) {
+export function StateTable({ point, r, proof }: { point: Point; r: Release; proof?: Data }) {
   const keys = Object.keys(point.parent.states ?? {})
   const [limit, setLimit] = useState(100)
   return <div className="tg-stack">
@@ -128,6 +130,13 @@ export function StateTable({ point, r }: { point: Point; r: Release }) {
         <td>{metric(row.value, r)}</td>
       </tr>)}
     </Table>
+    {proof && <div className="tg-note">
+      <b>{proof.count} 组重新汇总为 {metric(proof.output, r)}，与从有效事实直接计算的总体一致。</b>
+      {keys.map(k => {
+        const state = proof.states[k]
+        return state?.method === 'distinct' ? <p key={k}>{r.measures[k]?.label ?? k} 合并成员集合时去掉了 {state.duplicates_removed} 次重复计入。</p> : null
+      })}
+    </div>}
     {point.cells.length > limit && <button className="tg-link" onClick={() => setLimit(limit + 100)}>继续查看（共 {point.cells.length} 组）</button>}
   </div>
 }
@@ -137,6 +146,7 @@ export function Views({ result }: { result: Result }) {
   const keys = Object.keys(analysis.views)
   const [tab, select] = useState(keys[0] ?? 'states')
   const view = analysis.views[tab]
+  const proofs = analysis.claims.find(c => c.kind === 'C03')?.payload.rollups
   const points = Object.values(result.observations)
   return <section className="tg-panel tg-stack">
     <div className="tg-tabs" role="group" aria-label="切换分析视角">
@@ -145,7 +155,7 @@ export function Views({ result }: { result: Result }) {
         {operations[k] || '原始构成'}
       </button>)}
     </div>
-    {tab === 'states' ? points.map(p => <StateTable key={p.id} point={p} r={result.release} />)
+    {tab === 'states' ? points.map(p => <StateTable key={p.id} point={p} r={result.release} proof={proofs?.[p.id]} />)
       : tab === 'C08' ? <Joint view={view} result={result} /> : <Breakdown view={view} r={result.release} />}
     {!!analysis.checks.some(c => c.state !== 'satisfied') && <div className="tg-note">
       {analysis.checks.filter(c => c.state !== 'satisfied').map(c => <p key={c.operation}>

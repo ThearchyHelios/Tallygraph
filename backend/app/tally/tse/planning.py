@@ -7,6 +7,7 @@ from typing import Any
 
 from ..contracts import Constraint, Json, Period, Request, condition, digest, require
 from ..tsm.binding import Definition, Tables, Workflow
+from ..tsm.capabilities import restriction
 from .calendar import resolve
 
 
@@ -76,8 +77,8 @@ def capability(bound: Bound, path: Tables | Workflow, op: str, groups: list[str]
     """An empty string means eligible for verification, never a claim of observed coverage."""
     m, b = bound.definition.model, bound.definition.binding
     q = bound.request
-    if op not in m.policy.allowed:
-        return "发布策略未开放此操作。"
+    if message := restriction(m, op):
+        return message
     if op == "C09":
         if not b.evidence or "investigation" not in b.uses:
             return "缺少获批的业务假设、取证来源或调查用途。"
@@ -98,8 +99,8 @@ def capability(bound: Bound, path: Tables | Workflow, op: str, groups: list[str]
     if isinstance(path, Workflow):
         return "固定工作流只证明精确总值，未提供可合并的基础量。"
     if op == "C03" and any(v.state == "latest" for v in m.measures.values()):
-        return "时点状态未获跨期汇总授权。"
-    if op in ("C02", "C05", "C06", "C08"):
+        return "时点状态未获跨成员合并授权。"
+    if op in ("C02", "C03", "C05", "C06", "C08"):
         if not groups:
             return "请选择要分析的维度。"
         if any(not set(groups) <= f.roles.keys() for f in path.facts.values()):
@@ -117,7 +118,8 @@ def capability(bound: Bound, path: Tables | Workflow, op: str, groups: list[str]
     return ""
 
 
-def candidate(bound: Bound, path: Tables | Workflow, needs: list[Json], source: Json) -> Json:
+def candidate(bound: Bound, path: Tables | Workflow, needs: list[Json], source: Json,
+              disabled: tuple[str, ...] = ()) -> Json:
     from ..contracts import Refusal
 
     q = bound.request
@@ -155,7 +157,7 @@ def candidate(bound: Bound, path: Tables | Workflow, needs: list[Json], source: 
         error = "所需查询数超过本次预算。"
     for need in needs:
         op = need["operation"]
-        problem = error or capability(bound, path, op, q.groups)
+        problem = error or restriction(bound.definition.model, op, disabled) or capability(bound, path, op, q.groups)
         checks.append(condition(op, "path_materials", "violated" if problem else "unknown",
                                 problem or "定义可满足，须用实际执行和原件验证。", subject=path.key,
                                 limit="未通过前不出具该项声明"))
@@ -167,7 +169,8 @@ def candidate(bound: Bound, path: Tables | Workflow, needs: list[Json], source: 
 
 
 def plan(bound: Bound, needs: list[Json], metadata: dict[str, Json], *, context: Json) -> Json:
-    choices = [candidate(bound, p, needs, metadata[p.key]) for p in bound.definition.binding.implementations]
+    disabled = tuple(context.get("disabled", []))
+    choices = [candidate(bound, p, needs, metadata[p.key], disabled) for p in bound.definition.binding.implementations]
     ranked = sorted((c for c in choices if c["can_read"]),
                     key=lambda c: (len(c["missing"]), sum(s["state"] == "violated" for s in c["checks"]),
                                    c["queries"]))

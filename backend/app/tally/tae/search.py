@@ -5,8 +5,8 @@ from fractions import Fraction
 from itertools import combinations
 from math import comb
 
-from ..contracts import Json, Search, digest, exact, number, require
-from ..tsm.evaluation import delta_scale
+from ..contracts import Json, Refusal, Search, digest, exact, number, require
+from ..tsm.evaluation import delta_scale, evaluate
 from ..tsm.model import ModelRevision
 
 
@@ -25,20 +25,29 @@ def overlap(table: Json, index_sets: list[set[int]]) -> Json:
             "unit": table["unit"], "basis": "global"}
 
 
-def _local(model: ModelRevision, rows: list[Json]) -> Json:
-    if model.ratio:
-        b, db, t, dt = (sum((number(r["amounts"][i]) for r in rows), Fraction()) for i in range(4))
-        before = b / db if db else None
-        after = t / dt if dt else None
-    else:
-        before, after = (sum((number(r[k]) for r in rows), Fraction()) for k in ("base", "target"))
+def _local(model: ModelRevision, rows: list[Json], cells: list[dict[tuple, Json]]) -> Json:
+    # A ratio identity can cancel an intermediate denominator. The local
+    # population must still satisfy every guard in the published DAG.
+    values, issues = [], []
+    for side in cells:
+        parts = [side[key] for r in rows if (key := tuple(r["members"])) in side]
+        try:
+            require(all(model.additive(k) for k in model.measures), "nonadditive_input",
+                    "局部分组缺少原公式所需的可加基础量。")
+            states = {k: sum((number(c["states"][k]["value"]) for c in parts), Fraction())
+                      for k in model.measures}
+            values.append(evaluate(model, states)[model.output])
+        except Refusal as exc:
+            values.append(None)
+            issues.append(exc.message)
+    before, after = values
     return {"basis": "local", "base": exact(before) if before is not None else None,
             "target": exact(after) if after is not None else None,
             "delta": exact((after - before) * delta_scale(model))
-            if before is not None and after is not None else None}
+            if before is not None and after is not None else None, "issues": sorted(set(issues))}
 
 
-def search(model: ModelRevision, table: Json, options: Search) -> Json:
+def search(model: ModelRevision, table: Json, options: Search, *, base: Json, target: Json) -> Json:
     groups, rows = table["groups"], table["rows"]
     require(len(groups) >= 2, "joint_required", "需要实际联合格，不能从两张边际表推测交集。")
     depth = min(options.depth, len(groups))
@@ -68,7 +77,7 @@ def search(model: ModelRevision, table: Json, options: Search) -> Json:
                 predicate = {groups[a]: v for a, v in zip(axes, key, strict=True)}
                 eligible.append({"id": digest([groups, predicate]), "predicate": predicate,
                                  "labels": [subset[0]["labels"][a] for a in axes], "cells": indices,
-                                 "support": support, "global": exact(net), "local": _local(model, subset)})
+                                 "support": support, "global": exact(net)})
             if exhausted:
                 break
             scanned += 1
@@ -76,7 +85,9 @@ def search(model: ModelRevision, table: Json, options: Search) -> Json:
             break
     eligible.sort(key=lambda r: (-abs(number(r["global"])), len(r["predicate"]), r["id"]))
     output = eligible[:options.limit]
+    cells = [{tuple(c["members"]): c for c in point["cells"]} for point in (base, target)]
     for i, row in enumerate(output):
+        row["local"] = _local(model, [rows[j] for j in row["cells"]], cells)
         value = abs(number(row["global"]))
         row["rank"] = (output[i - 1]["rank"] if i and abs(number(output[i - 1]["global"])) == value else i + 1)
     ties = sum(abs(number(r["global"])) == abs(number(output[-1]["global"]))
