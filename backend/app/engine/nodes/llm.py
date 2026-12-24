@@ -828,7 +828,16 @@ async def run_agent(state: GraphState, ctx: NodeContext) -> dict[str, Any]:
             # This server-authored request has no model event, tokens or charge.
             messages.append(AIMessage(content="", tool_calls=planned))
         else:
-            response = await settle_step(messages) if planned else await llm_step(step, messages)
+            try:
+                response = await settle_step(messages) if planned else await llm_step(step, messages)
+            except Exception:
+                if not (planned and queries):
+                    raise
+                # Only the regular report renderer may expose verified, unmasked cells.
+                await once(ctx, EventType.LOG, level="warn", code="settle_failed",
+                           message="取数后的回答生成失败，将根据查询证据核对结果")
+                final_text, answered = "请核对查询证据。", True
+                break
             if guard:
                 guard.observe(response, messages)
             messages.append(response)
@@ -837,6 +846,11 @@ async def run_agent(state: GraphState, ctx: NodeContext) -> dict[str, Any]:
         if not tool_calls:
             final_text = message_text(response)
             if snippet := leaked_markup(final_text):
+                if planned and queries:
+                    await once(ctx, EventType.LOG, level="warn", code="tool_markup_leak",
+                               message="回答中含有未执行的工具标记，将根据查询证据核对结果")
+                    final_text, answered = "请核对查询证据。", True
+                    break
                 # 没有真实的调用，正文里却是一段调用标记：这一步什么都没查到。
                 # 纠正一次；再来一次就是这个节点/模型根本调不了工具，判失败
                 if nudged:
