@@ -4,16 +4,17 @@ from __future__ import annotations
 import asyncio
 import logging
 from contextlib import asynccontextmanager
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import AsyncIterator
 
-from sqlalchemy import select
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import Principal
+from app.cluster import fence
 from app.cluster.mutex import lock
-from app.db.base import new_id, utcnow
-from app.db.models_tally import TallyAction, TallyMaterial, TallyPin, TallyRecord
+from app.db.base import SessionLocal, new_id, utcnow
+from app.db.models_tally import TallyAction, TallyEvent, TallyMaterial, TallyPin, TallyRecord, TallyWindow
 
 from ..contracts import Json, Refusal, digest, require
 from .access import Release, event, identity, signer
@@ -47,6 +48,7 @@ async def reserve(s: AsyncSession, p: Principal, rel: Release, *, kind: str, pur
                   vector: Json, budget: Json) -> TallyAction:
     unique = dedupe(p, kind, key)
     async with lock("tally-action:" + unique):
+        fence.check()
         done = await existing(s, p, kind, key, intent)
         require(not done, "action_completed", "操作已经完成，请读取原结果。", status=409, result_id=done)
         row = await s.scalar(select(TallyAction).where(TallyAction.dedupe == unique))
@@ -98,23 +100,35 @@ class Dispatch:
 @asynccontextmanager
 async def dispatch(s: AsyncSession, p: Principal, action: TallyAction) -> AsyncIterator[Dispatch]:
     uid, token = action.id, action.lease
-    action.state = "dispatched"
-    s.add(event(p, uid, "dispatched", attempt=action.attempt))
-    await s.commit()
+    async with lock("tally-action:" + action.dedupe):
+        fence.check()
+        action = await s.get(TallyAction, uid, populate_existing=True)
+        require(action and action.lease == token and action.state == "reserved" and action.expires_at > utcnow(),
+                "lease_lost", "本次预留已过期或失效。", status=409)
+        action.state = "dispatched"
+        s.add(event(p, uid, "dispatched", attempt=action.attempt))
+        await s.commit()
     work = Dispatch(action)
     try:
         async with asyncio.timeout(action.reserved.get("timeout_s", 60)):
             yield work
         require(work.result, "no_result", "本次动作未提交结果。")
         async with lock("tally-fence:" + uid):
+            fence.check()
             current = await s.get(TallyAction, uid, populate_existing=True)
             require(current and current.lease == token and current.state == "dispatched"
                     and current.expires_at > utcnow(), "lease_lost", "动作执行权已失效。", status=409)
+            await s.flush()
+            result = await s.get(TallyRecord, work.result)
+            require(result and result.action_id == uid, "bad_result", "动作和结果的坐标不符。")
+            await s.execute(update(TallyPin).where(TallyPin.action_id == uid).values(expires_at=result.expires_at))
             current.result_id, current.state, current.consumed = work.result, "committed", work.cost
             s.add(event(p, uid, "committed", result=work.result, cost=work.cost))
             await s.commit()
     except BaseException as exc:
         await s.rollback()
+        if isinstance(exc, fence.Fenced):
+            raise
         ambiguous = isinstance(exc, (TimeoutError, asyncio.CancelledError))
         if isinstance(exc, Refusal):
             failure = exc
@@ -128,6 +142,8 @@ async def dispatch(s: AsyncSession, p: Principal, action: TallyAction) -> AsyncI
         async with lock("tally-fence:" + uid):
             current = await s.get(TallyAction, uid, populate_existing=True)
             if current and current.lease == token and current.state == "dispatched":
+                current.consumed = {**current.consumed, **work.cost,
+                                    "settlement": "unconfirmed" if ambiguous else "failed"}
                 current.failure = failure.wire()
                 current.state = "unknown" if ambiguous else "failed"
                 s.add(event(p, uid, current.state, failure=failure.wire()))
@@ -136,3 +152,45 @@ async def dispatch(s: AsyncSession, p: Principal, action: TallyAction) -> AsyncI
             raise
         failure.details["action_id"] = uid
         raise failure
+
+
+async def settle(s: AsyncSession, p: Principal, uid: str, reason: str) -> Json:
+    """Fence an unresolved read. This never fabricates a receipt or marks a result successful."""
+    async with lock("tally-fence:" + uid):
+        row = await s.get(TallyAction, uid, populate_existing=True)
+        require(row and row.actor_id == identity(p) and p.via != "key", "missing_action", "操作不可用。", status=404)
+        require(row.state == "unknown" or row.state in {"reserved", "dispatched"} and row.expires_at < utcnow(),
+                "not_pending", "仅能核销超时或回执不明的动作。", status=409)
+        require(not row.result_id and not await s.scalar(select(TallyRecord.id).where(TallyRecord.action_id == uid)),
+                "existing_record", "存在已落库原件，不能核销。", status=409)
+        s.add(event(p, uid, "abandoned", reason, previous=row.state, attempt=row.attempt, cost=row.consumed))
+        row.consumed = {**row.consumed, "settlement": "reserved_ceiling" if row.state != "reserved" else "not_sent"}
+        row.state, row.lease = "abandoned", new_id()
+        await s.commit()
+        return {"id": uid, "state": row.state, "consumed": row.consumed}
+
+
+_last_cleanup: datetime | None = None
+
+
+async def maintenance(now: datetime) -> None:
+    """Logical expiry is checked synchronously on reads, deletion is batched."""
+    global _last_cleanup
+    if _last_cleanup and timedelta() <= now - _last_cleanup < timedelta(hours=1):
+        return
+    async with lock("tally-retention"), SessionLocal() as s:
+        fence.check()
+        expired = list(await s.scalars(select(TallyRecord).where(TallyRecord.expires_at <= now).limit(200)))
+        if expired:
+            ids = [r.id for r in expired]
+            for record in expired:
+                s.add(TallyEvent(subject_id=record.id, kind="expired", actor="系统留存策略", actor_id="system",
+                                 details={"fingerprint": record.fingerprint, "action": record.action_id,
+                                          "kind": record.kind, "expires_at": record.expires_at.isoformat()}))
+            await s.execute(update(TallyWindow).where(TallyWindow.record_id.in_(ids)).values(decision={"expired": True}))
+            await s.execute(delete(TallyRecord).where(TallyRecord.id.in_(ids)))
+        await s.execute(delete(TallyMaterial).where(TallyMaterial.expires_at <= now))
+        await s.execute(delete(TallyPin).where(TallyPin.expires_at <= now))
+        await s.commit()
+        if len(expired) < 200:
+            _last_cleanup = now

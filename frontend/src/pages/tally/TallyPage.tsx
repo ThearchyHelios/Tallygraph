@@ -1,13 +1,15 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
-import { ArrowRight, ChartNoAxesCombined, Factory, GitBranch, History as HistoryIcon, Layers, RefreshCw } from 'lucide-react'
+import { ArrowRight, Bell, ChartNoAxesCombined, Factory, GitBranch, History as HistoryIcon, Inbox as Mail, Layers, RefreshCw } from 'lucide-react'
 import { PageHeader } from '../../components/ui'
-import { actionKey, send, useJob, useRemote, type Catalog, type Plan, type Query, type Release, type Result } from './api'
+import { actionKey, send, useJob, useRemote, type Catalog, type Plan, type Release, type Result } from './api'
 import { ErrorLine } from './common'
 import { QueryForm, exampleQuery } from './QueryForm'
 import { ResultView } from './ResultView'
 import { History } from './History'
 import { Modeling } from './Modeling'
+import { Inbox } from './Report'
+import { Watches } from './Watch'
 import './tally.css'
 
 function Welcome({ catalog, onDone }: { catalog: Catalog; onDone: (value: Result) => void }) {
@@ -54,6 +56,8 @@ export default function TallyPage() {
   const tabs = [
     { to: '', title: '查询与归因', icon: ChartNoAxesCombined },
     { to: 'history', title: '历史与复核', icon: HistoryIcon },
+    { to: 'watches', title: '监控', icon: Bell },
+    { to: 'inbox', title: '报告交付', icon: Mail },
     ...(data?.builder ? [{ to: 'models', title: '建模与发布', icon: Layers }] : []),
   ]
   const active = section === 'records' ? 'history' : section || ''
@@ -78,6 +82,8 @@ export default function TallyPage() {
         {data && section === 'records' && record.data && <ResultView key={record.data.id} result={record.data}
           builder={data.builder} onDone={done} onRefresh={reload} />}
         {data && section === 'history' && <History onDone={done} refresh={epoch} />}
+        {data && section === 'inbox' && <Inbox refresh={epoch} reload={reload} />}
+        {data && section === 'watches' && <Watches key={id} uid={id} refresh={epoch} reload={reload} />}
         {data?.builder && section === 'models' && <Modeling catalog={data} refresh={epoch} reload={reload} />}
         {data && !section && (!from || record.data) && (releases.length > 0 ?
           <QueryForm key={from || chosen || releases[0].release_id} releases={releases} seed={seed} onDone={done} />

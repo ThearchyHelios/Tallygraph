@@ -111,3 +111,20 @@ def descriptor(release: Release, p: Principal) -> Json:
     if p.at_least("builder"):
         item.update(approved_by=row.actor, verified=row.verified, binding_basis=b.basis)
     return item
+
+
+async def resolve_person(s: AsyncSession, *, uid: str | None = None, name: str | None = None) -> Principal:
+    """Rebuild today's human principal for scheduled or addressed operations."""
+    from app.auth import current_mode
+    from app.auth.sessions import principal_of
+    from app.db.models import User
+
+    mode = current_mode()
+    if mode == "off":
+        require(uid == "off" and not name, "identity_changed", "未开启登录，不能解析实名收件人或代为运行。", status=403)
+        return Principal(username=None, mode="off", via="off")
+    require(uid != "off" and bool(uid) != bool(name), "identity_changed", "登录模式或主体发生变化。", status=403)
+    user = await s.scalar(select(User).where(User.id == uid if uid else User.username == name)
+                          .execution_options(populate_existing=True))
+    require(user and not user.disabled and user.kind == "person", "person_unavailable", "无法使用指定账号。", status=403)
+    return await principal_of(s, user, mode)

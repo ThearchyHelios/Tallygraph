@@ -1,11 +1,13 @@
 import { useState } from 'react'
 import { Link } from 'react-router-dom'
-import { CheckCircle2, ChevronRight, FileCheck2, History, ListRestart, RotateCcw, ShieldCheck } from 'lucide-react'
+import { CheckCircle2, ChevronRight, FileCheck2, ListRestart, RotateCcw, ShieldCheck } from 'lucide-react'
 import { actionKey, change, fmt, metric, operations, refKinds, send, short, stamp, tiers, useJob,
   type Data, type Options, type Result } from './api'
 import { Definition, ErrorLine, Field, PlanView, Raw, Table } from './common'
 import { Summary, StateTable, Views } from './Views'
 import { Inquiry, InvestigationResult, type Done } from './Inquiry'
+import { Correction, Issue, Report } from './Report'
+import { RegisterWatch } from './Watch'
 
 function Followup({ result, onDone }: { result: Result; onDone: Done }) {
   const { release: r, analysis: a } = result
@@ -112,9 +114,11 @@ export function ResultView({ result, builder, onDone, onRefresh }: {
       </div>
       {result.notices.map((n: Data) => <p className="tg-note" key={n.id}>
         {n.kind === 'reviewed' ? '人工复核' : n.kind === 'corrected' ? '已被更正' : '已撤回'} · {n.reason}
+        {n.details.operations?.length > 0 && <> · 涉及 {n.details.operations.map((x: string) => operations[x]).join('、')}</>}
         {n.details.replacement && <Link className="tg-link" to={'/tally/records/' + n.details.replacement}>查看更正</Link>}
       </p>)}
-      {checked && <p className="tg-positive" role="status"><CheckCircle2 size={14} aria-hidden /> 已核对保留的原始材料及计算结果 {checked.edition}。未重新查询业务源。</p>}
+      {checked && <p className="tg-positive" role="status"><CheckCircle2 size={14} aria-hidden /> {checked.scope === 'fixed_projection'
+        ? '已核对报告与原始声明的对应关系' : '已核对保留的原始材料及计算结果'} {checked.edition}。未重新查询业务源。</p>}
       <ErrorLine message={verify.error} />
       {(result.analysis || raw) && <Summary result={result} />}
     </section>
@@ -122,8 +126,11 @@ export function ResultView({ result, builder, onDone, onRefresh }: {
     {raw && <section className="tg-panel"><StateTable point={points[0]} r={r} /></section>}
     {result.investigation && <InvestigationResult result={result} builder={builder} onRefresh={onRefresh} />}
     {result.version_analysis && <VersionResult result={result} />}
+    {result.report && <Report result={result} enabled={enabled} />}
     {result.analysis && result.owned && enabled && <Followup result={result} onDone={onDone} />}
     {(result.analysis || raw) && enabled && <Inquiry result={result} onDone={onDone} />}
+    {result.owned && enabled && !raw && !result.report && r.uses.includes('report') && <Issue result={result} onDone={onDone} />}
+    {result.owned && enabled && result.analysis && r.uses.includes('monitor') && <RegisterWatch result={result} />}
     <details className="tg-panel tg-details">
       <summary><FileCheck2 size={15} aria-hidden /> 口径、原件与执行证据</summary>
       <div className="tg-stack">
@@ -148,5 +155,7 @@ export function ResultView({ result, builder, onDone, onRefresh }: {
         {result.plan && <PlanView plan={result.plan} />}
       </div>
     </details>
+    {result.owned && !result.notices.some(n => n.record_id === result.id && n.kind !== 'reviewed' && !n.details.operations?.length)
+      && <Correction result={result} refresh={onRefresh} />}
   </div>
 }

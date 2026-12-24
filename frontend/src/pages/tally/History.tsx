@@ -38,8 +38,10 @@ function Pair({ onDone }: { onDone: Done }) {
 
 export function History({ onDone, refresh }: { onDone: Done; refresh: number }) {
   const [tab, setTab] = useState('records')
-  const { data, error } = useRemote<{ records: Data[]; actions: Data[] }>(tab === 'pair' ? null : '/' + tab, refresh)
-  const states: Record<string, string> = { reserved: '已预留', dispatched: '执行中', committed: '已提交', failed: '未完成', unknown: '待核对', cancelled: '已取消' }
+  const [tick, reload] = useState(0)
+  const job = useJob()
+  const { data, error } = useRemote<{ records: Data[]; actions: Data[] }>(tab === 'pair' ? null : '/' + tab, refresh + tick)
+  const states: Record<string, string> = { reserved: '已预留', dispatched: '执行中', committed: '已提交', failed: '未完成', unknown: '待核对', cancelled: '已取消', abandoned: '已核销' }
   return <section className="tg-panel tg-stack">
     <div className="tg-tabs" role="group" aria-label="历史类型">
       {Object.entries({ records: '历史结果', pair: '选择两份观测', actions: '动作账本' }).map(([k, name]) =>
@@ -47,6 +49,18 @@ export function History({ onDone, refresh }: { onDone: Done; refresh: number }) 
     </div>
     <ErrorLine message={error} />
     {tab === 'pair' && <Pair onDone={onDone} />}
+    <ErrorLine message={job.error} />
+    {data?.actions?.filter(x => x.state === 'unknown' || (['dispatched', 'reserved'].includes(x.state) && Date.parse(x.expires_at) < Date.now()))
+      .map(x => <form className="tg-line tg-note" key={x.id} method="post" action={'/api/tally/actions/' + x.id + '/settle'}
+        onSubmit={e => {
+          e.preventDefault()
+          const reason = new FormData(e.currentTarget).get('reason')
+          void job.run(async () => { await send('/actions/' + x.id + '/settle', { reason }); reload(i => i + 1) })
+        }}>
+        <Field label={'核对动作 ' + short(x.id) + ' 后登记依据'}><input className="field" required name="reason" maxLength={180} /></Field>
+        <button className="btn btn-ghost" disabled={job.busy} type="submit">核销并停止原动作</button>
+        <p>不补写成功结果，不重复派发。已派发但未确认的动作保留全部预留额度。</p>
+      </form>)}
     {data?.records && (data.records.length ? <Table title="已封存的结果" headers={['指标', '业务期', '类型', '差额', '创建时间']}>
       {data.records.map(x => <tr key={x.id}><th scope="row">
         <Link className="tg-link" to={'/tally/records/' + x.id}>{x.name} · v{x.version}</Link>

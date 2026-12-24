@@ -142,3 +142,25 @@ class TallyWatch(Base, TimestampMixin):
     status: Mapped[str] = mapped_column(String(24), index=True)
     next_at: Mapped[datetime] = mapped_column(UTCDateTime, index=True)
     last_result: Mapped[dict[str, Any]] = mapped_column(default=dict)
+
+
+class TallyWindow(Base, TimestampMixin):
+    """One monitor owns a business window. Retries and acknowledgements have separate events."""
+    __tablename__ = "tally_windows"
+    __table_args__ = (Index("uq_tally_window_position", "watch_id", "position", unique=True),)
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    watch_id: Mapped[str] = mapped_column(String(32), index=True)
+    position: Mapped[int]
+    revision: Mapped[int]
+    period: Mapped[dict[str, Any]]
+    request: Mapped[dict[str, Any]]
+    plan_id: Mapped[str] = mapped_column(String(64))
+    action_key: Mapped[str] = mapped_column(String(128))
+    attempt: Mapped[int] = mapped_column(default=1)
+    lease: Mapped[str] = mapped_column(String(32))
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    state: Mapped[str] = mapped_column(String(24), index=True)
+    record_id: Mapped[str | None] = mapped_column(String(32), index=True)
+    decision: Mapped[dict[str, Any]] = mapped_column(default=dict)
+    handling: Mapped[str] = mapped_column(String(24), default="none")

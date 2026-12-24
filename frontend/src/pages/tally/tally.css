@@ -133,3 +133,7 @@
 @media (pointer: coarse) {
   .tg-root :is(button, summary, .tg-link, .tg-toggles label, .tg-pick) { min-height: 44px; }
 }
+.tg-options { max-height: 16rem; overflow: auto; }
+.tg-options label { min-height: 34px; border-bottom: 1px solid var(--hairline); cursor: pointer; }
+.tg-root form.tg-line, .tg-root form .tg-line:has(.tg-field) { align-items: end; }
+.tg-root form.tg-line > .tg-field { flex: 1 1 200px; }

@@ -14,7 +14,7 @@ export const operations: Record<string, string> = {
 }
 export const kinds: Record<string, string> = {
   analysis: '分析', investigation: '调查', version: '跨版对照', observation: '观测',
-  report: '报告', correction: '更正', supplement: '补证', query: '取数', reanalyze: '重新分析',
+  report: '报告', correction: '更正', supplement: '补证', query: '取数', reanalyze: '重新分析', monitor: '监控',
 }
 export const refKinds: Record<string, string> = { actual: '实际', target: '目标', statistical: '统计基线', forecast: '预测', scenario: '情景' }
 export const uses: Record<string, string> = { explore: '问数', report: '报告', monitor: '监控', workflow: '工作流', investigation: '调查', restate: '跨版重述' }

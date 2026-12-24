@@ -37,7 +37,7 @@ function Bars({ items, unit }: { items: { label: string; value: string }[]; unit
   </div>
 }
 
-function Breakdown({ view, r }: { view: Data; r: Release }) {
+export function Breakdown({ view, r }: { view: Data; r: Release }) {
   const isRatio = Boolean(view.components), formula = Boolean(view.players)
   const [size, expand] = useState(100)
   const rows: Data[] = view.rows

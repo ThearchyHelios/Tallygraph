@@ -18,7 +18,7 @@ from app.db.models_tally import (
 from app.tally.contracts import (
     FORMAT, AnalysisOptions, Contract, Json, Label, Member, Operation, Refusal, Request, require,
 )
-from app.tally.host import example, followup, governance, investigation, records, service, versions
+from app.tally.host import actions, example, followup, governance, investigation, monitor, records, reports, service, versions
 from app.tally.host.access import Release, audience, authorize, definition, descriptor, event, identity, manager
 from app.tally.tae.search import selection
 from app.tally.tsm.binding import Definition
@@ -271,7 +271,7 @@ async def read(uid: str, s: Session, p: Actor) -> Json:
 @router.post("/records/{uid}/verify")
 async def verify(uid: str, s: Session, p: Actor) -> Json:
     row = (await records.load(s, p, uid))[uid]
-    handler = {"version": versions.verify, "investigation": investigation.verify}.get(row.kind, service.verify)
+    handler = {**reports.VERIFIERS, "report": reports.verify}.get(row.kind, service.verify)
     return await handler(s, p, uid)
 
 
@@ -335,5 +335,74 @@ async def action_history(s: Session, p: Actor, limit: int = Query(50, ge=1, le=2
         TallyAction.created_at.desc()).limit(limit)
     return {"actions": [{"id": a.id, "kind": a.kind, "state": a.state, "purpose": a.purpose,
                          "reserved": a.reserved, "consumed": a.consumed, "attempt": a.attempt,
-                         "failure": a.failure, "result": a.result_id, "created_at": a.created_at.isoformat()}
+                         "failure": {k: v for k, v in a.failure.items() if k in ("code", "message")},
+                         "result": a.result_id, "expires_at": a.expires_at.isoformat(),
+                         "created_at": a.created_at.isoformat()}
                         for a in await s.scalars(query)]}
+
+
+@router.post("/reports")
+async def report(body: reports.Issue, s: Session, p: Actor) -> Json:
+    return await records.present(s, p, await reports.issue(s, p, body))
+
+
+@router.post("/reports/{uid}/deliver")
+async def deliver(uid: str, body: reports.Delivery, s: Session, p: Actor) -> Json:
+    return await reports.deliver(s, p, uid, body)
+
+
+@router.get("/deliveries")
+async def deliveries(s: Session, p: Actor, limit: int = Query(80, ge=1, le=200)) -> Json:
+    return {"deliveries": await reports.deliveries(s, p, limit)}
+
+
+@router.post("/records/{uid}/correct")
+async def correct(uid: str, body: reports.Change, s: Session, p: Actor) -> Json:
+    return await reports.correct(s, p, uid, body)
+
+
+@router.post("/actions/{uid}/settle")
+async def settle(uid: str, body: Annotation, s: Session, p: Actor) -> Json:
+    return await actions.settle(s, p, uid, body.reason)
+
+
+@router.post("/watches/preview")
+async def monitor_preview(body: monitor.Rule, s: Session, p: Actor) -> Json:
+    return await monitor.preview(s, p, body)
+
+
+@router.post("/watches")
+async def register_watch(body: monitor.Registration, s: Session, p: Actor) -> Json:
+    return await monitor.register(s, p, body)
+
+
+@router.get("/watches")
+async def watches(s: Session, p: Actor) -> Json:
+    from app.scheduler import scheduler_enabled
+
+    return {"watches": await monitor.list_watches(s, p), "scheduler": scheduler_enabled()}
+
+
+@router.get("/watches/{uid}")
+async def watch(uid: str, s: Session, p: Actor) -> Json:
+    return (await monitor.list_watches(s, p, uid))[0]
+
+
+@router.post("/watches/{uid}/control")
+async def control_watch(uid: str, body: monitor.Control, s: Session, p: Actor) -> Json:
+    return await monitor.control(s, p, uid, body)
+
+
+@router.post("/watches/{uid}/run")
+async def run_watch(uid: str, s: Session, p: Actor) -> Json:
+    row = await monitor.owned(s, p, uid)
+    revision = row.revision
+    await s.commit()
+    done = await monitor.run_one(uid, revision)
+    require(done, "not_due", "当前没有已到期且可执行的窗口。", status=409)
+    return done
+
+
+@router.post("/signals/{uid}/handle")
+async def handle_signal(uid: str, body: monitor.Handling, s: Session, p: Actor) -> Json:
+    return await monitor.handle(s, p, uid, body)

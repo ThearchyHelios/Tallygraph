@@ -10,7 +10,7 @@ from app.db.models import Run
 from app.db.models_tally import TallyAction, TallyDelivery, TallyEvent, TallyMaterial, TallyRecord
 from app.engine.evidence_reader import read_sealed
 
-from ..contracts import Json, Refusal, digest, require
+from ..contracts import Json, digest, require
 from . import native
 from .access import authorize, current_sources, descriptor, identity
 
@@ -49,9 +49,12 @@ async def load(s: AsyncSession, p: Principal, uid: str, *, recipient: bool = Fal
         require(len(result) < 500, "dependency_limit", "原件依赖过多，请分批查看。")
         row = await original(s, key)
         if key == uid and row.actor_id != who and not recipient:
-            visible = await s.scalar(select(TallyDelivery.id).where(
-                TallyDelivery.record_id == uid, TallyDelivery.recipient == who).limit(1))
-            require(visible, "record_unavailable", "原件不存在或无权访问。", status=404)
+            delivered = await s.scalar(select(TallyDelivery).where(
+                TallyDelivery.record_id == uid, TallyDelivery.recipient == who,
+                TallyDelivery.channel == "inbox").limit(1))
+            require(row.kind == "report" and delivered and delivered.projection.get("fingerprint") == row.fingerprint
+                    and delivered.projection.get("report") == digest(row.body["report"]),
+                    "record_unavailable", "原件不存在或无权访问。", status=404)
         rel = await authorize(s, p, row.release_id, historical=True)
         require(row.body["manifest"] == rel.row.fingerprint, "release_mismatch", "原件指向的发布清单不匹配。")
         require(row.expires_at > utcnow(), "expired", "原件留存已到期，仅保留审计状态。", status=410)
@@ -66,6 +69,8 @@ async def load(s: AsyncSession, p: Principal, uid: str, *, recipient: bool = Fal
             await native.verify_original(s, receipt, p)
             path = next(item for item in rel.d.binding.implementations if item.key == row.body["path"])
             await native.publication(s, path, p, formal=row.purpose != "explore")
+        if key == uid and row.kind == "report":
+            require("report" in rel.d.binding.uses, "use_denied", "未获批准使用报告。", status=403)
         result[key] = row
         for parent in row.parents:
             await visit(parent)
@@ -78,7 +83,21 @@ async def notices(s: AsyncSession, graph: dict[str, TallyRecord]) -> list[Json]:
                                                        TallyEvent.kind.in_(("withdrawn", "corrected", "reviewed")))
                               .order_by(TallyEvent.created_at))
     return [{"id": e.id, "record_id": e.subject_id, "kind": e.kind, "reason": e.reason,
-             "details": e.details, "actor": e.actor, "at": e.created_at.isoformat()} for e in updates]
+             "details": e.details, "actor": e.actor, "at": e.created_at.isoformat()} for e in updates
+            if applies(e, graph)]
+
+
+def applies(update: TallyEvent, graph: dict[str, TallyRecord]) -> bool:
+    if not update.details.get("operations"):
+        return True
+    # An investigation cites a subject from the target observation, never the decomposition.
+    direct = next(iter(graph.values()))
+    if direct.kind == "investigation" and graph[update.subject_id].kind == "analysis":
+        return bool({"C01", "C02"}.intersection(update.details["operations"]))
+    if direct.kind == "report" and graph[update.subject_id].kind == "analysis":
+        if update.subject_id not in direct.parents:
+            return bool({"C01", "C02"}.intersection(update.details["operations"]))
+    return True
 
 
 def public_endpoint(ep: Json) -> Json:
@@ -115,6 +134,16 @@ async def present(s: AsyncSession, p: Principal, uid: str, *, active_run: str | 
             out[key] = data[key]
     if "plan" in data:
         out["plan"] = public_plan(data["plan"], builder=builder)
+    if row.kind == "report":
+        # A fixed report never grants access to drill-down receipts, free-text
+        # questions, personal annotations, raw events or underlying records.
+        out["notices"] = [n for n in changes if n["kind"] != "reviewed"]
+        if not out["owned"]:
+            out["notices"] = [{**n, "details": {"operations": n["details"].get("operations", [])}}
+                              for n in out["notices"]]
+        if out["notices"]:
+            out["tier"] = "withheld"
+        return {**out, "observations": {}}
     obs = {}
     for key, item in graph.items():
         if item.kind != "observation":
