@@ -324,4 +324,15 @@ def without_period(question: str) -> str:
     if not _TOKEN.search(text):
         # 澄清得到年份后，仍要从最初的问题中识别并保留其他业务限定。
         text = _WITHOUT_YEAR.sub(" ", text, count=1)
-    return _GROUP.sub(" ", _TOKEN.sub(" ", text))
+    # A spoken day can include its preposition and demonstrative. Remove them
+    # only next to a real day token, never from the remaining business names.
+    for token in reversed(list(_TOKEN.finditer(text))):
+        i, j = token.span()
+        if (token["day"] or token["day_only"] or token["dom"] or token["relative_day"]
+                or token["weekday"] or token["iso"] and len(re.split("[-/]", token[0])) == 3):
+            if text[:i].endswith("在") and not text[:i].endswith(("不在", "现在", "所在")):
+                i -= 1
+            if text.startswith(("那天", "当天"), j):
+                j += 2
+        text = text[:i] + " " + text[j:]
+    return _GROUP.sub(" ", text)

@@ -62,3 +62,20 @@ async def test_conversational_request_cannot_drop_an_extra_constraint(daily_obje
     turn = await ask(f"劳驾，帮我瞧瞧1050{label}12月22日的{metric}，只算夜班的，到底是多少呀？")
     await _assert_asked(turn)
     check_reading(turn, "lookup")
+
+
+@pytest.mark.parametrize("daily_objects", SCENES, indirect=True, ids=["production", "retail", "logistics"])
+async def test_spoken_date_retains_the_original_object_even_with_a_wider_calendar_quote(
+        iso_env, daily_objects, monkeypatch):
+    from app.chat import intent
+
+    ask, label, metric, expected = daily_objects
+    if not os.getenv("AGENTLAB_WATCH_LIVE_MODEL"):
+        async def read(*args, **kwargs):
+            return intent.Reading(kind="lookup", date_text="在十二月二十二号那天",
+                                  filters=[dict(dimension=label, value="1050")]), {}
+
+        monkeypatch.setattr(intent, "read", read)
+    turn = await ask(f"帮我看一下 1050 在十二月二十二号那天的{metric}")
+    check_reading(turn, "lookup")
+    await _assert_result(iso_env[0], turn, metric, expected, year=2026)

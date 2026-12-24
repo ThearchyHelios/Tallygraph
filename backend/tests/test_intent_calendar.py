@@ -84,3 +84,19 @@ def test_spoken_calendar_edits_keep_the_original_object_and_business_day():
     assert total.question == question
     assert total.period == Period(daily.period.start, daily.period.end, "total")
     assert total.amend("那上个礼拜别的门店呢", later) is None
+
+
+@pytest.mark.parametrize("quote", ["十二月二十二号", "在十二月二十二号", "十二月二十二号那天",
+                                   "在十二月二十二号那天", "十二月二十二号当天"])
+def test_spoken_day_particles_are_optional_inside_the_quote(quote):
+    question = "1050 在十二月二十二号" + ("当天" if quote.endswith("当天") else "那天") + "的实收金额"
+    assert verify_calendar(question, TODAY, date_text=quote) == Period(date(2026, 12, 22), date(2026, 12, 22))
+    assert without_period(question).split() == ["1050", "的实收金额"]
+
+
+def test_day_particles_cannot_swallow_another_business_condition():
+    question = "1050 在十二月二十二号那天只算夜班的实收金额"
+    assert "夜班" in without_period(question)
+    assert verify_calendar(question, TODAY, date_text="在十二月二十二号那天只算夜班") is None
+    assert "不在" in without_period("不在十二月二十二号的记录")
+    assert "在途" in without_period("在途订单十二月二十二号那天有多少")
