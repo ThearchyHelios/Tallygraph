@@ -744,6 +744,20 @@ def resolve_caliber_param(
     return str(matches[0]["param_name"]) if matches else None
 
 
+class SourceCode(str):
+    """A verified local operand. Keep its origin across in-memory metric and drill-down calls."""
+
+    source_name: str
+
+    def __new__(cls, value: str, source_name: str):
+        code = super().__new__(cls, value)
+        code.source_name = source_name
+        return code
+
+    def __getnewargs__(self):
+        return str(self), self.source_name
+
+
 def translate_entity_value(
     entity: CanonicalEntity | Mapping[str, Any],
     raw_value: Any,
@@ -757,6 +771,8 @@ def translate_entity_value(
       再用 to_source 的 source_codes（缺省回退标准 value）给出 target_value；找不到返回 None，绝不模糊猜测。
     - 成员表为空（开放式编码域，如千万级订单号/批次号）时：仅当两侧数据源在该实体上均有已确认绑定时原样透传。
     """
+    if not from_source and isinstance(raw_value, SourceCode):
+        from_source = raw_value.source_name
     probe = str(raw_value or "").strip()
     if not probe:
         return None

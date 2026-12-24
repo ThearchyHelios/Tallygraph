@@ -30,6 +30,7 @@ from sqlglot import exp
 from agentlab_harness.tool import HarnessToolContext, execute_and_record_query
 
 MAD_SCALE_FLOAT = 1.4826
+HISTORY_PERIODS = 365
 
 
 @dataclass(slots=True)
@@ -1202,6 +1203,8 @@ async def run_autonomous_attribution(
     max_object_hops: int | None = None,
     force_drill: bool = False,
     filters: Mapping[str, Any] | None = None,
+    display_filters: Mapping[str, str] | None = None,
+    include_text_timestamps: bool = False,
     allowed_source_ids: set[str] | None = None,
     respect_partial_halt: bool = False,
     frozen_event_policy: Mapping[str, Any] | None = None,
@@ -1218,6 +1221,7 @@ async def run_autonomous_attribution(
         evaluate_daily_seasonality,
         extract_scope_filters_for_metric,
         format_period_with_weekday,
+        format_scope_label,
         inspect_series_data_quality,
         period_weekday_label,
     )
@@ -1286,16 +1290,23 @@ async def run_autonomous_attribution(
         use_turn_scope=False,
         dialect=root_ds.kind,
     )
+    shown_filters = eff_filters
+    if display_filters is not None:
+        if set(display_filters) != set(eff_filters):
+            raise ValueError("无法核对本次问数的对象范围。")
+        shown_filters = dict(display_filters)
+        scope_label = format_scope_label(root_metric, shown_filters)
     q1_sql, _ = compile_metric_sql(
         root_metric,
         source=root_ds,
+        include_text_timestamps=include_text_timestamps,
         entities=all_ents,
         date_from=date_from,
         date_to=date_to,
         group_by_date=True,
         time_grain=eff_grain,
         filters=eff_filters or None,
-        limit=365,
+        limit=HISTORY_PERIODS,
     )
     q1_alias, q1_snap, _ = await execute_and_record_query(
         ctx,
@@ -1465,7 +1476,7 @@ async def run_autonomous_attribution(
         "phrase": (a1_res or {}).get("phrase") or a1_text,
         "comparability_warning": comparability_warning,
         "seasonality": seasonality if seasonality.get("applicable") else None,
-        "scope_filters": dict(eff_filters),
+        "scope_filters": dict(shown_filters),
         "scope_label": scope_label,
         "force_drilled": bool(force_drill and not is_anomaly and not is_partial_halt),
         "period_display": f"{format_period_with_weekday(eff_base)} → {format_period_with_weekday(eff_target)}",
@@ -1498,6 +1509,7 @@ async def run_autonomous_attribution(
                     cm_sql, _ = compile_metric_sql(
                         cm,
                         source=cm_ds,
+                        include_text_timestamps=include_text_timestamps,
                         entities=all_ents,
                         date_from=window_start,
                         date_to=window_end,
@@ -1556,7 +1568,7 @@ async def run_autonomous_attribution(
             evidence_refs=evidence_refs,
             unconfirmed_items=unconfirmed_items,
             pending_proposed_count=ont.pending_proposed_count,
-            scope_filters=eff_filters,
+            scope_filters=shown_filters,
             scope_label=scope_label,
             data_quality_warnings=data_quality_warnings,
             unauthorized_source_count=ont.unauthorized_source_count,
@@ -1715,6 +1727,7 @@ async def run_autonomous_attribution(
                 m_sql, _ = compile_metric_sql(
                     m_item,
                     source=m_ds,
+                    include_text_timestamps=include_text_timestamps,
                     entities=all_ents,
                     date_from=window_start,
                     date_to=window_end,
@@ -2191,6 +2204,7 @@ async def run_autonomous_attribution(
             tpl_dim_sql, _ = compile_metric_sql(
                 focal_metric,
                 source=focal_ds,
+                include_text_timestamps=include_text_timestamps,
                 entities=all_ents,
                 date_from=window_start,
                 date_to=window_end,
@@ -2536,13 +2550,14 @@ async def run_autonomous_attribution(
                     drv_sql, _ = compile_metric_sql(
                         drv_metric,
                         source=drv_ds,
+                        include_text_timestamps=include_text_timestamps,
                         entities=all_ents,
                         date_from=date_from,
                         date_to=date_to,
                         group_by_date=True,
                         time_grain=eff_grain,
                         filters=drv_filters or None,
-                        limit=365,
+                        limit=HISTORY_PERIODS,
                     )
                     q_drv_alias, q_drv_snap, _ = await execute_and_record_query(
                         ctx,
@@ -3982,7 +3997,7 @@ async def run_autonomous_attribution(
         evidence_refs=evidence_refs,
         unconfirmed_items=unconfirmed_items,
         pending_proposed_count=ont.pending_proposed_count,
-        scope_filters=eff_filters,
+        scope_filters=shown_filters,
         scope_label=scope_label,
         data_quality_warnings=data_quality_warnings,
         unauthorized_source_count=ont.unauthorized_source_count + extra_unauthorized_sources,

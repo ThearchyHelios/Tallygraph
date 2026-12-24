@@ -49,6 +49,7 @@ function formatPeriod(period: unknown, weekday: unknown): string {
 
 export function AttributionFunnelCard({
   tree,
+  confirmedScope,
   pendingTopology,
   readOnly = false,
   canOpenDecision = true,
@@ -61,6 +62,7 @@ export function AttributionFunnelCard({
   onForceDrill,
 }: {
   tree: TurnAttributionTreeItem
+  confirmedScope?: string
   pendingTopology?: TurnPendingTopology | null
   readOnly?: boolean
   canOpenDecision?: boolean
@@ -83,6 +85,7 @@ export function AttributionFunnelCard({
       data-observation-only="">
       <h3 className="flex flex-wrap items-center gap-2 font-semibold">
         两期对比 · {tree.metric_name}
+        {confirmedScope && <span className="font-normal text-dim">{confirmedScope}</span>}
         <span className="rounded bg-soft px-1.5 py-0.5 text-dim">仅供观察</span>
       </h3>
       {tree.summary_markdown ? <Markdown text={tree.summary_markdown} dense /> :

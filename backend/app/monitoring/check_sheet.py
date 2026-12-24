@@ -62,6 +62,8 @@ _SENSITIVE_TECH_KEYS = frozenset({
     "sql_expression",
     "filter_sql",
     "table_name",
+    "date_column",
+    "answer_scope_ref",
     "fact_table",
     "deduction_table",
     "master_table",
@@ -403,6 +405,7 @@ def _collect_physical_names(obj: Any, out: set[str]) -> None:
             ks = str(k)
             if ks in (
                 "table_name",
+                "date_column",
                 "fact_table",
                 "deduction_table",
                 "master_table",

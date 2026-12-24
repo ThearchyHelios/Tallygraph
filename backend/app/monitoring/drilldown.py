@@ -179,6 +179,7 @@ async def verify_factor_decomposition(
     allow_proposed: bool = False,
     tolerance_pp: Decimal = DEFAULT_TOLERANCE_PP,
     factor_queries: Mapping[tuple[str, str, str], Mapping[str, float]] | None = None,
+    include_text_timestamps: bool = False,
 ) -> dict[str, Any]:
     """Verify mathematical closure and compute exact factor contributions (LMDI / additive)."""
     links = confirmed_metric_links(metric, kind="factor", include_proposed=allow_proposed)
@@ -285,6 +286,7 @@ async def verify_factor_decomposition(
             group_by_date=True,
             time_grain=time_grain,
             filters=cm_scope or None,
+            include_text_timestamps=include_text_timestamps,
             limit=60,
         )
         # Recheck authorization and recompile the complete scoped request
@@ -460,6 +462,7 @@ async def run_dimension_drilldowns(
     reconcile_spec: ReconciliationSpec | None = None,
     max_dims: int = 3,
     only_dimensions: Sequence[str] | None = None,
+    include_text_timestamps: bool = False,
 ) -> list[dict[str, Any]]:
     """Drill into unlocked dimensions independently (`top_3 + others`, never cross-dim added)."""
     all_dims = [dict(d) for d in (metric.dimensions or []) if isinstance(d, Mapping) and d.get("key")]
@@ -532,6 +535,7 @@ async def run_dimension_drilldowns(
                 time_grain=time_grain,
                 group_by=[d_key],
                 filters=scope or None,
+                include_text_timestamps=include_text_timestamps,
                 limit=201,
             )
             res = await run_query(source, sql, limits=QueryLimits(timeout_seconds=15, max_rows=200))

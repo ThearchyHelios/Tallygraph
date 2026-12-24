@@ -284,6 +284,10 @@ export function ChatTurnAttributionBar({
       if (cancelled) return
       const latest = fresh?.attribution_trees?.[fresh.attribution_trees.length - 1]
       const key = latest ? `${latest.metric_key}:${latest.used_unconfirmed_topology ? 'exp' : 'gov'}` : '__focus__'
+      if (!latest && fresh?.comparison?.target_period) {
+        setMenuOpen(true)
+        requestAnimationFrame(() => menuRef.current?.scrollIntoView({block: 'center'}))
+      }
       revealAttributionCard(key)
       onFocusedAttribution?.()
     })()
@@ -438,13 +442,13 @@ export function ChatTurnAttributionBar({
   const runAttribution = async (
     allowProposed = false,
     overrideMetricKey?: string,
-    opts: { forceDrill?: boolean; useTurnScopeOverride?: boolean } = {},
+    opts: { forceDrill?: boolean } = {},
   ) => {
     const key: ActionKey = allowProposed ? 'preview' : 'attribute'
     if (!turnId || runningMap[key]) return
     const targetMetric = overrideMetricKey || selectedMetricKey || ctx?.candidate_metric?.key
     if (!targetMetric) return
-    const effUseScope = opts.useTurnScopeOverride ?? useTurnScope
+    const effUseScope = Boolean(ctx?.comparison) || useTurnScope
     const metricObj =
       ctx?.available_metrics?.find((m) => m.key === targetMetric)
       ?? (ctx?.candidate_metric?.key === targetMetric ? ctx?.candidate_metric : null)
@@ -651,7 +655,11 @@ export function ChatTurnAttributionBar({
       ) : (
         <div className="text-2xs text-dim">目标口径：{availableMetrics[0].name}</div>
       )}
-      {detectedScope && (
+      {ctx.comparison ? (
+        <p className="text-2xs text-dim" data-chat-attribution-scope-fixed="">
+          沿用本次问数范围 <strong className="text-fg">{detectedScope || '全部对象'}</strong>。如需更换范围，请先重新问数。
+        </p>
+      ) : detectedScope && (
         <label className="flex cursor-pointer items-start gap-1.5 text-2xs text-dim" data-chat-attribution-scope-toggle="">
           <input
             type="checkbox"
@@ -756,6 +764,7 @@ export function ChatTurnAttributionBar({
             <AttributionFunnelCard
               key={cardKey}
               tree={tree}
+              confirmedScope={ctx.comparison?.target_period ? detectedScope : undefined}
               pendingTopology={ctx.pending_topology}
               readOnly={readOnly}
               canOpenDecision={builder}

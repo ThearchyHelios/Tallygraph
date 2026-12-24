@@ -21,7 +21,7 @@ import app.harness  # noqa: F401
 from app.cluster.workloads import admit
 from app.data.engine import QueryLimits, run_query
 from app.data.request_budget import SourceRequestLimitExceeded
-from app.data.entities import list_entities
+from app.data.entities import SourceCode, list_entities
 from app.data.semantic_metrics import (
     MetricNotFound,
     authorized_metric_source_ids,
@@ -42,6 +42,7 @@ from app.monitoring.claims import (
 )
 from app.monitoring.narrative import project_proposal
 from app.semantics.execution import RECEIPT, MetricBinding, MetricUnavailable, execution_access, live_metrics, require_source
+from app.semantics.identity import fingerprint
 from app.semantics.publication import check_calendars, published_context as published_watch_context, published_contexts
 from app.monitoring.ai_runtime import generate_ai_assisted_narrative, resolve_monitoring_llm
 from app.providers.usage import Meter
@@ -121,6 +122,20 @@ class DiagnosisRequest:
     investigation_config: dict[str, Any] | None = None
     # For an answer handoff, compare the sealed selection again after admission.
     expected_binding: dict[str, Any] | None = None
+    # Labels from the sealed answer. Only these names should appear in a reader's report.
+    business_scope: dict[str, str] | None = None
+    answer_scope_ref: str | None = None
+
+
+def _answer_codes(metric, source, entities, names):
+    """Seal the correspondence without putting private source codes in the public report."""
+    codes = dict(names)
+    if codes:
+        _, matches = compile_metric_sql(metric, source=source, entities=entities, filters=names, local_filter_codes=True)
+        codes.update({m["dimension"]: m["resolved_code"] for m in matches})
+    columns = {d["key"]: d["column"] for d in metric.dimensions or () if d.get("key") in codes}
+    ref = fingerprint(dict(metric=metric.id, source=source.id, columns=columns, codes=codes))
+    return {k: SourceCode(v, source.name) for k, v in codes.items()}, ref
 
 
 async def authorize_diagnosis_access(
@@ -148,7 +163,7 @@ async def execute_metric_diagnosis(
 
 async def _diagnose(session: AsyncSession, req: DiagnosisRequest) -> dict[str, Any]:
     from agentlab_harness.agent import _render_governed_attribution_draft
-    from agentlab_harness.attribution import run_autonomous_attribution
+    from agentlab_harness.attribution import HISTORY_PERIODS, run_autonomous_attribution
     from agentlab_harness.config import load_config
     from agentlab_harness.diagnostics import diagnose_response
     from agentlab_harness.snapshot import persist_and_seal_harness_run
@@ -201,6 +216,24 @@ async def _diagnose(session: AsyncSession, req: DiagnosisRequest) -> dict[str, A
     verified = replace(root, definition_ref=refs[metric.key], context=published).receipt()
     if req.expected_binding is not None and req.expected_binding != verified:
         raise MetricUnavailable("原口径、业务日历或数据来源已变化，请重新问数后再分析。")
+    # Receipt-bound answers use a half-open end for text dates that may include times.
+    include_text_timestamps = req.expected_binding is not None or req.answer_scope_ref is not None
+    shown_scope = eff_scope
+    answer_scope_ref = None
+    if req.business_scope is not None or req.answer_scope_ref is not None:
+        from agentlab_harness.attribution.diagnostics import format_scope_label
+
+        if req.business_scope is not None:
+            if req.expected_binding is None:
+                raise MetricUnavailable("无法核对原问数的口径。")
+            shown_scope = req.business_scope
+        if eff_scope != req.scope or set(eff_scope) != set(shown_scope):
+            raise MetricUnavailable("归因范围与本次问数不一致，请重新核对。")
+        scope_label = format_scope_label(metric, shown_scope)
+        eff_scope, answer_scope_ref = _answer_codes(metric, source, all_entities, shown_scope)
+        if ((req.business_scope is not None and eff_scope != req.scope)
+                or (req.answer_scope_ref is not None and answer_scope_ref != req.answer_scope_ref)):
+            raise MetricUnavailable("筛选对象已变化，请重新问数后再分析。")
     if req.origin_kind == "chat_turn" and req.frozen_calendar is None:
         req = replace(req, timezone=published.get("timezone", req.timezone))
     calendar_tags = req.calendar_tags if req.calendar_tags is not None else published.get("calendar_tags")
@@ -245,6 +278,7 @@ async def _diagnose(session: AsyncSession, req: DiagnosisRequest) -> dict[str, A
                 "reconciliation", reconcile_metric_periods,
                 session,
                 metric=metric,
+                include_text_timestamps=include_text_timestamps,
                 source=source,
                 base_period=req.base_period,
                 target_period=req.target_period,
@@ -308,7 +342,8 @@ async def _diagnose(session: AsyncSession, req: DiagnosisRequest) -> dict[str, A
             if reconciliation is not None
             else ""
         ),
-        "scope": dict(eff_scope),
+        "scope": dict(shown_scope),
+        **({"answer_scope_ref": answer_scope_ref} if answer_scope_ref else {}),
         "published_workspace_id": str(getattr(metric, "owner_workspace_id", "") or "") or None,
         "published_candidate_ref": metric.key if reconcile_spec_source == "published_model" else None,
     }
@@ -318,6 +353,8 @@ async def _diagnose(session: AsyncSession, req: DiagnosisRequest) -> dict[str, A
 
         from app.monitoring.claim_policy import present
 
+        if answer_scope_ref and report.get("reconciliation"):
+            report["reconciliation"]["scope"] = dict(shown_scope)
         bundle = await seal_facts(
             session, report, tool_context=ctx, gate=req.trusted_watch_gate or {}, actor=actor_label,
             as_of_utc=as_of_utc, budget=ledger.snapshot(ctx.evidence_catalog)["budget"] if ledger.enabled else None,
@@ -461,7 +498,7 @@ async def _diagnose(session: AsyncSession, req: DiagnosisRequest) -> dict[str, A
             tolerance_pp=req.tolerance_pp,
             expected_values=req.expected_values,
             expected_source=req.expected_source,
-            scope=eff_scope,
+            scope=shown_scope,
             scope_label=scope_label or "全量口径",
             calendar_tags=calendar_tags,
             blocked_by_trust=blocked_by_trust,
@@ -517,7 +554,7 @@ async def _diagnose(session: AsyncSession, req: DiagnosisRequest) -> dict[str, A
             "definition_hash": definition.definition_hash,
             "trust_level": early_check_sheet["trust_level"],
             "independently_verified": early_check_sheet["independently_verified"],
-            "scope": eff_scope,
+            "scope": shown_scope,
             "scope_label": scope_label or "全量口径",
             "base_period": base_period,
             "target_period": target_period,
@@ -569,14 +606,26 @@ async def _diagnose(session: AsyncSession, req: DiagnosisRequest) -> dict[str, A
         # Older reports may be opened after subsequent periods have arrived.
         # Count history through the target only. Reverse comparisons still
         # need the explicitly requested later base in the evidence series.
-        _, cutoff = _parse_period_span(req.target_period or "", eff_grain)
-        _, base_end = _parse_period_span(req.base_period or "", eff_grain)
+        target_start, cutoff = _parse_period_span(req.target_period or "", eff_grain)
+        base_start, base_end = _parse_period_span(req.base_period or "", eff_grain)
         evidence_end = max(cutoff, base_end) if cutoff and base_end else cutoff
+        evidence_start = None
+        if answer_scope_ref and target_start and base_start:
+            # A chronological LIMIT on a long-lived source otherwise discards both requested rows.
+            from app.semantics.windows import history_start
+
+            try:
+                evidence_start = history_start(max(target_start, base_start), eff_grain,
+                                               days=HISTORY_PERIODS - 1, lookback=HISTORY_PERIODS - 1)
+            except (OverflowError, ValueError):
+                evidence_start = date.min
         if req.base_period and req.target_period:
             probe_sql, _ = compile_metric_sql(
                 metric,
                 source=source,
+                include_text_timestamps=include_text_timestamps,
                 entities=all_entities,
+                date_from=evidence_start.isoformat() if evidence_start else None,
                 date_to=cutoff.isoformat() if cutoff else None,
                 group_by_date=True,
                 time_grain=eff_grain,
@@ -611,6 +660,10 @@ async def _diagnose(session: AsyncSession, req: DiagnosisRequest) -> dict[str, A
                                    references[current.key], current_calendar)
             if actual.receipt() != verified:
                 raise MetricUnavailable("归因口径或数据来源已变化，请重新核对。")
+            if answer_scope_ref:
+                _, refreshed_scope = _answer_codes(current, actual.source, list(ontology.entities_by_key.values()), shown_scope)
+                if refreshed_scope != answer_scope_ref:
+                    raise MetricUnavailable("筛选对象已变化，请重新问数后再分析。")
             # The analysis follows two levels of factors. An unauthorized child stays absent.
             visited, pending = {current.key}, {current.key}
             for _ in range(2):
@@ -637,6 +690,7 @@ async def _diagnose(session: AsyncSession, req: DiagnosisRequest) -> dict[str, A
             metric_key=metric.key,
             target_period=req.target_period,
             base_period=req.base_period,
+            date_from=evidence_start.isoformat() if evidence_start else None,
             date_to=evidence_end.isoformat() if evidence_end else None,
             time_grain=eff_grain,
             max_object_hops=max(0, min(int(req.max_object_hops), 3, budget.max_hops if ledger.enabled else 3)),
@@ -646,6 +700,8 @@ async def _diagnose(session: AsyncSession, req: DiagnosisRequest) -> dict[str, A
             physical_bounds=spec_obj.physical_bounds if spec_obj else None,
             force_drill=effective_force_drill,
             filters=eff_scope or None,
+            display_filters=shown_scope if answer_scope_ref else None,
+            include_text_timestamps=include_text_timestamps,
             allowed_source_ids=permitted_source_ids,
             respect_partial_halt=(reconciliation is None or req.as_of_date is None),
             frozen_event_policy=req.frozen_event_policy,
@@ -696,6 +752,7 @@ async def _diagnose(session: AsyncSession, req: DiagnosisRequest) -> dict[str, A
                 "factor_verification", verify_factor_decomposition,
                 session,
                 metric=metric,
+                include_text_timestamps=include_text_timestamps,
                 source=source,
                 base_period=eff_base,
                 target_period=eff_target,
@@ -712,6 +769,7 @@ async def _diagnose(session: AsyncSession, req: DiagnosisRequest) -> dict[str, A
             dimension_breakdowns = await ledger.run(
                 "dimension_drilldown", run_dimension_drilldowns,
                 metric=metric,
+                include_text_timestamps=include_text_timestamps,
                 source=source,
                 base_period=eff_base,
                 target_period=eff_target,
@@ -1018,7 +1076,7 @@ async def _diagnose(session: AsyncSession, req: DiagnosisRequest) -> dict[str, A
         tolerance_pp=req.tolerance_pp,
         expected_values=req.expected_values,
         expected_source=req.expected_source,
-        scope=eff_scope,
+        scope=shown_scope,
         scope_label=scope_label or "全量口径",
         calendar_tags=calendar_tags,
         blocked_by_trust=False,
@@ -1047,7 +1105,7 @@ async def _diagnose(session: AsyncSession, req: DiagnosisRequest) -> dict[str, A
         "definition_hash": def_snap.definition_hash,
         "trust_level": reconciliation.trust_level if reconciliation is not None else "unverified_observational",
         "independently_verified": reconciliation.independently_verified if reconciliation is not None else False,
-        "scope": eff_scope,
+        "scope": shown_scope,
         "scope_label": scope_label or "全量口径",
         "base_period": eff_base,
         "target_period": eff_target,
@@ -1418,6 +1476,7 @@ async def reevaluate_diagnosis_report(
         base_period=str(orig_report.get("base_period") or "") or None,
         target_period=str(orig_report.get("target_period") or "") or None,
         scope=dict(orig_report.get("scope") or {}),
+        answer_scope_ref=(orig_vc or {}).get("answer_scope_ref"),
         mode=orig_mode,
         time_grain=eff_grain,
         timezone=eff_tz,

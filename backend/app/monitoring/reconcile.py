@@ -790,6 +790,7 @@ async def _query_metric_single_period(
     grain: str,
     scope: Mapping[str, Any],
     entities: Sequence[Any],
+    include_text_timestamps: bool = False,
 ) -> tuple[Decimal | None, str]:
     """Query a SemanticMetric for one period using the platform's deterministic compiler."""
     d_start, d_end = _parse_period_span(period, grain)
@@ -801,6 +802,7 @@ async def _query_metric_single_period(
         entities=entities,
         date_from=d_from,
         date_to=d_to,
+        include_text_timestamps=include_text_timestamps,
         group_by_date=True,
         time_grain=grain,
         filters=scope or None,
@@ -834,6 +836,7 @@ async def reconcile_metric_periods(
     base_definition_hash: str | None = None,
     physical_bounds: tuple[float, float] | None = None,
     entities: Sequence[Any] = (),
+    include_text_timestamps: bool = False,
 ) -> ReconciliationReport:
     """Execute full trusted calculation, SQL-risk corroboration & data quality gates."""
     eff_grain = (time_grain or getattr(metric, "default_time_grain", None) or "day").strip().lower()
@@ -897,10 +900,12 @@ async def reconcile_metric_periods(
 
     if str(base_period).strip() != str(target_period).strip():
         base_calc.value, base_calc.sql = await _query_metric_single_period(
-            metric, source, period=base_period, grain=eff_grain, scope=eff_scope, entities=entities
+            metric, source, period=base_period, grain=eff_grain, scope=eff_scope, entities=entities,
+            include_text_timestamps=include_text_timestamps,
         )
         target_calc.value, target_calc.sql = await _query_metric_single_period(
-            metric, source, period=target_period, grain=eff_grain, scope=eff_scope, entities=entities
+            metric, source, period=target_period, grain=eff_grain, scope=eff_scope, entities=entities,
+            include_text_timestamps=include_text_timestamps,
         )
 
     for label, calc in (("基期", base_calc), ("目标期", target_calc)):
@@ -1056,7 +1061,8 @@ async def reconcile_metric_periods(
         ref_aligned = 0
         for calc in (base_calc, target_calc):
             ref_val, _ = await _query_metric_single_period(
-                reference_metric, ref_src, period=calc.period, grain=eff_grain, scope=eff_scope, entities=entities
+                reference_metric, ref_src, period=calc.period, grain=eff_grain, scope=eff_scope, entities=entities,
+                include_text_timestamps=include_text_timestamps,
             )
             calc.reference_value = ref_val
             if calc.value is not None and ref_val is not None:

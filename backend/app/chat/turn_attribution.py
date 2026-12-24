@@ -269,7 +269,15 @@ async def inspect_turn_attribution_context(
     matched_metric = await _resolve_candidate_metric_for_turn(session, turn=turn, binding=binding, checked=True)
     detected_filters: dict[str, Any] = {}
     detected_scope_label = ""
-    if matched_metric is not None:
+    if binding is not None:
+        from app.chat.object_filters import display_names
+
+        chosen = binding.choose(None)
+        detected_filters = (chosen or {}).get("metric_filters") or {}
+        # A multi-metric query can represent the same business object with different keys.
+        names = dict.fromkeys(name for item in binding.metrics for name in display_names(item))
+        detected_scope_label = "、".join(names)
+    elif matched_metric is not None:
         from agentlab_harness.attribution.diagnostics import extract_scope_filters_for_metric
         from app.db.models import DataSource
 
@@ -285,10 +293,6 @@ async def inspect_turn_attribution_context(
             dialect=m_ds.kind if m_ds is not None else None,
         )
 
-    if binding:
-        chosen = binding.choose(None)
-        detected_filters = (chosen or {}).get("metric_filters") or {}
-        detected_scope_label = "、".join(map(str, detected_filters.values()))
     anomaly_hint: dict[str, Any] | None = None
     if matched_metric is not None and not saved_trees:
         for _alias, snap in snaps:
@@ -442,19 +446,7 @@ async def execute_turn_attribution(
         raise ValueError("请明确选择本次查询中可用的归因指标。")
 
     eff_principal = deps.current_principal() if deps.restricted() else (actor or deps.current_principal())
-    turn_meta_cur = dict(turn_meta(turn) or {})
-    ev_cat_for_scope, _ = await _collect_turn_query_evidence(session, turn=turn)
-    target_ds = await session.get(DataSource, target_metric.source_id)
-    eff_filters, _ = extract_scope_filters_for_metric(
-        metric=target_metric,
-        source_name=target_ds.name if target_ds is not None else "",
-        grounding=turn_meta_cur.get("grounding") if isinstance(turn_meta_cur.get("grounding"), Mapping) else None,
-        sql_list=[str(v.get("sql") or "") for v in ev_cat_for_scope.values() if v.get("sql")],
-        explicit_filters=filters,
-        use_turn_scope=use_turn_scope,
-        dialect=target_ds.kind if target_ds is not None else None,
-    )
-
+    business_filters = None
     if binding:
         if (base_period and base_period != binding.base) or (target_period and target_period != binding.target):
             raise ValueError("比较日期与本次问数不一致，请重新提问。")
@@ -462,9 +454,25 @@ async def execute_turn_attribution(
         item = binding.choose(metric_key)
         if not item:
             raise ValueError(UNAVAILABLE)
-        eff_filters = dict(item.get("metric_filters") or {})
-        if (eff_filters and not use_turn_scope) or (filters and filters != eff_filters):
+        business_filters = dict(item.get("metric_filters") or {})
+        if (business_filters and not use_turn_scope) or (filters is not None and filters != business_filters):
             raise ValueError("归因对象与本次问数不一致，请重新提问。")
+        eff_filters = binding.local_filters.get(target_metric.key, business_filters)
+        if set(eff_filters) != set(business_filters):
+            raise ValueError(UNAVAILABLE)
+    else:
+        turn_meta_cur = dict(turn_meta(turn) or {})
+        ev_cat_for_scope, _ = await _collect_turn_query_evidence(session, turn=turn)
+        target_ds = await session.get(DataSource, target_metric.source_id)
+        eff_filters, _ = extract_scope_filters_for_metric(
+            metric=target_metric,
+            source_name=target_ds.name if target_ds is not None else "",
+            grounding=turn_meta_cur.get("grounding") if isinstance(turn_meta_cur.get("grounding"), Mapping) else None,
+            sql_list=[str(v.get("sql") or "") for v in ev_cat_for_scope.values() if v.get("sql")],
+            explicit_filters=filters,
+            use_turn_scope=use_turn_scope,
+            dialect=target_ds.kind if target_ds is not None else None,
+        )
 
     diag = await execute_metric_diagnosis(
         session,
@@ -475,6 +483,7 @@ async def execute_turn_attribution(
             base_period=base_period,
             target_period=target_period,
             scope=eff_filters,
+            business_scope=business_filters,
             mode="diagnose",
             force_drill=force_drill,
             max_object_hops=max_object_hops,
@@ -484,7 +493,7 @@ async def execute_turn_attribution(
             session_id=f"chat_{turn.conversation_id}",
             turn_id=turn.id,
             question=turn.question or f"归因指标 {target_metric.name}",
-            strict_scope_keys=False,
+            strict_scope_keys=binding is not None,
         ),
     )
 
