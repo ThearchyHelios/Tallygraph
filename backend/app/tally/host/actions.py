@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from datetime import datetime, timedelta
 from typing import AsyncIterator
 
@@ -13,11 +13,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import Principal
 from app.cluster import fence
 from app.cluster.mutex import lock
+from app.data import table_versions
 from app.db.base import SessionLocal, new_id, utcnow
-from app.db.models_tally import TallyAction, TallyEvent, TallyMaterial, TallyPin, TallyRecord, TallyWindow
+from app.db.models import SourceSnapshot
+from app.db.models_tally import TallyAction, TallyEvent, TallyHead, TallyMaterial, TallyPin, TallyRecord, TallyWindow
 
 from ..contracts import Json, Refusal, digest, require
-from .access import Release, event, identity, signer
+from .access import Release, event, identity, signer, validate_actor
 
 log = logging.getLogger(__name__)
 
@@ -47,7 +49,8 @@ async def existing(s: AsyncSession, p: Principal, kind: str, key: str, intent: s
 async def reserve(s: AsyncSession, p: Principal, rel: Release, *, kind: str, purpose: str, key: str, intent: str,
                   vector: Json, budget: Json) -> TallyAction:
     unique = dedupe(p, kind, key)
-    async with lock("tally-action:" + unique):
+    snapshots = {sid: v for sid, v in vector.items() if v.get("snapshot")}
+    async with lock("tally-action:" + unique), (table_versions.pin_lock() if snapshots else nullcontext()):
         fence.check()
         done = await existing(s, p, kind, key, intent)
         require(not done, "action_completed", "操作已经完成，请读取原结果。", status=409, result_id=done)
@@ -59,10 +62,15 @@ async def reserve(s: AsyncSession, p: Principal, rel: Release, *, kind: str, pur
                               intent=intent, release_id=rel.row.id, attempt=1)
             s.add(row)
         now = utcnow()
-        row.state, row.lease, row.reserved = "reserved", new_id(), budget
+        row.state, row.lease = "reserved", new_id()
+        row.reserved = {**budget, "family": rel.row.family, "generation": rel.head.generation}
         row.expires_at = now + timedelta(seconds=budget.get("timeout_s", 60) + 90)
-        for sid in {v["snapshot"] for v in vector.values() if v.get("snapshot")}:
-            await s.merge(TallyPin(action_id=row.id, snapshot_id=sid,
+        for sid, version in snapshots.items():
+            snap = await s.get(SourceSnapshot, version["snapshot"], populate_existing=True)
+            require(snap and not snap.retired_at and snap.source_id == sid and snap.db_sha256
+                    and version.get("sha", snap.db_sha256) == snap.db_sha256,
+                    "snapshot_lost", "预览中的快照已失效，请重新规划。", status=409)
+            await s.merge(TallyPin(action_id=row.id, snapshot_id=snap.id,
                                    expires_at=now + timedelta(days=rel.d.binding.retention_days)))
         s.add(event(p, row.id, "reserved", budget=budget, attempt=row.attempt))
         await s.commit()
@@ -89,12 +97,61 @@ def seal(s: AsyncSession, p: Principal, rel: Release, action: TallyAction, *, ki
 
 
 class Dispatch:
-    def __init__(self, row: TallyAction):
-        self.row, self.result, self.cost = row, None, {}
+    """The only owner of query charges, including work discarded before sealing."""
+    def __init__(self, row: TallyAction, session: AsyncSession, principal: Principal):
+        self.row, self.session, self.principal = row, session, principal
+        self.uid, self.token = row.id, row.lease
+        self.budget = dict(row.reserved)
+        self.result: str | None = None
+        self.cost: Json = {"queries": 0, "rows": 0}
+        self.pending: Json | None = None
+
+    async def guard(self) -> None:
+        await validate_actor(self.session, self.principal)
+        head = await self.session.get(TallyHead, self.budget["family"], populate_existing=True)
+        require(head and not head.paused and head.generation == self.budget["generation"],
+                "approval_changed", "执行期间生效版本或允许操作已变更。", status=409)
+
+    async def _checkpoint(self, kind: str, details: Json) -> None:
+        # Each dispatch/receipt is durable before the next external read.
+        s = self.session
+        async with lock("tally-fence:" + self.uid):
+            fence.check()
+            if kind == "read_dispatched":
+                await self.guard()
+            current = await s.get(TallyAction, self.uid, populate_existing=True)
+            require(current and current.lease == self.token and current.state == "dispatched"
+                    and current.expires_at > utcnow(), "lease_lost", "本次读取的执行权已失效。", status=409)
+            current.consumed = dict(self.cost, pending=self.pending)
+            s.add(event(self.principal, self.uid, kind, attempt=current.attempt, **details))
+            await s.commit()
+
+    async def begin(self, coordinate: str, *, queries: int, request_hash: str) -> None:
+        require(not self.pending and 0 < queries <= self.budget["queries"] - self.cost["queries"]
+                and self.cost["rows"] < self.budget["rows"], "budget_exhausted", "没有剩余查询或行数额度。")
+        self.pending = {"coordinate": coordinate, "queries": queries, "request_hash": request_hash}
+        await self._checkpoint("read_dispatched", self.pending)
+
+    async def received(self, coordinate: str, *, queries: int, rows: int, evidence: Json) -> None:
+        require(self.pending and self.pending["coordinate"] == coordinate and queries >= 0 and rows >= 0,
+                "wrong_receipt", "回执与派发的读取不一致。")
+        ceiling = self.pending["queries"]
+        self.cost["queries"] += queries
+        self.cost["rows"] += rows
+        self.pending = None
+        await self._checkpoint("read_received", {"coordinate": coordinate, "queries": queries,
+                                                  "rows": rows, "evidence": evidence})
+        require(queries <= ceiling and self.cost["rows"] <= self.budget["rows"],
+                "budget_exceeded", "实际读取超过批准额度。")
 
     def finish(self, result: TallyRecord, **cost: int) -> None:
+        require(not self.pending and cost.get("queries", 0) == self.cost["queries"]
+                and cost.get("rows", 0) == self.cost["rows"],
+                "receipt_gap", "已确认的消耗与提交结果不一致。")
+        require(all(0 <= v <= self.budget[k] for k, v in cost.items() if k in self.budget),
+                "budget_exceeded", "实际消耗超过批准额度。")
         self.result = result.id
-        self.cost = cost
+        self.cost.update(cost)
 
 
 @asynccontextmanager
@@ -108,13 +165,14 @@ async def dispatch(s: AsyncSession, p: Principal, action: TallyAction) -> AsyncI
         action.state = "dispatched"
         s.add(event(p, uid, "dispatched", attempt=action.attempt))
         await s.commit()
-    work = Dispatch(action)
+    work = Dispatch(action, s, p)
     try:
         async with asyncio.timeout(action.reserved.get("timeout_s", 60)):
             yield work
         require(work.result, "no_result", "本次动作未提交结果。")
-        async with lock("tally-fence:" + uid):
+        async with lock("tally-release:" + work.budget["family"]), lock("tally-fence:" + uid):
             fence.check()
+            await work.guard()
             current = await s.get(TallyAction, uid, populate_existing=True)
             require(current and current.lease == token and current.state == "dispatched"
                     and current.expires_at > utcnow(), "lease_lost", "动作执行权已失效。", status=409)
@@ -129,7 +187,7 @@ async def dispatch(s: AsyncSession, p: Principal, action: TallyAction) -> AsyncI
         await s.rollback()
         if isinstance(exc, fence.Fenced):
             raise
-        ambiguous = isinstance(exc, (TimeoutError, asyncio.CancelledError))
+        ambiguous = bool(work.pending) or isinstance(exc, (TimeoutError, asyncio.CancelledError))
         if isinstance(exc, Refusal):
             failure = exc
             if exc.code == "workflow_quality":
@@ -142,7 +200,7 @@ async def dispatch(s: AsyncSession, p: Principal, action: TallyAction) -> AsyncI
         async with lock("tally-fence:" + uid):
             current = await s.get(TallyAction, uid, populate_existing=True)
             if current and current.lease == token and current.state == "dispatched":
-                current.consumed = {**current.consumed, **work.cost,
+                current.consumed = {**current.consumed, **work.cost, "pending": work.pending,
                                     "settlement": "unconfirmed" if ambiguous else "failed"}
                 current.failure = failure.wire()
                 current.state = "unknown" if ambiguous else "failed"
@@ -164,7 +222,12 @@ async def settle(s: AsyncSession, p: Principal, uid: str, reason: str) -> Json:
         require(not row.result_id and not await s.scalar(select(TallyRecord.id).where(TallyRecord.action_id == uid)),
                 "existing_record", "存在已落库原件，不能核销。", status=409)
         s.add(event(p, uid, "abandoned", reason, previous=row.state, attempt=row.attempt, cost=row.consumed))
-        row.consumed = {**row.consumed, "settlement": "reserved_ceiling" if row.state != "reserved" else "not_sent"}
+        ceiling = row.state != "reserved" and (row.consumed.get("pending") or not row.consumed)
+        if ceiling:
+            row.consumed = {**row.consumed, "settlement": "reserved_ceiling",
+                            "charged": {k: v for k, v in row.reserved.items() if k in ("queries", "rows")}}
+        else:
+            row.consumed = {**row.consumed, "settlement": "not_sent" if row.state == "reserved" else "confirmed"}
         row.state, row.lease = "abandoned", new_id()
         await s.commit()
         return {"id": uid, "state": row.state, "consumed": row.consumed}

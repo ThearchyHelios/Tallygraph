@@ -172,12 +172,12 @@ async def execute(s: AsyncSession, p: Principal, q: Request, *, plan_id: str, ke
         if isinstance(selected, Tables):
             raw, receipts = await reader.read(s, selected.facts, vector, p, periods=planned.bound.periods.values(),
                                               row_budget=q.row_budget, timeout=q.timeout_s, action=action.id,
-                                              attempt=action.attempt)
+                                              attempt=action.attempt, meter=work)
             endpoints, materials, reference_issue = await asyncio.to_thread(_read_tables, planned, selected, raw)
             cost = {"queries": len(receipts), "rows": sum(r["row_count"] for r in receipts)}
         else:
             endpoints, receipts = await native.execute(s, planned.bound, selected, choice, p, action.id,
-                                                       parent_run_id=run_id)
+                                                       parent_run_id=run_id, meter=work)
             materials = {}
             cost = {"queries": sum(len(r["queries"]) for r in receipts),
                     "rows": sum(qr["row_count"] for r in receipts for qr in r["queries"])}

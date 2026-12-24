@@ -17,7 +17,7 @@ from app.tools.datasource import MASK_RESULTS_OPTION
 
 from ..contracts import Json, Refusal, digest, exact, number, require
 from ..tse.planning import Bound, workflow_inputs
-from ..tse.reader import domain, source_identity
+from ..tse.reader import Meter, domain, source_identity
 from ..tsm.binding import Workflow
 
 
@@ -53,8 +53,8 @@ async def preview(session: AsyncSession, bound: Bound, p: Workflow, principal: P
     meta = await publication(session, p, principal, formal=formal)
     purpose = querycore.HOST_PURPOSE if formal else querycore.DEFAULT_PURPOSE
     q = bound.request
-    queries = 0
-    for period in bound.periods.values():
+    by_side = {}
+    for side, period in bound.periods.items():
         inputs = workflow_inputs(p, period, q.filters)
         try:
             prepared, _ = await querycore._prepared(
@@ -66,8 +66,9 @@ async def preview(session: AsyncSession, bound: Bound, p: Workflow, principal: P
             raise Refusal("workflow_parameters", "已发布输出无法完整承接日期、筛选或查询预算。") from exc
         require(all(str(prepared.values.get(k)) == str(v) for k, v in inputs.items()),
                 "workflow_inputs", "工作流实际解析的参数与请求不一致。")
-        queries += len(prepared.closure.queries)
-    return {**meta, "queries": queries}
+        by_side[side] = len(prepared.closure.queries)
+        require(by_side[side], "missing_queries", "该路径无法提供实际执行的查询依据。")
+    return {**meta, "queries": sum(by_side.values()), "queries_by_side": by_side}
 
 
 async def verify_original(session: AsyncSession, receipt: Json, principal: Principal) -> None:
@@ -102,7 +103,7 @@ async def verify_original(session: AsyncSession, receipt: Json, principal: Princ
 
 
 async def execute(session: AsyncSession, bound: Bound, p: Workflow, choice: Json, principal: Principal,
-                  action_id: str, *, parent_run_id: str | None = None) -> tuple[Json, list[Json]]:
+                  action_id: str, *, meter: Meter, parent_run_id: str | None = None) -> tuple[Json, list[Json]]:
     meta = choice["source"]
     q, m = bound.request, bound.definition.model
     versions = {k: {"snapshot": v["snapshot"], "name": v["name"]}
@@ -110,15 +111,22 @@ async def execute(session: AsyncSession, bound: Bound, p: Workflow, choice: Json
     purpose = querycore.DEFAULT_PURPOSE if bound.purpose == "explore" else querycore.HOST_PURPOSE
     observations, receipts = {}, []
     for side, inputs in choice["inputs"].items():
+        ceiling = meta["queries_by_side"][side]
+        await meter.begin(side, queries=ceiling, request_hash=digest([p.publication_id, inputs, versions]))
         try:
             outcome = await querycore.execute(
                 session, workflow_id=p.workflow_id, card_id=p.card_id, version=p.version, metric_ids=[p.metric_id],
-                inputs=inputs, purpose=purpose, actor=principal, budget={"max_queries": q.query_budget},
+                inputs=inputs, purpose=purpose, actor=principal, budget={"max_queries": ceiling},
                 timeout_s=q.timeout_s, publication_id=p.publication_id, require_all_inputs=True,
                 trace={"tally_action": action_id, "endpoint": side}, parent_run_id=parent_run_id,
                 data_versions=versions, run_options={MASK_RESULTS_OPTION: True})
         except querycore.QueryCoreRefused as exc:
+            await meter.received(side, queries=0, rows=0, evidence={"refused": True})
             raise Refusal("native_refused", "原生口径拒绝执行，请核对发布、输入和权限。") from exc
+        if outcome.queries and all(r.get("found") and r.get("execution_id") for r in outcome.queries):
+            await meter.received(side, queries=len(outcome.queries), rows=sum(r["row_count"] for r in outcome.queries),
+                                 evidence={"run_id": outcome.run_id, "ok": outcome.ok,
+                                           "executions": [r["execution_id"] for r in outcome.queries]})
         require(outcome.ok and outcome.quality.get("status") == "pass"
                 and outcome.publication["publication_id"] == p.publication_id
                 and not outcome.parameters["ignored"] and len(outcome.metrics) == 1 and outcome.queries

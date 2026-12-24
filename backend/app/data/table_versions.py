@@ -2265,11 +2265,21 @@ async def gc(session: AsyncSession) -> None:
             referenced |= _snapshots_in(versions)
         # TSE actions pin their exact input vector before dispatch, including
         # independent evidence reads which have no synthetic workflow Run.
-        from app.db.models_tally import TallyPin
+        from app.db.models_tally import TallyHead, TallyPin, TallyRelease
 
         referenced.update((await session.scalars(
             select(TallyPin.snapshot_id).where(TallyPin.expires_at > utcnow())
         )).all())
+        # A live binding can name an older snapshot before the first read.
+        # Superseded bindings rely only on time-limited observation pins.
+        for manifest in await session.scalars(select(TallyRelease.manifest).join(
+            TallyHead, TallyHead.release_id == TallyRelease.id
+        )):
+            binding = manifest["definition"]["binding"]
+            for path in binding.get("implementations", []):
+                referenced.update(f["snapshot_id"] for f in path.get("facts", {}).values() if f.get("snapshot_id"))
+            for links in binding.get("evidence", {}).values():
+                referenced.update(f["snapshot_id"] for f in links if f.get("snapshot_id"))
         referenced |= {
             sid for (sid,) in (await session.execute(
                 select(DataSource.current_snapshot_id).where(DataSource.current_snapshot_id.is_not(None))

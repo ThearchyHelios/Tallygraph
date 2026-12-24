@@ -91,7 +91,7 @@ async def investigate(s: AsyncSession, p: Principal, q: Inquiry, *, plan_id: str
                                        "queries": len(vector), "rows": q.row_budget, "timeout_s": q.timeout_s})
     async with actions.dispatch(s, p, action) as work:
         raw, receipts = await read(s, links, vector, p, periods=[], row_budget=q.row_budget, timeout=q.timeout_s,
-                                   action=action.id, attempt=action.attempt)
+                                   action=action.id, attempt=action.attempt, meter=work)
         events = select_events(raw, links, start=q.start.astimezone(UTC), end=q.end.astimezone(UTC),
                                cutoff=q.known_at.astimezone(UTC), subject=q.subject, calendar=d.binding.calendar)
         context = {k: v for k, v in proposal.items() if k not in ("source", "release")}

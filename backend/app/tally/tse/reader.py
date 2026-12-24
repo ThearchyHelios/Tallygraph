@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from datetime import UTC, datetime
-from typing import Any, Iterable
+from typing import Any, Iterable, Protocol
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -81,7 +81,7 @@ async def describe_sources(session: AsyncSession, links: dict[str, Link], princi
         schema = row.schema_cache or {}
         sha = None
         if row.origin == "upload":
-            snap = await session.get(SourceSnapshot, snapshot_id) if snapshot_id else None
+            snap = await session.get(SourceSnapshot, snapshot_id, populate_existing=True) if snapshot_id else None
             require(snap and snap.source_id == row.id and not snap.retired_at and snap.db_sha256,
                     "snapshot_expired", "指定的来源快照不存在或留存已到期。")
             schema, sha = snap.schema_cache or {}, snap.db_sha256
@@ -135,9 +135,14 @@ def compile_projection(source: Any, branches: dict[str, Link], periods: Iterable
     return " UNION ALL ".join(parts), layout
 
 
+class Meter(Protocol):
+    async def begin(self, coordinate: str, *, queries: int, request_hash: str) -> None: ...
+    async def received(self, coordinate: str, *, queries: int, rows: int, evidence: Json) -> None: ...
+
+
 async def read(session: AsyncSession, links: dict[str, Link], vector: Json, principal: Any,
                *, periods: Iterable[Period], row_budget: int, timeout: int, action: str,
-               attempt: int = 1) -> tuple[dict[str, list[Json]], list[Json]]:
+               meter: Meter, attempt: int = 1) -> tuple[dict[str, list[Json]], list[Json]]:
     rows: dict[str, list[Json]] = {k: [] for k in links}
     receipts: list[Json] = []
     remaining = row_budget
@@ -154,7 +159,11 @@ async def read(session: AsyncSession, links: dict[str, Link], vector: Json, prin
         require(remaining > 0, "row_budget", "行数预算不足。")
         limits = QueryLimits(max_rows=remaining, max_bytes=32_000_000,
                              timeout_seconds=min(timeout, engine.query_timeout(source)))
+        await meter.begin(query_id, queries=1, request_hash=digest([sql, expected]))
         result = await engine.run_query(source, sql, limits=limits, principal=principal)
+        await meter.received(query_id, queries=1, rows=result.row_count, evidence={
+            "statement_hash": digest(result.sql), "elapsed_ms": result.elapsed_ms,
+            "snapshot": expected["snapshot"], "truncated": result.truncated})
         require(not result.truncated, "truncated", "受管查询结果被截断，不能用局部数据代替完整总体。")
         remaining -= result.row_count
         require(len(result.columns) == 1 + sum(len(columns(link)) for link in branches.values()),

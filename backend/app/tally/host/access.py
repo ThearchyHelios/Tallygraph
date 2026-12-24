@@ -8,6 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import Principal
+from app.auth import current_mode
 from app.db.models import DataSource
 from app.db.models_tally import TallyEvent, TallyHead, TallyRelease
 
@@ -18,10 +19,35 @@ from ..tsm.capabilities import restriction
 
 
 def identity(p: Principal) -> str:
+    require(p.mode == current_mode(), "identity_changed", "登录方式已经切换，请重新认证。", status=401)
     if p.mode == "off":
         return "off"
     require(p.verified and p.user_id and p.username, "login_required", "登录后使用语义服务。", status=401)
     return str(p.user_id)
+
+
+async def validate_actor(s: AsyncSession, p: Principal) -> None:
+    """Revalidate the actor between external reads and before releasing results."""
+    from app.auth import keys, personal_keys_enabled
+    from app.auth.sessions import groups_of
+    from app.db.models_identity import AccessKey, User
+
+    uid = identity(p)
+    if p.mode == "off":
+        return
+    user = await s.get(User, uid, populate_existing=True)
+    require(user and not user.disabled and user.username == p.username
+            and set(p.groups) == set(await groups_of(s, user.id)),
+            "identity_changed", "账号或群组权限已变化，请重新规划。", status=403)
+    if p.via == "key":
+        key = await s.get(AccessKey, p.key_id, populate_existing=True)
+        require(key and key.owner_user_id == user.id and keys.state_of(key, user) == "active"
+                and (user.kind == keys.SERVICE_KIND or personal_keys_enabled())
+                and keys.principal_for_key(key, user, p.groups, p.mode) == p,
+                "key_changed", "密钥权限已经变化。", status=403)
+    else:
+        require(p.via == "session" and p.role == user.role and user.kind == "person",
+                "identity_changed", "当前身份不再适用于本次操作。", status=403)
 
 
 def signer(p: Principal) -> Json:
@@ -116,7 +142,6 @@ def descriptor(release: Release, p: Principal) -> Json:
 
 async def resolve_person(s: AsyncSession, *, uid: str | None = None, name: str | None = None) -> Principal:
     """Rebuild today's human principal for scheduled or addressed operations."""
-    from app.auth import current_mode
     from app.auth.sessions import principal_of
     from app.db.models import User
 

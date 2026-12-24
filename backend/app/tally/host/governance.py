@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import Principal
 from app.cluster.mutex import lock
+from app.data.table_versions import pin_lock
 from app.db.base import new_id
 from app.db.models import SemanticMetric
 from app.db.models_tally import TallyDraft, TallyEvent, TallyHead, TallyRecord, TallyRelease, TallyWatch
@@ -134,7 +135,7 @@ async def publish(s: AsyncSession, p: Principal, draft_id: str) -> Release:
     manager(p, admin=True)
     draft = await s.get(TallyDraft, draft_id)
     require(draft, "draft_missing", "未找到此草案。", status=404)
-    async with lock("tally-release:" + draft.family), lock("tally-review:" + draft_id):
+    async with lock("tally-release:" + draft.family), lock("tally-review:" + draft_id), pin_lock():
         history = await reviews(s, draft_id)
         require({"model", "binding"} <= history.keys() and not {"reject", "published"} & history.keys(),
                 "unapproved", "请先分别确认业务定义与本地绑定。", status=409)
@@ -175,7 +176,7 @@ async def activate(s: AsyncSession, p: Principal, release_id: str, *, generation
     row = await s.get(TallyRelease, release_id)
     require(row, "release_missing", "发布不存在。", status=404)
     d = definition(row)
-    async with lock("tally-release:" + row.family):
+    async with lock("tally-release:" + row.family), pin_lock():
         head = await s.get(TallyHead, row.family, populate_existing=True)
         require(head and head.generation == generation, "stale_head", "启用配置已变化，请刷新。", status=409)
         if not paused:

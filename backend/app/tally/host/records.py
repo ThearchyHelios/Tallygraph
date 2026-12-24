@@ -12,7 +12,7 @@ from app.engine.evidence_reader import read_sealed
 
 from ..contracts import Json, digest, require
 from . import native
-from .access import authorize, current_sources, descriptor, identity
+from .access import authorize, current_sources, descriptor, identity, validate_actor
 
 
 async def original(s: AsyncSession, uid: str) -> TallyRecord:
@@ -41,6 +41,7 @@ async def load(s: AsyncSession, p: Principal, uid: str, *, recipient: bool = Fal
                active_run: str | None = None) -> dict[str, TallyRecord]:
     """Authorization is the intersection over the actual dependency DAG, including every original run."""
     result: dict[str, TallyRecord] = {}
+    await validate_actor(s, p)
     who = identity(p)
     seals = {}
 
@@ -48,7 +49,8 @@ async def load(s: AsyncSession, p: Principal, uid: str, *, recipient: bool = Fal
         if key in result:
             return
         require(len(result) < 500, "dependency_limit", "原件依赖过多，请分批查看。")
-        row = await original(s, key)
+        row = await s.get(TallyRecord, key)
+        require(row, "record_unavailable", "原件不存在或无权访问。", status=404)
         if key == uid and row.actor_id != who and not recipient:
             delivered = await s.scalar(select(TallyDelivery).where(
                 TallyDelivery.record_id == uid, TallyDelivery.recipient == who,
@@ -56,6 +58,7 @@ async def load(s: AsyncSession, p: Principal, uid: str, *, recipient: bool = Fal
             require(row.kind == "report" and delivered and delivered.projection.get("fingerprint") == row.fingerprint
                     and delivered.projection.get("report") == digest(row.body["report"]),
                     "record_unavailable", "原件不存在或无权访问。", status=404)
+        row = await original(s, key)
         rel = await authorize(s, p, row.release_id, historical=True)
         require(row.body["manifest"] == rel.row.fingerprint, "release_mismatch", "原件指向的发布清单不匹配。")
         require(row.expires_at > utcnow(), "expired", "原件留存已到期，仅保留审计状态。", status=410)
