@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
 from app.auth import audit
+from app.semantics.changes import dependency_review, policy
 from app.semantics.directory import Entry, UNAVAILABLE, directory, impact as _impact
 from app.core.artifact_store import canonical_json, content_hash
 from app.data import metric_maintenance
@@ -81,7 +82,7 @@ def _public(event: AuditEvent, actor: str | None) -> dict:
     return dict(id=event.id, action=event.action.split(".")[-1], actor=event.actor, verified=event.verified,
                 at=event.at, mine=event.actor == actor,
                 **{k: event.data[k] for k in ("changes", "reason", "delta", "proposal_id", "restore_id", "number",
-                                             "edition", "ai") if k in event.data})
+                                             "edition", "ai", "change_policy") if k in event.data})
 
 
 async def awaiting_review(session: AsyncSession, entries: list[Entry]) -> set[str]:
@@ -304,13 +305,16 @@ async def _decide(session: AsyncSession, req: Request, actor: str | None) -> dic
     trial = await _trial(session, entry, req, rules, delta)
     if not delta:
         raise HTTPException(422, "没有实际变化，请先修改内容。")
+    impact, dependency_ref, related = await dependency_review(session, entry, req.datasource_ids)
     review = dict(base=entry.ref, native_ref=entry.native_ref, edition=current["edition"],
                   reason=_prose(reason), changes={k: v["after"] for k, v in delta.items()},
-                  before=entry.overrides, after=after, delta=delta, impact=await _impact(session, entry),
+                  before=entry.overrides, after=after, delta=delta, impact=impact,
+                  dependency_ref=dependency_ref, change_policy=policy(delta),
                   proposal_id=req.proposal_id, restore_id=req.restore_id, **trial, **provenance)
-    receipt = content_hash(canonical_json([actor, principal.user_id, editor, review]))
+    receipt = content_hash(canonical_json([actor, principal.user_id, editor, review, related]))
     if req.action == "preview":
         return dict(receipt=receipt, delta=delta, reason=review["reason"], impact=review["impact"],
+                    change_policy=review["change_policy"], **({"related": related} if related else {}),
                     trial=trial.get("trial"), **provenance)
     if req.receipt != receipt:
         raise HTTPException(409, STALE)

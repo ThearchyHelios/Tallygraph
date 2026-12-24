@@ -2,6 +2,7 @@
 from sqlalchemy import select
 
 from app.api import deps
+from app.semantics.changes import policy
 from app.db.models_metrics import SemanticMetric
 from app.db.models_monitoring import MetricWatch
 from app.db.models_plans import PlanVersion, PlanWatch
@@ -73,4 +74,6 @@ async def impact(session, plan_id, request):
         if watch.state == "archived" or link.watch_version != (watch.active_version or watch.latest_version):
             warnings.append(f"「{watch.name}」已归档或更新版本，原关联不会跟随执行。")
     issues = await validate_plan(session, metric_key=metric.key, draft=after, principal=actor)
-    return dict(changes=changes(before, after), issues=issues + warnings, metrics=names, watches=watches)
+    kinds = {"nodes"} if before.get("nodes") != after.get("nodes") else {"description"}
+    return dict(changes=changes(before, after), issues=issues + warnings, metrics=names, watches=watches,
+                change_policy=policy(kinds))

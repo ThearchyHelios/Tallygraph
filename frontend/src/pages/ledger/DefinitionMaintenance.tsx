@@ -5,6 +5,7 @@ import {
   guidance, maintain, type Suggestion, ruleFields, type Trial, type TrialResult, type BusinessDefinition, type Changes, type Decision, type Draft,
   type Edits, type Maintenance, type Preview,
 } from '../../api/businessDefinitions'
+import { RelatedLinks } from './RelatedUses'
 import { ApiError } from '../../api/http'
 import { DefinitionAssistant, AssistanceEvidence } from './DefinitionAssistant'
 import { Spinner } from '../../components/ui'
@@ -156,9 +157,17 @@ export function DefinitionMaintenance({initial, sourceIds, onBack}: {
           <Difference delta={review.result.delta}/>
           <AssistanceEvidence source={review.result.ai}/>
           <p>修改原因 · {review.result.reason}</p>
-          <Impact impact={review.result.impact}/>
+          <div data-change-policy="" className="space-y-1 rounded bg-soft p-3">
+            <h4 className="font-semibold">{review.result.change_policy.title}</h4>
+            <p>{review.result.change_policy.consequence}</p>
+            <Impact impact={review.result.impact}/>
+            {review.result.change_policy.recalculates && <ol className="list-decimal space-y-1 pl-5">
+              {review.result.change_policy.actions.map(action => <li key={action}>{action}</li>)}
+            </ol>}
+            <RelatedLinks item={{...current, impact: review.result.impact, related: review.result.related}}/>
+          </div>
           {review.result.trial ? <TrialEvidence trial={review.result.trial}/> :
-            <p>本次只改业务说明，不改变取数结果，也不会重写历史回答。{!state.can_publish && '须由负责人审核后才会生效。'}</p>}
+            <p>本次只改业务说明，历史回答保留原文。{!state.can_publish && '须由负责人审核后才会生效。'}</p>}
           <div className="flex gap-2">
             <button className="btn btn-sm" type="button" onClick={() => {setReview(undefined); setError('')}}>返回编辑</button>
             <button className="btn btn-sm btn-primary" type="button"
@@ -253,6 +262,7 @@ export function DefinitionMaintenance({initial, sourceIds, onBack}: {
             <h4 className="py-1 font-medium">变更记录 · {state.history.length}</h4>
             {state.history.map(d => <details key={d.id} className="py-1.5">
               <summary className="cursor-pointer">{actions[d.action]}{d.number && '修订 ' + d.number}{d.restore_id && '（撤销）'} · {author(d)} · {new Date(d.at).toLocaleString()} · {d.reason}</summary>
+              {d.change_policy && <p>{d.change_policy.consequence}</p>}
               {d.delta && <Difference delta={d.delta}/>}
             <AssistanceEvidence source={d.ai}/>
               {d.blocked && <p>{d.blocked}</p>}

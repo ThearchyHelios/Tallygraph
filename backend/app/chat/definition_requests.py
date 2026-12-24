@@ -11,6 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
+from app.semantics.changes import policy
 from app.auth import audit
 from app.chat.definition_maintenance import STALE, _impact, _prose, lock_asset
 from app.chat.definitions import Entry, UNAVAILABLE, directory
@@ -227,10 +228,10 @@ async def _decide(session: AsyncSession, req: Request, actor: str | None):
         if action not in allowed:
             raise HTTPException(409, STALE)
         data = dict(previous=decision.id, reason=_prose(req.reason) if action == "reject" else "")
-    data.update(fingerprint=fingerprint, applicant=who if action == "submit" else case.original["applicant"])
+    data.update(change_policy=policy([], operation=operation), fingerprint=fingerprint, applicant=who if action == "submit" else case.original["applicant"])
     receipt = content_hash(canonical_json([who, role, action, req.request_id, data, blocked, impact]))
     if not req.receipt:
-        return dict(receipt=receipt, impact=impact, blocked=blocked, operation=operation,
+        return dict(receipt=receipt, impact=impact, blocked=blocked, operation=operation, change_policy=data["change_policy"],
                     name=entry.name, caption=entry.label, edition=entry.revision[1])
     if receipt != req.receipt:
         raise HTTPException(409, STALE)

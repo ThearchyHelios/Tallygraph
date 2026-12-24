@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.data.entities import create_entity, get_entity, list_entities, update_entity
 from app.data.metric_governance import metric_consumers
+from app.semantics.changes import publication_policy
 from app.data.semantic_metrics import MetricNotFound, create_metric, get_metric, update_published_metric
 from app.semantics.publication import calendar_defaults
 from app.semantics.windows import settled_cron
@@ -808,6 +809,7 @@ async def preview_publish_impact(
                 for ck, v in entity_plan.items()
             },
         },
+        "change_policy": publication_policy(chosen, effective_bs),
         "affected_metrics": sorted(metric_keys_touched),
         "pinned_metric_keys": sorted(pinned_metrics),
         "affected_watches": affected_watches,

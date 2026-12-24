@@ -16,7 +16,7 @@ export type RequestState = RequestItem & Assessment & {
   history: {action: Action; at: string; actor: string | null; verified: boolean; reason?: string;
     result?: 'enabled' | 'disabled' | 'deleted'; edition?: number}[]
 }
-export type AssessmentPreview = Assessment & Pick<RequestItem, 'name' | 'caption' | 'edition' | 'operation'> & {receipt: string}
+export type AssessmentPreview = Assessment & Pick<RequestItem, 'name' | 'caption' | 'edition' | 'operation'> & {receipt: string; change_policy: Preview['change_policy']}
 export type RequestAction = {
   action: Action; request_id?: string; ref?: string; operation?: Operation; reason?: string; restore_of?: string
 }

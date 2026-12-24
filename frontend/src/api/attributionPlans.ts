@@ -131,6 +131,7 @@ export interface PlanRequest {
 }
 
 export interface PlanImpact {
+  change_policy?: import('./businessDefinitions').ChangePolicy
   changes: string[]
   issues: string[]
   metrics: string[]

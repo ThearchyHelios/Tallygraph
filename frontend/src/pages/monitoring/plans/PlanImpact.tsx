@@ -6,6 +6,7 @@ export function ImpactSummary({ impact, version }: { impact: PlanImpact; version
       <h3 className="font-semibold">与{version ? '正式版 v' + version : '已保存草稿'}相比</h3>
       {impact.changes.length ? impact.changes.map((line, i) => <p key={i}>{line}</p>) : <p>没有调整。</p>}
     </div>
+    {!!impact.changes.length && impact.change_policy && <p>{impact.change_policy.consequence}</p>}
     {!!impact.metrics.length && <p>涉及指标　{impact.metrics.join('、')}</p>}
     <div className="space-y-1">
       <h3 className="font-semibold">关联监控 · {impact.watches.length} 条</h3>

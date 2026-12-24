@@ -50,6 +50,7 @@ async function send(page, original, deletion = false) {
   await button(view, '预览申请').click()
   const preview = view.locator('[data-request-preview]')
   await preview.waitFor()
+  assert.match(await preview.locator('[data-change-policy]').innerText(), /核对关联使用方/)
   assert.match(await preview.innerText(), deletion ? /无法从申请恢复/ : /提出恢复/)
   if (!deletion) await picture(page, 'request')
   await button(view, '确认提交申请').click()

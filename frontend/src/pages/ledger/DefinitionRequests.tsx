@@ -71,7 +71,10 @@ function RequestForm({target, operation, record, execute, refresh}: {
     {error && <p role="alert" className="text-[var(--err)]">{error}</p>}
     {review && action && item ? <div className="space-y-3 rounded-lg border bg-panel p-3" data-request-preview="">
       <h3 className="font-semibold">核对{operations[item.operation]}申请 · {item.name} · {item.caption} · 版本 {item.edition}</h3>
-      <p>{effect[item.operation]}</p>
+      <div data-change-policy="">
+        <p>{item.change_policy.consequence}</p>
+        <p className="text-dim">{item.change_policy.actions.join(' · ')}</p>
+      </div>
       {review.draft.reason && <p className="break-words">原因 · {review.draft.reason}</p>}
       <Impact impact={item.impact} />
       {item.blocked && <p>{item.blocked}</p>}

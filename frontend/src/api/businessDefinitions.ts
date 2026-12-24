@@ -71,7 +71,15 @@ export type Attribution = {
   suggestion_id: string; model_name: string
   fields: Record<string, {citation: string; reason: string; revised: boolean}>
 }
+export type ChangePolicy = {
+  kinds: string[]
+  title: string
+  consequence: string
+  actions: string[]
+  recalculates: boolean
+}
 export type Decision = {
+  change_policy?: ChangePolicy
   ai?: Attribution
   trial?: TrialResult
   id: string; action: 'publish' | 'withdraw' | 'submit' | 'reject'
@@ -83,6 +91,8 @@ export type Maintenance = {
   current: BusinessDefinition; can_publish: boolean; pending: Decision[]; history: Decision[]; restore_id: string
 }
 export type Preview = {
+  related?: BusinessDefinition['related']
+  change_policy: ChangePolicy
   ai?: Attribution
   trial?: TrialResult
   receipt: string; delta: Changes; reason: string

@@ -55,11 +55,22 @@ async def directory_details(session: AsyncSession, selected: Sequence[Entry], sc
             continue
         if personal:
             detail["can_plan"] = bool(detail["can_monitor"] and metric.default_time_grain in ("day", "week", "month"))
-        watches = await _visible_watches(session, refs, metric.key)
-        plans = [dict(id=p["id"], name=p["draft"]["title"], active_version=p["active_version"])
-                 for p in visible_plans if p["id"] in refs.plans]
-        metrics = [dict(name=d.name, ref=d.ref, edition=d.revision[1], caption=d.label)
-                   for d in scope if d.metric and d.metric.id in refs.metrics]
-        if watches or plans or metrics:
-            detail["related"] = dict(watches=watches, plans=plans, metrics=metrics)
+        related = await related_links(session, refs, metric.key, scope, visible_plans)
+        if related:
+            detail["related"] = related
     return items
+
+
+async def related_links(session, refs, key, scope, visible_plans=None):
+    if visible_plans is None:
+        principal = deps.current_principal()
+        personal = not deps.restricted() and (principal.mode == "off" or (principal.username and principal.via != "key"))
+        visible_plans = await plan_store.all_plans(session) if personal and refs.plans else []
+    watches = await _visible_watches(session, refs, key)
+    plans = [dict(id=p["id"], name=p["draft"]["title"], active_version=p["active_version"])
+             for p in visible_plans if p["id"] in refs.plans]
+    metrics = [dict(name=d.name, ref=d.ref, edition=d.revision[1], caption=d.label)
+               for d in scope if d.metric and d.metric.id in refs.metrics]
+    if watches or plans or metrics:
+        return dict(watches=watches, plans=plans, metrics=metrics)
+    return None

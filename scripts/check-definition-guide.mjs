@@ -94,6 +94,8 @@ try {
   await review.waitFor()
   assert.ok((await review.innerText()).includes(subject))
   assert.match(await review.innerText(), /不改变取数结果/)
+  assert.match(await review.locator('[data-change-policy]').innerText(), /业务说明/)
+  assert.match(await review.locator('[data-change-policy]').innerText(), /原有提醒/)
   assert.equal(await button('确认发布').count(), 0)
   await button('确认提交建议').click()
   await button('撤回建议').click()
