@@ -87,3 +87,31 @@ async def test_workflow_governance_uses_the_published_version_and_keeps_legacy_u
     item = (await _catalog(client, sid))["published"]
     assert item["release_level"] == (level or "unknown")
     assert (await _catalog(client, sid, [item["ref"]]))["published"]["release_level"] == item["release_level"]
+
+
+async def test_visible_references_follow_owner_policy_and_run_version(iso_env):
+    session, _, _ = iso_env
+    sid, _ = await prepare_guide(iso_env, CASES[2])
+    async with _team(session, "domain_owner") as (reader, reviewer, builder, admin, _):
+        ref = (await _catalog(reader, sid))["metric"]["ref"]
+        created = await watch(reader, "eligible_total")
+        for client, title in ((builder, "当前用户的复核方案"), (admin, "其他用户的方案")):
+            resp = await client.post("/api/monitoring/plans", json={
+                "metric_key": "eligible_total", "draft": {"title": title}
+            })
+            assert resp.status_code == 201, resp.text
+        detail = (await _catalog(reader, sid, [ref]))["metric"]
+        published = (await _catalog(reader, sid))["published"]["ref"]
+        assert detail == (await _catalog(reader, sid, [published, ref]))["metric"]
+        assert detail["impact"] == {"scope": "restricted"}
+        assert detail["related"] == dict(watches=[dict(
+            id=created["id"], name="每月异常复盘", state="shadow", draft=True, active_edition=1
+        )], plans=[], metrics=[])
+        self_only = (await _catalog(reviewer, sid, [ref]))["metric"]
+        assert "related" not in self_only
+        assert created["id"] not in str(self_only)
+        owned = (await _catalog(builder, sid, [ref]))["metric"]
+        assert owned["impact"]["plans"] == 2
+        assert owned["can_plan"]
+        assert [p["name"] for p in owned["related"]["plans"]] == ["当前用户的复核方案"]
+        assert "其他用户的方案" not in str(owned)

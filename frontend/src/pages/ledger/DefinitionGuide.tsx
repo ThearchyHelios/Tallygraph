@@ -3,11 +3,11 @@ import { BookOpen, Check, ChevronLeft, Search } from 'lucide-react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import clsx from 'clsx'
 import { businessDefinitions, type BusinessDefinition, type DefinitionSummary } from '../../api/businessDefinitions'
-import { DefinitionMaintenance, Impact } from './DefinitionMaintenance'
+import { DefinitionMaintenance } from './DefinitionMaintenance'
+import { DefinitionOverview } from './DefinitionOverview'
 import { DefinitionRequests, NewRequest } from './DefinitionRequests'
 import { Modal, PageHeader, Spinner } from '../../components/ui'
 import { useAtLeast, usePrincipal } from '../../store/auth'
-import { modelingMetricLink } from '../modeling/metricTarget'
 
 const fields = [
   ['inclusion', '哪些记录计入'], ['subject', '统计对象'], ['calculation', '计算方式'], ['unit', '单位'],
@@ -24,35 +24,6 @@ export function definitionLabel(d: Pick<DefinitionSummary, 'kind' | 'origin' | '
     ? '普通发布' : d.release_level === 'unknown' ? '发布级别未记录' : ''
   return [source, level, d.caption, '版本 ' + d.edition, d.revision_number && '修订 ' + d.revision_number]
     .filter(Boolean).join(' · ')
-}
-
-function DefinitionActions({item, edit}: {item: BusinessDefinition; edit: () => void}) {
-  const management = useAtLeast('builder') ? item.management : undefined
-  return <section data-definition-actions="" className="space-y-2 rounded-lg border bg-panel p-3 text-xs leading-relaxed">
-    <div className="flex flex-wrap items-center gap-2">
-      <span className="mr-auto font-medium">
-        {item.can_publish_guidance ? '可审核和发布业务说明' : '可提出业务说明修改建议'}
-      </span>
-      <button className="btn btn-xs" type="button" onClick={edit}>维护口径</button>
-      <Link className="btn btn-xs" to={'/metrics?action=request&ref=' + encodeURIComponent(item.ref)}>申请停用或删除</Link>
-      {management && ('workspace_id' in management
-        ? <Link className="btn btn-xs" to={modelingMetricLink(management.workspace_id, {
-            key: management.metric_key, version: Number(item.edition),
-          })}>前往建模维护</Link>
-        : 'workflow_id' in management
-          ? <Link className="btn btn-xs" to={'/studio/' + encodeURIComponent(management.workflow_id)}>打开原工作流</Link>
-          : <Link className="btn btn-xs" to={'/ledger/calibers?' + new URLSearchParams({
-              metric: management.metric_id, version: item.edition,
-            })}>管理指标卡片</Link>)}
-      {item.can_monitor && <Link className="btn btn-xs" to={'/monitoring/watches?create=1&definition=' + encodeURIComponent(item.ref)}>
-        新建监控
-      </Link>}
-    </div>
-    {item.impact && <div className="text-dim"><Impact impact={item.impact}/></div>}
-    {management && 'workflow_id' in management && (
-      <p className="text-dim">原工作流打开的是编辑草稿。请核对当前发布版本，修改计算后需重新发布。</p>
-    )}
-  </section>
 }
 
 export function DefinitionComparison({ items, compact = false }: { items: BusinessDefinition[]; compact?: boolean }) {
@@ -254,10 +225,11 @@ function GuideContents({ sourceIds, initial, onChoose, page }: {
     <>
       <button className="btn btn-xs mb-3" type="button" onClick={back}><ChevronLeft size={13} />返回目录</button>
       {details.length === 1 && <div className="mb-3">
-        <DefinitionActions item={details[0]} edit={() => page ? open(reading, true) : setEditing(true)} />
+        <DefinitionOverview item={details[0]} label={definitionLabel(details[0])}
+          edit={() => page ? open(reading, true) : setEditing(true)} choose={onChoose} />
       </div>}
       <DefinitionComparison items={details} />
-      {onChoose && (
+      {onChoose && details.length > 1 && (
         <div className="mt-3 space-y-2 text-xs">
           <p className="text-dim">选好后回到提问框，写明时间和要查的内容。发送前可以取消选择。</p>
           <div className={clsx('grid gap-2', details.length > 1 && 'grid-cols-2')}>
@@ -265,7 +237,7 @@ function GuideContents({ sourceIds, initial, onChoose, page }: {
               <button key={item.ref} type="button" data-use-definition={item.kind}
                       className="rounded-lg border p-2 text-left hover:bg-accent-soft" onClick={() => onChoose(item)}>
                 <span className="font-medium text-[var(--accent)]">
-                  {details.length === 1 ? '用这份口径提问' : i ? '用右侧口径提问' : '用左侧口径提问'}
+                  {i ? '用右侧口径提问' : '用左侧口径提问'}
                 </span>
                 <span className="mt-1 block break-words">{item.name} · {definitionLabel(item)}</span>
               </button>

@@ -17,6 +17,12 @@ export type DefinitionSummary = {
 export type BusinessDefinition = DefinitionSummary & {
   can_publish_guidance?: boolean
   can_monitor?: boolean
+  can_plan?: boolean
+  related?: {
+    watches: {id: string; name: string; state: string; active_edition: number | null; draft: boolean}[]
+    plans: {id: string; name: string; active_version: number | null}[]
+    metrics: {name: string; ref: string; edition: number; caption: string}[]
+  }
   impact?: Preview['impact']
   management?: {metric_id: string} | {workspace_id: string; metric_key: string} | {workflow_id: string}
   original_definition?: string

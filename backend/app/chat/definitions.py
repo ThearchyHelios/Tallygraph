@@ -35,7 +35,8 @@ async def read(session: AsyncSession, source_ids: Sequence[str], refs: Sequence[
     chosen = {entry.ref: entry for entry in entries}
     if len(set(refs)) != len(refs) or any(ref not in chosen for ref in refs):
         raise HTTPException(409, UNAVAILABLE)
-    return [await chosen[ref].detail(session, with_actions=True) for ref in refs]
+    from app.semantics.definition_usage import directory_details
+    return await directory_details(session, [chosen[ref] for ref in refs], entries)
 
 
 async def select_for_question(session: AsyncSession, source_ids: Sequence[str], ref: str, question: str) -> Entry:

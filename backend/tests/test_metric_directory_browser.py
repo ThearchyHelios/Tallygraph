@@ -43,3 +43,40 @@ async def test_metric_directory_in_browser(iso_env, scene, monkeypatch):
     finally:
         await admin.aclose()
         remember_settings({})
+
+
+@pytest.mark.skipif(not os.getenv("AGENTLAB_MODELING_DIST"), reason="requires built frontend and local Chrome")
+@pytest.mark.parametrize("scene", CASES, ids=lambda scene: scene[0])
+async def test_directory_opens_exact_references_without_creating_assets(iso_env, scene, monkeypatch):
+    session, _, tmp = iso_env
+    await prepare_guide(iso_env, scene)
+    industry, name, *_ = scene
+    out = Path(os.getenv("AGENTLAB_MODELING_OUT", tmp)) / "uses" / industry
+    out.mkdir(parents=True, exist_ok=True)
+    password = uuid4().hex
+    admin = await auth_env.turn_on_local(admin="editor", password=password)
+    try:
+        await auth_env.make_user("reader", "user", password=password)
+        assert (await admin.put("/api/auth/settings", json={"user_can_chat": True})).status_code == 200
+        reader = await auth_env.login("reader", password=password)
+        try:
+            for account, suffix in ((reader, "个人追踪"), (admin, "管理复核")):
+                response = await account.post("/api/monitoring/watches", json={
+                    "metric_key": "eligible_total", "name": name + suffix,
+                    "draft_config": {"explicit_all_scope": True, "schedule": {"cron": "0 8 * * *"}},
+                })
+                assert response.status_code == 201, response.text
+            plan = await admin.post("/api/monitoring/plans", json={
+                "metric_key": "eligible_total", "draft": {"title": name + "变化分析"}
+            })
+            assert plan.status_code == 201, plan.text
+        finally:
+            await reader.aclose()
+        monkeypatch.setenv("AGENTLAB_DIRECTORY_LOGIN", password)
+        await _run_browser(out, industry, name, script="check-metric-uses.mjs")
+        assert await session.scalar(select(func.count()).select_from(Run)) == 0
+        watches = list(await session.scalars(select(MetricWatch)))
+        assert len(watches) == 2 and all(w.revision == 1 and not w.latest_version for w in watches)
+    finally:
+        await admin.aclose()
+        remember_settings({})

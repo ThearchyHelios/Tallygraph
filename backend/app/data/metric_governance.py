@@ -75,6 +75,17 @@ async def metric_workspaces(
     return owners
 
 
+async def collect_watch_references(session: AsyncSession, impact: dict[str, MetricConsumers]) -> None:
+    """Include both the draft and active metric without scanning unrelated plans or links."""
+    watch, version = MetricWatch, MetricWatchVersion
+    watches = select(watch.id, watch.revision, watch.metric_key, version.metric_key).outerjoin(
+        version, and_(version.watch_id == watch.id, version.version == watch.active_version),
+    ).where(watch.state != "archived", or_(watch.metric_key.in_(impact.keys()), version.metric_key.in_(impact.keys())))
+    for wid, revision, draft, active in await session.execute(watches):
+        for key in {draft, active} & impact.keys():
+            impact[key].watches[wid] = revision
+
+
 async def metric_consumers(
     session: AsyncSession, rows: Sequence[SemanticMetric]
 ) -> dict[str, MetricConsumers]:
@@ -84,13 +95,7 @@ async def metric_consumers(
     if not impact:
         return impact
 
-    watch, version = MetricWatch, MetricWatchVersion
-    watches = select(watch.id, watch.revision, watch.metric_key, version.metric_key).outerjoin(
-        version, and_(version.watch_id == watch.id, version.version == watch.active_version),
-    ).where(watch.state != "archived", or_(watch.metric_key.in_(impact.keys()), version.metric_key.in_(impact.keys())))
-    for wid, revision, draft, active in await session.execute(watches):
-        for key in {draft, active} & impact.keys():
-            impact[key].watches[wid] = revision
+    await collect_watch_references(session, impact)
 
     plan, release, pin = AttributionPlan, PlanVersion, PlanWatch
     for pid, revision, root, draft in await session.execute(select(plan.id, plan.revision, plan.metric_key, plan.draft)):
