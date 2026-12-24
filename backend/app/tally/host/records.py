@@ -10,6 +10,7 @@ from app.db.models import Run
 from app.db.models_tally import TallyAction, TallyDelivery, TallyEvent, TallyMaterial, TallyRecord
 from app.engine.evidence_reader import read_sealed
 
+from .. import editions
 from ..contracts import Json, digest, require
 from . import native
 from .access import authorize, current_sources, descriptor, identity, validate_actor
@@ -140,6 +141,11 @@ async def present(s: AsyncSession, p: Principal, uid: str, *, active_run: str | 
            "expires_at": row.expires_at.isoformat(), "parents": row.parents, "purpose": row.purpose,
            "fingerprint": row.fingerprint, "release": descriptor(rel, p), "action_id": row.action_id,
            "owned": row.actor_id == identity(p), "notices": changes, "run_id": row.run_id}
+    method = data.get("method_manifest") or {}
+    out["replay"] = {"available": editions.available(data), "fingerprint": method.get("fingerprint"),
+                     "edition": method.get("edition")}
+    if builder and out["owned"]:
+        out["replay"]["manifest"] = method
     for key in ("request", "analysis", "investigation", "version_analysis", "report", "origin", "tier"):
         if key in data:
             out[key] = data[key]

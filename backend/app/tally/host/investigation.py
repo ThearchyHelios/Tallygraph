@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import Principal
 from app.db.base import utcnow
 
+from .. import editions
 from ..contracts import Contract, Json, Key, Member, digest, require
 from ..tae.investigation import assess
 from ..tse.evidence import select_events
@@ -70,6 +71,7 @@ async def plan(s: AsyncSession, p: Principal, q: Inquiry) -> Json:
     require(pin_metadata(source) == rel.row.manifest["contracts"]["evidence"][q.hypothesis],
             "evidence_binding_changed", "调查来源已变化，请重新确认。")
     context = {"request": q.wire(), "anchor_point": obs.id, "release": rel.context, "source": source,
+               "method_fingerprint": editions.active("investigation")["fingerprint"],
                "proposition": rule.proposition, "alternative": rule.alternative, "role": rule.subject,
                "limit": rule.evidence_limit, "checks": ["support", "contradict", "exposure", "coverage"],
                "coverage": [link.coverage.wire() if link.coverage else None for link in links.values()]}
@@ -109,6 +111,7 @@ async def investigate(s: AsyncSession, p: Principal, q: Inquiry, *, plan_id: str
 async def verify(s: AsyncSession, p: Principal, uid: str) -> Json:
     row = (await records.load(s, p, uid))[uid]
     require(row.kind == "investigation", "invalid_kind", "请选择调查记录。")
+    editions.check(row.body)
     rel = await authorize(s, p, row.release_id, historical=True)
     events = (await records.materials(s, row))["events"]
     result = row.body["investigation"]
@@ -116,7 +119,9 @@ async def verify(s: AsyncSession, p: Principal, uid: str) -> Json:
     require(result["method"] == "evidence.interval_union/1"
             and assess(rule, events, context=result["context"]) == result,
             "not_reproducible", "调查结果与封存材料不一致或原始方法已不可用。")
-    return {"id": uid, "verified": True, "edition": result["method"], "scope": "authorized_events"}
+    return {"id": uid, "verified": True, "edition": result["method"], "scope": "authorized_events",
+            "method_fingerprint": row.body["method_manifest"]["fingerprint"],
+            "checks": ["identity", "exposure", "hypothesis", "support", "contradict", "limits"]}
 
 
 async def annotate(s: AsyncSession, p: Principal, uid: str, reason: str) -> Json:

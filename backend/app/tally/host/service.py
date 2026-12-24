@@ -11,6 +11,7 @@ from app.db.base import new_id, utcnow
 from app.db.models_tally import TallyRecord
 from app.engine.issuance import decide_tier
 
+from .. import editions
 from ..contracts import AnalysisOptions, Json, Refusal, Request, digest, exact, number, require
 from ..tae.analysis import METHODS, analyze
 from ..tae.requirements import requirements
@@ -67,7 +68,8 @@ async def prepare(s: AsyncSession, p: Principal, q: Request, *, purpose: str = "
             meta[impl.key] = detail
         except Refusal as exc:
             meta[impl.key] = {"error": exc.message, "code": exc.code}
-    result = planning.plan(bound, needs, meta, context={**rel.context, "principal": digest(
+    methods = {k: editions.active(k)["fingerprint"] for k in ("observation", "analysis")}
+    result = planning.plan(bound, needs, meta, context={**rel.context, "methods": methods, "principal": digest(
         [identity(p), p.key_id, p.mode, p.role, sorted(p.groups)])})
     return Planned(rel, bound, result)
 
@@ -224,10 +226,12 @@ async def verify(s: AsyncSession, p: Principal, uid: str, *, active_run: str | N
     data = row.body
     rel = await authorize(s, p, row.release_id, historical=True)
     require(row.kind in {"analysis", "observation"}, "not_observation", "请选择原始观测或分析。")
+    editions.check(data)
     verified = []
     for record in graph.values():
         if record.kind != "observation":
             continue
+        editions.check(record.body)
         point = record.body["endpoint"]
         if record.body.get("workflow"):
             receipt = record.body["workflow"]
@@ -241,7 +245,16 @@ async def verify(s: AsyncSession, p: Principal, uid: str, *, active_run: str | N
             if original.get("mapping_issue"):
                 rebuilt["partition_issue"] = original["mapping_issue"]
             require(all(point.get(k) == v for k, v in rebuilt.items()), "state_mismatch", "有效事实与封存状态不符。")
+            receipts = {r["query_id"]: r for r in record.body["receipts"]}
+            for fact_rows in original["facts"].values():
+                for item in fact_rows:
+                    query_id, index = item["coordinate"]
+                    receipt = receipts.get(query_id)
+                    require(receipt and receipt["execution_id"] == record.action_id and
+                            receipt["attempt"] == record.body["attempt"] and not receipt["truncated"]
+                            and 0 <= index < receipt["row_count"], "invalid_coordinate", "计入事实不在原取数回执中。")
         verified.append({"id": record.id, "coordinate": point["coordinate"], "verified": True})
+    sections = ["identity", "source_coordinates", "values", "coverage"]
     if row.kind == "analysis":
         result = data["analysis"]
         replay = METHODS.get(result["edition"])
@@ -251,6 +264,15 @@ async def verify(s: AsyncSession, p: Principal, uid: str, *, active_run: str | N
         replayed = await asyncio.to_thread(calculate, rel.d.model, AnalysisOptions.model_validate(result["options"]),
                                            points["target"], ref, disabled=data.get("disabled", []),
                                            reference_issue=data.get("reference_issue"), replay=replay)
-        require(replayed == result, "analysis_mismatch", "逐项重算与封存分析不一致。")
-    return {"id": uid, "verified": True, "endpoints": verified, "edition": data.get("analysis", {}).get("edition"),
+        require(replayed["comparison"] == result["comparison"] and replayed["views"] == result["views"],
+                "value_mismatch", "原始比较或分项数值未能复现。")
+        require(replayed["claims"] == result["claims"], "claim_mismatch", "声明内容、适用范围或结论边界不同。")
+        require(replayed == result, "analysis_mismatch", "所需材料、操作条件或缺口与封存分析不一致。")
+        tier = decide_tier(missing_required=result["missing"], missing_expected=[
+            c["operation"] for c in result["checks"] if c["state"] != "satisfied"
+            and c["operation"] in result["options"]["preferred"]], unmatched=[], strict=True)
+        require(tier == data["tier"], "tier_mismatch", "原始出具等级与当次材料不符。")
+        sections.extend(["operations", "claims", "limits", "issuance"])
+    return {"id": uid, "verified": True, "endpoints": verified, "edition": data["method_manifest"]["edition"],
+            "method_fingerprint": data["method_manifest"]["fingerprint"], "checks": sections,
             "scope": "sealed_effective_facts", "notices": await records.notices(s, graph)}

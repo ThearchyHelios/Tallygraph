@@ -90,6 +90,13 @@ function VersionResult({ result }: { result: Result }) {
   </section>
 }
 
+const reviewLabels: Record<string, string> = {
+  identity: '原件身份', source_coordinates: '查询坐标', values: '原始数值', coverage: '数据覆盖',
+  operations: '操作条件', claims: '声明依据', limits: '结论边界', issuance: '出具等级', points: '点集',
+  hypothesis: '假设', support: '支持证据', contradict: '反证', exposure: '实际暴露', inputs: '输入',
+  rules: '两端规则', common_domain: '共同域', sources: '原始依据',
+}
+
 export function ResultView({ result, builder, onDone, onRefresh }: {
   result: Result; builder: boolean; onDone: Done; onRefresh: () => void
 }) {
@@ -107,12 +114,13 @@ export function ResultView({ result, builder, onDone, onRefresh }: {
         {result.tier && <span className={'tg-pill ' + (result.tier === 'formal' ? 'good' : 'caution')}>{tiers[result.tier]}</span>}
         <div className="tg-actions">
           {result.analysis && <Link className="btn btn-xs btn-ghost" to={'/tally?from=' + result.id}><RotateCcw size={13} aria-hidden /> 修改条件</Link>}
-          <button type="button" className="btn btn-xs btn-ghost" disabled={verify.busy}
+          <button type="button" className="btn btn-xs btn-ghost" disabled={verify.busy || result.replay?.available === false}
             onClick={() => void verify.run(async () => setChecked(await send<Data>('/records/' + result.id + '/verify')))}>
             <ShieldCheck size={14} aria-hidden /> 核验原件
           </button>
         </div>
       </div>
+      {result.replay?.available === false && <p className="tg-note">当前环境缺少原版方法或依赖，仍可查看封存的原件。</p>}
       {result.notices.map((n: Data) => <p className="tg-note" key={n.id}>
         {n.kind === 'reviewed' ? '人工复核' : n.kind === 'corrected' ? '已被更正' : '已撤回'} · {n.reason}
         {n.details.operations?.length > 0 && <> · 涉及 {n.details.operations.map((x: string) => operations[x]).join('、')}</>}
@@ -120,6 +128,7 @@ export function ResultView({ result, builder, onDone, onRefresh }: {
       </p>)}
       {checked && <p className="tg-positive" role="status"><CheckCircle2 size={14} aria-hidden /> {checked.scope === 'fixed_projection'
         ? '已核对报告与原始声明的对应关系' : '已核对保留的原始材料及计算结果'} {checked.edition}。未重新查询业务源。</p>}
+      {checked && checked.checks?.length > 0 && <p className="tg-meta">{checked.checks.map((k: string) => reviewLabels[k] || k).join(' · ')}</p>}
       <ErrorLine message={verify.error} />
       {(result.analysis || raw) && <Summary result={result} />}
     </section>
@@ -144,7 +153,9 @@ export function ResultView({ result, builder, onDone, onRefresh }: {
           <dt>留存至</dt><dd>{stamp(result.expires_at)}</dd>
           <dt>模型修订</dt><dd><code>{r.model_revision}</code></dd>
           <dt>绑定修订</dt><dd><code>{r.binding_revision}</code></dd>
+          {result.replay?.fingerprint && <><dt>复核方法</dt><dd>{result.replay.edition} <code>{result.replay.fingerprint}</code></dd></>}
         </dl>
+        {result.replay?.manifest && <Raw title="计算方法与依赖版本" data={result.replay.manifest} />}
         {result.run_id && <Link className="tg-link" to={'/runs/' + result.run_id}>打开工作流运行</Link>}
         {points.map(pt => <div className="tg-path" key={pt.id}>
           <div className="tg-line"><b>{pt.window.start} · {pt.window.zone}</b>

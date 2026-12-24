@@ -13,6 +13,7 @@ from app.db.base import new_id
 from app.db.models_tally import TallyDelivery, TallyRecord
 from app.engine.issuance import decide_tier
 
+from .. import editions
 from ..contracts import Contract, Json, Label, Member, Operation, Refusal, digest, require
 from ..tae.analysis import claim
 from . import actions, investigation, records, service, versions
@@ -43,6 +44,7 @@ def panel(row: TallyRecord, graph: dict[str, TallyRecord]) -> Json:
     """Only allowlisted fields enter audience and offline projections."""
     body = row.body
     fixed = {"record_id": row.id, "fingerprint": row.fingerprint, "kind": row.kind,
+             "method_fingerprint": body["method_manifest"]["fingerprint"],
              "at": row.created_at.isoformat(), "release": row.release_id, "run_id": row.run_id,
              "basis": [{"id": k, "fingerprint": graph[k].fingerprint} for k in row.parents]}
     if row.kind == "analysis":
@@ -139,6 +141,7 @@ async def verify(s: AsyncSession, p: Principal, uid: str) -> Json:
     graph = await records.load(s, p, uid)
     root = graph[uid]
     require(root.kind == "report", "not_report", "请选择报告。")
+    editions.check(root.body)
     actual = compose([panel(graph[k], graph) for k in root.parents])
     require(actual == root.body["report"], "report_mismatch", "报告与原始声明或点集不一致。")
     owned = root.actor_id == identity(p)
@@ -146,6 +149,8 @@ async def verify(s: AsyncSession, p: Principal, uid: str) -> Json:
         for key in root.parents:
             await VERIFIERS[graph[key].kind](s, p, key)
     return {"id": uid, "verified": True, "edition": actual["edition"], "points": len(actual["panels"]),
+            "method_fingerprint": root.body["method_manifest"]["fingerprint"],
+            "checks": ["identity", "points", "claims", "limits", "issuance"] + (["sources"] if owned else []),
             "scope": "points_and_methods" if owned else "fixed_projection", "notices": [
                 n["kind"] for n in await records.notices(s, graph) if n["kind"] != "reviewed"]}
 

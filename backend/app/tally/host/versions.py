@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import Principal
 from app.db.base import new_id
 
+from .. import editions
 from ..contracts import Contract, Json, Member, digest, require
 from ..tae.version import allocate
 from ..tse.aggregate import aggregate
@@ -95,6 +96,9 @@ async def run(s: AsyncSession, p: Principal, q: VersionRequest, key: str) -> str
 async def verify(s: AsyncSession, p: Principal, uid: str) -> Json:
     row = (await records.load(s, p, uid))[uid]
     require(row.kind == "version", "wrong_type", "请选择跨版分析。")
+    editions.check(row.body)
     _, result = await evaluate(s, p, VersionRequest.model_validate(row.body["request"]), replay=True)
     require(result == row.body["version_analysis"], "changed_result", "原始交叉求值结果无法还原。")
-    return {"id": uid, "verified": True, "edition": result["method"], "scope": "common_domain"}
+    return {"id": uid, "verified": True, "edition": result["method"], "scope": "common_domain",
+            "method_fingerprint": row.body["method_manifest"]["fingerprint"],
+            "checks": ["identity", "common_domain", "inputs", "rules", "values"]}

@@ -64,6 +64,7 @@ export type Result = {
   release: Release; owned: boolean; fingerprint: string; run_id?: string; observations: Record<string, Point>
   analysis?: Analysis; plan?: Plan; tier?: string; notices: Data[]; origin?: Data
   investigation?: Data; version_analysis?: Data; report?: Data; parents: string[]
+  replay?: { available: boolean; edition?: string; fingerprint?: string; manifest?: Data }
 }
 
 export function useJob() {
