@@ -15,6 +15,30 @@ export function MonitoringReplayPage() {
   return <WatchReplay key={`${watchId}-${initVer}`} watchId={watchId} initVer={initVer} />
 }
 
+function ReplayChanges({ result }: { result: WatchReplayResult }) {
+  const changes = result.changes
+  if (!changes) return null
+  return (
+    <div data-testid="paired-changes" className="mt-3 space-y-2 rounded-lg bg-elev/50 p-3 text-xs">
+      <p className="font-medium">两套规则使用同一批数据 · 可比 {changes.comparable} 次 · 触发情况不变 {changes.unchanged} 次</p>
+      {([['新增提醒', changes.added], ['减少提醒', changes.removed], ['无法比较', changes.excluded]] as const)
+        .map(([title, rows]) => rows.length > 0 ? (
+          <details key={title}>
+            <summary className="cursor-pointer">{title} {rows.length} 次 · {rows[0].period} {rows[0].subject}{rows.length > 1 ? ' 等' : ''}</summary>
+            <ul className="mt-2 max-h-52 overflow-y-auto">
+              {rows.map((row, index) => (
+                <li key={index} className="flex flex-wrap items-center gap-2 py-1">
+                  {row.period} · {row.subject} <GateBadge status={row.before} /> → <GateBadge status={row.after} />
+                </li>
+              ))}
+            </ul>
+          </details>
+        ) : <p key={title}>{title} 0 次</p>)}
+      <p className="text-dim">缺数、基准不足或质量阻断的记录不计入增减。未经人工标记，不能判断误报和漏报。</p>
+    </div>
+  )
+}
+
 function WatchReplay({ watchId, initVer }: { watchId?: string; initVer: number | null }) {
   const [watch, setWatch] = useState<MonitoringWatch | null>(null)
   const [versions, setVersions] = useState<MonitoringWatchVersion[]>([])
@@ -120,12 +144,16 @@ function WatchReplay({ watchId, initVer }: { watchId?: string; initVer: number |
     if (!watchId || !comparable || !active || !replay || comparing) return
     setComparing(true)
     setPrevious(null)
+    setCompareReplay(null)
     try {
       const original = await monitoringApi.replayWatch(watchId, {
-        version: active.version, start_period: replay.start_period, end_period: replay.end_period,
+        version: active.version, compare_version: version, expected_active_version: active.version,
+        start_period: replay.start_period, end_period: replay.end_period,
         run_reconciliation: !fastPreview, fast_preview: fastPreview,
       })
-      if (original.version !== active.version || replay.version !== version) throw new Error('版本已变化，请重新回放。')
+      if (!original.companion || original.version !== active.version || original.companion.version !== version) throw new Error('版本已变化，请重新回放。')
+      setReplay(original.companion)
+      setSelectedSubjectHash('__primary__')
       setPrevious(original)
     } catch (e) {
       toast.error(e)
@@ -137,6 +165,7 @@ function WatchReplay({ watchId, initVer }: { watchId?: string; initVer: number |
   const runCompare = async () => {
     if (!watchId || !canCompare || !comparison || !replay || comparing) return
     setComparing(true)
+    setPrevious(null)
     setCompareReplay(null)
     try {
       const res = await monitoringApi.replayWatch(watchId, {
@@ -145,11 +174,15 @@ function WatchReplay({ watchId, initVer }: { watchId?: string; initVer: number |
         end_period: endPeriod,
         run_reconciliation: !fastPreview,
         fast_preview: fastPreview,
+        compare_version: version,
         override_rule: {
           ...comparison.rule,
           consecutive: Number(compareConsec),
         },
       })
+      if (!res.companion || res.companion.version !== version || res.version !== version) throw new Error('无法核对原规则，请重新回放。')
+      setReplay(res.companion)
+      setSelectedSubjectHash('__primary__')
       setCompareReplay(res)
       toast.ok('对比规则回放已完成（只读试算，未改动线上配置）')
     } catch (e) {
@@ -162,7 +195,7 @@ function WatchReplay({ watchId, initVer }: { watchId?: string; initVer: number |
   return (
     <MonitoringLayout
       title={`历史回放验证 · ${watch?.name ?? '加载中…'}`}
-      subtitle="严格防止未来数据泄露 · 仅只读模拟，绝不改变线上水位或发送通知"
+      subtitle="按当时可用的历史周期模拟，不更改检查记录或发送通知"
       hasDemoData={watch?.name.startsWith('[合成演示]')}
       actions={
         <Link to={`/monitoring/watches?watch=${watchId ?? ''}`} className="btn btn-sm">
@@ -244,7 +277,7 @@ function WatchReplay({ watchId, initVer }: { watchId?: string; initVer: number |
               数据缺失或不足 {row.missing_data_count + row.insufficient_data_count} 次 ·
               触发周期 {row.triggered_dates.join('、') || '无'}
             </p>)}
-            <p className="text-dim">两次回放分别读取当前可用数据。缺失、阻断和对象变化可能影响结果。</p>
+            <ReplayChanges result={previous} />
           </div>}
 
           {/* Unverified fast-preview warning */}
@@ -275,15 +308,21 @@ function WatchReplay({ watchId, initVer }: { watchId?: string; initVer: number |
           </div>
         ) : replay ? (
           <>
-            {/* Replay KPI Strip */}
+            <section data-testid="replay-evidence" className="space-y-1 rounded-xl border bg-panel p-4 text-xs">
+              <h3 className="text-sm font-medium">{replay.evidence.advice}</h3>
+              <p>用当前可读数据模拟 {replay.evidence.periods} 个周期 · 共检查 {replay.total_checks} 次 ·
+                可判断 {replay.evidence.usable} 次（覆盖率 {replay.evidence.coverage == null ? '暂无' : (replay.evidence.coverage * 100).toFixed(1) + '%'}） ·
+                独立核验通过 {replay.evidence.verified} 次</p>
+              <p className="text-dim">同一周期的整体和各对象分别计数。历史补数会影响模拟结果，原检查记录保持不变。</p>
+            </section>
             <section className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-7">
               {[
-                { label: '检查总期数', val: replay.total_checks, color: 'var(--text)' },
+                { label: '回放周期数', val: replay.evidence.periods, color: 'var(--text)' },
                 { label: '异常触发次数', val: replay.breach_count, color: 'var(--err)' },
                 { label: '连续异常区间', val: replay.consecutive_anomaly_spans.length, color: 'var(--err)' },
                 { label: '恢复次数', val: replay.recovery_count, color: 'var(--ok)' },
-                { label: '质量阻断期数', val: replay.data_quality_blocked_count, color: 'var(--warn)' },
-                { label: '数据缺失 / 不足', val: replay.missing_data_count + replay.insufficient_data_count, color: 'var(--warn)' },
+                { label: '质量阻断次数', val: replay.data_quality_blocked_count, color: 'var(--warn)' },
+                { label: '缺数或延迟 / 基准不足', val: replay.missing_data_count + ' / ' + replay.insufficient_data_count, color: 'var(--warn)' },
                 { label: '预计归因任务', val: replay.estimated_diagnosis_jobs, color: 'var(--accent)' },
               ].map((s) => (
                 <div key={s.label} className="rounded-xl border bg-panel px-3.5 py-3">
@@ -384,7 +423,7 @@ function WatchReplay({ watchId, initVer }: { watchId?: string; initVer: number |
                   </h2>
                 </div>
                 <span className="text-2xs text-dim">
-                  核验模式：<b>{replay.reconciliation_executed ? '完整核验（与线上一致）' : '快速预览（未核验）'}</b> · 发送通知：0
+                  核验模式：<b>{replay.evidence.status === 'preview' ? '快速预览（未核验）' : '已执行复算 ' + replay.evidence.reconciliations + ' 次'}</b> · 发送通知：0
                 </span>
               </div>
               <TrendComparisonChart
@@ -407,7 +446,7 @@ function WatchReplay({ watchId, initVer }: { watchId?: string; initVer: number |
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-center gap-2">
                   <GitCompare size={15} className="text-accent" />
-                  <h3 className="text-sm font-semibold text-fg">阈值调优与规则对比回放（What-If 模拟）</h3>
+                  <h3 className="text-sm font-semibold text-fg">调整阈值后，会多报或少报哪些提醒？</h3>
                 </div>
                 <fieldset disabled={comparing} onChange={() => setCompareReplay(null)} className="flex flex-wrap items-center gap-2 text-xs">
                   <label className="text-2xs text-dim">对比方案阈值（{comparison.label}）</label>
@@ -439,6 +478,7 @@ function WatchReplay({ watchId, initVer }: { watchId?: string; initVer: number |
                 </fieldset>
               </div>
 
+              {compareReplay && <ReplayChanges result={compareReplay} />}
               {compareReplay && (
                 <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2 text-xs tnum">
                   <div className="rounded-lg border bg-elev/40 p-3">
@@ -447,7 +487,7 @@ function WatchReplay({ watchId, initVer }: { watchId?: string; initVer: number |
                       <span>触发 <b className="text-[var(--err)]">{replay.breach_count}</b> 次</span>
                       <span>异常区间 <b>{replay.consecutive_anomaly_spans.length}</b> 段</span>
                       <span>预计归因 <b>{replay.estimated_diagnosis_jobs}</b> 次</span>
-                      <span>质量阻断 <b>{replay.data_quality_blocked_count}</b> 期</span>
+                      <span>质量阻断 <b>{replay.data_quality_blocked_count}</b> 次</span>
                     </div>
                     <div className="mt-1 mono text-[11px] text-faint">
                       触发周期：{replay.triggered_dates.join(', ') || '无'}
@@ -461,7 +501,7 @@ function WatchReplay({ watchId, initVer }: { watchId?: string; initVer: number |
                       <span>触发 <b className="text-[var(--err)]">{compareReplay.breach_count}</b> 次</span>
                       <span>异常区间 <b>{compareReplay.consecutive_anomaly_spans.length}</b> 段</span>
                       <span>预计归因 <b>{compareReplay.estimated_diagnosis_jobs}</b> 次</span>
-                      <span>质量阻断 <b>{compareReplay.data_quality_blocked_count}</b> 期</span>
+                      <span>质量阻断 <b>{compareReplay.data_quality_blocked_count}</b> 次</span>
                     </div>
                     <div className="mt-1 mono text-[11px] text-faint">
                       触发周期：{compareReplay.triggered_dates.join(', ') || '无'}

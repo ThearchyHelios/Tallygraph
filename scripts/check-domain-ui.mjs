@@ -145,6 +145,10 @@ try {
   await input.fill('1')
   const compareRequest = page.waitForRequest(r => r.url().endsWith('/replay') && r.method() === 'POST')
   const compared = await act('POST', '/replay', () => button('对比回放').click())
+  assert.deepEqual(compared.companion.daily_details, replay.daily_details)
+  assert.equal(compared.changes.comparable + compared.changes.excluded.length, compared.total_checks)
+  await page.getByTestId('replay-evidence').getByText(/独立核验通过/).waitFor()
+  await page.getByTestId('paired-changes').getByText(/无法比较/).waitFor()
   if (!retail) assert.deepEqual(compared.triggered_dates, [periods[1]])
   assert.deepEqual((await compareRequest).postDataJSON().override_rule,
     retail ? {drop_pp: 1, consecutive: 1} : {threshold_delta: 1, consecutive: 1})

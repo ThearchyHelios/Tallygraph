@@ -273,7 +273,33 @@ export interface WatchReplaySubjectSummary {
   daily_details: ReplayDayDetail[]
 }
 
+export interface ReplayChange {
+  period: string
+  subject: string
+  before: string
+  after: string
+}
+
 export interface WatchReplayResult {
+  companion?: WatchReplayResult
+  changes?: {
+    added: ReplayChange[]
+    removed: ReplayChange[]
+    excluded: ReplayChange[]
+    comparable: number
+    unchanged: number
+  }
+  evidence: {
+    status: 'preview' | 'blocked' | 'insufficient' | 'partial' | 'observed' | 'simulation' | 'verified'
+    advice: string
+    periods: number
+    checks: number
+    usable: number
+    verified: number
+    excluded: number
+    coverage: number | null
+    reconciliations: number
+  }
   ok: boolean
   read_only: boolean
   notifications_sent: number
@@ -1053,6 +1079,8 @@ export const monitoringApi = {
     watchId: string,
     body: {
       version?: number | null
+      compare_version?: number | null
+      expected_active_version?: number
       start_period: string
       end_period: string
       run_reconciliation?: boolean

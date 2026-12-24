@@ -397,6 +397,7 @@ async def evaluate_watch_period(
     run_reconciliation: bool = True,
     as_of_dt: datetime | None = None,
     as_of_local_date: date | None = None,
+    paired_reports: dict[tuple[str, str], ReconciliationReport] | None = None,
 ) -> WatchPeriodEvaluation:
     """Evaluate a single watch period using the exact shared quality gate + rule engine."""
     b_cfg = dict(ver.baseline_config or {})
@@ -472,21 +473,29 @@ async def evaluate_watch_period(
                 td = _parse_iso_date(target_period)
                 eff_as_of_date = (td + timedelta(days=1)) if td is not None else date.today()
 
-        rec_report = await reconcile_metric_periods(
-            session,
-            metric=metric,
-            source=source,
-            base_period=rec_base_period,
-            target_period=target_period,
-            scope=eff_scope,
-            time_grain=grain,
-            timezone_name=tz_name,
-            as_of_date=eff_as_of_date,
-            reconcile_spec=ver.reconcile_spec,
-            calendar_tags=cal_tags or None,
-            base_definition_hash=ver.definition_hash,
-            entities=entities,
-        )
+        # Paired simulations share this mapping only within one authorized subject,
+        # calendar, definition and reconciliation specification.
+        pair = (rec_base_period, target_period)
+        if paired_reports is not None and pair in paired_reports:
+            rec_report = paired_reports[pair]
+        else:
+            rec_report = await reconcile_metric_periods(
+                session,
+                metric=metric,
+                source=source,
+                base_period=rec_base_period,
+                target_period=target_period,
+                scope=eff_scope,
+                time_grain=grain,
+                timezone_name=tz_name,
+                as_of_date=eff_as_of_date,
+                reconcile_spec=ver.reconcile_spec,
+                calendar_tags=cal_tags or None,
+                base_definition_hash=ver.definition_hash,
+                entities=entities,
+            )
+            if paired_reports is not None:
+                paired_reports[pair] = rec_report
         quality_status = rec_report.quality_status
         trust_level = rec_report.trust_level
         if rec_report.blocks_attribution:

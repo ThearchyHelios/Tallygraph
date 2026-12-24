@@ -257,6 +257,8 @@ class WatchManualCheckIn(BaseModel):
 
 
 class WatchReplayIn(BaseModel):
+    compare_version: int | None = Field(default=None, ge=1)
+    expected_active_version: int | None = Field(default=None, ge=1)
     version: int | None = Field(default=None, ge=1)
     start_period: str = Field(min_length=7, max_length=32)
     end_period: str = Field(min_length=7, max_length=32)
@@ -1344,20 +1346,13 @@ async def api_replay_watch(
     if detail is None:
         raise CodedHTTPException(404, f"找不到监控任务「{watch_id}」", "watch_not_found")
 
+    options = payload.model_dump()
     if not background:
         try:
             result = await run_watch_replay(
                 session,
                 watch_id=watch_id,
-                version=payload.version,
-                start_period=payload.start_period,
-                end_period=payload.end_period,
-                labeled_anomalies=payload.labeled_anomalies,
-                run_reconciliation=payload.run_reconciliation,
-                fast_preview=payload.fast_preview,
-                override_rule=payload.override_rule,
-                override_baseline=payload.override_baseline,
-                override_target=payload.override_target,
+                **options,
                 principal=principal,
             )
             return _watch_view(result)
@@ -1374,15 +1369,7 @@ async def api_replay_watch(
             res = await run_watch_replay(
                 bg_session,
                 watch_id=watch_id,
-                version=payload.version,
-                start_period=payload.start_period,
-                end_period=payload.end_period,
-                labeled_anomalies=payload.labeled_anomalies,
-                run_reconciliation=payload.run_reconciliation,
-                fast_preview=payload.fast_preview,
-                override_rule=payload.override_rule,
-                override_baseline=payload.override_baseline,
-                override_target=payload.override_target,
+                **options,
                 principal=principal,
             )
         ctx.progress("历史回放已完成", progress_pct=100)

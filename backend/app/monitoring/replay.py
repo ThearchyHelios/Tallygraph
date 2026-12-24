@@ -26,8 +26,10 @@ from app.db.models_monitoring import MetricWatch, MetricWatchVersion
 from app.monitoring.execution import bind_watch, watch_history_start
 from app.monitoring.evaluator import evaluate_watch_period
 from app.semantics.windows import period_days, replay_periods
+from app.monitoring.replay_evidence import comparison_basis, differences, outcome
 from app.monitoring.policy import SeriesPoint
 from app.monitoring.subjects import (
+    SubjectSpec,
     extract_monitoring_target,
     fetch_grouped_metric_series,
     resolve_monitoring_subjects,
@@ -83,6 +85,7 @@ async def _replay_single_subject(
     eval_periods: Sequence[str],
     all_entities: Sequence[Any],
     eff_reconcile: bool,
+    paired_reports: dict | None,
 ) -> dict[str, Any]:
     """Run zero-future-leakage replay for one subject's series."""
     prev_period: str | None = None
@@ -121,6 +124,7 @@ async def _replay_single_subject(
             has_active_incident=in_episode,
             same_rule_signature=True,
             run_reconciliation=eff_reconcile,
+            paired_reports=paired_reports,
             as_of_local_date=period_days(period, eval_ver.grain)[1] + timedelta(days=1),
         )
         ev = p_eval.eval_res
@@ -164,6 +168,7 @@ async def _replay_single_subject(
         row_dict = ev.to_dict()
         row_dict["quality_status"] = p_eval.quality_status
         row_dict["trust_level"] = p_eval.trust_level
+        row_dict["reconciled"] = p_eval.reconciliation is not None
         daily_details.append(row_dict)
 
     if in_episode and cur_span_start and cur_span_last:
@@ -193,6 +198,8 @@ async def run_watch_replay(
     *,
     watch_id: str,
     version: int | None = None,
+    compare_version: int | None = None,
+    expected_active_version: int | None = None,
     start_period: str,
     end_period: str,
     labeled_anomalies: Sequence[str] | None = None,
@@ -271,136 +278,78 @@ async def run_watch_replay(
     target_cfg = extract_monitoring_target(rule_config=eval_ver.rule_config or {})
     mon_mode = target_cfg["mode"]
 
-    b_cfg = dict(eval_ver.baseline_config or {})
+    versions = [eval_ver]
+    if expected_active_version is not None and watch.active_version != expected_active_version:
+        raise ValueError("生效版本已经变化，请刷新后再对比。")
+    if compare_version is not None:
+        other = await session.scalar(select(MetricWatchVersion).where(
+            MetricWatchVersion.watch_id == watch_id, MetricWatchVersion.version == compare_version))
+        if other is None:
+            raise ValueError("未找到需要比较的监控版本。")
+        await bind_watch(session, other, principal)
+        if comparison_basis(eval_ver) != comparison_basis(other):
+            raise ValueError("两套规则的口径、统计范围、日历、核验方式或跟踪对象不同，请分别回放。")
+        versions.append(other)
     grain = eval_ver.grain or "day"
     s_date, _ = period_days(start_period, grain)
     _, e_date = period_days(end_period, grain)
     if e_date < s_date:
         raise ValueError("回放结束日期不能早于开始日期")
 
-    warmup_from = watch_history_start(s_date, grain, b_cfg).isoformat()
+    warmup_from = min(watch_history_start(s_date, grain, v.baseline_config or {}) for v in versions).isoformat()
     eval_periods = replay_periods(s_date, e_date, grain)
 
-    # 1. Overall-only path (100% backward compatible)
-    if mon_mode == "overall":
-        _, source, raw_series = await fetch_metric_series(
-            metric=metric, source=source,
-            scope=eff_scope,
-            grain=eval_ver.grain or "day",
-            date_from=warmup_from,
-            date_to=e_date.isoformat(),
-            entities=all_entities,
-            calendar_tags=eval_ver.calendar_tags or {},
-        )
-        single = await _replay_single_subject(
-            session,
-            eval_ver=eval_ver,
-            metric=metric,
-            source=source,
-            subject_scope=eff_scope,
-            raw_series=raw_series,
-            eval_periods=eval_periods,
-            all_entities=all_entities,
-            eff_reconcile=eff_reconcile,
-        )
-        triggered_dates = single["triggered_dates"]
-        label_eval = _compute_label_eval(labeled_anomalies, triggered_dates)
-        return {
-            "ok": True,
-            "read_only": True,
-            "notifications_sent": 0,
-            "monitoring_mode": "overall",
-            "subject_count": 1,
-            "by_subject": [],
-            "masked_by_overall_anomalies": [],
-            "pending_new_objects": [],
-            "object_snapshot_version": target_cfg["object_snapshot_version"],
-            "verification_mode": "full_verified" if eff_reconcile else "fast_preview_unverified",
-            "reconciliation_executed": eff_reconcile,
-            "unverified_warning": (
-                None
-                if eff_reconcile
-                else "当前为快速规则预览模式（未执行数据质量与口径核验），结果仅用于阈值初筛，不得作为正式启用验收依据。"
-            ),
-            "what_if_override": bool(override_rule or override_baseline or override_target),
-            "watch_id": watch.id,
-            "watch_name": watch.name,
-            "version": ver.version,
-            "metric_key": ver.metric_key,
-            "scope": dict(eff_scope),
-            "start_period": start_period,
-            "end_period": end_period,
-            **single,
-            "label_evaluation": label_eval,
-        }
-
-    # 2. Per-object or Both mode: resolve subjects + single batched grouped query!
-    subj_info = await resolve_monitoring_subjects(
-        session,
-        metric=metric,
-        source=source,
-        base_scope=eff_scope,
-        target_cfg=target_cfg,
-        entities=all_entities,
-        date_from=warmup_from,
-        date_to=e_date.isoformat(),
-        principal=principal,
-    )
+    if len(eval_periods) > 500:
+        raise ValueError("回放超过 500 个周期，请缩短时间范围。")
+    subj_info = dict(subjects=[SubjectSpec(eff_scope, ver.scope_hash, bound.scope_label or "整体", is_overall=True)],
+                     split_dims=[], pending_new_objects=[], snapshot_version=target_cfg["object_snapshot_version"])
+    if mon_mode != "overall":
+        subj_info = await resolve_monitoring_subjects(
+            session, metric=metric, source=source, base_scope=eff_scope, target_cfg=target_cfg,
+            entities=all_entities, date_from=warmup_from, date_to=e_date.isoformat(), principal=principal)
+    query = dict(metric=metric, source=source, grain=grain, date_from=warmup_from, date_to=e_date.isoformat(),
+                 entities=all_entities, calendar_tags=eval_ver.calendar_tags or {})
     split_dims = subj_info["split_dims"]
-    grouped_series = (
-        await fetch_grouped_metric_series(
-            metric=metric,
-            source=source,
-            base_scope=eff_scope,
-            split_dims=split_dims,
-            grain=eval_ver.grain or "day",
-            date_from=warmup_from,
-            date_to=e_date.isoformat(),
-            entities=all_entities,
-            calendar_tags=eval_ver.calendar_tags or {},
-        )
-        if split_dims
-        else {}
-    )
-    overall_series: list[SeriesPoint] = []
-    if mon_mode == "both" or not split_dims:
-        _, _, overall_series = await fetch_metric_series(
-            metric=metric, source=source,
-            scope=eff_scope,
-            grain=eval_ver.grain or "day",
-            date_from=warmup_from,
-            date_to=e_date.isoformat(),
-            entities=all_entities,
-            calendar_tags=eval_ver.calendar_tags or {},
-        )
+    grouped = await fetch_grouped_metric_series(
+        base_scope=eff_scope, split_dims=split_dims, **query) if split_dims else {}
+    overall = []
+    if mon_mode in ("overall", "both") or not split_dims:
+        _, _, overall = await fetch_metric_series(scope=eff_scope, **query)
 
-    overall_res: dict[str, Any] | None = None
-    by_subject: list[dict[str, Any]] = []
-    for subj in subj_info["subjects"]:
-        s_pts = overall_series if subj.is_overall else grouped_series.get(subj.scope_hash, [])
-        res = await _replay_single_subject(
-            session,
-            eval_ver=eval_ver,
-            metric=metric,
-            source=source,
-            subject_scope=subj.scope,
-            raw_series=s_pts,
-            eval_periods=eval_periods,
-            all_entities=all_entities,
-            eff_reconcile=eff_reconcile,
-        )
-        entry = {
-            "scope": dict(subj.scope),
-            "scope_hash": subj.scope_hash,
-            "scope_label": subj.scope_label,
-            "is_overall": subj.is_overall,
-            "is_new_object": subj.is_new_object,
-            **res,
-        }
-        if subj.is_overall:
-            overall_res = entry
-        else:
-            by_subject.append(entry)
+    evaluations = [[] for _ in versions]
+    for subject in subj_info["subjects"]:
+        points = overall if subject.is_overall else grouped.get(subject.scope_hash, [])
+        paired = {} if compare_version is not None else None
+        for version_row, results in zip(versions, evaluations, strict=True):
+            details = await _replay_single_subject(
+                session, eval_ver=version_row, metric=metric, source=source, subject_scope=subject.scope,
+                raw_series=points, eval_periods=eval_periods, all_entities=all_entities,
+                eff_reconcile=eff_reconcile, paired_reports=paired)
+            results.append(dict(scope=dict(subject.scope), scope_hash=subject.scope_hash,
+                                scope_label=subject.scope_label, is_overall=subject.is_overall,
+                                is_new_object=subject.is_new_object, **details))
+
+    summaries = [
+        _summary(watch, row, results, subj_info, eval_periods, eff_reconcile, row is not ver and row is eval_ver,
+                 start_period, end_period, eff_scope, labeled_anomalies, mon_mode)
+        for row, results in zip(versions, evaluations, strict=True)
+    ]
+    primary = summaries[0]
+    if len(summaries) == 2:
+        primary["companion"] = summaries[1]
+        # Simulations change the first rule. For a version comparison the first rule
+        # is the live reference and the second the proposed version.
+        before, after = evaluations[::-1] if primary["what_if_override"] else evaluations
+        primary["changes"] = differences(before, after)
+    return primary
+
+
+def _summary(watch, ver, results, subj_info, periods, eff_reconcile, simulated,
+             start_period, end_period, eff_scope, labeled_anomalies, mon_mode):
+    evidence = outcome(results, periods=periods, full=eff_reconcile, simulated=simulated)
+    overall_res = next((entry for entry in results if entry["is_overall"]), None)
+    by_subject = [entry for entry in results if not entry["is_overall"]]
+    split_dims = subj_info["split_dims"]
 
     # Identify anomalies masked by overall aggregate!
     masked_by_overall: list[dict[str, Any]] = []
@@ -453,20 +402,21 @@ async def run_watch_replay(
         "notifications_sent": 0,
         "monitoring_mode": mon_mode,
         "split_dims": split_dims,
-        "subject_count": len(by_subject),
-        "overall_replay": overall_res,
+        "subject_count": 1 if mon_mode == "overall" else len(by_subject),
+        "evidence": evidence,
+        "overall_replay": overall_res if mon_mode == "both" else None,
         "by_subject": by_subject,
         "masked_by_overall_anomalies": masked_by_overall,
         "pending_new_objects": subj_info["pending_new_objects"],
         "object_snapshot_version": subj_info["snapshot_version"],
         "verification_mode": "full_verified" if eff_reconcile else "fast_preview_unverified",
-        "reconciliation_executed": eff_reconcile,
+        "reconciliation_executed": evidence["reconciliations"] > 0,
         "unverified_warning": (
             None
             if eff_reconcile
             else "当前为快速规则预览模式（未执行数据质量与口径核验），结果仅用于阈值初筛，不得作为正式启用验收依据。"
         ),
-        "what_if_override": bool(override_rule or override_baseline or override_target),
+        "what_if_override": simulated,
         "watch_id": watch.id,
         "watch_name": watch.name,
         "version": ver.version,
@@ -497,9 +447,11 @@ def _compute_label_eval(
     labeled_anomalies: Sequence[str] | None,
     triggered_dates: Sequence[str],
 ) -> dict[str, Any] | None:
-    if labeled_anomalies is None:
+    if not labeled_anomalies:
         return None
     truth = {str(d).strip()[:10] for d in labeled_anomalies if str(d).strip()}
+    if not truth:
+        return None
     pred = set(triggered_dates)
     tp = sorted(truth & pred)
     fp = sorted(pred - truth)
