@@ -30,7 +30,7 @@ from app.monitoring.plan_math import PlanIssue, Reading, check_formula, closes, 
 from app.monitoring.plan_types import PlanDocument, PlanNode
 from app.monitoring.reconcile import reconcile_metric_periods
 from app.monitoring.subjects import parent_dims_for_metric, resolve_canonical_object_scope
-from app.monitoring.watch_context import published_watch_context
+from app.semantics.publication import published_context
 from app.semantics.windows import period_days
 
 log = logging.getLogger(__name__)
@@ -177,7 +177,7 @@ class _Execution:
         if key in self.values:
             return self.values[key]
         metric = self.plan.metrics[key]
-        context = self.contexts[key] = await published_watch_context(self.session, metric)
+        context = self.contexts[key] = await published_context(self.session, metric)
         if key != self.plan.root.key:
             root = self.contexts[self.plan.root.key]
             if (context.get("timezone", "Asia/Shanghai") != root.get("timezone", "Asia/Shanghai")

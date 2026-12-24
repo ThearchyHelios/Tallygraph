@@ -3,12 +3,13 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import replace
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 from typing import TYPE_CHECKING, Any
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from zoneinfo import ZoneInfoNotFoundError
 
 from app.chat.period import Period, resolve_period
 from app.chat.router import classify_question_depth
+from app.semantics.publication import ZONE, business_day, published_context
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -18,18 +19,8 @@ if TYPE_CHECKING:
 
 OPTION = "question_scope"
 COMPILED = "compiled_question_metric"
-ZONE = ZoneInfo("Asia/Shanghai")
 GRAINS = {"total": "整个区间合计", "day": "按天", "week": "按周（周一开始）",
           "month": "按月", "quarter": "按季度", "year": "按年", "hour": "按小时"}
-
-
-def business_day(started_ms: int | None = None, *, timezone: str = ZONE.key, cutoff_hour: int = 0) -> date:
-    """Interpret the request instant in local wall time, including DST gaps and folds."""
-    zone = ZoneInfo(timezone)
-    if not 0 <= cutoff_hour <= 23:
-        raise ValueError("业务切日小时无效")
-    local = datetime.fromtimestamp(started_ms / 1000, zone) if started_ms is not None else datetime.now(zone)
-    return local.date() - timedelta(days=int(local.hour < cutoff_hour))
 
 
 async def calendar_subject(
@@ -45,10 +36,8 @@ async def calendar_subject(
             subject = replace(subject, period=question_period(choice.calendar_text, business_day(anchor_ms)))
         return replace(subject, calendar_edits=()) if choice.candidates else subject
 
-    from app.monitoring.watch_context import published_watch_context
-
     try:
-        context = await published_watch_context(session, choice.metric)
+        context = await published_context(session, choice.metric)
         day = business_day(anchor_ms) if not context else business_day(
             anchor_ms, timezone=context.get("timezone", ZONE.key),
             cutoff_hour=context.get("rule", {}).get("business_day_cutoff_hour", 0))

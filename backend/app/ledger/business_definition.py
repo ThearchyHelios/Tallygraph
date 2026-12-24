@@ -12,7 +12,6 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.apps.tree import node_map
-from app.chat import meaning as question
 from app.data import catalog
 from app.data.engine import masked_columns
 from app.data.names import name_key
@@ -23,7 +22,7 @@ from app.db.models_metrics import SemanticMetric
 from app.ledger import bindings, closure
 from app.ledger.reconcile import _plain_cell
 from app.ledger.semantic import QuerySemantics
-from app.monitoring.watch_context import published_watch_context
+from app.semantics.publication import ZONE, business_day, published_context
 from app.semantics.measures import KIND_LABELS, Measure
 from app.semantics.periods import PeriodAssignment
 from app.tools.datasource import source_of_tool
@@ -55,7 +54,7 @@ def _blank(kind: str, version: Any) -> dict[str, Any]:
 
 def _question_calendar(zone: str, hour: int, *, default: bool = False) -> str:
     # Use the router's time zone and wall-clock validation, never a fixed UTC offset.
-    question.business_day(0, timezone=zone, cutoff_hour=hour)
+    business_day(0, timezone=zone, cutoff_hour=hour)
     return f"提问日期{'默认' if default else ''}按 {zone} 当地时间 {hour:02d}:00 切日"
 
 
@@ -168,9 +167,9 @@ async def metric_definition(session: AsyncSession, metric: SemanticMetric) -> di
     context = {}
     if day:
         try:
-            context = await published_watch_context(session, metric)
+            context = await published_context(session, metric)
             out["calendar"] = _question_calendar(
-                context.get("timezone", question.ZONE.key), context.get("rule", {}).get("business_day_cutoff_hour", 0),
+                context.get("timezone", ZONE.key), context.get("rule", {}).get("business_day_cutoff_hour", 0),
                 default="timezone" not in context,
             )
         except (ZoneInfoNotFoundError, TypeError, ValueError, OverflowError):

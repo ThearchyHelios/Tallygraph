@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.chat import clarification, meaning, metric_choice
 from app.chat.definitions import directory
-from app.monitoring.watch_context import published_watch_context
+from app.semantics.publication import published_context
 
 
 async def resolve(session: AsyncSession, subject: clarification.Subject, sources: Sequence[str],
@@ -40,7 +40,7 @@ async def resolve(session: AsyncSession, subject: clarification.Subject, sources
         return subject, {}, "这组指标的数据来源不同或缺少业务日期，请分别提问。"
     calendars = set()
     for metric in metrics:
-        context = await published_watch_context(session, metric) or {}
+        context = await published_context(session, metric) or {}
         calendars.add((context.get("timezone", meaning.ZONE.key),
                        context.get("rule", {}).get("business_day_cutoff_hour", 0)))
     if len(calendars) > 1:

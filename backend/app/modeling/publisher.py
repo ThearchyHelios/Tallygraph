@@ -27,6 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.data.entities import create_entity, get_entity, list_entities, update_entity
 from app.data.metric_governance import metric_consumers
 from app.data.semantic_metrics import MetricNotFound, create_metric, get_metric, update_published_metric
+from app.semantics.publication import calendar_defaults
 from app.semantics.windows import settled_cron
 from app.db.base import new_id, utcnow
 from app.db.models import DataSource
@@ -2218,16 +2219,9 @@ async def create_watch_draft_from_modeling(
     if not eff_scope and not explicit_all_scope:
         raise MonitoringValidationError("请明确选择业务范围，或显式勾选全量范围后再生成监控草稿", code="explicit_scope_required")
 
-    # Inherit workspace timezone, business calendar, shift cutoff, non_working_days & non_working_dates!
-    ws_bs = normalize_business_settings((ws.last_analysis_summary or {}).get("business_settings"))
-    eff_tz = str(ws_bs.get("timezone") or "Asia/Shanghai")
-    eff_cal_ref = str(ws_bs.get("calendar_ref") or "standard_daily")
-    eff_nwd = list(ws_bs.get("non_working_days") or [])
-    eff_nw_dates = list(ws_bs.get("non_working_dates") or [])
-    eff_cutoff = int(ws_bs.get("business_day_cutoff_hour") or 0)
-    eff_shift = str(ws_bs.get("shift_mode") or "none")
-    skip_weekends = eff_cal_ref == "workdays_mon_fri" or {"sat", "sun"}.issubset({d.lower() for d in eff_nwd})
-    eff_cal_tags = {dt_s: "non_working_day" for dt_s in eff_nw_dates}
+    settings = normalize_business_settings((ws.last_analysis_summary or {}).get("business_settings"))
+    calendar = calendar_defaults(settings)
+    calendar_rule = calendar["rule"]
 
     percent = "%" in str((cand.payload or {}).get("unit") or "")
     grain = (cand.payload or {}).get("default_time_grain") or "day"
@@ -2238,23 +2232,19 @@ async def create_watch_draft_from_modeling(
         **({"change_unit": "pp", "drop_pp": 3.0, "recover_pp": 1.0} if percent else
            {"change_unit": "abs", "threshold_delta": 3.0, "recover_abs": 1.0}),
     })
-    merged_rule.setdefault("skip_weekends", skip_weekends)
-    merged_rule.setdefault("non_working_days", eff_nwd)
-    merged_rule.setdefault("non_working_dates", eff_nw_dates)
-    merged_rule.setdefault("skip_calendar_tags", ["non_working_day", "holiday", "planned_shutdown"])
-    merged_rule.setdefault("business_day_cutoff_hour", eff_cutoff)
-    merged_rule.setdefault("shift_mode", eff_shift)
+    for key, value in calendar_rule.items():
+        merged_rule.setdefault(key, value)
 
-    default_fire_hour = eff_cutoff if eff_cutoff > 0 else 8
+    default_fire_hour = calendar_rule["business_day_cutoff_hour"] or 8
     merged_sched = dict(schedule or {"cron": settled_cron(grain, default_fire_hour), "on_data_update": False})
-    merged_sched.setdefault("timezone", eff_tz)
+    merged_sched.setdefault("timezone", calendar["timezone"])
 
     draft_cfg: dict[str, Any] = {
         "metric_key": metric_key,
         "grain": str((cand.payload or {}).get("default_time_grain") or "day"),
-        "timezone": eff_tz,
-        "calendar_ref": eff_cal_ref,
-        "calendar_tags": eff_cal_tags,
+        "timezone": calendar["timezone"],
+        "calendar_ref": calendar["calendar_ref"],
+        "calendar_tags": calendar["calendar_tags"],
         "scope": eff_scope,
         "explicit_all_scope": explicit_all_scope,
         "monitoring_target": dict(monitoring_target or {"mode": "overall", "split_by": []}),

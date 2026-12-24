@@ -41,7 +41,7 @@ from app.monitoring.claims import (
     validate_narrative_claims,
 )
 from app.monitoring.narrative import project_proposal
-from app.monitoring.watch_context import published_watch_context
+from app.semantics.publication import published_context as published_watch_context
 from app.monitoring.ai_runtime import generate_ai_assisted_narrative, resolve_monitoring_llm
 from app.providers.usage import Meter
 from app.monitoring.drilldown import (
