@@ -31,7 +31,7 @@ async def test_reader_gets_complete_dimension_breakdown(iso_env, daily_objects, 
     meta = turn["meta"]
     assert turn["run_id"] and meta.get("queries") == 1 and meta.get("evidence"), turn["answer"]
     if model := os.getenv("AGENTLAB_WATCH_LIVE_MODEL"):
-        assert meta["intent"]["kind"] == "breakdown"
+        assert meta["intent"]["kind"] == meta["intent"]["resolved_kind"] == "breakdown"
         assert meta["usage"]["copilot"]["output_tokens"] > 0
         calls = await session.scalars(select(RunEvent.data).filter_by(run_id=turn["run_id"], type="llm.end"))
         assert any(model in c.get("model", "") and c.get("output_tokens", 0) > 0 for c in calls)
@@ -137,3 +137,20 @@ async def test_group_cannot_be_invented_by_the_model_or_applied_to_an_unsupporte
     subject = clarification.Subject(lookup, meaning.question_period(lookup, date(2026, 12, 24)))
     _, scope, issue = await breakdown.resolve(None, subject, choice, intent.Reading(kind="breakdown", group="地区"))
     assert issue and not scope
+
+@pytest.mark.parametrize("daily_objects", SCENES, indirect=True, ids=["production", "retail", "logistics"])
+async def test_missed_group_keeps_an_auditable_reading_and_never_returns_one_total(
+        iso_env, daily_objects, monkeypatch):
+    ask, label, term, _ = daily_objects
+
+    async def read(*args, **kwargs):
+        return intent.Reading(kind="lookup", date_text="12月21日至12月22日"), {}
+
+    monkeypatch.setattr(intent, "read", read)
+    turn = await ask(f"12月21日至12月22日各{label}的{term}分别是多少？")
+    assert turn["meta"]["intent"] == {"kind": "lookup", "resolved_kind": "breakdown"}
+    assert turn["meta"]["questionScope"]["group_label"] == label
+    snapshot = load((await iso_env[0].scalars(select(Artifact.id).filter_by(
+        run_id=turn["run_id"], kind="query_snapshot"))).one())
+    assert "GROUP BY" in snapshot["sql"] and len(snapshot["rows"]) == 2
+    assert {row[0] for row in snapshot["rows"]} == {"1050" + label, "1051" + label}

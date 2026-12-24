@@ -682,8 +682,14 @@ class ChatTurnExecution(runtime.JobRun):
         if plan.reply:
             driver.turn.path, driver.turn.reply = "reply", plan.reply
             return True
+        interpretation = {}
         if plan.subject.object_values and plan.scope.get("metric_filters"):
-            await self.save(meta={"objectInterpretation": "verified"})
+            interpretation["objectInterpretation"] = "verified"
+        if driver.reading and plan.scope.get("metric_group"):
+            # Keep both the model's proposal and the verified execution kind for review.
+            interpretation["intent"] = {"kind": driver.reading.kind, "resolved_kind": plan.subject.intent_kind}
+        if interpretation:
+            await self.save(meta=interpretation)
         if self.request.get("amended") and driver.question_scope:
             period = driver.question_scope
             window = "未限定日期" if period.get("undated") else (
