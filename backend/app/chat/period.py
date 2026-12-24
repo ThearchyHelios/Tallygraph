@@ -25,11 +25,11 @@ _DAY = timedelta(days=1)
 _WEEKDAYS = "一二三四五六日"
 _DAY_OFFSETS = {"今天": 0, "今日": 0, "昨天": 1, "昨日": 1, "前天": 2, "前日": 2}
 _YEAR_OFFSETS = {"今年": 0, "本年": 0, "去年": 1, "上年": 1, "前年": 2}
-_GRAINS = {"小时": "hour", "天": "day", "日": "day", "周": "week", "星期": "week",
+_GRAINS = {"小时": "hour", "天": "day", "日": "day", "周": "week", "星期": "week", "礼拜": "week",
            "月": "month", "季度": "quarter", "季": "quarter", "年": "year"}
 _LABELS = {"hour": "按小时", "day": "按天", "week": "按周", "month": "按月",
            "quarter": "按季度", "year": "按年", "total": "整个区间合计"}
-_UNIT = re.compile(r"小时|天|日(?!期)|周(?!期|[一二三四五六日天])|星期(?![一二三四五六日天])|月|季度?|年")
+_UNIT = re.compile(r"小时|天|日(?!期)|周(?!期|[一二三四五六日天])|(?:星期|礼拜)(?![一二三四五六日天])|月|季度?|年")
 _GROUP = re.compile(rf"(?:按|每[一1]?|逐|分|各)(?:个)?(?:自然)?({_UNIT.pattern})|({_UNIT.pattern})(?:度)?(?:粒度|维度|趋势|走势|为单位)")
 _TOTAL = re.compile(r"合计|总计|汇总|总[\u4e00-\u9fff]{0,6}[数量额值]|累计|一共|总共|多少")
 _COMPARISON = re.compile(r"同比|环比|同期|对比|相比|比较|比[去本昨今上前这]|较[去本昨今上前这]|涨跌|增幅|增长率")
@@ -57,9 +57,9 @@ _DERIVED = re.compile(
 # 先认最长的说法。尤其「近一周」不是「上周」，「上周一共」也不是「上周一」。
 _TOKEN = re.compile(
     rf"(?P<rolling>(?:最近|近|过去|前|(?<![\d一二两三四五六七八九十])(?={_COUNT}个?完整))(?P<count>{_COUNT})个?"
-    r"(?P<complete>完整的?)?(?P<natural>自然)?(?P<unit>天|日|周(?!期)|星期|月))"
+    r"(?P<complete>完整的?)?(?P<natural>自然)?(?P<unit>天|日|周(?!期)|星期|礼拜|月|季度))"
     r"|(?P<day>今天|今日|昨天|昨日|前天|前日)"
-    r"|(?P<week>(?:上上|上|本|这)个?(?:自然)?(?:周|星期))"
+    r"|(?P<week>(?:上上|上|本|这)个?(?:自然)?(?:周|星期|礼拜))"
     r"(?!期)(?P<weekday>一(?!共|整周)|[二三四五六天末]|日(?!均|趋势|走势|活(?!动)))?"
     rf"|(?P<relative>上上|上|本|这)个?(?:自然)?(?P<kind>月|季度?)(?:(?P<relative_day>{_NUMBER}){_DAY_END})?"
     r"|(?P<year>(?<!\d)\d{4}年|今年|本年|去年|上年|前年)"
@@ -68,7 +68,7 @@ _TOKEN = re.compile(
     rf"|(?<![\d一二三四五六七八九十至到~-])(?P<month_only>{_NUMBER})月(?P<day_only>{_NUMBER}){_DAY_END}"
     rf"|(?<=[至到~-])(?:(?P<short_month>{_NUMBER})月(?:(?P<short_day>{_NUMBER}){_DAY_END})?"
     rf"|第?(?P<short_quarter>{_NUMBER})季度?|(?P<short_half>[上下])半年"
-    rf"|(?P<short_dom>{_NUMBER})[日号]|周(?P<short_weekday>[一二三四五六日天]))"
+    rf"|(?P<short_dom>{_NUMBER})[日号]|(?:周|星期|礼拜)(?P<short_weekday>[一二三四五六日天]))"
 )
 
 
@@ -105,10 +105,12 @@ def _span(m: re.Match[str], today: date, first: date | None = None, *, through: 
         if m["unit"] in ("天", "日"):
             end = today - _DAY if complete else today
             return end - _DAY * (n - 1), end
-        if m["unit"] == "月":
+        if m["unit"] in ("月", "季度"):
+            size = 1 if m["unit"] == "月" else 3
             if complete:
-                return _month_start(today, -n), _month_start(today) - _DAY
-            prev = _month_start(today, -n)
+                current = _month_start(today, -((today.month - 1) % size))
+                return _month_start(current, -n * size), current - _DAY
+            prev = _month_start(today, -n * size)
             return prev.replace(day=min(today.day, calendar.monthrange(prev.year, prev.month)[1])) + _DAY, today
         if complete:
             monday = today - timedelta(days=today.weekday())
@@ -179,8 +181,15 @@ def _label(start: date, end: date) -> str:
 def _normalize(question: str) -> str:
     # 保留相邻数字的词界，避免业务对象编号被拼进日期。
     text = unicodedata.normalize("NFKC", question)
+    text = re.sub(r"(?<![〇零一二三四五六七八九])([一二][〇零一二三四五六七八九]{3})(?=年)",
+                  lambda m: m[1].translate(str.maketrans("〇零一二三四五六七八九", "00123456789")), text)
     text = re.sub(rf"(?<=\d)\s+(?=\d|{_NUMBER}月)", ",", text)
     text = re.sub(r"\s+", "", text)
+    # 先处理口语分组，避免将「上周一天一天看」误读成只查周一。
+    text = re.sub(r"一(天|周|个月|个季度|年)一\1(?=看|列|统计|算|查|分|展|汇|地|$)", r"按\1", text)
+    text = text.replace("合起来", "合计")
+    text = re.sub(rf"(最近|近|过去|前)完整的?({_COUNT})个?(?=(?:自然)?(?:周|星期|礼拜|日|天|月|季度))",
+                  r"\1\2个完整", text)
     text = re.sub("[—–]+", "-", text)
     text = re.sub(r"(?<!\d)(\d{4})年?[-/]?(?=[QqHh]\d)", r"\1年", text)
     text = re.sub(r"(?<![\da-zA-Z_])[Qq](\d+)(?:季度?)?", r"第\1季度", text)
@@ -188,7 +197,7 @@ def _normalize(question: str) -> str:
     text = re.sub(rf"(\d{{4}}年{_NUMBER})(?=[-~到至]{_NUMBER}月)", r"\1月", text)
     text = re.sub(r"(周[一二三四五六日天][至到~-])(?=[一二三四五六日天])", r"\1周", text)
     text = re.sub(r"至今(?!天|日|年)|到现在|截至目前(?:为止)?", "至今天", text)
-    text = re.sub(r"不(?:包含|含|包括)今[天日]", "截至昨天", text)
+    text = re.sub(r"不(?:包含|含|包括|算)今[天日]", "截至昨天", text)
     text = re.sub(r"(?:包含|含|包括)今[天日]", "", text)
     return re.sub(r"(?:不要|无需|不用|不需要|不|别)(?:再)?(?:按|分|逐)(?:自然)?(?:天|日|周|月|季|年|小时)", "", text)
 
@@ -306,7 +315,7 @@ def period_reply(question: str) -> bool:
     text = re.sub(r"[,。?!()]", "", _normalize(question))
     text = _GROUP.sub("", _TOKEN.sub("", text))
     return not re.sub(r"那就|那|请|帮我|改为|改成|换成|换到|只看|看看|看|还是|重新|"
-                      r"统计|算一下|整个区间合计|合计|总计|汇总|截至|从|到|至|呢|吧|的|按|[~—–-]", "", text)
+                      r"统计|算一下|整个区间合计|合计|总计|汇总|截[至止]到?|从|到|至|呢|吧|的|按|[~—–-]", "", text)
 
 
 def without_period(question: str) -> str:

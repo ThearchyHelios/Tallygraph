@@ -28,6 +28,7 @@ class Subject:
     object_term: str = ""
     object_values: tuple[tuple[str, str], ...] = ()
     object_date_text: str = ""
+    intent_kind: str = ""
 
     @property
     def published_choice(self) -> bool:
@@ -54,6 +55,7 @@ class Subject:
             tuple(raw["selected"]) if raw["selected"] else None,
             tuple(raw["options"]), tuple((k, v) for k, v in raw["candidates"]),
             members=tuple((k, v) for k, v in raw.get("members", ())),
+            intent_kind=raw.get("intent_kind") or "",
             object_date_text=raw.get("object_date_text") or "",
             object_values=tuple((k, v) for k, v in raw.get("object_values", ())),
             calendar_day=raw.get("calendar_day") or "", object_term=raw.get("object_term") or "",

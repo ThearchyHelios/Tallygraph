@@ -191,41 +191,6 @@ def _count_matches(match: re.Match[str], metric: SemanticMetric, grain: str) -> 
     return bool(re.fullmatch(r"\s*COUNT\s*\(\s*DISTINCT\s+[\w.]+\s*\)\s*", metric.sql_expression or "", re.I))
 
 
-async def object_proposal(session, subject, choice):
-    """Interpret a possible point lookup before choosing any business object."""
-    from dataclasses import replace
-    from datetime import date
-
-    from app.chat.object_interpretation import interpret
-
-    metric = choice.metric
-    p = subject.period
-    if (not metric or not subject.calendar_day or p.reason or p.grain not in (None, "total")
-            or p.start != p.end):
-        return subject, {}
-    dims = [d for d in metric.dimensions or [] if not d.get("contribution_only")]
-    labels = object_filters.spoken_labels(dims)
-    if not labels or not _REQUEST_WORDS.sub("", _remainder(subject.question, metric, choice.explicit_source)):
-        return subject, {}
-    # This session has only read the directory. Release its connection during inference.
-    await session.commit()
-    result, usage = await interpret(subject.question, metric_name=metric.name,
-                                    dimensions=list(labels.values()), business_day=subject.calendar_day)
-    if not result or _normalize(result.metric) not in {
-        _normalize(t) for t in [metric.name, metric.key, *(metric.aliases or ())]
-    }:
-        return subject, usage
-    # The quoted date was checked in the metric's business calendar. Never
-    # change an already resolved window or reuse an ambiguous fragment.
-    day = date.fromisoformat(result.date)
-    if (p.start and day != p.start) or subject.question.count(result.date_text) != 1:
-        return subject, usage
-    keys = {label: key for key, label in labels.items()}
-    return replace(subject, period=replace(p, start=day, end=day, grain="total"),
-                   object_date_text=result.date_text,
-                   object_values=tuple((keys[f.dimension], f.value) for f in result.filters)), usage
-
-
 def lookup_text(subject):
     """Remove only the date the assistant quoted, including its optional day marker."""
     if not subject.object_date_text:

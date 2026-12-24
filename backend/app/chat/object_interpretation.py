@@ -48,13 +48,17 @@ _OTHER = re.compile(
 )
 
 
-def _parse(response, question: str, dimensions: list[str], today: date) -> Lookup | None:
+def _content(response):
     extra = getattr(response, "additional_kwargs", None) or {}
     if (getattr(response, "tool_calls", None) or getattr(response, "invalid_tool_calls", None)
             or extra.get("tool_calls") or extra.get("function_call")
             or not isinstance(response.content, str) or len(response.content) > 4096):
         return None
-    lookup = Lookup.model_validate(json.loads(response.content, object_pairs_hook=_unique))
+    return json.loads(response.content, object_pairs_hook=_unique)
+
+
+def _parse(response, question: str, dimensions: list[str], today: date) -> Lookup | None:
+    lookup = Lookup.model_validate(_content(response))
     period = resolve_period(lookup.date_text, today)
     if (period.reason or not period.start or period.start != period.end or period.start.isoformat() != lookup.date
             or without_period(lookup.date_text).strip()):
@@ -96,34 +100,45 @@ def _parse(response, question: str, dimensions: list[str], today: date) -> Looku
     return lookup
 
 
-async def interpret(question: str, *, metric_name: str, dimensions: list[str],
-                    business_day: str) -> tuple[Lookup | None, dict]:
-    """Return a proposal and actual model usage, including rejected responses."""
+async def _read(question, payload, prompt, parse, *, limit=384):
+    """One measured call, without tools or a checked-out DB connection during inference."""
     from app.api.copilot import GenerateIn, copilot_model_spec
 
     meter = Meter()
-    if (not question.strip() or len(question) > 512 or _OTHER.search(question)
-            or not dimensions or len(dimensions) != len(set(dimensions))
-            or any(not safe_text(label) for label in (metric_name, *dimensions))):
-        return None, meter.summary()
     try:
-        today = date.fromisoformat(business_day)
-        request = json.dumps({"业务日": business_day, "指标": metric_name, "维度": dimensions, "问题": question},
-                             ensure_ascii=False)
+        request = json.dumps(payload, ensure_ascii=False)
         async with asyncio.timeout(_TIMEOUT_SECONDS):
             async with SessionLocal() as session:
-                spec = await copilot_model_spec(session, GenerateIn(instruction=question, intent="answer"), max_tokens=384)
+                spec = await copilot_model_spec(session, GenerateIn(instruction=question, intent="answer"), max_tokens=limit)
                 spec = spec.model_copy(update={"thinking": "off", "temperature": 0, "max_retries": 0,
                                                "timeout": _TIMEOUT_SECONDS})
                 model, name = await get_chat_model(session, spec)
             if model is None or isinstance(model, MockChatModel):
                 return None, meter.summary()
             with metering(meter):
-                response = await model.ainvoke([SystemMessage(content=_PROMPT), HumanMessage(content=request)])
+                response = await model.ainvoke([SystemMessage(content=prompt), HumanMessage(content=request)])
             _record_usage_if_unhooked(meter, 0, response, name)
-        proposal = _parse(response, question, dimensions, today)
+        proposal = parse(response)
     except Exception:
-        # The normal parser remains available. Provider errors can contain the
-        # request, so never copy them into a conversation, error log or usage.
+        # Reuse the local parser on errors. Provider exceptions may contain private input.
         proposal = None
     return proposal, meter.summary()
+
+
+async def interpret(question: str, *, business_day: str, metric_name: str = "", dimensions=(),
+                    catalog=None, context=None):
+    """Use the same provider, privacy and usage contract for both kinds of caller."""
+    if catalog is not None:
+        from app.chat.intent import PROMPT, parse_reading
+
+        payload = {"业务日": business_day, "可用指标": catalog, "问题": question}
+        if context:
+            payload["上一问"] = context
+        return await _read(question, payload, PROMPT, lambda r: parse_reading(r, question, catalog), limit=640)
+    if (not question.strip() or len(question) > 512 or _OTHER.search(question)
+            or not dimensions or len(dimensions) != len(set(dimensions))
+            or any(not safe_text(label) for label in (metric_name, *dimensions))):
+        return None, Meter().summary()
+    payload = {"业务日": business_day, "指标": metric_name, "维度": dimensions, "问题": question}
+    return await _read(question, payload, _PROMPT,
+                       lambda r: _parse(r, question, dimensions, date.fromisoformat(business_day)))

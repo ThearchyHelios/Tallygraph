@@ -146,6 +146,7 @@ class ChatDriver(TurnDriver):
         self.subject = clarification.Subject.load(state) if state else clarification.Subject(
             question, meaning.question_period(question, meaning.business_day(request.get("anchor_ms"))))
         self.question = self.subject.question
+        self.reading = None
         self.period = self.subject.period
         self.question_scope = meaning.bounds(self.period)
         self.published_ops: list[dict[str, Any]] | None = None
@@ -506,6 +507,20 @@ class ChatTurnExecution(runtime.JobRun):
                     and await self._published(driver)):
                 await self._conclude()
                 return
+            if self.mode == "ask" and (not self.request.get("business") or self.request.get("definition_ref")):
+                from app.chat import intent
+
+                reading, usage = await intent.read(driver.question, scope, meaning.business_day(self.request["anchor_ms"]))
+                if usage.get("calls"):
+                    await self.add_usage("copilot", usage)
+                if reading:
+                    depth, reason = intent.route(reading, req_depth, automatic=self.request.get("automatic_depth"))
+                    if depth != req_depth:
+                        driver = self.driver = ChatDriver(self, question=row.question, datasource_ids=scope)
+                        driver.turn.attempts = int(job.attempt or 0)
+                    driver.reading = reading
+                    await self.save(meta={"intent": {"kind": reading.kind},
+                                          **({"depth": depth, "route_reason": reason, "auto_routed": True} if reason else {})})
             if await self._needs_choice(driver):
                 await self._conclude()
                 return
@@ -598,7 +613,7 @@ class ChatTurnExecution(runtime.JobRun):
 
     async def _needs_choice(self, driver: ChatDriver) -> bool:
         from dataclasses import replace
-        from app.chat import metric_choice
+        from app.chat import intent, metric_choice
 
         subject = driver.subject
         p = subject.period
@@ -631,14 +646,11 @@ class ChatTurnExecution(runtime.JobRun):
                 driver.period = p
                 driver.question_scope = meaning.bounds(p)
                 has_context = p.reason or driver.question_scope or p.grain or subject.selected or subject.candidates
-            if not investigation and not self.request.get("business"):
-                subject, usage = await metric_choice.object_proposal(session, subject, choice)
-                if usage.get("calls"):
-                    await self.add_usage("copilot", usage)
-                if subject.object_values:
-                    p = subject.period
-                    driver.subject, driver.period, driver.question_scope = subject, p, meaning.bounds(p)
-                    has_context = True
+            if driver.reading and choice.metric:
+                subject = intent.apply(driver.reading, subject, choice)
+                p = subject.period
+                driver.subject, driver.period, driver.question_scope = subject, p, meaning.bounds(p)
+                has_context = p.reason or driver.question_scope or p.grain or subject.selected or subject.candidates
             if choice.metric and choice.metric.date_column and not p.grain and metric_choice.bare_lookup(
                     subject.question, choice.metric):
                 subject = replace(subject, period=replace(p, grain="total"))
@@ -666,8 +678,11 @@ class ChatTurnExecution(runtime.JobRun):
                 driver.question_scope = {"start": None, "end": None, "grain": "total", "undated": True}
             if choice.metric and subject.period.grain and not subject.period.reason:
                 ambiguities = []
+                text = investigation or metric_choice.lookup_text(subject)
+                if subject.intent_kind in ("lookup", "trend"):
+                    text = intent.wording(text)
                 filters, error = await metric_choice.segment(
-                    session, investigation or metric_choice.lookup_text(subject), choice.metric,
+                    session, text, choice.metric,
                     source_name=choice.explicit_source,
                     grain=subject.period.grain, proposed=dict(subject.object_values), ambiguities=ambiguities)
                 if (ambiguities and subject.period.start and not investigation
@@ -1370,6 +1385,7 @@ async def _claim(session: AsyncSession, *, conversation: Any, question: str, dat
                         request["definition_ref"] = previous.request["definition_ref"]
         norm_depth = str(depth or "").strip().lower()
         if norm_depth == "auto" or (auto_route and norm_depth in ("", "fast")):
+            request["automatic_depth"] = True
             clean_depth, route_reason = classify_question_depth(
                 question,
                 requested_depth=norm_depth or "fast",
