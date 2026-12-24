@@ -447,8 +447,11 @@ async def recover():
         ids = list(await db.scalars(candidates))
     handled = []
     for jid in ids:
-        if await advance(jid, recovering=True):
-            handled.append("investigation:" + jid)
+        async with admit("diagnosis", wait=False) as ready:
+            if not ready:
+                break
+            if await advance(jid, recovering=True):
+                handled.append("investigation:" + jid)
         if len(handled) >= 3:
             break
     return handled

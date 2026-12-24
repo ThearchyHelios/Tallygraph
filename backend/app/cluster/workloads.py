@@ -107,28 +107,33 @@ class _Admission:
         self.owner = asyncio.current_task()
         self.stack = AsyncExitStack()
 
-    async def enter(self):
+    async def enter(self, *, wait=True):
         from app.cluster import slots
 
         cfg = limits(await slots.policy())[self.name]
-        await self.stack.enter_async_context(slots.hold_class(new_id(), PREFIX + self.name, cfg["priority"]))
+        granted = await self.stack.enter_async_context(
+            slots.hold_class(new_id(), PREFIX + self.name, cfg["priority"], wait=wait))
+        return granted is not None
 
 
 _current: ContextVar[_Admission | None] = ContextVar("admission", default=None)
 
 
 @asynccontextmanager
-async def admit(name: str | None) -> AsyncIterator[None]:
+async def admit(name: str | None, *, wait: bool = True) -> AsyncIterator[bool]:
+    """Scheduled work can decline to wait, leaving the durable item due for the next tick."""
     current = _current.get()
     if name is None or (current and current.owner is asyncio.current_task()):
-        yield
+        yield True
         return
     admission = _Admission(name)
     async with admission.stack:
-        await admission.enter()
+        if not await admission.enter(wait=wait):
+            yield False
+            return
         token = _current.set(admission)
         try:
-            yield
+            yield True
         finally:
             _current.reset(token)
 

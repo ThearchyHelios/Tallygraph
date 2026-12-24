@@ -387,7 +387,7 @@ async def hold(run_id: str, origin_kind: str | None) -> AsyncIterator[str]:
 
 
 @contextlib.asynccontextmanager
-async def hold_class(run_id: str, klass: str, priority: int) -> AsyncIterator[str]:
+async def hold_class(run_id: str, klass: str, priority: int, *, wait: bool = True) -> AsyncIterator[str | None]:
     holder = _Holder(run_id, asyncio.get_running_loop())
     _holders[run_id] = holder
     poll = POLL_S.get(settings.db_dialect, 5.0)
@@ -400,6 +400,9 @@ async def hold_class(run_id: str, klass: str, priority: int) -> AsyncIterator[st
             if got:
                 holder.queued = False
                 break
+            if not wait:
+                yield None
+                return
             if got is None:
                 holder.owner = await _request(run_id, klass, priority)
                 continue

@@ -921,17 +921,8 @@ async def claim_specific_observation(
     return res.rowcount == 1
 
 
-async def claim_pending_observations(
-    session: AsyncSession,
-    *,
-    worker_id: str | None = None,
-    lease_seconds: int = 120,
-    limit: int = 10,
-    now: datetime | None = None,
-) -> list[str]:
-    """Claim up to `limit` pending, due-retry, or lease-expired (crashed) observations atomically."""
-    ref_now = now or utcnow()
-    candidates = list(
+async def _pending_observations(session: AsyncSession, ref_now: datetime, limit: int) -> list[str]:
+    return list(
         (
             await session.execute(
                 select(MetricObservation.id)
@@ -951,11 +942,24 @@ async def claim_pending_observations(
                         ),
                     ),
                 )
-                .order_by(MetricObservation.observed_at.asc())
+                .order_by(MetricObservation.observed_at.asc(), MetricObservation.id)
                 .limit(limit)
             )
         ).scalars().all()
     )
+
+
+async def claim_pending_observations(
+    session: AsyncSession,
+    *,
+    worker_id: str | None = None,
+    lease_seconds: int = 120,
+    limit: int = 10,
+    now: datetime | None = None,
+) -> list[str]:
+    """Claim up to `limit` pending, due-retry, or lease-expired (crashed) observations atomically."""
+    ref_now = now or utcnow()
+    candidates = await _pending_observations(session, ref_now, limit)
     claimed_ids: list[str] = []
     for oid in candidates:
         if await claim_specific_observation(session, oid, worker_id=worker_id, lease_seconds=lease_seconds, now=ref_now):
@@ -1215,30 +1219,40 @@ async def monitoring_scheduler_tick(now: datetime | None = None) -> list[str]:
     async with SessionLocal() as session:
         due = (await session.execute(due_watches(ref_now))).all()
     for wid, version, revision, due_at in due:
-        claim = ScheduleClaim(wid, version, revision, new_id(), ref_now)
-        try:
-            if not await claim.acquire(due_at):
-                continue
-            await asyncio.wait_for(run_claim(claim, due_at, execute_watch_check), timeout=45.0)
-            handled.append(f"watch:{wid}")
-        except Exception:  # noqa: BLE001 - single watch error never halts scheduler loop
-            logger.exception("指标监控任务 %s 定时检查失败", wid)
+        async with admit("check", wait=False) as ready:
+            if not ready:
+                break
+            claim = ScheduleClaim(wid, version, revision, new_id(), ref_now)
             try:
-                await claim.fail()
-            except Exception:  # noqa: BLE001 - an expired lease will allow takeover
-                logger.exception("指标监控任务 %s 保存调度中断状态失败", wid)
+                if not await claim.acquire(due_at):
+                    continue
+                await asyncio.wait_for(run_claim(claim, due_at, execute_watch_check), timeout=45.0)
+                handled.append(f"watch:{wid}")
+            except Exception:  # noqa: BLE001 - single watch error never halts scheduler loop
+                logger.exception("指标监控任务 %s 定时检查失败", wid)
+                try:
+                    await claim.fail()
+                except Exception:  # noqa: BLE001 - an expired lease will allow takeover
+                    logger.exception("指标监控任务 %s 保存调度中断状态失败", wid)
 
     # 2. Consume a bounded page of matching data changes for active watch versions.
     handled.extend(await consume_data_events(ref_now, execute_watch_check))
 
-    # 3. Claim & process pending, retryable, or lease-expired observations (crash recovery!)
+    # Start each lease only when there is capacity. An observation waiting
+    # behind slow investigations must not consume an attempt or expire unseen.
     async with SessionLocal() as session:
-        claimed_obs_ids = await claim_pending_observations(session, now=ref_now, limit=5)
-    for oid in claimed_obs_ids:
+        candidates = await _pending_observations(session, ref_now, 5)
+    for oid in candidates:
         try:
-            async with SessionLocal() as session:
-                await process_claimed_observation(session, oid, now=ref_now)
-                handled.append(f"obs:{oid}")
+            async with admit("diagnosis", wait=False) as ready:
+                if not ready:
+                    break
+                async with SessionLocal() as session:
+                    start = now or utcnow()
+                    if not await claim_specific_observation(session, oid, now=start):
+                        continue
+                    await process_claimed_observation(session, oid, now=start)
+                    handled.append(f"obs:{oid}")
         except Exception:  # noqa: BLE001
             logger.exception("监控观察 %s 后台归因处理失败", oid)
 

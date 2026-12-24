@@ -14,6 +14,7 @@ from typing import Any
 
 from sqlalchemy import and_, func, or_, select, update
 
+from app.cluster.workloads import admit
 from app.db.base import SessionLocal, new_id
 from app.db.models_monitoring import MetricEventReceipt as Receipt, MetricWatch, MetricWatchVersion
 from app.db.models_triggers import TriggerEvent
@@ -121,42 +122,45 @@ async def consume_data_events(
 
     handled: list[str] = []
     for (vid, wid, version, period), events in groups.items():
-        token = new_id()
-        try:
-            owned = await _claim(vid, list(events), now, token)
-            if not owned:
-                continue
-            async with SessionLocal() as session:
-                if period != "":
-                    eid = next(eid for eid in events if eid in owned)
-                    await asyncio.wait_for(
-                        run_check(
-                            session,
-                            watch_id=wid,
-                            _expected_version=version,
-                            target_period=period,
-                            trigger_kind="data_event",
-                            trigger_ref=f"{events[eid]}:{eid}",
-                            as_of_dt=now,
-                            run_diagnosis_inline=False,
-                        ),
-                        timeout=45.0,
+        async with admit("check", wait=False) as ready:
+            if not ready:
+                break
+            token = new_id()
+            try:
+                owned = await _claim(vid, list(events), now, token)
+                if not owned:
+                    continue
+                async with SessionLocal() as session:
+                    if period != "":
+                        eid = next(eid for eid in events if eid in owned)
+                        await asyncio.wait_for(
+                            run_check(
+                                session,
+                                watch_id=wid,
+                                _expected_version=version,
+                                target_period=period,
+                                trigger_kind="data_event",
+                                trigger_ref=f"{events[eid]}:{eid}",
+                                as_of_dt=now,
+                                run_diagnosis_inline=False,
+                            ),
+                            timeout=45.0,
+                        )
+                    finished = await session.scalars(
+                        update(Receipt)
+                        .where(
+                            Receipt.watch_version_id == vid,
+                            Receipt.event_id.in_(owned),
+                            Receipt.token == token,
+                            Receipt.state == "claimed",
+                        )
+                        .values(state="completed" if period != "" else "invalid", lease_until=None)
+                        .returning(Receipt.event_id)
                     )
-                finished = await session.scalars(
-                    update(Receipt)
-                    .where(
-                        Receipt.watch_version_id == vid,
-                        Receipt.event_id.in_(owned),
-                        Receipt.token == token,
-                        Receipt.state == "claimed",
-                    )
-                    .values(state="completed" if period != "" else "invalid", lease_until=None)
-                    .returning(Receipt.event_id)
-                )
-                completed = set(finished)
-                await session.commit()
-                if period != "":
-                    handled.extend(f"event:{wid}:{eid[:6]}" for eid in events if eid in completed)
-        except Exception:  # noqa: BLE001 - lease expiry retries only this group
-            logger.exception("指标监控任务 %s 数据更新触发检查失败，租约到期后重试", wid)
+                    completed = set(finished)
+                    await session.commit()
+                    if period != "":
+                        handled.extend(f"event:{wid}:{eid[:6]}" for eid in events if eid in completed)
+            except Exception:  # noqa: BLE001 - lease expiry retries only this group
+                logger.exception("指标监控任务 %s 数据更新触发检查失败，租约到期后重试", wid)
     return handled
