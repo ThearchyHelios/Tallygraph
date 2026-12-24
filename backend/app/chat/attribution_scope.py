@@ -26,6 +26,7 @@ class Comparison:
     target: str = ""
     reason: str = ""
     bindings: dict[str, MetricBinding] = field(default_factory=dict, repr=False, compare=False)
+    local_filters: dict[str, dict] = field(default_factory=dict, repr=False, compare=False)
     snapshots: tuple[dict, ...] = field(default=(), repr=False, compare=False)
 
     def choose(self, key: str | None) -> dict | None:
@@ -76,7 +77,9 @@ def _periods(scope: dict) -> Comparison:
 
 
 async def comparison(session: AsyncSession, turn: Any) -> Comparison | None:
+    from app.chat.answer_scope import local_filters
     from app.core.artifact_store import load
+    from app.data.entities import list_entities
 
     if not getattr(turn, "id", None):
         return None
@@ -114,6 +117,8 @@ async def comparison(session: AsyncSession, turn: Any) -> Comparison | None:
     expected = {item["metric_key"]: item for item in scope.get("metrics") or (scope,)}
     seen = set()
     snapshots = []
+    filters = {}
+    entities = None
     for query in record.query_records:
         snapshot = load(query["artifact"])
         actual = snapshot.get(OPTION) or {}
@@ -122,8 +127,15 @@ async def comparison(session: AsyncSession, turn: Any) -> Comparison | None:
             return Comparison(reason=UNAVAILABLE)
         if expected_receipts is not None and snapshot.get(RECEIPT) != expected_receipts[key]:
             return Comparison(reason=UNAVAILABLE)
+        if actual.get("metric_filters") or actual.get("metric_group"):
+            if entities is None:
+                entities = await list_entities(session)
+            try:
+                filters[key] = local_filters(bindings[key], actual, snapshot, entities)
+            except (ValueError, TypeError, KeyError, IndexError, OSError):
+                return Comparison(reason=UNAVAILABLE)
         seen.add(key)
         snapshots.append(snapshot)
     if seen != set(expected):
         return Comparison(reason=UNAVAILABLE)
-    return replace(periods(scope), bindings=bindings, snapshots=tuple(snapshots))
+    return replace(periods(scope), bindings=bindings, snapshots=tuple(snapshots), local_filters=filters)
