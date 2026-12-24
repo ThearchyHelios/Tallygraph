@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import calendar
 from collections import deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 import json
@@ -193,7 +193,8 @@ async def build_attribution_ontology(
     from sqlalchemy import select
 
     from app.data.entities import confirmed_event_bindings, confirmed_relations, list_entities
-    from app.data.semantic_metrics import confirmed_metric_links, list_metrics
+    from app.data.semantic_metrics import confirmed_metric_links
+    from app.db.models_metrics import SemanticMetric
     from app.db.models import DataSource
 
     ont = AttributionOntology()
@@ -209,7 +210,9 @@ async def build_attribution_ontology(
         ont.sources_by_id[ds.id] = ds
         ont.sources_by_name[ds.name.strip().lower()] = ds
 
-    m_rows = await list_metrics(db, status="enabled")
+    m_rows = await db.scalars(select(SemanticMetric).where(
+        SemanticMetric.status == "enabled", SemanticMetric.source_id.in_(ont.sources_by_id),
+    ).order_by(SemanticMetric.updated_at.desc(), SemanticMetric.key))
     pending_cnt = 0
     for m in m_rows:
         db.expunge(m)
@@ -1206,6 +1209,7 @@ async def run_autonomous_attribution(
     timezone_name: str = "Asia/Shanghai",
     restricted: bool = False,
     on_stage: Callable[[str], None] | None = None,
+    validate_inputs: Callable[[Any, AttributionOntology], Awaitable[None]] | None = None,
     factor_queries: dict[tuple[str, str, str], dict[str, float]] | None = None,
     physical_bounds: tuple[float, float] | None = None,
 ) -> dict[str, Any]:
@@ -1242,18 +1246,17 @@ async def run_autonomous_attribution(
             allow_proposed=allow_proposed,
             allowed_source_ids=allowed_source_ids,
         )
+        if validate_inputs is not None:
+            await validate_inputs(db, ont)
 
     clean_mkey = str(metric_key or "").strip().lower()
     root_metric = ont.metrics_by_key.get(clean_mkey)
+    if root_metric is None and validate_inputs is None:
+        # Standalone requests may use a unique business name. Formal selections are exact keys.
+        matches = [m for m in ont.metrics_by_key.values() if (m.name or "").strip().lower() == clean_mkey]
+        root_metric = matches[0] if len(matches) == 1 else None
     if root_metric is None:
-        # 支持按名称模糊精确匹配
-        root_metric = next(
-            (m for m in ont.metrics_by_key.values() if (m.name or "").strip().lower() == clean_mkey),
-            None,
-        )
-    if root_metric is None:
-        avail = ", ".join(sorted(ont.metrics_by_key.keys())[:20]) or "无已启用指标"
-        raise ValueError(f"找不到受管语义指标 `{metric_key}`（可用指标：{avail}）")
+        raise ValueError("未能唯一确定可用的归因指标，请重新选择已授权的口径。")
 
     root_ds = ont.sources_by_id.get(root_metric.source_id)
     if root_ds is None:
@@ -1579,9 +1582,9 @@ async def run_autonomous_attribution(
     for _depth in range(2):
         cur_links = [
             lk for lk in ont.metric_links.get(focal_metric.key.lower(), [])
-            if lk.get("kind") == "factor" and lk.get("target_metric_key") in ont.metrics_by_key
+            if lk.get("kind") == "factor"
         ]
-        if len(cur_links) < 2:
+        if len(cur_links) < 2 or any(lk.get("target_metric_key") not in ont.metrics_by_key for lk in cur_links):
             break
         from app.monitoring.drilldown import check_factor_links_applicable_scope
         from app.monitoring.subjects import resolve_canonical_object_scope

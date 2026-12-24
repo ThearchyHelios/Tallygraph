@@ -20,6 +20,12 @@ RECEIPT = "published_metric_binding"
 STALE = "指标口径已变更或未启用，请重新确认。"
 
 
+class AccessDenied(PermissionError):
+    def __init__(self, denied_count: int = 1):
+        super().__init__("没有权限读取所选指标，请核对应用或数据源授权。")
+        self.denied_count = denied_count
+
+
 class MetricUnavailable(ValueError):
     """The selection cannot be fulfilled by this exact live definition."""
 
@@ -66,7 +72,7 @@ async def execution_access(
 
 def require_source(metric: SemanticMetric, permitted_source_ids: set[str] | None) -> None:
     if permitted_source_ids is not None and metric.source_id not in permitted_source_ids:
-        raise PermissionError("没有权限读取所选指标，请核对应用或数据源授权。")
+        raise AccessDenied()
 
 
 async def live_metrics(
@@ -97,9 +103,12 @@ async def live_metrics(
         rows = matched
     elif len(rows) != len(set(keys)):
         raise MetricUnavailable(STALE)
+    if permitted_source_ids is not None:
+        denied = sum(row.source_id not in permitted_source_ids for row, _ in rows)
+        if denied:
+            raise AccessDenied(denied)
     result = {}
     for row, source in rows:
-        require_source(row, permitted_source_ids)
         if row.status != "enabled":
             raise MetricUnavailable(STALE)
         if not source or not source.enabled:

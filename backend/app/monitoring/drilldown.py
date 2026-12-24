@@ -17,7 +17,6 @@ from app.analysis.decompose import lmdi as calc_lmdi, ratio_effects
 from app.data.engine import QueryLimits, run_query
 from app.data.guard import check as guard_check
 from app.data.semantic_metrics import (
-    MetricNotFound,
     _date_bucket_expr,
     _format_col_ref,
     _format_table_ref,
@@ -25,10 +24,10 @@ from app.data.semantic_metrics import (
     _validate_column_identifier,
     compile_metric_sql,
     confirmed_metric_links,
-    get_metric,
     infer_aggregation_type,
 )
 from app.db.models import DataSource
+from app.semantics.execution import AccessDenied, MetricUnavailable, live_metrics
 from app.db.models_metrics import SemanticMetric
 from app.monitoring.claims import _r2, _r4, _sign_dir
 from app.monitoring.quality import DEFAULT_TOLERANCE_PP, ReconciliationSpec, _parse_period_span
@@ -228,21 +227,19 @@ async def verify_factor_decomposition(
 
     children: list[tuple[SemanticMetric, DataSource, str, str]] = []
     unauthorized_skipped = 0
-    for lk in links:
-        tkey = str(lk.get("target_metric_key") or "")
-        role = str(lk.get("role") or "multiplier")
-        lk_status = str(lk.get("status") or "confirmed")
-        try:
-            cm = await get_metric(session, tkey)
-        except MetricNotFound:
-            continue
-        if permitted_source_ids is not None and cm.source_id not in permitted_source_ids:
-            unauthorized_skipped += 1
-            continue
-        cm_ds = await session.get(DataSource, cm.source_id)
-        if cm_ds is None or not cm_ds.enabled:
-            continue
-        children.append((cm, cm_ds, role, lk_status))
+    keys = [str(link.get("target_metric_key") or "") for link in links]
+    try:
+        metrics = await live_metrics(session, keys, permitted_source_ids=permitted_source_ids)
+    except AccessDenied as exc:
+        unauthorized_skipped = exc.denied_count
+    except MetricUnavailable:
+        # A partial formula cannot establish closure even when its remaining inputs happen to add up.
+        pass
+    else:
+        for key, link in zip(keys, links, strict=True):
+            child = metrics[key]
+            children.append((child.metric, child.source, str(link.get("role") or "multiplier"),
+                             str(link.get("status") or "confirmed")))
 
     if len(children) < 2:
         return {
@@ -257,7 +254,7 @@ async def verify_factor_decomposition(
             "note": (
                 "部分构成因子数据源未对当前主体授权，已停在可验证父层。"
                 if unauthorized_skipped
-                else "有效构成因子少于 2 个，无法执行闭合拆解。"
+                else "构成因子不足或已失效，无法执行闭合拆解。"
             ),
         }
 

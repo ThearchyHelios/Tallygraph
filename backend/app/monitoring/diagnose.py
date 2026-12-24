@@ -41,8 +41,8 @@ from app.monitoring.claims import (
     validate_narrative_claims,
 )
 from app.monitoring.narrative import project_proposal
-from app.semantics.execution import RECEIPT, MetricUnavailable, execution_access, live_metrics, require_source
-from app.semantics.publication import check_calendars, published_context as published_watch_context
+from app.semantics.execution import RECEIPT, MetricBinding, MetricUnavailable, execution_access, live_metrics, require_source
+from app.semantics.publication import check_calendars, published_context as published_watch_context, published_contexts
 from app.monitoring.ai_runtime import generate_ai_assisted_narrative, resolve_monitoring_llm
 from app.providers.usage import Meter
 from app.monitoring.drilldown import (
@@ -593,6 +593,43 @@ async def _diagnose(session: AsyncSession, req: DiagnosisRequest) -> dict[str, A
                 if not has_trusted_gate:
                     comparison_kind = "designated_comparison"
 
+        async def validate_inputs(db, ontology):
+            # The harness opens its own session after reconciliation. Authorize this exact graph
+            # before the first source query, including its auxiliary event and factor sources.
+            _, _, refreshed = await execution_access(
+                db, req.principal, require_explicit=req.origin_kind != "chat_turn",
+                source_grants=authorized_metric_source_ids,
+            )
+            if refreshed is not None and not set(ontology.sources_by_id).issubset(refreshed):
+                raise PermissionError("数据来源授权已变化，请重新核对。")
+            current = ontology.metrics_by_key.get(req.metric_key)
+            if current is None or current.source_id not in ontology.sources_by_id:
+                raise MetricUnavailable("归因口径或数据来源已失效，请重新选择。")
+            references = await metric_references(db, [current])
+            current_calendar = published if req.frozen_calendar is not None else await published_watch_context(db, current)
+            actual = MetricBinding(current, ontology.sources_by_id[current.source_id],
+                                   references[current.key], current_calendar)
+            if actual.receipt() != verified:
+                raise MetricUnavailable("归因口径或数据来源已变化，请重新核对。")
+            # The analysis follows two levels of factors. An unauthorized child stays absent.
+            visited, pending = {current.key}, {current.key}
+            for _ in range(2):
+                pending = {
+                    link["target_metric_key"] for key in pending for link in ontology.metric_links.get(key, ())
+                    if link.get("kind") in {"factor", "upstream_driver"}
+                    and link.get("target_metric_key") in ontology.metrics_by_key
+                } - visited
+                visited.update(pending)
+            if len(visited) > 1:
+                children = [ontology.metrics_by_key[key] for key in visited if key != current.key]
+                calendars = await published_contexts(db, children)
+                # A same-source operand with no calendar is queried on its parent's exact dates.
+                # A separately published calendar (or a different source) needs an explicit match.
+                declared = [calendars[m.key] for m in children if m.source_id != current.source_id
+                            or any(k in calendars[m.key] for k in ("timezone", "calendar_ref", "rule"))]
+                if declared:
+                    check_calendars([current_calendar, *declared])
+
         factor_queries: dict[tuple[str, str, str], dict[str, float]] = {}
         tree = await ledger.run(
             "attribution", run_autonomous_attribution,
@@ -604,6 +641,7 @@ async def _diagnose(session: AsyncSession, req: DiagnosisRequest) -> dict[str, A
             time_grain=eff_grain,
             max_object_hops=max(0, min(int(req.max_object_hops), 3, budget.max_hops if ledger.enabled else 3)),
             on_stage=ledger.enter_stage,
+            validate_inputs=validate_inputs,
             factor_queries=factor_queries,
             physical_bounds=spec_obj.physical_bounds if spec_obj else None,
             force_drill=effective_force_drill,
