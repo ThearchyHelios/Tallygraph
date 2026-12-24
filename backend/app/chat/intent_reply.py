@@ -15,8 +15,8 @@ _UNCERTAIN = "还不能确认要改哪些条件，已保留上一次查询。请
 _EXPIRED = "上次的查询范围无法继续使用，请重新写明指标、对象和日期。"
 _PREFIX = re.compile(r"^(?:那(?:么)?|请|再|我想|帮我|换(?:成|到)|改(?:成|为)|只看|看(?:看|一下)?|查(?:一下)?|如果是|用|[，,\s])+")
 _SUFFIX = re.compile(r"(?:的话|呢|怎么样|如何|是多少|多少|吧|啊|呀|了|[？?。，,！!\s])+$")
-_UNDO = re.compile(r"(?:请|帮我)?(?:再)?(?:撤销|撤回|取消)(?:上一次|上次|刚才的?|一次)?(?:修改|改动|操作)?|回到(?:上一次|上次|上一问|之前)(?:的条件)?")
-_RESET = re.compile(r"(?:请|帮我)?(?:重新开始|换个话题|清空(?:对话)?上下文|开始新问题|不再沿用上次条件)")
+_UNDO = re.compile(r"(?:请|帮我)?(?:再)?(?:撤销|撤回|取消)(?:上一次|上次|这次|刚才的?|一次)?(?:修改|改动|操作)?|回到(?:上一次|上次|上一问|之前)(?:的条件)?")
+_RESET = re.compile(r"(?:请|帮我)?(?:重新开始|换个话题|清空(?:对话)?上下文|开始新问题|不再沿用(?:上次)?条件)")
 _CLEAR = re.compile(r"(?:取消|移除|清除|清空|不限(?:制)?|所有|全部)(.*?)(?:的?筛选(?:条件)?|的?限制)?")
 _ALL = {"所有筛选", "全部筛选", "全部筛选条件", "所有筛选条件", "筛选条件", "筛选"}
 _EXCLUDE = re.compile(r"(?:去掉|不含|不包含|排除|剔除|不算|不计入|不包括)(.+)")
@@ -182,14 +182,20 @@ def _repeated_measure(prior, named, text, reading):
     # “12月21日实收金额呢” repeats the metric but still refers to the same store.
     # A complete, standalone question starts a separate chain.
     if (not named.metric or named.metric.id != prior.metric.id or prior.subject.members
-            or named.explicit_source or not (reading and reading.kind == "reply"
-            or re.match(r"那|改成|换成|还是|继续", text) or text.rstrip("？?。 ").endswith("呢"))):
+            or named.explicit_source):
+        return ""
+    explicit = re.match(r"那|改成|换成|还是|继续", text) or text.rstrip("？?。 ").endswith("呢")
+    if not explicit and not (reading and reading.kind == "reply"):
         return ""
     for term in sorted([prior.metric.name, *(prior.metric.aliases or [])], key=len, reverse=True):
         hits = list(metric_choice._occurrences(text.casefold(), term))
         if len(hits) == 1:
             hit = hits[0]
             rest = text[:hit.start()].rstrip().removesuffix("的") + " " + text[hit.end():]
+            # A model can call a fresh, dated total a reply simply because the
+            # metric is repeated. Never carry an old filter into that total.
+            if not explicit and period._TOKEN.search(rest) and re.search(r"多少[？?。 ]*$", text):
+                return ""
             rest = _SUFFIX.sub("", _PREFIX.sub("", rest.strip())).strip()
             if rest and not period._multi_period(rest):
                 return rest

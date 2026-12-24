@@ -46,17 +46,17 @@ async def test_change_two_conditions_then_retry_clear_and_undo(iso_env, daily_ob
     await _check(session, recovered, 22, "高新城", value)
     cleared = await ask(f"不限制{label}了", follow=True)
     await _check(session, cleared, 22, None, {"门店": 249, "网点": 3, "工厂": 83}[label])
-    undone = await ask("撤销上一次修改", follow=True)
+    undone = await ask("撤销这次修改" if label == "门店" else "撤销上一次修改", follow=True)
     await _check(session, undone, 22, "高新城", value)
     earlier = await ask("再撤销一次", follow=True)
     await _check(session, earlier, 22, "1051", 1 if label == "网点" else 97)
-    reset = await ask("重新开始", follow=True)
+    reset = await ask("不再沿用条件" if label == "网点" else "重新开始", follow=True)
     await _assert_asked(reset)
     await _assert_asked(await ask("那1050呢？", follow=True))
 
 
 @pytest.mark.parametrize("daily_objects", SCENES, indirect=True)
-async def test_explicit_new_day_uses_current_clock_but_preserves_the_confirmed_scope(iso_env, daily_objects):
+async def test_explicit_new_day_uses_current_clock_but_preserves_the_confirmed_scope(iso_env, daily_objects, monkeypatch):
     session, *_ = iso_env
     ask, label, metric, value = daily_objects
     one = 1 if label == "网点" else 92
@@ -66,6 +66,12 @@ async def test_explicit_new_day_uses_current_clock_but_preserves_the_confirmed_s
     await _check(session, tomorrow, 22, "1050", value)
     repeated = await ask(f"12月21日的{metric}呢？", follow=True)
     await _check(session, repeated, 21, "1050", one)
+    if not os.getenv("AGENTLAB_WATCH_LIVE_MODEL"):
+        from app.chat import intent
+
+        async def mistaken_reply(*args, **kwargs):
+            return intent.Reading(kind="reply", date_text="12月22日"), {}
+        monkeypatch.setattr(intent, "read", mistaken_reply)
     complete = await ask(f"12月22日的{metric}一共多少？", follow=True)
     await _check(session, complete, 22, None, {"门店": 249, "网点": 3, "工厂": 83}[label])
     assert "businessEdit" not in complete["meta"]
