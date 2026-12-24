@@ -196,6 +196,14 @@ async def run_metric_query(
             if issue:
                 return f"查询失败：无法验证指标模板的业务范围。{issue}"
 
+        if scope and scope.get("comparison"):
+            from app.chat.intent_comparison import statement
+
+            compared = statement(sql, scope, ds.kind)
+            if not compared:
+                return "查询失败：无法确认两期采用同一指标和统计粒度，请分别核对。"
+            sql = compared
+
         sub_ctx = ctx
         if sub_ctx.data_versions is Versions.UNSET and not sub_ctx.run_id:
             # 工具试用等非运行上下文默认读当前版本

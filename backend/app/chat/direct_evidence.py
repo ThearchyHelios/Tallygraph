@@ -1268,7 +1268,8 @@ def period_answer(scope: Mapping[str, Any], catalog: dict[str, Any], masks: dict
         actual = {"metric_name": measure["label"], "unit": measure.get("unit")}
     start, end, grain = scope["start"], scope["end"], scope["grain"]
     parts = 1 if grain == "total" else 2
-    if len(info.columns) != parts:
+    comparing = bool(scope.get("comparison"))
+    if len(info.columns) != (3 if comparing else parts):
         return unverified
     label = re.sub(r"[^\w \-（）()·]", "", actual["metric_name"]) or "指标"
     unit = re.sub(r"[^\w%‰/]", "", (actual.get("unit") or "").replace("％", "%"))
@@ -1284,9 +1285,9 @@ def period_answer(scope: Mapping[str, Any], catalog: dict[str, Any], masks: dict
         return header + "结果受权限保护。"
     if info.truncated or (parts == 1 and len(info.rows) > 1):
         return header + "未能获取完整结果，请缩小范围后重试。"
-    if not info.rows or not any(row and row[-1] is not None for row in info.rows):
+    if not comparing and (not info.rows or not any(row and row[-1] is not None for row in info.rows)):
         return header + "暂无数据。"
-    column = info.columns[-1]
+    column = info.columns[1] if comparing else info.columns[-1]
     if not re.fullmatch(r"[\w\u4e00-\u9fff]+", column):
         return unverified
 
@@ -1325,6 +1326,10 @@ def period_answer(scope: Mapping[str, Any], catalog: dict[str, Any], masks: dict
             conversion, unit = "|pct", ""
         elif scaled is None:
             unit = "（百分比刻度未确认，展示原值）"
+
+    if comparing:
+        from app.chat.intent_comparison import answer
+        return answer(scope, info, gaps, header, unit, conversion)
 
     def value(index: int) -> str:
         if info.rows[index][-1] is None:

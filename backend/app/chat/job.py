@@ -652,6 +652,22 @@ class ChatTurnExecution(runtime.JobRun):
                 p = subject.period
                 driver.subject, driver.period, driver.question_scope = subject, p, meaning.bounds(p)
                 has_context = p.reason or driver.question_scope or p.grain or subject.selected or subject.candidates
+            pair = None
+            if choice.metric and subject.calendar_day and subject.intent_kind == "compare":
+                from datetime import date
+                from app.chat import intent_comparison
+
+                pair = intent_comparison.read(subject.question, date.fromisoformat(subject.calendar_day))
+                if not pair:
+                    driver.turn.path = "asked"
+                    driver.turn.asked = {"question": "请写明要比较的两个相邻日期、完整周或完整月，例如昨天比前天相差多少。",
+                                         "options": []}
+                    return True
+                p = pair.period
+                subject = replace(subject, period=p)
+                driver.subject, driver.period = subject, p
+                driver.question_scope = {**meaning.bounds(p), **pair.scope}
+                has_context = True
             if choice.metric and choice.metric.date_column and not p.grain and metric_choice.bare_lookup(
                     subject.question, choice.metric):
                 subject = replace(subject, period=replace(p, grain="total"))
@@ -680,7 +696,9 @@ class ChatTurnExecution(runtime.JobRun):
             if choice.metric and subject.period.grain and not subject.period.reason:
                 ambiguities = []
                 text = investigation or metric_choice.lookup_text(subject)
-                if subject.intent_kind in ("lookup", "trend"):
+                if pair:
+                    text = intent.wording(pair.lookup_text)
+                elif subject.intent_kind in ("lookup", "trend"):
                     text = intent.wording(text)
                 filters, error = await metric_choice.segment(
                     session, text, choice.metric,

@@ -94,6 +94,8 @@ class Subject:
             return self
         if self.published_choice:
             return self if period_reply(text) else None
+        if self.intent_kind == "compare" and period_reply(text):
+            return Subject(answer, Period(reason="这次要比较哪两个期间？请一起写明指标和两个期间。"))
         if self.published_selected:
             # A published card binds its own dates. Never silently reuse the old window.
             if period_reply(text):

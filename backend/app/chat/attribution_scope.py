@@ -38,6 +38,18 @@ class Comparison:
 
 
 def periods(scope: dict) -> Comparison:
+    result = _periods(scope)
+    if pair := scope.get("comparison"):
+        if result.reason or not isinstance(pair, dict):
+            return Comparison(reason=UNAVAILABLE)
+        if pair == {"base": result.target, "target": result.base}:
+            return replace(result, base=result.target, target=result.base)
+        if pair != {"base": result.base, "target": result.target}:
+            return Comparison(reason=UNAVAILABLE)
+    return result
+
+
+def _periods(scope: dict) -> Comparison:
     grain = scope.get("grain")
     members = tuple(scope.get("metrics") or (scope,))
     if scope.get("start") and scope.get("end"):
