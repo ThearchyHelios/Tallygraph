@@ -53,3 +53,41 @@ async def test_change_two_conditions_then_retry_clear_and_undo(iso_env, daily_ob
     reset = await ask("重新开始", follow=True)
     await _assert_asked(reset)
     await _assert_asked(await ask("那1050呢？", follow=True))
+
+
+@pytest.mark.parametrize("daily_objects", SCENES, indirect=True)
+async def test_explicit_new_day_uses_current_clock_but_preserves_the_confirmed_scope(iso_env, daily_objects):
+    session, *_ = iso_env
+    ask, label, metric, value = daily_objects
+    one = 1 if label == "网点" else 92
+    first = await ask(f"1050{label}今天的{metric}是多少？", as_of="2026-12-21")
+    await _check(session, first, 21, "1050", one)
+    tomorrow = await ask("那今天呢？", follow=True, as_of="2026-12-22")
+    await _check(session, tomorrow, 22, "1050", value)
+    repeated = await ask(f"12月21日的{metric}呢？", follow=True)
+    await _check(session, repeated, 21, "1050", one)
+    complete = await ask(f"12月22日的{metric}一共多少？", follow=True)
+    await _check(session, complete, 22, None, {"门店": 249, "网点": 3, "工厂": 83}[label])
+    assert "businessEdit" not in complete["meta"]
+
+
+@pytest.mark.parametrize("daily_objects", SCENES, indirect=True)
+async def test_stale_question_cannot_become_an_unrestricted_exploration(iso_env, daily_objects, monkeypatch):
+    from app.chat import intent
+    from app.db.models_metrics import SemanticMetric
+
+    session, *_ = iso_env
+    ask, label, metric, value = daily_objects
+    original = await ask(f"1050{label}12月22日的{metric}是多少？")
+    await _check(session, original, 22, "1050", value)
+    definition = await session.scalar(select(SemanticMetric).filter_by(key="reported_value"))
+    definition.version += 1
+    await session.commit()
+    if not os.getenv("AGENTLAB_WATCH_LIVE_MODEL"):
+        async def no_context(*args, **kwargs):
+            return intent.Reading(kind="lookup"), {}
+        monkeypatch.setattr(intent, "read", no_context)
+    for text in (f"那1051{label}呢？", f"去掉1050{label}呢？", f"按{label}分组呢？"):
+        stale = await ask(text, follow=True)
+        await _assert_asked(stale)
+        assert "重新" in stale["answer"]

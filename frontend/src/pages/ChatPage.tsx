@@ -463,6 +463,19 @@ export function ChatPage() {
           return (
             <>
               {doneWithRun && !showAnswerFirst(turn) && <AnswerScope turn={turn} />}
+              {doneWithRun && t.id === lastId && !trashed && (turn.meta?.questionScope?.metric_name || turn.meta?.questionScope?.metrics?.length) && (
+                <div role="group" aria-label="后续提问" className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-dim">
+                  <span>可直接说要换的条件</span>
+                  {turn.meta?.businessEdit?.canUndo && (
+                    <button type="button" className="text-accent hover:underline disabled:opacity-50"
+                      disabled={!!busy || !!blocked || !!draft.trim() || !!chosen}
+                      onClick={() => void send('撤销上一次修改', undefined, true)}>撤销这次修改</button>
+                  )}
+                  <button type="button" className="hover:underline disabled:opacity-50"
+                    disabled={!!busy || !!blocked || !!draft.trim() || !!chosen}
+                    onClick={() => void send('重新开始', undefined, true)}>不再沿用条件</button>
+                </div>
+              )}
               {doneWithRun && <LedgerTurn runId={turn.run!.id} runClass={turn.run!.run_class} done readOnly={!!trashed} />}
               {canAttr && (
                 <ChatTurnAttributionBar
@@ -1033,6 +1046,12 @@ function AnswerScope({ turn }: { turn: ChatTurn }) {
   return (
     <div aria-label="本次统计条件" data-answer-scope="" className="mt-3 flex flex-wrap gap-x-3 gap-y-1 rounded-md bg-bg px-3 py-2 text-xs leading-5 text-dim [overflow-wrap:anywhere]">
       <span className="font-medium text-fg">本次计算</span>
+      {turn.meta?.businessEdit && (
+        <span data-business-edit="" className="font-medium text-fg">
+          {turn.meta.businessEdit.restored ? '已恢复上次条件' :
+            turn.meta.businessEdit.changes?.length ? '本次调整了' + turn.meta.businessEdit.changes.join('、') : '沿用上次条件'}
+        </span>
+      )}
       {selected ? (
         <span data-answer-metric="">
           {selected.name} · {definitionLabel(selected)}
@@ -1048,7 +1067,7 @@ function AnswerScope({ turn }: { turn: ChatTurn }) {
         <span data-answer-metric="" key={i}>{m.metric_name} · 版本 {m.metric_version}{m.unit && ` · 单位 ${m.unit}`}</span>
       )}
       {!!applied?.objects?.length && <span data-answer-objects="">{applied.objects.join('、')}</span>}
-      {applied?.start && applied.end && <span>{applied.start === applied.end ? applied.start : `${applied.start} 至 ${applied.end}`}</span>}
+      {applied?.start && applied.end && !applied.comparison && <span>{applied.start === applied.end ? applied.start : `${applied.start} 至 ${applied.end}`}</span>}
       {applied?.undated ? <span>未限定日期</span> : applied?.group_label
         ? <span>按{applied.group_label}分组</span>
         : applied?.comparison

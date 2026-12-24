@@ -198,6 +198,7 @@ async def extract_conversation_context(
     before_seq: int | None = None,
     *,
     limit: int = 3,
+    after_seq: int | None = None,
 ) -> str:
     """提取当前对话最近 `limit`（默认 3）轮的前序问题、答案摘要及语义预命中锚点。
 
@@ -214,6 +215,8 @@ async def extract_conversation_context(
     )
     if before_seq is not None:
         stmt = stmt.where(ConversationTurn.seq < int(before_seq))
+    if after_seq is not None:
+        stmt = stmt.where(ConversationTurn.seq > after_seq)
     stmt = stmt.order_by(ConversationTurn.seq.desc()).limit(safe_limit)
 
     rows = list((await session.execute(stmt)).scalars().all())

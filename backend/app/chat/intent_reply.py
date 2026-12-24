@@ -33,6 +33,7 @@ class Prior:
     turn_id: str
     labels: dict
     undo: bool = False
+    today: date | None = None
 
     @property
     def label(self):
@@ -48,7 +49,10 @@ def undo(text):
 
 
 def _eligible(job, execution, sources):
-    return (job and job.actor == execution.actor and job.conversation_id == execution.conversation_id
+    from app.api.deps import current_principal
+
+    return (job and (job.principal or {}).get("user_id") == current_principal().user_id
+            and job.actor == execution.actor and job.conversation_id == execution.conversation_id
             and job.status == "succeeded" and job.run_id and job.request.get("business")
             and job.request.get(BINDINGS)
             and {item["id"] for item in job.request.get("scope") or []} == set(sources))
@@ -96,7 +100,9 @@ async def previous(execution, sources, text):
                    "可用维度": list(filter(None, labels.values()))[:16]}
         if len(filters) == 1:
             context["可更换对象"] = labels[next(iter(filters))]
-        return Prior(subject, context, scope, job.request, metric, job.id, labels, undo(text))
+        calendar = verified.bindings[metric.key].context or {}
+        today = meaning.calendar_day(execution.request.get("anchor_ms"), calendar)
+        return Prior(subject, context, scope, job.request, metric, job.id, labels, undo(text), today)
 
 
 def _compose(prior, p, filters, group):
@@ -138,7 +144,10 @@ async def amend(prior: Prior | None, question, reading, sources):
     async with SessionLocal() as session:
         named = await metric_choice.choose(session, question, sources)
         if named.metric or named.multiple or named.question:
-            return await _switch(session, prior, named, question)
+            rest = _repeated_measure(prior, named, question, reading)
+            if not rest:
+                return await _switch(session, prior, named, question)
+            question = rest
         if prior.scope.get("comparison"):
             single = intent_compare_edit.for_edit(prior)
             if not single:
@@ -152,6 +161,24 @@ async def amend(prior: Prior | None, question, reading, sources):
         if intent_compare_reply.candidate(question):
             return intent_compare_reply.amend(prior, question, reading)
         return await _edit(session, prior, question, reading)
+
+
+def _repeated_measure(prior, named, text, reading):
+    # “12月21日实收金额呢” repeats the metric but still refers to the same store.
+    # A complete, standalone question starts a separate chain.
+    if (not named.metric or named.metric.id != prior.metric.id or prior.subject.members
+            or named.explicit_source or not (reading and reading.kind == "reply"
+            or re.match(r"那|改成|换成|还是|继续", text) or text.rstrip("？?。 ").endswith("呢"))):
+        return ""
+    for term in sorted([prior.metric.name, *(prior.metric.aliases or [])], key=len, reverse=True):
+        hits = list(metric_choice._occurrences(text.casefold(), term))
+        if len(hits) == 1:
+            hit = hits[0]
+            rest = text[:hit.start()].rstrip().removesuffix("的") + " " + text[hit.end():]
+            rest = _SUFFIX.sub("", _PREFIX.sub("", rest.strip())).strip()
+            if rest and not period._multi_period(rest):
+                return rest
+    return ""
 
 
 async def _switch(session, prior, choice, question):
@@ -197,7 +224,7 @@ async def _switch(session, prior, choice, question):
 
 async def _edit(session, prior, question, reading):
     original = prior.subject
-    day = date.fromisoformat(original.calendar_day) if original.calendar_day else meaning.business_day()
+    day = prior.today or meaning.business_day()
     p = original.period
     filters = dict(prior.scope.get("metric_filters") or {})
     group = prior.scope.get("metric_group")
@@ -227,6 +254,7 @@ async def _edit(session, prior, question, reading):
     if bool(edit.start) != bool(edit.end):
         return None, _UNCERTAIN
     if has_window:
+        prior = replace(prior, subject=replace(original, calendar_day=day.isoformat()))
         p = replace(p, start=edit.start, end=edit.end)
     if edit.grain:
         p = replace(p, grain=edit.grain)
@@ -274,5 +302,32 @@ async def _registered(session, metric, key):
 def unbound_reply(text, reading):
     raw = _SUFFIX.sub("", _PREFIX.sub("", text)).strip()
     return bool((reading and reading.kind == "reply")
+                or re.match(r"(?:那(?:么)?)?(?:换成|改成|改为|去掉|排除|不含|剔除|只看|不限|取消|按.+(?:分组|拆开))", text)
+                or (text.rstrip("？?。 ").endswith("呢") and not (reading and reading.metric_text))
                 or object_filters._CODE.fullmatch(raw.casefold())
                 or (raw and period.period_reply(text)))
+
+
+def changes(prior, updated):
+    """Name changed fields only. Their confirmed business values are already in questionScope."""
+    before = prior.subject
+    changes = []
+    if before.selected != updated.selected or before.members != updated.members:
+        changes.append("指标")
+    if (before.period.start, before.period.end) != (updated.period.start, updated.period.end):
+        changes.append("日期")
+    if before.period.grain != updated.period.grain:
+        changes.append("粒度")
+    old = prior.scope.get("metric_filters") or {}
+    if before.members:
+        old = {prior.labels[k]: v for k, v in old.items()}
+    if dict(updated.object_values) != old or before.exclusions != updated.exclusions:
+        changes.append("筛选")
+    if prior.scope.get("group_label") or updated.intent_kind == "breakdown":
+        if (updated.intent_kind != "breakdown" or not prior.scope.get("group_label")
+                or f"按{prior.scope['group_label']}分组" not in updated.question):
+            changes.append("分组")
+    if before.comparison_reply != updated.comparison_reply or (
+            bool(prior.scope.get("comparison")) != (updated.intent_kind == "compare")):
+        changes.append("比较期间")
+    return changes

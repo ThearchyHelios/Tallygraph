@@ -268,7 +268,8 @@ class DirectChatDriver(ChatDriver):
             ground_t0 = time.monotonic()
             async with SessionLocal() as session:
                 override_history = getattr(self.execution, "history_text", None)
-                if (getattr(self.execution, "request", {}) or {}).get("history_reset") or meaning.bound(self.question_scope):
+                boundary = (getattr(self.execution, "request", {}) or {}).get("history_after")
+                if meaning.bound(self.question_scope):
                     history = ""
                 elif override_history is not None:
                     history = str(override_history)
@@ -276,13 +277,11 @@ class DirectChatDriver(ChatDriver):
                     context_text = await extract_conversation_context(
                         session,
                         self.execution.conversation_id,
-                        before_seq=self.execution.turn_seq,
+                        before_seq=self.execution.turn_seq, after_seq=boundary,
                     )
-                    history = context_text or await run_history(
-                        session,
-                        self.execution.conversation_id,
-                        before_seq=self.execution.turn_seq,
-                    )
+                    history = context_text
+                    if not history and boundary is None:
+                        history = await run_history(session, self.execution.conversation_id, before_seq=self.execution.turn_seq)
                 bundle = await ground_question(
                     session,
                     self.question,

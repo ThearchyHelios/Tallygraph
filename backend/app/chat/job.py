@@ -254,13 +254,16 @@ class ChatDriver(TurnDriver):
         from app.chat import turn as policy
         from app.chat.router import extract_conversation_context
 
-        if self.execution.request.get("history_reset") or meaning.bound(self.question_scope):
+        if meaning.bound(self.question_scope):
             return policy.fill_input(graph, self.question, "")
+        boundary = self.execution.request.get("history_after")
         history = await extract_conversation_context(
             session,
             self.execution.conversation_id,
-            before_seq=self.execution.turn_seq,
-        ) or await run_history(session, self.execution.conversation_id, before_seq=self.execution.turn_seq)
+            before_seq=self.execution.turn_seq, after_seq=boundary,
+        )
+        if not history and boundary is None:
+            history = await run_history(session, self.execution.conversation_id, before_seq=self.execution.turn_seq)
         return policy.fill_input(graph, self.question, history)
 
     async def launch_args(self, session: AsyncSession, graph: dict[str, Any]) -> dict[str, Any]:
@@ -555,6 +558,7 @@ class ChatTurnExecution(runtime.JobRun):
                     await self.save(meta={"businessEdit": {
                         "restored": bool(self.request.get("restored")),
                         "canUndo": bool(self.request.get("business_parent")),
+                        "changes": self.request.get("business_changes", []),
                     }})
                 await self.save(meta={"questionScope": public})
         if self.request.get("follow") and job.run_id:
@@ -577,7 +581,7 @@ class ChatTurnExecution(runtime.JobRun):
 
         text, sources = driver.question, driver.datasource_ids
         prior = await intent_reply.previous(self, sources, text)
-        day = meaning.business_day(self.request["anchor_ms"])
+        day = prior.today if prior else meaning.business_day(self.request["anchor_ms"])
         reading, usage = await intent.read(text, sources, day, context=prior.context if prior else None)
         if usage.get("calls"):
             await self.add_usage("copilot", usage)
@@ -600,10 +604,14 @@ class ChatTurnExecution(runtime.JobRun):
             await self.save(meta=meta)
         amended, issue = await intent_reply.amend(prior, text, reading, sources)
         if intent_reply.reset(text):
-            self.request.update(history_reset=True)
+            self.request.update(history_after=self.turn_seq)
             await self._job(request=self.request)
-        elif not prior and (self.request.get("previous_turn") or self.request.get("history_reset")) and intent_reply.unbound_reply(text, reading):
-            issue = intent_reply._EXPIRED
+        elif not prior and (self.request.get("previous_turn") or self.request.get("history_after") is not None):
+            if self.request.get("previous_turn"):
+                self.request["history_after"] = self.turn_seq - 1
+                await self._job(request=self.request)
+            if intent_reply.unbound_reply(text, reading):
+                issue = intent_reply._EXPIRED
         if issue:
             if prior and not prior.undo:
                 self.request["resume_business"] = prior.turn_id
@@ -619,7 +627,7 @@ class ChatTurnExecution(runtime.JobRun):
                 keep = {"anchor_ms": prior.request.get("anchor_ms")}
             parent = prior.request.get("business_parent") if prior.undo else prior.turn_id
             self.request.update(keep, amended=True, business=amended.dump(), business_parent=parent,
-                                restored=prior.undo)
+                                restored=prior.undo, business_changes=intent_reply.changes(prior, amended))
             await self._job(request=self.request)
             driver.subject, driver.question, driver.period = amended, amended.question, amended.period
             driver.question_scope = meaning.bounds(amended.period)
@@ -1325,12 +1333,15 @@ async def _claim(session: AsyncSession, *, conversation: Any, question: str, dat
         prior = None
         anchor = now_ms
         same_scope = True
-        if previous and previous.actor == actor and previous.status == "succeeded":
+        if (previous and previous.actor == actor and previous.status == "succeeded"
+                and (previous.principal or {}).get("user_id") == principal_snapshot().get("user_id")):
             prior = previous.request.get("business")
             same_scope = _same_scope(previous.request, scope)
             anchor = previous.request.get("anchor_ms") or now_ms
-            if previous.request.get("history_reset") or not same_scope:
-                request["history_reset"] = True
+            if not same_scope:
+                request["history_after"] = row.seq - 1
+            elif previous.request.get("history_after") is not None:
+                request["history_after"] = previous.request["history_after"]
             if same_scope and not definition_ref:
                 if prior and previous.run_id and previous.request.get(BINDINGS):
                     request["previous_turn"] = prior_id

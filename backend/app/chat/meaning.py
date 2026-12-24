@@ -23,6 +23,12 @@ GRAINS = {"total": "整个区间合计", "day": "按天", "week": "按周（周�
           "month": "按月", "quarter": "按季度", "year": "按年", "hour": "按小时"}
 
 
+def calendar_day(anchor_ms, context):
+    return business_day(anchor_ms) if not context else business_day(
+        anchor_ms, timezone=context.get("timezone", ZONE.key),
+        cutoff_hour=context.get("rule", {}).get("business_day_cutoff_hour", 0))
+
+
 async def calendar_subject(
     session: AsyncSession, subject: Subject, choice: Choice, anchor_ms: int | None, *,
     initial: bool, investigation: bool = False, context: Mapping[str, Any] | None = None,
@@ -40,9 +46,7 @@ async def calendar_subject(
     try:
         if context is None:
             context = await published_context(session, choice.metric)
-        day = business_day(anchor_ms) if not context else business_day(
-            anchor_ms, timezone=context.get("timezone", ZONE.key),
-            cutoff_hour=context.get("rule", {}).get("business_day_cutoff_hour", 0))
+        day = calendar_day(anchor_ms, context)
     except (ZoneInfoNotFoundError, ValueError, TypeError, OverflowError):
         return replace(subject, period=Period(reason="指标的业务时区或切日时间无效，请联系指标维护者核对。"))
     lookup = resolve_period if investigation else question_period
