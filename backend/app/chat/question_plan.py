@@ -110,6 +110,15 @@ async def resolve(session: AsyncSession, subject: clarification.Subject, sources
     subject = intent.apply(reading, subject, choice)
     if subject.intent_kind == "definition" and not (subject.period.start or subject.period.end):
         return await _definition(session, subject, sources, choice, view)
+    # "多少" is also used for forecasts and simulations. Without an actual
+    # time window this is no evidence for a total over all historical rows.
+    if (reading and reading.kind in intent.DEEP and reading.kind != "diagnose" and reading.cue
+            and not (subject.selected or subject.candidates or subject.period.reason or subject.period.start
+                     or subject.period.end or subject.object_values or reading.filters or reading.group)
+            and subject.period.grain in (None, "", "total")
+            and reading.cue.casefold() in metric_choice._remainder(
+                question, choice.metric, choice.explicit_source)):
+        return Plan(subject)
     if not investigation:
         grouped = await intent_breakdown.resolve(session, subject, choice, reading)
         if grouped:
@@ -134,8 +143,8 @@ async def _single(session, subject, choice, investigation):
         scope = meaning.bounds(subject.period)
     elif not (scope or p.reason or p.grain or subject.selected or subject.candidates):
         if subject.intent_kind in intent.DEEP:
-            # An analytical request may need several evidence windows. The original
-            # question stays intact, and the driver still enforces source grants.
+            if subject.object_values:
+                return Plan(subject, reason="已识别筛选对象，请补充要核对的时间范围。")
             return Plan(subject)
         if classify_question_depth(subject.question, requested_depth="auto")[0] == "deep":
             return Plan(subject, reason="请先指定指标和统计日期核对数值，再从结果继续分析。")
