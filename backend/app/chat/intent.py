@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.chat import object_filters, object_interpretation as reader
 from app.chat.intent_calendar import verify_calendar
+from app.chat.intent_retrieval import LIMIT, retrieve
 from app.db.base import SessionLocal
 from app.semantics.directory import directory
 from app.semantics.metric_access import _normalize, _occurrences
@@ -63,23 +64,31 @@ def parse_reading(response, question, catalog):
 
 def catalog_for(entries, question):
     """Expose business vocabulary only, with exact mentions first in a bounded prompt."""
+    text = _normalize(question)
+
+    def mentioned(term):
+        return len(term) if next(_occurrences(text, term), None) else 0
+
     items = []
     for e in entries:
         dims = [d for d in (e.metric.dimensions or []) if not d.get("contribution_only")] if e.metric else []
-        labels = object_filters.spoken_labels(dims)
+        labels = list(filter(None, object_filters.spoken_labels(dims).values()))
         aliases = [a for a in e.aliases if a and len(a) <= 100]
-        items.append({"名称": e.name, "别名": aliases[:6], "维度": [v for v in labels.values() if v][:16]})
-    text = _normalize(question)
-    items.sort(key=lambda item: -max((len(t) for t in (item["名称"], *item["别名"])
-                                      if next(_occurrences(text, t), None)), default=0))
-    return items[:40]
+        if len(aliases) > 6:
+            aliases.sort(key=mentioned, reverse=True)
+        if len(labels) > 16:
+            labels.sort(key=mentioned, reverse=True)
+        items.append({"名称": e.name, "别名": aliases[:6], "维度": labels[:16]})
+    items.sort(key=lambda item: max(map(mentioned, (item["名称"], *item["别名"]))), reverse=True)
+    return items[:LIMIT]
 
 
-async def read(question, sources, day, *, context=None, assistant=None):
+async def read(question, sources, day, *, context=None, assistant=None, history=True):
     if not question.strip() or len(question) > 4096:
         return None, {}
     async with SessionLocal() as session:
-        catalog = catalog_for(await directory(session, sources), question)
+        entries = await retrieve(session, await directory(session, sources), question, context=context, history=history)
+        catalog = catalog_for(entries, question)
     result, usage = await reader.interpret(question, business_day=day.isoformat(), catalog=catalog, context=context,
                                            **({"assistant": assistant} if assistant else {}))
     if isinstance(result, reader.Lookup):

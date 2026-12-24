@@ -380,7 +380,7 @@ class Driver(TurnDriver):
                     choice = await metric_choice.choose(session, self.question, self.datasource_ids)
                 if choice.metric or choice.multiple:
                     reading, usage = await intent.read(self.question, self.datasource_ids, meaning.business_day(),
-                                                       assistant=self.ctx.assistant)
+                                                       assistant=self.ctx.assistant, history=False)
                     if usage.get("calls"):
                         self.turn.usage["assistant"] = add_usage(self.turn.usage.get("assistant"), usage)
             async with SessionLocal() as session:
