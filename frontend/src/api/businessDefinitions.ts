@@ -1,6 +1,15 @@
 import { get, post } from './http'
 
+export type DefinitionRelation = {
+  ref: string
+  kind: 'factor' | 'upstream_driver'
+  role?: string
+  lag_periods?: number
+}
+
 export type DefinitionSummary = {
+  relations?: DefinitionRelation[]
+  group_ref?: string
   ref: string
   kind: 'published' | 'metric'
   origin?: 'independent' | 'modeling' | 'workflow'
