@@ -4,16 +4,48 @@ from __future__ import annotations
 from dataclasses import replace
 import re
 from typing import Sequence
+import unicodedata
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.chat import clarification, meaning, metric_choice
+from app.chat import clarification, intent, meaning, metric_choice, object_filters
+from app.db.models_metrics import SemanticMetric
 from app.semantics.directory import workflow_candidates
 from app.semantics.publication import CalendarIssue, comparable_contexts
 
 
+_COMMON = "请确认这些指标是否都要查同一个业务对象。可以把共同的名称或编号放在所有指标前面，范围不同请分开查询。"
+
+
+def _conditions(question: str, metrics: Sequence[SemanticMetric]) -> tuple[str, bool]:
+    """Preserve the original case of codes, marking the exact positions of the named measures."""
+    rest = unicodedata.normalize("NFKC", question).strip()
+    for term in sorted({t for m in metrics for t in [m.name, m.key, *(m.aliases or [])]}, key=len, reverse=True):
+        for match in reversed(list(metric_choice._occurrences(rest.casefold(), term))):
+            if metric_choice._normalize(rest[match.start():match.end()]) != metric_choice._normalize(term):
+                return "", False
+            rest = rest[:match.start()] + "\ufffc" + rest[match.end():]
+    rest = re.sub(r"(?<=\ufffc)\s*(?:以及|还有|和|与|及|跟)\s*(?=\ufffc)", " ", rest)
+    return intent.wording(rest), all(not gap.strip(" ,、") for gap in rest.split("\ufffc")[1:-1])
+
+
+def _identity(metric: SemanticMetric, dimensions: list[dict], selected: dict[str, str], labels: dict[str, str]):
+    # segment requires a confirmed binding for each explicit entity. For an open
+    # code, two similarly named columns elsewhere cannot prove a common domain.
+    identity = []
+    for dim in dimensions:
+        key = dim["key"]
+        if key not in selected:
+            continue
+        entity = dim.get("entity_key")
+        origin = ("entity", entity) if entity else ("column", metric.table_name, dim["column"], metric.sql_template)
+        identity.append((origin, labels[key], selected[key]))
+    return sorted(identity)
+
+
 async def resolve(session: AsyncSession, subject: clarification.Subject, sources: Sequence[str],
-                  anchor_ms: int | None) -> tuple[clarification.Subject, dict, str]:
+                  anchor_ms: int | None, *, reading: intent.Reading | None = None
+                  ) -> tuple[clarification.Subject, dict, str]:
     question = subject.question
     names, explicit, rows, visible = await metric_choice.visible_metrics(session, sources, question=question)
     groups = metric_choice.named_groups(question, [(m.id, [m.name, m.key, *(m.aliases or [])]) for m in rows])
@@ -49,25 +81,50 @@ async def resolve(session: AsyncSession, subject: clarification.Subject, sources
         session, subject, choice, anchor_ms, initial=not subject.members,
         context=contexts[metrics[0].key],
     )
+    if reading and not subject.members:
+        subject = intent.apply(reading, subject, choice)
+        # Persist only the shared business wording. Individual tool keys are
+        # resolved afresh against each revision on a clarification or retry.
+        labels = object_filters.spoken_labels([d for d in metrics[0].dimensions or [] if not d.get("contribution_only")])
+        subject = replace(subject, object_values=tuple((labels[k], v) for k, v in subject.object_values))
     subject = replace(subject, members=revisions)
-    # Remove only the business names. Leave dates and filters for the same checks as single queries.
-    rest = metric_choice._normalize(text)
-    for term in sorted({t for m in metrics for t in [m.name, m.key, *(m.aliases or [])]}, key=len, reverse=True):
-        for match in reversed(list(metric_choice._occurrences(rest, term))):
-            rest = rest[:match.start()] + "\ufffc" + rest[match.end():]
-    rest = re.sub(r"(?<=\ufffc)\s*(?:以及|还有|和|与|及)\s*(?=\ufffc)", " ", rest)
-    if not subject.period.reason:
-        for m in metrics:
-            filters, error = await metric_choice.segment(
-                session, rest, m, source_name=names[m.source_id] if m.source_id in explicit else "",
-                grain=subject.period.grain)
-            if filters or error:
-                return subject, {}, "无法证明每个指标都适用相同条件。请分别查询，或只指定共同日期和统计粒度。"
     subject = clarification.require_period(subject)
     if subject.period.reason:
         return subject, {}, subject.period.reason
     if not subject.period.grain:
         subject = replace(subject, period=replace(subject.period, grain="total"))
     scope = meaning.bounds(subject.period)
-    scope["metrics"] = [metric_choice.bind({}, m) for m in metrics]
+    rest, contiguous = _conditions(metric_choice.lookup_text(subject), metrics)
+    if not rest:
+        return subject, {}, _COMMON
+    members = []
+    common = None
+    for m in metrics:
+        dims = [d for d in m.dimensions or [] if not d.get("contribution_only")]
+        labels = object_filters.spoken_labels(dims)
+        proposed = {key: value for label, value in subject.object_values for key in labels if labels[key] == label}
+        if len(proposed) != len(subject.object_values):
+            return subject, {}, _COMMON
+        ambiguities = []
+        filters, error = await metric_choice.segment(
+            session, rest, m, source_name=names[m.source_id] if m.source_id in explicit else "",
+            grain=subject.period.grain, proposed=proposed, ambiguities=ambiguities)
+        if error:
+            if ambiguities and contiguous and question.count(ambiguities[0].term) == 1:
+                ambiguity = ambiguities[0]
+                subject = replace(subject, object_term=ambiguity.term, options=ambiguity.options, object_values=())
+            return subject, {}, error
+        identity = _identity(m, dims, filters, labels)
+        if (filters and not contiguous) or (common is not None and identity != common):
+            return subject, {}, _COMMON
+        common = identity
+        member = metric_choice.bind({}, m)
+        if filters:
+            member.update(metric_filters=filters, metric_filter_labels={key: labels[key] for key in filters})
+            if not members:
+                # Display one object in the shared scope. Each member owns its
+                # local keys for execution, evidence checks and later diagnosis.
+                scope.update(metric_filters=filters, metric_filter_labels=member["metric_filter_labels"])
+        members.append(member)
+    scope["metrics"] = members
     return subject, scope, ""

@@ -76,7 +76,7 @@ class Subject:
             if not 1 <= index <= len(labels):
                 return self if labels else None
             text = unicodedata.normalize("NFKC", labels[index - 1])
-        if self.object_term and self.selected and not self.period.reason:
+        if self.object_term and (self.selected or self.members) and not self.period.reason:
             for label in self.options:
                 qualified = self.object_term + label
                 if text in (label, qualified):

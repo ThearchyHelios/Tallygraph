@@ -626,9 +626,10 @@ class ChatTurnExecution(runtime.JobRun):
                 from app.chat.metric_set import resolve
 
                 subject, scope, error = await resolve(session, subject, driver.datasource_ids,
-                                                      self.request.get("anchor_ms"))
+                                                      self.request.get("anchor_ms"), reading=driver.reading)
                 if error:
-                    options = subject.period.options if error == subject.period.reason else ()
+                    options = subject.period.options if error == subject.period.reason else (
+                        subject.options if subject.object_term else ())
                     if options:
                         await self._remember_choices(driver, subject)
                     driver.turn.path = "asked"

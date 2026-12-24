@@ -205,6 +205,8 @@ async def run_metric_query(
             sub_ctx = replace(sub_ctx, extra={**sub_ctx.extra, **attest, meaning.COMPILED: {
                 "metric_id": row.id, "metric_name": row.name, "unit": row.unit or "",
                 "metric_version": row.version, "metric_key": row.key,
+                # A shared business object can use a different local dimension key per measure.
+                **{k: scope[k] for k in ("metric_filters", "metric_filter_labels") if k in scope},
             }})
 
         query_tool_name = f"{QUERY_PREFIX}{ds.name}"
