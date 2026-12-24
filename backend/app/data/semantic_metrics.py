@@ -1610,6 +1610,7 @@ def compile_metric_sql(
     limit: int = 200,
     include_text_timestamps: bool = False,
     latest_periods_first: bool = False,
+    monitoring_series: bool = False,
 ) -> tuple[str, list[dict[str, Any]]]:
     """把语义指标卡片（单表表达式或多表参数化 SQL 模板）与动态查询条件编译为单条确定性只读 SELECT 语句。
 
@@ -1797,7 +1798,10 @@ def compile_metric_sql(
             in_list = ", ".join(_sql_literal(x, dialect=kind) for x in resolved_vals)
             where_parts.append(f"{q_col} IN ({in_list})")
 
-    safe_limit = max(1, min(int(limit or 200), 1000))
+    # Monitoring reads the first out-of-budget row to distinguish an exact fit
+    # from a truncated set. Interactive metrics retain their own strict cap.
+    ceiling = 10001 if monitoring_series and group_by_date and group_by else 1000
+    safe_limit = max(1, min(int(limit or 200), ceiling))
     metric_col_alias = _quote_ident(str(m.get("key") or "metric_value"), kind, is_alias=True)
     desc_clause = _desc_order_clause(kind)
 

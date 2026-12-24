@@ -1053,14 +1053,22 @@ async def fetch_grouped_metric_series(
         time_grain=grain,
         group_by=list(split_dims),
         filters=dict(base_scope) or None,
-        limit=10000,
+        limit=10001,
+        monitoring_series=True,
     )
     res = await run_query(source, sql, limits=QueryLimits(timeout_seconds=25, max_rows=10000))
+    if res.truncated:
+        raise ValueError("按对象统计的读数超过上限，请缩短期间或减少跟踪对象。")
+    return partition_series(res.rows, base_scope, split_dims, calendar_tags)
+
+
+def partition_series(rows, base_scope, split_dims, calendar_tags) -> dict[str, list[SeriesPoint]]:
+    """Keep composite identities and calendar tags identical in checks and change previews."""
     cal_map = dict(calendar_tags or {})
     n_split = len(split_dims)
     by_hash: dict[str, list[SeriesPoint]] = {}
 
-    for row in res.rows or []:
+    for row in rows or []:
         if not row or len(row) < n_split + 2 or row[0] is None:
             continue
         p = str(row[0]).strip()
