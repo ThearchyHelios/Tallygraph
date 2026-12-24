@@ -497,6 +497,7 @@ async def _fetch_distinct_dim_combos(
     date_to: str | None = None,
     entities: Sequence[Any] = (),
     limit: int = 300,
+    require_read: bool = False,
 ) -> list[dict[str, str]]:
     """Query distinct authorized dimension value tuples via `compile_metric_sql` (read-only)."""
     if not group_dims:
@@ -515,6 +516,8 @@ async def _fetch_distinct_dim_combos(
         )
         res = await run_query(source, sql, limits=QueryLimits(timeout_seconds=12, max_rows=limit))
     except Exception:  # noqa: BLE001
+        if require_read:
+            raise ValueError("无法核对对象清单，请检查数据源。") from None
         res = None
 
     # Verify compiled sql_template actually returned the requested dimension columns (templates without {{select_dims}}
@@ -543,6 +546,8 @@ async def _fetch_distinct_dim_combos(
             if m_from:
                 fact_tbl = m_from.group(1)
         if not fact_tbl or not all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", c) for c in expected_cols):
+            if require_read:
+                raise ValueError("无法识别对象维度，请先核对指标设置。") from None
             return []
         where_parts = [f"{c} IS NOT NULL" for c in expected_cols]
         if (metric.filter_sql or "").strip():
@@ -564,6 +569,8 @@ async def _fetch_distinct_dim_combos(
         try:
             res = await run_query(source, q_fb, limits=QueryLimits(timeout_seconds=12, max_rows=limit))
         except Exception:  # noqa: BLE001
+            if require_read:
+                raise ValueError("无法识别对象维度，请先核对指标设置。") from None
             return []
 
     combos: list[dict[str, str]] = []
@@ -937,7 +944,7 @@ async def resolve_monitoring_subjects(
                 date_from=None,
                 date_to=None,
                 entities=entities,
-                limit=tcfg["max_objects"] + 100,
+                limit=tcfg["max_objects"] + 100, require_read=True,
             )
             if pair_combos:
                 parent_dims_to_add.append(cand_parent)
@@ -957,7 +964,7 @@ async def resolve_monitoring_subjects(
         date_from=date_from,
         date_to=date_to,
         entities=entities,
-        limit=tcfg["max_objects"] + 50,
+        limit=tcfg["max_objects"] + 50, require_read=True,
     )
 
     # Reconcile against known object_snapshot (so missing rows on target_period -> missing_data!)

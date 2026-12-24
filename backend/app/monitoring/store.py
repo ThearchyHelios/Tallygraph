@@ -493,7 +493,7 @@ async def validate_watch_config(
         raw_inv_mode = "deterministic"
 
     # Compute target subject preview (object count, sample roster, checks per run & budget estimate)
-    target_preview: dict[str, Any] = {
+    target_preview: dict[str, Any] | None = {
         "mode": norm_target["mode"],
         "split_dims": list(norm_target["split_by"]),
         "object_count": 1,
@@ -501,7 +501,9 @@ async def validate_watch_config(
         "estimated_checks_per_run": 1,
         "snapshot_objects": [eff_scope] if eff_scope else [],
     }
-    if not any(i.get("blocking", True) for i in issues) and norm_target["mode"] in ("per_object", "both"):
+    if norm_target["mode"] in ("per_object", "both"):
+        target_preview = None
+    if target_preview is None and not any(i.get("blocking", True) for i in issues):
         try:
             subj_res = await resolve_monitoring_subjects(
                 session,
@@ -523,8 +525,14 @@ async def validate_watch_config(
                 "truncated": subj_res["truncated"],
                 "pending_new_objects": subj_res["pending_new_objects"],
             }
-        except Exception:  # noqa: BLE001
-            pass
+            if not subj_res["object_count"]:
+                target_preview = None
+                issues.append(dict(code="no_objects", field="monitoring_target", blocking=True,
+                                   message="当前范围没有可跟踪的对象，请核对筛选条件和数据。"))
+        except Exception:  # A failed roster lookup is never an overall watch.
+            target_preview = None
+            issues.append(dict(code="roster_unavailable", field="monitoring_target", blocking=True,
+                               message="暂时无法核对对象名单，请检查来源和权限后重试。"))
 
     return {
         "valid": not any(i.get("blocking", True) for i in issues),
