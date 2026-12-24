@@ -43,6 +43,13 @@ def merge_watch_config(defaults: Mapping[str, Any], edits: Mapping[str, Any]) ->
     merged = {**defaults, **edits}
     # A local edit to a time or a limit must not silently restore the other
     # fields to system defaults. Scope and recipients are replaced as a unit.
+    # Older drafts stored an empty placeholder even when the saved version
+    # had an approved roster. Only an explicit edit can request a replacement.
+    saved_target = defaults.get("monitoring_target")
+    if ("monitoring_target" not in edits and isinstance(saved_target, Mapping)
+            and saved_target.get("object_snapshot") == []
+            and saved_target.get("new_object_policy") == "require_approval"):
+        merged["monitoring_target"] = {k: v for k, v in saved_target.items() if k != "object_snapshot"}
     for name in ("baseline", "budget", "schedule"):
         patch, current = edits.get(name), defaults.get(name)
         if not patch or not isinstance(patch, Mapping) or not isinstance(current, Mapping):

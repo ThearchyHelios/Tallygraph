@@ -894,8 +894,8 @@ async def api_preview_watch_draft(
     return await _preview_watch_config(session, cfg)
 
 
-async def _preview_watch_config(session: AsyncSession, cfg: dict[str, Any]) -> dict[str, Any]:
-    val = await validate_watch_config(session, config=cfg, principal=deps.current_principal(), resolved=cfg)
+async def _preview_watch_config(session: AsyncSession, cfg: dict[str, Any], watch_id: str | None = None) -> dict[str, Any]:
+    val = await validate_watch_config(session, config=cfg, principal=deps.current_principal(), resolved=cfg, watch_id=watch_id)
     sched_cfg = dict(cfg.get("schedule") or {})
     tz_name = str(cfg.get("timezone") or "Asia/Shanghai")
     next_preview = None
@@ -1089,7 +1089,7 @@ async def api_validate_watch(
     edits = await _saved_watch_edits(session, detail, payload.config if payload else None)
     cfg = merge_watch_config(detail.get("draft_config") or {}, edits)
     cfg.setdefault("metric_key", detail["metric_key"])
-    return await _preview_watch_config(session, cfg)
+    return await _preview_watch_config(session, cfg, watch_id)
 
 
 @router.get("/watches/{watch_id}/versions", dependencies=[Depends(_require_watch_access)])

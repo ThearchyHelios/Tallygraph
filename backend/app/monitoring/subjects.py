@@ -1029,6 +1029,7 @@ async def resolve_monitoring_subjects(
         "mode": mode,
         "split_dims": eff_split,
         "subjects": subjects,
+        "observed_scope_hashes": [canonical_scope_hash({**clean_base, **combo}) for combo in observed_combos],
         "object_count": len(ordered),
         "pending_new_objects": pending_new_objects,
         "snapshot_objects": [sc for _, (sc, _) in ordered],

@@ -365,6 +365,7 @@ async def validate_watch_config(
     principal: Any = None,
     resolved: dict[str, Any] | None = None,
     inherit_publication: bool = True,
+    watch_id: str | None = None,
 ) -> dict[str, Any]:
     """Validate watch configuration, checking metric, source auth, scope, policy rules, cron & SQL hygiene."""
     issues: list[dict[str, Any]] = []
@@ -504,7 +505,15 @@ async def validate_watch_config(
     if norm_target["mode"] in ("per_object", "both"):
         target_preview = None
     if target_preview is None and not any(i.get("blocking", True) for i in issues):
+        from app.monitoring.roster import RosterInvalid, inherit_roster, validate_roster
+
         try:
+            review = norm_target["new_object_policy"] == "require_approval"
+            if inherit_publication and (review or norm_target["object_snapshot"]):
+                existing = await inherit_roster(session, watch_id, metric, eff_scope, norm_target, raw_target,
+                                                snap.definition_hash)
+            else:
+                existing = set()
             subj_res = await resolve_monitoring_subjects(
                 session,
                 metric=metric,
@@ -514,12 +523,17 @@ async def validate_watch_config(
                 entities=all_entities,
                 principal=principal,
             )
-            obj_subjs = [s for s in subj_res["subjects"] if not s.is_overall]
+            if inherit_publication:
+                validate_roster(norm_target, existing, subj_res)
+            obj_subjs = [s for s in subj_res["subjects"] if not s.is_overall or not subj_res["split_dims"]]
             target_preview = {
                 "mode": subj_res["mode"],
                 "split_dims": subj_res["split_dims"],
                 "object_count": subj_res["object_count"],
                 "sample_labels": [s.scope_label for s in obj_subjs[:10]],
+                "snapshot_labels": [s.scope_label for s in obj_subjs],
+                "roster_missing": bool(review and not norm_target["object_snapshot"] and subj_res["split_dims"]),
+                "object_snapshot_version": norm_target["object_snapshot_version"],
                 "estimated_checks_per_run": len(subj_res["subjects"]),
                 "snapshot_objects": subj_res["snapshot_objects"],
                 "truncated": subj_res["truncated"],
@@ -529,6 +543,9 @@ async def validate_watch_config(
                 target_preview = None
                 issues.append(dict(code="no_objects", field="monitoring_target", blocking=True,
                                    message="当前范围没有可跟踪的对象，请核对筛选条件和数据。"))
+        except RosterInvalid as exc:
+            target_preview = None
+            issues.append(dict(code="invalid_roster", field="monitoring_target", blocking=True, message=str(exc)))
         except Exception:  # A failed roster lookup is never an overall watch.
             target_preview = None
             issues.append(dict(code="roster_unavailable", field="monitoring_target", blocking=True,
@@ -610,7 +627,7 @@ async def create_watch(
         "invalid_monitor_mode",
         "missing_split_by",
         "unknown_split_dimension",
-        "invalid_new_object_policy",
+        "invalid_new_object_policy", "invalid_roster",
     )
     bad = [i for i in val["issues"] if i.get("code") in blocking_create_codes]
     if bad:
@@ -735,7 +752,7 @@ async def update_watch_draft(
     if draft_config is not None:
         merged = merge_watch_config(watch.draft_config or {}, draft_config)
         merged["metric_key"] = str(merged.get("metric_key") or watch.metric_key)
-        val = await validate_watch_config(session, config=merged, principal=principal)
+        val = await validate_watch_config(session, config=merged, principal=principal, watch_id=watch_id)
         bad_patch = [
             i
             for i in val["issues"]
@@ -745,7 +762,7 @@ async def update_watch_draft(
                 "invalid_monitoring_target",
                 "invalid_monitor_mode",
                 "missing_split_by",
-                "unknown_split_dimension",
+                "unknown_split_dimension", "invalid_new_object_policy", "invalid_roster",
             )
         ]
         if bad_patch:
@@ -953,6 +970,7 @@ async def create_watch_version(
 
     val = await validate_watch_config(
         session, config=merged_cfg, principal=principal, resolved=merged_cfg, inherit_publication=_restore is None,
+        watch_id=watch_id,
     )
     if not val["valid"]:
         raise MonitoringValidationError(
@@ -961,6 +979,11 @@ async def create_watch_version(
             issues=val["issues"],
         )
 
+    if (val.get("target_preview") or {}).get("roster_missing"):
+        raise MonitoringValidationError("请核对并选定跟踪的对象，再保存版本。", code="roster_missing")
+    roster = val.get("monitoring_target") or {}
+    if roster.get("new_object_policy") == "require_approval" and roster.get("mode") != "overall":
+        merged_cfg["monitoring_target"] = dict(roster)
     snap = val["metric_snapshot"]
     compared_hash = snap["definition_hash"]
     if _restore is not None and _model_rollback and _restore.metric_key in _model_rollback:
