@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>TallyGraph Attribution Engine 1.0 · 归因分析引擎设计规范</title><style>*{box-sizing:border-box}
+<title>TallyGraph Attribution Engine 1.0 · 归因分析引擎设计规范 · 开发基线</title><style>*{box-sizing:border-box}
 :root{--ink:#192f39;--green:#07675f;--dim:#536970;--line:#dce6e4;--wash:#f1f6f4;--paper:#fff;--soft:#edf2ef;--serif:"Songti SC","Noto Serif CJK SC","STSong",Georgia,serif;--mono:"SFMono-Regular",Consolas,"Liberation Mono",monospace}
 html{scroll-padding-top:28px}
 body{background:var(--paper);margin:0;color:var(--ink);font:16px/1.85 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif;-webkit-font-smoothing:antialiased}
@@ -131,21 +131,31 @@ code{overflow-wrap:anywhere}#s15 td:first-child{overflow-wrap:anywhere}
 .mini{grid-template-columns:1fr 48% 52px}
 @media(max-width:640px){.mini{grid-template-columns:1fr 37% 29px}.route{gap:5px}.route i{padding:5px 6px}figure{padding:16px 14px}}
 @media print{#s13 .sheet table{min-width:0}figure{break-inside:avoid}h2,h3{break-after:avoid}}
+
+.clause{background:#f1f6f4;border-left:3px solid var(--green);margin:20px 0 0;padding:12px 16px;font-size:14px}
+.clause summary{cursor:pointer;font-weight:650;line-height:1.6;color:#1b4e4a}
+.clause div{display:grid;grid-template-columns:repeat(auto-fit,minmax(159px,1fr));gap:4px 12px;padding-top:12px}
+.clause a{text-decoration:none!important;display:block;padding:4px 0}
+.clause b{font:12px var(--mono);color:var(--green);margin-right:4px}
+.ref{scroll-margin-top:24vh;font:600 .88em var(--mono);color:var(--green)}
+.ref:target{outline:3px solid #f3c477;color:#5b3207;background:#ffe39e;border-radius:2px}
+#s15 .sheet td{overflow-wrap:anywhere}td code{overflow-wrap:anywhere}
+@media print{.clause{display:none}}
 </style></head>
 <body id="top"><div class="wrap"><aside>
 <a class="brand" href="#top"><svg aria-hidden="true" viewBox="0 0 35 32"><path d="M6 6H29 M17.5 6V26 M6 6L17.5 26L29 6" stroke="#0a7568" stroke-width="2.3" fill="none"/><g fill="#0a7568"><circle cx="6" cy="6" r="4.2"/><circle cx="29" cy="6" r="4.2"/><circle cx="17.5" cy="26" r="4.2"/></g><circle cx="17.5" cy="6" r="3.6" fill="#182f3e"/></svg>TallyGraph</a>
-<div class="meta">TAE 1.0　/　设计评审稿</div><nav aria-label="章节"><div class="group">01 — 03　问题与契约</div><a href="#s01" title="产品承诺与责任边界"><small>01</small>产品承诺与边界</a><a href="#s02" title="先固定要解释的量"><small>02</small>固定比较与所求量</a><a href="#s03" title="输入契约与企业策略"><small>03</small>输入契约与策略</a><div class="group">04 — 07　规划与归因</div><a href="#s04" title="自动生成归因计划"><small>04</small>自动生成计划</a><a href="#s05" title="贡献计算的数学约定"><small>05</small>贡献计算方法</a><a href="#s06" title="多维归因与逐层下钻"><small>06</small>多维归因与下钻</a><a href="#s07" title="组合发现与优先排查"><small>07</small>组合发现与排查</a><div class="group">08 — 10　调查与可信性</div><a href="#s08" title="从异常到业务原因调查"><small>08</small>业务原因调查</a><a href="#s09" title="结论可信性与独立核验"><small>09</small>可信性与独立核验</a><a href="#s10" title="运行、发布与更正"><small>10</small>运行、发布与更正</a><div class="group">11 — 15　适配与落地</div><a href="#s11" title="WisePizza 适配与多维发现"><small>11</small>WisePizza 适配</a><a href="#s12" title="DoWhy 适配与因果边界"><small>12</small>DoWhy 适配</a><a href="#s13" title="1050 工厂的完整多维算例"><small>13</small>工厂多维算例</a><a href="#s14" title="一次调查如何形成、修订与撤回结论"><small>14</small>调查与撤回实例</a><a href="#s15" title="现有工程取舍与实施顺序"><small>15</small>工程取舍与分期</a></nav></aside><main><section class="level1"><div class="kicker">DESIGN SPECIFICATION &nbsp; / &nbsp; TAE &nbsp;·&nbsp; DEC 2026</div>
+<div class="meta">TAE 1.0　/　统一开发基线</div><nav aria-label="章节"><div class="group">01 — 03　问题与契约</div><a href="#s01" title="产品承诺与责任边界"><small>01</small>产品承诺与边界</a><a href="#s02" title="先固定要解释的量"><small>02</small>固定比较与所求量</a><a href="#s03" title="输入契约与企业策略"><small>03</small>输入契约与策略</a><div class="group">04 — 07　规划与归因</div><a href="#s04" title="自动生成归因计划"><small>04</small>自动生成计划</a><a href="#s05" title="贡献计算的数学约定"><small>05</small>贡献计算方法</a><a href="#s06" title="多维归因与逐层下钻"><small>06</small>多维归因与下钻</a><a href="#s07" title="组合发现与优先排查"><small>07</small>组合发现与排查</a><div class="group">08 — 10　调查与可信性</div><a href="#s08" title="从异常到业务原因调查"><small>08</small>业务原因调查</a><a href="#s09" title="结论可信性与独立核验"><small>09</small>可信性与独立核验</a><a href="#s10" title="运行、发布与更正"><small>10</small>运行、发布与更正</a><div class="group">11 — 15　适配与落地</div><a href="#s11" title="WisePizza 适配与多维发现"><small>11</small>WisePizza 适配</a><a href="#s12" title="DoWhy 适配与因果边界"><small>12</small>DoWhy 适配</a><a href="#s13" title="1050 工厂的完整多维算例"><small>13</small>工厂多维算例</a><a href="#s14" title="一次调查如何形成、修订与撤回结论"><small>14</small>调查与撤回实例</a><a href="#s15" title="现有工程取舍与实施顺序"><small>15</small>工程取舍与分期</a></nav></aside><main><section class="level1"><div class="kicker">DEVELOPMENT BASELINE &nbsp; / &nbsp; TAE &nbsp;·&nbsp; DEC 2026</div>
 <h1>TallyGraph Attribution Engine <em>1.0</em></h1>
-<p><strong>TAE 1.0　归因分析引擎设计规范</strong>　·　提请评审　·　2026 年 12 月 24 日</p>
+<p><strong>TAE 1.0　归因分析引擎设计规范</strong>　·　统一开发基线　·　2026 年 12 月 24 日</p>
 <blockquote>
 <p>“全厂下降 10 个百分点，两条产线却都在改善。变化发生在哪里？哪些因素在抵消？我们有多少依据判断经营原因？”</p>
 </blockquote>
-<p>这份设计从两个已经封存的业务读数开始，回答系统能解释什么、怎样计算、接下来该查什么、如何让第三方独立核对。它以 TallyGraph Semantic Model 1.0 和 TallyGraph Semantic Engine 1.0 为前提。配套<a href="#s11">适配与调查手册</a>包含开源适配、完整多维算例、证据演进、现有工程取舍与交付顺序。文中的接口、规则及版本均为设计建议。</p>
-<figure class="overview"><strong><a href="#s04">同一笔差额　→　多种核算视角　→　可追溯的业务结论</a></strong>
-<div class="views"><span><b>01 比较</b><small>确定要解释的量</small></span><span><b>02 规划</b><small>推导合法视角</small></span><span><b>03 分摊</b><small>核算分组与公式</small></span><span><b>04 调查</b><small>对照竞争解释</small></span><span><b>05 核验</b><small>逐条核实声明</small></span></div>
+<p>本规范与 TallyGraph Semantic Model 1.0（TSM）、TallyGraph Semantic Engine 1.0（TSE）共同确定开发基线。首次提问先推导分析所需的材料。取得原始观测后，按比较核算变化，或从获准的单点事实展开调查。配套<a href="#s11">适配与调查手册</a>包含开源适配、完整多维算例、证据演进、工程取舍与 S0–S7 联合实施顺序。R01–R19 对应联合架构评审中的裁决编号。本文规定应实现的行为，当前代码尚未完成这些接入。</p>
+<figure class="overview"><strong><a href="#s04">差额分析与单点调查　·　逐项核验业务结论</a></strong>
+<div class="views"><span><b>01 定位</b><small>固定差额或对象</small></span><span><b>02 规划</b><small>推导合法视角</small></span><span><b>03 分摊</b><small>核算分组与公式</small></span><span><b>04 调查</b><small>对照竞争解释</small></span><span><b>05 核验</b><small>逐条核实声明</small></span></div>
 <div class="engines"><a href="#s13">为什么两条线都改善，全厂却下降 ↗<span>产线 · 班次 · 结构迁移 · 重叠去重</span></a><a href="#s14">50 分钟中断能证明什么 ↗<span>作业窗口 · 替代任务 · 反证 · 修订</span></a></div>
-<figcaption>语义模型定义允许解释的关系，语义执行引擎提供可核验的状态。归因引擎据此分别核算变化和调查原因。</figcaption></figure>
-<div class="switch"><a href="#s04">自动规划</a><a href="#s06">多维下钻</a><a href="#s09">独立核验</a><a href="#s11">WisePizza</a><a href="#s12">DoWhy</a><a href="#s15">实施顺序</a></div><section id="s01" class="level2">
+<figcaption>首问需要解释时，取数前先推导材料需求。有了实际依据后，再按比较核算变化，或按获准对象及时窗调查单点事实。</figcaption></figure>
+<div class="switch"><a href="#s04">自动规划</a><a href="#s06">多维下钻</a><a href="#s09">独立核验</a><a href="#s11">WisePizza</a><a href="#s12">DoWhy</a><a href="#s15">实施顺序</a></div><details class="clause"><summary>联合契约　·　按 R01–R19 定位本卷条款</summary><div><a href="#R01"><b>R01</b> 标量比较</a><a href="#R02"><b>R02</b> 参照类型</a><a href="#R03"><b>R03</b> 调查起点</a><a href="#R04"><b>R04</b> 成员进退</a><a href="#R05"><b>R05</b> 首问顺序</a><a href="#R06"><b>R06</b> 能力判定</a><a href="#R07"><b>R07</b> 取证类型</a><a href="#R08"><b>R08</b> 动作归属</a><a href="#R09"><b>R09</b> 父量证明</a><a href="#R10"><b>R10</b> 更正与投影</a><a href="#R11"><b>R11</b> 原生发布</a><a href="#R12"><b>R12</b> 精确读权</a><a href="#R13"><b>R13</b> 两层封存</a><a href="#R14"><b>R14</b> 报告分级</a><a href="#R15"><b>R15</b> 日历与计算</a><a href="#R16"><b>R16</b> 跨版方法</a><a href="#R17"><b>R17</b> 原版复算</a><a href="#R18"><b>R18</b> 修订链权限</a><a href="#R19"><b>R19</b> 材料留存</a></div></details><section id="s01" class="level2">
 <h2><b>01</b>产品承诺与责任边界<a aria-label="返回目录" href="#top">↑</a></h2>
 <section id="给业务人员的第一屏" class="level3">
 <h3>给业务人员的第一屏</h3>
@@ -226,18 +236,19 @@ code{overflow-wrap:anywhere}#s15 td:first-child{overflow-wrap:anywhere}
 <h3>模块的决定权</h3>
 <ul>
 <li><strong>TSM 定义语义。</strong> 模型拥有事实身份、有效规则、表达式、角色与粒度、分区、比较定义、驱动假设及证据要求。一个公式只在模型中有一个权威来源。</li>
-<li><strong>TSE 提供观测。</strong> 它负责绑定、授权读取、恢复同版状态、给出覆盖和执行依据。TAE 只能提交结构化的取证需求，无权自行拼接业务 SQL。</li>
-<li><strong>TAE 形成解释。</strong> 它固定所求量，推导适用方法，生成和执行计划，维护调查、证据判断、结论限制与更正。确定性算子由现有分析层承载。</li>
-<li><strong>宿主控制运行与分发。</strong> 复用身份、工作流、任务、工件、审批、监控和报告。问数、应用与监控可以调用同一次分析，使用同一套证据约束。</li>
+<li><strong>TSE 提供观测。</strong> 它负责在宿主准入下绑定和执行，交付实际条件、覆盖、来源和同版恢复依据。TAE 只能提出结构化材料需求，无权拼接业务 SQL。</li>
+<li><strong>TAE 形成解释。</strong> 取数前按语义和用户目的推导必要材料，取数后按已获准的实际输入生成分析计划。确定性算子由分析层承载。TAE 负责差额、调查、方法、证据判断、声明限制与更正。</li>
+<li><strong>宿主控制运行与分发。</strong> 宿主编排两次规划，独立执行准入、审批、动作登记、预算清算和正式出具。问数、应用与监控可以引用同一次分析，接收人权限分别核对。</li>
 </ul>
-<p>TAE 不是独立部署的必需服务。1.0 设计以进程内领域模块为起点。外部算法可选，默认不要求把原始明细传出客户环境。普通查询不必发起归因，单次调查也无需先启用监控。</p>
+<p>1.0 以进程内领域模块为起点。外部算法可选，默认不要求把原始明细传出客户环境。普通查询不必发起归因，单次调查也无需先启用监控。</p>
 </section>
 </section>
 <section id="s02" class="level2">
 <h2><b>02</b>先固定要解释的量<a aria-label="返回目录" href="#top">↑</a></h2>
 <section id="从原始结果建立比较" class="level3">
 <h3>从原始结果建立比较</h3>
-<p><code>Comparison</code> 是分析任务的根。它必须能单独说明“哪个对象、哪个问题、哪一版口径、从什么参照变到什么结果、用什么单位衡量”。一个指标名、一个日期范围或一条告警都不能单独充当比较。</p>
+<p><strong>差额与单点调查（<span class="ref" id="R01">R01</span>、<span class="ref" id="R03">R03</span>）。</strong> <code>Comparison</code> 是每项差额分析的根。它必须能单独说明“哪个对象、哪个问题、哪一版口径、从什么参照变到什么结果、用什么单位衡量”。一个指标名、一个日期范围或一条告警都不能单独充当比较。C04 可以仅凭可核对的精确标量成立，前提是两端身份、口径、单位、窗口、范围、版本和使用权限均满足本次比较。C05–C07 另核对所需构成。</p>
+<p>单点 C09 调查可以只绑定一个获准的观测，或具有明确授权来源的对象和时窗。可关联既有贡献行、候选群体或比较，但不要求先有差额或贡献。没有参照时，只能核查事件、暴露与适用条件。若追问某项变化的贡献或干预效果，另行建立相应的比较或研究目标。</p>
 <div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
 <thead>
 <tr>
@@ -276,6 +287,33 @@ code{overflow-wrap:anywhere}#s15 td:first-child{overflow-wrap:anywhere}
 <td>身份 <code>comparison_id</code></td>
 <td>空间、比较定义、两端引用及其修订、所求量、范围和对齐约定</td>
 <td>与策略和算法版本分开。换方法可以沿用同一笔比较</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>参照按类型保存（<span class="ref" id="R02">R02</span>）。</strong> 一个差额固定一个目标观测和一个明确类型的参照。各类参照至少满足下列保留条件。批准目标、基线或预测本身由运行生成时同时附真实执行依据，无运行的批准记录不生成查询格。</p>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table class="two">
+<thead>
+<tr>
+<th>参照类型</th>
+<th>必须可追溯的材料</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>实际观测</td>
+<td>原观测及修订、来源与执行运行、节点和尝试、工件与结果坐标、业务窗、源版本和单位</td>
+</tr>
+<tr>
+<td>批准目标</td>
+<td>目标 ID 与修订、批准记录、对象、适用期、口径、原值、单位及有无分项目标</td>
+</tr>
+<tr>
+<td>统计基线</td>
+<td>观测样本集合、排除条件与实际排除项、日历、方法版本、参数、计算时点及结果</td>
+</tr>
+<tr>
+<td>预测、情景</td>
+<td>生成时点、模型或假设版本、当时可见输入、预测或情景期间、总体、结果与不确定性</td>
 </tr>
 </tbody>
 </table></div>
@@ -324,16 +362,16 @@ code{overflow-wrap:anywhere}#s15 td:first-child{overflow-wrap:anywhere}
 <section id="可比性检查的顺序" class="level3">
 <h3>可比性检查的顺序</h3>
 <ol type="1">
-<li><strong>读取资格。</strong> 对每个原始输入核对具体来源运行、输出格和当前用途。不能仅凭相同工件的另一条可见运行获得权限。</li>
+<li><strong>读取资格（<span class="ref" id="R11">R11</span>、<span class="ref" id="R12">R12</span>）。</strong> 按参照类型核对每端原件及用途。涉及原生工作流时锁定确切发布事件、清单和具名输出，按来源运行、执行与尝试、坐标逐项复权。不得按版号找最近一次重发，或转到引用同一工件的另一条运行。</li>
 <li><strong>业务同义。</strong> 核对口径变体、计入事实、有效规则、单位、定义域和计算方式。绑定升级可凭已批准的对应继续，不可凭同名或同值继续。</li>
-<li><strong>范围与成员。</strong> 核对固定轴、允许变化轴、组织归属、实际筛选、排除条件和授权覆盖。按各期归属与按固定组织重述要分别标示。</li>
-<li><strong>期间与数据版本。</strong> 核对时间角色、日历、闭账、缺报、补录和源间时差。不同业务期可以来自不同数据版本，补同一个端点的构成必须回到该端点的数据依据。</li>
+<li><strong>范围与成员（<span class="ref" id="R18">R18</span>）。</strong> 核对固定轴、允许变化轴、组织归属、实际筛选、排除条件和授权覆盖。若行权限可能截断撤销或修订链，须有受管有效事实或授权域内修订完整的依据。缺少依据时拒绝该路径，不扩大权限。按各期归属与固定组织重述要分别标示。</li>
+<li><strong>期间与数据版本（<span class="ref" id="R15">R15</span>）。</strong> 核对时间角色、日历、闭账、缺报、补录和源间时差，以实际业务窗配对。缺期时不得拿上一行补充日历参照。按行偏移或由显示列求占比仅在证明与规范求值等价时才可采用。不同业务期可以来自不同数据版本，补同一个端点的构成必须回到该端点的数据依据。</li>
 <li><strong>数值与操作。</strong> 先确认合法差额，再逐个判断公式、分区、搜索和调查所需的状态。总差成立且产线明细不足时，交付总差并说明分解受限。</li>
 </ol>
 </section>
 <section id="用户说为什么时的默认行为" class="level3">
 <h3>用户说“为什么”时的默认行为</h3>
-<p>若用户指向已明确比较的报告，沿用该比较。用户显式改变参照时另建比较。单一读数有唯一且适用的批准默认值时，显示默认规则和解析出的实际日期。存在多个业务含义时，只让用户澄清对结论有影响的选择。没有合法参照时可以调查单点异常的事实，不编造变化量。</p>
+<p>用户指向已有比较时沿用该比较，显式更换参照时另建比较。首次提问先按入口、适用对象和允许用途选定策略候选。仅在未指定参照且存在唯一适用的批准默认值时自动选取，显示规则及解析出的期间。若策略与参照类型相互依赖且无法唯一决定，只澄清影响结论的选择。随后冻结实际比较和策略版本，恢复时不再读取最新默认值。没有合法参照时可按 R03 启动单点核查。</p>
 </section>
 </section>
 <section id="s03" class="level2">
@@ -380,7 +418,7 @@ code{overflow-wrap:anywhere}#s15 td:first-child{overflow-wrap:anywhere}
 </section>
 <section id="tse-交接与操作依赖" class="level3">
 <h3>TSE 交接与操作依赖</h3>
-<p>TAE 从 TSE 取得 <code>targets / references</code>、<code>scope / alignment</code>、<code>states / parents</code>、<code>expression_inputs</code>、<code>coverage / obligations</code> 与 <code>evidence_refs / recovery</code>。每个引用包含来源运行与具体输出位置。客户端显示表格只用于用户选择，正式核算一律回到这些输入。</p>
+<p>TAE 按 TSE 的六组信息接收材料。<code>targets / references</code> 区分原观测、批准目标与其他带类型参照。<code>scope / alignment</code> 给出每端角色、期间、计算总体、可见域及展示裁剪。<code>states / parents</code> 区分父值来源和分组状态。<code>expression_inputs</code> 按有序输入位置引用求值实例。<code>coverage / obligations</code> 给出实际范围、必要条件及证据。<code>evidence_refs / recovery</code> 指明原件、关联运行、留存与恢复路径。客户端展示行只供选择，正式核算回到以上输入。</p>
 <div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
 <thead>
 <tr>
@@ -397,8 +435,8 @@ code{overflow-wrap:anywhere}#s15 td:first-child{overflow-wrap:anywhere}
 </tr>
 <tr>
 <td>C04 比较</td>
-<td>目标与参照、单位、对齐、完整度及修订</td>
-<td>差额成立、受限或存在断点</td>
+<td>两端精确原值或可核对的参照值、身份、口径、范围、时间、单位、权限及修订</td>
+<td>可比时独立给总差。单凭标量无法分解的操作分别受限</td>
 </tr>
 <tr>
 <td>C05 加和</td>
@@ -422,17 +460,18 @@ code{overflow-wrap:anywhere}#s15 td:first-child{overflow-wrap:anywhere}
 </tr>
 <tr>
 <td>C09 调查</td>
-<td>假设、适用对象与窗口、受管证据入口</td>
+<td>观测或获准的对象与时窗、假设、受管证据入口，可选关联比较或贡献行</td>
 <td>支持、反证、冲突、未决项和可陈述的边界</td>
 </tr>
 <tr>
 <td>C10 跨版</td>
-<td>两套规则、两份相容输入、四个求值结果</td>
-<td>区分重述变化、规则分摊和无法比较的断点</td>
+<td>重述需同一规则下的两端，四格对称法需两套规则在两份相容输入上的全部求值依据</td>
+<td>独立标记统一重述、原报变化、对称分摊和不可比断点</td>
 </tr>
 </tbody>
 </table></div>
-<p>材料必须在一条相容的输入路径上同时成立。不能把不同快照、不同授权或不同统计总体的局部凭据拼成一个“已满足”。TSE 的能力状态是规划依据。正式结论还需要实际算法及声明级核验。</p>
+<p><strong>逐项判定（<span class="ref" id="R06">R06</span>）。</strong> 每项判断绑定操作、业务量、范围、视角、适用端点或对象时窗、实现路径、规则修订与条件，记录判断阶段、时点、依据、有效期和未满足时的动作。TSM 发布条件，TSE 记录实际材料，TAE 核方法与允许的声明，宿主判断出具。后续判断不得改写上游记录。</p>
+<p>同一路径的必要条件分别记录满足、违反或未知。全部满足才可用，替代路径也须独立满足全部条件。不同事实分支可按已证明的共同坐标和一致性组合。不得用不相容的快照、授权或总体凑齐条件。必需 C06 缺分区时，已成立的 C04 可以单独交付，原请求仍显示分解未完成。可选 C06 失败不阻断只要总差的请求。</p>
 </section>
 <section id="企业维护策略不重复维护计算图" class="level3">
 <h3>企业维护策略，不重复维护计算图</h3>
@@ -478,10 +517,10 @@ code{overflow-wrap:anywhere}#s15 td:first-child{overflow-wrap:anywhere}
 </tr>
 </tbody>
 </table></div>
-<p>示例阈值用于说明企业可配置的决定，不是 1.0 的硬编码业务规则。已固定的策略版本优先。临时问数可以显式选择获准的适用策略。存在多个无优先关系的默认策略时请求选择。没有策略时仍可由模型推导基础解释，不能未经批准开展外部调查。</p>
+<p>示例阈值仅用于说明企业可配置的决定。已固定的策略版本优先。临时问数可以显式选择获准的适用策略。存在多个无优先关系的默认策略时请求选择。没有策略时仍可由模型推导基础解释，不能未经批准开展外部调查。</p>
 </section>
-<section id="建议的服务边界" class="level3">
-<h3>建议的服务边界</h3>
+<section id="服务边界" class="level3">
+<h3>服务边界</h3>
 <div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
 <thead>
 <tr>
@@ -492,13 +531,18 @@ code{overflow-wrap:anywhere}#s15 td:first-child{overflow-wrap:anywhere}
 </thead>
 <tbody>
 <tr>
+<td><code>requirements</code></td>
+<td>TSE 已绑定的语义、用户指定操作与允许的策略</td>
+<td>返回必要和可选的材料、候选方法与限制。只读定义，不调用数据源、不建比较</td>
+</tr>
+<tr>
 <td><code>inspect</code></td>
-<td>原结果或比较、所求视角</td>
-<td>可比较的范围、所缺材料、待确认的基准，不启动取数</td>
+<td>原结果、比较或获准的对象与时窗，所求视角</td>
+<td>可用的分析起点、所缺材料、待确认的参照，不启动取数</td>
 </tr>
 <tr>
 <td><code>plan</code></td>
-<td>固定比较、发布、策略和预算</td>
+<td>固定比较或单点调查起点、发布、策略和预算</td>
 <td>计划草案、候选方法、被拒路径、待补状态及成本</td>
 </tr>
 <tr>
@@ -508,7 +552,7 @@ code{overflow-wrap:anywhere}#s15 td:first-child{overflow-wrap:anywhere}
 </tr>
 <tr>
 <td><code>investigate / resume</code></td>
-<td>已定位的结果行或假设、授权及剩余预算</td>
+<td>获准的调查起点或已登记动作、假设、授权及剩余预算</td>
 <td>追加调查步骤、原始证据、反证和停止原因</td>
 </tr>
 <tr>
@@ -527,6 +571,15 @@ code{overflow-wrap:anywhere}#s15 td:first-child{overflow-wrap:anywhere}
 </section>
 <section id="s04" class="level2">
 <h2><b>04</b>自动生成归因计划<a aria-label="返回目录" href="#top">↑</a></h2>
+<section id="首问先确定取数需求r05" class="level3">
+<h3>首问先确定取数需求（<span class="ref" id="R05">R05</span>）</h3>
+<ol type="1">
+<li>宿主解析数值问题和解释要求，交 TSE 按 TSM 固定发布、角色、时间、条件、参照意图与用户指定的视角。仅请求数值时可跳过分析需求推导。</li>
+<li>宿主在逻辑绑定完成、物理规划开始前调用 TAE <code>requirements</code>。TAE 仅从模型条件、允许的方法和策略推导最小材料组合及代价边界。例如按线解释全厂率时，明确要求两期全厂与应计产线的分子、分母、成员依据和额外定义域。用户要求“只显示甲线”不缩减全厂解释范围。</li>
+<li>宿主把材料需求交回 TSE，分别写入 <code>operations</code> 的 <code>required</code> 与 <code>preferred</code>。TSE 选择符合约束的实现，不能为通过预览先行探源。若只有标量实现可用，保留合法总差并标明未完成的分解。必要视角不能自动改为可选。</li>
+<li>受管取数完成后，宿主调用 TAE <code>inspect</code> 核对实际可用的观测和证据，固定分析起点后再调用 <code>plan</code>。首问不靠事后补证弥补未传递的必需操作。两个规划器不相互递归调用。</li>
+</ol>
+</section>
 <section id="从问题反推一个可执行的步骤图" class="level3">
 <h3>从问题反推一个可执行的步骤图</h3>
 <p><code>AnalysisPlan</code> 是有向无环的步骤图。可以在用户界面中展开成树。多个视角引用的相同输入只准备一次。计划按本次已知材料编译。需要新证据才能确定的分支使用条件步骤，补证返回后记录实际采用的计划修订。</p>
@@ -541,12 +594,12 @@ code{overflow-wrap:anywhere}#s15 td:first-child{overflow-wrap:anywhere}
 <tbody>
 <tr>
 <td>1 锁定目标</td>
-<td>解析问题、原观测及参照，确认意图是差额、构成、原因、规则还是效果</td>
-<td>唯一比较或待澄清选择</td>
+<td>解析问题和已授权起点，确认意图是差额、构成、事件、规则还是效果</td>
+<td>差额绑定唯一比较，单点绑定观测或对象时窗。含糊处先澄清</td>
 </tr>
 <tr>
 <td>2 绑定约束</td>
-<td>选择模型发布、已批准策略、使用主体、必要操作、成本和时间范围</td>
+<td>核对已固定的模型发布与策略修订，确认使用主体、必要操作、成本和时间范围</td>
 <td>不可变的规划上下文</td>
 </tr>
 <tr>
@@ -576,8 +629,8 @@ code{overflow-wrap:anywhere}#s15 td:first-child{overflow-wrap:anywhere}
 </tr>
 <tr>
 <td>8 核验和陈述</td>
-<td>先核输入和两端，再算贡献。结果可触发排查与调查。逐项建立声明</td>
-<td>贡献表、排查表、调查记录、核验包与限制</td>
+<td>逐项核输入。差额按两端核算贡献，单点按命题核证据。结果可触发下一步</td>
+<td>贡献表、排查表、调查记录、核验包与限制，按实际成立的范围交付</td>
 </tr>
 </tbody>
 </table></div>
@@ -634,12 +687,13 @@ code{overflow-wrap:anywhere}#s15 td:first-child{overflow-wrap:anywhere}
 <section id="方法登记表决定可执行性" class="level3">
 <h3>方法登记表决定可执行性</h3>
 <p>每个方法需登记唯一 <code>method_id@version</code>、适用的所求量与范围、输入状态类型、参与者定义、必要条件、计算约定、复杂度上界、精度、允许声明、输出字段、失败处理和复算方式。未登记的自由代码及语言模型临时产生的公式不得进入正式分摊。</p>
+<p><strong>按版复算（<span class="ref" id="R17">R17</span>）。</strong> 运行时固化实际可运行的方法制品引用、依赖环境、参数、精度和必要的随机轨迹。回放按原制品定位，不能只凭操作名和模式调用当前实现。换算法另建分析，可继续引用原比较。取得同版新证据时追加分析修订。</p>
 <p>对每一条候选路径，成立条件按“全部满足”或“有一条完整可替代路径”计算。明确违反时淘汰该路径。未知而可补证时生成 TSE 请求。权限受限时不产生泄露受限对象的候选。用户指定的必要视角缺失时只能返回部分完成。系统不能因为另一视角更便宜就替用户改变问题。</p>
 <p>候选选择顺序为明确目标与硬约束、固定策略、可核实的完整度、对竞争解释的区分能力、额外读取和计算代价、稳定方法 ID。未选择的候选保留理由。成本同等时优先使用原状态。新的取数不会因为多跑一次而自动成为独立核验。</p>
 </section>
 <section id="计划节点的结构和演进" class="level3">
 <h3>计划节点的结构和演进</h3>
-<p>每个节点包含 <code>step_id</code>、比较及视角、输入引用和条件、获准动作、方法版本、输出类型及单位、预期校验、预算、依赖、触发条件、失败影响与结果引用。边分为数据依赖、执行前提、调查触发和核验依赖。引用已有观测不创建新的查询运行。</p>
+<p>每个节点包含 <code>step_id</code>、分析起点及适用视角、输入引用和条件、获准动作、方法版本、输出类型及单位、预期校验、预算、依赖、触发条件、失败影响与结果引用。边分为数据依赖、执行前提、调查触发和核验依赖。引用已有观测不创建新的查询运行。</p>
 <p>执行时，节点可以等待材料、就绪、运行、成功、受限、失败、取消或待人工复核。执行成功表示步骤按契约完成，调查仍可能得到“未知”。恢复任务按已封存步骤读取，不重新解释自然语言。任何扩大范围、替换目标或放宽策略的请求都需要重新规划。变更比较则另建根记录。</p>
 </section>
 <section id="一份生成结果示意" class="level3">
@@ -662,7 +716,7 @@ code{overflow-wrap:anywhere}#s15 td:first-child{overflow-wrap:anywhere}
 <tr>
 <td>P0</td>
 <td>两个实际观测及比较定义</td>
-<td>授权及 C04 成立后输出目标为 −10 个百分点的比较</td>
+<td>确认已绑定的比较仍满足授权及 C04，固定本视角目标为 −10 个百分点</td>
 </tr>
 <tr>
 <td>P1</td>
@@ -682,7 +736,7 @@ code{overflow-wrap:anywhere}#s15 td:first-child{overflow-wrap:anywhere}
 <tr>
 <td>P4</td>
 <td>P2、批准的组合维度</td>
-<td>发现结构影响突出，检查线与班次组合。未取得联合状态时保持待补证</td>
+<td>检查线与班次组合。仅在原版允许且能恢复联合状态时申请补证，需新发布时停止此分支</td>
 </tr>
 <tr>
 <td>P5</td>
@@ -697,7 +751,7 @@ code{overflow-wrap:anywhere}#s15 td:first-child{overflow-wrap:anywhere}
 <tr>
 <td>P7</td>
 <td>各步骤已得证据与缺口</td>
-<td>逐视角核算、形成有依据的声明。允许先发布数学部分，后续追加调查修订</td>
+<td>按视角形成声明，交宿主按报告要求出具。允许独立交付的数学部分可先发，调查后续追加修订</td>
 </tr>
 </tbody>
 </table></div>
@@ -717,7 +771,7 @@ code{overflow-wrap:anywhere}#s15 td:first-child{overflow-wrap:anywhere}
 <tbody>
 <tr>
 <td>原始目标</td>
-<td><code>cmp-week</code>，两端是全厂格，不是屏幕可见行之和</td>
+<td><code>cmp-week</code>，两端均以原始全厂格为准</td>
 <td>退回比较解析，禁止替换目标</td>
 </tr>
 <tr>
@@ -743,7 +797,36 @@ code{overflow-wrap:anywhere}#s15 td:first-child{overflow-wrap:anywhere}
 </tbody>
 </table></div>
 <p><strong>补证需要给 TSE 什么。</strong> 放入原观测、输出位置、发布与绑定、原快照和截止、所需操作、角色路径、粒度、基础量、父量、成员全集及授权上下文。TSE 回传每项是否可按原版获得以及实际恢复的状态引用。原观测不能恢复时，另建分析的建议要让用户看见。不得把新读取的当前数据挂到旧读数下面。</p>
-<p><strong>如何防止计划反复补证。</strong> 每份请求以端点、操作、必要状态、角色粒度、数据版本和授权上下文判重。补证后只重新求值依赖这些材料的步骤。若没有新增可用条件，记录尚缺条目和停止原因。调查中新发现的假设进入下一份有界计划修订，不能回写已经执行的节点。</p>
+</section>
+<section id="分开登记三类材料动作r07" class="level3">
+<h3>分开登记三类材料动作（<span class="ref" id="R07">R07</span>）</h3>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>意图</th>
+<th>版本与范围约束</th>
+<th>结果与去重依据</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>supplement</code> 同版构成恢复</td>
+<td>先读已保存状态，再用原快照，最后考虑有方向、已批准且能证明版本对应的实现</td>
+<td>目标观测不变，按原端点、状态、粒度、操作、版本和授权上下文判重。新读取形成关联观测</td>
+</tr>
+<tr>
+<td><code>investigation</code> 调查取证</td>
+<td>明确对象、事件发生窗、记录可知截止、本次读取版本和所核命题。通过 TSE 受管 <code>execute</code> 或宿主批准的材料入口取证</td>
+<td>追加证据与调查修订。按命题、对象、窗口、记录截止、来源版本和权限判重。后录工单不得改变原数值依据</td>
+</tr>
+<tr>
+<td><code>restate</code> 新依据重述</td>
+<td>明确确认新数据、规则或映射与范围。新计划须重新检查权限</td>
+<td>按新依据、范围和用途登记独立动作。产生新观测，需要解释差额时另建比较，保存原报引用</td>
+</tr>
+</tbody>
+</table></div>
+<p>三类请求都受宿主动作账本约束。补证后只重新求值依赖新增材料的步骤。若没有新增可用条件，记录尚缺条目和停止原因。调查中新发现的假设进入下一份有界计划修订，不能回写已经执行的节点。</p>
 </section>
 </section>
 <section id="s05" class="level2">
@@ -788,11 +871,12 @@ code{overflow-wrap:anywhere}#s15 td:first-child{overflow-wrap:anywhere}
 </tbody>
 </table></div>
 <p>逐视角核对 <code>Δ = Σcᵢ + u + m + ε</code>。定义了余项不代表验证成立。完整分解还要求另行证明输入覆盖、方法适用、端点重建、分项正确且不存在未解释的实质余项。模型误差即使净值为零也要呈现两个端点的拟合差。</p>
+<p><strong>父量证据（<span class="ref" id="R09">R09</span>）。</strong> 每个父量分别标明原报、按分区重构或独立来源对照。已存在原报时必须逐端核对。按分组加总后再与同一组输入相加的结果比较，只能证明算术一致。须另凭成员全集、逐事实计入约束或受管范围凭据证明完整性。已有充分覆盖依据时无需再取一次同源总量。未分配的算术余额不能作为已查明的业务扣减。</p>
 <p><strong>加和与差额。</strong> 对 y = Σaᵢxᵢ + b，在固定系数与固定常数下，cᵢ = aᵢ(xᵢ₁ − xᵢ₀)。销售额 +30 万、成本 +40 万，利润变化 −10 万。正向 +30、负向 −40 分列。变化的系数或截距是额外输入或规则，不能当常数忽略。固定分区的可加总量直接使用每个成员的有符号变化。</p>
 </section>
 <section id="比率与均值采用中心化的对称分解" class="level3">
 <h3>比率与均值采用中心化的对称分解</h3>
-<p>令组 i、时期 t 的分子为 Nᵢₜ、分母为 Dᵢₜ。分母代表非负且可合并的业务暴露，父级 Dₜ &gt; 0。分子与分母的分组必须各自可加。Rₜ = ΣNᵢₜ / Dₜ，rᵢₜ = Nᵢₜ / Dᵢₜ，wᵢₜ = Dᵢₜ / Dₜ。mean 表示两期算术均值，δ 表示本期减基期。</p>
+<p>令组 i、时期 t 的分子为 Nᵢₜ、分母为 Dᵢₜ。分母代表非负且可合并的业务暴露，父级 Dₜ &gt; 0。分子与分母的分组必须各自可加。Rₜ = ΣNᵢₜ / Dₜ，Dᵢₜ &gt; 0 时 rᵢₜ = Nᵢₜ / Dᵢₜ，wᵢₜ = Dᵢₜ / Dₜ。mean 表示两期算术均值，δ 表示本期减基期。</p>
 <div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
 <thead>
 <tr>
@@ -834,8 +918,8 @@ code{overflow-wrap:anywhere}#s15 td:first-child{overflow-wrap:anywhere}
 </thead>
 <tbody>
 <tr>
-<td>成员只有一端存在，另一端经证明为零暴露且零分子</td>
-<td>在模型允许空成员时按等价式单列进入或退出净贡献。没有该端的率，默认不再分成组内与结构</td>
+<td>已确认真实进入或退出，缺失端的暴露和分子均为零，模型允许该处理</td>
+<td>默认中点法以存在端的率作为内部计算占位，组内为零，净贡献全计入结构。进退仅作标签，不能再加一次。缺失端显示不适用</td>
 </tr>
 <tr>
 <td>两端均无暴露且分子为零</td>
@@ -855,6 +939,39 @@ code{overflow-wrap:anywhere}#s15 td:first-child{overflow-wrap:anywhere}
 </tr>
 </tbody>
 </table></div>
+</section>
+<section id="成员进退的默认法与单列法r04" class="level3">
+<h3>成员进退的默认法与单列法（<span class="ref" id="R04">R04</span>）</h3>
+<p>基期只有甲组 50/100，本期甲组仍为 50/100，乙组新开为 100/100。总体从 50% 升至 75%，中心 62.5%。甲组权重下降 50 个百分点，贡献 −0.5 × (0.5 − 0.625) = +0.0625。乙组权重升至 50%，贡献 0.5 × (1 − 0.625) = +0.1875。下表以百分点核对各项。</p>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>方法</th>
+<th style="text-align: right;">组内合计</th>
+<th style="text-align: right;">结构合计</th>
+<th style="text-align: right;">进退单列</th>
+<th style="text-align: right;">总差</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>默认中点法</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">+25 个百分点</td>
+<td style="text-align: right;">仅标签</td>
+<td style="text-align: right;">+25 个百分点</td>
+</tr>
+<tr>
+<td>另行登记的单列法</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">+6.25 个百分点</td>
+<td style="text-align: right;">+18.75 个百分点</td>
+<td style="text-align: right;">+25 个百分点</td>
+</tr>
+</tbody>
+</table></div>
+<p>单列法需独立登记方法及版本，获准选择时以等价式计算进退项，不再将该项并入结构。策略必须指明进退项是否计入调查触发量。例如仅以结构绝对值超过 10 点触发时，上表只有默认法满足。历史记录按实际方法保留，不能改写分项。</p>
+<p>本例的前提是已证实真实新开且允许空成员。若 T = (A/P) × (P/C) 的原始定义要求每个参与格 P、C 均正，不能靠占位率或 A/C 化简跨过原定义域。先停用不成立的视角，其余独立能力另判。</p>
 </section>
 <section id="公式分配先决定谁可以被替换" class="level3">
 <h3>公式分配先决定谁可以被替换</h3>
@@ -896,6 +1013,7 @@ code{overflow-wrap:anywhere}#s15 td:first-child{overflow-wrap:anywhere}
 </tbody>
 </table></div>
 <p>原报差额为 93 − 100 = −7。在新规则下统一重述的变化为 −2。若问题是分配原报差额，输入项为两行差的均值 −2.5，规则项为两列上下差的均值 −4.5。两者合计 −7。不能把重述的 −2 再加进去。只取得新规则的两个格时，在获准的共同域内仍可报告新规则重述结果，但缺少完整四格就不能做上述分摊。</p>
+<p><strong>旧版顺序法（<span class="ref" id="R16">R16</span>）。</strong> main 的历史三格顺序是旧规则旧输入 100 → 旧规则新输入 97 → 新规则新输入 93，得数据 −3、规则 −4。保留原计算顺序、输入、精度、版本与名称。不得将它升级标记为四格对称法。每个跨版格必须有对应规则、实际输入、求值授权与可用域。不能合法交叉求值时只展示已成立的原报或同规则局部对照。</p>
 </section>
 </section>
 <section id="s06" class="level2">
@@ -1051,7 +1169,7 @@ code{overflow-wrap:anywhere}#s15 td:first-child{overflow-wrap:anywhere}
 <h2><b>08</b>从异常到业务原因调查<a aria-label="返回目录" href="#top">↑</a></h2>
 <section id="将为什么缩小成能被反驳的命题" class="level3">
 <h3>将“为什么”缩小成能被反驳的命题</h3>
-<p>调查以一个明确的比较、贡献行、群体或业务对象为起点。先列出观察到的变化，再从 TSM 业务驱动关系中匹配能作用于这个量的候选机制。结构项优先找改变暴露或归属的事件，组内项优先找改变产出、质量或效率的事件。让用户能看到“为什么现在查这个”。</p>
+<p>按 R03，调查可从比较、单个获准观测或获准的对象和时窗发起。候选、贡献行和既有假设可作为上下文。先明确要核查的事实或变化，再从 TSM 业务驱动关系中匹配候选机制。结构项优先找改变暴露或归属的事件，组内项优先找改变产出、质量或效率的事件。没有比较时不输出差额、贡献份额或损失估计。</p>
 <p><code>HypothesisInstance</code> 固定假设版本、待解释的量、预期方向、对象路径、影响窗口和滞后、必要前提、支持材料、可区分的反证、竞争解释、证据要求与停止条件。候选必须区分数据问题、度量规则变化、经营活动和外部环境。无法形成可核实命题时保留待澄清问题。</p>
 <div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
 <thead>
@@ -1083,9 +1201,9 @@ code{overflow-wrap:anywhere}#s15 td:first-child{overflow-wrap:anywhere}
 <section id="如何决定下一次取证" class="level3">
 <h3>如何决定下一次取证</h3>
 <ol type="1">
-<li><strong>先排除会推翻比较的条件。</strong> 范围、完整度、撤销、映射、迟报和定义变化优先。发现对原贡献有实质影响的输入问题，先冻结受影响声明并发起更正。</li>
+<li><strong>先排除会推翻原事实或比较的条件。</strong> 范围、完整度、撤销、映射、迟报和定义变化优先。发现对原贡献有实质影响的输入问题，先冻结受影响声明并发起更正。</li>
 <li><strong>列出对立预测。</strong> 例如设备实际调整应该有生效的设备清单及排产修订，编码调整可能只出现映射差异。优先读取能让两个解释产生不同预测的材料。</li>
-<li><strong>将每个问题编译为受管动作。</strong> 指明目标主体、关系路径、事件类型、发生区间、当时可知截止、必要字段、覆盖要求和输出粒度。由 TSE 或宿主批准的取证接口执行。没有获准路径的假设留给业务人员处理。</li>
+<li><strong>将每个问题编译为受管动作。</strong> 指明目标主体、关系路径、事件类型、发生区间、当时可知截止、必要字段、覆盖要求和输出粒度。按 R07 登记调查动作，由 TSE 的受管执行或宿主批准的材料入口取证。没有获准路径的假设留给业务人员处理。</li>
 <li><strong>平衡成本与信息。</strong> 先完成规定的支持和反证检查，再按结论可能改变的范围、区分能力、证据独立性和成本排序。不具备校准概率时采用可解释的规则顺序。不给未验证假设编造收益概率。</li>
 <li><strong>对齐并核算暴露。</strong> 检查事件当时的设备归属、有效排产、可用替代、计入对象与业务期。将事件区间与有效窗口求交，同一对象重叠事件取并集。设备分钟、产线分钟和损失件数是三个不同量。</li>
 <li><strong>更新和停止。</strong> 每轮重新评估支持与反证、缺口及允许声明。已完成必要核查、无区分能力、等待外部记录、权限不足、预算用尽、源不可达和用户取消分开记录。再次进入时仅开展获批且仍有意义的动作。</li>
@@ -1141,7 +1259,7 @@ code{overflow-wrap:anywhere}#s15 td:first-child{overflow-wrap:anywhere}
 <h2><b>09</b>结论可信性与独立核验<a aria-label="返回目录" href="#top">↑</a></h2>
 <section id="声明是最小的发布与撤回单位" class="level3">
 <h3>声明是最小的发布与撤回单位</h3>
-<p>每个 <code>Claim</code> 记录声明 ID 和修订、主体、谓词、对象或规范数值、单位、方向、比较与范围、时间、视角和方法、直接原件及派生过程、支持和反证、未完成检查、允许表达、可见对象、生成与审核身份、替代关系。声明之间组成有向依赖，任何结论均不得回过头充当自身的独立证据。</p>
+<p>每个 <code>Claim</code> 记录声明 ID 和修订、主体、谓词、对象或规范数值、单位、方向、分析起点与范围、涉及差额时的比较引用、时间、视角和方法、直接原件及派生过程、支持和反证、未完成检查、允许表达、可见对象、生成与审核身份、替代关系。声明之间组成有向依赖，任何结论均不得回过头充当自身的独立证据。</p>
 <div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
 <thead>
 <tr>
@@ -1152,7 +1270,12 @@ code{overflow-wrap:anywhere}#s15 td:first-child{overflow-wrap:anywhere}
 </thead>
 <tbody>
 <tr>
-<td>观测与比较</td>
+<td>单点事实</td>
+<td>设备中断与作业窗口重合 50 分钟</td>
+<td>受管事件、对象与排产关系、时窗、覆盖和可知截止，按区间并集核实</td>
+</tr>
+<tr>
+<td>比较事实</td>
 <td>TEEP 从 66% 到 56%</td>
 <td>两端及 C04 可查，范围、参照、单位正确</td>
 </tr>
@@ -1202,7 +1325,7 @@ code{overflow-wrap:anywhere}#s15 td:first-child{overflow-wrap:anywhere}
 <tbody>
 <tr>
 <td>1 身份与原件</td>
-<td>从原始运行及输出格定位实际输入，重新核对权限、用途、版本、工件和引用完整性</td>
+<td>按类型核对原件。观测锁定精确发布、来源执行、尝试和坐标，目标等核其批准或生成依据。逐项复核权限、用途、版本及完整性</td>
 <td>不得用同名最新结果替代。只报告有权得知的可用性</td>
 </tr>
 <tr>
@@ -1259,11 +1382,11 @@ code{overflow-wrap:anywhere}#s15 td:first-child{overflow-wrap:anywhere}
 <tbody>
 <tr>
 <td>清单</td>
-<td>比较、计划和实际路径、使用者与用途、模型发布、绑定、策略及方法制品版本、分析修订</td>
+<td>分析起点、适用的比较、计划和实际路径、使用者与用途、模型发布、绑定、策略及方法制品版本、分析修订</td>
 </tr>
 <tr>
 <td>输入</td>
-<td>两端原始值与位置、状态、身份和覆盖，受控原件或可按版恢复的引用、可用期限、访问条件</td>
+<td>按类型保存的原始值与位置、状态、身份和覆盖，受控原件或可按版恢复的引用、可用期限、访问条件</td>
 </tr>
 <tr>
 <td>运算</td>
@@ -1281,6 +1404,7 @@ code{overflow-wrap:anywhere}#s15 td:first-child{overflow-wrap:anywhere}
 </table></div>
 <p>借鉴 <a href="https://www.w3.org/TR/prov-dm/">W3C PROV 数据模型</a> 对实体、活动和责任主体的区分，TallyGraph 额外记录业务期、可知时间、比较轴、贡献口径和声明上限。不强制引入新的图数据库。</p>
 <p><strong>复核分三种。</strong> 阅读原件和历史判定可以核对当时报告。重放需要封存的同版输入、方法与必要随机轨迹。独立复核还要从原状态按公开公式、独立实现或独立业务来源交叉核对。只剩历史结果时只能查阅原记录。重新读取最新数据属于新计算。相同实现再次运行也不能单独证明原始业务资料真实无误。</p>
+<p><strong>可复算性与保留期（R17、<span class="ref" id="R19">R19</span>）。</strong> 对照原结果时分别核查数值、输入范围、假设、反证和声明限制，模板版本变化不能跳过对应检查。方法制品不可用时保留原报告及可做的独立核算，不能标成按原版重放。每份核验包在写入时登记依赖的两端状态、补证版本和所需制品，受管保留关系交宿主处理。材料到期后重新评估原值回看、已存状态复算、源数据重读及按版执行四项能力。保留引用不授予永久读权。</p>
 </section>
 </section>
 <section id="s10" class="level2">
@@ -1331,10 +1455,41 @@ code{overflow-wrap:anywhere}#s15 td:first-child{overflow-wrap:anywhere}
 </section>
 <section id="完整调用路径" class="level3">
 <h3>完整调用路径</h3>
-<p>用户在问数、已发布应用、分析报告或监控信号上点选某个结果。宿主解析其来源并调用 <code>inspect</code>。比较明确后生成 <code>plan</code>，预览将采用哪些视角、预计需要哪些额外材料以及会触及的权限。已经获准的低成本分析可自动执行。需要新授权的动作只暂停对应步骤。</p>
-<p>执行形成 <code>AnalysisRun</code>，某个步骤可有多个执行尝试。一个用户动作由空间、原动作 ID 与动作内容共同去重。同一 ID 被用于不同内容时拒绝。跨请求缓存只复用身份域、用途、比较、方法、输入修订、精度及策略均相容的不可变材料，读取时再次检查权限。接收人可见性独立计算。</p>
-<p><strong>调查动作。</strong> 先登记动作及预算占用，再交付取证请求。保存请求凭据、尝试和返回材料。可恢复错误在确认幂等后重试。超时且无法判断对方是否已接收时，先查原动作，禁止再次盲发。恢复时以持有有效租约的执行者写入一次正式结果。过期回调不得覆盖新修订。按实际使用清算预算。</p>
-<p><strong>封存与分发。</strong> 输出、依赖关系和核验结果作为同一修订发布。大工件可先写入受控存储，清单完整后才切换可读修订。发送任务引用已批准的声明版本。若发布后权限撤销，停止后续受限读取及转发，保留有权访问的审计记录。</p>
+<p>首次提问按第 4 章先推导材料需求。已有结果的追问从 <code>inspect</code> 开始，先核对原始来源。明确差额比较或单点调查起点后，以 <code>plan</code> 展示视角、材料、费用和权限。已有授权内的动作可按策略执行，新授权只暂停相应步骤。正式工作流图按发布版固定，TAE 仅在获批节点和动作集合内生成分析步骤，不向运行中的工作流动态插入节点。</p>
+<p>执行形成 <code>AnalysisRun</code>，某个步骤可有多个执行尝试。一个用户动作由空间、原动作 ID 与动作内容共同去重。同一 ID 被用于不同内容时拒绝。跨请求缓存只复用身份域、用途、分析起点、方法、输入修订、精度及策略均相容的不可变材料，读取时再次检查权限。接收人可见性独立计算。</p>
+<p><strong>动作、预算与恢复（<span class="ref" id="R08">R08</span>）。</strong> TAE 列出步骤、预计代价与优先级，TSE 提供实际读取量。宿主唯一持有动作登记、审批、额度预留、租约和清算。先登记再派发，记录每次尝试和回执。重试不重复结算同一次成功交付，独立新增读取仍按实记账。超时而发送状态不明时先核对原动作，不自动重发可能引起外部写入的工作流。恢复时复查权限和租约，迟到回调不能覆盖新修订。</p>
+<p><strong>运行内提交与正式使用（<span class="ref" id="R13">R13</span>）。</strong> 首批由应用或问数引用已成功且终态封存的原件。后续同图分析只能读取已提交、核验并且本运行内获准的观测，未提交值不进入分析。图内节点不等待本次运行结束，报告可先形成带引用草稿。对外分发或正式跨运行引用需来源运行成功、终态清单封存并核实、结果质量满足要求且当前用途逐项复权。跨运行输入必须显式指向来源，不能伪造本地图中的查询事件。收到“已完成”消息但清单未封存时保持等待。</p>
+<p><strong>声明封存与交付。</strong> 输出、依赖关系和核验结果作为同一修订提交，原件齐备后才切换可读修订。发布后权限撤销，立即停止后续受限读取及转发，保留获准的审计记录。</p>
+</section>
+<section id="逐条声明与宿主三档出具r14" class="level3">
+<h3>逐条声明与宿主三档出具（<span class="ref" id="R14">R14</span>）</h3>
+<p>TAE 先剔除越界语句，交出可用声明、未满足项与限制。宿主按获批模板和用户要求对照必需项、期望项和核验缺口，再执行原生报告门禁。任务已结束、操作成立、声明可见与整份报告可出具分别记录。旧措辞策略不能放宽 TAE 的声明上限。</p>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table class="two">
+<thead>
+<tr>
+<th>交付要求</th>
+<th>宿主如何处理</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>必需总差已成立，分解仅为可选增强</td>
+<td>保留有依据的总差，其他检查均通过时允许 <code>formal</code></td>
+</tr>
+<tr>
+<td>期望项未满足或核验有非阻断性缺口</td>
+<td>说明不足，至少降为 <code>degraded</code>。更严格的原生规则仍可暂缓</td>
+</tr>
+<tr>
+<td>必需贡献或其他必要声明不成立，或接收人无权获得必需内容</td>
+<td><code>withheld</code> 暂缓该报告。另行获准的原值视图可以保留</td>
+</tr>
+<tr>
+<td>约定交付调查过程和判断边界，必要核查完成但结论未知</td>
+<td>如实给出未知、反证与局限。按实际交付是否完整判定，不能把未知改写成确认</td>
+</tr>
+</tbody>
+</table></div>
 </section>
 <section id="同一分析在不同产品中的表现" class="level3">
 <h3>同一分析在不同产品中的表现</h3>
@@ -1344,6 +1499,7 @@ code{overflow-wrap:anywhere}#s15 td:first-child{overflow-wrap:anywhere}
 <li><strong>监控。</strong> 信号分别保存触发依据与被解释的实际比较。超过告警阈值、低于业务目标和比上期下降可同时存在。调查任务由策略决定，共用底层观测，独立记录各自差额。</li>
 <li><strong>报告。</strong> 只装配接收人有权查看的声明。隐藏行后重新判断能否展示总体、余额、排名和证据摘要。没有完整授权的读者不能靠总数减已知行推回单个受限对象。</li>
 </ul>
+<p><strong>固定分享与更正（<span class="ref" id="R10">R10</span>）。</strong> 动态视图打开时可解析最新可用点，用户点击分析后固定其原格。正式报告与固定分享记录当时有序点集、比较、声明修订、允许投影、交付时间及接收范围。迟到补算不得因业务日早于截止而自动进入旧分享。每次打开重新授权，只读展示，不触发查询或调查。更正沿精确依赖传播，原版与后继版本分别保留并标明当前状态。已导出文件不能保证收回，按交付记录定位接收方。</p>
 </section>
 <section id="语言生成的边界" class="level3">
 <h3>语言生成的边界</h3>
@@ -1401,7 +1557,7 @@ code{overflow-wrap:anywhere}#s15 td:first-child{overflow-wrap:anywhere}
 <section id="只接入候选发现" class="level3">
 <h3>只接入候选发现</h3><figure><div class="route"><i>授权联合格</i><span>→</span><i>WisePizza 提名</i><span>→</span><i>回译谓词</i><span>→</span><i>原格复算</i><span>→</span><i>核对交叠</i></div><figcaption>外部求解器只建议查哪些群体。正式贡献按本次的比较、成员和计算方法重新确定。</figcaption></figure>
 <p>WisePizza 适合从多个离散维度中提名少量变化突出的切片。TAE 的 <code>CandidateProvider</code> 接受已经授权和对齐的两期数据，返回有限个可以在原始状态上重新求值的谓词。内置搜索、WisePizza 和将来的其他搜索器共享这一个边界。正式分摊、候选复核和发布使用 TAE 的同一套服务。</p>
-<p><strong>技术取舍。</strong> 先自建稳定的输入和输出规范、原始格复算及重叠处理。复用上游分组特征生成、稀疏选择和求解器的能力。首期不复制整个仓库，不把绘图、报告和第三方拟合对象引入业务协议。仅在组合空间或候选质量值得额外依赖时启用可选 Python 执行环境。</p>
+<p><strong>技术取舍。</strong> S5a 先提供稳定的输入和输出规范、内置搜索、原始格复算及重叠处理。S7 在组合空间或候选质量确有需要时，再在可选 Python 环境中复用上游分组特征生成、稀疏选择和求解器。绘图、报告和第三方拟合对象留在适配边界之外。</p>
 </section>
 <section id="输入如何从-tse-转换" class="level3">
 <h3>输入如何从 TSE 转换</h3>
@@ -1450,7 +1606,7 @@ code{overflow-wrap:anywhere}#s15 td:first-child{overflow-wrap:anywhere}
 <thead>
 <tr>
 <th>参数或输出</th>
-<th>建议决定</th>
+<th>适配约定</th>
 <th>原因</th>
 </tr>
 </thead>
@@ -1569,7 +1725,7 @@ code{overflow-wrap:anywhere}#s15 td:first-child{overflow-wrap:anywhere}
 </tr>
 </tbody>
 </table></div>
-<p>1.0 先吸收分离问题、机制、估计与反驳的设计。普通业务调查无需安装 DoWhy。确定性公式和规则四格优先使用主规范的原生核算，复杂模型在条件齐备时进入可选适配。三个入口共享输入授权、预算、工件和证据规则，各自登记所求量与拒绝条件。</p>
+<p>普通业务调查按 S5b 实施，无需安装 DoWhy。确定性公式和跨版四格优先使用主规范的原生核算，复杂模型在 S7 按条件进入可选适配。三个入口共用宿主授权、预算与工件机制，分别登记所求量与拒绝条件。</p>
 </section>
 <section id="a-成对的确定性变化" class="level3">
 <h3>A　成对的确定性变化</h3>
@@ -1695,10 +1851,11 @@ code{overflow-wrap:anywhere}#s15 td:first-child{overflow-wrap:anywhere}
 <section id="1-先沿用已交付的两期观测" class="level3">
 <h3>1　先沿用已交付的两期观测</h3>
 <p>承接 TSM 与 TSE 手册。合成空间 <code>demo-mfg</code>，已发布 <code>production@3 / binding@7 / release-31</code>，使用 B1。工厂 1050 在 Asia/Shanghai 的业务日为 08 时至次日 08 时，日班和夜班以 20 时为界。以 2026 年 12 月 15 日为基期，12 月 22 日为本期，两期均已闭账。假定分析者具备本例所用范围的完整读取及复核权限。</p>
+<p>如果用户在首问就要求按线解释，宿主在 TSE 逻辑绑定后调用 <code>requirements</code>（R05）。TAE 把 K1 两端、G1 成员、A、C、共享 P 及父值覆盖列为 C06 必需材料。若直接因子视角为可选增强，另列 C07 的有序输入对应。TSE 据此选择 B1 并执行。若用户点开的是已有报告，先核原件及实际状态，无需重跑。</p>
 <ul>
 <li>K1 对应 <code>cmp-week</code>，引用 <code>obs-15</code> 与 <code>obs-22</code> 两个原始全厂格。即使原屏幕只展示甲线和全厂，底层保留有权使用的两条线及父级状态。</li>
-<li>K2 对应 <code>cmp-goal</code>，本期与 <code>goal@4</code> 比较，56% − 60% = −4 个百分点。只有目标标量，不能把以下各项按比例缩放后解释这 −4 点。</li>
-<li>若用户点开的是 B2 的 <code>wf-9 / version-12 / publication-23 / card-eff / T</code>，没有已批准的同版构成对应时，保持 B2 能力。不能因为 B1 碰巧算出同一个 56% 就借用 B1 的分解。</li>
+<li>K2 对应 <code>cmp-goal</code>，本期与 <code>goal@4</code> 比较，56% − 60% = −4 个百分点。目标引用保留批准版、对象、期间、口径与原值，无需编造目标的运行格。缺少分项目标，这 −4 点不能按以下各项的比例分配。</li>
+<li>B2 若只有原生日报标量，按 <code>wf-9 / version-12 / publication-23 / card-eff / T</code> 和两期精确执行核对。即使 v12 重发，原报告也仍指向 publication-23。两端可比即可独立给出 C04。缺少获准同版构成时拒绝按线解释，不能借相同的 56% 换用 B1。若报告要求必需贡献则暂缓该报告，合法总差可独立查阅。</li>
 </ul>
 <div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
 <thead>
@@ -1927,6 +2084,7 @@ code{overflow-wrap:anywhere}#s15 td:first-child{overflow-wrap:anywhere}
 <section id="第一轮-h1-指向哪一种变化" class="level3">
 <h3>第一轮　H1 指向哪一种变化</h3>
 <p>沿用 <code>cmp-week</code> 的 G1 结构项。需要区分三个命题，即“记录产能发生迁移”“已批准了一次设备调整”“对应设备已实际转线并改变了生产”。下面增加的记录仅用于演示证据更新。它们没有出现在原始查询中。</p>
+<p>两次追加读取都是 <code>investigation</code> 调查动作。宿主预留预算并登记每次取证，保留对象、事件发生期、可知截止、实际来源与读取版本。后到材料产生新的调查判断，不改写 <code>cmp-week</code> 的数值依据。若需恢复当时缺失的原始构成，另走 <code>supplement</code>。</p>
 <div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
 <thead>
 <tr>
@@ -1963,6 +2121,7 @@ code{overflow-wrap:anywhere}#s15 td:first-child{overflow-wrap:anywhere}
 <section id="第二轮-用户主动追问停机" class="level3">
 <h3>第二轮　用户主动追问停机</h3>
 <p>本例四个格均改善，默认不会声称“组内恶化触发 H2”。若用户提供“当班有过停机”的线索，另行批准 H2 的核查范围和预算。以设备 E7、乙线日班中的一个排产任务为例，R2 与 F5 确定其有效作业窗口为 08:00 至 12:00。以下是在复核时重建该日不同时间可知的事实。</p>
+<p><strong>不要求贡献行的入口（R03）。</strong> 用户也可以仅指向已获准的 E7 及该任务时窗，问“当时是否发生过中断”。此时没有 K1、没有贡献行，仍可核实以下事实。调查结果不包含全厂差额、贡献占比或确定损失。</p>
 <div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
 <thead>
 <tr>
@@ -2040,6 +2199,7 @@ code{overflow-wrap:anywhere}#s15 td:first-child{overflow-wrap:anywhere}
 </tbody>
 </table></div>
 <p>点开 C-B 的乙线行，可以依次看到 480/1000、1500/3000、25% 与 75%、组内 +1 点和结构 −6 点，再到两期 F1、F3、P 的有效性与实际覆盖。若复核者只有聚合访问权，可验证聚合公式，源明细显示为不可核验。发布时按该身份重新判断可见范围。</p>
+<p><strong>出具举例（R14）。</strong> 报告必需项仅为 C-A、C-B 时，两项成立且宿主其他检查通过即可正式出具。若还期望现场交接确认而材料未到，说明缺口并降档。若合同明确要求该确认作为必需项，暂缓相应报告。独立的调查记录可如实保留“实际转线未决”，不得以 C-E 填补空白。</p>
 </section>
 <section id="更正走两条不同路径" class="level3">
 <h3>更正走两条不同路径</h3>
@@ -2055,7 +2215,7 @@ code{overflow-wrap:anywhere}#s15 td:first-child{overflow-wrap:anywhere}
 <h2><b>15</b>现有工程取舍与实施顺序<a aria-label="返回目录" href="#top">↑</a></h2>
 <section id="基线和迁移原则" class="level3">
 <h3>基线和迁移原则</h3>
-<p>设计基线为 <code>main@e388d9c2</code>。能力来源另参照 <code>feat/business-operations@b025838e</code>。下表以这两个快照为准，行号用于定位当时实现。后端相对目录为 <code>backend/app/</code>，Harness 归因指 <code>packages/harness/src/agentlab_harness/attribution/__init__.py</code>。建议在 main 上逐项提取已验证的领域能力，维持用户原有的问数、工作流、业务应用和报告入口。</p>
+<p>设计基线为 <code>main@e388d9c2</code>。能力来源另参照 <code>feat/business-operations@b025838e</code>。下表以这两个快照为准，行号用于定位当时实现。后端相对目录为 <code>backend/app/</code>，Harness 归因指 <code>packages/harness/src/agentlab_harness/attribution/__init__.py</code>。在 main 上按职责逐项提取可用的领域能力，维持用户原有的问数、工作流、业务应用和报告入口。</p>
 </section>
 <section id="从-main-保留并加强" class="level3">
 <h3>从 main 保留并加强</h3>
@@ -2086,7 +2246,7 @@ code{overflow-wrap:anywhere}#s15 td:first-child{overflow-wrap:anywhere}
 <tr>
 <td><code>analysis/decompose.py</code> 575–656</td>
 <td>比率对称分解、父量核对等数值计算</td>
-<td>提取为首批确定性算子。正式视角强制取得两端父量、全部分区和空值依据</td>
+<td>按 R04 先证实进退及空值语义。默认进退归结构，单列法独立登记。按 R09 核两端父量和成员覆盖</td>
 </tr>
 <tr>
 <td><code>analysis/rca.py</code> 416–468、642–650、746–781</td>
@@ -2097,6 +2257,26 @@ code{overflow-wrap:anywhere}#s15 td:first-child{overflow-wrap:anywhere}
 <td>Harness 归因 1845–1891、1932–1945</td>
 <td>异常组与尾部对照、既有 L0–L3 结果组织</td>
 <td>复用探索入口和历史阅读。结果选择的对照不得充当因果识别。原层级不能代替逐条发布判断</td>
+</tr>
+<tr>
+<td><code>engine/compare.py</code> 40–48、1604–1653</td>
+<td>已有三格顺序法</td>
+<td>保留历史顺序和精度。S2 起标明规则断点，S7 另行交付统一重述与四格对称分配</td>
+</tr>
+<tr>
+<td><code>engine/evidence_reader.py</code> 142–167、<code>engine/nodes/analysis.py</code> 142–170、<code>engine/runner.py</code> 1282–1292</td>
+<td>原生证据读者、本次运行查询输入与终态封存</td>
+<td>R11–R13 要求按发布事件和实际执行严格授权。先用终态原件，后开同图已提交观测。跨运行不得伪造本地图中的查询</td>
+</tr>
+<tr>
+<td><code>engine/issuance.py</code> 484–525、<code>apps/resolve.py</code> 206–216、1250–1269</td>
+<td>三档出具与趋势选择</td>
+<td>先限制每条声明，再按必需与期望项交宿主出具。固定分享保存当时点集，不按截止日期重选</td>
+</tr>
+<tr>
+<td><code>data/table_versions.py</code> 2238–2274</td>
+<td>上传快照保留与回收</td>
+<td>按 R19 将获准的端点、补证和核验包依赖纳入宿主保留管理。到期收窄相应能力</td>
 </tr>
 </tbody>
 </table></div>
@@ -2133,9 +2313,14 @@ code{overflow-wrap:anywhere}#s15 td:first-child{overflow-wrap:anywhere}
 <td>待办未完成时按具体声明限制。计划通过不代表全部调查通过</td>
 </tr>
 <tr>
-<td><code>monitoring/worker.py</code> 691–697、1090–1109、1134–1136</td>
-<td>保留告警时的原始目标与两期信息、任务触发和恢复</td>
-<td>两笔比较分别建档。默认分析与自定义策略合为一份有依赖的计划，禁止顺序拼接两套贡献</td>
+<td><code>monitoring/worker.py</code> 682–698、1090–1136、1172–1173</td>
+<td>保留两笔差额、质量、触发事实与任务状态</td>
+<td>分离监控记录、来源观测和诊断运行。不得把定义摘要当成数据版本，或将诊断 ID 当作原始取数 ID。默认和自定义策略合成一份计划</td>
+</tr>
+<tr>
+<td><code>monitoring/observation_history.py</code> 62–130、<code>execution.py</code> 77–102、<code>replay.py</code> 297–319</td>
+<td>保留替代链、故障恢复和历史模拟</td>
+<td>按当前绑定重查历史属于新评估。原版复算按 R17 只使用冻结材料及方法</td>
 </tr>
 <tr>
 <td><code>monitoring/investigation_hypotheses.py</code> 84–153</td>
@@ -2170,9 +2355,9 @@ code{overflow-wrap:anywhere}#s15 td:first-child{overflow-wrap:anywhere}
 </tbody>
 </table></div>
 </section>
-<section id="未来工程组织" class="level3">
-<h3>未来工程组织</h3>
-<p>建议先在现有后端分析域中区分比较与规划、方法与数值计算、候选发现、调查与证据、声明与核验五项职责。持久化和运行复用现有宿主。对接 TSM 的只读发布接口、TSE 的观测和补证接口。通用 Harness 只接收领域输入与结果。只有依赖冲突、资源隔离或租户要求足够明确时才部署额外算法执行环境。</p>
+<section id="工程组织" class="level3">
+<h3>工程组织</h3>
+<p>在现有后端分析域中区分比较与规划、方法与数值计算、候选发现、调查与证据、声明与核验五项职责。持久化和运行复用现有宿主。对接 TSM 的只读发布接口、TSE 的观测和补证接口。通用 Harness 只接收领域输入与结果。只有依赖冲突、资源隔离或租户要求足够明确时才部署额外算法执行环境。</p>
 <div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
 <thead>
 <tr>
@@ -2184,7 +2369,7 @@ code{overflow-wrap:anywhere}#s15 td:first-child{overflow-wrap:anywhere}
 <tbody>
 <tr>
 <td>自动规划</td>
-<td>比较、语义推导、证据条件、预算、拒绝解释和步骤图</td>
+<td>比较、语义推导、证据条件、预算需求、拒绝解释和步骤图</td>
 <td>现有策略编辑与工作流运行基础</td>
 </tr>
 <tr>
@@ -2215,40 +2400,115 @@ code{overflow-wrap:anywhere}#s15 td:first-child{overflow-wrap:anywhere}
 <div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
 <thead>
 <tr>
-<th>顺序</th>
-<th>必要前提和交付内容</th>
-<th>业务上可用的结果</th>
+<th>联合阶段</th>
+<th>前置条件与三方交接</th>
+<th>阶段交付判据</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td>A　比较与原报</td>
-<td>先打通 TSM 比较定义、TSE 同版观测和现有运行读取。交付 <code>inspect / plan</code>、C04 与基本声明</td>
-<td>同一监控信号分别说明实际变化与目标缺口。只有工作流总数时也能诚实给出边界</td>
+<td>S0 联合契约</td>
+<td>将已采纳的 R01–R19 映射到真实资产和接口。选一个可加量、一个比率和一项只有总值的原生工作流</td>
+<td>各方对同一输出给出相同的身份、必要材料、可用操作和拒绝依据</td>
 </tr>
 <tr>
-<td>B　确定性分解</td>
-<td>接入 TSE 原始状态、父级和覆盖。迁入可加与比率方法、共享状态校验、C05–C07 适用子集和核验包</td>
-<td>用第 13 章前两步解释 −10 点，区分 −4 点。支持从声明回到原始输入独立核算</td>
+<td>S1 定义与只读计划</td>
+<td>固定语义发布和原生发布事件。宿主在 TSE 逻辑绑定后调用 TAE <code>requirements</code>，再完成物理规划</td>
+<td>不读业务行即可解释角色、时间、条件去向、所需构成和候选实现</td>
 </tr>
 <tr>
-<td>C　联合维度</td>
-<td>模型开放合法多维状态。交付 C08、联合格、内置提名、局部下钻和交叠复核</td>
-<td>完成班次追问，能展示联合不足、并列和去重后的 −8.5 点</td>
+<td>S2 原报与单笔比较</td>
+<td>接通精确来源读取、授权、留存与封存。以独立标量或单源状态建立 C01–C04 的适用能力</td>
+<td>从原格可核对读数。实际变化与目标缺口各自成立，口径断点不混比</td>
 </tr>
 <tr>
-<td>D　业务调查</td>
-<td>TSE 提供获准的事件与配置读取。迁入 C09、竞争假设、反证、预算、恢复和更正</td>
-<td>独立核实配置与 50 分钟事件重合，保留未确定的经营效果</td>
+<td>S3 单源确定性分解</td>
+<td>同一来源的两端父量、唯一分区、成员覆盖与方法版本可核实</td>
+<td>C05、C06 可逐行复算。缺报不能按进退处理，分区不全时保留合法总差</td>
 </tr>
 <tr>
-<td>E　跨版与可选适配</td>
-<td>需要时补齐 C10 四格、受管适配环境、提名回译和研究审批</td>
-<td>能区分规则、输入及研究估计。每个外部包可分别关闭，不影响先前成立的能力</td>
+<td>S4 多事实与公式</td>
+<td>分别处理各事实的修订、粒度和版本，再对齐状态，保留共享输入与合法替换域</td>
+<td>同版补证可追溯。工厂场景按线用 C06、按公式用 C07 独立核算，原生日报只保留获准能力</td>
+</tr>
+<tr>
+<td>S5 多维与调查</td>
+<td>S5a 以获准的联合状态或样本支撑 C08。S5b 以合法起点、受管证据和预算支撑 C09</td>
+<td>重叠可复核，调查可保留冲突或未知。单点核查无需先有完整分解</td>
+</tr>
+<tr>
+<td>S6 产品与运行迁移</td>
+<td>各入口按已具备的操作接入。分清图内提交和运行终态封存，按业务窗口交接写入与投递</td>
+<td>问数、应用、画布、监控和报告共用同一组引用。受权旧稿可查，回退不重复外发</td>
+</tr>
+<tr>
+<td>S7 跨版与扩展</td>
+<td>按双规则共同域、客户资产和适配所需条件分别开放</td>
+<td>C10 区分两格重述和四格分摊。第二客户重新绑定，外部适配可独立关闭</td>
 </tr>
 </tbody>
 </table></div>
-<p><strong>第一批动手范围建议。</strong> 在一条真实业务链路上先贯通 A 和 B，使用一项可加量、一项需要分母的比率和一项只能读取原始标量的工作流。主规范中的受限返回、证据与独立核验从首批即生效。若现场优先验证业务调查，可以在已有 G1 上直接开始 H1，联合维度无需成为所有调查的硬前置。</p>
+<p><strong>依赖与切换。</strong> S0 → S1 → S2 → S3 → S4 是工厂场景的主路径。S5a、S5b 可按各自前提并行。S6 的读者、动作与更正基础从 S1 起准备，监控写入和外发最后移交。S7 各项按依赖并行，S2 起必须识别跨版断点。关闭后续能力时保留获准的原件和独立成立的较低层操作，禁止更换端点来冒充原结果。</p>
+</section>
+<section id="tae-分期责任交付与回退" class="level3">
+<h3>TAE 分期责任、交付与回退</h3>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>阶段</th>
+<th>TAE 主责与前置</th>
+<th>交付依据及受限时的回退</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>S0</td>
+<td>与 TSM、TSE 和宿主统一参照类型、单点起点、默认方法、动作与证据条件</td>
+<td>一项可加量、一项比率、一份标量日报各能指出合法操作和缺口。未确定的规则保持草稿</td>
+</tr>
+<tr>
+<td>S1</td>
+<td>在 TSE 逻辑绑定后提供只读 <code>requirements</code>，区分必要和可选视角</td>
+<td>首问按线解释能在执行前列出所需构成与不可用原因。不能规划时保留原目录和澄清入口</td>
+</tr>
+<tr>
+<td>S2</td>
+<td>接收精确观测、批准目标和来源回执，交付 C04、最小声明与授权投影</td>
+<td>用户可分别查看 −10 和 −4 个百分点。规则有断点先标明，只有原件且无法对齐时仅并列显示</td>
+</tr>
+<tr>
+<td>S3</td>
+<td>基于同源父值、原始分组和成员证明交付 C05、C06，登记方法制品与核验包</td>
+<td>第 5 章进退例默认结构 +25 点。只覆盖一半分母时停止分解。方法关闭后总差仍可查</td>
+</tr>
+<tr>
+<td>S4</td>
+<td>取得多事实独立生效、共同版本、计入身份和共享输入证据，再开放工厂 C06 与 C07</td>
+<td>第 13 章按线为 +2 与 −12 点，按因子为 −10 与 0 点。共同域失效只停相应视角</td>
+</tr>
+<tr>
+<td>S5a</td>
+<td>联合维度和原格可用后，开放 C08 内置搜索、支持度、交集和复核</td>
+<td>甲线与夜班的并集为 −8.5 点。只剩边际表时停止合并，保留独立单维结果</td>
+</tr>
+<tr>
+<td>S5b</td>
+<td>有合法起点和获准取证路径后开放 C09，接入宿主额度、审批和恢复</td>
+<td>50 分钟重合可查，损失仍未识别。调查可独立于 S5a 推进，预算用尽保留已核事实与待查项</td>
+</tr>
+<tr>
+<td>S6</td>
+<td>复用问数与应用的声明服务接入工作流、监控、正式报告和分发</td>
+<td>同一端点、用途和权限下结果一致。按业务窗口交接在途动作与投递，回退不重复通知</td>
+</tr>
+<tr>
+<td>S7</td>
+<td>在共同输入域内开放 C10，外部适配按各自需求和受控环境独立启用</td>
+<td>旧版顺序、统一重述、对称分配分别交付。逐个停用失效的适配器，不阻断已成立的原生能力</td>
+</tr>
+</tbody>
+</table></div>
+<p>首批先开放 S2 原报与比较，再接 S3 单源确定性分解。第 13 章多事实场景要等 S4 的相应输入就绪。S6 的原件读取、留存和更正准备从前期同步推进。S7 的跨版与可选研究按各自前置并行，不阻塞原生分析。</p>
 </section>
 <section id="如何切换与回退" class="level3">
 <h3>如何切换与回退</h3>
@@ -2257,8 +2517,8 @@ code{overflow-wrap:anywhere}#s15 td:first-child{overflow-wrap:anywhere}
 <li>按应用、指标和用途逐项迁入，先对照解析出的比较、实际输入、分配约定和发布边界，禁止并行路径重复发起调查或通知。</li>
 <li>某个方法或外部适配失败时只关闭该项能力，显示具体限制。保留原发布与已封存证据，允许继续使用仍然成立的视角。</li>
 <li>旧入口停止写入前，核清未完成动作、预算、租约、原报告及引用。任何已发布声明在迁移后仍能定位原材料或明确说明留存缺口。</li>
+<li>对原业务分支已有客户，先把旧记录分为可按版核验、只能查原报和仅有历史摘要三类。按实际材料逐项授权。先移交未决动作、预算和原送达记录，再移交写入与分发。只有 main 资产的客户直接从原生指标和工作流接入，无需安装旧监控体系。</li>
 </ol>
-<p><strong>建议本次评审确认。</strong> 以比较为工作单元，按语义自动生成计划，按视角独立核算，按命题调查，按声明核验与撤回。先交付企业可以自己复算的原生路径，再按需要启用开源适配。本文确立的是设计边界和推荐顺序，不代表以上功能已经实现。</p>
 </section>
 </section>
 </section>
