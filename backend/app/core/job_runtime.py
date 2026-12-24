@@ -555,8 +555,11 @@ class JobRun:
         fence.bind()
         try:
             try:
+                from app.cluster import workloads
+
                 await self._queue()
-                await self._run()
+                async with workloads.admit(workloads.KINDS.get(self.kind)):
+                    await self._run()
             except fence.Fenced:
                 # 本进程续不上租约了：停手、不写收尾（这个任务由接手的进程按「属主不在了」处理）
                 logger.error("%s %s：本进程续不上租约，停手、不写收尾", self.kind, self.job_id)

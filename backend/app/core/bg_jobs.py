@@ -467,6 +467,17 @@ class PlatformJobManager:
         self._cancel_events[jid] = cancel_ev
         ctx = PlatformJobContext(self, jid, cancel_ev)
 
+        async def execute() -> None:
+            from app.cluster import workloads
+
+            workload = workloads.KINDS.get(kind)
+            if kind == "monitoring_check" and (meta or {}).get("mode") == "check":
+                workload = "check"
+            if workload:
+                self._update(jid, phase=f"{workloads.LABELS[workload]}排队中，等待可用名额…", progress_pct=8)
+            async with workloads.admit(workload):
+                await self._execute_body(jid, ctx, worker, cancel_ev)
+
         async def _runner() -> None:
             try:
                 if source_lane is not None:
@@ -477,9 +488,9 @@ class PlatformJobManager:
                     async with lanes.hold(source_id, lane_kind, jid):
                         if cancel_ev.is_set():
                             raise asyncio.CancelledError()
-                        await self._execute_body(jid, ctx, worker, cancel_ev)
+                        await execute()
                 else:
-                    await self._execute_body(jid, ctx, worker, cancel_ev)
+                    await execute()
             except asyncio.CancelledError:
                 c_snap = self._update(
                     jid,

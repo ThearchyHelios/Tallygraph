@@ -489,9 +489,12 @@ class EvalExecution(runtime.JobRun):
         return None, (day, per_item)
 
     async def _guarded(self, unit: _Unit, gate: asyncio.Semaphore, charge: tuple[str, float] | None) -> None:
+        from app.cluster.workloads import admit
+
         actual = 0.0
         try:
-            actual = await self._unit(unit)
+            async with admit("evaluation"):
+                actual = await self._unit(unit)
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001 - 一题出错不让整次评测停下：这一题照实记失败

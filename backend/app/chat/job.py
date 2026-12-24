@@ -299,8 +299,11 @@ class ChatDriver(TurnDriver):
         if not await self._pending_approvals(run_id):
             t.path, t.reason = "suspended", record.SUSPENDED
             return None
+        from app.cluster.workloads import waiting_for_person
+
         await self._phase("waiting")
-        await self._await_resume(run_id)
+        async with waiting_for_person():
+            await self._await_resume(run_id)
         await self._phase("run")
         t.current_run = run_id
         return await self._follow(run_id)

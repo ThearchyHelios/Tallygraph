@@ -250,13 +250,18 @@ def _in_memory() -> bool:
 
 def _pick(rows: list[Any], pol: dict[str, Any]) -> list[str]:
     """按规矩挑这一次发给谁（库里的行、进程里的行同一套）：优先级高的先、同级先来先得，类别上限、全站上限、交互留底。"""
+    from app.cluster import workloads
+
+    tasks = [r for r in rows if r.klass.startswith(workloads.PREFIX)]
+    if tasks:
+        rows = [r for r in rows if not r.klass.startswith(workloads.PREFIX)]
+    granted = workloads.pick(tasks, pol)
     used = Counter(r.klass for r in rows if r.granted)
     total = sum(used.values())
     # 交互以外的三类合起来用了几个：到了「全站上限 − 交互留底」就不再发给它们（留底永远给交互）
     others = total - used["interactive"]
     others_cap = borrowable(pol)
     limits = {k: int(v["limit"]) for k, v in pol["classes"].items()}
-    granted: list[str] = []
     waiting = sorted((r for r in rows if not r.granted), key=lambda r: (-int(r.priority or 0), r.requested_at, r.run_id))
     for row in waiting:
         if total >= int(pol["max_total"]):
@@ -377,6 +382,12 @@ async def hold(run_id: str, origin_kind: str | None) -> AsyncIterator[str]:
     klass = class_of(origin_kind)
     pol = await policy()
     priority = int(pol["classes"][klass]["priority"])
+    async with hold_class(run_id, klass, priority):
+        yield klass
+
+
+@contextlib.asynccontextmanager
+async def hold_class(run_id: str, klass: str, priority: int) -> AsyncIterator[str]:
     holder = _Holder(run_id, asyncio.get_running_loop())
     _holders[run_id] = holder
     poll = POLL_S.get(settings.db_dialect, 5.0)
@@ -428,10 +439,25 @@ async def snapshot() -> dict[str, Any]:
             rows = list((await session.execute(select(RunSlot.klass, RunSlot.granted))).all())
     out = {k: {"running": 0, "waiting": 0} for k in CLASSES}  # noqa: C420
     for klass, granted in rows:
+        if klass not in CLASSES:
+            continue
         out.setdefault(klass, {"running": 0, "waiting": 0})["running" if granted else "waiting"] += 1
     return {"policy": await policy(), "classes": out}
 
 
+async def workload_snapshot() -> dict[str, Any]:
+    from app.cluster import workloads
+
+    if _in_memory():
+        rows = [r for r in _mem.values() if _local(r.run_id)]
+    else:
+        from app.db.models_cluster import RunSlot
+
+        async with SessionLocal() as session:
+            rows = list(await session.scalars(select(RunSlot).where(RunSlot.klass.startswith(workloads.PREFIX))))
+    return workloads.summary(rows, await policy())
+
+
 __all__ = ["CLASSES", "CLASS_LABEL", "ORIGIN_CLASS", "SETTING_KEY", "borrowable", "class_of", "defaults", "forget_policy", "grant",
-           "waiting",
+           "waiting", "workload_snapshot", "hold_class",
            "hold", "merged", "policy", "problem", "snapshot", "values", "wake_local"]
