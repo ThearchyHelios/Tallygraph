@@ -170,6 +170,7 @@ async def run_metric_query(
                 source=ds,
                 entities=entities,
                 include_text_timestamps=bool(scope),
+                local_filter_codes=bool(scope and scope.get("metric_filters")),
                 date_from=date_from,
                 date_to=date_to,
                 group_by_date=group_by_date,

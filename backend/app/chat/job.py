@@ -653,9 +653,19 @@ class ChatTurnExecution(runtime.JobRun):
                 subject = replace(subject, period=replace(p, grain="total"))
                 driver.question_scope = {"start": None, "end": None, "grain": "total", "undated": True}
             if choice.metric and subject.period.grain and not subject.period.reason:
+                ambiguities = []
                 filters, error = await metric_choice.segment(
                     session, investigation or subject.question, choice.metric, source_name=choice.explicit_source,
-                    grain=subject.period.grain)
+                    grain=subject.period.grain, ambiguities=ambiguities)
+                if (ambiguities and subject.period.start and not investigation
+                        and subject.question.count(ambiguities[0].term) == 1):
+                    ambiguity = ambiguities[0]
+                    subject = replace(subject, selected=(choice.metric.id, choice.metric.version),
+                                      object_term=ambiguity.term, options=ambiguity.options)
+                    await self._remember_choices(driver, subject)
+                    driver.turn.path = "asked"
+                    driver.turn.asked = {"question": error, "options": list(ambiguity.options)}
+                    return True
                 if error:
                     choice = metric_choice.Choice(question=error)
         reason, options = choice.question, choice.options

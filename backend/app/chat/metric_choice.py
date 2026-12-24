@@ -191,14 +191,18 @@ def _count_matches(match: re.Match[str], metric: SemanticMetric, grain: str) -> 
 
 
 async def segment(session: AsyncSession, question: str, metric: SemanticMetric, *,
-                  source_name: str = "", grain: str = "") -> tuple[dict[str, str], str]:
+                  source_name: str = "", grain: str = "", proposed: dict[str, str] | None = None,
+                  ambiguities: list | None = None) -> tuple[dict[str, str], str]:
     """Resolve exact business member names, never guesses made from an example value.
 
     A list of known members is not necessarily exhaustive, so a negative filter
     cannot be turned into an inclusion list of the remaining values.
     """
-    from app.data.entities import confirmed_bindings, list_entities
-    from app.data.names import name_key
+    from app.chat import object_filters
+    from app.chat.query_period import template_filters_problem
+    from app.data.entities import list_entities
+    from app.db.models import DataSource
+    from app.ledger.business_definition import safe_text
 
     text = _remainder(question, metric, source_name)
     if source_name:
@@ -212,42 +216,26 @@ async def segment(session: AsyncSession, question: str, metric: SemanticMetric, 
     if re.search(r"不(?:包含|包括|含|计算|计入|算|看)|排除|剔除|扣除|扣掉|除了|以外", text):
         return {}, "这个指标还无法确认排除后的范围，请用要保留的具体业务对象重新提问。"
     dims = [dim for dim in metric.dimensions or [] if not dim.get("contribution_only")]
-    issue = "无法确认筛选范围，请使用已确认的业务对象名称，并在问题里写明指标和时间。"
-
-    # Only members bound to this exact source, table and column are usable.
-    entities = await list_entities(session) if dims else []
-    matches = []
-    for dim in dims:
-        for entity in entities:
-            if dim.get("entity_key") and entity.key != dim["entity_key"]:
-                continue
-            bindings = confirmed_bindings(entity, source_id=metric.source_id, table_name=metric.table_name)
-            if not any(name_key(b.get("column_name", "")) == name_key(dim["column"].split(".")[-1])
-                       for b in bindings):
-                continue
-            for member in entity.members or []:
-                for term in (member.get("label"), member.get("value"), *(member.get("aliases") or [])):
-                    if not term:
-                        continue
-                    for hit in _occurrences(text, str(term)):
-                        matches.append((hit.start(), hit.end(), dim["key"], member.get("value")))
-    selected = {}
-    for i, j, key, value in sorted(set(matches), key=lambda m: m[0]):
-        if any(a <= i and b >= j and b - a > j - i for a, b, *_ in matches):
-            continue
-        if key in selected and selected[key] != text[i:j]:
-            return {}, issue
-        if any((a, b) == (i, j) and (k, v) != (key, value) for a, b, k, v in matches):
-            return {}, issue
-        selected[key] = text[i:j]
-    for value in selected.values():
-        text = text.replace(value, " ")
-    # A residual condition such as an unregistered region must not silently
-    # disappear when an otherwise valid metric would return a global total.
-    for dim in dims:
-        text = text.replace(_normalize(dim.get("label") or dim["key"]), "")
-    if _REQUEST_WORDS.sub("", text):
-        return {}, issue
+    if not _REQUEST_WORDS.sub("", text):
+        return {}, ""
+    name = safe_text(metric.name) or "该指标"
+    if not dims:
+        return {}, f"「{name}」未配置可用于筛选的维度，无法按指定范围取数。请联系维护者补充维度。"
+    source = await session.get(DataSource, metric.source_id)
+    if not source or not source.enabled:
+        return {}, UNAVAILABLE
+    selected, remaining, ambiguous = object_filters.resolve(
+        question, text, metric, dims, await list_entities(session), source, proposed)
+    if ambiguous:
+        if ambiguities is not None:
+            ambiguities.append(ambiguous)
+        return {}, f"「{ambiguous.term}」是指{'还是'.join(ambiguous.options)}？请选择要查询的范围。"
+    if _REQUEST_WORDS.sub("", remaining):
+        labels = "、".join(filter(None, (object_filters.label(d) for d in dims)))
+        hint = f"可按{labels}筛选，请核对对象名称或编号。" if labels else "请核对对象名称或编号。"
+        return {}, f"已识别「{name}」，还无法确认全部筛选范围。{hint}"
+    if problem := template_filters_problem(metric, selected):
+        return {}, problem
     return selected, ""
 
 

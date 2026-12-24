@@ -68,6 +68,8 @@ class MetricDimensionIn(BaseModel):
     label: str = ""
     column: str = Field(min_length=1)
     entity_key: str = ""
+    contribution_only: bool = False
+    subgrain: bool = False
 
 
 class MetricCreateIn(BaseModel):

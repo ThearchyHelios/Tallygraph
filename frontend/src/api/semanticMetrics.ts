@@ -15,6 +15,8 @@ export interface SemanticMetricDimension {
   label: string
   column: string
   entity_key?: string
+  contribution_only?: boolean
+  subgrain?: boolean
 }
 
 export interface SemanticMetricLink {

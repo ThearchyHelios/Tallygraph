@@ -25,6 +25,7 @@ class Subject:
     members: tuple[tuple[str, int], ...] = ()
     # Only pending metric choices need the date replies replayed in the winning calendar.
     calendar_edits: tuple[str, ...] | None = None
+    object_term: str = ""
 
     @property
     def published_choice(self) -> bool:
@@ -51,7 +52,7 @@ class Subject:
             tuple(raw["selected"]) if raw["selected"] else None,
             tuple(raw["options"]), tuple((k, v) for k, v in raw["candidates"]),
             members=tuple((k, v) for k, v in raw.get("members", ())),
-            calendar_day=raw.get("calendar_day") or "",
+            calendar_day=raw.get("calendar_day") or "", object_term=raw.get("object_term") or "",
             calendar_edits=tuple(raw["calendar_edits"]) if raw.get("calendar_edits") is not None else None)
 
     def amend(self, answer: str, today: date) -> Subject | None:
@@ -69,6 +70,16 @@ class Subject:
             if not 1 <= index <= len(labels):
                 return self if labels else None
             text = unicodedata.normalize("NFKC", labels[index - 1])
+        if self.object_term and self.selected and not self.period.reason:
+            for label in self.options:
+                qualified = self.object_term + label
+                if text in (label, qualified):
+                    # Bind only the previous server-owned ambiguity, never an arbitrary rewrite.
+                    i = self.question.find(self.object_term)
+                    if i < 0 or self.question.count(self.object_term) != 1:
+                        return None
+                    return replace(self, question=self.question.replace(self.object_term, qualified, 1),
+                                   options=(), object_term="")
         if self.candidates and (not self.period.reason or self.published_choice):
             for label, candidate in zip(self.options, self.candidates):
                 if text == unicodedata.normalize("NFKC", label):

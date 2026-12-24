@@ -1623,6 +1623,7 @@ def compile_metric_sql(
     latest_periods_first: bool = False,
     monitoring_series: bool = False,
     filter_predicates: list[str] | None = None,
+    local_filter_codes: bool = False,
 ) -> tuple[str, list[dict[str, Any]]]:
     """把语义指标卡片（单表表达式或多表参数化 SQL 模板）与动态查询条件编译为单条确定性只读 SELECT 语句。
 
@@ -1778,7 +1779,9 @@ def compile_metric_sql(
         resolved_vals: list[Any] = []
         for v in values_list:
             if ent is not None:
-                translated = translate_entity_value(ent, v, to_source=source.name)
+                translated = translate_entity_value(
+                    ent, v, from_source=source.name if local_filter_codes else None, to_source=source.name,
+                )
                 if translated is not None:
                     target_val = (
                         str(translated.get("target_value") or "").strip()

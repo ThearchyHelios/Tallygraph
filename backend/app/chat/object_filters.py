@@ -1,0 +1,122 @@
+"""Check object mentions against just the dimensions of the selected metric."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import re
+import unicodedata
+
+from app.data.entities import confirmed_bindings
+from app.data.names import name_key
+from app.semantics.metric_access import _normalize, _occurrences
+
+
+@dataclass(frozen=True)
+class Match:
+    start: int
+    end: int
+    key: str
+    value: str
+    identity: str
+
+
+@dataclass(frozen=True)
+class Ambiguity:
+    term: str
+    options: tuple[str, ...]
+
+
+def label(dim) -> str:
+    from app.ledger.business_definition import safe_text
+
+    return safe_text(dim.get("label"), raw=dim.get("column", ""))
+
+
+def _entities(metric, dim, entities, source):
+    for entity in entities:
+        if dim.get("entity_key") and dim["entity_key"] != entity.key:
+            continue
+        bindings = confirmed_bindings(entity, source_id=metric.source_id, table_name=metric.table_name,
+                                      source_name=source.name)
+        if any(name_key(b.get("column_name", "")) == name_key(dim["column"].split(".")[-1]) for b in bindings):
+            yield entity
+
+
+def _members(entity, source):
+    for member in entity.members or []:
+        terms = [member.get("label"), member.get("value"), *(member.get("aliases") or ())]
+        terms.extend(code for owner, code in (member.get("source_codes") or {}).items()
+                     if _normalize(owner) == _normalize(source.name))
+        for term in terms:
+            if term:
+                yield str(term), str(member["value"])
+
+
+# A code is an equality operand, never a range, arithmetic expression or a list.
+_CODE = re.compile(r"(?<![a-z0-9_])(?:[a-z]+[-_]?)?\d+[a-z0-9]*(?![a-z0-9_])")
+
+
+def _candidates(question, text, metric, dims, entities, source, proposed):
+    original = unicodedata.normalize("NFKC", question)
+    for dim in dims:
+        key = dim["key"]
+        linked = list(_entities(metric, dim, entities, source))
+        if len(linked) > 1 or (not linked and dim.get("entity_key")):
+            continue
+        if linked and linked[0].members:
+            for term, identity in _members(linked[0], source):
+                for hit in _occurrences(text, term):
+                    yield Match(*hit.span(), key, hit[0], identity)
+            continue
+
+        # With an open code domain, the metric's own declared dimension accepts
+        # the literal in the question. Preserve leading zeroes and letter case.
+        for hit in _CODE.finditer(text):
+            values = {m[0] for m in re.finditer(
+                r"(?<![a-z0-9_])" + re.escape(hit[0]) + r"(?![a-z0-9_])", original, re.I | re.ASCII)}
+            if len(values) == 1:
+                value = values.pop()
+                yield Match(*hit.span(), key, value, value)
+        # The assistant may also identify a literal name on an open dimension.
+        # Require the original value and an explicit label together in the question.
+        if proposed and (value := proposed.get(key)) and label(dim) and not _CODE.search(_normalize(value)):
+            for hit in _occurrences(text, value):
+                if _qualified(text, hit.start(), hit.end(), _normalize(label(dim))):
+                    yield Match(*hit.span(), key, value, value)
+
+
+def _qualified(text, start, end, term):
+    return bool(term and (text[:start].rstrip().endswith(term) or text[end:].lstrip().startswith(term)))
+
+
+def resolve(question, text, metric, dims, entities, source, proposed=None):
+    """Return exact operands and *all* unaccounted text for the final scope check."""
+    labels = {d["key"]: label(d) for d in dims}
+    spans = {}
+    for match in _candidates(question, text, metric, dims, entities, source, proposed):
+        spans.setdefault((match.start, match.end), set()).add(match)
+
+    selected = {}
+    consumed = []
+    for i, j in sorted(spans, key=lambda span: (span[0], -span[1])):
+        if consumed and i < consumed[-1][1]:
+            if j <= consumed[-1][1]:
+                continue
+            return {}, text, None
+        matches = spans[i, j]
+        explicit = {m for m in matches if _qualified(text, i, j, _normalize(labels[m.key]))}
+        matches = explicit or matches
+        if len(matches) != 1:
+            options = tuple(dict.fromkeys(v for k, v in labels.items() if v and any(m.key == k for m in matches)))
+            return {}, text, Ambiguity(text[i:j], options) if 1 < len(options) <= 8 else None
+        m = matches.pop()
+        if m.key in selected and selected[m.key] != m.value:
+            return {}, text, None
+        selected[m.key] = m.value
+        consumed.append((i, j))
+
+    for i, j in reversed(consumed):
+        text = text[:i] + " " + text[j:]
+    for key in selected:
+        if labels[key]:
+            text = text.replace(_normalize(labels[key]), " ")
+    return selected, text, None

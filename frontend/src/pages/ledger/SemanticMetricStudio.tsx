@@ -337,6 +337,8 @@ export function MetricEditorModal({
         label: (d.label || d.key || d.column).trim(),
         column: d.column.trim(),
         entity_key: (d.entity_key || '').trim(),
+        ...(d.contribution_only ? {contribution_only: true} : {}),
+        ...(d.subgrain ? {subgrain: true} : {}),
       })),
     ...(metric ? { expected_version: metric.version } : {}),
     ...(needsReview ? {
