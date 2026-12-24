@@ -1,21 +1,5 @@
-"""Safe, Silent-Default Monitoring Notification Boundary (`notifications.py`).
-
-Reserves clean integration boundaries for WeCom (`wecom`), Feishu (`feishu`), Email (`email`),
-and Webhook (`webhook`) — reusing AgentLab's existing `NotifyChannel` & `app.notify` concepts
-without altering `app.notify.service.EVENTS` (keeping frontend/test contracts 100% intact).
-
-Default safety posture:
-- Global silent observation is ON by default (`monitoring_notifications_enabled = False`):
-  NO real message is ever sent externally unless explicitly enabled on an `active` watch.
-- `draft`, `shadow`, `paused`, `archived`, and `replay` NEVER emit outbound notifications.
-- Every dispatch/suppression decision is recorded in `metric_incident_events` with a unique
-  `notify_dedupe_key` so retries & concurrent workers never produce duplicate sends.
-- Payloads include only title, status, watch name, incident code, and deep link —
-  NEVER raw business numbers, SQL statements, table names, or masked values.
-"""
+"""Dispatch only independently verified changes through explicitly authorized channels."""
 from __future__ import annotations
-
-from app.semantics.evidence import alert_evidence
 
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
@@ -27,19 +11,23 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db.models_monitoring import (
     MetricIncident,
     MetricIncidentEvent,
+    MetricObservation,
     MetricWatch,
     MetricWatchVersion,
 )
 from app.monitoring.episodes import append_incident_event
+from app.monitoring.execution import WatchBindingConflict, bind_watch
+from app.notify import monitoring as channels
+from app.semantics.evidence import alert_evidence
 
 SUPPORTED_CHANNELS = frozenset({"wecom", "feishu", "email", "webhook", "notify_channel"})
 
-#: Global silent-observation kill switch: False by default (no external messages sent!).
+# Explicitly injected test senders never enable the production adapter.
 _MONITORING_NOTIFICATIONS_ENABLED = False
 
 
 def set_notifications_enabled(enabled: bool) -> None:
-    """Toggle global monitoring notification gate (for explicit testing/controlled rollout only)."""
+    """Allow an injected sender for tests. Production authorization is persisted on channels."""
     global _MONITORING_NOTIFICATIONS_ENABLED
     _MONITORING_NOTIFICATIONS_ENABLED = bool(enabled)
 
@@ -77,16 +65,44 @@ def build_notification_payload(
     """Construct a notification payload (title, status, incident ID, link — NO raw metrics/SQL)."""
     return {
         "event_kind": event_kind,
-        "title": f"指标监控提醒 · {watch.name}",
+        "title": "监控指标已恢复" if event_kind == "incident.recovered" else "监控发现异常，请复核",
         "incident_id": incident.id,
         "incident_short": f"#{incident.id[:6]}",
         "watch_id": watch.id,
-        "watch_name": watch.name,
         "state": incident.state,
         "severity": incident.severity,
         "metric_recovered": bool(incident.metric_recovered),
         "link": f"/monitoring/incidents/{incident.id}",
     }
+
+
+async def _recipients(session, watch, ver, incident, event_kind, period, principal):
+    from app.monitoring.worker import _resolve_watch_principal
+
+    await session.flush()
+    await session.refresh(watch)
+    if (watch.state != "active" or watch.active_version != ver.version or ver.watch_id != watch.id
+            or incident.watch_id != watch.id or incident.watch_version != ver.version
+            or incident.state in {"closed", "rejected"} or incident.latest_period != period):
+        return [], "stale_incident"
+    obs = await session.get(MetricObservation, incident.latest_observation_id, populate_existing=True)
+    if (not obs or obs.is_replay or obs.is_superseded or obs.watch_id != watch.id or obs.version != ver.version
+            or obs.period_end != period or obs.trigger_kind in {"gap_backfill", "cascade_reeval"}
+            or not alert_evidence(obs.trust_level)["may_alert"]):
+        return [], "unverified_observation"
+    if not ((event_kind == "incident.recovered" and incident.metric_recovered) or (
+            event_kind == "incident.breached" and not incident.metric_recovered and obs.gate_status == "breached")):
+        return [], "stale_incident"
+    try:
+        actor = await _resolve_watch_principal(session, ver)
+        channels.require_manager(actor)
+        if principal is not None:
+            channels.require_manager(principal)
+        await bind_watch(session, ver, actor, require_actor=True)
+    except (PermissionError, WatchBindingConflict):
+        return [], "notification_forbidden"
+    current = await channels.selected(session, ver.notifications)
+    return current, None if current else "channel_unavailable"
 
 
 async def evaluate_and_dispatch_notification(
@@ -99,18 +115,20 @@ async def evaluate_and_dispatch_notification(
     period: str,
     trust_level: str,
     is_replay: bool = False,
+    principal: Any = None,
     sender_fn: Callable[[dict[str, Any], dict[str, Any]], Awaitable[bool] | bool] | None = None,
 ) -> NotificationDecision:
     """Enforce silence gates, dedupe, and optionally dispatch via configured adapter."""
     dedupe_key = f"mon_notify:{incident.id}:{event_kind}:{period}"
     payload = build_notification_payload(watch=watch, incident=incident, event_kind=event_kind)
 
+    targets = []
     suppressed: str | None = None
     if is_replay:
         suppressed = "replay_mode"
     elif watch.state != "active":
         suppressed = f"watch_state_{watch.state}"
-    elif not notifications_enabled():
+    elif not (notifications_enabled() if sender_fn is not None else channels.managed(ver.notifications)):
         suppressed = "silent_observation_default"
     elif not alert_evidence(trust_level)["may_alert"]:
         suppressed = f"unverified_trust_{trust_level}"
@@ -131,6 +149,25 @@ async def evaluate_and_dispatch_notification(
         ).scalar_one_or_none()
         if already is not None:
             suppressed = "duplicate_dedupe_key"
+
+    if suppressed is None and sender_fn is None:
+        targets, suppressed = await _recipients(session, watch, ver, incident, event_kind, period, principal)
+        if targets:
+            # A unique incident/request pair arbitrates concurrent workers. Persist
+            # the claim before crossing the network, without a writer lock. An
+            # interrupted request remains traceable and is never blindly repeated.
+            claimed = await append_incident_event(
+                session, incident_id=incident.id, request_id=f"notify_dispatch:{event_kind}:{period}",
+                action="notify_dispatch", from_state=incident.state, to_state=incident.state,
+                actor="monitoring_notifier", reason="开始投递，送达情况请以渠道记录为准。",
+                notify_dedupe_key=dedupe_key, meta={"event_kind": event_kind, "attempted": len(targets)},
+            )
+            if not claimed:
+                suppressed = "duplicate_dedupe_key"
+            else:
+                await session.commit()
+                await session.refresh(incident)
+                targets, suppressed = await _recipients(session, watch, ver, incident, event_kind, period, principal)
 
     if suppressed is not None:
         await append_incident_event(
@@ -154,24 +191,35 @@ async def evaluate_and_dispatch_notification(
             payload_preview=payload,
         )
 
-    attempted = 0
-    delivered = 0
-    for ch in ver.notifications or []:
-        if not isinstance(ch, Mapping):
-            continue
-        ch_type = str(ch.get("kind") or ch.get("channel_type") or "webhook").strip().lower()
-        if ch_type not in SUPPORTED_CHANNELS:
-            continue
-        attempted += 1
-        if sender_fn is not None:
-            res = sender_fn(dict(ch), payload)
-            if hasattr(res, "__await__"):
-                ok = bool(await res)
-            else:
-                ok = bool(res)
-            if ok:
+    attempted = delivered = 0
+    if sender_fn is None:
+        for index in range(len(targets)):
+            if index:
+                # An earlier destination can be slow. Never reuse consent (or a
+                # watch state) cached before that network call for the next one.
+                await session.refresh(incident)
+                targets, changed = await _recipients(session, watch, ver, incident, event_kind, period, principal)
+                if changed:
+                    await append_incident_event(
+                        session, incident_id=incident.id, request_id=f"notify_stop:{event_kind}:{period}",
+                        action="notify_suppressed", from_state=incident.state, to_state=incident.state,
+                        actor="monitoring_notifier", reason="渠道授权或监控状态已变化，已停止剩余投递。",
+                        notify_dedupe_key=dedupe_key, meta={"event_kind": event_kind, "suppressed_reason": changed},
+                    )
+                    break
+            attempted += 1
+            if await channels.deliver(session, targets[index], incident.id, recovered=event_kind == "incident.recovered"):
                 delivered += 1
-        # Without an explicit sender_fn, keep dry-run safe by default (never make surprise network calls)
+    else:
+        for ch in ver.notifications or []:
+            if not isinstance(ch, Mapping):
+                continue
+            if str(ch.get("kind") or ch.get("channel_type") or "").strip().lower() not in SUPPORTED_CHANNELS:
+                continue
+            attempted += 1
+            res = sender_fn(dict(ch), payload)
+            if bool(await res if hasattr(res, "__await__") else res):
+                delivered += 1
 
     if delivered > 0:
         await append_incident_event(
@@ -198,18 +246,18 @@ async def evaluate_and_dispatch_notification(
     await append_incident_event(
         session,
         incident_id=incident.id,
-        request_id=f"notify_sup:{event_kind}:{period}:no_delivery_adapter",
-        action="notify_suppressed",
+        request_id=f"notify_failed:{event_kind}:{period}",
+        action="notify_failed",
         from_state=incident.state,
         to_state=incident.state,
         actor="monitoring_notifier",
-        reason="通知渠道未绑定实际投递器，保持静默观察记录",
+        reason="提醒未送达，请核对通知渠道和最近的投递记录。",
         notify_dedupe_key=dedupe_key,
         meta={"event_kind": event_kind, "attempted": attempted},
     )
     return NotificationDecision(
         sent=False,
-        suppressed_reason="no_delivery_adapter",
+        suppressed_reason="delivery_failed",
         dedupe_key=dedupe_key,
         channels_attempted=attempted,
         channels_delivered=0,

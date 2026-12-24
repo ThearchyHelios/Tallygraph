@@ -1,6 +1,9 @@
 """A watch may bind a specific revision of an explicitly subscribed organization channel."""
 from __future__ import annotations
 
+import re
+from collections import Counter
+
 from app.core.artifact_store import canonical_json, content_hash
 from app.core.crypto import decrypt
 from app.db.models import NotifyChannel
@@ -21,6 +24,8 @@ async def _available(session) -> list[NotifyChannel]:
     for row in rows:
         if row.scope != "global" or row.format not in core.CHANNEL_FORMATS or not row.name.strip():
             continue
+        if re.search(r"://|@|www\.|[a-z0-9-]+\.[a-z]{2,}", row.name, re.I):
+            continue
         address = decrypt(row.url)
         if not address or (row.secret and not decrypt(row.secret)):
             continue
@@ -35,7 +40,9 @@ async def _available(session) -> list[NotifyChannel]:
         except ValueError:
             continue
         active.append(row)
-    return sorted(active, key=lambda item: (item.name, item.id))
+    counts = Counter((row.name.strip().casefold(), row.format) for row in active)
+    distinct = [row for row in active if counts[row.name.strip().casefold(), row.format] == 1]
+    return sorted(distinct, key=lambda item: (item.name, item.id))
 
 
 async def choices(session) -> list[dict[str, str]]:
@@ -69,3 +76,16 @@ def require_manager(principal):
 
     if deps.auth_mode() != "off" and not (principal and getattr(principal, "at_least", lambda _: False)("builder")):
         raise PermissionError("只有搭建者和管理员能配置或启用组织通知渠道。")
+
+
+async def deliver(session, channel: NotifyChannel, incident_id: str, *, recovered: bool) -> bool:
+    # Watch names and explanation text can themselves contain confidential data.
+    # Keep the notification generic. Opening the incident re-checks access.
+    base = await service._base_url(session)
+    message = dict(
+        event=EVENT, title="监控指标已恢复" if recovered else "监控发现异常，请复核",
+        ok=recovered, status="recovered" if recovered else "attention", retry=False,
+        subject=dict(incident_id=incident_id),
+        links=[("打开异常记录", f"{base}/monitoring/incidents/{incident_id}")] if base else [],
+    )
+    return await service.push_channel(channel, message, subject_kind="incident", subject_id=incident_id, event=EVENT)

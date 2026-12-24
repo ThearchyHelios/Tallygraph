@@ -57,6 +57,7 @@ from app.monitoring.evaluator import (
     version_continuity_signature,
 )
 from app.monitoring.notifications import evaluate_and_dispatch_notification
+from app.notify.monitoring import managed
 from app.monitoring.observation_history import checkpoint_cascade, later_periods, lock_watch, publish_observation
 from app.monitoring.plan_worker import save_watch_plans, stage_watch_plans
 from app.monitoring.policy import SeriesPoint
@@ -744,6 +745,13 @@ async def execute_watch_check(
             scope_label=active_scope_label,
             actor=actor_label,
         )
+        # External alerts follow the verified measurement. Expensive diagnosis
+        # can run later, run out of budget, or be unnecessary for a fixed rule.
+        if sender_fn is None and managed(ver.notifications) and trigger_kind not in {"gap_backfill", "cascade_reeval"}:
+            notify_decision = await evaluate_and_dispatch_notification(
+                session, watch=watch, ver=ver, incident=incident, event_kind="incident.breached",
+                period=eff_period, trust_level=trust_level, principal=eff_principal,
+            )
     elif not revision.reused and eval_res.recovered and incident is None:
         incident = await record_recovery_on_incident(
             session,
@@ -762,6 +770,7 @@ async def execute_watch_check(
                 period=eff_period,
                 trust_level=trust_level,
                 is_replay=False,
+                principal=eff_principal,
                 sender_fn=sender_fn,
             )
 
@@ -853,9 +862,11 @@ async def execute_watch_check(
                 sender_fn=sender_fn,
             )
             diagnosis_report = diag_out.get("diagnosis_report")
-            notify_decision = diag_out.get("notification")
+            notify_decision = notify_decision or diag_out.get("notification")
             await session.refresh(obs)
 
+    if hasattr(notify_decision, "to_dict"):
+        notify_decision = notify_decision.to_dict()
     return {
         "ok": True,
         "deduplicated": False,
@@ -870,8 +881,8 @@ async def execute_watch_check(
         "incident_id": incident_id,
         "diagnosis_run_id": obs.diagnosis_run_id,
         "diagnosis_report": diagnosis_report,
-        "notification": notify_decision.to_dict() if hasattr(notify_decision, "to_dict") else notify_decision,
-        "notifications_sent": (1 if (notify_decision and getattr(notify_decision, "sent", False)) else 0),
+        "notification": notify_decision,
+        "notifications_sent": int(bool(notify_decision and notify_decision.get("sent"))),
     }
 
 
@@ -1179,7 +1190,8 @@ async def process_claimed_observation(
             diagnosis_report=diagnosis_report,
             actor="monitoring_worker",
         )
-        if obs.diagnosis_status == "completed" and obs.trigger_kind != "gap_backfill":
+        if (obs.diagnosis_status == "completed" and obs.trigger_kind != "gap_backfill"
+                and (sender_fn is not None or not managed(ver.notifications))):
             notify_dec = await evaluate_and_dispatch_notification(
                 session,
                 watch=watch,
@@ -1189,6 +1201,7 @@ async def process_claimed_observation(
                 period=obs.period_end,
                 trust_level=obs.trust_level,
                 is_replay=False,
+                principal=eff_principal,
                 sender_fn=sender_fn,
             )
 

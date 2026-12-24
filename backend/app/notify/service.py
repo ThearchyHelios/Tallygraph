@@ -221,25 +221,33 @@ async def _channels(session: Any, event: str, run: Run | None, users: list[str])
     return list(found.values())
 
 
-async def _push(channels: list[NotifyChannel], message: dict[str, Any], *, subject_kind: str, subject_id: str,
-                event: str, run_id: str | None, task_id: str | None) -> int:
+async def push_channel(channel: NotifyChannel, message: dict[str, Any], *, subject_kind: str, subject_id: str,
+                       event: str, run_id: str | None = None, task_id: str | None = None) -> bool:
+    """Record the actual outcome. An attempted delivery is not a successful one."""
     from app.notify import send
 
-    for channel in channels:
+    try:
+        outcome = await send(channel, message)
+    except Exception:  # noqa: BLE001
+        logger.warning("通知渠道 %s 推送出错", channel.id)
+        outcome = Outcome(False, None, 0, "推送时出错，请检查渠道设置")
+    async with SessionLocal() as session:
+        session.add(NotifyDelivery(channel_id=channel.id, subject_kind=subject_kind, subject_id=subject_id,
+                                   event=event, run_id=run_id, task_id=task_id,
+                                   status="ok" if outcome.ok else "failed", http_status=outcome.http_status,
+                                   attempts=outcome.attempts, error=outcome.error))
         try:
-            outcome = await send(channel, message)
-        except Exception:  # noqa: BLE001 - 拼消息、签名出错也不能让别的渠道跟着失败
-            logger.exception("通知渠道「%s」推送出错", channel.name)
-            outcome = Outcome(False, None, 0, "推送时出错，详细信息见服务日志")
-        async with SessionLocal() as session:
-            session.add(NotifyDelivery(channel_id=channel.id, subject_kind=subject_kind, subject_id=subject_id,
-                                       event=event, run_id=run_id, task_id=task_id,
-                                       status="ok" if outcome.ok else "failed", http_status=outcome.http_status,
-                                       attempts=outcome.attempts, error=outcome.error))
-            try:
-                await session.commit()
-            except Exception:  # noqa: BLE001 - 渠道刚被删掉（外键）：推送记录记不下不影响别的
-                logger.warning("通知渠道 %s 的推送记录没能保存", channel.id)
+            await session.commit()
+        except Exception:  # noqa: BLE001 - 渠道刚被删掉（外键）：推送记录记不下不影响别的
+            logger.warning("通知渠道 %s 的推送记录没能保存", channel.id)
+    return outcome.ok
+
+
+async def _push(channels: list[NotifyChannel], message: dict[str, Any], *, subject_kind: str, subject_id: str,
+                event: str, run_id: str | None, task_id: str | None) -> int:
+    for channel in channels:
+        await push_channel(channel, message, subject_kind=subject_kind, subject_id=subject_id,
+                           event=event, run_id=run_id, task_id=task_id)
     return len(channels)
 
 

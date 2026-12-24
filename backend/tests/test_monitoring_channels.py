@@ -35,7 +35,8 @@ async def test_only_authorized_and_configured_recipient_groups_are_selectable(is
         assert (await builder.get(ENDPOINT)).json() == {"items": []}
         valid = await add_channel(session, scene[1])
         for name, invalid in (
-            ("私人", dict(scope="user")), ("仅工作流", dict(scope="app")), ("已关闭", dict(enabled=False)),
+            ("财务群 https://example.invalid/secret", {}), ("同名组", {}), ("同名组 ", {}),
+            ("sales@example.invalid", {}), ("私人", dict(scope="user")), ("仅工作流", dict(scope="app")), ("已关闭", dict(enabled=False)),
             ("组织未授权", dict(events=["task.opened"])), ("缺地址", dict(url="")),
             ("地址无效", dict(url=encrypt("bad"))), ("格式未知", dict(format="unknown")),
             ("邮件未启用", dict(format="email", url=encrypt("test@example.invalid"))),
