@@ -20,13 +20,12 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.data.engine import QueryLimits, run_query
-from app.data.entities import list_entities
-from app.data.semantic_metrics import MetricNotFound, compile_metric_sql, get_metric
+from app.data.semantic_metrics import compile_metric_sql
 from app.db.models import DataSource
 from app.db.models_monitoring import MetricWatch, MetricWatchVersion
-from app.monitoring.diagnose import authorize_diagnosis_access, resolve_diagnosis_scope
-from app.monitoring.evaluator import evaluate_watch_period, opt_int
-from app.semantics.windows import history_start, period_days, replay_periods
+from app.monitoring.execution import bind_watch, watch_history_start
+from app.monitoring.evaluator import evaluate_watch_period
+from app.semantics.windows import period_days, replay_periods
 from app.monitoring.policy import SeriesPoint
 from app.monitoring.subjects import (
     extract_monitoring_target,
@@ -36,9 +35,9 @@ from app.monitoring.subjects import (
 
 
 async def fetch_metric_series(
-    session: AsyncSession,
     *,
-    metric_key: str,
+    metric: Any,
+    source: DataSource,
     scope: Mapping[str, Any],
     grain: str,
     date_from: str,
@@ -47,10 +46,6 @@ async def fetch_metric_series(
     calendar_tags: Mapping[str, str] | None = None,
 ) -> tuple[Any, DataSource, list[SeriesPoint]]:
     """Query historical time series for a SemanticMetric within `[date_from, date_to]`."""
-    metric = await get_metric(session, metric_key)
-    source = await session.get(DataSource, metric.source_id)
-    if source is None or not source.enabled:
-        raise ValueError(f"指标「{metric_key}」所属数据源不可用")
     sql, _ = compile_metric_sql(
         metric,
         source=source,
@@ -231,20 +226,9 @@ async def run_watch_replay(
     if ver is None:
         raise ValueError(f"监控任务「{watch_id}」不存在版本 v{ver_num}")
 
-    try:
-        metric = await get_metric(session, ver.metric_key)
-    except MetricNotFound as exc:
-        raise ValueError(str(exc)) from exc
-
-    await authorize_diagnosis_access(
-        session,
-        metric=metric,
-        principal=principal,
-        require_explicit_when_auth_on=False,
-    )
-
+    bound = await bind_watch(session, ver, principal)
+    metric, source, all_entities, eff_scope = bound.metric, bound.source, bound.entities, bound.scope
     eff_reconcile = bool(run_reconciliation and not fast_preview)
-    all_entities = await list_entities(session)
 
     # Support read-only what-if rule/baseline/target overrides without mutating DB
     eval_ver: Any = ver
@@ -288,40 +272,19 @@ async def run_watch_replay(
     mon_mode = target_cfg["mode"]
 
     b_cfg = dict(eval_ver.baseline_config or {})
-    lookback_days = max(
-        opt_int(b_cfg, "lookback_weeks", 8) * 7 + 7,
-        opt_int(b_cfg, "lookback_periods", 14) + 7,
-        35,
-    )
-    if str(b_cfg.get("kind") or "") == "yoy_same_period":
-        lookback_days = max(lookback_days, 380)
-
     grain = eval_ver.grain or "day"
     s_date, _ = period_days(start_period, grain)
     _, e_date = period_days(end_period, grain)
     if e_date < s_date:
         raise ValueError("回放结束日期不能早于开始日期")
 
-    source = await session.get(DataSource, metric.source_id)
-    if source is None or not source.enabled:
-        raise ValueError(f"指标「{ver.metric_key}」所属数据源不可用")
-    eff_scope, _ = resolve_diagnosis_scope(
-        metric,
-        source_name=source.name,
-        dialect=source.kind,
-        raw_scope=eval_ver.scope or {},
-        strict=False,
-    )
-    warmup_from = history_start(s_date, grain, lookback_days, max(
-        opt_int(b_cfg, "lookback_periods", 14), opt_int(b_cfg, "lag_periods", 1),
-    ) + 1).isoformat()
+    warmup_from = watch_history_start(s_date, grain, b_cfg).isoformat()
     eval_periods = replay_periods(s_date, e_date, grain)
 
     # 1. Overall-only path (100% backward compatible)
     if mon_mode == "overall":
         _, source, raw_series = await fetch_metric_series(
-            session,
-            metric_key=eval_ver.metric_key,
+            metric=metric, source=source,
             scope=eff_scope,
             grain=eval_ver.grain or "day",
             date_from=warmup_from,
@@ -402,8 +365,7 @@ async def run_watch_replay(
     overall_series: list[SeriesPoint] = []
     if mon_mode == "both" or not split_dims:
         _, _, overall_series = await fetch_metric_series(
-            session,
-            metric_key=eval_ver.metric_key,
+            metric=metric, source=source,
             scope=eff_scope,
             grain=eval_ver.grain or "day",
             date_from=warmup_from,

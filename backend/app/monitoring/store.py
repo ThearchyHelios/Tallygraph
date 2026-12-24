@@ -16,6 +16,7 @@ from typing import Any
 from sqlalchemy import case, delete, desc, func, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.monitoring.execution import WatchBindingConflict, bind_watch, matches_definition
 from app.monitoring.watch_access import BOUNDARY, freeze_access
 from app.data.entities import list_entities
 from app.data.semantic_metrics import MetricNotFound, get_metric
@@ -1203,26 +1204,10 @@ async def transition_watch_state(
         if ver_row is None:
             raise MonitoringValidationError(f"指定的配置版本 v{eff_ver_num} 不存在", code="version_not_found")
 
-        # Re-verify metric exists, enabled, and principal authorized at activation time
         try:
-            metric = await get_metric(session, ver_row.metric_key)
-        except MetricNotFound as exc:
-            raise MonitoringValidationError(str(exc), code="metric_not_found") from None
-        await authorize_diagnosis_access(
-            session,
-            metric=metric,
-            principal=principal,
-            require_explicit_when_auth_on=False,
-        )
-        # Re-check definition hash drift before activating!
-        all_entities = await list_entities(session)
-        cur_snap = snapshot_metric_definition(metric, entities=all_entities, timezone_name=ver_row.timezone)
-        if cur_snap.definition_hash != ver_row.definition_hash:
-            raise MonitoringValidationError(
-                f"指标「{ver_row.metric_key}」口径指纹已变更（版本 v{ver_row.version} 记录 {ver_row.definition_hash[:12]} "
-                f"vs 当前 {cur_snap.definition_hash[:12]}），请保存新版本并回放后再启用。",
-                code="definition_hash_drifted",
-            )
+            await bind_watch(session, ver_row, principal)
+        except WatchBindingConflict as exc:
+            raise MonitoringValidationError(str(exc), code=exc.code) from None
         next_check = _compute_next_check_at(
             ver_row.schedule_config,
             ver_row.timezone,
@@ -1426,17 +1411,17 @@ async def _drifted_watches(session: AsyncSession, versions: dict[str, MetricWatc
     keys = {v.metric_key for v in versions.values()}
     metrics = {m.key: m for m in await session.scalars(select(SemanticMetric).where(SemanticMetric.key.in_(keys)))}
     entities = await list_entities(session)
-    hashes: dict[tuple[str, str], str | None] = {}
+    hashes: dict[tuple[str, str], Any] = {}
     drifted = set()
     for wid, ver in versions.items():
         key = (ver.metric_key, ver.timezone)
         if key not in hashes:
             try:
                 snapshot = snapshot_metric_definition(metrics[ver.metric_key], entities=entities, timezone_name=ver.timezone)
-                hashes[key] = snapshot.definition_hash
+                hashes[key] = snapshot
             except Exception:  # A missing or no longer interpretable definition only affects this metric.
                 hashes[key] = None
-        if hashes[key] != ver.definition_hash:
+        if hashes[key] is None or not matches_definition(metrics[ver.metric_key], hashes[key], ver):
             drifted.add(wid)
     return drifted
 

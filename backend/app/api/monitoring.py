@@ -63,6 +63,7 @@ from app.monitoring.episodes import (
     get_incident_detail,
     list_incidents,
 )
+from app.monitoring.execution import WatchBindingConflict
 from app.monitoring.replay import run_watch_replay
 from app.monitoring.runtime_snapshot import runtime_snapshot
 from app.monitoring.reporting import (
@@ -1362,6 +1363,8 @@ async def api_replay_watch(
             return _watch_view(result)
         except PermissionError as exc:
             raise CodedHTTPException(403, str(exc), "monitoring_forbidden") from None
+        except WatchBindingConflict as exc:
+            raise CodedHTTPException(409, str(exc), exc.code) from None
         except ValueError as exc:
             raise CodedHTTPException(422, str(exc), "replay_invalid") from None
 

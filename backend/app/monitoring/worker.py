@@ -27,10 +27,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import delete, desc, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.data.entities import list_entities
-from app.data.semantic_metrics import MetricNotFound, get_metric
 from app.db.base import SessionLocal, current_owner, new_id, utcnow
-from app.db.models import DataSource
 from app.db.models_monitoring import (
     MetricCascadeProgress,
     MetricIncident,
@@ -40,9 +37,7 @@ from app.db.models_monitoring import (
 )
 from app.monitoring.diagnose import (
     DiagnosisRequest,
-    authorize_diagnosis_access,
     execute_metric_diagnosis,
-    resolve_diagnosis_scope,
 )
 from app.monitoring.episodes import (
     attach_diagnosis_to_incident,
@@ -65,8 +60,9 @@ from app.monitoring.notifications import evaluate_and_dispatch_notification
 from app.monitoring.observation_history import checkpoint_cascade, later_periods, lock_watch, publish_observation
 from app.monitoring.plan_worker import save_watch_plans, stage_watch_plans
 from app.monitoring.policy import SeriesPoint
-from app.semantics.windows import history_start, period_days
-from app.monitoring.quality import _canonical_sha256, snapshot_metric_definition
+from app.semantics.windows import period_days
+from app.monitoring.quality import _canonical_sha256
+from app.monitoring.execution import SourceChanged, WatchBindingConflict, bind_watch, watch_history_start
 from app.monitoring.replay import fetch_metric_series
 from app.monitoring.schedule_coverage import ScheduleClaim, check_claim, due_watches, run_claim
 from app.monitoring.store import serialize_observation
@@ -301,42 +297,20 @@ async def execute_watch_check(
     eff_period = (target_period or _default_settled_period(ver.grain or "day", ver.timezone, now)).strip()
 
     try:
-        metric = await get_metric(session, ver.metric_key)
-    except MetricNotFound as exc:
-        watch.last_error = str(exc)
-        await session.commit()
-        raise ValueError(str(exc)) from exc
-
-    from app.monitoring.watch_access import connection_matches, matches
-
-    source = await session.get(DataSource, metric.source_id)
-    if (source is None or not source.enabled or source.id != ver.source_id
-            or not connection_matches(ver.rule_config, source)):
+        eff_principal = await _resolve_watch_principal(session, ver, explicit_principal=principal)
+        bound = await bind_watch(session, ver, eff_principal, require_actor=True)
+    except (PermissionError, SourceChanged) as exc:
         return await _record_blocked_gate_observation(
-            session,
-            watch=watch,
-            ver=ver,
-            eff_period=eff_period,
-            now=now,
-            gate_status="source_unavailable",
-            error_msg=f"数据源不可用、已改绑或已停用：{metric.source_id}（未判定为业务下降）",
-            unit=str(metric.unit or ""),
-            trigger_kind=trigger_kind,
-            trigger_ref=trigger_ref,
+            session, watch=watch, ver=ver, eff_period=eff_period, now=now,
+            gate_status="permission_revoked" if isinstance(exc, PermissionError) else "source_unavailable",
+            error_msg=str(exc), unit="", trigger_kind=trigger_kind, trigger_ref=trigger_ref,
         )
-
-    # 1. Definition hash drift guard: pause watch if metric formula drifted from frozen version!
-    all_entities = await list_entities(session)
-    cur_snap = snapshot_metric_definition(metric, entities=all_entities, timezone_name=ver.timezone)
-    if cur_snap.definition_hash != ver.definition_hash:
+    except WatchBindingConflict as exc:
         await lock_watch(session, watch)
         await check_claim(session, watch.id)
         watch.state = "paused"
         watch.next_check_at = None
-        watch.last_error = (
-            f"指标「{ver.metric_key}」定义指纹已变化（冻结 {ver.definition_hash[:12]} vs 当前 {cur_snap.definition_hash[:12]}），"
-            "已自动暂停监控并要求重新核准版本。"
-        )
+        watch.last_error = f"{exc} 已自动暂停监控。"
         watch.revision = int(watch.revision or 1) + 1
         watch.updated_at = utcnow()
         await session.commit()
@@ -349,54 +323,13 @@ async def execute_watch_check(
             "notifications_sent": 0,
         }
 
-    # 2. Explicit execution principal & authorization re-verification
-    try:
-        eff_principal = await _resolve_watch_principal(session, ver, explicit_principal=principal)
-        if not matches(ver.rule_config, source, eff_principal):
-            raise PermissionError("来源的读取范围已变更，请重新核准监控版本。")
-        actor_label, _, _ = await authorize_diagnosis_access(
-            session,
-            metric=metric,
-            principal=eff_principal,
-            require_explicit_when_auth_on=True,
-        )
-    except PermissionError as exc:
-        return await _record_blocked_gate_observation(
-            session,
-            watch=watch,
-            ver=ver,
-            eff_period=eff_period,
-            now=now,
-            gate_status="permission_revoked",
-            error_msg=str(exc),
-            unit=str(metric.unit or ""),
-            trigger_kind=trigger_kind,
-            trigger_ref=trigger_ref,
-        )
-
-    eff_scope, scope_label = resolve_diagnosis_scope(
-        metric,
-        source_name=source.name,
-        dialect=source.kind,
-        raw_scope=ver.scope or {},
-        strict=False,
-    )
-
-    # 3. Fetch bounded historical series strictly up to `eff_period` (zero future leakage!)
+    metric, source, all_entities = bound.metric, bound.source, bound.entities
+    eff_scope, scope_label, actor_label = bound.scope, bound.scope_label, bound.actor
     b_cfg = dict(ver.baseline_config or {})
     r_cfg = dict(ver.rule_config or {})
     target_cfg = extract_monitoring_target(rule_config=r_cfg)
-    lookback_days = max(
-        opt_int(b_cfg, "lookback_weeks", 8) * 7 + 7,
-        opt_int(b_cfg, "lookback_periods", 14) + 7,
-        35,
-    )
-    if str(b_cfg.get("kind") or "") == "yoy_same_period":
-        lookback_days = max(lookback_days, 380)
     t_date, settled_end = period_days(eff_period, ver.grain)
-    start = history_start(t_date, ver.grain, lookback_days, max(
-        opt_int(b_cfg, "lookback_periods", 14), opt_int(b_cfg, "lag_periods", 1),
-    ) + 1)
+    start = watch_history_start(t_date, ver.grain, b_cfg)
     from_iso = start.isoformat()
     lookback_days = (t_date - start).days
 
@@ -433,8 +366,7 @@ async def execute_watch_check(
             overall_series: list[SeriesPoint] = []
             if target_cfg["mode"] == "both" or not split_dims:
                 _, _, overall_series = await fetch_metric_series(
-                    session,
-                    metric_key=ver.metric_key,
+                    metric=metric, source=source,
                     scope=eff_scope,
                     grain=ver.grain or "day",
                     date_from=from_iso,
@@ -558,8 +490,7 @@ async def execute_watch_check(
     else:
         try:
             _, _, series = await fetch_metric_series(
-                session,
-                metric_key=ver.metric_key,
+                metric=metric, source=source,
                 scope=active_scope,
                 grain=ver.grain or "day",
                 date_from=from_iso,
