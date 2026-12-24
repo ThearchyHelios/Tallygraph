@@ -5,9 +5,8 @@ from fastapi import HTTPException
 from sqlalchemy import select, update
 
 from app.api import deps
-from app.chat.metric_choice import with_workspace_names
+from app.semantics.metric_access import active_metric_statement, with_workspace_names
 from app.db.base import utcnow
-from app.db.models import DataSource
 from app.db.models_metrics import SemanticMetric
 from app.db.models_monitoring import MetricWatch
 from app.db.models_plans import AttributionPlan, PlanRevision
@@ -25,12 +24,9 @@ def owner():
 
 
 def available():
-    return (select(SemanticMetric, DataSource)
-            .join(DataSource, SemanticMetric.source_id == DataSource.id)
-            .where(SemanticMetric.status == "enabled", DataSource.enabled.is_(True),
-                   SemanticMetric.default_time_grain.in_(("day", "week", "month")),
-                   SemanticMetric.date_column != "")
-            .execution_options(populate_existing=True))
+    return active_metric_statement().where(
+        SemanticMetric.default_time_grain.in_(("day", "week", "month")), SemanticMetric.date_column != "",
+    )
 
 
 def describe(m):

@@ -8,7 +8,7 @@ from typing import Sequence
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.chat import clarification, meaning, metric_choice
-from app.chat.definitions import directory
+from app.semantics.directory import workflow_candidates
 from app.semantics.publication import CalendarIssue, comparable_contexts
 
 
@@ -32,7 +32,7 @@ async def resolve(session: AsyncSession, subject: clarification.Subject, sources
         return subject, {}, "本组指标已变化，请重新核对每项口径后提问。"
     if len(selected) > 6:
         return subject, {}, "一次可以并列核对六个指标，请分组提问。"
-    cards = [item for item in await directory(session, sources) if not item.metric]
+    cards = await workflow_candidates(session, names if sources or explicit else None)
     if metric_choice.named_groups(question, [(e.ref, [e.name, *e.aliases]) for e in cards]):
         return subject, {}, "存在工作流提供的同名口径，请用独立的名称或从指标目录分别提问。"
     metrics = list(selected.values())

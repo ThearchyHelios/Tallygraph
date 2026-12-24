@@ -10,14 +10,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
 from app.auth import audit
-from app.chat.definitions import Entry, UNAVAILABLE, directory
+from app.semantics.directory import Entry, UNAVAILABLE, directory, impact as _impact
 from app.core.artifact_store import canonical_json, content_hash
 from app.data import metric_maintenance
-from app.data.metric_governance import MetricConsumers, metric_consumers
 from app.data.semantic_metrics import MetricConflict, MetricInvalid
 from app.db.models import AuditEvent, Workflow
 from app.db.models_metrics import SemanticMetric
-from app.ledger import uses
 from app.ledger.business_definition import safe_text
 from app.modeling.publisher import resolve_modeling_role
 
@@ -77,17 +75,6 @@ async def lock_asset(session: AsyncSession, entry: Entry) -> None:
 async def _lock(session: AsyncSession, entry: Entry, req: Request) -> Entry:
     await lock_asset(session, entry)
     return await _resolve(session, req)
-
-
-async def _impact(session: AsyncSession, entry: Entry, *, usage: MetricConsumers | None = None) -> dict:
-    if deps.restricted():
-        return {"scope": "restricted"}
-    if entry.metric:
-        refs = usage or (await metric_consumers(session, [entry.metric]))[entry.metric.key]
-        return dict(scope="metric", watches=len(refs.watches), plans=len(refs.plans),
-                    metrics=len(refs.metrics), pinned=len(refs.pinned_versions))
-    counts = await uses.version_usage(session, entry.published[0], entry.revision[1])
-    return dict(scope="workflow", **{k: counts[k] for k in ("answers", "exports", "schedules", "apps", "truncated")})
 
 
 def _public(event: AuditEvent, actor: str | None) -> dict:

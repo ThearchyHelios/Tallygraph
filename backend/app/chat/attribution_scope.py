@@ -55,7 +55,8 @@ def periods(scope: dict) -> Comparison:
 
 async def comparison(session: AsyncSession, turn: Any) -> Comparison | None:
     from app.core.artifact_store import load
-    from app.monitoring.projection import visible_metric_keys
+    from app.semantics.metric_access import active_metrics
+    from app.semantics.publication import CalendarIssue, comparable_contexts
 
     if not getattr(turn, "id", None):
         return None
@@ -84,13 +85,13 @@ async def comparison(session: AsyncSession, turn: Any) -> Comparison | None:
     record = await read_sealed(run_id)
     if not record.trusted:
         return Comparison(reason=UNAVAILABLE)
-    allowed = await visible_metric_keys(session, deps.current_principal())
     expected = {item["metric_key"]: item for item in scope.get("metrics") or (scope,)}
-    if allowed is not None and not set(expected).issubset(allowed):
+    _, _, metrics = await active_metrics(session, keys=expected.keys())
+    current = {m.key: m for m in metrics}
+    try:
+        await comparable_contexts(session, metrics)
+    except CalendarIssue:
         return Comparison(reason=UNAVAILABLE)
-    from app.data.semantic_metrics import list_metrics
-
-    current = {m.key: m for m in await list_metrics(session, status="enabled")}
     for key, item in expected.items():
         row = current.get(key)
         if not row or (row.id, row.version) != (item["metric_id"], item["metric_version"]):

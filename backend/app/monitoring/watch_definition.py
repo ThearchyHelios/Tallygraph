@@ -3,13 +3,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
 from app.api.coded import CodedHTTPException
-from app.chat.definitions import directory
+from app.semantics.directory import metric_entries
 from app.monitoring.diagnose import authorize_diagnosis_access
 
 
 async def watch_definition(session: AsyncSession, ref: str, *, key: str | None = None) -> dict:
     # A workflow with the same display name cannot substitute for an independent metric.
-    for entry in await directory(session, []):
+    for entry in await metric_entries(session, keys=[key] if key is not None else None):
         metric = entry.metric
         if entry.ref != ref or metric is None or key is not None and metric.key != key:
             continue
