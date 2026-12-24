@@ -1,0 +1,339 @@
+"""TallyGraph 1.0. The HTTP transport does not calculate claims or select a service identity."""
+from __future__ import annotations
+
+from typing import Annotated, Literal
+
+from fastapi import APIRouter, Depends, Query
+from pydantic import Field
+from sqlalchemy import or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.deps import Principal, current_principal
+from app.cluster.mutex import lock
+from app.db.base import get_session
+from app.db.models import DataSource, SemanticMetric
+from app.db.models_tally import (
+    TallyAction, TallyDelivery, TallyDraft, TallyEvent, TallyHead, TallyRecord, TallyRelease,
+)
+from app.tally.contracts import (
+    FORMAT, AnalysisOptions, Contract, Json, Label, Member, Operation, Refusal, Request, require,
+)
+from app.tally.host import example, followup, governance, investigation, records, service, versions
+from app.tally.host.access import Release, audience, authorize, definition, descriptor, event, identity, manager
+from app.tally.tae.search import selection
+from app.tally.tsm.binding import Definition
+from app.tally.tsm.importer import native
+
+router = APIRouter(prefix="/api/tally", tags=["TallyGraph 1.0"])
+Session = Annotated[AsyncSession, Depends(get_session)]
+Actor = Annotated[Principal, Depends(current_principal)]
+
+
+class Submit(Contract):
+    definition: Definition
+    previous: Member | None = None
+
+
+class Review(Contract):
+    step: Literal["model", "binding", "reject"]
+    reason: Label
+    fingerprint: Member
+
+
+class Activation(Contract):
+    generation: int
+    reason: Label
+    paused: bool = False
+    disabled: list[Operation] = Field(default_factory=list)
+
+
+class Execute(Contract):
+    request: Request
+    plan_id: Member
+    key: Member
+    allow_partial: bool = False
+
+
+class Reanalyze(Contract):
+    request: followup.Reuse
+    key: Member
+
+
+class Supplement(Contract):
+    options: AnalysisOptions
+    plan_id: Member
+    key: Member
+
+
+class Investigation(Contract):
+    request: investigation.Inquiry
+    plan_id: Member
+    key: Member
+
+
+class Annotation(Contract):
+    reason: Label
+
+
+class VersionRun(Contract):
+    request: versions.VersionRequest
+    key: Member
+
+
+class Selection(Contract):
+    ids: list[Member] = Field(min_length=1, max_length=100)
+
+
+@router.get("/catalog")
+async def catalog(s: Session, p: Actor, history: bool = False) -> Json:
+    query = select(TallyRelease, TallyHead).join(TallyHead, TallyHead.family == TallyRelease.family)
+    if not history:
+        query = query.where(TallyHead.release_id == TallyRelease.id)
+    result = []
+    for row, head in await s.execute(query.order_by(TallyRelease.created_at.desc())):
+        d = definition(row)
+        if audience(p, d):
+            if head.release_id != row.id and not audience(p, definition(await s.get(TallyRelease, head.release_id))):
+                continue
+            result.append(descriptor(Release(row, head, d), p))
+    return {"format": FORMAT, "releases": result, "builder": p.at_least("builder"), "admin": p.at_least("admin")}
+
+
+@router.get("/releases/{uid}")
+async def release(uid: str, s: Session, p: Actor) -> Json:
+    rel = await authorize(s, p, uid, historical=True)
+    return {**descriptor(rel, p), **({"manifest_data": rel.row.manifest} if p.at_least("builder") else {})}
+
+
+@router.post("/releases/{uid}/activate")
+async def activate(uid: str, body: Activation, s: Session, p: Actor) -> Json:
+    return descriptor(await governance.activate(s, p, uid, **body.wire()), p)
+
+
+@router.get("/sources")
+async def sources(s: Session, p: Actor) -> Json:
+    manager(p)
+    from app.ledger.descriptor import list_calibers
+
+    metrics = await s.scalars(select(SemanticMetric).where(SemanticMetric.status == "enabled")
+                              .order_by(SemanticMetric.name))
+    dbs = await s.scalars(select(DataSource).where(DataSource.enabled.is_(True), DataSource.readonly.is_(True)))
+    return {"metrics": [{"id": m.id, "name": m.name, "key": m.key, "date": m.date_column, "mode": m.calc_mode}
+                        for m in metrics],
+            "workflows": [{k: c[k] for k in ("workflow_id", "workflow_name", "version", "card", "publication",
+                                            "entry_schema", "metrics")} for c in await list_calibers(s)
+                          if c.get("publication")],
+            "sources": [{"id": db.id, "name": db.name, "kind": db.kind, "snapshot": db.current_snapshot_id,
+                         "tables": {k: [{"name": col.get("name"), "type": col.get("type")} for col in v.get("columns", [])]
+                                    for k, v in (db.schema_cache or {}).get("tables", {}).items()}}
+                        for db in dbs if db.origin in ("manual", "upload")]}
+
+
+@router.get("/import/metrics/{uid}")
+async def import_metric(uid: str, s: Session, p: Actor) -> Json:
+    manager(p)
+    metric = await s.get(SemanticMetric, uid)
+    require(metric and metric.status == "enabled", "metric_not_found", "找不到已启用的指标。")
+    db = await s.get(DataSource, metric.source_id)
+    require(db and db.enabled and db.readonly, "missing_source", "需要已启用的只读来源。")
+    return native(metric, db.kind, owner=p.username or "本地工作区")
+
+
+@router.get("/schema")
+async def model_schema(p: Actor) -> Json:
+    manager(p)
+    return Definition.model_json_schema()
+
+
+@router.get("/templates/{uid}")
+async def model_template(uid: str, s: Session, p: Actor) -> Json:
+    manager(p)
+    rel = await authorize(s, p, uid, historical=True)
+    return {"model": rel.d.model.wire()}
+
+
+@router.post("/impact")
+async def preview_impact(body: Definition, s: Session, p: Actor) -> Json:
+    return await governance.impact(s, body, p)
+
+
+async def draft_view(s: AsyncSession, draft: TallyDraft, *, full: bool = True) -> Json:
+    return {"id": draft.id, "author": draft.actor, "created_at": draft.created_at.isoformat(),
+            "name": draft.definition["model"]["name"], "impact": draft.impact, "fingerprint": draft.fingerprint,
+            "reviews": await governance.reviews(s, draft.id), "model_revision": draft.model_revision,
+            "binding_revision": draft.binding_revision, **({"definition": draft.definition} if full else {})}
+
+
+@router.post("/drafts")
+async def draft(body: Submit, s: Session, p: Actor) -> Json:
+    return await draft_view(s, await governance.submit(s, body.definition, p, expected=body.previous))
+
+
+@router.get("/drafts")
+async def drafts(s: Session, p: Actor, limit: int = Query(80, ge=1, le=250)) -> Json:
+    manager(p)
+    rows = await s.scalars(select(TallyDraft).order_by(TallyDraft.created_at.desc()).limit(limit))
+    return {"drafts": [await draft_view(s, item, full=False) for item in rows]}
+
+
+@router.get("/drafts/{uid}")
+async def get_draft(uid: str, s: Session, p: Actor) -> Json:
+    manager(p)
+    row = await s.get(TallyDraft, uid)
+    require(row, "missing_draft", "草案不存在。", status=404)
+    return await draft_view(s, row)
+
+
+@router.post("/drafts/{uid}/review")
+async def review(uid: str, body: Review, s: Session, p: Actor) -> Json:
+    return await governance.review(s, p, uid, **body.wire())
+
+
+@router.post("/drafts/{uid}/publish")
+async def publish(uid: str, s: Session, p: Actor) -> Json:
+    return descriptor(await governance.publish(s, p, uid), p)
+
+
+@router.post("/examples/factory")
+async def factory(s: Session, p: Actor) -> Json:
+    """Explicit administrator action. Never run on server startup or against an existing source."""
+    manager(p, admin=True)
+    async with lock("tally-example-factory"):
+        previous = await s.scalar(select(TallyEvent).where(TallyEvent.kind == "example_factory")
+                                  .order_by(TallyEvent.created_at.desc()).limit(1))
+        if previous:
+            rel = await authorize(s, p, previous.subject_id, historical=True)
+            return descriptor(await authorize(s, p, rel.head.release_id, historical=True), p)
+        definition = example.factory(await example.upload(s, "示例 · 1050", example.production()))
+        require(not await s.get(TallyHead, governance.family(definition)), "occupied",
+                "示例口径标识已被占用，未替换现有版本。", status=409)
+        row = await governance.submit(s, definition, p, expected=None)
+        for step in ("model", "binding"):
+            await governance.review(s, p, row.id, step=step, fingerprint=row.fingerprint, reason="管理员选用合成工厂示例")
+        rel = await governance.publish(s, p, row.id)
+        s.add(event(p, rel.row.id, "example_factory"))
+        await s.commit()
+        return descriptor(rel, p)
+
+
+@router.post("/plan")
+async def plan(body: Request, s: Session, p: Actor) -> Json:
+    return records.public_plan((await service.prepare(s, p, body)).plan, builder=p.at_least("builder"))
+
+
+@router.post("/execute")
+async def execute(body: Execute, s: Session, p: Actor) -> Json:
+    uid = await service.execute(s, p, body.request, plan_id=body.plan_id, key=body.key, allow_partial=body.allow_partial)
+    return await records.present(s, p, uid)
+
+
+@router.get("/records")
+async def history(s: Session, p: Actor, limit: int = Query(80, ge=1, le=300), release_id: str | None = None,
+                  run_id: str | None = None, kind: str | None = None, before: str | None = None) -> Json:
+    actor_id = identity(p)
+    delivered = select(TallyDelivery.record_id).where(TallyDelivery.recipient == actor_id)
+    query = select(TallyRecord).where(or_(TallyRecord.actor_id == actor_id, TallyRecord.id.in_(delivered)))
+    if release_id:
+        query = query.where(TallyRecord.release_id == release_id)
+    if run_id:
+        query = query.where(TallyRecord.run_id == run_id)
+    if kind:
+        query = query.where(TallyRecord.kind == kind)
+    else:
+        query = query.where(TallyRecord.kind != "observation")
+    if before:
+        anchor = await s.get(TallyRecord, before)
+        require(anchor and anchor.actor_id == actor_id, "unknown_page", "无法定位历史分页。")
+        query = query.where(TallyRecord.created_at < anchor.created_at)
+    rows = await s.scalars(query.order_by(TallyRecord.created_at.desc(), TallyRecord.id.desc()).limit(limit))
+    result = []
+    for row in rows:
+        try:
+            graph = await records.load(s, p, row.id)
+            rel = await authorize(s, p, row.release_id, historical=True)
+            data = row.body
+            changes = await records.notices(s, graph)
+            result.append({"id": row.id, "kind": row.kind, "created_at": row.created_at.isoformat(),
+                           "release_id": row.release_id, "name": rel.d.model.name, "version": rel.row.version,
+                           "period": data.get("endpoint", {}).get("window") or data.get("request", {}).get("period"),
+                           "comparison": data.get("analysis", {}).get("comparison"), "purpose": row.purpose,
+                           "owned": row.actor_id == actor_id, "updated": any(c["kind"] != "reviewed" for c in changes)})
+        except Refusal:
+            continue
+    return {"records": result}
+
+
+@router.get("/records/{uid}")
+async def read(uid: str, s: Session, p: Actor) -> Json:
+    return await records.present(s, p, uid)
+
+
+@router.post("/records/{uid}/verify")
+async def verify(uid: str, s: Session, p: Actor) -> Json:
+    row = (await records.load(s, p, uid))[uid]
+    handler = {"version": versions.verify, "investigation": investigation.verify}.get(row.kind, service.verify)
+    return await handler(s, p, uid)
+
+
+@router.post("/reanalyze")
+async def reanalyze(body: Reanalyze, s: Session, p: Actor) -> Json:
+    return await records.present(s, p, await followup.reanalyze(s, p, body.request, body.key))
+
+
+@router.post("/records/{uid}/supplement/plan")
+async def plan_supplement(uid: str, body: AnalysisOptions, s: Session, p: Actor) -> Json:
+    planned, _, _ = await followup.supplement_plan(s, p, uid, body)
+    return records.public_plan(planned.plan, builder=p.at_least("builder"))
+
+
+@router.post("/records/{uid}/supplement")
+async def supplement(uid: str, body: Supplement, s: Session, p: Actor) -> Json:
+    planned, pins, origin = await followup.supplement_plan(s, p, uid, body.options)
+    result = await service.execute(s, p, planned.bound.request, plan_id=body.plan_id,
+                                   pins=pins, origin=origin, key=body.key)
+    return await records.present(s, p, result)
+
+
+@router.post("/records/{uid}/overlap")
+async def overlap(uid: str, body: Selection, s: Session, p: Actor) -> Json:
+    row = (await records.load(s, p, uid))[uid]
+    views = row.body.get("analysis", {}).get("views", {})
+    require("C08" in views, "missing_search", "此次分析没有联合排查结果。")
+    table = views.get("C05") or views.get("C06") or views["C08"]["basis_table"]
+    return selection(views["C08"], body.ids, table)
+
+
+@router.post("/investigations/plan")
+async def plan_investigation(body: investigation.Inquiry, s: Session, p: Actor) -> Json:
+    proposal = await investigation.plan(s, p, body)
+    proposal["queries"] = proposal["source"]["queries"]
+    if not p.at_least("builder"):
+        proposal.pop("source")
+    return proposal
+
+
+@router.post("/investigations")
+async def investigate(body: Investigation, s: Session, p: Actor) -> Json:
+    uid = await investigation.investigate(s, p, body.request, plan_id=body.plan_id, key=body.key)
+    return await records.present(s, p, uid)
+
+
+@router.post("/investigations/{uid}/review")
+async def annotate(uid: str, body: Annotation, s: Session, p: Actor) -> Json:
+    return await investigation.annotate(s, p, uid, body.reason)
+
+
+@router.post("/versions")
+async def cross_version(body: VersionRun, s: Session, p: Actor) -> Json:
+    uid = await versions.run(s, p, body.request, body.key)
+    return await records.present(s, p, uid)
+
+
+@router.get("/actions")
+async def action_history(s: Session, p: Actor, limit: int = Query(50, ge=1, le=200)) -> Json:
+    query = select(TallyAction).where(TallyAction.actor_id == identity(p)).order_by(
+        TallyAction.created_at.desc()).limit(limit)
+    return {"actions": [{"id": a.id, "kind": a.kind, "state": a.state, "purpose": a.purpose,
+                         "reserved": a.reserved, "consumed": a.consumed, "attempt": a.attempt,
+                         "failure": a.failure, "result": a.result_id, "created_at": a.created_at.isoformat()}
+                        for a in await s.scalars(query)]}

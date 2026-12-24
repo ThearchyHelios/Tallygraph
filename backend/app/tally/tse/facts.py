@@ -1,0 +1,123 @@
+"""Effective fact resolution before business scope. Preserve source coordinates separately."""
+from __future__ import annotations
+
+from collections import defaultdict
+from datetime import date, datetime
+from fractions import Fraction
+from typing import Any, Iterable
+
+from ..contracts import Constraint, Json, Refusal, digest, number, require
+from ..tsm.binding import Calendar, FactBinding, Predicate, Role
+from ..tsm.model import Fact, ModelRevision
+from .calendar import instant, locate, shift
+
+
+def accepts(value: Any, predicate: Predicate) -> bool:
+    op, values = predicate.op, predicate.values
+    if op == "is_null":
+        return value is None
+    if op == "present" or value is None:
+        return value is not None
+    if op in ("in", "not_in"):
+        same = any(accepts(value, Predicate(column=predicate.column, op="eq", values=[v])) for v in values)
+        return same if op == "in" else not same
+    a, b = (str(value), values[0]) if isinstance(values[0], str) else (number(int(value) if isinstance(value, bool)
+                                                                    else value), number(int(values[0])))
+    return {"eq": a == b, "ne": a != b, "lt": a < b, "gt": a > b, "le": a <= b, "ge": a >= b}[op]
+
+
+def match(filters: list[Constraint], members: dict[str, str]) -> bool:
+    return all((members[f.dimension] in f.members) == (f.op == "in") for f in filters)
+
+
+def role_value(role: Role, row: Json, day: date, at: datetime, cal: Calendar, *,
+               allow_unknown: bool) -> tuple[str, str]:
+    if role.fixed:
+        return role.fixed, role.fixed
+    if role.derive_shift:
+        value = shift(day, at, cal)
+        return value, value
+    raw = row[role.column]
+    if raw is None or not str(raw).strip():
+        require(allow_unknown, "unknown_member", "有计入事实缺少成员身份，不能丢弃未知成员。")
+        return "__unknown__", "未归属"
+    member = str(raw)
+    if not role.mapping:
+        require(member != "__unknown__", "reserved_member", "来源编码与保留的未归属成员冲突。")
+        return member, member
+    parent = str(row[role.parent_column]) if role.parent_column else None
+    hits = [r for r in role.mapping if r.source_value == member and r.parent == parent
+            and (not r.valid or r.valid.start <= day < r.valid.end)]
+    if not hits and allow_unknown:
+        return "__unknown__", "未归属"
+    require(len(hits) == 1 and hits[0].member_id != "__unknown__", "ambiguous_member",
+            "在事实时点不能唯一确定成员归属，请核对父级和映射有效期。")
+    return hits[0].member_id, hits[0].label
+
+
+def effective(records: list[Json], link: FactBinding, fact: Fact, calendar: Calendar,
+              as_of: datetime | None) -> Iterable[tuple[str, Json]]:
+    """A repeated copy of one identity is collapsed. Two equal independent facts survive."""
+    chosen: dict[str, tuple[tuple[Fraction, ...], Json]] = {}
+    seen: dict[tuple[str, tuple[Fraction, ...]], str] = {}
+    for item in records:
+        row = item["row"]
+        if link.known_at:
+            known = instant(row[link.known_at], calendar)
+            if as_of and known > as_of:
+                continue
+        if not link.key:
+            yield digest([item["query_id"], item["index"]]), item
+            continue
+        identity = [row[k] for k in link.key]
+        require(all(v is not None and str(v).strip() for v in identity), "missing_identity",
+                "计入键含空值，无法唯一识别事实。")
+        order = tuple(number(row[k]) for k in (link.revision, link.tie_breaker) if k)
+        key = digest(identity)
+        signature = digest(row)
+        previous = seen.setdefault((key, order), signature)
+        require(previous == signature, "revision_conflict", "存在同一事实、同一修订的冲突记录。")
+        if fact.revision == "increments":
+            key = digest([identity, [str(v) for v in order]])
+        if key not in chosen or order > chosen[key][0]:
+            chosen[key] = order, item
+    for key, (_, item) in chosen.items():
+        if link.cancelled:
+            value = str(item["row"][link.cancelled]).lower()
+            require(value in {"0", "1", "true", "false"}, "invalid_cancellation", "修订撤销标记含未知值。")
+            if value in {"1", "true"}:
+                continue
+        yield key, item
+
+
+def materialize(model: ModelRevision, fact_id: str, link: FactBinding, records: list[Json], calendar: Calendar,
+                *, as_of: datetime | None, windows: Json, filters: list[Constraint], groups: list[str]) -> Json:
+    fact = model.facts[fact_id]
+    collected: dict[str, list[Json]] = {side: [] for side in windows}
+    labels: dict[str, dict[str, str]] = defaultdict(dict)
+    for key, item in effective(records, link, fact, calendar, as_of):
+        row = item["row"]
+        if not all(accepts(row[p.column], p) for p in link.predicates):
+            continue
+        day, at = locate(row[link.date_column], link.date_kind, calendar)
+        date_text = day.isoformat()
+        sides = [k for k, p in windows.items() if p["start"] <= date_text < p["end"]]
+        if not sides:
+            continue
+        members = {}
+        relevant = set(groups) | {c.dimension for c in filters} | set(fact.population)
+        for dimension in sorted(relevant):
+            member, label = role_value(link.roles[dimension], row, day, at, calendar,
+                                       allow_unknown=model.dimensions[dimension].allow_unknown)
+            members[dimension] = member
+            prior = labels[dimension].setdefault(member, label)
+            require(prior == label, "member_label_conflict", "同一成员在选定区间内有不同标签，请确认映射。")
+        if not match(filters, members) or not all(members[k] in values for k, values in fact.population.items()):
+            continue
+        fields = {k: row[col] for k, col in link.fields.items()}
+        for side in sides:
+            collected[side].append({"id": digest([fact_id, link.source_id, key]), "at": at.isoformat(),
+                                    "day": date_text, "members": members, "values": fields, "labels": {
+                                        g: labels[g][members[g]] for g in groups},
+                                    "coordinate": [item["query_id"], item["index"]]})
+    return collected

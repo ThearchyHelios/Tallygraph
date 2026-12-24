@@ -1,0 +1,136 @@
+"""Exact-coordinate reads, visibility and projections. No lookup by equivalent content."""
+from __future__ import annotations
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.deps import Principal, can_read_run
+from app.db.base import utcnow
+from app.db.models import Run
+from app.db.models_tally import TallyAction, TallyDelivery, TallyEvent, TallyMaterial, TallyRecord
+from app.engine.evidence_reader import read_sealed
+
+from ..contracts import Json, Refusal, digest, require
+from . import native
+from .access import authorize, current_sources, descriptor, identity
+
+
+async def original(s: AsyncSession, uid: str) -> TallyRecord:
+    row = await s.get(TallyRecord, uid)
+    require(row, "record_unavailable", "原件不存在或无权访问。", status=404)
+    data = row.body
+    require(digest(data) == row.fingerprint and data["id"] == row.id and data["action"] == row.action_id
+            and data["release"] == row.release_id and data["kind"] == row.kind and data["parents"] == row.parents
+            and data["actor_id"] == row.actor_id and data["run_id"] == row.run_id and row.purpose == data["purpose"]
+            and data["expires_at"] == row.expires_at.isoformat(), "record_mismatch", "原件身份校验失败。", status=409)
+    action = await s.get(TallyAction, row.action_id)
+    require(action and action.state == "committed" and data["attempt"] == action.attempt
+            and action.actor_id == row.actor_id, "uncommitted", "原件尚未提交。", status=409)
+    return row
+
+
+async def materials(s: AsyncSession, record: TallyRecord) -> Json:
+    stored = await s.get(TallyMaterial, record.id)
+    require(stored and stored.expires_at > utcnow(), "material_expired", "原始材料已到期或不可用。", status=410)
+    require(record.body.get("material_hash") == stored.content_hash == digest(stored.content),
+            "evidence_corrupt", "原始材料校验失败。", status=409)
+    return stored.content
+
+
+async def load(s: AsyncSession, p: Principal, uid: str, *, recipient: bool = False,
+               active_run: str | None = None) -> dict[str, TallyRecord]:
+    """Authorization is the intersection over the actual dependency DAG, including every original run."""
+    result: dict[str, TallyRecord] = {}
+    who = identity(p)
+
+    async def visit(key: str) -> None:
+        if key in result:
+            return
+        require(len(result) < 500, "dependency_limit", "原件依赖过多，请分批查看。")
+        row = await original(s, key)
+        if key == uid and row.actor_id != who and not recipient:
+            visible = await s.scalar(select(TallyDelivery.id).where(
+                TallyDelivery.record_id == uid, TallyDelivery.recipient == who).limit(1))
+            require(visible, "record_unavailable", "原件不存在或无权访问。", status=404)
+        rel = await authorize(s, p, row.release_id, historical=True)
+        require(row.body["manifest"] == rel.row.fingerprint, "release_mismatch", "原件指向的发布清单不匹配。")
+        require(row.expires_at > utcnow(), "expired", "原件留存已到期，仅保留审计状态。", status=410)
+        if row.run_id and row.run_id != active_run:
+            run = await s.get(Run, row.run_id)
+            require(run and run.status == "succeeded" and await can_read_run(p, run)
+                    and (await read_sealed(row.run_id)).trusted,
+                    "run_not_final", "本次运行尚未成功封存，或当前主体无权读取。", status=403)
+        await current_sources(s, p, row.body.get("vector", {}))
+        if row.body.get("workflow"):
+            receipt = row.body["workflow"]
+            await native.verify_original(s, receipt, p)
+            path = next(item for item in rel.d.binding.implementations if item.key == row.body["path"])
+            await native.publication(s, path, p, formal=row.purpose != "explore")
+        result[key] = row
+        for parent in row.parents:
+            await visit(parent)
+    await visit(uid)
+    return result
+
+
+async def notices(s: AsyncSession, graph: dict[str, TallyRecord]) -> list[Json]:
+    updates = await s.scalars(select(TallyEvent).where(TallyEvent.subject_id.in_(graph.keys()),
+                                                       TallyEvent.kind.in_(("withdrawn", "corrected", "reviewed")))
+                              .order_by(TallyEvent.created_at))
+    return [{"id": e.id, "record_id": e.subject_id, "kind": e.kind, "reason": e.reason,
+             "details": e.details, "actor": e.actor, "at": e.created_at.isoformat()} for e in updates]
+
+
+def public_endpoint(ep: Json) -> Json:
+    def public_cell(cell: Json) -> Json:
+        out = {k: v for k, v in cell.items() if k not in ("states", "proofs")}
+        out["states"] = {k: {f: v for f, v in state.items() if f != "set"}
+                         for k, state in cell.get("states", {}).items()}
+        return out
+    return {**ep, "parent": public_cell(ep["parent"]), "cells": [public_cell(c) for c in ep["cells"]]}
+
+
+def public_plan(data: Json, *, builder: bool) -> Json:
+    if builder:
+        return data
+    choices = [{k: v for k, v in choice.items() if k not in ("source", "inputs")} for choice in data["choices"]]
+    ref = data.get("reference")
+    return {**data, "choices": choices, "reference": {
+        k: ref[k] for k in ("id", "kind", "label", "revision", "period", "unit", "value")} if ref else None}
+
+
+async def present(s: AsyncSession, p: Principal, uid: str, *, active_run: str | None = None) -> Json:
+    graph = await load(s, p, uid, active_run=active_run)
+    row = graph[uid]
+    data = row.body
+    rel = await authorize(s, p, row.release_id, historical=True)
+    builder = p.at_least("builder")
+    changes = await notices(s, graph)
+    out = {"id": uid, "kind": row.kind, "created_at": row.created_at.isoformat(), "actor": row.actor,
+           "expires_at": row.expires_at.isoformat(), "parents": row.parents, "purpose": row.purpose,
+           "fingerprint": row.fingerprint, "release": descriptor(rel, p), "action_id": row.action_id,
+           "owned": row.actor_id == identity(p), "notices": changes, "run_id": row.run_id}
+    for key in ("request", "analysis", "investigation", "version_analysis", "report", "origin", "tier"):
+        if key in data:
+            out[key] = data[key]
+    if "plan" in data:
+        out["plan"] = public_plan(data["plan"], builder=builder)
+    obs = {}
+    for key, item in graph.items():
+        if item.kind != "observation":
+            continue
+        obj = item.body
+        point = public_endpoint(obj["endpoint"])
+        if builder:
+            point["sources"] = obj["vector"]
+            point["receipts"] = obj["receipts"]
+        else:
+            point["receipts"] = [{k: r[k] for k in ("query_id", "attempt", "elapsed_ms", "row_count",
+                                                      "truncated", "snapshot", "ended") if k in r}
+                                 for r in obj["receipts"]]
+        point["fingerprint"] = item.fingerprint
+        obs[key] = point
+    out["observations"] = obs
+    if changes and any(e["kind"] != "reviewed" for e in changes):
+        out["tier"] = "withheld"
+    return out

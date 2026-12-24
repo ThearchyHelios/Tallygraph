@@ -33,6 +33,7 @@ const SettingsPage = lazy(() => import('./pages/SettingsPage').then((module) => 
 const SchedulesPage = lazy(() => import('./pages/schedules/SchedulesPage').then((module) => ({ default: module.SchedulesPage })))
 const EvalsPage = lazy(() => import('./pages/evals/EvalsPage').then((module) => ({ default: module.EvalsPage })))
 const CaliberCatalog = lazy(() => import('./pages/ledger/CaliberCatalog').then((module) => ({ default: module.CaliberCatalog })))
+const TallyPage = lazy(() => import('./pages/tally/TallyPage'))
 const CaliberDrafts = lazy(() => import('./pages/ledger/CaliberDrafts').then((module) => ({ default: module.CaliberDrafts })))
 const DecisionsHome = lazy(() => import('./pages/decisions/DecisionsHome').then((module) => ({ default: module.DecisionsHome })))
 const DecisionsOverview = lazy(() => import('./pages/decisions/DecisionsOverview').then((module) => ({ default: module.DecisionsOverview })))
@@ -325,6 +326,7 @@ async function loadShellComponent(): Promise<{ default: ComponentType }> {
                 <Route path="/evals/:section" element={<EvalsPage />} />
                 <Route path="/evals/:section/:id" element={<EvalsPage />} />
                 <Route path="/ledger/calibers" element={<CaliberCatalog />} />
+                <Route path="/tally/:section?/:id?" element={<TallyPage />} />
                 {/* 从业务文档起草口径：草稿只到定义为止，取数路径接一次真实运行 */}
                 <Route path="/ledger/drafts" element={<CaliberDrafts />} />
                 {/* 企业决策智能：统一入口、管理概览、路径 A 假设推演工作表、受管模型库与路径 B 决策详情 */}

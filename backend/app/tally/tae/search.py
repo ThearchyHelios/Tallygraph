@@ -1,0 +1,95 @@
+"""C08. Rank predicates over certified joint cells. Only disjoint identities can be summed."""
+from __future__ import annotations
+
+from fractions import Fraction
+from itertools import combinations
+from math import comb
+
+from ..contracts import Json, Search, digest, exact, number, require
+from ..tsm.evaluation import delta_scale
+from ..tsm.model import ModelRevision
+
+
+def _sum_indices(rows: list[Json], indices: set[int]) -> Fraction:
+    return sum((number(rows[i]["net"]) for i in indices), Fraction())
+
+
+def overlap(table: Json, index_sets: list[set[int]]) -> Json:
+    require(1 <= len(index_sets) <= 100, "selection_size", "请选择一至一百组。")
+    rows = table["rows"]
+    common, union = set.intersection(*index_sets), set.union(*index_sets)
+    require(union <= set(range(len(rows))), "cell_reference", "存在失效的联合格。")
+    return {"union": exact(_sum_indices(rows, union)), "intersection": exact(_sum_indices(rows, common)),
+            "covered": sorted(union), "common": sorted(common),
+            "uncovered": exact(number(table["delta"]) - _sum_indices(rows, union)),
+            "unit": table["unit"], "basis": "global"}
+
+
+def _local(model: ModelRevision, rows: list[Json]) -> Json:
+    if model.ratio:
+        b, db, t, dt = (sum((number(r["amounts"][i]) for r in rows), Fraction()) for i in range(4))
+        before = b / db if db else None
+        after = t / dt if dt else None
+    else:
+        before, after = (sum((number(r[k]) for r in rows), Fraction()) for k in ("base", "target"))
+    return {"basis": "local", "base": exact(before) if before is not None else None,
+            "target": exact(after) if after is not None else None,
+            "delta": exact((after - before) * delta_scale(model))
+            if before is not None and after is not None else None}
+
+
+def search(model: ModelRevision, table: Json, options: Search) -> Json:
+    groups, rows = table["groups"], table["rows"]
+    require(len(groups) >= 2, "joint_required", "需要实际联合格，不能从两张边际表推测交集。")
+    depth = min(options.depth, len(groups))
+    possible = sum(comb(len(groups), k) for k in range(1, depth + 1))
+    # Finish one entire projection before applying the candidate limit. Never rank a partial group.
+    visited, scanned, unsupported, eligible = 0, 0, 0, []
+    exhausted = False
+    for size in range(1, depth + 1):
+        for axes in combinations(range(len(groups)), size):
+            buckets: dict[tuple, list[int]] = {}
+            for i, row in enumerate(rows):
+                key = tuple(row["members"][a] for a in axes)
+                buckets.setdefault(key, []).append(i)
+            for key, indices in sorted(buckets.items()):
+                if visited >= options.max_candidates:
+                    exhausted = True
+                    break
+                visited += 1
+                subset = [rows[i] for i in indices]
+                support = [sum(r["support"][side] for r in subset) for side in (0, 1)]
+                if max(support) < options.support:
+                    unsupported += 1
+                    continue
+                net = _sum_indices(rows, set(indices))
+                if (options.direction == "down" and net >= 0) or (options.direction == "up" and net <= 0):
+                    continue
+                predicate = {groups[a]: v for a, v in zip(axes, key, strict=True)}
+                eligible.append({"id": digest([groups, predicate]), "predicate": predicate,
+                                 "labels": [subset[0]["labels"][a] for a in axes], "cells": indices,
+                                 "support": support, "global": exact(net), "local": _local(model, subset)})
+            if exhausted:
+                break
+            scanned += 1
+        if exhausted:
+            break
+    eligible.sort(key=lambda r: (-abs(number(r["global"])), len(r["predicate"]), r["id"]))
+    output = eligible[:options.limit]
+    for i, row in enumerate(output):
+        value = abs(number(row["global"]))
+        row["rank"] = (output[i - 1]["rank"] if i and abs(number(output[i - 1]["global"])) == value else i + 1)
+    ties = sum(abs(number(r["global"])) == abs(number(output[-1]["global"]))
+               for r in eligible[len(output):]) if output else 0
+    return {"method": "joint.absolute/1", "options": options.wire(), "unit": table["unit"],
+            "groups": groups, "candidates": output, "total_axes": possible, "scanned_axes": scanned,
+            "visited": visited, "unsupported": unsupported, "eligible": len(eligible), "cutoff_ties": ties,
+            "complete": not exhausted, "ranking": "absolute_global", "additive": False,
+            "coverage": overlap(table, [set(r["cells"]) for r in output]) if output else None}
+
+
+def selection(view: Json, ids: list[str], table: Json) -> Json:
+    wanted = set(ids)
+    selected = [set(c["cells"]) for c in view["candidates"] if c["id"] in wanted]
+    require(len(selected) == len(ids) == len(wanted), "unknown_selection", "候选项重复或不属于本次排查。")
+    return overlap(table, selected)

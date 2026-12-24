@@ -1,0 +1,152 @@
+import { useState } from 'react'
+import { Link } from 'react-router-dom'
+import { CheckCircle2, ChevronRight, FileCheck2, History, ListRestart, RotateCcw, ShieldCheck } from 'lucide-react'
+import { actionKey, change, fmt, metric, operations, refKinds, send, short, stamp, tiers, useJob,
+  type Data, type Options, type Result } from './api'
+import { Definition, ErrorLine, Field, PlanView, Raw, Table } from './common'
+import { Summary, StateTable, Views } from './Views'
+import { Inquiry, InvestigationResult, type Done } from './Inquiry'
+
+function Followup({ result, onDone }: { result: Result; onDone: Done }) {
+  const { release: r, analysis: a } = result
+  const [groups, setGroups] = useState(a!.options.groups)
+  const [reference, setReference] = useState('keep')
+  const [players, setPlayers] = useState<Options['players']>(a!.options.players)
+  const [plan, setPlan] = useState<Data>()
+  const [key, setKey] = useState('')
+  const job = useJob()
+  const changed = JSON.stringify(groups) !== JSON.stringify(a!.options.groups)
+  const comparing = reference === 'keep' && a!.comparison?.kind === 'actual'
+  const options: Options = { ...a!.options, players, groups, operations: [], preferred: [] }
+  if (comparing) {
+    if (r.ratio && groups.length) options.operations.push('C06')
+    if (r.additive && groups.length) options.operations.push('C05')
+    if (r.formula) options.operations.push('C07')
+    if (groups.length > 1 && (r.ratio || r.additive)) options.operations.push('C08')
+  }
+  const submit = () => job.run(async () => {
+    if (changed) {
+      const end = '/records/' + result.id + '/supplement'
+      if (!plan) {
+        setPlan(await send<Data>(end + '/plan', options))
+        setKey(actionKey())
+      } else onDone(await send<Result>(end, { options, key, plan_id: plan.plan_id }))
+    } else {
+      const approved = reference === 'keep' ? null : { kind: r.references[reference].kind, approved_id: reference }
+      onDone(await send<Result>('/reanalyze', { key: actionKey(), request: { anchor: result.id, options, approved } }))
+    }
+  })
+  return <details className="tg-panel tg-details">
+    <summary><ListRestart size={15} aria-hidden /> 沿用原观测分析</summary>
+    <form className="tg-stack" aria-label="沿用原始观测" method="post" action="/api/tally/reanalyze"
+      onChange={() => { setPlan(undefined); job.clear() }} onSubmit={e => { e.preventDefault(); void submit() }}>
+      <div className="tg-dates">
+        <Field label="比较参照"><select name="reference" className="field" value={reference} disabled={changed}
+          onChange={e => setReference(e.target.value)}><option value="keep">沿用原参照</option>
+          {Object.entries(r.references).map(([k, v]) => <option key={k} value={k}>{refKinds[v.kind]} · {v.label}</option>)}
+        </select></Field>
+        {r.formula && comparing && <Field label="公式层级"><select className="field" name="players" value={players}
+          onChange={e => setPlayers(e.target.value as Options['players'])}>
+          <option value="direct">直接因子</option><option value="underlying">底层基础量</option>
+        </select></Field>}
+      </div>
+      {reference === 'keep' && !r.scalar && <fieldset className="tg-toggles">
+        <legend>保留原业务期和范围，调整分组</legend>
+        {Object.entries(r.dimensions).map(([k, v]) => <label key={k}>
+          <input name="group" type="checkbox" checked={groups.includes(k)}
+            onChange={e => setGroups(e.target.checked ? [...groups, k] : groups.filter(x => x !== k))} />{v.label}
+        </label>)}
+      </fieldset>}
+      <p>{changed ? '申请同版补证。仅能读取原数据快照，重新核对原始基础量。' : '复用已封存的观测，不重新查询业务源。'}</p>
+      {plan && <PlanView plan={plan as any} />}
+      <ErrorLine message={job.error} />
+      <div><button className="btn btn-primary" type="submit" disabled={job.busy || plan && plan.status !== 'ready'}>
+        {changed ? plan ? '确认同版补证' : '预览补证计划' : '从原件重新分析'}
+      </button></div>
+    </form>
+  </details>
+}
+
+function VersionResult({ result }: { result: Result }) {
+  const v = result.version_analysis!
+  const rows = { '00': '旧规则 × 旧输入', '01': '旧规则 × 新输入', '10': '新规则 × 旧输入', '11': '新规则 × 新输入' }
+  return <section className="tg-panel tg-stack">
+    <h3>{v.mode === 'ordered' ? '三格顺序法' : v.mode === 'restate' ? '按新规则统一重述' : '四格对称法'}</h3>
+    {v.mode === 'restate' ? <p>重述变化 <b>{change(v.restated, v.unit)}</b></p> :
+      <div className="tg-summary">
+        <div><span>原报差额</span><strong>{change(v.delta, v.unit)}</strong></div>
+        <div><span>输入变化</span><strong>{change(v.inputs, v.unit)}</strong></div>
+        <div><span>规则影响</span><strong>{change(v.rules, v.unit)}</strong></div>
+      </div>}
+    <Table title="交叉求值" headers={['求值坐标', '业务期', '原始值', '输入观测']}>
+      {Object.entries(rows).map(([k, label]) => v.cells[k] && <tr key={k}>
+        <th scope="row">{label}</th><td>{v.cells[k].window.start}</td><td>{metric(v.cells[k].value, result.release)}</td>
+        <td><Link className="tg-link" to={'/tally/records/' + v.cells[k].input}>{short(v.cells[k].input)}</Link></td>
+      </tr>)}
+    </Table>
+  </section>
+}
+
+export function ResultView({ result, builder, onDone, onRefresh }: {
+  result: Result; builder: boolean; onDone: Done; onRefresh: () => void
+}) {
+  const verify = useJob()
+  const [checked, setChecked] = useState<Data>()
+  const r = result.release
+  const points = Object.values(result.observations)
+  const enabled = r.active && !r.paused && !result.notices.some(n => n.kind !== 'reviewed')
+  const raw = result.kind === 'observation'
+  return <div className="tg-stack">
+    <section className="tg-panel tg-stack">
+      <div className="tg-line">
+        <div><div className="tg-meta">{r.basis} · v{r.version} · {stamp(result.created_at)}</div>
+          <h2>{r.name}</h2></div>
+        {result.tier && <span className={'tg-pill ' + (result.tier === 'formal' ? 'good' : 'caution')}>{tiers[result.tier]}</span>}
+        <div className="tg-actions">
+          {result.analysis && <Link className="btn btn-xs btn-ghost" to={'/tally?from=' + result.id}><RotateCcw size={13} aria-hidden /> 修改条件</Link>}
+          <button type="button" className="btn btn-xs btn-ghost" disabled={verify.busy}
+            onClick={() => void verify.run(async () => setChecked(await send<Data>('/records/' + result.id + '/verify')))}>
+            <ShieldCheck size={14} aria-hidden /> 核验原件
+          </button>
+        </div>
+      </div>
+      {result.notices.map((n: Data) => <p className="tg-note" key={n.id}>
+        {n.kind === 'reviewed' ? '人工复核' : n.kind === 'corrected' ? '已被更正' : '已撤回'} · {n.reason}
+        {n.details.replacement && <Link className="tg-link" to={'/tally/records/' + n.details.replacement}>查看更正</Link>}
+      </p>)}
+      {checked && <p className="tg-positive" role="status"><CheckCircle2 size={14} aria-hidden /> 已核对保留的原始材料及计算结果 {checked.edition}。未重新查询业务源。</p>}
+      <ErrorLine message={verify.error} />
+      {(result.analysis || raw) && <Summary result={result} />}
+    </section>
+    {result.analysis && <Views result={result} />}
+    {raw && <section className="tg-panel"><StateTable point={points[0]} r={r} /></section>}
+    {result.investigation && <InvestigationResult result={result} builder={builder} onRefresh={onRefresh} />}
+    {result.version_analysis && <VersionResult result={result} />}
+    {result.analysis && result.owned && enabled && <Followup result={result} onDone={onDone} />}
+    {(result.analysis || raw) && enabled && <Inquiry result={result} onDone={onDone} />}
+    <details className="tg-panel tg-details">
+      <summary><FileCheck2 size={15} aria-hidden /> 口径、原件与执行证据</summary>
+      <div className="tg-stack">
+        <Definition release={r} />
+        <dl className="tg-grid-list">
+          <dt>分析记录</dt><dd><code>{result.id}</code></dd>
+          <dt>动作</dt><dd><code>{result.action_id}</code></dd>
+          <dt>内容校验</dt><dd><code>{result.fingerprint}</code></dd>
+          <dt>留存至</dt><dd>{stamp(result.expires_at)}</dd>
+          <dt>模型修订</dt><dd><code>{r.model_revision}</code></dd>
+          <dt>绑定修订</dt><dd><code>{r.binding_revision}</code></dd>
+        </dl>
+        {result.run_id && <Link className="tg-link" to={'/runs/' + result.run_id}>打开工作流运行</Link>}
+        {points.map(pt => <div className="tg-path" key={pt.id}>
+          <div className="tg-line"><b>{pt.window.start} · {pt.window.zone}</b>
+            <span className="tg-meta">{pt.receipts.length} 份查询回执</span>
+            <Link className="tg-link" to={'/tally/records/' + pt.id}>观测 {short(pt.id)} <ChevronRight size={13} aria-hidden /></Link>
+          </div>
+          <Raw title="执行坐标、期间覆盖与查询回执" data={{ coordinate: pt.coordinate, coverage: pt.coverage, fingerprint: pt.fingerprint, receipts: pt.receipts, sources: pt.sources }} />
+        </div>)}
+        {result.analysis && <Raw title="声明及其适用范围" data={result.analysis.claims} />}
+        {result.plan && <PlanView plan={result.plan} />}
+      </div>
+    </details>
+  </div>
+}

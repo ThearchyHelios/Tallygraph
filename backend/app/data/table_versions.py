@@ -2263,6 +2263,13 @@ async def gc(session: AsyncSession) -> None:
         referenced: set[str] = set()
         for (versions,) in (await session.execute(select(Run.data_versions))).all():
             referenced |= _snapshots_in(versions)
+        # TSE actions pin their exact input vector before dispatch, including
+        # independent evidence reads which have no synthetic workflow Run.
+        from app.db.models_tally import TallyPin
+
+        referenced.update((await session.scalars(
+            select(TallyPin.snapshot_id).where(TallyPin.expires_at > utcnow())
+        )).all())
         referenced |= {
             sid for (sid,) in (await session.execute(
                 select(DataSource.current_snapshot_id).where(DataSource.current_snapshot_id.is_not(None))

@@ -35,6 +35,7 @@ from app.api import caliber_import as caliber_import_api
 from app.api import ontology as ontology_api
 # 独立语义指标库（即存即用指标卡片与在线试算）
 from app.api import semantic_metrics as semantic_metrics_api
+from app.api import tally as tally_api
 # 前沿生态与多格式交付（MCP Streamable HTTP、A2A 协作协议、OpenTelemetry 观测、Office/SVG 导出、IM 双向回调）
 from app.api import a2a as a2a_api, bg_jobs as bg_jobs_api, exports as exports_api, mcp_server as mcp_server_api, telemetry as telemetry_api
 import app.harness as harness_api
@@ -502,6 +503,7 @@ for router, guard in (
     (ontology_api.router, _BUILDER),
     # 独立语义指标库（即存即用指标卡片）：同口径与本体工作台权限（搭建者及以上）
     (semantic_metrics_api.router, _BUILDER),
+    (tally_api.router, _USER),
     # 下一轮第 2 波：评测只给搭建者；访问密钥登录即可，接口里再按本人 / 管理员判
     (evals_api.router, _BUILDER),
     # 口径账本里按答案出具、对账的（第 3 波）：登录即可，接口里按运行和应用授权判
@@ -530,6 +532,11 @@ app.include_router(
 
 
 app.add_exception_handler(CodedHTTPException, coded_handler)
+
+
+@app.exception_handler(tally_api.Refusal)
+async def tally_refusal(_: Request, exc: tally_api.Refusal) -> JSONResponse:
+    return JSONResponse(status_code=exc.status, content={"detail": exc.message, **exc.wire()})
 
 
 from app.core.bg_jobs import JobQuotaExceededError

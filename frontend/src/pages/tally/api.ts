@@ -1,0 +1,136 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { get, post } from '../../api/http'
+import { errorMessage } from '../../lib/errors'
+
+export const read = <T>(path: string, signal?: AbortSignal) => get<T>('/tally' + path, { signal })
+export const send = <T>(path: string, body: unknown = {}) => post<T>('/tally' + path, body)
+export const actionKey = () => crypto.randomUUID()
+export type Data = Record<string, any>
+export type Period = { start: string; end: string }
+export type Cap = 'C01' | 'C02' | 'C03' | 'C04' | 'C05' | 'C06' | 'C07' | 'C08' | 'C09' | 'C10'
+export const operations: Record<string, string> = {
+  C01: '原值', C02: '分组', C03: '汇总', C04: '比较', C05: '加和分解',
+  C06: '组内与结构', C07: '公式分解', C08: '多维排查', C09: '业务调查', C10: '跨版对照',
+}
+export const kinds: Record<string, string> = {
+  analysis: '分析', investigation: '调查', version: '跨版对照', observation: '观测',
+  report: '报告', correction: '更正', supplement: '补证', query: '取数', reanalyze: '重新分析',
+}
+export const refKinds: Record<string, string> = { actual: '实际', target: '目标', statistical: '统计基线', forecast: '预测', scenario: '情景' }
+export const uses: Record<string, string> = { explore: '问数', report: '报告', monitor: '监控', workflow: '工作流', investigation: '调查', restate: '跨版重述' }
+export const tiers: Record<string, string> = { formal: '通过核验', degraded: '受限出具', withheld: '暂缓出具' }
+export const assessments: Record<string, string> = { supported: '有支持', contradicted: '有反证', conflict: '存在冲突', unresolved: '未决' }
+export type Release = {
+  release_id: string; name: string; version: number; generation: number; active: boolean; paused: boolean
+  object_id: string; space_id: string; binding_key: string; description: string; population: string
+  model_revision: string; binding_revision: string; manifest: string; owner: string; basis: string
+  unit: string; format: 'number' | 'percent'; digits: number; uses: string[]; operations: Cap[]; disabled: Cap[]
+  dimensions: Record<string, { label: string; role: string; membership: string; required_filter: boolean }>
+  hypotheses: Record<string, { label: string; subject: string; alternative: string; limit: string }>
+  references: Record<string, { kind: string; label: string; period: Period }>
+  calendar: { zone: string; cutoff: string; closed_through: string | null }
+  scalar: boolean; ratio: [string, string] | null; additive: boolean; formula: boolean
+  paths: { key: string; kind: string }[]; measures: Record<string, Data>; formulas: Record<string, Data>
+  direction: string; output: string; comparison: string
+}
+export type Catalog = { releases: Release[]; builder: boolean; admin: boolean }
+export type Filter = { dimension: string; members: string[]; op: 'in' | 'exclude' }
+export type Options = {
+  operations: Cap[]; preferred?: Cap[]; groups: string[]; players: 'direct' | 'underlying'
+  method: 'auto' | 'shapley' | 'integral' | 'lmdi'
+  search: { depth: number; support: number; direction: 'both' | 'down' | 'up'; limit: number; max_candidates: number }
+}
+export type Query = Options & {
+  release_id: string; period: Period; reference: { kind: string; period?: Period; previous?: boolean; approved_id?: string } | null
+  filters: Filter[]; implementation?: string | null; question?: string; row_budget?: number; query_budget?: number; as_of?: string | null
+}
+export type Plan = {
+  plan_id: string; status: 'blocked' | 'partial' | 'ready'; choices: Data[]; selected: string | null
+  windows: Record<string, Period & { from: string; until: string; zone: string }>
+  needs: { operation: string; required: boolean; materials: string[] }[]; reference?: Data; request: Query
+}
+export type Point = {
+  id: string; side: string; groups: string[]; cells: Data[]; parent: Data; partition: Data; receipts: Data[]
+  parent_origin: string; coverage: Data; coordinate: Data; window: Period & { from: string; until: string; zone: string }
+  sources?: Data; fingerprint: string
+}
+export type Analysis = {
+  status: string; checks: Data[]; edition: string; options: Options; missing: string[]; comparison?: Data
+  views: Record<string, Data>; claims: Data[]
+}
+export type Result = {
+  id: string; kind: string; request: Query; action_id: string; created_at: string; expires_at: string; actor: string
+  release: Release; owned: boolean; fingerprint: string; run_id?: string; observations: Record<string, Point>
+  analysis?: Analysis; plan?: Plan; tier?: string; notices: Data[]; origin?: Data
+  investigation?: Data; version_analysis?: Data; report?: Data; parents: string[]
+}
+
+export function useJob() {
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const active = useRef(false)
+  const run = useCallback(async (fn: () => Promise<unknown>) => {
+    if (active.current) return
+    active.current = true
+    setBusy(true)
+    setError('')
+    try { await fn() } catch (e) { setError(errorMessage(e)) }
+    finally { active.current = false; setBusy(false) }
+  }, [])
+  return { busy, error, run, clear: () => setError('') }
+}
+
+export function useRemote<T>(path: string | null, refresh = 0) {
+  const [state, update] = useState<{ path: string; data?: T; error?: string }>({ path: '' })
+  useEffect(() => {
+    if (!path) return
+    const controller = new AbortController()
+    const { signal } = controller
+    read<T>(path, signal).then(data => { if (!signal.aborted) update({ path, data }) })
+      .catch(e => { if (!signal.aborted) update({ path, error: errorMessage(e) }) })
+    return () => controller.abort()
+  }, [path, refresh])
+  return state.path === path ? state : { data: undefined, error: undefined }
+}
+
+export const short = (id: string) => id?.slice(0, 10) || '—'
+export const stamp = (t: string) => new Date(t).toLocaleString('zh-CN', { hour12: false })
+export function offset(day: string, count: number) {
+  if (!day) return ''
+  const value = new Date(day + 'T00:00:00Z')
+  value.setUTCDate(value.getUTCDate() + count)
+  return Number.isFinite(value.valueOf()) ? value.toISOString().slice(0, 10) : ''
+}
+export function dayIn(zone: string) {
+  const parts = new Intl.DateTimeFormat('en-CA', { timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(Date.now())
+  const part = (key: string) => parts.find(p => p.type === key)?.value
+  return `${part('year')}-${part('month')}-${part('day')}`
+}
+export function periodText(window?: Period) {
+  if (!window) return '—'
+  const last = offset(window.end, -1)
+  return last === window.start ? last : `${window.start} 至 ${last}`
+}
+export const numeric = (v?: string | null) => {
+  const [a, b = '1'] = String(v ?? '0').split('/')
+  return Number(a) / Number(b)
+}
+// Presentation only. All comparisons, allocations, ranks and set unions are server outputs.
+export function fmt(v?: string | number | null, unit = '', signed = false, digits = 2, percent = false) {
+  if (v == null) return '—'
+  const raw = String(v)
+  if (!/^-?\d+(\/\d+)?$/.test(raw)) return raw + unit
+  const [a, b = '1'] = raw.split('/')
+  const n = BigInt(a), d = BigInt(b)
+  if (!d) return '—'
+  const scale = 10n ** BigInt(digits)
+  const abs = (n < 0n ? -n : n) * (percent ? 100n : 1n)
+  const rounded = (abs * scale * 2n + d) / (2n * d)
+  const fraction = digits ? String(rounded % scale).padStart(digits, '0').replace(/0+$/, '') : ''
+  const sign = n < 0n ? '−' : signed && n > 0n ? '+' : ''
+  const text = (rounded / scale).toLocaleString('zh-CN') + (fraction ? '.' + fraction : '')
+  return sign + (rounded === 0n && n !== 0n ? '<' + String(1 / Number(scale)) : text) + unit
+}
+export const metric = (v: string | null, r: Release) => fmt(v, r.unit, false, r.digits, r.format === 'percent')
+export const change = (v: string, unit = '') => fmt(v, unit, true, 4)
+export const pathLabel = (p: string) => p === 'workflow' ? '固定工作流' : '受管事实表'

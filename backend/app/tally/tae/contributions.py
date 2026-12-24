@@ -1,0 +1,131 @@
+"""C05 / C06. Check both parents, not just the net difference."""
+from __future__ import annotations
+
+from fractions import Fraction
+
+from app.analysis.decompose import ratio_effects
+
+from ..contracts import Json, Refusal, digest, exact, number, require
+from ..tsm.evaluation import delta_scale, delta_unit, evaluate
+from ..tsm.model import ModelRevision
+
+ZERO = Fraction()
+
+
+def value(cell: Json, key: str) -> Fraction:
+    return number(cell["states"][key]["value"])
+
+
+def verify_cell(model: ModelRevision, cell: Json) -> None:
+    calculated = evaluate(model, {k: value(cell, k) for k in model.measures})
+    require(calculated[model.output] == number(cell["value"]) and
+            all(exact(v) == cell["formula"].get(k) for k, v in calculated.items()),
+            "endpoint_mismatch", "构成不能还原当期原值或中间节点。")
+
+
+def validate_partition(m: ModelRevision, ep: Json, needed: tuple[str, ...]) -> dict[tuple, Json]:
+    require(ep["groups"] and ep["cells"] and set(ep["partition"]) == set(m.facts), "no_partition",
+            "缺少可追溯的联合分区。")
+    require(all(m.dimensions[g].membership == "exclusive" for g in ep["groups"]),
+            "overlapping_roles", "成员不是互斥分区。")
+    parent = ep["parent"]
+    verify_cell(m, parent)
+    for fact, proof in ep["partition"].items():
+        p = parent["proofs"][fact]
+        require(ep["coverage"][fact]["complete"] and proof["complete"] and proof["exclusive"]
+                and proof["members"] == p["members"] and proof["n"] == p["n"]
+                and sum(item["proofs"][fact]["n"] for item in ep["cells"]) == p["n"],
+                "membership_gap", "分组与原报计入键或期间覆盖不一致。")
+    for key in needed:
+        require(m.additive(key) and sum((value(item, key) for item in ep["cells"]), ZERO) == value(parent, key),
+                "parent_mismatch", f"分区不能还原基础量 {m.measures[key].label} 的当期父量。")
+    rows = {}
+    for row in ep["cells"]:
+        k = tuple(row["members"])
+        require(len(k) == len(ep["groups"]) and k not in rows, "duplicate_cell", "分区成员不唯一。")
+        rows[k] = row
+    return rows
+
+
+def account(model: ModelRevision, base: Json, target: Json, rows: list[Json], method: str, *,
+            epsilon: Fraction = ZERO) -> Json:
+    delta = (number(target["parent"]["value"]) - number(base["parent"]["value"])) * delta_scale(model)
+    total = sum((number(row["net"]) for row in rows), ZERO)
+    require(total + epsilon == delta, "not_conserved", "贡献合计与原报差额无法核对。")
+    return {"method": method, "unit": delta_unit(model), "rows": rows, "delta": exact(delta),
+            "total": exact(total), "unassigned": "0", "model_error": "0", "numeric_error": exact(epsilon),
+            "check": "verified", "parents": [digest(base["parent"]), digest(target["parent"])]}
+
+
+def contributions(model: ModelRevision, base: Json, target: Json, *, ratio: bool) -> Json:
+    require(base["groups"] == target["groups"], "different_grain", "两端使用了不同的角色粒度。")
+    keys = model.ratio if ratio else (model.output,)
+    require(keys, "no_ratio", "该指标没有获准的比率表示。")
+    left, right = (validate_partition(model, e, keys) for e in (base, target))
+    scale = delta_scale(model)
+    items, segments = [], []
+    for key in sorted(set(left) | set(right)):
+        b, t = left.get(key), right.get(key)
+        if not (b and t):
+            require(all(f.missing_group == "structural_zero" for f in model.facts.values()),
+                    "unproved_absence", "单侧缺行，未获准将缺失成员认作真实进入或退出。")
+        item = {"members": list(key), "labels": (t or b)["labels"],
+                "support": [r["support"] if r else 0 for r in (b, t)],
+                "coordinates": [digest(r) if r else None for r in (b, t)]}
+        if ratio:
+            segment = tuple(value(row, k) if row else ZERO for row in (b, t) for k in keys)
+            for row, n, d in ((b, *segment[:2]), (t, *segment[2:])):
+                require(d > 0 or (d == n == 0), "invalid_exposure", "存在负分母或非零分子没有暴露。")
+                if d:
+                    require(row and row["value"] is not None, "invalid_group", "成员原公式的中间定义域不成立。")
+                    verify_cell(model, row)
+                    require(number(row["value"]) == n / d, "ratio_identity", "成员比率不能还原原公式。")
+                else:
+                    # Cancelling an intermediate denominator would bypass the original model.
+                    require(model.formulas[model.output].op == "divide"
+                            and tuple(model.formulas[model.output].inputs) == keys,
+                            "undefined_intermediate", "原有序公式在零暴露成员上不成立。")
+                    require(all(model.facts[model.measures[k].fact].missing_group == "structural_zero"
+                                for k in keys), "unproved_zero", "未批准零暴露的进退处理。")
+            item["amounts"] = [exact(v) for v in segment]
+            segments.append(segment)
+        else:
+            v0, v1 = (value(row, model.output) if row else ZERO for row in (b, t))
+            item.update(base=exact(v0), target=exact(v1), net=exact((v1 - v0) * scale))
+        items.append(item)
+    if not ratio:
+        table = account(model, base, target, items, "additive/1")
+    else:
+        table = _ratios(model, base, target, items, segments)
+    table.update(groups=base["groups"], scope="global", partition=[base["partition"], target["partition"]])
+    return table
+
+
+def _ratios(m: ModelRevision, base: Json, target: Json, items: list[Json], segments: list[tuple]) -> Json:
+    n, d = m.ratio
+    db, dt = (value(endpoint["parent"], d) for endpoint in (base, target))
+    require(db > 0 and dt > 0, "bad_parent", "父级暴露必须为正。")
+    before, after, effects = ratio_effects(segments)
+    require(before == number(base["parent"]["value"]) and after == number(target["parent"]["value"]),
+            "ratio_parents", "两期父级分子分母与原报不符。")
+    scale, mid = delta_scale(m), (before + after) / 2
+    for item, (nb, b, nt, t), (w0, w1, r0, r1, mix, rate) in zip(items, segments, effects, strict=True):
+        label = "continuing" if b and t else "enter" if t else "exit" if b else "no_exposure"
+        entry = ZERO
+        if m.policy.entry == "entry_net" and label in ("enter", "exit"):
+            entry, mix = mix, ZERO
+        # Recompute by normalized numerators, independent of the midpoint decomposition.
+        net = nt / dt - nb / db - mid * (t / dt - b / db)
+        require(net == rate + mix + entry and w0 == b / db and w1 == t / dt
+                and (not b or r0 == nb / b) and (not t or r1 == nt / t)
+                and rate == (w0 + w1) * (r1 - r0) / 2,
+                "row_mismatch", "单项净贡献或权重不能独立还原。")
+        item.update(base=exact(r0) if b else None, target=exact(r1) if t else None,
+                    weights=[exact(w0), exact(w1)], membership=label,
+                    rate=exact(rate * scale), mix=exact(mix * scale), entry=exact(entry * scale),
+                    net=exact(net * scale))
+    method = "ratio.midpoint/1" if m.policy.entry == "midpoint" else "ratio.entry_net/1"
+    table = account(m, base, target, items, method)
+    table.update(center=exact(mid), components=[n, d], totals={
+        k: exact(sum((number(row[k]) for row in items), ZERO)) for k in ("rate", "mix", "entry")})
+    return table

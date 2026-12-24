@@ -1,0 +1,189 @@
+"""Model review and binding approval are independent events. Only publication activates a release."""
+from __future__ import annotations
+
+from typing import Literal
+
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.deps import Principal
+from app.cluster.mutex import lock
+from app.db.base import new_id
+from app.db.models import SemanticMetric
+from app.db.models_tally import TallyDraft, TallyEvent, TallyHead, TallyRecord, TallyRelease, TallyWatch
+
+from ..contracts import FORMAT, Json, digest, require
+from ..tse.reader import describe_sources, describe_tables
+from ..tsm.binding import Definition, Tables
+from ..tsm.importer import signature
+from . import native
+from .access import Release, definition, event, manager, signer
+
+
+def family(d: Definition) -> str:
+    return digest([d.binding.space_id, d.model.object_id, d.binding.key])
+
+
+def pin_metadata(meta: Json) -> Json:
+    """Connection and field contracts, independent of the caller's mutable RLS membership."""
+    return {"publication_id": meta.get("publication_id"), "manifest": meta.get("manifest"),
+            "sources": {k: {"source": v["source"], "schemas": v.get("schemas", {})}
+                        for k, v in meta["vector"].items()}}
+
+
+async def check_native(s: AsyncSession, path: Tables, *, publishing: bool) -> None:
+    if origin := path.native_metric:
+        metric = await s.get(SemanticMetric, origin.id, populate_existing=True)
+        require(metric and metric.status == "enabled", "metric_disabled", "原生指标已停用或不存在。")
+        if publishing:
+            require(signature(metric) == origin.definition_hash and origin.revision == metric.version,
+                    "metric_changed", "原生指标已修订，请重新提取并复核。", status=409)
+
+
+async def validate_bindings(s: AsyncSession, d: Definition, p: Principal, *, publishing: bool = True) -> Json:
+    paths = {}
+    for path in d.binding.implementations:
+        if isinstance(path, Tables):
+            await check_native(s, path, publishing=publishing)
+            meta = await describe_tables(s, path, p)
+        else:
+            meta = await native.publication(s, path, p, formal=any(u != "explore" for u in d.binding.uses))
+        paths[path.key] = pin_metadata(meta)
+    evidence = {}
+    for key, links in d.binding.evidence.items():
+        meta = await describe_sources(s, {str(i): link for i, link in enumerate(links)}, p)
+        evidence[key] = pin_metadata(meta)
+    return {"paths": paths, "evidence": evidence}
+
+
+def _changes(old: Json, new: Json, prefix: str = "") -> list[str]:
+    paths = []
+    for key in sorted(old.keys() | new.keys()):
+        if key not in old or key not in new or old[key] != new[key]:
+            path = prefix + key
+            if isinstance(old.get(key), dict) and isinstance(new.get(key), dict):
+                paths.extend(_changes(old[key], new[key], path + "."))
+            else:
+                paths.append(path)
+    return paths
+
+
+async def impact(s: AsyncSession, d: Definition, p: Principal) -> Json:
+    manager(p)
+    key = family(d)
+    head = await s.get(TallyHead, key, populate_existing=True)
+    old = (await s.get(TallyRelease, head.release_id)) if head else None
+    paths = _changes(definition(old).wire() if old else {}, d.wire())
+    count, watches = 0, []
+    if old:
+        count = await s.scalar(select(func.count()).select_from(TallyRecord).where(TallyRecord.release_id == old.id))
+        watches = list(await s.scalars(select(TallyWatch.id).where(TallyWatch.release_id == old.id)))
+    risk = "new" if not old else "binding"
+    if old and any(path.startswith("model.") for path in paths):
+        risk = "presentation" if set(paths) <= {"model.aliases", "model.digits", "model.name"} else "definition"
+    if not paths:
+        risk = "republish"
+    checked = await validate_bindings(s, d, p)
+    return {"family": key, "previous": head.release_id if head else None, "generation": head.generation if head else 0,
+            "risk": risk, "changed": paths, "preserved_records": count, "pinned_watches": watches,
+            "contracts": checked, "definition_hash": digest(d.wire())}
+
+
+async def submit(s: AsyncSession, d: Definition, p: Principal, *, expected: str | None) -> TallyDraft:
+    report = await impact(s, d, p)
+    require(report["previous"] == expected, "stale_head", "当前生效版本已改变，请重新预览影响。", status=409)
+    old = (await s.get(TallyRelease, expected)).manifest if expected else {}
+    data = d.wire()
+    row = TallyDraft(**signer(p), family=family(d), previous_id=expected, definition=data, impact=report,
+                     fingerprint=digest(data),
+                     model_revision=old["model_revision"] if old.get("definition", {}).get("model") == data["model"]
+                     else new_id(),
+                     binding_revision=old["binding_revision"]
+                     if old.get("definition", {}).get("binding") == data["binding"]
+                     and old["contracts"] == report["contracts"] else new_id())
+    s.add(row)
+    await s.commit()
+    return row
+
+
+async def reviews(s: AsyncSession, draft_id: str) -> Json:
+    events = await s.scalars(select(TallyEvent).where(TallyEvent.subject_id == draft_id)
+                             .order_by(TallyEvent.created_at, TallyEvent.id))
+    return {e.kind: {"id": e.id, "actor": e.actor, "verified": e.verified, "reason": e.reason,
+                     "details": e.details, "at": e.created_at.isoformat()} for e in events}
+
+
+async def review(s: AsyncSession, p: Principal, draft_id: str, *, step: Literal["model", "binding", "reject"],
+                 reason: str, fingerprint: str) -> Json:
+    manager(p, admin=step == "binding")
+    async with lock("tally-review:" + draft_id):
+        row = await s.get(TallyDraft, draft_id)
+        require(row and row.fingerprint == fingerprint == digest(row.definition), "draft_changed",
+                "草案不存在或审核内容不一致。", status=409)
+        history = await reviews(s, draft_id)
+        require(not {"published", "reject", step} & history.keys(), "review_closed", "该审核步骤已经完成。", status=409)
+        if step == "binding":
+            current = await validate_bindings(s, Definition.model_validate(row.definition), p)
+            require(current == row.impact["contracts"], "binding_changed", "来源环境已改变，请重新审阅。", status=409)
+        s.add(event(p, row.id, step, reason, definition=fingerprint, contracts=digest(row.impact["contracts"])))
+        await s.commit()
+        return await reviews(s, row.id)
+
+
+async def publish(s: AsyncSession, p: Principal, draft_id: str) -> Release:
+    manager(p, admin=True)
+    draft = await s.get(TallyDraft, draft_id)
+    require(draft, "draft_missing", "未找到此草案。", status=404)
+    async with lock("tally-release:" + draft.family), lock("tally-review:" + draft_id):
+        history = await reviews(s, draft_id)
+        require({"model", "binding"} <= history.keys() and not {"reject", "published"} & history.keys(),
+                "unapproved", "请先分别确认业务定义与本地绑定。", status=409)
+        d = Definition.model_validate(draft.definition)
+        head = await s.get(TallyHead, draft.family, populate_existing=True)
+        require((head.release_id if head else None) == draft.previous_id
+                and (head.generation if head else 0) == draft.impact["generation"],
+                "stale_approval", "审批期间生效版本发生变化，请重新审阅。", status=409)
+        checked = await validate_bindings(s, d, p)
+        require(checked == draft.impact["contracts"] and digest(draft.definition) == draft.fingerprint
+                and all(h["details"] == {"definition": draft.fingerprint, "contracts": digest(checked)}
+                        for h in history.values()), "approval_drift", "审批后来源或内容发生变化。", status=409)
+        version = (await s.scalar(select(func.max(TallyRelease.version)).where(
+            TallyRelease.family == draft.family)) or 0) + 1
+        uid = new_id()
+        manifest = {"format": FORMAT, "release_id": uid, "family": draft.family, "version": version,
+                    "model_revision": draft.model_revision, "binding_revision": draft.binding_revision,
+                    "definition": draft.definition, "contracts": checked, "approvals": history,
+                    "previous": draft.previous_id, "published_by": signer(p)}
+        release = TallyRelease(**signer(p), id=uid, family=draft.family, space_id=d.binding.space_id,
+                               object_id=d.model.object_id, binding_key=d.binding.key, version=version,
+                               manifest=manifest, fingerprint=digest(manifest), draft_id=draft_id)
+        if head:
+            head.release_id = uid
+            head.generation += 1
+        else:
+            head = TallyHead(family=draft.family, release_id=uid)
+            s.add(head)
+        s.add_all([release, event(p, draft_id, "published", release_id=uid),
+                   event(p, uid, "activated", previous=draft.previous_id)])
+        await s.commit()
+        return Release(release, head, d)
+
+
+async def activate(s: AsyncSession, p: Principal, release_id: str, *, generation: int, reason: str,
+                   paused: bool, disabled: list[str]) -> Release:
+    manager(p, admin=True)
+    row = await s.get(TallyRelease, release_id)
+    require(row, "release_missing", "发布不存在。", status=404)
+    d = definition(row)
+    async with lock("tally-release:" + row.family):
+        head = await s.get(TallyHead, row.family, populate_existing=True)
+        require(head and head.generation == generation, "stale_head", "启用配置已变化，请刷新。", status=409)
+        if not paused:
+            require(await validate_bindings(s, d, p, publishing=False) == row.manifest["contracts"],
+                    "binding_changed", "原始来源已改变，不能直接恢复该发布。", status=409)
+        s.add(event(p, row.id, "paused" if paused else "activated", reason, previous=head.release_id,
+                    disabled=disabled, generation=generation + 1))
+        head.release_id, head.paused, head.disabled = row.id, paused, disabled
+        head.generation += 1
+        await s.commit()
+        return Release(row, head, d)

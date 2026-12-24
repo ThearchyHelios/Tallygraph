@@ -260,6 +260,7 @@ export function CaliberCatalog() {
     <div className="flex h-full flex-col" data-caliber-catalog="">
       <PageHeader icon={<Layers size={14} />} title="口径" subtitle="独立语义指标卡片（即存即生效）与工作流受管口径目录"
                   actions={<div className="flex min-w-0 items-center gap-1 overflow-x-auto">
+                    <Link to="/tally/models" className="btn btn-xs btn-ghost shrink-0">语义建模与发布</Link>
                     {builder && (
                       <>
                         <button type="button" className="btn btn-xs btn-primary shrink-0" data-metric-create-btn=""

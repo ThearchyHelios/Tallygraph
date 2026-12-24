@@ -763,7 +763,8 @@ class _Prepared:
 async def _prepared(session: AsyncSession, *, workflow_id: str, card_id: str, metric_ids: Sequence[str],
                     inputs: Mapping[str, Any] | None, version: int | None, purpose: str, actor: Any,
                     budget: Mapping[str, Any] | None, timeout_s: float | None,
-                    stages: _Stage) -> tuple[_Prepared, dict[str, Any]]:
+                    stages: _Stage, publication_id: str | None = None,
+                    require_all_inputs: bool = False) -> tuple[_Prepared, dict[str, Any]]:
     """起运行之前判完这一次固定执行要用的东西：固定版本（并核普通使用者的资产授权）→ 核发布清单 → 解闭包 → 收参数。
 
     `execute` 与 `execute_prepared` 共用这一份（两条路在起 Run 之前该判的一模一样，不各抄一遍）：交回准备好的那一份
@@ -785,7 +786,8 @@ async def _prepared(session: AsyncSession, *, workflow_id: str, card_id: str, me
     workflow = await session.get(Workflow, workflow_id)
     if workflow is None:
         raise QueryCoreRefused("工作流不存在，可能已被删除", NOT_FOUND, status_code=404)
-    resolved = await publications.resolve(session, workflow, version=version, purpose=purpose)
+    resolved = await publications.resolve(session, workflow, version=version, purpose=purpose,
+                                          publication_id=publication_id)
     if resolved is None:
         detail = (f"「{workflow.name}」没有 v{version} 这个版本" if version is not None
                   else f"「{workflow.name}」现在没有推荐版（还没发布过）")
@@ -823,6 +825,9 @@ async def _prepared(session: AsyncSession, *, workflow_id: str, card_id: str, me
     stages.mark("closure_ms")
     # 入口取值与校验（K01）到逐条查询的渲染和探针图成形都算「参数」这一段
     values, ignored = _inputs_of(loaded, inputs or {})
+    if require_all_inputs and ignored:
+        raise QueryCoreRefused("必需输入不在所选输出的执行闭包内，已停止取数。", PARAMETERS_REFUSED,
+                               status_code=422)
     from sqlalchemy import select
 
     from app.db.models import DataSource
@@ -899,6 +904,8 @@ async def execute(
     inputs: Mapping[str, Any] | None = None,
     version: int | None = None,
     purpose: str = DEFAULT_PURPOSE,
+    publication_id: str | None = None,
+    require_all_inputs: bool = False,
     actor: str | None = None,
     timeout_s: float | None = None,
     budget: Mapping[str, Any] | None = None,
@@ -937,7 +944,8 @@ async def execute(
     name = actor_name(actor)
     prepared, attempted = await _prepared(session, workflow_id=workflow_id, card_id=card_id, metric_ids=metric_ids,
                                          inputs=inputs, version=version, purpose=purpose, actor=subject,
-                                         budget=budget, timeout_s=timeout_s, stages=stages)
+                                         budget=budget, timeout_s=timeout_s, stages=stages,
+                                         publication_id=publication_id, require_all_inputs=require_all_inputs)
     resolved, workflow = prepared.resolved, prepared.workflow
     loaded, closure = prepared.loaded, prepared.closure
 
@@ -1209,7 +1217,8 @@ async def _judged(session: Any, workflow: Any, resolved: Any, *, purpose: str, c
     """同一次判定（publications.judge，固定到刚解析出来的那一版）：formal 依据不齐就拒，别的用途只读身份。
 
     判定用的版本是 `resolved.version`（已经固定），不重新解析推荐版；交回的那一份把清单引用和内容里的确定信息一起带上。"""
-    judged = await publications.judge(session, workflow, version=resolved.version, purpose=purpose)
+    judged = await publications.judge(session, workflow, version=resolved.version, purpose=purpose,
+                                      publication_id=getattr(resolved.publication, "id", None))
     if judged is None:
         raise QueryCoreRefused(f"「{workflow.name}」v{resolved.version} 读不出来", VERSION_MISSING, status_code=404)
     refusal = judged.refusal

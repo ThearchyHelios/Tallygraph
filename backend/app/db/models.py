@@ -1447,6 +1447,7 @@ from app.db import models_ontology  # noqa: E402,F401
 from app.db.models_ontology import CanonicalEntity  # noqa: E402,F401
 # 独立语义指标库（即存即用指标卡片）与文档拆解后台任务：与受管工作流口径并存
 from app.db import models_metrics  # noqa: E402,F401
+from app.db import models_tally  # noqa: E402,F401
 from app.db.models_metrics import SemanticDecomposeJob, SemanticMetric  # noqa: E402,F401
 # 企业决策子系统持久化模型（受管决策模型、受管决策记录、假设推演工作表）
 from app.db import models_decision  # noqa: E402,F401

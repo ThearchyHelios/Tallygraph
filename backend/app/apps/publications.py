@@ -1000,7 +1000,7 @@ async def highest(session: Any, workflow_id: str) -> Any | None:
 
 
 async def resolve(session: Any, workflow: Any, *, version: int | None = None, purpose: str,
-                  explicit: bool | None = None) -> Resolved | None:
+                  explicit: bool | None = None, publication_id: str | None = None) -> Resolved | None:
     """按用途解析要用的版本：给了 version 就固定到它（显式请求始终固定）；没给就读推荐版。
 
     `explicit` 是**调用方有没有点名版本**：不给就按「给了 version 就是点名」推。调用方自己先解析一次、再把那一版交给
@@ -1027,7 +1027,17 @@ async def resolve(session: Any, workflow: Any, *, version: int | None = None, pu
         row = await app_versions.version_row(session, workflow.id, int(version))
         if row is None:
             return None
-    publication = await latest(session, workflow.id, int(row.version))
+    if publication_id is None:
+        publication = await latest(session, workflow.id, int(row.version))
+    else:
+        # A semantic release references the approval event. A later publication
+        # of the same graph/version must never replace the original evidence.
+        from app.db.models import WorkflowPublication
+
+        publication = await session.get(WorkflowPublication, publication_id)
+        if (publication is None or publication.workflow_id != workflow.id
+                or publication.version != row.version):
+            return None
     content: dict[str, Any] | None = None
     problems: tuple[dict[str, Any], ...] = ()
     coverage: dict[str, Any] | None = None
@@ -1121,7 +1131,8 @@ def requires_proof_for(workflow: Any, cards: Sequence[CardBasis], publication: A
 
 
 async def judge(session: Any, workflow: Any, *, version: int | None = None, purpose: str,
-                snapshot: Any = None, explicit: bool | None = None) -> Judged | None:
+                snapshot: Any = None, explicit: bool | None = None,
+                publication_id: str | None = None) -> Judged | None:
     """正式用途的共用判定：解析版本、取发布依据、按用途说这一版够不够、身份是什么。
 
     只有 PURPOSES 里的用途能进来（purpose 由服务端入口常量决定）。formal / issue 之外的用途一样能读，但**不会因为
@@ -1142,7 +1153,8 @@ async def judge(session: Any, workflow: Any, *, version: int | None = None, purp
     版本行读不出来、没发布过、已退役这些**原来的拒绝**也不在这里说：各入口照旧按自己的说法拒（HTTP 语义不变），
     这里只在「发布依据不够/读不出来」时说。
     """
-    resolved = await resolve(session, workflow, version=version, purpose=purpose, explicit=explicit)
+    resolved = await resolve(session, workflow, version=version, purpose=purpose, explicit=explicit,
+                             publication_id=publication_id)
     if resolved is None:
         return None
     row = resolved.row
