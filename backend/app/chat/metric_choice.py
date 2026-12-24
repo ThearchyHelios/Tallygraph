@@ -68,7 +68,8 @@ def _calendar_text(question: str, hits: Sequence[SemanticMetric]) -> str:
     text = _normalize(question)
     starts = {match.start() for row in hits for term in (row.name, row.key, *(row.aliases or ()))
               for match in _occurrences(text, term)
-              if text[:match.start()].rstrip().endswith(("周", "星期", "周日", "星期日", "月"))}
+              if text[:match.start()].rstrip().endswith(("周", "星期", "周日", "星期日", "月"))
+              or re.search(r"月\s*\d{1,2}\s*$", text[:match.start()])}
     if not starts:
         return ""
     for i in sorted(starts, reverse=True):

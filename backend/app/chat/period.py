@@ -37,6 +37,8 @@ _UNTIL = re.compile(r"截[至止]到?$")
 _VAGUE = re.compile(r"最近(?!的?(?:(?:\d+|[一两三几])[次笔条个]|可用|有数|更新|日期))|近期|这段时间|这阵子|近几[天日周月]")
 _COUNT = r"(?:\d+|[一二两三四五六七八九十]+)"
 _NUMBER = r"(?:\d{1,2}|[一二三四五六七八九十]{1,3})"
+# The day suffix is optional at a phrase boundary. Never consume a prefix of an object code.
+_DAY_END = r"(?:[日号]|(?<=\d)(?=$|[的到至~?,。!、()\ufffc-]))"
 _WITHOUT_YEAR = re.compile(
     r"(?<![\d一二三四五六七八九十])(?:(?:1[0-2]|0?[1-9]|十[一二]?|[一二三四五六七八九])月(?!\d)"
     r"|第?[1-4一二三四]季度?|[上下]半年)"
@@ -59,11 +61,12 @@ _TOKEN = re.compile(
     r"|(?P<day>今天|今日|昨天|昨日|前天|前日)"
     r"|(?P<week>(?:上上|上|本|这)个?(?:自然)?(?:周|星期))"
     r"(?!期)(?P<weekday>一(?!共|整周)|[二三四五六天末]|日(?!均|趋势|走势|活(?!动)))?"
-    rf"|(?P<relative>上上|上|本|这)个?(?:自然)?(?P<kind>月|季度?)(?:(?P<relative_day>{_NUMBER})[日号])?"
+    rf"|(?P<relative>上上|上|本|这)个?(?:自然)?(?P<kind>月|季度?)(?:(?P<relative_day>{_NUMBER}){_DAY_END})?"
     r"|(?P<year>(?<!\d)\d{4}年|今年|本年|去年|上年|前年)"
-    rf"(?:(?P<month>{_NUMBER})月(?:(?P<dom>{_NUMBER})[日号])?|第?(?P<quarter>{_NUMBER})季度?|(?P<half>[上下])半年)?"
+    rf"(?:(?P<month>{_NUMBER})月(?:(?P<dom>{_NUMBER}){_DAY_END})?|第?(?P<quarter>{_NUMBER})季度?|(?P<half>[上下])半年)?"
     r"|(?<!\d)(?P<iso>\d{4}[-/]\d{1,2}(?:[-/]\d{1,2})?)(?!\d)"
-    rf"|(?<=[至到~-])(?:(?P<short_month>{_NUMBER})月(?:(?P<short_day>{_NUMBER})[日号])?"
+    rf"|(?<![\d一二三四五六七八九十至到~-])(?P<month_only>{_NUMBER})月(?P<day_only>{_NUMBER}){_DAY_END}"
+    rf"|(?<=[至到~-])(?:(?P<short_month>{_NUMBER})月(?:(?P<short_day>{_NUMBER}){_DAY_END})?"
     rf"|第?(?P<short_quarter>{_NUMBER})季度?|(?P<short_half>[上下])半年"
     rf"|(?P<short_dom>{_NUMBER})[日号]|周(?P<short_weekday>[一二三四五六日天]))"
 )
@@ -129,6 +132,14 @@ def _span(m: re.Match[str], today: date, first: date | None = None, *, through: 
             day = start.replace(day=_number(m["relative_day"]))
             return day, day
         return start, min(_month_start(start, size) - _DAY, today)
+    if m["month_only"] or (not first and m["short_month"] and m["short_day"]):
+        # An isolated month/day is the most recent occurrence as of the business day.
+        # A month or quarter alone still requires an explicit choice of year.
+        month = _number(m["month_only"] or m["short_month"])
+        dom = _number(m["day_only"] or m["short_day"])
+        year = today.year - ((month, dom) > (today.month, today.day))
+        day = date(year, month, dom)
+        return day, day
     if m["iso"]:
         year, month, *days = map(int, re.split("[-/]", m["iso"]))
         day = days[0] if days else None
@@ -166,8 +177,9 @@ def _label(start: date, end: date) -> str:
 
 
 def _normalize(question: str) -> str:
-    # 保留数字结尾的业务名称和年份之间的词界，避免「门店123 2026年」变成一个整数。
-    text = re.sub(r"(?<=\d)\s+(?=\d{4}\s*(?:年|[-/]))", ",", unicodedata.normalize("NFKC", question))
+    # 保留相邻数字的词界，避免业务对象编号被拼进日期。
+    text = unicodedata.normalize("NFKC", question)
+    text = re.sub(rf"(?<=\d)\s+(?=\d|{_NUMBER}月)", ",", text)
     text = re.sub(r"\s+", "", text)
     text = re.sub("[—–]+", "-", text)
     text = re.sub(r"(?<!\d)(\d{4})年?[-/]?(?=[QqHh]\d)", r"\1年", text)

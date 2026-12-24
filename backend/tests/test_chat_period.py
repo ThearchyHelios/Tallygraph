@@ -179,3 +179,32 @@ def test_window_choice_does_not_drop_a_second_question_about_grouping():
 def test_calendar_edits_use_the_same_normalization_as_the_initial_question(edit):
     assert period_reply(edit)
     assert not period_reply(edit + "的订单数")
+
+
+@pytest.mark.parametrize("question, day", [
+    ("1050 12月22的teep是多少？", "2026-12-22"),
+    ("1050工厂 12月22的teep是多少？", "2026-12-22"),
+    ("１０５０ 门店 １２ 月 ２２ 号的实收金额", "2026-12-22"),
+    ("1050 十二月二十二日的签收件数", "2026-12-22"),
+    ("12月22日1050门店实收金额", "2026-12-22"),
+    ("2025年12月22的1050门店实收金额", "2025-12-22"),
+    ("去年12月22的1050门店实收金额", "2026-12-22"),
+    ("1050 1月6的签收件数", "2027-01-06"),
+])
+def test_month_day_uses_business_calendar_without_eating_member(question, day):
+    from app.chat.period import without_period
+    period = resolve_period(question, TODAY)
+    assert period.start == period.end == date.fromisoformat(day)
+    assert not period.reason
+    rest = without_period(question)
+    assert "1050" in rest and "月" not in rest and "22" not in rest
+
+
+def test_month_day_guards_and_replies():
+    from app.chat.period import without_period
+    assert period_reply("改成12月22日")
+    assert not period_reply("1050 12月22的teep是多少？")
+    assert "1050" in without_period("2026年12月 1050门店实收多少")
+    assert resolve_period("12月的实收金额是多少", TODAY).reason
+    assert resolve_period("2月30的实收金额是多少", TODAY).reason
+    assert resolve_period("12月31到1月2日实收多少", TODAY) == Period(date(2026, 12, 31), date(2027, 1, 2), "total")
