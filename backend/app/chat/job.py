@@ -177,6 +177,8 @@ class ChatDriver(TurnDriver):
         payload = GenerateIn(instruction=instruction, base_graph=base_graph, intent="answer",
                              conversation_id=self.execution.conversation_id, turn_id=self.execution.turn_id,
                              datasource_ids=self.datasource_ids or None, question=self.question)
+        payload._history_window = dict(before_seq=getattr(self.execution, "turn_seq", None),
+                                       after_seq=(getattr(self.execution, "request", None) or {}).get("history_after"))
         if self.reading and self.reading.cue and not meaning.bound(self.question_scope):
             payload._analysis_kind = self.reading.kind
         return payload
@@ -264,6 +266,8 @@ class ChatDriver(TurnDriver):
         )
         if not history and boundary is None:
             history = await run_history(session, self.execution.conversation_id, before_seq=self.execution.turn_seq)
+        if not history and (opening := self.execution.request.get("opening_question")):
+            history = f"问：{opening}"
         return policy.fill_input(graph, self.question, history)
 
     async def launch_args(self, session: AsyncSession, graph: dict[str, Any]) -> dict[str, Any]:
@@ -1359,6 +1363,12 @@ async def _claim(session: AsyncSession, *, conversation: Any, question: str, dat
             anchor = previous.request.get("anchor_ms") or now_ms
             if not same_scope:
                 request["history_after"] = row.seq - 1
+                # The user may select a source after an introductory question.
+                # Preserve only their words, never an answer, a graph or data.
+                if (row.seq == 1 and not prior and not previous.run_id and not previous.request.get("scope")
+                        and not previous.request.get("dashboard_context") and previous.request.get("history_after") is None):
+                    opening = await session.scalar(select(ConversationTurn.question).where(ConversationTurn.id == prior_id))
+                    request["opening_question"] = (opening or "")[:160]
             elif previous.request.get("history_after") is not None:
                 request["history_after"] = previous.request["history_after"]
             if same_scope and not definition_ref:
@@ -1366,6 +1376,10 @@ async def _claim(session: AsyncSession, *, conversation: Any, question: str, dat
                     request["previous_turn"] = prior_id
                 elif previous.request.get("resume_business") and not previous.run_id:
                     request["previous_turn"] = previous.request["resume_business"]
+        elif prior_id:
+            # A failure, cancellation or change of author must not reopen
+            # history excluded by a reset, revoked grant or change of scope.
+            request["history_after"] = row.seq - 1
         entry = None
         if definition_ref:
             from app.chat.definitions import select_for_question
@@ -1466,12 +1480,20 @@ async def _claim(session: AsyncSession, *, conversation: Any, question: str, dat
         saved = job.request if job and "scope" in job.request else meta
         scope = await _scope(session, datasource_ids) if datasource_ids is not None else list(saved.get("scope") or [])
         request["scope"] = scope
-        if job and job.actor == actor and _same_scope(job.request, scope) and job.request.get("dashboard_context"):
+        same_context = (job and job.actor == actor and _same_scope(job.request, scope)
+                        and (job.principal or {}).get("user_id") == principal_snapshot().get("user_id"))
+        if not same_context:
+            request["history_after"] = row.seq - 1
+        elif job.request.get("history_after") is not None:
+            request["history_after"] = job.request["history_after"]
+            if job.request.get("opening_question"):
+                request["opening_question"] = job.request["opening_question"]
+        if same_context and job.request.get("dashboard_context"):
             request["dashboard_context"] = job.request["dashboard_context"]
-        if job and job.actor == actor and _same_scope(job.request, scope) and job.request.get("business"):
+        if same_context and job.request.get("business"):
             request.update(business=job.request["business"], amended=job.request.get("amended", False))
-            for key in ("definition", "definition_ref", BINDINGS):
-                if job.request.get(key):
+            for key in ("definition", "definition_ref", BINDINGS, "business_parent", "business_changes", "restored"):
+                if key in job.request:
                     request[key] = job.request[key]
         elif job and job.request.get("amended"):
             request["business"] = clarification.scope_changed(row.question).dump()

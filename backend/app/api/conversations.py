@@ -637,16 +637,19 @@ def _answer_of(turn: ConversationTurn) -> str:
 
 
 async def recent_turns(
-    session: AsyncSession, conversation_id: str, limit: int = HISTORY_TURNS
+    session: AsyncSession, conversation_id: str, limit: int = HISTORY_TURNS, *,
+    before_seq: int | None = None, after_seq: int | None = None,
 ) -> list[ConversationTurn]:
     """最近 limit 轮，按时间正序。当前这一轮（还没有答案）不算。"""
-    rows = list((await session.execute(
-        select(ConversationTurn)
-        .where(ConversationTurn.conversation_id == conversation_id)
-        .where(ConversationTurn.status != "running")
-        .order_by(ConversationTurn.seq.desc())
-        .limit(limit)
-    )).scalars())
+    stmt = select(ConversationTurn).where(
+        ConversationTurn.conversation_id == conversation_id,
+        ConversationTurn.status != "running",
+    )
+    if before_seq is not None:
+        stmt = stmt.where(ConversationTurn.seq < before_seq)
+    if after_seq is not None:
+        stmt = stmt.where(ConversationTurn.seq > after_seq)
+    rows = list(await session.scalars(stmt.order_by(ConversationTurn.seq.desc()).limit(limit)))
     return list(reversed(rows))
 
 

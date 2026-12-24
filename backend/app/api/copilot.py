@@ -493,6 +493,7 @@ def node_reference(*, analysis_tools: bool = True, ontology_tools: bool = True) 
 
 class GenerateIn(BaseModel):
     _analysis_kind: str = PrivateAttr(default="")
+    _history_window: dict[str, int | None] = PrivateAttr(default_factory=dict)
     instruction: str = Field(min_length=1, description="用自然语言描述想要的工作流")
     base_graph: dict[str, Any] | None = Field(default=None, description="在现有图上修改时传入")
     provider: str | None = None
@@ -657,14 +658,14 @@ async def _ensure_conversation_access(session: AsyncSession, conversation_id: st
 
 
 async def _previous_graph(
-    session: AsyncSession, conversation_id: str | None
+    session: AsyncSession, conversation_id: str | None, **window: int | None
 ) -> dict[str, Any] | None:
     """这次对话上一轮建出来的图。没有就是 None。"""
     from app.api.conversations import recent_turns
 
     if not conversation_id:
         return None
-    turns = await recent_turns(session, conversation_id)
+    turns = await recent_turns(session, conversation_id, **window)
     return next((t.graph for t in reversed(turns) if _has_nodes(t.graph)), None)
 
 
@@ -690,7 +691,7 @@ def _asked_final(asked: dict[str, Any], base_graph: dict[str, Any] | None,
             "layout": {"mode": "keep", "placed": []}, "tool_changes": [], "asked": _asked_of(asked)}
 
 
-async def _history_section(session: AsyncSession, conversation_id: str | None) -> str:
+async def _history_section(session: AsyncSession, conversation_id: str | None, **window: int | None) -> str:
     """把之前几轮拼成给模型的上下文。没有会话或没有历史时返回空串。
 
     带上一轮的图是关键的那一半。只给问答文字的话，"再按月份拆一下"会让模型
@@ -705,7 +706,7 @@ async def _history_section(session: AsyncSession, conversation_id: str | None) -
 
     if not conversation_id:
         return ""
-    turns = await recent_turns(session, conversation_id)
+    turns = await recent_turns(session, conversation_id, **window)
     if not turns:
         return ""
 
@@ -2498,10 +2499,10 @@ async def answer_ops(payload: GenerateIn, *, catalog_view: Any = None, analysis_
 
         human = _with_history(
             _graph_request(payload, analysis_tools=analysis_tools, ontology_tools=ontology_tools),
-            await _history_section(session, payload.conversation_id),
+            await _history_section(session, payload.conversation_id, **payload._history_window),
         )
         # 兜底用：模型只发了改动操作时，把它们重放到这张图上
-        prev_graph = await _previous_graph(session, payload.conversation_id)
+        prev_graph = await _previous_graph(session, payload.conversation_id, **payload._history_window)
         # 比对工具绑定的基准：画布上是改之前的图；问数据页是上一轮的图（沿用它的节点 id）
         baseline = copy.deepcopy(
             (payload.base_graph or {}).get("nodes") or (prev_graph or {}).get("nodes") or [])
@@ -2524,7 +2525,8 @@ async def answer_ops(payload: GenerateIn, *, catalog_view: Any = None, analysis_
                 try:
                     from app.chat.router import extract_conversation_context
 
-                    hist_ctx = await extract_conversation_context(session, payload.conversation_id)
+                    hist_ctx = await extract_conversation_context(
+                        session, payload.conversation_id, **payload._history_window)
                 except Exception:  # noqa: BLE001
                     hist_ctx = ""
             gb = await ground_question(
