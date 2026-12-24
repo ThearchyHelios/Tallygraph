@@ -505,8 +505,17 @@ class PlatformJobManager:
                 self._tasks.pop(jid, None)
                 self._cancel_events.pop(jid, None)
 
+        def settle_unstarted(task: asyncio.Task[Any]) -> None:
+            # If cancelled before its first turn, a coroutine never enters its
+            # try/finally. Free its quota, dedupe key and stream in that case too.
+            if task.cancelled() and self._tasks.get(jid) is task:
+                self._tasks.pop(jid, None)
+                self._cancel_events.pop(jid, None)
+                self.cancel(jid)
+
         task = asyncio.create_task(_runner(), name=f"pjob-{kind}-{jid}")
         self._tasks[jid] = task
+        task.add_done_callback(settle_unstarted)
         return self.get(jid, include_result=False)
 
     async def _execute_body(
