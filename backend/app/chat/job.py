@@ -709,6 +709,8 @@ class ChatTurnExecution(runtime.JobRun):
             period = driver.question_scope
             window = "未限定日期" if period.get("undated") else (
                 f"{period['start']} 至 {period['end']} {meaning.GRAINS.get(period['grain'], '')}")
+            if pair := period.get("comparison"):
+                window = f"{pair['target']} 对比 {pair['base']}"
             driver.question += f"（已确认：{period.get('metric_name', '')} {window}）"
         return False
 

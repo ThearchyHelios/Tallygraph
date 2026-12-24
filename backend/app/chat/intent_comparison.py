@@ -1,4 +1,4 @@
-"""Compare two adjacent periods of one metric without inferring a missing observation."""
+"""Compare two verified periods of one metric without inferring a missing observation."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -9,6 +9,7 @@ import unicodedata
 
 from app.chat import period
 from app.chat.attribution_scope import periods
+from app.semantics.windows import period_days
 
 
 @dataclass(frozen=True)
@@ -45,6 +46,21 @@ def _axes(scope: dict) -> tuple[str, str] | None:
     """Use the same aligned period identifiers as the follow-up investigation."""
     if scope.get("grain") not in ("day", "week", "month"):
         return None
+    if kind := scope.get("comparison_kind"):
+        try:
+            end = date.fromisoformat(scope["end"])
+            grain = scope["grain"]
+            target = end.replace(day=1) if grain == "month" else end - 6 * _DAY if grain == "week" else end
+            base = reference(target, grain, kind)
+            if base is None or base.isoformat() != scope.get("start"):
+                return None
+            width = 7 if grain == "month" else 10
+            axes = base.isoformat()[:width], target.isoformat()[:width]
+            if period_days(axes[1], grain)[1] != end:
+                return None
+            return axes
+        except (KeyError, ValueError, TypeError, OverflowError):
+            return None
     pair = periods({k: scope[k] for k in ("grain", "start", "end") if k in scope})
     if not pair.base or not pair.target:
         return None
@@ -52,6 +68,22 @@ def _axes(scope: dict) -> tuple[str, str] | None:
     if first != scope.get("start"):
         return None
     return pair.base, pair.target
+
+
+def reference(target: date, grain: str, kind: str) -> date | None:
+    """Shift a whole bucket. A leap day or ISO week 53 need not have a counterpart."""
+    try:
+        if kind == "previous_week" and grain == "day":
+            return target - timedelta(weeks=1)
+        if kind == "year_over_year":
+            if grain == "week":
+                year, week, _ = target.isocalendar()
+                return date.fromisocalendar(year - 1, week, 1)
+            if grain in ("day", "month"):
+                return target.replace(year=target.year - 1)
+    except (ValueError, OverflowError):
+        return None
+    return None
 
 
 def read(question: str, today: date) -> Plan | None:
@@ -107,12 +139,18 @@ def _pair(scope: dict) -> tuple[str, str] | None:
         return None
     if pair == {"base": axes[0], "target": axes[1]}:
         return axes
-    if pair == {"base": axes[1], "target": axes[0]}:
+    if not scope.get("comparison_kind") and pair == {"base": axes[1], "target": axes[0]}:
         return axes[1], axes[0]
     return None
 
 
-def statement(sql: str, scope: dict, kind: str) -> str | None:
+def windows(scope: dict) -> tuple[tuple[date, date], ...]:
+    """Only read the two named buckets. Never scan all intervening observations."""
+    pair = _pair(scope)
+    return tuple(period_days(axis, scope["grain"]) for axis in pair) if pair else ()
+
+
+def statement(sql: str, scope: dict, kind: str, *, target_sql: str | None = None) -> str | None:
     """Wrap a checked grouped metric, retaining a citable delta in its query snapshot."""
     from sqlglot import exp
 
@@ -120,14 +158,26 @@ def statement(sql: str, scope: dict, kind: str) -> str | None:
     from app.data.semantic_metrics import _quote_ident
 
     pair = _pair(scope)
-    parsed = coverage._parse(sql, coverage._read(kind))
-    if not pair or not isinstance(parsed, exp.Select) or len(parsed.expressions) != 2 or not parsed.args.get("group"):
+    if not pair or bool(scope.get("comparison_kind")) != bool(target_sql):
         return None
-    names = [item.alias_or_name for item in parsed.expressions]
+    names = []
+    for query in (sql, target_sql) if target_sql else (sql,):
+        parsed = coverage._parse(query, coverage._read(kind))
+        if not isinstance(parsed, exp.Select) or len(parsed.expressions) != 2 or not parsed.args.get("group"):
+            return None
+        aliases = [item.alias_or_name for item in parsed.expressions]
+        if names and aliases != names:
+            return None
+        names = aliases
     if (not all(re.fullmatch(r"\w+", name) for name in names)
             or len({n.casefold() for n in (*names, "period_delta")}) != 3):
         return None
-    axis, value = (f"measured.{_quote_ident(n, kind, is_alias=True)}" for n in names)
+    quoted = [_quote_ident(n, kind, is_alias=True) for n in names]
+    if target_sql:
+        columns = ", ".join(quoted)
+        sql = (f"SELECT {columns} FROM ({sql}) baseline_bucket UNION ALL "
+               f"SELECT {columns} FROM ({target_sql}) target_bucket")
+    axis, value = (f"measured.{n}" for n in quoted)
     base, target = pair
     # Both axis literals were regenerated from the calendar. A missing base
     # yields NULL, even if a different observation happens to precede the target.
@@ -145,6 +195,8 @@ def answer(scope, info, gaps, header, unit, conversion) -> str:
 
     missing = header + "两期数据不完整，无法核对差额。"
     pair = _pair(scope)
+    if scope.get("comparison_kind") and gaps:
+        gaps = [(lo, hi) for lo, hi in gaps if any(lo <= end and hi >= start for start, end in windows(scope))]
     if (not pair or gaps or len(info.rows) != 2 or any(len(row) != 3 for row in info.rows)
             or info.columns[-1].casefold() != "period_delta"):
         return missing

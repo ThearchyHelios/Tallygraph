@@ -124,16 +124,20 @@ def _clear(text, prior, filters):
 
 
 async def amend(prior: Prior | None, question, reading, sources):
+    from app.chat import intent_compare_reply
+
     if reset(question):
         return None, "已清空沿用条件。请告诉我新的指标和时间范围。"
     if undo(question):
         return (prior.subject, "") if prior else (None, "没有可撤销的已核实修改，请重新说明指标和范围。")
     if not prior:
-        return None, ""
+        return intent_compare_reply.amend(None, question, reading) if intent_compare_reply.candidate(question) else (None, "")
     async with SessionLocal() as session:
         named = await metric_choice.choose(session, question, sources)
         if named.metric or named.multiple or named.question:
             return None, ""
+        if intent_compare_reply.candidate(question):
+            return intent_compare_reply.amend(prior, question, reading)
         return await _edit(session, prior, question, reading)
 
 

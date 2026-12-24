@@ -93,6 +93,11 @@ def instruction(scope: Mapping[str, Any]) -> str:
         if scope.get("metric_group"):
             metric_rule += (f"按已确认的{scope['group_label']}分组，group_by=[{scope['metric_group']}]。"
                             "每组独立计算整个区间的值，不另查总计、不计算排名。")
+    if scope.get("comparison_kind"):
+        pair = scope["comparison"]
+        return (f"\n只比较{pair['target']}与{pair['base']}，按这两个完整期间分别取数，"
+                "不包含中间时段。保持同一口径、对象和单位，仅陈述有查询证据的数值及差额。"
+                f"{metric_rule}")
     return (
         f"\n本次已确定的业务问题限定在 {start} 至 {end}（含首尾），{GRAINS.get(grain, group)}。"
         f"指标查询 date_from={start}、date_to={end}，{group}。"

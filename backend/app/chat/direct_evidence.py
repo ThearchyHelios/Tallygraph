@@ -1277,7 +1277,10 @@ def period_answer(scope: Mapping[str, Any], catalog: dict[str, Any], masks: dict
     prefix = "、".join(qualifiers) + " 的 " if qualifiers else ""
     undated = scope.get("undated") and scope.get("metric_id") and parts == 1 and start is None and end is None
     window = "未限定日期" if undated else f"{start} 至 {end}，{GRAINS[grain]}"
-    if scope.get("metric_group"):
+    if scope.get("comparison_kind"):
+        pair = scope["comparison"]
+        window = f"{pair['target']} 与 {pair['base']}，{GRAINS[grain]}"
+    elif scope.get("metric_group"):
         window = f"{start} 至 {end}，按{scope['group_label']}分组"
     elif qualifiers and grain == "total" and start and start == end:
         window = start

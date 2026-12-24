@@ -162,17 +162,18 @@ async def run_metric_query(
 
             if issue := template_filters_problem(row, filters):
                 return f"查询失败：{issue}"
-        predicates: list[str] = []
         entities = await list_entities(session)
-        try:
-            sql, alignments = compile_metric_sql(
+
+        def compile_window(first, last):
+            predicates: list[str] = []
+            query, matches = compile_metric_sql(
                 row,
                 source=ds,
                 entities=entities,
                 include_text_timestamps=bool(scope),
                 local_filter_codes=bool(scope and scope.get("metric_filters")),
-                date_from=date_from,
-                date_to=date_to,
+                date_from=first,
+                date_to=last,
                 group_by_date=group_by_date,
                 time_grain=time_grain,
                 group_by=group_by or [],
@@ -181,25 +182,39 @@ async def run_metric_query(
                 compare_mode=compare_mode,
                 limit=limit,
             )
+            if check_template:
+                # Each bucket must independently prove its time and dimension predicates.
+                from app.chat.query_period import period_mismatch
+
+                issue = period_mismatch(query, dialect=ds.kind, date_column=row.date_column, registered_template=True,
+                                        schema_cache=ds.schema_cache or {}, filter_predicates=predicates,
+                                        start=first, end=last, grain=scope["grain"])
+                if issue:
+                    raise MetricInvalid(f"无法验证指标模板的业务范围。{issue}")
+            return query, matches
+
+        target_sql = None
+        try:
+            if scope and scope.get("comparison_kind"):
+                from app.chat.intent_comparison import windows
+
+                buckets = windows(scope)
+                if len(buckets) != 2:
+                    return "查询失败：无法确认这两个比较期间。"
+                (a, b), (c, d) = buckets
+                sql, alignments = compile_window(a.isoformat(), b.isoformat())
+                target_sql, other = compile_window(c.isoformat(), d.isoformat())
+                if alignments != other:
+                    return "查询失败：两期的筛选对象不一致。"
+            else:
+                sql, alignments = compile_window(date_from, date_to)
         except MetricInvalid as exc:
             return f"查询失败：{exc}"
-
-        if check_template:
-            # A template can ignore the injected dates or group slots. Validate its
-            # compiled SELECT before attesting to the requested interval.
-            from app.chat.query_period import period_mismatch
-
-            issue = period_mismatch(sql, dialect=ds.kind, date_column=row.date_column, registered_template=True,
-                                    schema_cache=ds.schema_cache or {},
-                                    filter_predicates=predicates,
-                                    start=scope["start"], end=scope["end"], grain=scope["grain"])
-            if issue:
-                return f"查询失败：无法验证指标模板的业务范围。{issue}"
 
         if scope and scope.get("comparison"):
             from app.chat.intent_comparison import statement
 
-            compared = statement(sql, scope, ds.kind)
+            compared = statement(sql, scope, ds.kind, target_sql=target_sql)
             if not compared:
                 return "查询失败：无法确认两期采用同一指标和统计粒度，请分别核对。"
             sql = compared

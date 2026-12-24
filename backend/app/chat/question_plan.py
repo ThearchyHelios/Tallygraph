@@ -12,7 +12,9 @@ from typing import Sequence
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.chat import clarification, intent, intent_breakdown, intent_comparison, meaning, metric_choice, metric_set
+from app.chat import (
+    clarification, intent, intent_breakdown, intent_compare_reply, intent_comparison, meaning, metric_choice, metric_set,
+)
 from app.chat.object_filters import label
 from app.chat.router import classify_question_depth
 from app.semantics.directory import directory
@@ -131,11 +133,13 @@ async def _single(session, subject, choice, investigation):
     scope = meaning.bounds(p)
     pair = None
     if subject.calendar_day and subject.intent_kind == "compare":
-        pair = intent_comparison.read(subject.question, date.fromisoformat(subject.calendar_day))
+        pair = (intent_compare_reply.plan(subject) if subject.comparison_reply else
+                intent_comparison.read(subject.question, date.fromisoformat(subject.calendar_day)))
         if not pair:
             return Plan(subject, reason="请写明要比较的两个相邻日期、完整周或完整月，例如昨天比前天相差多少。")
         p = pair.period
-        subject = replace(subject, period=p)
+        if not subject.comparison_reply:
+            subject = replace(subject, period=p)
         scope = {**meaning.bounds(p), **pair.scope}
     if metric.date_column and not p.grain and (
             metric_choice.bare_lookup(subject.question, metric) or investigation and not p.reason):
@@ -178,6 +182,8 @@ async def _single(session, subject, choice, investigation):
             return Plan(pending, reason=error, options=pending.options)
         if error:
             return Plan(subject, reason=error)
+        if subject.comparison_reply and filters != dict(subject.comparison_filters):
+            return Plan(subject, reason="原筛选对象已变化，请重新查询并确认比较范围。")
     if metric.date_column:
         subject = clarification.require_period(subject)
         if subject.period.grain or "标准指标" in subject.question or subject.selected:

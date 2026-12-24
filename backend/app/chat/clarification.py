@@ -29,6 +29,8 @@ class Subject:
     object_values: tuple[tuple[str, str], ...] = ()
     object_date_text: str = ""
     intent_kind: str = ""
+    comparison_reply: str = ""
+    comparison_filters: tuple[tuple[str, str], ...] = ()
 
     @property
     def published_choice(self) -> bool:
@@ -56,6 +58,8 @@ class Subject:
             tuple(raw["options"]), tuple((k, v) for k, v in raw["candidates"]),
             members=tuple((k, v) for k, v in raw.get("members", ())),
             intent_kind=raw.get("intent_kind") or "",
+            comparison_reply=raw.get("comparison_reply") or "",
+            comparison_filters=tuple((k, v) for k, v in raw.get("comparison_filters", ())),
             object_date_text=raw.get("object_date_text") or "",
             object_values=tuple((k, v) for k, v in raw.get("object_values", ())),
             calendar_day=raw.get("calendar_day") or "", object_term=raw.get("object_term") or "",

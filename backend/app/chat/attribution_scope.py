@@ -26,6 +26,7 @@ class Comparison:
     target: str = ""
     reason: str = ""
     bindings: dict[str, MetricBinding] = field(default_factory=dict, repr=False, compare=False)
+    snapshots: tuple[dict, ...] = field(default=(), repr=False, compare=False)
 
     def choose(self, key: str | None) -> dict | None:
         if self.reason:
@@ -38,7 +39,12 @@ class Comparison:
 
 
 def periods(scope: dict) -> Comparison:
-    result = _periods(scope)
+    if scope.get("comparison_kind"):
+        return Comparison(reason="这两期不相邻，不能用相邻期间的变化解释差额。请先查询相邻的两期再分析。")
+    try:
+        result = _periods(scope)
+    except (TypeError, ValueError, OverflowError):
+        return Comparison(reason=UNAVAILABLE)
     if pair := scope.get("comparison"):
         if result.reason or not isinstance(pair, dict):
             return Comparison(reason=UNAVAILABLE)
@@ -105,6 +111,7 @@ async def comparison(session: AsyncSession, turn: Any) -> Comparison | None:
         return Comparison(reason=UNAVAILABLE)
     expected = {item["metric_key"]: item for item in scope.get("metrics") or (scope,)}
     seen = set()
+    snapshots = []
     for query in record.query_records:
         snapshot = load(query["artifact"])
         actual = snapshot.get(OPTION) or {}
@@ -114,4 +121,7 @@ async def comparison(session: AsyncSession, turn: Any) -> Comparison | None:
         if expected_receipts is not None and snapshot.get(RECEIPT) != expected_receipts[key]:
             return Comparison(reason=UNAVAILABLE)
         seen.add(key)
-    return replace(periods(scope), bindings=bindings) if seen == set(expected) else Comparison(reason=UNAVAILABLE)
+        snapshots.append(snapshot)
+    if seen != set(expected):
+        return Comparison(reason=UNAVAILABLE)
+    return replace(periods(scope), bindings=bindings, snapshots=tuple(snapshots))
