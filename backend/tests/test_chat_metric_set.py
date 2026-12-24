@@ -53,6 +53,16 @@ async def test_set_uses_exact_members_and_rechecks_on_reply(iso_env, scene):
     amended = clarification.reply(pending.dump(), "2026年12月20日", meaning.business_day())
     assert amended.members == s.members
     assert (await resolve(session, amended, [sid], None))[1]["start"] == "2026-12-20"
+    from app.chat.intent_reply import Prior, _compose, _spoken_term
+    from app.chat.period import resolve_period
+
+    source_metrics = [await session.get(SemanticMetric, key) for key, _ in s.members]
+    terms = tuple(_spoken_term(m, question) for m in source_metrics)
+    assert terms == (first, other)
+    prior = Prior(s, {}, {}, {}, source_metrics[0], "turn", {}, terms=terms)
+    edited = _compose(prior, replace(resolve_period("2026年12月21日", meaning.business_day()), grain="total"), {}, None)
+    revised, scope, issue = await resolve(session, edited, [sid], None)
+    assert not issue and revised.members == s.members and scope["start"] == scope["end"] == "2026-12-21"
     original = clarification.Subject.load(s.dump())
     assert (await resolve(session, replace(original, members=original.members[:1]), [sid], None))[2]
     row = await session.scalar(select(SemanticMetric).where(SemanticMetric.key == "other_total"))

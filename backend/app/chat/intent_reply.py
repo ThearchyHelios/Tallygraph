@@ -34,6 +34,7 @@ class Prior:
     labels: dict
     undo: bool = False
     today: date | None = None
+    terms: tuple[str, ...] = ()
 
     @property
     def label(self):
@@ -102,7 +103,21 @@ async def previous(execution, sources, text):
             context["可更换对象"] = labels[next(iter(filters))]
         calendar = verified.bindings[metric.key].context or {}
         today = meaning.calendar_day(execution.request.get("anchor_ms"), calendar)
-        return Prior(subject, context, scope, job.request, metric, job.id, labels, undo(text), today)
+        terms = ()
+        if subject.members:
+            # A spoken alias can distinguish a metric from an equally named workflow.
+            # Preserve that distinction when reconstructing a shared question.
+            terms = tuple(_spoken_term(verified.bindings[item["metric_key"]].metric, subject.question)
+                          for item in items)
+            if not all(terms):
+                return None
+        return Prior(subject, context, scope, job.request, metric, job.id, labels, undo(text), today, terms)
+
+
+def _spoken_term(metric, question):
+    text = metric_choice._normalize(question)
+    return next((t for t in sorted([metric.name, metric.key, *(metric.aliases or [])], key=len, reverse=True)
+                 if next(metric_choice._occurrences(text, t), None)), "")
 
 
 def _compose(prior, p, filters, group):
@@ -111,7 +126,7 @@ def _compose(prior, p, filters, group):
     words = [v if prior.labels[k] in v else f"{prior.labels[k]} {v}" for k, v in filters.items()]
     if group:
         words.append(f"按{prior.labels[group]}分组")
-    words.append("和".join(m["metric_name"] for m in items))
+    words.append("和".join(prior.terms or tuple(m["metric_name"] for m in items)))
     values = tuple((prior.labels[k] if prior.subject.members else k, v) for k, v in filters.items())
     return replace(prior.subject, question=" ".join(words), period=p, object_values=values,
                    exclusions=tuple(k for k in prior.subject.exclusions if k in filters),
@@ -218,7 +233,7 @@ async def _switch(session, prior, choice, question):
                 return None, issue
             keys[key] = mapped[0]
     subject = replace(prior.subject, members=(), selected=(metric.id, metric.version))
-    updated = replace(prior, metric=metric, scope=metric_choice.bind({}, metric), labels=labels, subject=subject)
+    updated = replace(prior, metric=metric, scope=metric_choice.bind({}, metric), labels=labels, subject=subject, terms=())
     return _compose(updated, subject.period, {keys[k]: v for k, v in filters.items()}, keys.get(group)), ""
 
 
