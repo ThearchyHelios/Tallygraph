@@ -35,16 +35,21 @@ async def test_reader_resumes_and_undoes_a_change_after_reload(iso_env, daily_ob
     metric = await session.scalar(select(SemanticMetric).filter_by(key="reported_value"))
     out = Path(os.getenv("AGENTLAB_MODELING_OUT", tmp)) / "question-state" / label
     out.mkdir(parents=True, exist_ok=True)
+    action = {"工厂": "diagnose", "门店": "correct", "网点": "watch"}[label]
     await _run_browser(out, metric.source_id, json.dumps(dict(
-        label=label, term=term, original=1 if label == "网点" else 92,
+        action=action, label=label, term=term, original=1 if label == "网点" else 92,
         switched=1 if label == "网点" else 97,
     )), script="check-question-state.mjs")
     turns = list(await session.scalars(select(ConversationTurn).order_by(ConversationTurn.seq)))
-    assert len(turns) == 4 and all(turn.status == "done" for turn in turns)
+    assert len(turns) == 5 and all(turn.status == "done" for turn in turns)
     assert not turns[-1].run_id and "清空" in turns[-1].answer
-    assert len({t.run_id for t in turns[:-1]}) == 3
+    assert turns[1].meta["answerAction"] == dict(kind=action, turnId=turns[0].id, runId=turns[0].run_id)
+    assert not turns[1].run_id
+    assert len({t.run_id for t in turns if t.run_id}) == 3
     if model := os.getenv("AGENTLAB_WATCH_LIVE_MODEL"):
         for turn in turns[:-1]:
             assert turn.meta["usage"]["copilot"]["output_tokens"] > 0
+            if not turn.run_id:
+                continue
             events = await session.scalars(select(RunEvent.data).filter_by(run_id=turn.run_id, type="llm.end"))
             assert any(model in e["model"] and e["output_tokens"] for e in events)

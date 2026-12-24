@@ -5,7 +5,7 @@ import {resolveChrome} from './lib/env.mjs'
 
 const [port, out, source, payload] = process.argv.slice(2)
 assert.match(port, /^\d+$/)
-const {label, term, original, switched} = JSON.parse(payload)
+const {label, term, original, switched, action} = JSON.parse(payload)
 const url = 'http://127.0.0.1:' + port
 const password = process.env.AGENTLAB_WORK_LOGIN
 delete process.env.AGENTLAB_WORK_LOGIN
@@ -45,6 +45,27 @@ try {
   }
   await page.getByLabel('问数模式').selectOption(label === '网点' ? 'deep' : 'fast')
   await change('1050' + label + '12月21日的' + term + '是多少？', '1050', '2026-12-21', original)
+  await composer.fill({diagnose: '那为什么变少了？', correct: '我想纠正这个口径', watch: '帮我监控这个结果'}[action])
+  await composer.press('Enter')
+  if (action === 'diagnose') {
+    await page.getByRole('button', {name: '回到原结果核对归因范围'}).click()
+    await page.locator('[data-chat-turn-toolkit-menu]').waitFor()
+    await shot('action')
+    await page.keyboard.press('Escape')
+  } else if (action === 'correct') {
+    await page.locator('[data-answer-definition]').click()
+    const editor = page.locator('[data-maintenance]')
+    await editor.waitFor()
+    assert.match(await editor.innerText(), /实收金额/)
+    await editor.getByText('提出修改建议', {exact: true}).waitFor()
+    await shot('action')
+    await page.keyboard.press('Escape')
+  } else {
+    await page.getByTestId('watch-question').nth(1).waitFor()
+    const links = await page.getByTestId('watch-question').evaluateAll(nodes => nodes.map(n => n.href))
+    assert.equal(links[0], links[1])
+    await shot('action')
+  }
   await change('那12月22日换成1051' + label + '呢？', '1051', '2026-12-22', switched, '日期、筛选')
   await page.reload()
   const undo = page.getByRole('button', {name: '撤销这次修改'})

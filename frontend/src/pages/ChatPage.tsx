@@ -1,3 +1,4 @@
+import AnswerDefinitionAction from './ledger/AnswerDefinitionAction'
 import { WatchQuestionAction } from './WatchQuestionAction'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from 'react'
 import { ChatTasks, needsTaskReview, proposeTask, type TaskPrompt } from './ChatTasks'
@@ -243,7 +244,11 @@ export function ChatPage() {
       setTaskPrompt({text: q, compound: true})
       return
     }
-    const task = !questionOnly && !choiceTurn && proposeTask(q)
+    // Let the server resolve references to the last answer before opening a generic task picker.
+    const last = turns?.[turns.length - 1]?.meta
+    const refersToAnswer = (last?.questionScope?.metric_name || last?.questionScope?.metrics?.length || last?.answerAction)
+      && /(?:这|那|上次|刚才)(?:个|些|几个|次|的)?(?:结果|数字|指标|口径|定义|对象|数据)|这几个|它们/.test(q)
+    const task = !questionOnly && !choiceTurn && !refersToAnswer && proposeTask(q)
     if (task) {
       setTaskPrompt({task, text: q})
       return
@@ -431,6 +436,19 @@ export function ChatPage() {
         renderTurnActions={(t) => {
           const turn = turns?.find((x) => x.id === t.id)
           if (!currentId || !turn) return null
+          const offer = turn.meta?.answerAction
+          if (!trashed && offer && turns?.some(x => x.serverId === offer.turnId && x.run?.id === offer.runId)) {
+            if (offer.kind === 'watch') return <WatchQuestionAction turnId={offer.turnId}/>
+            if (offer.kind === 'correct') return <AnswerDefinitionAction turnId={offer.turnId} runId={offer.runId} standalone/>
+            if (offer.kind === 'diagnose') return (
+              <button type="button" className="btn btn-xs" onClick={() => {
+                const next = new URLSearchParams(searchParams)
+                next.set('turn', offer.turnId)
+                next.set('focus', 'attribution')
+                setSearchParams(next, { replace: true })
+              }}>回到原结果核对归因范围</button>
+            )
+          }
           const asked = turn.meta?.asked
           const options = asked && asked !== true && Array.isArray(asked.options)
             ? asked.options.filter((x) => typeof x === 'string' && x.trim()) : []

@@ -34,6 +34,7 @@ class Prior:
     labels: dict
     undo: bool = False
     today: date | None = None
+    run_id: str = ""
     terms: tuple[str, ...] = ()
 
     @property
@@ -111,7 +112,7 @@ async def previous(execution, sources, text):
                           for item in items)
             if not all(terms):
                 return None
-        return Prior(subject, context, scope, job.request, metric, job.id, labels, undo(text), today, terms)
+        return Prior(subject, context, scope, job.request, metric, job.id, labels, undo(text), today, job.run_id, terms)
 
 
 def _spoken_term(metric, question):

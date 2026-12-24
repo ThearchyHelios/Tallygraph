@@ -40,10 +40,10 @@ function AnswerDefinitions({turnId, runId}: {turnId: string; runId: string}) {
   </div>
 }
 
-export default function AnswerDefinitionAction({turnId, runId}: {turnId: string; runId: string}) {
+export default function AnswerDefinitionAction({turnId, runId, standalone}: {turnId: string; runId: string; standalone?: boolean}) {
   const [open, setOpen] = useState(false)
   return <div className="mt-2 space-y-1 rounded border bg-panel p-2">
-    <p>如果口径本身有误，可以核对本次使用的版本并提出修改。仅反馈这次回答，请用下方的提交纠错。</p>
+    {!standalone && <p>如果口径本身有误，可以核对本次使用的版本并提出修改。仅反馈这次回答，请用下方的提交纠错。</p>}
     <button type="button" className="btn btn-xs" data-answer-definition="" onClick={() => setOpen(true)}>
       核对并修改本次口径
     </button>

@@ -581,6 +581,13 @@ class ChatTurnExecution(runtime.JobRun):
 
         text, sources = driver.question, driver.datasource_ids
         prior = await intent_reply.previous(self, sources, text)
+        # A reply offering an action can finish before planning. Persist the
+        # boundary first so a later exploratory turn cannot recover stale data.
+        reset = intent_reply.reset(text)
+        if reset or (not prior and self.request.get("previous_turn")):
+            self.request["history_after"] = self.turn_seq if reset else self.turn_seq - 1
+            self.request.pop("opening_question", None)
+            await self._job(request=self.request)
         day = prior.today if prior else meaning.business_day(self.request["anchor_ms"])
         reading, usage = await intent.read(text, sources, day, context=prior.context if prior else None)
         if usage.get("calls"):
@@ -602,16 +609,28 @@ class ChatTurnExecution(runtime.JobRun):
                 self.request.update(depth=depth, route_reason=reason, auto_route=False)
                 await self._job(request=self.request)
             await self.save(meta=meta)
+        if self.request.get("previous_turn") or self.request.get("history_after") is not None:
+            from app.chat import answer_actions, metric_choice
+
+            action = answer_actions.offer(prior, text, reading)
+            if action:
+                # An explicitly named new measure belongs to the ordinary planner.
+                async with SessionLocal() as session:
+                    named = await metric_choice.choose(session, text, sources)
+                if not (named.metric or named.multiple or named.question):
+                    if prior:
+                        self.request["resume_business"] = prior.turn_id
+                        await self._job(request=self.request)
+                        if action.kind:
+                            await self.save(meta={"answerAction": {
+                                "kind": action.kind, "turnId": prior.turn_id, "runId": prior.run_id,
+                            }})
+                    driver.turn.path, driver.turn.reply = "reply", action.message
+                    return True
         amended, issue = await intent_reply.amend(prior, text, reading, sources)
-        if intent_reply.reset(text):
-            self.request.update(history_after=self.turn_seq)
-            await self._job(request=self.request)
-        elif not prior and (self.request.get("previous_turn") or self.request.get("history_after") is not None):
-            if self.request.get("previous_turn"):
-                self.request["history_after"] = self.turn_seq - 1
-                await self._job(request=self.request)
-            if intent_reply.unbound_reply(text, reading):
-                issue = intent_reply._EXPIRED
+        if (not reset and not prior and self.request.get("history_after") is not None
+                and intent_reply.unbound_reply(text, reading)):
+            issue = intent_reply._EXPIRED
         if issue:
             if prior and not prior.undo:
                 self.request["resume_business"] = prior.turn_id

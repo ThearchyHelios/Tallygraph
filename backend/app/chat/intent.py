@@ -19,7 +19,7 @@ from app.semantics.metric_access import _normalize, _occurrences
 class Reading(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     kind: Literal["lookup", "trend", "compare", "breakdown", "diagnose", "forecast", "reconcile",
-                  "correlation", "scenario", "decision", "definition", "explore", "reply"]
+                  "correlation", "scenario", "decision", "definition", "explore", "reply", "watch", "correct"]
     metrics: list[str] = Field(default_factory=list, max_length=6)
     metric_text: str = Field(default="", max_length=80)
     date_text: str = Field(default="", max_length=100)
@@ -37,6 +37,7 @@ kind 只能选一种。lookup 查值或汇总（可同时问多个指标），tr
 metrics 只选目录中符合原意的业务名称，空目录或无关则空数组。不要把对象当指标，不能漏掉并列指标。单个指标时 metric_text 必填，逐字抄下问题中描述所求量的完整原词（不含日期、对象、筛选和标点），不要改写。即便只差一个字，也要同时提供原词和最接近的目录名称供确认。
 date_text 逐字复制原问题的完整时间表达，保留起止、截至等限定，不含分组和指标。grain_text 只逐字抄时间分组或汇总原词如按天、合起来，普通的多少不填。group 仅在要求按某个业务维度分组时填该维度名。
 filters 只摘取原文明确的等值对象。dimension 选可用维度名。value 原样保留大小写、前导零，不带维度名，例如「0015门店」值为「0015」。只有一个可用维度时可识别独立编号。同码不明确、排除、冲突或没有值则留空。不可推测、忽略附加条件或选择任意一个。
+接续上一问并明确请求后续操作时，kind 也可填 watch 跟踪该结果、correct 纠正口径。查原因仍用 diagnose。cue 摘录本轮原词。修改、撤销或清除筛选条件属于 reply。只允许开头列出的 JSON 字段。
 收到上一问时，允许同时调整日期、粒度和多个筛选。补充或替换条件用 reply，例如「那0016呢」值为「0016」。只摘录本轮明确的新值，不重填上一问的条件。按维度分组用 breakdown，追问和上期或去年同期比用 compare。完整的新问题独立理解。
 cue 逐字复制体现分析目的或追问的简短原词。未提供的字符串用空串，列表用空数组。不知道日期不要编造。"""
 

@@ -194,6 +194,7 @@ export interface TurnMeta {
   /** 这一轮以助手反问收尾（answer 列里是助手问的那句话，不是答案）：刷新之后照样标「助手反问」，不当成没查库的回答 */
   asked?: true | { question?: string; options?: string[]; compareDefinitions?: boolean }
   chosenDefinition?: Pick<BusinessDefinition, 'name' | 'kind' | 'caption' | 'edition' | 'calculation' | 'inclusion' | 'revision_number' | 'origin' | 'release_level'>
+  answerAction?: { kind: 'diagnose' | 'correct' | 'watch'; turnId: string; runId: string }
   businessEdit?: { restored: boolean; canUndo: boolean; changes?: string[] }
   questionScope?: {
     start: string | null
