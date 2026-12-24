@@ -1,9 +1,11 @@
-import { useEffect, useState } from 'react'
-import { BookOpen, Check, ChevronLeft, Search } from 'lucide-react'
+import { useEffect, useMemo, useState } from 'react'
+import { BookOpen, Check, ChevronLeft, Search, X } from 'lucide-react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import clsx from 'clsx'
 import { businessDefinitions, type BusinessDefinition, type DefinitionSummary } from '../../api/businessDefinitions'
 import { DefinitionMaintenance } from './DefinitionMaintenance'
+import { MetricBrowser } from './MetricBrowser'
+import { fromDefinition } from './metricHierarchy'
 import { DefinitionOverview } from './DefinitionOverview'
 import { DefinitionRequests, NewRequest } from './DefinitionRequests'
 import { Modal, PageHeader, Spinner } from '../../components/ui'
@@ -175,6 +177,10 @@ function GuideContents({ sourceIds, initial, onChoose, page }: {
   const [editing, setEditing] = useState(page?.editing ?? false)
   const [reading, setReading] = useState<string[] | undefined>(page?.refs.length ? page.refs : undefined)
   const [pending, setPending] = useState(page?.pending ?? false)
+  const [focused, setFocused] = useState<string>()
+  const directory = !!page
+  const treeItems = useMemo(() => directory ? (index ?? []).filter(d => !pending || d.pending).map(fromDefinition) : [],
+    [index, pending, directory])
 
   useEffect(() => {
     let active = true
@@ -248,8 +254,15 @@ function GuideContents({ sourceIds, initial, onChoose, page }: {
     </>
   )
   const needle = query.trim().normalize('NFKC').toLowerCase()
-  const shown = (index ?? []).filter(d => (!pending || d.pending) && [d.name, d.caption, ...d.aliases].some(
+  const results = (index ?? []).filter(d => (!pending || d.pending) && [d.name, d.caption, ...d.aliases].some(
     word => word.normalize('NFKC').toLowerCase().includes(needle)))
+  const matches = new Set(page ? results.map(d => d.ref) : [])
+  const current = focused && matches.has(focused) ? focused : undefined
+  const shown = current ? results.filter(d => d.ref === current) : results
+  const focus = (ref?: string) => {
+    if (ref && !matches.has(ref)) setQuery('')
+    setFocused(ref)
+  }
   return (
     <div className="space-y-3 text-xs">
       <p className="text-dim">在当前可用范围内，选一项查看说明，选两项对比统计规则。查看说明不会查询业务数据。</p>
@@ -257,11 +270,12 @@ function GuideContents({ sourceIds, initial, onChoose, page }: {
         <label className="flex min-w-0 flex-1 basis-48 items-center gap-2 rounded-md border px-2.5 py-1.5">
           <Search size={14} className="shrink-0 text-dim" />
           <input type="search" className="min-w-0 flex-1 bg-transparent outline-none"
-                 aria-label="搜索业务口径" placeholder="搜索名称、别名或来源" value={query} onChange={e => setQuery(e.target.value)} />
+                 aria-label="搜索业务口径" placeholder="搜索名称、别名或来源" value={query} onChange={e => { setQuery(e.target.value); setFocused(undefined) }} />
         </label>
         {selected.length > 0 && <button type="button" className="btn btn-xs" onClick={() => setSelected([])}>清除选择</button>}
         {page && <label className="flex items-center gap-1.5">
           <input type="checkbox" checked={pending} onChange={e => {
+            setFocused(undefined)
             setPending(e.target.checked)
             setSelected([])
           }} />
@@ -271,32 +285,46 @@ function GuideContents({ sourceIds, initial, onChoose, page }: {
           {selected.length === 2 ? '对比两项' : '查看说明'}
         </button>
       </div>
-      <div role="status" className="text-dim">找到 {shown.length} 项 · 已选 {selected.length} 项</div>
-      <div className={clsx('divide-y overflow-y-auto rounded-lg border bg-panel', !page && 'max-h-[49vh]')}>
-        {!shown.length && <p className="p-4 text-center text-dim">{needle ? '没有匹配的口径，请换个名称或清空搜索。' :
-          pending ? '当前没有待审核的建议。' : '当前范围没有可用的口径，请联系维护者确认授权。'}</p>}
-        {shown.map(d => {
-          const active = selected.includes(d.ref)
-          return (
-            <div key={d.ref} className="flex items-center">
-            <button type="button" aria-pressed={active} disabled={!active && selected.length === 2}
-                    className={clsx('flex min-w-0 flex-1 items-center gap-3 p-3 text-left hover:bg-soft disabled:opacity-60', active && 'bg-accent-soft')}
-                    onClick={() => setSelected(current => active ? current.filter(x => x !== d.ref) : [...current, d.ref])}>
-              <span className={clsx('flex size-4 shrink-0 items-center justify-center rounded border', active && 'text-[var(--accent)]')}>
-                {active && <Check size={12} aria-hidden />}
-              </span>
-              <span className="min-w-0 break-words">
-                <span className="block font-medium">{d.pending && <span className="mr-2 text-[var(--accent)]">待审核</span>}{d.name}{d.unit && '（' + d.unit + '）'}</span>
-                <span className="mt-0.5 block text-dim">{definitionLabel(d)}{d.aliases.length > 0 && ' · 又称' + d.aliases.join('、')}</span>
-              </span>
+      <div role="status" className="text-dim">找到 {results.length} 项 · 已选 {selected.length} 项</div>
+      {page && selected.length > 0 && <ul aria-label="已选口径" className="flex flex-wrap gap-2">
+        {selected.map(ref => {
+          const item = index?.find(d => d.ref === ref)
+          return item && <li key={ref} className="flex min-w-0 items-center gap-2 rounded border bg-panel py-1 pl-2 pr-1">
+            <span className="min-w-0 break-words">{item.name} · <span className="text-dim">{definitionLabel(item)}</span></span>
+            <button type="button" aria-label={'取消选择' + item.name + '（' + item.caption + '）'}
+              className="shrink-0 rounded p-1 hover:bg-soft" onClick={() => setSelected(prev => prev.filter(x => x !== ref))}>
+              <X size={13} aria-hidden/>
             </button>
-            {page && <button type="button" className="btn btn-xs mr-2 shrink-0" onClick={() => open([d.ref])}>
-              查看详情
-            </button>}
-            </div>
-          )
+          </li>
         })}
-      </div>
+      </ul>}
+      <MetricBrowser items={treeItems} matches={matches} focus={current} onFocus={focus} search={needle}>
+        <div className={clsx('divide-y overflow-y-auto rounded-lg border bg-panel', !page && 'max-h-[49vh]')}>
+          {!shown.length && <p className="p-4 text-center text-dim">{needle ? '没有匹配的口径，请换个名称或清空搜索。' :
+            pending ? '当前没有待审核的建议。' : '当前范围没有可用的口径，请联系维护者确认授权。'}</p>}
+          {shown.map(d => {
+            const active = selected.includes(d.ref)
+            return (
+              <div key={d.ref} className="flex items-center">
+              <button type="button" aria-pressed={active} disabled={!active && selected.length === 2}
+                      className={clsx('flex min-w-0 flex-1 items-center gap-3 p-3 text-left hover:bg-soft disabled:opacity-60', active && 'bg-accent-soft')}
+                      onClick={() => setSelected(current => active ? current.filter(x => x !== d.ref) : [...current, d.ref])}>
+                <span className={clsx('flex size-4 shrink-0 items-center justify-center rounded border', active && 'text-[var(--accent)]')}>
+                  {active && <Check size={12} aria-hidden />}
+                </span>
+                <span className="min-w-0 break-words">
+                  <span className="block font-medium">{d.pending && <span className="mr-2 text-[var(--accent)]">待审核</span>}{d.name}{d.unit && '（' + d.unit + '）'}</span>
+                  <span className="mt-0.5 block text-dim">{definitionLabel(d)}{d.aliases.length > 0 && ' · 又称' + d.aliases.join('、')}</span>
+                </span>
+              </button>
+              {page && <button type="button" className="btn btn-xs mr-2 shrink-0" onClick={() => open([d.ref])}>
+                查看详情
+              </button>}
+              </div>
+            )
+          })}
+        </div>
+      </MetricBrowser>
     </div>
   )
 }
@@ -332,7 +360,7 @@ export function DefinitionDirectory() {
         {builder && <Link className="btn btn-xs" to="/ledger/calibers">指标管理</Link>}
       </>} />
     <div className="min-h-0 flex-1 overflow-y-auto">
-      <div className="mx-auto max-w-4xl p-3 sm:p-5">
+      <div className="mx-auto max-w-6xl p-3 sm:p-5">
         <GuideContents key={JSON.stringify([principal?.username, principal?.role, params.toString()])}
           sourceIds={ALL_SOURCES} initial={params.get('q') ?? ''} page={view}
           onChoose={builder || principal?.user_can_chat

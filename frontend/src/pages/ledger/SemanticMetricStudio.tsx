@@ -14,6 +14,7 @@ import {
 } from 'lucide-react'
 import clsx from 'clsx'
 import { api } from '../../api/client'
+import { factorLabel } from './metricHierarchy'
 import type {
   DecomposeAttachmentOut,
   MetricCalcMode,
@@ -1587,13 +1588,11 @@ export function DecomposeJobBanner({
 export function SemanticMetricCardsSection({
   metrics,
   entities,
-  query,
   onReload,
   onEdit,
 }: {
   metrics: SemanticMetric[]
   entities: CanonicalEntity[]
-  query: string
   onReload: () => void
   onEdit: (m: SemanticMetric) => void
 }) {
@@ -1604,17 +1603,10 @@ export function SemanticMetricCardsSection({
   const [groupByDate, setGroupByDate] = useState(false)
   const [pickedDims, setPickedDims] = useState<string[]>([])
   const [busyId, setBusyId] = useState<string | null>(null)
-  const [previews, setPreviews] = useState<Record<string, SemanticMetricPreviewOut>>({})
+  const [previews, setPreviews] = useState<Record<string, {conditions: string; data: SemanticMetricPreviewOut}>>({})
+  const conditions = (m: SemanticMetric) => JSON.stringify([m.version, dateFrom, dateTo, groupByDate, pickedDims])
 
-  const shown = useMemo(() => {
-    const q = query.trim().toLowerCase()
-    if (!q) return metrics
-    return metrics.filter((m) => [
-      m.name, m.key, m.table_name, m.source_name, m.description, ...(m.aliases ?? []),
-    ].some((s) => String(s ?? '').toLowerCase().includes(q)))
-  }, [metrics, query])
-
-  if (!shown.length) return null
+  if (!metrics.length) return null
 
   const toggleExpand = (m: SemanticMetric) => {
     if (openKey === m.id) {
@@ -1637,7 +1629,7 @@ export function SemanticMetricCardsSection({
         group_by: pickedDims,
         limit: 30,
       })
-      setPreviews((p) => ({ ...p, [m.id]: out }))
+      setPreviews((p) => ({ ...p, [m.id]: {conditions: conditions(m), data: out} }))
     } catch (e) {
       toast.error(e)
     } finally {
@@ -1696,24 +1688,25 @@ export function SemanticMetricCardsSection({
 
   return (
     <div className="space-y-2" data-semantic-metrics-section="">
-      <div className="flex items-center justify-between px-0.5 text-xs font-semibold text-dim">
+      <div className="flex flex-wrap items-center justify-between gap-1 px-0.5 text-xs font-semibold text-dim">
         <span className="inline-flex items-center gap-1.5">
           <Zap size={13} className="text-[var(--accent)]" aria-hidden />
-          语义指标卡片（共 {shown.length} 项）
+          语义指标卡片（共 {metrics.length} 项）
         </span>
         <span className="text-2xs font-normal text-faint">支持单表聚合与多表参数化 SQL 模板，自动接入问数快速直查</span>
       </div>
-      {shown.map((m) => {
+      {metrics.map((m) => {
         const expanded = openKey === m.id
-        const preview = previews[m.id]
+        const cached = previews[m.id]
+        const preview = cached?.conditions === conditions(m) ? cached.data : undefined
         const enabled = m.status === 'enabled'
         const workspace = m.change_impact?.workspace_id || m.owner_workspace_id
         const referenced = hasConsumers(m)
         const isTemplate = m.calc_mode === 'sql_template'
         return (
           <section key={m.id} className="overflow-hidden rounded-lg border bg-panel" data-semantic-metric={m.key}>
-            <div className="flex items-start gap-3 px-3 py-2.5 hover:bg-hover">
-              <button type="button" className="min-w-0 flex-1 text-left" onClick={() => toggleExpand(m)} aria-expanded={expanded}>
+            <div className="flex flex-wrap items-start gap-2 px-3 py-2.5 hover:bg-hover">
+              <button type="button" className="min-w-0 flex-1 basis-56 break-words text-left" onClick={() => toggleExpand(m)} aria-expanded={expanded}>
                 <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
                   <span className="text-sm font-medium text-fg">{m.name}</span>
                   <span className="mono text-2xs text-faint">{m.key}</span>
@@ -1727,7 +1720,7 @@ export function SemanticMetricCardsSection({
                     'rounded border px-1.5 py-0.5 text-2xs',
                     enabled ? 'border-[var(--accent)]/40 bg-accent-soft text-[var(--accent)]' : 'text-faint',
                   )}>
-                    {!enabled ? '已停用' : workspace ? '建模发布' : referenced ? '已被引用' : '即存即用'}
+                    {m.status === 'draft' ? '草稿' : !enabled ? '已停用' : workspace ? '建模发布' : referenced ? '已被引用' : '即存即用'}
                   </span>
                 </div>
                 <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-2xs text-faint">
@@ -1740,7 +1733,7 @@ export function SemanticMetricCardsSection({
                   {m.aliases?.length > 0 && <span>· 别名：{m.aliases.join('、')}</span>}
                 </div>
               </button>
-              <div className="flex shrink-0 items-center gap-1">
+              <div className="flex max-w-full flex-wrap items-center gap-1">
                 {builder && workspace && (
                   <Link to={modelingMetricLink(workspace, m)} className="btn btn-xs btn-ghost">
                     前往建模维护
@@ -1820,7 +1813,7 @@ export function SemanticMetricCardsSection({
                               {st === 'confirmed' ? '已确认' : st === 'verified' ? '已验证' : st === 'proposed' ? '待确认' : '已驳回'}
                             </span>
                             <span className="font-medium text-fg">
-                              {lk.kind === 'upstream_driver' ? '上游驱动' : `构成因子（${lk.role || 'multiplier'}）`}
+                              {lk.kind === 'upstream_driver' ? '上游驱动' : factorLabel(lk.role)}
                             </span>
                             <span>→</span>
                             <span className="mono font-medium text-fg">{lk.target_metric_key}</span>

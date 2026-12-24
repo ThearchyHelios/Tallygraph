@@ -15,6 +15,7 @@ test('共享项在每条直接引用下均可找到，折叠和搜索不改变�
   assert.equal(hits[1].item, hits[3].item)
   assert.deepEqual(rows(tree,['C'],['A']).map(n => n.label), ['A','B','C'])
   assert.equal(tree.parents.get('C').length,2)
+  assert.deepEqual([...tree.shared], ['C'])
   assert.equal(rows(tree).filter(n => n.item?.ref === 'D').length,1)
   assert.equal(rows(tree).filter(n => n.via?.kind === 'upstream_driver').length,1)
 })
@@ -53,4 +54,13 @@ test('长链中大量交叉引用的展开数受节点与边数限制', () => {
   const visible = rows(buildHierarchy(chain))
   assert.equal(visible.length,2*count-2)
   assert.equal(visible.filter(n=>!n.reference).length,count)
+})
+
+test('一个指标同属多个角色只按直接引用它的不同父指标判断共享', () => {
+  const both = item('A', {...factor('C'),role:'numerator'}, {...factor('C'),role:'denominator'})
+  assert.equal(buildHierarchy([both, item('C')]).shared.size, 0)
+  const wide = Array.from({length: 6000}, (_, i) => item(String(i), factor('C')))
+  const tree = buildHierarchy([both, item('C'), ...wide])
+  assert.deepEqual([...tree.shared], ['C'])
+  assert.equal(tree.parents.get('C').length, 6002)
 })

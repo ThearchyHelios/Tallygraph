@@ -49,9 +49,14 @@ const roles: Record<string, string> = {
   numerator: '分子', denominator: '分母', multiplier: '乘数', addend: '加项', subtrahend: '减项', component: '组成项',
 }
 
-export function relationLabel(link: Relation) {
+export function factorLabel(role?: string) {
+  return role && Object.hasOwn(roles, role) ? roles[role] : '构成因子'
+}
+
+export function relationLabel(link: Relation, reverse = false) {
+  if (reverse && link.kind === 'upstream_driver') return link.lag_periods ? '滞后 ' + link.lag_periods + ' 期' : '下游关联'
   if (link.kind === 'upstream_driver') return link.lag_periods ? '上游 · 领先 ' + link.lag_periods + ' 期' : '上游驱动'
-  return Object.hasOwn(roles, link.role ?? '') ? roles[link.role!] : '构成因子'
+  return factorLabel(link.role)
 }
 
 export type Branch = {
@@ -91,8 +96,13 @@ export function buildHierarchy(items: TreeItem[]) {
   const parents = new Map<string, Relation[]>()
   const children = new Map<string, Relation[]>()
   const involved = new Set<string>()
-  const hasFactorParent = new Set<string>()
+  const factorParent = new Map<string, string>()
+  const shared = new Set<string>()
+  const names = new Set<string>()
+  const ambiguous = new Set<string>()
   for (const item of byRef.values()) {
+    if (names.has(item.name)) ambiguous.add(item.name)
+    names.add(item.name)
     const unique = new Set<string>()
     const edges: Relation[] = []
     for (const edge of item.relations ?? []) {
@@ -101,7 +111,11 @@ export function buildHierarchy(items: TreeItem[]) {
       if (unique.has(key)) continue
       unique.add(key)
       edges.push(edge)
-      if (edge.kind === 'factor') hasFactorParent.add(edge.ref)
+      if (edge.kind === 'factor') {
+        const first = factorParent.get(edge.ref)
+        if (first && first !== item.ref) shared.add(edge.ref)
+        else factorParent.set(edge.ref, item.ref)
+      }
       involved.add(item.ref)
       involved.add(edge.ref)
       if (!parents.has(edge.ref)) parents.set(edge.ref, [])
@@ -122,7 +136,7 @@ export function buildHierarchy(items: TreeItem[]) {
     seen.add(item.ref)
     queue.push(branch)
   }
-  for (const item of linked) if (!hasFactorParent.has(item.ref)) addRoot(item)
+  for (const item of linked) if (!factorParent.has(item.ref)) addRoot(item)
   let cursor = 0
   function expand() {
     while (cursor < queue.length) {
@@ -149,7 +163,7 @@ export function buildHierarchy(items: TreeItem[]) {
   }
   const others = items.filter(i => !involved.has(i.ref))
   if (others.length && roots.length) roots.push({key: 'unlinked', label: '其他口径', children: bySource(others)})
-  return {byRef, parents, children, roots, sources: bySource(items)}
+  return {byRef, parents, children, roots, sources: bySource(items), shared, ambiguous}
 }
 
 export function treeRows(roots: Branch[], matches: Set<string>, closed: Set<string>) {
