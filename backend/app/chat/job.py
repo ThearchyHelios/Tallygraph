@@ -514,19 +514,10 @@ class ChatTurnExecution(runtime.JobRun):
                 await self._conclude()
                 return
             if self.mode == "ask" and (not self.request.get("business") or self.request.get("definition_ref")):
-                from app.chat import intent
-
-                reading, usage = await intent.read(driver.question, scope, meaning.business_day(self.request["anchor_ms"]))
-                if usage.get("calls"):
-                    await self.add_usage("copilot", usage)
-                if reading:
-                    depth, reason = intent.route(reading, req_depth, automatic=self.request.get("automatic_depth"))
-                    if depth != req_depth:
-                        driver = self.driver = ChatDriver(self, question=row.question, datasource_ids=scope)
-                        driver.turn.attempts = int(job.attempt or 0)
-                    driver.reading = reading
-                    await self.save(meta={"intent": {"kind": reading.kind},
-                                          **({"depth": depth, "route_reason": reason, "auto_routed": True} if reason else {})})
+                if await self._understand(driver, req_depth):
+                    await self._conclude()
+                    return
+                driver = self.driver
             if await self._needs_choice(driver):
                 await self._conclude()
                 return
@@ -566,6 +557,42 @@ class ChatTurnExecution(runtime.JobRun):
         else:
             await driver.drive()
         await self._conclude()
+
+    async def _understand(self, driver: ChatDriver, requested: str) -> bool:
+        from app.chat import intent, intent_reply
+
+        text, sources = driver.question, driver.datasource_ids
+        prior = await intent_reply.previous(self, sources, text)
+        day = meaning.business_day(self.request["anchor_ms"])
+        reading, usage = await intent.read(text, sources, day, context=prior.context if prior else None)
+        if usage.get("calls"):
+            await self.add_usage("copilot", usage)
+        if reading:
+            depth, reason = intent.route(reading, requested, automatic=self.request.get("automatic_depth"))
+            if depth != requested:
+                attempts = driver.turn.attempts
+                driver = self.driver = ChatDriver(self, question=text, datasource_ids=sources)
+                driver.turn.attempts = attempts
+            driver.reading = reading
+            await self.save(meta={"intent": {"kind": reading.kind},
+                                  **({"depth": depth, "route_reason": reason, "auto_routed": True} if reason else {})})
+        amended, issue = intent_reply.amend(prior, text, reading)
+        if not prior and self.request.get("previous_turn") and intent_reply.unbound_reply(text, reading):
+            issue = "上次的查询范围无法继续使用，请重新写明指标、对象和日期。"
+        if issue:
+            driver.turn.path = "asked"
+            driver.turn.asked = {"question": issue, "options": []}
+            return True
+        if amended:
+            # Freeze the same definition. Validate its grants again when the run starts.
+            keep = {key: prior.request[key] for key in (BINDINGS, "definition_ref", "definition", "anchor_ms")
+                    if key in prior.request}
+            self.request.update(keep, amended=True, business=amended.dump())
+            await self._job(request=self.request)
+            driver.subject, driver.question, driver.period = amended, amended.question, amended.period
+            driver.question_scope = meaning.bounds(amended.period)
+            driver.reading = None
+        return False
 
     async def _remember_choices(self, driver: ChatDriver, subject: Any) -> None:
         from app.chat.definitions import directory
@@ -1391,6 +1418,8 @@ async def _claim(session: AsyncSession, *, conversation: Any, question: str, dat
             prior = previous.request.get("business")
             same_scope = _same_scope(previous.request, scope)
             anchor = previous.request.get("anchor_ms") or now_ms
+            if prior and same_scope and previous.run_id and not definition_ref:
+                request["previous_turn"] = prior_id
         entry = None
         if definition_ref:
             from app.chat.definitions import select_for_question

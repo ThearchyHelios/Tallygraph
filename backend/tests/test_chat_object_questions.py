@@ -81,12 +81,18 @@ async def daily_objects(iso_env, request, monkeypatch):
     await run_manager.setup()
     try:
         async with _team(session, "daily_readers") as (reader, *_):
-            async def ask(question, *, as_of="2026-12-24"):
+            cid = None
+
+            async def ask(question, *, as_of="2026-12-24", follow=False):
+                nonlocal cid
                 now = datetime.fromisoformat(as_of + "T12:00:00+08:00").timestamp()
                 monkeypatch.setattr(job, "time", SimpleNamespace(time=lambda: now, monotonic=time.monotonic))
-                conversation = await reader.post("/api/conversations", json=dict(kind="chat", title=metric))
-                assert conversation.is_success, conversation.text
-                return await _ask(reader, conversation.json()["id"], [sid], question)
+                if not follow:
+                    conversation = await reader.post("/api/conversations", json=dict(kind="chat", title=metric))
+                    assert conversation.is_success, conversation.text
+                    cid = conversation.json()["id"]
+                assert cid is not None
+                return await _ask(reader, cid, [sid], question)
             yield ask, label, term, expected
     finally:
         await job.shutdown()
