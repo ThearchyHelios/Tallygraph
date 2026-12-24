@@ -55,13 +55,14 @@ def panel(row: TallyRecord, graph: dict[str, TallyRecord]) -> Json:
             views[op] = {k: v for k, v in view.items() if k not in {"basis_table", "proofs"}}
         items = [{**c, "required": next(n["required"] for n in analysis["needs"]
                                         if n["operation"] == c["kind"])} for c in analysis["claims"]]
+        grouped = any(c["kind"] == "C02" for c in items)
         return {**fixed, "claims": items, "method": analysis["edition"], "window": point["window"],
                 "filters": [{k: f[k] for k in ("dimension", "op", "members")} for f in body["request"]["filters"]],
                 "reference": graph[body["endpoints"]["reference"]].body["endpoint"]["window"]
                 if "reference" in body["endpoints"] else {k: v for k, v in (body.get("approval") or {}).items()
                                                           if k in ("id", "kind", "label", "revision", "period")},
-                "groups": point["groups"], "cells": [{k: c[k] for k in ("members", "labels", "value")}
-                                                     for c in point["cells"]],
+                "groups": point["groups"] if grouped else [], "cells": [
+                    {k: c[k] for k in ("members", "labels", "value")} for c in point["cells"]] if grouped else [],
                 "checks": analysis["checks"], "missing": analysis["missing"], "views": views,
                 "tier": body["tier"], "value": point["parent"]["value"], "comparison": analysis["comparison"]}
     if row.kind == "investigation":

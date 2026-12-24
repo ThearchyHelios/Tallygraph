@@ -211,7 +211,8 @@ async def execute(s: AsyncSession, p: Principal, q: Request, *, plan_id: str, ke
             else:
                 wf = next(r for r in receipts if r["side"] == side)
                 body.update(workflow=wf, receipts=wf["queries"])
-            actions.seal(s, p, rel, action, kind="observation", body=body, parents=[], uid=uid,
+            inherited = [origin["observations"][side]] if kind == "supplement" else []
+            actions.seal(s, p, rel, action, kind="observation", body=body, parents=inherited, uid=uid,
                          material=materials.get(side), run_id=run_id)
         result = await store_analysis(s, p, planned, work, endpoints, reference_issue=reference_issue,
                                       run_id=run_id, origin=origin)

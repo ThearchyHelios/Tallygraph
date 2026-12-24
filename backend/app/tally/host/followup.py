@@ -29,6 +29,7 @@ async def reanalyze(s: AsyncSession, p: Principal, q: Reuse, key: str) -> str:
     if prior := await actions.existing(s, p, "reanalyze", key, intent):
         return prior
     graph = await records.load(s, p, q.anchor)
+    origin_graph = dict(graph)
     anchor = graph[q.anchor]
     require(anchor.kind in ("analysis", "observation") and anchor.actor_id == identity(p),
             "analysis_required", "请选择本人有权限使用的分析或观测。")
@@ -47,6 +48,7 @@ async def reanalyze(s: AsyncSession, p: Principal, q: Reuse, key: str) -> str:
                "reference": None}
     if reference_id:
         other = await records.load(s, p, reference_id)
+        await records.ensure_usable(s, other, {"C01"})
         graph.update(other)
         ref = other[reference_id]
         require(ref.kind == "observation" and ref.actor_id == identity(p) and ref.release_id == anchor.release_id,
@@ -58,13 +60,12 @@ async def reanalyze(s: AsyncSession, p: Principal, q: Reuse, key: str) -> str:
         require(not q.approved or q.approved.kind != "actual", "approval_required", "实际参照应选择已封存的观测。")
         request["reference"] = q.approved.wire() if q.approved else {
             "kind": approval["kind"], "approved_id": approval["id"]}
-    require(not any(e["kind"] != "reviewed" for e in await records.notices(s, graph)), "withdrawn",
-            "原件已撤回或更正，不能继续生成新判断。")
     bound = bind(rel.d, Request.model_validate(request), "explore")
     if bound.approval:
         approval = bound.approval
         reference = service.reference_of(rel, point, approval)
     needs = requirements(rel.d.model, q.options, reference is not None)
+    await records.ensure_usable(s, origin_graph, {n["operation"] for n in needs})
     service.check_enabled(rel, {n["operation"] for n in needs})
     require(not q.options.groups or q.options.groups == point["groups"], "supplement_required",
             "新分组不在原观测中，需显式申请同版补证。")
@@ -90,8 +91,8 @@ async def supplement_plan(s: AsyncSession, p: Principal, uid: str, options: Anal
     anchor = graph[uid]
     require(anchor.kind == "analysis" and anchor.actor_id == identity(p), "analysis_required",
             "请选择本人有权使用的分析。")
-    require(not any(e["kind"] != "reviewed" for e in await records.notices(s, graph)),
-            "withdrawn", "已撤回或更正的原件不能直接补证。")
+    await records.ensure_usable(s, graph, {"C01", "C02", *options.operations, *options.preferred,
+                                          *(["C04"] if anchor.body["request"].get("reference") else [])})
     endpoints = {side: graph[k] for side, k in anchor.body["endpoints"].items()}
     target = endpoints["target"].body
     vector = target["vector"]

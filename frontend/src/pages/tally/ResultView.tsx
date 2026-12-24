@@ -70,6 +70,27 @@ function Followup({ result, onDone }: { result: Result; onDone: Done }) {
   </details>
 }
 
+function Retained({ result, onDone }: { result: Result; onDone: Done }) {
+  const job = useJob()
+  const [key] = useState(actionKey)
+  const { remaining } = result.validity!
+  const options = result.analysis!.options
+  const single = !remaining.includes('C04')
+  const current = result.release.active && !result.release.paused
+  return <div className="tg-note">
+    <b>以下为更正前的原件。仍可使用的部分为{remaining.map(op => operations[op]).join('、')}。</b>
+    {current && remaining.includes('C01') && <div>
+      <button className="tg-link" type="button" disabled={job.busy} onClick={() => void job.run(async () => {
+        const request = { anchor: result.id, single, options: { ...options,
+          operations: remaining.filter(op => !['C01', 'C02', 'C04'].includes(op)),
+          preferred: [], groups: remaining.includes('C02') ? options.groups : [] } }
+        onDone(await send<Result>('/reanalyze', { request, key }))
+      })}>仅用有效项生成新结果</button>
+    </div>}
+    <ErrorLine message={job.error} />
+  </div>
+}
+
 function VersionResult({ result }: { result: Result }) {
   const v = result.version_analysis!
   const rows = { '00': '旧规则 × 旧输入', '01': '旧规则 × 新输入', '10': '新规则 × 旧输入', '11': '新规则 × 新输入' }
@@ -126,6 +147,7 @@ export function ResultView({ result, builder, onDone, onRefresh }: {
         {n.details.operations?.length > 0 && <> · 涉及 {n.details.operations.map((x: string) => operations[x]).join('、')}</>}
         {n.details.replacement && <Link className="tg-link" to={'/tally/records/' + n.details.replacement}>查看更正</Link>}
       </p>)}
+      {result.analysis && result.validity?.state === 'partial' && <Retained result={result} onDone={onDone} />}
       {checked && <p className="tg-positive" role="status"><CheckCircle2 size={14} aria-hidden /> {checked.scope === 'fixed_projection'
         ? '已核对报告与原始声明的对应关系' : '已核对保留的原始材料及计算结果'} {checked.edition}。未重新查询业务源。</p>}
       {checked && checked.checks?.length > 0 && <p className="tg-meta">{checked.checks.map((k: string) => reviewLabels[k] || k).join(' · ')}</p>}

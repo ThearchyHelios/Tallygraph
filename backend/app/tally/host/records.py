@@ -112,6 +112,47 @@ def applies(update: TallyEvent, graph: dict[str, TallyRecord]) -> bool:
     return True
 
 
+def validity(row: TallyRecord, changes: list[Json], graph: dict[str, TallyRecord]) -> Json:
+    """Current use is a projection. Never mutate the checks that were sealed."""
+    updates = [e for e in changes if e["kind"] != "reviewed"]
+    if row.kind != "analysis":
+        return {"state": "changed" if updates else "original", "invalidated": [], "remaining": []}
+    claims = row.body["analysis"]["claims"]
+    kinds = {c["kind"] for c in claims}
+    affected, events = set(), {}
+    # A changed reference doesn't invalidate an independently sealed target.
+    target_chain = {row.body["endpoints"]["target"]}
+    for key in graph:
+        if key in target_chain:
+            target_chain.update(graph[key].parents)
+    for change in updates:
+        ops = change["details"].get("operations") or kinds
+        if change["record_id"] != row.id and change["record_id"] not in target_chain:
+            ops = set(ops) - {"C01"}
+        for op in ops:
+            affected.add(op)
+            events.setdefault(op, []).append(change["id"])
+    return {"state": "original" if not updates else "partial" if kinds - affected else "changed",
+            "invalidated": sorted(affected), "remaining": sorted(kinds - affected),
+            "claims": [{"id": c["id"], "operation": c["kind"], "events": events.get(c["kind"], []),
+                        "valid": c["kind"] not in affected} for c in claims]}
+
+
+async def ensure_usable(s: AsyncSession, graph: dict[str, TallyRecord], operations: set[str]) -> None:
+    from ..tsm.capabilities import dependencies
+    from .access import definition
+    from app.db.models_tally import TallyRelease
+
+    row = next(iter(graph.values()))
+    state = validity(row, await notices(s, graph), graph)
+    if state["state"] == "original":
+        return
+    model = definition(await s.get(TallyRelease, row.release_id)).model
+    require(state["state"] == "partial" and all(
+        not dependencies(model, op).intersection(state["invalidated"]) for op in operations),
+        "withdrawn", "所选操作的依据已更正或撤回，请选用有效原件。", status=409)
+
+
 def public_endpoint(ep: Json) -> Json:
     def public_cell(cell: Json) -> Json:
         out = {k: v for k, v in cell.items() if k not in ("states", "proofs")}
@@ -144,6 +185,7 @@ async def present(s: AsyncSession, p: Principal, uid: str, *, active_run: str | 
     method = data.get("method_manifest") or {}
     out["replay"] = {"available": editions.available(data), "fingerprint": method.get("fingerprint"),
                      "edition": method.get("edition")}
+    out["validity"] = validity(row, changes, graph)
     if builder and out["owned"]:
         out["replay"]["manifest"] = method
     for key in ("request", "analysis", "investigation", "version_analysis", "report", "origin", "tier"):
@@ -165,8 +207,13 @@ async def present(s: AsyncSession, p: Principal, uid: str, *, active_run: str | 
     for key, item in graph.items():
         if item.kind != "observation":
             continue
+        if row.kind == "analysis" and key not in data["endpoints"].values() or row.kind == "observation" and key != uid:
+            continue
         obj = item.body
         point = public_endpoint(obj["endpoint"])
+        if row.kind == "analysis" and not data["analysis"]["options"]["groups"]:
+            point.update(groups=[], cells=[], partition={})
+            point.pop("partition_issue", None)
         if builder:
             point["sources"] = obj["vector"]
             point["receipts"] = obj["receipts"]

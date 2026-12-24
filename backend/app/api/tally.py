@@ -290,7 +290,12 @@ async def supplement(uid: str, body: Supplement, s: Session, p: Actor) -> Json:
 
 @router.post("/records/{uid}/overlap")
 async def overlap(uid: str, body: Selection, s: Session, p: Actor) -> Json:
-    row = (await records.load(s, p, uid))[uid]
+    from app.tally import editions
+    graph = await records.load(s, p, uid)
+    row = graph[uid]
+    await records.ensure_usable(s, graph, {"C08"})
+    editions.check(row.body)
+    service.check_enabled(await authorize(s, p, row.release_id, purpose="explore"), {"C08"})
     views = row.body.get("analysis", {}).get("views", {})
     require("C08" in views, "missing_search", "此次分析没有联合排查结果。")
     table = views.get("C05") or views.get("C06") or views["C08"]["basis_table"]

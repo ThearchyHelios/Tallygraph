@@ -144,7 +144,8 @@ export function StateTable({ point, r, proof }: { point: Point; r: Release; proo
 export function Views({ result }: { result: Result }) {
   const analysis = result.analysis!
   const keys = Object.keys(analysis.views)
-  const [tab, select] = useState(keys[0] ?? 'states')
+  const withdrawn = new Set<string>(result.validity?.invalidated ?? [])
+  const [tab, select] = useState(keys.find(k => !withdrawn.has(k)) ?? 'states')
   const view = analysis.views[tab]
   const proofs = analysis.claims.find(c => c.kind === 'C03')?.payload.rollups
   const points = Object.values(result.observations)
@@ -152,10 +153,12 @@ export function Views({ result }: { result: Result }) {
     <div className="tg-tabs" role="group" aria-label="切换分析视角">
       {[...keys, 'states'].map(k => <button type="button" key={k} aria-pressed={tab === k} onClick={() => select(k)}>
         {k === 'C08' ? <Search size={14} aria-hidden /> : k === 'states' ? <Layers size={14} aria-hidden /> : <GitCompareArrows size={14} aria-hidden />}
-        {operations[k] || '原始构成'}
+        {operations[k] || '原始构成'}{withdrawn.has(k) && ' · 已失效'}
       </button>)}
     </div>
-    {tab === 'states' ? points.map(p => <StateTable key={p.id} point={p} r={result.release} proof={proofs?.[p.id]} />)
+    {withdrawn.has(tab) ? <div className="tg-note">所选视角已失效，只能查阅历史内容。
+      <Raw title="查看更正前的原始结果" data={view} /></div>
+      : tab === 'states' ? points.map(p => <StateTable key={p.id} point={p} r={result.release} proof={proofs?.[p.id]} />)
       : tab === 'C08' ? <Joint view={view} result={result} /> : <Breakdown view={view} r={result.release} />}
     {!!analysis.checks.some(c => c.state !== 'satisfied') && <div className="tg-note">
       {analysis.checks.filter(c => c.state !== 'satisfied').map(c => <p key={c.operation}>

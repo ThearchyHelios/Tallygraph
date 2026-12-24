@@ -51,15 +51,18 @@ async def _anchor(s: AsyncSession, p: Principal, uid: str):
             and not invalidated.intersection({"C01", "C02"}),
             "invalid_anchor", "原件已更正或撤回，请从有效版本重新发起。")
     obs = row if row.kind == "observation" else graph[row.body["endpoints"]["target"]]
+    point = obs.body["endpoint"]
+    if row.kind == "analysis" and not row.body["analysis"]["options"]["groups"]:
+        point = {**point, "groups": [], "cells": []}
     views = {k: v for k, v in row.body.get("analysis", {}).get("views", {}).items()
              if not restriction(rel.d.model, k, invalidated.union(rel.head.disabled))}
     costs = {k: len({link.source_id for link in links}) for k, links in rel.d.binding.evidence.items()}
-    suggestions = drivers.propose(rel.d.model, obs.body["endpoint"], obs.body["request"], views, costs)
-    return rel, obs, suggestions
+    suggestions = drivers.propose(rel.d.model, point, obs.body["request"], views, costs)
+    return rel, obs, point, suggestions
 
 
 async def leads(s: AsyncSession, p: Principal, uid: str) -> Json:
-    _, _, result = await _anchor(s, p, uid)
+    _, _, _, result = await _anchor(s, p, uid)
     return result
 
 
@@ -68,7 +71,7 @@ async def plan(s: AsyncSession, p: Principal, q: Inquiry) -> Json:
             "anchor_required", "请选择一份观测，或一项已批准的对象和窗口。")
     obs, lead, asset = None, None, None
     if q.anchor:
-        rel, obs, suggestions = await _anchor(s, p, q.anchor)
+        rel, obs, point, suggestions = await _anchor(s, p, q.anchor)
         lead = next((item for item in suggestions["candidates"]
                      if item["subject"] == q.subject and item["hypothesis"] == q.hypothesis), None)
     else:
@@ -79,10 +82,9 @@ async def plan(s: AsyncSession, p: Principal, q: Inquiry) -> Json:
             "未找到获批的证据规则。")
     rule = d.model.hypotheses[q.hypothesis]
     if obs:
-        endpoint = obs.body["endpoint"]
-        require(q.subject in drivers.members(endpoint, obs.body["request"], rule.subject),
+        require(q.subject in drivers.members(point, obs.body["request"], rule.subject),
                 "object_not_visible", "请先按对应角色分组或限定唯一成员。")
-        lower, upper = (datetime.fromisoformat(endpoint["window"][k]).astimezone(UTC) for k in ("from", "until"))
+        lower, upper = (datetime.fromisoformat(point["window"][k]).astimezone(UTC) for k in ("from", "until"))
         lower -= timedelta(minutes=rule.before_minutes)
         upper += timedelta(minutes=rule.after_minutes)
     else:
