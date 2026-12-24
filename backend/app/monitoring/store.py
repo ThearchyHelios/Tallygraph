@@ -16,7 +16,7 @@ from typing import Any
 from sqlalchemy import case, delete, desc, func, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.monitoring.execution import WatchBindingConflict, bind_watch, matches_definition
+from app.monitoring.execution import WatchBindingConflict, bind_watch, calculation_dependencies, matches_definition
 from app.monitoring.watch_access import BOUNDARY, freeze_access
 from app.data.entities import list_entities
 from app.data.semantic_metrics import MetricNotFound, get_metric
@@ -893,6 +893,7 @@ def _snapshot_frozen_event_policy_bundle(
         "snapshot_schema_version": 2,
         "authoritative": True,
         "captured_entities": sorted(captured_ekeys),
+        "calculation_dependencies": calculation_dependencies(metric, entities),
         "binding_count": len(policy),
         "frozen_at": frozen_ts,
     }
@@ -1443,10 +1444,10 @@ async def _drifted_watches(session: AsyncSession, versions: dict[str, MetricWatc
         if key not in hashes:
             try:
                 snapshot = snapshot_metric_definition(metrics[ver.metric_key], entities=entities, timezone_name=ver.timezone)
-                hashes[key] = snapshot
+                hashes[key] = snapshot, calculation_dependencies(metrics[ver.metric_key], entities)
             except Exception:  # A missing or no longer interpretable definition only affects this metric.
                 hashes[key] = None
-        if hashes[key] is None or not matches_definition(metrics[ver.metric_key], hashes[key], ver):
+        if hashes[key] is None or not matches_definition(metrics[ver.metric_key], hashes[key][0], ver, hashes[key][1]):
             drifted.add(wid)
     return drifted
 
