@@ -11,16 +11,20 @@ from app.data.metric_governance import metric_consumers
 # One change may affect more than one independent part of the business definition.
 _FIELDS = {
     "owner": {"owner"},
-    "guidance": {"definition", "inclusions", "exclusions", "example", "counterexample", "description", "name", "label"},
+    "guidance": {"definition", "inclusions", "exclusions", "example", "counterexample", "description", "name", "label",
+                 "business_summary"},
+    "suggestion": {"threshold_hint"},
     "population": {"population", "filter_sql", "valid_filter_sql", "filters", "scope", "applicable_scope"},
-    "calculation": {"aggregation", "calc_mode", "sql_expression", "sql_template", "expression", "unit", "reconcile_spec"},
+    "calculation": {"aggregation", "calc_mode", "sql_expression", "sql_template", "expression", "unit", "reconcile_spec",
+                    "capacity_dedup_rule", "metric_kind"},
     "grain": {"grain", "default_time_grain", "dimensions", "split_by"},
     "calendar": {"calendar_ref", "business_settings", "timezone", "date_column", "calendar_tags",
-                 "business_day_cutoff_hour", "non_working_days", "non_working_dates", "shift_mode"},
+                 "business_day_cutoff_hour", "non_working_days", "non_working_dates", "shift_mode",
+                 "cross_day_attribution", "deduction_date_rule"},
     "source": {"source_id", "table_name", "source_binding"},
     "attribution": {"nodes", "links", "relations", "event_bindings"},
 }
-_NAMES = dict(owner="负责人", guidance="业务说明", population="计入范围", calculation="计算方式",
+_NAMES = dict(owner="负责人", guidance="业务说明", suggestion="建议异常阈值", population="计入范围", calculation="计算方式",
               grain="统计粒度或维度", calendar="日期依据或日历", source="数据来源", attribution="归因关系",
               disable="停用", delete="删除", restore="恢复", publication="建模发布")
 
@@ -31,7 +35,7 @@ def policy(fields, *, operation=None, modeling=False):
         kinds.append(operation)
     if not kinds:
         kinds.append("publication" if modeling else "guidance")
-    recalculates = bool(set(kinds) - {"owner", "guidance", "disable", "delete", "restore", "attribution"})
+    recalculates = bool(set(kinds) - {"owner", "guidance", "suggestion", "disable", "delete", "restore", "attribution"})
     if operation:
         consequence = {
             "delete": "删除会移除原指标，无法从申请恢复。若只是暂时不用，建议先停用。",
@@ -39,6 +43,9 @@ def policy(fields, *, operation=None, modeling=False):
             "restore": "恢复后可再次选择该指标。历史结果和已停用的自动任务保持原状。",
         }[operation]
         actions = ["核对关联使用方", "由负责人审核，搭建者执行"]
+    elif modeling and set(kinds) <= {"owner", "guidance", "suggestion"}:
+        consequence = "本次只调整业务说明、归属或建议值，未修改取数规则。已有提醒仍按原先核准的阈值执行。"
+        actions = ["对照原说明核实用途", "如需改变实际提醒，请另行调整监控规则"]
     elif modeling:
         consequence = "发布前原口径继续生效。固定旧版本的使用方需要单独核对，历史结果保留。"
         actions = ["核对变更样本和数据来源", "选择保留原版本或迁移适用的监控", "迁移后回放并确认启用"]

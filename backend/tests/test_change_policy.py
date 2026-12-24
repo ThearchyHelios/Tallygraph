@@ -50,3 +50,23 @@ def test_compound_changes_keep_every_independent_effect():
     result = policy(["date_column", "default_time_grain", "source_id", "sql_template", "valid_filter_sql", "owner"])
     assert set(result["kinds"]) == {"source", "population", "calculation", "calendar", "grain", "owner"}
     assert result["recalculates"]
+
+
+@pytest.mark.parametrize("scene", ["retail", "subscriptions", "support"])
+async def test_modeling_description_and_threshold_suggestion_do_not_claim_rule_changes(iso_env, scene):
+    from sqlalchemy import select
+
+    from app.db.models_modeling import ModelingCandidate
+    from tests.test_modeling_metric_target import published
+
+    db, client, _ = iso_env
+    path, key, _ = await published(iso_env, scene)
+    candidate = (await db.scalars(select(ModelingCandidate).filter_by(candidate_key=key))).one()
+    candidate.payload = {**candidate.payload, "business_summary": "业务人员核对月报",
+                         "threshold_hint": "变化超过两成时建议复核"}
+    await db.commit()
+    preview = await client.post(path + "/impact-preview", json={"selected_candidate_keys": [key]})
+    assert preview.is_success, preview.text
+    change = preview.json()["change_policy"]
+    assert set(change["kinds"]) == {"guidance", "suggestion"}
+    assert not change["recalculates"] and "原先核准的阈值" in change["consequence"]
