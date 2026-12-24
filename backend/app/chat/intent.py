@@ -193,8 +193,11 @@ def _phrase(reading, question):
 
 async def proposal(session, reading, subject, sources):
     """Offer a definition for a paraphrase. No guessed name can start a lookup."""
+    from app.api import deps
+    from app.apps import access
     from app.chat import metric_choice
     from app.chat.period import without_period
+    from app.ledger import nlchange
     from app.semantics.metric_access import active_metrics
 
     if (not reading or reading.kind not in ("lookup", "trend") or len(reading.metrics) != 1
@@ -207,7 +210,7 @@ async def proposal(session, reading, subject, sources):
             or any(obj.value in phrase for obj in reading.filters)
             or without_period(phrase).casefold() != _normalize(phrase).replace(" ", "")):
         return None
-    _, _, available = await active_metrics(session, sources, question=subject.question)
+    scoped, explicit, available = await active_metrics(session, sources, question=subject.question)
     matches = [m for m in available if m.name == name]
     if not matches:
         return None
@@ -222,9 +225,18 @@ async def proposal(session, reading, subject, sources):
         source = await session.get(DataSource, metric.source_id)
         if source and object_filters.mentions_member(phrase, metric, entities, source):
             return subject, f"「{phrase}」可能同时包含筛选对象和指标，请分别写明对象和要查询的指标，例如「{name}」。"
-    # Re-run ordinary resolution so same-name versions and stale grants are still handled there.
+    # The original wording may not have matched a published definition. Check
+    # the proposed wording too, before a click can pin an independent metric.
     query = subject.question.replace(phrase, name, 1)
-    choice = await metric_choice.choose(session, query, sources)
+    allowed = await access.usable_calibers(session, deps.current_principal()) if deps.restricted() else None
+    tools = {f"db_query__{source}" for source in scoped.values()} if sources or explicit else None
+    route = await nlchange.auto_route(session, question=query, allowed=allowed, source_tools=tools)
+    if route and route.mode == nlchange.ROUTE_REFUSED:
+        return subject, metric_choice.UNAVAILABLE
+    shared = await metric_choice.shared_name(session, query, sources, route.options) if route else None
+    if shared and not shared.candidates:
+        return subject, shared.question
+    choice = shared or await metric_choice.choose(session, query, sources)
     if not choice.metric and not choice.candidates:
         return None
     if choice.metric:
