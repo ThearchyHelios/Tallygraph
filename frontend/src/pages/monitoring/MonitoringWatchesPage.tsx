@@ -18,13 +18,14 @@ import {
 import clsx from 'clsx'
 import { monitoringApi } from '../../api/monitoring'
 import { periodLabel, scheduleFor, watchExample } from './metricRules'
-import { buildDraftConfigFromForm, defaultsFor, hasSecondThreshold, isRange, watchForm, watchFormError, type WatchFormState } from './watchForm'
+import { buildDraftConfigFromForm, defaultsFor, hasSecondThreshold, isRange, usesRoster, watchForm, watchFormError, type WatchFormState } from './watchForm'
 import { getWatchDefinition, type WatchDefinition } from '../../api/watchDefinition'
 import { useAuth, atLeast, loginOn } from '../../store/auth'
 import { useWatchCatalog, WatchCatalogNotice } from './WatchCatalog'
 import { WatchSchedule } from './WatchSchedule'
 import { WatchHistory, WatchQuestion, WatchReview } from './WatchGuide'
 import { WatchRecipients } from './WatchRecipients'
+import { WatchRosterDialog } from './WatchRosterDialog'
 import { WatchAdjustmentPanel } from './WatchAdjustmentPanel'
 import { WatchDefaultsPanel } from './WatchDefaultsPanel'
 import { baselines, WatchSummary, conditionText } from './WatchSummary'
@@ -159,6 +160,7 @@ export function MonitoringWatchesPage() {
   const [fromCheckDraft, setFromCheckDraft] = useState<WatchDraftFromCheckResult | null>(null)
   const [draftPreview, setDraftPreview] = useState<WatchDraftPreviewResult | null>(null)
   const [history, setHistory] = useState<MetricMonitoringContext | null>(null)
+  const [rosterOpen, setRosterOpen] = useState(false)
   const [previewBusy, setPreviewBusy] = useState(false)
   const previewSequence = useRef(0)
   const origin = fromCheckDraft?.metric_key === form.metric_key ? fromCheckDraft.from_check_run_id : undefined
@@ -166,6 +168,7 @@ export function MonitoringWatchesPage() {
     previewSequence.current += 1
     setPreviewBusy(false)
     setDraftPreview(null)
+    setRosterOpen(false)
     setConfirmed([])
     setFormState(value)
   }, [])
@@ -283,6 +286,8 @@ export function MonitoringWatchesPage() {
   const closeEditor = () => {
     if (saving) return
     opening.current++
+    previewSequence.current++
+    setRosterOpen(false)
     setCreateOpen(false)
   }
 
@@ -424,7 +429,7 @@ export function MonitoringWatchesPage() {
     ...(managedByOthers && {notifications: undefined}),
   })
 
-  const checkDraft = async (config: Record<string, unknown>) => {
+  const checkDraft = async (config: Record<string, unknown>, showRoster = false) => {
     if (error) {
       toast.warn(error)
       return false
@@ -439,6 +444,20 @@ export function MonitoringWatchesPage() {
       if (sequence !== previewSequence.current) return false
       setDraftPreview(res)
       if (!res.valid) toast.warn(res.issues[0]?.message || '请先处理阻止保存的问题。')
+      if (res.valid && usesRoster(form)) {
+        if (!res.target_preview?.snapshot_objects) {
+          toast.warn('暂时无法核对跟踪名单，请稍后重试。')
+          return false
+        }
+        if (showRoster || res.target_preview.roster_missing) {
+          setRosterOpen(true)
+          return false
+        }
+        if (res.target_preview.truncated) {
+          toast.warn('跟踪名单超过可检查的数量，请调整后再保存。')
+          return false
+        }
+      }
       return res.valid
     } catch (e) {
       if (sequence === previewSequence.current) toast.error(e)
@@ -469,10 +488,12 @@ export function MonitoringWatchesPage() {
           const changed = JSON.stringify(previous) !== JSON.stringify(form.notifications)
           const note = adjusted ? '核对 AI 建议后手动调整规则' : editingWatch ? '调整跟踪规则' : origin ? '从检查单建立跟踪' :
             nlResult ? '核对自然语言建议后建立跟踪' : '首次建立跟踪'
+          const recipients = changed ? '，调整提醒渠道（' + previous.length + ' 个 → ' + form.notifications.length + ' 个）' : ''
+          const roster = form.roster ? '，核对跟踪名单（共 ' + form.roster.objects.length + ' 个）' : ''
           const v = await monitoringApi.createWatchVersion(saved.id, {
             expected_revision: saved.revision,
             config: draft_config,
-            note: changed ? note + '，调整提醒渠道（' + previous.length + ' 个 → ' + form.notifications.length + ' 个）' : note,
+            note: note + recipients + roster,
           })
           toast.ok(`已保存 v${v.version}，请回放核对后再切换。当前生效版本保持不变。`)
         } catch (e) {
@@ -1279,11 +1300,19 @@ export function MonitoringWatchesPage() {
                         scope,
                         explicitAllScope,
                         monitoringTarget,
+                        roster: undefined,
                         scopeError,
                       }))
                     }
                   />
                 </div>
+                {usesRoster(form) && <div className="sm:col-span-2 flex flex-wrap items-center gap-2">
+                  <button type="button" className="btn btn-sm" disabled={!!error || previewBusy || saving}
+                    onClick={() => void checkDraft(draftConfig(), true)}>核对跟踪名单</button>
+                  <span className="text-dim">{form.roster
+                    ? '本次已选 ' + form.roster.objects.length + ' 个对象，新增 ' + form.roster.added + ' 个，移除 ' + form.roster.removed + ' 个。'
+                    : '仅跟踪确认过的对象。可在这里添加或移除。'}</span>
+                </div>}
               </WatchQuestion>
               <WatchQuestion number={3} title="什么变化算异常？">
                 <WatchHistory form={form} context={history} update={setForm} />
@@ -1581,6 +1610,12 @@ export function MonitoringWatchesPage() {
           )}
         </fieldset>}
       </Modal>
+      {rosterOpen && draftPreview?.target_preview && <WatchRosterDialog
+        preview={draftPreview.target_preview}
+        limit={draftPreview.monitoring_target?.max_objects ?? form.monitoringTarget.max_objects ?? 100}
+        onClose={() => setRosterOpen(false)}
+        onApply={roster => setForm({...form, roster})}
+      />}
     </MonitoringLayout>
   )
 }

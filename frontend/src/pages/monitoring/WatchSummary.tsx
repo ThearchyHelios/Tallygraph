@@ -1,6 +1,6 @@
 import type { MonitoringWatch, SemanticMetricSummary } from '../../api/monitoring'
 import { scheduleText } from './WatchSchedule'
-import { isRange, watchForm, type WatchFormState } from './watchForm'
+import { isRange, usesRoster, watchForm, type WatchFormState } from './watchForm'
 
 export const baselines = [
   {value: 'same_weekday_prev_week', label: '上周同一天'},
@@ -54,6 +54,7 @@ export function WatchSummary({watch, metric, advanced}: {
   const scope = Object.entries(f.scope).map(([key, val]) => dimension(key) + ' ' + String(val)).join('、')
   const mode = f.monitoringTarget.mode
   const across = mode === 'overall' ? '整体检查' : (mode === 'both' ? '整体并逐个检查' : '逐个检查') + f.monitoringTarget.split_by.map(dimension).join('、')
+  const roster = usesRoster(f) ? '（仅限名单内对象）' : ''
   const active = watch.state === 'active'
   const channels = version?.notifications?.length ?? 0
   const recoverOps: Record<string, string> = {lt: '达到或高于', lte: '高于', gt: '回落至或低于', gte: '低于'}
@@ -62,7 +63,7 @@ export function WatchSummary({watch, metric, advanced}: {
     f.baseline_kind === 'fixed_threshold' ? recoverOps[f.op] + ' ' + f.recover_threshold + unit :
     shift + '回到 ' + f.recover_threshold + units(f, unit) + ' 以内'
   const sections = [
-    ['跟踪范围', (scope || '全部已授权对象') + ' · ' + across],
+    ['跟踪范围', (scope || '全部已授权对象') + ' · ' + across + roster],
     ['检查安排', scheduleText(f.cron) + (f.cron ? '（' + f.timezone + '）' : '') + (f.on_data_update ? '，数据更新时也检查' : '')],
     ['比较依据', '按' + period + '统计 · ' + baselineText(f)],
     ['发现异常', '连续 ' + f.consecutive + ' 期' + conditionText(f, unit)],
@@ -77,6 +78,17 @@ export function WatchSummary({watch, metric, advanced}: {
         <dt className="text-dim">{name}</dt><dd className="break-words">{value}</dd>
       </div>)}
     </dl>
+    {usesRoster(f) && (f.monitoringTarget.object_snapshot?.length
+      ? <details className="mt-3 border-t pt-2">
+          <summary className="cursor-pointer">已确认的跟踪名单 · {f.monitoringTarget.object_snapshot.length} 个对象</summary>
+          <ul className="mt-2 max-h-48 space-y-1 overflow-y-auto text-dim">
+            {f.monitoringTarget.object_snapshot.map((obj, i) => <li className="break-words" key={i}>
+              {Object.entries(obj).map(([key, value]) => dimension(key) + ' ' + value).join(' · ')}
+            </li>)}
+          </ul>
+          <p className="mt-2 text-dim">如需纳入新对象或移除已有对象，请在编辑配置时核对跟踪名单。</p>
+        </details>
+      : <p className="mt-3 text-warn">尚无已确认的名单，请在编辑配置时核对跟踪对象。</p>)}
     {advanced && <details className="mt-3 border-t pt-2">
       <summary className="cursor-pointer text-dim">查看技术配置</summary>
       <pre className="mt-2 overflow-auto whitespace-pre-wrap break-all text-2xs">{JSON.stringify(

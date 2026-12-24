@@ -961,6 +961,10 @@ export interface WatchDraftPreviewResult extends WatchValidationResult {
     object_count: number
     sample_labels: string[]
     estimated_checks_per_run: number
+    snapshot_objects?: Array<Record<string, string>>
+    snapshot_labels?: string[]
+    roster_missing?: boolean
+    object_snapshot_version?: number
     pending_new_objects?: Array<{ scope: Record<string, string>; scope_label: string }>
     truncated?: boolean
   }

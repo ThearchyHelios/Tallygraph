@@ -169,6 +169,8 @@ export function BusinessScopePicker({
         : '整体汇总'
       return { count: 1, samples: [lbl], checksPerRun: 1 }
     }
+    // Only the server knows the full approved roster. Catalog samples cannot stand in for it.
+    if (monitoringTarget.new_object_policy === 'require_approval') return null
     const splitKey = monitoringTarget.split_by[0]
     if (!splitKey) return null
     const comp = ctx.composite_objects.filter((o) =>
@@ -360,6 +362,7 @@ export function BusinessScopePicker({
                 <label className="mb-1 block text-2xs text-dim">按哪类对象逐个检查</label>
                 <select
                   className="field h-8 text-xs"
+                  aria-label="按哪类对象逐个检查"
                   value={monitoringTarget.split_by[0] ?? ''}
                   onChange={(e) =>
                     emit(scope, explicitAllScope, {
@@ -382,6 +385,7 @@ export function BusinessScopePicker({
                 <label className="mb-1 block text-2xs text-dim">后续新增对象纳入策略</label>
                 <select
                   className="field h-8 text-xs"
+                  aria-label="如何处理新增对象"
                   value={monitoringTarget.new_object_policy ?? 'auto_include_authorized'}
                   onChange={(e) =>
                     emit(scope, explicitAllScope, {
@@ -391,7 +395,7 @@ export function BusinessScopePicker({
                   }
                 >
                   <option value="auto_include_authorized">自动纳入已授权新增对象（初期标为历史不足）</option>
-                  <option value="require_approval">新对象先不纳入，核对范围后保存新版本</option>
+                  <option value="require_approval">核对名单后才纳入新对象</option>
                 </select>
               </div>
             </div>

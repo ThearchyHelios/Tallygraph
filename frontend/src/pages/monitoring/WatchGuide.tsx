@@ -1,8 +1,8 @@
 import type { ReactNode } from 'react'
-import type { MetricMonitoringContext } from '../../api/monitoring'
+import type { MetricMonitoringContext, MonitoringTargetConfig } from '../../api/monitoring'
 import { baselineText, conditionText } from './WatchSummary'
 import { scheduleText } from './WatchSchedule'
-import { buildDraftConfigFromForm, type WatchFormState } from './watchForm'
+import { buildDraftConfigFromForm, usesRoster, type WatchFormState } from './watchForm'
 
 export function WatchQuestion({number, title, children}: {
   number: number; title: string; children: ReactNode
@@ -76,12 +76,15 @@ export function WatchReview({form, name, unit}: {form: WatchFormState; name: str
   // Read preserved settings from the outgoing rule, excluding any superseded by the edit.
   const config = buildDraftConfigFromForm(form)
   const current = {...form, original: {config, form}}
+  const count = (config.monitoring_target as MonitoringTargetConfig).object_snapshot?.length
+  const list = usesRoster(form) ? (count ? '仅逐个检查名单中的 ' + count + ' 个对象' : '逐个检查前需核对名单') : ''
   const compare = form.baseline_kind === 'fixed_threshold' ? '' : '与' + baselineText(current) + '相比，'
   const criterion = conditionText(current, unit)
   const condition = !criterion || form.consecutive === '' ? '待补充异常条件'
     : compare + '连续 ' + form.consecutive + ' 期' + criterion + '时标记异常'
   return <div className="sm:col-span-2 rounded-lg border border-accent/25 bg-accent/5 p-3 leading-relaxed" data-testid="watch-review">
-    <b>{name}</b> · {range} · {target}
+    <b>{name}</b> · {range} · {list
+      ? (form.monitoringTarget.mode === 'both' ? '看整体，另' : '') + list : target}
     <p>{when}检查。{condition}。</p>
     <p>{form.notifications.length ? '启用前需核对 ' + form.notifications.length + ' 个外部渠道。' : '仅在系统内查看异常。'}</p>
     <p className="text-dim">保存不会自动启用。请先回放，再决定是否正式启用。</p>

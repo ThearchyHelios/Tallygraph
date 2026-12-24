@@ -4,6 +4,13 @@ import { changeUnit, scheduleFor } from './metricRules'
 
 type Config = Record<string, unknown>
 type NumericInput = number | ''
+export type WatchRosterChoice = {
+  objects: Array<Record<string, string>>
+  version: number
+  added: number
+  removed: number
+}
+
 export type WatchFormState = {
   name: string
   description: string
@@ -17,6 +24,7 @@ export type WatchFormState = {
   explicitAllScope: boolean
   scopeError: string | null
   monitoringTarget: MonitoringTargetConfig
+  roster?: WatchRosterChoice
   cron: string
   frequency?: Freq
   on_data_update: boolean
@@ -76,12 +84,18 @@ export function watchForm(source: Source, unit = '', editing = false): WatchForm
     ? (['between', 'outside'].includes(op) ? rule.lower : rule.threshold ?? rule.value)
     : rule[(direction === 'up' ? 'rise_' : 'drop_') + change] ?? rule.threshold_delta
   const recovery = fixed ? rule.recover_value : rule['recover_' + change] ?? rule.recover_abs
+  const monitoringTarget = {...(config.monitoring_target ?? rule.monitoring_target ?? defaultTarget) as MonitoringTargetConfig}
+  if (!editing) {
+    // Suggestions and handoffs cannot confirm recipients or individual objects for the user.
+    delete monitoringTarget.object_snapshot
+    delete monitoringTarget.object_snapshot_version
+  }
   const form: WatchFormState = {
     name: source.name, description: source.description, metric_key: source.metric_key,
     grain: String(config.grain ?? 'day'), timezone: String(config.timezone ?? 'Asia/Shanghai'),
     notifications: editing && Array.isArray(config.notifications) ? config.notifications : [],
     scope, explicitAllScope: editing && !Object.keys(scope).length && config.explicit_all_scope !== false, scopeError: null,
-    monitoringTarget: (config.monitoring_target ?? rule.monitoring_target ?? defaultTarget) as MonitoringTargetConfig,
+    monitoringTarget,
     cron: String(schedule.cron ?? ''), on_data_update: Boolean(schedule.on_data_update),
     baseline_kind: kind, direction, change_unit: change, op,
     threshold: threshold == null ? '' : Number(threshold),
@@ -174,13 +188,26 @@ export function buildDraftConfigFromForm(f: WatchFormState): Config {
     if (f.baseline_kind === 'rolling_baseline') Object.assign(baseline, {lookback_periods: 14, min_points: 7})
   }
   const target = {...f.monitoringTarget}
-  if (changed(f, 'scope', 'monitoringTarget')) delete target.object_snapshot
+  // Empty legacy lists mean no choice was recorded. Only send an explicitly confirmed roster.
+  if (!target.object_snapshot?.length || changed(f, 'scope', 'monitoringTarget')) {
+    delete target.object_snapshot
+    delete target.object_snapshot_version
+  }
+  if (usesRoster(f) && f.roster) {
+    target.object_snapshot = f.roster.objects
+    target.object_snapshot_version = f.roster.version
+  }
   return {
     metric_key: f.metric_key, grain: f.grain, timezone: f.timezone, scope: f.scope,
     explicit_all_scope: f.explicitAllScope, monitoring_target: target, baseline,
     rule: revisedRule(f, record(saved.rule)), budget, schedule,
     notifications: f.notifications, require_verified_trust: f.require_verified_trust,
   }
+}
+
+export function usesRoster(f: WatchFormState) {
+  return f.monitoringTarget.mode !== 'overall' && f.monitoringTarget.new_object_policy === 'require_approval' &&
+    f.monitoringTarget.split_by.some(key => !(key in f.scope))
 }
 
 export function watchFormError(f: WatchFormState): string {
