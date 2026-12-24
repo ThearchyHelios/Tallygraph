@@ -27,7 +27,7 @@ from app.db.models_monitoring import MetricWatch, MetricWatchVersion
 from app.monitoring.execution import bind_watch, watch_history_start
 from app.monitoring.evaluator import evaluate_watch_period
 from app.semantics.windows import period_days, replay_periods
-from app.monitoring.replay_evidence import comparison_basis, differences, outcome
+from app.monitoring.replay_evidence import USABLE, comparison_basis, differences, outcome
 from app.monitoring.policy import SeriesPoint
 from app.monitoring.subjects import (
     SubjectSpec,
@@ -361,7 +361,7 @@ def _summary(watch, ver, results, subj_info, periods, eff_reconcile, simulated,
             for d in s_entry["daily_details"]:
                 if d.get("triggered"):
                     ov = overall_by_p.get(str(d["period"])) or {}
-                    if not ov.get("triggered"):
+                    if ov.get("gate_status") in USABLE and not ov.get("triggered"):
                         masked_by_overall.append({
                             "period": d["period"],
                             "scope": dict(s_entry["scope"]),
@@ -396,7 +396,7 @@ def _summary(watch, ver, results, subj_info, periods, eff_reconcile, simulated,
             else []
         )
     )
-    label_eval = _compute_label_eval(labeled_anomalies, all_trig_dates)
+    label_eval = _compute_label_eval(labeled_anomalies, all_trig_dates, evaluated)
 
     return {
         "ok": True,
@@ -448,13 +448,20 @@ def _summary(watch, ver, results, subj_info, periods, eff_reconcile, simulated,
 def _compute_label_eval(
     labeled_anomalies: Sequence[str] | None,
     triggered_dates: Sequence[str],
+    subjects: Sequence[dict],
 ) -> dict[str, Any] | None:
     if not labeled_anomalies:
         return None
-    truth = {str(d).strip()[:10] for d in labeled_anomalies if str(d).strip()}
+    labels = {str(d).strip() for d in labeled_anomalies if str(d).strip()}
+    # Date-level labels mean at least one subject triggered. A positive reading
+    # proves this even when another subject is missing. A negative needs all.
+    pred = set(triggered_dates)
+    complete = [{r["period"] for r in s["daily_details"] if r["gate_status"] in USABLE}
+                for s in subjects]
+    eligible = pred | (set.intersection(*complete) if complete else set())
+    truth = labels & eligible
     if not truth:
         return None
-    pred = set(triggered_dates)
     tp = sorted(truth & pred)
     fp = sorted(pred - truth)
     fn = sorted(truth - pred)
@@ -462,6 +469,7 @@ def _compute_label_eval(
     recall = (len(tp) / len(truth)) if truth else 1.0
     return {
         "labeled_count": len(truth),
+        "excluded_labels": sorted(labels - truth),
         "true_positives": len(tp),
         "false_positives": len(fp),
         "false_negatives": len(fn),
