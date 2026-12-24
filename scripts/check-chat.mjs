@@ -1801,6 +1801,8 @@ for (const theme of THEMES) {
     check('查看记录随那一行存进 meta.looks（look §2.5.8）', Array.isArray(meta?.looks) && meta.looks.length === 1
       && meta.looks[0].objects?.[0]?.source === 'shop', JSON.stringify(meta?.looks))
     const turnCard = page.locator('[data-turn]').last()
+    check('完成后收起建图细节，保留按需查看入口', !await turnCard.locator('[data-answer-trace], [data-step-status]').count())
+    await turnCard.getByRole('button', { name: '查看执行过程' }).click()
     await turnCard.locator('button', { hasText: '规划' }).first().click()
     const ctxRow = turnCard.locator('[data-step-code="copilot_look"]')
     check('点开「规划」看到查看了几张表', await ctxRow.waitFor({ timeout: 3000 }).then(() => true, () => false)
@@ -1873,9 +1875,15 @@ for (const theme of THEMES) {
       const turn = page.locator('[data-turn]').last()
       check('答案是逐段可点的报告', await turn.locator('[data-evidence-doc] [data-seg]').count() > 10)
       check('没有出具契约：文档自己给计数条', (await turn.locator('[data-evidence-tally]').innerText().catch(() => '')).includes('数字有出处'))
-      const text = await turn.innerText()
+      const warnings = await turn.locator('[data-answer-warnings]').innerText()
+      check('过程收起时仍指出字段与快照不一致、证据缺失', warnings.includes('有 1 个字段与查询快照不一致')
+        && warnings.includes('无证据 2') && !await turn.locator('[data-answer-trace]').count(), warnings)
+      await turn.getByRole('button', { name: '查看执行过程', exact: true }).click()
+      const text = await turn.locator('[data-answer-trace]').innerText()
       check('执行过程里有「按出处抽取字段」和字段对不上的提醒', text.includes('按出处抽取字段') && text.includes('有 1 个字段与查询快照不一致'),
         text.replace(/\s+/g, ' ').slice(0, 200))
+      await turn.getByRole('button', { name: '收起执行过程', exact: true }).click()
+      check('收起后证据风险仍完整可见', await turn.locator('[data-answer-warnings]').innerText() === warnings)
       check('整表的每格都是可点的片段', await turn.locator('[data-evidence-doc] table td [data-seg]').count() === 9)
       await turn.locator(`[data-seg="${EVQ_SEG('1,288')}"]`).click()
       await page.waitForSelector('[data-evidence-panel] [data-ev-query]', { timeout: 5000 }).catch(() => {})
@@ -2530,9 +2538,11 @@ for (const theme of THEMES) {
       && Math.abs(last.review?.cost_usd - 0.003) < 1e-9 && Math.abs(last.earlier?.cost_usd - 0.02) < 1e-9
       && Math.abs(last.run?.cost_usd - 0.02) < 1e-9, JSON.stringify(last))
     const tag = page.locator(`[data-turn="${turn.id}"] [data-turn-cost]`)
+    check('未展开时不会把模型费用混入业务结论', await tag.count() === 0)
+    await page.locator(`[data-turn="${turn.id}"]`).getByRole('button',{ name:'查看执行过程' }).click()
     const tagText = await tag.innerText().catch(() => '')
     const title = await tag.getAttribute('title').catch(() => '')
-    check('头部写这一轮的花费，悬停分得清助手、运行、复核', tagText.includes('$0.067') && (title ?? '').includes('助手建图')
+    check('过程里明确区分模型费用，悬停分得清助手、运行、复核', tagText.includes('模型调用费用') && tagText.includes('$0.067') && (title ?? '').includes('助手建图')
       && (title ?? '').includes('复核'), `${tagText} | ${title}`)
 
     // 复核慢过等待上限：答案先交出去，复核这一次的用量晚到了照记（这一轮的花费照实是助手 + 运行 + 复核，复核不落下）
@@ -2892,6 +2902,9 @@ for (const theme of THEMES) {
     check('出具档位还在', await card.getByText('降档出具').count() > 0)
     check('探索运行的标注还在', await card.getByText('探索运行 · 不进正式归档').count() > 0)
     check('降档的原因还在', await card.getByText('叙述模板渲染为空').count() > 0)
+    check('技术信息默认收起不遮挡降档原因', !(await card.innerText()).includes('12.3 s'))
+    await card.getByRole('button', { name: '查看执行过程', exact: true }).click()
+    await card.locator('[data-answer-trace]').waitFor()
     check('耗时还在', (await card.innerText()).includes('12.3 s'))
     check('这些都是从落库的 meta 读回来的，没有再去问运行', !log.runGets.includes('run-meta'), log.runGets.join(','))
     await page.screenshot({ path: `${SHOTS}/meta-${theme}.png` })

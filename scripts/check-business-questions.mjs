@@ -34,7 +34,30 @@ async function ask(depth, text, amount) {
   const revenue = industry === 'subscriptions'
   assert(lines.some(line=>line.includes(name) && line.includes(revenue ? '1 人' : amount+' ')))
   assert(lines.some(line=>line.includes(other) && line.includes(revenue ? amount+' 元' : '1 人')))
+  const rendered = page.locator('[data-turn]').last()
+  const scope = rendered.locator('[data-answer-scope]')
+  const applied = await scope.innerText()
+  assert(applied.includes(name) && applied.includes(other) && applied.includes('版本'))
+  const units = await scope.locator('[data-answer-metric]').allInnerTexts()
+  assert.equal(units.length, 2)
+  const mainUnit = {retail:'元', support:'件', subscriptions:'人'}[industry]
+  assert(units.some(line => line.includes(name) && line.includes('单位 ' + mainUnit)))
+  assert(units.some(line => line.includes(other) && line.includes(revenue ? '单位 元' : '单位 人')))
+  assert(applied.includes(depth==='deep' ? '2026-12-20' : '2026-12-21'))
+  const trace = rendered.locator('[data-answer-trace]')
+  const expand = rendered.getByRole('button',{name:'查看执行过程',exact:true})
+  assert.equal(await expand.getAttribute('aria-expanded'),'false')
+  assert.equal(await trace.count(),0)
+  assert.equal(await rendered.locator('[data-turn-cost], [data-step-status]').count(),0)
+  await scope.scrollIntoViewIfNeeded()
   await shot(depth)
+  await expand.click()
+  await trace.waitFor()
+  assert.match(await trace.innerText(),/次查询/)
+  if (await trace.locator('[data-turn-cost]').count()) assert.match(await trace.innerText(),/模型调用费用/)
+  await rendered.getByRole('button',{name:'收起执行过程',exact:true}).click()
+  await trace.waitFor({state:'detached'})
+  assert.equal(await scope.innerText(),applied)
   return tools
 }
 try {

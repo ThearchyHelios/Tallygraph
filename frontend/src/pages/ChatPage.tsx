@@ -61,6 +61,7 @@ function focusOnArrival(input: HTMLTextAreaElement | null) {
  * dense 一个开关。两边各写一套的话，同一次运行在两个页面会讲出不同的故事。
  */
 export function ChatPage() {
+  const builder = useAtLeast('builder')
   const ask = useChat((s) => s.ask)
   const stop = useChat((s) => s.stop)
   const load = useChat((s) => s.load)
@@ -410,6 +411,15 @@ export function ChatPage() {
       <AssistantStream
         turns={streamTurns}
         approvalsFor={(t) => <TurnExtras turnId={t.id} readOnly={!!trashed} />}
+        detailsFor={t => {
+          const turn = turns?.find(x => x.id === t.id)
+          if (!currentId || !turn || !showAnswerFirst(turn)) return
+          return (content, action) => (
+            <AnswerDetails conversationId={currentId} turn={turn} action={action}>
+              {content}
+            </AnswerDetails>
+          )
+        }}
         renderTurnActions={(t) => {
           const turn = turns?.find((x) => x.id === t.id)
           if (!currentId || !turn) return null
@@ -442,38 +452,13 @@ export function ChatPage() {
               </div>
             )
           }
-          const applied = turn.meta?.questionScope
-          const selected = turn.meta?.chosenDefinition
-          const grouping = applied?.grain && ({
-            total: '整个区间合计', hour: '按小时', day: '按天', week: '按周（周一开始）',
-            month: '按月', quarter: '按季度', year: '按年',
-          })[applied.grain]
           // 轮次底部：口径账本的摘要和动作（交付了的轮次才有：封存后在后台比对，见 run/LedgerTurn），再是异动归因/事后核查与补救动作
           const doneWithRun = turn.phase === 'done' && !!turn.run?.id && !turn.asked
           const canAttr = doneWithRun && !!turn.serverId
           if (!doneWithRun && !hasRemedies(turn)) return null
           return (
             <>
-              {doneWithRun && (selected || applied) && turn.meta?.queries ? (
-                <div aria-label="本次统计条件" data-answer-scope="" className="my-2 flex flex-wrap gap-x-3 gap-y-1 text-xs text-dim">
-                  <span className="font-medium text-fg">本次计算</span>
-                  {selected ? (
-                    <span data-answer-metric="">
-                      {selected.name} · {definitionLabel(selected)}
-                      {[selected.calculation, selected.inclusion].filter(Boolean).map(s => <span key={s}> · {s}</span>)}
-                    </span>
-                  ) : applied?.metric_name && (
-                    <span data-answer-metric="">
-                      独立指标「{applied.metric_name}」{applied.metric_version != null && ` · 版本 ${applied.metric_version}`}
-                    </span>
-                  )}
-                  {applied?.metrics?.map((m, i) =>
-                    <span data-answer-metric="" key={i}>{m.metric_name} · 版本 {m.metric_version} {m.unit}</span>
-                  )}
-                  {applied?.start && applied.end && <span>{applied.start} 至 {applied.end}</span>}
-                  {applied?.undated ? <span>未限定日期</span> : grouping && <span>{grouping}</span>}
-                </div>
-              ) : null}
+              {doneWithRun && !showAnswerFirst(turn) && <AnswerScope turn={turn} />}
               {doneWithRun && <LedgerTurn runId={turn.run!.id} runClass={turn.run!.run_class} done readOnly={!!trashed} />}
               {canAttr && (
                 <ChatTurnAttributionBar
@@ -502,7 +487,7 @@ export function ChatPage() {
           if (busy || blocked) pick(text)
           else void send(text)
         }}
-        onOpenGraph={async (graph, question, turnId) => {
+        onOpenGraph={!builder || trashed ? undefined : async (graph, question, turnId) => {
           // 建成一张新工作流，走它自己的地址。以前是 setGraph(graph)：只换掉了画布
           // 上的节点，store 里的 workflow 还是上一次打开的那张图——于是 ⌘S 把那张图
           // 整张覆盖了（旧版本还在版本表里，界面上却没有入口找回）；没打开过图时
@@ -648,7 +633,8 @@ function toStreamTurn(turn: ChatTurn): StreamTurn {
     : turn.phase === 'checking' || turn.phase === 'suspended' || turn.phase === 'ready' || turn.phase === 'unknown'
       ? turn.status
       : undefined
-  const visible = stepsVisible(turn)
+  // 折回历史过程后保留已取到的复核提示和失败摘要，详细轨迹由 AnswerDetails 控制。
+  const visible = stepsVisible(turn) || (showAnswerFirst(turn) && turn.events.length > 0)
   const finalStatus = turn.final?.status
   const finalPending = turn.final?.pending
   const usage = usageOfTurn(turn)
@@ -701,7 +687,7 @@ function toStreamTurn(turn: ChatTurn): StreamTurn {
     opsDecodeCache.set(turn.ops, opsDecoded)
   }
 
-  // 从库里恢复、还没点开「执行过程」的轮次只有问题和答案；点开后又收起的，步骤留在内存里但不画
+  // 从库里恢复且还没点开「执行过程」时没有事件，不重建运行步骤。
   const steps = traceUnchanged
     ? prevMemo.steps
     : visible
@@ -805,8 +791,11 @@ function costOf(turn: ChatTurn): StreamTurn['cost'] {
     part(TURN_COST_TEXT.run, run ? { cost_usd: run.usd, unpriced_calls: run.unpriced } : undefined),
     part(TURN_COST_TEXT.review, usage.review),
   ].join(' · ')
-  return { text, title: [TURN_COST_TEXT.title(parts), total.unpriced ? TURN_COST_TEXT.unpriced(total.unpriced) : '']
-    .filter(Boolean).join('\n') }
+  return {
+    text: total.unpriced && !total.usd ? '模型调用费用未知' : `模型调用费用 ${text}`,
+    title: [TURN_COST_TEXT.title(parts), total.unpriced ? TURN_COST_TEXT.unpriced(total.unpriced) : '']
+      .filter(Boolean).join('\n'),
+  }
 }
 
 /**
@@ -1024,6 +1013,81 @@ function PinToAppButton({ turnId, runId, question, scope }: {
   )
 }
 
+function showAnswerFirst(turn: ChatTurn): boolean {
+  return turn.phase === 'done' && !turn.asked && !!turn.output
+}
+
+function AnswerScope({ turn }: { turn: ChatTurn }) {
+  const applied = turn.meta?.questionScope
+  const selected = turn.meta?.chosenDefinition
+  const grouping = applied?.grain && ({
+    total: '整个区间合计', hour: '按小时', day: '按天', week: '按周（周一开始）',
+    month: '按月', quarter: '按季度', year: '按年',
+  })[applied.grain]
+  if (!turn.run?.id || !turn.meta?.queries || (!selected && !applied)) return null
+  return (
+    <div aria-label="本次统计条件" data-answer-scope="" className="mt-3 flex flex-wrap gap-x-3 gap-y-1 rounded-md bg-bg px-3 py-2 text-xs leading-5 text-dim [overflow-wrap:anywhere]">
+      <span className="font-medium text-fg">本次计算</span>
+      {selected ? (
+        <span data-answer-metric="">
+          {selected.name} · {definitionLabel(selected)}
+          {[selected.calculation, selected.inclusion].filter(Boolean).map(s => <span key={s}> · {s}</span>)}
+        </span>
+      ) : applied?.metric_name && (
+        <span data-answer-metric="">
+          独立指标「{applied.metric_name}」{applied.metric_version != null && ` · 版本 ${applied.metric_version}`}
+          {applied.unit && ` · 单位 ${applied.unit}`}
+        </span>
+      )}
+      {applied?.metrics?.map((m, i) =>
+        <span data-answer-metric="" key={i}>{m.metric_name} · 版本 {m.metric_version}{m.unit && ` · 单位 ${m.unit}`}</span>
+      )}
+      {applied?.start && applied.end && <span>{applied.start === applied.end ? applied.start : `${applied.start} 至 ${applied.end}`}</span>}
+      {applied?.undated ? <span>未限定日期</span> : grouping && <span>{grouping}</span>}
+    </div>
+  )
+}
+
+/** 历史轮点开才取事件。当前轮保留本地轨迹，不重新查询或执行。 */
+function AnswerDetails({ turn, conversationId, children, action }: {
+  turn: ChatTurn; conversationId: string; children: ReactNode; action?: ReactNode
+}) {
+  const [open, setOpen] = useState(false)
+  const [failed, setFailed] = useState(false)
+  const history = !!turn.restored && !!turn.run?.id && (!turn.events.length || !!turn.steps)
+  const visible = history ? stepsVisible(turn) : open
+  const loading = history && turn.steps === 'loading'
+  const canExpand = turn.run?.id || turn.events.length || turn.ops.length || turn.graph?.nodes?.length || turn.grounding || costOf(turn)
+  async function toggle() {
+    if (!history) return setOpen(v => !v)
+    setFailed(false)
+    await useChat.getState().toggleSteps(conversationId, turn.id)
+    const updated = useChat.getState().byConversation[conversationId]?.find(t => t.id === turn.id)
+    if (updated?.steps === 'idle') setFailed(true)
+  }
+  return <>
+    <AnswerScope turn={turn} />
+    {canExpand ? <div data-answer-details="" className="mt-2 text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-1">
+        <button type="button" className="flex items-center gap-1 py-1 text-dim hover:text-fg"
+                aria-expanded={visible} disabled={!!loading}
+                onClick={() => void toggle()}>
+          {loading ? <Spinner size={12} /> : visible ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+          {loading ? '正在加载执行过程…' : visible ? '收起执行过程' : '查看执行过程'}
+        </button>
+        {action}
+      </div>
+      {failed && <div role="alert" className="text-warn">未能读取执行过程，请重试。答案仍可查看。</div>}
+      {visible && (
+        <div data-answer-trace="" className="mt-1 rounded-md border px-2.5 pb-2.5">
+          {turn.grounding && <GroundingStrip grounding={turn.grounding} depth={turn.depth} />}
+          {children}
+        </div>
+      )}
+    </div> : null}
+  </>
+}
+
 function TurnExtras({ turnId, readOnly }: {
   turnId: string
   /** 会话在回收站里：只能看，不发起运行，审批也等恢复之后再处理 */
@@ -1041,9 +1105,9 @@ function TurnExtras({ turnId, readOnly }: {
   if (!turn || !conversationId) return null
   const runId = turn.run?.id
   const pending = runId ? approvals.filter((a) => a.run_id === runId && a.status === 'pending') : []
-  const canSteps = !!turn.restored && !!runId && !BUSY.has(turn.phase)
+  const canSteps = !!turn.restored && !!runId && !BUSY.has(turn.phase) && !showAnswerFirst(turn)
   const scoped = !!turn.scope?.length
-  const hasGrounding = !!turn.grounding && (
+  const hasGrounding = !showAnswerFirst(turn) && !!turn.grounding && (
     (turn.grounding.metrics?.length ?? 0) > 0
     || (turn.grounding.entities?.length ?? 0) > 0
     || (turn.grounding.tables?.length ?? 0) > 0
@@ -1655,6 +1719,7 @@ function GroundingStrip({ grounding, depth }: { grounding: GroundingSummary; dep
   const msText = typeof grounding.elapsed_ms === 'number'
     ? `${Math.max(1, Math.round(grounding.elapsed_ms))} ms`
     : null
+  if (!metrics.length && !entities.length && !tables.length && !guardrails.length) return null
   const guardrailNotes = guardrails.map((g) => g.note || g.filter || g.column || g.kind).filter(Boolean).join('\n')
 
   return (
@@ -1662,7 +1727,7 @@ function GroundingStrip({ grounding, depth }: { grounding: GroundingSummary; dep
          data-turn-grounding="">
       <span className="inline-flex items-center gap-1 font-medium text-dim">
         <Zap size={11} className="text-[var(--accent)]" aria-hidden />
-        {depth === 'deep' ? '深度分析预命中' : '语义预命中'}
+        {depth === 'deep' ? '深度分析候选' : '问数候选'} · 不代表实际采用
         {msText && <span className="mono text-faint">· {msText}</span>}
       </span>
       {metrics.map((m) => (

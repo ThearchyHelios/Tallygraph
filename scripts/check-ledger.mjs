@@ -568,6 +568,8 @@ await section('使用者看到的入口照服务端的动作：不能出具的�
   await page.reload({ waitUntil: 'domcontentloaded' })
   await box.waitFor()
   const mixed = await box.innerText()
+  check('只预命中的候选不干扰查看结论', await page.locator('[data-grounding-metric]').count() === 0)
+  await page.getByRole('button', { name: '查看执行过程', exact: true }).click()
   check('预命中的候选指标不作为已应用口径', (await page.locator('[data-grounding-metric="candidate"]').innerText()).includes('候选指标')
     && await page.locator('[data-answer-metric]').count() === 0)
   check('个别数字匹配不会把整份答案标成等价', mixed.includes('1 个数来自口径「周报口径」v2')

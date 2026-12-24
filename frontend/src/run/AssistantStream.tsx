@@ -196,7 +196,7 @@ function countSteps(steps: Step[]): number {
 const STICK_PX = 64
 
 export function AssistantStream({
-  turns, dense = false, empty, approvalsFor, onOpenGraph, footer, renderTurnActions,
+  turns, dense = false, empty, approvalsFor, onOpenGraph, footer, renderTurnActions, detailsFor,
   onStepHover, onStepFocus, onStepOpen, activeNodeId, follow = true, landing, onFollowUp,
   clockSkewMs = 0, className, resetKey, reveal, onRevealed,
 }: {
@@ -207,6 +207,8 @@ export function AssistantStream({
   empty?: ReactNode
   /** 这一轮要不要插审批卡——插槽而不是内建，因为不同页面接流的方式不同 */
   approvalsFor?: (turn: StreamTurn) => ReactNode
+  /** 问数完成后把技术过程移到答案下。其余页面和未完成的轮次仍展示完整运行状态。 */
+  detailsFor?: (turn: StreamTurn) => ((children: ReactNode, action?: ReactNode) => ReactNode) | undefined
   onOpenGraph?: (graph: any, question?: string, turnId?: string) => void
   footer?: ReactNode
   /** 每一轮结束之后的动作槽：重试、接着跑、让 Copilot 再修……由页面决定放什么 */
@@ -395,7 +397,7 @@ export function AssistantStream({
                 {turns.map((turn, i) => (
                   <div key={turn.id}>
                     <TurnCard turn={turn} last={i === turns.length - 1}
-                              approvals={approvalsFor?.(turn)} onOpenGraph={onOpenGraph}
+                              approvals={approvalsFor?.(turn)} details={detailsFor?.(turn)} onOpenGraph={onOpenGraph}
                               onFollowUp={i === turns.length - 1 ? onFollowUp : undefined} />
                     {renderTurnActions && <TurnActions>{renderTurnActions(turn, i)}</TurnActions>}
                   </div>
@@ -459,7 +461,8 @@ function flash(el: HTMLElement, kind: 'failed' | 'focus'): () => void {
 // 一轮
 // -------------------------------------------------------------------------
 
-function TurnCard({ turn, last, approvals, onOpenGraph, onFollowUp }: {
+function TurnCard({ turn, last, approvals, onOpenGraph, onFollowUp, details }: {
+  details?: (children: ReactNode, action?: ReactNode) => ReactNode
   turn: StreamTurn; last: boolean; approvals?: ReactNode
   onOpenGraph?: (graph: any, question?: string, turnId?: string) => void
   onFollowUp?: (text: string) => void
@@ -476,7 +479,38 @@ function TurnCard({ turn, last, approvals, onOpenGraph, onFollowUp }: {
   // 「开始运行（6 个节点）」「完成」和轮次头说的是同一件事（状态、节点数、耗时），
   // 再列一遍只是噪音；失败时「开始运行」还会被画成红叉，像是出了第二个错
   const exec = steps.filter((s) => s.stage !== 'plan' && !redundant(s))
+  const approvalSlot = <div data-approval-slot="">{approvals}</div>
   const broken = turn.review?.severity === 'broken'
+  const progress = useMemo(() => progressOf(turn.steps.filter((s) => s.stage !== 'plan')), [turn.steps])
+  const trace = (
+    <>
+      {plan.length > 0 && (
+        <StepSection
+          label={exec.length ? '规划' : '过程'}
+          steps={plan}
+          // 开始运行之后规划那段自动收起："建图时加的节点"和"执行时跑的节点"
+          // 同名同序地再出现一遍只是噪音
+          defaultOpen={exec.length ? false : turn.phase !== 'done' || last}
+          turn={turn}
+        />
+      )}
+      {exec.length > 0 && (
+        <StepSection label="执行" steps={exec} turn={turn}
+                     titled={plan.length > 0}
+                     defaultOpen={!!details || turn.phase !== 'done' || last} />
+      )}
+    </>
+  )
+  const canvas = !!turn.graph?.nodes?.length && onOpenGraph && (
+    <button type="button" className="btn btn-sm btn-ghost text-2xs"
+            title="在画布中打开此工作流继续修改" onClick={() => onOpenGraph(turn.graph, turn.question, turn.id)}>
+      在画布里打开
+    </button>
+  )
+  const graph = !!turn.graph?.nodes?.length && (
+    <GraphPeek graph={turn.graph} note={turn.graphNote}
+               action={details ? undefined : canvas} />
+  )
 
   return (
     <div className="fade-up" data-turn={turn.id}>
@@ -501,7 +535,7 @@ function TurnCard({ turn, last, approvals, onOpenGraph, onFollowUp }: {
       )}
 
       <div className="rounded-lg border bg-panel">
-        <TurnHead turn={turn} />
+        <TurnHead turn={turn} compact={!!details} progress={progress} />
 
         <div className={clsx(dense ? 'px-2.5 pb-2.5' : 'px-3 pb-3')}>
           {turn.phase === 'error' && turn.error && (
@@ -515,23 +549,9 @@ function TurnCard({ turn, last, approvals, onOpenGraph, onFollowUp }: {
             && !plan.some((s) => s.kind === 'think' && s.status === 'running')
             && <ThinkingTail text={turn.thinking} />}
 
-          {plan.length > 0 && (
-            <StepSection
-              label={exec.length ? '规划' : '过程'}
-              steps={plan}
-              // 开始运行之后规划那段自动收起："建图时加的节点"和"执行时跑的节点"
-              // 同名同序地再出现一遍只是噪音
-              defaultOpen={exec.length ? false : turn.phase !== 'done' || last}
-              turn={turn}
-            />
-          )}
-          {exec.length > 0 && (
-            <StepSection label="执行" steps={exec} turn={turn}
-                         titled={plan.length > 0}
-                         defaultOpen={turn.phase !== 'done' || last} />
-          )}
+          {details ? <AnswerWarnings steps={steps} /> : trace}
 
-          <div data-approval-slot="">{approvals}</div>
+          {!details && approvalSlot}
 
           {/* 没查库这件事必须说在结论前面。「涉及数据必须真查」是这条路径上
               最硬的一条约定，放开它之后，用户得能一眼分清哪些结论背后真的
@@ -568,13 +588,66 @@ function TurnCard({ turn, last, approvals, onOpenGraph, onFollowUp }: {
             <CatalogPatchCard key={p.key} patch={p} turnId={turn.id} dense={dense} />
           ))}
 
-          {!!turn.graph?.nodes?.length && (
-            <GraphPeek graph={turn.graph} note={turn.graphNote}
-                       onOpen={onOpenGraph && ((g) => onOpenGraph(g, turn.question, turn.id))} />
-          )}
+          {details && approvalSlot}
+          {details ? details(<>
+            <div className="mt-2 flex flex-wrap items-center gap-2 text-2xs text-dim">
+              <RunFacts turn={turn} progress={progress} wrap />
+              {turn.runId && <RunLink runId={turn.runId} />}
+            </div>
+            {trace}
+            {graph}
+          </>, canvas) : graph}
         </div>
       </div>
     </div>
+  )
+}
+
+/** 执行过程折叠时，仍把失败、驳回和影响结果的提示放在答案之前。 */
+function AnswerWarnings({ steps }: { steps: Step[] }) {
+  const warnings = new Set<string>()
+  const collect = (items: Step[]) => {
+    for (const item of items) {
+      if (notable(item) && item.status !== 'running' && item.status !== 'waiting') {
+        warnings.add(item.title)
+      }
+      if (item.children) collect(item.children)
+    }
+  }
+  collect(steps)
+  if (!warnings.size) return null
+  return <div data-answer-warnings="" className="mt-2 rounded-md border px-2 py-1.5 text-xs text-warn">
+    <span className="flex items-center gap-1 font-medium"><AlertTriangle size={13} />请核对以下情况</span>
+    {[...warnings].map(note => <div key={note} className="break-words">{note}</div>)}
+  </div>
+}
+
+function RunLink({ runId }: { runId: string }) {
+  return <Link to={`/runs/${runId}`} title="在运行记录中查看"
+               className="mono shrink-0 rounded px-1 text-2xs text-dim underline-offset-2 transition-colors hover:bg-hover hover:text-fg hover:underline">
+    {shortId(runId)}
+  </Link>
+}
+
+function RunFacts({ turn, progress, wrap }: { turn: StreamTurn; progress: ReturnType<typeof progressOf>; wrap?: boolean }) {
+  const live = turn.phase === 'running'
+  // 「完成」那一行不再单独列出，它的「执行 1.2 s · 等人 3 分」挪到头上
+  const doneRow = turn.steps.find((s) => s.kind === 'lifecycle' && s.title === '完成')
+  const took = turn.elapsedMs != null ? (turn.elapsedMs >= 10 ? formatDuration(turn.elapsedMs) : '')
+    : doneRow?.meta ?? ''
+  // 从库里恢复的轮次没有事件，步骤里数不出查询：用页面带过来的落库次数
+  const counted = useMemo(() => countKind(turn.steps, 'query'), [turn.steps])
+  const queries = counted || turn.queries || 0
+  const tags = [
+    progress.total ? `${progress.done}/${progress.total} 节点` : '',
+    !live && queries ? `${queries} 次查询` : '',
+    !live ? took : '',
+    !live && turn.cost ? turn.cost.text : '',
+  ].filter(Boolean)
+  if (!tags.length) return null
+  return (
+    <span className={clsx('tnum min-w-0 text-2xs text-dim', !wrap && 'shrink truncate')} title={!live ? turn.cost?.title : undefined}
+          data-turn-cost={!live && turn.cost ? '' : undefined}>{tags.join(' · ')}</span>
   )
 }
 
@@ -585,9 +658,10 @@ function TurnCard({ turn, last, approvals, onOpenGraph, onFollowUp }: {
  * 历史运行时那条迷你摘要。状态变化另放一个只有读屏器看得见的播报区：计时每
  * 100ms 跳一次，放进 aria-live 会被一直念。
  */
-function TurnHead({ turn }: { turn: StreamTurn }) {
+function TurnHead({ turn, compact, progress }: {
+  turn: StreamTurn; compact: boolean; progress: ReturnType<typeof progressOf>
+}) {
   const { dense, skewMs } = useContext(Ctx)
-  const progress = useMemo(() => progressOf(turn.steps.filter((s) => s.stage !== 'plan')), [turn.steps])
   const live = turn.phase === 'running'
   const now = useRunClock(live)
   const review = turn.review?.severity
@@ -618,24 +692,11 @@ function TurnHead({ turn }: { turn: StreamTurn }) {
 
   const firstStart = useMemo(() => findFirst(turn.steps, (s) => s.startedAt != null)?.startedAt, [turn.steps])
   const started = turn.startedAt === null ? undefined : turn.startedAt ?? firstStart
-  // 「完成」那一行不再单独列出，它的「执行 1.2 s · 等人 3 分」挪到头上
-  const doneRow = turn.steps.find((s) => s.kind === 'lifecycle' && s.title === '完成')
-  const took = turn.elapsedMs != null ? (turn.elapsedMs >= 10 ? formatDuration(turn.elapsedMs) : '')
-    : doneRow?.meta ?? ''
   const elapsed = live && started != null ? Math.max(0, now - skewMs - started) : undefined
-  // 从库里恢复的轮次没有事件，步骤里数不出查询：用页面带过来的落库次数
-  const counted = useMemo(() => countKind(turn.steps, 'query'), [turn.steps])
-  const queries = counted || turn.queries || 0
   // 档位优先取成果里那份（带全了核对明细），失败的运行、成果被替换过的轮次退到出具那一行
   const tierStep = useMemo(() => findFirst(turn.steps, (s) => s.kind === 'issuance' && !!s.tier)?.tier, [turn.steps])
   const tier = typeof turn.output?._issuance?.tier === 'string' ? turn.output._issuance.tier as string : tierStep ?? ''
 
-  const tags = [
-    progress.total ? `${progress.done}/${progress.total} 节点` : '',
-    !live && queries ? `${queries} 次查询` : '',
-    !live ? took : '',
-    !live && turn.cost ? turn.cost.text : '',
-  ].filter(Boolean)
   const fraction = progress.total ? Math.min(1, progress.done / progress.total) : undefined
   // 节点轨：图不大时一个节点一格，按状态着色——跑到哪、哪一步跳过了、卡在哪一眼看全。
   // 只在跑着、等人时画；跑完了安静，出了事由步骤流里的红行说
@@ -657,10 +718,7 @@ function TurnHead({ turn }: { turn: StreamTurn }) {
           {base}
           {verdict && <span data-verdict="" style={{ color: verdictTone }}> · {verdict}</span>}
         </span>
-        {tags.length > 0 && (
-          <span className="tnum min-w-0 shrink truncate text-2xs text-dim" title={!live ? turn.cost?.title : undefined}
-                data-turn-cost={!live && turn.cost ? '' : undefined}>{tags.join(' · ')}</span>
-        )}
+        {!compact && <RunFacts turn={turn} progress={progress} />}
         {tier && (
           // 出具档位也挂在吸顶的头上：往下翻到报告中段时，"这份结论能不能当真"还看得见。
           // 降档、不予出具带个警示形状，只靠颜色的话色弱的人读不出它和「完整出具」的差别
@@ -680,12 +738,7 @@ function TurnHead({ turn }: { turn: StreamTurn }) {
             {formatClock(elapsed)}
           </span>
         )}
-        {turn.runId && (
-          <Link to={`/runs/${turn.runId}`} title="在运行记录中查看"
-                className="mono shrink-0 rounded px-1 text-2xs text-dim underline-offset-2 transition-colors hover:bg-hover hover:text-fg hover:underline">
-            {shortId(turn.runId)}
-          </Link>
-        )}
+        {!compact && turn.runId && <RunLink runId={turn.runId} />}
         <span className="sr-only" role="status" aria-live="polite">
           {`${base}${verdict ? `，${verdict}` : ''}${tier ? `，${issuanceLabel(tier)}` : ''}`}
         </span>
@@ -3383,8 +3436,8 @@ export function IssuanceBanner({ issuance, runClass, evidence }: {
 }
 
 /** 这一轮建出来的图：几步、每步是什么，可以放到画布上接着改 */
-function GraphPeek({ graph, note, onOpen }: {
-  graph: any; note?: string; onOpen?: (g: any) => void
+function GraphPeek({ graph, note, action }: {
+  graph: any; note?: string; action?: ReactNode
 }) {
   const { dense } = useContext(Ctx)
   const [open, setOpen] = useState(false)
@@ -3397,15 +3450,10 @@ function GraphPeek({ graph, note, onOpen }: {
                 aria-expanded={open} onClick={() => setOpen((v) => !v)}>
           <ChevronRight size={10} aria-hidden
             style={{ transform: open ? 'rotate(90deg)' : 'none', transition: 'transform .15s' }} />
-          执行过程（{nodes.length} 步）
+          工作流结构（{nodes.length} 步）
         </button>
         <span className="flex-1" />
-        {onOpen && (
-          <button type="button" className="btn btn-sm btn-ghost text-2xs"
-                  title="在画布中打开此工作流继续修改" onClick={() => onOpen(graph)}>
-            在画布里打开
-          </button>
-        )}
+        {action}
       </div>
       {open && (
         <div className="mt-1.5 space-y-1">
