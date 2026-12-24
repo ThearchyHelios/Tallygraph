@@ -37,9 +37,10 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.coded import CodedHTTPException
-from app.api.deps import Principal, actor_of, require_role
+from app.api.deps import Principal, actor_of, require_role, reset_principal, set_principal
+from app.apps.tree import spec_hash
 from app.db.base import get_session, utcnow
-from app.db.models_apps import App, AppVersion, ViewShare
+from app.db.models_apps import App, AppVersion, ViewShare, ViewShareSeries
 
 router = APIRouter(tags=["shares"])
 _manage = APIRouter(prefix="/api/apps")
@@ -186,8 +187,22 @@ async def create_share(app_id: str, payload: ShareIn, session: AsyncSession = De
                     created_at=now, expires_at=expires)
     session.add(row)
     await session.flush()
+    selection_hash = None
+    if payload.mode == "fixed":
+        from app.apps.tree import components
+
+        page = page_of(spec, payload.page_id)
+        if any(isinstance(c.get("bind"), dict) and "series" in c["bind"]
+               for c, _, _ in components({"pages": [page]})):
+            chosen: dict[str, Any] = {}
+            await _render_share(session, app, version, row, capture=chosen)
+            selection = {"share": row.id, "version": version.spec_hash, "page": row.page_id,
+                         "runs": row.runs, "components": chosen}
+            selection_hash = spec_hash(selection)
+            session.add(ViewShareSeries(share_id=row.id, selection=selection, fingerprint=selection_hash))
     await record(session, action="app.share_create", subject_kind="view_share", subject_id=row.id,
                  actor=actor_of(x_actor), data={"app_id": app.id, "page_id": payload.page_id, "mode": payload.mode,
+                                                "series_hash": selection_hash,
                                                 "app_version": version.version, "expires_at": expires.isoformat(),
                                                 "embed_allowed": payload.embed_allowed, "prefix": row.prefix})
     await session.commit()
@@ -277,10 +292,32 @@ async def _opened(session: AsyncSession, key: str | None) -> tuple[ViewShare, Ap
     return row, app, version
 
 
-def _shared(row: ViewShare) -> Any:
+def _shared(row: ViewShare, **kw: Any) -> Any:
     from app.apps.resolve import SharedView
 
-    return SharedView(mode=row.mode, key=row.id, runs=dict(row.runs or {}) if row.mode == "fixed" else None)
+    return SharedView(mode=row.mode, key=row.id, runs=dict(row.runs or {}) if row.mode == "fixed" else None, **kw)
+
+
+async def _render_share(session: AsyncSession, app: App, version: AppVersion, row: ViewShare, *,
+                        capture: dict[str, Any] | None = None) -> dict[str, Any]:
+    from app.apps.resolve import resolve_page
+
+    chosen = None
+    if row.mode == "fixed" and capture is None:
+        saved = await session.get(ViewShareSeries, row.id)
+        if saved is not None:
+            fixed = saved.selection
+            if (spec_hash(fixed) != saved.fingerprint or fixed["share"] != row.id or fixed["page"] != row.page_id
+                    or fixed["version"] != version.spec_hash or fixed["runs"] != row.runs):
+                raise CodedHTTPException(410, "原分享与固定点集不一致，无法展示", SHARE_GONE)
+            chosen = fixed["components"]
+    actor = _share_principal(row)
+    token = set_principal(actor)
+    try:
+        return await resolve_page(session, app, page_id=row.page_id, principal=actor, role=None,
+                                  version=version, share=_shared(row, capture=capture, selection=chosen))
+    finally:
+        reset_principal(token)
 
 
 @_public.get("/page")
@@ -288,12 +325,11 @@ async def share_page(session: AsyncSession = Depends(get_session),
                      share_key: str | None = Header(default=None, alias=SHARE_HEADER)) -> dict[str, Any]:
     """分享页（agentlab.share/1）：{format, share: {页脚要的：谁分享、什么时候、什么时候到期、能不能嵌入、模式}, view:
     agentlab.view/1（share 旁路解析）, downloads: [{view, run_id, reports, as_of_text}]（下载报告用）}。打开一次计一次数。"""
-    from app.apps.resolve import ViewRefused, resolve_page
+    from app.apps.resolve import ViewRefused
 
     row, app, version = await _opened(session, share_key)
     try:
-        view = await resolve_page(session, app, page_id=row.page_id, principal=_share_principal(row), role=None,
-                                  version=version, share=_shared(row))
+        view = await _render_share(session, app, version, row)
     except ViewRefused as e:
         if e.code == "app_page_not_found":
             raise CodedHTTPException(410, "分享的页面在应用的当前版本里已经没有了，这条链接打不开了", SHARE_GONE) from e
