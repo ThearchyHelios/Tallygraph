@@ -14,7 +14,9 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
+    from app.chat.intent import Reading
     from app.chat.metric_choice import Choice
+    from app.ledger.semantic import TimeBinding
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse
@@ -2289,20 +2291,70 @@ async def _fixed_request_ops(payload: GenerateIn):
     yield _querycore_final(payload, outcome)
 
 
+@dataclass(frozen=True)
+class _PublishedCalendarPrompt:
+    reply: list[dict[str, Any]]
+    revision: tuple[str, int]
+    calendar: TimeBinding
+
+
+@dataclass(frozen=True)
+class _PublishedReading:
+    question: str
+    revision: tuple[str, int]
+
+
+async def _read_published(
+    payload: GenerateIn, ops, *, selected: tuple[str, int] | None = None,
+    pending: tuple[tuple[str, int], ...] = (), anchor_ms: int | None = None,
+) -> tuple[list[dict[str, Any]] | Choice | None, Reading | None, dict]:
+    """Only a still-unexecuted, unambiguous authorized definition can be read again."""
+    if not isinstance(ops, _PublishedCalendarPrompt):
+        return ops, None, {}
+    from zoneinfo import ZoneInfo
+
+    from app.chat import intent
+    from app.chat.intent_calendar import published_wording
+    from app.ledger import semantic
+
+    at = datetime.fromtimestamp(anchor_ms / 1000, timezone.utc) if anchor_ms is not None else semantic.now()
+    today = at.astimezone(ZoneInfo(ops.calendar.timezone)).date()
+    question = _question_of(payload) or payload.instruction
+    reading, usage = await intent.read(question, payload.datasource_ids or (), today)
+    normalized = published_wording(question, reading, ops.calendar, today) if reading else None
+    if not normalized or normalized == question:
+        return ops.reply, reading, usage
+    result = await _auto_answer(payload, selected=selected, pending=pending, anchor_ms=anchor_ms,
+                                reading=_PublishedReading(normalized, ops.revision))
+    return result or ops.reply, reading, usage
+
+
 async def _auto_route_ops(payload: GenerateIn) -> list[dict[str, Any]] | None:
     from app.chat.metric_choice import Choice
 
     result = await _auto_answer(payload)
+    usage = {}
+    if isinstance(result, _PublishedCalendarPrompt):
+        # A chat job already read its own question. Graph edits, explicit model
+        # overrides and fixed payloads must not incur an extra assistant call.
+        if (payload.intent == "answer" and not payload.turn_id and not payload.base_graph
+                and not payload.provider and not payload.model and not payload.fixed_request):
+            result, _, usage = await _read_published(payload, result)
+        else:
+            result = result.reply
     if isinstance(result, Choice):
-        return [{"op": "reply", "text": " ".join([result.question, *result.options]),
-                 "route": {"mode": "clarify", "code": "shared_metric_name"}}]
+        result = [{"op": "reply", "text": " ".join([result.question, *result.options]),
+                   "route": {"mode": "clarify", "code": "shared_metric_name"}}]
+    if usage.get("calls") and result:
+        return [*result, {"op": "usage", **usage}]
     return result
 
 
 async def _auto_answer(
     payload: GenerateIn, *, selected: tuple[str, int] | None = None,
     pending: tuple[tuple[str, int], ...] = (), anchor_ms: int | None = None,
-) -> list[dict[str, Any]] | Choice | None:
+    reading: _PublishedReading | None = None,
+) -> list[dict[str, Any]] | Choice | _PublishedCalendarPrompt | None:
     """普通问数（intent=answer）的**保守默认路由**：高置信确定的请求直接按固定口径执行，未经模型。
 
     搭建者及以上匹配之后直接进程内固定执行；普通 user 先过**资产授权**这道闸（app/apps/access.usable_calibers：授权给它
@@ -2326,12 +2378,15 @@ async def _auto_answer(
 
         question = _question_of(payload) or payload.instruction
         at = datetime.fromtimestamp(anchor_ms / 1000, timezone.utc) if anchor_ms is not None else None
-        routed = await nlchange.auto_route(session, question=question, allowed=allowed, selected=selected, at=at,
+        routed = await nlchange.auto_route(session, question=reading.question if reading else question,
+                                           allowed=allowed, selected=selected, at=at,
                                            source_tools=allowed_tools if payload.datasource_ids else None)
         if routed is None:
-            return metric_choice.Choice(question=metric_choice.UNAVAILABLE) if selected or pending else None
+            return metric_choice.Choice(question=metric_choice.UNAVAILABLE) if selected or pending or reading else None
         if routed.mode == nlchange.ROUTE_REFUSED:
             return _not_permitted_ops(routed.code)
+        if reading and tuple(o.revision for o in routed.options) != (reading.revision,):
+            return metric_choice.Choice(question="可用口径已变化，请重新提问并选择。")
         if not selected:
             conflict = await metric_choice.shared_name(session, question, payload.datasource_ids or (), routed.options)
             if pending and (not conflict or set(conflict.candidates) != set(pending)):
@@ -2339,7 +2394,10 @@ async def _auto_answer(
             if conflict:
                 return conflict
         if routed.mode == nlchange.ROUTE_CLARIFY:
-            return [{"op": "reply", "text": routed.reason, "route": {"mode": routed.mode, "code": routed.code}}]
+            reply = [{"op": "reply", "text": routed.reason, "route": {"mode": routed.mode, "code": routed.code}}]
+            if not reading and routed.calendar and len(routed.options) == 1:
+                return _PublishedCalendarPrompt(reply, routed.options[0].revision, routed.calendar)
+            return reply
         request = {key: value for key, value in routed.request.items() if key != "purpose"}
         purpose = str(routed.request.get("purpose") or querycore.DEFAULT_PURPOSE)
         if payload.datasource_ids:

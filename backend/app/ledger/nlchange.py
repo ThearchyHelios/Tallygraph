@@ -47,10 +47,13 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from app.ledger import bindings, changes
 from app.ledger.repository import GraphBackedCaliberRepository
+
+if TYPE_CHECKING:
+    from app.ledger.semantic import TimeBinding
 
 # 机器码（接口按它们回结构化拒绝；给人看的说法另在 message / question 里）
 #: 一句话里提到的业务条件说不清取哪个值：必须先澄清
@@ -530,6 +533,7 @@ class Route:
 
     # Identities stay on the server, including when a route is serialized.
     options: tuple[PublishedOption, ...] = ()
+    calendar: TimeBinding | None = field(default=None, repr=False, compare=False)
 
     def as_dict(self) -> dict[str, Any]:
         return {"mode": self.mode, "code": self.code, "reason": self.reason,
@@ -1157,8 +1161,9 @@ async def _semantic_route(session: Any, cards: Sequence[Mapping[str, Any]], text
     hinted = [h for h in allowed if _auto_hinted(h, _normalize(text))]
     if hinted:
         allowed = hinted
-    def clarify(reason: str) -> Route:
+    def clarify(reason: str, calendar: TimeBinding | None = None) -> Route:
         return Route(ROUTE_CLARIFY, ROUTE_AMBIGUOUS, reason,
+                     calendar=calendar,
                      options=tuple(PublishedOption.of(h, h["metric"]) for h in allowed))
 
     if len(allowed) != 1:
@@ -1182,7 +1187,7 @@ async def _semantic_route(session: Any, cards: Sequence[Mapping[str, Any]], text
             return None
         problems.append("还有未确认的查询条件，请明确对象、日期和指标口径")
     if problems:
-        return clarify("；".join(dict.fromkeys(problems)))
+        return clarify("；".join(dict.fromkeys(problems)), model.time)
     try:
         pinned = await derive.read_pinned(session, chosen["workflow_id"], chosen["version"], chosen["card_id"])
         selected = derive.select_pinned(pinned, metric_ids=[chosen["metric_id"]])

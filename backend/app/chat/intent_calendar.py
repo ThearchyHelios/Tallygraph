@@ -1,10 +1,39 @@
 """Check a model's calendar quotes against the full question and the business day."""
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 import re
+from typing import TYPE_CHECKING
 
 from app.chat.period import Period, period_reply, resolve_period, without_period
+
+if TYPE_CHECKING:
+    from app.chat.intent import Reading
+    from app.ledger.semantic import TimeBinding
+
+
+def published_wording(question: str, reading: Reading, binding: TimeBinding, today: date) -> str | None:
+    """Restate one verified day/month for the original published parameter binder."""
+    from app.chat.intent import wording
+
+    quote = reading.date_text
+    if reading.kind != "lookup" or reading.group or len(reading.metrics) > 1 or not quote:
+        return None
+    window = verify_calendar(question, today, date_text=quote)
+    if not window or not window.start or not window.end or window.grain not in (None, "total"):
+        return None
+    if window.start == window.end and "day" in binding.periods:
+        # On the first day of a week, month, or year, a partial period can look like a single day.
+        if re.search(r"(?:周|星期|礼拜|月|季|年度?|季度)(?:至今)?$", quote):
+            return None
+        stamp = window.start.isoformat()
+    elif ("month" in binding.periods and window.start.day == 1 and window.start.month == window.end.month
+          and window.start.year == window.end.year and (window.end + timedelta(days=1)).day == 1):
+        stamp = window.start.isoformat()[:7]
+    else:
+        return None
+    # Leave every non-calendar constraint for semantic.bind and the exact-name check.
+    return wording(question.replace(quote, " " + stamp + " ", 1))
 
 
 def verify_calendar(question: str, today: date, *, date_text: str = "", grain_text: str = "",

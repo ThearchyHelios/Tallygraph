@@ -583,7 +583,7 @@ class ChatTurnExecution(runtime.JobRun):
 
         from dataclasses import replace
 
-        from app.api.copilot import GenerateIn, _auto_answer
+        from app.api.copilot import GenerateIn, _auto_answer, _read_published
         from app.chat.metric_choice import Choice
 
         # Fixed definitions match only the business question, never retry
@@ -597,6 +597,14 @@ class ChatTurnExecution(runtime.JobRun):
                 payload, selected=subject.selected, pending=subject.candidates,
                 anchor_ms=self.request.get("anchor_ms") if subject.published_selected else None,
             )
+            ops, reading, usage = await _read_published(
+                payload, ops, selected=subject.selected, pending=subject.candidates,
+                anchor_ms=self.request.get("anchor_ms"),
+            )
+            if usage.get("calls"):
+                await self.add_usage("copilot", usage)
+            if reading:
+                await self.save(meta={"intent": {"kind": reading.kind}})
         except HTTPException as exc:
             driver.refusal = exc
             driver.turn.path = "build_failed"
