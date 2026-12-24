@@ -26,6 +26,7 @@ from typing import Any
 from sqlalchemy import delete, desc, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.cluster.workloads import admit
 from app.db.base import SessionLocal, current_owner, new_id, utcnow
 from app.db.models_monitoring import (
     MetricCascadeProgress,
@@ -237,6 +238,7 @@ async def _record_blocked_gate_observation(
     }
 
 
+@admit("check")
 async def execute_watch_check(
     session: AsyncSession,
     *,
@@ -961,6 +963,7 @@ async def claim_pending_observations(
     return claimed_ids
 
 
+@admit("diagnosis")
 async def process_claimed_observation(
     session: AsyncSession,
     observation_id: str,

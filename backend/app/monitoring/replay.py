@@ -19,6 +19,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.cluster.workloads import admit
 from app.data.engine import QueryLimits, run_query
 from app.data.semantic_metrics import compile_metric_sql
 from app.db.models import DataSource
@@ -193,6 +194,7 @@ async def _replay_single_subject(
     }
 
 
+@admit("replay")
 async def run_watch_replay(
     session: AsyncSession,
     *,

@@ -18,6 +18,7 @@ import uuid
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import app.harness  # noqa: F401
+from app.cluster.workloads import admit
 from app.data.engine import QueryLimits, run_query
 from app.data.request_budget import SourceRequestLimitExceeded
 from app.data.entities import list_entities
@@ -139,6 +140,11 @@ async def execute_metric_diagnosis(
     req: DiagnosisRequest,
 ) -> dict[str, Any]:
     """Execute the full single-shot check or autonomous attribution and seal an auditable Run."""
+    async with admit("check" if req.mode == "check" else "diagnosis"):
+        return await _diagnose(session, req)
+
+
+async def _diagnose(session: AsyncSession, req: DiagnosisRequest) -> dict[str, Any]:
     from agentlab_harness.agent import _render_governed_attribution_draft
     from agentlab_harness.attribution import run_autonomous_attribution
     from agentlab_harness.config import load_config

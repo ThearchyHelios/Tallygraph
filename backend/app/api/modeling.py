@@ -51,6 +51,7 @@ from app.modeling.publisher import (
     resolve_modeling_role,
     rollback_publish_snapshot,
 )
+from app.cluster.workloads import admit
 from app.modeling.questions import resolve_modeling_question
 from app.modeling.transactions import sqlite_busy
 from app.modeling.verifier import verify_workspace_candidates
@@ -68,6 +69,12 @@ async def _modeling_errors() -> AsyncIterator[None]:
         raise CodedHTTPException(
             503, "建模应用库正在处理其他写入。请稍后刷新，确认保存状态后重试。", "modeling_database_busy",
         ) from None
+
+
+async def _model_capacity() -> AsyncIterator[None]:
+    # Queue before opening the session or taking a workspace write lock.
+    async with admit("model"):
+        yield
 
 
 router = APIRouter(prefix="/api/modeling", tags=["modeling"], dependencies=[Depends(_modeling_errors)])
@@ -386,7 +393,7 @@ async def api_get_modeling_workspace(
     return detail
 
 
-@router.post("/workspaces/{workspace_id}/documents", status_code=201)
+@router.post("/workspaces/{workspace_id}/documents", status_code=201, dependencies=[Depends(_model_capacity)])
 async def api_add_modeling_document(
     workspace_id: str,
     payload: SourceDocAddIn,
@@ -415,7 +422,7 @@ async def api_add_modeling_document(
         raise CodedHTTPException(422, str(exc), exc.code) from None
 
 
-@router.post("/workspaces/{workspace_id}/documents/upload", status_code=201)
+@router.post("/workspaces/{workspace_id}/documents/upload", status_code=201, dependencies=[Depends(_model_capacity)])
 async def api_upload_modeling_document(
     workspace_id: str,
     file: UploadFile = File(...),
@@ -455,7 +462,7 @@ async def api_upload_modeling_document(
 # ---------------------------------------------------------------------------
 
 
-@router.post("/workspaces/{workspace_id}/analyze")
+@router.post("/workspaces/{workspace_id}/analyze", dependencies=[Depends(_model_capacity)])
 async def api_analyze_modeling_workspace(
     workspace_id: str,
     session: AsyncSession = Depends(get_session),
@@ -476,7 +483,7 @@ async def api_analyze_modeling_workspace(
     return detail
 
 
-@router.put("/workspaces/{workspace_id}/field-mappings")
+@router.put("/workspaces/{workspace_id}/field-mappings", dependencies=[Depends(_model_capacity)])
 async def api_save_modeling_field_mappings(
     workspace_id: str,
     payload: FieldMappingsIn,
@@ -508,7 +515,7 @@ async def api_save_modeling_field_mappings(
     return detail
 
 
-@router.post("/workspaces/{workspace_id}/verify")
+@router.post("/workspaces/{workspace_id}/verify", dependencies=[Depends(_model_capacity)])
 async def api_verify_modeling_workspace(
     workspace_id: str,
     payload: VerifyCandidatesIn,
@@ -529,7 +536,7 @@ async def api_verify_modeling_workspace(
         raise CodedHTTPException(404, str(exc), "workspace_not_found") from None
 
 
-@router.post("/workspaces/{workspace_id}/questions/{question_id}/resolve")
+@router.post("/workspaces/{workspace_id}/questions/{question_id}/resolve", dependencies=[Depends(_model_capacity)])
 async def api_resolve_modeling_question(
     workspace_id: str,
     question_id: str,
@@ -628,7 +635,7 @@ async def api_patch_modeling_candidate(
 # ---------------------------------------------------------------------------
 
 
-@router.post("/workspaces/{workspace_id}/impact-preview")
+@router.post("/workspaces/{workspace_id}/impact-preview", dependencies=[Depends(_model_capacity)])
 async def api_preview_modeling_impact(
     workspace_id: str,
     payload: ImpactPreviewIn,
@@ -649,7 +656,7 @@ async def api_preview_modeling_impact(
         raise CodedHTTPException(404, str(exc), "workspace_not_found") from None
 
 
-@router.post("/workspaces/{workspace_id}/publish")
+@router.post("/workspaces/{workspace_id}/publish", dependencies=[Depends(_model_capacity)])
 async def api_publish_modeling_workspace(
     workspace_id: str,
     payload: PublishIn,
@@ -754,7 +761,7 @@ async def api_create_watch_draft_from_modeling(
 # ---------------------------------------------------------------------------
 
 
-@router.post("/workspaces/{workspace_id}/reimport-v2")
+@router.post("/workspaces/{workspace_id}/reimport-v2", dependencies=[Depends(_model_capacity)])
 async def api_reimport_v2_spec(
     workspace_id: str,
     payload: ReimportV2In,
@@ -784,7 +791,7 @@ async def api_reimport_v2_spec(
         raise CodedHTTPException(422, str(exc), exc.code) from None
 
 
-@router.post("/workspaces/{workspace_id}/v2-diff/apply")
+@router.post("/workspaces/{workspace_id}/v2-diff/apply", dependencies=[Depends(_model_capacity)])
 async def api_apply_v2_diff(
     workspace_id: str,
     payload: V2DiffApplyIn,
@@ -813,7 +820,7 @@ async def api_apply_v2_diff(
         raise CodedHTTPException(422, str(exc), exc.code) from None
 
 
-@router.post("/workspaces/{workspace_id}/maintenance/scan")
+@router.post("/workspaces/{workspace_id}/maintenance/scan", dependencies=[Depends(_model_capacity)])
 async def api_scan_maintenance_drift(
     workspace_id: str,
     payload: MaintenanceScanIn,
@@ -850,7 +857,7 @@ async def api_get_review_case_memory(
     return {"items": cases, "total": len(cases)}
 
 
-@router.post("/demo/seed")
+@router.post("/demo/seed", dependencies=[Depends(_model_capacity)])
 async def api_seed_modeling_demo_workspace(
     session: AsyncSession = Depends(get_session),
     x_actor: str | None = Header(default=None),

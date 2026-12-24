@@ -13,6 +13,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.api import deps
 from app.auth.sessions import groups_of
+from app.cluster.workloads import admit
 from app.core.coded import CodedHTTPException
 from app.db import base
 from app.db.base import new_id, utcnow
@@ -420,6 +421,7 @@ async def process(jid, token):
     return await finish(jid, token, "limited", reason)
 
 
+@admit("diagnosis")
 async def advance(jid, *, recovering=False):
     token = await claim(jid, recovering=recovering)
     return bool(token and await process(jid, token))
