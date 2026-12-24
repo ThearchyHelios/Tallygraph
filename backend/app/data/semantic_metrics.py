@@ -1585,6 +1585,16 @@ def _dimension_entities(
     return resolved
 
 
+def supports_period_order(metric: SemanticMetric) -> bool:
+    """A custom grouped template must expose an ordering slot for bounded history."""
+    template = metric.sql_template or ""
+    if metric.calc_mode != "sql_template" or not template:
+        return True
+    if metric.sql_expression and not metric.sql_expression.startswith("[多表模板]") and not _SLOT_TOKEN_RE.search(template):
+        return True
+    return bool(_ORDER_BY_SLOT_RE.search(template))
+
+
 def compile_metric_sql(
     metric: Mapping[str, Any] | SemanticMetric,
     *,
@@ -1599,6 +1609,7 @@ def compile_metric_sql(
     compare_mode: str = "none",
     limit: int = 200,
     include_text_timestamps: bool = False,
+    latest_periods_first: bool = False,
 ) -> tuple[str, list[dict[str, Any]]]:
     """把语义指标卡片（单表表达式或多表参数化 SQL 模板）与动态查询条件编译为单条确定性只读 SELECT 语句。
 
@@ -1674,15 +1685,15 @@ def compile_metric_sql(
             )
             dim_selects.append(f"{q_date} AS {time_col_alias}" if bare_date_lower != "stat_date" else q_date)
             group_exprs.append(q_date)
-            order_parts.append("1 ASC")
-            tpl_order_parts.append(f"{q_date} ASC")
         else:
             d_expr = _date_expr_for_grain(q_date, grain, kind, temporal_kind=date_temporal_kind)
             time_col_alias = _quote_ident("period", kind, is_alias=True)
             dim_selects.append(f"{d_expr} AS {time_col_alias}")
             group_exprs.append(d_expr)
-            order_parts.append("1 ASC")
-            tpl_order_parts.append(f"{d_expr} ASC")
+        # Bound history reads from the latest period. Other queries retain chronological order.
+        direction = "DESC" if latest_periods_first else "ASC"
+        order_parts.append(f"1 {direction}")
+        tpl_order_parts.append(f"{group_exprs[0]} {direction}")
 
     selected_dims: list[Mapping[str, Any]] = []
     for raw_g in group_by or []:

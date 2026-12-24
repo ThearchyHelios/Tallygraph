@@ -234,6 +234,8 @@ export interface MetricMonitoringContext {
   unit: string
   default_time_grain: string
   has_data: boolean
+  published_timezone?: string | null
+  history_status?: 'unavailable' | 'limited' | 'complete'
   date_range: {
     min_date: string | null
     max_date: string | null

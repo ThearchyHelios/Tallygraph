@@ -26,7 +26,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.data.engine import QueryLimits, masked_columns, run_query
 from app.data.entities import list_entities
 from app.data.names import name_key
-from app.data.semantic_metrics import MetricNotFound, compile_metric_sql, get_metric
+from app.data.semantic_metrics import compile_metric_sql, supports_period_order
+from app.semantics.execution import execution_access, live_metrics
+from app.semantics.publication import published_context
 from app.db.models import DataSource
 from app.db.models_metrics import SemanticMetric
 from app.db.models_monitoring import MetricWatch
@@ -656,21 +658,10 @@ async def discover_metric_context(
     filters: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Dynamically resolve settled date range, watermark, and searchable authorized business objects."""
-    try:
-        metric = await get_metric(session, metric_key)
-    except MetricNotFound as exc:
-        raise ValueError(f"找不到受管语义指标「{metric_key}」") from exc
-
-    source = await session.get(DataSource, metric.source_id)
-    if source is None or not source.enabled:
-        raise ValueError(f"指标「{metric_key}」所属数据源不可用")
-
-    await authorize_diagnosis_access(
-        session,
-        metric=metric,
-        principal=principal,
-        require_explicit_when_auth_on=False,
-    )
+    _, _, permitted = await execution_access(session, principal, require_explicit=False)
+    binding = (await live_metrics(session, [metric_key], permitted_source_ids=permitted))[metric_key]
+    metric, source = binding.metric, binding.source
+    context = await published_context(session, metric)
 
     all_ents = await list_entities(session)
     masked = {name_key(c) for c in masked_columns(source.options)}
@@ -686,6 +677,7 @@ async def discover_metric_context(
 
     # 1. Dynamic available date range & settled watermark from actual datasource
     periods: list[str] = []
+    history_status = "unavailable"
     if metric.date_column:
         try:
             sql_dates, _ = compile_metric_sql(
@@ -695,15 +687,20 @@ async def discover_metric_context(
                 group_by_date=True,
                 time_grain=metric.default_time_grain or "day",
                 filters=eff_filters or None,
-                limit=500,
+                latest_periods_first=True,
+                limit=501,  # One extra row distinguishes a full 500-period history from a partial read.
             )
             res_d = await run_query(source, sql_dates, limits=QueryLimits(timeout_seconds=12, max_rows=500))
+            if res_d.truncated and not supports_period_order(metric):
+                raise ValueError("无法核对自定义模板返回的是最近的业务周期。")
+            history_status = "limited" if res_d.truncated else "complete"
             for r in res_d.rows or []:
                 if r and r[0] is not None:
                     p = str(r[0]).strip()
                     if p:
                         periods.append(p)
         except Exception:  # noqa: BLE001
+            history_status = "unavailable"
             periods = []
     periods = sorted(set(periods))
     has_data = bool(periods)
@@ -835,6 +832,8 @@ async def discover_metric_context(
         "unit": str(metric.unit or ""),
         "default_time_grain": str(metric.default_time_grain or "day"),
         "has_data": has_data,
+        "published_timezone": context.get("timezone"),
+        "history_status": history_status,
         "date_range": {
             "min_date": min_date,
             "max_date": max_date,
@@ -848,7 +847,8 @@ async def discover_metric_context(
         "dimensions": dims_out,
         "composite_objects": composite_objects,
         "same_name_child_codes": same_name_codes,
-        "empty_hint": None if has_data else "当前指标在已授权数据源中暂无可用历史数据，请先检查数据入库或核对筛选条件。",
+        "empty_hint": (None if has_data else "暂时无法核对历史数据，请稍后重试。" if history_status == "unavailable"
+                       else "当前指标在已授权数据源中暂无可用历史数据，请先检查数据入库或核对筛选条件。"),
     }
 
 
