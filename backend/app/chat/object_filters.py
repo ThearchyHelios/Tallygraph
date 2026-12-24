@@ -58,6 +58,14 @@ def _members(entity, source):
                 yield str(term), str(member["value"])
 
 
+def mentions_member(phrase, metric, entities, source):
+    text = _normalize(phrase)
+    return any(_normalize(term) in text
+               for dim in metric.dimensions or [] if not dim.get("contribution_only")
+               for entity in _entities(metric, dim, entities, source)
+               for term, _ in _members(entity, source) if _normalize(term))
+
+
 # A code is an equality operand, never a range, arithmetic expression or a list.
 _CODE = re.compile(r"(?<![a-z0-9_])(?:[a-z]+[-_]?)?\d+[a-z0-9]*(?![a-z0-9_])")
 

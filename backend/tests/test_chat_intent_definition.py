@@ -54,3 +54,18 @@ async def test_confirmation_does_not_hide_an_extra_scope(daily_objects, monkeypa
     await _assert_asked(first)
     assert "夜班" in first["answer"]
     await _assert_asked(await ask(metric, follow=True))
+
+
+@pytest.mark.parametrize("daily_objects", [SCENES[1]], indirect=True)
+async def test_misquoted_paraphrase_cannot_swallow_an_existing_business_member(daily_objects, monkeypatch):
+    ask, _, metric, _ = daily_objects
+
+    async def read(*args, **kwargs):
+        return intent.Reading(kind="lookup", metrics=[metric], metric_text="高新城实际收到的钱",
+                              date_text="12月22日"), {}
+
+    monkeypatch.setattr(intent, "read", read)
+    first = await ask("12月22日高新城实际收到的钱？")
+    await _assert_asked(first)
+    assert not first["meta"]["asked"]["options"]
+    assert "高新城" in first["answer"] and "对象" in first["answer"]

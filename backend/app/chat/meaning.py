@@ -187,6 +187,29 @@ def normalize_query_args(tool: Any, args: dict[str, Any]) -> dict[str, Any]:
     return args
 
 
+def metric_calls(run: Any) -> list[dict[str, Any]]:
+    """Materialize an already confirmed read. Live grants are still checked by metric_query."""
+    from app.engine.runner import RUN_OPTIONS_KEY
+    from app.semantics.execution import BINDINGS
+
+    options = (getattr(run, "extra", None) or {}).get(RUN_OPTIONS_KEY) or {}
+    scope = options.get(OPTION) or {}
+    receipts = options.get(BINDINGS) or {}
+    if not (receipts and options.get("metric_question") and bound(scope) and scope.get("grain")):
+        return []
+    members = scope.get("metrics") or [scope]
+    if len(members) != len(receipts) or {m.get("metric_key") for m in members} != set(receipts):
+        return []
+    calls = []
+    for item in members:
+        receipt = receipts[item["metric_key"]]
+        if any(not item.get(k) or item[k] != receipt.get(k) for k in ("metric_id", "metric_version")):
+            return []
+        params = metric_parameters({**scope, **item})
+        calls.append({"name": "metric_query", "id": f"confirmed-{len(calls) + 1}", "args": params})
+    return calls
+
+
 def run_scope(run: Any) -> dict[str, Any]:
     from app.engine.runner import RUN_OPTIONS_KEY
 

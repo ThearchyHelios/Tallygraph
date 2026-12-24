@@ -153,6 +153,10 @@ def investigation_lookup(question: str, choice: Choice) -> str | None:
     extra = _remainder(question, choice.metric, choice.explicit_source)
     if not has_attribution_intent(extra) and "为何" not in extra:
         return None
+    return strip_investigation(extra)
+
+
+def strip_investigation(extra: str) -> str:
     return re.sub(
         r"为什么会?|为何会?|怎么回事|主要原因|什么原因|原因|根因|归因|导致|分析|排查|解释|下钻|异动|"
         r"突然|暴跌|突增|激增|下滑|下跌|下降|减少|上涨|上升|增加|变化|波动|变动|出现|发生|了(?=[?。!]|$)",
@@ -234,8 +238,9 @@ async def segment(session: AsyncSession, question: str, metric: SemanticMetric, 
     source = await session.get(DataSource, metric.source_id)
     if not source or not source.enabled:
         return {}, UNAVAILABLE
+    entities = await list_entities(session)
     selected, remaining, ambiguous = object_filters.resolve(
-        question, text, metric, dims, await list_entities(session), source, proposed)
+        question, text, metric, dims, entities, source, proposed)
     if ambiguous:
         if ambiguities is not None:
             ambiguities.append(ambiguous)
@@ -251,7 +256,12 @@ async def segment(session: AsyncSession, question: str, metric: SemanticMetric, 
             term = _normalize(raw)
             dim = _normalize(labels[key])
             if actual not in (term, term + dim, dim + term) and term not in (actual + dim, dim + actual):
-                return {}, f"「{name}」的筛选范围存在冲突，请确认对象名称或编号。"
+                # A registered alias can differ completely from the canonical ID.
+                # Resolve the literal independently on this same dimension and source.
+                dimension = next(d for d in dims if d["key"] == key)
+                checked, rest, conflict = object_filters.resolve(raw, term, metric, [dimension], entities, source)
+                if conflict or rest.strip() or checked != {key: selected[key]}:
+                    return {}, f"「{name}」的筛选范围存在冲突，请确认对象名称或编号。"
     if _REQUEST_WORDS.sub("", remaining):
         labels = "、".join(filter(None, (object_filters.label(d) for d in dims)))
         hint = f"可按{labels}筛选，请核对对象名称或编号。" if labels else "请核对对象名称或编号。"

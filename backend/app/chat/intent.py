@@ -84,10 +84,29 @@ async def read(question, sources, day, *, context=None):
     return result, usage
 
 
-def route(reading, depth, *, automatic):
+def route(reading, depth, *, automatic, question=""):
+    # A word such as "预测" can be part of a literal, authorized measure.
+    # Keep deep analysis for cues outside those exact spans.
+    if automatic and reading and depth == "deep" and reading.kind in {"lookup", "trend", "definition"}:
+        from app.chat.router import classify_question_depth
+
+        remaining = _normalize(question)
+        for name in sorted(reading.metrics, key=len, reverse=True):
+            for match in reversed(list(_occurrences(remaining, name))):
+                remaining = remaining[:match.start()] + " " + remaining[match.end():]
+        if remaining != _normalize(question) and classify_question_depth(remaining, requested_depth="auto")[0] == "fast":
+            return "fast", None
     if automatic and reading and reading.kind in DEEP and reading.cue:
         return "deep", f"问题涉及{DEEP[reading.kind]}，已选择深度分析"
     return depth, None
+
+
+def analysis_hint(reading):
+    # Only server-owned text can cross into instructions for the answer model.
+    if reading and reading.cue and reading.kind in DEEP:
+        return (f"\n问题可能涉及{DEEP[reading.kind]}。核对原话中的对象、口径和时间。"
+                "保留全部限制条件，区分实测结果、推测和建议，缺少必要证据时说明还需要什么。")
+    return ""
 
 
 def wording(question):
@@ -142,6 +161,7 @@ def apply(reading, subject, choice):
     quoted = reading.date_text if verified and p.start == p.end and values else ""
     return replace(subject, period=p, object_values=values, object_date_text=quoted, intent_kind=reading.kind)
 
+
 def _phrase(reading, question):
     if reading.metric_text:
         return reading.metric_text
@@ -181,6 +201,15 @@ async def proposal(session, reading, subject, sources):
         return None
     if any(v and v in phrase for m in matches for v in object_filters.spoken_labels(m.dimensions or []).values()):
         return None
+    # Do not let a paraphrase absorb an object the reader omitted from filters.
+    from app.data.entities import list_entities
+    from app.db.models import DataSource
+
+    entities = await list_entities(session)
+    for metric in matches:
+        source = await session.get(DataSource, metric.source_id)
+        if source and object_filters.mentions_member(phrase, metric, entities, source):
+            return subject, f"「{phrase}」可能同时包含筛选对象和指标，请分别写明对象和要查询的指标，例如「{name}」。"
     # Re-run ordinary resolution so same-name versions and stale grants are still handled there.
     query = subject.question.replace(phrase, name, 1)
     choice = await metric_choice.choose(session, query, sources)

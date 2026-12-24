@@ -814,14 +814,26 @@ async def run_agent(state: GraphState, ctx: NodeContext) -> dict[str, Any]:
     investigation_rounds = 0
     investigation_question = "\n".join(message_text(m) for m in messages if isinstance(m, HumanMessage))
 
+    # The business reader already chose these exact, versioned reads. Feed the
+    # plan through the ordinary schema, approval, budget, replay and evidence path.
+    # Only the subsequent answer is a model call. No new tools during that answer.
+    planned = (meaning.metric_calls(ctx.run)
+               if inline_evidence and parallel_tools and "metric_query" in tool_map else [])
     for step in range(max_steps):
-        response = await llm_step(step, messages)
-        if guard:
-            guard.observe(response, messages)
-        messages.append(response)
-        _count(response)
-
-        tool_calls = getattr(response, "tool_calls", None) or []
+        if planned and step == 0:
+            tool_calls = planned
+            await once(ctx, EventType.LOG, level="info", code="confirmed_metrics",
+                       message=f"按已核对的范围查询 {len(planned)} 项指标")
+            # Tool responses need an assistant request in the provider protocol.
+            # This server-authored request has no model event, tokens or charge.
+            messages.append(AIMessage(content="", tool_calls=planned))
+        else:
+            response = await settle_step(messages) if planned else await llm_step(step, messages)
+            if guard:
+                guard.observe(response, messages)
+            messages.append(response)
+            _count(response)
+            tool_calls = [] if planned else getattr(response, "tool_calls", None) or []
         if not tool_calls:
             final_text = message_text(response)
             if snippet := leaked_markup(final_text):
@@ -836,7 +848,7 @@ async def run_agent(state: GraphState, ctx: NodeContext) -> dict[str, Any]:
                 final_text = ""
                 continue
             investigation = assess_investigation(scope, investigation_question, investigation_policy)
-            if (investigation["active"] and investigation["status"] != "complete"
+            if (not planned and investigation["active"] and investigation["status"] != "complete"
                     and investigation_rounds < investigation_policy.max_rounds and step < max_steps - 1):
                 investigation_rounds += 1
                 messages.append(HumanMessage(content=(

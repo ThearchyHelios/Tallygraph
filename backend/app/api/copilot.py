@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -492,6 +492,7 @@ def node_reference(*, analysis_tools: bool = True, ontology_tools: bool = True) 
 
 
 class GenerateIn(BaseModel):
+    _analysis_kind: str = PrivateAttr(default="")
     instruction: str = Field(min_length=1, description="用自然语言描述想要的工作流")
     base_graph: dict[str, Any] | None = Field(default=None, description="在现有图上修改时传入")
     provider: str | None = None
@@ -2565,7 +2566,7 @@ async def answer_ops(payload: GenerateIn, *, catalog_view: Any = None, analysis_
         if payload.intent == "answer":
             from app.chat.router import is_decision_intent
 
-            if is_decision_intent(_question_of(payload)):
+            if payload._analysis_kind == "decision" or is_decision_intent(_question_of(payload)):
                 deep_grounding_note += (
                     "\n\n【检测到企业规范性决策意图】\n"
                     "当前问题涉及多方案权衡、定价/预算分配、容量规划或行动建议。请在 agent 节点的 tools 中额外绑定 "

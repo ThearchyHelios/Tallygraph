@@ -243,6 +243,8 @@ async def inspect_turn_attribution_context(
 
     meta = dict(turn_meta(turn) or {})
     run_id = turn_run_id(turn)
+    reading = meta.get("intent")
+    kind = reading.get("kind") if isinstance(reading, Mapping) else None
     ev_cat, snaps = await _collect_turn_query_evidence(session, turn=turn)
     pending_top = await count_pending_topology(session)
 
@@ -305,7 +307,7 @@ async def inspect_turn_attribution_context(
     suggest_attribution = bool(
         matched_metric is not None
         and not saved_trees
-        and (anomaly_hint is not None or has_attribution_intent(str(getattr(turn, "question", "") or "")))
+        and (anomaly_hint is not None or kind == "diagnose" or has_attribution_intent(str(getattr(turn, "question", "") or "")))
     )
 
     # 收集本轮问数直接调用 decision_evaluate 产出的决策快照（decision_snapshot）
@@ -364,9 +366,9 @@ async def inspect_turn_attribution_context(
 
     q_text = str(getattr(turn, "question", "") or "")
     a_text = str(getattr(turn, "answer", "") or "")
-    suggest_decision = bool(is_decision_intent(q_text))
+    suggest_decision = kind == "decision" or is_decision_intent(q_text)
     has_forecast = bool(
-        any(kw in q_text for kw in ("预测", "预计", "趋势", "展望", "下个月", "下季度", "未来"))
+        (kind == "forecast" or any(kw in q_text for kw in ("预测", "预计", "趋势", "展望", "下个月", "下季度", "未来")))
         and (
             len(ev_cat) > 0
             or any(kw in a_text for kw in ("预测", "P10", "P50", "P90", "置信区间", "预测区间", "预测值"))

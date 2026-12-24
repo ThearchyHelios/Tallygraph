@@ -47,7 +47,8 @@ async def daily_objects(iso_env, request, monkeypatch):
         "key": "location", "label": label,
         "bindings": [dict(source_id=sid, source_name="daily_reports", table_name="facts",
                           column_name="location", status="confirmed")],
-        "members": [dict(value=code, label=code + label, source_codes={"daily_reports": physical})
+        "members": [dict(value=code, label=code + label, aliases=["高新城"] if code == "1050" else ["新城"],
+                         source_codes={"daily_reports": physical})
                     for code, physical in [("1050", "L_A"), ("1051", "L_B")]],
     })
     assert created.status_code == 201, created.text
@@ -83,7 +84,7 @@ async def daily_objects(iso_env, request, monkeypatch):
         async with _team(session, "daily_readers") as (reader, *_):
             cid = None
 
-            async def ask(question, *, as_of="2026-12-24", follow=False):
+            async def ask(question, *, as_of="2026-12-24", follow=False, mode="auto"):
                 nonlocal cid
                 now = datetime.fromisoformat(as_of + "T12:00:00+08:00").timestamp()
                 monkeypatch.setattr(job, "time", SimpleNamespace(time=lambda: now, monotonic=time.monotonic))
@@ -92,7 +93,18 @@ async def daily_objects(iso_env, request, monkeypatch):
                     assert conversation.is_success, conversation.text
                     cid = conversation.json()["id"]
                 assert cid is not None
-                return await _ask(reader, cid, [sid], question)
+                if mode == "auto":
+                    return await _ask(reader, cid, [sid], question)
+                from tests.test_chat_turns import _ask as start_turn, _done
+
+                assert mode in ("fast", "deep")
+                tid = await start_turn(reader, cid, question, datasource_ids=[sid], depth=mode, auto_route=False)
+                assert (await _done(tid)).status == "succeeded"
+                response = await reader.get(f"/api/chat/turns/{tid}")
+                assert response.status_code == 200, response.text
+                turn = response.json()["turn"]
+                assert turn["question"] == question and turn["status"] == "done", turn["error"]
+                return turn
             yield ask, label, term, expected
     finally:
         await job.shutdown()
