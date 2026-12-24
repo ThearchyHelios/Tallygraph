@@ -78,8 +78,6 @@ def read(question: str, today: date) -> Plan | None:
     if direct and b[0] in {"前一天", "前一日", "前1天", "前1日"} and grain == "day":
         if left.start == date.min:
             return None
-        if left.start == date.min:
-            return None
         right = period.Period(left.start - _DAY, left.start - _DAY)
     elif right.reason or not right.start or not right.end or _grain(b, right) != grain:
         return None

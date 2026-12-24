@@ -14,6 +14,7 @@ if TYPE_CHECKING:
 
 def published_wording(question: str, reading: Reading, binding: TimeBinding, today: date) -> str | None:
     """Restate one verified day/month for the original published parameter binder."""
+    from app.chat import period
     from app.chat.intent import wording
 
     quote = reading.date_text
@@ -22,10 +23,14 @@ def published_wording(question: str, reading: Reading, binding: TimeBinding, tod
     window = verify_calendar(question, today, date_text=quote)
     if not window or not window.start or not window.end or window.grain not in (None, "total"):
         return None
-    if window.start == window.end and "day" in binding.periods:
-        # On the first day of a week, month, or year, a partial period can look like a single day.
-        if re.search(r"(?:周|星期|礼拜|月|季|年度?|季度)(?:至今)?$", quote):
+    # On Monday a week to date can look like one day. On January 31 both a
+    # quarter and a year to date can look like one month. Keep the requested unit.
+    for token in period._TOKEN.finditer(period._normalize(quote)):
+        if (token["week"] and not token["weekday"] or token["year"] and not token["month"]
+                or token["kind"] and not token["relative_day"]
+                and (token["kind"] != "月" or window.start == window.end)):
             return None
+    if window.start == window.end and "day" in binding.periods:
         stamp = window.start.isoformat()
     elif ("month" in binding.periods and window.start.day == 1 and window.start.month == window.end.month
           and window.start.year == window.end.year and (window.end + timedelta(days=1)).day == 1):

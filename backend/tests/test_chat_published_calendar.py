@@ -29,6 +29,8 @@ from tests.watch_browser_provider import configure_watch_provider
 
 CASES = [("实收金额", "SUM(paid)", 15, 895), ("已解决工单数", "COUNT(*)", 1, 4),
          ("活跃会员数", "COUNT(DISTINCT party)", 1, 2)]
+PARTIAL_PERIODS = {"本周的": "2026-06-01", "本月的": "2026-06-01",
+                   "本季度的": "2026-01-31", "今年的": "2026-01-31"}
 
 
 @pytest.fixture
@@ -65,7 +67,7 @@ async def assistant(monkeypatch):
                 await session.commit()
     else:
         async def read(question, sources, today):
-            quote = "上个月" if "上个月" in question else "9月30日"
+            quote = next((term for term in (*PARTIAL_PERIODS, "上个月") if term in question), "9月30日")
             return intent.Reading(kind="lookup", date_text=quote), {}
         monkeypatch.setattr(intent, "read", read)
         yield None
@@ -117,6 +119,23 @@ async def test_streaming_answer_reuses_the_calendar_once_and_preserves_filter_wo
             reply = (await _ops(text))[0]
             assert reply["op"] == "reply" and reply["route"]["mode"] == "clarify"
         assert await runs_total() == before
+
+
+@pytest.mark.parametrize("issued", CASES, indirect=True, ids=["retail", "support", "subscriptions"])
+@pytest.mark.parametrize("quote", PARTIAL_PERIODS)
+async def test_an_incomplete_period_is_not_a_day_or_month_even_if_dates_coincide(
+    issued, assistant, monkeypatch, quote,
+):
+    anchor = datetime.fromisoformat(PARTIAL_PERIODS[quote] + "T09:00:00+08:00")
+    monkeypatch.setattr(semantic, "now", lambda: anchor)
+    before = await runs_total()
+    with _acting("uma"):
+        reply, *extra = await _ops(f"劳驾，帮我瞧瞧{quote}{issued.name}，到底是多少呀？")
+    assert reply["op"] == "reply" and reply["route"]["mode"] == "clarify"
+    assert await runs_total() == before
+    if assistant:
+        usage, = extra
+        assert usage["op"] == "usage" and usage["calls"] == 1 and usage["output_tokens"] > 0
 
 
 @pytest.mark.parametrize("issued", [CASES[0]], indirect=True)
