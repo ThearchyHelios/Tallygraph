@@ -106,6 +106,7 @@ async def test_source_executor_and_permission_loss_before_dispatch(watch_source)
     from app.data.engine import engines
     from app.db.models import DataSource
     from app.monitoring.replay import fetch_metric_series
+    from app.semantics.execution import AccessDenied, live_metrics
 
     session, _, sid, key = watch_source
     rid = await account(session, max_queries=4)
@@ -117,7 +118,9 @@ async def test_source_executor_and_permission_loss_before_dispatch(watch_source)
 
     async def query():
         async with SessionLocal() as db:
-            return await fetch_metric_series(db, metric_key=key, scope={"factory_code": "F01", "line_code": "L01"},
+            bound = (await live_metrics(db, [key], permitted_source_ids={sid}))[key]
+            return await fetch_metric_series(metric=bound.metric, source=bound.source,
+                                             scope={"factory_code": "F01", "line_code": "L01"},
                                              grain="day", date_from="2026-11-23", date_to="2026-11-30", entities=[])
 
     checks = []
@@ -134,6 +137,9 @@ async def test_source_executor_and_permission_loss_before_dispatch(watch_source)
     try:
         with pytest.raises(PermissionError):
             await meter.call("verify_metric", "revoked", query, sources=2, authorize=revoked)
+        async with SessionLocal() as db:
+            with pytest.raises(AccessDenied):
+                await live_metrics(db, [key], permitted_source_ids=set())
         assert not observed
         await meter.call("verify_metric", "allowed", query, sources=2)
         assert (await meter.usage())["source_requests"] == len(observed) == 1
