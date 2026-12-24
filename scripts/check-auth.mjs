@@ -141,6 +141,15 @@ async function open(state) {
     }
     // 模拟登录没有真实会话。外壳轮询也必须使用同一身份，否则真实服务的 401 会触发反复跳转。
     // 个人工作台与账户使用同一模拟会话，避免把两项读取发给没有该浏览器会话的宿主服务。
+    if (p.startsWith('/api/work/')) return route.fulfill({
+      json: {
+        items: p === '/api/work/inbox'
+          ? [{title:TASK.title, to:'/apps/inbox/' + TASK.id, action:'办理', detail:TASK.app_name, due:null}]
+          : [],
+        next_cursor: null,
+        no_watches: p === '/api/work/incidents',
+      },
+    })
     if (p === '/api/monitoring/briefing') return route.fulfill({
       json: { summary_counts: { total_watches: 0, open_incident_count: 0, pending_review_count: 0 }, top_incidents: [] },
     })
@@ -218,9 +227,9 @@ await section('身份服务临时失败：保留原页面，确认权限前不�
   check('恢复后留在原工作台，能处理本人待办', new URL(page.url()).pathname === '/work'
     && await page.locator('main a[href="/apps/inbox/task_x"]').waitFor({ timeout: 6000 }).then(() => true, () => false))
   await page.getByText('还没有跟踪任务。可先新建监控，核对规则后再启用。', {exact:true}).waitFor()
-  check('重试后显示本人的监控和工作区状态', state.reads.includes('/api/monitoring/briefing')
-    && state.reads.includes('/api/modeling/workspaces'))
-  const personal = ['/api/tasks/count', '/api/jobs/summary', '/api/tasks', '/api/monitoring/briefing', '/api/modeling/workspaces']
+  check('重试后显示本人的监控和工作区状态', state.reads.includes('/api/work/incidents')
+    && state.reads.includes('/api/work/modeling'))
+  const personal = ['/api/tasks/count', '/api/jobs/summary', '/api/tasks', '/api/work/inbox', '/api/work/incidents', '/api/work/modeling']
   check('重试仅请求一次身份', state.meHits === 1, String(state.meHits))
   check('按使用者权限恢复，仅读取个人工作台资源', !await nav(page).locator('a[href="/manage"]').count()
     && state.reads.every(p => personal.includes(p)), state.reads.join(','))

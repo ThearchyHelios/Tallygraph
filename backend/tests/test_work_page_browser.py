@@ -50,6 +50,9 @@ async def test_role_work_page_in_browser(iso_env, scene, monkeypatch):
     sid, _ = await prepare_guide(iso_env, scene)
     industry, name, *_ = scene
     await _open_items(session, sid, name)
+    # An old pending question must still open after the normal workspace page fills up.
+    session.add_all(ModelingWorkspace(name=f"新建空白工作区{i}", status="draft", owner="reader") for i in range(52))
+    await session.commit()
     out = Path(os.getenv("AGENTLAB_MODELING_OUT", tmp)) / "work" / industry
     out.mkdir(parents=True, exist_ok=True)
     password = uuid4().hex

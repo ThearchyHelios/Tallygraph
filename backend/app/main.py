@@ -39,7 +39,7 @@ from app.api import semantic_metrics as semantic_metrics_api
 from app.api import monitoring as monitoring_api
 from app.api import monitoring_cases, monitoring_plans
 from app.api import monitoring_investigations, monitoring_maintenance
-from app.api import monitoring_scenarios
+from app.api import monitoring_scenarios, work
 # AI 业务建模与日常维护中心：多文档联合理解、业务确认队列、独立对账发布与三路差异维护
 from app.api import modeling as modeling_api
 # 前沿生态与多格式交付（MCP Streamable HTTP、A2A 协作协议、OpenTelemetry 观测、Office/SVG 导出、IM 双向回调）
@@ -497,6 +497,7 @@ for router, guard in (
     # 应用、待办、生效记录、通知：各自按应用授权、派给谁再判断
     (apps_api.router, _USER),
     (tasks_api.router, _USER),
+    (work.router, _USER),
     (actions_api.router, _USER),
     (hooks_api.router, []),
     # 分享链接的读接口只认分享 key（不用登录，中间件放行 /api/shares/）

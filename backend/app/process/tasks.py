@@ -1369,9 +1369,16 @@ async def _inbox_visible(session: AsyncSession, task: Task, principal: Any) -> b
 
 
 async def list_tasks(principal: Any, *, assigned: str = "me", statuses: list[str] | None = None,
-                     app_id: str | None = None, run_id: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+                     app_id: str | None = None, run_id: str | None = None, limit: int = 100,
+                     text: str = "", skip: int = 0, by_due: bool = False) -> list[dict[str, Any]]:
     async with SessionLocal() as session:
-        stmt = select(Task).order_by(Task.created_at.desc(), Task.id.desc()).limit(limit)
+        stmt = select(Task)
+        if text:
+            stmt = stmt.where(Task.title.icontains(text, autoescape=True))
+        if by_due:
+            stmt = stmt.order_by(Task.due_at.asc().nulls_last())
+        page_size = max(limit, min(skip, 100))
+        stmt = stmt.order_by(Task.created_at.desc(), Task.id.desc()).limit(page_size)
         if statuses:
             stmt = stmt.where(Task.status.in_(statuses))
         if app_id:
@@ -1387,12 +1394,15 @@ async def list_tasks(principal: Any, *, assigned: str = "me", statuses: list[str
             page = list(await session.scalars(stmt.offset(offset)))
             for task in page:
                 if await _inbox_visible(session, task, principal):
+                    if skip:
+                        skip -= 1
+                        continue
                     tasks.append(task)
                 if len(tasks) == limit:
                     break
-            if len(page) < limit:
+            if len(page) < page_size:
                 break
-            offset += limit
+            offset += page_size
         return await _describe(session, tasks, principal)
 
 

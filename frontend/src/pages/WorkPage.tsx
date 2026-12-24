@@ -4,89 +4,38 @@ import {
   ArrowRight, BellRing, ClipboardList, Database, FileCheck2, Inbox, RefreshCw, Settings,
   SlidersHorizontal, Workflow, type LucideIcon,
 } from 'lucide-react'
-import { businessDefinitions } from '../api/businessDefinitions'
-import { definitionRequests, operations, statusLabels } from '../api/definitionRequests'
-import { modelingApi } from '../api/modeling'
-import { monitoringApi } from '../api/monitoring'
-import { tasks } from '../api/tasks'
+import { get, qs } from '../api/http'
 import { canBrowseDefinitions } from '../components/shellCommands'
 import { PageHeader, Skeleton } from '../components/ui'
 import { formatDateTime } from '../lib/format'
 import { atLeast, usePrincipal } from '../store/auth'
 import { useLoad } from './apps/shared'
 
-type Item = { to: string; title: string; detail: string }
-type Queue = { rows: Item[]; summary: string }
-
-async function inbox(signal: AbortSignal): Promise<Queue> {
-  const {items} = await tasks.list({assigned: 'me', status: 'pending', limit: 4}, {signal})
-  return {
-    summary: items.length ? '派给我的事项' : '暂时没有派给你的待办。',
-    rows: items.map(t => ({
-      to: '/apps/inbox/' + encodeURIComponent(t.id), title: t.title,
-      detail: [t.instance_title || t.app_name, t.due_at && '截止 ' + formatDateTime(t.due_at)].filter(Boolean).join(' · ') || '查看待办',
-    })),
-  }
+type Item = {
+  title: string; to: string; action: string; detail: string; priority: boolean; due: string | null
 }
+type Queue = { items: Item[]; next_cursor: string | null; no_watches?: boolean }
 
-async function incidents(): Promise<Queue> {
-  const {summary_counts: counts, top_incidents} = await monitoringApi.getBriefing()
-  return {
-    summary: counts.total_watches
-      ? '跟踪中 ' + counts.open_incident_count + ' 项 · 待复核 ' + counts.pending_review_count + ' 项'
-      : '还没有跟踪任务。可先新建监控，核对规则后再启用。',
-    rows: top_incidents.map(i => ({
-      to: '/monitoring/incidents/' + encodeURIComponent(i.id), title: i.summary_title || i.watch_name || '查看异常',
-      detail: [i.latest_period, i.scope_label, i.needs_review ? '待复核' : i.metric_recovered ? '已恢复' : '跟踪中']
-        .filter(Boolean).join(' · '),
-    })),
-  }
-}
+const areas = {
+  inbox: ['我的待办', Inbox, '/apps?tab=inbox', '暂时没有派给你的待办。'],
+  incidents: ['监控异常', BellRing, '/monitoring/incidents', '没有待跟踪或待复核的异常。'],
+  proposals: ['口径建议', FileCheck2, '/metrics?pending=1', '没有待审核的口径建议。'],
+  requests: ['指标变更申请', FileCheck2, '/metrics?requests=1', '暂无待处理的申请。'],
+  modeling: ['建模核对', ClipboardList, '/modeling', '暂无待确认或待核对事项。'],
+  maintenance: ['监控维护', BellRing, '/monitoring/maintenance?issues=1', '没有需要处理的监控。'],
+} as const
+type Area = keyof typeof areas
 
-async function guidance(): Promise<Queue> {
-  const {items} = await businessDefinitions.index([])
-  const pending = items.filter(i => i.pending)
-  return {
-    summary: pending.length ? pending.length + ' 份口径有待审核建议' : '没有待审核的口径建议。',
-    rows: pending.map(i => ({
-      to: '/metrics?pending=1&action=maintain&ref=' + encodeURIComponent(i.ref), title: i.name,
-      detail: [i.caption, '版本 ' + i.edition, i.revision_number && '修订 ' + i.revision_number].filter(Boolean).join(' · '),
-    })),
-  }
-}
-
-async function requests(): Promise<Queue> {
-  const {items} = await definitionRequests.list()
-  const pending = items.filter(i => i.status === 'submit' || i.status === 'approve')
-  return {
-    summary: pending.length ? pending.length + ' 项申请待审核或处理' : '暂无待处理的申请。可在全部申请里查看结果或申请恢复。',
-    rows: pending.map(i => ({
-      to: '/metrics?request=' + encodeURIComponent(i.id), title: operations[i.operation] + ' · ' + i.name,
-      detail: [i.caption, '版本 ' + i.edition, i.stale ? '原口径已变化' : statusLabels[i.status]].filter(Boolean).join(' · '),
-    })),
-  }
-}
-
-async function confirmations(): Promise<Queue> {
-  const {items} = await modelingApi.listWorkspaces()
-  const rows = items.filter(w => w.status === 'awaiting_confirmation' || w.status === 'verified')
-    .map(w => {
-      const questions = w.status === 'awaiting_confirmation'
-      const params = new URLSearchParams({ws: w.id, tab: questions ? 'questions' : 'verify'})
-      return {to: '/modeling?' + params, title: w.name, detail: questions ? '确认业务问题' : '核对试算结果'}
-    })
-  return {
-    summary: rows.length ? '近期工作区中需要核对的内容' : '近期工作区暂无待确认或待核对事项。',
-    rows,
-  }
-}
-
-function WorkList({title, icon: Icon, to, load}: {
-  title: string; icon: LucideIcon; to: string; load: (signal: AbortSignal) => Promise<Queue>
-}) {
-  const {data, error, loading, reload} = useLoad(load, [])
+function WorkList({area, q}: {area: Area; q: string}) {
+  const [title, Icon, to, empty] = areas[area]
+  const [pages, setPages] = useState([''])
+  const cursor = pages[pages.length - 1]
+  const {data, error, loading, reload} = useLoad(signal =>
+    get<Queue>('/work/' + area + qs({q, cursor}), {signal}), [area, cursor, q])
+  const next = data?.next_cursor
+  const previous = pages.length > 1
   return <section className="min-w-0 rounded-xl border bg-panel" aria-label={title}>
-    <div className="flex items-center gap-2 px-4 pt-4">
+    <div className="flex items-center gap-2 px-4 py-3">
       <Icon size={16} className="shrink-0 text-accent" aria-hidden />
       <h2 className="min-w-0 flex-1 text-sm font-semibold">{title}</h2>
       <Link to={to} className="shrink-0 text-xs text-accent hover:underline">查看全部</Link>
@@ -95,20 +44,60 @@ function WorkList({title, icon: Icon, to, load}: {
       暂时无法读取，请检查权限或网络。
       <button type="button" className="btn btn-xs" disabled={loading} onClick={() => void reload()}>重试</button>
     </div> : !data ? <div className="p-4"><Skeleton rows={2} /></div> : <>
-      <p className="px-4 pb-3 pt-1.5 text-xs leading-relaxed text-dim">{data.summary}</p>
-      <ul className="divide-y">{data.rows.slice(0, 4).map(row => (
-        <li key={row.to}>
+      {!data.items.length && <p className="px-4 pb-3 text-xs leading-relaxed text-dim">
+        {previous ? '工作内容已变化，请返回上一页。' : q ? '没有匹配的事项。' : data.no_watches
+          ? '还没有跟踪任务。可先新建监控，核对规则后再启用。' : empty}
+      </p>}
+      <ul className="divide-y">{data.items.map(row => {
+        const overdue = row.due && Date.parse(row.due) < Date.now()
+        const detail = [row.detail, row.due && (overdue ? '已逾期 ' : '截止 ') + formatDateTime(row.due)]
+          .filter(Boolean).join(' · ')
+        return <li key={row.to}>
           <Link to={row.to} className="flex items-center gap-2 px-4 py-2.5 text-xs hover:bg-hover">
             <span className="min-w-0 flex-1 break-words">
               <span className="block font-medium">{row.title}</span>
-              <span className="mt-1 block text-dim">{row.detail}</span>
+              {detail && <span className={'mt-1 block ' + (overdue ? 'text-st-failed' : 'text-dim')}>{detail}</span>}
             </span>
-            <ArrowRight size={13} className="shrink-0 text-dim" aria-hidden />
+            <span className={'flex shrink-0 items-center gap-1 ' + (row.priority || overdue ? 'text-st-failed' : 'text-accent')}>
+              {row.priority && '优先 · '}{row.action}<ArrowRight size={13} aria-hidden />
+            </span>
           </Link>
         </li>
-      ))}</ul>
+      })}</ul>
     </>}
+    {(next || previous) && <div className="flex items-center justify-between border-t px-4 py-2 text-xs text-dim">
+      <button className="btn btn-xs" type="button" onClick={() => setPages(pages.slice(0, -1))}
+        disabled={loading || !previous}>上一页</button>
+      第 {pages.length} 页
+      <button className="btn btn-xs" type="button" onClick={() => next && setPages([...pages, next])}
+        disabled={loading || !next}>下一页</button>
+    </div>}
   </section>
+}
+
+function WorkBoard({management, directory}: {management: boolean; directory: boolean}) {
+  const sections: Area[] = management ? ['maintenance', 'modeling'] : ['inbox', 'incidents', 'modeling']
+  if (directory) sections.push('proposals', 'requests')
+  const [query, setQuery] = useState('')
+  const [text, setText] = useState('')
+  const [scope, setScope] = useState('')
+  return <>
+    <form className="flex flex-wrap items-center gap-2" onSubmit={e => {e.preventDefault(); setQuery(text.trim())}}>
+      <select className="field sm:max-w-40" value={scope} onChange={e => setScope(e.target.value)} aria-label="事项类别">
+        <option value="">全部事项</option>
+        {sections.map(key => <option key={key} value={key}>{areas[key][0]}</option>)}
+      </select>
+      <input className="field min-w-32 flex-1" type="search" maxLength={200} value={text} aria-label="查找工作事项"
+        placeholder="输入事项名称" onChange={e => {setText(e.target.value); if (!e.target.value) setQuery('')}} />
+      <button className="btn btn-sm" type="submit">查找</button>
+      {(scope || text) && <button className="btn btn-sm" type="button"
+        onClick={() => {setText(''); setQuery(''); setScope('')}}>清除筛选</button>}
+    </form>
+    <div className={'grid gap-3 ' + (!scope ? 'md:grid-cols-2' : '')}>
+      {sections.filter(area => !scope || scope === area).map(area =>
+        <WorkList key={area + ':' + query} area={area} q={query} />)}
+    </div>
+  </>
 }
 
 function Tools({title, icon: Icon, links}: {title: string; icon: LucideIcon; links: [string, string][]}) {
@@ -153,7 +142,7 @@ export function WorkPage({management = false}: {management?: boolean}) {
         </button>} />
     <div className="min-h-0 flex-1 overflow-y-auto">
       <div className="mx-auto max-w-5xl space-y-4 p-3 sm:p-5">
-        {management ? <Management admin={atLeast(me, 'admin')} /> : (
+        {management ? <h2 className="text-sm font-semibold">待核对事项</h2> : (
           <div className="flex flex-wrap gap-2">
             {directory && <Link to="/metrics" className="btn btn-sm btn-primary">查指标口径</Link>}
             <Link to="/monitoring/watches?create=1" className="btn btn-sm">新建监控</Link>
@@ -161,14 +150,9 @@ export function WorkPage({management = false}: {management?: boolean}) {
             <Link to="/settings/prefs" className="btn btn-sm">个人设置</Link>
           </div>
         )}
-        {management && <h2 className="text-sm font-semibold">待核对事项</h2>}
-        <div key={JSON.stringify([me?.username, me?.role, me?.groups, directory, reload])} className="grid gap-3 md:grid-cols-2">
-          {!management && <WorkList title="我的待办" icon={Inbox} to="/apps?tab=inbox" load={inbox} />}
-          {!management && <WorkList title="监控异常" icon={BellRing} to="/monitoring/incidents" load={incidents} />}
-          {directory && <WorkList title="口径建议" icon={FileCheck2} to="/metrics?pending=1" load={guidance} />}
-          <WorkList title="建模核对" icon={ClipboardList} to="/modeling" load={confirmations} />
-          {directory && <WorkList title="指标变更申请" icon={FileCheck2} to="/metrics?requests=1" load={requests} />}
-        </div>
+        <WorkBoard key={JSON.stringify([me.username, me.role, me.groups, directory, management, reload])}
+          management={management} directory={directory} />
+        {management && <Management admin={atLeast(me, 'admin')} />}
       </div>
     </div>
   </div>
