@@ -35,6 +35,8 @@ class TurnStartIn(BaseModel):
     choice_turn: str | None = Field(default=None, min_length=1, max_length=64)
     definition_ref: str | None = Field(default=None, min_length=1, max_length=128)
     question: str = ""
+    #: 仅为当前页面提供的参考文本，不能确定取数口径、范围或权限。
+    dashboard_context: str | None = Field(default=None, max_length=1024)
     #: 这一问只查这几个数据源（id 或名字）。不给：新问不限，重试沿用这一轮的；空数组：不限
     datasource_ids: list[str] | None = None
     #: 对已有的哪一轮（重试、重新运行、继续运行……）
@@ -160,6 +162,8 @@ async def start_turn(payload: TurnStartIn, session: AsyncSession = Depends(get_s
     if payload.retry_of:
         if payload.choice_turn or payload.definition_ref:
             raise HTTPException(422, "重试时不能更换口径。")
+        if payload.dashboard_context is not None:
+            raise HTTPException(422, "重试时不能更换看板背景。")
         conversation, retry_of = await turn_access(session, payload.retry_of)
         if conversation.id != payload.conversation_id:
             raise HTTPException(404, "该轮对话不属于这段对话")
@@ -179,6 +183,7 @@ async def start_turn(payload: TurnStartIn, session: AsyncSession = Depends(get_s
             auto_route=payload.auto_route,
             choice_turn=payload.choice_turn,
             definition_ref=payload.definition_ref,
+            **({"dashboard_context": payload.dashboard_context} if payload.dashboard_context else {}),
         )
     except chat_job.TurnRefused as e:
         raise _refused(e) from e

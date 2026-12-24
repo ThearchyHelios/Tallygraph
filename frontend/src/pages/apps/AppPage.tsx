@@ -150,16 +150,6 @@ function AppAskDrawer({
     return out.slice(0, 3)
   }, [appName, pageTitle, summary])
 
-  const buildContextualPrompt = (raw: string) => {
-    const parts = [`基于应用看板「${appName}」（页面：「${pageTitle}」）`]
-    if (summary.metrics.length > 0) {
-      const mLine = summary.metrics.map((m) => `${m.label} 为 ${m.value}`).join('，')
-      parts.push(`当前核心指标摘要：${mLine}`)
-    }
-    parts.push(`问题：${raw.trim()}`)
-    return parts.join('。')
-  }
-
   const submitQuestion = async (rawText: string, mode: 'inline' | 'jump') => {
     const q = rawText.trim()
     if (!q || submitting) return
@@ -170,8 +160,12 @@ function AppAskDrawer({
         cid = await useConversations.getState().create()
         if (mode === 'inline') setInlineConvId(cid)
       }
-      const prompt = buildContextualPrompt(q)
-      const started = useChat.getState().ask(cid, prompt)
+      // Keep the reader's own words intact. Dashboard labels and values can themselves
+      // contain other measures, dates or codes. Limit by Unicode character like the API.
+      const context = [appName, pageTitle, ...summary.metrics.map(m => `${m.label} 为 ${m.value}`)]
+        .filter(Boolean).map(line => line.replace(/\s+/g, ' ').trim()).join('\n')
+      const dashboardContext = Array.from(context).slice(0, 1024).join('')
+      const started = useChat.getState().ask(cid, q, {dashboardContext})
       if (!started) {
         toast.warn('当前对话正在处理上一问，请稍候再试')
         return
@@ -225,7 +219,7 @@ function AppAskDrawer({
 
       <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3.5">
         <div className="rounded-lg border bg-elev p-2.5 text-2xs">
-          <div className="font-medium text-dim">已自动附带看板上下文</div>
+          <div className="font-medium text-dim">看板摘要仅供参考</div>
           <div className="mt-1 text-faint">
             应用：{appName}{pageTitle ? ` · 页面：${pageTitle}` : ''}
           </div>

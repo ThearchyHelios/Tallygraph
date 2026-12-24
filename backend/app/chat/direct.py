@@ -312,7 +312,7 @@ class DirectChatDriver(ChatDriver):
 
             # 3. 直接发起运行并流式跟随，结束后零延迟交付（不调报告重写与运行后复核）
             await self._phase("run")
-            payload = {"question": self.question, "history": history}
+            payload = {"question": self.question, "history": self.with_dashboard(history)}
             row = await self._run(direct_graph, payload)
             if row is not None:
                 t.path = "ran"

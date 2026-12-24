@@ -436,7 +436,7 @@ export function ChatPage() {
               return (
                 <DefinitionChoices key={JSON.stringify([turn.serverId, options])} turnId={turn.serverId}
                   options={options} disabled={!!busy || !!blocked || !!draft.trim() || !!chosen}
-                  choose={label => void send(label, turn.serverId ?? undefined)} />
+                  choose={label => void send(label, turn.serverId ?? undefined, true)} />
               )
             }
             return (
@@ -446,7 +446,7 @@ export function ChatPage() {
                     {options.map((option) => (
                       <button type="button" key={option}
                         className="max-w-full break-words rounded-md border px-3 py-1.5 text-left hover:bg-soft disabled:opacity-50"
-                        disabled={!!busy || !!blocked || !!draft.trim() || !!chosen} onClick={() => void send(option)}>
+                        disabled={!!busy || !!blocked || !!draft.trim() || !!chosen} onClick={() => void send(option, undefined, true)}>
                         {option}
                       </button>
                     ))}

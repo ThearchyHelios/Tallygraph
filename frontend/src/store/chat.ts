@@ -252,8 +252,8 @@ export interface ChatTurn {
   id: string
   /** 后端 conversation_turns 里的 id（也是服务端这一轮的任务 id）。发起请求还在路上时为 null */
   serverId: string | null
-  // A failed first POST has no server job to retry. Preserve the exact choice on resubmission.
-  selection?: Pick<ChatTurnStart, 'choice_turn' | 'definition_ref'>
+  // Resubmit the original choices and context if the first POST never reached the server.
+  selection?: Pick<ChatTurnStart, 'choice_turn' | 'definition_ref' | 'dashboard_context'>
   question: string
   phase: Phase
   /** 一句话进度，给人看"现在到哪了" */
@@ -372,7 +372,7 @@ interface ChatState {
    * scope 不给就用这个会话眼下的范围
    */
   ask: (conversationId: string, question: string, opts?: {
-    scope?: ScopeSource[]; depth?: ChatDepth; choiceTurn?: string; definitionRef?: string
+    scope?: ScopeSource[]; depth?: ChatDepth; choiceTurn?: string; definitionRef?: string; dashboardContext?: string
   }) => boolean
   /** 只停这个会话自己正在跑的那一轮（服务端那一轮连同它的运行一起停） */
   stop: (conversationId: string) => void
@@ -981,7 +981,8 @@ export const useChat = create<ChatState>((set, get) => ({
     const id = newId()
     const scope = opts?.scope ?? get().scopes[conversationId] ?? []
     const selection = opts?.choiceTurn ? { choice_turn: opts.choiceTurn }
-      : opts?.definitionRef ? { definition_ref: opts.definitionRef } : undefined
+      : opts?.definitionRef ? { definition_ref: opts.definitionRef }
+        : opts?.dashboardContext ? { dashboard_context: opts.dashboardContext } : undefined
     const preference = opts?.depth ?? get().depth
     const depth = preference === 'auto' ? 'fast' : preference
     set((s) => ({

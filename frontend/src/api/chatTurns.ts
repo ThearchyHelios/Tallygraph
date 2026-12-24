@@ -81,6 +81,8 @@ export interface ChatTurnStart {
   choice_turn?: string
   definition_ref?: string
   question?: string
+  /** 看板上可见的背景摘要，不作为用户指定的查询条件。 */
+  dashboard_context?: string
   /** 只查这几个数据源。新问不给是不限；重试不给沿用这一轮的，空数组是不限 */
   datasource_ids?: string[]
   retry_of?: string
