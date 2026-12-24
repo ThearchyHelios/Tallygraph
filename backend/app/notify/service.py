@@ -82,6 +82,8 @@ EVENTS: dict[str, Event] = {
     # 访问密钥到期前 7 天、1 天各一次（04 B3，notify_key_expiring）：个人密钥推本人的个人渠道，服务账号的推全局渠道；
     # 密钥名、到期日、链接
     "key.expiring": Event("访问密钥快到期", ("global", "user")),
+    # 组织先开放渠道，监控再明确选择。监控从不对所有订阅渠道广播。
+    "monitoring.incident": Event("监控异常与恢复", ("global",)),
 }
 EVENT_LABEL = {name: event.label for name, event in EVENTS.items()}
 
@@ -204,7 +206,8 @@ async def _channels(session: Any, event: str, run: Run | None, users: list[str])
                 found[row.id] = row
     if "global" in paths:
         for row in (await session.execute(select(NotifyChannel).where(
-                NotifyChannel.scope == "global", NotifyChannel.enabled.is_(True)))).scalars():
+                NotifyChannel.scope == "global", NotifyChannel.enabled.is_(True))
+                .execution_options(populate_existing=True))).scalars():
             if wanted in (row.events or []):
                 found.setdefault(row.id, row)
     if "user" in paths and users:

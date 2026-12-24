@@ -39,6 +39,7 @@ PUSHED_THIS_ROUND = {
     "eval.failed": {"global"},
     "task.digest": {"user"},
     "key.expiring": {"global", "user"},
+    "monitoring.incident": {"global"},
     # 数据源有变化要处理，按源汇总、只推全局渠道（notify_source_changed）；链接落到「变化」标签页
     "source.changed": {"global"},
     # （两行之间隔一行不动的，两个包各改各的、合并不撞）

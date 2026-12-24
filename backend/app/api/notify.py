@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import or_, select
 
@@ -154,6 +154,17 @@ async def list_channels() -> dict[str, Any]:
     editor = principal.mode == "off" or principal.at_least("builder")
     return {"items": [channel_out(r, emails.get(r.owner_id or ""), recipients=editor) for r in rows],
             "mail": {"enabled": cfg.enabled, "account_email": (mine.email or None) if mine is not None else None}}
+
+
+@router.get("/monitoring-channels")
+async def monitoring_channels(response: Response) -> dict[str, Any]:
+    """Only the organization can authorize a channel. Do not expose any delivery addresses."""
+    from app.notify.monitoring import choices
+
+    _can_edit("global", None)
+    response.headers["Cache-Control"] = "private, no-store"
+    async with SessionLocal() as session:
+        return {"items": await choices(session)}
 
 
 @router.get("/events")

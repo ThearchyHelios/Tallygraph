@@ -1,0 +1,59 @@
+"""A watch may bind a specific revision of an explicitly subscribed organization channel."""
+from __future__ import annotations
+
+from app.core.artifact_store import canonical_json, content_hash
+from app.core.crypto import decrypt
+from app.db.models import NotifyChannel
+from app.notify import core, mail, service
+
+EVENT = "monitoring.incident"
+
+
+def _revision(row: NotifyChannel) -> str:
+    # Updating an address or rotating credentials invalidates the previous consent.
+    return content_hash(canonical_json([row.id, row.updated_at, row.name, row.format, row.url, row.secret]))
+
+
+async def _available(session) -> list[NotifyChannel]:
+    rows = await service._channels(session, EVENT, None, [])
+    active = []
+    smtp = None
+    for row in rows:
+        if row.scope != "global" or row.format not in core.CHANNEL_FORMATS or not row.name.strip():
+            continue
+        address = decrypt(row.url)
+        if not address or (row.secret and not decrypt(row.secret)):
+            continue
+        try:
+            if row.format == "email":
+                if smtp is None:
+                    smtp = await mail.load_config(session)
+                if not (smtp.enabled and smtp.ready and mail.parse_recipients(address)):
+                    continue
+            elif core.format_problem(row.format, core.check_url(address)):
+                continue
+        except ValueError:
+            continue
+        active.append(row)
+    return sorted(active, key=lambda item: (item.name, item.id))
+
+
+async def choices(session) -> list[dict[str, str]]:
+    return [dict(id=row.id, name=row.name, format=row.format, revision=_revision(row))
+            for row in await _available(session)]
+
+
+async def selected(session, bindings) -> list[NotifyChannel]:
+    """Fail closed on malformed, duplicated, revoked or legacy references."""
+    if not isinstance(bindings, list) or not bindings:
+        return []
+    authorized = {row.id: row for row in await _available(session)}
+    result = []
+    for entry in bindings:
+        if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
+            return []
+        row = authorized.pop(entry["id"], None)
+        if row is None or entry != dict(kind="notify_channel", id=row.id, revision=_revision(row)):
+            return []
+        result.append(row)
+    return result
