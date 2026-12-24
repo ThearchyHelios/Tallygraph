@@ -3,7 +3,7 @@ import { useLocation } from 'react-router-dom'
 import { ChevronLeft } from 'lucide-react'
 import {
   guidance, maintain, type Suggestion, ruleFields, type Trial, type TrialResult, type BusinessDefinition, type Changes, type Decision, type Draft,
-  type Edits, type Maintenance, type Preview, type WatchTrial,
+  type AnswerOrigin, type DefinitionAnswer, type Edits, type Maintenance, type Preview, type WatchTrial,
 } from '../../api/businessDefinitions'
 import { RelatedLinks } from './RelatedUses'
 import { ApiError } from '../../api/http'
@@ -30,6 +30,12 @@ function Difference({delta}: {delta: Changes}) {
       </div>
     ))}
   </dl>
+}
+
+function Origin({source}: {source?: AnswerOrigin}) {
+  return source && <p className="text-dim" data-answer-origin="">
+    来自问数结果 · 计算版本 {source.edition} · {source.revision_number ? '说明修订 ' + source.revision_number : '原始说明'}
+  </p>
 }
 
 function WatchEffect({effect, name}: {effect: WatchTrial; name?: string}) {
@@ -65,8 +71,8 @@ export function Impact({impact}: Pick<Preview, 'impact'>) {
   return <p>你的权限仅可核对这份口径，其他关联资产的使用情况请联系维护者。</p>
 }
 
-export function DefinitionMaintenance({initial, sourceIds, onBack}: {
-  initial: BusinessDefinition; sourceIds: string[]; onBack: (ref: string) => void
+export function DefinitionMaintenance({initial, sourceIds, onBack, answer}: {
+  initial: BusinessDefinition; sourceIds: string[]; onBack: (ref: string) => void; answer?: DefinitionAnswer
 }) {
   const [ref, setRef] = useState(initial.ref)
   const principal = usePrincipal()
@@ -74,7 +80,7 @@ export function DefinitionMaintenance({initial, sourceIds, onBack}: {
   const [state, setState] = useState<Maintenance>()
   const [edits, setEdits] = useState<Edits>({})
   const {state: incoming} = useLocation()
-  const [message, setMessage] = useState(() => incoming?.definitionRef === initial.ref &&
+  const [message, setMessage] = useState(() => !answer && incoming?.definitionRef === initial.ref &&
     typeof incoming?.requirement === 'string' ? incoming.requirement : '')
   const [suggestion, receive] = useState<Suggestion>()
   const [previous, setPrevious] = useState<Record<string, string | undefined>>({})
@@ -155,19 +161,20 @@ export function DefinitionMaintenance({initial, sourceIds, onBack}: {
       <button className="btn btn-xs" type="button" disabled={busy} onClick={() => onBack(ref)}>
         <ChevronLeft size={13}/>返回说明
       </button>
-      <h3 className="font-semibold">{initial.name} · {initial.caption}</h3>
+      <h3 className="font-semibold">{[initial.name, initial.caption].filter(Boolean).join(' · ')}</h3>
     </div>
     {notice && <p role="status" className="rounded bg-accent-soft p-2">{notice}</p>}
     {!state && !error && <Spinner size={14}/>}
     {state && current && (
       <fieldset disabled={busy} className="min-w-0 space-y-3">
         <div className="rounded bg-soft p-3">
-          <p className="font-medium">当前计算版本 {current.edition} · {current.calculation} · {current.inclusion || '计入范围待确认'}</p>
+          <p className="font-medium">当前计算版本 {current.edition} · {current.calculation || '计算方式待确认'} · {current.inclusion || '计入范围待确认'}</p>
           <p>{[current.subject, current.date_basis, current.grain, current.unit].filter(Boolean).join(' · ')}</p>
           <p className="mt-1 text-dim">业务说明供查阅和对比。请核实它与上面的规则一致。填写负责人不会授予权限。</p>
         </div>
         {review ? <div className="space-y-3" data-review="">
           <h4 className="font-semibold">{review.draft.restore_id ? '核对撤销内容' : '核对修改内容'}</h4>
+          <Origin source={review.result.answer_origin}/>
           <Difference delta={review.result.delta}/>
           <AssistanceEvidence source={review.result.ai}/>
           <p>修改原因 · {review.result.reason}</p>
@@ -206,6 +213,7 @@ export function DefinitionMaintenance({initial, sourceIds, onBack}: {
         </div> : <>
           {state.pending.map(d => <div key={d.id} className="space-y-2 rounded border p-3" data-proposal="">
             <h4 className="font-medium">待审核 · {author(d)} · {d.reason}</h4>
+            <Origin source={d.answer_origin}/>
             {d.delta && <Difference delta={d.delta}/>}
             <AssistanceEvidence source={d.ai}/>
             {d.stale && <p>提交后口径已更新，旧建议不能直接发布。请撤回或退回，按当前口径重新提交。</p>}
@@ -280,6 +288,7 @@ export function DefinitionMaintenance({initial, sourceIds, onBack}: {
           <div className="flex flex-wrap gap-2">
             <button type="button" className="btn btn-primary btn-sm" disabled={!reason.trim()}
               onClick={() => perform('preview', {changes: edits, reason, ...(changingRules ? checks : {}),
+                ...(answer && ref === initial.ref ? {answer} : {}),
                 ...(adopted.length ? {adopted, suggestion_id: suggestion?.suggestion_id} : {})})}>{changingRules ? '试算并预览' : '预览修改'}</button>
             {state.restore_id && <button type="button" className="btn btn-sm" disabled={!reason.trim()}
               onClick={() => undo(state.restore_id)}>预览撤销上次发布</button>}
@@ -288,6 +297,7 @@ export function DefinitionMaintenance({initial, sourceIds, onBack}: {
             <h4 className="py-1 font-medium">变更记录 · {state.history.length}</h4>
             {state.history.map(d => <details key={d.id} className="py-1.5">
               <summary className="cursor-pointer">{actions[d.action]}{d.number && '修订 ' + d.number}{d.restore_id && '（撤销）'} · {author(d)} · {new Date(d.at).toLocaleString()} · {d.reason}</summary>
+              <Origin source={d.answer_origin}/>
               {d.change_policy && <p>{d.change_policy.consequence}</p>}
               {d.delta && <Difference delta={d.delta}/>}
             <AssistanceEvidence source={d.ai}/>

@@ -54,6 +54,8 @@ export type BusinessDefinition = DefinitionSummary & {
 }
 
 export const businessDefinitions = {
+  answer: (turnId: string, runId: string) => get<{ items: BusinessDefinition[] }>(
+    '/chat/turns/' + encodeURIComponent(turnId) + '/answer-definitions?run_id=' + encodeURIComponent(runId)),
   choices: (turn: string) => get<{ items: (BusinessDefinition & {option: string})[] }>(
     '/chat/turns/' + encodeURIComponent(turn) + '/definitions'),
   index: (datasource_ids: string[]) => post<{ items: DefinitionSummary[] }>('/chat/definitions', { datasource_ids }),
@@ -92,6 +94,7 @@ export type WatchTrial = {
   subjects: number; comparable: number; excluded: number; added: string[]; removed: string[]
 }
 export type Decision = {
+  answer_origin?: AnswerOrigin
   watch_trial?: WatchTrial
   change_policy?: ChangePolicy
   ai?: Attribution
@@ -105,6 +108,7 @@ export type Maintenance = {
   current: BusinessDefinition; can_publish: boolean; pending: Decision[]; history: Decision[]; restore_id: string
 }
 export type Preview = {
+  answer_origin?: AnswerOrigin
   watch_trial?: WatchTrial
   related?: BusinessDefinition['related']
   change_policy: ChangePolicy
@@ -114,7 +118,10 @@ export type Preview = {
   impact: {scope: string; watches?: number; plans?: number; metrics?: number; pinned?: number;
     answers?: number; exports?: number; schedules?: number; apps?: number; truncated?: boolean}
 }
+export type AnswerOrigin = {edition: number; revision_number: number}
+export type DefinitionAnswer = {turn_id: string; run_id: string}
 export type Draft = {
+  answer?: DefinitionAnswer
   simulate_watch_id?: string
   message?: string; suggestion_id?: string; adopted?: string[]
   trial?: Trial; samples?: Trial[]; changes?: Edits; reason?: string; proposal_id?: string; restore_id?: string; receipt?: string

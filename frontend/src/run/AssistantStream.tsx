@@ -1,5 +1,5 @@
 import {
-  createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState,
+  createContext, lazy, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState,
   type MouseEvent as ReactMouseEvent, type ReactNode,
 } from 'react'
 import { Link } from 'react-router-dom'
@@ -141,6 +141,7 @@ export interface StreamTurn {
   statusCode?: string
   /** 服务端轮次 id（用于点赞、纠错与提炼评测接口） */
   serverTurnId?: string
+  canCorrectDefinition?: boolean
   feedback?: ChatFeedback
 }
 
@@ -570,6 +571,7 @@ function TurnCard({ turn, last, approvals, onOpenGraph, onFollowUp, details }: {
           {turn.output && (
             <Output output={turn.output} runClass={turn.runClass} broken={broken}
                     question={turn.question} onFollowUp={onFollowUp} runId={turn.outputRun ?? turn.runId}
+                    canCorrectDefinition={turn.canCorrectDefinition}
                     turnId={turn.serverTurnId} feedback={turn.feedback} steps={turn.steps} />
           )}
 
@@ -2357,13 +2359,14 @@ function unwrapArtifact(content: unknown): { table: Table | null; text: string; 
 // 成果
 // -------------------------------------------------------------------------
 
-function Output({ output, runClass, broken, question, onFollowUp, runId, turnId, feedback, steps }: {
+function Output({ output, runClass, broken, question, onFollowUp, runId, turnId, feedback, steps, canCorrectDefinition }: {
   output: Record<string, any>; runClass?: string; broken?: boolean
   question?: string; onFollowUp?: (text: string) => void
   /** 这份成果出自哪次运行：带证据的字段点开片段时按它取证据链 */
   runId?: string
   /** 服务端轮次 id（用于点赞、纠错与经验提炼） */
   turnId?: string
+  canCorrectDefinition?: boolean
   feedback?: ChatFeedback
   /** 当前轮次的步骤（用于从查询结果表格辅助派生追问胶囊） */
   steps?: Step[]
@@ -2486,7 +2489,7 @@ function Output({ output, runClass, broken, question, onFollowUp, runId, turnId,
         </div>
       )}
       {feedbackOpen && turnId && (
-        <FeedbackPanel turnId={turnId} initial={feedback} canReview={canReview}
+        <FeedbackPanel turnId={turnId} initial={feedback} canReview={canReview} definitionRun={canCorrectDefinition ? runId : undefined}
                        onClose={() => setFeedbackOpen(false)}
                        sending={sending} setSending={setSending} />
       )}
@@ -2590,8 +2593,11 @@ function SelectionFollowUpBox({ onPick, children }: { onPick?: (picked: string) 
   )
 }
 
-function FeedbackPanel({ turnId, initial, canReview, onClose, sending, setSending }: {
+const AnswerDefinitionAction = lazy(() => import('../pages/ledger/AnswerDefinitionAction'))
+
+function FeedbackPanel({ turnId, initial, canReview, onClose, sending, setSending, definitionRun }: {
   turnId: string
+  definitionRun?: string
   initial?: ChatFeedback
   canReview: boolean
   onClose: () => void
@@ -2664,6 +2670,9 @@ function FeedbackPanel({ turnId, initial, canReview, onClose, sending, setSendin
           )
         })}
       </div>
+      {reason === 'wrong_caliber' && definitionRun && <Suspense fallback={<Spinner size={12}/>}>
+        <AnswerDefinitionAction key={definitionRun} turnId={turnId} runId={definitionRun}/>
+      </Suspense>}
       <div className="mt-2">
         <input
           type="text"

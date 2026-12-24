@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
 from app.auth import audit
+from app.chat import answer_definitions
 from app.cluster.workloads import admit
 from app.semantics.evidence import assess
 from app.semantics.changes import dependency_review, policy
@@ -38,6 +39,7 @@ class Trial(BaseModel):
 class Request(BaseModel):
     model_config = ConfigDict(extra="forbid")
     datasource_ids: list[str] = Field(default_factory=list)
+    answer: answer_definitions.Answer | None = None
     trial: Trial | None = None
     simulate_watch_id: str = Field(default="", max_length=64)
     samples: list[Trial] = Field(default_factory=list, max_length=11)
@@ -84,6 +86,7 @@ async def _lock(session: AsyncSession, entry: Entry, req: Request) -> Entry:
 def _public(event: AuditEvent, actor: str | None) -> dict:
     return dict(id=event.id, action=event.action.split(".")[-1], actor=event.actor, verified=event.verified,
                 at=event.at, mine=event.actor == actor,
+                **answer_definitions.summary(event.data),
                 **{k: event.data[k] for k in ("changes", "reason", "delta", "proposal_id", "restore_id", "number",
                                              "edition", "ai", "change_policy") if k in event.data})
 
@@ -243,6 +246,8 @@ async def handle(session: AsyncSession, req: Request, actor: str | None) -> dict
 async def _decide(session: AsyncSession, req: Request, actor: str | None) -> dict:
     principal = deps.current_principal()
     editor = resolve_modeling_role(principal) in {"domain_owner", "builder"}
+    if req.answer and (req.action not in {"preview", "submit", "publish"} or req.proposal_id or req.restore_id):
+        raise HTTPException(422, "只能从问数结果发起新的修改，审核时沿用原建议的来源。")
     if (deps.restricted() and not deps.user_can_chat()
             and (req.action == "suggest" or req.suggestion_id or req.adopted)):
         raise HTTPException(403, "当前未开放问数助手，可以人工审核和维护业务说明。")
@@ -305,11 +310,14 @@ async def _decide(session: AsyncSession, req: Request, actor: str | None) -> dic
                 notes.setdefault(field, "")
     after, delta = _changes(entry, current, notes)
     if proposal:
-        provenance = {"ai": proposal.data["ai"]} if "ai" in proposal.data else {}
+        provenance = {k: proposal.data[k] for k in ("ai", "answer_origin") if k in proposal.data}
     else:
         from app.chat.definition_suggestions import evidence
         provenance = await evidence(session, entry.ref, actor, req.suggestion_id, req.adopted,
                                     {**{k: v["after"] for k, v in delta.items()}, **rules})
+        if req.answer:
+            provenance["answer_origin"] = await answer_definitions.origin(
+                session, req.answer, entry, commit=req.action != "preview")
     trial = await _trial(session, entry, req, rules, delta)
     if not delta:
         raise HTTPException(422, "没有实际变化，请先修改内容。")
@@ -337,12 +345,13 @@ async def _decide(session: AsyncSession, req: Request, actor: str | None) -> dic
         return dict(receipt=receipt, delta=delta, reason=review["reason"], impact=review["impact"],
                     assessment=review.get("assessment"), change_policy=review["change_policy"], **({"related": related} if related else {}),
                     trial=trial.get("trial"), **({"watch_trial": review["watch_trial"]} if "watch_trial" in review else {}),
-                    **provenance)
+                    **({"ai": review["ai"]} if "ai" in review else {}), **answer_definitions.summary(review))
     if req.receipt != receipt:
         raise HTTPException(409, STALE)
     if req.action == "submit":
         for item in pending.values():
             if (item.actor == actor and item.data["base"] == entry.ref
+                    and item.data.get("answer_origin") == review.get("answer_origin")
                     and item.data["changes"] == review["changes"] and item.data["reason"] == review["reason"]):
                 if item.data.get("ai") != review.get("ai"):
                     raise HTTPException(409, "相同建议已有不同的修改依据，请先撤回旧建议。")

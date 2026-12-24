@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -147,6 +147,15 @@ async def compare_choices(turn_id: str, session: AsyncSession = Depends(get_sess
     from app.chat.definitions import pending
 
     items = await pending(session, turn_id, actor_of(x_actor))
+    return JSONResponse({"items": items}, headers={"Cache-Control": "no-store"})
+
+
+@router.get("/api/chat/turns/{turn_id}/answer-definitions")
+async def answer_definitions(turn_id: str = Path(max_length=32), run_id: str = Query(min_length=1, max_length=32),
+                             session: AsyncSession = Depends(get_session)) -> JSONResponse:
+    from app.chat.answer_definitions import Answer, read
+
+    items = await read(session, Answer(turn_id=turn_id, run_id=run_id))
     return JSONResponse({"items": items}, headers={"Cache-Control": "no-store"})
 
 

@@ -295,7 +295,10 @@ export function ChatPage() {
     requestAnimationFrame(() => inputRef.current?.focus())
   }
 
-  const streamTurns = useMemo(() => (turns ?? []).map(toStreamTurn), [turns])
+  const streamTurns = useMemo(() => (turns ?? []).map(turn => {
+    const view = toStreamTurn(turn)
+    return trashed && view.canCorrectDefinition ? { ...view, canCorrectDefinition: false } : view
+  }), [turns, trashed])
   const lastId = turns?.[turns.length - 1]?.id
   // 上一轮以助手反问收尾：输入框提示回答它（N11）
   const lastTurn = turns?.[turns.length - 1]
@@ -678,6 +681,7 @@ function toStreamTurn(turn: ChatTurn): StreamTurn {
     && prevMemo.failure === turn.failure
     && prevMemo.errorText === turn.error
     && prevMemo.queries === turn.meta?.queries
+    && prevMemo.streamTurn.canCorrectDefinition === !!(turn.meta?.questionScope?.metric_name || turn.meta?.questionScope?.metrics?.length)
     && prevMemo.streamTurn.feedback === turn.meta?.feedback
     && prevMemo.serverId === turn.serverId
     && prevMemo.runId === turn.run?.id
@@ -715,6 +719,7 @@ function toStreamTurn(turn: ChatTurn): StreamTurn {
   const out: StreamTurn = {
     id: turn.id,
     serverTurnId: turn.serverId ?? undefined,
+    canCorrectDefinition: !!(turn.meta?.questionScope?.metric_name || turn.meta?.questionScope?.metrics?.length),
     feedback: turn.meta?.feedback,
     question: turn.question,
     // 取消、中断在流里按「结束了」画：它们不是故障，不该出红框；头部的徽标和
