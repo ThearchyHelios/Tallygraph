@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from 'react'
-import { ChatTasks, proposeTask, type TaskPrompt } from './ChatTasks'
+import { ChatTasks, needsTaskReview, proposeTask, type TaskPrompt } from './ChatTasks'
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import {
   AlertCircle, ArrowRight, BookOpen, Check, ChevronDown, ChevronRight, CloudOff, Database, History, Layers, LayoutGrid, ListTree,
@@ -238,6 +238,10 @@ export function ChatPage() {
   const send = async (text?: string, choiceTurn?: string, questionOnly = false) => {
     const q = (text ?? draft).trim()
     if (!q || busy || blocked) return
+    if (!questionOnly && !choiceTurn && needsTaskReview(q)) {
+      setTaskPrompt({text: q, compound: true})
+      return
+    }
     const task = !questionOnly && !choiceTurn && proposeTask(q)
     if (task) {
       setTaskPrompt({task, text: q})

@@ -231,6 +231,11 @@ async def suggest(session: AsyncSession, *, current: dict[str, str], options: di
     facts = {key: _plain(value) for key, value in current.items() if key in _TEXT or key in _FACTS}
     choices = _choices(options)
     request = json.dumps(dict(current=facts, options=choices, message=message), ensure_ascii=False)
+    return await generate_review(session, _PROMPT, request, lambda content: _answer(content, message, facts, choices))
+
+
+async def generate_review(session: AsyncSession, prompt: str, request: str, parse) -> dict:
+    """Run an explicitly requested, tool-free proposal with validation and metering."""
     meter, start = Meter(), monotonic()
     try:
         model, meta = await resolve_monitoring_llm(
@@ -244,7 +249,7 @@ async def suggest(session: AsyncSession, *, current: dict[str, str], options: di
     try:
         with metering(meter):
             response = await asyncio.wait_for(model.ainvoke([
-                SystemMessage(content=_PROMPT), HumanMessage(content=request),
+                SystemMessage(content=prompt), HumanMessage(content=request),
             ]), timeout=90)
         _record_usage_if_unhooked(meter, 0, response, meta["model_name"])
     except TimeoutError:
@@ -254,7 +259,7 @@ async def suggest(session: AsyncSession, *, current: dict[str, str], options: di
     try:
         if getattr(response, "tool_calls", None) or getattr(response, "invalid_tool_calls", None):
             raise ValueError
-        result = _answer(response.content, message, facts, choices)
+        result = parse(response.content)
     except (AttributeError, KeyError, RecursionError, TypeError, ValueError):
         raise ValueError("无法核实模型建议的原文依据或修改范围。请补充说明后重试，已有口径未更改。") from None
     usage = meter.summary()

@@ -23,7 +23,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.coded import CodedHTTPException
-from app.chat import definition_maintenance, definition_requests
+from app.chat import definition_maintenance, definition_requests, task_suggestions
 from app.api.deps import actor_of, ensure_role
 from app.db.base import get_session
 
@@ -102,6 +102,16 @@ async def get_feedback_queue(
 
     ensure_role("builder")
     return await list_feedback_queue(session, reason=reason, unhandled_only=unhandled_only, limit=limit, offset=offset)
+
+
+@router.post("/api/chat/task-suggestions")
+async def suggest_tasks(payload: task_suggestions.Request, session: AsyncSession = Depends(get_session)):
+    try:
+        return await task_suggestions.suggest(session, payload.message)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    except RuntimeError as exc:
+        raise HTTPException(503, str(exc)) from None
 
 
 class DefinitionReadIn(BaseModel):
