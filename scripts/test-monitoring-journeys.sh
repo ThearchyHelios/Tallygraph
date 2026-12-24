@@ -57,6 +57,8 @@ cd backend
   tests/test_watch_roster_browser.py tests/test_watch_list_browser.py::test_watch_list_in_browser \
   tests/test_watch_maintenance.py::test_watch_maintenance_browser \
   tests/test_definition_requests_browser.py::test_business_request_in_browser \
+  tests/test_chat_dialogue_browser.py tests/test_chat_answer_definitions_browser.py \
+  tests/test_chat_watch_question_browser.py tests/test_chat_attribution_objects.py::test_reader_opens_existing_answer_and_runs_bound_comparison \
   tests/test_chat_actions_browser.py::test_chat_task_handoff \
   tests/test_object_lookup_browser.py tests/test_dashboard_questions_browser.py \
   tests/test_plan_definition.py::test_plan_entry_choice_in_browser \
@@ -79,6 +81,14 @@ skipped = [test.get("name") for test in tests if test.find("skipped") is not Non
 if skipped:
     raise SystemExit(f"监控浏览器验收存在跳过项 {skipped}")
 required = [
+    *(f"modeling/{journey}/{label}/{view}.png"
+      for label in ("工厂", "门店", "网点")
+      for journey, views in {
+          "question-state": ("action", "changed", "restored"),
+          "question-attribution": ("scope", "comparison"),
+          "watch-question": ("answer", "selection", "preview", "saved"),
+          "answer-definitions": ("suggestion", "review", "undo"),
+      }.items() for view in views),
     *(f"modeling/dashboard-questions/{label}/{view}.png"
       for label in ("工厂", "门店", "网点") for view in ("inline", "choice", "answer")),
     *(f"modeling/object-lookup/{view}.png" for view in ("choice", "plant", "line", "direct")),

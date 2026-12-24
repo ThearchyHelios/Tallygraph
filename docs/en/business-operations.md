@@ -7,10 +7,10 @@ This guide tracks changes to business tasks, verification and recovery. Before c
 | Task | Starting point | What to confirm |
 | --- | --- | --- |
 | Identify the number used | Ask → definitions, or Metrics → compare | Subject, business date, inclusion and exclusion rules, aggregation, source and edition |
-| Change an owner, alias or calculation | Metrics → maintain, or Ask → business actions | Compare the old and new values. For calculations, enter independent reference values before submission or publication |
+| Change an owner, alias or calculation | Answer → feedback → incorrect definition, or Metrics → maintain | Compare the old and new values. For calculations, enter independent reference values before submission or publication |
 | Request a new metric | Ask → business actions → create metric | Describe the need and check the sources and fields. Verify and publish in Modeling before use |
 | Investigate a change | Select a metric and comparison periods under the answer | Separate readings, verified explanations and unresolved leads. A builder can maintain a reusable attribution plan |
-| Receive ongoing alerts | Metrics → new watch, or Monitoring → my watches | Check scope, comparison, units, duration, recovery, timing and recipients. Replay a version before activating it separately |
+| Receive ongoing alerts | Answer → track this result, or Monitoring → my watches | Check scope, comparison, units, duration, recovery, timing and recipients. Replay a version before activating it separately |
 | Review an incident or request | My work → assigned task | Recovery and review completion are separate, as are approval and execution |
 | Update schedules or budgets in bulk | Manage → bulk monitoring maintenance | Check which fields change or stay the same. A bulk save updates drafts only |
 
@@ -117,11 +117,37 @@ Automatic, quick and deep analysis share a single interpretation of the business
 | Results by group | Delivery counts by branch on December 22 | Check the business name of each branch. A single confirmed dimension with up to 100 groups is supported. |
 | Difference for one object | How much did settled receipts at store 1050 change on December 22 compared with December 21? | Check the store, both readings and the direction. Reversing the comparison reverses the sign. |
 
-Grouping and comparisons require a dated definition that supports the calculation. Compare adjacent days, full weeks or full months. A missing period stays missing. On a Monday, a request for this week keeps its weekly meaning. Use a separate analysis for annual comparisons, mixed time units or rankings.
+Grouping and comparisons require a dated definition that supports the calculation. Directly compare adjacent days, full weeks or full months. After a daily result, comparing with last week uses the same weekday. For a full period, compare with last year using the same calendar day, calendar month or ISO week number. Only those two periods count. Missing data stays missing. Choose another comparison if a leap day or week has no counterpart or a period is partial. The difference is target minus baseline. Percentage measures use percentage points.
 
-### Change one condition in a follow-up
+### Adjust conditions in a conversation
 
-After a successful query for one metric and one object, ask about 1051 in the same conversation. Then ask about December 23. The first follow-up keeps the metric and date. The second keeps the newly selected object. Reconfirm after changes to the source, permissions or metric version, or when changing multiple conditions. Check the object and full date in the answer.
+Read the calculation details below an answer. Verified metrics carry their scope across quick and deep modes and page reloads. Check the object, date, exclusions and edition after each change. The following examples illustrate the conversation in translation.
+
+| First question | Follow-up | Verification |
+| --- | --- | --- |
+| What was TEEP for factory 1050 on December 21? | Change to factory 1051 on December 22 | Both date and factory change. The metric edition and eligibility rules stay fixed |
+| How much did store 1050 receive on December 22? | Exclude direct sales, then compare with last year | The store and exclusion apply to both periods. Unlisted channels still count |
+| How many deliveries were received on December 22? | Group by branch, then show the combined figure | Check each branch, then recompute totals, distinct counts or ratios using the original rule |
+| What were the delivery count and parcel weight for one branch? | Confirm the date, then ask for parcel weight alone | Keep the shared branch and date and return one measure |
+
+- Clear a single filter by naming its dimension. Undo reruns the last verified scope and can be repeated. Start a fresh topic to stop inheriting conditions. Saved answers stay intact.
+- A follow-up such as “And receipts on December 21?” keeps the store. Asking a complete question for the total on that date starts a new lookup. Clear the store filter explicitly to remove doubt. Retrying a verified edit preserves undo. A failure or retry after a reset cannot restore the previous results.
+- After a completed query, today refers to the business day of the new request. Clarification of an unfinished question stays anchored to the original request. Changing just the object or comparison relation preserves the confirmed date.
+- Correct an unknown restriction before continuing. Ask again after a source, grant, definition or object mapping changes. Fixed workflow queries and free exploration without bound metrics have more limited editing support.
+- A single metric can exclude a confirmed member. Clear an existing filter on that dimension first. Unverified names, unsupported templates and multi-metric exclusions require clarification.
+
+### Find a definition in a large directory
+
+Use a name, alias or business description. Search runs over the authorized directory using names, aliases, descriptions, dimensions and confirmed entities. The model receives business names, aliases and dimensions for up to forty candidates. Review the full proposed question before accepting a paraphrase. Identically named alternatives still require selection. For example, check whether a published monthly report includes voided receipts before choosing it over a metric that counts only valid payments. Changing the date preserves distinct aliases chosen for multiple measures.
+
+A recent explicit choice can break a tie when neither an explicit metric nor conversation context determines the match. The system checks ownership, access, edition and query evidence. A negative rating or archiving that conversation withdraws the signal. Previous questions and answers stay out of the catalog. Evaluations exclude personal preferences.
+
+### Continue work from an answer
+
+- Ask why a value changed to return to the verified comparison. Check dates and objects before starting an investigation. The scope carries over across source code collisions, timestamps and long histories. A changed mapping prevents reassessment of the old report.
+- Request a definition correction or select the incorrect definition category in feedback. Check the edition used, adopt or edit assistant suggestions, preview and submit. The owner reviews the changes before publishing and can restore an earlier version. Reviewers see the edition and adoption record. Access to the original question and results stays restricted.
+- Request monitoring or track the result directly. Select one or more displayed groups or explicitly confirm all authorized objects. Preview and save a version. Replay and confirm before activation. Reopen a linked watch from the original answer.
+- Nonadjacent comparisons and exclusions cannot be forwarded directly to adjacent-period diagnosis or monitoring. Query the period and included objects separately first. Asking for an action alone never publishes a definition, launches diagnosis or enables monitoring.
 
 Confirmed metric requests use the selected version and current permissions before the system checks the actual query results. Verified figures can still be displayed if the final explanation times out. The system withholds unsupported numbers if evidence is missing, incomplete, masked or outside the selected scope. For unregistered metrics, explore confirmed business labels on authorized sources. Exploratory answers do not create official definitions.
 
@@ -322,12 +348,20 @@ Check three different calculations. In the retail fixture the same customer pays
 
 From the repository root run `bash scripts/test-monitoring-journeys.sh`. The script builds the frontend, runs isolated database and browser journeys, and checks results and output files. Use `PYTHON` to select an interpreter with the backend test dependencies and `CHROME_BIN` for the browser.
 
-For live-provider checks, set `AGENTLAB_MODELING_DIST` to a production build, `AGENTLAB_MODELING_OUT` to a new output directory, `AGENTLAB_WATCH_LIVE_MODEL` to the model and `AGENTLAB_WATCH_LIVE_ENDPOINT_FILE` to a file containing only the loopback endpoint. Run the following from `backend`. Keep provider credentials in the separate relay.
+For live-provider checks, set `AGENTLAB_MODELING_DIST` to a production build, `AGENTLAB_MODELING_OUT` to a new output directory, `AGENTLAB_WATCH_LIVE_MODEL` to the model and `AGENTLAB_WATCH_LIVE_ENDPOINT_FILE` to a file containing only the loopback endpoint. Run the following from `backend`. Keep provider credentials in the separate relay. Verify model identity and usage alongside the metric edition, dates, objects, returned values and access changes. Fault injection and boundary checks keep deterministic inputs.
 
 ```sh
 python -m pytest -o addopts= -q tests/live_business_questions.py \
   tests/test_chat_actions_browser.py tests/test_metric_directory_browser.py \
-  tests/test_domain_ui_browser.py
+  tests/test_domain_ui_browser.py tests/test_chat_calendar_intent.py \
+  tests/test_chat_intent*.py tests/test_chat_multi_object_scope.py \
+  tests/test_chat_object_questions.py tests/test_chat_object_codes.py \
+  tests/test_chat_published_calendar.py tests/test_chat_answer_scope.py \
+  tests/test_chat_answer_actions.py tests/test_chat_attribution_objects.py \
+  tests/test_chat_answer_definitions.py tests/test_chat_answer_definition_assistant.py \
+  tests/test_chat_answer_definitions_browser.py tests/test_chat_watch_question.py \
+  tests/test_chat_watch_question_browser.py tests/test_chat_dialogue_browser.py \
+  tests/test_dashboard_questions_browser.py tests/test_object_lookup_browser.py
 ```
 
 Deploy the frontend and backend together. Custom modeling clients must send the current review reference as described in the revision instructions above. Before rollout, check existing links to similarly named metrics, active watches and pending requests. Retain active versions for rollback.
