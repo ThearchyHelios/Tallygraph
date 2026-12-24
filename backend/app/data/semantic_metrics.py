@@ -1624,6 +1624,7 @@ def compile_metric_sql(
     monitoring_series: bool = False,
     filter_predicates: list[str] | None = None,
     local_filter_codes: bool = False,
+    excluded_dimensions: Sequence[str] = (),
 ) -> tuple[str, list[dict[str, Any]]]:
     """把语义指标卡片（单表表达式或多表参数化 SQL 模板）与动态查询条件编译为单条确定性只读 SELECT 语句。
 
@@ -1763,7 +1764,13 @@ def compile_metric_sql(
             where_parts.append(f"{q_date} <= {_format_date_bound_sql(d_to, kind=kind, temporal_kind=date_temporal_kind)}")
 
     alignments: list[dict[str, Any]] = []
+    if excluded_dimensions and (m.get("calc_mode") != "expression"
+                                or not set(excluded_dimensions).issubset(filters or {})):
+        raise MetricInvalid("无法确认排除条件的范围。", field="filters")
     for raw_fk, raw_fv in (filters or {}).items():
+        exclude = raw_fk in excluded_dimensions
+        if exclude and (not isinstance(raw_fv, str) or not raw_fv.strip()):
+            raise MetricInvalid("排除条件需要一个已确认的对象。", field="filters")
         if raw_fv is None or raw_fv == "" or raw_fv == []:
             continue
         fk_tok = str(raw_fk or "").strip().lower()
@@ -1807,7 +1814,13 @@ def compile_metric_sql(
                         continue
             resolved_vals.append(v)
         q_col = _format_col_ref(source, table_name, col_name)
-        if len(resolved_vals) == 1:
+        if exclude:
+            # Unknown and newly added members are still in scope. The catalog
+            # of approved names is not an exhaustive list of all observed rows.
+            if ent is None or not ent.members or translated is None:
+                raise MetricInvalid("无法核实要排除的对象。", field="filters")
+            where_parts.append(f"({q_col} IS NULL OR {q_col} <> {_sql_literal(resolved_vals[0], dialect=kind)})")
+        elif len(resolved_vals) == 1:
             where_parts.append(f"{q_col} = {_sql_literal(resolved_vals[0], dialect=kind)}")
         else:
             in_list = ", ".join(_sql_literal(x, dialect=kind) for x in resolved_vals)

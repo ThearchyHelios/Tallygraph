@@ -39,6 +39,8 @@ class Comparison:
 
 
 def periods(scope: dict) -> Comparison:
+    if scope.get("metric_exclusions"):
+        return Comparison(reason="不能将排除条件当作选中对象归因，请先指定要分析的对象。")
     if scope.get("comparison_kind"):
         return Comparison(reason="这两期不相邻，不能用相邻期间的变化解释差额。请先查询相邻的两期再分析。")
     try:

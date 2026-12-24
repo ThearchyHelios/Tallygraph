@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import timedelta
 import re
 import unicodedata
 
@@ -17,7 +18,7 @@ _UNALIGNED = "无法确定两个可比的完整期间，请分别写明要比较
 _PERIOD = (
     r"去年(?:的)?同(?:期|一?[天日月周])|(?:前|上)(?:一|1)[天日]|"
     r"(?:前|上)(?:一|1)?个?(?:周|星期|礼拜)(?:同期|同一天)?|(?:前|上)(?:一|1)?个?月|"
-    r"(?:前|上)(?:一|1)?期"
+    r"(?:前|上|下)(?:一|1)?期"
 )
 _PAIR = re.compile(
     rf"(?P<prefix>对比|比较|比|较|和|跟|与)?(?:一下|下)?(?P<period>{_PERIOD})"
@@ -65,7 +66,19 @@ def plan(subject) -> intent_comparison.Plan | None:
         return None
 
     scope = {"comparison": {"base": pair.base, "target": pair.target}}
-    if kind:
+    end = p.end
+    if term.startswith("下"):
+        # A direct "前天比昨天" subtracts the later bucket. Preserve this
+        # direction on object changes and calendar edits, including across months.
+        try:
+            following = (p.end + timedelta(days=1)).isoformat()
+            base = following[:7] if pair.grain == "month" else following
+            _, end = period_days(base, pair.grain)
+        except (ValueError, OverflowError):
+            return None
+        start = p.start
+        scope["comparison"]["base"] = base
+    elif kind:
         start = intent_comparison.reference(p.start, pair.grain, kind)
         if not start:
             return None
@@ -73,7 +86,7 @@ def plan(subject) -> intent_comparison.Plan | None:
         scope["comparison"]["base"] = start.isoformat()[:7] if pair.grain == "month" else start.isoformat()
     else:
         start, _ = period_days(pair.base, pair.grain)
-    return intent_comparison.Plan(Period(start, p.end, pair.grain), metric_choice.lookup_text(subject), scope)
+    return intent_comparison.Plan(Period(start, end, pair.grain), metric_choice.lookup_text(subject), scope)
 
 
 def amend(prior, question: str, reading):
@@ -83,6 +96,7 @@ def amend(prior, question: str, reading):
     scope = prior.scope
     original = prior.subject
     if (not original.calendar_day or original.selected != (scope.get("metric_id"), scope.get("metric_version"))
+            or tuple(scope.get("metric_exclusions") or ()) != original.exclusions
             or scope.get("metrics") or scope.get("comparison") or scope.get("metric_group")
             or meaning.bounds(original.period) != {key: scope.get(key) for key in ("start", "end", "grain")}):
         return None, _MISSING

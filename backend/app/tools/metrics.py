@@ -172,6 +172,7 @@ async def run_metric_query(
                 entities=entities,
                 include_text_timestamps=bool(scope),
                 local_filter_codes=bool(scope and scope.get("metric_filters")),
+                excluded_dimensions=(scope or {}).get("metric_exclusions", ()),
                 date_from=first,
                 date_to=last,
                 group_by_date=group_by_date,

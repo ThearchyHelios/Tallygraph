@@ -29,6 +29,7 @@ class Subject:
     object_values: tuple[tuple[str, str], ...] = ()
     object_date_text: str = ""
     intent_kind: str = ""
+    exclusions: tuple[str, ...] = ()
     comparison_reply: str = ""
     comparison_filters: tuple[tuple[str, str], ...] = ()
 
@@ -57,6 +58,7 @@ class Subject:
             tuple(raw["selected"]) if raw["selected"] else None,
             tuple(raw["options"]), tuple((k, v) for k, v in raw["candidates"]),
             members=tuple((k, v) for k, v in raw.get("members", ())),
+            exclusions=tuple(raw.get("exclusions") or ()),
             intent_kind=raw.get("intent_kind") or "",
             comparison_reply=raw.get("comparison_reply") or "",
             comparison_filters=tuple((k, v) for k, v in raw.get("comparison_filters", ())),

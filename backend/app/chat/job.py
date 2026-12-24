@@ -543,7 +543,7 @@ class ChatTurnExecution(runtime.JobRun):
                 self.request = {**self.request, BINDINGS: locked}
                 await self._job(request=self.request)
             if driver.question_scope:
-                public = {k: v for k, v in driver.question_scope.items() if k not in ("metric_key", "metric_id", "metric_filters", "metric_filter_labels", "metric_group")}
+                public = {k: v for k, v in driver.question_scope.items() if k not in ("metric_key", "metric_id", "metric_filters", "metric_filter_labels", "metric_group", "metric_exclusions")}
                 if driver.question_scope.get("metric_filters"):
                     from app.chat.object_filters import display_names
 
@@ -615,6 +615,8 @@ class ChatTurnExecution(runtime.JobRun):
             # Freeze the same definition. Validate its grants again when the run starts.
             keep = {key: prior.request[key] for key in (BINDINGS, "definition_ref", "definition", "anchor_ms")
                     if key in prior.request}
+            if amended.selected != prior.subject.selected:
+                keep = {"anchor_ms": prior.request.get("anchor_ms")}
             parent = prior.request.get("business_parent") if prior.undo else prior.turn_id
             self.request.update(keep, amended=True, business=amended.dump(), business_parent=parent,
                                 restored=prior.undo)

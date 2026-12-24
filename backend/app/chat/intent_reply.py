@@ -19,6 +19,7 @@ _UNDO = re.compile(r"(?:请|帮我)?(?:再)?(?:撤销|撤回|取消)(?:上一次
 _RESET = re.compile(r"(?:请|帮我)?(?:重新开始|换个话题|清空(?:对话)?上下文|开始新问题|不再沿用上次条件)")
 _CLEAR = re.compile(r"(?:取消|移除|清除|清空|不限(?:制)?|所有|全部)(.*?)(?:的?筛选(?:条件)?|的?限制)?")
 _ALL = {"所有筛选", "全部筛选", "全部筛选条件", "所有筛选条件", "筛选条件", "筛选"}
+_EXCLUDE = re.compile(r"(?:去掉|不含|不包含|排除|剔除|不算|不计入|不包括)(.+)")
 _TOTAL = re.compile(r"合起来(?:看|算)?|合计|汇总|总计|不分组|取消分组")
 
 
@@ -81,7 +82,8 @@ async def previous(execution, sources, text):
             return None
         items = scope.get("metrics") or [scope]
         revisions = tuple((item["metric_id"], item["metric_version"]) for item in items)
-        if revisions != (subject.members or (subject.selected,)):
+        if (tuple(scope.get("metric_exclusions") or ()) != subject.exclusions
+                or revisions != (subject.members or (subject.selected,))):
             return None
         metric = verified.bindings[items[0]["metric_key"]].metric
         labels = object_filters.spoken_labels([d for d in metric.dimensions or [] if not d.get("contribution_only")])
@@ -106,6 +108,7 @@ def _compose(prior, p, filters, group):
     words.append("和".join(m["metric_name"] for m in items))
     values = tuple((prior.labels[k] if prior.subject.members else k, v) for k, v in filters.items())
     return replace(prior.subject, question=" ".join(words), period=p, object_values=values,
+                   exclusions=tuple(k for k in prior.subject.exclusions if k in filters),
                    object_date_text="", intent_kind="breakdown" if group else "lookup")
 
 
@@ -124,7 +127,7 @@ def _clear(text, prior, filters):
 
 
 async def amend(prior: Prior | None, question, reading, sources):
-    from app.chat import intent_compare_reply
+    from app.chat import intent_compare_edit, intent_compare_reply
 
     if reset(question):
         return None, "已清空沿用条件。请告诉我新的指标和时间范围。"
@@ -135,16 +138,65 @@ async def amend(prior: Prior | None, question, reading, sources):
     async with SessionLocal() as session:
         named = await metric_choice.choose(session, question, sources)
         if named.metric or named.multiple or named.question:
-            return None, ""
+            return await _switch(session, prior, named, question)
+        if prior.scope.get("comparison"):
+            single = intent_compare_edit.for_edit(prior)
+            if not single:
+                return None, _UNCERTAIN
+            if intent_compare_edit.cancel(question):
+                return single.subject, ""
+            if intent_compare_reply.candidate(question):
+                return intent_compare_reply.amend(single, question, reading)
+            edited, issue = await _edit(session, single, question, reading)
+            return intent_compare_edit.resume(prior, edited) if edited else (None, issue or _UNCERTAIN)
         if intent_compare_reply.candidate(question):
             return intent_compare_reply.amend(prior, question, reading)
         return await _edit(session, prior, question, reading)
 
 
+async def _switch(session, prior, choice, question):
+    """A metric-only follow-up must not borrow a similarly named but unrelated dimension."""
+    from app.semantics.publication import CalendarIssue, comparable_contexts
+    from app.semantics.metric_access import _normalize
+
+    metric = choice.metric
+    if not metric or not re.match(r"那|只看|换(?:成|到)|改(?:成|为)|再看", question):
+        return None, ""
+    term = _SUFFIX.sub("", _PREFIX.sub("", question)).strip()
+    if _normalize(term) not in {_normalize(t) for t in [metric.name, *(metric.aliases or [])]}:
+        return None, ""
+    if prior.scope.get("comparison") or prior.scope.get("metric_exclusions"):
+        return None, "请先取消比较或排除条件，再更换指标。"
+    original = prior.metric
+    issue = "两个指标的业务日期或对象范围无法对应，请写明新指标的时间和对象。"
+    if metric.source_id != original.source_id or not metric.date_column or not original.date_column:
+        return None, issue
+    try:
+        await comparable_contexts(session, [original, metric])
+    except CalendarIssue:
+        return None, issue
+    dims = [d for d in metric.dimensions or [] if not d.get("contribution_only")]
+    labels = object_filters.spoken_labels(dims)
+    def identity(m, d):
+        return d.get("entity_key") or (m.table_name, d["column"], m.sql_template)
+    keys = {}
+    filters = prior.scope.get("metric_filters") or {}
+    group = prior.scope.get("metric_group")
+    for old in original.dimensions or []:
+        key = old["key"]
+        if key in filters or key == group:
+            mapped = [d["key"] for d in dims if labels[d["key"]] == prior.labels[key]
+                      and identity(metric, d) == identity(original, old)]
+            if len(mapped) != 1:
+                return None, issue
+            keys[key] = mapped[0]
+    subject = replace(prior.subject, members=(), selected=(metric.id, metric.version))
+    updated = replace(prior, metric=metric, scope=metric_choice.bind({}, metric), labels=labels, subject=subject)
+    return _compose(updated, subject.period, {keys[k]: v for k, v in filters.items()}, keys.get(group)), ""
+
+
 async def _edit(session, prior, question, reading):
     original = prior.subject
-    if prior.scope.get("comparison"):
-        return None, _UNCERTAIN
     day = date.fromisoformat(original.calendar_day) if original.calendar_day else meaning.business_day()
     p = original.period
     filters = dict(prior.scope.get("metric_filters") or {})
@@ -154,6 +206,11 @@ async def _edit(session, prior, question, reading):
         return _compose(prior, replace(p, grain="total"), filters, None), ""
     if _clear(text, prior, filters):
         return _compose(prior, p, filters, group), ""
+    exclude = _EXCLUDE.fullmatch(text)
+    if exclude:
+        text = exclude[1]
+        if original.members or prior.metric.calc_mode != "expression":
+            return None, "排除对象需要使用单个支持维度筛选的指标。"
     selected, issue = intent_breakdown._group(text, prior.metric, reading)
     if issue:
         return None, issue
@@ -162,6 +219,7 @@ async def _edit(session, prior, question, reading):
             return None, "请先选择一个指标，再按业务维度分组。"
         dim, _, text = selected
         group = dim["key"]
+        text = text.strip()
     edit = period.resolve_period(text, day)
     if edit.reason:
         return None, edit.reason
@@ -178,18 +236,39 @@ async def _edit(session, prior, question, reading):
         text = period.without_period(text).strip()
         text = _PREFIX.sub("", text).strip()
     if not text:
+        if exclude:
+            return None, _UNCERTAIN
         if not (selected or has_window or edit.grain):
             return None, _UNCERTAIN
     else:
         values = dict(intent.object_values(reading, replace(original, question=question), prior.metric)) if reading else {}
         changed, error = await metric_choice.segment(session, text, prior.metric, grain=p.grain, proposed=values)
         if error or not changed:
-            if (has_window or edit.grain or selected or unbound_reply(question, reading)
+            if (exclude or has_window or edit.grain or selected or unbound_reply(question, reading)
                     or values or re.match(r"那|换成|改成|只看|排除|去掉|不含|取消|不限", question)):
                 return None, error or _UNCERTAIN
             return None, ""
+        if exclude:
+            if len(changed) != 1 or set(changed).intersection(filters):
+                return None, "该维度已有筛选，请先取消对应筛选再指定要排除的对象。"
+            key = next(iter(changed))
+            if not await _registered(session, prior.metric, key):
+                return None, "排除对象需要核实业务名单，请先确认该对象的业务名称和编号。"
         filters.update(changed)
+        result = _compose(prior, p, filters, group)
+        excluded = (original.exclusions + (key,)) if exclude else tuple(k for k in original.exclusions if k not in changed)
+        return replace(result, exclusions=excluded), ""
     return _compose(prior, p, filters, group), ""
+
+
+async def _registered(session, metric, key):
+    from app.data.entities import list_entities
+    from app.db.models import DataSource
+
+    source = await session.get(DataSource, metric.source_id)
+    dim = next(d for d in metric.dimensions if d["key"] == key)
+    matches = list(object_filters._entities(metric, dim, await list_entities(session), source))
+    return bool(len(matches) == 1 and matches[0].members)
 
 
 def unbound_reply(text, reading):

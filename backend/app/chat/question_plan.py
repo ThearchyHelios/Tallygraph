@@ -124,8 +124,17 @@ async def resolve(session: AsyncSession, subject: clarification.Subject, sources
     if not investigation:
         grouped = await intent_breakdown.resolve(session, subject, choice, reading)
         if grouped:
-            return _resolved(*grouped)
-    return await _single(session, subject, choice, investigation)
+            return _with_exclusions(_resolved(*grouped))
+    return _with_exclusions(await _single(session, subject, choice, investigation))
+
+
+def _with_exclusions(plan):
+    excluded = plan.subject.exclusions
+    if not excluded or plan.reason:
+        return plan
+    if not set(excluded).issubset(plan.scope.get("metric_filters") or {}):
+        return Plan(plan.subject, reason="排除条件无法核实，请重新确认筛选范围。")
+    return replace(plan, scope={**plan.scope, "metric_exclusions": list(excluded)})
 
 
 async def _single(session, subject, choice, investigation):

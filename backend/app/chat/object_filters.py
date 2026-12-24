@@ -146,5 +146,7 @@ def display_names(scope):
     for key, term in (scope.get("metric_filters") or {}).items():
         kind = (scope.get("metric_filter_labels") or {}).get(key, "")
         qualified = f"{kind} {term}" if kind and kind not in term else term
+        if key in scope.get("metric_exclusions", ()):
+            qualified = "排除" + qualified
         names.append(re.sub(r"[^\w ·（）()-]", "", qualified))
     return names
