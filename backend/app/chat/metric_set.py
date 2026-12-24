@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.chat import clarification, meaning, metric_choice
 from app.chat.definitions import directory
-from app.semantics.publication import published_context
+from app.semantics.publication import CalendarIssue, comparable_contexts
 
 
 async def resolve(session: AsyncSession, subject: clarification.Subject, sources: Sequence[str],
@@ -38,17 +38,17 @@ async def resolve(session: AsyncSession, subject: clarification.Subject, sources
     metrics = list(selected.values())
     if len({m.source_id for m in metrics}) != 1 or not all(m.date_column for m in metrics):
         return subject, {}, "这组指标的数据来源不同或缺少业务日期，请分别提问。"
-    calendars = set()
-    for metric in metrics:
-        context = await published_context(session, metric) or {}
-        calendars.add((context.get("timezone", meaning.ZONE.key),
-                       context.get("rule", {}).get("business_day_cutoff_hour", 0)))
-    if len(calendars) > 1:
-        return subject, {}, "指标的时区或业务切日不一致，请分别确认统计日期。"
+    try:
+        contexts = await comparable_contexts(session, metrics)
+    except CalendarIssue as exc:
+        return subject, {}, str(exc)
 
     text = metric_choice._calendar_text(question, metrics) or question
     choice = metric_choice.Choice(metric=metrics[0], calendar_text=text)
-    subject = await meaning.calendar_subject(session, subject, choice, anchor_ms, initial=not subject.members)
+    subject = await meaning.calendar_subject(
+        session, subject, choice, anchor_ms, initial=not subject.members,
+        context=contexts[metrics[0].key],
+    )
     subject = replace(subject, members=revisions)
     # Remove only the business names. Leave dates and filters for the same checks as single queries.
     rest = metric_choice._normalize(text)

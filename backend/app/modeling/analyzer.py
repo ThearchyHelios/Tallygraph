@@ -31,6 +31,7 @@ from sqlalchemy import desc, select
 
 from app.modeling.measures import validate_measure_roles
 from app.semantics.measures import KIND_LABELS, Measure
+from app.semantics.publication import VALID_SHIFT_MODES as _VALID_SHIFT_MODES, WEEKDAY_ORDER as _WEEKDAY_ORDER
 from app.modeling.period_evidence import OPTIONS, affirmative_clauses, period_question, proposals
 from app.domain_packs.registry import CALENDARS, DomainPack, guidance, options as pack_options, select_pack, validate_selection
 from sqlalchemy.exc import IntegrityError
@@ -402,9 +403,7 @@ _VALID_TIMESTAMP_KINDS = frozenset({
     "auto", "explicit_offset", "naive_with_stored_tz", "date_only", "require_offset_or_stored_tz",
 })
 _VALID_CALENDAR_REFS = frozenset(CALENDARS)
-_VALID_SHIFT_MODES = frozenset({"none", "single_shift", "two_shift", "three_shift", "continuous_24h", "custom"})
-_VALID_WEEKDAYS = frozenset({"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"})
-_WEEKDAY_ORDER = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+_VALID_WEEKDAYS = frozenset(_WEEKDAY_ORDER)
 _LAG_TO_OPTION_KEY: dict[int, str] = {
     0: "strict_same_period_only",
     1: "same_period_with_onsite_check",

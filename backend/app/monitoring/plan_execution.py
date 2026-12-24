@@ -17,7 +17,7 @@ from app.monitoring.plan_engine import evaluate_plan
 from app.monitoring.plan_types import PlanDocument
 from app.monitoring.quality import snapshot_metric_definition
 from app.monitoring.subjects import validate_scope_strict
-from app.semantics.publication import published_context
+from app.semantics.publication import published_contexts
 
 
 def digest(data):
@@ -32,8 +32,10 @@ async def fingerprints(session, metric, draft):
         SemanticMetric.key.in_(keys), SemanticMetric.source_id == metric.source_id,
         SemanticMetric.default_time_grain == metric.default_time_grain,
     ))
-    for m, _ in rows:
-        ctx = await published_context(session, m)
+    metrics = [m for m, _ in rows]
+    contexts = await published_contexts(session, metrics)
+    for m in metrics:
+        ctx = contexts[m.key]
         snap = snapshot_metric_definition(m, entities=entities, timezone_name=ctx.get("timezone") or "Asia/Shanghai")
         bindings[m.key] = digest([m.id, m.version, snap.definition_hash, snap.dependency_hash, ctx])
     return bindings

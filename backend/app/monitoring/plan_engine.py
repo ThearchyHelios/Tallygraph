@@ -30,7 +30,7 @@ from app.monitoring.plan_math import PlanIssue, Reading, check_formula, closes, 
 from app.monitoring.plan_types import PlanDocument, PlanNode
 from app.monitoring.reconcile import reconcile_metric_periods
 from app.monitoring.subjects import parent_dims_for_metric, resolve_canonical_object_scope
-from app.semantics.publication import published_context
+from app.semantics.publication import CalendarIssue, comparable_contexts
 from app.semantics.windows import period_days
 
 log = logging.getLogger(__name__)
@@ -43,6 +43,7 @@ class _Bound:
     source: DataSource
     metrics: dict[str, SemanticMetric]
     steps: list[tuple[PlanNode, str]]
+    contexts: dict[str, dict]
 
     @property
     def grain(self):
@@ -122,7 +123,11 @@ async def _bind(session, metric_key, draft, principal):
             await _normalize_metric_payload(session, {"links": []}, existing=metric)
         except (LookupError, ValueError):
             raise PlanIssue(f"「{metric.name}」的来源字段已变化、不可用或已被遮罩，请重新核对指标。") from None
-    return _Bound(root, source, metrics, steps)
+    try:
+        contexts = await comparable_contexts(session, list(metrics.values()))
+    except CalendarIssue as exc:
+        raise PlanIssue(str(exc)) from None
+    return _Bound(root, source, metrics, steps, contexts)
 
 
 async def validate_plan(session: AsyncSession, *, metric_key: str, draft: dict, principal) -> list[str]:
@@ -169,7 +174,6 @@ class _Execution:
         self.entities = entities
         self.ledger = ledger
         self.values: dict[str, Reading] = {}
-        self.contexts: dict[str, dict] = {}
         self.evidence: dict[str, dict] = {}
         self.groupings: dict[tuple[str, str], dict] = {}
 
@@ -177,13 +181,7 @@ class _Execution:
         if key in self.values:
             return self.values[key]
         metric = self.plan.metrics[key]
-        context = self.contexts[key] = await published_context(self.session, metric)
-        if key != self.plan.root.key:
-            root = self.contexts[self.plan.root.key]
-            if (context.get("timezone", "Asia/Shanghai") != root.get("timezone", "Asia/Shanghai")
-                    or context.get("rule", {}).get("business_day_cutoff_hour", 0)
-                    != root.get("rule", {}).get("business_day_cutoff_hour", 0)):
-                raise PlanIssue(f"「{metric.name}」的时区或切日时间与主指标不同，请先统一统计期间。")
+        context = self.plan.contexts[key]
         # The watch's outer ledger.run already guards every source dispatch
         # and the deadline. Only real reconciliation is prerequisite work.
         reconcile_stage = self.ledger if context.get("reconcile_spec") else None
@@ -244,7 +242,7 @@ class _Execution:
                 raise PlanIssue("没有可核对的分组明细。")
             grouped.append(by_member)
         base, target = grouped
-        additive = _additive(metric, self.contexts[reading.key])
+        additive = _additive(metric, self.plan.contexts[reading.key])
         if additive and (not closes(reading.base, sum(base.values())) or not closes(reading.target, sum(target.values()))):
             raise PlanIssue("分组合计与指标读数不一致，已停止计算贡献。")
         # Do not assume a missing member was zero for that period.
