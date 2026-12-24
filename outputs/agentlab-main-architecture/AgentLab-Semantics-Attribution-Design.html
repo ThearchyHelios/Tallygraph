@@ -1,0 +1,1576 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AgentLab 语义与归因架构设计</title><style>*{box-sizing:border-box}
+:root{--ink:#192f39;--green:#07675f;--dim:#536970;--line:#dce6e4;--wash:#f1f6f4;--paper:#fff;--soft:#edf2ef;--serif:"Songti SC","Noto Serif CJK SC","STSong",Georgia,serif;--mono:"SFMono-Regular",Consolas,"Liberation Mono",monospace}
+html{scroll-padding-top:28px}
+body{background:var(--paper);margin:0;color:var(--ink);font:16px/1.85 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif;-webkit-font-smoothing:antialiased}
+::selection{background:#c6e9de;color:#123e39}
+.wrap{display:grid;grid-template-columns:256px minmax(0,1fr);column-gap:clamp(38px,5.8vw,100px);max-width:1450px;margin:auto;padding:0 clamp(30px,5vw,88px)}
+aside{position:sticky;top:0;height:100vh;overflow:auto;padding:38px 18px 22px 0;border-right:1px solid var(--line);font-size:14px;scrollbar-width:thin}
+a{color:var(--green);text-decoration:none}
+.brand{display:flex;align-items:center;gap:10px;letter-spacing:-.5px;font-weight:700;font-size:21px;color:var(--ink);line-height:1.2}
+.brand svg{width:29px;height:29px}
+.meta{font-size:12px;color:var(--dim);margin:10px 0 25px}
+nav .group{font-size:11px;letter-spacing:1.4px;color:var(--green);font-weight:650;margin:17px 0 5px;padding-left:1px}
+nav a{display:grid;grid-template-columns:23px 1fr;gap:4px;padding:6px 2px;align-items:baseline;line-height:1.45;color:var(--dim)}
+nav a small{font-size:11px;color:var(--green);font-family:var(--mono)}
+nav a:hover,nav a:focus-visible{color:var(--green);background:var(--wash)}
+main{min-width:0;padding:58px 0 80px;max-width:1000px}
+.level1>p{color:var(--dim);font-size:14px}
+.level1>p:first-of-type{line-height:2.1}
+.kicker{font:600 12px/1.5 var(--mono);color:var(--green);letter-spacing:2.5px}
+h1,h2,h3{line-height:1.35;text-wrap:balance}
+h1{font:700 clamp(31px,3.48vw,54px)/1.3 var(--serif);margin:14px 0 15px;letter-spacing:-.5px}
+h2{font:700 clamp(24px,2.35vw,34px)/1.42 var(--serif);margin:0 0 27px;display:flex;align-items:baseline;gap:17px}
+h2 b{font:500 20px/1 var(--mono);color:var(--green)}
+h2 a{margin-left:auto;color:var(--dim);font:400 17px/1.5 sans-serif;padding-left:10px}
+h3{font-size:20px;margin:30px 0 12px;letter-spacing:.3px}
+.level2{margin-top:68px;border-top:2px solid var(--ink);padding-top:26px}
+.level2:target{border-top-color:var(--green)}
+blockquote{margin:25px 0 19px;padding:5px 0 5px 20px;color:var(--green);font-size:18px;font-weight:550;line-height:1.8;border-left:3px solid var(--green)}
+blockquote p{margin:0}
+p{margin:12px 0 16px;overflow-wrap:anywhere}
+strong{color:var(--ink);font-weight:650}
+ul,ol{padding-left:1.45em;margin:12px 0 20px}
+li{padding-left:.35em;margin:9px 0}
+li::marker{color:var(--green);font-weight:650}
+li p{margin:0}
+code{font:normal .88em/1.5 var(--mono);color:#215557;background:#eff5f3;overflow-wrap:anywhere;padding:2px 4px;border-radius:3px;-webkit-box-decoration-break:clone;box-decoration-break:clone}
+.sheet{margin:18px 0 25px;border-top:1px solid #b8cecb;overflow:auto}
+table{border-collapse:collapse;width:100%;font-size:14.5px;line-height:1.72}
+th,td{vertical-align:top;text-align:left;border-bottom:1px solid var(--line);overflow-wrap:anywhere;padding:12px 14px}
+th{font-size:13px;letter-spacing:.35px;color:#254c4d;font-weight:650;background:#e8f1ee;white-space:normal}
+th:first-child,td:first-child{width:22%}
+td:first-child{color:#1c4848;font-weight:550}
+tr:nth-child(even){background:#f8faf9}
+tr:hover td{background:#edf6f3}
+td code{background:transparent;color:#32585e;padding:0;font-size:.9em}
+#s11 .sheet td:first-child{width:31%}
+#s11 .sheet td:nth-child(2){width:18%;font-weight:600}
+#s12 .sheet:first-of-type td:first-child{width:19%}
+#s13 td:first-child{width:14%}
+#s13 td:nth-child(2){width:41%}
+figure{margin:24px 0 22px;padding:22px 26px 18px;background:#f3f7f5;border-block:1px solid #c6dad4;font-size:14px}
+figcaption{font-size:12px;margin-top:16px;line-height:1.65;color:var(--dim)}
+.flow-row{display:grid;grid-template-columns:122px minmax(0,1fr);align-items:baseline;padding:12px 0;gap:12px;border-bottom:1px solid #d8e5e1}
+.flow-row b{font-weight:650;color:var(--green)}
+.flow-row span{display:flex;align-items:baseline;flex-wrap:wrap;gap:5px 20px}
+.flow-row i,.route i{font-style:normal}
+.flow-row.core{color:#fff;background:#154d4a;padding:16px 26px;margin:0 -26px;border:0}
+.flow-row.core b{color:#b2e4d0}
+.route{display:flex;gap:9px;align-items:center;flex-wrap:wrap;margin:8px 0 16px}
+.route i{background:#fff;border:1px solid #c5d9d6;padding:7px 11px;color:#164f4c;font-weight:600}
+.route span{color:var(--green)}
+.route i:last-child{background:#164f4c;color:#fff}
+.label{color:#45605e;font-size:13px}
+.tail{border-top:1px solid var(--line);display:flex;justify-content:space-between;gap:20px;margin-top:56px;padding:20px 0;color:var(--dim);font-size:13px}
+@media(max-height:760px) and (min-width:981px){aside{padding-top:18px}nav .group{margin-top:10px}nav a{font-size:13px;padding:4px 0}.meta{margin:8px 0 12px}}
+@media(max-width:1100px){.wrap{grid-template-columns:220px minmax(0,1fr);padding:0 32px;gap:42px}aside{font-size:13px;padding-right:10px}th,td{padding:10px}}
+@media(max-width:980px){.wrap{display:block;margin:auto;max-width:850px}aside{position:static;height:auto;padding:22px 0 17px;border:0;border-bottom:1px solid var(--line)}.meta{margin:10px 0}.group{display:none}nav{display:flex;gap:18px;overflow:auto}nav a{display:flex;white-space:nowrap;gap:6px}main{padding:32px 0 50px}.level2{margin-top:52px}}
+@media(max-width:640px){body{font-size:15px}.wrap{padding:0 20px}h2{gap:11px}h2 b{font-size:17px}h3{font-size:18px}.level2{margin-top:43px;padding-top:20px}blockquote{font-size:16px;margin-top:19px}.sheet table{min-width:540px;font-size:14px}.sheet table.two{min-width:0}.two td:first-child{width:28%}figure{padding:15px}.flow-row{display:block}.flow-row b{display:block;margin-bottom:5px}.flow-row.core{padding:13px 15px;margin:0 -15px}.route{gap:6px}.route i{padding:4px 8px}}
+@media print{@page{size:A4;margin:17mm 15mm}body{font-size:10.5pt;line-height:1.6}.wrap{display:block;padding:0}aside,h2 a,.tail{display:none}main{max-width:none;padding:0}.level2{margin-top:2em;padding-top:1em;break-before:page}h1{font-size:24pt}h2{font-size:18pt}h3{font-size:13pt}h2,h3,thead{break-after:avoid}li,tr,figure,blockquote{break-inside:avoid}.sheet{overflow:visible}table{font-size:9.2pt}th,td{padding:6px 8px}thead{display:table-header-group}*{print-color-adjust:exact;-webkit-print-color-adjust:exact}}
+
+#s11 .sheet td:first-child{width:32%}#s11 .sheet td:nth-child(2){width:29%;font-weight:400}
+#s02 .sheet table,#s11 .sheet table{min-width:635px}
+#s10 td:first-child{width:21%}
+@media (max-height:760px) and (min-width:981px){nav .group{font-size:10px;margin-top:9px}nav a{padding:3px 0}}
+@media print{#s02 .sheet table,#s11 .sheet table{min-width:0}.deck{display:none}}
+main a[href^="https:"]{text-decoration:underline;text-underline-offset:3px;text-decoration-color:#8db9b0;text-decoration-thickness:1px}
+main a[href^="https:"]:hover{color:#934828;text-decoration-color:#a65336}
+.deck{display:flex;gap:15px;flex-wrap:wrap;align-items:center;line-height:1.5;color:var(--green);font-size:14px;border-top:1px solid var(--line);margin-top:24px;padding:18px 0 0}
+#s05 td:not(:first-child),#s06 td:not(:first-child){font-variant-numeric:tabular-nums}
+#s05 table td:first-child{width:24%}
+.level1>.level2:first-of-type{margin-top:40px}
+figcaption{line-height:1.7}
+.mini{display:grid;grid-template-columns:1fr 50% 1fr;gap:12px;align-items:center;border-bottom:1px solid #d5e3df;padding:12px 0}
+.mini>b{font-size:14px}.mini>em{font-style:normal;font-variant-numeric:tabular-nums;text-align:right;font-weight:bold}
+.mini .scale{position:relative;height:19px}.scale:before{content:"";position:absolute;left:80%;top:-7px;bottom:-7px;width:1px;background:#617d7f}
+.mini .scale i{display:block;position:absolute;height:15px;top:2px}.pos{background:#0a7768}.neg{background:#b5623b}
+.net{background:#253f49}
+@media(max-width:640px){.mini{grid-template-columns:1.1fr 42% 1fr;gap:5px}.mini b,.mini em{font-size:12px}.sheet table{min-width:520px}}
+</style></head>
+<body id="top"><div class="wrap"><aside>
+<a class="brand" href="#top"><svg aria-hidden="true" viewBox="0 0 32 32" xmlns="http://www.w3.org/2000/svg"><path fill="#165e55" d="M1 27 13 4h6L7 27zM14 27l7-14 3 6-4 8z"/><path fill="#b47949" d="m23 27 4-8 4 8z"/></svg>AgentLab</a>
+<div class="meta">语义与归因　/　架构设计</div><nav aria-label="章节"><div class="group">01 — 03　总体决策</div><a href="#s01" title="决策摘要"><small>01</small>决策摘要</a><a href="#s02" title="开源组件的接入决策"><small>02</small>开源组件的接入决策</a><a href="#s03" title="系统边界与依赖"><small>03</small>系统边界与依赖</a><div class="group">04 — 06　业务语义</div><a href="#s04" title="语义模型的最小组成"><small>04</small>语义模型的组成</a><a href="#s05" title="从业务资料到已发布定义"><small>05</small>业务建模与发布</a><a href="#s06" title="查询规划、执行与观测"><small>06</small>查询规划、执行与观测</a><div class="group">07 — 09　归因与调查</div><a href="#s07" title="归因规划与确定性分解"><small>07</small>归因与确定性分解</a><a href="#s08" title="从贡献到调查与业务解释"><small>08</small>调查与业务解释</a><a href="#s09" title="两个完整业务实例"><small>09</small>完整业务实例</a><div class="group">10 — 12　工程落地</div><a href="#s10" title="持久化、授权与运行治理"><small>10</small>持久化与运行治理</a><a href="#s11" title="按模块决定保留、合并、重构与舍弃"><small>11</small>逐模块取舍</a><a href="#s12" title="交付顺序与存量切换"><small>12</small>交付顺序与迁移</a><div class="group">相关设计</div><a href="AgentLab-Architecture.html"><small>↗</small>原架构评审稿</a><a href="AgentLab-Semantics-Attribution-Research.html"><small>↗</small>方法研究与论文</a></nav></aside><main><section class="level1"><div class="kicker">AGENTLAB &nbsp; / &nbsp; ARCHITECTURE &nbsp;·&nbsp; 2026.12</div>
+<h1>AgentLab 语义与归因架构设计</h1>
+<p><strong>专项决策稿 · 2026 年 12 月 24 日</strong>　设计基线 <code>main@e388d9c2</code>　能力来源 <code>feat/business-operations@b025838e</code></p>
+<blockquote>
+<p>业务人员确认一次“哪些事实按什么规则计入”。系统用同一份定义回答问题，在取数时保留解释所需的材料，并明确告诉用户，这个结果可以怎样比较、怎样拆解、还缺哪些证据。</p>
+</blockquote>
+<p>本文可独立评审。此前的总体架构稿保留平台背景，方法研究稿保留论文推导。本稿重新确定语义与归因的产品边界、模块职责、数据契约、开源选型和迁移次序。标为现状的内容来自上述两个提交。新对象、逻辑操作、策略和交付次序均为建议。示例为合成数据。</p>
+<div class="deck">快速阅读 <a href="#s02">开源选型 ↗</a><a href="#s03">架构图 ↗</a><a href="#s09">完整实例 ↗</a><a href="#s11">模块取舍 ↗</a><a href="#s12">迁移顺序 ↗</a></div><section id="s01" class="level2">
+<h2><b>01</b>决策摘要<a aria-label="返回目录" href="#top">↑</a></h2>
+<section id="建议批准的六项决定" class="level3">
+<h3>建议批准的六项决定</h3>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>决定</th>
+<th>具体取舍</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>产品</td>
+<td>继续交付可复用的 AI 应用。经营分析提供两项独立可调用的能力，按业务定义取数、对指定的业务结果作解释。可以没有聊天、监控或建模工作区</td>
+</tr>
+<tr>
+<td>基线</td>
+<td>从 main 的编排、授权、QueryCore、独立指标、标准实体、分析算子与证据体系演进。现分支是能力和存量资产来源，不整体移植</td>
+</tr>
+<tr>
+<td>语义</td>
+<td>以可发布的度量及其计算规则为核心。每个基础量有自己的事实身份、计算粒度和条件。允许原生工作流、独立指标以及已有外部语义服务履行同一业务约定</td>
+</tr>
+<tr>
+<td>归因</td>
+<td>以指定观测及比较为输入。严格分开可加的贡献、可重叠的调查候选、经过复核的业务结论和有假设的因果估计</td>
+</tr>
+<tr>
+<td>实现</td>
+<td>保持模块化单体。使用现有关系库、作业、Run 和工件。首版不新增必装服务，不引入图数据库，不替换 SQL 执行器，不依赖外部模型来完成数值分解</td>
+</tr>
+<tr>
+<td>首次交付</td>
+<td>让一个工作流读数和一个可分组的动态指标都能从原结果进入比较。用一个比率完成端到端分解，再用不可加指标证明系统能明确说出能力边界</td>
+</tr>
+</tbody>
+</table></div>
+</section>
+<section id="哪些直接用哪些自己做" class="level3">
+<h3>哪些直接用，哪些自己做</h3>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>类型</th>
+<th>决定</th>
+<th>主要理由</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>直接沿用</td>
+<td>main 的指标契约、查询执行、证据与拆解。已依赖的 Pydantic、SQLGlot、SQLAlchemy、NumPy，Python 标准库</td>
+<td>核心调用链与现有权限、数据源、运行工件兼容</td>
+</tr>
+<tr>
+<td>按需调用</td>
+<td>已有 DuckDB 与 Arrow 可选通道，Ossie 文件校验。新增别名候选可选 RapidFuzz，复杂分组搜索可选 WisePizza</td>
+<td>有明确的本地函数边界，移除它们仍能查值和完成基本归因</td>
+</tr>
+<tr>
+<td>按客户适配</td>
+<td>客户已有 MetricFlow、Cube 或 Wren 时，按指标来源接入。支持受限的标准模型导入</td>
+<td>保留客户权威定义，避免复制一套不断漂移的业务公式</td>
+</tr>
+<tr>
+<td>独立环境</td>
+<td>DoWhy 用于有条件的机制分析，CausalImpact 用于措施效果研究</td>
+<td>依赖和识别条件显著不同，不与日常指标查询共同升级</td>
+</tr>
+<tr>
+<td>只借鉴</td>
+<td>Ossie 的查询语义草案、Dosi 能力接口、Snowflake 历史挖掘、DIFF、PSqueeze、Shapley Flow / RSV</td>
+<td>分别属于规范、商业实现、研究方法或目前不需要的运行栈</td>
+</tr>
+<tr>
+<td>自建</td>
+<td>发布清单、事实与角色映射、条件传播、查询规划、观测记录、能力推导、比较与归因规划、共享输入追踪、证据和反馈</td>
+<td>这些规则承载客户的业务含义、原始授权与平台的出具责任</td>
+</tr>
+</tbody>
+</table></div>
+<p>第 02 节列具体组件及许可证，第 03–06 节定义运行契约，第 07–09 节说明归因与两个完整实例，第 10–12 节说明数据治理、代码取舍、迁移与交付。</p>
+</section>
+</section>
+<section id="s02" class="level2">
+<h2><b>02</b>开源组件的接入决策<a aria-label="返回目录" href="#top">↑</a></h2>
+<section id="已经在-main-的技术栈" class="level3">
+<h3>已经在 main 的技术栈</h3>
+<p>本地依据为 <code>backend/pyproject.toml</code>、<code>backend/requirements.lock</code> 和 <code>environment.yml</code>。版本指本仓库锁文件，不能据此假定所有可选组件都已装入客户环境。许可证列来自上游项目或对应源码。以下属于工程选型，发布时仍应依最终选定版本及依赖清单核对许可和通知。</p>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>组件</th>
+<th>具体复用点</th>
+<th>平台掌握的边界</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><a href="https://github.com/pydantic/pydantic">Pydantic</a> 2.13.5 · MIT</td>
+<td>使用带类型标记的联合结构、严格校验与 JSON Schema 描述度量、操作、计划、失败原因</td>
+<td>有效字段、跨对象引用、作用域与授权另由业务服务判断</td>
+</tr>
+<tr>
+<td><a href="https://github.com/tobymao/sqlglot">SQLGlot</a> 30.21.0 · MIT</td>
+<td>复用现有方言解析与表达式树。按锁版本支持范围使用<a href="https://sqlglot.com/sqlglot/lineage.html">列血缘</a>和<a href="https://sqlglot.com/sqlglot/diff.html">结构差异</a>提取证据与变更候选</td>
+<td>能解析不代表安全、业务等价或可随意下推过滤。所有实际执行仍经过原生只读检查和授权</td>
+</tr>
+<tr>
+<td><a href="https://docs.python.org/3.12/library/graphlib.html">Python graphlib</a> 与标准数值库</td>
+<td><code>TopologicalSorter</code> 排列计算依赖并发现环，<code>Fraction</code> 和 <code>Decimal</code> 保存计数、金额与分摊精度</td>
+<td>业务关系类型、单位换算、共同输入及可替换条件由平台决定。普通层级、事件或驱动关系不要求无环</td>
+</tr>
+<tr>
+<td><a href="https://github.com/sqlalchemy/sqlalchemy">SQLAlchemy</a> 2.0.52 · MIT</td>
+<td>沿用应用库、异步事务、并发版本检查及可重建的依赖索引</td>
+<td>沿用 SQLite / PostgreSQL。事实明细优先留在来源或授权工件</td>
+</tr>
+<tr>
+<td><a href="https://github.com/numpy/numpy/blob/main/LICENSE.txt">NumPy</a> 2.5.3 · BSD 主许可</td>
+<td>复用数组和统计处理。需要浮点方法时记录精度、方法与误差</td>
+<td>封存的原始金额和精确比率不以浮点显示数替代</td>
+</tr>
+<tr>
+<td><a href="https://github.com/duckdb/duckdb">DuckDB</a> 2.0.1 · MIT 和 <a href="https://github.com/apache/arrow">Arrow</a> 26.0.1 · Apache-2.0</td>
+<td>现有 <code>olap</code> 可选依赖。用于授权结果的跨源本地归并、批量分组、列式传输</td>
+<td>首选源端合法聚合。缺少扩展时走已有受限 SQLite 路径，超出能力时停止相关步骤，不截断后当全集</td>
+</tr>
+<tr>
+<td><a href="https://github.com/langchain-ai/langgraph">LangGraph</a> 1.2.11 · MIT</td>
+<td>在已有宿主编排中使用暂停、恢复和节点调用。调查可复用原有作业和工具</td>
+<td>公式求值、能力判定和方案选择保持确定性。纯查询无需智能体参与</td>
+</tr>
+</tbody>
+</table></div>
+</section>
+<section id="可以复用源码或发布包但按用途启用" class="level3">
+<h3>可以复用源码或发布包，但按用途启用</h3>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>组件和来源</th>
+<th>推荐接口与输入</th>
+<th>允许接收的结果</th>
+<th>部署取舍</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><a href="https://github.com/rapidfuzz/RapidFuzz">RapidFuzz</a> · MIT</td>
+<td>对有权查看的别名列表使用 <code>process.extract</code>，按客户、角色、父级先缩小范围</td>
+<td>名称候选、相似程度。不得改变实体身份</td>
+<td>目录确有拼写问题时再加。中文简称、编号与同名跨厂仍依赖业务词表和父级</td>
+</tr>
+<tr>
+<td><a href="https://github.com/transferwise/wise-pizza">WisePizza</a> · Apache-2.0</td>
+<td>调用 <a href="https://github.com/transferwise/wise-pizza/blob/main/wise_pizza/explain.py">explain_changes_in_totals 或 explain_changes_in_average</a>，传两期已授权聚合、维度和总量。均值另需规模</td>
+<td>只采纳候选条件。Lasso 允许重叠，树模式给出分区候选。平台按原口径复查，禁用强制凑和</td>
+<td>第一版直接使用 main 的 RCA。复杂高维情形才按需启用独立任务，<a href="https://github.com/transferwise/wise-pizza/blob/main/setup.py">依赖</a>含科学计算与可视化组件</td>
+</tr>
+<tr>
+<td><a href="https://github.com/py-why/dowhy">DoWhy</a> · MIT</td>
+<td>受审因果图及指定样本调用 <code>gcm.distribution_change</code> 或 <code>gcm.attribute_anomalies</code>。参考 <a href="https://www.pywhy.org/dowhy/v0.14/_modules/dowhy/gcm/unit_change.html">unit_change</a> 处理规则变动</td>
+<td>带模型、样本、假设和单位的估计。平台自建简单的两版本四格计算，无需因果库</td>
+<td>单独锁定环境。不能把 0.14 直接并入当前主程序的锁定组合</td>
+</tr>
+<tr>
+<td><a href="https://github.com/google/CausalImpact">Google CausalImpact</a> · Apache-2.0</td>
+<td>R 的 <code>CausalImpact</code>，或 <a href="https://github.com/google/tfp-causalimpact">Google 的 Python 实现</a>。传入干预前后窗口、目标和未受影响的对照序列</td>
+<td>实际与预测轨迹、估计差异及区间，明确依赖<a href="https://google.github.io/CausalImpact/CausalImpact.html">稳定关系和未污染对照</a></td>
+<td>后期按客户需求启用离线任务，主程序无 R 依赖。未实施行动时没有这类任务</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>一个已核实的版本冲突。</strong> 主环境采用 Python 3.12，锁定 NumPy 2.5.3。<a href="https://github.com/py-why/dowhy/blob/v0.14/pyproject.toml">DoWhy v0.14 配置</a>在该 Python 下限制 SciPy 版本不高于 1.15.3。<a href="https://docs.scipy.org/doc/scipy/dev/toolchain.html">SciPy 兼容表</a>和 <a href="https://github.com/scipy/scipy/blob/v1.15.3/pyproject.toml">1.15.3 依赖声明</a>要求对应 NumPy 低于 2.5。该结论限于所核对版本。优先保持主环境稳定，不为未来的可选模型降级主程序。</p>
+<p>外置计算只接收授权后的小范围数据和参数，不传客户数据库凭据。超出预算、版本不适配或缺失组件时，返回该方法不可用。不能暗换已选方法。这里的“可调用”基于上游接口与源码的静态核查，尚未做安装、联调或运行验证。</p>
+</section>
+<section id="语义系统如何选择" class="level3">
+<h3>语义系统如何选择</h3>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>项目</th>
+<th>能直接调用什么</th>
+<th>进入 AgentLab 的位置</th>
+<th>选择</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><a href="https://github.com/apache/ossie">Apache Ossie</a> · Apache-2.0</td>
+<td><a href="https://github.com/apache/ossie/tree/main/python">Python 的 Pydantic v2 模型</a>可校验和序列化交换文件。只解析指定格式，不自动调用外部执行器</td>
+<td>导入后进入候选评审，导出时给出字段保留与损失清单</td>
+<td>有交换需求时优先复用。固定具体提交和格式样本。<a href="https://github.com/apache/ossie/blob/main/core-spec/spec.md">0.3.0.dev0 草案</a>同一版本内也有结构变更</td>
+</tr>
+<tr>
+<td><a href="https://github.com/Canner/WrenAI/blob/main/LICENSE">WrenAI core</a> · 核心目录 Apache-2.0</td>
+<td><a href="https://pypi.org/project/wrenai/0.19.0/">wrenai 0.19.0</a> 的 <a href="https://github.com/Canner/WrenAI/blob/main/core/wren/src/wren/engine.py#L80-L105">WrenEngine.dry_plan</a> 可基于 MDL 和语义 SQL 生成目标方言 SQL，不必向该组件交付数据库连接</td>
+<td>受限模型的编译适配器。完整输出再经过原生权限、方言和只读路径</td>
+<td>若新增大量常规跨表需求，优先评估该库。底层 <code>transform_sql</code> 不单独当最终方言编译器。首期不迁移全部模型</td>
+</tr>
+<tr>
+<td><a href="https://pypi.org/project/metricflow/0.214.0/">MetricFlow 0.214.0</a> · <a href="https://github.com/dbt-labs/metricflow/blob/main/LICENSE">仓库许可</a> Apache-2.0</td>
+<td>客户已有 dbt 项目时，按其环境调用<a href="https://docs.getdbt.com/docs/build/metricflow-commands">本地命令</a>，取得声明和可用的编译计划</td>
+<td>原生指标实现。固定项目修订、语义清单、适配器、指标与分组条件</td>
+<td>仅已有 dbt 的场景。旧包和平台服务条款单独核对。无 dbt 客户不引入整套工程</td>
+</tr>
+<tr>
+<td><a href="https://github.com/cube-js/cube/blob/master/LICENSE">Cube Core</a> · 默认 Apache-2.0，部分 MIT</td>
+<td>调用已有服务的 <a href="https://docs.cube.dev/reference/core-data-apis/rest-api">REST API</a>，用 <code>meta</code> 获取目录，按允许范围使用 <code>dry-run</code>、<code>sql</code> 或 <code>load</code></td>
+<td>外部结果适配器，绑定实际用户与服务端安全上下文，记录模型版本、缓存和数据时点</td>
+<td>已部署客户优先保留原引擎。无法取得快照或明细时只承诺实际读数和允许的解释</td>
+</tr>
+<tr>
+<td><a href="https://github.com/Datus-ai/dosi-dist">Dosi</a></td>
+<td><a href="https://dosi.datus.ai/attribution/">归因接口</a>展示可用维度、输入替换、执行前检查与失败原因</td>
+<td>借鉴交互和能力表达。默认不分发、不调用</td>
+<td>官方只发布专有二进制。<a href="https://github.com/Datus-ai/dosi-dist/blob/main/LICENSE">ELv2</a>有第三方托管服务等限制，不列入开源依赖</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>为何不把这些系统一起装进默认版本。</strong> AgentLab 必须同时接纳已经发布的工作流、客户现有受管 SQL、可动态分组的度量和探索结果。它们支持的操作不同，且有各自的授权和审计证据。将全部内容强制转换为某个外部模型，仍然无法替代业务身份、授权、历史读数和归因可用性管理。</p>
+<p><strong>文件导入的四种处理结果。</strong> 完整保留时可进入试算。可用原生引用保持语义时，保留外部引用及版本。只能表达部分字段时，列出丢失的窗口、过滤、关系或粒度，限制相应用途。无法识别引用、歧义或未支持结构影响读数时，只存为待处理材料。导出必须列出同样的损失，避免一次往返导入改变含义。</p>
+<p><strong>依赖顺序。</strong> 已有合格原生实现就沿用。客户指定的指标服务保留执行权。确定需要且能无损表达时，再接入新的编译器。对于同一个请求，事先确定唯一执行实现。禁止把多引擎当作失败后静默换口径的重试链。</p>
+<p><strong>只借方法的项目。</strong> 参考 <a href="https://macrobase.stanford.edu/docs/sql/docs/">MacroBase DIFF</a> 的双群体、维度组合和最小支持度设计，利用已有分组查询，不引入第二套 Java 运行栈。<a href="https://github.com/NetManAIOps/PSqueeze">PSqueeze</a> 的异常聚类适合有实际和预期值的细粒度场景，原始数值预处理约定不直接用于正式分摊。只在存在新需求时评估。算法论文提供方法依据，不自动取得相应实现的分发权。</p>
+</section>
+</section>
+<section id="s03" class="level2">
+<h2><b>03</b>系统边界与依赖<a aria-label="返回目录" href="#top">↑</a></h2>
+<section id="一份业务定义两条主流程" class="level3">
+<h3>一份业务定义，两条主流程</h3>
+<figure><div class="flow-row "><b>创作与确认</b><span><i>原始资料 · 历史查询 · 已有资产</i><i>→ 候选 → 分歧 → 试算与审核</i></span></div><div class="flow-row "><b>发布与绑定</b><span><i>业务定义 · 实体 · 日历 · 关系</i><i>→ 已发布版本 + 客户本地绑定</i></span></div><div class="flow-row core"><b>取数</b><span><i>请求 → 绑定 → 计划 → 授权执行 → 观测与证据</i></span></div><div class="flow-row core"><b>解释</b><span><i>目标观测 + 明确参照 → 比较 → 分解与调查 → 结论与限制</i></span></div><div class="flow-row "><b>所有入口</b><span><i>问数</i><i>应用</i><i>监控</i><i>工作流</i><i>SDK / 外部 Agent</i></span></div><div class="flow-row "><b>共用平台</b><span><i>身份与权限</i><i>连接与运行</i><i>封存工件</i><i>作业与审计</i></span></div><figcaption>图 01　创作通过发布改变业务规则。取数与解释共用版本化定义和实际观测。所有入口都能独立发起这两种操作。</figcaption></figure>
+<p>已有两期时先固定比较。只有一个读数时，先解析基准规则，再补第二份观测。创作通过发布改变未来的使用规则。业务反馈沿修订流程返回，不能直接改写已封存结果。</p>
+</section>
+<section id="代码分别放在哪里" class="level3">
+<h3>代码分别放在哪里</h3>
+<p>以下是建议的责任归属。目录是便于实施的建议，可在同一进程中以内置 Python 调用完成。首批只在确有跨模块共享时抽取接口。</p>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>模块</th>
+<th>唯一负责</th>
+<th>对外产物</th>
+<th>不应依赖</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>data</code>、<code>ledger</code>、<code>apps</code></td>
+<td>数据与实体、原生工作流口径、应用发布和原生授权</td>
+<td>资产引用、原生权限、查询结果与运行证据</td>
+<td>某次聊天或监控的页面状态</td>
+</tr>
+<tr>
+<td><code>modeling</code> 和各原生编辑器</td>
+<td>访谈、文档提取、冲突、差异、确认和预览</td>
+<td>变更提案</td>
+<td>管理已发布运行状态</td>
+</tr>
+<tr>
+<td><code>semantics</code></td>
+<td>业务身份、发布快照、关系类型、单位、时间、能力推导</td>
+<td>可解析的定义版本、绑定与约束</td>
+<td>聊天历史、监控表单、最新建模工作区</td>
+</tr>
+<tr>
+<td><code>query</code>（拟新增薄层）</td>
+<td>解析结构化请求、选择已批准实现、编排受控取数、记录观测</td>
+<td>查询计划、观测与能力结果</td>
+<td>自己执行任意 SQL、解释自然语言</td>
+</tr>
+<tr>
+<td><code>analysis</code></td>
+<td>纯数值算子、输入契约、算法版本和复算</td>
+<td><code>AnalysisResult</code> 及分组数值</td>
+<td>聊天、监控或模型供应商</td>
+</tr>
+<tr>
+<td><code>diagnosis</code>（拟新增）</td>
+<td>比较、方案选择、下钻、声明、调查和结论复核</td>
+<td>分解表、排查表、调查记录</td>
+<td>监控排程、通知渠道、会话数据库</td>
+</tr>
+<tr>
+<td><code>chat</code>、<code>monitoring</code>、工作流、外部工具</td>
+<td>意图、交互、订阅、触发、业务场景</td>
+<td>结构化请求和授权后的结果视图</td>
+<td>私下重算指标、另选未经声明的公式</td>
+</tr>
+<tr>
+<td>Harness、引擎、作业和工件</td>
+<td>受限执行、暂停恢复、计量、封存</td>
+<td>Run、工具回执、证据定位</td>
+<td>直接导入宿主的经营模块</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>避免循环依赖。</strong> 应用初始化时把资产读取、授权、原生执行、受控取证和工件读写注入业务服务。工作流节点可以发起业务查询。执行器进入原生工作流时携带调用栈，若试图经同一指标重新进入当前工作流，拒绝循环或超预算调用。调查请求只能通过查询端口补证。公共工具接收绑定计划，不再回调聊天解释语句。</p>
+</section>
+<section id="同一业务操作供所有入口使用" class="level3">
+<h3>同一业务操作供所有入口使用</h3>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>操作</th>
+<th>调用方提交</th>
+<th>系统返回</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>查目录与解释口径</td>
+<td>词语、用途、可选对象</td>
+<td>候选差异、有效版本、可用维度、限制及审核来源</td>
+</tr>
+<tr>
+<td>规划</td>
+<td>结构化意图、引用的原答案、条件增删</td>
+<td>已解决的条件、未解决的歧义、预计来源与所需状态。只规划时不取业务数据</td>
+</tr>
+<tr>
+<td>查询</td>
+<td>有效计划引用</td>
+<td>观测、单元格位置、覆盖状态和可继续的操作</td>
+</tr>
+<tr>
+<td>比较</td>
+<td>两个有方向的观测引用，或目标观测和明确基准规则</td>
+<td>两期值、变化量、可比性、断点、重述选择</td>
+</tr>
+<tr>
+<td>解释</td>
+<td>比较引用、要解释的量、可选方案及深度</td>
+<td>两张结果表、可核实声明、待查问题和停止原因</td>
+</tr>
+<tr>
+<td>提案与启用</td>
+<td>基准修订、变更和理由，发布需另有权限</td>
+<td>影响范围、旧新结果、审核状态及生效回执</td>
+</tr>
+</tbody>
+</table></div>
+<p>外部调用只传不透明引用和允许的业务参数。身份、有效权限、正式出具用途、预算、可见字段和发布资格由服务器重新确定。接口支持观察长任务和取消。写操作带幂等标识，重复请求不能重复发布或发送。</p>
+</section>
+</section>
+<section id="s04" class="level2">
+<h2><b>04</b>语义模型的最小组成<a aria-label="返回目录" href="#top">↑</a></h2>
+<section id="区分可长期维护的事实" class="level3">
+<h3>区分可长期维护的事实</h3>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>对象</th>
+<th>关键内容</th>
+<th>版本和关系</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>实体与角色</td>
+<td>哪家工厂、哪条线、哪个班。发货仓与收货仓、生产日与登记日</td>
+<td>沿用 <code>CanonicalEntity</code> 的稳定身份。来源编码带父级、有效期和角色路径</td>
+</tr>
+<tr>
+<td>事实</td>
+<td>一条计划、一条上报、一段停机、一次检验，何谓唯一、修订、撤销</td>
+<td>声明业务键、物理行到业务事实的转换顺序、冲突与缺失策略</td>
+</tr>
+<tr>
+<td>基础量</td>
+<td>产量、受检数、合格数、可用时长，分别从哪些事实取得</td>
+<td>引用事实与适用条件，声明状态如何聚合，保留精度、单位和量纲</td>
+</tr>
+<tr>
+<td>业务口径</td>
+<td>用户选择的明确含义，例如按开班日计算的净产出率</td>
+<td>稳定变体 ID 对应多次不可变修订，可选指标族只做导航。定义引用计算图</td>
+</tr>
+<tr>
+<td>实现</td>
+<td>固定工作流输出、独立指标表达式、批准的 SQL 模板、外部指标</td>
+<td>原生资产版本与输出位置。一个实现可以只支持一个粒度或固定值</td>
+</tr>
+<tr>
+<td>本地绑定</td>
+<td>物理表、列、参数、码表、日历和时间范围</td>
+<td>独立版本。只有适用范围明确的实现可用于这一绑定</td>
+</tr>
+<tr>
+<td>关系</td>
+<td>数学构成、层级和成员、业务线索、事件关联、因果假设</td>
+<td>各带有效范围、依据、确认状态和版本。名字相同或共现不产生已确认关系</td>
+</tr>
+<tr>
+<td>解释方案</td>
+<td>查什么、以谁为参照、如何分配、哪些证据足够、何时停</td>
+<td>引用关系和方法版本。修订方案不改变原指标的数值</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>两个关键身份。</strong> 同一条计划被连接到两条停机记录，仍只计一次。两个计划量同为 100 的不同计划，应计两次。事实身份解决第一层去重。跨期比较时再按稳定对象和业务角色对齐，不能把当次工件里的行号当跨期业务键。<a href="https://github.com/apache/ossie/blob/main/core-spec/relational_semantics.md">Ossie 的来源行身份设计</a>提供这类规则的参考。</p>
+<p><strong>三个关系视图。</strong> 计算视图是无环依赖图，每个节点都有定义与计算方式。实体和事件视图是带时间与角色的关系网，允许多父级和有条件的多对多。调查视图保存假设、对照、时滞、混杂与反例。只有第三种视图中经专门审核、满足所选模型假设的子图可以用于因果估计。三个视图复用同一套身份与关系记录，无需三套数据库。</p>
+</section>
+<section id="一份可以交付的定义实例" class="level3">
+<h3>一份可以交付的定义实例</h3>
+<p>以下给出可交给业务人员确认的合格率定义。数据结构可从此表机械生成，人不需要维护同一份内容的两种表示。</p>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>定义项</th>
+<th>实例约定</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>计算目标</td>
+<td>首次受检合格率，第 3 版，按实际检验发生的业务日</td>
+</tr>
+<tr>
+<td>事实与顺序</td>
+<td>以工厂、产品实例、检验阶段区分一件受检对象。对同一检验事件先按版本取最后上报，排除已撤销事件，再按事件时间取首次有效检验。并列时使用确认的事件序号，冲突未解则受限</td>
+</tr>
+<tr>
+<td>分子与分母</td>
+<td>分母为有最终判定的首次有效受检对象数。分子为其中判定合格的对象数。无判定记录单列覆盖。分子必须是分母的子集</td>
+</tr>
+<tr>
+<td>对象归属</td>
+<td>使用首次有效检验时的工厂和产线。每个受检对象对这项归属只取一次。返修产线仅可作为调查线索</td>
+</tr>
+<tr>
+<td>条件</td>
+<td>工厂、发生期、产品筛选对分子分母都有效。合格判定只用于分子。请求限定“只看合格记录”时先澄清要看件数还是率</td>
+</tr>
+<tr>
+<td>聚合</td>
+<td>先按目标粒度确认对象唯一性，再得到两项计数。能证明分区互斥时可分别求和。跨期复检可能重复时，按约定重新取首次</td>
+</tr>
+<tr>
+<td>量值</td>
+<td>规范值是 0 到 1 的比例。显示百分数。绝对变化用百分点，相对变化用百分比，前期为零不显示相对变化</td>
+</tr>
+<tr>
+<td>允许的解释</td>
+<td>按首次检验产线作组内和结构分解。能取工单时可查关联。不允许直接按返修产线贡献求和</td>
+</tr>
+<tr>
+<td>实现和保留</td>
+<td>固定工作流返回企业认可的总率。动态实现可提供各线分子分母。只有两者的范围、输入版本和同一事实集合均可核对时，才允许用后者拆前者</td>
+</tr>
+</tbody>
+</table></div>
+<p>如果客户的“合格率”实际指最终复检合格率，应并存为不同口径。如果企业自某日起统一改变首检认定方法，建立新修订。只替换数据库表和编码则先调整本地绑定，未经证明不默认等价。</p>
+</section>
+<section id="必须单独管理的四种时间" class="level3">
+<h3>必须单独管理的四种时间</h3>
+<p>业务期决定事件归属，规则有效期决定本期用哪版，系统发布时间决定当时已经知道什么，数据截至时点决定当时包含哪些补录。业务期内部采用带时区的左闭右开窗口，并保留原业务标签。调用旧工作流或独立指标时分别翻译为各自接收的日期边界。已在 SQL 中完成的切日不得再次平移。</p>
+<p>一个查询窗口跨修订生效点时，按原报查看、按当时规则分段汇编、按统一规则重述是三个明确选择。分段后的加和、比率、快照和去重分别按其状态合并。只有两个去重人数而没有原始集合时，不能给出跨段唯一人数。</p>
+</section>
+</section>
+<section id="s05" class="level2">
+<h2><b>05</b>从业务资料到已发布定义<a aria-label="返回目录" href="#top">↑</a></h2>
+<section id="业务人员能够完成的工作" class="level3">
+<h3>业务人员能够完成的工作</h3>
+<p>用户可从一个已有结果、一张报表、一段工作流或新建指标进入同一维护流程。系统只显示本次影响读数的决定。数据搭建者可以展开物理来源，业务负责人默认看口径差异、适用范围和代表性数据。</p>
+<ol type="1">
+<li><strong>收集依据。</strong> 复用目录、授权样本、旧工作流、指标表达式、已确认问答和文档解析。保留片段位置、来源版本、有效范围和提交者。参考 <a href="https://www.snowflake.com/en/blog/engineering/mining-query-history-to-build-better-semantic-models-for-ai/">Snowflake 的查询历史挖掘</a>，将重复表达式、常用过滤和连接提取为候选。频率不能使旧做法自动获得批准。</li>
+<li><strong>提出可区分的解释。</strong> AI 按事实键、过滤时点、归属、分母和聚合顺序生成候选。对不同口径构造能体现差异的最小业务情形，或在授权范围内对照已有数据。可参考 <a href="https://www.vldb.org/pvldb/vol18/p1145-zhao.pdf">Sphinteract</a> 与 <a href="https://aclanthology.org/2026.emnlp-main.2446.pdf">AIR</a> 的竞争解释和澄清机制。</li>
+<li><strong>只追问有影响的未决项。</strong> “上报合格后又撤销，应恢复前一版本还是整次作废？”“夜班跨日时记在哪一天？” 给出各选择对结果的影响。当期恰好相等仍保留不同解释，不因当前同值而合并。</li>
+<li><strong>分层确认。</strong> 负责人确认业务含义。搭建者确认源、键、连接及实现能表达该含义。系统核对实际数据的键冲突、分子子集、映射覆盖和时点。独立台账能支持业务核对，同一代码生成的两条 SQL 一致只能说明实现一致性。</li>
+<li><strong>发布。</strong> 按资产所有者写入原生版本，固定定义、角色、绑定、日历、公式、方法所需接口、授权引用和能力限制。正式消费只读发布物，不能在线读取草稿或从最新工作区猜规则。</li>
+<li><strong>切换与追溯。</strong> 反向列出依赖应用、监控、分析方案和订阅。对期望的旧版本做并发检查，发布清单完整后再切换推荐版本。已固定的任务单独升级。发布失败保留原生发布进度，按现有发布单恢复。</li>
+</ol>
+</section>
+<section id="编辑权只有一个归属" class="level3">
+<h3>编辑权只有一个归属</h3>
+<ul>
+<li>工作流图、参数和口径卡仍由工作流管理。独立指标由其原生编辑器或被授权的建模工作区维护。语义层记录发布时冻结的内容和跨资产绑定，避免新增另一套可随意修改 SQL 的后台。</li>
+<li>结构化定义生成的 SQL 是派生产物。若用户需要改动编译结果，回到原规则或显式派生原生实现，并记录差异及受影响的能力。对于既有手写 SQL，只声明已经确认的含义和支持范围。</li>
+<li>外部模型选择“引用外部已发布版本”或“导入为可独立维护的本地草稿”。前者随外部版本变化需重新确认，后者保留来源并支持上游、本地和上次共同版本的三方差异。</li>
+<li>修改说明和别名可以独立发布。改变计入范围、时间、公式或单位时走计算修订。改变排查顺序走方案修订。补录只建新观测。每次修改回执显示到底改了什么、影响谁、何时生效。</li>
+</ul>
+</section>
+<section id="业务反馈必须改变正确的对象" class="level3">
+<h3>业务反馈必须改变正确的对象</h3>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>反馈</th>
+<th>系统动作</th>
+<th>影响范围</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>“我只看甲厂早班”</td>
+<td>个人查询或默认条件，明确固定时间还是相对时间</td>
+<td>个人。不得覆盖固定应用条件</td>
+</tr>
+<tr>
+<td>“这条线在二厂也叫 01”</td>
+<td>为当前问题补父级，提出带角色和有效期的映射修订</td>
+<td>本次可澄清，团队关联另行批准</td>
+</tr>
+<tr>
+<td>“首检不能把返修算进去”</td>
+<td>对比指标变体与当前执行，提出定义或实现差异</td>
+<td>批准后影响选用新版的请求</td>
+</tr>
+<tr>
+<td>“以后先查换型，再看停机”</td>
+<td>修订调查方案与取证顺序</td>
+<td>不改原值，旧报告仍按原方案复核</td>
+</tr>
+<tr>
+<td>“这次停机工单写错了”</td>
+<td>对单条证据提出更正，关联依赖该证据的结论</td>
+<td>保留旧版判断及更正记录，不删除历史</td>
+</tr>
+<tr>
+<td>“这个数怎么又变了”</td>
+<td>同时对比定义、绑定、授权范围、数据修订、方法与展示刻度</td>
+<td>先解释实际改变了哪一项，再判断是否可定量归因</td>
+</tr>
+</tbody>
+</table></div>
+</section>
+<section id="跨客户交付" class="level3">
+<h3>跨客户交付</h3>
+<p>发布包只携带口径原型、依赖角色、可替换项、计算与调查规则、核对示例和应用模板。客户本地维护数据连接、工厂编码、日历、审批人、运行身份与政策。密钥、生产数据、个人偏好和业务案例留在授权环境。</p>
+<p>当第二个客户将夜班改为收班日归属，替换时间规则并重新确认影响范围。若同时把日分母换成按班分母，要重新检查定义及其构成关系。若只改展示词，不重算历史。无法迁移的能力显示在交付差异表，其他独立能力可以先上线。</p>
+</section>
+</section>
+<section id="s06" class="level2">
+<h2><b>06</b>查询规划、执行与观测<a aria-label="返回目录" href="#top">↑</a></h2>
+<section id="从业务请求生成一份可解释的计划" class="level3">
+<h3>从业务请求生成一份可解释的计划</h3>
+<p><strong>解析入口。</strong> 语言模型提出动作、指标候选、对象、时间、排除条件、比较意图和原话证据。普通表单或 SDK 可直接提交同等结构。追问用显式增删表达相对原问题的变化，只继承仍然有效的条件。更换工厂要重新核对产线角色，失败请求不能覆盖最近成功的观测。</p>
+<p><strong>绑定顺序。</strong> 限定当前用户和受管用途 → 固定应用或原答案的精确引用 → 确认业务变体与有效期 → 确定对象身份和唯一角色路径 → 解析业务时间与比较基准 → 检查所有约束能否表达 → 选择获准实现。出现多条合法日期或仓库路径时，不能以最短路径或名称相似度代替业务角色。可参考 <a href="https://github.com/apache/ossie/blob/main/core-spec/wide_table_semantics.md">Ossie 查询语义</a>与 <a href="https://docs.getdbt.com/docs/build/join-logic">dbt 的连接约束</a>。</p>
+<p><strong>条件分四类。</strong> 权限过滤由执行端始终强制执行。定义过滤说明哪些事实计入。用户条件作用到指定度量或总体。结果行选择只决定最后看哪一行。每条用户条件都必须能定位到一个执行步骤或明确说明尚未满足。以“早班占全天产出”为例，分母不继承早班条件，工厂和日期仍生效。只有早班权限的人不能把可见合计标作全厂。参考 <a href="https://arxiv.org/html/2406.00251v2">Measures in SQL 的求值上下文</a>。</p>
+</section>
+<section id="有限的操作与明确的中间结果" class="level3">
+<h3>有限的操作与明确的中间结果</h3>
+<p>保留一组有业务含义的操作，避免建设通用 SQL 语言。以下顺序是一个多来源比率的实例。实际顺序由定义决定，不能假设过滤永远先于取版本。</p>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>步骤</th>
+<th>输入与输出</th>
+<th>必须检查</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>读取与限定</td>
+<td>在各来源取得授权事实与水位</td>
+<td>授权、来源版本、数据覆盖、业务截止</td>
+</tr>
+<tr>
+<td>取版本与归属</td>
+<td>从多条上报得到每个事实的有效版本，确定生产日与对象</td>
+<td>业务键、撤回顺序、并列决胜规则和跨日归属</td>
+</tr>
+<tr>
+<td>各基础量独立计算</td>
+<td>产出按上报事实汇总，计划按计划身份汇总，扣减按自身发生日汇总</td>
+<td>每项条件继承、单位、粒度、重复与空值</td>
+</tr>
+<tr>
+<td>归并来源</td>
+<td>在经确认的共同粒度上连接各项状态</td>
+<td>角色路径、基数、未匹配成员、映射覆盖。多对多需互斥规则或分摊依据</td>
+</tr>
+<tr>
+<td>派生</td>
+<td>以未舍入值依依赖图计算比率和公式</td>
+<td>分母、量纲、输出形状和共享输入一致性</td>
+</tr>
+<tr>
+<td>选择与呈现</td>
+<td>保留总体后再选对象，生成结构化读数和引用</td>
+<td>窗口、排名全集、行列定位、刻度与显示舍入</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>多来源的底线。</strong> 计划量两笔各 100，各连两条停机事件，直接求和得到 400，按数值去重得到 100。正确结果为按两笔计划身份各计一次得到 200。事件按自己的键汇总，重叠停机时段需要先按设备求并集。日扣减只确认到日，不能平均摊给班次。如果扣减和更细维度没有可用关系，在父层单列。</p>
+</section>
+<section id="原生执行适配" class="level3">
+<h3>原生执行适配</h3>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>路径</th>
+<th>保留的原生行为</th>
+<th>怎么进入共同结果</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>已发布工作流</td>
+<td>QueryCore 固定工作流版本、卡片、输出、参数、用途、权限和必要依赖</td>
+<td>从 <code>Outcome</code> 取得真实父子运行、输出和证据。固定标量天然可查，未暴露的分组一律不推断</td>
+</tr>
+<tr>
+<td>动态指标</td>
+<td>冻结表达式或 SQL 模板，复用 <code>compile_metric_sql</code> 的可支持子集和数据执行入口</td>
+<td>对照实际条件、窗口、分组和单位。特殊聚合使用批准的多步计划。禁止把列名或任意片段直接拼入模板</td>
+</tr>
+<tr>
+<td>客户既有服务</td>
+<td>固定模型或清单、调用身份、参数与版本</td>
+<td>能获取原生执行证明时保存。只有外部总值时，只给实际可证明的能力</td>
+</tr>
+<tr>
+<td>自由探索</td>
+<td>保留授权只读查询、Agent、原生工件和已发布口径比对</td>
+<td>显示来源和未知项，支持继续探索。正式口径失败不得静默改为探索</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>实现之间如何协作。</strong> 允许固定工作流给出总率、动态实现补分组，但需要一个经审核的对应关系。对应中写清允许的实现对、方向、共同业务事实、窗口、对象、有效维度、条件、单位和失效条件。每次还要核对当前数据版本及两端读数。一次同值不构成长期等价。动态分组权限独立检查，补充结果的证据范围单独封存。</p>
+</section>
+<section id="观测要为后续解释保留哪些状态" class="level3">
+<h3>观测要为后续解释保留哪些状态</h3>
+<p>一份 <code>Observation</code> 有运行级公共头和结果格坐标。最少记录定义修订、实现与本地绑定、已生效条件、实际可见范围凭据、业务期与数据水位、运行和工件引用、原值与规范量值、覆盖与用途限制。批量结果只存一次工件，每个目标格通过行列与业务坐标引用。</p>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>量的性质</th>
+<th>保留状态或可授权取回的引用</th>
+<th>可用操作</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>合计与计数</td>
+<td>事实粒度、互斥分区及合计</td>
+<td>已证实互斥时加和</td>
+</tr>
+<tr>
+<td>比率与加权均值</td>
+<td>分子、分母或加权和与权重和，包含每个所需分组</td>
+<td>目标粒度重算、组内和结构分解</td>
+</tr>
+<tr>
+<td>去重主体</td>
+<td>稳定主体集合的受限引用或可重读明细</td>
+<td>集合重算、新增与流失。只有组内人数时限制跨组汇总</td>
+</tr>
+<tr>
+<td>期末快照</td>
+<td>每个对象的有效读数、实际时刻、缺报政策</td>
+<td>按目标截止逐对象取值，禁止跨日累加</td>
+</tr>
+<tr>
+<td>时间区间</td>
+<td>对象和区间边界</td>
+<td>区间并集、时序核对</td>
+</tr>
+<tr>
+<td>不透明标量</td>
+<td>原生参数、读数、来源与有效范围</td>
+<td>在可比范围内比较，未证明的公式与维度拆解不可用</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>覆盖状态要刻意分开。</strong> 查询本身可能预先只取前 20 名，传输可能又受行数上限影响，界面可能只显示前 5 名。三者必须各自记录。没有传输截断标记不能证明 SQL 返回了全集。需要相应的分组总数、已封存完整分区或可证明的汇总依据，不能凭“前五加起来接近总量”判完整。</p>
+<p><strong>三次能力判定。</strong> 发布时根据定义和实现给出理论能力。请求绑定时叠加对象、时间、方法和授权。执行后根据数据覆盖、实际粒度与证据决定本次真正能做什么。每项能力单列可用、待澄清、缺证据、不可用及原因。不可见信息不得通过错误提示泄露。</p>
+</section>
+</section>
+<section id="s07" class="level2">
+<h2><b>07</b>归因规划与确定性分解<a aria-label="返回目录" href="#top">↑</a></h2>
+<section id="先确定要解释的量" class="level3">
+<h3>先确定要解释的量</h3>
+<p>一份 <code>Comparison</code> 固定基期观测、目标观测、方向、比较理由、指标单位、绝对差、可定义的相对差及可比性。目标可以是选中的一行、一个对象或已指明的总体。时间序列中的两点、不同对象、目标与预算都是不同的比较。计划值应有自己的定义与来源，只有通过可比性审查才能进一步分摊。</p>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>用户在问什么</th>
+<th>解释目标</th>
+<th>允许的输出</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>“比上周为什么低了”</td>
+<td>实际目标期减指定基期</td>
+<td>绝对差、数学贡献、局部变化</td>
+</tr>
+<tr>
+<td>“今天算异常吗”</td>
+<td>相对于既定历史基线或预警规则的偏离</td>
+<td>异常程度和参照，不自动声称有经营原因</td>
+</tr>
+<tr>
+<td>“哪些产品最反常”</td>
+<td>与预期或其余总体相比的偏离</td>
+<td>排查优先级、覆盖和参照</td>
+</tr>
+<tr>
+<td>“修改口径影响了多少”</td>
+<td>同一批输入的规则变化，或两期原报的联合变化</td>
+<td>旧新对照和有条件的四格分摊</td>
+</tr>
+<tr>
+<td>“为什么这次发生”</td>
+<td>带时间、对象和反证的业务事件</td>
+<td>证据支持的判断、待核实解释与相反证据</td>
+</tr>
+<tr>
+<td>“上次调整有没有用”</td>
+<td>有干预与假设无干预的差异</td>
+<td>满足识别条件才给带区间的效果估计</td>
+</tr>
+</tbody>
+</table></div>
+<p>请求可以同时得到多类结果，每类有独立的所求量和单位。提示词、输出文案、异常阈值均不得改变原比较的两端。趋势选点、不同周期和重叠窗口保留原始含义。</p>
+</section>
+<section id="方案选择与生命周期" class="level3">
+<h3>方案选择与生命周期</h3>
+<p>一份方案声明适用口径及对象、基准规则、允许的事实和维度、参与量层级、方法及版本、适用条件、允许的补证、解释强度、预算与停止条件。它可以指定先看结构再查事件，不能在运行时改写正式定义。编辑中的新公式只能作为假设，经过业务审核才能进入已确认关系。</p>
+<ul>
+<li>已有两期直接锁定。选用方案仅能校验是否可用于当前比较。只有单点时，先按显式基准或选定方案的基准规则取第二期。没有唯一答案就追问，不能自行把“上月同期”改成“上一天”。</li>
+<li>回放固定原方法与原输入。受管工作流和监控使用启用时固定版本。交互任务按显式选择、范围内唯一默认、允许的具名内置策略依次确定。指定方案失效时停下该项。多方案比较需共用同一对观测。</li>
+<li>执行前显示需要补取哪些数据、方法能回答什么。若只允许总值比较，直接返回差额与受限原因。无法下钻不妨碍核对读数。</li>
+<li>已发布方案修订后，展示受影响的订阅和应用。新的默认方案只影响未固定的新选择，已启用任务通过明确升级采用。</li>
+</ul>
+</section>
+<section id="可比性判断的顺序" class="level3">
+<h3>可比性判断的顺序</h3>
+<ol type="1">
+<li><strong>身份与范围。</strong> 核对变体、版本、对象角色、成员集合、事实全集、固定条件、用户条件和两期可见范围。对象改名可按稳定身份对齐，组织拆分需要有效期明确的桥接。</li>
+<li><strong>时间与数据。</strong> 核对日历、窗口长度、完整度、数据水位、暂估与闭账。先复用两端原证据。补明细时要求相同快照，或有充分依据证明参与量不变。重读总数恰好相同不证明构成相同。</li>
+<li><strong>量值与规则。</strong> 统一量纲、刻度和方向。单位可证明换算可以继续。计算实质变化时，切换到同版重述或跨版影响分析。不可比时并列原读数，停止不成立的量化结论。</li>
+<li><strong>方法前提。</strong> 分别检查各分解视角的可加性、分母、事实覆盖、独立替换条件和所需证据。输出每个视角可用、受限或拒绝的具体原因。</li>
+</ol>
+</section>
+<section id="数值方法由一个入口管理" class="level3">
+<h3>数值方法由一个入口管理</h3>
+<p>保留 <code>analysis.run</code> 和 <code>analysis.recompute</code>。方法登记包含输入状态、允许的单位和定义域、需要的覆盖证据、参数、适用粒度、缺失规则、结果结构、复算版本和数值容差。由诊断层准备快照，算子只消费已固定的输入与探查结果，不在复算中访问最新生产库。</p>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>方法</th>
+<th>适用条件</th>
+<th>计算及输出</th>
+<th>失败时</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>加和与差额</td>
+<td>两期分区各自互斥、完整，单位一致</td>
+<td>每组目标值减基准值。扣减项按符号计算</td>
+<td>未覆盖部分单列。只有确认为无业务且规则允许时才补零</td>
+</tr>
+<tr>
+<td>比率中点分解</td>
+<td>两期均有分子分母及可比的分组归属</td>
+<td>输出每组权重、组内率、组内效应、结构效应、净贡献</td>
+<td>总分母为零拒绝。单组缺失需判定原因</td>
+</tr>
+<tr>
+<td>正乘积 LMDI-I</td>
+<td>两期父值与因子严格为正，方法已固定</td>
+<td>按父值对数平均乘各因子的对数变化分摊</td>
+<td>不能处理的值不擅自加常数。仅允许声明过的舍入处理</td>
+</tr>
+<tr>
+<td>公式替换分摊</td>
+<td>明确参与量、函数、替换定义域和业务约束</td>
+<td>复用分支已有加减、乘积和比值方法。复杂公式另按作用域求每次替换的边际差</td>
+<td>一条必要替换路径无定义时限制该方法。支持范围外不给近似冒充精确值</td>
+</tr>
+<tr>
+<td>跨版本四格法</td>
+<td>两期原始输入可取回，两个函数对两期都适用，四格均有意义</td>
+<td>分别给出同版重述、固定输入的规则影响、两因素对称分配</td>
+<td>不能交叉计算就展示差异与不可比原因</td>
+</tr>
+<tr>
+<td>多维搜索</td>
+<td>有适用的可加量、足够覆盖和明确参照</td>
+<td>复用 <code>analysis/rca</code> 生成待查组合。比率另由比率分解计算</td>
+<td>不能把分子排名当成比率贡献</td>
+</tr>
+<tr>
+<td>去重、区间、分位数</td>
+<td>具备相应的真实集合、区间或分布</td>
+<td>重新计算或提供主体进入与离开等事实</td>
+<td>无法证明分配成立时只展示局部值和限制</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>比率的实现选择。</strong> 首版固定 main 的中心化中点方法。记某组的分母份额为 w，组内率为 r，总体率为 R。组内效应为 <code>平均 w × Δr</code>，结构效应为 <code>Δw × (平均 r − 平均 R)</code>。在份额均完整时，所有组的 Δw 之和为零，与未中心化公式的总结构效应相同，各组贡献可能不同。不能混用两种方法的组级排名。参阅 <a href="https://docs.iza.org/dp16188.pdf#page=8">Kitagawa 分解推导</a>。</p>
+<p>单组某期分母为零时，main 的算法可以将该期权重记零、借另一期比率计算，把变化归结构。新方案只对已证实新开或退出、零分子且无漏报、政策明确允许的组使用此约定，并显示“该期无可观测比率”。源数据未到齐、权限不足、连接失败和未匹配对象均不能走这条路。</p>
+</section>
+<section id="新增算法如何进入正式路径" class="level3">
+<h3>新增算法如何进入正式路径</h3>
+<p>复用 <code>AnalysisResult</code> 的输入定位和方法版本。一个新方法需要登记它所解释的量、最少输入、适用判定、结果单位、资源上限、文案限制和复算实现。推广到正式方案前给出方法说明与业务批准的适用范围。无法取得旧版本实现时可以回看旧结果，明确标为不可复算。</p>
+<p>精确计算优先采用已有解析公式。一般 Shapley 替换仅为规模可控、所有所需混合状态都有定义的输入启用。在取数前估计组合数量和读数成本。超过预算先尝试按已批准的组成量分组，改变解释层级须向用户显示。未来启用采样时，另设方法版本，保留样本量、采样策略、随机种子和误差估计。默认不允许在正式精确结果中静默使用近似值。</p>
+</section>
+<section id="一项贡献怎样通过核验" class="level3">
+<h3>一项贡献怎样通过核验</h3>
+<ul>
+<li>先核对两期子量分别重构父值，再核对净变化、分项和、残差与声明容差。总量 100 到 90，分项 80 到 70，差额都为 −10，但两期各缺 20，不能发布为完整分解。</li>
+<li>净变化很小或为零时保留正负抵消量，不给巨大的净贡献比例。完整性检查使用未舍入数据。显示误差与真实未覆盖额单独记录。</li>
+<li>各个分解视角分别说明同一差额，禁止把按地区与按产品的贡献相加。按地区再按产品是层级分区，只有在合法传递后才能将子项列成根指标贡献。父级未分配额不能在每个子节点重复扣除。</li>
+<li>正式报告的最低依据取决于用途。方法核对说明数学和输入一致。原始数据与业务政策是否准确另由业务核验说明。两类状态不能相互代替。</li>
+</ul>
+</section>
+</section>
+<section id="s08" class="level2">
+<h2><b>08</b>从贡献到调查与业务解释<a aria-label="返回目录" href="#top">↑</a></h2>
+<section id="共享输入和多层贡献" class="level3">
+<h3>共享输入和多层贡献</h3>
+<p>公式内部用有向无环图。一个基础量的身份由定义、绑定、事实过滤、粒度和时间角色共同确定。同一名字但使用不同窗口或过滤的两个量必须分开。同一实际输入被多处引用时只建立一个源节点，多条边可以指向它。</p>
+<p>方案选择“直接因子”或“原始输入”两个解释层级。直接因子层分析输出公式对各项的分配。原始量层选择一组合法变化的源输入，用缓存的拓扑顺序同步重算所有依赖节点，再按约定分配最终变化。受共同约束的输入可作为一个整体改变。只有可定义且可比的替换才能参与。</p>
+<p><strong>首期边界。</strong> 先实现共享输入识别、全依赖重算、两层分开呈现。只有证明每条路径上的分摊方法守恒，才开放“沿边逐级传递根贡献”。不要将子节点本身的百分点变化直接乘父节点贡献率。可参考 <a href="https://proceedings.mlr.press/v139/singal21a/singal21a.pdf">递归 Shapley 的守恒定义</a>与 <a href="https://proceedings.mlr.press/v130/wang21b.html">Shapley Flow 的解释边界</a>。</p>
+</section>
+<section id="固定四种输出分别管理" class="level3">
+<h3>固定四种输出，分别管理</h3>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>输出</th>
+<th>每项至少携带</th>
+<th>展示规则</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>贡献表</td>
+<td>根指标、比较引用、视角、分区身份、两端水平、贡献单位、方法与残差</td>
+<td>只在适用视角内合计。前几名之外保留其他组或未分配额</td>
+</tr>
+<tr>
+<td>排查表</td>
+<td>候选条件、基准、实际与预期、样本量、覆盖、重叠、排序理由</td>
+<td>可重叠，不求和。区分绝对变化、异常程度与证据强度</td>
+</tr>
+<tr>
+<td>调查结论</td>
+<td>待查判断、对象、时间窗口、支持与相反证据、待查事项、复核人</td>
+<td>未决、支持、驳回、业务确认分别显示，保留更正历史</td>
+</tr>
+<tr>
+<td>因果或效果估计</td>
+<td>模型、识别条件、样本、对照、所求量、估计值和不确定性</td>
+<td>单独视图。按方法报告均值、分布距离、异常分数或干预效果</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>调查从哪一行开始。</strong> 选择当前解释目标对应的贡献结果。如果主要来自结构变化，优先查排产、产品组合、人员或客户迁移。如果主要是组内率变化，查该组的流程、异常事件和参照组。如果是卡在数据覆盖，则先查缺报和映射。贡献排序、调查队列和报告必须引用同一组行及方法版本，不能再各自重算一遍。</p>
+<p><strong>可选搜索。</strong> main 的交叉搜索可产生“甲线”“夜班”“甲线 × 夜班”等重叠条件。选择一条线索后回到已授权事实取其对应分子与分母。若要转换成贡献表，必须明确互斥分区或受审分摊规则。任何基于其他组趋势得到的“超出预期”均单列参照。参阅 <a href="https://github.com/transferwise/wise-pizza/blob/main/wise_pizza/explain.py#L47-L69">WisePizza 的两种搜索方式</a>和 <a href="https://docs.cloud.google.com/bigquery/docs/reference/standard-sql/bigqueryml-syntax-get-insights">BigQuery 的差异定义</a>。</p>
+</section>
+<section id="调查如何结束" class="level3">
+<h3>调查如何结束</h3>
+<ol type="1">
+<li>方案按优先级给出竞争解释，声明若成立应看到什么、什么会推翻它。文档和历史案例只提供排查思路。</li>
+<li>在权限和预算内核对对象、事件发生顺序、暴露区间、参照群体、同时变化的因素。每条新发现引用受控查询结果和原事件，独立记录证据缺口。</li>
+<li>达到证据要求、没有新信息、预算耗尽、用户暂停或证据冲突时停止。保存恢复位置和终止原因。一个有效结果可以明确写“差额已分解，业务原因待核实”。</li>
+<li>负责人能确认、质疑、更正或补证。组织判断可以作为本次业务记录。将它变成下一次默认规则或调查方法需另行审核。</li>
+</ol>
+<p>若确实具备可信因果图与两批足够样本，可选择 <a href="https://www.pywhy.org/dowhy/v0.14/user_guide/causal_tasks/root_causing_and_explaining/distribution_change.html">DoWhy 分布变化</a>。默认 KL 散度与均值差是不同的所求量。<a href="https://www.pywhy.org/dowhy/v0.14/user_guide/causal_tasks/root_causing_and_explaining/anomaly_attribution.html">异常归因</a>还要求合适的可逆机制等前提。只有两期汇总读数时不启用这些方法。公式依赖图绝不自动变成因果图。措施效果需要干预前关系和有效对照，受干预污染的产线不能直接充当对照。</p>
+</section>
+</section>
+<section id="s09" class="level2">
+<h2><b>09</b>两个完整业务实例<a aria-label="返回目录" href="#top">↑</a></h2>
+<section id="实例-a--两条产线都改善了为什么全厂合格率反而下降" class="level3">
+<h3>实例 A · 两条产线都改善了，为什么全厂合格率反而下降</h3>
+<p>采用第 04 节的首检定义。两期各自的受检对象能按首检产线唯一归属，样本到齐，甲、乙两线组成完整总体。假设原答案来自已发布工作流，分线数据来自经过批准的动态实现，二者读取同一版本的检验事实。</p>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>产线</th>
+<th style="text-align: right;">上期合格 / 受检</th>
+<th style="text-align: right;">本期合格 / 受检</th>
+<th>分母份额</th>
+<th>组内率</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>甲线</td>
+<td style="text-align: right;">720 / 800</td>
+<td style="text-align: right;">184 / 200</td>
+<td>80% → 20%</td>
+<td>90% → 92%</td>
+</tr>
+<tr>
+<td>乙线</td>
+<td style="text-align: right;">120 / 200</td>
+<td style="text-align: right;">496 / 800</td>
+<td>20% → 80%</td>
+<td>60% → 62%</td>
+</tr>
+<tr>
+<td>全厂</td>
+<td style="text-align: right;">840 / 1,000</td>
+<td style="text-align: right;">680 / 1,000</td>
+<td>100% → 100%</td>
+<td>84% → 68%</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>一条完整的引用链。</strong> 下表展示一次查询和解释在逻辑上的交接，编号仅为示意。所有入口拿到的是同一批引用，不能由浏览器重传两个数来发起正式解释。</p>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>引用</th>
+<th>固定的内容</th>
+<th>后续由谁读取</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>D3、B7</td>
+<td>首检规则第 3 版、甲厂映射第 7 版，另含日历与实现版本</td>
+<td>查询规划器及出具详情</td>
+</tr>
+<tr>
+<td>Q21、Q22</td>
+<td>上期、当期的两份计划，已绑定工厂、首检、期间和权限用途</td>
+<td>原生执行器</td>
+</tr>
+<tr>
+<td>O21、O22</td>
+<td>两份计划实际产生的原格坐标、两期状态、数据时点和证据</td>
+<td>比较与工件读取服务</td>
+</tr>
+<tr>
+<td>C1</td>
+<td>O21 到 O22，所求量为绝对变化，单位为百分点</td>
+<td>归因规划器</td>
+</tr>
+<tr>
+<td>A1</td>
+<td>C1、产线视角、方法版本、补充证据与三列分解</td>
+<td>贡献表、调查队列和报告</td>
+</tr>
+<tr>
+<td>H1</td>
+<td>针对 A1 的结构项提出排产假设及所需反证</td>
+<td>受控调查和业务复核</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>从原回答发起。</strong> 用户点选 68% 追问和上周同期相比为什么下降。系统固定目标格和相应基期的 84%，保留原有工厂、产品筛选、业务时间与截止时点。方案选择“按首检产线作比率分解”。动态补证必须先还原 840 / 1,000 与 680 / 1,000。只对齐百分比而分母不同，不足以证明是同一组对象。</p>
+<p><strong>使用 main 的中心化算法。</strong> 两期总体率均值为 76%。甲线自身贡献为 0.5 × 2 = +1 个百分点，结构贡献为 −0.6 × (91 − 76) = −9 个百分点。乙线自身贡献也是 +1，结构贡献为 0.6 × (61 − 76) = −9 个百分点。</p>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>产线</th>
+<th style="text-align: right;">组内效应（百分点）</th>
+<th style="text-align: right;">结构效应（百分点）</th>
+<th style="text-align: right;">净贡献（百分点）</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>甲线</td>
+<td style="text-align: right;">+1</td>
+<td style="text-align: right;">−9</td>
+<td style="text-align: right;">−8</td>
+</tr>
+<tr>
+<td>乙线</td>
+<td style="text-align: right;">+1</td>
+<td style="text-align: right;">−9</td>
+<td style="text-align: right;">−8</td>
+</tr>
+<tr>
+<td>合计</td>
+<td style="text-align: right;">+2</td>
+<td style="text-align: right;">−18</td>
+<td style="text-align: right;">−16</td>
+</tr>
+</tbody>
+</table></div>
+<figure><b>合格率变化的分解　·　单位为百分点</b><div class="mini"><b>组内表现</b><div class="scale"><i class="pos" style="left:80%;width:8%"></i></div><em>+2</em></div><div class="mini"><b>产线结构</b><div class="scale"><i class="neg" style="left:8%;width:72%"></i></div><em>-18</em></div><div class="mini"><b>整体变化</b><div class="scale"><i class="net" style="left:16%;width:64%"></i></div><em>-16</em></div><figcaption>竖线标出零点。甲乙两条线的合格率均有改善，总体下降来自受检量重新分配。</figcaption></figure><p><strong>给负责人的答案。</strong> 两条线的首检合格率各提高 2 个百分点。合格率相对较低的乙线承担的受检量从 20% 升到 80%，按该分解方法，受检量结构变化使全厂合格率下降 18 个百分点，线内改善抵消了其中 2 个百分点。下一步需核对排产和产品结构，当前材料不足以认定任何一条线质量恶化。</p>
+<p><strong>为什么能纠正现有调用链。</strong> 只看分子，甲线合格件数减少 536，乙线增加 376。只按组内效应寻找恶化对象，两条线都在改善。两个观察都成立，但都不能单独解释全厂合格率。新的调查队列读取结构贡献和被选中的比较，生成“为什么受检量向乙线移动”的核查任务。甲乙各 −8 是该方法的分配，不能换算成两条线各自应承担的责任。</p>
+<p><strong>没有分组快照时。</strong> 若当时只保存 84% 和 68%，且新取的分线数据混入补录，先保留原报 −16 个百分点。提供“按今天的数据重新比较”入口。用户选择后新建两期观测并解释新的差额。原报告保留原先的证据状态。</p>
+</section>
+<section id="实例-b--teep-的班次共用分母和共享因子" class="level3">
+<h3>实例 B · TEEP 的班次、共用分母和共享因子</h3>
+<p>此处专为说明设计而假设某客户批准了以下关系。实际项目需由客户按工厂、产线类型和时间确认。示例不预设所有产线都用同一套 OEE，也不默认存在工厂日级 TEEP。</p>
+<p>用户问“1050 工厂 12 月 22 日 TEEP 多少”，随后补充“应该是两班，只看甲线早班”。系统先确认工厂与产线角色、年份、开班日和班制。若一张多用途表中的 <code>ATTRIBUTE16</code> 在不同记录组代表不同对象，必须保留表实例和记录组条件。不能将这个字段名或客户编号写入公共算法。</p>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>层级</th>
+<th>确认项</th>
+<th>会引发的选择</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>事实</td>
+<td>上报被拆成多行，计划和产能可能重复出现</td>
+<td>各自先取有效版本，按各自身份汇总。重复记录冲突时标记待核实</td>
+</tr>
+<tr>
+<td>班次</td>
+<td>早晚班是否有独立的理论产能和有效计划</td>
+<td>若只有全天产能，允许查班次产量，拒绝将全天产能除以二当班产能</td>
+</tr>
+<tr>
+<td>调整</td>
+<td>次日登记的报废属于发生日还是登记日</td>
+<td>分开保存两种时间。仅能定位到全日的扣减留在父层，不能逐班重复扣减</td>
+</tr>
+<tr>
+<td>公式</td>
+<td>有效产出 A、计划产能 P、理论产能 C 在同一期间、量纲和对象内是否可比</td>
+<td>确认两个 P 是否来自同一基础量。名称相同不足以允许抵消</td>
+</tr>
+</tbody>
+</table></div>
+<p>假设已确认甲线早班的 <code>O = A / P</code>、<code>U = P / C</code>、<code>T = O × U</code>，两处 P 完全相同且非零。A 为 40、C 为 100，两期不变。P 从 80 升至 100。</p>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>结果</th>
+<th style="text-align: right;">上期</th>
+<th style="text-align: right;">本期</th>
+<th>解释含义</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>O</td>
+<td style="text-align: right;">50%</td>
+<td style="text-align: right;">40%</td>
+<td>直接因子 Shapley 对 T 分配 −9 个百分点</td>
+</tr>
+<tr>
+<td>U</td>
+<td style="text-align: right;">80%</td>
+<td style="text-align: right;">100%</td>
+<td>同一视角对 T 分配 +9 个百分点</td>
+</tr>
+<tr>
+<td>T</td>
+<td style="text-align: right;">40%</td>
+<td style="text-align: right;">40%</td>
+<td>净变化为零，没有可报告的净贡献占比</td>
+</tr>
+<tr>
+<td>P 对 T 的原始量影响</td>
+<td style="text-align: right;">80</td>
+<td style="text-align: right;">100</td>
+<td>同步重算两个依赖后 T 不变，净贡献为零</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>面向用户。</strong> 当前的 TEEP 没有下降。按因子观察有两项相反变化，来自共享的计划产能。在这个特定定义和范围中，T 可化为 A / C。单独把 O 恢复、冻结 U 所形成的状态未必能实现，不能承诺能挽回 9 个百分点。若用户实际想查 O 的下降，可据其独立观测另开比较。</p>
+<p><strong>口径变更时怎样处理。</strong> 再假设一项可比较的计量规则修订，两个时期均保留足够事实。以下是独立的计数例子，单位为件。</p>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>规则与输入</th>
+<th style="text-align: right;">上期输入</th>
+<th style="text-align: right;">本期输入</th>
+<th style="text-align: right;">固定规则后的差额</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>旧版</td>
+<td style="text-align: right;">100（原报）</td>
+<td style="text-align: right;">97</td>
+<td style="text-align: right;">−3</td>
+</tr>
+<tr>
+<td>新版</td>
+<td style="text-align: right;">95</td>
+<td style="text-align: right;">93（原报）</td>
+<td style="text-align: right;">−2</td>
+</tr>
+</tbody>
+</table></div>
+<p>原报相差 −7。按新版统一重述为 −2。若要求分摊原报差额，两种替换顺序取平均，输入变化分到 <code>(−3 − 2) / 2 = −2.5</code>，规则变化分到 <code>(−5 − 4) / 2 = −4.5</code>。这是对差额的分配，可为小数。输入中可能还有迟到数据，不能直接称为经营损失。若新日历需要旧期没有保存的事件时刻，四格不完整，就只列可还原的原报和口径断点。参阅<a href="https://arxiv.org/pdf/2206.12986">确定性函数变化分摊论文第 4 节</a>。</p>
+</section>
+</section>
+<section id="s10" class="level2">
+<h2><b>10</b>持久化、授权与运行治理<a aria-label="返回目录" href="#top">↑</a></h2>
+<section id="最少新增哪些记录" class="level3">
+<h3>最少新增哪些记录</h3>
+<p>继续以原生业务资产为源。下表是逻辑记录，不要求一项对应一张新表。能存入原生版本的直接引用，不能回取的配置才在接管点冻结。批量读数与分析大表放现有工件库，关系库保留标识、版本、关系、权限依据及查找索引。</p>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>逻辑记录</th>
+<th>关键字段或唯一性</th>
+<th>写入原则</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>资产对应</td>
+<td>客户环境、原生类型、资产 ID、版本、输出位置、口径 ID、对应范围</td>
+<td>支持一对多，未经审批的对应不参与正式选择。名称和 key 不充当跨源身份</td>
+</tr>
+<tr>
+<td>发布清单</td>
+<td>定义、修订、绑定版本、关系版本、实现、有效区间、发布时刻、审核、限制</td>
+<td>以不可变内容存档。启用指针使用期望旧版校验，反向依赖可重建</td>
+</tr>
+<tr>
+<td>解释策略</td>
+<td>方案身份、版本、适用范围、所求量、方法、预算、证据与停止条件</td>
+<td>维护状态和已启用版本分离，旧版只读可追溯</td>
+</tr>
+<tr>
+<td>查询与观测</td>
+<td>计划摘要、实际执行运行、输出格、数据版本、访问范围依据、状态工件、观测修订</td>
+<td>真实查询结果只保存一份。相同数值的不同业务修订保留独立链路</td>
+</tr>
+<tr>
+<td>比较与分析</td>
+<td>有序观测对、比较原因、方案版本、算法版本、输入引用、结果与限制</td>
+<td>重新选基期或方法产生新记录，不能覆盖原分析</td>
+</tr>
+<tr>
+<td>证据与声明</td>
+<td>声明 ID、事实引用、主体、方向、单位、量级、限制、报告版本</td>
+<td>修改证据时建立替代关系，标出受影响声明。出具时封存最终报告所引用的全部材料</td>
+</tr>
+<tr>
+<td>反馈和动作</td>
+<td>对象与旧版、提议、复核、审批、实施状态、外部回执</td>
+<td>反馈不直接改计算。外部动作单独授权和去重</td>
+</tr>
+</tbody>
+</table></div>
+</section>
+<section id="各种变更影响哪一层" class="level3">
+<h3>各种变更影响哪一层</h3>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>发生变化</th>
+<th>可以继续使用</th>
+<th>必须重建或重新确认</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>别名、释义文字</td>
+<td>已有计划、数值和计算证据</td>
+<td>检索索引和说明视图。文字实际改变口径时转修订</td>
+</tr>
+<tr>
+<td>事实键、日历、单位、分母、映射</td>
+<td>已封存原报</td>
+<td>新计划和读数、对应关系、受影响的策略适用性与订阅升级</td>
+</tr>
+<tr>
+<td>数据补录、源快照替换</td>
+<td>原定义和原版工件</td>
+<td>新观测、依赖该观测的比较和报告修订，必要时更正通知</td>
+</tr>
+<tr>
+<td>分解算法或方案</td>
+<td>原观测与不依赖该算法的比较</td>
+<td>新分析和声明，明确方法差异</td>
+</tr>
+<tr>
+<td>权限收紧或成员转岗</td>
+<td>历史审计事实按规定保留</td>
+<td>当前可见性、导出、分发、缓存复用及调查资格</td>
+</tr>
+<tr>
+<td>人工更正工单</td>
+<td>无关计算与旧记录</td>
+<td>依赖该事件的结论和后续处置</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>四个不同操作。</strong> 回看重读封存工件。复算用原输入、原探查结果和原算法。重述重新选定数据或口径并新建观测。推演明确修改假设输入，不覆盖已出具事实。原始数据已过保留期时，标明还能回看什么、哪些已经不能重现。</p>
+</section>
+<section id="保持入口之间可验证的一致性" class="level3">
+<h3>保持入口之间可验证的一致性</h3>
+<ul>
+<li><strong>授权。</strong> 模型只可提出业务意图。应用、原生资产、数据源、行列、补证和动作分别核验。服务身份执行订阅，分发时重新按接收者检查。隐藏敏感分组可能导致排名或闭合失效，届时隐藏相关结论或在明确标注的授权范围内另算。</li>
+<li><strong>来源与缓存。</strong> 连接指纹标识目的地，不代表数据快照。缓存需匹配定义、实现、绑定、业务窗口、数据版本、授权范围和执行用途。跨源记录每个时点及允许不一致的程度，没有共同快照时不能宣称严格同步。实时源无法重取历史时按封存证据能力输出。</li>
+<li><strong>运行与失败。</strong> 短查询同步返回，长调查、补数和模型估计走现有任务机制。调用前按来源、行数、组合数量、深度、耗时和模型费用分配预算。重试用同一个业务操作标识，记录每次尝试，不能把失败尝试的旧格附在成功结果上。</li>
+<li><strong>出具。</strong> 各事实的可比性、覆盖、核验状态与正式报告等级分开。沿用 main 的 <code>formal / degraded / withheld</code>。文字由结构化声明生成，数值从证据填入。后追加的调查要独立封存，不能借用先前封存状态。</li>
+<li><strong>运行可观测性。</strong> 一个结果应能查到命中的口径、选用实现、条件如何传递、实际执行、缺项、算法版本、终止原因与外部回执。日常统计汇总拒绝类型与原因，避免向日志复制原始客户数据。</li>
+</ul>
+</section>
+</section>
+<section id="s11" class="level2">
+<h2><b>11</b>按模块决定保留、合并、重构与舍弃<a aria-label="返回目录" href="#top">↑</a></h2>
+<p>以下路径相对 <code>backend/app/</code>，Harness 另指 <code>packages/harness/src/agentlab_harness/attribution/__init__.py</code>。行号对应各自提交。这里的“舍弃”指今后的执行行为，不删除现有客户资产。</p>
+<section id="main-能直接承担什么" class="level3">
+<h3>main 能直接承担什么</h3>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>main 的位置</th>
+<th>已有能力</th>
+<th>决定与补足项</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>apps</code>、<code>blueprints</code>、<code>engine</code>、<code>ledger/closure.py</code> 3–25</td>
+<td>版本固定、发布单、流程编排、原生依赖闭包</td>
+<td><strong>保留</strong>。新增附属发布清单和业务依赖，保持原有通用应用的使用方式</td>
+</tr>
+<tr>
+<td><code>data/catalog.py</code> 12–32、<code>db/models_ontology.py</code> 21 起、<code>data/entities.py</code></td>
+<td>粒度、复合键、实体编码、字段绑定、关系、事件和状态</td>
+<td><strong>保留并扩展</strong>。补角色、有效期、条件和显式覆盖。避免另建重复实体中心</td>
+</tr>
+<tr>
+<td><code>data/semantic_decompose.py</code> 825 起、<code>data/entity_discovery.py</code></td>
+<td>文档拆解、目录和实体候选</td>
+<td><strong>保留提取</strong>。统一交给候选评审，消除多个独立写入入口</td>
+</tr>
+<tr>
+<td><code>engine/metric_spec.py</code> 10–39、<code>engine/nodes/metrics.py</code>、<code>ledger/querycore.py</code> 559–587</td>
+<td>结果形状、粒度、分子分母与刻度、原生执行结果</td>
+<td><strong>保留</strong>。已有字段直接投影到发布物和观测，不要求用户重复定义</td>
+</tr>
+<tr>
+<td><code>data/semantic_metrics.py</code> 291–415、944–966、1486 起</td>
+<td>动态指标、关系确认、因子防环、表达式和模板编译</td>
+<td><strong>保留执行，补版本</strong>。原地更新和版本计数不足以恢复旧定义，接管时保存不可变修订</td>
+</tr>
+<tr>
+<td><code>data/semantic_interchange.py</code> 138 起、568–782</td>
+<td>已有晋升与 OSI / MetricFlow 输入输出路径</td>
+<td><strong>重构</strong>。未解析的度量存在 SUM 或 COUNT(1) 回退。受管导入改为保留原文、列明未映射项、禁止缺失语义的自动发布</td>
+</tr>
+<tr>
+<td><code>data/sqlcheck.py</code>、<code>data/sql_semantics.py</code>、<code>ledger/semantic_sql.py</code>、<code>data/engine.py</code></td>
+<td>方言检查、模板与范围比对、单行证明、授权执行</td>
+<td><strong>保留</strong>。不能证明时记录未知，不用结构一致取代业务确认</td>
+</tr>
+<tr>
+<td><code>engine/evidence_reader.py</code> 123 起、<code>analysis/contract.py</code> 252–265、<code>analysis/__init__.py</code> 142、178 起</td>
+<td>执行尝试、快照、单元格输入、分析与复算</td>
+<td><strong>保留</strong>。新增对原问题、比较和方案的引用。<code>engine/recompute.py</code> 的假设改值仍属于推演</td>
+</tr>
+<tr>
+<td><code>analysis/decompose.py</code> 174–185、325、495、575–604、749 起</td>
+<td>加法、中心化比率分解与 LMDI-I</td>
+<td><strong>保留数学实现</strong>。缺组和空值可能按零处理，新入口先辨别真实零、缺报、权限与不可用</td>
+</tr>
+<tr>
+<td><code>analysis/rca.py</code> 1–16、166–178、400 起、646–680、766 起</td>
+<td>多维交叉、解释力、分布突变、父子剪枝、可选父值核对与非重叠选择</td>
+<td><strong>保留搜索</strong>。正式贡献必须有两端父值与显式可加性。已选非重叠子集与完整候选表分开</td>
+</tr>
+<tr>
+<td><code>analysis/comparable.py</code>、<code>analysis/reconcile_op.py</code>、<code>analysis/cochange.py</code>、<code>engine/investigation.py</code></td>
+<td>时间可比性、对账、伴随异动与停止条件</td>
+<td><strong>保留</strong>。增加对象、定义版本和状态覆盖，关联证据不升级为因果</td>
+</tr>
+<tr>
+<td>Harness 1167–1185、1534 起及调查证据记录</td>
+<td>选队列、事件对照与调查处理</td>
+<td><strong>保留证据与调查</strong>。移出只按组内变化另算的队列逻辑，由当前解释目标确定排查顺序</td>
+</tr>
+</tbody>
+</table></div>
+</section>
+<section id="当前分支哪些值得迁入" class="level3">
+<h3>当前分支哪些值得迁入</h3>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>分支资产</th>
+<th>取舍</th>
+<th>接管边界</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>modeling/analyzer</code>、<code>questions</code>、<code>samples</code>、<code>maintenance</code>、<code>revision_fields</code></td>
+<td><strong>保留</strong>文档、访谈、候选、差异和人工覆盖</td>
+<td>与 main 的提取入口共用候选、证据和审批。前端保留工作区批量处理</td>
+</tr>
+<tr>
+<td><code>modeling/compiler.py</code> 583–683、<code>publisher.py</code> 1557 起、<code>verifier</code></td>
+<td><strong>重构</strong>为定义编译、预览和发布调用</td>
+<td>复用拆行处理、分母预聚合、适用对象和复核。将运行依赖冻结，不让建模阶段拥有线上计算权</td>
+</tr>
+<tr>
+<td><code>semantics/measures</code>、<code>operators</code>、<code>periods</code>、<code>windows</code>、<code>percent</code></td>
+<td><strong>合并</strong>进共享语义类型和计划</td>
+<td>迁入度量种类、日历、分母、跨期扣减、刻度和复合键检查。保留旧字段兼容读取，新增定义不依赖旧行业枚举</td>
+</tr>
+<tr>
+<td><code>semantics/directory</code>、<code>ledger/business_definition</code>、<code>chat/definition_*</code></td>
+<td><strong>合并</strong>成一个指标详情和变更流程</td>
+<td>将业务说明从审计事件投影到明确版本。展示与计算分别修订。原生编辑仍由所有者处理</td>
+</tr>
+<tr>
+<td><code>semantics/identity</code>、<code>execution</code>、<code>definition_usage</code>、<code>grain_review</code>、<code>consistency</code></td>
+<td><strong>保留并扩展</strong></td>
+<td>复用访问检查、来源识别、执行回执、影响分析。新增实际值、来源版本、输出结构和完整性。SQL 提示只贡献风险线索</td>
+</tr>
+<tr>
+<td><code>semantics/publication.py</code> 57–112</td>
+<td><strong>退出运行链</strong></td>
+<td>当前读取候选基准和工作区发布摘要的逻辑用于旧数据接管。已发布定义独立提供日历与核验设置</td>
+</tr>
+<tr>
+<td><code>domain_packs</code></td>
+<td><strong>保留为可替换内容</strong></td>
+<td>行业术语、访谈文案、示例和调查提示可复用。客户字段、特定班制、公式和编号不写入公共引擎</td>
+</tr>
+<tr>
+<td><code>chat</code> 的意图、澄清、常用问题和纠错，<code>tools/metrics.py</code> 116–235</td>
+<td><strong>保留交互，合并绑定</strong></td>
+<td>聊天负责理解和追问，公共计划负责最终业务条件。工具不再导入聊天的时间、比较和范围判断</td>
+</tr>
+<tr>
+<td><code>chat/attribution_scope.py</code> 90–146、<code>turn_attribution.py</code> 477–497、<code>monitoring/reconcile.py</code> 897–909</td>
+<td><strong>重构接续方式</strong></td>
+<td>已有过滤、权限、回执和截断检查应保留。向诊断传原格和观测，补证须核对原两端，不能只转交指标键和期间再现查</td>
+</tr>
+<tr>
+<td><code>monitoring/subjects</code>、<code>reconcile</code>、<code>drilldown.py</code> 676 起、929–989</td>
+<td><strong>抽入公共层</strong></td>
+<td>复用对象解析、来源复核、组内与结构分解及父层未分配扣减。去掉监控专属数值决策，全局按同一容差与两端规则核验</td>
+</tr>
+<tr>
+<td>Harness 1601–1617、2076–2179</td>
+<td><strong>重构依赖</strong></td>
+<td>保留父级组成的复合身份。用宿主注入公共对象与适用性判断。多维分子搜索保留为线索，取消只看 <code>rate_eff</code> 的统一排查路径</td>
+</tr>
+<tr>
+<td><code>monitoring/plan_*</code>、<code>plan_math.py</code> 67–120、<code>plan_engine.py</code> 319–331</td>
+<td><strong>保留方案资产，合并执行</strong></td>
+<td>迁入方案编辑、版本、试算、反馈、实际值核对与替换分摊。方案引用公共算法和比较，数学实现集中在 <code>analysis</code></td>
+</tr>
+<tr>
+<td><code>monitoring/worker.py</code> 1134–1136、<code>plan_worker.py</code> 100 起</td>
+<td><strong>保留调度，改选择时点</strong></td>
+<td>主方案前置，旧追加方案只在显式选择后成为新主方案。保留多方案对照</td>
+</tr>
+<tr>
+<td><code>diagnose</code>、<code>fact_bundle</code>、<code>claims</code>、<code>claim_policy</code>、<code>investigations</code>、<code>investigator</code>、<code>budget</code>、<code>replay</code></td>
+<td><strong>合并</strong>为入口无关的诊断与调查</td>
+<td>复用预算、检查单、事实卡、反证、回放和复核。报告生成只能读取已核实声明</td>
+</tr>
+<tr>
+<td>名单、调度、宽限、补录链、事件与投递</td>
+<td><strong>留在监控</strong></td>
+<td>监控拥有何时运行、何时通知、如何恢复。单次诊断不建立虚拟订阅</td>
+</tr>
+<tr>
+<td>案例库、推演、措施、效果回看、周报</td>
+<td><strong>保留资产，后移集成</strong></td>
+<td>沿用原有授权和历史记录。作为分析结果的消费者接入，不能成为取数或分解前置条件</td>
+</tr>
+<tr>
+<td>前端问数、数据、建模、口径、监控与运行详情</td>
+<td><strong>合并业务组件</strong></td>
+<td>共用口径选择、范围差异、原格证据、贡献表、排查表和变更回执。保留面向角色的不同工作入口</td>
+</tr>
+</tbody>
+</table></div>
+</section>
+<section id="应当明确停止的行为" class="level3">
+<h3>应当明确停止的行为</h3>
+<ol type="1">
+<li>用名称、指纹、相似 SQL 或某一期数值相同认定业务等价。保留它们作为候选检索和变化提示。</li>
+<li>导入失败后用猜测的聚合继续生产计算。晋升默认变成固定引用，用户明确派生时才生成独立维护的副本。</li>
+<li>把本次手工纠正写成全局规则，把默认行业示例或聊天短语升级成运行决策。</li>
+<li>让工具依赖聊天、让通用 Harness 依赖监控、让正式运行依赖建模候选或工作区摘要。</li>
+<li>先按平台默认方法生成主报告，再把业务方案固定放到附录。以当前最新数据解释原答案时必须显式新建重述。</li>
+<li>用归因排名、数学分摊、同动或人工签字单独推导措施收益。不能为使贡献闭合而填补缺失记录。</li>
+</ol>
+</section>
+</section>
+<section id="s12" class="level2">
+<h2><b>12</b>交付顺序与存量切换<a aria-label="返回目录" href="#top">↑</a></h2>
+<section id="从-main-开始的第一项交付" class="level3">
+<h3>从 main 开始的第一项交付</h3>
+<p>建议后续从本稿固定的 main 基线建立独立演进线，以当前分支作为可追溯的模块来源。保持现有分支可用。第一项交付仅涉及第 09 节的合格率与一个去重指标。复用两个已有入口，问数和已发布应用。无需先迁移监控、另建指标后台或部署因果库。</p>
+<p><strong>业务人员应看到的体验。</strong> 选中原回答 → 查看采用的口径、实际对象、日期与来源 → 选择明确基准 → 看两端读数与可比性 → 看差额的分配与限制 → 点到分组证据 → 发起核查或纠错。若按门店的去重人数重叠，系统仍能展示各店独立人数，并指出要解释净增需要客户集合或受审归属。两种情况共用同一条请求路径。</p>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>阶段</th>
+<th>本阶段建设与依赖</th>
+<th>独立交付结果</th>
+<th>退路</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>一　语义与解释首条路径</td>
+<td>最小清单、两种执行适配、原格观测、能力判断、比较、内置比率方案。两入口直接调用</td>
+<td>可从原值解释组内和结构变化，去重限制可见。无需外部新服务</td>
+<td>关闭新增解释操作，原查询和原生报告保持</td>
+</tr>
+<tr>
+<td>二　让业务人员维护规则</td>
+<td>文档、目录与历史提取合流，澄清、发布、差异、日历、跨来源对应、口径更改四格分析</td>
+<td>使用者能解释同名口径差异，负责人能确认和升级。第二客户可替换本地绑定</td>
+<td>新版本不激活或切回原推荐版，保留候选</td>
+</tr>
+<tr>
+<td>三　共享输入与业务方案</td>
+<td>公式图与一致替换、方法登记、可发布方案、排查排序和调查入口</td>
+<td>同一差额可按业务方法解释，T、O、U 共享输入可追踪。线索和贡献独立输出</td>
+<td>固定上一版方案。无法继续时保留已成立的比较</td>
+</tr>
+<tr>
+<td>四　接管当前业务入口</td>
+<td>逐项迁入监控、证据、报告、复核与订阅。按客户需要接 OSS 模型或引擎适配</td>
+<td>同一个结果可出现在工作流、查询、告警和报告中，有一致的依据与限制</td>
+<td>按工作区恢复唯一调度者，保留去重记录和未完成处置</td>
+</tr>
+<tr>
+<td>五　有条件扩展</td>
+<td>大规模组合搜索、案例、因果研究、措施效果评估</td>
+<td>只在数据、方法和授权成立的客户场景中增加独立视图</td>
+<td>禁用相应扩展，普通查询和解释不受影响</td>
+</tr>
+</tbody>
+</table></div>
+</section>
+<section id="新旧实例分开处理" class="level3">
+<h3>新旧实例分开处理</h3>
+<p><strong>只有 main 的实例。</strong> 保留原生发布记录与原业务流程。按需要给已发布输出补附属清单，旧资产可以只具备读数能力。动态指标从接管时保存版本快照。没有证据的历史定义不补造。未使用业务分析的应用和工作流无需修改。</p>
+<p><strong>已有分支实例。</strong> 在包含兼容读取的新实现中接管数据。不能直接让未适配的 main 打开升级后的生产库。先登记旧资产及未完成的工作，再逐工作区转移写入权。</p>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>存量信息</th>
+<th>迁移要求</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>发布版本、派生副本、标准实体与本地绑定</td>
+<td>保存原始 ID 和输出坐标，同名分开，派生关系与生效范围逐项确认</td>
+</tr>
+<tr>
+<td>建模候选、原始资料、发布基准、已确认未发布修改</td>
+<td>保留三方差异。只有能证明当时生效的设置才进入历史清单</td>
+</tr>
+<tr>
+<td>审计中的业务说明、任务中的个人保存问题</td>
+<td>保留原生引用、所有者、条件与时间锚点。保存结果与可重跑问题分开</td>
+</tr>
+<tr>
+<td>指标版本、异常观测、方案、历史报告与反馈</td>
+<td>保留主分析和追加分析的真实顺序。仅有期间没有旧数值依据时标记为历史引用受限</td>
+</tr>
+<tr>
+<td>调度水位、未完成任务、事件和发送回执</td>
+<td>停止旧领取，交接在途租约、水位和去重键，再启用新领取。外发结果未知时先核对，避免重复发送</td>
+</tr>
+</tbody>
+</table></div>
+<p>先只读登记、核对引用，再按业务能力启用新读路径，最后切换单一写入方。回退先冻结新写入，核对增量能否被旧结构接受。无法恢复旧写入时保留新数据只读并修复。任务回退不会撤销已发通知和已执行动作。</p>
+</section>
+<section id="立项范围的最后界定" class="level3">
+<h3>立项范围的最后界定</h3>
+<p>优先投入应落在三件事。<strong>第一，能把业务选择编译成可靠的取数行为。第二，能从原答案推导出本次可做的解释。第三，能让所有入口对同一差额给出相同的方法、证据与限制。</strong> 接入更多第三方引擎、普遍因果建模、通用图数据库和更大规模的自动处置暂不进入首次交付。</p>
+<p>默认假设为沿用现有部署与权限体系，客户已有的语义服务按实际情况接入。客户具体公式、权威核对来源、数据留存、正式报告门槛与通知政策须在本地绑定和审批时确定。本稿没有运行客户数据，也没有对第三方组件作安装兼容性承诺。</p>
+</section>
+</section>
+</section>
+
+<footer class="tail"><span>AgentLab　·　语义与归因架构设计</span><a href="#top">返回目录 ↑</a></footer></main></div></body></html>

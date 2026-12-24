@@ -34,3 +34,16 @@ uv.lock
 
 # 内部设计与阶段方案草稿（仅本地保留，不入库）
 /docs/design/
+
+# 运行产物留在本地，仅收录 TallyGraph 三模块规范及其前期架构与研究资料
+/outputs/**
+!/outputs/agentlab-main-architecture/
+!/outputs/agentlab-main-architecture/AgentLab-*.md
+!/outputs/agentlab-main-architecture/AgentLab-*.html
+!/outputs/agentlab-main-architecture/AgentLab-*.zip
+!/outputs/tallygraph-semantic-model-1.0/
+!/outputs/tallygraph-semantic-engine-1.0/
+!/outputs/tallygraph-attribution-engine-1.0/
+!/outputs/tallygraph-*-1.0/*.md
+!/outputs/tallygraph-*-1.0/*.html
+!/outputs/tallygraph-*-1.0/*.zip

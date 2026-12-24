@@ -1,0 +1,2215 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TallyGraph Semantic Engine 1.0 · 语义执行引擎设计规范</title><style>*{box-sizing:border-box}
+:root{--ink:#192f39;--green:#07675f;--dim:#536970;--line:#dce6e4;--wash:#f1f6f4;--paper:#fff;--soft:#edf2ef;--serif:"Songti SC","Noto Serif CJK SC","STSong",Georgia,serif;--mono:"SFMono-Regular",Consolas,"Liberation Mono",monospace}
+html{scroll-padding-top:28px}
+body{background:var(--paper);margin:0;color:var(--ink);font:16px/1.85 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif;-webkit-font-smoothing:antialiased}
+::selection{background:#c6e9de;color:#123e39}
+.wrap{display:grid;grid-template-columns:256px minmax(0,1fr);column-gap:clamp(38px,5.8vw,100px);max-width:1450px;margin:auto;padding:0 clamp(30px,5vw,88px)}
+aside{position:sticky;top:0;height:100vh;overflow:auto;padding:38px 18px 22px 0;border-right:1px solid var(--line);font-size:14px;scrollbar-width:thin}
+a{color:var(--green);text-decoration:none}
+.brand{display:flex;align-items:center;gap:10px;letter-spacing:-.5px;font-weight:700;font-size:21px;color:var(--ink);line-height:1.2}
+.brand svg{width:29px;height:29px}
+.meta{font-size:12px;color:var(--dim);margin:10px 0 25px}
+nav .group{font-size:11px;letter-spacing:1.4px;color:var(--green);font-weight:650;margin:17px 0 5px;padding-left:1px}
+nav a{display:grid;grid-template-columns:23px 1fr;gap:4px;padding:6px 2px;align-items:baseline;line-height:1.45;color:var(--dim)}
+nav a small{font-size:11px;color:var(--green);font-family:var(--mono)}
+nav a:hover,nav a:focus-visible{color:var(--green);background:var(--wash)}
+main{min-width:0;padding:58px 0 80px;max-width:1000px}
+.level1>p{color:var(--dim);font-size:14px}
+.level1>p:first-of-type{line-height:2.1}
+.kicker{font:600 12px/1.5 var(--mono);color:var(--green);letter-spacing:2.5px}
+h1,h2,h3{line-height:1.35;text-wrap:balance}
+h1{font:700 clamp(31px,3.48vw,54px)/1.3 var(--serif);margin:14px 0 15px;letter-spacing:-.5px}
+h2{font:700 clamp(24px,2.35vw,34px)/1.42 var(--serif);margin:0 0 27px;display:flex;align-items:baseline;gap:17px}
+h2 b{font:500 20px/1 var(--mono);color:var(--green)}
+h2 a{margin-left:auto;color:var(--dim);font:400 17px/1.5 sans-serif;padding-left:10px}
+h3{font-size:20px;margin:30px 0 12px;letter-spacing:.3px}
+.level2{margin-top:68px;border-top:2px solid var(--ink);padding-top:26px}
+.level2:target{border-top-color:var(--green)}
+blockquote{margin:25px 0 19px;padding:5px 0 5px 20px;color:var(--green);font-size:18px;font-weight:550;line-height:1.8;border-left:3px solid var(--green)}
+blockquote p{margin:0}
+p{margin:12px 0 16px;overflow-wrap:anywhere}
+strong{color:var(--ink);font-weight:650}
+ul,ol{padding-left:1.45em;margin:12px 0 20px}
+li{padding-left:.35em;margin:9px 0}
+li::marker{color:var(--green);font-weight:650}
+li p{margin:0}
+code{font:normal .88em/1.5 var(--mono);color:#215557;background:#eff5f3;overflow-wrap:anywhere;padding:2px 4px;border-radius:3px;-webkit-box-decoration-break:clone;box-decoration-break:clone}
+.sheet{margin:18px 0 25px;border-top:1px solid #b8cecb;overflow:auto}
+table{border-collapse:collapse;width:100%;font-size:14.5px;line-height:1.72}
+th,td{vertical-align:top;text-align:left;border-bottom:1px solid var(--line);overflow-wrap:anywhere;padding:12px 14px}
+th{font-size:13px;letter-spacing:.35px;color:#254c4d;font-weight:650;background:#e8f1ee;white-space:normal}
+th:first-child,td:first-child{width:22%}
+td:first-child{color:#1c4848;font-weight:550}
+tr:nth-child(even){background:#f8faf9}
+tr:hover td{background:#edf6f3}
+td code{background:transparent;color:#32585e;padding:0;font-size:.9em}
+
+
+
+
+
+figure{margin:24px 0 22px;padding:22px 26px 18px;background:#f3f7f5;border-block:1px solid #c6dad4;font-size:14px}
+figcaption{font-size:12px;margin-top:16px;line-height:1.65;color:var(--dim)}
+.flow-row{display:grid;grid-template-columns:122px minmax(0,1fr);align-items:baseline;padding:12px 0;gap:12px;border-bottom:1px solid #d8e5e1}
+.flow-row b{font-weight:650;color:var(--green)}
+.flow-row span{display:flex;align-items:baseline;flex-wrap:wrap;gap:5px 20px}
+.flow-row i,.route i{font-style:normal}
+.flow-row.core{color:#fff;background:#154d4a;padding:16px 26px;margin:0 -26px;border:0}
+.flow-row.core b{color:#b2e4d0}
+.route{display:flex;gap:9px;align-items:center;flex-wrap:wrap;margin:8px 0 16px}
+.route i{background:#fff;border:1px solid #c5d9d6;padding:7px 11px;color:#164f4c;font-weight:600}
+.route span{color:var(--green)}
+.route i:last-child{background:#164f4c;color:#fff}
+.label{color:#45605e;font-size:13px}
+.tail{border-top:1px solid var(--line);display:flex;justify-content:space-between;gap:20px;margin-top:56px;padding:20px 0;color:var(--dim);font-size:13px}
+@media(max-height:760px) and (min-width:981px){aside{padding-top:18px}nav .group{margin-top:10px}nav a{font-size:13px;padding:4px 0}.meta{margin:8px 0 12px}}
+@media(max-width:1100px){.wrap{grid-template-columns:220px minmax(0,1fr);padding:0 32px;gap:42px}aside{font-size:13px;padding-right:10px}th,td{padding:10px}}
+@media(max-width:980px){.wrap{display:block;margin:auto;max-width:850px}aside{position:static;height:auto;padding:22px 0 17px;border:0;border-bottom:1px solid var(--line)}.meta{margin:10px 0}.group{display:none}nav{display:flex;gap:18px;overflow:auto}nav a{display:flex;white-space:nowrap;gap:6px}main{padding:32px 0 50px}.level2{margin-top:52px}}
+@media(max-width:640px){body{font-size:15px}.wrap{padding:0 20px}h2{gap:11px}h2 b{font-size:17px}h3{font-size:18px}.level2{margin-top:43px;padding-top:20px}blockquote{font-size:16px;margin-top:19px}.sheet table{min-width:540px;font-size:14px}.sheet table.two{min-width:0}.two td:first-child{width:28%}figure{padding:15px}.flow-row{display:block}.flow-row b{display:block;margin-bottom:5px}.flow-row.core{padding:13px 15px;margin:0 -15px}.route{gap:6px}.route i{padding:4px 8px}}
+@media print{@page{size:A4;margin:17mm 15mm}body{font-size:10.5pt;line-height:1.6}.wrap{display:block;padding:0}aside,h2 a,.tail{display:none}main{max-width:none;padding:0}.level2{margin-top:2em;padding-top:1em;break-before:page}h1{font-size:24pt}h2{font-size:18pt}h3{font-size:13pt}h2,h3,thead{break-after:avoid}li,tr,figure,blockquote{break-inside:avoid}.sheet{overflow:visible}table{font-size:9.2pt}th,td{padding:6px 8px}thead{display:table-header-group}*{print-color-adjust:exact;-webkit-print-color-adjust:exact}}
+
+:root{--green:#08695c;--ink:#152d3b;--dim:#526977}
+aside{padding-top:30px}
+nav .group{margin-top:14px;font-size:11.5px}nav a{padding:4px 2px}
+main{padding-top:43px}
+.brand{letter-spacing:-.8px}.brand svg{width:34px;height:32px}
+.meta{font:12px/1.8 var(--mono);margin-bottom:21px}
+.kicker{letter-spacing:1.8px;font-size:11px}
+#s10 .sheet td:first-child{width:23%}#s14 .sheet td:first-child{width:21%}#s11 .sheet td:first-child{width:22%}
+.fork{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin:8px 0}
+.fork div{padding:12px 10px;background:white;border:1px solid #ccdcda;text-align:center}
+.fork strong,.fork span{display:block}.fork strong{color:#164c4d;font-size:15px}.fork span{font-size:13px}
+.node{background:#184451;color:#fff;text-align:center;padding:13px 8px;font-weight:550;line-height:1.75}
+.node.mid{background:#dbece5;color:#173d3d}
+.arrow{text-align:center;font-size:15px;line-height:1.5;color:#42786f;font-weight:500}
+@media(max-width:640px){.fork{grid-template-columns:1fr}.fork div{padding:7px}.node{font-size:13px}}
+h1{font-family:Georgia,"Songti SC",serif;font-size:clamp(30px,3.25vw,49px);line-height:1.2;letter-spacing:-1.25px;margin-top:14px}
+h1 em{font:500 .67em var(--mono);letter-spacing:-1px;color:var(--green)}
+h2 b{font-size:17px}
+main a:not(h2 a){text-decoration:underline;text-underline-offset:4px;text-decoration-color:#9bc7bd;text-decoration-thickness:1px}
+main a:hover{color:#9a4226}
+main .switch a{text-decoration:none;background:#f0f5f3;border-radius:3px;padding:4px 9px}
+.switch{display:flex;gap:8px;flex-wrap:wrap;margin-top:20px;font-size:13px}
+.level1>.level2:first-of-type{margin-top:40px}
+td,th{padding:11px 12px;line-height:1.68}
+td code{font-size:12.5px;hyphens:none}.sheet table{font-size:14px}
+#s06 .sheet table:not(.two),#s03 .sheet table:not(.two){min-width:640px}
+#s14 table{text-align:left;min-width:595px;font-variant-numeric:tabular-nums}
+#s14 td,#s14 td{font-variant-numeric:tabular-nums}
+#s11 .sheet td:first-child{width:24%}#s15 .sheet td:first-child{width:30%}
+#s15 .sheet td:nth-child(2){width:24%}#s15 code{font-size:12px}
+#s02 td:first-child,#s12 td:first-child,#s01 td:first-child{width:24%}
+#s03 td:first-child{width:15%}#s06 td:first-child{width:21%}
+#s03 td:nth-child(2){width:34%}
+.overview{background:#122f3d;color:white;padding:22px 25px 17px;border-radius:3px;border:0}
+.overview a{color:#fff;text-decoration:none!important}
+.overview .views{display:grid;grid-template-columns:repeat(5,1fr);border-block:1px solid #45626a;gap:10px;margin:8px 0}
+.views span{padding:15px 2px 17px}
+.views b{display:block;color:#a0e5d1;font-size:15px;margin-bottom:3px}
+.views small{display:block;font-size:12.5px;opacity:.85;line-height:1.45}
+.overview strong{font-size:16px;color:white}
+.overview .engines{display:grid;grid-template-columns:1fr 1fr;gap:16px;padding:12px 0 8px}
+.engines a{display:block;line-height:1.8;padding-left:13px;border-left:2px solid #8dd5bf}
+.engines span{display:block;font-size:12px;opacity:.9}
+.engines a:hover,.overview a:hover{color:#b4f6e1}
+.overview figcaption{color:#bfd7db;margin-top:11px}
+.route i{font-size:13px}
+.mini{display:grid;grid-template-columns:1fr 50% 1fr;gap:10px;align-items:center;border-bottom:1px solid #d5e3df;padding:12px 0}
+.mini>b{font-size:14px}.mini>em{font-style:normal;font-variant-numeric:tabular-nums;text-align:right;font-weight:bold}
+.mini .scale{position:relative;height:19px}.scale:before{content:"";position:absolute;left:80%;top:-7px;bottom:-7px;width:1px;background:#617d7f}
+.mini .scale i{display:block;position:absolute;height:15px;top:2px}.pos{background:#0a7768}.neg{background:#b5623b}.net{background:#253f49}
+@media (max-height:820px) and (min-width:981px){nav .group{font-size:10px;margin-top:9px}nav a{padding:3px 0}.meta{margin:7px 0}}
+@media(max-width:640px){.mini{grid-template-columns:1.2fr 42% .6fr;gap:5px}.mini b,.mini em{font-size:12px}.sheet table{min-width:530px}.overview{padding:16px}.overview .views{display:block;padding-block:6px}.views span{display:grid;grid-template-columns:93px auto;align-items:baseline;padding:4px 0}.overview .engines{grid-template-columns:1fr}.switch{font-size:12px}h2{font-size:22px}}
+@media print{.switch{display:none}#s01{break-before:auto}#s03 .sheet table,#s06 .sheet table,#s14 table,.sheet table{min-width:0!important;font-size:9pt}.sheet td,.sheet th{padding:6px 7px}td code,#s15 code{font-size:8.2pt}}
+</style></head>
+<body id="top"><div class="wrap"><aside>
+<a class="brand" href="#top"><svg aria-hidden="true" viewBox="0 0 35 32"><path d="M6 6H29 M17.5 6V26 M6 6L17.5 26L29 6" stroke="#0a7568" stroke-width="2.3" fill="none"/><g fill="#0a7568"><circle cx="6" cy="6" r="4.2"/><circle cx="29" cy="6" r="4.2"/><circle cx="17.5" cy="26" r="4.2"/></g><circle cx="17.5" cy="6" r="3.6" fill="#182f3e"/></svg>TallyGraph</a>
+<div class="meta">TSE 1.0　/　设计评审稿</div><nav aria-label="章节"><div class="group">01 — 03　范围与绑定</div><a href="#s01" title="架构决定与引擎边界"><small>01</small>引擎的决定权</a><a href="#s02" title="入口契约和请求生命周期"><small>02</small>请求与生命周期</a><a href="#s03" title="语义绑定与条件求值"><small>03</small>语义绑定与条件</a><div class="group">04 — 07　规划与编译</div><a href="#s04" title="逻辑计划与算子契约"><small>04</small>逻辑计划与算子</a><a href="#s05" title="路径、粒度和多事实规划"><small>05</small>路径与多事实规划</a><a href="#s06" title="物理规划、优化与编译边界"><small>06</small>物理规划和优化</a><a href="#s07" title="编译器与执行器之间的交付约定"><small>07</small>编译与执行的交接</a><div class="group">08 — 10　执行与归因</div><a href="#s08" title="受控执行与多源一致性"><small>08</small>多源一致性与调度</a><a href="#s09" title="观测、证据、复用和运行治理"><small>09</small>观测、证据与治理</a><a href="#s10" title="怎样为归因分析准备输入"><small>10</small>归因输入契约</a><div class="group">11 — 15　适配与落地</div><a href="#s11" title="MetricFlow 如何改造适配"><small>11</small>MetricFlow 适配</a><a href="#s12" title="Wren Core 如何改造适配"><small>12</small>Wren Core 适配</a><a href="#s13" title="适配器怎么选、怎么共存"><small>13</small>编译后端选型</a><a href="#s14" title="从问题到观测的完整计划实例"><small>14</small>一次完整查询</a><a href="#s15" title="工程落位、分期交付与回退"><small>15</small>工程落位与分期</a></nav></aside><main><section class="level1"><div class="kicker">DESIGN SPECIFICATION &nbsp; / &nbsp; TSE &nbsp;·&nbsp; DEC 2026</div>
+<h1>TallyGraph Semantic Engine <em>1.0</em></h1>
+<p><strong>TSE 1.0　语义执行引擎设计规范</strong>　·　提请评审　·　2026 年 12 月 24 日</p>
+<blockquote>
+<p>业务人员问“哪条产线解释了全厂的变化”，引擎在第一次读取前就要确定两期各需哪些构成、哪些不能被提前筛掉、什么条件下才有资格把结果交给归因。</p>
+</blockquote>
+<p>本稿以 TallyGraph Semantic Model 1.0 为输入规范，沿用其中的 C01–C10 操作、事实生效顺序、角色、范围、状态和证据语义。配套的<a href="#s11">编译适配与执行手册</a>给出 MetricFlow、Wren Core 的接入设计、完整计划实例、工程落位与发布顺序。术语、接口和计划节点都是设计约定，尚未实施。</p>
+<figure class="overview"><strong><a href="#s04">一份 TSM 发布　→　一份受管计划　→　可回查的观测</a></strong>
+<div class="views"><span><b>01 绑定</b><small>解析角色与条件</small></span><span><b>02 规划</b><small>确定粒度和状态</small></span><span><b>03 编译</b><small>分配物理片段</small></span><span><b>04 执行</b><small>核对范围与版本</small></span><span><b>05 封存</b><small>形成归因输入</small></span></div>
+<div class="engines"><a href="#s06">选择编译后端 ↗<span>原生 SQL · 已发布工作流 · MetricFlow · Wren</span></a><a href="#s10">把什么交给归因引擎 ↗<span>原始值 · 精确构成 · 覆盖依据 · 可用操作</span></a></div>
+<figcaption>查询计划决定每个条件在哪里生效。每一次真实读取都留下能和计划对照的执行记录。</figcaption></figure>
+<div class="switch"><a href="#s04">逻辑算子</a><a href="#s10">归因交接</a><a href="#s11">MetricFlow</a><a href="#s12">Wren Core</a><a href="#s14">TEEP 算例</a><a href="#s15">实施顺序</a></div><section id="s01" class="level2">
+<h2><b>01</b>架构决定与引擎边界<a aria-label="返回目录" href="#top">↑</a></h2>
+<section id="从一条问题开始" class="level3">
+<h3>从一条问题开始</h3>
+<blockquote>
+<p>“1050 工厂 12 月 22 日的 TEEP 为什么比上周同一天低？按产线看，只展示甲线和全厂。”</p>
+</blockquote>
+<p>这里有三种范围。<strong>计算范围</strong>是两期全厂的有效产出、计划和理论产能。<strong>解释范围</strong>是两期全部应计产线及其构成。<strong>展示范围</strong>只有甲线和全厂。把最后一句提前编成“源表只取甲线”，可以得到数值正确的甲线率，却永远失去正确的工厂分母。</p>
+<p>TSE 负责将上述要求变成可执行、可检查、可回查的计划。每个量从定义展开到最终输出都带有业务身份、求值范围、保留状态和对应依据。外部引擎可以承接它能完整表达的片段。涉及多个片段的正确性由 TSE 负责。</p>
+</section>
+<section id="三个模块各自拥有的决定权" class="level3">
+<h3>三个模块各自拥有的决定权</h3>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>模块</th>
+<th>拥有什么</th>
+<th>交给下一方</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>TSM 1.0</td>
+<td>哪些事实有效、公式怎样计算、角色与分区如何定义、允许什么操作</td>
+<td>固定的发布版、依赖、类型、可用实现与成立条件</td>
+</tr>
+<tr>
+<td>TSE 1.0</td>
+<td>本次问题指向哪些定义，怎样求值，实际读到了什么，哪些条件已满足</td>
+<td>绑定请求、逻辑计划、执行计划、已封存观测与操作依据</td>
+</tr>
+<tr>
+<td>归因分析引擎</td>
+<td>解释哪一笔差额，采用什么方法、视角和参与者，怎样调查与陈述</td>
+<td>比较、贡献、候选组合、调查结论与更正</td>
+</tr>
+<tr>
+<td>宿主平台</td>
+<td>执行身份、权限、应用发布、审批、连接、任务、工件和正式出具</td>
+<td>可执行授权、实际运行、可追溯原件与交付决定</td>
+</tr>
+</tbody>
+</table></div>
+<p>问数入口和 Agent 可以提出问题候选。业务应用和画布可以直接发出结构化请求。审批、自然语言理解和任务编排留在宿主。TSE 在现有后端内提供领域服务，按需加载编译适配器。首个可用版本无需新的常驻服务，也不要求客户建立 dbt 工程。</p>
+</section>
+<section id="一条查询通过四个阶段" class="level3">
+<h3>一条查询通过四个阶段</h3>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>阶段</th>
+<th>输入变成什么</th>
+<th>这一步必须解决的问题</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>绑定</td>
+<td>请求 → 有类型的业务请求</td>
+<td>口径、角色、范围、时间和操作是否唯一，是否获准</td>
+</tr>
+<tr>
+<td>规划</td>
+<td>绑定请求 → 逻辑计划</td>
+<td>每个量怎样计入、汇总、对齐，哪些状态必须保留</td>
+</tr>
+<tr>
+<td>编译</td>
+<td>逻辑计划 → 可运行的物理片段和校验项</td>
+<td>哪些步骤可以下推，哪个实现可以完整承接，谁执行最终读取</td>
+</tr>
+<tr>
+<td>执行与交接</td>
+<td>执行计划 → 观测和实际能力</td>
+<td>实际范围是否匹配、数据是否完整，能否直接解释或按原时点补证</td>
+</tr>
+</tbody>
+</table></div>
+<p>区分三个容易混淆的动作。<strong>解释计划</strong>描述准备怎样计算，不读取业务行。<strong>运行查询</strong>产生新观测。<strong>解释变化</strong>由归因分析引擎引用已有观测，确实缺少状态时才单独申请补证。</p>
+</section>
+<section id="五项必须保持的性质" class="level3">
+<h3>五项必须保持的性质</h3>
+<ol type="1">
+<li><strong>问题不变。</strong> 每个显式条件在每个相关基础量上都有处理结果。禁止失败后放宽条件重试。</li>
+<li><strong>计入身份不变。</strong> 连接、下推、重复使用和分阶段合并均须保持有效计入单元与权重。</li>
+<li><strong>执行范围可核对。</strong> 每段计划的输入输出粒度、预计来源、参数、实际策略、执行身份及覆盖有据可查。</li>
+<li><strong>授权不扩张。</strong> 正式授权仅来自宿主。模型规则、历史运行、缓存、外部 SQL 和分析请求均不能扩权。</li>
+<li><strong>原报不漂移。</strong> 回看和重放固定原数据。补证须证明能返回同一数据版本，其他情形由用户明确选择重述。</li>
+</ol>
+</section>
+</section>
+<section id="s02" class="level2">
+<h2><b>02</b>入口契约和请求生命周期<a aria-label="返回目录" href="#top">↑</a></h2>
+<section id="对外提供哪些操作" class="level3">
+<h3>对外提供哪些操作</h3>
+<p>接口名用于描述进程内服务边界。HTTP、工具、SDK 和画布可以各自适配。普通用户不需要看到物理表、生成的 SQL 或内部运行凭据。</p>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>操作</th>
+<th>必需输入</th>
+<th>返回内容与副作用</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>describe</code></td>
+<td>业务词或业务 ID、使用场景、可选发布引用</td>
+<td>获准的候选、定义、语义差异、理论维度与限制。只读目录</td>
+</tr>
+<tr>
+<td><code>plan</code></td>
+<td>结构化请求、用途、身份上下文</td>
+<td>可执行候选、澄清项、限制、预计取证成本。不得读取业务行或创建工作流运行</td>
+</tr>
+<tr>
+<td><code>explain</code></td>
+<td>计划引用、获准的详细程度</td>
+<td>选择了哪些事实、条件、实现，拒绝了哪些路径。只读已有计划</td>
+</tr>
+<tr>
+<td><code>execute</code></td>
+<td>固定计划、动作标识、当前身份和必要审批</td>
+<td>作业或封存观测、真实范围、覆盖与能力。执行时重新检查权限</td>
+</tr>
+<tr>
+<td><code>read</code></td>
+<td>观测引用、输出坐标和用途</td>
+<td>按当前授权回看原值及依据。不触发新业务读数</td>
+</tr>
+<tr>
+<td><code>supplement</code></td>
+<td>原观测、所需范围内的新增状态、证据要求与预算</td>
+<td>原有引用或同版本的新补证观测。不可恢复时只提出重述方案</td>
+</tr>
+<tr>
+<td><code>restate</code></td>
+<td>原观测、明确采用的新数据或新规则、确认后的范围</td>
+<td>新计划和新观测，关联原件并标明差异。不改写原报</td>
+</tr>
+</tbody>
+</table></div>
+<p>若规划需要真实取样才能判定某项事实，先登记未知项，将其安排为有身份、有预算、有记录的读取步骤。<code>plan</code> 与 <code>explain</code> 只用已批准元数据、统计资料和编译器，不能把数据库探查隐藏在预览中。</p>
+</section>
+<section id="结构化请求-queryrequest" class="level3">
+<h3>结构化请求 QueryRequest</h3>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>字段组</th>
+<th>谁提供</th>
+<th>内容</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>身份与上下文</td>
+<td>宿主</td>
+<td>客户空间、请求主体、实际执行身份、应用或工作流、用途、授权策略及审批边界</td>
+</tr>
+<tr>
+<td>输出 <code>outputs</code></td>
+<td>入口</td>
+<td>指标变体、具名输出、必要业务对象、业务单位。允许多个输出，逐项声明</td>
+</tr>
+<tr>
+<td>时间 <code>periods</code></td>
+<td>入口和模型</td>
+<td>固定期间、相对期间、业务日历、时间角色、闭账要求、目标期与参照意图</td>
+</tr>
+<tr>
+<td>范围 <code>constraints</code></td>
+<td>入口、定义和宿主</td>
+<td>需要包含或排除的成员、条件来源、原话、固定条件、总体和作用阶段</td>
+</tr>
+<tr>
+<td>形状 <code>result_shape</code></td>
+<td>入口</td>
+<td>展示粒度、排序、并列、结果选择、分页和显示上限</td>
+</tr>
+<tr>
+<td>后续操作 <code>operations</code></td>
+<td>入口或归因引擎</td>
+<td>必须完成的操作、可选增强、希望保留的状态、参照类型、候选视角</td>
+</tr>
+<tr>
+<td>连续性与成本</td>
+<td>宿主与入口</td>
+<td>原观测、上一成功请求、明确修改项、交互动作、读取与传输预算、超出时允许的处理</td>
+</tr>
+</tbody>
+</table></div>
+<p><code>required</code> 与 <code>preferred</code> 分开。例如“请解释各线贡献”将按线分解列为必需，“查一下总率，以后可能想继续看”把明细状态列为可选。前者材料不足时，系统必须明确说明解释请求没有完成。有独立合法总值时可以同时交付部分结果，不能将整个请求标为完成。</p>
+</section>
+<section id="两种不同的再看一下" class="level3">
+<h3>两种不同的“再看一下”</h3>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>用户意图</th>
+<th>服务动作</th>
+<th>范围与历史处理</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>“刚才 56% 是怎么算的”</td>
+<td><code>read</code> 原观测</td>
+<td>原执行、公式、条件和原构成，不重跑</td>
+</tr>
+<tr>
+<td>“还是这个数，按产线解释一下”</td>
+<td><code>read</code> 后按需 <code>supplement</code></td>
+<td>固定原口径和数据时点。无从恢复原构成时说明限制</td>
+</tr>
+<tr>
+<td>“再看看乙厂”</td>
+<td>复制最后成功请求并明确修改工厂</td>
+<td>当前授权下重新解析该厂的成员、绑定与日历，产生新观测</td>
+</tr>
+<tr>
+<td>“看今天最新补录后的数”</td>
+<td><code>restate</code></td>
+<td>生成有修订关系的新记录，保留上次结果</td>
+</tr>
+<tr>
+<td>“相对目标呢”</td>
+<td>保持目标观测，另选参照</td>
+<td>归因侧建立新比较。已有数据够用时不再查询业务源</td>
+</tr>
+</tbody>
+</table></div>
+</section>
+<section id="计划任务和结果分别管理" class="level3">
+<h3>计划、任务和结果分别管理</h3>
+<ul>
+<li><strong>请求</strong>可以等待澄清、被拒绝或完成绑定。澄清只改变获准的字段。失败或取消不成为下次追问的成功基准。</li>
+<li><strong>计划</strong>可以等待审批、就绪、失效或被另一份计划取代。内容一经确认即不可原地修改。计划引用有有效期，不能替代权限。</li>
+<li><strong>任务</strong>可以排队、运行、等待子任务、恢复、取消或失败。同一动作重试按身份和计划去重。等待超时不等于原生执行已经停止。</li>
+<li><strong>观测</strong>在封存后才可被引用。每个输出和操作独立记录完成、受限或缺失。正式、降级或暂缓出具沿用宿主决定。</li>
+</ul>
+<p>涉及读取的部分结果只能来自已独立核验的输出。某个明细分支失败不会损害一份独立的同口径总量，但用残余分支求出的合计不能假称完整。</p>
+</section>
+</section>
+<section id="s03" class="level2">
+<h2><b>03</b>语义绑定与条件求值<a aria-label="返回目录" href="#top">↑</a></h2>
+<section id="从-tsm-读取最小依赖集合" class="level3">
+<h3>从 TSM 读取最小依赖集合</h3>
+<p>规划从获准的输出开始，沿计算关系反向展开，再加入角色路径、事实规则、计入键、日历、分区和实现前提。业务驱动和证据关系只用于建立后续调查的候选要求。查 TEEP 时不能因为模型里有设备故障假设，就把停机表连接到生产事实。</p>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>TSM 定义</th>
+<th>绑定后的 TSE 对象</th>
+<th>必须保留的差异</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>Release / BindingRevision</code></td>
+<td>本次不可变发布上下文</td>
+<td>业务修订、客户绑定、原生发布事件与执行数据版本均有独立身份</td>
+</tr>
+<tr>
+<td><code>EntityType / RolePath / Dimension</code></td>
+<td>业务成员与路径实例</td>
+<td>类型、成员、当前父级、角色和关系生效时点</td>
+</tr>
+<tr>
+<td><code>Calendar / FactType / Rule</code></td>
+<td>有序的事实求值分支</td>
+<td>来源、可见截止、事实键、修订键、选择与撤销次序、班次和归期</td>
+</tr>
+<tr>
+<td><code>Metric / Measure</code></td>
+<td>有类型的表达式和状态需求</td>
+<td>公式的输入位置、单位、共享输入、定义域、保留精度和合并规则</td>
+</tr>
+<tr>
+<td><code>Scope / Partition</code></td>
+<td>条件对应表与计入范围</td>
+<td>总体、可见域、分组、成员全集、归属权重、去重单元和结果选择</td>
+</tr>
+<tr>
+<td><code>ComparisonSpec</code></td>
+<td>待读取的目标与参照坐标</td>
+<td>改变轴、固定轴、期间对齐及所求量。实际比较身份由归因引擎建立</td>
+</tr>
+<tr>
+<td><code>Hypothesis / EvidenceRule</code></td>
+<td>可用的补证类型与授权要求</td>
+<td>只声明所需材料，不预判影响方向或证据是否存在</td>
+</tr>
+</tbody>
+</table></div>
+</section>
+<section id="绑定按以下顺序收敛" class="level3">
+<h3>绑定按以下顺序收敛</h3>
+<ol type="1">
+<li><strong>选择可见定义。</strong> 服务端先确定客户和用途。原答案回看固定原发布，已发布应用固定其选择，自由问数按获准、适用的候选选择。多个口径均合法时，展示会改变读数的差异，禁止只看相似度或返回顺序。</li>
+<li><strong>解析业务成员与角色。</strong> 同一厂内的 01 线、不同厂的 01 线，以及发货仓和收货仓必须分别处理。匹配到稳定 ID 后再映射物理编码。物理列引用包含表实例、角色和记录类型，单独的字段名不能决定含义。</li>
+<li><strong>确定时间。</strong> 将相对措辞在固定业务时钟上解析一次，使用模型日历生成每一期的实际区间与闭账状态。记录事件时间、上报时间、数据读取时点和规则生效时点，禁止混用。</li>
+<li><strong>取得相容修订。</strong> 跨口径生效边界要按历史分段，或经明确选择统一重述。跨段能否合成一个值取决于状态能否合并。定义发生变化又缺少共同求值域时保留断点。</li>
+<li><strong>实例化条件和输入。</strong> 按每个基础量的角色、粒度、来源和条件依赖生成计算实例。只有上下文完全相同的引用才共享求值。将原话、条件 ID、实际含义和适用阶段一同保留。</li>
+</ol>
+</section>
+<section id="日期不能只转成两个字符串" class="level3">
+<h3>日期不能只转成两个字符串</h3>
+<p>TSE 内部的时间窗口统一采用左闭右开。原生实现如接收包含尾日的业务日期，就从业务日标签集合映射。原生实现如接收时刻，就按指定源时区映射半开区间。不得统一减一秒或用任务完成时刻反推业务日。已计算好业务日的视图不能再次平移。</p>
+<p>在上海时区，12 月 22 日的两班窗口为当地 22 日 08 时至 23 日 08 时。按开班日记账时，一段夜班可能有多个来源片段。必须先还原完整班次，再确定归属。按自然日期截掉次日凌晨的片段，再取起始日，可能漏掉夜班产出。优化器只有证明候选扫描覆盖整个区间身份时才能提前缩小读取。</p>
+</section>
+<section id="条件及其去向" class="level3">
+<h3>条件及其去向</h3>
+<p>每条条件带稳定 ID、来源、操作符、类型、范围、业务含义、允许作用阶段和受影响的量。对每个相关分支生成一条对应，取值为继承、角色映射、按定义限定适用范围、明确拒绝。只用于展示的条件也要有记录。不存在“识别到了，执行时未处理”的成功状态。</p>
+<p>以“早班产量占全厂全天产量的份额，显示甲线”为例。假设已选择分子按线、分母固定全厂的口径。</p>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>条件</th>
+<th>早班产出分支</th>
+<th>全天总产出分支</th>
+<th>展示及核对</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>U1 用户、租户、行列范围</td>
+<td>强制受限</td>
+<td>同样受限。没有全厂合计权限则拒绝</td>
+<td>无权查看的实体不得进入解释或隐藏元数据</td>
+</tr>
+<tr>
+<td>Q1 甲厂、指定业务日</td>
+<td>绑定厂及日历</td>
+<td>绑定同一厂及日历</td>
+<td>比较两处业务窗</td>
+</tr>
+<tr>
+<td>Q2 早班</td>
+<td>归期后选择班次</td>
+<td>依据已发布的“全天”总体规则不施加班次条件</td>
+<td>显示分母含全天，并保留规则引用</td>
+</tr>
+<tr>
+<td>Q3 按产线</td>
+<td>按角色定位产线、计算局部合计</td>
+<td>固定工厂日，输出不按线重复计入</td>
+<td>只允许共享该总体，不能重复累加</td>
+</tr>
+<tr>
+<td>Q4 只显示甲线</td>
+<td>不裁剪计算集</td>
+<td>不裁剪总体</td>
+<td>求值完成后按稳定成员选择</td>
+</tr>
+</tbody>
+</table></div>
+<p>若用户改为“各线自己全天的占比”，分母的分组轴和参考范围同时变化，必须重新绑定。若应用只批准甲线数据，全厂合计只有在另有受管汇总权限时才可用。不能以“当前可见的产线总量”替代全厂。</p>
+</section>
+<section id="何时需要澄清" class="level3">
+<h3>何时需要澄清</h3>
+<p>返回会改变结论的最小选择。比如“按仓查”有发货仓与收货仓两条路径时，列出两个角色及其影响，保留其他已绑定条件。授权不允许访问某个角色时，不泄露受限候选。缺少实际绑定或数据时，要求修复模型或补证，用户说“继续”不能替代缺失的依据。</p>
+</section>
+</section>
+<section id="s04" class="level2">
+<h2><b>04</b>逻辑计划与算子契约<a aria-label="返回目录" href="#top">↑</a></h2>
+<section id="三种表示各自解决一种问题" class="level3">
+<h3>三种表示，各自解决一种问题</h3><figure><div class="route"><i>QueryRequest</i><span>→</span><i>BoundQuery</i><span>→</span><i>LogicalPlan</i><span>→</span><i>PhysicalPlan</i><span>→</span><i>Observation</i></div><figcaption>规则在发布时固定。规划阶段决定如何满足要求，结果阶段记录实际满足了哪些要求。</figcaption></figure>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>表示</th>
+<th>主要内容</th>
+<th>何时重新生成</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>BoundQuery</code> 绑定请求</td>
+<td>已解析的业务 ID、时间坐标、比较意图、条件对应、粒度、目标形状、所需状态</td>
+<td>用户改变条件、发布变化或引用失效</td>
+</tr>
+<tr>
+<td><code>LogicalPlan</code> 逻辑计划</td>
+<td>带类型的有向无环图。节点表示业务运算，边传递值、状态或证据。还未决定方言</td>
+<td>业务求值方式、可用实现能力或必要操作变化</td>
+</tr>
+<tr>
+<td><code>PhysicalPlan</code> 执行计划</td>
+<td>具体片段、执行位置、物理数据源与版本要求、参数、受控 SQL 或原生调用、合并与核验顺序</td>
+<td>绑定、源结构、方言、权限或选用编译器变化</td>
+</tr>
+</tbody>
+</table></div>
+<p>逻辑计划让同一份问题能走不同实现。它借鉴 <a href="https://docs.rs/datafusion/latest/datafusion/logical_expr/enum.LogicalPlan.html">Apache DataFusion 的逻辑算子</a>和 <a href="https://substrait.io/relations/logical_relations/">Substrait 的关系表达</a>。TSE 另存业务计入身份、作用域、状态和依据，首版不引入其运行时，也不宣称兼容其完整交换协议。</p>
+</section>
+<section id="一个节点的最小结构" class="level3">
+<h3>一个节点的最小结构</h3>
+<p>每个节点有 <code>node_id</code>、运算类型及版本、有序输入、输出字段与语义类型、业务粒度、计入身份、时间角色、范围与策略引用、数据依赖、产生或消耗的状态、必须核实的条件以及来源位置。未知粒度、未知作用范围和未绑定的自定义操作均不能进入正式编译。</p>
+<p>每条边有用途。数值边提供求值输入，状态边携带可合并的中间量，依据边提供成员覆盖、核对清单或原始引用。只读一次数据可以产生三种输出。用户看不到某个状态列并不自动允许规划器删除它，也不授予保存受限状态的权利。</p>
+</section>
+<section id="10-的逻辑操作" class="level3">
+<h3>1.0 的逻辑操作</h3>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>操作</th>
+<th>输入 → 输出</th>
+<th>必须保持的性质</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>Read</code></td>
+<td>受管源引用 → 带身份的记录</td>
+<td>解析来源版本与权限。记录读取范围和完整性</td>
+</tr>
+<tr>
+<td><code>ResolveFact</code></td>
+<td>多行或多版本 → 有效计入单元</td>
+<td>按发布顺序选择修订、确认生效、处理撤销及冲突</td>
+</tr>
+<tr>
+<td><code>AssignPeriod</code></td>
+<td>事实和区间 → 业务期间</td>
+<td>先拼齐必要片段，再按日历与时间角色定位</td>
+</tr>
+<tr>
+<td><code>ResolveRole</code></td>
+<td>成员、键及时间 → 稳定成员和路径</td>
+<td>明确多路径、缺失、有效期和一对多用途</td>
+</tr>
+<tr>
+<td><code>Restrict</code></td>
+<td>记录或状态 → 指定范围</td>
+<td>记录条件 ID 和所在阶段。权限限制在获准边界内执行</td>
+</tr>
+<tr>
+<td><code>Accumulate</code></td>
+<td>有效单元 → 局部状态</td>
+<td>以各自事实键计算，不受另一分支明细重复影响</td>
+</tr>
+<tr>
+<td><code>MergeState</code></td>
+<td>多个局部状态 → 共同粒度状态</td>
+<td>只沿模型允许的轴合并。保存去重、区间、排序等必要信息</td>
+</tr>
+<tr>
+<td><code>Align</code></td>
+<td>多个事实分支 → 对齐的状态行</td>
+<td>指定成员全集、键、基数和缺口处理，禁止隐式内连接</td>
+</tr>
+<tr>
+<td><code>Evaluate</code></td>
+<td>对齐输入 → 有类型的派生量</td>
+<td>保留原计算定义域、单位、精度及空值语义</td>
+</tr>
+<tr>
+<td><code>Window</code></td>
+<td>完整总体 → 各组占比、排名、滑动或同期值</td>
+<td>固定窗口、排序、分区和并列约定。额外读取的辅助期间单列</td>
+</tr>
+<tr>
+<td><code>Check</code></td>
+<td>计划前提和实际状态 → 条件凭据</td>
+<td>核对来源、身份、覆盖、权重与数值，标识影响到的输出</td>
+</tr>
+<tr>
+<td><code>Present</code></td>
+<td>已求值结果 → 排序、选择和显示页</td>
+<td>显示舍入及上限不改变原值与授权总体</td>
+</tr>
+<tr>
+<td><code>Seal</code></td>
+<td>结果、状态、实际执行和校验 → 可引用观测</td>
+<td>区分获准的完整状态、业务展示和受限证据</td>
+</tr>
+<tr>
+<td><code>NativeOutput</code></td>
+<td>指定原生输入 → 已批准的具名原生输出</td>
+<td>只承诺输出契约已证明的范围、状态和来源，保留实际发布与运行</td>
+</tr>
+</tbody>
+</table></div>
+<p>表格定义可用操作，先后关系由具体模型生成。<code>Check</code> 可位于关联前、合并中或最终求值后。<code>Seal</code> 从展示前的受权状态和展示坐标同时取输入。正式返回必须等待相关工件可读，不能只封存用户看到的前几行。</p>
+</section>
+<section id="自底向上推导反向决定取什么" class="level3">
+<h3>自底向上推导，反向决定取什么</h3>
+<p><strong>正向推导</strong>从每份有效事实开始，沿操作计算输出类型、粒度、唯一性、可合并方向、实际范围和潜在缺口。若生产量在产线日而理论产能在工厂日，两者可以上卷到工厂日。若没有受管分配，不能组合成产线净率。</p>
+<p><strong>反向需求</strong>从最终输出、必需操作、可选分析和证据要求反推最小的输入列、时间窗口、分区、父级和状态。按线分解比率将需求传播到每条线和全厂的分子与分母。增长率要求同时保留基期和本期，原生标量只提供数值时该路径无法承接分解。</p>
+<p><strong>计算共享</strong>只在定义版本、输入身份、角色、粒度、求值范围、时间角色、单位、数据版本约束和授权目的相容时成立。例如 <code>(A/P) × (P/C)</code> 的两个 P 可以共用一个读取。若其中一个 P 仅统计早班，就必须是两个实例。输出请求不同的分支可共享获准的原始状态，不能跨角色复用未经授权的结果。</p>
+</section>
+</section>
+<section id="s05" class="level2">
+<h2><b>05</b>路径、粒度和多事实规划<a aria-label="返回目录" href="#top">↑</a></h2>
+<section id="先判定关系能做什么" class="level3">
+<h3>先判定关系能做什么</h3>
+<p>路径选择借鉴 <a href="https://docs.getdbt.com/docs/build/join-logic">MetricFlow 对实体连接的限制</a>以及 <a href="https://github.com/apache/ossie/blob/main/core-spec/relational_semantics.md#L172-L196">Ossie 对度量来源行身份的处理</a>。关系存在只说明能够尝试关联，是否允许某项操作还取决于业务角色、时点及计入规则。</p>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>使用目的</th>
+<th>正当的计划形状</th>
+<th>不满足时的处理</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>沿一条确定的多对一关系取维度</td>
+<td>按主外键和有效期解析，每个有效事实至多一个对应。保留未匹配事实</td>
+<td>匹配到多个有效版本时拒绝该归属，禁止任取一条</td>
+</tr>
+<tr>
+<td>按子对象是否存在来筛选父事实</td>
+<td>用存在性判断，保留父事实身份</td>
+<td>不能展开多行后对父金额求和</td>
+</tr>
+<tr>
+<td>按可能重叠的标签展示人数</td>
+<td>每个组内部按稳定主体去重，公司总人数另行去重</td>
+<td>允许分组显示，不能直接相加或给完整分区贡献</td>
+</tr>
+<tr>
+<td>按批准权重分配</td>
+<td>先在规定计入单元上确定非负权重和适用量，逐单元核对和为 1</td>
+<td>缺权重、重复分配或分配对象不适用时保留父级未分配</td>
+</tr>
+<tr>
+<td>选择发货或收货仓</td>
+<td>指定角色路径实例。两条路径可指向同一物理仓库表的不同别名</td>
+<td>角色未确定时澄清。不能用最短或最廉价路径替用户决定</td>
+</tr>
+<tr>
+<td>同一对象跨期迁移组织</td>
+<td>指定各期有效归属或固定组织版本重述，保留稳定成员 ID</td>
+<td>组织调整与业务变化不可区分时标记可比性断点</td>
+</tr>
+</tbody>
+</table></div>
+</section>
+<section id="每个基础量独立求值" class="level3">
+<h3>每个基础量独立求值</h3>
+<p>沿用 <a href="https://arxiv.org/abs/2406.00251">Measures in SQL 的求值上下文</a>思想。对于每个请求输出，分别生成依赖叶集合。一个叶是一个确定上下文的基础量，带有源事实、计入键、原始粒度、能到达的角色、可合法保留的状态与可用精度。</p>
+<ol type="1">
+<li>从目标分组键反向寻找每个叶的合法角色路径，排除有歧义、错误时间角色或会扩张计入数目的路径。</li>
+<li>按公式声明决定哪些键必须同时存在，哪些键由总体约定固定。按线份额可以引用工厂总分母，产线本身效率则需要产线分母。不能一律求维度交集或把粗粒度量广播到明细。</li>
+<li>对每个叶求可达的聚合粒度。只允许模型认可且保留足够状态的方向。共同粒度必须覆盖请求的分组、条件、窗口和后续必要核查。</li>
+<li>找不到合法共同粒度时，返回可单独计算的输出、原因和较粗方案。若更改了业务问题，需明确选择后重新规划。</li>
+<li>分别构造有效事实分支，在各自粒度上预聚合，验证唯一性后才按共同键对齐。最终公式只消费对齐状态。</li>
+</ol>
+<p><strong>典型反例。</strong> 某产线有 20 条上报、2 份计划和 2 份理论产能。仅按产线日连接三张明细会形成 80 行。正确计划按各自事实身份及班次分别核实后，先得到唯一的产线日状态，再按产线日合并。若必须核查两个班次均到齐，则在向上聚合前先保留班次覆盖依据。</p>
+</section>
+<section id="明确成员全集和缺失原因" class="level3">
+<h3>明确成员全集和缺失原因</h3>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>总体依据</th>
+<th>适合的问题</th>
+<th>不能从中推出什么</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>已批准的对象或班次花名册</td>
+<td>哪些应计单位没有上报</td>
+<td>不能由花名册证明所有实际事实都已入库</td>
+</tr>
+<tr>
+<td>某个权威分支，如应交付订单</td>
+<td>准时交付率或完成率</td>
+<td>不能仅凭已签收记录决定分母</td>
+</tr>
+<tr>
+<td>所有分支键的并集</td>
+<td>识别仅存在于一个来源的对象</td>
+<td>不能发现所有来源同时缺失的应计成员</td>
+</tr>
+<tr>
+<td>特意定义的交集</td>
+<td>只看两期都有交易的同店群体</td>
+<td>不能用同店变化代替全体变化</td>
+</tr>
+</tbody>
+</table></div>
+<p>对齐输出既包含状态，也包含每个分支的匹配数、空值类别和异常。空成员、缺分支、已知空集、新开退出、延迟、冲突、无权及截断分开。若存在重复键，禁止任取最大值或按展示标签去重。需要证明互斥时核对事实所属，两个汇总数字恰好相等不能替代该证明。</p>
+</section>
+<section id="状态决定可以做的优化" class="level3">
+<h3>状态决定可以做的优化</h3>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>量</th>
+<th>可以跨阶段传递的状态</th>
+<th>计划限制</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>合计与事实计数</td>
+<td>精确合计、计入范围、有效键和覆盖凭据</td>
+<td>仅在不同分片计入互斥时直接相加</td>
+</tr>
+<tr>
+<td>比率、均值</td>
+<td>独立分子分母或加权和与权重和</td>
+<td>不合并显示百分比，不提前舍入</td>
+</tr>
+<tr>
+<td>去重</td>
+<td>同一身份空间的主体集合、受管集合引用或有明确误差的摘要</td>
+<td>跨店重复时只合并集合。近似摘要不能生成确定的流入流出明细</td>
+</tr>
+<tr>
+<td>期末值</td>
+<td>按对象保留候选值、有效时刻和冲突顺序</td>
+<td>先按对象求最后有效记录，再按可加维度汇总</td>
+</tr>
+<tr>
+<td>事件时长</td>
+<td>对象、有效时间区间集合及覆盖</td>
+<td>区间可能跨分片重叠时须合并区间后求长度</td>
+</tr>
+<tr>
+<td>排名或移动窗口</td>
+<td>完整分区、稳定排序键、前置期间和状态</td>
+<td>只显示前几名不能提前限制窗口输入。分母或窗口边界外的数据只保留获准的部分</td>
+</tr>
+</tbody>
+</table></div>
+</section>
+</section>
+<section id="s06" class="level2">
+<h2><b>06</b>物理规划、优化与编译边界<a aria-label="返回目录" href="#top">↑</a></h2>
+<section id="哪些片段交给哪个实现" class="level3">
+<h3>哪些片段交给哪个实现</h3>
+<p>候选实现来自 TSM 的批准对应和本地适配器登记表。每个候选说明它能承接的逻辑子图、方言、数据域、时间、证据、参数与传输方式。计划必须能够说明每个逻辑操作落在哪里，哪些操作由宿主在结果回来后继续完成。</p>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>路径</th>
+<th>优先采用的条件</th>
+<th>典型退出条件</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>已发布工作流</td>
+<td>用户明确要求原报，或应用已固定工作流和具名输出</td>
+<td>发布事件无法核实，参数未覆盖，输出粒度或状态不足</td>
+</tr>
+<tr>
+<td>原生指标编译</td>
+<td>现有受管定义、表达式、模板或本地规则可完整表达该片段</td>
+<td>未识别角色、作用域不能绑定、语句提前限行</td>
+</tr>
+<tr>
+<td>TSE 原生关系计划</td>
+<td>复杂业务规则、多个事实分支、状态合并或跨源对齐</td>
+<td>所需数据版本、运算或精确性不可获得</td>
+</tr>
+<tr>
+<td>MetricFlow</td>
+<td>已有匹配的语义清单，指标和维度可直接表达，时间表、参数与目标方言相容</td>
+<td>缺少可验证的状态、业务日期不等价、多任务或参数无法传递</td>
+</tr>
+<tr>
+<td>Wren Core</td>
+<td>已批准的逻辑模型到物理表映射、有限列投影和可检查的关系</td>
+<td>未知方言、不可核实的隐式连接、执行范围无法约束</td>
+</tr>
+<tr>
+<td>外部指标服务</td>
+<td>客户已持有权威服务，能限定版本、权限、输入输出及完整度</td>
+<td>无稳定业务身份或实际范围不可知。只有标量时只能承诺相应操作</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>原报优先的含义。</strong> 用户指向某次输出时，必须以它为锚。不能因为另一条路径更便宜或更容易取明细，就替换原来的观测。全新查询可在多个已获准且等价的实现中选择。</p>
+</section>
+<section id="选择算法和成本" class="level3">
+<h3>选择算法和成本</h3>
+<ol type="1">
+<li><strong>硬约束先筛选。</strong> 用途与授权、固定实现、计算域、时间与读版本、必需操作、精度、证据完整度和资源上限必须成立或有明确可执行的验证步骤。</li>
+<li><strong>分割逻辑图。</strong> 在跨源、原生黑盒、权限边界、必须保留中间状态、不可证明的改写及精度变化处切开。共享节点只在相同授权域内复用。在每个节点保留满足相同输出契约的候选。</li>
+<li><strong>组合成完整计划。</strong> 从叶到根合并候选。若组合导致另一分支的状态、版本或授权语义丢失，删除该组合。对大图使用可配置的候选数与规划时间预算，耗尽时报告计划未确定，不能断言业务上无解。</li>
+<li><strong>先比完整性，再比较成本。</strong> 满足相同硬条件的候选按业务指定、可选状态覆盖、跨源移动风险、扫描量、传输量、预计峰值内存和时延排序。未知成本使用保守上限或要求审批。相同代价使用稳定实现 ID 决胜。</li>
+<li><strong>保存选择依据。</strong> 记录候选及拒绝原因、统计资料时点和预算。实际超限应停止受影响的片段，不能偷偷换成抽样、提前截断或另一数据版本。</li>
+</ol>
+</section>
+<section id="有条件的重写" class="level3">
+<h3>有条件的重写</h3>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>优化</th>
+<th>允许条件</th>
+<th>必须禁止的例子</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>过滤下推</td>
+<td>谓词对所有相关修订不变，或已证明与前序运算可交换</td>
+<td>先排除撤销再取最新，恢复失效记录</td>
+</tr>
+<tr>
+<td>列裁剪</td>
+<td>列不再被计算、排序、核验、权限或后续必需状态使用</td>
+<td>为了只显示百分数而删去原分母</td>
+</tr>
+<tr>
+<td>聚合下推</td>
+<td>输入可合并，事实键、角色、单位和分区均可保持</td>
+<td>先计算各月独立人数再相加成年人数</td>
+</tr>
+<tr>
+<td>公共读取复用</td>
+<td>定义、快照、授权和求值范围完全一致，重复引用同一状态</td>
+<td>将全厂分母与甲线分母合并，或把共用读数称为独立核验</td>
+</tr>
+<tr>
+<td>期间合并扫描</td>
+<td>有相同快照、条件、日历和权限，结果可无损区分期间</td>
+<td>两期分别要求不同历史时点，却只读今天的一个版本</td>
+</tr>
+<tr>
+<td>公式化简</td>
+<td>等价表达获准，原定义域和归因所需状态完整保留</td>
+<td>将 <code>(A/P) × (P/C)</code> 化简为 <code>A/C</code> 后丢掉 P 的正值约束</td>
+</tr>
+<tr>
+<td>前 N 名下推</td>
+<td>已在完整且授权的总体上完成计算，业务问题本身只需要该结果</td>
+<td>把前五行作为完整分区来源，或先取甲线再求全厂排名</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>重写记录</strong>包括原节点、替换节点、适用规则、引用的约束与需要运行时确认的前提。不能证明重写安全时保留原步骤。数据库自己的优化不在 TSE 控制范围内，TSE 约束的是提交语句的逻辑语义及观测结果。</p>
+</section>
+<section id="物理片段的交付物" class="level3">
+<h3>物理片段的交付物</h3>
+<p>一份 <code>Fragment</code> 有稳定 ID、覆盖的逻辑节点集合、上游输入、目标位置、批准的来源及角色、契约化输出、参数槽、权限和版本要求、执行预算、失败影响、证据位置与校验项。片段可以是原生调用、单源读取、已获准的本地合并、数值计算或验证步骤。一个逻辑节点可能被分成源端状态和本地终值两个片段，这种拆分必须写明合并规则。</p>
+<p>片段间以业务字段 ID、稳定键和类型化状态传递。执行前确认每个必需节点均已覆盖，没有遗漏或重复执行其业务效果。不同后端可以分别承接互相独立的分支。对同一片段选定一个编译主体，禁止将 MetricFlow 的完整输出再无条件送给 Wren 进行第二次业务解析。</p>
+</section>
+</section>
+<section id="s07" class="level2">
+<h2><b>07</b>编译器与执行器之间的交付约定<a aria-label="返回目录" href="#top">↑</a></h2>
+<section id="所有编译器都交付同一种逻辑结果" class="level3">
+<h3>所有编译器都交付同一种逻辑结果</h3>
+<p>TSE 生成 <code>CompileInput</code>，由适配器返回 <code>CompiledFragment</code> 或带原因的“不能承接”。编译器不持有最终执行权限。即使某个组件也支持直接查询数据库，在编译路径中仍只能规划或生成 SQL。</p>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>交付字段</th>
+<th>输入</th>
+<th>适配器返回或由 TSE 补齐</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>来源</td>
+<td>发布、绑定、片段 ID、允许的表或模型、角色</td>
+<td>实际引用表、别名、列、路径、隐式日历表和版本</td>
+</tr>
+<tr>
+<td>运算</td>
+<td>需要覆盖的逻辑步骤、状态和条件</td>
+<td>采用的表达式、条件去向、聚合位置、移交宿主的剩余步骤</td>
+</tr>
+<tr>
+<td>参数</td>
+<td>稳定参数 ID、类型、时间和单位约束</td>
+<td>绑定方式、位置、类型、来源和受保护的实际值引用</td>
+</tr>
+<tr>
+<td>执行对象</td>
+<td>目标方言、允许的函数、连接能力、用途</td>
+<td>候选 SQL 与方言，或固定工作流、工具、外部指标调用描述</td>
+</tr>
+<tr>
+<td>输出</td>
+<td>业务字段 ID、类型、预计粒度、排序和精度</td>
+<td>实际输出列对应、状态、限制及验证方式</td>
+</tr>
+<tr>
+<td>编译记录</td>
+<td>允许的实现和预算</td>
+<td>实现、版本、适配规则、警告、未支持特性和编译工件引用</td>
+</tr>
+</tbody>
+</table></div>
+<p>外部工具只返回 SQL 字符串时，适配器必须通过受限模板、已批准的模型投影和可解析的目标语法树重建必要对应。不能仅根据返回列别名、工具成功状态或相同样本值认定等价。</p>
+</section>
+<section id="受限编译逐层核对" class="level3">
+<h3>受限编译，逐层核对</h3>
+<ol type="1">
+<li><strong>限制输入。</strong> 仅允许已获准的逻辑运算及标识符。字段和表名由发布绑定映射，参数值按类型处理。外部入口不能直接提交清单路径、任意 SQL 条件、物理连接或已验证的标记。</li>
+<li><strong>确定方言。</strong> 明确逻辑输入、外部编译结果和目标数据库分别使用什么方言。若需要转换，指定输入与目标方言并将不支持的改写当作失败。参考 <a href="https://sqlglot.com/sqlglot.html">SQLGlot 的方言与转换接口</a>。同名日期、整数除法、标识符大小写、时区和空值排序均要核对。</li>
+<li><strong>验证结构。</strong> 展开可检查的公共表表达式、别名与列引用，检查单一受管读取、真实来源、连接键、方向、谓词阶段、时间界限、分组、去重、投影和限行。成熟视图可按已批准的固定视图契约验证。未知结构或未批准运算不进入正式路径。</li>
+<li><strong>恢复参数对应。</strong> 优先用驱动或执行端口支持的类型化参数。若原生实现只能渲染字面量，由受管渲染器在指定类型和方言下生成并再次解析核对。禁止用字符串替换猜测外部 SQL 中参数的位置。</li>
+<li><strong>核对语义义务。</strong> 每一条必要条件必须能定位到受信的视图契约、查询步骤或明确保留的宿主步骤。宿主补做只能发生在完整输入仍在、移动数据获准且未丢失所需粒度的情况下。聚合后才发现缺少行级条件时拒绝。</li>
+<li><strong>检查执行准备。</strong> 固定预期来源、策略、参数、状态和允许的运行方式。只在满足条件时进入待批准或待执行状态。</li>
+</ol>
+<p><strong>可验证范围有限。</strong> 1.0 不承诺判定任意两段 SQL 在数学上等价。每个后端注册有限的可接受形状与业务前提。语法检查解决结构问题，来源与角色检查解决范围问题，运行时覆盖和父级核对解决数据问题。三者互相补充。</p>
+</section>
+<section id="保留三份不同的执行记录" class="level3">
+<h3>保留三份不同的执行记录</h3><figure><div class="route"><i>片段语义审查</i><span>→</span><i>编译产物</i><span>→</span><i>宿主策略及参数</i><span>→</span><i>预期执行</i><span>→</span><i>实际发送核对</i></div><figcaption>只认受控的改写和执行。历史证据必须能还原实际读取的上下文。</figcaption></figure>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>层次</th>
+<th>内容</th>
+<th>对照关系</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>编译产物</td>
+<td>经审查的片段、参数槽、方言、编译器版本、依赖</td>
+<td>与逻辑片段、条件表和授权来源对应</td>
+</tr>
+<tr>
+<td>预期执行</td>
+<td>受信宿主按当次身份完成只读规范化、受管视图解析和行级策略改写后的语句与参数</td>
+<td>可以追溯每项变化及策略版本，核实仍满足业务契约</td>
+</tr>
+<tr>
+<td>实际执行</td>
+<td>在执行驱动边界记录的语句、绑定参数对应、源 ID、时点、实际执行与尝试</td>
+<td>与预期执行的最终形态核对。发生未批准变化时停止正式出具</td>
+</tr>
+</tbody>
+</table></div>
+<p>建议在宿主建立共同的准备与发送边界。由同一次受信处理生成不可变的待发送对象并按原有守卫执行，避免外层重复拼接行级条件。准备与发送之间授权变化使计划失效。证据对照使用受限记录，普通调用者只看到范围摘要与允许的解释。现有口径路径的严格核对在完成适配前保持不变。</p>
+<p>工作流固定发布事件、图、参数、具名输出、实际子运行与尝试。外部服务固定提供方、模型、请求、身份和返回版本。无法观察到外部内部 SQL 时，明确标为服务级来源，不虚构数据库执行记录。</p>
+</section>
+</section>
+<section id="s08" class="level2">
+<h2><b>08</b>受控执行与多源一致性<a aria-label="返回目录" href="#top">↑</a></h2>
+<section id="先建立执行上下文" class="level3">
+<h3>先建立执行上下文</h3>
+<p><code>ExecutionContext</code> 固定原计划、租户、请求者、实际执行者、用途、审批、授权时点、各源读取条件、预算与取消信号。接收者另行授权。异步恢复继承实际执行身份，不能从当前进程默认账号推断。</p>
+<p>开始前展开全部传递依赖，包括隐藏的成员表、日历、权重表、视图、工作流闭包与外部版本。若编译新增了未声明的来源，必须回到授权与规划。先对全部来源建立读取约定，再调度首个业务片段。</p>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>来源类型</th>
+<th>本次需要固定的依据</th>
+<th>能承诺的历史操作</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>上传或已版本化数据</td>
+<td>实际快照 ID、导入清单、表与版本对应</td>
+<td>快照可读且未失效时可以同版补取</td>
+</tr>
+<tr>
+<td>记录视图</td>
+<td>记录高水位、视图版本、可见范围及跨版来源</td>
+<td>只有原语能够恢复对应内容及修订时才能回取</td>
+</tr>
+<tr>
+<td>可重复读取的数据库</td>
+<td>同一受管只读事务或数据库提供的快照标识、连接与生存期</td>
+<td>事务内可以一致读取，不等于事务结束后仍可回到该版本</td>
+</tr>
+<tr>
+<td>实时源</td>
+<td>实际读取起止、服务水位、可验证的闭账或批次信息</td>
+<td>仅有时间戳不能承诺重取原数据。可依赖当时保存的状态</td>
+</tr>
+<tr>
+<td>已发布工作流或指标服务</td>
+<td>固定发布、参数、实际运行、原生输出和来源回执</td>
+<td>按其实际证据判断。定义版本与数据版本独立</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>跨源一致性有三种选择。</strong> 要求同一可验证快照时，所有分支必须能证明共享一致截面。允许共同闭账批次或有限时差时，模型和用途需批准对应规则，保存各源的实际水位和差距。其余只能分别展示带时点的结果，不能推导要求同步的正式合计。两个系统恰好在同一分钟读完不能证明共用快照。</p>
+</section>
+<section id="调度规则" class="level3">
+<h3>调度规则</h3>
+<ol type="1">
+<li>校验审批与当前权限，固定版本和预算。按依赖图并行启动独立读取。需要共用同一事务的步骤按连接能力串行或用源端单语句完成，禁止为了并行切断快照。</li>
+<li>记录每次尝试的真实来源、绑定、已读行数、传输量、时间、取消状态和产物。达到上限必须辨认是否已读完，没有额外一行不能证明源查询本身未提前裁剪。</li>
+<li>对能回到同一版本、没有额外副作用的读取允许按预算重试。无法重建原时点时停止原计划。多个片段不能混合第一次旧读取和重试后的新版本。</li>
+<li>已提交的原生工作流等待超时时先按原运行 ID 恢复。涉及实际动作、审批或外部写入的工作流不允许被规划器自动启动为补证查询。可在授权下引用其历史只读输出。</li>
+<li>取消时停止排队与后续请求，尽力取消在途查询。保留已经发生的执行痕迹，迟到结果不得覆盖已完成或已取消的任务。重入时核对计划、授权、快照、产物和截止时间。</li>
+</ol>
+</section>
+<section id="跨源合并" class="level3">
+<h3>跨源合并</h3>
+<p>优先在各源完成有效事实、计入和批准的预聚合，只传输共同键、精确状态及核验材料。合并空间按租户和执行隔离。不可跨域传送的字段留在源端。若无法取得获准的对应标识，就拒绝该关联。遮罩后的统一占位值、显示名称和不同系统的临时行号都不是业务连接键。</p>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>合并前需要确认</th>
+<th>合并时需要确认</th>
+<th>合并后需要确认</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>各源的实际版本、粒度、列类型和覆盖完整，明细可合法移动</td>
+<td>成员编码、角色、有效时点、键唯一性、连接基数和未匹配状态</td>
+<td>结果行数、遗漏与扩张、父级重构、状态精度和来源对应</td>
+</tr>
+</tbody>
+</table></div>
+<p>同一数据源优先单源计划。小结果可采用宿主已有快照合并协议，必要时选择已安装的 DuckDB 或 Arrow 通道。定点值可用带精度和刻度的十进制、整数加单位或规范分数传递。若实际传输将精确金额转成浮点，就不能承担要求精确闭合的归因片段。合并后端、方言、数据移动和精度均是计划的一部分。</p>
+</section>
+<section id="核对一个容易遗漏的场景" class="level3">
+<h3>核对一个容易遗漏的场景</h3>
+<p>生产源成功读到 100 条产线状态，计划源因源端限行只给 80 条。两路传输均未发生额外截断，最终内连接得到 80 行。此时“执行成功”“返回行数小于上限”和“每行都有产能”都不能证明完整。TSE 必须保留 100 条的依据、20 条未匹配的事实及计划源限行情况。除非存在独立完整的全厂读数，否则不能提供全厂正式结果。</p>
+</section>
+</section>
+<section id="s09" class="level2">
+<h2><b>09</b>观测、证据、复用和运行治理<a aria-label="返回目录" href="#top">↑</a></h2>
+<section id="从一张结果表到可长期引用的观测" class="level3">
+<h3>从一张结果表到可长期引用的观测</h3>
+<p>观测由共享头、类型化结果集、输出位置和证据引用组成。单个图表点或回答中的一个百分数可以只保存引用。完整性和可回读性分别判定。只保存了当时的正确标量，仍可形成合法标量观测。</p>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>记录</th>
+<th>关键内容</th>
+<th>后续可以回答的问题</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>ExecutionReceipt</code> 执行回执</td>
+<td>计划、片段、主体、实际来源、运行、执行、尝试、最终参数与语句依据、真实时点</td>
+<td>哪一次取数得到它，是否执行了已批准的计划</td>
+</tr>
+<tr>
+<td><code>ObservationHeader</code> 观测头</td>
+<td>发布版、业务坐标、实际求值范围、数据版本向量、状态、用途和修订</td>
+<td>是否同一口径、同一总体、同一批数据</td>
+</tr>
+<tr>
+<td><code>Coordinate</code> 结果位置</td>
+<td>输出角色、对象和期间、原生节点、执行序号、工件、行列或具名字段</td>
+<td>用户点中的原格在哪里。同一内容被读两次也能分辨</td>
+</tr>
+<tr>
+<td><code>StateSet</code> 构成</td>
+<td>基础量的精确状态、计入键与成员对应、公式输入、粒度和可恢复引用</td>
+<td>能否重算父级、按新层级合并或按公式分解</td>
+</tr>
+<tr>
+<td><code>Coverage</code> 覆盖依据</td>
+<td>应计、已读、已排除、未知、缺口、冲突、源端限制、授权与传输范围</td>
+<td>是真实零值，还是只看到了部分分支</td>
+</tr>
+<tr>
+<td><code>CapabilityReport</code> 实际能力</td>
+<td>各操作的必要条件、结论、依据、缺口、后续动作及有效期</td>
+<td>为什么允许比较却不允许按线分解</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>来源精度分级。</strong> 直接投影可回到特定格。聚合值指向输入集合、计入身份、计算步骤和构成状态。外部黑盒只能声明提供方输出及它能证明的范围。只有表级依据时就明确到表级。不能给聚合结果伪造唯一源行，也不能用同一工件的可读性替代所有来源运行的授权。</p>
+</section>
+<section id="先保存再对外发布" class="level3">
+<h3>先保存，再对外发布</h3>
+<ol type="1">
+<li>在第一次读取时写入实际条件、原生绑定及执行身份。完整但受限的状态只存放在获准的证据域内，不进入普通聊天消息、日志或公开指标详情。</li>
+<li>按输出列和动作核对结构、精度、来源、覆盖和可比所需的状态。把校验结论固定到对应版本。仅通过本地编辑规则检查不能视为已发生的实际读取。</li>
+<li>先写不可变工件和输入引用，确认引用可读后提交观测索引及运行关联。临时失败时以相同运行身份恢复提交，避免通过重新查库来弥补写入失败。</li>
+<li>只有封存成功的观测才能用于正式回看和归因。按用途允许的临时结果要明确标识，不返回伪造的正式观测 ID。未被引用的临时工件按现有策略回收。</li>
+<li>对外返回裁剪后的数值、业务范围、可用操作和允许的入口。接收者变化时重新检查。精确状态与显示舍入各自保存。</li>
+</ol>
+</section>
+<section id="四种缓存不可混用" class="level3">
+<h3>四种缓存不可混用</h3>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>缓存项</th>
+<th>最少区分</th>
+<th>不能复用的情况</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>模型展开</td>
+<td>空间、发布、依赖、规则和能力版本，可见域</td>
+<td>可见候选或生效版本改变</td>
+</tr>
+<tr>
+<td>编译模板</td>
+<td>逻辑结构、事实与角色、物理绑定、源结构、目标方言、编译器及适配规则</td>
+<td>模板内烘入了实际期间、策略或参数，又被跨范围使用</td>
+</tr>
+<tr>
+<td>执行结果</td>
+<td>以上各项、实际参数与条件、执行身份和授权域、用途、确定的数据版本、状态种类</td>
+<td>实时源要求最新且时点不能证明、授权改变、仅标量却要求分组状态</td>
+</tr>
+<tr>
+<td>历史引用</td>
+<td>原观测、坐标、工件与各来源运行</td>
+<td>权限撤回、工件损坏或保留期已过。历史已发生的事实仍保留相应状态</td>
+</tr>
+</tbody>
+</table></div>
+<p>缓存命中仍要核对本次用途与实际可见范围。原报回看沿原引用读取。新请求复用历史结果时明确注明复用来源和读取时点，不编造一次新的数据源读取。新修订即使数值与旧版相同也不得合并事件。</p>
+</section>
+<section id="资源故障与可解释性" class="level3">
+<h3>资源、故障与可解释性</h3>
+<p>限制维度包括最大候选计划数、源扫描与传输、并发、内存、总体时限和额外读取预算。限制来自宿主或企业策略，规范不人为规定客户数值。若完整分解超过预算，允许提出“缩小业务期”“仅比较总量”或“改为获准后台任务”，须明确改变了哪些能力。</p>
+<p>需要记录选择了哪个计划、各阶段耗时、估算与实际差异、读取规模、额外补证、拒绝原因、缓存复用与语义缺口。业务用户看定义和限制，搭建者看条件与绑定，运维人员按权限查看编译细节和运行标识。敏感参数和内部源名不直接进入遥测。</p>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table class="two">
+<thead>
+<tr>
+<th>典型状态</th>
+<th>影响与下一步</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>ROLE_AMBIGUOUS / FILTER_UNBOUND</code></td>
+<td>绑定前停止。选择角色或修复对应，禁止无条件重试</td>
+</tr>
+<tr>
+<td><code>GRAIN_UNAVAILABLE</code></td>
+<td>该输出在指定粒度无定义。可提议较粗粒度或改看可用量</td>
+</tr>
+<tr>
+<td><code>COMPILER_UNSUPPORTED</code></td>
+<td>候选未承接。执行前可继续考虑已经证明等价的其他候选</td>
+</tr>
+<tr>
+<td><code>POLICY_CHANGED / PLAN_STALE</code></td>
+<td>停止旧计划。刷新身份或依赖，再规划及审批</td>
+</tr>
+<tr>
+<td><code>SOURCE_INCOMPLETE / PARTITION_INCOMPLETE</code></td>
+<td>停止依赖完整范围的操作，保留独立成立的原件</td>
+</tr>
+<tr>
+<td><code>SNAPSHOT_UNAVAILABLE</code></td>
+<td>不再承诺按原时点补证。可回看现存原报或明确重述</td>
+</tr>
+<tr>
+<td><code>EVIDENCE_PENDING</code></td>
+<td>原运行等待封存恢复。禁止将临时值直接导入正式归因</td>
+</tr>
+</tbody>
+</table></div>
+</section>
+</section>
+<section id="s10" class="level2">
+<h2><b>10</b>怎样为归因分析准备输入<a aria-label="返回目录" href="#top">↑</a></h2>
+<section id="从预期操作反推证据" class="level3">
+<h3>从预期操作反推证据</h3>
+<p>TSE 不应给归因引擎一张只有标题和显示数值的报表。它交付一组获准引用、可用状态和每项前提的位置。归因引擎还要把这些材料与实际参照、算法定义域和企业策略求交，才决定是否出具贡献或启动调查。</p>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>TSM 操作</th>
+<th>TSE 规划与保存</th>
+<th>归因侧还需判断</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>C01 读取</td>
+<td>实际原格、业务范围、单位、精确值和来源</td>
+<td>是否允许引用该值</td>
+</tr>
+<tr>
+<td>C02 分组</td>
+<td>角色路径、稳定成员、粒度、实际分组与映射</td>
+<td>两期成员是否同义，能否列出局部变化</td>
+</tr>
+<tr>
+<td>C03 汇总</td>
+<td>有效计入单元和可合并的充分状态</td>
+<td>允许的轴与输入是否足以重构所需父量</td>
+</tr>
+<tr>
+<td>C04 比较</td>
+<td>目标与可选参照观测、期间、闭账、版本、单位、授权范围</td>
+<td>固定比较类型、方向、可比性及所求量</td>
+</tr>
+<tr>
+<td>C05 加和贡献</td>
+<td>每期父级与分区值、互斥或批准分配的证明、未分配项</td>
+<td>两端和净差闭合、可发布层级</td>
+</tr>
+<tr>
+<td>C06 比率结构</td>
+<td>每期各组与父级分子分母、权重、有效域、成员进退、覆盖</td>
+<td>四个父级构成分别重构、权重和、零值约定与方法</td>
+</tr>
+<tr>
+<td>C07 公式分摊</td>
+<td>有序输入、精确父值、共享实例 ID、单位与适用域</td>
+<td>参与层级、替换步骤合法、两端及贡献守恒</td>
+</tr>
+<tr>
+<td>C08 组合排查</td>
+<td>绑定维度、两侧样本及母集、支持度所需的基础量、采样限制</td>
+<td>重叠、偏离、排序依据和候选解释上限</td>
+</tr>
+<tr>
+<td>C09 业务调查</td>
+<td>按对象和事件类型授权读取，保存事件时窗、记录时点、覆盖与来源</td>
+<td>假设、竞争解释、事件与暴露的对应、反证及停止条件</td>
+</tr>
+<tr>
+<td>C10 规则变更</td>
+<td>旧规则和新规则分别应用到同一对输入版本，逐格保存观测</td>
+<td>四格是否都合法，如何区分输入变化和规则变化</td>
+</tr>
+</tbody>
+</table></div>
+<p>C01–C03 可以独立使用。对 C04–C10，TSE 交付每端事实与可核实的约束，不将“材料准备齐备”直接显示为“原因已经确定”。</p>
+</section>
+<section id="一次交接的最小清单" class="level3">
+<h3>一次交接的最小清单</h3>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table class="two">
+<thead>
+<tr>
+<th>字段</th>
+<th>在交接中起什么作用</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>targets / references</code></td>
+<td>目标与参照的原观测引用、候选比较定义或获准的目标版本。预算和预测不得伪造成实际查询格</td>
+</tr>
+<tr>
+<td><code>scope / alignment</code></td>
+<td>两端固定与变化的轴、角色、时间、同一成员的对应、单位和刻度</td>
+</tr>
+<tr>
+<td><code>states / parents</code></td>
+<td>父级及分组状态的位置，独立父级或从完整分区重构父级的依据，明确两者独立性</td>
+</tr>
+<tr>
+<td><code>expression_inputs</code></td>
+<td>公式节点及每个输入位置引用的求值实例。共享输入在多个位置指同一实例</td>
+</tr>
+<tr>
+<td><code>coverage / obligations</code></td>
+<td>哪些要求满足、未知或违反，判断依据、数据水位和适用边界</td>
+</tr>
+<tr>
+<td><code>evidence_refs / recovery</code></td>
+<td>原始运行和工件、可回读期限、补证能力、允许的投影和更正关系</td>
+</tr>
+</tbody>
+</table></div>
+</section>
+<section id="补证请求的准入顺序" class="level3">
+<h3>补证请求的准入顺序</h3>
+<ol type="1">
+<li>归因引擎提交原观测、指定操作、需要的状态或事件范围、允许变细的轴、用途和剩余成本。它不能提交任意物理 SQL 或自行改写原问题。</li>
+<li>TSE 重新授权，先读取已经保存的状态。如果范围更细但属于原模型允许的展开，校验是否有对应历史版本及足够授权。</li>
+<li>能读回同版时，只读取缺少的材料。允许使用已批准的其他实现时，核对对应方向、期间、成员、口径、版本、计算范围和父级构成。相同总额不能代替版本证明。</li>
+<li>新材料追加为关联观测，保留原件及真实的新查询记录。引用历史工件只登记外部输入，不生成伪造的当前查询事件。</li>
+<li>原始数值构成不能恢复时，停止该分解，说明可用的总差和按新数据重述的选项。调查可以引入后来才记录的事件，但必须标示获知时间，不能让新材料伪装成当时已经掌握的证据。</li>
+</ol>
+</section>
+<section id="两个边界直接影响业务结论" class="level3">
+<h3>两个边界直接影响业务结论</h3>
+<p><strong>同一个数有两笔差额。</strong> 工厂从 66% 变为 56%，距 60% 目标还差 4 个百分点。实际变化是 −10，目标缺口是 −4。第一份交接使用两期实际观测，第二份使用本期观测与获准目标。前者的产线分解不能用于后者。没有分项预算时只交付总目标条件。</p>
+<p><strong>四个父量比两个比率更重要。</strong> 全厂两期分别为 80/100、90/100，分组只取到 40/50、45/50。两端比率和变化完全吻合，实际只覆盖一半分母。TSE 应让 C04 保持独立可用，给 C06 明确的分区缺口。不能在归因层将剩余部分虚构为其他成员。</p>
+</section>
+</section>
+<section id="s11" class="level2">
+<h2><b>11</b>MetricFlow 如何改造适配<a aria-label="返回目录" href="#top">↑</a></h2>
+<section id="技术定位" class="level3">
+<h3>技术定位</h3>
+<p>在已有 dbt 语义资产的客户现场，优先让 MetricFlow 承担它已定义好的指标、公共维度、有效连接与 SQL 生成。在没有 dbt 的环境，TSE 原生计划仍可独立工作。对需要复用其规划器的明确场景，才从 TSM 的可表达子集产生独立的语义清单。首版不在主服务中直接依赖或修改上游规划器内部节点。</p>
+<p><a href="https://pypi.org/project/metricflow/0.214.0/">MetricFlow 官方安装说明</a>描述配合 dbt 工程与适配器的常规路径。<a href="https://github.com/dbt-labs/metricflow/blob/main/sidecar/README.md">上游 sidecar</a>另有独立的仅编译协议。后者仍需要可加载的语义清单和匹配的物理模型。不能由“编译时不访问数据库”推断出任意客户无需准备语义资产。</p>
+</section>
+<section id="三种复用方式与明确选择" class="level3">
+<h3>三种复用方式与明确选择</h3><figure><div class="route"><i>TSM 片段</i><span>→</span><i>语义清单映射</i><span>→</span><i>MetricFlow explain</i><span>→</span><i>提取 SQL</i><span>→</span><i>TSE 审查与执行</i></div><figcaption>同一片段选择一个编译入口。若要独立绑定参数或检查结构化计划，使用固定版 Python 接口。</figcaption></figure>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>方式</th>
+<th>建议使用时机</th>
+<th>复用内容与额外责任</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>复用设计</td>
+<td>所有 TSE 规划</td>
+<td>用共同可查询维度、实体方向、数据流拆分与 SQL 渲染分离来组织规划。TSE 内部保留自己的事实和证据约束</td>
+</tr>
+<tr>
+<td>本地编译子进程</td>
+<td>已有受管清单，单条 SQL 足够，不要求单独取回绑定集，方言已匹配</td>
+<td>使用上游 <code>mf-ipc v1</code> 的 <code>explain</code>。不需要对外开放编译服务</td>
+</tr>
+<tr>
+<td>固定版 Python 适配器</td>
+<td>必须取结构化数据流、独立绑定参数、维度枚举或更细的请求控制</td>
+<td>使用受限的只编译客户端和 <code>MetricFlowEngine.explain</code>。隔离其依赖，封装所有内部 API</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>引擎仍然只有一份总计划。</strong> MetricFlow 的数据流计划负责选中片段，不能跨越 TSE 已经确定的授权域、计入顺序或分区边界。若请求只有一个本地受管标量，优先复用原生执行能力，不需要构造 MetricFlow 清单。</p>
+</section>
+<section id="清单从哪里来" class="level3">
+<h3>清单从哪里来</h3>
+<p>来源 A 是客户已发布的语义清单。用映射表将 TSM 稳定 ID 对到外部模型、度量、指标、实体、维度、时间角色和外部修订。外部定义与 TSM 发生冲突时生成差异，不能用同名覆盖。来源 B 是 TSE 根据明确的投影规则生成的派生清单。清单由发布流程产生并随绑定固定，不能独立编辑成第二份业务口径。</p>
+<p><a href="https://github.com/dbt-labs/metricflow/blob/main/metricflow_semantic_interfaces/implementations/semantic_manifest.py">上游清单实现</a>包含语义模型、指标、项目配置及可选已保存查询。实际使用前须验证所选版本要求。普通 dbt 资源清单、TSM 文档和旧 OSI 交换文件均不能只靠更改文件名直接使用。</p>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>TSM 输入</th>
+<th>映射到 MetricFlow</th>
+<th>TSE 必须保留的部分</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>生效后的单一事实</td>
+<td>已有语义模型或受管有效事实视图对应的模型</td>
+<td>修订、撤销、区间拼合、权重和原始计入证据。无法前置且不能等价表达时退出</td>
+</tr>
+<tr>
+<td>成员及角色路径</td>
+<td>确切实体和限定路径的维度，明确键与方向</td>
+<td>有效期、自然键复用、多条角色路径消歧。不能把收货仓和发货仓映成同一未限定字段</td>
+</tr>
+<tr>
+<td>时间角色和粒度</td>
+<td>获准业务日期、时间维度、粒度与可用时间表</td>
+<td>跨日切分、例外日历、闭账和相对期均由 TSE 解析</td>
+</tr>
+<tr>
+<td>可加量和简单派生量</td>
+<td>已登记的简单量、派生指标或比率</td>
+<td>若需要 C06，必须分别取得分子与分母。只有最终比例时限于标量能力</td>
+</tr>
+<tr>
+<td>分母范围、局部过滤</td>
+<td>可准确表达的局部规则，或分别生成两个受控请求</td>
+<td>不能把只约束分子的早班条件放入两项共用的全局过滤</td>
+</tr>
+<tr>
+<td>证据要求</td>
+<td>不注入普通模型描述充当事实</td>
+<td>分区、状态、父级、运行时点、授权与重述条件保留在 TSE</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>时间表是实际依赖。</strong> 查看 <a href="https://github.com/dbt-labs/metricflow/blob/main/metricflow/engine/metricflow_engine.py#L448-L456">MetricFlow 引擎初始化</a>与 <a href="https://github.com/dbt-labs/metricflow/blob/main/metricflow_semantics/time/time_spine_source.py#L30-L66">TimeSpineSource</a>，当前实现会解析项目时间表配置。规划前核对相应时间表、粒度及权限，编译后核对实际使用的来源。缺少配置时不能虚构一张占位表。工厂夜班应在受管视图中得到正确的业务日，再交给可兼容的日期聚合。</p>
+</section>
+<section id="路径-a--仅编译的本地子进程" class="level3">
+<h3>路径 A · 仅编译的本地子进程</h3>
+<p><a href="https://github.com/dbt-labs/metricflow/blob/main/sidecar/README.md#L143-L212">协议文档</a>和<a href="https://github.com/dbt-labs/metricflow/blob/main/sidecar/mf_entry.py#L105-L171">入口实现</a>给出了可复用边界。建议在可选适配包内封装进程，不在每个 HTTP 请求中启动完整工具链。</p>
+<ol type="1">
+<li>固定编译制品、MetricFlow 引擎版本、独立的子进程发行标识和协议版本。启动时核对就绪消息、引擎与协议。每个进程经标准输入输出逐行发送 JSON，同一进程一次只处理一个请求。</li>
+<li><code>manifest_path</code> 由宿主按获准发布映射到只读清单。优先使用不可变的内容寻址文件。上游以路径、修改时间和引擎类型缓存，TSE 还必须隔离企业、绑定和策略。不能直接接受用户提供的文件路径。</li>
+<li><code>metric_names</code>、<code>group_by_names</code> 来自已验证的映射。<code>where_constraints</code> 只能从受限条件树按目标语法生成。<code>order_by_names</code> 和 <code>limit</code> 仅在不损害总体和状态时传入。<code>sql_engine</code> 必须匹配实际执行目标。</li>
+<li>当前入口登记 DuckDB、BigQuery、Databricks、Postgres、Redshift、Snowflake、Trino 七类渲染器。上游能渲染不代表本地有相应的受管连接。SQLite、MySQL、Oracle 目标不能直接假定该路径可用。</li>
+<li><code>explain</code> 的响应核心是 SQL。它没有独立返回绑定集、完整列血缘、执行时点或分区证明。接收端按第 7 章重建并核验，发现未解析参数、不可识别的来源或未绑定窗口时退出该候选。</li>
+<li>超时或协议错位时隔离该进程，清除未确认回应。只有在尚未执行任何业务片段时，才可从其他已批准的等价编译方案中重选。不能改成调用外部执行命令。</li>
+</ol>
+</section>
+<section id="路径-b--需要结构化计划的-python-适配器" class="level3">
+<h3>路径 B · 需要结构化计划的 Python 适配器</h3>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>步骤</th>
+<th>上游接口</th>
+<th>由 TSE 加的约束</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>装载</td>
+<td><code>PydanticSemanticManifest</code> → <code>SemanticManifestLookup</code></td>
+<td>从固定资产加载，构造只允许渲染、禁止执行的 SQL 客户端</td>
+</tr>
+<tr>
+<td>枚举</td>
+<td><code>list_metrics</code>、<code>simple_dimensions_for_metrics</code>、<code>entities_for_metrics</code></td>
+<td>返回授权后的候选。不能由共同可查推出分区互斥</td>
+</tr>
+<tr>
+<td>请求</td>
+<td><code>MetricFlowQueryRequest.create</code></td>
+<td>固定指标、维度、日期、条件及输出契约。不指定写入表，不传自由 SQL</td>
+</tr>
+<tr>
+<td>编译</td>
+<td><code>MetricFlowEngine.explain</code></td>
+<td>获取数据流计划和执行计划，禁止调用 <code>query</code></td>
+</tr>
+<tr>
+<td>提取</td>
+<td><code>MetricFlowExplainResult.sql_statement</code></td>
+<td>仅接受单一合法读取任务。保留 <code>sql</code> 和 <code>bind_parameter_set</code>，多任务不能只拿第一条</td>
+</tr>
+</tbody>
+</table></div>
+<p>具体依据见<a href="https://github.com/dbt-labs/metricflow/blob/main/metricflow/engine/metricflow_engine.py#L137-L343">引擎请求与返回类型</a>、<a href="https://github.com/dbt-labs/metricflow/blob/main/metricflow/engine/metricflow_engine.py#L524-L634">数据流规划步骤</a>与 <a href="https://github.com/dbt-labs/metricflow/blob/main/metricflow/execution/execution_plan.py#L42-L47">SqlStatement</a>。公共分组候选可参考 <a href="https://github.com/dbt-labs/metricflow/blob/main/metricflow_semantics/model/semantics/metric_lookup.py#L111-L140">MetricLookup.get_common_group_by_items</a>。这些接口只在适配包内出现。</p>
+</section>
+<section id="一个能落地的片段映射" class="level3">
+<h3>一个能落地的片段映射</h3>
+<p>有一份已按上报单生效、具有准确业务日的产出模型。TSE 要求输出 <code>厂 ID、产线 ID、业务日、有效标准件 A</code>。已验证映射中，A 对应已登记指标 <code>good_units</code>，厂和产线对应两项确定的实体维度，业务日对应已核实的时间维度。</p>
+<p>向 MetricFlow 请求这一项指标和三个坐标。条件为当前厂及指定的两个业务日，不传展示上限。若所选接口只能表示连续时间，可在允许读取且保留日期坐标时于源端或受管步骤准确筛选两日。期间内数据不获准读取或日期列已经被合并时必须拒绝。取回 SQL 后确认产出来源、业务日列、角色、聚合与实际过滤。产能和计划仍由各自独立分支提供。</p>
+<p>如果外部模型只暴露 <code>teep_pct</code>，可以用于批准的原报读取。不能用这个比例反推出 <code>good_units</code> 或推导完整的产线贡献。</p>
+</section>
+</section>
+<section id="s12" class="level2">
+<h2><b>12</b>Wren Core 如何改造适配<a aria-label="返回目录" href="#top">↑</a></h2>
+<section id="适用范围" class="level3">
+<h3>适用范围</h3>
+<p>当客户已有 Wren 模型，或者需要把明确的逻辑对象、物理表、列和受控计算列映射到多个数据库时，Wren 的语义 SQL 重写可以减少重复工作。若片段只需直接读取固定表的几个字段，现有原生编译器更简单。首批优先承担已有 MDL、单一数据源、显式投影及审核过的有效事实视图。</p>
+</section>
+<section id="区分两层接口" class="level3">
+<h3>区分两层接口</h3><figure><div class="route"><i>TSM 片段</i><span>→</span><i>最小 MDL</i><span>→</span><i>Wren 重写</i><span>→</span><i>目标方言渲染</i><span>→</span><i>TSE 审查与执行</i></div><figcaption>独立核心绑定和 SDK 的职责不同。只有核实目标方言、来源、条件及输出后才能交给受管执行端。</figcaption></figure>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>选择</th>
+<th>实际能力</th>
+<th>TSE 的适配决定</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><a href="https://pypi.org/project/wren-core-py/0.9.0/"><code>wren-core-py</code></a></td>
+<td>Rust 引擎的 Python 绑定。<code>SessionContext.transform_sql</code> 返回规划后的 SQL 文本</td>
+<td>可以在进程内使用，也可放在隔离编译任务。TSE 需自行接好方言转换、模型裁剪和前后审查</td>
+</tr>
+<tr>
+<td><a href="https://github.com/Canner/WrenAI/blob/main/core/wren/pyproject.toml#L20-L36"><code>wrenai</code> SDK</a></td>
+<td>除核心绑定外还有 SQLGlot 方言、模型重写与其他依赖。<a href="https://github.com/Canner/WrenAI/blob/main/core/wren/src/wren/engine.py#L91-L105"><code>WrenEngine.dry_plan</code></a> 提供目标方言规划路径</td>
+<td>首个外接适配器优先隔离使用完整规划路径。不给业务库凭据，不走其执行接口。成熟后再决定是否仅保留必要方言和绑定层</td>
+</tr>
+</tbody>
+</table></div>
+<p>SDK 的依赖包含 DuckDB、Arrow 等，和独立核心绑定的部署成本不同。两者的版本、Wren 自定义方言、SQLGlot 与本地适配规则一起锁定。<code>transform_sql</code> 的成功只代表完成一次重写，不证明输出已能在目标数据库正确执行。</p>
+</section>
+<section id="把-tsm-片段投影为最小-mdl" class="level3">
+<h3>把 TSM 片段投影为最小 MDL</h3>
+<p>参考 <a href="https://docs.getwren.ai/oss/reference/mdl">Wren MDL 规范</a>。每份投影只包含该片段获准使用的对象。原始模型定义和本地发布仍归 TSM 持有。</p>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>TSM 语义</th>
+<th>MDL 投影</th>
+<th>要约束的行为</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>客户发布下的逻辑命名空间</td>
+<td><code>catalog / schema</code></td>
+<td>只用于解析逻辑模型，不能授予跨库权限</td>
+</tr>
+<tr>
+<td>受管物理事实</td>
+<td>模型名称与 <code>tableReference</code></td>
+<td>由绑定解析实际目录、模式、表或获准视图。初版不接收自由 <code>refSql</code></td>
+</tr>
+<tr>
+<td>有效行身份</td>
+<td>确实成立的 <code>primaryKey</code> 或在批准视图中有稳定唯一性的键</td>
+<td>不得将非唯一字段冒充主键。复合键无法无损表达时交回原生路径</td>
+</tr>
+<tr>
+<td>类型化属性</td>
+<td>显式列、标准类型、获准的简单表达式</td>
+<td>记录精度、单位、空值、大小写和物理出处。禁止省略状态列或用通配投影</td>
+</tr>
+<tr>
+<td>确认角色路径</td>
+<td>指定模型实例和方向的关系</td>
+<td>首批只放行能逐项核对的唯一对应。关系列中的隐式多行展开需要完整证明</td>
+</tr>
+<tr>
+<td>业务日期及复杂规则</td>
+<td>已有的受管业务日、有效产能或批准计划视图</td>
+<td>不把上报修订、跨班拼合或撤销选择交给无法表达它们的普通列重写</td>
+</tr>
+<tr>
+<td>时间、范围和权限</td>
+<td>固定版 MDL、宿主授权上下文和参数槽</td>
+<td>属性由宿主提供。不能通过前端传递任意会话属性来改变权限</td>
+</tr>
+</tbody>
+</table></div>
+</section>
+<section id="标准编译路径" class="level3">
+<h3>标准编译路径</h3>
+<ol type="1">
+<li><strong>生成片段描述。</strong> 确定获准模型、投影列、已解析的角色与目标方言。将 TSM 的字段 ID 与逻辑列、物理列建立逐项对应，固定 MDL 内容和产生它的发布。</li>
+<li><strong>建立受限上下文。</strong> 独立核心以 Base64 编码的 MDL JSON 构造 <code>SessionContext</code>。<a href="https://github.com/Canner/WrenAI/blob/main/core/wren-core-py/src/context.rs#L113-L159">构造逻辑</a>优先使用清单里的 <code>dataSource</code>。若它与宿主预选的数据源种类不一致，编译前就拒绝。编码不提供保密能力。</li>
+<li><strong>限制输入形状。</strong> 只生成来自逻辑计划的单一查询，显式列、获准函数和模型。运行域不开放动态文件、外部读取函数、远程函数注册、任意模型视图文本或直接物理表访问。</li>
+<li><strong>执行编译。</strong> 使用 SDK 时启用严格的模型和函数策略并关闭旧重写回退。<a href="https://github.com/Canner/WrenAI/blob/main/core/wren/src/wren/engine.py#L201-L278">上游规划流程</a>按目标方言解析输入、提取模型、构建上下文并重写。仅关闭 <code>fallback</code> 不能替代清单提取失败时的严格处理。</li>
+<li><strong>处理目标方言。</strong> 独立绑定只提供 <a href="https://github.com/Canner/WrenAI/blob/main/core/wren-core-py/src/context.rs#L242-L263"><code>transform_sql</code></a>。若自行封装，需提供匹配版本的 <a href="https://github.com/Canner/WrenAI/blob/main/core/wren/src/wren/mdl/wren_dialect.py">Wren SQLGlot 方言</a>，解析中间结果、受控展开所需的公共表表达式，再渲染到目标方言。不能假定安装 SQLGlot 就获得此方言。</li>
+<li><strong>复核输出。</strong> 识别所有真实来源、嵌套关系、隐式连接、字段表达式及过滤。输入和输出两次检查。禁止原生透传导致未授权的表或范围进入结果。确认各参数在最终语法树中都有唯一位置，交给宿主执行。</li>
+<li><strong>封存编译对应。</strong> 保存 MDL 摘要、实际使用模型清单、上下文版本、方言路径和列对应。执行时另写来源、实际语句和运行结果，不能把编译时间作为数据时间。</li>
+</ol>
+</section>
+<section id="并发和失效" class="level3">
+<h3>并发和失效</h3>
+<p><a href="https://github.com/Canner/WrenAI/blob/main/core/wren-core-py/README.md#L63-L81">核心绑定的并发约定</a>允许只读转换并发使用，<code>load_mdl</code> 不得与同一上下文的其他调用重叠。TSE 按客户、发布、绑定、MDL、方言、策略与会话属性、编译器版本隔离上下文。版本升级创建新实例，旧实例只完成已经获准的任务。</p>
+<p>编译入口禁止调用 <code>query</code>，也不以 <code>dry_run</code> 替代纯规划。上游对部分分析指令的行为涉及实际执行，TSE 只接受受限的只读计划输入。编译失败后，不得把逻辑 SQL 当作物理 SQL 发往数据源。</p>
+</section>
+<section id="一个具体的产能片段" class="level3">
+<h3>一个具体的产能片段</h3>
+<p>假设已发布视图 <code>capacity_effective_shift</code> 只含有效产能，按厂、产线与班次唯一，具有业务日、产能记录 ID 和精确标准件。MDL 对外的逻辑模型称为 <code>CapacityShift</code>。本次需把它按厂、线、业务日汇总成 C。</p>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table class="two">
+<thead>
+<tr>
+<th>环节</th>
+<th>内容</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>TSE 输入</td>
+<td>受权的 1050 厂、两个闭账业务日、全部应计产线。需要理论产能合计及班次覆盖</td>
+</tr>
+<tr>
+<td>Wren 可承担</td>
+<td>从逻辑模型解析稳定的物理列与获准视图。若聚合也能完整保留覆盖依据，可一并下推</td>
+</tr>
+<tr>
+<td>TSE 保留</td>
+<td>对产能记录和应有班次的唯一性、缺报和覆盖进行核对。必要时让 Wren 只投影有效班次行，再由宿主汇总</td>
+</tr>
+<tr>
+<td>拒绝例</td>
+<td>编译结果无意间连接了设备事件，一份产能出现多行。即使 SQL 能运行、列名都对，也拒绝该形状</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>上线选择。</strong> 已有 MDL 且受限 SDK 可以完整还原物理计划的客户优先受益。完全没有 MDL 且业务逻辑主要是多源时态事实的客户先沿用原生路径。避免为普通本地聚合同时维护两套可编辑模型。</p>
+</section>
+</section>
+<section id="s13" class="level2">
+<h2><b>13</b>适配器怎么选、怎么共存<a aria-label="返回目录" href="#top">↑</a></h2>
+<section id="发布时准备查询时核对" class="level3">
+<h3>发布时准备，查询时核对</h3>
+<p>在 TSM 发布过程中，从可执行输出反推所需片段。每条实现路径生成一份只读适配记录，包含 TSM 修订与本地绑定、上游清单或 MDL 版本、字段与角色映射、外部工具版本、支持的运算与精度、可用方言、已知限制和本地批准依据。未映射字段直接列出。绑定或清单改变后重新计算适用范围。</p>
+<p>适配器可以声明“支持某类计划”。TSE 还要根据本次实际条件、授权、所需状态和运行回执判断是否采用。<strong>结构可以表达、计划可以生成、数据可以合法执行、结果足以归因</strong>是四项独立判断。</p>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>查询需求</th>
+<th>推荐的主路径</th>
+<th>外部工具能承担的部分</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>已发布日报的指定原格</td>
+<td>原生工作流读取或原件回看</td>
+<td>不替换原生实现</td>
+</tr>
+<tr>
+<td>客户已有 dbt 指标，按批准维度查询</td>
+<td>已登记的 MetricFlow 映射</td>
+<td>维度规划、分组查询、可核验的 SQL</td>
+</tr>
+<tr>
+<td>已有 MDL，逻辑字段与物理结构差异较大</td>
+<td>已登记的 Wren 编译路径</td>
+<td>模型展开、显式字段及受限计算列映射</td>
+</tr>
+<tr>
+<td>客户只有本地数据库和 TSM</td>
+<td>原生 SQL 编译及受管数据工具</td>
+<td>SQLGlot 完成已支持方言的解析和结构检查</td>
+</tr>
+<tr>
+<td>客户已有 Cube 指标服务</td>
+<td>外部实现，保留提供方的版本与授权</td>
+<td>可通过 <a href="https://github.com/cube-js/cube/blob/master/packages/cubejs-api-gateway/openspec.yml">Cube 的元数据与查询接口</a>取得定义候选和实际结果。指标显示名不能证明口径等价</td>
+</tr>
+<tr>
+<td>多事实、多系统、有业务日和父级扣减</td>
+<td>TSE 分支独立求值及合并</td>
+<td>只把可准确表达、可返回状态的局部片段委托给已启用后端</td>
+</tr>
+<tr>
+<td>后续需要高维排查</td>
+<td>归因引擎申请授权状态</td>
+<td>TSE 供应母集、候选维度和状态，候选搜索与数值归因留给分析端</td>
+</tr>
+</tbody>
+</table></div>
+</section>
+<section id="什么时候需要自己改造" class="level3">
+<h3>什么时候需要自己改造</h3>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>改造位置</th>
+<th>做什么</th>
+<th>何时考虑更深入的上游改造</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>TSM 发布投影</td>
+<td>按批准的子集产生上游对象、保留原文位置与转换损失</td>
+<td>多个客户反复出现相同且确属外部表达能力缺口时再扩展</td>
+</tr>
+<tr>
+<td>TSE 请求翻译</td>
+<td>把业务 ID、类型化条件和窗口映射为上游请求，记录传递范围</td>
+<td>上游完全没有参数、状态或方言接口，且本地替代无法满足时再研究补充接口</td>
+</tr>
+<tr>
+<td>上游返回的审查</td>
+<td>对照原契约重建列、范围、状态和实际表，保留计划来源</td>
+<td>优先通过公开方法获取结构化结果。无法审查时缩小支持范围</td>
+</tr>
+<tr>
+<td>宿主执行和证据</td>
+<td>将所有可执行 SQL 统一送回已有受控执行端，建立真正的观测</td>
+<td>始终在 TallyGraph 内维护，避免委托编译器决定审批或历史来源</td>
+</tr>
+</tbody>
+</table></div>
+<p>第一版建议维护适配器和明确的版本矩阵，尽量跟随上游发布。若必须移植局部代码，应标明来源提交、必要授权说明、修改范围及后续同步责任。<a href="https://pypi.org/project/metricflow/#license-history">MetricFlow 许可历史</a>列出 0.209.0 起为 Apache 2.0，<a href="https://github.com/Canner/WrenAI/blob/main/LICENSE">WrenAI 的许可表</a>按目录划分，<code>core/</code> 目录 有独立适用范围。具体采用前核对实际制品及其依赖。</p>
+</section>
+<section id="为什么一个片段只选一个主编译器" class="level3">
+<h3>为什么一个片段只选一个主编译器</h3>
+<p>例如查询“有效产出按生产产线汇总”。MetricFlow 已经选定实体关系和时间表，若再将整条 SQL 直接交给 Wren 按另一套模型理解，相同的产线别名、时间关系或计算列可能再次展开。最终难以说明第二次生成的连接究竟替代还是重复了前一次的业务规则。</p>
+<p>允许在同一个计划里，由 MetricFlow 生成 A，Wren 展开 C，原生执行 P。前提是三份独立绑定与其对齐关系都经过批准。跨片段只交换明确的状态和键，汇合之后由 TSE 决定总体。编译器内部的方言转换属于同一次编译，需要记录全部转换阶段。</p>
+</section>
+<section id="故障时能否改走另一条路" class="level3">
+<h3>故障时能否改走另一条路</h3>
+<ul>
+<li>未执行前发现不支持的方言，可以改选已批准且不改变语义、范围、来源承诺与证据等级的候选。重选产生新的物理计划并按审批规则确认。</li>
+<li>已经取到部分数据后，只有数据版、身份、映射与证据相容，才允许恢复未执行的片段。不能把新路径取到的今天数据拼到昨天的状态。</li>
+<li>发生权限变更、原生发布不符、证据来源冲突时，终止该路径，说明影响范围。不能用自由 SQL、默认账号、相近名称或未审批模型绕过。</li>
+<li>实现长期不可用时，恢复到已批准的原生绑定或只开放历史回看。客户的 TSM 身份、原观测与历史解释均不因组件退出而改写。</li>
+</ul>
+</section>
+</section>
+<section id="s14" class="level2">
+<h2><b>14</b>从问题到观测的完整计划实例<a aria-label="返回目录" href="#top">↑</a></h2>
+<p>本例承接 TSM 1.0 手册中的 <code>demo-mfg / production@3</code>、<code>binding@7</code> 和 <code>release-31</code>。数据源形态、执行标识和统计值是设计演示。示例明确假定读者有权使用全厂及各线数据，只是偏好少显示几行。</p>
+<section id="1-绑定后的请求" class="level3">
+<h3>1　绑定后的请求</h3>
+<p>用户希望解释 1050 工厂 2026 年 12 月 22 日 TEEP 相比上周同日的变化，按产线拆解，只展示甲线与全厂。</p>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table class="two">
+<thead>
+<tr>
+<th>绑定项</th>
+<th>实际值</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>输出</td>
+<td>T，定义为 O × U，O = A / P，U = P / C。A 为有效产出，P 为计划产能，C 为理论产能。三者均为标准件</td>
+</tr>
+<tr>
+<td>对象及期间</td>
+<td>E1 工厂 1050。两条应计生产产线 E2，按 R1 归属。按 R3 开班日归期，上海时区，每天两班</td>
+</tr>
+<tr>
+<td>时间窗口</td>
+<td>基期为 15 日 08 时至 16 日 08 时，目标期为 22 日 08 时至 23 日 08 时，均左闭右开且已闭账</td>
+</tr>
+<tr>
+<td>计算与比较</td>
+<td>K1 实际同期比较，固定工厂、口径及产品范围，时间为变化轴。T 的原始定义域为 P、C 均正</td>
+</tr>
+<tr>
+<td>必需操作</td>
+<td>C01、C02、C03 和 C04、C06 所需的两端状态。分区 G1 要求两期全部应计产线</td>
+</tr>
+<tr>
+<td>可选操作</td>
+<td>保留 O、U 和共享 P 的求值身份，供 C07 复用。未请求读取设备事件</td>
+</tr>
+<tr>
+<td>展示</td>
+<td>甲线和全厂，日期升序。不得将“甲线”下推到事实读取或分解输入</td>
+</tr>
+<tr>
+<td>实现</td>
+<td>B1 多事实受管实现可提供完整状态。B2 日报只给一个数，无法独立完成本次请求</td>
+</tr>
+</tbody>
+</table></div>
+</section>
+<section id="2-实际逻辑图" class="level3">
+<h3>2　实际逻辑图</h3><figure><div class="node">N0　1050 厂 · 两个业务日 · 两条生产线 · 八个应计班次</div>
+<div class="arrow">↓　各事实独立生效与汇总　↓</div>
+<div class="fork"><div><strong>N1 → N4A　有效产出</strong><span>按上报单选择修订</span><span>原生或 MetricFlow</span></div><div><strong>N2 → N4P　计划</strong><span>逐计划核定有效版本</span><span>原生 · O 与 U 共用</span></div><div><strong>N3 → N4C　理论产能</strong><span>逐产线班次核对</span><span>原生或 Wren</span></div></div>
+<div class="arrow">↓　各自交付四个产线日状态与覆盖依据　↓</div>
+<div class="node mid">N5 → N6　按厂、线、业务日对齐状态，再合并为两个工厂日</div>
+<div class="arrow">↓</div>
+<div class="node">N7 → N8　分别求值与核对　·　T = (A / P) × (P / C)</div>
+<div class="arrow">↓</div>
+<div class="node mid">N9　封存六个值组及其构成　·　界面显示甲线和全厂的四个值组</div>
+<figcaption>本例假设用户有完整分区权限。只有展示偏好会缩减到四行，权限限制始终在实际读取前处理。</figcaption></figure>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>节点</th>
+<th>上游与操作</th>
+<th>结果粒度及保留状态</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>N0</td>
+<td>日历、应计班次与产线花名册</td>
+<td>2 天 × 2 线 × 2 班，共 8 个应计坐标</td>
+</tr>
+<tr>
+<td>N1</td>
+<td>读取 F1 上报，按任务与上报单识别有效修订，取最后版后判撤销，按 R3 归期</td>
+<td>每个有效上报一次，保留班次对应及覆盖</td>
+</tr>
+<tr>
+<td>N2</td>
+<td>读取 F2，按批准的计划修订和计入身份取一次</td>
+<td>逐班计划贡献，不与生产明细连接</td>
+</tr>
+<tr>
+<td>N3</td>
+<td>读取 F3，检查产能记录身份及同一班次的值冲突</td>
+<td>每线每班一份有效理论产能</td>
+</tr>
+<tr>
+<td>N4A / N4P / N4C</td>
+<td>三个分支分别按 N0 核对班次，在本地或源端汇总</td>
+<td>各自形成 4 个产线日状态和完整性凭据。N4P 是单一共享节点</td>
+</tr>
+<tr>
+<td>N5</td>
+<td>按 N0 的稳定成员和业务日对齐三个状态集</td>
+<td>4 个产线日坐标，每个坐标有 A、P、C。保留每个分支的缺口</td>
+</tr>
+<tr>
+<td>N6</td>
+<td>按业务日分别合并状态，核对源端父级合计和计入范围</td>
+<td>2 个工厂日坐标。父级读取不经过“只看甲线”的展示选择</td>
+</tr>
+<tr>
+<td>N7</td>
+<td>在 N5 和 N6 各自的粒度上计算 O、U、T</td>
+<td>共 6 个值组及精确构成，检查 P 与 C 的定义域</td>
+</tr>
+<tr>
+<td>N8</td>
+<td>对照 G1 检查有效身份、A、P、C、覆盖和父值</td>
+<td>为 C04、C06、C07 分别产生凭据，不计算最终贡献</td>
+</tr>
+<tr>
+<td>N9</td>
+<td>从 N7 投影甲线和全厂，将 N7、N8 的许可状态和实际运行一起封存</td>
+<td>用户看到 4 个值组。可恢复的计算集含 6 个值组</td>
+</tr>
+</tbody>
+</table></div>
+</section>
+<section id="3-同一逻辑计划的两种物理实现" class="level3">
+<h3>3　同一逻辑计划的两种物理实现</h3>
+<p>假设生产、计划和产能均有可恢复的已闭账版本，并能证明属于同一批准批次。示例采用已核准业务日和有效事实的来源视图。若使用原始明细，TSE 需要在相应分支先自行实现相同生效规则。</p>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>执行片段</th>
+<th>原生方案</th>
+<th>已有外部资产时的可选方案</th>
+<th>必须交付</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>X0 成员与期间</td>
+<td>宿主日历及版本化成员映射</td>
+<td>相同</td>
+<td>8 个应计坐标、R1 和 R3 版本、成员映射</td>
+</tr>
+<tr>
+<td>X1 产出 A</td>
+<td>受管指标或原生聚合编译</td>
+<td>已发布 MetricFlow 模型的 <code>good_units</code></td>
+<td>产线日 A、各班覆盖凭据、父级及计入依据</td>
+</tr>
+<tr>
+<td>X2 计划 P</td>
+<td>原生受管计划视图</td>
+<td>相同，供两个公式节点共用</td>
+<td>产线日 P、上报冲突及父级核对依据</td>
+</tr>
+<tr>
+<td>X3 理论产能 C</td>
+<td>原生读取有效产能视图</td>
+<td>Wren MDL 的 <code>CapacityShift</code> 投影</td>
+<td>有效产能身份、班次日、稳定键、精确 C 及冲突标识</td>
+</tr>
+<tr>
+<td>X4 对齐与求值</td>
+<td>获准的精确状态合并及宿主数值层</td>
+<td>相同</td>
+<td>四个产线日、两个工厂日的构成和原值</td>
+</tr>
+<tr>
+<td>X5 校验与交付</td>
+<td>宿主读取原件、封存与展示</td>
+<td>相同</td>
+<td>观测、能力与逐格来源</td>
+</tr>
+</tbody>
+</table></div>
+<p>表中每个片段表示逻辑工作单元，可能包含同版的多个实际读取。例如 X1 的分组合计 SQL 没有班次行，必须同时有受管班次覆盖凭据，或调整为细到班次的输入，再由 TSE 对齐汇总。一次按产线日分组的查询无法单独证明八个班次均已覆盖。</p>
+<p><strong>父级核对的独立性。</strong> 对 X1、X2、X3 可取得不按产线筛选的同版父级合计时，分别与分组合并结果对照。若只能从同一批完整事实另作合计，记录它是在同源核对。若父值直接从 N5 汇总，就不能将两边同值当第二份独立证据，此时必须依靠原始事实范围、唯一性和覆盖要求判断是否足够。业务明确要求独立台账时还要另取获准台账。</p>
+</section>
+<section id="4-x1-的编译审查单" class="level3">
+<h3>4　X1 的编译审查单</h3>
+<p>这张单据展示物理编译应交付的内容。列名仅用于说明已批准的本地映射，不是对真实客户表结构的假设。</p>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>项目</th>
+<th>语义输入</th>
+<th>可接受的编译结果</th>
+<th>必须拒绝的差异</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>来源</td>
+<td>F1，有效上报视图修订 4</td>
+<td>只引用获准的产出视图和必要、已批准的映射</td>
+<td>改成上报历史表却没有版本选择</td>
+</tr>
+<tr>
+<td>条件 q1</td>
+<td>工厂 1050</td>
+<td>物理厂键按已核实的编码和类型筛选</td>
+<td>误用同名销售组织字段</td>
+</tr>
+<tr>
+<td>条件 q2</td>
+<td>两个业务日</td>
+<td>业务日字段属于 12 月 15 日、22 日的确定集合</td>
+<td>用连续 8 天合成一项，或按自然日期截断夜班</td>
+</tr>
+<tr>
+<td>条件 q3</td>
+<td>处于定义内的产品和有效状态</td>
+<td>由固定视图或显式谓词逐项落实</td>
+<td>只出现在模型说明，实际没有生效</td>
+</tr>
+<tr>
+<td>维度</td>
+<td>生产产线角色及厂、业务日</td>
+<td>稳定 ID 按厂、线和日分组，保留完整成员核对</td>
+<td>按同名显示标签跨厂合并</td>
+</tr>
+<tr>
+<td>量</td>
+<td>A 的精确合计</td>
+<td>已验证计入身份的标准件求和，无提前舍入</td>
+<td>对连接后的重复上报直接求和</td>
+</tr>
+<tr>
+<td>结果选择 q4</td>
+<td>甲线与全厂</td>
+<td>本片段不执行 q4，记录由 N9 处理</td>
+<td>源端只取甲线或只取第一名</td>
+</tr>
+<tr>
+<td>输出映射</td>
+<td>E1、E2、业务日、A</td>
+<td>四项强类型输出，另有班次与父级依据</td>
+<td>只返回百分数或丢失稳定 ID</td>
+</tr>
+</tbody>
+</table></div>
+<p>若 MetricFlow 不能在已锁定版本中表达 q2、q3，规划器应当在取数前将 X1 交给合法原生实现。若两种方式都无法确认 q3 的生效，X1 不能正式执行。附加一个条件后结果恰巧相同不解决这个缺口。</p>
+</section>
+<section id="5-封存前的真实状态示例" class="level3">
+<h3>5　封存前的真实状态示例</h3>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table class="two">
+<thead>
+<tr>
+<th>范围</th>
+<th style="text-align: right;">有效产出 A</th>
+<th style="text-align: right;">计划产能 P</th>
+<th style="text-align: right;">理论产能 C</th>
+<th style="text-align: right;">TEEP</th>
+<th>输出位置</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>15 日甲线</td>
+<td style="text-align: right;">2160</td>
+<td style="text-align: right;">2400</td>
+<td style="text-align: right;">3000</td>
+<td style="text-align: right;">72%</td>
+<td>显示</td>
+</tr>
+<tr>
+<td>15 日乙线</td>
+<td style="text-align: right;">480</td>
+<td style="text-align: right;">800</td>
+<td style="text-align: right;">1000</td>
+<td style="text-align: right;">48%</td>
+<td>获准的分区状态</td>
+</tr>
+<tr>
+<td>15 日全厂</td>
+<td style="text-align: right;">2640</td>
+<td style="text-align: right;">3200</td>
+<td style="text-align: right;">4000</td>
+<td style="text-align: right;">66%</td>
+<td>显示，基期父级</td>
+</tr>
+<tr>
+<td>22 日甲线</td>
+<td style="text-align: right;">740</td>
+<td style="text-align: right;">800</td>
+<td style="text-align: right;">1000</td>
+<td style="text-align: right;">74%</td>
+<td>显示</td>
+</tr>
+<tr>
+<td>22 日乙线</td>
+<td style="text-align: right;">1500</td>
+<td style="text-align: right;">2400</td>
+<td style="text-align: right;">3000</td>
+<td style="text-align: right;">50%</td>
+<td>获准的分区状态</td>
+</tr>
+<tr>
+<td>22 日全厂</td>
+<td style="text-align: right;">2240</td>
+<td style="text-align: right;">3200</td>
+<td style="text-align: right;">4000</td>
+<td style="text-align: right;">56%</td>
+<td>显示，目标父级</td>
+</tr>
+</tbody>
+</table></div>
+<p>全厂两端的 P 均为 3200，C 均为 4000。O 从 82.5% 变为 70%，U 均为 80%。本次所有必要的 P、C 都大于零，因此在 G1 视角可以使用 TSM 确认的等价表达 A/C。即使采用等价表达，执行器仍保留 P 的身份、值和定义域核对。</p>
+</section>
+<section id="6-交给归因引擎的实例" class="level3">
+<h3>6　交给归因引擎的实例</h3>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table class="two">
+<thead>
+<tr>
+<th>项目</th>
+<th>交付内容</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>输入定位</td>
+<td><code>obs-15 / obs-22</code> 分别定位两期原始全厂格及其产线状态集，绑定 <code>release-31</code>、<code>binding@7</code> 和 X0–X5 的实际执行</td>
+</tr>
+<tr>
+<td>K1 实际比较</td>
+<td>固定厂、业务口径、成员角色和闭账范围。目标减基期，单位为百分点</td>
+</tr>
+<tr>
+<td>C06 依据</td>
+<td>A、C 的两期父级和分组，权重 75% / 25% 变为 25% / 75%，两条线的稳定对应、八个班次覆盖和分区证据</td>
+</tr>
+<tr>
+<td>C07 依据</td>
+<td>有序公式 O × U。O 和 U 的输入引用共享 N4P。保留规范量和显示刻度</td>
+</tr>
+<tr>
+<td>调查线索</td>
+<td>H1 的配置变更核查、H2 的停机核查及可用事件类型。没有发生设备事件读取，不生成事件事实</td>
+</tr>
+<tr>
+<td>用户可见范围</td>
+<td>结果偏好保留甲线与工厂。需要完整分区时只在原授权内展开。展示偏好与数据权限独立</td>
+</tr>
+</tbody>
+</table></div>
+<figure><b>全厂 TEEP 变化　·　单位为百分点</b><div class="mini"><b>两线自身改善</b><div class="scale"><i class="pos" style="left:80%;width:12%"></i></div><em>+2</em></div><div class="mini"><b>理论产能结构</b><div class="scale"><i class="neg" style="left:8%;width:72%"></i></div><em>-12</em></div><div class="mini"><b>全厂净变化</b><div class="scale"><i class="net" style="left:20%;width:60%"></i></div><em>-10</em></div><figcaption>竖线标出零点。两线自身的改善抵消了部分结构影响。相对 60% 下限的 −4 个百分点属于另一笔比较。</figcaption></figure><p><strong>归因引擎可以据此算出</strong>两条线各自表现改善，合计贡献 +2 个百分点，理论产能权重迁移贡献 −12 个百分点，总体变化 −10 个百分点。按公式视角，O 对 T 的影响为 −10 个百分点，U 为 0。两份分析共享同一差额，各自核算。TSE 只负责保证它们使用的是相同输入。</p>
+</section>
+<section id="7-改变现场条件观察哪里停下" class="level3">
+<h3>7　改变现场条件，观察哪里停下</h3>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table class="two">
+<thead>
+<tr>
+<th>发生的变化</th>
+<th>TSE 的判断</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>用户原先点击的是 B2 原报</td>
+<td>先回看 B2。除非明确批准 B1 与 B2 在两端的同版补证关系，否则不执行替换</td>
+</tr>
+<tr>
+<td>本期理论产能只保存了全厂合计</td>
+<td>可算厂级 T。产线 C 未知时，停止按线效率和结构贡献。可单独展示获准的线级产出</td>
+</tr>
+<tr>
+<td>乙线夜班未上报</td>
+<td>记录应有班次、实际缺口和影响范围。不能当作零，不能因采用内连接而丢掉这条线</td>
+</tr>
+<tr>
+<td>甲线的当期 P 为零</td>
+<td>甲线 O 和原定义 T 无定义。不能化简填值。全厂按其独立合并状态及定义域另判</td>
+</tr>
+<tr>
+<td>只允许用户读取甲线</td>
+<td>重新核对是否另有获准全厂汇总。未授权的乙线明细不能因“后台归因需要”而读取或反推出</td>
+</tr>
+<tr>
+<td>历史快照过期，今天重查总值仍为 56%</td>
+<td>不能用新明细解释旧差额。可申请按今天的数据重述，建立新的观测和比较</td>
+</tr>
+</tbody>
+</table></div>
+</section>
+</section>
+<section id="s15" class="level2">
+<h2><b>15</b>工程落位、分期交付与回退<a aria-label="返回目录" href="#top">↑</a></h2>
+<p>本地基线为 <code>main@e388d9c2</code>，选取能力的分支为 <code>feat/business-operations@b025838e</code>。以下路径默认相对 <code>backend/app/</code>，行号定位相应提交。本设计采用 TallyGraph 命名，保留仓库现有工作流、授权、工件和发布体系。</p>
+<section id="代码职责建议" class="level3">
+<h3>代码职责建议</h3>
+<p>在 <code>semantics/engine/</code> 内按请求与绑定、逻辑计划、实现选择与编译、运行协调、观测与补证五个职责组织。编译适配器只接受片段和受管配置。现有 <code>engine/</code> 继续负责任务图与运行，<code>analysis/</code> 负责确定性分析。<code>chat</code>、<code>tools</code>、<code>apps</code> 和监控依赖同一领域入口。核心规划不依赖某个聊天解析器或告警工作进程。</p>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>现有位置</th>
+<th>已有能力或关键限制</th>
+<th>TSE 1.0 的处理</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>main · <code>data/semantic_metrics.py</code> 1486–1697</td>
+<td><code>compile_metric_sql</code> 已接收映射和指标，支持表达式与模板。存在多种列名查找方式，常规查询具有限行</td>
+<td>保留受支持的编译子集。只传已冻结的输入和唯一列映射。区分真实全集与工具预览限行</td>
+</tr>
+<tr>
+<td>main · <code>data/sqlcheck.py</code>、<code>data/sql_semantics.py</code></td>
+<td>已有扇出、存量、比率、日期与条件提示。无法识别的形状可能跳过</td>
+<td>保留风险提示，受管编译另外要求每一项必要条件可审查。没有提示不能当作语义等价证明</td>
+</tr>
+<tr>
+<td>main · <code>ledger/querycore.py</code> 274–299、506–544</td>
+<td>输出闭包之外的字段可能被标为忽略。已有执行语句和参数的核对</td>
+<td>明确区分无关表单字段与用户显式条件，后者必须逐条落实。保留严格语句核对，接入宿主最终执行记录</td>
+</tr>
+<tr>
+<td>main · <code>ledger/querycore.py</code> 1258–1320、1495–1609</td>
+<td>已有父子运行、输出质量和问题记录。等待超时时子任务可能仍在执行</td>
+<td>固定原生发布与父级读取范围，检查 <code>Outcome</code>、质量与问题。按运行 ID 恢复，业务窗和源时点独立保存</td>
+</tr>
+<tr>
+<td>main · <code>data/engine.py</code> 1692–1812、1933–1946，<code>data/rls.py</code></td>
+<td>已有只读检查、实际语句、行级策略、额外行判截断和十进制序列化</td>
+<td>复用执行边界，显式传递主体、版本和参数。为精确值补充类型，单列上游主动限行</td>
+</tr>
+<tr>
+<td>main · <code>tools/metrics.py</code> 115–198、<code>tools/datasource.py</code> 742–794</td>
+<td>指标信息可能在底层已保存查询快照后才补。保存失败仍可能有返回值</td>
+<td>将真实口径、条件与状态需求前移，和第一次快照一起保存。正式观测依赖明确封存成功</td>
+</tr>
+<tr>
+<td>main · <code>engine/merge_query.py</code> 244–347</td>
+<td>已有完整输入、列与合并快照协议。部分键类型、扩张问题只告警</td>
+<td>优先复用快照与来源协议。对受管合并补入严格基数、来源完整性和状态精度判断</td>
+</tr>
+<tr>
+<td>main · <code>tools/builtin/federated.py</code> 37–62、160–209，<code>data/federated.py</code> 136–185</td>
+<td>多源工具按自己的方式选源，可能带截断合并，部分数值转换为浮点</td>
+<td>不直接用通用工具承诺完整分解。逐源固定、预聚合，确认键和精度后选合并实现</td>
+</tr>
+<tr>
+<td>main · <code>engine/evidence_reader.py</code>、<code>auth/access.py</code>、Harness <code>snapshot</code></td>
+<td>运行内证据、工件和封存基础</td>
+<td>引用历史输入时逐一核对原始运行与执行，增加跨运行输入引用。不把引用旧证据登记为本次查询</td>
+</tr>
+<tr>
+<td>分支 · <code>semantics/operators.py</code>、<code>periods.py</code>、<code>measures.py</code>、<code>modeling/compiler.py</code></td>
+<td>分母处理、跨日、基础量和编译规则</td>
+<td>提取逻辑算子与类型约束，行业字段回到绑定。取最大值去重须有同一事实的唯一有效值依据</td>
+</tr>
+<tr>
+<td>分支 · <code>tools/metrics.py</code> 185–225、<code>semantics/execution.py</code>、<code>chat/intent_breakdown.py</code></td>
+<td>逐期条件、日期、编码对应与结果投影</td>
+<td>合并范围核对。区分定义回执与真实读取，保留获准的稳定键和状态后再投影业务标签</td>
+</tr>
+<tr>
+<td>分支 · <code>monitoring/measure_probe.py</code>、<code>reconcile.py</code>、<code>drilldown.py</code></td>
+<td>同范围核对、状态读取、分区与父层未分配</td>
+<td>将通用读取合并到补证接口。优先引用原父值，独立核验才额外读取，归因数学仍在分析层</td>
+</tr>
+</tbody>
+</table></div>
+</section>
+<section id="五个交付批次" class="level3">
+<h3>五个交付批次</h3>
+<div class="sheet" role="region" aria-label="对照表，可横向滚动" tabindex="0"><table>
+<thead>
+<tr>
+<th>批次</th>
+<th>开发职责和前置</th>
+<th>交付给业务使用者的结果</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>P1 · 定义到计划</td>
+<td>以 TSM 最小发布为前置，完成统一请求、角色绑定、条件对应、逻辑算子与 <code>explain</code></td>
+<td>在执行前看到采用的定义、时间、范围、构成与限制。无歧义才进入后续</td>
+</tr>
+<tr>
+<td>P2 · 原生读取与封存</td>
+<td>P1 加宿主授权、当前指标编译与固定工作流路径。并行准备观测存储和读取</td>
+<td>一个受管比率可查看原格和精确状态。固定日报可以回到具体一次运行</td>
+</tr>
+<tr>
+<td>P3 · 归因与多事实</td>
+<td>P2 加多分支核对、父值、受管合并与同版补证。优先打通问数和应用趋势</td>
+<td>第 14 章的查询能够交给归因。原报不支持的操作会说明原因</td>
+</tr>
+<tr>
+<td>P4 · 外部适配</td>
+<td>选一个有真实清单或 MDL 的客户，按第 11、12 章独立接入。适配开发可与 P3 并行</td>
+<td>同一业务请求可以在批准的不同实现上落地，用户能看到使用的来源与限制</td>
+</tr>
+<tr>
+<td>P5 · 扩展与迁移</td>
+<td>逐步接入 SDK、MCP、A2A、蓝图、工作流分析节点、监控和调查任务</td>
+<td>各入口使用同一发布和观测约定。长期任务能恢复并保留旧证据</td>
+</tr>
+</tbody>
+</table></div>
+<p>首批对外场景建议在 P2 完成一个单源查询与一个固定工作流原报，P3 再正式开放多事实按线解释。外部适配不阻塞本地查询交付。跨运行输入在原工作流节点获准之前，先由应用层通过已经授权的观测读取路径发起分析，不伪造任务图中的本地查询。</p>
+</section>
+<section id="迁移与退出" class="level3">
+<h3>迁移与退出</h3>
+<ul>
+<li>先让读者、权限、回放、导出和投影识别新旧两类证据，再启用新写入。旧版本只有显示值或结束时刻时保留原状，不能用当前模型追认。</li>
+<li>按客户、应用、指标和实现启用。旁路规划只对照实际范围与计划，不触发生产动作。若需要读数，必须作为明确获准的独立执行，不能产生重复通知和处置。</li>
+<li>出现编译问题可单独停用某一适配器。恢复到上一条仍获准的等价绑定时重新生成计划。没有可用替代就保留原报和明确限制。新状态不得降格成缺失授权信息的旧格式。</li>
+<li>迁移订阅时按业务窗口移交任务、确认已发送事件和租约。原运行的执行与工件关系继续可读。旧观测是否可补证，按真实留存状态决定。</li>
+</ul>
+</section>
+<section id="最小可用的计划说明样例" class="level3">
+<h3>最小可用的计划说明样例</h3>
+<p><strong>给业务用户。</strong> 本次按开班日比较 1050 工厂两个已闭账业务日。先按产线核实产出、计划与理论产能，再从合计重算工厂率。展示只保留甲线与全厂。解释全厂变化仍使用全部应计产线。若原始分组构成不可恢复，本次只提供可核实的比较与限制。</p>
+<p><strong>给搭建者。</strong> 展示 本例 q1 至 q4 等实际条件 的去向、每个量的事实粒度、为什么选 B1、为什么 B2 不够、X1 至 X3 使用的源版本与合并前提。授权允许时可展开候选计划和拒绝理由。</p>
+<p><strong>给运行负责人。</strong> 展示片段时间线、预期与实际读取、缓存及重试、数据移动、证据状态、审批与任务归属。需要敏感细节时进入受权原件，普通页面不暴露内部 SQL。</p>
+</section>
+<section id="本版需要评审的决定" class="level3">
+<h3>本版需要评审的决定</h3>
+<p>优先确认 TSE 是否对统一逻辑计划、条件去向和最终观测负责。其次确认哪些原生实现提供构成，哪些只承诺标量。最后按客户资产选择首个外部编译器。接受这一边界后，企业换工具、换数据源或增加解释方法时，可以保留业务定义及其历史证据。</p>
+</section>
+</section>
+</section>
+
+<footer class="tail"><span>TallyGraph　·　TSE 1.0　语义执行引擎设计规范</span><a href="#top">返回目录 ↑</a></footer></main></div></body></html>
