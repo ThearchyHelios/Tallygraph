@@ -413,7 +413,7 @@ async def execute_watch_check(
             s_series = overall_series if subj.is_overall else grouped_series.get(subj.scope_hash, [])
             s_out = await execute_watch_check(
                 session,
-                watch_id=watch.id,
+                watch_id=watch_id,
                 target_period=eff_period,
                 trigger_kind=trigger_kind,
                 trigger_ref=trigger_ref,
@@ -456,8 +456,8 @@ async def execute_watch_check(
             and (overall_result is None or bool(overall_result["deduplicated"])),
             "monitoring_mode": target_cfg["mode"],
             "status": "breached" if triggered_subjects else (overall_result["gate_status"] if overall_result else "normal"),
-            "watch_id": watch.id,
-            "version": ver.version,
+            "watch_id": watch_id,
+            "version": ver_num,
             "period": eff_period,
             "subject_count": len(subject_results),
             "subjects_truncated": subj_info["truncated"],
@@ -835,6 +835,10 @@ async def execute_watch_check(
             "downstream_reevaluated": downstream_reevaluated,
         }
 
+    # A rolled-back diagnosis expires every ORM instance in this session, even
+    # though the measured breach and its incident have already been committed.
+    superseded_id = prior_same_period.id if prior_same_period else None
+    incident_id = incident.id if incident else None
     # 9. Inline or deferred diagnosis execution (normal periods skip completely -> 0 LLM/query cost!)
     diagnosis_report: dict[str, Any] | None = None
     if needs_diag and run_diagnosis_inline and obs.diagnosis_status == "pending":
@@ -856,14 +860,14 @@ async def execute_watch_check(
         "ok": True,
         "deduplicated": False,
         "status": eval_res.gate_status,
-        "watch_id": watch.id,
-        "version": ver.version,
+        "watch_id": watch_id,
+        "version": ver_num,
         "period": eff_period,
-        "superseded_observation_id": prior_same_period.id if prior_same_period else None,
+        "superseded_observation_id": superseded_id,
         "downstream_reevaluated": downstream_reevaluated,
         "observation": serialize_observation(obs),
         "rule_eval": eval_res.to_dict(),
-        "incident_id": incident.id if incident else None,
+        "incident_id": incident_id,
         "diagnosis_run_id": obs.diagnosis_run_id,
         "diagnosis_report": diagnosis_report,
         "notification": notify_decision.to_dict() if hasattr(notify_decision, "to_dict") else notify_decision,
