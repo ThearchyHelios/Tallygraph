@@ -14,7 +14,7 @@ from app.data.metric_governance import metric_consumers
 from app.data.names import name_key
 from app.data.rls import RLS_POLICIES_OPTION, has_rls_policies
 from app.data.semantic_metrics import (
-    MetricConflict, MetricInvalid, _resolve_table_and_columns, _sql_type_family,
+    MetricConflict, MetricInvalid, _normalize_metric_payload, _resolve_table_and_columns, _sql_type_family,
     preview_metric_change, update_metric,
 )
 from app.data.sqlcheck import dialect_of, parse_valid_filter
@@ -143,6 +143,13 @@ async def _payload(session: AsyncSession, row: SemanticMetric, changes: dict[str
             raise MetricInvalid("所选统计规则不可用或已生效，请重新选择。")
         payload["filter_sql" if key == "population" else "sql_expression"] = selected.rule
     return payload
+
+
+async def trial_definition(session: AsyncSession, row: SemanticMetric, changes: dict[str, str]) -> dict:
+    """Rebuild the same reviewed candidate through the native choice whitelist and normalizer."""
+    payload = await _payload(session, row, changes)
+    _, fields = await _normalize_metric_payload(session, payload, existing=row)
+    return fields
 
 
 async def preview(

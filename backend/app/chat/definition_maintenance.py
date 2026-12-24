@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
 from app.auth import audit
+from app.cluster.workloads import admit
 from app.semantics.evidence import assess
 from app.semantics.changes import dependency_review, policy
 from app.semantics.directory import Entry, UNAVAILABLE, directory, impact as _impact
@@ -38,6 +39,7 @@ class Request(BaseModel):
     model_config = ConfigDict(extra="forbid")
     datasource_ids: list[str] = Field(default_factory=list)
     trial: Trial | None = None
+    simulate_watch_id: str = Field(default="", max_length=64)
     samples: list[Trial] = Field(default_factory=list, max_length=11)
     ref: str = Field(max_length=64)
     action: Literal["state", "suggest", "preview", "publish", "submit", "withdraw", "reject"]
@@ -127,6 +129,8 @@ async def _events(session: AsyncSession, entry: Entry, actor: str | None, editor
         if event.action == "definition.publish":
             if "trial" in data and not deps.restricted():
                 item["trial"] = data["trial"]
+                if "watch_trial" in data:
+                    item["watch_trial"] = data["watch_trial"]
             revision = (entry.revision[0], int(data["edition"]))
             linked = cursor == content_hash(canonical_json([revision, event.id]))
             cursor = data["base"] if linked else None
@@ -224,7 +228,10 @@ async def _trial(session: AsyncSession, entry: Entry, req: Request, rules: dict,
 
 async def handle(session: AsyncSession, req: Request, actor: str | None) -> dict:
     try:
-        return await _decide(session, req, actor)
+        if req.simulate_watch_id and req.action not in {"preview", "publish"}:
+            raise HTTPException(422, "只能在核对计算变更时试算提醒。")
+        async with admit("replay" if req.simulate_watch_id else None):
+            return await _decide(session, req, actor)
     except MetricConflict:
         raise HTTPException(409, STALE) from None
     except MetricInvalid as exc:
@@ -315,11 +322,22 @@ async def _decide(session: AsyncSession, req: Request, actor: str | None) -> dic
     if trial:
         review["assessment"] = assess("trial", calculated=True, traceable=bool(trial["review_id"]),
                                       independent=True)
+    if req.simulate_watch_id:
+        from app.monitoring.definition_trial import simulate
+
+        watch = next((w for w in (related or {}).get("watches", [])
+                      if w["id"] == req.simulate_watch_id and w["active_edition"]), None)
+        if not (watch and trial and entry.metric and entry.metric.date_column and editor):
+            raise HTTPException(409, STALE)
+        candidate = await metric_maintenance.trial_definition(session, entry.metric, rules)
+        effect, inputs = await simulate(session, watch, entry.metric, candidate, trial["trial"], principal)
+        review.update(watch_trial=effect, watch_id=watch["id"], watch_inputs=inputs)
     receipt = content_hash(canonical_json([actor, principal.user_id, editor, review, related]))
     if req.action == "preview":
         return dict(receipt=receipt, delta=delta, reason=review["reason"], impact=review["impact"],
                     assessment=review.get("assessment"), change_policy=review["change_policy"], **({"related": related} if related else {}),
-                    trial=trial.get("trial"), **provenance)
+                    trial=trial.get("trial"), **({"watch_trial": review["watch_trial"]} if "watch_trial" in review else {}),
+                    **provenance)
     if req.receipt != receipt:
         raise HTTPException(409, STALE)
     if req.action == "submit":

@@ -3,7 +3,7 @@ import { useLocation } from 'react-router-dom'
 import { ChevronLeft } from 'lucide-react'
 import {
   guidance, maintain, type Suggestion, ruleFields, type Trial, type TrialResult, type BusinessDefinition, type Changes, type Decision, type Draft,
-  type Edits, type Maintenance, type Preview,
+  type Edits, type Maintenance, type Preview, type WatchTrial,
 } from '../../api/businessDefinitions'
 import { RelatedLinks } from './RelatedUses'
 import { ApiError } from '../../api/http'
@@ -30,6 +30,17 @@ function Difference({delta}: {delta: Changes}) {
       </div>
     ))}
   </dl>
+}
+
+function WatchEffect({effect, name}: {effect: WatchTrial; name?: string}) {
+  return <div className="space-y-1 rounded border p-3" data-watch-effect="" role="status">
+    <p className="font-semibold">{name || '历史提醒试算'} · 版本 {effect.version} · {effect.start} 至 {effect.end}</p>
+    <p>按当前数据模拟，跟踪 {effect.subjects} 个对象。每个对象每期算一次，可比较 {effect.comparable} 次，无法判断 {effect.excluded} 次。</p>
+    {!effect.comparable ? <p>没有可比较的读数。请补齐数据并确认历史基准。</p> :
+      ([['新增触发', effect.added], ['不再触发', effect.removed]] as const).map(([label, periods]) =>
+        <p key={label}>{label} {periods.length} 次{periods.length > 0 && ' · ' + [...new Set(periods)].join('、')}</p>)}
+    <p className="text-dim">仅模拟当前跟踪范围和触发条件。缺数或基准不足已排除。此处不执行独立复算，不发送通知，也不会自动更新提醒。</p>
+  </div>
 }
 
 function TrialEvidence({trial}: {trial: TrialResult}) {
@@ -106,7 +117,10 @@ export function DefinitionMaintenance({initial, sourceIds, onBack}: {
         setReason('')
         setNotice(success)
       }
-    } catch (e) { setError(feedback(e)) }
+    } catch (e) {
+      if (action === 'preview' && draft.simulate_watch_id) setReview(undefined)
+      setError(feedback(e))
+    }
     finally { setBusy(false) }
   }
   const current = state?.current
@@ -166,6 +180,18 @@ export function DefinitionMaintenance({initial, sourceIds, onBack}: {
             </ol>}
             <RelatedLinks item={{...current, impact: review.result.impact, related: review.result.related}}/>
           </div>
+          {state.can_publish && review.result.trial?.date_from && review.result.related?.watches.some(w => w.active_edition) &&
+            <div className="space-y-2">
+              <p>选择一项已绑定版本的提醒，用新旧口径分别试算最早到最晚台账日期之间的完整周期。</p>
+              <div className="flex flex-wrap gap-2">
+                {review.result.related.watches.filter(w => w.active_edition).map(w =>
+                  <button key={w.id} className="btn btn-sm h-auto whitespace-normal" type="button"
+                    aria-pressed={review.draft.simulate_watch_id === w.id}
+                    onClick={() => perform('preview', {...review.draft, simulate_watch_id: w.id})}>试算提醒 · {w.name}</button>)}
+              </div>
+              {review.result.watch_trial && <WatchEffect effect={review.result.watch_trial}
+                name={review.result.related.watches.find(w => w.id === review.draft.simulate_watch_id)?.name}/>}
+            </div>}
           {review.result.trial ? <TrialEvidence trial={review.result.trial}/> :
             <p>本次只改业务说明，历史回答保留原文。{!state.can_publish && '须由负责人审核后才会生效。'}</p>}
           <div className="flex gap-2">
@@ -267,6 +293,7 @@ export function DefinitionMaintenance({initial, sourceIds, onBack}: {
             <AssistanceEvidence source={d.ai}/>
               {d.blocked && <p>{d.blocked}</p>}
               {d.trial && <TrialEvidence trial={d.trial}/>}
+              {d.watch_trial && <WatchEffect effect={d.watch_trial}/>}
               {d.can_restore && d.id !== state.restore_id && (
                 <button type="button" className="btn btn-xs mt-2" disabled={!reason.trim()}
                   onClick={() => undo(d.id)}>

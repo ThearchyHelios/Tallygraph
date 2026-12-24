@@ -78,7 +78,12 @@ export type ChangePolicy = {
   actions: string[]
   recalculates: boolean
 }
+export type WatchTrial = {
+  start: string; end: string; version: number; simulation: true
+  subjects: number; comparable: number; excluded: number; added: string[]; removed: string[]
+}
 export type Decision = {
+  watch_trial?: WatchTrial
   change_policy?: ChangePolicy
   ai?: Attribution
   trial?: TrialResult
@@ -91,6 +96,7 @@ export type Maintenance = {
   current: BusinessDefinition; can_publish: boolean; pending: Decision[]; history: Decision[]; restore_id: string
 }
 export type Preview = {
+  watch_trial?: WatchTrial
   related?: BusinessDefinition['related']
   change_policy: ChangePolicy
   ai?: Attribution
@@ -100,6 +106,7 @@ export type Preview = {
     answers?: number; exports?: number; schedules?: number; apps?: number; truncated?: boolean}
 }
 export type Draft = {
+  simulate_watch_id?: string
   message?: string; suggestion_id?: string; adopted?: string[]
   trial?: Trial; samples?: Trial[]; changes?: Edits; reason?: string; proposal_id?: string; restore_id?: string; receipt?: string
 }

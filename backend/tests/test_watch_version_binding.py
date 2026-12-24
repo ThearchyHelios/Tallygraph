@@ -7,10 +7,10 @@ from tests.test_definition_periods import _next, _trial
 from tests.test_modeling_onboarding import iso_env  # noqa: F401
 
 
-async def _save(client, ref):
+async def _save(client, ref, **settings):
     config = dict(metric_key="eligible_total", definition_ref=ref, scope={}, explicit_all_scope=True,
                   grain="day", baseline={"kind": "previous_period"}, rule={"threshold_delta": 1},
-                  budget={"max_llm_calls": 0})
+                  budget={"max_llm_calls": 0}, **settings)
     path = "/api/monitoring/watches"
     response = await client.post(path, json=dict(name="有效记录提醒", metric_key="eligible_total", draft_config=config))
     assert response.status_code == 201, response.text
