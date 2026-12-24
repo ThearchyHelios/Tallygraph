@@ -17,6 +17,9 @@ async def read(session: AsyncSession, source_ids: Sequence[str], refs: Sequence[
     entries = await directory(session, source_ids)
     if not refs:
         from app.chat.definition_maintenance import awaiting_review
+        from app.semantics.definition_usage import index_navigation
+
+        navigation = index_navigation(entries)
         pending_refs = await awaiting_review(session, entries)
         owners = await metric_workspaces(session, [e.metric for e in entries if e.metric])
         versions_in_scope = {(e.published[0], e.revision[1]) for e in entries if e.published}
@@ -30,7 +33,8 @@ async def read(session: AsyncSession, source_ids: Sequence[str], refs: Sequence[
         for entry in sorted(entries, key=lambda e: (e.name, e.label, e.ref)):
             workspace_id = owners[entry.metric.key] if entry.metric else None
             level = levels.get((entry.published[0], entry.revision[1])) if entry.published else None
-            result.append({**entry.summary(workspace_id, level), "pending": entry.ref in pending_refs})
+            result.append({**entry.summary(workspace_id, level), "pending": entry.ref in pending_refs,
+                           **navigation.get(entry.ref, {})})
         return result
     chosen = {entry.ref: entry for entry in entries}
     if len(set(refs)) != len(refs) or any(ref not in chosen for ref in refs):
