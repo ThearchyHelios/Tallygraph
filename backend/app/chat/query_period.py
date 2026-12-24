@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import date
 from functools import lru_cache
 
@@ -16,6 +16,16 @@ from app.data.sqlcheck import _conjuncts, _unparen, dialect_of
 
 _LABELS = {"day": "日", "week": "周", "month": "月", "quarter": "季度", "year": "年", "hour": "小时"}
 _COMPLEX = "无法核对这条 SQL 的时间范围，请用单表单层 SELECT，在 WHERE 中明确给出业务日期的起止条件。"
+_MISSING_FILTER = "该指标的计算规则未接入对象筛选，无法按指定范围查询。请联系指标维护者核对。"
+
+
+def template_filters_problem(metric, filters: Mapping | None) -> str:
+    """Reject a missing filter slot before planning. Check the compiled predicates again at execution."""
+    from app.data.semantic_metrics import supports_dimension_filters
+
+    if filters and getattr(metric, "calc_mode", None) == "sql_template" and not supports_dimension_filters(metric):
+        return _MISSING_FILTER
+    return ""
 
 
 def _shape(expr: exp.Expression) -> str:
@@ -133,14 +143,16 @@ def _bound(expr: exp.Expression, read: str, op: str) -> date | None:
 
 
 def _window(query: exp.Select, column: str, read: str, start: date | None, end: date | None, *,
-            date_only: bool, sqlite_text: bool) -> str:
+            date_only: bool, sqlite_text: bool, verified_filters: set[str]) -> str:
     """每个日期谓词都必须成立。OR、NOT、移动日期、额外收窄日期的条件均不能充当边界。"""
     where = query.args.get("where")
     lower = upper = None
     hint = f"请用业务日期列「{column}」筛选 {start or '不限'} 至 {end or '不限'}（含首尾），不要改查最新日期。"
     for cond in _conjuncts(where.this if where else None):
-        if not any(name_key(c.name) == column for c in cond.find_all(exp.Column)) and not sql_semantics._window_like(cond):
-            continue
+        if not any(name_key(c.name) == column for c in cond.find_all(exp.Column)):
+            # A business identifier can look like a year. Only exempt the exact compiled object condition.
+            if not sql_semantics._window_like(cond) or sql_semantics._fingerprint(cond) in verified_filters:
+                continue
         parsed = coverage._condition(cond)
         if not parsed or cond.args.get("symmetric"):
             return "日期条件请使用 AND 连接的明确上下界或 BETWEEN。" + hint
@@ -277,22 +289,66 @@ def sqlite_day_query(sql: str, query: exp.Expression | None, column: str | None,
     return sql
 
 
+def _rollup_date(inner: exp.Select, field: str) -> bool:
+    """The final rollup must project its own day, with adjustments joined for that same day."""
+    source = inner.args.get("from_")
+    columns = [c.unalias() for c in inner.expressions if name_key(c.alias_or_name) == field]
+    if (not source or not isinstance(source.this, exp.Table) or any(c.is_star for c in inner.expressions)
+            or len(columns) != 1 or not isinstance(columns[0], exp.Column) or name_key(columns[0].name) != field):
+        return False
+    owner = name_key(source.this.alias_or_name)
+    joins = inner.args.get("joins") or []
+    if (joins or columns[0].table) and name_key(columns[0].table) != owner:
+        return False
+    for join in joins:
+        peer = name_key(join.this.alias_or_name)
+        if not isinstance(join.this, exp.Table) or not peer or peer == owner:
+            return False
+        same_day = False
+        for condition in _conjuncts(join.args.get("on")):
+            if (not isinstance(condition, exp.EQ) or not isinstance(condition.left, exp.Column)
+                    or not isinstance(condition.right, exp.Column)
+                    or {name_key(condition.left.table), name_key(condition.right.table)} != {peer, owner}):
+                return False
+            names = {name_key(condition.left.name), name_key(condition.right.name)}
+            if names == {field}:
+                same_day = True
+            elif field in names or sql_semantics._window_like(condition):
+                return False
+        if not same_day:
+            return False
+    # Only the column equalities verified above are exempt from the extra-window check.
+    if joins:
+        inner = inner.copy()
+        inner.set("joins", None)
+    return not sql_semantics._window_like(inner)
+
+
 def _template_scope(query: exp.Select, source: exp.Table, column: str) -> str:
     """登记指标可以关联维表或预聚合明细。时间筛选和分桶必须都落在最外层事实表。"""
     owner, _, field = column.rpartition(".")
     alias = name_key(source.alias_or_name)
-    if not owner or name_key(owner) != alias or not field:
+    # The modeling compiler aggregates a single final CTE with an unqualified date column.
+    # Its output must project that column exactly once. A join still requires an explicit owner.
+    ctes = query.ctes
+    projections = [cte for cte in ctes if name_key(cte.alias_or_name) == name_key(source.name)]
+    rollup = projections[0] if projections else None
+    if rollup and (len(projections) != 1 or rollup is not ctes[-1] or query.args.get("joins")
+                   or len(source.parts) != 1 or rollup.alias_column_names):
+        return _COMPLEX
+    if (not owner and not rollup) or (owner and name_key(owner) != alias) or not field:
         return "跨表指标请在业务日期列中明确指定主表别名。"
     with_clause = query.args.get("with_")
-    if len(list(query.find_all(exp.Select))) != 1 + len(query.ctes):
+    if len(list(query.find_all(exp.Select))) != 1 + len(ctes):
         return _COMPLEX
     if with_clause:
         if with_clause.args.get("recursive") or len(list(query.find_all(exp.With))) != 1:
             return _COMPLEX
         for cte in with_clause.expressions:
             inner = cte.this
-            if (name_key(cte.alias_or_name) == name_key(source.name) or not isinstance(inner, exp.Select)
-                    or inner.args.get("limit") or sql_semantics._window_like(inner) or sql_semantics._now_based(inner)):
+            if (not isinstance(inner, exp.Select) or inner.args.get("limit") or sql_semantics._now_based(inner)
+                    or (cte is rollup and not _rollup_date(inner, field))
+                    or (cte is not rollup and sql_semantics._window_like(inner))):
                 return "指标模板的关联数据不能另外限定统计期或截取部分记录。"
     for join in query.args.get("joins") or []:
         if not isinstance(join.this, exp.Table) or name_key(join.this.alias_or_name) == alias:
@@ -305,13 +361,14 @@ def _template_scope(query: exp.Select, source: exp.Table, column: str) -> str:
                     or any(name_key(c.name) == field for c in cond.find_all(exp.Column))):
                 return "指标模板的关联条件不能额外限制统计期。"
     for part in [*query.expressions, query.args.get("where"), query.args.get("group")]:
-        if part and any(name_key(c.name) == field and name_key(c.table) != alias for c in part.find_all(exp.Column)):
+        if part and any(name_key(c.name) == field and name_key(c.table) != alias and not (rollup and not c.table)
+                        for c in part.find_all(exp.Column)):
             return "日期筛选和统计分组必须使用指标登记的主表业务日期列。"
     return ""
 
 
 def _check(query: exp.Select, read: str, column: str, start: date | None, end: date | None, grain: str | None,
-           schema_cache: Mapping | None, *, registered_template: bool) -> str:
+           schema_cache: Mapping | None, *, registered_template: bool, verified_filters: set[str]) -> str:
     source = query.args.get("from_")
     if (not source or not isinstance(source.this, exp.Table) or not isinstance(source.this.this, exp.Identifier)
             or query.find(exp.TableSample, exp.Subquery, exp.Window, exp.Having, exp.Offset, exp.Qualify, exp.SetOperation)):
@@ -334,7 +391,8 @@ def _check(query: exp.Select, read: str, column: str, start: date | None, end: d
     date_only = _date_only(source.this, column, read, schema_cache)
     if start or end:
         if problem := _window(query, column, read, start, end, date_only=date_only,
-                              sqlite_text=read == "sqlite" and schema_cache is not None):
+                              sqlite_text=read == "sqlite" and schema_cache is not None,
+                              verified_filters=verified_filters):
             return problem
         for item in query.expressions:
             conditional_time = any(name_key(c.name) == column for cond in item.find_all(exp.If, exp.Filter, exp.Case)
@@ -346,9 +404,9 @@ def _check(query: exp.Select, read: str, column: str, start: date | None, end: d
 
 def period_mismatch(sql: str, *, dialect: str, date_column: str | None, start: str | None,
                     end: str | None, grain: str | None, schema_cache: Mapping | None = None,
-                    registered_template: bool = False) -> str:
+                    registered_template: bool = False, filter_predicates: Sequence[str] = ()) -> str:
     """对照问题的闭区间和时间分组。空串表示匹配，其他返回值是给调用方的修正说明。"""
-    if not (start or end or grain):
+    if not (start or end or grain or filter_predicates):
         return ""
     if date_column is not None and not isinstance(date_column, str):
         return "业务日期列配置无效，请明确业务日期列。"
@@ -360,11 +418,21 @@ def period_mismatch(sql: str, *, dialect: str, date_column: str | None, start: s
         query = coverage._parse(sql, read)
         if not isinstance(query, exp.Select):
             return _COMPLEX
+        verified_filters = set()
+        if filter_predicates:
+            # A slot inside a LEFT JOIN, CASE or one branch of an OR need not restrict fact rows.
+            # Match the compiler's resolved columns and values, never the original business alias.
+            where = query.args.get("where")
+            conditions = {sql_semantics._fingerprint(c) for c in _conjuncts(where.this if where else None)}
+            verified_filters = {sql_semantics._fingerprint(sqlglot.parse_one(p, read=read)) for p in filter_predicates}
+            if not verified_filters.issubset(conditions):
+                return _MISSING_FILTER
         first = date.fromisoformat(start) if start else None
         last = date.fromisoformat(end) if end else None
         if first and last and first > last:
             return "日期范围无效，起始日不能晚于结束日。"
         column = name_key((date_column or "").strip())
-        return _check(query, read, column, first, last, grain, schema_cache, registered_template=registered_template)
+        return _check(query, read, column, first, last, grain, schema_cache, registered_template=registered_template,
+                      verified_filters=verified_filters)
     except (ValueError, sqlglot.errors.SqlglotError, RecursionError):
         return "无法解析日期条件，请检查日期和 SQL 写法，使用 YYYY-MM-DD 的起止日期。"

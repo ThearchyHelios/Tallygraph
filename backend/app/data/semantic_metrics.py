@@ -1585,12 +1585,23 @@ def _dimension_entities(
     return resolved
 
 
+def _outer_aggregation(template: str, expression: str) -> bool:
+    """A slot-free base SELECT can receive filters from a separate aggregation."""
+    return bool(expression and not expression.startswith("[多表模板]") and not _SLOT_TOKEN_RE.search(template))
+
+
+def supports_dimension_filters(metric: SemanticMetric) -> bool:
+    template = metric.sql_template or ""
+    return (metric.calc_mode != "sql_template" or _outer_aggregation(template, metric.sql_expression or "")
+            or bool(_WHERE_SLOT_RE.search(template) or _AND_WHERE_SLOT_RE.search(template)))
+
+
 def supports_period_order(metric: SemanticMetric) -> bool:
     """A custom grouped template must expose an ordering slot for bounded history."""
     template = metric.sql_template or ""
     if metric.calc_mode != "sql_template" or not template:
         return True
-    if metric.sql_expression and not metric.sql_expression.startswith("[多表模板]") and not _SLOT_TOKEN_RE.search(template):
+    if _outer_aggregation(template, metric.sql_expression or ""):
         return True
     return bool(_ORDER_BY_SLOT_RE.search(template))
 
@@ -1611,10 +1622,11 @@ def compile_metric_sql(
     include_text_timestamps: bool = False,
     latest_periods_first: bool = False,
     monitoring_series: bool = False,
+    filter_predicates: list[str] | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
     """把语义指标卡片（单表表达式或多表参数化 SQL 模板）与动态查询条件编译为单条确定性只读 SELECT 语句。
 
-    返回 (sql, entity_alignments)。
+    返回 (sql, entity_alignments)。调用方可用 filter_predicates 核对维度条件是否在最终查询中生效。
     """
     m = (
         {
@@ -1797,6 +1809,8 @@ def compile_metric_sql(
         else:
             in_list = ", ".join(_sql_literal(x, dialect=kind) for x in resolved_vals)
             where_parts.append(f"{q_col} IN ({in_list})")
+        if filter_predicates is not None:
+            filter_predicates.append(where_parts[-1])
 
     # Monitoring reads the first out-of-budget row to distinguish an exact fit
     # from a truncated set. Interactive metrics retain their own strict cap.
@@ -1807,12 +1821,7 @@ def compile_metric_sql(
 
     if calc_mode == "sql_template" and sql_template:
         slots_used = {tok.group(1).strip().lower() for tok in _SLOT_TOKEN_RE.finditer(sql_template)}
-        uses_outer_wrapper = (
-            not slots_used
-            and bool(sql_expr)
-            and not sql_expr.startswith("[多表模板]")
-        )
-        if uses_outer_wrapper:
+        if _outer_aggregation(sql_template, sql_expr):
             with_prefix, main_select = _split_top_level_with_clause(sql_template)
             select_parts = [*dim_selects, f"({sql_expr}) AS {metric_col_alias}"]
             # 子查询别名不写 AS，兼容 Oracle（Oracle 表或子查询别名写 AS 会报 ORA-00933）

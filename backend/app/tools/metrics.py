@@ -156,6 +156,13 @@ async def run_metric_query(
 
             if unrequested_filter(filters, ctx.run_options.get("metric_question", "")):
                 return "查询失败：请勿添加用户没有指定的筛选条件。需要按业务名称筛选时请使用用户原话。"
+        check_template = bool(scope and row.calc_mode == "sql_template")
+        if check_template:
+            from app.chat.query_period import template_filters_problem
+
+            if issue := template_filters_problem(row, filters):
+                return f"查询失败：{issue}"
+        predicates: list[str] = []
         entities = await list_entities(session)
         try:
             sql, alignments = compile_metric_sql(
@@ -169,19 +176,21 @@ async def run_metric_query(
                 time_grain=time_grain,
                 group_by=group_by or [],
                 filters=filters or {},
+                filter_predicates=predicates if check_template else None,
                 compare_mode=compare_mode,
                 limit=limit,
             )
         except MetricInvalid as exc:
             return f"查询失败：{exc}"
 
-        if scope and row.calc_mode == "sql_template":
+        if check_template:
             # A template can ignore the injected dates or group slots. Validate its
             # compiled SELECT before attesting to the requested interval.
             from app.chat.query_period import period_mismatch
 
             issue = period_mismatch(sql, dialect=ds.kind, date_column=row.date_column, registered_template=True,
                                     schema_cache=ds.schema_cache or {},
+                                    filter_predicates=predicates,
                                     start=scope["start"], end=scope["end"], grain=scope["grain"])
             if issue:
                 return f"查询失败：无法验证指标模板的业务范围。{issue}"
