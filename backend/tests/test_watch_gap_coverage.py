@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import closing
 from datetime import timedelta
 import sqlite3
 
@@ -22,7 +23,7 @@ D = "2026-12-02"
 
 def add_third_low_period(case):
     # Continue the 11/29 and 11/30 losses with a third 112/180 reading from production + scrap.
-    with sqlite3.connect(case.path) as src:
+    with closing(sqlite3.connect(case.path)) as src, src:
         src.executemany("INSERT INTO mfg_shift_prod VALUES (?,?,?,?,?,?,?,?,?,?)", [
             ("PA", C, "F01", "L01", "DAY", C + " 08:00:00+08:00", C + " 20:00:00+08:00", 66., 150., 180.),
             ("PB", C, "F01", "L01", "NIGHT", C + " 20:00:00+08:00", D + " 07:30:00+08:00", 50., 150., 180.),

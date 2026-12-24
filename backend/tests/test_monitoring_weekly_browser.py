@@ -48,7 +48,8 @@ async def test_weekly_last_page_and_download(watch_case, tmp_path, monkeypatch):
         async with SessionLocal() as session:
             before = await session.get(MetricIncident, first.id)
         assert before.resolution_state == "rejected" and before.latest_period == first.latest_period
-        add_third_low_period(watch_case)
+        # Let pending browser reads release their SQLite locks during the write.
+        await asyncio.to_thread(add_third_low_period, watch_case)
         await watch_case.tick("2026-12-02", 14)
         async with SessionLocal() as session:
             after = await session.get(MetricIncident, first.id)
