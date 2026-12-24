@@ -17,6 +17,8 @@ import {
 } from 'lucide-react'
 import clsx from 'clsx'
 import { monitoringApi } from '../../api/monitoring'
+import { ApiError } from '../../api/http'
+import { useWatchSections, WatchSectionStatus } from './WatchDetailSection'
 import { periodLabel, scheduleFor, watchExample } from './metricRules'
 import { buildDraftConfigFromForm, defaultsFor, hasSecondThreshold, isRange, usesRoster, watchForm, watchFormError, type WatchFormState } from './watchForm'
 import { getWatchDefinition, type WatchDefinition } from '../../api/watchDefinition'
@@ -32,9 +34,7 @@ import { baselines, WatchSummary, conditionText } from './WatchSummary'
 import type {
   ActivationReview,
   MetricMonitoringContext,
-  MonitoringObservation,
   MonitoringWatch,
-  MonitoringWatchVersion,
   NLWatchParseResult,
   WatchDraftFromCheckResult,
   WatchDraftPreviewResult,
@@ -133,11 +133,16 @@ export function MonitoringWatchesPage() {
 
   // Inspector state for selected watch
   const [detail, setDetail] = useState<MonitoringWatch | null>(null)
-  const [versions, setVersions] = useState<MonitoringWatchVersion[]>([])
-  const [observations, setObservations] = useState<MonitoringObservation[]>([])
-  const [health, setHealth] = useState<WatchHealth | null>(null)
+  const [detailFailure, setDetailFailure] = useState('')
+  const sections = useWatchSections(detail)
+  const versions = sections.versions.data
+  const observations = sections.observations.data
+  const health = sections.health.data
   const [detailTab, setDetailTab] = useState<'overview' | 'versions' | 'observations'>('overview')
-  const [checkPeriod, setCheckPeriod] = useState('')
+  // A late suggestion cannot replace a date the operator has already entered or cleared.
+  const [enteredPeriod, setEnteredPeriod] = useState<string | null>(null)
+  const checkPeriod = enteredPeriod ?? sections.period.data?.date_range?.suggested_target_period ??
+    (sections.period.loading || sections.period.failed ? '' : detail?.watermark_period ?? '')
   const [activation, setActivation] = useState<{watch: MonitoringWatch; review: ActivationReview; reason: string}>()
   const [busyAction, setBusyAction] = useState<string | null>(null)
 
@@ -180,7 +185,8 @@ export function MonitoringWatchesPage() {
     setSelectedWatchId(id)
     setDetail(null)
     setDetailTab('overview')
-    setCheckPeriod('')
+    setDetailFailure('')
+    setEnteredPeriod(null)
   }, [])
 
   const loadList = useCallback(async (cursor?: string) => {
@@ -192,13 +198,13 @@ export function MonitoringWatchesPage() {
       if (sequence !== listSequence.current) return
       setWatches(prev => cursor ? Array.from(new Map([...prev, ...page.items].map(w => [w.id, w])).values()) : page.items)
       setNextCursor(page.next_cursor ?? null)
+      // A direct link may point beyond the first page. Only the task endpoint
+      // decides if a selected watch is available to this user.
       if (!cursor && !activeWatch.current && page.items.length) selectWatch(page.items[0].id)
-      if (!cursor && !page.items.length) selectWatch(null)
     } catch (e) {
       if (sequence !== listSequence.current) return
       if (!cursor) {
         setListFailed(true)
-        selectWatch(null)
         setNextCursor(null)
         setWatches([])
       } else {
@@ -213,6 +219,7 @@ export function MonitoringWatchesPage() {
     if (state === activeFilter.current) return
     activeFilter.current = state
     setStateFilter(state)
+    if (searchParams.has('watch')) setSearchParams({}, {replace: true})
     selectWatch(null)
     setWatches([])
     setNextCursor(null)
@@ -222,35 +229,22 @@ export function MonitoringWatchesPage() {
   const loadDetail = useCallback(async (wid: string) => {
     if (wid !== activeWatch.current) return
     const sequence = ++detailSequence.current
+    setDetailFailure('')
     try {
-      const [d, v, o, h, ctx] = await Promise.all([
-        monitoringApi.getWatch(wid),
-        monitoringApi.listWatchVersions(wid),
-        monitoringApi.listWatchObservations(wid, { limit: 40 }),
-        monitoringApi.getWatchHealth(wid),
-        monitoringApi.getWatchContext(wid).catch(() => null),
-      ])
+      const d = await monitoringApi.getWatch(wid, {timeoutMs: 15000})
       if (sequence !== detailSequence.current) return
+      if (d.id !== wid) throw new Error('监控任务已变化')
       if (activeFilter.current && d.state !== activeFilter.current) {
         selectWatch(null)
         return
       }
       setDetail(d)
       setWatches(rows => rows.map(row => row.id === d.id ? d : row))
-      setVersions(v.items)
-      setObservations(o.items)
-      setHealth(h)
-      if (ctx?.date_range?.suggested_target_period) {
-        setCheckPeriod(ctx.date_range.suggested_target_period)
-      } else if (d.watermark_period) {
-        setCheckPeriod(d.watermark_period)
-      } else {
-        setCheckPeriod('')
-      }
     } catch (e) {
       if (sequence !== detailSequence.current) return
-      selectWatch(null)
-      toast.error(e)
+      setDetail(null)
+      setDetailFailure(e instanceof ApiError && [403, 404].includes(e.status)
+        ? '这条监控已不可用或你没有查看权限。' : '暂时无法加载监控详情。')
     }
   }, [selectWatch])
 
@@ -262,6 +256,27 @@ export function MonitoringWatchesPage() {
   useEffect(() => {
     if (selectedWatchId) void loadDetail(selectedWatchId)
   }, [selectedWatchId, loadDetail])
+
+  // Keep explicit row choices in browser history. A bare list URL returns to
+  // its first row. Loading another page must leave the user's selection alone.
+  const linkedWatch = searchParams.get('watch')
+  const lastLink = useRef(linkedWatch)
+  useEffect(() => {
+    if (lastLink.current === linkedWatch) return
+    lastLink.current = linkedWatch
+    if (linkedWatch && activeFilter.current && !watches.some(w => w.id === linkedWatch)) {
+      activeFilter.current = ''
+      setStateFilter('')
+      void loadList()
+    }
+    selectWatch(linkedWatch || watches[0]?.id || null)
+  }, [linkedWatch, watches, selectWatch, loadList])
+
+  const chooseRow = (id: string) => {
+    if (id === activeWatch.current && (detailFailure || sections.unavailable)) void loadDetail(id)
+    selectWatch(id)
+    if (id !== linkedWatch) setSearchParams({watch: id})
+  }
 
   const resetEditor = useCallback(() => {
     opening.current++
@@ -508,11 +523,13 @@ export function MonitoringWatchesPage() {
         activeFilter.current = ''
         setStateFilter('')
       }
+      const reloading = activeWatch.current === saved.id
       selectWatch(saved.id)
+      if (linkedWatch !== saved.id) setSearchParams({watch: saved.id}, {replace: true})
       setDetailTab('overview')
       // Updating a loaded row must not move an older watch off the user's page.
       if (outsideFilter || !watches.some(w => w.id === saved.id)) await loadList()
-      await loadDetail(saved.id)
+      if (reloading) await loadDetail(saved.id)
     } catch (e) {
       toast.error(e)
     } finally {
@@ -659,10 +676,10 @@ export function MonitoringWatchesPage() {
                   key={w.id}
                   type="button"
                   aria-pressed={selectedWatchId === w.id}
-                  onClick={() => selectWatch(w.id)}
+                  onClick={() => chooseRow(w.id)}
                   className={clsx(
                     'block w-full px-4 py-3 text-left transition-colors',
-                    selectedWatchId === w.id ? 'bg-hover/80' : 'hover:bg-hover/40',
+                    selectedWatchId === w.id ? 'bg-accent-soft shadow-[inset_3px_0_var(--accent)]' : 'hover:bg-hover/40',
                   )}
                 >
                   <div className="flex items-center justify-between gap-2">
@@ -684,7 +701,16 @@ export function MonitoringWatchesPage() {
 
         {/* Right Detail Inspector */}
         <section className="min-w-0">
-          {!detail || detail.id !== selectedWatchId ? (
+          {selectedWatchId && (detailFailure || sections.unavailable) ? (
+            <div role="alert" className="flex flex-wrap items-center gap-3 rounded-xl border bg-panel p-5 text-sm">
+              {detailFailure || '这条监控已不可用或你没有查看权限。'}
+              <button type="button" className="btn btn-sm" onClick={() => void loadDetail(selectedWatchId)}>重新加载详情</button>
+            </div>
+          ) : selectedWatchId && (!detail || detail.id !== selectedWatchId) ? (
+            <div role="status" className="flex items-center gap-2 rounded-xl border bg-panel p-5 text-sm text-dim">
+              <Spinner size={14}/>正在加载监控详情…
+            </div>
+          ) : !detail ? (
             <div className="flex h-64 items-center justify-center rounded-xl border bg-panel text-xs text-faint">
               请选择左侧监控任务查看配置、健康状态、历史版本与观察记录
             </div>
@@ -803,17 +829,19 @@ export function MonitoringWatchesPage() {
                       type="text"
                       className="field h-7 w-36 text-xs mono"
                       value={checkPeriod}
-                      onChange={(e) => setCheckPeriod(e.target.value)}
+                      aria-label="手动检查周期"
+                      onChange={(e) => setEnteredPeriod(e.target.value)}
                       placeholder={periodLabel((detail.active_version_detail ?? detail.latest_version_detail)?.grain)}
                     />
                     <button
                       type="button"
                       className="btn btn-xs btn-primary"
-                      disabled={busyAction === 'check'}
+                      disabled={busyAction === 'check' || ((sections.period.loading || sections.period.failed) && !checkPeriod.trim())}
                       onClick={() => void handleManualCheck(detail)}
                     >
                       {busyAction === 'check' ? '检查中…' : '立即检查并归因'}
                     </button>
+                    <WatchSectionStatus title="建议检查周期" section={sections.period}/>
                     <span className="text-2xs text-faint">{detail.state !== 'active' ? '当前状态不发送外部通知。' :
                       detail.active_version_detail?.notifications?.length ? '已配置通知渠道，实际送达取决于通知服务。' : '未配置外部通知渠道，请在「待处理」中查看。'}</span>
                   </div>
@@ -824,8 +852,8 @@ export function MonitoringWatchesPage() {
               <div className="flex gap-1 border-b px-5">
                 {[
                   { k: 'overview', l: '生效规则与健康状态' },
-                  { k: 'versions', l: `版本记录 (${versions.length})` },
-                  { k: 'observations', l: `历史观察记录 (${observations.length})` },
+                  { k: 'versions', l: `版本记录 (${versions?.length ?? (sections.versions.failed ? '读取失败' : '…')})` },
+                  { k: 'observations', l: `历史观察记录 (${observations?.length ?? (sections.observations.failed ? '读取失败' : '…')})` },
                 ].map((t) => (
                   <button
                     key={t.k}
@@ -846,6 +874,7 @@ export function MonitoringWatchesPage() {
                 {detailTab === 'overview' && (
                   <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
                     <WatchSummary watch={detail} metric={metricFor(detail)} advanced={advanced} />
+                    <WatchSectionStatus title="健康状态" section={sections.health}/>
 
                     {health && (
                       <div className="rounded-lg border bg-elev/40 p-3.5 text-xs">
@@ -886,7 +915,7 @@ export function MonitoringWatchesPage() {
 
                 {detailTab === 'versions' && (
                   <div className="flex flex-col gap-2.5">
-                    {versions.length === 0 ? (
+                    {!versions ? <WatchSectionStatus title="版本记录" section={sections.versions}/> : versions.length === 0 ? (
                       <div className="py-8 text-center text-xs text-faint">尚未保存过配置版本</div>
                     ) : (
                       versions.map((v) => (
@@ -960,7 +989,7 @@ export function MonitoringWatchesPage() {
 
                 {detailTab === 'observations' && (
                   <div className="overflow-x-auto">
-                    {observations.length === 0 ? (
+                    {!observations ? <WatchSectionStatus title="历史观察记录" section={sections.observations}/> : observations.length === 0 ? (
                       <div className="py-8 text-center text-xs text-faint">尚无检查观察记录</div>
                     ) : (
                       <table className="w-full border-collapse text-left text-xs tnum">

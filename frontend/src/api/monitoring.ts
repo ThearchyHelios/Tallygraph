@@ -1,4 +1,4 @@
-import { actorHeader, del, get, patch, post, request } from './http'
+import { actorHeader, del, get, patch, post, request, type RequestOptions } from './http'
 
 // ---------------------------------------------------------------------------
 // Shared Types (aligned with backend/app/api/monitoring.py)
@@ -1047,14 +1047,15 @@ export const monitoringApi = {
   // Watches
   listWatches: (params?: { metric_key?: string; state?: string; limit?: number; cursor?: string }) =>
     get<{ items: MonitoringWatch[]; has_more: boolean; next_cursor?: string | null }>(`/monitoring/watches${qs(params ?? {})}`),
-  getWatch: (watchId: string) => get<MonitoringWatch>(`/monitoring/watches/${encodeURIComponent(watchId)}`),
+  getWatch: (watchId: string, options?: RequestOptions) =>
+    get<MonitoringWatch>(`/monitoring/watches/${encodeURIComponent(watchId)}`, options),
   getMetricContext: (metricKey: string, search?: string) =>
     get<MetricMonitoringContext>(
       `/monitoring/metrics/${encodeURIComponent(metricKey)}/context${qs({ search })}`,
     ),
-  getWatchContext: (watchId: string, search?: string) =>
+  getWatchContext: (watchId: string, search?: string, options?: RequestOptions) =>
     get<MetricMonitoringContext>(
-      `/monitoring/watches/${encodeURIComponent(watchId)}/context${qs({ search })}`,
+      `/monitoring/watches/${encodeURIComponent(watchId)}/context${qs({ search })}`, options,
     ),
   parseNLWatch: (prompt: string, preferred_metric_key?: string, definition_ref?: string) =>
     post<NLWatchParseResult>('/monitoring/watches/parse-nl', { prompt, preferred_metric_key, definition_ref }),
@@ -1078,9 +1079,9 @@ export const monitoringApi = {
   ) => patch<MonitoringWatch>(`/monitoring/watches/${encodeURIComponent(watchId)}`, body),
   validateWatch: (watchId: string, config?: Record<string, unknown>) =>
     post<WatchDraftPreviewResult>(`/monitoring/watches/${encodeURIComponent(watchId)}/validate`, { config }),
-  listWatchVersions: (watchId: string) =>
+  listWatchVersions: (watchId: string, options?: RequestOptions) =>
     get<{ watch_id: string; items: MonitoringWatchVersion[] }>(
-      `/monitoring/watches/${encodeURIComponent(watchId)}/versions`,
+      `/monitoring/watches/${encodeURIComponent(watchId)}/versions`, options,
     ),
   createWatchVersion: (
     watchId: string,
@@ -1113,12 +1114,12 @@ export const monitoringApi = {
       override_target?: Record<string, unknown>
     },
   ) => post<WatchReplayResult>(`/monitoring/watches/${encodeURIComponent(watchId)}/replay`, body),
-  listWatchObservations: (watchId: string, params?: { include_superseded?: boolean; gate_status?: string; limit?: number }) =>
+  listWatchObservations: (watchId: string, params?: { include_superseded?: boolean; gate_status?: string; limit?: number }, options?: RequestOptions) =>
     get<{ items: MonitoringObservation[]; has_more: boolean }>(
-      `/monitoring/watches/${encodeURIComponent(watchId)}/observations${qs(params ?? {})}`,
+      `/monitoring/watches/${encodeURIComponent(watchId)}/observations${qs(params ?? {})}`, options,
     ),
-  getWatchHealth: (watchId: string) =>
-    get<WatchHealth>(`/monitoring/watches/${encodeURIComponent(watchId)}/health`),
+  getWatchHealth: (watchId: string, options?: RequestOptions) =>
+    get<WatchHealth>(`/monitoring/watches/${encodeURIComponent(watchId)}/health`, options),
 
   // Incidents & Reviews
   listIncidents: (params?: {

@@ -3,6 +3,7 @@ import {join} from 'node:path'
 import {chromium} from '../frontend/node_modules/playwright-core/index.mjs'
 import {resolveChrome} from './lib/env.mjs'
 import {checkWatchAccess} from './check-watch-access.mjs'
+import {checkWatchInspector} from './check-watch-inspector.mjs'
 
 const [port, out, scene, title] = process.argv.slice(2)
 assert.match(port, /^\d+$/)
@@ -30,6 +31,8 @@ try {
   await heading('53').waitFor()
   assert.equal(await rows.count(), 50)
   assert.equal(await rows.filter({hasText: name('54')}).count(), 0)
+
+  await checkWatchInspector({browser, page, base, out, password, title, rows, errors})
 
   // Return the previous selection only after the new one is visible.
   const held = new Promise(resolve => { release = resolve })

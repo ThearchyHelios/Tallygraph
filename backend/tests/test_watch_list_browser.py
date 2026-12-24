@@ -33,10 +33,15 @@ async def test_watch_list_in_browser(iso_env, scene, monkeypatch):
     out = Path(os.getenv("AGENTLAB_MODELING_OUT", tmp)) / "watch-list" / scene[0]
     out.mkdir(exist_ok=True, parents=True)
     password = uuid4().hex
-    admin = await auth_env.turn_on_local(admin="editor", password=uuid4().hex)
+    admin = await auth_env.turn_on_local(admin="editor", password=password)
     try:
         await auth_env.make_user("reader", "user", password=password)
         await auth_env.make_user("observer", "user", password=password)
+        # Keep all watches in draft so the list and filter assertions still cover the same 53 rows.
+        path = "/api/monitoring/watches/rule-50"
+        revision = (await admin.get(path)).json()["revision"]
+        version = await admin.post(path + "/versions", json={"expected_revision": revision})
+        assert version.is_success and version.json()["version"] == 1, version.text
         monkeypatch.setenv("AGENTLAB_WATCH_LOGIN", password)
         await _run_browser(out, scene[0], scene[1], script="check-watch-list.mjs")
     finally:
