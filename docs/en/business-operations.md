@@ -47,6 +47,14 @@ Search by business name or alias in Metrics. Compare uses, exceptions, source, v
 
 Compare two namesakes, propose a change and switch to a reviewer. Opening a stale link should request a fresh selection. The previous definitions route is still available.
 
+### Browse the metric tree and check relationships
+
+Open the tree in the metric directory or metric management. Browse by relationship to see confirmed or verified factors. Browse by source to find metrics and workflow cards together. The tree groups items by source when no relationships are visible. Expand the tree on a small screen. Searching for a child keeps its parent paths visible.
+
+For example, receipts can be the numerator of receipts per customer and the denominator of orders per hundred currency units received. Both paths mark the metric as shared and open the same card. It counts once. Check which calculations use it before making changes. Upstream drivers describe associations. Leads and lags are relative to the metric you opened.
+
+Tree navigation changes the cards in view. To compare two definitions, select each card and check the names, sources and versions in your selection. Maintainers can run a trial from the original card. Check the result again after changing dates, grouping or the metric version. Proposed relationships require review. Readers can see a relationship only when both endpoints are active and authorized.
+
 ### Identifying the source of a metric
 
 The directory and new question records distinguish independently maintained metrics, modeling publications and workflow measures. A release can be published or governed. Legacy releases may have an unknown level. Equal names do not imply equivalent rules. A workflow card can supply several measures to the authorized directory.
@@ -197,6 +205,8 @@ Replay the active and proposed versions over the same dates and objects in full 
 ### Find older watches and retain the selected record
 
 Load older items in My watches. Switching filters clears stale details, and late responses cannot replace a more recent selection. Retail, subscriptions and support each exercise fifty-three accessible watches created at the same instant and an inaccessible one. Checks cover empty results, editing across pages and the selected row after a save.
+
+Click a task or metric name on the left to open its configuration. Back, forward and refresh restore the linked selection. Health, versions, observations and suggested periods load separately. Retry a failed section in place. A late suggestion preserves a date you entered or cleared. If the task itself fails to load, select that row again or retry. Check access and the link if the task is unavailable.
 
 
 ## Incident follow-up and organization settings

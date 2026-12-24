@@ -158,6 +158,9 @@ jobs:
       - name: Run static & runtime unit checks (tokens, copy, trace, decode)
         run: node scripts/check-all.mjs tokens copy trace decode
 
+      - name: Verify shared metric relationships and source grouping
+        run: node --test scripts/test-metric-hierarchy.mjs
+
       - name: Install locked backend dependencies for the isolated browser fixtures
         run: |
           python -m pip install --no-deps -r backend/requirements.lock
