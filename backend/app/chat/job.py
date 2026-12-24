@@ -543,7 +543,7 @@ class ChatTurnExecution(runtime.JobRun):
                 self.request = {**self.request, BINDINGS: locked}
                 await self._job(request=self.request)
             if driver.question_scope:
-                public = {k: v for k, v in driver.question_scope.items() if k not in ("metric_key", "metric_id", "metric_filters", "metric_filter_labels")}
+                public = {k: v for k, v in driver.question_scope.items() if k not in ("metric_key", "metric_id", "metric_filters", "metric_filter_labels", "metric_group")}
                 if driver.question_scope.get("metric_filters"):
                     from app.chat.object_filters import display_names
 
@@ -617,6 +617,19 @@ class ChatTurnExecution(runtime.JobRun):
         await ChatDriver.drive(driver)
         return True
 
+    async def _use_scope(self, driver, subject, scope, error):
+        if error:
+            options = subject.period.options if error == subject.period.reason else (
+                subject.options if subject.object_term else ())
+            if options:
+                await self._remember_choices(driver, subject)
+            driver.turn.path = "asked"
+            driver.turn.asked = {"question": error, "options": list(options)}
+            return True
+        driver.subject, driver.question_scope, driver.period = subject, scope, subject.period
+        await self._remember_choices(driver, subject)
+        return False
+
     async def _needs_choice(self, driver: ChatDriver) -> bool:
         from dataclasses import replace
         from app.chat import intent, metric_choice
@@ -633,17 +646,7 @@ class ChatTurnExecution(runtime.JobRun):
 
                 subject, scope, error = await resolve(session, subject, driver.datasource_ids,
                                                       self.request.get("anchor_ms"), reading=driver.reading)
-                if error:
-                    options = subject.period.options if error == subject.period.reason else (
-                        subject.options if subject.object_term else ())
-                    if options:
-                        await self._remember_choices(driver, subject)
-                    driver.turn.path = "asked"
-                    driver.turn.asked = {"question": error, "options": list(options)}
-                    return True
-                driver.subject, driver.question_scope, driver.period = subject, scope, subject.period
-                await self._remember_choices(driver, subject)
-                return False
+                return await self._use_scope(driver, subject, scope, error)
             investigation = metric_choice.investigation_lookup(subject.question, choice)
             subject = await meaning.calendar_subject(
                 session, subject, choice, self.request.get("anchor_ms"), initial=not self.request.get("business"), investigation=bool(investigation))
@@ -658,6 +661,12 @@ class ChatTurnExecution(runtime.JobRun):
                 p = subject.period
                 driver.subject, driver.period, driver.question_scope = subject, p, meaning.bounds(p)
                 has_context = p.reason or driver.question_scope or p.grain or subject.selected or subject.candidates
+            if choice.metric and not investigation:
+                from app.chat import intent_breakdown
+
+                grouped = await intent_breakdown.resolve(session, subject, choice, driver.reading)
+                if grouped:
+                    return await self._use_scope(driver, *grouped)
             pair = None
             if choice.metric and subject.calendar_day and subject.intent_kind == "compare":
                 from datetime import date

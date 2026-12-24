@@ -744,6 +744,12 @@ def _make_query_tool(source: Any, ctx: ToolContext, *, fixed: bool = False,
                             message="；".join(g["message"] for g in gaps))
         if outside and (unchecked := _unchecked_tables(sql, source, outside)):
             payload["unchecked_tables"] = unchecked
+        group_evidence = {}
+        if compiled and scope and scope.get("metric_group"):
+            from app.chat.intent_breakdown import present
+
+            payload, group_evidence = await present(
+                ctx, payload, scope, masked=bool(masked_now or masked_whole or masked_cells), known=known)
         # 表结构快照：这次查询时数据源的结构冻结下来，报告里写的表名、字段名按它核对。事后数据源
         # 重新探查、改了结构，已经跑完的运行核对的还是当时那一份。上传源冻结的是绑定快照里那份
         if schema := await _store_schema(source, ctx, catalog=catalog):
@@ -769,7 +775,7 @@ def _make_query_tool(source: Any, ctx: ToolContext, *, fixed: bool = False,
             # 那些字，实际语句（payload["sql"]）本身在快照里。没有参数的查询不写这一项，快照和原来一字不差
             # 以及（K04，ledger/bindings）绑定材料：这条 SQL 是哪份受控绑定的哪一次展开（业务值 + 绑定指纹），
             # 只在实际语句正好是它展开出来的时候才有；没有绑定的取数照旧不写这一项
-            extra: dict[str, Any] = {}
+            extra: dict[str, Any] = {**group_evidence}
             if scope:
                 from app.semantics.execution import RECEIPT
 

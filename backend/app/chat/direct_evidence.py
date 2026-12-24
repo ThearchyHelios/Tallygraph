@@ -1267,7 +1267,7 @@ def period_answer(scope: Mapping[str, Any], catalog: dict[str, Any], masks: dict
                        rows=[[row[i] for i in indices] for row in info.rows])
         actual = {"metric_name": measure["label"], "unit": measure.get("unit")}
     start, end, grain = scope["start"], scope["end"], scope["grain"]
-    parts = 1 if grain == "total" else 2
+    parts = 1 if grain == "total" and not scope.get("metric_group") else 2
     comparing = bool(scope.get("comparison"))
     if len(info.columns) != (3 if comparing else parts):
         return unverified
@@ -1277,12 +1277,17 @@ def period_answer(scope: Mapping[str, Any], catalog: dict[str, Any], masks: dict
     prefix = "、".join(qualifiers) + " 的 " if qualifiers else ""
     undated = scope.get("undated") and scope.get("metric_id") and parts == 1 and start is None and end is None
     window = "未限定日期" if undated else f"{start} 至 {end}，{GRAINS[grain]}"
-    if qualifiers and grain == "total" and start and start == end:
+    if scope.get("metric_group"):
+        window = f"{start} 至 {end}，按{scope['group_label']}分组"
+    elif qualifiers and grain == "total" and start and start == end:
         window = start
     header = f"{prefix}{label}（{window}）"
     if (snap.get("masked_whole") or snap.get("masked_cells")
             or any(c.lower() in info.masked_lower for c in info.columns)):
         return header + "结果受权限保护。"
+    if scope.get("metric_group") and snap.get("group_issue"):
+        from app.chat import intent_breakdown
+        return header + intent_breakdown.issue(snap)
     if info.truncated or (parts == 1 and len(info.rows) > 1):
         return header + "未能获取完整结果，请缩小范围后重试。"
     if not comparing and (not info.rows or not any(row and row[-1] is not None for row in info.rows)):
@@ -1343,6 +1348,9 @@ def period_answer(scope: Mapping[str, Any], catalog: dict[str, Any], masks: dict
         suffix = unit if unit in ("%", "‰") or unit.startswith("（") else f" {unit}".rstrip()
         return f"[[v:{ref}{conversion}]]{suffix}"
 
+    if scope.get("metric_group"):
+        from app.chat import intent_breakdown
+        return intent_breakdown.answer(scope, info, snap, header, value)
     if parts == 1:
         return f"{header}为 {value(0)}。"
 

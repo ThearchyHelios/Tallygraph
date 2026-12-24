@@ -90,6 +90,9 @@ def instruction(scope: Mapping[str, Any]) -> str:
     elif scope.get("metric_key"):
         metric_rule = (f"只用 metric_query 的指标 {scope['metric_key']}，不要改用自写查询、其他指标或知识库。"
                        "沿用该口径的聚合、去重、单位和有效条件，不能自行增加过滤条件。")
+        if scope.get("metric_group"):
+            metric_rule += (f"按已确认的{scope['group_label']}分组，group_by=[{scope['metric_group']}]。"
+                            "每组独立计算整个区间的值，不另查总计、不计算排名。")
     return (
         f"\n本次已确定的业务问题限定在 {start} 至 {end}（含首尾），{GRAINS.get(grain, group)}。"
         f"指标查询 date_from={start}、date_to={end}，{group}。"
@@ -127,6 +130,11 @@ def metric_parameters(scope: Mapping[str, Any]) -> dict[str, Any]:
                       compare_mode="none")
         if grain != "total":
             params.update(limit=1000)
+        if scope.get("metric_group"):
+            from app.chat.intent_breakdown import MAX_GROUPS
+
+            # SQL LIMIT itself does not mark a response truncated. Request a sentinel row.
+            params.update(group_by=[scope["metric_group"]], limit=MAX_GROUPS + 1)
     return params
 
 

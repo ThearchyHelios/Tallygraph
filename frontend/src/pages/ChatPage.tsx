@@ -1049,7 +1049,11 @@ function AnswerScope({ turn }: { turn: ChatTurn }) {
       )}
       {!!applied?.objects?.length && <span data-answer-objects="">{applied.objects.join('、')}</span>}
       {applied?.start && applied.end && <span>{applied.start === applied.end ? applied.start : `${applied.start} 至 ${applied.end}`}</span>}
-      {applied?.undated ? <span>未限定日期</span> : grouping && <span>{grouping}</span>}
+      {applied?.undated ? <span>未限定日期</span> : applied?.group_label
+        ? <span>按{applied.group_label}分组</span>
+        : applied?.comparison
+          ? <span>{applied.comparison.target} 对比 {applied.comparison.base}</span>
+          : grouping && <span>{grouping}</span>}
       {evidence && <span data-evidence-assessment={evidence.status}
         className={evidence.may_observe ? 'basis-full text-dim' : 'basis-full text-warn'}>
         <strong>{evidence.label}</strong>

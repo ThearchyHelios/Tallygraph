@@ -216,6 +216,10 @@ async def run_metric_query(
                 # A shared business object can use a different local dimension key per measure.
                 **{k: scope[k] for k in ("metric_filters", "metric_filter_labels") if k in scope},
             }})
+            if scope.get("metric_group"):
+                from app.chat import intent_breakdown
+
+                sub_ctx.extra[intent_breakdown.LABELS] = intent_breakdown.translations(scope, row, ds, entities)
 
         query_tool_name = f"{QUERY_PREFIX}{ds.name}"
         built = await build_tools([query_tool_name], sub_ctx, session=session)

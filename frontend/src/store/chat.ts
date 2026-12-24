@@ -202,6 +202,8 @@ export interface TurnMeta {
     metric_name?: string
     metric_version?: number
     objects?: string[]
+    group_label?: string
+    comparison?: {base: string; target: string}
     metrics?: {metric_name: string; metric_version: number; unit: string}[]
     unit?: string
   }
