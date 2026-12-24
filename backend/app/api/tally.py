@@ -13,15 +13,15 @@ from app.cluster.mutex import lock
 from app.db.base import get_session
 from app.db.models import DataSource, SemanticMetric
 from app.db.models_tally import (
-    TallyAction, TallyDelivery, TallyDraft, TallyEvent, TallyHead, TallyRecord, TallyRelease,
+    TallyAction, TallyDelivery, TallyDraft, TallyEvent, TallyHead, TallyRecord,
 )
 from app.tally.contracts import (
-    FORMAT, AnalysisOptions, Contract, Json, Label, Member, Operation, Refusal, Request, require,
+    AnalysisOptions, Contract, Json, Label, Member, Operation, Refusal, Request, require,
 )
 from app.tally.host import (
-    actions, example, followup, governance, investigation, monitor, questions, records, reports, service, versions,
+    actions, example, followup, gateway, governance, investigation, monitor, questions, records, reports, service, versions,
 )
-from app.tally.host.access import Release, audience, authorize, definition, descriptor, event, identity, manager
+from app.tally.host.access import authorize, descriptor, event, identity, manager
 from app.tally.tae.search import selection
 from app.tally.tsm.binding import Definition
 from app.tally.tsm.importer import native
@@ -47,13 +47,6 @@ class Activation(Contract):
     reason: Label
     paused: bool = False
     disabled: list[Operation] = Field(default_factory=list)
-
-
-class Execute(Contract):
-    request: Request
-    plan_id: Member
-    key: Member
-    allow_partial: bool = False
 
 
 class Reanalyze(Contract):
@@ -88,17 +81,7 @@ class Selection(Contract):
 
 @router.get("/catalog")
 async def catalog(s: Session, p: Actor, history: bool = False) -> Json:
-    query = select(TallyRelease, TallyHead).join(TallyHead, TallyHead.family == TallyRelease.family)
-    if not history:
-        query = query.where(TallyHead.release_id == TallyRelease.id)
-    result = []
-    for row, head in await s.execute(query.order_by(TallyRelease.created_at.desc())):
-        d = definition(row)
-        if audience(p, d):
-            if head.release_id != row.id and not audience(p, definition(await s.get(TallyRelease, head.release_id))):
-                continue
-            result.append(descriptor(Release(row, head, d), p))
-    return {"format": FORMAT, "releases": result, "builder": p.at_least("builder"), "admin": p.at_least("admin")}
+    return await gateway.catalog(s, p, history=history)
 
 
 @router.get("/releases/{uid}")
@@ -229,9 +212,8 @@ async def plan(body: Request, s: Session, p: Actor) -> Json:
 
 
 @router.post("/execute")
-async def execute(body: Execute, s: Session, p: Actor) -> Json:
-    uid = await service.execute(s, p, body.request, plan_id=body.plan_id, key=body.key, allow_partial=body.allow_partial)
-    return await records.present(s, p, uid)
+async def execute(body: gateway.Execute, s: Session, p: Actor) -> Json:
+    return await gateway.execute(s, p, body)
 
 
 @router.get("/records")
@@ -284,9 +266,7 @@ async def workflow_draft(uid: str, s: Session, p: Actor, report: bool = False) -
 
 @router.post("/records/{uid}/verify")
 async def verify(uid: str, s: Session, p: Actor) -> Json:
-    row = (await records.load(s, p, uid))[uid]
-    handler = {**reports.VERIFIERS, "report": reports.verify}.get(row.kind, service.verify)
-    return await handler(s, p, uid)
+    return await gateway.verify(s, p, uid)
 
 
 @router.post("/reanalyze")

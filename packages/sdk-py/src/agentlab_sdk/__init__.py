@@ -19,6 +19,8 @@ from typing import Any, AsyncIterator, Coroutine, Literal, TypeVar
 
 import httpx
 
+from .tally import Tally
+
 HarnessMode = Literal["explore", "governed", "architect"]
 PermissionDecision = Literal["once", "always", "reject"]
 
@@ -271,6 +273,7 @@ class AsyncHarnessClient:
         self.openai = _OpenAINamespace(self)
         self.jobs = _JobsNamespace(self)
         self.decisions = _DecisionsNamespace(self)
+        self.tally: Tally[Coroutine[Any, Any, dict[str, Any]]] = Tally(self._json)
 
     @classmethod
     def embedded(
@@ -1236,6 +1239,11 @@ class HarnessClient:
                 max_retries=max_retries,
             )
         )
+
+        self.tally: Tally[dict[str, Any]] = Tally(self._tally_request)
+
+    def _tally_request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        return self._run(self._async._json(method, path, **kwargs))
 
     @staticmethod
     async def _build_async(**kwargs: Any) -> AsyncHarnessClient:

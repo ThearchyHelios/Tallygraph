@@ -37,6 +37,8 @@ from app.db.base import SessionLocal, utcnow
 from app.db.models import DataSource, Run, Workflow, WorkflowVersion
 from app.db.models_metrics import SemanticMetric
 from app.scheduler.service import input_fields
+from app.tally.contracts import Refusal as TallyRefusal
+from app.tally.host import gateway as tally
 from app.tools.builtin.elicit import build_elicitation_payload
 from app.tools.datasource import QUERY_PREFIX
 from app.tools.registry import ToolContext, Versions, build_tools
@@ -284,6 +286,12 @@ async def _handle_tools_list() -> dict[str, Any]:
         metrics = list((await session.execute(stmt)).scalars())
 
         tools: list[dict[str, Any]] = []
+        for op, (schema, description) in tally.COMMANDS.items():
+            if tally.permitted(principal, op):
+                tools.append({"name": "tally_" + op, "title": "TallyGraph · " + op, "description": description,
+                              "inputSchema": schema.model_json_schema(),
+                              "annotations": {"readOnlyHint": op != "execute", "destructiveHint": False,
+                                              "idempotentHint": True}})
         for m in metrics:
             unit_note = f"（单位：{m.unit}）" if m.unit else ""
             desc = f"查询语义指标「{m.name}」{unit_note}。{m.description or ''}".strip()
@@ -668,6 +676,16 @@ async def _handle_tools_call(params: dict[str, Any], session_id: str | None) -> 
     can_elicit = _supports_elicitation(session_id, params, arguments)
 
     with start_span("mcp.tools.call", attributes={"gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": name}):
+        if name.startswith("tally_"):
+            op = name.removeprefix("tally_")
+            try:
+                async with SessionLocal() as session:
+                    result = await tally.invoke(session, deps.current_principal(), op, arguments)
+                return {"isError": False, "structuredContent": result,
+                        "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]}
+            except TallyRefusal as exc:
+                return {"isError": True, "structuredContent": exc.wire(),
+                        "content": [{"type": "text", "text": exc.message}]}
         if name == "metric_query":
             metric_ref = str(arguments.get("metric") or arguments.get("metric_key") or "").strip()
             if not metric_ref:

@@ -967,7 +967,7 @@ export interface LookObject {
 /** 能申请的权限（auth/keys.SCOPES）；另有不用申请的 me */
 export type AccessKeyScope =
   | 'apps.read' | 'apps.run' | 'tasks.read' | 'tasks.respond' | 'reports.read'
-  | 'harness.read' | 'harness.run' | 'protocols.use'
+  | 'harness.read' | 'harness.run' | 'tally.read' | 'tally.run' | 'protocols.use'
 
 /** 一把密钥现在能不能用：能用 / 已撤销 / 已过期 / 拥有者停用了 */
 export type AccessKeyState = 'active' | 'revoked' | 'expired' | 'owner_disabled'

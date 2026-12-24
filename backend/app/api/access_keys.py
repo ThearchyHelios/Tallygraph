@@ -256,6 +256,10 @@ async def _check_input(session: AsyncSession, scopes: list[str], app_ids: list[s
     from app.db.models_apps import App
 
     picked = list(dict.fromkeys(s for s in scopes))
+    if "tally.run" in picked and "tally.read" not in picked:
+        raise CodedHTTPException(422, "语义执行同时需要 tally.read 权限。", KEY_INVALID_INPUT, field="scopes")
+    if app_ids and {"tally.read", "tally.run"}.intersection(picked):
+        raise CodedHTTPException(422, "限定应用的密钥不能访问独立语义服务。", KEY_INVALID_INPUT, field="app_ids")
     if not picked or any(s not in keys.SCOPES for s in picked):
         raise CodedHTTPException(422, f"权限只能从 {'、'.join(keys.SCOPES)} 里选，至少选一项", KEY_INVALID_INPUT,
                                  field="scopes")

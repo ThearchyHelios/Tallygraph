@@ -6,6 +6,9 @@
  * completions, webhooks, tools, datasources, calibers, workflows, ontology, and SHA-256 verification.
  */
 
+import { createTallyClient } from './tally.js'
+export * from './tally.js'
+
 export type HarnessMode = 'explore' | 'governed' | 'architect'
 export type IssuanceTier = 'formal' | 'degraded' | 'withheld'
 export type PermissionDecision = 'once' | 'always' | 'reject'
@@ -1657,6 +1660,7 @@ export function createHarnessClient(options: HarnessClientOptions = {}) {
   }
 
   return {
+    tally: createTallyClient(requestJson),
     status: () => requestJson<HarnessStatus>('/api/harness/status'),
     capabilities: () => requestJson<Record<string, unknown>>('/api/harness/capabilities'),
 

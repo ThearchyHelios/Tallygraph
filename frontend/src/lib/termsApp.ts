@@ -768,6 +768,8 @@ export const ACCESS_KEY_TEXT = {
     'tasks.respond': '回复待办：只限审批、补充输入、编辑稿件',
     'reports.read': '读报告、证据和工件',
     'harness.read': '读 Full Harness 与企业决策：会话、证据台账、工具清单、封存证明包、决策方法与日志',
+    'tally.read': '查看批准的语义目录，预览计划，读取与复核授权原件（不支持限定应用的密钥）',
+    'tally.run': '执行语义查询、归因与调查（同时需要 tally.read）',
     'harness.run': '运行 Full Harness 与企业决策：发起会话、受管查数、决策推演与仿真、策略回放、触发器与 Webhook',
     'protocols.use': '调用开放协议网关：OpenAI 兼容（/api/v1）、MCP（/api/mcp）与 A2A（/api/a2a）',
   } as Record<string, string>,

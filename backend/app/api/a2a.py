@@ -39,6 +39,8 @@ from app.data.semantic_metrics import (
 from app.db.base import SessionLocal, utcnow
 from app.db.models import DataSource, Run, Workflow
 from app.db.models_apps import App, AppVersion
+from app.tally.contracts import Refusal as TallyRefusal
+from app.tally.host import gateway as tally
 from app.db.models_metrics import SemanticMetric
 from app.tools.datasource import QUERY_PREFIX
 from app.tools.registry import ToolContext, Versions, build_tools
@@ -184,6 +186,12 @@ async def _build_skills() -> list[dict[str, Any]]:
         principal = deps.current_principal()
         if not principal.username and principal.mode != "off":
             return []
+        for op in tally.A2A:
+            if tally.permitted(principal, op):
+                skills.append({"id": "tally:" + op, "name": "TallyGraph · " + op,
+                               "description": tally.COMMANDS[op][1] + " 在 data.arguments 传入参数，任务只保留引用。",
+                               "tags": ["semantic", "attribution"], "inputModes": ["application/json"],
+                               "outputModes": ["application/json"]})
         is_restricted = deps.restricted() or bool(await restricted_actor(session, principal))
         permitted_sources = await authorized_metric_source_ids(session, principal) if is_restricted else None
 
@@ -737,6 +745,22 @@ async def _resolve_and_execute(user_text: str, data_args: dict[str, Any]) -> tup
         elif data_args.get("app_id"):
             skill_id = f"app:{data_args['app_id']}"
 
+    if skill_id.startswith("tally:"):
+        op = skill_id.split(":", 1)[1]
+        args = data_args.get("arguments")
+        if op not in tally.A2A or not isinstance(args, dict):
+            raise ValueError("须指定 tally:plan 或 tally:execute，并在 arguments 中提供完整参数。")
+        try:
+            async with SessionLocal() as session:
+                result = await tally.invoke(session, deps.current_principal(), op, args)
+            summary = ("已生成计划标识。请使用相同参数预览并核对计划。" if op == "plan" else
+                       "已生成原件。请使用当前身份按引用读取结果及更正。")
+            return summary, tally.task_projection(op, result), "TallyGraph", skill_id
+        except TallyRefusal as exc:
+            if exc.status in (401, 403):
+                raise PermissionError(exc.message) from None
+            raise ValueError(exc.message) from None
+
     if skill_id.startswith("harness:"):
         h_action = skill_id.split(":", 1)[1].strip() or "governed"
         summary, structured, art_name = await _execute_harness_skill(h_action, user_text, data_args)
@@ -822,6 +846,12 @@ async def _handle_tasks_send(params: dict[str, Any]) -> dict[str, Any]:
     task_id = str(params.get("id") or uuid.uuid4().hex)
     session_id = str(params.get("sessionId") or params.get("contextId") or uuid.uuid4().hex)
     user_text, data_args, user_message = _extract_message_inputs(params)
+    selected = str(data_args.get("skill_id") or data_args.get("skillId") or "").strip()
+    if selected.startswith("tally:"):
+        # The task store has a different lifetime and audience than the record.
+        # Do not persist the user's filters, request key or free-form question.
+        user_text = "TallyGraph"
+        user_message = {"role": "user", "parts": [{"type": "text", "text": user_text}]}
 
     principal = deps.current_principal()
     owner = principal.username or getattr(principal, "user_id", None)

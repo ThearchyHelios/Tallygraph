@@ -345,6 +345,9 @@ function KeyCreator({ settings, onClose, onIssued }: {
   const service = owner !== null && owner !== ''
   const personalOnly = new Set(settings.personal_scopes)
   const picked = scopes.filter((s) => !(service && personalOnly.has(s)))
+  const tallyIssue = picked.includes('tally.run') && !picked.includes('tally.read')
+    ? '请同时选择 tally.read 以便核对计划与原件。'
+    : picked.includes('tally.read') && limited.length ? '限定应用的密钥不能访问独立语义服务。' : ''
   const tick = (s: AccessKeyScope, on: boolean) => setScopes((cur) => (on ? [...cur, s] : cur.filter((x) => x !== s)))
   const save = async () => {
     if (owner === null) return
@@ -366,7 +369,7 @@ function KeyCreator({ settings, onClose, onIssued }: {
            footer={<>
              <button type="button" className="btn" onClick={onClose}>取消</button>
              <button type="button" className="btn btn-primary" data-access-key-save=""
-                     disabled={busy || owner === null || !name.trim() || !picked.length || !daysOk} onClick={() => void save()}>
+                     disabled={busy || owner === null || !name.trim() || !picked.length || !daysOk || !!tallyIssue} onClick={() => void save()}>
                {busy ? <Spinner size={11} /> : null} {T.create}
              </button>
            </>}>
@@ -396,6 +399,7 @@ function KeyCreator({ settings, onClose, onIssued }: {
         <fieldset className="space-y-1 rounded-lg border px-3 py-2" data-access-key-scope-list="">
           <legend className="px-1 text-xs font-medium">{T.scopes}</legend>
           <p className="text-2xs text-faint">{T.scopesHint}</p>
+          {tallyIssue && <p className="text-xs" role="alert">{tallyIssue}</p>}
           {settings.scopes.map((s) => {
             const blocked = service && personalOnly.has(s)
             return (

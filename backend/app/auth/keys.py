@@ -69,6 +69,8 @@ SCOPES = (
     "reports.read",
     "harness.read",
     "harness.run",
+    "tally.read",
+    "tally.run",
     "protocols.use",
 )
 ME = "me"
@@ -323,6 +325,21 @@ _IDEM = (KEY_IDEMPOTENCY_REQUIRED, KEY_IDEMPOTENCY_BUSY, KEY_IDEMPOTENCY_REUSED)
 
 #: 访问密钥能调的接口：(方法, 路由模板) → KeyRoute。不在这里的一律 403（key_route_forbidden）。门禁和接口说明都只认这一张
 KEY_ROUTES: dict[tuple[str, str], KeyRoute] = {
+    ("GET", "/api/tally/catalog"): KeyRoute("tally.read", "查看已授权的语义目录"),
+    ("GET", "/api/tally/releases/{uid}"): KeyRoute("tally.read", "查看业务定义和版本信息"),
+    ("POST", "/api/tally/resolve"): KeyRoute("tally.read", "匹配已批准的语义口径"),
+    ("POST", "/api/tally/plan"): KeyRoute("tally.read", "预览取数与分析计划"),
+    ("GET", "/api/tally/records/{uid}"): KeyRoute("tally.read", "读取有权查看的原件及更正"),
+    ("POST", "/api/tally/records/{uid}/verify"): KeyRoute("tally.read", "以留存材料复核原件"),
+    ("POST", "/api/tally/records/{uid}/overlap"): KeyRoute("tally.read", "核对组合重叠"),
+    ("POST", "/api/tally/records/{uid}/supplement/plan"): KeyRoute("tally.read", "预览同版补证计划"),
+    ("POST", "/api/tally/investigations/plan"): KeyRoute("tally.read", "预览调查取证计划"),
+    # The host uses the required key in the request body across all transports.
+    ("POST", "/api/tally/execute"): KeyRoute("tally.run", "按批准计划执行取数与分析"),
+    ("POST", "/api/tally/reanalyze"): KeyRoute("tally.run", "使用原观测重新分析"),
+    ("POST", "/api/tally/records/{uid}/supplement"): KeyRoute("tally.run", "读取原快照补充构成"),
+    ("POST", "/api/tally/investigations"): KeyRoute("tally.run", "执行已核准的调查计划"),
+    ("POST", "/api/tally/versions"): KeyRoute("tally.run", "对已授权的原报执行跨版求值"),
     ("GET", "/api/auth/me"): KeyRoute(ME, "这把密钥认出来是谁：拥有者、组、scope、限定的应用、到期时间"),
     ("GET", "/api/health"): KeyRoute(ME, "服务在不在"),
     ("GET", "/api/apps"): KeyRoute("apps.read", "能用的应用：授权给拥有者、所在组或所有人的；限定了应用的只列那几个"),
@@ -593,6 +610,11 @@ async def key_gate(conn: HTTPConnection) -> None:
     if entry.scope not in principal.scopes:
         raise _forbidden(f"这把访问密钥没有「{entry.scope}」权限，调不了这个接口：请换一把带这项权限的密钥",
                          KEY_SCOPE_MISSING)
+    if entry.scope in {"tally.read", "tally.run"}:
+        if "tally.read" not in principal.scopes:
+            raise _forbidden("执行语义操作还需要 tally.read 授权。", KEY_SCOPE_MISSING)
+        if principal.app_ids is not None:
+            raise _forbidden("限定应用的密钥只能在指定应用内工作。", KEY_APP_FORBIDDEN)
     await check_targets(principal, dict(conn.path_params or {}))
 
 
