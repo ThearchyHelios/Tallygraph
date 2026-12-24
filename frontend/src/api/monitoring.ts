@@ -290,6 +290,7 @@ export interface ActivationReview {
   triggered: number
   recipients: number
   notification_eligible: boolean
+  eligible_channels?: string[]
   message: string
   receipt: string
   evidence: WatchReplayResult['evidence']
@@ -960,6 +961,7 @@ export interface WatchDraftPreviewResult extends WatchValidationResult {
     object_count: number
     sample_labels: string[]
     estimated_checks_per_run: number
+    pending_new_objects?: Array<{ scope: Record<string, string>; scope_label: string }>
     truncated?: boolean
   }
   budget_preview?: Record<string, unknown>

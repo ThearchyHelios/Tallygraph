@@ -5,7 +5,7 @@ import { scheduleFor } from './metricRules'
 import type { WatchFormState } from './watchForm'
 
 export function scheduleText(cron: string) {
-  if (!cron.trim()) return '未设定时检查'
+  if (!cron.trim()) return '未安排定时检查'
   const f = freqOf(cron)
   switch (f.preset) {
     case 'daily': return '每天 ' + f.time
@@ -25,7 +25,7 @@ export function WatchSchedule({form, update}: {form: WatchFormState; update: (dr
       {form.on_data_update && ' · 数据更新时也检查'}
       <span className="ml-2 text-accent">调整</span>
     </summary>
-    <p className="mt-2 text-dim">检查时间决定何时运行。每次仍按指标的统计周期取数。</p>
+    <p className="mt-2 text-dim">每次按指标的统计周期取数。检查时间请安排在数据更新之后。</p>
     <div className="my-3 flex flex-wrap gap-3">
       <label className="flex gap-1"><input type="checkbox" checked={scheduled} onChange={e =>
         update({...form, cron: e.target.checked ? scheduleFor(form.grain) : '', frequency: undefined})} />
@@ -38,7 +38,7 @@ export function WatchSchedule({form, update}: {form: WatchFormState; update: (dr
     </div>
     {scheduled && <FreqPicker idPrefix="watch" title="多久检查一次" freq={freq} timezone={form.timezone}
       freqError={freqProblem(freq) ?? undefined}
-      setTimezone={timezone => update({...form, timezone})}
+      setTimezone={timezone => update({...form, timezone, timezoneChosen: true})}
       setFreq={patch => {
         const frequency = {...freq, ...patch}
         update({...form, frequency, cron: cronOf(frequency)})

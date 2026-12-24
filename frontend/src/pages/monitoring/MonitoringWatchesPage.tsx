@@ -23,11 +23,14 @@ import { getWatchDefinition, type WatchDefinition } from '../../api/watchDefinit
 import { useAuth, atLeast, loginOn } from '../../store/auth'
 import { useWatchCatalog, WatchCatalogNotice } from './WatchCatalog'
 import { WatchSchedule } from './WatchSchedule'
+import { WatchHistory, WatchQuestion, WatchReview } from './WatchGuide'
+import { WatchRecipients } from './WatchRecipients'
 import { WatchAdjustmentPanel } from './WatchAdjustmentPanel'
 import { WatchDefaultsPanel } from './WatchDefaultsPanel'
 import { baselines, WatchSummary, conditionText } from './WatchSummary'
 import type {
   ActivationReview,
+  MetricMonitoringContext,
   MonitoringObservation,
   MonitoringWatch,
   MonitoringWatchVersion,
@@ -145,7 +148,7 @@ export function MonitoringWatchesPage() {
   const [confirmed, setConfirmed] = useState<number[]>([])
   const [directoryError, setDirectoryError] = useState('')
   const opening = useRef(0)
-  const [createTab, setCreateTab] = useState<'nl' | 'form'>('nl')
+  const [createTab, setCreateTab] = useState<'nl' | 'form'>('form')
   const [nlPrompt, setNlPrompt] = useState('')
   const [nlResult, setNlResult] = useState<NLWatchParseResult | null>(null)
   const [nlBusy, setNlBusy] = useState(false)
@@ -155,6 +158,7 @@ export function MonitoringWatchesPage() {
   const [editingWatch, setEditingWatch] = useState<MonitoringWatch | null>(null)
   const [fromCheckDraft, setFromCheckDraft] = useState<WatchDraftFromCheckResult | null>(null)
   const [draftPreview, setDraftPreview] = useState<WatchDraftPreviewResult | null>(null)
+  const [history, setHistory] = useState<MetricMonitoringContext | null>(null)
   const [previewBusy, setPreviewBusy] = useState(false)
   const previewSequence = useRef(0)
   const origin = fromCheckDraft?.metric_key === form.metric_key ? fromCheckDraft.from_check_run_id : undefined
@@ -267,7 +271,8 @@ export function MonitoringWatchesPage() {
     setNlBusy(false)
     setAdjusted(false)
     setForm(defaultsFor())
-    setCreateTab('nl')
+    setHistory(null)
+    setCreateTab('form')
   }, [setForm])
 
   const openCreateModal = () => {
@@ -296,6 +301,7 @@ export function MonitoringWatchesPage() {
     const definitionRef = location.state?.definitionRef
     const requestedRevision = location.state?.watchRevision
     setNlPrompt(requirement)
+    if (requirement.trim()) setCreateTab('nl')
     const sequence = opening.current
     const openDraft = async () => {
       if (edit !== null) {
@@ -411,9 +417,11 @@ export function MonitoringWatchesPage() {
   const needsConfirmation = (createTab === 'nl' && !nlResult) ||
     (!!nlResult && (!selectedMetricObj || pending.some((_, i) => !confirmed.includes(i)) || !confirmed.includes(-1)))
   const error = watchFormError(form) || (!selectedMetricObj ? '该指标不可用，请重新选择。' : '')
+  const managedByOthers = !advanced && form.notifications.length > 0
   const draftConfig = () => ({
     ...buildDraftConfigFromForm(form),
     ...(selection && {definition_ref: selection.ref}),
+    ...(managedByOthers && {notifications: undefined}),
   })
 
   const checkDraft = async (config: Record<string, unknown>) => {
@@ -441,7 +449,7 @@ export function MonitoringWatchesPage() {
   }
 
   const handleSaveWatch = async (saveImmutableVersion: boolean) => {
-    if (needsConfirmation || saving || nlBusy) return
+    if (needsConfirmation || saving || nlBusy || (saveImmutableVersion && managedByOthers)) return
     if (!form.name.trim() || form.name.trim().length > 200) {
       toast.warn('请填写 1 至 200 字的监控名称。')
       return
@@ -457,11 +465,14 @@ export function MonitoringWatchesPage() {
         : await monitoringApi.createWatch({...info, metric_key: form.metric_key, from_check_run_id: origin})
       if (saveImmutableVersion) {
         try {
+          const previous = form.original?.form.notifications ?? []
+          const changed = JSON.stringify(previous) !== JSON.stringify(form.notifications)
+          const note = adjusted ? '核对 AI 建议后手动调整规则' : editingWatch ? '调整跟踪规则' : origin ? '从检查单建立跟踪' :
+            nlResult ? '核对自然语言建议后建立跟踪' : '首次建立跟踪'
           const v = await monitoringApi.createWatchVersion(saved.id, {
             expected_revision: saved.revision,
             config: draft_config,
-            note: adjusted ? '核对 AI 建议后手动调整规则' : editingWatch ? '调整跟踪规则' : origin ? '从检查单建立跟踪' :
-              nlResult ? '核对自然语言建议后建立跟踪' : '首次建立跟踪',
+            note: changed ? note + '，调整提醒渠道（' + previous.length + ' 个 → ' + form.notifications.length + ' 个）' : note,
           })
           toast.ok(`已保存 v${v.version}，请回放核对后再切换。当前生效版本保持不变。`)
         } catch (e) {
@@ -1019,6 +1030,8 @@ export function MonitoringWatchesPage() {
             <p>最近已结束的周期 {activation.review.period} · 可判断 {activation.review.evidence.usable}/{activation.review.evidence.checks} 次 ·
               触发 {activation.review.triggered} 次 · 独立核验通过 {activation.review.evidence.verified} 次</p>
             <p className={activation.review.allowed ? 'text-fg' : 'text-warn'}>{activation.review.message}</p>
+            {advanced && !!activation.review.eligible_channels?.length &&
+              <p>已核对可用渠道 · {activation.review.eligible_channels.join('、')}</p>}
             <p className="text-xs text-dim">已配置 {activation.review.recipients} 个通知目标。本次检查不发送通知，也不补发过去的提醒。</p>
           </div>
         </Modal>
@@ -1028,13 +1041,13 @@ export function MonitoringWatchesPage() {
       <Modal
         open={createOpen}
         onClose={closeEditor}
-        title={editingWatch ? `编辑监控配置 · ${editingWatch.name}` : '新建指标持续跟踪任务'}
+        title={editingWatch ? `编辑监控配置 · ${editingWatch.name}` : '新建指标跟踪'}
         width={720}
         footer={!catalogReady ? (
           <button type="button" className="btn btn-sm" onClick={closeEditor}>取消</button>
         ) : (
-          <>
-            {error && (createTab === 'form' || nlResult) && <span role="alert" className="mr-auto text-xs text-warn">{error}</span>}
+          <div className="flex w-full flex-wrap items-center justify-end gap-2">
+            {error && (createTab === 'form' || nlResult) && <span role="alert" className="mr-auto w-full text-xs text-warn sm:w-auto">{error}</span>}
             <button type="button" className="btn btn-sm" onClick={closeEditor} disabled={saving}>
               取消
             </button>
@@ -1049,13 +1062,13 @@ export function MonitoringWatchesPage() {
             <button
               type="button"
               className="btn btn-sm btn-primary"
-              disabled={saving || previewBusy || nlBusy || needsConfirmation || !!error || !form.name.trim()}
+              disabled={saving || previewBusy || nlBusy || managedByOthers || needsConfirmation || !!error || !form.name.trim()}
               onClick={() => void handleSaveWatch(true)}
             >
               <Save size={13} />
               {saving ? '保存中…' : '保存新版本并准备回放'}
             </button>
-          </>
+          </div>
         )}
       >
         {!catalogReady ? <WatchCatalogNotice status={catalog.status} retry={() => void loadCatalog()} /> :
@@ -1087,7 +1100,7 @@ export function MonitoringWatchesPage() {
                 onClick={() => setCreateTab('form')}
               >
                 <ShieldCheck size={13} />
-                结构化表单配置
+                逐项填写
               </button>
             </div>
           )}
@@ -1196,186 +1209,212 @@ export function MonitoringWatchesPage() {
             </div>
           )}
 
-          {/* Structured Form (always visible in form tab or right below NL result!) */}
           {(createTab === 'form' || nlResult) && (
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 text-xs">
-              <div>
-                <label className="mb-1 block text-2xs font-medium text-dim">监控任务名称 *</label>
-                <input
-                  className="field"
-                  value={form.name}
-                  onChange={(e) => setForm({ ...form, name: e.target.value })}
-                  placeholder="请输入业务监控名称"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-2xs font-medium text-dim">
-                  跟踪指标 *{selectedMetricObj ? ` · 单位 ${selectedMetricObj.unit || '无'} · ${form.grain === 'month' ? '按月' : form.grain === 'week' ? '按周' : '按日'}` : ''}
-                </label>
-                <select
-                  className="field"
-                  aria-label="监控指标"
-                  disabled={!!editingWatch || !!selection || !!origin}
-                  value={form.metric_key}
-                  onChange={(e) => {
-                    setFromCheckDraft(null)
-                    const defaults = defaultsFor(metrics.find(m => m.key === e.target.value))
-                    setForm({
-                      ...defaults, name: nlResult ? (metrics.find(m => m.key === defaults.metric_key)?.name || '') + ' 持续跟踪' : form.name,
-                      description: form.description,
-                      cron: form.cron === scheduleFor(form.grain) ? defaults.cron : form.cron,
-                      timezone: form.timezone, on_data_update: form.on_data_update,
-                    })
-                  }}
-                >
-                  <option value="">请选择指标…</option>
-                  {metrics.map((m) => (
-                    <option key={m.key} value={m.key}>
-                      {m.name}{m.unit && ' · ' + m.unit}{advanced ? ' (' + m.key + ')' : m.description ? ' · ' + m.description : ''}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="sm:col-span-2">
-                <BusinessScopePicker
-                  key={form.metric_key}
-                  requireExplicitAll
-                  metricKey={form.metric_key}
-                  scope={form.scope}
-                  explicitAllScope={form.explicitAllScope}
-                  monitoringTarget={form.monitoringTarget}
-                  allowAdvancedJson={advanced}
-                  onChange={({ scope, explicitAllScope, monitoringTarget, scopeError }) =>
-                    setForm((prev) => ({
-                      ...prev,
-                      scope,
-                      explicitAllScope,
-                      monitoringTarget,
-                      scopeError,
-                    }))
-                  }
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-2xs font-medium text-dim">与什么比较</label>
-                <select
-                  className="field"
-                  aria-label="对比基准模型"
-                  value={form.baseline_kind}
-                  onChange={(e) => {
-                    const fixed = e.target.value === 'fixed_threshold'
-                    setForm({...form, baseline_kind: e.target.value,
-                      op: fixed ? (form.direction === 'up' ? 'gt' : 'lt') : form.op,
-                      direction: fixed && form.direction === 'both' ? 'down' : form.direction})
-                  }}
-                >
-                  {baselines.filter(o => o.value !== 'rolling_median_mad' || form.baseline_kind === o.value).filter(o =>
-                    form.grain === 'day' || !o.value.startsWith('same_weekday') || o.value === form.baseline_kind,
-                  ).map((o) => (
-                    <option key={o.value} value={o.value === 'period_over_period' && form.baseline_kind === 'previous_period' ? 'previous_period' : o.value}>
-                      {o.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                {form.baseline_kind === 'fixed_threshold' ? <label className="block text-2xs font-medium text-dim">
-                  固定阈值条件（{selectedMetricObj?.unit || '指标单位'}）
-                  <select className="field mt-1" aria-label="固定阈值条件" value={form.op}
-                    onChange={e => {
-                      const op = e.target.value
-                      setForm({...form, op, direction: op.startsWith('l') ? 'down' : op.startsWith('g') ? 'up' : 'both'})
-                    }}>
-                    <option value="lt">低于</option><option value="lte">低于或等于</option>
-                    <option value="gt">高于</option><option value="gte">高于或等于</option>
-                    <option value="between">区间以内（含边界）</option><option value="outside">区间以外（不含边界）</option>
-                  </select>
-                </label> : <>
-                <label className="mb-1 block text-2xs font-medium text-dim">异常方向与变化单位</label>
-                <div className="flex gap-2">
+            <div className="grid grid-cols-1 gap-x-3 gap-y-5 sm:grid-cols-2 text-xs">
+              <WatchQuestion number={1} title="想跟踪什么指标？">
+                <div>
+                  <label htmlFor="watch-name" className="mb-1 block text-xs font-medium text-dim">跟踪目的或名称</label>
+                  <input
+                    id="watch-name"
+                    className="field"
+                    value={form.name}
+                    onChange={(e) => setForm({ ...form, name: e.target.value })}
+                    placeholder="请输入业务监控名称"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-2xs font-medium text-dim">
+                    跟踪指标 *{selectedMetricObj ? ` · 单位 ${selectedMetricObj.unit || '无'} · ${form.grain === 'month' ? '按月' : form.grain === 'week' ? '按周' : '按日'}` : ''}
+                  </label>
                   <select
-                    className="field flex-1"
-                    aria-label="异常方向"
-                    value={form.direction}
-                    onChange={(e) => setForm({ ...form, direction: e.target.value as WatchFormState['direction'] })}
+                    className="field"
+                    aria-label="监控指标"
+                    disabled={!!editingWatch || !!selection || !!origin}
+                    value={form.metric_key}
+                    onChange={(e) => {
+                      setFromCheckDraft(null)
+                      setHistory(null)
+                      const chosen = metrics.find(m => m.key === e.target.value)
+                      const defaults = defaultsFor(chosen)
+                      const autoName = !form.name.trim() || form.name === selectedMetricObj?.name + ' 持续跟踪'
+                      setForm({
+                        ...defaults, name: autoName ? chosen ? chosen.name + ' 持续跟踪' : '' : form.name,
+                        description: form.description,
+                        cron: form.cron === scheduleFor(form.grain) ? defaults.cron : form.cron,
+                        timezone: form.timezoneChosen ? form.timezone : defaults.timezone, timezoneChosen: form.timezoneChosen,
+                        on_data_update: form.on_data_update,
+                      })
+                    }}
                   >
-                    <option value="down">下降异常</option>
-                    <option value="up">上升异常</option>
-                    <option value="both">双向偏离</option>
+                    <option value="">请选择指标…</option>
+                    {metrics.map((m) => (
+                      <option key={m.key} value={m.key}>
+                        {m.name}{m.unit && ' · ' + m.unit}{advanced ? ' (' + m.key + ')' : m.description ? ' · ' + m.description : ''}
+                      </option>
+                    ))}
                   </select>
+                </div>
+              </WatchQuestion>
+              <WatchQuestion number={2} title="要看哪些业务对象？">
+                <div className="sm:col-span-2">
+                  <BusinessScopePicker
+                    onContextLoaded={context => {
+                      setHistory(context)
+                      const zone = context.published_timezone
+                      if (!editingWatch && !origin && !nlResult && zone && !form.timezoneChosen && form.timezone !== zone) {
+                        setForm(prev => prev.metric_key === context.metric_key && !prev.timezoneChosen
+                          ? {...prev, timezone: zone} : prev)
+                      }
+                    }}
+                    key={form.metric_key}
+                    requireExplicitAll
+                    metricKey={form.metric_key}
+                    scope={form.scope}
+                    explicitAllScope={form.explicitAllScope}
+                    monitoringTarget={form.monitoringTarget}
+                    allowAdvancedJson={advanced}
+                    onChange={({ scope, explicitAllScope, monitoringTarget, scopeError }) =>
+                      setForm((prev) => ({
+                        ...prev,
+                        scope,
+                        explicitAllScope,
+                        monitoringTarget,
+                        scopeError,
+                      }))
+                    }
+                  />
+                </div>
+              </WatchQuestion>
+              <WatchQuestion number={3} title="什么变化算异常？">
+                <WatchHistory form={form} context={history} update={setForm} />
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-dim">与什么比较</label>
                   <select
-                    className="field flex-1"
-                    aria-label="变化单位"
-                    value={form.change_unit}
-                    onChange={(e) => setForm({ ...form, change_unit: e.target.value as WatchFormState['change_unit'] })}
+                    className="field"
+                    aria-label="对比基准模型"
+                    value={form.baseline_kind}
+                    onChange={(e) => {
+                      const fixed = e.target.value === 'fixed_threshold'
+                      setForm({...form, baseline_kind: e.target.value,
+                        op: fixed ? (form.direction === 'up' ? 'gt' : 'lt') : form.op,
+                        direction: fixed && form.direction === 'both' ? 'down' : form.direction})
+                    }}
                   >
-                    {(selectedMetricObj?.unit?.includes('%') || form.change_unit === 'pp') && <option value="pp">个百分点 (pp)</option>}
-                    <option value="pct">相对百分比 (%)</option>
-                    <option value="abs">绝对数值（{selectedMetricObj?.unit || '指标单位'}）</option>
+                    {baselines.filter(o => o.value !== 'rolling_median_mad' || form.baseline_kind === o.value).filter(o =>
+                      form.grain === 'day' || !o.value.startsWith('same_weekday') || o.value === form.baseline_kind,
+                    ).map((o) => (
+                      <option key={o.value} value={o.value === 'period_over_period' && form.baseline_kind === 'previous_period' ? 'previous_period' : o.value}>
+                        {o.label}
+                      </option>
+                    ))}
                   </select>
-                </div></>}
-              </div>
-              <div className="grid grid-cols-2 gap-2">
-                <div>
-                  <label className="mb-1 block text-2xs font-medium text-dim">{isRange(form) ? '下限' : hasSecondThreshold(form) ? '下降阈值' : '异常阈值'}</label>
-                  <input
-                    type="number"
-                    step="0.1"
-                    className="field tnum"
-                    aria-label={isRange(form) ? '下限' : hasSecondThreshold(form) ? '下降阈值' : '异常阈值'}
-                    placeholder={form.original?.form.threshold === '' ? '沿用评分条件' : '请填写阈值'}
-                    value={form.threshold}
-                    onChange={(e) => setForm({ ...form, threshold: e.target.value === '' ? '' : Number(e.target.value) })}
-                  />
                 </div>
-                {hasSecondThreshold(form) && <label className="text-2xs font-medium text-dim">
-                  {isRange(form) ? '上限' : '上升阈值'}
-                  <input type="number" step="any" className="field tnum mt-1"
-                    value={form.upper}
-                    onChange={e => setForm({...form, upper: e.target.value === '' ? '' : Number(e.target.value)})} />
-                </label>}
                 <div>
-                  <label className="mb-1 block text-2xs font-medium text-dim">连续期数</label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={30}
-                    className="field tnum"
-                    aria-label="连续期数"
-                    value={form.consecutive}
-                    onChange={(e) => setForm({ ...form, consecutive: e.target.value === '' ? '' : Number(e.target.value) })}
-                  />
+                  {form.baseline_kind === 'fixed_threshold' ? <label className="block text-2xs font-medium text-dim">
+                    固定阈值条件（{selectedMetricObj?.unit || '指标单位'}）
+                    <select className="field mt-1" aria-label="固定阈值条件" value={form.op}
+                      onChange={e => {
+                        const op = e.target.value
+                        setForm({...form, op, direction: op.startsWith('l') ? 'down' : op.startsWith('g') ? 'up' : 'both'})
+                      }}>
+                      <option value="lt">低于</option><option value="lte">低于或等于</option>
+                      <option value="gt">高于</option><option value="gte">高于或等于</option>
+                      <option value="between">区间以内（含边界）</option><option value="outside">区间以外（不含边界）</option>
+                    </select>
+                  </label> : <>
+                  <label className="mb-1 block text-2xs font-medium text-dim">异常方向与变化单位</label>
+                  <div className="flex gap-2">
+                    <select
+                      className="field flex-1"
+                      aria-label="异常方向"
+                      value={form.direction}
+                      onChange={(e) => setForm({ ...form, direction: e.target.value as WatchFormState['direction'] })}
+                    >
+                      <option value="down">下降异常</option>
+                      <option value="up">上升异常</option>
+                      <option value="both">双向偏离</option>
+                    </select>
+                    <select
+                      className="field flex-1"
+                      aria-label="变化单位"
+                      value={form.change_unit}
+                      onChange={(e) => setForm({ ...form, change_unit: e.target.value as WatchFormState['change_unit'] })}
+                    >
+                      {(selectedMetricObj?.unit?.includes('%') || form.change_unit === 'pp') && <option value="pp">个百分点 (pp)</option>}
+                      <option value="pct">相对百分比 (%)</option>
+                      <option value="abs">绝对数值（{selectedMetricObj?.unit || '指标单位'}）</option>
+                    </select>
+                  </div></>}
                 </div>
-              </div>
-              <div className="grid grid-cols-2 gap-2">
-                {!isRange(form) && <div>
-                  <label className="mb-1 block text-2xs font-medium text-dim">恢复阈值</label>
-                  <input
-                    type="number"
-                    step="0.1"
-                    className="field tnum"
-                    aria-label="恢复阈值"
-                    placeholder="沿用原恢复规则"
-                    value={form.recover_threshold}
-                    onChange={(e) => setForm({ ...form, recover_threshold: e.target.value === '' ? '' : Number(e.target.value) })}
-                  />
-                </div>}
-                <div>
-                  <label className="mb-1 block text-2xs font-medium text-dim">持续恢复期数</label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={30}
-                    className="field tnum"
-                    value={form.recover_periods}
-                    onChange={(e) => setForm({ ...form, recover_periods: e.target.value === '' ? '' : Number(e.target.value) })}
-                  />
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="mb-1 block text-2xs font-medium text-dim">{isRange(form) ? '下限' : hasSecondThreshold(form) ? '下降阈值' : '异常阈值'}</label>
+                    <input
+                      type="number"
+                      step="0.1"
+                      className="field tnum"
+                      aria-label={isRange(form) ? '下限' : hasSecondThreshold(form) ? '下降阈值' : '异常阈值'}
+                      placeholder={form.original?.form.threshold === '' ? '沿用评分条件' : '请填写阈值'}
+                      value={form.threshold}
+                      onChange={(e) => setForm({ ...form, threshold: e.target.value === '' ? '' : Number(e.target.value) })}
+                    />
+                  </div>
+                  {hasSecondThreshold(form) && <label className="text-2xs font-medium text-dim">
+                    {isRange(form) ? '上限' : '上升阈值'}
+                    <input type="number" step="any" className="field tnum mt-1"
+                      value={form.upper}
+                      onChange={e => setForm({...form, upper: e.target.value === '' ? '' : Number(e.target.value)})} />
+                  </label>}
+                  <div>
+                    <label className="mb-1 block text-2xs font-medium text-dim">连续期数</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={30}
+                      className="field tnum"
+                      aria-label="连续期数"
+                      value={form.consecutive}
+                      onChange={(e) => setForm({ ...form, consecutive: e.target.value === '' ? '' : Number(e.target.value) })}
+                    />
+                  </div>
                 </div>
-              </div>
-              {!editingWatch && selectedMetricObj && (
-                <WatchDefaultsPanel key={form.metric_key} form={form} update={setForm} />
-              )}
-              <WatchSchedule form={form} update={setForm} />
+                <div className="grid grid-cols-2 gap-2">
+                  {!isRange(form) && <div>
+                    <label className="mb-1 block text-2xs font-medium text-dim">恢复阈值</label>
+                    <input
+                      type="number"
+                      step="0.1"
+                      className="field tnum"
+                      aria-label="恢复阈值"
+                      placeholder="沿用原恢复规则"
+                      value={form.recover_threshold}
+                      onChange={(e) => setForm({ ...form, recover_threshold: e.target.value === '' ? '' : Number(e.target.value) })}
+                    />
+                  </div>}
+                  <div>
+                    <label className="mb-1 block text-2xs font-medium text-dim">持续恢复期数</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={30}
+                      className="field tnum"
+                      value={form.recover_periods}
+                      onChange={(e) => setForm({ ...form, recover_periods: e.target.value === '' ? '' : Number(e.target.value) })}
+                    />
+                  </div>
+                </div>
+              </WatchQuestion>
+              <WatchQuestion number={4} title="何时检查？">
+                <WatchSchedule form={form} update={setForm} />
+                {history?.metric_key === form.metric_key && !!history.published_timezone && history.published_timezone !== form.timezone &&
+                  <p className="sm:col-span-2 text-warn">指标按 {history.published_timezone} 确定业务日期，当前检查使用 {form.timezone}，请核对。</p>}
+                {!editingWatch && selectedMetricObj && (
+                  <WatchDefaultsPanel key={form.metric_key} form={form} update={setForm} />
+                )}
+              </WatchQuestion>
+              <WatchQuestion number={5} title="谁能看到提醒？">
+                <WatchRecipients form={form} update={setForm} canManage={advanced} />
+              </WatchQuestion>
               <details className="sm:col-span-2 rounded-lg border p-3" data-testid="watch-advanced">
               <summary className="cursor-pointer font-medium">高级设置 · 调查、核验和资源限额</summary>
               <div className="mt-3 grid gap-3 sm:grid-cols-2">
@@ -1469,8 +1508,8 @@ export function MonitoringWatchesPage() {
               </div>
               </div>
               </details>
-              <div className="sm:col-span-2 flex flex-wrap items-center justify-between gap-2">
-                <p className="text-dim">保存后仍需选择生效版本。外部提醒需另行核对。</p>
+              {selectedMetricObj && <WatchReview form={form} name={selectedMetricObj.name} unit={selectedMetricObj.unit} />}
+              <div className="sm:col-span-2 flex flex-wrap items-center justify-end gap-2">
                 <button
                   type="button"
                   className="btn btn-xs"
@@ -1502,7 +1541,7 @@ export function MonitoringWatchesPage() {
                   {draftPreview.target_preview && (
                     <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-3 text-fg">
                       <div>
-                        命中对象数：<b className="tnum">{draftPreview.target_preview.object_count}</b>（模式 {draftPreview.target_preview.mode}）
+                        命中对象数：<b className="tnum">{draftPreview.target_preview.object_count}</b>（{draftPreview.target_preview.mode === 'overall' ? '整体' : draftPreview.target_preview.mode === 'both' ? '整体和逐个对象' : '逐个对象'}）
                       </div>
                       <div>
                         单次预计检查：<b className="tnum">{draftPreview.target_preview.estimated_checks_per_run}</b> 项
@@ -1512,6 +1551,10 @@ export function MonitoringWatchesPage() {
                       </div>
                     </div>
                   )}
+                  {!!draftPreview.target_preview?.pending_new_objects?.length &&
+                    <p className="text-warn">另有 {draftPreview.target_preview.pending_new_objects.length} 个新对象尚未纳入跟踪。</p>}
+                  {draftPreview.target_preview?.truncated &&
+                    <p className="text-warn">当前名单已达到数量上限，仅检查其中一部分对象。请缩小范围后核对。</p>}
                   {draftPreview.target_preview && draftPreview.target_preview.sample_labels.length > 0 && (
                     <div className="text-dim">
                       受影响对象示例：{draftPreview.target_preview.sample_labels.slice(0, 6).join('、')}

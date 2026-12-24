@@ -51,7 +51,7 @@ export async function checkWatchAccess({browser, base, password, out, page, erro
   assert.doesNotMatch(await dialog.innerText(), /暂无可用于监控的指标|预计覆盖/)
   await page.screenshot({path: join(out, 'retry-metrics.png')})
   await button(dialog, '重新加载指标').click()
-  await button(dialog, '结构化表单配置').click()
+  await button(dialog, '逐项填写').click()
   const metric = dialog.getByLabel('监控指标')
   assert.equal(await metric.inputValue(), '')
   assert.doesNotMatch(await dialog.innerText(), /预计覆盖|设为全量范围/)

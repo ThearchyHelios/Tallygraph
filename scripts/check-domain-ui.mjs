@@ -156,7 +156,7 @@ try {
   await page.screenshot({path: join(out, 'replay.png')})
   await page.goto(url + '/monitoring/watches')
   await button('新建指标跟踪').click()
-  await button('结构化表单配置').click()
+  await button('逐项填写').click()
   await page.getByLabel('监控指标').selectOption(draft.watch.metric_key)
   assert.equal(await page.getByLabel('变化单位').inputValue(), retail ? 'pp' : 'abs')
   assert.equal(await page.getByLabel('调度 Cron').inputValue(), cron)

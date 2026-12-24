@@ -154,7 +154,7 @@ export function BusinessScopePicker({
       }
       emit(obj, Object.keys(obj).length === 0 ? explicitAllScope : false, monitoringTarget, null)
     } catch {
-      emit(scope, explicitAllScope, monitoringTarget, 'JSON 格式无效，已阻止保存以避免静默扩大为全量查询')
+      emit(scope, explicitAllScope, monitoringTarget, 'JSON 格式无效，请修改后再保存。')
     }
   }
 
@@ -208,9 +208,9 @@ export function BusinessScopePicker({
       {/* Step 1: Filter Scope (Which objects?) */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="font-medium text-fg">
-          1. 筛选业务范围（要跟踪哪些对象）
+          选择跟踪范围
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
           <div className="relative">
             <Search size={12} className="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 text-dim" />
             <input
@@ -230,7 +230,7 @@ export function BusinessScopePicker({
             }`}
             onClick={clearAllFilters}
           >
-            {!hasScopeFilters && explicitAllScope ? '✓ 显式全量范围' : '设为全量范围'}
+            {!hasScopeFilters && explicitAllScope ? '✓ 全部已授权对象' : '设为全量范围'}
           </button>
         </div>
       </div>
@@ -245,7 +245,7 @@ export function BusinessScopePicker({
         >
           <ShieldAlert size={13} className="shrink-0 text-[var(--warn)]" />
           <span className="text-fg">
-            请先勾选具体业务对象，或主动点击右上角「设为全量范围」以确认监控全部已授权对象（防止未选范围时静默扩大为全量查询）。
+            请选择要跟踪的对象。若要跟踪全部已授权对象，请选「设为全量范围」。
           </span>
         </div>
       )}
@@ -314,25 +314,25 @@ export function BusinessScopePicker({
         <div className="mt-1 flex flex-col gap-2 border-t pt-2.5">
           <div className="flex items-center gap-1.5 font-medium text-fg">
             <Layers size={13} className="text-accent" />
-            2. 独立判断粒度（整体汇总或逐对象跟踪）
+            如何判断异常？
           </div>
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
             {(
               [
                 {
                   id: 'per_object',
-                  title: '逐个对象独立跟踪',
-                  desc: '每个对象独立建基线与连续计数，避免单对象异常被均值掩盖',
+                  title: '逐个检查',
+                  desc: '每个对象单独判断，分别计算连续异常期数',
                 },
                 {
                   id: 'overall',
-                  title: '整体汇总监控',
-                  desc: '按筛选范围合并为一条曲线判断（兼容旧任务默认口径）',
+                  title: '只看整体',
+                  desc: '汇总所选范围的数据，只判断整体是否异常',
                 },
                 {
                   id: 'both',
-                  title: '整体与逐对象并行',
-                  desc: '同时追踪整体大盘和每个细粒度对象，标出被均值掩盖的局部异常',
+                  title: '两者都看',
+                  desc: '即使整体正常，也能看到个别对象的异常',
                 },
               ] as const
             ).map((opt) => {
@@ -341,6 +341,7 @@ export function BusinessScopePicker({
                 <button
                   key={opt.id}
                   type="button"
+                  aria-pressed={active}
                   onClick={() => handleModeChange(opt.id)}
                   className={`flex flex-col gap-0.5 rounded-lg border p-2 text-left transition ${
                     active ? 'border-[var(--accent)] bg-[var(--accent)]/10' : 'bg-panel hover:border-[var(--accent)]/50'
@@ -356,7 +357,7 @@ export function BusinessScopePicker({
           {monitoringTarget.mode !== 'overall' && (
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               <div>
-                <label className="mb-1 block text-2xs text-dim">按哪个业务对象维度逐个拆分</label>
+                <label className="mb-1 block text-2xs text-dim">按哪类对象逐个检查</label>
                 <select
                   className="field h-8 text-xs"
                   value={monitoringTarget.split_by[0] ?? ''}
@@ -390,7 +391,7 @@ export function BusinessScopePicker({
                   }
                 >
                   <option value="auto_include_authorized">自动纳入已授权新增对象（初期标为历史不足）</option>
-                  <option value="require_approval">进入待主管确认清单，审批后纳入</option>
+                  <option value="require_approval">新对象先不纳入，核对范围后保存新版本</option>
                 </select>
               </div>
             </div>
@@ -400,8 +401,8 @@ export function BusinessScopePicker({
           {preview && <div className="rounded-md border bg-panel px-3 py-2 text-2xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="font-medium text-fg">
-                监控名单与成本预览：预计覆盖 <strong className="tnum text-accent">{preview.count}</strong> 个对象，每次检查执行{' '}
-                <strong className="tnum">{preview.checksPerRun}</strong> 项独立判定（批量 1 次分组取数，仅异常对象触发归因）
+                预计覆盖 <strong className="tnum text-accent">{preview.count}</strong> 个对象，每次检查{' '}
+                <strong className="tnum">{preview.checksPerRun}</strong> 项。实际名单请在保存前预览。
               </span>
             </div>
             {preview.samples.length > 0 && (
@@ -429,7 +430,7 @@ export function BusinessScopePicker({
             onClick={() => setShowAdvanced((v) => !v)}
           >
             {showAdvanced ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-            高级范围配置（仅技术人员校验使用）
+            高级范围设置
           </button>
           {showAdvanced && (
             <div className="mt-1.5 flex flex-col gap-1">

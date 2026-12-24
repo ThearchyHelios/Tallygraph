@@ -9,6 +9,8 @@ from openpyxl import Workbook
 import pytest
 import uvicorn
 
+from app.core.crypto import encrypt
+from app.db.models import NotifyChannel
 from app.main import app
 from app.web import mount_web
 from tests.appdb import isolated_sqlite_app_db
@@ -66,6 +68,11 @@ async def test_domain_workspace(scene, tmp_path):
 
     model = os.getenv("AGENTLAB_WATCH_LIVE_MODEL")
     async with isolated_sqlite_app_db(tmp_path) as session, asyncio.timeout(180 if model else 120):
+        # Tests stop at shadow mode. This inert channel verifies recipient selection and preservation.
+        session.add(NotifyChannel(name="测试提醒", scope="global", format="generic",
+                                  url=encrypt("https://example.invalid/no-send"),
+                                  events=["monitoring.incident"], enabled=True))
+        await session.commit()
         if model:
             await configure_watch_provider(session, model)
         with socket.socket() as sock:

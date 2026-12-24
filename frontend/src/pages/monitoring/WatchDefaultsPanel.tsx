@@ -51,7 +51,10 @@ export function WatchDefaultsPanel({form, update}: {
         next.cron = defaults.cron
         next.frequency = undefined
       }
-      if (defaults.timezone != null) next.timezone = defaults.timezone
+      if (defaults.timezone != null) {
+        next.timezone = defaults.timezone
+        next.timezoneChosen = true
+      }
       if (defaults.max_queries != null) next.max_queries = defaults.max_queries
       if (defaults.max_seconds != null) next.max_seconds = defaults.max_seconds
       if (defaults.max_llm_calls != null && !keepDisabled) {

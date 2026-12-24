@@ -10,6 +10,9 @@ export type WatchFormState = {
   metric_key: string
   grain: string
   timezone: string
+  timezoneChosen?: boolean
+  notifications: unknown[]
+  pendingRemoval?: number[]
   scope: Config
   explicitAllScope: boolean
   scopeError: string | null
@@ -46,7 +49,7 @@ export function defaultsFor(metric?: SemanticMetricSummary): WatchFormState {
   const grain = metric?.default_time_grain || 'day'
   return {
     name: '', description: '', metric_key: metric?.key || '', grain, timezone: 'Asia/Shanghai',
-    scope: {}, explicitAllScope: false, scopeError: null, monitoringTarget: defaultTarget,
+    notifications: [], scope: {}, explicitAllScope: false, scopeError: null, monitoringTarget: defaultTarget,
     cron: scheduleFor(grain), on_data_update: false,
     baseline_kind: ['week', 'month'].includes(grain) ? 'previous_period' : 'same_weekday_prev_week',
     direction: 'down', change_unit: changeUnit({}, metric?.unit), op: 'lt', threshold: 3, upper: 3,
@@ -76,6 +79,7 @@ export function watchForm(source: Source, unit = '', editing = false): WatchForm
   const form: WatchFormState = {
     name: source.name, description: source.description, metric_key: source.metric_key,
     grain: String(config.grain ?? 'day'), timezone: String(config.timezone ?? 'Asia/Shanghai'),
+    notifications: editing && Array.isArray(config.notifications) ? config.notifications : [],
     scope, explicitAllScope: editing && !Object.keys(scope).length && config.explicit_all_scope !== false, scopeError: null,
     monitoringTarget: (config.monitoring_target ?? rule.monitoring_target ?? defaultTarget) as MonitoringTargetConfig,
     cron: String(schedule.cron ?? ''), on_data_update: Boolean(schedule.on_data_update),
@@ -175,12 +179,13 @@ export function buildDraftConfigFromForm(f: WatchFormState): Config {
     metric_key: f.metric_key, grain: f.grain, timezone: f.timezone, scope: f.scope,
     explicit_all_scope: f.explicitAllScope, monitoring_target: target, baseline,
     rule: revisedRule(f, record(saved.rule)), budget, schedule,
-    notifications: saved.notifications ?? [], require_verified_trust: f.require_verified_trust,
+    notifications: f.notifications, require_verified_trust: f.require_verified_trust,
   }
 }
 
 export function watchFormError(f: WatchFormState): string {
   if (!f.metric_key) return '请选择要跟踪的指标。'
+  if (f.pendingRemoval) return '请先确认或取消移除提醒渠道。'
   if (f.scopeError) return f.scopeError
   if (!Object.keys(f.scope).length && !f.explicitAllScope) return '请选择业务对象，或点击「设为全量范围」。'
   if (f.monitoringTarget.mode !== 'overall' && !f.monitoringTarget.split_by.length) return '请选择要逐个检查的对象类型。'
