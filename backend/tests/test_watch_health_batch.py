@@ -75,9 +75,15 @@ async def test_one_page_of_watch_health_has_a_fixed_read_budget(iso_env, scene):
         statements.clear()
         result = await client.get(MAINT + "overview?limit=50")
         assert result.is_success, result.text
+        page_reads = len(statements)
+        statements.clear()
+        issues = await client.get(MAINT + "overview?limit=1&issues=1")
+        assert issues.is_success and len(issues.json()["items"]) == 1 and issues.json()["next_cursor"]
+        filtered_reads = len(statements)
     finally:
         event.remove(engine, "before_cursor_execute", count)
-    assert 0 < len(statements) <= few <= 14, (few, len(statements))
+    assert 0 < page_reads <= few <= 14, (few, page_reads)
+    assert 0 < filtered_reads <= 14, filtered_reads
     items = {item["id"]: item for item in result.json()["items"]}
     assert len(items) == 50 and moved.id not in items and result.json()["next_cursor"] is None
     for i, watch in enumerate(watches):

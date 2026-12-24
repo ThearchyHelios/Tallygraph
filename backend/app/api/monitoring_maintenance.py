@@ -97,19 +97,23 @@ async def maintenance_items(session, principal, *, cursor, limit, q, issues):
     if cursor and not await visible_watch_ids(session, principal, watch_id=cursor):
         return [], None
     needle = q.strip().casefold()
-    items = []
+    items, candidates = [], {}
     while True:
-        window = await list_watches(session, cursor=cursor, limit=100 if issues or needle else limit + 1)
-        candidates = {w["id"]: w for w in window["items"]
-                      if needle in (w["name"] + " " + w["owner"]).casefold()}
-        ids = await visible_watch_ids(session, principal, candidate_ids=list(candidates))
+        window = await list_watches(session, cursor=cursor, limit=100)
+        cursor = window["next_cursor"]
+        matches = {w["id"]: w for w in window["items"] if needle in (w["name"] + " " + w["owner"]).casefold()}
+        visible = set(await visible_watch_ids(session, principal, candidate_ids=list(matches)))
+        candidates.update((wid, watch) for wid, watch in matches.items() if wid in visible)
+        # Without a health filter only evaluate the displayed page. Gather enough
+        # authorized rows for pagination before reading observations or coverage.
+        if not issues and cursor and len(candidates) <= limit:
+            continue
+        ids = list(candidates) if issues else list(candidates)[:limit]
         statuses = await get_watches_health(session, ids)
         if len(statuses) != len(ids):
             raise HTTPException(409, STALE)
-        for wid, watch in candidates.items():
-            if wid not in statuses:
-                continue
-            health = statuses[wid]
+        for wid in ids:
+            watch, health = candidates[wid], statuses[wid]
             if issues and health["healthy"] and not health["followup_count"] and watch["state"] != "paused":
                 continue
             if len(items) == limit:
@@ -122,9 +126,11 @@ async def maintenance_items(session, principal, *, cursor, limit, q, issues):
                 "draft": selected_fields(watch["draft_config"]),
                 "notifications": len(watch["draft_config"].get("notifications") or []),
             })
-        cursor = window["next_cursor"]
+        if not issues and len(candidates) > limit:
+            return items, items[-1]["id"]
         if not cursor:
             return items, None
+        candidates.clear()
 
 
 @router.get("/overview")
@@ -140,6 +146,8 @@ async def overview(cursor: str | None = Query(None, max_length=32), limit: int =
     ).order_by(AuditEvent.at.desc()).limit(10))
     rows = list(events)
     refs = {i["id"] for e in rows for i in e.data["items"]}
+    if not refs:
+        return dict(items=items, next_cursor=next_cursor, receipts=[])
     ids = set(await visible_watch_ids(session, deps.current_principal(), candidate_ids=refs))
     revisions = dict((await session.execute(select(MetricWatch.id, MetricWatch.revision).where(
         MetricWatch.id.in_(refs.intersection(ids)), MetricWatch.state != "archived"))).all())
