@@ -83,6 +83,10 @@ def test_provider_thinking_off_payloads_across_vendors() -> None:
     ds_hint = _openai_reasoning_hint("openai_compatible", "deepseek-v3.2", off_spec)
     assert ds_hint["extra_body"] == {"thinking": {"type": "disabled"}}
 
+    for model in ("deepseek-v4.1-flash-1214", "route/deepseek-v4-flash"):
+        assert _openai_reasoning_hint("openai_compatible", model, off_spec) == {"reasoning_effort": "none"}
+        assert _openai_reasoning_hint("openai_compatible", model, ModelSpec()) == {}
+
     gpt_hint = _openai_reasoning_hint("openai", "gpt-5", off_spec)
     assert gpt_hint == {"reasoning_effort": "low"}
 

@@ -385,6 +385,10 @@ def _openai_reasoning_hint(provider_kind: str, model: str, spec: ModelSpec) -> d
                     "chat_template_kwargs": {"enable_thinking": False},
                 }
             }
+        # Compatible gateways can reject the native thinking field and silently
+        # restart with reasoning enabled. Use their supported off value for V4.
+        if provider_kind == "openai_compatible" and norm.startswith("deepseek-v4"):
+            return {"reasoning_effort": "none"}
         if norm.startswith(("glm", "kimi", "deepseek", "doubao")):
             return {"extra_body": {"thinking": {"type": "disabled"}}}
         if provider_kind == "openai":
