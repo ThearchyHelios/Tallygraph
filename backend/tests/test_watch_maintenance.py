@@ -156,6 +156,7 @@ async def test_watch_maintenance_browser(iso_env, scene, monkeypatch):
     })
     assert disabled.is_success
     first["revision"] = disabled.json()["revision"]
+    await _other_watches(iso_env[0])
     password = uuid4().hex
     out = Path(os.getenv("AGENTLAB_MODELING_OUT", tmp)) / "maintenance" / scene[0]
     out.mkdir(parents=True, exist_ok=True)
@@ -174,3 +175,47 @@ async def test_watch_maintenance_browser(iso_env, scene, monkeypatch):
     finally:
         await admin.aclose()
         remember_settings({})
+
+
+async def _other_watches(session):
+    from app.db.base import utcnow
+    from app.db.models_monitoring import MetricWatch
+
+    from datetime import timedelta
+    now = utcnow() - timedelta(days=1)
+    # Equal timestamps, one hidden match and the only visible fault at the end.
+    session.add_all(MetricWatch(
+        id=f"watch{index:03}", created_at=now, owner="Group_10%" if index == 1 else "GroupA100",
+        name="复核对象" + str(index), metric_key="eligible_total",
+        last_error="internal failure" if index <= 1 else None,
+        draft_config={"_source_access": {"connection": "revoked"}} if not index else {},
+    ) for index in range(54))
+    await session.commit()
+
+
+@pytest.mark.parametrize("scene", CASES, ids=lambda x: x[0])
+async def test_find_authorized_fault_beyond_first_pages(iso_env, scene):
+    session, client, _ = iso_env
+    await setup_metrics(iso_env, scene)
+    await _other_watches(session)
+
+    async def search(**params):
+        result = await client.get(MAINT + "overview", params=params)
+        assert result.is_success and "internal failure" not in result.text
+        return result.json()
+
+    result = await search(issues=True)
+    assert [item["id"] for item in result["items"]] == ["watch001"]
+    assert result["next_cursor"] is None
+    assert (await search(q=" group_10% "))["items"] == result["items"]
+    assert not (await search(q="复核对象0"))["items"]
+    assert not (await search(issues=True, q="GroupA"))["items"]
+    items, cursor = [], ""
+    while True:
+        page = await search(q="复核", limit=17, cursor=cursor)
+        items += [item["id"] for item in page["items"]]
+        cursor = page["next_cursor"]
+        if not cursor:
+            break
+        assert cursor == items[-1] and len(items) <= 53
+    assert items == [f"watch{index:03}" for index in range(53, 0, -1)]

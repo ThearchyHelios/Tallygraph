@@ -91,39 +91,63 @@ def selected_fields(config: dict) -> dict:
     return {k: result[k] for k in FIELDS if result.get(k) is not None}
 
 
+async def maintenance_items(session, principal, *, cursor, limit, q, issues):
+    # Authorization includes every pinned version. Apply it in bounded windows,
+    # then evaluate drift, coverage and incidents using the same health as detail.
+    if cursor and not await visible_watch_ids(session, principal, watch_id=cursor):
+        return [], None
+    needle = q.strip().casefold()
+    items = []
+    while True:
+        window = await list_watches(session, cursor=cursor, limit=100 if issues or needle else limit + 1)
+        candidates = {w["id"]: w for w in window["items"]
+                      if needle in (w["name"] + " " + w["owner"]).casefold()}
+        ids = await visible_watch_ids(session, principal, candidate_ids=list(candidates))
+        statuses = await get_watches_health(session, ids)
+        if len(statuses) != len(ids):
+            raise HTTPException(409, STALE)
+        for wid, watch in candidates.items():
+            if wid not in statuses:
+                continue
+            health = statuses[wid]
+            if issues and health["healthy"] and not health["followup_count"] and watch["state"] != "paused":
+                continue
+            if len(items) == limit:
+                return items, items[-1]["id"]
+            items.append({
+                **{key: watch[key] for key in ("id", "name", "owner", "state", "revision", "active_version",
+                                                "latest_version", "last_checked_at")},
+                **{key: health[key] for key in ("healthy", "definition_drifted", "followup_count",
+                                                "quality_blocked_count", "schedule_coverage")},
+                "draft": selected_fields(watch["draft_config"]),
+                "notifications": len(watch["draft_config"].get("notifications") or []),
+            })
+        cursor = window["next_cursor"]
+        if not cursor:
+            return items, None
+
+
 @router.get("/overview")
-async def overview(cursor: str | None = None, limit: int = Query(20, ge=1, le=50),
+async def overview(cursor: str | None = Query(None, max_length=32), limit: int = Query(20, ge=1, le=50),
+                   q: str = Query("", max_length=320), issues: bool = False,
                    session: AsyncSession = Depends(get_session)):
     deps.ensure_role("builder")
-    ids = await visible_watch_ids(session, deps.current_principal())
-    data = await list_watches(session, visible_ids=ids, cursor=cursor, limit=limit)
-    statuses = await get_watches_health(session, [watch["id"] for watch in data["items"]])
-    items = []
-    for watch in data["items"]:
-        health = statuses.get(watch["id"])
-        if health is None:
-            raise HTTPException(409, STALE)
-        items.append({
-            **{key: watch[key] for key in ("id", "name", "owner", "state", "revision", "active_version",
-                                            "latest_version", "last_checked_at")},
-            **{key: health[key] for key in ("healthy", "definition_drifted", "followup_count",
-                                            "quality_blocked_count", "schedule_coverage")},
-            "draft": selected_fields(watch["draft_config"]),
-            "notifications": len(watch["draft_config"].get("notifications") or []),
-        })
+    items, next_cursor = await maintenance_items(
+        session, deps.current_principal(), cursor=cursor, limit=limit, q=q, issues=issues)
     events = await session.scalars(select(AuditEvent).filter_by(
         subject_kind="watch_batch", actor=deps.current_principal().username,
         action="watch.drafts",
     ).order_by(AuditEvent.at.desc()).limit(10))
     rows = list(events)
     refs = {i["id"] for e in rows for i in e.data["items"]}
+    ids = set(await visible_watch_ids(session, deps.current_principal(), candidate_ids=refs))
     revisions = dict((await session.execute(select(MetricWatch.id, MetricWatch.revision).where(
         MetricWatch.id.in_(refs.intersection(ids)), MetricWatch.state != "archived"))).all())
     receipts = [dict(id=e.id, at=e.at, count=sum(i["changed"] for i in e.data["items"]),
                      available=all(revisions.get(i["id"]) == i["revision"] + 1
                                    for i in e.data["items"] if i["changed"])) for e in rows
                 if all(i["id"] in ids for i in e.data["items"])]
-    return dict(items=items, next_cursor=data["next_cursor"], receipts=receipts)
+    return dict(items=items, next_cursor=next_cursor, receipts=receipts)
 
 
 class Target(Strict):

@@ -31,8 +31,13 @@ export type Preview = {
 export const getWatchDefaults = () => get<WatchDefaults>(base + '/defaults')
 export const saveWatchDefaults = (revision: number, settings: Defaults) =>
   post<WatchDefaults>(base + '/defaults', {revision, settings})
-export const overview = (cursor?: string | null) =>
-  get<Overview>(base + '/overview' + (cursor ? '?cursor=' + encodeURIComponent(cursor) : ''))
+export function overview(q: string, issues: boolean, cursor?: string | null, signal?: AbortSignal) {
+  const params = new URLSearchParams()
+  if (cursor) params.set('cursor', cursor)
+  if (q.trim()) params.set('q', q.trim())
+  if (issues) params.set('issues', '1')
+  return get<Overview>(base + '/overview?' + params, {signal})
+}
 export const previewDrafts = (input: Edit) => post<Preview>(base + '/drafts', input)
 export const saveDrafts = (input: Edit, confirm: string) =>
   post<{saved: number}>(base + '/drafts', {...input, confirm})

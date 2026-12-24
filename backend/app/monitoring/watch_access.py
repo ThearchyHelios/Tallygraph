@@ -48,7 +48,7 @@ async def freeze_access(session, key, principal):
     return source_access(source, principal)
 
 
-async def visible_watch_ids(session, principal, *, watch_id=None):
+async def visible_watch_ids(session, principal, *, watch_id=None, candidate_ids=None):
     # Observations can be present without a report. Check the underlying
     # versions, including history, before accepting the watch as a whole.
     stmt = (select(MetricWatch.id, MetricWatch.draft_config, DataSource,
@@ -59,6 +59,10 @@ async def visible_watch_ids(session, principal, *, watch_id=None):
             .where(DataSource.enabled.is_(True)).execution_options(populate_existing=True))
     if watch_id is not None:
         stmt = stmt.where(MetricWatch.id == watch_id)
+    if candidate_ids is not None:
+        if not candidate_ids:
+            return []
+        stmt = stmt.where(MetricWatch.id.in_(candidate_ids))
     if principal.mode != "off" and not principal.at_least("builder"):
         if not principal.username:
             return []

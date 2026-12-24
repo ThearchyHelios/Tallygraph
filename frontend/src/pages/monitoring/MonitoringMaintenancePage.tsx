@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import { atLeast, useAuth } from '../../store/auth'
 import { cronOf, freqOf } from '../../lib/freq'
 import {
@@ -63,14 +63,16 @@ export function MonitoringMaintenancePage() {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [message, setMessage] = useState('')
-  const [onlyIssues, setOnlyIssues] = useState(false)
+  const [params] = useSearchParams()
+  const [onlyIssues, setOnlyIssues] = useState(params.get('issues') === '1')
+  const [filtering, setFiltering] = useState(false)
   const [search, setSearch] = useState('')
   const [useDefaults, setUseDefaults] = useState(false)
   const refresh = async () => {
     select([])
     setReview(undefined)
     setPending(undefined)
-    const [pref, list] = await Promise.all([getWatchDefaults(), overview()])
+    const [pref, list] = await Promise.all([getWatchDefaults(), overview(search, onlyIssues)])
     setDefaults(pref)
     setData(list)
   }
@@ -83,6 +85,24 @@ export function MonitoringMaintenancePage() {
     } finally { setBusy(false) }
   }
   useEffect(() => { void act(refresh) }, [])
+  useEffect(() => {
+    if (!filtering) return
+    const controller = new AbortController()
+    const timer = window.setTimeout(async () => {
+      try {
+        const list = await overview(search, onlyIssues, null, controller.signal)
+        if (!controller.signal.aborted) setData(list)
+      } catch (e) {
+        if (!controller.signal.aborted) setError(e instanceof Error ? e.message : '查询失败，请刷新清单。')
+      } finally {
+        if (!controller.signal.aborted) setFiltering(false)
+      }
+    }, 220)
+    return () => {
+      window.clearTimeout(timer)
+      controller.abort()
+    }
+  }, [search, onlyIssues, filtering])
   const show = (edit: Edit) => act(async () => {
     setReview(undefined)
     setReview({edit, preview: await previewDrafts(edit)})
@@ -94,12 +114,18 @@ export function MonitoringMaintenancePage() {
     void show({targets, settings, defaults_revision: useDefaults ? defaults!.revision : undefined})
   }
   const changed = review?.preview.items.filter(item => item.changed).length ?? 0
-  const filtered = (data?.items || []).filter(i =>
-    (!onlyIssues || !i.healthy || i.followup_count || i.definition_drifted || i.state === 'paused') &&
-    (i.name + ' ' + i.owner).toLocaleLowerCase().includes(search.trim().toLocaleLowerCase()))
   const selectRows = (ids: string[]) => { select(ids); setReview(undefined) }
+  const filter = (q: string, issues: boolean) => {
+    selectRows([])
+    setError('')
+    setMessage('')
+    setSearch(q)
+    setOnlyIssues(issues)
+    setFiltering(true)
+    setData(old => old && {...old, items: [], next_cursor: null, receipts: []})
+  }
   return <MonitoringLayout title="监控维护" subtitle="集中核对运行状态和草稿，线上版本保持不变"
-    actions={<button className="btn btn-sm" disabled={busy} onClick={() => void act(refresh)}>刷新清单</button>}>
+    actions={<button className="btn btn-sm" disabled={busy || filtering} onClick={() => void act(refresh)}>刷新清单</button>}>
     <div className="mx-auto max-w-5xl space-y-4 text-sm" data-maintenance="">
       {error && <p role="alert" className="rounded border border-danger p-3 text-danger">{error}</p>}
       {message && <p role="status" className="rounded border bg-panel p-3 text-accent">{message}</p>}
@@ -127,11 +153,11 @@ export function MonitoringMaintenancePage() {
         <section className="rounded-xl border bg-panel p-4">
           <div className="mb-2 flex flex-wrap items-center gap-3">
             <h2 className="font-medium">监控清单 · 已选 {selection.length} 项</h2>
-            <input className="field" aria-label="搜索已加载的监控" placeholder="按名称或负责人筛选"
-              value={search} onChange={e => {setSearch(e.target.value); selectRows([])}} />
-            <label><input type="checkbox" checked={onlyIssues} onChange={e => {setOnlyIssues(e.target.checked); selectRows([])}} /> 只看需处理</label>
+            <input className="field" aria-label="搜索所有可见监控" maxLength={320} placeholder="按名称或负责人筛选"
+              value={search} onChange={e => filter(e.target.value, onlyIssues)} />
+            <label><input type="checkbox" checked={onlyIssues} onChange={e => filter(search, e.target.checked)} /> 只看需处理</label>
           </div>
-          {filtered.map(i => <div key={i.id} className="flex flex-wrap items-center justify-between gap-2 border-t py-3">
+          {data.items.map(i => <div key={i.id} className="flex flex-wrap items-center justify-between gap-2 border-t py-3">
             <label className="flex min-w-0 items-start gap-3">
               <input type="checkbox" className="mt-1" checked={selection.includes(i.id)}
                 disabled={i.state === 'archived' || (!selection.includes(i.id) && selection.length >= 50)}
@@ -147,9 +173,10 @@ export function MonitoringMaintenancePage() {
               {i.state !== 'archived' && <Link className="btn btn-xs" to={'/monitoring/watches?edit=' + i.id}>查看草稿</Link>}
             </div>
           </div>)}
-          {!filtered.length && <p className="my-3 text-dim">已加载清单中没有匹配的监控。</p>}
+          {filtering && <p className="my-3 text-dim" role="status">正在查询全部可见监控…</p>}
+          {!filtering && !error && !data.items.length && <p className="my-3 text-dim">没有匹配的可见监控。</p>}
           {data.next_cursor && <button className="btn btn-sm" onClick={() => void act(async () => {
-            const next = await overview(data.next_cursor)
+            const next = await overview(search, onlyIssues, data.next_cursor)
             setData({...next, items: [...data.items, ...next.items]})
           })}>加载更多</button>}
         </section>
