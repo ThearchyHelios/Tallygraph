@@ -1,19 +1,25 @@
-"""Change one verified operand from the preceding successful question in this conversation."""
+"""Edit an authorized, evidenced business question. Never replay a transcript as state."""
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import date
 import re
 
-from app.chat import clarification, intent, meaning, metric_choice, object_filters
+from app.chat import attribution_scope, clarification, intent, intent_breakdown, meaning, metric_choice, object_filters, period
 from app.db.base import SessionLocal
-from app.db.models import Run
+from app.db.models import ConversationTurn, Run
 from app.db.models_chat import ChatTurnJob
-from app.semantics.execution import BINDINGS, capture_scope
+from app.semantics.execution import BINDINGS, receipts
 
-_UNCERTAIN = "想沿用上一问的指标和日期吗？请只提供要替换的对象名称或编号，或写明新的完整问题。"
-_PREFIX = re.compile(r"^(?:那(?:么)?|请|再|我想|帮我|换(?:成|到)|改(?:成|为)|只看|看(?:看|一下)?|查(?:一下)?|如果是|用|\s)+")
-_SUFFIX = re.compile(r"(?:的话|呢|怎么样|如何|是多少|多少|吧|啊|呀|[？?。，,！!\s])+$")
+_UNCERTAIN = "还不能确认要改哪些条件，已保留上一次查询。请说明要换的对象、时间或分组。"
+_EXPIRED = "上次的查询范围无法继续使用，请重新写明指标、对象和日期。"
+_PREFIX = re.compile(r"^(?:那(?:么)?|请|再|我想|帮我|换(?:成|到)|改(?:成|为)|只看|看(?:看|一下)?|查(?:一下)?|如果是|用|[，,\s])+")
+_SUFFIX = re.compile(r"(?:的话|呢|怎么样|如何|是多少|多少|吧|啊|呀|了|[？?。，,！!\s])+$")
+_UNDO = re.compile(r"(?:请|帮我)?(?:再)?(?:撤销|撤回|取消)(?:上一次|上次|刚才的?|一次)?(?:修改|改动|操作)?|回到(?:上一次|上次|上一问|之前)(?:的条件)?")
+_RESET = re.compile(r"(?:请|帮我)?(?:重新开始|换个话题|清空(?:对话)?上下文|开始新问题|不再沿用上次条件)")
+_CLEAR = re.compile(r"(?:取消|移除|清除|清空|不限(?:制)?|所有|全部)(.*?)(?:的?筛选(?:条件)?|的?限制)?")
+_ALL = {"所有筛选", "全部筛选", "全部筛选条件", "所有筛选条件", "筛选条件", "筛选"}
+_TOTAL = re.compile(r"合起来(?:看|算)?|合计|汇总|总计|不分组|取消分组")
 
 
 @dataclass(frozen=True)
@@ -23,87 +29,167 @@ class Prior:
     scope: dict
     request: dict
     metric: object
+    turn_id: str
+    labels: dict
+    undo: bool = False
+
+    @property
+    def label(self):
+        return self.context.get("可更换对象", "")
 
 
-def candidate(text):
-    return bool(text and len(text) <= 100 and (
-        _PREFIX.match(text) or _SUFFIX.search(text) or object_filters._CODE.fullmatch(text.casefold())
-    ))
+def reset(text):
+    return bool(_RESET.fullmatch(_SUFFIX.sub("", text.strip())))
+
+
+def undo(text):
+    return bool(_UNDO.fullmatch(_SUFFIX.sub("", text.strip())))
+
+
+def _eligible(job, execution, sources):
+    return (job and job.actor == execution.actor and job.conversation_id == execution.conversation_id
+            and job.status == "succeeded" and job.run_id and job.request.get("business")
+            and job.request.get(BINDINGS)
+            and {item["id"] for item in job.request.get("scope") or []} == set(sources))
 
 
 async def previous(execution, sources, text):
-    """Never use a client-edited answer, a different reader, or an outdated grant."""
     previous_id = execution.request.get("previous_turn")
-    if not previous_id or not candidate(text):
+    if not previous_id or reset(text) or not text or len(text) > 512:
         return None
     async with SessionLocal() as session:
         job = await session.get(ChatTurnJob, previous_id)
-        if (not job or job.actor != execution.actor or job.conversation_id != execution.conversation_id
-                or not job.run_id or job.status != "succeeded" or not job.request.get("business")
-                or {item["id"] for item in job.request.get("scope") or []} != set(sources)):
+        if not _eligible(job, execution, sources):
             return None
+        if undo(text):
+            parent = job.request.get("business_parent")
+            if not parent:
+                return None
+            job = await session.get(ChatTurnJob, parent)
+            if not _eligible(job, execution, sources):
+                return None
         subject = clarification.Subject.load(job.request["business"])
-        if not subject.selected or subject.members or subject.published_selected or subject.options:
+        if not (subject.selected or subject.members) or subject.published_selected or subject.options:
             return None
         run = await session.get(Run, job.run_id)
         if not run or run.status != "succeeded":
             return None
         scope = (run.options or {}).get(meaning.OPTION) or {}
-        if (not scope.get("metric_id") or scope.get("metric_group") or scope.get("comparison")
-                or len(scope.get("metric_filters") or {}) != 1 or not job.request.get(BINDINGS)):
+        row = await session.get(ConversationTurn, job.id)
+        verified = await attribution_scope.comparison(session, row)
+        if not verified or not verified.bindings or receipts(verified.bindings) != job.request[BINDINGS]:
             return None
-        try:
-            await capture_scope(session, scope, expected=job.request[BINDINGS], definition_ref=job.request.get("definition_ref"))
-        except (PermissionError, ValueError):
+        items = scope.get("metrics") or [scope]
+        revisions = tuple((item["metric_id"], item["metric_version"]) for item in items)
+        if revisions != (subject.members or (subject.selected,)):
             return None
-        chosen = await metric_choice.choose(session, subject.question, sources, selected=subject.selected)
-        new = await metric_choice.choose(session, text, sources)
-        if not chosen.metric or new.metric or new.multiple or new.question:
+        metric = verified.bindings[items[0]["metric_key"]].metric
+        labels = object_filters.spoken_labels([d for d in metric.dimensions or [] if not d.get("contribution_only")])
+        filters = scope.get("metric_filters") or {}
+        if not all(labels.get(k) for k in filters):
             return None
-        key, = scope["metric_filters"]
-        labels = object_filters.spoken_labels(chosen.metric.dimensions or [])
-        if not labels.get(key):
-            return None
-        context = {"指标": scope["metric_name"], "可更换对象": labels[key]}
-        return Prior(subject, context, scope, job.request, chosen.metric)
+        context = {"指标": "、".join(item["metric_name"] for item in items),
+                   "起止": [scope.get("start"), scope.get("end")], "粒度": meaning.GRAINS.get(scope.get("grain")),
+                   "筛选": object_filters.display_names(scope), "分组": scope.get("group_label", ""),
+                   "可用维度": list(filter(None, labels.values()))[:16]}
+        if len(filters) == 1:
+            context["可更换对象"] = labels[next(iter(filters))]
+        return Prior(subject, context, scope, job.request, metric, job.id, labels, undo(text))
 
 
-def amend(prior: Prior | None, question, reading):
-    """Accept exactly one new value. Replay the full old question with the original metric revision."""
+def _compose(prior, p, filters, group):
+    """Reconstruct only verified operands. The normal planner checks each member again."""
+    items = prior.scope.get("metrics") or [prior.scope]
+    words = [v if prior.labels[k] in v else f"{prior.labels[k]} {v}" for k, v in filters.items()]
+    if group:
+        words.append(f"按{prior.labels[group]}分组")
+    words.append("和".join(m["metric_name"] for m in items))
+    values = tuple((prior.labels[k] if prior.subject.members else k, v) for k, v in filters.items())
+    return replace(prior.subject, question=" ".join(words), period=p, object_values=values,
+                   object_date_text="", intent_kind="breakdown" if group else "lookup")
+
+
+def _clear(text, prior, filters):
+    if not (match := _CLEAR.fullmatch(text)):
+        return False
+    term = match[1]
+    if term in _ALL or text in ("清空筛选", "清除筛选", "取消全部筛选", "取消所有筛选"):
+        filters.clear()
+        return True
+    keys = [k for k in filters if term in (prior.labels[k], filters[k])]
+    if len(keys) != 1:
+        return False
+    del filters[keys[0]]
+    return True
+
+
+async def amend(prior: Prior | None, question, reading, sources):
+    if reset(question):
+        return None, "已清空沿用条件。请告诉我新的指标和时间范围。"
+    if undo(question):
+        return (prior.subject, "") if prior else (None, "没有可撤销的已核实修改，请重新说明指标和范围。")
     if not prior:
         return None, ""
+    async with SessionLocal() as session:
+        named = await metric_choice.choose(session, question, sources)
+        if named.metric or named.multiple or named.question:
+            return None, ""
+        return await _edit(session, prior, question, reading)
+
+
+async def _edit(session, prior, question, reading):
     original = prior.subject
-    label = prior.context["可更换对象"]
-    key, = prior.scope["metric_filters"]
+    if prior.scope.get("comparison"):
+        return None, _UNCERTAIN
+    day = date.fromisoformat(original.calendar_day) if original.calendar_day else meaning.business_day()
+    p = original.period
+    filters = dict(prior.scope.get("metric_filters") or {})
+    group = prior.scope.get("metric_group")
     text = _SUFFIX.sub("", _PREFIX.sub("", question)).strip()
-    if reading and reading.kind not in ("reply", "lookup"):
-        return None, ""
-    if not text or (text == question.strip() and not object_filters._CODE.fullmatch(text.casefold()) and not (reading and reading.kind == "reply")):
-        return None, ""
-    suggested = dict(intent.object_values(reading, replace(original, question=question), prior.metric)) if reading else {}
-    value = suggested.get(key) or text.removeprefix(label).removesuffix(label).strip()
-    literal_code = object_filters._CODE.fullmatch(value.casefold())
-    if not (literal_code or suggested) and not (reading and reading.kind == "reply"):
-        return (None, _UNCERTAIN) if text[:1].isdigit() else (None, "")
-    if (not value or value in ("全部", "其他", "所有") or text not in (value, label + value, value + label)
-            or (reading and reading.filters and (len(reading.filters) != 1 or not suggested))
-            or (not literal_code and (not suggested or text == value))
-            or re.search(r"不含|排除|但是|仅看|只算|而且|还有|以及|[?？,，。]", value)):
+    if _TOTAL.fullmatch(text):
+        return _compose(prior, replace(p, grain="total"), filters, None), ""
+    if _clear(text, prior, filters):
+        return _compose(prior, p, filters, group), ""
+    selected, issue = intent_breakdown._group(text, prior.metric, reading)
+    if issue:
+        return None, issue
+    if selected:
+        if original.members:
+            return None, "请先选择一个指标，再按业务维度分组。"
+        dim, _, text = selected
+        group = dim["key"]
+    edit = period.resolve_period(text, day)
+    if edit.reason:
+        return None, edit.reason
+    has_window = bool(edit.start and edit.end)
+    if bool(edit.start) != bool(edit.end):
         return None, _UNCERTAIN
-    old = dict(original.object_values).get(key) or prior.scope["metric_filters"][key]
-    if not old or original.question.count(old) != 1:
-        return None, _UNCERTAIN
-    phrase = original.question.replace(old, value, 1)
-    # The change may not alter a date, the measure or any other operand.
-    if original.calendar_day:
-        day = date.fromisoformat(original.calendar_day)
-        if meaning.question_period(phrase, day) != meaning.question_period(original.question, day):
+    if has_window:
+        p = replace(p, start=edit.start, end=edit.end)
+    if edit.grain:
+        p = replace(p, grain=edit.grain)
+    if group and p.grain != "total":
+        return None, "要改成按业务对象分组，还是继续按时间看趋势？请先汇总再切换分组。"
+    if has_window or edit.grain:
+        text = period.without_period(text).strip()
+        text = _PREFIX.sub("", text).strip()
+    if not text:
+        if not (selected or has_window or edit.grain):
             return None, _UNCERTAIN
-    return replace(original, question=phrase, object_values=((key, value),)), ""
+    else:
+        values = dict(intent.object_values(reading, replace(original, question=question), prior.metric)) if reading else {}
+        changed, error = await metric_choice.segment(session, text, prior.metric, grain=p.grain, proposed=values)
+        if error or not changed:
+            if (has_window or edit.grain or selected or unbound_reply(question, reading)
+                    or values or re.match(r"那|换成|改成|只看|排除|去掉|不含|取消|不限", question)):
+                return None, error or _UNCERTAIN
+            return None, ""
+        filters.update(changed)
+    return _compose(prior, p, filters, group), ""
 
 
 def unbound_reply(text, reading):
-    """A short code with no usable antecedent is not a new unrestricted analysis."""
     raw = _SUFFIX.sub("", _PREFIX.sub("", text)).strip()
     return bool((reading and reading.kind == "reply")
-                or (raw != text.strip() and object_filters._CODE.fullmatch(raw.casefold())))
+                or object_filters._CODE.fullmatch(raw.casefold())
+                or (raw and period.period_reply(text)))

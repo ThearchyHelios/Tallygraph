@@ -254,6 +254,8 @@ class ChatDriver(TurnDriver):
         from app.chat import turn as policy
         from app.chat.router import extract_conversation_context
 
+        if self.execution.request.get("history_reset") or meaning.bound(self.question_scope):
+            return policy.fill_input(graph, self.question, "")
         history = await extract_conversation_context(
             session,
             self.execution.conversation_id,
@@ -549,6 +551,11 @@ class ChatTurnExecution(runtime.JobRun):
                 if "metrics" in public:
                     public["metrics"] = [{k: item[k] for k in ("metric_name", "metric_version", "unit")}
                                          for item in public["metrics"]]
+                if self.request.get("business_parent") or self.request.get("restored"):
+                    await self.save(meta={"businessEdit": {
+                        "restored": bool(self.request.get("restored")),
+                        "canUndo": bool(self.request.get("business_parent")),
+                    }})
                 await self.save(meta={"questionScope": public})
         if self.request.get("follow") and job.run_id:
             # 接着等这次运行（继续运行、接着收尾、服务重启后接手）：自动重来的规矩照这一轮原来的方式
@@ -591,10 +598,16 @@ class ChatTurnExecution(runtime.JobRun):
                 self.request.update(depth=depth, route_reason=reason, auto_route=False)
                 await self._job(request=self.request)
             await self.save(meta=meta)
-        amended, issue = intent_reply.amend(prior, text, reading)
-        if not prior and self.request.get("previous_turn") and intent_reply.unbound_reply(text, reading):
-            issue = "上次的查询范围无法继续使用，请重新写明指标、对象和日期。"
+        amended, issue = await intent_reply.amend(prior, text, reading, sources)
+        if intent_reply.reset(text):
+            self.request.update(history_reset=True)
+            await self._job(request=self.request)
+        elif not prior and (self.request.get("previous_turn") or self.request.get("history_reset")) and intent_reply.unbound_reply(text, reading):
+            issue = intent_reply._EXPIRED
         if issue:
+            if prior and not prior.undo:
+                self.request["resume_business"] = prior.turn_id
+                await self._job(request=self.request)
             driver.turn.path = "asked"
             driver.turn.asked = {"question": issue, "options": []}
             return True
@@ -602,7 +615,9 @@ class ChatTurnExecution(runtime.JobRun):
             # Freeze the same definition. Validate its grants again when the run starts.
             keep = {key: prior.request[key] for key in (BINDINGS, "definition_ref", "definition", "anchor_ms")
                     if key in prior.request}
-            self.request.update(keep, amended=True, business=amended.dump())
+            parent = prior.request.get("business_parent") if prior.undo else prior.turn_id
+            self.request.update(keep, amended=True, business=amended.dump(), business_parent=parent,
+                                restored=prior.undo)
             await self._job(request=self.request)
             driver.subject, driver.question, driver.period = amended, amended.question, amended.period
             driver.question_scope = meaning.bounds(amended.period)
@@ -1310,8 +1325,13 @@ async def _claim(session: AsyncSession, *, conversation: Any, question: str, dat
             prior = previous.request.get("business")
             same_scope = _same_scope(previous.request, scope)
             anchor = previous.request.get("anchor_ms") or now_ms
-            if prior and same_scope and previous.run_id and not definition_ref:
-                request["previous_turn"] = prior_id
+            if previous.request.get("history_reset") or not same_scope:
+                request["history_reset"] = True
+            if same_scope and not definition_ref:
+                if prior and previous.run_id and previous.request.get(BINDINGS):
+                    request["previous_turn"] = prior_id
+                elif previous.request.get("resume_business") and not previous.run_id:
+                    request["previous_turn"] = previous.request["resume_business"]
         entry = None
         if definition_ref:
             from app.chat.definitions import select_for_question
@@ -1322,7 +1342,10 @@ async def _claim(session: AsyncSession, *, conversation: Any, question: str, dat
             amended = clarification.Subject(question, meaning.question_period(question, meaning.business_day(anchor)),
                                              selected=entry.revision, calendar_edits=())
         else:
-            amended = clarification.reply(prior, question, meaning.business_day(anchor))
+            # Choices belong only to the immediately preceding clarification. Executed
+            # metrics, including date-only replies, go through receipt validation.
+            amended = clarification.reply(None if request.get("previous_turn") else prior, question,
+                                          meaning.business_day(anchor))
         if choice_turn and (prior_id != choice_turn or not same_scope or not prior or not amended
                             or not amended.selected or question not in prior.get("options", [])):
             raise TurnRefused(409, "上次询问已变化，请重新提问并核对口径。")

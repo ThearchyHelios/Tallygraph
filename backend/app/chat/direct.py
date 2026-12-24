@@ -268,7 +268,9 @@ class DirectChatDriver(ChatDriver):
             ground_t0 = time.monotonic()
             async with SessionLocal() as session:
                 override_history = getattr(self.execution, "history_text", None)
-                if override_history is not None:
+                if (getattr(self.execution, "request", {}) or {}).get("history_reset") or meaning.bound(self.question_scope):
+                    history = ""
+                elif override_history is not None:
                     history = str(override_history)
                 else:
                     context_text = await extract_conversation_context(
