@@ -13,7 +13,7 @@ from app.chat.meaning import OPTION, bound
 from app.db.models import Run
 from app.db.models_chat import ChatTurnJob
 from app.engine.evidence_reader import read_sealed
-from app.semantics.execution import MetricBinding, bind_scope, execution_access
+from app.semantics.execution import BINDINGS, RECEIPT, MetricBinding, bind_scope, execution_access
 
 UNAVAILABLE = "原口径、授权或查询证据已变化，请重新问数后再分析。"
 
@@ -87,7 +87,8 @@ async def comparison(session: AsyncSession, turn: Any) -> Comparison | None:
         return Comparison(reason=UNAVAILABLE)
     try:
         _, _, allowed = await execution_access(session, deps.current_principal(), require_explicit=True)
-        bindings = await bind_scope(session, scope, permitted_source_ids=allowed)
+        expected_receipts = (run.options or {}).get(BINDINGS)
+        bindings = await bind_scope(session, scope, permitted_source_ids=allowed, expected=expected_receipts)
     except (ValueError, PermissionError):
         return Comparison(reason=UNAVAILABLE)
     expected = {item["metric_key"]: item for item in scope.get("metrics") or (scope,)}
@@ -97,6 +98,8 @@ async def comparison(session: AsyncSession, turn: Any) -> Comparison | None:
         actual = snapshot.get(OPTION) or {}
         key = actual.get("metric_key")
         if key not in expected or actual != {**scope, **expected[key]} or snapshot.get("truncated"):
+            return Comparison(reason=UNAVAILABLE)
+        if expected_receipts is not None and snapshot.get(RECEIPT) != expected_receipts[key]:
             return Comparison(reason=UNAVAILABLE)
         seen.add(key)
     return replace(periods(scope), bindings=bindings) if seen == set(expected) else Comparison(reason=UNAVAILABLE)

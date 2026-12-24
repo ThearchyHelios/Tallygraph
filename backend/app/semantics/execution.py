@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from sqlalchemy import or_, select
@@ -12,8 +12,11 @@ from app.api import deps
 from app.data import semantic_metrics
 from app.db.models import DataSource
 from app.db.models_metrics import SemanticMetric
-from app.semantics.publication import comparable_contexts
+from app.semantics.identity import fingerprint, snapshot_metric_definition, source_revision
+from app.semantics.publication import ZONE, comparable_contexts
 
+BINDINGS = "published_metric_bindings"
+RECEIPT = "published_metric_binding"
 STALE = "指标口径已变更或未启用，请重新确认。"
 
 
@@ -29,6 +32,18 @@ class SourceUnavailable(MetricUnavailable):
 class MetricBinding:
     metric: SemanticMetric
     source: DataSource
+    definition_ref: str = ""
+    context: dict[str, Any] = field(default_factory=dict)
+
+    def receipt(self) -> dict[str, Any]:
+        """An internal comparison record, never a token granting access."""
+        if not self.definition_ref:
+            raise MetricUnavailable(STALE)
+        snapshot = snapshot_metric_definition(self.metric, timezone_name=self.context.get("timezone", ZONE.key))
+        return dict(metric_key=self.metric.key, metric_id=self.metric.id, metric_version=self.metric.version,
+                    definition_ref=self.definition_ref, definition_hash=snapshot.definition_hash,
+                    source_id=self.source.id, source_revision=source_revision(self.source),
+                    calendar_hash=fingerprint(self.context))
 
 
 async def execution_access(
@@ -95,6 +110,7 @@ async def live_metrics(
 
 async def bind_scope(
     session: AsyncSession, scope: Mapping[str, Any], *, permitted_source_ids: set[str] | None,
+    expected: Mapping[str, dict] | None = None,
 ) -> dict[str, MetricBinding]:
     """Validate every member before querying any member, even after a partial run or a retry."""
     items = scope.get("metrics") or (scope,)
@@ -111,8 +127,42 @@ async def bind_scope(
         metric = group[item["metric_key"]].metric
         if (metric.id, metric.version) != (item.get("metric_id"), item["metric_version"]):
             raise MetricUnavailable(STALE)
-    if len(group) > 1:
-        if len({m.source.id for m in group.values()}) != 1 or not all(m.metric.date_column for m in group.values()):
-            raise MetricUnavailable(STALE)
-        await comparable_contexts(session, [m.metric for m in group.values()])
-    return group
+    if len(group) > 1 and (
+        len({m.source.id for m in group.values()}) != 1 or not all(m.metric.date_column for m in group.values())
+    ):
+        raise MetricUnavailable(STALE)
+    return await published_bindings(session, group, expected=expected)
+
+
+async def published_bindings(
+    session: AsyncSession, group: Mapping[str, MetricBinding], *, expected: Mapping[str, dict] | None = None,
+) -> dict[str, MetricBinding]:
+    """Attach the same published guidance and calendar to the whole verified group."""
+    from app.semantics.directory import metric_references
+    from app.semantics.metric_access import with_workspace_names
+
+    metrics = [item.metric for item in group.values()]
+    contexts = await comparable_contexts(session, metrics)
+    refs = await metric_references(session, metrics)
+    labels = await with_workspace_names(session, metrics, {m.source_id for m in metrics})
+    resolved = {m.key: replace(group[m.key], metric=m, definition_ref=refs[m.key], context=contexts[m.key])
+                for m in labels}
+    if expected is not None and receipts(resolved) != expected:
+        raise MetricUnavailable("已选指标的口径、业务日历或数据来源已变化，请重新核对后提问。")
+    return resolved
+
+
+def receipts(group: Mapping[str, MetricBinding]) -> dict[str, dict]:
+    return {key: item.receipt() for key, item in group.items()}
+
+
+async def capture_scope(
+    session: AsyncSession, scope: Mapping[str, Any], *, expected: Mapping[str, dict] | None = None,
+    definition_ref: str | None = None,
+) -> dict[str, dict]:
+    """Freeze what the user chose, keeping private identifiers out of visible question text."""
+    _, _, grants = await execution_access(session, deps.current_principal(), require_explicit=True)
+    group = await bind_scope(session, scope, permitted_source_ids=grants, expected=expected)
+    if definition_ref and [item.definition_ref for item in group.values()] != [definition_ref]:
+        raise MetricUnavailable(STALE)
+    return receipts(group)

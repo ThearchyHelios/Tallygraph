@@ -51,6 +51,7 @@ from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.semantics.execution import BINDINGS, capture_scope
 from app.chat import log as turn_log
 from app.chat import clarification, meaning, record
 from app.chat.drive import TurnDriver
@@ -275,6 +276,8 @@ class ChatDriver(TurnDriver):
             args["options"] = {**(args.get("options") or {}), OPTION: self.question_scope}
             if meaning.bound(self.question_scope):
                 args["options"]["metric_question"] = self.subject.question
+                if BINDINGS in self.execution.request:
+                    args["options"][BINDINGS] = self.execution.request[BINDINGS]
             elif self.question_scope.get("grain"):
                 args["options"]["catalog_question"] = self.subject.question
         return args
@@ -506,6 +509,18 @@ class ChatTurnExecution(runtime.JobRun):
             if await self._needs_choice(driver):
                 await self._conclude()
                 return
+            if meaning.bound(driver.question_scope):
+                try:
+                    async with SessionLocal() as session:
+                        locked = await capture_scope(session, driver.question_scope, expected=self.request.get(BINDINGS),
+                                                     definition_ref=self.request.get("definition_ref"))
+                except (PermissionError, ValueError) as exc:
+                    driver.turn.path = "asked"
+                    driver.turn.asked = {"question": str(exc), "options": []}
+                    await self._conclude()
+                    return
+                self.request = {**self.request, BINDINGS: locked}
+                await self._job(request=self.request)
             if driver.question_scope:
                 public = {k: v for k, v in driver.question_scope.items() if k not in ("metric_key", "metric_id", "metric_filters")}
                 if "metrics" in public:
@@ -1307,11 +1322,15 @@ async def _claim(session: AsyncSession, *, conversation: Any, question: str, dat
                         raise TurnRefused(409, "所选口径的说明已更新，请重新核对后提问。")
                 if entry is not None:
                     detail = await entry.detail(session)
+                    if entry.metric:
+                        request["definition_ref"] = entry.ref
                     request["definition"] = {k: detail[k] for k in (
                         "kind", "name", "caption", "edition", "calculation", "inclusion", "revision_number",
                         "origin", "release_level")}
                 elif prior and previous and previous.request.get("definition"):
                     request["definition"] = previous.request["definition"]
+                    if previous.request.get("definition_ref"):
+                        request["definition_ref"] = previous.request["definition_ref"]
         norm_depth = str(depth or "").strip().lower()
         if norm_depth == "auto" or (auto_route and norm_depth in ("", "fast")):
             clean_depth, route_reason = classify_question_depth(
@@ -1371,8 +1390,9 @@ async def _claim(session: AsyncSession, *, conversation: Any, question: str, dat
         request["scope"] = scope
         if job and job.actor == actor and _same_scope(job.request, scope) and job.request.get("business"):
             request.update(business=job.request["business"], amended=job.request.get("amended", False))
-            if job.request.get("definition"):
-                request["definition"] = job.request["definition"]
+            for key in ("definition", "definition_ref", BINDINGS):
+                if job.request.get(key):
+                    request[key] = job.request[key]
         elif job and job.request.get("amended"):
             request["business"] = clarification.scope_changed(row.question).dump()
         run_id = turn_run_id(row)

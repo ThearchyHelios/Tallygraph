@@ -460,14 +460,15 @@ async def execute_turn_attribution(
         item = binding.choose(metric_key)
         if not item:
             raise ValueError(UNAVAILABLE)
-        eff_filters = dict(item.get("metric_filters") or {}) if use_turn_scope else {}
-        if filters and filters != eff_filters:
+        eff_filters = dict(item.get("metric_filters") or {})
+        if (eff_filters and not use_turn_scope) or (filters and filters != eff_filters):
             raise ValueError("归因对象与本次问数不一致，请重新提问。")
 
     diag = await execute_metric_diagnosis(
         session,
         DiagnosisRequest(
             metric_key=target_metric.key,
+            expected_binding=binding.bindings[target_metric.key].receipt() if binding else None,
             time_grain=binding.grain if binding else None,
             base_period=base_period,
             target_period=target_period,

@@ -9,7 +9,7 @@ Modularized into focused responsibilities:
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any, Literal
@@ -41,7 +41,7 @@ from app.monitoring.claims import (
     validate_narrative_claims,
 )
 from app.monitoring.narrative import project_proposal
-from app.semantics.execution import execution_access, live_metrics, require_source
+from app.semantics.execution import RECEIPT, MetricUnavailable, execution_access, live_metrics, require_source
 from app.semantics.publication import check_calendars, published_context as published_watch_context
 from app.monitoring.ai_runtime import generate_ai_assisted_narrative, resolve_monitoring_llm
 from app.providers.usage import Meter
@@ -119,6 +119,8 @@ class DiagnosisRequest:
     narrative_fn: Callable[[dict[str, Any]], Awaitable[str] | str] | None = None
     #: Optional autonomous investigation options (`enabled`, `budget`, `planner_fn`)
     investigation_config: dict[str, Any] | None = None
+    # For an answer handoff, compare the sealed selection again after admission.
+    expected_binding: dict[str, Any] | None = None
 
 
 async def authorize_diagnosis_access(
@@ -152,6 +154,7 @@ async def _diagnose(session: AsyncSession, req: DiagnosisRequest) -> dict[str, A
     from agentlab_harness.snapshot import persist_and_seal_harness_run
     from agentlab_harness.tool import HarnessToolContext
     from app.core.artifact_store import put_json
+    from app.semantics.directory import metric_references
 
     # Start one clock before loading the definition and authorization context.
     inv_cfg_raw = dict(req.investigation_config or {}) if isinstance(req.investigation_config, Mapping) else {}
@@ -194,6 +197,12 @@ async def _diagnose(session: AsyncSession, req: DiagnosisRequest) -> dict[str, A
         else {"calendar_ref": req.frozen_calendar.get("calendar_ref"), "rule": req.frozen_calendar.get("rule"),
               "timezone": req.timezone}
     )
+    refs = await metric_references(session, [metric])
+    verified = replace(root, definition_ref=refs[metric.key], context=published).receipt()
+    if req.expected_binding is not None and req.expected_binding != verified:
+        raise MetricUnavailable("原口径、业务日历或数据来源已变化，请重新问数后再分析。")
+    if req.origin_kind == "chat_turn" and req.frozen_calendar is None:
+        req = replace(req, timezone=published.get("timezone", req.timezone))
     calendar_tags = req.calendar_tags if req.calendar_tags is not None else published.get("calendar_tags")
     spec_obj: ReconciliationSpec | None = None
     reconcile_spec_source = "none"
@@ -267,6 +276,7 @@ async def _diagnose(session: AsyncSession, req: DiagnosisRequest) -> dict[str, A
         reconciliation.blocks_attribution or blocked_by_trust or blocked_by_unrecoverable_ctx or req.mode == "check"
     )
     verification_context_snap: dict[str, Any] = {
+        RECEIPT: verified,
         "schema_version": 1,
         "mode": req.mode,
         "reconcile_spec_source": reconcile_spec_source,

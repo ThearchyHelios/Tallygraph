@@ -32,7 +32,7 @@ from app.data.semantic_metrics import (
     probe_latest_metric_date,
 )
 from app.db.base import SessionLocal
-from app.semantics.execution import bind_scope, execution_access, live_metrics
+from app.semantics.execution import BINDINGS, RECEIPT, bind_scope, execution_access, live_metrics
 from app.tools.datasource import QUERY_PREFIX
 from app.tools.registry import ToolContext, ToolGuide, Versions, build_tools, register
 
@@ -138,7 +138,8 @@ async def run_metric_query(
                 session, actor, require_explicit=False, source_grants=authorized_metric_source_ids,
             )
             if requested and meaning.bound(requested):
-                group = await bind_scope(session, requested, permitted_source_ids=permitted_source_ids)
+                group = await bind_scope(session, requested, permitted_source_ids=permitted_source_ids,
+                                         expected=ctx.run_options.get(BINDINGS))
                 binding = group[metric]
             else:
                 group = await live_metrics(session, [metric], permitted_source_ids=permitted_source_ids,
@@ -190,7 +191,8 @@ async def run_metric_query(
             # 工具试用等非运行上下文默认读当前版本
             sub_ctx = replace(ctx, data_versions=Versions.CURRENT)
         if scope:
-            sub_ctx = replace(sub_ctx, extra={**sub_ctx.extra, meaning.COMPILED: {
+            attest = {RECEIPT: binding.receipt()} if binding.definition_ref else {}
+            sub_ctx = replace(sub_ctx, extra={**sub_ctx.extra, **attest, meaning.COMPILED: {
                 "metric_id": row.id, "metric_name": row.name, "unit": row.unit or "",
                 "metric_version": row.version, "metric_key": row.key,
             }})

@@ -189,3 +189,9 @@ async def directory(session: AsyncSession, source_ids: Sequence[str]) -> list[En
     entries = _metric_entries(sources, metrics)
     entries.extend(await workflow_candidates(session, sources if source_ids else None))
     return await _attach(session, entries)
+
+
+async def metric_references(session: AsyncSession, metrics: Sequence[SemanticMetric]) -> dict[str, str]:
+    """Resolve guidance for already-authorized metrics without scanning the rest of the catalog."""
+    entries = [Entry((m.id, m.version), m.name, "", [], m.unit or "", metric=m) for m in metrics]
+    return {e.metric.key: e.ref for e in await _attach(session, entries)}

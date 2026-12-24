@@ -337,6 +337,13 @@ class Driver(TurnDriver):
         if self.question_scope:
             options[OPTION] = self.question_scope
             if bound(self.question_scope):
+                from app.engine.launch import LaunchRefused
+                from app.semantics.execution import BINDINGS, capture_scope
+
+                try:
+                    options[BINDINGS] = await capture_scope(session, self.question_scope)
+                except (PermissionError, ValueError) as exc:
+                    raise LaunchRefused(409, str(exc)) from exc
                 options["metric_question"] = self.question
             elif self.question_scope.get("grain"):
                 options["catalog_question"] = self.question

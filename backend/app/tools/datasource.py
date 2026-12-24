@@ -771,7 +771,11 @@ def _make_query_tool(source: Any, ctx: ToolContext, *, fixed: bool = False,
             # 只在实际语句正好是它展开出来的时候才有；没有绑定的取数照旧不写这一项
             extra: dict[str, Any] = {}
             if scope:
+                from app.semantics.execution import RECEIPT
+
                 extra[meaning.OPTION] = {**scope, **(compiled or {})}
+                if compiled and RECEIPT in ctx.extra:
+                    extra[RECEIPT] = ctx.extra[RECEIPT]
                 if measure:
                     extra["catalog_sum"] = measure
             if mask:
