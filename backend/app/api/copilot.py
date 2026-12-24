@@ -2533,6 +2533,7 @@ async def answer_ops(payload: GenerateIn, *, catalog_view: Any = None, analysis_
                 datasource_ids=payload.datasource_ids,
                 history_text=hist_ctx,
                 restricted=False,
+                view=view,
             )
             extra_blocks: list[str] = []
             if gb.matched_metrics:

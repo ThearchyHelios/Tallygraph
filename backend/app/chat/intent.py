@@ -73,12 +73,13 @@ def catalog_for(entries, question):
     return items[:40]
 
 
-async def read(question, sources, day, *, context=None):
+async def read(question, sources, day, *, context=None, assistant=None):
     if not question.strip() or len(question) > 4096:
         return None, {}
     async with SessionLocal() as session:
         catalog = catalog_for(await directory(session, sources), question)
-    result, usage = await reader.interpret(question, business_day=day.isoformat(), catalog=catalog, context=context)
+    result, usage = await reader.interpret(question, business_day=day.isoformat(), catalog=catalog, context=context,
+                                           **({"assistant": assistant} if assistant else {}))
     if isinstance(result, reader.Lookup):
         result = Reading(kind="lookup", date_text=result.date_text, filters=result.filters)
     return result, usage

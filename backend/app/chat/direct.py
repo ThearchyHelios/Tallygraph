@@ -287,6 +287,7 @@ class DirectChatDriver(ChatDriver):
                     datasource_ids=self.datasource_ids,
                     history_text=history,
                     restricted=restricted(),
+                    view=self.catalog_view(),
                 )
             t.timings["ground_ms"] = int((time.monotonic() - ground_t0) * 1000)
             self.grounding_summary = bundle.ui_summary

@@ -33,7 +33,7 @@ from app.chat.code_memory import (
     match_code_token_against_value,
     recall_code_hints_for_question,
 )
-from app.data import catalog, catalog_profile_jobs, schema_view
+from app.data import catalog, catalog_profile_jobs, catalog_view, schema_view
 from app.data.entities import confirmed_bindings, list_entities, translate_entity_value
 from app.data.names import name_key
 from app.data.semantic_metrics import authorized_metric_source_ids, find_companion_lookup_tables, list_metrics
@@ -371,6 +371,7 @@ async def ground_question(
     datasource_ids: Sequence[str] | None = None,
     history_text: str = "",
     restricted: bool = False,
+    view: Mapping[str, Any] | catalog_view.CatalogView | None = None,
 ) -> GroundingBundle:
     """在问数入口毫秒级同步完成「指标卡片 + 业务实体 + 数据目录」三重语义预命中。"""
     t0 = time.perf_counter()
@@ -458,6 +459,8 @@ async def ground_question(
     table_blocks: list[str] = []
     total_detail_chars = 0
 
+    view = catalog_view.CatalogView.parse(view)
+    notes_by_source = await catalog_view.read_many(session, view, [ds.id for ds in narrowed_sources])
     ds_ctx_list: list[dict[str, Any]] = []
     for ds_idx, ds in enumerate(narrowed_sources):
         cache = ds.schema_cache if isinstance(ds.schema_cache, Mapping) else {}
@@ -465,11 +468,11 @@ async def ground_question(
         if not isinstance(tables_map, Mapping) or not tables_map:
             continue
 
-        entries = await catalog.read_catalog(session, ds.id)
+        entries = notes_by_source.get(ds.id, {})
         raw_notes = {t: e.notes for t, e in entries.items()}
         visible_by_table = {t: catalog.visible_notes(e.notes) for t, e in entries.items()}
         try:
-            facts = await catalog_profile_jobs.last_facts(session, ds.id)
+            facts = await catalog_profile_jobs.last_facts(session, ds.id) if view.is_default else {}
         except Exception:  # noqa: BLE001
             facts = {}
         masked = schema_view.masked_set(ds)

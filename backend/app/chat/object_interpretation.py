@@ -100,7 +100,7 @@ def _parse(response, question: str, dimensions: list[str], today: date) -> Looku
     return lookup
 
 
-async def _read(question, payload, prompt, parse, *, limit=384):
+async def _read(question, payload, prompt, parse, *, limit=384, assistant=None):
     """One measured call, without tools or a checked-out DB connection during inference."""
     from app.api.copilot import GenerateIn, copilot_model_spec
 
@@ -109,7 +109,9 @@ async def _read(question, payload, prompt, parse, *, limit=384):
         request = json.dumps(payload, ensure_ascii=False)
         async with asyncio.timeout(_TIMEOUT_SECONDS):
             async with SessionLocal() as session:
-                spec = await copilot_model_spec(session, GenerateIn(instruction=question, intent="answer"), max_tokens=limit)
+                request_model = GenerateIn(instruction=question, intent="answer",
+                                           provider=(assistant or {}).get("provider"), model=(assistant or {}).get("model"))
+                spec = await copilot_model_spec(session, request_model, max_tokens=limit)
                 spec = spec.model_copy(update={"thinking": "off", "temperature": 0, "max_retries": 0,
                                                "timeout": _TIMEOUT_SECONDS})
                 model, name = await get_chat_model(session, spec)
@@ -126,7 +128,7 @@ async def _read(question, payload, prompt, parse, *, limit=384):
 
 
 async def interpret(question: str, *, business_day: str, metric_name: str = "", dimensions=(),
-                    catalog=None, context=None):
+                    catalog=None, context=None, assistant=None):
     """Use the same provider, privacy and usage contract for both kinds of caller."""
     if catalog is not None:
         from app.chat.intent import PROMPT, parse_reading
@@ -134,7 +136,8 @@ async def interpret(question: str, *, business_day: str, metric_name: str = "", 
         payload = {"业务日": business_day, "可用指标": catalog, "问题": question}
         if context:
             payload["上一问"] = context
-        return await _read(question, payload, PROMPT, lambda r: parse_reading(r, question, catalog), limit=640)
+        return await _read(question, payload, PROMPT, lambda r: parse_reading(r, question, catalog),
+                           limit=640, assistant=assistant)
     if (not question.strip() or len(question) > 512 or _OTHER.search(question)
             or not dimensions or len(dimensions) != len(set(dimensions))
             or any(not safe_text(label) for label in (metric_name, *dimensions))):

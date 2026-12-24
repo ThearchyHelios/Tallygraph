@@ -93,7 +93,13 @@ def _matches_filter(actual: str, approved: Any, source: DataSource) -> bool:
     return left is not None and right is not None and left.unnest() == right.unnest()
 
 
-async def _metadata(session: AsyncSession, source: DataSource, table: str) -> dict[str, Any]:
+async def _metadata(session: AsyncSession, source: DataSource, table: str, *, view=None) -> dict[str, Any]:
+    if view is not None:
+        from app.data import catalog_view
+
+        tables = await catalog_view.read_many(session, catalog_view.CatalogView.parse(view), [source.id])
+        entry = tables.get(source.id, {}).get(table)
+        return catalog._confirmed_only(entry.notes) if entry else {}
     entry = await catalog.read_entry(session, source.id, table) if table else None
     return catalog._confirmed_only(entry.notes) if entry else {}
 
@@ -141,7 +147,7 @@ def _protect(result: dict[str, Any], *rules: str, constants: tuple[Any, ...] = (
     return result
 
 
-async def metric_definition(session: AsyncSession, metric: SemanticMetric) -> dict[str, Any]:
+async def metric_definition(session: AsyncSession, metric: SemanticMetric, *, view=None) -> dict[str, Any]:
     """Project a live metric, preferring its published measure over inference from a template."""
     out = _blank("metric", metric.version)
     source = await session.get(DataSource, metric.source_id)
@@ -155,7 +161,7 @@ async def metric_definition(session: AsyncSession, metric: SemanticMetric) -> di
         return out
 
     table, day = metric.table_name, (metric.date_column or "").split(".")[-1]
-    notes = await _metadata(session, source, table)
+    notes = await _metadata(session, source, table, view=view)
     out.update(name=safe_text(metric.name), definition=safe_text(metric.description), unit=safe_text(metric.unit),
                source=safe_text(source.name), grain=_GRAINS.get(metric.default_time_grain, "") if day else "",
                date_basis=_date(notes, day), owner=safe_text(getattr(metric, "business_owner", "")))

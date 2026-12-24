@@ -368,46 +368,41 @@ class Driver(TurnDriver):
         base_graph: dict[str, Any] | None = None,
     ) -> Turn:
         eff_depth, hist_text = await self._resolve_eval_options()
-        if not run_id and self.period.reason:
-            self.turn.path = "asked"
-            self.turn.asked = {"question": self.period.reason, "options": list(self.period.options)}
-            return self.turn
-        if self.question_scope and not run_id:
-            from app.chat import metric_choice
-            from app.db.base import SessionLocal
+        from app.chat import clarification, intent, meaning, metric_choice, question_plan
+        from app.db.base import SessionLocal
 
+        reading = None
+        if not run_id and graph is None and (self.datasource_ids or self.question_scope or self.period.reason):
+            # Read only the authorized metric vocabulary here. Physical catalog
+            # notes below come from this arm's frozen snapshot, including off.
+            if self.datasource_ids and self.ctx.ontology_tools:
+                async with SessionLocal() as session:
+                    choice = await metric_choice.choose(session, self.question, self.datasource_ids)
+                if choice.metric or choice.multiple:
+                    reading, usage = await intent.read(self.question, self.datasource_ids, meaning.business_day(),
+                                                       assistant=self.ctx.assistant)
+                    if usage.get("calls"):
+                        self.turn.usage["assistant"] = add_usage(self.turn.usage.get("assistant"), usage)
             async with SessionLocal() as session:
-                choice = await metric_choice.choose(session, self.question, self.datasource_ids)
-                filters = {}
-                if choice.multiple:
-                    from app.chat.clarification import Subject
-                    from app.chat.metric_set import resolve
-
-                    subject, self.question_scope, problem = await resolve(
-                        session, Subject(self.question, self.period), self.datasource_ids, None)
-                    if problem:
-                        choice = metric_choice.Choice(question=problem, options=subject.period.options)
-                if choice.metric and self.period.grain:
-                    filters, problem = await metric_choice.segment(session, self.question, choice.metric)
-                    if problem:
-                        choice = metric_choice.Choice(question=problem)
-            if choice.question:
-                self.turn.path = "asked"
-                self.turn.asked = {"question": choice.question, "options": list(choice.options)}
+                plan = await question_plan.resolve(
+                    session, clarification.Subject(self.question, self.period), self.datasource_ids, reading=reading,
+                    view=self.ctx.view)
+            self.period, self.question_scope = plan.subject.period, plan.scope
+            if plan.reason:
+                self.turn.path, self.turn.asked = "asked", plan.asked
                 return self.turn
-            if choice.metric and (self.period.grain or "标准指标" in self.question):
-                self.question_scope = metric_choice.bind(self.question_scope, choice.metric)
-                if filters:
-                    self.question_scope["metric_filters"] = filters
-        if eff_depth == "deep" and self.question_scope.get("metrics") and graph is None and run_id is None:
+            if plan.reply:
+                self.turn.path, self.turn.reply = "reply", plan.reply
+                return self.turn
+        if (eff_depth == "deep" and meaning.bound(self.question_scope)
+                and self.question_scope.get("grain") and graph is None and run_id is None):
             from app.api.deps import restricted
             from app.chat.direct import build_direct_graph
             from app.chat.grounding import ground_question
-            from app.db.base import SessionLocal
 
             async with SessionLocal() as session:
                 bundle = await ground_question(session, self.question, datasource_ids=self.datasource_ids,
-                                               history_text=hist_text, restricted=restricted())
+                                               history_text=hist_text, restricted=restricted(), view=self.ctx.view)
             graph = self.prepare_graph(build_direct_graph(bundle=bundle, metric_only=True, scope=self.question_scope))
         if eff_depth == "fast" and graph is None and run_id is None:
             from app.chat.direct import DirectChatDriver
@@ -415,6 +410,9 @@ class Driver(TurnDriver):
             outer = self
 
             class _EvalDirectDriver(DirectChatDriver):
+                def catalog_view(self) -> Any:
+                    return outer.catalog_view()
+
                 def prepare_graph(self, g: dict[str, Any]) -> dict[str, Any]:
                     return outer.prepare_graph(g)
 
@@ -433,6 +431,7 @@ class Driver(TurnDriver):
                 on_phase=self.on_phase,
             )
             direct_driver = _EvalDirectDriver(exec_shim, question=self.question, datasource_ids=self.datasource_ids)  # type: ignore[arg-type]
+            direct_driver.reading = reading
             direct_driver.question_scope = self.question_scope
             direct_driver.turn = self.turn
             res_turn = await direct_driver.drive(

@@ -46,14 +46,14 @@ def _resolved(subject, scope, error):
     return Plan(subject, scope, error, options if error else ())
 
 
-async def _definition(session, subject, sources, choice):
+async def _definition(session, subject, sources, choice, view):
     # Read the current published business description, never let a model invent a formula.
     entries = await directory(session, sources)
     revision = (choice.metric.id, choice.metric.version)
     entry = next((item for item in entries if item.revision == revision), None)
     if not entry:
         return Plan(subject, reason=metric_choice.UNAVAILABLE)
-    detail = await entry.detail(session)
+    detail = await entry.detail(session, view=view)
     title = f"「{detail['name']}」" + (f"（单位为{detail['unit']}）" if detail["unit"] else "")
     facts = list(dict.fromkeys(str(detail[key]).strip() for key in
                  ("definition", "calculation", "inclusion", "grain", "date_basis", "calendar") if detail.get(key)))
@@ -80,7 +80,7 @@ def _investigation(subject, choice, reading):
 
 
 async def resolve(session: AsyncSession, subject: clarification.Subject, sources: Sequence[str],
-                  *, reading: intent.Reading | None = None, anchor_ms: int | None = None, initial=True) -> Plan:
+                  *, reading: intent.Reading | None = None, anchor_ms: int | None = None, initial=True, view=None) -> Plan:
     question = subject.question
     choice = await metric_choice.choose(session, question, sources, selected=subject.selected)
     if not choice.metric and not choice.question and not choice.multiple and reading:
@@ -109,7 +109,7 @@ async def resolve(session: AsyncSession, subject: clarification.Subject, sources
 
     subject = intent.apply(reading, subject, choice)
     if subject.intent_kind == "definition" and not (subject.period.start or subject.period.end):
-        return await _definition(session, subject, sources, choice)
+        return await _definition(session, subject, sources, choice, view)
     if not investigation:
         grouped = await intent_breakdown.resolve(session, subject, choice, reading)
         if grouped:

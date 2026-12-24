@@ -65,11 +65,11 @@ class Entry:
         }
 
     async def detail(
-        self, session: AsyncSession, *, with_actions: bool = False, usage: MetricConsumers | None = None,
+        self, session: AsyncSession, *, with_actions: bool = False, usage: MetricConsumers | None = None, view=None,
     ) -> dict[str, Any]:
         workspace_id = level = None
         if self.metric is not None:
-            data = await business.metric_definition(session, self.metric)
+            data = await business.metric_definition(session, self.metric, view=view)
             workspace_id = (await metric_workspaces(session, [self.metric]))[self.metric.key]
         else:
             assert self.published
