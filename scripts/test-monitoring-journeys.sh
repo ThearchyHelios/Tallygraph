@@ -54,13 +54,13 @@ cd backend
 "$PY" -m pytest -o addopts= -v --tb=short -rs --junitxml="$reports/junit.xml" \
   tests/test_modeling_sources_browser.py tests/test_domain_ui_browser.py \
   tests/test_modeling_metric_target.py::test_card_to_model_and_watch_in_browser \
-  tests/test_watch_list_browser.py::test_watch_list_in_browser \
+  tests/test_watch_roster_browser.py tests/test_watch_list_browser.py::test_watch_list_in_browser \
   tests/test_watch_maintenance.py::test_watch_maintenance_browser \
   tests/test_definition_requests_browser.py::test_business_request_in_browser \
   tests/test_chat_actions_browser.py::test_chat_task_handoff \
   tests/test_plan_definition.py::test_plan_entry_choice_in_browser \
   tests/test_work_page_browser.py::test_role_work_page_in_browser \
-  tests/test_metric_directory_browser.py::test_metric_directory_in_browser \
+  tests/test_metric_directory_browser.py tests/test_definition_watch_trial_browser.py \
   tests/test_definition_guide.py::test_reader_compares_definitions_in_browser \
   tests/test_investigations_browser.py tests/test_monitoring_*_browser.py
 
@@ -86,10 +86,17 @@ required = [
     "modeling/support/result.json",
     *(f"modeling/{industry}/{view}.png"
       for industry in ("retail", "subscriptions", "support")
-      for view in ("definition", "compare", "mobile", "modeling-watch")),
+      for view in ("definition", "compare", "mobile", "modeling-watch", "modeling-review",
+                   "modeling-review-mobile", "publish-impact", "saved-changes", "watch-questions",
+                   "watch-mobile", "watch-recipients", "version-comparison")),
     *(f"modeling/directory/{industry}/{file}"
       for industry in ("retail", "subscriptions", "support")
       for file in ("directory.png", "assessment.png", "review.png", "source.png", "watch.png", "watch-draft.png", "result.json")),
+    *(f"modeling/uses/{industry}/{file}"
+      for industry in ("retail", "subscriptions", "support")
+      for file in ("reader.png", "editor.png")),
+    *(f"modeling/effects/{industry}/trial.png"
+      for industry in ("retail", "subscriptions", "support")),
     *(f"modeling/work/{industry}/{file}"
       for industry in ("retail", "subscriptions", "support")
       for file in ("daily.png", "professional.png", "management.png", "partial.png", "result.json")),
@@ -99,12 +106,15 @@ required = [
     *(f"modeling/requests/{industry}/{file}"
       for industry in ("retail", "subscriptions", "support")
       for file in ("request.png", "review.png", "execution.png", "recovery.png", "result.json")),
+    *(f"modeling/watch-roster/{industry}/{view}.png"
+      for industry in ("retail", "subscriptions", "support")
+      for view in ("roster", "changed")),
     *(f"modeling/watch-list/{industry}/{view}.png"
       for industry in ("retail", "subscriptions", "support")
       for view in ("older-watch", "no-metrics", "retry-metrics")),
     *(f"modeling/actions/{industry}/{file}"
       for industry in ("retail", "subscriptions", "support")
-      for file in ("choose.png", "owner.png", "disable.png", "delete.png", "modeling.png",
+      for file in ("scope-check.png", "choose.png", "owner.png", "disable.png", "delete.png", "modeling.png",
                    "watch.png", "adjust.png", "plan.png", "result.json")),
     *(f"modeling/plans/{industry}/{view}.png"
       for industry in ("retail", "subscription", "support")
