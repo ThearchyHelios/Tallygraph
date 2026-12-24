@@ -858,6 +858,15 @@ async def test_reliability_04_trigger_event_outage_dedupe_timeout_and_unverified
                 assert dec.sent is False
                 assert sent_count == 0
                 assert dec.suppressed_reason == "unverified_trust_unverified_observational"
+                # A saved rule is not proof. An older client-supplied flag must
+                # not override the current period's independent result.
+                ver_row.rule_config = {**ver_row.rule_config, "allow_unverified_alerts": True}
+                for level in ("unverified_observational", "blocked_insufficient_data", "unknown"):
+                    refused = await evaluate_and_dispatch_notification(
+                        session, watch=watch_row, ver=ver_row, incident=inc_row, event_kind="incident.diagnosed",
+                        period=scen.drop_days[0], trust_level=level, sender_fn=_fake_sender)
+                    assert not refused.sent and sent_count == 0
+                    assert refused.suppressed_reason == "unverified_trust_" + level
             finally:
                 set_notifications_enabled(False)
     finally:

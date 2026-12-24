@@ -1022,13 +1022,14 @@ function showAnswerFirst(turn: ChatTurn): boolean {
 }
 
 function AnswerScope({ turn }: { turn: ChatTurn }) {
+  const evidence = turn.meta?.assessment
   const applied = turn.meta?.questionScope
   const selected = turn.meta?.chosenDefinition
   const grouping = applied?.grain && ({
     total: '整个区间合计', hour: '按小时', day: '按天', week: '按周（周一开始）',
     month: '按月', quarter: '按季度', year: '按年',
   })[applied.grain]
-  if (!turn.run?.id || !turn.meta?.queries || (!selected && !applied)) return null
+  if (!turn.run?.id || !turn.meta?.queries || (!selected && !applied && !evidence)) return null
   return (
     <div aria-label="本次统计条件" data-answer-scope="" className="mt-3 flex flex-wrap gap-x-3 gap-y-1 rounded-md bg-bg px-3 py-2 text-xs leading-5 text-dim [overflow-wrap:anywhere]">
       <span className="font-medium text-fg">本次计算</span>
@@ -1048,6 +1049,14 @@ function AnswerScope({ turn }: { turn: ChatTurn }) {
       )}
       {applied?.start && applied.end && <span>{applied.start === applied.end ? applied.start : `${applied.start} 至 ${applied.end}`}</span>}
       {applied?.undated ? <span>未限定日期</span> : grouping && <span>{grouping}</span>}
+      {evidence && <span data-evidence-assessment={evidence.status}
+        className={evidence.may_observe ? 'basis-full text-dim' : 'basis-full text-warn'}>
+        <strong>{evidence.label}</strong>
+        {evidence.snapshots > 0 && ` · ${evidence.snapshots} 份查询快照`}
+        {evidence.has_report_references && ' · 附报告引用'}
+        {!evidence.may_observe ? ' · 请先核对异常与业务条件' :
+          !evidence.independently_verified && ' · 结果尚未与独立台账核对'}
+      </span>}
     </div>
   )
 }

@@ -37,6 +37,8 @@ async function ask(depth, text, amount) {
   const rendered = page.locator('[data-turn]').last()
   const scope = rendered.locator('[data-answer-scope]')
   const applied = await scope.innerText()
+  const basis = await scope.locator('[data-evidence-assessment="sourced"]').innerText()
+  assert(basis.includes('2 份查询快照') && basis.includes('尚未与独立台账核对'))
   assert(applied.includes(name) && applied.includes(other) && applied.includes('版本'))
   const units = await scope.locator('[data-answer-metric]').allInnerTexts()
   assert.equal(units.length, 2)

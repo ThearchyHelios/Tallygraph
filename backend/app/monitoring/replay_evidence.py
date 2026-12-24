@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from app.monitoring.evaluator import extract_full_calendar_policy
+from app.semantics.evidence import assess
 from app.monitoring.subjects import extract_monitoring_target
 
 
@@ -38,7 +39,11 @@ def outcome(subjects, *, periods, full, simulated):
         status, advice = "simulation", "临时规则已试算，保存新版本后请重新核验。"
     else:
         status, advice = "verified", "所选范围均已独立核验，可核对触发日期和接收人后决定是否启用。"
-    return dict(status=status, advice=advice, periods=len(periods), checks=len(checks),
+    decision = assess("replay", calculated=bool(usable), blocked=bool(blocked),
+                      traceable=full and verified == len(checks) and bool(checks),
+                      independent=full and verified == len(checks), complete=len(usable) == len(checks),
+                      simulated=simulated or not full)
+    return dict(assessment=decision, status=status, advice=advice, periods=len(periods), checks=len(checks),
                 usable=len(usable), verified=verified, excluded=len(checks) - len(usable),
                 coverage=len(usable) / len(checks) if checks else None,
                 reconciliations=sum(row["reconciled"] for row in checks))

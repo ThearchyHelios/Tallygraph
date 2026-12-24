@@ -17,6 +17,8 @@ Responsibilities:
 """
 from __future__ import annotations
 
+from app.semantics.evidence import assess
+
 from collections.abc import Mapping
 import copy
 from decimal import Decimal, ROUND_HALF_UP
@@ -345,7 +347,11 @@ def build_diagnosis_check_sheet(
     else:
         direction = "up"
 
+    decision = assess("diagnosis", calculated=delta_raw is not None, traceable=bool(has_ext_ref or has_indep_calc),
+                      independent=sheet_status == "verified", blocked=sheet_status == "blocked_failed",
+                      complete=sheet_status != "insufficient_data")
     return {
+        "assessment": decision,
         "status": sheet_status,
         "verification_basis": verif_basis,
         "trust_level": trust_level,

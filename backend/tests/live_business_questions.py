@@ -56,6 +56,10 @@ async def test_followup_then_choose_attribution(iso_env, scene, monkeypatch):
             for turn, depth, day, amount in zip(turns, ("deep", "fast"), ("2026-12-20", "2026-12-21"),
                                                 (53, 71), strict=True):
                 assert turn.status == "done" and not turn.error and turn.meta["depth"] == depth
+                assessment = turn.meta["assessment"]
+                assert assessment["purpose"] == "answer" and assessment["snapshots"] == 2
+                assert assessment["status"] == "sourced" and not assessment["independently_verified"]
+                assert not assessment["may_alert"] and not assessment["may_publish"]
                 run = await db.get(Run, turn.run_id)
                 assert run.status == "succeeded" and run.started_by == "reader"
                 calls = [e.data["model"] for e in await db.scalars(

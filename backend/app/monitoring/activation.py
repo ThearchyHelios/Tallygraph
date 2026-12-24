@@ -27,12 +27,13 @@ async def assess_activation(session, watch_id, version, principal, now):
     result = await run_watch_replay(session, watch_id=watch_id, version=version,
                                     start_period=period, end_period=period, principal=principal)
     evidence = result["evidence"]
-    verified = evidence["status"] == "verified"
+    decision = evidence["assessment"]
+    verified = decision["independently_verified"]
     # Internal tracking can continue at observation level. Neither a strict
     # watch nor an exception permitting unverified delivery may rely on it.
     requires_proof = row.require_verified_trust or (
         bool(row.notifications) and bool((row.rule_config or {}).get("allow_unverified_alerts")))
-    allowed = verified or (evidence["status"] == "observed" and not requires_proof)
+    allowed = decision["may_activate"] and (verified or not requires_proof)
     external = verified and bool(row.notifications) and notifications_enabled()
     if not allowed:
         message = evidence["advice"] if evidence["status"] != "observed" else "该规则要求独立复算，请先完成核验。"

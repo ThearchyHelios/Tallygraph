@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
 from app.auth import audit
+from app.semantics.evidence import assess
 from app.semantics.changes import dependency_review, policy
 from app.semantics.directory import Entry, UNAVAILABLE, directory, impact as _impact
 from app.core.artifact_store import canonical_json, content_hash
@@ -311,10 +312,13 @@ async def _decide(session: AsyncSession, req: Request, actor: str | None) -> dic
                   before=entry.overrides, after=after, delta=delta, impact=impact,
                   dependency_ref=dependency_ref, change_policy=policy(delta),
                   proposal_id=req.proposal_id, restore_id=req.restore_id, **trial, **provenance)
+    if trial:
+        review["assessment"] = assess("trial", calculated=True, traceable=bool(trial["review_id"]),
+                                      independent=True)
     receipt = content_hash(canonical_json([actor, principal.user_id, editor, review, related]))
     if req.action == "preview":
         return dict(receipt=receipt, delta=delta, reason=review["reason"], impact=review["impact"],
-                    change_policy=review["change_policy"], **({"related": related} if related else {}),
+                    assessment=review.get("assessment"), change_policy=review["change_policy"], **({"related": related} if related else {}),
                     trial=trial.get("trial"), **provenance)
     if req.receipt != receipt:
         raise HTTPException(409, STALE)

@@ -1007,11 +1007,12 @@ async def _settled(driver: ChatDriver, execution: ChatTurnExecution
     """这一轮的结局 → (那一行要写的列, 并进 meta 的, outcome, 完整成果, 对 meta.usage 的改动)。和以前页面在各个结局处落库写的
     一一对应。用量里助手、复核那几份是随做随记的（add_usage），这里只记这次运行的那一份。"""
     from app.engine.runner import END_REJECTED
+    from app.semantics.evidence import answer_evidence
 
     t = driver.turn
     term = driver.terminal or {}
     run = driver.last_run
-    meta: dict[str, Any] = {"looks": driver.looks or None, **_timing(execution.request)}
+    meta: dict[str, Any] = {"looks": driver.looks or None, "assessment": None, **_timing(execution.request)}
     fields: dict[str, Any] = {}
     output: Any = None
     path = t.path
@@ -1024,7 +1025,8 @@ async def _settled(driver: ChatDriver, execution: ChatTurnExecution
         asked = t.asked or {}
         question = str(asked.get("question") or "").strip()
         fields.update(status="done", answer=question, review={})
-        meta.update(asked=dict(asked) or True, runId=None)
+        meta.update(asked=dict(asked) or True, runId=None,
+                    assessment=answer_evidence(snapshots=0, report=False, review=None, executed=False, pending=True))
         outcome = "asked"
         if term.get("op") == "final":
             # 改了图又问了用户、或者只问不改（图原样交回）：图摆着等「运行」，问题作为这一轮的内容
@@ -1103,6 +1105,11 @@ async def _settled(driver: ChatDriver, execution: ChatTurnExecution
     fields.update(status="done", answer=answer, review=review or {})
     meta.update(issuance=record.slim_issuance(output.get("_issuance")),
                 evidence=True if record.has_evidence(output) else None)
+    queries = int(meta.get("queries") or 0)
+    if queries or meta.get("evidence"):
+        meta["assessment"] = answer_evidence(
+            snapshots=queries if driver.question_scope else 0, report=bool(meta.get("evidence")),
+            review=review, executed=bool(queries or output), pending=driver.late_review is not None)
     return fields, meta, "done", output, usage
 
 

@@ -15,6 +15,8 @@ Default safety posture:
 """
 from __future__ import annotations
 
+from app.semantics.evidence import alert_evidence
+
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -110,9 +112,7 @@ async def evaluate_and_dispatch_notification(
         suppressed = f"watch_state_{watch.state}"
     elif not notifications_enabled():
         suppressed = "silent_observation_default"
-    elif trust_level != "verified_trusted" and (
-        ver.require_verified_trust or not bool((ver.rule_config or {}).get("allow_unverified_alerts", False))
-    ):
+    elif not alert_evidence(trust_level)["may_alert"]:
         suppressed = f"unverified_trust_{trust_level}"
     elif not (ver.notifications or []):
         suppressed = "no_channels_configured"

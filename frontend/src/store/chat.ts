@@ -152,6 +152,15 @@ export type TurnCause =
  * 后端读出来时已经统一放进 meta，这里只认 meta。
  */
 export interface TurnMeta {
+  assessment?: {
+    purpose: 'answer'
+    status: 'blocked' | 'needs_confirmation' | 'unavailable' | 'observed' | 'sourced' | 'verified'
+    label: string
+    snapshots: number
+    has_report_references: boolean
+    independently_verified: boolean
+    may_observe: boolean
+  }
   feedback?: ChatFeedback
   v: 1
   /** 当前这次尝试的运行。重试建图失败时是 null——run_id 列清不掉，得以这里为准 */
