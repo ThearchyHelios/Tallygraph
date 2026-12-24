@@ -43,6 +43,11 @@ def limits(policy: dict[str, Any]) -> dict[str, dict[str, int]]:
     return result
 
 
+def heavy_limit(policy):
+    background = policy["max_total"] - policy["interactive_reserve"]
+    return min(max(1, background - 1), policy["classes"]["system"]["limit"])
+
+
 def _age(row, now) -> int:
     return max(0, int((now - row.requested_at).total_seconds()))
 
@@ -56,7 +61,7 @@ def pick(rows, policy) -> list[str]:
     background = total - used["question"]
     heavy = background - used["check"]
     bg_limit = policy["max_total"] - policy["interactive_reserve"]
-    heavy_limit = min(max(1, bg_limit - 1), policy["classes"]["system"]["limit"])
+    bulk_cap = heavy_limit(policy)
     now = utcnow()
     # Waiting work gains priority even under a constant stream of requests.
     # Never borrow interactive or monitoring reserves, even after a long wait.
@@ -72,7 +77,7 @@ def pick(rows, policy) -> list[str]:
             continue
         if name != "question" and background >= bg_limit:
             continue
-        if name not in {"question", "check"} and heavy >= heavy_limit:
+        if name not in {"question", "check"} and heavy >= bulk_cap:
             continue
         used[name] += 1
         total += 1
@@ -93,7 +98,7 @@ def summary(rows, policy):
             if not row.granted:
                 data["oldest_seconds"] = max(data["oldest_seconds"], _age(row, now))
     return dict(max_total=policy["max_total"], interactive_reserve=policy["interactive_reserve"],
-                check_reserve=int(policy["max_total"] - policy["interactive_reserve"] > 1), classes=out)
+                bulk_limit=heavy_limit(policy), classes=out)
 
 
 class _Admission:

@@ -9,7 +9,7 @@ import { canBrowseDefinitions } from '../components/shellCommands'
 import { PageHeader, Skeleton } from '../components/ui'
 import { formatDateTime } from '../lib/format'
 import { atLeast, usePrincipal } from '../store/auth'
-import { useLoad } from './apps/shared'
+import { useLoad, usePoll } from './apps/shared'
 
 type Item = {
   title: string; to: string; action: string; detail: string; priority: boolean; due: string | null
@@ -109,6 +109,46 @@ function Tools({title, icon: Icon, links}: {title: string; icon: LucideIcon; lin
   </section>
 }
 
+type Load = {title: string; running: number; waiting: number; limit: number; priority: number; oldest_seconds: number}
+type Capacity = {
+  classes: Record<string, Load>; max_total: number; interactive_reserve: number; bulk_limit: number
+}
+
+function JobCapacity() {
+  const {data, error, reload, loading} = useLoad(signal => get<Capacity>('/work/capacity', {signal}), [])
+  usePoll(reload, 15000, !loading && !error)
+  if (error) return <div role="alert" className="flex items-center gap-2 rounded-xl border bg-panel p-4 text-xs">
+    暂时无法读取任务负载。
+    <button className="btn btn-xs" type="button" onClick={() => void reload()}>重试</button>
+  </div>
+  if (!data) return <Skeleton rows={1} />
+  const rows = Object.entries(data.classes)
+  const running = rows.reduce((sum, [, row]) => sum + row.running, 0)
+  const waiting = rows.reduce((sum, [, row]) => sum + row.waiting, 0)
+  return <details className="min-w-0 rounded-xl border bg-panel p-4 text-xs" data-capacity="">
+    <summary className="cursor-pointer text-sm font-medium">
+      任务负载
+      <span className="mx-3 text-xs font-normal text-dim">执行中 {running} / {data.max_total}</span>
+      <span className={waiting ? 'text-warn' : 'text-dim'}>排队 {waiting} 项</span>
+    </summary>
+    <p className="mt-2 leading-relaxed text-dim">
+      每 15 秒更新。为问数保留 {data.interactive_reserve} 个名额，
+      调查、建模、回放与评测合计最多使用 {data.bulk_limit} 个。
+      各类共享总上限，长时间等待会提高优先级。工作流运行另行计数。
+    </p>
+    <ul className="my-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">{rows.map(([key, row]) =>
+      <li key={key} data-workload={key} className="rounded-lg border p-3">
+        <div className="flex flex-wrap justify-between gap-2">
+          <span className="font-semibold">{row.title}</span>
+          <span className={row.waiting ? 'text-warn' : 'text-dim'}>排队 {row.waiting} 项</span>
+        </div>
+        <p className="mt-1 text-dim">执行中 {row.running} / {row.limit} · 基础优先级 {row.priority}</p>
+        {row.waiting > 0 && <p className="mt-1 text-warn">最长等待 {row.oldest_seconds} 秒</p>}
+      </li>)}</ul>
+    <Link className="btn btn-xs" to="/settings/prefs">查看并发设置</Link>
+  </details>
+}
+
 function Management({admin}: {admin: boolean}) {
   const settings: [string, string][] = [['/settings/providers', '模型接入'], ['/settings/notify', '通知设置'], ['/settings/system', '运行环境']]
   if (admin) settings.push(['/settings/identity', '账号与权限'], ['/settings/audit', '操作审计'])
@@ -152,6 +192,7 @@ export function WorkPage({management = false}: {management?: boolean}) {
         )}
         <WorkBoard key={JSON.stringify([me.username, me.role, me.groups, directory, management, reload])}
           management={management} directory={directory} />
+        {management && <JobCapacity key={reload} />}
         {management && <Management admin={atLeast(me, 'admin')} />}
       </div>
     </div>

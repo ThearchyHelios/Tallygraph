@@ -141,6 +141,9 @@ async function open(state) {
     }
     // 模拟登录没有真实会话。外壳轮询也必须使用同一身份，否则真实服务的 401 会触发反复跳转。
     // 个人工作台与账户使用同一模拟会话，避免把两项读取发给没有该浏览器会话的宿主服务。
+    if (p === '/api/work/capacity') return route.fulfill({
+      json: {classes: {}, max_total: 4, interactive_reserve: 1, bulk_limit: 2},
+    })
     if (p.startsWith('/api/work/')) return route.fulfill({
       json: {
         items: p === '/api/work/inbox'

@@ -13,6 +13,7 @@ from app.api.monitoring_maintenance import maintenance_items
 from app.api.monitoring_plans import no_store
 from app.api.tasks import principal_of
 from app.chat import definition_maintenance, definition_requests
+from app.cluster import slots
 from app.db.base import get_session
 from app.db.models_modeling import ModelingCandidate, ModelingQuestion, ModelingWorkspace
 from app.db.models_monitoring import MetricIncident, MetricWatch
@@ -119,6 +120,13 @@ async def _definitions(session, area, role, actor, q, offset, limit):
     if q:
         rows = [r for r in rows if q.casefold() in (r["title"] + " " + r["detail"]).casefold()]
     return _page(rows[offset:], offset, limit)
+
+
+@router.get("/capacity")
+async def capacity():
+    """Expose aggregate counts to the same roles that can read concurrency settings."""
+    deps.ensure_role("builder")
+    return await slots.workload_snapshot()
 
 
 @router.get("/{area}")

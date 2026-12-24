@@ -1,4 +1,5 @@
 """Follow real task, incident, modeling and definition links as each local role."""
+import asyncio
 import os
 from pathlib import Path
 from uuid import uuid4
@@ -7,6 +8,7 @@ import pytest
 from sqlalchemy import select
 
 from app.auth import remember_settings
+from app.cluster import workloads
 from app.db.models import Run
 from app.db.models_apps import AppGrant
 from app.db.models_modeling import ModelingQuestion, ModelingWorkspace
@@ -17,6 +19,7 @@ from tests.test_definition_guide import CASES, prepare_guide
 from tests.test_definition_maintenance import EXAMPLES, _catalog, _ok, _preview
 from tests.test_modeling_onboarding import iso_env  # noqa: F401
 from tests.test_modeling_sources_browser import _run_browser
+from tests.test_workload_admission import _policy, _queued
 
 
 async def _open_items(session, sid, name):
@@ -78,7 +81,16 @@ async def test_role_work_page_in_browser(iso_env, scene, monkeypatch):
             disabled = await admin.put("/api/auth/settings", json={"user_can_chat": False})
             assert disabled.status_code == 200 and not disabled.json()["user_can_chat"]
         monkeypatch.setenv("AGENTLAB_WORK_LOGIN", password)
-        await _run_browser(out, industry, name, script="check-work-page.mjs")
+        _policy(monkeypatch, 4)
+
+        async def wait_for_replay():
+            async with workloads.admit("replay"):
+                pass
+
+        async with asyncio.TaskGroup() as group, workloads.admit("replay"):
+            group.create_task(wait_for_replay())
+            await _queued("replay")
+            await _run_browser(out, industry, name, script="check-work-page.mjs")
     finally:
         await admin.aclose()
         remember_settings({})

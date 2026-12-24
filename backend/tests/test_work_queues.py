@@ -48,7 +48,7 @@ async def test_work_queue_finds_old_authorized_rows_and_respects_roles(iso_env, 
         async with aclosing(await auth_env.login("reader", password=password)) as reader:
             regular = await reader.get("/api/modeling/workspaces")
             assert len(regular.json()["items"]) == 50 and "待核对" not in regular.text
-            for area in ("requests", "proposals", "maintenance"):
+            for area in ("requests", "proposals", "maintenance", "capacity"):
                 assert (await reader.get("/api/work/" + area)).status_code == 403
 
             async def work(area, **params):
@@ -74,6 +74,9 @@ async def test_work_queue_finds_old_authorized_rows_and_respects_roles(iso_env, 
             assert [i["title"] for i in first["items"] + other["items"]] == [f"回款复核{i}" for i in range(1, 8)]
             assert other["next_cursor"] is None
             assert (await reader.get("/api/work/inbox?cursor=-1")).status_code == 422
+        load = await admin.get("/api/work/capacity")
+        assert load.is_success and load.headers["cache-control"] == "no-store"
+        assert len(load.json()["classes"]) == 6 and "reader" not in load.text
         assert len((await admin.get("/api/work/modeling")).json()["items"]) == 3
         assert (await admin.get("/api/work/maintenance")).json()["items"][0]["priority"]
     finally:
