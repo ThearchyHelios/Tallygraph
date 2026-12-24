@@ -139,6 +139,18 @@ class Sealed:
         wanted = str(node_id)
         return [r for r in self.query_records if str(r.get("node_id") or "") == wanted]
 
+    def query_exact(self, artifact: str, *, node_id: str, attempt: int,
+                    execution_id: str, call_id: str | None = None) -> dict[str, Any] | None:
+        """Read a unique sealed execution. Never fall back to another attempt or equal payload."""
+        if not self.trusted or not all((artifact, node_id, execution_id)) or not isinstance(attempt, int) \
+                or isinstance(attempt, bool) or attempt < 1:
+            return None
+        matches = [q for q in self.query_records_of(node_id)
+                   if q.get("artifact") == artifact and q.get("execution_id") == execution_id
+                   and q.get("attempt", q.get("exec")) == attempt and q.get("exec", attempt) == attempt
+                   and q.get("call_id") == call_id]
+        return matches[0] if len(matches) == 1 else None
+
     def query_at(self, artifact: Any, *, node_id: Any = None, exec_no: Any = None,
                  execution_id: Any = None) -> dict[str, Any] | None:
         """按执行身份取那一次查询：新条目按 (artifact, node_id, exec/attempt, execution_id) 认。

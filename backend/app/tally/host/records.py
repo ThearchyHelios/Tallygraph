@@ -42,6 +42,7 @@ async def load(s: AsyncSession, p: Principal, uid: str, *, recipient: bool = Fal
     """Authorization is the intersection over the actual dependency DAG, including every original run."""
     result: dict[str, TallyRecord] = {}
     who = identity(p)
+    seals = {}
 
     async def visit(key: str) -> None:
         if key in result:
@@ -59,10 +60,17 @@ async def load(s: AsyncSession, p: Principal, uid: str, *, recipient: bool = Fal
         require(row.body["manifest"] == rel.row.fingerprint, "release_mismatch", "原件指向的发布清单不匹配。")
         require(row.expires_at > utcnow(), "expired", "原件留存已到期，仅保留审计状态。", status=410)
         if row.run_id and row.run_id != active_run:
-            run = await s.get(Run, row.run_id)
-            require(run and run.status == "succeeded" and await can_read_run(p, run)
-                    and (await read_sealed(row.run_id)).trusted,
-                    "run_not_final", "本次运行尚未成功封存，或当前主体无权读取。", status=403)
+            if row.run_id not in seals:
+                run = await s.get(Run, row.run_id, populate_existing=True)
+                require(run and run.status == "succeeded" and await can_read_run(p, run),
+                        "run_not_final", "本次运行尚未成功封存，或当前主体无权读取。", status=403)
+                seals[row.run_id] = await read_sealed(row.run_id)
+            sealed = seals[row.run_id]
+            require(sealed.trusted and any(
+                name == "tally.committed" and data.get("action") == row.action_id
+                and data.get("records", {}).get(row.id) == row.fingerprint
+                for _, name, _, data in sealed.events),
+                "run_reference_missing", "终态运行清单无法确认本次语义原件。", status=409)
         await current_sources(s, p, row.body.get("vector", {}))
         if row.body.get("workflow"):
             receipt = row.body["workflow"]

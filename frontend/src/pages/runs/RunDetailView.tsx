@@ -35,6 +35,7 @@ import { useRunDetail } from './useRunDetail'
 import { useCompareEntry } from './compare/entry'
 import { RunScheduleSource } from '../schedules/parts'
 import { RunEvalSource } from './EvalSource'
+import { RunRecords } from '../tally/Workflow'
 
 /**
  * 一次运行的详情：头部读数、凭证、排错路径，下面分三个视图——
@@ -715,6 +716,7 @@ export function RunDetailView({ runId, onChange, onDeleted }: {
         <Telemetry run={run} trace={d.trace} phase={phase} code={code} streaming={d.streaming}
                    pending={d.pending} labelOf={labelOf} cancelled={lastOf(d.events, 'run.cancelled')?.data} />
         <ProvenanceBar run={run} eventCount={d.events.length} phase={phase} />
+        {code === 'succeeded' && d.events.some(e => e.type === 'tally.committed') && <RunRecords runId={runId} />}
         {explain && (
           <FailedBanner explain={explain} nodeId={failedNode} nodeLabel={labelOf(failedNode)}
                         canvasHref={hrefFor(failedNode)}

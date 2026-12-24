@@ -169,9 +169,9 @@ async def execute(s: AsyncSession, p: Principal, q: Request, *, plan_id: str, ke
     return result.id
 
 
-async def verify(s: AsyncSession, p: Principal, uid: str) -> Json:
+async def verify(s: AsyncSession, p: Principal, uid: str, *, active_run: str | None = None) -> Json:
     """No SQL reruns. Rebuild states from retained effective facts, then check frozen method output."""
-    graph = await records.load(s, p, uid)
+    graph = await records.load(s, p, uid, active_run=active_run)
     row = graph[uid]
     data = row.body
     rel = await authorize(s, p, row.release_id, historical=True)

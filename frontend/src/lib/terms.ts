@@ -190,6 +190,7 @@ export const NODE_TYPE_LABEL: Record<NodeType, string> = {
   validate: '结构校验',
   metrics: '口径卡',
   analysis: '分析卡',
+  tally: '语义与归因',
   report: '报告撰写',
   dual_check: '双盲复算',
   challenge: '反方审稿',

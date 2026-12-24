@@ -17,6 +17,7 @@ export type FieldType =
   | 'json' | 'model' | 'tools' | 'skills' | 'collection'
   | 'ioFields' | 'cases' | 'agents' | 'metricsList' | 'nodeRefs' | 'caliberFrom' | 'judge' | 'mergeInputs'
   | 'analysisItems' | 'analysisOverrides'
+  | 'tallyTask'
 
 /**
  * 这个字段里写的是什么语法。
@@ -740,6 +741,17 @@ export const NODE_DEFS: Record<NodeType, NodeDef> = {
       caliber: '', caliber_version: 'v1',
       metrics: [{ id: 'total', name: '', unit: '', expression: '' }],
     },
+  },
+  tally: {
+    type: 'tally', label: NODE_TYPE_LABEL.tally, category: '把关', icon: ChartColumnStacked,
+    description: '按固定语义发布查询、解释变化，或引用本次运行的上游分析生成固定报告。',
+    hasTarget: true, sources: [{ id: 'out', label: '' }],
+    fields: [
+      { key: 'task', label: '语义任务', type: 'tallyTask', syntax: 'plain',
+        help: '从归因结果可直接创建带有完整配置的工作流。查询用 action=query 和 request。报告用 action=report 和 sources 指定上游节点 ID。产出 record_id、url、tier。' },
+      ...COMMON_TAIL,
+    ],
+    defaults: { task: { action: 'query', request: { release_id: '', period: { start: '', end: '' } } } },
   },
   analysis: {
     type: 'analysis', label: NODE_TYPE_LABEL.analysis, category: '把关', icon: ChartColumnStacked,

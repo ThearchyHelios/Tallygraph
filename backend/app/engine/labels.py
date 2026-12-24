@@ -24,6 +24,7 @@ TYPE_LABEL: dict[str, str] = {
     "branch": "条件分支", "loop": "循环", "subgraph": "子工作流",
     "memory": "长期记忆", "retrieve": "知识检索", "transform": "数据整形",
     "human": "人工审批", "validate": "结构校验", "metrics": "口径卡", "analysis": "分析卡", "report": "报告撰写",
+    "tally": "语义与归因",
     "dual_check": "双盲复算", "challenge": "反方审稿",
 }
 
@@ -105,6 +106,7 @@ _FIELD_BY_TYPE: dict[str, dict[str, str]] = {
     "validate": {"source": "待校验内容", "fail_fast": "校验失败即中断"},
     "merge": {"inputs": "输入", "sql": "合并 SQL"},
     "analysis": {"items": "分析项", "overrides": "阈值覆盖"},
+    "tally": {"task": "语义任务"},
     "dual_check": DUAL_CHECK_FIELD_LABEL,
     "challenge": CHALLENGE_LABEL,
 }

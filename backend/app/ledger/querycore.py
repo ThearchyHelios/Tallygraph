@@ -1436,6 +1436,7 @@ async def _start(graph_spec: Mapping[str, Any], *, values: Mapping[str, Any], wo
         "version": resolved.version, "node_id": closure.source.get("card_id"),
         "card": closure.source.get("card_id"),
         "manifest": publication_ref.get("manifest"), "identity": publication_ref.get("identity"),
+        **({"publication_id": publication_ref["publication_id"]} if publication_ref.get("publication_id") else {}),
         "selection_hash": closure.selection_hash, "closure_hash": closure.closure_hash,
         "metric_ids": list(closure.metric_ids), "query_ids": list(closure.query_ids),
         **({PARENT_RUN_KEY: str(parent_run_id)} if parent_run_id else {}),

@@ -1,4 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import { QueryPicker } from '../pages/tally/Workflow'
 import { createPortal } from 'react-dom'
 import { Link } from 'react-router-dom'
 import { AlertTriangle, ChevronLeft, Copy, Lock, Maximize2, Plus, Trash2, X, XCircle } from 'lucide-react'
@@ -1121,6 +1122,18 @@ function FieldInput({ field, id, nodeId, syntax, value, config, invalid, describ
     case 'mergeInputs':
       return <MergeInputList nodeId={nodeId} value={value} issues={issues} onChange={onChange} />
 
+    case 'tallyTask':
+      return <div className="space-y-2">
+        <select id={id} className="field" value={value?.action || 'query'} {...aria}
+          onChange={e => onChange(e.target.value === 'query' ? { action: 'query', request: {} } : { action: 'report', sources: [] })}>
+          <option value="query">查询与归因</option><option value="report">固定上游结果出具报告</option>
+        </select>
+        {value?.action === 'report' ? <NodeRefsInput nodeId={nodeId} type="tally" value={value.sources}
+          onChange={sources => onChange({ action: 'report', sources: sources ?? [] })} /> :
+          <QueryPicker value={value} onChange={onChange} />}
+        <details><summary className="cursor-pointer text-xs">编辑任务 JSON</summary>
+          <JsonInput id={id + '-json'} value={value} onChange={onChange} /></details>
+      </div>
     case 'analysisItems':
       return <AnalysisItemList nodeId={nodeId} value={value} issues={issues} onChange={onChange} />
 

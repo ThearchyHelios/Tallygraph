@@ -348,6 +348,15 @@ class RunManager:
                     pinned_versions = await _data_versions(session, spec)
                     # 记录表这次运行看哪些行：正式运行看全部，别的按发起人的授权（records/views.scope_entries）
                     await scope_entries(session, pinned_versions, run_class=run_class, started_by=started_by)
+                if any(n.type == "tally" for n in spec.nodes):
+                    from app.tally.contracts import Refusal
+                    from app.tally.host.canvas import bind_run
+                    try:
+                        options["tally"] = await bind_run(session, spec, started_by, input_payload, pinned_versions)
+                    except Refusal as exc:
+                        raise ValueError(exc.message) from exc
+                else:
+                    options.pop("tally", None)
                 run = Run(
                     workflow_id=workflow_id,
                     workflow_name=workflow_name,

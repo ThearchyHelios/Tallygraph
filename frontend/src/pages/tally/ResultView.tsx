@@ -8,6 +8,7 @@ import { Summary, StateTable, Views } from './Views'
 import { Inquiry, InvestigationResult, type Done } from './Inquiry'
 import { Correction, Issue, Report } from './Report'
 import { RegisterWatch } from './Watch'
+import { SaveWorkflow } from './Workflow'
 
 function Followup({ result, onDone }: { result: Result; onDone: Done }) {
   const { release: r, analysis: a } = result
@@ -131,6 +132,7 @@ export function ResultView({ result, builder, onDone, onRefresh }: {
     {(result.analysis || raw) && enabled && <Inquiry result={result} onDone={onDone} />}
     {result.owned && enabled && !raw && !result.report && r.uses.includes('report') && <Issue result={result} onDone={onDone} />}
     {result.owned && enabled && result.analysis && r.uses.includes('monitor') && <RegisterWatch result={result} />}
+    {builder && result.owned && enabled && result.analysis && r.uses.includes('workflow') && <SaveWorkflow result={result} />}
     <details className="tg-panel tg-details">
       <summary><FileCheck2 size={15} aria-hidden /> 口径、原件与执行证据</summary>
       <div className="tg-stack">

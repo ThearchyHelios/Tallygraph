@@ -54,6 +54,7 @@ class EventType(StrEnum):
     # 分析卡里的一项做完了（engine/nodes/analysis.py）：哪一项、什么分析、状态、判定、判定语、结论工件（analysis_artifact）。
     # 运行详情据此展示这一步，运行对比按项对齐两次的判定；整份结论在工件里。agent 分析工具的结论记在 tool.end 上
     ANALYSIS_END = "analysis.end"
+    TALLY_COMMITTED = "tally.committed"
     SANDBOX_START = "sandbox.start"
     SANDBOX_END = "sandbox.end"
 

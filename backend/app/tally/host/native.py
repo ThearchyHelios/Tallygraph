@@ -73,20 +73,32 @@ async def preview(session: AsyncSession, bound: Bound, p: Workflow, principal: P
 async def verify_original(session: AsyncSession, receipt: Json, principal: Principal) -> None:
     run_id = receipt["run_id"]
     run = await session.get(Run, run_id)
-    require(run and run.status == "succeeded" and await can_read_run(principal, run),
+    require(receipt["execution_run_id"] == run_id and run and run.status == "succeeded" and await can_read_run(principal, run),
             "run_unavailable", "无权读取这次原生执行或运行未成功。", status=403)
     sealed = await read_sealed(run_id)
     require(sealed.trusted, "run_unsealed", "原生执行封存未通过。")
+    publication_ref = receipt["publication"]
+    origins = [v for _, t, _, v in sealed.events if t == "run.origin" and v.get("service") == "querycore"]
+    require(len(origins) == 1 and all(origins[0].get(k) == publication_ref.get(k)
+            for k in ("publication_id", "workflow_id", "version", "manifest", "purpose"))
+            and origins[0].get("card") == receipt["card"] and origins[0].get("metric_ids") == [receipt["output"]]
+            and origins[0].get("trace") == {"tally_action": receipt.get("action_id"), "endpoint": receipt["side"]}
+            and all(str(run.input.get(k)) == str(v) for k, v in receipt["inputs"].items()),
+            "origin_mismatch", "原生运行的批准事件、输入或输出坐标与所选原件不符。")
+    require(sum(1 for _, t, n, _ in sealed.events if t == "node.finished" and n == receipt["card"]) == 1,
+            "card_ambiguous", "无法唯一定位工作流口径卡。")
+    payload = sealed.payload_of([receipt["card"]])
+    metrics = [x for x in (payload or {}).get("metrics", []) if x["id"] == receipt["output"]]
+    require(len(metrics) == 1 and number(metrics[0].get("value")) == number(receipt["metric"]["value"]),
+            "metric_changed", "原始口径卡输出与封存标量不一致。")
     for item in receipt["queries"]:
         owned = await session.get(Artifact, (item["artifact"], run_id))
         require(owned and owned.kind == "query_snapshot" and artifact_store.load(item["artifact"]) is not None,
                 "missing_artifact", "所选运行的原始查询工件已不可用。")
-        records = sealed.query_records_of(item["node_id"])
-        require(any(r.get("artifact") == item["artifact"] and
-                    (r.get("exec") if r.get("exec") is not None else r.get("attempt")) == item["attempt"]
-                    and r.get("call_id") == item.get("call_id")
-                    and (not r.get("execution_id") or r.get("execution_id") == item["execution_id"])
-                    for r in records), "coordinate_missing", "查询执行坐标与封存清单不一致。")
+        hit = sealed.query_exact(item["artifact"], node_id=item["node_id"], execution_id=item["execution_id"],
+                                 attempt=item["attempt"], call_id=item.get("call_id"))
+        require(hit and hit.get("source") == item.get("data_source") and hit.get("via") == item.get("via"),
+                "coordinate_missing", "查询执行坐标与封存清单不一致。")
 
 
 async def execute(session: AsyncSession, bound: Bound, p: Workflow, choice: Json, principal: Principal,
@@ -113,11 +125,16 @@ async def execute(session: AsyncSession, bound: Bound, p: Workflow, choice: Json
                 and all(not r["truncated"] and r["found"] and r["execution_id"] for r in outcome.queries),
                 "workflow_quality", "原生执行未得到完整、可核验的读数。", run_id=outcome.run_id)
         metric = outcome.metrics[0]
+        expected = {v["name"]: v["snapshot"] for v in meta["vector"].values()}
+        require(all(r["data_source"] in expected and (not expected[r["data_source"]] or
+                    r["data_version"] == expected[r["data_source"]]) and not r.get("rebound")
+                    and r.get("executed_hash") and r.get("parameters", {}).get("inputs_hash") == r.get("planned_inputs_hash")
+                    for r in outcome.queries), "execution_changed", "工作流实际来源、快照或参数与已批准选择不符。")
         require(metric["id"] == p.metric_id and metric.get("unit", "") == m.unit
                 and (metric["value_type"] in {"integer", "decimal"} or
                      m.policy.allow_binary_float and metric["value_type"] == "number"),
                 "workflow_value", "原生标量的输出、单位或精度与批准契约不一致。")
-        receipt = {"run_id": outcome.run_id, "execution_run_id": outcome.execution_run_id or outcome.run_id,
+        receipt = {"action_id": action_id, "run_id": outcome.run_id, "execution_run_id": outcome.execution_run_id or outcome.run_id,
                    "queries": list(outcome.queries), "publication": outcome.publication,
                    "quality": outcome.quality, "inputs": inputs, "side": side,
                    "card": p.card_id, "output": p.metric_id, "source": outcome.data, "metric": metric}

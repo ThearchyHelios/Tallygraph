@@ -98,19 +98,19 @@ def compose(panels: list[Json]) -> Json:
             "claims": [c["id"] for item in panels for c in item["claims"]]}
 
 
-async def issue(s: AsyncSession, p: Principal, q: Issue) -> str:
+async def issue(s: AsyncSession, p: Principal, q: Issue, *, active_run: str | None = None) -> str:
     require(len(set(q.points)) == len(q.points), "duplicate_point", "报告不能重复引用同一原件。")
-    intent = digest([q.points, EDITION])
+    intent = digest([q.points, EDITION, active_run] if active_run else [q.points, EDITION])
     if done := await actions.existing(s, p, "report", q.key, intent):
         return done
-    first = (await records.load(s, p, q.points[0]))[q.points[0]]
+    first = (await records.load(s, p, q.points[0], active_run=active_run))[q.points[0]]
     rel = await authorize(s, p, first.release_id, purpose="report")
     action = await actions.reserve(s, p, rel, kind="report", purpose="report", key=q.key, intent=intent, vector={},
                                    budget={"queries": 0, "points": len(q.points), "timeout_s": 180})
     async with actions.dispatch(s, p, action) as work:
         panels, dependencies = [], {}
         for uid in q.points:
-            graph = await records.load(s, p, uid)
+            graph = await records.load(s, p, uid, active_run=active_run)
             row = graph[uid]
             require(row.release_id == first.release_id and row.kind in VERIFIERS and row.actor_id == identity(p),
                     "incompatible_point", "请使用同一发布下本人生成的分析、调查或跨版结果。")
@@ -118,7 +118,11 @@ async def issue(s: AsyncSession, p: Principal, q: Issue) -> str:
                     "withdrawn", "所选结果已经更正或撤回，不能签发。")
             for rid in {r.release_id for r in graph.values()}:
                 await authorize(s, p, rid, purpose="report", historical=True)
-            await VERIFIERS[row.kind](s, p, uid)
+            if active_run:
+                require(row.run_id == active_run and row.kind == "analysis", "different_run", "报告仅接受本次运行的语义结果。")
+                await service.verify(s, p, uid, active_run=active_run)
+            else:
+                await VERIFIERS[row.kind](s, p, uid)
             item = panel(row, graph)
             service.check_enabled(rel, {c["kind"] for c in item["claims"]})
             panels.append(item)
@@ -126,7 +130,7 @@ async def issue(s: AsyncSession, p: Principal, q: Issue) -> str:
         require(len(dependencies) < 500, "dependency_limit", "报告引用的原件过多，请分批出具。")
         report = compose(panels)
         row = actions.seal(s, p, rel, action, kind="report", parents=q.points,
-                           body={"report": report, "tier": report["tier"]})
+                           body={"report": report, "tier": report["tier"]}, run_id=active_run)
         work.finish(row, queries=0, points=len(panels))
     return row.id
 

@@ -70,6 +70,27 @@ async def run_output(state: GraphState, ctx: NodeContext) -> dict[str, Any]:
     if evidence:
         result["_evidence"] = evidence
 
+    if ctx.config.get("tally_from"):
+        from datetime import datetime, timezone
+
+        from app.db.base import SessionLocal
+        from app.engine.runner import RUN_OPTIONS_KEY
+        from app.tally.contracts import Refusal
+        from app.tally.host.canvas import output_grade
+
+        task = (ctx.run.extra.get(RUN_OPTIONS_KEY) or {}).get("tally", {})
+        source = (state.get("nodes") or {}).get(ctx.config["tally_from"]) or {}
+        if contract or not task or not isinstance(source, dict) or not source.get("record_id"):
+            raise NodeError(ctx.node.id, "缺少本次语义原件，或配置了多个出具契约。")
+        try:
+            async with SessionLocal() as s:
+                grade = await output_grade(s, source["record_id"], run_id=ctx.run.run_id,
+                                           issuer=task["actor"], fields=result)
+        except Refusal as exc:
+            raise NodeError(ctx.node.id, exc.message) from None
+        result["_issuance"] = {**grade, "declared_at": datetime.now(timezone.utc).isoformat()}
+        ctx.emit(EventType.ISSUANCE, **grade, unmatched=0)
+
     return {"output": result, "nodes": {ctx.node.id: result}}
 
 

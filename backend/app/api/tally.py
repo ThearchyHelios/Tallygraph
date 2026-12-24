@@ -268,6 +268,13 @@ async def read(uid: str, s: Session, p: Actor) -> Json:
     return await records.present(s, p, uid)
 
 
+@router.get("/records/{uid}/workflow")
+async def workflow_draft(uid: str, s: Session, p: Actor, report: bool = False) -> Json:
+    from app.tally.host.canvas import from_result
+
+    return await from_result(s, p, uid, report)
+
+
 @router.post("/records/{uid}/verify")
 async def verify(uid: str, s: Session, p: Actor) -> Json:
     row = (await records.load(s, p, uid))[uid]
