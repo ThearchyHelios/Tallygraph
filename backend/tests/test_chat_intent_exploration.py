@@ -56,6 +56,8 @@ async def _source(env, industry, label, unit):
     ])
     await session.commit()
     assert not await session.scalar(select(SemanticMetric.id).filter_by(source_id=sid))
+    # PostgreSQL concurrent checkpoint indexes wait for every earlier snapshot.
+    await session.commit()
     return sid
 
 
