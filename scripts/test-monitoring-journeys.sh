@@ -58,6 +58,7 @@ cd backend
   tests/test_watch_maintenance.py::test_watch_maintenance_browser \
   tests/test_definition_requests_browser.py::test_business_request_in_browser \
   tests/test_chat_actions_browser.py::test_chat_task_handoff \
+  tests/test_object_lookup_browser.py \
   tests/test_plan_definition.py::test_plan_entry_choice_in_browser \
   tests/test_work_page_browser.py::test_role_work_page_in_browser \
   tests/test_metric_tree_browser.py tests/test_metric_directory_browser.py tests/test_definition_watch_trial_browser.py \
@@ -78,6 +79,7 @@ skipped = [test.get("name") for test in tests if test.find("skipped") is not Non
 if skipped:
     raise SystemExit(f"监控浏览器验收存在跳过项 {skipped}")
 required = [
+    *(f"modeling/object-lookup/{view}.png" for view in ("choice", "plant", "line", "direct")),
     "modeling/modeling.json",
     "modeling/onboarding.png",
     "modeling/synced.png",

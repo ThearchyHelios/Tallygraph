@@ -94,6 +94,14 @@ The composer starts in automatic mode. Choose quick or deep analysis explicitly 
 
 Ask why membership changed on December 21. Verify the distinct count and the proposed comparison with the preceding day. Start diagnosis with the investigation action. Clarify missing dates or ambiguous scope first. Compare the actual execution mode and statistics under each selection.
 
+### Looking up one day by name or code
+
+Choose a source and ask for TEEP at plant 1050 on December 22 or settled receipts at store 0015 on December 22. Codes keep their leading zeros. If you omit the year, the date means the most recent occurrence of that month and day through today in the metric’s time zone. Include the year to specify another occurrence.
+
+If only one available object type matches 1050, you can omit the object type. If both a plant and a production line can use that code, select the intended type. The original metric and date carry over. Check the object and full date in the answer and the calculation details.
+
+Once a metric is identified, the assistant can extract the object and date from a single-day question with reasoning disabled. The system checks the wording, allowed filters and actual query scope. If the metric lacks the requested filter or the code cannot be matched to registered objects, check the source and metric definition. The system will never substitute an overall total for the requested object.
+
 ### Asking for several measures together
 
 Ask for two to six enabled, dated metrics with a common source and business calendar. For example, ask for total settled receipts and unique paying customers on December 20. Each retains its calculation, unit and version. Follow up with a specific date such as December 21. Both quick and deep modes require the same evidence.
