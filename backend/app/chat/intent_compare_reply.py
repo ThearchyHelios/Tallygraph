@@ -13,15 +13,15 @@ from app.semantics.windows import period_days
 
 
 _MISSING = "请先查询一个指标在某一天、完整一周或完整一个月的数值，再指定比较期间。"
-_UNCLEAR = "请确认比较期间和条件。可以沿用刚才的对象和口径，单独问“和前一期比呢”或“和去年同期比呢”。"
+_UNCLEAR = "请确认比较期间和条件。可以沿用刚才的对象和口径，单独问「和前一期比较」或「和去年同期比较」。"
 _UNALIGNED = "无法确定两个可比的完整期间，请分别写明要比较的日期、完整周或完整月。"
-_PERIOD = (
-    r"去年(?:的)?同(?:期|一?[天日月周])|(?:前|上)(?:一|1)[天日]|"
+_PERIOD = re.compile(
+    r"去年的?同(?:期|一?[天日月周])|(?:前|上)(?:一|1)[天日]|"
     r"(?:前|上)(?:一|1)?个?(?:周|星期|礼拜)(?:同期|同一天)?|(?:前|上)(?:一|1)?个?月|"
     r"(?:前|上|下)(?:一|1)?期"
 )
 _PAIR = re.compile(
-    rf"(?P<prefix>对比|比较|比|较|和|跟|与)?(?:一下|下)?(?P<period>{_PERIOD})"
+    rf"(?P<prefix>对比|比较|比|较|和|跟|与)?(?:一下|下)?(?P<period>{_PERIOD.pattern})"
     r"(?P<suffix>相比较|相比|相较|对比|比较|比一比|比|较)?(?:一下|一比|下|看看)?"
     r"(?:怎么样|如何|(?:相差|差|多|少|涨|跌|增加|减少|变化|变动)了?多少)?"
 )
@@ -37,7 +37,7 @@ def candidate(text: str) -> bool:
     if not text or len(text) > 100:
         return False
     words = _words(text)
-    return bool(re.match(rf"(?:对比|比较|比|较|和|跟|与)?(?:一下|下)?(?:{_PERIOD}|环比|同比)", words)
+    return bool(re.match(rf"(?:对比|比较|比|较|和|跟|与)?(?:一下|下)?(?:{_PERIOD.pattern}|环比|同比)", words)
                 and re.search(r"[比较]|相差", words))
 
 

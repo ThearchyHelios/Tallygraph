@@ -133,7 +133,9 @@ def metric_parameters(scope: Mapping[str, Any]) -> dict[str, Any]:
     if scope.get("metric_key"):
         params.update(metric=scope["metric_key"])
         if grain:
-            params["filters"] = dict(scope.get("metric_filters") or {})
+            # Evidence is serialized with ordered keys. Compile the same predicates
+            # in a stable order before execution and during a later scope check.
+            params["filters"] = dict(sorted((scope.get("metric_filters") or {}).items()))
     if grain:
         params.update(group_by_date=grain != "total", group_by=[], time_grain=None if grain == "total" else grain,
                       compare_mode="none")

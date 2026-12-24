@@ -151,6 +151,7 @@ async def run_metric_query(
         if scope and scope.get("metric_id") and scope.get("grain"):
             if dict(filters or {}) != dict(scope.get("metric_filters") or {}):
                 return "查询失败：实际筛选条件与已确认的业务范围不一致。"
+            filters = dict(sorted((filters or {}).items()))
         elif scope and scope.get("metric_id") and filters:
             from app.chat.metric_choice import unrequested_filter
 

@@ -46,6 +46,7 @@ class Question:
     scope: dict[str, str]
     group: str
     codes: dict[str, str]
+    filter_names: dict[str, str]
 
     def resolve(self, pick: Selection) -> dict:
         if len(set(pick.objects)) != len(pick.objects) or not set(pick.objects) <= self.codes.keys():
@@ -64,8 +65,7 @@ class Question:
                     monitoring_target=extract_monitoring_target({"monitoring_target": target}))
 
     def labels(self, pick: Selection) -> list[dict[str, str]]:
-        labels = [dict(dimension=k, value=v, name=name)
-                  for (k, v), name in zip(self.scope.items(), self.public["filters"], strict=True)]
+        labels = [dict(dimension=k, value=v, name=self.filter_names[k]) for k, v in self.scope.items()]
         labels.extend(dict(dimension=self.group, value=self.codes[item["ref"]], name=item["label"])
                       for item in self.public["objects"] if item["ref"] in pick.objects)
         return labels
@@ -141,11 +141,14 @@ async def question(session: AsyncSession, turn_id: str) -> Question:
         if group in scope:
             _refuse()
         choices, codes = _objects(turn_id, snap)
+    names = object_filters.filter_names(item)
+    if names.keys() != scope.keys():
+        _refuse()
     public = dict(**selection, ref=binding.definition_ref, turn_id=turn_id,
                   grain=checked.grain, start=item["start"], end=item["end"],
                   timezone=binding.context.get("timezone") or ZONE.key,
-                  filters=object_filters.display_names(item), objects=choices)
-    return Question(public, scope, group, codes)
+                  filters=list(names.values()), objects=choices)
+    return Question(public, scope, group, codes, names)
 
 
 async def draft(session: AsyncSession, turn_id: str) -> dict:

@@ -141,12 +141,16 @@ def resolve(question, text, metric, dims, entities, source, proposed=None):
 
 
 def display_names(scope):
+    return list(filter_names(scope).values())
+
+
+def filter_names(scope):
     """Use the business label and the original operand, never a translated code or a column."""
-    names = []
+    names = {}
     for key, term in (scope.get("metric_filters") or {}).items():
         kind = (scope.get("metric_filter_labels") or {}).get(key, "")
         qualified = f"{kind} {term}" if kind and kind not in term else term
         if key in scope.get("metric_exclusions", ()):
             qualified = "排除" + qualified
-        names.append(re.sub(r"[^\w ·（）()-]", "", qualified))
+        names[key] = re.sub(r"[^\w ·（）()-]", "", qualified)
     return names
