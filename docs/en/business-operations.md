@@ -26,7 +26,7 @@ Readers start from accessible metrics and their own tasks. Named business owners
 
 Daily navigation presents My work, Ask, Metrics, Monitoring and Apps according to permissions. Builders and administrators can also reach specialist tools in Management. Existing links, shortcuts and commands remain valid. Switching to professional navigation expands the tools for this account in the current session.
 
-Review assignments, incidents, modeling confirmations and definition reviews in My work. Retry an unavailable section independently. Open the original page for the full queue beyond the recent items.
+Review assignments, incidents, modeling confirmations and definition reviews in My work. Retry an unavailable section independently. Search and page through matching items, then open the original page to handle a specific record.
 
 ### Temporary identity service outages
 
@@ -226,6 +226,54 @@ Bulk previews flag watches that retain their model call limits. A positive recom
 ### Load monitoring health for a page at a time
 
 The overview and individual details share health calculations. Each authorized page loads effective versions, incidents, definition changes and schedule coverage. Missing records come first, with up to thirty schedule details per watch. Replays and superseded observations are excluded from current counts. Isolated SQLite samples used thirteen reads for both one and fifty watches. This does not imply constant latency or authorization cost in production.
+
+## From a question to a confirmed change
+
+### Check downstream effects before changing a calculation
+
+In Ask data, try “Refunds keep rising. I think the receipts definition may need adjusting. Would this affect our previous alerts?” Choose the impact check or explicitly ask the assistant to organize the request. Proposed operations must have support in the original text. Select receipts and its source, inspect accessible references, then continue editing the same definition. For ambiguous names, compare inclusion rules, business dates, calendars, units and versions. A question about a number can still go directly to analysis.
+
+Open the metric to inspect related watches, other metrics and attribution plans. A requester may see fewer dependencies than a reviewer. A hidden reference may still affect publication. Check guidance and ownership edits against their description. Changes to calculation, population, grain, business date, calendar or source require review of the affected reads. Disabling, deleting and restoring metrics retain their approval records. Maintain definitions owned by workflows and models in their respective publication pages.
+
+An authorized owner of an independent metric can select a supported population or aggregation, enter ledger values and preview the change. For a dated metric, select one related watch with a bound version. The trial uses that watch's scope, baseline and trigger conditions. Each grouping level reads both calculations in one query. The continuous window between the earliest and latest ledger samples includes the intervening periods. Choose complete periods, at most 90 periods and 2,000 subject and period combinations. Shorten the window if readings exceed the limit. Missing data and inadequate baselines are excluded. Review counts and dates of added and removed triggers. The trial covers the existing tracked population. New objects, independent reconciliation and actual delivery counts are outside its scope.
+
+For example, the retail fixture has 53 in eligible receipts on the first day, or 853 when all records count. The following day remains 71. A rule monitoring a decline from the previous period gains one trigger on the second day. The subscription fixture counts one distinct member on each day, changing to two and one under the wider definition. Support uses reopened tickets to check the same population change. All three fixtures exclude the first day without a prior baseline. Correcting that baseline invalidates the earlier confirmation even if the next day's ledger and trigger dates stay unchanged.
+
+After publication, inspect history. Calculation changes do not migrate existing watches automatically. When the previous rule no longer matches the definition, retain the original record, save a new version, replay and confirm it before activation. Reversing a calculation change still requires the current version, impact and ledger checks. Each operation has its own confirmation. The assistant cannot approve or execute the entire sequence.
+
+### Distinguish recorded outcomes, replay and simulation
+
+| Question | Action | Limits |
+| --- | --- | --- |
+| What did we see then? | Read the saved answer, check record and evidence | Only information recorded at the time is available |
+| What would the original rule return today? | Replay a saved version | Recheck source, access, calculation and dependent objects, then read currently available data. Late corrections may change the outcome |
+| What if only the threshold changes? | Compare the active and proposed rules over the same scope | Compatible rules share readings. Count changes only where both decisions are usable |
+| What if the calculation changes? | Select a related watch in the definition preview | The two calculations can produce different readings. The trial creates no incidents, sends no notifications and cannot authorize activation |
+
+Start with the answer, definition and remaining risks. Expand execution details and cost as needed. A source reference supports tracing. Independent verification requires separate computation or an independent ledger. Ledger checks cover the reviewed samples only. Replay counts periods, subject checks and usable coverage separately. A full check can still return observational, partial or blocked evidence. An object anomaly can be hidden by an aggregate only if the aggregate was usable and did not trigger. Do not estimate false positives or missed alerts without reliable labels.
+
+### Choose the tracked population and recipients
+
+Review the metric, business objects, abnormal changes, check time and recipients. Check available history before deciding how many consecutive periods are required. For individual monitoring, automatically include new authorized objects or review them first. In review mode, confirm the initial roster. A schedule edit preserves the latest saved roster for the same definition and scope. Review additions and removals before saving the version. Earlier versions retain their rosters. In combined mode, the aggregate covers the base scope. Empty lists, read failures and over-limit results have separate handling.
+
+Before activation, check the latest settled business period, coverage, conditions and recipients. Resolve unusable or blocked data first. Internal watches that permit observation can track results in the application. Strict verification and external notification require independent evidence. Preview again if late data, a new version or a changed channel invalidates the confirmation.
+
+Notifications are silent by default. An administrator first subscribes an organization channel to monitoring incidents and recoveries. An authorized manager then selects the specific channel for a watch version. Recheck after changing an address, rotating credentials, disabling or removing a subscription. Delivery checks the execution identity, channel and independent evidence again. Shadow observations and replays do not send. Review channel outcomes for incidents and recoveries separately. A channel acknowledgement only proves acceptance by the channel. If the process exits after sending and before recording the outcome, verify the channel receipt to avoid a duplicate. Automated acceptance uses simulated local receivers only.
+
+## Architecture and operations
+
+| Area | Shared implementation and constraints | Deployment checks |
+| --- | --- | --- |
+| Business definitions | `app.semantics.directory`, `metric_access` and `publication` read authorized definitions, published evidence and calendars. Assets retain their native stores | Duplicate names, drafts and publications, account switches |
+| Execution and replay | `app.semantics.execution` and `app.monitoring.execution` verify sources, definitions and calculation dependencies. Questions carry their approved bindings into attribution | Historical records remain readable. Revocation, source replacement or drift must block stale execution |
+| Change management | `app.semantics.changes` explains affected fields. Confirmation binds actual references and trials. Model revisions compare the last publication, draft and reference values | Reconfirm changes in reference identity or version even if totals stay the same. Publication and restoration retain native reviews |
+| Evidence | `app.semantics.evidence` distinguishes pending, unavailable, blocked, observed, sourced and independently verified outcomes | Check execution, evidence and access separately. The model publisher still enforces its own checks |
+| Assistant | `app.chat.task_suggestions` validates source quotes, permitted actions and available destinations. Existing forms handle preview and confirmation | Manual paths remain available. Cross-page suggestions do not create a durable multi-step task |
+| Scheduling | `app.cluster.workloads` reuses concurrency settings and slots for questions, scheduled checks, investigation, modeling and imports, replay and evaluation | Check waiting time, cancellation, expired leases and restart recovery. Business tasks and underlying engines have separate budgets. CPU and disk contention can still affect latency |
+
+My work shows assignments, incidents, definition proposals, change requests, modeling reviews and watch maintenance according to access. Search and page through the queues. Retry a failed section independently. Administrators can inspect running tasks, waiting tasks and the longest wait under task load. The view refreshes every 15 seconds. Historical latency requires separate analysis of execution records.
+
+When upgrading a cluster, stop new submissions, let running jobs finish and update application and worker processes together before resuming. Older workers can still follow previous scheduling rules. Roll back processes together and check unfinished jobs and notification receipts. Start with shadow checks for metrics with independent evidence, then verify incidents, recoveries and access revocation for each channel.
 
 ## Verification and upgrades
 
