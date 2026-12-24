@@ -31,6 +31,13 @@ def label(dim) -> str:
     return safe_text(dim.get("label"), raw=dim.get("column", ""))
 
 
+def spoken_labels(dims):
+    # Keep full names if two different dimensions would have the same short name.
+    full = {d["key"]: label(d) for d in dims}
+    short = {key: re.sub(r"(?<=.)(?:编号|编码|代码|名称)$", "", name) for key, name in full.items()}
+    return {key: name if list(short.values()).count(name) == 1 else full[key] for key, name in short.items()}
+
+
 def _entities(metric, dim, entities, source):
     for entity in entities:
         if dim.get("entity_key") and dim["entity_key"] != entity.key:
@@ -55,7 +62,7 @@ def _members(entity, source):
 _CODE = re.compile(r"(?<![a-z0-9_])(?:[a-z]+[-_]?)?\d+[a-z0-9]*(?![a-z0-9_])")
 
 
-def _candidates(question, text, metric, dims, entities, source, proposed):
+def _candidates(question, text, metric, dims, entities, source, proposed, labels):
     original = unicodedata.normalize("NFKC", question)
     for dim in dims:
         key = dim["key"]
@@ -78,9 +85,9 @@ def _candidates(question, text, metric, dims, entities, source, proposed):
                 yield Match(*hit.span(), key, value, value)
         # The assistant may also identify a literal name on an open dimension.
         # Require the original value and an explicit label together in the question.
-        if proposed and (value := proposed.get(key)) and label(dim) and not _CODE.search(_normalize(value)):
+        if proposed and (value := proposed.get(key)) and labels[key] and not _CODE.search(_normalize(value)):
             for hit in _occurrences(text, value):
-                if _qualified(text, hit.start(), hit.end(), _normalize(label(dim))):
+                if _qualified(text, hit.start(), hit.end(), _normalize(labels[key])):
                     yield Match(*hit.span(), key, value, value)
 
 
@@ -90,9 +97,10 @@ def _qualified(text, start, end, term):
 
 def resolve(question, text, metric, dims, entities, source, proposed=None):
     """Return exact operands and *all* unaccounted text for the final scope check."""
-    labels = {d["key"]: label(d) for d in dims}
+    labels = spoken_labels(dims)
+    full = {d["key"]: label(d) for d in dims}
     spans = {}
-    for match in _candidates(question, text, metric, dims, entities, source, proposed):
+    for match in _candidates(question, text, metric, dims, entities, source, proposed, labels):
         spans.setdefault((match.start, match.end), set()).add(match)
 
     selected = {}
@@ -103,7 +111,8 @@ def resolve(question, text, metric, dims, entities, source, proposed=None):
                 continue
             return {}, text, None
         matches = spans[i, j]
-        explicit = {m for m in matches if _qualified(text, i, j, _normalize(labels[m.key]))}
+        explicit = {m for m in matches if any(_qualified(text, i, j, _normalize(word))
+                                             for word in (full[m.key], labels[m.key]))}
         matches = explicit or matches
         if len(matches) != 1:
             options = tuple(dict.fromkeys(v for k, v in labels.items() if v and any(m.key == k for m in matches)))
@@ -117,6 +126,17 @@ def resolve(question, text, metric, dims, entities, source, proposed=None):
     for i, j in reversed(consumed):
         text = text[:i] + " " + text[j:]
     for key in selected:
-        if labels[key]:
-            text = text.replace(_normalize(labels[key]), " ")
+        for term in (full[key], labels[key]):
+            if term:
+                text = text.replace(_normalize(term), " ")
     return selected, text, None
+
+
+def display_names(scope):
+    """Use the business label and the original operand, never a translated code or a column."""
+    names = []
+    for key, term in (scope.get("metric_filters") or {}).items():
+        kind = (scope.get("metric_filter_labels") or {}).get(key, "")
+        qualified = f"{kind} {term}" if kind and kind not in term else term
+        names.append(re.sub(r"[^\w ·（）()-]", "", qualified))
+    return names

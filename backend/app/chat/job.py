@@ -522,7 +522,11 @@ class ChatTurnExecution(runtime.JobRun):
                 self.request = {**self.request, BINDINGS: locked}
                 await self._job(request=self.request)
             if driver.question_scope:
-                public = {k: v for k, v in driver.question_scope.items() if k not in ("metric_key", "metric_id", "metric_filters")}
+                public = {k: v for k, v in driver.question_scope.items() if k not in ("metric_key", "metric_id", "metric_filters", "metric_filter_labels")}
+                if driver.question_scope.get("metric_filters"):
+                    from app.chat.object_filters import display_names
+
+                    public["objects"] = display_names(driver.question_scope)
                 if "metrics" in public:
                     public["metrics"] = [{k: item[k] for k in ("metric_name", "metric_version", "unit")}
                                          for item in public["metrics"]]
@@ -627,6 +631,14 @@ class ChatTurnExecution(runtime.JobRun):
                 driver.period = p
                 driver.question_scope = meaning.bounds(p)
                 has_context = p.reason or driver.question_scope or p.grain or subject.selected or subject.candidates
+            if not investigation and not self.request.get("business"):
+                subject, usage = await metric_choice.object_proposal(session, subject, choice)
+                if usage.get("calls"):
+                    await self.add_usage("copilot", usage)
+                if subject.object_values:
+                    p = subject.period
+                    driver.subject, driver.period, driver.question_scope = subject, p, meaning.bounds(p)
+                    has_context = True
             if choice.metric and choice.metric.date_column and not p.grain and metric_choice.bare_lookup(
                     subject.question, choice.metric):
                 subject = replace(subject, period=replace(p, grain="total"))
@@ -655,8 +667,9 @@ class ChatTurnExecution(runtime.JobRun):
             if choice.metric and subject.period.grain and not subject.period.reason:
                 ambiguities = []
                 filters, error = await metric_choice.segment(
-                    session, investigation or subject.question, choice.metric, source_name=choice.explicit_source,
-                    grain=subject.period.grain, ambiguities=ambiguities)
+                    session, investigation or metric_choice.lookup_text(subject), choice.metric,
+                    source_name=choice.explicit_source,
+                    grain=subject.period.grain, proposed=dict(subject.object_values), ambiguities=ambiguities)
                 if (ambiguities and subject.period.start and not investigation
                         and subject.question.count(ambiguities[0].term) == 1):
                     ambiguity = ambiguities[0]
@@ -668,6 +681,8 @@ class ChatTurnExecution(runtime.JobRun):
                     return True
                 if error:
                     choice = metric_choice.Choice(question=error)
+                elif subject.object_values:
+                    await self.save(meta={"objectInterpretation": "verified"})
         reason, options = choice.question, choice.options
         if choice.metric:
             if choice.metric.date_column:
@@ -693,7 +708,12 @@ class ChatTurnExecution(runtime.JobRun):
         if choice.metric and subject.selected:
             driver.question_scope = metric_choice.bind(driver.question_scope, choice.metric)
             if filters:
+                from app.chat.object_filters import label
+
                 driver.question_scope["metric_filters"] = filters
+                driver.question_scope["metric_filter_labels"] = {
+                    d["key"]: label(d) for d in choice.metric.dimensions if d["key"] in filters and label(d)
+                }
         if self.request.get("amended") and driver.question_scope:
             period = driver.question_scope
             window = "未限定日期" if period.get("undated") else (

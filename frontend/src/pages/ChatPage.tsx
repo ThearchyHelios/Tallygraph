@@ -1047,6 +1047,7 @@ function AnswerScope({ turn }: { turn: ChatTurn }) {
       {applied?.metrics?.map((m, i) =>
         <span data-answer-metric="" key={i}>{m.metric_name} · 版本 {m.metric_version}{m.unit && ` · 单位 ${m.unit}`}</span>
       )}
+      {!!applied?.objects?.length && <span data-answer-objects="">{applied.objects.join('、')}</span>}
       {applied?.start && applied.end && <span>{applied.start === applied.end ? applied.start : `${applied.start} 至 ${applied.end}`}</span>}
       {applied?.undated ? <span>未限定日期</span> : grouping && <span>{grouping}</span>}
       {evidence && <span data-evidence-assessment={evidence.status}

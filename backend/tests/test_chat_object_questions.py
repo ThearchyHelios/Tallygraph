@@ -115,6 +115,8 @@ async def test_short_date_across_new_year_displays_the_resolved_year(iso_env, da
 async def _assert_result(session, turn, term, expected, *, year):
     assert turn["run_id"] and turn["meta"].get("queries") == 1 and turn["meta"].get("evidence"), turn["answer"]
     if model := os.getenv("AGENTLAB_WATCH_LIVE_MODEL"):
+        assert turn["meta"].get("objectInterpretation") == "verified", turn["answer"]
+        assert turn["meta"]["usage"]["copilot"]["output_tokens"] > 0
         calls = await session.scalars(select(RunEvent.data).filter_by(run_id=turn["run_id"], type="llm.end"))
         assert any(model in c.get("model", "") and c.get("output_tokens", 0) > 0 for c in calls)
     day = f"{year}-12-22"

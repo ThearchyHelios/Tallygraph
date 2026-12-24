@@ -1220,6 +1220,7 @@ def period_answer(scope: Mapping[str, Any], catalog: dict[str, Any], masks: dict
     from datetime import date, timedelta
 
     from app.chat.meaning import GRAINS, OPTION
+    from app.chat.object_filters import display_names
     from app.chat.query_period import period_count
     from app.engine import cell_format
     from app.engine.evidence import RenderError, render_cell
@@ -1271,11 +1272,13 @@ def period_answer(scope: Mapping[str, Any], catalog: dict[str, Any], masks: dict
         return unverified
     label = re.sub(r"[^\w \-（）()·]", "", actual["metric_name"]) or "指标"
     unit = re.sub(r"[^\w%‰/]", "", (actual.get("unit") or "").replace("％", "%"))
-    qualifiers = "、".join(re.sub(r"[^\w ·（）()-]", "", term)
-                          for term in (scope.get("metric_filters") or {}).values())
+    qualifiers = display_names(scope)
+    prefix = "、".join(qualifiers) + " 的 " if qualifiers else ""
     undated = scope.get("undated") and scope.get("metric_id") and parts == 1 and start is None and end is None
     window = "未限定日期" if undated else f"{start} 至 {end}，{GRAINS[grain]}"
-    header = f"{qualifiers}{label}（{window}）"
+    if qualifiers and grain == "total" and start and start == end:
+        window = start
+    header = f"{prefix}{label}（{window}）"
     if (snap.get("masked_whole") or snap.get("masked_cells")
             or any(c.lower() in info.masked_lower for c in info.columns)):
         return header + "结果受权限保护。"

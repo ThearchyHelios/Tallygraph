@@ -201,6 +201,7 @@ export interface TurnMeta {
     grain?: 'total' | 'hour' | 'day' | 'week' | 'month' | 'quarter' | 'year' | null
     metric_name?: string
     metric_version?: number
+    objects?: string[]
     metrics?: {metric_name: string; metric_version: number; unit: string}[]
     unit?: string
   }

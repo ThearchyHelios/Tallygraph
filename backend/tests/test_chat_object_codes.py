@@ -34,8 +34,12 @@ async def _register(iso_env, mode):
             ("2026-12-22", "1050", "3001", 72), ("2026-12-22", "1050", "3002", 80),
             ("2026-12-22", "1051", "1050", 97), ("2026-12-23", "1050", "3001", 43),
         ])
+        if mode == "named":
+            db.execute("UPDATE output SET plant_code = '青山' WHERE plant_code = '1050'")
     sid = await sqlite_source("operations", db_path, schema=True)
     plant = dict(key="plant", label="工厂", column="plant_code")
+    if mode == "suffix":
+        plant["label"] = "工厂编码"
     if mode in ("mapped", "open"):
         # Another source uses 1050 for a different site. Its member appears first.
         members = [
@@ -93,11 +97,11 @@ async def reports(iso_env, request, monkeypatch):
         async with _team(session, "report_readers") as (reader, *_):
             cid = None
 
-            async def ask(subject, *, reply=False):
+            async def ask(subject, *, reply=False, verbatim=False):
                 nonlocal cid
                 if not reply:
                     cid = await _conversation(reader, "运营核对")
-                question = subject if reply else f"{subject} 12月22的teep是多少？"
+                question = subject if reply or verbatim else f"{subject} 12月22的teep是多少？"
                 return await _ask(reader, cid, [sid], question)
             yield ask
     finally:
@@ -112,6 +116,8 @@ async def _assert_selected(session, turn, dimension, expected):
         assert any(model in c.get("model", "") and c.get("output_tokens", 0) > 0 for c in calls)
     public = turn["meta"]["questionScope"]
     assert public["start"] == public["end"] == "2026-12-22" and public["grain"] == "total"
+    assert "metric_filter_labels" not in public
+    assert ("工厂" if dimension == "plant" else "产线") in turn["answer"]
     assert "metric_filters" not in public and f"{expected}%" in turn["answer"].replace(" ", "")
     shot = (await session.scalars(select(Artifact.id).filter_by(run_id=turn["run_id"], kind="query_snapshot"))).one()
     snapshot = load(shot)
@@ -166,3 +172,44 @@ async def test_dimension_without_a_value_cannot_run_a_total(reports):
     turn = await reports("工厂")
     await _assert_asked(turn)
     assert "工厂" in turn["answer"] and "TEEP" in turn["answer"]
+
+
+@pytest.mark.parametrize("reports", ["suffix"], indirect=True)
+async def test_spoken_dimension_name_keeps_its_declared_key(iso_env, reports):
+    await _assert_selected(iso_env[0], await reports("1050工厂"), "plant", 76)
+
+
+@pytest.mark.parametrize("reports", ["named"], indirect=True)
+@pytest.mark.parametrize("extra", ["", "仅看华东"])
+async def test_model_identifies_a_literal_name_on_an_open_dimension(iso_env, reports, monkeypatch, extra):
+    from app.chat import object_interpretation as reader
+
+    if not os.getenv("AGENTLAB_WATCH_LIVE_MODEL"):
+        async def read(question, **kw):
+            return reader.Lookup(intent="lookup", date="2026-12-22", date_text="12月22", metric="teep",
+                                 filters=[dict(dimension="工厂", value="青山")]), {}
+        monkeypatch.setattr(reader, "interpret", read)
+    turn = await reports("青山工厂 12月22的teep是多少？" + extra, verbatim=True)
+    if extra:
+        await _assert_asked(turn)
+        return
+    assert turn["meta"]["objectInterpretation"] == "verified"
+    assert "76%" in turn["answer"].replace(" ", "")
+    shot = (await iso_env[0].scalars(select(Artifact.id).filter_by(run_id=turn["run_id"], kind="query_snapshot"))).one()
+    snapshot = load(shot)
+    assert snapshot["rows"] == [[76]]
+    assert snapshot[meaning.OPTION]["metric_filters"] == {"plant": "青山"}
+
+
+@pytest.mark.parametrize("reports", ["plain"], indirect=True)
+async def test_conversational_day_lookup_verifies_the_named_object(iso_env, reports, monkeypatch):
+    from app.chat import object_interpretation as reader
+
+    if not os.getenv("AGENTLAB_WATCH_LIVE_MODEL"):
+        async def read(question, **kw):
+            return reader.Lookup(intent="lookup", date="2026-12-22", date_text="十二月二十二号", metric="teep",
+                                 filters=[dict(dimension="工厂", value="1050")]), {}
+        monkeypatch.setattr(reader, "interpret", read)
+    turn = await reports("帮我看一下 1050 在十二月二十二号那天的teep", verbatim=True)
+    assert turn["meta"].get("objectInterpretation") == "verified", turn["answer"]
+    await _assert_selected(iso_env[0], turn, "plant", 76)

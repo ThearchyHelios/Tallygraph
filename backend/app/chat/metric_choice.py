@@ -12,6 +12,7 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.chat import object_filters
 from app.data.semantic_metrics import authorized_metric_source_ids
 from app.db.models_metrics import SemanticMetric
 from app.semantics import metric_access
@@ -190,15 +191,59 @@ def _count_matches(match: re.Match[str], metric: SemanticMetric, grain: str) -> 
     return bool(re.fullmatch(r"\s*COUNT\s*\(\s*DISTINCT\s+[\w.]+\s*\)\s*", metric.sql_expression or "", re.I))
 
 
+async def object_proposal(session, subject, choice):
+    """Interpret a possible point lookup before choosing any business object."""
+    from dataclasses import replace
+    from datetime import date
+
+    from app.chat.object_interpretation import interpret
+
+    metric = choice.metric
+    p = subject.period
+    if (not metric or not subject.calendar_day or p.reason or p.grain not in (None, "total")
+            or p.start != p.end):
+        return subject, {}
+    dims = [d for d in metric.dimensions or [] if not d.get("contribution_only")]
+    labels = object_filters.spoken_labels(dims)
+    if not labels or not _REQUEST_WORDS.sub("", _remainder(subject.question, metric, choice.explicit_source)):
+        return subject, {}
+    # This session has only read the directory. Release its connection during inference.
+    await session.commit()
+    result, usage = await interpret(subject.question, metric_name=metric.name,
+                                    dimensions=list(labels.values()), business_day=subject.calendar_day)
+    if not result or _normalize(result.metric) not in {
+        _normalize(t) for t in [metric.name, metric.key, *(metric.aliases or ())]
+    }:
+        return subject, usage
+    # The quoted date was checked in the metric's business calendar. Never
+    # change an already resolved window or reuse an ambiguous fragment.
+    day = date.fromisoformat(result.date)
+    if (p.start and day != p.start) or subject.question.count(result.date_text) != 1:
+        return subject, usage
+    keys = {label: key for key, label in labels.items()}
+    return replace(subject, period=replace(p, start=day, end=day, grain="total"),
+                   object_date_text=result.date_text,
+                   object_values=tuple((keys[f.dimension], f.value) for f in result.filters)), usage
+
+
+def lookup_text(subject):
+    """Remove only the date the assistant quoted, including its optional day marker."""
+    if not subject.object_date_text:
+        return subject.question
+    before, marker, after = subject.question.partition(subject.object_date_text)
+    if not marker:
+        return subject.question
+    return before.rstrip().removesuffix("在") + " " + after.lstrip().removeprefix("那天").removeprefix("当天")
+
+
 async def segment(session: AsyncSession, question: str, metric: SemanticMetric, *,
                   source_name: str = "", grain: str = "", proposed: dict[str, str] | None = None,
-                  ambiguities: list | None = None) -> tuple[dict[str, str], str]:
+                  ambiguities: list[object_filters.Ambiguity] | None = None) -> tuple[dict[str, str], str]:
     """Resolve exact business member names, never guesses made from an example value.
 
     A list of known members is not necessarily exhaustive, so a negative filter
     cannot be turned into an inclusion list of the remaining values.
     """
-    from app.chat import object_filters
     from app.chat.query_period import template_filters_problem
     from app.data.entities import list_entities
     from app.db.models import DataSource
@@ -216,7 +261,7 @@ async def segment(session: AsyncSession, question: str, metric: SemanticMetric, 
     if re.search(r"不(?:包含|包括|含|计算|计入|算|看)|排除|剔除|扣除|扣掉|除了|以外", text):
         return {}, "这个指标还无法确认排除后的范围，请用要保留的具体业务对象重新提问。"
     dims = [dim for dim in metric.dimensions or [] if not dim.get("contribution_only")]
-    if not _REQUEST_WORDS.sub("", text):
+    if not proposed and not _REQUEST_WORDS.sub("", text):
         return {}, ""
     name = safe_text(metric.name) or "该指标"
     if not dims:
@@ -230,6 +275,18 @@ async def segment(session: AsyncSession, question: str, metric: SemanticMetric, 
         if ambiguities is not None:
             ambiguities.append(ambiguous)
         return {}, f"「{ambiguous.term}」是指{'还是'.join(ambiguous.options)}？请选择要查询的范围。"
+    # A proposal is useful only if every quoted condition is independently accounted for.
+    if proposed:
+        labels = object_filters.spoken_labels(dims)
+        if selected.keys() != proposed.keys():
+            hint = "、".join(labels.get(key, "") for key in proposed if labels.get(key))
+            return {}, f"「{name}」的筛选范围还未核实，请核对{hint}的名称或编号。"
+        for key, raw in proposed.items():
+            actual = _normalize(selected[key])
+            term = _normalize(raw)
+            dim = _normalize(labels[key])
+            if actual not in (term, term + dim, dim + term) and term not in (actual + dim, dim + actual):
+                return {}, f"「{name}」的筛选范围存在冲突，请确认对象名称或编号。"
     if _REQUEST_WORDS.sub("", remaining):
         labels = "、".join(filter(None, (object_filters.label(d) for d in dims)))
         hint = f"可按{labels}筛选，请核对对象名称或编号。" if labels else "请核对对象名称或编号。"
