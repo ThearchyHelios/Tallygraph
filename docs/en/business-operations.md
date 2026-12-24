@@ -100,11 +100,34 @@ Choose a source and ask for TEEP at plant 1050 on December 22 or settled receipt
 
 If only one available object type matches 1050, you can omit the object type. If both a plant and a production line can use that code, select the intended type. The original metric and date carry over. Check the object and full date in the answer and the calculation details.
 
-Once a metric is identified, the assistant can extract the object and date from a single-day question with reasoning disabled. The system checks the wording, allowed filters and actual query scope. If the metric lacks the requested filter or the code cannot be matched to registered objects, check the source and metric definition. The system will never substitute an overall total for the requested object.
+### Ask in everyday terms and confirm a definition
+
+Automatic, quick and deep analysis share a single interpretation of the business question. The assistant reads the metric, object, date, grouping and analytical purpose with reasoning disabled. An exact published request can run directly. Existing name, calendar and filter checks remain available during a model outage. Confirmed choices, retries and resumed requests retain their scope.
+
+- Ask how settled receipts are calculated. The answer draws on the definition, calculation, date basis and inclusion rules recorded in the directory. Check any notes about missing information.
+- When asking how much money store 1050 actually received on December 22, you may get a suggestion to use settled receipts. Check the entire reworded question before choosing the definition. Compare identically named alternatives first. Your choice applies to this question.
+- Check the object in the calculation details. If you ask about the night shift and the metric has no shift dimension, clarify the available scope. An all-shifts total cannot answer that question.
+- The dashboard summary provides context both inside the dashboard and when opening Ask. Include any required filters in the question. Selecting a dimension during clarification continues the query, including when the dimension name contains an action word.
+
+### Check trends, groups and changes between periods
+
+| Goal | Example request | What to verify |
+| --- | --- | --- |
+| Daily figures | Daily delivery counts for branch 1050 for the three days ending yesterday | Check the three readings and make sure today is excluded. |
+| Results by group | Delivery counts by branch on December 22 | Check the business name of each branch. A single confirmed dimension with up to 100 groups is supported. |
+| Difference for one object | How much did settled receipts at store 1050 change on December 22 compared with December 21? | Check the store, both readings and the direction. Reversing the comparison reverses the sign. |
+
+Grouping and comparisons require a dated definition that supports the calculation. Compare adjacent days, full weeks or full months. A missing period stays missing. On a Monday, a request for this week keeps its weekly meaning. Use a separate analysis for annual comparisons, mixed time units or rankings.
+
+### Change one condition in a follow-up
+
+After a successful query for one metric and one object, ask about 1051 in the same conversation. Then ask about December 23. The first follow-up keeps the metric and date. The second keeps the newly selected object. Reconfirm after changes to the source, permissions or metric version, or when changing multiple conditions. Check the object and full date in the answer.
+
+Confirmed metric requests use the selected version and current permissions before the system checks the actual query results. Verified figures can still be displayed if the final explanation times out. The system withholds unsupported numbers if evidence is missing, incomplete, masked or outside the selected scope. For unregistered metrics, explore confirmed business labels on authorized sources. Exploratory answers do not create official definitions.
 
 ### Asking for several measures together
 
-Ask for two to six enabled, dated metrics with a common source and business calendar. For example, ask for total settled receipts and unique paying customers on December 20. Each retains its calculation, unit and version. Follow up with a specific date such as December 21. Both quick and deep modes require the same evidence.
+Ask for two to six enabled, dated metrics with a common source and business calendar. For example, ask for total settled receipts and unique paying customers on December 20. Each retains its calculation, unit and version. When applying a shared store or similar filter, each measure must resolve to the same business object. Follow up with a specific date such as December 21. Both quick and deep modes require the same evidence.
 
 Check two payments from one person and an excluded transaction. Add valid payments and count one customer. Conflicting workflow names, incompatible calendars, uncertain filters, changed revisions or missing evidence require separate checks or renewed selection. Side-by-side values alone cannot establish causality.
 
