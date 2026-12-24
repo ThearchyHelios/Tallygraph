@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
-import { ArrowRight, Bell, ChartNoAxesCombined, Factory, GitBranch, History as HistoryIcon, Inbox as Mail, Layers, RefreshCw } from 'lucide-react'
+import { ArrowRight, Bell, ChartNoAxesCombined, Factory, FileSearch, GitBranch, History as HistoryIcon, Inbox as Mail, Layers, RefreshCw } from 'lucide-react'
 import { PageHeader } from '../../components/ui'
 import { actionKey, send, useJob, useRemote, type Catalog, type Plan, type Release, type Result } from './api'
 import { ErrorLine } from './common'
@@ -11,6 +11,7 @@ import { Modeling } from './Modeling'
 import { Inbox } from './Report'
 import { Watches } from './Watch'
 import { Ask } from './Ask'
+import { InquiryDesk } from './Inquiry'
 import './tally.css'
 
 function Welcome({ catalog, onDone }: { catalog: Catalog; onDone: (value: Result) => void }) {
@@ -57,6 +58,8 @@ export default function TallyPage() {
   const tabs = [
     { to: '', title: '查询与归因', icon: ChartNoAxesCombined },
     { to: 'history', title: '历史与复核', icon: HistoryIcon },
+    ...(data?.releases.some(r => Object.keys(r.inquiry_scopes ?? {}).length) ?
+      [{ to: 'investigations', title: '单点调查', icon: FileSearch }] : []),
     { to: 'watches', title: '监控', icon: Bell },
     { to: 'inbox', title: '报告交付', icon: Mail },
     ...(data?.builder ? [{ to: 'models', title: '建模与发布', icon: Layers }] : []),
@@ -83,6 +86,7 @@ export default function TallyPage() {
         {data && section === 'records' && record.data && <ResultView key={record.data.id} result={record.data}
           builder={data.builder} onDone={done} onRefresh={reload} />}
         {data && section === 'history' && <History onDone={done} refresh={epoch} />}
+        {data && section === 'investigations' && <InquiryDesk releases={data.releases} onDone={done} />}
         {data && section === 'ask' && (releases.length ?
           <Ask key={location.key} releases={releases} onDone={done} /> : <Welcome catalog={data} onDone={done} />)}
         {data && section === 'inbox' && <Inbox refresh={epoch} reload={reload} />}

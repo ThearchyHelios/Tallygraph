@@ -67,8 +67,10 @@ def panel(row: TallyRecord, graph: dict[str, TallyRecord]) -> Json:
     if row.kind == "investigation":
         result = body["investigation"]
         q = body["request"]
-        payload = {k: result[k] for k in ("method", "proposition", "alternative", "assessment",
+        payload = {k: result[k] for k in ("method", "proposition", "alternative", "assessment", "gaps",
+                                           "coverage_confirmed", "response_minutes", "window_basis",
                                            "distinct_origins", "minutes", "limit", "stop")}
+        payload["asset"] = result["context"]["asset"]
         payload.update({k: q[k] for k in ("subject", "start", "end", "known_at", "hypothesis")})
         payload.update(support=len(result["support"]), contradict=len(result["contradict"]))
         c = claim("C09", row.id, [row.id], payload, limit=result["claim_limit"])
@@ -165,7 +167,7 @@ def coordinates(row: TallyRecord, graph: dict[str, TallyRecord]) -> Json:
     q = row.body["request"]
     if row.kind == "investigation":
         return {**{k: q[k] for k in ("subject", "hypothesis", "start", "end")},
-                "anchor": coordinates(graph[q["anchor"]], graph)}
+                "anchor": coordinates(graph[q["anchor"]], graph) if q.get("anchor") else q["scope_id"]}
     if row.kind == "observation":
         ep = row.body["endpoint"]
         return {"period": [ep["window"][k] for k in ("start", "end")], "groups": ep["groups"],
@@ -182,9 +184,10 @@ async def correct(s: AsyncSession, p: Principal, uid: str, q: Change) -> Json:
         if q.operation:
             require(row.kind == "analysis" and q.operation in {c["kind"] for c in row.body["analysis"]["claims"]},
                     "not_claim", "指定声明不属于本次分析。")
-            affected = {"C01": {"C04", "C05", "C06", "C07", "C08"}, "C02": {"C05", "C06", "C08"},
-                        "C04": {"C05", "C06", "C07", "C08"}, "C05": {"C08"}, "C06": {"C08"}}
-            operations = sorted({q.operation, *affected.get(q.operation, [])})
+            from ..tsm.capabilities import dependencies
+            rel = await authorize(s, p, row.release_id, historical=True)
+            operations = sorted({c["kind"] for c in row.body["analysis"]["claims"]
+                                 if q.operation in dependencies(rel.d.model, c["kind"])})
         if q.replacement:
             other = await records.load(s, p, q.replacement)
             replacement = other[q.replacement]

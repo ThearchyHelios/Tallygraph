@@ -60,6 +60,9 @@ class Tally(Generic[_T]):
         return self._request("POST", f"/api/tally/records/{_segment(uid)}/supplement",
                              json={"options": options, "plan_id": plan_id, "key": key})
 
+    def leads(self, uid: str) -> _T:
+        return self._request("GET", f"/api/tally/records/{_segment(uid)}/investigations")
+
     def plan_investigation(self, request: Json) -> _T:
         return self._request("POST", "/api/tally/investigations/plan", json=request)
 

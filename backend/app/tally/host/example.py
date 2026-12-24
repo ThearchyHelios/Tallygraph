@@ -33,17 +33,28 @@ def production() -> dict[str, list[list]]:
         ["extra", "2026-12-22", "A", "day", 100, 2, 1],
         list(output["approved_plan"][1]),
     ])
-    output["equipment_log"] = [
-        ["ticket", "line_code", "asset", "began", "ended", "recorded", "finding", "origin_ref"],
-        ["E7-1", "A", "E7", "2026-12-22 09:00:00", "2026-12-22 09:40:00", "2026-12-22 09:45:00",
+    header = ["ticket", "line_code", "asset", "began", "ended", "recorded", "finding", "origin_ref"]
+    output["equipment_log"] = [header,
+        ["E7-1", "B", "E7", "2026-12-22 09:00:00", "2026-12-22 09:40:00", "2026-12-22 13:00:00",
          "interruption", "log-7"],
-        ["E7-2", "A", "E7", "2026-12-22 09:20:00", "2026-12-22 09:50:00", "2026-12-22 13:00:00",
+        ["E7-2", "B", "E7", "2026-12-22 09:20:00", "2026-12-22 09:50:00", "2026-12-22 13:00:00",
          "interruption", "log-7"],
-        ["R-1", "A", "E7", "2026-12-22 08:00:00", "2026-12-22 20:00:00", "2026-12-21 17:00:00",
+    ]
+    output["assignments"] = [header,
+        ["R-1", "B", "E7", "2026-12-22 08:00:00", "2026-12-22 20:00:00", "2026-12-21 17:00:00",
          "transfer", "roster-1"],
-        ["R-2", "A", "E7", "2026-12-22 08:00:00", "2026-12-22 20:00:00", "2026-12-22 15:00:00",
+        ["R-2", "B", "E7", "2026-12-22 08:00:00", "2026-12-22 20:00:00", "2026-12-22 15:00:00",
          "unchanged", "counter-2"],
     ]
+    output["adjustments"] = [header,
+        ["P-7", "B", "E7", "2026-12-22 08:00:00", "2026-12-22 20:00:00", "2026-12-21 17:00:00",
+         "approved", "roster-1"]]
+    output["tasks"] = [header,
+        ["W-1", "B", "E7", "2026-12-22 08:00:00", "2026-12-22 12:00:00", "2026-12-21 20:00:00",
+         "scheduled", "task-1"]]
+    output["substitutions"] = [header,
+        ["S-1", "B", "E7", "2026-12-22 09:10:00", "2026-12-22 12:00:00", "2026-12-22 09:10:00",
+         "substitute", "sub-1"]]
     return output
 
 
@@ -81,10 +92,13 @@ def factory(links: dict[str, Json]) -> Definition:
             "teep": {"label": "综合产能利用率", "op": "multiply", "inputs": ["O", "U"]}},
         "policy": {"ratio": ["A", "C"], "compare": "percentage_points", "direction": "higher"},
         "hypotheses": {
-            "transfer": {"label": "产能配置调整", "subject": "line", "proposition": "批准排产将产能转移到其他产线",
-                         "alternative": "成员映射或统计批次改变", "support": ["transfer"],
+            "transfer": {"label": "产能配置调整", "subject": "line", "proposition": "转入配置和相应调整审批均有记录",
+                         "signal": "share", "direction": "increase", "mode": "occurrence",
+                         "alternative": "成员映射或统计批次改变", "support": ["transfer", "approved"],
+                         "require_all_support": True,
                          "contradict": ["unchanged"], "evidence_limit": "排产记录只支持配置调查，需与实际执行核对。"},
-            "interruption": {"label": "设备中断", "subject": "line", "proposition": "生产窗口内有中断记录",
+            "interruption": {"label": "设备中断", "subject": "line", "proposition": "所查时段有设备中断记录",
+                             "signal": "within", "direction": "decrease",
                              "alternative": "重复上报或窗口外检修", "support": ["interruption"],
                              "contradict": ["normal"], "evidence_limit": "仅核算设备暴露时间，不能推定产量损失或责任。"},
         }}
@@ -96,19 +110,28 @@ def factory(links: dict[str, Json]) -> Definition:
     facts = {name: {**links[name], "date_column": "business_day", "key": ["fact_id"],
                     "revision": "revision_no", "cancelled": "cancelled", "roles": roles, "fields": {k: "amount"}}
              for k, (name, _) in names.items()}
-    evidence = {**links["equipment_log"], "subject": "line_code", "event_id": "ticket", "asset": "asset",
+    evidence = {"subject": "line_code", "event_id": "ticket", "asset": "asset",
                 "start": "began", "end": "ended", "known_at": "recorded", "status": "finding",
-                "origin": "origin_ref", "proof": "合成设备与排班日志，按产线登记"}
+                "origin": "origin_ref", "proof": "合成设备与排班日志，按产线登记",
+                "coverage": {"start": "2026-12-22", "end": "2026-12-23"}, "late_minutes": 180}
     binding = {
         "basis": "1050 合成工厂 · 生产、计划、理论产能和设备原始表",
         "calendar": {"cutoff": "08:00", "shifts": {"day": "08:00", "night": "20:00"},
                      "closed_through": "2026-12-22"},
         "implementations": [{"key": "factory", "kind": "tables", "facts": facts,
                              "consistency_basis": "同一闭账批次的三份冻结原表"}],
-        "references": {"goal": {"label": "全厂目标", "revision": "goal-1", "authority": "合成经营计划",
+        "references": {"goal": {"label": "全厂目标", "revision": "goal@4", "authority": "合成经营计划",
                                 "kind": "target", "unit": "%", "value": "0.60",
                                 "period": {"start": "2026-12-22", "end": "2026-12-23"}}},
         "uses": ["explore", "workflow", "monitor", "report", "investigation", "restate"],
-        "evidence": {k: [evidence] for k in model["hypotheses"]},
+        "evidence": {
+            "transfer": [{**evidence, **links["assignments"]}, {**evidence, **links["adjustments"]}],
+            "interruption": [{**evidence, **links["equipment_log"]},
+                             {**evidence, **links["tasks"], "role": "window", "accepted": ["scheduled"]},
+                             {**evidence, **links["substitutions"], "role": "response", "accepted": ["substitute"]}],
+        },
+        "inquiry_scopes": {"E7_day": {"label": "乙线日班 · E7 作业", "hypothesis": "interruption",
+                                     "subject": "B", "asset": "E7", "authority": "合成排产任务 W-1",
+                                     "start": "2026-12-22T08:00:00+08:00", "end": "2026-12-22T12:00:00+08:00"}},
     }
     return Definition(model=model, binding=binding)

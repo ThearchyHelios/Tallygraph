@@ -23,7 +23,8 @@ _METHODS = {
         "tae/requirements", "tae/analysis", "tae/contributions", "tae/formula", "tae/search", "tse/rollup",
         "host/service:calculate,reference_of", "app/analysis/decompose:_as_fraction_or_zero,ratio_effects",
         "app/engine/issuance:decide_tier")),
-    "investigation": ("tae.investigation/1.0.0", ("tae/investigation", "tse/evidence", "tse/calendar")),
+    "investigation": ("tae.investigation/1.0.0", (
+        "tae/investigation", "tae/drivers", "tsm/binding", "tse/evidence", "tse/facts", "tse/calendar")),
     "version": ("tae.versions/1.0.0", ("tae/version", "tse/aggregate", "host/versions:common_domain,evaluate")),
     "report": ("tally.report/1.0.0", ("host/reports:panel,compose", "app/engine/issuance:decide_tier",
                                       "tae/analysis:claim")),

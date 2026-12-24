@@ -64,10 +64,14 @@ class Hypothesis(Contract):
     subject: Key
     proposition: Label
     alternative: Label
+    category: Literal["data", "definition", "operations", "environment"] = "operations"
+    signal: Literal["manual", "share", "within", "net"] = "manual"
+    mode: Literal["occurrence", "interval"] = "interval"
     direction: Literal["increase", "decrease", "either"] = "either"
     before_minutes: int = Field(default=0, ge=0, le=525600)
     after_minutes: int = Field(default=0, ge=0, le=525600)
     support: list[Member] = Field(min_length=1, max_length=40)
+    require_all_support: bool = False
     contradict: list[Member] = Field(min_length=1, max_length=40)
     evidence_limit: Label
 
@@ -75,6 +79,8 @@ class Hypothesis(Contract):
     def disjoint(self) -> Self:
         if set(self.support) & set(self.contradict):
             raise ValueError("同一个事实状态不能同时作为支持和反证规则。")
+        if len(set(self.support)) != len(self.support) or len(set(self.contradict)) != len(self.contradict):
+            raise ValueError("支持与反证状态不得重复。")
         return self
 
 

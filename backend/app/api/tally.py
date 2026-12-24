@@ -297,6 +297,11 @@ async def overlap(uid: str, body: Selection, s: Session, p: Actor) -> Json:
     return selection(views["C08"], body.ids, table)
 
 
+@router.get("/records/{uid}/investigations")
+async def leads(uid: str, s: Session, p: Actor) -> Json:
+    return await investigation.leads(s, p, uid)
+
+
 @router.post("/investigations/plan")
 async def plan_investigation(body: investigation.Inquiry, s: Session, p: Actor) -> Json:
     proposal = await investigation.plan(s, p, body)

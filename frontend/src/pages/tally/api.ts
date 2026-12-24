@@ -26,7 +26,8 @@ export type Release = {
   model_revision: string; binding_revision: string; manifest: string; owner: string; basis: string
   unit: string; format: 'number' | 'percent'; digits: number; uses: string[]; operations: Cap[]; disabled: Cap[]
   dimensions: Record<string, { label: string; role: string; membership: string; required_filter: boolean }>
-  hypotheses: Record<string, { label: string; subject: string; alternative: string; limit: string }>
+  hypotheses: Record<string, { label: string; subject: string; alternative: string; limit: string; signal: string; mode: string }>
+  inquiry_scopes?: Record<string, { label: string; hypothesis: string; subject: string; asset?: string; start: string; end: string; authority: string }>
   references: Record<string, { kind: string; label: string; period: Period }>
   calendar: { zone: string; cutoff: string; closed_through: string | null }
   scalar: boolean; ratio: [string, string] | null; additive: boolean; formula: boolean

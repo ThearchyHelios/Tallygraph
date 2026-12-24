@@ -334,6 +334,7 @@ KEY_ROUTES: dict[tuple[str, str], KeyRoute] = {
     ("POST", "/api/tally/records/{uid}/overlap"): KeyRoute("tally.read", "核对组合重叠"),
     ("POST", "/api/tally/records/{uid}/supplement/plan"): KeyRoute("tally.read", "预览同版补证计划"),
     ("POST", "/api/tally/investigations/plan"): KeyRoute("tally.read", "预览调查取证计划"),
+    ("GET", "/api/tally/records/{uid}/investigations"): KeyRoute("tally.read", "查看有观测依据的调查建议"),
     # The host uses the required key in the request body across all transports.
     ("POST", "/api/tally/execute"): KeyRoute("tally.run", "按批准计划执行取数与分析"),
     ("POST", "/api/tally/reanalyze"): KeyRoute("tally.run", "使用原观测重新分析"),

@@ -38,8 +38,7 @@ export interface TallyPlan extends Json {
   selected: string | null
 }
 
-export interface TallyInvestigation {
-  anchor: string
+export type TallyInvestigation = ({ anchor: string } | { release_id: string; scope_id: string }) & {
   hypothesis: string
   subject: string
   start: string
@@ -95,6 +94,7 @@ export function createTallyClient(requestJson: <T>(path: string, init?: RequestI
     planSupplement: (id: string, options: TallyOptions) => post<TallyPlan>(record(id) + '/supplement/plan', options),
     supplement: (id: string, options: TallyOptions, planId: string, key: string) =>
       post<TallyResult>(record(id) + '/supplement', { options, plan_id: planId, key }),
+    leads: (id: string) => requestJson<Json & { candidates: Json[]; skipped: Json[] }>(root + record(id) + '/investigations'),
     planInvestigation: (request: TallyInvestigation) => post<Json & { plan_id: string }>('/investigations/plan', request),
     investigate: (request: TallyInvestigation, planId: string, key: string) =>
       post<TallyResult>('/investigations', { request, plan_id: planId, key }),

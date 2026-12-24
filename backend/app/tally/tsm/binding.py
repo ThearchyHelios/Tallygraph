@@ -148,6 +148,8 @@ class Workflow(Contract):
 
 
 class EvidenceBinding(TableRef):
+    role: Literal["event", "window", "response"] = "event"
+    accepted: list[Member] = Field(default_factory=list, max_length=40)
     subject: Column
     asset: Column | None = None
     event_id: Column
@@ -156,8 +158,38 @@ class EvidenceBinding(TableRef):
     known_at: Column
     status: Column
     origin: Column | None = None
+    revision: Column | None = None
+    cancelled: Column | None = None
     proof: Label
     coverage: Period | None = None
+    late_minutes: int | None = Field(default=None, ge=0, le=525600)
+
+    @model_validator(mode="after")
+    def typed(self) -> Self:
+        if self.role != "event" and not (self.asset and self.accepted):
+            raise ValueError("作业窗口和替代记录须明确设备列与有效状态。")
+        if self.role == "event" and self.accepted:
+            raise ValueError("事件状态的支持和反证方向统一由假设定义。")
+        if self.cancelled and not self.revision:
+            raise ValueError("调查记录的撤销需要完整版本顺序。")
+        return self
+
+
+class InquiryScope(Contract):
+    """An independent, explicitly approved case. Never inferred from a naked object ID."""
+    label: Label
+    hypothesis: Key
+    subject: Member
+    asset: Member | None = None
+    start: AwareDatetime
+    end: AwareDatetime
+    authority: Label
+
+    @model_validator(mode="after")
+    def window(self) -> Self:
+        if self.start >= self.end or (self.end - self.start).days > 366:
+            raise ValueError("请核对单点调查授权的起止时间。")
+        return self
 
 
 class ApprovedReference(Contract):
@@ -199,6 +231,7 @@ class BindingRevision(Contract):
         min_length=1, max_length=12)
     references: dict[Key, ApprovedReference] = Field(default_factory=dict, max_length=200)
     evidence: dict[Key, list[EvidenceBinding]] = Field(default_factory=dict)
+    inquiry_scopes: dict[Key, InquiryScope] = Field(default_factory=dict, max_length=200)
     uses: list[Purpose] = Field(default_factory=lambda: ["explore", "report"])
     readers: list[Member] = Field(default_factory=list, max_length=500)
     reader_groups: list[Member] = Field(default_factory=list, max_length=200)
@@ -217,6 +250,17 @@ class Definition(Contract):
             raise ValueError("用途不能为空，每条实施路径须有唯一的标识。")
         if not b.evidence.keys() <= m.hypotheses.keys() or any(not 1 <= len(v) <= 8 for v in b.evidence.values()):
             raise ValueError("每组调查来源应指向同一口径上的调查假设，且不超过八项。")
+        for key, links in b.evidence.items():
+            if not any(link.role == "event" for link in links):
+                raise ValueError("调查至少需要一种可区分假设的事件来源。")
+            if any(link.role != "event" for link in links):
+                if m.hypotheses[key].mode != "interval" or not all(link.asset for link in links):
+                    raise ValueError("核对排产或替代措施时，所有记录必须有统一的对象身份与时间区间。")
+        for case in b.inquiry_scopes.values():
+            if case.hypothesis not in b.evidence or "investigation" not in b.uses:
+                raise ValueError("单点调查授权缺少获批的假设、取证入口或用途。")
+            if case.asset and not all(link.asset for link in b.evidence[case.hypothesis]):
+                raise ValueError("限定设备的调查不能使用缺少对应设备身份的来源。")
         for ref in b.references.values():
             if ref.unit != m.unit or any(f.dimension not in m.dimensions for f in ref.filters):
                 raise ValueError("批准参照与口径的单位或范围不一致。")

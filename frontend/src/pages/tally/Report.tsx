@@ -72,6 +72,8 @@ function Panel({ row, result, index }: { row: Data; result: Result; index: numbe
       <b>{payload.proposition} · {assessments[payload.assessment]}</b>
       <p>{payload.subject} · {stamp(payload.start)} 至 {stamp(payload.end)}，截至 {stamp(payload.known_at)}</p>
       <p>支持 {payload.support} 条，反证 {payload.contradict} 条。{payload.minutes != null && '合并重叠后 ' + fmt(payload.minutes, ' 分钟') + '。'}</p>
+      {payload.response_minutes != null && <p>其中 {fmt(payload.response_minutes)} 分钟有同期替代记录。未确认实际完成量。</p>}
+      {payload.gaps?.map((note: string) => <p key={note}>{note}</p>)}
       <p>替代解释 · {payload.alternative}</p><p>{payload.limit}</p>
     </>}
     {row.kind === 'version' && <p>{payload.mode === 'restate' ? '重述变化 ' + change(payload.restated, payload.unit) :

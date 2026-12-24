@@ -27,7 +27,8 @@ Link = FactBinding | EvidenceBinding
 
 def columns(link: Link) -> list[str]:
     if isinstance(link, EvidenceBinding):
-        names = [link.event_id, link.subject, link.start, link.end, link.status, link.known_at, link.origin, link.asset]
+        names = [link.event_id, link.subject, link.start, link.end, link.status, link.known_at, link.origin, link.asset,
+                 link.revision, link.cancelled]
     else:
         names = [link.date_column, *link.key, link.revision, link.tie_breaker, link.cancelled, link.known_at,
                  *(r.column for r in link.roles.values()), *(r.parent_column for r in link.roles.values()),
@@ -89,7 +90,7 @@ async def describe_sources(session: AsyncSession, links: dict[str, Link], princi
             require(not snapshot_id, "unversioned_source", "手工连接不能指定上传快照。")
         schemas = {}
         for name, link in branches.items():
-            if isinstance(link, FactBinding) and link.revision and rls.has_rls_policies(row):
+            if link.revision and rls.has_rls_policies(row):
                 # An ordinary per-row predicate cannot attest visibility of a full revision chain.
                 raise Refusal("revision_visibility", "行权限下不能证明完整修订链。请绑定获批的上游生效视图。")
             schemas[name] = verify_schema(schema, row, link)

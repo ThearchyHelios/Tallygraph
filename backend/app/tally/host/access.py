@@ -129,7 +129,10 @@ def descriptor(release: Release, p: Principal) -> Json:
             "references": {k: {"kind": r.kind, "label": r.label, "period": r.period.wire()}
                            for k, r in b.references.items()},
             "hypotheses": {k: {"label": h.label, "subject": h.subject, "alternative": h.alternative,
+                               "category": h.category, "signal": h.signal, "mode": h.mode,
                                "limit": h.evidence_limit} for k, h in m.hypotheses.items() if k in b.evidence},
+            "inquiry_scopes": {k: case.wire() for k, case in b.inquiry_scopes.items()}
+            if not restriction(m, "C09", head.disabled) and "investigation" in b.uses else {},
             "paths": [{"key": path.key, "kind": path.kind} for path in b.implementations],
             "scalar": m.scalar, "ratio": m.ratio, "additive": m.additive(m.output), "formula": bool(m.formulas),
             "comparison": m.policy.compare, "direction": m.policy.direction,

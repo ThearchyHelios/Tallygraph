@@ -134,7 +134,7 @@ export function ResultView({ result, builder, onDone, onRefresh }: {
     </section>
     {result.analysis && <Views result={result} />}
     {raw && <section className="tg-panel"><StateTable point={points[0]} r={r} /></section>}
-    {result.investigation && <InvestigationResult result={result} builder={builder} onRefresh={onRefresh} />}
+    {result.investigation && <InvestigationResult result={result} builder={builder} onRefresh={onRefresh} onDone={onDone} enabled={enabled} />}
     {result.version_analysis && <VersionResult result={result} />}
     {result.report && <Report result={result} enabled={enabled} />}
     {result.analysis && result.owned && enabled && <Followup result={result} onDone={onDone} />}
