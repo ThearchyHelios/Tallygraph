@@ -598,7 +598,7 @@ class ChatTurnExecution(runtime.JobRun):
         from app.chat.definitions import directory
 
         self.request = {**self.request, "business": subject.dump()}
-        if len(subject.candidates) > 1:
+        if subject.candidates:
             async with SessionLocal() as session:
                 entries = await directory(session, driver.datasource_ids)
                 self.request["choice_refs"] = {e.native_ref: e.ref for e in entries if e.revision in subject.candidates}
@@ -676,6 +676,16 @@ class ChatTurnExecution(runtime.JobRun):
         async with SessionLocal() as session:
             choice = await metric_choice.choose(session, subject.question, driver.datasource_ids,
                                                 selected=subject.selected)
+            if not choice.metric and not choice.question and not choice.multiple and driver.reading:
+                suggested = await intent.proposal(session, driver.reading, subject, driver.datasource_ids)
+                if suggested:
+                    pending, question = suggested
+                    await self._remember_choices(driver, pending)
+                    driver.turn.path = "asked"
+                    driver.turn.asked = {"question": question, "options": list(pending.options)}
+                    if len(pending.candidates) > 1:
+                        driver.turn.asked["compareDefinitions"] = True
+                    return True
             if choice.multiple or subject.members:
                 from app.chat.metric_set import resolve
 
