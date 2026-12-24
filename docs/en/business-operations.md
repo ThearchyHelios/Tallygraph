@@ -100,6 +100,8 @@ Choose a source and ask for TEEP at plant 1050 on December 22 or settled receipt
 
 If only one available object type matches 1050, you can omit the object type. If both a plant and a production line can use that code, select the intended type. The original metric and date carry over. Check the object and full date in the answer and the calculation details.
 
+After selecting the plant, a full question asking for TEEP on line 1050 on December 22 looks up that line independently. To narrow the plant result, ask to see only line 3001 within it. Check that both filters appear.
+
 ### Ask in everyday terms and confirm a definition
 
 Automatic, quick and deep analysis share a single interpretation of the business question. The assistant reads the metric, object, date, grouping and analytical purpose with reasoning disabled. An exact published request can run directly. Existing name, calendar and filter checks remain available during a model outage. Confirmed choices, retries and resumed requests retain their scope.

@@ -125,6 +125,9 @@ def _compose(prior, p, filters, group):
     """Reconstruct only verified operands. The normal planner checks each member again."""
     items = prior.scope.get("metrics") or [prior.scope]
     words = [v if prior.labels[k] in v else f"{prior.labels[k]} {v}" for k, v in filters.items()]
+    if len(words) > 1:
+        # Keep adjacent open dimensions from qualifying the same code twice.
+        words = ["，".join(words)]
     if group:
         words.append(f"按{prior.labels[group]}分组")
     words.append("和".join(prior.terms or tuple(m["metric_name"] for m in items)))
@@ -192,11 +195,13 @@ def _repeated_measure(prior, named, text, reading):
         hits = list(metric_choice._occurrences(text.casefold(), term))
         if len(hits) == 1:
             hit = hits[0]
+            # Resolve a standalone total before stripping “的”. It can be
+            # the only boundary marking a short date such as “12月22的”.
+            if not explicit:
+                dated = period.resolve_period(text, prior.today or meaning.business_day())
+                if dated.start and dated.end and dated.grain == "total":
+                    return ""
             rest = text[:hit.start()].rstrip().removesuffix("的") + " " + text[hit.end():]
-            # A model can call a fresh, dated total a reply simply because the
-            # metric is repeated. Never carry an old filter into that total.
-            if not explicit and period._TOKEN.search(rest) and re.search(r"多少[？?。 ]*$", text):
-                return ""
             rest = _SUFFIX.sub("", _PREFIX.sub("", rest.strip())).strip()
             if rest and not period._multi_period(rest):
                 return rest

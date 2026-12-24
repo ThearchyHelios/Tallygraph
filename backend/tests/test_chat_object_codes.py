@@ -213,3 +213,30 @@ async def test_conversational_day_lookup_verifies_the_named_object(iso_env, repo
     turn = await reports("帮我看一下 1050 在十二月二十二号那天的teep", verbatim=True)
     assert turn["meta"].get("objectInterpretation") == "verified", turn["answer"]
     await _assert_selected(iso_env[0], turn, "plant", 76)
+
+
+@pytest.mark.parametrize("reports", ["multiple"], indirect=True)
+async def test_a_fresh_dated_question_replaces_the_dimension_even_if_the_model_calls_it_a_reply(
+        iso_env, reports, monkeypatch):
+    from app.chat import intent
+
+    first = await reports("1050")
+    await _assert_asked(first)
+    await _assert_selected(iso_env[0], await reports("工厂", reply=True), "plant", 76)
+    if not os.getenv("AGENTLAB_WATCH_LIVE_MODEL"):
+        async def mistaken_reply(*args, **kwargs):
+            return intent.Reading(kind="reply", date_text="12月22"), {}
+        monkeypatch.setattr(intent, "read", mistaken_reply)
+    for word, key, value in (("产线", "line", 97), ("工厂", "plant", 76)):
+        fresh = await reports(f"1050{word} 12月22的teep是多少？", reply=True)
+        assert fresh["run_id"], fresh["answer"]
+        await _assert_selected(iso_env[0], fresh, key, value)
+        assert "businessEdit" not in fresh["meta"]
+
+    combined = await reports("再只看3001产线呢？", reply=True)
+    assert combined["run_id"], combined["answer"]
+    shot = (await iso_env[0].scalars(select(Artifact.id).filter_by(
+        run_id=combined["run_id"], kind="query_snapshot"))).one()
+    snapshot = load(shot)
+    assert snapshot[meaning.OPTION]["metric_filters"] == {"plant": "1050", "line": "3001"}
+    assert snapshot["rows"] == [[72]]
