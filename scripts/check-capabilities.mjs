@@ -333,7 +333,8 @@ await section('设置：身份、通知、审计', async () => {
 await section('设置 → 通知：可订阅的事件照服务端登记列', async () => {
   // 列表从真后端的 GET /api/notify/events 来（GET 放行）：这种范围的渠道收得到的才列；从来推不到的（以前列着、一勾就 422
   // 的「待办升级」「动作已生效」……）和登记了还没推送的（数据源变化……）都不列
-  const { page, errors } = await open('/settings/notify')
+  const legacy = { ...NOTIFY_ITEMS[0], events: ['task.opened', 'task.digest'] }
+  const { page, state, errors } = await open('/settings/notify', { notify: { items: [legacy] } })
   await page.getByRole('button', { name: '添加渠道' }).first().click()
   const dlg = page.locator('[role="dialog"]')
   const listed = () => dlg.locator('[data-notify-event]').evaluateAll((els) => els.map((e) => e.getAttribute('data-notify-event')))
@@ -348,7 +349,7 @@ await section('设置 → 通知：可订阅的事件照服务端登记列', asy
   // 不归哪个应用
   check('全局渠道：推给全局渠道的几项', await waitFor(page, async () => await dlg.locator('[data-notify-events="global"]').count() === 1)
     && JSON.stringify(await listed()) === JSON.stringify([...every, 'review.done', 'source.changed', 'ledger.recall', 'eval.regressed',
-      'eval.failed', 'key.expiring']),
+      'eval.failed', 'key.expiring', 'monitoring.incident']),
     JSON.stringify(await listed()))
   const text = await dlg.innerText()
   // 只推定时发起的评测：叫法照实带「定时」，勾上的人不会以为手动发起的那次也推
@@ -358,11 +359,32 @@ await section('设置 → 通知：可订阅的事件照服务端登记列', asy
   check('……「数据源有变化要处理」「口径升版，答案的数变了」列着',
     ['数据源有变化要处理', '口径升版，答案的数变了'].every((t) => text.includes(t)), text)
   check('只推个人渠道的「每天的待办汇总」全局渠道不列', !text.includes('每天的待办汇总'), text)
+  const incident = dlg.getByRole('checkbox', { name: '监控异常与恢复', exact: true })
+  await incident.check()
+  check('全局渠道可以勾选监控异常与恢复', await incident.isChecked())
   check('应用的渠道：不列只发给提交人的「我提交审核的应用有结果」，也不列口径召回', await scope('app')
     && JSON.stringify(await listed()) === JSON.stringify(every), JSON.stringify(await listed()))
+  check('切换到应用时提示哪些订阅不会保存', (await dlg.locator('[role="status"]').allInnerTexts())
+    .some((msg) => msg.includes('监控异常与恢复') && msg.includes('不会保存')))
+  check('返回全局时保留刚选择的监控通知', await scope('global') && await incident.isChecked())
   check('个人渠道：连同待办汇总、密钥快到期都列', await scope('user')
     && JSON.stringify(await listed()) === JSON.stringify([...every, 'review.done', 'ledger.recall', 'task.digest', 'key.expiring']),
     JSON.stringify(await listed()))
+  await dlg.getByRole('checkbox', { name: '每天的待办汇总', exact: true }).check()
+  await dlg.getByLabel('名称').fill('我的待办')
+  await dlg.locator('input[placeholder="https://"]').fill('https://example.com/personal')
+  await dlg.locator('[data-notify-save]').click()
+  check('保存个人渠道只提交当前范围的订阅，保留通用事件与新勾选的待办汇总',
+    await waitFor(page, async () => state.channelWrites.length === 1) && state.channelWrites[0].scope === 'user'
+    && JSON.stringify(state.channelWrites[0].events) === JSON.stringify(['task.opened', 'action.unknown', 'task.digest']),
+    JSON.stringify(state.channelWrites[0]))
+  await page.locator('[data-notify-channel="财务群"]').getByRole('button', { name: '编辑' }).click()
+  check('已有渠道只读显示范围，避免修改被拒绝', await dlg.getByLabel('范围', { exact: true }).isDisabled()
+    && await dlg.getByLabel('范围', { exact: true }).inputValue() === 'global')
+  const oldDaily = dlg.getByRole('checkbox', { name: '每天的待办汇总', exact: true })
+  check('旧渠道中当前范围已不能新增的订阅仍然可见', await oldDaily.isChecked())
+  await oldDaily.uncheck()
+  check('仍能取消旧订阅', !(await oldDaily.isChecked()))
   check('没有运行时报错', errors.length === 0, errors.slice(0, 2).join(' | '))
 })
 

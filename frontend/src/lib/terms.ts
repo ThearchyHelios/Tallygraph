@@ -5825,7 +5825,9 @@ export const NOTIFY_TEXT = {
   formats: { generic: '通用 JSON', feishu: '飞书群机器人', wecom: '企业微信群机器人', dingtalk: '钉钉群机器人', email: '邮件' } as Record<string, string>,
   scope: '范围',
   scopes: { global: '全局', app: '应用', user: '个人' } as Record<string, string>,
+  scopeLocked: '如需更换范围，请新建渠道',
   events: '订阅的事件',
+  excludedEvents: (names: string[]) => `当前范围不会保存「${names.join('、')}」的订阅。切回原范围可恢复勾选。`,
   /**
    * 通知事件的叫法：和服务端 notify/service.EVENTS 一一对应、逐字一致（test_notify_events 对照），事件只在那里登记。哪种渠道能订阅哪些、推没推，由服务端说（GET /api/notify/events 的 scopes）：已登记但尚未启用推送的事件只保留名称，界面上不列出
    */

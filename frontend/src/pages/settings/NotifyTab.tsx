@@ -178,12 +178,15 @@ function ChannelEditor({ row, mail, onClose, onSaved }: {
   })
   const [busy, setBusy] = useState(false)
   // 列哪些事件由服务端说（notify/service.EVENTS 的 scopes）：这种范围的渠道收得到的才列，登记了还没推送的不列（勾了收不到）。
-  // 已经订阅着的、刚勾上的照样列出来，看得到、能取消
+  // 保留已有渠道的历史订阅。新建时暂存其他范围的勾选，切回时恢复，只提交当前范围允许的事件。
   const [registry, setRegistry] = useState<NotifyEventRow[] | null>(null)
   const [registryFailed, setRegistryFailed] = useState(false)
   useEffect(() => { api.notify.events().then(setRegistry).catch(() => setRegistryFailed(true)) }, [])
-  const offered = EVENTS.filter((ev) => form.events.includes(ev) || row?.events.includes(ev)
-    || registry?.some((r) => r.event === ev && r.scopes.includes(form.scope)))
+  const allowed = (ev: string) => row?.events.includes(ev)
+    || (registry ? registry.some((r) => r.event === ev && r.scopes.includes(form.scope)) : form.events.includes(ev))
+  const offered = EVENTS.filter(allowed)
+  const events = form.events.filter(allowed)
+  const excluded = form.events.filter((ev) => !allowed(ev))
   const email = form.format === 'email'
   // 邮件服务没启用：不列「邮件」（建了也发不出去）；原来就是邮件渠道的照列，能改名、改订阅、换回 Webhook
   const formats = [...WEBHOOK_FORMATS, ...(mail.enabled || row?.format === 'email' ? ['email' as const] : [])]
@@ -199,13 +202,13 @@ function ChannelEditor({ row, mail, onClose, onSaved }: {
         : form.url.trim() ? { url: form.url.trim() } : {}
       if (row) {
         await api.notify.updateChannel(row.id, {
-          name: form.name.trim(), scope: form.scope, format: form.format, events: form.events,
+          name: form.name.trim(), scope: form.scope, format: form.format, events,
           // 地址、密钥只回主机名：不填就是保持原值
           ...target, ...(!email && form.secret ? { secret: form.secret } : {}),
         })
       } else {
         await api.notify.createChannel({ name: form.name.trim(), scope: form.scope, format: form.format, ...target,
-                                         secret: !email && form.secret ? form.secret : null, events: form.events })
+                                         secret: !email && form.secret ? form.secret : null, events })
       }
       onSaved(form.name.trim())
     } catch (e) {
@@ -236,9 +239,10 @@ function ChannelEditor({ row, mail, onClose, onSaved }: {
               </select>
             )}
           </Field>
-          <Field label={T.scope}>
+          <Field label={T.scope} hint={row ? T.scopeLocked : undefined}>
             {(p) => (
-              <select {...p} className="field" value={form.scope} onChange={(e) => setForm({ ...form, scope: e.target.value as typeof form.scope })}>
+              <select {...p} className="field" value={form.scope} disabled={!!row}
+                      onChange={(e) => setForm({ ...form, scope: e.target.value as typeof form.scope })}>
                 {(['global', 'app', 'user'] as const).filter((k) => builder || k === 'user').map((k) => (
                   <option key={k} value={k} disabled={k === 'global' && !admin}>{T.scopes[k]}</option>
                 ))}
@@ -283,6 +287,9 @@ function ChannelEditor({ row, mail, onClose, onSaved }: {
               </label>
             ))}
           </div>
+          {excluded.length > 0 && (
+            <p className="mt-1 text-xs" role="status">{T.excludedEvents(excluded.map((ev) => eventLabel(ev, form.scope)))}</p>
+          )}
           {registryFailed ? <p className="mt-1 text-2xs" style={{ color: 'var(--st-failed)' }} role="alert">{T.eventsError}</p>
             : !registry && <p className="mt-1 flex items-center gap-1 text-2xs text-faint"><Spinner size={10} /> {T.eventsLoading}</p>}
         </fieldset>
