@@ -773,7 +773,10 @@ def _watch_view(value: Any) -> Any:
         hidden.update(("reconcile_spec", "event_policy", "event_policy_meta", "sql", "sql_template",
                        "sql_expression", "filter_sql", "valid_filter_sql", "dependency_payload",
                        "quality_summary", "last_error", "rule_eval", "source_id", "execution_principal_ref"))
-    return {k: _watch_view(v) for k, v in value.items() if k not in hidden}
+    result = {k: _watch_view(v) for k, v in value.items() if k not in hidden}
+    if deps.restricted() and isinstance(result.get("notifications"), list):
+        result["notifications"] = [{"kind": "managed"} for _ in result["notifications"]]
+    return result
 
 
 async def _require_watch_access(watch_id: str, session: AsyncSession = Depends(get_session)) -> None:
@@ -835,8 +838,21 @@ async def _authorized_check_for_watch(
 
 async def _watch_config(
     session: AsyncSession, config: dict[str, Any] | None, *, run_id: str | None = None, key: str | None = None,
+    existing: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    from app.notify.monitoring import selected
+
     cfg = dict(config or {})
+    actor = deps.current_principal()
+    if actor.mode != "off" and cfg.get("execution_principal_ref") not in (None, "", actor.username):
+        raise CodedHTTPException(403, "不能使用其他账号运行监控。", "monitoring_forbidden")
+    if "notifications" in cfg:
+        channels = cfg["notifications"]
+        previous = (existing or {}).get("notifications") or []
+        if channels != previous:
+            deps.ensure_role("builder")
+            if channels != [] and not await selected(session, channels):
+                raise CodedHTTPException(422, "通知渠道未授权或已变更，请重新选择。", "invalid_notification_channel")
     cfg.pop("_check_origin", None)
     if "definition_ref" in cfg:
         await watch_definition(session, cfg.pop("definition_ref"), key=key or cfg.get("metric_key") or "")
@@ -1028,15 +1044,17 @@ async def api_patch_watch_draft(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     try:
-        linked = payload.draft_config is not None and "definition_ref" in payload.draft_config
-        key = (await api_get_watch(watch_id, session))["metric_key"] if linked else None
+        config = payload.draft_config
+        detail = await get_watch_detail(session, watch_id) if config and {"definition_ref", "notifications"} & config.keys() else None
+        key = detail["metric_key"] if detail and "definition_ref" in config else None
+        draft = await _watch_config(session, config, key=key, existing=(detail or {}).get("draft_config")) if config else config
         updated = await update_watch_draft(
             session,
             watch_id=watch_id,
             expected_revision=payload.expected_revision,
             name=payload.name,
             description=payload.description,
-            draft_config=await _watch_config(session, payload.draft_config, key=key) if payload.draft_config is not None else None,
+            draft_config=draft,
             principal=deps.current_principal(),
         )
         return _watch_view(updated)
@@ -1053,9 +1071,9 @@ async def _saved_watch_edits(
 ) -> dict[str, Any]:
     existing = detail.get("draft_config") or {}
     key = detail["metric_key"] if config and "definition_ref" in config else None
-    edits = await _watch_config(session, config, key=key)
+    edits = await _watch_config(session, config, key=key, existing=existing)
     if origin := existing.get("_check_origin"):
-        return await _watch_config(session, merge_watch_config(existing, edits), run_id=origin)
+        return await _watch_config(session, merge_watch_config(existing, edits), run_id=origin, existing=existing)
     return edits
 
 

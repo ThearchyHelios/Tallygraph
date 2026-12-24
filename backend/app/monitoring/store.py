@@ -931,6 +931,17 @@ async def create_watch_version(
         raise ValueError("回退版本不属于此任务")
     merged_cfg = dict(config or {}) if _restore is not None else merge_watch_config(watch.draft_config or {}, config or {})
     merged_cfg["metric_key"] = str(merged_cfg.get("metric_key") or watch.metric_key)
+    from app.notify.monitoring import managed, require_manager
+
+    if managed(merged_cfg.get("notifications")):
+        require_manager(principal)
+    execution_actor = str(merged_cfg.get("execution_principal_ref") or actor)
+    if getattr(principal, "mode", "off") != "off":
+        # Only an authenticated administrator restoring an immutable version can
+        # preserve the original service identity. A draft cannot delegate access.
+        if _restore is None or not principal.at_least("admin"):
+            execution_actor = principal.username
+            merged_cfg.pop("execution_principal_ref", None)
 
     val = await validate_watch_config(
         session, config=merged_cfg, principal=principal, resolved=merged_cfg, inherit_publication=_restore is None,
@@ -1074,7 +1085,7 @@ async def create_watch_version(
         reconcile_spec=eff_reconcile_spec,
         schedule_config=sched_cfg,
         schedule_id=sched_id,
-        execution_principal_ref=str(merged_cfg.get("execution_principal_ref") or actor),
+        execution_principal_ref=execution_actor,
         notifications=list(merged_cfg.get("notifications") or []),
         require_verified_trust=bool(merged_cfg.get("require_verified_trust", False)),
         rolled_back_from_version=_restore.version if _restore is not None else None,
@@ -1212,6 +1223,9 @@ async def transition_watch_state(
                 from app.monitoring.activation import assess_activation
 
                 activation = await assess_activation(session, watch_id, eff_ver_num, principal, now or utcnow())
+                if activation["notification_eligible"] and not activation_receipt:
+                    raise MonitoringConflictError("请先核对通知渠道并确认启用。", code="activation_changed",
+                                                  current_revision=watch.revision)
                 if activation_receipt is not None and activation["receipt"] != activation_receipt:
                     raise MonitoringConflictError("数据或设置已变化，请重新检查后再启用。", code="activation_changed",
                                                   current_revision=watch.revision)

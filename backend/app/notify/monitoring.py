@@ -57,3 +57,15 @@ async def selected(session, bindings) -> list[NotifyChannel]:
             return []
         result.append(row)
     return result
+
+
+def managed(bindings) -> bool:
+    """Legacy dictionaries were never authorized by a channel manager."""
+    return any(isinstance(item, dict) and "revision" in item for item in bindings or [])
+
+
+def require_manager(principal):
+    from app.api import deps
+
+    if deps.auth_mode() != "off" and not (principal and getattr(principal, "at_least", lambda _: False)("builder")):
+        raise PermissionError("只有搭建者和管理员能配置或启用组织通知渠道。")
