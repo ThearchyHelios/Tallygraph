@@ -36,7 +36,11 @@ DETAIL_LIMIT = 30
 
 def settled_period(ver: MetricWatchVersion, at: datetime) -> tuple[str, list[str]]:
     """The previous *business* day may precede a weekend or planned closure."""
-    local = at.astimezone(ZoneInfo(ver.timezone or "Asia/Shanghai")).date()
+    from app.semantics.publication import business_day
+
+    instant = at if at.tzinfo else at.replace(tzinfo=timezone.utc)
+    local = business_day(int(instant.timestamp() * 1000), timezone=ver.timezone or "Asia/Shanghai",
+                         cutoff_hour=int((ver.rule_config or {}).get("business_day_cutoff_hour") or 0))
     if ver.grain == "week":
         return (local - timedelta(days=local.weekday() + 7)).isoformat(), []
     if ver.grain == "month":

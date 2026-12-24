@@ -840,7 +840,11 @@ async def test_autonomous_auth_revocation_definition_drift_notifications_and_tee
             assert r_rev["notifications_sent"] == 0
 
             # 3) Active watch + explicit notification gate test + payload hygiene + dedupe!
-            await transition_watch_state(session, watch_id=wid, expected_revision=3, target_state="active", version=1)
+            started = await transition_watch_state(
+                session, watch_id=wid, expected_revision=3, target_state="active", version=1,
+                now=datetime(2026, 11, 21, 1, tzinfo=timezone.utc),
+            )
+            assert started["activation"]["evidence"]["status"] == "verified"
             sent_payloads: list[dict[str, Any]] = []
 
             def _mock_sender(_ch: dict[str, Any], payload: dict[str, Any]) -> bool:

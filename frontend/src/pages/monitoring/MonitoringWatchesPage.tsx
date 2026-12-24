@@ -27,6 +27,7 @@ import { WatchAdjustmentPanel } from './WatchAdjustmentPanel'
 import { WatchDefaultsPanel } from './WatchDefaultsPanel'
 import { baselines, WatchSummary, conditionText } from './WatchSummary'
 import type {
+  ActivationReview,
   MonitoringObservation,
   MonitoringWatch,
   MonitoringWatchVersion,
@@ -133,6 +134,7 @@ export function MonitoringWatchesPage() {
   const [health, setHealth] = useState<WatchHealth | null>(null)
   const [detailTab, setDetailTab] = useState<'overview' | 'versions' | 'observations'>('overview')
   const [checkPeriod, setCheckPeriod] = useState('')
+  const [activation, setActivation] = useState<{watch: MonitoringWatch; review: ActivationReview; reason: string}>()
   const [busyAction, setBusyAction] = useState<string | null>(null)
 
   // Create / Edit Modal state
@@ -491,13 +493,23 @@ export function MonitoringWatchesPage() {
     targetState: MonitoringWatch['state'],
     reason: string,
     explicitVersion?: number,
+    receipt?: string,
   ) => {
     setBusyAction(`state:${targetState}`)
     try {
+      const version = explicitVersion ?? w.active_version ?? (w.latest_version || undefined)
+      if (targetState === 'active' && version && (w.state !== 'active' || w.active_version !== version) && !receipt) {
+        const review = await monitoringApi.previewActivation(w.id, version)
+        if (review.revision !== w.revision) throw new Error('配置已变化，请刷新后重新检查。')
+        if (activeWatch.current === w.id) setActivation({watch: w, review, reason})
+        return
+      }
+      setActivation(undefined)
       await monitoringApi.transitionWatchState(w.id, {
+        activation_receipt: receipt,
         expected_revision: w.revision,
         state: targetState,
-        version: explicitVersion ?? w.active_version ?? (w.latest_version || undefined),
+        version,
         reason,
       })
       toast.ok(targetState === w.state && !explicitVersion
@@ -993,6 +1005,24 @@ export function MonitoringWatchesPage() {
           )}
         </section>
       </div>
+
+      {activation && (
+        <Modal open title="启用前核对" width={520} onClose={() => setActivation(undefined)}
+          footer={<>
+            <button type="button" className="btn btn-sm" onClick={() => setActivation(undefined)}>保持原状态</button>
+            <Link className="btn btn-sm" to={`/monitoring/watches/${activation.watch.id}/replay?version=${activation.review.version}`}>检查更多周期</Link>
+            {activation.review.allowed && <button type="button" className="btn btn-sm btn-primary" disabled={!!busyAction}
+              onClick={() => void handleStateTransition(activation.watch, 'active', activation.reason, activation.review.version, activation.review.receipt)}>确认启用</button>}
+          </>}>
+          <div className="space-y-2 text-sm" data-testid="activation-preview">
+            <p>{activation.watch.name} · v{activation.review.version}</p>
+            <p>最近已结束的周期 {activation.review.period} · 可判断 {activation.review.evidence.usable}/{activation.review.evidence.checks} 次 ·
+              触发 {activation.review.triggered} 次 · 独立核验通过 {activation.review.evidence.verified} 次</p>
+            <p className={activation.review.allowed ? 'text-fg' : 'text-warn'}>{activation.review.message}</p>
+            <p className="text-xs text-dim">已配置 {activation.review.recipients} 个通知目标。本次检查不发送通知，也不补发过去的提醒。</p>
+          </div>
+        </Modal>
+      )}
 
       {/* Create / Edit Watch Modal with NL + Form Tabs */}
       <Modal

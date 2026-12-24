@@ -18,11 +18,10 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta
 import logging
 import time
 from typing import Any
-from zoneinfo import ZoneInfo
 
 from sqlalchemy import delete, desc, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -154,19 +153,6 @@ def _compute_input_digest(
     })
 
 
-def _default_settled_period(grain: str, tz_name: str, now: datetime) -> str:
-    tz = ZoneInfo(tz_name or "Asia/Shanghai")
-    local_now = now.astimezone(tz) if now.tzinfo else now.replace(tzinfo=timezone.utc).astimezone(tz)
-    yesterday = (local_now - timedelta(days=1)).date()
-    if grain == "month":
-        first_this = local_now.date().replace(day=1)
-        last_prev = first_this - timedelta(days=1)
-        return f"{last_prev.year:04d}-{last_prev.month:02d}"
-    if grain == "week":
-        return (local_now.date() - timedelta(days=local_now.weekday() + 7)).isoformat()
-    return yesterday.isoformat()
-
-
 async def _record_blocked_gate_observation(
     session: AsyncSession,
     *,
@@ -294,7 +280,9 @@ async def execute_watch_check(
     if ver is None:
         raise ValueError(f"监控任务「{watch.id}」缺少版本 v{ver_num}")
 
-    eff_period = (target_period or _default_settled_period(ver.grain or "day", ver.timezone, now)).strip()
+    from app.monitoring.schedule_coverage import settled_period
+
+    eff_period = (target_period or settled_period(ver, now)[0]).strip()
 
     try:
         eff_principal = await _resolve_watch_principal(session, ver, explicit_principal=principal)

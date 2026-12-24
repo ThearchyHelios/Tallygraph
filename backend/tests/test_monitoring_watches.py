@@ -469,7 +469,7 @@ def test_watches_generic_rule_engine_all_ten_capabilities_and_pp_vs_pct() -> Non
 
 
 @pytest.mark.asyncio
-async def test_watches_watch_lifecycle_api_and_replay_zero_future_leakage(tmp_path: Path) -> None:
+async def test_watches_watch_lifecycle_api_and_replay_zero_future_leakage(tmp_path: Path, monkeypatch) -> None:
     """Full REST lifecycle (draft, edit, CAS 409, validate, versions, rollback, state, health) + replay anti-leakage."""
     sfx = uuid.uuid4().hex[:6]
     db_path = tmp_path / f"watch_60d_{sfx}.db"
@@ -670,12 +670,21 @@ async def test_watches_watch_lifecycle_api_and_replay_zero_future_leakage(tmp_pa
             assert r_sh.json()["state"] == "shadow"
             assert r_sh.json()["next_check_at"] is not None
 
+            # A day without observations must not be confused with a successful quiet check.
+            monkeypatch.setattr("app.monitoring.store.utcnow", lambda: datetime(2027, 1, 2, 1, tzinfo=timezone.utc))
+            refused = await client.post(
+                f"/api/monitoring/watches/{watch_id}/state",
+                json={"expected_revision": 6, "state": "active", "version": 3},
+            )
+            assert refused.status_code == 422 and refused.json()["code"] == "activation_not_ready"
+            monkeypatch.setattr("app.monitoring.store.utcnow", lambda: datetime(2026, 11, 21, 1, tzinfo=timezone.utc))
             r_act = await client.post(
                 f"/api/monitoring/watches/{watch_id}/state",
                 json={"expected_revision": 6, "state": "active", "version": 3, "reason": "静默验收通过"},
             )
             assert r_act.status_code == 200
             assert r_act.json()["state"] == "active"
+            assert r_act.json()["activation"]["period"] == "2026-11-20"
 
             r_pau = await client.post(
                 f"/api/monitoring/watches/{watch_id}/state",

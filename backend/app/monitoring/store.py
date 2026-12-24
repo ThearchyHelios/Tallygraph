@@ -1169,6 +1169,7 @@ async def transition_watch_state(
     principal: Any = None,
     now: datetime | None = None,
     _defer_commit: bool = False,
+    activation_receipt: str | None = None,
 ) -> dict[str, Any]:
     """Transition watch lifecycle state (`draft -> shadow -> active`, `paused`, `archived`) with CAS."""
     watch = await session.get(MetricWatch, watch_id)
@@ -1190,6 +1191,7 @@ async def transition_watch_state(
     ver_row: MetricWatchVersion | None = None
     next_check: datetime | None = None
 
+    activation = None
     if t_state in ("shadow", "active"):
         if not eff_ver_num:
             raise MonitoringValidationError("启用监控前必须先保存至少一个不可变配置版本", code="no_version_saved")
@@ -1205,9 +1207,24 @@ async def transition_watch_state(
             raise MonitoringValidationError(f"指定的配置版本 v{eff_ver_num} 不存在", code="version_not_found")
 
         try:
-            await bind_watch(session, ver_row, principal)
+            if t_state == "active" and (watch.state != "active" or watch.active_version != eff_ver_num):
+                from app.monitoring.activation import assess_activation
+
+                activation = await assess_activation(session, watch_id, eff_ver_num, principal, now or utcnow())
+                if activation_receipt is not None and activation["receipt"] != activation_receipt:
+                    raise MonitoringConflictError("数据或设置已变化，请重新检查后再启用。", code="activation_changed",
+                                                  current_revision=watch.revision)
+                if not activation["allowed"]:
+                    raise MonitoringValidationError(
+                        f'{activation["period"]} 未通过启用检查。{activation["message"]}',
+                        code="activation_not_ready", issues=[activation])
+            else:
+                await bind_watch(session, ver_row, principal)
         except WatchBindingConflict as exc:
             raise MonitoringValidationError(str(exc), code=exc.code) from None
+        except ValueError:
+            raise MonitoringValidationError("无法核对最近已结束周期，请检查数据来源和日历后重试。",
+                                            code="activation_unavailable") from None
         next_check = _compute_next_check_at(
             ver_row.schedule_config,
             ver_row.timezone,
@@ -1263,6 +1280,12 @@ async def transition_watch_state(
             MetricScheduleProgress.attempts >= MAX_FAILURES,
             MetricScheduleProgress.token == "",
         ).values(attempts=0, lease_until=None, error=""))
+    if activation:
+        from app.auth import audit
+
+        await audit.record(session, "watch.activate", "metric_watch", watch_id, data=activation,
+                           actor=getattr(principal, "username", None),
+                           verified=getattr(principal, "verified", None))
     if _defer_commit:
         await session.flush()
     else:
@@ -1270,6 +1293,8 @@ async def transition_watch_state(
     session.expire(watch)
     detail = await get_watch_detail(session, watch_id)
     assert detail is not None
+    if activation:
+        detail["activation"] = activation
     detail["transition_reason"] = reason
     return detail
 

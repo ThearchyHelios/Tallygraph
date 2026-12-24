@@ -245,6 +245,7 @@ class WatchRollbackIn(BaseModel):
 
 
 class WatchStateChangeIn(BaseModel):
+    activation_receipt: str | None = Field(default=None, max_length=128)
     expected_revision: int = Field(ge=1)
     state: Literal["draft", "shadow", "active", "paused", "archived"]
     version: int | None = Field(default=None, ge=1)
@@ -1200,6 +1201,21 @@ async def api_rollback_watch(
     return JSONResponse(status_code=201, content=out)
 
 
+@router.get("/watches/{watch_id}/activation", dependencies=[Depends(_require_watch_access)])
+async def preview_activation(watch_id: str, version: int = Query(ge=1), session: AsyncSession = Depends(get_session)):
+    from app.db.base import utcnow
+    from app.monitoring.activation import assess_activation
+
+    try:
+        return await assess_activation(session, watch_id, version, deps.current_principal(), utcnow())
+    except PermissionError as exc:
+        raise CodedHTTPException(403, str(exc), "monitoring_forbidden") from None
+    except WatchBindingConflict as exc:
+        raise CodedHTTPException(409, str(exc), exc.code) from None
+    except ValueError:
+        raise CodedHTTPException(422, "无法核对最近已结束周期，请检查版本、日历和数据来源。", "activation_unavailable") from None
+
+
 @router.post("/watches/{watch_id}/state", dependencies=[Depends(_require_watch_access)])
 async def api_transition_watch_state(
     watch_id: str,
@@ -1225,6 +1241,7 @@ async def api_transition_watch_state(
             watch_id=watch_id,
             expected_revision=payload.expected_revision,
             target_state=payload.state,
+            activation_receipt=payload.activation_receipt,
             version=payload.version,
             reason=payload.reason,
             principal=principal,

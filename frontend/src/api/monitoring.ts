@@ -280,6 +280,19 @@ export interface ReplayChange {
   after: string
 }
 
+export interface ActivationReview {
+  allowed: boolean
+  version: number
+  revision: number
+  period: string
+  triggered: number
+  recipients: number
+  notification_eligible: boolean
+  message: string
+  receipt: string
+  evidence: WatchReplayResult['evidence']
+}
+
 export interface WatchReplayResult {
   companion?: WatchReplayResult
   changes?: {
@@ -1069,9 +1082,11 @@ export const monitoringApi = {
     watchId: string,
     body: { expected_revision: number; target_version: number; reason?: string },
   ) => post<MonitoringWatchVersion & { watch_revision: number }>(`/monitoring/watches/${encodeURIComponent(watchId)}/rollback`, body),
+  previewActivation: (watchId: string, version: number) =>
+    get<ActivationReview>(`/monitoring/watches/${encodeURIComponent(watchId)}/activation?version=${version}`),
   transitionWatchState: (
     watchId: string,
-    body: { expected_revision: number; state: MonitoringWatch['state']; version?: number; reason?: string },
+    body: { expected_revision: number; state: MonitoringWatch['state']; version?: number; reason?: string; activation_receipt?: string },
   ) => post<MonitoringWatch>(`/monitoring/watches/${encodeURIComponent(watchId)}/state`, body),
   runWatchCheck: (watchId: string, body?: { target_period?: string | null; run_diagnosis_inline?: boolean }) =>
     post<Record<string, unknown>>(`/monitoring/watches/${encodeURIComponent(watchId)}/check`, body ?? {}),

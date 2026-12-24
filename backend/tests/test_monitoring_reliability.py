@@ -814,13 +814,16 @@ async def test_reliability_04_trigger_event_outage_dedupe_timeout_and_unverified
         async with SessionLocal() as session:
             watch_row = await session.get(MetricWatch, wid)
             assert watch_row is not None
-            await transition_watch_state(
+            started = await transition_watch_state(
                 session,
                 watch_id=wid,
                 expected_revision=watch_row.revision,
                 target_state="active",
                 version=1,
+                now=datetime(2026, 11, 21, 1, tzinfo=timezone.utc),
             )
+            assert started["activation"]["evidence"]["status"] == "observed"
+            assert not started["activation"]["notification_eligible"]
             watch_row = await session.get(MetricWatch, wid)
             ver_row = (
                 await session.execute(
