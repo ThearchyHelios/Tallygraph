@@ -167,7 +167,9 @@ export function ResultView({ result, builder, onDone, onRefresh }: {
       {points.map((ep: Data) => {
         const proof = ep.coverage?.base?.obligation
         return proof && <p key={ep.id}>{ep.side === 'reference' ? '对照' : '本期'}　按日核对应报 {proof.expected}，实收 {proof.observed}，
-          范围内 {proof.in_scope}，各输入分别计入 {Object.values(proof.qualified).join(' / ')} 条</p>
+          范围内 {proof.in_scope}，各输入分别计入 {Object.values(proof.qualified).join(' / ')} 条
+          {proof.zeros && <>，统计总体 {proof.population}，范围内各项均无资格 {proof.ineligible}，各项计入值为零 {Object.values(proof.zeros).join(' / ')} 条。
+            {Object.values(proof.qualified).includes(0) && '空计入集的加法结果为零，未观测到该输入的实际值。'}</>}</p>
       })}
       <p className="tg-meta">原件核验会重新检查键、计入条件和计算。业务含义以批准定义和已确认范围为准，变化贡献不能单独证明业务原因。</p>
     </section>}

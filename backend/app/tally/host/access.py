@@ -120,7 +120,8 @@ async def current_sources(s: AsyncSession, p: Principal, vector: Json) -> None:
 def descriptor(release: Release, p: Principal) -> Json:
     d, row, head = release.d, release.row, release.head
     m, b = d.model, d.binding
-    item = {**release.context, "learned": isinstance(d, graph.Scoped), "active": head.release_id == row.id, "paused": head.paused, "space_id": row.space_id,
+    item = {**release.context, "learned": isinstance(d, graph.Scoped),
+            "needs_types": isinstance(d, graph.Scoped) and not d.program.domains, "active": head.release_id == row.id, "paused": head.paused, "space_id": row.space_id,
             "object_id": m.object_id, "binding_key": b.key, "name": m.name, "aliases": m.aliases,
             "description": m.description, "population": m.population, "owner": m.owner, "unit": m.unit,
             "format": m.format, "digits": m.digits, "output": m.output, "basis": m.basis,

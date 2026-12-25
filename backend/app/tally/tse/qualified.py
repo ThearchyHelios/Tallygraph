@@ -1,65 +1,58 @@
 """One interpreter for both distinguishing trials and sealed business observations."""
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import date, timedelta
 
 from ..contracts import Json, Refusal, digest, exact, number, require
 from ..tsm.graph import Scoped
 from ..tsm.knowledge import Expression, Test
-from . import aggregate, facts
+from ..tsm import predicates as pred
+from ..tsm.evaluation import evaluate
+from .request import tree
+from . import aggregate
 from .calendar import locate
 
 
-def test(atom: Test, value):
-    if atom.op == "is_null":
-        return value is None
-    if atom.op == "present":
-        return value is not None
-    if value is None:
-        return None
-    if atom.op in ("gt", "ge", "lt", "le"):
-        a, b = number(value), number(atom.values[0])
-        return {"gt": a > b, "ge": a >= b, "lt": a < b, "le": a <= b}[atom.op]
-    same = any(str(value) == str(v) if isinstance(value, str) or isinstance(value, bool)
-               else number(value) == number(v) for v in atom.values)
-    return same == (atom.op in ("eq", "in"))
+def test(atom: Test, value, spec=None):
+    if spec is None:
+        physical = "BOOLEAN" if type(value) is bool else "INTEGER" if type(value) is int else "TEXT"
+        spec = pred.domain(physical)
+    return pred.compare(atom, value, spec)
 
 
-def matches(expr: Expression, row: Json):
-    unknown = False
-    for branch in expr:
-        values = [test(t, row[t.field]) for t in branch]
-        if all(values):
-            return True
-        if False not in values:
-            unknown = True
-    require(not unknown, "unknown_membership", "条件依赖的值缺失，不能按不符合处理。请补值或说明空值语义。")
-    return not expr
+def matches(expr: Expression, row: Json, domains=None):
+    root, atoms = pred.expression(expr)
+    verdict = pred.evaluate(root, lambda i: test(atoms[i], row[atoms[i].field],
+                                                domains[atoms[i].field] if domains else None))
+    require(verdict is not None, "unknown_membership", "条件依赖的值缺失，不能按不符合处理。请补值或说明空值语义。")
+    return verdict
 
 
-def index_rows(items, relation, window, calendar):
+def index_rows(items, relation, window, calendar, domains):
     indexed, duplicates = {}, set()
     for item in items:
         row = item["row"]
+        domains[relation.day].read(row[relation.day])
         day, _ = locate(row[relation.day], "business_date", calendar)
         if not window["start"] <= day.isoformat() < window["end"]:
             continue
-        parts = [row[k] for k in relation.keys]
+        parts = [domains[k].key(row[k]) for k in relation.keys]
         require(all(v is not None and str(v).strip() for v in parts), "null_identity", "业务键不完整。")
-        key = (day.isoformat(), *map(str, parts))
+        key = (day.isoformat(), *parts)
         if key in indexed:
             duplicates.add(key)
         indexed[key] = item
     return indexed, sorted(duplicates)
 
 
-def qualify(d: Scoped, raw, window, filters=()):
+def qualify(d: Scoped, raw, window, filters=(), logic=None):
     """Obligations precede all filters. Never infer expected keys from observed keys."""
     pg, rule = d.program, d.program.rule
     require(pg.roster and "expected" in raw, "no_control", "没有独立应报清单，只能保留候选。")
-    actual, duplicates = index_rows(raw["base"], pg.fact, window, d.binding.calendar)
-    expected, conflicts = index_rows(raw["expected"], pg.roster, window, d.binding.calendar)
+    require(pg.domains and pg.control, "untyped_release", "需为旧学习定义补充字段类型后重新试算。")
+    actual, duplicates = index_rows(raw["base"], pg.fact, window, d.binding.calendar, pg.domains)
+    expected, conflicts = index_rows(raw["expected"], pg.roster, window, d.binding.calendar, pg.control)
     start = date.fromisoformat(window["start"])
     days = {(start + timedelta(days=i)).isoformat() for i in range(window["days"])}
     gaps = sorted(days - {key[0] for key in expected})
@@ -71,52 +64,113 @@ def qualify(d: Scoped, raw, window, filters=()):
              "complete": not any(errors.values())}
     require(proof["complete"], "population_gap", "应报日、应报键与实收键未能逐一对应。未把缺报算作零。",
             proof=proof, examples={k: v[:6] for k, v in errors.items() if v})
-    for f in filters:
-        column = pg.roles[f.dimension]
-        domain = {str(i["row"][column]) for i in raw["base"] if i["row"][column] is not None}
-        require(set(f.members) <= domain, "member_unconfirmed",
-                "限定成员在该期的授权数据中没有依据，无法确认成员编码或是否适用。")
+    if logic is None:
+        logic = pred.conjunction(list(range(len(filters))))
+    pred.validate(logic, len(filters))
+    atoms = [Test(field=pg.roles[f.dimension], op="in" if f.op == "in" else "not_in",
+                  values=f.members) for f in filters]
+    for atom in atoms:
+        spec = pg.domains[atom.field]
+        domain = {spec.read(i["row"][atom.field]) for i in actual.values()}
+        require(set(pred.literals(atom, spec)) <= domain, "member_unconfirmed",
+                "限定成员在该期没有依据，请核对编码或是否适用。")
     rows, membership = [], {}
-    footprint = Counter()
+    inputs = rule.inputs()
+    footprint = Counter({key: 0 for key in inputs})
+    zeros = Counter({key: 0 for key in inputs})
+    population = selected = 0
     for key, item in sorted(actual.items()):
         row = item["row"]
-        members = {k: str(row[col]) for k, col in pg.roles.items()
-                   if row[col] is not None and str(row[col]).strip()}
-        if not matches(rule.population, row):
-            membership[key] = {"scope": False}
+        state = membership[key] = {"scope": False, "population": matches(rule.population, row, pg.domains)}
+        if not state["population"]:
             continue
-        require(all(f.dimension in members for f in filters), "unknown_scope", "查询限定所需的角色值缺失。")
-        if not facts.match(filters, members):
+        population += 1
+        hit = pred.evaluate(logic, lambda i: test(atoms[i], row[atoms[i].field], pg.domains[atoms[i].field]))
+        require(hit is not None, "unknown_scope", "限定条件结果未知，缺少必要的角色值。")
+        if not hit:
             continue
-        values, included = {}, {"scope": True}
-        for name, term in (("left", rule.left), ("right", rule.right)):
-            if not term:
+        selected += 1
+        values = {}
+        state.update(scope=True, values=values)
+        for name, term in inputs.items():
+            state[name] = matches(term.where, row, pg.domains)
+            if not state[name]:
                 continue
-            accept = matches(term.where, row)
-            included[name] = accept
-            footprint[name] += int(accept)
-            value = (1 if term.op == "count" else row[term.field]) if accept else 0
-            require(not isinstance(value, float), "precision", "请提供可精确求和的十进制文本或整数。")
-            values[name] = exact(number(value))
-        membership[key] = {**included, "values": values}
+            value = 1 if term.op == "count" else pg.domains[term.field].read(row[term.field])
+            require(value is not None, "null_value", "符合资格的记录缺少计入值。")
+            footprint[name] += 1
+            zeros[name] += int(value == 0)
+            values[name] = exact(value)
+        if not values:
+            continue
+        members = {k: pg.domains[col].key(row[col]) for k, col in pg.roles.items()
+                   if row[col] is not None and str(row[col]).strip()}
         rows.append({"id": digest(key), "at": key[0], "day": key[0], "members": members,
                      "labels": members, "values": values, "coordinate": [item["query_id"], item["index"]]})
-    proof.update(in_scope=len(rows), qualified=dict(footprint), contexts={
-        name: digest([window, rule.wire()["population"], [f.wire() for f in filters], term.wire()])
-        for name, term in (("left", rule.left), ("right", rule.right)) if term
-    })
-    require(rows, "empty_population", "应报依据已核对，但没有符合共同总体的对象。", proof=proof)
+    proof.update(population=population, in_scope=selected, participants=len(rows), ineligible=selected-len(rows),
+                 qualified=dict(footprint), zeros=dict(zeros), membership=digest(list(membership.items())),
+                 contexts={name: digest([window, rule.wire()["population"], logic,
+                                         [f.wire() for f in filters], term.wire(),
+                                         {k: v.wire() for k,v in pg.domains.items()}])
+                           for name, term in inputs.items()})
+    require(selected, "empty_population", "应报依据已核对，但没有符合统计总体和查询范围的对象。", proof=proof)
     return rows, proof, membership
 
 
-def reduce(d, window, rows, proof, groups):
-    valid = all(k in r["members"] for r in rows for k in groups)
-    point = aggregate.aggregate(d.model, {"base": rows}, window, groups if valid else [])
-    if not valid:
-        point["partition_issue"] = Refusal("missing_role", "分类角色不完整，仅保留已验证的总体。").wire()
-    point["coverage"]["base"]["obligation"] = proof
-    return point
+def cell(d, rows, parent=False):
+    # No placeholder records. The additive identity belongs only to a proved empty set.
+    identities = sorted(r["id"] for r in rows)
+    require(len(set(identities)) == len(rows), "duplicate_fact", "同一身份不可重复计入。")
+    result = {"proofs": {"base": {"n": len(rows), "members": digest(identities), "missing": False}},
+              "support": len(rows), "states": {}}
+    values = {}
+    for key, measure in d.model.measures.items():
+        participants = [r for r in rows if key in r["values"]]
+        state = aggregate.reduce_state(participants, key, measure, allow_float=False)
+        state.update(members=digest(sorted(r["id"] for r in participants)),
+                     empty=not participants, observed_zeros=sum(r["values"][key] == "0" for r in participants))
+        result["states"][key] = state
+        values[key] = number(state["value"])
+    try:
+        formula = evaluate(d.model, values)
+    except Refusal as exc:
+        if parent or exc.code != "denominator_domain":
+            raise
+        return {**result, "value": None, "formula": {}, "undefined": exc.code}
+    return {**result, "formula": {k: exact(v) for k, v in formula.items()}, "value": exact(formula[d.model.output])}
 
+
+def reduce(d, window, rows, proof, groups):
+    require(proof["complete"] and len(rows) == proof["participants"], "population_gap", "计入集合和覆盖证明不一致。")
+    parent = cell(d, rows, True)
+    require(all(st["support"] == proof["qualified"][k] for k, st in parent["states"].items()),
+            "input_coverage", "输入计入键数量与资格核验不同。")
+    coverage = {"base": {"expected":window["days"], "seen":window["days"], "rule":"independent_day_keys",
+                         "complete":True, "obligation":proof}}
+    point = {"window": window, "coverage": coverage, "parent": parent, "groups": [], "cells": [],
+             "partition": {}, "parent_origin": "independent_reduction"}
+    if not groups:
+        return point
+    try:
+        buckets = defaultdict(list)
+        for r in rows:
+            require(all(k in r["members"] for k in groups), "missing_role", "计入对象缺少分组成员。")
+            buckets[tuple(r["members"][k] for k in groups)].append(r)
+        require(buckets and len(buckets) <= d.model.policy.max_groups, "partition_size", "没有可分组对象或分组过多。")
+        parts = []
+        for key, records in sorted(buckets.items()):
+            require(len(records) >= d.model.policy.min_group_size, "small_group", "分组低于展示下限。")
+            parts.append({"members": list(key), "labels": list(key), **cell(d, records)})
+        for key, state in parent["states"].items():
+            ids = sorted(r["id"] for records in buckets.values() for r in records if key in r["values"])
+            require(state["members"] == digest(ids) and
+                    sum(number(part["states"][key]["value"]) for part in parts) == number(state["value"]),
+                    "partition_gap", "分节点成员或数值不能还原父级。")
+        point.update(groups=groups, cells=parts, partition={"base": {**parent["proofs"]["base"],
+                                                                  "exclusive": True, "complete": True}})
+    except Refusal as exc:
+        point["partition_issue"] = exc.wire()
+    return point
 
 
 def compute(bound, groups, raw):
@@ -128,9 +182,10 @@ def compute(bound, groups, raw):
             for name, rel in (("base", d.program.fact), ("expected", d.program.roster)):
                 relevant[name] = [r for r in raw[name] if clock["start"] <= locate(
                     r["row"][rel.day], "business_date", d.binding.calendar)[0].isoformat() < clock["end"]]
-            rows, proof, _ = qualify(d, relevant, clock, q.filters)
+            rows, proof, states = qualify(d, relevant, clock, q.filters, tree(q))
             endpoints[side] = reduce(d, clock, rows, proof, groups)
-            materials[side] = {"raw": relevant, "facts": {"base": rows}, "clock": clock, "groups": groups}
+            materials[side] = {"raw": relevant, "eligibility": [[list(k), v] for k, v in states.items()],
+                               "facts": {"base": rows}, "clock": clock, "groups": groups}
         except Refusal as exc:
             if side != "reference":
                 raise
@@ -147,6 +202,8 @@ def replay(d, q, original, clock, receipts):
             require(receipt and receipt["source_id"] == source.source_id and not receipt["truncated"]
                     and 0 <= item["index"] < receipt["row_count"] and receipt["snapshot"] == source.snapshot_id,
                     "receipt_mismatch", "材料与授权回执不符。")
-    rows, proof, _ = qualify(d, original["raw"], clock, q.filters)
+    rows, proof, states = qualify(d, original["raw"], clock, q.filters, tree(q))
+    require(original["eligibility"] == [[list(k), v] for k, v in states.items()],
+            "eligibility_drift", "总体、资格或实际计入证据与原件不一致。")
     require(rows == original["facts"]["base"], "scope_mismatch", "依据原始条件无法重建计入对象。")
     return reduce(d, clock, rows, proof, original["groups"])

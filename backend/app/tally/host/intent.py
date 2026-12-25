@@ -10,7 +10,9 @@ from sqlalchemy import select
 
 from app.db.models_tally import TallyEvent
 
-from ..contracts import Constraint, Contract, Member, Period, Reference, Request, digest, require
+from ..contracts import Constraint, Contract, Member, Period, Reference, digest, require
+from ..tse.request import Request, explain, parse, tree
+from ..contracts import Refusal
 from ..tse.planning import bind
 from . import agent, records
 from .access import authorize, event, identity
@@ -27,7 +29,8 @@ class Question(Contract):
 class Clause(Contract):
     quote: str = Field(min_length=1, max_length=300)
     metric: Member | None = None
-    use: Literal["metric", "period", "reference", "filter", "group", "goal", "inherit", "connective"]
+    use: Literal["metric", "period", "reference", "filter", "group", "goal", "inherit", "connective",
+                 "and", "or", "not", "open", "close", "extend", "alternative", "replace"]
     period: Period | None = None
     role: Member | None = None
     op: Literal["in", "exclude", "clear"] | None = None
@@ -52,9 +55,12 @@ clauses 是数组，每段必须是独立对象，use 是单个字符串。各�
 {"quote":"<原话>","use":"goal","goal":"<目标>"}
 use 为 metric 时仅绑定指标名，日期单独分段。一次比较必须区分唯一的本期 use=period 和唯一的对照期 use=reference，
 两者均附 period:{start:ISO日期,end:ISO日期不含}。不要根据日期先后或出现顺序猜测对照方向。
-filter 限定（附 role 角色名、op 为 in/exclude/clear、members 原值数组，同一角色多选合并），
+filter 限定（附 role 角色名、op 为 in/exclude/clear、members 原值数组，每个 filter 仅绑定一个成员，同一角色可多次出现），
 group 展示分组（附 role 角色名，最多一个），goal 目标（附 goal 为 value/compare/explain 之一），
-inherit 沿用上次，connective 纯连接词。每段只附该类所需字段。比较和解释变化需有两个实际期间。
+每个条件之间的逻辑词须单独占一段。use 为 and 合取、or 析取、not 对后面一个条件或组取反、open 开组、close 闭组。
+逻辑段只含 quote 和 use，不能用 connective 代替。分组必须有原文依据，不可推测混合逻辑的优先级，无法保真则追问。
+inherit 沿用上次，connective 仅限非逻辑连接。已有筛选时，新增一组筛选须从追问原文单独标明范围变化段，
+use 为 extend 与原条件取交、alternative 与原条件取并、replace 整体替换。不能无损修改局部范围则追问。每段只附该类所需字段。比较和解释变化需有两个实际期间。
 追问仅提交变化项，其他从前次继承。不要添加未要求的分组。角色限制同时作用于所有输入和实际期间。
 不支持单独改变一个计算输入的定义、时间或限制，不支持任意脚本。"""
 AUDIT = """
@@ -86,7 +92,8 @@ def assemble(reading, body, rel, previous):
     roles = {v.label: k for k, v in rel.d.model.dimensions.items()}
     target = previous.period if previous else None
     ref = previous.reference if previous else None
-    filters = {f.dimension: f for f in previous.filters} if previous else {}
+    inherited = list(previous.filters) if previous else []
+    filters, tokens, edits = [], [], []
     groups = previous.groups if previous else []
     goal = ("explain" if previous and {"C05", "C06"} & set(previous.operations)
             else "compare" if ref else "value")
@@ -103,7 +110,7 @@ def assemble(reading, body, rel, previous):
         if unused := attached - allowed.get(use, set()):
             raise agent.Repair(f"{c.quote} 包含未绑定的字段 {sorted(unused)}，请拆成独立分段。")
         key = (use, c.role)
-        if key in seen and use in allowed:
+        if key in seen and use in allowed and use != "filter":
             raise agent.Repair(f"{use} 的绑定重复，请合并或追问。")
         seen.add(key)
         if c.metric and c.use != "metric":
@@ -120,6 +127,10 @@ def assemble(reading, body, rel, previous):
             goal = c.goal
         if use == "inherit" and not previous:
             raise agent.Repair("没有可沿用的上次记录。")
+        if use in ("and", "or", "not", "open", "close"):
+            tokens.append(use)
+        if use in ("extend", "alternative", "replace"):
+            edits.append(use)
         if use in ("group", "filter"):
             if c.role not in roles:
                 raise agent.Repair("业务角色只能使用目录中的名称。")
@@ -127,11 +138,35 @@ def assemble(reading, body, rel, previous):
             if use == "group":
                 groups = [k]
             elif c.op == "clear":
-                if k not in filters or c.members:
-                    raise agent.Repair("仅可清除已存在的角色限定。")
-                del filters[k]
+                if len(inherited) != 1 or inherited[0].dimension != k or c.members:
+                    raise agent.Repair("只可直接清空唯一的已有条件。复合逻辑请明确完整新范围。")
+                edits.append("clear")
             else:
-                filters[k] = Constraint(dimension=k, op=c.op, members=c.members, wording=c.quote)
+                if len(c.members) != 1 or not c.op:
+                    raise agent.Repair("每段 filter 须指定操作和一个成员。多个条件分开标注，并保留连接和否定。")
+                tokens.append(len(filters))
+                filters.append(Constraint(dimension=k, op=c.op, members=c.members, wording=c.quote))
+    if len(edits) > 1 or (edits and not inherited):
+        raise agent.Repair("只有已限定的追问允许一个整体条件修改。")
+    if edits == ["clear"]:
+        if tokens:
+            raise agent.Repair("清除与替换条件不可混用。")
+        inherited = []
+    elif edits and not filters:
+        raise agent.Repair("缺少追问变更后的完整条件。")
+    if inherited and filters and not edits:
+        raise agent.Repair("请明确与前次条件的关系，按原话标注 extend、alternative 或 replace。")
+    try:
+        if inherited and filters and edits != ["replace"]:
+            tokens = [i+len(inherited) if type(i) is int else i for i in tokens]
+            logic = {"all" if edits == ["extend"] else "any": [tree(previous), parse(tokens)]}
+            filters = inherited + filters
+        elif not tokens and inherited:
+            logic, filters = tree(previous), inherited
+        else:
+            logic = parse(tokens)
+    except Refusal as error:
+        raise agent.Repair(error.message) from None
     if not target or (goal != "value" and not ref):
         raise agent.Repair("缺少本期或比较依据，请补全或追问。")
     if goal == "value" and ref:
@@ -141,7 +176,7 @@ def assemble(reading, body, rel, previous):
         ops.append("C06" if rel.d.model.ratio else "C05")
     q = Request(question=body.text, period=target, reference=ref, release_id=rel.row.id,
                 source_ids=body.source_ids or (previous.source_ids if previous else []),
-                operations=ops, groups=groups, filters=list(filters.values()))
+                operations=ops, groups=groups, filters=filters, logic=logic)
     bind(rel.d, q, "explore")
     return q
 
@@ -153,11 +188,7 @@ def title(q, model):
     lines = [model.name, model.description, "本期 " + period(q.period)]
     if q.reference:
         lines.append("对照 " + period(q.reference.period or q.period.previous()))
-    for f in q.filters:
-        lines.append("两期及各输入 · " + model.dimensions[f.dimension].label
-                     + (" 限定 " if f.op == "in" else " 排除 ") + "、".join(f.members))
-    if not q.filters:
-        lines.append("无额外筛选")
+    lines.append("各期、各输入共同限定　" + explain(q, model))
     if q.groups:
         lines.append("分组 " + model.dimensions[q.groups[0]].label)
     if {"C05", "C06"} & set(q.operations):
@@ -174,7 +205,23 @@ async def lookup(s, p, q):
                           TallyEvent.kind == "bound_question", TallyEvent.actor_id == identity(p))
                          .order_by(TallyEvent.created_at.desc()))
     require(row, "unbound_question", "原话或条件已改变，请重新绑定并核对。")
+    check_reading(row.details, q, await authorize(s, p, q.release_id))
     return row.details
+
+
+def check_reading(trace, q, rel):
+    from types import SimpleNamespace
+    from pydantic import ValidationError
+    require(trace and trace.get("schema") == 2 and trace.get("request_hash") == digest(q.wire()),
+            "unbound_logic", "旧问题未留存完整逻辑，请重新理解原话。")
+    try:
+        old = Request.model_validate(trace["prior"]) if trace.get("prior") else None
+        rebuilt = assemble(Reading.model_validate(trace["reading"]),
+                           SimpleNamespace(text=q.question, source_ids=q.source_ids), rel, old)
+    except (agent.Repair, ValidationError) as exc:
+        raise Refusal("intent_drift", "无法从原话分段恢复绑定条件。") from exc
+    require(rebuilt == q and trace["summary"] == title(q, rel.d.model),
+            "intent_drift", "问题逻辑、期间、操作或条件去向与确认结果不同。")
 
 
 async def understand(s, p, body):
@@ -185,12 +232,12 @@ async def understand(s, p, body):
         record = (await records.load(s, p, body.previous))[body.previous]
         require(record.kind == "analysis", "no_context", "请选择可沿用的问数记录。")
         previous = Request.model_validate(record.body["request"])
-        require(len(previous.groups) <= 1 and len({f.dimension for f in previous.filters}) == len(previous.filters)
+        require(len(previous.groups) <= 1
                 and not previous.as_of and (not body.source_ids or body.source_ids == previous.source_ids),
                 "complex_context", "该查询范围不能无损继承。")
     options = {}
     for item in (await catalog(s, p))["releases"]:
-        if not item["learned"] or item["paused"] or (body.release_id and body.release_id != item["release_id"]):
+        if not item["learned"] or item["needs_types"] or item["paused"] or (body.release_id and body.release_id != item["release_id"]):
             continue
         if previous and previous.release_id != item["release_id"]:
             continue
@@ -216,7 +263,10 @@ async def understand(s, p, body):
         if len(hits) != 1:
             raise agent.Repair(f"请使用本次目录的唯一标识 {list(options)}，歧义时向用户追问。")
         rel = await authorize(s, p, hits[0]["release_id"])
-        return rel, assemble(reading, body, rel, previous), reading
+        try:
+            return rel, assemble(reading, body, rel, previous), reading
+        except Refusal as exc:
+            raise agent.Repair(exc.message) from None
 
     result, audit = await agent.ask(s, p, body.consent, PROMPT, context, interpret, tokens=1600)
     if isinstance(result, str):
@@ -236,7 +286,7 @@ async def understand(s, p, body):
     audit = [audit, check]
     if doubt:
         return {"question": doubt, "audit": audit}
-    details = {"reading": reading.wire(), "summary": lines, "audit": audit, "previous": body.previous,
+    details = {"schema": 2, "prior": previous.wire() if previous else None, "reading": reading.wire(), "summary": lines, "audit": audit, "previous": body.previous,
                "request_hash": digest(q.wire()), "manifest": rel.row.fingerprint}
     s.add(event(p, token(p, q), "bound_question", **details))
     await s.commit()

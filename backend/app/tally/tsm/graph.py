@@ -6,9 +6,10 @@ from pydantic import Field
 from ..contracts import Contract, Json, Key, Member, digest, require
 from .binding import BindingRevision, Column, Definition, FactBinding, Role, TableRef, Tables
 from .knowledge import Interpretation, Proposal, Relation
+from . import predicates
 from .model import Dimension, Fact, Formula, Measure, ModelRevision, Policy
 
-FORMAT = "tallygraph/scoped-1"
+FORMAT = "tallygraph/scoped-2"
 
 
 class Program(Contract):
@@ -19,6 +20,8 @@ class Program(Contract):
     roles: dict[Key, Column]
     study: Member
     revision: int
+    domains: dict[str, predicates.Domain] = Field(default_factory=dict, exclude_if=lambda x: not x)
+    control: dict[str, predicates.Domain] = Field(default_factory=dict, exclude_if=lambda x: not x)
     evidence: Json = Field(default_factory=dict)
 
     def links(self) -> dict[str, FactBinding]:
@@ -39,6 +42,33 @@ def decode(data: Json) -> Definition:
     return (Scoped if "program" in data else Definition).model_validate(data)
 
 
+def type_rule(proposal, rule, tables):
+    relation = proposal.fact
+    schema = tables[relation.table]["columns"]
+    names = rule.columns() | proposal.axes.keys() | {relation.day, *relation.keys}
+    require(proposal.types.keys() <= schema.keys(), "unknown_type", "类型声明须引用已授权事实列。")
+    domains = {}
+    for field in sorted(names):
+        fixed = "date" if field == relation.day else "identity" if field in relation.keys else None
+        kind = proposal.types.get(field)
+        require(not fixed or not kind or kind == fixed, "identity_type", "日期与身份角色不可被其他类型覆盖。")
+        domains[field] = predicates.domain(schema[field], fixed or kind)
+    for term in rule.inputs().values():
+        if term.field:
+            require(domains[term.field].kind == "number", "measure_type",
+                    f"{term.field} 的求和需要明确数值类型。十进制文本须在 types 声明 number 并审核。")
+    for branches in [rule.population, *(part.where for part in rule.inputs().values())]:
+        for branch in branches:
+            for atom in branch:
+                predicates.literals(atom, domains[atom.field])
+    control = {}
+    if link := proposal.roster:
+        schema = tables[link.table]["columns"]
+        for field in (*link.keys, link.day):
+            control[field] = predicates.domain(schema[field], "date" if field == link.day else "identity")
+    return domains, control
+
+
 def compile_rule(task, index: int, owner: str, *, review=None, readers=()) -> Scoped:
     state = task.state
     require(state.get("proposal"), "no_candidate", "请先回答建模问题。")
@@ -52,7 +82,8 @@ def compile_rule(task, index: int, owner: str, *, review=None, readers=()) -> Sc
         if rel:
             asset = state["tables"][rel.table]
             sources[rel.table] = TableRef(**{k: asset[k] for k in TableRef.model_fields})
-    program = Program(rule=rule, fact=proposal.fact, roster=proposal.roster, sources=sources,
+    domains, control = type_rule(proposal, rule, state["tables"])
+    program = Program(domains=domains, control=control, rule=rule, fact=proposal.fact, roster=proposal.roster, sources=sources,
                       roles=roles, study=task.id, revision=task.revision, evidence=review or {})
     ratio = bool(rule.right)
     percent = ratio and proposal.unit == "%"

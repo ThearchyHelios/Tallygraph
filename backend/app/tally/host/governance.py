@@ -50,6 +50,9 @@ async def validate_bindings(s: AsyncSession, d: Definition, p: Principal, *, pub
         if isinstance(path, Tables):
             await check_native(s, path, publishing=publishing)
             if isinstance(d, graph.Scoped):
+                from ..editions import active
+                require(d.program.domains and d.program.control and
+                        (not publishing or d.program.evidence.get("method") == active("observation", True)["fingerprint"]), "untyped_release", "旧草稿须按已核对的字段类型重新试算。")
                 meta = await describe_sources(s, d.program.links(), p)
                 for sid, material in meta["vector"].items():
                     require(material["snapshot"] and not rls.has_rls_policies(await s.get(DataSource, sid)),

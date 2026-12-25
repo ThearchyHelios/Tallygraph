@@ -3,16 +3,17 @@ from __future__ import annotations
 
 from typing import Literal, Self
 
-from pydantic import Field, model_validator
+from pydantic import Field, StrictBool, StrictInt, model_validator
 
 from ..contracts import Contract, Label, Member, digest
 from .binding import Column
+from . import predicates
 
 
 class Test(Contract):
     field: Column
     op: Literal["eq", "ne", "gt", "ge", "lt", "le", "in", "not_in", "is_null", "present"]
-    values: list[str | int | bool] = Field(default_factory=list, max_length=128)
+    values: list[str | StrictInt | StrictBool] = Field(default_factory=list, max_length=500)
 
     @model_validator(mode="after")
     def arity(self) -> Self:
@@ -57,6 +58,9 @@ class Interpretation(Contract):
     left: Input
     right: Input | None = None
 
+    def inputs(self):
+        return {k: v for k, v in (("left", self.left), ("right", self.right)) if v is not None}
+
     def columns(self) -> set[str]:
         used = fields(self.population)
         for term in (self.left, self.right):
@@ -79,6 +83,7 @@ class Proposal(Contract):
     fact: Relation
     roster: Relation | None = None
     axes: dict[Column, Label]
+    types: dict[Column, predicates.Kind] = Field(default_factory=dict)
     variants: list[Interpretation] = Field(min_length=1, max_length=5)
     question: str = Field(default="", max_length=700)
     unresolved: list[Label] = Field(default_factory=list, max_length=12)

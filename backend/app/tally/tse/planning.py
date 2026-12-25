@@ -5,7 +5,8 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
 
-from ..contracts import Constraint, Json, Period, Request, condition, digest, require
+from ..contracts import Constraint, Json, Period, condition, digest, require
+from .request import Request, tree
 from ..tsm.binding import Definition, Tables, Workflow
 from ..tsm.capabilities import restriction
 from .calendar import resolve
@@ -33,11 +34,16 @@ def bind(d: Definition, q: Request, purpose: str) -> Bound:
             "unknown_implementation", "所选路径不属于这一次发布。")
     require(set(q.groups) <= m.dimensions.keys() and all(f.dimension in m.dimensions for f in q.filters),
             "unknown_role", "该版本没有对应的角色或维度。请明确业务范围。")
+    if hasattr(d, "program"):
+        require(d.program.domains, "untyped_release", "旧学习发布缺少类型约定。请从原定义修订并重新试算。")
+        tree(q)
+    else:
+        require(getattr(q, "logic", None) is None, "unsupported_logic", "该历史格式不能承载条件树。")
     for key, dim in m.dimensions.items():
         selected = [set(f.members) for f in q.filters if f.dimension == key and f.op == "in"]
         excluded = {k for f in q.filters if f.dimension == key and f.op == "exclude" for k in f.members}
         require(not dim.required_filter or selected, "missing_scope", f"请先指定{dim.label}。")
-        if selected:
+        if selected and getattr(q, "logic", None) is None:
             require(set.intersection(*selected) - excluded, "empty_scope", f"{dim.label}的条件互相冲突。")
     ref = q.reference
     periods = {"target": q.period}
@@ -145,12 +151,13 @@ def candidate(bound: Bound, path: Tables | Workflow, needs: list[Json], source: 
             error = "部分来源没有知识时点，无法按指定时点复原。"
     for side in bound.periods:
         for fact in path.facts if isinstance(path, Tables) else ["workflow"]:
-            for f in q.filters:
+            for index, f in enumerate(q.filters):
                 field = path.filters.get(f.dimension) if isinstance(path, Workflow) else (
                     f.dimension if f.dimension in path.facts[fact].roles else None)
                 if not field:
                     error = "有必需条件无法落实到所有基础量，已停止该路径。"
-                routes.append({"side": side, "fact": fact, "constraint": f.wire(), "applied_to": field,
+                routes.append({"side": side, "fact": fact, "constraint": f.wire(),
+                               **({"leaf": index, "logic": tree(q)} if hasattr(bound.definition, "program") else {}), "applied_to": field,
                                "stage": "input" if isinstance(path, Workflow) else "effective_member"})
             if isinstance(path, Tables):
                 for role, members in bound.definition.model.facts[fact].population.items():

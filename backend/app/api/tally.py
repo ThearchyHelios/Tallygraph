@@ -16,7 +16,7 @@ from app.db.models_tally import (
     TallyAction, TallyDelivery, TallyDraft, TallyEvent, TallyHead, TallyRecord,
 )
 from app.tally.contracts import (
-    AnalysisOptions, Contract, Json, Label, Member, Operation, Refusal, Request, require,
+    AnalysisOptions, Contract, Json, Label, Member, Operation, Refusal, require,
 )
 from app.tally.host import (
     actions, example, followup, gateway, governance, investigation, monitor, questions, records, reports, service, versions,
@@ -25,6 +25,7 @@ from app.tally.host import agent, intent, learning, probing, revision, trials
 from app.tally.host.access import authorize, descriptor, event, identity, manager
 from app.tally.tae.search import selection
 from app.tally.tsm.binding import Definition
+from app.tally.tse.request import Request
 from app.tally.tsm.importer import native
 
 router = APIRouter(prefix="/api/tally", tags=["TallyGraph 1.0"])
@@ -138,7 +139,7 @@ async def model_template(uid: str, s: Session, p: Actor) -> Json:
     if hasattr(rel.d, "program"):
         pg = rel.d.program
         return {"format": rel.row.manifest["format"], "model": rel.d.model.wire(),
-                "program": pg.model_dump(mode="json", include={"rule", "fact", "roster", "roles"})}
+                "program": pg.model_dump(mode="json", include={"rule", "fact", "roster", "roles", "domains", "control"})}
     return {"model": rel.d.model.wire()}
 
 

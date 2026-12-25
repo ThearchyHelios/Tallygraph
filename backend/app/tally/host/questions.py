@@ -14,7 +14,8 @@ from app.api.deps import Principal
 from app.db.base import utcnow
 from app.db.models_tally import TallyHead, TallyRelease
 
-from ..contracts import Contract, Json, Member, Period, Request
+from ..contracts import Contract, Json, Member, Period
+from ..tse.request import Request
 from ..tse.calendar import cut
 from ..tsm.binding import Tables
 from .access import Release, audience, definition

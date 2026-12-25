@@ -12,7 +12,8 @@ from app.db.models_tally import TallyRecord
 from app.engine.issuance import decide_tier
 
 from .. import editions
-from ..contracts import AnalysisOptions, Json, Refusal, Request, digest, exact, number, require
+from ..contracts import AnalysisOptions, Json, Refusal, digest, exact, number, require
+from ..tse.request import Request, obligations, scope as logical_scope
 from ..tae.analysis import METHODS, analyze
 from ..tae.requirements import requirements
 from ..tse import aggregate, facts, planning, reader, rollup
@@ -61,9 +62,7 @@ async def prepare(s: AsyncSession, p: Principal, q: Request, *, purpose: str = "
             context["intent"] = trace
         if not q.groups and {"C05", "C06"} & set(q.operations):
             context["axis_method"] = editions._fingerprint("tae/axes")
-        context["obligations"] = {"roster": "day_key_equality", "inputs": {
-            k: digest(term.wire()) for k, term in (("left", d.program.rule.left), ("right", d.program.rule.right))
-            if term}, "restrictions": [f.wire() for f in q.filters]}
+        context["obligations"] = obligations(d, q)
     require(not q.as_of or q.as_of <= utcnow(), "future_cutoff", "不能使用未来的知识时点。")
     bound = planning.bind(d, q, purpose)
     needs = requirements(d.model, q, q.reference is not None)
@@ -147,7 +146,8 @@ def calculate(m: ModelRevision, options: AnalysisOptions, target: Json, referenc
 
 def _scope(planned: Planned) -> str:
     b, choice = planned.bound, planned.choice
-    return digest([planned.release.row.id, choice["key"], planning.scope(b.request.filters),
+    scope = logical_scope(b.request) if isinstance(planned.release.d, Scoped) else planning.scope(b.request.filters)
+    return digest([planned.release.row.id, choice["key"], scope,
                    {sid: v["domain"] for sid, v in choice["source"]["vector"].items()}])
 
 
@@ -265,6 +265,9 @@ async def execute(s: AsyncSession, p: Principal, q: Request, *, plan_id: str, ke
                                   "side": side, "output": rel.d.model.output, "cell": "parent"})
             body = {"vector": vector, "path": choice["key"], "endpoint": ep, "request": q.wire(),
                     "plan_id": plan_id, "origin": origin or {}}
+            if isinstance(rel.d, Scoped):
+                context = planned.plan["context"]
+                body["binding"] = {k: context[k] for k in ("intent", "obligations") if k in context}
             if isinstance(selected, Tables):
                 body["receipts"] = receipts
             else:
@@ -303,6 +306,15 @@ async def verify(s: AsyncSession, p: Principal, uid: str, *, active_run: str | N
             if isinstance(rel.d, Scoped):
                 q = Request.model_validate(record.body["request"])
                 bound = planning.bind(rel.d, q, record.purpose)
+                binding = record.body.get("binding", {})
+                require(obligations(rel.d, q) == binding.get("obligations"),
+                        "obligation_drift", "原件求值条件或适用输入不一致。")
+                if q.question:
+                    from .intent import check_reading
+                    check_reading(binding.get("intent"), q, rel)
+                if row.kind == "analysis":
+                    require(logical_scope(q) == logical_scope(Request.model_validate(data["request"])),
+                            "logic_drift", "分析和实际观测的逻辑范围不一致。")
                 rebuilt = await asyncio.to_thread(qualified.replay, rel.d, q, original, bound.windows[point["side"]],
                                                   {r["query_id"]: r for r in record.body["receipts"]})
             else:

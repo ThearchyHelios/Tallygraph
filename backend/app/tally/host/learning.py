@@ -19,6 +19,7 @@ from ..contracts import Contract, Json, Member, Refusal, require
 from ..tse import reader
 from ..tsm.binding import Calendar, FactBinding, Table, TableRef
 from ..tsm.knowledge import Proposal
+from ..tsm import graph, predicates
 from . import agent
 from .access import current_sources, identity, manager, validate_actor
 
@@ -98,9 +99,12 @@ PROMPT = """
 name 业务名称，unit 单位（百分数统一写 "%"），fact 和 roster 均为 {table:表标识,keys:[唯一键列],day:业务日期列}。
 roster 是独立逐日应报清单，与事实键位置对应，缺少时填 null 并说明。day 已计入身份，keys 中不要重复 day。
 axes 是字典 {可分析的分类列:业务角色名称}，不能用列表。variants 是数组，每项包含 meaning 业务含义、quote 连续原文引句、
-left 第一输入、right 分母输入或 null。每个输入的 where 独立写全该输入的所有限制，共同限制分别写入各输入。不能把某一输入独有的条件加到另一输入。不要输出 population。输入为 {op:"sum"或"count",field:数值列或计数时null,where:局部条件}。
-条件用 {"all":[原子,原子]} 表示同时满足，用 {"any":[{"all":[原子]},{"all":[原子]}]} 表示选择，禁止隐式逻辑，无限制用 null。每个原子 {field:列,op:eq/ne/gt/ge/lt/le/in/not_in/is_null/present之一,values:[原值]}。
-quote 只摘原文的一段，不拼接。question 为需要业务确认的问题，无则空字符串。
+population 只表示业务资料明确规定的统计总体条件，不能从某项局部条件猜测总体。没有总体限制用 null。
+left 第一输入、right 分母输入或 null。每个输入 where 只写适用该项的条件。
+顶层 types 可声明事实列的业务类型 {列名:"number"或"text"或"code"或"boolean"或"date"}。日期和身份键由角色决定，不填。默认沿用物理类型。文本列需要数值运算时，仅按业务依据声明 number，不能确定则追问。布尔量不等于编码。输入为 {op:"sum"或"count",field:数值列或计数时null,where:局部条件}。
+条件用 {"all":[原子,原子]} 表示同时满足，用 {"any":[{"all":[原子]},{"all":[原子]}]} 表示选择，允许嵌套组合和 {"not":子条件}，禁止隐式逻辑，无限制用 null。每个原子 {field:列,op:eq/ne/gt/ge/lt/le/in/not_in/is_null/present之一,values:[原值]}。
+每个 variants 元素的五个字段平级，right 不可置于 left 内。结构为 {"meaning":"…","quote":"…","population":null,"left":{"op":"…","field":null,"where":null},"right":null}，条件为非空时在对应位置替换 null。
+总体和资格严格分层，population 已经限制过的条件不要写在 where，局部计入条件不能写进 population。quote 只摘原文的一段，不拼接。question 为需要业务确认的问题，无则空字符串。
 unresolved 是其他仍缺少的必要条件字符串数组。不可表达的条件必须在此列出。确实缺少必要信息无法建模时仅返回 {question:问题}。
 可选工具如下。
 """
@@ -109,11 +113,10 @@ unresolved 是其他仍缺少的必要条件字符串数组。不可表达的条
 def boolean(value):
     if value is None or value == []:
         return []
-    branches = value["any"] if isinstance(value, dict) and set(value) == {"any"} else [value]
-    if (not isinstance(branches, list) or not branches or
-            not all(isinstance(b, dict) and set(b) == {"all"} and b["all"] for b in branches)):
-        raise agent.Repair('每个条件必须写成 {"all":[原子,...]} 或 {"any":[{"all":[原子]},...]}，无限制写 null。')
-    return [b["all"] for b in branches]
+    try:
+        return predicates.normalize(value)
+    except Refusal as exc:
+        raise agent.Repair(exc.message) from None
 
 
 async def learn(s, p, state, consent):
@@ -152,8 +155,6 @@ async def learn(s, p, state, consent):
         variants = obj.get("variants")
         for variant in variants if isinstance(variants, list) else []:
             if isinstance(variant, dict):
-                if variant.get("population"):
-                    raise agent.Repair("请去掉总体字段，把各输入自己的完整条件写在各自 where。")
                 for node, key in [(variant, "population"), (variant.get("left"), "where"),
                                   (variant.get("right"), "where")]:
                     if isinstance(node, dict):
@@ -175,6 +176,12 @@ async def learn(s, p, state, consent):
             extra = (item.columns() | prop.axes.keys()) - catalog[prop.fact.table]["columns"].keys()
             if extra:
                 raise agent.Repair("未授权或不存在的事实列 " + str(sorted(extra)))
+            if item.population and any(term.where == item.population for term in item.inputs().values()):
+                raise agent.Repair("总体条件和输入条件完全重复。请按业务原文分别核对总体和每项局部计入资格。")
+            try:
+                graph.type_rule(prop, item, catalog)
+            except Refusal as exc:
+                raise agent.Repair(exc.message + " 请核对类型和业务依据，不能丢弃条件。") from None
             loc = verify_quote(text, item.quote)
             if not loc:
                 raise agent.Repair("候选依据未在原文定位，请逐字引用连续原文。")

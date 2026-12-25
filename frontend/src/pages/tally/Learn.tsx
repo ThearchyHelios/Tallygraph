@@ -125,10 +125,18 @@ export function Learn({ sources, refresh, reload, review }: {sources: Sources; r
 
 
 
+function Types({ domains }: { domains?: Data }) {
+  if (!domains) return null
+  const labels: Data = { number: '精确数值', identity: '身份', text: '文本', boolean: '布尔', date: '业务日', code: '编码' }
+  return <p>字段解释　{Object.entries(domains).map(([k, v]) =>
+    k + '（' + v.physical + ' → ' + labels[v.kind] + '）').join('、')}</p>
+}
+
 export function Compiled({ program }: {program: Data}) {
   const { rule, evidence } = program
   return <div className="tg-note"><strong>{rule.meaning}</strong>
     <p>原文　{rule.quote}</p><p>业务裁决　{evidence.basis}</p>
+    <p>统计总体　{scopeText(rule.population)}</p><Types domains={program.domains} />
     <p>{rule.right ? '分子' : '计算'}　{term(rule.left)}</p>
     {rule.right && <p>分母　{term(rule.right)}</p>}
     <p>独立应报依据　{program.sources[program.roster.table].table} · 按 {program.roster.day} 与 {program.roster.keys.join('、')} 核对</p>
@@ -163,6 +171,8 @@ function Trial({ item, update, review }: {item: Data; update: (v: Data) => void;
         {r.issue ? <><p className="tg-warn">{r.issue.message}</p><Raw title="待补材料" data={r.issue} /></> :
           <label><input type="radio" checked={i === index} onChange={() => { pick(i); preview(undefined) }} />
             采用解释 {i+1}　<strong>{r.display}</strong>　{r.inputs.left.value}{r.inputs.right && ' ÷ ' + r.inputs.right.value}
+            <Types domains={r.types} />
+            {r.proof.zeros && <p>总体 {r.proof.population} · 各项均无资格 {r.proof.ineligible} · 各输入的实际零值 {Object.values(r.proof.zeros).join(' / ')}</p>}
             <p>应报 {r.proof.expected} · 实收 {r.proof.observed} · 实际计入 {r.proof.qualified.left}
               {r.inputs.right && ' / ' + r.proof.qualified.right} 条</p>
           </label>}
@@ -173,7 +183,7 @@ function Trial({ item, update, review }: {item: Data; update: (v: Data) => void;
       {!item.proposal.unresolved.length && !f.results[index].issue && <div className="tg-stack" onChange={() => preview(undefined)}>
         <Field label="选择依据与同批数据的确认说明"><input className="field" maxLength={180} value={basis} onChange={e => explain(e.target.value)} /></Field>
         <Field label="开放给这些用户名（逗号分隔，默认仅搭建者和管理员）"><input className="field" value={readers} onChange={e => allow(e.target.value)} /></Field>
-        <label><input type="checkbox" checked={independent} onChange={e => affirm(e.target.checked)} /> 我已核对计入规则、业务日期与范围。应报清单来自独立依据，与明细属于同一批次。</label>
+        <label><input type="checkbox" checked={independent} onChange={e => affirm(e.target.checked)} /> 我已核对字段类型及转换、总体与各项计入规则、业务日期与范围。应报清单来自独立依据，与明细属于同一批次。</label>
         {impact && <><p>预计保留 {impact.preserved_records} 份历史记录。变动项　{impact.changed.join('、')}</p>
           <Raw title="查看绑定与影响范围" data={impact} /></>}
         <button className="btn" disabled={job.busy || !basis.trim() || !independent} onClick={() => job.run(async () => {

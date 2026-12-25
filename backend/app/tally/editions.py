@@ -51,8 +51,11 @@ def _fingerprint(spec: str) -> str:
 def active(kind: str, scoped: bool = False) -> Json:
     edition, units = _METHODS[kind]
     if scoped and kind == "observation":
-        edition += ".scoped-1"
-        units = (*units, "tsm/knowledge", "tsm/graph", "tse/qualified")
+        edition += ".scoped-2"
+        units = (*units, "tsm/knowledge", "tsm/graph", "tsm/predicates", "tse/qualified", "tse/request")
+    if scoped and kind == "analysis":
+        edition += ".scoped-2"
+        units = (*units, "tae/axes", "tse/request", "tsm/predicates")
     runtime = {"python": platform.python_implementation() + " " + platform.python_version(),
                "decimal": decimal.__libmpdec_version__, "pydantic": pydantic.__version__}
     manifest = {"edition": edition, "runtime": runtime, "sources": {u: _fingerprint(u) for u in (*_SHARED, *units)}}

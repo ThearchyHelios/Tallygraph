@@ -8,7 +8,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import Principal, auth_mode, can_read_run, current_principal
 from app.db.models import DataSource, Run
 
-from ..contracts import Json, Request, digest, require
+from ..contracts import Json, digest, require
+from ..tse.request import Request
 from ..workflow import Task, draft
 from . import records, reports, service
 from .access import authorize, identity, manager, resolve_person

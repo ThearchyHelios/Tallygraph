@@ -17,7 +17,8 @@ from app.cluster.mutex import lock
 from app.db.base import SessionLocal, new_id, utcnow
 from app.db.models_tally import TallyAction, TallyEvent, TallyWatch, TallyWindow
 
-from ..contracts import Contract, Json, Label, Member, Period, Refusal, Request, digest, exact, number, require
+from ..contracts import Contract, Json, Label, Member, Period, Refusal, digest, exact, number, require
+from ..tse.request import Request
 from ..tse.calendar import cut
 from ..tsm.binding import Calendar
 from ..tsm.evaluation import delta_unit

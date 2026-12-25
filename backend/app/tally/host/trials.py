@@ -37,7 +37,7 @@ async def trial(s, p, uid, body):
     old = None
     if state.get("previous"):
         old = (await authorize(s, p, state["previous"])).d
-        if (old.program.sources == defs[0].program.sources and old.program.fact == defs[0].program.fact
+        if (old.program.domains and old.program.sources == defs[0].program.sources and old.program.fact == defs[0].program.fact
                 and old.program.roster == defs[0].program.roster):
             defs.append(old)
     links = {}
@@ -61,6 +61,7 @@ async def trial(s, p, uid, body):
             point = qualified.reduce(d, clock, rows, proof, [])
             amount = point["parent"]["value"]
             results.append({"value": amount, "inputs": point["parent"]["states"], "proof": proof,
+                            "types": {k: v.wire() for k, v in d.program.domains.items()},
                             "display": display(number(amount) * (100 if d.model.format == "percent" else 1), 4)
                             + d.model.unit})
             witnesses.append(members)
@@ -76,7 +77,8 @@ async def trial(s, p, uid, body):
     feedback = {"period": period.wire(), "results": results, "different": len(differences),
                 "prior": prior, "changed_batch_or_mapping": bool(old and not prior),
                 "examples": differences[:8]}
-    trial = {"feedback": feedback, "receipts": receipts, "vector": vector, "rule": digest(state["proposal"])}
+    from ..editions import active
+    trial = {"method": active("observation", True)["fingerprint"], "feedback": feedback, "receipts": receipts, "vector": vector, "rule": digest(state["proposal"])}
     return await learning.save(s, p, task, {**state, "trial": trial})
 
 
@@ -85,6 +87,8 @@ async def decide(s, p, uid, body, *, preview=False):
     state = task.state
     trial = state.get("trial")
     require(trial and trial["rule"] == digest(state["proposal"]), "trial_missing", "请先试算当前候选。")
+    from ..editions import active
+    require(trial.get("method") == active("observation", True)["fingerprint"], "trial_method", "求值方法已更新，请重新试算。")
     require(not state["proposal"]["unresolved"], "pending_knowledge", "请先在访谈中解决仍待确认的关键条件。")
     results = trial["feedback"]["results"]
     require(body.index < len(results) and "value" in results[body.index],
@@ -92,7 +96,7 @@ async def decide(s, p, uid, body, *, preview=False):
     vector = trial["vector"]
     require(body.independent and all(x["snapshot"] for x in vector.values()), "no_control",
             "请确认独立应报依据与同批次快照，正式发布要求可固定版本。")
-    evidence = {"choice": body.index, "basis": body.basis, "material": digest(state["materials"]),
+    evidence = {"method": trial["method"], "choice": body.index, "basis": body.basis, "material": digest(state["materials"]),
                 "pins": {k: digest([v["snapshot"], v["sha"], v["source"]]) for k, v in vector.items()},
                 "location": state["locations"][body.index], "feedback": trial["feedback"],
                 "receipts": digest(trial["receipts"]), "actor": p.username or "工作区"}

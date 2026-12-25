@@ -6,7 +6,8 @@ from typing import Literal, Self
 
 from pydantic import Field, model_validator
 
-from .contracts import Contract, Json, Key, Member, Period, Refusal, Request, require
+from .contracts import Contract, Json, Key, Member, Period, Refusal, require
+from .tse.request import Request
 
 
 class Task(Contract):

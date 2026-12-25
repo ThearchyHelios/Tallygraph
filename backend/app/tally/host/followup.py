@@ -9,7 +9,8 @@ from app.api.deps import Principal
 from app.db.models_tally import TallyRecord
 from app.engine.issuance import decide_tier
 
-from ..contracts import AnalysisOptions, Contract, Json, Member, Reference, Request, digest, require
+from ..contracts import AnalysisOptions, Contract, Json, Member, Reference, digest, require
+from ..tse.request import Request
 from ..tae.requirements import requirements
 from ..tse.planning import bind
 from . import actions, records, service
@@ -38,6 +39,9 @@ async def reanalyze(s: AsyncSession, p: Principal, q: Reuse, key: str) -> str:
     rel = await authorize(s, p, anchor.release_id, purpose="explore")
     base = anchor.body
     target = graph[base["endpoints"]["target"]] if anchor.kind == "analysis" else anchor
+    if hasattr(rel.d, "program"):
+        from .. import editions
+        editions.check(target.body)
     point = target.body["endpoint"]
     reference_id = q.reference_id
     approval, reference = None, None

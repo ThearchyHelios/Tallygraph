@@ -8,7 +8,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import Principal
 from app.db.models_tally import TallyHead, TallyRelease
 
-from ..contracts import FORMAT, Contract, Json, Member, Refusal, Request, require
+from ..contracts import FORMAT, Contract, Json, Member, Refusal, require
+from ..tse.request import Request
 from . import questions, records, reports, service
 from .access import Release, audience, definition, descriptor, validate_actor
 

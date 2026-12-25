@@ -102,7 +102,8 @@ async def run_structured(profile: AgentProfile, model: Any, context: dict, tools
             if isinstance(exc, ValidationError):
                 message = " | ".join(str(x["loc"]) + " " + x["msg"] for x in exc.errors()[:6])
             elif isinstance(exc, json.JSONDecodeError):
-                message = "请只输出一个独立 JSON 对象，前后不写解释。每次只发一个请求，等候工具回执再继续。"
+                message = (f"JSON 第 {exc.lineno} 行第 {exc.colno} 列 {exc.msg}，出错位置附近 "
+                           f"{exc.doc[max(0,exc.pos-35):exc.pos+20]!r}。请修正引号和括号，仅返回一个完整 JSON 对象。")
             else:
                 message = str(exc)
             event.update(action="repair", reason=message[:480])

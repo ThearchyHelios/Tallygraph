@@ -1,7 +1,8 @@
 """Recover an approved rule without relying on a private modeling transcript."""
 from __future__ import annotations
 
-from ..contracts import Contract, Member, Request, require
+from ..contracts import Contract, Member, require
+from ..tse.request import Request
 from ..tsm.graph import Scoped
 from . import learning, probing, records, service
 from .access import authorize, identity, manager
@@ -46,6 +47,8 @@ async def fork(s, p, uid, body):
         if prior:
             lead = prior.details["next"]
     base = {"name": m.name, "unit": m.unit, "fact": program.fact.wire(), "roster": program.roster.wire(),
+            "types": {col: spec.kind for col, spec in program.domains.items()
+                       if col not in (*program.fact.keys, program.fact.day)},
             "axes": {col: m.dimensions[k].label for k, col in program.roles.items()}, "rule": program.rule.wire()}
     state = {"zone": d.binding.calendar.zone, "object": m.object_id, "tables": tables, "materials": material, "previous": uid, "base": base,
              "readers": d.binding.readers, "feedback": feedback, "lead": lead,
