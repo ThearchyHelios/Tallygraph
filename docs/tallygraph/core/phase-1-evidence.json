@@ -1,0 +1,1427 @@
+{
+  "notice": "开发用合成资料的运行摘录。隔离应用库中的标识只供追溯，不是生产链接。模型轨迹仅统计所列请求，不含开发重试。",
+  "study": {
+    "id": "7077e37d45c348a48058ef541d34dfe2",
+    "audit": {
+      "model": "tg-stage1-qwen4",
+      "steps": [
+        {
+          "input_tokens": 933,
+          "output_tokens": 434,
+          "action": "profile",
+          "args": {
+            "table": "T1",
+            "columns": [
+              "kept",
+              "formal",
+              "district",
+              "channel",
+              "tag",
+              "day"
+            ]
+          }
+        },
+        {
+          "input_tokens": 1181,
+          "output_tokens": 1152,
+          "action": "submit"
+        }
+      ]
+    },
+    "quotes": [
+      "留用强度占比是正式且留用的功率和除以所有上报功率和，按百分数显示。",
+      "留用强度占比的分母仅包括正式的上报功率，分子仍取正式且留用的记录。"
+    ],
+    "question": "两份文件对分母口径不一致：备忘录称分母为“所有上报功率和”，复核指引称分母“仅包括正式的上报功率”。请裁定以哪一份为准（即分母是否加 formal=Y 限制）？",
+    "trial": [
+      "16/29",
+      "2/3"
+    ],
+    "difference": [
+      {
+        "key": [
+          "2026-09-01",
+          "C"
+        ],
+        "inclusion": [
+          {
+            "scope": true,
+            "left": false,
+            "right": true,
+            "values": {
+              "left": "0",
+              "right": "20"
+            }
+          },
+          {
+            "scope": true,
+            "left": false,
+            "right": false,
+            "values": {
+              "left": "0",
+              "right": "0"
+            }
+          }
+        ]
+      },
+      {
+        "key": [
+          "2026-09-02",
+          "C"
+        ],
+        "inclusion": [
+          {
+            "scope": true,
+            "left": false,
+            "right": true,
+            "values": {
+              "left": "0",
+              "right": "30"
+            }
+          },
+          {
+            "scope": true,
+            "left": false,
+            "right": false,
+            "values": {
+              "left": "0",
+              "right": "0"
+            }
+          }
+        ]
+      }
+    ],
+    "chosen": {
+      "meaning": "留用强度占比（业务方裁决采用备忘录口径）：分子为正式且留用记录的功率和，分母为全部上报记录的功率和，按百分数显示",
+      "quote": "留用强度占比是正式且留用的功率和除以所有上报功率和，按百分数显示。",
+      "population": [],
+      "left": {
+        "op": "sum",
+        "field": "power",
+        "where": [
+          [
+            {
+              "field": "formal",
+              "op": "eq",
+              "values": [
+                "Y"
+              ]
+            },
+            {
+              "field": "kept",
+              "op": "eq",
+              "values": [
+                "Y"
+              ]
+            }
+          ]
+        ]
+      },
+      "right": {
+        "op": "sum",
+        "field": "power",
+        "where": []
+      }
+    },
+    "answerAudit": {
+      "model": "tg-stage1-qwen4",
+      "steps": [
+        {
+          "input_tokens": 1850,
+          "output_tokens": 285,
+          "action": "profile",
+          "args": {
+            "table": "T1",
+            "columns": [
+              "kept",
+              "formal",
+              "district",
+              "channel"
+            ]
+          }
+        },
+        {
+          "input_tokens": 2016,
+          "output_tokens": 777,
+          "action": "submit"
+        }
+      ]
+    }
+  },
+  "queries": {
+    "answer1": {
+      "id": "9e08f57dacc1462b9c1dbba7f96cf060",
+      "hash": "a238db6a89cae64dc5967a2c98dfeb6dbb3bdf6348f526f6622f6c132c0e26aa",
+      "version": 1,
+      "question": "2026年9月2日的留用强度占比和2026年9月1日相比变化了多少？",
+      "points": {
+        "target": {
+          "id": "ca2e0a3a86624762ba41a309da7a43ef",
+          "value": "2/5",
+          "inputs": {
+            "left": "60",
+            "right": "150"
+          },
+          "counts": {
+            "left": 2,
+            "right": 4
+          }
+        },
+        "reference": {
+          "id": "0671ab97c83e469fb3583e5a8f49e1bf",
+          "value": "5/7",
+          "inputs": {
+            "left": "100",
+            "right": "140"
+          },
+          "counts": {
+            "left": 2,
+            "right": 4
+          }
+        }
+      },
+      "delta": "-220/7",
+      "unit": "个百分点",
+      "audit": [
+        {
+          "model": "tg-stage1-qwen4",
+          "steps": [
+            {
+              "input_tokens": 627,
+              "output_tokens": 572,
+              "action": "submit"
+            }
+          ]
+        },
+        {
+          "model": "tg-stage1-qwen4",
+          "steps": [
+            {
+              "input_tokens": 614,
+              "output_tokens": 225,
+              "action": "submit"
+            }
+          ]
+        }
+      ],
+      "summary": [
+        "留用强度占比",
+        "留用强度占比（业务方裁决采用备忘录口径）：分子为正式且留用记录的功率和，分母为全部上报记录的功率和，按百分数显示",
+        "本期 2026-09-02 至 2026-09-03（不含）",
+        "对照 2026-09-01 至 2026-09-02（不含）",
+        "无额外筛选"
+      ]
+    },
+    "follow": {
+      "id": "60b1c2ca374f4642afc093d35943bd15",
+      "hash": "d0695542bac2204d521130cc3030cf382cb0bfee5ca2df5518df2c8694bd930b",
+      "version": 1,
+      "question": "沿用刚才的比较，只看区域 North。",
+      "points": {
+        "target": {
+          "id": "daad5d78bbce41ea9c5aff734084e506",
+          "value": "1/4",
+          "inputs": {
+            "left": "20",
+            "right": "80"
+          },
+          "counts": {
+            "left": 1,
+            "right": 2
+          }
+        },
+        "reference": {
+          "id": "2e0b2cf9b5524031bcf575ef93b303df",
+          "value": "3/4",
+          "inputs": {
+            "left": "60",
+            "right": "80"
+          },
+          "counts": {
+            "left": 1,
+            "right": 2
+          }
+        }
+      },
+      "delta": "-50",
+      "unit": "个百分点",
+      "audit": [
+        {
+          "model": "tg-stage1-qwen4",
+          "steps": [
+            {
+              "input_tokens": 716,
+              "output_tokens": 47,
+              "action": "repair",
+              "reason": "请用原文连续分段完整覆盖原问题，包括标点。"
+            },
+            {
+              "input_tokens": 823,
+              "output_tokens": 288,
+              "action": "submit"
+            }
+          ]
+        },
+        {
+          "model": "tg-stage1-qwen4",
+          "steps": [
+            {
+              "input_tokens": 581,
+              "output_tokens": 900,
+              "action": "repair",
+              "reason": "Expecting value: line 1 column 1 (char 0)"
+            },
+            {
+              "input_tokens": 634,
+              "output_tokens": 860,
+              "action": "submit"
+            }
+          ]
+        }
+      ],
+      "summary": [
+        "留用强度占比",
+        "留用强度占比（业务方裁决采用备忘录口径）：分子为正式且留用记录的功率和，分母为全部上报记录的功率和，按百分数显示",
+        "本期 2026-09-02 至 2026-09-03（不含）",
+        "对照 2026-09-01 至 2026-09-02（不含）",
+        "两期及各输入 · 区域 限定 North"
+      ]
+    },
+    "why": {
+      "id": "4cca46f98d3740adb736a98bc89eb43d",
+      "hash": "f6512fcb319df5fb5423a8aefbde145b435ac5bf8d955d656612f5b077d12f70",
+      "version": 1,
+      "question": "请分析2026年9月2日的留用强度占比相比2026年9月1日的变化，主要贡献集中在哪里？",
+      "points": {
+        "target": {
+          "id": "b93f5b3491a0462a8a8eb9194a6101d0",
+          "value": "2/5",
+          "inputs": {
+            "left": "60",
+            "right": "150"
+          },
+          "counts": {
+            "left": 2,
+            "right": 4
+          }
+        },
+        "reference": {
+          "id": "11fc176415304bb69f54c2d7c26b7152",
+          "value": "5/7",
+          "inputs": {
+            "left": "100",
+            "right": "140"
+          },
+          "counts": {
+            "left": 2,
+            "right": 4
+          }
+        }
+      },
+      "delta": "-220/7",
+      "unit": "个百分点",
+      "audit": [
+        {
+          "model": "tg-stage1-qwen4",
+          "steps": [
+            {
+              "input_tokens": 632,
+              "output_tokens": 1270,
+              "action": "repair",
+              "reason": "请用原文连续分段完整覆盖原问题，包括标点。"
+            },
+            {
+              "input_tokens": 831,
+              "output_tokens": 792,
+              "action": "submit"
+            }
+          ]
+        },
+        {
+          "model": "tg-stage1-qwen4",
+          "steps": [
+            {
+              "input_tokens": 607,
+              "output_tokens": 725,
+              "action": "submit"
+            }
+          ]
+        }
+      ],
+      "summary": [
+        "留用强度占比",
+        "留用强度占比（业务方裁决采用备忘录口径）：分子为正式且留用记录的功率和，分母为全部上报记录的功率和，按百分数显示",
+        "本期 2026-09-02 至 2026-09-03（不含）",
+        "对照 2026-09-01 至 2026-09-02（不含）",
+        "无额外筛选",
+        "分析变化贡献，在可证明的分区中自动选轴"
+      ],
+      "parts": [
+        {
+          "labels": [
+            "North"
+          ],
+          "base": "3/4",
+          "target": "1/4",
+          "rate": "-580/21",
+          "mix": "32/147",
+          "net": "-4028/147"
+        },
+        {
+          "labels": [
+            "South"
+          ],
+          "base": "2/3",
+          "target": "4/7",
+          "rate": "-1880/441",
+          "mix": "104/441",
+          "net": "-592/147"
+        }
+      ],
+      "method": "ratio.midpoint/1",
+      "axis": {
+        "selected": "d_21aae8f765aa4d37",
+        "candidates": [
+          {
+            "axis": "d_21aae8f765aa4d37",
+            "label": "区域",
+            "members": 2,
+            "concentration": "1007/1155",
+            "method": "ratio.midpoint/1"
+          },
+          {
+            "axis": "d_600cf537d5ece9a6",
+            "label": "通道",
+            "members": 2,
+            "concentration": "239/462",
+            "method": "ratio.midpoint/1"
+          }
+        ],
+        "rejected": [],
+        "criterion": "两期均可还原，按最大成员占绝对贡献总量的比例排序，仅用作调查线索。"
+      }
+    },
+    "newresult": {
+      "id": "8024e6afd1604b72aa4b4fcd16403282",
+      "hash": "a7f42d8f9e4494e08d08c39dc1ef0c714a949f10de79a2d48c5efa330e9ac73e",
+      "version": 2,
+      "question": "2026年9月2日的留用强度占比和2026年9月1日相比变化了多少？",
+      "points": {
+        "target": {
+          "id": "48e2908a53d347cd947d6a0baad72330",
+          "value": "1/2",
+          "inputs": {
+            "left": "60",
+            "right": "120"
+          },
+          "counts": {
+            "left": 2,
+            "right": 3
+          }
+        },
+        "reference": {
+          "id": "c756b6d4bd224bc2930f7a6190ac109a",
+          "value": "5/6",
+          "inputs": {
+            "left": "100",
+            "right": "120"
+          },
+          "counts": {
+            "left": 2,
+            "right": 3
+          }
+        }
+      },
+      "delta": "-100/3",
+      "unit": "个百分点",
+      "audit": [
+        {
+          "model": "tg-stage1-qwen4",
+          "steps": [
+            {
+              "input_tokens": 638,
+              "output_tokens": 622,
+              "action": "repair",
+              "reason": "请用原文连续分段完整覆盖原问题，包括标点。"
+            },
+            {
+              "input_tokens": 827,
+              "output_tokens": 335,
+              "action": "submit"
+            }
+          ]
+        },
+        {
+          "model": "tg-stage1-qwen4",
+          "steps": [
+            {
+              "input_tokens": 634,
+              "output_tokens": 195,
+              "action": "submit"
+            }
+          ]
+        }
+      ],
+      "summary": [
+        "留用强度占比",
+        "留用强度占比（修订口径）：分子为正式且留用记录的功率和，分母为正式上报记录的功率和，按百分数显示；非正式的上报不再计入分母，该调整适用于历史期间",
+        "本期 2026-09-02 至 2026-09-03（不含）",
+        "对照 2026-09-01 至 2026-09-02（不含）",
+        "无额外筛选"
+      ]
+    },
+    "restate": {
+      "id": "e4581e4ad74141cfa9764bcf56619518",
+      "hash": "37fc83b451f4373e2c9e4f381c6e1b8f47781980a71736d61e81bc0a193bc5ae",
+      "version": 2,
+      "question": "",
+      "points": {
+        "target": {
+          "id": "ebd160a7977947a2aa38c614d9ab3aab",
+          "value": "1/2",
+          "inputs": {
+            "left": "60",
+            "right": "120"
+          },
+          "counts": {
+            "left": 2,
+            "right": 3
+          }
+        },
+        "reference": {
+          "id": "fbfb0e4e3cca4581bc6c3524efdbbec8",
+          "value": "5/6",
+          "inputs": {
+            "left": "100",
+            "right": "120"
+          },
+          "counts": {
+            "left": 2,
+            "right": 3
+          }
+        }
+      },
+      "delta": "-100/3",
+      "unit": "个百分点",
+      "parts": [
+        {
+          "labels": [
+            "North"
+          ],
+          "base": "3/4",
+          "target": "1/4",
+          "rate": "-100/3",
+          "mix": "0",
+          "net": "-100/3"
+        },
+        {
+          "labels": [
+            "South"
+          ],
+          "base": "1",
+          "target": "1",
+          "rate": "0",
+          "mix": "0",
+          "net": "0"
+        }
+      ],
+      "method": "ratio.midpoint/1",
+      "axis": {
+        "selected": "d_21aae8f765aa4d37",
+        "candidates": [
+          {
+            "axis": "d_21aae8f765aa4d37",
+            "label": "区域",
+            "members": 2,
+            "concentration": "1",
+            "method": "ratio.midpoint/1"
+          },
+          {
+            "axis": "d_600cf537d5ece9a6",
+            "label": "通道",
+            "members": 2,
+            "concentration": "2/3",
+            "method": "ratio.midpoint/1"
+          }
+        ],
+        "rejected": [],
+        "criterion": "两期均可还原，按最大成员占绝对贡献总量的比例排序，仅用作调查线索。"
+      }
+    }
+  },
+  "workflow": {
+    "run": "1aedecdc5a864439b18b116ab7e9934e",
+    "analysis": "e1de24a5fe1e49a88ae9ede53e1e942c",
+    "reused": [
+      "11fc176415304bb69f54c2d7c26b7152",
+      "b93f5b3491a0462a8a8eb9194a6101d0"
+    ]
+  },
+  "investigation": {
+    "id": "54b5365fc6d74059bc6e2026dbeb02d6",
+    "focus": {
+      "axis": "区域",
+      "member": "North",
+      "net": "-4028/147",
+      "unit": "个百分点",
+      "keys": [
+        "tag"
+      ],
+      "subject": [
+        "A"
+      ],
+      "window": {
+        "start": "2026-09-02",
+        "end": "2026-09-03",
+        "from": "2026-09-02T00:00:00+08:00",
+        "until": "2026-09-03T00:00:00+08:00",
+        "zone": "Asia/Shanghai",
+        "seconds": 86400,
+        "closed": null,
+        "days": 1
+      },
+      "included": {
+        "target": "2/15",
+        "reference": "3/7"
+      },
+      "limit": "按组内两期均可追溯对象对总体原值的计入变化选择线索，调查只及该对象、本期。分组贡献不是原因。"
+    },
+    "hypotheses": [
+      "源头计划限流（应见 L 且无 F 或 D）",
+      "硬件异常跳闸（应见 F 且无 D 或 L）",
+      "下游调度改变（应见 D 且无 L 或 F）",
+      "标志缺失或初查误标（本期无 L/F/D 任一标志记录）"
+    ],
+    "sources": [
+      {
+        "lineage": "checks",
+        "exhaustive": true,
+        "materials": "设备组的初查说明。独立巡检日志按同一个 tag 和 day 记录标志 flag。当日异常可能来自三种互斥机制。若源头有计划限流，应出现 L 且无 F 或 D。若硬件异常跳闸，应出现 F 且无 D 或 L。若下游调度改变，应出现 D 且无 L 或 F。要逐个核查这些标志，不要预设哪种已成立，初查可能误标。",
+        "audit": {
+          "model": "tg-stage1-qwen4",
+          "steps": [
+            {
+              "input_tokens": 776,
+              "output_tokens": 1758,
+              "action": "submit"
+            }
+          ],
+          "followup": {
+            "model": "tg-stage1-qwen4",
+            "steps": [
+              {
+                "input_tokens": 591,
+                "output_tokens": 446,
+                "action": "submit"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "lineage": "recert",
+        "exhaustive": true,
+        "materials": "此前证据仅是初查。新增独立复检由另一班组完成。tag 和 day 同一身份同一业务日。复检 reading 若为 PLAN 则支持有计划限流，同时反驳硬件跳闸和调度改变；若为 TRIP 则支持硬件跳闸、反驳限流和调度改变；若为 ROUTE 则支持调度改变、反驳限流和硬件跳闸。不能预知结果。",
+        "audit": {
+          "model": "tg-stage1-qwen4",
+          "steps": [
+            {
+              "input_tokens": 1192,
+              "output_tokens": 1393,
+              "action": "submit"
+            }
+          ],
+          "followup": {
+            "model": "tg-stage1-qwen4",
+            "steps": [
+              {
+                "input_tokens": 969,
+                "output_tokens": 599,
+                "action": "submit"
+              }
+            ]
+          }
+        }
+      }
+    ],
+    "steps": [
+      {
+        "finding": "yes",
+        "checked": 1,
+        "matched": 1,
+        "material": "86beeb3775ceb68df4f3c76b9edb54a2458a19281ce8892440e7e927aa606958",
+        "probe": {
+          "question": "本期窗口内 tag=A 是否存在 flag=L 的独立巡检日志记录？",
+          "quote": "若源头有计划限流，应出现 L 且无 F 或 D。",
+          "relation": {
+            "table": "T1",
+            "keys": [
+              "tag"
+            ],
+            "day": "day"
+          },
+          "condition": {
+            "field": "flag",
+            "op": "eq",
+            "values": [
+              "L"
+            ]
+          },
+          "expect": [
+            "yes",
+            "no",
+            "no",
+            "no"
+          ]
+        },
+        "round": 1,
+        "contrasts": 3,
+        "after": [
+          "supported",
+          "contradicted",
+          "contradicted",
+          "contradicted"
+        ]
+      },
+      {
+        "finding": "no",
+        "checked": 1,
+        "matched": 0,
+        "material": "86beeb3775ceb68df4f3c76b9edb54a2458a19281ce8892440e7e927aa606958",
+        "probe": {
+          "question": "本期窗口内 tag=A 是否存在 flag=F 的独立巡检日志记录？",
+          "quote": "若硬件异常跳闸，应出现 F 且无 D 或 L。",
+          "relation": {
+            "table": "T1",
+            "keys": [
+              "tag"
+            ],
+            "day": "day"
+          },
+          "condition": {
+            "field": "flag",
+            "op": "eq",
+            "values": [
+              "F"
+            ]
+          },
+          "expect": [
+            "no",
+            "yes",
+            "no",
+            "no"
+          ]
+        },
+        "round": 1,
+        "contrasts": 0,
+        "after": [
+          "supported",
+          "contradicted",
+          "contradicted",
+          "contradicted"
+        ]
+      },
+      {
+        "finding": "no",
+        "checked": 1,
+        "matched": 0,
+        "material": "86beeb3775ceb68df4f3c76b9edb54a2458a19281ce8892440e7e927aa606958",
+        "probe": {
+          "question": "本期窗口内 tag=A 是否存在 flag=D 的独立巡检日志记录？",
+          "quote": "若下游调度改变，应出现 D 且无 L 或 F。",
+          "relation": {
+            "table": "T1",
+            "keys": [
+              "tag"
+            ],
+            "day": "day"
+          },
+          "condition": {
+            "field": "flag",
+            "op": "eq",
+            "values": [
+              "D"
+            ]
+          },
+          "expect": [
+            "no",
+            "no",
+            "yes",
+            "no"
+          ]
+        },
+        "round": 1,
+        "contrasts": 0,
+        "after": [
+          "supported",
+          "contradicted",
+          "contradicted",
+          "contradicted"
+        ]
+      },
+      {
+        "finding": "no",
+        "checked": 1,
+        "matched": 0,
+        "material": "86beeb3775ceb68df4f3c76b9edb54a2458a19281ce8892440e7e927aa606958",
+        "probe": {
+          "question": "本期窗口内 tag=A 是否存在 flag 取值不属于 L、F、D 任一者的记录？",
+          "quote": "要逐个核查这些标志，不要预设哪种已成立，初查可能误标。",
+          "relation": {
+            "table": "T1",
+            "keys": [
+              "tag"
+            ],
+            "day": "day"
+          },
+          "condition": {
+            "field": "flag",
+            "op": "not_in",
+            "values": [
+              "L",
+              "F",
+              "D"
+            ]
+          },
+          "expect": [
+            "no",
+            "no",
+            "no",
+            "yes"
+          ]
+        },
+        "round": 1,
+        "contrasts": 0,
+        "after": [
+          "supported",
+          "contradicted",
+          "contradicted",
+          "contradicted"
+        ]
+      },
+      {
+        "finding": "no",
+        "checked": 1,
+        "matched": 0,
+        "material": "a694d16481e2e1af9f691ef1c64b7a151ab6ad1fd5dda0ac83140cfe85c88a99",
+        "probe": {
+          "question": "本期该对象在 recert 表 2026-09-02 的复检 reading 是否记为 PLAN？",
+          "quote": "复检 reading 若为 PLAN 则支持有计划限流，同时反驳硬件跳闸和调度改变",
+          "relation": {
+            "table": "T1",
+            "keys": [
+              "tag"
+            ],
+            "day": "day"
+          },
+          "condition": {
+            "field": "reading",
+            "op": "eq",
+            "values": [
+              "PLAN"
+            ]
+          },
+          "expect": [
+            "yes",
+            "no",
+            "no",
+            "no"
+          ]
+        },
+        "round": 2,
+        "contrasts": 0,
+        "after": [
+          "conflict",
+          "conflict",
+          "conflict",
+          "conflict"
+        ]
+      },
+      {
+        "finding": "yes",
+        "checked": 1,
+        "matched": 1,
+        "material": "a694d16481e2e1af9f691ef1c64b7a151ab6ad1fd5dda0ac83140cfe85c88a99",
+        "probe": {
+          "question": "本期该对象在 recert 表 2026-09-02 的复检 reading 是否记为 TRIP？",
+          "quote": "若为 TRIP 则支持硬件跳闸、反驳限流和调度改变",
+          "relation": {
+            "table": "T1",
+            "keys": [
+              "tag"
+            ],
+            "day": "day"
+          },
+          "condition": {
+            "field": "reading",
+            "op": "eq",
+            "values": [
+              "TRIP"
+            ]
+          },
+          "expect": [
+            "no",
+            "yes",
+            "no",
+            "no"
+          ]
+        },
+        "round": 2,
+        "contrasts": 3,
+        "after": [
+          "conflict",
+          "conflict",
+          "contradicted",
+          "contradicted"
+        ]
+      },
+      {
+        "finding": "no",
+        "checked": 1,
+        "matched": 0,
+        "material": "a694d16481e2e1af9f691ef1c64b7a151ab6ad1fd5dda0ac83140cfe85c88a99",
+        "probe": {
+          "question": "本期该对象在 recert 表 2026-09-02 的复检 reading 是否记为 ROUTE？",
+          "quote": "若为 ROUTE 则支持调度改变、反驳限流和硬件跳闸",
+          "relation": {
+            "table": "T1",
+            "keys": [
+              "tag"
+            ],
+            "day": "day"
+          },
+          "condition": {
+            "field": "reading",
+            "op": "eq",
+            "values": [
+              "ROUTE"
+            ]
+          },
+          "expect": [
+            "no",
+            "no",
+            "yes",
+            "no"
+          ]
+        },
+        "round": 2,
+        "contrasts": 0,
+        "after": [
+          "conflict",
+          "conflict",
+          "contradicted",
+          "contradicted"
+        ]
+      },
+      {
+        "finding": "no",
+        "checked": 1,
+        "matched": 0,
+        "material": "a694d16481e2e1af9f691ef1c64b7a151ab6ad1fd5dda0ac83140cfe85c88a99",
+        "probe": {
+          "question": "本期该对象在 recert 表 2026-09-02 是否存在 reading 不属于 PLAN/TRIP/ROUTE 任一取值的记录？",
+          "quote": "若为 ROUTE 则支持调度改变、反驳限流和硬件跳闸",
+          "relation": {
+            "table": "T1",
+            "keys": [
+              "tag"
+            ],
+            "day": "day"
+          },
+          "condition": {
+            "field": "reading",
+            "op": "not_in",
+            "values": [
+              "PLAN",
+              "TRIP",
+              "ROUTE"
+            ]
+          },
+          "expect": [
+            "no",
+            "no",
+            "no",
+            "yes"
+          ]
+        },
+        "round": 2,
+        "contrasts": 0,
+        "after": [
+          "conflict",
+          "conflict",
+          "contradicted",
+          "contradicted"
+        ]
+      }
+    ],
+    "next": "flag=L 的那条巡检日志记录，与 recert 表中 2026-09-02 记为 TRIP 的复检记录，是否指向同一对象且落在同一时间窗（两者的时间戳是否一致，抑或分属不同窗口/不同表来源）？"
+  },
+  "correction": {
+    "id": "647e9460ba284ed28baaa9648d6652ae",
+    "audit": {
+      "model": "tg-stage1-qwen4",
+      "steps": [
+        {
+          "input_tokens": 1155,
+          "output_tokens": 981,
+          "action": "repair",
+          "reason": "每个条件必须写成 {\"all\":[原子,...]} 或 {\"any\":[{\"all\":[原子]},...]}，无限制写 null。"
+        },
+        {
+          "input_tokens": 1594,
+          "output_tokens": 530,
+          "action": "submit"
+        }
+      ]
+    },
+    "changed": {
+      "meaning": "留用强度占比（修订口径）：分子为正式且留用记录的功率和，分母为正式上报记录的功率和，按百分数显示；非正式的上报不再计入分母，该调整适用于历史期间",
+      "quote": "收到口径修订决定，分母只纳入正式的上报功率，不再包含非正式的上报。",
+      "population": [],
+      "left": {
+        "op": "sum",
+        "field": "power",
+        "where": [
+          [
+            {
+              "field": "formal",
+              "op": "eq",
+              "values": [
+                "Y"
+              ]
+            },
+            {
+              "field": "kept",
+              "op": "eq",
+              "values": [
+                "Y"
+              ]
+            }
+          ]
+        ]
+      },
+      "right": {
+        "op": "sum",
+        "field": "power",
+        "where": [
+          [
+            {
+              "field": "formal",
+              "op": "eq",
+              "values": [
+                "Y"
+              ]
+            }
+          ]
+        ]
+      }
+    },
+    "impact": 16,
+    "refused_binding_status": 403
+  },
+  "coverage": {
+    "gap": {
+      "code": "population_gap",
+      "message": "应报日、应报键与实收键未能逐一对应。未把缺报算作零。",
+      "proof": {
+        "expected": 8,
+        "observed": 6,
+        "differences": {
+          "uncovered_days": 0,
+          "missing": 2,
+          "extra": 0,
+          "duplicates": 0,
+          "duplicate_obligations": 0
+        },
+        "keys": "57b6396e39b14065400a21d908369db0f9e9e26de05ad73d97ff8f0c36da6adb",
+        "complete": false
+      },
+      "examples": {
+        "missing": [
+          [
+            "2026-09-01",
+            "B"
+          ],
+          [
+            "2026-09-02",
+            "B"
+          ]
+        ]
+      }
+    },
+    "zero": "0",
+    "repaired": "2/3"
+  },
+  "count": {
+    "id": "65aa23711bd4409fae1d260a8766b242",
+    "hash": "da04221cbc845676ef3b7be94b6b6c362474d469aec90cf2665fb9b10516a562",
+    "version": 1,
+    "question": "2026年11月2日的可入库份数和2026年11月1日相比，变化来自哪里？",
+    "points": {
+      "target": {
+        "id": "b60f95677ee54c90805e3e4d1c1e706a",
+        "value": "3",
+        "inputs": {
+          "left": "3"
+        },
+        "counts": {
+          "left": 3
+        }
+      },
+      "reference": {
+        "id": "0af0ab6541cf448cb503a69ec35706db",
+        "value": "2",
+        "inputs": {
+          "left": "2"
+        },
+        "counts": {
+          "left": 2
+        }
+      }
+    },
+    "delta": "1",
+    "unit": "份",
+    "audit": [
+      {
+        "model": "tg-stage1-qwen4",
+        "steps": [
+          {
+            "input_tokens": 741,
+            "output_tokens": 1231,
+            "action": "repair",
+            "reason": "('clauses', 1, 'group') Extra inputs are not permitted"
+          },
+          {
+            "input_tokens": 953,
+            "output_tokens": 558,
+            "action": "submit"
+          }
+        ]
+      },
+      {
+        "model": "tg-stage1-qwen4",
+        "steps": [
+          {
+            "input_tokens": 757,
+            "output_tokens": 483,
+            "action": "submit"
+          }
+        ]
+      }
+    ],
+    "summary": [
+      "可入库份数",
+      "可入库份数：登记记录中 flag 为 G 且 depth 不小于 5 的记录条数，按业务日 logged 归属，可按架位 shelf 拆分",
+      "本期 2026-11-02 至 2026-11-03（不含）",
+      "对照 2026-11-01 至 2026-11-02（不含）",
+      "无额外筛选",
+      "分析变化贡献，在可证明的分区中自动选轴"
+    ],
+    "parts": [
+      {
+        "labels": [
+          "P"
+        ],
+        "base": "1",
+        "target": "2",
+        "net": "1"
+      },
+      {
+        "labels": [
+          "Q"
+        ],
+        "base": "1",
+        "target": "1",
+        "net": "0"
+      }
+    ],
+    "method": "additive/1",
+    "axis": {
+      "selected": "d_0fc3b09a30484c6c",
+      "candidates": [
+        {
+          "axis": "d_0fc3b09a30484c6c",
+          "label": "架位",
+          "members": 2,
+          "concentration": "1",
+          "method": "additive/1"
+        }
+      ],
+      "rejected": [],
+      "criterion": "两期均可还原，按最大成员占绝对贡献总量的比例排序，仅用作调查线索。"
+    },
+    "learning": {
+      "model": "tg-stage1-qwen4",
+      "steps": [
+        {
+          "input_tokens": 1002,
+          "output_tokens": 698,
+          "action": "submit"
+        }
+      ]
+    },
+    "rule": {
+      "name": "可入库份数",
+      "unit": "份",
+      "fact": {
+        "table": "T1",
+        "keys": [
+          "slip"
+        ],
+        "day": "logged"
+      },
+      "roster": {
+        "table": "T2",
+        "keys": [
+          "code"
+        ],
+        "day": "due"
+      },
+      "axes": {
+        "shelf": "架位"
+      },
+      "variants": [
+        {
+          "meaning": "可入库份数：登记记录中 flag 为 G 且 depth 不小于 5 的记录条数，按业务日 logged 归属，可按架位 shelf 拆分",
+          "quote": "可入库份数按同时满足 flag 为 G 且 depth 不小于 5 的登记记录计数。",
+          "population": [],
+          "left": {
+            "op": "count",
+            "field": null,
+            "where": [
+              [
+                {
+                  "field": "flag",
+                  "op": "eq",
+                  "values": [
+                    "G"
+                  ]
+                },
+                {
+                  "field": "depth",
+                  "op": "ge",
+                  "values": [
+                    5
+                  ]
+                }
+              ]
+            ]
+          },
+          "right": null
+        }
+      ],
+      "question": "",
+      "unresolved": []
+    },
+    "trial": "5",
+    "probe": {
+      "id": "1b4ec49a3c144874b069b3a6d399d430",
+      "focus": {
+        "axis": "架位",
+        "member": "P",
+        "net": "1",
+        "unit": "份",
+        "keys": [
+          "slip"
+        ],
+        "subject": [
+          "b"
+        ],
+        "window": {
+          "start": "2026-11-02",
+          "end": "2026-11-03",
+          "from": "2026-11-02T00:00:00+08:00",
+          "until": "2026-11-03T00:00:00+08:00",
+          "zone": "Asia/Shanghai",
+          "seconds": 86400,
+          "closed": null,
+          "days": 1
+        },
+        "included": {
+          "target": "1",
+          "reference": "0"
+        },
+        "limit": "按组内两期均可追溯对象对总体原值的计入变化选择线索，调查只及该对象、本期。分组贡献不是原因。"
+      },
+      "hypotheses": [
+        "人工纠偏改判：P 架位该 slip 在 2026-11-02 由人工纠偏新增/改判出一条 flag=G 且 depth≥5 的记录",
+        "自动修订改判：系统自动修订把该 slip 记录改判为可入库，从而计入 P 架位",
+        "无复核直接登记：该 slip 记录未经复核即按登记原值计入"
+      ],
+      "rounds": [
+        {
+          "model": "tg-stage1-qwen4",
+          "steps": [
+            {
+              "input_tokens": 724,
+              "output_tokens": 3200,
+              "action": "repair",
+              "reason": "请只输出一个独立 JSON 对象，前后不写解释。每次只发一个请求，等候工具回执再继续。"
+            },
+            {
+              "input_tokens": 788,
+              "output_tokens": 1622,
+              "action": "submit"
+            }
+          ],
+          "followup": {
+            "model": "tg-stage1-qwen4",
+            "steps": [
+              {
+                "input_tokens": 580,
+                "output_tokens": 346,
+                "action": "submit"
+              }
+            ]
+          }
+        }
+      ],
+      "after": [
+        [
+          "supported",
+          "contradicted",
+          "contradicted"
+        ],
+        [
+          "supported",
+          "contradicted",
+          "contradicted"
+        ],
+        [
+          "supported",
+          "contradicted",
+          "contradicted"
+        ]
+      ],
+      "snapshotPinned": true
+    },
+    "revision": {
+      "study": "431b1645b24343f588cb0948b476e07e",
+      "audit": {
+        "model": "tg-stage1-qwen4",
+        "steps": [
+          {
+            "input_tokens": 1292,
+            "output_tokens": 712,
+            "action": "submit"
+          }
+        ]
+      },
+      "rule": {
+        "meaning": "可入库份数：登记记录中 flag 为 G 且 depth 不小于 7 的记录条数，按业务日 logged 归属，可按架位 shelf 拆分",
+        "quote": "可入库份数应按同时满足 flag 为 G 且 depth 不小于 7 的登记记录计数。",
+        "population": [],
+        "left": {
+          "op": "count",
+          "field": null,
+          "where": [
+            [
+              {
+                "field": "flag",
+                "op": "eq",
+                "values": [
+                  "G"
+                ]
+              },
+              {
+                "field": "depth",
+                "op": "ge",
+                "values": [
+                  7
+                ]
+              }
+            ]
+          ]
+        },
+        "right": null
+      },
+      "difference": [
+        {
+          "key": [
+            "2026-11-02",
+            "b"
+          ],
+          "inclusion": [
+            {
+              "scope": true,
+              "left": false,
+              "values": {
+                "left": "0"
+              }
+            },
+            {
+              "scope": true,
+              "left": true,
+              "values": {
+                "left": "1"
+              }
+            }
+          ]
+        }
+      ],
+      "result": {
+        "id": "ee4b922d3f564cd584558de450b47de5",
+        "hash": "fc4bb85aa15ea968ea5875995bf6874b2fdb579efd34c8bf5a6abfce0d43df88",
+        "version": 2,
+        "question": "",
+        "points": {
+          "target": {
+            "id": "e937bc3bed494571975aba687fbaa91a",
+            "value": "2",
+            "inputs": {
+              "left": "2"
+            },
+            "counts": {
+              "left": 2
+            }
+          },
+          "reference": {
+            "id": "978fa7a61f90465eab212241091be07b",
+            "value": "2",
+            "inputs": {
+              "left": "2"
+            },
+            "counts": {
+              "left": 2
+            }
+          }
+        },
+        "delta": "0",
+        "unit": "份"
+      },
+      "originalUnchanged": true
+    }
+  },
+  "finalReview": {
+    "revision": "d00c85d8",
+    "runtime": {
+      "provider": "LM Studio (loopback)",
+      "model": "qwen/qwen4-35b-a3b",
+      "alias": "tg-stage1-qwen4",
+      "context": 24576
+    },
+    "rechecked": [
+      "4cca46f98d3740adb736a98bc89eb43d",
+      "e4581e4ad74141cfa9764bcf56619518",
+      "65aa23711bd4409fae1d260a8766b242"
+    ],
+    "swapped": {
+      "action": "keep question, swap period and reference",
+      "http": 422,
+      "code": "unbound_question"
+    },
+    "investigationChecks": [
+      8,
+      3
+    ],
+    "feedback": {
+      "id": "431b1645b24343f588cb0948b476e07e",
+      "from": {
+        "record": "65aa23711bd4409fae1d260a8766b242",
+        "probe": "1b4ec49a3c144874b069b3a6d399d430"
+      },
+      "leadOutsideQuotableText": true,
+      "domainChangeGuard": "scope_changed (local function check)"
+    }
+  }
+}
