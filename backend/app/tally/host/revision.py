@@ -75,21 +75,18 @@ async def restate(s, p, uid, body):
             and prior.row.id != rel.row.id and rel.head.release_id == rel.row.id,
             "wrong_lineage", "只能沿同一个已修订定义，按当前有效版本独立重述。")
     previous = Request.model_validate(row.body["request"])
-    require(prior.d.program.domains or (not previous.question and not previous.filters),
-            "legacy_scope", "旧版没有可复核的原话逻辑或字段类型，请按当前定义重新提出带条件的问题。")
-    q = previous.model_copy(update={"release_id": rel.row.id, "question": ""})
-    # New request keeps the observed windows and member restrictions. A change of
-    # identity, role label or unit cannot masquerade as a simple rule revision.
+    from ..tsm.identity import restatement
     old, new = prior.d.program, rel.d.program
-    require(prior.d.model.unit == rel.d.model.unit and prior.d.model.format == rel.d.model.format
-            and prior.d.binding.calendar == rel.d.binding.calendar and old.fact == new.fact and
-            old.sources[old.fact.table].source_id == new.sources[new.fact.table].source_id and
-            all(k in rel.d.model.dimensions and prior.d.model.dimensions[k] == rel.d.model.dimensions[k]
-                for k in [*q.groups, *(f.dimension for f in q.filters)]),
-            "non_comparable", "身份、时间、单位或受限角色已变更，请独立提出新问题。")
+    if previous.question:
+        from .intent import check_reading
+        check_reading((row.body.get("plan") or {}).get("context", {}).get("intent"), previous, prior)
+    observed = row.body["analysis"]["options"]["groups"]
+    changes = restatement(prior.d, rel.d, [*observed, *previous.groups, *(f.dimension for f in previous.filters)])
+    q = previous.model_copy(update={"release_id": rel.row.id, "question": "", "groups": observed or previous.groups})
     planned = await service.prepare(s, p, q, purpose="restate")
     origin = {"kind": "restate", "original": uid, "version": prior.row.version,
-              "original_hash": row.fingerprint, "same_batch": old.sources == new.sources}
+              "original_hash": row.fingerprint, "prior_request": previous.wire(), "semantic_changes": changes,
+              "fixed_groups": q.groups, "same_batch": old.sources == new.sources}
     if not body.plan_id:
         return {"plan": records.public_plan(planned.plan, builder=p.at_least("builder")), "origin": origin,
                 "before": old.rule.meaning, "after": new.rule.meaning}

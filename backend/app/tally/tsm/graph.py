@@ -18,6 +18,7 @@ class Program(Contract):
     roster: Relation | None
     sources: dict[Member, TableRef]
     roles: dict[Key, Column]
+    slots: dict[Column, Member] = Field(default_factory=dict, exclude_if=lambda x: not x)
     study: Member
     revision: int
     domains: dict[str, predicates.Domain] = Field(default_factory=dict, exclude_if=lambda x: not x)
@@ -69,21 +70,23 @@ def type_rule(proposal, rule, tables):
     return domains, control
 
 
-def compile_rule(task, index: int, owner: str, *, review=None, readers=()) -> Scoped:
+def compile_rule(task, index: int, owner: str, *, review=None, readers=(), inherited=None) -> Scoped:
     state = task.state
     require(state.get("proposal"), "no_candidate", "请先回答建模问题。")
     proposal = Proposal.model_validate(state["proposal"])
     require(0 <= index < len(proposal.variants), "invalid_choice", "请确认候选版本。")
     rule = proposal.variants[index]
-    roles = {"d_" + digest(col)[:16]: col for col in proposal.axes}
+    domains, control = type_rule(proposal, rule, state["tables"])
+    slots = {col: (inherited or {}).get(col, digest([task.id, task.revision, i]))
+             for i, col in enumerate(sorted(domains))}
+    roles = {"d_" + slots[col][:24]: col for col in proposal.axes}
     dimensions = {k: Dimension(label=proposal.axes[col], entity=k, role=k) for k, col in roles.items()}
     sources = {}
     for rel in (proposal.fact, proposal.roster):
         if rel:
             asset = state["tables"][rel.table]
             sources[rel.table] = TableRef(**{k: asset[k] for k in TableRef.model_fields})
-    domains, control = type_rule(proposal, rule, state["tables"])
-    program = Program(domains=domains, control=control, rule=rule, fact=proposal.fact, roster=proposal.roster, sources=sources,
+    program = Program(slots=slots, domains=domains, control=control, rule=rule, fact=proposal.fact, roster=proposal.roster, sources=sources,
                       roles=roles, study=task.id, revision=task.revision, evidence=review or {})
     ratio = bool(rule.right)
     percent = ratio and proposal.unit == "%"

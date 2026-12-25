@@ -23,6 +23,7 @@ class Decision(Contract):
     index: int = Field(ge=0)
     basis: Label
     independent: bool
+    continuity: dict[str, str | None] | None = None
     readers: list[Member] = Field(default_factory=list, max_length=500)
 
 
@@ -75,7 +76,7 @@ async def trial(s, p, uid, body):
             differences.append({"key": list(key), "inclusion": by_variant})
     prior = results.pop() if old is not None and defs[-1] is old else None
     feedback = {"period": period.wire(), "results": results, "different": len(differences),
-                "prior": prior, "changed_batch_or_mapping": bool(old and not prior),
+                "prior": prior, "previous_fields": {k: v.kind for k, v in old.program.domains.items()} if old else {}, "changed_batch_or_mapping": bool(old and not prior),
                 "examples": differences[:8]}
     from ..editions import active
     trial = {"method": active("observation", True)["fingerprint"], "feedback": feedback, "receipts": receipts, "vector": vector, "rule": digest(state["proposal"])}
@@ -100,13 +101,17 @@ async def decide(s, p, uid, body, *, preview=False):
                 "pins": {k: digest([v["snapshot"], v["sha"], v["source"]]) for k, v in vector.items()},
                 "location": state["locations"][body.index], "feedback": trial["feedback"],
                 "receipts": digest(trial["receipts"]), "actor": p.username or "工作区"}
+    inherited = {}
     owner = p.username or "工作区"
     if state.get("previous"):
         old = (await authorize(s, p, state["previous"])).d
+        from ..tsm.identity import inherit
+        inherited = inherit(old.program, results[body.index]["types"], body.continuity)
+        evidence["continuity"] = body.continuity
         owner = old.model.owner
         evidence["investigation"] = state.get("feedback")
         evidence["previous"] = state["previous"]
-    d = compile_rule(task, body.index, owner, review=evidence, readers=body.readers)
+    d = compile_rule(task, body.index, owner, review=evidence, readers=body.readers, inherited=inherited)
     if state.get("zone"):
         d.binding.calendar = Calendar(zone=state["zone"])
     if preview:

@@ -25,7 +25,7 @@ class Domain(Contract):
                      "boolean": type(raw) is bool, "date": type(raw) in (date, str)}[family],
                     "physical_type", f"实收类型不符合 {self.physical}，请核对列类型和精度。")
         if self.kind == "number":
-            require(type(raw) in (int, str, Decimal) and "/" not in str(raw),
+            require(type(raw) in (int, str, Decimal) and (literal or "/" not in str(raw)),
                     "numeric_type", "精确数值仅接受整数、十进制文本或精确小数。")
             return number(raw)
         if self.kind == "date":

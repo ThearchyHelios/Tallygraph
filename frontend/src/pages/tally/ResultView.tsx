@@ -245,6 +245,8 @@ function Revision({ result, builder, onDone }: {result: Result; builder: boolean
       {preview && <>
         <p>原定义　{preview.before}</p>
         <p>当前定义　{preview.after}</p>
+        <p>{preview.origin.semantic_changes?.length ? '定义变化项　' + preview.origin.semantic_changes.join('、') : '可执行业务含义未变'}
+          {preview.origin.fixed_groups?.length ? ' · 沿用原分析轴' : ''}</p>
         <p>{preview.origin.same_batch ? '原来源批次一致' : '同时发生来源变化，不能单独归于规则'}</p>
         <Raw title="核对新定义下的独立请求" data={preview.plan} />
       </>}

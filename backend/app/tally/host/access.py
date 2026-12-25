@@ -89,7 +89,8 @@ class Release:
     def context(self) -> Json:
         return {"release_id": self.row.id, "manifest": self.row.fingerprint, "version": self.row.version,
                 "generation": self.head.generation, "model_revision": self.row.manifest["model_revision"],
-                "binding_revision": self.row.manifest["binding_revision"], "disabled": self.head.disabled}
+                "binding_revision": self.row.manifest["binding_revision"],
+                "evidence_revision": self.row.manifest.get("evidence_revision"), "disabled": self.head.disabled}
 
 
 async def authorize(s: AsyncSession, p: Principal, release_id: str, *, purpose: str | None = None,

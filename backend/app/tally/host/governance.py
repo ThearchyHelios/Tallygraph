@@ -102,7 +102,16 @@ async def impact(s: AsyncSession, d: Definition, p: Principal) -> Json:
     if not paths:
         risk = "republish"
     checked = await validate_bindings(s, d, p)
-    return {"family": key, "previous": head.release_id if head else None, "generation": head.generation if head else 0,
+    identities = {}
+    if isinstance(d, graph.Scoped):
+        from ..tsm.identity import projections
+        before = projections(definition(old), old.manifest["contracts"]) if old else {}
+        after = projections(d, checked)
+        identities = {k: digest(v) for k, v in after.items()}
+        paths = _changes(before, after)
+        if old:
+            risk = next((k for k in after if before[k] != after[k]), "republish")
+    return {"identities": identities, "family": key, "previous": head.release_id if head else None, "generation": head.generation if head else 0,
             "risk": risk, "changed": paths, "preserved_records": count, "pinned_watches": watches,
             "contracts": checked, "definition_hash": digest(d.wire())}
 
@@ -112,14 +121,17 @@ async def submit(s: AsyncSession, d: Definition, p: Principal, *, expected: str 
     require(report["previous"] == expected, "stale_head", "当前生效版本已改变，请重新预览影响。", status=409)
     old = (await s.get(TallyRelease, expected)).manifest if expected else {}
     data = d.wire()
+    same_model = old.get("definition", {}).get("model") == data["model"]
+    same_binding = (old.get("definition", {}).get("binding") == data["binding"]
+                    and old.get("contracts") == report["contracts"])
+    if isinstance(d, graph.Scoped):
+        previous = old.get("identities", {})
+        same_model = previous.get("definition") == report["identities"]["definition"]
+        same_binding = previous.get("binding") == report["identities"]["binding"]
     row = TallyDraft(**signer(p), family=family(d), previous_id=expected, definition=data, impact=report,
                      fingerprint=digest(data),
-                     model_revision=old["model_revision"] if old.get("definition", {}).get("model") == data["model"]
-                     and old["definition"].get("program") == data.get("program")
-                     else new_id(),
-                     binding_revision=old["binding_revision"]
-                     if old.get("definition", {}).get("binding") == data["binding"]
-                     and old["contracts"] == report["contracts"] else new_id())
+                     model_revision=old["model_revision"] if same_model else new_id(),
+                     binding_revision=old["binding_revision"] if same_binding else new_id())
     s.add(row)
     await s.commit()
     return row
@@ -173,6 +185,11 @@ async def publish(s: AsyncSession, p: Principal, draft_id: str) -> Release:
                     "model_revision": draft.model_revision, "binding_revision": draft.binding_revision,
                     "definition": draft.definition, "contracts": checked, "approvals": history,
                     "previous": draft.previous_id, "published_by": signer(p)}
+        if isinstance(d, graph.Scoped):
+            from ..tsm.identity import projections
+            ids = {k: digest(v) for k, v in projections(d, checked).items()}
+            require(ids == draft.impact.get("identities"), "identity_drift", "语义或映射已变更，请重新预览。")
+            manifest.update(identities=ids, evidence_revision=digest([ids["evidence"], history]))
         release = TallyRelease(**signer(p), id=uid, family=draft.family, space_id=d.binding.space_id,
                                object_id=d.model.object_id, binding_key=d.binding.key, version=version,
                                manifest=manifest, fingerprint=digest(manifest), draft_id=draft_id)

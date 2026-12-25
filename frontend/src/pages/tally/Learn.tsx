@@ -155,7 +155,11 @@ function Trial({ item, update, review }: {item: Data; update: (v: Data) => void;
   const path = '/learning/' + item.id
   const { revision } = item
   const f = item.trial?.feedback
-  const decision = { revision, basis, independent, readers: readers.split(',').map(v => v.trim()).filter(Boolean), index }
+  const [matches, match] = useState<Record<string, string>>({})
+  const previous = f?.previous_fields || {}
+  const continuity = item.previous ? Object.fromEntries(Object.keys(f?.results[index]?.types || {}).map(k =>
+    [k, (matches[k] ?? (Object.hasOwn(previous, k) ? k : '')) || null])) : undefined
+  const decision = { revision, basis, independent, continuity, readers: readers.split(',').map(v => v.trim()).filter(Boolean), index }
   const run = () => job.run(async () => update(await send<Data>(path + '/trial', { revision, period: start ? {start, end} : null })))
   return <div className="tg-stack">
     <div className="tg-line">
@@ -181,9 +185,17 @@ function Trial({ item, update, review }: {item: Data; update: (v: Data) => void;
         (i === f.results.length ? '原发布' : '解释' + (i + 1)) + ' ' + (x?.scope ? (x.left ? '第一项计入' : '第一项排除') +
           (x.right === undefined ? '' : x.right ? '，分母计入' : '，分母排除') : '未计入或待核')).join(' / ')}</p>)}
       {!item.proposal.unresolved.length && !f.results[index].issue && <div className="tg-stack" onChange={() => preview(undefined)}>
+        {continuity && <fieldset><legend>逐项确认沿用的业务身份</legend>
+          <p>仅当含义、日期或对象身份、成员编码规则延续时选择原字段。即使同名，含义改变也要选择新含义。应报名册的键按顺序一一对应。</p>
+          {Object.entries(continuity).map(([k, v]) => <Field key={k} label={k + ' · ' + f.results[index].types[k].kind}>
+            <select value={v || ''} onChange={e => { match({...matches, [k]: e.target.value}); affirm(false) }}>
+              <option value="">新含义</option>
+              {Object.keys(previous).map(old => <option key={old} value={old}>{old} · {previous[old]}</option>)}
+            </select></Field>)}
+        </fieldset>}
         <Field label="选择依据与同批数据的确认说明"><input className="field" maxLength={180} value={basis} onChange={e => explain(e.target.value)} /></Field>
         <Field label="开放给这些用户名（逗号分隔，默认仅搭建者和管理员）"><input className="field" value={readers} onChange={e => allow(e.target.value)} /></Field>
-        <label><input type="checkbox" checked={independent} onChange={e => affirm(e.target.checked)} /> 我已核对字段类型及转换、总体与各项计入规则、业务日期与范围。应报清单来自独立依据，与明细属于同一批次。</label>
+        <label><input type="checkbox" checked={independent} onChange={e => affirm(e.target.checked)} /> 我已核对业务身份及成员等价关系、字段类型及转换、总体与各项计入规则、业务日期与范围。应报清单来自独立依据，与明细属于同一批次。</label>
         {impact && <><p>预计保留 {impact.preserved_records} 份历史记录。变动项　{impact.changed.join('、')}</p>
           <Raw title="查看绑定与影响范围" data={impact} /></>}
         <button className="btn" disabled={job.busy || !basis.trim() || !independent} onClick={() => job.run(async () => {
