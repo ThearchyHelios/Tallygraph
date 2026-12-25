@@ -8,7 +8,9 @@
 
 ## 当前开发依据
 
-[第一阶段交付与自审记录](core/phase-1-delivery.md) · [隔离环境的运行证据摘录](core/phase-1-evidence.json)
+**第一阶段首次验收未通过，修正后待复验。** [验收修正记录](core/phase-1-corrections.md) · [复验运行证据](core/phase-1-correction-evidence.json)
+
+[首次交付与自审记录](core/phase-1-delivery.md) · [隔离环境的运行证据摘录](core/phase-1-evidence.json)
 
 **已批准的核心纠偏**以[核心技术设计与重构实施方案](core/implementation.md)与[核心架构复审](core/review.md)为准。两份文档保留评审时的措辞，引用按受审版本定位。本阶段从 `70a19e98` 开始，实施技术方案 7.1–7.3 的五个增量。完成后须独立评审再进入第二阶段。
 
