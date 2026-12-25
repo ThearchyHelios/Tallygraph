@@ -68,6 +68,7 @@ export type Result = {
   id: string; kind: string; request: Query; action_id: string; created_at: string; expires_at: string; actor: string
   release: Release; owned: boolean; fingerprint: string; run_id?: string; observations: Record<string, Point>
   analysis?: Analysis; plan?: Plan; tier?: string; notices: Data[]; origin?: Data
+  excluded_corrections?: { id: string; reason: string }[]
   investigation?: Data; version_analysis?: Data; report?: Data; parents: string[]
   replay?: { available: boolean; edition?: string; fingerprint?: string; manifest?: Data }
   validity?: { state: 'original' | 'partial' | 'changed'; invalidated: Cap[]; remaining: Cap[] }

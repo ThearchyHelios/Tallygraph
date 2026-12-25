@@ -1,6 +1,6 @@
 import { Probe } from './Probe'
 import { SemanticQuestion } from './Ask'
-import { useState } from 'react'
+import { Fragment, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { CheckCircle2, ChevronRight, FileCheck2, ListRestart, RotateCcw, ShieldCheck } from 'lucide-react'
 import { actionKey, change, fmt, metric, operations, refKinds, send, short, stamp, tiers, useJob,
@@ -120,11 +120,57 @@ const reviewLabels: Record<string, string> = {
   rules: '两端规则', common_domain: '共同域', sources: '原始依据',
 }
 
+const levelLabels = {
+  text: '原话可读', intent: '自然语言意图重建', request: '确认的结构化请求',
+  plan: '执行计划', analysis: '结果及声明', issuance: '出具等级及依据',
+}
+const levelStatus = {
+  verified: '已核验', limited: '受限', unavailable: '无法核验', not_applicable: '不适用',
+}
+type Level = { status: keyof typeof levelStatus; reason: string }
+type Verification = {
+  id: string; verified: boolean; scope: string; edition: string; checks?: string[]
+  levels?: Partial<Record<keyof typeof levelLabels, Level>>
+}
+
+function reviewScope(scope: string, kind: string) {
+  if (scope === 'fixed_projection') return '已核对报告与原始声明的对应关系'
+  if (scope === 'points_and_methods') return '已核对报告引用的原件与计算方法'
+  if (kind === 'observation') return '已核对观测的查询坐标、原始数值和覆盖范围'
+  return '已核对保留的原始材料及计算结果'
+}
+
+function Review({ checked, result }: { checked: Verification; result: Result }) {
+  if (checked.id !== result.id || checked.verified !== true) {
+    return <p role="alert" className="tg-note">未能确认这份原件的核验结果。</p>
+  }
+  return <div role="status" className="tg-stack">
+    {result.analysis ? <>
+      <p>分项核验 · {checked.edition}　未重新查询业务源。</p>
+      <dl className="tg-grid-list">
+        {(Object.keys(levelLabels) as (keyof typeof levelLabels)[]).map(key => {
+          const level = checked.levels?.[key]
+          const status = level?.status
+          return <Fragment key={key}>
+            <dt>{levelLabels[key]}</dt>
+            <dd>{status && levelStatus[status] && level?.reason
+              ? <><strong className={status === 'verified' ? 'tg-positive' : status === 'not_applicable' ? '' : 'tg-warn'}>
+                {levelStatus[status]}</strong>　{level.reason}</>
+              : '未返回该项核验结果'}</dd>
+          </Fragment>
+        })}
+      </dl>
+    </> : <p className="tg-positive"><CheckCircle2 size={14} aria-hidden /> {reviewScope(checked.scope, result.kind)}
+      {' '}{checked.edition}。未重新查询业务源。</p>}
+    {!!checked.checks?.length && <p className="tg-meta">{checked.checks.map(k => reviewLabels[k] || k).join(' · ')}</p>}
+  </div>
+}
+
 export function ResultView({ result, builder, onDone, onRefresh }: {
   result: Result; builder: boolean; onDone: Done; onRefresh: () => void
 }) {
   const verify = useJob()
-  const [checked, setChecked] = useState<Data>()
+  const [checked, setChecked] = useState<Verification>()
   const r = result.release
   const points = Object.values(result.observations)
   const enabled = r.active && !r.paused && !result.notices.some(n => n.kind !== 'reviewed')
@@ -134,25 +180,32 @@ export function ResultView({ result, builder, onDone, onRefresh }: {
       <div className="tg-line">
         <div><div className="tg-meta">{r.basis} · v{r.version} · {stamp(result.created_at)}</div>
           <h2>{r.name}</h2></div>
-        {result.tier && <span className={'tg-pill ' + (result.tier === 'formal' ? 'good' : 'caution')}>{tiers[result.tier]}</span>}
+        {result.tier && <span className={'tg-pill ' + (result.tier === 'formal' ? 'good' : 'caution')}>
+          {result.tier === 'formal' ? '正式出具' : tiers[result.tier]}</span>}
         <div className="tg-actions">
           {result.analysis && <Link className="btn btn-xs btn-ghost" to={'/tally?from=' + result.id}><RotateCcw size={13} aria-hidden /> 修改条件</Link>}
           <button type="button" className="btn btn-xs btn-ghost" disabled={verify.busy || result.replay?.available === false}
-            onClick={() => void verify.run(async () => setChecked(await send<Data>('/records/' + result.id + '/verify')))}>
+            onClick={() => void verify.run(async () => {
+              setChecked(undefined)
+              setChecked(await send<Verification>('/records/' + result.id + '/verify'))
+            })}>
             <ShieldCheck size={14} aria-hidden /> 核验原件
           </button>
         </div>
       </div>
       {result.replay?.available === false && <p className="tg-note">当前环境缺少原版方法或依赖，仍可查看封存的原件。</p>}
+      {result.excluded_corrections?.map(entry => <p className="tg-warn" key={entry.id}>
+        <strong>已排除的历史更正</strong>　{entry.reason}　事件编号 <code>{entry.id}</code>
+      </p>)}
       {result.notices.map((n: Data) => <p className="tg-note" key={n.id}>
         {n.kind === 'reviewed' ? '人工复核' : n.kind === 'corrected' ? '已被更正' : '已撤回'} · {n.reason}
         {n.details.operations?.length > 0 && <> · 涉及 {n.details.operations.map((x: string) => operations[x]).join('、')}</>}
         {n.details.replacement && <Link className="tg-link" to={'/tally/records/' + n.details.replacement}>查看更正</Link>}
       </p>)}
       {result.analysis && result.validity?.state === 'partial' && <Retained result={result} onDone={onDone} />}
-      {checked && <p className="tg-positive" role="status"><CheckCircle2 size={14} aria-hidden /> {checked.scope === 'fixed_projection'
-        ? '已核对报告与原始声明的对应关系' : '已核对保留的原始材料及计算结果'} {checked.edition}。未重新查询业务源。</p>}
-      {checked && checked.checks?.length > 0 && <p className="tg-meta">{checked.checks.map((k: string) => reviewLabels[k] || k).join(' · ')}</p>}
+      {!r.learned && (result.analysis || raw) && result.request?.question &&
+        <p style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>原话　{result.request.question}</p>}
+      {checked && !verify.error && <Review checked={checked} result={result} />}
       <ErrorLine message={verify.error} />
       {(result.analysis || raw) && <Summary result={result} />}
     </section>
@@ -180,8 +233,8 @@ export function ResultView({ result, builder, onDone, onRefresh }: {
       {ep.axis_search.rejected.map((x: Data) => <p key={x.axis}>{x.label} · {x.reason}</p>)}
     </section>)}
     {r.learned && builder && (result.analysis?.views.C06 || result.analysis?.views.C05) &&
-      <Probe key={result.id} uid={result.id} enabled={enabled} />}
-    {r.learned && result.analysis && <Revision key={result.id} result={result} builder={builder} onDone={onDone} />}
+      <Probe key={`probe:${result.id}`} uid={result.id} enabled={enabled} />}
+    {r.learned && result.analysis && <Revision key={`revision:${result.id}`} result={result} builder={builder} onDone={onDone} />}
     {r.learned && r.active && result.analysis && enabled && <SemanticQuestion releases={[r]} previous={result.id} onDone={onDone} />}
     {result.analysis && result.owned && enabled && <Followup result={result} onDone={onDone} />}
     {(result.analysis || raw) && enabled && <Inquiry result={result} onDone={onDone} />}

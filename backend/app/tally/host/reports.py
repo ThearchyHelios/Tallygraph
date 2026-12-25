@@ -16,7 +16,7 @@ from app.engine.issuance import decide_tier
 from .. import editions
 from ..contracts import Contract, Json, Label, Member, Operation, Refusal, digest, require
 from ..tae.analysis import claim
-from . import actions, investigation, records, service, versions
+from . import actions, correction, investigation, records, service, versions
 from .access import authorize, event, identity, resolve_person, signer
 
 EDITION = "tally.report/1"
@@ -119,7 +119,7 @@ async def issue(s: AsyncSession, p: Principal, q: Issue, *, active_run: str | No
             row = graph[uid]
             require(row.release_id == first.release_id and row.kind in VERIFIERS and row.actor_id == identity(p),
                     "incompatible_point", "请使用同一发布下本人生成的分析、调查或跨版结果。")
-            require(not any(n["kind"] != "reviewed" for n in await records.notices(s, graph)),
+            require(not any(n["kind"] != "reviewed" for n in await records.notices(s, graph, p=p)),
                     "withdrawn", "所选结果已经更正或撤回，不能签发。")
             for rid in {r.release_id for r in graph.values()}:
                 await authorize(s, p, rid, purpose="report", historical=True)
@@ -155,25 +155,7 @@ async def verify(s: AsyncSession, p: Principal, uid: str) -> Json:
             "method_fingerprint": root.body["method_manifest"]["fingerprint"],
             "checks": ["identity", "points", "claims", "limits", "issuance"] + (["sources"] if owned else []),
             "scope": "points_and_methods" if owned else "fixed_projection", "notices": [
-                n["kind"] for n in await records.notices(s, graph) if n["kind"] != "reviewed"]}
-
-
-def coordinates(row: TallyRecord, graph: dict[str, TallyRecord]) -> Json:
-    """A correction must be about the same subject. Content and approved revision may change."""
-    if row.kind == "report":
-        return {"panels": [coordinates(graph[k], graph) for k in row.parents]}
-    if row.kind == "version":
-        return {"mode": row.body["request"]["mode"],
-                "points": [coordinates(graph[k], graph) for k in row.parents]}
-    q = row.body["request"]
-    if row.kind == "investigation":
-        return {**{k: q[k] for k in ("subject", "hypothesis", "start", "end")},
-                "anchor": coordinates(graph[q["anchor"]], graph) if q.get("anchor") else q["scope_id"]}
-    if row.kind == "observation":
-        ep = row.body["endpoint"]
-        return {"period": [ep["window"][k] for k in ("start", "end")], "groups": ep["groups"],
-                "filters": q["filters"]}
-    return {k: q[k] for k in ("period", "reference", "filters", "groups", "operations", "preferred")}
+                n["kind"] for n in await records.notices(s, graph, p=p) if n["kind"] != "reviewed"]}
 
 
 async def correct(s: AsyncSession, p: Principal, uid: str, q: Change) -> Json:
@@ -194,17 +176,11 @@ async def correct(s: AsyncSession, p: Principal, uid: str, q: Change) -> Json:
             replacement = other[q.replacement]
             require(uid not in other and replacement.actor_id == identity(p) and row.kind == replacement.kind
                     and replacement.created_at > row.created_at
-                    and not any(n["kind"] != "reviewed" for n in await records.notices(s, other))
-                    and replacement.body.get("tier") != "withheld"
-                    and coordinates(row, graph) == coordinates(replacement, other),
+                    and not any(n["kind"] != "reviewed" for n in await records.notices(s, other, p=p))
+                    and replacement.body.get("tier") != "withheld",
                     "different_coordinate", "更正需选择同一范围、期间和用途的较新独立有效原件。")
-            old = await authorize(s, p, row.release_id, historical=True)
-            new = await authorize(s, p, replacement.release_id, historical=True)
-            require(old.row.family == new.row.family, "wrong_release", "更正不能改变指标身份。")
-            if q.operation:
-                require(q.operation in {c["kind"] for c in replacement.body["analysis"]["claims"]},
-                        "missing_claim", "更正版本缺少指定声明。")
-        existing = [n for n in await records.notices(s, graph)
+            await correction.check(s, p, row, replacement, graph, other, q.operation)
+        existing = [n for n in await records.notices(s, graph, p=p)
                     if n["kind"] != "reviewed" and n["record_id"] == uid]
         for n in existing:
             if n["details"]["operations"] == operations and n["details"].get("replacement") == q.replacement:
@@ -236,7 +212,7 @@ async def deliver(s: AsyncSession, p: Principal, uid: str, q: Delivery) -> Json:
         rel = await authorize(s, p, row.release_id, purpose="report")
         report = row.body["report"]
         require(report["tier"] != "withheld" and not any(n["kind"] != "reviewed"
-                for n in await records.notices(s, graph)), "withheld", "该报告已暂停出具，禁止导出或分发。")
+                for n in await records.notices(s, graph, p=p)), "withheld", "该报告已暂停出具，禁止导出或分发。")
         service.check_enabled(rel, {c["kind"] for item in report["panels"] for c in item["claims"]})
         try:
             await records.load(s, person, uid, recipient=True)
@@ -248,7 +224,7 @@ async def deliver(s: AsyncSession, p: Principal, uid: str, q: Delivery) -> Json:
                     "different_recipient", "更正交付必须对应同一收件人和渠道。")
             previous = await records.load(s, p, prior.record_id)
             require(any(n["record_id"] == prior.record_id and n["details"].get("replacement") == uid
-                        for n in await records.notices(s, previous)), "no_correction", "未找到原报告的有效更正。")
+                        for n in await records.notices(s, previous, p=p)), "no_correction", "未找到原报告的有效更正。")
         key = digest([uid, who, q.channel])
         receipt = await s.scalar(select(TallyDelivery).where(TallyDelivery.dedupe == key))
         if not receipt:
@@ -277,7 +253,7 @@ async def deliveries(s: AsyncSession, p: Principal, limit: int) -> list[Json]:
     for row in rows:
         try:
             graph = await records.load(s, p, row.record_id)
-            updates = [n for n in await records.notices(s, graph) if n["kind"] != "reviewed"]
+            updates = [n for n in await records.notices(s, graph, p=p) if n["kind"] != "reviewed"]
             info = {**delivery_info(row), "updates": len(updates), "outgoing": row.actor_id == who}
             if info["outgoing"]:
                 info["replacement"] = next((n["details"]["replacement"] for n in updates

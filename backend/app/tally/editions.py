@@ -25,6 +25,22 @@ _METHODS = {
         "app/engine/issuance:decide_tier")),
     "investigation": ("tae.investigation/1.0.0", (
         "tae/investigation", "tae/drivers", "tsm/binding", "tse/evidence", "tse/facts", "tse/calendar")),
+    "probe": ("tae.probe/1.0.0", (
+        "host/probing", "host/probe_replay", "tae/probes", "tae/requirements:contribution", "tae/contributions",
+        "app/analysis/decompose:_as_fraction_or_zero,ratio_effects", "tsm/binding", "tsm/graph", "tsm/knowledge",
+        "tsm/predicates", "tsm/identity:predicate,slots", "tse/qualified:test", "tse/reader", "tse/request",
+        "host/learning:Source,TrialMeter,tables,projection,read_trial", "host/agent:Consent,destination,ask",
+        "app/ledger/docdraft:_normalized,verify_quote", "app/db/base:new_id,utcnow,UTCDateTime",
+        "host/service:check_enabled",
+        "host/access:authorize,definition,audience,identity,manager,current_sources,validate_actor,signer,event",
+        "host/records:load,original,materials,ensure_usable,notices,applies,_depends_on,claim_sides,validity",
+        "host/correction:_check,_Budget,_Atom,_atom,_query,_normal,_cases,_same_truth,"
+        "_Scope,_scope,_SealedScope,_scope_pair,_check_point,disproved",
+        "app/api/deps:current_principal",
+        "app/data/rls", "app/data/guard", "app/data/names", "app/data/catalog:resolve_table_name",
+        "app/data/semantic_metrics:_quote_single_part,_quote_ident,_format_table_ref,_lookup_column_meta,_format_col_ref",
+        "app/data/table_versions:upload_options,verify_snapshot_manifest,bind_snapshot,resolve_source",
+        "app/data/engine")),
     "version": ("tae.versions/1.0.0", ("tae/version", "tse/aggregate", "host/versions:common_domain,evaluate")),
     "report": ("tally.report/1.0.0", ("host/reports:panel,compose", "app/engine/issuance:decide_tier",
                                       "tae/analysis:claim")),

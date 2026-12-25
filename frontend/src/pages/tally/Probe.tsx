@@ -10,6 +10,28 @@ const implications: Record<string, string> = {
 }
 const expectation = (v: string) => v === 'yes' ? '预期存在' : v === 'no' ? '预期缺席' : '无明确预测'
 
+const sections = { observation: '原证据与观察', decision: '原调查方法与裁决', sequence: '选择、排序、执行与停止' }
+const statusText: Record<string, string> = {
+  verified: '已核对', limited: '复核受限', unavailable: '不可复核', not_applicable: '不适用',
+}
+const stops: Record<string, string> = {
+  step_limit: '已达本轮检查上限', no_eligible: '余项对当前解释没有可用预测',
+  completed: '已查完全部候选', empty_plan: '本轮没有候选检查',
+}
+const roundId = (state?: Data) => state?.id || state?.archive_id
+
+function Verification({ result }: { result: Data }) {
+  const complete = result.verified && Object.keys(sections).every(key => result.levels?.[key]?.status === 'verified')
+  return <div className={complete ? 'tg-note' : 'tg-warn'} role="status">
+    <strong>{complete ? '三层复核一致' : '复核范围有限'} · 累计记录 {result.count} 项观察</strong>
+    {Object.entries(sections).map(([key, title]) => {
+      const level = result.levels?.[key]
+      return <p key={key}>{title} · {statusText[level?.status] || '状态未知'}　{level?.reason || '未返回该层复核依据。'}</p>
+    })}
+    <p>复核不会重新调用模型。模型建议的业务含义仍需人工判断。</p>
+  </div>
+}
+
 export function Probe({ uid, enabled }: {uid: string; enabled: boolean}) {
   const path = '/records/' + uid + '/probe'
   const [local, save] = useState<Data>()
@@ -30,9 +52,23 @@ export function Probe({ uid, enabled }: {uid: string; enabled: boolean}) {
   const [links, link] = useState<string[][]>([])
   const [basis, explain] = useState('')
   const [continuity, identify] = useState<string[]>([])
+  const latestId = roundId(state)
+  const atLimit = state?.sources?.at(-1)?.trace?.stop?.round_limit
+  const verify = () => job.run(async () => {
+    mark(undefined)
+    const result = await read<Data>(path + '/verify')
+    const fresh = await read<Data>(path)
+    save(fresh)
+    if (roundId(fresh) !== latestId || fresh.read_only) preview(undefined)
+    if (roundId(fresh) !== result.id || fresh.read_only && result.verified) {
+      throw new Error('复核期间调查或可用方法已更新，请重新复核。')
+    }
+    mark(result)
+  })
   const reviewed = links.some(row => row.some(role => role !== 'lead'))
   const submit = () => job.run(async () => {
     if (!table) return
+    mark(undefined)
     const request = { materials, lineage, exhaustive, consent, previous: state?.id,
       source: { table: table.table, source_id: table.source_id } }
     if (!plan) {
@@ -45,7 +81,7 @@ export function Probe({ uid, enabled }: {uid: string; enabled: boolean}) {
     }
     save(await send<Data>(path, { ...request, proposal: plan.proposal, ...(reviewed ? { links, basis, continuity: continuity.map(k => k === "new" ? null : k) } : {}) }))
     preview(undefined)
-    notes(''); origin(''); confirm(false); mark(undefined); choose({}); select('')
+    notes(''); origin(''); confirm(false); choose({}); select('')
   })
   return <section className="tg-panel tg-stack">
     <h2>用独立材料核查竞争解释</h2>
@@ -62,30 +98,45 @@ export function Probe({ uid, enabled }: {uid: string; enabled: boolean}) {
         {state.archive && <Raw title="旧版调查原件" data={state.archive} />}
         <p>{state.focus.limit}</p>
       </div>
-      {state.verdict?.length > 0 && <p>以下判断只针对模型提出的预测。请展开核对原话、实际检查条件及预期。即使记录吻合，也无法证明预测本身成立。</p>}
+      {state.replay_limit && <p className="tg-warn">{state.replay_limit}</p>}
+      {state.method_manifest?.fingerprint && <p>当时登记的调查方法 {state.method_manifest.edition} · 指纹 {state.method_manifest.fingerprint.slice(0, 12)}</p>}
+      {state.sources?.map((source: Data, i: number) => {
+        const trace = source.trace
+        if (!trace?.order || !trace.unexecuted || !trace.stop || !trace.budget) return null
+        const questions = (indices: number[]) => indices.map(j =>
+          `第 ${j+1} 项「${source.plan?.tests?.[j]?.question || '候选缺失'}」`).join(' → ') || '无'
+        return <div className="tg-note" key={i}>
+          <b>第 {i+1} 轮 · 已查 {trace.order.length} 项，上限 {trace.budget.steps} 项</b>　{stops[trace.stop.reason]}
+          <p>执行顺序　{questions(trace.order)}</p>
+          <p>未执行　{questions(trace.unexecuted)}</p>
+        </div>
+      })}
+      {atLimit && <p className="tg-warn">已达本次调查轮数上限，保留尚未解决的解释。</p>}
+      {state.verdict?.length > 0 && <p>{state.read_only ? '原件中的历史裁决' : '以下判断'}只针对模型提出的预测。请展开核对原话、实际检查条件及预期。即使记录吻合，也无法证明预测本身成立。</p>}
       {state.verdict?.map((v: Data) => <p key={v.text}><b>{assessments[v.status]}</b>　{v.text} · 已核必要条件 {v.checked_necessary} · 待核 {v.pending} · 命题冲突 {v.conflicts?.length || 0} · 线索 {v.leads.filter((l: Data) => l.expected !== 'unknown').length}</p>)}
       {state.history?.map((h: Data, i: number) => <details key={i} className="tg-details">
         <summary>{i+1}　模型提议「{h.probe.question}」 · 实际原子条件{h.finding === 'yes' ? '匹配' : h.finding === 'no' ? '确认缺席' : '证据不足'}</summary>
         {h.approval && h.links.some((role: string) => ['necessary', 'sufficient', 'equivalent'].includes(role)) && <p>命题 {h.test_id.slice(0, 6)} · {state.propositions[h.test_id]}　观察 {h.observation.slice(0, 6)}</p>}
-        <p>检查前仍需区分　{h.live_before.join('、')}</p>
+        <p>选择时纳入的解释　{h.live_before.join('、')} · 对立预测 {h.contrasts} 对</p>
+        {h.selection?.reset && <p>上一轮所有解释均有反证，本轮首项重新比较全部解释。</p>}
         {h.approval && <p>本轮确认依据　{state.sources[h.round-1].basis}</p>}
         <p>依据　「{h.probe.quote}」</p>
         <p>第 {h.round} 轮　{state.sources[h.round-1].lineage} · {state.sources[h.round-1].table}　
           以 {h.probe.relation.keys.join('、')} 对应对象，按 {h.probe.relation.day} 归期，检查是否有记录满足 {scopeText([[h.probe.condition]])}</p>
         <ul>{h.probe.expect.map((v: string, j: number) => <li key={j}>
           {state.hypotheses[j]}　{expectation(v)} · {implications[h.links[j]]}　
-          {assessments[h.after[j]]}
+          {h.before && <>{assessments[h.before[j]]} → </>}{assessments[h.after[j]]}
         </li>)}</ul>
         <p>核查 {h.checked} 条，匹配 {h.matched} 条。{h.limit}</p>
       </details>)}
       {state.next && <p>待核实的补查建议　{state.next}</p>}
       {state.limit && <p className="tg-warn">{state.limit}</p>}
-      {state.id && <>
-        <Raw title="按轮次查看假设、预测与来源回执" data={state} />
-        <div><button className="btn" disabled={job.busy} onClick={() => job.run(async () => mark(await read<Data>(path + '/verify')))}>复核取证</button>
-          {checked && <span>　已按固定版本复核 {checked.count} 项</span>}</div>
+      {state.id && <Raw title="按轮次查看方法、预测、裁决和来源回执" data={state} />}
+      {latestId && <>
+        <div><button className="btn" disabled={job.busy} onClick={verify}>复核取证</button></div>
+        {checked && checked.id === latestId && <Verification result={checked} />}
       </>}
-      {enabled && state.focus.subject && <><fieldset className="tg-stack" disabled={!!plan || job.busy}><Field label="新增已授权的独立取证表"><select className="field" value={selected} onChange={e => select(e.target.value)}>
+      {enabled && !state.read_only && !atLimit && state.focus.subject && <><fieldset className="tg-stack" disabled={!!plan || job.busy}><Field label="新增已授权的独立取证表"><select className="field" value={selected} onChange={e => select(e.target.value)}>
         <option value="">选择版本化来源</option>
         {tables.map(t => <option key={t.id} value={t.id}>{t.name} · {t.table}</option>)}
       </select></Field>

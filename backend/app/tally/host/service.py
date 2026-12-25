@@ -4,11 +4,12 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 
+from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import Principal
 from app.db.base import new_id, utcnow
-from app.db.models_tally import TallyRecord
+from app.db.models_tally import TallyAction, TallyRecord
 from app.engine.issuance import decide_tier
 
 from .. import editions
@@ -22,7 +23,7 @@ from ..tsm.graph import Scoped
 from ..tse import qualified
 from ..tsm.capabilities import restriction
 from ..tsm.model import ModelRevision
-from . import actions, governance, native, records
+from . import actions, governance, native, records, verification
 from .access import Release, authorize, current_sources, identity
 
 
@@ -294,26 +295,43 @@ async def verify(s: AsyncSession, p: Principal, uid: str, *, active_run: str | N
     """No SQL reruns. Rebuild states from retained effective facts, then check frozen method output."""
     graph = await records.load(s, p, uid, active_run=active_run)
     row = graph[uid]
-    data = row.body
     rel = await authorize(s, p, row.release_id, historical=True)
     require(row.kind in {"analysis", "observation"}, "not_observation", "请选择原始观测或分析。")
+    try:
+        return await _replay(s, row, graph, rel)
+    except (KeyError, IndexError, TypeError, AttributeError, ValidationError) as exc:
+        raise Refusal("contract_drift", "封存的请求、计划或复核材料不完整，无法核验原件。") from exc
+
+
+async def _replay(s: AsyncSession, row: TallyRecord, graph: dict[str, TallyRecord], rel: Release) -> Json:
+    data = row.body
+    scoped = isinstance(rel.d, Scoped)
     editions.check(data)
+    require(data.get("scoped", False) is scoped, "method_unavailable", "分析方法与发布格式不符。", status=409)
+    request = Request.model_validate(data["request"])
     verified = []
     for record in graph.values():
         if record.kind != "observation":
             continue
         editions.check(record.body)
+        require(record.body.get("scoped", False) is scoped, "method_unavailable", "观测方法与发布格式不符。", status=409)
+        q = Request.model_validate(record.body["request"])
+        verification.observation(record, rel, q)
+        bound = planning.bind(rel.d, q, record.purpose)
         point = record.body["endpoint"]
+        path = next((f for f in rel.d.binding.implementations if f.key == record.body["path"]), None)
+        require(path and point["window"] == bound.windows.get(point["side"])
+                and isinstance(path, Tables) == (not record.body.get("workflow")),
+                "coordinate_drift", "原始观测的期间或路径与发布定义不符。")
         if record.body.get("workflow"):
             receipt = record.body["workflow"]
-            path = next(f for f in rel.d.binding.implementations if f.key == record.body["path"])
-            require(number(receipt["metric"]["value"]) / path.divisor == number(point["parent"]["value"]),
+            require(receipt["action_id"] == record.action_id and receipt["side"] == point["side"]
+                    and receipt["inputs"] == planning.workflow_inputs(path, bound.periods[point["side"]], q.filters)
+                    and number(receipt["metric"]["value"]) / path.divisor == number(point["parent"]["value"]),
                     "workflow_mismatch", "原生标量与观测不一致。")
         else:
             original = await records.materials(s, record)
-            if isinstance(rel.d, Scoped):
-                q = Request.model_validate(record.body["request"])
-                bound = planning.bind(rel.d, q, record.purpose)
+            if scoped:
                 binding = record.body.get("binding", {})
                 require(obligations(rel.d, q) == binding.get("obligations"),
                         "obligation_drift", "原件求值条件或适用输入不一致。")
@@ -321,57 +339,53 @@ async def verify(s: AsyncSession, p: Principal, uid: str, *, active_run: str | N
                 require(all(set(item["row"]) == set(reader.columns(expected[name]))
                             for name, records_read in original["raw"].items() for item in records_read),
                         "projection_drift", "实收字段不符合原定投影。")
-                if q.question:
-                    from .intent import check_reading
-                    check_reading(binding.get("intent"), q, rel)
+                verification.reading(rel, q, binding)
                 if row.kind == "analysis":
-                    require(member_scope(q, rel.d.program) ==
-                            member_scope(Request.model_validate(data["request"]), rel.d.program),
+                    require(member_scope(q, rel.d.program) == member_scope(request, rel.d.program),
                             "logic_drift", "分析和实际观测的逻辑范围不一致。")
                 rebuilt = await asyncio.to_thread(qualified.replay, rel.d, q, original, bound.windows[point["side"]],
                                                   {r["query_id"]: r for r in record.body["receipts"]})
             else:
+                require("binding" not in record.body, "intent_drift", "旧格式观测含有不适用的绑定轨迹。")
                 rebuilt = await asyncio.to_thread(aggregate.aggregate, rel.d.model, original["facts"],
                                                    original["clock"], original.get("groups", point["groups"]))
             if original.get("mapping_issue"):
                 rebuilt["partition_issue"] = original["mapping_issue"]
-            require(all(point.get(k) == v for k, v in rebuilt.items()), "state_mismatch", "有效事实与封存状态不符。")
-            receipts = {r["query_id"]: r for r in record.body["receipts"]}
-            for fact_rows in original["facts"].values():
-                for item in fact_rows:
-                    query_id, index = item["coordinate"]
-                    receipt = receipts.get(query_id)
-                    require(receipt and receipt["execution_id"] == record.action_id and
-                            receipt["attempt"] == record.body["attempt"] and not receipt["truncated"]
-                            and 0 <= index < receipt["row_count"], "invalid_coordinate", "计入事实不在原取数回执中。")
+            require(all(point.get(k) == v for k, v in rebuilt.items())
+                    and point.get("partition_issue") == rebuilt.get("partition_issue"),
+                    "state_mismatch", "有效事实与封存状态不符。")
+            await asyncio.to_thread(verification.retained_facts, path, bound, record.body, original)
         verified.append({"id": record.id, "coordinate": point["coordinate"], "verified": True})
     sections = ["identity", "source_coordinates", "values", "coverage"]
+    details = {}
     if row.kind == "analysis":
         result = data["analysis"]
         replay = METHODS.get(result["edition"])
         require(replay, "method_unavailable", "历史方法未安装，只能查看原件。")
-        points = {side: graph[k].body["endpoint"] for side, k in data["endpoints"].items()}
-        frozen = data.get("plan")
-        request = Request.model_validate(data["request"])
         bound = planning.bind(rel.d, request, row.purpose)
+        action = await s.get(TallyAction, row.action_id)
+        points = verification.analysis_inputs(row, action, graph, bound)
+        frozen = data.get("plan")
         needs = demands(bound)
         choice = None
         if frozen:
             metadata = {c["key"]: c["source"] for c in frozen["choices"]}
             rebuilt_plan = planning.plan(bound, needs, metadata, context=frozen["context"])
-            require(rebuilt_plan == frozen, "contract_drift", "原始问题、材料需求或实现选择无法复现。")
-            choice = next(c for c in frozen["choices"] if c["key"] == frozen["selected"])
-            if request.question:
-                from .intent import check_reading
-                check_reading(frozen["context"].get("intent"), request, rel)
+            require(rebuilt_plan == frozen and frozen["selected"], "contract_drift", "原始问题、材料需求或实现选择无法复现。")
+            verification.plan_context(rel, action, data, request)
+            planned = Planned(rel, bound, rebuilt_plan)
+            choice = planned.choice
+            require(governance.pin_metadata(choice["source"]) == rel.row.manifest["contracts"]["paths"][choice["key"]],
+                    "binding_drift", "选定路径与当时批准的来源不符。")
+            scope = _scope(planned)
             for side, key in data["endpoints"].items():
-                point = points[side]
-                if isinstance(rel.d, Scoped):
-                    require(graph[key].body["binding"]["projection"] == choice["projection"],
-                            "projection_drift", "封存字段与批准计划不同。")
-                require(point["window"] == bound.windows.get(side) and point["side"] == side
-                        and graph[key].body["path"] == choice["key"], "coordinate_drift", "观测期间或执行路径不符。")
-        if (search := points["target"].get("axis_search")) and choice:
+                verification.link(row, graph[key], side, choice, scope)
+        elif not scoped:
+            require(all(planning.scope(Request.model_validate(graph[k].body["request"]).filters)
+                        == planning.scope(request.filters) for k in data["endpoints"].values()),
+                    "logic_drift", "沿用观测的筛选与分析范围不一致。")
+        search = points["target"].get("axis_search")
+        if search and choice:
             from ..tae.axes import select_axis
             materials = {side: await records.materials(s, graph[k]) for side, k in data["endpoints"].items()}
             ranking, _ = await asyncio.to_thread(select_axis, rel.d, materials, points, choice["axes"])
@@ -379,19 +393,28 @@ async def verify(s: AsyncSession, p: Principal, uid: str, *, active_run: str | N
             require(ranking == search and (not expected or expected == editions._fingerprint("tae/axes")),
                     "axis_drift", "分析轴选择未能复现。")
         ref = points.get("reference") or reference_of(rel, points["target"], data["approval"])
-        replayed = await asyncio.to_thread(calculate, rel.d.model, AnalysisOptions.model_validate(result["options"]),
-                                           points["target"], ref, disabled=data.get("disabled", []),
+        options = options_of(request)
+        groups = points["target"]["groups"]
+        if (choice and search) or (not choice and len(groups) == 1 and any(
+                n["rank"] and groups[0] in n["alternatives"] for n in needs)):
+            options = options.model_copy(update={"groups": groups})
+        require(options.wire() == result["options"], "analysis_mismatch", "分析选项与原始请求或选定分组不符。")
+        replayed = await asyncio.to_thread(calculate, rel.d.model, options,
+                                           points["target"], ref, disabled=data["disabled"],
                                            reference_issue=data.get("reference_issue"), replay=replay,
                                            needs=needs, offers=choice and choice["offers"])
         require(replayed["comparison"] == result["comparison"] and replayed["views"] == result["views"],
                 "value_mismatch", "原始比较或分项数值未能复现。")
         require(replayed["claims"] == result["claims"], "claim_mismatch", "声明内容、适用范围或结论边界不同。")
         require(replayed == result, "analysis_mismatch", "所需材料、操作条件或缺口与封存分析不一致。")
-        tier = decide_tier(missing_required=result["missing"], missing_expected=[
-            c["operation"] for c in result["checks"] if c["state"] != "satisfied"
-            and c["operation"] in result["options"]["preferred"]], unmatched=[], strict=True)
+        missing_expected = [c["operation"] for c in replayed["checks"] if c["state"] != "satisfied"
+                            and c["operation"] in request.preferred]
+        tier = decide_tier(missing_required=replayed["missing"], missing_expected=missing_expected,
+                           unmatched=[], strict=True)
         require(tier == data["tier"], "tier_mismatch", "原始出具等级与当次材料不符。")
         sections.extend(["operations", "claims", "limits", "issuance"])
-    return {"id": uid, "verified": True, "endpoints": verified, "edition": data["method_manifest"]["edition"],
+        details["levels"] = verification.levels(request, scoped=scoped, planned=bool(frozen), analysis=replayed,
+                                                tier=tier, missing_expected=missing_expected)
+    return {"id": row.id, "verified": True, "endpoints": verified, "edition": data["method_manifest"]["edition"],
             "method_fingerprint": data["method_manifest"]["fingerprint"], "checks": sections,
-            "scope": "sealed_effective_facts", "notices": await records.notices(s, graph)}
+            "scope": "sealed_effective_facts", "notices": await records.notices(s, graph), **details}

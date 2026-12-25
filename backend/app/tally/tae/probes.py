@@ -128,7 +128,7 @@ def propositions(scope, proposal, plan, continuity, archive):
     for j, prior in enumerate(continuity):
         if prior is None:
             prior = digest([scope, proposal, j])
-        elif prior.startswith("@") and prior[1:].isdigit() and int(prior[1:]) < j:
+        elif prior.startswith("@") and prior[1:].isdecimal() and int(prior[1:]) < j:
             prior = ids[int(prior[1:])]
         else:
             require(prior in archive, "proposition_scope", "只能沿用本次调查同对象、同期间已确认的命题。")
@@ -208,6 +208,8 @@ def obligations(plan, review, approval, ids):
             check = plan.tests[j]
             require(len(roles) == len(plan.hypotheses), "prediction_scope", "每条预测需与竞争解释一一对应。")
             for i, role in enumerate(roles):
+                require(role in {"lead", "association", "necessary", "sufficient", "equivalent"},
+                        "prediction_scope", "无法识别确认的推论方向。")
                 if role in {"necessary", "sufficient", "equivalent"}:
                     require(check.expect[i] != "unknown", "unknown_implication", "预测内容未知，不能指定必要或充分关系。")
                 if role in {"necessary", "equivalent"}:
@@ -216,13 +218,11 @@ def obligations(plan, review, approval, ids):
     return links, required
 
 
-def next_probe(probes, verdict, committed=(), register=None):
+def next_probe(probes, verdict, committed=(), register=None, *, trace=None):
     """Prioritize separating live alternatives, then challenge the leading explanation."""
     live = [i for i, v in enumerate(verdict) if v["status"] != "contradicted"]
     if committed:
         live = list(range(len(verdict)))
-    if not live:
-        return None
 
     def score(probe):
         pred = probe.expect
@@ -232,10 +232,16 @@ def next_probe(probes, verdict, committed=(), register=None):
         key = register(probe) if register else None
         outstanding = sum(key in v.get("unresolved", ()) or key in v.get("conflicts", ()) for v in verdict)
         return probe in committed, outstanding, contrast, challenge, active
-    choices = [p for p in probes if score(p)[-1]]
+
+    scores = [score(p) for p in probes]
+    if trace is not None:
+        trace.update(live=live, scores=[dict(committed=c, outstanding=o, contrasts=d, challenge=h, active=a)
+                                       for c, o, d, h, a in scores])
+    # Original candidate order breaks equal scores, including after earlier removals.
+    choices = [i for i, rank in enumerate(scores) if rank[-1]]
     if choices:
-        selected = max(choices, key=score)
-        return selected, [verdict[i]["text"] for i in live], score(selected)[2]
+        selected = max(choices, key=scores.__getitem__)
+        return probes[selected], [verdict[i]["text"] for i in live], scores[selected][2]
 
 
 def check(probe, subject, rows, *, exhaustive, spec=None):

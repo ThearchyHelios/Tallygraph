@@ -4,7 +4,7 @@ from __future__ import annotations
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import Principal, can_read_run
+from app.api.deps import Principal, can_read_run, current_principal
 from app.db.base import utcnow
 from app.db.models import Run
 from app.db.models_tally import TallyAction, TallyDelivery, TallyEvent, TallyMaterial, TallyRecord
@@ -90,26 +90,74 @@ async def load(s: AsyncSession, p: Principal, uid: str, *, recipient: bool = Fal
     return result
 
 
-async def notices(s: AsyncSession, graph: dict[str, TallyRecord]) -> list[Json]:
+async def notices(s: AsyncSession, graph: dict[str, TallyRecord], *, p: Principal | None = None,
+                  excluded: list[Json] | None = None) -> list[Json]:
+    from . import correction
+
     updates = await s.scalars(select(TallyEvent).where(TallyEvent.subject_id.in_(graph.keys()),
                                                        TallyEvent.kind.in_(("withdrawn", "corrected", "reviewed")))
                               .order_by(TallyEvent.created_at))
-    return [{"id": e.id, "record_id": e.subject_id, "kind": e.kind, "reason": e.reason,
-             "details": e.details, "actor": e.actor, "at": e.created_at.isoformat()} for e in updates
-            if applies(e, graph)]
+    active = []
+    budget = correction._Budget()
+    for e in updates:
+        if not applies(e, graph):
+            continue
+        if await correction.disproved(s, p or current_principal(), graph, e, budget):
+            if excluded is not None:
+                excluded.append({"id": e.id, "reason": "历史更正的筛选逻辑与原件不等价，已排除其影响，原事件保留。"})
+            continue
+        active.append({"id": e.id, "record_id": e.subject_id, "kind": e.kind, "reason": e.reason,
+                       "details": e.details, "actor": e.actor, "at": e.created_at.isoformat()})
+    return active
+
+
+def _depends_on(graph: dict[str, TallyRecord], root: str, subject: str) -> bool:
+    """Follow the actual parents, including prior observations of supplements."""
+    pending, seen = [root], set()
+    while pending:
+        uid = pending.pop()
+        if uid == subject:
+            return True
+        if uid not in seen:
+            pending.extend(graph[uid].parents)
+            seen.add(uid)
+    return False
 
 
 def applies(update: TallyEvent, graph: dict[str, TallyRecord]) -> bool:
-    if not update.details.get("operations"):
-        return True
-    # An investigation cites a subject from the target observation, never the decomposition.
     direct = next(iter(graph.values()))
-    if direct.kind == "investigation" and graph[update.subject_id].kind == "analysis":
-        return bool({"C01", "C02"}.intersection(update.details["operations"]))
-    if direct.kind == "report" and graph[update.subject_id].kind == "analysis":
-        if update.subject_id not in direct.parents:
-            return bool({"C01", "C02"}.intersection(update.details["operations"]))
-    return True
+    subject = update.subject_id
+    if subject == direct.id or direct.kind not in {"report", "investigation"}:
+        return True
+    # Check each report panel separately. An investigation cites a subject
+    # from the target, never the reference or the decomposition of its anchor.
+    panels = direct.parents if direct.kind == "report" else [direct.id]
+    for uid in panels:
+        panel = graph[uid]
+        if panel.kind != "investigation" or subject == uid:
+            if _depends_on(graph, uid, subject):
+                return True
+            continue
+        context = panel.body["investigation"]["context"]
+        point = context.get("anchor_point")
+        if point and _depends_on(graph, point, subject):
+            return True
+        if subject in panel.parents:
+            operations = update.details.get("operations")
+            if not operations or "C01" in operations:
+                return True
+            if "C02" in operations and context["role"] in graph[subject].body["analysis"]["options"]["groups"]:
+                return True
+    return False
+
+
+def claim_sides(row: TallyRecord, claim: Json) -> set[str]:
+    """Observation roles cited directly or via the sealed comparison."""
+    basis = set(claim["basis"])
+    comparison = row.body["analysis"].get("comparison")
+    if comparison and comparison["id"] in basis:
+        basis.update((comparison["target"], comparison["reference"]))
+    return {side for side, uid in row.body["endpoints"].items() if uid in basis}
 
 
 def validity(row: TallyRecord, changes: list[Json], graph: dict[str, TallyRecord]) -> Json:
@@ -120,15 +168,14 @@ def validity(row: TallyRecord, changes: list[Json], graph: dict[str, TallyRecord
     claims = row.body["analysis"]["claims"]
     kinds = {c["kind"] for c in claims}
     affected, events = set(), {}
-    # A changed reference doesn't invalidate an independently sealed target.
-    target_chain = {row.body["endpoints"]["target"]}
-    for key in graph:
-        if key in target_chain:
-            target_chain.update(graph[key].parents)
+    # Reuse may leave a verified target-only partition alongside a valid
+    # two-sided comparison. Only revoke claims citing the affected side.
     for change in updates:
+        subject = change["record_id"]
         ops = change["details"].get("operations") or kinds
-        if change["record_id"] != row.id and change["record_id"] not in target_chain:
-            ops = set(ops) - {"C01"}
+        if subject != row.id:
+            sides = {side for side, uid in row.body["endpoints"].items() if _depends_on(graph, uid, subject)}
+            ops = {c["kind"] for c in claims if sides & claim_sides(row, c)}
         for op in ops:
             affected.add(op)
             events.setdefault(op, []).append(change["id"])
@@ -177,11 +224,14 @@ async def present(s: AsyncSession, p: Principal, uid: str, *, active_run: str | 
     data = row.body
     rel = await authorize(s, p, row.release_id, historical=True)
     builder = p.at_least("builder")
-    changes = await notices(s, graph)
+    excluded = []
+    changes = await notices(s, graph, p=p, excluded=excluded)
     out = {"id": uid, "kind": row.kind, "created_at": row.created_at.isoformat(), "actor": row.actor,
            "expires_at": row.expires_at.isoformat(), "parents": row.parents, "purpose": row.purpose,
            "fingerprint": row.fingerprint, "release": descriptor(rel, p), "action_id": row.action_id,
            "owned": row.actor_id == identity(p), "notices": changes, "run_id": row.run_id}
+    if excluded and out["owned"]:
+        out["excluded_corrections"] = excluded
     method = data.get("method_manifest") or {}
     out["replay"] = {"available": editions.available(data), "fingerprint": method.get("fingerprint"),
                      "edition": method.get("edition")}
