@@ -84,7 +84,8 @@ def seal(s: AsyncSession, p: Principal, rel: Release, action: TallyAction, *, ki
     record_id = uid or new_id()
     until = utcnow() + timedelta(days=rel.d.binding.retention_days)
     data = {**body, "id": record_id, "release": rel.row.id, "manifest": rel.row.fingerprint,
-            "method_manifest": editions.active(kind),
+            **({"scoped": True} if hasattr(rel.d, "program") else {}),
+            "method_manifest": editions.active(kind, hasattr(rel.d, "program")),
             "actor_id": identity(p), "action": action.id, "attempt": action.attempt, "kind": kind,
             "purpose": action.purpose, "parents": parents, "run_id": run_id, "expires_at": until.isoformat()}
     if material is not None:

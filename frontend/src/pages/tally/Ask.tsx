@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react'
 import { Link, useLocation } from 'react-router-dom'
 import { Search } from 'lucide-react'
-import { operations, send, useJob, type Data, type Query, type Release, type Result } from './api'
-import { ErrorLine, Field } from './common'
+import { actionKey, operations, send, useJob, useRemote, type Data, type Query, type Release, type Result } from './api'
+import { ModelChoice } from './Learn'
+import { ErrorLine, Field, Raw } from './common'
 import { QueryForm } from './QueryForm'
 
 export function Ask({ releases, onDone }: { releases: Release[]; onDone: (result: Result) => void }) {
@@ -11,6 +12,7 @@ export function Ask({ releases, onDone }: { releases: Release[]; onDone: (result
   const [answer, set] = useState<Data>()
   const job = useJob()
   const scope = state?.scope || []
+  const [learned, mode] = useState(releases.some(r => r.learned))
   const ask = (id?: string) => job.run(async () => {
     set(undefined)
     set(await send<Data>('/resolve', { text, release_id: id, source_ids: scope.map(x => x.id) }))
@@ -18,9 +20,14 @@ export function Ask({ releases, onDone }: { releases: Release[]; onDone: (result
   const seed = answer?.request as Query | undefined
   const release = releases.find(r => r.release_id === seed?.release_id)
   useEffect(() => {
-    if (state?.question?.trim()) void ask()
+    if (!learned && state?.question?.trim()) void ask()
   }, [])
   return <div className="tg-stack">
+    {releases.some(r => r.learned) && releases.some(r => !r.learned) && <div className="tg-line">
+      <button className="btn" aria-pressed={learned} onClick={() => mode(true)}>学习发布</button>
+      <button className="btn" aria-pressed={!learned} onClick={() => mode(false)}>历史格式发布</button>
+    </div>}
+    {learned ? <SemanticQuestion initial={text} scope={scope.map(x => x.id)} releases={releases} onDone={onDone} /> :
     <section className="tg-panel tg-stack">
       <div className="tg-line"><h2>从业务问题开始</h2><Link to="/tally" className="tg-link tg-actions">直接填写查询条件</Link></div>
       <form className="tg-stack" method="post" action="/api/tally/resolve" onSubmit={e => { e.preventDefault(); void ask() }}>
@@ -53,7 +60,52 @@ export function Ask({ releases, onDone }: { releases: Release[]; onDone: (result
         {answer.clarifications.map((note: string) => <p key={note}>• {note}</p>)}
       </div>}
       {answer && seed && !release && <p role="alert">指标已下线，请刷新并重新选择。</p>}
-    </section>
-    {release && seed && <QueryForm key={seed.release_id + text} seed={seed} releases={[release]} onDone={onDone} />}
+    </section>}
+    {!learned && release && seed && <QueryForm key={seed.release_id + text} seed={seed} releases={[release]} onDone={onDone} />}
   </div>
+}
+
+
+
+export function SemanticQuestion({ releases, onDone, previous, scope = [], initial = '' }: {
+  releases: Release[]; onDone: (r: Result) => void; previous?: string; scope?: string[]; initial?: string
+}) {
+  const [consent, choose] = useState<Data>({})
+  const [text, edit] = useState(initial)
+  const [selected, select] = useState('')
+  const [answer, set] = useState<Data>()
+  const models = useRemote<Data>('/models', 0)
+  const job = useJob()
+  const ask = () => job.run(async () => {
+    set(undefined)
+    const reading = await send<Data>('/understand', { text, release_id: selected || null, previous, source_ids: scope, consent })
+    if (!reading.request) { set(reading); return }
+    const plan = await send<Data>('/plan', reading.request)
+    set({ ...reading, plan, key: actionKey() })
+  })
+  return <section className="tg-panel tg-stack">
+    <h2>{previous ? '沿用这次问数的条件追问' : '用已学习的业务定义问数'}</h2>
+    {!previous && <Field label="正式发布"><select className="field" value={selected} disabled={job.busy}
+      onChange={e => { select(e.target.value); set(undefined) }}>
+      <option value="">在授权目录中自动匹配</option>
+      {releases.filter(x => x.learned).map(x => <option key={x.release_id} value={x.release_id}>{x.name} · v{x.version}</option>)}
+    </select></Field>}
+    <Field label="业务问题"><textarea className="field" rows={3} value={text} maxLength={1000} disabled={job.busy}
+      onChange={e => { edit(e.target.value); set(undefined) }} /></Field>
+    <ModelChoice providers={models.data?.providers || []} value={consent} change={choose} />
+    <ErrorLine message={models.error || job.error} />
+    <div><button className="btn" onClick={ask} disabled={!text.trim() || !consent.approved || job.busy}>
+      {job.busy ? '处理中…' : '核对问题和计算范围'}</button></div>
+    {answer?.question && <p className="tg-warn">{answer.question} 请在上方补充并重新核对。</p>}
+    {answer?.plan && <>
+      <div className="tg-note">{answer.summary.map((v: string, i: number) => <p key={i}>{v}</p>)}</div>
+      <Raw title="逐段对应、模型复读和来源计划" data={answer.plan} />
+      {answer.plan.choices.flatMap((x: Data) => x.checks.filter((c: Data) => c.state === 'violated')
+        .map((c: Data) => <p key={c.operation} className="tg-warn">{c.message}</p>))}
+      {answer.plan.selected && <div><button className="btn btn-primary" disabled={job.busy}
+        onClick={() => job.run(async () => onDone(await send<Result>('/execute', {
+          request: answer.request, plan_id: answer.plan.plan_id, key: answer.key, allow_partial: answer.plan.status === 'partial',
+        })))}>{answer.plan.status === 'partial' ? '接受上述限制并取可用部分' : '确认原话和范围，执行计算'}</button></div>}
+    </>}
+  </section>
 }

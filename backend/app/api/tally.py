@@ -21,7 +21,7 @@ from app.tally.contracts import (
 from app.tally.host import (
     actions, example, followup, gateway, governance, investigation, monitor, questions, records, reports, service, versions,
 )
-from app.tally.host import agent, learning, trials
+from app.tally.host import agent, intent, learning, trials
 from app.tally.host.access import authorize, descriptor, event, identity, manager
 from app.tally.tae.search import selection
 from app.tally.tsm.binding import Definition
@@ -454,3 +454,15 @@ async def learned_impact(uid: str, body: trials.Decision, s: Session, p: Actor) 
 @router.post("/learning/{uid}/draft")
 async def learned_draft(uid: str, body: trials.Decision, s: Session, p: Actor) -> Json:
     return await draft_view(s, await trials.decide(s, p, uid, body))
+
+
+
+@router.get("/models")
+async def semantic_models(s: Session, p: Actor) -> Json:
+    identity(p)
+    return {"providers": await agent.choices(s)}
+
+
+@router.post("/understand")
+async def interpret_question(body: intent.Question, s: Session, p: Actor) -> Json:
+    return await intent.understand(s, p, body)

@@ -48,8 +48,11 @@ def _fingerprint(spec: str) -> str:
 
 
 @lru_cache(maxsize=None)
-def active(kind: str) -> Json:
+def active(kind: str, scoped: bool = False) -> Json:
     edition, units = _METHODS[kind]
+    if scoped and kind == "observation":
+        edition += ".scoped-1"
+        units = (*units, "tsm/knowledge", "tsm/graph", "tse/qualified")
     runtime = {"python": platform.python_implementation() + " " + platform.python_version(),
                "decimal": decimal.__libmpdec_version__, "pydantic": pydantic.__version__}
     manifest = {"edition": edition, "runtime": runtime, "sources": {u: _fingerprint(u) for u in (*_SHARED, *units)}}
@@ -58,7 +61,7 @@ def active(kind: str) -> Json:
 
 def available(body: Json) -> bool:
     try:
-        return body.get("method_manifest") == active(body["kind"])
+        return body.get("method_manifest") == active(body["kind"], body.get("scoped", False))
     except (KeyError, Refusal):
         return False
 

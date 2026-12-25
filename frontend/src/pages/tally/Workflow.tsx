@@ -24,7 +24,7 @@ export function SaveWorkflow({ result }: { result: Result }) {
         navigate('/studio/' + wf.id)
       })
     }}>
-      <p>按本次发布、条件和方法创建草稿。{flexible ? '入口可调整开始日，沿用窗口长度和实际参照间隔。' : '沿用原始期间。'}
+      <p>按本次发布、条件和方法创建草稿。{r.learned ? '固定引用这次封存的观测，不重新读取明细。' : flexible ? '入口可调整开始日，沿用窗口长度和实际参照间隔。' : '沿用原始期间。'}
         运行后需检查终态封存才能打开原件。</p>
       <Field label="工作流名称"><input name="name" className="field" required maxLength={200} defaultValue={r.name + ' · 归因分析'} /></Field>
       {r.uses.includes('report') && <label className="tg-line"><input type="checkbox" checked={report} onChange={e => include(e.target.checked)} />在同一次运行中生成固定报告</label>}

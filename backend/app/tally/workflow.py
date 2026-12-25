@@ -13,10 +13,13 @@ class Task(Contract):
     action: Literal["query", "report"] = "query"
     request: Request | None = None
     start_field: Key | None = None
+    anchor: Member | None = None
     sources: list[Member] = Field(default_factory=list, max_length=50)
 
     @model_validator(mode="after")
     def valid(self) -> Self:
+        if self.anchor and (self.action != "query" or self.start_field):
+            raise ValueError("固定观测不能修改期间或作为报告配置。")
         if self.action == "query":
             if not self.request or self.sources:
                 raise ValueError("语义查询需要完整的请求。")
@@ -49,11 +52,11 @@ class Task(Contract):
             raise Refusal("invalid_date", f"入口参数 {self.start_field} 需要合法的业务开始日期。") from None
 
 
-def draft(request: Request, *, name: str, report: bool) -> Json:
-    movable = not request.as_of and (not request.reference or request.reference.kind == "actual")
+def draft(request: Request, *, name: str, report: bool, anchor: str | None = None) -> Json:
+    movable = not anchor and not request.as_of and (not request.reference or request.reference.kind == "actual")
     field = "period_start" if movable else None
     clean = request.model_copy(update={"question": ""})
-    query = Task(action="query", request=clean, start_field=field)
+    query = Task(action="query", request=clean, start_field=field, anchor=anchor)
     fields = [{"name": field, "type": "string", "description": "业务开始日 YYYY-MM-DD", "required": True,
                "default": request.period.start.isoformat()}] if field else []
     nodes = [("start", "input", "选择业务期", {"fields": fields}),

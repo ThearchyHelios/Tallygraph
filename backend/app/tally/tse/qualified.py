@@ -71,6 +71,11 @@ def qualify(d: Scoped, raw, window, filters=()):
              "complete": not any(errors.values())}
     require(proof["complete"], "population_gap", "应报日、应报键与实收键未能逐一对应。未把缺报算作零。",
             proof=proof, examples={k: v[:6] for k, v in errors.items() if v})
+    for f in filters:
+        column = pg.roles[f.dimension]
+        domain = {str(i["row"][column]) for i in raw["base"] if i["row"][column] is not None}
+        require(set(f.members) <= domain, "member_unconfirmed",
+                "限定成员在该期的授权数据中没有依据，无法确认成员编码或是否适用。")
     rows, membership = [], {}
     footprint = Counter()
     for key, item in sorted(actual.items()):
@@ -111,3 +116,37 @@ def reduce(d, window, rows, proof, groups):
         point["partition_issue"] = Refusal("missing_role", "分类角色不完整，仅保留已验证的总体。").wire()
     point["coverage"]["base"]["obligation"] = proof
     return point
+
+
+
+def compute(bound, groups, raw):
+    endpoints, materials, issue = {}, {}, None
+    d, q = bound.definition, bound.request
+    for side, clock in bound.windows.items():
+        try:
+            relevant = {}
+            for name, rel in (("base", d.program.fact), ("expected", d.program.roster)):
+                relevant[name] = [r for r in raw[name] if clock["start"] <= locate(
+                    r["row"][rel.day], "business_date", d.binding.calendar)[0].isoformat() < clock["end"]]
+            rows, proof, _ = qualify(d, relevant, clock, q.filters)
+            endpoints[side] = reduce(d, clock, rows, proof, groups)
+            materials[side] = {"raw": relevant, "facts": {"base": rows}, "clock": clock, "groups": groups}
+        except Refusal as exc:
+            if side != "reference":
+                raise
+            issue = exc.wire()
+    return endpoints, materials, issue
+
+
+def replay(d, q, original, clock, receipts):
+    require(clock == original["clock"], "window_drift", "原始执行期间与绑定不同。")
+    for name, records in original["raw"].items():
+        source = d.program.links()[name]
+        for item in records:
+            receipt = receipts.get(item["query_id"])
+            require(receipt and receipt["source_id"] == source.source_id and not receipt["truncated"]
+                    and 0 <= item["index"] < receipt["row_count"] and receipt["snapshot"] == source.snapshot_id,
+                    "receipt_mismatch", "材料与授权回执不符。")
+    rows, proof, _ = qualify(d, original["raw"], clock, q.filters)
+    require(rows == original["facts"]["base"], "scope_mismatch", "依据原始条件无法重建计入对象。")
+    return reduce(d, clock, rows, proof, original["groups"])

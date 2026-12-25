@@ -1,3 +1,4 @@
+import { SemanticQuestion } from './Ask'
 import { useState } from 'react'
 import { Link } from 'react-router-dom'
 import { CheckCircle2, ChevronRight, FileCheck2, ListRestart, RotateCcw, ShieldCheck } from 'lucide-react'
@@ -159,6 +160,17 @@ export function ResultView({ result, builder, onDone, onRefresh }: {
     {result.investigation && <InvestigationResult result={result} builder={builder} onRefresh={onRefresh} onDone={onDone} enabled={enabled} />}
     {result.version_analysis && <VersionResult result={result} />}
     {result.report && <Report result={result} enabled={enabled} />}
+    {r.learned && <section className="tg-panel tg-stack"><h2>问题与证据范围</h2>
+      {result.request?.question && <p>原话　{result.request.question}</p>}
+      {(result.plan as Data)?.context?.intent?.summary?.map((s: string, i: number) => <p key={i}>{s}</p>)}
+      {points.map((ep: Data) => {
+        const proof = ep.coverage?.base?.obligation
+        return proof && <p key={ep.id}>{ep.side === 'reference' ? '对照' : '本期'}　按日核对应报 {proof.expected}，实收 {proof.observed}，
+          范围内 {proof.in_scope}，各输入分别计入 {Object.values(proof.qualified).join(' / ')} 条</p>
+      })}
+      <p className="tg-meta">原件核验会重新检查键、计入条件和计算。业务含义以批准定义和已确认范围为准，变化贡献不能单独证明业务原因。</p>
+    </section>}
+    {r.learned && r.active && result.analysis && enabled && <SemanticQuestion releases={[r]} previous={result.id} onDone={onDone} />}
     {result.analysis && result.owned && enabled && <Followup result={result} onDone={onDone} />}
     {(result.analysis || raw) && enabled && <Inquiry result={result} onDone={onDone} />}
     {result.owned && enabled && !raw && !result.report && r.uses.includes('report') && <Issue result={result} onDone={onDone} />}

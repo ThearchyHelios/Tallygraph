@@ -17,6 +17,8 @@ from ..tae.analysis import METHODS, analyze
 from ..tae.requirements import requirements
 from ..tse import aggregate, facts, planning, reader, rollup
 from ..tsm.binding import Tables
+from ..tsm.graph import Scoped
+from ..tse import qualified
 from ..tsm.capabilities import restriction
 from ..tsm.model import ModelRevision
 from . import actions, governance, native, records
@@ -49,6 +51,17 @@ async def prepare(s: AsyncSession, p: Principal, q: Request, *, purpose: str = "
                   pins: dict[str, str] | None = None) -> Planned:
     rel = await authorize(s, p, q.release_id, purpose=purpose)
     d = rel.d
+    context = {}
+    if isinstance(d, Scoped):
+        require(len(q.groups) <= 1, "axis_limit", "此版本每次只核验一个互斥分析轴。")
+        if q.question:
+            from .intent import lookup
+            trace = await lookup(s, p, q)
+            require(trace["manifest"] == rel.row.fingerprint, "intent_drift", "批准版本已变更，请重新确认。")
+            context["intent"] = trace
+        context["obligations"] = {"roster": "day_key_equality", "inputs": {
+            k: digest(term.wire()) for k, term in (("left", d.program.rule.left), ("right", d.program.rule.right))
+            if term}, "restrictions": [f.wire() for f in q.filters]}
     require(not q.as_of or q.as_of <= utcnow(), "future_cutoff", "不能使用未来的知识时点。")
     bound = planning.bind(d, q, purpose)
     needs = requirements(d.model, q, q.reference is not None)
@@ -60,7 +73,8 @@ async def prepare(s: AsyncSession, p: Principal, q: Request, *, purpose: str = "
         try:
             if isinstance(impl, Tables):
                 await governance.check_native(s, impl, publishing=False)
-                detail = await reader.describe_tables(s, impl, p, pins=pins)
+                detail = (await reader.describe_sources(s, d.program.links(), p, pins=pins)
+                          if isinstance(d, Scoped) else await reader.describe_tables(s, impl, p, pins=pins))
             else:
                 detail = await native.preview(s, bound, impl, p)
             require(governance.pin_metadata(detail) == rel.row.manifest["contracts"]["paths"][impl.key],
@@ -68,8 +82,8 @@ async def prepare(s: AsyncSession, p: Principal, q: Request, *, purpose: str = "
             meta[impl.key] = detail
         except Refusal as exc:
             meta[impl.key] = {"error": exc.message, "code": exc.code}
-    methods = {k: editions.active(k)["fingerprint"] for k in ("observation", "analysis")}
-    result = planning.plan(bound, needs, meta, context={**rel.context, "methods": methods, "principal": digest(
+    methods = {k: editions.active(k, isinstance(d, Scoped))["fingerprint"] for k in ("observation", "analysis")}
+    result = planning.plan(bound, needs, meta, context={**rel.context, **context, "methods": methods, "principal": digest(
         [identity(p), p.key_id, p.mode, p.role, sorted(p.groups)])})
     return Planned(rel, bound, result)
 
@@ -154,6 +168,26 @@ async def store_analysis(s: AsyncSession, p: Principal, planned: Planned, dispat
                         parents=[v["id"] for v in points.values()], run_id=run_id)
 
 
+async def fixed_points(s, p, plan, anchor):
+    graph = await records.load(s, p, anchor)
+    row = graph[anchor]
+    q = plan.bound.request
+    require(row.kind == "analysis" and row.release_id == q.release_id and isinstance(plan.release.d, Scoped)
+            and row.body.get("plan"), "anchor_mismatch", "需要同一正式发布下的原始问数。")
+    old = Request.model_validate(row.body["request"])
+    require(old.model_copy(update={"question": "", "implementation": plan.choice["key"]}) == q,
+            "anchor_mismatch", "固定观测不允许更改原有范围或分析目标。")
+    await records.ensure_usable(s, graph, {"C01", *q.operations})
+    points = {}
+    for side, uid in row.body["endpoints"].items():
+        data = graph[uid].body
+        editions.check(data)
+        require(data["vector"] == plan.choice["source"]["vector"] and data["endpoint"]["scope"] == _scope(plan),
+                "anchor_drift", "授权范围或固定快照不同。")
+        points[side] = data["endpoint"]
+    return points, row.body.get("reference_issue")
+
+
 async def execute(s: AsyncSession, p: Principal, q: Request, *, plan_id: str, key: str, purpose: str = "explore",
                   allow_partial: bool = False, run_id: str | None = None, origin: Json | None = None,
                   pins: dict[str, str] | None = None) -> str:
@@ -171,11 +205,22 @@ async def execute(s: AsyncSession, p: Principal, q: Request, *, plan_id: str, ke
                                    budget={"queries": choice["queries"], "rows": q.row_budget, "timeout_s": q.timeout_s})
     async with actions.dispatch(s, p, action) as work:
         reference_issue = None
+        if kind == "workflow" and origin.get("anchor"):
+            points, issue = await fixed_points(s, p, planned, origin["anchor"])
+            result = await store_analysis(s, p, planned, work, points, reference_issue=issue,
+                                          run_id=run_id, origin=origin)
+            work.finish(result, queries=0, rows=0)
+            return result.id
         if isinstance(selected, Tables):
-            raw, receipts = await reader.read(s, selected.facts, vector, p, periods=planned.bound.periods.values(),
+            links = rel.d.program.links() if isinstance(rel.d, Scoped) else selected.facts
+            raw, receipts = await reader.read(s, links, vector, p, periods=planned.bound.periods.values(),
                                               row_budget=q.row_budget, timeout=q.timeout_s, action=action.id,
                                               attempt=action.attempt, meter=work)
-            endpoints, materials, reference_issue = await asyncio.to_thread(_read_tables, planned, selected, raw)
+            if isinstance(rel.d, Scoped):
+                endpoints, materials, reference_issue = await asyncio.to_thread(
+                    qualified.compute, planned.bound, choice["groups"], raw)
+            else:
+                endpoints, materials, reference_issue = await asyncio.to_thread(_read_tables, planned, selected, raw)
             cost = {"queries": len(receipts), "rows": sum(r["row_count"] for r in receipts)}
         else:
             endpoints, receipts = await native.execute(s, planned.bound, selected, choice, p, action.id,
@@ -241,8 +286,14 @@ async def verify(s: AsyncSession, p: Principal, uid: str, *, active_run: str | N
                     "workflow_mismatch", "原生标量与观测不一致。")
         else:
             original = await records.materials(s, record)
-            rebuilt = await asyncio.to_thread(aggregate.aggregate, rel.d.model, original["facts"],
-                                               original["clock"], original.get("groups", point["groups"]))
+            if isinstance(rel.d, Scoped):
+                q = Request.model_validate(record.body["request"])
+                bound = planning.bind(rel.d, q, record.purpose)
+                rebuilt = await asyncio.to_thread(qualified.replay, rel.d, q, original, bound.windows[point["side"]],
+                                                  {r["query_id"]: r for r in record.body["receipts"]})
+            else:
+                rebuilt = await asyncio.to_thread(aggregate.aggregate, rel.d.model, original["facts"],
+                                                   original["clock"], original.get("groups", point["groups"]))
             if original.get("mapping_issue"):
                 rebuilt["partition_issue"] = original["mapping_issue"]
             require(all(point.get(k) == v for k, v in rebuilt.items()), "state_mismatch", "有效事实与封存状态不符。")

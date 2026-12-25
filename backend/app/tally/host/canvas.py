@@ -30,7 +30,7 @@ async def from_result(s: AsyncSession, p: Principal, uid: str, report: bool) -> 
     q = q.model_copy(update={"implementation": plan.choice["key"]})
     name = rel.d.model.name
     return {"name": name + " · 归因分析", "description": "TallyGraph · 结果随本次运行封存，按当前权限打开。",
-            "graph": draft(q, name=name, report=report)}
+            "graph": draft(q, name=name, report=report, anchor=uid if hasattr(rel.d, "program") else None)}
 
 
 async def bind_run(s: AsyncSession, spec: Any, starter: str | None, payload: Json, versions: Json) -> Json:
@@ -54,6 +54,8 @@ async def bind_run(s: AsyncSession, spec: Any, starter: str | None, payload: Jso
             q = task.bind(values)
             plan = await service.prepare(s, p, q, purpose="workflow")
             require(not plan.choice["missing"], "required_material", "语义节点无法覆盖必需项。")
+            if task.anchor:
+                await service.fixed_points(s, p, plan, task.anchor)
             pins = {}
             for sid, v in plan.choice["source"]["vector"].items():
                 if snapshot := v["snapshot"]:
@@ -87,7 +89,7 @@ async def run(s: AsyncSession, task: Task, *, context: Json, state: Json, run_id
         q = task.bind(state.get("input") or {})
         require(binding["request"] == digest(q.wire()), "changed_input", "日期与发起时输入不一致。")
         uid = await service.execute(s, p, q, purpose="workflow", plan_id=binding["plan"], key=key,
-                                    pins=binding["pins"], run_id=run_id, origin={"kind": "workflow", "node": node})
+                                    pins=binding["pins"], run_id=run_id, origin={"kind": "workflow", "node": node, "anchor": task.anchor})
     else:
         ids = []
         for name in task.sources:

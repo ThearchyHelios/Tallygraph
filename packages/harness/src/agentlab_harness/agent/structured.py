@@ -101,6 +101,6 @@ async def run_structured(profile: AgentProfile, model: Any, context: dict, tools
             else:
                 message = str(exc)
             event.update(action="repair", reason=message[:480])
-            feedback = {"rejected": message[:480], "next": "仅修正错误，保留全部业务限制，无法决定时提出问题。"}
+            feedback = {"rejected": message[:480], "next": "这是系统校验提示，不是用户提供的业务要求。自行修正格式，不得向用户追问格式或校验错误。保留原问题的全部业务限制。"}
         messages.extend([AIMessage(content=text[:12000]), HumanMessage(content=encode(feedback))])
     raise Repair("本次工具或修正轮次已用尽，请缩小范围或补齐缺失资料。")

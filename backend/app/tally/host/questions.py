@@ -196,7 +196,7 @@ async def resolve(s: AsyncSession, p: Principal, question: Question) -> Json:
     visible, hits = [], []
     for row, head in rows:
         d = definition(row)
-        if head.paused or "explore" not in d.binding.uses or not audience(p, d):
+        if "program" in row.manifest["definition"] or head.paused or "explore" not in d.binding.uses or not audience(p, d):
             continue
         impl = None
         if question.source_ids:

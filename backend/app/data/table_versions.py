@@ -2275,6 +2275,8 @@ async def gc(session: AsyncSession) -> None:
         for manifest in await session.scalars(select(TallyRelease.manifest).join(
             TallyHead, TallyHead.release_id == TallyRelease.id
         )):
+            program = manifest["definition"].get("program", {})
+            referenced.update(t["snapshot_id"] for t in program.get("sources", {}).values() if t.get("snapshot_id"))
             binding = manifest["definition"]["binding"]
             for path in binding.get("implementations", []):
                 referenced.update(f["snapshot_id"] for f in path.get("facts", {}).values() if f.get("snapshot_id"))
