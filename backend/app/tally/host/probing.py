@@ -1,6 +1,8 @@
 """Short, bounded investigations from an actual contribution, not a configured dashboard."""
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import Field
 from sqlalchemy import select
 
@@ -11,7 +13,9 @@ from app.db.models import DataSource, SourceSnapshot
 from app.db.models_tally import TallyEvent, TallyPin
 from app.ledger.docdraft import verify_quote
 
-from ..contracts import Contract, Label, Member, digest, require
+from ..contracts import Contract, Label, Member, Refusal, digest, require
+from .. import editions
+from ..tsm import predicates
 from ..tae import probes
 from ..tsm.graph import Scoped
 from . import agent, learning, records, service
@@ -25,6 +29,11 @@ class ProbeRequest(Contract):
     exhaustive: bool = False
     previous: Member | None = None
     consent: agent.Consent
+    preview: bool = False
+    proposal: Member | None = None
+    links: list[list[Literal["lead", "association", "necessary", "sufficient", "equivalent"]]] = Field(
+        default_factory=list, max_length=10)
+    basis: str = Field(default="", max_length=600)
 
 
 PROMPT = """
@@ -39,7 +48,7 @@ hypotheses 只允许字符串数组，不允许对象。每项是简短的机制
 "condition":{"field":"列","op":"eq","values":["原值"]},"expect":[依次给出与全部假设数量相等的预测字符串]}
 在同一对象、本期窗口内，是否存在满足 condition 的记录？每种解释依次预测 yes 存在、no 不存在、unknown 无法预测。
 用不同的预测区分竞争解释，同时寻找能推翻当前解释的反证。条件可用 eq/ne/in/not_in/gt/ge/lt/le。
-每个检查只用一个原子。仅在有文字依据时提出检查，缺乏依据用空 tests 并说明需要的材料。
+每个检查只用一个原子，最多四项。预测仅用于探索，资料未明确规定的关系用 unknown，不要把缺少其他证据当作某种解释的必要条件。仅在有文字依据时提出检查，缺乏依据用空 tests 并说明需要的材料。
 """
 
 
@@ -63,9 +72,21 @@ async def inspect(s, p, uid, *, writing=False):
     sides = row.body["endpoints"]
     endpoints = {k: graph[v].body["endpoint"] for k, v in sides.items()}
     material = {k: await records.materials(s, graph[v]) for k, v in sides.items()}
+    if not rel.d.program.domains:
+        require(not writing, "historical_probe", "旧版调查仅可查阅。请按已核对的语义版本重新计算。")
+        prior = await latest(s, p, uid)
+        for source in prior.details["sources"] if prior else []:
+            await current_sources(s, p, source["vector"])
+        return {"id": None, "focus": {"level": "historical", "keys": [], "subject": None,
+                "limit": "旧调查缺少分节点资格和推论依据。仅展示当时原件，不沿用其判断。"},
+                "archive": prior.details if prior else None}, rel
+    editions.check(row.body)
+    for point in sides.values():
+        editions.check(graph[point].body)
     subject = probes.focus(rel.d, endpoints, material)
     prior = await latest(s, p, uid)
     state = prior.details if prior else {}
+    require(not prior or state.get("focus") == subject, "focus_drift", "调查对象或贡献依据已变化，请重新核对。")
     for source in state.get("sources", []):
         await current_sources(s, p, source["vector"])
     return {"id": prior.id if prior else None, "focus": subject, **state}, rel
@@ -82,6 +103,7 @@ async def run(s, p, uid, body):
     require(not any(asset["source_id"] == t.source_id and asset["table"] == t.table
                     for t in rel.d.program.sources.values()), "circular_evidence", "不能用计算原表作为独立取证来源。")
     focus = state["focus"]
+    require(focus.get("subject"), "no_subject", focus["limit"])
     previous = state.get("hypotheses")
     notes = body.materials
 
@@ -95,6 +117,9 @@ async def run(s, p, uid, body):
         plan = probes.Agenda.model_validate(obj)
         if (previous and previous != plan.hypotheses) or len(set(plan.hypotheses)) != len(plan.hypotheses):
             raise agent.Repair("已有解释不可更名、改序或重复。")
+        signatures = set()
+        if len(plan.tests) > 4:
+            raise agent.Repair("本轮只提交最有区分力的至多四项检查。")
         for check in plan.tests:
             link = check.relation
             names = {link.day, check.condition.field, *link.keys}
@@ -102,6 +127,14 @@ async def run(s, p, uid, body):
                     len(set(link.keys)) == len(link.keys) and link.day not in link.keys and
                     names <= asset["columns"].keys()):
                 raise agent.Repair(f"取证映射 {link.wire()} 无效。只用 T1，keys 填与 {focus['keys']} 对应的列名，不含日期。")
+            signature = digest([link.keys, link.day, check.condition.wire()])
+            if signature in signatures:
+                raise agent.Repair("同一观察只能有一组预测。")
+            signatures.add(signature)
+            try:
+                predicates.literals(check.condition, predicates.domain(asset["columns"][check.condition.field]))
+            except Refusal as exc:
+                raise agent.Repair(exc.message) from None
             if any(str(v) not in notes for v in check.condition.values):
                 raise agent.Repair("取证判断值必须出现在本次授权的证据说明里。")
             if len(check.expect) != len(plan.hypotheses) or not verify_quote(notes, check.quote):
@@ -111,7 +144,33 @@ async def run(s, p, uid, body):
     goal = {"线索": focus, "正式定义": rel.d.model.description, "证据说明": notes,
             "T1": {"name": asset["table"], "columns": asset["columns"]},
             "此前解释": previous, "此前核查": state.get("verdict")}
-    plan, audit = await agent.ask(s, p, body.consent, PROMPT, goal, accept, steps=4)
+    binding = digest([state["id"], focus, asset, notes, body.lineage, body.exhaustive, rel.row.fingerprint])
+    require(not body.links or body.proposal and body.basis.strip(), "approval_required",
+            "正式推论须先查看预测，逐项确认逻辑方向并说明依据。")
+    if body.proposal:
+        proposal = await s.get(TallyEvent, body.proposal)
+        require(not body.preview and proposal and proposal.kind == "probe_proposal" and proposal.subject_id == uid
+                and proposal.actor_id == identity(p) and proposal.details["binding"] == binding,
+                "proposal_changed", "预测、材料或调查范围已变，请重新核对。")
+        plan = probes.Agenda.model_validate(proposal.details["plan"])
+        audit = proposal.details["audit"]
+    else:
+        plan, audit = await agent.ask(s, p, body.consent, PROMPT, goal, accept, steps=4)
+    if body.preview:
+        proposal = event(p, uid, "probe_proposal", binding=binding, plan=plan.wire(), audit=audit)
+        s.add(proposal)
+        await s.commit()
+        return {"proposal": proposal.id, **plan.wire(), "focus": focus}
+    approval = None
+    if body.links:
+        probes.obligations(plan, body.links, body.proposal)
+        auth = event(p, uid, "probe_implications", reason=body.basis,
+                     proposal=body.proposal, links=body.links, binding=binding)
+        s.add(auth)
+        await s.commit()
+        approval = auth.id
+    links, required = probes.obligations(plan, body.links, approval)
+    committed = [t for j,t in enumerate(plan.tests) if any(link not in ("lead", "association") for link in links[j])]
     history = list(state.get("history", []))
     queue, seen = list(plan.tests), set()
     vector = {}
@@ -122,12 +181,13 @@ async def run(s, p, uid, body):
         # Newly authorized sources can challenge the entire earlier assessment.
         if not seen and not any(v["status"] != "contradicted" for v in verdict):
             verdict = probes.assess(plan.hypotheses, [])
-        action = probes.next_probe(queue, verdict)
+        action = probes.next_probe(queue, verdict, [t for t in committed if t in queue])
         if not action:
             break
         check, live, contrasts = action
         queue.remove(check)
         link = check.relation
+        index = plan.tests.index(check)
         signature = digest([link.wire(), check.condition.wire()])
         if signature in seen:
             continue
@@ -137,13 +197,15 @@ async def run(s, p, uid, body):
             projection = learning.projection(asset, fields)
             cached[tuple(fields)] = await learning.read_trial(s, p, {"probe": projection})
         raw, receipts, vector = cached[tuple(fields)]
-        result = probes.check(check, focus, raw["probe"], exhaustive=body.exhaustive)
+        spec = predicates.domain(asset["columns"][check.condition.field])
+        result = probes.check(check, focus, raw["probe"], exhaustive=body.exhaustive, spec=spec)
         origin = digest(body.lineage)
         for old in history:
             if old["material"] == result["material"] or old["snapshot"] == asset["snapshot_id"]:
                 origin = old["origin"]
                 break
-        step = {**result, "probe": check.wire(), "round": source_no+1, "origin": origin,
+        step = {**result, "approval": approval, "links": links[index], "required": required,
+                "test_id": digest([approval, index]), "index": index, "domain": spec.wire(), "probe": check.wire(), "round": source_no+1, "origin": origin,
                 "snapshot": asset["snapshot_id"], "receipts": receipts, "live_before": live,
                 "contrasts": contrasts}
         history.append(step)
@@ -156,7 +218,6 @@ async def run(s, p, uid, body):
                 return obj["next"]
             raise agent.Repair("仅给出简短的下一步取证问题。")
 
-        from ..contracts import Refusal
         try:
             next_step, review = await agent.ask(
                 s, p, body.consent,
@@ -170,11 +231,12 @@ async def run(s, p, uid, body):
                 raise
             audit["followup"] = {"unavailable": exc.code}
             next_step = "后续建议生成未完成。请核对尚未排除的解释和独立反证。"
-    source = {"vector": vector, "lineage": body.lineage, "exhaustive": body.exhaustive,
+    source = {"previous": state["id"], "asset": asset, "vector": vector, "approval": approval, "basis": body.basis if approval else "",
+              "proposal": body.proposal, "binding": binding, "plan": plan.wire(), "lineage": body.lineage, "exhaustive": body.exhaustive,
               "materials": notes, "audit": audit, "snapshot": asset["snapshot_id"], "table": asset["table"]}
-    outcome = {"hypotheses": plan.hypotheses, "history": history, "sources": [*sources, source],
+    outcome = {"focus": focus, "hypotheses": plan.hypotheses, "history": history, "sources": [*sources, source],
                "verdict": verdict, "previous": state["id"], "next": next_step,
-               "limit": "预测和映射是待复核假设。检查只判断材料是否符合预测，不确立因果，不改变正式定义。"}
+               "limit": "引文仅定位材料。未经确认的推测和关联只作为线索。方向判断仅在本轮确认的规则、对象、期间和覆盖范围内有效，不确立因果。"}
     async with lock("tally-probe:" + uid), pin_lock():
         await current_sources(s, p, vector)
         current, _ = await inspect(s, p, uid, writing=True)
@@ -194,7 +256,7 @@ async def run(s, p, uid, body):
 
 
 async def verify(s, p, uid):
-    state, _ = await inspect(s, p, uid)
+    state, rel = await inspect(s, p, uid)
     require(state.get("history"), "no_history", "还没有可复核的取证。")
     cache = {}
     for i, step in enumerate(state["history"]):
@@ -208,7 +270,33 @@ async def verify(s, p, uid):
         if key not in cache:
             raw, _, _ = await learning.read_trial(s, p, {"probe": learning.projection(asset, fields)})
             cache[key] = raw["probe"]
-        rebuilt = probes.check(check, state["focus"], cache[key], exhaustive=source["exhaustive"])
+        recorded = source["asset"]
+        require(recorded["source_id"] == sid and recorded["table"] == asset["table"]
+                and recorded["snapshot_id"] == asset["snapshot_id"] == step["snapshot"]
+                and step["domain"] == predicates.domain(recorded["columns"][check.condition.field]).wire()
+                and source["binding"] == digest([source["previous"], state["focus"], recorded, source["materials"],
+                                                 source["lineage"], source["exhaustive"], rel.row.fingerprint]),
+                "source_drift", "取证快照、业务范围或字段类型与确认记录不同。")
+        approval = source.get("approval")
+        plan = probes.Agenda.model_validate(source["plan"])
+        review = []
+        if approval:
+            auth = await s.get(TallyEvent, approval)
+            proposal = await s.get(TallyEvent, source["proposal"])
+            require(auth and proposal and auth.kind == "probe_implications" and proposal.kind == "probe_proposal"
+                    and auth.subject_id == proposal.subject_id == uid
+                    and auth.actor_id == proposal.actor_id == identity(p)
+                    and auth.reason == source["basis"] and auth.details["proposal"] == proposal.id
+                    and auth.details["binding"] == proposal.details["binding"] == source["binding"]
+                    and proposal.details["plan"] == plan.wire(), "approval_drift", "取证确认与原提议不一致。")
+            review = auth.details["links"]
+        links, required = probes.obligations(plan, review, approval)
+        j = step["index"]
+        require(step["approval"] == approval and plan.tests[j] == check and plan.hypotheses == state["hypotheses"]
+                and step["test_id"] == digest([approval, j]) and step["links"] == links[j]
+                and step["required"] == required, "link_drift", "预测、依赖或推论方向发生变化。")
+        rebuilt = probes.check(check, state["focus"], cache[key], exhaustive=source["exhaustive"],
+                               spec=predicates.Domain.model_validate(step["domain"]))
         require(all(rebuilt[k] == step[k] for k in ("finding", "matched", "checked", "material"))
                 and verify_quote(source["materials"], check.quote)
                 and step["after"] == [v["status"] for v in probes.assess(state["hypotheses"], state["history"][:i+1])],
