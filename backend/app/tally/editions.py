@@ -20,7 +20,7 @@ _SHARED = ("contracts", "tsm/model", "tsm/evaluation", "tsm/capabilities")
 _METHODS = {
     "observation": ("tse/1.0.0", ("tsm/binding", "tse/calendar", "tse/facts", "tse/aggregate")),
     "analysis": ("tae/1.0.0", (
-        "tae/requirements", "tae/analysis", "tae/contributions", "tae/formula", "tae/search", "tse/rollup",
+        "tse/materials", "tse/planning", "tae/requirements", "tae/analysis", "tae/contributions", "tae/formula", "tae/search", "tse/rollup",
         "host/service:calculate,reference_of", "app/analysis/decompose:_as_fraction_or_zero,ratio_effects",
         "app/engine/issuance:decide_tier")),
     "investigation": ("tae.investigation/1.0.0", (
@@ -51,11 +51,11 @@ def _fingerprint(spec: str) -> str:
 def active(kind: str, scoped: bool = False) -> Json:
     edition, units = _METHODS[kind]
     if scoped and kind == "observation":
-        edition += ".scoped-2"
-        units = (*units, "tsm/knowledge", "tsm/graph", "tsm/predicates", "tse/qualified", "tse/request")
+        edition += ".scoped-3"
+        units = (*units, "tse/reader:columns,compile_projection,read", "tsm/identity", "tsm/knowledge", "tsm/graph", "tsm/predicates", "tse/qualified", "tse/request")
     if scoped and kind == "analysis":
-        edition += ".scoped-2"
-        units = (*units, "tae/axes", "tse/request", "tsm/predicates")
+        edition += ".scoped-3"
+        units = (*units, "host/service:demands", "host/intent:assemble,check_reading,title,destinations", "tae/axes", "tse/request", "tsm/predicates")
     runtime = {"python": platform.python_implementation() + " " + platform.python_version(),
                "decimal": decimal.__libmpdec_version__, "pydantic": pydantic.__version__}
     manifest = {"edition": edition, "runtime": runtime, "sources": {u: _fingerprint(u) for u in (*_SHARED, *units)}}

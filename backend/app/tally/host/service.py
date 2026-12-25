@@ -13,10 +13,10 @@ from app.engine.issuance import decide_tier
 
 from .. import editions
 from ..contracts import AnalysisOptions, Json, Refusal, digest, exact, number, require
-from ..tse.request import Request, obligations, scope as logical_scope
+from ..tse.request import Request, obligations, member_scope
 from ..tae.analysis import METHODS, analyze
 from ..tae.requirements import requirements
-from ..tse import aggregate, facts, planning, reader, rollup
+from ..tse import aggregate, facts, planning, reader, materials as contracts
 from ..tsm.binding import Tables
 from ..tsm.graph import Scoped
 from ..tse import qualified
@@ -60,15 +60,21 @@ async def prepare(s: AsyncSession, p: Principal, q: Request, *, purpose: str = "
             trace = await lookup(s, p, q)
             require(trace["manifest"] == rel.row.fingerprint, "intent_drift", "批准版本已变更，请重新确认。")
             context["intent"] = trace
-        if not q.groups and {"C05", "C06"} & set(q.operations):
-            context["axis_method"] = editions._fingerprint("tae/axes")
         context["obligations"] = obligations(d, q)
     require(not q.as_of or q.as_of <= utcnow(), "future_cutoff", "不能使用未来的知识时点。")
     bound = planning.bind(d, q, purpose)
-    needs = requirements(d.model, q, q.reference is not None)
+    needs = demands(bound)
+    if trace := context.get("intent"):
+        for route in trace["routes"]:
+            dest = route["destination"]
+            if dest[0] == "claim":
+                require(any(n["operation"] == dest[1] and n["required"] for n in needs),
+                        "unplanned_goal", "已绑定的目标没有对应的必需分析任务。")
+    if any(n["rank"] for n in needs):
+        context["axis_method"] = editions._fingerprint("tae/axes")
     # A disabled reference must not be fetched or projected in the preview.
     # All other capabilities are judged separately on each candidate path.
-    check_enabled(rel, {"C01", "C04"} if q.reference else {"C01"})
+    check_enabled(rel, {n["operation"] for n in needs if n["access"]})
     meta = {}
     for impl in d.binding.implementations:
         try:
@@ -130,23 +136,23 @@ def _read_tables(planned: Planned, path: Tables, raw: dict[str, list[Json]]) -> 
     return endpoints, materials, reference_issue
 
 
+def demands(bound):
+    return requirements(bound.definition.model, bound.request, bound.request.reference is not None,
+                        discover=isinstance(bound.definition, Scoped), scope=contracts.coordinate(bound),
+                        actual_pair="reference" in bound.windows)
+
+
 def calculate(m: ModelRevision, options: AnalysisOptions, target: Json, reference: Json | None, *,
-              disabled: list[str], reference_issue: Json | None = None, replay=analyze) -> Json:
-    proofs = {}
-    if "C03" in options.operations + options.preferred and not restriction(m, "C03", disabled):
-        for point in (target, reference):
-            if point and point["kind"] == "actual" and point["groups"] == options.groups:
-                try:
-                    proofs[point["id"]] = rollup.prove(m, point)
-                except Refusal as exc:
-                    proofs[point["id"]] = {"issue": exc.wire()}
-    return replay(m, options, target, reference, disabled=tuple(disabled),
+              disabled: list[str], needs: list[Json], offers=None, reference_issue: Json | None = None,
+              replay=analyze) -> Json:
+    receipts, proofs = contracts.discharge(m, needs, target, reference, reference_issue, offers)
+    return replay(m, options, target, reference, disabled=tuple(disabled), needs=needs, receipts=receipts,
                   reference_issue=reference_issue, rollups=proofs)
 
 
 def _scope(planned: Planned) -> str:
     b, choice = planned.bound, planned.choice
-    scope = logical_scope(b.request) if isinstance(planned.release.d, Scoped) else planning.scope(b.request.filters)
+    scope = member_scope(b.request, b.definition.program) if isinstance(b.definition, Scoped) else planning.scope(b.request.filters)
     return digest([planned.release.row.id, choice["key"], scope,
                    {sid: v["domain"] for sid, v in choice["source"]["vector"].items()}])
 
@@ -162,7 +168,8 @@ async def store_analysis(s: AsyncSession, p: Principal, planned: Planned, dispat
     if target.get("axis_search"):
         options = options.model_copy(update={"groups": target["groups"]})
     result = await asyncio.to_thread(calculate, rel.d.model, options, target, ref,
-                                     disabled=disabled, reference_issue=reference_issue)
+                                     disabled=disabled, reference_issue=reference_issue,
+                                     needs=planned.plan["needs"], offers=planned.choice["offers"])
     tier = decide_tier(missing_required=result["missing"], missing_expected=[
         c["operation"] for c in result["checks"] if c["state"] != "satisfied"
         and c["operation"] in q.preferred], unmatched=[], strict=True)
@@ -220,15 +227,15 @@ async def execute(s: AsyncSession, p: Principal, q: Request, *, plan_id: str, ke
             links = rel.d.program.links() if isinstance(rel.d, Scoped) else selected.facts
             raw, receipts = await reader.read(s, links, vector, p, periods=planned.bound.periods.values(),
                                               row_budget=q.row_budget, timeout=q.timeout_s, action=action.id,
-                                              attempt=action.attempt, meter=work)
+                                              attempt=action.attempt, meter=work,
+                                              projection=rel.d.program.links(choice["projection"])
+                                              if isinstance(rel.d, Scoped) else None)
             if isinstance(rel.d, Scoped):
                 endpoints, materials, reference_issue = await asyncio.to_thread(
                     qualified.compute, planned.bound, choice["groups"], raw)
-                method = "C06" if rel.d.model.ratio else "C05"
-                if (not q.groups and method in q.operations and not choice["missing"]
-                        and not restriction(rel.d.model, method, rel.head.disabled)):
+                if choice["axes"]:
                     from ..tae.axes import select_axis
-                    search, selected_points = await asyncio.to_thread(select_axis, rel.d, materials, endpoints)
+                    search, selected_points = await asyncio.to_thread(select_axis, rel.d, materials, endpoints, choice["axes"])
                     for side, point in selected_points.items():
                         endpoints[side] = point
                         materials[side]["groups"] = point["groups"]
@@ -268,6 +275,7 @@ async def execute(s: AsyncSession, p: Principal, q: Request, *, plan_id: str, ke
             if isinstance(rel.d, Scoped):
                 context = planned.plan["context"]
                 body["binding"] = {k: context[k] for k in ("intent", "obligations") if k in context}
+                body["binding"]["projection"] = choice["projection"]
             if isinstance(selected, Tables):
                 body["receipts"] = receipts
             else:
@@ -309,11 +317,16 @@ async def verify(s: AsyncSession, p: Principal, uid: str, *, active_run: str | N
                 binding = record.body.get("binding", {})
                 require(obligations(rel.d, q) == binding.get("obligations"),
                         "obligation_drift", "原件求值条件或适用输入不一致。")
+                expected = rel.d.program.links(binding["projection"])
+                require(all(set(item["row"]) == set(reader.columns(expected[name]))
+                            for name, records_read in original["raw"].items() for item in records_read),
+                        "projection_drift", "实收字段不符合原定投影。")
                 if q.question:
                     from .intent import check_reading
                     check_reading(binding.get("intent"), q, rel)
                 if row.kind == "analysis":
-                    require(logical_scope(q) == logical_scope(Request.model_validate(data["request"])),
+                    require(member_scope(q, rel.d.program) ==
+                            member_scope(Request.model_validate(data["request"]), rel.d.program),
                             "logic_drift", "分析和实际观测的逻辑范围不一致。")
                 rebuilt = await asyncio.to_thread(qualified.replay, rel.d, q, original, bound.windows[point["side"]],
                                                   {r["query_id"]: r for r in record.body["receipts"]})
@@ -338,17 +351,38 @@ async def verify(s: AsyncSession, p: Principal, uid: str, *, active_run: str | N
         replay = METHODS.get(result["edition"])
         require(replay, "method_unavailable", "历史方法未安装，只能查看原件。")
         points = {side: graph[k].body["endpoint"] for side, k in data["endpoints"].items()}
-        if search := points["target"].get("axis_search"):
+        frozen = data.get("plan")
+        request = Request.model_validate(data["request"])
+        bound = planning.bind(rel.d, request, row.purpose)
+        needs = demands(bound)
+        choice = None
+        if frozen:
+            metadata = {c["key"]: c["source"] for c in frozen["choices"]}
+            rebuilt_plan = planning.plan(bound, needs, metadata, context=frozen["context"])
+            require(rebuilt_plan == frozen, "contract_drift", "原始问题、材料需求或实现选择无法复现。")
+            choice = next(c for c in frozen["choices"] if c["key"] == frozen["selected"])
+            if request.question:
+                from .intent import check_reading
+                check_reading(frozen["context"].get("intent"), request, rel)
+            for side, key in data["endpoints"].items():
+                point = points[side]
+                if isinstance(rel.d, Scoped):
+                    require(graph[key].body["binding"]["projection"] == choice["projection"],
+                            "projection_drift", "封存字段与批准计划不同。")
+                require(point["window"] == bound.windows.get(side) and point["side"] == side
+                        and graph[key].body["path"] == choice["key"], "coordinate_drift", "观测期间或执行路径不符。")
+        if (search := points["target"].get("axis_search")) and choice:
             from ..tae.axes import select_axis
             materials = {side: await records.materials(s, graph[k]) for side, k in data["endpoints"].items()}
-            ranking, _ = await asyncio.to_thread(select_axis, rel.d, materials, points)
+            ranking, _ = await asyncio.to_thread(select_axis, rel.d, materials, points, choice["axes"])
             expected = (data.get("plan") or {}).get("context", {}).get("axis_method")
             require(ranking == search and (not expected or expected == editions._fingerprint("tae/axes")),
                     "axis_drift", "分析轴选择未能复现。")
         ref = points.get("reference") or reference_of(rel, points["target"], data["approval"])
         replayed = await asyncio.to_thread(calculate, rel.d.model, AnalysisOptions.model_validate(result["options"]),
                                            points["target"], ref, disabled=data.get("disabled", []),
-                                           reference_issue=data.get("reference_issue"), replay=replay)
+                                           reference_issue=data.get("reference_issue"), replay=replay,
+                                           needs=needs, offers=choice and choice["offers"])
         require(replayed["comparison"] == result["comparison"] and replayed["views"] == result["views"],
                 "value_mismatch", "原始比较或分项数值未能复现。")
         require(replayed["claims"] == result["claims"], "claim_mismatch", "声明内容、适用范围或结论边界不同。")

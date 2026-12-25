@@ -25,6 +25,26 @@ def scope(q):
                                      "members": sorted(set(f.members))} for f in q.filters]}
 
 
+def member_scope(q, program):
+    """Canonical membership for endpoint equality, separate from verbatim occurrence routes."""
+    from ..tsm.identity import predicate, slots
+    from ..tsm.knowledge import Test
+    from ..contracts import digest
+    refs = slots(program)
+    def visit(node):
+        if type(node) is int:
+            f = q.filters[node]
+            col = program.roles[f.dimension]
+            test = Test(field=col, op="in" if f.op == "in" else "not_in", values=f.members)
+            return digest(predicate(test, program.domains[col], refs[col]))
+        if "not" in node:
+            return digest(["not", visit(node["not"])])
+        op, children = next(iter(node.items()))
+        return digest([op, sorted(set(map(visit, children)))])
+    root = tree(q)
+    return visit(root) if root is not None else None
+
+
 def explain(q, model):
     def show(node):
         if type(node) is int:
@@ -76,7 +96,8 @@ def parse(tokens):
 
 
 def obligations(d, q):
-    return {"roster": "day_key_equality", "population": d.program.rule.wire()["population"],
+    return {"release": q.release_id, "period": q.period.wire(), "reference": q.reference.wire() if q.reference else None,
+            "operations": q.operations, "preferred": q.preferred, "groups": q.groups, "roster": "day_key_equality", "population": d.program.rule.wire()["population"],
             "query": scope(q), "roles": {f.dimension: d.program.roles.get(f.dimension) for f in q.filters},
             "types": {k: v.wire() for k, v in d.program.domains.items()},
             "inputs": {k: v.wire() for k, v in d.program.rule.inputs().items()}}

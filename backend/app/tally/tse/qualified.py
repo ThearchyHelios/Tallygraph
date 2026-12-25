@@ -103,10 +103,16 @@ def qualify(d: Scoped, raw, window, filters=(), logic=None):
             values[name] = exact(value)
         if not values:
             continue
-        members = {k: pg.domains[col].key(row[col]) for k, col in pg.roles.items()
-                   if row[col] is not None and str(row[col]).strip()}
+        members, member_gaps = {}, {}
+        for k, col in pg.roles.items():
+            if row.get(col) is not None and str(row[col]).strip():
+                try:
+                    members[k] = pg.domains[col].key(row[col])
+                except Refusal as exc:
+                    # Optional projection. Required predicates have already been evaluated above.
+                    member_gaps[k] = exc.wire()
         rows.append({"id": digest(key), "at": key[0], "day": key[0], "members": members,
-                     "labels": members, "values": values, "coordinate": [item["query_id"], item["index"]]})
+                     "labels": members, "member_gaps": member_gaps, "values": values, "coordinate": [item["query_id"], item["index"]]})
     proof.update(population=population, in_scope=selected, participants=len(rows), ineligible=selected-len(rows),
                  qualified=dict(footprint), zeros=dict(zeros), membership=digest(list(membership.items())),
                  contexts={name: digest([window, rule.wire()["population"], logic,
@@ -154,6 +160,9 @@ def reduce(d, window, rows, proof, groups):
     try:
         buckets = defaultdict(list)
         for r in rows:
+            for role in groups:
+                if gap := r.get("member_gaps", {}).get(role):
+                    raise Refusal(gap["code"], gap["message"])
             require(all(k in r["members"] for k in groups), "missing_role", "计入对象缺少分组成员。")
             buckets[tuple(r["members"][k] for k in groups)].append(r)
         require(buckets and len(buckets) <= d.model.policy.max_groups, "partition_size", "没有可分组对象或分组过多。")

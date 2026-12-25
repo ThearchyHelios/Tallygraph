@@ -143,7 +143,7 @@ class Meter(Protocol):
 
 async def read(session: AsyncSession, links: dict[str, Link], vector: Json, principal: Any,
                *, periods: Iterable[Period], row_budget: int, timeout: int, action: str,
-               meter: Meter, attempt: int = 1) -> tuple[dict[str, list[Json]], list[Json]]:
+               meter: Meter, attempt: int = 1, projection=None) -> tuple[dict[str, list[Json]], list[Json]]:
     rows: dict[str, list[Json]] = {k: [] for k in links}
     receipts: list[Json] = []
     remaining = row_budget
@@ -155,6 +155,13 @@ async def read(session: AsyncSession, links: dict[str, Link], vector: Json, prin
         source = await table_versions.resolve_source(session, src, expected["snapshot"])
         require({k: verify_schema(source.schema_cache, src, v) for k, v in branches.items()} == expected["schemas"],
                 "schema_changed", "来源字段结构已发生变化。")
+        if projection is not None:
+            # Validate the complete pinned binding above, then read just its requested subset.
+            projected = {k: projection[k] for k in branches}
+            require(all(link.model_copy(update={"fields": branches[k].fields}) == branches[k]
+                        and set(columns(link)) <= set(columns(branches[k])) for k, link in projected.items()),
+                    "projection", "执行投影超出已授权的字段与身份。")
+            branches = projected
         sql, layout = compile_projection(source, branches, periods)
         started, query_id = datetime.now(UTC), new_id()
         require(remaining > 0, "row_budget", "行数预算不足。")

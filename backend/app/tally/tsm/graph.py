@@ -25,11 +25,12 @@ class Program(Contract):
     control: dict[str, predicates.Domain] = Field(default_factory=dict, exclude_if=lambda x: not x)
     evidence: Json = Field(default_factory=dict)
 
-    def links(self) -> dict[str, FactBinding]:
+    def links(self, axes=None) -> dict[str, FactBinding]:
         result = {}
         for key, rel in (("base", self.fact), ("expected", self.roster)):
             if rel:
-                names = sorted(self.rule.columns() | set(self.roles.values())) if key == "base" else []
+                projected = {self.roles[r] for r in (self.roles if axes is None else axes)}
+                names = sorted(self.rule.columns() | projected) if key == "base" else []
                 result[key] = FactBinding(**self.sources[rel.table].wire(), date_column=rel.day, key=rel.keys,
                                           fields={f"c{i}": n for i, n in enumerate(names)})
         return result

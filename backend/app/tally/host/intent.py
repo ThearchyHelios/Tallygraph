@@ -13,6 +13,7 @@ from app.db.models_tally import TallyEvent
 from ..contracts import Constraint, Contract, Member, Period, Reference, Refusal, digest, require
 from ..tse.request import Request, explain, parse, tree
 from ..tse.planning import bind
+from ..tae.requirements import contribution
 from . import agent, records
 from .access import authorize, event, identity
 
@@ -103,13 +104,19 @@ def assemble(reading, body, rel, previous):
     inherited = list(previous.filters) if previous else []
     filters, tokens, edits = [], [], []
     groups = previous.groups if previous else []
-    goal = ("explain" if previous and {"C05", "C06"} & set(previous.operations)
-            else "compare" if ref else "value")
+    goals = set()
+    method = contribution(rel.d.model)
+    if previous and (set(previous.operations) - {"C01", "C02", "C04", method}
+                     or previous.preferred or previous.implementation or previous.method != "auto"
+                     or previous.reference and previous.reference.kind != "actual"):
+        raise agent.Repair("前次含独立操作、固定路径或特殊参照，不能无损继承，请重新提问。")
     seen = set()
+    if not previous and not any(c.use == "metric" for c in reading.clauses):
+        raise agent.Repair("未定位所问业务概念的原文，须逐段标注或请用户明确。")
+    if len([c for c in reading.clauses if c.use == "group"]) > 1:
+        raise agent.Repair("原问题需要多个分组。本阶段一次只能按一个角色分组，请追问用户选择，不能替用户省略。")
     for c in reading.clauses:
         use = c.use
-        if use == "metric" and c.period:
-            use = "period"
         attached = {k for k, v in c.wire().items() if v and k not in {"use", "quote"}}
         if c.metric and c.metric not in (reading.metric, rel.d.model.name):
             raise agent.Repair("各段指标与选择不一致。")
@@ -117,8 +124,8 @@ def assemble(reading, body, rel, previous):
                    "group": {"role"}, "filter": {"role", "op", "members"}}
         if unused := attached - allowed.get(use, set()):
             raise agent.Repair(f"{c.quote} 包含未绑定的字段 {sorted(unused)}，请拆成独立分段。")
-        key = (use, c.role)
-        if key in seen and use in allowed and use != "filter":
+        key = use
+        if key in seen and use in allowed and use not in ("filter", "goal"):
             raise agent.Repair(f"{use} 的绑定重复，请合并或追问。")
         seen.add(key)
         if c.metric and c.use != "metric":
@@ -132,7 +139,7 @@ def assemble(reading, body, rel, previous):
         if use == "goal":
             if not c.goal:
                 raise agent.Repair("请明确目标。")
-            goal = c.goal
+            goals.add(c.goal)
         if use == "inherit" and not previous:
             raise agent.Repair("没有可沿用的上次记录。")
         if use in ("and", "or", "not", "open", "close"):
@@ -175,18 +182,46 @@ def assemble(reading, body, rel, previous):
             logic = parse(tokens)
     except Refusal as error:
         raise agent.Repair(error.message) from None
-    if not target or (goal != "value" and not ref):
+    if not goals:
+        goals.add("explain" if previous and method in previous.operations else "compare" if ref else "value")
+    if not target or (goals - {"value"} and not ref):
         raise agent.Repair("缺少本期或比较依据，请补全或追问。")
-    if goal == "value" and ref:
+    if goals == {"value"} and ref:
         raise agent.Repair("存在实际参照，目标应为比较或解释。")
     ops = ["C04"] if ref else ["C01"]
-    if goal == "explain":
-        ops.append("C06" if rel.d.model.ratio else "C05")
+    if "explain" in goals:
+        if not method:
+            raise agent.Repair("该输出没有能回答变化贡献的已知方法，请确认是否仅作比较。")
+        ops.append(method)
     q = Request(question=body.text, period=target, reference=ref, release_id=rel.row.id,
                 source_ids=body.source_ids or (previous.source_ids if previous else []),
                 operations=ops, groups=groups, filters=filters, logic=logic)
     bind(rel.d, q, "explore")
     return q
+
+
+def destinations(reading, q, model):
+    # Preserve occurrences, including identical restrictions in separate subtrees.
+    leaf = len(q.filters) - sum(c.use == "filter" and c.op != "clear" for c in reading.clauses)
+    targets = {"value": "C01", "compare": "C04", "explain": contribution(model)}
+    routes = []
+    for i, clause in enumerate(reading.clauses):
+        use = clause.use
+        if use == "goal":
+            route = ["claim", targets[clause.goal]]
+        elif use == "group":
+            route = ["claim", "C02", *q.groups]
+        elif use == "filter" and clause.op != "clear":
+            route = ["filters", leaf, q.filters[leaf].dimension]
+            leaf += 1
+        elif use in ("period", "reference", "metric"):
+            route = ["window", "target" if use == "period" else use] if use != "metric" else ["release", q.release_id]
+        elif use in ("connective", "inherit"):
+            route = [use]
+        else:
+            route = ["logic", "clear" if use == "filter" else use, digest(tree(q))]
+        routes.append({"clause": i, "destination": route})
+    return routes
 
 
 def title(q, model):
@@ -199,7 +234,7 @@ def title(q, model):
     lines.append("各期、各输入共同限定　" + explain(q, model))
     if q.groups:
         lines.append("分组 " + model.dimensions[q.groups[0]].label)
-    if {"C05", "C06"} & set(q.operations):
+    if contribution(model) in q.operations:
         lines.append("分析变化贡献" + ("" if q.groups else "，在可证明的分区中自动选轴"))
     return lines
 
@@ -220,7 +255,7 @@ async def lookup(s, p, q):
 def check_reading(trace, q, rel):
     from types import SimpleNamespace
     from pydantic import ValidationError
-    require(trace and trace.get("schema") == 2 and trace.get("request_hash") == digest(q.wire()),
+    require(trace and trace.get("schema") == 3 and trace.get("request_hash") == digest(q.wire()),
             "unbound_logic", "旧问题未留存完整逻辑，请重新理解原话。")
     try:
         old = Request.model_validate(trace["prior"]) if trace.get("prior") else None
@@ -228,7 +263,8 @@ def check_reading(trace, q, rel):
                            SimpleNamespace(text=q.question, source_ids=q.source_ids), rel, old)
     except (agent.Repair, ValidationError) as exc:
         raise Refusal("intent_drift", "无法从原话分段恢复绑定条件。") from exc
-    require(rebuilt == q and trace["summary"] == title(q, rel.d.model),
+    require(rebuilt == q and trace["summary"] == title(q, rel.d.model)
+            and trace["routes"] == destinations(Reading.model_validate(trace["reading"]), q, rel.d.model),
             "intent_drift", "问题逻辑、期间、操作或条件去向与确认结果不同。")
 
 
@@ -255,7 +291,11 @@ async def understand(s, p, body):
                 continue
         options["M" + str(len(options)+1)] = item
     require(0 < len(options) <= 50, "no_metric", "请缩小目录或确认所选发布和授权来源。")
-    context = {"原话": body.text, "目录": {
+    context = {"原话": body.text,
+               "可执行目标": "value 返回本期，compare 包括两期原值与差额，explain 还包含变化贡献。"
+                         "未指定分组时由系统从可证明分区自动选轴，无需指定算法。明确要求的维度不可替换。"
+                         "可分段提出多个相容目标，不支持多组并列拆解或确立因果。",
+               "目录": {
         k: [v["name"], v["description"], [d["label"] for d in v["dimensions"].values()],
             {"业务时区": v["calendar"]["zone"], "今天": datetime.now(ZoneInfo(v["calendar"]["zone"])).date().isoformat()}]
         for k, v in options.items()}}
@@ -267,6 +307,8 @@ async def understand(s, p, body):
         if set(obj) == {"question"} and isinstance(obj["question"], str) and obj["question"].strip():
             return obj["question"][:600]
         reading = Reading.model_validate(obj)
+        if sum(c.use == "group" for c in reading.clauses) > 1:
+            return "识别出多个分组要求，当前一次只能核验一个分组。请明确此次保留的维度，或拆开问。"
         hits = [v for k, v in options.items() if reading.metric in (v["name"], k)]
         if len(hits) != 1:
             raise agent.Repair(f"请使用本次目录的唯一标识 {list(options)}，歧义时向用户追问。")
@@ -300,7 +342,7 @@ async def understand(s, p, body):
     audit = [audit, check]
     if doubt:
         return {"question": doubt, "audit": audit}
-    details = {"schema": 2, "prior": previous.wire() if previous else None, "reading": reading.wire(), "summary": lines, "audit": audit, "previous": body.previous,
+    details = {"schema": 3, "routes": destinations(reading, q, rel.d.model), "prior": previous.wire() if previous else None, "reading": reading.wire(), "summary": lines, "audit": audit, "previous": body.previous,
                "request_hash": digest(q.wire()), "manifest": rel.row.fingerprint}
     s.add(event(p, token(p, q), "bound_question", **details))
     await s.commit()

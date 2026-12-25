@@ -11,7 +11,6 @@ from app.engine.issuance import decide_tier
 
 from ..contracts import AnalysisOptions, Contract, Json, Member, Reference, digest, require
 from ..tse.request import Request
-from ..tae.requirements import requirements
 from ..tse.planning import bind
 from . import actions, records, service
 from .access import authorize, identity
@@ -64,11 +63,12 @@ async def reanalyze(s: AsyncSession, p: Principal, q: Reuse, key: str) -> str:
         require(not q.approved or q.approved.kind != "actual", "approval_required", "实际参照应选择已封存的观测。")
         request["reference"] = q.approved.wire() if q.approved else {
             "kind": approval["kind"], "approved_id": approval["id"]}
+    request["question"] = ""
     bound = bind(rel.d, Request.model_validate(request), "explore")
     if bound.approval:
         approval = bound.approval
         reference = service.reference_of(rel, point, approval)
-    needs = requirements(rel.d.model, q.options, reference is not None)
+    needs = service.demands(bound)
     await records.ensure_usable(s, origin_graph, {n["operation"] for n in needs})
     service.check_enabled(rel, {n["operation"] for n in needs})
     require(not q.options.groups or q.options.groups == point["groups"], "supplement_required",
@@ -77,7 +77,7 @@ async def reanalyze(s: AsyncSession, p: Principal, q: Reuse, key: str) -> str:
                                    intent=intent, vector={}, budget={"queries": 0})
     async with actions.dispatch(s, p, action) as work:
         result = await asyncio.to_thread(service.calculate, rel.d.model, q.options, point, reference,
-                                         disabled=rel.head.disabled)
+                                         disabled=rel.head.disabled, needs=needs)
         ids = {"target": target.id, **({"reference": reference_id} if reference_id else {})}
         tier = decide_tier(missing_required=result["missing"], missing_expected=[
             c["operation"] for c in result["checks"] if c["state"] == "violated" and c["operation"] in q.options.preferred
@@ -104,7 +104,7 @@ async def supplement_plan(s: AsyncSession, p: Principal, uid: str, options: Anal
             and all(row.body["vector"] == vector for row in endpoints.values()),
             "cannot_supplement", "无法恢复两端同版材料。可保留原件，另发起重述。")
     pins = {sid: v["snapshot"] for sid, v in vector.items()}
-    query = Request.model_validate({**anchor.body["request"], **options.wire(), "implementation": target["path"]})
+    query = Request.model_validate({**anchor.body["request"], **options.wire(), "question": "", "implementation": target["path"]})
     planned = await service.prepare(s, p, query, pins=pins)
     require(planned.choice["source"]["vector"] == vector, "different_snapshot", "补证无法复用原数据版本。")
     origin = {"kind": "supplement", "anchor": uid,

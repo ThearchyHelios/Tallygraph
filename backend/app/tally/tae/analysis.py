@@ -9,7 +9,6 @@ from ..tsm.evaluation import delta_scale, delta_unit
 from ..tsm.model import ModelRevision
 from .contributions import contributions
 from .formula import formula
-from .requirements import requirements
 from .search import search
 
 EDITION = "tae/1.0.0"
@@ -55,18 +54,21 @@ def claim(kind: str, scope: str, basis: list[str], payload: Json, *, limit: str 
 
 def analyze(m: ModelRevision, options: AnalysisOptions, target: Json, reference: Json | None, *,
             disabled: tuple[str, ...] = (), reference_issue: Json | None = None,
-            rollups: dict[str, Json] | None = None) -> Json:
-    needs = requirements(m, options, reference is not None or reference_issue is not None)
-    operations = [n["operation"] for n in needs]
+            needs: list[Json], receipts: Json, rollups: Json) -> Json:
     checks, views, claims, failures = [], {}, [], {}
     comparison = None
-    actual = [target, reference] if reference and reference["kind"] == "actual" else [target]
     table = None
-    for op in operations:
+    for need in needs:
+        op = need["operation"]
         issue = None
+        actual = [target] + ([reference] if "reference" in receipts[op]["observed"] else [])
         try:
             if reason := restriction(m, op, disabled):
                 raise Refusal("policy_disabled", reason)
+            gap = receipts[op]["issue"]
+            independent = op in ("C02", "C03") and "target" in receipts[op]["observed"]
+            if gap and not independent:
+                raise Refusal(gap["code"], gap["message"])
             if op == "C01":
                 claims.append(claim("C01", target["scope"], [target["id"]],
                                     {"value": target["parent"]["value"], "unit": m.unit, "window": target["window"]}))
@@ -79,7 +81,7 @@ def analyze(m: ModelRevision, options: AnalysisOptions, target: Json, reference:
                                     {"groups": options.groups, "counts": [len(p["cells"]) for p in actual]},
                                     limit="分组展示不证明各组数值可以直接相加。"))
             if op == "C03":
-                require("C02" not in failures and rollups, "no_rollup", "缺少所需分区或可合并状态。")
+                require(rollups, "no_rollup", "缺少所需分区或可合并状态。")
                 for point in actual:
                     proof = rollups.get(point["id"], {})
                     problem = proof.get("issue", {})
@@ -87,6 +89,9 @@ def analyze(m: ModelRevision, options: AnalysisOptions, target: Json, reference:
                             problem.get("code", "no_rollup"), problem.get("message", "未还原所选总体。"))
                 claims.append(claim(op, target["scope"], [p["id"] for p in actual], {"rollups": rollups},
                                     limit="同一业务窗内合并基础状态，父值独立取自相同的有效事实。"))
+            if gap:
+                # Preserve independently proved target material while disclosing the missing side.
+                raise Refusal(gap["code"], gap["message"])
             if op == "C04":
                 if reference_issue:
                     raise Refusal(reference_issue["code"], reference_issue["message"])
@@ -134,7 +139,7 @@ def analyze(m: ModelRevision, options: AnalysisOptions, target: Json, reference:
     if "C08" in views and not {"C06", "C05"} & views.keys():
         views["C08"]["basis_table"] = table
     required = [n["operation"] for n in needs if n["required"] and n["operation"] in failures]
-    return {"edition": EDITION, "options": options.wire(), "comparison": comparison, "needs": needs,
+    return {"edition": EDITION, "receipts": receipts, "options": options.wire(), "comparison": comparison, "needs": needs,
             "views": views, "claims": claims, "checks": checks, "missing": required,
             "status": "partial" if required else "complete"}
 

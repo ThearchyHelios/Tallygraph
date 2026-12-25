@@ -6,9 +6,10 @@ from ..tse import qualified
 from .contributions import contributions
 
 
-def select_axis(d, materials, endpoints):
+def select_axis(d, materials, endpoints, candidates):
     ranking, rejected, best = [], [], None
-    for key, dim in sorted(d.model.dimensions.items()):
+    for key in candidates:
+        dim = d.model.dimensions[key]
         try:
             require(set(materials) == {"target", "reference"}, "no_pair", "缺少一侧完整的实际观测。")
             points = {}

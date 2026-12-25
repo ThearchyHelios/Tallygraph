@@ -8,7 +8,7 @@ from typing import Any
 from ..contracts import Constraint, Json, Period, condition, digest, require
 from .request import Request, tree
 from ..tsm.binding import Definition, Tables, Workflow
-from ..tsm.capabilities import restriction
+from .materials import negotiate
 from .calendar import resolve
 
 
@@ -84,55 +84,6 @@ def workflow_inputs(path: Workflow, period: Period, filters: list[Constraint]) -
     return inputs
 
 
-def capability(bound: Bound, path: Tables | Workflow, op: str, groups: list[str]) -> str:
-    """An empty string means eligible for verification, never a claim of observed coverage."""
-    m, b = bound.definition.model, bound.definition.binding
-    q = bound.request
-    if message := restriction(m, op):
-        return message
-    if op == "C09":
-        if not b.evidence or "investigation" not in b.uses:
-            return "缺少获批的业务假设、取证来源或调查用途。"
-        return "调查须在选定观测、对象与时间后单独授权。"
-    if op == "C10":
-        return "请基于两份已封存的原报发起跨版求值。"
-    if op in ("C04", "C05", "C06", "C07", "C08"):
-        if not q.reference:
-            return "请先明确唯一参照。"
-        if "reference" in bound.periods and q.period.days != bound.periods["reference"].days:
-            return "实际期间业务日数不同，不能按等长窗口比较。"
-        if op != "C04" and bound.approval:
-            return "批准参照仅有总量，不能推断分项构成。"
-        if op != "C04" and m.policy.compare == "relative":
-            return "相对变化只开放总量比较。"
-    if op in ("C01", "C04"):
-        return ""
-    if isinstance(path, Workflow):
-        return "固定工作流只证明精确总值，未提供可合并的基础量。"
-    if op == "C03" and any(v.state == "latest" for v in m.measures.values()):
-        return "时点状态未获跨成员合并授权。"
-    if op in ("C02", "C03", "C05", "C06", "C08"):
-        if not groups and op in ("C02", "C05", "C06") and hasattr(bound.definition, "program") and (
-            {"C05", "C06"} & set(q.operations)) and m.dimensions:
-            # Defer only the partition choice, never a required scope predicate.
-            groups = list(m.dimensions)
-        if not groups:
-            return "请选择要分析的维度。"
-        if any(not set(groups) <= f.roles.keys() for f in path.facts.values()):
-            return "部分事实没有所选维度，不能把总量摊到明细。"
-        if op != "C02" and any(m.dimensions[g].membership != "exclusive" for g in groups):
-            return "成员可能重叠，不能证明互斥分区。"
-    if op == "C05" and not m.additive(m.output):
-        return "当前输出不是可加量。"
-    if op == "C06" and not m.ratio:
-        return "没有可核对的分子、分母及比率等价依据。"
-    if op == "C07" and m.output not in m.formulas:
-        return "没有可用的有序公式。"
-    if op == "C08" and (len(groups) < 2 or not (m.ratio or m.additive(m.output))):
-        return "联合排查需要至少两个维度及可核算的贡献基准。"
-    return ""
-
-
 def candidate(bound: Bound, path: Tables | Workflow, needs: list[Json], source: Json,
               disabled: tuple[str, ...] = ()) -> Json:
     from ..contracts import Refusal
@@ -171,17 +122,19 @@ def candidate(bound: Bound, path: Tables | Workflow, needs: list[Json], source: 
     cost = source.get("queries", 0)
     if cost > q.query_budget:
         error = "所需查询数超过本次预算。"
+    offers, groups, axes = negotiate(bound, path, needs, disabled, error)
     for need in needs:
         op = need["operation"]
-        problem = error or restriction(bound.definition.model, op, disabled) or capability(bound, path, op, q.groups)
+        problem = offers[op]["issue"]
         checks.append(condition(op, "path_materials", "violated" if problem else "unknown",
                                 problem or "定义可满足，须用实际执行和原件验证。", subject=path.key,
                                 limit="未通过前不出具该项声明"))
     problems = {c["operation"] for c in checks if c["state"] == "violated"}
     missing = [n["operation"] for n in needs if n["operation"] in problems and n["required"]]
-    return {"key": path.key, "kind": path.kind, "can_read": "C01" not in problems,
+    return {"key": path.key, "kind": path.kind, "can_read": all(not n["access"] or n["operation"] not in problems for n in needs),
             "missing": missing, "checks": checks, "routes": routes, "inputs": inputs,
-            "groups": q.groups if "C02" not in problems else [], "source": source, "queries": cost}
+            "offers": offers, "groups": groups, "axes": axes,
+            "projection": sorted({*groups, *axes, *(f.dimension for f in q.filters)}), "source": source, "queries": cost}
 
 
 def plan(bound: Bound, needs: list[Json], metadata: dict[str, Json], *, context: Json) -> Json:
