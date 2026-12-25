@@ -15,6 +15,7 @@ from app.db.models_tally import TallyEvent, TallyHead, TallyRelease
 from ..contracts import Json, Refusal, digest, require
 from ..tse.reader import domain
 from ..tsm.binding import Definition
+from ..tsm import graph
 from ..tsm.capabilities import restriction
 
 
@@ -75,7 +76,7 @@ def definition(row: TallyRelease) -> Definition:
     require(row and digest(row.manifest) == row.fingerprint and row.id == row.manifest["release_id"]
             and row.family == row.manifest["family"] and row.version == row.manifest["version"],
             "manifest_mismatch", "发布清单内容或身份不一致，已阻止使用。", status=409)
-    return Definition.model_validate(row.manifest["definition"])
+    return graph.decode(row.manifest["definition"])
 
 
 @dataclass(frozen=True)
@@ -119,7 +120,7 @@ async def current_sources(s: AsyncSession, p: Principal, vector: Json) -> None:
 def descriptor(release: Release, p: Principal) -> Json:
     d, row, head = release.d, release.row, release.head
     m, b = d.model, d.binding
-    item = {**release.context, "active": head.release_id == row.id, "paused": head.paused, "space_id": row.space_id,
+    item = {**release.context, "learned": isinstance(d, graph.Scoped), "active": head.release_id == row.id, "paused": head.paused, "space_id": row.space_id,
             "object_id": m.object_id, "binding_key": b.key, "name": m.name, "aliases": m.aliases,
             "description": m.description, "population": m.population, "owner": m.owner, "unit": m.unit,
             "format": m.format, "digits": m.digits, "output": m.output, "basis": m.basis,

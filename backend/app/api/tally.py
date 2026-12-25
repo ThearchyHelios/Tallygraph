@@ -21,6 +21,7 @@ from app.tally.contracts import (
 from app.tally.host import (
     actions, example, followup, gateway, governance, investigation, monitor, questions, records, reports, service, versions,
 )
+from app.tally.host import agent, learning
 from app.tally.host.access import authorize, descriptor, event, identity, manager
 from app.tally.tae.search import selection
 from app.tally.tsm.binding import Definition
@@ -410,3 +411,30 @@ async def run_watch(uid: str, s: Session, p: Actor) -> Json:
 @router.post("/signals/{uid}/handle")
 async def handle_signal(uid: str, body: monitor.Handling, s: Session, p: Actor) -> Json:
     return await monitor.handle(s, p, uid, body)
+
+
+@router.get("/learning")
+async def learning_index(s: Session, p: Actor) -> Json:
+    manager(p)
+    from app.db.models_tally import TallyStudy
+
+    tasks = await s.scalars(select(TallyStudy).where(TallyStudy.actor_id == identity(p))
+                            .order_by(TallyStudy.updated_at.desc()).limit(50))
+    return {"providers": await agent.choices(s),
+            "tasks": [{"id": t.id, "name": t.state.get("proposal", {}).get("name", "待澄清"),
+                       "revision": t.revision} for t in tasks]}
+
+
+@router.post("/learning")
+async def start_learning(s: Session, p: Actor, body: learning.Begin) -> Json:
+    return await learning.begin(s, p, body)
+
+
+@router.get("/learning/{uid}")
+async def get_learning(uid: str, s: Session, p: Actor) -> Json:
+    return learning.view(await learning.study(s, p, uid))
+
+
+@router.post("/learning/{uid}/answer")
+async def respond_learning(uid: str, s: Session, p: Actor, body: learning.Continue) -> Json:
+    return await learning.respond(s, p, uid, body)

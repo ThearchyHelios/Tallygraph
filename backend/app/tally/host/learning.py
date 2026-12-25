@@ -1,0 +1,220 @@
+"""Proposal-only modeling. Neither a model reply nor a trial can activate a release."""
+from __future__ import annotations
+
+from collections import Counter
+
+from langchain_core.tools import tool
+from pydantic import Field
+from sqlalchemy import select, update
+
+from app.data.engine import masked_columns
+from app.db.base import new_id
+from app.db.models import DataSource
+from app.db.models_tally import TallyStudy
+from app.ledger.docdraft import verify_quote
+from app.memory.embeddings import BM25
+from app.memory.kb import chunk_text
+
+from ..contracts import Contract, Json, Member, require
+from ..tse import reader
+from ..tsm.binding import FactBinding, Table, TableRef
+from ..tsm.knowledge import Proposal
+from . import agent
+from .access import identity, manager, validate_actor
+
+
+class Source(Contract):
+    source_id: Member
+    table: Table
+
+
+class Begin(Contract):
+    materials: str = Field(min_length=5, max_length=24000)
+    sources: list[Source] = Field(min_length=1, max_length=12)
+    consent: agent.Consent
+
+
+class Continue(Contract):
+    revision: int
+    response: str = Field(min_length=1, max_length=6000)
+    consent: agent.Consent
+
+
+class TrialMeter:
+    """Local to one bounded modeling turn. Results do not enter the observation ledger."""
+    def __init__(self, s, p):
+        self.session, self.actor = s, p
+        self.receipts = []
+
+    async def begin(self, coordinate: str, **kw):
+        await validate_actor(self.session, self.actor)
+        self.receipts.append({"query_id": coordinate, **kw})
+
+    async def received(self, coordinate: str, **kw):
+        require(self.receipts[-1]["query_id"] == coordinate, "trial_receipt", "试算回执与请求不匹配。")
+        self.receipts[-1].update(kw)
+
+
+async def tables(s, choices: list[Source]) -> Json:
+    result = {}
+    for i, choice in enumerate(choices):
+        src = await s.get(DataSource, choice.source_id)
+        require(src and src.enabled and src.readonly and src.origin in ("upload", "manual"),
+                "unknown_source", "请选择已授权的只读表。")
+        meta = (src.schema_cache or {}).get("tables", {}).get(choice.table)
+        require(meta, "unknown_table", "请同步数据目录并重新选择表。")
+        hidden = {k.split(".")[-1].casefold() for k in masked_columns(src.options)}
+        columns = {c["name"]: str(c.get("type", "")) for c in meta["columns"]
+                   if c["name"].casefold() not in hidden}
+        result[f"T{i+1}"] = dict(**choice.wire(), name=src.name, columns=columns,
+                                 snapshot_id=src.current_snapshot_id, source=reader.source_identity(src))
+    require(len({(t.source_id, t.table) for t in choices}) == len(choices),
+            "duplicate_table", "同一张表只能选择一次。")
+    return result
+
+
+def projection(asset: Json, names: list[str]) -> FactBinding:
+    return FactBinding(**{k: asset[k] for k in TableRef.model_fields}, date_column=names[0],
+                       fields={f"c{i}": n for i, n in enumerate(names)})
+
+
+async def read_trial(s, p, links):
+    meter = TrialMeter(s, p)
+    meta = await reader.describe_sources(s, links, p)
+    raw, receipts = await reader.read(s, links, meta["vector"], p, periods=[], row_budget=50000,
+                                      timeout=25, action=new_id(), attempt=1, meter=meter)
+    return raw, receipts, meta["vector"]
+
+
+PROMPT = """
+你负责从原文和授权目录学习一个新业务量。先理解所求、总体、身份、时间、计算与例外。
+可自行读取上下文或检查列值。对口径冲突保留不同计算候选，追问能改变结果的最小差异。
+业务方明确裁决后只保留裁定的含义。已具备候选时不将可选展示方式或需要取数检查的事项作为未决条件。缺报永远交给系统独立核验，禁止当作零。区分一次性查询和长期规则。具体代码必须有资料或探查依据。
+最终对象字段如下，所有引用只用目录中的表标识和原列名。
+name 业务名称，unit 单位（百分数统一写 "%"），fact 和 roster 均为 {table:表标识,keys:[唯一键列],day:业务日期列}。
+roster 是独立逐日应报清单，与事实键位置对应，缺少时填 null 并说明。day 已计入身份，keys 中不要重复 day。
+axes 是字典 {可分析的分类列:业务角色名称}，不能用列表。variants 是数组，每项包含 meaning 业务含义、quote 连续原文引句、
+left 第一输入、right 分母输入或 null。每个输入的 where 独立写全该输入的所有限制，共同限制分别写入各输入。不能把某一输入独有的条件加到另一输入。不要输出 population。输入为 {op:"sum"或"count",field:数值列或计数时null,where:局部条件}。
+条件用 {"all":[原子,原子]} 表示同时满足，用 {"any":[{"all":[原子]},{"all":[原子]}]} 表示选择，禁止隐式逻辑，无限制用 null。每个原子 {field:列,op:eq/ne/gt/ge/lt/le/in/not_in/is_null/present之一,values:[原值]}。
+quote 只摘原文的一段，不拼接。question 为需要业务确认的问题，无则空字符串。
+unresolved 是其他仍缺少的必要条件字符串数组。不可表达的条件必须在此列出。确实缺少必要信息无法建模时仅返回 {question:问题}。
+可选工具如下。
+"""
+
+
+def boolean(value):
+    if value is None or value == []:
+        return []
+    branches = value["any"] if isinstance(value, dict) and set(value) == {"any"} else [value]
+    if (not isinstance(branches, list) or not branches or
+            not all(isinstance(b, dict) and set(b) == {"all"} and b["all"] for b in branches)):
+        raise agent.Repair('每个条件必须写成 {"all":[原子,...]} 或 {"any":[{"all":[原子]},...]}，无限制写 null。')
+    return [b["all"] for b in branches]
+
+
+async def learn(s, p, state, consent):
+    catalog = state["tables"]
+    text = state["materials"]
+    chunks = chunk_text(text)
+    probes = []
+    public = [{"table": k, "说明": t["name"] + "/" + t["table"], "columns": t["columns"]}
+              for k, t in catalog.items()]
+
+    @tool
+    async def retrieve(query: str) -> list[str]:
+        """在本次获准原文中按含义检索相关段落与交叉依据。"""
+        scores = BM25(chunks).score(query)
+        return [chunks[i] for i in sorted(range(len(chunks)), key=lambda i: -scores[i])[:3]]
+
+    @tool
+    async def profile(table: str, columns: list[str]) -> dict:
+        """检查一张获准表中指定列的实际编码、空值与重复，返回有限个常见值。"""
+        if table not in catalog or not 0 < len(columns) <= 8 or not set(columns) <= catalog[table]["columns"].keys():
+            raise agent.Repair(f"探查 table 只能填 {list(catalog)} 之一，columns 使用对应的至多八个原始列名。")
+        if len(probes) >= 3:
+            raise agent.Repair("本轮探查额度已用尽，请据已有材料生成候选。")
+        raw, receipts, _ = await read_trial(s, p, {table: projection(catalog[table], columns)})
+        summary = {}
+        for name in columns:
+            counts = Counter(str(r["row"][name])[:90] if r["row"][name] is not None else None for r in raw[table])
+            summary[name] = {"distinct": len(counts), "nulls": counts[None], "common": counts.most_common(8)}
+        probes.append({"table": table, "receipts": receipts, "summary": summary})
+        return summary
+
+    async def accept(obj):
+        if set(obj) == {"question"} and isinstance(obj["question"], str) and obj["question"].strip():
+            return {"question": obj["question"][:700]}
+        # Explicit quantifiers on the model wire, normalized DNF on the compiler wire.
+        variants = obj.get("variants")
+        for variant in variants if isinstance(variants, list) else []:
+            if isinstance(variant, dict):
+                if variant.get("population"):
+                    raise agent.Repair("请去掉总体字段，把各输入自己的完整条件写在各自 where。")
+                for node, key in [(variant, "population"), (variant.get("left"), "where"),
+                                  (variant.get("right"), "where")]:
+                    if isinstance(node, dict):
+                        node[key] = boolean(node.get(key))
+        prop = Proposal.model_validate(obj)
+        locations = []
+        for link in (prop.fact, prop.roster):
+            if link:
+                if link.table not in catalog or not {link.day, *link.keys} <= catalog[link.table]["columns"].keys():
+                    raise agent.Repair(f"映射 {link.wire()} 无效。table 只能填 {list(catalog)} 之一，day 和 keys 使用对应的原列名。")
+        for item in prop.variants:
+            extra = (item.columns() | prop.axes.keys()) - catalog[prop.fact.table]["columns"].keys()
+            if extra:
+                raise agent.Repair("未授权或不存在的事实列 " + str(sorted(extra)))
+            loc = verify_quote(text, item.quote)
+            if not loc:
+                raise agent.Repair("候选依据未在原文定位，请逐字引用连续原文。")
+            locations.append(list(loc))
+        return {"proposal": prop.wire(), "locations": locations, "question": prop.question}
+
+    prior = state.get("proposal")
+    context = {"资料": text, "授权目录": public,
+               "前一轮": [v["meaning"] for v in prior["variants"]] if prior else state.get("question"),
+               "试算反馈": state.get("trial", {}).get("feedback")}
+    answer, audit = await agent.ask(s, p, consent, PROMPT, context, accept, tools=[retrieve, profile], steps=6)
+    return {**answer, "tables": catalog, "materials": text, "probes": probes,
+            "audit": audit, "object": state["object"], "previous": state.get("previous")}
+
+
+async def study(s, p, uid, revision=None):
+    manager(p)
+    row = await s.get(TallyStudy, uid, populate_existing=True)
+    require(row and row.actor_id == identity(p), "study_missing", "找不到可访问的建模任务。", status=404)
+    require(revision is None or row.revision == revision, "stale_study", "任务已有更新，请刷新。", status=409)
+    return row
+
+
+def view(row):
+    return {"id": row.id, "revision": row.revision, **row.state}
+
+
+async def save(s, p, row, state):
+    await validate_actor(s, p)
+    if not row:
+        row = TallyStudy(id=new_id(), actor_id=identity(p), revision=1, state=state)
+        s.add(row)
+    else:
+        from .access import event
+        s.add(event(p, row.id, "study_revision", prior=row.state, revision=row.revision))
+        res = await s.execute(update(TallyStudy).where(TallyStudy.id == row.id, TallyStudy.revision == row.revision)
+                              .values(state=state, revision=row.revision+1))
+        require(res.rowcount == 1, "stale_study", "任务已有更新，请刷新。", status=409)
+    await s.commit()
+    await s.refresh(row)
+    return view(row)
+
+
+async def begin(s, p, request: Begin):
+    manager(p)
+    state = {"object": "m_" + new_id(), "tables": await tables(s, request.sources), "materials": request.materials}
+    return await save(s, p, None, await learn(s, p, state, request.consent))
+
+
+async def respond(s, p, uid, request: Continue):
+    row = await study(s, p, uid, request.revision)
+    text = row.state["materials"] + "\n业务方补充或纠正（最新）：" + request.response
+    require(len(text) <= 26000, "material_limit", "请拆分过长材料。")
+    return await save(s, p, row, await learn(s, p, {**row.state, "materials": text}, request.consent))

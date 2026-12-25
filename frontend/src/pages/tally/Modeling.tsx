@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom'
 import { CheckCircle2, Code2, FilePlus2, Play, SquarePen } from 'lucide-react'
 import { actionKey, operations, read, send, short, stamp, useJob, useRemote, uses, type Catalog, type Data, type Release } from './api'
 import { ErrorLine, Field, Raw } from './common'
+import { Learn } from './Learn'
 import { FromAsset, TableBuilder, type Sources } from './Sources'
 
 function Impact({ item }: { item: Data }) {
@@ -85,7 +86,7 @@ function Controls({ r, reload }: { r: Release; reload: () => void }) {
 }
 
 export function Modeling({ catalog, refresh, reload }: { catalog: Catalog; refresh: number; reload: () => void }) {
-  const [tab, setTab] = useState('table')
+  const [tab, setTab] = useState('learn')
   const [text, setText] = useState('')
   const [notes, setNotes] = useState<string[]>([])
   const [draft, setDraft] = useState('')
@@ -129,10 +130,11 @@ export function Modeling({ catalog, refresh, reload }: { catalog: Catalog; refre
   return <div className="tg-stack">
     <section className="tg-panel tg-stack">
       <div className="tg-tabs" role="group" aria-label="建模方式">
-        {Object.entries({ table: '从表建模', assets: '原生资产', editor: '定义编辑', review: `审核草案 · ${open.length}`, versions: '发布版本' })
+        {Object.entries({ learn: 'AI 业务学习', table: '从表建模', assets: '原生资产', editor: '定义编辑', review: `审核草案 · ${open.length}`, versions: '发布版本' })
           .map(([key, label]) => <button key={key} aria-pressed={key === tab} type="button" onClick={() => chosen(key)}>{label}</button>)}
       </div>
       <ErrorLine message={job.error || source.error || drafts.error || versions.error || current.error} />
+      {tab === 'learn' && source.data && <Learn sources={source.data} refresh={refresh} reload={reload} />}
       {tab === 'table' && source.data && <TableBuilder sources={source.data.sources} load={load} />}
       {tab === 'assets' && source.data && <FromAsset sources={source.data} load={load} />}
       {(tab === 'table' || tab === 'assets') && <p className="tg-meta">没有合适的来源时，先到<Link to="/data" className="tg-link">数据目录</Link>接入表格或同步结构。</p>}

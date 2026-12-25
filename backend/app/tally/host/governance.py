@@ -17,6 +17,7 @@ from ..contracts import FORMAT, Json, digest, require
 from ..tse.reader import describe_sources, describe_tables
 from ..tsm.binding import Definition, Tables
 from ..tsm.importer import signature
+from ..tsm import graph
 from . import native
 from .access import Release, definition, event, manager, signer
 
@@ -46,7 +47,8 @@ async def validate_bindings(s: AsyncSession, d: Definition, p: Principal, *, pub
     for path in d.binding.implementations:
         if isinstance(path, Tables):
             await check_native(s, path, publishing=publishing)
-            meta = await describe_tables(s, path, p)
+            meta = (await describe_sources(s, d.program.links(), p) if isinstance(d, graph.Scoped)
+                    else await describe_tables(s, path, p))
         else:
             meta = await native.publication(s, path, p, formal=any(u != "explore" for u in d.binding.uses))
         paths[path.key] = pin_metadata(meta)
@@ -74,13 +76,15 @@ async def impact(s: AsyncSession, d: Definition, p: Principal) -> Json:
     key = family(d)
     head = await s.get(TallyHead, key, populate_existing=True)
     old = (await s.get(TallyRelease, head.release_id)) if head else None
+    require(not old or isinstance(d, graph.Scoped) == ("program" in old.manifest["definition"]),
+            "format_change", "学习发布只能从原知识与绑定发起修订。")
     paths = _changes(definition(old).wire() if old else {}, d.wire())
     count, watches = 0, []
     if old:
         count = await s.scalar(select(func.count()).select_from(TallyRecord).where(TallyRecord.release_id == old.id))
         watches = list(await s.scalars(select(TallyWatch.id).where(TallyWatch.release_id == old.id)))
     risk = "new" if not old else "binding"
-    if old and any(path.startswith("model.") for path in paths):
+    if old and any(path.startswith(("model.", "program.")) for path in paths):
         risk = "presentation" if set(paths) <= {"model.aliases", "model.digits", "model.name"} else "definition"
     if not paths:
         risk = "republish"
@@ -98,6 +102,7 @@ async def submit(s: AsyncSession, d: Definition, p: Principal, *, expected: str 
     row = TallyDraft(**signer(p), family=family(d), previous_id=expected, definition=data, impact=report,
                      fingerprint=digest(data),
                      model_revision=old["model_revision"] if old.get("definition", {}).get("model") == data["model"]
+                     and old["definition"].get("program") == data.get("program")
                      else new_id(),
                      binding_revision=old["binding_revision"]
                      if old.get("definition", {}).get("binding") == data["binding"]
@@ -124,7 +129,7 @@ async def review(s: AsyncSession, p: Principal, draft_id: str, *, step: Literal[
         history = await reviews(s, draft_id)
         require(not {"published", "reject", step} & history.keys(), "review_closed", "该审核步骤已经完成。", status=409)
         if step == "binding":
-            current = await validate_bindings(s, Definition.model_validate(row.definition), p)
+            current = await validate_bindings(s, graph.decode(row.definition), p)
             require(current == row.impact["contracts"], "binding_changed", "来源环境已改变，请重新审阅。", status=409)
         s.add(event(p, row.id, step, reason, definition=fingerprint, contracts=digest(row.impact["contracts"])))
         await s.commit()
@@ -139,7 +144,7 @@ async def publish(s: AsyncSession, p: Principal, draft_id: str) -> Release:
         history = await reviews(s, draft_id)
         require({"model", "binding"} <= history.keys() and not {"reject", "published"} & history.keys(),
                 "unapproved", "请先分别确认业务定义与本地绑定。", status=409)
-        d = Definition.model_validate(draft.definition)
+        d = graph.decode(draft.definition)
         head = await s.get(TallyHead, draft.family, populate_existing=True)
         require((head.release_id if head else None) == draft.previous_id
                 and (head.generation if head else 0) == draft.impact["generation"],
@@ -151,7 +156,7 @@ async def publish(s: AsyncSession, p: Principal, draft_id: str) -> Release:
         version = (await s.scalar(select(func.max(TallyRelease.version)).where(
             TallyRelease.family == draft.family)) or 0) + 1
         uid = new_id()
-        manifest = {"format": FORMAT, "release_id": uid, "family": draft.family, "version": version,
+        manifest = {"format": graph.FORMAT if isinstance(d, graph.Scoped) else FORMAT, "release_id": uid, "family": draft.family, "version": version,
                     "model_revision": draft.model_revision, "binding_revision": draft.binding_revision,
                     "definition": draft.definition, "contracts": checked, "approvals": history,
                     "previous": draft.previous_id, "published_by": signer(p)}

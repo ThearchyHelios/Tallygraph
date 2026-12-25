@@ -1,0 +1,59 @@
+"""The authenticated host controls both the model destination and the complete tool menu."""
+from __future__ import annotations
+
+import asyncio
+
+import app.harness  # Registers the platform Harness package.
+from agentlab_harness.agent import AgentProfile
+from agentlab_harness.agent.structured import Repair, run_structured
+from pydantic import Field
+from sqlalchemy import select
+
+from app.db.models import Provider
+from app.providers.factory import ModelSpec, get_chat_model
+
+from ..contracts import Contract, Member, Refusal, digest, require
+from .access import validate_actor
+
+
+class Consent(Contract):
+    provider: Member
+    approved: bool = False
+    destination: str = Field(max_length=64)
+
+
+def destination(row: Provider) -> str:
+    return digest([row.id, row.kind, row.base_url, row.default_model, str(row.updated_at)])
+
+
+async def choices(s) -> list[dict]:
+    from urllib.parse import urlsplit
+    return [{"id": r.id, "name": r.name, "model": r.default_model,
+             "host": urlsplit(r.base_url or "").hostname or r.kind, "destination": destination(r)}
+            for r in await s.scalars(select(Provider).where(Provider.enabled.is_(True)))
+            if r.kind != "mock" and r.default_model]
+
+
+async def ask(s, p, consent: Consent, prompt, context, validate, *, tools=(), steps=3, tokens=3200):
+    await validate_actor(s, p)
+    row = await s.get(Provider, consent.provider, populate_existing=True)
+    require(consent.approved and row and row.enabled and row.kind != "mock" and row.default_model
+            and destination(row) == consent.destination, "consent", "需确认资料使用范围和当前真实模型接入。")
+    audit = {"provider": row.id, "destination": destination(row), "model": row.default_model, "steps": []}
+    try:
+        model, _ = await get_chat_model(s, ModelSpec(provider=row.id, model=row.default_model,
+                                                     thinking="off", max_retries=0, temperature=0,
+                                                     max_tokens=tokens, timeout=100))
+        profile = AgentProfile("semantic", system_prompt=prompt, max_steps=steps)
+        async with asyncio.timeout(220):
+            result = await run_structured(profile, model, context, list(tools), validate, audit["steps"])
+    except Repair as exc:
+        raise Refusal("agent_incomplete", str(exc), diagnostics=audit["steps"][-2:]) from None
+    except Refusal:
+        raise
+    except (TimeoutError, ConnectionError):
+        raise Refusal("model_timeout", "模型或工具未在预算内响应，没有保存新定义。") from None
+    except Exception as exc:
+        raise Refusal("model_error", "未能完成模型调用，请检查接入或上下文。", error=type(exc).__name__) from exc
+    await validate_actor(s, p)
+    return result, audit

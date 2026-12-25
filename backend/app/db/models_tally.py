@@ -164,3 +164,13 @@ class TallyWindow(Base, TimestampMixin):
     record_id: Mapped[str | None] = mapped_column(String(32), index=True)
     decision: Mapped[dict[str, Any]] = mapped_column(default=dict)
     handling: Mapped[str] = mapped_column(String(24), default="none")
+
+
+class TallyStudy(Base, TimestampMixin):
+    """Unpublished, versioned learning tasks. Never a production lookup source."""
+    __tablename__ = "tally_studies"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    actor_id: Mapped[str] = mapped_column(String(128), index=True)
+    revision: Mapped[int] = mapped_column(default=0)
+    state: Mapped[dict[str, Any]]
