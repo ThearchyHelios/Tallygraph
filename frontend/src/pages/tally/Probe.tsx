@@ -29,6 +29,7 @@ export function Probe({ uid, enabled }: {uid: string; enabled: boolean}) {
   const [plan, preview] = useState<Data>()
   const [links, link] = useState<string[][]>([])
   const [basis, explain] = useState('')
+  const [continuity, identify] = useState<string[]>([])
   const reviewed = links.some(row => row.some(role => role !== 'lead'))
   const submit = () => job.run(async () => {
     if (!table) return
@@ -37,11 +38,12 @@ export function Probe({ uid, enabled }: {uid: string; enabled: boolean}) {
     if (!plan) {
       const result = await send<Data>(path, { ...request, preview: true })
       preview(result)
+      identify(result.tests.map(() => Object.keys(result.propositions).length ? "" : "new"))
       link(result.tests.map(() => result.hypotheses.map(() => 'lead')))
       explain('')
       return
     }
-    save(await send<Data>(path, { ...request, proposal: plan.proposal, ...(reviewed ? { links, basis } : {}) }))
+    save(await send<Data>(path, { ...request, proposal: plan.proposal, ...(reviewed ? { links, basis, continuity: continuity.map(k => k === "new" ? null : k) } : {}) }))
     preview(undefined)
     notes(''); origin(''); confirm(false); mark(undefined); choose({}); select('')
   })
@@ -61,9 +63,10 @@ export function Probe({ uid, enabled }: {uid: string; enabled: boolean}) {
         <p>{state.focus.limit}</p>
       </div>
       {state.verdict?.length > 0 && <p>以下判断只针对模型提出的预测。请展开核对原话、实际检查条件及预期。即使记录吻合，也无法证明预测本身成立。</p>}
-      {state.verdict?.map((v: Data) => <p key={v.text}><b>{assessments[v.status]}</b>　{v.text} · 已核必要条件 {v.checked_necessary} · 待核 {v.pending} · 线索 {v.leads.filter((l: Data) => l.expected !== 'unknown').length}</p>)}
+      {state.verdict?.map((v: Data) => <p key={v.text}><b>{assessments[v.status]}</b>　{v.text} · 已核必要条件 {v.checked_necessary} · 待核 {v.pending} · 命题冲突 {v.conflicts?.length || 0} · 线索 {v.leads.filter((l: Data) => l.expected !== 'unknown').length}</p>)}
       {state.history?.map((h: Data, i: number) => <details key={i} className="tg-details">
         <summary>{i+1}　{h.probe.question} · {h.finding === 'yes' ? '匹配' : h.finding === 'no' ? '确认缺席' : '证据不足'}</summary>
+        {h.approval && <p>命题 {h.test_id.slice(0, 6)} · {state.propositions[h.test_id]}　观察 {h.observation.slice(0, 6)}</p>}
         <p>检查前仍需区分　{h.live_before.join('、')}</p>
         {h.approval && <p>本轮确认依据　{state.sources[h.round-1].basis}</p>}
         <p>依据　「{h.probe.quote}」</p>
@@ -75,7 +78,7 @@ export function Probe({ uid, enabled }: {uid: string; enabled: boolean}) {
         </li>)}</ul>
         <p>核查 {h.checked} 条，匹配 {h.matched} 条。{h.limit}</p>
       </details>)}
-      {state.next && <p>建议补查　{state.next}</p>}
+      {state.next && <p>待核实的补查建议　{state.next}</p>}
       {state.limit && <p className="tg-warn">{state.limit}</p>}
       {state.id && <>
         <Raw title="按轮次查看假设、预测与来源回执" data={state} />
@@ -98,6 +101,16 @@ export function Probe({ uid, enabled }: {uid: string; enabled: boolean}) {
         {plan.tests.map((t: Data, i: number) => <div className="tg-note" key={i}>
           <p>{t.question}　依据「{t.quote}」</p>
           <p>按 {t.relation.keys.join('、')} 对应对象，{t.relation.day} 归期，检查 {scopeText([[t.condition]])}</p>
+          {reviewed && <Field label="确认观察的业务命题。仅在对象、期间、含义和肯定方向均相同时沿用">
+            <select className="field" value={continuity[i]} disabled={job.busy}
+              onChange={e => identify(continuity.map((k, j) => i === j ? e.target.value : k))}>
+              <option value="">请选择</option><option value="new">不同命题，单独核验</option>
+              {Object.entries(plan.propositions).map(([id, q]) =>
+                <option key={id} value={id}>沿用 {id.slice(0, 6)} · {String(q)}</option>)}
+              {plan.tests.slice(0, i).map((v: Data, j: number) =>
+                <option key={j} value={'@' + j}>同本轮第 {j+1} 项 · {v.question}</option>)}
+            </select>
+          </Field>}
           {plan.hypotheses.map((h: string, j: number) => <Field key={j} label={h + ' · ' + expectation(t.expect[j])}>
             <select className="field" value={links[i][j]} disabled={job.busy || t.expect[j] === 'unknown'}
               onChange={e => link(links.map((row, a) => row.map((v,b) => a === i && b === j ? e.target.value : v)))}>
@@ -105,12 +118,12 @@ export function Probe({ uid, enabled }: {uid: string; enabled: boolean}) {
             </select>
           </Field>)}
         </div>)}
-        <p>{plan.need}</p>
+        <p>模型拟议的取证方向，未经核实　{plan.need}</p>
         {reviewed && <Field label="我确认上述关系及对应范围，业务依据为"><textarea className="field" value={basis}
           onChange={e => explain(e.target.value)} maxLength={600} /></Field>}
         <button className="btn" disabled={job.busy} onClick={() => preview(undefined)}>返回修改材料</button>
       </>}
-      <div><button className="btn btn-primary" disabled={!table || job.busy || !consent.approved || !lineage || materials.length < 5 || (plan && reviewed && !basis.trim())}
+      <div><button className="btn btn-primary" disabled={!table || job.busy || !consent.approved || !lineage || materials.length < 5 || (plan && reviewed && (!basis.trim() || continuity.some(k => !k)))}
         onClick={submit}>{job.busy ? '处理中…' : !plan ? '推导预测' : reviewed ? '按已确认的推论核查' : '仅核查探索性线索'}</button></div></>}
     </>}
   </section>

@@ -16,6 +16,8 @@ from app.ledger.docdraft import verify_quote
 from ..contracts import Contract, Label, Member, Refusal, digest, require
 from .. import editions
 from ..tsm import predicates
+from ..tsm.identity import predicate
+from ..tae.requirements import contribution
 from ..tae import probes
 from ..tsm.graph import Scoped
 from . import agent, learning, records, service
@@ -33,6 +35,7 @@ class ProbeRequest(Contract):
     proposal: Member | None = None
     links: list[list[Literal["lead", "association", "necessary", "sufficient", "equivalent"]]] = Field(
         default_factory=list, max_length=10)
+    continuity: list[Member | None] = Field(default_factory=list, max_length=4)
     basis: str = Field(default="", max_length=600)
 
 
@@ -45,9 +48,10 @@ hypotheses 只允许字符串数组，不允许对象。每项是简短的机制
 每项 tests 使用以下格式，表标识只能是 T1。
 {"question":"检查的问题","quote":"证据说明中支持此预测的一段连续原文",
 "relation":{"table":"T1","keys":["对应对象键列"],"day":"日期列"},
-"condition":{"field":"列","op":"eq","values":["原值"]},"expect":[依次给出与全部假设数量相等的预测字符串]}
+"condition":{"field":"列","op":"eq","values":["原值"]},"expect":["预测字符串", "..."]}
+expect 仅展示数组格式，逐项按材料推断，顺序对应 hypotheses。
 在同一对象、本期窗口内，是否存在满足 condition 的记录？每种解释依次预测 yes 存在、no 不存在、unknown 无法预测。
-用不同的预测区分竞争解释，同时寻找能推翻当前解释的反证。条件可用 eq/ne/in/not_in/gt/ge/lt/le。
+用不同的预测区分竞争解释，同时寻找能推翻当前解释的反证。条件可用 eq/ne/in/not_in/gt/ge/lt/le。判断有值用 present 且 values 为空数组，不编造常量。
 每个检查只用一个原子，最多四项。预测仅用于探索，资料未明确规定的关系用 unknown，不要把缺少其他证据当作某种解释的必要条件。仅在有文字依据时提出检查，缺乏依据用空 tests 并说明需要的材料。
 """
 
@@ -64,7 +68,7 @@ async def inspect(s, p, uid, *, writing=False):
     row = graph[uid]
     rel = await authorize(s, p, row.release_id, purpose="investigation", historical=not writing)
     require(isinstance(rel.d, Scoped) and row.kind == "analysis", "wrong_anchor", "请选择学习发布的正式分析。")
-    op = "C06" if rel.d.model.ratio else "C05"
+    op = contribution(rel.d.model)
     if writing:
         service.check_enabled(rel, {op, "C09"})
         await records.ensure_usable(s, graph, {op, "C09"})
@@ -72,13 +76,13 @@ async def inspect(s, p, uid, *, writing=False):
     sides = row.body["endpoints"]
     endpoints = {k: graph[v].body["endpoint"] for k, v in sides.items()}
     material = {k: await records.materials(s, graph[v]) for k, v in sides.items()}
-    if not rel.d.program.domains:
+    if not rel.d.program.domains or not editions.available(row.body):
         require(not writing, "historical_probe", "旧版调查仅可查阅。请按已核对的语义版本重新计算。")
         prior = await latest(s, p, uid)
         for source in prior.details["sources"] if prior else []:
             await current_sources(s, p, source["vector"])
         return {"id": None, "focus": {"level": "historical", "keys": [], "subject": None,
-                "limit": "旧调查缺少分节点资格和推论依据。仅展示当时原件，不沿用其判断。"},
+                "limit": "旧调查缺少当前可核验的计算或命题依据。仅展示当时原件，不沿用其判断。"},
                 "archive": prior.details if prior else None}, rel
     editions.check(row.body)
     for point in sides.values():
@@ -90,6 +94,19 @@ async def inspect(s, p, uid, *, writing=False):
     for source in state.get("sources", []):
         await current_sources(s, p, source["vector"])
     return {"id": prior.id if prior else None, "focus": subject, **state}, rel
+
+
+def evidence(scope, asset, check, lineage, vector):
+    """Physical observation and source lineage, independent of approved implication."""
+    col = check.condition.field
+    spec = predicates.domain(asset["columns"][col])
+    source = asset["source_id"]
+    projection = [source, asset["table"], check.relation.keys, check.relation.day,
+                  predicate(check.condition, spec, col)]
+    return {"observation": digest([scope, asset["snapshot_id"], projection]),
+            "origin": digest(["lineage", lineage]),
+            "lineage": [digest(["source", source]), digest(["snapshot", asset["snapshot_id"]]),
+                        digest(["content", vector[source]["sha"]])]}
 
 
 async def run(s, p, uid, body):
@@ -105,6 +122,8 @@ async def run(s, p, uid, body):
     focus = state["focus"]
     require(focus.get("subject"), "no_subject", focus["limit"])
     previous = state.get("hypotheses")
+    scope = digest([uid, rel.row.fingerprint, focus])
+    archive = dict(state.get("propositions", {}))
     notes = body.materials
 
     async def accept(obj):
@@ -127,23 +146,26 @@ async def run(s, p, uid, body):
                     len(set(link.keys)) == len(link.keys) and link.day not in link.keys and
                     names <= asset["columns"].keys()):
                 raise agent.Repair(f"取证映射 {link.wire()} 无效。只用 T1，keys 填与 {focus['keys']} 对应的列名，不含日期。")
-            signature = digest([link.keys, link.day, check.condition.wire()])
+            try:
+                spec = predicates.domain(asset["columns"][check.condition.field])
+                signature = digest([link.keys, link.day, predicate(check.condition, spec, check.condition.field)])
+            except Refusal as exc:
+                raise agent.Repair(exc.message) from None
             if signature in signatures:
                 raise agent.Repair("同一观察只能有一组预测。")
             signatures.add(signature)
-            try:
-                predicates.literals(check.condition, predicates.domain(asset["columns"][check.condition.field]))
-            except Refusal as exc:
-                raise agent.Repair(exc.message) from None
-            if any(str(v) not in notes for v in check.condition.values):
+            if any(not str(v).strip() or str(v) not in notes for v in check.condition.values):
                 raise agent.Repair("取证判断值必须出现在本次授权的证据说明里。")
             if len(check.expect) != len(plan.hypotheses) or not verify_quote(notes, check.quote):
                 raise agent.Repair(f"每一项 expect 数组必须正好有 {len(plan.hypotheses)} 个 yes/no/unknown 预测，quote 须逐字引用一段连续原文。")
         return plan
 
-    goal = {"线索": focus, "正式定义": rel.d.model.description, "证据说明": notes,
+    goal = {"线索": {k: focus[k] for k in ("axis", "member", "keys", "subject", "local", "unit")},
+            "本期": [focus["window"][k] for k in ("start", "end")],
+            "正式定义": rel.d.model.description, "证据说明": notes,
             "T1": {"name": asset["table"], "columns": asset["columns"]},
-            "此前解释": previous, "此前核查": state.get("verdict")}
+            "既有命题": list(archive.values()), "此前解释": previous,
+            "此前核查": [[v["text"], v["status"], v["pending"]] for v in state.get("verdict", [])]}
     binding = digest([state["id"], focus, asset, notes, body.lineage, body.exhaustive, rel.row.fingerprint])
     require(not body.links or body.proposal and body.basis.strip(), "approval_required",
             "正式推论须先查看预测，逐项确认逻辑方向并说明依据。")
@@ -155,21 +177,27 @@ async def run(s, p, uid, body):
         plan = probes.Agenda.model_validate(proposal.details["plan"])
         audit = proposal.details["audit"]
     else:
-        plan, audit = await agent.ask(s, p, body.consent, PROMPT, goal, accept, steps=4)
+        plan, audit = await agent.ask(s, p, body.consent, PROMPT, goal, accept, steps=3, tokens=3400)
     if body.preview:
         proposal = event(p, uid, "probe_proposal", binding=binding, plan=plan.wire(), audit=audit)
         s.add(proposal)
         await s.commit()
-        return {"proposal": proposal.id, **plan.wire(), "focus": focus}
+        return {"proposal": proposal.id, **plan.wire(), "focus": focus, "propositions": archive}
     approval = None
+    require(not body.continuity or body.links, "approval_required", "合并命题需事前确认。")
+    ids = [digest([scope, binding, j]) for j in range(len(plan.tests))]
     if body.links:
-        probes.obligations(plan, body.links, body.proposal)
+        ids = probes.propositions(scope, body.proposal, plan, body.continuity, archive)
+        probes.obligations(plan, body.links, body.proposal, ids)
+        for key, check in zip(ids, plan.tests):
+            archive.setdefault(key, check.question)
         auth = event(p, uid, "probe_implications", reason=body.basis,
-                     proposal=body.proposal, links=body.links, binding=binding)
+                     proposal=body.proposal, links=body.links, binding=binding,
+                     continuity=body.continuity, propositions=ids)
         s.add(auth)
         await s.commit()
         approval = auth.id
-    links, required = probes.obligations(plan, body.links, approval)
+    links, required = probes.obligations(plan, body.links, approval, ids)
     committed = [t for j,t in enumerate(plan.tests) if any(link not in ("lead", "association") for link in links[j])]
     history = list(state.get("history", []))
     queue, seen = list(plan.tests), set()
@@ -181,7 +209,8 @@ async def run(s, p, uid, body):
         # Newly authorized sources can challenge the entire earlier assessment.
         if not seen and not any(v["status"] != "contradicted" for v in verdict):
             verdict = probes.assess(plan.hypotheses, [])
-        action = probes.next_probe(queue, verdict, [t for t in committed if t in queue])
+        action = probes.next_probe(queue, verdict, [t for t in committed if t in queue],
+                                   lambda check: ids[plan.tests.index(check)])
         if not action:
             break
         check, live, contrasts = action
@@ -199,13 +228,8 @@ async def run(s, p, uid, body):
         raw, receipts, vector = cached[tuple(fields)]
         spec = predicates.domain(asset["columns"][check.condition.field])
         result = probes.check(check, focus, raw["probe"], exhaustive=body.exhaustive, spec=spec)
-        origin = digest(body.lineage)
-        for old in history:
-            if old["material"] == result["material"] or old["snapshot"] == asset["snapshot_id"]:
-                origin = old["origin"]
-                break
-        step = {**result, "approval": approval, "links": links[index], "required": required,
-                "test_id": digest([approval, index]), "index": index, "domain": spec.wire(), "probe": check.wire(), "round": source_no+1, "origin": origin,
+        step = {**result, **evidence(scope, asset, check, body.lineage, vector), "approval": approval, "links": links[index], "required": required,
+                "test_id": ids[index], "index": index, "domain": spec.wire(), "probe": check.wire(), "round": source_no+1,
                 "snapshot": asset["snapshot_id"], "receipts": receipts, "live_before": live,
                 "contrasts": contrasts}
         history.append(step)
@@ -234,7 +258,7 @@ async def run(s, p, uid, body):
     source = {"previous": state["id"], "asset": asset, "vector": vector, "approval": approval, "basis": body.basis if approval else "",
               "proposal": body.proposal, "binding": binding, "plan": plan.wire(), "lineage": body.lineage, "exhaustive": body.exhaustive,
               "materials": notes, "audit": audit, "snapshot": asset["snapshot_id"], "table": asset["table"]}
-    outcome = {"focus": focus, "hypotheses": plan.hypotheses, "history": history, "sources": [*sources, source],
+    outcome = {"focus": focus, "propositions": archive, "scope": scope, "hypotheses": plan.hypotheses, "history": history, "sources": [*sources, source],
                "verdict": verdict, "previous": state["id"], "next": next_step,
                "limit": "引文仅定位材料。未经确认的推测和关联只作为线索。方向判断仅在本轮确认的规则、对象、期间和覆盖范围内有效，不确立因果。"}
     async with lock("tally-probe:" + uid), pin_lock():
@@ -258,7 +282,9 @@ async def run(s, p, uid, body):
 async def verify(s, p, uid):
     state, rel = await inspect(s, p, uid)
     require(state.get("history"), "no_history", "还没有可复核的取证。")
-    cache = {}
+    cache, archive = {}, {}
+    scope = digest([uid, rel.row.fingerprint, state["focus"]])
+    require(scope == state.get("scope"), "scope_drift", "调查范围无法还原。")
     for i, step in enumerate(state["history"]):
         source = state["sources"][step["round"]-1]
         check = probes.Probe.model_validate(step["probe"])
@@ -280,6 +306,7 @@ async def verify(s, p, uid):
         approval = source.get("approval")
         plan = probes.Agenda.model_validate(source["plan"])
         review = []
+        ids = [digest([scope, source["binding"], j]) for j in range(len(plan.tests))]
         if approval:
             auth = await s.get(TallyEvent, approval)
             proposal = await s.get(TallyEvent, source["proposal"])
@@ -290,10 +317,16 @@ async def verify(s, p, uid):
                     and auth.details["binding"] == proposal.details["binding"] == source["binding"]
                     and proposal.details["plan"] == plan.wire(), "approval_drift", "取证确认与原提议不一致。")
             review = auth.details["links"]
-        links, required = probes.obligations(plan, review, approval)
+            ids = probes.propositions(scope, proposal.id, plan, auth.details["continuity"], archive)
+            require(ids == auth.details["propositions"], "identity_drift", "业务命题不符合事前确认。")
+            for identity_key, test in zip(ids, plan.tests):
+                archive.setdefault(identity_key, test.question)
+        witness = evidence(scope, recorded, check, source["lineage"], source["vector"])
+        require(all(step[k] == v for k, v in witness.items()), "observation_drift", "命题观察和来源不一致。")
+        links, required = probes.obligations(plan, review, approval, ids)
         j = step["index"]
         require(step["approval"] == approval and plan.tests[j] == check and plan.hypotheses == state["hypotheses"]
-                and step["test_id"] == digest([approval, j]) and step["links"] == links[j]
+                and step["test_id"] == ids[j] and step["links"] == links[j]
                 and step["required"] == required, "link_drift", "预测、依赖或推论方向发生变化。")
         rebuilt = probes.check(check, state["focus"], cache[key], exhaustive=source["exhaustive"],
                                spec=predicates.Domain.model_validate(step["domain"]))
@@ -301,6 +334,7 @@ async def verify(s, p, uid):
                 and verify_quote(source["materials"], check.quote)
                 and step["after"] == [v["status"] for v in probes.assess(state["hypotheses"], state["history"][:i+1])],
                 "probe_drift", "取证记录与复查结果不同。")
+    require(archive == state.get("propositions"), "identity_drift", "业务命题登记不符。")
     require(state["verdict"] == probes.assess(state["hypotheses"], state["history"]),
             "verdict_drift", "结论不能从记录中的预测复现。")
     return {"verified": True, "count": len(state["history"]), "id": state["id"]}

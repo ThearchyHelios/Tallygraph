@@ -69,3 +69,27 @@ def test_evidence_requires_an_approved_direction_and_closed_dependencies():
     assert status(observation("c", "association", "no")) == "unresolved"
     assert status(observation("c", "sufficient", "no")) == "unresolved"
     assert assess(["H"], [a, b, enough, enough])[0]["for"] == ["one"]
+
+
+def test_repeat_observation_closes_the_same_proposition_only():
+    def item(key, field, outcome, link="necessary", origin="A"):
+        return {"approval": "review", "test_id": key, "links": [link], "required": [["p", "q"]],
+                "origin": origin, "probe": {"expect": ["yes"], "condition": {"field": field}}, "finding": outcome}
+
+    def verdict(*steps):
+        return assess(["H"], steps)[0]
+
+    pending = item("p", "a", "unknown")
+    other = item("q", "a", "yes")
+    sufficient = item("s", "b", "yes", "sufficient")
+    first = [pending, other, sufficient]
+    assert verdict(*first)["unresolved"] == ["p"]
+    repeat = item("p", "different", "yes")
+    assert verdict(*first, repeat)["status"] == "supported"
+    negative = item("p", "another", "no", origin="B")
+    assert verdict(other, negative)["status"] == "contradicted"
+    assert verdict(*first, repeat, negative)["conflicts"] == ["p"]
+    assert verdict(*first, repeat, {**negative, "approval": None})["status"] == "supported"
+    linked = [{**sufficient, "origin": o, "lineage": ids}
+              for o, ids in (("A", ["1"]), ("B", ["2"]), ("C", ["1", "2"]))]
+    assert len(verdict(other, repeat, *linked)["for"]) == 1

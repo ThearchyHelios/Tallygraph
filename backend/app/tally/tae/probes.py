@@ -115,44 +115,84 @@ def focus(d, endpoints, materials):
             "limit": "该对象各日可对齐，资格和归属稳定，且实际输入变化与分区贡献同向。仅核查其本期变化线索，不能据此认定原因。"}
 
 
+def propositions(scope, proposal, plan, continuity, archive):
+    """Only an explicit, pre-observation decision can identify two business questions."""
+    require(len(continuity) == len(plan.tests), "proposition_review", "请为每项检查明确新命题或沿用的同一命题。")
+    ids = []
+    for j, prior in enumerate(continuity):
+        if prior is None:
+            prior = digest([scope, proposal, j])
+        elif prior.startswith("@") and prior[1:].isdigit() and int(prior[1:]) < j:
+            prior = ids[int(prior[1:])]
+        else:
+            require(prior in archive, "proposition_scope", "只能沿用本次调查同对象、同期间已确认的命题。")
+        ids.append(prior)
+    return ids
+
+
+def origins(history):
+    """Collapse transitive provenance overlap, never infer common origin from equal outcomes."""
+    clusters = []
+    for row in history:
+        joined = {row["origin"], *row.get("lineage", [])}
+        other = []
+        for cluster in clusters:
+            if cluster & joined:
+                joined.update(cluster)
+            else:
+                other.append(cluster)
+        clusters = [*other, joined]
+    return {item: min(cluster) for cluster in clusters for item in cluster}
+
+
 def assess(hypotheses, history):
-    """Only confirmed implications have a direction. Matching H => E never proves H."""
+    """Pool observations by proposition, then apply approved implications in their own direction."""
+    roots = origins(history)
+    observations = defaultdict(lambda: defaultdict(set))
     result = []
+    for item in history:
+        if (item.get("approval") and item["finding"] != "unknown"
+                and any(link in {"necessary", "sufficient", "equivalent"} for link in item["links"])):
+            observations[item["test_id"]][item["finding"]].add(roots[item["origin"]])
+
     for i, text in enumerate(hypotheses):
-        pro, con, pending, satisfied = set(), set(), set(), set()
-        tests, leads = {}, []
+        pro, con, required, satisfied, conflicts = set(), set(), set(), set(), set()
+        necessary, sufficient, leads = defaultdict(set), defaultdict(set), []
         for item in history:
-            prediction, finding = item["probe"]["expect"][i], item["finding"]
-            approval = item.get("approval")
-            link = item["links"][i] if approval else "lead"
-            if approval:
-                pending.update(item["required"][i])
+            prediction = item["probe"]["expect"][i]
+            link = item["links"][i] if item.get("approval") else "lead"
+            if item.get("approval"):
+                required.update(item["required"][i])
             if prediction == "unknown" or link in {"lead", "association"}:
-                leads.append({"kind": link, "finding": finding, "expected": prediction})
+                leads.append({"kind": link, "finding": item["finding"], "expected": prediction})
                 continue
-            if finding == "unknown":
-                continue
-            origin = item["origin"]
-            matches = prediction == finding
+            key = item["test_id"]
             if link in {"necessary", "equivalent"}:
-                satisfied.add(item["test_id"])
-                if not matches:
-                    con.add(origin)
-                # Opposing observations of one declared consequence remain a conflict.
-                signature = digest([item["probe"]["condition"], prediction])
-                tests.setdefault(signature, set()).add(finding)
-            if link in {"sufficient", "equivalent"} and matches:
-                pro.add(origin)
-        missing = pending - satisfied
-        conflict = bool(pro and con) or any(len(values) > 1 for values in tests.values())
-        status = ("conflict" if conflict else "contradicted" if con else
+                necessary[key].add(prediction)
+            if link in {"sufficient", "equivalent"}:
+                sufficient[key].add(prediction)
+        for key in necessary.keys() | sufficient.keys():
+            findings = observations[key]
+            if len(findings) > 1 or len(necessary[key]) > 1:
+                conflicts.add(key)
+            for observed, sources in findings.items():
+                if observed in sufficient[key]:
+                    pro.update(sources)
+                if necessary[key]:
+                    if observed not in necessary[key]:
+                        con.update(sources)
+                    if key not in conflicts:
+                        satisfied.add(key)
+        missing = required - satisfied
+        status = ("conflict" if conflicts or (pro and con) else "contradicted" if con else
                   "supported" if pro and not missing else "unresolved")
         result.append({"text": text, "status": status, "for": sorted(pro), "against": sorted(con),
-                       "pending": len(missing), "checked_necessary": len(satisfied), "leads": leads})
+                       "pending": len(missing), "unresolved": sorted(missing), "conflicts": sorted(conflicts),
+                       "checked_necessary": len(satisfied), "leads": leads})
     return result
 
 
-def obligations(plan, review, approval):
+def obligations(plan, review, approval, ids):
     """Pre-register necessary tests, including those still waiting to be executed."""
     required = [[] for _ in plan.hypotheses]
     links = [["lead"] * len(plan.hypotheses) for _ in plan.tests]
@@ -165,12 +205,12 @@ def obligations(plan, review, approval):
                 if role in {"necessary", "sufficient", "equivalent"}:
                     require(check.expect[i] != "unknown", "unknown_implication", "预测内容未知，不能指定必要或充分关系。")
                 if role in {"necessary", "equivalent"}:
-                    required[i].append(digest([approval, j]))
+                    required[i].append(ids[j])
             links[j] = roles
     return links, required
 
 
-def next_probe(probes, verdict, committed=()):
+def next_probe(probes, verdict, committed=(), register=None):
     """Prioritize separating live alternatives, then challenge the leading explanation."""
     live = [i for i, v in enumerate(verdict) if v["status"] != "contradicted"]
     if committed:
@@ -183,11 +223,13 @@ def next_probe(probes, verdict, committed=()):
         contrast = sum({pred[i], pred[j]} == {"yes", "no"} for i, j in combinations(live, 2))
         challenge = sum(pred[i] != "unknown" and bool(verdict[i]["for"]) for i in live)
         active = sum(pred[i] != "unknown" for i in live)
-        return probe in committed, contrast, challenge, active
-    choices = [p for p in probes if score(p)[3]]
+        key = register(probe) if register else None
+        outstanding = sum(key in v.get("unresolved", ()) or key in v.get("conflicts", ()) for v in verdict)
+        return probe in committed, outstanding, contrast, challenge, active
+    choices = [p for p in probes if score(p)[-1]]
     if choices:
         selected = max(choices, key=score)
-        return selected, [verdict[i]["text"] for i in live], score(selected)[1]
+        return selected, [verdict[i]["text"] for i in live], score(selected)[2]
 
 
 def check(probe, subject, rows, *, exhaustive, spec=None):
