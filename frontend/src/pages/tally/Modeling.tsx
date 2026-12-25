@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom'
 import { CheckCircle2, Code2, FilePlus2, Play, SquarePen } from 'lucide-react'
 import { actionKey, operations, read, send, short, stamp, useJob, useRemote, uses, type Catalog, type Data, type Release } from './api'
 import { ErrorLine, Field, Raw } from './common'
-import { Learn } from './Learn'
+import { Learn, Compiled } from './Learn'
 import { FromAsset, TableBuilder, type Sources } from './Sources'
 
 function Impact({ item }: { item: Data }) {
@@ -26,10 +26,11 @@ function Draft({ item, admin, reload, revise }: { item: Data; admin: boolean; re
   const closed = approvals.reject || approvals.published
   return <div className="tg-stack">
     <div className="tg-line"><h2>{item.name}</h2>
-      <button className="btn btn-xs btn-ghost" type="button" onClick={() => revise(item.definition)}><SquarePen size={14} aria-hidden />复制修订</button>
+      {!item.definition.program && <button className="btn btn-xs btn-ghost" type="button" onClick={() => revise(item.definition)}><SquarePen size={14} aria-hidden />复制修订</button>}
     </div>
     <p className="tg-meta">{item.author} · {stamp(item.created_at)} · {short(item.fingerprint)}</p>
     <Impact item={item.impact} />
+    {item.definition.program && <Compiled program={item.definition.program} />}
     <Raw title={'业务模型 · ' + short(item.model_revision)} data={item.definition.model} />
     <Raw title={'本地绑定 · ' + short(item.binding_revision)} data={item.definition.binding} />
     {Object.entries({ model: '业务定义', binding: '本地绑定', reject: '退回', published: '发布' }).map(([k, v]) =>
@@ -134,7 +135,7 @@ export function Modeling({ catalog, refresh, reload }: { catalog: Catalog; refre
           .map(([key, label]) => <button key={key} aria-pressed={key === tab} type="button" onClick={() => chosen(key)}>{label}</button>)}
       </div>
       <ErrorLine message={job.error || source.error || drafts.error || versions.error || current.error} />
-      {tab === 'learn' && source.data && <Learn sources={source.data} refresh={refresh} reload={reload} />}
+      {tab === 'learn' && source.data && <Learn sources={source.data} refresh={refresh} reload={reload} review={id => { setDraft(id); setTab("review"); reload() }} />}
       {tab === 'table' && source.data && <TableBuilder sources={source.data.sources} load={load} />}
       {tab === 'assets' && source.data && <FromAsset sources={source.data} load={load} />}
       {(tab === 'table' || tab === 'assets') && <p className="tg-meta">没有合适的来源时，先到<Link to="/data" className="tg-link">数据目录</Link>接入表格或同步结构。</p>}

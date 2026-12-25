@@ -30,7 +30,7 @@ function term(t: Data) {
   return (t.op === 'sum' ? '求和 ' + t.field : '计数') + ' · ' + scopeText(t.where)
 }
 
-export function Learn({ sources, refresh, reload }: {sources: Sources; refresh: number; reload: () => void}) {
+export function Learn({ sources, refresh, reload, review }: {sources: Sources; refresh: number; reload: () => void; review: (id: string) => void}) {
   const job = useJob()
   const [item, set] = useState<Data>()
   const [text, edit] = useState('')
@@ -79,6 +79,7 @@ export function Learn({ sources, refresh, reload }: {sources: Sources; refresh: 
         </div>)}
         {proposal.unresolved.map((v: string) => <p className="tg-warn" key={v}>{v}</p>)}
       </>}
+      {proposal && <Trial key={item.id + item.revision} item={item} update={v => { set(v); reload() }} review={review} />}
       {item.question && <p className="tg-warn">{item.question}</p>}
       <Raw title="模型、工具调用与证据位置" data={{ audit: item.audit, probes: item.probes, locations: item.locations }} />
     </>}
@@ -89,5 +90,66 @@ export function Learn({ sources, refresh, reload }: {sources: Sources; refresh: 
     <ErrorLine message={index.error || job.error} />
     <div><button className="btn btn-primary" disabled={job.busy || !text.trim() || !consent.approved || (!item && !picked.length)}
       onClick={submit}>{job.busy ? '正在核对资料与候选…' : item ? '结合回答重新建模' : '开始学习'}</button></div>
+  </div>
+}
+
+
+
+export function Compiled({ program }: {program: Data}) {
+  const { rule, evidence } = program
+  return <div className="tg-note"><strong>{rule.meaning}</strong>
+    <p>原文　{rule.quote}</p><p>业务裁决　{evidence.basis}</p>
+    <p>{rule.right ? '分子' : '计算'}　{term(rule.left)}</p>
+    {rule.right && <p>分母　{term(rule.right)}</p>}
+    <p>独立应报依据　{program.sources[program.roster.table].table} · 按 {program.roster.day} 与 {program.roster.keys.join('、')} 核对</p>
+    <Raw title="知识来源、逐项计入与试算依据" data={program} />
+  </div>
+}
+
+function Trial({ item, update, review }: {item: Data; update: (v: Data) => void; review: (id: string) => void}) {
+  const [basis, explain] = useState('')
+  const [independent, affirm] = useState(false)
+  const [readers, allow] = useState<string>((item.readers || []).join(','))
+  const [index, pick] = useState(0)
+  const [impact, preview] = useState<Data>()
+  const [start, from] = useState(''), [end, until] = useState('')
+  const job = useJob()
+  const path = '/learning/' + item.id
+  const { revision } = item
+  const f = item.trial?.feedback
+  const decision = { revision, basis, independent, readers: readers.split(',').map(v => v.trim()).filter(Boolean), index }
+  const run = () => job.run(async () => update(await send<Data>(path + '/trial', { revision, period: start ? {start, end} : null })))
+  return <div className="tg-stack">
+    <div className="tg-line">
+      <Field label="试算起日（默认从清单取最近一年内的范围）"><input className="field" type="date" value={start} onChange={e => from(e.target.value)} /></Field>
+      <Field label="截止日（不含）"><input className="field" type="date" value={end} onChange={e => until(e.target.value)} /></Field>
+      <button className="btn" disabled={job.busy || !!start !== !!end} onClick={run}>同批数据试算全部解释</button>
+    </div>
+    {f && <>
+      <p>{f.period.start} 至 {f.period.end}（不含）· {f.different} 个对象日计入不同</p>
+      {f.results.map((r: Data, i: number) => <div key={i} className="tg-note">
+        {r.issue ? <><p className="tg-warn">{r.issue.message}</p><Raw title="待补材料" data={r.issue} /></> :
+          <label><input type="radio" checked={i === index} onChange={() => { pick(i); preview(undefined) }} />
+            采用解释 {i+1}　<strong>{r.display}</strong>　{r.inputs.left.value}{r.inputs.right && ' ÷ ' + r.inputs.right.value}
+            <p>应报 {r.proof.expected} · 实收 {r.proof.observed} · 实际计入 {r.proof.qualified.left}
+              {r.inputs.right && ' / ' + r.proof.qualified.right} 条</p>
+          </label>}
+      </div>)}
+      {f.examples.map((r: Data) => <p key={JSON.stringify(r.key)}>{r.key.join(' · ')}　{r.inclusion.map((x: Data, i: number) =>
+        '解释' + (i + 1) + ' ' + (x?.scope ? (x.left ? '第一项计入' : '第一项排除') +
+          (x.right === undefined ? '' : x.right ? '，分母计入' : '，分母排除') : '未计入或待核')).join(' / ')}</p>)}
+      {!item.proposal.unresolved.length && !f.results[index].issue && <div className="tg-stack" onChange={() => preview(undefined)}>
+        <Field label="选择依据与同批数据的确认说明"><input className="field" maxLength={180} value={basis} onChange={e => explain(e.target.value)} /></Field>
+        <Field label="开放给这些用户名（逗号分隔，默认仅搭建者和管理员）"><input className="field" value={readers} onChange={e => allow(e.target.value)} /></Field>
+        <label><input type="checkbox" checked={independent} onChange={e => affirm(e.target.checked)} /> 我已核对计入规则、业务日期与范围。应报清单来自独立依据，与明细属于同一批次。</label>
+        {impact && <><p>预计保留 {impact.preserved_records} 份历史记录。变动项　{impact.changed.join('、')}</p>
+          <Raw title="查看绑定与影响范围" data={impact} /></>}
+        <button className="btn" disabled={job.busy || !basis.trim() || !independent} onClick={() => job.run(async () => {
+          if (!impact) preview(await send<Data>(path + '/impact', decision))
+          else review((await send<Data>(path + '/draft', decision)).id)
+        })}>{impact ? '送交业务与绑定审核' : '预览影响'}</button>
+      </div>}
+    </>}
+    <ErrorLine message={job.error} />
   </div>
 }

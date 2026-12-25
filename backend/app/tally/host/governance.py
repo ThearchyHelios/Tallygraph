@@ -9,6 +9,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import Principal
 from app.cluster.mutex import lock
 from app.data.table_versions import pin_lock
+from app.data import rls
+from app.db.models import DataSource
 from app.db.base import new_id
 from app.db.models import SemanticMetric
 from app.db.models_tally import TallyDraft, TallyEvent, TallyHead, TallyRecord, TallyRelease, TallyWatch
@@ -47,8 +49,16 @@ async def validate_bindings(s: AsyncSession, d: Definition, p: Principal, *, pub
     for path in d.binding.implementations:
         if isinstance(path, Tables):
             await check_native(s, path, publishing=publishing)
-            meta = (await describe_sources(s, d.program.links(), p) if isinstance(d, graph.Scoped)
-                    else await describe_tables(s, path, p))
+            if isinstance(d, graph.Scoped):
+                meta = await describe_sources(s, d.program.links(), p)
+                for sid, material in meta["vector"].items():
+                    require(material["snapshot"] and not rls.has_rls_policies(await s.get(DataSource, sid)),
+                            "control_visibility", "当前版本需使用范围完整、已获准且版本固定的输入。")
+                    require(d.program.evidence["pins"].get(sid) == digest([
+                        material["snapshot"], material["sha"], material["source"]]),
+                        "trial_changed", "来源与试算批次不一致。")
+            else:
+                meta = await describe_tables(s, path, p)
         else:
             meta = await native.publication(s, path, p, formal=any(u != "explore" for u in d.binding.uses))
         paths[path.key] = pin_metadata(meta)
