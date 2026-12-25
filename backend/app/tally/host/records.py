@@ -191,6 +191,8 @@ async def present(s: AsyncSession, p: Principal, uid: str, *, active_run: str | 
     for key in ("request", "analysis", "investigation", "version_analysis", "report", "origin", "tier"):
         if key in data:
             out[key] = data[key]
+    if hasattr(rel.d, "program") and rel.head.release_id != rel.row.id:
+        out["superseded"] = {"current": rel.head.release_id, "reason": "业务定义已有新版本，原件仅代表当时的计算依据。"}
     if "plan" in data:
         out["plan"] = public_plan(data["plan"], builder=builder)
     if row.kind == "report":

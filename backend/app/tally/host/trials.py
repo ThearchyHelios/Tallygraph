@@ -9,6 +9,7 @@ from ..contracts import Contract, Label, Member, Period, Refusal, digest, displa
 from ..tse import calendar, qualified
 from ..tsm.graph import compile_rule
 from . import governance, learning
+from .access import authorize
 
 
 class Trial(Contract):
@@ -29,6 +30,12 @@ async def trial(s, p, uid, body):
     state = task.state
     require(state.get("proposal"), "no_proposal", "请先补充业务材料。")
     defs = [compile_rule(task, i, p.username or "工作区") for i in range(len(state["proposal"]["variants"]))]
+    old = None
+    if state.get("previous"):
+        old = (await authorize(s, p, state["previous"])).d
+        if (old.program.sources == defs[0].program.sources and old.program.fact == defs[0].program.fact
+                and old.program.roster == defs[0].program.roster):
+            defs.append(old)
     links = {}
     for d in defs:
         for name, link in d.program.links().items():
@@ -61,7 +68,9 @@ async def trial(s, p, uid, body):
         by_variant = [member.get(key) for member in witnesses]
         if len({digest(v) for v in by_variant if v}) > 1:
             differences.append({"key": list(key), "inclusion": by_variant})
+    prior = results.pop() if old is not None and defs[-1] is old else None
     feedback = {"period": period.wire(), "results": results, "different": len(differences),
+                "prior": prior, "changed_batch_or_mapping": bool(old and not prior),
                 "examples": differences[:8]}
     trial = {"feedback": feedback, "receipts": receipts, "vector": vector, "rule": digest(state["proposal"])}
     return await learning.save(s, p, task, {**state, "trial": trial})
@@ -83,7 +92,13 @@ async def decide(s, p, uid, body, *, preview=False):
                 "pins": {k: digest([v["snapshot"], v["sha"], v["source"]]) for k, v in vector.items()},
                 "location": state["locations"][body.index], "feedback": trial["feedback"],
                 "receipts": digest(trial["receipts"]), "actor": p.username or "工作区"}
-    d = compile_rule(task, body.index, p.username or "工作区", review=evidence, readers=body.readers)
+    owner = p.username or "工作区"
+    if state.get("previous"):
+        old = (await authorize(s, p, state["previous"])).d
+        owner = old.model.owner
+        evidence["feedback"] = state.get("feedback")
+        evidence["previous"] = state["previous"]
+    d = compile_rule(task, body.index, owner, review=evidence, readers=body.readers)
     if preview:
         return await governance.impact(s, d, p)
     return await governance.submit(s, d, p, expected=state.get("previous"))

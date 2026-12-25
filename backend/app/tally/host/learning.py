@@ -89,7 +89,7 @@ async def read_trial(s, p, links):
 PROMPT = """
 你负责从原文和授权目录学习一个新业务量。先理解所求、总体、身份、时间、计算与例外。
 可自行读取上下文或检查列值。对口径冲突保留不同计算候选，追问能改变结果的最小差异。
-业务方明确裁决后只保留裁定的含义。已具备候选时不将可选展示方式或需要取数检查的事项作为未决条件。缺报永远交给系统独立核验，禁止当作零。区分一次性查询和长期规则。具体代码必须有资料或探查依据。
+修订时只改最新业务决定涉及的部分，其他规则、身份、角色、名称、单位沿用已批准版本，调查假设不得作为正式依据。业务方明确裁决后只保留裁定的含义。已具备候选时不将可选展示方式或需要取数检查的事项作为未决条件。缺报永远交给系统独立核验，禁止当作零。区分一次性查询和长期规则。具体代码必须有资料或探查依据。
 最终对象字段如下，所有引用只用目录中的表标识和原列名。
 name 业务名称，unit 单位（百分数统一写 "%"），fact 和 roster 均为 {table:表标识,keys:[唯一键列],day:业务日期列}。
 roster 是独立逐日应报清单，与事实键位置对应，缺少时填 null 并说明。day 已计入身份，keys 中不要重复 day。
@@ -171,11 +171,12 @@ async def learn(s, p, state, consent):
         return {"proposal": prop.wire(), "locations": locations, "question": prop.question}
 
     prior = state.get("proposal")
-    context = {"资料": text, "授权目录": public,
+    context = {"资料": text, "授权目录": public, "已批准规则": state.get("base"),
                "前一轮": [v["meaning"] for v in prior["variants"]] if prior else state.get("question"),
                "试算反馈": state.get("trial", {}).get("feedback")}
     answer, audit = await agent.ask(s, p, consent, PROMPT, context, accept, tools=[retrieve, profile], steps=6)
-    return {**answer, "tables": catalog, "materials": text, "probes": probes,
+    inherited = {k: state[k] for k in ("base", "readers", "feedback") if k in state}
+    return {**inherited, **answer, "tables": catalog, "materials": text, "probes": probes,
             "audit": audit, "object": state["object"], "previous": state.get("previous")}
 
 
@@ -217,4 +218,5 @@ async def respond(s, p, uid, request: Continue):
     row = await study(s, p, uid, request.revision)
     text = row.state["materials"] + "\n业务方补充或纠正（最新）：" + request.response
     require(len(text) <= 26000, "material_limit", "请拆分过长材料。")
-    return await save(s, p, row, await learn(s, p, {**row.state, "materials": text}, request.consent))
+    result = await learn(s, p, {**row.state, "materials": text}, request.consent)
+    return await save(s, p, row, result)

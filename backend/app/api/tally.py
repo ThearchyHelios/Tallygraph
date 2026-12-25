@@ -21,7 +21,7 @@ from app.tally.contracts import (
 from app.tally.host import (
     actions, example, followup, gateway, governance, investigation, monitor, questions, records, reports, service, versions,
 )
-from app.tally.host import agent, intent, learning, probing, trials
+from app.tally.host import agent, intent, learning, probing, revision, trials
 from app.tally.host.access import authorize, descriptor, event, identity, manager
 from app.tally.tae.search import selection
 from app.tally.tsm.binding import Definition
@@ -483,3 +483,14 @@ async def probe_record(uid: str, body: probing.ProbeRequest, s: Session, p: Acto
 @router.get("/records/{uid}/probe/verify")
 async def verify_probes(uid: str, s: Session, p: Actor) -> Json:
     return await probing.verify(s, p, uid)
+
+
+
+@router.post("/releases/{uid}/revise")
+async def revise_learned(uid: str, body: revision.Revise, s: Session, p: Actor) -> Json:
+    return await revision.fork(s, p, uid, body)
+
+
+@router.post("/records/{uid}/restate")
+async def restate_learned(uid: str, body: revision.Restatement, s: Session, p: Actor) -> Json:
+    return await revision.restate(s, p, uid, body)

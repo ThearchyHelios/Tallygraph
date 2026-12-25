@@ -1,7 +1,7 @@
 import { Probe } from './Probe'
 import { SemanticQuestion } from './Ask'
 import { useState } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useNavigate } from 'react-router-dom'
 import { CheckCircle2, ChevronRight, FileCheck2, ListRestart, RotateCcw, ShieldCheck } from 'lucide-react'
 import { actionKey, change, fmt, metric, operations, refKinds, send, short, stamp, tiers, useJob,
   type Data, type Options, type Result } from './api'
@@ -177,8 +177,9 @@ export function ResultView({ result, builder, onDone, onRefresh }: {
         {x.label}　{fmt(x.concentration)}　{ x.members } 个成员</p>)}
       {ep.axis_search.rejected.map((x: Data) => <p key={x.axis}>{x.label} · {x.reason}</p>)}
     </section>)}
-    {r.learned && builder && enabled && (result.analysis?.views.C06 || result.analysis?.views.C05) &&
-      <Probe key={result.id} uid={result.id} />}
+    {r.learned && builder && (result.analysis?.views.C06 || result.analysis?.views.C05) &&
+      <Probe key={result.id} uid={result.id} enabled={enabled} />}
+    {r.learned && result.analysis && <Revision key={result.id} result={result} builder={builder} onDone={onDone} />}
     {r.learned && r.active && result.analysis && enabled && <SemanticQuestion releases={[r]} previous={result.id} onDone={onDone} />}
     {result.analysis && result.owned && enabled && <Followup result={result} onDone={onDone} />}
     {(result.analysis || raw) && enabled && <Inquiry result={result} onDone={onDone} />}
@@ -213,5 +214,43 @@ export function ResultView({ result, builder, onDone, onRefresh }: {
     </details>
     {result.owned && !result.notices.some(n => n.record_id === result.id && n.kind !== 'reviewed' && !n.details.operations?.length)
       && <Correction result={result} refresh={onRefresh} />}
+  </div>
+}
+
+
+
+function Revision({ result, builder, onDone }: {result: Result; builder: boolean; onDone: Done}) {
+  const navigate = useNavigate()
+  const [preview, show] = useState<Data>()
+  const job = useJob()
+  const old = result.superseded
+  const revise = () => job.run(async () => {
+    const study = await send<Data>('/releases/' + result.release.release_id + '/revise', { analysis: result.id })
+    navigate('/tally/models?study=' + study.id)
+  })
+  const restate = () => job.run(async () => {
+    const path = '/records/' + result.id + '/restate'
+    const release_id = old?.current
+    if (!preview) show(await send<Data>(path, { release_id }))
+    else onDone(await send<Result>(path, { release_id, plan_id: preview.plan.plan_id, key: actionKey() }))
+  })
+  return <div className="tg-stack">
+    {builder && result.release.active && !result.release.paused && <div>
+      <button className="btn" onClick={revise} disabled={job.busy}>将疑点带回建模，修订当前定义</button>
+    </div>}
+    {old && <div className="tg-note">
+      <p>{old.reason}</p>
+      {preview && <>
+        <p>原定义　{preview.before}</p>
+        <p>当前定义　{preview.after}</p>
+        <p>{preview.origin.same_batch ? '原来源批次一致' : '同时发生来源变化，不能单独归于规则'}</p>
+        <Raw title="核对新定义下的独立请求" data={preview.plan} />
+      </>}
+      <button className="btn" disabled={job.busy || !!preview && preview.plan.status !== 'ready'} onClick={restate}>
+        {preview ? '保持原期间和限定，按当前版本重新计算' : '预览按当前版本重述'}</button>
+    </div>}
+    {result.origin?.kind === 'restate' && <p>独立重述 · {result.origin.same_batch ? '同批次' : '来源也有变化'} ·
+      <Link className="tg-link" to={'/tally/records/' + result.origin.original}>核对原版本结果</Link></p>}
+    <ErrorLine message={job.error} />
   </div>
 }

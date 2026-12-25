@@ -1,4 +1,5 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
+import { useSearchParams } from 'react-router-dom'
 import { read, send, useJob, useRemote, type Data } from './api'
 import { ErrorLine, Field, Raw } from './common'
 import type { Sources } from './Sources'
@@ -37,6 +38,17 @@ export function Learn({ sources, refresh, reload, review }: {sources: Sources; r
   const [consent, choose] = useState<Data>({})
   const [picked, select] = useState<string[]>([])
   const index = useRemote<Data>('/learning', refresh)
+  const [params] = useSearchParams()
+  const initial = params.get('study')
+  useEffect(() => {
+    if (initial) void job.run(async () => set(await read<Data>('/learning/' + encodeURIComponent(initial))))
+  }, [initial])
+  const catalog = useRemote<Data>('/catalog', refresh)
+  const [latest, repin] = useState(false)
+  const revise = (release: string) => job.run(async () => {
+    set(await send<Data>('/releases/' + release + '/revise', { refresh: latest }))
+    choose({}); edit(''); reload()
+  })
   const tables = sources.sources.flatMap(s => Object.keys(s.tables).map(table =>
     ({ name: s.name, table, source_id: s.id, id: s.id + '/' + table })))
   const submit = () => job.run(async () => {
@@ -57,6 +69,14 @@ export function Learn({ sources, refresh, reload, review }: {sources: Sources; r
         {index.data?.tasks.map((t: Data) => <option key={t.id} value={t.id}>{t.name} · 第 {t.revision} 版</option>)}
       </select>
     </div>
+    {!item && catalog.data?.releases.some((r: Data) => r.learned) && <details className="tg-details">
+      <summary>修订已有业务定义</summary>
+      <label><input type="checkbox" checked={latest} onChange={e => repin(e.target.checked)} />
+        重新绑定同来源的最新批次（默认保留原快照）</label>
+      <div className="tg-line">{catalog.data.releases.filter((r: Data) => r.learned && !r.paused)
+        .map((r: Data) => <button className="btn" key={r.release_id} disabled={job.busy}
+          onClick={() => revise(r.release_id)}>修订 {r.name} · v{r.version}</button>)}</div>
+    </details>}
     {!item && <fieldset className="tg-toggles"><legend>选择授权资料表，含明细和独立应报依据</legend>
       {tables.map(t => <label key={t.id}><input type="checkbox" checked={picked.includes(t.id)}
         onChange={e => select(e.target.checked ? [...picked, t.id] : picked.filter(k => k !== t.id))} />
@@ -64,6 +84,8 @@ export function Learn({ sources, refresh, reload, review }: {sources: Sources; r
       {!tables.length && <span>请先在数据目录接入只读表。</span>}
     </fieldset>}
     {item && <>
+      {item.base && <div className="tg-note">修订 {item.base.name}　{item.base.rule.meaning}
+        <Raw title="原批准规则及本地映射" data={item.base} /></div>}
       <details className="tg-details"><summary>查阅原始材料与历次回答</summary>
         <p style={{whiteSpace: 'pre-wrap'}}>{item.materials}</p></details>
       {proposal && <>
@@ -127,6 +149,8 @@ function Trial({ item, update, review }: {item: Data; update: (v: Data) => void;
     </div>
     {f && <>
       <p>{f.period.start} 至 {f.period.end}（不含）· {f.different} 个对象日计入不同</p>
+      {f.prior && <p>原发布同批试算　{f.prior.display || f.prior.issue?.message}（计入差异中最后一项为原发布）</p>}
+      {f.changed_batch_or_mapping && <p className="tg-warn">来源批次或身份映射改变，不将数值变化单独归于规则。</p>}
       {f.results.map((r: Data, i: number) => <div key={i} className="tg-note">
         {r.issue ? <><p className="tg-warn">{r.issue.message}</p><Raw title="待补材料" data={r.issue} /></> :
           <label><input type="radio" checked={i === index} onChange={() => { pick(i); preview(undefined) }} />
@@ -136,7 +160,7 @@ function Trial({ item, update, review }: {item: Data; update: (v: Data) => void;
           </label>}
       </div>)}
       {f.examples.map((r: Data) => <p key={JSON.stringify(r.key)}>{r.key.join(' · ')}　{r.inclusion.map((x: Data, i: number) =>
-        '解释' + (i + 1) + ' ' + (x?.scope ? (x.left ? '第一项计入' : '第一项排除') +
+        (i === f.results.length ? '原发布' : '解释' + (i + 1)) + ' ' + (x?.scope ? (x.left ? '第一项计入' : '第一项排除') +
           (x.right === undefined ? '' : x.right ? '，分母计入' : '，分母排除') : '未计入或待核')).join(' / ')}</p>)}
       {!item.proposal.unresolved.length && !f.results[index].issue && <div className="tg-stack" onChange={() => preview(undefined)}>
         <Field label="选择依据与同批数据的确认说明"><input className="field" maxLength={180} value={basis} onChange={e => explain(e.target.value)} /></Field>

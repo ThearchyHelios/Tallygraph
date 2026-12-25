@@ -62,6 +62,7 @@ export type Analysis = {
   views: Record<string, Data>; claims: Data[]
 }
 export type Result = {
+  superseded?: { current: string; reason: string }
   id: string; kind: string; request: Query; action_id: string; created_at: string; expires_at: string; actor: string
   release: Release; owned: boolean; fingerprint: string; run_id?: string; observations: Record<string, Point>
   analysis?: Analysis; plan?: Plan; tier?: string; notices: Data[]; origin?: Data

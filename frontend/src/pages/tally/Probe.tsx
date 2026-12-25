@@ -4,7 +4,7 @@ import { ErrorLine, Field, Raw } from './common'
 import { ModelChoice } from './Learn'
 import type { Sources } from './Sources'
 
-export function Probe({ uid }: {uid: string}) {
+export function Probe({ uid, enabled }: {uid: string; enabled: boolean}) {
   const path = '/records/' + uid + '/probe'
   const [local, save] = useState<Data>()
   const current = useRemote<Data>(path)
@@ -49,7 +49,7 @@ export function Probe({ uid }: {uid: string}) {
         <div><button className="btn" disabled={job.busy} onClick={() => job.run(async () => mark(await read<Data>(path + '/verify')))}>复核取证</button>
           {checked && <span>　已按固定版本复核 {checked.count} 项</span>}</div>
       </>}
-      <Field label="新增已授权的独立取证表"><select className="field" value={selected} onChange={e => select(e.target.value)}>
+      {enabled && <><Field label="新增已授权的独立取证表"><select className="field" value={selected} onChange={e => select(e.target.value)}>
         <option value="">选择版本化来源</option>
         {tables.map(t => <option key={t.id} value={t.id}>{t.name} · {t.table}</option>)}
       </select></Field>
@@ -60,7 +60,7 @@ export function Probe({ uid }: {uid: string}) {
         已独立确认该来源完整覆盖本期该对象，可用未出现的记录判断缺席</label>
       <ModelChoice providers={models.data?.providers || []} value={consent} change={choose} />
       <div><button className="btn btn-primary" disabled={!table || job.busy || !consent.approved || !lineage || materials.length < 5}
-        onClick={submit}>{job.busy ? '核查中…' : '推导预测并主动核查'}</button></div>
+        onClick={submit}>{job.busy ? '核查中…' : '推导预测并主动核查'}</button></div></>}
     </>}
   </section>
 }
