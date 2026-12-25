@@ -44,6 +44,7 @@ export function Learn({ sources, refresh, reload, review }: {sources: Sources; r
     if (initial) void job.run(async () => set(await read<Data>('/learning/' + encodeURIComponent(initial))))
   }, [initial])
   const catalog = useRemote<Data>('/catalog', refresh)
+  const [zone, pickZone] = useState(Intl.DateTimeFormat().resolvedOptions().timeZone)
   const [latest, repin] = useState(false)
   const revise = (release: string) => job.run(async () => {
     set(await send<Data>('/releases/' + release + '/revise', { refresh: latest }))
@@ -54,9 +55,13 @@ export function Learn({ sources, refresh, reload, review }: {sources: Sources; r
   const submit = () => job.run(async () => {
     const next = item ? await send<Data>('/learning/' + item.id + '/answer', {
       revision: item.revision, response: text, consent,
-    }) : await send<Data>('/learning', { consent, materials: text,
+    }) : await send<Data>('/learning', { consent, zone, materials: text,
       sources: tables.filter(t => picked.includes(t.id)).map(({ table, source_id }) => ({ table, source_id })) })
     set(next); edit(''); reload()
+    if (next.proposal && next.proposal.roster) {
+      const result = await send<Data>('/learning/' + next.id + '/trial', { revision: next.revision })
+      set(result); reload()
+    }
   })
   const proposal = item?.proposal
   return <div className="tg-stack">
@@ -77,6 +82,8 @@ export function Learn({ sources, refresh, reload, review }: {sources: Sources; r
         .map((r: Data) => <button className="btn" key={r.release_id} disabled={job.busy}
           onClick={() => revise(r.release_id)}>修订 {r.name} · v{r.version}</button>)}</div>
     </details>}
+    {!item && <Field label="业务日期所属时区（IANA，需使用已归期的日期列）">
+      <input className="field" value={zone} onChange={e => pickZone(e.target.value)} /></Field>}
     {!item && <fieldset className="tg-toggles"><legend>选择授权资料表，含明细和独立应报依据</legend>
       {tables.map(t => <label key={t.id}><input type="checkbox" checked={picked.includes(t.id)}
         onChange={e => select(e.target.checked ? [...picked, t.id] : picked.filter(k => k !== t.id))} />
@@ -90,7 +97,7 @@ export function Learn({ sources, refresh, reload, review }: {sources: Sources; r
         <p style={{whiteSpace: 'pre-wrap'}}>{item.materials}</p></details>
       {proposal && <>
         <h2>{proposal.name} · {proposal.unit}</h2>
-        <p>明细 {item.tables[proposal.fact.table].name} · 按 {proposal.fact.day} 归期 · 身份 {proposal.fact.keys.join('、')} ·
+        <p>明细 {item.tables[proposal.fact.table].name} · 按 {proposal.fact.day} 归期 {item.zone} · 身份 {proposal.fact.keys.join('、')} ·
           应报依据 {proposal.roster ? item.tables[proposal.roster.table].name : '尚缺'}</p>
         {proposal.variants.map((v: Data, i: number) => <div className="tg-note" key={i}>
           <strong>{i+1}　{v.meaning}</strong>
@@ -101,7 +108,7 @@ export function Learn({ sources, refresh, reload, review }: {sources: Sources; r
         </div>)}
         {proposal.unresolved.map((v: string) => <p className="tg-warn" key={v}>{v}</p>)}
       </>}
-      {proposal && <Trial key={item.id + item.revision} item={item} update={v => { set(v); reload() }} review={review} />}
+      {proposal && !job.busy && <Trial key={item.id + item.revision} item={item} update={v => { set(v); reload() }} review={review} />}
       {item.question && <p className="tg-warn">{item.question}</p>}
       <Raw title="模型、工具调用与证据位置" data={{ audit: item.audit, probes: item.probes, locations: item.locations }} />
     </>}
@@ -111,7 +118,7 @@ export function Learn({ sources, refresh, reload, review }: {sources: Sources; r
     <ModelChoice providers={index.data?.providers || []} value={consent} change={choose} />
     <ErrorLine message={index.error || job.error} />
     <div><button className="btn btn-primary" disabled={job.busy || !text.trim() || !consent.approved || (!item && !picked.length)}
-      onClick={submit}>{job.busy ? '正在核对资料与候选…' : item ? '结合回答重新建模' : '开始学习'}</button></div>
+      onClick={submit}>{job.busy ? '正在核对资料与试算候选…' : item ? '结合回答重新建模' : '开始学习'}</button></div>
   </div>
 }
 

@@ -135,6 +135,10 @@ async def model_schema(p: Actor) -> Json:
 async def model_template(uid: str, s: Session, p: Actor) -> Json:
     manager(p)
     rel = await authorize(s, p, uid, historical=True)
+    if hasattr(rel.d, "program"):
+        pg = rel.d.program
+        return {"format": rel.row.manifest["format"], "model": rel.d.model.wire(),
+                "program": pg.model_dump(mode="json", include={"rule", "fact", "roster", "roles"})}
     return {"model": rel.d.model.wire()}
 
 

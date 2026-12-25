@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useNavigate } from 'react-router-dom'
 import { CheckCircle2, Code2, FilePlus2, Play, SquarePen } from 'lucide-react'
 import { actionKey, operations, read, send, short, stamp, useJob, useRemote, uses, type Catalog, type Data, type Release } from './api'
 import { ErrorLine, Field, Raw } from './common'
@@ -88,6 +88,7 @@ function Controls({ r, reload }: { r: Release; reload: () => void }) {
 
 export function Modeling({ catalog, refresh, reload }: { catalog: Catalog; refresh: number; reload: () => void }) {
   const [tab, setTab] = useState('learn')
+  const navigate = useNavigate()
   const [text, setText] = useState('')
   const [notes, setNotes] = useState<string[]>([])
   const [draft, setDraft] = useState('')
@@ -177,10 +178,14 @@ export function Modeling({ catalog, refresh, reload }: { catalog: Catalog; refre
           <div className="tg-line"><b>{r.name} · v{r.version}</b><span className="tg-meta">{r.space_id} / {r.binding_key}</span>
             <span className="tg-pill">{!r.active ? '历史' : r.paused ? '已暂停' : '已生效'}</span>
             <div className="tg-actions">
-              <button type="button" className="tg-link" onClick={() => job.run(async () => {
+              {r.learned ? r.active && !r.paused && <button type="button" className="tg-link" disabled={job.busy}
+                onClick={() => job.run(async () => {
+                  const study = await send<Data>('/releases/' + r.release_id + '/revise')
+                  setTab('learn'); reload(); navigate('/tally/models?study=' + study.id)
+                })}>从批准规则修订</button> : <button type="button" className="tg-link" onClick={() => job.run(async () => {
                 const info = await read<Data>('/releases/' + r.release_id)
                 load(info.manifest_data.definition, ['生成新修订时，既有分析仍保留原始定义和来源。'])
-              })}>复制修订</button>
+              })}>复制修订</button>}
               <a className="tg-link" download={r.object_id + '.json'} href={'/api/tally/templates/' + r.release_id}>导出模型</a>
               {r.active && <Link className="tg-link" to={'/tally?release=' + r.release_id}><Play size={13} aria-hidden />查询</Link>}
             </div>

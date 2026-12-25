@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { assessments, read, send, useJob, useRemote, type Data } from './api'
 import { ErrorLine, Field, Raw } from './common'
-import { ModelChoice } from './Learn'
+import { ModelChoice, scopeText } from './Learn'
 import type { Sources } from './Sources'
 
 export function Probe({ uid, enabled }: {uid: string; enabled: boolean}) {
@@ -34,13 +34,19 @@ export function Probe({ uid, enabled }: {uid: string; enabled: boolean}) {
         <strong>{state.focus.axis} · {state.focus.member}　{state.focus.keys.join('、')} = {state.focus.subject.join('、')}</strong>
         <p>{state.focus.limit}</p>
       </div>
+      {state.verdict?.length > 0 && <p>以下判断只针对模型提出的预测。请展开核对原话、实际检查条件及预期。即使记录吻合，也无法证明预测本身成立。</p>}
       {state.verdict?.map((v: Data) => <p key={v.text}><b>{assessments[v.status]}</b>　{v.text}</p>)}
       {state.history?.map((h: Data, i: number) => <details key={i} className="tg-details">
         <summary>{i+1}　{h.probe.question} · {h.finding === 'yes' ? '匹配' : h.finding === 'no' ? '确认缺席' : '证据不足'}</summary>
         <p>检查前仍需区分　{h.live_before.join('、')}</p>
         <p>依据　「{h.probe.quote}」</p>
+        <p>第 {h.round} 轮　{state.sources[h.round-1].lineage} · {state.sources[h.round-1].table}　
+          以 {h.probe.relation.keys.join('、')} 对应对象，按 {h.probe.relation.day} 归期，检查是否有记录满足 {scopeText([[h.probe.condition]])}</p>
+        <ul>{h.probe.expect.map((v: string, j: number) => <li key={j}>
+          {state.hypotheses[j]}　{v === 'yes' ? '预期存在' : v === 'no' ? '预期缺席' : '无明确预测'}　
+          {assessments[h.after[j]]}
+        </li>)}</ul>
         <p>核查 {h.checked} 条，匹配 {h.matched} 条。{h.limit}</p>
-        <p>按候选顺序核查后　{h.after.map((v: string) => assessments[v]).join('、')}</p>
       </details>)}
       {state.next && <p>建议补查　{state.next}</p>}
       {state.limit && <p className="tg-warn">{state.limit}</p>}

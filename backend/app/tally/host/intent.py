@@ -1,8 +1,9 @@
 """Separate idiomatic understanding, binding, adversarial reading and execution."""
 from __future__ import annotations
 
-from datetime import date
+from datetime import datetime
 from typing import Literal
+from zoneinfo import ZoneInfo
 
 from pydantic import Field
 from sqlalchemy import select
@@ -49,7 +50,8 @@ clauses 是数组，每段必须是独立对象，use 是单个字符串。各�
 {"quote":"<原话>","use":"reference","period":{"start":"<ISO>","end":"<ISO>"}}
 {"quote":"<原话>","use":"filter","role":"<角色名>","op":"in","members":["<原值>"]}
 {"quote":"<原话>","use":"goal","goal":"<目标>"}
-use 可为 metric 指标名（若原话同时指定本期可附 period），period 本期或 reference 对照期（这两者均附 period:{start:ISO日期,end:ISO日期不含}），
+use 为 metric 时仅绑定指标名，日期单独分段。一次比较必须区分唯一的本期 use=period 和唯一的对照期 use=reference，
+两者均附 period:{start:ISO日期,end:ISO日期不含}。不要根据日期先后或出现顺序猜测对照方向。
 filter 限定（附 role 角色名、op 为 in/exclude/clear、members 原值数组，同一角色多选合并），
 group 展示分组（附 role 角色名，最多一个），goal 目标（附 goal 为 value/compare/explain 之一），
 inherit 沿用上次，connective 纯连接词。每段只附该类所需字段。比较和解释变化需有两个实际期间。
@@ -67,8 +69,20 @@ def normalize(text):
 
 
 def assemble(reading, body, rel, previous):
-    if normalize("".join(c.quote for c in reading.clauses)) != normalize(body.text):
-        raise agent.Repair("请用原文连续分段完整覆盖原问题，包括标点。")
+    original = normalize(body.text)
+    joined = normalize("".join(c.quote for c in reading.clauses))
+    problems = []
+    if joined != original:
+        pos = next((i for i, (a, b) in enumerate(zip(original, joined)) if a != b), min(len(joined), len(original)))
+        problems.append(f"分段拼接不符，首处差异，原文 {original[pos:pos+15]!r}，拼接 {joined[pos:pos+15]!r}。"
+                        "请保留全部标点，不得遗漏或重复。")
+    periods = [c.use for c in reading.clauses if c.period]
+    if periods and (len(periods) > 2 or periods.count("reference") > 1
+                    or len(periods) - periods.count("reference") > 1):
+        problems.append("期间角色重复。请区分本期 use=period 与对照期 use=reference，各只能有一段。"
+                        "不清楚比较方向时请追问。")
+    if problems:
+        raise agent.Repair("".join(problems))
     roles = {v.label: k for k, v in rel.d.model.dimensions.items()}
     target = previous.period if previous else None
     ref = previous.reference if previous else None
@@ -90,7 +104,7 @@ def assemble(reading, body, rel, previous):
             raise agent.Repair(f"{c.quote} 包含未绑定的字段 {sorted(unused)}，请拆成独立分段。")
         key = (use, c.role)
         if key in seen and use in allowed:
-            raise agent.Repair("同一项有多个条件，请合并或追问。")
+            raise agent.Repair(f"{use} 的绑定重复，请合并或追问。")
         seen.add(key)
         if c.metric and c.use != "metric":
             raise agent.Repair("指标名应标注在指标原文上。")
@@ -186,8 +200,9 @@ async def understand(s, p, body):
                 continue
         options["M" + str(len(options)+1)] = item
     require(0 < len(options) <= 50, "no_metric", "请缩小目录或确认所选发布和授权来源。")
-    context = {"原话": body.text, "今天": date.today().isoformat(), "目录": {
-        k: [v["name"], v["description"], [d["label"] for d in v["dimensions"].values()]]
+    context = {"原话": body.text, "目录": {
+        k: [v["name"], v["description"], [d["label"] for d in v["dimensions"].values()],
+            {"业务时区": v["calendar"]["zone"], "今天": datetime.now(ZoneInfo(v["calendar"]["zone"])).date().isoformat()}]
         for k, v in options.items()}}
     if previous:
         rel = await authorize(s, p, previous.release_id)

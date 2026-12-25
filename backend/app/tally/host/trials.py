@@ -8,6 +8,7 @@ from pydantic import Field
 from ..contracts import Contract, Label, Member, Period, Refusal, digest, display, number, require
 from ..tse import calendar, qualified
 from ..tsm.graph import compile_rule
+from ..tsm.binding import Calendar
 from . import governance, learning
 from .access import authorize
 
@@ -30,6 +31,9 @@ async def trial(s, p, uid, body):
     state = task.state
     require(state.get("proposal"), "no_proposal", "请先补充业务材料。")
     defs = [compile_rule(task, i, p.username or "工作区") for i in range(len(state["proposal"]["variants"]))]
+    if state.get("zone"):
+        for d in defs:
+            d.binding.calendar = Calendar(zone=state["zone"])
     old = None
     if state.get("previous"):
         old = (await authorize(s, p, state["previous"])).d
@@ -96,9 +100,11 @@ async def decide(s, p, uid, body, *, preview=False):
     if state.get("previous"):
         old = (await authorize(s, p, state["previous"])).d
         owner = old.model.owner
-        evidence["feedback"] = state.get("feedback")
+        evidence["investigation"] = state.get("feedback")
         evidence["previous"] = state["previous"]
     d = compile_rule(task, body.index, owner, review=evidence, readers=body.readers)
+    if state.get("zone"):
+        d.binding.calendar = Calendar(zone=state["zone"])
     if preview:
         return await governance.impact(s, d, p)
     return await governance.submit(s, d, p, expected=state.get("previous"))

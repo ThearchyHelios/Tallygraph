@@ -47,7 +47,7 @@ async def fork(s, p, uid, body):
             material += "\n待调查的知识缺口（不是正式依据）：" + prior.details["next"]
     base = {"name": m.name, "unit": m.unit, "fact": program.fact.wire(), "roster": program.roster.wire(),
             "axes": {col: m.dimensions[k].label for k, col in program.roles.items()}, "rule": program.rule.wire()}
-    state = {"object": m.object_id, "tables": tables, "materials": material, "previous": uid, "base": base,
+    state = {"zone": d.binding.calendar.zone, "object": m.object_id, "tables": tables, "materials": material, "previous": uid, "base": base,
              "readers": d.binding.readers, "feedback": feedback, "question": "请说明要纠正的业务决定，未涉及的规则沿用原版本。"}
     if body.refresh:
         from app.ledger.docdraft import verify_quote

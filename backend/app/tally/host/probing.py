@@ -6,8 +6,9 @@ from sqlalchemy import select
 
 from app.cluster.mutex import lock
 from app.data.rls import has_rls_policies
-from app.db.models import DataSource
-from app.db.models_tally import TallyEvent
+from app.data.table_versions import pin_lock
+from app.db.models import DataSource, SourceSnapshot
+from app.db.models_tally import TallyEvent, TallyPin
 from app.ledger.docdraft import verify_quote
 
 from ..contracts import Contract, Label, Member, digest, require
@@ -114,6 +115,7 @@ async def run(s, p, uid, body):
     history = list(state.get("history", []))
     queue, seen = list(plan.tests), set()
     vector = {}
+    cached = {}
     source_no = len(sources)
     while queue and len(seen) < 4:
         verdict = probes.assess(plan.hypotheses, history)
@@ -130,8 +132,11 @@ async def run(s, p, uid, body):
         if signature in seen:
             continue
         seen.add(signature)
-        projection = learning.projection(asset, [link.day, *link.keys, check.condition.field])
-        raw, receipts, vector = await learning.read_trial(s, p, {"probe": projection})
+        fields = [link.day, *link.keys, check.condition.field]
+        if tuple(fields) not in cached:
+            projection = learning.projection(asset, fields)
+            cached[tuple(fields)] = await learning.read_trial(s, p, {"probe": projection})
+        raw, receipts, vector = cached[tuple(fields)]
         result = probes.check(check, focus, raw["probe"], exhaustive=body.exhaustive)
         origin = digest(body.lineage)
         for old in history:
@@ -170,10 +175,17 @@ async def run(s, p, uid, body):
     outcome = {"hypotheses": plan.hypotheses, "history": history, "sources": [*sources, source],
                "verdict": verdict, "previous": state["id"], "next": next_step,
                "limit": "预测和映射是待复核假设。检查只判断材料是否符合预测，不确立因果，不改变正式定义。"}
-    async with lock("tally-probe:" + uid):
+    async with lock("tally-probe:" + uid), pin_lock():
         await current_sources(s, p, vector)
         current, _ = await inspect(s, p, uid, writing=True)
         require(current["id"] == state["id"], "stale_investigation", "调查已被更新，请重新规划。")
+        if vector:
+            original = await records.original(s, uid)
+            snap = await s.get(SourceSnapshot, asset["snapshot_id"], populate_existing=True)
+            require(snap and not snap.retired_at and snap.source_id == src.id
+                    and snap.db_sha256 == vector[src.id]["sha"], "evidence_expired", "补充材料已变更，请重新取证。")
+            await s.merge(TallyPin(action_id=original.action_id, snapshot_id=snap.id,
+                                   expires_at=original.expires_at))
         row = event(p, uid, "probe_round", **outcome)
         s.add(row)
         await s.commit()

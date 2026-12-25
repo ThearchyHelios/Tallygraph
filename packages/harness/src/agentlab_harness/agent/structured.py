@@ -90,7 +90,10 @@ async def run_structured(profile: AgentProfile, model: Any, context: dict, tools
             key = call_key(name, args, canonical=True)
             if key in seen:
                 raise Repair("该探查已有回执，请利用现有材料，或明确仍缺的依据。")
-            parsed = tool.get_input_schema().model_validate(args, extra="forbid")
+            schema = tool.get_input_schema()
+            if not args.keys() <= schema.model_fields.keys():
+                raise Repair("工具参数不在声明范围内。")
+            parsed = schema.model_validate(args)
             event.update(action=name, args=parsed.model_dump(mode="json"))
             value = await run_bounded(tool.ainvoke(parsed.model_dump()), limit_of(tool, name, args), name)
             seen.add(key)
@@ -98,6 +101,8 @@ async def run_structured(profile: AgentProfile, model: Any, context: dict, tools
         except (ValidationError, Repair, json.JSONDecodeError) as exc:
             if isinstance(exc, ValidationError):
                 message = " | ".join(str(x["loc"]) + " " + x["msg"] for x in exc.errors()[:6])
+            elif isinstance(exc, json.JSONDecodeError):
+                message = "请只输出一个独立 JSON 对象，前后不写解释。每次只发一个请求，等候工具回执再继续。"
             else:
                 message = str(exc)
             event.update(action="repair", reason=message[:480])

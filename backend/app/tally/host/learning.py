@@ -15,9 +15,9 @@ from app.ledger.docdraft import verify_quote
 from app.memory.embeddings import BM25
 from app.memory.kb import chunk_text
 
-from ..contracts import Contract, Json, Member, require
+from ..contracts import Contract, Json, Member, Refusal, require
 from ..tse import reader
-from ..tsm.binding import FactBinding, Table, TableRef
+from ..tsm.binding import Calendar, FactBinding, Table, TableRef
 from ..tsm.knowledge import Proposal
 from . import agent
 from .access import identity, manager, validate_actor
@@ -30,6 +30,7 @@ class Source(Contract):
 
 class Begin(Contract):
     materials: str = Field(min_length=5, max_length=24000)
+    zone: str = Field(min_length=1, max_length=80)
     sources: list[Source] = Field(min_length=1, max_length=12)
     consent: agent.Consent
 
@@ -88,7 +89,9 @@ async def read_trial(s, p, links):
 
 PROMPT = """
 你负责从原文和授权目录学习一个新业务量。先理解所求、总体、身份、时间、计算与例外。
-可自行读取上下文或检查列值。对口径冲突保留不同计算候选，追问能改变结果的最小差异。
+每轮只能有一个动作，直接给出 JSON，不得有前导说明、多个指令或虚构工具。已有原文且含义明确时直接交付候选。
+需要时可读取上下文或检查列值。只有原文支持多种口径时才给出不同计算候选并且必须追问最小差异。
+一个输出只给一套完整计算规则，不把规则中的子条件、分组方式、条件的反例或数据质量检查拆成额外候选。
 修订时只改最新业务决定涉及的部分，其他规则、身份、角色、名称、单位沿用已批准版本，调查假设不得作为正式依据。业务方明确裁决后只保留裁定的含义。已具备候选时不将可选展示方式或需要取数检查的事项作为未决条件。缺报永远交给系统独立核验，禁止当作零。区分一次性查询和长期规则。具体代码必须有资料或探查依据。
 最终对象字段如下，所有引用只用目录中的表标识和原列名。
 name 业务名称，unit 单位（百分数统一写 "%"），fact 和 roster 均为 {table:表标识,keys:[唯一键列],day:业务日期列}。
@@ -154,6 +157,13 @@ async def learn(s, p, state, consent):
                                   (variant.get("right"), "where")]:
                     if isinstance(node, dict):
                         node[key] = boolean(node.get(key))
+        normalized = []
+        for kind in ("fact", "roster"):
+            link = obj.get(kind)
+            if isinstance(link, dict) and isinstance(link.get("keys"), list) and link.get("day") in link["keys"]:
+                # Day is always in the composite identity. Idempotently factor it out.
+                link["keys"] = [col for col in link["keys"] if col != link["day"]]
+                normalized.append(kind)
         prop = Proposal.model_validate(obj)
         locations = []
         for link in (prop.fact, prop.roster):
@@ -168,14 +178,15 @@ async def learn(s, p, state, consent):
             if not loc:
                 raise agent.Repair("候选依据未在原文定位，请逐字引用连续原文。")
             locations.append(list(loc))
-        return {"proposal": prop.wire(), "locations": locations, "question": prop.question}
+        return {"proposal": prop.wire(), "locations": locations, "question": prop.question,
+                "factored_day": normalized}
 
     prior = state.get("proposal")
     context = {"资料": text, "授权目录": public, "已批准规则": state.get("base"),
                "前一轮": [v["meaning"] for v in prior["variants"]] if prior else state.get("question"),
                "试算反馈": state.get("trial", {}).get("feedback")}
     answer, audit = await agent.ask(s, p, consent, PROMPT, context, accept, tools=[retrieve, profile], steps=6)
-    inherited = {k: state[k] for k in ("base", "readers", "feedback") if k in state}
+    inherited = {k: state[k] for k in ("base", "readers", "feedback", "zone") if k in state}
     return {**inherited, **answer, "tables": catalog, "materials": text, "probes": probes,
             "audit": audit, "object": state["object"], "previous": state.get("previous")}
 
@@ -210,7 +221,12 @@ async def save(s, p, row, state):
 
 async def begin(s, p, request: Begin):
     manager(p)
-    state = {"object": "m_" + new_id(), "tables": await tables(s, request.sources), "materials": request.materials}
+    try:
+        calendar = Calendar(zone=request.zone)
+    except ValueError:
+        raise Refusal("unknown_zone", "请选择业务日历使用的 IANA 时区。") from None
+    state = {"object": "m_" + new_id(), "tables": await tables(s, request.sources),
+             "zone": calendar.zone, "materials": request.materials}
     return await save(s, p, None, await learn(s, p, state, request.consent))
 
 

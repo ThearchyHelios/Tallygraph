@@ -34,7 +34,7 @@ export function QueryForm({ releases, seed, onDone, onPlan }: {
   const refChoice = ref?.kind === 'actual' ? (ref.previous ? 'previous' : 'actual') : ref?.approved_id ? 'id-' + ref.approved_id : 'none'
   const setQuery = (update: Partial<Query>) => {
     setPlan(undefined); allow(false); confirm(false); job.clear()
-    set({ ...query, ...update })
+    set({ ...query, ...update, ...(release.learned ? { question: "" } : {}) })
   }
   const active = !release.paused && release.active
   const caps = useMemo(() => {
