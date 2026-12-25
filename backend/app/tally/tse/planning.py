@@ -101,6 +101,10 @@ def capability(bound: Bound, path: Tables | Workflow, op: str, groups: list[str]
     if op == "C03" and any(v.state == "latest" for v in m.measures.values()):
         return "时点状态未获跨成员合并授权。"
     if op in ("C02", "C03", "C05", "C06", "C08"):
+        if not groups and op in ("C02", "C05", "C06") and hasattr(bound.definition, "program") and (
+            {"C05", "C06"} & set(q.operations)) and m.dimensions:
+            # Defer only the partition choice, never a required scope predicate.
+            groups = list(m.dimensions)
         if not groups:
             return "请选择要分析的维度。"
         if any(not set(groups) <= f.roles.keys() for f in path.facts.values()):

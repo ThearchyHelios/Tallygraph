@@ -21,7 +21,7 @@ from app.tally.contracts import (
 from app.tally.host import (
     actions, example, followup, gateway, governance, investigation, monitor, questions, records, reports, service, versions,
 )
-from app.tally.host import agent, intent, learning, trials
+from app.tally.host import agent, intent, learning, probing, trials
 from app.tally.host.access import authorize, descriptor, event, identity, manager
 from app.tally.tae.search import selection
 from app.tally.tsm.binding import Definition
@@ -466,3 +466,20 @@ async def semantic_models(s: Session, p: Actor) -> Json:
 @router.post("/understand")
 async def interpret_question(body: intent.Question, s: Session, p: Actor) -> Json:
     return await intent.understand(s, p, body)
+
+
+
+@router.get("/records/{uid}/probe")
+async def probe_context(uid: str, s: Session, p: Actor) -> Json:
+    return (await probing.inspect(s, p, uid))[0]
+
+
+@router.post("/records/{uid}/probe")
+async def probe_record(uid: str, body: probing.ProbeRequest, s: Session, p: Actor) -> Json:
+    return await probing.run(s, p, uid, body)
+
+
+
+@router.get("/records/{uid}/probe/verify")
+async def verify_probes(uid: str, s: Session, p: Actor) -> Json:
+    return await probing.verify(s, p, uid)

@@ -217,7 +217,7 @@ async def understand(s, p, body):
         raise agent.Repair("须明确通过或给出具体问题。")
 
     doubt, check = await agent.ask(s, p, body.consent, AUDIT, {**context, "绑定": lines,
-                                    "分段": reading.wire()}, review, steps=2, tokens=900)
+                                    "分段": reading.wire()}, review, steps=2, tokens=1700)
     audit = [audit, check]
     if doubt:
         return {"question": doubt, "audit": audit}

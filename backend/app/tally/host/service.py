@@ -59,6 +59,8 @@ async def prepare(s: AsyncSession, p: Principal, q: Request, *, purpose: str = "
             trace = await lookup(s, p, q)
             require(trace["manifest"] == rel.row.fingerprint, "intent_drift", "批准版本已变更，请重新确认。")
             context["intent"] = trace
+        if not q.groups and {"C05", "C06"} & set(q.operations):
+            context["axis_method"] = editions._fingerprint("tae/axes")
         context["obligations"] = {"roster": "day_key_equality", "inputs": {
             k: digest(term.wire()) for k, term in (("left", d.program.rule.left), ("right", d.program.rule.right))
             if term}, "restrictions": [f.wire() for f in q.filters]}
@@ -156,7 +158,10 @@ async def store_analysis(s: AsyncSession, p: Principal, planned: Planned, dispat
     target = points["target"]
     ref = points.get("reference") or reference_of(rel, target, planned.bound.approval)
     disabled = planned.plan["context"]["disabled"]
-    result = await asyncio.to_thread(calculate, rel.d.model, options_of(q), target, ref,
+    options = options_of(q)
+    if target.get("axis_search"):
+        options = options.model_copy(update={"groups": target["groups"]})
+    result = await asyncio.to_thread(calculate, rel.d.model, options, target, ref,
                                      disabled=disabled, reference_issue=reference_issue)
     tier = decide_tier(missing_required=result["missing"], missing_expected=[
         c["operation"] for c in result["checks"] if c["state"] != "satisfied"
@@ -219,6 +224,15 @@ async def execute(s: AsyncSession, p: Principal, q: Request, *, plan_id: str, ke
             if isinstance(rel.d, Scoped):
                 endpoints, materials, reference_issue = await asyncio.to_thread(
                     qualified.compute, planned.bound, choice["groups"], raw)
+                method = "C06" if rel.d.model.ratio else "C05"
+                if (not q.groups and method in q.operations and not choice["missing"]
+                        and not restriction(rel.d.model, method, rel.head.disabled)):
+                    from ..tae.axes import select_axis
+                    search, selected_points = await asyncio.to_thread(select_axis, rel.d, materials, endpoints)
+                    for side, point in selected_points.items():
+                        endpoints[side] = point
+                        materials[side]["groups"] = point["groups"]
+                    endpoints["target"]["axis_search"] = search
             else:
                 endpoints, materials, reference_issue = await asyncio.to_thread(_read_tables, planned, selected, raw)
             cost = {"queries": len(receipts), "rows": sum(r["row_count"] for r in receipts)}
@@ -312,6 +326,13 @@ async def verify(s: AsyncSession, p: Principal, uid: str, *, active_run: str | N
         replay = METHODS.get(result["edition"])
         require(replay, "method_unavailable", "历史方法未安装，只能查看原件。")
         points = {side: graph[k].body["endpoint"] for side, k in data["endpoints"].items()}
+        if search := points["target"].get("axis_search"):
+            from ..tae.axes import select_axis
+            materials = {side: await records.materials(s, graph[k]) for side, k in data["endpoints"].items()}
+            ranking, _ = await asyncio.to_thread(select_axis, rel.d, materials, points)
+            expected = (data.get("plan") or {}).get("context", {}).get("axis_method")
+            require(ranking == search and (not expected or expected == editions._fingerprint("tae/axes")),
+                    "axis_drift", "分析轴选择未能复现。")
         ref = points.get("reference") or reference_of(rel, points["target"], data["approval"])
         replayed = await asyncio.to_thread(calculate, rel.d.model, AnalysisOptions.model_validate(result["options"]),
                                            points["target"], ref, disabled=data.get("disabled", []),

@@ -1,3 +1,4 @@
+import { Probe } from './Probe'
 import { SemanticQuestion } from './Ask'
 import { useState } from 'react'
 import { Link } from 'react-router-dom'
@@ -170,6 +171,14 @@ export function ResultView({ result, builder, onDone, onRefresh }: {
       })}
       <p className="tg-meta">原件核验会重新检查键、计入条件和计算。业务含义以批准定义和已确认范围为准，变化贡献不能单独证明业务原因。</p>
     </section>}
+    {points.map((ep: Data) => ep.axis_search && <section key={ep.id} className="tg-panel tg-stack">
+      <h2>为什么选择这个分区</h2><p>{ep.axis_search.criterion}</p>
+      {ep.axis_search.candidates.map((x: Data) => <p key={x.axis}>{x.axis === ep.axis_search.selected && '已选 · '}
+        {x.label}　{fmt(x.concentration)}　{ x.members } 个成员</p>)}
+      {ep.axis_search.rejected.map((x: Data) => <p key={x.axis}>{x.label} · {x.reason}</p>)}
+    </section>)}
+    {r.learned && builder && enabled && (result.analysis?.views.C06 || result.analysis?.views.C05) &&
+      <Probe key={result.id} uid={result.id} />}
     {r.learned && r.active && result.analysis && enabled && <SemanticQuestion releases={[r]} previous={result.id} onDone={onDone} />}
     {result.analysis && result.owned && enabled && <Followup result={result} onDone={onDone} />}
     {(result.analysis || raw) && enabled && <Inquiry result={result} onDone={onDone} />}
