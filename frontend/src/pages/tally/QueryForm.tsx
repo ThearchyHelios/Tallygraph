@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react'
 import { ArrowRight, CalendarDays, Filter, ListChecks, Plus, X } from 'lucide-react'
 import { actionKey, dayIn, offset, operations, pathLabel, refKinds, send, useJob,
-  type Cap, type Filter as FilterSpec, type Options, type Plan, type Query, type Release, type Result } from './api'
+  type Cap, type Logic, type Filter as FilterSpec, type Options, type Plan, type Query, type Release, type Result } from './api'
 import { Definition, ErrorLine, Field, PlanView } from './common'
 
 export const settings = (): Options => ({
@@ -36,7 +36,15 @@ export function QueryForm({ releases, seed, onDone, onPlan }: {
     setPlan(undefined); allow(false); confirm(false); job.clear()
     set({ ...query, ...update, ...(release.learned ? { question: "" } : {}) })
   }
-  const active = !release.paused && release.active
+  const active = !release.paused && release.active && !release.needs_types
+  const describe = (node: Logic): string => {
+    if (typeof node === 'number') {
+      const f = query.filters[node]
+      return release.dimensions[f.dimension].label + (f.op === 'in' ? ' 属于 ' : ' 排除 ') + f.members.map(x => '「' + x + '」').join('、')
+    }
+    if ('not' in node) return '非（' + describe(node.not) + '）'
+    return '（' + ('all' in node ? node.all.map(describe).join(' 且 ') : node.any.map(describe).join(' 或 ')) + '）'
+  }
   const caps = useMemo(() => {
     const list: Cap[] = []
     if (release.additive) list.push('C05')
@@ -122,6 +130,11 @@ export function QueryForm({ releases, seed, onDone, onPlan }: {
               合并分组状态，核对总体
             </label>}
           <div className="tg-tight">
+            {query.logic != null ? <>
+              <p>沿用已确认的条件　{describe(query.logic)}</p>
+              <button className="tg-link" type="button" onClick={() => setQuery({ logic: null, filters: [] })}>清除整组筛选</button>
+            </> : <>
+            {query.filters.length > 1 && <p>以下各行同时满足，行内任一成员匹配即命中。</p>}
             {query.filters.map((f, i) => <div key={i} className="tg-filter">
               <select className="field" name="filter" aria-label="筛选维度" value={f.dimension} onChange={e => updateFilter(i, { dimension: e.target.value })}>
                 {Object.entries(release.dimensions).map(([k, d]) => <option key={k} value={k}>{d.label}</option>)}
@@ -133,7 +146,7 @@ export function QueryForm({ releases, seed, onDone, onPlan }: {
                 value={f.members.join(',')} onChange={e => updateFilter(i, { members: e.target.value.split(/[,，]/) })} />
             </div>)}
             <button className="tg-link" type="button" onClick={() => setQuery({ filters: [...query.filters,
-              { dimension: Object.keys(release.dimensions)[0], members: [], op: 'in' }] })}><Filter size={13} aria-hidden />添加筛选</button>
+              { dimension: Object.keys(release.dimensions)[0], members: [], op: 'in' }] })}><Filter size={13} aria-hidden />添加筛选</button></>}
           </div>
         </>}
         {ref?.kind === 'actual' && caps.length > 0 && <fieldset className="tg-toggles">
@@ -188,7 +201,7 @@ export function QueryForm({ releases, seed, onDone, onPlan }: {
           <input type="checkbox" required name="confirmed" checked={reviewed} onChange={e => confirm(e.target.checked)} />
           已核对原问题中的范围、筛选、期间和参照，以当前计划为准
         </label>}
-        {!active && <p className="tg-warn">当前发布已暂停或被其他版本替代。</p>}
+        {!active && <p className="tg-warn">{release.needs_types ? "旧学习定义缺少字段类型。可在建模与发布中从原定义修订、试算并复审。" : "当前发布已暂停或被其他版本替代。"}</p>}
         <ErrorLine message={job.error} />
         <button type="submit" className="btn btn-primary" disabled={!active || plan?.status === 'blocked' ||
           plan?.status === 'partial' && !partial || Boolean(plan && query.question && !reviewed)}>

@@ -88,7 +88,7 @@ export function SemanticQuestion({ releases, onDone, previous, scope = [], initi
     {!previous && <Field label="正式发布"><select className="field" value={selected} disabled={job.busy}
       onChange={e => { select(e.target.value); set(undefined) }}>
       <option value="">在授权目录中自动匹配</option>
-      {releases.filter(x => x.learned).map(x => <option key={x.release_id} value={x.release_id}>{x.name} · v{x.version}</option>)}
+      {releases.filter(x => x.learned && !x.needs_types).map(x => <option key={x.release_id} value={x.release_id}>{x.name} · v{x.version}</option>)}
     </select></Field>}
     <Field label="业务问题"><textarea className="field" rows={3} value={text} maxLength={1000} disabled={job.busy}
       onChange={e => { edit(e.target.value); set(undefined) }} /></Field>
@@ -99,6 +99,12 @@ export function SemanticQuestion({ releases, onDone, previous, scope = [], initi
     {answer?.question && <p className="tg-warn">{answer.question} 请在上方补充并重新核对。</p>}
     {answer?.plan && <>
       <div className="tg-note">{answer.summary.map((v: string, i: number) => <p key={i}>{v}</p>)}</div>
+      {answer.reading?.clauses?.map((c: Data, i: number) => {
+        const op = ({ and: '同时满足', or: '任选', not: '取反', open: '分组开始', close: '分组结束',
+          extend: '追加限制', alternative: '与原条件任选', replace: '替换整组限制',
+          filter: c.op === 'clear' ? '清除限制' : c.op === 'exclude' ? '排除成员' : '限定成员' } as Data)[c.use]
+        return op && <span key={i}>「{c.quote}」 → {op} {c.role}</span>
+      })}
       <Raw title="逐段对应、模型复读和来源计划" data={answer.plan} />
       {answer.plan.choices.flatMap((x: Data) => x.checks.filter((c: Data) => c.state === 'violated')
         .map((c: Data) => <p key={c.operation} className="tg-warn">{c.message}</p>))}

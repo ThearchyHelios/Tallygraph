@@ -37,6 +37,11 @@ def bind(d: Definition, q: Request, purpose: str) -> Bound:
     if hasattr(d, "program"):
         require(d.program.domains, "untyped_release", "旧学习发布缺少类型约定。请从原定义修订并重新试算。")
         tree(q)
+        from ..tsm.knowledge import Test
+        from ..tsm.predicates import literals
+        for atom in q.filters:
+            col = d.program.roles[atom.dimension]
+            literals(Test(field=col, op="in", values=atom.members), d.program.domains[col])
     else:
         require(getattr(q, "logic", None) is None, "unsupported_logic", "该历史格式不能承载条件树。")
     for key, dim in m.dimensions.items():

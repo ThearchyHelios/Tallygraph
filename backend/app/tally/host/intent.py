@@ -10,9 +10,8 @@ from sqlalchemy import select
 
 from app.db.models_tally import TallyEvent
 
-from ..contracts import Constraint, Contract, Member, Period, Reference, digest, require
+from ..contracts import Constraint, Contract, Member, Period, Reference, Refusal, digest, require
 from ..tse.request import Request, explain, parse, tree
-from ..contracts import Refusal
 from ..tse.planning import bind
 from . import agent, records
 from .access import authorize, event, identity
@@ -71,14 +70,23 @@ AUDIT = """
 
 
 def normalize(text):
-    return "".join(text.split())
+    return " ".join(text.split())
 
 
 def assemble(reading, body, rel, previous):
     original = normalize(body.text)
+    # Strip whitespace between segments only. An internal space can distinguish business codes.
     joined = normalize("".join(c.quote for c in reading.clauses))
+    rest = body.text
+    mismatched = False
     problems = []
-    if joined != original:
+    for c in reading.clauses:
+        rest = rest.lstrip()
+        if not rest.startswith(c.quote):
+            mismatched = True
+            break
+        rest = rest[len(c.quote):]
+    if mismatched or rest.strip():
         pos = next((i for i, (a, b) in enumerate(zip(original, joined)) if a != b), min(len(joined), len(original)))
         problems.append(f"分段拼接不符，首处差异，原文 {original[pos:pos+15]!r}，拼接 {joined[pos:pos+15]!r}。"
                         "请保留全部标点，不得遗漏或重复。")
@@ -268,7 +276,13 @@ async def understand(s, p, body):
         except Refusal as exc:
             raise agent.Repair(exc.message) from None
 
-    result, audit = await agent.ask(s, p, body.consent, PROMPT, context, interpret, tokens=1600)
+    try:
+        result, audit = await agent.ask(s, p, body.consent, PROMPT, context, interpret, tokens=1600)
+    except Refusal as exc:
+        if exc.code != "agent_incomplete":
+            raise
+        return {"question": "未得到可完整执行的解释。请分开说明本期、对照期和各组条件，明确哪些要同时满足、哪些任选以及排除范围。",
+                "diagnostics": exc.details.get("diagnostics", [])}
     if isinstance(result, str):
         return {"question": result, "audit": [audit]}
     rel, q, reading = result

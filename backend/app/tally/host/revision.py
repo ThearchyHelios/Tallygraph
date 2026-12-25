@@ -74,7 +74,10 @@ async def restate(s, p, uid, body):
     require(isinstance(prior.d, Scoped) and isinstance(rel.d, Scoped) and prior.row.family == rel.row.family
             and prior.row.id != rel.row.id and rel.head.release_id == rel.row.id,
             "wrong_lineage", "只能沿同一个已修订定义，按当前有效版本独立重述。")
-    q = Request.model_validate(row.body["request"]).model_copy(update={"release_id": rel.row.id, "question": ""})
+    previous = Request.model_validate(row.body["request"])
+    require(prior.d.program.domains or (not previous.question and not previous.filters),
+            "legacy_scope", "旧版没有可复核的原话逻辑或字段类型，请按当前定义重新提出带条件的问题。")
+    q = previous.model_copy(update={"release_id": rel.row.id, "question": ""})
     # New request keeps the observed windows and member restrictions. A change of
     # identity, role label or unit cannot masquerade as a simple rule revision.
     old, new = prior.d.program, rel.d.program

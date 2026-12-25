@@ -21,7 +21,7 @@ export const uses: Record<string, string> = { explore: '问数', report: '报告
 export const tiers: Record<string, string> = { formal: '通过核验', degraded: '受限出具', withheld: '暂缓出具' }
 export const assessments: Record<string, string> = { supported: '有支持', contradicted: '有反证', conflict: '存在冲突', unresolved: '未决' }
 export type Release = {
-  learned?: boolean
+  learned?: boolean; needs_types?: boolean
   release_id: string; name: string; version: number; generation: number; active: boolean; paused: boolean
   object_id: string; space_id: string; binding_key: string; description: string; population: string
   model_revision: string; binding_revision: string; manifest: string; owner: string; basis: string
@@ -42,7 +42,9 @@ export type Options = {
   method: 'auto' | 'shapley' | 'integral' | 'lmdi'
   search: { depth: number; support: number; direction: 'both' | 'down' | 'up'; limit: number; max_candidates: number }
 }
+export type Logic = number | { not: Logic } | { all: Logic[] } | { any: Logic[] }
 export type Query = Options & {
+  logic?: Logic | null
   release_id: string; period: Period; reference: { kind: string; period?: Period; previous?: boolean; approved_id?: string } | null
   filters: Filter[]; implementation?: string | null; question?: string; row_budget?: number; query_budget?: number; as_of?: string | null
   source_ids?: string[]
