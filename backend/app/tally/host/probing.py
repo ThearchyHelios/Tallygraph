@@ -76,7 +76,7 @@ async def run(s, p, uid, body):
     require(state["id"] == body.previous, "stale_investigation", "调查已更新，请刷新。")
     sources = state.get("sources", [])
     require(len(sources) < 8, "probe_limit", "本次调查已到八轮，保留未决解释。")
-    asset = (await learning.tables(s, [body.source]))["T1"]
+    asset = (await learning.tables(s, [body.source], p))["T1"]
     src = await s.get(DataSource, body.source.source_id)
     require(asset["snapshot_id"] and not has_rls_policies(src), "evidence_scope", "请使用范围可核实的固定版本资料。")
     require(not any(asset["source_id"] == t.source_id and asset["table"] == t.table

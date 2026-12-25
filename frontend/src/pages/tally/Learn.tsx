@@ -93,6 +93,7 @@ export function Learn({ sources, refresh, reload, review }: {sources: Sources; r
     {item && <>
       {item.base && <div className="tg-note">修订 {item.base.name}　{item.base.rule.meaning}
         <Raw title="原批准规则及本地映射" data={item.base} /></div>}
+      {item.lead && <p className="tg-warn">调查待核问题，仅供追问　{item.lead}</p>}
       <details className="tg-details"><summary>查阅原始材料与历次回答</summary>
         <p style={{whiteSpace: 'pre-wrap'}}>{item.materials}</p></details>
       {proposal && <>

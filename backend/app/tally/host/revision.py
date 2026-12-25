@@ -27,7 +27,7 @@ async def fork(s, p, uid, body):
     tables = {}
     for code, src in program.sources.items():
         choice = learning.Source(source_id=src.source_id, table=src.table)
-        asset = (await learning.tables(s, [choice]))["T1"]
+        asset = (await learning.tables(s, [choice], p))["T1"]
         if not body.refresh:
             from app.db.models import SourceSnapshot
             snap = await s.get(SourceSnapshot, src.snapshot_id)
@@ -37,18 +37,19 @@ async def fork(s, p, uid, body):
                                 if c["name"] in asset["columns"]}
         tables[code] = asset
     material = f"已发布的业务定义（版本 {rel.row.version}）：{m.name}，单位 {m.unit}。{program.rule.meaning}\n依据：{program.rule.quote}"
-    feedback = None
+    feedback = lead = None
     if body.analysis:
         row = (await records.load(s, p, body.analysis))[body.analysis]
         require(row.kind == "analysis" and row.release_id == uid, "wrong_source", "请从同一发布的原件发起修订。")
         prior = await probing.latest(s, p, row.id)
         feedback = {"record": row.id, "probe": prior.id if prior else None}
         if prior:
-            material += "\n待调查的知识缺口（不是正式依据）：" + prior.details["next"]
+            lead = prior.details["next"]
     base = {"name": m.name, "unit": m.unit, "fact": program.fact.wire(), "roster": program.roster.wire(),
             "axes": {col: m.dimensions[k].label for k, col in program.roles.items()}, "rule": program.rule.wire()}
     state = {"zone": d.binding.calendar.zone, "object": m.object_id, "tables": tables, "materials": material, "previous": uid, "base": base,
-             "readers": d.binding.readers, "feedback": feedback, "question": "请说明要纠正的业务决定，未涉及的规则沿用原版本。"}
+             "readers": d.binding.readers, "feedback": feedback, "lead": lead,
+             "question": "请说明要纠正的业务决定，未涉及的规则沿用原版本。"}
     if body.refresh:
         from app.ledger.docdraft import verify_quote
         location = verify_quote(material, program.rule.quote)

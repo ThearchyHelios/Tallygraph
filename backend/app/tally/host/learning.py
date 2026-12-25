@@ -10,7 +10,7 @@ from sqlalchemy import select, update
 from app.data.engine import masked_columns
 from app.db.base import new_id
 from app.db.models import DataSource
-from app.db.models_tally import TallyStudy
+from app.db.models_tally import TallyEvent, TallyStudy
 from app.ledger.docdraft import verify_quote
 from app.memory.embeddings import BM25
 from app.memory.kb import chunk_text
@@ -20,7 +20,7 @@ from ..tse import reader
 from ..tsm.binding import Calendar, FactBinding, Table, TableRef
 from ..tsm.knowledge import Proposal
 from . import agent
-from .access import identity, manager, validate_actor
+from .access import current_sources, identity, manager, validate_actor
 
 
 class Source(Contract):
@@ -56,7 +56,7 @@ class TrialMeter:
         self.receipts[-1].update(kw)
 
 
-async def tables(s, choices: list[Source]) -> Json:
+async def tables(s, choices: list[Source], p) -> Json:
     result = {}
     for i, choice in enumerate(choices):
         src = await s.get(DataSource, choice.source_id)
@@ -68,7 +68,8 @@ async def tables(s, choices: list[Source]) -> Json:
         columns = {c["name"]: str(c.get("type", "")) for c in meta["columns"]
                    if c["name"].casefold() not in hidden}
         result[f"T{i+1}"] = dict(**choice.wire(), name=src.name, columns=columns,
-                                 snapshot_id=src.current_snapshot_id, source=reader.source_identity(src))
+                                 snapshot_id=src.current_snapshot_id, source=reader.source_identity(src),
+                                 domain=reader.domain(src, p))
     require(len({(t.source_id, t.table) for t in choices}) == len(choices),
             "duplicate_table", "同一张表只能选择一次。")
     return result
@@ -185,10 +186,29 @@ async def learn(s, p, state, consent):
     context = {"资料": text, "授权目录": public, "已批准规则": state.get("base"),
                "前一轮": [v["meaning"] for v in prior["variants"]] if prior else state.get("question"),
                "试算反馈": state.get("trial", {}).get("feedback")}
+    if state.get("lead"):
+        context["仅供追问，不能作为定义依据"] = state["lead"]
     answer, audit = await agent.ask(s, p, consent, PROMPT, context, accept, tools=[retrieve, profile], steps=6)
-    inherited = {k: state[k] for k in ("base", "readers", "feedback", "zone") if k in state}
+    inherited = {k: state[k] for k in ("base", "readers", "feedback", "zone", "lead") if k in state}
     return {**inherited, **answer, "tables": catalog, "materials": text, "probes": probes,
             "audit": audit, "object": state["object"], "previous": state.get("previous")}
+
+
+async def check_scope(s, p, state):
+    """Private drafts may contain previously visible values and investigation summaries."""
+    from app.data.rls import has_rls_policies
+    for asset in state["tables"].values():
+        src = await s.get(DataSource, asset["source_id"], populate_existing=True)
+        require(src and src.enabled and src.readonly and reader.source_identity(src) == asset["source"]
+                and (reader.domain(src, p) == asset["domain"] if "domain" in asset else not has_rls_policies(src)),
+                "scope_changed", "资料的可见范围已变化，请按当前权限重新选取。", status=403)
+    feedback = state.get("feedback") or {}
+    if feedback.get("probe"):
+        prior = await s.get(TallyEvent, feedback["probe"])
+        require(prior and prior.actor_id == identity(p) and prior.subject_id == feedback["record"]
+                and prior.kind == "probe_round", "missing_probe", "无法核对调查来源。", status=403)
+        for source in prior.details["sources"]:
+            await current_sources(s, p, source["vector"])
 
 
 async def study(s, p, uid, revision=None):
@@ -196,6 +216,7 @@ async def study(s, p, uid, revision=None):
     row = await s.get(TallyStudy, uid, populate_existing=True)
     require(row and row.actor_id == identity(p), "study_missing", "找不到可访问的建模任务。", status=404)
     require(revision is None or row.revision == revision, "stale_study", "任务已有更新，请刷新。", status=409)
+    await check_scope(s, p, row.state)
     return row
 
 
@@ -205,6 +226,7 @@ def view(row):
 
 async def save(s, p, row, state):
     await validate_actor(s, p)
+    await check_scope(s, p, state)
     if not row:
         row = TallyStudy(id=new_id(), actor_id=identity(p), revision=1, state=state)
         s.add(row)
@@ -225,7 +247,7 @@ async def begin(s, p, request: Begin):
         calendar = Calendar(zone=request.zone)
     except ValueError:
         raise Refusal("unknown_zone", "请选择业务日历使用的 IANA 时区。") from None
-    state = {"object": "m_" + new_id(), "tables": await tables(s, request.sources),
+    state = {"object": "m_" + new_id(), "tables": await tables(s, request.sources, p),
              "zone": calendar.zone, "materials": request.materials}
     return await save(s, p, None, await learn(s, p, state, request.consent))
 
