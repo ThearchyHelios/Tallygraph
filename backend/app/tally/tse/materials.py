@@ -11,6 +11,17 @@ def coordinate(bound):
     return digest([q.release_id, scope(q), bound.windows, bound.approval, q.wire()["as_of"]])
 
 
+def supported(need):
+    shape = set(need["proofs"])
+    known = {"value", "cells", "states", "partition", "merge", "comparison", "actual", "joint"}
+    require(shape and shape <= known, "unknown_proof", "当前执行器无法证明所需材料。")
+    require("target" in need["sides"] and ("comparison" not in shape or "reference" in need["sides"]),
+            "missing_side", "材料缺少必需观测端点。")
+    require("states" not in shape or need["states"], "missing_state", "未指定所需基础状态。")
+    require(not (shape & {"partition", "merge", "joint"}) or "cells" in shape,
+            "missing_grain", "分区核验要求明确分组粒度。")
+
+
 def offer(bound, path, need, disabled, error):
     model = bound.definition.model
     shape = set(need["proofs"])
@@ -18,6 +29,7 @@ def offer(bound, path, need, disabled, error):
     candidates = []
     if not problem:
         try:
+            supported(need)
             require(need["scope"] == coordinate(bound), "different_scope", "材料范围与绑定问题不同。")
             require(set(need["sides"]) <= (bound.windows.keys() | ({"reference"} if bound.approval else set())),
                     "missing_side", "缺少本次分析需要的端点。")
@@ -68,6 +80,7 @@ def discharge(model, needs, target, reference, reference_issue, offers=None):
                 require(offer["need"] == digest(need), "contract_drift", "材料需求与预览不符。")
                 require(not offer["issue"], "path_materials", offer["issue"])
             require(not need["issue"], "method", need["issue"])
+            supported(need)
             for side in need["sides"]:
                 point = target if side == "target" else reference
                 if side == "reference" and reference_issue:
@@ -84,6 +97,7 @@ def discharge(model, needs, target, reference, reference_issue, offers=None):
                     require(point["cells"] and roles == target["groups"] and (roles == need["groups"] if
                             need["groups"] else len(roles) == 1 and roles[0] in possible),
                             problem.get("code", "no_cells"), problem.get("message", "未证明所需粒度的分组。"))
+                    require("joint" not in shape or len(roles) > 1, "joint", "实收观测没有所需联合粒度。")
                 if "partition" in shape:
                     parts = point.get("partition", {})
                     require(set(parts) == set(model.facts) and all(x["complete"] and x["exclusive"]
@@ -94,6 +108,9 @@ def discharge(model, needs, target, reference, reference_issue, offers=None):
                         state = cell.get("states", {}).get(key)
                         require(state and key in model.measures and state["operation"] == model.measures[key].state,
                                 "no_state", "端点未提供要求的基础状态。")
+                if point["kind"] == "actual" and "comparison" in shape:
+                    require(point["coverage"] and all(x["complete"] for x in point["coverage"].values()),
+                            "incomplete", "该端点的期间覆盖未获证明。")
                 if "merge" in shape:
                     proofs[point["id"]] = rollup.prove(model, point)
                 evidence[side] = {"observation": point["id"], "parent": digest(point["parent"]),

@@ -10,7 +10,7 @@ from sqlalchemy import select
 
 from app.db.models_tally import TallyEvent
 
-from ..contracts import Constraint, Contract, Member, Period, Reference, Refusal, digest, require
+from ..contracts import Constraint, Contract, Member, MemberValue, Period, Reference, Refusal, digest, require
 from ..tse.request import Request, explain, parse, tree
 from ..tse.planning import bind
 from ..tae.requirements import contribution
@@ -34,7 +34,7 @@ class Clause(Contract):
     period: Period | None = None
     role: Member | None = None
     op: Literal["in", "exclude", "clear"] | None = None
-    members: list[Member] = Field(default_factory=list)
+    members: list[MemberValue] = Field(default_factory=list)
     goal: Literal["value", "compare", "explain"] | None = None
 
 

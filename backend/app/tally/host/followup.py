@@ -69,6 +69,10 @@ async def reanalyze(s: AsyncSession, p: Principal, q: Reuse, key: str) -> str:
         approval = bound.approval
         reference = service.reference_of(rel, point, approval)
     needs = service.demands(bound)
+    options = q.options
+    if point["groups"] and any(n["rank"] and point["groups"] == [axis] for n in needs for axis in n["alternatives"]):
+        # Reuse the sole sealed partition, never pretend to have compared unobserved alternatives.
+        options = options.model_copy(update={"groups": point["groups"]})
     await records.ensure_usable(s, origin_graph, {n["operation"] for n in needs})
     service.check_enabled(rel, {n["operation"] for n in needs})
     require(not q.options.groups or q.options.groups == point["groups"], "supplement_required",
@@ -76,7 +80,7 @@ async def reanalyze(s: AsyncSession, p: Principal, q: Reuse, key: str) -> str:
     action = await actions.reserve(s, p, rel, kind="reanalyze", purpose="explore", key=key,
                                    intent=intent, vector={}, budget={"queries": 0})
     async with actions.dispatch(s, p, action) as work:
-        result = await asyncio.to_thread(service.calculate, rel.d.model, q.options, point, reference,
+        result = await asyncio.to_thread(service.calculate, rel.d.model, options, point, reference,
                                          disabled=rel.head.disabled, needs=needs)
         ids = {"target": target.id, **({"reference": reference_id} if reference_id else {})}
         tier = decide_tier(missing_required=result["missing"], missing_expected=[
@@ -95,8 +99,6 @@ async def supplement_plan(s: AsyncSession, p: Principal, uid: str, options: Anal
     anchor = graph[uid]
     require(anchor.kind == "analysis" and anchor.actor_id == identity(p), "analysis_required",
             "请选择本人有权使用的分析。")
-    await records.ensure_usable(s, graph, {"C01", "C02", *options.operations, *options.preferred,
-                                          *(["C04"] if anchor.body["request"].get("reference") else [])})
     endpoints = {side: graph[k] for side, k in anchor.body["endpoints"].items()}
     target = endpoints["target"].body
     vector = target["vector"]
@@ -106,6 +108,7 @@ async def supplement_plan(s: AsyncSession, p: Principal, uid: str, options: Anal
     pins = {sid: v["snapshot"] for sid, v in vector.items()}
     query = Request.model_validate({**anchor.body["request"], **options.wire(), "question": "", "implementation": target["path"]})
     planned = await service.prepare(s, p, query, pins=pins)
+    await records.ensure_usable(s, graph, {n["operation"] for n in planned.plan["needs"]})
     require(planned.choice["source"]["vector"] == vector, "different_snapshot", "补证无法复用原数据版本。")
     origin = {"kind": "supplement", "anchor": uid,
               "observations": {k: item.id for k, item in endpoints.items()}}

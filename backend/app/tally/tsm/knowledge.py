@@ -1,9 +1,9 @@
 """Bounded, typed, declarative input to the semantic compiler. No source SQL."""
 from __future__ import annotations
 
-from typing import Literal, Self
+from typing import Annotated, Literal, Self
 
-from pydantic import Field, StrictBool, StrictInt, model_validator
+from pydantic import Field, StrictBool, StrictInt, StringConstraints, model_validator
 
 from ..contracts import Contract, Label, Member, digest
 from .binding import Column
@@ -13,7 +13,7 @@ from . import predicates
 class Test(Contract):
     field: Column
     op: Literal["eq", "ne", "gt", "ge", "lt", "le", "in", "not_in", "is_null", "present"]
-    values: list[str | StrictInt | StrictBool] = Field(default_factory=list, max_length=500)
+    values: list[Annotated[str, StringConstraints(strip_whitespace=False)] | StrictInt | StrictBool] = Field(default_factory=list, max_length=500)
 
     @model_validator(mode="after")
     def arity(self) -> Self:

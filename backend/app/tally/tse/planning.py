@@ -48,7 +48,7 @@ def bind(d: Definition, q: Request, purpose: str) -> Bound:
         selected = [set(f.members) for f in q.filters if f.dimension == key and f.op == "in"]
         excluded = {k for f in q.filters if f.dimension == key and f.op == "exclude" for k in f.members}
         require(not dim.required_filter or selected, "missing_scope", f"请先指定{dim.label}。")
-        if selected and getattr(q, "logic", None) is None:
+        if selected and not hasattr(d, "program") and getattr(q, "logic", None) is None:
             require(set.intersection(*selected) - excluded, "empty_scope", f"{dim.label}的条件互相冲突。")
     ref = q.reference
     periods = {"target": q.period}

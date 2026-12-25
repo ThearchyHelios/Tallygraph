@@ -10,7 +10,7 @@ from decimal import Decimal, InvalidOperation, localcontext
 from fractions import Fraction
 from typing import Annotated, Any, Literal, Self
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 FORMAT = "tallygraph/1"
 Key = Annotated[str, Field(pattern=r"^[a-zA-Z][a-zA-Z_0-9.-]{0,95}$")]
@@ -104,10 +104,14 @@ class Period(Contract):
         return Period(start=self.start - timedelta(days=self.days), end=self.start)
 
 
+# Identifiers in the API are trimmed. Data values retain source-significant whitespace.
+MemberValue = Annotated[str, StringConstraints(strip_whitespace=False, min_length=1, max_length=256)]
+
+
 class Constraint(Contract):
     dimension: Key
     op: Literal["in", "exclude"] = "in"
-    members: list[Member] = Field(min_length=1, max_length=500)
+    members: list[MemberValue] = Field(min_length=1, max_length=500)
     wording: str = Field(default="", max_length=300)
 
 

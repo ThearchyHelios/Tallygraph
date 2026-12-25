@@ -48,8 +48,8 @@ hypotheses 只允许字符串数组，不允许对象。每项是简短的机制
 每项 tests 使用以下格式，表标识只能是 T1。
 {"question":"检查的问题","quote":"证据说明中支持此预测的一段连续原文",
 "relation":{"table":"T1","keys":["对应对象键列"],"day":"日期列"},
-"condition":{"field":"列","op":"eq","values":["原值"]},"expect":["预测字符串", "..."]}
-expect 仅展示数组格式，逐项按材料推断，顺序对应 hypotheses。
+"condition":{"field":"列","op":"eq","values":["原值"]},"expect":预测数组}
+expect 必须是 JSON 字符串数组，长度等于 hypotheses 长度且顺序对应。项目只能是英文小写 "yes"、"no"、"unknown"，不得附加编号或解释。
 在同一对象、本期窗口内，是否存在满足 condition 的记录？每种解释依次预测 yes 存在、no 不存在、unknown 无法预测。
 用不同的预测区分竞争解释，同时寻找能推翻当前解释的反证。条件可用 eq/ne/in/not_in/gt/ge/lt/le。判断有值用 present 且 values 为空数组，不编造常量。
 每个检查只用一个原子，最多四项。预测仅用于探索，资料未明确规定的关系用 unknown，不要把缺少其他证据当作某种解释的必要条件。仅在有文字依据时提出检查，缺乏依据用空 tests 并说明需要的材料。
@@ -126,7 +126,11 @@ async def run(s, p, uid, body):
     archive = dict(state.get("propositions", {}))
     notes = body.materials
 
+    aliases = {f"H{i+1}": text for i, text in enumerate(previous or [])}
+
     async def accept(obj):
+        if aliases and obj.get("hypotheses") == list(aliases):
+            obj = {**obj, "hypotheses": previous}
         checks = obj.get("tests")
         if isinstance(checks, list):
             for item in checks:
@@ -135,7 +139,7 @@ async def run(s, p, uid, body):
                         raise agent.Repair("同一项检查只能有一个取证表。")
         plan = probes.Agenda.model_validate(obj)
         if (previous and previous != plan.hypotheses) or len(set(plan.hypotheses)) != len(plan.hypotheses):
-            raise agent.Repair("已有解释不可更名、改序或重复。")
+            raise agent.Repair(f"已有解释只能按顺序返回编号 {list(aliases)}。" if aliases else "解释不可重复。")
         signatures = set()
         if len(plan.tests) > 4:
             raise agent.Repair("本轮只提交最有区分力的至多四项检查。")
@@ -164,7 +168,7 @@ async def run(s, p, uid, body):
             "本期": [focus["window"][k] for k in ("start", "end")],
             "正式定义": rel.d.model.description, "证据说明": notes,
             "T1": {"name": asset["table"], "columns": asset["columns"]},
-            "既有命题": list(archive.values()), "此前解释": previous,
+            "既有命题": list(archive.values()), "此前解释": aliases,
             "此前核查": [[v["text"], v["status"], v["pending"]] for v in state.get("verdict", [])]}
     binding = digest([state["id"], focus, asset, notes, body.lineage, body.exhaustive, rel.row.fingerprint])
     require(not body.links or body.proposal and body.basis.strip(), "approval_required",
@@ -177,7 +181,9 @@ async def run(s, p, uid, body):
         plan = probes.Agenda.model_validate(proposal.details["plan"])
         audit = proposal.details["audit"]
     else:
-        plan, audit = await agent.ask(s, p, body.consent, PROMPT, goal, accept, steps=3, tokens=3400)
+        prompt = PROMPT + ("\n已固定解释。hypotheses 只填写编号数组 " + str(list(aliases))
+                           + "，不重复输出文字。按该编号顺序给出预测。" if aliases else "")
+        plan, audit = await agent.ask(s, p, body.consent, prompt, goal, accept, steps=3, tokens=3400)
     if body.preview:
         proposal = event(p, uid, "probe_proposal", binding=binding, plan=plan.wire(), audit=audit)
         s.add(proposal)
