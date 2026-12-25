@@ -115,6 +115,12 @@ def focus(d, endpoints, materials):
             "limit": "该对象各日可对齐，资格和归属稳定，且实际输入变化与分区贡献同向。仅核查其本期变化线索，不能据此认定原因。"}
 
 
+def confirmed(archive, history):
+    return {h["test_id"]: archive[h["test_id"]] for h in history
+            if h.get("approval") and h["test_id"] in archive
+            and any(k in {"necessary", "sufficient", "equivalent"} for k in h["links"])}
+
+
 def propositions(scope, proposal, plan, continuity, archive):
     """Only an explicit, pre-observation decision can identify two business questions."""
     require(len(continuity) == len(plan.tests), "proposition_review", "请为每项检查明确新命题或沿用的同一命题。")

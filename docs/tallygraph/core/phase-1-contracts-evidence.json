@@ -1,0 +1,596 @@
+{
+  "environment": "隔离开发库，真实 ASGI /api/tally，单机 off，审批由脚本按开发资料代行",
+  "study": {
+    "id": "2f1a6712bc09466cb8427d075c052950",
+    "audit": {
+      "model": "tg-stage1-qwen4",
+      "steps": [
+        {
+          "step": 1,
+          "input_tokens": 1182,
+          "output_tokens": 2009,
+          "action": "submit"
+        }
+      ]
+    },
+    "interpretation": {
+      "meaning": "留痕量：只合计封存（seal=Y）记录的笔迹长度，按独立点名册核齐后统计",
+      "quote": "留痕量只合计封存记录的笔迹长度，按独立点名册核齐后统计。",
+      "population": [],
+      "left": {
+        "op": "sum",
+        "field": "span",
+        "where": [
+          [
+            {
+              "field": "seal",
+              "op": "eq",
+              "values": [
+                "Y"
+              ]
+            }
+          ]
+        ]
+      },
+      "right": null
+    }
+  },
+  "query": {
+    "text": "2026年10月8日的留痕量与2026年10月7日相比变化了多少？请自动分析变化贡献。",
+    "audit": [
+      {
+        "model": "tg-stage1-qwen4",
+        "steps": [
+          {
+            "step": 1,
+            "input_tokens": 853,
+            "output_tokens": 838,
+            "action": "submit"
+          }
+        ]
+      },
+      {
+        "model": "tg-stage1-qwen4",
+        "steps": [
+          {
+            "step": 1,
+            "input_tokens": 730,
+            "output_tokens": 495,
+            "action": "submit"
+          }
+        ]
+      }
+    ],
+    "clauses": [
+      [
+        "2026年10月8日",
+        "period",
+        null,
+        [
+          "window",
+          "target"
+        ]
+      ],
+      [
+        "的留痕量",
+        "metric",
+        null,
+        [
+          "release",
+          "12026187bbd8466f8bbf6496be89e2c5"
+        ]
+      ],
+      [
+        "与2026年10月7日相比",
+        "reference",
+        null,
+        [
+          "window",
+          "reference"
+        ]
+      ],
+      [
+        "变化了多少？",
+        "goal",
+        "compare",
+        [
+          "claim",
+          "C04"
+        ]
+      ],
+      [
+        "请自动分析变化贡献。",
+        "goal",
+        "explain",
+        [
+          "claim",
+          "C05"
+        ]
+      ]
+    ]
+  },
+  "original": {
+    "id": "e2e59f44a6ba4771a8e76a280b2b36ad",
+    "release": "12026187bbd8466f8bbf6496be89e2c5",
+    "method": "732bcf564da0d11a089f531c9ea1767f4235096029adb1e8c7641d01b2823e29",
+    "projected": [
+      "d_1ac148fff06870746c0a4552",
+      "d_b4e0a4f4f56adef59825bda5"
+    ],
+    "claims": [
+      "C01",
+      "C02",
+      "C04",
+      "C05"
+    ],
+    "comparison": {
+      "base": "28",
+      "current": "44",
+      "value": "16"
+    },
+    "contribution": [
+      {
+        "members": [
+          "B1"
+        ],
+        "net": "16"
+      },
+      {
+        "members": [
+          "B2"
+        ],
+        "net": "0"
+      }
+    ]
+  },
+  "alternatives": [
+    {
+      "operations": [
+        "C04"
+      ],
+      "groups": [],
+      "id": "76c389193878426eb429d9a04dd882ba",
+      "axes": [],
+      "missing": [],
+      "claims": [
+        "C01",
+        "C04"
+      ],
+      "total": "16"
+    },
+    {
+      "operations": [
+        "C05",
+        "C07"
+      ],
+      "groups": [],
+      "id": "1c223e9b8dc04c0da449d1dda3ec017a",
+      "axes": [
+        "d_1ac148fff06870746c0a4552",
+        "d_b4e0a4f4f56adef59825bda5"
+      ],
+      "missing": [
+        "C07"
+      ],
+      "claims": [
+        "C01",
+        "C02",
+        "C04",
+        "C05"
+      ],
+      "total": "16"
+    },
+    {
+      "operations": [
+        "C05",
+        "C03"
+      ],
+      "groups": [
+        "d_b4e0a4f4f56adef59825bda5"
+      ],
+      "id": "4679b6a5e6664c0297a4ec656711c266",
+      "axes": [],
+      "missing": [],
+      "claims": [
+        "C01",
+        "C02",
+        "C03",
+        "C04",
+        "C05"
+      ],
+      "total": "16"
+    },
+    {
+      "operations": [
+        "C06",
+        "C05"
+      ],
+      "groups": [],
+      "id": "bd8ca721e1644b6294624565700baac2",
+      "axes": [
+        "d_1ac148fff06870746c0a4552",
+        "d_b4e0a4f4f56adef59825bda5"
+      ],
+      "missing": [
+        "C06"
+      ],
+      "claims": [
+        "C01",
+        "C02",
+        "C04",
+        "C05"
+      ],
+      "total": "16"
+    }
+  ],
+  "rounds": [
+    {
+      "id": "968f99fdba1446c396613f08c8e39871",
+      "audit": {
+        "model": "tg-stage1-qwen4",
+        "steps": [
+          {
+            "step": 1,
+            "input_tokens": 680,
+            "output_tokens": 2622,
+            "action": "submit"
+          }
+        ]
+      },
+      "hypotheses": [
+        "追加描摹（须有加印许可）",
+        "单纯调换笔头（须无加印许可）"
+      ],
+      "followup": "agent_incomplete",
+      "evidence": {
+        "observation": "d2f71b1fc830812871cfe8bad87c72873af34e2dd84639b75354bd02bc3db9a8",
+        "test_id": "6075009001cc83d4aaf72354b84ecfdaad05fd03c81fd4244a23ae68f876658f",
+        "origin": "238d78f7053a25e8cdda53d5e1abaea4b0160d9f071dd035cd6e44b29537ad5f",
+        "approval": "8a229adb695c4d0281f9a92f4d95d016",
+        "finding": "unknown",
+        "links": [
+          "necessary",
+          "necessary"
+        ],
+        "checked": 1,
+        "matched": 0
+      },
+      "condition": {
+        "field": "token",
+        "op": "eq",
+        "values": [
+          "D"
+        ]
+      },
+      "verdict": [
+        {
+          "status": "unresolved",
+          "pending": 1,
+          "checked_necessary": 0,
+          "conflicts": []
+        },
+        {
+          "status": "unresolved",
+          "pending": 1,
+          "checked_necessary": 0,
+          "conflicts": []
+        }
+      ],
+      "verify": {
+        "verified": true,
+        "count": 2,
+        "id": "968f99fdba1446c396613f08c8e39871"
+      }
+    },
+    {
+      "id": "a7fc994005254f268144d58733064a93",
+      "audit": {
+        "model": "tg-stage1-qwen4",
+        "steps": [
+          {
+            "step": 1,
+            "input_tokens": 841,
+            "output_tokens": 2666,
+            "action": "submit"
+          }
+        ]
+      },
+      "hypotheses": "沿用",
+      "followup": "generated",
+      "evidence": {
+        "observation": "5f2555101316ee57625cc0f8c72d4d8b0b0506a93a14a59192862515af6e9973",
+        "test_id": "6075009001cc83d4aaf72354b84ecfdaad05fd03c81fd4244a23ae68f876658f",
+        "origin": "10044fc73ddb8b46834fd200330723d0292304a7614959a15ca470b115ac3b7f",
+        "approval": "5b1f82f7e466404090694e6883b71116",
+        "finding": "yes",
+        "links": [
+          "necessary",
+          "necessary"
+        ],
+        "checked": 1,
+        "matched": 1
+      },
+      "condition": {
+        "field": "mark",
+        "op": "eq",
+        "values": [
+          "D"
+        ]
+      },
+      "verdict": [
+        {
+          "status": "unresolved",
+          "pending": 0,
+          "checked_necessary": 1,
+          "conflicts": []
+        },
+        {
+          "status": "contradicted",
+          "pending": 0,
+          "checked_necessary": 1,
+          "conflicts": []
+        }
+      ],
+      "verify": {
+        "verified": true,
+        "count": 3,
+        "id": "a7fc994005254f268144d58733064a93"
+      }
+    },
+    {
+      "id": "809e38b1473b4b64a5b9d822833ceb03",
+      "audit": {
+        "model": "tg-stage1-qwen4",
+        "steps": [
+          {
+            "step": 1,
+            "input_tokens": 879,
+            "output_tokens": 3141,
+            "action": "submit"
+          }
+        ]
+      },
+      "hypotheses": "沿用",
+      "followup": "generated",
+      "evidence": {
+        "observation": "4fb296c728077547810e0029296cca86d787811d982a6fa8651de19a9d24ead1",
+        "test_id": "6075009001cc83d4aaf72354b84ecfdaad05fd03c81fd4244a23ae68f876658f",
+        "origin": "917b222638093e07889205047918bf4da1f1402d3eb42701b6994eb5f788871a",
+        "approval": "ea6a180916c84378a78d84c171549250",
+        "finding": "no",
+        "links": [
+          "necessary",
+          "necessary"
+        ],
+        "checked": 1,
+        "matched": 0
+      },
+      "condition": {
+        "field": "flag",
+        "op": "eq",
+        "values": [
+          "D"
+        ]
+      },
+      "verdict": [
+        {
+          "status": "conflict",
+          "pending": 1,
+          "checked_necessary": 0,
+          "conflicts": [
+            "6075009001cc83d4aaf72354b84ecfdaad05fd03c81fd4244a23ae68f876658f"
+          ]
+        },
+        {
+          "status": "conflict",
+          "pending": 1,
+          "checked_necessary": 0,
+          "conflicts": [
+            "6075009001cc83d4aaf72354b84ecfdaad05fd03c81fd4244a23ae68f876658f"
+          ]
+        }
+      ],
+      "verify": {
+        "verified": true,
+        "count": 5,
+        "id": "809e38b1473b4b64a5b9d822833ceb03"
+      }
+    }
+  ],
+  "reanalysis": {
+    "verified": true,
+    "id": "97e8e01d14fc4a339620cb84af14b489",
+    "method_fingerprint": "732bcf564da0d11a089f531c9ea1767f4235096029adb1e8c7641d01b2823e29"
+  },
+  "versions": [
+    {
+      "release_id": "e443c6bf01f348d5b1129dac62ed6394",
+      "version": 1,
+      "model_revision": "0a7261d08fa24168834d43b623864b88",
+      "binding_revision": "13d6c73c509b453baae93a1417fb860a",
+      "evidence_revision": "1b0ec81113471173c30d303c4e745c7af341263af12e836be7ff7f5d5844d1a1"
+    },
+    {
+      "release_id": "12026187bbd8466f8bbf6496be89e2c5",
+      "version": 2,
+      "model_revision": "0a7261d08fa24168834d43b623864b88",
+      "binding_revision": "13d6c73c509b453baae93a1417fb860a",
+      "evidence_revision": "bdc492a46a4d572dd887aabf9653a5cfe2b6624280dc63f4f2f6f52fde436bcf"
+    },
+    {
+      "release_id": "a5bf0b4be14d42bcb654718da6d91aa7",
+      "version": 3,
+      "model_revision": "d9c23254cf9a4e12af4d3c3944a1772a",
+      "binding_revision": "13d6c73c509b453baae93a1417fb860a",
+      "evidence_revision": "04759fa798f2006e974877ef083ef1dd7c71cc4eb4d718e35969f4a6f4825bd1"
+    }
+  ],
+  "identities": [
+    {
+      "risk": "evidence",
+      "identities": {
+        "definition": "79eaa711ff0d4e86329cfea238abeea68db65f98f5c85a90bac4b1ee10beb5f9",
+        "binding": "52dbcd5b0184ababfee54cb106230fc87caaa61031f566c389c409daa030716a",
+        "evidence": "2186948bef36ac0315def8dea50ee4eaf4e36285f9a36f00e209f7dfcf6ef629",
+        "presentation": "7e7c5a6deb7455cd38121db089097005a7177ed9285f6ec264cbc53fd58c7803"
+      }
+    },
+    {
+      "risk": "definition",
+      "identities": {
+        "definition": "ad2f5b48b93466836d6af46265c5344bfc523fe318257971dcbf5fdc7c5e1831",
+        "binding": "52dbcd5b0184ababfee54cb106230fc87caaa61031f566c389c409daa030716a",
+        "evidence": "c8f8b0f59dd33de247cae5b80f8dc2c9cd582bf80fe15ba994a044065b7f83e6",
+        "presentation": "7e7c5a6deb7455cd38121db089097005a7177ed9285f6ec264cbc53fd58c7803"
+      }
+    }
+  ],
+  "evidence_only": {
+    "id": "56473d95dcb04049a89816396c70c8cd",
+    "release": "12026187bbd8466f8bbf6496be89e2c5",
+    "method": "732bcf564da0d11a089f531c9ea1767f4235096029adb1e8c7641d01b2823e29",
+    "projected": [
+      "d_1ac148fff06870746c0a4552"
+    ],
+    "claims": [
+      "C01",
+      "C02",
+      "C04",
+      "C05"
+    ],
+    "comparison": {
+      "base": "28",
+      "current": "44",
+      "value": "16"
+    },
+    "contribution": [
+      {
+        "members": [
+          "B1"
+        ],
+        "net": "16"
+      },
+      {
+        "members": [
+          "B2"
+        ],
+        "net": "0"
+      }
+    ]
+  },
+  "new_rule": {
+    "study": "40a318b937864ac3966f93314468990d",
+    "audit": {
+      "model": "tg-stage1-qwen4",
+      "steps": [
+        {
+          "step": 1,
+          "input_tokens": 1482,
+          "output_tokens": 542,
+          "action": "profile",
+          "args": {
+            "table": "T1",
+            "columns": [
+              "craft",
+              "seal"
+            ]
+          }
+        },
+        {
+          "step": 2,
+          "input_tokens": 1570,
+          "output_tokens": 683,
+          "action": "submit"
+        }
+      ]
+    },
+    "rule": {
+      "meaning": "留痕量：只合计封存（seal=Y）且技法 craft 为 X 记录的笔迹长度，按独立点名册核齐后统计",
+      "quote": "留痕量只计 seal 为 Y 且技法 craft 为 X 的笔迹长度之和，点名册、单位、字段含义、数据类型及分析角色全部不变。",
+      "population": [],
+      "left": {
+        "op": "sum",
+        "field": "span",
+        "where": [
+          [
+            {
+              "field": "seal",
+              "op": "eq",
+              "values": [
+                "Y"
+              ]
+            },
+            {
+              "field": "craft",
+              "op": "eq",
+              "values": [
+                "X"
+              ]
+            }
+          ]
+        ]
+      },
+      "right": null
+    },
+    "record": {
+      "id": "6b7bcab46e724d01bca28f00e1882d5a",
+      "release": "a5bf0b4be14d42bcb654718da6d91aa7",
+      "method": "732bcf564da0d11a089f531c9ea1767f4235096029adb1e8c7641d01b2823e29",
+      "projected": [
+        "d_1ac148fff06870746c0a4552"
+      ],
+      "claims": [
+        "C01",
+        "C02",
+        "C04",
+        "C05"
+      ],
+      "comparison": {
+        "base": "19",
+        "current": "34",
+        "value": "15"
+      },
+      "contribution": [
+        {
+          "members": [
+            "B1"
+          ],
+          "net": "16"
+        },
+        {
+          "members": [
+            "B2"
+          ],
+          "net": "-1"
+        }
+      ]
+    }
+  },
+  "verification": [
+    {
+      "id": "6b7bcab46e724d01bca28f00e1882d5a",
+      "verified": true,
+      "method_fingerprint": "732bcf564da0d11a089f531c9ea1767f4235096029adb1e8c7641d01b2823e29"
+    },
+    {
+      "id": "e2e59f44a6ba4771a8e76a280b2b36ad",
+      "verified": true,
+      "method_fingerprint": "732bcf564da0d11a089f531c9ea1767f4235096029adb1e8c7641d01b2823e29"
+    },
+    {
+      "id": "56473d95dcb04049a89816396c70c8cd",
+      "verified": true,
+      "method_fingerprint": "732bcf564da0d11a089f531c9ea1767f4235096029adb1e8c7641d01b2823e29"
+    }
+  ],
+  "independent_csv_sums": [
+    [
+      28,
+      44
+    ],
+    [
+      19,
+      34
+    ]
+  ]
+}

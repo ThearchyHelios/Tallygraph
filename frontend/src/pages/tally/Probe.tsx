@@ -65,8 +65,8 @@ export function Probe({ uid, enabled }: {uid: string; enabled: boolean}) {
       {state.verdict?.length > 0 && <p>以下判断只针对模型提出的预测。请展开核对原话、实际检查条件及预期。即使记录吻合，也无法证明预测本身成立。</p>}
       {state.verdict?.map((v: Data) => <p key={v.text}><b>{assessments[v.status]}</b>　{v.text} · 已核必要条件 {v.checked_necessary} · 待核 {v.pending} · 命题冲突 {v.conflicts?.length || 0} · 线索 {v.leads.filter((l: Data) => l.expected !== 'unknown').length}</p>)}
       {state.history?.map((h: Data, i: number) => <details key={i} className="tg-details">
-        <summary>{i+1}　{h.probe.question} · {h.finding === 'yes' ? '匹配' : h.finding === 'no' ? '确认缺席' : '证据不足'}</summary>
-        {h.approval && <p>命题 {h.test_id.slice(0, 6)} · {state.propositions[h.test_id]}　观察 {h.observation.slice(0, 6)}</p>}
+        <summary>{i+1}　模型提议「{h.probe.question}」 · 实际原子条件{h.finding === 'yes' ? '匹配' : h.finding === 'no' ? '确认缺席' : '证据不足'}</summary>
+        {h.approval && h.links.some((role: string) => ['necessary', 'sufficient', 'equivalent'].includes(role)) && <p>命题 {h.test_id.slice(0, 6)} · {state.propositions[h.test_id]}　观察 {h.observation.slice(0, 6)}</p>}
         <p>检查前仍需区分　{h.live_before.join('、')}</p>
         {h.approval && <p>本轮确认依据　{state.sources[h.round-1].basis}</p>}
         <p>依据　「{h.probe.quote}」</p>
@@ -99,8 +99,8 @@ export function Probe({ uid, enabled }: {uid: string; enabled: boolean}) {
       {plan && <>
         <p>尚未读取取证记录。默认按线索核查，引用不等于推论成立。仅在有业务依据时确认预测和假设的关系。</p>
         {plan.tests.map((t: Data, i: number) => <div className="tg-note" key={i}>
-          <p>{t.question}　依据「{t.quote}」</p>
-          <p>按 {t.relation.keys.join('、')} 对应对象，{t.relation.day} 归期，检查 {scopeText([[t.condition]])}</p>
+          <p>模型提议「{t.question}」　引用「{t.quote}」</p>
+          <p>仅核实本期是否存在以下记录。按 {t.relation.keys.join('、')} 对应对象，{t.relation.day} 归期，检查 {scopeText([[t.condition]])}</p>
           {reviewed && <Field label="确认观察的业务命题。仅在对象、期间、含义和肯定方向均相同时沿用">
             <select className="field" value={continuity[i]} disabled={job.busy}
               onChange={e => identify(continuity.map((k, j) => i === j ? e.target.value : k))}>

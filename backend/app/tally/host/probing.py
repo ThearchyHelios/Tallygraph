@@ -124,6 +124,7 @@ async def run(s, p, uid, body):
     previous = state.get("hypotheses")
     scope = digest([uid, rel.row.fingerprint, focus])
     archive = dict(state.get("propositions", {}))
+    confirmed = probes.confirmed(archive, state.get("history", []))
     notes = body.materials
 
     aliases = {f"H{i+1}": text for i, text in enumerate(previous or [])}
@@ -168,7 +169,7 @@ async def run(s, p, uid, body):
             "本期": [focus["window"][k] for k in ("start", "end")],
             "正式定义": rel.d.model.description, "证据说明": notes,
             "T1": {"name": asset["table"], "columns": asset["columns"]},
-            "既有命题": list(archive.values()), "此前解释": aliases,
+            "既有命题": list(confirmed.values()), "此前解释": aliases,
             "此前核查": [[v["text"], v["status"], v["pending"]] for v in state.get("verdict", [])]}
     binding = digest([state["id"], focus, asset, notes, body.lineage, body.exhaustive, rel.row.fingerprint])
     require(not body.links or body.proposal and body.basis.strip(), "approval_required",
@@ -188,12 +189,12 @@ async def run(s, p, uid, body):
         proposal = event(p, uid, "probe_proposal", binding=binding, plan=plan.wire(), audit=audit)
         s.add(proposal)
         await s.commit()
-        return {"proposal": proposal.id, **plan.wire(), "focus": focus, "propositions": archive}
+        return {"proposal": proposal.id, **plan.wire(), "focus": focus, "propositions": confirmed}
     approval = None
     require(not body.continuity or body.links, "approval_required", "合并命题需事前确认。")
     ids = [digest([scope, binding, j]) for j in range(len(plan.tests))]
     if body.links:
-        ids = probes.propositions(scope, body.proposal, plan, body.continuity, archive)
+        ids = probes.propositions(scope, body.proposal, plan, body.continuity, confirmed)
         probes.obligations(plan, body.links, body.proposal, ids)
         for key, check in zip(ids, plan.tests):
             archive.setdefault(key, check.question)
@@ -323,7 +324,9 @@ async def verify(s, p, uid):
                     and auth.details["binding"] == proposal.details["binding"] == source["binding"]
                     and proposal.details["plan"] == plan.wire(), "approval_drift", "取证确认与原提议不一致。")
             review = auth.details["links"]
-            ids = probes.propositions(scope, proposal.id, plan, auth.details["continuity"], archive)
+            earlier = [h for h in state["history"][:i] if h["round"] < step["round"]]
+            ids = probes.propositions(scope, proposal.id, plan, auth.details["continuity"],
+                                      probes.confirmed(archive, earlier))
             require(ids == auth.details["propositions"], "identity_drift", "业务命题不符合事前确认。")
             for identity_key, test in zip(ids, plan.tests):
                 archive.setdefault(identity_key, test.question)
