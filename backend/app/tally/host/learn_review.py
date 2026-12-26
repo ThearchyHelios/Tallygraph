@@ -269,8 +269,9 @@ _LABELLED = re.compile(r"^(?:其中|这里|所谓)?(?P<label>.{1,32}?)(?:指的�
 
 
 def _statements(book, part):
-    """Keep the declaration's own citation and authority in a mixed paragraph."""
-    return book.statements(part) if hasattr(book, "statements") else (part,)
+    """Split mixed paragraphs, preserving a single declaration's original citation."""
+    statements = tuple(book.statements(part)) if hasattr(book, "statements") else ()
+    return statements if len(statements) > 1 else (part,)
 
 
 def _active(book, part):
