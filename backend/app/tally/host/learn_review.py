@@ -13,7 +13,7 @@ from ..contracts import Refusal, digest
 from ..tsm import predicates
 from ..tsm.predicates import INVERSE
 from .learn_logic import equivalent as equivalent, relation, unsupported
-from .learn_logic_text import Formula, assemble, operand, quantified
+from .learn_logic_text import Formula, assemble, continuation, operand, quantified
 from .learn_sources import (
     CHOICE, CURRENT, HISTORICAL, HYPOTHETICAL, LIMIT, MISSING, NEGATIVE, NON_RULE, OBSERVED, OPTIONAL,
     QUOTED, RETIRED, ROLES, Sources, clauses, mentions, prose, ref, related, roles, root,
@@ -38,6 +38,9 @@ COMPARISONS = {
     "eq": r"==?|＝|等于|为|是|属于|equals?\b|is\b|in\b",
 }
 OP = re.compile(r"\s*(?:严格(?=[<>大高低小]))?(?:" + "|".join(f"(?P<{k}>{v})" for k, v in COMPARISONS.items()) + r")\s*", re.I)
+_REVERSED = re.compile(r"(?<![A-Za-z0-9_.+/-])([+-]?(?:\d{4}-\d\d-\d\d|\d+(?:\.\d+)?(?:[Ee][+-]?\d+)?))"
+                       r"\s*(<=|>=|<|>|≥|≤)\s*$")
+_DIRECTION = {"<=": "ge", "≥": "le", ">=": "le", "≤": "ge", ">": "lt", "<": "gt"}
 VALUE = re.compile(r"(" + QUOTED.pattern + r")|([+-]?[A-Za-z0-9_.%/-]+|[\u4e00-\u9fff]{1,48})")
 UNIT = re.compile(r"(?:单位|(?i:\bunit\b))\s*(?:[：:=]|是|为|用|按|(?i:is))?\s*[“「\"']?([^\s，。；、：:\"”'」,;!?）)]+)")
 UNCERTAIN = rf"{CHOICE}|{MISSING}|待核|未明确|说法不一|冲突|矛盾"
@@ -213,7 +216,7 @@ def scalar(word):
     return str(_DIGITS[span])
 
 
-def _enumerated(tail, start, columns):
+def _enumerated(tail, start, book):
     """A value list is scoped to one atom. Never treat the next predicate as another literal."""
     offset = start
     values = []
@@ -222,8 +225,10 @@ def _enumerated(tail, start, columns):
         if not (literal := VALUE.match(right)):
             break
         value, length = _raw_value(literal)
-        if not literal[1] and (not value or re.match(r"同时|还须|且|并且|以及|非(?:\s|[(（])|\bnot\b", right, re.I)
-                               or value in columns or OP.match(right[length:]) or re.search(UNCERTAIN, value, re.I)):
+        if not literal[1] and (not value or re.match(r"同时|还须|且|并且|以及|非\s*[(（]|\bnot\b", right, re.I)
+                               or value in book.columns or OP.match(right[length:]) or re.search(UNCERTAIN, value, re.I)
+                               or any(not right[length:m.start()].strip() and OP.match(right[m.end():])
+                                      for m in book.names.finditer(prose(right)))):
             break
         values.append(value)
         offset = sep.end() + length
@@ -468,11 +473,13 @@ def _sections(part, book):
         # Commas in a quantified list are connectors. Never extend the list
         # into another heading, assertion or a different source authority.
         first = book.names.search(prose(block.group()))
-        if first and quantified(block.group()[:first.start()]):
+        if first:
+            listing = quantified(prose(block.group())[:first.start()])
             while sequence < len(blocks):
                 next_block = blocks[sequence]
                 more = prose(next_block.group()).lstrip(" \t(（")
-                if not book.names.match(more) or _HEAD.search(more):
+                connected = continuation(prose(blocks[sequence-1].group()), more)
+                if _HEAD.search(more) or not (connected or listing and book.names.match(more)):
                     break
                 if (hasattr(book, "authority") and
                         book.authority(part.start+block.start(), part.start+next_block.end())["kind"] == "unknown"):
@@ -621,6 +628,10 @@ def anchors(book: Sources, *, links=None):
                         continue
                 if not explicit and not body[:match.start()].strip() and _TYPE.fullmatch(suffix):
                     continue
+                if prior := _REVERSED.search(visible, last_end, match.start()):
+                    tests.append(replace(need((role or "condition") + "." + field, "test", prior[1],
+                                              _DIRECTION[prior[2]]), span=(a+prior.start(), a+match.end())))
+                    last_end = match.end()
                 op = OP.match(suffix)
                 if not op:
                     continue
@@ -657,7 +668,7 @@ def anchors(book: Sources, *, links=None):
                         yield need((role or "condition") + "." + field, "structure", "比较值未能完整定位")
                         continue
                     if operator in ("eq", "ne"):
-                        more, length = _enumerated(tail, length, book.columns)
+                        more, length = _enumerated(tail, length, book)
                 else:
                     if explicit or re.search(r"[<>=≠≥≤]", op[0]):
                         yield need((role or "condition") + "." + field, "structure", "缺少可核验的完整比较值")
@@ -1243,6 +1254,38 @@ class Review:
             replacements[original] = new[0]
         return replacements, origins
 
+    def inherited_expression(self, i, role, mandatory):
+        """A published quote can be shorter than its approved expression.
+
+        Only a recorded substitution with a unique old position may rely on
+        that expression. Never fill a missing argument from the new proposal.
+        """
+        base = self.memory.base
+        if not base or not mandatory:
+            return
+        groups = [row.copy() for row in dict(terms(base["rule"]))[role]]
+        for _, needs in mandatory:
+            if len(needs) != 1:
+                return
+            need, = needs
+            edits = []
+            for answer in self.memory.answers:
+                edit = answer.get("edit") or {}
+                a, b, _ = answer.get("basis", answer["ref"])
+                if (answer["state"] == "correction" and edit.get("path") == role + "." + need.field
+                        and len(edit.get("prior", ())) == 1 and need.span and a <= need.span[0] and need.span[1] <= b):
+                    edits.append(edit)
+            if len(edits) != 1:
+                return
+            key = atom_key(edits[0]["prior"][0])
+            targets = [(row, j) for row in groups for j, atom in enumerate(row) if atom_key(atom) == key]
+            if len(targets) != 1:
+                self.gap(i, need.slot, "无法在已批准版本唯一定位修订条件", need.cite(self.book), "structure")
+                return
+            (row, j), = targets
+            row[j] = _single(need)[0][0]
+        return groups
+
     def conditions(self, i, prop, rule, loc, basis, refs, uses, corrections):
         """A proof per role, once for each variant, on the entire expression."""
         per_role = defaultdict(lambda: defaultdict(list))
@@ -1291,8 +1334,12 @@ class Review:
                 base = getattr(self.memory, "base", None)
                 if base:
                     prior = dict(terms(base["rule"]))[role]
-                    if prior and _compare(prior, actual, self.book, prop) != "equal":
-                        self.gap(i, role, "本次没有该输入的新依据，须保留已核准的条件结构", loc, "logic")
+                    if prior:
+                        if _compare(prior, actual, self.book, prop) != "equal":
+                            self.gap(i, role, "本次没有该输入的新依据，须保留已核准的条件结构", loc, "logic")
+                        else:
+                            self.ground(i, role, actual, prop, [], uses, loc, basis, prior)
+                        continue
                 for group in actual:
                     for test in group:
                         slot = role + "." + test["field"]
@@ -1305,10 +1352,13 @@ class Review:
                             self.lookups.append((slot, loc))
                 continue
 
+            inherited = None
+            if not alternatives and not any(n in applied for _, ns in mandatory for n in ns):
+                inherited = self.inherited_expression(i, role, mandatory)
             change = "unproved"
             for option in self.selections(alternatives, actual, prop):
                 parts = mandatory + option
-                expected = _conjoin(groups for groups, _ in parts)
+                expected = inherited or _conjoin(groups for groups, _ in parts)
                 change = "unproved" if expected is None else _compare(expected, actual, self.book, prop)
                 if change == "equal":
                     break
@@ -1342,10 +1392,10 @@ class Review:
                     prior, updated = applied[n]
                     corrections.append(dict(prior=prior.occurrence(self.book, slot),
                                             source=updated.occurrence(self.book, slot)))
-            self.ground(i, role, actual, prop, required, uses, loc, basis)
+            self.ground(i, role, actual, prop, required, uses, loc, basis, expected)
         return occurrences
 
-    def ground(self, i, role, actual, prop, required, uses, loc, basis):
+    def ground(self, i, role, actual, prop, required, uses, loc, basis, expected):
         """Keep provenance separate from equality. Absorption is not a license
         to insert unsupported columns or constants into the executable rule.
         """
@@ -1369,7 +1419,11 @@ class Review:
                     continue  # a reduction may cite a source even without a condition
             if self.memory.unusable(linked) or not any(a < linked[1] and linked[0] < b for a, b in evidence):
                 self.gap(i, key, "补充引文没有指向本位置的适用依据", linked)
-        domains = {name: _domain(name, self.book, prop) for name in by_field}
+        source = defaultdict(list)
+        for row in expected:
+            for test in row:
+                source[test["field"]].append(test)
+        domains = {name: _domain(name, self.book, prop) for name in source}
         rewrites = []
 
         def values(field, literals):
@@ -1379,15 +1433,15 @@ class Review:
         # Pair each value with its own operator before considering rewrites.
         # Merely finding the same scalar somewhere on this field is not proof.
         known = defaultdict(set)
-        for n in required:
-            field, op, literals = operand(n)
-            op = {"in": "eq", "not_in": "ne"}.get(op, op)
-            known[field, op].update(values(field, literals))
+        for field, tests in source.items():
+            for test in tests:
+                op = {"in": "eq", "not_in": "ne"}.get(test["op"], test["op"])
+                known[field, op].update(values(field, test["values"]))
         for branch in actual:
             for atom in branch:
                 field = atom["field"]
                 slot = role + "." + field
-                if not by_field[field]:
+                if not source[field]:
                     self.gap(i, slot, "候选使用了没有独立依据的列", loc)
                     continue
                 op = {"in": "eq", "not_in": "ne"}.get(atom["op"], atom["op"])
@@ -1396,7 +1450,7 @@ class Review:
                     continue
                 spec = domains[field]
                 if spec and spec.kind in ("date", "boolean") and any(
-                        relation(_single(n), [[atom]], domains) == "equal" for n in by_field[field]):
+                        relation([[t]], [[atom]], domains) == "equal" for t in source[field]):
                     continue
                 if wanted <= set().union(*(v for (f, _), v in known.items() if f == field)):
                     rewrites.append(atom)

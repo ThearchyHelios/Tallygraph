@@ -237,3 +237,83 @@ def test_independent_rank_truth_including_unknown_and_off_diagonal_witnesses(cas
                        "equal" if observed == reference else "unknown")
         assert independent == verdict == relation(source, expr, domains)
         assert (not check(c, text, expr)[0].gaps) == (verdict == "equal")
+
+
+@pytest.mark.parametrize("source,good,bad", [
+    ("分子仅计不满足 {a} 或 {b} 的记录。", "NA NB", "NA|B"),
+    ("分子仅计不同时满足 {a} 和 {b} 的行。", "NA|NB", "A B"),
+    ("分子排除满足 ({a} 或 {b}) 且 {c} 的记录。", "NA NB|NC", "NA NB C"),
+    ("分子计数，{a}、{b} 中任一成立的记录不计。", "NA NB", "NA|NB"),
+    ("分子计数，满足 {a} 或 {b} 的记录，不计入。", "NA NB", "A|B"),
+    ("分子只计 {a} 或 {b} 但 {c} 除外。", "A NC|B NC", "A|B NC"),
+    ("分子计数，排除 {a}，但 {b} 除外。", "NA|B", "NA NB"),
+    ("分子计数，排除 ({a} 或 {b})，但 {c} 除外。", "NA NB|C", "NA NB NC"),
+    ("分子只计 ({a} 或 {b}) 但 {c} 除外。", "A NC|B NC", "A|B NC"),
+    ("分子仅计 {a} 或非{b}。", "A|NB", "A|B"),
+])
+def test_explicit_scope_in_a_subject_or_an_exception(case, source, good, bad):
+    text = source.format(**vars(case))
+    for spec, expected in ((bad, False), (good, True)):
+        expr = [[getattr(case, n) for n in row.split()] for row in spec.split("|")]
+        review, _ = check(case, text, expr)
+        assert (not review.gaps) == expected, (text, expr, review.gaps)
+
+
+def test_a_repeated_prior_atom_does_not_authorize_guessing_an_edit_location(case):
+    c = case
+    text = f"分子只计 ({c.a} 且 {c.c}) 或 ({c.b} 且 {c.c})。"
+    result, plan = check(c, text, [[c.A, c.C], [c.B, c.C]])
+    assert not result.gaps
+    saved = dict(proposal=plan, progress={}, question="")
+    result.memory.save(saved, result)
+    new = atom(c.z, "ge", c.k + 1)
+    for expr in ([[c.A, new], [c.B, c.C]], [[c.A, new], [c.B, new]]):
+        current, _ = check(c, text, expr, earlier=deepcopy(saved), answer=f"分子改为 {c.z}>={c.k+1}")
+        assert current.gaps or current.memory.pending()
+
+
+def test_single_source_occurrence_distributed_over_two_branches_can_be_revised(case):
+    c = case
+    text = f"分子只计 ({c.a} 或 {c.b}) 且 {c.c}。"
+    result, plan = check(c, text, [[c.A, c.C], [c.B, c.C]])
+    assert not result.gaps
+    saved = dict(proposal=plan, progress={}, question="")
+    result.memory.save(saved, result)
+    new = atom(c.z, "ge", c.k + 1)
+    kwargs = dict(earlier=saved, answer=f"分子改为 {c.z}>={c.k+1}")
+    revised, _ = check(c, text, [[new, c.B], [new, c.A]], **deepcopy(kwargs))
+    assert not revised.gaps
+    assert revised.claims[0]["conditions"][-1]["branch"] == [0, 1]
+    change, = revised.claims[0]["corrections"]
+    assert revised.book.read(change["prior"]["ref"]) == c.c
+    assert revised.book.read(change["source"]["ref"]) == f"{c.z}>={c.k+1}"
+    assert check(c, text, [[new, c.A], [c.B, c.C]], **deepcopy(kwargs))[0].gaps
+
+
+def test_reversed_range_preserves_exact_occurrences_and_both_endpoints(case):
+    c = case
+    upper = atom(c.z, "lt", c.k+3)
+    for text in (f"分子仅计 {c.k} <= {c.z} < {c.k+3}。", f"分子仅计 {c.k+3} > {c.z} ≥ {c.k}。"):
+        review, _ = check(c, text, [[upper, c.C]])
+        assert not review.gaps, review.gaps
+        spans = [review.book.read(n["ref"]) for n in review.claims[0]["conditions"]]
+        assert len(set(spans)) == 2 and all(c.z in span for span in spans)
+        assert check(c, text, [[upper]])[0].gaps
+        assert check(c, text, [[upper, atom(c.z, "gt", c.k)]])[0].gaps
+    assert check(c, f"分子仅计 {c.c} 且 <{c.k+3} 或 {c.a}。", [[c.C], [c.A]])[0].gaps
+
+
+def test_approved_definition_supplies_the_unchanged_branch_when_quote_is_short(case):
+    c = case
+    text = "计算记录数。分子计数。"
+    prior = proposal(text, [[c.A, c.C], [c.B, c.NC]])
+    prior["rule"], = prior.pop("variants")
+    saved = dict(previous="approved", base=prior)
+    update = atom(c.z, "ge", c.k + 1)
+    answer = f"分子改为 {c.z}>={c.k+1}"
+    good, prop = check(c, text, [[c.B, c.NC], [update, c.A]], earlier=saved, answer=answer)
+    assert good.memory.new["state"] == "correction"
+    assert not good.memory.protect(prop)
+    assert not good.gaps
+    for expr in ([[update]], [[update, c.A]], [[c.A, c.NC], [update, c.B]], [[c.B, c.NC], [c.A, c.C]]):
+        assert check(c, text, expr, earlier=saved, answer=answer)[0].gaps

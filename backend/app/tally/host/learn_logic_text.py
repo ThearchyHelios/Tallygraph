@@ -21,13 +21,20 @@ _GLUE = re.compile(
     r"|(?P<all>同时|并且|且|以及|并|与|和|\band\b|&&|∧)"
     r"|(?P<open>[(（])|(?P<close>[)）])", re.I)
 _QUANTIFIER = re.compile(r"(?P<any>任(?:意)?一|至少一|\bany of\b)|(?P<all>同时满足|全部满足|\ball of\b)", re.I)
-_SUBJECT = re.compile(r"(?:的(?:记录|对象|行|项)|者|时|均|全部|一律)\s*$")
+_SUBJECT = re.compile(r"(?:的(?:记录|对象|行|项)|者|时|均|全部|一律)[\s，,]*$")
 _BREAK = re.compile(r"但(?:是)?|\bbut\b", re.I)
+_EXCEPTION = re.compile(r"除外\s*\.?\s*$")
 _CARDINALITY = re.compile(r"(?:至少|任意?|恰好|至多)\s*(?:[两二三四五六七八九十]|[2-9]\d*)\s*(?:个|条|项)")
 
 
 def quantified(text):
     return bool(_QUANTIFIER.search(text))
+
+
+def continuation(before, after):
+    """A separated predicate of a subject, or an exception to that subject."""
+    return (_SUBJECT.search(before) and re.fullmatch(rf"\s*(?:{NEGATIVE})入?\s*", after, re.I)
+            or _BREAK.match(after.lstrip()) and _EXCEPTION.search(after))
 
 
 @dataclass(frozen=True)
@@ -55,11 +62,21 @@ def _tokens(tests, body, start):
     object is known. A logical NOT and an instruction to remove rows do not
     in general have the same extent.
     """
-    head = body[:tests[0].span[0]-start]
-    tail = body[tests[-1].span[1]-start:]
-    quantifier = _QUANTIFIER.search(head)
-    if _CARDINALITY.search(head):
+    head = prose(body[:tests[0].span[0]-start])
+    tail = prose(body[tests[-1].span[1]-start:])
+    leading = _QUANTIFIER.search(head)
+    quantifier = leading or _QUANTIFIER.search(tail)
+    if _CARDINALITY.search(head) or _CARDINALITY.search(tail):
         raise ValueError
+    subject = _SUBJECT.search(tail.rstrip("."))
+    # In a chain "lo <= field < hi" the two independently cited
+    # inequalities share exactly the column name. They are one operand.
+    chains = set()
+    for i, (x, y) in enumerate(zip(tests, tests[1:])):
+        if x.span[1] > y.span[0]:
+            if x.field != y.field or body[y.span[0]-start:x.span[1]-start] != x.field:
+                raise ValueError
+            chains.add(i)
     # A predicate qualifying the subject of an exclusion is one operand.
     # A negation inside that subject stays local to its own term.
     paired = re.search(r"(?<!排)除(?:了)?\s*$", head) and re.match(r"\s*(?:之|以)?外", tail)
@@ -69,6 +86,12 @@ def _tokens(tests, body, start):
     end = 0
     for i in range(len(tests)+1):
         a, b = tests[i].span if i < len(tests) else (start+len(body),)*2
+        if i-1 in chains:
+            yield "all"
+            yield i
+            yield "close"
+            end = b-start
+            continue
         gap = prose(body[end:a-start])
         if re.search(r"[<>=≠≥≤]", gap):
             raise ValueError
@@ -82,7 +105,7 @@ def _tokens(tests, body, start):
         for j, match in enumerate(operators):
             kind = match.lastgroup
             if (not i and kind == "exclude" and tests[0].alternatives and not gap[match.end():].strip()
-                    and not _SUBJECT.match(tail.lstrip())):
+                    and not subject):
                 # Direct object of the verb is an explicit value list. It
                 # terminates at the next predicate, just like a bracketed set.
                 kind = "neg"
@@ -95,17 +118,30 @@ def _tokens(tests, body, start):
         if not i:
             # Roles and headings before a predicate are not operands.
             tokens = [k for k in tokens if k not in ("all", "any")]
-            if quantifier and tokens and tokens[-1] == "neg" and quantifier.start() > 0:
-                tokens[-1] = "exclude"
+            if leading and head[:leading.start()].endswith("不"):
+                tokens.insert(0, "govern")
+            # A completed relative clause fixes the extent even when its
+            # first conjunct is itself bracketed. Keep explicit NOT local.
+            if tokens and tokens[0] == "exclude" and (subject or quantifier):
+                tokens[0] = "govern"
+            if tokens and tokens[0] == "neg" and (quantifier or subject and re.search("不满足|不符合", head)):
+                tokens[0] = "govern"
         if middle and not any(k in ("all", "any", "break") for k in tokens):
+            # An implicit connector comes after the completed left group
+            # and before any brackets or negation belonging to the right.
+            boundary = next((j for j, op in enumerate(tokens) if op != "close"), len(tokens))
             if quantifier and re.fullmatch(r"\s*[、,，]\s*", gap):
                 tokens.append(quantifier.lastgroup)
+            elif _BREAK.search(gap) and _EXCEPTION.search(tail):
+                tokens.insert(boundary, "except")
             elif "exclude" in tokens or "neg" in tokens:
-                tokens.insert(0, "all")
+                tokens.insert(boundary, "all")
             else:
                 raise ValueError
         yield from tokens
         if i < len(tests):
+            if i in chains:
+                yield "open"
             yield i
         end = b-start
     if paired:
@@ -119,6 +155,17 @@ def _phrase(items):
     predicate. An explicit exception separates two predicates. Ordinary
     conjunction and disjunction still have no implicit relative precedence.
     """
+    if "except" in items:
+        boundary = items.index("except")
+        if not boundary or items.count("except") != 1 or items[-1] not in ("post", "whole"):
+            raise ValueError
+        # An exception narrows its governing predicate. In an exclusion
+        # it narrows what is removed, not what remains.
+        negative = items[0] in ("govern", "exclude")
+        left = _phrase(items[int(negative):boundary])
+        right = _phrase(items[boundary+1:-1])
+        scope = ["open", *left, "close", "and", "not", "open", *right, "close"]
+        return ["not", "open", *scope, "close"] if negative else scope
     parts = [[]]
     for token in items:
         if token == "break":
@@ -137,7 +184,8 @@ def _phrase(items):
         whole = part[-1] == "whole"
         if whole:
             part.pop()
-        if part and part[0] == "exclude" and not (len(part) > 1 and isinstance(part[1], list)):
+        if part and (part[0] == "govern" or part[0] == "exclude" and not (
+                len(part) > 1 and isinstance(part[1], list))):
             whole = not whole
             part.pop(0)
         syntax = []
