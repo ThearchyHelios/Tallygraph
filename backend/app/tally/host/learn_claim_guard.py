@@ -97,6 +97,10 @@ def local_match(side, old, new, changes, restore):
         if root(edit["path"]) != side:
             continue
         replacements = {atom_key(t): t for branch in new for t in branch if exact_atom(t, need)}
+        if edit.get("optional") and replacements:
+            # Retaining a withdrawn term for comparison needs no substitution.
+            # The final equivalence check still forbids moving or changing it.
+            continue
         if len(replacements) != (0 if edit.get("remove") else 1):
             return False
         expected = substitute(expected, edit, list(replacements.values()))

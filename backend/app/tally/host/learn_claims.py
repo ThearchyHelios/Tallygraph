@@ -6,11 +6,12 @@ compared. An unresolved question with no such binding remains independent.
 """
 from __future__ import annotations
 
+import re
 from copy import deepcopy
 
 from ..contracts import digest, require
 from .learn_review import INPUTS, anchors, atom_key, differing, exclusive_groups, slot_match
-from .learn_sources import Sources, roles, root
+from .learn_sources import Sources, prose, roles, root
 
 
 KINDS = ("test", "input", "unit", "day", "key", "axis", "connective")
@@ -37,6 +38,29 @@ def alternative_key(options, paths):
         return ""
     projection = sorted({digest({path: plan.get(path) for path in paths}) for plan in options})
     return digest([sorted(paths), projection]) if len(projection) > 1 else ""
+
+
+def endpoint_axis(question, assertions=()):
+    """Which dimension of a cited interval is being asked about, not its value."""
+    directions = {"下": "lower", "上": "upper"}
+    axes = {directions[x] for x in re.findall(r"([上下])(?:限|界|端点)", prose(question))}
+    for need in assertions:
+        if need.kind == "test" and need.op in ("gt", "ge", "lt", "le"):
+            axes.add("lower" if need.op in ("gt", "ge") else "upper")
+    return sorted(axes)
+
+
+def endpoint_question(question, refs, book, axes):
+    """Link rewordings to an actual endpoint and its source, not a shared column."""
+    if len(axes) != 1 or not refs:
+        return ""
+    if not re.search(r"包含|包括|计入|纳入|排除|算|含|保留", question):
+        return ""
+    if axes[0] not in {x for p in refs for x in endpoint_axis(book.read(p))}:
+        return ""
+    # Preserve independently named literal values or periods in the question.
+    literals = re.findall(r"[+-]?[0-9]+(?:\.[0-9]+)?|[A-Za-z_]\w*", question, re.ASCII)
+    return digest([axes, sorted(map(list, refs)), sorted(set(literals) - set(book.columns))])
 
 
 class Subjects:
@@ -119,6 +143,7 @@ class Subjects:
         asked = [n for n in statements(question, self.book)
                  if any(slot_match(n.slot, p) for p in paths or (slot,))]
         claims = sorted({signature(n) for n in asked})
+        axes = endpoint_axis(question, asked)
         cited = [n for n in self.needs if n.kind in KINDS and n.choice
                  and any(overlaps(n.cite(self.book), r) for r in refs)]
         if not refs and claims:
@@ -127,6 +152,7 @@ class Subjects:
         terms = sorted({signature(n) for n in cited if slot_match(n.slot, slot)})
         alternatives = {(n.slot, n.kind, n.value, n.period) for n in cited if slot_match(n.slot, slot)}
         return {"assertions": claims, "premises": terms, "offer": alternative_key(options, paths),
+                "axes": axes, "endpoint": endpoint_question(question, refs, self.book, axes),
                 "boundary": len(terms) >= 2 and len(alternatives) == 1,
                 "choice_key": self.choice_key(options, paths),
                 "periods": sorted({n.period for n in [*asked, *cited] if n.period})}, refs
@@ -138,6 +164,8 @@ def same_subject(row, slot, kind, question, subject, refs, paths):
         return False
     old = row.get("subject", {})
     shared = any(overlaps(r, p) for r in row["refs"] for p in refs)
+    if old.get("axes") and subject.get("axes") and old["axes"] != subject["axes"]:
+        return False
     if old.get("periods") and subject["periods"] and old["periods"] != subject["periods"]:
         return False
     if old.get("offer") and subject["offer"]:
@@ -157,6 +185,7 @@ def same_subject(row, slot, kind, question, subject, refs, paths):
             return False
         # A common quotation alone cannot identify two substantive questions.
         return (not question or not row["question"] or question == row["question"]
+                or bool(old.get("endpoint") and old["endpoint"] == subject.get("endpoint"))
                 or bool(premises and (left or right)) or row.get("needs_policy", False)
                 or old.get("boundary") and subject["boundary"] and premises == subject["premises"])
     if question and question in (row["question"], *row.get("aliases", ())) and not (refs and row["refs"]):
@@ -219,6 +248,10 @@ def publish(ledger, before):
             uid = row["revision"] if key == "answers" else row["id"]
             if before[key].get(uid) != row:
                 links = [row[k] for k in ("interview", "issue_id", "answer") if row.get(k)]
+                for part in row.get("parts", ()):
+                    for link in (part["interview"], part["issue_id"]):
+                        if link not in links:
+                            links.append(link)
                 append_event(ledger, key, row, dependencies=links)
     ledger["head"] = ledger["events"][-1]["id"] if ledger.get("events") else None
 
