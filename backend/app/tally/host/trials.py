@@ -12,7 +12,7 @@ from ..editions import active
 from ..tse import calendar, qualified, reader
 from ..tsm.binding import Calendar
 from ..tsm.graph import compile_rule
-from . import governance, learn_eligibility, learning
+from . import governance, learn_eligibility, learn_evidence, learning
 from .access import authorize, validate_actor
 from .learning_checks import read_projection
 
@@ -62,12 +62,15 @@ async def _plan(s, p, task):
     return defs, links, old
 
 
-def _key(state, period, method):
+def _key(state, period, method, *, basis=None):
     # A clarification or reworded quote can reuse a computation. Bind the full
     # proposal and its exact evidence separately when attaching it to the study.
     prop = state["proposal"]
     rules = [{k: v[k] for k in ("population", "left", "right")} for v in prop["variants"]]
-    return {"version": 1, "method": method, "zone": state.get("zone"), "previous": state.get("previous"),
+    if basis is None:
+        basis = learn_evidence.coverage_basis(state)
+    return {**({"coverage": digest(basis)} if basis else {}),
+            "version": 1, "method": method, "zone": state.get("zone"), "previous": state.get("previous"),
             "period": period, "tables": digest(state["tables"]),
             "rule": digest([prop["unit"], prop["fact"], prop.get("roster"), prop["axes"], prop.get("types"), rules])}
 
@@ -205,8 +208,8 @@ def _feedback(defs, old, results, witnesses, period):
             "changed_batch_or_mapping": bool(old and not has_prior)}
 
 
-def _trial_key(state, period, method, defs, links):
-    key = _key(state, period, method)
+def _trial_key(state, period, method, defs, links, *, basis=None):
+    key = _key(state, period, method, basis=basis)
     key["projection"] = digest({k: link.wire() for k, link in links.items()})
     variants = state["proposal"]["variants"]
     if len(variants) > 1 and not state.get("previous"):
@@ -219,7 +222,7 @@ def _trial_key(state, period, method, defs, links):
                    for k, link in projection.items()):
                 continue
             selection = {**state, "proposal": {**state["proposal"], "variants": [option]}}
-            key["choices"][str(i)] = _key(selection, period, method)["rule"]
+            key["choices"][str(i)] = _key(selection, period, method, basis=basis)["rule"]
     return key
 
 
@@ -237,7 +240,8 @@ async def evaluate(s, p, state, turn, period=None):
     task = SimpleNamespace(id=turn.uid, revision=turn.revision, state=state)
     defs, links, old = await _plan(s, p, task)
     method = active("observation", True)["fingerprint"]
-    key = _trial_key(state, period.wire() if period else None, method, defs, links)
+    basis = learn_evidence.coverage_basis(state)
+    key = _trial_key(state, period.wire() if period else None, method, defs, links, basis=basis)
 
     async def read():
         raw, receipts, vector = await read_projection(s, p, links)
@@ -246,7 +250,14 @@ async def evaluate(s, p, state, turn, period=None):
         except Refusal as exc:
             feedback = _feedback(defs, old, [{"issue": exc.wire()} for _ in defs], [None] * len(defs), None)
         else:
-            results, witnesses = zip(*(_result(d, raw, window) for d in defs))
+            # The two projections can agree yet both omit a required member.
+            # These independent obligations apply only to the current proposals.
+            current = len(state["proposal"]["variants"])
+            runs = [_result(d, raw, window) for d in defs]
+            if basis:
+                for i in range(current):
+                    runs[i] = learn_evidence.check_coverage(basis, window.wire(), *runs[i])
+            results, witnesses = zip(*runs)
             feedback = _feedback(defs, old, list(results), witnesses, window)
         return {"feedback": feedback, "receipts": receipts, "vector": vector}
 

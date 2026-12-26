@@ -730,6 +730,45 @@ class Session:
         return (not part.choice and not part.background and not NONBINDING.search(part.body)
                 and not self.memory.unusable(self.book.reference(part)))
 
+    def binding(self, prop):
+        return learn_evidence.source_binding(
+            self.book, prop, self.usable,
+            needs=(n for n in self.review.needs if n not in self.review.exempt),
+            exclusions=self.memory.ledger["excluded"])
+
+    def documented_pair(self, prop):
+        """Recover an omitted, explicitly named control from the document.
+
+        Independent uploads do not share a snapshot. Never compare them as a
+        single source or infer roles by elimination. A proposal still has to
+        pass source_binding and the trial over BOTH immutable source versions.
+        """
+        fact = prop["fact"]
+        actual, controls, _, cited = learn_evidence.source_roles(self.book, self.usable)
+        if actual != {fact["table"]} or len(controls) != 1:
+            return
+        other, = controls
+        if not all(cited.get(t) for t in (other, fact["table"])):
+            return
+        left, right = (self.book.tables[t] for t in (fact["table"], other))
+        if (left.get("source_id") == right.get("source_id") or not all(
+                t.get("source_id") and t.get("snapshot_id") for t in (left, right))):
+            return
+        columns = {fact["day"], *fact["keys"]}
+        if not columns <= right["columns"].keys() or any(
+                left["columns"].get(c) != right["columns"][c] for c in columns):
+            return
+        # A common grain has to be stated, not deduced from equal column names.
+        declarations = [p for part in self.book.parts for p in self.book.statements(part)
+                        if {"identity", "time"} <= set(p.roles) and set(p.fields) == columns
+                        and self.usable(p) and self.book.authority(p.start, p.end)["active"]]
+        if not declarations:
+            return
+        candidate = dict(fact, table=other)
+        gap, relation = self.binding({**prop, "roster": candidate})
+        if not gap and relation:
+            return candidate, [*cited[fact["table"]], *cited[other], self.book.reference(declarations[0])]
+
     async def missing_control(self, prop):
         """Look for a testable control hypothesis, never nominate independence from shape."""
         stopped = Stop("material", "尚未建立独立逐日应报依据。", "补充独立清单或标明对应关系。",
@@ -737,6 +776,14 @@ class Session:
         if self.repairing or ("control",) in self.attempts:
             return self.failed or stopped
         fact = prop["fact"]
+        if recovery := self.documented_pair(prop):
+            self.control_link, refs = recovery
+            self.repairing = (effects(prop), "missing_control")
+            self.failed = stopped
+            self.memory.actions.append("已定位分别声明的实报与应报来源及共同粒度，须逐一核对固定版本。")
+            return self.repair(("control",), "缺少 roster。仅按下列原文核对两侧来源、日期和完整身份，"
+                               "只补有依据的绑定，勿改变计算或删减条件。不同来源不能凭同名或相同行数证明对应。"
+                               + encode([self.book.read(r) for r in refs]), stopped)
         eligible = list(learn_evidence.control_hypotheses(self.book, fact, self.usable))
         if len(eligible) != 1:
             return stopped
@@ -786,9 +833,7 @@ class Session:
         prop = answer.get("proposal")
         question = answer.get("question", "")
         if prop and prop.get("roster"):
-            current = (n for n in self.review.needs if n not in self.review.exempt)
-            gap, relation = learn_evidence.source_binding(
-                self.book, prop, self.usable, needs=current, exclusions=self.memory.ledger["excluded"])
+            gap, relation = self.binding(prop)
             if gap:
                 for i, loc in enumerate(answer["locations"]):
                     self.review.gap(i, "roster", gap, loc, "relation")
