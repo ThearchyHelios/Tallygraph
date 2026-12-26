@@ -79,6 +79,7 @@ def bind_claims(memory, proposal, review):
         # statements constrain the same column. Never re-judge a single bound
         # as if it had to be equivalent to the whole interval.
         occurrences = {digest(item) for item in claim.get("conditions", ())}
+        occurrences.update(digest(change["source"]) for change in claim.get("corrections", ()))
         for slot, refs in claim["support"].items():
             for ref in refs:
                 if not memory.book.read(ref) or memory.unusable(ref):
