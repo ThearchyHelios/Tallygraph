@@ -44,6 +44,7 @@ def bound(memory, need, ref):
     """Bind the actual assertion, including its authority and local validity."""
     answers = []
     uses = []
+    assertion = signature(need)
     for row in memory.issues:
         if row["state"] not in ("decided", "evidenced"):
             continue
@@ -52,13 +53,16 @@ def bound(memory, need, ref):
         if supported or document.get("statement") == ref:
             answers.append(row["answer"])
             uses.append(row["id"])
-    for answer in memory.answers:
+    for answer in memory.answer_parts():
         if (answer["state"] in ("correction", "decision", "fact")
+                and answer.get("assertion", assertion) == assertion
                 and overlaps(answer.get("basis", answer["ref"]), ref)
                 and any(slot_match(p, need.slot) for p in answer["applies"])):
             answers.append(answer["revision"])
-    binding = dict(slot=need.slot, kind=need.kind, assertion=signature(need), ref=ref,
-                   answers=sorted(set(answers)), issues=sorted(uses), period=need.period,
+            if answer.get("assertion") and answer.get("issue_id"):
+                uses.append(answer["issue_id"])
+    binding = dict(slot=need.slot, kind=need.kind, assertion=assertion, ref=ref,
+                   answers=sorted(set(answers)), issues=sorted(set(uses)), period=need.period,
                    use="alternative" if need.choice and not answers else "draft")
     binding["id"] = digest([memory.ledger["scope"], binding])
     return binding
@@ -121,11 +125,19 @@ def project_evidence(memory, work, review):
     else:
         # A failed attempt has no live draft. Its still-valid premises survive.
         ledger["claims"] = []
-        retired = {a["revision"] for a in memory.answers if a["state"] in ("withdrawn", "conflict", "superseded")}
-        ledger["bindings"] = {k: b for k, b in old.items()
-                              if not retired.intersection(b["answers"]) and not any(
-                                  signature(n) == b["assertion"] and memory.superseded(n)
-                                  for n in memory.subjects.at(b["ref"]))}
+        retired = [(a["revision"], a.get("issue_id") if a.get("assertion") else None)
+                   for a in memory.answer_parts() if a["state"] in ("withdrawn", "conflict", "superseded")]
+
+        def valid(binding):
+            # A revision identifies the envelope. A revoked claim only
+            # invalidates its own support. Unattributed old support is unknown.
+            if any(rev in binding["answers"] and (not uid or not binding["issues"] or uid in binding["issues"])
+                   for rev, uid in retired):
+                return False
+            return not any(signature(n) == binding["assertion"] and memory.superseded(n)
+                           for n in memory.subjects.at(binding["ref"]))
+
+        ledger["bindings"] = {k: b for k, b in old.items() if valid(b)}
     current = ledger["bindings"]
     removed = sorted(old.keys() - current.keys())
     added = [current[k] for k in sorted(current.keys() - old.keys())]

@@ -956,7 +956,7 @@ class Review:
         # when the sample lies exactly on a selected comparison boundary.
         grouped = {n.start: items[0].slot for _, items in self.groups for n in items}
         observations = []
-        for answer in self.memory.answers:
+        for answer in self.memory.answer_parts():
             if answer["state"] not in ("fact", "lead", "reported"):
                 continue
             pointer = answer["ref"]
@@ -1005,9 +1005,12 @@ class Review:
                     if issue["state"] != "decided" or not slot_match(need.slot, issue["slot"]):
                         continue
                     if not any(matches(need, self.memory.last, v, self.book, {}) for v in self.memory.last["variants"]):
-                        prior = next(a for a in self.memory.answers if a["revision"] == issue["answer"])
+                        prior = self.memory.answer_for(issue)
                         self.conflicts.append(need)
-                        self.memory.conflict(need.slot, prior["ref"], need.cite(self.book))
+                        if prior:
+                            self.memory.conflict(need.slot, prior["ref"], need.cite(self.book))
+                        else:
+                            self.gap(0, need.slot, "原决定与答复事项无法对应", need.cite(self.book))
 
     def gap(self, index, slot, message, loc, kind="support"):
         item = {"variant": index, "slot": slot, "problem": message, "ref": loc, "kind": kind}
@@ -1234,7 +1237,7 @@ class Review:
         """
         from .learn_claim_guard import exact_atom
         origins, replacements = {}, {}
-        for answer in self.memory.answers:
+        for answer in self.memory.answer_parts():
             edit = answer.get("edit") or {}
             if answer["state"] != "correction" or not edit.get("prior"):
                 continue
@@ -1269,7 +1272,7 @@ class Review:
                 return
             need, = needs
             edits = []
-            for answer in self.memory.answers:
+            for answer in self.memory.answer_parts():
                 edit = answer.get("edit") or {}
                 a, b, _ = answer.get("basis", answer["ref"])
                 if (answer["state"] == "correction" and edit.get("path") == role + "." + need.field

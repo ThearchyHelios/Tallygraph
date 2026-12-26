@@ -1373,7 +1373,7 @@ class Knowledge:
 
     def snapshot(self, share):
         pending = [{"id": item["id"], "位置": item["slot"], "状态": item["state"],
-                    "依据位置": [r[0] for r in item["refs"][:3]], "已访谈": bool(item["asked"])}
+                    "依据位置": [r[0] for r in item["refs"][:3]], "已访谈": bool(self.interview(item))}
                    for item in self.pending()[:20]]
         info = {"目标线索": self.goal, "待核": pending, "决定和线索": self.summary()[-10:],
                 "最近补充": self.new and {k: self.new[k] for k in ("ref", "kind", "state", "applies", "scope")}}
