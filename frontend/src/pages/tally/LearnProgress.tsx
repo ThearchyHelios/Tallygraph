@@ -155,6 +155,8 @@ export function Progress({ item }: { item: Data }) {
           return <Raw key={i} title={title || label + ' ' + (i + 1)} data={v} />
         })}
       </details>)}
+    {p?.checks?.length > 0 && <Raw title="核对学习建议、取证与后续动作" data={p.checks} />}
+    {p?.manual && <Raw title="核对本次手动试算依据" data={p.manual} />}
     {item.resources && <Resources data={item.resources} />}
   </section>
 }

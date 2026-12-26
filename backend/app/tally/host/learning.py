@@ -18,7 +18,7 @@ from ..tse import reader
 from ..tsm.binding import Calendar, FactBinding, Table, TableRef
 from ..tsm.knowledge import Proposal
 from ..tsm import graph, predicates
-from . import agent, learn_eligibility, learning_turn
+from . import agent, learn_eligibility, learn_path, learning_turn
 from .access import current_sources, identity, manager, validate_actor
 
 
@@ -276,6 +276,10 @@ async def _advance(s, p, row, state, request, *, evaluate=None):
             require(state.get("proposal"), "no_proposal", "请先补充业务材料。")
             allowed = learn_eligibility.trial_permission(state)
             state["trial"] = await evaluate(s, p, state, turn, request.period)
+            if state.get("progress"):
+                state["progress"]["manual"] = dict(
+                    action=turn.action_id, revision=turn.revision, eligible_basis=allowed,
+                    scheduled=learn_path.read_links(turn), trial=learn_path.coverage_feedback(state["trial"]))
             if allowed:
                 _manual_progress(state)
             elif state.get("progress"):

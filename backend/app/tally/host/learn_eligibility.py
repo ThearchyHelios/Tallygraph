@@ -36,6 +36,38 @@ def settled(state):
     ))
 
 
+def consistent(state, result, period):
+    """The same executable roles and scope must still support a later manual trial."""
+    from . import learn_evidence
+    knowledge = state.get("knowledge") or {}
+    relation = knowledge.get("relation") or {}
+    if relation:
+        pair = learn_evidence.identity(state["proposal"])
+        if relation.get("pair") != pair or relation.get("pending"):
+            return False
+        tables = state.get("tables", {})
+        sources = {link["table"] for link in pair.values() if link}
+        if not sources <= tables.keys() or relation.get("sources") != {k: digest(tables[k]) for k in sources}:
+            return False
+        required = (relation.get("supplement") or {}).get("period")
+        if required and required != period:
+            return False
+    # A scoped re-run can recompute eligibility, never discharge a duty
+    # that the snapshot-specific verification did not address.
+    for adjustment in knowledge.get("adjustments", []):
+        if adjustment.get("kind") != "membership" or adjustment.get("revision") != knowledge.get("revision"):
+            continue
+        window = adjustment.get("window")
+        if window and not (window.get("verified") and window.get("period") == period):
+            return False
+    external = result.get("proof", {}).get("external")
+    basis = learn_evidence.coverage_basis(state)
+    if not basis:
+        return external is None
+    return bool(external and external.get("complete") is True and external.get("period") == period
+                and external.get("basis") == digest(basis) and not external.get("errors"))
+
+
 def verified(state, *, complete=True):
     """One successful choice only. A pending comparison can still be tried."""
     trial = state.get("trial") or {}
@@ -46,7 +78,8 @@ def verified(state, *, complete=True):
                 and "issue" not in results[0] and results[0].get("value") is not None
                 and results[0].get("proof", {}).get("complete") is True
                 and vector and all(v.get("snapshot") and (not complete or v.get("sha")) for v in vector.values())
-                and (not complete or feedback.get("period")))
+                and (not complete or feedback.get("period"))
+                and consistent(state, results[0], feedback.get("period")))
 
 
 def material_basis(state):
@@ -118,7 +151,9 @@ def trial_permission(state):
     progress = state.get("progress") or {}
     if not state.get("trial") and not state.get("knowledge"):
         return bool(progress.get("needs_window"))  # immutable release, fresh batch
-    return bool((progress.get("status") == "review" or progress.get("needs_window")
+    from .learning_turn import implementation
+    return bool(state.get("resources", {}).get("method") == implementation()
+                and (progress.get("status") == "review" or progress.get("needs_window")
                  or progress.get("retry_verified_basis"))
                 and state.get("review_basis") == material_basis(state))
 
