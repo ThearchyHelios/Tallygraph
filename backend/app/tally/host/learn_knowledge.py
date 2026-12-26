@@ -7,10 +7,10 @@ from functools import cached_property
 
 from ..contracts import digest, require
 from .learn_claim_evidence import dependencies, project_evidence, stale
-from .learn_claim_guard import atoms, contrast, edit_for, exact_atom, family, protected, satisfies
+from .learn_claim_guard import atoms, contrast, edit_for, exact_atom, family, protected, required_endpoint, satisfies
 from .learn_claims import (
     Subjects, alternative_key, append_event, distinguishable, overlaps,
-    publish, replay, same_subject, signature, statements,
+    publish, question_terms, replay, same_subject, signature, statements,
 )
 from .learn_decision import (
     affirmative, boundary, ordinal, parse, references, selector_span, withdrawal, withdrawal_owner,
@@ -150,7 +150,8 @@ def choose(response, proposal, paths, book, *, recorded=()):
             return None
         allowed &= indicated
     hits = [i for i, rule in enumerate(options)
-            if i in allowed and all(matches(n, proposal, rule, local, {}) for n, local in requirements)]
+            if i in allowed and all(matches(n, proposal, rule, local, {})
+                                    or required_endpoint(n, proposal, rule) for n, local in requirements)]
     if explicit:
         return hits[0] if len(hits) == 1 else None
     return scoped_choice(options, hits, paths, [n for n, _ in requirements])
@@ -566,7 +567,8 @@ class Knowledge:
         for loc, need in self.sources(item):
             if not any(slot_match(need.slot, path) for path in paths):
                 continue
-            hits = [matches(need, display, v, self.book, {}) for v in variants]
+            hits = [matches(need, display, v, self.book, {}) or required_endpoint(need, display, v)
+                    for v in variants]
             if hits[index] and not all(hits):
                 support.append(loc)
                 if len(support) == 12:
@@ -713,7 +715,7 @@ class Knowledge:
         asked = self.interview(item)
         if not asked or asked["options"] or item.get("conflicts"):
             return False
-        assertions = [n for n in statements(asked["question"], self.book) if n.kind == "test"]
+        assertions = [n for n in question_terms(asked["question"], self.book) if n.kind == "test"]
         if item.get("parent"):
             assertions = [n for n in assertions if signature(n) in item["subject"]["assertions"]]
         if not assertions or len(assertions) < 2 and len(pieces) < 2:

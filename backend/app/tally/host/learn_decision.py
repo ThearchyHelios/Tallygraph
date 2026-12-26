@@ -10,7 +10,7 @@ import re
 from dataclasses import dataclass, replace
 
 from .learn_claim_guard import exact_atom
-from .learn_review import INPUTS, anchors, slot_match, terms
+from .learn_review import COUNT, INPUTS, SUM, UNIT, anchors, slot_match, terms
 from .learn_sources import ROLES, Sources, clauses, prose, root
 
 
@@ -137,8 +137,22 @@ def affirmative(piece, needs):
         body = _ROLE.sub(" ", body)
         body = re.sub(r"(?:的(?:记录|对象))?(?:执行|计算|办理|处理|才计入|才纳入)?$", "", body.strip())
         return not _consume(_GOVERNOR, body)
-    return piece.act in ("choose", "change") or bool(re.match(
-        r"单位|业务日|唯一键|主键|分子|分母|总体", piece.body))
+    if len(needs) != 1:
+        return False
+    need, = needs
+    if need.kind == "input":
+        # The complete reduction, including its own operand, must be the
+        # object of the affirmative act. A mention elsewhere has no force.
+        body = piece.payload
+        if need.value:
+            body = body.replace(need.value, "", 1).strip()
+        return bool(re.fullmatch(SUM if need.op == "sum" else COUNT, body, re.I))
+    if need.kind == "unit":
+        return bool(UNIT.fullmatch(piece.payload))
+    if need.kind in ("day", "key") and root(need.slot) in ROLES:
+        return bool(re.fullmatch(r"(?:" + ROLES[root(need.slot)] + r")\s*(?:采用|按|改为|是|为|[：:=])?\s*"
+                                 + re.escape(need.value), piece.payload, re.I))
+    return False
 
 
 def withdrawal(piece):

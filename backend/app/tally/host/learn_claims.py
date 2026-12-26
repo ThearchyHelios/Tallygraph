@@ -11,7 +11,7 @@ from copy import deepcopy
 
 from ..contracts import digest, require
 from .learn_review import INPUTS, anchors, atom_key, differing, exclusive_groups, slot_match
-from .learn_sources import Sources, prose, roles, root
+from .learn_sources import CHOICE, Sources, prose, roles, root
 
 
 KINDS = ("test", "input", "unit", "day", "key", "axis", "connective")
@@ -30,6 +30,15 @@ def statements(text, book):
         return []
     local = Sources({"materials": text, "tables": book.tables})
     return [n for n in anchors(local) if n.kind in KINDS and not n.background]
+
+
+def question_terms(text, book):
+    """An interrogative following a column is not an equality operator."""
+    visible = prose(text)
+    for n in statements(text, book):
+        if n.kind == "test" and n.span and re.match(CHOICE, visible[n.span[0]+len(n.field):].lstrip(), re.I):
+            continue
+        yield n
 
 
 def alternative_key(options, paths):
@@ -140,10 +149,25 @@ class Subjects:
         return [slot] if slot in paths else []
 
     def describe(self, slot, question, refs, paths, options):
-        asked = [n for n in statements(question, self.book)
+        asked = [n for n in question_terms(question, self.book)
                  if any(slot_match(n.slot, p) for p in paths or (slot,))]
         claims = sorted({signature(n) for n in asked})
         axes = endpoint_axis(question, asked)
+        if not refs and not claims and not options and len(axes) == 1:
+            # A rephrasing may omit the quote and the plans. Reconnect only
+            # to a complete inclusive/exclusive pair at one source occurrence.
+            wanted = {"ge", "gt"} if axes[0] == "lower" else {"le", "lt"}
+            pairs = {}
+            for n in self.needs:
+                if n.kind == "test" and n.choice and n.slot == slot and n.op in wanted:
+                    key = tuple(n.cite(self.book)), n.value, n.period
+                    pairs.setdefault(key, set()).add(n.op)
+            eligible = [(p, v) for (p, v, _), ops in pairs.items() if ops == wanted]
+            if len(eligible) == 1:
+                pointer, bound = eligible[0]
+                numbers = set(re.findall(r"(?<![a-zA-Z0-9_])[+-]?\d+(?:\.\d+)?", question))
+                if numbers <= {bound}:
+                    refs = [list(pointer)]
         cited = [n for n in self.needs if n.kind in KINDS and n.choice
                  and any(overlaps(n.cite(self.book), r) for r in refs)]
         if not refs and claims:

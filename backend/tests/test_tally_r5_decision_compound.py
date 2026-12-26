@@ -133,3 +133,34 @@ def test_distinct_roles_and_domains_in_one_explicit_answer(field, other):
     _, scoped, _ = resume(first, reply, issue=rows[0]["id"], scope="left.band", discover=True)
     assert [r["id"] for r in scoped.pending()] == [rows[1]["id"]]
     assert scoped.new["applies"] == ["left.band"]
+
+
+@pytest.mark.parametrize("field,low,high", [("heat", 27, 34), ("days", 12, 26)])
+def test_explaining_one_bound_of_a_range_keeps_the_independent_common_bound(field, low, high):
+    from tests.test_tally_r5_decision import draft, predicate, rule
+    from app.tally.host.learn_review import effects
+    data = start()
+    line = f"分母按 {field}>={low} 还是 {field}>{low} 待定"
+    data["materials"] = f"单位 %。{line}。分母 {field}<={high}。"
+    data, mem, review = resume(data, discover=True)
+    upper = predicate(field, "le", high)
+    prop = draft(*(rule([predicate(field, op, low), upper], op, line) for op in ("ge", "gt")))
+    key = "right." + field
+    row = mem.issue(key, "decision", f"分母 {field} 是否含下界？",
+                    refs=[mem.book.cite(line)], paths=[key], options=effects(prop))
+    mem.asked(row, row["question"])
+    first = store(data, mem, review, prop)
+    _, later, _ = resume(first, discover=True)
+    same = later.issue(key, "decision", f"分母 {field} 的下限是否计入？")
+    assert same["id"] == row["id"] and later.pending() == [same]
+    other = later.issue(key, "decision", f"分母 {field} 的上限是否计入？")
+    assert other["id"] != row["id"]
+    for ordinal in ("我选择第二项，", ""):
+        _, later, review = resume(first, ordinal+f"分母按 {field}>{low}", issue=row["id"], discover=True)
+        assert not later.pending() and later.new["choice"] == 1
+        assert len(later.issues[0]["support"]) == 1
+        proposed = draft(prop["variants"][1])
+        assert not later.protect(proposed)
+        assert later.protect(draft(rule([predicate(field, "gt", low)], "删上界", line)))
+        assert later.protect(draft(prop["variants"][0]))
+        assert not review.check({"proposal": proposed, "locations": [later.book.cite(line)[:2]]}, {})

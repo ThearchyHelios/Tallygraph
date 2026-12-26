@@ -244,3 +244,17 @@ def test_interview_and_original_choice_survive_an_unrelated_relogin_and_implicit
     assert later.new["interview"] == later.answers[0]["interview"]
     assert not later.protect(draft(prop["variants"][1]))
     assert later.protect(draft(prop["variants"][0]))
+
+
+@pytest.mark.parametrize("domain", DOMAINS)
+@pytest.mark.parametrize("reply,choice", [("分子计数", 0), ("我同意分子按 {field} 求和", 1),
+                                            ("分子不同意计数", None), ("分子反对按 {field} 求和", None)])
+def test_an_aggregation_mention_is_not_an_instruction(domain, reply, choice):
+    from app.tally.host.learn_knowledge import choose
+
+    name, field, _ = domain
+    data = start(name)
+    one = rule([], "按记录", "分子计数")
+    two = deepcopy(one)
+    two.update(meaning="按总量", left=dict(op="sum", field=field, where=[]))
+    assert choose(reply.format(field=field), draft(one, two), ["left"], Sources(data)) == choice

@@ -53,6 +53,37 @@ def exact_atom(test, need):
     return len(test["values"]) == 1
 
 
+def required_endpoint(need, proposal, rule):
+    """A varying endpoint can be explained without repeating the fixed one.
+
+    Factor only the same mandatory opposite bound out of every branch of
+    every option. An extra condition in just one variant is not common.
+    """
+    side = root(need.slot)
+    if (need.kind != "test" or not need.field or side not in INPUTS
+            or family(need.op) not in ("lower", "upper") or need.alternatives):
+        return False
+    fixed = None
+    matched = False
+    for variant in proposal["variants"]:
+        expr = dict(terms(variant))[side]
+        if not expr:
+            return False
+        for branch in expr:
+            own = [t for t in branch if t["field"] == need.field]
+            if len(own) != 2 or {family(t["op"]) for t in own} != {"lower", "upper"}:
+                return False
+            varying, common = sorted(own, key=lambda t: family(t["op"]) != family(need.op))
+            if fixed is not None and atom_key(common) != fixed:
+                return False
+            fixed = atom_key(common)
+            if variant is rule:
+                if not exact_atom(varying, need):
+                    return False
+                matched = True
+    return matched
+
+
 def edit_for(prior, path, need, *, bound=()):
     """Resolve a correction to one existing predicate or to a new predicate."""
     old = {}
