@@ -70,8 +70,13 @@ NUMBER = re.compile(r"(?:第\s*|(?:选择?|方案|候选|解释|口径)\s*)([一
 
 
 _REFERENCE = re.compile(
-    r"(?:^|[，,。；;\s])(?:我们|我方|我|本人|本方|业务方|业务|主管|负责人|管理方|双方|本次|这次|此次|现在|当前|"
-    r"确认|决定|正式|明确|最终|裁定|批准|同意按|统一|一致|直接|只|就|\s)*(?:采纳|采用|同意|选择|支持|赞成|按)"
+    r"(?:^|[，,。；;\s])(?:"
+    # The preamble of a current, intentional choice can identify the process.
+    # Its words must not be interpreted as the chosen speaker or a data predicate.
+    r"(?:本次|这次|此次)(?:(?![不没未谁若想拟]|听说|有人|据说|转述|别人|对方|假|希望|提议|建议|准备|可能|考虑|曾经|应该|要求|"
+    r"反对|拒绝|能否|是否|已经有人|打算|选择|采纳|采用|同意|支持|赞成)[\u4e00-\u9fff]){0,14}?"
+    r"|(?:我们|我方|我|本人|本方|业务方|业务|主管|负责人|管理方|双方|本次|这次|此次|现在|当前|"
+    r"确认|决定|正式|明确|最终|裁定|批准|统一|一致|直接|只|就|\s){0,12})(?:采纳|采用|同意|选择|支持|赞成|按)"
     r"\s*([^，,。；;\n]{1,24}?)\s*的?(?:意见|建议|主张|提议|说法)(?=$|[，,。；;\s])")
 
 
@@ -615,6 +620,66 @@ class Knowledge:
                 alternatives.append(diff)
             errors += min(alternatives, key=len)
         return sorted(set(errors))
+
+    def document_basis(self, proposal, review):
+        """A reported document can substantiate a draft, never a signature or a vote.
+
+        Require prior independent delegation, an attributed issuance, one named
+        criterion and its exact executable occurrence. A bare fact, an opinion
+        or a model assertion cannot perform this transition.
+        """
+        a = self.new
+        if (not a or a["kind"] != "fact" or a["state"] not in ("lead", "fact")
+                or a["scope"] or len(proposal["variants"]) != 1 or review.gaps or review.conflicts):
+            return
+        text = self.book.read(a["ref"])
+        if (not re.search(r"长期|正式|规定|规范|决定|即日起|持续|今后|生效|规则|口径", text)
+                or re.search(rf"{NARROW}|{UNDECIDED}|未签|无权|撤回|草案|签发前|建议|考虑|如果|[？?]|代签|否认|不予|传闻|据说|疑似", text)):
+            return
+        links = [(n, review.defined_by(n)) for n in review.needs
+                 if n.kind == "restriction" and n not in review.exempt and n.end < a["ref"][0]]
+        links = [(n, t) for n, t in links if t and t.start >= a["ref"][0]
+                 and matches(t, proposal, proposal["variants"][0], self.book, {})]
+        if len(links) != 1:
+            return
+        required, definition = links[0]
+        applicable = {required.slot, definition.slot}
+        name = review.class_name(required)
+        earlier = self.book.text[:self.answers[0]["ref"][0]]
+        # The issuer must have been identified independently, for this
+        # particular class. A later mention of a different issuer is ambiguous.
+        authority = set()
+        for m in re.finditer(r"(?:由|交给|交予|仅限|只有|仅|须请|^|(?<=[。；，：\n]))"
+                             r"([\w·]{2,16}?)(?:方可|才可|才有权|有权|负责|来|作出|负责作出|最终|正式|独立)?"
+                             r"(?:裁定|认定|决定|定夺|签发|制定|审批|拍板|裁决|确定)", earlier):
+            role = m[1]
+            line = re.split(r"[。；\n]", earlier[:m.start()])[-1] + re.split(r"[。；\n]", earlier[m.start():])[0]
+            if name not in line or re.search(r"无权|不可|不能|不得|未获|不由|无授权|没有权|历史|曾由|建议由|如由", line):
+                continue
+            issuer = re.search(r"(?:^|[，。；：\s]|由|收到|提供|附上|提交|据)" + re.escape(role)
+                               + r"(?:现已|已|新|刚|现|正式|已经|最新|书面|亲自|于[\d年月日.-]+){0,4}"
+                                 r"(?:签发|签署|签章|签字|签认|核准|签批)", text)
+            if (issuer and issuer.start() <= definition.end - a["ref"][0]
+                    and not re.search(r"另行|另作|另有|另由|转述|代为|拟定|拟订|签发|签署|签章|签字|签认|核准|签批",
+                                      text[issuer.end():])):
+                authority.add(tuple(ref(self.book.text, m.start(), m.end())))
+        if len(authority) != 1:
+            return
+        for row in self.pending():
+            if row["kind"] != "decision" or row.get("conflicts") or row.get("options"):
+                continue
+            slot = row["slot"]
+            located = slot_match(slot, definition.slot) and slot_match(slot, required.slot)
+            named = name in row["question"] or any(name in self.book.read(p) for p in row["refs"])
+            if not ((located and (named or slot.partition(".")[2] == definition.field)) or
+                    (slot == "goal" and named)):
+                continue
+            evidence = {"authority": list(next(iter(authority))), "statement": definition.cite(self.book),
+                        "requirement": required.cite(self.book), "verification": "pending_review"}
+            row.update(state="evidenced", reason="收到与原定职责和资格对应的签发材料，待核原件及权限。",
+                       document=evidence, answer=self.rev)
+            a["applies"] = sorted(applicable)
+            self.actions.append("已按原文核对补件中的资格定义。签发身份和文书真实性仍须审核。")
 
     def check_reports(self, proposal):
         """A recorded fact can close only its own verifiable occurrence."""

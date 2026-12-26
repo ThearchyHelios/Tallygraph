@@ -13,7 +13,7 @@ from ..contracts import Contract, Refusal, digest
 from . import agent, learning, trials
 from .learn_knowledge import Knowledge, proposal_input
 from .learn_review import (
-    FILTER, MEASURE, SLOTS, Review, candidates, code_references, differing, effects, guess, slot_match,
+    FILTER, MEASURE, SLOTS, Review, candidates, code_references, declared_codes, differing, effects, guess, slot_match,
 )
 from .learn_sources import CHOICE, LIMIT, Sources, column_evidence, encode, mentions, root
 
@@ -25,7 +25,7 @@ PROMPT = """
 仅在有此类疑点时，用 check_identity、check_correspondence、check_distribution 核验身份、对应或组合条件。已明确的身份和覆盖由试算验证。整列证据用于决定物理映射，不能将列的选择条件改成逐行筛选。
 可自行核实的事实不要塞入未决事项交给业务人员。不得用示例、旧实现或个人意见补造规则。
 若原文明确存在尚未决定的不同口径，各口径单独形成候选并核对原值。若规范缺失且无法列出有依据的完整备选，只发一项会影响结果的具体业务问题。
-同值不证明同义，未读到不构成反例，缺报不能作零，数据不能裁决业务意图。已有业务决定只限对应任务，不是正式审批。
+同值不证明同义，未读到不构成反例，缺报不能作零，数据不能裁决业务意图。已有业务决定只限对应任务，不是正式审批。区分带签资料变更、待决业务定义与正式发布。已给的补件按本次快照核验，勿凭空追问生效日或发布许可。
 对每个候选从原文反查遗漏，再逐项反查业务依据。核对身份、总体、分子分母、否定、例外、条件组合、单位、日期、适用域。
 不能为了试算通过删条件。修订只改有依据的位置，保留未受影响的名称、角色、列、单位和条件。仅有线索或需取证不代表已决定。总量和比率须分清，按数值累加用 sum，按对象计数才用 count。
 不要求使用工具，不能依次调用全部工具。优先提交可试算的完整候选，业务待选时也提交。系统会自动组织试算。最后一步须提交，不要自行批准或发布。
@@ -37,7 +37,7 @@ table 必须填获准表第一列的标识（如 T1），不要填名称。键�
 variants 为数组，每项 {"meaning":"业务含义","quote":"连续原文，不超过180字","population":null,"left":{"op":"count","field":null,"where":null},"right":null}。
 population 只放所有输入共同的总体条件，left 第一输入，right 分母或 null。sum 须有数值 field，count 按身份不填 field。
 where 只放该输入自己的计入条件，不能把总体和局部互换。无条件写 null。条件为 {"all":[原子,...]}、{"any":[条件,...]}、{"not":条件} 或原子，可嵌套。
-原子 {field:原列名,op:eq/ne/gt/ge/lt/le/in/not_in/is_null/present之一,values:[原值]}。具体值须有依据。原值和中文含义不一致时务必使用字段原值。仅有前缀线索时先核实完整值，不能把前缀当原值。
+原子 {field:原列名,op:eq/ne/gt/ge/lt/le/in/not_in/is_null/present之一,values:[原值]}。具体值须有依据。资料给出含义和记载方式时，逐一核对列和原值，只能用原值，不能把含义当原值。仅有前缀线索时先核实完整值，不能把前缀当原值。
 只给真正不同的完整计算解释。多解释时必填 question，问最小业务差异。无问题写空串。unresolved 为其他必要未决项的字符串数组。
 确实无法建模才仅给 {"question":"会改变计算的业务问题"}。不可问格式、可查事实、选填展示、已答或仅改写的问题。
 下列扩展只在需要时使用。issues 数组可逐项写 {"slot":"right","quote":"原文","question":"具体问题","kind":"decision"}，
@@ -277,6 +277,67 @@ class Session:
                            "按原文在列层面先选映射，不能合并不同列的逐行条件。清单不全时缺席不作反例。"
                            + encode(table)[:340], fallback)
 
+    async def observed_codes(self, table, field, *, optional=False):
+        """Reuse authorised current evidence across all code checks."""
+        def observed():
+            return next((p["summary"][field] for p in self.work["probes"]
+                         if p.get("status") == "observed" and p.get("tool") == "profile"
+                         and p.get("table") == table and field in p.get("summary", {})), None)
+        summary = observed()
+        if summary is None:
+            profile = next((t for t in self.tools if t.name == "profile"), None)
+            if optional and (not profile or not {"table", "columns"} <= set(profile.get_input_schema().model_fields)):
+                return None
+            if not profile:
+                return Stop("tool", "缺少可用的授权列画像。", "提供完整代码对照，或恢复受控查证工具。")
+            try:
+                await profile.ainvoke({"table": table, "columns": [field]})
+            except Refusal as exc:
+                if classify(exc.code) == "auth" or exc.status == 403 and classify(exc.code) != "permission":
+                    raise
+                return problem(exc.code)
+            except (agent.Repair, ValidationError):
+                return problem("probe_unavailable")
+            summary = observed()
+        return summary
+
+    async def verify_literals(self, prop):
+        """Check an actual submitted literal against a scoped, explicitly recorded name.
+
+        Keep a documented but unobserved value possible. A distribution
+        cannot decide what a code means, and disclosure is opt-in.
+        """
+        documented = {}
+        for part, field, term, raw in declared_codes(self.book):
+            if not self.memory.unusable(self.book.reference(part)):
+                documented.setdefault((field, term), set()).add(raw)
+        for rule in prop["variants"]:
+            for slot, test in candidates(rule):
+                for value in test["values"]:
+                    field = test["field"]
+                    codes = documented.get((field, value))
+                    if not codes or value in codes:
+                        continue
+                    if len(codes) != 1:
+                        return Stop("material", "列值对照存在多个定义。", "核对当前版本适用的编码对照。")
+                    raw = next(iter(codes))
+                    message = "仅修正此位置的编码，不改变条件、用途或其他位置。资料已有记载对照：" + encode([slot, value, raw])
+                    if self.turn.share_values:
+                        table = prop["fact"]["table"]
+                        evidence = await self.observed_codes(table, field, optional=True)
+                        if isinstance(evidence, Stop):
+                            return evidence
+                        if evidence:
+                            seen = {v for v, count in evidence["common"] if count}
+                            if value in seen:
+                                return Stop("data", "说明名也作为原值出现，需再核对二者关系。",
+                                            "取得该列在当前版本的解释及适用范围。")
+                            self.memory.ledger["shared_data"] = True
+                            message += "。已见所述原码。" if raw in seen else "。本批摘要未见原码，不能据此否定。"
+                    self.memory.actions.append("对照材料中明确的记录码，保留原记载位置。")
+                    return self.repair(("literal", slot, value), message,
+                                       Stop("semantic", "候选以称谓替代了记载值。", "核对字段原值与解释的对应。"))
+
     async def verify_codes(self, prop):
         for use, source, prefix in code_references(self.book):
             if self.memory.unusable(use.cite(self.book)) or self.memory.superseded(use):
@@ -286,24 +347,9 @@ class Session:
                 return Stop("data", "原文中的编码列未定位在候选事实表。", "核对事实来源及字段。")
             if not self.turn.share_values:
                 return Stop("permission", "尚未获准向模型提供编码证据。", "补充权威对应关系或许可必要的列摘要。")
-            def observed():
-                return next((p["summary"][use.field] for p in self.work["probes"]
-                             if p.get("status") == "observed" and p.get("tool") == "profile"
-                             and p.get("table") == table and use.field in p.get("summary", {})), None)
-            summary = observed()
-            if summary is None:
-                profile = next((t for t in self.tools if t.name == "profile"), None)
-                if not profile:
-                    return Stop("tool", "缺少可用的授权列画像。", "提供完整代码对照，或恢复受控查证工具。")
-                try:
-                    await profile.ainvoke({"table": table, "columns": [use.field]})
-                except Refusal as exc:
-                    if classify(exc.code) == "auth" or exc.status == 403 and classify(exc.code) != "permission":
-                        raise
-                    return problem(exc.code)
-                except (agent.Repair, ValidationError):
-                    return problem("probe_unavailable")
-                summary = observed()
+            summary = await self.observed_codes(table, use.field)
+            if isinstance(summary, Stop):
+                return summary
             if not summary or summary["distinct"] != len(summary["common"]):
                 return Stop("data", "摘要未覆盖完整编码域，不能证明前缀唯一。", "补充完整编码对照。")
             found = [v for v, count in summary["common"] if count and isinstance(v, str) and v.startswith(prefix)]
@@ -350,7 +396,7 @@ class Session:
             if changed:
                 return self.repair("lost", "不得通过删除或替换条件消除试算错误。保留原输入及资格：" + "、".join(changed),
                                    self.failed)
-        stop = await self.verify_codes(prop)
+        stop = await self.verify_literals(prop) or await self.verify_codes(prop)
         if stop:
             return stop
         gaps = self.review.check(answer, basis)
@@ -373,6 +419,12 @@ class Session:
             fallback = Stop("semantic", reason, "补齐对应依据或修正指定位置，不能通过删除条件继续。")
             if any(g["slot"] == "scope" for g in gaps):
                 return fallback
+            policy = self.review.unresolved_class(question) if question and not self.repairing else None
+            if policy and not re.search(OBSERVATION, question, re.I):
+                item = self.memory.issue(policy, "decision", question, refs=[g["ref"] for g in gaps],
+                                         reason="必要的资格定义缺少有权决定", impact="该定义会改变实际参加计算的对象。")
+                item["needs_policy"] = True
+                return await self.next_action(item, proposal=False)
             if question and not self.repairing and self.review.pending_policy(question):
                 # The invalid draft is not a trial result or a question by itself.
                 # Keep the gap and route only the underlying unresolved policy
@@ -386,6 +438,7 @@ class Session:
                 return await self.fetch(lookup)
             return self.repair(("coverage", digest(gaps)), reason + "。逐项核对并修正，无法表达则报告必要缺口。", fallback)
 
+        self.memory.document_basis(prop, self.review)
         self.memory.check_reports(prop)
         for text in prop.get("unresolved", []):
             self.question(text)
@@ -572,7 +625,7 @@ class Session:
                 return Stop("review", "当前候选已完成试算，尚未审核。", "核对应报独立性、绑定和业务含义后，由负责人选择并送审。")
             return self.repair("answered", "这项已有答案或没有可区分的差异。沿用已确认决定，交完整候选。",
                                Stop("stalled", "已有依据，未得到新候选。", "按原决定恢复建模，勿重复确认。", row))
-        item = pending[0]
+        item = row if row and row in pending and row.get("needs_policy") and self.order(pending[0])[1] > 0 else pending[0]
         if item["state"] == "evidence_requested":
             if proposal:
                 return Stop("trial", "已按取证请求试算，业务决定仍待确认。", "查看试算证据后明确该项选择。", item)
@@ -592,12 +645,23 @@ class Session:
         # Search the whole source, not just the model's retrieved page.
         known = [n for n in self.review.needs if n not in self.review.exempt and not n.choice
                  and slot_match(slot, n.slot) and n.kind not in ("ratio", "unclear")]
-        explicit = item.get("conflicts") or item.get("options") or any(
+        explicit = item.get("needs_policy") or item.get("conflicts") or item.get("options") or any(
             n.choice and slot_match(slot, n.slot) for n in self.review.needs if n not in self.review.exempt)
         cue = guess(question, self.book, "")
         linked = (cue and slot_match(slot, cue)) or any(
             mentions(question, col) for col in self.book.fields(question) if col == slot.partition(".")[2])
-        consequential = (linked or re.search(rf"{MEASURE}|{LIMIT}|{FILTER}", question, re.I)
+        if root(slot) == "scope" and not explicit and not known and re.search(
+                r"生效|有效|执行时间|何时|启用|适用期", question):
+            signed = [p for p in self.book.parts if not p.background and not p.choice and
+                      re.search(r"签署|签字|签发|签章|带签|已签|签名|落款", p.body) and
+                      re.search(r"补交|补报|调整|变更|更正|撤下|撤销|撤回|补入|修订|更换", p.body)]
+            if signed and not any(re.search(r"待批|待定|未签|未生效|尚未|另行确认|待生效", p.body)
+                                  for p in self.book.parts):
+                return self.repair(("effective", slot), "已有签署的变更资料，请核对本次范围。"
+                                   "仅核算本次已提供的资料，不得虚构生效审批或默认长期授权。"
+                                   + signed[0].body[:146], Stop("stalled", "已有变更资料，仍未定位新增的时效冲突。",
+                                                              "如确有不同的适用期，请提供对应的具体原句。", item))
+        consequential = (item.get("needs_policy") or linked or re.search(rf"{MEASURE}|{LIMIT}|{FILTER}", question, re.I)
                          or any(mentions(question, x) and mentions(self.book.text, x)
                                 for x in re.findall(r"[A-Za-z0-9_]{2,}", question)))
         if known and not explicit:

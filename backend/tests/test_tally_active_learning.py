@@ -1172,6 +1172,12 @@ def test_source_linking_uses_literals_and_requires_an_independent_predicate_occu
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reply,selected", [
     ("这次我方选择夜班组的意见，按该意见执行。", True),
+    ("此次讨论决定选择夜班组的意见，今后沿用。", True),
+    ("这次签发选择夜班组的意见，今后沿用。", True),
+    ("这次评议选择夜班组的意见。", True),
+    ("这次有人建议选择夜班组的意见。", False),
+    ("这次暂不选择夜班组的意见。", False),
+    ("本次听说会上选择夜班组的意见。", False),
     ("主管本次决定采纳夜班组的建议。", True),
     ("这次不选择夜班组的意见。", False),
     ("如果本次选择夜班组的意见，能否先比较后果？", False),
@@ -1212,3 +1218,79 @@ def test_dictionary_absence_is_distinct_from_a_negative_qualification(prior, des
     needs = list(anchors(Sources(state(prior + "，不含晋级标记。"))))
     assert any(n.kind == "absent_column" for n in needs) == description
     assert any(n.kind == "restriction" and n.op == "negative" for n in needs) != description
+
+
+@pytest.mark.asyncio
+async def test_signed_change_to_evidence_does_not_imply_a_new_effectivity_vote(app):
+    text = ALL + "提供者已签署调整单并补报数据。"
+    extra = plan(question="补报数据何时生效？")
+    result = await app.run(state(text), extra, plan())
+    assert result["progress"]["can_submit"], result["progress"]
+    assert not result["question"] and len(app.prompts) == 2
+    assert not any(i["asked"] for i in result["knowledge"]["issues"])
+    assert not result["knowledge"]["answers"]
+    for appendix in ("补报调整尚未签署。", "提供者签署调整单，另有适用期待定。"):
+        open_issue = await app.run(state(ALL+appendix), extra, extra)
+        assert not open_issue["progress"]["can_submit"]
+
+
+@pytest.mark.parametrize("allow", [True, False])
+@pytest.mark.asyncio
+async def test_explicit_recorded_codes_precede_decision_and_cannot_be_set_by_distribution(app, monkeypatch, allow):
+    slot = "分区"
+    doc = BASE + "总体仅含东分区。东分区记为甲，西分区记为乙。分子计数，排除 flag=X。分母只计 score>=5。"
+    task = state(doc)
+    task["tables"]["T1"]["columns"][slot] = "TEXT"
+    before = option(quote="总体仅含东分区")
+    before["population"] = atom(slot, "eq", "东分区")
+    corrected = deepcopy(before)
+    corrected["population"]["values"] = ["甲"]
+
+    def tools(s, p, work, turn):
+        @tool
+        async def profile(table: str, columns: list[str]):
+            """读列。"""
+            assert columns == [slot]
+            app.reads.append(table)
+            summary = {slot: {"common": [["乙", 61], ["甲", 1]], "distinct": 2}}
+            work["probes"].append(dict(tool="profile", status="observed", table=table, summary=summary))
+            return {"summary": summary}
+        return [profile]
+    monkeypatch.setattr(active, "tools_for", tools)
+    first, second = [plan(variants=[x]) for x in [before, corrected]]
+    result = await app.run(task, first, second, second, share_values=allow)
+    assert result["progress"]["can_submit"], result["progress"]
+    assert len(app.reads) == int(allow)
+    assert len(app.evaluations) == 1
+    assert result["proposal"]["variants"][0]["population"][0][0]["values"] == ["甲"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("document,eligible", [
+    ("规则组正式签发长期规定。score 大于五才入围。", True),
+    ("规则组签发长期规定。代理组另行规定 score 大于五才入围。", False),
+    ("代理组签发长期规定。score 大于五才入围。", False),
+    ("规则组尚未签发。score 大于五才入围。", False),
+    ("规则组建议 score 大于五才入围。", False),
+    ("规则组已签发临时决定。score 大于五才入围。", False),
+    ("规则组已签发长期规定。score 不少于五才入围。", False),
+])
+async def test_required_class_question_and_new_rule_are_scoped_documentary_evidence(app, document, eligible):
+    doc = (BASE + "总体限定 pool=R。分子计数，排除 flag=X。分母只纳入入围的对象。"
+           "由规则组裁定入围标准，尚未制定正式定义。有人建议 score 至少五。")
+    one = option(quote="分母只纳入入围的对象")
+    two = option("gt", quote=one["quote"])
+    variants = plan(variants=[one, two], question="请问入围采用哪种标准？")
+    first = await app.run(state(doc), variants, variants)
+    assert first["progress"]["status"] == "interview", first["progress"]
+    assert not first.get("trial") and first["question"]
+    pending = await app.run(first, dict(question=first["question"]), dict(question=first["question"]),
+                            incoming=dict(response="需要更多证据才能决定", answer_kind="need_evidence"))
+    assert not pending["question"]
+    final = plan(variants=[dict(two, quote=document)])
+    result = await app.run(pending, final, final, incoming=dict(response=document, answer_kind="fact"))
+    assert result["progress"]["can_submit"] is eligible, result["progress"]
+    assert all(i["state"] != "decided" for i in result["knowledge"]["issues"])
+    if eligible:
+        assert result["knowledge"]["answers"][-1]["state"] == "lead"
+        assert any(i.get("document") and i["state"] == "evidenced" for i in result["knowledge"]["issues"])

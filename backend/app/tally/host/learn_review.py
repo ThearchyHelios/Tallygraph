@@ -320,6 +320,30 @@ _FIELD_DESCRIPTION = re.compile(
     r"(?:字段|表中|目录|列出|列有|只有|仅有|有.+和|表含|有.+、|"
     r"(?:列|栏|项)(?:分别|依次)?(?:是|为|记|记录|含|载|表示|存放))")
 
+_ELIGIBILITY = re.compile(r"(?:只|仅)(?:纳入|统计|计入|计|保留|包括)([^的且或，。]{1,20})的")
+
+_RECORD = re.compile(
+    r"^\s*(?:其中|当)?[“‘\"']?(?P<term>[^，,。；;！？?]{1,32}?)[”’\"']?\s*"
+    r"(?:记为|标为|标作|编码为|代码为|原值为|存为|记录为)\s*(?P<value>.+?)\s*$")
+
+
+def declared_codes(book):
+    """Documented label-to-value pairs are hints, never additional row filters."""
+    for part in book.parts:
+        if part.background or part.choice:
+            continue
+        for clause in _CLAUSE.finditer(part.body):
+            statement = _RECORD.fullmatch(clause.group())
+            if not statement or re.search(rf"{HISTORICAL}|{UNCERTAIN}|建议|猜测|可能|不应", clause.group()):
+                continue
+            m = VALUE.fullmatch(statement["value"])
+            if not m or not m[1] and re.search(r"且|或|的|才|则", m[2]):
+                continue
+            term = statement["term"].strip()
+            fields = book.fields(term)
+            if len(fields) == 1 and fields[0] != term:
+                yield part, fields[0], term, m[1] or m[2]
+
 
 def predicate_links(book):
     """Link explicit name → field/literal declarations to scoped conditions.
@@ -440,7 +464,7 @@ def anchors(book: Sources):
                 yield need("scope", "scope")
             if "roster" in local and not re.search(r"无需|没有|缺少|暂无", body):
                 yield need("roster", "roster")
-            if (axis and fields and len(fields) == 1 and not re.search(r"不(?:作|用|按|是|需要)|可选", body)
+            if (axis and fields and len(fields) == 1 and not _RECORD.fullmatch(body) and not re.search(r"不(?:作|用|按|是|需要)|可选", body)
                     and re.search(r"分组|分析轴|维度|切分|分层|按.+分类|分区|group by|dimension", body, re.I)):
                 yield need("axes." + fields[0], "axis", fields[0])
             grain = bool(fields and _GRAIN.search(body) and not explicit and not axis and not
@@ -770,19 +794,65 @@ class Review:
         if item not in self.gaps:
             self.gaps.append(item)
 
+    def class_name(self, need):
+        if match := _ELIGIBILITY.search(need.text(self.book)):
+            return match[1].strip()
+
     def defined_by(self, need):
         """Find an independently located definition of a named eligibility class."""
         if need.kind != "restriction" or need.field or need.op:
             return None
-        match = re.search(r"(?:只|仅)(?:纳入|统计|计入|计|保留|包括)([^的且或，。]{1,20})的", need.text(self.book))
-        if not match:
+        name = self.class_name(need)
+        if not name:
             return None
-        name = re.escape(match[1].strip())
+        name = re.escape(name)
         definitions = [n for n in self.needs if n.kind == "test" and not n.choice and n not in self.exempt
                        and not n.background and slot_match(need.slot, n.slot) and re.search(
                            rf"(?:才(?:是|算作|算|视作|视为)?\s*{name}(?:$|的|[。；])|^{name}(?:要求|定义为|指))",
                            n.text(self.book))]
         return definitions[0] if len(definitions) == 1 else None
+
+    def unresolved_class(self, question):
+        """Link a business question to a required class with no authoritative criterion."""
+        missing = [g for g in self.gaps if g["kind"] == "restriction" and "." not in g["slot"]]
+        if not missing:
+            return
+        slot = missing[0]["slot"]
+        if any(g not in missing and not (g["kind"] == "support" and slot_match(g["slot"], slot))
+               for g in self.gaps):
+            return
+        refs = {tuple(g["ref"]) for g in missing}
+        if len(refs) != 1:
+            return
+        loc = next(iter(refs))
+        text = self.book.read(loc)
+        category = _ELIGIBILITY.search(text)
+        if not category:
+            return
+        name = category[1].strip()
+        choices = [n for n in self.needs if n not in self.exempt and n.choice and n.kind == "test"
+                   and slot_match(n.slot, slot)]
+        if any(n.kind == "test" and not n.choice and n not in self.exempt
+               and slot_match(n.slot, slot) and name in n.text(self.book) for n in self.needs):
+            return
+        # Both relevance and the need for a policy decision must be supported
+        # by independent sources. A mere column mention is not a question.
+        policy = any(not part.background and re.search(
+            r"有权|无权|须由|需由|决定权|裁定|裁决|签发|尚无|未定|尚未|未给出|无正式|没有正式|待确认",
+            part.body) for part in self.book.parts)
+        fields = {n.field for n in choices}
+        cue = guess(question, self.book, "")
+        if cue and not slot_match(slot, cue) and root(cue) in INPUTS:
+            return
+        if not policy or not (name in question or fields.intersection(self.book.fields(question)) or
+                              len(choices) >= 2 and re.search(r"选择|采用|选哪|还是|依据哪", question)):
+            return
+        if any(g not in missing for g in self.gaps) and (
+                name not in question or self.book.fields(question) or re.search(r"[0-9<>≥≤=]", question)):
+            return
+        if not re.search(r"哪|还是|如何|怎样|标准|准则|依据|界定|定义|认定|选择|采用|判定|是否|应按|应取", question):
+            return
+        return choices[0].slot if len(fields) == 1 else slot
 
     def pending_policy(self, question):
         """Do not infer interview eligibility from a syntactically valid question.
