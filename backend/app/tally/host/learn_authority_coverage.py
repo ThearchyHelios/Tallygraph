@@ -155,6 +155,12 @@ def coverage_basis(state):
             if not anchor:
                 continue
             payload = section.body[anchor.end():].strip()
+            # One row per named key declares the grain, not the daily
+            # cardinality of all members. TSE enforces that uniqueness.
+            head = section.body[:anchor.start()]
+            if (set(prop["fact"]["keys"]) & set(book.fields(head)) and re.search(r"每|各|逐", head)
+                    and re.fullmatch(r"[一1]\s*(?:条|行|份)(?:记录|明细)?", payload)):
+                continue
             test = _payload(payload, width, book)
             if not test:
                 continue

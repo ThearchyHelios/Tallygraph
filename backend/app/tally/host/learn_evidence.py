@@ -76,16 +76,32 @@ def _designation(text, tag, meta):
             return "schedule"
     if re.match(r"\s*(?:也|另)?(?:记录|记载|采集|收集|存储)\s*\w", right):
         return "record"
+    if (re.match(r"\s*(?:表格?|文件)?\s*(?:为|是|系|作为|用作|提供)\s*", right)
+            and re.fullmatch(r"[\w ]{1,40}(?:表|记录|簿|清单|名册|册|台账|档案|文件|明细)", noun)):
+        # A named artifact has a purpose but does not yet establish direction.
+        return "register" if _CONTROL_ROLE.search(noun) and _REGISTER.search(noun) else "designated"
     return None
 
 
 def _declarations(book, sections):
     """Bind one current table declaration to its original subject and location."""
-    for _, part in sections:
+    from .learn_review import SUM
+
+    artifacts, independent, duties, measurements = [], [], {}, []
+    for sentence, part in sections:
         text = prose(part.body)
         if _DISCLAIMER.search(text):
             continue
         names = named(text, book.tables)
+        if not names:
+            if _INDEPENDENT.search(text) and _REGISTER.search(text):
+                independent.append(part)
+            if _CONTROL_ROLE.search(text) and _REGISTER.search(text):
+                duties.setdefault(sentence, []).append(part)
+        if len(part.fields) == 1 and re.search(rf"{SUM}|总和", text, re.I):
+            owners = {k for k, t in book.tables.items() if part.fields[0] in t["columns"]}
+            if len(owners) == 1 and (not names or names == owners):
+                measurements.append((next(iter(owners)), part))
         if len(names) > 1 and _DERIVATION.search(text):
             for name in names:
                 yield name, "derived", book.reference(part)
@@ -94,7 +110,30 @@ def _declarations(book, sections):
         name, = names
         role = _designation(text, name, book.tables[name])
         if role:
+            if role in ("register", "designated", "roster"):
+                artifacts.append((name, role, sentence, part))
             yield name, role, book.reference(part)
+    # Join two independently located premises. A measurement does not
+    # confer a role on an unnamed table, nor can a generic registry mention
+    # choose between multiple declarations. Never use observed values here.
+    registers = {k for k, role, _, _ in artifacts if role in ("register", "roster")}
+    for name, role, sentence, part in artifacts:
+        if role == "register" and registers == {name} and independent:
+            yield name, "roster", book.reference(part)
+            for support in independent:
+                yield name, "independence", book.reference(support)
+        if role != "designated":
+            continue
+        if (_INDEPENDENT.search(prose(part.body)) and sentence in duties
+                and named(prose(sentence.body), book.tables) == {name}):
+            yield name, "roster", book.reference(part)
+            for support in duties[sentence]:
+                yield name, "obligation", book.reference(support)
+        else:
+            for owner, measure in measurements:
+                if owner == name:
+                    yield name, "fact", book.reference(part)
+                    yield name, "measure", book.reference(measure)
 
 
 def _roles(declarations):
@@ -102,14 +141,16 @@ def _roles(declarations):
     for table, role, pointer in declarations:
         if role == "derived":
             continue
-        cited.setdefault(table, []).append(pointer)
+        if pointer not in cited.setdefault(table, []):
+            cited[table].append(pointer)
         if role == "roster":
             controls.add(table)
         elif role == "fact":
             actual.add(table)
         else:
             continue
-        references.append(pointer)
+        if pointer not in references:
+            references.append(pointer)
     return actual, controls, references, cited
 
 
@@ -195,10 +236,20 @@ def _mapping(book, sections, a, b, fk, rk):
         x, y = book.fields(left), book.fields(right)
         if not x:
             continue
+        if (not y and not right.strip() and set(x) == set(fk) == set(rk)
+                and re.search(r"两(?:张)?表|双方|两侧|二者|两份|\bboth\b", left, re.I)
+                and re.search(r"按|依据|基于|以|\bby\b", left, re.I)
+                and not re.search(r"[不未无]\s*$", left)):
+            dates = {field for field in x if re.search(
+                rf"(?:业务日|日期|归期)\s*{re.escape(field)}|{re.escape(field)}\s*(?:业务日|日期|日)", left)}
+            if dates == {fk[0]} and fk == rk:
+                links.extend((field, field, section) for field in x)
+            continue
         if not y and tables == {b} and set(x) == set(rk):
             labels = [label.strip() for label in re.split(r"、|及|和|\band\b", right)]
             if len(labels) == len(set(labels)) == len(x) and all(labels):
                 labeled.append((dict(zip(labels, x)), section))
+                spans.add((section.start, section.end))
             continue
         if not y or not (set(x) | set(y)) & (set(fk) | set(rk)):
             continue

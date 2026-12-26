@@ -183,3 +183,47 @@ def test_notice_question_cannot_switch_component_order_operation_or_batch(claim,
                     dict(key=["2037-11-18", "E6", "南区"], present=False)]
     assert evidence.matches_notice(claim, notice, observations, host._MOVES, host._DAY_INDEX,
                                    host._NEGATED_ACTION) is valid
+
+
+@pytest.mark.parametrize("alias", [True, False])
+@pytest.mark.parametrize("change", ["none", "other_owner", "unknown_assignment", "other_grain", "no_independence",
+                                    "inactive_measure", "derived", "unassigned", "duplicate"])
+def test_uploaded_relations_require_joint_proof_of_named_purpose_measure_and_grain(alias, change):
+    # Two new domains. Hold schemas fixed except for the physical ambiguity control.
+    base = "X1 是灌溉表。" if alias else "X1 为分拣记录。"
+    rule = "业务日 biz 和渠号 code 逐日唯一。合计供水量 mass。"
+    roster = "X2 为独立调度表，stamp 和 canal 对应业务日和渠号，列明应报对象。"
+    if not alias:
+        rule = "双方按 biz 日与 code 对应。每日每个 code 应有一条记录。按独立清单核对。对 mass 求和。"
+        roster = "X2 为分开编制的应有键清单。"
+    if change == "unknown_assignment":
+        roster = roster.replace("对应", "记录")
+        rule = rule.replace("对应", "记录")
+    if change == "no_independence":
+        roster, rule = roster.replace("独立", ""), rule.replace("独立", "")
+    if change == "inactive_measure":
+        rule = rule.replace("合计", "旧版合计").replace("对 mass", "旧版对 mass")
+    if change == "derived":
+        roster += "X2 由 X1 复制生成。"
+    if change == "unassigned":
+        base = ""
+    state = study(base + roster + rule)
+    cols = dict(stamp="DATE", canal="TEXT") if alias else dict(biz="DATE", code="TEXT")
+    if change == "duplicate":
+        cols.update(mass="INTEGER")
+    state["tables"]["X2"].update(columns=cols, source_id="register", snapshot_id="roster-freeze")
+    prop = state["proposal"]
+    prop["fact"]["keys"] = ["serial" if change == "other_grain" else "code"]
+    prop["roster"].update(day="stamp" if alias else "biz", keys=["canal" if alias else "code"])
+    prop["variants"][0]["left"].update(op="sum", field="mass")
+    if change == "other_owner":
+        prop["fact"], prop["roster"] = prop["roster"], prop["fact"]
+    book = Sources(state)
+    error, proof = bind(state)
+    if change == "none":
+        assert not error and not proof["pending"], (error, proof)
+        assert evidence.source_roles(book, lambda p: True)[:2] == ({"X1"}, {"X2"})
+        assert not evidence.coverage_basis(state)
+        assert any("对应" in book.read(p) for p in proof["references"])
+    else:
+        assert error and not proof
